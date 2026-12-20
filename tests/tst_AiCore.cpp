@@ -327,6 +327,7 @@ void testEco01To04CadEcoTools();
 void testEco04StoreyAwareCoordination();
 void testNat01To06NativeCadTools();
     void testP1DiagnosticFiveCasesAndMetrics();
+    void testWebSearchProvidersBatchNativeAndNoSilentWiki();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -13427,6 +13428,341 @@ void tst_AiCore::testP1DiagnosticFiveCasesAndMetrics()
         QVERIFY(md.contains(QStringLiteral("recorded_replay")));
         QVERIFY(md.contains(QStringLiteral("P1-показатели")));
     }
+}
+
+void tst_AiCore::testWebSearchProvidersBatchNativeAndNoSilentWiki()
+{
+    const AiWebSearchConfig prevWeb = AiWebTools::config();
+    const AiPrivacyConfig prevPriv = AiPrivacyShield::config();
+    const AiProviderProfile prevLlm = AiWebTools::activeLlmProfile();
+    auto restore = qScopeGuard([&]() {
+        AiWebTools::setHttpTransportOverride({});
+        AiWebTools::setConfig(prevWeb);
+        AiPrivacyShield::setConfig(prevPriv);
+        AiWebTools::setActiveLlmProfile(prevLlm);
+    });
+
+    AiPrivacyConfig permPriv = prevPriv;
+    permPriv.allowedPolicy = AiAllowedCloudPolicy::All;
+    permPriv.dlpProtectWebTools = true;
+    permPriv.customProtectedTerms = QStringList{QStringLiteral("СЕКРЕТ_ОБЪЕКТ_42")};
+    AiPrivacyShield::setConfig(permPriv);
+
+    // 1. No silent Wikipedia fallback on DDG 202 + empty Bing RSS; explicit allow_wikipedia_fallback works
+    {
+        QStringList calledUrls;
+        QMutex urlMx;
+        AiWebTools::setHttpTransportOverride([&](const QString &, const QString &url, const auto &, const QByteArray &) {
+            { QMutexLocker lk(&urlMx); calledUrls.append(url); }
+            if (url.contains(QStringLiteral("duckduckgo.com"))) {
+                return AiWebHttpMockReply{true, 202, QStringLiteral("text/html"), QByteArray("<html>challenge</html>"), {}};
+            }
+            if (url.contains(QStringLiteral("bing.com"))) {
+                return AiWebHttpMockReply{true, 200, QStringLiteral("application/rss+xml"),
+                                          QByteArray("<rss><channel><title>Bing</title></channel></rss>"), {}};
+            }
+            if (url.contains(QStringLiteral("ru.wikipedia.org"))) {
+                return AiWebHttpMockReply{true, 200, QStringLiteral("application/json"),
+                                          QByteArray(R"({"query":{"search":[{"title":"СП 60","snippet":"<b>Вентиляция</b>"}]}})"), {}};
+            }
+            if (url.contains(QStringLiteral("wikipedia.org"))) {
+                return AiWebHttpMockReply{true, 200, QStringLiteral("application/json"),
+                                          QByteArray(R"({"query":{"search":[]}})"), {}};
+            }
+            return AiWebHttpMockReply{false, 0, {}, {}, QStringLiteral("unexpected url")};
+        });
+
+        AiWebSearchConfig ddgCfg;
+        ddgCfg.enabled = true;
+        ddgCfg.provider = QStringLiteral("duckduckgo");
+        AiWebTools::setConfig(ddgCfg);
+
+        const QJsonObject noWiki = AiWebTools::webSearch(QJsonObject{{QStringLiteral("query"), QStringLiteral("СП 60.13330")}});
+        QCOMPARE(noWiki.value(QStringLiteral("ok")).toBool(), false);
+        QVERIFY(noWiki.value(QStringLiteral("error")).toString().contains(QStringLiteral("Wikipedia")));
+        for (const QString &u : calledUrls) {
+            QVERIFY2(!u.contains(QStringLiteral("wikipedia.org")), qPrintable(u));
+        }
+
+        const QJsonObject withWiki = AiWebTools::webSearch(QJsonObject{
+            {QStringLiteral("query"), QStringLiteral("СП 60.13330")},
+            {QStringLiteral("allow_wikipedia_fallback"), true}
+        });
+        QCOMPARE(withWiki.value(QStringLiteral("ok")).toBool(), true);
+        const QJsonObject wr = withWiki.value(QStringLiteral("result")).toObject();
+        QVERIFY(wr.value(QStringLiteral("provider")).toString().startsWith(QStringLiteral("wikipedia_")));
+        QCOMPARE(wr.value(QStringLiteral("results")).toArray().size(), 1);
+    }
+
+    // 2. SearXNG URL normalization avoids /search/search
+    {
+        QCOMPARE(AiWebTools::normalizeSearxngEndpoint(QStringLiteral("https://searxng.local/search")),
+                 QStringLiteral("https://searxng.local/search"));
+        QCOMPARE(AiWebTools::normalizeSearxngEndpoint(QStringLiteral("https://searxng.local/search/")),
+                 QStringLiteral("https://searxng.local/search"));
+        QCOMPARE(AiWebTools::normalizeSearxngEndpoint(QStringLiteral("https://searxng.local")),
+                 QStringLiteral("https://searxng.local/search"));
+
+        QString seenUrl;
+        AiWebTools::setHttpTransportOverride([&](const QString &, const QString &url, const auto &, const QByteArray &) {
+            seenUrl = url;
+            return AiWebHttpMockReply{true, 200, QStringLiteral("application/json"),
+                                      QByteArray(R"({"results":[{"title":"ГОСТ","url":"https://docs.cntd.ru/doc/1","content":"Текст"}]})"), {}};
+        });
+        AiWebSearchConfig sxCfg;
+        sxCfg.enabled = true;
+        sxCfg.provider = QStringLiteral("searxng");
+        sxCfg.customEndpoint = QStringLiteral("https://searxng.example.com/search/");
+        const QJsonObject res = AiWebTools::testWebSearch(sxCfg, QStringLiteral("ГОСТ Р 21.101"));
+        QVERIFY(res.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(seenUrl.startsWith(QStringLiteral("https://searxng.example.com/search?")), qPrintable(seenUrl));
+        QVERIFY(!seenUrl.contains(QStringLiteral("/search/search")));
+        // testWebSearch must NOT mutate global config
+        QCOMPARE(AiWebTools::config().provider, QStringLiteral("duckduckgo"));
+    }
+
+    // 3. Explicit API provider with empty key must fail cleanly (never fall through to DuckDuckGo)
+    {
+        int calls = 0;
+        AiWebTools::setHttpTransportOverride([&](const QString &, const QString &, const auto &, const QByteArray &) {
+            ++calls;
+            return AiWebHttpMockReply{false, 0, {}, {}, QStringLiteral("should not be called")};
+        });
+        for (const QString &prov : {QStringLiteral("serper"), QStringLiteral("tavily"), QStringLiteral("brave"),
+                                    QStringLiteral("yandex"), QStringLiteral("searxng")}) {
+            AiWebSearchConfig emptyCfg;
+            emptyCfg.enabled = true;
+            emptyCfg.provider = prov;
+            const QJsonObject res = AiWebTools::testWebSearch(emptyCfg, QStringLiteral("СП 55"));
+            QVERIFY2(!res.value(QStringLiteral("ok")).toBool(), qPrintable(prov));
+        }
+        QCOMPARE(calls, 0);
+    }
+
+    // 4. Serper search + whitelist + Serper images
+    {
+        QString seenMethod, seenUrl, seenKey;
+        AiWebTools::setHttpTransportOverride([&](const QString &method, const QString &url,
+                                                 const QList<QPair<QString, QString>> &hdrs, const QByteArray &) {
+            seenMethod = method;
+            seenUrl = url;
+            for (const auto &h : hdrs) {
+                if (h.first.compare(QStringLiteral("X-API-KEY"), Qt::CaseInsensitive) == 0) seenKey = h.second;
+            }
+            if (url.endsWith(QStringLiteral("/images"))) {
+                return AiWebHttpMockReply{true, 200, QStringLiteral("application/json"),
+                                          QByteArray(R"({"images":[{"title":"Pump","imageUrl":"https://cdn.example.com/p.png","thumbnailUrl":"https://cdn.example.com/pt.png","link":"https://example.com","imageWidth":800,"imageHeight":600}]})"), {}};
+            }
+            return AiWebHttpMockReply{true, 200, QStringLiteral("application/json"),
+                                      QByteArray(R"({"answerBox":{"answer":"Действует с 2021"},"organic":[{"title":"CNTD","link":"https://docs.cntd.ru/1","snippet":"ГОСТ Р 21.101-2020","date":"2024-01-01"},{"title":"Other","link":"https://other.example.com/2","snippet":"Blocked"}]})"), {}};
+        });
+        AiWebSearchConfig sCfg;
+        sCfg.enabled = true;
+        sCfg.provider = QStringLiteral("serper");
+        sCfg.apiKey = QStringLiteral("serper-test-key");
+        sCfg.allowedDomains = QStringLiteral("docs.cntd.ru");
+        const QJsonObject res = AiWebTools::testWebSearch(sCfg, QStringLiteral("ГОСТ Р 21.101-2020"));
+        QVERIFY(res.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(seenMethod, QStringLiteral("POST"));
+        QCOMPARE(seenUrl, QStringLiteral("https://google.serper.dev/search"));
+        QCOMPARE(seenKey, QStringLiteral("serper-test-key"));
+        const QJsonObject r = res.value(QStringLiteral("result")).toObject();
+        QCOMPARE(r.value(QStringLiteral("answer")).toString(), QStringLiteral("Действует с 2021"));
+        QCOMPARE(r.value(QStringLiteral("results")).toArray().size(), 1);
+        QCOMPARE(r.value(QStringLiteral("results")).toArray().first().toObject().value(QStringLiteral("domain")).toString(),
+                 QStringLiteral("docs.cntd.ru"));
+
+        sCfg.allowedDomains.clear();
+        AiWebTools::setConfig(sCfg);
+        const QJsonObject imgRes = AiWebTools::searchImages(QJsonObject{
+            {QStringLiteral("query"), QStringLiteral("pump")},
+            {QStringLiteral("max_results"), 1},
+            {QStringLiteral("download_top"), 0}
+        });
+        QVERIFY(imgRes.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(imgRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("provider")).toString(),
+                 QStringLiteral("serper"));
+    }
+
+    // 5. Yandex Cloud Search API v2 (missing folderId error + base64 XML + <hlword> stripping)
+    {
+        AiWebSearchConfig yBad;
+        yBad.enabled = true;
+        yBad.provider = QStringLiteral("yandex");
+        yBad.apiKey = QStringLiteral("AQVN-key");
+        QVERIFY(!AiWebTools::testWebSearch(yBad, QStringLiteral("СП 60")).value(QStringLiteral("ok")).toBool());
+
+        const QByteArray yXml =
+            "<yandexsearch><response><results><grouping><group><doc>"
+            "<url>https://docs.cntd.ru/document/565</url>"
+            "<title><hlword>СП 60</hlword>.13330.2020</title>"
+            "<passages><passage>Свод <hlword>правил</hlword> по отоплению</passage></passages>"
+            "</doc></group></grouping></results></response></yandexsearch>";
+        const QByteArray yJson = QJsonDocument(QJsonObject{
+            {QStringLiteral("rawData"), QString::fromLatin1(yXml.toBase64())}
+        }).toJson(QJsonDocument::Compact);
+
+        QString seenAuth, seenUrl;
+        QByteArray seenBody;
+        AiWebTools::setHttpTransportOverride([&](const QString &, const QString &url,
+                                                 const QList<QPair<QString, QString>> &hdrs, const QByteArray &body) {
+            seenUrl = url;
+            seenBody = body;
+            for (const auto &h : hdrs) {
+                if (h.first.compare(QStringLiteral("Authorization"), Qt::CaseInsensitive) == 0) seenAuth = h.second;
+            }
+            return AiWebHttpMockReply{true, 200, QStringLiteral("application/json"), yJson, {}};
+        });
+        AiWebSearchConfig yCfg = yBad;
+        yCfg.folderId = QStringLiteral("b1gfolder123");
+        const QJsonObject yRes = AiWebTools::testWebSearch(yCfg, QStringLiteral("СП 60"));
+        QVERIFY(yRes.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(seenUrl, QStringLiteral("https://searchapi.api.cloud.yandex.net/v2/web/search"));
+        QCOMPARE(seenAuth, QStringLiteral("Api-Key AQVN-key"));
+        QVERIFY(seenBody.contains("b1gfolder123"));
+        const QJsonObject doc0 = yRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("results")).toArray().first().toObject();
+        QCOMPARE(doc0.value(QStringLiteral("title")).toString(), QStringLiteral("СП 60.13330.2020"));
+        QCOMPARE(doc0.value(QStringLiteral("snippet")).toString(), QStringLiteral("Свод правил по отоплению"));
+    }
+
+    // 6. llm_native across Gemini (/openai stripping), OpenAI (/responses), Anthropic, OpenRouter + unsupported CLI/Ollama
+    {
+        AiWebSearchConfig nCfg;
+        nCfg.enabled = true;
+        nCfg.provider = QStringLiteral("llm_native");
+
+        QString seenUrl;
+        AiWebTools::setHttpTransportOverride([&](const QString &, const QString &url, const auto &, const QByteArray &) {
+            seenUrl = url;
+            if (url.contains(QStringLiteral("generateContent"))) {
+                return AiWebHttpMockReply{true, 200, QStringLiteral("application/json"),
+                    QByteArray(R"({"candidates":[{"content":{"parts":[{"text":"Gemini answer"}]},"groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://gost.ru/1","title":"GOST"}}],"groundingSupports":[{"segment":{"text":"Supported snippet"},"groundingChunkIndices":[0]}]}}]})"), {}};
+            }
+            if (url.endsWith(QStringLiteral("/responses"))) {
+                return AiWebHttpMockReply{true, 200, QStringLiteral("application/json"),
+                    QByteArray(R"({"output":[{"type":"web_search_call","action":{"sources":[{"url":"https://docs.cntd.ru/a","title":"CNTD A"}]}},{"type":"message","content":[{"type":"output_text","text":"OpenAI answer","annotations":[{"type":"url_citation","url":"https://docs.cntd.ru/b","title":"CNTD B","text":"Snippet B"}]}]}]})"), {}};
+            }
+            if (url.endsWith(QStringLiteral("/messages"))) {
+                return AiWebHttpMockReply{true, 200, QStringLiteral("application/json"),
+                    QByteArray(R"({"content":[{"type":"web_search_tool_result","content":[{"type":"web_search_result","url":"https://minstroyrf.gov.ru/1","title":"Minstroy","snippet":""}]},{"type":"text","text":"Claude answer","citations":[{"url":"https://minstroyrf.gov.ru/1","cited_text":"Cited text"}]}]})"), {}};
+            }
+            return AiWebHttpMockReply{true, 200, QStringLiteral("application/json"),
+                QByteArray(R"({"choices":[{"message":{"content":"OR answer","annotations":[{"type":"url_citation","url_citation":{"url":"https://example.org/x","title":"OR X","content":"OR snip"}}]}}]})"), {}};
+        });
+
+        AiProviderProfile gem;
+        gem.provider = AiProviderType::GoogleGemini;
+        gem.baseUrl = QStringLiteral("https://generativelanguage.googleapis.com/v1beta/openai");
+        gem.apiKey = QStringLiteral("gem-key");
+        gem.model = QStringLiteral("gemini-2.5-flash");
+        const QJsonObject gRes = AiWebTools::testWebSearch(nCfg, QStringLiteral("test"), &gem);
+        QVERIFY(gRes.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(seenUrl == QStringLiteral("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"),
+                 qPrintable(seenUrl));
+        QCOMPARE(gRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("results")).toArray().first().toObject().value(QStringLiteral("snippet")).toString(),
+                 QStringLiteral("Supported snippet"));
+
+        AiProviderProfile oai;
+        oai.provider = AiProviderType::OpenAI;
+        oai.baseUrl = QStringLiteral("https://api.openai.com/v1");
+        oai.apiKey = QStringLiteral("sk-test");
+        oai.model = QStringLiteral("gpt-4o-mini");
+        const QJsonObject oRes = AiWebTools::testWebSearch(nCfg, QStringLiteral("test"), &oai);
+        QVERIFY(oRes.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(seenUrl, QStringLiteral("https://api.openai.com/v1/responses"));
+        QCOMPARE(oRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("results")).toArray().size(), 2);
+
+        AiProviderProfile ant;
+        ant.provider = AiProviderType::AnthropicClaude;
+        ant.baseUrl = QStringLiteral("https://api.anthropic.com/v1");
+        ant.apiKey = QStringLiteral("sk-ant-test");
+        ant.model = QStringLiteral("claude-sonnet-4-5");
+        const QJsonObject aRes = AiWebTools::testWebSearch(nCfg, QStringLiteral("test"), &ant);
+        QVERIFY(aRes.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(seenUrl, QStringLiteral("https://api.anthropic.com/v1/messages"));
+        QCOMPARE(aRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("results")).toArray().first().toObject().value(QStringLiteral("snippet")).toString(),
+                 QStringLiteral("Cited text"));
+
+        AiProviderProfile orp;
+        orp.provider = AiProviderType::OpenRouter;
+        orp.baseUrl = QStringLiteral("https://openrouter.ai/api/v1");
+        orp.apiKey = QStringLiteral("sk-or-test");
+        orp.model = QStringLiteral("openai/gpt-4o-mini");
+        const QJsonObject orRes = AiWebTools::testWebSearch(nCfg, QStringLiteral("test"), &orp);
+        QVERIFY(orRes.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(seenUrl, QStringLiteral("https://openrouter.ai/api/v1/chat/completions"));
+        QCOMPARE(orRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("results")).toArray().first().toObject().value(QStringLiteral("title")).toString(),
+                 QStringLiteral("OR X"));
+
+        AiProviderProfile cli; cli.provider = AiProviderType::CodexCli;
+        QVERIFY(!AiWebTools::testWebSearch(nCfg, QStringLiteral("test"), &cli).value(QStringLiteral("ok")).toBool());
+        AiProviderProfile ollama; ollama.provider = AiProviderType::Ollama;
+        QVERIFY(!AiWebTools::testWebSearch(nCfg, QStringLiteral("test"), &ollama).value(QStringLiteral("ok")).toBool());
+    }
+
+    // 7. Parallel batch queries[] with round-robin dedupe, partial failure tolerance, and cancellation
+    {
+        AiWebTools::setHttpTransportOverride([](const QString &, const QString &, const auto &, const QByteArray &body) {
+            const QString q = QJsonDocument::fromJson(body).object().value(QStringLiteral("q")).toString();
+            if (q == QLatin1String("q_fail")) {
+                return AiWebHttpMockReply{true, 500, QStringLiteral("text/plain"), QByteArray("boom"), {}};
+            }
+            if (q == QLatin1String("q1")) {
+                return AiWebHttpMockReply{true, 200, QStringLiteral("application/json"),
+                    QByteArray(R"({"organic":[{"title":"A1","link":"https://shared.example/1","snippet":"s1"},{"title":"A2","link":"https://only1.example/2","snippet":"s2"}]})"), {}};
+            }
+            return AiWebHttpMockReply{true, 200, QStringLiteral("application/json"),
+                QByteArray(R"({"organic":[{"title":"B1","link":"https://SHARED.example/1/","snippet":"dup"},{"title":"B2","link":"https://only2.example/3","snippet":"s3"}]})"), {}};
+        });
+        AiWebSearchConfig sCfg;
+        sCfg.enabled = true;
+        sCfg.provider = QStringLiteral("serper");
+        sCfg.apiKey = QStringLiteral("k");
+        AiWebTools::setConfig(sCfg);
+
+        const QJsonObject bRes = AiWebTools::webSearch(QJsonObject{
+            {QStringLiteral("queries"), QJsonArray{QStringLiteral("q1"), QStringLiteral("q2"), QStringLiteral("q_fail")}},
+            {QStringLiteral("max_results"), 5}
+        });
+        QVERIFY(bRes.value(QStringLiteral("ok")).toBool());
+        const QJsonObject br = bRes.value(QStringLiteral("result")).toObject();
+        QCOMPARE(br.value(QStringLiteral("results")).toArray().size(), 3); // shared/1 deduped!
+        QCOMPARE(br.value(QStringLiteral("partial_errors")).toArray().size(), 1);
+        QCOMPARE(br.value(QStringLiteral("per_query_counts")).toArray().size(), 3);
+
+        // Cancellation propagates into parallel worker threads
+        std::atomic_bool cancelled{true};
+        AiToolCancelScope scope(&cancelled);
+        const QJsonObject cRes = AiWebTools::webSearch(QJsonObject{
+            {QStringLiteral("queries"), QJsonArray{QStringLiteral("q1"), QStringLiteral("q2")}}
+        });
+        QCOMPARE(cRes.value(QStringLiteral("ok")).toBool(), false);
+    }
+
+    // 8. DLP blocks confidential terms inside queries[]
+    {
+        const AiOutboundCheckResult dlp = AiPrivacyShield::checkWebToolAllowed(
+            QStringLiteral("web_search"),
+            QJsonObject{{QStringLiteral("queries"), QJsonArray{QStringLiteral("СП 60"), QStringLiteral("СЕКРЕТ_ОБЪЕКТ_42 нормы")}}},
+            {}, permPriv, nullptr, false);
+        QCOMPARE(dlp.allowed, false);
+    }
+
+#ifdef AICORE_HAS_UI
+    // 9. Settings export/import round-trips folder_id and new providers
+    {
+        AiSettingsData d;
+        d.webSearch.enabled = true;
+        d.webSearch.provider = QStringLiteral("yandex");
+        d.webSearch.folderId = QStringLiteral("b1g-roundtrip");
+        d.webSearch.apiKey = QStringLiteral("AQVN-secret");
+        const QJsonObject exported = AiSettingsDialog::exportConfigToJson(d, true);
+        const AiSettingsData imported = AiSettingsDialog::importConfigFromJson(exported, AiSettingsData{});
+        QCOMPARE(imported.webSearch.provider, QStringLiteral("yandex"));
+        QCOMPARE(imported.webSearch.folderId, QStringLiteral("b1g-roundtrip"));
+        QCOMPARE(imported.webSearch.apiKey, QStringLiteral("AQVN-secret"));
+    }
+#endif
 }
 
 #ifdef AICORE_HAS_UI

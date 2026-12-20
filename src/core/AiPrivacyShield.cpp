@@ -3039,6 +3039,12 @@ AiOutboundCheckResult AiPrivacyShield::checkWebToolAllowed(const QString &toolNa
                 }
             }
         }
+        for (const QJsonValue &qv : args.value(QStringLiteral("queries")).toArray()) {
+            const QString s = qv.toString().trimmed();
+            if (!s.isEmpty()) {
+                outboundStrings << s;
+            }
+        }
         if (!outboundStrings.isEmpty()) {
             AiDlpVault probeVault;
             AiDlpMaskOptions opts = AiDlpMaskOptions::fromConfig(cfg);

@@ -26,6 +26,11 @@ bool isCancelled()
     return t_cancelFlag && t_cancelFlag->load(std::memory_order_relaxed);
 }
 
+std::atomic_bool *currentFlag()
+{
+    return t_cancelFlag;
+}
+
 AiProcWaitResult waitForProcess(QProcess &proc, int timeoutMs)
 {
     QElapsedTimer timer;

@@ -10,6 +10,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QHostAddress>
 #include <QHostInfo>
 #include <QImage>
@@ -19,11 +20,13 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QSettings>
+#include <QThread>
 #include <QUrlQuery>
 #include <QUuid>
 #include <QXmlStreamReader>
 
 #include <algorithm>
+#include <memory>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -38,6 +41,13 @@ namespace {
 QMutex gWebCfgMutex;
 AiWebSearchConfig gWebCfg;
 bool gWebCfgLoaded = false;
+
+QMutex gActiveLlmMutex;
+AiProviderProfile gActiveLlmProfile;
+bool gHasActiveLlmProfile = false;
+
+QMutex gHttpOverrideMutex;
+AiWebTools::WebHttpTransportOverrideFn gHttpOverride;
 
 bool isPrivateOrReservedIp(const QHostAddress &addr)
 {
@@ -162,6 +172,31 @@ WebHttpReply httpRequestSync(const QString &method,
                              const AiWebSearchConfig *redirectPolicyCfg = nullptr)
 {
     WebHttpReply rep;
+    const AiOutboundCheckResult netChk = AiPrivacyShield::validateOutboundWebRequest(
+        urlStr, QStringLiteral("web_http"));
+    if (!netChk.allowed) {
+        rep.error = netChk.blockReason;
+        return rep;
+    }
+    if (AiToolCancellation::isCancelled()) {
+        rep.error = QStringLiteral("Веб-запрос отменён пользователем.");
+        return rep;
+    }
+    AiWebTools::WebHttpTransportOverrideFn overrideFn;
+    {
+        QMutexLocker lk(&gHttpOverrideMutex);
+        overrideFn = gHttpOverride;
+    }
+    if (overrideFn) {
+        AiPrivacyShield::recordNetworkAttempt(true);
+        const AiWebHttpMockReply mock = overrideFn(method, urlStr, headers, reqBody);
+        rep.ok = mock.ok;
+        rep.statusCode = mock.statusCode;
+        rep.contentType = mock.contentType;
+        rep.body = mock.body;
+        rep.error = mock.error;
+        return rep;
+    }
 #ifdef Q_OS_WIN
     const std::wstring wUa = userAgent.trimmed().isEmpty()
         ? (AiHostRegistry::host()->appIdentity().httpUserAgent + QStringLiteral(" (Engineering CAD Assistant; Windows WinHTTP)")).toStdWString()
@@ -517,6 +552,7 @@ AiWebSearchConfig AiWebTools::loadFromSettings()
     c.provider = s.value(QStringLiteral("webSearch/provider"), QStringLiteral("duckduckgo")).toString().trimmed().toLower();
     if (c.provider.isEmpty()) c.provider = QStringLiteral("duckduckgo");
     c.apiKey = AiPrivacyShield::unprotectSecret(s.value(QStringLiteral("webSearch/apiKey")).toString().trimmed());
+    c.folderId = s.value(QStringLiteral("webSearch/folderId")).toString().trimmed();
     c.customEndpoint = s.value(QStringLiteral("webSearch/customEndpoint")).toString().trimmed();
     c.allowedDomains = s.value(QStringLiteral("webSearch/allowedDomains")).toString().trimmed();
     c.ignoreSslErrors = s.value(QStringLiteral("webSearch/ignoreSslErrors"), false).toBool();
@@ -533,10 +569,42 @@ void AiWebTools::saveToSettings(const AiWebSearchConfig &cfg)
     s.setValue(QStringLiteral("webSearch/enabled"), cfg.enabled);
     s.setValue(QStringLiteral("webSearch/provider"), cfg.provider);
     s.setValue(QStringLiteral("webSearch/apiKey"), AiPrivacyShield::protectSecret(cfg.apiKey));
+    s.setValue(QStringLiteral("webSearch/folderId"), cfg.folderId.trimmed());
     s.setValue(QStringLiteral("webSearch/customEndpoint"), cfg.customEndpoint);
     s.setValue(QStringLiteral("webSearch/allowedDomains"), cfg.allowedDomains);
     s.setValue(QStringLiteral("webSearch/ignoreSslErrors"), cfg.ignoreSslErrors);
     s.setValue(QStringLiteral("webSearch/searchLanguage"), cfg.searchLanguage.isEmpty() ? QStringLiteral("ru") : cfg.searchLanguage);
+}
+
+void AiWebTools::setActiveLlmProfile(const AiProviderProfile &profile)
+{
+    QMutexLocker lk(&gActiveLlmMutex);
+    gActiveLlmProfile = profile;
+    gHasActiveLlmProfile = true;
+}
+
+AiProviderProfile AiWebTools::activeLlmProfile()
+{
+    QMutexLocker lk(&gActiveLlmMutex);
+    return gHasActiveLlmProfile ? gActiveLlmProfile : AiProviderProfile{};
+}
+
+void AiWebTools::setHttpTransportOverride(WebHttpTransportOverrideFn overrideFn)
+{
+    QMutexLocker lk(&gHttpOverrideMutex);
+    gHttpOverride = std::move(overrideFn);
+}
+
+QString AiWebTools::normalizeSearxngEndpoint(const QString &rawEndpoint)
+{
+    QString base = rawEndpoint.trimmed();
+    if (base.isEmpty()) return {};
+    while (base.endsWith(QLatin1Char('/'))) base.chop(1);
+    if (base.endsWith(QStringLiteral("/search"), Qt::CaseInsensitive)) {
+        base.chop(7);
+        while (base.endsWith(QLatin1Char('/'))) base.chop(1);
+    }
+    return base + QStringLiteral("/search");
 }
 
 QStringList AiWebTools::parseDomainList(const QString &raw)
@@ -1111,6 +1179,441 @@ QJsonArray AiWebTools::parseBingRssXml(const QByteArray &xmlBytes, int maxResult
     return out;
 }
 
+namespace {
+
+QString canonicalSearchUrl(const QString &rawUrl)
+{
+    QUrl u(rawUrl.trimmed());
+    if (!u.isValid() || u.host().isEmpty()) {
+        return rawUrl.trimmed().toLower();
+    }
+    u.setScheme(u.scheme().toLower());
+    u.setHost(u.host().toLower());
+    QString path = u.path();
+    while (path.size() > 1 && path.endsWith(QLatin1Char('/'))) {
+        path.chop(1);
+    }
+    u.setPath(path);
+    u.setFragment(QString());
+    return u.toString(QUrl::FullyEncoded);
+}
+
+QString stripXmlInlineTags(const QString &s)
+{
+    QString out = s;
+    static const QRegularExpression tagRe(QStringLiteral(R"(<[^>]+>)"));
+    out.replace(tagRe, QString());
+    return decodeHtmlEntities(out).simplified();
+}
+
+} // namespace
+
+QJsonArray AiWebTools::parseSerperSearchJson(const QByteArray &raw, int maxResults, QString *answerOut)
+{
+    QJsonArray out;
+    const int cap = qBound(1, maxResults, 20);
+    const QJsonObject root = QJsonDocument::fromJson(raw).object();
+    if (answerOut) {
+        const QJsonObject ab = root.value(QStringLiteral("answerBox")).toObject();
+        QString ans = ab.value(QStringLiteral("answer")).toString().trimmed();
+        if (ans.isEmpty()) ans = ab.value(QStringLiteral("snippet")).toString().trimmed();
+        if (ans.isEmpty()) ans = root.value(QStringLiteral("knowledgeGraph")).toObject().value(QStringLiteral("description")).toString().trimmed();
+        if (!ans.isEmpty()) *answerOut = ans;
+    }
+    const QJsonArray organic = root.value(QStringLiteral("organic")).toArray();
+    for (const QJsonValue &v : organic) {
+        if (out.size() >= cap) break;
+        const QJsonObject o = v.toObject();
+        const QString urlStr = o.value(QStringLiteral("link")).toString().trimmed();
+        const QString title = o.value(QStringLiteral("title")).toString().trimmed();
+        if (urlStr.isEmpty()) continue;
+        const QUrl u(urlStr);
+        QJsonObject item{
+            {"title", title.isEmpty() ? u.host() : title},
+            {"url", urlStr},
+            {"domain", u.host().toLower()},
+            {"snippet", o.value(QStringLiteral("snippet")).toString().simplified().left(600)}
+        };
+        const QString dt = o.value(QStringLiteral("date")).toString().trimmed();
+        if (!dt.isEmpty()) item.insert(QStringLiteral("published_at"), dt);
+        out.append(item);
+    }
+    return out;
+}
+
+QJsonArray AiWebTools::parseSerperImagesJson(const QByteArray &raw, int maxResults)
+{
+    QJsonArray out;
+    const int cap = qBound(1, maxResults, 20);
+    const QJsonArray imgs = QJsonDocument::fromJson(raw).object().value(QStringLiteral("images")).toArray();
+    for (const QJsonValue &v : imgs) {
+        if (out.size() >= cap) break;
+        const QJsonObject o = v.toObject();
+        const QString imgUrl = o.value(QStringLiteral("imageUrl")).toString().trimmed();
+        const QString thumb = o.value(QStringLiteral("thumbnailUrl")).toString().trimmed();
+        const QString best = !imgUrl.isEmpty() ? imgUrl : thumb;
+        if (best.isEmpty()) continue;
+        const QString title = o.value(QStringLiteral("title")).toString().trimmed();
+        out.append(QJsonObject{
+            {"title", title.isEmpty() ? QStringLiteral("Image") : title},
+            {"url", best},
+            {"preview_url", thumb.isEmpty() ? best : thumb},
+            {"landing_url", o.value(QStringLiteral("link")).toString().trimmed()},
+            {"domain", QUrl(best).host().toLower()},
+            {"source", QStringLiteral("serper")},
+            {"width", o.value(QStringLiteral("imageWidth")).toInt(0)},
+            {"height", o.value(QStringLiteral("imageHeight")).toInt(0)}
+        });
+    }
+    return out;
+}
+
+QJsonArray AiWebTools::parseYandexSearchResponse(const QByteArray &raw, int maxResults)
+{
+    QJsonArray out;
+    const int cap = qBound(1, maxResults, 20);
+    const QByteArray trimmed = raw.trimmed();
+    if (trimmed.isEmpty()) return out;
+
+    QByteArray xmlBytes;
+    if (trimmed.startsWith('{')) {
+        const QJsonObject root = QJsonDocument::fromJson(trimmed).object();
+        const QString b64 = root.value(QStringLiteral("rawData")).toString().trimmed();
+        if (b64.isEmpty()) return out;
+        xmlBytes = QByteArray::fromBase64(b64.toLatin1());
+    } else {
+        xmlBytes = trimmed;
+    }
+    if (xmlBytes.isEmpty()) return out;
+
+    QXmlStreamReader xr(xmlBytes);
+    bool inDoc = false;
+    QString curUrl;
+    QString curTitle;
+    QString curHeadline;
+    QStringList curPassages;
+
+    auto captureMixedText = [&](const QString &endTagName) -> QString {
+        QString text;
+        int depth = 1;
+        while (!xr.atEnd() && depth > 0) {
+            const auto tok = xr.readNext();
+            if (tok == QXmlStreamReader::StartElement) {
+                ++depth;
+            } else if (tok == QXmlStreamReader::EndElement) {
+                --depth;
+                if (depth == 0 && xr.name().toString().compare(endTagName, Qt::CaseInsensitive) == 0) {
+                    break;
+                }
+            } else if (tok == QXmlStreamReader::Characters || tok == QXmlStreamReader::EntityReference) {
+                text.append(xr.text());
+            }
+        }
+        return stripXmlInlineTags(text);
+    };
+
+    while (!xr.atEnd() && out.size() < cap) {
+        const auto tok = xr.readNext();
+        if (tok == QXmlStreamReader::StartElement) {
+            const QString tag = xr.name().toString().toLower();
+            if (tag == QLatin1String("doc")) {
+                inDoc = true;
+                curUrl.clear();
+                curTitle.clear();
+                curHeadline.clear();
+                curPassages.clear();
+            } else if (inDoc) {
+                if (tag == QLatin1String("url")) {
+                    curUrl = xr.readElementText(QXmlStreamReader::IncludeChildElements).trimmed();
+                } else if (tag == QLatin1String("title")) {
+                    curTitle = captureMixedText(QStringLiteral("title"));
+                } else if (tag == QLatin1String("headline")) {
+                    curHeadline = captureMixedText(QStringLiteral("headline"));
+                } else if (tag == QLatin1String("passage")) {
+                    const QString p = captureMixedText(QStringLiteral("passage"));
+                    if (!p.isEmpty()) curPassages.append(p);
+                }
+            }
+        } else if (tok == QXmlStreamReader::EndElement) {
+            if (inDoc && xr.name().toString().compare(QStringLiteral("doc"), Qt::CaseInsensitive) == 0) {
+                inDoc = false;
+                const QUrl u(curUrl);
+                if (!u.isValid() || u.host().isEmpty()) continue;
+                QString snippet = curPassages.join(QStringLiteral(" ... "));
+                if (snippet.isEmpty()) snippet = curHeadline;
+                out.append(QJsonObject{
+                    {"title", curTitle.isEmpty() ? u.host() : curTitle},
+                    {"url", curUrl},
+                    {"domain", u.host().toLower()},
+                    {"snippet", snippet.left(600)}
+                });
+            }
+        }
+    }
+    return out;
+}
+
+QJsonArray AiWebTools::parseGeminiGroundingJson(const QByteArray &raw, int maxResults, QString *answerOut)
+{
+    const int cap = qBound(1, maxResults, 20);
+    const QJsonObject root = QJsonDocument::fromJson(raw).object();
+    const QJsonArray cands = root.value(QStringLiteral("candidates")).toArray();
+    if (cands.isEmpty()) return {};
+    const QJsonObject cand = cands.first().toObject();
+
+    if (answerOut) {
+        QStringList textParts;
+        for (const QJsonValue &pv : cand.value(QStringLiteral("content")).toObject().value(QStringLiteral("parts")).toArray()) {
+            const QString t = pv.toObject().value(QStringLiteral("text")).toString().trimmed();
+            if (!t.isEmpty()) textParts.append(t);
+        }
+        *answerOut = textParts.join(QStringLiteral("\n")).trimmed();
+    }
+
+    const QJsonObject gm = cand.value(QStringLiteral("groundingMetadata")).toObject();
+    const QJsonArray chunks = gm.value(QStringLiteral("groundingChunks")).toArray();
+    QHash<int, QString> snippetByChunkIdx;
+    for (const QJsonValue &sv : gm.value(QStringLiteral("groundingSupports")).toArray()) {
+        const QJsonObject so = sv.toObject();
+        const QString segText = so.value(QStringLiteral("segment")).toObject().value(QStringLiteral("text")).toString().simplified();
+        if (segText.isEmpty()) continue;
+        for (const QJsonValue &idxVal : so.value(QStringLiteral("groundingChunkIndices")).toArray()) {
+            const int ci = idxVal.toInt(-1);
+            if (ci >= 0 && !snippetByChunkIdx.contains(ci)) {
+                snippetByChunkIdx.insert(ci, segText.left(500));
+            }
+        }
+    }
+
+    QJsonArray out;
+    QSet<QString> seen;
+    for (int i = 0; i < chunks.size() && out.size() < cap; ++i) {
+        const QJsonObject web = chunks.at(i).toObject().value(QStringLiteral("web")).toObject();
+        const QString urlStr = web.value(QStringLiteral("uri")).toString().trimmed();
+        if (urlStr.isEmpty()) continue;
+        const QString key = canonicalSearchUrl(urlStr);
+        if (seen.contains(key)) continue;
+        seen.insert(key);
+        const QUrl u(urlStr);
+        const QString title = web.value(QStringLiteral("title")).toString().trimmed();
+        out.append(QJsonObject{
+            {"title", title.isEmpty() ? u.host() : title},
+            {"url", urlStr},
+            {"domain", u.host().toLower()},
+            {"snippet", snippetByChunkIdx.value(i)}
+        });
+    }
+    return out;
+}
+
+QJsonArray AiWebTools::parseOpenAiResponsesSearchJson(const QByteArray &raw, int maxResults, QString *answerOut)
+{
+    const int cap = qBound(1, maxResults, 20);
+    const QJsonObject root = QJsonDocument::fromJson(raw).object();
+    const QJsonArray output = root.value(QStringLiteral("output")).toArray();
+
+    QList<QJsonObject> ordered;
+    QHash<QString, int> indexByUrl;
+    QStringList textParts;
+
+    auto upsert = [&](const QString &urlStr, const QString &title, const QString &snippet) {
+        if (urlStr.trimmed().isEmpty()) return;
+        const QString key = canonicalSearchUrl(urlStr);
+        if (indexByUrl.contains(key)) {
+            const int idx = indexByUrl.value(key);
+            QJsonObject existing = ordered[idx];
+            if (existing.value(QStringLiteral("title")).toString().isEmpty() && !title.isEmpty()) {
+                existing.insert(QStringLiteral("title"), title);
+            }
+            if (existing.value(QStringLiteral("snippet")).toString().isEmpty() && !snippet.isEmpty()) {
+                existing.insert(QStringLiteral("snippet"), snippet.left(600));
+            }
+            ordered[idx] = existing;
+            return;
+        }
+        const QUrl u(urlStr.trimmed());
+        indexByUrl.insert(key, ordered.size());
+        ordered.append(QJsonObject{
+            {"title", title.isEmpty() ? u.host() : title},
+            {"url", urlStr.trimmed()},
+            {"domain", u.host().toLower()},
+            {"snippet", snippet.left(600)}
+        });
+    };
+
+    for (const QJsonValue &ov : output) {
+        const QJsonObject item = ov.toObject();
+        const QString type = item.value(QStringLiteral("type")).toString();
+        if (type == QLatin1String("message")) {
+            for (const QJsonValue &cv : item.value(QStringLiteral("content")).toArray()) {
+                const QJsonObject co = cv.toObject();
+                if (co.value(QStringLiteral("type")).toString() == QLatin1String("output_text")) {
+                    const QString txt = co.value(QStringLiteral("text")).toString().trimmed();
+                    if (!txt.isEmpty()) textParts.append(txt);
+                    for (const QJsonValue &av : co.value(QStringLiteral("annotations")).toArray()) {
+                        const QJsonObject ao = av.toObject();
+                        if (ao.value(QStringLiteral("type")).toString() == QLatin1String("url_citation")) {
+                            upsert(ao.value(QStringLiteral("url")).toString(),
+                                   ao.value(QStringLiteral("title")).toString().trimmed(),
+                                   ao.value(QStringLiteral("text")).toString().trimmed());
+                        }
+                    }
+                }
+            }
+        } else if (type == QLatin1String("web_search_call")) {
+            const QJsonArray sources = item.value(QStringLiteral("action")).toObject().value(QStringLiteral("sources")).toArray();
+            for (const QJsonValue &sv : sources) {
+                const QJsonObject so = sv.toObject();
+                upsert(so.value(QStringLiteral("url")).toString(),
+                       so.value(QStringLiteral("title")).toString().trimmed(),
+                       QString());
+            }
+        }
+    }
+
+    if (answerOut && !textParts.isEmpty()) {
+        *answerOut = textParts.join(QStringLiteral("\n")).trimmed();
+    }
+
+    QJsonArray out;
+    for (int i = 0; i < ordered.size() && out.size() < cap; ++i) {
+        out.append(ordered.at(i));
+    }
+    return out;
+}
+
+QJsonArray AiWebTools::parseAnthropicWebSearchJson(const QByteArray &raw, int maxResults, QString *answerOut)
+{
+    const int cap = qBound(1, maxResults, 20);
+    const QJsonObject root = QJsonDocument::fromJson(raw).object();
+    const QJsonArray content = root.value(QStringLiteral("content")).toArray();
+
+    QStringList textParts;
+    QHash<QString, QString> citedByUrl;
+    for (const QJsonValue &bv : content) {
+        const QJsonObject b = bv.toObject();
+        if (b.value(QStringLiteral("type")).toString() != QLatin1String("text")) continue;
+        const QString t = b.value(QStringLiteral("text")).toString().trimmed();
+        if (!t.isEmpty()) textParts.append(t);
+        for (const QJsonValue &cv : b.value(QStringLiteral("citations")).toArray()) {
+            const QJsonObject co = cv.toObject();
+            const QString u = co.value(QStringLiteral("url")).toString().trimmed();
+            const QString ct = co.value(QStringLiteral("cited_text")).toString().simplified();
+            if (!u.isEmpty() && !ct.isEmpty() && !citedByUrl.contains(u)) {
+                citedByUrl.insert(u, ct.left(500));
+            }
+        }
+    }
+    if (answerOut && !textParts.isEmpty()) {
+        *answerOut = textParts.join(QStringLiteral("\n")).trimmed();
+    }
+
+    QJsonArray out;
+    QSet<QString> seen;
+    for (const QJsonValue &bv : content) {
+        const QJsonObject b = bv.toObject();
+        if (b.value(QStringLiteral("type")).toString() != QLatin1String("web_search_tool_result")) continue;
+        for (const QJsonValue &iv : b.value(QStringLiteral("content")).toArray()) {
+            if (out.size() >= cap) break;
+            const QJsonObject item = iv.toObject();
+            if (item.value(QStringLiteral("type")).toString() != QLatin1String("web_search_result")) continue;
+            const QString urlStr = item.value(QStringLiteral("url")).toString().trimmed();
+            if (urlStr.isEmpty()) continue;
+            const QString key = canonicalSearchUrl(urlStr);
+            if (seen.contains(key)) continue;
+            seen.insert(key);
+            const QUrl u(urlStr);
+            const QString title = item.value(QStringLiteral("title")).toString().trimmed();
+            QString snippet = item.value(QStringLiteral("snippet")).toString().simplified();
+            if (snippet.isEmpty()) snippet = citedByUrl.value(urlStr);
+            QJsonObject rec{
+                {"title", title.isEmpty() ? u.host() : title},
+                {"url", urlStr},
+                {"domain", u.host().toLower()},
+                {"snippet", snippet.left(600)}
+            };
+            const QString age = item.value(QStringLiteral("page_age")).toString().trimmed();
+            if (!age.isEmpty()) rec.insert(QStringLiteral("published_at"), age);
+            out.append(rec);
+        }
+    }
+    return out;
+}
+
+QJsonArray AiWebTools::parseOpenRouterWebSearchJson(const QByteArray &raw, int maxResults, QString *answerOut)
+{
+    const int cap = qBound(1, maxResults, 20);
+    const QJsonObject root = QJsonDocument::fromJson(raw).object();
+    const QJsonArray choices = root.value(QStringLiteral("choices")).toArray();
+    if (choices.isEmpty()) return {};
+    const QJsonObject msg = choices.first().toObject().value(QStringLiteral("message")).toObject();
+
+    if (answerOut) {
+        const QString ans = msg.value(QStringLiteral("content")).toString().trimmed();
+        if (!ans.isEmpty()) *answerOut = ans;
+    }
+
+    QJsonArray out;
+    QSet<QString> seen;
+    for (const QJsonValue &av : msg.value(QStringLiteral("annotations")).toArray()) {
+        if (out.size() >= cap) break;
+        const QJsonObject ao = av.toObject();
+        if (ao.value(QStringLiteral("type")).toString() != QLatin1String("url_citation")) continue;
+        const QJsonObject uc = ao.value(QStringLiteral("url_citation")).isObject()
+            ? ao.value(QStringLiteral("url_citation")).toObject()
+            : ao;
+        const QString urlStr = uc.value(QStringLiteral("url")).toString().trimmed();
+        if (urlStr.isEmpty()) continue;
+        const QString key = canonicalSearchUrl(urlStr);
+        if (seen.contains(key)) continue;
+        seen.insert(key);
+        const QUrl u(urlStr);
+        const QString title = uc.value(QStringLiteral("title")).toString().trimmed();
+        QString snippet = uc.value(QStringLiteral("content")).toString().simplified();
+        if (snippet.isEmpty()) snippet = uc.value(QStringLiteral("snippet")).toString().simplified();
+        out.append(QJsonObject{
+            {"title", title.isEmpty() ? u.host() : title},
+            {"url", urlStr},
+            {"domain", u.host().toLower()},
+            {"snippet", snippet.left(600)}
+        });
+    }
+    return out;
+}
+
+QJsonArray AiWebTools::mergeBatchSearchResults(const QList<QJsonArray> &perQueryResults,
+                                               int maxResults,
+                                               bool *truncatedOut)
+{
+    const int cap = qBound(1, maxResults, 20);
+    if (truncatedOut) *truncatedOut = false;
+
+    int maxLen = 0;
+    for (const QJsonArray &arr : perQueryResults) {
+        if (arr.size() > maxLen) maxLen = arr.size();
+    }
+
+    QJsonArray merged;
+    QSet<QString> seen;
+    for (int rank = 0; rank < maxLen; ++rank) {
+        for (const QJsonArray &arr : perQueryResults) {
+            if (rank >= arr.size()) continue;
+            const QJsonObject item = arr.at(rank).toObject();
+            const QString urlStr = item.value(QStringLiteral("url")).toString().trimmed();
+            if (urlStr.isEmpty()) continue;
+            const QString key = canonicalSearchUrl(urlStr);
+            if (seen.contains(key)) continue;
+            seen.insert(key);
+            if (merged.size() >= cap) {
+                if (truncatedOut) *truncatedOut = true;
+                return merged;
+            }
+            merged.append(item);
+        }
+    }
+    return merged;
+}
+
 QJsonArray AiWebTools::parseOpenverseImagesJson(const QByteArray &raw, int maxResults)
 {
     QJsonArray out;
@@ -1308,8 +1811,27 @@ QJsonObject AiWebTools::searchImages(const QJsonObject &args)
         }
     };
 
-    // 1. Optional configured commercial/corporate providers (Tavily / Brave / SearXNG)
-    if (cfg.provider == QStringLiteral("tavily") && !cfg.apiKey.isEmpty()) {
+    // 1. Optional configured commercial/corporate providers (Serper / Tavily / Brave / SearXNG)
+    if (cfg.provider == QStringLiteral("serper") && !cfg.apiKey.isEmpty()) {
+        const bool useEn = cfg.searchLanguage.startsWith(QLatin1String("en"), Qt::CaseInsensitive) && !queryHasCyrillic(query);
+        QJsonObject reqObj{
+            {"q", query},
+            {"gl", useEn ? QStringLiteral("us") : QStringLiteral("ru")},
+            {"hl", useEn ? QStringLiteral("en") : QStringLiteral("ru")},
+            {"num", maxResults}
+        };
+        const WebHttpReply rep = httpRequestSync(
+            QStringLiteral("POST"), QStringLiteral("https://google.serper.dev/images"),
+            {{"Content-Type", "application/json"}, {"Accept", "application/json"}, {"X-API-KEY", cfg.apiKey}},
+            QJsonDocument(reqObj).toJson(QJsonDocument::Compact), cfg.ignoreSslErrors);
+        if (rep.ok && rep.statusCode >= 200 && rep.statusCode < 300) {
+            const QJsonArray batch = parseSerperImagesJson(rep.body, maxResults);
+            if (!batch.isEmpty()) {
+                providersUsed << QStringLiteral("serper");
+                appendUnique(batch, true);
+            }
+        }
+    } else if (cfg.provider == QStringLiteral("tavily") && !cfg.apiKey.isEmpty()) {
         QJsonObject reqObj{
             {"api_key", cfg.apiKey},
             {"query", query},
@@ -1377,9 +1899,8 @@ QJsonObject AiWebTools::searchImages(const QJsonObject &args)
             }
         }
     } else if (cfg.provider == QStringLiteral("searxng") && !cfg.customEndpoint.isEmpty()) {
-        QString base = cfg.customEndpoint.trimmed();
-        while (base.endsWith('/')) base.chop(1);
-        QUrl u(base + QStringLiteral("/search"));
+        const QString searchUrl = normalizeSearxngEndpoint(cfg.customEndpoint);
+        QUrl u(searchUrl);
         QUrlQuery q;
         q.addQueryItem(QStringLiteral("q"), query);
         q.addQueryItem(QStringLiteral("categories"), QStringLiteral("images"));
@@ -1540,14 +2061,592 @@ QJsonObject AiWebTools::searchImages(const QJsonObject &args)
     return makeOk(out);
 }
 
+namespace {
+
+bool domainMatchesWhitelist(const QString &host, const QStringList &whitelist)
+{
+    if (whitelist.isEmpty()) return true;
+    const QString h = host.trimmed().toLower();
+    for (const QString &d : whitelist) {
+        if (h == d || h.endsWith(QStringLiteral(".") + d)) return true;
+    }
+    return false;
+}
+
+struct SingleWebQueryOutcome {
+    bool ok = false;
+    QString error;
+    QString effectiveQuery;
+    QString engineUsed;
+    QString answer;
+    QString fallbackNote;
+    QJsonArray results;
+};
+
+SingleWebQueryOutcome executeSingleWebQuery(const QString &rawQuery,
+                                            const QString &site,
+                                            bool useEnglishSearch,
+                                            int maxResults,
+                                            bool allowWikiFallback,
+                                            const QStringList &whitelist,
+                                            const AiWebSearchConfig &cfg,
+                                            const AiProviderProfile *overrideLlmProfile)
+{
+    SingleWebQueryOutcome out;
+    const QString provider = cfg.provider.trimmed().toLower().isEmpty()
+        ? QStringLiteral("duckduckgo")
+        : cfg.provider.trimmed().toLower();
+    out.engineUsed = provider;
+
+    QString query = rawQuery.trimmed();
+    if (!site.isEmpty()) {
+        if (!domainMatchesWhitelist(site, whitelist)) {
+            out.error = QStringLiteral("Сайт «%1» не входит в разрешённый белый список доменов.").arg(site);
+            return out;
+        }
+        if (!query.contains(QStringLiteral("site:"), Qt::CaseInsensitive)) {
+            query = QStringLiteral("site:%1 %2").arg(site, query);
+        }
+    } else if (!whitelist.isEmpty() && whitelist.size() <= 3 && !query.contains(QStringLiteral("site:"), Qt::CaseInsensitive)) {
+        QStringList siteOr;
+        for (const QString &d : whitelist) siteOr << (QStringLiteral("site:") + d);
+        query = QStringLiteral("(%1) %2").arg(siteOr.join(QStringLiteral(" OR ")), query);
+    }
+    out.effectiveQuery = query;
+
+    auto filterAllowed = [&](const QJsonArray &rawArr) -> QJsonArray {
+        QJsonArray filtered;
+        for (const QJsonValue &rv : rawArr) {
+            if (filtered.size() >= maxResults) break;
+            const QJsonObject ro = rv.toObject();
+            const QString u = ro.value(QStringLiteral("url")).toString();
+            const QString dom = ro.value(QStringLiteral("domain")).toString(QUrl(u).host()).toLower();
+            if (!domainMatchesWhitelist(dom, whitelist)) continue;
+            filtered.append(ro);
+        }
+        return filtered;
+    };
+
+    // 1. Serper.dev (Google Search JSON API)
+    if (provider == QLatin1String("serper")) {
+        if (cfg.apiKey.trimmed().isEmpty()) {
+            out.error = QStringLiteral("Для провайдера Serper не указан API-ключ. Получите ключ на serper.dev и укажите его в Настройках ИИ.");
+            return out;
+        }
+        const QJsonObject reqObj{
+            {"q", query},
+            {"gl", useEnglishSearch ? QStringLiteral("us") : QStringLiteral("ru")},
+            {"hl", useEnglishSearch ? QStringLiteral("en") : QStringLiteral("ru")},
+            {"num", maxResults}
+        };
+        const WebHttpReply rep = httpRequestSync(
+            QStringLiteral("POST"),
+            QStringLiteral("https://google.serper.dev/search"),
+            {{"Content-Type", "application/json"}, {"Accept", "application/json"}, {"X-API-KEY", cfg.apiKey.trimmed()}},
+            QJsonDocument(reqObj).toJson(QJsonDocument::Compact),
+            cfg.ignoreSslErrors);
+        if (!rep.ok) { out.error = rep.error; return out; }
+        if (rep.statusCode < 200 || rep.statusCode >= 300) {
+            out.error = QStringLiteral("Serper HTTP %1: %2").arg(rep.statusCode).arg(QString::fromUtf8(rep.body.left(400)));
+            return out;
+        }
+        out.results = filterAllowed(AiWebTools::parseSerperSearchJson(rep.body, maxResults * 2, &out.answer));
+        out.ok = true;
+        return out;
+    }
+
+    // 2. Tavily API
+    if (provider == QLatin1String("tavily")) {
+        if (cfg.apiKey.trimmed().isEmpty()) {
+            out.error = QStringLiteral("Для провайдера Tavily не указан API-ключ. Укажите tvly-... в Настройках ИИ.");
+            return out;
+        }
+        QJsonObject reqObj{
+            {"api_key", cfg.apiKey.trimmed()},
+            {"query", query},
+            {"max_results", maxResults},
+            {"include_answer", true},
+            {"search_depth", QStringLiteral("basic")}
+        };
+        if (!whitelist.isEmpty()) {
+            QJsonArray inc;
+            for (const QString &d : whitelist) inc.append(d);
+            reqObj.insert("include_domains", inc);
+        }
+        const WebHttpReply rep = httpRequestSync(
+            QStringLiteral("POST"),
+            QStringLiteral("https://api.tavily.com/search"),
+            {{"Content-Type", "application/json"}, {"Accept", "application/json"}},
+            QJsonDocument(reqObj).toJson(QJsonDocument::Compact),
+            cfg.ignoreSslErrors);
+        if (!rep.ok) { out.error = rep.error; return out; }
+        if (rep.statusCode < 200 || rep.statusCode >= 300) {
+            out.error = QStringLiteral("Tavily HTTP %1: %2").arg(rep.statusCode).arg(QString::fromUtf8(rep.body.left(400)));
+            return out;
+        }
+        const QJsonObject root = QJsonDocument::fromJson(rep.body).object();
+        out.answer = root.value("answer").toString().trimmed();
+        QJsonArray parsed;
+        for (const QJsonValue &rv : root.value("results").toArray()) {
+            const QJsonObject ro = rv.toObject();
+            const QString u = ro.value("url").toString();
+            const QString dom = QUrl(u).host().toLower();
+            parsed.append(QJsonObject{
+                {"title", ro.value("title").toString()},
+                {"url", u},
+                {"domain", dom},
+                {"snippet", ro.value("content").toString().left(500)}
+            });
+        }
+        out.results = filterAllowed(parsed);
+        out.ok = true;
+        return out;
+    }
+
+    // 3. Brave Search API
+    if (provider == QLatin1String("brave")) {
+        if (cfg.apiKey.trimmed().isEmpty()) {
+            out.error = QStringLiteral("Для провайдера Brave Search не указан API-ключ. Укажите BSA... в Настройках ИИ.");
+            return out;
+        }
+        QUrl u(QStringLiteral("https://api.search.brave.com/res/v1/web/search"));
+        QUrlQuery q;
+        q.addQueryItem(QStringLiteral("q"), query);
+        q.addQueryItem(QStringLiteral("count"), QString::number(maxResults));
+        u.setQuery(q);
+        const WebHttpReply rep = httpRequestSync(
+            QStringLiteral("GET"), u.toString(QUrl::FullyEncoded),
+            {{"Accept", "application/json"}, {"X-Subscription-Token", cfg.apiKey.trimmed()}},
+            {}, cfg.ignoreSslErrors);
+        if (!rep.ok) { out.error = rep.error; return out; }
+        if (rep.statusCode < 200 || rep.statusCode >= 300) {
+            out.error = QStringLiteral("Brave Search HTTP %1: %2").arg(rep.statusCode).arg(QString::fromUtf8(rep.body.left(400)));
+            return out;
+        }
+        const QJsonObject root = QJsonDocument::fromJson(rep.body).object();
+        QJsonArray parsed;
+        for (const QJsonValue &rv : root.value("web").toObject().value("results").toArray()) {
+            const QJsonObject ro = rv.toObject();
+            const QString urlStr = ro.value("url").toString();
+            const QString dom = QUrl(urlStr).host().toLower();
+            parsed.append(QJsonObject{
+                {"title", ro.value("title").toString()},
+                {"url", urlStr},
+                {"domain", dom},
+                {"snippet", ro.value("description").toString()}
+            });
+        }
+        out.results = filterAllowed(parsed);
+        out.ok = true;
+        return out;
+    }
+
+    // 4. Yandex Cloud Search API v2
+    if (provider == QLatin1String("yandex")) {
+        const QString key = cfg.apiKey.trimmed();
+        const QString folderId = cfg.folderId.trimmed();
+        if (key.isEmpty() || folderId.isEmpty()) {
+            out.error = QStringLiteral(
+                "Для Yandex Search API v2 требуются оба поля: API-ключ (или IAM-токен) и Folder ID Яндекс Облака. "
+                "Заполните их в Настройках ИИ → Сеть и веб-поиск.");
+            return out;
+        }
+        const QString endpoint = cfg.customEndpoint.trimmed().isEmpty()
+            ? QStringLiteral("https://searchapi.api.cloud.yandex.net/v2/web/search")
+            : cfg.customEndpoint.trimmed();
+        QString authHdr;
+        if (key.startsWith(QStringLiteral("Bearer "), Qt::CaseInsensitive) ||
+            key.startsWith(QStringLiteral("Api-Key "), Qt::CaseInsensitive)) {
+            authHdr = key;
+        } else if (key.startsWith(QStringLiteral("t1."))) {
+            authHdr = QStringLiteral("Bearer ") + key;
+        } else {
+            authHdr = QStringLiteral("Api-Key ") + key;
+        }
+        const QJsonObject reqObj{
+            {"folderId", folderId},
+            {"query", QJsonObject{
+                {"searchType", useEnglishSearch ? QStringLiteral("SEARCH_TYPE_COM") : QStringLiteral("SEARCH_TYPE_RU")},
+                {"queryText", query}
+            }},
+            {"responseFormat", QStringLiteral("FORMAT_XML")}
+        };
+        const WebHttpReply rep = httpRequestSync(
+            QStringLiteral("POST"), endpoint,
+            {{"Content-Type", "application/json"}, {"Accept", "application/json"}, {"Authorization", authHdr}},
+            QJsonDocument(reqObj).toJson(QJsonDocument::Compact),
+            cfg.ignoreSslErrors);
+        if (!rep.ok) { out.error = rep.error; return out; }
+        if (rep.statusCode < 200 || rep.statusCode >= 300) {
+            out.error = QStringLiteral("Yandex Search API HTTP %1: %2").arg(rep.statusCode).arg(QString::fromUtf8(rep.body.left(400)));
+            return out;
+        }
+        out.results = filterAllowed(AiWebTools::parseYandexSearchResponse(rep.body, maxResults * 2));
+        out.ok = true;
+        return out;
+    }
+
+    // 5. SearXNG (self-hosted corporate search)
+    if (provider == QLatin1String("searxng")) {
+        const QString searchUrl = AiWebTools::normalizeSearxngEndpoint(cfg.customEndpoint);
+        if (searchUrl.isEmpty()) {
+            out.error = QStringLiteral("Для провайдера SearXNG не указан URL инстанса. Укажите адрес (например, https://searxng.company.local) в Настройках ИИ.");
+            return out;
+        }
+        QUrl u(searchUrl);
+        QUrlQuery q;
+        q.addQueryItem(QStringLiteral("q"), query);
+        q.addQueryItem(QStringLiteral("format"), QStringLiteral("json"));
+        q.addQueryItem(QStringLiteral("language"), useEnglishSearch ? QStringLiteral("en-US") : QStringLiteral("ru-RU"));
+        u.setQuery(q);
+        const WebHttpReply rep = httpRequestSync(
+            QStringLiteral("GET"), u.toString(QUrl::FullyEncoded),
+            {{"Accept", "application/json"}}, {}, cfg.ignoreSslErrors);
+        if (!rep.ok) { out.error = rep.error; return out; }
+        if (rep.statusCode < 200 || rep.statusCode >= 300) {
+            out.error = QStringLiteral("SearXNG HTTP %1: %2").arg(rep.statusCode).arg(QString::fromUtf8(rep.body.left(400)));
+            return out;
+        }
+        const QJsonObject root = QJsonDocument::fromJson(rep.body).object();
+        QJsonArray parsed;
+        for (const QJsonValue &rv : root.value("results").toArray()) {
+            const QJsonObject ro = rv.toObject();
+            const QString urlStr = ro.value("url").toString();
+            const QString dom = QUrl(urlStr).host().toLower();
+            parsed.append(QJsonObject{
+                {"title", ro.value("title").toString()},
+                {"url", urlStr},
+                {"domain", dom},
+                {"snippet", ro.value("content").toString().left(500)}
+            });
+        }
+        out.results = filterAllowed(parsed);
+        out.ok = true;
+        return out;
+    }
+
+    // 6. Vendor-neutral native LLM web search (active API-key profile: Gemini / OpenAI / Anthropic / OpenRouter)
+    if (provider == QLatin1String("llm_native")) {
+        const AiProviderProfile llm = overrideLlmProfile ? *overrideLlmProfile : AiWebTools::activeLlmProfile();
+        const QString pName = AiLlmClient::providerTypeName(llm.provider);
+        const QString apiKey = llm.apiKey.trimmed();
+        const bool supportedType =
+            llm.provider == AiProviderType::GoogleGemini ||
+            llm.provider == AiProviderType::OpenAI ||
+            llm.provider == AiProviderType::AnthropicClaude ||
+            llm.provider == AiProviderType::OpenRouter;
+        if (!supportedType || apiKey.isEmpty()) {
+            out.error = QStringLiteral(
+                "Режим «Поиск через активного провайдера LLM» не поддерживается для текущего профиля «%1»%2. "
+                "Он работает с API-ключами Google Gemini, OpenAI, Anthropic Claude или OpenRouter. "
+                "Для CLI-подписок, Ollama и других провайдеров выберите Serper.dev, Tavily, Brave, Yandex Search API или SearXNG в Настройках ИИ.")
+                .arg(llm.displayName.isEmpty() ? pName : llm.displayName,
+                     apiKey.isEmpty() && supportedType ? QStringLiteral(" (пустой API-ключ)") : QString());
+            return out;
+        }
+
+        const QString prompt = QStringLiteral(
+            "Perform a live web search for the query below and provide a concise factual summary with authoritative sources.\n"
+            "Query: %1").arg(query);
+
+        WebHttpReply rep;
+        QJsonArray parsed;
+        if (llm.provider == AiProviderType::GoogleGemini) {
+            out.engineUsed = QStringLiteral("llm_native:gemini");
+            QString base = llm.baseUrl.trimmed();
+            if (base.isEmpty()) base = QStringLiteral("https://generativelanguage.googleapis.com/v1beta");
+            while (base.endsWith(QLatin1Char('/'))) base.chop(1);
+            if (base.endsWith(QStringLiteral("/openai"), Qt::CaseInsensitive)) {
+                base.chop(7);
+                while (base.endsWith(QLatin1Char('/'))) base.chop(1);
+            }
+            QString model = llm.model.trimmed();
+            if (model.isEmpty()) model = QStringLiteral("gemini-2.5-flash");
+            if (model.startsWith(QStringLiteral("models/"), Qt::CaseInsensitive)) model.remove(0, 7);
+            const QString endpoint = QStringLiteral("%1/models/%2:generateContent").arg(base, model);
+            const QJsonObject body{
+                {"contents", QJsonArray{QJsonObject{
+                    {"parts", QJsonArray{QJsonObject{{"text", prompt}}}}
+                }}},
+                {"tools", QJsonArray{QJsonObject{{"google_search", QJsonObject{}}}}}
+            };
+            rep = httpRequestSync(
+                QStringLiteral("POST"), endpoint,
+                {{"Content-Type", "application/json"}, {"Accept", "application/json"}, {"x-goog-api-key", apiKey}},
+                QJsonDocument(body).toJson(QJsonDocument::Compact),
+                llm.ignoreSslErrors || cfg.ignoreSslErrors, 30000);
+            if (rep.ok && rep.statusCode >= 200 && rep.statusCode < 300) {
+                parsed = AiWebTools::parseGeminiGroundingJson(rep.body, maxResults * 2, &out.answer);
+            }
+        } else if (llm.provider == AiProviderType::OpenAI) {
+            out.engineUsed = QStringLiteral("llm_native:openai");
+            QString base = llm.baseUrl.trimmed();
+            if (base.isEmpty()) base = QStringLiteral("https://api.openai.com/v1");
+            while (base.endsWith(QLatin1Char('/'))) base.chop(1);
+            if (base.endsWith(QStringLiteral("/chat/completions"), Qt::CaseInsensitive)) {
+                base.chop(17);
+                while (base.endsWith(QLatin1Char('/'))) base.chop(1);
+            }
+            const QString endpoint = base.endsWith(QStringLiteral("/responses"), Qt::CaseInsensitive)
+                ? base
+                : (base + QStringLiteral("/responses"));
+            const QString model = llm.model.trimmed().isEmpty() ? QStringLiteral("gpt-4o-mini") : llm.model.trimmed();
+            const QJsonObject body{
+                {"model", model},
+                {"tools", QJsonArray{QJsonObject{{"type", QStringLiteral("web_search")}}}},
+                {"include", QJsonArray{QStringLiteral("web_search_call.action.sources")}},
+                {"input", prompt}
+            };
+            rep = httpRequestSync(
+                QStringLiteral("POST"), endpoint,
+                {{"Content-Type", "application/json"}, {"Accept", "application/json"}, {"Authorization", QStringLiteral("Bearer ") + apiKey}},
+                QJsonDocument(body).toJson(QJsonDocument::Compact),
+                llm.ignoreSslErrors || cfg.ignoreSslErrors, 30000);
+            if (rep.ok && rep.statusCode >= 200 && rep.statusCode < 300) {
+                parsed = AiWebTools::parseOpenAiResponsesSearchJson(rep.body, maxResults * 2, &out.answer);
+            }
+        } else if (llm.provider == AiProviderType::AnthropicClaude) {
+            out.engineUsed = QStringLiteral("llm_native:anthropic");
+            QString base = llm.baseUrl.trimmed();
+            if (base.isEmpty()) base = QStringLiteral("https://api.anthropic.com/v1");
+            while (base.endsWith(QLatin1Char('/'))) base.chop(1);
+            const QString endpoint = base.endsWith(QStringLiteral("/messages"), Qt::CaseInsensitive)
+                ? base
+                : (base + QStringLiteral("/messages"));
+            const QString model = llm.model.trimmed().isEmpty() ? QStringLiteral("claude-sonnet-4-5") : llm.model.trimmed();
+            const QJsonObject body{
+                {"model", model},
+                {"max_tokens", 2048},
+                {"tools", QJsonArray{QJsonObject{
+                    {"type", QStringLiteral("web_search_20250305")},
+                    {"name", QStringLiteral("web_search")},
+                    {"max_uses", 3}
+                }}},
+                {"messages", QJsonArray{QJsonObject{{"role", QStringLiteral("user")}, {"content", prompt}}}}
+            };
+            rep = httpRequestSync(
+                QStringLiteral("POST"), endpoint,
+                {{"Content-Type", "application/json"}, {"Accept", "application/json"},
+                 {"x-api-key", apiKey}, {"anthropic-version", QStringLiteral("2023-06-01")}},
+                QJsonDocument(body).toJson(QJsonDocument::Compact),
+                llm.ignoreSslErrors || cfg.ignoreSslErrors, 30000);
+            if (rep.ok && rep.statusCode >= 200 && rep.statusCode < 300) {
+                parsed = AiWebTools::parseAnthropicWebSearchJson(rep.body, maxResults * 2, &out.answer);
+            }
+        } else if (llm.provider == AiProviderType::OpenRouter) {
+            out.engineUsed = QStringLiteral("llm_native:openrouter");
+            QString base = llm.baseUrl.trimmed();
+            if (base.isEmpty()) base = QStringLiteral("https://openrouter.ai/api/v1");
+            while (base.endsWith(QLatin1Char('/'))) base.chop(1);
+            const QString endpoint = base.endsWith(QStringLiteral("/chat/completions"), Qt::CaseInsensitive)
+                ? base
+                : (base + QStringLiteral("/chat/completions"));
+            const QString model = llm.model.trimmed().isEmpty() ? QStringLiteral("openai/gpt-4o-mini") : llm.model.trimmed();
+            const QJsonObject body{
+                {"model", model},
+                {"plugins", QJsonArray{QJsonObject{{"id", QStringLiteral("web")}, {"max_results", maxResults}}}},
+                {"messages", QJsonArray{QJsonObject{{"role", QStringLiteral("user")}, {"content", prompt}}}}
+            };
+            rep = httpRequestSync(
+                QStringLiteral("POST"), endpoint,
+                {{"Content-Type", "application/json"}, {"Accept", "application/json"}, {"Authorization", QStringLiteral("Bearer ") + apiKey}},
+                QJsonDocument(body).toJson(QJsonDocument::Compact),
+                llm.ignoreSslErrors || cfg.ignoreSslErrors, 30000);
+            if (rep.ok && rep.statusCode >= 200 && rep.statusCode < 300) {
+                parsed = AiWebTools::parseOpenRouterWebSearchJson(rep.body, maxResults * 2, &out.answer);
+            }
+        }
+
+        if (!rep.ok) { out.error = rep.error; return out; }
+        if (rep.statusCode < 200 || rep.statusCode >= 300) {
+            out.error = QStringLiteral("%1 HTTP %2: %3")
+                            .arg(out.engineUsed)
+                            .arg(rep.statusCode)
+                            .arg(QString::fromUtf8(rep.body.left(400)));
+            return out;
+        }
+        out.results = filterAllowed(parsed);
+        if (out.results.isEmpty() && (!whitelist.isEmpty() || out.answer.isEmpty())) {
+            out.error = QStringLiteral("%1 не вернул источников, соответствующих запросу%2.")
+                            .arg(out.engineUsed,
+                                 whitelist.isEmpty() ? QString() : QStringLiteral(" и белому списку доменов"));
+            return out;
+        }
+        out.ok = true;
+        return out;
+    }
+
+    // 7. Default zero-key scraping chain (DuckDuckGo Lite/HTML + Bing RSS).
+    //    NO silent Wikipedia fallback: only run Wikipedia when allow_wikipedia_fallback=true.
+    out.engineUsed = QStringLiteral("duckduckgo_lite");
+    QUrl ul(QStringLiteral("https://lite.duckduckgo.com/lite/"));
+    QUrlQuery ql;
+    ql.addQueryItem(QStringLiteral("q"), query);
+    ql.addQueryItem(QStringLiteral("kl"), useEnglishSearch ? QStringLiteral("en-us") : QStringLiteral("ru-ru"));
+    ul.setQuery(ql);
+
+    const WebHttpReply rep = httpRequestSync(
+        QStringLiteral("GET"), ul.toString(QUrl::FullyEncoded),
+        {{"Accept", "text/html,application/xhtml+xml"}, {"Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8"}},
+        {}, cfg.ignoreSslErrors, 15000);
+
+    QJsonArray rawResults;
+    if (rep.ok && rep.statusCode == 200) {
+        rawResults = AiWebTools::parseDuckDuckGoHtml(AiWebTools::decodeHtmlBytes(rep.body, rep.contentType), maxResults * 2);
+    }
+    int lastDdgStatus = rep.ok ? rep.statusCode : 0;
+
+    if (rawResults.isEmpty() && rep.ok && rep.statusCode == 200 && !AiToolCancellation::isCancelled()) {
+        QUrl u(QStringLiteral("https://html.duckduckgo.com/html/"));
+        QUrlQuery q;
+        q.addQueryItem(QStringLiteral("q"), query);
+        q.addQueryItem(QStringLiteral("kl"), useEnglishSearch ? QStringLiteral("en-us") : QStringLiteral("ru-ru"));
+        u.setQuery(q);
+        const WebHttpReply rep2 = httpRequestSync(
+            QStringLiteral("GET"), u.toString(QUrl::FullyEncoded),
+            {{"Accept", "text/html,application/xhtml+xml"}, {"Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8"}},
+            {}, cfg.ignoreSslErrors, 15000);
+        if (rep2.ok && rep2.statusCode == 200) {
+            rawResults = AiWebTools::parseDuckDuckGoHtml(AiWebTools::decodeHtmlBytes(rep2.body, rep2.contentType), maxResults * 2);
+            if (!rawResults.isEmpty()) out.engineUsed = QStringLiteral("duckduckgo");
+        } else if (rep2.ok) {
+            lastDdgStatus = rep2.statusCode;
+        }
+    }
+    out.results = filterAllowed(rawResults);
+
+    // Secondary free web search engine: Bing RSS feed
+    if (out.results.isEmpty() && !AiToolCancellation::isCancelled()) {
+        auto queryBingRss = [&](const QString &bq) -> QJsonArray {
+            QUrl bu(QStringLiteral("https://www.bing.com/search"));
+            QUrlQuery bqq;
+            bqq.addQueryItem(QStringLiteral("q"), bq);
+            bqq.addQueryItem(QStringLiteral("format"), QStringLiteral("rss"));
+            bqq.addQueryItem(QStringLiteral("setlang"), useEnglishSearch ? QStringLiteral("en") : QStringLiteral("ru"));
+            bqq.addQueryItem(QStringLiteral("mkt"), useEnglishSearch ? QStringLiteral("en-US") : QStringLiteral("ru-RU"));
+            bu.setQuery(bqq);
+            const WebHttpReply brep = httpRequestSync(
+                QStringLiteral("GET"), bu.toString(QUrl::FullyEncoded),
+                {{"Accept", "application/rss+xml, application/xml, text/xml"}, {"Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8"}},
+                {}, cfg.ignoreSslErrors, 15000);
+            if (brep.ok && brep.statusCode == 200) {
+                return AiWebTools::parseBingRssXml(brep.body, maxResults * 2);
+            }
+            return {};
+        };
+
+        QJsonArray bingRaw = queryBingRss(query);
+        if (bingRaw.isEmpty() && query != rawQuery.trimmed() && !AiToolCancellation::isCancelled()) {
+            bingRaw = queryBingRss(rawQuery.trimmed());
+        }
+        QJsonArray siteFiltered;
+        for (const QJsonValue &rv : bingRaw) {
+            const QJsonObject ro = rv.toObject();
+            const QString dom = ro.value("domain").toString().toLower();
+            if (!site.isEmpty() && dom != site && !dom.endsWith(QLatin1Char('.') + site)) continue;
+            siteFiltered.append(ro);
+        }
+        out.results = filterAllowed(siteFiltered);
+        if (out.results.isEmpty() && !site.isEmpty() && !bingRaw.isEmpty()) {
+            out.results = filterAllowed(bingRaw);
+            if (!out.results.isEmpty()) {
+                out.fallbackNote = QStringLiteral(
+                    "По точному фильтру site:%1 поисковик не выдал страниц; показаны релевантные результаты из открытого веба (Bing).").arg(site);
+            }
+        }
+        if (!out.results.isEmpty()) {
+            out.engineUsed = QStringLiteral("bing_rss");
+        }
+    }
+
+    // Explicit-only Wikipedia fallback (never triggered silently!)
+    if (out.results.isEmpty() && allowWikiFallback && site.isEmpty() && !AiToolCancellation::isCancelled()) {
+        const QStringList langs = (useEnglishSearch || !queryHasCyrillic(rawQuery))
+            ? QStringList{QStringLiteral("en"), QStringLiteral("ru")}
+            : QStringList{QStringLiteral("ru"), QStringLiteral("en")};
+        QStringList usedLangs;
+        for (const QString &lang : langs) {
+            if (out.results.size() >= maxResults || AiToolCancellation::isCancelled()) break;
+            const QString wikiHost = QStringLiteral("%1.wikipedia.org").arg(lang);
+            if (!domainMatchesWhitelist(wikiHost, whitelist)) continue;
+            QUrl wu(QStringLiteral("https://%1/w/api.php").arg(wikiHost));
+            QUrlQuery wq;
+            wq.addQueryItem(QStringLiteral("action"), QStringLiteral("query"));
+            wq.addQueryItem(QStringLiteral("list"), QStringLiteral("search"));
+            wq.addQueryItem(QStringLiteral("srsearch"), rawQuery.trimmed());
+            wq.addQueryItem(QStringLiteral("srlimit"), QString::number(maxResults));
+            wq.addQueryItem(QStringLiteral("format"), QStringLiteral("json"));
+            wu.setQuery(wq);
+            const WebHttpReply wrep = httpRequestSync(
+                QStringLiteral("GET"), wu.toString(QUrl::FullyEncoded),
+                {{"Accept", "application/json"}}, {}, cfg.ignoreSslErrors, 15000);
+            if (wrep.ok && wrep.statusCode == 200) {
+                const QJsonArray wres = AiWebTools::parseWikipediaSearchJson(wrep.body, lang, maxResults - out.results.size());
+                if (!wres.isEmpty()) {
+                    usedLangs << (QStringLiteral("wikipedia_") + lang);
+                    for (const QJsonValue &wv : wres) out.results.append(wv);
+                }
+            }
+        }
+        if (!usedLangs.isEmpty()) {
+            out.engineUsed = usedLangs.join(QStringLiteral("+"));
+            out.fallbackNote = QStringLiteral(
+                "Бесплатный поиск (DuckDuckGo HTTP %1 / Bing RSS) не вернул результатов; выполнен явно запрошенный резервный поиск по Wikipedia (%2).")
+                .arg(lastDdgStatus)
+                .arg(out.engineUsed);
+            out.ok = true;
+            return out;
+        }
+    }
+
+    if (out.results.isEmpty()) {
+        if (!rep.ok) {
+            out.error = rep.error;
+            return out;
+        }
+        const QString statusInfo = (lastDdgStatus > 0)
+            ? QStringLiteral("DuckDuckGo вернул HTTP %1 (вероятно, антибот-проверка)").arg(lastDdgStatus)
+            : QStringLiteral("DuckDuckGo не вернул результатов");
+        out.error = QStringLiteral(
+            "%1, и Bing RSS не дал результатов. Подмена выдачи статьями Wikipedia отключена. "
+            "Для стабильного поиска настройте Serper.dev (Google), Tavily, Brave, Yandex Search API v2, SearXNG "
+            "или режим «Поиск через активного провайдера LLM» в Настройках ИИ → Сеть и веб-поиск, "
+            "либо откройте известную страницу напрямую через fetch_web_page.")
+            .arg(statusInfo);
+        return out;
+    }
+
+    out.ok = true;
+    return out;
+}
+
+} // namespace
+
 QJsonObject AiWebTools::webSearch(const QJsonObject &args)
+{
+    return webSearchWithConfig(args, config(), nullptr);
+}
+
+QJsonObject AiWebTools::testWebSearch(const AiWebSearchConfig &overrideCfg,
+                                      const QString &query,
+                                      const AiProviderProfile *overrideLlmProfile)
+{
+    QJsonObject args{
+        {QStringLiteral("query"), query.trimmed().isEmpty() ? QStringLiteral("ГОСТ Р 21.101-2020") : query.trimmed()},
+        {QStringLiteral("max_results"), 5}
+    };
+    return webSearchWithConfig(args, overrideCfg, overrideLlmProfile);
+}
+
+QJsonObject AiWebTools::webSearchWithConfig(const QJsonObject &args,
+                                            const AiWebSearchConfig &cfg,
+                                            const AiProviderProfile *overrideLlmProfile)
 {
     const QString searchType = args.value("search_type").toString().trimmed().toLower();
     if (searchType == QLatin1String("images") || searchType == QLatin1String("image")) {
         return searchImages(args);
     }
 
-    const AiWebSearchConfig cfg = config();
     const QString probeUrl = (cfg.provider.compare(QLatin1String("searxng"), Qt::CaseInsensitive) == 0 &&
                               !cfg.customEndpoint.trimmed().isEmpty())
         ? cfg.customEndpoint.trimmed()
@@ -1568,297 +2667,142 @@ QJsonObject AiWebTools::webSearch(const QJsonObject &args)
         return dlpBlock;
     }
 
-    QString query = args.value("query").toString().trimmed();
-    if (query.isEmpty()) {
-        return makeError(QStringLiteral("Параметр query (поисковый запрос) обязателен."));
+    // Collect single `query` and/or batch `queries[]` (capped at 5 unique queries)
+    QStringList queries;
+    auto addUniqueQuery = [&](const QString &q) {
+        const QString clean = q.trimmed();
+        if (!clean.isEmpty() && !queries.contains(clean)) {
+            queries.append(clean);
+        }
+    };
+    if (args.value(QStringLiteral("queries")).isArray()) {
+        for (const QJsonValue &qv : args.value(QStringLiteral("queries")).toArray()) {
+            addUniqueQuery(qv.toString());
+        }
+    }
+    addUniqueQuery(args.value(QStringLiteral("query")).toString());
+    if (queries.isEmpty()) {
+        return makeError(QStringLiteral("Параметр query или queries (массив 1–5 поисковых запросов) обязателен."));
+    }
+    bool queriesTruncated = false;
+    if (queries.size() > 5) {
+        queries = queries.mid(0, 5);
+        queriesTruncated = true;
     }
 
-    const QString rawQuery = query;
     const QString site = args.value("site").toString().trimmed().toLower();
     const QString reqLangRaw = args.value("language").toString(cfg.searchLanguage).trimmed().toLower();
     const bool useEnglishSearch = reqLangRaw == QLatin1String("en") || reqLangRaw.startsWith(QLatin1String("en-"));
     const int maxResults = qBound(1, args.value("max_results").toInt(8), 15);
+    const bool allowWikiFallback = args.value(QStringLiteral("allow_wikipedia_fallback")).toBool(false);
     const QStringList whitelist = parseDomainList(cfg.allowedDomains);
 
-    if (!site.isEmpty()) {
-        if (!isDomainAllowed(site, whitelist)) {
-            return makeError(QStringLiteral("Сайт «%1» не входит в разрешённый белый список доменов.").arg(site));
+    if (queries.size() == 1) {
+        const SingleWebQueryOutcome single = executeSingleWebQuery(
+            queries.first(), site, useEnglishSearch, maxResults, allowWikiFallback, whitelist, cfg, overrideLlmProfile);
+        if (!single.ok) {
+            return makeError(single.error);
         }
-        if (!query.contains(QStringLiteral("site:"), Qt::CaseInsensitive)) {
-            query = QStringLiteral("site:%1 %2").arg(site, query);
-        }
-    } else if (!whitelist.isEmpty() && whitelist.size() <= 3 && !query.contains(QStringLiteral("site:"), Qt::CaseInsensitive)) {
-        QStringList siteOr;
-        for (const QString &d : whitelist) siteOr << (QStringLiteral("site:") + d);
-        query = QStringLiteral("(%1) %2").arg(siteOr.join(QStringLiteral(" OR ")), query);
-    }
-
-    QJsonArray results;
-    QString answerSummary;
-    QString fallbackNote;
-    QString engineUsed = cfg.provider;
-
-    // 1. Tavily API
-    if (cfg.provider == QStringLiteral("tavily") && !cfg.apiKey.isEmpty()) {
-        QJsonObject reqObj{
-            {"api_key", cfg.apiKey},
-            {"query", query},
-            {"max_results", maxResults},
-            {"include_answer", true},
-            {"search_depth", QStringLiteral("basic")}
+        QJsonObject out{
+            {"query", single.effectiveQuery},
+            {"provider", single.engineUsed},
+            {"results_count", single.results.size()},
+            {"count", single.results.size()},
+            {"results", single.results}
         };
-        if (!whitelist.isEmpty()) {
-            QJsonArray inc;
-            for (const QString &d : whitelist) inc.append(d);
-            reqObj.insert("include_domains", inc);
-        }
-        const WebHttpReply rep = httpRequestSync(
-            QStringLiteral("POST"),
-            QStringLiteral("https://api.tavily.com/search"),
-            {{"Content-Type", "application/json"}, {"Accept", "application/json"}},
-            QJsonDocument(reqObj).toJson(QJsonDocument::Compact),
-            cfg.ignoreSslErrors);
-        if (!rep.ok) return makeError(rep.error);
-        if (rep.statusCode < 200 || rep.statusCode >= 300) {
-            return makeError(QStringLiteral("Tavily HTTP %1: %2").arg(rep.statusCode).arg(QString::fromUtf8(rep.body.left(400))));
-        }
-        const QJsonObject root = QJsonDocument::fromJson(rep.body).object();
-        answerSummary = root.value("answer").toString().trimmed();
-        for (const QJsonValue &rv : root.value("results").toArray()) {
-            const QJsonObject ro = rv.toObject();
-            const QString u = ro.value("url").toString();
-            const QString dom = QUrl(u).host().toLower();
-            if (!isDomainAllowed(dom, whitelist)) continue;
-            results.append(QJsonObject{
-                {"title", ro.value("title").toString()},
-                {"url", u},
-                {"domain", dom},
-                {"snippet", ro.value("content").toString().left(500)}
+        if (!single.answer.isEmpty()) out.insert("answer", single.answer);
+        if (!single.fallbackNote.isEmpty()) out.insert("fallback_note", single.fallbackNote);
+        if (!whitelist.isEmpty()) out.insert("domain_whitelist_active", true);
+        if (queriesTruncated) out.insert("queries_truncated", true);
+        return makeOk(out);
+    }
+
+    // Parallel batch execution for 2..5 queries with inherited cancellation flag
+    std::atomic_bool *cancelFlag = AiToolCancellation::currentFlag();
+    const int n = queries.size();
+    QVector<SingleWebQueryOutcome> outcomes(n);
+    std::vector<std::unique_ptr<QThread>> threads;
+    threads.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        const QString qItem = queries.at(i);
+        auto *slot = &outcomes[i];
+        std::unique_ptr<QThread> th(QThread::create([=]() {
+            AiToolCancelScope scope(cancelFlag);
+            if (AiToolCancellation::isCancelled()) {
+                slot->ok = false;
+                slot->error = QStringLiteral("Веб-поиск отменён пользователем.");
+                return;
+            }
+            *slot = executeSingleWebQuery(
+                qItem, site, useEnglishSearch, maxResults, allowWikiFallback, whitelist, cfg, overrideLlmProfile);
+        }));
+        th->start();
+        threads.push_back(std::move(th));
+    }
+    for (auto &th : threads) {
+        th->wait();
+    }
+
+    if (AiToolCancellation::isCancelled()) {
+        return makeError(QStringLiteral("Веб-поиск отменён пользователем."));
+    }
+
+    QList<QJsonArray> perQueryResults;
+    QJsonArray perQueryCounts;
+    QJsonArray partialErrors;
+    QStringList enginesUsed;
+    QStringList answers;
+    QStringList fallbackNotes;
+    QString firstError;
+    int succeededCount = 0;
+
+    for (int i = 0; i < n; ++i) {
+        const SingleWebQueryOutcome &oc = outcomes[i];
+        if (!oc.ok) {
+            if (firstError.isEmpty()) firstError = oc.error;
+            partialErrors.append(QJsonObject{
+                {"query", queries.at(i)},
+                {"error", oc.error}
             });
+            perQueryCounts.append(0);
+            continue;
+        }
+        ++succeededCount;
+        perQueryResults.append(oc.results);
+        perQueryCounts.append(oc.results.size());
+        if (!oc.engineUsed.isEmpty() && !enginesUsed.contains(oc.engineUsed)) enginesUsed.append(oc.engineUsed);
+        if (!oc.answer.isEmpty()) {
+            answers.append(QStringLiteral("### %1\n%2").arg(queries.at(i), oc.answer));
+        }
+        if (!oc.fallbackNote.isEmpty() && !fallbackNotes.contains(oc.fallbackNote)) {
+            fallbackNotes.append(oc.fallbackNote);
         }
     }
-    // 2. Brave Search API
-    else if (cfg.provider == QStringLiteral("brave") && !cfg.apiKey.isEmpty()) {
-        QUrl u(QStringLiteral("https://api.search.brave.com/res/v1/web/search"));
-        QUrlQuery q;
-        q.addQueryItem(QStringLiteral("q"), query);
-        q.addQueryItem(QStringLiteral("count"), QString::number(maxResults));
-        u.setQuery(q);
-        const WebHttpReply rep = httpRequestSync(
-            QStringLiteral("GET"), u.toString(QUrl::FullyEncoded),
-            {{"Accept", "application/json"}, {"X-Subscription-Token", cfg.apiKey}},
-            {}, cfg.ignoreSslErrors);
-        if (!rep.ok) return makeError(rep.error);
-        if (rep.statusCode < 200 || rep.statusCode >= 300) {
-            return makeError(QStringLiteral("Brave Search HTTP %1: %2").arg(rep.statusCode).arg(QString::fromUtf8(rep.body.left(400))));
-        }
-        const QJsonObject root = QJsonDocument::fromJson(rep.body).object();
-        for (const QJsonValue &rv : root.value("web").toObject().value("results").toArray()) {
-            const QJsonObject ro = rv.toObject();
-            const QString urlStr = ro.value("url").toString();
-            const QString dom = QUrl(urlStr).host().toLower();
-            if (!isDomainAllowed(dom, whitelist)) continue;
-            results.append(QJsonObject{
-                {"title", ro.value("title").toString()},
-                {"url", urlStr},
-                {"domain", dom},
-                {"snippet", ro.value("description").toString()}
-            });
-        }
+
+    if (succeededCount == 0) {
+        return makeError(firstError.isEmpty() ? QStringLiteral("Ни один из поисковых запросов не вернул результатов.") : firstError);
     }
-    // 3. SearXNG (self-hosted corporate search)
-    else if (cfg.provider == QStringLiteral("searxng") && !cfg.customEndpoint.isEmpty()) {
-        QString base = cfg.customEndpoint.trimmed();
-        while (base.endsWith('/')) base.chop(1);
-        QUrl u(base + QStringLiteral("/search"));
-        QUrlQuery q;
-        q.addQueryItem(QStringLiteral("q"), query);
-        q.addQueryItem(QStringLiteral("format"), QStringLiteral("json"));
-        q.addQueryItem(QStringLiteral("language"), useEnglishSearch ? QStringLiteral("en-US") : QStringLiteral("ru-RU"));
-        u.setQuery(q);
-        const WebHttpReply rep = httpRequestSync(
-            QStringLiteral("GET"), u.toString(QUrl::FullyEncoded),
-            {{"Accept", "application/json"}}, {}, cfg.ignoreSslErrors);
-        if (!rep.ok) return makeError(rep.error);
-        if (rep.statusCode < 200 || rep.statusCode >= 300) {
-            return makeError(QStringLiteral("SearXNG HTTP %1: %2").arg(rep.statusCode).arg(QString::fromUtf8(rep.body.left(400))));
-        }
-        const QJsonObject root = QJsonDocument::fromJson(rep.body).object();
-        for (const QJsonValue &rv : root.value("results").toArray()) {
-            if (results.size() >= maxResults) break;
-            const QJsonObject ro = rv.toObject();
-            const QString urlStr = ro.value("url").toString();
-            const QString dom = QUrl(urlStr).host().toLower();
-            if (!isDomainAllowed(dom, whitelist)) continue;
-            results.append(QJsonObject{
-                {"title", ro.value("title").toString()},
-                {"url", urlStr},
-                {"domain", dom},
-                {"snippet", ro.value("content").toString().left(500)}
-            });
-        }
-    }
-    // 4. Default zero-key real web search chain:
-    //    (a) DuckDuckGo Lite (supports site: and Russian queries reliably over HTTP 200),
-    //    (b) DuckDuckGo HTML (if Lite returned empty without rate-limit),
-    //    (c) Microsoft Bing public RSS 2.0 search feed (real full-web search fallback when DDG is rate-limited/unavailable),
-    //    (d) Wikipedia MediaWiki API ONLY as last-resort fallback if both web search engines returned 0 results.
-    else {
-        engineUsed = QStringLiteral("duckduckgo_lite");
-        QUrl ul(QStringLiteral("https://lite.duckduckgo.com/lite/"));
-        QUrlQuery ql;
-        ql.addQueryItem(QStringLiteral("q"), query);
-        ql.addQueryItem(QStringLiteral("kl"), useEnglishSearch ? QStringLiteral("en-us") : QStringLiteral("ru-ru"));
-        ul.setQuery(ql);
 
-        WebHttpReply rep = httpRequestSync(
-            QStringLiteral("GET"), ul.toString(QUrl::FullyEncoded),
-            {{"Accept", "text/html,application/xhtml+xml"}, {"Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8"}},
-            {}, cfg.ignoreSslErrors, 15000);
-
-        QJsonArray rawResults;
-        if (rep.ok && rep.statusCode == 200) {
-            rawResults = parseDuckDuckGoHtml(decodeHtmlBytes(rep.body, rep.contentType), maxResults * 2);
-        }
-        int lastDdgStatus = rep.ok ? rep.statusCode : 0;
-
-        if (rawResults.isEmpty() && rep.ok && rep.statusCode == 200 && !AiToolCancellation::isCancelled()) {
-            QUrl u(QStringLiteral("https://html.duckduckgo.com/html/"));
-            QUrlQuery q;
-            q.addQueryItem(QStringLiteral("q"), query);
-            q.addQueryItem(QStringLiteral("kl"), QStringLiteral("ru-ru"));
-            u.setQuery(q);
-            const WebHttpReply rep2 = httpRequestSync(
-                QStringLiteral("GET"), u.toString(QUrl::FullyEncoded),
-                {{"Accept", "text/html,application/xhtml+xml"}, {"Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8"}},
-                {}, cfg.ignoreSslErrors, 15000);
-            if (rep2.ok && rep2.statusCode == 200) {
-                rawResults = parseDuckDuckGoHtml(decodeHtmlBytes(rep2.body, rep2.contentType), maxResults * 2);
-                if (!rawResults.isEmpty()) engineUsed = QStringLiteral("duckduckgo");
-            } else if (rep2.ok) {
-                lastDdgStatus = rep2.statusCode;
-            }
-        }
-        for (const QJsonValue &rv : rawResults) {
-            if (results.size() >= maxResults) break;
-            const QJsonObject ro = rv.toObject();
-            if (!isDomainAllowed(ro.value("domain").toString(), whitelist)) continue;
-            results.append(ro);
-        }
-
-        // Secondary real full-web search engine: Microsoft Bing public RSS 2.0 search feed
-        if (results.isEmpty() && !AiToolCancellation::isCancelled()) {
-            auto queryBingRss = [&](const QString &bq) -> QJsonArray {
-                QUrl bu(QStringLiteral("https://www.bing.com/search"));
-                QUrlQuery bqq;
-                bqq.addQueryItem(QStringLiteral("q"), bq);
-                bqq.addQueryItem(QStringLiteral("format"), QStringLiteral("rss"));
-                bqq.addQueryItem(QStringLiteral("setlang"), QStringLiteral("ru"));
-                bqq.addQueryItem(QStringLiteral("mkt"), QStringLiteral("ru-RU"));
-                bu.setQuery(bqq);
-                const WebHttpReply brep = httpRequestSync(
-                    QStringLiteral("GET"), bu.toString(QUrl::FullyEncoded),
-                    {{"Accept", "application/rss+xml, application/xml, text/xml"}, {"Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8"}},
-                    {}, cfg.ignoreSslErrors, 15000);
-                if (brep.ok && brep.statusCode == 200) {
-                    return parseBingRssXml(brep.body, maxResults * 2);
-                }
-                return {};
-            };
-
-            QJsonArray bingRaw = queryBingRss(query);
-            // Bing RSS often returns 0 items for strict `site:` queries; retry with clean query and enforce domain filter locally
-            if (bingRaw.isEmpty() && query != rawQuery && !AiToolCancellation::isCancelled()) {
-                bingRaw = queryBingRss(rawQuery);
-            }
-            for (const QJsonValue &rv : bingRaw) {
-                if (results.size() >= maxResults) break;
-                const QJsonObject ro = rv.toObject();
-                const QString dom = ro.value("domain").toString().toLower();
-                if (!site.isEmpty() && dom != site && !dom.endsWith(QLatin1Char('.') + site)) continue;
-                if (!isDomainAllowed(dom, whitelist)) continue;
-                results.append(ro);
-            }
-            // If strict site filter yielded 0 on Bing, return general web results (still honoring corporate whitelist) with a clear note
-            if (results.isEmpty() && !site.isEmpty() && !bingRaw.isEmpty()) {
-                for (const QJsonValue &rv : bingRaw) {
-                    if (results.size() >= maxResults) break;
-                    const QJsonObject ro = rv.toObject();
-                    if (!isDomainAllowed(ro.value("domain").toString(), whitelist)) continue;
-                    results.append(ro);
-                }
-                if (!results.isEmpty()) {
-                    fallbackNote = QStringLiteral("По точному фильтру site:%1 поисковик не выдал страниц; показаны релевантные результаты из открытого веба (Bing).").arg(site);
-                }
-            }
-            if (!results.isEmpty()) {
-                engineUsed = QStringLiteral("bing_rss");
-            }
-        }
-
-        // Last-resort encyclopedia fallback (MediaWiki API) ONLY if BOTH DuckDuckGo and Bing returned 0 results
-        if (results.isEmpty() && site.isEmpty() && !AiToolCancellation::isCancelled()) {
-            const QStringList langs = (useEnglishSearch || !queryHasCyrillic(rawQuery))
-                ? QStringList{QStringLiteral("en"), QStringLiteral("ru")}
-                : QStringList{QStringLiteral("ru"), QStringLiteral("en")};
-            QStringList usedLangs;
-            for (const QString &lang : langs) {
-                if (results.size() >= maxResults || AiToolCancellation::isCancelled()) break;
-                const QString wikiHost = QStringLiteral("%1.wikipedia.org").arg(lang);
-                if (!whitelist.isEmpty() && !isDomainAllowed(wikiHost, whitelist)) continue;
-                QUrl wu(QStringLiteral("https://%1/w/api.php").arg(wikiHost));
-                QUrlQuery wq;
-                wq.addQueryItem(QStringLiteral("action"), QStringLiteral("query"));
-                wq.addQueryItem(QStringLiteral("list"), QStringLiteral("search"));
-                wq.addQueryItem(QStringLiteral("srsearch"), rawQuery);
-                wq.addQueryItem(QStringLiteral("srlimit"), QString::number(maxResults));
-                wq.addQueryItem(QStringLiteral("format"), QStringLiteral("json"));
-                wu.setQuery(wq);
-                const WebHttpReply wrep = httpRequestSync(
-                    QStringLiteral("GET"), wu.toString(QUrl::FullyEncoded),
-                    {{"Accept", "application/json"}}, {}, cfg.ignoreSslErrors, 15000);
-                if (wrep.ok && wrep.statusCode == 200) {
-                    const QJsonArray wres = parseWikipediaSearchJson(wrep.body, lang, maxResults - results.size());
-                    if (!wres.isEmpty()) {
-                        usedLangs << (QStringLiteral("wikipedia_") + lang);
-                        for (const QJsonValue &wv : wres) results.append(wv);
-                    }
-                }
-            }
-            if (!usedLangs.isEmpty()) {
-                engineUsed = usedLangs.join(QStringLiteral("+"));
-                fallbackNote = QStringLiteral(
-                    "Поисковые системы DuckDuckGo (HTTP %1) и Bing временно не вернули результатов; выполнен резервный поиск по Wikipedia (%2). "
-                    "Для стабильного корпоративного поиска можно также настроить Tavily, Brave или SearXNG в Настройках ИИ.")
-                    .arg(lastDdgStatus)
-                    .arg(engineUsed);
-            } else if (!rep.ok) {
-                return makeError(rep.error);
-            } else if (lastDdgStatus == 403 || lastDdgStatus == 202 || lastDdgStatus == 429) {
-                fallbackNote = QStringLiteral(
-                    "DuckDuckGo вернул HTTP %1 и Bing не вернул результатов. "
-                    "Укажите провайдер Tavily, Brave или SearXNG в Настройках ИИ, либо откройте известную страницу напрямую через fetch_web_page.")
-                    .arg(lastDdgStatus);
-            }
-        } else if (results.isEmpty() && (lastDdgStatus == 403 || lastDdgStatus == 202 || lastDdgStatus == 429)) {
-            fallbackNote = QStringLiteral(
-                "DuckDuckGo вернул HTTP %1 при поиске по site:%2, а Bing не вернул результатов. "
-                "Укажите провайдер Tavily, Brave или SearXNG в Настройках ИИ, либо откройте известную страницу напрямую через fetch_web_page.")
-                .arg(lastDdgStatus)
-                .arg(site);
-        }
-    }
+    bool truncated = false;
+    const QJsonArray merged = mergeBatchSearchResults(perQueryResults, maxResults, &truncated);
+    QJsonArray qArr;
+    for (const QString &q : queries) qArr.append(q);
 
     QJsonObject out{
-        {"query", query},
-        {"provider", engineUsed},
-        {"results_count", results.size()},
-        {"count", results.size()},
-        {"results", results}
+        {"query", queries.join(QStringLiteral(" | "))},
+        {"queries", qArr},
+        {"per_query_counts", perQueryCounts},
+        {"provider", enginesUsed.isEmpty() ? cfg.provider : enginesUsed.join(QStringLiteral("+"))},
+        {"results_count", merged.size()},
+        {"count", merged.size()},
+        {"truncated", truncated},
+        {"results", merged}
     };
-    if (!answerSummary.isEmpty()) out.insert("answer", answerSummary);
-    if (!fallbackNote.isEmpty()) out.insert("fallback_note", fallbackNote);
+    if (!answers.isEmpty()) out.insert("answer", answers.join(QStringLiteral("\n\n")));
+    if (!fallbackNotes.isEmpty()) out.insert("fallback_note", fallbackNotes.join(QStringLiteral(" ")));
+    if (!partialErrors.isEmpty()) out.insert("partial_errors", partialErrors);
     if (!whitelist.isEmpty()) out.insert("domain_whitelist_active", true);
+    if (queriesTruncated) out.insert("queries_truncated", true);
     return makeOk(out);
 }
 
