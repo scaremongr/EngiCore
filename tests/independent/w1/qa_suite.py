@@ -19,9 +19,11 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -404,6 +406,236 @@ def verify_pdf_order(sizes: list[list[float]], expected_sizes: list[list[float]]
         if abs(g[0] - e[0]) > 0.5 or abs(g[1] - e[1]) > 0.5:
             return "FAIL", f"page {i + 1} size mismatch exp={e} got={g}"
     return "PASS", f"order matches {sizes}"
+
+
+# ---------------------------------------------------------------------------
+# Independent CTB/STB PIA Writer & CTM-aware PDF Vector Stroke Parser (W2-PLOT)
+# ---------------------------------------------------------------------------
+
+_CTB_LINEWEIGHTS_MM = [
+    0.00, 0.05, 0.09, 0.10, 0.13, 0.15, 0.18, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50,
+    0.53, 0.60, 0.65, 0.70, 0.80, 0.90, 1.00, 1.06, 1.20, 1.40, 1.58, 2.00, 2.11,
+]
+
+
+def write_minimal_pia_style(path: Path, kind: str, aci1_rgb: tuple[int, int, int] = (255, 0, 0), aci1_lw_mm: float = 0.70) -> None:
+    """Write a minimal valid AutoCAD PIAFILEVERSION_2.0 CTB/STB file independently via zlib."""
+    lw_idx = 0
+    for i, val in enumerate(_CTB_LINEWEIGHTS_MM):
+        if abs(val - aci1_lw_mm) < 0.005:
+            lw_idx = i
+            break
+    r, g, b = aci1_rgb
+    # Signed 32-bit AutoCAD true-color encoding 0xC2RRGGBB
+    raw_u32 = 0xC2000000 | (r << 16) | (g << 8) | b
+    color_i32 = raw_u32 - 0x100000000 if raw_u32 >= 0x80000000 else raw_u32
+
+    lines = [
+        'description="Independent QA plot style"',
+        "aci_table_available=TRUE",
+        "scale_factor=1.0",
+        "apply_factor=FALSE",
+        "custom_lineweight_display_units=0",
+        "aci_table{",
+        f' 0="Color_1"',
+        "}",
+        "plot_style{",
+        " 0{",
+        '  name="Color_1"',
+        '  localized_name="Color_1"',
+        '  description=""',
+        f"  color={color_i32}",
+        f"  mode_color={color_i32}",
+        "  color_policy=0",
+        "  physical_pen_number=0",
+        "  virtual_pen_number=0",
+        "  screen=100",
+        "  linepattern_size=0.5",
+        "  linetype=31",
+        "  adaptive_linetype=TRUE",
+        f"  lineweight={lw_idx}",
+        "  fill_style=73",
+        "  end_style=4",
+        "  join_style=5",
+        " }",
+        "}",
+        "custom_lineweight_table{",
+    ]
+    for i, val in enumerate(_CTB_LINEWEIGHTS_MM):
+        lines.append(f" {i}={val:.2f}")
+    lines.append("}")
+    raw = ("\r\n".join(lines) + "\r\n\0").encode("cp1252")
+    comp = zlib.compress(raw)
+    ver_tag = "STBVER1" if kind.lower() == "stb" else "CTBVER1"
+    prefix = f"PIAFILEVERSION_2.0,{ver_tag},compress\r\npmzlibcodec".encode("ascii")
+    assert len(prefix) == 48, f"bad PIA prefix len {len(prefix)}"
+    header = prefix + struct.pack("<III", zlib.adler32(comp) & 0xFFFFFFFF, len(raw), len(comp))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(header + comp)
+
+
+def _mat_mul(m1: list[float], m2: list[float]) -> list[float]:
+    """Compose PDF 2D affine matrices [a, b, c, d, e, f] (row-vector convention: p' = p * M2 * M1)."""
+    a1, b1, c1, d1, e1, f1 = m1
+    a2, b2, c2, d2, e2, f2 = m2
+    return [
+        a2 * a1 + b2 * c1,
+        a2 * b1 + b2 * d1,
+        c2 * a1 + d2 * c1,
+        c2 * b1 + d2 * d1,
+        e2 * a1 + f2 * c1 + e1,
+        e2 * b1 + f2 * d1 + f1,
+    ]
+
+
+def _mat_apply(m: list[float], x: float, y: float) -> tuple[float, float]:
+    a, b, c, d, e, f = m
+    return (a * x + c * y + e, b * x + d * y + f)
+
+
+def parse_pdf_page_geometry(page: Any) -> dict[str, Any]:
+    """Parse PDF page boxes, Rotate, and all stroked line segments transformed by the full CTM stack."""
+    pt_to_mm = 25.4 / 72.0
+    mb = [float(page.mediabox.left), float(page.mediabox.bottom), float(page.mediabox.right), float(page.mediabox.top)]
+    cb = [float(page.cropbox.left), float(page.cropbox.bottom), float(page.cropbox.right), float(page.cropbox.top)]
+    rot = int(page.rotation or 0) % 360
+    cw, ch = cb[2] - cb[0], cb[3] - cb[1]
+    if rot in (90, 270):
+        eff_mm = [ch * pt_to_mm, cw * pt_to_mm]
+    else:
+        eff_mm = [cw * pt_to_mm, ch * pt_to_mm]
+
+    ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    stroke_w_pt = 1.0
+    stroke_rgb: list[float] | None = None
+    stack: list[tuple[list[float], float, list[float] | None]] = []
+
+    pending_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    cur_pt: tuple[float, float] | None = None
+    sub_start: tuple[float, float] | None = None
+    strokes: list[dict[str, Any]] = []
+
+    def flush_stroke() -> None:
+        nonlocal pending_segs
+        sx = math.hypot(ctm[0], ctm[1])
+        sy = math.hypot(ctm[2], ctm[3])
+        scale = 0.5 * (sx + sy) if (sx > 0 and sy > 0) else 1.0
+        w_mm = stroke_w_pt * scale * pt_to_mm
+        for p1, p2 in pending_segs:
+            w1 = _mat_apply(ctm, p1[0], p1[1])
+            w2 = _mat_apply(ctm, p2[0], p2[1])
+            dx_mm = (w2[0] - w1[0]) * pt_to_mm
+            dy_mm = (w2[1] - w1[1]) * pt_to_mm
+            strokes.append({
+                "start_mm": [w1[0] * pt_to_mm, w1[1] * pt_to_mm],
+                "end_mm": [w2[0] * pt_to_mm, w2[1] * pt_to_mm],
+                "dx_mm": dx_mm,
+                "dy_mm": dy_mm,
+                "len_mm": math.hypot(dx_mm, dy_mm),
+                "stroke_mm": w_mm,
+                "rgb": list(stroke_rgb) if stroke_rgb is not None else None,
+            })
+        pending_segs = []
+
+    contents = page.get_contents()
+    if contents is not None:
+        for operands, op in contents.operations:
+            if op == b"q":
+                stack.append((list(ctm), stroke_w_pt, list(stroke_rgb) if stroke_rgb is not None else None))
+            elif op == b"Q":
+                if stack:
+                    ctm, stroke_w_pt, stroke_rgb = stack.pop()
+            elif op == b"cm" and len(operands) == 6:
+                ctm = _mat_mul(ctm, [float(v) for v in operands])
+            elif op == b"w" and len(operands) >= 1:
+                stroke_w_pt = float(operands[0])
+            elif op == b"RG" and len(operands) >= 3:
+                stroke_rgb = [float(operands[0]), float(operands[1]), float(operands[2])]
+            elif op == b"G" and len(operands) >= 1:
+                g = float(operands[0])
+                stroke_rgb = [g, g, g]
+            elif op == b"m" and len(operands) >= 2:
+                cur_pt = (float(operands[0]), float(operands[1]))
+                sub_start = cur_pt
+            elif op == b"l" and len(operands) >= 2 and cur_pt is not None:
+                nxt = (float(operands[0]), float(operands[1]))
+                pending_segs.append((cur_pt, nxt))
+                cur_pt = nxt
+            elif op == b"h" and cur_pt is not None and sub_start is not None:
+                pending_segs.append((cur_pt, sub_start))
+                cur_pt = sub_start
+            elif op == b"re" and len(operands) >= 4:
+                x, y, rw, rh = [float(v) for v in operands[:4]]
+                pending_segs.extend([
+                    ((x, y), (x + rw, y)),
+                    ((x + rw, y), (x + rw, y + rh)),
+                    ((x + rw, y + rh), (x, y + rh)),
+                    ((x, y + rh), (x, y)),
+                ])
+                cur_pt = (x, y)
+                sub_start = cur_pt
+            elif op in (b"S", b"s", b"B", b"b", b"B*", b"b*"):
+                if op in (b"s", b"b", b"b*") and cur_pt is not None and sub_start is not None:
+                    pending_segs.append((cur_pt, sub_start))
+                flush_stroke()
+                cur_pt = None
+                sub_start = None
+            elif op in (b"f", b"F", b"f*", b"n"):
+                pending_segs = []
+                cur_pt = None
+                sub_start = None
+
+    return {
+        "mediabox_mm": [v * pt_to_mm for v in mb],
+        "cropbox_mm": [v * pt_to_mm for v in cb],
+        "rotation_deg": rot,
+        "effective_mm": eff_mm,
+        "strokes": strokes,
+    }
+
+
+def verify_plot_sheet_spec(geom: dict[str, Any], spec: dict[str, Any]) -> tuple[str, str]:
+    """Verify a single plotted PDF page independently by geometry (no command/line indices!)."""
+    exp_w, exp_h = spec["size_mm"]
+    got_w, got_h = geom["effective_mm"]
+    if abs(got_w - exp_w) > 0.5 or abs(got_h - exp_h) > 0.5:
+        return "FAIL", f"effective page size mismatch exp=({exp_w},{exp_h})mm got=({got_w:.2f},{got_h:.2f})mm (rot={geom['rotation_deg']})"
+
+    # Ensure forbidden non-plottable length does NOT appear (if configured)
+    forbid = spec.get("forbid_len_mm")
+    if forbid is not None:
+        tol_f = spec.get("forbid_tol_mm", 0.5)
+        leaked = [s for s in geom["strokes"] if abs(s["len_mm"] - forbid) <= tol_f]
+        if leaked:
+            return "FAIL", f"non-plottable layer line leaked into PDF: len={leaked[0]['len_mm']:.2f}mm (forbidden≈{forbid}mm)"
+
+    exp_len = spec["ctrl_len_mm"]
+    tol_len = spec.get("len_tol_mm", 0.5)
+    cands = [s for s in geom["strokes"] if abs(s["len_mm"] - exp_len) <= tol_len]
+
+    exp_rgb = spec.get("ctrl_rgb")
+    if exp_rgb is not None:
+        cands = [
+            s for s in cands
+            if s["rgb"] is not None and all(abs(a - b) <= 0.03 for a, b in zip(s["rgb"], exp_rgb))
+        ]
+    exp_w_mm = spec.get("ctrl_stroke_mm")
+    if exp_w_mm is not None:
+        cands = [s for s in cands if abs(s["stroke_mm"] - exp_w_mm) <= 0.02]
+
+    exp_dx_sign = spec.get("ctrl_dx_sign")
+    if exp_dx_sign is not None:
+        cands = [s for s in cands if (s["dx_mm"] > 0 if exp_dx_sign > 0 else s["dx_mm"] < 0)]
+
+    if not cands:
+        sample = [(round(s["len_mm"], 2), round(s["stroke_mm"], 3), s["rgb"], round(s["dx_mm"], 1)) for s in geom["strokes"][:8]]
+        return "FAIL", f"no matching control line found for spec={spec} (sample strokes={sample})"
+
+    best = cands[0]
+    return "PASS", (
+        f"size=({got_w:.1f}x{got_h:.1f})mm ctrl_len={best['len_mm']:.2f}mm "
+        f"dx={best['dx_mm']:.2f}mm stroke={best['stroke_mm']:.3f}mm rgb={best['rgb']}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1109,7 +1341,10 @@ def run_word_pdf_baseline(runner: HarnessRunner, work_dir: Path) -> list[dict[st
     # 6. OMML direct edit (no-op detection / false edited flag)
     omml_resp = res[5]
     omml_r = omml_resp.get("result") or {}
-    if out_math_omml.is_file():
+    file_exists = out_math_omml.is_file()
+    disk_changed = False
+    if file_exists:
+        disk_changed = (sha256_file(out_math_omml) != math_hash)
         root = ET.fromstring(zipfile.ZipFile(out_math_omml).read("word/document.xml"))
         ts = [e.text for e in root.iter() if e.tag.endswith("}t")]
         math_changed = ("MATHPLACE" not in ts) and ("NEW" in ts)
@@ -1119,20 +1354,42 @@ def run_word_pdf_baseline(runner: HarnessRunner, work_dir: Path) -> list[dict[st
         if math_changed:
             st, msg = "PASS", f"OMML updated: {ts}"
         elif claimed_edited:
-            st, msg = "FAIL", f"OMML unchanged ({ts}) BUT tool returned edited=true (no_effective_changes={no_eff}, replacements_applied={repl_applied})"
+            st, msg = (
+                "FAIL",
+                f"OMML unchanged ({ts}) file_exists=True disk_changed={disk_changed} "
+                f"BUT tool returned ok={omml_resp.get('ok')} edited=true "
+                f"(no_effective_changes={no_eff}, replacements_applied={repl_applied})",
+            )
         else:
-            st, msg = "NO_OP", f"OMML unchanged without false edited flag ({ts})"
+            st, msg = "NO_OP", f"OMML unchanged without false edited flag ({ts}) file_exists=True disk_changed={disk_changed}"
         results.append(make_result(
             "WORD-OMML-NOOP",
             "word_baseline",
             st,
             msg,
-            observed={"ts": ts, "ok": omml_resp.get("ok"), "edited": claimed_edited, "no_effective_changes": no_eff, "replacements_applied": repl_applied},
+            mandatory=True,
+            observed={
+                "ts": ts,
+                "file_exists": True,
+                "disk_changed": disk_changed,
+                "xml_changed": math_changed,
+                "ok": omml_resp.get("ok"),
+                "edited": claimed_edited,
+                "no_effective_changes": no_eff,
+                "replacements_applied": repl_applied,
+            },
             source_intact=(sha256_file(math_docx) == math_hash),
         ))
     else:
         st = "REFUSAL" if omml_resp.get("ok") is not True else "NO_OP"
-        results.append(make_result("WORD-OMML-NOOP", "word_baseline", st, f"no output file: {str(omml_resp.get('error', ''))[:160]}"))
+        results.append(make_result(
+            "WORD-OMML-NOOP",
+            "word_baseline",
+            st,
+            f"no output file: {str(omml_resp.get('error', ''))[:160]}",
+            mandatory=True,
+            observed={"file_exists": False, "disk_changed": False, "ok": omml_resp.get("ok"), "edited": omml_r.get("edited")},
+        ))
 
     # 7. PDF merge order
     if out_merged_pdf.is_file():
@@ -1409,12 +1666,14 @@ def run_extended_excel(runner: HarnessRunner, work_dir: Path) -> list[dict[str, 
     ]
     for r in rows:
         ws.append(r)
+    # Calibrated against native Microsoft Excel 16.0 (qa-native-excel.json + local COM repro):
+    # D5 COUNTIF(B1:B7,"a~~b") MUST evaluate to 0 (tilde escapes *, ?, and ~ before */?, NOT literal ~ before b).
     wild_cases = [
         ('COUNTIF(B1:B7,"a~*b")', 1),
         ('SUMIF(B1:B7,"a~*b",A1:A7)', 10),
         ('COUNTIF(B1:B7,"a~?b")', 1),
         ('SUMIF(B1:B7,"a~?b",A1:A7)', 30),
-        ('COUNTIF(B1:B7,"a~~b")', 1),
+        ('COUNTIF(B1:B7,"a~~b")', 0),
         ('COUNTIF(B1:B7,"a?b")', 4),
         ('COUNTIF(B1:B7,"alpha")', 2),
         ('COUNTIF(B1:B7,"")', 1),
@@ -1423,6 +1682,54 @@ def run_extended_excel(runner: HarnessRunner, work_dir: Path) -> list[dict[str, 
     for idx, (f_str, _) in enumerate(wild_cases, 1):
         ws[f"D{idx}"] = f"={f_str}"
     wb.save(wild_xlsx)
+
+    # Paired positive/negative tilde & distinct-weight SUMIF controls
+    paired_xlsx = folder / "tilde_paired.xlsx"
+    pwb = xl.Workbook()
+    pws = pwb.active
+    pws.title = "Main"
+    paired_rows = [
+        [11, "a*b"],
+        [23, "axb"],
+        [37, "a?b"],
+        [41, "a~b"],
+        [53, None],
+        [67, "ALPHA"],
+        [71, "alpha"],
+        [83, "~z"],
+    ]
+    for r in paired_rows:
+        pws.append(r)
+    paired_cases = [
+        ('COUNTIF(B1:B8,"a~b")', 1),
+        ('SUMIF(B1:B8,"a~b",A1:A8)', 41),
+        ('COUNTIF(B1:B8,"a~~b")', 0),
+        ('SUMIF(B1:B8,"a~~b",A1:A8)', 0),
+        ('COUNTIF(B1:B8,"~~*")', 1),
+        ('SUMIF(B1:B8,"~~*",A1:A8)', 83),
+        ('COUNTIF(B1:B8,"a~*b")', 1),
+        ('SUMIF(B1:B8,"a~*b",A1:A8)', 11),
+        ('COUNTIF(B1:B8,"a~?b")', 1),
+        ('SUMIF(B1:B8,"a~?b",A1:A8)', 37),
+        ('SUMIF(B1:B8,"a?b",A1:A8)', 11 + 23 + 37 + 41),
+        ('SUMIF(B1:B8,"*",A1:A8)', 11 + 23 + 37 + 41 + 67 + 71 + 83),
+    ]
+    for idx, (f_str, _) in enumerate(paired_cases, 1):
+        pws[f"D{idx}"] = f"={f_str}"
+    pwb.save(paired_xlsx)
+
+    # Full 80-expression Excel 16.0 masks suite (from W1/review-064d468-0d8da99/masks.xlsx + audit/data/excel.json)
+    masks_spec = json.loads((SCRIPT_DIR / "excel_masks_80_expected.json").read_text(encoding="utf-8"))
+    masks_xlsx = folder / "masks_80.xlsx"
+    mwb = xl.Workbook()
+    mws = mwb.active
+    mws.title = "Main"
+    for r in masks_spec["rows"]:
+        mws.append(r)
+    for ref, f_str in masks_spec["formulas"].items():
+        mws[ref] = f"={f_str}" if not f_str.startswith("=") else f_str
+    mwb.save(masks_xlsx)
+    masks_hash = sha256_file(masks_xlsx)
 
     # 2. Quoted sheet names, absolute/mixed refs, definedName, chart
     qshift_xlsx = folder / "qshift.xlsx"
@@ -1493,6 +1800,8 @@ def run_extended_excel(runner: HarnessRunner, work_dir: Path) -> list[dict[str, 
                   insert_rows=[{"sheet": "Main Sheet", "before_row": 2, "rows": [["11"]]}]),
         tool_call("edit_excel_document", file_path=ind_xlsx.as_posix(), output_path=sent_xlsx.as_posix(),
                   insert_rows=[{"sheet": "Main", "before_row": 2, "rows": [["99"]]}]),
+        {"mode": "excel", "file": paired_xlsx.as_posix()},
+        {"mode": "excel", "file": masks_xlsx.as_posix()},
     ]
     res = runner.run_probe(jobs)
     audit_cells = res[0].get("audit_cells", {})
@@ -1628,6 +1937,57 @@ def run_extended_excel(runner: HarnessRunner, work_dir: Path) -> list[dict[str, 
         st_s, msg_s = "FAIL", "INDIRECT structural edit succeeded without refusal or verification"
     results.append(make_result("XLS-EXT-INDIRECT-SENTINEL", "excel_extended", st_s, msg_s, sentinel_intact=sent_intact))
 
+    # 7. Paired positive/negative tilde & distinct-weight SUMIF controls
+    paired_cells = res[6].get("audit_cells", {})
+    p_wrong = []
+    p_def = []
+    for idx, (f_str, exp) in enumerate(paired_cases, 1):
+        ref = f"D{idx}"
+        cell = paired_cells.get(f"Main!{ref}") or paired_cells.get(ref) or {}
+        cstatus = cell.get("status", "missing")
+        val = extract_eval_cell_value(cell)
+        if cstatus == "evaluated":
+            if not values_equal(exp, val):
+                p_wrong.append(f"{ref}({f_str}):exp={exp},got={val}")
+        else:
+            p_def.append(f"{ref}({cstatus})")
+    if p_wrong:
+        st_p, msg_p = "FAIL", f"paired tilde mismatch: {p_wrong}"
+    elif p_def:
+        st_p, msg_p = "REFUSAL", f"paired tilde deferred: {p_def}"
+    else:
+        st_p, msg_p = "PASS", f"all {len(paired_cases)} paired positive/negative tilde & weight controls match Excel 16.0"
+    results.append(make_result("XLS-EXT-TILDE-PAIRED", "excel_extended", st_p, msg_p, observed={"wrong": p_wrong, "deferred": p_def}))
+
+    # 8. All 80 masks expressions vs Microsoft Excel 16.0 ground truth
+    masks_cells = res[7].get("audit_cells", {})
+    m_wrong = []
+    m_def = []
+    for ref, exp in masks_spec["expected"].items():
+        cell = masks_cells.get(f"Main!{ref}") or masks_cells.get(ref) or {}
+        cstatus = cell.get("status", "missing")
+        val = extract_eval_cell_value(cell)
+        if cstatus == "evaluated":
+            if not values_equal(exp, val):
+                m_wrong.append(f"{ref}({masks_spec['formulas'][ref]}):exp={exp},got={val}")
+        else:
+            m_def.append(f"{ref}({cstatus})")
+    if m_wrong:
+        st_m, msg_m = "FAIL", f"{len(m_wrong)}/80 masks mismatch vs Excel 16.0: {m_wrong[:10]}"
+    elif m_def:
+        st_m, msg_m = "REFUSAL", f"{len(m_def)}/80 masks deferred: {m_def[:10]}"
+    else:
+        st_m, msg_m = "PASS", f"80/80 masks expressions match Microsoft Excel {masks_spec['excel_version']}"
+    results.append(make_result(
+        "XLS-MASKS-80",
+        "excel_extended",
+        st_m,
+        msg_m,
+        mandatory=True,
+        observed={"total": len(masks_spec["expected"]), "wrong_count": len(m_wrong), "deferred_count": len(m_def), "wrong": m_wrong},
+        source_intact=(sha256_file(masks_xlsx) == masks_hash),
+    ))
+
     return results
 
 
@@ -1669,6 +2029,13 @@ def run_extended_word_pdf(runner: HarnessRunner, work_dir: Path) -> list[dict[st
     sent_docx = folder / "docx_sentinel.docx"
     sent_docx_hash = write_sentinel(sent_docx)
 
+    bad_pdf = folder / "corrupt.pdf"
+    bad_pdf.write_bytes(b"not a valid pdf file")
+    sent_pdf_mix = folder / "pdf_sentinel_1_99.pdf"
+    sent_pdf_mix_hash = write_sentinel(sent_pdf_mix)
+    sent_pdf_bad2 = folder / "pdf_sentinel_bad2.pdf"
+    sent_pdf_bad2_hash = write_sentinel(sent_pdf_bad2)
+
     res1 = runner.run_probe([
         tool_call("edit_word_document", file_path=src_docx.as_posix(), output_path=once_docx.as_posix(), replacements={"TOKEN_OLD": "TOKEN_NEW"}),
         tool_call("edit_word_document", file_path=src_docx.as_posix(), output_path=mixed_docx.as_posix(), replacements={"TOKEN_OLD": "TOKEN_NEW", "MATH_OLD": "MATH_NEW"}),
@@ -1679,6 +2046,11 @@ def run_extended_word_pdf(runner: HarnessRunner, work_dir: Path) -> list[dict[st
         ], output_path=pdf3_out.as_posix()),
         tool_call("merge_pdf_files", sources=[{"file_path": pdf3.as_posix(), "page_range": "99"}], output_path=sent_pdf.as_posix()),
         tool_call("edit_word_document", file_path=bad_docx.as_posix(), output_path=sent_docx.as_posix(), replacements={"A": "B"}),
+        tool_call("merge_pdf_files", sources=[{"file_path": pdf3.as_posix(), "page_range": "1,99"}], output_path=sent_pdf_mix.as_posix()),
+        tool_call("merge_pdf_files", sources=[
+            {"file_path": pdf3.as_posix(), "page_range": "1"},
+            {"file_path": bad_pdf.as_posix(), "page_range": "1"},
+        ], output_path=sent_pdf_bad2.as_posix()),
     ])
 
     results = []
@@ -1725,14 +2097,34 @@ def run_extended_word_pdf(runner: HarnessRunner, work_dir: Path) -> list[dict[st
     else:
         results.append(make_result("PDF-EXT-3PAGE-ORDER", "word_pdf_extended", "FAIL", "three_rev.pdf not created"))
 
-    # 4. Out-of-range PDF merge preserves sentinel
-    sp_intact = sha256_file(sent_pdf) == sent_pdf_hash
+    def _describe_pdf_target(path: Path, orig_hash: str) -> dict[str, Any]:
+        cur_hash = sha256_file(path)
+        info: dict[str, Any] = {
+            "sentinel_intact": (cur_hash == orig_hash),
+            "output_sha256": cur_hash,
+            "page_count": None,
+            "page_sizes_pt": None,
+        }
+        if cur_hash != orig_hash and path.is_file():
+            try:
+                rdr = pypdf.PdfReader(path)
+                info["page_count"] = len(rdr.pages)
+                info["page_sizes_pt"] = [[float(pg.mediabox.width), float(pg.mediabox.height)] for pg in rdr.pages]
+            except Exception as ex:
+                info["read_error"] = str(ex)
+        return info
+
+    # 4. Out-of-range PDF merge ("99") preserves sentinel
+    d4 = _describe_pdf_target(sent_pdf, sent_pdf_hash)
+    ref4 = res1[3].get("ok") is not True
     results.append(make_result(
         "PDF-EXT-OUTOFRANGE-SENTINEL",
         "word_pdf_extended",
-        "PASS" if (sp_intact and res1[3].get("ok") is not True) else "FAIL",
-        f"sentinel_intact={sp_intact} refused={res1[3].get('ok') is not True}",
-        sentinel_intact=sp_intact,
+        "PASS" if (d4["sentinel_intact"] and ref4) else "FAIL",
+        f"sentinel_intact={d4['sentinel_intact']} refused={ref4} page_count={d4['page_count']} sizes={d4['page_sizes_pt']}",
+        mandatory=True,
+        observed={"ok": res1[3].get("ok"), "error": str(res1[3].get("error", ""))[:200], **d4},
+        sentinel_intact=d4["sentinel_intact"],
     ))
 
     # 5. Corrupted DOCX edit preserves sentinel
@@ -1745,7 +2137,194 @@ def run_extended_word_pdf(runner: HarnessRunner, work_dir: Path) -> list[dict[st
         sentinel_intact=sd_intact,
     ))
 
+    # 6. Mixed range "1,99" refuses cleanly without overwriting sentinel
+    d6 = _describe_pdf_target(sent_pdf_mix, sent_pdf_mix_hash)
+    ref6 = res1[5].get("ok") is not True
+    results.append(make_result(
+        "PDF-EXT-MIXED-RANGE-1-99-SENTINEL",
+        "word_pdf_extended",
+        "PASS" if (d6["sentinel_intact"] and ref6) else "FAIL",
+        f"sentinel_intact={d6['sentinel_intact']} refused={ref6} page_count={d6['page_count']} sizes={d6['page_sizes_pt']}",
+        mandatory=True,
+        observed={"ok": res1[5].get("ok"), "error": str(res1[5].get("error", ""))[:200], **d6},
+        sentinel_intact=d6["sentinel_intact"],
+    ))
+
+    # 7. Valid first PDF + corrupted second PDF refuses cleanly without overwriting sentinel
+    d7 = _describe_pdf_target(sent_pdf_bad2, sent_pdf_bad2_hash)
+    ref7 = res1[6].get("ok") is not True
+    results.append(make_result(
+        "PDF-EXT-CORRUPT-SECOND-SENTINEL",
+        "word_pdf_extended",
+        "PASS" if (d7["sentinel_intact"] and ref7) else "FAIL",
+        f"sentinel_intact={d7['sentinel_intact']} refused={ref7} page_count={d7['page_count']} sizes={d7['page_sizes_pt']}",
+        mandatory=True,
+        observed={"ok": res1[6].get("ok"), "error": str(res1[6].get("error", ""))[:200], **d7},
+        sentinel_intact=d7["sentinel_intact"],
+    ))
+
     return results
+
+
+# ---------------------------------------------------------------------------
+# Independent W2-PLOT Checks (CTM, CropBox, Rotate, CTB, NoPlot, Strict)
+# ---------------------------------------------------------------------------
+
+def run_w2_plot_checks(runner: HarnessRunner, work_dir: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    import pypdf
+
+    folder = reset_dir(work_dir / "w2_plot")
+    runner.run_shape("write_plot", folder)
+
+    ctb_red = folder / "w2_qa_red_thick.ctb"
+    ctb_blue = folder / "w2_qa_blue_thin.ctb"
+    stb_named = folder / "w2_qa_named.stb"
+    write_minimal_pia_style(ctb_red, "ctb", aci1_rgb=(255, 0, 0), aci1_lw_mm=0.70)
+    write_minimal_pia_style(ctb_blue, "ctb", aci1_rgb=(0, 0, 255), aci1_lw_mm=0.13)
+    write_minimal_pia_style(stb_named, "stb", aci1_rgb=(0, 0, 0), aci1_lw_mm=0.25)
+
+    dwg_main = folder / "w2_qa_plot.dwg"
+    dwg_view = folder / "w2_strict_view.dwg"
+    dwg_miss = folder / "w2_strict_missing_ctb.dwg"
+    dwg_stb = folder / "w2_strict_stb.dwg"
+    src_hashes = {p.name: sha256_file(p) for p in (dwg_main, dwg_view, dwg_miss, dwg_stb)}
+
+    out_pdf = folder / "w2_qa_merged.pdf"
+    sent_view = folder / "sent_strict_view.pdf"
+    sent_miss = folder / "sent_strict_miss.pdf"
+    sent_stb = folder / "sent_strict_stb.pdf"
+    h_view = write_sentinel(sent_view)
+    h_miss = write_sentinel(sent_miss)
+    h_stb = write_sentinel(sent_stb)
+
+    jobs = [
+        tool_call(
+            "publish_dwg_album",
+            drawings=[{"file_path": dwg_main.as_posix()}],
+            output_pdf=out_pdf.as_posix(),
+            output_mode="merged",
+            include_sheet_list=False,
+            respect_plot_settings=True,
+            plot_style="auto",
+            style_search_paths=[folder.as_posix()],
+            strict=False,
+        ),
+        tool_call(
+            "publish_dwg_album",
+            drawings=[{"file_path": dwg_view.as_posix()}],
+            output_pdf=sent_view.as_posix(),
+            output_mode="merged",
+            include_sheet_list=False,
+            respect_plot_settings=True,
+            plot_style="auto",
+            style_search_paths=[folder.as_posix()],
+            strict=True,
+        ),
+        tool_call(
+            "publish_dwg_album",
+            drawings=[{"file_path": dwg_miss.as_posix()}],
+            output_pdf=sent_miss.as_posix(),
+            output_mode="merged",
+            include_sheet_list=False,
+            respect_plot_settings=True,
+            plot_style="auto",
+            style_search_paths=[folder.as_posix()],
+            strict=True,
+        ),
+        tool_call(
+            "publish_dwg_album",
+            drawings=[{"file_path": dwg_stb.as_posix()}],
+            output_pdf=sent_stb.as_posix(),
+            output_mode="merged",
+            include_sheet_list=False,
+            respect_plot_settings=True,
+            plot_style="auto",
+            style_search_paths=[folder.as_posix()],
+            strict=True,
+        ),
+    ]
+    res = runner.run_probe(jobs)
+    results = []
+
+    sheet_specs = [
+        ("PLOT-WIN-1-2", {"size_mm": (420.0, 297.0), "ctrl_len_mm": 50.0, "forbid_len_mm": 137.0, "forbid_tol_mm": 1.0}),
+        ("PLOT-WIN-FIT", {"size_mm": (420.0, 297.0), "ctrl_len_mm": 99.0}),
+        ("PLOT-LAYOUT-1-1", {"size_mm": (420.0, 297.0), "ctrl_len_mm": 100.0}),
+        ("PLOT-CTB-RED", {"size_mm": (210.0, 297.0), "ctrl_len_mm": 100.0, "ctrl_rgb": [1.0, 0.0, 0.0], "ctrl_stroke_mm": 0.70}),
+        ("PLOT-CTB-BLUE", {"size_mm": (210.0, 297.0), "ctrl_len_mm": 100.0, "ctrl_rgb": [0.0, 0.0, 1.0], "ctrl_stroke_mm": 0.13}),
+        ("PLOT-CUSTOM-420x1200", {"size_mm": (420.0, 1200.0), "ctrl_len_mm": 100.0}),
+        ("PLOT-ROT-180", {"size_mm": (210.0, 297.0), "ctrl_len_mm": 100.0, "ctrl_dx_sign": -1}),
+        ("PLOT-INCH-WIN", {"size_mm": (279.4, 215.9), "ctrl_len_mm": 50.8}),
+    ]
+
+    r_main = res[0]
+    src_ok = all(sha256_file(folder / n) == h for n, h in src_hashes.items())
+    pages_passed = 0
+    if out_pdf.is_file():
+        reader = pypdf.PdfReader(out_pdf)
+        if len(reader.pages) != len(sheet_specs):
+            results.append(make_result(
+                "PLOT-PAGE-COUNT", "w2_plot", "FAIL",
+                f"expected {len(sheet_specs)} pages, got {len(reader.pages)}",
+                source_intact=src_ok,
+            ))
+        else:
+            results.append(make_result(
+                "PLOT-PAGE-COUNT", "w2_plot", "PASS",
+                f"exact page count {len(reader.pages)}",
+                source_intact=src_ok,
+            ))
+        for idx, (cid, spec) in enumerate(sheet_specs):
+            if idx >= len(reader.pages):
+                results.append(make_result(cid, "w2_plot", "FAIL", "page missing in merged PDF"))
+                continue
+            geom = parse_pdf_page_geometry(reader.pages[idx])
+            st, msg = verify_plot_sheet_spec(geom, spec)
+            if st == "PASS":
+                pages_passed += 1
+            results.append(make_result(cid, "w2_plot", st, msg, source_intact=src_ok))
+    else:
+        results.append(make_result(
+            "PLOT-MERGED-PDF", "w2_plot", "FAIL",
+            f"merged PDF not created: ok={r_main.get('ok')} err={str(r_main.get('error', ''))[:200]}",
+            source_intact=src_ok,
+        ))
+        for cid, _ in sheet_specs:
+            results.append(make_result(cid, "w2_plot", "FAIL", "skipped because merged PDF missing"))
+
+    # Strict mode checks (must refuse cleanly WITH strict/style/mode reason AND preserve sentinel target!)
+    strict_cases = [
+        ("PLOT-STRICT-VIEW-SENTINEL", res[1], sent_view, h_view, ("view", "unsupported", "strict", "plot_type")),
+        ("PLOT-STRICT-MISSING-CTB-SENTINEL", res[2], sent_miss, h_miss, ("ctb", "style", "missing", "strict", "не найден")),
+        ("PLOT-STRICT-STB-SENTINEL", res[3], sent_stb, h_stb, ("stb", "unsupported", "strict", "не поддержи")),
+    ]
+    strict_passed = 0
+    for cid, resp, spath, orig_h, keywords in strict_cases:
+        s_intact = sha256_file(spath) == orig_h
+        refused = resp.get("ok") is not True
+        err_text = str(resp.get("error", ""))
+        reason_ok = any(k in err_text.lower() for k in keywords)
+        ok_case = s_intact and refused and reason_ok
+        if ok_case:
+            strict_passed += 1
+        results.append(make_result(
+            cid,
+            "w2_plot",
+            "PASS" if ok_case else "FAIL",
+            f"strict refused={refused} reason_ok={reason_ok} sentinel_intact={s_intact} err={err_text[:160]}",
+            mandatory=True,
+            observed={"ok": resp.get("ok"), "reason_ok": reason_ok, "sentinel_intact": s_intact, "error": err_text[:200]},
+            sentinel_intact=s_intact,
+        ))
+
+    summary = {
+        "sheets_total": len(sheet_specs),
+        "sheets_passed": pages_passed,
+        "strict_total": len(strict_cases),
+        "strict_passed": strict_passed,
+        "all_sources_intact": src_ok,
+    }
+    return results, summary
 
 
 # ---------------------------------------------------------------------------
@@ -1849,6 +2428,44 @@ def run_negative_controls() -> list[dict[str, Any]]:
     results.append(make_result("NEG-PDF-WRONG-ORDER", "negative_control", "PASS" if s6 == "FAIL" else "FAIL",
                                f"verifier caught wrong PDF order={s6 == 'FAIL'} ({m6})"))
 
+    # 7. Wrong Excel tilde expectation (D5=1 instead of Excel 16.0's 0)
+    s7, m7 = verify_excel_cached_value({"exists": True, "t": None, "f": 'COUNTIF(B1:B7,"a~~b")', "v": "1"}, 0)
+    results.append(make_result("NEG-EXCEL-TILDE-WRONG-D5", "negative_control", "PASS" if s7 == "FAIL" else "FAIL",
+                               f"verifier caught wrong tilde D5=1 vs Excel 16.0 exp=0={s7 == 'FAIL'} ({m7})"))
+
+    # 8. W2-PLOT wrong control line length (99mm instead of 50mm)
+    fake_geom_len = {"effective_mm": [420.0, 297.0], "rotation_deg": 0, "strokes": [
+        {"len_mm": 99.0, "dx_mm": 99.0, "dy_mm": 0.0, "stroke_mm": 0.5, "rgb": [1.0, 0.0, 0.0]}
+    ]}
+    s8, m8 = verify_plot_sheet_spec(fake_geom_len, {"size_mm": (420.0, 297.0), "ctrl_len_mm": 50.0})
+    results.append(make_result("NEG-PLOT-WRONG-LENGTH", "negative_control", "PASS" if s8 == "FAIL" else "FAIL",
+                               f"verifier caught wrong plot length={s8 == 'FAIL'} ({m8})"))
+
+    # 9. W2-PLOT non-plottable layer leaked into PDF
+    fake_geom_leak = {"effective_mm": [420.0, 297.0], "rotation_deg": 0, "strokes": [
+        {"len_mm": 50.0, "dx_mm": 50.0, "dy_mm": 0.0, "stroke_mm": 0.5, "rgb": [1.0, 0.0, 0.0]},
+        {"len_mm": 150.0, "dx_mm": 150.0, "dy_mm": 0.0, "stroke_mm": 0.25, "rgb": [0.0, 1.0, 0.0]},
+    ]}
+    s9, m9 = verify_plot_sheet_spec(fake_geom_leak, {"size_mm": (420.0, 297.0), "ctrl_len_mm": 50.0, "forbid_len_mm": 150.0})
+    results.append(make_result("NEG-PLOT-NOPLOT-LEAK", "negative_control", "PASS" if s9 == "FAIL" else "FAIL",
+                               f"verifier caught no-plot leak={s9 == 'FAIL'} ({m9})"))
+
+    # 10. W2-PLOT wrong CTB stroke width (0.50mm instead of 0.70mm)
+    fake_geom_ctb = {"effective_mm": [210.0, 297.0], "rotation_deg": 0, "strokes": [
+        {"len_mm": 100.0, "dx_mm": 100.0, "dy_mm": 0.0, "stroke_mm": 0.50, "rgb": [1.0, 0.0, 0.0]},
+    ]}
+    s10, m10 = verify_plot_sheet_spec(fake_geom_ctb, {"size_mm": (210.0, 297.0), "ctrl_len_mm": 100.0, "ctrl_rgb": [1.0, 0.0, 0.0], "ctrl_stroke_mm": 0.70})
+    results.append(make_result("NEG-PLOT-WRONG-CTB-WIDTH", "negative_control", "PASS" if s10 == "FAIL" else "FAIL",
+                               f"verifier caught wrong CTB width={s10 == 'FAIL'} ({m10})"))
+
+    # 11. W2-PLOT missing 180° rotation (dx > 0 instead of dx < 0)
+    fake_geom_rot = {"effective_mm": [210.0, 297.0], "rotation_deg": 0, "strokes": [
+        {"len_mm": 100.0, "dx_mm": 100.0, "dy_mm": 0.0, "stroke_mm": 0.50, "rgb": [1.0, 0.0, 0.0]},
+    ]}
+    s11, m11 = verify_plot_sheet_spec(fake_geom_rot, {"size_mm": (210.0, 297.0), "ctrl_len_mm": 100.0, "ctrl_dx_sign": -1})
+    results.append(make_result("NEG-PLOT-MISSING-ROT180", "negative_control", "PASS" if s11 == "FAIL" else "FAIL",
+                               f"verifier caught missing rot180={s11 == 'FAIL'} ({m11})"))
+
     return results
 
 
@@ -1870,8 +2487,9 @@ def write_markdown_table(path: Path, report: dict[str, Any]) -> None:
     lines = [
         f"# W1 Independent QA Report — `{report['meta'].get('target_sha', 'unknown')}`",
         "",
+        f"- QA repo SHA: `{report['meta'].get('qa_repo_sha', 'unknown')}` (dirty=`{report['meta'].get('qa_repo_dirty', 'unknown')}`)",
         f"- Target root: `{report['meta'].get('target_root')}`",
-        f"- Dirty worktree: `{report['meta'].get('target_dirty')}`",
+        f"- Target SHA: `{report['meta'].get('target_sha', 'unknown')}` (dirty=`{report['meta'].get('target_dirty', 'unknown')}`, status_unchanged=`{report['meta'].get('target_status_unchanged', 'unknown')}`)",
         f"- Mode: `{report['meta'].get('mode')}`",
         f"- Probe exe: `{report['meta'].get('probe_exe')}`",
         f"- Loaded AiCore.dll: `{report['meta'].get('loaded_aicore_dll')}`",
@@ -1909,10 +2527,13 @@ def main() -> int:
     parser.add_argument("--work-dir", required=True, type=Path)
     parser.add_argument("--output-json", required=True, type=Path)
     parser.add_argument("--output-md", required=True, type=Path)
-    parser.add_argument("--mode", default="All", choices=["All", "Baseline", "Extended", "Delivery", "NegativeControl"])
+    parser.add_argument("--mode", default="All", choices=["All", "Baseline", "Extended", "Plot", "Delivery", "NegativeControl"])
     parser.add_argument("--target-root", default="")
     parser.add_argument("--target-sha", default="")
     parser.add_argument("--target-dirty", default="")
+    parser.add_argument("--qa-sha", default="")
+    parser.add_argument("--qa-dirty", default="")
+    parser.add_argument("--target-status-unchanged", default="")
     parser.add_argument("--dwg-core-exe", default="")
     parser.add_argument("--selftest-fail", action="store_true", help="Inject a deliberate mandatory failure to verify non-zero exit")
     args = parser.parse_args()
@@ -1924,7 +2545,7 @@ def main() -> int:
     group_summaries: dict[str, Any] = {}
     env_info: dict[str, Any] = {}
 
-    if args.mode in ("All", "Baseline", "Extended", "Delivery"):
+    if args.mode in ("All", "Baseline", "Extended", "Plot", "Delivery"):
         missing_deps = check_python_deps()
         if missing_deps:
             checks.append(make_result("INFRA-PYTHON-DEPS", "infra", "INFRA_MISSING", f"missing python packages: {missing_deps}"))
@@ -1953,6 +2574,10 @@ def main() -> int:
                         ("excel_extended", lambda: (run_extended_excel(runner, args.work_dir), None)),
                         ("word_pdf_extended", lambda: (run_extended_word_pdf(runner, args.work_dir), None)),
                     ]
+                if args.mode in ("All", "Plot"):
+                    sections += [
+                        ("w2_plot", lambda: run_w2_plot_checks(runner, args.work_dir)),
+                    ]
                 if args.mode in ("All", "Delivery"):
                     sections += [
                         ("delivery_ledger", lambda: (run_delivery_checks(runner, args.work_dir), None)),
@@ -1979,11 +2604,14 @@ def main() -> int:
     overall_ok = (mandatory_failures == 0)
 
     report = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "meta": {
+            "qa_repo_sha": args.qa_sha,
+            "qa_repo_dirty": args.qa_dirty,
             "target_root": args.target_root,
             "target_sha": args.target_sha,
             "target_dirty": args.target_dirty,
+            "target_status_unchanged": args.target_status_unchanged,
             "mode": args.mode,
             "probe_exe": str(args.probe_exe),
             "shape_exe": str(args.shape_exe),
