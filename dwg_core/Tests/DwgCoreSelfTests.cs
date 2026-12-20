@@ -60,6 +60,8 @@ namespace AiDwgCore.Tests
             passed.Add("cad01_xref_block_ownership");
             W1CadTests.CheckSafeWrite(dir, Assert);
             passed.Add("w1_cad01_safe_write_verification");
+            W1CadTests.CheckRotations(dir, Assert);
+            passed.Add("w1_cad02_rotation_matrix_and_ocs");
             CurveEditingTests.CheckTrimAndExtend(Assert);
             passed.Add("cad07_trim_extend_analytic");
             CurveEditingTests.CheckFilletAndChamfer(Assert);
