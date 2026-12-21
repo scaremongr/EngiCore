@@ -590,7 +590,7 @@ private:
     // QUOTA01: stateful CLI (codex_cli/claude_cli) session resume state.
     QString mCliSessionId;
     QString mCliSessionProfileFingerprint;
-    QString mCliSessionToolCatalogHash;
+    QHash<QString, QString> mCliSessionSyncedToolHashes;
     int mCliSessionLastSyncedMessageCount = 0;
     int mCliSessionHashPrefixCount = 0;
     QString mCliSessionPrefixHash;
@@ -601,7 +601,7 @@ private:
     bool mCliPendingResume = false;
     int mCliPendingMessageCount = 0;
     QString mCliPendingProfileFingerprint;
-    QString mCliPendingToolCatalogHash;
+    QHash<QString, QString> mCliPendingSyncedToolHashes;
     QString mCliPendingPrefixHash;
     void resetCliSessionState();
 

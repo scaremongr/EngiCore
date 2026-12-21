@@ -1,5 +1,6 @@
 #include "AiCliSubscriptionBackend.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -1056,8 +1057,61 @@ QStringList AiCliSubscriptionBackend::buildArguments(const AiProviderProfile &pr
     return args;
 }
 
+QHash<QString, QString> AiCliSubscriptionBackend::computeToolCatalogHashes(const QJsonArray &openAiTools)
+{
+    QHash<QString, QString> hashes;
+    hashes.reserve(openAiTools.size());
+    for (const QJsonValue &v : openAiTools) {
+        const QJsonObject obj = v.toObject();
+        QString name = obj.value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString().trimmed();
+        if (name.isEmpty()) {
+            name = obj.value(QStringLiteral("name")).toString().trimmed();
+        }
+        if (name.isEmpty()) continue;
+        const QByteArray compact = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+        hashes.insert(name, QString::fromLatin1(QCryptographicHash::hash(compact, QCryptographicHash::Sha256).toHex()));
+    }
+    return hashes;
+}
+
+bool AiCliSubscriptionBackend::computeAddedToolsForResume(const QHash<QString, QString> &syncedToolHashes,
+                                                          const QJsonArray &currentTools,
+                                                          QJsonArray *addedToolsOut,
+                                                          QHash<QString, QString> *updatedHashesOut)
+{
+    const QHash<QString, QString> currentHashes = computeToolCatalogHashes(currentTools);
+    if (updatedHashesOut) {
+        *updatedHashesOut = currentHashes;
+    }
+    if (addedToolsOut) {
+        *addedToolsOut = QJsonArray();
+    }
+    for (auto it = syncedToolHashes.constBegin(); it != syncedToolHashes.constEnd(); ++it) {
+        const auto curIt = currentHashes.constFind(it.key());
+        if (curIt == currentHashes.constEnd() || curIt.value() != it.value()) {
+            return false;
+        }
+    }
+    if (addedToolsOut) {
+        QJsonArray added;
+        for (const QJsonValue &v : currentTools) {
+            const QJsonObject obj = v.toObject();
+            QString name = obj.value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString().trimmed();
+            if (name.isEmpty()) {
+                name = obj.value(QStringLiteral("name")).toString().trimmed();
+            }
+            if (!name.isEmpty() && !syncedToolHashes.contains(name)) {
+                added.append(v);
+            }
+        }
+        *addedToolsOut = added;
+    }
+    return true;
+}
+
 QString AiCliSubscriptionBackend::buildDeltaPromptForCli(const QJsonArray &deltaMessages,
-                                                         bool isTest)
+                                                         bool isTest,
+                                                         const QJsonArray &addedTools)
 {
     if (isTest) {
         return QStringLiteral("Ответь одним словом: OK");
@@ -1110,6 +1164,20 @@ QString AiCliSubscriptionBackend::buildDeltaPromptForCli(const QJsonArray &delta
     QString prompt = QStringLiteral(
         "[ПРОДОЛЖЕНИЕ СЕССИИ] Системные инструкции и каталог инструментов уже загружены в этой сессии — "
         "не повторяю их. Ниже только новые сообщения и результаты инструментов, появившиеся после последнего шага.");
+    if (!addedTools.isEmpty()) {
+        QStringList addedToolLines;
+        for (const QJsonValue &tv : addedTools) {
+            const QString line = compactToolSchemaLine(tv.toObject());
+            if (!line.isEmpty()) addedToolLines.append(line);
+        }
+        if (!addedToolLines.isEmpty()) {
+            prompt += QStringLiteral(
+                "\n\n### ДОБАВЛЕНЫ НОВЫЕ ИНСТРУМЕНТЫ AICORE ###\n"
+                "К уже загруженному каталогу добавлены новые инструменты (вызывай их тем же тегом "
+                "<tool_call>{\"name\":\"tool_name\",\"arguments\":{...}}</tool_call>):\n\n")
+                + addedToolLines.join(QLatin1Char('\n'));
+        }
+    }
     if (!historyParts.isEmpty()) {
         prompt += QStringLiteral("\n\n### НОВЫЕ СООБЩЕНИЯ ###\n") + historyParts.join(QStringLiteral("\n\n"));
     }

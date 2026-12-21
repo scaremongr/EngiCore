@@ -10666,6 +10666,61 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
         QVERIFY(!cliPrompt.contains(QStringLiteral("MUST_NOT_BE_RESENT_SYS")));
         QVERIFY(AiCliSubscriptionBackend::buildDeltaPromptForCli(delta, true) ==
                 AiCliSubscriptionBackend::buildPromptForCli(msgsWithImage, sampleTools, true));
+
+        // QUOTA02: additive tool-catalog expansion preserves resume compatibility and sends ONLY added tools.
+        const QHash<QString, QString> syncedHashes = AiCliSubscriptionBackend::computeToolCatalogHashes(sampleTools);
+        QVERIFY(!syncedHashes.isEmpty());
+
+        QJsonArray sameAdded;
+        QHash<QString, QString> sameUpdated;
+        QVERIFY(AiCliSubscriptionBackend::computeAddedToolsForResume(syncedHashes, sampleTools, &sameAdded, &sameUpdated));
+        QVERIFY(sameAdded.isEmpty());
+        QCOMPARE(sameUpdated.size(), syncedHashes.size());
+
+        const QJsonObject extraTool{
+            {QStringLiteral("type"), QStringLiteral("function")},
+            {QStringLiteral("function"), QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("list_project_consist")},
+                {QStringLiteral("description"), QStringLiteral("List project volumes and documents.")},
+                {QStringLiteral("parameters"), QJsonObject{
+                    {QStringLiteral("type"), QStringLiteral("object")},
+                    {QStringLiteral("properties"), QJsonObject{
+                        {QStringLiteral("project_id"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}}}
+                    }}
+                }}
+            }}
+        };
+        QJsonArray expandedTools = sampleTools;
+        expandedTools.append(extraTool);
+        QJsonArray addedTools;
+        QHash<QString, QString> expandedHashes;
+        QVERIFY(AiCliSubscriptionBackend::computeAddedToolsForResume(syncedHashes, expandedTools, &addedTools, &expandedHashes));
+        QCOMPARE(addedTools.size(), 1);
+        QCOMPARE(addedTools[0].toObject().value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString(),
+                 QStringLiteral("list_project_consist"));
+        QCOMPARE(expandedHashes.size(), syncedHashes.size() + 1);
+
+        // Removing a previously synced tool forces cold start.
+        QVERIFY(!AiCliSubscriptionBackend::computeAddedToolsForResume(syncedHashes, QJsonArray{}));
+
+        // Modifying a previously synced tool schema forces cold start.
+        QJsonArray mutatedTools = sampleTools;
+        QJsonObject mutTool = mutatedTools[0].toObject();
+        QJsonObject mutFn = mutTool.value(QStringLiteral("function")).toObject();
+        mutFn.insert(QStringLiteral("description"), QStringLiteral("MUTATED_SCHEMA_DESC"));
+        mutTool.insert(QStringLiteral("function"), mutFn);
+        mutatedTools[0] = mutTool;
+        QVERIFY(!AiCliSubscriptionBackend::computeAddedToolsForResume(syncedHashes, mutatedTools));
+
+        // Delta prompt with addedTools includes ONLY the newly unlocked tool and skips system/old catalog.
+        const QString expandedDeltaPrompt = AiCliSubscriptionBackend::buildDeltaPromptForCli(delta, false, addedTools);
+        QVERIFY(expandedDeltaPrompt.contains(QStringLiteral("ДОБАВЛЕНЫ НОВЫЕ ИНСТРУМЕНТЫ AICORE")));
+        QVERIFY(expandedDeltaPrompt.contains(QStringLiteral("list_project_consist")));
+        QVERIFY(expandedDeltaPrompt.contains(QStringLiteral("project_id")));
+        QVERIFY(!expandedDeltaPrompt.contains(QStringLiteral("- manage_dwg_plot_style:")));
+        QVERIFY(!expandedDeltaPrompt.contains(QStringLiteral("You are CAD engineer.")));
+        QVERIFY(!expandedDeltaPrompt.contains(QStringLiteral("ДОСТУПНЫЕ ИНСТРУМЕНТЫ AICORE")));
+        QVERIFY(expandedDeltaPrompt.size() < cliPrompt.size());
     }
 
     // AiEvalStore::deleteRun removes run directory + index entry, and blocks path traversal
@@ -10782,6 +10837,70 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
         QCOMPARE(logText.count(QStringLiteral("COLD_OK")), 1);
         QCOMPARE(logText.count(QStringLiteral("--ephemeral")), 0);
         QCOMPARE(logText.count(QStringLiteral("--json")), 2);
+    }
+
+    // QUOTA02: end-to-end mock resume passes cliAddedTools on stdin without repeating the full system prompt.
+    {
+        const QString addMock = tmp.filePath(QStringLiteral("mock_codex_added_tools.cmd"));
+        const QString stdinLog = tmp.filePath(QStringLiteral("mock_codex_added_tools_stdin.txt"));
+        QFile::remove(stdinLog);
+        {
+            QFile f(addMock);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            const QString script =
+                QStringLiteral("@echo off\r\n"
+                               "more >\"%1\"\r\n"
+                               "echo {\"type\":\"thread.started\",\"thread_id\":\"existing-thread-123\"}\r\n"
+                               "echo {\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"delta tools ok\"}}\r\n")
+                    .arg(stdinLog);
+            f.write(script.toUtf8());
+        }
+        AiProviderProfile addProf;
+        addProf.id = QStringLiteral("quota02_added_tools_mock");
+        addProf.displayName = QStringLiteral("QUOTA02 added tools mock");
+        addProf.provider = AiProviderType::CodexCli;
+        addProf.model = QStringLiteral("auto");
+        addProf.baseUrl = addMock;
+
+        AiLlmClient addClient;
+        bool finished = false;
+        AiLlmResponse finalResp;
+        QObject::connect(&addClient, &AiLlmClient::chatFinished, &addClient,
+                         [&](const AiLlmResponse &r) { finalResp = r; finished = true; });
+        const QJsonArray fullMessages{
+            QJsonObject{{"role", "system"}, {"content", "QUOTA02_FULL_SYSTEM_PROMPT"}},
+            QJsonObject{{"role", "user"}, {"content", "Initial request"}},
+            QJsonObject{{"role", "user"}, {"content", "QUOTA02_NEW_DELTA"}}
+        };
+        const QJsonArray addedTools{
+            QJsonObject{
+                {QStringLiteral("type"), QStringLiteral("function")},
+                {QStringLiteral("function"), QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("get_db_schema_overview")},
+                    {QStringLiteral("description"), QStringLiteral("Inspect database views.")},
+                    {QStringLiteral("parameters"), QJsonObject{{QStringLiteral("type"), QStringLiteral("object")}}}
+                }}
+            }
+        };
+        AiChatOptions opts;
+        opts.cliStatefulSession = true;
+        opts.cliResumeSessionId = QStringLiteral("existing-thread-123");
+        opts.cliSentMessageCount = 2;
+        opts.cliDeltaMessages = QJsonArray{QJsonObject{{"role", "user"}, {"content", "QUOTA02_NEW_DELTA"}}};
+        opts.cliAddedTools = addedTools;
+        addClient.sendChat(addProf, fullMessages, addedTools, opts);
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 30000);
+        QVERIFY2(finalResp.ok, qPrintable(finalResp.error));
+        QVERIFY(!finalResp.cliUsedResumeFallback);
+        QCOMPARE(finalResp.content, QStringLiteral("delta tools ok"));
+
+        QFile sf(stdinLog);
+        QVERIFY(sf.open(QIODevice::ReadOnly));
+        const QString stdinText = QString::fromUtf8(sf.readAll());
+        QVERIFY2(stdinText.contains(QStringLiteral("ДОБАВЛЕНЫ НОВЫЕ ИНСТРУМЕНТЫ AICORE")), qPrintable(stdinText));
+        QVERIFY2(stdinText.contains(QStringLiteral("get_db_schema_overview")), qPrintable(stdinText));
+        QVERIFY2(stdinText.contains(QStringLiteral("QUOTA02_NEW_DELTA")), qPrintable(stdinText));
+        QVERIFY2(!stdinText.contains(QStringLiteral("QUOTA02_FULL_SYSTEM_PROMPT")), qPrintable(stdinText));
     }
 
     const QString mockClaudeCmd = tmp.filePath(QStringLiteral("mock_claude.cmd"));

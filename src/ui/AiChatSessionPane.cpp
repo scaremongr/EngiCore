@@ -93,11 +93,6 @@ QString quotaCliProfileFingerprint(const AiProviderProfile &p)
     return quotaCliSha256(QJsonDocument(o).toJson(QJsonDocument::Compact));
 }
 
-QString quotaCliToolCatalogHash(const QJsonArray &tools)
-{
-    return quotaCliSha256(QJsonDocument(tools).toJson(QJsonDocument::Compact));
-}
-
 QString quotaCliMessagesPrefixHash(const QJsonArray &msgs, int count)
 {
     QJsonArray prefix;
@@ -11585,7 +11580,7 @@ void AiChatSessionPane::resetCliSessionState()
 {
     mCliSessionId.clear();
     mCliSessionProfileFingerprint.clear();
-    mCliSessionToolCatalogHash.clear();
+    mCliSessionSyncedToolHashes.clear();
     mCliSessionLastSyncedMessageCount = 0;
     mCliSessionHashPrefixCount = 0;
     mCliSessionPrefixHash.clear();
@@ -11595,7 +11590,7 @@ void AiChatSessionPane::resetCliSessionState()
     mCliPendingResume = false;
     mCliPendingMessageCount = 0;
     mCliPendingProfileFingerprint.clear();
-    mCliPendingToolCatalogHash.clear();
+    mCliPendingSyncedToolHashes.clear();
     mCliPendingPrefixHash.clear();
 }
 
@@ -12054,10 +12049,12 @@ void AiChatSessionPane::sendChatCompletionRequest()
     // already-synced message prefix all match. Otherwise cold-start and capture a fresh session id.
     if (AiCliSubscriptionBackend::isCliProvider(profile.provider)) {
         const QString profileFp = quotaCliProfileFingerprint(profile);
-        const QString toolHash = quotaCliToolCatalogHash(tools);
         const int total = outboundMsgs.size();
         const bool sameProfile = profileFp == mCliSessionProfileFingerprint;
-        const bool sameTools = toolHash == mCliSessionToolCatalogHash;
+        QJsonArray addedTools;
+        QHash<QString, QString> currentToolHashes;
+        const bool toolsCompatible = AiCliSubscriptionBackend::computeAddedToolsForResume(
+            mCliSessionSyncedToolHashes, tools, &addedTools, &currentToolHashes);
         const bool prefixOk =
             !mCliSessionId.isEmpty() &&
             mCliSessionLastSyncedMessageCount >= 0 &&
@@ -12065,9 +12062,10 @@ void AiChatSessionPane::sendChatCompletionRequest()
             mCliSessionHashPrefixCount >= 0 &&
             mCliSessionHashPrefixCount <= mCliSessionLastSyncedMessageCount &&
             quotaCliMessagesPrefixHash(outboundMsgs, mCliSessionHashPrefixCount) == mCliSessionPrefixHash;
-        const bool stateUsable = sameProfile && sameTools && prefixOk;
+        const bool stateUsable = !mCliSessionId.isEmpty() && sameProfile && toolsCompatible && prefixOk;
         if (!stateUsable) {
             resetCliSessionState();
+            addedTools = QJsonArray();
         }
         opts.cliStatefulSession = true;
         if (stateUsable) {
@@ -12078,12 +12076,13 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 delta.append(outboundMsgs.at(i));
             }
             opts.cliDeltaMessages = delta;
+            opts.cliAddedTools = addedTools;
         }
         mCliPendingStateful = true;
         mCliPendingResume = stateUsable;
         mCliPendingMessageCount = total;
         mCliPendingProfileFingerprint = profileFp;
-        mCliPendingToolCatalogHash = toolHash;
+        mCliPendingSyncedToolHashes = currentToolHashes;
         mCliPendingPrefixHash = quotaCliMessagesPrefixHash(outboundMsgs, total);
     } else {
         resetCliSessionState();
@@ -12470,7 +12469,7 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
         }
         if (mCliSessionId.isEmpty()) {
             mCliSessionProfileFingerprint.clear();
-            mCliSessionToolCatalogHash.clear();
+            mCliSessionSyncedToolHashes.clear();
             mCliSessionLastSyncedMessageCount = 0;
             mCliSessionHashPrefixCount = 0;
             mCliSessionPrefixHash.clear();
@@ -12478,7 +12477,7 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
             mCliSessionCumulativeCachedTokens = 0;
         } else {
             mCliSessionProfileFingerprint = mCliPendingProfileFingerprint;
-            mCliSessionToolCatalogHash = mCliPendingToolCatalogHash;
+            mCliSessionSyncedToolHashes = mCliPendingSyncedToolHashes;
             mCliSessionLastSyncedMessageCount = qMin(mCliPendingMessageCount + 1, mMessages.size());
             mCliSessionHashPrefixCount = qMin(mCliPendingMessageCount, mMessages.size());
             mCliSessionPrefixHash = mCliPendingPrefixHash;
@@ -12487,7 +12486,7 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
         mCliPendingResume = false;
         mCliPendingMessageCount = 0;
         mCliPendingProfileFingerprint.clear();
-        mCliPendingToolCatalogHash.clear();
+        mCliPendingSyncedToolHashes.clear();
         mCliPendingPrefixHash.clear();
     }
 
