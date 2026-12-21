@@ -11595,12 +11595,15 @@ void AiChatSessionPane::sendChatCompletionRequest()
         const AiPruneStats t1 = AiContextCompactor::applyTier1SurgicalPrune(mMessages, 12);
         if (t1.changed) {
             resetCliSessionState();
-            mLastPromptTokens = 0;
-            mMsgCountAtLastPrompt = 0;
+            const int saved = qMax(0, t1.tokensBefore - t1.tokensAfter);
+            if (mLastPromptTokens > 0) {
+                mLastPromptTokens = qMax(t1.tokensAfter, mLastPromptTokens - saved);
+                mMsgCountAtLastPrompt = mMessages.size();
+            }
             if (mAgentTelemetryBar) {
                 mAgentTelemetryBar->recordCompaction(t1.tokensBefore, t1.tokensAfter, 0);
             }
-            if (t1.tokensBefore - t1.tokensAfter >= 1500) {
+            if (saved >= 1500) {
                 appendSystemNote(
                     tr("🧹 Оптимизация контекста (уровень 1, %1% окна): убран технический шум (~%2k → ~%3k ток.), "
                        "все прочитанные документы и расчёты сохранены.")
@@ -11608,7 +11611,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
                         .arg(QString::number(t1.tokensBefore / 1000.0, 'f', 1),
                              QString::number(t1.tokensAfter / 1000.0, 'f', 1)));
             }
-            usage = AiContextCompactor::assessUsage(mMessages, ctxWindow, 0, 0);
+            usage = AiContextCompactor::assessUsage(mMessages, ctxWindow, mLastPromptTokens, mMsgCountAtLastPrompt);
         }
     }
     if (usage.recommendedAction == AiCompactionAction::Tier2Semantic &&
@@ -11617,10 +11620,13 @@ void AiChatSessionPane::sendChatCompletionRequest()
         const AiPruneStats htStats = AiContextCompactor::pruneOversizedToolResults(mMessages, 8, 6000, 3500, 2000);
         if (htStats.changed) {
             resetCliSessionState();
-            mLastPromptTokens = 0;
-            mMsgCountAtLastPrompt = 0;
-            usage = AiContextCompactor::assessUsage(mMessages, ctxWindow, 0, 0);
-            if (usage.recommendedAction != AiCompactionAction::Tier2Semantic) {
+            const int saved = qMax(0, htStats.tokensBefore - htStats.tokensAfter);
+            if (mLastPromptTokens > 0) {
+                mLastPromptTokens = qMax(htStats.tokensAfter, mLastPromptTokens - saved);
+                mMsgCountAtLastPrompt = mMessages.size();
+            }
+            usage = AiContextCompactor::assessUsage(mMessages, ctxWindow, mLastPromptTokens, mMsgCountAtLastPrompt);
+            if (usage.recommendedAction != AiCompactionAction::Tier2Semantic && saved >= 2500) {
                 appendSystemNote(
                     tr("🧹 Сжаты длинные выводы старых инструментов (head+tail, ~%1k → ~%2k ток.) — LLM-суммаризация не потребовалась.")
                         .arg(QString::number(htStats.tokensBefore / 1000.0, 'f', 1),

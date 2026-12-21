@@ -53,8 +53,9 @@ struct AiProviderProfile {
     bool ignoreSslErrors = false;
     double temperature = 0.2;
     bool supportsVision = true;
-    int contextWindowTokens = 0; // 0 = auto-detect from model / provider
-    int maxOutputTokens = 0;     // 0 = provider default (no explicit output cap)
+    int contextWindowTokens = 0;           // 0 = auto-detect from model / provider
+    int maxOutputTokens = 0;               // 0 = provider default (no explicit output cap)
+    int discoveredContextWindowTokens = 0; // cached context_length from provider /models or CLI discovery
 };
 
 struct AiModelInfo {
