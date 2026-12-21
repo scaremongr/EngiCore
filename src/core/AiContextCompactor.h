@@ -48,7 +48,9 @@ class AICORE_EXPORT AiContextCompactor
 public:
     static constexpr int kTier1ThresholdPercent = 70;
     static constexpr int kTier2ThresholdPercent = 82;
+    static constexpr int kAutoCompactionSoftBudgetCap = 300000;
 
+    static int effectiveAutoCompactionBudget(int contextWindowTokens);
     static int estimateSingleMessageTokens(const QJsonObject &msg);
     static int estimateMessagesTokens(const QJsonArray &messages,
                                       int lastKnownPromptTokens = 0,

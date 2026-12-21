@@ -198,6 +198,9 @@ QList<AiProviderProfile> AiSettingsDialog::loadProfilesFromSettings(QSettings &s
         if (s.contains("contextWindowTokens")) {
             p.contextWindowTokens = s.value("contextWindowTokens").toInt(0);
         }
+        if (s.contains("discoveredContextWindowTokens")) {
+            p.discoveredContextWindowTokens = s.value("discoveredContextWindowTokens").toInt(0);
+        }
         if (s.contains("maxOutputTokens")) {
             p.maxOutputTokens = s.value("maxOutputTokens").toInt(0);
         }
@@ -294,6 +297,7 @@ void AiSettingsDialog::saveProfilesToSettings(QSettings &s,
         s.setValue("temperature", p.temperature);
         s.setValue("supportsVision", p.supportsVision);
         s.setValue("contextWindowTokens", p.contextWindowTokens);
+        s.setValue("discoveredContextWindowTokens", p.discoveredContextWindowTokens);
         s.setValue("maxOutputTokens", p.maxOutputTokens);
         s.endGroup();
     }
@@ -343,6 +347,7 @@ QJsonObject AiSettingsDialog::exportConfigToJson(const AiSettingsData &data, boo
         po.insert("temperature", p.temperature);
         po.insert("supports_vision", p.supportsVision);
         po.insert("context_window_tokens", p.contextWindowTokens);
+        po.insert("discovered_context_window_tokens", p.discoveredContextWindowTokens);
         po.insert("max_output_tokens", p.maxOutputTokens);
         profArr.append(po);
     }
@@ -410,6 +415,7 @@ AiSettingsData AiSettingsDialog::importConfigFromJson(const QJsonObject &obj, co
                     if (po.contains("temperature")) p.temperature = po.value("temperature").toDouble(p.temperature);
                     if (po.contains("supports_vision")) p.supportsVision = po.value("supports_vision").toBool(p.supportsVision);
                     if (po.contains("context_window_tokens")) p.contextWindowTokens = po.value("context_window_tokens").toInt(p.contextWindowTokens);
+                    if (po.contains("discovered_context_window_tokens")) p.discoveredContextWindowTokens = po.value("discovered_context_window_tokens").toInt(p.discoveredContextWindowTokens);
                     if (po.contains("max_output_tokens")) p.maxOutputTokens = po.value("max_output_tokens").toInt(p.maxOutputTokens);
                     matched = true;
                     break;
@@ -431,6 +437,7 @@ AiSettingsData AiSettingsDialog::importConfigFromJson(const QJsonObject &obj, co
                     ? po.value("supports_vision").toBool(true)
                     : AiLlmClient::guessModelSupportsVision(np.model, np.provider);
                 np.contextWindowTokens = po.value("context_window_tokens").toInt(0);
+                np.discoveredContextWindowTokens = po.value("discovered_context_window_tokens").toInt(0);
                 np.maxOutputTokens = po.value("max_output_tokens").toInt(0);
                 out.profiles.append(np);
             }
@@ -1904,7 +1911,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         tempSpin->setValue(p.temperature);
         tempSpin->blockSignals(false);
         syncTempComboFromSpin();
-        updateAutoCtxItemLabel(p.model, p.provider);
+        updateAutoCtxItemLabel(p.model, p.provider, p.discoveredContextWindowTokens);
         setCtxUiFromTokens(p.contextWindowTokens);
         setMaxOutUiFromTokens(p.maxOutputTokens);
         sslIgnoreCheck->setChecked(p.ignoreSslErrors);
@@ -2355,6 +2362,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             modelCombo->blockSignals(false);
             if (mEditedIdx >= 0 && mEditedIdx < mData.profiles.size()) {
                 mData.profiles[mEditedIdx].model = rawId;
+                mData.profiles[mEditedIdx].discoveredContextWindowTokens = (ctxLen >= 4096) ? ctxLen : 0;
                 updateAutoCtxItemLabel(rawId, mData.profiles[mEditedIdx].provider, ctxLen);
                 refreshProfileListItem(mEditedIdx);
             }
@@ -2370,11 +2378,14 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             refreshProfileListItem(mEditedIdx);
             for (int i = 0; i < modelCombo->count(); ++i) {
                 if (modelCombo->itemData(i, Qt::UserRole).toString() == clean) {
+                    const int itemCtxLen = modelCombo->itemData(i, Qt::UserRole + 2).toInt();
                     visionCheck->setChecked(modelCombo->itemData(i, Qt::UserRole + 1).toBool());
-                    updateAutoCtxItemLabel(clean, mData.profiles[mEditedIdx].provider, modelCombo->itemData(i, Qt::UserRole + 2).toInt());
+                    mData.profiles[mEditedIdx].discoveredContextWindowTokens = (itemCtxLen >= 4096) ? itemCtxLen : 0;
+                    updateAutoCtxItemLabel(clean, mData.profiles[mEditedIdx].provider, itemCtxLen);
                     return;
                 }
             }
+            mData.profiles[mEditedIdx].discoveredContextWindowTokens = 0;
             visionCheck->setChecked(AiLlmClient::guessModelSupportsVision(clean, mData.profiles[mEditedIdx].provider));
             updateAutoCtxItemLabel(clean, mData.profiles[mEditedIdx].provider);
         }
@@ -2454,6 +2465,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             if (mi.id == prev) {
                 visionCheck->setChecked(mi.supportsVision);
                 if (mEditedIdx >= 0 && mEditedIdx < mData.profiles.size()) {
+                    mData.profiles[mEditedIdx].discoveredContextWindowTokens = (mi.contextLength >= 4096) ? mi.contextLength : 0;
                     updateAutoCtxItemLabel(mi.id, mData.profiles[mEditedIdx].provider, mi.contextLength);
                 }
             }

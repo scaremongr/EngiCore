@@ -367,7 +367,9 @@ QList<AiTargetVerificationRecord> AiTargetVerificationLedger::failedRecords() co
 {
     QList<AiTargetVerificationRecord> out;
     for (const auto &rec : mByTarget) {
-        if (!rec.outcome.passed) {
+        if (!rec.outcome.passed &&
+            rec.outcome.status != QLatin1String("unverified_disk_output") &&
+            rec.outcome.status != QLatin1String("staged_draft")) {
             out.append(rec);
         }
     }
@@ -892,6 +894,32 @@ bool AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict(const QString &
     const bool hasEntMod = resObj.contains(QStringLiteral("entities_modified"));
     const int entMod = resObj.value(QStringLiteral("entities_modified")).toInt(-1);
 
+    auto hasOtherPositiveMutation = [&]() -> bool {
+        static const char *kPosIntKeys[] = {
+            "comments_added", "paragraphs_added", "tables_added", "table_rows_added",
+            "blocks_added", "images_embedded", "tracked_changes_applied", "headers_footers_updated",
+            "cells_updated", "formulas_updated", "rows_added", "sheets_added",
+            "changes_applied", "edits_applied", "entities_created", "entities_deleted",
+            "attributes_updated", "layers_fixed", "blocks_inserted", "operations_applied",
+            "layers_created", "layers_updated", "styles_updated", "purged_count"
+        };
+        for (const char *k : kPosIntKeys) {
+            if (resObj.value(QLatin1String(k)).toInt(0) > 0) {
+                return true;
+            }
+        }
+        static const char *kTrueBoolKeys[] = {
+            "body_replaced_keep_frame", "styles_applied", "layer_state_applied"
+        };
+        for (const char *k : kTrueBoolKeys) {
+            if (resObj.value(QLatin1String(k)).toBool(false)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool otherMutation = hasOtherPositiveMutation();
+
     // 1. Contradictory flags are never trusted as a valid edit!
     if (hasEdited && edited && hasNoEff && noEff) {
         return report(QStringLiteral("rejected_conflicting_flags"),
@@ -905,11 +933,11 @@ bool AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict(const QString &
         return report(QStringLiteral("rejected_conflicting_flags"),
                       QStringLiteral("conflicting_flags:saved=true_and_no_effective_changes=true"));
     }
-    if (hasEdited && edited && hasRepApplied && repApplied == 0) {
+    if (hasEdited && edited && hasRepApplied && repApplied == 0 && !otherMutation) {
         return report(QStringLiteral("rejected_conflicting_flags"),
                       QStringLiteral("conflicting_flags:edited=true_and_replacements_applied=0"));
     }
-    if (hasEdited && edited && hasEntMod && entMod == 0) {
+    if (hasEdited && edited && hasEntMod && entMod == 0 && !otherMutation) {
         return report(QStringLiteral("rejected_conflicting_flags"),
                       QStringLiteral("conflicting_flags:edited=true_and_entities_modified=0"));
     }
@@ -932,10 +960,10 @@ bool AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict(const QString &
             !normArgs.value(QStringLiteral("old_text")).toString().isEmpty() ||
             !normArgs.value(QStringLiteral("find_text")).toString().isEmpty() ||
             normArgs.contains(QStringLiteral("replace_text"));
-        if (hasRepApplied && repApplied == 0 && requestedReplace) {
+        if (hasRepApplied && repApplied == 0 && requestedReplace && !otherMutation) {
             return report(QStringLiteral("rejected_zero_effect"), QStringLiteral("replacements_applied=0"));
         }
-        if (hasEntMod && entMod == 0 && !resObj.contains(QStringLiteral("entities_created"))) {
+        if (hasEntMod && entMod == 0 && !otherMutation) {
             return report(QStringLiteral("rejected_zero_effect"), QStringLiteral("entities_modified=0"));
         }
     }

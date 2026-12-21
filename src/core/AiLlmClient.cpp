@@ -1033,16 +1033,19 @@ int AiLlmClient::guessModelContextWindow(const QString &modelId, AiProviderType 
         m.contains("gpt-4.1") || m.contains("llama-4-scout") || m.contains("qwen-plus") || m.contains("qwen3.5")) {
         return 1000000;
     }
+    if (m.contains("deepseek-v4") || m.contains("deepseek-v3.2") || m.contains("deepseek-v3.1") ||
+        (m.contains("deepseek") && m.contains("flash"))) {
+        return (provider == AiProviderType::Ollama) ? 128000 : 1000000;
+    }
+    if (m.contains("claude") && (m.contains("1m") || m.contains("1000k"))) {
+        return 1000000;
+    }
     if (m.contains("sol") || m.contains("terra")) {
         return 500000;
     }
-    // 400K family (GPT-5)
-    if (m.contains("gpt-5")) {
+    // 400K family (GPT-5 / GPT-6 / Astra)
+    if (m.contains("gpt-5") || m.contains("gpt-6") || m.contains("astra")) {
         return 400000;
-    }
-    // 272K family (GPT-6 / Astra)
-    if (m.contains("gpt-6") || m.contains("astra")) {
-        return 272000;
     }
     // 200K-256K family (Claude 3/4, OpenAI o3/o4, Grok-4, Kimi K2/K2.5, Qwen3-Max, GLM-4.7/5)
     if (m.contains("claude") || m.contains("openai/o3") || m.contains("openai/o4") ||
@@ -1069,8 +1072,9 @@ int AiLlmClient::guessModelContextWindow(const QString &modelId, AiProviderType 
         return 1000000;
     case AiProviderType::AnthropicClaude:
     case AiProviderType::ClaudeCli:
-    case AiProviderType::CodexCli:
         return 200000;
+    case AiProviderType::CodexCli:
+        return 400000;
     case AiProviderType::OpenAI:
     case AiProviderType::OpenRouter:
     case AiProviderType::DeepSeek:
@@ -1091,6 +1095,9 @@ int AiLlmClient::effectiveContextWindow(const AiProviderProfile &profile)
 {
     if (profile.contextWindowTokens >= 4096) {
         return profile.contextWindowTokens;
+    }
+    if (profile.discoveredContextWindowTokens >= 4096) {
+        return profile.discoveredContextWindowTokens;
     }
     return guessModelContextWindow(profile.model, profile.provider);
 }

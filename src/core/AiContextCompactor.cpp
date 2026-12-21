@@ -533,6 +533,12 @@ int AiContextCompactor::estimateMessagesTokens(const QJsonArray &messages,
     return total;
 }
 
+int AiContextCompactor::effectiveAutoCompactionBudget(int contextWindowTokens)
+{
+    const int safeWin = qMax(4096, contextWindowTokens);
+    return qMin(safeWin, kAutoCompactionSoftBudgetCap);
+}
+
 AiContextUsage AiContextCompactor::assessUsage(const QJsonArray &messages,
                                                int contextWindowTokens,
                                                int lastKnownPromptTokens,
@@ -543,9 +549,12 @@ AiContextUsage AiContextCompactor::assessUsage(const QJsonArray &messages,
     u.estimatedTokens = estimateMessagesTokens(messages, lastKnownPromptTokens, msgCountAtLastPrompt);
     u.percent = qMax(0, static_cast<int>((static_cast<qint64>(u.estimatedTokens) * 100LL) / u.contextWindowTokens));
 
-    if (u.percent >= kTier2ThresholdPercent && messages.size() > 10) {
+    const int autoBudget = effectiveAutoCompactionBudget(u.contextWindowTokens);
+    const int budgetPercent = qMax(0, static_cast<int>((static_cast<qint64>(u.estimatedTokens) * 100LL) / autoBudget));
+
+    if (budgetPercent >= kTier2ThresholdPercent && messages.size() > 10) {
         u.recommendedAction = AiCompactionAction::Tier2Semantic;
-    } else if (u.percent >= kTier1ThresholdPercent && messages.size() > 8) {
+    } else if (budgetPercent >= kTier1ThresholdPercent && messages.size() > 8) {
         u.recommendedAction = AiCompactionAction::Tier1Surgical;
     } else {
         u.recommendedAction = AiCompactionAction::None;

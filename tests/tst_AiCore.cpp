@@ -13129,6 +13129,43 @@ void tst_AiCore::testHarnessSpillPrunerCacheCompactionAndCanonicalLoopGuard()
     QCOMPARE(d2.action, AiLoopGuardAction::WarnRepeat);
     QVERIFY(d2.hint.contains(QStringLiteral("\"a\":{\"x\":2,\"y\":1}")));
     QCOMPARE(guard.checkBeforeExecute(QStringLiteral("modify_dwg_geometry"), argsOrder1).action, AiLoopGuardAction::BlockLoop);
+
+    // 5. Modern 2026 context window discovery priority & soft auto-compaction ceiling for 1M models
+    QCOMPARE(AiLlmClient::guessModelContextWindow(QStringLiteral("deepseek/deepseek-v4.1-flash-1214"), AiProviderType::OpenRouter), 1000000);
+    QCOMPARE(AiLlmClient::guessModelContextWindow(QStringLiteral("astra-6.3"), AiProviderType::CodexCli), 400000);
+    QCOMPARE(AiLlmClient::guessModelContextWindow(QString(), AiProviderType::CodexCli), 400000);
+    QCOMPARE(AiLlmClient::guessModelContextWindow(QStringLiteral("claude-sonnet-4-6-1m"), AiProviderType::OpenRouter), 1000000);
+
+    AiProviderProfile prof;
+    prof.provider = AiProviderType::OpenRouter;
+    prof.model = QStringLiteral("some-new-model");
+    prof.contextWindowTokens = 0;
+    prof.discoveredContextWindowTokens = 0;
+    QCOMPARE(AiLlmClient::effectiveContextWindow(prof), 128000);
+    prof.discoveredContextWindowTokens = 512000;
+    QCOMPARE(AiLlmClient::effectiveContextWindow(prof), 512000);
+    prof.contextWindowTokens = 256000;
+    QCOMPARE(AiLlmClient::effectiveContextWindow(prof), 256000);
+
+    QCOMPARE(AiContextCompactor::effectiveAutoCompactionBudget(128000), 128000);
+    QCOMPARE(AiContextCompactor::effectiveAutoCompactionBudget(1000000), 300000);
+
+    QJsonArray bigMsgs;
+    for (int i = 0; i < 12; ++i) {
+        bigMsgs.append(QJsonObject{{QStringLiteral("role"), (i % 2 == 0) ? QStringLiteral("user") : QStringLiteral("assistant")},
+                                   {QStringLiteral("content"), QStringLiteral("ok")}});
+    }
+    const AiContextUsage u100k = AiContextCompactor::assessUsage(bigMsgs, 1000000, 100000, bigMsgs.size());
+    QCOMPARE(u100k.percent, 10);
+    QCOMPARE(u100k.recommendedAction, AiCompactionAction::None);
+
+    const AiContextUsage u220k = AiContextCompactor::assessUsage(bigMsgs, 1000000, 220000, bigMsgs.size());
+    QCOMPARE(u220k.percent, 22);
+    QCOMPARE(u220k.recommendedAction, AiCompactionAction::Tier1Surgical);
+
+    const AiContextUsage u260k = AiContextCompactor::assessUsage(bigMsgs, 1000000, 260000, bigMsgs.size());
+    QCOMPARE(u260k.percent, 26);
+    QCOMPARE(u260k.recommendedAction, AiCompactionAction::Tier2Semantic);
 }
 
 void tst_AiCore::testP1DiagnosticFiveCasesAndMetrics()
@@ -13848,6 +13885,55 @@ void tst_AiCore::testW1DeliveryCoreAndEvalTruthfulness()
             QJsonObject{{QStringLiteral("edited"), false}, {QStringLiteral("saved"), false}, {QStringLiteral("no_effective_changes"), true}},
             &st, &det));
         QCOMPARE(st, QStringLiteral("rejected_zero_effect"));
+
+        // Non-replacement mutations (comments, paragraphs, created entities) with replacements_applied=0 / entities_modified=0 MUST pass
+        QVERIFY(!AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict(
+            QStringLiteral("review_word_document"), QJsonObject{},
+            QJsonObject{{QStringLiteral("edited"), true}, {QStringLiteral("saved"), true},
+                        {QStringLiteral("no_effective_changes"), false}, {QStringLiteral("replacements_applied"), 0},
+                        {QStringLiteral("comments_added"), 16}, {QStringLiteral("paragraphs_added"), 0}},
+            &st, &det));
+        QVERIFY(!AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict(
+            QStringLiteral("edit_word_document"), QJsonObject{},
+            QJsonObject{{QStringLiteral("edited"), true}, {QStringLiteral("saved"), true},
+                        {QStringLiteral("no_effective_changes"), false}, {QStringLiteral("replacements_applied"), 0},
+                        {QStringLiteral("paragraphs_added"), 3}},
+            &st, &det));
+        QVERIFY(!AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict(
+            QStringLiteral("modify_dwg_geometry"), QJsonObject{},
+            QJsonObject{{QStringLiteral("edited"), true}, {QStringLiteral("saved"), true},
+                        {QStringLiteral("entities_modified"), 0}, {QStringLiteral("entities_created"), 4}},
+            &st, &det));
+        QVERIFY(AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict(
+            QStringLiteral("review_word_document"), QJsonObject{},
+            QJsonObject{{QStringLiteral("edited"), true}, {QStringLiteral("saved"), true},
+                        {QStringLiteral("replacements_applied"), 0}, {QStringLiteral("comments_added"), 0},
+                        {QStringLiteral("paragraphs_added"), 0}},
+            &st, &det));
+        QCOMPARE(st, QStringLiteral("rejected_conflicting_flags"));
+
+        // failedRecords() must exclude staged_draft and unverified_disk_output, matching hasAnyFailure()
+        AiTargetVerificationLedger filterLedger;
+        AiTargetVerificationRecord stagedRec;
+        stagedRec.targetKey = tmp.filePath(QStringLiteral("draft.docx"));
+        stagedRec.outcome.passed = false;
+        stagedRec.outcome.status = QStringLiteral("staged_draft");
+        filterLedger.recordAssessment(stagedRec);
+        AiTargetVerificationRecord unvRec;
+        unvRec.targetKey = tmp.filePath(QStringLiteral("notes.bin"));
+        unvRec.outcome.passed = false;
+        unvRec.outcome.status = QStringLiteral("unverified_disk_output");
+        filterLedger.recordAssessment(unvRec);
+        QVERIFY(!filterLedger.hasAnyFailure());
+        QCOMPARE(filterLedger.failedRecords().size(), 0);
+        AiTargetVerificationRecord failRec;
+        failRec.targetKey = tmp.filePath(QStringLiteral("bad.docx"));
+        failRec.outcome.passed = false;
+        failRec.outcome.status = QStringLiteral("rejected_conflicting_flags");
+        filterLedger.recordAssessment(failRec);
+        QVERIFY(filterLedger.hasAnyFailure());
+        QCOMPARE(filterLedger.failedRecords().size(), 1);
+        QCOMPARE(filterLedger.failedRecords().first().outcome.status, QStringLiteral("rejected_conflicting_flags"));
 
         const QString fakeScorePath = tmp.filePath(QStringLiteral("corrupt_high_score.dwg"));
         {
