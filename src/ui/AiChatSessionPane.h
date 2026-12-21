@@ -569,6 +569,7 @@ private:
     int mLastLoopCheckChars = 0;
     int mAutoLoopRecoveryCount = 0;
     bool mForceLowReasoningNextStep = false;
+    bool mForceOffReasoningNextStep = false;
     int mLastStreamRenderedChars = 0;
     int mLastStatusContextPercent = 0;
 

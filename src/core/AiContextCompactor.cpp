@@ -1176,6 +1176,59 @@ AiContextCompactor::ReasoningLoopInfo AiContextCompactor::detectReasoningLoop(co
         return (2.0 * double(intersectCount)) / double(setA.size() + setB.size());
     };
 
+    auto extractNumericTokens = [](const QString &s) -> QStringList {
+        QStringList out;
+        const int n = s.size();
+        int i = 0;
+        while (i < n) {
+            if (s.at(i).isDigit()) {
+                int j = i + 1;
+                while (j < n) {
+                    const QChar ch = s.at(j);
+                    if (ch.isDigit()) {
+                        ++j;
+                    } else if ((ch == QLatin1Char('.') || ch == QLatin1Char(',')) &&
+                               j + 1 < n && s.at(j + 1).isDigit()) {
+                        j += 2;
+                    } else {
+                        break;
+                    }
+                }
+                out.append(s.mid(i, j - i));
+                i = j;
+            } else {
+                ++i;
+            }
+        }
+        return out;
+    };
+
+    auto hasDistinctNumericProgression = [&extractNumericTokens](const QString &a, const QString &b) -> bool {
+        const QStringList numsA = extractNumericTokens(a);
+        const QStringList numsB = extractNumericTokens(b);
+        if (numsA.isEmpty() || numsB.isEmpty()) {
+            return false;
+        }
+        if (numsA == numsB) {
+            return false;
+        }
+        QHash<QString, int> freqA;
+        freqA.reserve(numsA.size());
+        for (const QString &tok : numsA) {
+            ++freqA[tok];
+        }
+        int overlap = 0;
+        for (const QString &tok : numsB) {
+            auto it = freqA.find(tok);
+            if (it != freqA.end() && it.value() > 0) {
+                ++overlap;
+                --it.value();
+            }
+        }
+        const double ratio = (2.0 * double(overlap)) / double(numsA.size() + numsB.size());
+        return ratio < 0.85;
+    };
+
     // Rule A: Fast backward tail-anchor period check (catches exact & near-exact cyclic loops in microseconds)
     {
         const int winLen = qMin(12000, reasoning.size());
@@ -1202,8 +1255,10 @@ AiContextCompactor::ReasoningLoopInfo AiContextCompactor::detectReasoningLoop(co
                 const int d0 = hits[0] - hits[1];
                 const int d1 = hits[1] - hits[2];
                 if (d0 >= 28 && d0 <= 2800 && std::abs(d1 - d0) <= qMax(36, d0 / 4)) {
-                    const double sim01 = cycleSliceSimilarity(tail.mid(hits[1], d0), tail.mid(hits[2], d1));
-                    if (sim01 >= 0.80) {
+                    const QString slice0 = tail.mid(hits[1], d0);
+                    const QString slice1 = tail.mid(hits[2], d1);
+                    const double sim01 = cycleSliceSimilarity(slice0, slice1);
+                    if (sim01 >= 0.94 && !hasDistinctNumericProgression(slice0, slice1)) {
                         info.loopDetected = true;
                         info.reason = QStringLiteral("повторяющийся цикл рассуждений (период ~%1 симв.)").arg(d0);
                         info.loopStartHint = baseOffset + hits.last();
@@ -1224,10 +1279,15 @@ AiContextCompactor::ReasoningLoopInfo AiContextCompactor::detectReasoningLoop(co
                             ++matchingSpacings;
                         }
                     }
-                    const double sim01 = cycleSliceSimilarity(tail.mid(hits[1], d0), tail.mid(hits[2], d1));
-                    const double sim12 = cycleSliceSimilarity(tail.mid(hits[2], d1), tail.mid(hits[3], d2));
-                    if ((matchingSpacings >= 2 && qMax(sim01, sim12) >= 0.78) ||
-                        (hits.size() >= 5 && sim01 >= 0.78 && sim12 >= 0.78)) {
+                    const QString slice0 = tail.mid(hits[1], d0);
+                    const QString slice1 = tail.mid(hits[2], d1);
+                    const QString slice2 = tail.mid(hits[3], d2);
+                    const double sim01 = cycleSliceSimilarity(slice0, slice1);
+                    const double sim12 = cycleSliceSimilarity(slice1, slice2);
+                    const bool prog01 = hasDistinctNumericProgression(slice0, slice1);
+                    const bool prog12 = hasDistinctNumericProgression(slice1, slice2);
+                    if ((matchingSpacings >= 2 && ((sim01 >= 0.92 && !prog01) || (sim12 >= 0.92 && !prog12))) ||
+                        (hits.size() >= 5 && sim01 >= 0.90 && sim12 >= 0.90 && !prog01 && !prog12)) {
                         info.loopDetected = true;
                         info.reason = QStringLiteral("повторяющийся цикл рассуждений (период ~%1 симв.)").arg(d0);
                         info.loopStartHint = baseOffset + hits.last();
@@ -1331,7 +1391,7 @@ AiContextCompactor::ReasoningLoopInfo AiContextCompactor::detectReasoningLoop(co
     }
 
     // Rule C: Paraphrased self-doubt / churn loop (zero-regex O(N) word tokenizer + 4-gram ratio over final 10K chars)
-    if (reasoning.size() >= 22000) {
+    if (reasoning.size() >= 28000) {
         const int winLen = qMin(10000, reasoning.size());
         const QString tail = reasoning.right(winLen).toLower();
         QStringList words;
@@ -1357,14 +1417,27 @@ AiContextCompactor::ReasoningLoopInfo AiContextCompactor::detectReasoningLoop(co
                 unique4.insert(words[i] + QChar(' ') + words[i + 1] + QChar(' ') + words[i + 2] + QChar(' ') + words[i + 3]);
             }
             const double uniqueRatio = double(unique4.size()) / double(total4);
-            // Catch severe churn (< 30% unique 4-grams) early at 22k+, and slower repetitive self-doubt (< 48% unique) at 48k+
-            if (uniqueRatio < 0.30 || (reasoning.size() >= 48000 && uniqueRatio < 0.48)) {
-                info.loopDetected = true;
-                info.isHardCapOnly = false;
-                info.reason = QStringLiteral("циклическое повторение одних и тех же формулировок (уникальность %1%)")
-                                  .arg(qRound(uniqueRatio * 100.0));
-                info.loopStartHint = qMax(0, reasoning.size() - winLen);
-                return info;
+            // Catch severe churn (< 22% unique 4-grams) at 28k+, and slower repetitive self-doubt (< 32% unique) at 60k+,
+            // unless the second half of the tail introduces fresh numeric values (>= 8 new distinct numbers).
+            if (uniqueRatio < 0.22 || (reasoning.size() >= 60000 && uniqueRatio < 0.32)) {
+                const int half = tail.size() / 2;
+                const QStringList firstHalfNums = extractNumericTokens(tail.left(half));
+                const QStringList secondHalfNums = extractNumericTokens(tail.mid(half));
+                QSet<QString> firstSet(firstHalfNums.begin(), firstHalfNums.end());
+                QSet<QString> newSecondSet;
+                for (const QString &tok : secondHalfNums) {
+                    if (!firstSet.contains(tok)) {
+                        newSecondSet.insert(tok);
+                    }
+                }
+                if (newSecondSet.size() < 8) {
+                    info.loopDetected = true;
+                    info.isHardCapOnly = false;
+                    info.reason = QStringLiteral("циклическое повторение одних и тех же формулировок (уникальность %1%)")
+                                      .arg(qRound(uniqueRatio * 100.0));
+                    info.loopStartHint = qMax(0, reasoning.size() - winLen);
+                    return info;
+                }
             }
         }
     }

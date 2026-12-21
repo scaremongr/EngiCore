@@ -51,7 +51,7 @@ struct AiProviderProfile {
     QString model;        // Model name, or gpt://<folder_id>/<model> for YandexGPT
     QString extraParam;   // GigaChat scope (GIGACHAT_API_PERS/B2B/CORP) or Yandex folder_id
     bool ignoreSslErrors = false;
-    double temperature = 0.2;
+    double temperature = -1.0; // < 0.0 = Auto (omit from API payload so provider/model uses its native default)
     bool supportsVision = true;
     int contextWindowTokens = 0;           // 0 = auto-detect from model / provider
     int maxOutputTokens = 0;               // 0 = provider default (no explicit output cap)

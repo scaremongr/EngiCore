@@ -2301,6 +2301,125 @@ void tst_AiCore::testLoopGuardAndNormalization()
     const auto nonConsecRes = AiContextCompactor::detectReasoningLoop(nonConsecLoop);
     QVERIFY2(nonConsecRes.loopDetected, qPrintable(QStringLiteral("Expected non-consecutive loop detection, len=%1").arg(nonConsecLoop.size())));
 
+    // Regression 1: Multi-axis engineering review with identical regulatory boilerplate lines
+    // (mirrors VProject THINKING[23]: Ось 3.1 / 3.2 / 3.3 / 3.4 with distinct grades, lengths, radii)
+    // must NOT false-positive Rule A or Rule C.
+    const QString multiAxisReasoning = QStringLiteral(
+        "Проверяем продольный профиль по Ось 3.1 согласно СП 34.13330.2021 и ГОСТ Р 52399-2022.\n"
+        "Наибольший продольный уклон на участке составляет 16,30‰ при длине трассы 3202,70 м.\n"
+        "Минимальный радиус вертикальных кривых на переломах профиля равен 158 м.\n"
+        "Сверяем проектные отметки, рабочие отметки и сопряжение с существующей дорогой на пикетах.\n"
+        "Проверяем соответствие длины переходных кривых и видимости поверхности проезжей части.\n"
+        "Оцениваем необходимость дополнительных замечаний к ведомости вертикальных кривых и уклонов.\n"
+        "Проверяем соблюдение нормативных требований к продольному профилю участка и оформлению чертежа.\n\n"
+        "Проверяем продольный профиль по Ось 3.2 согласно СП 34.13330.2021 и ГОСТ Р 52399-2022.\n"
+        "Наибольший продольный уклон на участке составляет 12,00‰ при длине трассы 2600,00 м.\n"
+        "Минимальный радиус вертикальных кривых на переломах профиля равен 169,85 м.\n"
+        "Сверяем проектные отметки, рабочие отметки и сопряжение с существующей дорогой на пикетах.\n"
+        "Проверяем соответствие длины переходных кривых и видимости поверхности проезжей части.\n"
+        "Оцениваем необходимость дополнительных замечаний к ведомости вертикальных кривых и уклонов.\n"
+        "Проверяем соблюдение нормативных требований к продольному профилю участка и оформлению чертежа.\n\n"
+        "Проверяем продольный профиль по Ось 3.3 согласно СП 34.13330.2021 и ГОСТ Р 52399-2022.\n"
+        "Наибольший продольный уклон на участке составляет 17,90‰ при длине трассы 2910,40 м.\n"
+        "Минимальный радиус вертикальных кривых на переломах профиля равен 142 м.\n"
+        "Сверяем проектные отметки, рабочие отметки и сопряжение с существующей дорогой на пикетах.\n"
+        "Проверяем соответствие длины переходных кривых и видимости поверхности проезжей части.\n"
+        "Оцениваем необходимость дополнительных замечаний к ведомости вертикальных кривых и уклонов.\n"
+        "Проверяем соблюдение нормативных требований к продольному профилю участка и оформлению чертежа.\n\n"
+        "Проверяем продольный профиль по Ось 3.4 согласно СП 34.13330.2021 и ГОСТ Р 52399-2022.\n"
+        "Наибольший продольный уклон на участке составляет 14,50‰ при длине трассы 3450,00 м.\n"
+        "Минимальный радиус вертикальных кривых на переломах профиля равен 184 м.\n"
+        "Сверяем проектные отметки, рабочие отметки и сопряжение с существующей дорогой на пикетах.\n"
+        "Проверяем соответствие длины переходных кривых и видимости поверхности проезжей части.\n"
+        "Оцениваем необходимость дополнительных замечаний к ведомости вертикальных кривых и уклонов.\n"
+        "Проверяем соблюдение нормативных требований к продольному профилю участка и оформлению чертежа.\n");
+    QVERIFY(multiAxisReasoning.size() >= 2400);
+    const auto multiAxisRes = AiContextCompactor::detectReasoningLoop(multiAxisReasoning);
+    QVERIFY2(!multiAxisRes.loopDetected,
+             qPrintable(QStringLiteral("Unexpected false positive on multi-axis review: %1").arg(multiAxisRes.reason)));
+
+    // Regression 2: Verbatim 4x norm-list loop (mirrors THINKING[16]) MUST still trigger.
+    const QString normBlock = QStringLiteral(
+        "Повторно сверяю перечень обязательных нормативных ссылок для заключения:\n"
+        "1) СП 34.13330.2021 п. 5.12 — наибольшие продольные уклоны на загородных дорогах;\n"
+        "2) ГОСТ Р 52399-2022 п. 6.4 — геометрические элементы поперечного профиля;\n"
+        "3) СП 42.13330.2016 п. 11.8 — параметры улиц и проездов в границах населённого пункта;\n"
+        "4) ГОСТ Р 52766-2007 п. 4.3 — элементы обустройства автомобильных дорог;\n"
+        "5) СП 35.13330.2011 п. 5.28 — габариты приближения и водоотводные сооружения;\n"
+        "6) ГОСТ 33178-2014 п. 5.1 — классификация и расчётные скорости движения;\n"
+        "7) СП 78.13330.2012 п. 7.2 — требования к контролю ровности и коэффициенту сцепления.\n");
+    QVERIFY(normBlock.size() >= 550 && normBlock.size() <= 800);
+    const QString verbatimNormLoop = normBlock + normBlock + normBlock + normBlock;
+    const auto verbatimNormRes = AiContextCompactor::detectReasoningLoop(verbatimNormLoop);
+    QVERIFY2(verbatimNormRes.loopDetected,
+             qPrintable(QStringLiteral("Expected verbatim 4x norm-list loop detection, len=%1").arg(verbatimNormLoop.size())));
+
+    // Regression 3: Universal Auto temperature default & OpenAI-compatible reasoning_content forwarding.
+    const AiProviderProfile defaultProf;
+    QVERIFY2(defaultProf.temperature < 0.0, "Default AiProviderProfile::temperature must be Auto (< 0.0)");
+    for (const auto &preset : AiLlmClient::builtInPresets()) {
+        QVERIFY2(preset.temperature < 0.0,
+                 qPrintable(QStringLiteral("Built-in preset %1 should default to Auto temperature (< 0.0)").arg(preset.id)));
+    }
+
+    const QJsonArray testMsgs{
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("old question")}},
+        QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), QStringLiteral("")},
+            {QStringLiteral("_turn_reasoning"), QStringLiteral("old thinking should be stripped")},
+            {QStringLiteral("tool_calls"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("call_old")},
+                    {QStringLiteral("type"), QStringLiteral("function")},
+                    {QStringLiteral("function"), QJsonObject{{QStringLiteral("name"), QStringLiteral("noop")}, {QStringLiteral("arguments"), QStringLiteral("{}")}}}
+                }
+            }}
+        },
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("tool")}, {QStringLiteral("tool_call_id"), QStringLiteral("call_old")}, {QStringLiteral("content"), QStringLiteral("ok")}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("active question")}},
+        QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("assistant")},
+            {QStringLiteral("content"), QStringLiteral("")},
+            {QStringLiteral("_turn_reasoning"), QStringLiteral("active thinking must stay")},
+            {QStringLiteral("tool_calls"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("call_cur")},
+                    {QStringLiteral("type"), QStringLiteral("function")},
+                    {QStringLiteral("function"), QJsonObject{{QStringLiteral("name"), QStringLiteral("noop")}, {QStringLiteral("arguments"), QStringLiteral("{}")}}}
+                }
+            }}
+        },
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("tool")}, {QStringLiteral("tool_call_id"), QStringLiteral("call_cur")}, {QStringLiteral("content"), QStringLiteral("ok")}}
+    };
+
+    AiProviderProfile orProf;
+    orProf.provider = AiProviderType::OpenRouter;
+    orProf.model = QStringLiteral("vendor/reasoning-model");
+    orProf.temperature = -1.0;
+    const QJsonObject orBodyAuto = AiLlmClient::buildOpenAiChatBody(orProf, testMsgs, QJsonArray{}, false, AiChatOptions{});
+    QVERIFY2(!orBodyAuto.contains(QStringLiteral("temperature")), "Auto temperature (< 0.0) must be omitted from API payload");
+    const QJsonArray orMsgs = orBodyAuto.value(QStringLiteral("messages")).toArray();
+    QVERIFY(!orMsgs[1].toObject().contains(QStringLiteral("reasoning_content")));
+    QVERIFY(!orMsgs[1].toObject().contains(QStringLiteral("_turn_reasoning")));
+    QCOMPARE(orMsgs[4].toObject().value(QStringLiteral("reasoning_content")).toString(), QStringLiteral("active thinking must stay"));
+    QVERIFY(!orMsgs[4].toObject().contains(QStringLiteral("_turn_reasoning")));
+
+    orProf.temperature = 0.4;
+    const QJsonObject orBodyExplicit = AiLlmClient::buildOpenAiChatBody(orProf, testMsgs, QJsonArray{}, false, AiChatOptions{});
+    QVERIFY(orBodyExplicit.contains(QStringLiteral("temperature")));
+    QCOMPARE(orBodyExplicit.value(QStringLiteral("temperature")).toDouble(), 0.4);
+
+    AiProviderProfile oaiProf;
+    oaiProf.provider = AiProviderType::OpenAI;
+    oaiProf.model = QStringLiteral("gpt-4o");
+    oaiProf.temperature = -1.0;
+    oaiProf.maxOutputTokens = 2048;
+    const QJsonObject oaiBody = AiLlmClient::buildOpenAiChatBody(oaiProf, testMsgs, QJsonArray{}, false, AiChatOptions{});
+    QVERIFY(!oaiBody.contains(QStringLiteral("temperature")));
+    QCOMPARE(oaiBody.value(QStringLiteral("max_tokens")).toInt(), 2048);
+    QVERIFY(!oaiBody.contains(QStringLiteral("max_completion_tokens")));
+
     // Trial DWG rename guard: AR_01_Plan_1F_v1.dwg -> _v2 -> _v3 map to the same normalized key
     // and stop rebuild loops cleanly after an 86/100 (0 collisions) pass.
     AiToolLoopGuard trialGuard;
