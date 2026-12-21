@@ -7268,6 +7268,7 @@ void AiChatSessionPane::resetConversation()
     mLastLoopCheckChars = 0;
     mAutoLoopRecoveryCount = 0;
     mForceLowReasoningNextStep = false;
+    mForceOffReasoningNextStep = false;
     mLastPromptTokens = 0;
     mMsgCountAtLastPrompt = 0;
     mOverflowRetryPending = false;
@@ -7823,6 +7824,7 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
     mLastLoopCheckChars = 0;
     mAutoLoopRecoveryCount = 0;
     mForceLowReasoningNextStep = false;
+    mForceOffReasoningNextStep = false;
     mLastPromptTokens = 0;
     mMsgCountAtLastPrompt = 0;
     mOverflowRetryPending = false;
@@ -8817,6 +8819,7 @@ void AiChatSessionPane::onStopClicked()
     mLastLoopCheckChars = 0;
     mAutoLoopRecoveryCount = 0;
     mForceLowReasoningNextStep = false;
+    mForceOffReasoningNextStep = false;
 
     // 1. Keep interrupted reasoning visible in chat (collapsible) so useful thoughts never vanish
     const QString displayPartialReasoning = mCurrentRequestMasked ? mDlpVault.unmaskText(partialReasoning) : partialReasoning;
@@ -8950,31 +8953,43 @@ void AiChatSessionPane::handleReasoningLoopAbort(const QString &loopReason, bool
     sanitizeMessageHistory();
     const int savedChars = preserveInterruptedTurnContext(rawReasoning, QString(), true, loopReason, isHardCapOnly);
 
-    if (mAutoLoopRecoveryCount < 1) {
+    if (mAutoLoopRecoveryCount < 2) {
+        const bool escalateToDirectMode = (mAutoLoopRecoveryCount >= 1);
         ++mAutoLoopRecoveryCount;
-        mForceLowReasoningNextStep = true;
+        mForceLowReasoningNextStep = !escalateToDirectMode;
+        mForceOffReasoningNextStep = escalateToDirectMode;
         mMessages.append(QJsonObject{
             {"role", "user"},
-            {"content", isHardCapOnly
+            {"content", escalateToDirectMode
                 ? QStringLiteral(
-                    "[Переход к действию после длительного планирования]: Твои расчёты и план выше сохранены. "
-                    "Сразу вызови нужный инструмент или выдай готовый ответ, не пересчитывая заново.")
-                : QStringLiteral(
-                    "[Авто-восстановление после зацикливания рассуждений]: Не повторяй анализ заново и не перепроверяй по кругу. "
-                    "Опирайся на уже найденные выше выводы и сразу переходи к действию — вызови нужный инструмент или выдай готовый ответ (кратко и по делу).")}
+                    "[Прямой шаг без внутренних рассуждений]: Выводы и расчёты выше сохранены. "
+                    "Ответь сразу без блока размышлений — вызови нужный инструмент или выдай готовый результат.")
+                : (isHardCapOnly
+                    ? QStringLiteral(
+                        "[Переход к действию после длительного планирования]: Твои расчёты и план выше сохранены. "
+                        "Сразу вызови нужный инструмент или выдай готовый ответ, не пересчитывая заново.")
+                    : QStringLiteral(
+                        "[Авто-восстановление после зацикливания рассуждений]: Не повторяй анализ заново и не перепроверяй по кругу. "
+                        "Опирайся на уже найденные выше выводы и сразу переходи к действию — вызови нужный инструмент или выдай готовый ответ (кратко и по делу)."))}
         });
         appendSystemNote(
-            isHardCapOnly
-                ? tr("⏱️ Достигнут безопасный лимит длины непрерывных рассуждений (%1, на %2 тыс. симв.) — "
-                     "основные расчёты и черновик (%3 симв.) сохранены. Перевожу модель к вызову инструмента / итоговому ответу…")
+            escalateToDirectMode
+                ? tr("⚡ Повторная остановка рассуждений (%1, на %2 тыс. симв.) — полезные выводы (%3 симв.) сохранены. "
+                     "Временно отключаю внутренние рассуждения («Мысли → Выкл» на один шаг), чтобы сразу перейти к действию или ответу…")
                       .arg(loopReason.toHtmlEscaped())
                       .arg(QString::number(origChars / 1000.0, 'f', 1))
                       .arg(savedChars)
-                : tr("⚠️ Обнаружено зацикливание рассуждений модели (%1, на %2 тыс. симв.) — генерация остановлена автоматически, "
-                     "зацикленный хвост удалён, полезные выводы (%3 симв.) сохранены. Автоматически запрашиваю итоговый ответ / действие…")
-                      .arg(loopReason.toHtmlEscaped())
-                      .arg(QString::number(origChars / 1000.0, 'f', 1))
-                      .arg(savedChars));
+                : (isHardCapOnly
+                    ? tr("⏱️ Достигнут безопасный лимит длины непрерывных рассуждений (%1, на %2 тыс. симв.) — "
+                         "основные расчёты и черновик (%3 симв.) сохранены. Перевожу модель к вызову инструмента / итоговому ответу…")
+                          .arg(loopReason.toHtmlEscaped())
+                          .arg(QString::number(origChars / 1000.0, 'f', 1))
+                          .arg(savedChars)
+                    : tr("⚠️ Обнаружено зацикливание рассуждений модели (%1, на %2 тыс. симв.) — генерация остановлена автоматически, "
+                         "зацикленный хвост удалён, полезные выводы (%3 симв.) сохранены. Автоматически запрашиваю итоговый ответ / действие…")
+                          .arg(loopReason.toHtmlEscaped())
+                          .arg(QString::number(origChars / 1000.0, 'f', 1))
+                          .arg(savedChars)));
         saveCurrentSession();
         QTimer::singleShot(0, this, [this]() {
             if (mBusy) {
@@ -8984,9 +8999,10 @@ void AiChatSessionPane::handleReasoningLoopAbort(const QString &loopReason, bool
         return;
     }
 
-    // Already auto-recovered once this turn — pause cleanly with resumable links so the user never hits a dead end
+    // Already auto-recovered twice (Low -> Off) this turn — pause cleanly with resumable links so the user never hits a dead end
     mAutoLoopRecoveryCount = 0;
     mForceLowReasoningNextStep = false;
+    mForceOffReasoningNextStep = false;
     mPausedOnError = true;
     setBusy(false);
     appendSystemNote(
@@ -9709,6 +9725,7 @@ void AiChatSessionPane::submitDrawingMarkupSubmission(const AiDrawingMarkupSubmi
     mPendingMidRunContextNotices.clear();
     mAutoLoopRecoveryCount = 0;
     mForceLowReasoningNextStep = false;
+    mForceOffReasoningNextStep = false;
     mBatchFileReadsExecuted = 0;
     mTurnFileReadsExecuted = 0;
     mBatchBulkGuardNotified = false;
@@ -10690,6 +10707,7 @@ void AiChatSessionPane::onAnchorClicked(const QUrl &url)
                 mAutoLoopRecoveryCount = 0;
                 mLastLoopCheckChars = 0;
                 mForceLowReasoningNextStep = forceLowReasoning;
+                mForceOffReasoningNextStep = false;
                 mBatchFileReadsExecuted = 0;
                 mTurnFileReadsExecuted = 0;
                 mBatchBulkGuardNotified = false;
@@ -11146,6 +11164,7 @@ void AiChatSessionPane::onSendClicked()
     mPendingMidRunContextNotices.clear();
     mAutoLoopRecoveryCount = 0;
     mForceLowReasoningNextStep = false;
+    mForceOffReasoningNextStep = false;
     mBatchFileReadsExecuted = 0;
     mTurnFileReadsExecuted = 0;
     mBatchBulkGuardNotified = false;
@@ -12011,7 +12030,11 @@ void AiChatSessionPane::sendChatCompletionRequest()
     AiChatOptions opts;
     opts.enableStreaming = mEnableStreaming;
     opts.enablePromptCaching = mEnablePromptCaching;
-    if (mForceLowReasoningNextStep) {
+    if (mForceOffReasoningNextStep) {
+        mForceOffReasoningNextStep = false;
+        mForceLowReasoningNextStep = false;
+        opts.reasoningEffort = mReasoningFallbackPending ? AiReasoningEffort::Auto : AiReasoningEffort::Off;
+    } else if (mForceLowReasoningNextStep) {
         mForceLowReasoningNextStep = false;
         opts.reasoningEffort = (mReasoningEffort == AiReasoningEffort::Off)
             ? AiReasoningEffort::Off
@@ -12428,8 +12451,8 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
         mTransientDegenerateRetryCount = 0;
     }
     QJsonObject assistantMsgForHistory = cleanResp.rawAssistantMessage;
-    // DeepSeek/Kimi/Zhipu direct APIs require reasoning_content on active tool-call turns;
-    // AiLlmClient::buildOpenAiChatBody promotes _turn_reasoning ONLY for those providers on active turns and strips it everywhere else.
+    // AiLlmClient::buildOpenAiChatBody universally preserves _turn_reasoning as reasoning_content
+    // during active tool-call turns on OpenAI-compatible gateways/models and strips it from older turns.
     if (!cleanResp.toolCalls.isEmpty() && !cleanResp.reasoning.trimmed().isEmpty()) {
         assistantMsgForHistory.insert("_turn_reasoning", cleanResp.reasoning.trimmed());
     }

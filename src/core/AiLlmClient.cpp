@@ -1107,67 +1107,67 @@ QList<AiProviderProfile> AiLlmClient::builtInPresets()
     return {
         AiProviderProfile{
             "openrouter", "OpenRouter (Claude / GPT / Gemini / DeepSeek)", AiProviderType::OpenRouter,
-            "https://openrouter.ai/api/v1", "", "anthropic/claude-sonnet-4.5", "", false, 0.2, true
+            "https://openrouter.ai/api/v1", "", "anthropic/claude-sonnet-4.5", "", false, -1.0, true
         },
         AiProviderProfile{
             "ollama_local", "Ollama (локально · Qwen 3)", AiProviderType::Ollama,
-            "http://localhost:11434/v1", "", "qwen3:14b", "", false, 0.2, false
+            "http://localhost:11434/v1", "", "qwen3:14b", "", false, -1.0, false
         },
         AiProviderProfile{
             "vllm_local", "vLLM / LM Studio (корпоративный сервер)", AiProviderType::LmStudioOrVllm,
-            "http://localhost:1234/v1", "", "qwen3-32b", "", false, 0.2, false
+            "http://localhost:1234/v1", "", "qwen3-32b", "", false, -1.0, false
         },
         AiProviderProfile{
             "gigachat", "GigaChat 2 Max (Сбер, РФ)", AiProviderType::GigaChat,
-            "https://gigachat.devices.sberbank.ru/api/v1", "", "GigaChat-2-Max", "GIGACHAT_API_PERS", true, 0.2, true
+            "https://gigachat.devices.sberbank.ru/api/v1", "", "GigaChat-2-Max", "GIGACHAT_API_PERS", true, -1.0, true
         },
         AiProviderProfile{
             "yandexgpt", "YandexGPT / AI Studio (Яндекс, РФ)", AiProviderType::YandexGpt,
-            "https://llm.api.cloud.yandex.net/v1", "", "yandexgpt/latest", "", false, 0.2, false
+            "https://llm.api.cloud.yandex.net/v1", "", "yandexgpt/latest", "", false, -1.0, false
         },
         AiProviderProfile{
             "deepseek", "DeepSeek API", AiProviderType::DeepSeek,
-            "https://api.deepseek.com/v1", "", "deepseek-chat", "", false, 0.2, false
+            "https://api.deepseek.com/v1", "", "deepseek-chat", "", false, -1.0, false
         },
         AiProviderProfile{
             "openai", "OpenAI (GPT-5)", AiProviderType::OpenAI,
-            "https://api.openai.com/v1", "", "gpt-5", "", false, 0.2, true
+            "https://api.openai.com/v1", "", "gpt-5", "", false, -1.0, true
         },
         AiProviderProfile{
             "claude", "Anthropic Claude", AiProviderType::AnthropicClaude,
-            "https://api.anthropic.com/v1", "", "claude-sonnet-4-5", "", false, 0.2, true
+            "https://api.anthropic.com/v1", "", "claude-sonnet-4-5", "", false, -1.0, true
         },
         AiProviderProfile{
             "gemini", "Google Gemini", AiProviderType::GoogleGemini,
-            "https://generativelanguage.googleapis.com/v1beta/openai", "", "gemini-2.5-pro", "", false, 0.2, true
+            "https://generativelanguage.googleapis.com/v1beta/openai", "", "gemini-2.5-pro", "", false, -1.0, true
         },
         AiProviderProfile{
             "custom", "Свой OpenAI-совместимый шлюз", AiProviderType::CustomOpenAi,
-            "http://localhost:8000/v1", "", "model-name", "", false, 0.2, false
+            "http://localhost:8000/v1", "", "model-name", "", false, -1.0, false
         },
         AiProviderProfile{
             "qwen_china", "Qwen / Alibaba Cloud (Китай, прямой)", AiProviderType::CustomOpenAi,
-            "https://dashscope.aliyuncs.com/compatible-mode/v1", "", "qwen-plus", "", false, 0.2, false
+            "https://dashscope.aliyuncs.com/compatible-mode/v1", "", "qwen-plus", "", false, -1.0, false
         },
         AiProviderProfile{
             "zhipu_glm", "Zhipu GLM (Китай, прямой · bigmodel.cn)", AiProviderType::CustomOpenAi,
-            "https://open.bigmodel.cn/api/paas/v4", "", "glm-4.7", "", false, 0.2, false
+            "https://open.bigmodel.cn/api/paas/v4", "", "glm-4.7", "", false, -1.0, false
         },
         AiProviderProfile{
             "moonshot_kimi", "Moonshot Kimi (Китай, прямой)", AiProviderType::CustomOpenAi,
-            "https://api.moonshot.cn/v1", "", "kimi-k2.5", "", false, 0.2, true
+            "https://api.moonshot.cn/v1", "", "kimi-k2.5", "", false, -1.0, true
         },
         AiProviderProfile{
             "claude_cli", "Claude Code CLI (подписка Pro/Max)", AiProviderType::ClaudeCli,
-            "", "", "auto", "", false, 0.2, false
+            "", "", "auto", "", false, -1.0, false
         },
         AiProviderProfile{
             "codex_cli", "OpenAI Codex CLI (подписка ChatGPT Plus/Pro)", AiProviderType::CodexCli,
-            "", "", "auto", "", false, 0.2, false
+            "", "", "auto", "", false, -1.0, false
         },
         AiProviderProfile{
             "gemini_cli", "Gemini CLI (подписка Google / AI Pro)", AiProviderType::GeminiCli,
-            "", "", "auto", "", false, 0.2, false
+            "", "", "auto", "", false, -1.0, false
         }
     };
 }
@@ -1618,10 +1618,16 @@ QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
     const bool isZhipu = urlLow.contains("bigmodel.cn") || urlLow.contains("api.z.ai") || mLow.startsWith("glm-");
     const bool isMoonshot = urlLow.contains("moonshot.") || mLow.contains("kimi");
     const bool isDeepSeekDirect = (profile.provider == AiProviderType::DeepSeek) || urlLow.contains("deepseek.com");
-    const bool keepToolTurnReasoning = isDeepSeekDirect || isZhipu || isMoonshot || isDashScope;
+    const bool keepToolTurnReasoning =
+        profile.provider != AiProviderType::OpenAI &&
+        profile.provider != AiProviderType::GigaChat &&
+        profile.provider != AiProviderType::YandexGpt &&
+        profile.provider != AiProviderType::GoogleGemini;
 
-    // 1. Clean messages: keep `reasoning_content` ONLY for active tool-call turns on DeepSeek/Kimi/Zhipu/Qwen
-    //    (required by DeepSeek/Kimi thinking API during tool loops, stripped everywhere else to save tokens).
+    // 1. Clean messages: echo `reasoning_content` back during active tool-call turns (i > lastUserIdx
+    //    with non-empty tool_calls and non-empty _turn_reasoning/reasoning_content) on all OpenAI-compatible
+    //    gateways/local servers (OpenRouter, DeepSeek, Ollama, vLLM/LM Studio, DashScope, Zhipu, Moonshot,
+    //    CustomOpenAi), and strip it from older turns to save tokens.
     int lastUserIdx = -1;
     for (int i = messages.size() - 1; i >= 0; --i) {
         if (messages[i].toObject().value("role").toString() == QLatin1String("user")) {
@@ -1751,20 +1757,20 @@ QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
     body.insert("model", modelName);
     body.insert("messages", preparedMessages);
 
-    // OpenAI strict o1/o3/o4 reasoning models reject custom `temperature`
-    const bool omitTemperature =
+    // OpenAI strict o1/o3/o4 reasoning models reject custom `temperature` and require `max_completion_tokens`
+    const bool isOpenAiReasoningNoTemp =
         (profile.provider == AiProviderType::OpenAI) &&
         (mLow == QLatin1String("o1") || mLow.startsWith("o1-") ||
          mLow == QLatin1String("o3") || mLow.startsWith("o3-") ||
          mLow.startsWith("o4-"));
-    if (!omitTemperature) {
+    if (!isOpenAiReasoningNoTemp && profile.temperature >= 0.0) {
         body.insert("temperature", profile.temperature);
     }
 
     const int maxOut = (options.maxOutputTokens > 0) ? options.maxOutputTokens : profile.maxOutputTokens;
     if (!isTest && maxOut > 0) {
         if (profile.provider == AiProviderType::OpenAI &&
-            (omitTemperature || mLow.contains("gpt-5"))) {
+            (isOpenAiReasoningNoTemp || mLow.contains("gpt-5"))) {
             body.insert("max_completion_tokens", maxOut);
         } else {
             body.insert("max_tokens", maxOut);
@@ -2492,7 +2498,9 @@ QJsonObject AiLlmClient::convertOpenAiToAnthropicBody(const AiProviderProfile &p
         body.insert("max_tokens", (userMaxOut > budget + 512) ? userMaxOut : minTotal);
     } else {
         body.insert("max_tokens", userMaxOut > 0 ? userMaxOut : 4096);
-        body.insert("temperature", profile.temperature);
+        if (profile.temperature >= 0.0) {
+            body.insert("temperature", profile.temperature);
+        }
     }
     if (!systemText.isEmpty()) {
         if (enablePromptCaching && systemText.size() >= 1000) {

@@ -432,7 +432,7 @@ AiSettingsData AiSettingsDialog::importConfigFromJson(const QJsonObject &obj, co
                 np.model = po.value("model").toString().trimmed();
                 np.extraParam = po.value("extra_param").toString().trimmed();
                 np.ignoreSslErrors = po.value("ignore_ssl_errors").toBool(false);
-                np.temperature = po.value("temperature").toDouble(0.2);
+                np.temperature = po.value("temperature").toDouble(-1.0);
                 np.supportsVision = po.contains("supports_vision")
                     ? po.value("supports_vision").toBool(true)
                     : AiLlmClient::guessModelSupportsVision(np.model, np.provider);
@@ -773,11 +773,13 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     // 1) Стиль ответов (Температура)
     const QString tempTip = tr(
         "Стиль ответов (параметр «температура», от 0.0 до 1.5) — управляет строгостью нейросети:\n"
+        "• Авто — по умолчанию модели (рекомендуется) — поле temperature не передаётся в API, "
+        "поэтому рассуждающие и обычные модели используют свои штатные настройки (меньше риск зацикливания).\n"
         "• 0.0 (Строгий) — максимально одинаковые ответы без вариаций (формулы, таблицы, SQL).\n"
-        "• 0.2 (Точный инженерный · рекомендуется) — оптимально для чертежей DWG, норм ГОСТ/СП, расчётов и работы с инструментами.\n"
+        "• 0.2 (Точный инженерный) — для чертежей DWG, норм ГОСТ/СП, расчётов и работы с инструментами.\n"
         "• 0.4 (Сбалансированный) — естественный деловой стиль для официальных писем, ПЗ и отчётов.\n"
         "• 0.7 (Свободный) — больше вариантов формулировок и идей.\n"
-        "Совет: для инженерных задач не ставьте выше 0.7 — при высоких значениях модель чаще «фантазирует» и ошибается в параметрах инструментов.");
+        "Совет: для рассуждающих моделей оставляйте «Авто» — принудительная низкая температура повышает риск повторов в мыслях.");
 
     auto *tempRow = new QHBoxLayout();
     tempRow->setContentsMargins(0, 0, 0, 0);
@@ -787,8 +789,9 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     tempPresetCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     tempPresetCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     tempPresetCombo->setMinimumContentsLength(14);
+    tempPresetCombo->addItem(tr("Авто — по умолчанию модели (рек.)"), -2);
     tempPresetCombo->addItem(tr("Строгий — только факты, формулы и таблицы (0.0)"), 0);
-    tempPresetCombo->addItem(tr("Точный инженерный — чертежи, ГОСТ и расчёты (0.2 · рек.)"), 200);
+    tempPresetCombo->addItem(tr("Точный инженерный — чертежи, ГОСТ и расчёты (0.2)"), 200);
     tempPresetCombo->addItem(tr("Сбалансированный — деловые письма и ПЗ (0.4)"), 400);
     tempPresetCombo->addItem(tr("Свободный — варианты формулировок и идеи (0.7)"), 700);
     tempPresetCombo->addItem(tr("Своё значение (вручную) →"), -1);
@@ -1666,8 +1669,58 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             AiPrivacyShield::tierLongDescription(tier).toHtmlEscaped()));
     };
 
-    auto syncTempComboFromSpin = [tempPresetCombo, tempSpin]() {
-        const int milli = qRound(tempSpin->value() * 1000.0);
+    auto setTempUiFromValue = [tempPresetCombo, tempSpin](double temp) {
+        tempPresetCombo->blockSignals(true);
+        tempSpin->blockSignals(true);
+        if (temp < 0.0) {
+            const int autoIdx = tempPresetCombo->findData(-2);
+            if (autoIdx >= 0) tempPresetCombo->setCurrentIndex(autoIdx);
+            tempSpin->setVisible(false);
+        } else {
+            const double clamped = qBound(0.0, temp, 1.5);
+            tempSpin->setValue(clamped);
+            tempSpin->setVisible(true);
+            const int milli = qRound(clamped * 1000.0);
+            int targetIdx = tempPresetCombo->findData(-1);
+            for (int i = 0; i < tempPresetCombo->count(); ++i) {
+                const int d = tempPresetCombo->itemData(i).toInt();
+                if (d >= 0 && qAbs(d - milli) <= 4) {
+                    targetIdx = i;
+                    break;
+                }
+            }
+            if (targetIdx >= 0) tempPresetCombo->setCurrentIndex(targetIdx);
+        }
+        tempSpin->blockSignals(false);
+        tempPresetCombo->blockSignals(false);
+    };
+
+    auto getEffectiveTemp = [tempPresetCombo, tempSpin]() -> double {
+        const int d = tempPresetCombo->currentData().toInt();
+        if (d == -2) return -1.0;
+        if (d >= 0) return static_cast<double>(d) / 1000.0;
+        return tempSpin->value();
+    };
+
+    connect(tempPresetCombo, QOverload<int>::of(&QComboBox::activated), this, [tempPresetCombo, tempSpin](int idx) {
+        if (idx < 0) return;
+        const int d = tempPresetCombo->itemData(idx).toInt();
+        if (d == -2) {
+            tempSpin->setVisible(false);
+        } else if (d >= 0) {
+            tempSpin->setVisible(true);
+            tempSpin->blockSignals(true);
+            tempSpin->setValue(static_cast<double>(d) / 1000.0);
+            tempSpin->blockSignals(false);
+        } else {
+            tempSpin->setVisible(true);
+            tempSpin->setFocus();
+            tempSpin->selectAll();
+        }
+    });
+    connect(tempSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [tempPresetCombo, tempSpin](double val) {
+        if (tempPresetCombo->currentData().toInt() == -2) return;
+        const int milli = qRound(val * 1000.0);
         int targetIdx = tempPresetCombo->findData(-1);
         for (int i = 0; i < tempPresetCombo->count(); ++i) {
             const int d = tempPresetCombo->itemData(i).toInt();
@@ -1679,22 +1732,6 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         tempPresetCombo->blockSignals(true);
         if (targetIdx >= 0) tempPresetCombo->setCurrentIndex(targetIdx);
         tempPresetCombo->blockSignals(false);
-    };
-
-    connect(tempPresetCombo, QOverload<int>::of(&QComboBox::activated), this, [tempPresetCombo, tempSpin](int idx) {
-        if (idx < 0) return;
-        const int milli = tempPresetCombo->itemData(idx).toInt();
-        if (milli >= 0) {
-            tempSpin->blockSignals(true);
-            tempSpin->setValue(static_cast<double>(milli) / 1000.0);
-            tempSpin->blockSignals(false);
-        } else {
-            tempSpin->setFocus();
-            tempSpin->selectAll();
-        }
-    });
-    connect(tempSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [syncTempComboFromSpin](double) {
-        syncTempComboFromSpin();
     });
 
     auto updateAutoCtxItemLabel = [ctxPresetCombo](const QString &modelId, AiProviderType prov, int explicitServerCtxTokens = 0) {
@@ -1800,7 +1837,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     });
 
     auto saveFieldsToEdited = [this, profileNameEdit, providerTypeCombo, urlEdit, keyEdit, modelCombo, extraEdit,
-                               tempSpin, getEffectiveCtxTokens, getEffectiveMaxOutTokens, sslIgnoreCheck, visionCheck,
+                               getEffectiveTemp, getEffectiveCtxTokens, getEffectiveMaxOutTokens, sslIgnoreCheck, visionCheck,
                                stripModelBadge, refreshProfileListItem]() {
         if (mEditedIdx < 0 || mEditedIdx >= mData.profiles.size()) return;
         auto &p = mData.profiles[mEditedIdx];
@@ -1811,7 +1848,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         p.apiKey = keyEdit->text().trimmed();
         p.model = stripModelBadge(modelCombo->currentText());
         p.extraParam = extraEdit->text().trimmed();
-        p.temperature = tempSpin->value();
+        p.temperature = getEffectiveTemp();
         p.contextWindowTokens = getEffectiveCtxTokens();
         p.maxOutputTokens = getEffectiveMaxOutTokens();
         p.ignoreSslErrors = sslIgnoreCheck->isChecked();
@@ -1821,7 +1858,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     auto loadFieldsFromEdited = [this, form, profileNameEdit, providerTypeCombo, urlLabel, urlEdit, urlBrowseBtn,
                                  keyRowWidget, keyEdit, modelCombo, refreshModelsBtn, extraEdit, extraLabel,
-                                 tempSpin, syncTempComboFromSpin, updateAutoCtxItemLabel, setCtxUiFromTokens, setMaxOutUiFromTokens,
+                                 setTempUiFromValue, updateAutoCtxItemLabel, setCtxUiFromTokens, setMaxOutUiFromTokens,
                                  sslIgnoreCheck, visionCheck, tierBanner, hintLabel, updateTierBanner, setTestStatus,
                                  emptyStateLabel, connGroup, paramsGroup, infoFrame,
                                  testBtn, cliLoginBtn, dupProfileBtn, delProfileBtn, moveUpBtn, moveDownBtn, setActiveBtn](int idx) {
@@ -1907,10 +1944,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         keyEdit->blockSignals(false);
 
         extraEdit->setText(p.extraParam);
-        tempSpin->blockSignals(true);
-        tempSpin->setValue(p.temperature);
-        tempSpin->blockSignals(false);
-        syncTempComboFromSpin();
+        setTempUiFromValue(p.temperature);
         updateAutoCtxItemLabel(p.model, p.provider, p.discoveredContextWindowTokens);
         setCtxUiFromTokens(p.contextWindowTokens);
         setMaxOutUiFromTokens(p.maxOutputTokens);
