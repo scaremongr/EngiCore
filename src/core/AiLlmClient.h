@@ -109,6 +109,8 @@ struct AiChatOptions {
     QString cliResumeSessionId;
     int cliSentMessageCount = 0;
     QJsonArray cliDeltaMessages;
+    // Newly unlocked tools added since the last synced CLI turn (appended as delta without resetting the session).
+    QJsonArray cliAddedTools;
     bool cliStatefulSession = false;
     // Internal marker set for the single cold fallback attempt after a failed resume.
     bool cliFallbackColdStart = false;

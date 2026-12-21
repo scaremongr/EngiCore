@@ -2914,7 +2914,7 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
     }
     const bool useDeltaPrompt = resumeAttempt && !deltaMessages.isEmpty();
     const QByteArray promptBytes = (useDeltaPrompt
-        ? AiCliSubscriptionBackend::buildDeltaPromptForCli(deltaMessages, isTest)
+        ? AiCliSubscriptionBackend::buildDeltaPromptForCli(deltaMessages, isTest, options.cliAddedTools)
         : AiCliSubscriptionBackend::buildPromptForCli(messages, tools, isTest)).toUtf8();
 
     struct CliRunState {
@@ -3042,6 +3042,7 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
             AiChatOptions cold = options;
             cold.cliResumeSessionId.clear();
             cold.cliDeltaMessages = QJsonArray();
+            cold.cliAddedTools = QJsonArray();
             cold.cliSentMessageCount = 0;
             cold.cliFallbackColdStart = true;
             sendCliSubscription(profile, messages, tools, false, cold);

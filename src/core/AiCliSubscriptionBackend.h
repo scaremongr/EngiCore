@@ -4,6 +4,7 @@
 #include "AiCore_global.h"
 #include "AiLlmClient.h"
 
+#include <QHash>
 #include <QJsonArray>
 #include <QList>
 #include <QProcess>
@@ -61,9 +62,21 @@ public:
                                      const QJsonArray &openAiTools,
                                      bool isTest = false);
     /// QUOTA01: compact incremental prompt for a resumed CLI session. Sends ONLY the new
-    /// user/assistant/tool messages and never repeats system instructions or the tool catalog.
+    /// user/assistant/tool messages and any newly unlocked tools, never repeating system instructions
+    /// or the already-synced tool catalog.
     static QString buildDeltaPromptForCli(const QJsonArray &deltaMessages,
-                                          bool isTest = false);
+                                          bool isTest = false,
+                                          const QJsonArray &addedTools = QJsonArray());
+    /// Build a per-tool SHA-256 fingerprint map (tool_name -> compact JSON SHA-256) for stateful CLI resume checks.
+    static QHash<QString, QString> computeToolCatalogHashes(const QJsonArray &openAiTools);
+    /// Check if `currentTools` is a compatible superset of `syncedToolHashes` (every previously synced tool
+    /// still exists with the exact same schema). If compatible, returns true and writes any newly added tools
+    /// to `addedToolsOut` (empty if unchanged) and the full updated map to `updatedHashesOut`.
+    /// Returns false if any previously synced tool was removed or any schema changed.
+    static bool computeAddedToolsForResume(const QHash<QString, QString> &syncedToolHashes,
+                                           const QJsonArray &currentTools,
+                                           QJsonArray *addedToolsOut = nullptr,
+                                           QHash<QString, QString> *updatedHashesOut = nullptr);
     /// Normalize CLI turn token usage into per-turn values. Codex CLI `exec resume --json`
     /// reports cumulative thread totals in `turn.completed.usage`, which must be differenced
     /// so `mLastPromptTokens` reflects the real context window occupancy instead of summing turns.
