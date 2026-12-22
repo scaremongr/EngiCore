@@ -730,11 +730,16 @@ namespace AiDwgCore
                 layoutsJson.Add(layEntry);
             }
 
-            // Layers summary
+            // Layers summary (host layers + resolved XRef layers "XrefName|LayerName")
             var layersArr = new JArray();
-            foreach (var lyr in doc.Layers.OrderBy(l => l.Name))
+            var seenLayerNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int xrefLayersCount = 0;
+            foreach (var lyr in doc.Layers.OrderBy(l => l.Name, StringComparer.OrdinalIgnoreCase))
             {
-                if (lyr == null) continue;
+                if (lyr == null || string.IsNullOrEmpty(lyr.Name)) continue;
+                seenLayerNames.Add(lyr.Name);
+                bool isXrefOverride = lyr.Name.IndexOf('|') >= 0;
+                if (isXrefOverride) xrefLayersCount++;
                 layerEntityCounts.TryGetValue(lyr.Name, out int ec);
                 layerLengths.TryGetValue(lyr.Name, out double len);
                 layerAreas.TryGetValue(lyr.Name, out double area);
@@ -746,14 +751,80 @@ namespace AiDwgCore
                     ["is_locked"] = lyr.Flags.HasFlag(LayerFlags.Locked),
                     ["is_plottable"] = lyr.PlotFlag,
                     ["color_index"] = lyr.Color.Index,
-                    ["entity_count"] = ec
+                    ["entity_count"] = ec,
+                    ["is_xref_layer"] = isXrefOverride
                 };
+                if (isXrefOverride)
+                    obj["xref_name"] = lyr.Name.Substring(0, lyr.Name.IndexOf('|'));
                 if (includeQuantities && (len > 0.001 || area > 0.001))
                 {
                     obj["total_length"] = Math.Round(len, 3);
                     obj["total_area"] = Math.Round(area, 3);
                 }
                 layersArr.Add(obj);
+            }
+
+            bool includeXrefLayers = req.Value<bool?>("include_xref_layers") ?? true;
+            if (includeXrefLayers)
+            {
+                using (var xrefCtx = XrefResolver.BeginScope(path, req))
+                {
+                    string hostDir = string.IsNullOrEmpty(path) ? "" : (Path.GetDirectoryName(Path.GetFullPath(path)) ?? "");
+                    void CollectXrefLayersForInspect(CadDocument curDoc, string curDir, string prefix, int depth)
+                    {
+                        if (curDoc == null || depth > 8) return;
+                        foreach (var br in curDoc.BlockRecords.OrderBy(b => b?.Name ?? "", StringComparer.OrdinalIgnoreCase))
+                        {
+                            if (br == null || !XrefResolver.IsXrefBlock(br)) continue;
+                            var rec = xrefCtx.Resolve(br, curDoc, curDir, depth);
+                            if (rec == null || rec.Status != "resolved" || rec.Document == null) continue;
+                            if (!xrefCtx.TryEnterFile(rec.ResolvedPath)) continue;
+                            try
+                            {
+                                string nextPrefix = string.IsNullOrEmpty(prefix) ? rec.BlockName : (prefix + "|" + rec.BlockName);
+                                var xEntCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                                if (rec.Document.ModelSpace?.Entities != null)
+                                {
+                                    foreach (var xe in rec.Document.ModelSpace.Entities)
+                                    {
+                                        string ln = xe?.Layer?.Name ?? "0";
+                                        xEntCounts[ln] = xEntCounts.TryGetValue(ln, out int c) ? c + 1 : 1;
+                                    }
+                                }
+                                foreach (var xLyr in rec.Document.Layers.OrderBy(l => l?.Name ?? "", StringComparer.OrdinalIgnoreCase))
+                                {
+                                    if (xLyr == null || string.IsNullOrWhiteSpace(xLyr.Name)) continue;
+                                    if (xLyr.Name.Equals("0", StringComparison.OrdinalIgnoreCase) ||
+                                        xLyr.Name.Equals("Defpoints", StringComparison.OrdinalIgnoreCase))
+                                        continue;
+                                    string fullName = nextPrefix + "|" + xLyr.Name;
+                                    if (!seenLayerNames.Add(fullName)) continue;
+                                    xEntCounts.TryGetValue(xLyr.Name, out int xec);
+                                    xrefLayersCount++;
+                                    layersArr.Add(new JObject
+                                    {
+                                        ["name"] = fullName,
+                                        ["is_on"] = xLyr.IsOn,
+                                        ["is_frozen"] = xLyr.Flags.HasFlag(LayerFlags.Frozen),
+                                        ["is_locked"] = xLyr.Flags.HasFlag(LayerFlags.Locked),
+                                        ["is_plottable"] = xLyr.PlotFlag,
+                                        ["color_index"] = xLyr.Color.Index,
+                                        ["entity_count"] = xec,
+                                        ["is_xref_layer"] = true,
+                                        ["xref_name"] = nextPrefix
+                                    });
+                                }
+                                string childDir = Path.GetDirectoryName(rec.ResolvedPath) ?? curDir;
+                                CollectXrefLayersForInspect(rec.Document, childDir, nextPrefix, depth + 1);
+                            }
+                            finally
+                            {
+                                xrefCtx.ExitFile(rec.ResolvedPath);
+                            }
+                        }
+                    }
+                    CollectXrefLayersForInspect(doc, hostDir, "", 0);
+                }
             }
 
             // External references (XRefs)
@@ -819,6 +890,7 @@ namespace AiDwgCore
                 ["overridden_dimensions_count"] = overriddenDimsArr.Count,
                 ["layouts"] = layoutsJson,
                 ["layers_count"] = layersArr.Count,
+                ["xref_layers_count"] = xrefLayersCount,
                 ["layers"] = layersArr,
                 ["xrefs"] = xrefsArr,
                 ["blocks"] = structured["blocks"],

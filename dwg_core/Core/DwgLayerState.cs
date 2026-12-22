@@ -63,6 +63,10 @@ namespace AiDwgCore.Core
             var bytes = File.ReadAllBytes(path);
             if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
                 return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+            if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+                return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
+            if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+                return Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
             try
             {
                 return new UTF8Encoding(false, true).GetString(bytes);
@@ -271,15 +275,67 @@ namespace AiDwgCore.Core
             return sb.ToString();
         }
 
-        private static void WriteTextAtomic(string outputPath, string text)
+        private static int WriteTextAtomic(string outputPath, string text, string encodingName, out string effectiveEncoding)
         {
+            string norm = (encodingName ?? "").Trim().ToLowerInvariant();
+            Encoding enc;
+            switch (norm)
+            {
+                case "utf-16":
+                case "utf-16le":
+                case "utf16":
+                case "utf16le":
+                case "unicode":
+                    enc = new UnicodeEncoding(bigEndian: false, byteOrderMark: true);
+                    effectiveEncoding = "utf-16le";
+                    break;
+                case "cp1251":
+                case "windows-1251":
+                case "win1251":
+                case "ansi":
+                case "1251":
+                    try
+                    {
+                        enc = Encoding.GetEncoding(1251);
+                        effectiveEncoding = "cp1251";
+                    }
+                    catch
+                    {
+                        enc = new UTF8Encoding(true);
+                        effectiveEncoding = "utf-8-bom";
+                    }
+                    break;
+                case "utf-8-nobom":
+                case "utf8-nobom":
+                case "utf-8":
+                case "utf8":
+                    enc = new UTF8Encoding(false);
+                    effectiveEncoding = "utf-8";
+                    break;
+                default:
+                    // UTF-8 with BOM (EF BB BF): AutoCAD AcFILE/AdCharFormatter requires a BOM
+                    // to detect UTF-8; without a BOM AutoCAD treats .las as ANSI (CP1251) and
+                    // corrupts Cyrillic layer names into mojibake.
+                    enc = new UTF8Encoding(true);
+                    effectiveEncoding = "utf-8-bom";
+                    break;
+            }
+
+            var preamble = enc.GetPreamble();
+            var body = enc.GetBytes(text ?? "");
+            var bytes = new byte[preamble.Length + body.Length];
+            if (preamble.Length > 0)
+                Buffer.BlockCopy(preamble, 0, bytes, 0, preamble.Length);
+            if (body.Length > 0)
+                Buffer.BlockCopy(body, 0, bytes, preamble.Length, body.Length);
+
             string full = Path.GetFullPath(outputPath);
             string dir = Path.GetDirectoryName(full);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             string tmp = full + ".aicore_tmp_" + Guid.NewGuid().ToString("N").Substring(0, 8);
             try
             {
-                File.WriteAllBytes(tmp, new UTF8Encoding(false).GetBytes(text ?? ""));
+                File.WriteAllBytes(tmp, bytes);
                 if (File.Exists(full))
                     File.Replace(tmp, full, null);
                 else
@@ -289,6 +345,7 @@ namespace AiDwgCore.Core
             {
                 try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
             }
+            return bytes.Length;
         }
 
         private static string TrimName(string s) { return (s ?? "").Trim(); }
@@ -545,6 +602,102 @@ namespace AiDwgCore.Core
             };
         }
 
+        private static LayerData LayerToData(Layer lyr, string overrideName = null)
+        {
+            var l = new LayerData();
+            l.Name = overrideName ?? (lyr.Name ?? "");
+            l.On = lyr.IsOn;
+            l.Frozen = lyr.Flags.HasFlag(LayerFlags.Frozen);
+            l.Locked = lyr.Flags.HasFlag(LayerFlags.Locked);
+            l.NewViewportFrozen = lyr.Flags.HasFlag(LayerFlags.FrozenNewViewports);
+            l.Plot = lyr.PlotFlag;
+            var col = lyr.Color;
+            if (col.IsTrueColor)
+            {
+                l.TrueColor = ((int)col.R << 16) | ((int)col.G << 8) | (int)col.B;
+                l.ColorIndex = Math.Max(1, (int)col.GetApproxIndex());
+            }
+            else
+            {
+                int idx = col.Index;
+                l.ColorIndex = (idx <= 0 || idx > 255) ? Math.Max(1, (int)col.GetApproxIndex()) : idx;
+            }
+            l.LineType = lyr.LineType?.Name ?? "Continuous";
+            l.LineWeight = (int)lyr.LineWeight;
+            l.PlotStyle = "Color_" + l.ColorIndex.ToString(CultureInfo.InvariantCulture);
+            return l;
+        }
+
+        private static void CollectXrefLayersRecursive(
+            CadDocument curDoc,
+            string curHostDir,
+            string prefix,
+            int depth,
+            XrefContext xrefCtx,
+            Dictionary<string, LayerData> byName,
+            List<JObject> xrefSummaryOut,
+            List<string> warnings)
+        {
+            if (curDoc == null || xrefCtx == null || depth > 8) return;
+            foreach (var br in curDoc.BlockRecords.OrderBy(b => b?.Name ?? "", StringComparer.OrdinalIgnoreCase))
+            {
+                if (br == null || !XrefResolver.IsXrefBlock(br)) continue;
+                var rec = xrefCtx.Resolve(br, curDoc, curHostDir, depth);
+                if (rec == null) continue;
+
+                string nextPrefix = string.IsNullOrEmpty(prefix) ? rec.BlockName : (prefix + "|" + rec.BlockName);
+                int addedForThisXref = 0;
+                int hostOverridesForThisXref = 0;
+
+                if (rec.Status == "resolved" && rec.Document != null && xrefCtx.TryEnterFile(rec.ResolvedPath))
+                {
+                    try
+                    {
+                        foreach (var xLyr in rec.Document.Layers.OrderBy(x => x?.Name ?? "", StringComparer.OrdinalIgnoreCase))
+                        {
+                            if (xLyr == null || string.IsNullOrWhiteSpace(xLyr.Name)) continue;
+                            if (xLyr.Name.Equals("0", StringComparison.OrdinalIgnoreCase) ||
+                                xLyr.Name.Equals("Defpoints", StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            string fullName = nextPrefix + "|" + xLyr.Name;
+                            if (byName.ContainsKey(fullName))
+                            {
+                                hostOverridesForThisXref++;
+                                continue;
+                            }
+                            byName[fullName] = LayerToData(xLyr, fullName);
+                            addedForThisXref++;
+                        }
+
+                        string childDir = Path.GetDirectoryName(rec.ResolvedPath) ?? curHostDir;
+                        CollectXrefLayersRecursive(rec.Document, childDir, nextPrefix, depth + 1, xrefCtx, byName, xrefSummaryOut, warnings);
+                    }
+                    finally
+                    {
+                        xrefCtx.ExitFile(rec.ResolvedPath);
+                    }
+                }
+                else if (rec.Status != "resolved" && warnings != null)
+                {
+                    warnings.Add($"Внешняя ссылка '{nextPrefix}' ({rec.RawPath}): статус '{rec.Status}' — её слои не удалось загрузить" +
+                        (string.IsNullOrEmpty(rec.Error) ? "." : (": " + rec.Error)));
+                }
+
+                xrefSummaryOut?.Add(new JObject
+                {
+                    ["name"] = rec.BlockName,
+                    ["prefix"] = nextPrefix,
+                    ["path"] = rec.RawPath ?? "",
+                    ["resolved_path"] = rec.ResolvedPath ?? "",
+                    ["status"] = rec.Status ?? "",
+                    ["is_overlay"] = rec.IsOverlay,
+                    ["is_unloaded"] = rec.IsUnloaded,
+                    ["layers_added"] = addedForThisXref,
+                    ["host_overrides_used"] = hostOverridesForThisXref
+                });
+            }
+        }
+
         public static JObject ExportLayerState(JObject req)
         {
             string inputPath = GetStr(req, "file_path", "input_path", "dwg_path");
@@ -560,6 +713,12 @@ namespace AiDwgCore.Core
             state.Mask = ToInt(req["mask"], LayerStateMaskAll);
             if ((state.Mask & 0xFFF) == 0) state.Mask = LayerStateMaskAll;
 
+            bool includeXrefLayers = ToBool(req["include_xref_layers"], true);
+            string requestedEncoding = GetStr(req, "encoding", "charset");
+            var xrefSummary = new List<JObject>();
+            int hostLayersCount = 0;
+            int xrefLayersCount = 0;
+
             bool usedDwg = false;
             if (!string.IsNullOrEmpty(inputPath))
             {
@@ -567,31 +726,28 @@ namespace AiDwgCore.Core
                     throw new FileNotFoundException("Исходный чертёж не найден: " + inputPath, inputPath);
                 var doc = DwgHelpers.LoadDocument(inputPath, warnings);
                 usedDwg = true;
+
+                var byName = new Dictionary<string, LayerData>(StringComparer.OrdinalIgnoreCase);
                 foreach (var lyr in doc.Layers.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase))
                 {
-                    if (lyr == null) continue;
-                    var l = new LayerData();
-                    l.Name = lyr.Name ?? "";
-                    l.On = lyr.IsOn;
-                    l.Frozen = lyr.Flags.HasFlag(LayerFlags.Frozen);
-                    l.Locked = lyr.Flags.HasFlag(LayerFlags.Locked);
-                    l.NewViewportFrozen = lyr.Flags.HasFlag(LayerFlags.FrozenNewViewports);
-                    l.Plot = lyr.PlotFlag;
-                    var col = lyr.Color;
-                    if (col.IsTrueColor)
+                    if (lyr == null || string.IsNullOrEmpty(lyr.Name)) continue;
+                    byName[lyr.Name] = LayerToData(lyr);
+                }
+
+                if (includeXrefLayers)
+                {
+                    using (var xrefCtx = XrefResolver.BeginScope(inputPath, req))
                     {
-                        l.TrueColor = ((int)col.R << 16) | ((int)col.G << 8) | (int)col.B;
-                        l.ColorIndex = Math.Max(1, (int)col.GetApproxIndex());
+                        string hostDir = Path.GetDirectoryName(Path.GetFullPath(inputPath)) ?? "";
+                        CollectXrefLayersRecursive(doc, hostDir, "", 0, xrefCtx, byName, xrefSummary, warnings);
                     }
-                    else
-                    {
-                        int idx = col.Index;
-                        l.ColorIndex = (idx <= 0 || idx > 255) ? Math.Max(1, (int)col.GetApproxIndex()) : idx;
-                    }
-                    l.LineType = lyr.LineType?.Name ?? "Continuous";
-                    l.LineWeight = (int)lyr.LineWeight;
-                    l.PlotStyle = "Color_" + l.ColorIndex.ToString(CultureInfo.InvariantCulture);
+                }
+
+                foreach (var l in byName.Values.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase))
+                {
                     state.Layers.Add(l);
+                    if (l.Name.IndexOf('|') >= 0) xrefLayersCount++;
+                    else hostLayersCount++;
                 }
             }
             else
@@ -602,7 +758,12 @@ namespace AiDwgCore.Core
                 foreach (var lv in layersArr.OfType<JObject>())
                 {
                     var l = FromJson(lv, warnings);
-                    if (l != null) state.Layers.Add(l);
+                    if (l != null)
+                    {
+                        state.Layers.Add(l);
+                        if (l.Name.IndexOf('|') >= 0) xrefLayersCount++;
+                        else hostLayersCount++;
+                    }
                 }
                 if (state.Layers.Count == 0)
                     throw new ArgumentException("Массив layers[] не содержит ни одного корректного слоя.");
@@ -622,6 +783,8 @@ namespace AiDwgCore.Core
             if (filterArr.Count > 0)
             {
                 state.Layers.RemoveAll(l => !filterArr.Any(p => WildcardMatch(l.Name, p)));
+                hostLayersCount = state.Layers.Count(l => l.Name.IndexOf('|') < 0);
+                xrefLayersCount = state.Layers.Count(l => l.Name.IndexOf('|') >= 0);
             }
 
             // Optional per-layer overrides: {"LayerName": {"on": false, ...}} or [{"name": "...", ...}].
@@ -652,7 +815,7 @@ namespace AiDwgCore.Core
                 : (state.Layers.Any(x => x.Name.Equals("0", StringComparison.OrdinalIgnoreCase)) ? "0" : state.Layers[0].Name);
 
             string lasText = SerializeLas(state);
-            WriteTextAtomic(outputPath, lasText);
+            int bytesWritten = WriteTextAtomic(outputPath, lasText, requestedEncoding, out string effectiveEncoding);
 
             return new JObject
             {
@@ -664,11 +827,15 @@ namespace AiDwgCore.Core
                 ["state_name"] = state.Name,
                 ["description"] = state.Description,
                 ["mask"] = state.Mask,
+                ["encoding"] = effectiveEncoding,
                 ["layers_count"] = state.Layers.Count,
+                ["host_layers_count"] = hostLayersCount,
+                ["xref_layers_count"] = xrefLayersCount,
+                ["xrefs"] = new JArray(xrefSummary),
                 ["layers"] = new JArray(state.Layers.Select(LayerToJson)),
                 ["source"] = usedDwg ? Path.GetFullPath(inputPath) : "json",
                 ["from_dwg"] = usedDwg,
-                ["bytes_written"] = Encoding.UTF8.GetByteCount(lasText),
+                ["bytes_written"] = bytesWritten,
                 ["parser_warnings"] = new JArray(warnings)
             };
         }
@@ -827,10 +994,14 @@ namespace AiDwgCore.Core
                 foreach (var ts in doc.TextStyles.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase))
                 {
                     if (ts == null) continue;
+                    var resolved = TextMetrics.ResolveCadTextStyle(ts, null, ts.ObliqueAngle);
                     textStyles.Add(new JObject
                     {
                         ["name"] = ts.Name ?? "",
                         ["font"] = ts.Filename ?? "",
+                        ["font_family"] = resolved.FontFamily ?? "",
+                        ["bold"] = resolved.Bold,
+                        ["italic"] = resolved.Italic,
                         ["bigfont"] = ts.BigFontFilename ?? "",
                         ["height"] = Math.Round(ts.Height, 6),
                         ["width_factor"] = Math.Round(ts.Width, 6),
@@ -1005,6 +1176,14 @@ namespace AiDwgCore.Core
             var skippedProps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var matchedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int applied = 0;
+            int createdXrefLayers = 0;
+
+            var attachedXrefNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var br in doc.BlockRecords)
+            {
+                if (br != null && XrefResolver.IsXrefBlock(br) && !string.IsNullOrWhiteSpace(br.Name))
+                    attachedXrefNames.Add(br.Name);
+            }
 
             int mask = state.Mask;
             bool applyAll = mask == LayerStateMaskAll || mask == 0;
@@ -1013,6 +1192,27 @@ namespace AiDwgCore.Core
             foreach (var saved in state.Layers)
             {
                 var layer = doc.Layers.FirstOrDefault(l => l != null && l.Name.Equals(saved.Name, StringComparison.OrdinalIgnoreCase));
+                bool createdOverride = false;
+                if (layer == null)
+                {
+                    int pipeIdx = saved.Name.IndexOf('|');
+                    if (pipeIdx > 0 && pipeIdx < saved.Name.Length - 1)
+                    {
+                        string xrefRoot = saved.Name.Substring(0, pipeIdx);
+                        if (attachedXrefNames.Contains(xrefRoot))
+                        {
+                            layer = new Layer(saved.Name)
+                            {
+                                Flags = LayerFlags.XrefDependent | LayerFlags.XrefResolved,
+                                IsOn = true,
+                                PlotFlag = true
+                            };
+                            doc.Layers.Add(layer);
+                            createdOverride = true;
+                            createdXrefLayers++;
+                        }
+                    }
+                }
                 if (layer == null)
                 {
                     unmatched.Add(saved.Name);
@@ -1022,6 +1222,12 @@ namespace AiDwgCore.Core
                 var changed = new JArray();
                 var before = new JObject();
                 var after = new JObject();
+                if (createdOverride)
+                {
+                    changed.Add("created_xref_override");
+                    before["exists_in_host"] = false;
+                    after["exists_in_host"] = true;
+                }
 
                 if (ApplyBit(0x20) && (saved.TrueColor.HasValue || saved.ColorIndex > 0))
                 {
@@ -1101,6 +1307,7 @@ namespace AiDwgCore.Core
                     changes.Add(new JObject
                     {
                         ["name"] = layer.Name,
+                        ["is_xref_layer"] = layer.Name.IndexOf('|') >= 0,
                         ["changed_properties"] = changed,
                         ["before"] = before,
                         ["after"] = after
@@ -1141,6 +1348,7 @@ namespace AiDwgCore.Core
                     ["dry_run"] = true,
                     ["state_name"] = state.Name,
                     ["matched_layers_count"] = applied,
+                    ["created_xref_layers_count"] = createdXrefLayers,
                     ["unmatched_layers"] = unmatched,
                     ["changes_count"] = changes.Count,
                     ["changes"] = changes,
@@ -1162,6 +1370,7 @@ namespace AiDwgCore.Core
                     ["output_path"] = "",
                     ["state_name"] = state.Name,
                     ["matched_layers_count"] = applied,
+                    ["created_xref_layers_count"] = createdXrefLayers,
                     ["unmatched_layers"] = unmatched,
                     ["changes_count"] = 0,
                     ["changes"] = changes,
@@ -1186,6 +1395,7 @@ namespace AiDwgCore.Core
                 ["state_description"] = state.Description,
                 ["mask"] = state.Mask,
                 ["matched_layers_count"] = applied,
+                ["created_xref_layers_count"] = createdXrefLayers,
                 ["unmatched_layers"] = unmatched,
                 ["changes_count"] = changes.Count,
                 ["changes"] = changes,

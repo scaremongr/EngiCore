@@ -47,6 +47,14 @@
     <Compile Update="Core\DwgPatternParser.cs" />
     <Compile Update="Spatial\DwgDataExtractor.cs" />
     <Compile Update="Builder\DwgWblockExporter.cs" />
+    <Compile Update="Rendering\MTextRichRenderer.cs" />
+    <Compile Update="Rendering\ShxFontReader.cs" />
+    <Compile Update="Rendering\ComplexLinetypeRenderer.cs" />
+    <Compile Update="Rendering\ProxyGraphicsRenderer.cs" />
+    <Compile Update="Rendering\AnnotativeScaleContext.cs" />
+    <Compile Update="Core\DwgFieldEvaluator.cs" />
+    <Compile Update="Diff\PdfVisualComparer.cs" />
+    <Compile Update="Diff\GoldenCorpusRunner.cs" />
   </ItemGroup>
 
   <Target Name="DeployAiDwgCore" AfterTargets="Build" Condition="'$(AiDwgCoreDeployDir)' != ''">

@@ -198,8 +198,9 @@ namespace AiDwgCore.Rendering
                 dashAttr = $" stroke-dasharray=\"{string.Join(",", dParts)}\"";
             }
 
+            string opAttr = color.A < 255 ? $" stroke-opacity=\"{F(color.A / 255.0)}\"" : "";
             string tag = (closed && worldPoints.Count >= 3) ? "polygon" : "polyline";
-            _body.AppendLine($"    <{tag} points=\"{sbPts}\" fill=\"none\" stroke=\"{HexCol(color)}\" stroke-width=\"{F(strokeMm)}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{dashAttr} />");
+            _body.AppendLine($"    <{tag} points=\"{sbPts}\" fill=\"none\" stroke=\"{HexCol(color)}\" stroke-width=\"{F(strokeMm)}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{dashAttr}{opAttr} />");
         }
 
         public void FillPolygon(
@@ -241,14 +242,32 @@ namespace AiDwgCore.Rendering
             RgbColor color,
             AttachmentPointType attachment = AttachmentPointType.BottomLeft,
             double widthFactor = 0.85,
-            bool backgroundMask = false)
+            bool backgroundMask = false,
+            TextRenderStyle? textStyle = null)
         {
             if (string.IsNullOrWhiteSpace(text)) return;
             double capMm = worldCapHeight * _scaleToMm;
             if (capMm < 0.35) return;
 
-            double fontSizeMm = capMm * TextMetrics.CapToEmRatio;
-            double wf = Math.Max(0.45, Math.Min(1.5, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
+            if (ShxFont.TryDrawText(this, text, worldAnchor, worldCapHeight, rotationRad, color, attachment, widthFactor, backgroundMask, textStyle))
+                return;
+
+            TrueTypeFontData resolvedTtf = null;
+            if (textStyle.HasValue && (!string.IsNullOrWhiteSpace(textStyle.Value.FontFamily) ||
+                                       !string.IsNullOrWhiteSpace(textStyle.Value.FontFilename)))
+            {
+                resolvedTtf = TrueTypeFontData.ResolveFont(
+                    textStyle.Value.FontFamily,
+                    textStyle.Value.FontFilename,
+                    textStyle.Value.Bold,
+                    textStyle.Value.Italic,
+                    out _,
+                    text);
+            }
+
+            double capRatio = resolvedTtf != null ? resolvedTtf.CapToEmRatio : TextMetrics.CapToEmRatio;
+            double fontSizeMm = capMm * capRatio;
+            double wf = Math.Max(0.15, Math.Min(3.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
             var pos = ToSvgMm(worldAnchor);
             double degSvg = -rotationRad * 180.0 / Math.PI;
 
@@ -272,11 +291,35 @@ namespace AiDwgCore.Rendering
             string baselineAttr = isTop ? "hanging" : (isMid ? "central" : "alphabetic");
 
             var lines = text.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
-            double lineStep = capMm * TextMetrics.DefaultLineSpacing;
+            double lsFactor = (textStyle.HasValue && textStyle.Value.LineSpacingFactor > 0.25)
+                ? textStyle.Value.LineSpacingFactor
+                : TextMetrics.DefaultLineSpacing;
+            double lineStep = capMm * lsFactor;
 
             string rotPart = Math.Abs(degSvg) > 0.05 ? $" rotate({F(degSvg)})" : "";
             string scalePart = Math.Abs(wf - 1.0) > 0.02 ? $" scale({F(wf)},1)" : "";
-            string xform = $" transform=\"translate({F(pos.X)},{F(pos.Y)}){rotPart}{scalePart}\"";
+            string skewPart = "";
+            if (textStyle.HasValue && Math.Abs(textStyle.Value.ObliqueAngleRad) > 1e-4)
+            {
+                double obDeg = Math.Max(-45.0, Math.Min(45.0, textStyle.Value.ObliqueAngleRad * 180.0 / Math.PI));
+                skewPart = $" skewX({F(-obDeg)})";
+            }
+            string xform = $" transform=\"translate({F(pos.X)},{F(pos.Y)}){rotPart}{scalePart}{skewPart}\"";
+
+            string famList = "ISOCPEUR, 'GOST Common', Arial, sans-serif";
+            if (textStyle.HasValue && !string.IsNullOrWhiteSpace(textStyle.Value.FontFamily))
+            {
+                string safeFam = XmlEsc(textStyle.Value.FontFamily.Trim().Replace("'", ""));
+                famList = $"'{safeFam}', " + famList;
+            }
+            else if (resolvedTtf != null && !string.IsNullOrWhiteSpace(resolvedTtf.FamilyName))
+            {
+                string safeFam = XmlEsc(resolvedTtf.FamilyName.Trim().Replace("'", ""));
+                famList = $"'{safeFam}', " + famList;
+            }
+            string weightAttr = (textStyle.HasValue && textStyle.Value.Bold) ? " font-weight=\"bold\"" : "";
+            string styleAttr = (textStyle.HasValue && textStyle.Value.Italic) ? " font-style=\"italic\"" : "";
+            string textOpAttr = color.A < 255 ? $" fill-opacity=\"{F(color.A / 255.0)}\"" : "";
 
             for (int i = 0; i < lines.Length; i++)
             {
@@ -286,14 +329,14 @@ namespace AiDwgCore.Rendering
                     : (isMid ? (i - (lines.Length - 1) * 0.5) * lineStep : (i - (lines.Length - 1)) * lineStep);
                 if (backgroundMask)
                 {
-                    double lwMm = TextMetrics.MeasureLineWidth(lines[i], capMm, 1.0) + 0.8;
+                    double lwMm = TextMetrics.MeasureLineWidth(lines[i], capMm, 1.0, resolvedTtf) + 0.8;
                     double rx = anchorAttr == "middle" ? -lwMm * 0.5 : (anchorAttr == "end" ? -lwMm : -0.4);
                     double ry = isTop ? ly - 0.3 : (isMid ? ly - capMm * 0.6 : ly - capMm - 0.25);
                     _body.AppendLine(
                         $"    <rect x=\"{F(rx)}\" y=\"{F(ry)}\" width=\"{F(lwMm)}\" height=\"{F(capMm + 0.6)}\"{xform} fill=\"#FFFFFF\" stroke=\"none\" />");
                 }
                 _body.AppendLine(
-                    $"    <text x=\"0\" y=\"{F(ly)}\"{xform} fill=\"{HexCol(color)}\" font-family=\"ISOCPEUR, 'GOST Common', Arial, sans-serif\" font-size=\"{F(fontSizeMm)}\" text-anchor=\"{anchorAttr}\" dominant-baseline=\"{baselineAttr}\">{XmlEsc(lines[i])}</text>");
+                    $"    <text x=\"0\" y=\"{F(ly)}\"{xform} fill=\"{HexCol(color)}\"{textOpAttr} font-family=\"{famList}\"{weightAttr}{styleAttr} font-size=\"{F(fontSizeMm)}\" text-anchor=\"{anchorAttr}\" dominant-baseline=\"{baselineAttr}\">{XmlEsc(lines[i])}</text>");
             }
         }
 

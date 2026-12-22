@@ -244,6 +244,7 @@ namespace AiDwgCore.Rendering
                 }
 
                 // Clear ambient outer .ctb/.stb inside this loop; each sheet resolves its own isolated plot style.
+                using (new TrueTypeFontData.FontSearchScope(fPath))
                 using (var xrefCtx = XrefResolver.BeginScope(fPath, itemReq))
                 {
                     CadDocument doc = DwgHelpers.LoadDocument(fPath, warnings);

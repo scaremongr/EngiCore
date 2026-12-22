@@ -59,6 +59,49 @@ namespace AiDwgCore
                 }
             }
 
+            // 2b. Visual & text PDF regression comparator (AiDwgCore --compare-pdf <actual.pdf> <reference.pdf> [...])
+            if (args != null && args.Any(a => string.Equals(a, "--compare-pdf", StringComparison.OrdinalIgnoreCase)))
+            {
+                try
+                {
+                    var req = ParseComparePdfArgs(args, out string outJsonPath);
+                    var res = PdfVisualComparer.Compare(req);
+                    string json = new JObject { ["ok"] = true, ["result"] = res }.ToString(Formatting.Indented);
+                    if (!string.IsNullOrWhiteSpace(outJsonPath))
+                    {
+                        var dir = Path.GetDirectoryName(Path.GetFullPath(outJsonPath));
+                        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                        File.WriteAllText(outJsonPath, json, new UTF8Encoding(false));
+                    }
+                    Console.WriteLine(json);
+                    return res.Value<bool>("passed") ? 0 : 2;
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine(new JObject { ["ok"] = false, ["error"] = ex.Message }.ToString(Formatting.Indented));
+                    return 1;
+                }
+            }
+
+            // 2c. Golden Corpus batch regression runner (AiDwgCore --verify-corpus <corpus-dir> [...])
+            if (args != null && args.Any(a => string.Equals(a, "--verify-corpus", StringComparison.OrdinalIgnoreCase)))
+            {
+                try
+                {
+                    var req = ParseVerifyCorpusArgs(args);
+                    var res = GoldenCorpusRunner.RunCorpus(req);
+                    string json = new JObject { ["ok"] = true, ["result"] = res }.ToString(Formatting.Indented);
+                    Console.WriteLine(json);
+                    bool allPass = res.Value<bool>("all_passed") && res.Value<int>("total_cases") > 0;
+                    return allPass ? 0 : 2;
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine(new JObject { ["ok"] = false, ["error"] = ex.Message }.ToString(Formatting.Indented));
+                    return 1;
+                }
+            }
+
             // 3. Single-shot CLI mode (--req <file> --res <file> or stdin/stdout) — 100% backward compatible
             string reqPath = null;
             string resPath = null;
@@ -244,6 +287,10 @@ namespace AiDwgCore
                     return Spatial.TwinDwgExtractor.ExtractFromFile(req);
                 case "merge_pdf":
                     return PdfMerger.MergePdf(req);
+                case "compare_pdf":
+                    return PdfVisualComparer.Compare(req);
+                case "verify_corpus":
+                    return GoldenCorpusRunner.RunCorpus(req);
 
                 case "self_test":
                     return DwgCoreSelfTests.RunAll(req.Value<string>("output_dir"));
@@ -284,6 +331,95 @@ namespace AiDwgCore
                 default:
                     throw new ArgumentException($"Неизвестная операция AiDwgCore: '{op}'.");
             }
+        }
+
+        private static JObject ParseComparePdfArgs(string[] args, out string outJsonPath)
+        {
+            outJsonPath = null;
+            var req = new JObject();
+            string actual = null;
+            string reference = null;
+
+            for (int i = 0; i < args.Length; i++)
+            {
+                string a = args[i];
+                if (string.Equals(a, "--compare-pdf", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (i + 1 < args.Length && !args[i + 1].StartsWith("--"))
+                        actual = args[++i];
+                    if (i + 1 < args.Length && !args[i + 1].StartsWith("--"))
+                        reference = args[++i];
+                }
+                else if (string.Equals(a, "--actual", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    actual = args[++i];
+                else if (string.Equals(a, "--reference", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    reference = args[++i];
+                else if (string.Equals(a, "--diff-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    req["diff_dir"] = args[++i];
+                else if (string.Equals(a, "--diff-png", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    req["diff_png"] = args[++i];
+                else if (string.Equals(a, "--rasterizer", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    req["rasterizer"] = args[++i];
+                else if (string.Equals(a, "--out-json", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    outJsonPath = args[++i];
+                else if (string.Equals(a, "--dpi", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length && int.TryParse(args[++i], out int dpi))
+                    req["dpi"] = dpi;
+                else if (string.Equals(a, "--max-px", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length && int.TryParse(args[++i], out int maxPx))
+                    req["max_px"] = maxPx;
+                else if (string.Equals(a, "--min-ssim", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length &&
+                         double.TryParse(args[++i], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double minSsim))
+                    req["min_ssim"] = minSsim;
+                else if (string.Equals(a, "--min-ink-ssim", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length &&
+                         double.TryParse(args[++i], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double minInkSsim))
+                    req["min_ink_ssim"] = minInkSsim;
+                else if (string.Equals(a, "--min-text-recall", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length &&
+                         double.TryParse(args[++i], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double minTextRecall))
+                    req["min_text_recall"] = minTextRecall;
+                else if (string.Equals(a, "--max-bbox-drift-mm", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length &&
+                         double.TryParse(args[++i], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double maxDrift))
+                    req["max_bbox_drift_mm"] = maxDrift;
+            }
+
+            if (!string.IsNullOrEmpty(actual)) req["actual_pdf"] = actual;
+            if (!string.IsNullOrEmpty(reference)) req["reference_pdf"] = reference;
+            return req;
+        }
+
+        private static JObject ParseVerifyCorpusArgs(string[] args)
+        {
+            var req = new JObject();
+            for (int i = 0; i < args.Length; i++)
+            {
+                string a = args[i];
+                if (string.Equals(a, "--verify-corpus", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (i + 1 < args.Length && !args[i + 1].StartsWith("--"))
+                        req["corpus_dir"] = args[++i];
+                }
+                else if (string.Equals(a, "--corpus-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    req["corpus_dir"] = args[++i];
+                else if (string.Equals(a, "--out-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    req["output_dir"] = args[++i];
+                else if (string.Equals(a, "--rasterizer", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    req["rasterizer"] = args[++i];
+                else if (string.Equals(a, "--dpi", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length && int.TryParse(args[++i], out int dpi))
+                    req["dpi"] = dpi;
+                else if (string.Equals(a, "--max-px", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length && int.TryParse(args[++i], out int maxPx))
+                    req["max_px"] = maxPx;
+                else if (string.Equals(a, "--min-ssim", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length &&
+                         double.TryParse(args[++i], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double minSsim))
+                    req["min_ssim"] = minSsim;
+                else if (string.Equals(a, "--min-ink-ssim", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length &&
+                         double.TryParse(args[++i], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double minInkSsim))
+                    req["min_ink_ssim"] = minInkSsim;
+                else if (string.Equals(a, "--min-text-recall", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length &&
+                         double.TryParse(args[++i], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double minTextRecall))
+                    req["min_text_recall"] = minTextRecall;
+                else if (string.Equals(a, "--max-bbox-drift-mm", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length &&
+                         double.TryParse(args[++i], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double maxDrift))
+                    req["max_bbox_drift_mm"] = maxDrift;
+            }
+            return req;
         }
     }
 }

@@ -328,7 +328,7 @@ namespace AiDwgCore.Tests
             bDoc.Layouts.Add(lView); lView.UpdatePaperViewport(); AddMarker(lView.AssociatedBlock, 0, 0, 210, 297);
             DwgHelpers.SaveDocumentVerified(bDoc, badDepsDwg, overwriteExisting: false, validateGeometry: false);
 
-            foreach (string badLay in new[] { "MissCtb", "StbLay", "ViewLay" })
+            foreach (string badLay in new[] { "MissCtb", "ViewLay" })
             {
                 string blockedOut = Path.Combine(dir, $"blocked_{badLay}.pdf");
                 bool blocked = false;
@@ -359,7 +359,7 @@ namespace AiDwgCore.Tests
             });
             var nsProto = nsRes["plot_protocol"] as JArray;
             check(nsProto[0].Value<string>("style_sheet_source") == "missing_file_fallback_color" &&
-                  nsProto[1].Value<string>("style_sheet_source") == "stb_unsupported" &&
+                  nsProto[1].Value<string>("style_sheet_source") == "stb_file" &&
                   nsProto[2].Value<bool>("unsupported_plot_type"),
                 $"W2 non-strict diagnostic status mismatch: {nsProto}");
 

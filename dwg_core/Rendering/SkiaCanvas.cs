@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -24,10 +25,30 @@ namespace AiDwgCore.Rendering
         private readonly Dictionary<long, SKPaint> _solidStrokePaintCache = new Dictionary<long, SKPaint>(64);
         private readonly Dictionary<int, SKPaint> _solidFillPaintCache = new Dictionary<int, SKPaint>(32);
 
+        private static readonly ConcurrentDictionary<string, SKTypeface> CustomTypefaceByPath =
+            new ConcurrentDictionary<string, SKTypeface>(StringComparer.OrdinalIgnoreCase);
+
         private static readonly Lazy<SKTypeface> CachedGostTypeface = new Lazy<SKTypeface>(LoadGostTypeface);
         private static readonly Lazy<SKTypeface> CachedUiSansRegular = new Lazy<SKTypeface>(() => LoadUiTypeface(bold: false, mono: false));
         private static readonly Lazy<SKTypeface> CachedUiSansBold = new Lazy<SKTypeface>(() => LoadUiTypeface(bold: true, mono: false));
         private static readonly Lazy<SKTypeface> CachedUiMonoBold = new Lazy<SKTypeface>(() => LoadUiTypeface(bold: true, mono: true));
+
+        private static SKTypeface GetCachedTypefaceFromFile(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            return CustomTypefaceByPath.GetOrAdd(path, p =>
+            {
+                try
+                {
+                    if (!File.Exists(p)) return null;
+                    return SKTypeface.FromFile(p);
+                }
+                catch
+                {
+                    return null;
+                }
+            });
+        }
 
         public Box2D ViewBounds => _viewBounds;
         public double UnitsPerMm => _unitsPerMm;
@@ -583,13 +604,35 @@ namespace AiDwgCore.Rendering
             RgbColor color,
             AttachmentPointType attachment = AttachmentPointType.BottomLeft,
             double widthFactor = 0.85,
-            bool backgroundMask = false)
+            bool backgroundMask = false,
+            TextRenderStyle? textStyle = null)
         {
             if (string.IsNullOrWhiteSpace(text)) return;
             double pxCap = worldCapHeight * _scale;
             if (pxCap < 0.85) return;
 
-            float emPx = (float)Math.Max(1.2, Math.Min(160.0, pxCap * TextMetrics.CapToEmRatio));
+            if (ShxFont.TryDrawText(this, text, worldAnchor, worldCapHeight, rotationRad, color, attachment, widthFactor, backgroundMask, textStyle))
+                return;
+
+            TrueTypeFontData resolvedTtf = null;
+            SKTypeface customTypeface = null;
+            if (textStyle.HasValue && (!string.IsNullOrWhiteSpace(textStyle.Value.FontFamily) ||
+                                       !string.IsNullOrWhiteSpace(textStyle.Value.FontFilename) ||
+                                       textStyle.Value.Bold || textStyle.Value.Italic))
+            {
+                resolvedTtf = TrueTypeFontData.ResolveFont(
+                    textStyle.Value.FontFamily,
+                    textStyle.Value.FontFilename,
+                    textStyle.Value.Bold,
+                    textStyle.Value.Italic,
+                    out _,
+                    text);
+                if (resolvedTtf != null && !string.IsNullOrEmpty(resolvedTtf.SourcePath))
+                    customTypeface = GetCachedTypefaceFromFile(resolvedTtf.SourcePath);
+            }
+
+            double capRatio = resolvedTtf != null ? resolvedTtf.CapToEmRatio : TextMetrics.CapToEmRatio;
+            float emPx = (float)Math.Max(1.2, Math.Min(160.0, pxCap * capRatio));
             var anchorScreen = WorldToScreen(worldAnchor);
             if (Math.Abs(anchorScreen.X) > 50000 || Math.Abs(anchorScreen.Y) > 50000) return;
 
@@ -604,14 +647,40 @@ namespace AiDwgCore.Rendering
                 if (Math.Abs(angleDegScreen) > 0.1f)
                     _canvas.RotateDegrees(angleDegScreen);
 
-                float wf = (float)Math.Max(0.45, Math.Min(1.5, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
+                float wf = (float)Math.Max(0.15, Math.Min(3.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
                 if (Math.Abs(wf - 1.0f) > 0.02f)
                     _canvas.Scale(wf, 1.0f);
 
-                var font = GetCachedGostFont(emPx);
+                // Oblique/italic skew (in Y-down screen coordinates, positive CAD oblique leans right -> negative SkewX)
+                float skewX = 0f;
+                if (textStyle.HasValue)
+                {
+                    double obRad = textStyle.Value.ObliqueAngleRad;
+                    if (Math.Abs(obRad) > 1e-4)
+                    {
+                        double clampedOb = Math.Max(-1.05, Math.Min(1.05, obRad));
+                        skewX = (float)-Math.Max(-0.85, Math.Min(0.85, Math.Tan(clampedOb)));
+                    }
+                    else if (textStyle.Value.Italic && (resolvedTtf == null || !resolvedTtf.IsItalic))
+                    {
+                        skewX = -0.2126f;
+                    }
+                }
+
+                SKFont tempCustomFont = null;
+                var font = customTypeface != null
+                    ? (tempCustomFont = new SKFont(customTypeface, emPx) { Subpixel = true, Edging = SKFontEdging.Antialias, SkewX = skewX })
+                    : (Math.Abs(skewX) > 1e-4f
+                        ? (tempCustomFont = new SKFont(CachedGostTypeface.Value, emPx) { Subpixel = true, Edging = SKFontEdging.Antialias, SkewX = skewX })
+                        : GetCachedGostFont(emPx));
+                try
+                {
                 var paint = GetCachedSolidFillPaint(color);
 
-                float lineStepPx = (float)(pxCap * TextMetrics.DefaultLineSpacing);
+                double lsFactor = (textStyle.HasValue && textStyle.Value.LineSpacingFactor > 0.25)
+                    ? textStyle.Value.LineSpacingFactor
+                    : TextMetrics.DefaultLineSpacing;
+                float lineStepPx = (float)(pxCap * lsFactor);
                 float totalBlockCapH = (float)(pxCap + Math.Max(0, lines.Length - 1) * lineStepPx);
 
                 float capTop0;
@@ -661,6 +730,11 @@ namespace AiDwgCore.Rendering
                     float lineCapTop = capTop0 + li * lineStepPx;
                     float baselineY = lineCapTop + (float)pxCap;
                     _canvas.DrawText(ln, dx, baselineY, SKTextAlign.Left, font, paint);
+                }
+                }
+                finally
+                {
+                    tempCustomFont?.Dispose();
                 }
             }
             finally

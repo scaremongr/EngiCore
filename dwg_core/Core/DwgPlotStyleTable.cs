@@ -68,6 +68,22 @@ namespace AiDwgCore.Core
                 return Styles.FirstOrDefault(s => s.Index == aci - 1);
             }
 
+            public PlotStyleEntry ByName(string styleName)
+            {
+                if (Kind != "stb" || Styles.Count == 0) return null;
+                string want = (styleName ?? "").Trim();
+                if (!string.IsNullOrEmpty(want))
+                {
+                    var exact = Styles.FirstOrDefault(s =>
+                        string.Equals(s.Name, want, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(s.LocalizedName, want, StringComparison.OrdinalIgnoreCase));
+                    if (exact != null) return exact;
+                }
+                return Styles.FirstOrDefault(s =>
+                    string.Equals(s.Name, "Normal", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(s.LocalizedName, "Normal", StringComparison.OrdinalIgnoreCase)) ?? Styles[0];
+            }
+
             public double LineWeightMmForIndex(int index)
             {
                 if (index < 0 || index >= LineWeights.Count) return 0.0;
@@ -76,9 +92,18 @@ namespace AiDwgCore.Core
 
             public bool TryResolvePen(int aci, RgbColor baseColor, out RgbColor color, out double? lineWeightMm)
             {
+                return ApplyStyleEntry(ByAci(aci), baseColor, out color, out lineWeightMm);
+            }
+
+            public bool TryResolveNamedPen(string styleName, RgbColor baseColor, out RgbColor color, out double? lineWeightMm)
+            {
+                return ApplyStyleEntry(ByName(styleName), baseColor, out color, out lineWeightMm);
+            }
+
+            private bool ApplyStyleEntry(PlotStyleEntry style, RgbColor baseColor, out RgbColor color, out double? lineWeightMm)
+            {
                 color = baseColor;
                 lineWeightMm = null;
-                var style = ByAci(aci);
                 if (style == null) return false;
                 bool any = false;
 
@@ -88,13 +113,14 @@ namespace AiDwgCore.Core
                     color = new RgbColor(
                         (byte)((style.Color >> 16) & 0xFF),
                         (byte)((style.Color >> 8) & 0xFF),
-                        (byte)(style.Color & 0xFF));
+                        (byte)(style.Color & 0xFF),
+                        baseColor.A);
                     any = true;
                 }
                 if (style.Grayscale)
                 {
                     byte g = (byte)Math.Round(0.299 * color.R + 0.587 * color.G + 0.114 * color.B);
-                    color = new RgbColor(g, g, g);
+                    color = new RgbColor(g, g, g, color.A);
                     any = true;
                 }
                 if (style.Screen < 100)
@@ -103,7 +129,8 @@ namespace AiDwgCore.Core
                     color = new RgbColor(
                         (byte)Math.Round(color.R * f + 255.0 * (1 - f)),
                         (byte)Math.Round(color.G * f + 255.0 * (1 - f)),
-                        (byte)Math.Round(color.B * f + 255.0 * (1 - f)));
+                        (byte)Math.Round(color.B * f + 255.0 * (1 - f)),
+                        color.A);
                     any = true;
                 }
                 if (style.Lineweight > 0 && style.Lineweight < LineWeights.Count)
