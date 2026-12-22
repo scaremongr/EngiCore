@@ -55,6 +55,7 @@
     <Compile Update="Core\DwgFieldEvaluator.cs" />
     <Compile Update="Diff\PdfVisualComparer.cs" />
     <Compile Update="Diff\GoldenCorpusRunner.cs" />
+    <Compile Update="Rendering\PdfUnderlayRenderer.cs" />
   </ItemGroup>
 
   <Target Name="DeployAiDwgCore" AfterTargets="Build" Condition="'$(AiDwgCoreDeployDir)' != ''">

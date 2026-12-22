@@ -209,6 +209,16 @@ namespace AiDwgCore.Tests
             passed.Add("wave4_01_compare_pdf_ssim_diff_text_bbox");
             RunWave4GoldenCorpusTests(dir, Assert);
             passed.Add("wave4_02_golden_corpus_runner_html_json");
+            RunHardening01TextAndShxTests(dir, Assert);
+            passed.Add("hardening_01_text_escapes_and_extensionless_shx");
+            RunHardening02HatchCwAndNestingTests(dir, Assert);
+            passed.Add("hardening_02_hatch_cw_arcs_and_multi_island_nesting");
+            RunHardening03XclipDxfMatrixTests(dir, Assert);
+            passed.Add("hardening_03_xclip_dxf_matrix_and_disabled_flag");
+            RunHardening04PdfUnderlayAndOleTests(dir, Assert);
+            passed.Add("hardening_04_pdf_underlay_real_content_and_ole2_frame");
+            RunHardening05MLeaderFieldsAndTableFormulasTests(dir, Assert);
+            passed.Add("hardening_05_mleader_block_rich_spline_and_table_formulas");
 
             // 1. Exact Bulge Circle Area & Length + OBB + RTree2D
             {
@@ -8970,6 +8980,431 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             Assert(autoRes.Value<int>("total_cases") == 1, $"Auto-discovery expected 1 case, got {autoRes["total_cases"]}");
             Assert(autoRes.Value<int>("passed_cases") == 1, $"Auto-discovery expected 1 pass, got {autoRes["passed_cases"]}");
             Assert(autoRes.Value<bool>("all_passed"), "Auto-discovery expected all_passed=true");
+        }
+
+        private static void RunHardening01TextAndShxTests(string dir, Action<bool, string> Assert)
+        {
+            string hDir = Path.Combine(dir, "hardening_01");
+            Directory.CreateDirectory(hDir);
+
+            // 1. \U+XXXX, %%nnn, ^J/^I, and lowercase \p...; paragraph formatting
+            string dec = DwgHelpers.DecodeAutoCadControlCodes(@"94\U+00B0 \U+220520 %%127 %%128 %%129 %%176 ^Iok^Jline2");
+            Assert(dec.Contains("94°"), $"Expected '94°', got '{dec}'");
+            Assert(dec.Contains("∅20"), $"Expected '∅20', got '{dec}'");
+            Assert(dec.Contains("°") && dec.Contains("±") && dec.Contains("Ø"), $"Expected °/±/Ø from %%127/128/129, got '{dec}'");
+            Assert(!dec.Contains("U+00B0") && !dec.Contains("%%129"), $"Raw escape leaked: '{dec}'");
+            Assert(dec.Contains("\nline2"), $"Expected ^J newline, got '{dec}'");
+
+            string cleaned = DwgHelpers.CleanMText(@"{\pxqr;\A1;Правый край}\P\pi0;\fArial|b1|i0;94\U+00B0");
+            Assert(!cleaned.Contains("xqr") && !cleaned.Contains("i0;") && !cleaned.Contains("U+00B0"),
+                $"CleanMText leaked paragraph/unicode code: '{cleaned}'");
+            Assert(cleaned.Contains("Правый край") && cleaned.Contains("94°"), $"CleanMText lost content: '{cleaned}'");
+
+            // 2. Build a synthetic legacy 8-bit SHX "shapes 1.1" font containing 'A', '?', and 127/128/129 (°/±/Ø)
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms, Encoding.ASCII, true))
+            {
+                bw.Write(Encoding.ASCII.GetBytes("AutoCAD-86 shapes 1.1\r\n"));
+                bw.Write((byte)0x1A);
+                var headerPayload = Encoding.ASCII.GetBytes("h1\0");
+                var hdrBytes = new byte[headerPayload.Length + 3];
+                Buffer.BlockCopy(headerPayload, 0, hdrBytes, 0, headerPayload.Length);
+                hdrBytes[headerPayload.Length] = 6; // above
+                hdrBytes[headerPayload.Length + 1] = 2; // below
+                hdrBytes[headerPayload.Length + 2] = 0; // horizontal
+
+                byte[] boxGlyph = { (byte)'g', 0, 1, 0x44, 0x40, 0x4C, 0x48, 2, 0x50, 0 };
+                var entries = new List<(ushort code, byte[] data)>
+                {
+                    (0, hdrBytes),
+                    (63, boxGlyph),   // '?'
+                    (65, boxGlyph),   // 'A'
+                    (127, boxGlyph),  // '°'
+                    (128, boxGlyph),  // '±'
+                    (129, boxGlyph),  // 'Ø'
+                };
+                bw.Write((ushort)0);
+                bw.Write((ushort)129);
+                bw.Write((ushort)entries.Count);
+                foreach (var e in entries) { bw.Write(e.code); bw.Write((ushort)e.data.Length); }
+                foreach (var e in entries) bw.Write(e.data);
+
+                string shxPath = Path.Combine(hDir, "h01extless.shx");
+                File.WriteAllBytes(shxPath, ms.ToArray());
+
+                // Extensionless lookup ("h01extless" without ".shx")
+                string prevShx = Environment.GetEnvironmentVariable("AICORE_SHX_DIRS");
+                Environment.SetEnvironmentVariable("AICORE_SHX_DIRS", hDir);
+                try
+                {
+                    var font = ShxFont.TryResolve("h01extless");
+                    Assert(font != null, "Extensionless SHX lookup 'h01extless' failed");
+                    Assert(font.TryResolveCode('°', out int cDeg) && cDeg == 127, $"Expected '°' -> 127, got {cDeg}");
+                    Assert(font.TryResolveCode('±', out int cPm) && cPm == 128, $"Expected '±' -> 128, got {cPm}");
+                    Assert(font.TryResolveCode('Ø', out int cDia) && cDia == 129, $"Expected 'Ø' -> 129, got {cDia}");
+                    // CP1251 unmappable char (e.g. 'Ω' U+03A9) must NOT falsely resolve to '?' (0x3F / 63)!
+                    Assert(!font.TryResolveCode('\u03A9', out int badCode), $"Unmappable 'Ω' falsely resolved to code {badCode}");
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("AICORE_SHX_DIRS", prevShx);
+                }
+            }
+        }
+
+        private static void RunHardening02HatchCwAndNestingTests(string dir, Action<bool, string> Assert)
+        {
+            string hDir = Path.Combine(dir, "hardening_02");
+            Directory.CreateDirectory(hDir);
+
+            // 1. CW arc hatch boundary (must NOT form a bowtie jump)
+            var doc = new CadDocument(ACadVersion.AC1032);
+            var hCw = new Hatch { IsSolid = true, Color = new Color(30, 80, 180) };
+            var cwBp = new Hatch.BoundaryPath { Flags = BoundaryPathFlags.External };
+            cwBp.Edges.Add(new Hatch.BoundaryPath.Line { Start = new XY(0, 0), End = new XY(0, 50) });
+            cwBp.Edges.Add(new Hatch.BoundaryPath.Line { Start = new XY(0, 50), End = new XY(50, 50) });
+            // DXF CW quarter-circle from (50,50) to (0,0) around (0,50): CCW=pi/2..pi; CW stored complemented
+            cwBp.Edges.Add(new Hatch.BoundaryPath.Arc { Center = new XY(0, 50), Radius = 50, StartAngle = 0.0, EndAngle = Math.PI * 0.5, CounterClockWise = false });
+            hCw.Paths.Add(cwBp);
+            doc.ModelSpace.Entities.Add(hCw);
+
+            var bbCw = GeometryMath2D.ComputeEntityBounds(hCw, Xform2D.Identity);
+            Assert(bbCw.IsValid && bbCw.Width >= 49.0 && bbCw.Height >= 49.0, $"CW arc hatch bounds invalid: {bbCw}");
+
+            // 2. 3-level nested solid hatch in INVERTED ring order: [hole, outer, inner_island] + disjoint second box
+            var hNest = new Hatch { IsSolid = true, Style = HatchStyleType.Normal, Color = new Color(20, 20, 20) };
+            Hatch.BoundaryPath MakeRect(double x0, double y0, double x1, double y1, BoundaryPathFlags fl)
+            {
+                var p = new Hatch.BoundaryPath { Flags = fl | BoundaryPathFlags.Polyline };
+                var pl = new Hatch.BoundaryPath.Polyline { IsClosed = true };
+                pl.Vertices.Add(new XYZ(x0, y0, 0));
+                pl.Vertices.Add(new XYZ(x1, y0, 0));
+                pl.Vertices.Add(new XYZ(x1, y1, 0));
+                pl.Vertices.Add(new XYZ(x0, y1, 0));
+                p.Edges.Add(pl);
+                return p;
+            }
+            // Deliberately put hole FIRST, outer SECOND, island THIRD
+            hNest.Paths.Add(MakeRect(120, 20, 180, 80, BoundaryPathFlags.Outermost)); // hole
+            hNest.Paths.Add(MakeRect(100, 0, 200, 100, BoundaryPathFlags.External)); // outer
+            hNest.Paths.Add(MakeRect(140, 40, 160, 60, BoundaryPathFlags.Default));  // inner island
+            doc.ModelSpace.Entities.Add(hNest);
+
+            var modelLay = DwgHelpers.GetLayouts(doc).First(l => !l.IsPaperSpace);
+            var view = new Box2D(90, -10, 210, 110);
+            string pngPath = Path.Combine(hDir, "hatch_nest.png");
+            int drawn = 0;
+            using (var sk = new SkiaCanvas(600, 600, view, 0, view.Width / 600.0))
+            {
+                DwgRenderer.RenderLayoutToCanvas(doc, modelLay, sk, view, null, null, ref drawn);
+                sk.SavePng(pngPath);
+            }
+            using (var bmp = SKBitmap.Decode(pngPath))
+            {
+                // World x=[90..210], y=[-10..110] -> pixel = ((x-90)/120*600, (110-y)/120*600)
+                var pOuter = bmp.GetPixel(100, 300);  // x=110, y=50 -> filled (dark)
+                var pHole = bmp.GetPixel(180, 300);   // x=126, y=50 -> hole (white!)
+                var pIsland = bmp.GetPixel(300, 300); // x=150, y=50 -> inner island (dark!)
+                Assert(pOuter.Red < 80, $"Expected dark pixel in outer ring, got {pOuter}");
+                Assert(pHole.Red > 220, $"Expected white pixel in hole ring, got {pHole}");
+                Assert(pIsland.Red < 80, $"Expected dark pixel in inner island ring, got {pIsland}");
+            }
+        }
+
+        private static void RunHardening03XclipDxfMatrixTests(string dir, Action<bool, string> Assert)
+        {
+            string hDir = Path.Combine(dir, "hardening_03");
+            Directory.CreateDirectory(hDir);
+
+            // Build real DXF with a block, insert at (100, 50), clip boundary stored in ORIGINAL WCS (0,0)-(40,40),
+            // and patch SPATIAL_FILTER group 40 InverseInsertTransform to shift (-100, -50) + group 71 toggle!
+            string rawDxf = Path.Combine(hDir, "xclip_base.dxf");
+            string patchedDxf = Path.Combine(hDir, "xclip_patched.dxf");
+            var doc = new CadDocument(ACadVersion.AC1032);
+            var blk = new BlockRecord("XC_BLK");
+            blk.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(100, 0, 0)) { LineWeight = LineWeightType.W100 });
+            doc.BlockRecords.Add(blk);
+
+            var insClip = new Insert(blk) { InsertPoint = new XYZ(100, 50, 0) };
+            insClip.SpatialFilter = new SpatialFilter
+            {
+                BoundaryPoints = new List<XY> { new XY(0, 0), new XY(40, 40) },
+                DisplayBoundary = true
+            };
+            doc.ModelSpace.Entities.Add(insClip);
+            DxfWriter.Write(rawDxf, doc);
+
+            // Test 1: Disabled clip (group 71 = 0) via PatchDxfSpatialFilters
+            var lines = File.ReadAllLines(rawDxf).ToList();
+            int sfIdx = -1;
+            for (int i = 0; i + 1 < lines.Count; i += 2)
+                if (lines[i].Trim() == "0" && lines[i + 1].Trim() == "SPATIAL_FILTER") { sfIdx = i; break; }
+            Assert(sfIdx >= 0, "Expected SPATIAL_FILTER in generated DXF");
+
+            // Find group 71 inside SPATIAL_FILTER and also inject shifted InverseInsertTransform (40 group)
+            int endIdx = sfIdx + 2;
+            while (endIdx + 1 < lines.Count && lines[endIdx].Trim() != "0") endIdx += 2;
+            var patchedOn = new List<string>(lines);
+            var patchedOff = new List<string>(lines);
+            string[] invMat40 =
+            {
+                "40", "1.0", "40", "0.0", "40", "0.0", "40", "-100.0",
+                "40", "0.0", "40", "1.0", "40", "0.0", "40", "-50.0",
+                "40", "0.0", "40", "0.0", "40", "1.0", "40", "0.0",
+                "40", "1.0", "40", "0.0", "40", "0.0", "40", "0.0",
+                "40", "0.0", "40", "1.0", "40", "0.0", "40", "0.0",
+                "40", "0.0", "40", "0.0", "40", "1.0", "40", "0.0"
+            };
+            // Replace existing 40 entries and set 71=1 (on) / 71=0 (off)
+            void RewriteSf(List<string> target, string flag71Val)
+            {
+                int k = sfIdx + 2;
+                while (k + 1 < target.Count && target[k].Trim() != "0")
+                {
+                    if (target[k].Trim() == "40") { target.RemoveRange(k, 2); continue; }
+                    if (target[k].Trim() == "71") { target[k + 1] = flag71Val; }
+                    k += 2;
+                }
+                target.InsertRange(k, invMat40);
+            }
+            RewriteSf(patchedOn, "1");
+            RewriteSf(patchedOff, "0");
+
+            File.WriteAllLines(patchedDxf, patchedOn);
+            string offDxf = Path.Combine(hDir, "xclip_off.dxf");
+            File.WriteAllLines(offDxf, patchedOff);
+
+            var loadedOn = DwgHelpers.LoadDocumentFromDisk(patchedDxf, new List<string>());
+            var insOn = loadedOn.ModelSpace.Entities.OfType<Insert>().First();
+            // Move the copied insert to (200, 150) — InverseInsertTransform (-100,-50) + FromInsert (200,150) -> clip at [100..140, 100..140]!
+            insOn.InsertPoint = new XYZ(200, 150, 0);
+            bool okClip = XrefResolver.TryGetXClipWorldPolygon(insOn, Xform2D.Identity, out var clipPoly, out var clipBox);
+            Assert(okClip, "Expected enabled DXF SpatialFilter to produce clip polygon");
+            Assert(Math.Abs(clipBox.MinX - 100.0) < 0.5 && Math.Abs(clipBox.MaxX - 140.0) < 0.5 &&
+                   Math.Abs(clipBox.MinY - 100.0) < 0.5 && Math.Abs(clipBox.MaxY - 140.0) < 0.5,
+                $"Expected shifted clip box [100..140, 100..140], got {clipBox}");
+
+            var loadedOff = DwgHelpers.LoadDocumentFromDisk(offDxf, new List<string>());
+            var insOff = loadedOff.ModelSpace.Entities.OfType<Insert>().First();
+            bool okOff = XrefResolver.TryGetXClipWorldPolygon(insOff, Xform2D.Identity, out _, out _);
+            Assert(!okOff, "Expected disabled DXF SpatialFilter (group 71=0) NOT to clip");
+        }
+
+        private static void RunHardening04PdfUnderlayAndOleTests(string dir, Action<bool, string> Assert)
+        {
+            string hDir = Path.Combine(dir, "hardening_04");
+            Directory.CreateDirectory(hDir);
+
+            // 1. Build a real underlay PDF with vector rect + Cyrillic text
+            string underlayPdf = Path.Combine(hDir, "underlay_src.pdf");
+            var srcDoc = new CadDocument(ACadVersion.AC1032);
+            srcDoc.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(100, 0, 0)));
+            srcDoc.ModelSpace.Entities.Add(new Line(new XYZ(100, 0, 0), new XYZ(100, 60, 0)));
+            srcDoc.ModelSpace.Entities.Add(new TextEntity { Value = "ПОДЛОЖКА_PDF_ТЕСТ", Height = 8.0, InsertPoint = new XYZ(10, 25, 0) });
+            var srcLay = DwgHelpers.GetLayouts(srcDoc).First(l => !l.IsPaperSpace);
+            var pbSrc = new PdfDocumentBuilder();
+            int ds = 0;
+            using (var pc = new PdfVectorCanvas(pbSrc, new Box2D(-5, -5, 105, 65), 110, 70, 1.0))
+            {
+                DwgRenderer.RenderLayoutToCanvas(srcDoc, srcLay, pc, new Box2D(-5, -5, 105, 65), null, null, ref ds);
+                pbSrc.AddPage("U", 110, 70, pc.BuildContentBytes());
+            }
+            pbSrc.Save(underlayPdf);
+
+            // 2. Build a red PNG payload embedded inside an Ole2Frame
+            byte[] redPng;
+            using (var bmp = new SKBitmap(20, 20))
+            {
+                bmp.Erase(new SKColor(220, 30, 30, 255));
+                using (var img = SKImage.FromBitmap(bmp))
+                using (var data = img.Encode(SKEncodedImageFormat.Png, 100))
+                    redPng = data.ToArray();
+            }
+            var wrappedOle = new byte[redPng.Length + 16];
+            Buffer.BlockCopy(redPng, 0, wrappedOle, 8, redPng.Length);
+
+            var hostDoc = new CadDocument(ACadVersion.AC1032);
+            var pdfDef = new ACadSharp.Objects.PdfUnderlayDefinition { Name = "U_SRC", File = underlayPdf, Page = "1" };
+            hostDoc.PdfDefinitions.Add(pdfDef);
+            hostDoc.ModelSpace.Entities.Add(new PdfUnderlay(pdfDef)
+            {
+                InsertPoint = new XYZ(0, 0, 0),
+                XScale = 10.0,
+                YScale = 10.0,
+                Flags = UnderlayDisplayFlags.ShowUnderlay
+            });
+            hostDoc.ModelSpace.Entities.Add(new Ole2Frame
+            {
+                UpperLeftCorner = new XYZ(55, 45, 0),
+                LowerRightCorner = new XYZ(80, 20, 0),
+                SourceApplication = "EmbeddedPng",
+                OleData = wrappedOle
+            });
+            hostDoc.ModelSpace.Entities.Add(new Ole2Frame
+            {
+                UpperLeftCorner = new XYZ(55, 18, 0),
+                LowerRightCorner = new XYZ(85, 5, 0),
+                SourceApplication = "Excel.Sheet.12"
+            });
+
+            var hostLay = DwgHelpers.GetLayouts(hostDoc).First(l => !l.IsPaperSpace);
+            var view = new Box2D(-5, -5, 95, 55);
+            string outPdf = Path.Combine(hDir, "host_underlay_ole.pdf");
+            string outPng = Path.Combine(hDir, "host_underlay_ole.png");
+            int dPdf = 0, dPng = 0;
+
+            var pbHost = new PdfDocumentBuilder();
+            using (var pc = new PdfVectorCanvas(pbHost, view, 200, 120, 0.5))
+            {
+                DwgRenderer.RenderLayoutToCanvas(hostDoc, hostLay, pc, view, null, null, ref dPdf);
+                pbHost.AddPage("Model", 200, 120, pc.BuildContentBytes());
+            }
+            pbHost.Save(outPdf);
+
+            using (var sk = new SkiaCanvas(800, 480, view, 0, view.Width / 800.0))
+            {
+                DwgRenderer.RenderLayoutToCanvas(hostDoc, hostLay, sk, view, null, null, ref dPng);
+                sk.SavePng(outPng);
+            }
+
+            using (var pdoc = PdfDocument.Open(outPdf))
+            {
+                string pt = pdoc.GetPage(1).Text ?? "";
+                Assert(pt.Contains("ПОДЛОЖКА_PDF_ТЕСТ"), $"PdfUnderlay real Cyrillic text missing from PDF: '{pt}'");
+                Assert(pt.Contains("Excel.Sheet.12"), $"Ole2Frame fallback label missing from PDF: '{pt}'");
+                Assert(pdoc.GetPage(1).ExperimentalAccess.Paths.Count >= 4, "Expected underlay vector paths in PDF");
+            }
+            using (var bmp = SKBitmap.Decode(outPng))
+            {
+                // Embedded red PNG sits at world x=[55..80], y=[20..45] -> pixel (~580, ~180)
+                var px = bmp.GetPixel(580, 180);
+                Assert(px.Red > 180 && px.Green < 80, $"Expected red embedded OLE image pixel, got {px}");
+            }
+        }
+
+        private static void RunHardening05MLeaderFieldsAndTableFormulasTests(string dir, Action<bool, string> Assert)
+        {
+            string hDir = Path.Combine(dir, "hardening_05");
+            Directory.CreateDirectory(hDir);
+
+            var doc = new CadDocument(ACadVersion.AC1032);
+
+            // 1. MultiLeader with rich multi-line text, TextFrame, and Spline path
+            var mlRich = new MultiLeader
+            {
+                EnableLanding = true,
+                TextFrame = true,
+                PathType = MultiLeaderPathType.Spline
+            };
+            mlRich.ContextData.HasTextContents = true;
+            mlRich.ContextData.TextLabel = @"{\C1;\fArial|b1|i0;ПОЗ. 1}\PТруба \U+220550";
+            mlRich.ContextData.TextHeight = 4.0;
+            mlRich.ContextData.TextLocation = new XYZ(40, 50, 0);
+            mlRich.ContextData.TextAttachmentPoint = TextAttachmentPointType.Left;
+            mlRich.ContextData.ArrowheadSize = 3.0;
+            var mlRoot = new ACadSharp.Objects.MultiLeaderObjectContextData.LeaderRoot
+            {
+                ConnectionPoint = new XYZ(38, 50, 0),
+                Direction = new XYZ(1, 0, 0),
+                LandingDistance = 5.0
+            };
+            var mlLine = new ACadSharp.Objects.MultiLeaderObjectContextData.LeaderLine
+            {
+                PathType = MultiLeaderPathType.Spline
+            };
+            mlLine.Points.Add(new XYZ(5, 15, 0));
+            mlLine.Points.Add(new XYZ(20, 42, 0));
+            mlRoot.Lines.Add(mlLine);
+            mlRich.ContextData.LeaderRoots.Add(mlRoot);
+            doc.ModelSpace.Entities.Add(mlRich);
+
+            // 2. MultiLeader with BlockContent + BlockAttributes
+            var calloutBlk = new BlockRecord("CALLOUT_TAG");
+            calloutBlk.Entities.Add(new Circle(XYZ.Zero, 8.0));
+            var tagDef = new AttributeDefinition
+            {
+                Tag = "MARK",
+                Value = "DEFAULT",
+                Height = 4.0,
+                InsertPoint = new XYZ(0, 0, 0),
+                HorizontalAlignment = TextHorizontalAlignment.Center,
+                VerticalAlignment = TextVerticalAlignmentType.Middle,
+                AlignmentPoint = new XYZ(0, 0, 0)
+            };
+            calloutBlk.Entities.Add(tagDef);
+            doc.BlockRecords.Add(calloutBlk);
+
+            var mlBlk = new MultiLeader();
+            mlBlk.ContextData.HasContentsBlock = true;
+            mlBlk.ContextData.BlockContent = calloutBlk;
+            mlBlk.ContextData.BlockContentLocation = new XYZ(25, 20, 0);
+            mlBlk.ContextData.BlockContentScale = new XYZ(1, 1, 1);
+            mlBlk.BlockAttributes.Add(new MultiLeader.BlockAttribute { AttributeDefinition = tagDef, Text = "П-12" });
+            doc.ModelSpace.Entities.Add(mlBlk);
+
+            // 3. Viewport scale fields
+            var vpScale = new Scale { Name = "1:50", PaperUnits = 1.0, DrawingUnits = 50.0 };
+            var vp = new Viewport { Width = 100, Height = 80, ViewHeight = 4000, Scale = vpScale };
+            doc.ModelSpace.Entities.Add(vp);
+            var tVpStd = new TextEntity { Value = "----", Height = 4.0, InsertPoint = new XYZ(5, 70, 0) };
+            var xd1 = tVpStd.CreateExtendedDictionary();
+            var fd1 = new ACadSharp.Objects.CadDictionary("ACAD_FIELD");
+            xd1.Add(fd1);
+            var fld1 = new ACadSharp.Objects.Field { Name = "TEXT", FieldCode = $@"%<\AcObjProp Object(%<\_ObjId {vp.Handle}>%).StandardScale>%" };
+            fld1.CadObjects.Add(vp);
+            fd1.Add(fld1);
+            doc.ModelSpace.Entities.Add(tVpStd);
+
+            // 4. TableEntity with =SUM, =AVERAGE, and =B2*C2 formulas
+            var tbl = new TableEntity { InsertPoint = new XYZ(90, 75, 0) };
+            tbl.Columns.Add(new TableEntity.Column { Width = 28 });
+            tbl.Columns.Add(new TableEntity.Column { Width = 20 });
+            tbl.Columns.Add(new TableEntity.Column { Width = 20 });
+            tbl.Columns.Add(new TableEntity.Column { Width = 24 });
+            string[][] data =
+            {
+                new[] { "Поз", "Кол", "Цена", "Сумма" },
+                new[] { "А", "10", "5", "=B2*C2" },
+                new[] { "Б", "20", "3", "=B3*C3" },
+                new[] { "Итого", "=SUM(B2:B3)", "=AVERAGE(C2:C3)", "=SUM(D2:D3)" }
+            };
+            for (int r = 0; r < data.Length; r++)
+            {
+                var row = new TableEntity.Row { Height = 10 };
+                for (int c = 0; c < data[r].Length; c++)
+                {
+                    var cell = new TableEntity.Cell();
+                    var cc = new TableEntity.CellContent { ContentType = TableEntity.TableCellContentType.Value };
+                    cc.CadValue.SetValue(data[r][c]);
+                    cell.Contents.Add(cc);
+                    row.Cells.Add(cell);
+                }
+                tbl.Rows.Add(row);
+            }
+            doc.ModelSpace.Entities.Add(tbl);
+
+            var modelLay = DwgHelpers.GetLayouts(doc).First(l => !l.IsPaperSpace);
+            var view = new Box2D(-5, -5, 195, 85);
+            string pdfPath = Path.Combine(hDir, "mleader_table.pdf");
+            int drawn = 0;
+            var pb = new PdfDocumentBuilder();
+            using (var pc = new PdfVectorCanvas(pb, view, 297, 133, 200.0 / 297.0))
+            {
+                DwgRenderer.RenderLayoutToCanvas(doc, modelLay, pc, view, null, null, ref drawn);
+                pb.AddPage("Model", 297, 133, pc.BuildContentBytes());
+            }
+            pb.Save(pdfPath);
+
+            using (var pdoc = PdfDocument.Open(pdfPath))
+            {
+                string pt = pdoc.GetPage(1).Text ?? "";
+                Assert(pt.Contains("ПОЗ. 1") && pt.Contains("∅50"), $"MultiLeader rich MText/unicode failed: '{pt}'");
+                Assert(pt.Contains("П-12") && !pt.Contains("DEFAULT"), $"MultiLeader BlockContent attribute override failed: '{pt}'");
+                Assert(pt.Contains("1:50"), $"Viewport StandardScale field failed: '{pt}'");
+                Assert(pt.Contains("50") && pt.Contains("60") && pt.Contains("30") && pt.Contains("110") && pt.Contains("4"),
+                    $"TableEntity formula results missing in PDF: '{pt}'");
+                Assert(!pt.Contains("=SUM(") && !pt.Contains("=B2*C2"), $"Unresolved table formula remained in PDF: '{pt}'");
+            }
         }
 
         private static string EncodeStepUnicode(string text)

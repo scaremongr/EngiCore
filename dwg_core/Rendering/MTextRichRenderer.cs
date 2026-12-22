@@ -228,11 +228,23 @@ namespace AiDwgCore.Rendering
                     i++;
                     continue;
                 }
-                if (ch == '^' && i + 1 < s.Length && (s[i + 1] == 'I' || s[i + 1] == 'i'))
+                if (ch == '^' && i + 1 < s.Length)
                 {
-                    buf.Append("    ");
-                    i += 2;
-                    continue;
+                    char cNext = s[i + 1];
+                    if (cNext == 'I' || cNext == 'i')
+                    {
+                        buf.Append("    ");
+                        i += 2;
+                        continue;
+                    }
+                    if (cNext == 'J' || cNext == 'j' || cNext == 'M' || cNext == 'm')
+                    {
+                        FlushBuf();
+                        curPara = new MTextParagraph { Align = curPara.Align };
+                        paragraphs.Add(curPara);
+                        i += 2;
+                        continue;
+                    }
                 }
                 if (ch == '\t')
                 {
@@ -246,8 +258,28 @@ namespace AiDwgCore.Rendering
                     if (c2 == 'c') { buf.Append('Ø'); i += 3; continue; }
                     if (c2 == 'd') { buf.Append('°'); i += 3; continue; }
                     if (c2 == 'p') { buf.Append('±'); i += 3; continue; }
+                    if (c2 == '%') { buf.Append('%'); i += 3; continue; }
                     if (c2 == 'u') { FlushBuf(); state.Underline = !state.Underline; i += 3; continue; }
                     if (c2 == 'o') { FlushBuf(); state.Overline = !state.Overline; i += 3; continue; }
+                    if (c2 == 'k') { FlushBuf(); state.Strikethrough = !state.Strikethrough; i += 3; continue; }
+                    if (i + 4 < s.Length && char.IsDigit(s[i + 2]) && char.IsDigit(s[i + 3]) && char.IsDigit(s[i + 4]))
+                    {
+                        string numStr = s.Substring(i + 2, 3);
+                        if (int.TryParse(numStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int code))
+                        {
+                            if (code == 127 || code == 176) buf.Append('°');
+                            else if (code == 128 || code == 177) buf.Append('±');
+                            else if (code == 129 || code == 216) buf.Append('Ø');
+                            else if (code >= 32 && code <= 126) buf.Append((char)code);
+                            else if (code >= 160 && code <= 255)
+                            {
+                                try { buf.Append(System.Text.Encoding.GetEncoding(1251).GetString(new[] { (byte)code })); }
+                                catch { buf.Append((char)code); }
+                            }
+                            i += 5;
+                            continue;
+                        }
+                    }
                 }
                 if (ch == '\\' && i + 1 < s.Length)
                 {

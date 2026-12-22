@@ -3056,7 +3056,9 @@ namespace AiDwgCore
             }
             else if (ent is MultiLeader ml && ml.ContextData != null)
             {
-                DrawMultiLeaderEntity(ml, canvas, xf, col, lwMm, ref drawn);
+                DrawMultiLeaderEntity(
+                    ml, canvas, xf, effLayer, vpFrozenLayers, viewFilter, globalLtScale,
+                    col, lwMm, depth, forcedColor, colorFade, hostDocForXref, currentXrefName, currentHostDir, ref drawn);
             }
             else if (ent is Dimension dim)
             {
@@ -3346,6 +3348,10 @@ namespace AiDwgCore
             {
                 DrawPdfUnderlayEntity(pdfEnt, canvas, xf, col, lwMm, colorFade, currentHostDir, ref drawn);
             }
+            else if (ent is Ole2Frame oleEnt)
+            {
+                DrawOle2FrameEntity(oleEnt, canvas, xf, col, lwMm, colorFade, ref drawn);
+            }
             else if (ent is Face3D face3d)
             {
                 DrawFace3DEntity(face3d, canvas, xf, col, lwMm, dashWorld, ref drawn);
@@ -3626,25 +3632,86 @@ namespace AiDwgCore
                     }
                 }
 
-                var worldOuter = rings[0].Select(p => xf.Apply(p)).ToList();
-                List<IList<XY>> worldHoles = null;
-                if (rings.Count > 1)
-                {
-                    worldHoles = new List<IList<XY>>();
-                    for (int i = 1; i < rings.Count; i++)
+                // Build exact containment tree across all rings sorted by descending area
+                // (handles arbitrary ring order, disjoint outer contours, and multi-level islands!)
+                var validRings = rings.Where(r => r != null && r.Count >= 3).ToList();
+                var ringInfo = validRings
+                    .Select(r => new
                     {
-                        if (GeometryMath2D.PointInPolygon(rings[i][0], rings[0]))
+                        Ring = r,
+                        Area = Math.Abs(GeometryMath2D.ComputePolygonSignedArea(r)),
+                        Box = ComputeRingBox(r)
+                    })
+                    .Where(x => x.Area > 1e-8)
+                    .OrderByDescending(x => x.Area)
+                    .ToList();
+
+                int nRings = ringInfo.Count;
+                if (nRings > 0)
+                {
+                    var parent = new int[nRings];
+                    var depth = new int[nRings];
+                    for (int i = 0; i < nRings; i++)
+                    {
+                        parent[i] = -1;
+                        depth[i] = 0;
+                        var probe = FindRingProbePoint(ringInfo[i].Ring, ringInfo[i].Box);
+                        for (int j = i - 1; j >= 0; j--)
                         {
-                            worldHoles.Add(rings[i].Select(p => xf.Apply(p)).ToList());
+                            var pb = ringInfo[j].Box;
+                            if (probe.X < pb.MinX - 1e-5 || probe.X > pb.MaxX + 1e-5 ||
+                                probe.Y < pb.MinY - 1e-5 || probe.Y > pb.MaxY + 1e-5)
+                                continue;
+                            if (GeometryMath2D.PointInPolygon(probe, ringInfo[j].Ring))
+                            {
+                                parent[i] = j;
+                                depth[i] = depth[j] + 1;
+                                break;
+                            }
+                        }
+                    }
+
+                    var hStyle = hatch.Style;
+                    for (int i = 0; i < nRings; i++)
+                    {
+                        bool shouldFill;
+                        bool includeChildHoles;
+                        if (hStyle == HatchStyleType.Ignore)
+                        {
+                            shouldFill = (depth[i] == 0);
+                            includeChildHoles = false;
+                        }
+                        else if (hStyle == HatchStyleType.Outer)
+                        {
+                            shouldFill = (depth[i] == 0);
+                            includeChildHoles = true;
                         }
                         else
                         {
-                            canvas.FillPolygon(rings[i].Select(p => xf.Apply(p)).ToList(), null, fillCol);
+                            // Normal: even depth = filled outer/island, odd depth = hole cutout
+                            shouldFill = (depth[i] % 2 == 0);
+                            includeChildHoles = true;
                         }
+
+                        if (!shouldFill) continue;
+
+                        var worldOuter = ringInfo[i].Ring.Select(p => xf.Apply(p)).ToList();
+                        List<IList<XY>> worldHoles = null;
+                        if (includeChildHoles)
+                        {
+                            for (int c = i + 1; c < nRings; c++)
+                            {
+                                if (parent[c] == i)
+                                {
+                                    if (worldHoles == null) worldHoles = new List<IList<XY>>();
+                                    worldHoles.Add(ringInfo[c].Ring.Select(p => xf.Apply(p)).ToList());
+                                }
+                            }
+                        }
+                        canvas.FillPolygon(worldOuter, worldHoles, fillCol);
                     }
+                    drawn++;
                 }
-                canvas.FillPolygon(worldOuter, worldHoles, fillCol);
-                drawn++;
                 return;
             }
 
@@ -3713,12 +3780,49 @@ namespace AiDwgCore
             }
         }
 
+        private static Box2D ComputeRingBox(IList<XY> ring)
+        {
+            var b = Box2D.Empty;
+            if (ring == null) return b;
+            for (int i = 0; i < ring.Count; i++)
+                b.Include(ring[i]);
+            return b;
+        }
+
+        private static XY FindRingProbePoint(IList<XY> ring, Box2D box)
+        {
+            if (ring == null || ring.Count < 3) return XY.Zero;
+            // First try horizontal midpoint of the longest edge nudged slightly inward along normal?
+            // Even simpler and exact for all simple polygons: midpoint of a vertical-crossing scanline at box center Y
+            double cy = (box.MinY + box.MaxY) * 0.5;
+            var xs = new List<double>();
+            int n = ring.Count;
+            for (int i = 0; i < n; i++)
+            {
+                var p0 = ring[i];
+                var p1 = ring[(i + 1) % n];
+                if ((p0.Y <= cy && p1.Y > cy) || (p1.Y <= cy && p0.Y > cy))
+                {
+                    double alpha = (cy - p0.Y) / (p1.Y - p0.Y);
+                    xs.Add(p0.X + alpha * (p1.X - p0.X));
+                }
+            }
+            if (xs.Count >= 2)
+            {
+                xs.Sort();
+                return new XY((xs[0] + xs[1]) * 0.5, cy);
+            }
+            return ring[0];
+        }
+
         private static List<XY> ExtractHatchPathPoints(Hatch.BoundaryPath bp)
         {
             var res = new List<XY>();
-            bool hasEllipseOrSpline = bp.Edges != null && bp.Edges.Any(e =>
-                e is Hatch.BoundaryPath.Ellipse || e is Hatch.BoundaryPath.Spline);
-            if (!hasEllipseOrSpline)
+            bool hasComplexEdge = bp.Edges != null && bp.Edges.Any(e =>
+                (e is Hatch.BoundaryPath.Arc a && !a.CounterClockWise) ||
+                e is Hatch.BoundaryPath.Ellipse ||
+                e is Hatch.BoundaryPath.Spline);
+            if (!hasComplexEdge)
             {
                 try
                 {
@@ -3727,6 +3831,27 @@ namespace AiDwgCore
                     if (res.Count >= 3) return res;
                 }
                 catch { }
+            }
+
+            void AppendPt(XY pt)
+            {
+                if (res.Count == 0 || GeometryMath2D.Distance(res[res.Count - 1], pt) > 1e-6)
+                    res.Add(pt);
+            }
+
+            void AppendChain(List<XY> edgePts)
+            {
+                if (edgePts == null || edgePts.Count == 0) return;
+                if (res.Count > 0 && edgePts.Count >= 2)
+                {
+                    var prev = res[res.Count - 1];
+                    double dStart = GeometryMath2D.Distance(prev, edgePts[0]);
+                    double dEnd = GeometryMath2D.Distance(prev, edgePts[edgePts.Count - 1]);
+                    if (dEnd < dStart * 0.25 && dEnd < 1.0)
+                        edgePts.Reverse();
+                }
+                for (int k = 0; k < edgePts.Count; k++)
+                    AppendPt(edgePts[k]);
             }
 
             if (bp.Edges != null)
@@ -3743,23 +3868,27 @@ namespace AiDwgCore
                             if (Math.Abs(v1.Z) > 1e-6 && (plEdge.IsClosed || i < n - 1))
                             {
                                 var sub = GeometryMath2D.SampleBulgeSegment(new XY(v1.X, v1.Y), new XY(v2.X, v2.Y), v1.Z, 12);
-                                for (int k = 0; k < sub.Count - 1; k++) res.Add(sub[k]);
+                                for (int k = 0; k < sub.Count - 1; k++) AppendPt(sub[k]);
                             }
                             else
                             {
-                                res.Add(new XY(v1.X, v1.Y));
+                                AppendPt(new XY(v1.X, v1.Y));
                             }
                         }
                     }
                     else if (edge is Hatch.BoundaryPath.Line lnEdge)
                     {
-                        res.Add(lnEdge.Start);
-                        res.Add(lnEdge.End);
+                        AppendPt(lnEdge.Start);
+                        AppendPt(lnEdge.End);
                     }
                     else if (edge is Hatch.BoundaryPath.Arc arcEdge)
                     {
-                        res.AddRange(GeometryMath2D.SampleArc(
-                            arcEdge.Center, arcEdge.Radius, arcEdge.StartAngle, arcEdge.EndAngle, arcEdge.CounterClockWise, 24));
+                        // AutoCAD DXF/DWG CW hatch arc angles are stored clockwise from +X (complemented).
+                        double a0 = arcEdge.CounterClockWise ? arcEdge.StartAngle : (2.0 * Math.PI - arcEdge.StartAngle);
+                        double a1 = arcEdge.CounterClockWise ? arcEdge.EndAngle : (2.0 * Math.PI - arcEdge.EndAngle);
+                        var arcPts = GeometryMath2D.SampleArc(
+                            arcEdge.Center, arcEdge.Radius, a0, a1, arcEdge.CounterClockWise, 24);
+                        AppendChain(arcPts);
                     }
                     else if (edge is Hatch.BoundaryPath.Ellipse ellEdge)
                     {
@@ -3770,12 +3899,13 @@ namespace AiDwgCore
                             double ry = rx * Math.Max(1e-4, ellEdge.RadiusRatio);
                             double rot = Math.Atan2(ellEdge.MajorAxisEndPoint.Y, ellEdge.MajorAxisEndPoint.X);
                             double cosR = Math.Cos(rot), sinR = Math.Sin(rot);
-                            double a0 = ellEdge.StartAngle;
-                            double a1 = ellEdge.EndAngle;
+                            double a0 = ellEdge.CounterClockWise ? ellEdge.StartAngle : (2.0 * Math.PI - ellEdge.StartAngle);
+                            double a1 = ellEdge.CounterClockWise ? ellEdge.EndAngle : (2.0 * Math.PI - ellEdge.EndAngle);
                             double sweep = ellEdge.CounterClockWise ? (a1 - a0) : (a0 - a1);
                             while (sweep <= 1e-6) sweep += 2.0 * Math.PI;
                             if (sweep > 2.0 * Math.PI + 1e-5) sweep = 2.0 * Math.PI;
                             int segs = Math.Max(16, (int)Math.Ceiling(36.0 * sweep / (2.0 * Math.PI)));
+                            var ellPts = new List<XY>(segs + 1);
                             for (int si = 0; si <= segs; si++)
                             {
                                 double t = ellEdge.CounterClockWise
@@ -3783,10 +3913,11 @@ namespace AiDwgCore
                                     : (a0 - sweep * si / segs);
                                 double lx = rx * Math.Cos(t);
                                 double ly = ry * Math.Sin(t);
-                                res.Add(new XY(
+                                ellPts.Add(new XY(
                                     ellEdge.Center.X + lx * cosR - ly * sinR,
                                     ellEdge.Center.Y + lx * sinR + ly * cosR));
                             }
+                            AppendChain(ellPts);
                         }
                     }
                     else if (edge is Hatch.BoundaryPath.Spline splEdge)
@@ -3821,10 +3952,12 @@ namespace AiDwgCore
                         }
                         var sampled = GeometryMath2D.SampleSpline(tmpSpl, 28);
                         if (sampled != null && sampled.Count >= 2)
-                            res.AddRange(sampled);
+                            AppendChain(sampled);
                     }
                 }
             }
+            if (res.Count >= 3 && GeometryMath2D.Distance(res[0], res[res.Count - 1]) < 1e-6)
+                res.RemoveAt(res.Count - 1);
             return res;
         }
 
@@ -3838,10 +3971,18 @@ namespace AiDwgCore
             double diag = Math.Sqrt(box.Width * box.Width + box.Height * box.Height);
             if (diag < 1e-4) return result;
 
-            double patScale = hatch.PatternScale > 1e-6 ? hatch.PatternScale : 1.0;
-            var patLines = (hatch.Pattern?.Lines != null && hatch.Pattern.Lines.Count > 0)
+            bool hasPatternLines = hatch.Pattern?.Lines != null && hatch.Pattern.Lines.Count > 0;
+            string patName = hatch.Pattern?.Name ?? "ANSI31";
+            bool isGostSynthetic = patName.StartsWith("GOST_", StringComparison.OrdinalIgnoreCase) &&
+                                   hatch.PatternType == HatchPatternType.Custom;
+            // In real DXF/DWG files, group 53 (Line.Angle) and groups 45/46 (Line.Offset) and 49 (DashLengths)
+            // are already stored pre-rotated and pre-scaled! Only apply PatternAngle/PatternScale for synthetic fallbacks.
+            bool applyHeaderTransform = !hasPatternLines || isGostSynthetic;
+            double patScale = applyHeaderTransform ? (hatch.PatternScale > 1e-6 ? hatch.PatternScale : 1.0) : 1.0;
+            double patAngleAdd = applyHeaderTransform ? hatch.PatternAngle : 0.0;
+            var patLines = hasPatternLines
                 ? hatch.Pattern.Lines
-                : GostStandards.CreateGostHatchPattern(hatch.Pattern?.Name ?? "ANSI31", 3.0).Lines;
+                : GostStandards.CreateGostHatchPattern(patName, 3.0).Lines;
 
             // Detect CAD dot/stipple patterns (e.g. AR-SAND, DOTS) where all drawn strokes have length 0
             bool hasAnyDashes = false;
@@ -3869,7 +4010,7 @@ namespace AiDwgCore
             {
                 if (pl == null || result.Count >= MaxTotalSegs) continue;
 
-                double angle = pl.Angle + hatch.PatternAngle;
+                double angle = pl.Angle + patAngleAdd;
                 double cos = Math.Cos(angle), sin = Math.Sin(angle);
                 double dirX = cos, dirY = sin;
                 double normX = -sin, normY = cos;
@@ -3981,11 +4122,73 @@ namespace AiDwgCore
             return result;
         }
 
-        private static void DrawMultiLeaderEntity(MultiLeader ml, ICanvas2D canvas, Xform2D xf, RgbColor col, double lwMm, ref int drawn)
+        private static void DrawMultiLeaderEntity(
+            MultiLeader ml,
+            ICanvas2D canvas,
+            Xform2D xf,
+            Layer effLayer,
+            HashSet<string> vpFrozenLayers,
+            Box2D viewFilter,
+            double globalLtScale,
+            RgbColor col,
+            double lwMm,
+            int depth,
+            RgbColor? forcedColor,
+            double colorFade,
+            CadDocument hostDocForXref,
+            string currentXrefName,
+            string currentHostDir,
+            ref int drawn)
         {
-            double scaleApprox = xf.ScaleApprox;
+            double scaleApprox = Math.Max(1e-6, xf.ScaleApprox);
             var ctx = ml.ContextData;
+            if (ctx == null) return;
 
+            bool darkBg = canvas is SkiaCanvas raster && raster.HasDarkBackground;
+            RgbColor ResolveMlColor(ACadSharp.Color c, RgbColor fallback)
+            {
+                if (_monochromePlotActive || forcedColor.HasValue) return fallback;
+                if (c.IsByLayer || c.IsByBlock) return fallback;
+                if (c.IsTrueColor) return new RgbColor(c.R, c.G, c.B, fallback.A);
+                if (c.Index >= 1 && c.Index <= 255)
+                {
+                    var rgb = ACadSharp.Color.GetIndexRGB((byte)c.Index);
+                    if (!darkBg && rgb[0] == 255 && rgb[1] == 255 && rgb[2] == 255)
+                        return fallback;
+                    return new RgbColor(rgb[0], rgb[1], rgb[2], fallback.A);
+                }
+                return fallback;
+            }
+
+            List<XY> SampleCatmullRom(List<XY> pts, int segsPerSpan)
+            {
+                if (pts == null || pts.Count < 3) return pts;
+                var outPts = new List<XY>();
+                for (int i = 0; i < pts.Count - 1; i++)
+                {
+                    var p0 = pts[Math.Max(0, i - 1)];
+                    var p1 = pts[i];
+                    var p2 = pts[i + 1];
+                    var p3 = pts[Math.Min(pts.Count - 1, i + 2)];
+                    for (int s = 0; s < segsPerSpan; s++)
+                    {
+                        double t = (double)s / segsPerSpan;
+                        double t2 = t * t, t3 = t2 * t;
+                        double x = 0.5 * ((2.0 * p1.X) + (-p0.X + p2.X) * t +
+                                          (2.0 * p0.X - 5.0 * p1.X + 4.0 * p2.X - p3.X) * t2 +
+                                          (-p0.X + 3.0 * p1.X - 3.0 * p2.X + p3.X) * t3);
+                        double y = 0.5 * ((2.0 * p1.Y) + (-p0.Y + p2.Y) * t +
+                                          (2.0 * p0.Y - 5.0 * p1.Y + 4.0 * p2.Y - p3.Y) * t2 +
+                                          (-p0.Y + 3.0 * p1.Y - 3.0 * p2.Y + p3.Y) * t3);
+                        outPts.Add(new XY(x, y));
+                    }
+                }
+                outPts.Add(pts[pts.Count - 1]);
+                return outPts;
+            }
+
+            // 1. Leader roots, dogleg landings, straight/spline leader lines & arrowheads
+            double leaderLw = Math.Max(0.13, Math.Min(0.35, lwMm));
             if (ctx.LeaderRoots != null)
             {
                 foreach (var root in ctx.LeaderRoots)
@@ -3998,7 +4201,7 @@ namespace AiDwgCore
 
                     if (ml.EnableLanding && root.LandingDistance > 1e-4)
                     {
-                        canvas.DrawPolyline(new[] { xf.Apply(connPt), xf.Apply(shelfEnd) }, false, col, 0.18);
+                        canvas.DrawPolyline(new[] { xf.Apply(connPt), xf.Apply(shelfEnd) }, false, col, leaderLw);
                     }
 
                     if (root.Lines != null)
@@ -4006,13 +4209,19 @@ namespace AiDwgCore
                         foreach (var ll in root.Lines)
                         {
                             if (ll?.Points == null || ll.Points.Count == 0) continue;
+                            var lineCol = ResolveMlColor(ll.LineColor, col);
                             var pts = ll.Points.Select(p => xf.Apply(p.X, p.Y)).ToList();
                             pts.Add(xf.Apply(connPt));
-                            canvas.DrawPolyline(pts, false, col, 0.18);
-                            if (pts.Count >= 2)
+
+                            bool isSpline = ll.PathType == MultiLeaderPathType.Spline || ml.PathType == MultiLeaderPathType.Spline;
+                            var drawPts = (isSpline && pts.Count >= 3) ? SampleCatmullRom(pts, 8) : pts;
+                            canvas.DrawPolyline(drawPts, false, lineCol, leaderLw);
+                            if (drawPts.Count >= 2)
                             {
-                                double arrSz = (ctx.ArrowheadSize > 0 ? ctx.ArrowheadSize : 2.5) * scaleApprox;
-                                DrawArrowHead(canvas, pts[0], pts[1], arrSz, col);
+                                double rawArr = ll.ArrowheadSize > 1e-4
+                                    ? ll.ArrowheadSize
+                                    : (ctx.ArrowheadSize > 1e-4 ? ctx.ArrowheadSize : 2.5);
+                                DrawArrowHead(canvas, drawPts[0], drawPts[1], rawArr * scaleApprox, lineCol);
                             }
                             drawn++;
                         }
@@ -4020,23 +4229,169 @@ namespace AiDwgCore
                 }
             }
 
-            var txt = DwgHelpers.CleanMText(ctx.TextLabel ?? "");
-            if (!string.IsNullOrWhiteSpace(txt))
+            // 2. Block content (with BlockAttributes overrides)
+            if (ctx.HasContentsBlock && ctx.BlockContent != null && depth < 12)
             {
-                double th = (ctx.TextHeight > 0 ? ctx.TextHeight : 2.5) * scaleApprox;
-                var mlTextStyle = TextMetrics.ResolveCadTextStyle(ctx.TextStyle ?? ml.TextStyle, ctx.TextLabel, 0.0);
-                double mlWf = (ctx.TextStyle ?? ml.TextStyle)?.Width > 0.05 ? (ctx.TextStyle ?? ml.TextStyle).Width : 0.85;
-                canvas.DrawText(
-                    txt,
-                    xf.Apply(ctx.TextLocation.X, ctx.TextLocation.Y),
-                    th,
-                    xf.ApplyAngle(ctx.TextRotation),
-                    col,
-                    AttachmentPointType.BottomLeft,
-                    mlWf,
-                    ctx.BackgroundFillEnabled,
-                    mlTextStyle);
-                drawn++;
+                double sx = Math.Abs(ctx.BlockContentScale.X) > 1e-6 ? ctx.BlockContentScale.X : 1.0;
+                double sy = Math.Abs(ctx.BlockContentScale.Y) > 1e-6 ? ctx.BlockContentScale.Y : 1.0;
+                double cos = Math.Cos(ctx.BlockContentRotation), sin = Math.Sin(ctx.BlockContentRotation);
+                var blkLocalXf = new Xform2D
+                {
+                    M11 = cos * sx,
+                    M12 = -sin * sy,
+                    M21 = sin * sx,
+                    M22 = cos * sy,
+                    Dx = ctx.BlockContentLocation.X,
+                    Dy = ctx.BlockContentLocation.Y
+                };
+                var blkWorldXf = Xform2D.Multiply(xf, blkLocalXf);
+
+                var attrVals = new Dictionary<ulong, string>();
+                var attrByTag = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (ml.BlockAttributes != null)
+                {
+                    foreach (var ba in ml.BlockAttributes)
+                    {
+                        if (ba == null) continue;
+                        if (ba.AttributeDefinition != null)
+                        {
+                            if (ba.AttributeDefinition.Handle != 0)
+                                attrVals[ba.AttributeDefinition.Handle] = ba.Text ?? "";
+                            if (!string.IsNullOrEmpty(ba.AttributeDefinition.Tag))
+                                attrByTag[ba.AttributeDefinition.Tag] = ba.Text ?? "";
+                        }
+                    }
+                }
+
+                var filteredEnts = ctx.BlockContent.Entities?.Where(e =>
+                    !(e is AttributeDefinition ad &&
+                      ((ad.Handle != 0 && attrVals.ContainsKey(ad.Handle)) ||
+                       (!string.IsNullOrEmpty(ad.Tag) && attrByTag.ContainsKey(ad.Tag)))))
+                    ?? Enumerable.Empty<Entity>();
+
+                DrawEntitySequence(
+                    filteredEnts, canvas, blkWorldXf, effLayer, vpFrozenLayers,
+                    viewFilter, globalLtScale, null, null, depth + 1, ref drawn, forcedColor,
+                    colorFade, hostDocForXref, currentXrefName, currentHostDir);
+
+                if (ctx.BlockContent.Entities != null && (attrVals.Count > 0 || attrByTag.Count > 0))
+                {
+                    var blkColor = ResolveMlColor(ctx.BlockContentColor, col);
+                    foreach (var ad in ctx.BlockContent.Entities.OfType<AttributeDefinition>())
+                    {
+                        if (ad == null) continue;
+                        string val = null;
+                        if (ad.Handle != 0 && attrVals.TryGetValue(ad.Handle, out var vh)) val = vh;
+                        else if (!string.IsNullOrEmpty(ad.Tag) && attrByTag.TryGetValue(ad.Tag, out var vt)) val = vt;
+                        if (string.IsNullOrWhiteSpace(val)) continue;
+
+                        string resolved = DwgFieldEvaluator.ResolveEntityText(ml, val, _activeFieldDocument ?? ml.Document, _activeFieldLayoutName);
+                        var teTmp = new TextEntity
+                        {
+                            Value = resolved,
+                            Height = ad.Height > 1e-4 ? ad.Height : 2.5,
+                            InsertPoint = ad.InsertPoint,
+                            AlignmentPoint = ad.AlignmentPoint,
+                            HorizontalAlignment = ad.HorizontalAlignment,
+                            VerticalAlignment = ad.VerticalAlignment,
+                            Rotation = ad.Rotation,
+                            WidthFactor = ad.WidthFactor > 0.05 ? ad.WidthFactor : 0.85,
+                            Style = ad.Style
+                        };
+                        TextMetrics.ResolveTextEntityPlacement(
+                            teTmp, blkWorldXf,
+                            out XY aPos, out AttachmentPointType aAtt,
+                            out double aH, out double aWf, out double aRot,
+                            out var aStyle);
+                        canvas.DrawText(DwgHelpers.DecodeAutoCadControlCodes(resolved), aPos, aH, aRot, blkColor, aAtt, aWf, false, aStyle);
+                        drawn++;
+                    }
+                }
+            }
+
+            // 3. Multi-line / Rich MText content + optional TextFrame
+            string rawLabel = ctx.TextLabel ?? "";
+            if (!string.IsNullOrWhiteSpace(rawLabel))
+            {
+                string evaluated = DwgFieldEvaluator.ResolveEntityText(ml, rawLabel, _activeFieldDocument ?? ml.Document, _activeFieldLayoutName);
+                double th = ctx.TextHeight > 1e-4 ? ctx.TextHeight : 2.5;
+                var txtCol = ResolveMlColor(ctx.TextColor, ResolveMlColor(ml.TextColor, col));
+
+                AttachmentPointType att = AttachmentPointType.TopLeft;
+                switch (ctx.TextAttachmentPoint)
+                {
+                    case TextAttachmentPointType.Left: att = AttachmentPointType.TopLeft; break;
+                    case TextAttachmentPointType.Center: att = AttachmentPointType.TopCenter; break;
+                    case TextAttachmentPointType.Right: att = AttachmentPointType.TopRight; break;
+                    default:
+                        att = ctx.TextAlignment == TextAlignmentType.Center
+                            ? AttachmentPointType.MiddleCenter
+                            : (ctx.TextAlignment == TextAlignmentType.Right ? AttachmentPointType.MiddleRight : AttachmentPointType.BottomLeft);
+                        break;
+                }
+
+                var fakeMt = new MText
+                {
+                    Value = evaluated,
+                    Height = th,
+                    RectangleWidth = ctx.BoundaryWidth > 1e-4 ? ctx.BoundaryWidth : 0.0,
+                    AttachmentPoint = att,
+                    InsertPoint = ctx.TextLocation,
+                    AlignmentPoint = new XYZ(Math.Cos(ctx.TextRotation), Math.Sin(ctx.TextRotation), 0.0),
+                    BackgroundFillFlags = ctx.BackgroundFillEnabled ? BackgroundFillFlags.UseBackgroundFillColor : BackgroundFillFlags.None,
+                    BackgroundScale = ctx.BackgroundScaleFactor > 1.0 ? ctx.BackgroundScaleFactor : 1.25,
+                    LineSpacing = ctx.LineSpacingFactor > 0.25 ? ctx.LineSpacingFactor : 1.0
+                };
+                var effStyle = ctx.TextStyle ?? ml.TextStyle;
+                if (effStyle != null) fakeMt.Style = effStyle;
+
+                if (MTextRichRenderer.NeedsRichRenderer(fakeMt) || evaluated.IndexOf("\\P", StringComparison.Ordinal) >= 0)
+                {
+                    MTextRichRenderer.DrawRichMText(fakeMt, null, canvas, xf, txtCol, _monochromePlotActive, viewFilter, ref drawn);
+                }
+                else
+                {
+                    string plain = DwgHelpers.CleanMText(evaluated);
+                    if (!string.IsNullOrWhiteSpace(plain))
+                    {
+                        var mlTextStyle = TextMetrics.ResolveCadTextStyle(effStyle, evaluated, 0.0);
+                        double mlWf = effStyle?.Width > 0.05 ? effStyle.Width : 0.85;
+                        canvas.DrawText(
+                            plain,
+                            xf.Apply(ctx.TextLocation.X, ctx.TextLocation.Y),
+                            th * scaleApprox,
+                            xf.ApplyAngle(ctx.TextRotation),
+                            txtCol,
+                            att,
+                            mlWf,
+                            ctx.BackgroundFillEnabled,
+                            mlTextStyle);
+                        drawn++;
+                    }
+                }
+
+                if (ml.TextFrame)
+                {
+                    string plainForBox = DwgHelpers.CleanMText(evaluated);
+                    var ts = TextMetrics.ResolveCadTextStyle(effStyle, evaluated, 0.0);
+                    var font = TrueTypeFontData.ResolveFont(ts.FontFamily, ts.FontFilename, ts.Bold, ts.Italic, out _, plainForBox);
+                    double wf = effStyle?.Width > 0.05 ? effStyle.Width : 0.85;
+                    var obb = TextMetrics.ComputeTextObb(
+                        plainForBox,
+                        xf.Apply(ctx.TextLocation.X, ctx.TextLocation.Y),
+                        th * scaleApprox,
+                        wf,
+                        xf.ApplyAngle(ctx.TextRotation),
+                        att,
+                        ctx.BoundaryWidth > 1e-4 ? ctx.BoundaryWidth * scaleApprox : 0.0,
+                        font,
+                        ts.LineSpacingFactor > 0.25 ? ts.LineSpacingFactor : TextMetrics.DefaultLineSpacing);
+                    double pad = Math.Max(0.4 * scaleApprox, th * scaleApprox * 0.25);
+                    double hw = obb.HalfWidth + pad, hh = obb.HalfHeight + pad;
+                    double cr = Math.Cos(obb.AngleRad), sr = Math.Sin(obb.AngleRad);
+                    XY Corner(double dx, double dy) => new XY(obb.Center.X + dx * cr - dy * sr, obb.Center.Y + dx * sr + dy * cr);
+                    canvas.DrawPolyline(new[] { Corner(-hw, -hh), Corner(hw, -hh), Corner(hw, hh), Corner(-hw, hh) }, true, col, Math.Max(0.13, lwMm));
+                }
             }
         }
 
@@ -4589,6 +4944,10 @@ namespace AiDwgCore
                     if (cell == null) continue;
                     string rawTxt = DwgHelpers.ExtractCellText(cell);
                     if (string.IsNullOrWhiteSpace(rawTxt)) continue;
+                    if (rawTxt.TrimStart().StartsWith("=", StringComparison.Ordinal))
+                        rawTxt = DwgFieldEvaluator.EvaluateTableFormula(tbl, r0, c0, rawTxt);
+                    else if (rawTxt.IndexOf("%<\\", StringComparison.Ordinal) >= 0)
+                        rawTxt = DwgFieldEvaluator.ResolveEntityText(tbl, rawTxt, _activeFieldDocument ?? tbl.Document, _activeFieldLayoutName);
 
                     double xL = colX[c0], xR = colX[c1 + 1];
                     double yT = flowUp ? rowYTop[r1] : rowYTop[r0];
@@ -5079,80 +5438,157 @@ namespace AiDwgCore
             string currentHostDir,
             ref int drawn)
         {
-            if (pdf == null) return;
-            double sx = Math.Abs(pdf.XScale) > 1e-6 ? pdf.XScale : 1.0;
-            double sy = Math.Abs(pdf.YScale) > 1e-6 ? pdf.YScale : 1.0;
-            double cos = Math.Cos(pdf.Rotation), sin = Math.Sin(pdf.Rotation);
-            XY LocalToWorld(double lx, double ly)
-            {
-                double rx = lx * sx, ry = ly * sy;
-                return xf.Apply(pdf.InsertPoint.X + rx * cos - ry * sin, pdf.InsertPoint.Y + rx * sin + ry * cos);
-            }
+            PdfUnderlayRenderer.Draw(pdf, canvas, xf, col, lwMm, colorFade, currentHostDir, _monochromePlotActive, ref drawn);
+        }
 
-            string pdfFile = pdf.Definition?.File ?? "";
-            string pageStr = string.IsNullOrWhiteSpace(pdf.Definition?.Page) ? "1" : pdf.Definition.Page;
-            string resolved = "";
-            if (!string.IsNullOrWhiteSpace(pdfFile))
-            {
-                var ctx = XrefResolver.ActiveContext;
-                string hostDir = !string.IsNullOrEmpty(currentHostDir)
-                    ? currentHostDir
-                    : (!string.IsNullOrEmpty(ctx?.HostFilePath) ? Path.GetDirectoryName(ctx.HostFilePath) : "");
-                resolved = ctx != null ? ctx.LocateExternalFile(Path.GetFileNameWithoutExtension(pdfFile), pdfFile, hostDir) : pdfFile;
-                if (!File.Exists(resolved) && !string.IsNullOrEmpty(hostDir))
-                {
-                    string rel = Path.Combine(hostDir, pdfFile);
-                    if (File.Exists(rel)) resolved = rel;
-                }
-            }
+        private static void DrawOle2FrameEntity(
+            Ole2Frame ole,
+            ICanvas2D canvas,
+            Xform2D xf,
+            RgbColor col,
+            double lwMm,
+            double colorFade,
+            ref int drawn)
+        {
+            if (ole == null) return;
+            double x0 = Math.Min(ole.UpperLeftCorner.X, ole.LowerRightCorner.X);
+            double x1 = Math.Max(ole.UpperLeftCorner.X, ole.LowerRightCorner.X);
+            double y0 = Math.Min(ole.UpperLeftCorner.Y, ole.LowerRightCorner.Y);
+            double y1 = Math.Max(ole.UpperLeftCorner.Y, ole.LowerRightCorner.Y);
+            if (x1 - x0 < 1e-6 || y1 - y0 < 1e-6) return;
 
-            double w = 210.0, h = 297.0;
-            if (!string.IsNullOrEmpty(resolved) && File.Exists(resolved))
+            var pBL = xf.Apply(x0, y0);
+            var pBR = xf.Apply(x1, y0);
+            var pTR = xf.Apply(x1, y1);
+            var pTL = xf.Apply(x0, y1);
+
+            // Attempt to extract an embedded PNG/JPEG/BMP preview stream from OleData / BinaryData
+            string tmpPng = null;
+            bool drewImage = false;
+            try
             {
-                try
+                using (var bmp = TryDecodeEmbeddedOleImage(ole.OleData) ?? TryDecodeEmbeddedOleImage(ole.BinaryData))
                 {
-                    using (var pdoc = UglyToad.PdfPig.PdfDocument.Open(resolved))
+                    if (bmp != null)
                     {
-                        int pIdx = int.TryParse(pageStr, out int pn) ? Math.Max(1, Math.Min(pdoc.NumberOfPages, pn)) : 1;
-                        var pg = pdoc.GetPage(pIdx);
-                        w = pg.Width / 72.0;  // AutoCAD default PDF underlay unit = inches
-                        h = pg.Height / 72.0;
+                        tmpPng = Path.Combine(Path.GetTempPath(), "aidwg_ole_" + Guid.NewGuid().ToString("N") + ".png");
+                        using (var img = SKImage.FromBitmap(bmp))
+                        using (var data = img.Encode(SKEncodedImageFormat.Png, 92))
+                        using (var fs = File.Open(tmpPng, FileMode.Create, FileAccess.Write))
+                        {
+                            data.SaveTo(fs);
+                        }
+                        canvas.DrawRasterImage(tmpPng, pBL, pTL, pTR, colorFade);
+                        drewImage = true;
                     }
                 }
-                catch { }
             }
-
-            double effFade = Math.Max(colorFade, Math.Min(0.8, pdf.Fade / 100.0));
-            RgbColor frameCol = ApplyWhiteFade(col, Math.Max(0.25, effFade));
-            List<XY> poly;
-            if (pdf.ClipBoundaryVertices != null && pdf.ClipBoundaryVertices.Count >= 3)
+            catch
             {
-                poly = pdf.ClipBoundaryVertices.Select(v => LocalToWorld(v.X, v.Y)).ToList();
+                drewImage = false;
             }
-            else
+            finally
             {
-                poly = new List<XY>
+                if (!string.IsNullOrEmpty(tmpPng))
                 {
-                    LocalToWorld(0, 0),
-                    LocalToWorld(w, 0),
-                    LocalToWorld(w, h),
-                    LocalToWorld(0, h)
-                };
+                    try { if (File.Exists(tmpPng)) File.Delete(tmpPng); } catch { }
+                }
             }
 
-            canvas.DrawPolyline(poly, true, frameCol, Math.Max(0.13, lwMm * 0.7));
-            // Subtle diagonal & label so underlay presence/missing status is immediately clear
-            if (poly.Count >= 4)
+            if (!drewImage)
             {
-                canvas.DrawPolyline(new[] { poly[0], poly[2] }, false, ApplyWhiteFade(frameCol, 0.55), 0.10);
-                canvas.DrawPolyline(new[] { poly[1], poly[3] }, false, ApplyWhiteFade(frameCol, 0.55), 0.10);
+                var bgFill = new RgbColor(246, 248, 251, col.A);
+                canvas.FillPolygon(new[] { pBL, pBR, pTR, pTL }, null, bgFill);
+                var frameCol = ApplyWhiteFade(col, Math.Max(0.25, colorFade));
+                canvas.DrawPolyline(new[] { pBL, pBR, pTR, pTL }, true, frameCol, Math.Max(0.13, lwMm * 0.7), new[] { 2.5, 1.5 });
+                string srcApp = string.IsNullOrWhiteSpace(ole.SourceApplication) ? "OLE Object" : ole.SourceApplication.Trim();
+                string lbl = $"[OLE: {srcApp}]";
+                var center = new XY((pBL.X + pTR.X) * 0.5, (pBL.Y + pTR.Y) * 0.5);
+                double boxH = Math.Max(0.5, GeometryMath2D.Distance(pBL, pTL));
+                double boxW = Math.Max(0.5, GeometryMath2D.Distance(pBL, pBR));
+                double th = Math.Max(1.0, Math.Min(boxH * 0.16, Math.Min(boxW / Math.Max(6, lbl.Length) * 1.15, 6.0)));
+                canvas.DrawText(lbl, center, th, 0.0, frameCol, AttachmentPointType.MiddleCenter, 0.85);
             }
-            double minX = poly.Min(p => p.X), maxX = poly.Max(p => p.X);
-            double minY = poly.Min(p => p.Y), maxY = poly.Max(p => p.Y);
-            double th = Math.Max(1.2, Math.Min((maxY - minY) * 0.08, 6.0));
-            string lbl = $"[PDF: {(string.IsNullOrWhiteSpace(pdfFile) ? "underlay" : Path.GetFileName(pdfFile))} p.{pageStr}]";
-            canvas.DrawText(lbl, new XY((minX + maxX) * 0.5, (minY + maxY) * 0.5), th, 0.0, frameCol, AttachmentPointType.MiddleCenter, 0.85);
             drawn++;
+        }
+
+        private static SKBitmap TryDecodeEmbeddedOleImage(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length < 32) return null;
+
+            // 1. Scan for PNG signature (89 50 4E 47 0D 0A 1A 0A) .. IEND chunk
+            for (int i = 0; i <= bytes.Length - 24; i++)
+            {
+                if (bytes[i] == 0x89 && bytes[i + 1] == 0x50 && bytes[i + 2] == 0x4E && bytes[i + 3] == 0x47 &&
+                    bytes[i + 4] == 0x0D && bytes[i + 5] == 0x0A && bytes[i + 6] == 0x1A && bytes[i + 7] == 0x0A)
+                {
+                    int end = FindSubBytes(bytes, i + 8, new byte[] { 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82 });
+                    if (end > i)
+                    {
+                        int len = (end + 8) - i;
+                        var slice = new byte[len];
+                        Buffer.BlockCopy(bytes, i, slice, 0, len);
+                        var bmp = SKBitmap.Decode(slice);
+                        if (bmp != null && bmp.Width > 0 && bmp.Height > 0) return bmp;
+                        bmp?.Dispose();
+                    }
+                }
+            }
+
+            // 2. Scan for JPEG signature (FF D8 FF) .. (FF D9)
+            for (int i = 0; i <= bytes.Length - 16; i++)
+            {
+                if (bytes[i] == 0xFF && bytes[i + 1] == 0xD8 && bytes[i + 2] == 0xFF)
+                {
+                    for (int j = bytes.Length - 2; j > i + 16; j--)
+                    {
+                        if (bytes[j] == 0xFF && bytes[j + 1] == 0xD9)
+                        {
+                            int len = (j + 2) - i;
+                            var slice = new byte[len];
+                            Buffer.BlockCopy(bytes, i, slice, 0, len);
+                            var bmp = SKBitmap.Decode(slice);
+                            if (bmp != null && bmp.Width > 0 && bmp.Height > 0) return bmp;
+                            bmp?.Dispose();
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 3. Scan for BMP signature ('B', 'M') with valid file size header
+            for (int i = 0; i <= bytes.Length - 54; i++)
+            {
+                if (bytes[i] == 0x42 && bytes[i + 1] == 0x4D)
+                {
+                    int fileSize = bytes[i + 2] | (bytes[i + 3] << 8) | (bytes[i + 4] << 16) | (bytes[i + 5] << 24);
+                    if (fileSize >= 54 && fileSize <= bytes.Length - i)
+                    {
+                        var slice = new byte[fileSize];
+                        Buffer.BlockCopy(bytes, i, slice, 0, fileSize);
+                        var bmp = SKBitmap.Decode(slice);
+                        if (bmp != null && bmp.Width > 0 && bmp.Height > 0) return bmp;
+                        bmp?.Dispose();
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private static int FindSubBytes(byte[] haystack, int start, byte[] needle)
+        {
+            int limit = haystack.Length - needle.Length;
+            for (int i = start; i <= limit; i++)
+            {
+                bool ok = true;
+                for (int j = 0; j < needle.Length; j++)
+                {
+                    if (haystack[i + j] != needle[j]) { ok = false; break; }
+                }
+                if (ok) return i;
+            }
+            return -1;
         }
 
         private static void DrawFace3DEntity(Face3D f, ICanvas2D canvas, Xform2D xf, RgbColor col, double lwMm, double[] dashWorld, ref int drawn)
