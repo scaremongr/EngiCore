@@ -1046,20 +1046,47 @@ namespace AiDwgCore.Spatial
                 {
                     if (bp == null) continue;
                     bool gotAny = false;
-                    try
+                    bool hasComplexEdge = bp.Edges != null && bp.Edges.Any(e =>
+                        (e is Hatch.BoundaryPath.Arc a && !a.CounterClockWise) ||
+                        e is Hatch.BoundaryPath.Ellipse ||
+                        e is Hatch.BoundaryPath.Spline);
+                    if (!hasComplexEdge)
                     {
-                        foreach (var p in bp.GetPoints(16))
+                        try
                         {
-                            Add(p.X, p.Y);
-                            gotAny = true;
+                            foreach (var p in bp.GetPoints(16))
+                            {
+                                Add(p.X, p.Y);
+                                gotAny = true;
+                            }
                         }
+                        catch { }
                     }
-                    catch { }
                     if (bp.Edges != null)
                     {
                         foreach (var edge in bp.Edges)
                         {
-                            if (edge is Hatch.BoundaryPath.Ellipse hEllEdge)
+                            if (edge is Hatch.BoundaryPath.Line hLnEdge)
+                            {
+                                Add(hLnEdge.Start.X, hLnEdge.Start.Y);
+                                Add(hLnEdge.End.X, hLnEdge.End.Y);
+                                gotAny = true;
+                            }
+                            else if (edge is Hatch.BoundaryPath.Arc hArcEdge)
+                            {
+                                double a0 = hArcEdge.CounterClockWise ? hArcEdge.StartAngle : (2.0 * Math.PI - hArcEdge.StartAngle);
+                                double a1 = hArcEdge.CounterClockWise ? hArcEdge.EndAngle : (2.0 * Math.PI - hArcEdge.EndAngle);
+                                foreach (var ap in SampleArc(hArcEdge.Center, hArcEdge.Radius, a0, a1, hArcEdge.CounterClockWise, 16))
+                                {
+                                    Add(ap.X, ap.Y);
+                                    gotAny = true;
+                                }
+                            }
+                            else if (edge is Hatch.BoundaryPath.Polyline hPlEdge && hPlEdge.Vertices != null)
+                            {
+                                foreach (var v in hPlEdge.Vertices) { Add(v.X, v.Y); gotAny = true; }
+                            }
+                            else if (edge is Hatch.BoundaryPath.Ellipse hEllEdge)
                             {
                                 double rx = Math.Sqrt(hEllEdge.MajorAxisEndPoint.X * hEllEdge.MajorAxisEndPoint.X +
                                                       hEllEdge.MajorAxisEndPoint.Y * hEllEdge.MajorAxisEndPoint.Y);
@@ -1375,6 +1402,18 @@ namespace AiDwgCore.Spatial
                 {
                     Add(vp.Center.X - vp.Width * 0.5, vp.Center.Y - vp.Height * 0.5);
                     Add(vp.Center.X + vp.Width * 0.5, vp.Center.Y + vp.Height * 0.5);
+                }
+            }
+            else if (ent is Ole2Frame ole)
+            {
+                double x0 = Math.Min(ole.UpperLeftCorner.X, ole.LowerRightCorner.X);
+                double x1 = Math.Max(ole.UpperLeftCorner.X, ole.LowerRightCorner.X);
+                double y0 = Math.Min(ole.UpperLeftCorner.Y, ole.LowerRightCorner.Y);
+                double y1 = Math.Max(ole.UpperLeftCorner.Y, ole.LowerRightCorner.Y);
+                if (x1 - x0 > 1e-6 && y1 - y0 > 1e-6)
+                {
+                    Add(x0, y0);
+                    Add(x1, y1);
                 }
             }
             else if (ent.HasProxyGeometries && ent.ProxyGeometries != null && ent.ProxyGeometries.Count > 0)

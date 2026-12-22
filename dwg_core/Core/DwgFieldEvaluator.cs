@@ -276,6 +276,25 @@ namespace AiDwgCore.Core
                     return FormatNumericValue(doc?.Header?.DimensionScaleFactor ?? 1.0, fmt);
                 case "INSUNITS":
                     return doc?.Header?.InsUnits.ToString() ?? string.Empty;
+                case "CLAYER":
+                    return doc?.Header?.CurrentLayerName ?? "0";
+                case "CANNOSCALEVALUE":
+                    {
+                        var sc = AnnotativeScaleContext.ActiveScale ?? AnnotativeScaleContext.ResolveModelAnnotationScale(doc);
+                        return FormatNumericValue(sc?.ScaleFactor > 1e-9 ? sc.ScaleFactor : 1.0, fmt);
+                    }
+                case "DWGNAME":
+                    {
+                        string p = doc?.SummaryInfo?.HyperlinkBase ?? string.Empty;
+                        return string.IsNullOrEmpty(p) ? string.Empty : Path.GetFileName(p);
+                    }
+                case "DWGPREFIX":
+                    {
+                        string p = doc?.SummaryInfo?.HyperlinkBase ?? string.Empty;
+                        return string.IsNullOrEmpty(p) ? string.Empty : (Path.GetDirectoryName(p) ?? string.Empty);
+                    }
+                case "LOGIN":
+                    return Environment.UserName ?? string.Empty;
             }
 
             if (v.StartsWith("CustomProperty.", StringComparison.OrdinalIgnoreCase) && doc?.SummaryInfo?.Properties != null)
@@ -344,7 +363,46 @@ namespace AiDwgCore.Core
                 case "TEXTSTRING":
                     if (target is TextEntity te) return te.Value ?? "";
                     if (target is MText mt) return DwgHelpers.CleanMText(mt.Value);
+                    if (target is AttributeEntity ae) return ae.Value ?? "";
                     break;
+                case "CUSTOMSCALE":
+                    if (target is Viewport vpC)
+                    {
+                        double sf = vpC.ScaleFactor;
+                        if (sf <= 1e-8 && vpC.Height > 1e-6 && vpC.ViewHeight > 1e-6)
+                            sf = vpC.Height / vpC.ViewHeight;
+                        return FormatNumericValue(sf, fmt);
+                    }
+                    break;
+                case "STANDARDSCALE":
+                    if (target is Viewport vpS)
+                    {
+                        if (vpS.Scale != null && !string.IsNullOrWhiteSpace(vpS.Scale.Name))
+                            return vpS.Scale.Name;
+                        double sf = vpS.ScaleFactor;
+                        if (sf <= 1e-8 && vpS.Height > 1e-6 && vpS.ViewHeight > 1e-6)
+                            sf = vpS.Height / vpS.ViewHeight;
+                        if (sf > 1e-8)
+                        {
+                            if (sf <= 1.0)
+                                return "1:" + Math.Round(1.0 / sf, Math.Abs((1.0 / sf) - Math.Round(1.0 / sf)) < 0.01 ? 0 : 2).ToString(CultureInfo.InvariantCulture);
+                            return Math.Round(sf, 2).ToString(CultureInfo.InvariantCulture) + ":1";
+                        }
+                    }
+                    break;
+            }
+
+            // Support Insert attribute lookup (e.g. Attribute(TAG) or direct attribute tag name)
+            if (target is Insert insAttr && insAttr.Attributes != null && insAttr.Attributes.Count > 0)
+            {
+                string tagQuery = propName;
+                var am = Regex.Match(propName, @"^Attribute\(\s*([^)]+)\s*\)$", RegexOptions.IgnoreCase);
+                if (am.Success) tagQuery = am.Groups[1].Value.Trim().Trim('"', '\'');
+                foreach (var a in insAttr.Attributes)
+                {
+                    if (a != null && string.Equals(a.Tag, tagQuery, StringComparison.OrdinalIgnoreCase))
+                        return a.Value ?? "";
+                }
             }
             return null;
         }
@@ -374,6 +432,12 @@ namespace AiDwgCore.Core
                 area = GeometryMath2D.ComputeExactLwPolylineArea(lwp);
                 return true;
             }
+            if (ent is Polyline2D p2d && p2d.Vertices != null && p2d.Vertices.Count >= 3)
+            {
+                var pts = p2d.Vertices.Select(v => new CSMath.XY(v.Location.X, v.Location.Y)).ToList();
+                area = Math.Abs(GeometryMath2D.ComputePolygonSignedArea(pts));
+                return true;
+            }
             if (ent is Circle cir)
             {
                 area = Math.PI * cir.Radius * cir.Radius;
@@ -385,6 +449,36 @@ namespace AiDwgCore.Core
                 double b = a * el.RadiusRatio;
                 area = Math.PI * a * b;
                 return true;
+            }
+            if (ent is Hatch h && h.Paths != null && h.Paths.Count > 0)
+            {
+                double total = 0.0;
+                foreach (var bp in h.Paths)
+                {
+                    if (bp == null) continue;
+                    try
+                    {
+                        var pts = bp.GetPoints(16).Select(p => new CSMath.XY(p.X, p.Y)).ToList();
+                        if (pts.Count >= 3)
+                        {
+                            double pa = Math.Abs(GeometryMath2D.ComputePolygonSignedArea(pts));
+                            bool isHole = !bp.Flags.HasFlag(BoundaryPathFlags.External) && h.Paths.Count > 1;
+                            total += isHole ? -pa : pa;
+                        }
+                    }
+                    catch { }
+                }
+                area = Math.Abs(total);
+                return true;
+            }
+            if (ent is Spline spl && spl.IsClosed)
+            {
+                var pts = GeometryMath2D.SampleSpline(spl, 48);
+                if (pts != null && pts.Count >= 3)
+                {
+                    area = Math.Abs(GeometryMath2D.ComputePolygonSignedArea(pts));
+                    return true;
+                }
             }
             return false;
         }
@@ -404,6 +498,48 @@ namespace AiDwgCore.Core
             {
                 len = GeometryMath2D.ComputeExactLwPolylineLength(lwp);
                 return true;
+            }
+            if (ent is Polyline2D p2d && p2d.Vertices != null && p2d.Vertices.Count >= 2)
+            {
+                double sum = 0.0;
+                var verts = p2d.Vertices.ToList();
+                int count = p2d.IsClosed ? verts.Count : verts.Count - 1;
+                for (int i = 0; i < count; i++)
+                {
+                    var a = verts[i].Location;
+                    var b = verts[(i + 1) % verts.Count].Location;
+                    double dx = b.X - a.X, dy = b.Y - a.Y;
+                    sum += Math.Sqrt(dx * dx + dy * dy);
+                }
+                len = sum;
+                return true;
+            }
+            if (ent is Polyline3D p3d && p3d.Vertices != null && p3d.Vertices.Count >= 2)
+            {
+                double sum = 0.0;
+                var verts = p3d.Vertices.ToList();
+                int count = p3d.IsClosed ? verts.Count : verts.Count - 1;
+                for (int i = 0; i < count; i++)
+                {
+                    var a = verts[i].Location;
+                    var b = verts[(i + 1) % verts.Count].Location;
+                    double dx = b.X - a.X, dy = b.Y - a.Y, dz = b.Z - a.Z;
+                    sum += Math.Sqrt(dx * dx + dy * dy + dz * dz);
+                }
+                len = sum;
+                return true;
+            }
+            if (ent is Spline spl)
+            {
+                var pts = GeometryMath2D.SampleSpline(spl, 48);
+                if (pts != null && pts.Count >= 2)
+                {
+                    double sum = 0.0;
+                    for (int i = 1; i < pts.Count; i++)
+                        sum += GeometryMath2D.Distance(pts[i - 1], pts[i]);
+                    len = sum;
+                    return true;
+                }
             }
             if (ent is Circle cir)
             {
@@ -535,6 +671,145 @@ namespace AiDwgCore.Core
                 return false;
             result = val;
             return true;
+        }
+
+        private static readonly Regex CellFuncRegex = new Regex(
+            @"\b(SUM|AVERAGE|AVG|COUNT|MIN|MAX)\s*\(\s*([^)]*)\s*\)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex CellRefRegex = new Regex(
+            @"\b([A-Za-z]+)(\d+)\b",
+            RegexOptions.Compiled);
+
+        /// <summary>
+        /// Evaluates AutoCAD TableEntity formulas (starting with '=') such as =Sum(B2:B5),
+        /// =Average(B2:B4), =Count(A1:A10), =Min(...), =Max(...), and arithmetic like =B2*C2.
+        /// Guards against circular references cleanly.
+        /// </summary>
+        public static string EvaluateTableFormula(TableEntity tbl, int row, int col, string rawText)
+        {
+            if (tbl == null || string.IsNullOrWhiteSpace(rawText)) return rawText ?? string.Empty;
+            string trimmed = rawText.Trim();
+            if (!trimmed.StartsWith("=", StringComparison.Ordinal))
+                return rawText;
+            if (TryEvalTableExpr(tbl, trimmed.Substring(1).Trim(), 0, new HashSet<(int, int)> { (row, col) }, out double val))
+            {
+                return Math.Abs(val - Math.Round(val)) < 1e-9
+                    ? Math.Round(val).ToString(CultureInfo.InvariantCulture)
+                    : val.ToString("0.##", CultureInfo.InvariantCulture);
+            }
+            return rawText;
+        }
+
+        private static bool TryEvalTableExpr(TableEntity tbl, string expr, int depth, HashSet<(int, int)> visiting, out double result)
+        {
+            result = 0.0;
+            if (depth > 8 || string.IsNullOrWhiteSpace(expr)) return false;
+
+            string expanded = CellFuncRegex.Replace(expr, m =>
+            {
+                string fn = m.Groups[1].Value.ToUpperInvariant();
+                string argsStr = m.Groups[2].Value;
+                var vals = new List<double>();
+                foreach (var part in argsStr.Split(','))
+                {
+                    string p = part.Trim();
+                    if (p.Contains(":"))
+                    {
+                        var bounds = p.Split(':');
+                        if (bounds.Length == 2 &&
+                            TryParseCellRef(bounds[0].Trim(), out int r0, out int c0) &&
+                            TryParseCellRef(bounds[1].Trim(), out int r1, out int c1))
+                        {
+                            int rMin = Math.Min(r0, r1), rMax = Math.Max(r0, r1);
+                            int cMin = Math.Min(c0, c1), cMax = Math.Max(c0, c1);
+                            for (int r = rMin; r <= rMax; r++)
+                            {
+                                for (int c = cMin; c <= cMax; c++)
+                                {
+                                    if (TryGetCellNumeric(tbl, r, c, depth + 1, visiting, out double cv))
+                                        vals.Add(cv);
+                                }
+                            }
+                        }
+                    }
+                    else if (TryParseCellRef(p, out int r, out int c))
+                    {
+                        if (TryGetCellNumeric(tbl, r, c, depth + 1, visiting, out double cv))
+                            vals.Add(cv);
+                    }
+                    else if (double.TryParse(p.Replace(",", "."), NumberStyles.Float, CultureInfo.InvariantCulture, out double lit))
+                    {
+                        vals.Add(lit);
+                    }
+                }
+
+                double agg = 0.0;
+                if (fn == "SUM") agg = vals.Sum();
+                else if (fn == "COUNT") agg = vals.Count;
+                else if (fn == "AVERAGE" || fn == "AVG") agg = vals.Count > 0 ? vals.Average() : 0.0;
+                else if (fn == "MIN") agg = vals.Count > 0 ? vals.Min() : 0.0;
+                else if (fn == "MAX") agg = vals.Count > 0 ? vals.Max() : 0.0;
+                return agg.ToString(CultureInfo.InvariantCulture);
+            });
+
+            expanded = CellRefRegex.Replace(expanded, m =>
+            {
+                if (TryParseCellRef(m.Value, out int r, out int c) &&
+                    TryGetCellNumeric(tbl, r, c, depth + 1, visiting, out double cv))
+                {
+                    return cv.ToString(CultureInfo.InvariantCulture);
+                }
+                return m.Value;
+            });
+
+            return TryEvalArithmetic(expanded, out result);
+        }
+
+        private static bool TryParseCellRef(string token, out int row, out int col)
+        {
+            row = 0;
+            col = 0;
+            if (string.IsNullOrWhiteSpace(token)) return false;
+            var m = Regex.Match(token.Trim(), @"^([A-Za-z]+)(\d+)$");
+            if (!m.Success) return false;
+            string letters = m.Groups[1].Value.ToUpperInvariant();
+            int cAcc = 0;
+            foreach (char ch in letters)
+                cAcc = cAcc * 26 + (ch - 'A' + 1);
+            col = cAcc - 1;
+            if (!int.TryParse(m.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int r1) || r1 <= 0)
+                return false;
+            row = r1 - 1;
+            return col >= 0 && row >= 0;
+        }
+
+        private static bool TryGetCellNumeric(TableEntity tbl, int r, int c, int depth, HashSet<(int, int)> visiting, out double val)
+        {
+            val = 0.0;
+            if (depth > 8 || tbl?.Rows == null || r < 0 || r >= tbl.Rows.Count) return false;
+            if (visiting.Contains((r, c))) return false;
+            var rowObj = tbl.Rows[r];
+            if (rowObj?.Cells == null || c < 0 || c >= rowObj.Cells.Count) return false;
+            var cell = rowObj.Cells[c];
+            if (cell == null) return false;
+            string txt = DwgHelpers.ExtractCellText(cell);
+            if (string.IsNullOrWhiteSpace(txt)) return false;
+            string t = txt.Trim();
+            if (t.StartsWith("=", StringComparison.Ordinal))
+            {
+                visiting.Add((r, c));
+                try
+                {
+                    return TryEvalTableExpr(tbl, t.Substring(1).Trim(), depth + 1, visiting, out val);
+                }
+                finally
+                {
+                    visiting.Remove((r, c));
+                }
+            }
+            string cleaned = DwgHelpers.CleanMText(t).Replace(" ", "").Replace(",", ".");
+            return double.TryParse(cleaned, NumberStyles.Float, CultureInfo.InvariantCulture, out val);
         }
     }
 }

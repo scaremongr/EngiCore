@@ -448,9 +448,28 @@ namespace AiDwgCore.Core
             return null;
         }
 
+        private sealed class SpatialFilterClipState
+        {
+            public bool HasExplicitEnabledFlag;
+            public bool ClipEnabled;
+        }
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<SpatialFilter, SpatialFilterClipState> _filterStates =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<SpatialFilter, SpatialFilterClipState>();
+
+        internal static void RecordSpatialFilterClipFlag(SpatialFilter sf, bool clipEnabled)
+        {
+            if (sf == null) return;
+            var st = _filterStates.GetOrCreateValue(sf);
+            st.HasExplicitEnabledFlag = true;
+            st.ClipEnabled = clipEnabled;
+        }
+
         /// <summary>
         /// Extracts 2D XCLIP (SpatialFilter) clipping polygon in parent world coordinates (after xf).
-        /// Supports both 2-point rectangular XCLIP and N-point arbitrary polygonal XCLIP.
+        /// Supports 2-point rectangular and N-point polygonal XCLIP, honors explicit clip-enabled
+        /// flag (DXF group 71 / DWG DisplayBoundary when InverseInsertTransform is populated), and
+        /// accurately composes InsertTransform / InverseInsertTransform for copied/rotated inserts.
         /// </summary>
         public static bool TryGetXClipWorldPolygon(Insert ins, Xform2D parentXf, out List<XY> worldPoly, out Box2D worldClipBox)
         {
@@ -459,6 +478,16 @@ namespace AiDwgCore.Core
             var sf = ins?.SpatialFilter;
             if (sf == null || sf.BoundaryPoints == null || sf.BoundaryPoints.Count < 2)
                 return false;
+
+            bool hasInvOrig = TryMatrix4ToXform2D(sf.InverseInsertTransform, out var invOrigXf, allowIdentity: false);
+            bool hasClipXf = TryMatrix4ToXform2D(sf.InsertTransform, out var clipXf, allowIdentity: false);
+
+            // Honor explicit clip-enabled=false flag from real DXF files (group 71 == 0)
+            if (_filterStates.TryGetValue(sf, out var st) && st.HasExplicitEnabledFlag)
+            {
+                if (!st.ClipEnabled)
+                    return false;
+            }
 
             var localPts = new List<XY>();
             if (sf.BoundaryPoints.Count == 2)
@@ -479,13 +508,28 @@ namespace AiDwgCore.Core
                     localPts.Add(p);
             }
 
-            // SpatialFilter boundary points are stored in block/insert coordinates or WCS depending on InsertTransform.
-            // If InsertTransform is non-identity, apply it; otherwise use the Insert's own 2D transform.
-            Xform2D filterToHost = TryMatrix4ToXform2D(sf.InsertTransform, out var mXf)
-                ? mXf
-                : Xform2D.FromInsert(ins);
+            Xform2D filterToHost;
+            if (hasInvOrig)
+            {
+                // AutoCAD spec: BoundaryPoints live in clip-boundary space.
+                // Inverse(InsertTransform) maps clip-boundary -> original WCS,
+                // InverseInsertTransform maps original WCS -> block-local,
+                // FromInsert(ins) maps block-local -> current host insert WCS!
+                Xform2D clipXfInv = Xform2D.Identity;
+                if (hasClipXf)
+                {
+                    if (!clipXf.TryInvert(out clipXfInv))
+                        clipXfInv = Xform2D.Identity;
+                }
+                var toBlockLocal = Xform2D.Multiply(invOrigXf, clipXfInv);
+                filterToHost = Xform2D.Multiply(Xform2D.FromInsert(ins), toBlockLocal);
+            }
+            else
+            {
+                // Backward-compatible path for programmatic/synthetic SpatialFilter without InverseInsertTransform
+                filterToHost = hasClipXf ? clipXf : Xform2D.FromInsert(ins);
+            }
 
-            // Detect if BoundaryPoints were already stored in host space (some writers store WCS directly while InsertTransform is identity)
             var combinedXf = Xform2D.Multiply(parentXf, filterToHost);
             worldPoly = new List<XY>(localPts.Count);
             foreach (var lp in localPts)
@@ -497,7 +541,7 @@ namespace AiDwgCore.Core
             return worldPoly.Count >= 3 && worldClipBox.IsValid;
         }
 
-        private static bool TryMatrix4ToXform2D(Matrix4 m, out Xform2D xf)
+        private static bool TryMatrix4ToXform2D(Matrix4 m, out Xform2D xf, bool allowIdentity = false)
         {
             xf = Xform2D.Identity;
             // Check if matrix is zero/uninitialized (all zeros)
@@ -506,12 +550,14 @@ namespace AiDwgCore.Core
             if (norm < 1e-9)
                 return false;
 
-            // Check if exact identity -> prefer FromInsert unless translation/rotation are actually zero
-            bool isIdentity = Math.Abs(m.M00 - 1.0) < 1e-9 && Math.Abs(m.M11 - 1.0) < 1e-9 &&
-                              Math.Abs(m.M01) < 1e-9 && Math.Abs(m.M10) < 1e-9 &&
-                              Math.Abs(m.M03) < 1e-9 && Math.Abs(m.M13) < 1e-9;
-            if (isIdentity)
-                return false;
+            if (!allowIdentity)
+            {
+                bool isIdentity = Math.Abs(m.M00 - 1.0) < 1e-9 && Math.Abs(m.M11 - 1.0) < 1e-9 &&
+                                  Math.Abs(m.M01) < 1e-9 && Math.Abs(m.M10) < 1e-9 &&
+                                  Math.Abs(m.M03) < 1e-9 && Math.Abs(m.M13) < 1e-9;
+                if (isIdentity)
+                    return false;
+            }
 
             xf = new Xform2D { M11 = m.M00, M12 = m.M01, Dx = m.M03, M21 = m.M10, M22 = m.M11, Dy = m.M13 };
             return true;

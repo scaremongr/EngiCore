@@ -53,11 +53,24 @@ namespace AiDwgCore.Rendering
             public double MaxX;
         }
 
+        private static string NormalizeShxFilename(string fontFilename)
+        {
+            if (string.IsNullOrWhiteSpace(fontFilename)) return null;
+            string req = fontFilename.Trim();
+            string ext = Path.GetExtension(req);
+            if (string.Equals(ext, ".ttf", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(ext, ".ttc", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(ext, ".otf", StringComparison.OrdinalIgnoreCase))
+                return null;
+            if (!req.EndsWith(".shx", StringComparison.OrdinalIgnoreCase))
+                req += ".shx";
+            return req;
+        }
+
         public static ShxFont TryResolve(string shxFilename)
         {
-            if (string.IsNullOrWhiteSpace(shxFilename)) return null;
-            string req = shxFilename.Trim();
-            if (!req.EndsWith(".shx", StringComparison.OrdinalIgnoreCase)) return null;
+            string req = NormalizeShxFilename(shxFilename);
+            if (string.IsNullOrEmpty(req)) return null;
 
             string resolvedPath = LocateShxFile(req);
             if (string.IsNullOrEmpty(resolvedPath)) return null;
@@ -318,13 +331,40 @@ namespace AiDwgCore.Rendering
                 code = u;
                 return true;
             }
-            // Legacy Russian SHX (Shapes 1.0/1.1) often encodes Cyrillic in Windows-1251 (0xC0..0xFF)
+            // Cross-fallback diameter symbols Ø (U+00D8) <-> ∅ (U+2205)
+            if (u == 0x00D8 && _rawGlyphs.ContainsKey(0x2205))
+            {
+                code = 0x2205;
+                return true;
+            }
+            if (u == 0x2205 && _rawGlyphs.ContainsKey(0x00D8))
+            {
+                code = 0x00D8;
+                return true;
+            }
+            // Legacy 8-bit AutoCAD SHX (Shapes 1.0/1.1) special slots & CP1251 Cyrillic
             if (!IsUnicode && u >= 0x80)
             {
+                if (ch == '°')
+                {
+                    if (_rawGlyphs.ContainsKey(127)) { code = 127; return true; }
+                    if (_rawGlyphs.ContainsKey(176)) { code = 176; return true; }
+                }
+                else if (ch == '±')
+                {
+                    if (_rawGlyphs.ContainsKey(128)) { code = 128; return true; }
+                    if (_rawGlyphs.ContainsKey(177)) { code = 177; return true; }
+                }
+                else if (ch == 'Ø' || ch == '∅')
+                {
+                    if (_rawGlyphs.ContainsKey(129)) { code = 129; return true; }
+                    if (_rawGlyphs.ContainsKey(216)) { code = 216; return true; }
+                }
                 try
                 {
                     var bytes = Encoding.GetEncoding(1251).GetBytes(new[] { ch });
-                    if (bytes.Length == 1 && _rawGlyphs.ContainsKey(bytes[0]))
+                    // Guard: Encoding.GetEncoding(1251) maps unmappable characters to '?' (0x3F)
+                    if (bytes.Length == 1 && (bytes[0] != 0x3F || ch == '?') && _rawGlyphs.ContainsKey(bytes[0]))
                     {
                         code = bytes[0];
                         return true;
@@ -581,11 +621,21 @@ namespace AiDwgCore.Rendering
             if (spanOct == 0) spanOct = 8;
 
             const double OctRad = Math.PI * 0.25;
-            double aStart = startOct * OctRad + (ccw ? 1.0 : -1.0) * (startOffset / 256.0) * OctRad;
-            double sweep = spanOct * OctRad;
-            if (startOffset > 0) sweep -= (startOffset / 256.0) * OctRad;
-            if (endOffset > 0) sweep -= ((256 - endOffset) / 256.0) * OctRad;
-            if (sweep <= 1e-4) sweep = 2.0 * Math.PI;
+            double startFrac = startOffset / 256.0;
+            double endFrac = endOffset / 256.0;
+            double aStart = startOct * OctRad + (ccw ? 1.0 : -1.0) * startFrac * OctRad;
+            double sweep;
+            if (endOffset > 0)
+            {
+                double baseSpanOct = (spanOct == 8) ? 7.0 : (spanOct - 1.0);
+                sweep = (baseSpanOct + endFrac - startFrac) * OctRad;
+                while (sweep <= 1e-4) sweep += 2.0 * Math.PI;
+            }
+            else
+            {
+                sweep = spanOct * OctRad - startFrac * OctRad;
+                if (sweep <= 1e-4) sweep = 2.0 * Math.PI;
+            }
 
             double cx = curX - radius * Math.Cos(aStart);
             double cy = curY - radius * Math.Sin(aStart);
@@ -655,8 +705,8 @@ namespace AiDwgCore.Rendering
         {
             if (canvas == null || string.IsNullOrWhiteSpace(text) || !textStyle.HasValue)
                 return false;
-            string fn = textStyle.Value.FontFilename;
-            if (string.IsNullOrWhiteSpace(fn) || !fn.EndsWith(".shx", StringComparison.OrdinalIgnoreCase))
+            string fn = NormalizeShxFilename(textStyle.Value.FontFilename);
+            if (string.IsNullOrEmpty(fn))
                 return false;
 
             var shx = TryResolve(fn);

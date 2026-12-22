@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.RegularExpressions;
 using ACadSharp;
 using ACadSharp.Blocks;
@@ -109,7 +110,9 @@ namespace AiDwgCore
         {
             try
             {
-                return DxfReader.Read(path, onNotify);
+                var doc = DxfReader.Read(path, onNotify);
+                PatchDxfSpatialFilters(path, doc);
+                return doc;
             }
             catch (Exception ex) when (ex is KeyNotFoundException || ex is NullReferenceException || ex is InvalidOperationException)
             {
@@ -134,11 +137,117 @@ namespace AiDwgCore
                     {
                         reader.OnNotification += onNotify;
                         warnings?.Add("Minimal DXF without TABLES detected — synthesized standard Layer '0' / HEADER automatically.");
-                        return reader.Read();
+                        var doc = reader.Read();
+                        PatchDxfSpatialFilters(path, doc);
+                        return doc;
                     }
                 }
                 throw;
             }
+        }
+
+        /// <summary>
+        /// ACadSharp 3.8.67 drops SPATIAL_FILTER group 40 (3x4 InverseInsertTransform &amp; InsertTransform)
+        /// and confuses group 71 (clip enabled) when reading ASCII DXF files. Restore them directly from OBJECTS.
+        /// </summary>
+        private static void PatchDxfSpatialFilters(string path, CadDocument doc)
+        {
+            if (doc == null || string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+            try
+            {
+                var filtersByHandle = new Dictionary<ulong, ACadSharp.Objects.SpatialFilter>();
+                void CollectFromBlock(ACadSharp.Tables.BlockRecord br)
+                {
+                    if (br?.Entities == null) return;
+                    foreach (var ent in br.Entities)
+                    {
+                        if (ent is Insert ins && ins.SpatialFilter != null && ins.SpatialFilter.Handle != 0)
+                            filtersByHandle[ins.SpatialFilter.Handle] = ins.SpatialFilter;
+                    }
+                }
+                foreach (var br in doc.BlockRecords) CollectFromBlock(br);
+                if (filtersByHandle.Count == 0) return;
+
+                // Quick binary DXF guard: skip if file begins with "AutoCAD Binary DXF"
+                using (var fs = File.OpenRead(path))
+                {
+                    var head = new byte[Math.Min(24, fs.Length)];
+                    fs.Read(head, 0, head.Length);
+                    if (Encoding.ASCII.GetString(head).StartsWith("AutoCAD Binary DXF", StringComparison.Ordinal))
+                        return;
+                }
+
+                string[] lines = File.ReadAllLines(path);
+                bool inObjects = false;
+                for (int i = 0; i + 1 < lines.Length; i += 2)
+                {
+                    string code = lines[i].Trim();
+                    string val = lines[i + 1].Trim();
+                    if (code == "2" && string.Equals(val, "OBJECTS", StringComparison.OrdinalIgnoreCase))
+                    {
+                        inObjects = true;
+                        continue;
+                    }
+                    if (!inObjects) continue;
+                    if (code == "0" && string.Equals(val, "ENDSEC", StringComparison.OrdinalIgnoreCase))
+                        break;
+
+                    if (code == "0" && string.Equals(val, "SPATIAL_FILTER", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ulong handle = 0;
+                        int flag71 = 1;
+                        bool hasFlag71 = false;
+                        var mat40 = new List<double>(24);
+                        int j = i + 2;
+                        for (; j + 1 < lines.Length; j += 2)
+                        {
+                            string c = lines[j].Trim();
+                            string v = lines[j + 1].Trim();
+                            if (c == "0") break;
+                            if (c == "5" && handle == 0)
+                                ulong.TryParse(v, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out handle);
+                            else if (c == "71" && int.TryParse(v, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int f71))
+                            {
+                                flag71 = f71;
+                                hasFlag71 = true;
+                            }
+                            else if (c == "40" && double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double dv))
+                            {
+                                mat40.Add(dv);
+                            }
+                        }
+                        i = j - 2; // loop advances +2
+
+                        if (handle != 0 && filtersByHandle.TryGetValue(handle, out var sf))
+                        {
+                            if (hasFlag71)
+                                XrefResolver.RecordSpatialFilterClipFlag(sf, flag71 != 0);
+
+                            if (mat40.Count >= 12)
+                            {
+                                // First 12 floats: 3x4 row-major InverseInsertTransform.
+                                // CSMath.Matrix4(m00..m33) stores transposed layout (row 3 -> M30/M31),
+                                // so pass rows as columns to populate M00/M01/M03 and M10/M11/M13 accurately!
+                                sf.InverseInsertTransform = new CSMath.Matrix4(
+                                    mat40[0], mat40[4], mat40[8], 0.0,
+                                    mat40[1], mat40[5], mat40[9], 0.0,
+                                    mat40[2], mat40[6], mat40[10], 0.0,
+                                    mat40[3], mat40[7], mat40[11], 1.0);
+                            }
+                            if (mat40.Count >= 24)
+                            {
+                                // Next 12 floats: 3x4 row-major InsertTransform (clip boundary transform)
+                                sf.InsertTransform = new CSMath.Matrix4(
+                                    mat40[12], mat40[16], mat40[20], 0.0,
+                                    mat40[13], mat40[17], mat40[21], 0.0,
+                                    mat40[14], mat40[18], mat40[22], 0.0,
+                                    mat40[15], mat40[19], mat40[23], 1.0);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
         }
 
         internal static bool IsCriticalWriterNotification(NotificationType type, string message)
@@ -544,18 +653,73 @@ namespace AiDwgCore
             }
         }
 
+        private static readonly Regex AutoCadUnicodeEscapeRegex = new Regex(
+            @"\\[uU]\+([0-9A-Fa-f]{4})",
+            RegexOptions.Compiled);
+
+        private static readonly Regex AutoCadNumericCodeRegex = new Regex(
+            @"%%(\d{3})",
+            RegexOptions.Compiled);
+
         /// <summary>
-        /// Decodes classic AutoCAD single-line text control codes (%%c -> Ø, %%d -> °, %%p -> ±, strip %%u/%%o).
+        /// Decodes AutoCAD Unicode escape sequences (\U+XXXX / \u+XXXX) into UTF-16 characters.
+        /// </summary>
+        public static string DecodeAutoCadUnicodeEscapes(string raw)
+        {
+            if (string.IsNullOrEmpty(raw) || raw.IndexOf("\\U+", StringComparison.OrdinalIgnoreCase) < 0)
+                return raw ?? string.Empty;
+            return AutoCadUnicodeEscapeRegex.Replace(raw, m =>
+            {
+                if (int.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out int cp))
+                    return ((char)cp).ToString();
+                return m.Value;
+            });
+        }
+
+        /// <summary>
+        /// Decodes classic AutoCAD single-line text control codes (\U+XXXX, %%c/%%d/%%p, %%nnn,
+        /// ^J/^M/^I, and strips %%u/%%o/%%k toggles).
         /// </summary>
         public static string DecodeAutoCadControlCodes(string raw)
         {
-            if (string.IsNullOrEmpty(raw) || raw.IndexOf("%%", StringComparison.Ordinal) < 0)
-                return raw ?? string.Empty;
-            var s = Regex.Replace(raw, "%%[cC]", "Ø");
-            s = Regex.Replace(s, "%%[dD]", "°");
-            s = Regex.Replace(s, "%%[pP]", "±");
-            s = Regex.Replace(s, "%%[uUoOkK]", string.Empty);
-            s = s.Replace("%%%", "%");
+            if (string.IsNullOrEmpty(raw))
+                return string.Empty;
+            string s = DecodeAutoCadUnicodeEscapes(raw);
+            if (s.IndexOf("%%", StringComparison.Ordinal) >= 0)
+            {
+                s = Regex.Replace(s, "%%[cC]", "Ø");
+                s = Regex.Replace(s, "%%[dD]", "°");
+                s = Regex.Replace(s, "%%[pP]", "±");
+                s = Regex.Replace(s, "%%[uUoOkK]", string.Empty);
+                s = AutoCadNumericCodeRegex.Replace(s, m =>
+                {
+                    if (!int.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int code))
+                        return m.Value;
+                    if (code == 127 || code == 176) return "°";
+                    if (code == 128 || code == 177) return "±";
+                    if (code == 129 || code == 216) return "Ø";
+                    if (code >= 32 && code <= 126) return ((char)code).ToString();
+                    if (code >= 160 && code <= 255)
+                    {
+                        try
+                        {
+                            return Encoding.GetEncoding(1251).GetString(new[] { (byte)code });
+                        }
+                        catch
+                        {
+                            return ((char)code).ToString();
+                        }
+                    }
+                    return m.Value;
+                });
+                s = s.Replace("%%%", "%");
+            }
+            if (s.IndexOf('^') >= 0)
+            {
+                s = s.Replace("^J", "\n").Replace("^j", "\n")
+                     .Replace("^M", "\n").Replace("^m", "\n")
+                     .Replace("^I", "    ").Replace("^i", "    ");
+            }
             return s;
         }
 
@@ -608,7 +772,10 @@ namespace AiDwgCore
         public static string CleanMText(string raw)
         {
             if (string.IsNullOrEmpty(raw)) return string.Empty;
-            var s = raw.Replace("\\P", "\n").Replace("\\p", "\n").Replace("\\N", "\n").Replace("\\~", " ");
+            // Decode \U+XXXX BEFORE stripping backslash control codes.
+            // IMPORTANT: Only uppercase \P and \N are paragraph/column breaks; lowercase \p...; is paragraph formatting!
+            var s = DecodeAutoCadUnicodeEscapes(raw);
+            s = s.Replace("\\P", "\n").Replace("\\N", "\n").Replace("\\~", " ");
             s = Regex.Replace(s, @"\\[A-Za-z][^;]*;", string.Empty);
             s = s.Replace("{", string.Empty).Replace("}", string.Empty);
             s = Regex.Replace(s, @"\\[LlOoKk]", string.Empty);
@@ -628,7 +795,10 @@ namespace AiDwgCore
                 if (!string.IsNullOrEmpty(resolved) && resolved != raw)
                     return CleanMText(resolved);
             }
-            if (raw.IndexOf("\\N", StringComparison.Ordinal) >= 0)
+            if (raw.IndexOf("\\N", StringComparison.Ordinal) >= 0 ||
+                raw.IndexOf("\\U+", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                raw.IndexOf("%%", StringComparison.Ordinal) >= 0 ||
+                raw.IndexOf('^') >= 0)
                 return CleanMText(raw);
             try
             {
