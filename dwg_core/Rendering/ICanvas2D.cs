@@ -26,6 +26,26 @@ namespace AiDwgCore.Rendering
         public static RgbColor Gray(byte v) => new RgbColor(v, v, v);
     }
 
+    internal struct TextRenderStyle
+    {
+        public string FontFamily;
+        public string FontFilename;
+        public bool Bold;
+        public bool Italic;
+        public double ObliqueAngleRad;
+        public double LineSpacingFactor;
+
+        public static TextRenderStyle Default => new TextRenderStyle
+        {
+            FontFamily = null,
+            FontFilename = null,
+            Bold = false,
+            Italic = false,
+            ObliqueAngleRad = 0.0,
+            LineSpacingFactor = 0.0
+        };
+    }
+
     /// <summary>
     /// Unified 2D drawing target operating in Y-up world/sheet coordinates.
     /// Implemented by SkiaCanvas (PNG/BMP), SvgVectorCanvas (SVG 1.1), and PdfVectorCanvas (PDF 1.4).
@@ -69,6 +89,7 @@ namespace AiDwgCore.Rendering
             RgbColor color,
             AttachmentPointType attachment = AttachmentPointType.BottomLeft,
             double widthFactor = 0.85,
-            bool backgroundMask = false);
+            bool backgroundMask = false,
+            TextRenderStyle? textStyle = null);
     }
 }

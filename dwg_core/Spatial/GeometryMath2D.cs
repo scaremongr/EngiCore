@@ -1045,12 +1045,39 @@ namespace AiDwgCore.Spatial
                 foreach (var bp in h.Paths)
                 {
                     if (bp == null) continue;
+                    bool gotAny = false;
                     try
                     {
                         foreach (var p in bp.GetPoints(16))
+                        {
                             Add(p.X, p.Y);
+                            gotAny = true;
+                        }
                     }
-                    catch
+                    catch { }
+                    if (bp.Edges != null)
+                    {
+                        foreach (var edge in bp.Edges)
+                        {
+                            if (edge is Hatch.BoundaryPath.Ellipse hEllEdge)
+                            {
+                                double rx = Math.Sqrt(hEllEdge.MajorAxisEndPoint.X * hEllEdge.MajorAxisEndPoint.X +
+                                                      hEllEdge.MajorAxisEndPoint.Y * hEllEdge.MajorAxisEndPoint.Y);
+                                double r = Math.Max(rx, rx * Math.Max(0.01, hEllEdge.RadiusRatio));
+                                Add(hEllEdge.Center.X - r, hEllEdge.Center.Y - r);
+                                Add(hEllEdge.Center.X + r, hEllEdge.Center.Y + r);
+                                gotAny = true;
+                            }
+                            else if (edge is Hatch.BoundaryPath.Spline hSplEdge)
+                            {
+                                if (hSplEdge.ControlPoints != null)
+                                    foreach (var cp in hSplEdge.ControlPoints) { Add(cp.X, cp.Y); gotAny = true; }
+                                if (hSplEdge.FitPoints != null)
+                                    foreach (var fp in hSplEdge.FitPoints) { Add(fp.X, fp.Y); gotAny = true; }
+                            }
+                        }
+                    }
+                    if (!gotAny)
                     {
                         try
                         {
@@ -1184,10 +1211,88 @@ namespace AiDwgCore.Spatial
                 }
                 else
                 {
-                    double tblW = tbl.Columns?.Sum(c => c?.Width ?? 20.0) ?? 100.0;
-                    double tblH = tbl.Rows?.Sum(r => r?.Height ?? 8.0) ?? 40.0;
-                    Add(tbl.InsertPoint.X, tbl.InsertPoint.Y);
-                    Add(tbl.InsertPoint.X + tblW, tbl.InsertPoint.Y - tblH);
+                    double tblW = tbl.Columns?.Sum(c => c?.Width > 1e-4 ? c.Width : 25.0) ?? 100.0;
+                    double tblH = tbl.Rows?.Sum(r => r?.Height > 1e-4 ? r.Height : 8.0) ?? 40.0;
+                    bool flowUp = tbl.Style != null && tbl.Style.FlowDirection == ACadSharp.Objects.TableFlowDirectionType.Up;
+                    double rot = tbl.Rotation;
+                    if (Math.Abs(tbl.HorizontalDirection.X) > 1e-6 || Math.Abs(tbl.HorizontalDirection.Y) > 1e-6)
+                        rot = Math.Atan2(tbl.HorizontalDirection.Y, tbl.HorizontalDirection.X);
+                    double sx = Math.Abs(tbl.XScale) > 1e-6 ? tbl.XScale : 1.0;
+                    double sy = Math.Abs(tbl.YScale) > 1e-6 ? tbl.YScale : 1.0;
+                    double cos = Math.Cos(rot), sin = Math.Sin(rot);
+                    double yEnd = flowUp ? tblH : -tblH;
+                    foreach (var (lx, ly) in new[] { (0.0, 0.0), (tblW, 0.0), (tblW, yEnd), (0.0, yEnd) })
+                    {
+                        double rx = lx * sx, ry = ly * sy;
+                        Add(tbl.InsertPoint.X + rx * cos - ry * sin, tbl.InsertPoint.Y + rx * sin + ry * cos);
+                    }
+                }
+            }
+            else if (ent is MLine mline && mline.Vertices != null)
+            {
+                double pad = Math.Abs(mline.ScaleFactor) > 1e-6 ? Math.Abs(mline.ScaleFactor) : 1.0;
+                foreach (var v in mline.Vertices)
+                {
+                    if (v == null) continue;
+                    Add(v.Position.X - pad, v.Position.Y - pad);
+                    Add(v.Position.X + pad, v.Position.Y + pad);
+                }
+            }
+            else if (ent is Tolerance tol)
+            {
+                double th = (tol.Style?.TextHeight > 1e-4 ? tol.Style.TextHeight : 2.5) *
+                            (tol.Style?.ScaleFactor > 1e-4 ? tol.Style.ScaleFactor : 1.0);
+                double w = Math.Max(th * 6.0, (tol.Text?.Length ?? 4) * th * 0.9);
+                double tolH = th * 2.5;
+                Add(tol.InsertionPoint.X, tol.InsertionPoint.Y);
+                Add(tol.InsertionPoint.X + w, tol.InsertionPoint.Y - tolH);
+            }
+            else if (ent is Shape shp)
+            {
+                double sz = Math.Max(0.5, shp.Size > 1e-4 ? shp.Size : 1.0);
+                Add(shp.InsertionPoint.X - sz, shp.InsertionPoint.Y - sz);
+                Add(shp.InsertionPoint.X + sz, shp.InsertionPoint.Y + sz);
+            }
+            else if (ent is Face3D f3d)
+            {
+                Add(f3d.FirstCorner.X, f3d.FirstCorner.Y);
+                Add(f3d.SecondCorner.X, f3d.SecondCorner.Y);
+                Add(f3d.ThirdCorner.X, f3d.ThirdCorner.Y);
+                Add(f3d.FourthCorner.X, f3d.FourthCorner.Y);
+            }
+            else if (ent is PolyfaceMesh pfm && pfm.Vertices != null)
+            {
+                foreach (var v in pfm.Vertices)
+                    if (v != null) Add(v.Location.X, v.Location.Y);
+            }
+            else if (ent is PolygonMesh pgm && pgm.Vertices != null)
+            {
+                foreach (var v in pgm.Vertices)
+                    if (v != null) Add(v.Location.X, v.Location.Y);
+            }
+            else if (ent is Mesh mesh && mesh.Vertices != null)
+            {
+                foreach (var v in mesh.Vertices)
+                    Add(v.X, v.Y);
+            }
+            else if (ent is PdfUnderlay pdfEnt)
+            {
+                double sx = Math.Abs(pdfEnt.XScale) > 1e-6 ? pdfEnt.XScale : 1.0;
+                double sy = Math.Abs(pdfEnt.YScale) > 1e-6 ? pdfEnt.YScale : 1.0;
+                double cos = Math.Cos(pdfEnt.Rotation), sin = Math.Sin(pdfEnt.Rotation);
+                if (pdfEnt.ClipBoundaryVertices != null && pdfEnt.ClipBoundaryVertices.Count >= 2)
+                {
+                    foreach (var cv in pdfEnt.ClipBoundaryVertices)
+                    {
+                        double rx = cv.X * sx, ry = cv.Y * sy;
+                        Add(pdfEnt.InsertPoint.X + rx * cos - ry * sin, pdfEnt.InsertPoint.Y + rx * sin + ry * cos);
+                    }
+                }
+                else
+                {
+                    double w = 210.0 * sx, pdfH = 297.0 * sy;
+                    Add(pdfEnt.InsertPoint.X, pdfEnt.InsertPoint.Y);
+                    Add(pdfEnt.InsertPoint.X + w * cos - pdfH * sin, pdfEnt.InsertPoint.Y + w * sin + pdfH * cos);
                 }
             }
             else if (ent is Insert ins)
@@ -1271,6 +1376,10 @@ namespace AiDwgCore.Spatial
                     Add(vp.Center.X - vp.Width * 0.5, vp.Center.Y - vp.Height * 0.5);
                     Add(vp.Center.X + vp.Width * 0.5, vp.Center.Y + vp.Height * 0.5);
                 }
+            }
+            else if (ent.HasProxyGeometries && ent.ProxyGeometries != null && ent.ProxyGeometries.Count > 0)
+            {
+                box.Include(AiDwgCore.Rendering.ProxyGraphicsRenderer.ComputeBounds(ent, xf));
             }
             else
             {

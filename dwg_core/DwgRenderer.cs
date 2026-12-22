@@ -35,6 +35,16 @@ namespace AiDwgCore
         private static bool _respectPlotFlag;
         [ThreadStatic]
         private static RenderLimitScope _activeLimitScope;
+        [ThreadStatic]
+        private static string _activeFieldLayoutName;
+        [ThreadStatic]
+        private static CadDocument _activeFieldDocument;
+        [ThreadStatic]
+        private static double _activeAnnoHeightMul = 1.0;
+        [ThreadStatic]
+        private static XY? _activeAnnoMTextPos;
+        [ThreadStatic]
+        private static double? _activeAnnoMTextRot;
 
         internal sealed class RenderLimitScope : IDisposable
         {
@@ -138,6 +148,7 @@ namespace AiDwgCore
 
             var warnings = new List<string>();
             using (new PlotStyleScope(req, respectPlotFlag: true))
+            using (new TrueTypeFontData.FontSearchScope(path))
             using (var limitScope = new RenderLimitScope(maxEntities))
             using (var xrefCtx = XrefResolver.BeginScope(path, req))
             {
@@ -240,6 +251,7 @@ namespace AiDwgCore
             double padding = req.Value<double?>("padding") ?? -1.0;
 
             var warnings = new List<string>();
+            using (new TrueTypeFontData.FontSearchScope(path))
             using (new PlotStyleScope(req, respectPlotFlag: true))
             using (var limitScope = new RenderLimitScope(maxEntities))
             using (var xrefCtx = XrefResolver.BeginScope(path, req))
@@ -547,6 +559,7 @@ namespace AiDwgCore
             if (!string.IsNullOrEmpty(explicitPlotStylePath) &&
                 !boundaryGuard.IsReadAllowed(explicitPlotStylePath, Path.GetDirectoryName(Path.GetFullPath(path)), out string pspErr))
                 throw new UnauthorizedAccessException(pspErr);
+            using (new TrueTypeFontData.FontSearchScope(path))
             using (new PlotStyleScope(req, respectPlotFlag: true))
             using (var xrefCtx = XrefResolver.BeginScope(path, req))
             {
@@ -1128,17 +1141,8 @@ namespace AiDwgCore
                 var loaded = DwgPlotStyleTable.Load(found);
                 plan.StyleSheetPath = found;
                 plan.OverridesApplied.Add("plot_style_path");
-                if (loaded.Kind == "stb")
-                {
-                    plan.StyleSheetSource = "stb_unsupported";
-                    plan.MissingDependencies.Add($"stb_unsupported:{Path.GetFileName(found)}");
-                    plan.Warnings.Add($"Лист '{lay?.Name}': таблица именованных стилей '{Path.GetFileName(found)}' (.stb) не поддерживает сопоставление PlotStyleName; возможны отличия цветов и толщин.");
-                }
-                else
-                {
-                    plan.LoadedStyleTable = loaded;
-                    plan.StyleSheetSource = "ctb_file";
-                }
+                plan.LoadedStyleTable = loaded;
+                plan.StyleSheetSource = loaded.Kind == "stb" ? "stb_file" : "ctb_file";
                 if (ps == "monochrome" || ps == "gost_bw" || ps == "bw" || ps == "black_white")
                 {
                     plan.Monochrome = true;
@@ -1178,18 +1182,9 @@ namespace AiDwgCore
                     {
                         var loaded = DwgPlotStyleTable.Load(found);
                         plan.StyleSheetPath = found;
-                        if (loaded.Kind == "stb")
-                        {
-                            plan.StyleSheetSource = "stb_unsupported";
-                            plan.MissingDependencies.Add($"stb_unsupported:{layoutStyle}");
-                            plan.Warnings.Add($"Лист '{lay?.Name}': таблица именованных стилей '{layoutStyle}' (.stb) не поддерживает сопоставление PlotStyleName; возможны отличия цветов и толщин.");
-                        }
-                        else
-                        {
-                            plan.LoadedStyleTable = loaded;
-                            plan.StyleSheetSource = "ctb_file";
-                            plan.Monochrome = false; // Real CTB controls colors/weights per ACI pen.
-                        }
+                        plan.LoadedStyleTable = loaded;
+                        plan.StyleSheetSource = loaded.Kind == "stb" ? "stb_file" : "ctb_file";
+                        plan.Monochrome = false; // Real CTB/STB controls colors/weights per pen or named style.
                         return;
                     }
                     catch (Exception ex)
@@ -1341,8 +1336,10 @@ namespace AiDwgCore
                 CollectShxFromBlock(doc?.ModelSpace);
             foreach (var sf in shxFonts.OrderBy(s => s, StringComparer.OrdinalIgnoreCase))
             {
+                if (ShxFont.TryResolve(sf) != null)
+                    continue; // Native vector SHX font resolved on disk — no TrueType substitution needed!
                 plan.MissingDependencies.Add($"shx_substituted:{sf}");
-                plan.Warnings.Add($"Лист '{lay?.Name}': SHX-шрифт '{sf}' заменён на системный TrueType (ISOCPEUR/Arial); возможны отличия ширин строк и переносов.");
+                plan.Warnings.Add($"Лист '{lay?.Name}': SHX-шрифт '{sf}' не найден на диске и заменён на системный TrueType; возможны отличия ширин строк и переносов.");
             }
 
             bool hasSavedPlot = false;
@@ -1526,6 +1523,13 @@ namespace AiDwgCore
                     else if (ps.PlotType == PlotType.View || ps.PlotType == PlotType.LastScreenDisplay)
                     {
                         plan.UnsupportedPlotType = true;
+                        if (plan.ScaleSource != "explicit_scale")
+                        {
+                            isFit = true;
+                            plan.IsFit = true;
+                            plan.Centered = true;
+                            plan.ScaleSource = "fit_to_paper";
+                        }
                         plan.Warnings.Add($"PlotType.{ps.PlotType} не поддерживается автономно; выполнено вписывание по границам.");
                         PlaceArea(rawBounds.IsValid ? rawBounds : new Box2D(0, 0, canvasWmm, canvasHmm));
                         plan.PlotSource = "plot_settings_unsupported_fallback_extents";
@@ -1993,6 +1997,98 @@ namespace AiDwgCore
             return true;
         }
 
+        private static readonly ConditionalWeakTable<CadDocument, Dictionary<ulong, string>> _plotStyleNameMapCache =
+            new ConditionalWeakTable<CadDocument, Dictionary<ulong, string>>();
+
+        private static Dictionary<ulong, string> GetPlotStyleNameMap(CadDocument doc)
+        {
+            if (doc == null) return null;
+            if (_plotStyleNameMapCache.TryGetValue(doc, out var cached))
+                return cached;
+
+            var map = new Dictionary<ulong, string>();
+            try
+            {
+                if (doc.RootDictionary != null && doc.RootDictionary.TryGetEntry("ACAD_PLOTSTYLENAME", out CadDictionary psDict) && psDict != null)
+                {
+                    foreach (var entry in psDict)
+                    {
+                        if (entry != null && entry.Handle != 0 && !string.IsNullOrWhiteSpace(entry.Name))
+                            map[entry.Handle] = entry.Name.Trim();
+                    }
+                }
+            }
+            catch { }
+
+            try { _plotStyleNameMapCache.Add(doc, map); } catch { }
+            return map;
+        }
+
+        internal static string ResolveNamedPlotStyle(CadDocument doc, Entity ent, Layer layer, string parentPlotStyleName = null)
+        {
+            if (ent == null) return "Normal";
+            var map = GetPlotStyleNameMap(doc ?? ent.Document ?? layer?.Document);
+            if (ent.PlotStyle == PlotStyleType.ByBlock && !string.IsNullOrWhiteSpace(parentPlotStyleName))
+                return parentPlotStyleName;
+            if (ent.PlotStyle == PlotStyleType.ByLayer || ent.PlotStyle == PlotStyleType.ByBlock)
+            {
+                if (layer != null && layer.PlotStyleName != 0 && map != null && map.TryGetValue(layer.PlotStyleName, out var lName))
+                    return lName;
+                if (ent.Layer != null && ent.Layer.PlotStyleName != 0 && map != null && map.TryGetValue(ent.Layer.PlotStyleName, out var eName))
+                    return eName;
+            }
+            // Also check XData "ACAD_PLOTSTYLENAME" / explicit string override if attached
+            if (ent.ExtendedData != null && ent.ExtendedData.TryGet("ACAD_PLOTSTYLENAME", out var xps) && xps?.Records != null)
+            {
+                foreach (var rec in xps.Records)
+                {
+                    if (rec is ACadSharp.XData.ExtendedDataString s && !string.IsNullOrWhiteSpace(s.Value))
+                        return s.Value.Trim();
+                }
+            }
+            return "Normal";
+        }
+
+        internal static byte ResolveEntityAlpha(Entity ent, Layer layer, byte? parentAlpha = null)
+        {
+            if (ent == null) return 255;
+            var tr = ent.Transparency;
+            if (tr.IsByBlock)
+            {
+                if (parentAlpha.HasValue) return parentAlpha.Value;
+                return ResolveLayerAlpha(layer ?? ent.Layer);
+            }
+            if (tr.IsByLayer)
+            {
+                return ResolveLayerAlpha(layer ?? ent.Layer);
+            }
+            // Explicit transparency percentage (0 = opaque, 90 = 90% transparent)
+            int pct = Math.Max(0, Math.Min(90, (int)tr.Value));
+            if (pct == 0) return 255;
+            return (byte)Math.Max(15, Math.Min(255, (int)Math.Round(255.0 * (100 - pct) / 100.0)));
+        }
+
+        private static byte ResolveLayerAlpha(Layer layer)
+        {
+            if (layer?.ExtendedData == null) return 255;
+            if (layer.ExtendedData.TryGet("AcCmTransparency", out var xd) && xd?.Records != null)
+            {
+                foreach (var rec in xd.Records)
+                {
+                    if (rec is ACadSharp.XData.ExtendedDataInteger32 i32)
+                    {
+                        uint raw = unchecked((uint)i32.Value);
+                        if ((raw & 0xFF000000u) == 0x02000000u)
+                        {
+                            byte a = (byte)(raw & 0xFFu);
+                            return a < 15 ? (byte)15 : a;
+                        }
+                    }
+                }
+            }
+            return 255;
+        }
+
         // Resolve ByBlock per insertion, before display overrides such as selection or XRef fade.
         internal readonly struct BlockStroke
         {
@@ -2001,6 +2097,7 @@ namespace AiDwgCore
             public readonly LineType LineType;
             public readonly ACadSharp.Color EffectiveColor;
             public readonly int AciIndex;
+            public readonly string PlotStyleName;
 
             public BlockStroke(Entity entity, Layer layer, BlockStroke? parent, RgbColor? forced, ICanvas2D canvas)
             {
@@ -2010,13 +2107,31 @@ namespace AiDwgCore
                     cadColor = layer?.Color ?? entity.Layer?.Color ?? new ACadSharp.Color(7);
                 EffectiveColor = cadColor;
                 AciIndex = (!cadColor.IsTrueColor && cadColor.Index >= 1 && cadColor.Index <= 255) ? cadColor.Index : 0;
-                Color = ResolveEntityColor(entity, layer, forced, parent?.Color, canvas);
+
+                byte alpha = ResolveEntityAlpha(entity, layer, parent.HasValue ? (byte?)parent.Value.Color.A : null);
+                var baseCol = ResolveEntityColor(entity, layer, forced, parent?.Color, canvas);
+                Color = forced.HasValue ? baseCol : new RgbColor(baseCol.R, baseCol.G, baseCol.B, alpha);
                 WeightMm = GostStandards.ResolveLineWeightMm(entity, layer, parent?.WeightMm);
-                if (_activePlotStyle != null && !forced.HasValue && AciIndex > 0 &&
-                    _activePlotStyle.TryResolvePen(AciIndex, Color, out var penColor, out var penWeightMm))
+                PlotStyleName = (_activePlotStyle != null && _activePlotStyle.Kind == "stb")
+                    ? ResolveNamedPlotStyle(entity.Document ?? layer?.Document, entity, layer, parent?.PlotStyleName)
+                    : null;
+
+                if (_activePlotStyle != null && !forced.HasValue)
                 {
-                    Color = penColor;
-                    if (penWeightMm.HasValue) WeightMm = Math.Max(0.0, penWeightMm.Value);
+                    if (_activePlotStyle.Kind == "stb")
+                    {
+                        if (_activePlotStyle.TryResolveNamedPen(PlotStyleName, Color, out var penColor, out var penWeightMm))
+                        {
+                            Color = new RgbColor(penColor.R, penColor.G, penColor.B, alpha);
+                            if (penWeightMm.HasValue) WeightMm = Math.Max(0.0, penWeightMm.Value);
+                        }
+                    }
+                    else if (AciIndex > 0 &&
+                             _activePlotStyle.TryResolvePen(AciIndex, Color, out var penColor, out var penWeightMm))
+                    {
+                        Color = new RgbColor(penColor.R, penColor.G, penColor.B, alpha);
+                        if (penWeightMm.HasValue) WeightMm = Math.Max(0.0, penWeightMm.Value);
+                    }
                 }
                 var lt = entity.LineType;
                 if (lt == null || lt.Name.Equals("ByLayer", StringComparison.OrdinalIgnoreCase))
@@ -2078,6 +2193,83 @@ namespace AiDwgCore
             }
         }
 
+        private static bool TryExtractViewportClipPolygon(Entity boundary, out List<XY> poly, out Box2D polyBounds)
+        {
+            poly = null;
+            polyBounds = Box2D.Empty;
+            if (boundary == null) return false;
+
+            var pts = new List<XY>();
+            if (boundary is LwPolyline lwp && lwp.Vertices != null && lwp.Vertices.Count >= 3)
+            {
+                int n = lwp.Vertices.Count;
+                for (int i = 0; i < n; i++)
+                {
+                    var v1 = lwp.Vertices[i];
+                    var v2 = lwp.Vertices[(i + 1) % n];
+                    if (Math.Abs(v1.Bulge) > 1e-6)
+                    {
+                        var sub = GeometryMath2D.SampleBulgeSegment(v1.Location, v2.Location, v1.Bulge, 12);
+                        for (int k = 0; k < sub.Count - 1; k++) pts.Add(sub[k]);
+                    }
+                    else
+                    {
+                        pts.Add(v1.Location);
+                    }
+                }
+            }
+            else if (boundary is Polyline2D p2 && p2.Vertices != null)
+            {
+                var verts = p2.Vertices.ToList();
+                int n = verts.Count;
+                if (n >= 3)
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        var v1 = verts[i];
+                        var v2 = verts[(i + 1) % n];
+                        var a = new XY(v1.Location.X, v1.Location.Y);
+                        var b = new XY(v2.Location.X, v2.Location.Y);
+                        if (Math.Abs(v1.Bulge) > 1e-6)
+                        {
+                            var sub = GeometryMath2D.SampleBulgeSegment(a, b, v1.Bulge, 12);
+                            for (int k = 0; k < sub.Count - 1; k++) pts.Add(sub[k]);
+                        }
+                        else
+                        {
+                            pts.Add(a);
+                        }
+                    }
+                }
+            }
+            else if (boundary is Circle cir && cir.Radius > 1e-6)
+            {
+                const int segs = 48;
+                for (int i = 0; i < segs; i++)
+                {
+                    double ang = 2.0 * Math.PI * i / segs;
+                    pts.Add(new XY(cir.Center.X + cir.Radius * Math.Cos(ang), cir.Center.Y + cir.Radius * Math.Sin(ang)));
+                }
+            }
+            else if (boundary is Ellipse el)
+            {
+                var sampled = GeometryMath2D.SampleEllipse(el, 48);
+                if (sampled != null && sampled.Count >= 3) pts.AddRange(sampled);
+            }
+            else if (boundary is Spline spl)
+            {
+                var sampled = GeometryMath2D.SampleSpline(spl, 48);
+                if (sampled != null && sampled.Count >= 3) pts.AddRange(sampled);
+            }
+
+            if (pts.Count < 3) return false;
+            foreach (var p in pts) polyBounds.Include(p);
+            if (!polyBounds.IsValid || polyBounds.Width < 1e-4 || polyBounds.Height < 1e-4)
+                return false;
+            poly = pts;
+            return true;
+        }
+
         internal static void RenderLayoutToCanvas(
             CadDocument doc,
             LayoutSlice lay,
@@ -2095,6 +2287,8 @@ namespace AiDwgCore
             bool pushedPlotClip = plotClipBox.HasValue && plotClipBox.Value.IsValid;
             if (pushedPlotClip)
                 canvas.PushClipRect(plotClipBox.Value);
+            string prevActiveLayout = _activeFieldLayoutName;
+            CadDocument prevActiveDoc = _activeFieldDocument;
             try
             {
 
@@ -2112,6 +2306,11 @@ namespace AiDwgCore
                 return (ix2 >= ix1 && iy2 >= iy1) ? new Box2D(ix1, iy1, ix2, iy2) : Box2D.Empty;
             }
 
+            bool annoAllVisible = AnnotativeScaleContext.ResolveAnnoAllVisible(doc);
+            Scale modelAnnoScale = AnnotativeScaleContext.ResolveModelAnnotationScale(doc);
+            _activeFieldLayoutName = lay.Name;
+            _activeFieldDocument = doc;
+
             // 1. If PaperSpace layout, first project & clip ModelSpace inside every active Viewport!
             if (lay.IsPaperSpace && doc?.ModelSpace?.Entities != null && doc.ModelSpace.Entities.Count > 0)
             {
@@ -2121,12 +2320,16 @@ namespace AiDwgCore
                         continue;
                     if (!Xform2D.TryFromViewport(vp, out Xform2D modelToPaper, out Box2D clipRect))
                         continue;
-                    if (viewFilter.IsValid && !clipRect.Intersects(viewFilter))
+
+                    bool hasNonRectClip = TryExtractViewportClipPolygon(vp.Boundary, out var vpClipPoly, out var vpClipPolyBox);
+                    Box2D cullBox = hasNonRectClip ? vpClipPolyBox : clipRect;
+
+                    if (viewFilter.IsValid && !cullBox.Intersects(viewFilter))
                         continue;
 
                     // Intersect viewport clip with zoomed viewFilter so deep-zoom tiles on huge A0 PaperSpace sheets
                     // frustum-cull ModelSpace entities outside the visible sub-window (10x faster!).
-                    Box2D effectiveFilter = IntersectFilters(clipRect, viewFilter);
+                    Box2D effectiveFilter = IntersectFilters(cullBox, viewFilter);
                     if (!effectiveFilter.IsValid)
                         continue;
 
@@ -2145,35 +2348,42 @@ namespace AiDwgCore
                             foreach (var hl in extraHiddenLayers) vpFrozen.Add(hl);
                     }
 
-                    canvas.PushClipRect(clipRect);
+                    Scale vpAnnoScale = AnnotativeScaleContext.ResolveViewportAnnotationScale(vp, doc);
+                    if (hasNonRectClip)
+                        canvas.PushClipPolygon(vpClipPoly);
+                    else
+                        canvas.PushClipRect(clipRect);
                     try
                     {
-                        // Badges still need precise projected bounds, but only for the visible candidates.
-                        var vpEntities = FilterBlockEntitiesByView(doc.ModelSpace, modelToPaper, effectiveFilter,
-                            out bool usedSpatialIndex);
+                        using (AnnotativeScaleContext.EnterScope(vpAnnoScale, annoAllVisible))
+                        {
+                            // Badges still need precise projected bounds, but only for the visible candidates.
+                            var vpEntities = FilterBlockEntitiesByView(doc.ModelSpace, modelToPaper, effectiveFilter,
+                                out bool usedSpatialIndex);
 
-                        DrawEntitySequence(
-                            vpEntities,
-                            canvas,
-                            modelToPaper,
-                            null,
-                            vpFrozen,
-                            effectiveFilter,
-                            globalLtScale,
-                            highlightHandles,
-                            badgesOut,
-                            0,
-                            ref drawnCount,
-                            forcedColor,
-                            skipTopLevelFrustumBounds: usedSpatialIndex);
+                            DrawEntitySequence(
+                                vpEntities,
+                                canvas,
+                                modelToPaper,
+                                null,
+                                vpFrozen,
+                                effectiveFilter,
+                                globalLtScale,
+                                highlightHandles,
+                                badgesOut,
+                                0,
+                                ref drawnCount,
+                                forcedColor,
+                                skipTopLevelFrustumBounds: usedSpatialIndex);
+                        }
                     }
                     finally
                     {
                         canvas.PopClip();
                     }
 
-                    // Draw subtle viewport border if its layer is visible & plottable
-                    if (vp.Layer != null && vp.Layer.PlotFlag && IsLayerVisible(vp.Layer, null))
+                    // Draw subtle viewport border if its layer is visible & plottable (and not already drawn via vp.Boundary)
+                    if (!hasNonRectClip && vp.Layer != null && vp.Layer.PlotFlag && IsLayerVisible(vp.Layer, null))
                     {
                         var vpRing = new[]
                         {
@@ -2188,29 +2398,87 @@ namespace AiDwgCore
             }
 
             // 2. Render entities directly in the layout (R-Tree accelerated for large ModelSpace/sheets!)
-            var layEntities = FilterBlockEntitiesByView(lay.Block, Xform2D.Identity, viewFilter,
-                out bool layUsedSpatialIndex);
+            using (AnnotativeScaleContext.EnterScope(lay.IsPaperSpace ? null : modelAnnoScale, annoAllVisible))
+            {
+                var layEntities = FilterBlockEntitiesByView(lay.Block, Xform2D.Identity, viewFilter,
+                    out bool layUsedSpatialIndex);
 
-            DrawEntitySequence(
-                layEntities,
-                canvas,
-                Xform2D.Identity,
-                null,
-                extraHiddenLayers,
-                viewFilter,
-                globalLtScale,
-                highlightHandles,
-                badgesOut,
-                0,
-                ref drawnCount,
-                forcedColor,
-                skipTopLevelFrustumBounds: layUsedSpatialIndex);
+                DrawEntitySequence(
+                    layEntities,
+                    canvas,
+                    Xform2D.Identity,
+                    null,
+                    extraHiddenLayers,
+                    viewFilter,
+                    globalLtScale,
+                    highlightHandles,
+                    badgesOut,
+                    0,
+                    ref drawnCount,
+                    forcedColor,
+                    skipTopLevelFrustumBounds: layUsedSpatialIndex);
+            }
             }
             finally
             {
+                _activeFieldLayoutName = prevActiveLayout;
+                _activeFieldDocument = prevActiveDoc;
                 if (pushedPlotClip)
                     canvas.PopClip();
             }
+        }
+
+        private static IEnumerable<Entity> ApplyDrawOrder(BlockRecord block, IEnumerable<Entity> entities)
+        {
+            var sortTbl = block?.SortEntitiesTable;
+            if (sortTbl == null) return entities;
+
+            Dictionary<Entity, ulong> sortByEntity = null;
+            Dictionary<ulong, ulong> sortByHandle = null;
+            foreach (var sorter in sortTbl)
+            {
+                if (sorter?.Entity == null) continue;
+                if (sortByEntity == null)
+                {
+                    sortByEntity = new Dictionary<Entity, ulong>();
+                    sortByHandle = new Dictionary<ulong, ulong>();
+                }
+                sortByEntity[sorter.Entity] = sorter.SortHandle;
+                if (sorter.Entity.Handle != 0)
+                    sortByHandle[sorter.Entity.Handle] = sorter.SortHandle;
+            }
+            if (sortByEntity == null || sortByEntity.Count == 0)
+                return entities;
+
+            // AutoCAD AcDbSortentsTable rule: entities listed in SortEntitiesTable sort by their
+            // assigned SortHandle; unlisted entities fall back to their own Entity.Handle.
+            // Use stable ordering by original index on ties so equal handles preserve insertion order.
+            var list = entities as IList<Entity> ?? entities.ToList();
+            if (list.Count <= 1) return list;
+
+            var keyed = new List<(Entity ent, ulong key, int idx)>(list.Count);
+            for (int i = 0; i < list.Count; i++)
+            {
+                var e = list[i];
+                ulong k = 0;
+                if (e != null)
+                {
+                    if (!sortByEntity.TryGetValue(e, out k))
+                    {
+                        if (e.Handle == 0 || !sortByHandle.TryGetValue(e.Handle, out k))
+                            k = e.Handle;
+                    }
+                }
+                keyed.Add((e, k, i));
+            }
+            keyed.Sort((a, b) =>
+            {
+                int cmp = a.key.CompareTo(b.key);
+                return cmp != 0 ? cmp : a.idx.CompareTo(b.idx);
+            });
+            var ordered = new List<Entity>(keyed.Count);
+            for (int i = 0; i < keyed.Count; i++) ordered.Add(keyed[i].ent);
+            return ordered;
         }
 
         internal static IEnumerable<Entity> FilterBlockEntitiesByView(
@@ -2222,22 +2490,27 @@ namespace AiDwgCore
             usedSpatialIndex = false;
             if (block?.Entities == null) return Array.Empty<Entity>();
             if (!viewFilter.IsValid || block.Entities.Count < 120)
-                return block.Entities;
+                return ApplyDrawOrder(block, block.Entities);
             if (!blockToCanvasXf.TryInvert(out Xform2D canvasToBlock))
-                return block.Entities;
+                return ApplyDrawOrder(block, block.Entities);
 
             var paddedFilter = viewFilter.Inflate(viewFilter.Width * 0.05, viewFilter.Height * 0.05);
             var localQuery = canvasToBlock.TransformBox(paddedFilter);
             var spIdx = GeometryMath2D.GetOrBuildBlockSpatialIndex(block);
             if (spIdx == null)
-                return block.Entities;
+                return ApplyDrawOrder(block, block.Entities);
 
             var visIdxs = spIdx.QueryOrderedIndices(localQuery);
             var filtered = new List<Entity>(visIdxs.Count);
             for (int vi = 0; vi < visIdxs.Count; vi++)
                 filtered.Add(spIdx.Entries[visIdxs[vi]].Entity);
+            foreach (var ent in block.Entities)
+            {
+                if (ent is Ray || ent is XLine)
+                    filtered.Add(ent);
+            }
             usedSpatialIndex = true;
-            return filtered;
+            return ApplyDrawOrder(block, filtered);
         }
 
         internal static void DrawEntitySequence(
@@ -2283,7 +2556,9 @@ namespace AiDwgCore
             {
                 if (ent == null || ent.IsInvisible) continue;
                 if (ent is Viewport) continue;
-                if (ent is AttributeDefinition && depth > 0) continue;
+                if (ent is AttributeDefinition attDef && depth > 0 &&
+                    (!attDef.Flags.HasFlag(AttributeFlags.Constant) || attDef.IsInvisible))
+                    continue;
 
                 if (drawn >= entityCap)
                 {
@@ -2366,10 +2641,35 @@ namespace AiDwgCore
                     });
                 }
 
-                DrawSingleEntity(
-                    ent, canvas, xf, effLayer, vpFrozenLayers, viewFilter, globalLtScale,
-                    highlightHandles, badgesOut, col, lwMm, dashWorld, depth, ref drawn, forcedColor, stroke,
-                    colorFade, hostDocForXref, currentXrefName, currentHostDir);
+                AnnotativeScaleContext.EvaluateEntity(
+                    ent,
+                    out bool annoVisible,
+                    out double annoHeightMul,
+                    out Xform2D? annoBlockXf,
+                    out XY? annoMTextPos,
+                    out double? annoMTextRot);
+                if (!annoVisible)
+                    continue;
+
+                double prevAnnoH = _activeAnnoHeightMul;
+                XY? prevAnnoMtPos = _activeAnnoMTextPos;
+                double? prevAnnoMtRot = _activeAnnoMTextRot;
+                _activeAnnoHeightMul = annoHeightMul;
+                _activeAnnoMTextPos = annoMTextPos;
+                _activeAnnoMTextRot = annoMTextRot;
+                try
+                {
+                    DrawSingleEntity(
+                        ent, canvas, xf, effLayer, vpFrozenLayers, viewFilter, globalLtScale,
+                        highlightHandles, badgesOut, col, lwMm, dashWorld, depth, ref drawn, forcedColor, stroke,
+                        colorFade, hostDocForXref, currentXrefName, currentHostDir);
+                }
+                finally
+                {
+                    _activeAnnoHeightMul = prevAnnoH;
+                    _activeAnnoMTextPos = prevAnnoMtPos;
+                    _activeAnnoMTextRot = prevAnnoMtRot;
+                }
             }
 
             if (depth == 0)
@@ -2383,6 +2683,27 @@ namespace AiDwgCore
             byte g = (byte)Math.Round(c.G + (255 - c.G) * f);
             byte b = (byte)Math.Round(c.B + (255 - c.B) * f);
             return new RgbColor(r, g, b, c.A);
+        }
+
+        private static void DrawStrokedCurve(
+            IList<XY> worldPts,
+            bool closed,
+            Entity ent,
+            BlockStroke stroke,
+            double globalLtScale,
+            double xfScale,
+            ICanvas2D canvas,
+            RgbColor col,
+            double lwMm,
+            double[] dashWorld)
+        {
+            if (ComplexLinetypeRenderer.IsComplex(stroke.LineType))
+            {
+                ComplexLinetypeRenderer.DrawComplexPolyline(
+                    worldPts, closed, stroke.LineType, ent?.LineTypeScale ?? 1.0, globalLtScale, xfScale, canvas, col, lwMm, dashWorld);
+                return;
+            }
+            canvas.DrawPolyline(worldPts, closed, col, lwMm, dashWorld);
         }
 
         private static void DrawSingleEntity(
@@ -2416,7 +2737,7 @@ namespace AiDwgCore
                     xf.Apply(ln.StartPoint.X, ln.StartPoint.Y),
                     xf.Apply(ln.EndPoint.X, ln.EndPoint.Y)
                 };
-                canvas.DrawPolyline(pts, false, col, lwMm, dashWorld);
+                DrawStrokedCurve(pts, false, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
                 drawn++;
             }
             else if (ent is LwPolyline lwp && lwp.Vertices != null && lwp.Vertices.Count >= 2)
@@ -2424,7 +2745,7 @@ namespace AiDwgCore
                 bool hasThickWidth = lwp.ConstantWidth * scaleApprox > 0.05 ||
                                      lwp.Vertices.Any(v => (v.StartWidth > 0.05 || v.EndWidth > 0.05));
 
-                if (hasThickWidth && dashWorld == null)
+                if (hasThickWidth && dashWorld == null && !ComplexLinetypeRenderer.IsComplex(stroke.LineType))
                 {
                     DrawVariableWidthLwPolyline(lwp, canvas, xf, col, lwMm);
                 }
@@ -2435,7 +2756,7 @@ namespace AiDwgCore
                     for (int i = 0; i < sampled.Count; i++)
                         worldPts.Add(xf.Apply(sampled[i]));
                     // Note: SampleLwPolyline already closes back to first vertex when IsClosed
-                    canvas.DrawPolyline(worldPts, false, col, lwMm, dashWorld);
+                    DrawStrokedCurve(worldPts, false, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
                 }
                 drawn++;
             }
@@ -2466,7 +2787,7 @@ namespace AiDwgCore
                             worldPts.Add(xf.Apply(v2.Location.X, v2.Location.Y));
                         }
                     }
-                    canvas.DrawPolyline(worldPts, false, col, lwMm, dashWorld);
+                    DrawStrokedCurve(worldPts, false, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
                     drawn++;
                 }
             }
@@ -2475,7 +2796,7 @@ namespace AiDwgCore
                 var pts = p3.Vertices.Select(v => xf.Apply(v.Location.X, v.Location.Y)).ToList();
                 if (pts.Count >= 2)
                 {
-                    canvas.DrawPolyline(pts, p3.IsClosed, col, lwMm, dashWorld);
+                    DrawStrokedCurve(pts, p3.IsClosed, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
                     drawn++;
                 }
             }
@@ -2489,7 +2810,7 @@ namespace AiDwgCore
                                       arc.Center.Y + arc.Radius * Math.Sin(arc.StartAngle));
                     var p1 = xf.Apply(arc.Center.X + arc.Radius * Math.Cos(arc.EndAngle),
                                       arc.Center.Y + arc.Radius * Math.Sin(arc.EndAngle));
-                    canvas.DrawPolyline(new[] { p0, p1 }, false, col, lwMm, dashWorld);
+                    DrawStrokedCurve(new[] { p0, p1 }, false, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
                 }
                 else
                 {
@@ -2497,7 +2818,7 @@ namespace AiDwgCore
                     var sampled = GeometryMath2D.SampleArc(new XY(arc.Center.X, arc.Center.Y), arc.Radius, arc.StartAngle, arc.EndAngle, true, segs);
                     var pts = new XY[sampled.Count];
                     for (int i = 0; i < sampled.Count; i++) pts[i] = xf.Apply(sampled[i]);
-                    canvas.DrawPolyline(pts, false, col, lwMm, dashWorld);
+                    DrawStrokedCurve(pts, false, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
                 }
                 drawn++;
             }
@@ -2509,7 +2830,7 @@ namespace AiDwgCore
                 {
                     var p0 = xf.Apply(cir.Center.X - cir.Radius, cir.Center.Y);
                     var p1 = xf.Apply(cir.Center.X + cir.Radius, cir.Center.Y);
-                    canvas.DrawPolyline(new[] { p0, p1 }, false, col, lwMm, dashWorld);
+                    DrawStrokedCurve(new[] { p0, p1 }, false, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
                 }
                 else
                 {
@@ -2517,7 +2838,7 @@ namespace AiDwgCore
                     var sampled = GeometryMath2D.SampleArc(new XY(cir.Center.X, cir.Center.Y), cir.Radius, 0, 2.0 * Math.PI, true, segs);
                     var pts = new XY[sampled.Count];
                     for (int i = 0; i < sampled.Count; i++) pts[i] = xf.Apply(sampled[i]);
-                    canvas.DrawPolyline(pts, true, col, lwMm, dashWorld);
+                    DrawStrokedCurve(pts, true, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
                 }
                 drawn++;
             }
@@ -2530,7 +2851,7 @@ namespace AiDwgCore
                 {
                     var p0 = xf.Apply(el.Center.X - el.MajorAxisEndPoint.X, el.Center.Y - el.MajorAxisEndPoint.Y);
                     var p1 = xf.Apply(el.Center.X + el.MajorAxisEndPoint.X, el.Center.Y + el.MajorAxisEndPoint.Y);
-                    canvas.DrawPolyline(new[] { p0, p1 }, false, col, lwMm, dashWorld);
+                    DrawStrokedCurve(new[] { p0, p1 }, false, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
                     drawn++;
                 }
                 else
@@ -2541,7 +2862,7 @@ namespace AiDwgCore
                     {
                         var pts = new XY[sampled.Count];
                         for (int i = 0; i < sampled.Count; i++) pts[i] = xf.Apply(sampled[i]);
-                        canvas.DrawPolyline(pts, el.IsFullEllipse, col, lwMm, dashWorld);
+                        DrawStrokedCurve(pts, el.IsFullEllipse, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
                         drawn++;
                     }
                 }
@@ -2568,7 +2889,7 @@ namespace AiDwgCore
                 {
                     var first = spl.ControlPoints[0];
                     var last = spl.ControlPoints[spl.ControlPoints.Count - 1];
-                    canvas.DrawPolyline(new[] { xf.Apply(first.X, first.Y), xf.Apply(last.X, last.Y) }, false, col, lwMm, dashWorld);
+                    DrawStrokedCurve(new[] { xf.Apply(first.X, first.Y), xf.Apply(last.X, last.Y) }, false, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
                     drawn++;
                 }
                 else
@@ -2578,7 +2899,7 @@ namespace AiDwgCore
                     {
                         var pts = new XY[cachedLocal.Length];
                         for (int i = 0; i < cachedLocal.Length; i++) pts[i] = xf.Apply(cachedLocal[i]);
-                        canvas.DrawPolyline(pts, spl.IsClosed, col, lwMm, dashWorld);
+                        DrawStrokedCurve(pts, spl.IsClosed, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
                         drawn++;
                     }
                 }
@@ -2617,40 +2938,98 @@ namespace AiDwgCore
             }
             else if (ent is TextEntity te)
             {
+                string fieldVal = DwgFieldEvaluator.ResolveEntityText(te, te.Value, _activeFieldDocument ?? te.Document, _activeFieldLayoutName);
+                string decoded = DwgHelpers.DecodeAutoCadControlCodes(fieldVal);
+                if (string.IsNullOrWhiteSpace(decoded))
+                    return;
                 TextMetrics.ResolveTextEntityPlacement(
                     te, xf,
                     out XY worldAnchor, out AttachmentPointType att,
-                    out double worldCapH, out double worldWf, out double worldRot);
+                    out double worldCapH, out double worldWf, out double worldRot,
+                    out var textStyle);
+                double annoMul = _activeAnnoHeightMul > 1e-6 ? _activeAnnoHeightMul : 1.0;
+                worldCapH *= annoMul;
                 // Clip-cull text outside active Viewport / XCLIP bounds even at depth > 0 so PDF/SVG text layers stay clean!
                 if (viewFilter.IsValid)
                 {
-                    var tb = TextMetrics.ComputeTextObb(DwgHelpers.DecodeAutoCadControlCodes(te.Value), worldAnchor, worldCapH, worldWf, worldRot, att).ToAabb();
+                    var teFont = TrueTypeFontData.ResolveFont(
+                        textStyle.FontFamily, textStyle.FontFilename,
+                        textStyle.Bold, textStyle.Italic, out _, decoded);
+                    var tb = TextMetrics.ComputeTextObb(
+                        decoded, worldAnchor, worldCapH, worldWf, worldRot, att,
+                        0.0, teFont, TextMetrics.DefaultLineSpacing).ToAabb();
                     if (tb.IsValid && !tb.Intersects(viewFilter, Math.Max(worldCapH, 2.0)))
                         return;
                 }
                 canvas.DrawText(
-                    DwgHelpers.DecodeAutoCadControlCodes(te.Value),
+                    decoded,
                     worldAnchor,
                     worldCapH,
                     worldRot,
                     col,
                     att,
-                    worldWf);
+                    worldWf,
+                    false,
+                    textStyle);
                 drawn++;
             }
             else if (ent is MText mt)
             {
-                string plain = DwgHelpers.GetMTextPlain(mt);
+                double annoMul = _activeAnnoHeightMul > 1e-6 ? _activeAnnoHeightMul : 1.0;
+                string fieldVal = DwgFieldEvaluator.ResolveEntityText(mt, mt.Value, _activeFieldDocument ?? mt.Document, _activeFieldLayoutName);
+                bool fieldChanged = !string.Equals(fieldVal, mt.Value ?? "", StringComparison.Ordinal);
+                MText effMt = mt;
+                if (fieldChanged || Math.Abs(annoMul - 1.0) > 1e-3 || _activeAnnoMTextPos.HasValue || _activeAnnoMTextRot.HasValue)
+                {
+                    double effRot = _activeAnnoMTextRot ?? mt.Rotation;
+                    effMt = new MText
+                    {
+                        Value = fieldVal,
+                        Height = mt.Height * annoMul,
+                        RectangleWidth = mt.RectangleWidth * annoMul,
+                        AttachmentPoint = mt.AttachmentPoint,
+                        InsertPoint = _activeAnnoMTextPos.HasValue
+                            ? new XYZ(_activeAnnoMTextPos.Value.X, _activeAnnoMTextPos.Value.Y, mt.InsertPoint.Z)
+                            : mt.InsertPoint,
+                        AlignmentPoint = new XYZ(Math.Cos(effRot), Math.Sin(effRot), 0.0),
+                        BackgroundFillFlags = mt.BackgroundFillFlags,
+                        BackgroundColor = mt.BackgroundColor,
+                        BackgroundScale = mt.BackgroundScale,
+                        HorizontalWidth = mt.HorizontalWidth,
+                        LineSpacing = mt.LineSpacing
+                    };
+                    if (mt.Style != null) effMt.Style = mt.Style;
+                }
+                if (MTextRichRenderer.NeedsRichRenderer(effMt))
+                {
+                    MTextRichRenderer.DrawRichMText(effMt, null, canvas, xf, col, _monochromePlotActive, viewFilter, ref drawn);
+                    return;
+                }
+                string plain = fieldChanged ? DwgHelpers.CleanMText(fieldVal) : DwgHelpers.GetMTextPlain(effMt);
                 if (!string.IsNullOrWhiteSpace(plain))
                 {
-                    bool hasMask = mt.BackgroundFillFlags != BackgroundFillFlags.None;
-                    double mtWf = TextMetrics.ExtractMTextWidthFactor(mt);
-                    string wrapped = WrapTextIfNeeded(plain, mt.Height, mt.RectangleWidth, mtWf);
-                    var mtPos = xf.Apply(mt.InsertPoint.X, mt.InsertPoint.Y);
-                    double mtH = mt.Height * scaleApprox;
+                    bool hasMask = effMt.BackgroundFillFlags != BackgroundFillFlags.None;
+                    TextMetrics.ExtractMTextFormatting(
+                        effMt, out var mtStyle, out double mtEffH, out double mtWf, out double mtWrapW);
+                    var mtFont = TrueTypeFontData.ResolveFont(
+                        mtStyle.FontFamily, mtStyle.FontFilename,
+                        mtStyle.Bold, mtStyle.Italic, out _, plain);
+                    string wrapped = WrapTextIfNeeded(plain, mtEffH, mtWrapW, mtWf, mtFont);
+
+                    double sx = Math.Sqrt(xf.M11 * xf.M11 + xf.M21 * xf.M21);
+                    double sy = Math.Sqrt(xf.M12 * xf.M12 + xf.M22 * xf.M22);
+                    if (sx < 1e-9) sx = scaleApprox;
+                    if (sy < 1e-9) sy = scaleApprox;
+                    double aspect = sy > 1e-9 ? (sx / sy) : 1.0;
+
+                    var mtPos = xf.Apply(effMt.InsertPoint.X, effMt.InsertPoint.Y);
+                    double mtH = mtEffH * sy;
+                    double mtWorldWf = mtWf * aspect;
                     if (viewFilter.IsValid)
                     {
-                        var mb = TextMetrics.ComputeTextObb(wrapped, mtPos, mtH, mtWf, xf.ApplyAngle(mt.Rotation), mt.AttachmentPoint, mt.RectangleWidth * scaleApprox).ToAabb();
+                        var mb = TextMetrics.ComputeTextObb(
+                            wrapped, mtPos, mtH, mtWorldWf, xf.ApplyAngle(effMt.Rotation),
+                            effMt.AttachmentPoint, mtWrapW * sx, mtFont, mtStyle.LineSpacingFactor).ToAabb();
                         if (mb.IsValid && !mb.Intersects(viewFilter, Math.Max(mtH, 2.0)))
                             return;
                     }
@@ -2658,11 +3037,12 @@ namespace AiDwgCore
                         wrapped,
                         mtPos,
                         mtH,
-                        xf.ApplyAngle(mt.Rotation),
+                        xf.ApplyAngle(effMt.Rotation),
                         col,
-                        mt.AttachmentPoint,
-                        mtWf,
-                        hasMask);
+                        effMt.AttachmentPoint,
+                        mtWorldWf,
+                        hasMask,
+                        mtStyle);
                     drawn++;
                 }
             }
@@ -2767,6 +3147,20 @@ namespace AiDwgCore
                                 {
                                     // R-Tree spatial culling inside massive blocks (e.g. A$C... paste-as-block with 15,000+ entities!)
                                     var blkEnts = FilterBlockEntitiesByView(ins.Block, combinedXf, childFilter, out bool blkUsedIdx);
+                                    if (ins.Attributes != null && ins.Attributes.Count > 0)
+                                    {
+                                        HashSet<string> instAttTags = null;
+                                        foreach (var a in ins.Attributes)
+                                        {
+                                            if (a != null && !string.IsNullOrEmpty(a.Tag))
+                                            {
+                                                if (instAttTags == null) instAttTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                                instAttTags.Add(a.Tag);
+                                            }
+                                        }
+                                        if (instAttTags != null)
+                                            blkEnts = blkEnts.Where(e => !(e is AttributeDefinition ad && !string.IsNullOrEmpty(ad.Tag) && instAttTags.Contains(ad.Tag)));
+                                    }
                                     DrawEntitySequence(
                                         blkEnts, canvas, combinedXf, effLayer, vpFrozenLayers,
                                         childFilter, globalLtScale, highlightHandles, null,
@@ -2793,7 +3187,11 @@ namespace AiDwgCore
                 {
                     foreach (var att in ins.Attributes)
                     {
-                        if (att == null || att.IsInvisible || string.IsNullOrWhiteSpace(att.Value))
+                        if (att == null || att.IsInvisible)
+                            continue;
+                        string attMTextPlain = att.MText != null ? DwgHelpers.GetMTextPlain(att.MText) : "";
+                        bool useMText = !string.IsNullOrWhiteSpace(attMTextPlain);
+                        if (!useMText && string.IsNullOrWhiteSpace(att.Value))
                             continue;
                         bool attHighlighted = highlightHandles != null && highlightHandles.Contains(att.Handle);
                         var attLayer = att.Layer == null || att.Layer.Name == "0" ? effLayer : att.Layer;
@@ -2803,20 +3201,96 @@ namespace AiDwgCore
                         if (!attHighlighted && colorFade > 0.01)
                             attCol = ApplyWhiteFade(attCol, colorFade);
 
-                        TextMetrics.ResolveTextEntityPlacement(
-                            att, xf,
-                            out XY attWorldAnchor, out AttachmentPointType attAlign,
-                            out double attWorldH, out double attWorldWf, out double attWorldRot);
+                        if (useMText)
+                        {
+                            var amt = att.MText;
+                            if (MTextRichRenderer.NeedsRichRenderer(amt))
+                            {
+                                MTextRichRenderer.DrawRichMText(amt, att.Style, canvas, xf, attCol, _monochromePlotActive, viewFilter, ref drawn);
+                                continue;
+                            }
+                            TextMetrics.ExtractMTextFormatting(
+                                amt, out var amtStyle, out double amtEffH, out double amtWf, out double amtWrapW);
+                            if (amt.Style == null && att.Style != null)
+                                amtStyle = TextMetrics.ResolveCadTextStyle(att.Style, amt.Value, att.ObliqueAngle);
+                            if (amt.Height <= 1e-4 && att.Height > 1e-4)
+                                amtEffH = att.Height;
+                            if (amtWf <= 0.05 && att.WidthFactor > 0.05)
+                                amtWf = att.WidthFactor;
+                            var amtFont = TrueTypeFontData.ResolveFont(
+                                amtStyle.FontFamily, amtStyle.FontFilename,
+                                amtStyle.Bold, amtStyle.Italic, out _, attMTextPlain);
+                            string wrappedAtt = WrapTextIfNeeded(attMTextPlain, amtEffH, amtWrapW, amtWf, amtFont);
 
-                        canvas.DrawText(
-                            DwgHelpers.DecodeAutoCadControlCodes(att.Value),
-                            attWorldAnchor,
-                            attWorldH,
-                            attWorldRot,
-                            attCol,
-                            attAlign,
-                            attWorldWf);
-                        drawn++;
+                            double sx = Math.Sqrt(xf.M11 * xf.M11 + xf.M21 * xf.M21);
+                            double sy = Math.Sqrt(xf.M12 * xf.M12 + xf.M22 * xf.M22);
+                            if (sx < 1e-9) sx = scaleApprox;
+                            if (sy < 1e-9) sy = scaleApprox;
+                            double aspect = sy > 1e-9 ? (sx / sy) : 1.0;
+
+                            bool hasMtPt = Math.Abs(amt.InsertPoint.X) > 1e-6 || Math.Abs(amt.InsertPoint.Y) > 1e-6;
+                            var basePt = hasMtPt ? amt.InsertPoint : att.InsertPoint;
+                            var amtPos = xf.Apply(basePt.X, basePt.Y);
+                            double amtH = amtEffH * sy;
+                            double amtWorldWf = amtWf * aspect;
+                            double amtRot = Math.Abs(amt.Rotation) > 1e-6 ? amt.Rotation : att.Rotation;
+                            bool hasMask = amt.BackgroundFillFlags != BackgroundFillFlags.None;
+
+                            if (viewFilter.IsValid)
+                            {
+                                var mb = TextMetrics.ComputeTextObb(
+                                    wrappedAtt, amtPos, amtH, amtWorldWf, xf.ApplyAngle(amtRot),
+                                    amt.AttachmentPoint, amtWrapW * sx, amtFont, amtStyle.LineSpacingFactor).ToAabb();
+                                if (mb.IsValid && !mb.Intersects(viewFilter, Math.Max(amtH, 2.0)))
+                                    continue;
+                            }
+
+                            canvas.DrawText(
+                                wrappedAtt,
+                                amtPos,
+                                amtH,
+                                xf.ApplyAngle(amtRot),
+                                attCol,
+                                amt.AttachmentPoint,
+                                amtWorldWf,
+                                hasMask,
+                                amtStyle);
+                            drawn++;
+                        }
+                        else
+                        {
+                            TextMetrics.ResolveTextEntityPlacement(
+                                att, xf,
+                                out XY attWorldAnchor, out AttachmentPointType attAlign,
+                                out double attWorldH, out double attWorldWf, out double attWorldRot,
+                                out var attStyle);
+
+                            string attFieldVal = DwgFieldEvaluator.ResolveEntityText(att, att.Value, _activeFieldDocument ?? att.Document, _activeFieldLayoutName);
+                            string attDecoded = DwgHelpers.DecodeAutoCadControlCodes(attFieldVal);
+                            if (viewFilter.IsValid)
+                            {
+                                var attFont = TrueTypeFontData.ResolveFont(
+                                    attStyle.FontFamily, attStyle.FontFilename,
+                                    attStyle.Bold, attStyle.Italic, out _, attDecoded);
+                                var ab = TextMetrics.ComputeTextObb(
+                                    attDecoded, attWorldAnchor, attWorldH, attWorldWf, attWorldRot, attAlign,
+                                    0.0, attFont, TextMetrics.DefaultLineSpacing).ToAabb();
+                                if (ab.IsValid && !ab.Intersects(viewFilter, Math.Max(attWorldH, 2.0)))
+                                    continue;
+                            }
+
+                            canvas.DrawText(
+                                attDecoded,
+                                attWorldAnchor,
+                                attWorldH,
+                                attWorldRot,
+                                attCol,
+                                attAlign,
+                                attWorldWf,
+                                false,
+                                attStyle);
+                            drawn++;
+                        }
                     }
                 }
             }
@@ -2844,9 +3318,53 @@ namespace AiDwgCore
                     }
                 }
             }
+            else if (ent is MLine mline)
+            {
+                DrawMLineEntity(mline, canvas, xf, effLayer, col, lwMm, dashWorld, globalLtScale, scaleApprox, ref drawn);
+            }
+            else if (ent is Point ptEnt)
+            {
+                DrawPointEntity(ptEnt, effLayer, canvas, xf, col, lwMm, viewFilter, scaleApprox, ref drawn);
+            }
+            else if (ent is Tolerance tolEnt)
+            {
+                DrawToleranceEntity(tolEnt, canvas, xf, col, lwMm, scaleApprox, ref drawn);
+            }
+            else if (ent is Shape shpEnt)
+            {
+                DrawShapeEntity(shpEnt, canvas, xf, col, lwMm, scaleApprox, ref drawn);
+            }
+            else if (ent is Ray rayEnt)
+            {
+                DrawInfiniteLineEntity(rayEnt.StartPoint, rayEnt.Direction, true, ent, stroke, globalLtScale, scaleApprox, canvas, xf, col, lwMm, dashWorld, viewFilter, ref drawn);
+            }
+            else if (ent is XLine xlineEnt)
+            {
+                DrawInfiniteLineEntity(xlineEnt.FirstPoint, xlineEnt.Direction, false, ent, stroke, globalLtScale, scaleApprox, canvas, xf, col, lwMm, dashWorld, viewFilter, ref drawn);
+            }
+            else if (ent is PdfUnderlay pdfEnt)
+            {
+                DrawPdfUnderlayEntity(pdfEnt, canvas, xf, col, lwMm, colorFade, currentHostDir, ref drawn);
+            }
+            else if (ent is Face3D face3d)
+            {
+                DrawFace3DEntity(face3d, canvas, xf, col, lwMm, dashWorld, ref drawn);
+            }
+            else if (ent is PolyfaceMesh pfm)
+            {
+                DrawPolyfaceMeshEntity(pfm, canvas, xf, col, lwMm, dashWorld, ref drawn);
+            }
+            else if (ent is PolygonMesh pgm)
+            {
+                DrawPolygonMeshEntity(pgm, canvas, xf, col, lwMm, dashWorld, ref drawn);
+            }
+            else if (ent is Mesh meshEnt)
+            {
+                DrawMeshEntity(meshEnt, canvas, xf, col, lwMm, dashWorld, ref drawn);
+            }
             else if (ent.HasProxyGeometries && ent.ProxyGeometries != null)
             {
-                DrawProxyGraphics(ent, canvas, xf, col, lwMm, ref drawn);
+                DrawProxyGraphics(ent, canvas, xf, col, lwMm, viewFilter, ref drawn);
             }
         }
 
@@ -3065,8 +3583,49 @@ namespace AiDwgCore
                     return;
             }
 
-            if (hatch.IsSolid)
+            bool isGradient = hatch.GradientColor != null && hatch.GradientColor.Enabled &&
+                              hatch.GradientColor.Colors != null && hatch.GradientColor.Colors.Count > 0;
+            if (hatch.IsSolid || isGradient)
             {
+                RgbColor fillCol = col;
+                if (isGradient && !_monochromePlotActive)
+                {
+                    var gColors = hatch.GradientColor.Colors;
+                    RgbColor ResolveGradCol(ACadSharp.Color gc)
+                    {
+                        if (gc.IsTrueColor) return new RgbColor(gc.R, gc.G, gc.B, col.A);
+                        if (gc.Index >= 1 && gc.Index <= 255)
+                        {
+                            var rgb = ACadSharp.Color.GetIndexRGB((byte)gc.Index);
+                            return new RgbColor(rgb[0], rgb[1], rgb[2], col.A);
+                        }
+                        return col;
+                    }
+                    var c0 = ResolveGradCol(gColors[0].Color);
+                    if (gColors.Count >= 2)
+                    {
+                        var c1 = ResolveGradCol(gColors[1].Color);
+                        fillCol = new RgbColor(
+                            (byte)((c0.R + c1.R) / 2),
+                            (byte)((c0.G + c1.G) / 2),
+                            (byte)((c0.B + c1.B) / 2),
+                            col.A);
+                    }
+                    else if (hatch.GradientColor.IsSingleColorGradient)
+                    {
+                        double tint = Math.Max(0.0, Math.Min(1.0, hatch.GradientColor.ColorTint));
+                        fillCol = new RgbColor(
+                            (byte)Math.Round(c0.R * (1.0 - tint * 0.5) + 255.0 * (tint * 0.5)),
+                            (byte)Math.Round(c0.G * (1.0 - tint * 0.5) + 255.0 * (tint * 0.5)),
+                            (byte)Math.Round(c0.B * (1.0 - tint * 0.5) + 255.0 * (tint * 0.5)),
+                            col.A);
+                    }
+                    else
+                    {
+                        fillCol = c0;
+                    }
+                }
+
                 var worldOuter = rings[0].Select(p => xf.Apply(p)).ToList();
                 List<IList<XY>> worldHoles = null;
                 if (rings.Count > 1)
@@ -3080,11 +3639,11 @@ namespace AiDwgCore
                         }
                         else
                         {
-                            canvas.FillPolygon(rings[i].Select(p => xf.Apply(p)).ToList(), null, col);
+                            canvas.FillPolygon(rings[i].Select(p => xf.Apply(p)).ToList(), null, fillCol);
                         }
                     }
                 }
-                canvas.FillPolygon(worldOuter, worldHoles, col);
+                canvas.FillPolygon(worldOuter, worldHoles, fillCol);
                 drawn++;
                 return;
             }
@@ -3157,13 +3716,18 @@ namespace AiDwgCore
         private static List<XY> ExtractHatchPathPoints(Hatch.BoundaryPath bp)
         {
             var res = new List<XY>();
-            try
+            bool hasEllipseOrSpline = bp.Edges != null && bp.Edges.Any(e =>
+                e is Hatch.BoundaryPath.Ellipse || e is Hatch.BoundaryPath.Spline);
+            if (!hasEllipseOrSpline)
             {
-                foreach (var p in bp.GetPoints(24))
-                    res.Add(new XY(p.X, p.Y));
-                if (res.Count >= 3) return res;
+                try
+                {
+                    foreach (var p in bp.GetPoints(24))
+                        res.Add(new XY(p.X, p.Y));
+                    if (res.Count >= 3) return res;
+                }
+                catch { }
             }
-            catch { }
 
             if (bp.Edges != null)
             {
@@ -3196,6 +3760,68 @@ namespace AiDwgCore
                     {
                         res.AddRange(GeometryMath2D.SampleArc(
                             arcEdge.Center, arcEdge.Radius, arcEdge.StartAngle, arcEdge.EndAngle, arcEdge.CounterClockWise, 24));
+                    }
+                    else if (edge is Hatch.BoundaryPath.Ellipse ellEdge)
+                    {
+                        double rx = Math.Sqrt(ellEdge.MajorAxisEndPoint.X * ellEdge.MajorAxisEndPoint.X +
+                                              ellEdge.MajorAxisEndPoint.Y * ellEdge.MajorAxisEndPoint.Y);
+                        if (rx > 1e-9)
+                        {
+                            double ry = rx * Math.Max(1e-4, ellEdge.RadiusRatio);
+                            double rot = Math.Atan2(ellEdge.MajorAxisEndPoint.Y, ellEdge.MajorAxisEndPoint.X);
+                            double cosR = Math.Cos(rot), sinR = Math.Sin(rot);
+                            double a0 = ellEdge.StartAngle;
+                            double a1 = ellEdge.EndAngle;
+                            double sweep = ellEdge.CounterClockWise ? (a1 - a0) : (a0 - a1);
+                            while (sweep <= 1e-6) sweep += 2.0 * Math.PI;
+                            if (sweep > 2.0 * Math.PI + 1e-5) sweep = 2.0 * Math.PI;
+                            int segs = Math.Max(16, (int)Math.Ceiling(36.0 * sweep / (2.0 * Math.PI)));
+                            for (int si = 0; si <= segs; si++)
+                            {
+                                double t = ellEdge.CounterClockWise
+                                    ? (a0 + sweep * si / segs)
+                                    : (a0 - sweep * si / segs);
+                                double lx = rx * Math.Cos(t);
+                                double ly = ry * Math.Sin(t);
+                                res.Add(new XY(
+                                    ellEdge.Center.X + lx * cosR - ly * sinR,
+                                    ellEdge.Center.Y + lx * sinR + ly * cosR));
+                            }
+                        }
+                    }
+                    else if (edge is Hatch.BoundaryPath.Spline splEdge)
+                    {
+                        int deg = Math.Max(1, splEdge.Degree);
+                        var tmpSpl = new Spline { Degree = deg };
+                        if (splEdge.ControlPoints != null && splEdge.ControlPoints.Count >= 2)
+                        {
+                            foreach (var cp in splEdge.ControlPoints)
+                                tmpSpl.ControlPoints.Add(new XYZ(cp.X, cp.Y, 0));
+                            int nCtrl = tmpSpl.ControlPoints.Count;
+                            int needKnots = nCtrl + deg + 1;
+                            if (splEdge.Knots != null && splEdge.Knots.Count >= needKnots)
+                            {
+                                foreach (var k in splEdge.Knots) tmpSpl.Knots.Add(k);
+                            }
+                            else
+                            {
+                                // Clamped uniform knot vector fallback for malformed/knotless DWG spline edges
+                                int interior = Math.Max(0, nCtrl - deg - 1);
+                                for (int ki = 0; ki <= deg; ki++) tmpSpl.Knots.Add(0.0);
+                                for (int ki = 1; ki <= interior; ki++) tmpSpl.Knots.Add((double)ki / (interior + 1));
+                                for (int ki = 0; ki <= deg; ki++) tmpSpl.Knots.Add(1.0);
+                            }
+                            if (splEdge.IsRational && splEdge.Weights != null)
+                                foreach (var w in splEdge.Weights) tmpSpl.Weights.Add(w);
+                        }
+                        else if (splEdge.FitPoints != null && splEdge.FitPoints.Count >= 2)
+                        {
+                            foreach (var fp in splEdge.FitPoints)
+                                tmpSpl.FitPoints.Add(new XYZ(fp.X, fp.Y, 0));
+                        }
+                        var sampled = GeometryMath2D.SampleSpline(tmpSpl, 28);
+                        if (sampled != null && sampled.Count >= 2)
+                            res.AddRange(sampled);
                     }
                 }
             }
@@ -3398,6 +4024,8 @@ namespace AiDwgCore
             if (!string.IsNullOrWhiteSpace(txt))
             {
                 double th = (ctx.TextHeight > 0 ? ctx.TextHeight : 2.5) * scaleApprox;
+                var mlTextStyle = TextMetrics.ResolveCadTextStyle(ctx.TextStyle ?? ml.TextStyle, ctx.TextLabel, 0.0);
+                double mlWf = (ctx.TextStyle ?? ml.TextStyle)?.Width > 0.05 ? (ctx.TextStyle ?? ml.TextStyle).Width : 0.85;
                 canvas.DrawText(
                     txt,
                     xf.Apply(ctx.TextLocation.X, ctx.TextLocation.Y),
@@ -3405,8 +4033,9 @@ namespace AiDwgCore
                     xf.ApplyAngle(ctx.TextRotation),
                     col,
                     AttachmentPointType.BottomLeft,
-                    0.85,
-                    ctx.BackgroundFillEnabled);
+                    mlWf,
+                    ctx.BackgroundFillEnabled,
+                    mlTextStyle);
                 drawn++;
             }
         }
@@ -3445,6 +4074,11 @@ namespace AiDwgCore
                 : 2.0) * styleScale;
             double extExo = (style?.ExtensionLineOffset ?? 1.5) * styleScale;
             double extExe = (style?.ExtensionLineExtension ?? 2.0) * styleScale;
+            var dimTextStyle = TextMetrics.ResolveCadTextStyle(style?.Style, dim.Text, 0.0);
+            double dimWf = (style?.Style != null && style.Style.Width > 0.05) ? style.Style.Width : 0.85;
+            var dimFont = TrueTypeFontData.ResolveFont(
+                dimTextStyle.FontFamily, dimTextStyle.FontFilename,
+                dimTextStyle.Bold, dimTextStyle.Italic, out _, dim.Text ?? "");
 
             string FormatVal(double val)
             {
@@ -3513,7 +4147,7 @@ namespace AiDwgCore
                 }
                 else
                 {
-                    double labelW = TextMetrics.MeasureLineWidth(label, textH, 0.85);
+                    double labelW = TextMetrics.MeasureLineWidth(label, textH, dimWf, dimFont);
                     if (meas > 1e-3 && meas < labelW + tickSz * 1.1)
                     {
                         // Narrow dimension (e.g. 100-300 mm plinth/wall): place text cleanly outside d2 on extended shelf
@@ -3530,7 +4164,7 @@ namespace AiDwgCore
                     }
                 }
 
-                canvas.DrawText(label, xf.Apply(mid), textH * scaleApprox, xf.ApplyAngle(txtAngle), col, AttachmentPointType.BottomCenter, 0.85, true);
+                canvas.DrawText(label, xf.Apply(mid), textH * scaleApprox, xf.ApplyAngle(txtAngle), col, AttachmentPointType.BottomCenter, dimWf, true, dimTextStyle);
                 drawn++;
                 return;
             }
@@ -3552,7 +4186,7 @@ namespace AiDwgCore
                                     center.Y + (rim.Y - center.Y) * 0.60 + n.Y * textH * 0.45);
                     string rLbl = FormatVal(rVal);
                     if (!rLbl.StartsWith("R", StringComparison.OrdinalIgnoreCase)) rLbl = "R" + rLbl;
-                    canvas.DrawText(rLbl, xf.Apply(mid), textH * scaleApprox, xf.ApplyAngle(txtAng), col, AttachmentPointType.BottomCenter, 0.85, true);
+                    canvas.DrawText(rLbl, xf.Apply(mid), textH * scaleApprox, xf.ApplyAngle(txtAng), col, AttachmentPointType.BottomCenter, dimWf, true, dimTextStyle);
                     drawn++;
                     return;
                 }
@@ -3576,7 +4210,7 @@ namespace AiDwgCore
                                     p1.Y + (p2.Y - p1.Y) * 0.36 + n.Y * textH * 0.45);
                     string dLbl = FormatVal(dVal);
                     if (!dLbl.StartsWith("Ø", StringComparison.Ordinal)) dLbl = "Ø" + dLbl;
-                    canvas.DrawText(dLbl, xf.Apply(mid), textH * scaleApprox, xf.ApplyAngle(txtAng), col, AttachmentPointType.BottomCenter, 0.85, true);
+                    canvas.DrawText(dLbl, xf.Apply(mid), textH * scaleApprox, xf.ApplyAngle(txtAng), col, AttachmentPointType.BottomCenter, dimWf, true, dimTextStyle);
                     drawn++;
                     return;
                 }
@@ -3607,7 +4241,7 @@ namespace AiDwgCore
                     double midA = a1 + sweep * 0.5;
                     XY lblPt = new XY(vtx.X + (arcR + textH * 0.9) * Math.Cos(midA), vtx.Y + (arcR + textH * 0.9) * Math.Sin(midA));
                     string aLbl = $"{Math.Round(sweep * 180.0 / Math.PI, 1).ToString(CultureInfo.InvariantCulture)}°";
-                    canvas.DrawText(aLbl, xf.Apply(lblPt), textH * scaleApprox, 0.0, col, AttachmentPointType.MiddleCenter, 0.85, true);
+                    canvas.DrawText(aLbl, xf.Apply(lblPt), textH * scaleApprox, 0.0, col, AttachmentPointType.MiddleCenter, dimWf, true, dimTextStyle);
                     drawn++;
                     return;
                 }
@@ -3619,7 +4253,7 @@ namespace AiDwgCore
                 XY lead = new XY(dord.LeaderEndpoint.X, dord.LeaderEndpoint.Y);
                 canvas.DrawPolyline(new[] { xf.Apply(feat), xf.Apply(lead) }, false, col, 0.16);
                 string oLbl = FormatVal(dord.IsOrdinateTypeX ? feat.X : feat.Y);
-                canvas.DrawText(oLbl, xf.Apply(lead), textH * scaleApprox, 0.0, col, AttachmentPointType.BottomLeft, 0.85, true);
+                canvas.DrawText(oLbl, xf.Apply(lead), textH * scaleApprox, 0.0, col, AttachmentPointType.BottomLeft, dimWf, true, dimTextStyle);
                 drawn++;
                 return;
             }
@@ -3633,8 +4267,9 @@ namespace AiDwgCore
                 xf.ApplyAngle(dim.TextRotation),
                 col,
                 AttachmentPointType.MiddleCenter,
-                0.85,
-                true);
+                dimWf,
+                true,
+                dimTextStyle);
             drawn++;
         }
 
@@ -3698,127 +4333,955 @@ namespace AiDwgCore
             if (tbl.Rows == null || tbl.Columns == null || tbl.Rows.Count == 0 || tbl.Columns.Count == 0)
                 return;
 
-            double scaleApprox = xf.ScaleApprox;
-            double x0 = tbl.InsertPoint.X;
-            double y0 = tbl.InsertPoint.Y;
-            var colWidths = tbl.Columns.Select(c => c?.Width > 0 ? c.Width : 25.0).ToArray();
-            var rowHeights = tbl.Rows.Select(r => r?.Height > 0 ? r.Height : 8.0).ToArray();
-            double totalW = colWidths.Sum();
-            double totalH = rowHeights.Sum();
+            int numRows = tbl.Rows.Count;
+            int numCols = tbl.Columns.Count;
+            var colWidths = new double[numCols];
+            for (int c = 0; c < numCols; c++)
+                colWidths[c] = (tbl.Columns[c]?.Width > 1e-4) ? tbl.Columns[c].Width : 25.0;
+            var rowHeights = new double[numRows];
+            for (int r = 0; r < numRows; r++)
+                rowHeights[r] = (tbl.Rows[r]?.Height > 1e-4) ? tbl.Rows[r].Height : 8.0;
 
-            // Outer border (thick GOST 0.5 mm)
-            canvas.DrawPolyline(new[]
-            {
-                xf.Apply(x0, y0),
-                xf.Apply(x0 + totalW, y0),
-                xf.Apply(x0 + totalW, y0 - totalH),
-                xf.Apply(x0, y0 - totalH)
-            }, true, col, 0.45);
+            bool flowUp = tbl.Style != null && tbl.Style.FlowDirection == TableFlowDirectionType.Up;
+            var colX = new double[numCols + 1];
+            colX[0] = 0.0;
+            for (int c = 0; c < numCols; c++) colX[c + 1] = colX[c] + colWidths[c];
 
-            // Horizontal row dividers
-            double curY = y0;
-            for (int r = 0; r < rowHeights.Length; r++)
+            var rowYTop = new double[numRows];
+            var rowYBot = new double[numRows];
+            double curY = 0.0;
+            for (int r = 0; r < numRows; r++)
             {
-                curY -= rowHeights[r];
-                if (r < rowHeights.Length - 1)
+                if (flowUp)
                 {
-                    canvas.DrawPolyline(
-                        new[] { xf.Apply(x0, curY), xf.Apply(x0 + totalW, curY) },
-                        false, col, r == 0 ? 0.40 : 0.20);
+                    rowYBot[r] = curY;
+                    rowYTop[r] = curY + rowHeights[r];
+                    curY += rowHeights[r];
+                }
+                else
+                {
+                    rowYTop[r] = curY;
+                    rowYBot[r] = curY - rowHeights[r];
+                    curY -= rowHeights[r];
                 }
             }
 
-            // Vertical column dividers
-            double curX = x0;
-            for (int c = 0; c < colWidths.Length - 1; c++)
+            // Local table transform (respects InsertPoint, HorizontalDirection / Rotation, XScale/YScale)
+            double rot = tbl.Rotation;
+            if (Math.Abs(tbl.HorizontalDirection.X) > 1e-6 || Math.Abs(tbl.HorizontalDirection.Y) > 1e-6)
+                rot = Math.Atan2(tbl.HorizontalDirection.Y, tbl.HorizontalDirection.X);
+            double sx = Math.Abs(tbl.XScale) > 1e-6 ? tbl.XScale : 1.0;
+            double sy = Math.Abs(tbl.YScale) > 1e-6 ? tbl.YScale : 1.0;
+            double cosR = Math.Cos(rot), sinR = Math.Sin(rot);
+            var localXf = new Xform2D { M11 = cosR * sx, M12 = -sinR * sy, M21 = sinR * sx, M22 = cosR * sy, Dx = tbl.InsertPoint.X, Dy = tbl.InsertPoint.Y };
+            var tblXf = Xform2D.Multiply(xf, localXf);
+            double scaleApprox = tblXf.ScaleApprox;
+
+            // Build merged-cell lookup table
+            var spanMap = new Dictionary<(int r, int c), (int r0, int c0, int r1, int c1)>();
+            if (tbl.MergedCellRanges != null)
             {
-                curX += colWidths[c];
-                canvas.DrawPolyline(
-                    new[] { xf.Apply(curX, y0), xf.Apply(curX, y0 - totalH) },
-                    false, col, 0.20);
+                foreach (var mr in tbl.MergedCellRanges)
+                {
+                    if (mr == null) continue;
+                    int r0 = Math.Max(0, Math.Min(mr.TopRowIndex, mr.BottomRowIndex));
+                    int r1 = Math.Min(numRows - 1, Math.Max(mr.TopRowIndex, mr.BottomRowIndex));
+                    int c0 = Math.Max(0, Math.Min(mr.LeftColumnIndex, mr.RightColumnIndex));
+                    int c1 = Math.Min(numCols - 1, Math.Max(mr.LeftColumnIndex, mr.RightColumnIndex));
+                    if (r0 > r1 || c0 > c1 || (r0 == r1 && c0 == c1)) continue;
+                    for (int rr = r0; rr <= r1; rr++)
+                        for (int cc = c0; cc <= c1; cc++)
+                            spanMap[(rr, cc)] = (r0, c0, r1, c1);
+                }
             }
 
-            // Cell texts
-            curY = y0;
-            for (int r = 0; r < tbl.Rows.Count; r++)
+            TableEntity.Cell GetCell(int r, int c)
             {
-                double rh = rowHeights[r];
+                if (r < 0 || r >= numRows || c < 0 || c >= numCols) return null;
                 var row = tbl.Rows[r];
-                if (row?.Cells != null)
-                {
-                    curX = x0;
-                    for (int c = 0; c < Math.Min(row.Cells.Count, colWidths.Length); c++)
-                    {
-                        double cw = colWidths[c];
-                        string cellTxt = DwgHelpers.ExtractCellText(row.Cells[c]);
-                        if (!string.IsNullOrWhiteSpace(cellTxt))
-                        {
-                            double padX = Math.Max(1.0, Math.Min(2.2, cw * 0.10));
-                            double availW = Math.Max(2.0, cw - 2.0 * padX);
-                            double th = Math.Min(rh * 0.40, 2.8);
-                            double wf = TextMetrics.DefaultWidthFactor;
-                            var lines = TextMetrics.WrapTextToWidth(cellTxt, availW, th, wf);
-                            double blockH = th + Math.Max(0, lines.Count - 1) * th * TextMetrics.DefaultLineSpacing;
-                            double availH = Math.Max(1.2, rh - 2.0);
-                            if (blockH > availH && blockH > 1e-6)
-                            {
-                                th = Math.Max(1.0, th * (availH / blockH) * 0.95);
-                                lines = TextMetrics.WrapTextToWidth(cellTxt, availW, th, wf);
-                            }
-                            double maxW = lines.Count > 0 ? lines.Max(l => TextMetrics.MeasureLineWidth(l, th, wf)) : 0.0;
-                            if (maxW > availW && maxW > 1e-6)
-                                wf = Math.Max(0.45, wf * (availW / maxW) * 0.96);
+                if (row?.Cells == null || c >= row.Cells.Count) return null;
+                return row.Cells[c];
+            }
 
-                            string wrapped = string.Join("\n", lines);
-                            bool center = r == 0 || cw <= 22.0;
-                            XY anchor = center
-                                ? new XY(curX + cw * 0.5, curY - rh * 0.5)
-                                : new XY(curX + padX, curY - rh * 0.5);
-                            canvas.DrawText(
-                                wrapped,
-                                xf.Apply(anchor),
-                                th * scaleApprox,
-                                xf.ApplyAngle(0),
-                                col,
-                                center ? AttachmentPointType.MiddleCenter : AttachmentPointType.MiddleLeft,
-                                wf);
+            bool darkBg = canvas is SkiaCanvas raster && raster.HasDarkBackground;
+            RgbColor ResolveTableColor(ACadSharp.Color c, RgbColor fallback)
+            {
+                if (_monochromePlotActive || forcedColor.HasValue) return forcedColor ?? col;
+                if (c.IsByLayer || c.IsByBlock) return fallback;
+                if (c.IsTrueColor) return new RgbColor(c.R, c.G, c.B, col.A);
+                if (c.Index >= 1 && c.Index <= 255)
+                {
+                    var rgb = ACadSharp.Color.GetIndexRGB((byte)c.Index);
+                    if (!darkBg && rgb[0] == 255 && rgb[1] == 255 && rgb[2] == 255)
+                        return fallback;
+                    return new RgbColor(rgb[0], rgb[1], rgb[2], col.A);
+                }
+                return fallback;
+            }
+
+            IEnumerable<TableStyle.CellStyle> StyleChain(int r, int c)
+            {
+                var cell = GetCell(r, c);
+                if (cell?.StyleOverride != null) yield return cell.StyleOverride;
+                if (cell?.Style != null) yield return cell.Style;
+                var row = tbl.Rows[r];
+                if (row?.CellStyleOverride != null) yield return row.CellStyleOverride;
+                if (row?.CellStyle != null) yield return row.CellStyle;
+                var colObj = tbl.Columns[c];
+                if (colObj?.CellStyleOverride != null) yield return colObj.CellStyleOverride;
+                if (colObj?.CellStyle != null) yield return colObj.CellStyle;
+                if (tbl.CellStyleOverride != null) yield return tbl.CellStyleOverride;
+                if (tbl.Style != null)
+                {
+                    if (r == 0 && !tbl.Style.SuppressTitle && tbl.Style.TitleCellStyle != null)
+                        yield return tbl.Style.TitleCellStyle;
+                    else if (((!tbl.Style.SuppressTitle && r == 1) || (tbl.Style.SuppressTitle && r == 0)) && !tbl.Style.SuppressHeaderRow && tbl.Style.HeaderCellStyle != null)
+                        yield return tbl.Style.HeaderCellStyle;
+                    else if (tbl.Style.DataCellStyle != null)
+                        yield return tbl.Style.DataCellStyle;
+                    if (tbl.Style.TableCellStyle != null)
+                        yield return tbl.Style.TableCellStyle;
+                }
+            }
+
+            // 1. Cell background fills (draw first so borders and text appear crisply on top)
+            for (int r = 0; r < numRows; r++)
+            {
+                for (int c = 0; c < numCols; c++)
+                {
+                    int r0 = r, c0 = c, r1 = r, c1 = c;
+                    if (spanMap.TryGetValue((r, c), out var sp))
+                    {
+                        if (sp.r0 != r || sp.c0 != c) continue;
+                        r0 = sp.r0; c0 = sp.c0; r1 = sp.r1; c1 = sp.c1;
+                    }
+
+                    if (!_monochromePlotActive && !forcedColor.HasValue)
+                    {
+                        foreach (var cs in StyleChain(r0, c0))
+                        {
+                            if (cs.IsFillColorOn)
+                            {
+                                var bg = ResolveTableColor(cs.BackgroundColor, RgbColor.White);
+                                if (bg.R < 254 || bg.G < 254 || bg.B < 254)
+                                {
+                                    double xL = colX[c0], xR = colX[c1 + 1];
+                                    double yT = flowUp ? rowYTop[r1] : rowYTop[r0];
+                                    double yB = flowUp ? rowYBot[r0] : rowYBot[r1];
+                                    canvas.FillPolygon(new[]
+                                    {
+                                        tblXf.Apply(xL, yT),
+                                        tblXf.Apply(xR, yT),
+                                        tblXf.Apply(xR, yB),
+                                        tblXf.Apply(xL, yB)
+                                    }, null, bg);
+                                }
+                                break;
+                            }
                         }
-                        curX += cw;
                     }
                 }
-                curY -= rh;
+            }
+
+            // Helper to resolve border visibility, color, and lineweight for one edge
+            bool ResolveEdgeStyle(
+                TableStyle.CellBorder b1,
+                TableStyle.CellBorder b2,
+                double defaultLwMm,
+                out RgbColor edgeCol,
+                out double edgeLwMm)
+            {
+                edgeCol = col;
+                edgeLwMm = defaultLwMm;
+                bool inv1 = b1 != null && b1.IsInvisible;
+                bool inv2 = b2 != null && b2.IsInvisible;
+                if (inv1 && (b2 == null || inv2)) return false;
+                if (b1 != null && !b1.IsInvisible && b1.ApplyBorder)
+                {
+                    edgeCol = ResolveTableColor(b1.Color, col);
+                    int lwVal = (int)b1.LineWeight;
+                    if (lwVal > 0 && lwVal <= 211) edgeLwMm = lwVal / 100.0;
+                    return true;
+                }
+                if (b2 != null && !b2.IsInvisible && b2.ApplyBorder)
+                {
+                    edgeCol = ResolveTableColor(b2.Color, col);
+                    int lwVal = (int)b2.LineWeight;
+                    if (lwVal > 0 && lwVal <= 211) edgeLwMm = lwVal / 100.0;
+                    return true;
+                }
+                if (inv1 || inv2) return false;
+                return true;
+            }
+
+            TableStyle.CellBorder PickBorder(int r, int c, int side) // 0=Top, 1=Bottom, 2=Left, 3=Right
+            {
+                if (r < 0 || r >= numRows || c < 0 || c >= numCols) return null;
+                foreach (var cs in StyleChain(r, c))
+                {
+                    TableStyle.CellBorder b = side == 0 ? cs.TopBorder :
+                                              side == 1 ? cs.BottomBorder :
+                                              side == 2 ? cs.LeftBorder : cs.RightBorder;
+                    if (b != null) return b;
+                }
+                return null;
+            }
+
+            // 2. Horizontal edges (skip internal edges strictly inside a merged span)
+            for (int r = 0; r <= numRows; r++)
+            {
+                double y = flowUp ? (r == 0 ? rowYBot[0] : rowYTop[r - 1]) : (r == 0 ? rowYTop[0] : rowYBot[r - 1]);
+                double defLw = (r == 0 || r == numRows) ? 0.45 : (r == 1 ? 0.35 : 0.20);
+                for (int c = 0; c < numCols; c++)
+                {
+                    if (r > 0 && r < numRows &&
+                        spanMap.TryGetValue((r - 1, c), out var spA) &&
+                        spanMap.TryGetValue((r, c), out var spB) &&
+                        spA == spB)
+                        continue;
+
+                    var bAbove = flowUp ? PickBorder(r, c, 1) : PickBorder(r - 1, c, 1);
+                    var bBelow = flowUp ? PickBorder(r - 1, c, 0) : PickBorder(r, c, 0);
+                    if (ResolveEdgeStyle(bAbove, bBelow, defLw, out var eCol, out var eLw))
+                    {
+                        canvas.DrawPolyline(new[] { tblXf.Apply(colX[c], y), tblXf.Apply(colX[c + 1], y) }, false, eCol, eLw);
+                    }
+                }
+            }
+
+            // 3. Vertical edges (skip internal edges strictly inside a merged span)
+            for (int c = 0; c <= numCols; c++)
+            {
+                double x = colX[c];
+                double defLw = (c == 0 || c == numCols) ? 0.45 : 0.20;
+                for (int r = 0; r < numRows; r++)
+                {
+                    if (c > 0 && c < numCols &&
+                        spanMap.TryGetValue((r, c - 1), out var spL) &&
+                        spanMap.TryGetValue((r, c), out var spR) &&
+                        spL == spR)
+                        continue;
+
+                    double yT = rowYTop[r];
+                    double yB = rowYBot[r];
+                    var bLeft = PickBorder(r, c - 1, 3);
+                    var bRight = PickBorder(r, c, 2);
+                    if (ResolveEdgeStyle(bLeft, bRight, defLw, out var eCol, out var eLw))
+                    {
+                        canvas.DrawPolyline(new[] { tblXf.Apply(x, yT), tblXf.Apply(x, yB) }, false, eCol, eLw);
+                    }
+                }
+            }
+
+            // 4. Cell contents (respecting merged spans, margins, style cascade, 9 alignments, and rich MText)
+            for (int r = 0; r < numRows; r++)
+            {
+                for (int c = 0; c < numCols; c++)
+                {
+                    int r0 = r, c0 = c, r1 = r, c1 = c;
+                    if (spanMap.TryGetValue((r, c), out var sp))
+                    {
+                        if (sp.r0 != r || sp.c0 != c) continue;
+                        r0 = sp.r0; c0 = sp.c0; r1 = sp.r1; c1 = sp.c1;
+                    }
+
+                    var cell = GetCell(r0, c0);
+                    if (cell == null) continue;
+                    string rawTxt = DwgHelpers.ExtractCellText(cell);
+                    if (string.IsNullOrWhiteSpace(rawTxt)) continue;
+
+                    double xL = colX[c0], xR = colX[c1 + 1];
+                    double yT = flowUp ? rowYTop[r1] : rowYTop[r0];
+                    double yB = flowUp ? rowYBot[r0] : rowYBot[r1];
+                    double cw = Math.Abs(xR - xL);
+                    double rh = Math.Abs(yT - yB);
+
+                    double padX = Math.Max(0.8, Math.Min(2.2, cw * 0.08));
+                    double padY = Math.Max(0.6, Math.Min(1.8, rh * 0.12));
+                    double? styleTh = null;
+                    TextStyle cellTs = null;
+                    RgbColor txtCol = col;
+                    TableStyle.CellAlignmentType align = (r0 == 0 || cw <= 22.0) ? TableStyle.CellAlignmentType.MiddleCenter : TableStyle.CellAlignmentType.MiddleLeft;
+                    bool gotAlign = false, gotCol = false, gotPad = false;
+                    foreach (var cs in StyleChain(r0, c0))
+                    {
+                        if (!styleTh.HasValue && cs.TextHeight > 1e-4) styleTh = cs.TextHeight;
+                        if (cellTs == null && cs.TextStyle != null) cellTs = cs.TextStyle;
+                        if (!gotCol && (!cs.TextColor.IsByLayer || !cs.ContentColor.IsByLayer))
+                        {
+                            var tc = !cs.TextColor.IsByLayer ? cs.TextColor : cs.ContentColor;
+                            if (!tc.IsByBlock) { txtCol = ResolveTableColor(tc, col); gotCol = true; }
+                        }
+                        if (!gotAlign && cs.CellAlignment != TableStyle.CellAlignmentType.None) { align = cs.CellAlignment; gotAlign = true; }
+                        if (!gotPad && (cs.HorizontalMargin > 1e-4 || cs.VerticalMargin > 1e-4))
+                        {
+                            if (cs.HorizontalMargin > 1e-4) padX = Math.Min(cw * 0.3, cs.HorizontalMargin);
+                            if (cs.VerticalMargin > 1e-4) padY = Math.Min(rh * 0.3, cs.VerticalMargin);
+                            gotPad = true;
+                        }
+                    }
+
+                    var tStyle = TextMetrics.ResolveCadTextStyle(cellTs, rawTxt, 0.0);
+                    double th = styleTh ?? Math.Min(rh * 0.42, 2.8);
+                    double availW = Math.Max(2.0, cw - 2.0 * padX);
+                    double availH = Math.Max(1.2, rh - 2.0 * padY);
+
+                    AttachmentPointType att = AttachmentPointType.MiddleCenter;
+                    double ax = xL + cw * 0.5, ay = (yT + yB) * 0.5;
+                    switch (align)
+                    {
+                        case TableStyle.CellAlignmentType.TopLeft:      att = AttachmentPointType.TopLeft;      ax = xL + padX;      ay = yT - padY; break;
+                        case TableStyle.CellAlignmentType.TopCenter:    att = AttachmentPointType.TopCenter;    ax = xL + cw * 0.5;  ay = yT - padY; break;
+                        case TableStyle.CellAlignmentType.TopRight:     att = AttachmentPointType.TopRight;     ax = xR - padX;      ay = yT - padY; break;
+                        case TableStyle.CellAlignmentType.MiddleLeft:   att = AttachmentPointType.MiddleLeft;   ax = xL + padX;      ay = (yT + yB) * 0.5; break;
+                        case TableStyle.CellAlignmentType.MiddleCenter: att = AttachmentPointType.MiddleCenter; ax = xL + cw * 0.5;  ay = (yT + yB) * 0.5; break;
+                        case TableStyle.CellAlignmentType.MiddleRight:  att = AttachmentPointType.MiddleRight;  ax = xR - padX;      ay = (yT + yB) * 0.5; break;
+                        case TableStyle.CellAlignmentType.BottomLeft:   att = AttachmentPointType.BottomLeft;   ax = xL + padX;      ay = yB + padY; break;
+                        case TableStyle.CellAlignmentType.BottomCenter: att = AttachmentPointType.BottomCenter; ax = xL + cw * 0.5;  ay = yB + padY; break;
+                        case TableStyle.CellAlignmentType.BottomRight:  att = AttachmentPointType.BottomRight;  ax = xR - padX;      ay = yB + padY; break;
+                    }
+
+                    // If cell text contains rich MText formatting codes, render with MTextRichRenderer!
+                    var fakeMt = new MText
+                    {
+                        Value = rawTxt,
+                        Height = th,
+                        RectangleWidth = availW,
+                        AttachmentPoint = att,
+                        InsertPoint = new XYZ(ax, ay, 0)
+                    };
+                    if (cellTs != null)
+                        fakeMt.Style = cellTs;
+                    if (MTextRichRenderer.NeedsRichRenderer(fakeMt))
+                    {
+                        MTextRichRenderer.DrawRichMText(fakeMt, cellTs, canvas, tblXf, txtCol, _monochromePlotActive, viewFilter, ref drawn);
+                        continue;
+                    }
+
+                    double wf = (cellTs?.Width > 0.05) ? cellTs.Width : TextMetrics.DefaultWidthFactor;
+                    string plain = DwgHelpers.DecodeAutoCadControlCodes(DwgHelpers.GetMTextPlain(fakeMt));
+                    var cellFont = TrueTypeFontData.ResolveFont(tStyle.FontFamily, tStyle.FontFilename, tStyle.Bold, tStyle.Italic, out _, plain);
+                    var lines = TextMetrics.WrapTextToWidth(plain, availW, th, wf, cellFont);
+                    double blockH = th + Math.Max(0, lines.Count - 1) * th * TextMetrics.DefaultLineSpacing;
+                    if (blockH > availH && blockH > 1e-6)
+                    {
+                        th = Math.Max(0.8, th * (availH / blockH) * 0.95);
+                        lines = TextMetrics.WrapTextToWidth(plain, availW, th, wf, cellFont);
+                    }
+                    double maxW = lines.Count > 0 ? lines.Max(l => TextMetrics.MeasureLineWidth(l, th, wf, cellFont, includeSafetyMargin: false)) : 0.0;
+                    if (maxW > availW && maxW > 1e-6)
+                        wf = Math.Max(0.25, wf * (availW / maxW) * 0.96);
+
+                    canvas.DrawText(
+                        string.Join("\n", lines),
+                        tblXf.Apply(ax, ay),
+                        th * scaleApprox,
+                        tblXf.ApplyAngle(0.0),
+                        txtCol,
+                        att,
+                        wf,
+                        false,
+                        tStyle);
+                }
             }
             drawn++;
         }
 
-        private static void DrawProxyGraphics(Entity ent, ICanvas2D canvas, Xform2D xf, RgbColor col, double lwMm, ref int drawn)
+        private static void DrawMLineEntity(
+            MLine ml,
+            ICanvas2D canvas,
+            Xform2D xf,
+            Layer effLayer,
+            RgbColor col,
+            double lwMm,
+            double[] dashWorld,
+            double globalLtScale,
+            double scaleApprox,
+            ref int drawn)
         {
-            foreach (var pg in ent.ProxyGeometries)
+            if (ml?.Vertices == null || ml.Vertices.Count < 2) return;
+            var style = ml.Style;
+            var elems = style?.Elements?.ToList();
+            if (elems == null || elems.Count == 0)
             {
-                if (pg == null) continue;
-                var t = pg.GetType();
-                var ptsProp = t.GetProperty("Points") ?? t.GetProperty("Vertices");
-                if (ptsProp != null && ptsProp.GetValue(pg) is System.Collections.IEnumerable seq)
+                elems = new List<MLineStyle.Element>
                 {
-                    var pts = new List<XY>();
-                    foreach (var item in seq)
+                    new MLineStyle.Element { Offset = 0.5 },
+                    new MLineStyle.Element { Offset = -0.5 }
+                };
+            }
+
+            double mlScale = Math.Abs(ml.ScaleFactor) > 1e-6 ? ml.ScaleFactor : 1.0;
+            double maxOff = elems.Max(e => e.Offset);
+            double minOff = elems.Min(e => e.Offset);
+            double justShift = ml.Justification == MLineJustification.Top ? -maxOff
+                             : ml.Justification == MLineJustification.Bottom ? -minOff
+                             : 0.0;
+
+            bool isClosed = ml.Flags.HasFlag(MLineFlags.Closed) && ml.Vertices.Count >= 3;
+            int nVert = ml.Vertices.Count;
+
+            XY OffsetVertex(int vi, double elemOff)
+            {
+                var v = ml.Vertices[vi];
+                double effOff = (elemOff + justShift) * mlScale;
+                double mx = v.Miter.X, my = v.Miter.Y;
+                double mLen = Math.Sqrt(mx * mx + my * my);
+                if (mLen < 1e-6)
+                {
+                    double dx = v.Direction.X, dy = v.Direction.Y;
+                    double dLen = Math.Sqrt(dx * dx + dy * dy);
+                    if (dLen > 1e-6) { mx = -dy / dLen; my = dx / dLen; }
+                    else { mx = 0.0; my = 1.0; }
+                }
+                else
+                {
+                    mx /= mLen; my /= mLen;
+                }
+                return xf.Apply(v.Position.X + mx * effOff, v.Position.Y + my * effOff);
+            }
+
+            // Optional fill between outermost elements
+            if (style != null && style.Flags.HasFlag(MLineStyleFlags.FillOn) && elems.Count >= 2 && !_monochromePlotActive)
+            {
+                RgbColor fillCol = col;
+                if (style.FillColor.IsTrueColor)
+                    fillCol = new RgbColor(style.FillColor.R, style.FillColor.G, style.FillColor.B, col.A);
+                else if (style.FillColor.Index >= 1 && style.FillColor.Index <= 255)
+                {
+                    var rgb = ACadSharp.Color.GetIndexRGB((byte)style.FillColor.Index);
+                    fillCol = new RgbColor(rgb[0], rgb[1], rgb[2], col.A);
+                }
+
+                var ring = new List<XY>(nVert * 2);
+                for (int i = 0; i < nVert; i++) ring.Add(OffsetVertex(i, maxOff));
+                for (int i = nVert - 1; i >= 0; i--) ring.Add(OffsetVertex(i, minOff));
+                if (ring.Count >= 3)
+                    canvas.FillPolygon(ring, null, fillCol);
+            }
+
+            // Draw each parallel element
+            foreach (var el in elems)
+            {
+                RgbColor elCol = col;
+                if (!_monochromePlotActive)
+                {
+                    if (el.Color.IsTrueColor) elCol = new RgbColor(el.Color.R, el.Color.G, el.Color.B, col.A);
+                    else if (el.Color.Index >= 1 && el.Color.Index <= 255)
                     {
-                        if (item is XYZ p3) pts.Add(xf.Apply(p3.X, p3.Y));
-                        else if (item is XY p2) pts.Add(xf.Apply(p2.X, p2.Y));
-                    }
-                    if (pts.Count >= 2)
-                    {
-                        bool closed = t.Name.IndexOf("Polygon", StringComparison.OrdinalIgnoreCase) >= 0;
-                        canvas.DrawPolyline(pts, closed, col, lwMm);
-                        drawn++;
+                        var rgb = ACadSharp.Color.GetIndexRGB((byte)el.Color.Index);
+                        elCol = new RgbColor(rgb[0], rgb[1], rgb[2], col.A);
                     }
                 }
+                double[] elDash = el.LineType != null ? GostStandards.ResolveDashPatternUnits(ml, el.LineType, globalLtScale) : dashWorld;
+                var pts = new XY[nVert];
+                for (int i = 0; i < nVert; i++) pts[i] = OffsetVertex(i, el.Offset);
+                canvas.DrawPolyline(pts, isClosed, elCol, lwMm, elDash);
+            }
+
+            // Optional miter joints at interior vertices
+            if (style != null && style.Flags.HasFlag(MLineStyleFlags.DisplayJoints) && elems.Count >= 2)
+            {
+                for (int i = 1; i < nVert - 1; i++)
+                    canvas.DrawPolyline(new[] { OffsetVertex(i, minOff), OffsetVertex(i, maxOff) }, false, col, lwMm);
+            }
+
+            // Start & End caps
+            if (!isClosed && style != null && elems.Count >= 2)
+            {
+                void DrawCap(int vi, bool round, bool square)
+                {
+                    var pA = OffsetVertex(vi, minOff);
+                    var pB = OffsetVertex(vi, maxOff);
+                    if (square) canvas.DrawPolyline(new[] { pA, pB }, false, col, lwMm);
+                    if (round)
+                    {
+                        var mid = new XY((pA.X + pB.X) * 0.5, (pA.Y + pB.Y) * 0.5);
+                        double r = GeometryMath2D.Distance(pA, pB) * 0.5;
+                        if (r > 1e-4)
+                        {
+                            double a0 = Math.Atan2(pA.Y - mid.Y, pA.X - mid.X);
+                            bool outSign = vi == 0;
+                            var arcPts = GeometryMath2D.SampleArc(mid, r, a0, a0 + (outSign ? -Math.PI : Math.PI), !outSign, 16);
+                            canvas.DrawPolyline(arcPts, false, col, lwMm);
+                        }
+                    }
+                }
+                if (!ml.Flags.HasFlag(MLineFlags.NoStartCaps))
+                    DrawCap(0, style.Flags.HasFlag(MLineStyleFlags.StartRoundCap), style.Flags.HasFlag(MLineStyleFlags.StartSquareCap));
+                if (!ml.Flags.HasFlag(MLineFlags.NoEndCaps))
+                    DrawCap(nVert - 1, style.Flags.HasFlag(MLineStyleFlags.EndRoundCap), style.Flags.HasFlag(MLineStyleFlags.EndSquareCap));
+            }
+            drawn++;
+        }
+
+        private static void DrawPointEntity(
+            Point ptEnt,
+            Layer effLayer,
+            ICanvas2D canvas,
+            Xform2D xf,
+            RgbColor col,
+            double lwMm,
+            Box2D viewFilter,
+            double scaleApprox,
+            ref int drawn)
+        {
+            if (effLayer != null && effLayer.Name.Equals("Defpoints", StringComparison.OrdinalIgnoreCase))
+                return;
+
+            var doc = ptEnt.Document;
+            int pdmode = doc?.Header != null ? doc.Header.PointDisplayMode : 0;
+            double pdsize = doc?.Header != null ? doc.Header.PointDisplaySize : 0.0;
+            int baseMode = pdmode & 0x1F;
+            if (baseMode == 1 && (pdmode & 96) == 0) return; // invisible point
+
+            var p = xf.Apply(ptEnt.Location.X, ptEnt.Location.Y);
+            double viewH = viewFilter.IsValid ? viewFilter.Height : 200.0;
+            double r = pdsize > 1e-6 ? (pdsize * 0.5 * scaleApprox)
+                     : pdsize < -1e-6 ? (Math.Abs(pdsize) / 100.0 * viewH * 0.5)
+                     : Math.Max(0.4 * canvas.UnitsPerMm, viewH * 0.015);
+            double lw = Math.Max(0.13, Math.Min(0.35, lwMm));
+
+            if (baseMode == 0)
+            {
+                double dot = Math.Max(0.2 * canvas.UnitsPerMm, lw * canvas.UnitsPerMm * 0.8);
+                canvas.DrawPolyline(new[] { new XY(p.X - dot, p.Y), new XY(p.X + dot, p.Y) }, false, col, lw);
+            }
+            else if (baseMode == 2) // plus +
+            {
+                canvas.DrawPolyline(new[] { new XY(p.X - r, p.Y), new XY(p.X + r, p.Y) }, false, col, lw);
+                canvas.DrawPolyline(new[] { new XY(p.X, p.Y - r), new XY(p.X, p.Y + r) }, false, col, lw);
+            }
+            else if (baseMode == 3) // cross ×
+            {
+                double d = r * 0.7071;
+                canvas.DrawPolyline(new[] { new XY(p.X - d, p.Y - d), new XY(p.X + d, p.Y + d) }, false, col, lw);
+                canvas.DrawPolyline(new[] { new XY(p.X - d, p.Y + d), new XY(p.X + d, p.Y - d) }, false, col, lw);
+            }
+            else if (baseMode == 4) // vertical tick '
+            {
+                canvas.DrawPolyline(new[] { p, new XY(p.X, p.Y + r) }, false, col, lw);
+            }
+
+            if ((pdmode & 32) != 0) // circle
+            {
+                var cPts = GeometryMath2D.SampleArc(p, r, 0.0, Math.PI * 2.0, true, 20);
+                canvas.DrawPolyline(cPts, true, col, lw);
+            }
+            if ((pdmode & 64) != 0) // square
+            {
+                canvas.DrawPolyline(new[]
+                {
+                    new XY(p.X - r, p.Y - r),
+                    new XY(p.X + r, p.Y - r),
+                    new XY(p.X + r, p.Y + r),
+                    new XY(p.X - r, p.Y + r)
+                }, true, col, lw);
+            }
+            drawn++;
+        }
+
+        private static string DecodeGdtToleranceText(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            var s = System.Text.RegularExpressions.Regex.Replace(
+                raw,
+                @"\{\\F[^;]*gdt[^;]*;([^}]*)\}",
+                m =>
+                {
+                    var sb = new System.Text.StringBuilder();
+                    foreach (char ch in m.Groups[1].Value)
+                    {
+                        switch (char.ToLowerInvariant(ch))
+                        {
+                            case 'n': sb.Append('⌀'); break;
+                            case 'j': sb.Append('⌖'); break;
+                            case 'f': sb.Append('∥'); break;
+                            case 'b': sb.Append('⊥'); break;
+                            case 'a': sb.Append('∠'); break;
+                            case 'e': sb.Append('○'); break;
+                            case 'g': sb.Append('⌭'); break;
+                            case 'k': sb.Append('⌒'); break;
+                            case 'd': sb.Append('⌓'); break;
+                            case 'h': sb.Append('↗'); break;
+                            case 't': sb.Append('⌰'); break;
+                            case 'm': sb.Append('Ⓜ'); break;
+                            case 'l': sb.Append('Ⓛ'); break;
+                            case 's': sb.Append('Ⓢ'); break;
+                            case 'c': sb.Append('⏥'); break;
+                            case 'u': sb.Append('⏤'); break;
+                            case 'r': sb.Append('◎'); break;
+                            case 'i': sb.Append('⌯'); break;
+                            case 'p': sb.Append('Ⓟ'); break;
+                            default: sb.Append(ch); break;
+                        }
+                    }
+                    return sb.ToString();
+                },
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            return DwgHelpers.DecodeAutoCadControlCodes(DwgHelpers.GetMTextPlain(new MText { Value = s })).Trim();
+        }
+
+        private static void DrawToleranceEntity(
+            Tolerance tol,
+            ICanvas2D canvas,
+            Xform2D xf,
+            RgbColor col,
+            double lwMm,
+            double scaleApprox,
+            ref int drawn)
+        {
+            if (tol == null) return;
+            string raw = tol.Text ?? "";
+            if (string.IsNullOrWhiteSpace(raw)) return;
+
+            double dimScale = tol.Style?.ScaleFactor > 1e-4 ? tol.Style.ScaleFactor : 1.0;
+            double th = Math.Max(0.8, (tol.Style?.TextHeight > 1e-4 ? tol.Style.TextHeight : 2.5) * dimScale);
+            double rowH = th * 2.0;
+            double rot = (Math.Abs(tol.Direction.X) > 1e-6 || Math.Abs(tol.Direction.Y) > 1e-6)
+                ? Math.Atan2(tol.Direction.Y, tol.Direction.X)
+                : 0.0;
+            double cos = Math.Cos(rot), sin = Math.Sin(rot);
+            XY ToWorld(double lx, double ly) =>
+                xf.Apply(tol.InsertionPoint.X + lx * cos - ly * sin, tol.InsertionPoint.Y + lx * sin + ly * cos);
+
+            var rows = raw.Replace("\\P", "\n").Replace("\\p", "\n").Replace("\r\n", "\n").Split('\n');
+            double lw = Math.Max(0.15, Math.Min(0.35, lwMm));
+            for (int ri = 0; ri < rows.Length; ri++)
+            {
+                var cells = rows[ri].Split(new[] { "%%v", "%%V" }, StringSplitOptions.None);
+                double yTop = -ri * rowH;
+                double yBot = yTop - rowH;
+                double x = 0.0;
+                for (int ci = 0; ci < cells.Length; ci++)
+                {
+                    string txt = DecodeGdtToleranceText(cells[ci]);
+                    double w = Math.Max(rowH, TextMetrics.MeasureLineWidth(txt, th, TextMetrics.DefaultWidthFactor) + th * 1.1);
+                    canvas.DrawPolyline(new[]
+                    {
+                        ToWorld(x, yTop),
+                        ToWorld(x + w, yTop),
+                        ToWorld(x + w, yBot),
+                        ToWorld(x, yBot)
+                    }, true, col, lw);
+                    if (!string.IsNullOrWhiteSpace(txt))
+                    {
+                        canvas.DrawText(
+                            txt,
+                            ToWorld(x + w * 0.5, (yTop + yBot) * 0.5),
+                            th * scaleApprox,
+                            xf.ApplyAngle(rot),
+                            col,
+                            AttachmentPointType.MiddleCenter,
+                            TextMetrics.DefaultWidthFactor);
+                    }
+                    x += w;
+                }
+            }
+            drawn++;
+        }
+
+        private static void DrawShapeEntity(
+            Shape sh,
+            ICanvas2D canvas,
+            Xform2D xf,
+            RgbColor col,
+            double lwMm,
+            double scaleApprox,
+            ref int drawn)
+        {
+            if (sh == null) return;
+            var pos = xf.Apply(sh.InsertionPoint.X, sh.InsertionPoint.Y);
+            double worldSize = Math.Max(0.2, (sh.Size > 1e-4 ? sh.Size : 1.0) * scaleApprox);
+            string fn = sh.ShapeStyle?.Filename;
+            if (string.IsNullOrWhiteSpace(fn) && !string.IsNullOrWhiteSpace(sh.ShapeStyle?.Name))
+                fn = sh.ShapeStyle.Name + ".shx";
+
+            var shx = ShxFont.TryResolve(fn);
+            bool ok = shx != null && shx.TryDrawShapeByName(
+                canvas,
+                sh.ShapeStyle?.Name,
+                pos,
+                worldSize,
+                xf.ApplyAngle(sh.Rotation),
+                sh.RelativeXScale > 1e-4 ? sh.RelativeXScale : 1.0,
+                sh.ObliqueAngle,
+                col,
+                lwMm);
+            if (!ok)
+            {
+                double r = worldSize * 0.5;
+                canvas.DrawPolyline(new[] { new XY(pos.X - r, pos.Y - r), new XY(pos.X + r, pos.Y + r) }, false, col, lwMm);
+                canvas.DrawPolyline(new[] { new XY(pos.X - r, pos.Y + r), new XY(pos.X + r, pos.Y - r) }, false, col, lwMm);
+            }
+            drawn++;
+        }
+
+        private static void DrawInfiniteLineEntity(
+            XYZ origin,
+            XYZ dir,
+            bool isRay,
+            Entity ent,
+            BlockStroke stroke,
+            double globalLtScale,
+            double scaleApprox,
+            ICanvas2D canvas,
+            Xform2D xf,
+            RgbColor col,
+            double lwMm,
+            double[] dashWorld,
+            Box2D viewFilter,
+            ref int drawn)
+        {
+            var p0 = xf.Apply(origin.X, origin.Y);
+            var p1 = xf.Apply(origin.X + dir.X, origin.Y + dir.Y);
+            double dx = p1.X - p0.X, dy = p1.Y - p0.Y;
+            double len = Math.Sqrt(dx * dx + dy * dy);
+            if (len < 1e-9) return;
+            dx /= len; dy /= len;
+
+            Box2D box = viewFilter.IsValid
+                ? viewFilter.Inflate(Math.Max(1.0, viewFilter.Width * 0.05), Math.Max(1.0, viewFilter.Height * 0.05))
+                : new Box2D(p0.X - 500, p0.Y - 500, p0.X + 500, p0.Y + 500);
+
+            double tMin = isRay ? 0.0 : -1e12;
+            double tMax = 1e12;
+
+            bool ClipTest(double p, double q)
+            {
+                if (Math.Abs(p) < 1e-12) return q >= 0.0;
+                double t = q / p;
+                if (p < 0.0) { if (t > tMax) return false; if (t > tMin) tMin = t; }
+                else { if (t < tMin) return false; if (t < tMax) tMax = t; }
+                return true;
+            }
+
+            if (ClipTest(-dx, p0.X - box.MinX) &&
+                ClipTest(dx, box.MaxX - p0.X) &&
+                ClipTest(-dy, p0.Y - box.MinY) &&
+                ClipTest(dy, box.MaxY - p0.Y) &&
+                tMax >= tMin)
+            {
+                var a = new XY(p0.X + dx * tMin, p0.Y + dy * tMin);
+                var b = new XY(p0.X + dx * tMax, p0.Y + dy * tMax);
+                DrawStrokedCurve(new[] { a, b }, false, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
+                drawn++;
             }
         }
 
-        private static string WrapTextIfNeeded(string plain, double capHeight, double rectWidth, double widthFactor = TextMetrics.DefaultWidthFactor)
+        private static void DrawPdfUnderlayEntity(
+            PdfUnderlay pdf,
+            ICanvas2D canvas,
+            Xform2D xf,
+            RgbColor col,
+            double lwMm,
+            double colorFade,
+            string currentHostDir,
+            ref int drawn)
         {
-            if (string.IsNullOrEmpty(plain) || rectWidth <= capHeight * 1.4 || capHeight <= 1e-6)
+            if (pdf == null) return;
+            double sx = Math.Abs(pdf.XScale) > 1e-6 ? pdf.XScale : 1.0;
+            double sy = Math.Abs(pdf.YScale) > 1e-6 ? pdf.YScale : 1.0;
+            double cos = Math.Cos(pdf.Rotation), sin = Math.Sin(pdf.Rotation);
+            XY LocalToWorld(double lx, double ly)
+            {
+                double rx = lx * sx, ry = ly * sy;
+                return xf.Apply(pdf.InsertPoint.X + rx * cos - ry * sin, pdf.InsertPoint.Y + rx * sin + ry * cos);
+            }
+
+            string pdfFile = pdf.Definition?.File ?? "";
+            string pageStr = string.IsNullOrWhiteSpace(pdf.Definition?.Page) ? "1" : pdf.Definition.Page;
+            string resolved = "";
+            if (!string.IsNullOrWhiteSpace(pdfFile))
+            {
+                var ctx = XrefResolver.ActiveContext;
+                string hostDir = !string.IsNullOrEmpty(currentHostDir)
+                    ? currentHostDir
+                    : (!string.IsNullOrEmpty(ctx?.HostFilePath) ? Path.GetDirectoryName(ctx.HostFilePath) : "");
+                resolved = ctx != null ? ctx.LocateExternalFile(Path.GetFileNameWithoutExtension(pdfFile), pdfFile, hostDir) : pdfFile;
+                if (!File.Exists(resolved) && !string.IsNullOrEmpty(hostDir))
+                {
+                    string rel = Path.Combine(hostDir, pdfFile);
+                    if (File.Exists(rel)) resolved = rel;
+                }
+            }
+
+            double w = 210.0, h = 297.0;
+            if (!string.IsNullOrEmpty(resolved) && File.Exists(resolved))
+            {
+                try
+                {
+                    using (var pdoc = UglyToad.PdfPig.PdfDocument.Open(resolved))
+                    {
+                        int pIdx = int.TryParse(pageStr, out int pn) ? Math.Max(1, Math.Min(pdoc.NumberOfPages, pn)) : 1;
+                        var pg = pdoc.GetPage(pIdx);
+                        w = pg.Width / 72.0;  // AutoCAD default PDF underlay unit = inches
+                        h = pg.Height / 72.0;
+                    }
+                }
+                catch { }
+            }
+
+            double effFade = Math.Max(colorFade, Math.Min(0.8, pdf.Fade / 100.0));
+            RgbColor frameCol = ApplyWhiteFade(col, Math.Max(0.25, effFade));
+            List<XY> poly;
+            if (pdf.ClipBoundaryVertices != null && pdf.ClipBoundaryVertices.Count >= 3)
+            {
+                poly = pdf.ClipBoundaryVertices.Select(v => LocalToWorld(v.X, v.Y)).ToList();
+            }
+            else
+            {
+                poly = new List<XY>
+                {
+                    LocalToWorld(0, 0),
+                    LocalToWorld(w, 0),
+                    LocalToWorld(w, h),
+                    LocalToWorld(0, h)
+                };
+            }
+
+            canvas.DrawPolyline(poly, true, frameCol, Math.Max(0.13, lwMm * 0.7));
+            // Subtle diagonal & label so underlay presence/missing status is immediately clear
+            if (poly.Count >= 4)
+            {
+                canvas.DrawPolyline(new[] { poly[0], poly[2] }, false, ApplyWhiteFade(frameCol, 0.55), 0.10);
+                canvas.DrawPolyline(new[] { poly[1], poly[3] }, false, ApplyWhiteFade(frameCol, 0.55), 0.10);
+            }
+            double minX = poly.Min(p => p.X), maxX = poly.Max(p => p.X);
+            double minY = poly.Min(p => p.Y), maxY = poly.Max(p => p.Y);
+            double th = Math.Max(1.2, Math.Min((maxY - minY) * 0.08, 6.0));
+            string lbl = $"[PDF: {(string.IsNullOrWhiteSpace(pdfFile) ? "underlay" : Path.GetFileName(pdfFile))} p.{pageStr}]";
+            canvas.DrawText(lbl, new XY((minX + maxX) * 0.5, (minY + maxY) * 0.5), th, 0.0, frameCol, AttachmentPointType.MiddleCenter, 0.85);
+            drawn++;
+        }
+
+        private static void DrawFace3DEntity(Face3D f, ICanvas2D canvas, Xform2D xf, RgbColor col, double lwMm, double[] dashWorld, ref int drawn)
+        {
+            var p1 = xf.Apply(f.FirstCorner.X, f.FirstCorner.Y);
+            var p2 = xf.Apply(f.SecondCorner.X, f.SecondCorner.Y);
+            var p3 = xf.Apply(f.ThirdCorner.X, f.ThirdCorner.Y);
+            var p4 = xf.Apply(f.FourthCorner.X, f.FourthCorner.Y);
+            bool isTri = GeometryMath2D.Distance(p3, p4) < 1e-6;
+
+            if (!f.Flags.HasFlag(InvisibleEdgeFlags.First))
+                canvas.DrawPolyline(new[] { p1, p2 }, false, col, lwMm, dashWorld);
+            if (!f.Flags.HasFlag(InvisibleEdgeFlags.Second))
+                canvas.DrawPolyline(new[] { p2, p3 }, false, col, lwMm, dashWorld);
+            if (!isTri && !f.Flags.HasFlag(InvisibleEdgeFlags.Third))
+                canvas.DrawPolyline(new[] { p3, p4 }, false, col, lwMm, dashWorld);
+            if (!f.Flags.HasFlag(InvisibleEdgeFlags.Fourth))
+                canvas.DrawPolyline(new[] { isTri ? p3 : p4, p1 }, false, col, lwMm, dashWorld);
+            drawn++;
+        }
+
+        private static void DrawPolyfaceMeshEntity(PolyfaceMesh pfm, ICanvas2D canvas, Xform2D xf, RgbColor col, double lwMm, double[] dashWorld, ref int drawn)
+        {
+            if (pfm?.Vertices == null || pfm.Faces == null) return;
+            var verts = pfm.Vertices.ToList();
+            if (verts.Count == 0) return;
+            var idxs = new List<int>(4);
+            foreach (var face in pfm.Faces)
+            {
+                if (face == null) continue;
+                idxs.Clear();
+                if (face.Index1 != 0) idxs.Add(face.Index1);
+                if (face.Index2 != 0) idxs.Add(face.Index2);
+                if (face.Index3 != 0) idxs.Add(face.Index3);
+                if (face.Index4 != 0) idxs.Add(face.Index4);
+                int n = idxs.Count;
+                if (n < 2) continue;
+                for (int i = 0; i < n; i++)
+                {
+                    int rawA = idxs[i];
+                    if (rawA < 0) continue; // negative index marks invisible edge in DXF spec
+                    int rawB = idxs[(i + 1) % n];
+                    int a = Math.Abs(rawA) - 1;
+                    int b = Math.Abs(rawB) - 1;
+                    if (a >= 0 && a < verts.Count && b >= 0 && b < verts.Count)
+                    {
+                        var pa = xf.Apply(verts[a].Location.X, verts[a].Location.Y);
+                        var pb = xf.Apply(verts[b].Location.X, verts[b].Location.Y);
+                        canvas.DrawPolyline(new[] { pa, pb }, false, col, lwMm, dashWorld);
+                    }
+                }
+            }
+            drawn++;
+        }
+
+        private static void DrawPolygonMeshEntity(PolygonMesh pgm, ICanvas2D canvas, Xform2D xf, RgbColor col, double lwMm, double[] dashWorld, ref int drawn)
+        {
+            if (pgm?.Vertices == null) return;
+            var verts = pgm.Vertices.ToList();
+            int m = pgm.MVertexCount;
+            int n = pgm.NVertexCount;
+            if (m <= 0 || n <= 0 || verts.Count < m * n) return;
+            bool closeM = pgm.Flags.HasFlag(PolylineFlags.ClosedPolylineOrClosedPolygonMeshInM);
+            bool closeN = pgm.Flags.HasFlag(PolylineFlags.ClosedPolygonMeshInN);
+
+            for (int i = 0; i < m; i++)
+            {
+                var row = new XY[n];
+                for (int j = 0; j < n; j++)
+                    row[j] = xf.Apply(verts[i * n + j].Location.X, verts[i * n + j].Location.Y);
+                canvas.DrawPolyline(row, closeN, col, lwMm, dashWorld);
+            }
+            for (int j = 0; j < n; j++)
+            {
+                var colPts = new XY[m];
+                for (int i = 0; i < m; i++)
+                    colPts[i] = xf.Apply(verts[i * n + j].Location.X, verts[i * n + j].Location.Y);
+                canvas.DrawPolyline(colPts, closeM, col, lwMm, dashWorld);
+            }
+            drawn++;
+        }
+
+        private static void DrawMeshEntity(Mesh mesh, ICanvas2D canvas, Xform2D xf, RgbColor col, double lwMm, double[] dashWorld, ref int drawn)
+        {
+            if (mesh?.Vertices == null || mesh.Vertices.Count == 0) return;
+            int vc = mesh.Vertices.Count;
+            if (mesh.Faces != null && mesh.Faces.Count > 0)
+            {
+                foreach (var face in mesh.Faces)
+                {
+                    if (face == null || face.Length < 2) continue;
+                    var pts = new List<XY>(face.Length);
+                    foreach (int idx in face)
+                    {
+                        if (idx >= 0 && idx < vc)
+                            pts.Add(xf.Apply(mesh.Vertices[idx].X, mesh.Vertices[idx].Y));
+                    }
+                    if (pts.Count >= 2)
+                        canvas.DrawPolyline(pts, pts.Count >= 3, col, lwMm, dashWorld);
+                }
+            }
+            else if (mesh.Edges != null && mesh.Edges.Count > 0)
+            {
+                foreach (var edge in mesh.Edges)
+                {
+                    if (edge.Start >= 0 && edge.Start < vc && edge.End >= 0 && edge.End < vc)
+                    {
+                        var pa = xf.Apply(mesh.Vertices[edge.Start].X, mesh.Vertices[edge.Start].Y);
+                        var pb = xf.Apply(mesh.Vertices[edge.End].X, mesh.Vertices[edge.End].Y);
+                        canvas.DrawPolyline(new[] { pa, pb }, false, col, lwMm, dashWorld);
+                    }
+                }
+            }
+            drawn++;
+        }
+
+        private static void DrawProxyGraphics(Entity ent, ICanvas2D canvas, Xform2D xf, RgbColor col, double lwMm, Box2D viewFilter, ref int drawn)
+        {
+            ProxyGraphicsRenderer.Draw(ent, canvas, xf, col, lwMm, viewFilter, _monochromePlotActive, ref drawn);
+        }
+
+        private static string WrapTextIfNeeded(
+            string plain,
+            double capHeight,
+            double rectWidth,
+            double widthFactor = TextMetrics.DefaultWidthFactor,
+            TrueTypeFontData fontOverride = null)
+        {
+            if (string.IsNullOrEmpty(plain) || rectWidth <= capHeight * 1.1 || capHeight <= 1e-6)
                 return plain;
 
             // Avoid re-wrapping if every existing line already fits within rectWidth (with 2% tolerance)
@@ -3826,7 +5289,7 @@ namespace AiDwgCore
             bool allFit = true;
             foreach (var l in existingLines)
             {
-                if (TextMetrics.MeasureLineWidth(l, capHeight, widthFactor) > rectWidth * 1.02)
+                if (TextMetrics.MeasureLineWidth(l, capHeight, widthFactor, fontOverride) > rectWidth * 1.02)
                 {
                     allFit = false;
                     break;
@@ -3834,7 +5297,7 @@ namespace AiDwgCore
             }
             if (allFit) return string.Join("\n", existingLines);
 
-            var outLines = TextMetrics.WrapTextToWidth(plain, rectWidth, capHeight, widthFactor);
+            var outLines = TextMetrics.WrapTextToWidth(plain, rectWidth, capHeight, widthFactor, fontOverride);
             return string.Join("\n", outLines);
         }
 

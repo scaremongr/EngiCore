@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
+using System.Text.RegularExpressions;
 using ACadSharp.Entities;
+using ACadSharp.Tables;
 using AiDwgCore.Rendering;
 using AiDwgCore.Spatial;
 using CSMath;
@@ -10,14 +13,35 @@ namespace AiDwgCore.Core
 {
     /// <summary>
     /// Single source of truth for Cyrillic/Latin CAD text measurement, word wrapping,
-    /// DXF TextEntity/AttributeEntity alignment resolution (InsertPoint vs AlignmentPoint,
-    /// Aligned/Fit modes), and world-space text bounding boxes — shared identically across
-    /// GostTableGenerator, GostSheetGenerator, DwgRenderer, GeometryMath2D, and self-tests.
+    /// CAD TextStyle / MText inline formatting extraction, DXF TextEntity/AttributeEntity
+    /// alignment resolution (InsertPoint vs AlignmentPoint, Aligned/Fit modes), and
+    /// world-space text bounding boxes — shared identically across GostTableGenerator,
+    /// GostSheetGenerator, DwgRenderer, GeometryMath2D, and self-tests.
     /// </summary>
     internal static class TextMetrics
     {
         public const double DefaultLineSpacing = 1.45;
         public const double DefaultWidthFactor = 0.85;
+
+        private static readonly Regex MTextFontLongRegex = new Regex(
+            @"\\f([^|;]+)(?:\|([^;]*))?;",
+            RegexOptions.Compiled);
+
+        private static readonly Regex MTextFontShortRegex = new Regex(
+            @"\\F([^;]+);",
+            RegexOptions.Compiled);
+
+        private static readonly Regex MTextHeightRegex = new Regex(
+            @"\\H([0-9]+(?:[.,][0-9]+)?)([xX])?;",
+            RegexOptions.Compiled);
+
+        private static readonly Regex MTextWidthRegex = new Regex(
+            @"\\W([0-9]+(?:[.,][0-9]+)?)([xX])?;",
+            RegexOptions.Compiled);
+
+        private static readonly Regex MTextObliqueRegex = new Regex(
+            @"\\Q(-?[0-9]+(?:[.,][0-9]+)?);",
+            RegexOptions.Compiled);
 
         private static readonly Lazy<TrueTypeFontData> SharedFont =
             new Lazy<TrueTypeFontData>(TrueTypeFontData.TryLoadSystemFont);
@@ -30,25 +54,190 @@ namespace AiDwgCore.Core
             get
             {
                 var f = SharedFont.Value;
-                if (f != null && f.CapHeight > 100 && f.UnitsPerEm > 100)
-                    return Math.Max(1.15, Math.Min(1.65, (double)f.UnitsPerEm / f.CapHeight));
-                return 1.38;
+                return f != null ? f.CapToEmRatio : 1.38;
             }
         }
 
         /// <summary>
-        /// Accurate width of a single line in world units (matching TrueType / GDI+ / PDF metrics
-        /// with a small 5% conservative margin for italic overhang & kerning).
+        /// Extracts Windows TrueType font family name and Bold/Italic flags from a CAD TextStyle
+        /// (checking ExtendedData["ACAD"] codes 1000/1071, TextStyle.TrueType FontFlags, Filename,
+        /// and ObliqueAngle), plus optional MText inline overrides (\f, \F, \Q).
         /// </summary>
-        public static double MeasureLineWidth(string line, double capHeight, double widthFactor = DefaultWidthFactor)
+        public static TextRenderStyle ResolveCadTextStyle(
+            TextStyle ts,
+            string rawMText = null,
+            double entityObliqueRad = 0.0)
+        {
+            var res = TextRenderStyle.Default;
+
+            if (ts != null)
+            {
+                res.FontFilename = (ts.Filename ?? "").Trim();
+                res.Bold = ts.TrueType.HasFlag(FontFlags.Bold);
+                res.Italic = ts.TrueType.HasFlag(FontFlags.Italic);
+                if (Math.Abs(ts.ObliqueAngle) > 1e-4)
+                    res.ObliqueAngleRad = ts.ObliqueAngle;
+
+                // Read AutoCAD ExtendedData ("ACAD") TrueType font specification:
+                // group 1000 = Windows font family name (e.g. "GOST type A", "Times New Roman")
+                // group 1071 = bit flags (0x02000000 = Bold, 0x01000000 = Italic)
+                try
+                {
+                    if (ts.ExtendedData != null && ts.ExtendedData.TryGet("ACAD", out var xdata) && xdata?.Records != null)
+                    {
+                        foreach (var rec in xdata.Records)
+                        {
+                            if (rec == null || rec.RawValue == null) continue;
+                            int code = (int)rec.Code;
+                            if (code == 1000 && string.IsNullOrWhiteSpace(res.FontFamily))
+                            {
+                                string fam = rec.RawValue.ToString()?.Trim();
+                                if (!string.IsNullOrEmpty(fam))
+                                    res.FontFamily = fam;
+                            }
+                            else if (code == 1071)
+                            {
+                                try
+                                {
+                                    int flags = Convert.ToInt32(rec.RawValue, CultureInfo.InvariantCulture);
+                                    if ((flags & 0x02000000) != 0) res.Bold = true;
+                                    if ((flags & 0x01000000) != 0) res.Italic = true;
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                // If FontFamily wasn't set via XData, infer from Filename when it is a TTF/OTF or bare family name
+                if (string.IsNullOrWhiteSpace(res.FontFamily) && !string.IsNullOrWhiteSpace(res.FontFilename))
+                {
+                    if (!res.FontFilename.EndsWith(".shx", StringComparison.OrdinalIgnoreCase))
+                        res.FontFamily = System.IO.Path.GetFileNameWithoutExtension(res.FontFilename);
+                }
+            }
+
+            if (Math.Abs(entityObliqueRad) > 1e-4)
+                res.ObliqueAngleRad = entityObliqueRad;
+
+            // Parse inline MText overrides (\fFontName|b1|i1|...;, \FFontFile;, \Qangle;)
+            if (!string.IsNullOrEmpty(rawMText) && rawMText.IndexOf('\\') >= 0)
+            {
+                var fm = MTextFontLongRegex.Match(rawMText);
+                if (fm.Success)
+                {
+                    string fam = fm.Groups[1].Value.Trim();
+                    if (!string.IsNullOrEmpty(fam))
+                        res.FontFamily = fam;
+                    string opts = fm.Groups[2].Value;
+                    if (!string.IsNullOrEmpty(opts))
+                    {
+                        foreach (var part in opts.Split('|'))
+                        {
+                            if (part.Length >= 2)
+                            {
+                                char k = char.ToLowerInvariant(part[0]);
+                                string v = part.Substring(1).Trim();
+                                if (k == 'b') res.Bold = (v != "0");
+                                else if (k == 'i') res.Italic = (v != "0");
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    var sm = MTextFontShortRegex.Match(rawMText);
+                    if (sm.Success)
+                    {
+                        string fval = sm.Groups[1].Value.Trim();
+                        if (!string.IsNullOrEmpty(fval))
+                        {
+                            res.FontFilename = fval;
+                            if (!fval.EndsWith(".shx", StringComparison.OrdinalIgnoreCase))
+                                res.FontFamily = System.IO.Path.GetFileNameWithoutExtension(fval);
+                        }
+                    }
+                }
+
+                var qm = MTextObliqueRegex.Match(rawMText);
+                if (qm.Success &&
+                    double.TryParse(qm.Groups[1].Value.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double qDeg))
+                {
+                    res.ObliqueAngleRad = qDeg * Math.PI / 180.0;
+                }
+            }
+
+            return res;
+        }
+
+        /// <summary>
+        /// Extracts full effective formatting for an MText entity (including inline \f, \F, \H, \W, \Q,
+        /// line spacing, and wrapping width).
+        /// </summary>
+        public static void ExtractMTextFormatting(
+            MText mt,
+            out TextRenderStyle style,
+            out double effectiveHeight,
+            out double effectiveWidthFactor,
+            out double effectiveWrapWidth)
+        {
+            string raw = mt?.Value ?? "";
+            style = ResolveCadTextStyle(mt?.Style, raw, 0.0);
+
+            double baseH = (mt != null && mt.Height > 1e-4)
+                ? mt.Height
+                : (mt?.Style != null && mt.Style.Height > 1e-4 ? mt.Style.Height : 2.5);
+            effectiveHeight = baseH;
+
+            if (!string.IsNullOrEmpty(raw) && raw.IndexOf("\\H", StringComparison.Ordinal) >= 0)
+            {
+                var hm = MTextHeightRegex.Match(raw);
+                if (hm.Success &&
+                    double.TryParse(hm.Groups[1].Value.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double hVal) &&
+                    hVal > 1e-4)
+                {
+                    if (hm.Groups[2].Success) // relative multiplier e.g. \H0.8x;
+                        effectiveHeight = Math.Max(0.2, baseH * Math.Max(0.15, Math.Min(5.0, hVal)));
+                    else
+                        effectiveHeight = Math.Max(0.2, hVal);
+                }
+            }
+
+            effectiveWidthFactor = ExtractMTextWidthFactor(mt);
+
+            if (mt != null && mt.LineSpacing > 0.25 && mt.LineSpacing <= 4.0)
+                style.LineSpacingFactor = Math.Max(0.95, Math.Min(3.5, DefaultLineSpacing * mt.LineSpacing));
+
+            effectiveWrapWidth = 0.0;
+            if (mt != null)
+            {
+                if (mt.RectangleWidth > 1e-4)
+                    effectiveWrapWidth = mt.RectangleWidth;
+                else if (mt.HasColumns && mt.ColumnData != null && mt.ColumnData.Width > 1e-4)
+                    effectiveWrapWidth = mt.ColumnData.Width;
+            }
+        }
+
+        /// <summary>
+        /// Accurate width of a single line in world units (matching TrueType / Skia / PDF metrics
+        /// for the given font, with an optional conservative 6% margin for wrapping/collision safety).
+        /// </summary>
+        public static double MeasureLineWidth(
+            string line,
+            double capHeight,
+            double widthFactor = DefaultWidthFactor,
+            TrueTypeFontData fontOverride = null,
+            bool includeSafetyMargin = true)
         {
             if (string.IsNullOrEmpty(line) || capHeight <= 1e-9) return 0.0;
-            double wf = Math.Max(0.45, Math.Min(1.5, widthFactor > 0.05 ? widthFactor : DefaultWidthFactor));
-            var f = SharedFont.Value;
+            double wf = Math.Max(0.15, Math.Min(3.0, widthFactor > 0.05 ? widthFactor : DefaultWidthFactor));
+            var f = fontOverride ?? SharedFont.Value;
+            double margin = includeSafetyMargin ? 1.06 : 1.0;
 
             if (f != null)
             {
-                double emSize = capHeight * CapToEmRatio;
+                double emSize = capHeight * f.CapToEmRatio;
                 double sum1000 = 0.0;
                 foreach (char ch in line)
                 {
@@ -56,15 +245,14 @@ namespace AiDwgCore.Core
                     if (gid == 0 && ch != ' ') gid = f.GetGlyphId('?');
                     sum1000 += f.GetPdfWidth1000(gid);
                 }
-                // Include 6% safety margin for GDI+ ClearType / italic overhang vs TrueType advance width
-                return (sum1000 / 1000.0) * emSize * wf * 1.06;
+                return (sum1000 / 1000.0) * emSize * wf * margin;
             }
 
             // Fallback per-character advance table (conservative for Cyrillic + Latin)
             double sum = 0.0;
             foreach (char ch in line)
                 sum += EstimateCharFactor(ch);
-            return sum * capHeight * wf * 1.06;
+            return sum * capHeight * wf * margin;
         }
 
         private static double EstimateCharFactor(char ch)
@@ -97,7 +285,8 @@ namespace AiDwgCore.Core
             string text,
             double availWidth,
             double capHeight,
-            double widthFactor = DefaultWidthFactor)
+            double widthFactor = DefaultWidthFactor,
+            TrueTypeFontData fontOverride = null)
         {
             var res = new List<string>();
             if (string.IsNullOrWhiteSpace(text)) return res;
@@ -114,7 +303,7 @@ namespace AiDwgCore.Core
             {
                 string para = rawPara.Trim();
                 if (para.Length == 0) continue;
-                if (MeasureLineWidth(para, capHeight, widthFactor) <= availWidth)
+                if (MeasureLineWidth(para, capHeight, widthFactor, fontOverride) <= availWidth)
                 {
                     res.Add(para);
                     continue;
@@ -126,29 +315,29 @@ namespace AiDwgCore.Core
                 {
                     if (cur.Length == 0)
                     {
-                        if (MeasureLineWidth(word, capHeight, widthFactor) <= availWidth)
+                        if (MeasureLineWidth(word, capHeight, widthFactor, fontOverride) <= availWidth)
                         {
                             cur = word;
                         }
                         else
                         {
-                            AppendBrokenToken(word, availWidth, capHeight, widthFactor, res, out cur);
+                            AppendBrokenToken(word, availWidth, capHeight, widthFactor, fontOverride, res, out cur);
                         }
                     }
                     else
                     {
                         string cand = cur + " " + word;
-                        if (MeasureLineWidth(cand, capHeight, widthFactor) <= availWidth)
+                        if (MeasureLineWidth(cand, capHeight, widthFactor, fontOverride) <= availWidth)
                         {
                             cur = cand;
                         }
                         else
                         {
                             res.Add(cur);
-                            if (MeasureLineWidth(word, capHeight, widthFactor) <= availWidth)
+                            if (MeasureLineWidth(word, capHeight, widthFactor, fontOverride) <= availWidth)
                                 cur = word;
                             else
-                                AppendBrokenToken(word, availWidth, capHeight, widthFactor, res, out cur);
+                                AppendBrokenToken(word, availWidth, capHeight, widthFactor, fontOverride, res, out cur);
                         }
                     }
                 }
@@ -159,6 +348,7 @@ namespace AiDwgCore.Core
 
         private static void AppendBrokenToken(
             string token, double availWidth, double capHeight, double widthFactor,
+            TrueTypeFontData fontOverride,
             List<string> lines, out string remainder)
         {
             // Try clean split points ('-', '/', '.', '_') before mid-word hard breaks
@@ -171,7 +361,7 @@ namespace AiDwgCore.Core
                 for (int end = pos + 1; end <= token.Length; end++)
                 {
                     string sub = token.Substring(pos, end - pos);
-                    if (MeasureLineWidth(sub, capHeight, widthFactor) <= availWidth)
+                    if (MeasureLineWidth(sub, capHeight, widthFactor, fontOverride) <= availWidth)
                     {
                         bestEnd = end;
                         char lastCh = token[end - 1];
@@ -198,7 +388,8 @@ namespace AiDwgCore.Core
             string text,
             double capHeight,
             double widthFactor = DefaultWidthFactor,
-            double lineSpacing = DefaultLineSpacing)
+            double lineSpacing = DefaultLineSpacing,
+            TrueTypeFontData fontOverride = null)
         {
             if (string.IsNullOrWhiteSpace(text) || capHeight <= 1e-9)
                 return (0.0, 0.0, Array.Empty<string>());
@@ -207,7 +398,7 @@ namespace AiDwgCore.Core
             double maxW = 0.0;
             foreach (var l in lines)
             {
-                double w = MeasureLineWidth(l, capHeight, widthFactor);
+                double w = MeasureLineWidth(l, capHeight, widthFactor, fontOverride);
                 if (w > maxW) maxW = w;
             }
             double totalH = capHeight + Math.Max(0, lines.Length - 1) * capHeight * lineSpacing;
@@ -215,9 +406,7 @@ namespace AiDwgCore.Core
         }
 
         /// <summary>
-        /// Computes the exact DXF/DWG world anchor, attachment point, height, widthFactor, and rotation
-        /// for any TextEntity or AttributeEntity (including Left+Baseline, Center/Right/Middle,
-        /// Top/Middle/Bottom, Aligned, and Fit modes).
+        /// Backwards-compatible overload of ResolveTextEntityPlacement.
         /// </summary>
         public static void ResolveTextEntityPlacement(
             TextEntity te,
@@ -228,10 +417,46 @@ namespace AiDwgCore.Core
             out double worldWidthFactor,
             out double worldRotationRad)
         {
-            double scaleApprox = xf.ScaleApprox;
-            double baseH = Math.Max(1e-4, te.Height);
-            double baseWf = te.WidthFactor > 0.05 ? te.WidthFactor : DefaultWidthFactor;
-            string val = te.Value ?? "";
+            ResolveTextEntityPlacement(
+                te, xf,
+                out worldAnchor, out attachment,
+                out worldCapHeight, out worldWidthFactor, out worldRotationRad,
+                out _);
+        }
+
+        /// <summary>
+        /// Computes the exact DXF/DWG world anchor, attachment point, height, widthFactor, rotation,
+        /// and resolved TextRenderStyle for any TextEntity or AttributeEntity (including Left+Baseline,
+        /// Center/Right/Middle, Top/Middle/Bottom, Aligned, and Fit modes).
+        /// </summary>
+        public static void ResolveTextEntityPlacement(
+            TextEntity te,
+            Xform2D xf,
+            out XY worldAnchor,
+            out AttachmentPointType attachment,
+            out double worldCapHeight,
+            out double worldWidthFactor,
+            out double worldRotationRad,
+            out TextRenderStyle resolvedStyle)
+        {
+            double scaleX = Math.Sqrt(xf.M11 * xf.M11 + xf.M21 * xf.M21);
+            double scaleY = Math.Sqrt(xf.M12 * xf.M12 + xf.M22 * xf.M22);
+            if (scaleX < 1e-9) scaleX = xf.ScaleApprox;
+            if (scaleY < 1e-9) scaleY = xf.ScaleApprox;
+            double aspectRatio = scaleY > 1e-9 ? (scaleX / scaleY) : 1.0;
+
+            double baseH = te.Height > 1e-4
+                ? te.Height
+                : (te.Style != null && te.Style.Height > 1e-4 ? te.Style.Height : 2.5);
+            double baseWf = te.WidthFactor > 0.05
+                ? te.WidthFactor
+                : (te.Style != null && te.Style.Width > 0.05 ? te.Style.Width : DefaultWidthFactor);
+            string val = DwgHelpers.DecodeAutoCadControlCodes(te.Value ?? "");
+
+            resolvedStyle = ResolveCadTextStyle(te.Style, null, te.ObliqueAngle);
+            var resolvedFont = TrueTypeFontData.ResolveFont(
+                resolvedStyle.FontFamily, resolvedStyle.FontFilename,
+                resolvedStyle.Bold, resolvedStyle.Italic, out _, val);
 
             bool hasSecondPt = Math.Abs(te.AlignmentPoint.X) > 1e-6 || Math.Abs(te.AlignmentPoint.Y) > 1e-6;
             bool isAligned = te.HorizontalAlignment == TextHorizontalAlignment.Aligned;
@@ -239,28 +464,32 @@ namespace AiDwgCore.Core
 
             if ((isAligned || isFit) && hasSecondPt)
             {
-                var p1 = new XY(te.InsertPoint.X, te.InsertPoint.Y);
-                var p2 = new XY(te.AlignmentPoint.X, te.AlignmentPoint.Y);
-                double span = GeometryMath2D.Distance(p1, p2);
-                if (span > 1e-4)
+                var p1 = xf.Apply(te.InsertPoint.X, te.InsertPoint.Y);
+                var p2 = xf.Apply(te.AlignmentPoint.X, te.AlignmentPoint.Y);
+                double spanWorld = GeometryMath2D.Distance(p1, p2);
+                if (spanWorld > 1e-4)
                 {
                     var mid = new XY((p1.X + p2.X) * 0.5, (p1.Y + p2.Y) * 0.5);
                     double ang = Math.Atan2(p2.Y - p1.Y, p2.X - p1.X);
-                    double natW = Math.Max(1e-4, MeasureLineWidth(val, baseH, baseWf));
-                    double ratio = span / natW;
+                    double worldBaseH = baseH * scaleY;
+                    var shxFont = ShxFont.TryResolve(resolvedStyle.FontFilename);
+                    double natW = (shxFont != null && shxFont.SupportsText(val))
+                        ? Math.Max(1e-4, shxFont.MeasureLineWidth(val, worldBaseH, baseWf))
+                        : Math.Max(1e-4, MeasureLineWidth(val, worldBaseH, baseWf, resolvedFont, includeSafetyMargin: false));
+                    double ratio = spanWorld / natW;
 
-                    worldAnchor = xf.Apply(mid);
+                    worldAnchor = mid;
                     attachment = AttachmentPointType.BottomCenter;
-                    worldRotationRad = xf.ApplyAngle(ang);
+                    worldRotationRad = ang;
                     if (isAligned)
                     {
-                        worldCapHeight = baseH * ratio * scaleApprox;
+                        worldCapHeight = worldBaseH * ratio;
                         worldWidthFactor = baseWf;
                     }
-                    else // Fit: keep height, stretch/compress widthFactor
+                    else // Fit: keep height, stretch/compress widthFactor precisely to span
                     {
-                        worldCapHeight = baseH * scaleApprox;
-                        worldWidthFactor = Math.Max(0.35, Math.Min(2.0, baseWf * ratio));
+                        worldCapHeight = worldBaseH;
+                        worldWidthFactor = Math.Max(0.15, Math.Min(3.0, baseWf * ratio));
                     }
                     return;
                 }
@@ -279,8 +508,8 @@ namespace AiDwgCore.Core
 
             worldAnchor = xf.Apply(rawAnchor);
             attachment = GeometryMath2D.MapTextAlignToAttachment(te.HorizontalAlignment, te.VerticalAlignment);
-            worldCapHeight = baseH * scaleApprox;
-            worldWidthFactor = baseWf;
+            worldCapHeight = baseH * scaleY;
+            worldWidthFactor = Math.Max(0.15, Math.Min(3.0, baseWf * aspectRatio));
             worldRotationRad = xf.ApplyAngle(te.Rotation);
         }
 
@@ -294,20 +523,23 @@ namespace AiDwgCore.Core
             double widthFactor,
             double rotationRad,
             AttachmentPointType attachment,
-            double wrapWidth = 0.0)
+            double wrapWidth = 0.0,
+            TrueTypeFontData fontOverride = null,
+            double lineSpacing = DefaultLineSpacing)
         {
             if (string.IsNullOrWhiteSpace(text) || capHeight <= 1e-9)
                 return new Obb2D(worldAnchor, 0.0, 0.0, rotationRad);
 
             double wf = widthFactor > 0.05 ? widthFactor : DefaultWidthFactor;
+            double ls = lineSpacing > 0.25 ? lineSpacing : DefaultLineSpacing;
             string effective = text.Replace("\r\n", "\n").Replace("\r", "\n");
             if (wrapWidth > capHeight * 1.2)
             {
-                var wrapped = WrapTextToWidth(effective, wrapWidth, capHeight, wf);
+                var wrapped = WrapTextToWidth(effective, wrapWidth, capHeight, wf, fontOverride);
                 effective = string.Join("\n", wrapped);
             }
 
-            var (totalW, totalH, _) = MeasureTextBlock(effective, capHeight, wf, DefaultLineSpacing);
+            var (totalW, totalH, _) = MeasureTextBlock(effective, capHeight, wf, ls, fontOverride);
             totalW = Math.Max(capHeight * 0.25, totalW);
             totalH = Math.Max(capHeight, totalH);
 
@@ -337,30 +569,26 @@ namespace AiDwgCore.Core
 
         /// <summary>
         /// Extracts inline \W...; width factor override from raw MText if present, else falls back to style/default.
+        /// Supports both absolute (\W0.75;) and relative (\W0.8x;) forms.
         /// </summary>
         public static double ExtractMTextWidthFactor(MText mt)
         {
+            double styleWf = (mt?.Style != null && mt.Style.Width > 0.05 && mt.Style.Width <= 3.0)
+                ? mt.Style.Width
+                : DefaultWidthFactor;
             if (mt != null && !string.IsNullOrEmpty(mt.Value))
             {
-                int idx = mt.Value.IndexOf("\\W", StringComparison.Ordinal);
-                if (idx >= 0)
+                var wm = MTextWidthRegex.Match(mt.Value);
+                if (wm.Success &&
+                    double.TryParse(wm.Groups[1].Value.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double wf) &&
+                    wf >= 0.15 && wf <= 3.0)
                 {
-                    int semi = mt.Value.IndexOf(';', idx + 2);
-                    if (semi > idx + 2 && semi - idx < 12)
-                    {
-                        string num = mt.Value.Substring(idx + 2, semi - idx - 2).Trim();
-                        if (double.TryParse(num, System.Globalization.NumberStyles.Float,
-                            System.Globalization.CultureInfo.InvariantCulture, out double wf) &&
-                            wf >= 0.35 && wf <= 2.0)
-                        {
-                            return wf;
-                        }
-                    }
+                    if (wm.Groups[2].Success) // relative multiplier \W0.8x;
+                        return Math.Max(0.15, Math.Min(3.0, styleWf * wf));
+                    return wf;
                 }
             }
-            if (mt?.Style != null && mt.Style.Width > 0.05 && mt.Style.Width <= 2.0)
-                return mt.Style.Width;
-            return DefaultWidthFactor;
+            return styleWf;
         }
     }
 }

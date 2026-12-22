@@ -7,6 +7,7 @@ using System.Text;
 using ACadSharp;
 using ACadSharp.Blocks;
 using ACadSharp.Entities;
+using ACadSharp.Entities.ProxyGraphics;
 using ACadSharp.IO;
 using ACadSharp.Objects;
 using ACadSharp.Tables;
@@ -182,6 +183,32 @@ namespace AiDwgCore.Tests
             passed.Add("cad06_background_contrast");
             CadSceneTests.CheckLabeledRegion(dir, Assert);
             passed.Add("cad06_labeled_region");
+            RunPdfMultiFontAndTitleBlockTests(dir, Assert);
+            passed.Add("pdf_multifont_and_titleblock_fit");
+            RunXrefLayersAndCyrillicLasTests(dir, Assert);
+            passed.Add("xref_layers_and_cyrillic_las");
+            RunWave1ATests(dir, Assert);
+            passed.Add("wave1a_draworder_transparency_hatch_vp_stb");
+            RunWave1BTests(dir, Assert);
+            passed.Add("wave1b_rich_mtext_runs_and_fractions");
+            RunWave1CTests(dir, Assert);
+            passed.Add("wave1c_native_shx_vector_font");
+            RunWave2ComplexLinetypeTests(dir, Assert);
+            passed.Add("wave2_01_complex_linetypes_text_and_shx");
+            RunWave2Missing2DEntitiesTests(dir, Assert);
+            passed.Add("wave2_02_missing_2d_entities_and_3d_proj");
+            RunWave2RichTableTests(dir, Assert);
+            passed.Add("wave2_03_rich_table_entity_no_block");
+            RunWave3ProxyGraphicsTests(dir, Assert);
+            passed.Add("wave3_01_proxy_graphics_full_decoder");
+            RunWave3AnnotativeScaleTests(dir, Assert);
+            passed.Add("wave3_02_annotative_scales_viewport_filter");
+            RunWave3DynamicFieldTests(dir, Assert);
+            passed.Add("wave3_03_dynamic_field_evaluator");
+            RunWave4ComparePdfTests(dir, Assert);
+            passed.Add("wave4_01_compare_pdf_ssim_diff_text_bbox");
+            RunWave4GoldenCorpusTests(dir, Assert);
+            passed.Add("wave4_02_golden_corpus_runner_html_json");
 
             // 1. Exact Bulge Circle Area & Length + OBB + RTree2D
             {
@@ -7176,6 +7203,1773 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             DwgRenderer.ExportVector(new JObject { ["file_path"] = clipDwg, ["format"] = "svg", ["output_path"] = clipSvg, ["layouts"] = new JArray("Model") });
             Assert(File.Exists(clipSvg) && File.ReadAllText(clipSvg, Encoding.UTF8).Contains("clipPath"),
                 "NAT06 SVG export of XCLIP insert must contain clipPath");
+        }
+
+        private static void RunPdfMultiFontAndTitleBlockTests(string dir, Action<bool, string> Assert)
+        {
+            string fdir = Path.Combine(dir, "pdf_multifont_fit");
+            Directory.CreateDirectory(fdir);
+            string dwgPath = Path.Combine(fdir, "titleblock_fonts.dwg");
+            string pdfPath = Path.Combine(fdir, "titleblock_fonts.pdf");
+
+            var doc = new CadDocument(ACadVersion.AC1032);
+            var acadApp = doc.AppIds.FirstOrDefault(a => a.Name.Equals("ACAD", StringComparison.OrdinalIgnoreCase));
+            if (acadApp == null)
+            {
+                acadApp = new AppId("ACAD");
+                doc.AppIds.Add(acadApp);
+            }
+
+            // 1. Serif bold style (Times New Roman via XData + filename)
+            var tsSerif = new TextStyle("TITLE_SERIF")
+            {
+                Filename = "times.ttf",
+                TrueType = FontFlags.Bold,
+                Width = 1.0
+            };
+            var xdata = new ACadSharp.XData.ExtendedData();
+            xdata.Records.Add(new ACadSharp.XData.ExtendedDataString("Times New Roman"));
+            xdata.Records.Add(new ACadSharp.XData.ExtendedDataInteger32(0x02000000)); // Bold bit
+            tsSerif.ExtendedData.Add(acadApp, xdata);
+            doc.TextStyles.Add(tsSerif);
+
+            // 2. Sans style
+            var tsSans = new TextStyle("BODY_SANS")
+            {
+                Filename = "arial.ttf",
+                Width = 0.85
+            };
+            doc.TextStyles.Add(tsSans);
+
+            // 3. Monospace style
+            var tsMono = new TextStyle("MONO_CODE")
+            {
+                Filename = "cour.ttf",
+                Width = 0.9
+            };
+            doc.TextStyles.Add(tsMono);
+
+            // Border frame 185 x 55 mm (GOST title block)
+            var frame = new LwPolyline { IsClosed = true };
+            frame.Vertices.Add(new LwPolyline.Vertex(new XY(0, 0)));
+            frame.Vertices.Add(new LwPolyline.Vertex(new XY(185, 0)));
+            frame.Vertices.Add(new LwPolyline.Vertex(new XY(185, 55)));
+            frame.Vertices.Add(new LwPolyline.Vertex(new XY(0, 55)));
+            doc.ModelSpace.Entities.Add(frame);
+
+            // Title block with a CONSTANT visible AttributeDefinition + Fit text in a narrow 24 mm cell
+            var tbBlock = new BlockRecord("GOST_STAMP_FONTS");
+            tbBlock.Entities.Add(new Line(new XYZ(0, 20, 0), new XYZ(185, 20, 0)));
+            var constDef = new AttributeDefinition
+            {
+                Tag = "CONST_LABEL",
+                Value = "Лист 1",
+                Flags = AttributeFlags.Constant,
+                IsInvisible = false,
+                Style = tsSerif,
+                Height = 3.5,
+                InsertPoint = new XYZ(10, 42, 0)
+            };
+            tbBlock.Entities.Add(constDef);
+            var narrowFit = new TextEntity
+            {
+                Value = "ДЛИННОЕ НАИМЕНОВАНИЕ РАЗДЕЛА ПРОЕКТА",
+                Style = tsSans,
+                Height = 3.5,
+                HorizontalAlignment = TextHorizontalAlignment.Fit,
+                InsertPoint = new XYZ(5, 8, 0),
+                AlignmentPoint = new XYZ(29, 8, 0) // 24 mm cell!
+            };
+            tbBlock.Entities.Add(narrowFit);
+            doc.BlockRecords.Add(tbBlock);
+
+            var ins = new Insert(tbBlock) { InsertPoint = new XYZ(0, 0, 0) };
+            // Single-line attribute with Serif Bold style
+            ins.Attributes.Add(new AttributeEntity
+            {
+                Tag = "PROJECT_NAME",
+                Value = "Здание цеха №2",
+                Style = tsSerif,
+                Height = 4.0,
+                InsertPoint = new XYZ(65, 32, 0)
+            });
+            // Multiline AttributeEntity.MText with inline font override
+            var multiAtt = new AttributeEntity
+            {
+                Tag = "DOC_CODE",
+                Value = "ШИФР-001",
+                AttributeType = AttributeType.MultiLine,
+                Style = tsMono,
+                Height = 3.0,
+                InsertPoint = new XYZ(120, 44, 0),
+                MText = new MText
+                {
+                    Value = @"{\fCourier New|b1;ШИФР-001\PЛИСТ-А3}",
+                    Style = tsMono,
+                    Height = 3.0,
+                    RectangleWidth = 55.0,
+                    AttachmentPoint = AttachmentPointType.TopLeft,
+                    InsertPoint = new XYZ(120, 44, 0)
+                }
+            };
+            ins.Attributes.Add(multiAtt);
+            doc.ModelSpace.Entities.Add(ins);
+
+            // Standalone MText with inline serif bold+italic + height override + wrap width
+            doc.ModelSpace.Entities.Add(new MText
+            {
+                Value = @"\fTimes New Roman|b1|i1;\H1.15x;Заголовок примечания\PОбычный длинный текст примечания для переноса по ширине ячейки",
+                Style = tsSans,
+                Height = 3.0,
+                RectangleWidth = 55.0,
+                AttachmentPoint = AttachmentPointType.TopLeft,
+                InsertPoint = new XYZ(65, 18, 0)
+            });
+
+            DwgWriter.Write(dwgPath, doc);
+
+            // 1. Verify Fit text stays strictly inside its 24 mm cell when measured with resolved font!
+            TextMetrics.ResolveTextEntityPlacement(
+                narrowFit, Xform2D.Identity,
+                out _, out _, out double fitH, out double fitWf, out _, out var fitStyle);
+            var fitFont = TrueTypeFontData.ResolveFont(
+                fitStyle.FontFamily, fitStyle.FontFilename, fitStyle.Bold, fitStyle.Italic, out _, narrowFit.Value);
+            double renderedFitW = TextMetrics.MeasureLineWidth(narrowFit.Value, fitH, fitWf, fitFont, includeSafetyMargin: false);
+            Assert(renderedFitW <= 24.5,
+                $"Fit text overflowed 24 mm cell: measured {renderedFitW:F2} mm (wf={fitWf:F3})");
+
+            // 2. Verify extended inspection exposes resolved font_family and bold on TITLE_SERIF
+            var extInfo = DwgLayerState.BuildExtendedInspection(DwgHelpers.LoadDocument(dwgPath, new List<string>()), null);
+            var serifInfo = (extInfo["text_styles"] as JArray)?.OfType<JObject>()
+                .FirstOrDefault(o => string.Equals(o.Value<string>("name"), "TITLE_SERIF", StringComparison.OrdinalIgnoreCase));
+            Assert(serifInfo != null && serifInfo.Value<string>("font_family").IndexOf("Times", StringComparison.OrdinalIgnoreCase) >= 0,
+                $"Expected TITLE_SERIF font_family to contain 'Times', got: {serifInfo}");
+
+            // 3. Export PDF and verify multiple TrueType fonts are embedded AND Cyrillic texts extract cleanly
+            var expRes = DwgRenderer.ExportVector(new JObject
+            {
+                ["file_path"] = dwgPath,
+                ["format"] = "pdf",
+                ["output_path"] = pdfPath,
+                ["layouts"] = new JArray("Model")
+            });
+            Assert(File.Exists(pdfPath), "Multi-font PDF was not created");
+            string pdfAscii = Encoding.ASCII.GetString(File.ReadAllBytes(pdfPath));
+            int fontFile2Count = System.Text.RegularExpressions.Regex.Matches(pdfAscii, @"/FontFile2\s+\d+\s+0\s+R").Count;
+            Assert(fontFile2Count >= 2,
+                $"Expected >= 2 embedded TrueType fonts (/FontFile2) in multi-font PDF, got {fontFile2Count}");
+            Assert(pdfAscii.Contains("/F1") && pdfAscii.Contains("/F2"),
+                "Multi-font PDF must define multiple font resources (/F1, /F2)");
+
+            using (var pdfDoc = PdfDocument.Open(pdfPath))
+            {
+                Assert(pdfDoc.NumberOfPages == 1, $"Expected 1 PDF page, got {pdfDoc.NumberOfPages}");
+                string pageText = pdfDoc.GetPage(1).Text ?? "";
+                Assert(pageText.Contains("Лист 1"), $"Constant AttributeDefinition 'Лист 1' missing from PDF text: '{pageText}'");
+                Assert(pageText.Contains("Здание цеха"), $"Title-block attribute 'Здание цеха' missing from PDF text: '{pageText}'");
+                Assert(pageText.Contains("ШИФР-001") && pageText.Contains("ЛИСТ-А3"),
+                    $"Multiline AttributeEntity.MText missing from PDF text: '{pageText}'");
+                Assert(pageText.Contains("Заголовок примечания"),
+                    $"MText with inline font override missing from PDF text: '{pageText}'");
+            }
+        }
+
+        private static void RunXrefLayersAndCyrillicLasTests(string dir, Action<bool, string> Assert)
+        {
+            string xdir = Path.Combine(dir, "xref_layers_cyrillic");
+            Directory.CreateDirectory(xdir);
+            string xrefPath = Path.Combine(xdir, "Подложка_АР.dwg");
+            string hostPath = Path.Combine(xdir, "План_ОВ.dwg");
+            string lasUtf8Bom = Path.Combine(xdir, "state_utf8bom.las");
+            string lasUtf16 = Path.Combine(xdir, "state_utf16.las");
+            string lasCp1251 = Path.Combine(xdir, "state_cp1251.las");
+            string appliedDwg = Path.Combine(xdir, "План_ОВ_откл_слои.dwg");
+
+            // 1. Create Russian XRef drawing with Cyrillic layers
+            var xdoc = new CadDocument(ACadVersion.AC1032);
+            var lWalls = new Layer("АР_Стены") { Color = new Color(7), IsOn = true };
+            var lAxes = new Layer("АР_Оси") { Color = new Color(1), IsOn = true };
+            var lFurn = new Layer("АР_Мебель") { Color = new Color(8), IsOn = true };
+            xdoc.Layers.Add(lWalls);
+            xdoc.Layers.Add(lAxes);
+            xdoc.Layers.Add(lFurn);
+            xdoc.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(5000, 0, 0)) { Layer = lWalls });
+            xdoc.ModelSpace.Entities.Add(new Line(new XYZ(0, 1000, 0), new XYZ(5000, 1000, 0)) { Layer = lAxes });
+            xdoc.ModelSpace.Entities.Add(new Line(new XYZ(500, 500, 0), new XYZ(1500, 500, 0)) { Layer = lFurn });
+            DwgWriter.Write(xrefPath, xdoc);
+
+            // 2. Create Host drawing attaching the Russian XRef
+            var hdoc = new CadDocument(ACadVersion.AC1032);
+            var lDucts = new Layer("ОВ_Воздуховоды") { Color = new Color(3), IsOn = true };
+            hdoc.Layers.Add(lDucts);
+            hdoc.ModelSpace.Entities.Add(new Line(new XYZ(0, 2000, 0), new XYZ(5000, 2000, 0)) { Layer = lDucts });
+            var xBlk = new BlockRecord("Подложка_АР");
+            xBlk.Flags |= BlockTypeFlags.XRef;
+            xBlk.BlockEntity.XRefPath = "Подложка_АР.dwg";
+            hdoc.BlockRecords.Add(xBlk);
+            hdoc.ModelSpace.Entities.Add(new Insert(xBlk) { InsertPoint = new XYZ(0, 0, 0) });
+            DwgWriter.Write(hostPath, hdoc);
+
+            // 3. inspect_dwg must include BOTH host layers AND resolved XRef layers
+            var insp = DwgInspector.Inspect(new JObject { ["file_path"] = hostPath });
+            var inspLayers = (insp["layers"] as JArray)?.OfType<JObject>().ToList() ?? new List<JObject>();
+            Assert(insp.Value<int>("xref_layers_count") == 3,
+                $"Expected 3 XRef layers in inspect_dwg, got {insp.Value<int>("xref_layers_count")}");
+            Assert(inspLayers.Any(l => l.Value<string>("name") == "ОВ_Воздуховоды" && !l.Value<bool>("is_xref_layer")),
+                "Host layer 'ОВ_Воздуховоды' missing from inspect_dwg");
+            Assert(inspLayers.Any(l => l.Value<string>("name") == "Подложка_АР|АР_Мебель" && l.Value<bool>("is_xref_layer")),
+                "XRef layer 'Подложка_АР|АР_Мебель' missing from inspect_dwg");
+
+            // 4. export_layer_state (default utf-8-bom) must include host + XRef layers, apply override, and write EF BB BF BOM!
+            var expBom = DwgLayerState.ExportLayerState(new JObject
+            {
+                ["file_path"] = hostPath,
+                ["output_path"] = lasUtf8Bom,
+                ["state_name"] = "Без_Мебели_АР",
+                ["overrides"] = new JObject
+                {
+                    ["Подложка_АР|АР_Мебель"] = new JObject { ["on"] = false }
+                }
+            });
+            Assert(expBom.Value<string>("encoding") == "utf-8-bom",
+                $"Expected default LAS encoding 'utf-8-bom', got '{expBom.Value<string>("encoding")}'");
+            Assert(expBom.Value<int>("xref_layers_count") == 3,
+                $"Expected 3 XRef layers exported to LAS, got {expBom.Value<int>("xref_layers_count")}");
+            byte[] rawBom = File.ReadAllBytes(lasUtf8Bom);
+            Assert(rawBom.Length >= 3 && rawBom[0] == 0xEF && rawBom[1] == 0xBB && rawBom[2] == 0xBF,
+                "Default exported .las must start with UTF-8 BOM (EF BB BF) for AutoCAD Cyrillic compatibility");
+            string decodedBom = Encoding.UTF8.GetString(rawBom, 3, rawBom.Length - 3);
+            Assert(decodedBom.Contains("Подложка_АР|АР_Мебель") && decodedBom.Contains("ОВ_Воздуховоды"),
+                "Exported .las missing Cyrillic host/XRef layer names");
+
+            // 5. Also verify UTF-16LE BOM and CP1251 export + inspect roundtrips
+            DwgLayerState.ExportLayerState(new JObject
+            {
+                ["file_path"] = hostPath,
+                ["output_path"] = lasUtf16,
+                ["state_name"] = "Состояние_UTF16",
+                ["encoding"] = "utf-16le"
+            });
+            byte[] raw16 = File.ReadAllBytes(lasUtf16);
+            Assert(raw16.Length >= 2 && raw16[0] == 0xFF && raw16[1] == 0xFE, "UTF-16LE .las must start with FF FE BOM");
+            var insp16 = DwgLayerState.InspectLayerState(new JObject { ["file_path"] = lasUtf16 });
+            Assert(insp16.Value<string>("state_name") == "Состояние_UTF16", "UTF-16LE .las inspect state_name mismatch");
+            Assert((insp16["layers"] as JArray).OfType<JObject>().Any(l => l.Value<string>("name") == "Подложка_АР|АР_Стены"),
+                "UTF-16LE .las inspect lost Cyrillic XRef layer name");
+
+            DwgLayerState.ExportLayerState(new JObject
+            {
+                ["file_path"] = hostPath,
+                ["output_path"] = lasCp1251,
+                ["state_name"] = "Состояние_CP1251",
+                ["encoding"] = "cp1251"
+            });
+            var insp1251 = DwgLayerState.InspectLayerState(new JObject { ["file_path"] = lasCp1251 });
+            Assert(insp1251.Value<string>("state_name") == "Состояние_CP1251", "CP1251 .las inspect state_name mismatch");
+            Assert((insp1251["layers"] as JArray).OfType<JObject>().Any(l => l.Value<string>("name") == "Подложка_АР|АР_Стены"),
+                "CP1251 .las inspect lost Cyrillic XRef layer name");
+
+            // 6. apply_layer_state must create XRef override layers in host DWG (NOT dump them to unmatched_layers!)
+            var appRes = DwgLayerState.ApplyLayerState(new JObject
+            {
+                ["file_path"] = hostPath,
+                ["las_path"] = lasUtf8Bom,
+                ["output_path"] = appliedDwg
+            });
+            Assert(appRes.Value<bool>("saved"), "ApplyLayerState did not save host DWG with XRef layer overrides");
+            Assert(appRes.Value<int>("created_xref_layers_count") == 3,
+                $"Expected 3 created XRef override layers, got {appRes.Value<int>("created_xref_layers_count")}");
+            Assert(((JArray)appRes["unmatched_layers"]).Count == 0,
+                $"Expected 0 unmatched layers when applying XRef LAS, got: {appRes["unmatched_layers"]}");
+
+            var reloaded = DwgHelpers.LoadDocument(appliedDwg, new List<string>());
+            var furnOv = reloaded.Layers.FirstOrDefault(l => l != null && l.Name == "Подложка_АР|АР_Мебель");
+            Assert(furnOv != null && !furnOv.IsOn && furnOv.Flags.HasFlag(LayerFlags.XrefDependent),
+                "Reloaded DWG must contain turned-off XrefDependent override 'Подложка_АР|АР_Мебель'");
+
+            // 7. Re-applying the same .las to the saved DWG must be idempotent (no_effective_changes == true)
+            var appAgain = DwgLayerState.ApplyLayerState(new JObject
+            {
+                ["file_path"] = appliedDwg,
+                ["las_path"] = lasUtf8Bom,
+                ["output_path"] = Path.Combine(xdir, "План_ОВ_повтор.dwg")
+            });
+            Assert(appAgain.Value<bool>("no_effective_changes"),
+                $"Re-applying identical XRef .las must be idempotent, got changes={appAgain["changes"]}");
+        }
+
+        private static string RenderSinglePng(string dwgPath, string layoutName, string subDir, int maxPx = 600)
+        {
+            Directory.CreateDirectory(subDir);
+            var res = DwgRenderer.Render(new JObject
+            {
+                ["file_path"] = dwgPath,
+                ["output_dir"] = subDir,
+                ["layout"] = layoutName,
+                ["max_px"] = maxPx
+            });
+            return (res["images"] as JArray)?.FirstOrDefault()?.Value<string>("image_path") ?? "";
+        }
+
+        private static void RunWave1ATests(string dir, Action<bool, string> Assert)
+        {
+            string w1aDir = Path.Combine(dir, "wave1a");
+            Directory.CreateDirectory(w1aDir);
+
+            // 1. DRAWORDER (SortEntitiesTable): red solid hatch added first, blue solid hatch added second,
+            //    but SortEntitiesTable puts red on top -> center pixel in rendered PNG MUST be red!
+            {
+                string dwgPath = Path.Combine(w1aDir, "draworder.dwg");
+                var doc = new CadDocument(ACadVersion.AC1032);
+
+                Hatch MakeBoxHatch(ACadSharp.Color col)
+                {
+                    var h = new Hatch { IsSolid = true, Color = col };
+                    var bp = new Hatch.BoundaryPath();
+                    bp.Edges.Add(new Hatch.BoundaryPath.Line { Start = new XY(0, 0), End = new XY(100, 0) });
+                    bp.Edges.Add(new Hatch.BoundaryPath.Line { Start = new XY(100, 0), End = new XY(100, 100) });
+                    bp.Edges.Add(new Hatch.BoundaryPath.Line { Start = new XY(100, 100), End = new XY(0, 100) });
+                    bp.Edges.Add(new Hatch.BoundaryPath.Line { Start = new XY(0, 100), End = new XY(0, 0) });
+                    h.Paths.Add(bp);
+                    return h;
+                }
+
+                var redHatch = MakeBoxHatch(new Color(1));  // ACI 1 red
+                var blueHatch = MakeBoxHatch(new Color(5)); // ACI 5 blue
+                doc.ModelSpace.Entities.Add(redHatch);
+                doc.ModelSpace.Entities.Add(blueHatch);
+
+                var sortTbl = doc.ModelSpace.CreateSortEntitiesTable();
+                sortTbl.Add(blueHatch, 10);
+                sortTbl.Add(redHatch, 999);
+
+                DwgWriter.Write(dwgPath, doc);
+
+                string pngPath = RenderSinglePng(dwgPath, "Model", Path.Combine(w1aDir, "png_draworder"));
+                Assert(!string.IsNullOrEmpty(pngPath) && File.Exists(pngPath), "DRAWORDER PNG was not created");
+                using (var bmp = SKBitmap.Decode(pngPath))
+                {
+                    var c = bmp.GetPixel(bmp.Width / 2, bmp.Height / 2);
+                    Assert(c.Red > c.Blue + 60,
+                        $"DRAWORDER failed: expected red on top at center, got RGB({c.Red},{c.Green},{c.Blue})");
+                }
+            }
+
+            // 2. Entity Transparency (50%) across PDF (/ExtGState /ca), SVG (fill-opacity), and PNG alpha blend
+            {
+                string dwgPath = Path.Combine(w1aDir, "transparency.dwg");
+                string pdfPath = Path.Combine(w1aDir, "transparency.pdf");
+                string svgPath = Path.Combine(w1aDir, "transparency.svg");
+
+                var doc = new CadDocument(ACadVersion.AC1032);
+                var h = new Hatch
+                {
+                    IsSolid = true,
+                    Color = new Color(1), // red
+                    Transparency = new Transparency(50) // 50% transparent -> alpha ~128
+                };
+                var bp = new Hatch.BoundaryPath();
+                bp.Edges.Add(new Hatch.BoundaryPath.Line { Start = new XY(0, 0), End = new XY(100, 0) });
+                bp.Edges.Add(new Hatch.BoundaryPath.Line { Start = new XY(100, 0), End = new XY(100, 100) });
+                bp.Edges.Add(new Hatch.BoundaryPath.Line { Start = new XY(100, 100), End = new XY(0, 100) });
+                bp.Edges.Add(new Hatch.BoundaryPath.Line { Start = new XY(0, 100), End = new XY(0, 0) });
+                h.Paths.Add(bp);
+                doc.ModelSpace.Entities.Add(h);
+                DwgWriter.Write(dwgPath, doc);
+
+                DwgRenderer.ExportVector(new JObject { ["file_path"] = dwgPath, ["format"] = "pdf", ["output_path"] = pdfPath, ["layouts"] = new JArray("Model") });
+                DwgRenderer.ExportVector(new JObject { ["file_path"] = dwgPath, ["format"] = "svg", ["output_path"] = svgPath, ["layouts"] = new JArray("Model") });
+                string pngPath = RenderSinglePng(dwgPath, "Model", Path.Combine(w1aDir, "png_transparency"));
+
+                string pdfText = Encoding.ASCII.GetString(File.ReadAllBytes(pdfPath));
+                Assert(pdfText.Contains("/ExtGState") && pdfText.Contains("/GSa") && pdfText.Contains("/ca 0.50"),
+                    "PDF transparency must emit /ExtGState with /GSa and /ca ~0.50");
+
+                string svgText = File.ReadAllText(svgPath, Encoding.UTF8);
+                Assert(svgText.Contains("fill-opacity=\"0.50"),
+                    $"SVG transparency must emit fill-opacity=\"0.50*\", got snippet: {svgText.Substring(0, Math.Min(600, svgText.Length))}");
+
+                using (var bmp = SKBitmap.Decode(pngPath))
+                {
+                    var c = bmp.GetPixel(bmp.Width / 2, bmp.Height / 2);
+                    // Pure ACI 1 red on white is ~RGB(195,28,28); at 50% transparency blended over white -> green & blue ~140 (pinkish)
+                    Assert(c.Red > 180 && c.Green > 100 && c.Green < 200,
+                        $"PNG transparency blend expected semi-transparent pink, got RGB({c.Red},{c.Green},{c.Blue})");
+                }
+            }
+
+            // 3. Hatch Ellipse + Spline boundary paths & Gradient fill
+            {
+                string dwgPath = Path.Combine(w1aDir, "hatch_curves_grad.dwg");
+                string svgPath = Path.Combine(w1aDir, "hatch_curves_grad.svg");
+
+                var doc = new CadDocument(ACadVersion.AC1032);
+
+                var hEll = new Hatch { IsSolid = true, Color = new Color(3) };
+                hEll.GradientColor.Enabled = true;
+                hEll.GradientColor.Colors.Add(new GradientColor { Color = new Color(255, 60, 0), Value = 0.0 });
+                hEll.GradientColor.Colors.Add(new GradientColor { Color = new Color(0, 140, 255), Value = 1.0 });
+                var bpEll = new Hatch.BoundaryPath();
+                bpEll.Edges.Add(new Hatch.BoundaryPath.Ellipse
+                {
+                    Center = new XY(50, 50),
+                    MajorAxisEndPoint = new XY(40, 0),
+                    RadiusRatio = 0.6,
+                    StartAngle = 0,
+                    EndAngle = Math.PI * 2.0,
+                    CounterClockWise = true
+                });
+                hEll.Paths.Add(bpEll);
+                doc.ModelSpace.Entities.Add(hEll);
+
+                var hSpl = new Hatch { IsSolid = true, Color = new Color(5) };
+                var bpSpl = new Hatch.BoundaryPath();
+                var splEdge = new Hatch.BoundaryPath.Spline { Degree = 2 };
+                splEdge.ControlPoints.Add(new XYZ(120, 20, 1));
+                splEdge.ControlPoints.Add(new XYZ(160, 90, 1));
+                splEdge.ControlPoints.Add(new XYZ(200, 20, 1));
+                splEdge.ControlPoints.Add(new XYZ(160, 10, 1));
+                splEdge.ControlPoints.Add(new XYZ(120, 20, 1));
+                foreach (double kv in new[] { 0.0, 0.0, 0.0, 0.33, 0.67, 1.0, 1.0, 1.0 })
+                    splEdge.Knots.Add(kv);
+                bpSpl.Edges.Add(splEdge);
+                hSpl.Paths.Add(bpSpl);
+                doc.ModelSpace.Entities.Add(hSpl);
+
+                DwgWriter.Write(dwgPath, doc);
+                DwgRenderer.ExportVector(new JObject { ["file_path"] = dwgPath, ["format"] = "svg", ["output_path"] = svgPath, ["layouts"] = new JArray("Model") });
+                string pngPath = RenderSinglePng(dwgPath, "Model", Path.Combine(w1aDir, "png_hatch_curves"));
+
+                string svgText = File.ReadAllText(svgPath, Encoding.UTF8);
+                int pathCount = System.Text.RegularExpressions.Regex.Matches(svgText, "<path ").Count;
+                Assert(pathCount >= 2, $"Expected >= 2 filled <path> elements for Ellipse+Gradient & Spline hatches in SVG, got {pathCount}");
+                using (var bmp = SKBitmap.Decode(pngPath))
+                {
+                    int nonWhite = 0;
+                    for (int y = 0; y < bmp.Height; y += 2)
+                        for (int x = 0; x < bmp.Width; x += 2)
+                        {
+                            var p = bmp.GetPixel(x, y);
+                            if (p.Red < 245 || p.Green < 245 || p.Blue < 245) nonWhite++;
+                        }
+                    Assert(nonWhite > 200, $"Expected >200 non-white pixels for curved+gradient hatches, got {nonWhite}");
+                }
+            }
+
+            // 4. Non-rectangular Viewport clipping (circular Viewport.Boundary)
+            {
+                string dwgPath = Path.Combine(w1aDir, "vp_circle_clip.dwg");
+                string svgPath = Path.Combine(w1aDir, "vp_circle_clip.svg");
+
+                var doc = new CadDocument(ACadVersion.AC1032);
+                // Solid red square filling model (-100..100, -100..100)
+                var h = new Hatch { IsSolid = true, Color = new Color(1) };
+                var bp = new Hatch.BoundaryPath();
+                bp.Edges.Add(new Hatch.BoundaryPath.Line { Start = new XY(-100, -100), End = new XY(100, -100) });
+                bp.Edges.Add(new Hatch.BoundaryPath.Line { Start = new XY(100, -100), End = new XY(100, 100) });
+                bp.Edges.Add(new Hatch.BoundaryPath.Line { Start = new XY(100, 100), End = new XY(-100, 100) });
+                bp.Edges.Add(new Hatch.BoundaryPath.Line { Start = new XY(-100, 100), End = new XY(-100, -100) });
+                h.Paths.Add(bp);
+                doc.ModelSpace.Entities.Add(h);
+
+                var lay = doc.Layouts.FirstOrDefault(l => l.IsPaperSpace);
+                Assert(lay != null, "Default PaperSpace layout missing");
+                // Paper border 200x200
+                var frame = new LwPolyline { IsClosed = true };
+                frame.Vertices.Add(new LwPolyline.Vertex(new XY(0, 0)));
+                frame.Vertices.Add(new LwPolyline.Vertex(new XY(200, 0)));
+                frame.Vertices.Add(new LwPolyline.Vertex(new XY(200, 200)));
+                frame.Vertices.Add(new LwPolyline.Vertex(new XY(0, 200)));
+                lay.AssociatedBlock.Entities.Add(frame);
+
+                // Circular clip boundary centered at (100, 100) with radius 60
+                var clipCircle = new Circle { Center = new XYZ(100, 100, 0), Radius = 60 };
+                lay.AssociatedBlock.Entities.Add(clipCircle);
+
+                var vp = new Viewport
+                {
+                    Center = new XYZ(100, 100, 0),
+                    Width = 120,
+                    Height = 120,
+                    ViewCenter = new XY(0, 0),
+                    ViewHeight = 120,
+                    Status = ViewportStatusFlags.NonRectangularClipping | ViewportStatusFlags.CurrentlyAlwaysEnabled,
+                    Boundary = clipCircle
+                };
+                lay.AssociatedBlock.Entities.Add(vp);
+                DwgWriter.Write(dwgPath, doc);
+
+                DwgRenderer.ExportVector(new JObject { ["file_path"] = dwgPath, ["format"] = "svg", ["output_path"] = svgPath, ["layouts"] = new JArray(lay.Name) });
+                string pngPath = RenderSinglePng(dwgPath, lay.Name, Path.Combine(w1aDir, "png_vp_clip"));
+
+                string svgText = File.ReadAllText(svgPath, Encoding.UTF8);
+                Assert(svgText.Contains("<clipPath") && svgText.Contains("<polygon"),
+                    "Circular Viewport.Boundary must emit polygonal <clipPath> in SVG");
+
+                using (var bmp = SKBitmap.Decode(pngPath))
+                {
+                    // Center of paper (100,100) is inside circle -> red
+                    var centerPx = bmp.GetPixel(bmp.Width / 2, bmp.Height / 2);
+                    Assert(centerPx.Red > 160 && centerPx.Blue < 80,
+                        $"Center inside circular VP must be red, got RGB({centerPx.Red},{centerPx.Green},{centerPx.Blue})");
+                    // Corner of VP bounding box (~(45,45) in 200x200 paper -> ~(27%, 27%) of canvas): outside radius 60 from center -> white!
+                    int cx = (int)(bmp.Width * 0.27);
+                    int cy = (int)(bmp.Height * 0.27);
+                    var cornerPx = bmp.GetPixel(cx, cy);
+                    Assert(cornerPx.Red > 240 && cornerPx.Green > 240 && cornerPx.Blue > 240,
+                        $"Corner outside circular VP boundary must be clipped (white), got RGB({cornerPx.Red},{cornerPx.Green},{cornerPx.Blue})");
+                }
+            }
+
+            // 5. Named .stb plot style resolution (DwgPlotStyleTable.TryResolveNamedPen + ExportVector .stb)
+            {
+                string stbPath = Path.Combine(w1aDir, "named_test.stb");
+                string dwgPath = Path.Combine(w1aDir, "named_stb.dwg");
+                string svgPath = Path.Combine(w1aDir, "named_stb.svg");
+
+                DwgPlotStyleTable.Export(new JObject
+                {
+                    ["output_path"] = stbPath,
+                    ["format"] = "stb",
+                    ["preset"] = "color_gost",
+                    ["styles"] = new JArray(
+                        new JObject
+                        {
+                            ["aci"] = 1,
+                            ["name"] = "RedThick",
+                            ["color"] = "#E01010",
+                            ["lineweight_mm"] = 0.70
+                        })
+                });
+
+                var loadedStb = DwgPlotStyleTable.Load(stbPath);
+                Assert(loadedStb.Kind == "stb" && loadedStb.ByName("RedThick") != null,
+                    "Loaded STB must resolve named style 'RedThick'");
+                Assert(loadedStb.TryResolveNamedPen("RedThick", new RgbColor(20, 60, 200), out var resolvedCol, out var resolvedLw) &&
+                       resolvedCol.R == 0xE0 && resolvedCol.G == 0x10 && resolvedLw.HasValue && Math.Abs(resolvedLw.Value - 0.70) < 1e-3,
+                    $"TryResolveNamedPen failed: col=({resolvedCol.R},{resolvedCol.G},{resolvedCol.B}), lw={resolvedLw}");
+
+                var doc = new CadDocument(ACadVersion.AC1032);
+                var lay = doc.Layouts.FirstOrDefault(l => l.IsPaperSpace);
+                lay.StyleSheet = Path.GetFileName(stbPath);
+
+                var appId = new AppId("ACAD_PLOTSTYLENAME");
+                doc.AppIds.Add(appId);
+                var styledLayer = new Layer("STB_LAYER") { Color = new Color(5) }; // blue by layer, overridden to red by STB!
+                doc.Layers.Add(styledLayer);
+                var ln = new Line(new XYZ(10, 10, 0), new XYZ(190, 10, 0))
+                {
+                    Layer = styledLayer,
+                    PlotStyle = PlotStyleType.ByLayer
+                };
+                ln.ExtendedData.Add(appId, new List<ACadSharp.XData.ExtendedDataRecord>
+                {
+                    new ACadSharp.XData.ExtendedDataString("RedThick")
+                });
+                lay.AssociatedBlock.Entities.Add(ln);
+                DwgWriter.Write(dwgPath, doc);
+
+                var expRes = DwgRenderer.ExportVector(new JObject
+                {
+                    ["file_path"] = dwgPath,
+                    ["format"] = "svg",
+                    ["output_path"] = svgPath,
+                    ["layouts"] = new JArray(lay.Name),
+                    ["plot_style_path"] = stbPath
+                });
+                var proto = (expRes["plot_protocol"] as JArray)?.FirstOrDefault() as JObject;
+                Assert(proto != null && proto.Value<string>("style_sheet_source") == "stb_file",
+                    $"Expected style_sheet_source == 'stb_file', got '{proto?["style_sheet_source"]}'");
+                string svgText = File.ReadAllText(svgPath, Encoding.UTF8);
+                Assert(svgText.IndexOf("#E01010", StringComparison.OrdinalIgnoreCase) >= 0,
+                    $"Expected STB named style 'RedThick' color #E01010 in SVG output, got: {svgText}");
+            }
+        }
+
+        private static void RunWave1BTests(string dir, Action<bool, string> Assert)
+        {
+            string w1bDir = Path.Combine(dir, "wave1b");
+            Directory.CreateDirectory(w1bDir);
+            string dwgPath = Path.Combine(w1bDir, "rich_mtext.dwg");
+            string pdfPath = Path.Combine(w1bDir, "rich_mtext.pdf");
+            string svgPath = Path.Combine(w1bDir, "rich_mtext.svg");
+
+            var doc = new CadDocument(ACadVersion.AC1032);
+            var mt = new MText
+            {
+                Value = @"{\C1;Красный} {\fTimes New Roman|b1;\H1.3x;Жирный} \Lподчерк\l \Oнадчерк\o \Kзачерк\k \S+0.02^-0.01; \S3/4; \S1#2;\P\pxqc;Центрированная строка для переноса по ширине блока",
+                Height = 5.0,
+                RectangleWidth = 85.0,
+                AttachmentPoint = AttachmentPointType.TopLeft,
+                InsertPoint = new XYZ(10, 80, 0),
+                BackgroundFillFlags = BackgroundFillFlags.UseBackgroundFillColor,
+                BackgroundColor = new Color(255, 250, 210),
+                BackgroundScale = 1.25
+            };
+            doc.ModelSpace.Entities.Add(mt);
+            DwgWriter.Write(dwgPath, doc);
+
+            Assert(MTextRichRenderer.NeedsRichRenderer(mt), "MText with inline runs, fractions, decorations and bg fill must trigger rich renderer");
+
+            DwgRenderer.ExportVector(new JObject { ["file_path"] = dwgPath, ["format"] = "pdf", ["output_path"] = pdfPath, ["layouts"] = new JArray("Model") });
+            DwgRenderer.ExportVector(new JObject { ["file_path"] = dwgPath, ["format"] = "svg", ["output_path"] = svgPath, ["layouts"] = new JArray("Model") });
+            string pngPath = RenderSinglePng(dwgPath, "Model", Path.Combine(w1bDir, "png_rich_mtext"), 800);
+
+            using (var pdfDoc = PdfDocument.Open(pdfPath))
+            {
+                string pt = pdfDoc.GetPage(1).Text ?? "";
+                Assert(pt.Contains("Красный"), $"Rich MText 'Красный' missing from PDF: '{pt}'");
+                Assert(pt.Contains("Жирный"), $"Rich MText 'Жирный' missing from PDF: '{pt}'");
+                Assert(pt.Contains("подчерк") && pt.Contains("надчерк") && pt.Contains("зачерк"),
+                    $"Rich MText decorated runs missing from PDF: '{pt}'");
+                Assert(pt.Contains("+0.02") && pt.Contains("-0.01"),
+                    $"Rich MText GOST tolerance stack missing from PDF: '{pt}'");
+                Assert(pt.Contains("3") && pt.Contains("4") && pt.Contains("1") && pt.Contains("2"),
+                    $"Rich MText stacked fractions missing from PDF: '{pt}'");
+            }
+
+            string svgText = File.ReadAllText(svgPath, Encoding.UTF8);
+            int textTags = System.Text.RegularExpressions.Regex.Matches(svgText, "<text ").Count;
+            int polyLineTags = System.Text.RegularExpressions.Regex.Matches(svgText, "<polyline ").Count;
+            Assert(textTags >= 8, $"Expected >= 8 separate rich-run <text> elements in SVG, got {textTags}");
+            Assert(polyLineTags >= 4, $"Expected >= 4 decoration/fraction-bar <polyline> elements in SVG, got {polyLineTags}");
+            Assert(svgText.IndexOf("#C31C1C", StringComparison.OrdinalIgnoreCase) >= 0,
+                "Expected inline ACI 1 red color (#C31C1C) in rich MText SVG");
+            Assert(svgText.IndexOf("#FFFAD2", StringComparison.OrdinalIgnoreCase) >= 0,
+                "Expected colored MText background mask (#FFFAD2) in rich MText SVG");
+
+            using (var bmp = SKBitmap.Decode(pngPath))
+            {
+                int ink = 0;
+                for (int y = 0; y < bmp.Height; y += 2)
+                    for (int x = 0; x < bmp.Width; x += 2)
+                    {
+                        var p = bmp.GetPixel(x, y);
+                        if (p.Red < 245 || p.Green < 245 || p.Blue < 245) ink++;
+                    }
+                Assert(ink > 300, $"Expected >300 non-white pixels in rich MText PNG, got {ink}");
+            }
+        }
+
+        private static byte[] BuildSyntheticUnifontShx()
+        {
+            // Minimal valid AutoCAD-86 unifont 1.0 binary with glyphs for 'A', 'B', '1', 'П', 'О'
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms, Encoding.ASCII, leaveOpen: true))
+            {
+                bw.Write(Encoding.ASCII.GetBytes("AutoCAD-86 unifont 1.0\r\n"));
+                bw.Write((byte)0x1A);
+
+                var glyphs = new List<(ushort code, string name, byte[] ops)>
+                {
+                    // 'A': pen down, up-right (2,6), down-right (2,-6), pen up, move (-3,3), pen down, right (2,0), pen up, advance (3,-3)
+                    ((ushort)'A', "uca", new byte[] { 0x01, 0x08, 2, 6, 0x08, 2, unchecked((byte)-6), 0x02, 0x08, unchecked((byte)-3), 3, 0x01, 0x08, 2, 0, 0x02, 0x08, 3, unchecked((byte)-3), 0x00 }),
+                    // 'B': vertical bar + 16-dir vectors + octant arc
+                    ((ushort)'B', "ucb", new byte[] { 0x01, 0x64, 0x30, 0x0A, 0x01, unchecked((byte)-4), 0x38, 0x02, 0x60, 0x00 }),
+                    // '1': simple vertical stroke
+                    ((ushort)'1', "one", new byte[] { 0x02, 0x20, 0x01, 0x64, 0x02, 0x08, 3, unchecked((byte)-6), 0x00 }),
+                    // 'П' (U+041F): Cyrillic Pi — up 6, right 4, down 6, pen up, advance right 2
+                    ((ushort)'П', "cyr_p", new byte[] { 0x01, 0x64, 0x40, 0x6C, 0x02, 0x20, 0x00 }),
+                    // 'О' (U+041E): Cyrillic O — box 4x6 + advance right 2
+                    ((ushort)'О', "cyr_o", new byte[] { 0x01, 0x64, 0x40, 0x6C, 0x48, 0x02, 0x60, 0x00 }),
+                    // Space (0x20): pen up, advance right 4
+                    ((ushort)' ', "sp", new byte[] { 0x02, 0x40, 0x00 })
+                };
+
+                bw.Write(glyphs.Count); // totalShapes (int32)
+                byte[] headerDesc = Encoding.ASCII.GetBytes("Test GOST Unifont\0");
+                byte[] headerMetrics = new byte[] { 6, 2, 0, 0, 0 }; // above=6, below=2, modes=0
+                bw.Write((ushort)(headerDesc.Length + headerMetrics.Length));
+                bw.Write(headerDesc);
+                bw.Write(headerMetrics);
+
+                foreach (var g in glyphs)
+                {
+                    byte[] nameBytes = Encoding.ASCII.GetBytes(g.name + "\0");
+                    ushort len = (ushort)(nameBytes.Length + g.ops.Length);
+                    bw.Write(g.code);
+                    bw.Write(len);
+                    bw.Write(nameBytes);
+                    bw.Write(g.ops);
+                }
+                bw.Flush();
+                return ms.ToArray();
+            }
+        }
+
+        private static void RunWave1CTests(string dir, Action<bool, string> Assert)
+        {
+            string w1cDir = Path.Combine(dir, "wave1c");
+            Directory.CreateDirectory(w1cDir);
+            string shxPath = Path.Combine(w1cDir, "test_gost_vec.shx");
+            string dwgPath = Path.Combine(w1cDir, "shx_vector.dwg");
+            string pdfPath = Path.Combine(w1cDir, "shx_vector.pdf");
+            string svgPath = Path.Combine(w1cDir, "shx_vector.svg");
+
+            File.WriteAllBytes(shxPath, BuildSyntheticUnifontShx());
+
+            var doc = new CadDocument(ACadVersion.AC1032);
+            var shxStyle = new TextStyle("GOST_VEC") { Filename = "test_gost_vec.shx", Width = 1.0 };
+            doc.TextStyles.Add(shxStyle);
+            var missingShxStyle = new TextStyle("MISSING_SHX") { Filename = "nonexistent_missing_999.shx", Width = 1.0 };
+            doc.TextStyles.Add(missingShxStyle);
+
+            // Regular Cyrillic + Latin SHX text
+            doc.ModelSpace.Entities.Add(new TextEntity
+            {
+                Value = "ПО AB1",
+                Style = shxStyle,
+                Height = 10.0,
+                InsertPoint = new XYZ(10, 30, 0)
+            });
+
+            // Fit-aligned SHX text constrained to a 25 mm span (must measure via ShxFont.MeasureLineWidth!)
+            var fitShx = new TextEntity
+            {
+                Value = "ПО AB",
+                Style = shxStyle,
+                Height = 10.0,
+                InsertPoint = new XYZ(10, 10, 0),
+                AlignmentPoint = new XYZ(35, 10, 0),
+                HorizontalAlignment = TextHorizontalAlignment.Fit,
+                VerticalAlignment = TextVerticalAlignmentType.Baseline
+            };
+            doc.ModelSpace.Entities.Add(fitShx);
+
+            // Text referencing a missing SHX file -> must fall back cleanly to TrueType & emit warning
+            doc.ModelSpace.Entities.Add(new TextEntity
+            {
+                Value = "FALLBACK",
+                Style = missingShxStyle,
+                Height = 6.0,
+                InsertPoint = new XYZ(10, 55, 0)
+            });
+
+            DwgWriter.Write(dwgPath, doc);
+
+            // 1. Verify ShxFont resolution & exact width measurement inside FontSearchScope
+            using (new TrueTypeFontData.FontSearchScope(dwgPath))
+            {
+                var shx = ShxFont.TryResolve("test_gost_vec.shx");
+                Assert(shx != null && shx.FormatKind == "unifont",
+                    $"Expected ShxFont.TryResolve to load unifont, got {shx?.FormatKind ?? "null"}");
+                Assert(shx.SupportsText("ПО AB1"), "Synthetic SHX must support 'ПО AB1'");
+                double w = shx.MeasureLineWidth("ПО AB1", 10.0, 1.0);
+                Assert(w > 30.0 && w < 100.0, $"Unexpected SHX measured width: {w:F2}");
+
+                TextMetrics.ResolveTextEntityPlacement(
+                    fitShx, Xform2D.Identity,
+                    out _, out _, out double fitH, out double fitWf, out _, out _);
+                double fittedW = shx.MeasureLineWidth(fitShx.Value, fitH, fitWf);
+                Assert(Math.Abs(fittedW - 25.0) < 0.5,
+                    $"Fit-aligned SHX text width must match 25 mm span, got {fittedW:F2} mm");
+            }
+
+            // 2. Export PDF, SVG, PNG — verify plot_protocol has NO shx_substituted warning for resolved SHX and HAS warning for missing SHX
+            var pdfExp = DwgRenderer.ExportVector(new JObject { ["file_path"] = dwgPath, ["format"] = "pdf", ["output_path"] = pdfPath, ["layouts"] = new JArray("Model") });
+            var proto1c = (pdfExp["plot_protocol"] as JArray)?.FirstOrDefault() as JObject;
+            var protoWarns = (proto1c?["warnings"] as JArray)?.Select(t => t.ToString()).ToList() ?? new List<string>();
+            Assert(!protoWarns.Any(wn => wn.IndexOf("test_gost_vec.shx", StringComparison.OrdinalIgnoreCase) >= 0),
+                $"Resolved SHX must NOT emit shx_substituted warning: {string.Join(", ", protoWarns)}");
+            Assert(protoWarns.Any(wn => wn.IndexOf("nonexistent_missing_999.shx", StringComparison.OrdinalIgnoreCase) >= 0),
+                $"Missing SHX must emit shx_substituted warning: {string.Join(", ", protoWarns)}");
+
+            DwgRenderer.ExportVector(new JObject { ["file_path"] = dwgPath, ["format"] = "svg", ["output_path"] = svgPath, ["layouts"] = new JArray("Model") });
+            string pngPath = RenderSinglePng(dwgPath, "Model", Path.Combine(w1cDir, "png_shx"), 800);
+
+            string svgText = File.ReadAllText(svgPath, Encoding.UTF8);
+            int polyCount = System.Text.RegularExpressions.Regex.Matches(svgText, "<polyline ").Count;
+            Assert(polyCount >= 8, $"Native SHX vector rendering must emit >= 8 <polyline> strokes in SVG, got {polyCount}");
+            Assert(svgText.Contains(">FALLBACK</text>"), "Missing SHX must fall back to TrueType <text> for 'FALLBACK'");
+
+            using (var pdfDoc = PdfDocument.Open(pdfPath))
+            {
+                string pt = pdfDoc.GetPage(1).Text ?? "";
+                Assert(pt.Contains("FALLBACK"), $"Fallback TrueType text missing from PDF: '{pt}'");
+            }
+            Assert(new FileInfo(pdfPath).Length > 1500, "PDF with SHX vector strokes + TrueType fallback looks unexpectedly small");
+
+            using (var bmp = SKBitmap.Decode(pngPath))
+            {
+                int dark = 0;
+                for (int y = 0; y < bmp.Height; y += 2)
+                    for (int x = 0; x < bmp.Width; x += 2)
+                    {
+                        var p = bmp.GetPixel(x, y);
+                        if (p.Red < 200 || p.Green < 200 || p.Blue < 200) dark++;
+                    }
+                Assert(dark > 100, $"Expected >100 drawn pixels for SHX vector strokes in PNG, got {dark}");
+            }
+        }
+
+        private static byte[] BuildSyntheticShapeShx()
+        {
+            // Minimal valid AutoCAD-86 shapes 1.0 binary with 1 shape (code=1, name="DIAMOND")
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms, Encoding.ASCII, leaveOpen: true))
+            {
+                bw.Write(Encoding.ASCII.GetBytes("AutoCAD-86 shapes 1.0\r\n"));
+                bw.Write((byte)0x1A);
+
+                byte[] nameBytes = Encoding.ASCII.GetBytes("DIAMOND\0");
+                // Draw a 4-point diamond around origin using XY delta opcode 0x08
+                byte[] ops = { 0x01, 0x08, 2, 2, 0x08, 2, unchecked((byte)-2), 0x08, unchecked((byte)-2), unchecked((byte)-2), 0x08, unchecked((byte)-2), 2, 0x00 };
+                ushort len = (ushort)(nameBytes.Length + ops.Length);
+
+                bw.Write((ushort)1); // firstCode
+                bw.Write((ushort)1); // lastCode
+                bw.Write((ushort)1); // itemCount
+                bw.Write((ushort)1); // code
+                bw.Write(len);
+                bw.Write(nameBytes);
+                bw.Write(ops);
+                bw.Flush();
+                return ms.ToArray();
+            }
+        }
+
+        private static void RunWave2ComplexLinetypeTests(string dir, Action<bool, string> Assert)
+        {
+            string w2Dir = Path.Combine(dir, "wave2_01");
+            Directory.CreateDirectory(w2Dir);
+            string shxPath = Path.Combine(w2Dir, "w2_markers.shx");
+            string dwgPath = Path.Combine(w2Dir, "complex_linetypes.dwg");
+            string pdfPath = Path.Combine(w2Dir, "complex_linetypes.pdf");
+            string svgPath = Path.Combine(w2Dir, "complex_linetypes.svg");
+
+            File.WriteAllBytes(shxPath, BuildSyntheticShapeShx());
+
+            var doc = new CadDocument(ACadVersion.AC1032);
+            var textStyle = new TextStyle("LT_TXT") { Width = 0.85 };
+            doc.TextStyles.Add(textStyle);
+            var shpStyle = new TextStyle("DIAMOND") { Filename = "w2_markers.shx", Width = 1.0 };
+            doc.TextStyles.Add(shpStyle);
+
+            var gasLt = new LineType("GAS_LINE") { Description = "----Г----" };
+            gasLt.AddSegment(new LineType.Segment { Length = 18.0 });
+            gasLt.AddSegment(new LineType.Segment { Length = -3.0 });
+            gasLt.AddSegment(new LineType.Segment
+            {
+                Length = -4.0,
+                Flags = LineTypeShapeFlags.Text,
+                Text = "Г",
+                Style = textStyle,
+                Scale = 3.5,
+                Offset = new XY(-1.2, -1.7)
+            });
+            doc.LineTypes.Add(gasLt);
+
+            var shpLt = new LineType("MARKER_LINE") { Description = "--<>--" };
+            shpLt.AddSegment(new LineType.Segment { Length = 14.0 });
+            shpLt.AddSegment(new LineType.Segment { Length = -4.0 });
+            shpLt.AddSegment(new LineType.Segment
+            {
+                Length = -4.0,
+                Flags = LineTypeShapeFlags.Shape,
+                ShapeNumber = 1,
+                Style = shpStyle,
+                Scale = 1.5,
+                Offset = new XY(-2.0, 0.0)
+            });
+            doc.LineTypes.Add(shpLt);
+
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(0, 40, 0), new XYZ(160, 40, 0)) { LineType = gasLt });
+            var poly = new LwPolyline { LineType = shpLt };
+            poly.Vertices.Add(new LwPolyline.Vertex(new XY(0, 15)));
+            poly.Vertices.Add(new LwPolyline.Vertex(new XY(80, 22)));
+            poly.Vertices.Add(new LwPolyline.Vertex(new XY(160, 15)));
+            doc.ModelSpace.Entities.Add(poly);
+            doc.ModelSpace.Entities.Add(new Arc
+            {
+                Center = new XYZ(80, 55, 0),
+                Radius = 40.0,
+                StartAngle = 0.0,
+                EndAngle = Math.PI,
+                LineType = gasLt
+            });
+
+            DwgWriter.Write(dwgPath, doc);
+
+            Assert(ComplexLinetypeRenderer.IsComplex(gasLt) && ComplexLinetypeRenderer.IsComplex(shpLt),
+                "ComplexLinetypeRenderer.IsComplex must return true for text and shape linetypes");
+
+            DwgRenderer.ExportVector(new JObject { ["file_path"] = dwgPath, ["format"] = "pdf", ["output_path"] = pdfPath, ["layouts"] = new JArray("Model") });
+            DwgRenderer.ExportVector(new JObject { ["file_path"] = dwgPath, ["format"] = "svg", ["output_path"] = svgPath, ["layouts"] = new JArray("Model") });
+            string pngPath = RenderSinglePng(dwgPath, "Model", Path.Combine(w2Dir, "png"), 800);
+
+            using (var pdfDoc = PdfDocument.Open(pdfPath))
+            {
+                string pt = pdfDoc.GetPage(1).Text ?? "";
+                Assert(pt.Contains("Г"), $"Complex linetype text 'Г' missing from PDF: '{pt}'");
+            }
+
+            string svgText = File.ReadAllText(svgPath, Encoding.UTF8);
+            int txtTags = System.Text.RegularExpressions.Regex.Matches(svgText, "<text ").Count;
+            int polyTags = System.Text.RegularExpressions.Regex.Matches(svgText, "<polyline ").Count;
+            Assert(txtTags >= 6, $"Expected >= 6 embedded 'Г' <text> symbols in SVG, got {txtTags}");
+            Assert(polyTags >= 18, $"Expected >= 18 dash + SHX shape <polyline> strokes in SVG, got {polyTags}");
+
+            using (var bmp = SKBitmap.Decode(pngPath))
+            {
+                int ink = 0;
+                for (int y = 0; y < bmp.Height; y += 2)
+                    for (int x = 0; x < bmp.Width; x += 2)
+                    {
+                        var p = bmp.GetPixel(x, y);
+                        if (p.Red < 240 || p.Green < 240 || p.Blue < 240) ink++;
+                    }
+                Assert(ink > 100, $"Expected >100 drawn pixels for complex linetypes PNG, got {ink}");
+            }
+        }
+
+        private static void RunWave2Missing2DEntitiesTests(string dir, Action<bool, string> Assert)
+        {
+            string w2Dir = Path.Combine(dir, "wave2_02");
+            Directory.CreateDirectory(w2Dir);
+            string shxPath = Path.Combine(w2Dir, "w2_shp.shx");
+            string dwgPath = Path.Combine(w2Dir, "missing_2d_entities.dwg");
+            string pdfPath = Path.Combine(w2Dir, "missing_2d_entities.pdf");
+            string svgPath = Path.Combine(w2Dir, "missing_2d_entities.svg");
+
+            File.WriteAllBytes(shxPath, BuildSyntheticShapeShx());
+
+            var doc = new CadDocument(ACadVersion.AC1032);
+            doc.Header.PointDisplayMode = 35; // circle (32) + cross (3)
+            doc.Header.PointDisplaySize = 8.0;
+
+            // 1. MLine with FillOn + caps
+            var mlStyle = new MLineStyle("WALL_FILL")
+            {
+                Flags = MLineStyleFlags.FillOn | MLineStyleFlags.StartSquareCap | MLineStyleFlags.EndSquareCap,
+                FillColor = new Color(220, 235, 250)
+            };
+            mlStyle.AddElement(new MLineStyle.Element { Offset = 0.5 });
+            mlStyle.AddElement(new MLineStyle.Element { Offset = -0.5 });
+            doc.MLineStyles.Add(mlStyle);
+            var ml = new MLine { Style = mlStyle, ScaleFactor = 6.0 };
+            ml.Vertices.Add(new MLine.Vertex { Position = new XYZ(10, 80, 0), Direction = new XYZ(1, 0, 0), Miter = new XYZ(0, 1, 0) });
+            ml.Vertices.Add(new MLine.Vertex { Position = new XYZ(70, 80, 0), Direction = new XYZ(1, 0, 0), Miter = new XYZ(0, 1, 0) });
+            doc.ModelSpace.Entities.Add(ml);
+
+            // 2. Point (PDMODE=35)
+            doc.ModelSpace.Entities.Add(new Point(new XYZ(20, 50, 0)));
+
+            // 3. Tolerance (feature control frame)
+            doc.ModelSpace.Entities.Add(new Tolerance
+            {
+                InsertionPoint = new XYZ(45, 55, 0),
+                Direction = new XYZ(1, 0, 0),
+                Text = @"{\Fgdt;j}%%v{\Fgdt;n}0.05{\Fgdt;m}%%vA%%vB"
+            });
+
+            // 4. Shape referencing synthetic .shx
+            var shpStyle = new TextStyle("DIAMOND") { Filename = "w2_shp.shx", Flags = StyleFlags.IsShape };
+            doc.TextStyles.Add(shpStyle);
+            doc.ModelSpace.Entities.Add(new Shape(shpStyle)
+            {
+                InsertionPoint = new XYZ(105, 50, 0),
+                Size = 4.0
+            });
+
+            // 5. Ray & XLine (must NOT stretch layout bounds!)
+            doc.ModelSpace.Entities.Add(new Ray { StartPoint = new XYZ(0, 20, 0), Direction = new XYZ(1, 0, 0) });
+            doc.ModelSpace.Entities.Add(new XLine { FirstPoint = new XYZ(130, 0, 0), Direction = new XYZ(0, 1, 0) });
+
+            // 6. PdfUnderlay
+            var pdfDef = new PdfUnderlayDefinition { Name = "missing_ref_plan", File = "missing_ref_plan.pdf", Page = "1" };
+            doc.PdfDefinitions.Add(pdfDef);
+            doc.ModelSpace.Entities.Add(new PdfUnderlay(pdfDef)
+            {
+                InsertPoint = new XYZ(10, 10, 0),
+                XScale = 0.2,
+                YScale = 0.1
+            });
+
+            // 7. Face3D with 1 invisible edge
+            doc.ModelSpace.Entities.Add(new Face3D
+            {
+                FirstCorner = new XYZ(80, 10, 0),
+                SecondCorner = new XYZ(105, 10, 0),
+                ThirdCorner = new XYZ(105, 30, 0),
+                FourthCorner = new XYZ(80, 30, 0),
+                Flags = InvisibleEdgeFlags.Third
+            });
+
+            // 8. PolyfaceMesh
+            var pfm = new PolyfaceMesh();
+            pfm.Vertices.Add(new VertexFaceMesh(new XYZ(115, 10, 0)));
+            pfm.Vertices.Add(new VertexFaceMesh(new XYZ(135, 10, 0)));
+            pfm.Vertices.Add(new VertexFaceMesh(new XYZ(135, 30, 0)));
+            pfm.Vertices.Add(new VertexFaceMesh(new XYZ(115, 30, 0)));
+            pfm.Faces.Add(new VertexFaceRecord { Index1 = 1, Index2 = 2, Index3 = 3, Index4 = 4 });
+            doc.ModelSpace.Entities.Add(pfm);
+
+            // 9. PolygonMesh (2x2 grid)
+            var pgm = new PolygonMesh { MVertexCount = 2, NVertexCount = 2 };
+            pgm.Vertices.Add(new PolygonMeshVertex(new XYZ(145, 10, 0)));
+            pgm.Vertices.Add(new PolygonMeshVertex(new XYZ(165, 10, 0)));
+            pgm.Vertices.Add(new PolygonMeshVertex(new XYZ(145, 30, 0)));
+            pgm.Vertices.Add(new PolygonMeshVertex(new XYZ(165, 30, 0)));
+            doc.ModelSpace.Entities.Add(pgm);
+
+            // 10. Mesh (subdivision mesh face)
+            var mesh = new Mesh();
+            mesh.Vertices.Add(new XYZ(175, 10, 0));
+            mesh.Vertices.Add(new XYZ(195, 10, 0));
+            mesh.Vertices.Add(new XYZ(195, 30, 0));
+            mesh.Vertices.Add(new XYZ(175, 30, 0));
+            mesh.Faces.Add(new[] { 0, 1, 2, 3 });
+            doc.ModelSpace.Entities.Add(mesh);
+
+            DwgWriter.Write(dwgPath, doc);
+
+            // Verify bounds are NOT distorted by Ray / XLine
+            var reloaded = DwgHelpers.LoadDocument(dwgPath, new List<string>());
+            var modelLay = DwgHelpers.GetLayouts(reloaded).First(l => !l.IsPaperSpace);
+            var bnd = DwgRenderer.CollectLayoutBounds(reloaded, modelLay);
+            Assert(bnd.IsValid && bnd.Width < 500.0 && bnd.Height < 500.0,
+                $"Ray/XLine distorted layout bounds: {bnd.Width:F1} x {bnd.Height:F1}");
+
+            DwgRenderer.ExportVector(new JObject { ["file_path"] = dwgPath, ["format"] = "pdf", ["output_path"] = pdfPath, ["layouts"] = new JArray("Model") });
+            DwgRenderer.ExportVector(new JObject { ["file_path"] = dwgPath, ["format"] = "svg", ["output_path"] = svgPath, ["layouts"] = new JArray("Model") });
+            string pngPath = RenderSinglePng(dwgPath, "Model", Path.Combine(w2Dir, "png"), 800);
+
+            using (var pdfDoc = PdfDocument.Open(pdfPath))
+            {
+                string pt = pdfDoc.GetPage(1).Text ?? "";
+                Assert(pt.Contains("0.05") && pt.Contains("A") && pt.Contains("B"),
+                    $"Tolerance GD&T frame text missing from PDF: '{pt}'");
+                Assert(pt.Contains("missing_ref_plan.pdf"),
+                    $"PdfUnderlay label missing from PDF: '{pt}'");
+            }
+
+            string svgText = File.ReadAllText(svgPath, Encoding.UTF8);
+            int polyTags = System.Text.RegularExpressions.Regex.Matches(svgText, "<polyline ").Count;
+            int pathTags = System.Text.RegularExpressions.Regex.Matches(svgText, "<path ").Count;
+            Assert(polyTags >= 20, $"Expected >= 20 <polyline> strokes for W2-02 entities in SVG, got {polyTags}");
+            Assert(pathTags >= 1, $"Expected >= 1 filled <path> for MLine FillOn in SVG, got {pathTags}");
+
+            using (var bmp = SKBitmap.Decode(pngPath))
+            {
+                int ink = 0;
+                for (int y = 0; y < bmp.Height; y += 2)
+                    for (int x = 0; x < bmp.Width; x += 2)
+                    {
+                        var p = bmp.GetPixel(x, y);
+                        if (p.Red < 245 || p.Green < 245 || p.Blue < 245) ink++;
+                    }
+                Assert(ink > 300, $"Expected >300 non-white pixels in W2-02 PNG, got {ink}");
+            }
+        }
+
+        private static void RunWave2RichTableTests(string dir, Action<bool, string> Assert)
+        {
+            string w2Dir = Path.Combine(dir, "wave2_03");
+            Directory.CreateDirectory(w2Dir);
+            string dwgPath = Path.Combine(w2Dir, "rich_table_noblock.dwg");
+            string pdfPath = Path.Combine(w2Dir, "rich_table_noblock.pdf");
+            string svgPath = Path.Combine(w2Dir, "rich_table_noblock.svg");
+
+            var doc = new CadDocument(ACadVersion.AC1032);
+            var tbl = new TableEntity
+            {
+                InsertPoint = new XYZ(10, 100, 0)
+            };
+            tbl.Columns.Add(new TableEntity.Column { Width = 30.0 });
+            tbl.Columns.Add(new TableEntity.Column { Width = 50.0 });
+            tbl.Columns.Add(new TableEntity.Column { Width = 25.0 });
+
+            TableEntity.Cell MakeCell(string text, TableStyle.CellAlignmentType align, Color? bgFill = null, bool hideRight = false)
+            {
+                var cs = new TableStyle.CellStyle { CellAlignment = align };
+                if (bgFill.HasValue)
+                {
+                    cs.IsFillColorOn = true;
+                    cs.BackgroundColor = bgFill.Value;
+                }
+                if (hideRight)
+                {
+                    cs.RightBorder = new TableStyle.CellBorder(TableStyle.CellEdgeFlags.Right) { IsInvisible = true };
+                }
+                var cell = new TableEntity.Cell { Style = cs };
+                var cc = new TableEntity.CellContent
+                {
+                    ContentType = TableEntity.TableCellContentType.Value
+                };
+                cc.CadValue.SetValue(text);
+                cell.Contents.Add(cc);
+                return cell;
+            }
+
+            var r0 = new TableEntity.Row { Height = 12.0 };
+            r0.Cells.Add(MakeCell("Спецификация ГОСТ", TableStyle.CellAlignmentType.MiddleCenter, new Color(0xDC, 0xE8, 0xF8)));
+            r0.Cells.Add(MakeCell("", TableStyle.CellAlignmentType.MiddleCenter));
+            r0.Cells.Add(MakeCell("", TableStyle.CellAlignmentType.MiddleCenter));
+            tbl.Rows.Add(r0);
+
+            var r1 = new TableEntity.Row { Height = 10.0 };
+            r1.Cells.Add(MakeCell("Поз.", TableStyle.CellAlignmentType.MiddleCenter, hideRight: true));
+            r1.Cells.Add(MakeCell("Наименование", TableStyle.CellAlignmentType.MiddleLeft));
+            r1.Cells.Add(MakeCell("Кол.", TableStyle.CellAlignmentType.MiddleRight));
+            tbl.Rows.Add(r1);
+
+            var r2 = new TableEntity.Row { Height = 10.0 };
+            r2.Cells.Add(MakeCell("1", TableStyle.CellAlignmentType.MiddleCenter));
+            r2.Cells.Add(MakeCell("Кабель ВВГнг", TableStyle.CellAlignmentType.MiddleLeft));
+            r2.Cells.Add(MakeCell("42", TableStyle.CellAlignmentType.MiddleRight));
+            tbl.Rows.Add(r2);
+
+            tbl.MergedCellRanges.Add(new TableEntity.CellRange
+            {
+                TopRowIndex = 0,
+                BottomRowIndex = 0,
+                LeftColumnIndex = 0,
+                RightColumnIndex = 2
+            });
+
+            doc.ModelSpace.Entities.Add(tbl);
+
+            // Also verify \N column break decoding in MText
+            doc.ModelSpace.Entities.Add(new MText
+            {
+                Value = @"ColLine1\NColLine2",
+                Height = 4.0,
+                InsertPoint = new XYZ(10, 45, 0)
+            });
+
+            // Note: ACadSharp 3.8.x DwgWriter/DxfWriter omits TableEntity on save (DwgReader/DxfReader DO read it
+            // from AutoCAD-saved files). Render the in-memory TableEntity directly through RenderLayoutToCanvas.
+            var modelLay = DwgHelpers.GetLayouts(doc).First(l => !l.IsPaperSpace);
+            var view = new Box2D(-5, 30, 130, 115);
+            double pageW = 148.0, pageH = 105.0;
+            double upm = Math.Max(view.Width / pageW, view.Height / pageH);
+
+            int drawnPdf = 0;
+            var pdfBuilder = new PdfDocumentBuilder { DocumentTitle = "RichTable" };
+            using (var pdfCanvas = new PdfVectorCanvas(pdfBuilder, view, pageW, pageH, upm))
+            {
+                DwgRenderer.RenderLayoutToCanvas(doc, modelLay, pdfCanvas, view, null, null, ref drawnPdf);
+                pdfBuilder.AddPage("Model", pageW, pageH, pdfCanvas.BuildContentBytes());
+            }
+            pdfBuilder.Save(pdfPath);
+
+            int drawnSvg = 0;
+            using (var svgCanvas = new SvgVectorCanvas(view, pageW, pageH, upm))
+            {
+                DwgRenderer.RenderLayoutToCanvas(doc, modelLay, svgCanvas, view, null, null, ref drawnSvg);
+                svgCanvas.SaveToFile(svgPath);
+            }
+
+            string pngPath = Path.Combine(w2Dir, "rich_table.png");
+            int drawnPng = 0;
+            using (var skCanvas = new SkiaCanvas(800, 560, view, 20, upm))
+            {
+                DwgRenderer.RenderLayoutToCanvas(doc, modelLay, skCanvas, view, null, null, ref drawnPng);
+                skCanvas.SavePng(pngPath);
+            }
+
+            Assert(drawnPdf >= 2 && drawnSvg >= 2 && drawnPng >= 2,
+                $"Expected TableEntity + MText drawn on all 3 canvases, got pdf={drawnPdf}, svg={drawnSvg}, png={drawnPng}");
+
+            using (var pdfDoc = PdfDocument.Open(pdfPath))
+            {
+                string pt = pdfDoc.GetPage(1).Text ?? "";
+                Assert(pt.Contains("Спецификация ГОСТ"), $"Merged TableEntity title missing from PDF: '{pt}'");
+                Assert(pt.Contains("Наименование") && pt.Contains("Кабель ВВГнг") && pt.Contains("42"),
+                    $"TableEntity cell values missing from PDF: '{pt}'");
+                Assert(pt.Contains("ColLine1") && pt.Contains("ColLine2") && !pt.Contains("ColLine1NColLine2"),
+                    $"MText \\N column break not decoded cleanly in PDF: '{pt}'");
+            }
+
+            string svgText = File.ReadAllText(svgPath, Encoding.UTF8);
+            Assert(svgText.IndexOf("#DCE8F8", StringComparison.OrdinalIgnoreCase) >= 0,
+                "TableEntity header background fill #DCE8F8 missing from SVG");
+
+            using (var bmp = SKBitmap.Decode(pngPath))
+            {
+                int ink = 0;
+                for (int y = 0; y < bmp.Height; y += 2)
+                    for (int x = 0; x < bmp.Width; x += 2)
+                    {
+                        var p = bmp.GetPixel(x, y);
+                        if (p.Red < 245 || p.Green < 245 || p.Blue < 245) ink++;
+                    }
+                Assert(ink > 300, $"Expected >300 non-white pixels in rich TableEntity PNG, got {ink}");
+            }
+        }
+
+        private static void RunWave3ProxyGraphicsTests(string dir, Action<bool, string> Assert)
+        {
+            string w3Dir = Path.Combine(dir, "wave3_01");
+            Directory.CreateDirectory(w3Dir);
+            string pdfPath = Path.Combine(w3Dir, "proxy_graphics.pdf");
+            string svgPath = Path.Combine(w3Dir, "proxy_graphics.svg");
+            string pngPath = Path.Combine(w3Dir, "proxy_graphics.png");
+
+            var doc = new CadDocument(ACadVersion.AC1032);
+            var pe = new ProxyEntity();
+
+            // 1. Filled red polygon
+            pe.ProxyGeometries.Add(new ProxySubentColor { ColorIndex = 1 });
+            pe.ProxyGeometries.Add(new ProxySubentFillon { IsOn = true });
+            var pgPoly = new ProxyPolygon { Points = new List<XYZ>() };
+            pgPoly.Points.Add(new XYZ(10, 10, 0));
+            pgPoly.Points.Add(new XYZ(50, 10, 0));
+            pgPoly.Points.Add(new XYZ(50, 35, 0));
+            pgPoly.Points.Add(new XYZ(10, 35, 0));
+            pe.ProxyGeometries.Add(pgPoly);
+
+            // 2. Stroked true-color circle + arc
+            pe.ProxyGeometries.Add(new ProxySubentFillon { IsOn = false });
+            pe.ProxyGeometries.Add(new ProxySubentTrueColor { ColorMethod = ProxyColorMethod.ByColor, Color = new Color(0, 120, 220) });
+            pe.ProxyGeometries.Add(new ProxyCircle { Center = new XYZ(80, 22, 0), Radius = 12.0 });
+            pe.ProxyGeometries.Add(new ProxyCircularArc
+            {
+                Center = new XYZ(115, 22, 0),
+                Radius = 10.0,
+                Normal = new XYZ(0, 0, 1),
+                StartVectorDirection = new XYZ(1, 0, 0),
+                SweepAngle = Math.PI,
+                ArcType = 0
+            });
+
+            // 3. ProxyLwPolyine
+            var lw = new LwPolyline { IsClosed = true };
+            lw.Vertices.Add(new LwPolyline.Vertex(new XY(10, 45)));
+            lw.Vertices.Add(new LwPolyline.Vertex(new XY(40, 45)));
+            lw.Vertices.Add(new LwPolyline.Vertex(new XY(40, 60)));
+            lw.Vertices.Add(new LwPolyline.Vertex(new XY(10, 60)));
+            pe.ProxyGeometries.Add(new ProxyLwPolyine { Entity = lw });
+
+            // 4. ProxyShell
+            var sh = new ProxyShell
+            {
+                Vertices = new List<XYZ>(),
+                Faces = new List<int[]>()
+            };
+            sh.Vertices.Add(new XYZ(55, 45, 0));
+            sh.Vertices.Add(new XYZ(80, 45, 0));
+            sh.Vertices.Add(new XYZ(80, 60, 0));
+            sh.Vertices.Add(new XYZ(55, 60, 0));
+            sh.Faces.Add(new[] { 0, 1, 2, 3 });
+            pe.ProxyGeometries.Add(sh);
+
+            // 5. Model transform stack (translate +95, +45)
+            var m = Matrix4.Identity;
+            m.M03 = 95.0;
+            m.M13 = 45.0;
+            pe.ProxyGeometries.Add(new ProxyPushModelTransform { TransformationMatrix = m });
+            var txPl = new ProxyPolyline { Points = new List<XYZ>() };
+            txPl.Points.Add(new XYZ(0, 0, 0));
+            txPl.Points.Add(new XYZ(25, 15, 0));
+            pe.ProxyGeometries.Add(txPl);
+            pe.ProxyGeometries.Add(new ProxyPopModelTransform());
+
+            // 6. ProxyUnicodeText2 (SPDS Cyrillic caption)
+            pe.ProxyGeometries.Add(new ProxyUnicodeText2
+            {
+                Text = "СПДС Стена 250",
+                StartPoint = new XYZ(10, 72, 0),
+                TextDirection = new XYZ(1, 0, 0),
+                Height = 5.0,
+                WidthFactor = 0.85
+            });
+
+            doc.ModelSpace.Entities.Add(pe);
+
+            var bnd = GeometryMath2D.ComputeEntityBounds(pe, Xform2D.Identity);
+            Assert(bnd.IsValid && bnd.MaxX >= 115.0 && bnd.MaxY >= 70.0,
+                $"ProxyGraphicsRenderer.ComputeBounds failed: {bnd.MinX:F1},{bnd.MinY:F1}..{bnd.MaxX:F1},{bnd.MaxY:F1}");
+
+            var modelLay = DwgHelpers.GetLayouts(doc).First(l => !l.IsPaperSpace);
+            var view = new Box2D(0, 0, 140, 90);
+            double pageW = 148.0, pageH = 105.0;
+            double upm = Math.Max(view.Width / pageW, view.Height / pageH);
+
+            int drawnPdf = 0;
+            var pdfBuilder = new PdfDocumentBuilder { DocumentTitle = "ProxyTest" };
+            using (var pdfCanvas = new PdfVectorCanvas(pdfBuilder, view, pageW, pageH, upm))
+            {
+                DwgRenderer.RenderLayoutToCanvas(doc, modelLay, pdfCanvas, view, null, null, ref drawnPdf);
+                pdfBuilder.AddPage("Model", pageW, pageH, pdfCanvas.BuildContentBytes());
+            }
+            pdfBuilder.Save(pdfPath);
+
+            int drawnSvg = 0;
+            using (var svgCanvas = new SvgVectorCanvas(view, pageW, pageH, upm))
+            {
+                DwgRenderer.RenderLayoutToCanvas(doc, modelLay, svgCanvas, view, null, null, ref drawnSvg);
+                svgCanvas.SaveToFile(svgPath);
+            }
+
+            int drawnPng = 0;
+            using (var skCanvas = new SkiaCanvas(800, 520, view, 20, upm))
+            {
+                DwgRenderer.RenderLayoutToCanvas(doc, modelLay, skCanvas, view, null, null, ref drawnPng);
+                skCanvas.SavePng(pngPath);
+            }
+
+            Assert(drawnPdf >= 7 && drawnSvg >= 7 && drawnPng >= 7,
+                $"Expected >= 7 proxy primitives drawn, got pdf={drawnPdf}, svg={drawnSvg}, png={drawnPng}");
+
+            using (var pdfDoc = PdfDocument.Open(pdfPath))
+            {
+                string pt = pdfDoc.GetPage(1).Text ?? "";
+                Assert(pt.Contains("СПДС Стена 250"), $"ProxyUnicodeText2 missing from PDF: '{pt}'");
+            }
+
+            string svgText = File.ReadAllText(svgPath, Encoding.UTF8);
+            Assert(svgText.IndexOf("#C31C1C", StringComparison.OrdinalIgnoreCase) >= 0, "ProxySubentColor ACI 1 fill missing from SVG");
+            Assert(svgText.IndexOf("#0078DC", StringComparison.OrdinalIgnoreCase) >= 0, "ProxySubentTrueColor stroke missing from SVG");
+
+            using (var bmp = SKBitmap.Decode(pngPath))
+            {
+                int ink = 0;
+                for (int y = 0; y < bmp.Height; y += 2)
+                    for (int x = 0; x < bmp.Width; x += 2)
+                    {
+                        var p = bmp.GetPixel(x, y);
+                        if (p.Red < 245 || p.Green < 245 || p.Blue < 245) ink++;
+                    }
+                Assert(ink > 500, $"Expected >500 non-white pixels in proxy PNG, got {ink}");
+            }
+        }
+
+        private static void RunWave3AnnotativeScaleTests(string dir, Action<bool, string> Assert)
+        {
+            string w3Dir = Path.Combine(dir, "wave3_02");
+            Directory.CreateDirectory(w3Dir);
+
+            var doc = new CadDocument(ACadVersion.AC1032);
+            var s50 = doc.Scales.FirstOrDefault(s => string.Equals(s.Name, "1:50", StringComparison.OrdinalIgnoreCase));
+            if (s50 == null)
+            {
+                s50 = new Scale { Name = "1:50", PaperUnits = 1.0, DrawingUnits = 50.0 };
+                doc.Scales.Add(s50);
+            }
+            var s100 = doc.Scales.FirstOrDefault(s => string.Equals(s.Name, "1:100", StringComparison.OrdinalIgnoreCase));
+            if (s100 == null)
+            {
+                s100 = new Scale { Name = "1:100", PaperUnits = 1.0, DrawingUnits = 100.0 };
+                doc.Scales.Add(s100);
+            }
+
+            var annoAllVar = doc.DictionaryVariables.FirstOrDefault(v => string.Equals(v.Name, "ANNOALLVISIBLE", StringComparison.OrdinalIgnoreCase));
+            if (annoAllVar == null)
+            {
+                annoAllVar = new DictionaryVariable("ANNOALLVISIBLE", "0");
+                doc.DictionaryVariables.Add(annoAllVar);
+            }
+            else
+            {
+                annoAllVar.Value = "0";
+            }
+
+            void AttachScales(Entity ent, params (Scale sc, bool isDef)[] entries)
+            {
+                var xdict = ent.CreateExtendedDictionary();
+                var mgr = new CadDictionary("ACDB_CONTEXTDATA_MANAGER");
+                var scDict = new CadDictionary("ACDB_ANNOTATIONSCALES");
+                xdict.Add(mgr);
+                mgr.Add(scDict);
+                int idx = 0;
+                foreach (var (sc, isDef) in entries)
+                {
+                    scDict.Add(new MTextAttributeObjectContextData
+                    {
+                        Name = $"ctx_{idx++}",
+                        Scale = sc,
+                        Default = isDef
+                    });
+                }
+            }
+
+            var tOnly50 = new TextEntity { Value = "ONLY_1_50", Height = 100.0, InsertPoint = new XYZ(0, 100, 0) };
+            AttachScales(tOnly50, (s50, true));
+            var tBoth = new TextEntity { Value = "BOTH_SCALES", Height = 100.0, InsertPoint = new XYZ(0, 0, 0) };
+            AttachScales(tBoth, (s50, true), (s100, false));
+            var tAlways = new TextEntity { Value = "ALWAYS_VISIBLE", Height = 100.0, InsertPoint = new XYZ(0, -100, 0) };
+
+            doc.ModelSpace.Entities.Add(tOnly50);
+            doc.ModelSpace.Entities.Add(tBoth);
+            doc.ModelSpace.Entities.Add(tAlways);
+
+            var psLay = doc.Layouts.First(l => l.IsPaperSpace);
+            // Viewport 1: 1:50 scale
+            psLay.AssociatedBlock.Entities.Add(new Viewport
+            {
+                Center = new XYZ(60, 100, 0),
+                Width = 100,
+                Height = 80,
+                ViewCenter = new XY(0, 0),
+                ViewHeight = 4000,
+                Scale = s50,
+                Status = ViewportStatusFlags.CurrentlyAlwaysEnabled
+            });
+            // Viewport 2: 1:100 scale
+            psLay.AssociatedBlock.Entities.Add(new Viewport
+            {
+                Center = new XYZ(180, 100, 0),
+                Width = 100,
+                Height = 80,
+                ViewCenter = new XY(0, 0),
+                ViewHeight = 8000,
+                Scale = s100,
+                Status = ViewportStatusFlags.CurrentlyAlwaysEnabled
+            });
+
+            var psSlice = DwgHelpers.GetLayouts(doc).First(l => l.IsPaperSpace);
+            var view = new Box2D(0, 0, 240, 200);
+            double upm = 1.0;
+
+            string RenderSvg()
+            {
+                string p = Path.Combine(w3Dir, "anno_" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".svg");
+                int d = 0;
+                using (var svgCanvas = new SvgVectorCanvas(view, 240, 200, upm))
+                {
+                    DwgRenderer.RenderLayoutToCanvas(doc, psSlice, svgCanvas, view, null, null, ref d);
+                    svgCanvas.SaveToFile(p);
+                }
+                return File.ReadAllText(p, Encoding.UTF8);
+            }
+
+            // 1. ANNOALLVISIBLE = 0: ONLY_1_50 must appear ONCE (only in VP 1:50); BOTH_SCALES & ALWAYS_VISIBLE appear TWICE!
+            string svgOff = RenderSvg();
+            int cOnly50 = System.Text.RegularExpressions.Regex.Matches(svgOff, ">ONLY_1_50<").Count;
+            int cBoth = System.Text.RegularExpressions.Regex.Matches(svgOff, ">BOTH_SCALES<").Count;
+            int cAlways = System.Text.RegularExpressions.Regex.Matches(svgOff, ">ALWAYS_VISIBLE<").Count;
+            Assert(cOnly50 == 1, $"With ANNOALLVISIBLE=0, ONLY_1_50 must render once (1:50 VP only), got {cOnly50}");
+            Assert(cBoth == 2, $"With ANNOALLVISIBLE=0, BOTH_SCALES must render in both VPs, got {cBoth}");
+            Assert(cAlways == 2, $"Non-annotative ALWAYS_VISIBLE must render in both VPs, got {cAlways}");
+
+            // 2. Flip ANNOALLVISIBLE = 1: ONLY_1_50 must now appear in BOTH viewports!
+            annoAllVar.Value = "1";
+            string svgOn = RenderSvg();
+            int cOnly50On = System.Text.RegularExpressions.Regex.Matches(svgOn, ">ONLY_1_50<").Count;
+            Assert(cOnly50On == 2, $"With ANNOALLVISIBLE=1, ONLY_1_50 must render in both VPs, got {cOnly50On}");
+        }
+
+        private static void RunWave3DynamicFieldTests(string dir, Action<bool, string> Assert)
+        {
+            string w3Dir = Path.Combine(dir, "wave3_03");
+            Directory.CreateDirectory(w3Dir);
+            string pdfPath = Path.Combine(w3Dir, "fields.pdf");
+
+            var doc = new CadDocument(ACadVersion.AC1032);
+            doc.SummaryInfo.Title = "Цех №3";
+
+            // Room contour 4000 x 3000 mm = 12.00 m2
+            var room = new LwPolyline { IsClosed = true };
+            room.Vertices.Add(new LwPolyline.Vertex(new XY(0, 0)));
+            room.Vertices.Add(new LwPolyline.Vertex(new XY(4000, 0)));
+            room.Vertices.Add(new LwPolyline.Vertex(new XY(4000, 3000)));
+            room.Vertices.Add(new LwPolyline.Vertex(new XY(0, 3000)));
+            doc.ModelSpace.Entities.Add(room);
+
+            // Circle R = 500 mm -> D = 1000 mm
+            var cir = new Circle(new XYZ(2000, 1500, 0), 500.0);
+            doc.ModelSpace.Entities.Add(cir);
+
+            void AttachField(Entity ent, string fieldCode, params Entity[] linkedTargets)
+            {
+                var xdict = ent.CreateExtendedDictionary();
+                var fDict = new CadDictionary("ACAD_FIELD");
+                xdict.Add(fDict);
+                var fld = new Field { Name = "TEXT", FieldCode = fieldCode };
+                foreach (var t in linkedTargets) fld.CadObjects.Add(t);
+                fDict.Add(fld);
+            }
+
+            var tTitle = new TextEntity { Value = "----", Height = 120.0, InsertPoint = new XYZ(200, 2600, 0) };
+            AttachField(tTitle, @"%<\AcVar Title>%");
+            var tTab = new TextEntity { Value = "----", Height = 120.0, InsertPoint = new XYZ(200, 2200, 0) };
+            AttachField(tTab, @"%<\AcVar Ctab>%");
+            var tArea = new MText { Value = "----", Height = 120.0, InsertPoint = new XYZ(200, 1800, 0) };
+            AttachField(tArea, $@"%<\AcObjProp Object(%<\_ObjId {room.Handle}>%).Area \f ""%lu2%pr2%ct8[1e-06]%ps[S=, м2]"">%", room);
+            var tDiam = new TextEntity { Value = "----", Height = 120.0, InsertPoint = new XYZ(200, 1400, 0) };
+            AttachField(tDiam, $@"%<\AcExpr (%<\AcObjProp Object(%<\_ObjId {cir.Handle}>%).Radius>% * 2) \f ""%pr0%ps[D=, мм]"">%", cir);
+
+            doc.ModelSpace.Entities.Add(tTitle);
+            doc.ModelSpace.Entities.Add(tTab);
+            doc.ModelSpace.Entities.Add(tArea);
+            doc.ModelSpace.Entities.Add(tDiam);
+
+            var modelLay = DwgHelpers.GetLayouts(doc).First(l => !l.IsPaperSpace);
+            var view = new Box2D(-200, -200, 4200, 3200);
+            double pageW = 297.0, pageH = 210.0;
+            double upm = Math.Max(view.Width / pageW, view.Height / pageH);
+
+            int drawnPdf = 0;
+            var pdfBuilder = new PdfDocumentBuilder { DocumentTitle = "FieldsTest" };
+            using (var pdfCanvas = new PdfVectorCanvas(pdfBuilder, view, pageW, pageH, upm))
+            {
+                DwgRenderer.RenderLayoutToCanvas(doc, modelLay, pdfCanvas, view, null, null, ref drawnPdf);
+                pdfBuilder.AddPage("Model", pageW, pageH, pdfCanvas.BuildContentBytes());
+            }
+            pdfBuilder.Save(pdfPath);
+
+            using (var pdfDoc = PdfDocument.Open(pdfPath))
+            {
+                string pt = pdfDoc.GetPage(1).Text ?? "";
+                Assert(pt.Contains("Цех №3"), $"AcVar Title field failed in PDF: '{pt}'");
+                Assert(pt.Contains("Model"), $"AcVar Ctab field failed in PDF: '{pt}'");
+                Assert(pt.Contains("S=12.00 м2"), $"AcObjProp Area field failed in PDF: '{pt}'");
+                Assert(pt.Contains("D=1000 мм"), $"AcExpr Radius*2 field failed in PDF: '{pt}'");
+                Assert(!pt.Contains("----"), $"Stale field placeholder '----' remained in PDF: '{pt}'");
+            }
+        }
+
+        private static CadDocument BuildWave4SampleDoc(bool mutated)
+        {
+            var doc = new CadDocument(ACadVersion.AC1032);
+            doc.Header.InsUnits = ACadSharp.Types.Units.UnitsType.Millimeters;
+            var style = new TextStyle("GOST") { Filename = "arial.ttf" };
+            if (!doc.TextStyles.Contains("GOST"))
+                doc.TextStyles.Add(style);
+
+            // Outer frame stays identical so both PDFs map the exact same world extent to the sheet
+            var frame = new LwPolyline { IsClosed = true };
+            frame.Vertices.Add(new LwPolyline.Vertex(new XY(0, 0)));
+            frame.Vertices.Add(new LwPolyline.Vertex(new XY(4000, 0)));
+            frame.Vertices.Add(new LwPolyline.Vertex(new XY(4000, 2800)));
+            frame.Vertices.Add(new LwPolyline.Vertex(new XY(0, 2800)));
+            doc.ModelSpace.Entities.Add(frame);
+
+            // Wall line shifted in mutated variant
+            double wallX = mutated ? 1850.0 : 1200.0;
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(wallX, 300, 0), new XYZ(wallX, 2400, 0)));
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(300, 1200, 0), new XYZ(3500, 1200, 0)));
+
+            // Circle + solid hatch
+            doc.ModelSpace.Entities.Add(new Circle(new XYZ(2800, 1900, 0), 320.0));
+            var hPoly = new LwPolyline { IsClosed = true };
+            hPoly.Vertices.Add(new LwPolyline.Vertex(new XY(400, 400)));
+            hPoly.Vertices.Add(new LwPolyline.Vertex(new XY(900, 400)));
+            hPoly.Vertices.Add(new LwPolyline.Vertex(new XY(900, 800)));
+            hPoly.Vertices.Add(new LwPolyline.Vertex(new XY(400, 800)));
+            doc.ModelSpace.Entities.Add(hPoly);
+
+            doc.ModelSpace.Entities.Add(new TextEntity { Value = "План этажа 1", Height = 120.0, InsertPoint = new XYZ(400, 2350, 0), Style = style });
+            doc.ModelSpace.Entities.Add(new TextEntity { Value = "М 1:100", Height = 100.0, InsertPoint = new XYZ(400, 2000, 0), Style = style });
+
+            // Shift "Ось А" significantly so bbox drift on sheet is well above 5mm
+            double axisX = mutated ? 2950.0 : 2100.0;
+            doc.ModelSpace.Entities.Add(new TextEntity { Value = "Ось А", Height = 110.0, InsertPoint = new XYZ(axisX, 1450, 0), Style = style });
+
+            if (!mutated)
+            {
+                doc.ModelSpace.Entities.Add(new TextEntity { Value = "Лист 1", Height = 110.0, InsertPoint = new XYZ(3100, 400, 0), Style = style });
+            }
+            else
+            {
+                doc.ModelSpace.Entities.Add(new TextEntity { Value = "ЧЕРНОВИК", Height = 130.0, InsertPoint = new XYZ(3000, 400, 0), Style = style });
+            }
+
+            return doc;
+        }
+
+        private static void RunWave4ComparePdfTests(string dir, Action<bool, string> Assert)
+        {
+            string w4Dir = Path.Combine(dir, "wave4_01");
+            Directory.CreateDirectory(w4Dir);
+
+            string refDwg = Path.Combine(w4Dir, "ref.dwg");
+            string mutDwg = Path.Combine(w4Dir, "mutated.dwg");
+            string refPdf = Path.Combine(w4Dir, "ref.pdf");
+            string samePdf = Path.Combine(w4Dir, "same.pdf");
+            string mutPdf = Path.Combine(w4Dir, "mutated.pdf");
+            string diffSameDir = Path.Combine(w4Dir, "diff_same");
+            string diffMutDir = Path.Combine(w4Dir, "diff_mut");
+
+            DwgHelpers.SaveDocument(BuildWave4SampleDoc(false), refDwg);
+            DwgHelpers.SaveDocument(BuildWave4SampleDoc(true), mutDwg);
+
+            DwgRenderer.ExportVector(new JObject { ["file_path"] = refDwg, ["format"] = "pdf", ["output_path"] = refPdf, ["layouts"] = new JArray("Model") });
+            DwgRenderer.ExportVector(new JObject { ["file_path"] = refDwg, ["format"] = "pdf", ["output_path"] = samePdf, ["layouts"] = new JArray("Model") });
+            DwgRenderer.ExportVector(new JObject { ["file_path"] = mutDwg, ["format"] = "pdf", ["output_path"] = mutPdf, ["layouts"] = new JArray("Model") });
+
+            // 1. Identical pair must pass with near-1.0 SSIM, ink SSIM, text recall, and ~0 drift
+            var sameRes = PdfVisualComparer.Compare(new JObject
+            {
+                ["actual_pdf"] = samePdf,
+                ["reference_pdf"] = refPdf,
+                ["diff_dir"] = diffSameDir,
+                ["dpi"] = 120,
+                ["rasterizer"] = "pdfpig",
+                ["min_ssim"] = 0.99,
+                ["min_ink_ssim"] = 0.99,
+                ["min_text_recall"] = 0.99,
+                ["max_bbox_drift_mm"] = 0.5
+            });
+            var sameSum = (JObject)sameRes["summary"];
+            Assert(sameRes.Value<bool>("passed"), $"Identical PDF comparison failed: {sameRes}");
+            Assert(sameSum.Value<double>("min_ssim") >= 0.999, $"Expected min_ssim >= 0.999, got {sameSum["min_ssim"]}");
+            Assert(sameSum.Value<double>("min_ink_ssim") >= 0.999, $"Expected min_ink_ssim >= 0.999, got {sameSum["min_ink_ssim"]}");
+            Assert(sameSum.Value<double>("min_text_recall") >= 0.999, $"Expected min_text_recall >= 0.999, got {sameSum["min_text_recall"]}");
+            Assert(sameSum.Value<double>("max_bbox_drift_mm") <= 0.1, $"Expected max_bbox_drift_mm <= 0.1, got {sameSum["max_bbox_drift_mm"]}");
+            string sameDiffPng = sameRes["pages"][0].Value<string>("diff_png");
+            Assert(!string.IsNullOrEmpty(sameDiffPng) && File.Exists(sameDiffPng), "Identical diff PNG was not written");
+
+            // 2. Mutated pair must fail and expose red/blue diff pixels, missing/extra words, and bbox drift
+            var mutRes = PdfVisualComparer.Compare(new JObject
+            {
+                ["actual_pdf"] = mutPdf,
+                ["reference_pdf"] = refPdf,
+                ["diff_dir"] = diffMutDir,
+                ["dpi"] = 120,
+                ["rasterizer"] = "pdfpig",
+                ["min_ssim"] = 0.99,
+                ["min_text_recall"] = 0.95,
+                ["max_bbox_drift_mm"] = 2.0
+            });
+            var mutSum = (JObject)mutRes["summary"];
+            var mutPage = (JObject)mutRes["pages"][0];
+            Assert(!mutRes.Value<bool>("passed"), "Mutated PDF comparison unexpectedly passed");
+            Assert(mutSum.Value<double>("min_ink_ssim") < 0.98, $"Expected mutated ink_ssim < 0.98, got {mutSum["min_ink_ssim"]}");
+            Assert(mutPage.Value<double>("pixel_diff_pct") > 0.05, $"Expected pixel_diff_pct > 0.05, got {mutPage["pixel_diff_pct"]}");
+            Assert(mutSum.Value<double>("min_text_recall") < 1.0, $"Expected mutated text_recall < 1.0, got {mutSum["min_text_recall"]}");
+            Assert(mutSum.Value<double>("max_bbox_drift_mm") > 2.0, $"Expected mutated max_bbox_drift_mm > 2.0, got {mutSum["max_bbox_drift_mm"]}");
+
+            var missing = ((JArray)mutPage["missing_texts"]).Select(t => t.ToString()).ToList();
+            var extra = ((JArray)mutPage["extra_texts"]).Select(t => t.ToString()).ToList();
+            Assert(missing.Any(t => t.IndexOf("Лист", StringComparison.OrdinalIgnoreCase) >= 0 || t == "1"),
+                $"Expected missing_texts to include 'Лист'/'1', got: [{string.Join(", ", missing)}]");
+            Assert(extra.Any(t => t.IndexOf("ЧЕРНОВИК", StringComparison.OrdinalIgnoreCase) >= 0),
+                $"Expected extra_texts to include 'ЧЕРНОВИК', got: [{string.Join(", ", extra)}]");
+
+            string mutDiffPng = mutPage.Value<string>("diff_png");
+            Assert(!string.IsNullOrEmpty(mutDiffPng) && File.Exists(mutDiffPng), "Mutated diff PNG was not written");
+            using (var diffBmp = SKBitmap.Decode(mutDiffPng))
+            {
+                bool hasRed = false, hasBlue = false;
+                for (int y = 34; y < diffBmp.Height; y++)
+                {
+                    for (int x = 0; x < diffBmp.Width; x++)
+                    {
+                        var p = diffBmp.GetPixel(x, y);
+                        if (p.Red > 200 && p.Green < 60 && p.Blue < 60) hasRed = true;
+                        if (p.Blue > 200 && p.Red < 60) hasBlue = true;
+                        if (hasRed && hasBlue) break;
+                    }
+                    if (hasRed && hasBlue) break;
+                }
+                Assert(hasRed && hasBlue, $"Expected both red (ref-only) and blue (actual-only) pixels in diff PNG; red={hasRed}, blue={hasBlue}");
+            }
+
+            // 3. Missing file error handling
+            bool threw = false;
+            try
+            {
+                PdfVisualComparer.Compare(new JObject
+                {
+                    ["actual_pdf"] = Path.Combine(w4Dir, "does_not_exist.pdf"),
+                    ["reference_pdf"] = refPdf
+                });
+            }
+            catch (FileNotFoundException)
+            {
+                threw = true;
+            }
+            Assert(threw, "Expected FileNotFoundException for missing actual_pdf");
+        }
+
+        private static void RunWave4GoldenCorpusTests(string dir, Action<bool, string> Assert)
+        {
+            string w4Dir = Path.Combine(dir, "wave4_02");
+            string corpusDir = Path.Combine(w4Dir, "corpus_manifest");
+            string arDir = Path.Combine(corpusDir, "AR");
+            string kjDir = Path.Combine(corpusDir, "KJ");
+            string outDir = Path.Combine(w4Dir, "report_manifest");
+            Directory.CreateDirectory(arDir);
+            Directory.CreateDirectory(kjDir);
+
+            string arDwg = Path.Combine(arDir, "floor1.dwg");
+            string arRefPdf = Path.Combine(arDir, "floor1.reference.pdf");
+            string kjDwg = Path.Combine(kjDir, "slab1.dwg");
+            string kjRefPdf = Path.Combine(kjDir, "slab1.reference.pdf");
+
+            DwgHelpers.SaveDocument(BuildWave4SampleDoc(false), arDwg);
+            DwgRenderer.ExportVector(new JObject { ["file_path"] = arDwg, ["format"] = "pdf", ["output_path"] = arRefPdf, ["layouts"] = new JArray("Model") });
+
+            // Make KJ reference from non-mutated doc and KJ actual from mutated doc so KJ intentionally fails
+            string kjTempRefDwg = Path.Combine(w4Dir, "kj_ref_src.dwg");
+            DwgHelpers.SaveDocument(BuildWave4SampleDoc(false), kjTempRefDwg);
+            DwgRenderer.ExportVector(new JObject { ["file_path"] = kjTempRefDwg, ["format"] = "pdf", ["output_path"] = kjRefPdf, ["layouts"] = new JArray("Model") });
+            DwgHelpers.SaveDocument(BuildWave4SampleDoc(true), kjDwg);
+
+            var manifest = new JObject
+            {
+                ["defaults"] = new JObject
+                {
+                    ["dpi"] = 110,
+                    ["rasterizer"] = "pdfpig",
+                    ["min_ssim"] = 0.98,
+                    ["min_text_recall"] = 0.95,
+                    ["max_bbox_drift_mm"] = 2.0
+                },
+                ["cases"] = new JArray
+                {
+                    new JObject
+                    {
+                        ["id"] = "ar_plan_pass",
+                        ["discipline"] = "АР",
+                        ["dwg"] = "AR/floor1.dwg",
+                        ["reference_pdf"] = "AR/floor1.reference.pdf",
+                        ["layout"] = "Model"
+                    },
+                    new JObject
+                    {
+                        ["id"] = "kj_frame_fail",
+                        ["discipline"] = "КЖ",
+                        ["dwg"] = "KJ/slab1.dwg",
+                        ["reference_pdf"] = "KJ/slab1.reference.pdf",
+                        ["layout"] = "Model"
+                    }
+                }
+            };
+            File.WriteAllText(Path.Combine(corpusDir, "corpus.json"), manifest.ToString(Newtonsoft.Json.Formatting.Indented), Encoding.UTF8);
+
+            var res = GoldenCorpusRunner.RunCorpus(new JObject { ["corpus_dir"] = corpusDir, ["output_dir"] = outDir });
+            Assert(res.Value<int>("total_cases") == 2, $"Expected 2 corpus cases, got {res["total_cases"]}");
+            Assert(res.Value<int>("passed_cases") == 1, $"Expected 1 passed case, got {res["passed_cases"]}");
+            Assert(res.Value<int>("failed_cases") == 1, $"Expected 1 failed case, got {res["failed_cases"]}");
+            Assert(res.Value<int>("errored_cases") == 0, $"Expected 0 errored cases, got {res["errored_cases"]}");
+            Assert(!res.Value<bool>("all_passed"), "Expected all_passed=false for mixed corpus");
+
+            var discs = ((JArray)res["by_discipline"]).Select(d => d.Value<string>("discipline")).ToList();
+            Assert(discs.Contains("АР") && discs.Contains("КЖ"), $"Expected АР & КЖ disciplines, got [{string.Join(", ", discs)}]");
+
+            string reportJsonPath = res.Value<string>("report_json");
+            string reportHtmlPath = res.Value<string>("report_html");
+            Assert(File.Exists(reportJsonPath), "report.json missing");
+            Assert(File.Exists(reportHtmlPath), "report.html missing");
+            var repParsed = JObject.Parse(File.ReadAllText(reportJsonPath, Encoding.UTF8));
+            Assert(repParsed.Value<int>("total_cases") == 2, "report.json total_cases mismatch");
+            string html = File.ReadAllText(reportHtmlPath, Encoding.UTF8);
+            Assert(html.Contains("АР") && html.Contains("КЖ") && html.Contains("ar_plan_pass") && html.Contains("kj_frame_fail"),
+                "report.html missing expected discipline or case identifiers");
+
+            // 2. Auto-discovery mode (no corpus.json)
+            string autoDir = Path.Combine(w4Dir, "corpus_auto");
+            string autoOut = Path.Combine(w4Dir, "report_auto");
+            string autoSub = Path.Combine(autoDir, "EOM");
+            Directory.CreateDirectory(autoSub);
+            string autoDwg = Path.Combine(autoSub, "sample.dwg");
+            string autoRef = Path.Combine(autoSub, "sample.reference.pdf");
+            DwgHelpers.SaveDocument(BuildWave4SampleDoc(false), autoDwg);
+            DwgRenderer.ExportVector(new JObject { ["file_path"] = autoDwg, ["format"] = "pdf", ["output_path"] = autoRef, ["layouts"] = new JArray("Model") });
+
+            var autoRes = GoldenCorpusRunner.RunCorpus(new JObject
+            {
+                ["corpus_dir"] = autoDir,
+                ["output_dir"] = autoOut,
+                ["dpi"] = 110,
+                ["rasterizer"] = "pdfpig"
+            });
+            Assert(autoRes.Value<int>("total_cases") == 1, $"Auto-discovery expected 1 case, got {autoRes["total_cases"]}");
+            Assert(autoRes.Value<int>("passed_cases") == 1, $"Auto-discovery expected 1 pass, got {autoRes["passed_cases"]}");
+            Assert(autoRes.Value<bool>("all_passed"), "Auto-discovery expected all_passed=true");
         }
 
         private static string EncodeStepUnicode(string text)

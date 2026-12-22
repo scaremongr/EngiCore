@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -14,26 +15,193 @@ using SkiaSharp;
 namespace AiDwgCore.Rendering
 {
     /// <summary>
-    /// Minimal pure-C# TrueType (.ttf) parser for PDF Type0 / CIDFontType2 embedding:
-    /// reads 'head' (unitsPerEm, bbox), 'hhea' (numberOfHMetrics, ascender, descender),
+    /// Pure-C# TrueType (.ttf) parser for PDF Type0 / CIDFontType2 embedding:
+    /// reads 'head' (unitsPerEm, bbox, macStyle), 'hhea' (numberOfHMetrics, ascender, descender),
+    /// 'OS/2' (fsSelection bold/italic, sCapHeight), 'name' (family/subfamily/full/PostScript names),
     /// 'hmtx' (advanceWidth per glyphId), and 'cmap' Format 4 (Unicode BMP -> glyphId).
+    /// Also maintains a cached system/user/CAD font catalog for accurate per-style font resolution.
     /// </summary>
     internal sealed class TrueTypeFontData
     {
         public byte[] RawBytes;
+        public string SourcePath = "";
+        public string FamilyName = "";
+        public string SubfamilyName = "";
+        public string FullName = "";
         public string PostScriptName = "ArialMT";
+        public bool IsBold;
+        public bool IsItalic;
         public int UnitsPerEm = 2048;
         public short XMin = -500, YMin = -300, XMax = 2000, YMax = 1900;
         public short Ascender = 1854, Descender = -434, CapHeight = 1467;
         public ushort[] GlyphAdvances;
         private readonly Dictionary<int, ushort> _charToGid = new Dictionary<int, ushort>();
 
-        private static bool IsAcceptableFont(TrueTypeFontData parsed)
+        public double CapToEmRatio
         {
-            return parsed != null &&
-                   parsed._charToGid.Count > 50 &&
-                   parsed.GetGlyphId('A') != 0 &&
-                   parsed.GetGlyphId('\u0410') != 0;
+            get
+            {
+                if (CapHeight > 100 && UnitsPerEm > 100)
+                    return Math.Max(1.15, Math.Min(1.65, (double)UnitsPerEm / CapHeight));
+                return 1.38;
+            }
+        }
+
+        [ThreadStatic]
+        private static List<string> _activeExtraFontDirs;
+
+        internal static IReadOnlyList<string> GetActiveExtraFontDirs() => _activeExtraFontDirs;
+
+        internal sealed class FontSearchScope : IDisposable
+        {
+            private readonly List<string> _prev;
+
+            public FontSearchScope(string drawingPath, IEnumerable<string> extraDirs = null)
+            {
+                _prev = _activeExtraFontDirs;
+                var dirs = new List<string>();
+                if (!string.IsNullOrWhiteSpace(drawingPath))
+                {
+                    try
+                    {
+                        string d = Path.GetDirectoryName(Path.GetFullPath(drawingPath));
+                        AddDirIfExists(dirs, d);
+                        if (!string.IsNullOrEmpty(d))
+                        {
+                            AddDirIfExists(dirs, Path.Combine(d, "Fonts"));
+                            AddDirIfExists(dirs, Path.Combine(d, "fonts"));
+                            AddDirIfExists(dirs, Path.Combine(d, "Шрифты"));
+                        }
+                    }
+                    catch { }
+                }
+                if (extraDirs != null)
+                {
+                    foreach (var ed in extraDirs)
+                        AddDirIfExists(dirs, ed);
+                }
+                _activeExtraFontDirs = dirs.Count > 0 ? dirs : _prev;
+            }
+
+            public void Dispose()
+            {
+                _activeExtraFontDirs = _prev;
+            }
+        }
+
+        private sealed class FontCatalogEntry
+        {
+            public string FilePath;
+            public string FileStem;
+            public string FamilyName;
+            public string SubfamilyName;
+            public string FullName;
+            public string NormFileStem;
+            public string NormFamily;
+            public string NormFull;
+            public bool IsBold;
+            public bool IsItalic;
+        }
+
+        private static readonly ConcurrentDictionary<string, TrueTypeFontData> ParsedFontCache =
+            new ConcurrentDictionary<string, TrueTypeFontData>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly ConcurrentDictionary<string, TrueTypeFontData> ResolvedQueryCache =
+            new ConcurrentDictionary<string, TrueTypeFontData>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly Lazy<List<FontCatalogEntry>> SystemCatalog =
+            new Lazy<List<FontCatalogEntry>>(BuildSystemCatalog);
+
+        private static readonly Lazy<TrueTypeFontData> DefaultSystemFont =
+            new Lazy<TrueTypeFontData>(TryLoadSystemFontInternal);
+
+        private static readonly Dictionary<string, string[]> FontAliases =
+            new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+            {
+                // Russian GOST / ESKD / SPDS TrueType & SHX mappings
+                ["gosttypea"] = new[] { "gosttypea", "gosta", "gost2304typea", "csgost2304", "gostcommon", "isocpeur", "arialnarrow", "arial", "liberationsans" },
+                ["gosta"] = new[] { "gosttypea", "gosta", "gost2304typea", "csgost2304", "gostcommon", "isocpeur", "arialnarrow", "arial", "liberationsans" },
+                ["gosttypeb"] = new[] { "gosttypeb", "gostb", "gost2304typeb", "gosttypea", "gostcommon", "isocpeur", "arial", "liberationsans" },
+                ["gostb"] = new[] { "gosttypeb", "gostb", "gost2304typeb", "gosttypea", "gostcommon", "isocpeur", "arial", "liberationsans" },
+                ["gostcommon"] = new[] { "gostcommon", "gosttypea", "csgost2304", "isocpeur", "arial", "liberationsans" },
+                ["gost2304"] = new[] { "gosttypea", "gost2304", "csgost2304", "gostcommon", "isocpeur", "arial", "liberationsans" },
+                ["csgost2304"] = new[] { "csgost2304", "gosttypea", "gostcommon", "isocpeur", "arial", "liberationsans" },
+                ["mipgost"] = new[] { "mipgost", "gosttypea", "gostcommon", "isocpeur", "arial", "liberationsans" },
+                ["spds"] = new[] { "spds", "gosttypea", "gostcommon", "isocpeur", "arial", "liberationsans" },
+                ["eskd"] = new[] { "eskd", "gosttypea", "gostcommon", "isocpeur", "arial", "liberationsans" },
+                ["gost"] = new[] { "gosttypea", "gostcommon", "csgost2304", "isocpeur", "arial", "liberationsans" },
+                ["isocpeur"] = new[] { "isocpeur", "gostcommon", "gosttypea", "arial", "liberationsans", "dejavusans" },
+                ["isocp"] = new[] { "isocpeur", "gostcommon", "gosttypea", "arial", "liberationsans" },
+                ["isocp2"] = new[] { "isocpeur", "gostcommon", "gosttypea", "arial", "liberationsans" },
+                ["isocp3"] = new[] { "isocpeur", "gostcommon", "gosttypea", "arial", "liberationsans" },
+                ["simplex"] = new[] { "isocpeur", "gostcommon", "arial", "liberationsans" },
+                ["romans"] = new[] { "isocpeur", "gostcommon", "arial", "liberationsans" },
+                ["txt"] = new[] { "isocpeur", "arial", "liberationsans" },
+                // Standard TrueType families (Windows <-> Linux Liberation/Free/DejaVu equivalents)
+                ["timesnewroman"] = new[] { "timesnewroman", "times", "liberationserif", "freeserif", "dejavuserif" },
+                ["times"] = new[] { "timesnewroman", "times", "liberationserif", "freeserif", "dejavuserif" },
+                ["timesbd"] = new[] { "timesnewroman", "timesbd", "liberationserif", "freeserif" },
+                ["timesi"] = new[] { "timesnewroman", "timesi", "liberationserif", "freeserif" },
+                ["timesbi"] = new[] { "timesnewroman", "timesbi", "liberationserif", "freeserif" },
+                ["arial"] = new[] { "arial", "liberationsans", "freesans", "dejavusans", "notosans" },
+                ["arialbd"] = new[] { "arial", "arialbd", "liberationsans", "freesans" },
+                ["ariali"] = new[] { "arial", "ariali", "liberationsans", "freesans" },
+                ["arialbi"] = new[] { "arial", "arialbi", "liberationsans", "freesans" },
+                ["arialnarrow"] = new[] { "arialnarrow", "arialn", "liberationsansnarrow", "isocpeur", "arial", "liberationsans" },
+                ["arialn"] = new[] { "arialnarrow", "arialn", "liberationsansnarrow", "isocpeur", "arial", "liberationsans" },
+                ["helvetica"] = new[] { "arial", "liberationsans", "freesans", "dejavusans" },
+                ["couriernew"] = new[] { "couriernew", "cour", "liberationmono", "freemono", "dejavusansmono" },
+                ["cour"] = new[] { "couriernew", "cour", "liberationmono", "freemono", "dejavusansmono" },
+                ["consolas"] = new[] { "consolas", "consola", "liberationmono", "dejavusansmono", "freemono" },
+                ["consola"] = new[] { "consolas", "consola", "liberationmono", "dejavusansmono", "freemono" },
+                ["calibri"] = new[] { "calibri", "carlito", "arial", "liberationsans", "dejavusans" },
+                ["cambria"] = new[] { "cambria", "caladea", "timesnewroman", "liberationserif", "freeserif" },
+                ["tahoma"] = new[] { "tahoma", "arial", "liberationsans", "dejavusans" },
+                ["verdana"] = new[] { "verdana", "dejavusans", "arial", "liberationsans" },
+                ["georgia"] = new[] { "georgia", "timesnewroman", "liberationserif", "freeserif" },
+                ["segoeui"] = new[] { "segoeui", "arial", "liberationsans", "dejavusans" },
+                ["centurygothic"] = new[] { "centurygothic", "gothic", "arial", "liberationsans" }
+            };
+
+        private static string NormalizeKey(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string s = raw.Trim();
+            if (s.EndsWith(".ttf", StringComparison.OrdinalIgnoreCase) ||
+                s.EndsWith(".otf", StringComparison.OrdinalIgnoreCase) ||
+                s.EndsWith(".shx", StringComparison.OrdinalIgnoreCase) ||
+                s.EndsWith(".ttc", StringComparison.OrdinalIgnoreCase))
+            {
+                s = Path.GetFileNameWithoutExtension(s);
+            }
+            var sb = new StringBuilder(s.Length);
+            foreach (char ch in s)
+            {
+                if (char.IsLetterOrDigit(ch))
+                    sb.Append(char.ToLowerInvariant(ch));
+            }
+            return sb.ToString();
+        }
+
+        private static bool IsAcceptableFont(TrueTypeFontData parsed, bool requireCyrillic = true)
+        {
+            if (parsed == null || parsed._charToGid.Count <= 30 || parsed.GetGlyphId('A') == 0)
+                return false;
+            if (requireCyrillic && parsed.GetGlyphId('\u0410') == 0)
+                return false;
+            return true;
+        }
+
+        public bool SupportsText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return true;
+            foreach (char ch in text)
+            {
+                if (char.IsWhiteSpace(ch) || char.IsControl(ch)) continue;
+                if (char.IsLetterOrDigit(ch) && GetGlyphId(ch) == 0)
+                    return false;
+            }
+            return true;
         }
 
         private static void AddDirIfExists(List<string> dirs, string path)
@@ -47,14 +215,189 @@ namespace AiDwgCore.Rendering
             catch { }
         }
 
-        private static TrueTypeFontData TryParseFontFile(string fullPath)
+        private static List<string> CollectSystemFontDirs()
+        {
+            var dirs = new List<string>();
+            // Windows per-user installed fonts (Windows 10/11 — GOST/SPDS/corporate fonts installed without admin!)
+            try
+            {
+                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (!string.IsNullOrWhiteSpace(localApp))
+                    AddDirIfExists(dirs, Path.Combine(localApp, "Microsoft", "Windows", "Fonts"));
+            }
+            catch { }
+            try { AddDirIfExists(dirs, Environment.GetFolderPath(Environment.SpecialFolder.Fonts)); } catch { }
+            // AutoCAD installed font folders on Windows
+            try
+            {
+                string progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                if (!string.IsNullOrWhiteSpace(progFiles))
+                {
+                    string adsk = Path.Combine(progFiles, "Autodesk");
+                    if (Directory.Exists(adsk))
+                    {
+                        foreach (var sub in Directory.EnumerateDirectories(adsk, "AutoCAD*"))
+                            AddDirIfExists(dirs, Path.Combine(sub, "Fonts"));
+                    }
+                }
+            }
+            catch { }
+            AddDirIfExists(dirs, "/usr/share/fonts/truetype/liberation");
+            AddDirIfExists(dirs, "/usr/share/fonts/truetype/dejavu");
+            AddDirIfExists(dirs, "/usr/share/fonts/truetype/freefont");
+            AddDirIfExists(dirs, "/usr/share/fonts/truetype/noto");
+            AddDirIfExists(dirs, "/usr/share/fonts");
+            AddDirIfExists(dirs, "/usr/local/share/fonts");
+            try
+            {
+                string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (!string.IsNullOrWhiteSpace(home))
+                    AddDirIfExists(dirs, Path.Combine(home, ".local", "share", "fonts"));
+            }
+            catch { }
+            AddDirIfExists(dirs, "/System/Library/Fonts/Supplemental");
+            AddDirIfExists(dirs, "/Library/Fonts");
+            return dirs;
+        }
+
+        private static List<FontCatalogEntry> BuildSystemCatalog()
+        {
+            var entries = new List<FontCatalogEntry>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var dir in CollectSystemFontDirs())
+                IndexFontDirRecursive(dir, 0, 3, entries, seen);
+            return entries;
+        }
+
+        private static void IndexFontDirRecursive(
+            string dir, int depth, int maxDepth,
+            List<FontCatalogEntry> entries, HashSet<string> seen)
         {
             try
             {
-                if (!File.Exists(fullPath)) return null;
-                var bytes = File.ReadAllBytes(fullPath);
-                var parsed = Parse(bytes, Path.GetFileNameWithoutExtension(fullPath));
-                return IsAcceptableFont(parsed) ? parsed : null;
+                foreach (var file in Directory.EnumerateFiles(dir, "*.ttf"))
+                {
+                    string full = Path.GetFullPath(file);
+                    if (!seen.Add(full)) continue;
+                    string fn = Path.GetFileName(full) ?? "";
+                    if (fn.IndexOf("emoji", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        fn.IndexOf("symbol", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        fn.IndexOf("wingding", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        fn.IndexOf("webding", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        fn.IndexOf("math", StringComparison.OrdinalIgnoreCase) >= 0)
+                        continue;
+
+                    var entry = TryReadCatalogMetadata(full);
+                    if (entry != null)
+                        entries.Add(entry);
+                }
+                if (depth < maxDepth)
+                {
+                    foreach (var sub in Directory.EnumerateDirectories(dir))
+                        IndexFontDirRecursive(sub, depth + 1, maxDepth, entries, seen);
+                }
+            }
+            catch { }
+        }
+
+        private static FontCatalogEntry TryReadCatalogMetadata(string fullPath)
+        {
+            try
+            {
+                using (var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    if (fs.Length < 64) return null;
+                    byte[] hdr = new byte[12];
+                    if (fs.Read(hdr, 0, 12) < 12) return null;
+                    uint sfnt = ReadU32(hdr, 0);
+                    if (sfnt != 0x00010000 && sfnt != 0x74727565) return null;
+
+                    ushort numTables = ReadU16(hdr, 4);
+                    if (numTables == 0 || numTables > 128) return null;
+                    byte[] dirBuf = new byte[numTables * 16];
+                    if (fs.Read(dirBuf, 0, dirBuf.Length) < dirBuf.Length) return null;
+
+                    int nameOff = -1, nameLen = 0;
+                    int os2Off = -1, os2Len = 0;
+                    int headOff = -1, headLen = 0;
+                    bool hasCmap = false, hasHmtx = false;
+                    for (int i = 0; i < numTables; i++)
+                    {
+                        int pos = i * 16;
+                        string tag = Encoding.ASCII.GetString(dirBuf, pos, 4);
+                        int off = (int)ReadU32(dirBuf, pos + 8);
+                        int len = (int)ReadU32(dirBuf, pos + 12);
+                        if (off <= 0 || len <= 0 || off + (long)len > fs.Length) continue;
+                        if (tag == "name") { nameOff = off; nameLen = len; }
+                        else if (tag == "OS/2") { os2Off = off; os2Len = len; }
+                        else if (tag == "head") { headOff = off; headLen = len; }
+                        else if (tag == "cmap") hasCmap = true;
+                        else if (tag == "hmtx") hasHmtx = true;
+                    }
+                    if (!hasCmap || !hasHmtx) return null;
+
+                    string stem = Path.GetFileNameWithoutExtension(fullPath) ?? "";
+                    string fam = stem, sub = "", fullName = stem;
+                    bool bold = false, italic = false;
+
+                    if (headOff > 0 && headLen >= 46)
+                    {
+                        fs.Seek(headOff + 44, SeekOrigin.Begin);
+                        byte[] mb = new byte[2];
+                        if (fs.Read(mb, 0, 2) == 2)
+                        {
+                            ushort macStyle = ReadU16(mb, 0);
+                            bold |= (macStyle & 1) != 0;
+                            italic |= (macStyle & 2) != 0;
+                        }
+                    }
+                    if (os2Off > 0 && os2Len >= 64)
+                    {
+                        fs.Seek(os2Off + 62, SeekOrigin.Begin);
+                        byte[] fb = new byte[2];
+                        if (fs.Read(fb, 0, 2) == 2)
+                        {
+                            ushort fsSel = ReadU16(fb, 0);
+                            italic |= (fsSel & 0x01) != 0;
+                            bold |= (fsSel & 0x20) != 0;
+                        }
+                    }
+                    if (nameOff > 0 && nameLen >= 18 && nameLen <= 512 * 1024)
+                    {
+                        fs.Seek(nameOff, SeekOrigin.Begin);
+                        byte[] nb = new byte[nameLen];
+                        if (fs.Read(nb, 0, nameLen) == nameLen)
+                        {
+                            ParseNameTable(nb, 0, nameLen, out string f1, out string f16, out string s2, out string s17, out string fn4, out _);
+                            fam = !string.IsNullOrWhiteSpace(f16) ? f16 : (!string.IsNullOrWhiteSpace(f1) ? f1 : stem);
+                            sub = !string.IsNullOrWhiteSpace(s17) ? s17 : (s2 ?? "");
+                            fullName = !string.IsNullOrWhiteSpace(fn4) ? fn4 : fam;
+                        }
+                    }
+
+                    // Filename / subfamily hints when OS/2 bits aren't set on custom CAD TTFs
+                    string hint = (sub + " " + stem).ToLowerInvariant();
+                    if (!bold && (hint.Contains("bold") || stem.EndsWith("bd", StringComparison.OrdinalIgnoreCase) || stem.EndsWith("bi", StringComparison.OrdinalIgnoreCase)))
+                        bold = true;
+                    if (!italic && (hint.Contains("italic") || hint.Contains("oblique") || hint.Contains("kursiv") ||
+                                    stem.EndsWith("bi", StringComparison.OrdinalIgnoreCase) ||
+                                    (stem.EndsWith("i", StringComparison.OrdinalIgnoreCase) && (stem.StartsWith("arial", StringComparison.OrdinalIgnoreCase) || stem.StartsWith("times", StringComparison.OrdinalIgnoreCase) || stem.StartsWith("cour", StringComparison.OrdinalIgnoreCase) || stem.StartsWith("calibri", StringComparison.OrdinalIgnoreCase)))))
+                        italic = true;
+
+                    return new FontCatalogEntry
+                    {
+                        FilePath = fullPath,
+                        FileStem = stem,
+                        FamilyName = fam,
+                        SubfamilyName = sub,
+                        FullName = fullName,
+                        NormFileStem = NormalizeKey(stem),
+                        NormFamily = NormalizeKey(fam),
+                        NormFull = NormalizeKey(fullName),
+                        IsBold = bold,
+                        IsItalic = italic
+                    };
+                }
             }
             catch
             {
@@ -62,19 +405,41 @@ namespace AiDwgCore.Rendering
             }
         }
 
+        private static TrueTypeFontData TryLoadParsedFileCached(string fullPath, bool requireCyrillic = true)
+        {
+            if (string.IsNullOrWhiteSpace(fullPath)) return null;
+            try
+            {
+                string key = Path.GetFullPath(fullPath);
+                if (ParsedFontCache.TryGetValue(key, out var cached))
+                    return IsAcceptableFont(cached, requireCyrillic) ? cached : null;
+                if (!File.Exists(key)) return null;
+                var bytes = File.ReadAllBytes(key);
+                var parsed = Parse(bytes, Path.GetFileNameWithoutExtension(key));
+                if (parsed != null)
+                {
+                    parsed.SourcePath = key;
+                    ParsedFontCache[key] = parsed;
+                    return IsAcceptableFont(parsed, requireCyrillic) ? parsed : null;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static TrueTypeFontData TryParseFontFile(string fullPath)
+        {
+            return TryLoadParsedFileCached(fullPath, requireCyrillic: true);
+        }
+
         public static TrueTypeFontData TryLoadSystemFont()
         {
-            var dirs = new List<string>();
-            try { AddDirIfExists(dirs, Environment.GetFolderPath(Environment.SpecialFolder.Fonts)); } catch { }
-            AddDirIfExists(dirs, "/usr/share/fonts/truetype/liberation");
-            AddDirIfExists(dirs, "/usr/share/fonts/truetype/dejavu");
-            AddDirIfExists(dirs, "/usr/share/fonts/truetype/freefont");
-            AddDirIfExists(dirs, "/usr/share/fonts/truetype/noto");
-            AddDirIfExists(dirs, "/usr/share/fonts");
-            AddDirIfExists(dirs, "/usr/local/share/fonts");
-            AddDirIfExists(dirs, "/System/Library/Fonts/Supplemental");
-            AddDirIfExists(dirs, "/Library/Fonts");
+            return DefaultSystemFont.Value;
+        }
 
+        private static TrueTypeFontData TryLoadSystemFontInternal()
+        {
+            var dirs = CollectSystemFontDirs();
             string[] candidates =
             {
                 "isocpeur.ttf",
@@ -106,6 +471,216 @@ namespace AiDwgCore.Rendering
                 var found = ScanTtfRecursive(dir, 0, 3);
                 if (found != null)
                     return found;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Resolves the best matching TrueType font for a CAD TextStyle / MText inline override.
+        /// Searches drawing-local font directories first, then user & system font catalogs,
+        /// honoring exact family/filename matches, Bold/Italic variants, CAD/GOST aliases, and
+        /// glyph coverage for the rendered text.
+        /// </summary>
+        public static TrueTypeFontData ResolveFont(
+            string fontFamily,
+            string fontFilename,
+            bool bold,
+            bool italic,
+            out bool matchedRequested,
+            string sampleText = null)
+        {
+            matchedRequested = false;
+            string reqFamily = (fontFamily ?? "").Trim();
+            string reqFile = (fontFilename ?? "").Trim();
+            if (string.IsNullOrEmpty(reqFamily) && string.IsNullOrEmpty(reqFile))
+                return TryLoadSystemFont();
+
+            bool needsCyrillic = HasCyrillic(sampleText);
+            var extraDirs = _activeExtraFontDirs;
+            bool hasExtraDirs = extraDirs != null && extraDirs.Count > 0;
+            string cacheKey = $"{reqFamily}|{reqFile}|{(bold ? 1 : 0)}|{(italic ? 1 : 0)}|{(needsCyrillic ? 1 : 0)}";
+            if (!hasExtraDirs && ResolvedQueryCache.TryGetValue(cacheKey, out var cachedFont))
+            {
+                matchedRequested = cachedFont != null && cachedFont != DefaultSystemFont.Value;
+                return cachedFont ?? TryLoadSystemFont();
+            }
+
+            // 1. Direct file match in drawing-local / extra directories (e.g. custom corporate TTF next to DWG)
+            if (hasExtraDirs)
+            {
+                if (!string.IsNullOrEmpty(reqFile) && reqFile.EndsWith(".ttf", StringComparison.OrdinalIgnoreCase))
+                {
+                    string baseFn = Path.GetFileName(reqFile);
+                    foreach (var d in extraDirs)
+                    {
+                        var direct = TryLoadParsedFileCached(Path.Combine(d, baseFn), needsCyrillic);
+                        if (direct != null && direct.SupportsText(sampleText))
+                        {
+                            matchedRequested = true;
+                            return direct;
+                        }
+                    }
+                }
+                var localEntries = new List<FontCatalogEntry>();
+                var localSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var d in extraDirs)
+                    IndexFontDirRecursive(d, 0, 1, localEntries, localSeen);
+                var localBest = MatchFromCatalog(localEntries, reqFamily, reqFile, bold, italic, needsCyrillic, sampleText, out bool localExact);
+                if (localBest != null)
+                {
+                    matchedRequested = localExact;
+                    return localBest;
+                }
+            }
+
+            // 2. Match against system + user + AutoCAD TrueType catalog
+            var sysBest = MatchFromCatalog(SystemCatalog.Value, reqFamily, reqFile, bold, italic, needsCyrillic, sampleText, out bool sysExact);
+            if (sysBest != null)
+            {
+                matchedRequested = sysExact;
+                if (!hasExtraDirs)
+                    ResolvedQueryCache[cacheKey] = sysBest;
+                return sysBest;
+            }
+
+            var fallback = TryLoadSystemFont();
+            if (!hasExtraDirs && fallback != null)
+                ResolvedQueryCache[cacheKey] = fallback;
+            return fallback;
+        }
+
+        private static bool HasCyrillic(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            foreach (char ch in text)
+                if (ch >= '\u0400' && ch <= '\u04FF')
+                    return true;
+            return false;
+        }
+
+        private static TrueTypeFontData MatchFromCatalog(
+            List<FontCatalogEntry> catalog,
+            string reqFamily,
+            string reqFile,
+            bool wantBold,
+            bool wantItalic,
+            bool needsCyrillic,
+            string sampleText,
+            out bool matchedExact)
+        {
+            matchedExact = false;
+            if (catalog == null || catalog.Count == 0) return null;
+
+            string normFamily = NormalizeKey(reqFamily);
+            string normFile = NormalizeKey(reqFile);
+            bool isShxFile = !string.IsNullOrEmpty(reqFile) && reqFile.EndsWith(".shx", StringComparison.OrdinalIgnoreCase);
+
+            // Build ordered search keys: exact family, exact filename stem, then alias list
+            var primaryKeys = new List<string>();
+            if (!string.IsNullOrEmpty(normFamily)) primaryKeys.Add(normFamily);
+            if (!string.IsNullOrEmpty(normFile) && !isShxFile && !primaryKeys.Contains(normFile)) primaryKeys.Add(normFile);
+            if (isShxFile && !string.IsNullOrEmpty(normFile) && !primaryKeys.Contains(normFile)) primaryKeys.Add(normFile);
+
+            var aliasKeys = new List<string>();
+            foreach (var pk in primaryKeys)
+            {
+                if (FontAliases.TryGetValue(pk, out var al))
+                {
+                    foreach (var a in al)
+                        if (!aliasKeys.Contains(a)) aliasKeys.Add(a);
+                }
+            }
+            // Substring alias detection for common Russian GOST/SPDS font names like "GOST_2.304_A.shx" or "MIPGOST_italic"
+            foreach (var pk in primaryKeys)
+            {
+                if (pk.Contains("gost") || pk.Contains("spds") || pk.Contains("eskd"))
+                {
+                    foreach (var a in FontAliases["gost"])
+                        if (!aliasKeys.Contains(a)) aliasKeys.Add(a);
+                }
+                else if (pk.Contains("times"))
+                {
+                    foreach (var a in FontAliases["times"])
+                        if (!aliasKeys.Contains(a)) aliasKeys.Add(a);
+                }
+                else if (pk.Contains("courier") || pk.Contains("consola"))
+                {
+                    foreach (var a in FontAliases["couriernew"])
+                        if (!aliasKeys.Contains(a)) aliasKeys.Add(a);
+                }
+            }
+
+            // Score all catalog entries
+            var scored = new List<(FontCatalogEntry entry, int score, bool exact)>();
+            foreach (var e in catalog)
+            {
+                int bestScore = 0;
+                bool isExact = false;
+
+                // Exact file stem match (e.g. "timesbd.ttf" or "gost_a.ttf")
+                if (!string.IsNullOrEmpty(normFile) && !isShxFile && e.NormFileStem == normFile)
+                {
+                    bestScore = Math.Max(bestScore, 1000);
+                    isExact = true;
+                }
+                // Exact family or full name match
+                if (!string.IsNullOrEmpty(normFamily))
+                {
+                    if (e.NormFamily == normFamily || e.NormFull == normFamily)
+                    {
+                        bestScore = Math.Max(bestScore, 950);
+                        isExact = true;
+                    }
+                    else if (e.NormFamily.StartsWith(normFamily, StringComparison.Ordinal) ||
+                             normFamily.StartsWith(e.NormFamily, StringComparison.Ordinal))
+                    {
+                        if (e.NormFamily.Length >= 4 && normFamily.Length >= 4)
+                        {
+                            bestScore = Math.Max(bestScore, 750);
+                            isExact = true;
+                        }
+                    }
+                }
+                // Alias list matches (ordered by priority)
+                if (bestScore == 0 && aliasKeys.Count > 0)
+                {
+                    for (int ai = 0; ai < aliasKeys.Count; ai++)
+                    {
+                        string ak = aliasKeys[ai];
+                        if (e.NormFamily == ak || e.NormFileStem == ak || e.NormFull == ak)
+                        {
+                            int s = 600 - ai * 20;
+                            if (s > bestScore)
+                            {
+                                bestScore = s;
+                                isExact = (ai == 0 && !isShxFile);
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if (bestScore <= 0) continue;
+
+                // Style affinity bonus/penalty (Bold & Italic matching)
+                if (e.IsBold == wantBold) bestScore += 45;
+                else bestScore -= 30;
+                if (e.IsItalic == wantItalic) bestScore += 40;
+                else bestScore -= 25;
+
+                scored.Add((e, bestScore, isExact));
+            }
+
+            if (scored.Count == 0) return null;
+
+            foreach (var cand in scored.OrderByDescending(x => x.score))
+            {
+                var loaded = TryLoadParsedFileCached(cand.entry.FilePath, needsCyrillic);
+                if (loaded != null && (string.IsNullOrEmpty(sampleText) || loaded.SupportsText(sampleText)))
+                {
+                    matchedExact = cand.exact;
+                    return loaded;
+                }
             }
             return null;
         }
@@ -159,6 +734,59 @@ namespace AiDwgCore.Rendering
         private static uint ReadU32(byte[] b, int o) =>
             ((uint)b[o] << 24) | ((uint)b[o + 1] << 16) | ((uint)b[o + 2] << 8) | b[o + 3];
 
+        private static void ParseNameTable(
+            byte[] b, int nameOff, int nameLen,
+            out string fam1, out string fam16,
+            out string sub2, out string sub17,
+            out string full4, out string ps6)
+        {
+            fam1 = fam16 = sub2 = sub17 = full4 = ps6 = null;
+            if (nameLen < 6 || nameOff + nameLen > b.Length) return;
+            ushort count = ReadU16(b, nameOff + 2);
+            ushort strStorageOff = ReadU16(b, nameOff + 4);
+            int storageBase = nameOff + strStorageOff;
+
+            for (int i = 0; i < count; i++)
+            {
+                int rec = nameOff + 6 + i * 12;
+                if (rec + 12 > nameOff + nameLen) break;
+                ushort plat = ReadU16(b, rec);
+                ushort enc = ReadU16(b, rec + 2);
+                ushort lang = ReadU16(b, rec + 4);
+                ushort nameId = ReadU16(b, rec + 6);
+                ushort len = ReadU16(b, rec + 8);
+                ushort off = ReadU16(b, rec + 10);
+                if (nameId != 1 && nameId != 2 && nameId != 4 && nameId != 6 && nameId != 16 && nameId != 17)
+                    continue;
+                int sOff = storageBase + off;
+                if (sOff < nameOff || sOff + len > nameOff + nameLen || len == 0) continue;
+
+                string val = null;
+                bool preferred = false;
+                if (plat == 3 && (enc == 1 || enc == 10))
+                {
+                    val = Encoding.BigEndianUnicode.GetString(b, sOff, len);
+                    preferred = (lang == 0x0409); // en-US preferred
+                }
+                else if (plat == 1 && enc == 0)
+                {
+                    val = Encoding.ASCII.GetString(b, sOff, len);
+                }
+                if (string.IsNullOrWhiteSpace(val)) continue;
+                val = val.Trim('\0', ' ');
+
+                switch (nameId)
+                {
+                    case 1: if (fam1 == null || preferred) fam1 = val; break;
+                    case 2: if (sub2 == null || preferred) sub2 = val; break;
+                    case 4: if (full4 == null || preferred) full4 = val; break;
+                    case 6: if (ps6 == null || preferred) ps6 = val; break;
+                    case 16: if (fam16 == null || preferred) fam16 = val; break;
+                    case 17: if (sub17 == null || preferred) sub17 = val; break;
+                }
+            }
+        }
+
         private static TrueTypeFontData Parse(byte[] b, string fallbackName)
         {
             if (b == null || b.Length < 64) return null;
@@ -185,6 +813,8 @@ namespace AiDwgCore.Rendering
             var f = new TrueTypeFontData
             {
                 RawBytes = b,
+                FamilyName = fallbackName ?? "Font",
+                FullName = fallbackName ?? "Font",
                 PostScriptName = "AiDwg" + RegexSafeName(fallbackName)
             };
 
@@ -194,7 +824,38 @@ namespace AiDwgCore.Rendering
             f.YMin = ReadS16(b, headOff + 38);
             f.XMax = ReadS16(b, headOff + 40);
             f.YMax = ReadS16(b, headOff + 42);
+            if (tables["head"].length >= 46)
+            {
+                ushort macStyle = ReadU16(b, headOff + 44);
+                f.IsBold |= (macStyle & 1) != 0;
+                f.IsItalic |= (macStyle & 2) != 0;
+            }
             f.CapHeight = (short)Math.Round(f.UnitsPerEm * 0.72);
+
+            if (tables.TryGetValue("OS/2", out var os2Tab) && os2Tab.length >= 64)
+            {
+                ushort os2Ver = ReadU16(b, os2Tab.offset);
+                ushort fsSel = ReadU16(b, os2Tab.offset + 62);
+                f.IsItalic |= (fsSel & 0x01) != 0;
+                f.IsBold |= (fsSel & 0x20) != 0;
+                if (os2Ver >= 2 && os2Tab.length >= 90)
+                {
+                    short sCap = ReadS16(b, os2Tab.offset + 88);
+                    if (sCap > f.UnitsPerEm * 0.35 && sCap < f.UnitsPerEm * 1.1)
+                        f.CapHeight = sCap;
+                }
+            }
+
+            if (tables.TryGetValue("name", out var nameTab))
+            {
+                ParseNameTable(b, nameTab.offset, nameTab.length,
+                    out string f1, out string f16, out string s2, out string s17, out string fn4, out string ps6);
+                if (!string.IsNullOrWhiteSpace(f16)) f.FamilyName = f16;
+                else if (!string.IsNullOrWhiteSpace(f1)) f.FamilyName = f1;
+                f.SubfamilyName = !string.IsNullOrWhiteSpace(s17) ? s17 : (s2 ?? "");
+                if (!string.IsNullOrWhiteSpace(fn4)) f.FullName = fn4;
+                if (!string.IsNullOrWhiteSpace(ps6)) f.PostScriptName = "AiDwg" + RegexSafeName(ps6);
+            }
 
             int hheaOff = tables["hhea"].offset;
             f.Ascender = ReadS16(b, hheaOff + 4);
@@ -283,7 +944,7 @@ namespace AiDwgCore.Rendering
 
     /// <summary>
     /// Multi-page pure-C# Vector PDF 1.4 document builder with Optional Content Groups (CAD Layers),
-    /// exact GOST 2.301 page sizes in points, FlateDecode compression, and embedded Cyrillic TrueType font.
+    /// exact GOST 2.301 page sizes in points, FlateDecode compression, and multi-font embedded TrueType support.
     /// </summary>
     internal sealed class PdfDocumentBuilder
     {
@@ -295,8 +956,24 @@ namespace AiDwgCore.Rendering
             public byte[] ContentBytes;
         }
 
-        private static readonly Lazy<TrueTypeFontData> SharedFont =
-            new Lazy<TrueTypeFontData>(TrueTypeFontData.TryLoadSystemFont);
+        internal sealed class PdfFontSlot
+        {
+            public string ResourceTag;
+            public TrueTypeFontData FontData;
+            public readonly Dictionary<ushort, char> UsedGids = new Dictionary<ushort, char>();
+
+            public ushort EncodeChar(char ch)
+            {
+                var f = FontData;
+                if (f == null) return 0;
+                ushort gid = f.GetGlyphId(ch);
+                if (gid == 0 && ch != ' ')
+                    gid = f.GetGlyphId('?');
+                if (gid != 0 && !UsedGids.ContainsKey(gid))
+                    UsedGids[gid] = ch;
+                return gid;
+            }
+        }
 
         private sealed class PdfImageEntry
         {
@@ -311,11 +988,77 @@ namespace AiDwgCore.Rendering
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, PdfImageEntry> _imageResources =
             new Dictionary<string, PdfImageEntry>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<ushort, char> _usedGids = new Dictionary<ushort, char>();
+        private readonly List<PdfFontSlot> _fontSlots = new List<PdfFontSlot>();
+        private readonly Dictionary<string, PdfFontSlot> _fontSlotsByKey =
+            new Dictionary<string, PdfFontSlot>(StringComparer.OrdinalIgnoreCase);
 
-        public TrueTypeFontData Font => SharedFont.Value;
+        public TrueTypeFontData Font => TrueTypeFontData.TryLoadSystemFont();
         public string DocumentTitle { get; set; }
         public int PageCount => _pages.Count;
+        public int EmbeddedFontCount => _fontSlots.Count(s => s.FontData != null && s.FontData.RawBytes != null);
+
+        public PdfFontSlot EnsureDefaultFontSlot()
+        {
+            return RegisterFont(Font);
+        }
+
+        public PdfFontSlot RegisterFont(TrueTypeFontData fontData)
+        {
+            string key = fontData != null
+                ? (!string.IsNullOrEmpty(fontData.SourcePath) ? fontData.SourcePath : fontData.PostScriptName)
+                : "__fallback_helvetica__";
+            if (_fontSlotsByKey.TryGetValue(key, out var existing))
+                return existing;
+
+            var slot = new PdfFontSlot
+            {
+                ResourceTag = $"F{_fontSlots.Count + 1}",
+                FontData = fontData
+            };
+            _fontSlots.Add(slot);
+            _fontSlotsByKey[key] = slot;
+            return slot;
+        }
+
+        public PdfFontSlot ResolveAndRegisterFont(TextRenderStyle? style, string text)
+        {
+            if (style.HasValue && (!string.IsNullOrWhiteSpace(style.Value.FontFamily) || !string.IsNullOrWhiteSpace(style.Value.FontFilename)))
+            {
+                var resolved = TrueTypeFontData.ResolveFont(
+                    style.Value.FontFamily,
+                    style.Value.FontFilename,
+                    style.Value.Bold,
+                    style.Value.Italic,
+                    out _,
+                    text);
+                if (resolved != null)
+                    return RegisterFont(resolved);
+            }
+            else if (style.HasValue && (style.Value.Bold || style.Value.Italic))
+            {
+                var def = Font;
+                if (def != null && (!string.IsNullOrWhiteSpace(def.FamilyName)))
+                {
+                    var styled = TrueTypeFontData.ResolveFont(def.FamilyName, null, style.Value.Bold, style.Value.Italic, out _, text);
+                    if (styled != null)
+                        return RegisterFont(styled);
+                }
+            }
+            return EnsureDefaultFontSlot();
+        }
+
+        private readonly Dictionary<byte, string> _alphaGsTags = new Dictionary<byte, string>();
+
+        public string RegisterAlphaState(byte alpha)
+        {
+            if (alpha >= 255) return null;
+            if (!_alphaGsTags.TryGetValue(alpha, out string tag))
+            {
+                tag = $"GSa{alpha}";
+                _alphaGsTags[alpha] = tag;
+            }
+            return tag;
+        }
 
         public string RegisterLayer(string layerName)
         {
@@ -397,14 +1140,7 @@ namespace AiDwgCore.Rendering
 
         public ushort EncodeChar(char ch)
         {
-            var f = Font;
-            if (f == null) return 0;
-            ushort gid = f.GetGlyphId(ch);
-            if (gid == 0 && ch != ' ')
-                gid = f.GetGlyphId('?');
-            if (gid != 0 && !_usedGids.ContainsKey(gid))
-                _usedGids[gid] = ch;
-            return gid;
+            return EnsureDefaultFontSlot().EncodeChar(ch);
         }
 
         public void AddPage(string title, double widthMm, double heightMm, byte[] uncompressedContent)
@@ -421,6 +1157,9 @@ namespace AiDwgCore.Rendering
 
         public void Save(string outputPath)
         {
+            if (_fontSlots.Count == 0)
+                EnsureDefaultFontSlot();
+
             string fullOut = Path.GetFullPath(outputPath);
             var dir = Path.GetDirectoryName(fullOut);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
@@ -467,25 +1206,35 @@ namespace AiDwgCore.Rendering
                 // Pre-allocate fixed IDs:
                 // 1 = Catalog, 2 = Pages
                 // Next: OCG Layer objects
-                // Next: Font objects
+                // Next: All registered Font objects (1..N embedded TrueType fonts)
+                // Next: Raster Image XObjects
+                // Next: ExtGState alpha objects
                 // Next: Page & Content objects
                 int nextId = 3;
                 var layerObjIds = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                 foreach (var kv in _layerResourceTags)
                     layerObjIds[kv.Key] = nextId++;
 
-                bool hasTtf = Font != null && Font.RawBytes != null;
-                int fontObjId = nextId++;
-                int cidFontId = hasTtf ? nextId++ : 0;
-                int fontDescId = hasTtf ? nextId++ : 0;
-                int fontFileId = hasTtf ? nextId++ : 0;
-                int toUnicodeId = hasTtf ? nextId++ : 0;
+                var fontObjIdTuples = new List<(PdfFontSlot slot, bool hasTtf, int fontObjId, int cidFontId, int fontDescId, int fontFileId, int toUnicodeId)>(_fontSlots.Count);
+                foreach (var slot in _fontSlots)
+                {
+                    bool hasTtf = slot.FontData != null && slot.FontData.RawBytes != null;
+                    int fontObjId = nextId++;
+                    int cidFontId = hasTtf ? nextId++ : 0;
+                    int fontDescId = hasTtf ? nextId++ : 0;
+                    int fontFileId = hasTtf ? nextId++ : 0;
+                    int toUnicodeId = hasTtf ? nextId++ : 0;
+                    fontObjIdTuples.Add((slot, hasTtf, fontObjId, cidFontId, fontDescId, fontFileId, toUnicodeId));
+                }
 
                 var imageObjIds = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                 foreach (var kv in _imageResources)
                     imageObjIds[kv.Value.ResourceTag] = nextId++;
 
-                int firstPageObjId = nextId;
+                var alphaGsObjIds = new Dictionary<byte, int>();
+                foreach (var kv in _alphaGsTags.OrderBy(k => k.Key))
+                    alphaGsObjIds[kv.Key] = nextId++;
+
                 var pageObjIds = new List<int>(_pages.Count);
                 var contentObjIds = new List<int>(_pages.Count);
                 for (int i = 0; i < _pages.Count; i++)
@@ -532,42 +1281,49 @@ namespace AiDwgCore.Rendering
                     EndObj();
                 }
 
-                // Font objects
-                if (hasTtf)
+                // Font objects (all embedded TrueType fonts used across the drawing)
+                foreach (var ft in fontObjIdTuples)
                 {
-                    var f = Font;
-                    // Type0 root font
-                    BeginObj(fontObjId);
-                    WriteAscii($"<< /Type /Font /Subtype /Type0 /BaseFont /{f.PostScriptName} /Encoding /Identity-H /DescendantFonts [ {cidFontId} 0 R ] /ToUnicode {toUnicodeId} 0 R >>");
-                    EndObj();
+                    if (ft.hasTtf)
+                    {
+                        var f = ft.slot.FontData;
+                        string psUnique = $"{f.PostScriptName}_{ft.slot.ResourceTag}";
+                        // Type0 root font
+                        BeginObj(ft.fontObjId);
+                        WriteAscii($"<< /Type /Font /Subtype /Type0 /BaseFont /{psUnique} /Encoding /Identity-H /DescendantFonts [ {ft.cidFontId} 0 R ] /ToUnicode {ft.toUnicodeId} 0 R >>");
+                        EndObj();
 
-                    // CIDFontType2
-                    BeginObj(cidFontId);
-                    var wSb = new StringBuilder();
-                    foreach (ushort gid in _usedGids.Keys.OrderBy(k => k))
-                        wSb.Append(gid).Append(" [").Append(f.GetPdfWidth1000(gid)).Append("] ");
-                    WriteAscii($"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{f.PostScriptName} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {fontDescId} 0 R /DW 600 /W [ {wSb}] /CIDToGIDMap /Identity >>");
-                    EndObj();
+                        // CIDFontType2
+                        BeginObj(ft.cidFontId);
+                        var wSb = new StringBuilder();
+                        foreach (ushort gid in ft.slot.UsedGids.Keys.OrderBy(k => k))
+                            wSb.Append(gid).Append(" [").Append(f.GetPdfWidth1000(gid)).Append("] ");
+                        WriteAscii($"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{psUnique} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {ft.fontDescId} 0 R /DW 600 /W [ {wSb}] /CIDToGIDMap /Identity >>");
+                        EndObj();
 
-                    // FontDescriptor
-                    BeginObj(fontDescId);
-                    WriteAscii($"<< /Type /FontDescriptor /FontName /{f.PostScriptName} /Flags 32 /FontBBox [ {f.Scale1000(f.XMin)} {f.Scale1000(f.YMin)} {f.Scale1000(f.XMax)} {f.Scale1000(f.YMax)} ] /ItalicAngle 0 /Ascent {f.Scale1000(f.Ascender)} /Descent {f.Scale1000(f.Descender)} /CapHeight {f.Scale1000(f.CapHeight)} /StemV 80 /FontFile2 {fontFileId} 0 R >>");
-                    EndObj();
+                        // FontDescriptor
+                        int descFlags = 32 | (f.IsItalic ? 64 : 0);
+                        int italicAng = f.IsItalic ? -12 : 0;
+                        int stemV = f.IsBold ? 120 : 80;
+                        BeginObj(ft.fontDescId);
+                        WriteAscii($"<< /Type /FontDescriptor /FontName /{psUnique} /Flags {descFlags} /FontBBox [ {f.Scale1000(f.XMin)} {f.Scale1000(f.YMin)} {f.Scale1000(f.XMax)} {f.Scale1000(f.YMax)} ] /ItalicAngle {italicAng} /Ascent {f.Scale1000(f.Ascender)} /Descent {f.Scale1000(f.Descender)} /CapHeight {f.Scale1000(f.CapHeight)} /StemV {stemV} /FontFile2 {ft.fontFileId} 0 R >>");
+                        EndObj();
 
-                    // Embedded TrueType FontFile2
-                    BeginObj(fontFileId);
-                    WriteStreamObj($"/Length1 {f.RawBytes.Length}", f.RawBytes, compress: true);
+                        // Embedded TrueType FontFile2
+                        BeginObj(ft.fontFileId);
+                        WriteStreamObj($"/Length1 {f.RawBytes.Length}", f.RawBytes, compress: true);
 
-                    // /ToUnicode CMap for 100% accurate Cyrillic text extraction & search
-                    BeginObj(toUnicodeId);
-                    byte[] cmapBytes = Encoding.ASCII.GetBytes(BuildToUnicodeCMap(_usedGids));
-                    WriteStreamObj("", cmapBytes, compress: true);
-                }
-                else
-                {
-                    BeginObj(fontObjId);
-                    WriteAscii("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
-                    EndObj();
+                        // /ToUnicode CMap for 100% accurate Cyrillic text extraction & search
+                        BeginObj(ft.toUnicodeId);
+                        byte[] cmapBytes = Encoding.ASCII.GetBytes(BuildToUnicodeCMap(ft.slot.UsedGids));
+                        WriteStreamObj("", cmapBytes, compress: true);
+                    }
+                    else
+                    {
+                        BeginObj(ft.fontObjId);
+                        WriteAscii("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+                        EndObj();
+                    }
                 }
 
                 // Embedded JPEG Raster Image XObjects (/Subtype /Image /Filter /DCTDecode)
@@ -580,7 +1336,22 @@ namespace AiDwgCore.Rendering
                         compress: false);
                 }
 
-                // Shared /Properties dictionary for OCG layers & /XObject dictionary for embedded raster images
+                // ExtGState alpha dictionaries (/ca fill alpha, /CA stroke alpha)
+                foreach (var kv in alphaGsObjIds)
+                {
+                    BeginObj(kv.Value);
+                    string op = (kv.Key / 255.0).ToString("0.###", CultureInfo.InvariantCulture);
+                    WriteAscii($"<< /Type /ExtGState /ca {op} /CA {op} >>");
+                    EndObj();
+                }
+
+                // Shared /Font, /Properties (OCG layers), /XObject (raster images), and /ExtGState dictionaries
+                var fontDictSb = new StringBuilder("<< ");
+                foreach (var ft in fontObjIdTuples)
+                    fontDictSb.Append('/').Append(ft.slot.ResourceTag).Append(' ').Append(ft.fontObjId).Append(" 0 R ");
+                fontDictSb.Append(">>");
+                string fontDict = fontDictSb.ToString();
+
                 string propsDict = "";
                 if (_layerResourceTags.Count > 0)
                 {
@@ -599,6 +1370,15 @@ namespace AiDwgCore.Rendering
                     xSb.Append(">>");
                     xobjDict = xSb.ToString();
                 }
+                string extGsDict = "";
+                if (alphaGsObjIds.Count > 0)
+                {
+                    var gSb = new StringBuilder(" /ExtGState << ");
+                    foreach (var kv in alphaGsObjIds)
+                        gSb.Append('/').Append(_alphaGsTags[kv.Key]).Append(' ').Append(kv.Value).Append(" 0 R ");
+                    gSb.Append(">>");
+                    extGsDict = gSb.ToString();
+                }
 
                 // Pages & Content streams
                 for (int i = 0; i < _pages.Count; i++)
@@ -607,7 +1387,7 @@ namespace AiDwgCore.Rendering
                     BeginObj(pageObjIds[i]);
                     string wStr = pg.WidthPt.ToString("0.###", CultureInfo.InvariantCulture);
                     string hStr = pg.HeightPt.ToString("0.###", CultureInfo.InvariantCulture);
-                    WriteAscii($"<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 {wStr} {hStr} ] /Resources << /Font << /F1 {fontObjId} 0 R >>{propsDict}{xobjDict} >> /Contents {contentObjIds[i]} 0 R >>");
+                    WriteAscii($"<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 {wStr} {hStr} ] /Resources << /Font {fontDict}{propsDict}{xobjDict}{extGsDict} >> /Contents {contentObjIds[i]} 0 R >>");
                     EndObj();
 
                     BeginObj(contentObjIds[i]);
@@ -932,6 +1712,9 @@ namespace AiDwgCore.Rendering
         {
             if (worldPoints == null || worldPoints.Count < 2) return;
 
+            string gsTag = color.A < 255 ? _docBuilder.RegisterAlphaState(color.A) : null;
+            if (gsTag != null) _stream.AppendLine($"q /{gsTag} gs");
+
             double lwPt = Math.Max(0.18, Math.Min(6.0, lineWeightMm * MmToPt));
             _stream.AppendLine($"{F(color.R / 255.0)} {F(color.G / 255.0)} {F(color.B / 255.0)} RG");
             _stream.AppendLine($"{F(lwPt)} w");
@@ -956,6 +1739,7 @@ namespace AiDwgCore.Rendering
                 _stream.Append(F(p.X)).Append(' ').Append(F(p.Y)).AppendLine(" l");
             }
             _stream.AppendLine(closed && worldPoints.Count >= 3 ? "s" : "S");
+            if (gsTag != null) _stream.AppendLine("Q");
         }
 
         public void FillPolygon(
@@ -964,6 +1748,9 @@ namespace AiDwgCore.Rendering
             RgbColor fillColor)
         {
             if (outerWorldRing == null || outerWorldRing.Count < 3) return;
+
+            string gsTag = fillColor.A < 255 ? _docBuilder.RegisterAlphaState(fillColor.A) : null;
+            if (gsTag != null) _stream.AppendLine($"q /{gsTag} gs");
 
             _stream.AppendLine($"{F(fillColor.R / 255.0)} {F(fillColor.G / 255.0)} {F(fillColor.B / 255.0)} rg");
             AppendRing(outerWorldRing);
@@ -975,6 +1762,7 @@ namespace AiDwgCore.Rendering
             }
             // f* = even-odd fill rule (punches inner holes cleanly!)
             _stream.AppendLine("f*");
+            if (gsTag != null) _stream.AppendLine("Q");
         }
 
         private void AppendRing(IList<XY> ring)
@@ -997,30 +1785,59 @@ namespace AiDwgCore.Rendering
             RgbColor color,
             AttachmentPointType attachment = AttachmentPointType.BottomLeft,
             double widthFactor = 0.85,
-            bool backgroundMask = false)
+            bool backgroundMask = false,
+            TextRenderStyle? textStyle = null)
         {
             if (string.IsNullOrWhiteSpace(text)) return;
             double capPt = worldCapHeight * _scaleToPt;
             if (capPt < 0.8) return;
 
-            // Exact TrueType font em-size from shared cap-height metric ratio
-            double fontSizePt = capPt * TextMetrics.CapToEmRatio;
-            double wf = Math.Max(0.45, Math.Min(1.5, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
+            if (ShxFont.TryDrawText(this, text, worldAnchor, worldCapHeight, rotationRad, color, attachment, widthFactor, backgroundMask, textStyle))
+                return;
+
+            var slot = _docBuilder.ResolveAndRegisterFont(textStyle, text);
+            double capRatio = slot.FontData != null ? slot.FontData.CapToEmRatio : TextMetrics.CapToEmRatio;
+
+            // Exact TrueType font em-size from this font's OS/2 sCapHeight metric ratio
+            double fontSizePt = capPt * capRatio;
+            double wf = Math.Max(0.15, Math.Min(3.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
             var anchorPt = ToPdfPt(worldAnchor);
 
-            var lines = text.Replace("\r\n", "\n").Split('\n');
-            double lineStepPt = capPt * 1.45;
+            var lines = text.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
+            double lsFactor = (textStyle.HasValue && textStyle.Value.LineSpacingFactor > 0.25)
+                ? textStyle.Value.LineSpacingFactor
+                : TextMetrics.DefaultLineSpacing;
+            double lineStepPt = capPt * lsFactor;
             double totalBlockHeightPt = capPt + Math.Max(0, lines.Length - 1) * lineStepPt;
 
             double cos = Math.Cos(rotationRad);
             double sin = Math.Sin(rotationRad);
+
+            // Compute oblique/italic slant shear: honor explicit CAD ObliqueAngleRad,
+            // or synthesize italic slant when Italic is requested and resolved TTF is upright.
+            double shear = 0.0;
+            if (textStyle.HasValue)
+            {
+                double obRad = textStyle.Value.ObliqueAngleRad;
+                if (Math.Abs(obRad) > 1e-4)
+                {
+                    double clampedOb = Math.Max(-1.05, Math.Min(1.05, obRad));
+                    shear = Math.Max(-0.85, Math.Min(0.85, Math.Tan(clampedOb)));
+                }
+                else if (textStyle.Value.Italic && (slot.FontData == null || !slot.FontData.IsItalic))
+                {
+                    shear = 0.2126; // ~12 deg synthetic italic
+                }
+            }
+
+            string gsTag = color.A < 255 ? _docBuilder.RegisterAlphaState(color.A) : null;
 
             for (int li = 0; li < lines.Length; li++)
             {
                 string line = lines[li];
                 if (string.IsNullOrWhiteSpace(line)) continue;
 
-                double lineWidthPt = MeasureLinePt(line, fontSizePt) * wf;
+                double lineWidthPt = MeasureLinePt(line, fontSizePt, slot.FontData) * wf;
 
                 double localX = 0.0;
                 if (attachment == AttachmentPointType.TopCenter ||
@@ -1057,46 +1874,47 @@ namespace AiDwgCore.Rendering
                     _stream.AppendLine($"{F(m0.X)} {F(m0.Y)} m {F(m1.X)} {F(m1.Y)} l {F(m2.X)} {F(m2.Y)} l {F(m3.X)} {F(m3.Y)} l h f");
                 }
 
-                // Keep font slant consistent with SkiaCanvas & SvgVectorCanvas: upright when Arial fallback,
-                // natural ISOCPEUR glyphs when ISOCPEUR TTF is embedded.
-                double shear = 0.0;
-
                 double a = cos * wf;
                 double b = sin * wf;
                 double c = -sin + shear * cos;
                 double d = cos + shear * sin;
 
+                if (gsTag != null) _stream.AppendLine($"q /{gsTag} gs");
                 _stream.AppendLine("BT");
                 _stream.AppendLine($"{F(color.R / 255.0)} {F(color.G / 255.0)} {F(color.B / 255.0)} rg");
-                _stream.AppendLine($"/F1 {F(fontSizePt)} Tf");
+                _stream.AppendLine($"/{slot.ResourceTag} {F(fontSizePt)} Tf");
                 _stream.AppendLine($"{F(a)} {F(b)} {F(c)} {F(d)} {F(tx)} {F(ty)} Tm");
-                _stream.Append(EncodePdfStringLiteral(line)).AppendLine(" Tj");
+                _stream.Append(EncodePdfStringLiteral(line, slot)).AppendLine(" Tj");
                 _stream.AppendLine("ET");
+                if (gsTag != null) _stream.AppendLine("Q");
             }
         }
 
-        private double MeasureLinePt(string line, double fontSizePt)
+        private double MeasureLinePt(string line, double fontSizePt, TrueTypeFontData fontData = null)
         {
-            var f = _docBuilder.Font;
+            var f = fontData ?? _docBuilder.Font;
             if (f == null) return line.Length * fontSizePt * 0.52;
             double sum1000 = 0;
             foreach (char ch in line)
             {
                 ushort gid = f.GetGlyphId(ch);
+                if (gid == 0 && ch != ' ')
+                    gid = f.GetGlyphId('?');
                 sum1000 += f.GetPdfWidth1000(gid);
             }
             return sum1000 * fontSizePt / 1000.0;
         }
 
-        private string EncodePdfStringLiteral(string line)
+        private string EncodePdfStringLiteral(string line, PdfDocumentBuilder.PdfFontSlot slot = null)
         {
-            if (_docBuilder.Font != null)
+            var activeSlot = slot ?? _docBuilder.EnsureDefaultFontSlot();
+            if (activeSlot?.FontData != null)
             {
                 var sb = new StringBuilder(line.Length * 4 + 2);
                 sb.Append('<');
                 foreach (char ch in line)
                 {
-                    ushort gid = _docBuilder.EncodeChar(ch);
+                    ushort gid = activeSlot.EncodeChar(ch);
                     sb.Append(gid.ToString("X4", CultureInfo.InvariantCulture));
                 }
                 sb.Append('>');
@@ -1126,6 +1944,7 @@ namespace AiDwgCore.Rendering
             EndLayer();
             while (_clipDepth > 0) PopClip();
 
+            var stampSlot = _docBuilder.EnsureDefaultFontSlot();
             const double MmToPt = 72.0 / 25.4;
             double stampW = 68.0 * MmToPt;
             double stampH = (string.IsNullOrWhiteSpace(subText) ? 14.0 : 20.0) * MmToPt;
@@ -1152,11 +1971,11 @@ namespace AiDwgCore.Rendering
 
             // Main stamp text centered
             double mainFs = 9.5;
-            double mainW = MeasureLinePt(mainText, mainFs);
+            double mainW = MeasureLinePt(mainText, mainFs, stampSlot.FontData);
             if (mainW > stampW - 10.0 && mainW > 1.0)
             {
                 mainFs *= (stampW - 10.0) / mainW;
-                mainW = MeasureLinePt(mainText, mainFs);
+                mainW = MeasureLinePt(mainText, mainFs, stampSlot.FontData);
             }
             double tx = x0 + (stampW - mainW) * 0.5;
             double ty = string.IsNullOrWhiteSpace(subText)
@@ -1165,27 +1984,27 @@ namespace AiDwgCore.Rendering
 
             _stream.AppendLine("BT");
             _stream.AppendLine($"{F(r)} {F(g)} {F(b)} rg");
-            _stream.AppendLine($"/F1 {F(mainFs)} Tf");
+            _stream.AppendLine($"/{stampSlot.ResourceTag} {F(mainFs)} Tf");
             _stream.AppendLine($"1 0 0 1 {F(tx)} {F(ty)} Tm");
-            _stream.Append(EncodePdfStringLiteral(mainText)).AppendLine(" Tj");
+            _stream.Append(EncodePdfStringLiteral(mainText, stampSlot)).AppendLine(" Tj");
             _stream.AppendLine("ET");
 
             if (!string.IsNullOrWhiteSpace(subText))
             {
                 double subFs = 7.5;
-                double subW = MeasureLinePt(subText, subFs);
+                double subW = MeasureLinePt(subText, subFs, stampSlot.FontData);
                 if (subW > stampW - 10.0 && subW > 1.0)
                 {
                     subFs *= (stampW - 10.0) / subW;
-                    subW = MeasureLinePt(subText, subFs);
+                    subW = MeasureLinePt(subText, subFs, stampSlot.FontData);
                 }
                 double sx = x0 + (stampW - subW) * 0.5;
                 double sy = y0 + 6.0;
                 _stream.AppendLine("BT");
                 _stream.AppendLine($"{F(r)} {F(g)} {F(b)} rg");
-                _stream.AppendLine($"/F1 {F(subFs)} Tf");
+                _stream.AppendLine($"/{stampSlot.ResourceTag} {F(subFs)} Tf");
                 _stream.AppendLine($"1 0 0 1 {F(sx)} {F(sy)} Tm");
-                _stream.Append(EncodePdfStringLiteral(subText)).AppendLine(" Tj");
+                _stream.Append(EncodePdfStringLiteral(subText, stampSlot)).AppendLine(" Tj");
                 _stream.AppendLine("ET");
             }
             _stream.AppendLine("Q");

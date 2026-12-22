@@ -608,7 +608,7 @@ namespace AiDwgCore
         public static string CleanMText(string raw)
         {
             if (string.IsNullOrEmpty(raw)) return string.Empty;
-            var s = raw.Replace("\\P", "\n").Replace("\\p", "\n").Replace("\\~", " ");
+            var s = raw.Replace("\\P", "\n").Replace("\\p", "\n").Replace("\\N", "\n").Replace("\\~", " ");
             s = Regex.Replace(s, @"\\[A-Za-z][^;]*;", string.Empty);
             s = s.Replace("{", string.Empty).Replace("}", string.Empty);
             s = Regex.Replace(s, @"\\[LlOoKk]", string.Empty);
@@ -620,13 +620,23 @@ namespace AiDwgCore
         public static string GetMTextPlain(MText mt)
         {
             if (mt == null) return string.Empty;
+            string raw = mt.Value ?? string.Empty;
+            if (raw.IndexOf("%<\\", StringComparison.Ordinal) >= 0 ||
+                (mt.XDictionary != null && mt.XDictionary.TryGetEntry("ACAD_FIELD", out ACadSharp.Objects.CadDictionary _)))
+            {
+                string resolved = DwgFieldEvaluator.ResolveEntityText(mt, raw, mt.Document);
+                if (!string.IsNullOrEmpty(resolved) && resolved != raw)
+                    return CleanMText(resolved);
+            }
+            if (raw.IndexOf("\\N", StringComparison.Ordinal) >= 0)
+                return CleanMText(raw);
             try
             {
                 var p = mt.PlainText;
                 if (!string.IsNullOrWhiteSpace(p)) return p.Trim();
             }
             catch { }
-            return CleanMText(mt.Value);
+            return CleanMText(raw);
         }
 
         public static string ExtractCellText(TableEntity.Cell cell)

@@ -24,7 +24,7 @@ namespace AiDwgCore.Core
             "diff_drawings", "inspect_ifc", "coordinate_drawings", "analyze_mep_network",
             "extract_block_catalog", "extract_boq_takeoff", "evaluate_drawing_quality",
             "extract_twin_from_dwg", "inspect_layer_state", "inspect_plot_style",
-            "inspect_cad_pattern", "extract_data",
+            "inspect_cad_pattern", "extract_data", "compare_pdf", "verify_corpus",
             "convert_units", "capabilities", "self_test"
         };
 
@@ -45,7 +45,8 @@ namespace AiDwgCore.Core
             "ping", "capabilities", "structured_block_inserts",
             "modify_geometry", "diff_drawings", "batch", "dynamic_snaps",
             "native_edit_2d", "plot_style_ctb_stb", "etransmit_package",
-            "manage_tables_purge", "extract_data", "wblock_export", "cad_patterns"
+            "manage_tables_purge", "extract_data", "wblock_export", "cad_patterns",
+            "compare_pdf", "verify_corpus"
         };
 
         public static JObject BuildCapabilitiesPayload()

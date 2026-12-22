@@ -1,0 +1,920 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Text;
+using ACadSharp;
+using ACadSharp.Entities;
+using ACadSharp.Tables;
+using AiDwgCore.Core;
+using AiDwgCore.Spatial;
+using CSMath;
+
+namespace AiDwgCore.Rendering
+{
+    /// <summary>
+    /// W1-06..W1-08: Full multi-run AutoCAD MText parser and unified ICanvas2D renderer.
+    /// Supports nested {...} formatting stacks, per-run fonts (\f/\F), heights (\H abs & relative x),
+    /// colors (\C ACI & \c TrueColor), width factors (\W), tracking (\T), oblique angles (\Q),
+    /// underline/overline/strikethrough (\L/\O/\K), stacked fractions & GOST tolerances (\S^, \S/, \S#),
+    /// paragraph alignment (\pxql/\pxqc/\pxqr), word wrapping across mixed-font runs, and colored background masks.
+    /// </summary>
+    internal static class MTextRichRenderer
+    {
+        internal enum ParagraphAlign
+        {
+            Inherit = 0,
+            Left = 1,
+            Center = 2,
+            Right = 3
+        }
+
+        private struct RunState
+        {
+            public string FontFamily;
+            public string FontFilename;
+            public bool Bold;
+            public bool Italic;
+            public double ObliqueRad;
+            public double CapHeight;
+            public double WidthFactor;
+            public double Tracking;
+            public RgbColor Color;
+            public bool Underline;
+            public bool Overline;
+            public bool Strikethrough;
+            public int StackAlign; // 0=bottom, 1=center, 2=top
+        }
+
+        internal sealed class MTextRun
+        {
+            public string Text;
+            public bool IsFraction;
+            public string Numerator;
+            public string Denominator;
+            public char FractionKind; // '^' tolerance, '/' horizontal bar, '#' diagonal slash
+            public int FractionAlign;
+            public double CapHeight;
+            public double WidthFactor;
+            public double Tracking;
+            public RgbColor Color;
+            public bool Underline;
+            public bool Overline;
+            public bool Strikethrough;
+            public TextRenderStyle Style;
+            public TrueTypeFontData ResolvedFont;
+            public double MeasuredWidth;
+        }
+
+        internal sealed class MTextParagraph
+        {
+            public ParagraphAlign Align = ParagraphAlign.Inherit;
+            public readonly List<MTextRun> Runs = new List<MTextRun>();
+        }
+
+        private sealed class VisualLine
+        {
+            public ParagraphAlign Align = ParagraphAlign.Inherit;
+            public readonly List<MTextRun> Runs = new List<MTextRun>();
+            public double Width;
+            public double MaxCapHeight;
+        }
+
+        /// <summary>
+        /// Fast check for whether an MText value requires the multi-run rich renderer
+        /// (inline stacks, colors, underlines/overlines/strikethrough, mixed fonts/heights, or paragraph alignment).
+        /// </summary>
+        public static bool NeedsRichRenderer(MText mt)
+        {
+            if (mt == null) return false;
+            string raw = mt.Value ?? "";
+            if (string.IsNullOrEmpty(raw)) return false;
+
+            // Colored background mask (beyond simple white wipeout) uses rich renderer
+            if (mt.BackgroundFillFlags.HasFlag(BackgroundFillFlags.UseBackgroundFillColor) &&
+                !mt.BackgroundFillFlags.HasFlag(BackgroundFillFlags.UseDrawingWindowColor))
+                return true;
+
+            int fontSwitches = 0;
+            int heightSwitches = 0;
+            for (int i = 0; i < raw.Length - 1; i++)
+            {
+                if (raw[i] == '%' && i + 2 < raw.Length && raw[i + 1] == '%')
+                {
+                    char code = char.ToLowerInvariant(raw[i + 2]);
+                    if (code == 'u' || code == 'o') return true;
+                }
+                if (raw[i] != '\\') continue;
+                char next = raw[i + 1];
+                if (next == '\\' || next == '{' || next == '}') { i++; continue; }
+                switch (next)
+                {
+                    case 'S':
+                    case 'C':
+                    case 'c':
+                    case 'L':
+                    case 'l':
+                    case 'O':
+                    case 'o':
+                    case 'K':
+                    case 'k':
+                    case 'p':
+                        return true;
+                    case 'f':
+                    case 'F':
+                        fontSwitches++;
+                        if (fontSwitches > 1 || i > 2) return true;
+                        break;
+                    case 'H':
+                        heightSwitches++;
+                        if (heightSwitches > 1 || i > 2) return true;
+                        break;
+                }
+            }
+            // Nested groups with formatting inside mid-text
+            if (raw.IndexOf('{', 1) >= 0 && raw.IndexOf('\\') >= 0)
+                return true;
+            return false;
+        }
+
+        public static List<MTextParagraph> Parse(
+            string raw,
+            TextStyle baseTextStyle,
+            double baseCapHeight,
+            double baseWidthFactor,
+            RgbColor baseColor,
+            bool monochrome,
+            bool darkBackground)
+        {
+            var baseStyle = TextMetrics.ResolveCadTextStyle(baseTextStyle, null, 0.0);
+            var state = new RunState
+            {
+                FontFamily = baseStyle.FontFamily,
+                FontFilename = baseStyle.FontFilename,
+                Bold = baseStyle.Bold,
+                Italic = baseStyle.Italic,
+                ObliqueRad = baseStyle.ObliqueAngleRad,
+                CapHeight = Math.Max(0.1, baseCapHeight),
+                WidthFactor = baseWidthFactor > 0.05 ? baseWidthFactor : TextMetrics.DefaultWidthFactor,
+                Tracking = 1.0,
+                Color = baseColor,
+                Underline = false,
+                Overline = false,
+                Strikethrough = false,
+                StackAlign = 1
+            };
+
+            var stack = new Stack<RunState>();
+            var paragraphs = new List<MTextParagraph>();
+            var curPara = new MTextParagraph();
+            paragraphs.Add(curPara);
+            var buf = new StringBuilder();
+
+            void FlushBuf()
+            {
+                if (buf.Length == 0) return;
+                string txt = buf.ToString();
+                buf.Clear();
+                var st = new TextRenderStyle
+                {
+                    FontFamily = state.FontFamily,
+                    FontFilename = state.FontFilename,
+                    Bold = state.Bold,
+                    Italic = state.Italic,
+                    ObliqueAngleRad = state.ObliqueRad,
+                    LineSpacingFactor = 0.0
+                };
+                var font = TrueTypeFontData.ResolveFont(st.FontFamily, st.FontFilename, st.Bold, st.Italic, out _, txt);
+                curPara.Runs.Add(new MTextRun
+                {
+                    Text = txt,
+                    CapHeight = state.CapHeight,
+                    WidthFactor = state.WidthFactor,
+                    Tracking = state.Tracking,
+                    Color = state.Color,
+                    Underline = state.Underline,
+                    Overline = state.Overline,
+                    Strikethrough = state.Strikethrough,
+                    Style = st,
+                    ResolvedFont = font
+                });
+            }
+
+            string s = (raw ?? "").Replace("\r\n", "\n").Replace("\r", "\n");
+            int i = 0;
+            while (i < s.Length)
+            {
+                char ch = s[i];
+                if (ch == '\n')
+                {
+                    FlushBuf();
+                    curPara = new MTextParagraph { Align = curPara.Align };
+                    paragraphs.Add(curPara);
+                    i++;
+                    continue;
+                }
+                if (ch == '{')
+                {
+                    FlushBuf();
+                    stack.Push(state);
+                    i++;
+                    continue;
+                }
+                if (ch == '}')
+                {
+                    FlushBuf();
+                    if (stack.Count > 0)
+                        state = stack.Pop();
+                    i++;
+                    continue;
+                }
+                if (ch == '^' && i + 1 < s.Length && (s[i + 1] == 'I' || s[i + 1] == 'i'))
+                {
+                    buf.Append("    ");
+                    i += 2;
+                    continue;
+                }
+                if (ch == '\t')
+                {
+                    buf.Append("    ");
+                    i++;
+                    continue;
+                }
+                if (ch == '%' && i + 2 < s.Length && s[i + 1] == '%')
+                {
+                    char c2 = char.ToLowerInvariant(s[i + 2]);
+                    if (c2 == 'c') { buf.Append('Ø'); i += 3; continue; }
+                    if (c2 == 'd') { buf.Append('°'); i += 3; continue; }
+                    if (c2 == 'p') { buf.Append('±'); i += 3; continue; }
+                    if (c2 == 'u') { FlushBuf(); state.Underline = !state.Underline; i += 3; continue; }
+                    if (c2 == 'o') { FlushBuf(); state.Overline = !state.Overline; i += 3; continue; }
+                }
+                if (ch == '\\' && i + 1 < s.Length)
+                {
+                    char cmd = s[i + 1];
+                    if (cmd == '\\' || cmd == '{' || cmd == '}')
+                    {
+                        buf.Append(cmd);
+                        i += 2;
+                        continue;
+                    }
+                    if (cmd == '~')
+                    {
+                        buf.Append(' ');
+                        i += 2;
+                        continue;
+                    }
+                    if (cmd == 'P' || cmd == 'N')
+                    {
+                        FlushBuf();
+                        curPara = new MTextParagraph { Align = curPara.Align };
+                        paragraphs.Add(curPara);
+                        i += 2;
+                        continue;
+                    }
+                    if (cmd == 'L' || cmd == 'l') { FlushBuf(); state.Underline = (cmd == 'L'); i += 2; continue; }
+                    if (cmd == 'O' || cmd == 'o') { FlushBuf(); state.Overline = (cmd == 'O'); i += 2; continue; }
+                    if (cmd == 'K' || cmd == 'k') { FlushBuf(); state.Strikethrough = (cmd == 'K'); i += 2; continue; }
+                    if (cmd == 'U' && i + 6 < s.Length && s[i + 2] == '+')
+                    {
+                        string hex = s.Substring(i + 3, 4);
+                        if (int.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int codePt))
+                        {
+                            buf.Append((char)codePt);
+                            i += 7;
+                            continue;
+                        }
+                    }
+
+                    int semi = s.IndexOf(';', i + 2);
+                    if (semi > i + 1)
+                    {
+                        string payload = s.Substring(i + 2, semi - (i + 2));
+                        switch (cmd)
+                        {
+                            case 'f':
+                            case 'F':
+                                FlushBuf();
+                                ApplyFontSwitch(ref state, payload, cmd == 'F');
+                                i = semi + 1;
+                                continue;
+                            case 'H':
+                                FlushBuf();
+                                ApplyHeightSwitch(ref state, payload);
+                                i = semi + 1;
+                                continue;
+                            case 'W':
+                                FlushBuf();
+                                ApplyWidthSwitch(ref state, payload);
+                                i = semi + 1;
+                                continue;
+                            case 'T':
+                                FlushBuf();
+                                if (double.TryParse(payload.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double trk) && trk >= 0.5 && trk <= 4.0)
+                                    state.Tracking = trk;
+                                i = semi + 1;
+                                continue;
+                            case 'Q':
+                                FlushBuf();
+                                if (double.TryParse(payload.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double qDeg))
+                                    state.ObliqueRad = qDeg * Math.PI / 180.0;
+                                i = semi + 1;
+                                continue;
+                            case 'C':
+                                FlushBuf();
+                                if (int.TryParse(payload.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int aci))
+                                    state.Color = ResolveInlineAciColor(aci, baseColor, monochrome, darkBackground);
+                                i = semi + 1;
+                                continue;
+                            case 'c':
+                                FlushBuf();
+                                if (int.TryParse(payload.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int bgr))
+                                    state.Color = ResolveInlineTrueColor(bgr, baseColor, monochrome, darkBackground);
+                                i = semi + 1;
+                                continue;
+                            case 'A':
+                                if (int.TryParse(payload.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int sa))
+                                    state.StackAlign = Math.Max(0, Math.Min(2, sa));
+                                i = semi + 1;
+                                continue;
+                            case 'S':
+                                FlushBuf();
+                                EmitStackedFraction(curPara, state, payload);
+                                i = semi + 1;
+                                continue;
+                            case 'p':
+                                ApplyParagraphFormatting(curPara, payload);
+                                i = semi + 1;
+                                continue;
+                            default:
+                                // Unknown semicolon-terminated formatting code (\px..., \m..., etc.) — skip cleanly
+                                i = semi + 1;
+                                continue;
+                        }
+                    }
+                }
+
+                buf.Append(ch);
+                i++;
+            }
+            FlushBuf();
+            return paragraphs;
+        }
+
+        private static void ApplyFontSwitch(ref RunState state, string payload, bool isFilenameForm)
+        {
+            if (string.IsNullOrWhiteSpace(payload)) return;
+            var parts = payload.Split('|');
+            string main = parts[0].Trim();
+            if (!string.IsNullOrEmpty(main))
+            {
+                if (isFilenameForm || main.EndsWith(".ttf", StringComparison.OrdinalIgnoreCase) ||
+                    main.EndsWith(".otf", StringComparison.OrdinalIgnoreCase) ||
+                    main.EndsWith(".shx", StringComparison.OrdinalIgnoreCase))
+                {
+                    state.FontFilename = main;
+                    if (!main.EndsWith(".shx", StringComparison.OrdinalIgnoreCase))
+                        state.FontFamily = System.IO.Path.GetFileNameWithoutExtension(main);
+                }
+                else
+                {
+                    state.FontFamily = main;
+                    state.FontFilename = null;
+                }
+            }
+            for (int k = 1; k < parts.Length; k++)
+            {
+                string p = parts[k].Trim();
+                if (p.Length >= 2 && (p[0] == 'b' || p[0] == 'B'))
+                    state.Bold = p[1] == '1';
+                else if (p.Length >= 2 && (p[0] == 'i' || p[0] == 'I'))
+                    state.Italic = p[1] == '1';
+            }
+        }
+
+        private static void ApplyHeightSwitch(ref RunState state, string payload)
+        {
+            string t = (payload ?? "").Trim();
+            if (string.IsNullOrEmpty(t)) return;
+            bool rel = t.EndsWith("x", StringComparison.OrdinalIgnoreCase);
+            if (rel) t = t.Substring(0, t.Length - 1).Trim();
+            if (double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v > 1e-4)
+            {
+                state.CapHeight = rel ? Math.Max(0.1, state.CapHeight * v) : Math.Max(0.1, v);
+            }
+        }
+
+        private static void ApplyWidthSwitch(ref RunState state, string payload)
+        {
+            string t = (payload ?? "").Trim();
+            if (string.IsNullOrEmpty(t)) return;
+            bool rel = t.EndsWith("x", StringComparison.OrdinalIgnoreCase);
+            if (rel) t = t.Substring(0, t.Length - 1).Trim();
+            if (double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v > 0.05)
+            {
+                double nw = rel ? (state.WidthFactor * v) : v;
+                state.WidthFactor = Math.Max(0.15, Math.Min(3.0, nw));
+            }
+        }
+
+        private static RgbColor ResolveInlineAciColor(int aci, RgbColor baseColor, bool monochrome, bool darkBackground)
+        {
+            if (monochrome || aci <= 0 || aci >= 256) return baseColor;
+            if (aci == 7) return darkBackground ? new RgbColor(255, 255, 255, baseColor.A) : new RgbColor(24, 27, 33, baseColor.A);
+            if (aci >= 10 && aci <= 255)
+            {
+                var rgb = ACadSharp.Color.GetIndexRGB((byte)aci);
+                if (!darkBackground && rgb[0] == 255 && rgb[1] == 255 && rgb[2] == 255)
+                    return new RgbColor(28, 30, 36, baseColor.A);
+                return new RgbColor(rgb[0], rgb[1], rgb[2], baseColor.A);
+            }
+            switch (aci)
+            {
+                case 1: return new RgbColor(195, 28, 28, baseColor.A);
+                case 2: return new RgbColor(165, 112, 0, baseColor.A);
+                case 3: return new RgbColor(18, 130, 48, baseColor.A);
+                case 4: return new RgbColor(0, 128, 152, baseColor.A);
+                case 5: return new RgbColor(24, 68, 185, baseColor.A);
+                case 6: return new RgbColor(152, 32, 142, baseColor.A);
+                case 8: return new RgbColor(108, 114, 124, baseColor.A);
+                case 9: return new RgbColor(148, 154, 164, baseColor.A);
+                default: return baseColor;
+            }
+        }
+
+        private static RgbColor ResolveInlineTrueColor(int bgr, RgbColor baseColor, bool monochrome, bool darkBackground)
+        {
+            if (monochrome) return baseColor;
+            byte r = (byte)(bgr & 0xFF);
+            byte g = (byte)((bgr >> 8) & 0xFF);
+            byte b = (byte)((bgr >> 16) & 0xFF);
+            if (!darkBackground && r > 225 && g > 225 && b > 225)
+                return new RgbColor(28, 30, 36, baseColor.A);
+            if (darkBackground && r < 30 && g < 30 && b < 30)
+                return new RgbColor(255, 255, 255, baseColor.A);
+            return new RgbColor(r, g, b, baseColor.A);
+        }
+
+        private static void EmitStackedFraction(MTextParagraph para, RunState state, string payload)
+        {
+            if (string.IsNullOrEmpty(payload)) return;
+            char kind = '^';
+            int sepIdx = payload.IndexOf('/');
+            if (sepIdx >= 0) kind = '/';
+            else
+            {
+                sepIdx = payload.IndexOf('#');
+                if (sepIdx >= 0) kind = '#';
+                else
+                {
+                    sepIdx = payload.IndexOf('^');
+                    if (sepIdx >= 0) kind = '^';
+                }
+            }
+            string num = sepIdx >= 0 ? payload.Substring(0, sepIdx).Trim() : payload.Trim();
+            string den = sepIdx >= 0 ? payload.Substring(sepIdx + 1).Trim() : "";
+            var st = new TextRenderStyle
+            {
+                FontFamily = state.FontFamily,
+                FontFilename = state.FontFilename,
+                Bold = state.Bold,
+                Italic = state.Italic,
+                ObliqueAngleRad = state.ObliqueRad,
+                LineSpacingFactor = 0.0
+            };
+            var font = TrueTypeFontData.ResolveFont(st.FontFamily, st.FontFilename, st.Bold, st.Italic, out _, num + den);
+            para.Runs.Add(new MTextRun
+            {
+                IsFraction = true,
+                Numerator = num,
+                Denominator = den,
+                FractionKind = kind,
+                FractionAlign = state.StackAlign,
+                Text = num + kind + den,
+                CapHeight = state.CapHeight,
+                WidthFactor = state.WidthFactor,
+                Tracking = state.Tracking,
+                Color = state.Color,
+                Underline = state.Underline,
+                Overline = state.Overline,
+                Strikethrough = state.Strikethrough,
+                Style = st,
+                ResolvedFont = font
+            });
+        }
+
+        private static void ApplyParagraphFormatting(MTextParagraph para, string payload)
+        {
+            if (string.IsNullOrEmpty(payload)) return;
+            int qIdx = payload.IndexOf('q');
+            if (qIdx >= 0 && qIdx + 1 < payload.Length)
+            {
+                switch (char.ToLowerInvariant(payload[qIdx + 1]))
+                {
+                    case 'l': para.Align = ParagraphAlign.Left; break;
+                    case 'c': para.Align = ParagraphAlign.Center; break;
+                    case 'r': para.Align = ParagraphAlign.Right; break;
+                    case 'j': para.Align = ParagraphAlign.Left; break;
+                }
+            }
+        }
+
+        private static double MeasureTextWidth(
+            string text,
+            double capHeight,
+            double widthFactor,
+            TextRenderStyle style,
+            TrueTypeFontData resolvedFont)
+        {
+            if (string.IsNullOrEmpty(text)) return 0.0;
+            var shx = ShxFont.TryResolve(style.FontFilename);
+            if (shx != null && shx.SupportsText(text))
+                return shx.MeasureLineWidth(text, capHeight, widthFactor);
+            return TextMetrics.MeasureLineWidth(text, capHeight, widthFactor, resolvedFont, includeSafetyMargin: false);
+        }
+
+        private static double MeasureRunWidth(MTextRun run)
+        {
+            if (run.IsFraction)
+            {
+                double subH = run.CapHeight * 0.68;
+                double nw = string.IsNullOrEmpty(run.Numerator)
+                    ? 0.0
+                    : MeasureTextWidth(run.Numerator, subH, run.WidthFactor, run.Style, run.ResolvedFont);
+                double dw = string.IsNullOrEmpty(run.Denominator)
+                    ? 0.0
+                    : MeasureTextWidth(run.Denominator, subH, run.WidthFactor, run.Style, run.ResolvedFont);
+                if (run.FractionKind == '#')
+                    return nw + dw + run.CapHeight * 0.35;
+                return Math.Max(nw, dw) + run.CapHeight * 0.14;
+            }
+            if (string.IsNullOrEmpty(run.Text)) return 0.0;
+            double w = MeasureTextWidth(run.Text, run.CapHeight, run.WidthFactor, run.Style, run.ResolvedFont);
+            return w * Math.Max(0.75, Math.Min(2.5, run.Tracking));
+        }
+
+        private static MTextRun CloneRunWithText(MTextRun src, string text)
+        {
+            var r = new MTextRun
+            {
+                Text = text,
+                CapHeight = src.CapHeight,
+                WidthFactor = src.WidthFactor,
+                Tracking = src.Tracking,
+                Color = src.Color,
+                Underline = src.Underline,
+                Overline = src.Overline,
+                Strikethrough = src.Strikethrough,
+                Style = src.Style,
+                ResolvedFont = src.ResolvedFont
+            };
+            r.MeasuredWidth = MeasureRunWidth(r);
+            return r;
+        }
+
+        private static List<VisualLine> LayoutParagraphs(List<MTextParagraph> paragraphs, double wrapWidth, double defaultCapH)
+        {
+            var lines = new List<VisualLine>();
+            bool doWrap = wrapWidth > defaultCapH * 1.1;
+
+            foreach (var para in paragraphs)
+            {
+                var cur = new VisualLine { Align = para.Align, MaxCapHeight = defaultCapH };
+                if (para.Runs.Count == 0)
+                {
+                    lines.Add(cur);
+                    continue;
+                }
+
+                foreach (var run in para.Runs)
+                {
+                    run.MeasuredWidth = MeasureRunWidth(run);
+                    if (!doWrap || run.IsFraction || cur.Width + run.MeasuredWidth <= wrapWidth * 1.02)
+                    {
+                        if (doWrap && cur.Runs.Count > 0 && cur.Width + run.MeasuredWidth > wrapWidth * 1.02)
+                        {
+                            lines.Add(cur);
+                            cur = new VisualLine { Align = para.Align, MaxCapHeight = defaultCapH };
+                        }
+                        cur.Runs.Add(run);
+                        cur.Width += run.MeasuredWidth;
+                        if (run.CapHeight > cur.MaxCapHeight) cur.MaxCapHeight = run.CapHeight;
+                        continue;
+                    }
+
+                    // Split run on whitespace tokens for clean word-wrap across mixed-style runs
+                    var words = SplitKeepSpaces(run.Text);
+                    var chunk = new StringBuilder();
+                    foreach (var tok in words)
+                    {
+                        string cand = chunk.ToString() + tok;
+                        double candW = MeasureTextWidth(cand, run.CapHeight, run.WidthFactor, run.Style, run.ResolvedFont) * run.Tracking;
+                        if (cur.Width + candW <= wrapWidth * 1.02 || (cur.Runs.Count == 0 && chunk.Length == 0))
+                        {
+                            chunk.Append(tok);
+                        }
+                        else
+                        {
+                            if (chunk.Length > 0)
+                            {
+                                var part = CloneRunWithText(run, chunk.ToString().TrimEnd());
+                                if (part.Text.Length > 0)
+                                {
+                                    cur.Runs.Add(part);
+                                    cur.Width += part.MeasuredWidth;
+                                    if (part.CapHeight > cur.MaxCapHeight) cur.MaxCapHeight = part.CapHeight;
+                                }
+                                chunk.Clear();
+                            }
+                            lines.Add(cur);
+                            cur = new VisualLine { Align = para.Align, MaxCapHeight = defaultCapH };
+                            string trimmedTok = tok.TrimStart();
+                            if (trimmedTok.Length > 0) chunk.Append(trimmedTok);
+                        }
+                    }
+                    if (chunk.Length > 0)
+                    {
+                        var tail = CloneRunWithText(run, chunk.ToString());
+                        cur.Runs.Add(tail);
+                        cur.Width += tail.MeasuredWidth;
+                        if (tail.CapHeight > cur.MaxCapHeight) cur.MaxCapHeight = tail.CapHeight;
+                    }
+                }
+                lines.Add(cur);
+            }
+            return lines;
+        }
+
+        private static List<string> SplitKeepSpaces(string text)
+        {
+            var tokens = new List<string>();
+            if (string.IsNullOrEmpty(text)) return tokens;
+            int pos = 0;
+            while (pos < text.Length)
+            {
+                int start = pos;
+                bool ws = char.IsWhiteSpace(text[pos]);
+                while (pos < text.Length && char.IsWhiteSpace(text[pos]) == ws)
+                    pos++;
+                tokens.Add(text.Substring(start, pos - start));
+            }
+            return tokens;
+        }
+
+        public static void DrawRichMText(
+            MText mt,
+            TextStyle fallbackTextStyle,
+            ICanvas2D canvas,
+            Xform2D xf,
+            RgbColor baseColor,
+            bool monochrome,
+            Box2D viewFilter,
+            ref int drawn)
+        {
+            if (mt == null || string.IsNullOrWhiteSpace(mt.Value)) return;
+
+            double sx = Math.Sqrt(xf.M11 * xf.M11 + xf.M21 * xf.M21);
+            double sy = Math.Sqrt(xf.M12 * xf.M12 + xf.M22 * xf.M22);
+            if (sx < 1e-9) sx = xf.ScaleApprox;
+            if (sy < 1e-9) sy = xf.ScaleApprox;
+            double aspect = sy > 1e-9 ? (sx / sy) : 1.0;
+
+            double baseH = mt.Height > 1e-4
+                ? mt.Height
+                : ((mt.Style ?? fallbackTextStyle)?.Height > 1e-4 ? (mt.Style ?? fallbackTextStyle).Height : 2.5);
+            double baseWf = (mt.Style ?? fallbackTextStyle)?.Width > 0.05
+                ? (mt.Style ?? fallbackTextStyle).Width
+                : TextMetrics.DefaultWidthFactor;
+            double wrapW = mt.RectangleWidth > 1e-4
+                ? mt.RectangleWidth
+                : (mt.ColumnData != null && mt.ColumnData.Width > 1e-4 ? mt.ColumnData.Width : 0.0);
+
+            bool darkBg = canvas is SkiaCanvas sc && sc.HasDarkBackground;
+            var paragraphs = Parse(mt.Value, mt.Style ?? fallbackTextStyle, baseH, baseWf, baseColor, monochrome, darkBg);
+            var vLines = LayoutParagraphs(paragraphs, wrapW, baseH);
+            if (vLines.Count == 0) return;
+
+            double lsFactor = mt.LineSpacing > 0.25
+                ? TextMetrics.DefaultLineSpacing * mt.LineSpacing
+                : TextMetrics.DefaultLineSpacing;
+
+            double maxLineW = 0.0;
+            double totalH = 0.0;
+            var lineTopOffsets = new double[vLines.Count];
+            for (int li = 0; li < vLines.Count; li++)
+            {
+                if (vLines[li].Width > maxLineW) maxLineW = vLines[li].Width;
+                lineTopOffsets[li] = totalH;
+                totalH += (li < vLines.Count - 1) ? vLines[li].MaxCapHeight * lsFactor : vLines[li].MaxCapHeight;
+            }
+            double boxW = Math.Max(maxLineW, wrapW > baseH * 1.1 ? wrapW : maxLineW);
+            if (boxW < 1e-6 || totalH < 1e-6) return;
+
+            var anchorWorld = xf.Apply(mt.InsertPoint.X, mt.InsertPoint.Y);
+            double rot = xf.ApplyAngle(mt.Rotation);
+            double cos = Math.Cos(rot), sin = Math.Sin(rot);
+
+            // Local-to-world point helper (local X scaled by sx, local Y scaled by sy)
+            XY LocalToWorld(double lx, double ly)
+            {
+                double wx = lx * sx;
+                double wy = ly * sy;
+                return new XY(anchorWorld.X + wx * cos - wy * sin, anchorWorld.Y + wx * sin + wy * cos);
+            }
+
+            // Compute block vertical offset (yTop in local MText space)
+            double yTop;
+            switch (mt.AttachmentPoint)
+            {
+                case AttachmentPointType.TopLeft:
+                case AttachmentPointType.TopCenter:
+                case AttachmentPointType.TopRight:
+                    yTop = 0.0;
+                    break;
+                case AttachmentPointType.MiddleLeft:
+                case AttachmentPointType.MiddleCenter:
+                case AttachmentPointType.MiddleRight:
+                    yTop = totalH * 0.5;
+                    break;
+                default:
+                    yTop = totalH;
+                    break;
+            }
+
+            // Compute block horizontal anchor reference
+            double blockLeftX;
+            switch (mt.AttachmentPoint)
+            {
+                case AttachmentPointType.TopCenter:
+                case AttachmentPointType.MiddleCenter:
+                case AttachmentPointType.BottomCenter:
+                    blockLeftX = -boxW * 0.5;
+                    break;
+                case AttachmentPointType.TopRight:
+                case AttachmentPointType.MiddleRight:
+                case AttachmentPointType.BottomRight:
+                    blockLeftX = -boxW;
+                    break;
+                default:
+                    blockLeftX = 0.0;
+                    break;
+            }
+
+            // Frustum culling check
+            if (viewFilter.IsValid)
+            {
+                var bb = Box2D.Empty;
+                bb.Include(LocalToWorld(blockLeftX, yTop));
+                bb.Include(LocalToWorld(blockLeftX + boxW, yTop));
+                bb.Include(LocalToWorld(blockLeftX + boxW, yTop - totalH));
+                bb.Include(LocalToWorld(blockLeftX, yTop - totalH));
+                if (bb.IsValid && !bb.Intersects(viewFilter, Math.Max(baseH * sy, 2.0)))
+                    return;
+            }
+
+            // Background mask (white or custom BackgroundColor, scaled by BackgroundScale)
+            if (mt.BackgroundFillFlags != BackgroundFillFlags.None)
+            {
+                double padScale = mt.BackgroundScale >= 1.0 && mt.BackgroundScale <= 5.0
+                    ? (mt.BackgroundScale - 1.0) * 0.5
+                    : 0.25;
+                double pad = Math.Max(0.2 * baseH, baseH * padScale);
+                RgbColor maskCol = darkBg ? new RgbColor(24, 27, 33) : RgbColor.White;
+                if (!monochrome && mt.BackgroundFillFlags.HasFlag(BackgroundFillFlags.UseBackgroundFillColor) &&
+                    !mt.BackgroundFillFlags.HasFlag(BackgroundFillFlags.UseDrawingWindowColor))
+                {
+                    var bc = mt.BackgroundColor;
+                    if (bc.IsTrueColor) maskCol = new RgbColor(bc.R, bc.G, bc.B);
+                    else if (bc.Index >= 1 && bc.Index <= 255)
+                    {
+                        var rgb = ACadSharp.Color.GetIndexRGB((byte)bc.Index);
+                        maskCol = new RgbColor(rgb[0], rgb[1], rgb[2]);
+                    }
+                }
+                var maskQuad = new List<XY>
+                {
+                    LocalToWorld(blockLeftX - pad, yTop + pad),
+                    LocalToWorld(blockLeftX + boxW + pad, yTop + pad),
+                    LocalToWorld(blockLeftX + boxW + pad, yTop - totalH - pad),
+                    LocalToWorld(blockLeftX - pad, yTop - totalH - pad)
+                };
+                canvas.FillPolygon(maskQuad, null, maskCol);
+            }
+
+            // Draw each line and each styled run
+            for (int li = 0; li < vLines.Count; li++)
+            {
+                var vl = vLines[li];
+                if (vl.Runs.Count == 0) continue;
+
+                // Determine horizontal alignment for this line
+                double lineStartX;
+                ParagraphAlign effAlign = vl.Align;
+                if (effAlign == ParagraphAlign.Inherit)
+                {
+                    if (mt.AttachmentPoint == AttachmentPointType.TopCenter ||
+                        mt.AttachmentPoint == AttachmentPointType.MiddleCenter ||
+                        mt.AttachmentPoint == AttachmentPointType.BottomCenter)
+                        effAlign = ParagraphAlign.Center;
+                    else if (mt.AttachmentPoint == AttachmentPointType.TopRight ||
+                             mt.AttachmentPoint == AttachmentPointType.MiddleRight ||
+                             mt.AttachmentPoint == AttachmentPointType.BottomRight)
+                        effAlign = ParagraphAlign.Right;
+                    else
+                        effAlign = ParagraphAlign.Left;
+                }
+
+                if (effAlign == ParagraphAlign.Center)
+                    lineStartX = blockLeftX + (boxW - vl.Width) * 0.5;
+                else if (effAlign == ParagraphAlign.Right)
+                    lineStartX = blockLeftX + (boxW - vl.Width);
+                else
+                    lineStartX = blockLeftX;
+
+                double lineBaseY = yTop - lineTopOffsets[li] - vl.MaxCapHeight;
+                double curX = lineStartX;
+
+                foreach (var run in vl.Runs)
+                {
+                    double runWorldH = run.CapHeight * sy;
+                    double runWorldWf = run.WidthFactor * aspect;
+                    double decoLw = Math.Max(0.10, Math.Min(0.45, runWorldH * 0.06 / Math.Max(1e-6, canvas.UnitsPerMm)));
+
+                    if (run.IsFraction)
+                    {
+                        double subH = run.CapHeight * 0.65;
+                        double subWorldH = subH * sy;
+                        double nw = string.IsNullOrEmpty(run.Numerator)
+                            ? 0.0
+                            : TextMetrics.MeasureLineWidth(run.Numerator, subH, run.WidthFactor, run.ResolvedFont, includeSafetyMargin: false);
+                        double dw = string.IsNullOrEmpty(run.Denominator)
+                            ? 0.0
+                            : TextMetrics.MeasureLineWidth(run.Denominator, subH, run.WidthFactor, run.ResolvedFont, includeSafetyMargin: false);
+
+                        if (run.FractionKind == '#')
+                        {
+                            // Diagonal slash fraction: numerator upper-left, slash center, denominator lower-right
+                            if (!string.IsNullOrEmpty(run.Numerator))
+                                canvas.DrawText(run.Numerator, LocalToWorld(curX, lineBaseY + run.CapHeight * 0.42), subWorldH, rot, run.Color, AttachmentPointType.BottomLeft, runWorldWf, false, run.Style);
+                            double slashX0 = curX + nw + run.CapHeight * 0.04;
+                            double slashX1 = slashX0 + run.CapHeight * 0.24;
+                            canvas.DrawPolyline(
+                                new[] { LocalToWorld(slashX0, lineBaseY), LocalToWorld(slashX1, lineBaseY + run.CapHeight * 1.05) },
+                                false, run.Color, decoLw);
+                            if (!string.IsNullOrEmpty(run.Denominator))
+                                canvas.DrawText(run.Denominator, LocalToWorld(slashX1 + run.CapHeight * 0.04, lineBaseY - run.CapHeight * 0.04), subWorldH, rot, run.Color, AttachmentPointType.BottomLeft, runWorldWf, false, run.Style);
+                        }
+                        else
+                        {
+                            // Stacked tolerance ('^', no bar) or horizontal fraction ('/', with bar)
+                            double midX = curX + run.MeasuredWidth * 0.5;
+                            if (!string.IsNullOrEmpty(run.Numerator))
+                                canvas.DrawText(run.Numerator, LocalToWorld(midX, lineBaseY + run.CapHeight * 0.56), subWorldH, rot, run.Color, AttachmentPointType.BottomCenter, runWorldWf, false, run.Style);
+                            if (run.FractionKind == '/')
+                            {
+                                double barHalf = Math.Max(nw, dw) * 0.52;
+                                canvas.DrawPolyline(
+                                    new[] { LocalToWorld(midX - barHalf, lineBaseY + run.CapHeight * 0.48), LocalToWorld(midX + barHalf, lineBaseY + run.CapHeight * 0.48) },
+                                    false, run.Color, decoLw);
+                            }
+                            if (!string.IsNullOrEmpty(run.Denominator))
+                                canvas.DrawText(run.Denominator, LocalToWorld(midX, lineBaseY - run.CapHeight * 0.14), subWorldH, rot, run.Color, AttachmentPointType.BottomCenter, runWorldWf, false, run.Style);
+                        }
+                    }
+                    else if (!string.IsNullOrWhiteSpace(run.Text))
+                    {
+                        canvas.DrawText(
+                            run.Text,
+                            LocalToWorld(curX, lineBaseY),
+                            runWorldH,
+                            rot,
+                            run.Color,
+                            AttachmentPointType.BottomLeft,
+                            runWorldWf,
+                            false,
+                            run.Style);
+                    }
+
+                    if (run.Underline && run.MeasuredWidth > 1e-4)
+                    {
+                        double uy = lineBaseY - run.CapHeight * 0.14;
+                        canvas.DrawPolyline(new[] { LocalToWorld(curX, uy), LocalToWorld(curX + run.MeasuredWidth, uy) }, false, run.Color, decoLw);
+                    }
+                    if (run.Overline && run.MeasuredWidth > 1e-4)
+                    {
+                        double oy = lineBaseY + run.CapHeight * 1.16;
+                        canvas.DrawPolyline(new[] { LocalToWorld(curX, oy), LocalToWorld(curX + run.MeasuredWidth, oy) }, false, run.Color, decoLw);
+                    }
+                    if (run.Strikethrough && run.MeasuredWidth > 1e-4)
+                    {
+                        double ky = lineBaseY + run.CapHeight * 0.46;
+                        canvas.DrawPolyline(new[] { LocalToWorld(curX, ky), LocalToWorld(curX + run.MeasuredWidth, ky) }, false, run.Color, decoLw);
+                    }
+
+                    curX += run.MeasuredWidth;
+                }
+            }
+            drawn++;
+        }
+    }
+}
