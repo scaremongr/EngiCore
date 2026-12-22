@@ -8,8 +8,9 @@
 
 ## Навигация
 
-| Направление | Результат | Карточки | Статус на 17.12.2026 |
+| Направление | Результат | Карточки | Статус |
 |---|---|---:|---|
+| [**Автономное CAD-ядро (W1–W4)**](AUTONOMOUS_CAD_CORE.md) | **SHX, Rich MText, DRAWORDER, Transparency, Viewport Clip, STB, ProxyGraphics, Golden Corpus** | **W1-01..W4-02** | **В работе (W1)** |
 | [**Следующий этап (P1–P5)**](NEXT_GENERATION.md) | **Agent UI, DWG Plot→PDF/сшивка, ISO/ASME + хосты, сложный CAD, GitHub Ops** | **UI01–04, PLOT01–04, GLOB01–05, BENCH01–04, OPS01–02** | **Активный план** |
 | [**Перспектива (P6–P9)**](FUTURE_3D_BIM_SYNC.md) | **Project Twin и автосинхронизация, 2D Arch CAD, 3D OpenBIM IFC4 → 2D-нарезка, мульти-агентная команда** | **SYNC01–04, CADX01–04, BIM3D01–04, ORCH01–03** | **Стратегический план** |
 | [Общая архитектура](ARCHITECTURE.md) | Контекст, ссылки на источники, полнота, черновики и совместимость | F01–F05 | Готово |
