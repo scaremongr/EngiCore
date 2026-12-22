@@ -1323,12 +1323,20 @@ bool AiDwgEngine::runAcCoreScript(const QString &acExe,
 
     {
         QFile sf(scrPath);
-        if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
             QFile::remove(lspPath);
             if (errOut) *errOut = QStringLiteral("Не удалось создать временный SCR-файл.");
             return false;
         }
-        sf.write(scrText.toUtf8());
+        const QByteArray scrUtf8 = scrText.toUtf8();
+        bool hasNonAscii = false;
+        for (unsigned char ch : scrUtf8) {
+            if (ch >= 0x80) { hasNonAscii = true; break; }
+        }
+        if (hasNonAscii) {
+            sf.write("\xEF\xBB\xBF", 3);
+        }
+        sf.write(scrUtf8);
         sf.close();
     }
 
@@ -1344,6 +1352,12 @@ bool AiDwgEngine::runAcCoreScript(const QString &acExe,
     }
 
     QProcess proc;
+    if (!inputDwg.isEmpty()) {
+        const QString srcDir = QFileInfo(inputDwg).absolutePath();
+        if (!srcDir.isEmpty() && QDir(srcDir).exists()) {
+            proc.setWorkingDirectory(srcDir);
+        }
+    }
     proc.start(acExe, procArgs);
     const auto waitRes = AiToolCancellation::waitForProcess(proc, timeoutMs);
     if (waitRes != AiProcWaitResult::Finished) {
@@ -1486,11 +1500,13 @@ QJsonObject AiDwgEngine::inspectDwg(const QJsonObject &args)
     if (args.contains(QStringLiteral("view"))) req.insert(QStringLiteral("view"), args.value(QStringLiteral("view")));
     if (args.contains(QStringLiteral("space"))) req.insert(QStringLiteral("space"), args.value(QStringLiteral("space")));
     if (args.contains(QStringLiteral("include_xref_inserts"))) req.insert(QStringLiteral("include_xref_inserts"), args.value(QStringLiteral("include_xref_inserts")));
+    if (args.contains(QStringLiteral("include_xref_layers"))) req.insert(QStringLiteral("include_xref_layers"), args.value(QStringLiteral("include_xref_layers")));
     if (args.contains(QStringLiteral("offset"))) req.insert(QStringLiteral("offset"), args.value(QStringLiteral("offset")));
     if (args.contains(QStringLiteral("page_size"))) req.insert(QStringLiteral("page_size"), args.value(QStringLiteral("page_size")));
     if (args.contains(QStringLiteral("max_inserts"))) req.insert(QStringLiteral("max_inserts"), args.value(QStringLiteral("max_inserts")));
     if (args.contains(QStringLiteral("max_scan_inserts"))) req.insert(QStringLiteral("max_scan_inserts"), args.value(QStringLiteral("max_scan_inserts")));
     if (args.contains(QStringLiteral("xref_map"))) req.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
+    if (args.contains(QStringLiteral("xref_search_dirs"))) req.insert(QStringLiteral("xref_search_dirs"), args.value(QStringLiteral("xref_search_dirs")));
     if (args.contains(QStringLiteral("resolve_xrefs"))) req.insert(QStringLiteral("resolve_xrefs"), args.value(QStringLiteral("resolve_xrefs")));
     forwardBoundaryArgsToDwgCore(args, req);
 
@@ -4827,7 +4843,8 @@ QJsonObject AiDwgEngine::manageDwgLayerState(const QJsonObject &args)
                         QStringLiteral("Для action=export укажите file_path (.dwg/.dxf) или явный массив layers[] + state_name."));
         }
         if (args.contains(QStringLiteral("layers"))) req.insert(QStringLiteral("layers"), args.value(QStringLiteral("layers")));
-        for (const char *k : {"state_name", "description", "current_layer", "layer_filter", "filter", "overrides", "mask"}) {
+        for (const char *k : {"state_name", "description", "current_layer", "layer_filter", "filter", "overrides", "mask",
+                              "include_xref_layers", "resolve_xrefs", "xref_map", "xref_search_dirs", "encoding", "charset"}) {
             if (args.contains(QLatin1String(k))) req.insert(QLatin1String(k), args.value(QLatin1String(k)));
         }
         const QString rawOut = args.value(QStringLiteral("output_path")).toString().trimmed();
@@ -4892,6 +4909,7 @@ QJsonObject AiDwgEngine::manageDwgLayerState(const QJsonObject &args)
         if (forceSaveIntoDictionary) req.insert(QStringLiteral("save_into_dwg_dictionary"), true);
     }
 
+    forwardBoundaryArgsToDwgCore(args, req);
     const QJsonObject resp = runDwgCore(req, 90000);
     if (!resp.value(QStringLiteral("ok")).toBool()) {
         QJsonObject e = resp;
@@ -5110,7 +5128,16 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
         if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
             return fail(QStringLiteral("script_write_failed"), QStringLiteral("Не удалось записать временный SCR-файл."));
         }
-        sf.write(script.toUtf8());
+        const QByteArray scrUtf8 = script.toUtf8();
+        bool hasNonAscii = false;
+        for (unsigned char ch : scrUtf8) {
+            if (ch >= 0x80) { hasNonAscii = true; break; }
+        }
+        if (hasNonAscii) {
+            // AutoCAD AcFILE requires UTF-8 BOM (EF BB BF) to decode Cyrillic paths/layers/layouts in .scr files.
+            sf.write("\xEF\xBB\xBF", 3);
+        }
+        sf.write(scrUtf8);
         sf.close();
     }
 
@@ -5126,6 +5153,12 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
     }
 
     QProcess proc;
+    if (!inAbs.isEmpty()) {
+        const QString srcDir = QFileInfo(inAbs).absolutePath();
+        if (!srcDir.isEmpty() && QDir(srcDir).exists()) {
+            proc.setWorkingDirectory(srcDir);
+        }
+    }
     QElapsedTimer elapsed;
     elapsed.start();
     proc.start(acExe, procArgs);
@@ -5176,20 +5209,54 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
     }
 
     // 5. Resolve the produced output file.
+    auto isDeliverableSuffix = [](const QString &suf) -> bool {
+        static const QSet<QString> kSuf = {
+            QStringLiteral("pdf"), QStringLiteral("dwg"), QStringLiteral("dxf"),
+            QStringLiteral("las"), QStringLiteral("csv"), QStringLiteral("png"),
+            QStringLiteral("svg"), QStringLiteral("dwf"), QStringLiteral("dwfx")
+        };
+        return kSuf.contains(suf.toLower());
+    };
+    const QString inputBase = inputCopy.isEmpty() ? QString() : QFileInfo(inputCopy).fileName();
+    const QString scrBase = QFileInfo(scrPath).fileName();
+    const QString lspBase = lispPath.isEmpty() ? QString() : QFileInfo(lispPath).fileName();
+    const QFileInfoList wfiles = QDir(workDir).entryInfoList(QDir::Files | QDir::NoDotAndDotDot, QDir::Name);
+
     QString produced;
     if (QFileInfo::exists(workOut)) {
         produced = workOut;
     } else if (!outAbs.isEmpty()) {
         const QString alt = QDir(workDir).filePath(QFileInfo(outAbs).fileName());
-        if (QFileInfo::exists(alt)) produced = alt;
-    } else {
-        const QFileInfoList wfiles = QDir(workDir).entryInfoList(QDir::Files | QDir::NoDotAndDotDot, QDir::Name);
-        for (const QFileInfo &fi : wfiles) {
-            if (fi.suffix().toLower() != QLatin1String("dwg")) continue;
-            if (!inputCopy.isEmpty() && fi.absoluteFilePath().compare(inputCopy, Qt::CaseInsensitive) == 0) continue;
-            produced = fi.absoluteFilePath();
-            break;
+        if (QFileInfo::exists(alt)) {
+            produced = alt;
+        } else {
+            // Also check for a single produced file with the requested extension (e.g. AutoCAD PLOT naming layout.pdf).
+            const QString wantExt = QFileInfo(outAbs).suffix().toLower();
+            if (!wantExt.isEmpty()) {
+                for (const QFileInfo &fi : wfiles) {
+                    const QString name = fi.fileName();
+                    if (name == inputBase || name == scrBase || name == lspBase) continue;
+                    if (fi.suffix().toLower() == wantExt) {
+                        produced = fi.absoluteFilePath();
+                        break;
+                    }
+                }
+            }
         }
+    } else {
+        // Prefer PDF (plot output), then DWG, then any other deliverable artifact created in workDir.
+        QString firstPdf, firstDwg, firstOther;
+        for (const QFileInfo &fi : wfiles) {
+            const QString name = fi.fileName();
+            if (name == inputBase || name == scrBase || name == lspBase) continue;
+            if (!inputCopy.isEmpty() && fi.absoluteFilePath().compare(inputCopy, Qt::CaseInsensitive) == 0) continue;
+            const QString suf = fi.suffix().toLower();
+            if (!isDeliverableSuffix(suf)) continue;
+            if (suf == QLatin1String("pdf") && firstPdf.isEmpty()) firstPdf = fi.absoluteFilePath();
+            else if (suf == QLatin1String("dwg") && firstDwg.isEmpty()) firstDwg = fi.absoluteFilePath();
+            else if (firstOther.isEmpty()) firstOther = fi.absoluteFilePath();
+        }
+        produced = !firstPdf.isEmpty() ? firstPdf : (!firstDwg.isEmpty() ? firstDwg : firstOther);
     }
     if (produced.isEmpty() && !rawOut.isEmpty()) {
         QJsonObject extra = baseResult();
@@ -5253,7 +5320,7 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
         }
     }
 
-    // 6. Collect additional files by masks from WORK_DIR.
+    // 6. Collect additional files by masks from WORK_DIR (or auto-collect extra deliverables when collect_files is omitted).
     QJsonArray collectedArr;
     QJsonArray collectedDetails;
     const QJsonArray collectMasks = args.value(QStringLiteral("collect_files")).toArray();
@@ -5263,10 +5330,6 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
         else if (!sandboxOnly && !roots.isEmpty()) destDir = roots.first();
         else destDir = QDir(defaultTempDir()).filePath(QStringLiteral("autocad_collected_%1").arg(uid));
         QDir().mkpath(destDir);
-        const QString inputBase = inputCopy.isEmpty() ? QString() : QFileInfo(inputCopy).fileName();
-        const QString scrBase = QFileInfo(scrPath).fileName();
-        const QString lspBase = lispPath.isEmpty() ? QString() : QFileInfo(lispPath).fileName();
-        const QFileInfoList wfiles = QDir(workDir).entryInfoList(QDir::Files | QDir::NoDotAndDotDot, QDir::Name);
         QSet<QString> seen;
         for (const QJsonValue &mv : collectMasks) {
             QString mask = mv.toString().trimmed();
@@ -5300,6 +5363,36 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
                     {QStringLiteral("size_bytes"), fi.size()}
                 });
             }
+        }
+    } else {
+        // Auto-collect any extra deliverable files (e.g., additional plotted sheet PDFs) produced in workDir.
+        QString destDir;
+        if (!finalOut.isEmpty()) destDir = QFileInfo(finalOut).absolutePath();
+        else if (!sandboxOnly && !roots.isEmpty()) destDir = roots.first();
+        else destDir = QDir(defaultTempDir()).filePath(QStringLiteral("autocad_collected_%1").arg(uid));
+        QSet<QString> seen;
+        const QString producedAbs = produced.isEmpty() ? QString() : QFileInfo(produced).absoluteFilePath();
+        for (const QFileInfo &fi : wfiles) {
+            const QString name = fi.fileName();
+            if (name == inputBase || name == scrBase || name == lspBase) continue;
+            if (!producedAbs.isEmpty() && fi.absoluteFilePath().compare(producedAbs, Qt::CaseInsensitive) == 0) continue;
+            if (!isDeliverableSuffix(fi.suffix())) continue;
+            if (seen.contains(name.toLower())) continue;
+            QDir().mkpath(destDir);
+            const QString dest = QDir(destDir).filePath(name);
+            if (QFileInfo(dest).absoluteFilePath().compare(fi.absoluteFilePath(), Qt::CaseInsensitive) != 0) {
+                QString copyErr;
+                if (!writeFileAtomic(fi.absoluteFilePath(), dest, &copyErr)) continue;
+            }
+            seen.insert(name.toLower());
+            collectedArr.append(QDir::toNativeSeparators(dest));
+            collectedDetails.append(QJsonObject{
+                {QStringLiteral("name"), name},
+                {QStringLiteral("pattern"), QStringLiteral("*.") + fi.suffix().toLower()},
+                {QStringLiteral("path"), QDir::toNativeSeparators(dest)},
+                {QStringLiteral("source_path"), QDir::toNativeSeparators(fi.absoluteFilePath())},
+                {QStringLiteral("size_bytes"), fi.size()}
+            });
         }
     }
 

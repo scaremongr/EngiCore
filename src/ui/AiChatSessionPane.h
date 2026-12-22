@@ -351,6 +351,14 @@ private:
                                             const QJsonObject &origArgs,
                                             QJsonObject &resultEnvelope,
                                             bool &wasStaged);
+    bool prepareAutocadScriptPlanArgs(const QJsonObject &origArgs,
+                                      QJsonObject &sandboxArgs,
+                                      QString &resolvedTargetOut,
+                                      QJsonObject &errorEnvelopeOut) const;
+    void stageAutocadScriptPlanResults(const QJsonObject &origArgs,
+                                       const QString &resolvedTargetOut,
+                                       QJsonObject &resultEnvelope,
+                                       bool &wasStaged);
     static QString makeCleanStagedFilePath(const QString &rawPath, const QJsonObject &uploadArgs);
     static void extractToolVisualsAndFiles(const QString &toolName,
                                            const QJsonObject &resObj,

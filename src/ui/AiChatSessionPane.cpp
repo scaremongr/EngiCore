@@ -6032,6 +6032,277 @@ bool AiChatSessionPane::tryStageLocalFolderPackageAction(const QString &sourceTo
     return wasStaged;
 }
 
+bool AiChatSessionPane::prepareAutocadScriptPlanArgs(const QJsonObject &origArgs,
+                                                     QJsonObject &sandboxArgs,
+                                                     QString &resolvedTargetOut,
+                                                     QJsonObject &errorEnvelopeOut) const
+{
+    auto makeErr = [&](const QString &code, const QString &msg, const QJsonObject &extra = QJsonObject()) {
+        QJsonObject o = extra;
+        o.insert(QStringLiteral("ok"), false);
+        o.insert(QStringLiteral("error"), msg);
+        o.insert(QStringLiteral("error_code"), code);
+        errorEnvelopeOut = o;
+        return false;
+    };
+
+    sandboxArgs = origArgs;
+    resolvedTargetOut.clear();
+
+    if (sandboxArgs.value(QStringLiteral("script_content")).toString().trimmed().isEmpty() &&
+        sandboxArgs.value(QStringLiteral("lisp_content")).toString().trimmed().isEmpty()) {
+        return makeErr(QStringLiteral("invalid_arguments"),
+                       tr("Укажите script_content (команды AutoCAD .scr) и/или lisp_content (код AutoLISP)."));
+    }
+
+    const QString acExe = AiDwgEngine::findAcCoreConsole(
+        sandboxArgs.value(QStringLiteral("autocad_console_path")).toString().trimmed());
+    if (acExe.isEmpty()) {
+        QJsonObject extra{
+            {QStringLiteral("autocad_console_available"), false},
+            {QStringLiteral("hint"),
+             QStringLiteral("accoreconsole.exe не найден. Укажите autocad_console_path или установите AutoCAD. "
+                            "Без AutoCAD доступны нативные инструменты: manage_dwg_layer_state (.las/слои), "
+                            "write_workspace_file (любые файлы), build_dwg_drawing, modify_dwg_geometry, fix_dwg_layers.")}
+        };
+        return makeErr(QStringLiteral("autocad_console_unavailable"),
+                       QStringLiteral("autocad_console_unavailable: accoreconsole.exe не найден на этом ПК."), extra);
+    }
+
+    const QString rawSrc = sandboxArgs.value(QStringLiteral("file_path")).toString().trimmed();
+    QString srcClean;
+    if (!rawSrc.isEmpty()) {
+        QString srcAbs = rawSrc;
+        if (QDir::isRelativePath(srcAbs) && !mAttachedLocalFolders.isEmpty()) {
+            srcAbs = QDir(mAttachedLocalFolders.first()).filePath(srcAbs);
+        }
+        srcClean = QDir::cleanPath(QFileInfo(srcAbs).absoluteFilePath());
+        sandboxArgs.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(srcClean));
+    }
+
+    const QString rawTpl = sandboxArgs.value(QStringLiteral("template_path")).toString().trimmed();
+    if (!rawTpl.isEmpty()) {
+        QString tplAbs = rawTpl;
+        if (QDir::isRelativePath(tplAbs) && !mAttachedLocalFolders.isEmpty()) {
+            tplAbs = QDir(mAttachedLocalFolders.first()).filePath(tplAbs);
+        }
+        sandboxArgs.insert(QStringLiteral("template_path"),
+                           QDir::toNativeSeparators(QDir::cleanPath(QFileInfo(tplAbs).absoluteFilePath())));
+    }
+
+    const QString rawOut = sandboxArgs.value(QStringLiteral("output_path")).toString().trimmed();
+    if (!rawOut.isEmpty()) {
+        if (!mAttachedLocalFolders.isEmpty()) {
+            QString outErr;
+            if (!resolveAttachedLocalOutputPath(rawOut, mAttachedLocalFolders, &resolvedTargetOut, &outErr)) {
+                return makeErr(QStringLiteral("path_outside_allowed_folders"), outErr);
+            }
+        } else if (isPathInsideTempSandbox(rawOut)) {
+            resolvedTargetOut = QDir::cleanPath(QFileInfo(rawOut).absoluteFilePath());
+        } else {
+            resolvedTargetOut = QDir::cleanPath(QFileInfo(rawOut).absoluteFilePath());
+        }
+        if (!srcClean.isEmpty() &&
+            QDir::cleanPath(QFileInfo(resolvedTargetOut).absoluteFilePath()).compare(srcClean, Qt::CaseInsensitive) == 0) {
+            return makeErr(QStringLiteral("output_matches_input"),
+                           tr("output_path не может совпадать с исходным file_path: исходный чертёж не перезаписывается."));
+        }
+        // Redirect execution output into an isolated temp directory while preserving exact filename
+        // and extension (e.g. .pdf, .dwg, .las) so {{OUTPUT_FILE}} in the script keeps the right extension.
+        const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(10);
+        const QString draftDir = QDir(AiCadOfficeEngine::defaultTempDir())
+            .filePath(QStringLiteral("autocad_draft_%1").arg(uid));
+        QDir().mkpath(draftDir);
+        QString baseName = QFileInfo(resolvedTargetOut).fileName();
+        if (baseName.isEmpty()) baseName = QStringLiteral("output.dwg");
+        const QString draftOutPath = QDir(draftDir).filePath(baseName);
+        sandboxArgs.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(draftOutPath));
+    }
+
+    stripAllDbUploadArgs(sandboxArgs, /*keepInputProjectId=*/true);
+    sandboxArgs.insert(QStringLiteral("_sandbox_temp_only"), true);
+    return true;
+}
+
+void AiChatSessionPane::stageAutocadScriptPlanResults(const QJsonObject &origArgs,
+                                                      const QString &resolvedTargetOut,
+                                                      QJsonObject &resultEnvelope,
+                                                      bool &wasStaged)
+{
+    wasStaged = false;
+    if (!resultEnvelope.value(QStringLiteral("ok")).toBool(false)) {
+        return;
+    }
+    QJsonObject rObj = resultEnvelope.value(QStringLiteral("result")).toObject();
+    const QString primaryDraft = rObj.value(QStringLiteral("output_path")).toString().trimmed();
+
+    const QString rawSrc = origArgs.value(QStringLiteral("file_path")).toString().trimmed();
+    QString srcClean;
+    if (!rawSrc.isEmpty()) {
+        QString srcAbs = rawSrc;
+        if (QDir::isRelativePath(srcAbs) && !mAttachedLocalFolders.isEmpty()) {
+            srcAbs = QDir(mAttachedLocalFolders.first()).filePath(srcAbs);
+        }
+        srcClean = QDir::cleanPath(QFileInfo(srcAbs).absoluteFilePath());
+    }
+
+    // Collect companion visuals once (if any).
+    QList<QPair<QString, QString>> companionImgs;
+    {
+        QList<AiChatImageItem> cImgs;
+        QList<AiChatFileCard> cFiles;
+        extractToolVisualsAndFiles(QStringLiteral("run_autocad_script"), rObj,
+                                   rObj.value(QStringLiteral("_vision_images")).toArray(),
+                                   sessionMediaDir(), cImgs, cFiles);
+        for (const auto &im : cImgs) {
+            companionImgs.append({im.filePath, im.caption});
+        }
+    }
+
+    // Optional VProject DB upload staging if explicitly requested by arguments.
+    const bool wantNewVersion = origArgs.value(QStringLiteral("save_as_new_version")).toBool(false);
+    const int srcPlotId = origArgs.value(QStringLiteral("plot_id")).toInt(
+        origArgs.value(QStringLiteral("plot_id_new")).toInt(0));
+    const int targetProjectId = origArgs.value(QStringLiteral("target_project_id")).toInt(
+        origArgs.value(QStringLiteral("upload_to_project")).toBool(false)
+            ? origArgs.value(QStringLiteral("project_id")).toInt(0)
+            : 0);
+
+    QStringList stagedIds;
+    QJsonArray stagedFilesArr;
+    QString firstStagedTarget;
+    QSet<QString> seenDraftCanon;
+
+    if (!primaryDraft.isEmpty() && QFileInfo::exists(primaryDraft) &&
+        ((wantNewVersion && srcPlotId > 0) || targetProjectId > 0)) {
+        QJsonObject uploadArgs;
+        if (wantNewVersion && srcPlotId > 0) {
+            uploadArgs.insert(QStringLiteral("plot_id"), srcPlotId);
+            for (const QString &k : {QStringLiteral("create_new_version"), QStringLiteral("version_int"),
+                                     QStringLiteral("version_ext"), QStringLiteral("version_comment"),
+                                     QStringLiteral("comment")}) {
+                if (origArgs.contains(k)) uploadArgs.insert(k, origArgs.value(k));
+            }
+        } else if (targetProjectId > 0) {
+            uploadArgs.insert(QStringLiteral("project_id"), targetProjectId);
+            for (const QString &k : {QStringLiteral("code"), QStringLiteral("sheet"), QStringLiteral("stage"),
+                                     QStringLiteral("section"), QStringLiteral("name_top"), QStringLiteral("name"),
+                                     QStringLiteral("notes"), QStringLiteral("type_id"), QStringLiteral("id_type"),
+                                     QStringLiteral("tree_leaf_name"), QStringLiteral("tree_path"),
+                                     QStringLiteral("version_int"), QStringLiteral("version_ext")}) {
+                if (origArgs.contains(k)) uploadArgs.insert(k, origArgs.value(k));
+            }
+        }
+        const QString cleanPath = makeCleanStagedFilePath(primaryDraft, uploadArgs);
+        uploadArgs.insert(QStringLiteral("file_path"), cleanPath);
+
+        AiStagedAction act;
+        act.id = QUuid::createUuid().toString(QUuid::Id128).left(8);
+        act.toolName = QStringLiteral("load_document_file");
+        act.arguments = uploadArgs;
+        act.previewFilePath = cleanPath;
+        act.companionImages = companionImgs;
+        act.summary = describeAction(act.toolName, act.arguments);
+        act = upsertStagedUploadAction(act, QString());
+        stagedIds.append(act.id);
+        seenDraftCanon.insert(QDir::cleanPath(QFileInfo(primaryDraft).absoluteFilePath()).toLower());
+        stagedFilesArr.append(QJsonObject{
+            {QStringLiteral("file_path"), cleanPath},
+            {QStringLiteral("staged_id"), act.id}
+        });
+        wasStaged = true;
+    }
+
+    // Stage local folder save action(s) for all final produced files (primary PDF/DWG + collected_files).
+    if (!mAttachedLocalFolders.isEmpty()) {
+        const QString baseTargetDir = !resolvedTargetOut.isEmpty()
+            ? QFileInfo(resolvedTargetOut).absolutePath()
+            : mAttachedLocalFolders.first();
+
+        auto stageOneLocalArtifact = [&](const QString &draftPath, const QString &explicitTarget) {
+            const QString trimmedDraft = draftPath.trimmed();
+            if (trimmedDraft.isEmpty() || !QFileInfo::exists(trimmedDraft)) return;
+            const QString draftCanon = QDir::cleanPath(QFileInfo(trimmedDraft).absoluteFilePath()).toLower();
+            if (seenDraftCanon.contains(draftCanon)) return;
+
+            const QString wantedTarget = !explicitTarget.isEmpty()
+                ? explicitTarget
+                : QDir(baseTargetDir).filePath(QFileInfo(trimmedDraft).fileName());
+            QString finalTarget;
+            QString targetErr;
+            if (!resolveAttachedLocalOutputPath(wantedTarget, mAttachedLocalFolders, &finalTarget, &targetErr)) {
+                return;
+            }
+            if (!srcClean.isEmpty() &&
+                QDir::cleanPath(QFileInfo(finalTarget).absoluteFilePath()).compare(srcClean, Qt::CaseInsensitive) == 0) {
+                return;
+            }
+
+            AiStagedAction act;
+            act.id = QUuid::createUuid().toString(QUuid::Id128).left(8);
+            act.toolName = QStringLiteral("save_local_file");
+            act.arguments = QJsonObject{
+                {QStringLiteral("file_path"), QDir::toNativeSeparators(QFileInfo(trimmedDraft).absoluteFilePath())},
+                {QStringLiteral("target_path"), QDir::toNativeSeparators(finalTarget)}
+            };
+            act.previewFilePath = QDir::toNativeSeparators(QFileInfo(trimmedDraft).absoluteFilePath());
+            if (stagedIds.isEmpty()) {
+                act.companionImages = companionImgs;
+            }
+            act.summary = describeAction(act.toolName, act.arguments);
+            act = upsertStagedUploadAction(act, QString());
+
+            seenDraftCanon.insert(draftCanon);
+            stagedIds.append(act.id);
+            if (firstStagedTarget.isEmpty()) firstStagedTarget = finalTarget;
+            stagedFilesArr.append(QJsonObject{
+                {QStringLiteral("file_path"), QDir::toNativeSeparators(QFileInfo(trimmedDraft).absoluteFilePath())},
+                {QStringLiteral("target_path"), QDir::toNativeSeparators(finalTarget)},
+                {QStringLiteral("staged_id"), act.id}
+            });
+            wasStaged = true;
+        };
+
+        if (!primaryDraft.isEmpty()) {
+            stageOneLocalArtifact(primaryDraft, resolvedTargetOut);
+        }
+        const QJsonArray collectedArr = rObj.value(QStringLiteral("collected_files")).toArray();
+        for (const QJsonValue &cfv : collectedArr) {
+            stageOneLocalArtifact(cfv.toString(), QString());
+        }
+    }
+
+    rObj.insert(QStringLiteral("staged_for_review"), wasStaged);
+    rObj.insert(QStringLiteral("db_modified"), false);
+    if (!stagedIds.isEmpty()) {
+        rObj.insert(QStringLiteral("staged_id"), stagedIds.first());
+        rObj.insert(QStringLiteral("staged_ids"), QJsonArray::fromStringList(stagedIds));
+        rObj.insert(QStringLiteral("staged_files"), stagedFilesArr);
+        if (!primaryDraft.isEmpty()) {
+            rObj.insert(QStringLiteral("staged_file_path"), QDir::toNativeSeparators(primaryDraft));
+        }
+        if (!firstStagedTarget.isEmpty()) {
+            rObj.insert(QStringLiteral("staged_target_path"), QDir::toNativeSeparators(firstStagedTarget));
+        }
+        const QString label = !firstStagedTarget.isEmpty()
+            ? QDir::toNativeSeparators(firstStagedTarget)
+            : QFileInfo(primaryDraft).fileName();
+        rObj.insert(QStringLiteral("note"),
+                    stagedIds.size() == 1
+                        ? tr("Скрипт AutoCAD Core Console выполнен в изолированной песочнице. "
+                             "Итоговый файл (%1) поставлен в План на проверку и сохранение; "
+                             "исходные файлы и целевая папка пока не изменены.").arg(label)
+                        : tr("Скрипт AutoCAD Core Console выполнен в изолированной песочнице. "
+                             "Итоговые файлы (%1 шт., включая %2) поставлены в План на проверку и сохранение; "
+                             "исходные файлы и целевая папка пока не изменены.").arg(stagedIds.size()).arg(label));
+    } else if (!primaryDraft.isEmpty()) {
+        rObj.insert(QStringLiteral("note"),
+                    tr("Скрипт AutoCAD Core Console выполнен в изолированной песочнице; "
+                       "итоговый файл подготовлен во временной папке: %1.").arg(QDir::toNativeSeparators(primaryDraft)));
+    }
+    resultEnvelope.insert(QStringLiteral("result"), rObj);
+}
+
 QString AiChatSessionPane::resolveActiveTwinDraftForArgs(const QJsonObject &args) const
 {
     if (mActiveTwinDraftByTargetPath.isEmpty() || args.value(QStringLiteral("twin_json")).isObject()) {
@@ -6228,137 +6499,27 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
         return draftRes;
     }
 
-    // ECO03: PlanStaging must NOT execute accoreconsole before approval. Show the full script /
-    // AutoLISP / target files in AiPlanReviewDialog and run after the plan is approved.
+    // PlanStaging: execute AutoCAD Core Console strictly inside the isolated temp sandbox
+    // (never modifying source DWGs or attached folders) and stage the FINAL produced artifacts
+    // (e.g. plotted PDF / DWG / collected files) into AiPlanReviewDialog for human review.
     if (tc.name == QLatin1String("run_autocad_script")) {
-        auto errEnvelope = [](const QString &code, const QString &msg, const QJsonObject &extra = QJsonObject()) {
-            QJsonObject o = extra;
-            o.insert(QStringLiteral("ok"), false);
-            o.insert(QStringLiteral("error"), msg);
-            o.insert(QStringLiteral("error_code"), code);
-            return o;
-        };
-        QJsonObject args = tc.arguments;
-        if (args.value(QStringLiteral("script_content")).toString().trimmed().isEmpty() &&
-            args.value(QStringLiteral("lisp_content")).toString().trimmed().isEmpty()) {
-            return errEnvelope(QStringLiteral("invalid_arguments"),
-                               tr("Укажите script_content (команды AutoCAD .scr) и/или lisp_content (код AutoLISP)."));
-        }
-        const QString acExe = AiDwgEngine::findAcCoreConsole(
-            args.value(QStringLiteral("autocad_console_path")).toString().trimmed());
-        if (acExe.isEmpty()) {
-            QJsonObject extra{
-                {QStringLiteral("autocad_console_available"), false},
-                {QStringLiteral("hint"),
-                 QStringLiteral("accoreconsole.exe не найден. Укажите autocad_console_path или установите AutoCAD. "
-                                "Без AutoCAD доступны нативные инструменты: manage_dwg_layer_state (.las/слои), "
-                                "write_workspace_file (любые файлы), build_dwg_drawing, modify_dwg_geometry, fix_dwg_layers.")}
-            };
-            return errEnvelope(QStringLiteral("autocad_console_unavailable"),
-                               QStringLiteral("autocad_console_unavailable: accoreconsole.exe не найден на этом ПК."), extra);
-        }
-        const QString rawSrc = args.value(QStringLiteral("file_path")).toString().trimmed();
-        if (!rawSrc.isEmpty()) {
-            QString srcAbs = rawSrc;
-            if (QDir::isRelativePath(srcAbs) && !mAttachedLocalFolders.isEmpty()) {
-                srcAbs = QDir(mAttachedLocalFolders.first()).filePath(srcAbs);
-            }
-            srcAbs = QDir::cleanPath(QFileInfo(srcAbs).absoluteFilePath());
-            args.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(srcAbs));
-        }
-        const QString rawTpl = args.value(QStringLiteral("template_path")).toString().trimmed();
-        if (!rawTpl.isEmpty()) {
-            QString tplAbs = rawTpl;
-            if (QDir::isRelativePath(tplAbs) && !mAttachedLocalFolders.isEmpty()) {
-                tplAbs = QDir(mAttachedLocalFolders.first()).filePath(tplAbs);
-            }
-            args.insert(QStringLiteral("template_path"), QDir::toNativeSeparators(QDir::cleanPath(QFileInfo(tplAbs).absoluteFilePath())));
-        }
-        const QString rawOut = args.value(QStringLiteral("output_path")).toString().trimmed();
+        QJsonObject sandboxArgs;
         QString resolvedOut;
-        if (!rawOut.isEmpty()) {
-            QString outErr;
-            if (!resolveAttachedLocalOutputPath(rawOut, mAttachedLocalFolders, &resolvedOut, &outErr)) {
-                return errEnvelope(QStringLiteral("path_outside_allowed_folders"), outErr);
-            }
-            if (!rawSrc.isEmpty() &&
-                QDir::cleanPath(QFileInfo(resolvedOut).absoluteFilePath()).compare(
-                    QDir::cleanPath(QFileInfo(args.value(QStringLiteral("file_path")).toString()).absoluteFilePath()),
-                    Qt::CaseInsensitive) == 0) {
-                return errEnvelope(QStringLiteral("output_matches_input"),
-                                   tr("output_path не может совпадать с исходным file_path: исходный чертёж не перезаписывается."));
-            }
-            args.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(resolvedOut));
+        QJsonObject prepErrEnv;
+        if (!prepareAutocadScriptPlanArgs(tc.arguments, sandboxArgs, resolvedOut, prepErrEnv)) {
+            return prepErrEnv;
         }
-        const QString previewDir = AiCadOfficeEngine::defaultTempDir();
-        QDir().mkpath(previewDir);
-        const QString previewPath = QDir(previewDir).filePath(
-            QStringLiteral("autocad_script_preview_%1.txt").arg(QUuid::createUuid().toString(QUuid::Id128).left(8)));
-        QStringList cfList;
-        for (const QJsonValue &v : args.value(QStringLiteral("collect_files")).toArray()) cfList << v.toString();
-        QString previewText;
-        previewText += QStringLiteral("=== AutoCAD Core Console plan action ===\n");
-        previewText += QStringLiteral("INPUT: %1\n").arg(args.value(QStringLiteral("file_path")).toString().isEmpty()
-                                                             ? QStringLiteral("(пустой чертёж / шаблон)")
-                                                             : args.value(QStringLiteral("file_path")).toString());
-        previewText += QStringLiteral("OUTPUT: %1\n").arg(resolvedOut.isEmpty() ? QStringLiteral("(в прикреплённую папку по имени результата)") : resolvedOut);
-        previewText += QStringLiteral("COLLECT: %1\n").arg(cfList.join(QStringLiteral(", ")));
-        previewText += QStringLiteral("TIMEOUT: %1 s\n").arg(args.value(QStringLiteral("timeout_sec")).toInt(120));
-        previewText += QStringLiteral("ACCORECONSOLE: %1\n\n").arg(acExe);
-        previewText += QStringLiteral("=== SCRIPT (script_content) ===\n");
-        previewText += args.value(QStringLiteral("script_content")).toString();
-        previewText += QStringLiteral("\n\n=== AUTOLISP (lisp_content) ===\n");
-        previewText += args.value(QStringLiteral("lisp_content")).toString();
-        previewText += QStringLiteral("\n");
-        {
-            QFile pf(previewPath);
-            if (pf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                pf.write("\xEF\xBB\xBF", 3);
-                pf.write(previewText.toUtf8());
-                pf.close();
-            }
+        AiToolExecutionContext draftCtx = accessCtx;
+        draftCtx.forceNoDbUpload = true;
+        draftCtx.forceSandboxTempOnly = true;
+        draftCtx.allowTempFiles = true;
+        QJsonObject runRes = mService->executeTool(tc.name, sandboxArgs, draftCtx);
+        if (!runRes.value(QStringLiteral("ok")).toBool(false)) {
+            return runRes;
         }
-
-        AiStagedAction act;
-        act.id = QUuid::createUuid().toString(QUuid::Id128).left(8);
-        act.toolName = tc.name;
-        act.arguments = args;
-        act.previewFilePath = previewPath;
-        act.summary = describeAction(tc.name, args);
-        int existingIdx = -1;
-        for (int i = 0; i < mStagedActions.size(); ++i) {
-            const auto &ex = mStagedActions.at(i);
-            if (ex.toolName != tc.name) continue;
-            if (ex.arguments.value(QStringLiteral("output_path")).toString().compare(args.value(QStringLiteral("output_path")).toString(), Qt::CaseInsensitive) == 0 &&
-                ex.arguments.value(QStringLiteral("file_path")).toString().compare(args.value(QStringLiteral("file_path")).toString(), Qt::CaseInsensitive) == 0) {
-                existingIdx = i;
-                break;
-            }
-        }
-        if (existingIdx >= 0) {
-            act.id = mStagedActions.at(existingIdx).id;
-            act.selected = mStagedActions.at(existingIdx).selected;
-            mStagedActions[existingIdx] = act;
-        } else {
-            mStagedActions.append(act);
-        }
-        mCurrentTurnStagedActionIds.insert(act.id);
-        updateStagingBar();
-        return QJsonObject{
-            {QStringLiteral("ok"), true},
-            {QStringLiteral("result"), QJsonObject{
-                {QStringLiteral("staged_for_review"), true},
-                {QStringLiteral("staged_id"), act.id},
-                {QStringLiteral("saved"), false},
-                {QStringLiteral("db_modified"), false},
-                {QStringLiteral("output_path"), QDir::toNativeSeparators(resolvedOut)},
-                {QStringLiteral("script_preview_path"), QDir::toNativeSeparators(previewPath)},
-                {QStringLiteral("autocad_console_available"), true},
-                {QStringLiteral("note"),
-                 tr("Скрипт AutoCAD Core Console подготовлен и поставлен в План на утверждение. "
-                    "accoreconsole.exe НЕ запускался; в AiPlanReviewDialog показаны полный текст script_content/lisp_content и целевые файлы.")}
-            }}
-        };
+        bool stagedTmp = false;
+        stageAutocadScriptPlanResults(tc.arguments, resolvedOut, runRes, stagedTmp);
+        return runRes;
     }
 
     if (tc.name == QLatin1String("propagate_project_changes") &&
@@ -12943,6 +13104,17 @@ void AiChatSessionPane::runNextPendingToolCall()
         AiToolExecutionContext draftCtx = chatCtx;
         draftCtx.forceNoDbUpload = true;
         draftCtx.forceSandboxTempOnly = true;
+        if (tc.name == QLatin1String("run_autocad_script")) {
+            QJsonObject localArgs;
+            QString resolvedTargetOut;
+            QJsonObject prepErrEnv;
+            if (!prepareAutocadScriptPlanArgs(accessDec.normalizedArgs, localArgs, resolvedTargetOut, prepErrEnv)) {
+                finishSingleToolCall(tc, prepErrEnv, false, false);
+                return;
+            }
+            dispatchHeavyToolAsync(tc, localArgs, draftCtx, true, false, false);
+            return;
+        }
         if (planModeFileEditorTools().contains(tc.name)) {
             QJsonObject localArgs = accessDec.normalizedArgs;
             stripAllDbUploadArgs(localArgs, /*keepInputProjectId=*/true);
@@ -13245,6 +13417,15 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
                 bool wasStaged = false;
 
                 if (planFileEditor && finalRes.value("ok").toBool()) {
+                    if (tc.name == QLatin1String("run_autocad_script")) {
+                        QString resolvedTargetOut;
+                        const QString rawOut = tc.arguments.value(QStringLiteral("output_path")).toString().trimmed();
+                        if (!rawOut.isEmpty() && !guard->mAttachedLocalFolders.isEmpty()) {
+                            QString outErr;
+                            resolveAttachedLocalOutputPath(rawOut, guard->mAttachedLocalFolders, &resolvedTargetOut, &outErr);
+                        }
+                        guard->stageAutocadScriptPlanResults(tc.arguments, resolvedTargetOut, finalRes, wasStaged);
+                    } else {
                     const bool wantNewVersion = tc.arguments.value("save_as_new_version").toBool(false);
                     const int srcPlotId = tc.arguments.value("plot_id").toInt(
                         tc.arguments.value("plot_id_new").toInt(task.origPlotId));
@@ -13323,6 +13504,7 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
                         }
                     } else if (!noEffective && !outPath.isEmpty()) {
                         guard->tryStageLocalFolderSaveAction(tc.name, tc.arguments, outPath, srcDraftPath, finalRes, wasStaged);
+                    }
                     }
                 } else if (planFileGenerator && finalRes.value("ok").toBool()) {
                     const int targetProjectId = tc.arguments.contains("upload_project_id")

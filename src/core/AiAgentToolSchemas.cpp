@@ -1693,11 +1693,11 @@ QJsonArray AiAgentService::coreToolDefinitions()
     tools.append(makeToolDef(
         "manage_dwg_layer_state",
         "ECO01: нативное управление состояниями слоёв AutoCAD (.las, формат LAYERSTATEDICTIONARY/LAYERSTATE) через AiDwgCore — БЕЗ установленного AutoCAD. "
-        "action=export: экспортирует таблицу слоёв существующего DWG/DXF в валидный .las файл (output_path) с опциональной фильтрацией (layer_filter, маски вида 'AR_*') и переопределениями свойств (overrides), "
+        "action=export: экспортирует таблицу слоёв существующего DWG/DXF вместе со слоями подключённых внешних ссылок (XRef в формате 'XrefName|LayerName', include_xref_layers=true по умолчанию) в валидный .las файл (output_path, по умолчанию UTF-8 с BOM для корректного чтения кириллицы в AutoCAD; доступны utf-8-bom/utf-16le/cp1251/utf-8) с опциональной фильтрацией (layer_filter, маски вида 'AR_*' или 'Подложка|*') и переопределениями свойств (overrides), "
         "либо синтезирует .las из явного массива layers[] + state_name без входного DWG. "
-        "action=inspect: читает .las (file_path) и возвращает state_name, mask, current_layer и все слои с флагами on/frozen/locked/plot, color_index/true_color/rgb, linetype, lineweight, plot_style, transparency, description. "
-        "action=apply: применяет .las (las_path) к КОПИИ DWG (file_path → output_path) — исходник не изменяется; поддерживает allow_proxy_save и no_effective_changes; save_into_dwg_dictionary=true (или action=save_to_dwg) дополнительно записывает именованное состояние в словарь ACAD_LAYERSTATES (XRecord, доступно затем в inspect_dwg.layer_states). "
-        "Используй этот инструмент первым для .las и настроек слоёв — он работает везде без AutoCAD.",
+        "action=inspect: читает .las (file_path; автоопределение UTF-8 BOM, UTF-16LE/BE BOM, UTF-8, CP1251) и возвращает state_name, mask, current_layer и все слои с флагами on/frozen/locked/plot, color_index/true_color/rgb, linetype, lineweight, plot_style, transparency, description. "
+        "action=apply: применяет .las (las_path) к КОПИИ DWG (file_path → output_path) — исходник не изменяется; поддерживает слои внешних ссылок ('XrefName|LayerName' — создаёт XRef-override в таблице слоёв основного DWG), allow_proxy_save и no_effective_changes; save_into_dwg_dictionary=true (или action=save_to_dwg) дополнительно записывает именованное состояние в словарь ACAD_LAYERSTATES (XRecord, доступно затем в inspect_dwg.layer_states). "
+        "Используй этот инструмент первым для .las и настроек слоёв (включая XRef) — он работает везде без AutoCAD.",
         false, "cad_office",
         QJsonObject{
             {"action", propEnum("Действие: export | inspect | apply | save_to_dwg", {"export", "inspect", "apply", "save_to_dwg"})},
@@ -1709,8 +1709,12 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"description", propString("Описание состояния слоёв (для export).")},
             {"current_layer", propString("Текущий слой, сохраняемый в состоянии (для export; по умолчанию '0' или первый слой).")},
             {"layers", propArray("Для export из JSON без DWG: [{name, on, frozen, locked, plot, new_viewport_frozen, color_index, true_color ('#RRGGBB' или число), rgb [r,g,b], linetype, lineweight, plot_style, transparency (0..90 %), description}].", itemObj())},
-            {"layer_filter", propStringArray("Опционально для export: имена слоёв или маски ('AR_*', '?о*') для фильтрации таблицы слоёв.")},
-            {"overrides", propObject("Опционально для export: переопределения свойств по имени слоя, например {\"AR_WALLS\": {\"on\": false, \"color_index\": 1, \"linetype\": \"DASHED\"}}.")},
+            {"layer_filter", propStringArray("Опционально для export: имена слоёв или маски ('AR_*', 'Подложка|*') для фильтрации таблицы слоёв.")},
+            {"overrides", propObject("Опционально для export: переопределения свойств по имени слоя (включая 'XrefName|LayerName'), например {\"Подложка|АР_Стены\": {\"on\": false}}.")},
+            {"include_xref_layers", propBool("export: включать слои подключённых внешних ссылок XRef ('XrefName|LayerName') с учётом переопределений в основном DWG (по умолчанию true).")},
+            {"resolve_xrefs", propBool("export: разрешать внешние ссылки на диске (по умолчанию true).")},
+            {"xref_search_dirs", propStringArray("export: дополнительные каталоги поиска XRef (внутри разрешённых папок).")},
+            {"encoding", propEnum("export: кодировка .las файла. По умолчанию utf-8-bom (UTF-8 с BOM — корректно читается AutoCAD с русскими именами слоёв); доступны utf-16le, cp1251, utf-8.", {"utf-8-bom", "utf-16le", "cp1251", "utf-8"})},
             {"mask", propInt("Битовая маска свойств состояния (91), по умолчанию 2047 (все свойства On/Frozen/Locked/Plot/Color/Linetype/Lineweight/Transparency).")},
             {"allow_proxy_save", propBool("apply: разрешить сохранение DWG с прокси-объектами (по умолчанию false — прокси-защита A01).")},
             {"save_into_dwg_dictionary", propBool("apply/save_to_dwg: сохранить состояние в ACAD_LAYERSTATES XRecord внутри DWG (dictionary_saved, dictionary_layers_count, dictionary_error).")},
@@ -1738,21 +1742,21 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "run_autocad_script",
-        "ECO03: универсальный 'спасательный круг' AutoCAD Core Console (accoreconsole.exe) для ЛЮБЫХ команд AutoCAD и AutoLISP, которых нет нативно в AiDwgCore: -LAYERSTATE, OVERKILL, BURST, DATAEXTRACTION, ETRANSMIT, .ctb/.stb, прокси СПДС/Civil 3D, динамические блоки, произвольный .lsp и т. д. "
-        "Работает строго на ИЗОЛИРОВАННОЙ КОПИИ входного DWG во временной папке {{WORK_DIR}} — исходный файл никогда не портится. "
-        "Параметры: file_path (опционально входной .dwg/.dxf; без него — пустой чертёж/шаблон template_path), script_content (.scr с плейсхолдерами {{INPUT_DWG}}, {{OUTPUT_DWG}}, {{WORK_DIR}}, {{LISP_FILE}} — автоматически подставляются пути песочницы), "
-        "lisp_content (опционально .lsp сохраняется рядом; загружайте через (load \"{{LISP_FILE}}\")), output_path (итоговый .dwg или любой файл, например layers.las / export.dxf / out.pdf), "
-        "collect_files[] (маски дополнительных файлов из WORK_DIR: ['*.las','*.csv','*.pdf'] — копируются в прикреплённую папку), timeout_sec (по умолчанию 120, максимум 600), autocad_console_path (override). "
+        "ECO03: универсальный 'спасательный круг' AutoCAD Core Console (accoreconsole.exe) для ЛЮБЫХ команд AutoCAD и AutoLISP, которых нет нативно в AiDwgCore: -PLOT в PDF, -LAYERSTATE, OVERKILL, BURST, DATAEXTRACTION, ETRANSMIT, .ctb/.stb, прокси СПДС/Civil 3D, динамические блоки, произвольный .lsp и т. д. "
+        "Работает строго на ИЗОЛИРОВАННОЙ КОПИИ входного DWG во временной папке {{WORK_DIR}} — исходный файл никогда не портится. НЕ создавай временные .scr/.lsp файлы через write_workspace_file — передавай текст напрямую в script_content / lisp_content. "
+        "Параметры: file_path (опционально входной .dwg/.dxf; без него — пустой чертёж/шаблон template_path), script_content (.scr с плейсхолдерами {{INPUT_DWG}}, {{OUTPUT_DWG}}, {{OUTPUT_FILE}}, {{WORK_DIR}}, {{LISP_FILE}} — автоматически подставляются пути песочницы; кириллица пишется с UTF-8 BOM), "
+        "lisp_content (опционально .lsp сохраняется рядом; загружайте через (load \"{{LISP_FILE}}\")), output_path (итоговый .pdf / .dwg / .las / .dxf — сохраняет расширение в {{OUTPUT_FILE}}), "
+        "collect_files[] (маски дополнительных файлов из WORK_DIR: ['*.pdf','*.las','*.csv'] — собираются автоматически), timeout_sec (по умолчанию 120, максимум 600), autocad_console_path (override). "
         "Возвращает output_path, collected_files[], console_output, stderr_output, exit_code. Если accoreconsole.exe не установлен — понятная ошибка autocad_console_unavailable с подсказкой нативных альтернатив. "
-        "Разрешён ТОЛЬКО в интерактивном чате (Autonomous — сразу; PlanStaging — текст скрипта и цели показываются в плане, запуск после утверждения) и в доверенном API; в BackgroundCron/BridgeMcp/Eval/LocalPilot запрещён политикой.",
+        "В PlanStaging выполняется сразу в изолированной temp-песочнице (исходные файлы и рабочая папка не меняются), а на проверку в План (AiPlanReviewDialog) отправляется ИТОГОВЫЙ результат (PDF/DWG и collected_files), а не сырой текст скрипта; в Autonomous пишет сразу; в BackgroundCron/BridgeMcp/Eval/LocalPilot запрещён политикой.",
         false, "cad_office",
         QJsonObject{
             {"file_path", propString("Опционально: входной .dwg/.dxf. Копируется в изолированную песочницу {{INPUT_DWG}}; исходник не изменяется.")},
             {"template_path", propString("Опционально: шаблон .dwt/.dwg, если file_path не указан.")},
             {"script_content", propString("Текст AutoCAD .scr скрипта. Поддерживаются плейсхолдеры {{INPUT_DWG}}, {{OUTPUT_DWG}}, {{OUTPUT_FILE}}, {{WORK_DIR}}, {{LISP_FILE}}. FILEDIA/CMDDIA отключаются автоматически, _QUIT добавляется при необходимости.")},
             {"lisp_content", propString("Опционально: текст AutoLISP (.lsp) — автоматически сохраняется рядом в песочнице как {{LISP_FILE}}; загрузите командой (load \"{{LISP_FILE}}\") внутри script_content.")},
-            {"output_path", propString("Опционально: итоговый файл (.dwg/.dxf/.las/.pdf/любой), который скрипт записал через {{OUTPUT_DWG}}/{{OUTPUT_FILE}} (или файл с тем же именем в WORK_DIR). В интерактивном чате — внутри прикреплённой папки.")},
-            {"collect_files", propStringArray("Опционально: имена/маски дополнительных файлов, созданных скриптом в {{WORK_DIR}} (например [\"*.las\",\"*.csv\",\"*.pdf\"]); копируются в прикреплённую папку и возвращаются в collected_files[].")},
+            {"output_path", propString("Опционально: итоговый файл (.pdf/.dwg/.dxf/.las/любой), который скрипт записал через {{OUTPUT_FILE}}/{{OUTPUT_DWG}} (или файл с тем же именем в WORK_DIR). В интерактивном чате — внутри прикреплённой папки.")},
+            {"collect_files", propStringArray("Опционально: имена/маски дополнительных файлов, созданных скриптом в {{WORK_DIR}} (например [\"*.pdf\",\"*.las\",\"*.csv\"]); в PlanStaging ставятся на ревью как готовые файлы, в Autonomous копируются в прикреплённую папку.")},
             {"timeout_sec", propInt("Таймаут, сек (по умолчанию 120, максимум 600).")},
             {"autocad_console_path", propString("Опционально: путь-переопределение к accoreconsole.exe (например для mock-runner в CI).")},
             {"keep_work_dir", propBool("Опционально: не удалять временную песочницу после прогона (для отладки).")}
