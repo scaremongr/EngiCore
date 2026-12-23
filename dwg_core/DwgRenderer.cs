@@ -123,6 +123,27 @@ namespace AiDwgCore
                    s.Contains("black") || s == "bw.ctb" || s.Contains("_bw");
         }
 
+        private static List<string> ExtractSupportDirs(JObject req)
+        {
+            var dirs = new List<string>();
+            if (req == null) return dirs;
+            void AddFrom(JToken tok)
+            {
+                if (tok is JArray arr)
+                {
+                    foreach (var it in arr)
+                    {
+                        string s = (it?.ToString() ?? "").Trim();
+                        if (!string.IsNullOrEmpty(s) && !dirs.Contains(s, StringComparer.OrdinalIgnoreCase))
+                            dirs.Add(s);
+                    }
+                }
+            }
+            AddFrom(req["support_dirs"]);
+            AddFrom(req["style_search_paths"]);
+            return dirs;
+        }
+
         public static JObject Render(JObject req)
         {
             var path = req.Value<string>("file_path") ?? "";
@@ -147,8 +168,9 @@ namespace AiDwgCore
             Directory.CreateDirectory(outputDir);
 
             var warnings = new List<string>();
+            var supportDirs = ExtractSupportDirs(req);
             using (new PlotStyleScope(req, respectPlotFlag: true))
-            using (new TrueTypeFontData.FontSearchScope(path))
+            using (new TrueTypeFontData.FontSearchScope(path, supportDirs))
             using (var limitScope = new RenderLimitScope(maxEntities))
             using (var xrefCtx = XrefResolver.BeginScope(path, req))
             {
@@ -251,7 +273,8 @@ namespace AiDwgCore
             double padding = req.Value<double?>("padding") ?? -1.0;
 
             var warnings = new List<string>();
-            using (new TrueTypeFontData.FontSearchScope(path))
+            var supportDirs = ExtractSupportDirs(req);
+            using (new TrueTypeFontData.FontSearchScope(path, supportDirs))
             using (new PlotStyleScope(req, respectPlotFlag: true))
             using (var limitScope = new RenderLimitScope(maxEntities))
             using (var xrefCtx = XrefResolver.BeginScope(path, req))
@@ -525,6 +548,15 @@ namespace AiDwgCore
                     if (!string.IsNullOrEmpty(s)) styleSearchPaths.Add(s);
                 }
             }
+            if (req["support_dirs"] is JArray supArr)
+            {
+                foreach (var sp in supArr)
+                {
+                    string s = (sp?.ToString() ?? "").Trim();
+                    if (!string.IsNullOrEmpty(s) && !styleSearchPaths.Contains(s, StringComparer.OrdinalIgnoreCase))
+                        styleSearchPaths.Add(s);
+                }
+            }
             string outputMode = (req.Value<string>("output_mode") ?? "merged").Trim().ToLowerInvariant();
             if (outputMode != "merged" && outputMode != "per_layout" && outputMode != "both")
                 throw new ArgumentException($"Неподдерживаемый output_mode '{outputMode}'. Укажите 'merged', 'per_layout' или 'both'.");
@@ -559,7 +591,7 @@ namespace AiDwgCore
             if (!string.IsNullOrEmpty(explicitPlotStylePath) &&
                 !boundaryGuard.IsReadAllowed(explicitPlotStylePath, Path.GetDirectoryName(Path.GetFullPath(path)), out string pspErr))
                 throw new UnauthorizedAccessException(pspErr);
-            using (new TrueTypeFontData.FontSearchScope(path))
+            using (new TrueTypeFontData.FontSearchScope(path, styleSearchPaths))
             using (new PlotStyleScope(req, respectPlotFlag: true))
             using (var xrefCtx = XrefResolver.BeginScope(path, req))
             {

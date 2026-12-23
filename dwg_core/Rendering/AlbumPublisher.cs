@@ -70,6 +70,18 @@ namespace AiDwgCore.Rendering
                     styleSearchPaths.Add(s);
                 }
             }
+            if (req["support_dirs"] is JArray supArr)
+            {
+                foreach (var sp in supArr)
+                {
+                    string s = (sp?.ToString() ?? "").Trim();
+                    if (string.IsNullOrEmpty(s)) continue;
+                    if (!boundaryGuard.IsReadAllowed(s, "", out string supErr))
+                        throw new UnauthorizedAccessException(supErr);
+                    if (!styleSearchPaths.Contains(s, StringComparer.OrdinalIgnoreCase))
+                        styleSearchPaths.Add(s);
+                }
+            }
 
             var rawItems = req["drawings"] as JArray ?? req["files"] as JArray;
             string inputDir = (req.Value<string>("input_dir") ?? "").Trim();
@@ -244,7 +256,7 @@ namespace AiDwgCore.Rendering
                 }
 
                 // Clear ambient outer .ctb/.stb inside this loop; each sheet resolves its own isolated plot style.
-                using (new TrueTypeFontData.FontSearchScope(fPath))
+                using (new TrueTypeFontData.FontSearchScope(fPath, styleSearchPaths))
                 using (var xrefCtx = XrefResolver.BeginScope(fPath, itemReq))
                 {
                     CadDocument doc = DwgHelpers.LoadDocument(fPath, warnings);

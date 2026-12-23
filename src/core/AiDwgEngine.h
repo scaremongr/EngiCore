@@ -94,7 +94,8 @@ private:
                                 int timeoutMs,
                                 QString *logOut,
                                 QString *errOut,
-                                bool allowOverwrite = true);
+                                bool allowOverwrite = true,
+                                const QString &supportDir = QString());
     static QString lispEscape(const QString &s);
     static QString encodeFileToJpegDataUrl(const QString &imagePath, int maxDimPx = 1536, int quality = 82);
 };

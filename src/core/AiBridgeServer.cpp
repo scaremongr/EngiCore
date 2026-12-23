@@ -73,7 +73,7 @@ bool AiBridgeServer::start(const QString &customServerName)
         AiPrivacyShield::recordPolicyBlock(QStringLiteral("bridge"));
         return false;
     }
-    if (AiPrivacyShield::isLocalPilotProfile()) {
+    if (AiPrivacyShield::isLocalPilotProfile() || !AiPrivacyShield::config().allowMcpBridge) {
         AiPrivacyShield::recordPolicyBlock(QStringLiteral("bridge"));
         return false;
     }

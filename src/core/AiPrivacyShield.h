@@ -89,18 +89,29 @@ struct AiPrivacyGpoLocks {
     bool confidentialProjectIds = false;
     bool customProtectedTerms = false;
     bool webToolsBlocked = false;
+    bool blockedProjectIds = false;
+    bool autonomousMode = false;
+    bool schedules = false;
+    bool mcpBridge = false;
+    bool readOnlyDb = false;
+    bool customProviders = false;
+    bool webSearch = false;
+    bool quotas = false;
 
     bool anyLocked() const
     {
         return allowedPolicy || openRouterZdr || dlpMaskingScope || blockVisionScope ||
-               auditLogEnabled || confidentialProjectIds || customProtectedTerms || webToolsBlocked;
+               auditLogEnabled || confidentialProjectIds || customProtectedTerms || webToolsBlocked ||
+               blockedProjectIds || autonomousMode || schedules || mcpBridge || readOnlyDb ||
+               customProviders || webSearch || quotas;
     }
 };
 
 struct AiPrivacyConfig {
     AiAllowedCloudPolicy allowedPolicy = AiAllowedCloudPolicy::All;
-    bool policyLockedByAdmin = false; // True when HKLM\Software\Policies\VProject\AiAssistant enforces any policy
-    AiPrivacyGpoLocks gpoLocks;       // Exact per-control GPO locks
+    bool policyLockedByAdmin = false; // True when server DB admin policy or HKLM GPO enforces any policy
+    bool serverPolicyEnforced = false;// True when centralized DB admin policy is active
+    AiPrivacyGpoLocks gpoLocks;       // Exact per-control policy locks
 
     // OpenRouter Zero Data Retention routing flags (opt-in: some OpenRouter models like DeepSeek
     // route to third-party hosts under data_collection=deny that may have stricter tool-call parsers)
@@ -119,6 +130,21 @@ struct AiPrivacyConfig {
     // Projects marked confidential: hard-blocked from ForeignCloud (and RussianCloud unless allowed)
     QList<int> confidentialProjectIds;
     bool confidentialAllowRussian = false;
+
+    // Projects completely forbidden for AI (blocked even on local LLMs, search, indexing, and reads)
+    QList<int> blockedProjectIds;
+
+    // Centralized admin feature restrictions & quotas
+    bool allowAutonomousMode = true;
+    bool allowScheduledTasks = true;
+    bool allowMcpBridge = true;
+    bool readOnlyDbMode = false;
+    bool allowUserCustomProviders = true;
+    bool webSearchAllowed = true;
+    bool webSearchRussianNormsOnly = false;
+    int maxAgentStepsOverride = 0;      // 0 = no admin cap
+    int maxResponseTokensOverride = 0;  // 0 = no admin cap
+    int dailyRequestQuotaPerUser = 0;   // 0 = unlimited
 
     // User/organization confidential terms (object names, clients, codenames) masked when DLP is active
     QStringList customProtectedTerms;
@@ -380,6 +406,11 @@ public:
                                                       const QList<int> &involvedProjectIds,
                                                       const AiPrivacyConfig &cfg,
                                                       bool hasConfidentialRecord = false);
+
+    static bool isProjectHardBlocked(int projectId, const AiPrivacyConfig &cfg = config());
+    static bool checkProjectsAccessAllowed(const QList<int> &projectIds,
+                                           QString *reasonOut = nullptr,
+                                           const AiPrivacyConfig &cfg = config());
 
     static AiOutboundCheckResult checkWebToolAllowed(const QString &toolName,
                                                      const QJsonObject &args,

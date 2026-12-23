@@ -166,6 +166,13 @@ public:
                                      QJsonArray &xrefMetaOut,
                                      QStringList *tempFilesToCleanupOut = nullptr,
                                      quint64 knownHostDwgId = 0) const;
+    /// Extracts attached companion/additional files (fonts .shx/.ttf/.otf, plot styles .ctb/.stb,
+    /// plotter configs .pc3/.pmp, raster images, .las, etc.) preserving original filenames.
+    virtual void resolveDrawingCompanionFiles(int hostDocId,
+                                              QString &supportDirOut,
+                                              QJsonArray &filesMetaOut,
+                                              QStringList *tempDirsToCleanupOut = nullptr,
+                                              quint64 knownHostDwgId = 0) const;
     virtual bool updateCurrentDocumentFile(int docId,
                                            const QString &localFilePath,
                                            QString *errOut = nullptr) const;
@@ -245,6 +252,12 @@ public:
     virtual QString formatHostDocumentShortLabel(int docId) const;
     virtual QString resolveUserDisplayName(const QString &login) const;
     virtual QString resolveCustomerDisplayName(int customerId) const;
+
+    // ── 7. Centralized enterprise admin policy & remote security audit ─────
+    /// Returns cached organization-wide admin policy JSON (empty if none/standalone).
+    virtual QJsonObject loadEnterpriseAdminPolicy() const;
+    /// Asynchronously forwards a metadata-only security audit record to the host DB.
+    virtual void recordRemoteSecurityAuditEvent(const QJsonObject &eventJson) const;
 };
 
 /// Plugin interface allowing any host application to register domain-specific AI tools
