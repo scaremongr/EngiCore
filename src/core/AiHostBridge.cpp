@@ -153,6 +153,19 @@ void IAiHostBridge::resolveDrawingXrefs(int hostDocId,
     Q_UNUSED(knownHostDwgId);
 }
 
+void IAiHostBridge::resolveDrawingCompanionFiles(int hostDocId,
+                                                 QString &supportDirOut,
+                                                 QJsonArray &filesMetaOut,
+                                                 QStringList *tempDirsToCleanupOut,
+                                                 quint64 knownHostDwgId) const
+{
+    Q_UNUSED(hostDocId);
+    supportDirOut.clear();
+    Q_UNUSED(filesMetaOut);
+    Q_UNUSED(tempDirsToCleanupOut);
+    Q_UNUSED(knownHostDwgId);
+}
+
 bool IAiHostBridge::updateCurrentDocumentFile(int docId, const QString &localFilePath, QString *errOut) const
 {
     Q_UNUSED(docId);
@@ -439,6 +452,16 @@ QString IAiHostBridge::resolveUserDisplayName(const QString &login) const
 QString IAiHostBridge::resolveCustomerDisplayName(int customerId) const
 {
     return customerId > 0 ? QStringLiteral("#%1").arg(customerId) : QString();
+}
+
+QJsonObject IAiHostBridge::loadEnterpriseAdminPolicy() const
+{
+    return {};
+}
+
+void IAiHostBridge::recordRemoteSecurityAuditEvent(const QJsonObject &eventJson) const
+{
+    Q_UNUSED(eventJson);
 }
 
 // ── AiHostRegistry ─────────────────────────────────────────────────────────

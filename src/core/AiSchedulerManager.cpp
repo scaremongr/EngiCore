@@ -97,7 +97,7 @@ QString AiSchedulerManager::generateTaskId()
 
 void AiSchedulerManager::start(int pollIntervalMs)
 {
-    if (AiPrivacyShield::isLocalPilotProfile()) {
+    if (AiPrivacyShield::isLocalPilotProfile() || !AiPrivacyShield::config().allowScheduledTasks) {
         stop();
         AiPrivacyShield::recordPolicyBlock(QStringLiteral("scheduler"));
         return;

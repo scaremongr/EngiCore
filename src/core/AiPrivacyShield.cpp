@@ -528,11 +528,155 @@ bool isPathJsonKey(const QString &keyLower)
 
 void applyEnterprisePolicyOverrides(AiPrivacyConfig &cfg)
 {
+    AiPrivacyGpoLocks locks;
+    bool serverEnforced = false;
+
+    // 1. Centralized organization-wide DB admin policy (via IAiHostBridge)
+    const QJsonObject srv = AiHostRegistry::host()->loadEnterpriseAdminPolicy();
+    if (!srv.isEmpty()) {
+        serverEnforced = true;
+        if (srv.contains(QStringLiteral("allowed_policy"))) {
+            const auto srvPol = static_cast<AiAllowedCloudPolicy>(
+                qBound(0, srv.value(QStringLiteral("allowed_policy")).toInt(0), 2));
+            if (static_cast<int>(srvPol) > static_cast<int>(cfg.allowedPolicy)) {
+                cfg.allowedPolicy = srvPol;
+            }
+            if (srvPol != AiAllowedCloudPolicy::All) locks.allowedPolicy = true;
+        }
+        if (srv.value(QStringLiteral("openrouter_deny_data_collection")).toBool(false)) {
+            cfg.openRouterDenyDataCollection = true;
+            locks.openRouterZdr = true;
+        }
+        if (srv.value(QStringLiteral("openrouter_strict_zdr")).toBool(false)) {
+            cfg.openRouterDenyDataCollection = true;
+            cfg.openRouterStrictZdr = true;
+            locks.openRouterZdr = true;
+        }
+        if (srv.contains(QStringLiteral("dlp_masking_scope"))) {
+            const auto srvDlp = static_cast<AiPrivacyScope>(
+                qBound(0, srv.value(QStringLiteral("dlp_masking_scope")).toInt(0), 2));
+            if (static_cast<int>(srvDlp) > static_cast<int>(cfg.dlpMaskingScope)) {
+                cfg.dlpMaskingScope = srvDlp;
+            }
+            if (srvDlp != AiPrivacyScope::Off) locks.dlpMaskingScope = true;
+        }
+        if (srv.contains(QStringLiteral("block_vision_scope"))) {
+            const auto srvVis = static_cast<AiPrivacyScope>(
+                qBound(0, srv.value(QStringLiteral("block_vision_scope")).toInt(0), 2));
+            if (static_cast<int>(srvVis) > static_cast<int>(cfg.blockVisionScope)) {
+                cfg.blockVisionScope = srvVis;
+            }
+            if (srvVis != AiPrivacyScope::Off) locks.blockVisionScope = true;
+        }
+        if (srv.value(QStringLiteral("audit_log_enabled")).toBool(false) &&
+            srv.value(QStringLiteral("force_audit_log")).toBool(false)) {
+            cfg.auditLogEnabled = true;
+            locks.auditLogEnabled = true;
+        }
+        if (srv.contains(QStringLiteral("confidential_project_ids"))) {
+            const QJsonArray arr = srv.value(QStringLiteral("confidential_project_ids")).toArray();
+            if (!arr.isEmpty()) {
+                for (const QJsonValue &v : arr) {
+                    const int pid = v.toInt(0);
+                    if (pid > 0 && !cfg.confidentialProjectIds.contains(pid)) {
+                        cfg.confidentialProjectIds.append(pid);
+                    }
+                }
+                locks.confidentialProjectIds = true;
+            }
+        }
+        if (srv.contains(QStringLiteral("confidential_allow_russian"))) {
+            if (!srv.value(QStringLiteral("confidential_allow_russian")).toBool(false)) {
+                cfg.confidentialAllowRussian = false;
+            }
+        }
+        if (srv.contains(QStringLiteral("blocked_project_ids"))) {
+            const QJsonArray arr = srv.value(QStringLiteral("blocked_project_ids")).toArray();
+            if (!arr.isEmpty()) {
+                for (const QJsonValue &v : arr) {
+                    const int pid = v.toInt(0);
+                    if (pid > 0 && !cfg.blockedProjectIds.contains(pid)) {
+                        cfg.blockedProjectIds.append(pid);
+                    }
+                }
+                locks.blockedProjectIds = true;
+            }
+        }
+        if (srv.contains(QStringLiteral("custom_protected_terms"))) {
+            const QJsonArray arr = srv.value(QStringLiteral("custom_protected_terms")).toArray();
+            if (!arr.isEmpty()) {
+                for (const QJsonValue &v : arr) {
+                    const QString t = v.toString().trimmed();
+                    if (t.size() >= 3 && !cfg.customProtectedTerms.contains(t, Qt::CaseInsensitive)) {
+                        cfg.customProtectedTerms.append(t);
+                    }
+                }
+                locks.customProtectedTerms = true;
+            }
+        }
+        if (srv.value(QStringLiteral("dlp_protect_web_tools")).toBool(false)) {
+            cfg.dlpProtectWebTools = true;
+            locks.webToolsBlocked = true;
+        }
+        if (srv.value(QStringLiteral("dlp_mask_organizations")).toBool(false)) cfg.dlpMaskOrganizations = true;
+        if (srv.value(QStringLiteral("dlp_mask_people")).toBool(false)) cfg.dlpMaskPeople = true;
+        if (srv.value(QStringLiteral("dlp_mask_projects_and_contracts")).toBool(false)) cfg.dlpMaskProjectsAndContracts = true;
+        if (srv.value(QStringLiteral("dlp_mask_addresses_and_paths")).toBool(false)) cfg.dlpMaskAddressesAndPaths = true;
+        if (srv.value(QStringLiteral("dlp_mask_requisites_and_contacts")).toBool(false)) cfg.dlpMaskRequisitesAndContacts = true;
+        if (srv.value(QStringLiteral("dlp_mask_mcp_bridge")).toBool(false)) cfg.dlpMaskMcpBridge = true;
+
+        if (srv.contains(QStringLiteral("allow_autonomous_mode")) && !srv.value(QStringLiteral("allow_autonomous_mode")).toBool(true)) {
+            cfg.allowAutonomousMode = false;
+            locks.autonomousMode = true;
+        }
+        if (srv.contains(QStringLiteral("allow_scheduled_tasks")) && !srv.value(QStringLiteral("allow_scheduled_tasks")).toBool(true)) {
+            cfg.allowScheduledTasks = false;
+            locks.schedules = true;
+        }
+        if (srv.contains(QStringLiteral("allow_mcp_bridge")) && !srv.value(QStringLiteral("allow_mcp_bridge")).toBool(true)) {
+            cfg.allowMcpBridge = false;
+            locks.mcpBridge = true;
+        }
+        if (srv.value(QStringLiteral("read_only_db_mode")).toBool(false)) {
+            cfg.readOnlyDbMode = true;
+            locks.readOnlyDb = true;
+        }
+        if (srv.contains(QStringLiteral("allow_user_custom_providers")) && !srv.value(QStringLiteral("allow_user_custom_providers")).toBool(true)) {
+            cfg.allowUserCustomProviders = false;
+            locks.customProviders = true;
+        }
+        if (srv.contains(QStringLiteral("web_search_allowed")) && !srv.value(QStringLiteral("web_search_allowed")).toBool(true)) {
+            cfg.webSearchAllowed = false;
+            locks.webSearch = true;
+        }
+        if (srv.value(QStringLiteral("web_search_russian_norms_only")).toBool(false)) {
+            cfg.webSearchRussianNormsOnly = true;
+            locks.webSearch = true;
+        }
+        const int maxSteps = srv.value(QStringLiteral("max_agent_steps")).toInt(0);
+        if (maxSteps > 0) {
+            cfg.maxAgentStepsOverride = (cfg.maxAgentStepsOverride > 0)
+                ? qMin(cfg.maxAgentStepsOverride, maxSteps) : maxSteps;
+            locks.quotas = true;
+        }
+        const int maxTok = srv.value(QStringLiteral("max_response_tokens")).toInt(0);
+        if (maxTok > 0) {
+            cfg.maxResponseTokensOverride = (cfg.maxResponseTokensOverride > 0)
+                ? qMin(cfg.maxResponseTokensOverride, maxTok) : maxTok;
+            locks.quotas = true;
+        }
+        const int dailyQ = srv.value(QStringLiteral("daily_request_quota_per_user")).toInt(0);
+        if (dailyQ > 0) {
+            cfg.dailyRequestQuotaPerUser = (cfg.dailyRequestQuotaPerUser > 0)
+                ? qMin(cfg.dailyRequestQuotaPerUser, dailyQ) : dailyQ;
+            locks.quotas = true;
+        }
+    }
+
 #ifdef Q_OS_WIN
-    // Optional IT / InfoSec enterprise override via HKLM GPO
+    // 2. Optional IT / InfoSec enterprise override via HKLM GPO (always strictly additive)
     const QString gpoPath = AiHostRegistry::host()->appIdentity().gpoRegistryPath;
     QSettings hklm(gpoPath, QSettings::NativeFormat);
-    AiPrivacyGpoLocks locks;
 
     if (hklm.contains(QStringLiteral("AllowedCloudPolicy"))) {
         const QString raw = hklm.value(QStringLiteral("AllowedCloudPolicy")).toString().trimmed().toLower();
@@ -604,6 +748,15 @@ void applyEnterprisePolicyOverrides(AiPrivacyConfig &cfg)
         }
         locks.confidentialProjectIds = true;
     }
+    const QString adminBlocked = hklm.value(QStringLiteral("BlockedProjectIds")).toString();
+    if (!adminBlocked.trimmed().isEmpty()) {
+        for (int pid : AiPrivacyShield::parseProjectIdList(adminBlocked)) {
+            if (!cfg.blockedProjectIds.contains(pid)) {
+                cfg.blockedProjectIds.append(pid);
+            }
+        }
+        locks.blockedProjectIds = true;
+    }
     const QString adminTerms = hklm.value(QStringLiteral("ProtectedTerms")).toString();
     if (!adminTerms.trimmed().isEmpty()) {
         for (const QString &t : AiPrivacyShield::parseProtectedTerms(adminTerms)) {
@@ -613,11 +766,10 @@ void applyEnterprisePolicyOverrides(AiPrivacyConfig &cfg)
         }
         locks.customProtectedTerms = true;
     }
-    cfg.gpoLocks = locks;
-    cfg.policyLockedByAdmin = locks.anyLocked();
-#else
-    Q_UNUSED(cfg);
 #endif
+    cfg.serverPolicyEnforced = serverEnforced;
+    cfg.gpoLocks = locks;
+    cfg.policyLockedByAdmin = serverEnforced || locks.anyLocked();
 }
 
 struct MaskSpan {
@@ -2569,6 +2721,10 @@ QJsonObject AiPrivacyShield::configToJson(const AiPrivacyConfig &cfg)
     for (int id : cfg.confidentialProjectIds) {
         if (id > 0) confIds.append(id);
     }
+    QJsonArray blockedIds;
+    for (int id : cfg.blockedProjectIds) {
+        if (id > 0) blockedIds.append(id);
+    }
     QJsonArray terms;
     for (const QString &t : cfg.customProtectedTerms) {
         if (!t.trimmed().isEmpty()) terms.append(t.trimmed());
@@ -2582,6 +2738,7 @@ QJsonObject AiPrivacyShield::configToJson(const AiPrivacyConfig &cfg)
         {"audit_log_enabled", cfg.auditLogEnabled},
         {"confidential_project_ids", confIds},
         {"confidential_allow_russian", cfg.confidentialAllowRussian},
+        {"blocked_project_ids", blockedIds},
         {"custom_protected_terms", terms},
         {"dlp_mask_organizations", cfg.dlpMaskOrganizations},
         {"dlp_mask_people", cfg.dlpMaskPeople},
@@ -2589,7 +2746,17 @@ QJsonObject AiPrivacyShield::configToJson(const AiPrivacyConfig &cfg)
         {"dlp_mask_addresses_and_paths", cfg.dlpMaskAddressesAndPaths},
         {"dlp_mask_requisites_and_contacts", cfg.dlpMaskRequisitesAndContacts},
         {"dlp_protect_web_tools", cfg.dlpProtectWebTools},
-        {"dlp_mask_mcp_bridge", cfg.dlpMaskMcpBridge}
+        {"dlp_mask_mcp_bridge", cfg.dlpMaskMcpBridge},
+        {"allow_autonomous_mode", cfg.allowAutonomousMode},
+        {"allow_scheduled_tasks", cfg.allowScheduledTasks},
+        {"allow_mcp_bridge", cfg.allowMcpBridge},
+        {"read_only_db_mode", cfg.readOnlyDbMode},
+        {"allow_user_custom_providers", cfg.allowUserCustomProviders},
+        {"web_search_allowed", cfg.webSearchAllowed},
+        {"web_search_russian_norms_only", cfg.webSearchRussianNormsOnly},
+        {"max_agent_steps", cfg.maxAgentStepsOverride},
+        {"max_response_tokens", cfg.maxResponseTokensOverride},
+        {"daily_request_quota_per_user", cfg.dailyRequestQuotaPerUser}
     };
 }
 
@@ -2656,6 +2823,25 @@ AiPrivacyConfig AiPrivacyShield::configFromJson(const QJsonObject &obj, const Ai
     if (obj.contains("dlp_mask_mcp_bridge")) {
         cfg.dlpMaskMcpBridge = obj.value("dlp_mask_mcp_bridge").toBool(false);
     }
+    if (obj.contains("blocked_project_ids")) {
+        cfg.blockedProjectIds.clear();
+        for (const QJsonValue &v : obj.value("blocked_project_ids").toArray()) {
+            const int id = v.toInt(0);
+            if (id > 0 && !cfg.blockedProjectIds.contains(id)) {
+                cfg.blockedProjectIds.append(id);
+            }
+        }
+    }
+    if (obj.contains("allow_autonomous_mode")) cfg.allowAutonomousMode = obj.value("allow_autonomous_mode").toBool(true);
+    if (obj.contains("allow_scheduled_tasks")) cfg.allowScheduledTasks = obj.value("allow_scheduled_tasks").toBool(true);
+    if (obj.contains("allow_mcp_bridge")) cfg.allowMcpBridge = obj.value("allow_mcp_bridge").toBool(true);
+    if (obj.contains("read_only_db_mode")) cfg.readOnlyDbMode = obj.value("read_only_db_mode").toBool(false);
+    if (obj.contains("allow_user_custom_providers")) cfg.allowUserCustomProviders = obj.value("allow_user_custom_providers").toBool(true);
+    if (obj.contains("web_search_allowed")) cfg.webSearchAllowed = obj.value("web_search_allowed").toBool(true);
+    if (obj.contains("web_search_russian_norms_only")) cfg.webSearchRussianNormsOnly = obj.value("web_search_russian_norms_only").toBool(false);
+    if (obj.contains("max_agent_steps")) cfg.maxAgentStepsOverride = qMax(0, obj.value("max_agent_steps").toInt(0));
+    if (obj.contains("max_response_tokens")) cfg.maxResponseTokensOverride = qMax(0, obj.value("max_response_tokens").toInt(0));
+    if (obj.contains("daily_request_quota_per_user")) cfg.dailyRequestQuotaPerUser = qMax(0, obj.value("daily_request_quota_per_user").toInt(0));
     applyEnterprisePolicyOverrides(cfg);
     return effectiveConfig(cfg);
 }
@@ -2889,6 +3075,16 @@ AiOutboundCheckResult AiPrivacyShield::checkOutboundAllowed(const AiProviderProf
 
     const AiPrivacyConfig eff = effectiveConfig(cfg);
 
+    // 0. Hard-blocked projects (forbidden for ALL AI processing, including local models)
+    {
+        QString blockedReason;
+        if (!checkProjectsAccessAllowed(involvedProjectIds, &blockedReason, eff)) {
+            res.allowed = false;
+            res.blockReason = blockedReason;
+            return res;
+        }
+    }
+
     // 1. Global / corporate policy check
     if (eff.allowedPolicy == AiAllowedCloudPolicy::LocalOnly && res.tier != AiProviderTrustTier::Local) {
         res.allowed = false;
@@ -2980,6 +3176,23 @@ AiOutboundCheckResult AiPrivacyShield::checkWebToolAllowed(const QString &toolNa
     }
 
     const AiPrivacyConfig eff = effectiveConfig(cfg);
+
+    if (!eff.webSearchAllowed) {
+        res.allowed = false;
+        res.blockReason = QStringLiteral(
+            "Веб-инструмент «%1» отключён администратором (серверная политика безопасности).")
+            .arg(toolName);
+        return res;
+    }
+
+    {
+        QString blockedReason;
+        if (!checkProjectsAccessAllowed(involvedProjectIds, &blockedReason, eff)) {
+            res.allowed = false;
+            res.blockReason = blockedReason;
+            return res;
+        }
+    }
 
     // 1. Always reject DLP placeholders in web queries / URLs (even if web protection is relaxed,
     //    sending [ОРГ_1] or unmasked secrets out via web_search/fetch_web_page is never valid!)
@@ -3090,6 +3303,12 @@ AiOutboundCheckResult AiPrivacyShield::checkMcpBridgeToolAllowed(const QString &
     }
 
     const AiPrivacyConfig eff = effectiveConfig(cfg);
+    if (!eff.allowMcpBridge) {
+        res.allowed = false;
+        res.blockReason = QStringLiteral(
+            "Локальный MCP-мост отключён администратором (серверная политика безопасности).");
+        return res;
+    }
     // 1. If enterprise GPO strictly locked AllowedCloudPolicy = LocalOnly, block external MCP bridge unless explicitly allowed
     if (eff.allowedPolicy == AiAllowedCloudPolicy::LocalOnly && eff.gpoLocks.allowedPolicy) {
         res.allowed = false;
@@ -3100,15 +3319,23 @@ AiOutboundCheckResult AiPrivacyShield::checkMcpBridgeToolAllowed(const QString &
         return res;
     }
 
-    // 2. Collect project IDs from payload + caller list and block confidential projects
+    // 2. Collect project IDs from payload + caller list and block hard-blocked & confidential projects
     QList<int> allPids = involvedProjectIds;
     for (int pid : extractProjectIdsFromJson(payload)) {
         if (pid > 0 && !allPids.contains(pid)) allPids.append(pid);
     }
-    if (!cfg.confidentialProjectIds.isEmpty() && !allPids.isEmpty()) {
+    {
+        QString blockedReason;
+        if (!checkProjectsAccessAllowed(allPids, &blockedReason, eff)) {
+            res.allowed = false;
+            res.blockReason = blockedReason;
+            return res;
+        }
+    }
+    if (!eff.confidentialProjectIds.isEmpty() && !allPids.isEmpty()) {
         QList<int> matched;
         for (int pid : allPids) {
-            if (cfg.confidentialProjectIds.contains(pid) && !matched.contains(pid)) {
+            if (eff.confidentialProjectIds.contains(pid) && !matched.contains(pid)) {
                 matched.append(pid);
             }
         }
@@ -3132,6 +3359,35 @@ AiOutboundCheckResult AiPrivacyShield::checkMcpBridgeToolAllowed(const QString &
     }
 
     return res;
+}
+
+bool AiPrivacyShield::isProjectHardBlocked(int projectId, const AiPrivacyConfig &cfg)
+{
+    if (projectId <= 0) return false;
+    const AiPrivacyConfig eff = effectiveConfig(cfg);
+    return eff.blockedProjectIds.contains(projectId);
+}
+
+bool AiPrivacyShield::checkProjectsAccessAllowed(const QList<int> &projectIds,
+                                                 QString *reasonOut,
+                                                 const AiPrivacyConfig &cfg)
+{
+    const AiPrivacyConfig eff = effectiveConfig(cfg);
+    if (eff.blockedProjectIds.isEmpty() || projectIds.isEmpty()) return true;
+    QList<int> matched;
+    for (int pid : projectIds) {
+        if (pid > 0 && eff.blockedProjectIds.contains(pid) && !matched.contains(pid)) {
+            matched.append(pid);
+        }
+    }
+    if (matched.isEmpty()) return true;
+    if (reasonOut) {
+        *reasonOut = QStringLiteral(
+            "Проект #%1 полностью ЗАПРЕЩЁН для обработки ИИ-агентом политикой администратора "
+            "(доступ заблокирован даже для локальных моделей).")
+            .arg(formatProjectIdList(matched));
+    }
+    return false;
 }
 
 QString AiPrivacyShield::auditLogPath()
@@ -3233,6 +3489,9 @@ void AiPrivacyShield::appendOutboundAuditEntry(const QString &purpose,
         sev.dlpUniqueTokens = stats.uniqueMaskedItems;
         AiSecurityAuditCenter::instance().recordEvent(sev);
     }
+
+    // Forward metadata-only event asynchronously to centralized DB audit log (when available)
+    AiHostRegistry::host()->recordRemoteSecurityAuditEvent(rec);
 }
 
 AiTempCleanupStats AiPrivacyShield::cleanupStaleTempFiles(const QStringList &targetDirs,

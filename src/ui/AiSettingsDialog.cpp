@@ -1017,8 +1017,21 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     privLayout->addWidget(privInfo, 0);
 
     if (mData.privacy.policyLockedByAdmin) {
-        auto *gpoWarn = new QLabel(tr("⚙️ Действует корпоративная политика администратора (%1). Ограничения безопасности не могут быть ослаблены.")
-                                   .arg(AiHostRegistry::host()->appIdentity().gpoDisplayPath), privTab);
+        const QString source = mData.privacy.serverPolicyEnforced
+            ? tr("централизованная политика администратора + %1").arg(AiHostRegistry::host()->appIdentity().gpoDisplayPath)
+            : AiHostRegistry::host()->appIdentity().gpoDisplayPath;
+        QString extra;
+        if (!mData.privacy.blockedProjectIds.isEmpty()) {
+            extra += tr("\n• Полностью запрещённые проекты для ИИ: #%1")
+                         .arg(AiPrivacyShield::formatProjectIdList(mData.privacy.blockedProjectIds));
+        }
+        if (mData.privacy.readOnlyDbMode) extra += tr("\n• Включён режим «Только чтение БД» (запись через ИИ запрещена).");
+        if (!mData.privacy.allowAutonomousMode) extra += tr("\n• Автономный режим отключён администратором.");
+        if (!mData.privacy.allowScheduledTasks) extra += tr("\n• Фоновые расписания (Cron) отключены администратором.");
+        if (!mData.privacy.allowMcpBridge) extra += tr("\n• Локальный MCP-мост отключён администратором.");
+        if (!mData.privacy.webSearchAllowed) extra += tr("\n• Веб-поиск отключён администратором.");
+        auto *gpoWarn = new QLabel(tr("⚙️ Действует корпоративная политика (%1). Ограничения безопасности не могут быть ослаблены.%2")
+                                   .arg(source, extra), privTab);
         gpoWarn->setWordWrap(true);
         gpoWarn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
         gpoWarn->setStyleSheet("color: #92400e; font-weight: bold;");

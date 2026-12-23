@@ -24,6 +24,7 @@
 #include <QPainter>
 #include <QPdfDocument>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QScopeGuard>
@@ -1270,7 +1271,8 @@ bool AiDwgEngine::runAcCoreScript(const QString &acExe,
                                   int timeoutMs,
                                   QString *logOut,
                                   QString *errOut,
-                                  bool allowOverwrite)
+                                  bool allowOverwrite,
+                                  const QString &supportDir)
 {
     const QString tempDir = defaultTempDir();
     const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(10);
@@ -1282,15 +1284,43 @@ bool AiDwgEngine::runAcCoreScript(const QString &acExe,
         ? (tempDir + QStringLiteral("ac_out_%1.dwg").arg(uid))
         : QString();
 
+    QString effectiveLisp = lispCode;
+    QString effectiveInputDwg = inputDwg;
+    QString stagedInputCopy;
+    const bool hasSupportDir = !supportDir.isEmpty() && QDir(supportDir).exists();
+    if (hasSupportDir) {
+        const QString supNative = QDir::toNativeSeparators(QDir(supportDir).absolutePath());
+        const QString supEsc = lispEscape(supNative);
+        effectiveLisp = QStringLiteral(
+            "(vl-load-com)\n"
+            "(vl-catch-all-apply '(lambda ( / prefs files sp ps )\n"
+            "  (setq prefs (vla-get-Preferences (vlax-get-acad-object)))\n"
+            "  (setq files (vla-get-Files prefs))\n"
+            "  (setq sp (vla-get-SupportPath files))\n"
+            "  (if (not (vl-string-search \"%1\" sp)) (vla-put-SupportPath files (strcat \"%1;\" sp)))\n"
+            "  (setq ps (vla-get-PrinterStyleSheetPath files))\n"
+            "  (if (not (vl-string-search \"%1\" ps)) (vla-put-PrinterStyleSheetPath files (strcat \"%1;\" ps)))\n"
+            "))\n").arg(supEsc) + lispCode;
+        if (!inputDwg.isEmpty() && QFileInfo::exists(inputDwg)) {
+            const QString candCopy = QDir(supportDir).filePath(
+                QStringLiteral("_vp_run_%1_%2").arg(uid, QFileInfo(inputDwg).fileName()));
+            if (QFile::copy(inputDwg, candCopy)) {
+                stagedInputCopy = candCopy;
+                effectiveInputDwg = candCopy;
+            }
+        }
+    }
+
     {
         QFile lf(lspPath);
         if (!lf.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            if (!stagedInputCopy.isEmpty()) QFile::remove(stagedInputCopy);
             if (errOut) *errOut = QStringLiteral("Не удалось создать временный AutoLISP-файл.");
             return false;
         }
         // Write UTF-8 with BOM so AutoCAD 2021+ (LISPSYS=1/2) reliably decodes Cyrillic strings
         lf.write("\xEF\xBB\xBF", 3);
-        lf.write(lispCode.toUtf8());
+        lf.write(effectiveLisp.toUtf8());
         lf.write("\n(princ)\n");
         lf.close();
     }
@@ -1341,8 +1371,8 @@ bool AiDwgEngine::runAcCoreScript(const QString &acExe,
     }
 
     QStringList procArgs;
-    if (!inputDwg.isEmpty()) {
-        procArgs << QStringLiteral("/i") << QDir::toNativeSeparators(inputDwg);
+    if (!effectiveInputDwg.isEmpty()) {
+        procArgs << QStringLiteral("/i") << QDir::toNativeSeparators(effectiveInputDwg);
     }
     procArgs << QStringLiteral("/s") << QDir::toNativeSeparators(scrPath);
     // Only pass /l ru-RU if the Russian language pack exists alongside accoreconsole.exe (avoids failing on EN AutoCAD)
@@ -1352,7 +1382,15 @@ bool AiDwgEngine::runAcCoreScript(const QString &acExe,
     }
 
     QProcess proc;
-    if (!inputDwg.isEmpty()) {
+    if (hasSupportDir) {
+        const QString supNative = QDir::toNativeSeparators(QDir(supportDir).absolutePath());
+        proc.setWorkingDirectory(supNative);
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        const QString prevAcad = env.value(QStringLiteral("ACAD"));
+        env.insert(QStringLiteral("ACAD"),
+                   prevAcad.isEmpty() ? supNative : (supNative + QLatin1Char(';') + prevAcad));
+        proc.setProcessEnvironment(env);
+    } else if (!inputDwg.isEmpty()) {
         const QString srcDir = QFileInfo(inputDwg).absolutePath();
         if (!srcDir.isEmpty() && QDir(srcDir).exists()) {
             proc.setWorkingDirectory(srcDir);
@@ -1360,6 +1398,7 @@ bool AiDwgEngine::runAcCoreScript(const QString &acExe,
     }
     proc.start(acExe, procArgs);
     const auto waitRes = AiToolCancellation::waitForProcess(proc, timeoutMs);
+    if (!stagedInputCopy.isEmpty()) QFile::remove(stagedInputCopy);
     if (waitRes != AiProcWaitResult::Finished) {
         QFile::remove(lspPath);
         QFile::remove(scrPath);
@@ -1785,6 +1824,34 @@ QJsonObject AiDwgEngine::extractTwinFromDwg(const QString &dwgPath, const QJsonO
     return runDwgCore(req, 60000);
 }
 
+QStringList collectEffectiveSupportDirs(const QJsonObject &args,
+                                        int plotId,
+                                        QJsonArray &companionMetaOut)
+{
+    QStringList dirs;
+    auto addDir = [&](const QString &d) {
+        const QString trimmed = d.trimmed();
+        if (trimmed.isEmpty() || !QDir(trimmed).exists()) return;
+        const QString nat = QDir::toNativeSeparators(QDir(trimmed).absolutePath());
+        if (!dirs.contains(nat, Qt::CaseInsensitive)) dirs.append(nat);
+    };
+    for (const QJsonValue &v : args.value(QStringLiteral("support_dirs")).toArray()) {
+        addDir(v.toString());
+    }
+    companionMetaOut = args.value(QStringLiteral("_vproject_companion_files")).toArray();
+
+    if (dirs.isEmpty() && plotId > 0 &&
+        QCoreApplication::instance() &&
+        QThread::currentThread() == QCoreApplication::instance()->thread()) {
+        QString supDir;
+        QJsonArray meta;
+        AiHostRegistry::host()->resolveDrawingCompanionFiles(plotId, supDir, meta);
+        if (!supDir.isEmpty()) addDir(supDir);
+        if (companionMetaOut.isEmpty() && !meta.isEmpty()) companionMetaOut = meta;
+    }
+    return dirs;
+}
+
 QJsonObject AiDwgEngine::renderDwgPreview(const QJsonObject &args)
 {
     const QString tempDir = defaultTempDir();
@@ -1802,7 +1869,12 @@ QJsonObject AiDwgEngine::renderDwgPreview(const QJsonObject &args)
     const int maxLayouts = qBound(1, args.value("max_layouts").toInt(8), 24);
     const int timeBudgetMs = qMax(0, args.value("time_budget_ms").toInt(0));
     const bool skipVisionBase64 = args.value("skip_vision_base64").toBool(false);
-    // Primary engine: fast standalone AiDwgCore 2D renderer (AutoCAD plot is opt-in via use_autocad_plot=true or fallback if core missing)
+    QJsonArray companionMeta;
+    const QStringList supportDirs = collectEffectiveSupportDirs(args, plotId, companionMeta);
+    const QString primarySupportDir = supportDirs.isEmpty() ? QString() : supportDirs.first();
+
+    // Primary engine: fast standalone AiDwgCore 2D renderer (now with native ShxFontReader + FontSearchScope!).
+    // AutoCAD Core Console plot is opt-in via use_autocad_plot=true or fallback if AiDwgCore is missing.
     const bool useAutoCadPlot = args.value("use_autocad_plot").toBool(false) || findDwgCoreExe().isEmpty();
 
     // Auto-attach cached VProject XRef map for this file path if caller didn't pass one explicitly
@@ -1854,6 +1926,14 @@ QJsonObject AiDwgEngine::renderDwgPreview(const QJsonObject &args)
         if (plotId > 0) workerArgs.insert(QStringLiteral("_orig_plot_id"), plotId);
         if (!title.isEmpty()) workerArgs.insert(QStringLiteral("_plot_title"), title);
         if (!effectiveXrefMap.isEmpty()) workerArgs.insert(QStringLiteral("xref_map"), effectiveXrefMap);
+        if (!supportDirs.isEmpty()) {
+            QJsonArray sArr;
+            for (const QString &sd : supportDirs) sArr.append(sd);
+            workerArgs.insert(QStringLiteral("support_dirs"), sArr);
+        }
+        if (!companionMeta.isEmpty()) {
+            workerArgs.insert(QStringLiteral("_vproject_companion_files"), companionMeta);
+        }
         workerArgs.insert(QStringLiteral("_already_offloaded"), true);
 
         QJsonObject asyncRes;
@@ -1903,7 +1983,7 @@ QJsonObject AiDwgEngine::renderDwgPreview(const QJsonObject &args)
                 .arg(lispEscape(targetLayout), lispEscape(pdfForAcad));
 
             QString acLog, acErr;
-            if (runAcCoreScript(acExe, srcPath, plotLisp, QString(), 60000, &acLog, &acErr) &&
+            if (runAcCoreScript(acExe, srcPath, plotLisp, QString(), 60000, &acLog, &acErr, true, primarySupportDir) &&
                 QFileInfo::exists(pdfOut) && QFileInfo(pdfOut).size() > 500) {
                 QPdfDocument pdf;
                 if (pdf.load(pdfOut) == QPdfDocument::Error::None && pdf.pageCount() > 0) {
@@ -1959,6 +2039,11 @@ QJsonObject AiDwgEngine::renderDwgPreview(const QJsonObject &args)
         };
         if (timeBudgetMs > 0) req.insert("time_budget_ms", timeBudgetMs);
         if (!effectiveXrefMap.isEmpty()) req.insert("xref_map", effectiveXrefMap);
+        if (!supportDirs.isEmpty()) {
+            QJsonArray sArr;
+            for (const QString &sd : supportDirs) sArr.append(sd);
+            req.insert("support_dirs", sArr);
+        }
         if (args.contains("xref_fade")) req.insert("xref_fade", args.value("xref_fade"));
         if (args.contains("resolve_xrefs")) req.insert("resolve_xrefs", args.value("resolve_xrefs"));
         if (args.contains("plot_style")) req.insert("plot_style", args.value("plot_style"));
@@ -3605,6 +3690,12 @@ QJsonObject AiDwgEngine::renderDwgRegion(const QJsonObject &args)
         {QStringLiteral("format"), ext}
     };
 
+    QJsonArray companionMeta;
+    const QStringList supportDirs = collectEffectiveSupportDirs(args, plotId, companionMeta);
+    if (!companionMeta.isEmpty()) {
+        out.insert(QStringLiteral("companion_files"), companionMeta);
+    }
+
     // 1. Optional standalone Vector PDF 1.4 / SVG 1.1 export
     if (!exportFormat.isEmpty()) {
         QString vecOutPath = args.value(QStringLiteral("output_path")).toString().trimmed();
@@ -3628,6 +3719,11 @@ QJsonObject AiDwgEngine::renderDwgRegion(const QJsonObject &args)
             {QStringLiteral("scale"), args.value(QStringLiteral("scale")).toVariant().toString()}
         };
         if (args.contains(QStringLiteral("xref_map"))) vecReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
+        if (!supportDirs.isEmpty()) {
+            QJsonArray sArr;
+            for (const QString &sd : supportDirs) sArr.append(sd);
+            vecReq.insert(QStringLiteral("support_dirs"), sArr);
+        }
         if (args.contains(QStringLiteral("xref_fade"))) vecReq.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
         if (args.contains(QStringLiteral("plot_style"))) vecReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
         if (args.contains(QStringLiteral("plot_style_path"))) vecReq.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
@@ -3654,6 +3750,11 @@ QJsonObject AiDwgEngine::renderDwgRegion(const QJsonObject &args)
         regReq.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath));
         regReq.insert(QStringLiteral("output_dir"), QDir::toNativeSeparators(visDir));
         regReq.insert(QStringLiteral("max_px"), maxPx);
+        if (!supportDirs.isEmpty()) {
+            QJsonArray sArr;
+            for (const QString &sd : supportDirs) sArr.append(sd);
+            regReq.insert(QStringLiteral("support_dirs"), sArr);
+        }
         if (exportFormat.isEmpty() && !args.value(QStringLiteral("output_path")).toString().trimmed().isEmpty()) {
             regReq.insert(QStringLiteral("output_path"),
                           QDir::toNativeSeparators(args.value(QStringLiteral("output_path")).toString().trimmed()));
@@ -4394,6 +4495,27 @@ QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
     QJsonArray resolvedDrawings;
     QStringList tempToRemove;
 
+    QJsonArray albumSupportDirs;
+    auto collectAlbumSupportForPlot = [&](int pid) {
+        if (pid <= 0 || !QCoreApplication::instance() ||
+            QThread::currentThread() != QCoreApplication::instance()->thread()) {
+            return;
+        }
+        QString supDir;
+        QJsonArray meta;
+        AiHostRegistry::host()->resolveDrawingCompanionFiles(pid, supDir, meta);
+        if (!supDir.isEmpty()) {
+            bool exists = false;
+            for (const QJsonValue &ev : albumSupportDirs) {
+                if (ev.toString().compare(supDir, Qt::CaseInsensitive) == 0) { exists = true; break; }
+            }
+            if (!exists) albumSupportDirs.append(supDir);
+        }
+    };
+    for (const QJsonValue &sv : args.value(QStringLiteral("support_dirs")).toArray()) {
+        if (!sv.toString().trimmed().isEmpty()) albumSupportDirs.append(sv.toString().trimmed());
+    }
+
     const QJsonArray inputDrawings = args.contains(QStringLiteral("_prepared_drawings"))
         ? args.value(QStringLiteral("_prepared_drawings")).toArray()
         : args.value(QStringLiteral("drawings")).toArray();
@@ -4403,6 +4525,7 @@ QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
         QJsonObject d = dv.isObject() ? dv.toObject() : QJsonObject{{QStringLiteral("file_path"), dv.toString()}};
         QString fp = d.value(QStringLiteral("file_path")).toString().trimmed();
         const int pid = d.value(QStringLiteral("plot_id")).toInt(0);
+        if (pid > 0) collectAlbumSupportForPlot(pid);
         if (fp.isEmpty() && pid > 0) {
             auto *host = AiHostRegistry::host();
             fp = tempDir + QStringLiteral("alb_%1_%2_%3.dwg").arg(uid).arg(i).arg(pid);
@@ -4478,6 +4601,7 @@ QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
     const QString contactPng = outDir + QStringLiteral("/album_contact.png");
 
     QJsonObject req = args;
+    if (!albumSupportDirs.isEmpty()) req.insert(QStringLiteral("support_dirs"), albumSupportDirs);
     if (args.contains(QStringLiteral("plot_style_path"))) req.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
     req.insert(QStringLiteral("op"), QStringLiteral("publish_dwg_album"));
     if (!resolvedDrawings.isEmpty())
