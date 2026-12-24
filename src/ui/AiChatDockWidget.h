@@ -73,6 +73,7 @@ public:
 
     /// Convenience triggers for standalone host windows / menus / file explorers.
     void openSettings(int initialTab = 0);
+    void reloadEnterpriseSettings();
     void startNewSession();
     void openEvalDialog();
     void openDomainGuide();

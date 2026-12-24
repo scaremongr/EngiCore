@@ -525,7 +525,9 @@ QJsonObject AiDrawingStandardProfile::applyToDocxBuildArgs(const QJsonObject& ar
         || (normalized.contains(QStringLiteral("with_frame")) && !normalized.value(QStringLiteral("with_frame")).isNull() && !normalized.value(QStringLiteral("with_frame")).isUndefined())
         || (normalized.contains(QStringLiteral("gost_frame")) && !normalized.value(QStringLiteral("gost_frame")).isNull() && !normalized.value(QStringLiteral("gost_frame")).isUndefined());
     if (!hasAnyFrameKey) {
-        normalized.insert(QStringLiteral("include_gost_frame"), docxIncludeGostFrame);
+        const QString docType = normalized.value(QStringLiteral("doc_type")).toString().trimmed().toLower();
+        const bool isNonGostDocType = !docType.isEmpty() && !docType.startsWith(QStringLiteral("gost"));
+        normalized.insert(QStringLiteral("include_gost_frame"), isNonGostDocType ? false : docxIncludeGostFrame);
     }
 
     return normalized;

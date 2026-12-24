@@ -775,10 +775,24 @@ namespace AiDwgCore
             // Decode \U+XXXX BEFORE stripping backslash control codes.
             // IMPORTANT: Only uppercase \P and \N are paragraph/column breaks; lowercase \p...; is paragraph formatting!
             var s = DecodeAutoCadUnicodeEscapes(raw);
+            // Temporarily protect escaped literals so formatting stripping never eats literal \\, \{, \}
+            s = s.Replace("\\\\", "\uE000")
+                 .Replace("\\{", "\uE001")
+                 .Replace("\\}", "\uE002");
             s = s.Replace("\\P", "\n").Replace("\\N", "\n").Replace("\\~", " ");
+            // Preserve stacked fraction/tolerance content \Snum^den;, \Snum/den;, \Snum#den; as readable text
+            s = Regex.Replace(s, @"\\S([^;]+);", m =>
+            {
+                string body = m.Groups[1].Value;
+                if (body.Contains("/")) return body;
+                if (body.Contains("#")) return body.Replace("#", "/");
+                if (body.Contains("^")) return body.Replace("^", " ").Trim();
+                return body;
+            });
             s = Regex.Replace(s, @"\\[A-Za-z][^;]*;", string.Empty);
             s = s.Replace("{", string.Empty).Replace("}", string.Empty);
             s = Regex.Replace(s, @"\\[LlOoKk]", string.Empty);
+            s = s.Replace("\uE000", "\\").Replace("\uE001", "{").Replace("\uE002", "}");
             s = DecodeAutoCadControlCodes(s);
             s = Regex.Replace(s, @"[ \t]+", " ");
             return s.Trim();
@@ -795,17 +809,8 @@ namespace AiDwgCore
                 if (!string.IsNullOrEmpty(resolved) && resolved != raw)
                     return CleanMText(resolved);
             }
-            if (raw.IndexOf("\\N", StringComparison.Ordinal) >= 0 ||
-                raw.IndexOf("\\U+", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                raw.IndexOf("%%", StringComparison.Ordinal) >= 0 ||
-                raw.IndexOf('^') >= 0)
-                return CleanMText(raw);
-            try
-            {
-                var p = mt.PlainText;
-                if (!string.IsNullOrWhiteSpace(p)) return p.Trim();
-            }
-            catch { }
+            // Always use CleanMText(raw): ACadSharp's MText.PlainText leaves \T0.9;, \W0.8;, \W0.7;, \W0.500000;
+            // stripped of only the backslash as visible characters ("T0.9;", "W0.8;", ...).
             return CleanMText(raw);
         }
 

@@ -558,6 +558,19 @@ AiWebSearchConfig AiWebTools::loadFromSettings()
     c.ignoreSslErrors = s.value(QStringLiteral("webSearch/ignoreSslErrors"), false).toBool();
     c.searchLanguage = s.value(QStringLiteral("webSearch/searchLanguage"), QStringLiteral("ru")).toString().trimmed().toLower();
     if (c.searchLanguage.isEmpty()) c.searchLanguage = QStringLiteral("ru");
+
+    const QJsonObject policy = AiHostRegistry::host()->loadEnterpriseAdminPolicy();
+    if (policy.contains(QStringLiteral("web_search_allowed")) &&
+        !policy.value(QStringLiteral("web_search_allowed")).toBool(true)) {
+        c.enabled = false;
+    }
+    if (policy.value(QStringLiteral("force_searxng")).toBool(false)) {
+        const QString searxUrl = policy.value(QStringLiteral("searxng_url")).toString().trimmed();
+        if (!searxUrl.isEmpty()) {
+            c.provider = QStringLiteral("searxng");
+            c.customEndpoint = searxUrl;
+        }
+    }
     return c;
 }
 

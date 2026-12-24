@@ -288,6 +288,8 @@ private:
     int detectActiveProjectId() const;
     void sendChatCompletionRequest();
     void updateStagingBar();
+    void updateDeliverablesBar();
+    bool applyDeliverableVersioningAcrossTurns(QList<AiChatFileCard> &newFiles);
     void updateAttachmentsBar();
     void updateTwinStatusUi();
     void showQuickChoices(const QList<AiQuickChoice> &choices,
@@ -518,6 +520,8 @@ private:
     QPointer<AiIfc3dViewerWidget> mEmbeddedIfcViewer;
 
     // Staging / Plan review bar
+    QFrame *mDeliverablesBar = nullptr;
+    QVBoxLayout *mDeliverablesLayout = nullptr;
     QFrame *mStagingBar = nullptr;
     QLabel *mStagingLabel = nullptr;
     QPushButton *mReviewBtn = nullptr;
@@ -678,6 +682,8 @@ private:
     QString mTurnAssistantContent;
     std::shared_ptr<std::atomic_bool> mActiveToolCancelFlag;
     quint64 mActiveToolRunToken = 0;
+    quint64 mPreviewRunToken = 0;
+    QString mActivePreviewPath;
 
     // Non-blocking async Plan Mode execution state (keeps UI responsive with live progress)
     bool mApplyingPlan = false;

@@ -136,6 +136,7 @@ private:
 
     QTemporaryDir *mTempDir = nullptr;
     QHash<QString, CachedActionVisuals> mVisualCache;
+    quint64 mVisualLoadGen = 0;
     CachedActionVisuals mCurrentVisuals;
     int mCurrentSheetIdx = 0;
 

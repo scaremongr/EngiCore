@@ -89,6 +89,13 @@
 #include <QThread>
 #include <QUuid>
 #include <QtTest>
+#include <QAbstractSpinBox>
+#include <QComboBox>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QTabWidget>
+#include <QToolButton>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -332,6 +339,9 @@ void testNat01To06NativeCadTools();
     void testCodexCliUsageNormalizationAndCompactPrompt();
     void testCompactorPinsOriginalUserBriefAcrossRepeatedCompactions();
     void testDirtyKeyNormalizationAndEmptyOfficeRefusal();
+    void testUniversalWordFormattingAndEditing();
+    void testCorporateProfilesMergeAndPersistence();
+    void testSettingsDialogResponsiveLayout();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -15472,6 +15482,522 @@ void tst_AiCore::testDirtyKeyNormalizationAndEmptyOfficeRefusal()
         });
         QVERIFY2(resIntro.value(QStringLiteral("ok")).toBool(), qPrintable(resIntro.value(QStringLiteral("error")).toString()));
     }
+}
+
+void tst_AiCore::testUniversalWordFormattingAndEditing()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto assertChildOrder = [](const QDomElement &parent, const QStringList &order, const QString &label) -> bool {
+        int prev = -1;
+        for (QDomElement ch = parent.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+            const int idx = order.indexOf(ch.tagName());
+            if (idx < 0) continue;
+            if (idx < prev) {
+                qWarning() << "Out-of-order XML tag in" << label << ":" << ch.tagName() << "after index" << prev;
+                return false;
+            }
+            prev = idx;
+        }
+        return true;
+    };
+
+    const QStringList rPrOrder = {
+        QStringLiteral("w:rStyle"), QStringLiteral("w:rFonts"), QStringLiteral("w:b"), QStringLiteral("w:bCs"),
+        QStringLiteral("w:i"), QStringLiteral("w:iCs"), QStringLiteral("w:caps"), QStringLiteral("w:smallCaps"),
+        QStringLiteral("w:strike"), QStringLiteral("w:dstrike"), QStringLiteral("w:color"), QStringLiteral("w:sz"),
+        QStringLiteral("w:szCs"), QStringLiteral("w:highlight"), QStringLiteral("w:u"), QStringLiteral("w:shd"),
+        QStringLiteral("w:vertAlign")
+    };
+    const QStringList pPrOrder = {
+        QStringLiteral("w:pStyle"), QStringLiteral("w:keepNext"), QStringLiteral("w:keepLines"),
+        QStringLiteral("w:pageBreakBefore"), QStringLiteral("w:pBdr"), QStringLiteral("w:shd"),
+        QStringLiteral("w:spacing"), QStringLiteral("w:ind"), QStringLiteral("w:jc"),
+        QStringLiteral("w:outlineLvl"), QStringLiteral("w:rPr"), QStringLiteral("w:sectPr")
+    };
+
+    // 1. Create a universal non-GOST Word document (doc_type='standard' => no GOST frame by default)
+    const QString univPath = tmp.filePath(QStringLiteral("universal_report.docx"));
+    const QJsonObject buildRes = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+        {QStringLiteral("output_path"), univPath},
+        {QStringLiteral("doc_type"), QStringLiteral("standard")},
+        {QStringLiteral("title"), QStringLiteral("Универсальный отчёт")},
+        {QStringLiteral("default_font"), QStringLiteral("Calibri")},
+        {QStringLiteral("default_font_size_pt"), 11.0},
+        {QStringLiteral("default_color"), QStringLiteral("#222222")},
+        {QStringLiteral("heading_color"), QStringLiteral("#1F4E79")},
+        {QStringLiteral("margins_mm"), QJsonObject{{QStringLiteral("top"), 15}, {QStringLiteral("bottom"), 15}, {QStringLiteral("left"), 20}, {QStringLiteral("right"), 12}}},
+        {QStringLiteral("header_text"), QStringLiteral("Отчёт за Q4")},
+        {QStringLiteral("footer_text"), QStringLiteral("Конфиденциально")},
+        {QStringLiteral("page_numbers"), true},
+        {QStringLiteral("blocks"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("heading")}, {QStringLiteral("level"), 1}, {QStringLiteral("text"), QStringLiteral("Итоги квартала")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("heading")}, {QStringLiteral("level"), 2}, {QStringLiteral("text"), QStringLiteral("Ключевые акценты")}},
+            QJsonObject{
+                {QStringLiteral("type"), QStringLiteral("paragraph")},
+                {QStringLiteral("align"), QStringLiteral("left")},
+                {QStringLiteral("line_spacing"), 1.3},
+                {QStringLiteral("space_after_pt"), 8},
+                {QStringLiteral("runs"), QJsonArray{
+                    QJsonObject{{QStringLiteral("text"), QStringLiteral("Обычный ")}, {QStringLiteral("font_name"), QStringLiteral("Arial")}},
+                    QJsonObject{{QStringLiteral("text"), QStringLiteral("важный")}, {QStringLiteral("bold"), true}, {QStringLiteral("color"), QStringLiteral("красный")}, {QStringLiteral("highlight"), QStringLiteral("желтый")}},
+                    QJsonObject{{QStringLiteral("text"), QStringLiteral(" и ")}, {QStringLiteral("italic"), true}},
+                    QJsonObject{{QStringLiteral("text"), QStringLiteral("подчёркнутый")}, {QStringLiteral("underline"), QStringLiteral("double")}, {QStringLiteral("highlight"), QStringLiteral("#FFE699")}},
+                    QJsonObject{{QStringLiteral("text"), QStringLiteral(" ")}, {QStringLiteral("strike"), true}},
+                    QJsonObject{{QStringLiteral("text"), QStringLiteral("ссылка")}, {QStringLiteral("url"), QStringLiteral("https://example.com")}}
+                }}
+            },
+            QJsonObject{
+                {QStringLiteral("type"), QStringLiteral("paragraph")},
+                {QStringLiteral("text"), QStringLiteral("Проверка {color:#C00000}красного{/color} и {bg:yellow}маркера{/bg} с ++линией++.")}
+            },
+            QJsonObject{
+                {QStringLiteral("type"), QStringLiteral("callout")},
+                {QStringLiteral("title"), QStringLiteral("Примечание")},
+                {QStringLiteral("text"), QStringLiteral("Блок с левой полосой и заливкой.")}
+            },
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("divider")}, {QStringLiteral("color"), QStringLiteral("#1F4E79")}},
+            QJsonObject{
+                {QStringLiteral("type"), QStringLiteral("table")},
+                {QStringLiteral("headers"), QJsonArray{QStringLiteral("Параметр"), QStringLiteral("Статус")}},
+                {QStringLiteral("header_fill"), QStringLiteral("#1F4E79")},
+                {QStringLiteral("header_text_color"), QStringLiteral("#FFFFFF")},
+                {QStringLiteral("stripe_fill"), QStringLiteral("#F2F6FC")},
+                {QStringLiteral("border_color"), QStringLiteral("#BFBFBF")},
+                {QStringLiteral("rows"), QJsonArray{
+                    QJsonArray{
+                        QStringLiteral("Бюджет"),
+                        QJsonObject{{QStringLiteral("text"), QStringLiteral("В норме")}, {QStringLiteral("color"), QStringLiteral("#008000")}, {QStringLiteral("bold"), true}, {QStringLiteral("v_align"), QStringLiteral("bottom")}}
+                    },
+                    QJsonArray{
+                        QJsonObject{{QStringLiteral("runs"), QJsonArray{
+                            QJsonObject{{QStringLiteral("text"), QStringLiteral("Срок: ")}, {QStringLiteral("bold"), true}},
+                            QJsonObject{{QStringLiteral("text"), QStringLiteral("риск")}, {QStringLiteral("highlight"), QStringLiteral("red")}, {QStringLiteral("color"), QStringLiteral("white")}}
+                        }}},
+                        QStringLiteral("Проверить")
+                    }
+                }}
+            }
+        }}
+    });
+    QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(), qPrintable(buildRes.value(QStringLiteral("error")).toString()));
+    QCOMPARE(buildRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("gost_frame")).toBool(true), false);
+
+    // Inspect created OOXML package
+    {
+        AiOoxmlWorkDir uz(QStringLiteral("univ_word_chk1"));
+        QVERIFY(uz.isValid());
+        QString err;
+        QVERIFY2(AiCadOfficeEngine::extractZipToDir(univPath, uz.path(), &err), qPrintable(err));
+
+        QFile stylesF(uz.path() + QStringLiteral("/word/styles.xml"));
+        QVERIFY(stylesF.open(QIODevice::ReadOnly));
+        const QString stylesXml = QString::fromUtf8(stylesF.readAll());
+        QVERIFY(stylesXml.contains(QStringLiteral("Calibri")));
+        QVERIFY(stylesXml.contains(QStringLiteral("1F4E79")));
+
+        QFile docF(uz.path() + QStringLiteral("/word/document.xml"));
+        QVERIFY(docF.open(QIODevice::ReadOnly));
+        const QByteArray docBytes = docF.readAll();
+        const QString docXml = QString::fromUtf8(docBytes);
+        QVERIFY(!docXml.contains(QStringLiteral("<w:pgBorders")));
+        QVERIFY(docXml.contains(QStringLiteral("w:rFonts w:ascii=\"Arial\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:color w:val=\"FF0000\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:highlight w:val=\"yellow\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:u w:val=\"double\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:fill=\"FFE699\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:hyperlink r:id=\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:color w:val=\"C00000\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:u w:val=\"single\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:vAlign w:val=\"bottom\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:fill=\"F2F6FC\"")));
+
+        QVERIFY(QFileInfo::exists(uz.path() + QStringLiteral("/word/header1.xml")));
+        QVERIFY(QFileInfo::exists(uz.path() + QStringLiteral("/word/footer2.xml")));
+        QFile ftrF(uz.path() + QStringLiteral("/word/footer2.xml"));
+        QVERIFY(ftrF.open(QIODevice::ReadOnly));
+        QVERIFY(QString::fromUtf8(ftrF.readAll()).contains(QStringLiteral("NUMPAGES")));
+
+        QFile relsF(uz.path() + QStringLiteral("/word/_rels/document.xml.rels"));
+        QVERIFY(relsF.open(QIODevice::ReadOnly));
+        QVERIFY(QString::fromUtf8(relsF.readAll()).contains(QStringLiteral("TargetMode=\"External\"")));
+
+        QDomDocument ddom;
+        QVERIFY(ddom.setContent(docBytes));
+        const QDomNodeList rPrs = ddom.elementsByTagName(QStringLiteral("w:rPr"));
+        for (int i = 0; i < rPrs.count(); ++i) QVERIFY(assertChildOrder(rPrs.at(i).toElement(), rPrOrder, QStringLiteral("build rPr")));
+        const QDomNodeList pPrs = ddom.elementsByTagName(QStringLiteral("w:pPr"));
+        for (int i = 0; i < pPrs.count(); ++i) QVERIFY(assertChildOrder(pPrs.at(i).toElement(), pPrOrder, QStringLiteral("build pPr")));
+    }
+
+    // 2. inspect_word_structure returns default_font and per-paragraph formatting summary
+    const QJsonObject inspRes = AiWordProEngine::inspectWordStructure(QJsonObject{
+        {QStringLiteral("file_path"), univPath},
+        {QStringLiteral("include_formatting"), true}
+    });
+    QVERIFY2(inspRes.value(QStringLiteral("ok")).toBool(), qPrintable(inspRes.value(QStringLiteral("error")).toString()));
+    const QJsonObject insp = inspRes.value(QStringLiteral("result")).toObject();
+    QCOMPARE(insp.value(QStringLiteral("default_font")).toString(), QStringLiteral("Calibri"));
+    QCOMPARE(insp.value(QStringLiteral("default_font_size_pt")).toDouble(), 11.0);
+    bool sawFormattedPara = false;
+    for (const QJsonValue &ev : insp.value(QStringLiteral("elements")).toArray()) {
+        const QJsonObject fo = ev.toObject().value(QStringLiteral("formatting")).toObject();
+        if (fo.value(QStringLiteral("highlights")).toArray().contains(QStringLiteral("yellow")) &&
+            fo.value(QStringLiteral("colors")).toArray().contains(QStringLiteral("FF0000"))) {
+            sawFormattedPara = true;
+        }
+    }
+    QVERIFY(sawFormattedPara);
+
+    // 3. In-place formatting edits via edit_word_document (NO text changes -> must NOT trip no_effective_changes!)
+    const QString editedPath = tmp.filePath(QStringLiteral("universal_edited.docx"));
+    const QJsonObject editRes = AiCadOfficeEngine::editWordDocument(QJsonObject{
+        {QStringLiteral("file_path"), univPath},
+        {QStringLiteral("output_path"), editedPath},
+        {QStringLiteral("format_text"), QJsonArray{
+            // Cross-run match spanning "Обычный " + "важный"
+            QJsonObject{
+                {QStringLiteral("match"), QStringLiteral("ный важ")},
+                {QStringLiteral("color"), QStringLiteral("#0000FF")},
+                {QStringLiteral("highlight"), QStringLiteral("cyan")},
+                {QStringLiteral("font_name"), QStringLiteral("Consolas")},
+                {QStringLiteral("font_size_pt"), 13}
+            },
+            // Single-run highlight with arbitrary hex fallback -> w:shd
+            QJsonObject{
+                {QStringLiteral("paragraph_match"), QStringLiteral("левой полосой")},
+                {QStringLiteral("match"), QStringLiteral("левой")},
+                {QStringLiteral("highlight"), QStringLiteral("#D9EAD3")},
+                {QStringLiteral("underline"), QStringLiteral("single")},
+                {QStringLiteral("bold"), true}
+            }
+        }},
+        {QStringLiteral("format_paragraphs"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("paragraph_match"), QStringLiteral("Ключевые акценты")},
+                {QStringLiteral("align"), QStringLiteral("center")},
+                {QStringLiteral("shading"), QStringLiteral("#E8EEF5")},
+                {QStringLiteral("space_before_pt"), 12},
+                {QStringLiteral("border"), QStringLiteral("bottom")}
+            }
+        }},
+        {QStringLiteral("edit_table_cells"), QJsonArray{
+            // Style-only cell edit (no text key!)
+            QJsonObject{
+                {QStringLiteral("table_index"), 0},
+                {QStringLiteral("row"), 1},
+                {QStringLiteral("col"), 0},
+                {QStringLiteral("fill"), QStringLiteral("#FFF2CC")},
+                {QStringLiteral("color"), QStringLiteral("красный")},
+                {QStringLiteral("bold"), true}
+            }
+        }},
+        {QStringLiteral("format_table"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("table_index"), 0},
+                {QStringLiteral("border_style"), QStringLiteral("double")},
+                {QStringLiteral("border_color"), QStringLiteral("#1F4E79")},
+                {QStringLiteral("cell_padding_mm"), 2.0}
+            }
+        }},
+        {QStringLiteral("page_setup"), QJsonObject{
+            {QStringLiteral("paper_size"), QStringLiteral("Letter")},
+            {QStringLiteral("orientation"), QStringLiteral("landscape")},
+            {QStringLiteral("columns"), 2}
+        }},
+        {QStringLiteral("headers_footers"), QJsonObject{
+            {QStringLiteral("header_text"), QStringLiteral("Обновлённый колонтитул")},
+            {QStringLiteral("footer_text"), QStringLiteral("Страница")},
+            {QStringLiteral("page_numbers"), true}
+        }}
+    });
+    QVERIFY2(editRes.value(QStringLiteral("ok")).toBool(), qPrintable(editRes.value(QStringLiteral("error")).toString()));
+    const QJsonObject er = editRes.value(QStringLiteral("result")).toObject();
+    QCOMPARE(er.value(QStringLiteral("no_effective_changes")).toBool(true), false);
+    QCOMPARE(er.value(QStringLiteral("edited")).toBool(false), true);
+    QVERIFY(er.value(QStringLiteral("text_runs_formatted")).toInt() >= 3);
+    QVERIFY(er.value(QStringLiteral("paragraphs_formatted")).toInt() >= 1);
+    QVERIFY(er.value(QStringLiteral("tables_formatted")).toInt() >= 1);
+    QVERIFY(er.value(QStringLiteral("page_setup_updated")).toInt() >= 2);
+    QVERIFY(er.value(QStringLiteral("cells_edited")).toInt() >= 1);
+
+    // Verify edited OOXML integrity & strict child ordering
+    {
+        AiOoxmlWorkDir uz(QStringLiteral("univ_word_chk2"));
+        QVERIFY(uz.isValid());
+        QString err;
+        QVERIFY2(AiCadOfficeEngine::extractZipToDir(editedPath, uz.path(), &err), qPrintable(err));
+
+        QFile docF(uz.path() + QStringLiteral("/word/document.xml"));
+        QVERIFY(docF.open(QIODevice::ReadOnly));
+        const QByteArray docBytes = docF.readAll();
+        const QString docXml = QString::fromUtf8(docBytes);
+
+        // Verify cross-run split worked cleanly and kept full text intact
+        QVERIFY(docXml.contains(QStringLiteral("w:highlight w:val=\"cyan\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:ascii=\"Consolas\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:fill=\"D9EAD3\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:fill=\"E8EEF5\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:fill=\"FFF2CC\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:val=\"double\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:cols w:num=\"2\"")));
+        QVERIFY(docXml.contains(QStringLiteral("w:orient=\"landscape\"")));
+
+        QDomDocument ddom;
+        QVERIFY(ddom.setContent(docBytes));
+        const QDomNodeList rPrs = ddom.elementsByTagName(QStringLiteral("w:rPr"));
+        for (int i = 0; i < rPrs.count(); ++i) QVERIFY(assertChildOrder(rPrs.at(i).toElement(), rPrOrder, QStringLiteral("edited rPr")));
+        const QDomNodeList pPrs = ddom.elementsByTagName(QStringLiteral("w:pPr"));
+        for (int i = 0; i < pPrs.count(); ++i) QVERIFY(assertChildOrder(pPrs.at(i).toElement(), pPrOrder, QStringLiteral("edited pPr")));
+
+        QFile hdrF(uz.path() + QStringLiteral("/word/header_ai.xml"));
+        QVERIFY(hdrF.open(QIODevice::ReadOnly));
+        QVERIFY(QString::fromUtf8(hdrF.readAll()).contains(QStringLiteral("Обновлённый колонтитул")));
+
+        // Verify paragraph full plain text wasn't corrupted by cross-run split
+        const QJsonObject rdRes = AiCadOfficeEngine::readDocumentContent(QJsonObject{{QStringLiteral("file_path"), editedPath}});
+        QVERIFY(rdRes.value(QStringLiteral("ok")).toBool());
+        QStringList paraTexts;
+        for (const QJsonValue &pv : rdRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("paragraphs")).toArray()) {
+            paraTexts.append(pv.toString());
+        }
+        const QString fullText = paraTexts.join(QLatin1Char('\n'));
+        QVERIFY2(fullText.contains(QStringLiteral("Обычный важный")), qPrintable(fullText));
+        QVERIFY2(fullText.contains(QStringLiteral("левой полосой")), qPrintable(fullText));
+    }
+}
+
+void tst_AiCore::testCorporateProfilesMergeAndPersistence()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+    QSettings s(tmpDir.filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+
+    // 1. User has one personal profile
+    AiProviderProfile personal;
+    personal.id = QStringLiteral("my_ollama");
+    personal.displayName = QStringLiteral("Мой Ollama");
+    personal.provider = AiProviderType::Ollama;
+    personal.baseUrl = QStringLiteral("http://localhost:11434/v1");
+    personal.model = QStringLiteral("qwen3:8b");
+    personal.apiKey = QStringLiteral("personal-key-123");
+
+    QList<AiProviderProfile> list = { personal };
+    int activeIdx = 0;
+    int helperIdx = -1;
+
+    // 2. Admin publishes two corporate profiles: one with shared key, one keyless
+    const QJsonObject policy{
+        {QStringLiteral("corporate_profiles"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("corp_shared_or")},
+                {QStringLiteral("display_name"), QStringLiteral("Корп OpenRouter")},
+                {QStringLiteral("provider"), static_cast<int>(AiProviderType::OpenRouter)},
+                {QStringLiteral("base_url"), QStringLiteral("https://openrouter.ai/api/v1")},
+                {QStringLiteral("api_key"), QStringLiteral("sk-admin-secret-999")},
+                {QStringLiteral("model"), QStringLiteral("anthropic/claude-sonnet-4.5")},
+                {QStringLiteral("vision"), true}
+            },
+            QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("corp_keyless")},
+                {QStringLiteral("display_name"), QStringLiteral("Корп DeepSeek")},
+                {QStringLiteral("provider"), static_cast<int>(AiProviderType::DeepSeek)},
+                {QStringLiteral("base_url"), QStringLiteral("https://api.deepseek.com/v1")},
+                {QStringLiteral("api_key"), QString()},
+                {QStringLiteral("model"), QStringLiteral("deepseek-chat")},
+                {QStringLiteral("vision"), false}
+            }
+        }}
+    };
+
+    AiSettingsDialog::mergeCorporateProfiles(list, activeIdx, helperIdx, &s, policy);
+    QCOMPARE(list.size(), 3);
+    QVERIFY(list[0].isCorporate);
+    QVERIFY(list[0].hasCorporateApiKey);
+    QCOMPARE(list[0].id, QStringLiteral("corp_shared_or"));
+    QCOMPARE(list[0].apiKey, QStringLiteral("sk-admin-secret-999"));
+    QVERIFY(AiSettingsDialog::isProfileReadyForChat(list[0]));
+
+    QVERIFY(list[1].isCorporate);
+    QVERIFY(!list[1].hasCorporateApiKey);
+    QCOMPARE(list[1].id, QStringLiteral("corp_keyless"));
+
+    // Personal profile kept intact and remains active
+    QVERIFY(!list[2].isCorporate);
+    QCOMPARE(list[2].id, QStringLiteral("my_ollama"));
+    QCOMPARE(activeIdx, 2);
+
+    // 3. User switches active profile to corporate shared profile and supplies own key for keyless corporate profile
+    list[1].apiKey = QStringLiteral("user-own-deepseek-key");
+    activeIdx = 0;
+    AiSettingsDialog::saveProfilesToSettings(s, list, activeIdx, helperIdx);
+    s.sync();
+
+    // Shared corporate key MUST NEVER be stored in local user QSettings!
+    const QStringList order = s.value(QStringLiteral("profileOrder")).toStringList();
+    QCOMPARE(order, QStringList{ QStringLiteral("my_ollama") });
+    QVERIFY(!s.contains(QStringLiteral("profile_corp_shared_or/apiKey")));
+    QCOMPARE(s.value(QStringLiteral("activeProfileId")).toString(), QStringLiteral("corp_shared_or"));
+
+    // 4. Reload with same policy: active stays corporate, personal key override restored
+    int reloadActive = -1;
+    int reloadHelper = -1;
+    QList<AiProviderProfile> reloaded = AiSettingsDialog::loadProfilesFromSettings(s, reloadActive, reloadHelper);
+    reloadActive = -1; // Simulate policy arriving after offline loadProfilesFromSettings
+    AiSettingsDialog::mergeCorporateProfiles(reloaded, reloadActive, reloadHelper, &s, policy);
+    QCOMPARE(reloaded.size(), 3);
+    QCOMPARE(reloadActive, 0);
+    QCOMPARE(reloaded[0].id, QStringLiteral("corp_shared_or"));
+    QCOMPARE(reloaded[1].apiKey, QStringLiteral("user-own-deepseek-key"));
+    QCOMPARE(reloaded[2].id, QStringLiteral("my_ollama"));
+
+    // 5. Export strips corporate profiles completely
+    AiSettingsData exportData;
+    exportData.profiles = reloaded;
+    exportData.activeProfileIndex = reloadActive;
+    const QJsonObject exported = AiSettingsDialog::exportConfigToJson(exportData, /*includeSecrets=*/true);
+    QCOMPARE(exported.value(QStringLiteral("profiles")).toArray().size(), 1);
+    QCOMPARE(exported.value(QStringLiteral("profiles")).toArray()[0].toObject().value(QStringLiteral("id")).toString(),
+             QStringLiteral("my_ollama"));
+
+    // 6. Admin removes corporate profiles -> stale corporate profiles disappear, personal stays
+    AiSettingsDialog::mergeCorporateProfiles(reloaded, reloadActive, reloadHelper, &s, QJsonObject{});
+    QCOMPARE(reloaded.size(), 1);
+    QCOMPARE(reloaded[0].id, QStringLiteral("my_ollama"));
+    QCOMPARE(reloadActive, 0);
+
+    // 7. Fresh user with 0 personal profiles auto-selects first corporate profile
+    QList<AiProviderProfile> emptyUser;
+    int freshActive = -1;
+    int freshHelper = -1;
+    AiSettingsDialog::mergeCorporateProfiles(emptyUser, freshActive, freshHelper, nullptr, policy);
+    QCOMPARE(emptyUser.size(), 2);
+    QCOMPARE(freshActive, 0);
+}
+
+void tst_AiCore::testSettingsDialogResponsiveLayout()
+{
+    AiSettingsData data;
+    AiProviderProfile corp;
+    corp.id = QStringLiteral("corp_demo");
+    corp.displayName = QStringLiteral("Корпоративный OpenRouter");
+    corp.provider = AiProviderType::OpenRouter;
+    corp.baseUrl = QStringLiteral("https://openrouter.ai/api/v1");
+    corp.apiKey = QStringLiteral("sk-top-secret-admin-key");
+    corp.model = QStringLiteral("anthropic/claude-sonnet-4.5");
+    corp.isCorporate = true;
+    corp.hasCorporateApiKey = true;
+
+    AiProviderProfile personal;
+    personal.id = QStringLiteral("user_ollama");
+    personal.displayName = QStringLiteral("Локальный Ollama");
+    personal.provider = AiProviderType::Ollama;
+    personal.baseUrl = QStringLiteral("http://localhost:11434/v1");
+    personal.model = QStringLiteral("qwen3:8b");
+
+    data.profiles = { corp, personal };
+    data.activeProfileIndex = 0;
+
+    AiSettingsDialog dlg(data);
+    dlg.resize(700, 500);
+    dlg.show();
+    QTest::qWait(30);
+
+    // Shared corporate API key MUST NOT be placed into QLineEdit text!
+    auto *keyEdit = dlg.findChild<QLineEdit *>(QStringLiteral("aiSettingsApiKeyEdit"));
+    QVERIFY(keyEdit != nullptr);
+    QVERIFY(keyEdit->text().isEmpty());
+    QVERIFY(keyEdit->isReadOnly());
+
+    auto *revealBtn = dlg.findChild<QToolButton *>(QStringLiteral("aiSettingsRevealKeyBtn"));
+    QVERIFY(revealBtn != nullptr);
+    QVERIFY(!revealBtn->isVisible());
+
+    auto *corpBanner = dlg.findChild<QLabel *>(QStringLiteral("aiSettingsCorpBanner"));
+    QVERIFY(corpBanner != nullptr);
+    QVERIFY(corpBanner->isVisible());
+
+    // Bottom bar buttons must have healthy widths and must not overlap at minimum 700x500 size
+    const QStringList bottomNames = {
+        QStringLiteral("aiSettingsConfigMenuBtn"),
+        QStringLiteral("aiSettingsEvalBtn"),
+        QStringLiteral("aiSettingsOkBtn"),
+        QStringLiteral("aiSettingsCancelBtn")
+    };
+    QList<QRect> rects;
+    for (const QString &name : bottomNames) {
+        auto *btn = dlg.findChild<QPushButton *>(name);
+        QVERIFY2(btn != nullptr, qPrintable(name));
+        QVERIFY2(btn->width() >= 48, qPrintable(QStringLiteral("%1 width=%2").arg(name).arg(btn->width())));
+        QVERIFY2(btn->geometry().right() <= dlg.width(), qPrintable(QStringLiteral("%1 clips right").arg(name)));
+        for (const QRect &prev : rects) {
+            QVERIFY2(!prev.intersects(btn->geometry()), qPrintable(QStringLiteral("Overlap involving %1").arg(name)));
+        }
+        rects.append(btn->geometry());
+    }
+
+    // Check that fields on ALL tabs expand to fill available width (never collapse to ~40px!)
+    auto verifyTabFields = [&](int minSingleW, int minSharedW, const char *sizeTag) {
+        auto *tabs = dlg.findChild<QTabWidget *>();
+        QVERIFY(tabs != nullptr);
+        for (int ti = 0; ti < tabs->count(); ++ti) {
+            tabs->setCurrentIndex(ti);
+            QTest::qWait(25);
+            QWidget *page = tabs->widget(ti);
+            QVERIFY(page != nullptr);
+
+            if (ti == 0) {
+                for (const QString &name : {
+                         QStringLiteral("aiSettingsProfileNameEdit"),
+                         QStringLiteral("aiSettingsProviderCombo"),
+                         QStringLiteral("aiSettingsUrlEdit"),
+                         QStringLiteral("aiSettingsApiKeyEdit") }) {
+                    auto *w = dlg.findChild<QWidget *>(name);
+                    QVERIFY2(w != nullptr, qPrintable(name));
+                    QVERIFY2(w->width() >= minSingleW,
+                             qPrintable(QStringLiteral("%1 tab0 %2 width=%3 < %4")
+                                            .arg(QLatin1String(sizeTag), name).arg(w->width()).arg(minSingleW)));
+                }
+            }
+
+            const auto combos = page->findChildren<QComboBox *>();
+            for (QComboBox *cb : combos) {
+                if (!cb->isVisibleTo(page)) continue;
+                const int thresh = cb->isEditable() ? minSharedW : minSingleW;
+                QVERIFY2(cb->width() >= thresh,
+                         qPrintable(QStringLiteral("%1 tab%2 QComboBox(%3) width=%4 < %5")
+                                        .arg(QLatin1String(sizeTag)).arg(ti).arg(cb->objectName()).arg(cb->width()).arg(thresh)));
+            }
+
+            const auto edits = page->findChildren<QLineEdit *>();
+            for (QLineEdit *le : edits) {
+                if (!le->isVisibleTo(page)) continue;
+                // Ignore internal line edits inside editable QComboBox
+                if (qobject_cast<QComboBox *>(le->parentWidget()) ||
+                    qobject_cast<QAbstractSpinBox *>(le->parentWidget())) continue;
+                QVERIFY2(le->width() >= minSharedW,
+                         qPrintable(QStringLiteral("%1 tab%2 QLineEdit(%3) width=%4 < %5")
+                                        .arg(QLatin1String(sizeTag)).arg(ti).arg(le->objectName()).arg(le->width()).arg(minSharedW)));
+            }
+        }
+        tabs->setCurrentIndex(0);
+    };
+
+    // Minimum size 700x500
+    verifyTabFields(180, 120, "700x500");
+
+    // Check normal size 940x660 as well
+    dlg.resize(940, 660);
+    QTest::qWait(30);
+    for (const QString &name : bottomNames) {
+        auto *btn = dlg.findChild<QPushButton *>(name);
+        QVERIFY(btn != nullptr);
+        QVERIFY(btn->width() >= 48);
+    }
+    verifyTabFields(320, 160, "940x660");
+
+    dlg.close();
 }
 
 QTEST_MAIN(tst_AiCore)

@@ -692,6 +692,34 @@ AiProxyConfig AiLlmClient::loadProxyFromSettings()
     cfg.password = AiPrivacyShield::unprotectSecret(s.value("password").toString());
     cfg.bypassList = s.value("bypassList", QStringLiteral("localhost;127.0.0.1;<local>")).toString().trimmed();
     s.endGroup();
+
+    const QJsonObject policy = AiHostRegistry::host()->loadEnterpriseAdminPolicy();
+    const QJsonObject corpProxy = policy.value(QStringLiteral("corporate_proxy")).toObject();
+    if (corpProxy.value(QStringLiteral("forced")).toBool(false) ||
+        corpProxy.value(QStringLiteral("enforced")).toBool(false)) {
+        const QString modeStr = corpProxy.value(QStringLiteral("mode")).toString().trimmed().toLower();
+        if (modeStr == QLatin1String("direct")) {
+            cfg.mode = AiProxyConfig::DirectNoProxy;
+        } else if (modeStr == QLatin1String("manual") || modeStr == QLatin1String("custom")) {
+            cfg.mode = AiProxyConfig::CustomProxy;
+        } else {
+            cfg.mode = AiProxyConfig::SystemAuto;
+        }
+        if (cfg.mode == AiProxyConfig::CustomProxy) {
+            const QString host = corpProxy.value(QStringLiteral("host")).toString().trimmed();
+            const int port = corpProxy.value(QStringLiteral("port")).toInt(0);
+            if (!host.isEmpty()) {
+                cfg.hostPort = (port > 0 && !host.contains(QLatin1Char(':')))
+                    ? QStringLiteral("%1:%2").arg(host).arg(port)
+                    : host;
+            }
+        }
+        const QString bypass = corpProxy.value(QStringLiteral("bypass")).toString().trimmed();
+        if (!bypass.isEmpty()) {
+            cfg.bypassList = bypass;
+        }
+    }
+
     setProxyConfig(cfg);
     return cfg;
 }

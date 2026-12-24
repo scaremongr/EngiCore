@@ -881,27 +881,55 @@ QString AiTranscriptRenderer::renderFileCardsHtml(const QList<AiChatFileCard> &f
         QString primaryHref = QStringLiteral("%1/%2").arg(openPrefix).arg(i);
         if (isCad && !editDwgPrefix.isEmpty()) {
             primaryHref = QStringLiteral("%1/%2").arg(editDwgPrefix).arg(i);
-        } else if ((isCad || isPdf || isOffice || isImg || isIfc) && !previewPrefix.isEmpty()) {
+        } else if (isPdf) {
+            primaryHref = QStringLiteral("%1/%2").arg(openPrefix).arg(i);
+        } else if ((isCad || isOffice || isImg || isIfc) && !previewPrefix.isEmpty()) {
             primaryHref = QStringLiteral("%1/%2").arg(previewPrefix).arg(i);
         }
-        const QString primaryTip = contextualTipForExt(ext);
+        const QString primaryTip = isPdf
+            ? QStringLiteral("Открыть PDF в системном просмотрщике")
+            : contextualTipForExt(ext);
 
         QStringList actionsParts;
-        if (isCad && !editDwgPrefix.isEmpty()) {
-            actionsParts << QStringLiteral("<a href='%1/%2' style='font-weight:bold;'>🎨 В CAD-студии</a>")
-                                .arg(editDwgPrefix).arg(i);
-        }
-        if (isIfc && !previewPrefix.isEmpty()) {
-            actionsParts << QStringLiteral("<a href='%1/%2' style='font-weight:bold;'>🧊 3D-просмотр</a>")
+        if (isPdf) {
+            actionsParts << QStringLiteral("<a href='%1/%2' style='font-weight:bold;'>↗ Открыть PDF</a>")
+                                .arg(openPrefix).arg(i);
+            if (!previewPrefix.isEmpty()) {
+                actionsParts << QStringLiteral("<a href='%1/%2'>👁 Просмотр</a>")
+                                    .arg(previewPrefix).arg(i);
+            }
+        } else if (isCad) {
+            if (!editDwgPrefix.isEmpty()) {
+                actionsParts << QStringLiteral("<a href='%1/%2' style='font-weight:bold;'>🎨 В CAD-студии</a>")
+                                    .arg(editDwgPrefix).arg(i);
+            }
+            if (!previewPrefix.isEmpty()) {
+                actionsParts << QStringLiteral("<a href='%1/%2'>👁 Превью</a>")
+                                    .arg(previewPrefix).arg(i);
+            }
+            actionsParts << QStringLiteral("<a href='%1/%2'>↗ Открыть %3</a>")
+                                .arg(openPrefix).arg(i).arg(ext.toUpper());
+        } else if (isIfc) {
+            if (!previewPrefix.isEmpty()) {
+                actionsParts << QStringLiteral("<a href='%1/%2' style='font-weight:bold;'>🧊 3D-просмотр</a>")
+                                    .arg(previewPrefix).arg(i);
+            }
+            actionsParts << QStringLiteral("<a href='%1/%2'>↗ Открыть IFC</a>")
+                                .arg(openPrefix).arg(i);
+        } else if (isOffice) {
+            if (!previewPrefix.isEmpty()) {
+                actionsParts << QStringLiteral("<a href='%1/%2' style='font-weight:bold;'>👁 Просмотр</a>")
+                                    .arg(previewPrefix).arg(i);
+            }
+            const QString appName = (ext == QLatin1String("xlsx") || ext == QLatin1String("xls"))
+                ? QStringLiteral("Excel")
+                : QStringLiteral("Word");
+            actionsParts << QStringLiteral("<a href='%1/%2'>↗ Открыть %3</a>")
+                                .arg(openPrefix).arg(i).arg(appName);
+        } else if (isImg && !previewPrefix.isEmpty()) {
+            actionsParts << QStringLiteral("<a href='%1/%2'>👁 Превью</a>")
                                 .arg(previewPrefix).arg(i);
-        } else if ((isCad || isPdf || isOffice || isImg) && !previewPrefix.isEmpty()) {
-            const QString lbl = (isCad || isImg) ? QStringLiteral("👁 Превью") : QStringLiteral("👁 Просмотр");
-            const QString styleAttr = (isPdf || isOffice) ? QStringLiteral(" style='font-weight:bold;'") : QString();
-            actionsParts << QStringLiteral("<a href='%1/%2'%3>%4</a>")
-                                .arg(previewPrefix).arg(i).arg(styleAttr, lbl);
-        }
-        if (isCad || isPdf || isOffice || isIfc) {
-            actionsParts << QStringLiteral("<a href='%1/%2'>↗ Приложение</a>").arg(openPrefix).arg(i);
+            actionsParts << QStringLiteral("<a href='%1/%2'>Открыть</a>").arg(openPrefix).arg(i);
         } else {
             actionsParts << QStringLiteral("<a href='%1/%2'>Открыть</a>").arg(openPrefix).arg(i);
         }
@@ -913,19 +941,46 @@ QString AiTranscriptRenderer::renderFileCardsHtml(const QList<AiChatFileCard> &f
             : QStringLiteral("%1 КБ").arg(qMax<qint64>(1, sz / 1024));
         const QString dispName = fc.label.isEmpty() ? fi.fileName() : fc.label;
 
+        QString versionBadge;
+        QString cardStyle;
+        QString linkColor = textCol;
+        if (fc.superseded) {
+            const int v = fc.versionNum > 0 ? fc.versionNum : 1;
+            versionBadge = QStringLiteral(" <span style='color:%1; font-size:86%; border:1px solid %1; padding:0 4px;'>v%2 · устарела</span>")
+                               .arg(mutedCol).arg(v);
+            linkColor = mutedCol;
+            cardStyle = QStringLiteral("margin:3px 0; padding:4px 8px; border:1px dashed %1; background:%2; color:%3; font-size:86%; opacity:0.75;")
+                            .arg(borderCol, dark ? QStringLiteral("#141923") : QStringLiteral("#f8fafc"), mutedCol);
+        } else if (fc.versionNum >= 2) {
+            const QString okBg = dark ? QStringLiteral("#052e16") : QStringLiteral("#dcfce7");
+            const QString okFg = dark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d");
+            const QString okBd = dark ? QStringLiteral("#22c55e") : QStringLiteral("#16a34a");
+            versionBadge = QStringLiteral(" <span style='background:%1; color:%2; font-weight:bold; font-size:86%; padding:0 4px;'>✓ v%3 · актуальная</span>")
+                               .arg(okBg, okFg).arg(fc.versionNum);
+            cardStyle = QStringLiteral("margin:3px 0; padding:4px 8px; border:1px solid %1; border-left:3px solid %2; background:%3; color:%4; font-size:88%;")
+                            .arg(borderCol, okBd, bgCol, textCol);
+        } else if (fc.versionNum == 1) {
+            const QString okBd = dark ? QStringLiteral("#22c55e") : QStringLiteral("#16a34a");
+            cardStyle = QStringLiteral("margin:3px 0; padding:4px 8px; border:1px solid %1; border-left:3px solid %2; background:%3; color:%4; font-size:88%;")
+                            .arg(borderCol, okBd, bgCol, textCol);
+        } else {
+            cardStyle = QStringLiteral("margin:3px 0; padding:4px 8px; border:1px solid %1; background:%2; color:%3; font-size:88%;")
+                            .arg(borderCol, bgCol, textCol);
+        }
+
         const QString titleLinkHtml = QStringLiteral(
             "<a href='%1' title='%2' style='color:%3; text-decoration:underline;'>%4 <b>%5</b></a>")
             .arg(primaryHref.toHtmlEscaped(),
                  primaryTip.toHtmlEscaped(),
-                 textCol,
+                 linkColor,
                  icon,
                  dispName.toHtmlEscaped());
 
         out += QStringLiteral(
-            "<div style='margin:3px 0; padding:4px 8px; border:1px solid %1; background:%2; color:%3; font-size:88%;'>"
-            "%4 <span style='color:%5;'>(%6)</span> · %7"
+            "<div style='%1'>"
+            "%2%3 <span style='color:%4;'>(%5)</span> · %6"
             "</div>")
-            .arg(borderCol, bgCol, textCol, titleLinkHtml, mutedCol, sizeStr,
+            .arg(cardStyle, titleLinkHtml, versionBadge, mutedCol, sizeStr,
                  actionsParts.join(QStringLiteral(" · ")));
     }
     return out;

@@ -3046,7 +3046,7 @@ namespace AiDwgCore
                     var mtFont = TrueTypeFontData.ResolveFont(
                         mtStyle.FontFamily, mtStyle.FontFilename,
                         mtStyle.Bold, mtStyle.Italic, out _, plain);
-                    string wrapped = WrapTextIfNeeded(plain, mtEffH, mtWrapW, mtWf, mtFont);
+                    string wrapped = WrapTextIfNeeded(plain, mtEffH, mtWrapW, mtWf, mtFont, mtStyle);
 
                     double sx = Math.Sqrt(xf.M11 * xf.M11 + xf.M21 * xf.M21);
                     double sy = Math.Sqrt(xf.M12 * xf.M12 + xf.M22 * xf.M22);
@@ -3254,7 +3254,7 @@ namespace AiDwgCore
                             var amtFont = TrueTypeFontData.ResolveFont(
                                 amtStyle.FontFamily, amtStyle.FontFilename,
                                 amtStyle.Bold, amtStyle.Italic, out _, attMTextPlain);
-                            string wrappedAtt = WrapTextIfNeeded(attMTextPlain, amtEffH, amtWrapW, amtWf, amtFont);
+                            string wrappedAtt = WrapTextIfNeeded(attMTextPlain, amtEffH, amtWrapW, amtWf, amtFont, amtStyle);
 
                             double sx = Math.Sqrt(xf.M11 * xf.M11 + xf.M21 * xf.M21);
                             double sy = Math.Sqrt(xf.M12 * xf.M12 + xf.M22 * xf.M22);
@@ -5747,17 +5747,28 @@ namespace AiDwgCore
             double capHeight,
             double rectWidth,
             double widthFactor = TextMetrics.DefaultWidthFactor,
-            TrueTypeFontData fontOverride = null)
+            TrueTypeFontData fontOverride = null,
+            TextRenderStyle? style = null)
         {
             if (string.IsNullOrEmpty(plain) || rectWidth <= capHeight * 1.1 || capHeight <= 1e-6)
                 return plain;
 
-            // Avoid re-wrapping if every existing line already fits within rectWidth (with 2% tolerance)
+            ShxFont shxFont = (style.HasValue && !string.IsNullOrWhiteSpace(style.Value.FontFilename))
+                ? ShxFont.TryResolve(style.Value.FontFilename)
+                : null;
+            double MeasureExact(string ln)
+            {
+                if (shxFont != null && shxFont.SupportsText(ln))
+                    return shxFont.MeasureLineWidth(ln, capHeight, widthFactor);
+                return TextMetrics.MeasureLineWidth(ln, capHeight, widthFactor, fontOverride, includeSafetyMargin: false);
+            }
+
+            // Avoid re-wrapping if every existing line already fits within rectWidth (with 4% tolerance)
             var existingLines = plain.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
             bool allFit = true;
             foreach (var l in existingLines)
             {
-                if (TextMetrics.MeasureLineWidth(l, capHeight, widthFactor, fontOverride) > rectWidth * 1.02)
+                if (MeasureExact(l) > rectWidth * 1.04)
                 {
                     allFit = false;
                     break;
@@ -5765,7 +5776,7 @@ namespace AiDwgCore
             }
             if (allFit) return string.Join("\n", existingLines);
 
-            var outLines = TextMetrics.WrapTextToWidth(plain, rectWidth, capHeight, widthFactor, fontOverride);
+            var outLines = TextMetrics.WrapTextToWidth(plain, rectWidth * 1.04, capHeight, widthFactor, fontOverride, includeSafetyMargin: false);
             return string.Join("\n", outLines);
         }
 

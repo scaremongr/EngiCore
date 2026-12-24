@@ -56,6 +56,8 @@ struct AiProviderProfile {
     int contextWindowTokens = 0;           // 0 = auto-detect from model / provider
     int maxOutputTokens = 0;               // 0 = provider default (no explicit output cap)
     int discoveredContextWindowTokens = 0; // cached context_length from provider /models or CLI discovery
+    bool isCorporate = false;              // Provisioned centrally via admin policy (v_ai_admin_policy)
+    bool hasCorporateApiKey = false;       // Shared API key supplied by admin (never shown in plain text or saved locally)
 };
 
 struct AiModelInfo {
