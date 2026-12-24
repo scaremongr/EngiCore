@@ -7071,6 +7071,82 @@ cad.dim(1500, 3500, 5500, 3500, 150);
                 double dy = Math.Abs(w1.BoundingBox.Bottom - w2.BoundingBox.Bottom);
                 Assert(dy < 2.5, $"AutoCAD single-line VerticalHeight MText wrapped! dy={dy:F2}pt");
             }
+
+            // Iteration 9: Lowercase \t0.60; tracking must be recognized by NeedsRichRenderer and stay on 1 line
+            // consistently with PdfVectorCanvas/SkiaCanvas/SvgVectorCanvas (min clamp 0.50, not 0.75).
+            string trkPdfPath = Path.Combine(dir, "width_factor_tracking_rich.pdf");
+            var trkStyle = new TextStyle("STD_TRK") { Width = 1.0, Height = 0.0, Filename = "arial.ttf" };
+            var trkFont = TrueTypeFontData.ResolveFont("Arial", "arial.ttf", false, false, out _, "ВЕНТИЛЯТОР ВЫТЯЖНОЙ В-1");
+            double natTrkW = TextMetrics.MeasureLineWidth("ВЕНТИЛЯТОР ВЫТЯЖНОЙ В-1", 3.5, 1.0, trkFont, includeSafetyMargin: false);
+            double rectBetween060And075 = natTrkW * 0.64; // fits at 	0.60; (0.60*natW), wraps at old clamp 0.75 (0.75*natW)
+            var trkMt = new MText
+            {
+                Value = @"\t0.60;\fArial;ВЕНТИЛЯТОР ВЫТЯЖНОЙ В-1",
+                Style = trkStyle,
+                Height = 3.5,
+                RectangleWidth = rectBetween060And075,
+                InsertPoint = new XYZ(10, 50, 0),
+                AttachmentPoint = AttachmentPointType.TopLeft
+            };
+            Assert(MTextRichRenderer.NeedsRichRenderer(trkMt),
+                "NeedsRichRenderer must recognize lowercase \\t tracking code");
+            var parsedTrk = MTextRichRenderer.Parse(trkMt.Value, trkStyle, 3.5, 1.0, new RgbColor(20, 20, 20), false, false);
+            Assert(parsedTrk.Count == 1 && parsedTrk[0].Runs.Count == 1 && Math.Abs(parsedTrk[0].Runs[0].Tracking - 0.60) < 1e-4,
+                "MTextRichRenderer.Parse must parse lowercase \\t0.60; tracking");
+            var trkPdf = new PdfDocumentBuilder();
+            using (var trkCanvas = new PdfVectorCanvas(trkPdf, new Box2D(0, 0, 210, 80), 210.0, 80.0, 1.0))
+            {
+                int trkDrawn = 0;
+                MTextRichRenderer.DrawRichMText(
+                    trkMt, null, trkCanvas, Xform2D.Identity, new RgbColor(20, 20, 20), false, Box2D.Empty, ref trkDrawn);
+                Assert(trkDrawn == 1, $"Expected tracking MText drawn=1, got {trkDrawn}");
+                trkPdf.AddPage("TRK", 210.0, 80.0, trkCanvas.BuildContentBytes());
+            }
+            trkPdf.Save(trkPdfPath);
+            using (var pdf = UglyToad.PdfPig.PdfDocument.Open(trkPdfPath))
+            {
+                var words = pdf.GetPage(1).GetWords().ToList();
+                var w1 = words.FirstOrDefault(w => w.Text.IndexOf("ВЕНТИЛЯТОР", StringComparison.OrdinalIgnoreCase) >= 0);
+                var w2 = words.FirstOrDefault(w => w.Text.IndexOf("В-1", StringComparison.OrdinalIgnoreCase) >= 0);
+                Assert(w1 != null && w2 != null, $"Missing tracking words in PDF. Found: {string.Join("|", words.Select(x => x.Text))}");
+                double dy = Math.Abs(w1.BoundingBox.Bottom - w2.BoundingBox.Bottom);
+                Assert(dy < 2.5, $"Lowercase \\t0.60; tracking MText wrapped onto 2 lines! dy={dy:F2}pt");
+            }
+
+            // Iteration 9: Rich TableEntity cell with maxFitHeight must auto-fit vertically without spilling outside cell bounds.
+            string cellPdfPath = Path.Combine(dir, "width_factor_rich_cell_fit.pdf");
+            var cellMt = new MText
+            {
+                Value = @"\W0.8;\fArial;ДЛИННОЕ НАИМЕНОВАНИЕ ОБОРУДОВАНИЯ В ЯЧЕЙКЕ ТАБЛИЦЫ",
+                Style = new TextStyle("STD_CELL") { Width = 1.0, Height = 0.0, Filename = "arial.ttf" },
+                Height = 3.5,
+                RectangleWidth = 34.0,
+                InsertPoint = new XYZ(10, 40, 0),
+                AttachmentPoint = AttachmentPointType.MiddleLeft
+            };
+            const double maxCellH = 8.0; // world units -> ~22.68 pt on 1:1 mm canvas
+            var cellPdf = new PdfDocumentBuilder();
+            using (var cellCanvas = new PdfVectorCanvas(cellPdf, new Box2D(0, 0, 120, 80), 120.0, 80.0, 1.0))
+            {
+                int cellDrawn = 0;
+                MTextRichRenderer.DrawRichMText(
+                    cellMt, null, cellCanvas, Xform2D.Identity, new RgbColor(20, 20, 20),
+                    false, Box2D.Empty, ref cellDrawn, null, maxFitHeight: maxCellH);
+                Assert(cellDrawn == 1, $"Expected rich cell MText drawn=1, got {cellDrawn}");
+                cellPdf.AddPage("CELL", 120.0, 80.0, cellCanvas.BuildContentBytes());
+            }
+            cellPdf.Save(cellPdfPath);
+            using (var pdf = UglyToad.PdfPig.PdfDocument.Open(cellPdfPath))
+            {
+                var words = pdf.GetPage(1).GetWords().ToList();
+                Assert(words.Count > 0, "Rich cell fit PDF rendered no words!");
+                double minY = words.Min(w => w.BoundingBox.Bottom);
+                double maxY = words.Max(w => w.BoundingBox.Top);
+                double spanPt = maxY - minY;
+                double maxCellPt = maxCellH * (72.0 / 25.4);
+                Assert(spanPt <= maxCellPt * 1.35,
+                    $"Rich cell MText overflowed maxFitHeight! span={spanPt:F2}pt, cell={maxCellPt:F2}pt");
+            }
         }
 
         private static void CheckMoveAliasesAndScriptInPlaceModified(string dir, Action<bool, string> Assert)
