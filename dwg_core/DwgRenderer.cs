@@ -3027,8 +3027,8 @@ namespace AiDwgCore
                         BackgroundFillFlags = mt.BackgroundFillFlags,
                         BackgroundColor = mt.BackgroundColor,
                         BackgroundScale = mt.BackgroundScale,
-                        HorizontalWidth = mt.HorizontalWidth,
-                        VerticalHeight = mt.VerticalHeight,
+                        HorizontalWidth = mt.HorizontalWidth * annoMul,
+                        VerticalHeight = mt.VerticalHeight * annoMul,
                         RectangleHeight = mt.RectangleHeight,
                         LineSpacing = mt.LineSpacing
                     };
@@ -4414,7 +4414,9 @@ namespace AiDwgCore
                     string plainForBox = DwgHelpers.CleanMText(evaluated);
                     var ts = TextMetrics.ResolveCadTextStyle(effStyle, evaluated, 0.0);
                     var font = TrueTypeFontData.ResolveFont(ts.FontFamily, ts.FontFilename, ts.Bold, ts.Italic, out _, plainForBox);
-                    double wf = effStyle?.Width > 0.05 ? effStyle.Width : 0.85;
+                    double wf = TextMetrics.ExtractInlineWidthFactor(
+                        evaluated,
+                        effStyle?.Width > 0.05 ? effStyle.Width : TextMetrics.DefaultWidthFactor);
                     var obb = TextMetrics.ComputeTextObb(
                         plainForBox,
                         xf.Apply(ctx.TextLocation.X, ctx.TextLocation.Y),
@@ -5054,7 +5056,7 @@ namespace AiDwgCore
                         fakeMt.Style = cellTs;
                     if (MTextRichRenderer.NeedsRichRenderer(fakeMt))
                     {
-                        MTextRichRenderer.DrawRichMText(fakeMt, cellTs, canvas, tblXf, txtCol, _monochromePlotActive, viewFilter, ref drawn);
+                        MTextRichRenderer.DrawRichMText(fakeMt, cellTs, canvas, tblXf, txtCol, _monochromePlotActive, viewFilter, ref drawn, null, availH);
                         continue;
                     }
 

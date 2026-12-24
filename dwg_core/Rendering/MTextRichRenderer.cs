@@ -122,7 +122,9 @@ namespace AiDwgCore.Rendering
                     case 'W':
                     case 'w':
                     case 'T':
+                    case 't':
                     case 'Q':
+                    case 'q':
                         return true;
                     case 'f':
                     case 'F':
@@ -349,12 +351,14 @@ namespace AiDwgCore.Rendering
                                 i = semi + 1;
                                 continue;
                             case 'T':
+                            case 't':
                                 FlushBuf();
                                 if (double.TryParse(payload.Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double trk) && trk >= 0.5 && trk <= 4.0)
                                     state.Tracking = trk;
                                 i = semi + 1;
                                 continue;
                             case 'Q':
+                            case 'q':
                                 FlushBuf();
                                 if (double.TryParse(payload.Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double qDeg))
                                     state.ObliqueRad = qDeg * Math.PI / 180.0;
@@ -591,7 +595,7 @@ namespace AiDwgCore.Rendering
             }
             if (string.IsNullOrEmpty(run.Text)) return 0.0;
             double w = MeasureTextWidth(run.Text, run.CapHeight, run.WidthFactor, run.Style, run.ResolvedFont);
-            return w * Math.Max(0.75, Math.Min(2.5, run.Tracking));
+            return w * Math.Max(0.5, Math.Min(2.5, run.Tracking));
         }
 
         private static MTextRun CloneRunWithText(MTextRun src, string text)
@@ -649,7 +653,8 @@ namespace AiDwgCore.Rendering
                     foreach (var tok in words)
                     {
                         string cand = chunk.ToString() + tok;
-                        double candW = MeasureTextWidth(cand, run.CapHeight, run.WidthFactor, run.Style, run.ResolvedFont) * run.Tracking;
+                        double clampedTrk = Math.Max(0.5, Math.Min(2.5, run.Tracking));
+                        double candW = MeasureTextWidth(cand, run.CapHeight, run.WidthFactor, run.Style, run.ResolvedFont) * clampedTrk;
                         if (cur.Width + candW <= wrapWidth * 1.04 || (cur.Runs.Count == 0 && chunk.Length == 0))
                         {
                             chunk.Append(tok);
@@ -711,7 +716,8 @@ namespace AiDwgCore.Rendering
             bool monochrome,
             Box2D viewFilter,
             ref int drawn,
-            double? explicitBaseWidthFactor = null)
+            double? explicitBaseWidthFactor = null,
+            double maxFitHeight = 0.0)
         {
             if (mt == null || string.IsNullOrWhiteSpace(mt.Value)) return;
 
@@ -775,8 +781,56 @@ namespace AiDwgCore.Rendering
                 ? TextMetrics.DefaultLineSpacing * mt.LineSpacing
                 : TextMetrics.DefaultLineSpacing;
 
+            double ComputeTotalH(List<VisualLine> list)
+            {
+                double h = 0.0;
+                for (int i = 0; i < list.Count; i++)
+                    h += (i < list.Count - 1) ? list[i].MaxCapHeight * lsFactor : list[i].MaxCapHeight;
+                return h;
+            }
+
+            double totalH = ComputeTotalH(vLines);
+            if (maxFitHeight > 1e-4 && totalH > maxFitHeight * 1.02)
+            {
+                // First try modest horizontal WidthFactor compression to avoid extra wrap lines while preserving height
+                if (wrapW > baseH * 1.1)
+                {
+                    double[] wfSteps = { 0.85, 0.70 / 0.85 };
+                    foreach (double stepMul in wfSteps)
+                    {
+                        foreach (var p in paragraphs)
+                        {
+                            foreach (var r in p.Runs)
+                            {
+                                r.WidthFactor = Math.Max(0.15, r.WidthFactor * stepMul);
+                                r.MeasuredWidth = MeasureRunWidth(r);
+                            }
+                        }
+                        vLines = LayoutParagraphs(paragraphs, wrapW, baseH);
+                        totalH = ComputeTotalH(vLines);
+                        if (totalH <= maxFitHeight * 1.02) break;
+                    }
+                }
+                // If still taller than the cell, proportionally scale down CapHeight so text never bleeds outside borders
+                if (totalH > maxFitHeight * 1.02 && totalH > 1e-6)
+                {
+                    double hScale = Math.Max(0.45, (maxFitHeight / totalH) * 0.95);
+                    double effBaseH = Math.Max(0.8, baseH * hScale);
+                    foreach (var p in paragraphs)
+                    {
+                        foreach (var r in p.Runs)
+                        {
+                            r.CapHeight = Math.Max(0.8, r.CapHeight * hScale);
+                            r.MeasuredWidth = MeasureRunWidth(r);
+                        }
+                    }
+                    vLines = LayoutParagraphs(paragraphs, wrapW, effBaseH);
+                    if (vLines.Count == 0) return;
+                }
+            }
+
             double maxLineW = 0.0;
-            double totalH = 0.0;
+            totalH = 0.0;
             var lineTopOffsets = new double[vLines.Count];
             for (int li = 0; li < vLines.Count; li++)
             {

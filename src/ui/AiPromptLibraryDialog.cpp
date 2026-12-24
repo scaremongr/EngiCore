@@ -499,7 +499,7 @@ void AiPromptLibraryDialog::populateEditor(const AiSharedPromptItem &item, bool 
     if (isNew) {
         mMetaLabel->setText(tr("Новый сценарий — заполните поля и нажмите «Сохранить»."));
     } else if (isBuiltIn) {
-        mMetaLabel->setText(tr("Базовый встроенный сценарий (только чтение). Нажмите «Дублировать», чтобы создать свою или общую копию."));
+        mMetaLabel->setText(tr("Базовый встроенный сценарий (только чтение). Нажмите «Копия», чтобы создать свою или общую копию."));
     } else {
         const QString who = !item.authorName.isEmpty() ? item.authorName : item.authorLogin;
         QStringList meta;
@@ -649,6 +649,8 @@ void AiPromptLibraryDialog::onImportJsonClicked()
                ? doc.object().value(QStringLiteral("prompts")).toArray()
                : doc.object().value(QStringLiteral("workflows")).toArray());
     int imported = 0;
+    int failed = 0;
+    QString firstErr;
     for (const QJsonValue &v : arr) {
         const QJsonObject o = v.toObject();
         const QString title = o.value(QStringLiteral("title")).toString().trimmed();
@@ -662,13 +664,23 @@ void AiPromptLibraryDialog::onImportJsonClicked()
         it.isShared = o.value(QStringLiteral("scope")).toString(QStringLiteral("personal")) == QLatin1String("shared");
         it.isPinned = o.value(QStringLiteral("is_pinned")).toBool(true);
         it.promptText = text;
-        if (AiHostRegistry::host()->saveSharedPrompt(it, nullptr)) {
+        QString saveErr;
+        if (AiHostRegistry::host()->saveSharedPrompt(it, &saveErr)) {
             ++imported;
+        } else {
+            ++failed;
+            if (firstErr.isEmpty() && !saveErr.isEmpty()) firstErr = saveErr;
         }
     }
     reloadFromStorage();
     emit libraryChanged();
-    QMessageBox::information(this, tr("Импорт завершён"), tr("Импортировано промптов: %1").arg(imported));
+    if (failed > 0) {
+        QMessageBox::warning(this, tr("Импорт завершён с ошибками"),
+                             tr("Импортировано промптов: %1 (не удалось: %2 — %3)")
+                                 .arg(imported).arg(failed).arg(firstErr.isEmpty() ? tr("ошибка сохранения") : firstErr));
+    } else {
+        QMessageBox::information(this, tr("Импорт завершён"), tr("Импортировано промптов: %1").arg(imported));
+    }
 }
 
 void AiPromptLibraryDialog::onInsertClicked()
