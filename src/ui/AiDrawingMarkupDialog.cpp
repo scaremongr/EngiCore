@@ -30,6 +30,7 @@
 #include <QSplitter>
 #include <QTemporaryDir>
 #include <QThread>
+#include <memory>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -171,11 +172,11 @@ bool AiDrawingMarkupDialog::openForDrawing(const QString &filePath,
     }
 
     // Run AiDwgCore scene export on a background thread while pumping paint events so VProject never freezes!
-    QJsonObject resp;
+    auto respBox = std::make_shared<QJsonObject>();
     {
         QEventLoop waitLoop;
-        QThread *worker = QThread::create([&resp, args]() {
-            resp = AiDwgEngine::renderDwgInteractiveScene(args);
+        QThread *worker = QThread::create([respBox, args]() {
+            *respBox = AiDwgEngine::renderDwgInteractiveScene(args);
         });
         QObject::connect(worker, &QThread::finished, &waitLoop, &QEventLoop::quit);
         worker->start();
@@ -183,6 +184,7 @@ bool AiDrawingMarkupDialog::openForDrawing(const QString &filePath,
         worker->wait();
         delete worker;
     }
+    const QJsonObject resp = *respBox;
     QApplication::restoreOverrideCursor();
 
     auto cleanupNow = [&]() {
@@ -2167,15 +2169,16 @@ void AiDrawingMarkupDialog::finalizeAndAccept(bool sendImmediately)
     const QString plotStyle = mMonochrome ? QStringLiteral("monochrome") : QStringLiteral("color");
 
     // Run overview + HD vector zoom crop rendering on a background thread so UI stays responsive
+    QPointer<AiDrawingMarkupDialog> self(this);
     QApplication::setOverrideCursor(Qt::WaitCursor);
-    AiDrawingMarkupSubmission builtSub;
+    auto builtSub = std::make_shared<AiDrawingMarkupSubmission>();
     {
         QEventLoop waitLoop;
         const AiDrawingScene sceneCopy = mScene;
         const QList<AiDrawingMarkupItem> itemsCopy = mItems;
         const QJsonObject extraArgsCopy = mExtraRenderArgs;
-        QThread *worker = QThread::create([&builtSub, sceneCopy, itemsCopy, genNote, normCheck, incVision, outDir, plotStyle, extraArgsCopy]() {
-            builtSub = AiDrawingMarkupExporter::buildSubmission(
+        QThread *worker = QThread::create([builtSub, sceneCopy, itemsCopy, genNote, normCheck, incVision, outDir, plotStyle, extraArgsCopy]() {
+            *builtSub = AiDrawingMarkupExporter::buildSubmission(
                 sceneCopy,
                 itemsCopy,
                 genNote,
@@ -2192,8 +2195,11 @@ void AiDrawingMarkupDialog::finalizeAndAccept(bool sendImmediately)
         worker->wait();
         delete worker;
     }
-    mSubmission = builtSub;
     QApplication::restoreOverrideCursor();
+    if (!self) {
+        return;
+    }
+    mSubmission = *builtSub;
 
     if (!mSubmission.ok) {
         QMessageBox::warning(this, tr("Не удалось сформировать задание"), mSubmission.error);

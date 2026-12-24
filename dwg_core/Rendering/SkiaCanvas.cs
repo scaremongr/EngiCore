@@ -650,7 +650,7 @@ namespace AiDwgCore.Rendering
                 double trk = (textStyle.HasValue && textStyle.Value.Tracking > 0.05)
                     ? Math.Max(0.5, Math.Min(2.5, textStyle.Value.Tracking))
                     : 1.0;
-                float wf = (float)(Math.Max(0.15, Math.Min(3.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor)) * trk);
+                float wf = (float)(Math.Max(0.10, Math.Min(5.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor)) * trk);
                 if (Math.Abs(wf - 1.0f) > 0.02f)
                     _canvas.Scale(wf, 1.0f);
 
@@ -764,7 +764,7 @@ namespace AiDwgCore.Rendering
 
             double pxCap = worldCapHeight * pxPerWorldUnit;
             float emPx = (float)Math.Max(1.2, Math.Min(160.0, pxCap * TextMetrics.CapToEmRatio));
-            float wf = (float)Math.Max(0.45, Math.Min(1.5, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
+            float wf = (float)Math.Max(0.10, Math.Min(5.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
             var lines = text.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
 
             using (var font = CreateGostFont(emPx))

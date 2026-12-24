@@ -32,11 +32,11 @@ namespace AiDwgCore.Core
             RegexOptions.Compiled);
 
         private static readonly Regex MTextHeightRegex = new Regex(
-            @"\\H([0-9]+(?:[.,][0-9]+)?)([xX])?;",
+            @"\\[Hh](\d+(?:[.,]\d+)?|[.,]\d+)([xX])?;",
             RegexOptions.Compiled);
 
         private static readonly Regex MTextWidthRegex = new Regex(
-            @"\\W([0-9]+(?:[.,][0-9]+)?)([xX])?;",
+            @"\\[Ww](\d+(?:[.,]\d+)?|[.,]\d+)([xX])?;",
             RegexOptions.Compiled);
 
         private static readonly Regex MTextObliqueRegex = new Regex(
@@ -188,7 +188,8 @@ namespace AiDwgCore.Core
             out TextRenderStyle style,
             out double effectiveHeight,
             out double effectiveWidthFactor,
-            out double effectiveWrapWidth)
+            out double effectiveWrapWidth,
+            double? fallbackWidthFactor = null)
         {
             string raw = mt?.Value ?? "";
             style = ResolveCadTextStyle(mt?.Style, raw, 0.0);
@@ -198,7 +199,7 @@ namespace AiDwgCore.Core
                 : (mt?.Style != null && mt.Style.Height > 1e-4 ? mt.Style.Height : 2.5);
             effectiveHeight = baseH;
 
-            if (!string.IsNullOrEmpty(raw) && raw.IndexOf("\\H", StringComparison.Ordinal) >= 0)
+            if (!string.IsNullOrEmpty(raw) && raw.IndexOf('\\') >= 0)
             {
                 var hm = MTextHeightRegex.Match(raw);
                 if (hm.Success &&
@@ -212,7 +213,7 @@ namespace AiDwgCore.Core
                 }
             }
 
-            effectiveWidthFactor = ExtractMTextWidthFactor(mt);
+            effectiveWidthFactor = ExtractMTextWidthFactor(mt, fallbackWidthFactor);
 
             if (mt != null && mt.LineSpacing > 0.25 && mt.LineSpacing <= 4.0)
                 style.LineSpacingFactor = Math.Max(0.95, Math.Min(3.5, DefaultLineSpacing * mt.LineSpacing));
@@ -239,7 +240,7 @@ namespace AiDwgCore.Core
             bool includeSafetyMargin = true)
         {
             if (string.IsNullOrEmpty(line) || capHeight <= 1e-9) return 0.0;
-            double wf = Math.Max(0.15, Math.Min(3.0, widthFactor > 0.05 ? widthFactor : DefaultWidthFactor));
+            double wf = Math.Max(0.10, Math.Min(5.0, widthFactor > 0.05 ? widthFactor : DefaultWidthFactor));
             var f = fontOverride ?? SharedFont.Value;
             double margin = includeSafetyMargin ? 1.06 : 1.0;
 
@@ -499,7 +500,7 @@ namespace AiDwgCore.Core
                     else // Fit: keep height, stretch/compress widthFactor precisely to span
                     {
                         worldCapHeight = worldBaseH;
-                        worldWidthFactor = Math.Max(0.15, Math.Min(3.0, baseWf * ratio));
+                        worldWidthFactor = Math.Max(0.10, Math.Min(5.0, baseWf * ratio));
                     }
                     return;
                 }
@@ -519,7 +520,7 @@ namespace AiDwgCore.Core
             worldAnchor = xf.Apply(rawAnchor);
             attachment = GeometryMath2D.MapTextAlignToAttachment(te.HorizontalAlignment, te.VerticalAlignment);
             worldCapHeight = baseH * scaleY;
-            worldWidthFactor = Math.Max(0.15, Math.Min(3.0, baseWf * aspectRatio));
+            worldWidthFactor = Math.Max(0.10, Math.Min(5.0, baseWf * aspectRatio));
             worldRotationRad = xf.ApplyAngle(te.Rotation);
         }
 
@@ -578,27 +579,47 @@ namespace AiDwgCore.Core
         }
 
         /// <summary>
-        /// Extracts inline \W...; width factor override from raw MText if present, else falls back to style/default.
-        /// Supports both absolute (\W0.75;) and relative (\W0.8x;) forms.
+        /// Extracts inline \W...; / \w...; width factor override from raw text if present (including leading-dot
+        /// values like \W.65; and relative multipliers like \W0.8x;), else returns baseWidthFactor.
         /// </summary>
-        public static double ExtractMTextWidthFactor(MText mt)
+        public static double ExtractInlineWidthFactor(string rawText, double baseWidthFactor)
         {
-            double styleWf = (mt?.Style != null && mt.Style.Width > 0.05 && mt.Style.Width <= 3.0)
-                ? mt.Style.Width
+            double baseWf = (baseWidthFactor > 0.05 && baseWidthFactor <= 5.0)
+                ? baseWidthFactor
                 : DefaultWidthFactor;
-            if (mt != null && !string.IsNullOrEmpty(mt.Value))
+            if (!string.IsNullOrEmpty(rawText) && rawText.IndexOf('\\') >= 0)
             {
-                var wm = MTextWidthRegex.Match(mt.Value);
+                var wm = MTextWidthRegex.Match(rawText);
                 if (wm.Success &&
                     double.TryParse(wm.Groups[1].Value.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double wf) &&
-                    wf >= 0.15 && wf <= 3.0)
+                    wf >= 0.05 && wf <= 5.0)
                 {
                     if (wm.Groups[2].Success) // relative multiplier \W0.8x;
-                        return Math.Max(0.15, Math.Min(3.0, styleWf * wf));
-                    return wf;
+                        return Math.Max(0.10, Math.Min(5.0, baseWf * wf));
+                    return Math.Max(0.10, Math.Min(5.0, wf));
                 }
             }
-            return styleWf;
+            return Math.Max(0.10, Math.Min(5.0, baseWf));
+        }
+
+        /// <summary>
+        /// Extracts inline \W...; width factor override from raw MText if present, else falls back to
+        /// optional explicit attribute/entity width factor, then style width, then DefaultWidthFactor.
+        /// Supports both absolute (\W0.75;, \W.65;) and relative (\W0.8x;) forms.
+        /// </summary>
+        public static double ExtractMTextWidthFactor(MText mt, double? fallbackWidthFactor = null)
+        {
+            double styleWf = (mt?.Style != null && mt.Style.Width > 0.05 && mt.Style.Width <= 5.0)
+                ? mt.Style.Width
+                : DefaultWidthFactor;
+            if (fallbackWidthFactor.HasValue && fallbackWidthFactor.Value > 0.05 && fallbackWidthFactor.Value <= 5.0)
+            {
+                bool fbExplicit = Math.Abs(fallbackWidthFactor.Value - 1.0) > 1e-3;
+                bool styleExplicit = mt?.Style != null && mt.Style.Width > 0.05 && Math.Abs(mt.Style.Width - 1.0) > 1e-3;
+                if (fbExplicit || !styleExplicit)
+                    styleWf = fallbackWidthFactor.Value;
+            }
+            return ExtractInlineWidthFactor(mt?.Value, styleWf);
         }
     }
 }

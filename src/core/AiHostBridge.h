@@ -91,6 +91,24 @@ struct AiHostProjectInfo {
     bool archived = false;
 };
 
+/// Pure-data shared/personal reusable prompt/scenario descriptor (backed by PostgreSQL v_ai_prompts
+/// when available, or local JSON fallback in standalone mode).
+struct AiSharedPromptItem {
+    qint64 id = 0;
+    QString title;
+    QString category;
+    QString description;
+    QString promptText;
+    bool isShared = true;
+    QString authorLogin;
+    QString authorName;
+    QString tags;
+    bool isPinned = false;
+    int usageCount = 0;
+    QString updatedAt;
+    bool canEdit = true;
+};
+
 /// Ownership semantics for local files provisioned by IAiHostBridge.
 enum class AiHostFileOwnership {
     HostManagedCache = 0,   // Owned by host cache; caller MUST NOT delete
@@ -258,6 +276,14 @@ public:
     virtual QJsonObject loadEnterpriseAdminPolicy() const;
     /// Asynchronously forwards a metadata-only security audit record to the host DB.
     virtual void recordRemoteSecurityAuditEvent(const QJsonObject &eventJson) const;
+
+    // ── 8. Shared prompts / scenarios database (with local JSON default) ───
+    virtual bool isRemotePromptsStorageAvailable() const;
+    virtual QString remotePromptsStorageLabel() const;
+    virtual bool listSharedPrompts(QList<AiSharedPromptItem> &out, QString *errOut = nullptr) const;
+    virtual bool saveSharedPrompt(AiSharedPromptItem &itemInOut, QString *errOut = nullptr) const;
+    virtual bool deleteSharedPrompt(qint64 promptId, QString *errOut = nullptr) const;
+    virtual void incrementSharedPromptUsage(qint64 promptId) const;
 };
 
 /// Plugin interface allowing any host application to register domain-specific AI tools

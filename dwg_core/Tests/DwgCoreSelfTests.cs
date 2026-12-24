@@ -4990,6 +4990,8 @@ cad.dim(1500, 3500, 5500, 3500, 150);
 
             CheckMoveAliasesAndScriptInPlaceModified(dir, Assert);
             passed.Add("fix_move_aliases_copy_and_script_inplace_modified");
+            CheckWidthFactorSingleLineFidelity(dir, Assert);
+            passed.Add("fix_text_width_factor_single_line_pdf_fidelity");
 
             swTotal.Stop();
             return new JObject
@@ -6900,6 +6902,177 @@ cad.dim(1500, 3500, 5500, 3500, 150);
         }
 
         // ======================= Move/Copy aliases + Centered Attribute + Script in-place modified =======================
+        private static void CheckWidthFactorSingleLineFidelity(string dir, Action<bool, string> Assert)
+        {
+            // Verify inline \W0.55; / \w.55;, AttributeEntity.WidthFactor on att.MText,
+            // AutoCAD single-line VerticalHeight hint, and TextStyle.Width all keep
+            // compressed Cyrillic text on a SINGLE horizontal line in the rendered vector PDF.
+            string dwgPath = Path.Combine(dir, "width_factor_single_line.dwg");
+            string pdfPath = Path.Combine(dir, "width_factor_single_line.pdf");
+            var doc = new CadDocument();
+
+            var narrowStyle = new TextStyle("NARROW_065") { Width = 0.65, Height = 0.0 };
+            narrowStyle.Filename = "arial.ttf";
+            doc.TextStyles.Add(narrowStyle);
+
+            var normalStyle = new TextStyle("NORM_100") { Width = 1.0, Height = 0.0 };
+            normalStyle.Filename = "arial.ttf";
+            doc.TextStyles.Add(normalStyle);
+
+            // Outer frame so PDF layout bounds are clean
+            doc.ModelSpace.Entities.Add(new LwPolyline
+            {
+                IsClosed = true,
+                Vertices =
+                {
+                    new LwPolyline.Vertex(new XY(0, 0)),
+                    new LwPolyline.Vertex(new XY(210, 0)),
+                    new LwPolyline.Vertex(new XY(210, 140)),
+                    new LwPolyline.Vertex(new XY(0, 140))
+                }
+            });
+
+            // 1. MText with \W0.55; inside narrow RectangleWidth=42 (would wrap to 2 lines without compression!)
+            doc.ModelSpace.Entities.Add(new MText
+            {
+                Value = @"\W0.55;НАСОС ЦИРКУЛЯЦИОННЫЙ ALPHA",
+                Style = normalStyle,
+                Height = 3.5,
+                RectangleWidth = 50.0,
+                InsertPoint = new XYZ(10, 125, 0),
+                AttachmentPoint = AttachmentPointType.TopLeft
+            });
+
+            // 2. MText with leading-dot lowercase \w.55; inside narrow RectangleWidth=42
+            doc.ModelSpace.Entities.Add(new MText
+            {
+                Value = @"\w.55;КЛАПАН БАЛАНСИРОВОЧНЫЙ",
+                Style = normalStyle,
+                Height = 3.5,
+                RectangleWidth = 42.0,
+                InsertPoint = new XYZ(10, 108, 0),
+                AttachmentPoint = AttachmentPointType.TopLeft
+            });
+
+            // 3. MText with inline \W0.5; verified directly in DWG
+            doc.ModelSpace.Entities.Add(new MText
+            {
+                Value = @"\W0.5;\fArial;ЩИТ РАСПРЕДЕЛИТЕЛЬНЫЙ ЩР-1",
+                Style = normalStyle,
+                Height = 3.5,
+                RectangleWidth = 52.0,
+                InsertPoint = new XYZ(10, 91, 0),
+                AttachmentPoint = AttachmentPointType.TopLeft
+            });
+
+            // 4. Block AttributeEntity with att.MText + att.WidthFactor=0.55 inside narrow RectangleWidth=42
+            var blk = new BlockRecord("WF_STAMP_BLK");
+            doc.BlockRecords.Add(blk);
+            var ins = new Insert(blk) { InsertPoint = new XYZ(10, 74, 0) };
+            var att = new AttributeEntity
+            {
+                Tag = "TITLE",
+                Value = "КАБЕЛЬНАЯ ТРАССА СЕКЦИЯ",
+                Height = 3.5,
+                WidthFactor = 0.55,
+                Style = normalStyle,
+                InsertPoint = new XYZ(10, 74, 0)
+            };
+            att.MText = new MText
+            {
+                Value = "КАБЕЛЬНАЯ ТРАССА СЕКЦИЯ",
+                Height = 3.5,
+                RectangleWidth = 42.0,
+                Style = normalStyle,
+                InsertPoint = new XYZ(10, 74, 0),
+                AttachmentPoint = AttachmentPointType.TopLeft
+            };
+            ins.Attributes.Add(att);
+            doc.ModelSpace.Entities.Add(ins);
+
+            // 5. TextStyle.Width=0.65 directly on MText
+            doc.ModelSpace.Entities.Add(new MText
+            {
+                Value = "ВОЗДУХОВОД ВЫТЯЖНОЙ ВЕ1",
+                Style = narrowStyle,
+                Height = 3.5,
+                RectangleWidth = 54.0,
+                InsertPoint = new XYZ(10, 56, 0),
+                AttachmentPoint = AttachmentPointType.TopLeft
+            });
+
+            // Unit checks on TextMetrics regex & fallback
+            Assert(Math.Abs(TextMetrics.ExtractInlineWidthFactor(@"\w.6;TEST", 1.0) - 0.6) < 1e-4,
+                "ExtractInlineWidthFactor must parse lowercase leading-dot \\w.6;");
+            Assert(Math.Abs(TextMetrics.ExtractMTextWidthFactor(att.MText, att.WidthFactor) - 0.55) < 1e-4,
+                "ExtractMTextWidthFactor must inherit AttributeEntity.WidthFactor=0.55");
+            Assert(Math.Abs(TextMetrics.ExtractInlineWidthFactor(@"\W0.8x;TEST", 0.7) - 0.56) < 1e-4,
+                "ExtractInlineWidthFactor must parse relative \\W0.8x;");
+
+            DwgHelpers.SaveDocument(doc, dwgPath, null);
+            var pdfRes = DwgRenderer.ExportVector(new JObject
+            {
+                ["file_path"] = dwgPath,
+                ["output_path"] = pdfPath,
+                ["format"] = "pdf",
+                ["paper_format"] = "A4",
+                ["layout"] = "Model"
+            });
+            Assert(File.Exists(pdfPath),
+                $"WidthFactor PDF export failed: {pdfRes}");
+
+            // Inspect actual word Y coordinates in PDF using PdfPig: every marker row must have EXACTLY 1 Y line!
+            using (var pdf = UglyToad.PdfPig.PdfDocument.Open(pdfPath))
+            {
+                var words = pdf.GetPage(1).GetWords().ToList();
+                string[] anchors = { "НАСОС", "КЛАПАН", "ЩИТ", "КАБЕЛЬНАЯ", "ВОЗДУХОВОД" };
+                string[] groups = { "ALPHA", "БАЛАНСИРОВОЧНЫЙ", "ЩР-1", "СЕКЦИЯ", "ВЕ1" };
+                for (int i = 0; i < anchors.Length; i++)
+                {
+                    var w1 = words.FirstOrDefault(w => w.Text.IndexOf(anchors[i], StringComparison.OrdinalIgnoreCase) >= 0);
+                    var w2 = words.FirstOrDefault(w => w.Text.IndexOf(groups[i], StringComparison.OrdinalIgnoreCase) >= 0);
+                    Assert(w1 != null && w2 != null,
+                        $"Missing expected words ({anchors[i]}, {groups[i]}) in WidthFactor PDF. Found: {string.Join("|", words.Select(x => x.Text))}");
+                    double dy = Math.Abs(w1.BoundingBox.Bottom - w2.BoundingBox.Bottom);
+                    Assert(dy < 2.5,
+                        $"Row {i + 1} ({anchors[i]} / {groups[i]}) wrapped onto 2 lines! dy={dy:F2}pt");
+                }
+            }
+
+            // Verify AutoCAD single-line VerticalHeight/HorizontalWidth hint directly (without inline \W)
+            // — mirrors real AutoCAD DWGs that persist DXF groups 42/43.
+            string vhPdfPath = Path.Combine(dir, "width_factor_autocad_vh.pdf");
+            var vhMt = new MText
+            {
+                Value = "ЩИТ РАСПРЕДЕЛИТЕЛЬНЫЙ ЩР-1",
+                Style = new TextStyle("STD_VH") { Width = 1.0, Height = 0.0, Filename = "arial.ttf" },
+                Height = 3.5,
+                RectangleWidth = 38.0,
+                HorizontalWidth = 36.0,
+                VerticalHeight = 3.5,
+                InsertPoint = new XYZ(10, 50, 0),
+                AttachmentPoint = AttachmentPointType.TopLeft
+            };
+            var vhPdf = new PdfDocumentBuilder();
+            using (var vhCanvas = new PdfVectorCanvas(vhPdf, new Box2D(0, 0, 210, 80), 210.0, 80.0, 1.0))
+            {
+                int vhDrawn = 0;
+                MTextRichRenderer.DrawRichMText(
+                    vhMt, null, vhCanvas, Xform2D.Identity, new RgbColor(20, 20, 20), false, Box2D.Empty, ref vhDrawn);
+                vhPdf.AddPage("VH", 210.0, 80.0, vhCanvas.BuildContentBytes());
+            }
+            vhPdf.Save(vhPdfPath);
+            using (var pdf = UglyToad.PdfPig.PdfDocument.Open(vhPdfPath))
+            {
+                var words = pdf.GetPage(1).GetWords().ToList();
+                var w1 = words.FirstOrDefault(w => w.Text.IndexOf("ЩИТ", StringComparison.OrdinalIgnoreCase) >= 0);
+                var w2 = words.FirstOrDefault(w => w.Text.IndexOf("ЩР-1", StringComparison.OrdinalIgnoreCase) >= 0);
+                Assert(w1 != null && w2 != null, $"Missing VH words in PDF. Found: {string.Join("|", words.Select(x => x.Text))}");
+                double dy = Math.Abs(w1.BoundingBox.Bottom - w2.BoundingBox.Bottom);
+                Assert(dy < 2.5, $"AutoCAD single-line VerticalHeight MText wrapped! dy={dy:F2}pt");
+            }
+        }
+
         private static void CheckMoveAliasesAndScriptInPlaceModified(string dir, Action<bool, string> Assert)
         {
             string fdir = Path.Combine(dir, "move_aliases_script");

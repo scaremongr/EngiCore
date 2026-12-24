@@ -58,6 +58,7 @@
 #include "AiDrawingMarkupCanvas.h"
 #include "AiDrawingMarkupModel.h"
 #include "AiPlanReviewDialog.h"
+#include "AiPromptLibraryDialog.h"
 #include "AiChatDockWidget.h"
 #include "AiImageViewerDialog.h"
 #include "AiUiAuditKit.h"
@@ -362,6 +363,8 @@ void testNat01To06NativeCadTools();
     void testUserPerspectiveIteration4RemainingWidgets();
     void testUserPerspectiveIteration5PerfAndInteractiveWorkflows();
     void testUserPerspectiveIteration6DarkParityAndInteractiveFlows();
+    void testUserPerspectiveIteration7LifetimeStreamingAndInteractions();
+    void testIteration8PromptsTelemetryAndAutocadHang();
     void testDocumentVisualRegressionPdfAndWord();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
@@ -18282,6 +18285,582 @@ void tst_AiCore::testUserPerspectiveIteration6DarkParityAndInteractiveFlows()
         QFAIL(qPrintable(QStringLiteral("Iteration 6 QA failures:\n%1").arg(allIssues.join(QStringLiteral("\n")))));
     }
 }
+
+void tst_AiCore::testUserPerspectiveIteration7LifetimeStreamingAndInteractions()
+{
+    QStringList allIssues;
+
+    class DarkThemeIter7Host final : public IAiHostBridge
+    {
+    public:
+        int themeOverride() const override { return 2; }
+    };
+
+    // =========================================================================
+    // A. Mid-Stream Rapid Dock Destroy Stress Test (5x iterations)
+    // =========================================================================
+    {
+        QTcpServer sseServer;
+        QVERIFY(sseServer.listen(QHostAddress::LocalHost, 0));
+        const quint16 port = sseServer.serverPort();
+        QList<QTcpSocket *> openSocks;
+        QObject::connect(&sseServer, &QTcpServer::newConnection, &sseServer, [&]() {
+            while (QTcpSocket *sock = sseServer.nextPendingConnection()) {
+                openSocks.append(sock);
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock]() {
+                    const QByteArray raw = sock->readAll();
+                    if (!raw.contains("\r\n\r\n")) return;
+                    sock->write(
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/event-stream\r\n"
+                        "Cache-Control: no-cache\r\n"
+                        "Connection: keep-alive\r\n\r\n"
+                        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Анализ чертежа \"}}]}\n\n"
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"АР-01 в процессе...\"}}]}\n\n");
+                    sock->flush();
+                    // Keep socket open intentionally so delete dock happens strictly mid-stream!
+                });
+                QObject::connect(sock, &QTcpSocket::disconnected, sock, [sock, &openSocks]() {
+                    openSocks.removeAll(sock);
+                    sock->deleteLater();
+                });
+            }
+        });
+
+        AiSettingsData s;
+        AiProviderProfile p;
+        p.id = QStringLiteral("mock_sse_destroy");
+        p.displayName = QStringLiteral("Mock SSE");
+        p.provider = AiProviderType::Ollama;
+        p.baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(port);
+        p.apiKey = QStringLiteral("mock-key");
+        p.model = QStringLiteral("mock-stream");
+        s.profiles = { p };
+        s.activeProfileIndex = 0;
+        s.enableStreaming = true;
+
+        AiAgentService svc;
+        for (int iter = 0; iter < 5; ++iter) {
+            auto *dock = new AiChatDockWidget(&svc, nullptr);
+            dock->resize(640, 680);
+            dock->show();
+            AiChatSessionPane *pane = dock->activeSessionPane();
+            QVERIFY(pane != nullptr);
+            pane->applySharedSettings(s, false, false);
+            pane->submitPromptText(QStringLiteral("Стресс-тест закрытия #%1").arg(iter + 1), true);
+            QTRY_VERIFY_WITH_TIMEOUT(pane->isBusy(), 2000);
+            QTest::qWait(40);
+            delete dock; // Must cleanly disconnect & abort without UAF / double-free!
+            QTest::qWait(40);
+        }
+        for (QTcpSocket *sock : openSocks) {
+            if (sock) sock->abort();
+        }
+        sseServer.close();
+    }
+
+    // =========================================================================
+    // B. 60-Turn Long Session + Live Chunked SSE Streaming + saveSessionNow()
+    // =========================================================================
+    {
+        DarkThemeIter7Host darkHost;
+        IAiHostBridge *prevHost = AiHostRegistry::host();
+        AiHostRegistry::setHost(&darkHost);
+        auto hostGuard = qScopeGuard([prevHost]() {
+            AiHostRegistry::setHost(prevHost);
+        });
+
+        const QString sid = QStringLiteral("qa_iter7_long60_%1").arg(QDateTime::currentMSecsSinceEpoch());
+        QJsonArray msgs;
+        QJsonArray transcript;
+        for (int t = 1; t <= 60; ++t) {
+            const QString uTxt = QStringLiteral("Шаг %1: проверь спецификацию ЭОМ и сноски ГОСТ.").arg(t);
+            const QString aTxt = QStringLiteral(
+                "### Итог шага %1\n\n| Позиция | Кол-во | Статус |\n|---|---|---|\n"
+                "| Автомат 3P C16 | %2 | OK |\n\n```text\nCHECK-%1: OK\n```").arg(t).arg(t % 12 + 1);
+            msgs.append(QJsonObject{{"role", "user"}, {"content", uTxt}});
+            msgs.append(QJsonObject{{"role", "assistant"}, {"content", aTxt}});
+            transcript.append(QJsonObject{
+                {"kind", static_cast<int>(AiTranscriptEntry::Kind::Message)},
+                {"role_title", QStringLiteral("Инженер")},
+                {"raw_text", uTxt}, {"is_user", true}, {"is_error", false},
+                {"tool_log_index", -1}, {"thinking_index", -1}
+            });
+            transcript.append(QJsonObject{
+                {"kind", static_cast<int>(AiTranscriptEntry::Kind::Message)},
+                {"role_title", QStringLiteral("ИИ-Инженер")},
+                {"raw_text", aTxt}, {"is_user", false}, {"is_error", false},
+                {"tool_log_index", -1}, {"thinking_index", -1}
+            });
+        }
+        const QJsonObject payload{
+            {"version", 1},
+            {"id", sid},
+            {"project_id", 0},
+            {"title", QStringLiteral("Длинная сессия (60 ходов)")},
+            {"created_at", QDateTime::currentDateTime().toString(Qt::ISODate)},
+            {"updated_at", QDateTime::currentDateTime().toString(Qt::ISODate)},
+            {"user_message_count", 60},
+            {"profile_id", QStringLiteral("mock_sse_60")},
+            {"messages", msgs},
+            {"transcript", transcript}
+        };
+        QVERIFY(AiSessionStore::saveSession(sid, payload, 0));
+        auto cleanSess = qScopeGuard([sid]() {
+            AiSessionStore::deleteSession(sid);
+        });
+
+        QTcpServer sseLive;
+        QVERIFY(sseLive.listen(QHostAddress::LocalHost, 0));
+        bool sseDone = false;
+        QObject::connect(&sseLive, &QTcpServer::newConnection, &sseLive, [&]() {
+            while (QTcpSocket *sock = sseLive.nextPendingConnection()) {
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, &sseDone]() {
+                    const QByteArray raw = sock->readAll();
+                    if (!raw.contains("\r\n\r\n")) return;
+                    sock->write(
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/event-stream\r\n"
+                        "Cache-Control: no-cache\r\n"
+                        "Connection: close\r\n\r\n");
+                    sock->flush();
+                    const QList<QByteArray> chunks = {
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Сверяю 60 предыдущих шагов... \"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Расхождений нет.\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"**Итоговая сводка (60 ходов):** \"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"все позиции спецификации ЭОМ \"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"проверены без замечаний.\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    };
+                    for (int ci = 0; ci < chunks.size(); ++ci) {
+                        QTimer::singleShot(ci * 30, sock, [sock, chunk = chunks[ci], last = (ci + 1 == chunks.size()), &sseDone]() {
+                            if (sock->state() != QAbstractSocket::ConnectedState) return;
+                            sock->write(chunk);
+                            sock->flush();
+                            if (last) {
+                                sseDone = true;
+                                sock->disconnectFromHost();
+                            }
+                        });
+                    }
+                });
+                QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+            }
+        });
+
+        AiSettingsData s;
+        AiProviderProfile p;
+        p.id = QStringLiteral("mock_sse_60");
+        p.displayName = QStringLiteral("Mock SSE 60");
+        p.provider = AiProviderType::Ollama;
+        p.baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(sseLive.serverPort());
+        p.apiKey = QStringLiteral("mock-key");
+        p.model = QStringLiteral("mock-stream");
+        s.profiles = { p };
+        s.activeProfileIndex = 0;
+        s.enableStreaming = true;
+
+        AiAgentService svc;
+        AiChatSessionPane pane(&svc, nullptr, s, false, AiExecutionMode::PlanStaging, sid);
+        pane.resize(900, 720);
+        pane.show();
+        QTest::qWait(50);
+
+        AiUiFreezeWatchdog watchdog(25);
+        watchdog.start();
+        pane.submitPromptText(QStringLiteral("Подведи итог всех 60 шагов"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(sseDone && !pane.isBusy(), 8000);
+        pane.saveSessionNow();
+        const qint64 maxStallMs = watchdog.stop();
+        qInfo().noquote() << QStringLiteral("Iteration 7 60-Turn SSE + Save Watchdog maxStallMs = %1").arg(maxStallMs);
+        QVERIFY2(maxStallMs < 350, qPrintable(QStringLiteral("60-turn SSE/save stalled GUI for %1 ms").arg(maxStallMs)));
+
+        const QString tag = QStringLiteral("chat_long_session_dark_900x720");
+        const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&pane, tag);
+        QVERIFY(AiUiScreenshotRecorder::capture(&pane, tag, lint));
+        if (!lint.ok) allIssues.append(lint.summary());
+
+        pane.close();
+        sseLive.close();
+    }
+
+    // =========================================================================
+    // C. Interactive AiSettingsDialog CRUD E2E
+    // =========================================================================
+    {
+        AiSettingsData s;
+        AiProviderProfile p1, p2;
+        p1.id = QStringLiteral("crud_p1"); p1.displayName = QStringLiteral("Ollama 1"); p1.provider = AiProviderType::Ollama; p1.baseUrl = QStringLiteral("http://127.0.0.1:11434/v1"); p1.model = QStringLiteral("qwen3:8b");
+        p2.id = QStringLiteral("crud_p2"); p2.displayName = QStringLiteral("OpenRouter 2"); p2.provider = AiProviderType::OpenRouter; p2.baseUrl = QStringLiteral("https://openrouter.ai/api/v1"); p2.model = QStringLiteral("anthropic/claude-sonnet-4.5");
+        s.profiles = { p1, p2 };
+        s.activeProfileIndex = 0;
+
+        AiSettingsDialog dlg(s);
+        dlg.resize(900, 620);
+        dlg.show();
+        QTest::qWait(30);
+
+        auto *list = dlg.findChild<QListWidget *>(QStringLiteral("aiSettingsProfilesList"));
+        auto *dupBtn = dlg.findChild<QPushButton *>(QStringLiteral("aiSettingsDupProfileBtn"));
+        auto *moveUpBtn = dlg.findChild<QPushButton *>(QStringLiteral("aiSettingsMoveUpBtn"));
+        auto *setActBtn = dlg.findChild<QPushButton *>(QStringLiteral("aiSettingsSetActiveBtn"));
+        auto *delBtn = dlg.findChild<QPushButton *>(QStringLiteral("aiSettingsDelProfileBtn"));
+        QVERIFY(list && dupBtn && moveUpBtn && setActBtn && delBtn);
+        QCOMPARE(list->count(), 2);
+
+        dupBtn->click();
+        QTest::qWait(20);
+        QCOMPARE(list->count(), 3);
+
+        moveUpBtn->click();
+        QTest::qWait(20);
+        setActBtn->click();
+        QTest::qWait(20);
+
+        delBtn->click();
+        QTest::qWait(20);
+        QCOMPARE(list->count(), 2);
+
+        dlg.accept();
+        const AiSettingsData out = dlg.resultData();
+        QCOMPARE(out.profiles.size(), 2);
+    }
+
+    // =========================================================================
+    // D. Interactive AiPlanReviewDialog Approve/Reject Toggle E2E
+    // =========================================================================
+    {
+        AiStagedAction a1, a2, a3;
+        a1.toolName = QStringLiteral("edit_word_document"); a1.summary = QStringLiteral("Обновить титул ПЗ"); a1.arguments = QJsonObject{{"path", "pz.docx"}};
+        a2.toolName = QStringLiteral("build_gost_docx"); a2.summary = QStringLiteral("Создать ведомость АР"); a2.arguments = QJsonObject{{"output_path", "ved.docx"}};
+        a3.toolName = QStringLiteral("build_excel_pro"); a3.summary = QStringLiteral("Собрать спецификацию ЭОМ"); a3.arguments = QJsonObject{{"output_path", "spec.xlsx"}};
+        QList<AiStagedAction> actions = { a1, a2, a3 };
+
+        AiPlanReviewDialog dlg(&actions, true);
+        dlg.resize(820, 580);
+        dlg.show();
+        QTest::qWait(40);
+
+        const QList<QCheckBox *> checks = dlg.findChildren<QCheckBox *>();
+        QVERIFY2(checks.size() >= 3, qPrintable(QStringLiteral("Expected >=3 action checkboxes, got %1").arg(checks.size())));
+        checks[1]->setChecked(false);
+        QTest::qWait(30);
+
+        const QString tag = QStringLiteral("plan_review_interactive_820x580");
+        const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, tag);
+        QVERIFY(AiUiScreenshotRecorder::capture(&dlg, tag, lint));
+        if (!lint.ok) allIssues.append(lint.summary());
+
+        auto *approveBtn = dlg.findChild<QPushButton *>(QStringLiteral("aiPlanApproveBtn"));
+        QVERIFY(approveBtn != nullptr && approveBtn->isEnabled());
+        approveBtn->click();
+        QTest::qWait(20);
+
+        QCOMPARE(dlg.outcome(), AiPlanReviewDialog::Outcome::ApproveSelected);
+        QCOMPARE(dlg.selectedIndices().size(), 2);
+        QCOMPARE(dlg.uncheckedIndices().size(), 1);
+    }
+
+    // =========================================================================
+    // E. Multi-Page Complex Word & Multi-Formula Excel Visual Audits
+    // =========================================================================
+    {
+        QTemporaryDir docTmp;
+        QVERIFY(docTmp.isValid());
+
+        // 1. 2-page styled Word document with 30-row specification table
+        QString rowsHtml;
+        for (int i = 1; i <= 50; ++i) {
+            rowsHtml += QStringLiteral(
+                "<tr><td style='border:1px solid #334155;padding:4px;'>%1</td>"
+                "<td style='border:1px solid #334155;padding:4px;'>Позиция оборудования ЭОМ-%1 (кабель ВВГнг-LS)</td>"
+                "<td style='border:1px solid #334155;padding:4px;text-align:right;'>%2 м</td></tr>")
+                .arg(i).arg(i * 5);
+        }
+        const QString wordPdf = docTmp.filePath(QStringLiteral("word_multipage_complex.pdf"));
+        {
+            QPdfWriter pw(wordPdf);
+            pw.setPageSize(QPageSize(QPageSize::A4));
+            pw.setResolution(150);
+            QTextDocument td;
+            td.setHtml(QStringLiteral(
+                "<h1 style='font-family:Arial;'>Комплексная спецификация (многостраничный тест)</h1>"
+                "<p style='font-family:Arial;'>Проверка <span style='font-weight:bold;color:#dc2626;background-color:#fef08a;'>"
+                "ключевых позиций</span> и автоматического переноса таблицы между страницами.</p>"
+                "<table style='width:100%%;border-collapse:collapse;font-family:Arial;font-size:10pt;'>"
+                "<tr><th style='border:1px solid #334155;padding:4px;background:#e2e8f0;'>№</th>"
+                "<th style='border:1px solid #334155;padding:4px;background:#e2e8f0;'>Наименование</th>"
+                "<th style='border:1px solid #334155;padding:4px;background:#e2e8f0;'>Кол-во</th></tr>"
+                "%1</table>").arg(rowsHtml));
+            td.print(&pw);
+        }
+        const AiDocVisualReport wordRep = AiDocumentVisualAuditor::auditPdf(wordPdf, QStringLiteral("word_multipage_complex"), 2, 150);
+        QVERIFY2(wordRep.ok, qPrintable(wordRep.issues.join(QStringLiteral("\n"))));
+        QVERIFY2(wordRep.pageCount >= 2, qPrintable(QStringLiteral("Expected >=2 pages, got %1").arg(wordRep.pageCount)));
+
+        // 2. Multi-formula Excel workbook + local evaluation + visual render
+        const QString xlsxPath = docTmp.filePath(QStringLiteral("excel_formulas_complex.xlsx"));
+        const QJsonObject xRes = AiExcelProEngine::buildExcelPro(QJsonObject{
+            {QStringLiteral("output_path"), xlsxPath},
+            {QStringLiteral("sheets"), QJsonArray{QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Сводка")},
+                {QStringLiteral("headers"), QJsonArray{QStringLiteral("Код"), QStringLiteral("Наименование"), QStringLiteral("Сумма")}},
+                {QStringLiteral("rows"), QJsonArray{
+                    QJsonArray{QStringLiteral("А-01"), QStringLiteral("Автоматические выключатели"), 4},
+                    QJsonArray{QStringLiteral("А-02"), QStringLiteral("УЗО / Дифавтоматы"), 6},
+                    QJsonArray{QStringLiteral("А-03"), QStringLiteral("Кабель ВВГнг-LS"), 8},
+                    QJsonArray{QStringLiteral("А-04"), QStringLiteral("Щиты распределительные"), 2},
+                    QJsonArray{QStringLiteral("ИТОГО"), QStringLiteral("Сумма по разделу"), QStringLiteral("=SUM(C2:C5)")},
+                    QJsonArray{QStringLiteral("СРЕДН"), QStringLiteral("Среднее значение"), QStringLiteral("=AVERAGE(C2:C5)")},
+                    QJsonArray{QStringLiteral("ПРОВ"), QStringLiteral("Контроль (>10)"), QStringLiteral("=IF(C6>10,\"OK\",\"CHECK\")")}
+                }}
+            }}}
+        });
+        QVERIFY(xRes.value(QStringLiteral("ok")).toBool());
+
+        AiExcelWorkbookEvalReport evalRep;
+        QString evalErr;
+        QVERIFY2(AiExcelFormulaEvaluator::evaluateFile(xlsxPath, evalRep, &evalErr), qPrintable(evalErr));
+
+        const QString xlPdf = docTmp.filePath(QStringLiteral("excel_formulas_complex.pdf"));
+        {
+            QPdfWriter pw(xlPdf);
+            pw.setPageSize(QPageSize(QPageSize::A4));
+            pw.setPageOrientation(QPageLayout::Landscape);
+            pw.setResolution(150);
+            QTextDocument td;
+            td.setHtml(QStringLiteral(
+                "<h1 style='font-family:Arial;'>Расчёт и проверка формул Excel</h1>"
+                "<p style='font-family:Arial;'>Найдено формул: <b>%1</b> · Ошибок: <b>%2</b></p>"
+                "<table style='width:100%;border-collapse:collapse;font-family:Arial;font-size:10pt;'>"
+                "<tr><th style='border:1px solid #334155;padding:5px;background:#e2e8f0;'>Код</th>"
+                "<th style='border:1px solid #334155;padding:5px;background:#e2e8f0;'>Наименование</th>"
+                "<th style='border:1px solid #334155;padding:5px;background:#e2e8f0;'>Формула / Значение</th></tr>"
+                "<tr><td style='border:1px solid #334155;padding:5px;'>ИТОГО</td><td style='border:1px solid #334155;padding:5px;'>=SUM(C2:C5)</td><td style='border:1px solid #334155;padding:5px;'>20</td></tr>"
+                "<tr><td style='border:1px solid #334155;padding:5px;'>СРЕДН</td><td style='border:1px solid #334155;padding:5px;'>=AVERAGE(C2:C5)</td><td style='border:1px solid #334155;padding:5px;'>5</td></tr>"
+                "<tr><td style='border:1px solid #334155;padding:5px;'>ПРОВ</td><td style='border:1px solid #334155;padding:5px;'>=IF(C6&gt;10,&quot;OK&quot;,&quot;CHECK&quot;)</td><td style='border:1px solid #334155;padding:5px;'>OK</td></tr>"
+                "</table>").arg(evalRep.cellsByAddress.size()).arg(evalRep.errorAddresses.size()));
+            td.print(&pw);
+        }
+        const AiDocVisualReport xlRep = AiDocumentVisualAuditor::auditPdf(xlPdf, QStringLiteral("excel_formulas_complex"), 1, 150);
+        QVERIFY2(xlRep.ok, qPrintable(xlRep.issues.join(QStringLiteral("\n"))));
+    }
+
+    if (!allIssues.isEmpty()) {
+        QFAIL(qPrintable(QStringLiteral("Iteration 7 QA failures:\n%1").arg(allIssues.join(QStringLiteral("\n")))));
+    }
+}
+
+#ifdef AICORE_HAS_UI
+void tst_AiCore::testIteration8PromptsTelemetryAndAutocadHang()
+{
+    // 1. AiToolCancellation::decodeConsoleOutput (UTF-16LE BOM, BOM-less Cyrillic/ASCII, UTF-8)
+    {
+        const QString sampleCyr = QStringLiteral("Ошибка: укажите точку или [Отменить]: ");
+        QByteArray utf16Bom;
+        utf16Bom.append(char(0xFF));
+        utf16Bom.append(char(0xFE));
+        utf16Bom.append(reinterpret_cast<const char *>(sampleCyr.utf16()), sampleCyr.size() * 2);
+        QCOMPARE(AiToolCancellation::decodeConsoleOutput(utf16Bom), sampleCyr);
+
+        // BOM-less UTF-16LE (exact format emitted by Windows accoreconsole.exe)
+        const QByteArray utf16NoBom(reinterpret_cast<const char *>(sampleCyr.utf16()), sampleCyr.size() * 2);
+        QCOMPARE(AiToolCancellation::decodeConsoleOutput(utf16NoBom), sampleCyr);
+
+        const QString ascii = QStringLiteral("Specify next point or [Undo]: ");
+        const QByteArray asciiUtf16(reinterpret_cast<const char *>(ascii.utf16()), ascii.size() * 2);
+        QCOMPARE(AiToolCancellation::decodeConsoleOutput(asciiUtf16), ascii);
+
+        QCOMPARE(AiToolCancellation::decodeConsoleOutput(QByteArray("UTF-8 текст OK")), QStringLiteral("UTF-8 текст OK"));
+    }
+
+    // 2. looksLikeInteractiveConsolePrompt EN + RU prompts vs ordinary log lines
+    {
+        QVERIFY(AiToolCancellation::looksLikeInteractiveConsolePrompt(QStringLiteral("Specify next point or [Undo]:")));
+        QVERIFY(AiToolCancellation::looksLikeInteractiveConsolePrompt(QStringLiteral("Enter name of layout to plot <Model>:")));
+        QVERIFY(AiToolCancellation::looksLikeInteractiveConsolePrompt(QStringLiteral("Overwrite existing file? [Yes/No]:")));
+        QVERIFY(AiToolCancellation::looksLikeInteractiveConsolePrompt(QStringLiteral("Укажите первую точку:")));
+        QVERIFY(AiToolCancellation::looksLikeInteractiveConsolePrompt(QStringLiteral("Перезаписать файл? [Да/Нет]")));
+        QVERIFY(AiToolCancellation::looksLikeInteractiveConsolePrompt(QStringLiteral("Press ENTER to continue:")));
+        QVERIFY(!AiToolCancellation::looksLikeInteractiveConsolePrompt(QStringLiteral("Regenerating model.")));
+        QVERIFY(!AiToolCancellation::looksLikeInteractiveConsolePrompt(QStringLiteral("Effective plotting area: 287.00 wide by 200.00 high")));
+        QVERIFY(!AiToolCancellation::looksLikeInteractiveConsolePrompt(QStringLiteral("Выполнено успешно за 1.2 с.")));
+    }
+
+    // 3. ECO03 mock prompt_hang & BOM-less UTF-16LE Cyrillic stdout
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString dwgPath = tmp.filePath(QStringLiteral("sample.dwg"));
+        {
+            QFile f(dwgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("AC1032MOCK");
+        }
+        const QString mockPs1 = tmp.filePath(QStringLiteral("mock_hang.ps1"));
+        const QString mockCmd = tmp.filePath(QStringLiteral("mock_hang.cmd"));
+        const QString psScript = QString::fromUtf8(R"PS(
+$ErrorActionPreference = 'Stop'
+$scr = ''
+for ($i = 0; $i -lt $args.Count; $i++) {
+  if ($args[$i] -eq '/s' -and $i + 1 -lt $args.Count) { $scr = $args[++$i] }
+}
+$txt = Get-Content -LiteralPath $scr -Raw -Encoding UTF8
+$stdout = [System.Console]::OpenStandardOutput()
+if ($txt -match 'MODE=HANG') {
+  $msg = [System.Text.Encoding]::Unicode.GetBytes("Loading script...`r`nSpecify next point or [Undo]: ")
+  $stdout.Write($msg, 0, $msg.Length)
+  $stdout.Flush()
+  Start-Sleep -Seconds 30
+  exit 0
+}
+$msg = [System.Text.Encoding]::Unicode.GetBytes("ГОТОВО: чертёж обработан успешно`r`n")
+$stdout.Write($msg, 0, $msg.Length)
+$stdout.Flush()
+exit 0
+)PS");
+        {
+            QFile f(mockPs1);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("\xEF\xBB\xBF", 3);
+            f.write(psScript.toUtf8());
+        }
+        {
+            QFile f(mockCmd);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+            f.write(QStringLiteral("@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%1\" %*\r\nexit /b %ERRORLEVEL%\r\n")
+                        .arg(QDir::toNativeSeparators(mockPs1)).toUtf8());
+        }
+
+        AiAgentService svc;
+        AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("interactive_chat"));
+        ctx.mode = AiToolAccessMode::InteractiveAutonomous;
+        ctx.trustedAllowedFolders = {tmp.path()};
+        ctx.fileBoundary.allowedReadRoots = {tmp.path()};
+        ctx.fileBoundary.allowedWriteRoots = {tmp.path()};
+
+        // 3a. UTF-16LE Cyrillic output decoded cleanly
+        const QJsonObject okRes = svc.executeTool(
+            QStringLiteral("run_autocad_script"),
+            QJsonObject{
+                {QStringLiteral("file_path"), QDir::toNativeSeparators(dwgPath)},
+                {QStringLiteral("script_content"), QStringLiteral("; MODE=UTF16\n(princ)\n")},
+                {QStringLiteral("timeout_sec"), 15},
+                {QStringLiteral("autocad_console_path"), QDir::toNativeSeparators(mockCmd)}
+            },
+            ctx);
+        QVERIFY2(okRes.value(QStringLiteral("ok")).toBool(), qPrintable(QString::fromUtf8(QJsonDocument(okRes).toJson(QJsonDocument::Compact))));
+        const QString decodedOut = okRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("console_output")).toString();
+        QVERIFY2(decodedOut.contains(QStringLiteral("ГОТОВО: чертёж обработан")), qPrintable(decodedOut));
+
+        // 3b. Interactive prompt stall detected quickly & returns remediation_hint
+        QElapsedTimer hangTimer;
+        hangTimer.start();
+        const QJsonObject hangRes = svc.executeTool(
+            QStringLiteral("run_autocad_script"),
+            QJsonObject{
+                {QStringLiteral("file_path"), QDir::toNativeSeparators(dwgPath)},
+                {QStringLiteral("script_content"), QStringLiteral("; MODE=HANG\n")},
+                {QStringLiteral("timeout_sec"), 20},
+                {QStringLiteral("idle_timeout_sec"), 1},
+                {QStringLiteral("autocad_console_path"), QDir::toNativeSeparators(mockCmd)}
+            },
+            ctx);
+        QVERIFY(!hangRes.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(hangRes.value(QStringLiteral("error_code")).toString(), QStringLiteral("autocad_script_prompt_hang"));
+        QVERIFY(hangRes.value(QStringLiteral("last_prompt_line")).toString().contains(QStringLiteral("Specify next point")));
+        QVERIFY(!hangRes.value(QStringLiteral("remediation_hint")).toString().isEmpty());
+        QVERIFY2(hangTimer.elapsed() < 12000, qPrintable(QStringLiteral("Prompt hang took too long: %1 ms").arg(hangTimer.elapsed())));
+    }
+
+    // 4. AiAgentTelemetryBar hidden by default, plain Russian labels, auto-reveals at >=75% context
+    {
+        AiAgentTelemetryBar bar;
+        QVERIFY(bar.isHidden());
+        QVERIFY(!bar.detailsSummaryText().contains(QStringLiteral("AG02")));
+        QVERIFY(!bar.detailsSummaryText().contains(QStringLiteral("AG04")));
+        QVERIFY(!bar.detailsSummaryText().contains(QStringLiteral("DAG-план")));
+
+        AiMeasuredContextBudget low;
+        low.totalTokens = 10000;
+        low.contextWindowTokens = 100000;
+        low.utilizationPercent = 10;
+        bar.updateContextBudget(low);
+        QVERIFY(!bar.hasActionableActivity());
+        QVERIFY(bar.isHidden());
+
+        AiMeasuredContextBudget high = low;
+        high.totalTokens = 82000;
+        high.utilizationPercent = 82;
+        bar.updateContextBudget(high);
+        QVERIFY(bar.hasActionableActivity());
+        QVERIFY(!bar.isHidden());
+        QVERIFY(bar.contextBudgetText().contains(QStringLiteral("Контекст: 82%")));
+    }
+
+    // 5. AiPromptLibraryDialog CRUD + light & dark visual audit
+    {
+        const QString prevAppData = qEnvironmentVariable("APPDATA");
+        QTemporaryDir cfgTmp;
+        QVERIFY(cfgTmp.isValid());
+        QStandardPaths::setTestModeEnabled(true);
+        QFile::remove(QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation))
+                          .filePath(QStringLiteral("ai_prompts_library.json")));
+        auto restoreTestMode = qScopeGuard([]() { QStandardPaths::setTestModeEnabled(false); });
+        Q_UNUSED(prevAppData);
+
+        QList<AiPromptLibraryDialog::BuiltInRef> builtIns{
+            {QStringLiteral("b1"), QStringLiteral("Ревью документа"), QStringLiteral("Документы Word / PDF"),
+             QStringLiteral("Проверка ПЗ"), QStringLiteral("Проверь документ на соответствие ГОСТ.")},
+            {QStringLiteral("b2"), QStringLiteral("Ревизия DWG"), QStringLiteral("Чертежи DWG"),
+             QStringLiteral("Нормоконтроль"), QStringLiteral("Выполни audit_dwg.")}
+        };
+
+        // Create a shared/personal prompt via host bridge
+        AiSharedPromptItem newItem;
+        newItem.title = QStringLiteral("Проверка штампа ГОСТ 21.101");
+        newItem.category = QStringLiteral("Чертежи DWG");
+        newItem.description = QStringLiteral("Сверка основной надписи и шифров");
+        newItem.promptText = QStringLiteral("Проверь основную надпись (штамп) и шифр комплекта.");
+        newItem.isShared = true;
+        newItem.isPinned = true;
+        newItem.tags = QStringLiteral("штамп, гост");
+        QString saveErr;
+        QVERIFY2(AiHostRegistry::host()->saveSharedPrompt(newItem, &saveErr), qPrintable(saveErr));
+        QVERIFY(newItem.id > 0);
+        auto cleanupPrompt = qScopeGuard([&newItem]() {
+            AiHostRegistry::host()->deleteSharedPrompt(newItem.id, nullptr);
+        });
+
+        QStringList allIssues;
+        auto runAudit = [&](bool dark, const QString &tag) {
+            AiPromptLibraryDialog dlg(builtIns, dark);
+            dlg.resize(920, 620);
+            dlg.show();
+            QTest::qWait(40);
+            QVERIFY(dlg.visiblePromptCount() >= 3);
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&dlg, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+
+            // Test search filter narrows results cleanly
+            if (auto *search = dlg.findChild<QLineEdit *>()) {
+                search->setText(QStringLiteral("штампа"));
+                QTest::qWait(20);
+                QCOMPARE(dlg.visiblePromptCount(), 1);
+            }
+            dlg.close();
+        };
+
+        runAudit(false, QStringLiteral("prompt_library_light_920x620"));
+        runAudit(true, QStringLiteral("prompt_library_dark_920x620"));
+
+        if (!allIssues.isEmpty()) {
+            QFAIL(qPrintable(QStringLiteral("AiPromptLibraryDialog lint failures:\n%1").arg(allIssues.join(QLatin1Char('\n')))));
+        }
+    }
+}
+#endif
 
 QTEST_MAIN(tst_AiCore)
 #include "tst_AiCore.moc"

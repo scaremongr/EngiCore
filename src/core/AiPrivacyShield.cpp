@@ -3419,7 +3419,8 @@ void AiPrivacyShield::appendOutboundAuditEntry(const QString &purpose,
                                                const QString &blockReason,
                                                bool recordToSecurityCenter)
 {
-    if (!config().auditLogEnabled) {
+    const AiPrivacyConfig cfg = config();
+    if (!cfg.auditLogEnabled && !cfg.serverPolicyEnforced) {
         return;
     }
 
@@ -3432,6 +3433,7 @@ void AiPrivacyShield::appendOutboundAuditEntry(const QString &purpose,
     QJsonObject rec{
         {"ts", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
         {"user", qEnvironmentVariable("USERNAME", qEnvironmentVariable("USER", "user"))},
+        {"event_type", blocked ? QStringLiteral("policy_blocked") : QStringLiteral("llm_request")},
         {"purpose", purpose},
         {"tier", tierCode(classifyProviderTier(profile))},
         {"provider", profile.id},
@@ -3451,19 +3453,21 @@ void AiPrivacyShield::appendOutboundAuditEntry(const QString &purpose,
         rec.insert("block_reason", blockReason.left(240));
     }
 
-    QMutexLocker lk(&gAuditLogMutex);
-    const QString path = auditLogPath();
-    constexpr qint64 kMaxLogBytes = 5 * 1024 * 1024;
-    if (QFileInfo::exists(path) && QFileInfo(path).size() >= kMaxLogBytes) {
-        const QString prev = path + QStringLiteral(".prev");
-        QFile::remove(prev);
-        QFile::rename(path, prev);
-    }
-    QFile f(path);
-    if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
-        f.write(QJsonDocument(rec).toJson(QJsonDocument::Compact));
-        f.write("\n");
-        f.close();
+    if (cfg.auditLogEnabled) {
+        QMutexLocker lk(&gAuditLogMutex);
+        const QString path = auditLogPath();
+        constexpr qint64 kMaxLogBytes = 5 * 1024 * 1024;
+        if (QFileInfo::exists(path) && QFileInfo(path).size() >= kMaxLogBytes) {
+            const QString prev = path + QStringLiteral(".prev");
+            QFile::remove(prev);
+            QFile::rename(path, prev);
+        }
+        QFile f(path);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+            f.write(QJsonDocument(rec).toJson(QJsonDocument::Compact));
+            f.write("\n");
+            f.close();
+        }
     }
 
     if (recordToSecurityCenter) {

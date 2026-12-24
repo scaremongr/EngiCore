@@ -36,6 +36,7 @@ AiAgentTelemetryBar::AiAgentTelemetryBar(QWidget *parent)
     buildUi();
     applyTheme(false);
     refreshLabels();
+    updateAutoVisibility();
 }
 
 void AiAgentTelemetryBar::buildUi()
@@ -71,7 +72,7 @@ void AiAgentTelemetryBar::buildUi()
 
     mExpandBtn = makePill(QStringLiteral("aiTelemetryExpandBtn"));
     mExpandBtn->setText(QStringLiteral("▾"));
-    mExpandBtn->setToolTip(tr("Показать или скрыть подробности контекста, DAG-плана, параллельных чтений и специалистов"));
+    mExpandBtn->setToolTip(tr("Показать или скрыть подробности контекста, плана выполнения и работы специалистов"));
 
     stripRow->addWidget(mContextBudgetBtn);
     stripRow->addWidget(mDagPlanBtn);
@@ -90,7 +91,7 @@ void AiAgentTelemetryBar::buildUi()
     detLay->setSpacing(4);
 
     auto *detHeader = new QHBoxLayout();
-    auto *detTitle = new QLabel(tr("Телеметрия оркестрации (AG02 · AG04 · AG07 · AG08 · AG11)"), mDetailsFrame);
+    auto *detTitle = new QLabel(tr("Диагностика сессии ИИ"), mDetailsFrame);
     detTitle->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 8.5pt;"));
     mCompactNowBtn = new QPushButton(tr("🧹 Сжать контекст"), mDetailsFrame);
     mCompactNowBtn->setObjectName(QStringLiteral("aiTelemetryCompactBtn"));
@@ -117,6 +118,27 @@ void AiAgentTelemetryBar::toggleDetails()
     setDetailsExpanded(!mDetailsExpanded);
 }
 
+void AiAgentTelemetryBar::setUserPinnedVisible(bool pinned)
+{
+    mUserPinnedVisible = pinned;
+    updateAutoVisibility();
+}
+
+bool AiAgentTelemetryBar::hasActionableActivity() const
+{
+    if (mDetailsExpanded) return true;
+    if (mHasBudget && mBudget.utilizationPercent >= 75) return true;
+    if (!mPlanJson.value(QStringLiteral("steps")).toArray().isEmpty()) return true;
+    if (mSpecialistRunning || !mSpecialistRecords.isEmpty()) return true;
+    return false;
+}
+
+void AiAgentTelemetryBar::updateAutoVisibility()
+{
+    const bool shouldShow = mUserPinnedVisible || hasActionableActivity();
+    setVisible(shouldShow);
+}
+
 void AiAgentTelemetryBar::setDetailsExpanded(bool expanded)
 {
     mDetailsExpanded = expanded;
@@ -129,6 +151,7 @@ void AiAgentTelemetryBar::setDetailsExpanded(bool expanded)
     if (expanded) {
         rebuildDetailsText();
     }
+    updateAutoVisibility();
 }
 
 void AiAgentTelemetryBar::updateContextBudget(const AiMeasuredContextBudget &budget)
@@ -242,30 +265,35 @@ void AiAgentTelemetryBar::refreshLabels()
 {
     if (mContextBudgetBtn) {
         if (!mHasBudget) {
-            mContextBudgetBtn->setText(tr("📊 —"));
+            mContextBudgetBtn->setText(tr("Контекст: —"));
+            mContextBudgetBtn->setStyleSheet(QString());
         } else {
-            QString txt = tr("📊 %1% (%2)")
+            QString txt = tr("Контекст: %1% (%2)")
                               .arg(mBudget.utilizationPercent)
                               .arg(formatKiloTokens(mBudget.totalTokens));
             if (mCompactionCount > 0) {
-                txt += tr(" · Сж.%1").arg(mCompactionCount);
+                txt += tr(" · сжатий: %1").arg(mCompactionCount);
             }
             mContextBudgetBtn->setText(txt);
+            if (mBudget.utilizationPercent >= 90) {
+                mContextBudgetBtn->setStyleSheet(QStringLiteral("color: #dc2626; border-color: #dc2626; font-weight: 600;"));
+            } else if (mBudget.utilizationPercent >= 75) {
+                mContextBudgetBtn->setStyleSheet(QStringLiteral("color: #d97706; border-color: #d97706; font-weight: 600;"));
+            } else {
+                mContextBudgetBtn->setStyleSheet(QString());
+            }
             mContextBudgetBtn->setToolTip(
-                tr("Реальный измеренный бюджет контекста (AiContextBudgetManager):\n"
-                   "• Системный промпт: %1 ток. (%2 Б)\n"
-                   "• Схемы инструментов (%3 шт.): %4 ток. (%5 Б)\n"
-                   "• История сообщений (%6 шт.): %7 ток. (%8 Б)\n"
-                   "• Итого: %9 / %10 ток. (%11%)\n"
-                   "• Автосжатий (с сохранением ID/хендлов/пар tool_calls): %12")
+                tr("Заполнение контекстного окна модели:\n"
+                   "• Системная инструкция: %1 ток.\n"
+                   "• Описания инструментов (%2 шт.): %3 ток.\n"
+                   "• История диалога (%4 шт.): %5 ток.\n"
+                   "• Всего: %6 / %7 ток. (%8%)\n"
+                   "• Выполнено сжатий: %9")
                     .arg(mBudget.systemPromptTokens)
-                    .arg(mBudget.systemPromptBytes)
                     .arg(mBudget.toolSchemasCount)
                     .arg(mBudget.toolSchemasTokens)
-                    .arg(mBudget.toolSchemasBytes)
                     .arg(mBudget.messagesCount)
                     .arg(mBudget.messagesTokens)
-                    .arg(mBudget.messagesBytes)
                     .arg(mBudget.totalTokens)
                     .arg(mBudget.contextWindowTokens)
                     .arg(mBudget.utilizationPercent)
@@ -275,18 +303,16 @@ void AiAgentTelemetryBar::refreshLabels()
 
     if (mDagPlanBtn) {
         const QJsonArray steps = mPlanJson.value(QStringLiteral("steps")).toArray();
-        if (steps.isEmpty()) {
-            mDagPlanBtn->setText(tr("🗺️ DAG: —"));
-            mDagPlanBtn->setToolTip(tr("Явный граф шагов DAG (AiDependencyPlan): появится при многошаговом плане"));
-        } else {
+        mDagPlanBtn->setVisible(!steps.isEmpty());
+        if (!steps.isEmpty()) {
             const int done = mPlanJson.value(QStringLiteral("completed_count")).toInt(0);
-            QString txt = tr("🗺️ DAG: %1/%2").arg(done).arg(steps.size());
+            QString txt = tr("План: %1/%2").arg(done).arg(steps.size());
             if (mReplanCount > 0) {
                 txt += tr(" ↻%1").arg(mReplanCount);
             }
             mDagPlanBtn->setText(txt);
             mDagPlanBtn->setToolTip(
-                tr("Выполнено шагов: %1 из %2 · Перепланирований веток: %3")
+                tr("Выполнено шагов плана: %1 из %2 · Перестроений: %3")
                     .arg(done)
                     .arg(steps.size())
                     .arg(mReplanCount));
@@ -294,55 +320,49 @@ void AiAgentTelemetryBar::refreshLabels()
     }
 
     if (mParallelBtn) {
+        const bool showParallel = mParallelRunning || mParallelBatchCount > 0;
+        mParallelBtn->setVisible(showParallel);
         if (mParallelRunning) {
-            mParallelBtn->setText(tr("⚡ Потоки: %1…").arg(mLastBatchSize));
+            mParallelBtn->setText(tr("Фон: %1 задач…").arg(mLastBatchSize));
         } else if (mParallelBatchCount > 0) {
-            mParallelBtn->setText(tr("⚡ Потоки: %1").arg(mLastBatchSize));
+            mParallelBtn->setText(tr("Фон: %1 задач").arg(mLastBatchSize));
             mParallelBtn->setToolTip(
-                tr("Последний пакет параллельного чтения (AiParallelReadScheduler):\n"
-                   "• Задач в пакете: %1 (успешно: %2, ошибок: %3)\n"
-                   "• Уникальных потоков: %4 · Время: %5 мс\n"
-                   "• Всего пакетов за запуск: %6 (результаты строго в порядке плана)")
+                tr("Последняя пачка фонового чтения:\n"
+                   "• Задач: %1 (успешно: %2, ошибок: %3)\n"
+                   "• Потоков: %4 · Время: %5 мс\n"
+                   "• Всего пачек за диалог: %6")
                     .arg(mLastBatchSize)
                     .arg(mLastBatchSucceeded)
                     .arg(mLastBatchFailed)
                     .arg(mLastBatchThreads)
                     .arg(mLastBatchDurationMs)
                     .arg(mParallelBatchCount));
-        } else {
-            mParallelBtn->setText(tr("⚡ Потоки"));
-            mParallelBtn->setToolTip(tr("Ограниченное параллельное чтение независимых документов (AiParallelReadScheduler)"));
         }
     }
 
     if (mSpecialistBtn) {
+        const bool showSpec = mSpecialistRunning || !mSpecialistRecords.isEmpty();
+        mSpecialistBtn->setVisible(showSpec);
         if (mSpecialistRunning) {
-            mSpecialistBtn->setText(tr("🎓 Спец.: %1…").arg(mActiveSpecialistRole.left(12)));
+            mSpecialistBtn->setText(tr("Команда: %1…").arg(mActiveSpecialistRole.left(14)));
         } else if (!mSpecialistRecords.isEmpty()) {
             int totalFindings = 0;
             for (const QJsonValue &v : mSpecialistRecords) {
                 totalFindings += v.toObject().value(QStringLiteral("findings_count")).toInt(0);
             }
-            mSpecialistBtn->setText(tr("🎓 Спец.: %1 (%2)")
-                                        .arg(mSpecialistRecords.size())
-                                        .arg(totalFindings));
-        } else {
-            mSpecialistBtn->setText(tr("🎓 Спец.: 0"));
+            mSpecialistBtn->setText(totalFindings > 0
+                                        ? tr("Команда: %1 (%2)").arg(mSpecialistRecords.size()).arg(totalFindings)
+                                        : tr("Команда: %1").arg(mSpecialistRecords.size()));
         }
     }
 
     if (mRunnerStateBadge) {
-        mRunnerStateBadge->setText(
-            mCoreRunnerActive
-                ? mRunnerStateLabel
-                : mRunnerStateLabel);
-        mRunnerStateBadge->setToolTip(
-            mCoreRunnerActive
-                ? tr("⚙️ Core Runner · %1").arg(mRunnerStateLabel)
-                : tr("Чат · %1").arg(mRunnerStateLabel));
+        mRunnerStateBadge->setText(mRunnerStateLabel);
+        mRunnerStateBadge->setToolTip(tr("Состояние: %1").arg(mRunnerStateLabel));
     }
 
     rebuildDetailsText();
+    updateAutoVisibility();
 }
 
 void AiAgentTelemetryBar::rebuildDetailsText()
@@ -374,7 +394,7 @@ void AiAgentTelemetryBar::rebuildDetailsText()
 
     const QJsonArray steps = mPlanJson.value(QStringLiteral("steps")).toArray();
     if (!steps.isEmpty()) {
-        lines << QStringLiteral("[DAG-план] Выполнено %1/%2 | Перепланирований: %3")
+        lines << QStringLiteral("[План выполнения] Выполнено %1/%2 | Перестроений: %3")
                      .arg(mPlanJson.value(QStringLiteral("completed_count")).toInt(0))
                      .arg(steps.size())
                      .arg(mReplanCount);
@@ -395,7 +415,7 @@ void AiAgentTelemetryBar::rebuildDetailsText()
                               tk.isEmpty() ? QStringLiteral("—") : tk);
         }
     } else {
-        lines << QStringLiteral("[DAG-план] Активных зависимостей пока нет.");
+        lines << QStringLiteral("[План выполнения] Многошаговый план не активен.");
     }
 
     if (mParallelRunning) {

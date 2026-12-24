@@ -2,9 +2,14 @@
 #include "AiPrivacyShield.h"
 #include "AiSessionStore.h"
 
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
 #include <QMutexLocker>
 #include <QRecursiveMutex>
 #include <QRunnable>
+#include <QStandardPaths>
 #include <QThreadPool>
 #include <atomic>
 
@@ -462,6 +467,193 @@ QJsonObject IAiHostBridge::loadEnterpriseAdminPolicy() const
 void IAiHostBridge::recordRemoteSecurityAuditEvent(const QJsonObject &eventJson) const
 {
     Q_UNUSED(eventJson);
+}
+
+namespace {
+
+QString localSharedPromptsJsonPath()
+{
+    const QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    QDir().mkpath(base);
+    return QDir(base).filePath(QStringLiteral("ai_prompts_library.json"));
+}
+
+qint64 nextLocalPromptId(const QList<AiSharedPromptItem> &items)
+{
+    qint64 mx = 0;
+    for (const auto &it : items) {
+        if (it.id > mx) mx = it.id;
+    }
+    return mx + 1;
+}
+
+bool readLocalPromptsFile(QList<AiSharedPromptItem> &out, QString *errOut)
+{
+    out.clear();
+    const QString path = localSharedPromptsJsonPath();
+    QFile f(path);
+    if (!f.exists()) {
+        // Also migrate legacy ai_custom_workflows.json on first read if present
+        const QString legacyPath = QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation))
+                                       .filePath(QStringLiteral("ai_custom_workflows.json"));
+        QFile lf(legacyPath);
+        if (lf.open(QIODevice::ReadOnly)) {
+            const QJsonDocument ld = QJsonDocument::fromJson(lf.readAll());
+            const QJsonArray arr = ld.isArray() ? ld.array() : ld.object().value(QStringLiteral("workflows")).toArray();
+            qint64 seq = 1;
+            for (const QJsonValue &v : arr) {
+                const QJsonObject o = v.toObject();
+                const QString title = o.value(QStringLiteral("title")).toString().trimmed();
+                const QString prompt = o.value(QStringLiteral("prompt")).toString().trimmed();
+                if (title.isEmpty() || prompt.isEmpty()) continue;
+                AiSharedPromptItem it;
+                it.id = seq++;
+                it.title = title;
+                it.category = QStringLiteral("Общие");
+                it.promptText = prompt;
+                it.isShared = false;
+                it.canEdit = true;
+                out.append(it);
+            }
+            lf.close();
+        }
+        return true;
+    }
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (errOut) *errOut = f.errorString();
+        return false;
+    }
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    f.close();
+    const QJsonArray arr = doc.isArray() ? doc.array() : doc.object().value(QStringLiteral("prompts")).toArray();
+    for (const QJsonValue &v : arr) {
+        const QJsonObject o = v.toObject();
+        const QString title = o.value(QStringLiteral("title")).toString().trimmed();
+        const QString prompt = o.value(QStringLiteral("prompt_text")).toString().trimmed();
+        if (title.isEmpty() || prompt.isEmpty()) continue;
+        AiSharedPromptItem it;
+        it.id = o.value(QStringLiteral("id")).toInteger(0);
+        it.title = title;
+        it.category = o.value(QStringLiteral("category")).toString(QStringLiteral("Общие")).trimmed();
+        if (it.category.isEmpty()) it.category = QStringLiteral("Общие");
+        it.description = o.value(QStringLiteral("description")).toString();
+        it.promptText = prompt;
+        it.isShared = o.value(QStringLiteral("scope")).toString(QStringLiteral("personal")) == QLatin1String("shared");
+        it.authorLogin = o.value(QStringLiteral("author_login")).toString();
+        it.authorName = o.value(QStringLiteral("author_name")).toString();
+        it.tags = o.value(QStringLiteral("tags")).toString();
+        it.isPinned = o.value(QStringLiteral("is_pinned")).toBool(false);
+        it.usageCount = o.value(QStringLiteral("usage_count")).toInt(0);
+        it.updatedAt = o.value(QStringLiteral("updated_at")).toString();
+        it.canEdit = true;
+        out.append(it);
+    }
+    return true;
+}
+
+bool writeLocalPromptsFile(const QList<AiSharedPromptItem> &items, QString *errOut)
+{
+    QJsonArray arr;
+    for (const auto &it : items) {
+        arr.append(QJsonObject{
+            {QStringLiteral("id"), it.id},
+            {QStringLiteral("title"), it.title},
+            {QStringLiteral("category"), it.category},
+            {QStringLiteral("description"), it.description},
+            {QStringLiteral("prompt_text"), it.promptText},
+            {QStringLiteral("scope"), it.isShared ? QStringLiteral("shared") : QStringLiteral("personal")},
+            {QStringLiteral("author_login"), it.authorLogin},
+            {QStringLiteral("author_name"), it.authorName},
+            {QStringLiteral("tags"), it.tags},
+            {QStringLiteral("is_pinned"), it.isPinned},
+            {QStringLiteral("usage_count"), it.usageCount},
+            {QStringLiteral("updated_at"), it.updatedAt}
+        });
+    }
+    QFile f(localSharedPromptsJsonPath());
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (errOut) *errOut = f.errorString();
+        return false;
+    }
+    f.write(QJsonDocument(QJsonObject{{QStringLiteral("prompts"), arr}}).toJson(QJsonDocument::Indented));
+    f.close();
+    return true;
+}
+
+} // namespace
+
+bool IAiHostBridge::isRemotePromptsStorageAvailable() const
+{
+    return false;
+}
+
+QString IAiHostBridge::remotePromptsStorageLabel() const
+{
+    return QStringLiteral("Локальная библиотека на этом ПК (ai_prompts_library.json)");
+}
+
+bool IAiHostBridge::listSharedPrompts(QList<AiSharedPromptItem> &out, QString *errOut) const
+{
+    return readLocalPromptsFile(out, errOut);
+}
+
+bool IAiHostBridge::saveSharedPrompt(AiSharedPromptItem &itemInOut, QString *errOut) const
+{
+    if (itemInOut.title.trimmed().isEmpty() || itemInOut.promptText.trimmed().isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Заполните название и текст промпта.");
+        return false;
+    }
+    QList<AiSharedPromptItem> items;
+    readLocalPromptsFile(items, nullptr);
+    itemInOut.title = itemInOut.title.trimmed();
+    itemInOut.category = itemInOut.category.trimmed().isEmpty() ? QStringLiteral("Общие") : itemInOut.category.trimmed();
+    itemInOut.promptText = itemInOut.promptText.trimmed();
+    itemInOut.updatedAt = QDateTime::currentDateTime().toString(QStringLiteral("dd.MM.yyyy HH:mm"));
+    if (itemInOut.authorName.isEmpty()) itemInOut.authorName = currentUserDisplayName();
+    itemInOut.canEdit = true;
+
+    bool found = false;
+    if (itemInOut.id > 0) {
+        for (auto &it : items) {
+            if (it.id == itemInOut.id) {
+                itemInOut.usageCount = qMax(itemInOut.usageCount, it.usageCount);
+                it = itemInOut;
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        itemInOut.id = nextLocalPromptId(items);
+        items.append(itemInOut);
+    }
+    return writeLocalPromptsFile(items, errOut);
+}
+
+bool IAiHostBridge::deleteSharedPrompt(qint64 promptId, QString *errOut) const
+{
+    QList<AiSharedPromptItem> items;
+    if (!readLocalPromptsFile(items, errOut)) return false;
+    const int before = items.size();
+    for (int i = items.size() - 1; i >= 0; --i) {
+        if (items[i].id == promptId) items.removeAt(i);
+    }
+    if (items.size() == before) return true;
+    return writeLocalPromptsFile(items, errOut);
+}
+
+void IAiHostBridge::incrementSharedPromptUsage(qint64 promptId) const
+{
+    if (promptId <= 0) return;
+    QList<AiSharedPromptItem> items;
+    if (!readLocalPromptsFile(items, nullptr)) return;
+    for (auto &it : items) {
+        if (it.id == promptId) {
+            it.usageCount += 1;
+            writeLocalPromptsFile(items, nullptr);
+            return;
+        }
+    }
 }
 
 // ── AiHostRegistry ─────────────────────────────────────────────────────────

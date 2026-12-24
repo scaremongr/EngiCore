@@ -120,6 +120,7 @@ namespace AiDwgCore.Rendering
                     case 'k':
                     case 'p':
                     case 'W':
+                    case 'w':
                     case 'T':
                     case 'Q':
                         return true;
@@ -129,6 +130,7 @@ namespace AiDwgCore.Rendering
                         if (fontSwitches > 1 || i > 2) return true;
                         break;
                     case 'H':
+                    case 'h':
                         heightSwitches++;
                         if (heightSwitches > 1 || i > 2) return true;
                         break;
@@ -335,11 +337,13 @@ namespace AiDwgCore.Rendering
                                 i = semi + 1;
                                 continue;
                             case 'H':
+                            case 'h':
                                 FlushBuf();
                                 ApplyHeightSwitch(ref state, payload);
                                 i = semi + 1;
                                 continue;
                             case 'W':
+                            case 'w':
                                 FlushBuf();
                                 ApplyWidthSwitch(ref state, payload);
                                 i = semi + 1;
@@ -449,7 +453,7 @@ namespace AiDwgCore.Rendering
             if (double.TryParse(t.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v > 0.05)
             {
                 double nw = rel ? (state.WidthFactor * v) : v;
-                state.WidthFactor = Math.Max(0.15, Math.Min(3.0, nw));
+                state.WidthFactor = Math.Max(0.10, Math.Min(5.0, nw));
             }
         }
 
@@ -706,7 +710,8 @@ namespace AiDwgCore.Rendering
             RgbColor baseColor,
             bool monochrome,
             Box2D viewFilter,
-            ref int drawn)
+            ref int drawn,
+            double? explicitBaseWidthFactor = null)
         {
             if (mt == null || string.IsNullOrWhiteSpace(mt.Value)) return;
 
@@ -719,15 +724,50 @@ namespace AiDwgCore.Rendering
             double baseH = mt.Height > 1e-4
                 ? mt.Height
                 : ((mt.Style ?? fallbackTextStyle)?.Height > 1e-4 ? (mt.Style ?? fallbackTextStyle).Height : 2.5);
-            double baseWf = (mt.Style ?? fallbackTextStyle)?.Width > 0.05
-                ? (mt.Style ?? fallbackTextStyle).Width
+            TextStyle effStyleObj = mt.Style ?? fallbackTextStyle;
+            double baseWf = (effStyleObj?.Width > 0.05 && effStyleObj.Width <= 5.0)
+                ? effStyleObj.Width
                 : TextMetrics.DefaultWidthFactor;
+            if (explicitBaseWidthFactor.HasValue && explicitBaseWidthFactor.Value > 0.05 && explicitBaseWidthFactor.Value <= 5.0)
+            {
+                bool fbExplicit = Math.Abs(explicitBaseWidthFactor.Value - 1.0) > 1e-3;
+                bool styleExplicit = effStyleObj != null && effStyleObj.Width > 0.05 && Math.Abs(effStyleObj.Width - 1.0) > 1e-3;
+                if (fbExplicit || !styleExplicit)
+                    baseWf = explicitBaseWidthFactor.Value;
+            }
             double wrapW = mt.RectangleWidth > 1e-4
                 ? mt.RectangleWidth
                 : (mt.ColumnData != null && mt.ColumnData.Width > 1e-4 ? mt.ColumnData.Width : 0.0);
 
             bool darkBg = canvas is SkiaCanvas sc && sc.HasDarkBackground;
-            var paragraphs = Parse(mt.Value, mt.Style ?? fallbackTextStyle, baseH, baseWf, baseColor, monochrome, darkBg);
+            var paragraphs = Parse(mt.Value, effStyleObj, baseH, baseWf, baseColor, monochrome, darkBg);
+
+            // AutoCAD single-line fidelity: if the drawing had no explicit line breaks and AutoCAD recorded
+            // a single-line VerticalHeight (<= 1.65 * baseH), compress WidthFactor modestly instead of
+            // wrapping into 2 narrow lines due to slight substitute-font metric differences.
+            if (paragraphs.Count == 1 && wrapW > baseH * 1.1 &&
+                mt.VerticalHeight >= baseH * 0.55 && mt.VerticalHeight <= baseH * 1.65)
+            {
+                double singleLineW = 0.0;
+                foreach (var run in paragraphs[0].Runs)
+                    singleLineW += MeasureRunWidth(run);
+                if (singleLineW > wrapW * 1.02)
+                {
+                    double targetW = (mt.HorizontalWidth >= baseH * 0.8 && mt.HorizontalWidth <= wrapW * 1.06)
+                        ? Math.Min(wrapW, mt.HorizontalWidth * 1.02)
+                        : wrapW;
+                    double scale = targetW / singleLineW;
+                    if (scale >= 0.35 && scale < 1.0)
+                    {
+                        foreach (var run in paragraphs[0].Runs)
+                        {
+                            run.WidthFactor = Math.Max(0.10, run.WidthFactor * scale);
+                            run.MeasuredWidth = MeasureRunWidth(run);
+                        }
+                    }
+                }
+            }
+
             var vLines = LayoutParagraphs(paragraphs, wrapW, baseH);
             if (vLines.Count == 0) return;
 

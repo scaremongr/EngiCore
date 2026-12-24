@@ -4,6 +4,7 @@
 #include "runtime/AiSpecialistDelegator.h"
 #include "AiAgentService.h"
 #include "AiAgentTelemetryBar.h"
+#include "AiPromptLibraryDialog.h"
 #include "AiBridgeServer.h"
 #include "AiCadOfficeEngine.h"
 #include "AiCliSubscriptionBackend.h"
@@ -843,6 +844,15 @@ AiChatSessionPane::AiChatSessionPane(AiAgentService *service,
 AiChatSessionPane::~AiChatSessionPane()
 {
     mRunnerObserverLifetime.reset();
+    if (mStreamRenderTimer) {
+        mStreamRenderTimer->stop();
+    }
+    if (mDeferredSaveTimer) {
+        mDeferredSaveTimer->stop();
+    }
+    if (mActiveProjectTeamCancelFlag) {
+        mActiveProjectTeamCancelFlag->store(true);
+    }
     if (!mActiveScheduleRunId.isEmpty()) {
         const QString schedId = mActiveScheduleRunId;
         mActiveScheduleRunId.clear();
@@ -854,12 +864,15 @@ AiChatSessionPane::~AiChatSessionPane()
         mEmbeddedIfcViewerDialog->close();
     }
     if (mLlmClient) {
+        QObject::disconnect(mLlmClient, nullptr, this, nullptr);
         mLlmClient->abort();
     }
     if (mBgKbClient) {
+        QObject::disconnect(mBgKbClient, nullptr, this, nullptr);
         mBgKbClient->abort();
     }
     if (mCompactClient) {
+        QObject::disconnect(mCompactClient, nullptr, this, nullptr);
         mCompactClient->abort();
     }
 }
@@ -1699,6 +1712,7 @@ void AiChatSessionPane::setupUi()
     root->addWidget(mActivityBar);
 
     mAgentTelemetryBar = new AiAgentTelemetryBar(container);
+    mAgentTelemetryBar->setUserPinnedVisible(false);
     connect(mAgentTelemetryBar, &AiAgentTelemetryBar::compactRequested,
             this, &AiChatSessionPane::onCompactConversationClicked);
     root->addWidget(mAgentTelemetryBar);
@@ -3249,294 +3263,104 @@ QList<BuiltInWorkflowDef> builtInWorkflowCatalog()
     if (!hasHostDms) {
         return {
             {QStringLiteral("wf_sa_1"),
-             QObject::tr("1. Ревью документа Word / спецификации (ГОСТ/СП)"),
-             QObject::tr("📝 Проверить документ Word (ПЗ / спецификация)"),
-             QObject::tr("Полнота разделов, нормы ГОСТ/СП, замечания и правки"),
+             QObject::tr("1. Ревью документа Word / PDF (ГОСТ / СП)"),
+             QObject::tr("📝 Проверить документ Word / PDF"),
+             QObject::tr("Структура, нормы ГОСТ/СП, противоречия и таблица замечаний"),
              QObject::tr("Проведи подробное инженерное ревью прикреплённых документов (или уточни, какой файл проверить). "
                          "Проверь структуру, полноту разделов, числовые и логические противоречия, актуальность ГОСТ/СП и опечатки. "
                          "Выдай таблицу замечаний и предложи правки."),
-             5, false},
+             6, false},
             {QStringLiteral("wf_sa_2"),
-             QObject::tr("2. Ревизия чертежа DWG / DXF (нормоконтроль, слои, коллизии)"),
+             QObject::tr("2. Ревизия чертежа DWG / DXF"),
              QObject::tr("📐 Нормоконтроль чертежа DWG"),
-             QObject::tr("Штамп, перебитые размеры, слои, коллизии, Xref и качество"),
+             QObject::tr("Штамп, перебитые размеры, слои, коллизии и Xref"),
              QObject::tr("Проведи полную техническую ревизию прикреплённого DWG/DXF-чертежа через audit_dwg и query_dwg_spatial: "
                          "перебитые размеры, заполнение штампа, устаревшие ГОСТ/СП, коллизии, дубликаты и объекты на слое 0. "
                          "Выдай таблицу замечаний и предложи исправления."),
-             4, false},
+             5, false},
             {QStringLiteral("wf_sa_3"),
              QObject::tr("3. Аудит формул и ВОР в Excel"),
-             QObject::tr("📊 Аудит формул и ведомостей Excel"),
+             QObject::tr("📊 Аудит формул и ВОР Excel"),
              QObject::tr("Ошибки #REF!/#DIV/0!, ручные итоги вместо SUM и сверка сумм"),
              QObject::tr("Проверь прикреплённую таблицу Excel через inspect_excel_structure и audit_excel_formulas: "
                          "найди ошибки формул, вбитые вручную итоги, сдвиги диапазонов и арифметические расхождения."),
-             3, false},
+             4, false},
             {QStringLiteral("wf_sa_4"),
-             QObject::tr("4. Извлечь ВОР / спецификацию ГОСТ 21.110 из DWG"),
-             QObject::tr("📑 Спецификация ГОСТ 21.110 из DWG"),
+             QObject::tr("4. Спецификация ГОСТ 21.110 из DWG"),
+             QObject::tr("📑 Спецификация из DWG в Excel"),
              QObject::tr("Извлечь блоки и количества из чертежа в Excel с формулами"),
              QObject::tr("Извлеки из прикреплённого DWG-чертежа блоки, атрибуты, длины и количества (extract_dwg_boq), "
                          "сгруппируй позиции по ГОСТ 21.110 и сформируй спецификацию в Excel (build_excel_pro с живыми формулами)."),
-             2, false},
-            {QStringLiteral("wf_sa_5"),
-             QObject::tr("5. Начертить чертёж DWG с нуля (ГОСТ / СПДС)"),
-             QObject::tr("✏️ Начертить чертёж DWG с нуля"),
-             QObject::tr("Построение плана, схемы или профиля в DWG + проверка рендером"),
-             QObject::tr("Уточни исходные данные и формат листа, построй чертёж DWG по ГОСТ/СПДС (build_dwg_drawing) и покажи превью для визуальной проверки."),
-             0, false},
-            {QStringLiteral("wf_sa_6"),
-             QObject::tr("6. Входной контроль OpenBIM IFC (МГЭ / СП 333) и ВОР"),
-             QObject::tr("🏗 Аудит IFC-модели (МГЭ / СП 333)"),
-             QObject::tr("Проверка структуры, свойств, классификатора и экспликация"),
-             QObject::tr("Выполни входной контроль прикреплённой IFC-модели через audit_ifc_model и извлеки ведомость объёмов / экспликацию помещений через extract_ifc_boq."),
-             0, true},
-            {QStringLiteral("wf_sa_7"),
-             QObject::tr("7. Проверка PDF-тома (783/пр) и формирование ИУЛ"),
-             QObject::tr("📕 Проверка PDF-тома и ИУЛ (MD5/CRC32)"),
-             QObject::tr("Форматы ГОСТ, пустые страницы, текстовый слой и ИУЛ ГОСТ 2.051"),
-             QObject::tr("Проверь прикреплённый PDF-том через inspect_pdf_booklet (форматы, текстовый слой, пустые страницы) и при необходимости сформируй ИУЛ (generate_iul_docx) с контрольными суммами."),
-             0, false},
-            {QStringLiteral("wf_sa_8"),
-             QObject::tr("8. Разбор замечаний экспертизы и подготовка ответов (.docx)"),
-             QObject::tr("⚖️ Ответы на замечания экспертизы"),
-             QObject::tr("Структурирование перечня замечаний и таблица ответов в Word"),
-             QObject::tr("Разбери прикреплённый перечень замечаний экспертизы (parse_expertise_remarks), сгруппируй по разделам и подготовь заготовку таблицы ответов в Word (build_expertise_response_docx)."),
-             0, false},
-            {QStringLiteral("wf_sa_9"),
-             QObject::tr("9. Проверка актуальности ссылок на ГОСТ / СП / СНиП"),
-             QObject::tr("📜 Проверка актуальности ГОСТ / СП"),
-             QObject::tr("Поиск устаревших нормативов и актуальных замен"),
-             QObject::tr("Проверь все ссылки на ГОСТ, СП, СНиП и СанПиН в прикреплённом документе через audit_normative_references и выдай таблицу устаревших норм с актуальными заменами."),
-             0, true},
+             3, false},
             {QStringLiteral("wf_sa_10"),
-             QObject::tr("10. Сравнить две версии локальных файлов (Word / Excel / DWG / IFC)"),
+             QObject::tr("5. Сравнить две версии файла (Word / Excel / DWG / IFC)"),
              QObject::tr("🔀 Сравнить две версии файла"),
              QObject::tr("Наглядный Diff изменений между старой и новой версиями"),
              QObject::tr("Сравни два прикреплённых файла (compare_document_versions, diff_dwg_drawings для DWG или diff_ifc_models для IFC) и подготовь понятный отчёт об изменениях."),
-             0, false},
+             2, false},
             {QStringLiteral("wf_sa_11"),
-             QObject::tr("11. Режим «Проектная команда» (ГИП + АР / КР / ЭОМ-ОВ-ВК / Нормоконтроль)"),
+             QObject::tr("6. Режим «Проектная команда» (ГИП + разделы)"),
              QObject::tr("👥 Проектная команда (ГИП)"),
-             QObject::tr("Декомпозиция поверх project_twin.json по разделам АР, КР, ЭОМ/ОВ/ВК и нормоконтролю"),
+             QObject::tr("Междисциплинарная проверка поверх project_twin.json"),
              QObject::tr("Проведи сквозной междисциплинарный аудит проекта поверх project_twin.json силами разделов АР, КР, ЭОМ/ОВ/ВК и Нормоконтролёра, сформируй сводные замечания и список мероприятий к согласованию."),
-             0, true}
+             1, true}
         };
     }
     return {
         {QStringLiteral("wf_1"),
-         QObject::tr("1. Ревью документа (ПЗ / спецификация / чертёж)"),
-         QObject::tr("📝 Проверить ПЗ (Word) или спецификацию"),
-         QObject::tr("Реквизиты, полнота разделов, нормы ГОСТ/СП и таблица замечаний"),
+         QObject::tr("1. Ревью документа Word / PDF (ГОСТ / СП)"),
+         QObject::tr("📝 Проверить ПЗ или спецификацию"),
+         QObject::tr("Реквизиты, полнота разделов, нормы ГОСТ/СП и замечания"),
          QObject::tr("Проведи подробное инженерное ревью прикреплённых документов (или уточни, какой документ проверить). "
-                     "Проверь: соответствие реквизитам проекта (шифр, стадия, ГИП, объект), полноту разделов, "
-                     "логические и числовые противоречия, соответствие ГОСТ/СП, опечатки. Выдай таблицу замечаний с рекомендациями по исправлению."),
-         5, false},
-        {QStringLiteral("wf_2"),
-         QObject::tr("2. Нормоконтроль комплекта + план исправлений"),
-         QObject::tr("✅ Нормоконтроль комплекта ГОСТ Р 21.101"),
-         QObject::tr("Штампы, карточки проекта, шифры и план исправлений"),
-         QObject::tr("Определи активный проект (или покажи список активных проектов), проведи нормоконтроль штампов и карточек. "
-                     "Сформируй таблицу ошибок по ГОСТ Р 21.101 и предложи план исправлений."),
-         0, false},
-        {QStringLiteral("wf_3"),
-         QObject::tr("3. Проверить Состав проекта и Технические условия (ТУ)"),
-         QObject::tr("📋 Состав проекта и статус ТУ"),
-         QObject::tr("Просроченные/истекающие ТУ, нестыковки шифров и пустые тома"),
-         QObject::tr("Определи активный проект (или уточни номер), проверь Состав проекта и Технические условия: "
-                     "просроченные/истекающие ТУ, отсутствующие файлы ТУ/заявок, замечания по истории, несовпадения шифров с составом, тома без титульных листов."),
-         0, false},
-        {QStringLiteral("wf_4"),
-         QObject::tr("4. Сводка ГИПа (состав, задачи, ТУ, согласования)"),
-         QObject::tr("📊 Краткая сводка ГИПа"),
-         QObject::tr("Состав, открытые задачи, ТУ и согласования по проекту"),
-         QObject::tr("Подготовь сводку ГИПа по активному проекту: состав проекта, открытые задачи, статус ТУ и согласований. Выдели узкие места и просрочки."),
-         0, false},
-        {QStringLiteral("wf_5"),
-         QObject::tr("5. Поиск аналогов и чертежей в архиве"),
-         QObject::tr("🔎 Поиск аналогов в архиве"),
-         QObject::tr("Найти похожие узлы, разделы и свежие чертежи"),
-         QObject::tr("Спроси у меня, какой узел, раздел или решение нужно найти, либо покажи последние изменённые документы."),
-         0, false},
-        {QStringLiteral("wf_6"),
-         QObject::tr("6. Анализ переписки и поручений по проекту"),
-         QObject::tr("📨 Анализ переписки и поручений"),
-         QObject::tr("Ключевые поручения, запросы заказчика и открытые письма"),
-         QObject::tr("Проверь переписку по активному проекту и выпиши ключевые поручения, запросы заказчика и открытые вопросы."),
-         0, false},
-        {QStringLiteral("wf_7"),
-         QObject::tr("7. Составить спецификацию по ГОСТ 21.110 из чертежей проекта"),
-         QObject::tr("📑 Спецификация ГОСТ 21.110 из DWG"),
-         QObject::tr("Извлечь блоки/количества из DWG в Word и Excel с формулами"),
-         QObject::tr("Возьми чертежи активного проекта, извлеки блоки, атрибуты и количества, сгруппируй позиции по ГОСТ 21.110, "
-                     "сформируй спецификацию в Word и Excel (build_excel_pro с живыми формулами) и подготовь загрузку в проект."),
-         0, false},
-        {QStringLiteral("wf_8"),
-         QObject::tr("8. Начертить типовой чертёж DWG и положить в проект"),
-         QObject::tr("✏️ Начертить чертёж DWG с нуля"),
-         QObject::tr("Построить чертёж по ГОСТ/СПДС и загрузить в проект"),
-         QObject::tr("Уточни параметры чертежа и целевой проект (или возьми активный), построй чертёж DWG по ГОСТ/СПДС (build_dwg_drawing) и подготовь загрузку в проект."),
-         0, false},
-        {QStringLiteral("wf_9"),
-         QObject::tr("9. Сформировать / обновить базу знаний проекта (PROJECT.md)"),
-         QObject::tr("📚 Обновить базу знаний проекта"),
-         QObject::tr("Собрать ключевые факты об объекте в общий PROJECT.md"),
-         QObject::tr("Изучи активный проект (реквизиты, состав проекта, ТУ, согласования, ключевые документы и текущую базу знаний), "
-                     "выдели только важные долгоживущие факты об объекте и обнови общую базу знаний проекта через update_project_knowledge."),
-         0, true},
+                     "Проверь соответствие реквизитам проекта, полноту разделов, числовые противоречия, актуальность ГОСТ/СП и опечатки. "
+                     "Выдай таблицу замечаний с рекомендациями по исправлению."),
+         6, false},
         {QStringLiteral("wf_10"),
-         QObject::tr("10. Ревизия чертежей DWG (штампы, размеры, коллизии, слои, Xref)"),
+         QObject::tr("2. Ревизия чертежа DWG / DXF"),
          QObject::tr("📐 Ревизия чертежа DWG"),
-         QObject::tr("Штамп, перебитые размеры, слои, коллизии, Xref и ВОР"),
+         QObject::tr("Штамп, перебитые размеры, слои, коллизии и Xref"),
          QObject::tr("Проведи техническую ревизию прикреплённых DWG-чертежей (или DWG активного проекта) через audit_dwg и query_dwg_spatial: "
                      "перебитые размеры, штампы, устаревшие ГОСТ/СП, коллизии, битые Xref и объекты на слое 0. Выдай таблицу замечаний и предложи исправления."),
+         5, false},
+        {QStringLiteral("wf_20"),
+         QObject::tr("3. Аудит формул Excel и сводная ВОР"),
+         QObject::tr("📊 Аудит формул Excel / ВОР"),
+         QObject::tr("Ошибки формул, вбитые руками итоги и объединение таблиц"),
+         QObject::tr("Проведи аудит прикреплённых таблиц Excel через inspect_excel_structure и audit_excel_formulas: "
+                     "найди ошибки #REF!/#DIV/0!/#VALUE!, вбитые руками итоги вместо =SUM(...) и неверные диапазоны. "
+                     "При наличии нескольких спецификаций предложи собрать сводную ВОР через merge_excel_specs."),
          4, false},
-        {QStringLiteral("wf_11"),
-         QObject::tr("11. Зарегистрировать скан в корреспонденции"),
-         QObject::tr("✉️ Распознать скан в корреспонденцию"),
-         QObject::tr("Перетащите скан/PDF письма и заполните карточку за 1 шаг"),
-         QObject::tr("Изучи прикреплённый файл/скан (read_document_content + inspect_document_images): определи направление, номер/дату, контрагента, "
-                     "подписанта, содержание и проект, подбери организацию (list_customers) и зарегистрируй запись через create_correspondence."),
-         2, true},
-        {QStringLiteral("wf_12"),
-         QObject::tr("12. Проверить / заполнить карточку проекта"),
-         QObject::tr("🗂 Карточка проекта"),
-         QObject::tr("Проверить пустые поля карточки и дозаполнить из документов"),
-         QObject::tr("Прочитай карточку активного проекта (get_project_card) и его документы. Покажи таблицу заполненных и пустых полей и предложи заполнить недостающие через update_project_card."),
-         0, false},
-        {QStringLiteral("wf_13"),
-         QObject::tr("13. Обзор заданий и планирования проекта"),
-         QObject::tr("📅 Задания, сроки и планирование"),
-         QObject::tr("Просрочки, перегрузка исполнителей и ближайшие вехи"),
-         QObject::tr("Проанализируй активные задания, график планирования и отпуска сотрудников (list_tasks + list_planning_deadlines + list_staff_availability): "
-                     "выдели просрочки, перегрузку и отпуска исполнителей."),
-         0, false},
-        {QStringLiteral("wf_14"),
-         QObject::tr("14. Аудит и актуализация ТУ и Согласований"),
-         QObject::tr("🏛 Аудит ТУ и согласований"),
-         QObject::tr("Истекающие ТУ, замечания инстанций и плановые даты"),
-         QObject::tr("Проверь реестр ТУ и Согласований активного проекта (list_technical_specs): выяви просроченные и истекающие ТУ, замечания и просроченные плановые даты."),
-         0, false},
+        {QStringLiteral("wf_30"),
+         QObject::tr("4. Сводка ГИПа по проекту"),
+         QObject::tr("📊 Сводка ГИПа по проекту"),
+         QObject::tr("ТУ, задания, письма, блокировки и трудозатраты"),
+         QObject::tr("Подготовь полную управленческую сводку ГИПа по активному проекту через get_project_health_summary: "
+                     "светофор рисков, просроченные/истекающие ТУ, горящие задания и вехи, входящие письма без ответа и заблокированные файлы."),
+         7, false},
+        {QStringLiteral("wf_21"),
+         QObject::tr("5. Собрать том на экспертизу (783/пр + ИУЛ)"),
+         QObject::tr("📦 Собрать том + ИУЛ (MD5/CRC32)"),
+         QObject::tr("783/пр, форматы ГОСТ, 80 МБ и контрольные суммы"),
+         QObject::tr("Собери том проектной документации для сдачи в МГЭ/ГГЭ (assemble_expertise_booklet) из прикреплённых файлов или выбранного раздела активного проекта: "
+                     "переведи документы в PDF, проверь лимит 80 МБ, форматы ГОСТ, пустые листы и сформируй ИУЛ с MD5 и CRC32."),
+         3, true},
         {QStringLiteral("wf_15"),
-         QObject::tr("15. Отработка замечаний экспертизы (МГЭ / ГГЭ)"),
-         QObject::tr("⚖️ Отработка замечаний МГЭ / ГГЭ"),
-         QObject::tr("Разбор замечаний → задания свободным инженерам + ответы .docx"),
+         QObject::tr("6. Отработка замечаний экспертизы"),
+         QObject::tr("⚖️ Ответы на замечания МГЭ / ГГЭ"),
+         QObject::tr("Разбор замечаний → задания инженерам + ответы .docx"),
          QObject::tr("Разбери прикреплённый файл замечаний экспертизы (parse_expertise_remarks), сопоставь каждое замечание с томом и свободным исполнителем (list_staff_availability), "
                      "подготовь задания (batch_create_remark_tasks) и таблицу ответов (build_expertise_response_docx)."),
-         0, false},
-        {QStringLiteral("wf_16"),
-         QObject::tr("16. Индексация и полнотекстовый поиск по архиву (RAG)"),
-         QObject::tr("🧠 Индексация архива проекта (RAG)"),
-         QObject::tr("Обновить полнотекстовый индекс документов, писем и БЗ"),
-         QObject::tr("Проиндексируй документы, письма и базу знаний текущего проекта (index_project_archive) для быстрого поиска через search_archive_content."),
-         0, false},
-        {QStringLiteral("wf_17"),
-         QObject::tr("17. Проверка актуальности ГОСТ и СП в документе"),
-         QObject::tr("📜 Проверка актуальности ГОСТ / СП"),
-         QObject::tr("Найти устаревшие СНиП/ГОСТ/СП и действующие замены"),
-         QObject::tr("Проверь все ссылки на ГОСТ/СП/СНиП/СанПиН в прикреплённом документе через audit_normative_references и выдай таблицу устаревших норм с действующими заменами."),
-         0, false},
+         2, false},
         {QStringLiteral("wf_18"),
-         QObject::tr("18. Сравнить две версии документа или чертежа"),
+         QObject::tr("7. Сравнить две версии файла"),
          QObject::tr("🔀 Сравнить версии документа / DWG"),
          QObject::tr("Наглядный Diff версий Word, Excel, IFC или DWG"),
          QObject::tr("Сравни две последние версии прикреплённого документа/чертежа через compare_document_versions (или diff_dwg_drawings для DWG) и подготовь отчёт об изменениях."),
-         0, false},
-        {QStringLiteral("wf_19"),
-         QObject::tr("19. Проверка PDF-тома и обзор ТИМ/BIM проекта"),
-         QObject::tr("📕 Проверка PDF-тома и ТИМ-реестра"),
-         QObject::tr("Форматы ГОСТ, пустые страницы, текстовый слой и модели ТИМ"),
-         QObject::tr("Проверь прикреплённый PDF-том (inspect_pdf_booklet) и статус информационных моделей ТИМ/BIM проекта (list_bim_models + get_bim_details)."),
-         0, false},
-        {QStringLiteral("wf_20"),
-         QObject::tr("20. Аудит формул Excel и сводная спецификация / ВОР"),
-         QObject::tr("📊 Аудит формул Excel и сводная ВОР"),
-         QObject::tr("Ошибки формул, вбитые руками итоги и объединение таблиц"),
-         QObject::tr("Проведи аудит прикреплённых таблиц Excel через inspect_excel_structure и audit_excel_formulas: "
-                     "найди ошибки #REF!/#DIV/0!/#VALUE!, вбитые руками числа в строках ИТОГО вместо =SUM(...), неверные диапазоны суммирования и скрытые данные. "
-                     "При наличии нескольких спецификаций — предложи собрать сводную ВОР через merge_excel_specs."),
-         0, true},
-        {QStringLiteral("wf_21"),
-         QObject::tr("21. Собрать том на экспертизу (783/пр + ИУЛ с MD5/CRC32)"),
-         QObject::tr("📦 Собрать том на экспертизу + ИУЛ"),
-         QObject::tr("783/пр, форматы ГОСТ, 80 МБ, контрольные суммы MD5/CRC32"),
-         QObject::tr("Собери том проектной документации для сдачи в МГЭ/ГГЭ (assemble_expertise_booklet) из прикреплённых файлов или выбранного раздела активного проекта: "
-                     "переведи Word/Excel/DWG в PDF, проверь лимит 80 МБ, форматы ГОСТ A4–A1, пустые листы и текстовый слой, сформируй ИУЛ с MD5 и CRC32 и выдай светофор готовности."),
-         3, false},
-        {QStringLiteral("wf_22"),
-         QObject::tr("22. Сквозной нормоконтроль ГИПа (DWG ↔ Excel ↔ Word)"),
-         QObject::tr("🔍 Сквозной нормоконтроль ГИПа"),
-         QObject::tr("Сверка DWG ↔ Excel ↔ Word: шифры, количества, формулы и нормы"),
-         QObject::tr("Проведи междисциплинарный сквозной нормоконтроль комплекта (audit_project_consistency): "
-                     "сверь реквизиты и шифры, количества оборудования между чертежами DWG и спецификациями Excel, формулы, устаревшие ГОСТ/СП и сроки ТУ. "
-                     "Сформируй сводную ведомость замечаний ГИПа в Word и Excel."),
-         0, false},
-        {QStringLiteral("wf_23"),
-         QObject::tr("23. Кто свободен? (отпуска, праздники и загрузка сотрудников)"),
-         QObject::tr("👥 Кто свободен? Отпуска и загрузка"),
-         QObject::tr("Замещающие на период отпусков и текущая загрузка по задачам"),
-         QObject::tr("Проверь отпуска, производственный календарь и текущую загрузку по задачам (list_staff_availability) на ближайшие 30 дней: "
-                     "кто сейчас в отпуске (и кто его замещает), у кого плановый отпуск, и кому безопаснее поставить новые задания."),
-         0, false},
-        {QStringLiteral("wf_24"),
-         QObject::tr("24. Подготовить официальное ответное письмо по корреспонденции"),
-         QObject::tr("🖋 Ответное письмо по корреспонденции"),
-         QObject::tr("Черновик официального ответа со ссылкой «На № … от …»"),
-         QObject::tr("Найди последнее входящее письмо по проекту (list_correspondence) или уточни ID письма, составь проект официального ответного письма "
-                     "через draft_correspondence_reply (с ссылкой «На № ... от ...», реквизитами адресата и объекта) и предложи зарегистрировать исходящее письмо."),
-         0, false},
-        {QStringLiteral("wf_25"),
-         QObject::tr("25. Междисциплинарная координация DWG (коллизии АР+КР+ОВ+ВК+ЭОМ)"),
-         QObject::tr("🧭 Координация DWG и матрица коллизий"),
-         QObject::tr("Сводный план разделов АР/КР/ОВ/ВК/ЭОМ и пересечения"),
-         QObject::tr("Собери чертежи DWG разных разделов активного проекта (или прикреплённые DWG) и выполни междисциплинарную координацию через coordinate_project_drawings: "
-                     "построй сводный план с кружками коллизий, увеличенные кропы критичных пересечений и таблицу коллизий по разделам."),
-         0, true},
-        {QStringLiteral("wf_26"),
-         QObject::tr("26. Инженерный расчёт сетей по DWG (ЭОМ ПУЭ-7 / ОВ СП 60 / ВК СП 30)"),
-         QObject::tr("⚡ Расчёт сетей по геометрии DWG"),
-         QObject::tr("Сечения кабелей, диаметры воздуховодов/труб и выноски"),
-         QObject::tr("Проанализируй инженерные сети на прикреплённом чертеже DWG через analyze_mep_network: "
-                     "трассировка графа кабелей/воздуховодов/труб, нормативный подбор сечений/автоматов/диаметров и падения напряжения/давления, "
-                     "расстановка выносок и таблицы расчёта в черновик чертежа."),
-         0, false},
-        {QStringLiteral("wf_27"),
-         QObject::tr("27. Извлечь ВОР и спецификацию ГОСТ 21.110-2013 из геометрии DWG"),
-         QObject::tr("📏 ВОР и спецификация из DWG"),
-         QObject::tr("Блоки, длины трасс, площади помещений → Excel Pro"),
-         QObject::tr("Извлеки ведомость объёмов работ и спецификацию оборудования/материалов из прикреплённых DWG-чертежей через extract_dwg_boq "
-                     "(блоки, длины трасс, площади помещений, атрибуты) и сформируй итоговую ГОСТ-таблицу Excel (build_excel_pro с живыми формулами)."),
-         0, false},
-        {QStringLiteral("wf_28"),
-         QObject::tr("28. Опубликовать альбом чертежей DWG в векторный PDF + ведомость ГОСТ"),
-         QObject::tr("📚 Альбом чертежей DWG → векторный PDF"),
-         QObject::tr("Многолистовой PDF с закладками и ведомостью Формы 1"),
-         QObject::tr("Опубликуй прикреплённые чертежи DWG (или раздел активного проекта) в единый многолистовой векторный PDF-альбом с закладками и ведомостью чертежей через publish_dwg_album."),
-         0, false},
-        {QStringLiteral("wf_29"),
-         QObject::tr("29. Каталог корпоративных блоков из библиотеки DWG"),
-         QObject::tr("🧩 Каталог блоков из библиотеки DWG"),
-         QObject::tr("УГО, слои и атрибуты корпоративных шаблонов DWG"),
-         QObject::tr("Проанализируй прикреплённый DWG (или библиотечный файл из проекта шаблонов #-1) через inspect_dwg(extract_block_catalog=true): "
-                     "покажи каталог доступных корпоративных блоков/УГО, их слои и атрибуты для переиспользования при черчении."),
-         0, false},
-        {QStringLiteral("wf_30"),
-         QObject::tr("30. Сводка ГИПа за 1 клик (статус, ТУ, задания, окружение, блокировки, табель)"),
-         QObject::tr("📊 Сводка ГИПа по проекту"),
-         QObject::tr("Просроченные ТУ, задания, письма, блокировки и табель"),
-         QObject::tr("Подготовь полную управленческую сводку ГИПа по активному проекту через get_project_health_summary (а при необходимости уточни детали через get_project_environment, get_plot_activity_and_locks и list_project_timesheet): "
-                     "светофор рисков, просроченные/истекающие ТУ, горящие задания и вехи, входящие письма без ответа, заблокированные файлы и трудозатраты за 30 дней."),
-         6, true},
-        {QStringLiteral("wf_31"),
-         QObject::tr("31. Входной контроль ЦИМ (IFC) для МГЭ, ВОР и сверка с реестром ТИМ"),
-         QObject::tr("🏗️ Проверить ЦИМ (IFC) для МГЭ"),
-         QObject::tr("Входной контроль модели, GlobalId, свойства, ВОР и справка ТИМ"),
-         QObject::tr("Выполни входной контроль прикреплённой информационной модели .ifc (или .ifc из архива активного проекта) на соответствие требованиям МГЭ и СП 333 (audit_ifc_model), "
-                     "извлеки экспликацию помещений и ВОР в Excel (extract_ifc_boq), а также сверь реестр ТИМ активного проекта с Составом проекта и Справками МГЭ (audit_bim_registry)."),
          1, false},
         {QStringLiteral("wf_32"),
-         QObject::tr("32. Режим «Проектная команда» (ГИП + АР / КР / ЭОМ-ОВ-ВК / Нормоконтроль)"),
+         QObject::tr("8. Режим «Проектная команда» (ГИП + разделы)"),
          QObject::tr("👥 Проектная команда (ГИП)"),
-         QObject::tr("Декомпозиция поверх project_twin.json по разделам АР, КР, ЭОМ/ОВ/ВК и нормоконтролю"),
+         QObject::tr("Междисциплинарная проверка поверх project_twin.json"),
          QObject::tr("Проведи сквозной междисциплинарный аудит проекта поверх project_twin.json силами разделов АР, КР, ЭОМ/ОВ/ВК и Нормоконтролёра, "
                      "сформируй сводные замечания и список мероприятий к согласованию."),
          0, true}
@@ -3554,13 +3378,23 @@ void AiChatSessionPane::rebuildWorkflowsMenu()
     populateWorkflowsMenu(mWorkflowsMenu);
 }
 
+void AiChatSessionPane::setTelemetryBarPinnedVisible(bool pinned)
+{
+    if (mAgentTelemetryBar) {
+        mAgentTelemetryBar->setUserPinnedVisible(pinned);
+    }
+}
+
 void AiChatSessionPane::populateWorkflowsMenu(QMenu *targetMenu)
 {
     if (!targetMenu) return;
     targetMenu->clear();
 
-    auto addWorkflow = [&](const QString &wfId, const QString &title, const QString &prompt) {
-        targetMenu->addAction(title, this, [this, wfId, prompt]() {
+    auto addWorkflowTo = [&](QMenu *m, const QString &wfId, const QString &title, const QString &prompt, qint64 dbPromptId = 0) {
+        m->addAction(title, this, [this, wfId, prompt, dbPromptId]() {
+            if (dbPromptId > 0) {
+                AiHostRegistry::host()->incrementSharedPromptUsage(dbPromptId);
+            }
             AiSessionStore::recordWorkflowUsage(wfId);
             if (wfId == QLatin1String("wf_32") || wfId == QLatin1String("wf_sa_11")) {
                 setProjectTeamMode(true);
@@ -3570,24 +3404,37 @@ void AiChatSessionPane::populateWorkflowsMenu(QMenu *targetMenu)
         });
     };
 
-    for (const auto &wf : builtInWorkflowCatalog()) {
-        if (wf.separatorBefore) targetMenu->addSeparator();
-        addWorkflow(wf.id, wf.menuTitle, wf.prompt);
+    // 1. Pinned / top shared & personal prompts from DB (or local fallback)
+    QList<AiSharedPromptItem> sharedList;
+    AiHostRegistry::host()->listSharedPrompts(sharedList, nullptr);
+    int shownShared = 0;
+    for (const auto &sp : sharedList) {
+        if (!sp.isPinned && shownShared >= 6) continue;
+        if (shownShared >= 10) break;
+        const QString prefix = sp.isShared ? QStringLiteral("🏢 ") : QStringLiteral("★ ");
+        addWorkflowTo(targetMenu,
+                      QStringLiteral("dbp_%1").arg(sp.id),
+                      prefix + sp.title,
+                      sp.promptText,
+                      sp.id);
+        ++shownShared;
     }
 
-    const QList<CustomWorkflowItem> custom = loadCustomWorkflows();
-    if (!custom.isEmpty()) {
+    if (shownShared > 0) {
         targetMenu->addSeparator();
-        for (const auto &cw : custom) {
-            const QString prefix = cw.isCompanyWide ? QStringLiteral("🏢 ") : QStringLiteral("★ ");
-            addWorkflow(customWorkflowIdForTitle(cw.title), prefix + cw.title, cw.prompt);
-        }
+    }
+
+    // 2. Slim core built-in scenarios in a neat submenu
+    QMenu *coreMenu = targetMenu->addMenu(tr("📌 Базовые сценарии"));
+    for (const auto &wf : builtInWorkflowCatalog()) {
+        if (wf.separatorBefore) coreMenu->addSeparator();
+        addWorkflowTo(coreMenu, wf.id, wf.menuTitle, wf.prompt);
     }
 
     targetMenu->addSeparator();
-    targetMenu->addAction(tr("⚙ Мои сценарии (добавить / изменить)..."),
+    targetMenu->addAction(tr("📚 Библиотека промптов (общая база и мои)…"),
                           this, &AiChatSessionPane::onManageCustomWorkflowsClicked);
-    targetMenu->addAction(tr("🧪 Диагностика и автотест модели (Eval)..."),
+    targetMenu->addAction(tr("🧪 Диагностика и автотест модели (Eval)…"),
                           this, &AiChatSessionPane::triggerOpenEvalDialog);
 }
 
@@ -3894,96 +3741,20 @@ QString AiChatSessionPane::checkAttachedFolderTwinSync(bool postSystemNote)
 
 void AiChatSessionPane::onManageCustomWorkflowsClicked()
 {
-    QDialog dlg(this);
-    dlg.setWindowTitle(tr("Пользовательские и корпоративные сценарии ИИ"));
-    dlg.resize(640, 440);
-    auto *lay = new QVBoxLayout(&dlg);
-
-    auto *info = new QLabel(
-        tr("Свои повторяющиеся инженерные чек-листы и промпты сохраняются в <code>%1</code>.<br>"
-           "Для общих корпоративных сценариев на весь институт положите <code>ai_custom_workflows.json</code> рядом с %2.")
-            .arg(QDir::toNativeSeparators(userCustomWorkflowsPath()).toHtmlEscaped(),
-                 AiHostRegistry::identity().hostExecutableName.toHtmlEscaped()),
-        &dlg);
-    info->setWordWrap(true);
-    lay->addWidget(info);
-
-    QList<CustomWorkflowItem> items = loadCustomWorkflows();
-    auto *listW = new QListWidget(&dlg);
-    auto *titleEdit = new QLineEdit(&dlg);
-    titleEdit->setPlaceholderText(tr("Название сценария (например: Проверка ПЗ по чек-листу Мосводоканала)"));
-    auto *promptEdit = new QPlainTextEdit(&dlg);
-    promptEdit->setPlaceholderText(tr("Текст инструкции для ИИ-инженера..."));
-    promptEdit->setMinimumHeight(110);
-
-    auto refill = [&]() {
-        listW->clear();
-        for (const auto &it : items) {
-            listW->addItem((it.isCompanyWide ? QStringLiteral("🏢 [общий] ") : QStringLiteral("★ ")) + it.title);
-        }
-    };
-    refill();
-
-    lay->addWidget(listW, 1);
-    lay->addWidget(titleEdit);
-    lay->addWidget(promptEdit, 1);
-
-    connect(listW, &QListWidget::currentRowChanged, &dlg, [&](int r) {
-        if (r < 0 || r >= items.size()) return;
-        titleEdit->setText(items[r].title);
-        promptEdit->setPlainText(items[r].prompt);
-        titleEdit->setReadOnly(items[r].isCompanyWide);
-        promptEdit->setReadOnly(items[r].isCompanyWide);
-    });
-
-    auto *btnRow = new QHBoxLayout();
-    auto *addBtn = new QPushButton(tr("＋ Добавить"), &dlg);
-    auto *saveBtn = new QPushButton(tr("Сохранить правку"), &dlg);
-    auto *delBtn = new QPushButton(tr("Удалить"), &dlg);
-    auto *closeBtn = new QPushButton(tr("Закрыть"), &dlg);
-
-    connect(addBtn, &QPushButton::clicked, &dlg, [&]() {
-        const QString t = titleEdit->text().trimmed();
-        const QString p = promptEdit->toPlainText().trimmed();
-        if (t.isEmpty() || p.isEmpty()) {
-            QMessageBox::information(&dlg, tr("Сценарий"), tr("Заполните название и текст инструкции."));
-            return;
-        }
-        items.append(CustomWorkflowItem{t, p, false});
-        saveUserCustomWorkflows(items);
-        refill();
-        listW->setCurrentRow(items.size() - 1);
-    });
-    connect(saveBtn, &QPushButton::clicked, &dlg, [&]() {
-        const int r = listW->currentRow();
-        if (r < 0 || r >= items.size() || items[r].isCompanyWide) return;
-        const QString t = titleEdit->text().trimmed();
-        const QString p = promptEdit->toPlainText().trimmed();
-        if (t.isEmpty() || p.isEmpty()) return;
-        items[r].title = t;
-        items[r].prompt = p;
-        saveUserCustomWorkflows(items);
-        refill();
-        listW->setCurrentRow(r);
-    });
-    connect(delBtn, &QPushButton::clicked, &dlg, [&]() {
-        const int r = listW->currentRow();
-        if (r < 0 || r >= items.size() || items[r].isCompanyWide) return;
-        items.removeAt(r);
-        saveUserCustomWorkflows(items);
-        titleEdit->clear();
-        promptEdit->clear();
-        refill();
-    });
-    connect(closeBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
-
-    btnRow->addWidget(addBtn);
-    btnRow->addWidget(saveBtn);
-    btnRow->addWidget(delBtn);
-    btnRow->addStretch(1);
-    btnRow->addWidget(closeBtn);
-    lay->addLayout(btnRow);
-    dlg.exec();
+    QList<AiPromptLibraryDialog::BuiltInRef> refs;
+    for (const auto &wf : builtInWorkflowCatalog()) {
+        QString cat = QStringLiteral("Общие");
+        if (wf.cardTitle.contains(QStringLiteral("DWG"))) cat = QStringLiteral("Чертежи DWG");
+        else if (wf.cardTitle.contains(QStringLiteral("Excel")) || wf.cardTitle.contains(QStringLiteral("ВОР"))) cat = QStringLiteral("Таблицы Excel");
+        else if (wf.cardTitle.contains(QStringLiteral("ПЗ")) || wf.cardTitle.contains(QStringLiteral("Word"))) cat = QStringLiteral("Документы Word / PDF");
+        else if (wf.cardTitle.contains(QStringLiteral("экспертиз")) || wf.cardTitle.contains(QStringLiteral("МГЭ")) || wf.cardTitle.contains(QStringLiteral("ИУЛ"))) cat = QStringLiteral("Экспертиза");
+        else if (wf.cardTitle.contains(QStringLiteral("ГИП"))) cat = QStringLiteral("ГИП / Управление");
+        refs.append(AiPromptLibraryDialog::BuiltInRef{wf.id, wf.cardTitle, cat, wf.cardSubtitle, wf.prompt});
+    }
+    AiPromptLibraryDialog dlg(refs, isDarkTheme(), this);
+    if (dlg.exec() == QDialog::Accepted && !dlg.selectedPromptText().trimmed().isEmpty()) {
+        submitPromptText(dlg.selectedPromptText(), dlg.sendImmediately());
+    }
 }
 
 void AiChatSessionPane::onEconomyModeToggled(bool checked)
@@ -7601,14 +7372,17 @@ void AiChatSessionPane::appendWelcomeQuickStartCards()
         pool.insert(wf.id, CardData{wf.id, wf.cardTitle, wf.cardSubtitle, wf.prompt});
         if (wf.defaultPriority > 0) defPrio.insert(wf.id, wf.defaultPriority);
     }
-    for (const auto &cw : loadCustomWorkflows()) {
-        const QString cid = customWorkflowIdForTitle(cw.title);
+    QList<AiSharedPromptItem> sharedPrompts;
+    AiHostRegistry::host()->listSharedPrompts(sharedPrompts, nullptr);
+    for (const auto &sp : sharedPrompts) {
+        const QString cid = QStringLiteral("dbp_%1").arg(sp.id);
         if (!pool.contains(cid)) {
             candidateIds.append(cid);
-            const QString prefix = cw.isCompanyWide ? QStringLiteral("🏢 ") : QStringLiteral("★ ");
-            QString sub = cw.prompt.simplified();
+            const QString prefix = sp.isShared ? QStringLiteral("🏢 ") : QStringLiteral("★ ");
+            QString sub = sp.description.trimmed().isEmpty() ? sp.promptText.simplified() : sp.description.simplified();
             if (sub.size() > 74) sub = sub.left(72) + QStringLiteral("…");
-            pool.insert(cid, CardData{cid, prefix + cw.title, sub, cw.prompt});
+            pool.insert(cid, CardData{cid, prefix + sp.title, sub, sp.promptText});
+            if (sp.isPinned) defPrio.insert(cid, 8 + qMin(5, sp.usageCount));
         }
     }
 
@@ -11840,6 +11614,16 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
         sev.projectIds = projectIds;
         sev.messageCount = rawMessages.size();
         AiSecurityAuditCenter::instance().recordEvent(sev);
+        AiHostRegistry::host()->recordRemoteSecurityAuditEvent(QJsonObject{
+            {QStringLiteral("event_type"), QStringLiteral("policy_blocked")},
+            {QStringLiteral("purpose"), purpose},
+            {QStringLiteral("decision_code"), sev.decisionCode},
+            {QStringLiteral("tier"), sev.providerTier},
+            {QStringLiteral("host"), sev.host},
+            {QStringLiteral("model"), sev.model},
+            {QStringLiteral("blocked"), true},
+            {QStringLiteral("block_reason"), sev.basis.left(240)}
+        });
         if (showBlockInChat) {
             setBusy(false);
             appendSystemNote(tr("🔒 <b>Заблокировано локальным профилем пилота:</b><br>%1")
@@ -11892,6 +11676,16 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
             sev.projectIds = projectIds;
             sev.messageCount = rawMessages.size();
             AiSecurityAuditCenter::instance().recordEvent(sev);
+            AiHostRegistry::host()->recordRemoteSecurityAuditEvent(QJsonObject{
+                {QStringLiteral("event_type"), QStringLiteral("policy_blocked")},
+                {QStringLiteral("purpose"), purpose},
+                {QStringLiteral("decision_code"), sev.decisionCode},
+                {QStringLiteral("tier"), sev.providerTier},
+                {QStringLiteral("host"), sev.host},
+                {QStringLiteral("model"), sev.model},
+                {QStringLiteral("blocked"), true},
+                {QStringLiteral("block_reason"), sev.basis.left(240)}
+            });
             if (showBlockInChat) {
                 setBusy(false);
                 appendSystemNote(tr("🛡️ <b>Заблокировано шлюзом исходящих проверок (%1):</b><br>%2")
@@ -11933,6 +11727,16 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
         sev.projectIds = projectIds;
         sev.messageCount = outboundMessagesOut.size();
         AiSecurityAuditCenter::instance().recordEvent(sev);
+        AiHostRegistry::host()->recordRemoteSecurityAuditEvent(QJsonObject{
+            {QStringLiteral("event_type"), QStringLiteral("policy_blocked")},
+            {QStringLiteral("purpose"), purpose},
+            {QStringLiteral("decision_code"), sev.decisionCode},
+            {QStringLiteral("tier"), sev.providerTier},
+            {QStringLiteral("host"), sev.host},
+            {QStringLiteral("model"), sev.model},
+            {QStringLiteral("blocked"), true},
+            {QStringLiteral("block_reason"), sev.basis.left(240)}
+        });
         if (showBlockInChat) {
             setBusy(false);
             appendSystemNote(tr("🛡️ <b>Отправка остановлена на границе проверки:</b><br>%1")
@@ -12927,6 +12731,24 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
             mSessionCostUsd += effectiveUsage.costUsd;
             mHasCostInfo = true;
         }
+        const AiProviderProfile curProf = currentProfile();
+        QJsonArray pidArr;
+        for (int pid : collectInvolvedProjectIds()) {
+            if (pid > 0) pidArr.append(pid);
+        }
+        AiHostRegistry::host()->recordRemoteSecurityAuditEvent(QJsonObject{
+            {QStringLiteral("event_type"), QStringLiteral("llm_usage")},
+            {QStringLiteral("purpose"), QStringLiteral("chat_usage")},
+            {QStringLiteral("decision_code"), QStringLiteral("response_completed")},
+            {QStringLiteral("tier"), AiPrivacyShield::tierCode(AiPrivacyShield::classifyProviderTier(curProf))},
+            {QStringLiteral("provider"), curProf.id},
+            {QStringLiteral("host"), QUrl::fromUserInput(curProf.baseUrl.trimmed()).host()},
+            {QStringLiteral("model"), curProf.model},
+            {QStringLiteral("project_ids"), pidArr},
+            {QStringLiteral("prompt_tokens"), effectiveUsage.promptTokens},
+            {QStringLiteral("completion_tokens"), effectiveUsage.completionTokens},
+            {QStringLiteral("blocked"), false}
+        });
     }
 
     if (!response.ok) {
@@ -13803,6 +13625,16 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
         QJsonObject rawRes;
         {
             AiToolCancelScope cancelScope(cancelFlag.get());
+            AiToolProgressScope progressScope([guard, token](const QString &msg) {
+                if (QCoreApplication *app = QCoreApplication::instance()) {
+                    QMetaObject::invokeMethod(app, [guard, token, msg]() {
+                        if (!guard || !guard->mBusy || token != guard->mActiveToolRunToken) return;
+                        if (guard->mStatusLabel) {
+                            guard->mStatusLabel->setText(QStringLiteral("⏳ ") + msg);
+                        }
+                    }, Qt::QueuedConnection);
+                }
+            });
             rawRes = AiAgentService::executeBackgroundTool(task.toolName, task.workerArgs);
         }
 #ifdef Q_OS_WIN
@@ -14044,6 +13876,38 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
 {
     if (!mBusy) {
         return;
+    }
+
+    if (tc.name == QLatin1String("run_autocad_script")) {
+        const bool ok = toolResult.value(QStringLiteral("ok")).toBool(false);
+        const QString errCode = toolResult.value(QStringLiteral("error_code")).toString();
+        const QJsonObject payload = ok ? toolResult.value(QStringLiteral("result")).toObject() : toolResult;
+        const QString fileLabel = QFileInfo(tc.arguments.value(QStringLiteral("file_path")).toString()).fileName();
+        const QString lastPrompt = payload.value(QStringLiteral("last_prompt_line")).toString(
+            payload.value(QStringLiteral("last_console_line")).toString());
+        AiHostRegistry::host()->recordRemoteSecurityAuditEvent(QJsonObject{
+            {QStringLiteral("event_type"), QStringLiteral("autocad_script")},
+            {QStringLiteral("purpose"), QStringLiteral("autocad_script")},
+            {QStringLiteral("decision_code"), ok ? QStringLiteral("autocad_script_ok") : errCode},
+            {QStringLiteral("outcome"), ok ? QStringLiteral("allowed") : QStringLiteral("error")},
+            {QStringLiteral("tier"), QStringLiteral("local")},
+            {QStringLiteral("tool_name"), QStringLiteral("run_autocad_script")},
+            {QStringLiteral("file_name"), fileLabel},
+            {QStringLiteral("duration_ms"), payload.value(QStringLiteral("duration_ms")).toInteger(0)},
+            {QStringLiteral("blocked"), false},
+            {QStringLiteral("block_reason"), ok ? QStringLiteral("Выполнен скрипт AutoCAD Core Console")
+                                                : toolResult.value(QStringLiteral("error")).toString().left(240)}
+        });
+        if (!ok && (errCode == QLatin1String("autocad_script_prompt_hang") ||
+                    errCode == QLatin1String("autocad_script_timeout"))) {
+            const QString msg = errCode == QLatin1String("autocad_script_prompt_hang")
+                ? tr("⏱️ AutoCAD Core Console остановился в ожидании ввода: <code>%1</code>. "
+                     "Модель получила вывод консоли и подсказку для исправления скрипта.")
+                      .arg(lastPrompt.toHtmlEscaped())
+                : tr("⏱️ Превышено время ожидания AutoCAD Core Console. Последняя строка: <code>%1</code>.")
+                      .arg(lastPrompt.toHtmlEscaped());
+            appendSystemNote(msg, true);
+        }
     }
 
     if (tc.name == QLatin1String("save_project_twin") &&

@@ -121,22 +121,22 @@ namespace AiDwgCore.Rendering
                 // Russian GOST / ESKD / SPDS TrueType & SHX mappings
                 ["gosttypea"] = new[] { "gosttypea", "gosta", "gost2304typea", "csgost2304", "gostcommon", "isocpeur", "arialnarrow", "arial", "liberationsans" },
                 ["gosta"] = new[] { "gosttypea", "gosta", "gost2304typea", "csgost2304", "gostcommon", "isocpeur", "arialnarrow", "arial", "liberationsans" },
-                ["gosttypeb"] = new[] { "gosttypeb", "gostb", "gost2304typeb", "gosttypea", "gostcommon", "isocpeur", "arial", "liberationsans" },
-                ["gostb"] = new[] { "gosttypeb", "gostb", "gost2304typeb", "gosttypea", "gostcommon", "isocpeur", "arial", "liberationsans" },
-                ["gostcommon"] = new[] { "gostcommon", "gosttypea", "csgost2304", "isocpeur", "arial", "liberationsans" },
-                ["gost2304"] = new[] { "gosttypea", "gost2304", "csgost2304", "gostcommon", "isocpeur", "arial", "liberationsans" },
-                ["csgost2304"] = new[] { "csgost2304", "gosttypea", "gostcommon", "isocpeur", "arial", "liberationsans" },
-                ["mipgost"] = new[] { "mipgost", "gosttypea", "gostcommon", "isocpeur", "arial", "liberationsans" },
-                ["spds"] = new[] { "spds", "gosttypea", "gostcommon", "isocpeur", "arial", "liberationsans" },
-                ["eskd"] = new[] { "eskd", "gosttypea", "gostcommon", "isocpeur", "arial", "liberationsans" },
-                ["gost"] = new[] { "gosttypea", "gostcommon", "csgost2304", "isocpeur", "arial", "liberationsans" },
-                ["isocpeur"] = new[] { "isocpeur", "gostcommon", "gosttypea", "arial", "liberationsans", "dejavusans" },
-                ["isocp"] = new[] { "isocpeur", "gostcommon", "gosttypea", "arial", "liberationsans" },
-                ["isocp2"] = new[] { "isocpeur", "gostcommon", "gosttypea", "arial", "liberationsans" },
-                ["isocp3"] = new[] { "isocpeur", "gostcommon", "gosttypea", "arial", "liberationsans" },
-                ["simplex"] = new[] { "isocpeur", "gostcommon", "arial", "liberationsans" },
-                ["romans"] = new[] { "isocpeur", "gostcommon", "arial", "liberationsans" },
-                ["txt"] = new[] { "isocpeur", "arial", "liberationsans" },
+                ["gosttypeb"] = new[] { "gosttypeb", "gostb", "gost2304typeb", "gosttypea", "gostcommon", "isocpeur", "arialnarrow", "arial", "liberationsans" },
+                ["gostb"] = new[] { "gosttypeb", "gostb", "gost2304typeb", "gosttypea", "gostcommon", "isocpeur", "arialnarrow", "arial", "liberationsans" },
+                ["gostcommon"] = new[] { "gostcommon", "gosttypea", "csgost2304", "isocpeur", "arialnarrow", "arial", "liberationsans" },
+                ["gost2304"] = new[] { "gosttypea", "gost2304", "csgost2304", "gostcommon", "isocpeur", "arialnarrow", "arial", "liberationsans" },
+                ["csgost2304"] = new[] { "csgost2304", "gosttypea", "gostcommon", "isocpeur", "arialnarrow", "arial", "liberationsans" },
+                ["mipgost"] = new[] { "mipgost", "gosttypea", "gostcommon", "isocpeur", "arialnarrow", "arial", "liberationsans" },
+                ["spds"] = new[] { "spds", "gosttypea", "gostcommon", "isocpeur", "arialnarrow", "arial", "liberationsans" },
+                ["eskd"] = new[] { "eskd", "gosttypea", "gostcommon", "isocpeur", "arialnarrow", "arial", "liberationsans" },
+                ["gost"] = new[] { "gosttypea", "gostcommon", "csgost2304", "isocpeur", "arialnarrow", "arial", "liberationsans" },
+                ["isocpeur"] = new[] { "isocpeur", "gostcommon", "gosttypea", "arialnarrow", "arial", "liberationsans", "dejavusans" },
+                ["isocp"] = new[] { "isocpeur", "gostcommon", "gosttypea", "arialnarrow", "arial", "liberationsans" },
+                ["isocp2"] = new[] { "isocpeur", "gostcommon", "gosttypea", "arialnarrow", "arial", "liberationsans" },
+                ["isocp3"] = new[] { "isocpeur", "gostcommon", "gosttypea", "arialnarrow", "arial", "liberationsans" },
+                ["simplex"] = new[] { "isocpeur", "gostcommon", "arialnarrow", "arial", "liberationsans" },
+                ["romans"] = new[] { "isocpeur", "gostcommon", "arialnarrow", "arial", "liberationsans" },
+                ["txt"] = new[] { "isocpeur", "arialnarrow", "arial", "liberationsans" },
                 // Standard TrueType families (Windows <-> Linux Liberation/Free/DejaVu equivalents)
                 ["timesnewroman"] = new[] { "timesnewroman", "times", "liberationserif", "freeserif", "dejavuserif" },
                 ["times"] = new[] { "timesnewroman", "times", "liberationserif", "freeserif", "dejavuserif" },
@@ -1814,7 +1814,7 @@ namespace AiDwgCore.Rendering
 
             // Exact TrueType font em-size from this font's OS/2 sCapHeight metric ratio
             double fontSizePt = capPt * capRatio;
-            double wf = Math.Max(0.15, Math.Min(3.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
+            double wf = Math.Max(0.10, Math.Min(5.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
             var anchorPt = ToPdfPt(worldAnchor);
 
             var lines = text.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
