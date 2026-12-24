@@ -13264,6 +13264,82 @@ void tst_AiCore::testQuota03ToolCatalogBudgetAndDigests()
         QVERIFY(res.value(QStringLiteral("warnings")).toArray().size() <= 30);
         QVERIFY(!res.contains(QStringLiteral("unused_blob")));
     }
+
+    // 5. query_dwg_spatial: >16 KB keeps summaries/zone_profile + nearest 12 + all 40 text/dim items, caps parser_warnings.
+    {
+        QJsonArray items;
+        for (int i = 0; i < 160; ++i) {
+            QJsonObject it{
+                {QStringLiteral("handle"), QStringLiteral("H%1").arg(i, 4, 16, QLatin1Char('0'))},
+                {QStringLiteral("layer"), QStringLiteral("!Project_road_layers_extra_geometry")},
+                {QStringLiteral("bbox"), QJsonArray{10.0 + i, 20.0 + i, 15.0 + i, 25.0 + i}},
+                {QStringLiteral("center"), QJsonArray{12.5 + i, 22.5 + i}},
+                {QStringLiteral("distance"), i * 0.25}
+            };
+            if (i >= 120) {
+                it.insert(QStringLiteral("type"), (i % 2 == 0) ? QStringLiteral("DIMENSION") : QStringLiteral("TEXT"));
+                it.insert(QStringLiteral("text"), QStringLiteral("DIM_%1").arg(i));
+            } else {
+                it.insert(QStringLiteral("type"), (i % 2 == 0) ? QStringLiteral("HATCH") : QStringLiteral("LWPOLYLINE"));
+                it.insert(QStringLiteral("root_handle"), QStringLiteral("R%1").arg(i, 4, 16, QLatin1Char('0')));
+            }
+            items.append(it);
+        }
+        QJsonArray parserWarnings;
+        for (int i = 0; i < 30; ++i) {
+            parserWarnings.append(QStringLiteral("ACDBASSOCGEOMDEPENDENCY warning #%1").arg(i));
+        }
+        const QJsonObject summaryByLayer{{QStringLiteral("!Project_road_layers"), 120}, {QStringLiteral("!Project_dim"), 40}};
+        const QJsonObject summaryByType{{QStringLiteral("HATCH"), 60}, {QStringLiteral("LWPOLYLINE"), 60}, {QStringLiteral("DIMENSION"), 20}, {QStringLiteral("TEXT"), 20}};
+        const QJsonObject zoneProfile{{QStringLiteral("dominant_angles_deg"), QJsonArray{QJsonObject{{QStringLiteral("angle_deg"), 90.0}}}}};
+        const QJsonObject payload{
+            {QStringLiteral("matched_count"), 160},
+            {QStringLiteral("returned_count"), 160},
+            {QStringLiteral("indexed_total"), 4046},
+            {QStringLiteral("layout"), QStringLiteral("Model")},
+            {QStringLiteral("summary_by_layer"), summaryByLayer},
+            {QStringLiteral("summary_by_type"), summaryByType},
+            {QStringLiteral("zone_profile"), zoneProfile},
+            {QStringLiteral("parser_warnings"), parserWarnings},
+            {QStringLiteral("items"), items}
+        };
+        const QString raw = QString::fromUtf8(QJsonDocument(QJsonObject{{QStringLiteral("ok"), true},
+                                                                       {QStringLiteral("result"), payload}})
+                                                   .toJson(QJsonDocument::Compact));
+        QVERIFY(raw.toUtf8().size() > 16 * 1024);
+        const QString compact = AiContextCompactor::compactToolResultForHistory(
+            QStringLiteral("query_dwg_spatial"), raw, 32000);
+        QVERIFY2(compact.toUtf8().size() <= 32000, "query_dwg_spatial digest exceeds history budget");
+        QVERIFY2(compact.size() < raw.size() / 2,
+                 qPrintable(QStringLiteral("Expected >50% reduction: %1 -> %2").arg(raw.size()).arg(compact.size())));
+        qInfo().noquote() << QStringLiteral("QUOTA03 query_dwg_spatial digest: %1 -> %2 chars").arg(raw.size()).arg(compact.size());
+        const QJsonObject res = parseObject(compact).value(QStringLiteral("result")).toObject();
+        QCOMPARE(res.value(QStringLiteral("matched_count")).toInt(), 160);
+        QCOMPARE(res.value(QStringLiteral("summary_by_layer")).toObject(), summaryByLayer);
+        QCOMPARE(res.value(QStringLiteral("summary_by_type")).toObject(), summaryByType);
+        QCOMPARE(res.value(QStringLiteral("zone_profile")).toObject(), zoneProfile);
+        QCOMPARE(res.value(QStringLiteral("items_truncated")).toBool(), true);
+        QVERIFY(res.value(QStringLiteral("items_omitted_geometry_count")).toInt() > 0);
+        QVERIFY(res.value(QStringLiteral("parser_warnings")).toArray().size() <= 15);
+        int preservedTextCount = 0;
+        for (const QJsonValue &iv : res.value(QStringLiteral("items")).toArray()) {
+            if (iv.toObject().value(QStringLiteral("text")).toString().startsWith(QStringLiteral("DIM_"))) {
+                ++preservedTextCount;
+            }
+        }
+        QCOMPARE(preservedTextCount, 40);
+
+        // Small query_dwg_spatial (< 16 KB) stays untouched verbatim.
+        const QJsonObject smallPayload{
+            {QStringLiteral("matched_count"), 2},
+            {QStringLiteral("items"), QJsonArray{items.at(0), items.at(120)}}
+        };
+        const QString smallRaw = QString::fromUtf8(QJsonDocument(QJsonObject{{QStringLiteral("ok"), true},
+                                                                             {QStringLiteral("result"), smallPayload}})
+                                                        .toJson(QJsonDocument::Compact));
+        QVERIFY(smallRaw.toUtf8().size() < 16 * 1024);
+        QCOMPARE(AiContextCompactor::compactToolResultForHistory(QStringLiteral("query_dwg_spatial"), smallRaw, 32000), smallRaw);
+    }
 }
 
 void tst_AiCore::testPrematureToolDropDetection()
@@ -13329,6 +13405,28 @@ void tst_AiCore::testHarnessSpillPrunerCacheCompactionAndCanonicalLoopGuard()
                 QVERIFY(!ch.isLowSurrogate());
             }
         }
+
+        // Large-budget disk spill (48K maxInlineChars) must emit a compact <=16K JSON preview instead of ~53K escaped bloat.
+        const QString largeHead = QStringLiteral("LARGE_HEAD_901");
+        const QString largeTail = QStringLiteral("LARGE_TAIL_902");
+        QString largeJson = QStringLiteral("{\"ok\":true,\"head\":\"%1\",\"items\":[").arg(largeHead);
+        while (largeJson.size() < 60000) {
+            largeJson.append(QStringLiteral("{\"k\":\"v\",\"t\":\"sample\"},"));
+        }
+        largeJson.append(QStringLiteral("{\"tail\":\"%1\"}]}").arg(largeTail));
+        const AiToolSpillResult largeSp = AiContextCompactor::spillOversizedToolResult(
+            QStringLiteral("query_dwg_spatial"), largeJson, 48000, tmp.filePath(QStringLiteral("spills")), QStringLiteral("call_large"));
+        QVERIFY(largeSp.spilled);
+        QVERIFY(!largeSp.spillFilePath.isEmpty());
+        QFile lf(largeSp.spillFilePath);
+        QVERIFY(lf.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(lf.readAll()), largeJson);
+        lf.close();
+        QVERIFY2(largeSp.contentForHistory.size() <= 16000,
+                 qPrintable(QStringLiteral("Expected compact spill preview <= 16000, got %1").arg(largeSp.contentForHistory.size())));
+        QVERIFY(largeSp.contentForHistory.contains(largeHead));
+        QVERIFY(largeSp.contentForHistory.contains(largeTail));
+        QVERIFY(largeSp.contentForHistory.contains(QStringLiteral("spill_file_path")));
     }
 
     // 2. Deterministic head+tail pruneOversizedToolResults (older pruned, tail untouched, idempotent)

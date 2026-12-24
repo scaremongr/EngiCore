@@ -296,11 +296,76 @@ QJsonObject compactPackageForHistory(const QJsonObject &res)
     return out;
 }
 
+QJsonObject compactQuerySpatialForHistory(const QJsonObject &res)
+{
+    QJsonObject out;
+    for (auto it = res.constBegin(); it != res.constEnd(); ++it) {
+        if (it.key() == QLatin1String("items") || it.key() == QLatin1String("parser_warnings")) {
+            continue;
+        }
+        out.insert(it.key(), it.value());
+    }
+
+    const QJsonArray pw = res.value(QStringLiteral("parser_warnings")).toArray();
+    if (!pw.isEmpty()) {
+        bool pwTrunc = false;
+        out.insert(QStringLiteral("parser_warnings"), takeJsonArrayPrefix(pw, 15, &pwTrunc));
+        if (pwTrunc) out.insert(QStringLiteral("parser_warnings_truncated"), true);
+    }
+
+    auto hasSemanticPayload = [](const QJsonObject &it) -> bool {
+        if (!it.value(QStringLiteral("text")).toString().trimmed().isEmpty()) return true;
+        if (!it.value(QStringLiteral("block_name")).toString().trimmed().isEmpty()) return true;
+        if (!it.value(QStringLiteral("tag")).toString().trimmed().isEmpty()) return true;
+        const QJsonValue attrs = it.value(QStringLiteral("attributes"));
+        if ((attrs.isObject() && !attrs.toObject().isEmpty()) ||
+            (attrs.isArray() && !attrs.toArray().isEmpty())) {
+            return true;
+        }
+        if (it.contains(QStringLiteral("measurement"))) return true;
+        return false;
+    };
+
+    const QJsonArray items = res.value(QStringLiteral("items")).toArray();
+    QSet<int> selectedIdx;
+    // Pass 1: preserve the nearest 12 immediate neighbors
+    for (int i = 0; i < items.size() && i < 12; ++i) {
+        selectedIdx.insert(i);
+    }
+    // Pass 2: preserve text/dimension/annotation items up to 60 total
+    for (int i = 0; i < items.size() && selectedIdx.size() < 60; ++i) {
+        if (selectedIdx.contains(i)) continue;
+        if (hasSemanticPayload(items.at(i).toObject())) {
+            selectedIdx.insert(i);
+        }
+    }
+    // Pass 3: fill up to 40 nearest items if few semantic items were present
+    for (int i = 0; i < items.size() && selectedIdx.size() < 40; ++i) {
+        selectedIdx.insert(i);
+    }
+
+    QJsonArray selectedItems;
+    for (int i = 0; i < items.size(); ++i) {
+        if (selectedIdx.contains(i)) {
+            selectedItems.append(items.at(i));
+        }
+    }
+    out.insert(QStringLiteral("items"), selectedItems);
+    out.insert(QStringLiteral("items_returned_in_history"), selectedItems.size());
+    if (selectedItems.size() < items.size()) {
+        out.insert(QStringLiteral("items_truncated"), true);
+        out.insert(QStringLiteral("items_omitted_geometry_count"), items.size() - selectedItems.size());
+    }
+    out.insert(QStringLiteral("compacted_for_history"), true);
+    return out;
+}
+
 bool isHistoryDigestTool(const QString &toolName)
 {
     static const QSet<QString> kTools = {
         QStringLiteral("manage_dwg_plot_style"),
         QStringLiteral("extract_dwg_data"),
+        QStringLiteral("query_dwg_spatial"),
         QStringLiteral("package_dwg_etransmit"),
         QStringLiteral("build_project_package_from_twin")
     };
@@ -401,6 +466,12 @@ QString AiContextCompactor::compactToolResultForHistory(const QString &toolName,
             compact = compactExtractDataForHistory(payload);
             changed = true;
         }
+    } else if (toolName == QLatin1String("query_dwg_spatial") && payload.value(QStringLiteral("items")).isArray()) {
+        const int payloadBytes = QJsonDocument(payload).toJson(QJsonDocument::Compact).size();
+        if (payloadBytes > 16 * 1024 || rawContent.toUtf8().size() > 16 * 1024) {
+            compact = compactQuerySpatialForHistory(payload);
+            changed = true;
+        }
     } else if (toolName == QLatin1String("package_dwg_etransmit")) {
         compact = compactEtransmitForHistory(payload);
         changed = true;
@@ -439,6 +510,18 @@ QString AiContextCompactor::compactToolResultForHistory(const QString &toolName,
             if (compact.value(QStringLiteral("columns")).isArray() && compact.value(QStringLiteral("columns")).toArray().size() > 200) {
                 compact.insert(QStringLiteral("columns"), takeJsonArrayPrefix(compact.value(QStringLiteral("columns")).toArray(), 200));
                 compact.insert(QStringLiteral("columns_truncated"), true);
+            }
+        } else if (toolName == QLatin1String("query_dwg_spatial")) {
+            if (compact.value(QStringLiteral("items")).isArray()) {
+                const QJsonArray curItems = compact.value(QStringLiteral("items")).toArray();
+                if (curItems.size() > 25) {
+                    compact.insert(QStringLiteral("items"), takeJsonArrayPrefix(curItems, 25));
+                    compact.insert(QStringLiteral("items_truncated"), true);
+                }
+            }
+            if (compact.value(QStringLiteral("parser_warnings")).isArray()) {
+                compact.insert(QStringLiteral("parser_warnings"), takeJsonArrayPrefix(compact.value(QStringLiteral("parser_warnings")).toArray(), 5));
+                compact.insert(QStringLiteral("parser_warnings_truncated"), true);
             }
         } else if (toolName == QLatin1String("manage_dwg_plot_style")) {
             if (compact.value(QStringLiteral("styles")).isArray()) {
@@ -750,7 +833,14 @@ AiToolSpillResult AiContextCompactor::spillOversizedToolResult(const QString &to
     res.spillFilePath = savedPath;
 
     const int wrapperOverhead = 450 + savedPath.size();
-    const int previewBudget = qMax(200, maxInlineChars - wrapperOverhead);
+    const int rawBudget = qMax(200, maxInlineChars - wrapperOverhead);
+    // When the full verbatim payload is safely persisted to spill_file_path on disk,
+    // keep a compact head+tail preview (<= 10,000 raw chars, <= ~14–15K after JSON escaping)
+    // so escaping quotes never bloats the history wrapper past maxInlineChars or triggers premature Tier-2 compaction.
+    // When disk spill failed (savedPath empty), scale by 80% to account for JSON escaping.
+    const int previewBudget = !savedPath.isEmpty()
+        ? qMin(rawBudget, 10000)
+        : qMax(200, (rawBudget * 80) / 100);
     const int headBudget = (previewBudget * 65) / 100;
     const int tailBudget = qMax(0, previewBudget - headBudget);
     int omitted = 0;

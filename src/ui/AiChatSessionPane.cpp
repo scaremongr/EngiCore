@@ -3012,10 +3012,16 @@ AiProviderProfile AiChatSessionPane::helperProfile() const
 
 QString AiChatSessionPane::effectiveSystemPrompt() const
 {
-    if (mHasCustomSystemPrompt && !mSystemPrompt.trimmed().isEmpty()) {
-        return mSystemPrompt;
+    QString prompt = (mHasCustomSystemPrompt && !mSystemPrompt.trimmed().isEmpty())
+        ? mSystemPrompt
+        : (mEconomyMode ? AiDomainGuide::loadCompactGuide() : AiDomainGuide::loadFullGuide());
+    if (!currentProfile().supportsVision) {
+        prompt += QStringLiteral(
+            "\n\n[Режим модели: только текст (без Vision)] PNG-изображения не передаются в диалог модели. "
+            "Для анализа и ревью DWG/PDF опирайся на inspect_dwg, audit_dwg, extract_dwg_data, query_dwg_spatial и read_document_content; "
+            "вызывай render_dwg_preview / render_dwg_region / inspect_document_images только если пользователь явно попросил показать превью или требуется OCR скана.");
     }
-    return mEconomyMode ? AiDomainGuide::loadCompactGuide() : AiDomainGuide::loadFullGuide();
+    return prompt;
 }
 
 void AiChatSessionPane::onProfileChanged(int comboIndex)
@@ -3038,6 +3044,11 @@ void AiChatSessionPane::onProfileChanged(int comboIndex)
     mActiveProfileIndex = realIdx;
     mActiveProfileId = mProfiles[realIdx].id;
     mReasoningFallbackPending = false;
+    if (mMessages.size() == 1 &&
+        mMessages[0].toObject().value(QStringLiteral("role")).toString() == QLatin1String("system")) {
+        mMessages[0] = QJsonObject{{QStringLiteral("role"), QStringLiteral("system")},
+                                   {QStringLiteral("content"), effectiveSystemPrompt()}};
+    }
     saveSettings();
     updatePrivacyBadge();
     updateAttachmentsBar();
@@ -11419,13 +11430,16 @@ void AiChatSessionPane::onSendClicked()
                 "[Контекст — прикреплённые пользователем локальные файлы (перетащены в чат / вставлены Ctrl+V / выбраны с диска):\n%1\n"
                 "Для чтения текста/PDF-сканов/изображений используй read_document_content(file_path=...) и при необходимости "
                 "inspect_document_images(file_path=...) (OCR + визуальный просмотр штампов/подписей). "
-                "Для DWG/DXF используй inspect_dwg / audit_dwg / render_dwg_preview. %3]\n\n%2")
+                "Для DWG/DXF используй %4. %3]\n\n%2")
                 .arg(newFileCtxLines.join("\n"), llmContent,
                      AiHostRegistry::host()->isHostReady()
                          ? QStringLiteral("Эти файлы можно сразу загружать %1 при создании корреспонденции (create_correspondence), "
                                           "ТУ и согласований (create_technical_spec / update_technical_spec / add_technical_spec_history) или документов (load_document_file).")
                                .arg(AiHostRegistry::identity().storageLabelAcc)
-                         : QString());
+                         : QString(),
+                     currentProfile().supportsVision
+                         ? QStringLiteral("inspect_dwg / audit_dwg / render_dwg_preview")
+                         : QStringLiteral("inspect_dwg / audit_dwg / extract_dwg_data / query_dwg_spatial"));
         } else if (!existingFileCtxLines.isEmpty()) {
             llmContent = QString(
                 "[В панели прикреплений остаются ранее переданные локальные файлы: %1. "
