@@ -212,6 +212,13 @@ void AiSecurityAuditCenter::setAuditRootDirOverride(const QString &dirPath)
 {
     QMutexLocker lk(&mMutex);
     mRootDirOverride = dirPath.trimmed();
+    mHasCachedEvents = false;
+    mCachedAllEvents.clear();
+    mCachedRootDir.clear();
+    mCachedJournal.reset();
+    mCachedJournalDir.clear();
+    mCachedActiveJournalSize = -1;
+    mCachedActiveJournalMtimeMs = -1;
     ++mGeneration;
 }
 
@@ -254,12 +261,23 @@ AiJournalAppendResult AiSecurityAuditCenter::recordEvent(const AiSecurityAuditEv
     const QString root = effectiveRootDirLocked();
     QDir().mkpath(root);
 
-    // 1. Append strictly payload-free metadata decision into tamper-evident SHA-256 chain (SEC08)
-    AiSecurityDecisionJournal journal(root + QStringLiteral("/decisions"), 500);
+    // 1. Append strictly payload-free metadata decision into tamper-evident SHA-256 chain (SEC08).
+    // Reuse the in-memory journal instance (validated against active file stat) so every send
+    // does not synchronously re-parse all rotated JSONL segments on the GUI thread.
+    const QString decisionsDir = root + QStringLiteral("/decisions");
+    const QString activeJournalFile = decisionsDir + QStringLiteral("/decision_journal.jsonl");
+    const QFileInfo activeFiBefore(activeJournalFile);
+    const qint64 curJSize = activeFiBefore.exists() ? activeFiBefore.size() : -1;
+    const qint64 curJMtime = activeFiBefore.exists() ? activeFiBefore.lastModified().toMSecsSinceEpoch() : -1;
+    if (!mCachedJournal || mCachedJournalDir != decisionsDir ||
+        mCachedActiveJournalSize != curJSize || mCachedActiveJournalMtimeMs != curJMtime) {
+        mCachedJournal = std::make_unique<AiSecurityDecisionJournal>(decisionsDir, 500);
+        mCachedJournalDir = decisionsDir;
+    }
     const QString basisLine = ev.decisionCode.isEmpty()
         ? ev.basis
         : QStringLiteral("%1: %2").arg(ev.decisionCode, ev.basis);
-    const AiJournalAppendResult jRes = journal.recordDecision({
+    const AiJournalAppendResult jRes = mCachedJournal->recordDecision({
         ev.eventId,
         QStringLiteral("%1:%2").arg(ev.channel.isEmpty() ? QStringLiteral("chat") : ev.channel,
                                    ev.providerId.isEmpty() ? QStringLiteral("local") : ev.providerId),
@@ -270,6 +288,9 @@ AiJournalAppendResult AiSecurityAuditCenter::recordEvent(const AiSecurityAuditEv
         ev.channel.isEmpty() ? QStringLiteral("chat") : ev.channel,
         ev.timestampUtcMs
     });
+    const QFileInfo activeFiAfter(activeJournalFile);
+    mCachedActiveJournalSize = activeFiAfter.exists() ? activeFiAfter.size() : -1;
+    mCachedActiveJournalMtimeMs = activeFiAfter.exists() ? activeFiAfter.lastModified().toMSecsSinceEpoch() : -1;
 
     if (jRes.duplicate) {
         return jRes;
@@ -281,10 +302,12 @@ AiJournalAppendResult AiSecurityAuditCenter::recordEvent(const AiSecurityAuditEv
     // 2. Append rich DPAPI-protected local inspection entry
     const QString dPath = detailsPathLocked();
     constexpr qint64 kMaxDetailBytes = 10 * 1024 * 1024;
+    bool rotated = false;
     if (QFileInfo::exists(dPath) && QFileInfo(dPath).size() >= kMaxDetailBytes) {
         const QString prev = dPath + QStringLiteral(".prev");
         QFile::remove(prev);
         QFile::rename(dPath, prev);
+        rotated = true;
     }
 
     QFile df(dPath);
@@ -295,14 +318,36 @@ AiJournalAppendResult AiSecurityAuditCenter::recordEvent(const AiSecurityAuditEv
     }
 
     ++mGeneration;
+    if (!rotated && mHasCachedEvents && mCachedRootDir == root) {
+        const QFileInfo fi(dPath);
+        mCachedAllEvents.append(ev);
+        mCachedGeneration = mGeneration;
+        mCachedFileSize = fi.exists() ? fi.size() : -1;
+        mCachedFileMtimeMs = fi.exists() ? fi.lastModified().toMSecsSinceEpoch() : -1;
+    } else {
+        mHasCachedEvents = false;
+        mCachedAllEvents.clear();
+    }
     return jRes;
 }
 
 QList<AiSecurityAuditEvent> AiSecurityAuditCenter::loadAllUnlocked() const
 {
-    QList<AiSecurityAuditEvent> out;
+    const QString root = effectiveRootDirLocked();
     const QString dPath = detailsPathLocked();
     const QString prevPath = dPath + QStringLiteral(".prev");
+    const QFileInfo fi(dPath);
+    const QFileInfo prevFi(prevPath);
+    const qint64 curSize = fi.exists() ? fi.size() : -1;
+    const qint64 curMtime = fi.exists() ? fi.lastModified().toMSecsSinceEpoch() : -1;
+    const qint64 prevSize = prevFi.exists() ? prevFi.size() : -1;
+
+    if (mHasCachedEvents && mCachedRootDir == root && mCachedGeneration == mGeneration &&
+        mCachedFileSize == curSize && mCachedFileMtimeMs == curMtime && mCachedPrevFileSize == prevSize) {
+        return mCachedAllEvents;
+    }
+
+    QList<AiSecurityAuditEvent> out;
     for (const QString &p : {prevPath, dPath}) {
         QFile f(p);
         if (!f.open(QIODevice::ReadOnly)) {
@@ -319,6 +364,14 @@ QList<AiSecurityAuditEvent> AiSecurityAuditCenter::loadAllUnlocked() const
             }
         }
     }
+
+    mCachedRootDir = root;
+    mCachedGeneration = mGeneration;
+    mCachedFileSize = curSize;
+    mCachedFileMtimeMs = curMtime;
+    mCachedPrevFileSize = prevSize;
+    mCachedAllEvents = out;
+    mHasCachedEvents = true;
     return out;
 }
 
@@ -457,6 +510,13 @@ QString AiSecurityAuditCenter::generateMarkdownReport(const AiSecurityAuditRepor
 {
     const QList<AiSecurityAuditEvent> events = loadEvents(opts.filter);
     const AiSecurityAuditSummary summary = computeSummary(opts.filter);
+    return generateMarkdownReport(events, summary, opts);
+}
+
+QString AiSecurityAuditCenter::generateMarkdownReport(const QList<AiSecurityAuditEvent> &events,
+                                                      const AiSecurityAuditSummary &summary,
+                                                      const AiSecurityAuditReportOptions &opts) const
+{
 
     QStringList md;
     md << QStringLiteral("# Отчёт аудита информационной безопасности AiCore");
@@ -629,7 +689,10 @@ QString AiSecurityAuditCenter::generateMarkdownReport(const AiSecurityAuditRepor
     } else {
         md << QStringLiteral("| Время | Канал | Провайдер / Цель | Код | Основание |");
         md << QStringLiteral("|---|---|---|---|---|");
-        for (const AiSecurityAuditEvent &ev : blockedEvents) {
+        const int maxBlockedRows = qMax(100, opts.maxDetailedEvents);
+        const int startIdx = qMax(0, blockedEvents.size() - maxBlockedRows);
+        for (int bi = blockedEvents.size() - 1; bi >= startIdx; --bi) {
+            const AiSecurityAuditEvent &ev = blockedEvents.at(bi);
             const QString target = !ev.providerName.isEmpty() ? ev.providerName : ev.host;
             md << QStringLiteral("| %1 | %2 | %3 | `%4` | %5 |")
                       .arg(formatTimestampLocal(ev.timestampUtcMs),
@@ -637,6 +700,12 @@ QString AiSecurityAuditCenter::generateMarkdownReport(const AiSecurityAuditRepor
                            escapeMdCell(target),
                            escapeMdCell(ev.decisionCode),
                            escapeMdCell(ev.basis, 220));
+        }
+        if (blockedEvents.size() > maxBlockedRows) {
+            md << QString();
+            md << QStringLiteral("_Показаны последние %1 из %2 блокировок (полный журнал доступен в таблице событий и при экспорте SIEM)._")
+                      .arg(maxBlockedRows)
+                      .arg(blockedEvents.size());
         }
     }
     md << QString();

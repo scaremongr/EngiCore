@@ -1,4 +1,5 @@
 #include "AiSecurityAuditWidget.h"
+#include "AiHostBridge.h"
 #include "AiMarkdownViewer.h"
 
 #include <QAbstractItemView>
@@ -18,6 +19,7 @@
 #include <QSplitter>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -76,6 +78,7 @@ void AiSecurityAuditWidget::buildUi()
 
     mSearchEdit = new QLineEdit(this);
     mSearchEdit->setClearButtonEnabled(true);
+    mSearchEdit->setMinimumWidth(160);
     mSearchEdit->setPlaceholderText(tr("Поиск: провайдер, токен, исходное значение, файл, причина…"));
 
     mIncludeMasksCheck = new QCheckBox(tr("Показывать расшифровку масок (исходное → токен)"), this);
@@ -92,9 +95,14 @@ void AiSecurityAuditWidget::buildUi()
     filterRow->addWidget(new QLabel(tr("Исход:"), this));
     filterRow->addWidget(mOutcomeCombo);
     filterRow->addWidget(mSearchEdit, 1);
-    filterRow->addWidget(mIncludeMasksCheck);
-    filterRow->addWidget(mIncludePreviewsCheck);
     root->addLayout(filterRow);
+
+    auto *optsRow = new QHBoxLayout();
+    optsRow->setSpacing(12);
+    optsRow->addWidget(mIncludeMasksCheck);
+    optsRow->addWidget(mIncludePreviewsCheck);
+    optsRow->addStretch(1);
+    root->addLayout(optsRow);
 
     // 3. Actions bar
     auto *btnRow = new QHBoxLayout();
@@ -134,6 +142,12 @@ void AiSecurityAuditWidget::buildUi()
     mEventsTable->setAlternatingRowColors(true);
     mEventsTable->verticalHeader()->setVisible(false);
     mEventsTable->horizontalHeader()->setStretchLastSection(true);
+    mEventsTable->setColumnWidth(0, 108);
+    mEventsTable->setColumnWidth(1, 130);
+    mEventsTable->setColumnWidth(2, 150);
+    mEventsTable->setColumnWidth(3, 115);
+    mEventsTable->setColumnWidth(4, 52);
+    mEventsTable->setColumnWidth(5, 75);
 
     mMarkdownViewer = new AiMarkdownViewerWidget(splitter);
     mMarkdownViewer->setEditable(false);
@@ -153,9 +167,14 @@ void AiSecurityAuditWidget::buildUi()
     connect(exportSiemBtn, &QPushButton::clicked, this, &AiSecurityAuditWidget::onExportSiemClicked);
     connect(openDirBtn, &QPushButton::clicked, this, &AiSecurityAuditWidget::onOpenFolderClicked);
 
+    auto *searchDebounce = new QTimer(this);
+    searchDebounce->setSingleShot(true);
+    searchDebounce->setInterval(200);
+    connect(searchDebounce, &QTimer::timeout, this, &AiSecurityAuditWidget::refreshNow);
+
     connect(mChannelCombo, &QComboBox::currentIndexChanged, this, &AiSecurityAuditWidget::refreshNow);
     connect(mOutcomeCombo, &QComboBox::currentIndexChanged, this, &AiSecurityAuditWidget::refreshNow);
-    connect(mSearchEdit, &QLineEdit::textChanged, this, &AiSecurityAuditWidget::refreshNow);
+    connect(mSearchEdit, &QLineEdit::textChanged, this, [searchDebounce]() { searchDebounce->start(); });
     connect(mIncludeMasksCheck, &QCheckBox::toggled, this, &AiSecurityAuditWidget::refreshNow);
     connect(mIncludePreviewsCheck, &QCheckBox::toggled, this, &AiSecurityAuditWidget::refreshNow);
 }
@@ -215,10 +234,11 @@ void AiSecurityAuditWidget::refreshNow()
     opts.filter = currentFilter();
     opts.includeMaskDecryptionTable = includeMaskDecryption();
     opts.includeOutboundPreviews = includeOutboundPreviews();
+    opts.maxDetailedEvents = 100;
 
     const QList<AiSecurityAuditEvent> events = AiSecurityAuditCenter::instance().loadEvents(opts.filter);
     const AiSecurityAuditSummary summary = AiSecurityAuditCenter::instance().computeSummary(opts.filter);
-    mLastMarkdownReport = AiSecurityAuditCenter::instance().generateMarkdownReport(opts);
+    mLastMarkdownReport = AiSecurityAuditCenter::instance().generateMarkdownReport(events, summary, opts);
 
     updateKpiLabels(summary);
     populateTable(events);
@@ -264,9 +284,11 @@ void AiSecurityAuditWidget::populateTable(const QList<AiSecurityAuditEvent> &eve
         return;
     }
     mEventsTable->setUpdatesEnabled(false);
-    mEventsTable->setRowCount(events.size());
+    constexpr int kMaxTableRows = 500;
+    const int rowsToShow = qMin(events.size(), kMaxTableRows);
+    mEventsTable->setRowCount(rowsToShow);
     int row = 0;
-    for (int i = events.size() - 1; i >= 0; --i, ++row) {
+    for (int i = events.size() - 1; i >= 0 && row < rowsToShow; --i, ++row) {
         const AiSecurityAuditEvent &ev = events.at(i);
         const QString ts = ev.timestampUtcMs > 0
             ? QDateTime::fromMSecsSinceEpoch(ev.timestampUtcMs).toLocalTime().toString(QStringLiteral("MM-dd HH:mm:ss"))
@@ -281,7 +303,6 @@ void AiSecurityAuditWidget::populateTable(const QList<AiSecurityAuditEvent> &eve
         mEventsTable->setItem(row, 5, new QTableWidgetItem(QString::number(ev.payloadBytes)));
         mEventsTable->setItem(row, 6, new QTableWidgetItem(ev.basis));
     }
-    mEventsTable->resizeColumnsToContents();
     mEventsTable->setUpdatesEnabled(true);
 }
 
@@ -376,11 +397,29 @@ AiSecurityAuditDialog::AiSecurityAuditDialog(QWidget *parent)
     setWindowTitle(tr("🛡️ Аудит безопасности и отчёт ИБ — AiCore"));
     resize(1180, 760);
 
+    const bool dark = (AiHostRegistry::host()->themeOverride() == 2) ||
+                      (AiHostRegistry::host()->themeOverride() == 0 &&
+                       palette().color(QPalette::Window).lightness() < 128);
+    if (dark) {
+        setStyleSheet(QStringLiteral(
+            "QDialog, AiSecurityAuditWidget { background-color: #0d1117; color: #e2e8f0; }"
+            "QFrame { background-color: #161b22; color: #e2e8f0; border-color: #30363d; }"
+            "QLabel, QCheckBox { color: #e2e8f0; background: transparent; }"
+            "QLineEdit, QComboBox { background-color: #161b22; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 2px 6px; }"
+            "QPushButton { background-color: #21262d; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 3px 10px; }"
+            "QPushButton:hover { background-color: #30363d; }"
+            "QTableWidget { background-color: #0d1117; alternate-background-color: #161b22; color: #e2e8f0; gridline-color: #30363d; border: 1px solid #30363d; }"
+            "QHeaderView::section { background-color: #161b22; color: #cbd5e1; border: 1px solid #30363d; padding: 4px; }"));
+    }
+
     auto *layout = new QVBoxLayout(this);
     mWidget = new AiSecurityAuditWidget(this);
     layout->addWidget(mWidget, 1);
 
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
+    if (auto *closeBtn = buttons->button(QDialogButtonBox::Close)) {
+        closeBtn->setText(tr("Закрыть"));
+    }
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     layout->addWidget(buttons);
 }

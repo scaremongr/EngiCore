@@ -1700,25 +1700,34 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     rightLay->setContentsMargins(8, 7, 8, 8);
     rightLay->setSpacing(6);
 
-    // Selected action summary & quick tool buttons
-    auto *detailHdr = new QHBoxLayout();
-    detailHdr->setContentsMargins(0, 0, 0, 0);
-    detailHdr->setSpacing(5);
+    // Selected action summary (full width) + quick tool buttons row (never clips title vertically!)
+    auto *detailHdrCol = new QVBoxLayout();
+    detailHdrCol->setContentsMargins(0, 0, 0, 0);
+    detailHdrCol->setSpacing(4);
 
-    auto *detailTextCol = new QVBoxLayout();
-    detailTextCol->setContentsMargins(0, 0, 0, 0);
-    detailTextCol->setSpacing(1);
     mDetailTitleLabel = new QLabel(rightCard);
     mDetailTitleLabel->setWordWrap(true);
+    mDetailTitleLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
     mDetailMetaLabel = new QLabel(rightCard);
     mDetailMetaLabel->setWordWrap(true);
+    mDetailMetaLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
     mVerificationBadge = new QLabel(rightCard);
     mVerificationBadge->setObjectName(QStringLiteral("aiPlanVerifyBadge"));
+    mVerificationBadge->setWordWrap(true);
+    mVerificationBadge->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
     mVerificationBadge->setStyleSheet(QStringLiteral("font-size: 8pt; font-weight: 600;"));
-    detailTextCol->addWidget(mDetailTitleLabel);
-    detailTextCol->addWidget(mDetailMetaLabel);
-    detailTextCol->addWidget(mVerificationBadge);
-    detailHdr->addLayout(detailTextCol, 1);
+    detailHdrCol->addWidget(mDetailTitleLabel);
+
+    auto *detailActionRow = new QHBoxLayout();
+    detailActionRow->setContentsMargins(0, 0, 0, 0);
+    detailActionRow->setSpacing(5);
+
+    auto *detailMetaCol = new QVBoxLayout();
+    detailMetaCol->setContentsMargins(0, 0, 0, 0);
+    detailMetaCol->setSpacing(1);
+    detailMetaCol->addWidget(mDetailMetaLabel);
+    detailMetaCol->addWidget(mVerificationBadge);
+    detailActionRow->addLayout(detailMetaCol, 1);
 
     mEditParamsBtn = new QPushButton(tr("✎ Параметры"), rightCard);
     mEditParamsBtn->setObjectName(QStringLiteral("aiPlanSecondaryBtn"));
@@ -1744,11 +1753,12 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     mRevealFileBtn->setFixedHeight(25);
     mRevealFileBtn->setToolTip(tr("Показать черновик файла в Проводнике Windows"));
 
-    detailHdr->addWidget(mEditParamsBtn, 0, Qt::AlignTop);
-    detailHdr->addWidget(mFullscreenBtn, 0, Qt::AlignTop);
-    detailHdr->addWidget(mOpenFileBtn, 0, Qt::AlignTop);
-    detailHdr->addWidget(mRevealFileBtn, 0, Qt::AlignTop);
-    rightLay->addLayout(detailHdr, 0);
+    detailActionRow->addWidget(mEditParamsBtn, 0, Qt::AlignVCenter);
+    detailActionRow->addWidget(mFullscreenBtn, 0, Qt::AlignVCenter);
+    detailActionRow->addWidget(mOpenFileBtn, 0, Qt::AlignVCenter);
+    detailActionRow->addWidget(mRevealFileBtn, 0, Qt::AlignVCenter);
+    detailHdrCol->addLayout(detailActionRow);
+    rightLay->addLayout(detailHdrCol, 0);
 
     mDetailsTabs = new QTabWidget(rightCard);
     mDetailsTabs->setObjectName(QStringLiteral("aiPlanDetailsTabs"));
@@ -2267,6 +2277,7 @@ void AiPlanReviewDialog::applyTheme()
     if (mDarkTheme) {
         setStyleSheet(QStringLiteral(
             "QDialog#aiPlanReviewDialog { background-color: #0d1117; color: #e2e8f0; }"
+            "QDialog#aiPlanReviewDialog QLabel { color: #e2e8f0; }"
             "QFrame#aiPlanHeaderCard, QFrame#aiPlanPaneCard, QFrame#aiPlanFooterCard { "
             "  background-color: #161b22; border: 1px solid #28303d; border-radius: 8px; }"
             "QLabel#aiPlanCountBadge { background-color: #1e3a5f; color: #93c5fd; border: 1px solid #3b82f6; "

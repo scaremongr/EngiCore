@@ -635,6 +635,19 @@ void AiIfc3dViewerWidget::applyTheme(bool dark)
 {
     m_dark = dark;
     m_opts.darkBackground = dark;
+    if (dark) {
+        setStyleSheet(QStringLiteral(
+            "AiIfc3dViewerWidget { background-color: #0d1117; color: #e2e8f0; }"
+            "QGroupBox { color: #e2e8f0; border: 1px solid #30363d; border-radius: 5px; margin-top: 8px; padding-top: 6px; }"
+            "QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0px 4px; color: #93c5fd; }"
+            "QLabel, QCheckBox { color: #e2e8f0; background: transparent; }"
+            "QComboBox { background-color: #161b22; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 2px 6px; }"
+            "QPushButton { background-color: #21262d; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 3px 8px; }"
+            "QPushButton:hover { background-color: #30363d; }"
+            "QPlainTextEdit { background-color: #161b22; color: #e2e8f0; border: 1px solid #30363d; border-radius: 4px; }"));
+    } else {
+        setStyleSheet(QString());
+    }
     refreshRender();
 }
 

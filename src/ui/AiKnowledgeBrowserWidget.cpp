@@ -1,4 +1,5 @@
 #include "AiKnowledgeBrowserWidget.h"
+#include "AiHostBridge.h"
 #include "AiSessionStore.h"
 
 #include <QAbstractItemView>
@@ -107,6 +108,11 @@ void AiKnowledgeBrowserWidget::buildUi()
     mHitsTable->setSelectionMode(QAbstractItemView::SingleSelection);
     mHitsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     mHitsTable->horizontalHeader()->setStretchLastSection(true);
+    mHitsTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+    mHitsTable->setColumnWidth(0, 74);
+    mHitsTable->setColumnWidth(1, 180);
+    mHitsTable->setColumnWidth(2, 70);
+    mHitsTable->setColumnWidth(3, 56);
     mHitsTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     connect(mHitsTable->selectionModel(), &QItemSelectionModel::currentRowChanged,
             this, [this](const QModelIndex &, const QModelIndex &) { onHitRowChanged(); });
@@ -147,8 +153,9 @@ void AiKnowledgeBrowserWidget::buildUi()
     rightLay->addWidget(mPreviewEdit, 1);
 
     splitter->addWidget(rightPane);
-    splitter->setStretchFactor(0, 52);
-    splitter->setStretchFactor(1, 48);
+    splitter->setStretchFactor(0, 56);
+    splitter->setStretchFactor(1, 44);
+    splitter->setSizes({480, 380});
     root->addWidget(splitter, 1);
 }
 
@@ -450,12 +457,31 @@ AiKnowledgeBrowserDialog::AiKnowledgeBrowserDialog(QWidget *parent, const QStrin
     setWindowTitle(tr("📚 База знаний проектов (FTS5) и классифицированное хранилище"));
     resize(980, 620);
 
+    const bool dark = (AiHostRegistry::host()->themeOverride() == 2) ||
+                      (AiHostRegistry::host()->themeOverride() == 0 &&
+                       palette().color(QPalette::Window).lightness() < 128);
+    if (dark) {
+        setStyleSheet(QStringLiteral(
+            "QDialog, AiKnowledgeBrowserWidget { background-color: #0d1117; color: #e2e8f0; }"
+            "QFrame { background-color: #161b22; color: #e2e8f0; border-color: #30363d; }"
+            "QLabel { color: #e2e8f0; background: transparent; }"
+            "QLineEdit, QSpinBox, QPlainTextEdit { background-color: #161b22; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 2px 6px; }"
+            "QPushButton { background-color: #21262d; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 3px 10px; }"
+            "QPushButton:hover { background-color: #30363d; }"
+            "QPushButton:disabled { background-color: #161b22; color: #64748b; border-color: #21262d; }"
+            "QTableWidget { background-color: #0d1117; alternate-background-color: #161b22; color: #e2e8f0; gridline-color: #30363d; border: 1px solid #30363d; }"
+            "QHeaderView::section { background-color: #161b22; color: #cbd5e1; border: 1px solid #30363d; padding: 4px; }"));
+    }
+
     auto *lay = new QVBoxLayout(this);
     lay->setContentsMargins(8, 8, 8, 8);
     mWidget = new AiKnowledgeBrowserWidget(customDbPath, this);
     lay->addWidget(mWidget, 1);
 
     auto *bb = new QDialogButtonBox(QDialogButtonBox::Close, this);
+    if (auto *closeBtn = bb->button(QDialogButtonBox::Close)) {
+        closeBtn->setText(tr("Закрыть"));
+    }
     connect(bb, &QDialogButtonBox::rejected, this, &QDialog::reject);
     connect(bb, &QDialogButtonBox::accepted, this, &QDialog::accept);
     lay->addWidget(bb);

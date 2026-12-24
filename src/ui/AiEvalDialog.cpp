@@ -411,6 +411,7 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
 
     profRow->addWidget(new QLabel(tr("Рассуждения:"), this));
     mReasoningCombo = new QComboBox(this);
+    mReasoningCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
     mReasoningCombo->addItem(tr("🧠 Авто"), static_cast<int>(AiReasoningEffort::Auto));
     mReasoningCombo->addItem(tr("🧠 Выкл"), static_cast<int>(AiReasoningEffort::Off));
     mReasoningCombo->addItem(tr("🧠 Низк."), static_cast<int>(AiReasoningEffort::Low));
@@ -421,6 +422,8 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
 
     profRow->addWidget(new QLabel(tr("Инструменты:"), this));
     mScopeCombo = new QComboBox(this);
+    mScopeCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    mScopeCombo->setMinimumWidth(88);
     mScopeCombo->addItem(tr("🤖 Авто"), static_cast<int>(AiToolScope::Auto));
     mScopeCombo->addItem(tr("🧰 Все"), static_cast<int>(AiToolScope::All));
     {
@@ -437,6 +440,7 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     profRow->addWidget(new QLabel(tr("Повторов:"), this));
     mRepeatSpin = new QSpinBox(this);
     mRepeatSpin->setRange(1, 5);
+    mRepeatSpin->setMinimumWidth(56);
     mRepeatSpin->setValue(qBound(1, mConfig.repeatCount, 5));
     mRepeatSpin->setToolTip(tr("Число повторов каждого выбранного кейса (для замера стабильности и разброса времени)"));
     profRow->addWidget(mRepeatSpin);
@@ -446,6 +450,7 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     metaRow->setSpacing(8);
     mRunTagEdit = new QLineEdit(this);
     mRunTagEdit->setText(mConfig.runTag);
+    mRunTagEdit->setMinimumWidth(140);
     mRunTagEdit->setMaximumWidth(240);
     mRunTagEdit->setPlaceholderText(tr("Тег прогона (напр. после OPT01)..."));
     metaRow->addWidget(mRunTagEdit);
