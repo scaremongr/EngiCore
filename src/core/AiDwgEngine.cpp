@@ -1397,22 +1397,33 @@ bool AiDwgEngine::runAcCoreScript(const QString &acExe,
         }
     }
     proc.start(acExe, procArgs);
-    const auto waitRes = AiToolCancellation::waitForProcess(proc, timeoutMs);
+    AiStreamingProcessOptions sOpts;
+    sOpts.timeoutMs = timeoutMs;
+    sOpts.idlePromptTimeoutMs = qMin(20000, qMax(5000, timeoutMs / 2));
+    sOpts.closeStdinImmediately = true;
+    sOpts.autoDecodeConsoleText = true;
+    sOpts.progressPrefix = QStringLiteral("AutoCAD Core Console");
+    const AiStreamingProcessResult sRes = AiToolCancellation::runStreamingProcess(proc, sOpts);
+    const auto waitRes = sRes.waitResult;
     if (!stagedInputCopy.isEmpty()) QFile::remove(stagedInputCopy);
     if (waitRes != AiProcWaitResult::Finished) {
         QFile::remove(lspPath);
         QFile::remove(scrPath);
         if (!stagedOutPath.isEmpty()) QFile::remove(stagedOutPath);
         if (errOut) {
-            *errOut = (waitRes == AiProcWaitResult::Cancelled)
-                ? QStringLiteral("Операция AutoCAD Core Console остановлена пользователем.")
-                : QStringLiteral("Превышено время ожидания AutoCAD Core Console (%1 с).").arg(timeoutMs / 1000);
+            if (waitRes == AiProcWaitResult::Cancelled) {
+                *errOut = QStringLiteral("Операция AutoCAD Core Console остановлена пользователем.");
+            } else if (sRes.promptStalled) {
+                *errOut = QStringLiteral("AutoCAD Core Console завис в ожидании ввода: «%1».").arg(sRes.lastPromptLine);
+            } else {
+                *errOut = QStringLiteral("Превышено время ожидания AutoCAD Core Console (%1 с).").arg(timeoutMs / 1000);
+            }
         }
         return false;
     }
 
-    const QString out = QString::fromLocal8Bit(proc.readAllStandardOutput()).right(4000);
-    const QString err = QString::fromLocal8Bit(proc.readAllStandardError()).right(2000);
+    const QString out = sRes.stdoutText.right(4000);
+    const QString err = sRes.stderrText.right(2000);
     if (logOut) *logOut = out;
 
     QFile::remove(lspPath);
@@ -5237,13 +5248,27 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
     script.replace(QStringLiteral("{{OUTPUT_PATH}}"), acadPath(workOut));
     script.replace(QStringLiteral("{{WORK_DIR}}"), acadPath(workDir));
     script.replace(QStringLiteral("{{LISP_FILE}}"), acadPath(lispPath));
-    if (!script.contains(QStringLiteral("FILEDIA"), Qt::CaseInsensitive)) {
-        script.prepend(QStringLiteral("FILEDIA 0\nCMDDIA 0\n"));
+    QStringList safeHeader;
+    auto addSysVarIfMissing = [&](const QString &name, const QString &line) {
+        const QRegularExpression re(QStringLiteral("(?im)\\b%1\\b").arg(QRegularExpression::escape(name)));
+        if (!re.match(script).hasMatch()) {
+            safeHeader.append(line);
+        }
+    };
+    addSysVarIfMissing(QStringLiteral("FILEDIA"), QStringLiteral("FILEDIA 0"));
+    addSysVarIfMissing(QStringLiteral("CMDDIA"), QStringLiteral("CMDDIA 0"));
+    addSysVarIfMissing(QStringLiteral("EXPERT"), QStringLiteral("EXPERT 5"));
+    addSysVarIfMissing(QStringLiteral("ATTDIA"), QStringLiteral("ATTDIA 0"));
+    addSysVarIfMissing(QStringLiteral("ATTREQ"), QStringLiteral("ATTREQ 0"));
+    addSysVarIfMissing(QStringLiteral("SECURELOAD"), QStringLiteral("SECURELOAD 0"));
+    addSysVarIfMissing(QStringLiteral("BACKGROUNDPLOT"), QStringLiteral("BACKGROUNDPLOT 0"));
+    if (!safeHeader.isEmpty()) {
+        script.prepend(safeHeader.join(QLatin1Char('\n')) + QLatin1Char('\n'));
     }
     {
-        const QRegularExpression quitRe(QStringLiteral("(?im)^\\s*_?(?:QUIT|EXIT)\\b"));
+        const QRegularExpression quitRe(QStringLiteral("(?im)^\\s*_?(?:QUIT|EXIT)\\b|\\(command[^\\n]*QUIT"));
         if (!quitRe.match(script).hasMatch()) {
-            script += QStringLiteral("\n_QUIT _Y\n");
+            script += QStringLiteral("\n(if (> (getvar \"DBMOD\") 0) (command \"_.QUIT\" \"_Y\") (command \"_.QUIT\"))\n");
         }
     }
     const QString scrPath = QDir(workDir).filePath(QStringLiteral("script_%1.scr").arg(uid));
@@ -5283,8 +5308,6 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
             proc.setWorkingDirectory(srcDir);
         }
     }
-    QElapsedTimer elapsed;
-    elapsed.start();
     proc.start(acExe, procArgs);
     if (!proc.waitForStarted(15000)) {
         QJsonObject extra{{QStringLiteral("acad_console"), acExe},
@@ -5293,22 +5316,52 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
         return fail(QStringLiteral("autocad_script_start_failed"),
                     QStringLiteral("Не удалось запустить accoreconsole.exe: %1").arg(proc.errorString()), extra);
     }
-    const AiProcWaitResult waitRes = AiToolCancellation::waitForProcess(proc, timeoutSec * 1000);
-    const QString consoleOut = QString::fromLocal8Bit(proc.readAllStandardOutput());
-    const QString consoleErr = QString::fromLocal8Bit(proc.readAllStandardError());
-    const int exitCode = proc.exitCode();
-    const qint64 elapsedMs = elapsed.elapsed();
+
+    const int rawIdleSec = args.value(QStringLiteral("idle_timeout_sec")).toInt(20);
+    const int idleSec = qBound(1, rawIdleSec, qMax(1, timeoutSec));
+    AiStreamingProcessOptions streamOpts;
+    streamOpts.timeoutMs = timeoutSec * 1000;
+    streamOpts.idlePromptTimeoutMs = (rawIdleSec > 0 && idleSec < timeoutSec) ? (idleSec * 1000) : qMin(20000, qMax(1000, timeoutSec * 500));
+    streamOpts.closeStdinImmediately = true;
+    streamOpts.autoDecodeConsoleText = true;
+    streamOpts.progressPrefix = QStringLiteral("AutoCAD Core Console");
+    const AiStreamingProcessResult streamRes = AiToolCancellation::runStreamingProcess(proc, streamOpts);
+
+    const AiProcWaitResult waitRes = streamRes.waitResult;
+    const QString consoleOut = streamRes.stdoutText;
+    const QString consoleErr = streamRes.stderrText;
+    const int exitCode = streamRes.exitCode;
+    const qint64 elapsedMs = streamRes.durationMs;
+
+    auto extractConsoleTail = [](const QString &txt, int maxLines) -> QString {
+        QStringList kept;
+        const QStringList all = txt.split(QLatin1Char('\n'));
+        for (int i = all.size() - 1; i >= 0 && kept.size() < maxLines; --i) {
+            const QString ln = all.at(i).trimmed();
+            if (!ln.isEmpty()) kept.prepend(ln.left(240));
+        }
+        return kept.join(QLatin1Char('\n'));
+    };
+    const QString consoleTail = extractConsoleTail(consoleOut, 20);
+
     auto baseResult = [&]() {
-        return QJsonObject{
+        QJsonObject obj{
             {QStringLiteral("acad_console"), acExe},
             {QStringLiteral("console_output"), consoleOut},
+            {QStringLiteral("console_tail"), consoleTail},
             {QStringLiteral("stderr_output"), consoleErr},
+            {QStringLiteral("last_console_line"), streamRes.lastMeaningfulLine},
             {QStringLiteral("exit_code"), exitCode},
             {QStringLiteral("duration_ms"), elapsedMs},
             {QStringLiteral("timeout_sec"), timeoutSec},
             {QStringLiteral("work_dir"), keepWorkDir ? QDir::toNativeSeparators(workDir) : QString()},
             {QStringLiteral("work_dir_cleaned"), !keepWorkDir}
         };
+        if (streamRes.promptStalled) {
+            obj.insert(QStringLiteral("prompt_stalled"), true);
+            obj.insert(QStringLiteral("last_prompt_line"), streamRes.lastPromptLine);
+        }
+        return obj;
     };
     if (waitRes == AiProcWaitResult::Cancelled) {
         QJsonObject extra = baseResult();
@@ -5317,12 +5370,35 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
         return fail(QStringLiteral("autocad_script_cancelled"),
                     QStringLiteral("Операция AutoCAD Core Console остановлена пользователем."), extra);
     }
+    if (streamRes.promptStalled) {
+        QJsonObject extra = baseResult();
+        extra.insert(QStringLiteral("cancelled"), false);
+        extra.insert(QStringLiteral("timed_out"), true);
+        extra.insert(QStringLiteral("remediation_hint"),
+                     QStringLiteral("AutoCAD Core Console остановился в ожидании интерактивного ввода на строке: «%1». "
+                                    "Исправьте скрипт: добавьте недостающие ответы/пустые строки для Enter, "
+                                    "передайте опции в префиксе с подчёркиванием (_YES/_NO), используйте AutoLISP (command ...) "
+                                    "с проверкой параметров или перейдите на нативные инструменты AiDwgCore без AutoCAD.")
+                         .arg(streamRes.lastPromptLine));
+        return fail(QStringLiteral("autocad_script_prompt_hang"),
+                    QStringLiteral("AutoCAD Core Console завис в ожидании ввода: «%1».").arg(streamRes.lastPromptLine),
+                    extra);
+    }
     if (waitRes == AiProcWaitResult::TimedOut) {
         QJsonObject extra = baseResult();
         extra.insert(QStringLiteral("cancelled"), false);
         extra.insert(QStringLiteral("timed_out"), true);
+        extra.insert(QStringLiteral("remediation_hint"),
+                     QStringLiteral("Превышено время ожидания (%1 с). Последняя строка консоли: «%2». "
+                                    "Проверьте, не зациклился ли AutoLISP/скрипт и не запрашивает ли команда ввод; "
+                                    "либо используйте нативные инструменты AiDwgCore.")
+                         .arg(timeoutSec)
+                         .arg(streamRes.lastMeaningfulLine));
         return fail(QStringLiteral("autocad_script_timeout"),
-                    QStringLiteral("Превышено время ожидания AutoCAD Core Console (%1 с).").arg(timeoutSec), extra);
+                    QStringLiteral("Превышено время ожидания AutoCAD Core Console (%1 с). Последний вывод: %2")
+                        .arg(timeoutSec)
+                        .arg(streamRes.lastMeaningfulLine),
+                    extra);
     }
     if (exitCode != 0) {
         QJsonObject extra = baseResult();

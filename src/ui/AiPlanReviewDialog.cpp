@@ -2179,6 +2179,7 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
 
     connect(mApproveBtn, &QPushButton::clicked, this, [this]() {
         mSelectedIndices.clear();
+        mUncheckedIndices.clear();
         QStringList approvedIds;
         QStringList rejectedIds;
         const AiStagedPlanSnapshot snap = corePlanSnapshot();
@@ -2195,6 +2196,7 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
                                                         snap.actions.at(i).blockReasons.join(QStringLiteral("; ")));
                     }
                 } else {
+                    mUncheckedIndices.append(i);
                     rejectedIds << aid;
                 }
             }
@@ -2290,6 +2292,8 @@ void AiPlanReviewDialog::applyTheme()
             "  border-bottom: none; border-top-left-radius: 5px; border-top-right-radius: 5px; padding: 5px 11px; margin-right: 3px; font-size: 8.5pt; }"
             "QTabBar::tab:hover { background-color: #1f2733; color: #e2e8f0; }"
             "QTabBar::tab:selected { background-color: #131820; color: #60a5fa; border-color: #3b82f6; font-weight: bold; }"
+            "QTabBar QToolButton { background-color: #161b22; color: #cbd5e1; border: 1px solid #30363d; border-radius: 3px; }"
+            "QTabBar QToolButton:hover { background-color: #21262d; color: #f8fafc; }"
             "QTableWidget#aiPlanDiffTable { background-color: #131820; color: #e2e8f0; gridline-color: #262e3a; selection-background-color: #1e3a5f; }"
             "QHeaderView::section { background-color: #1a2029; color: #cbd5e1; border: none; border-bottom: 1px solid #30363d; border-right: 1px solid #262e3a; padding: 5px 7px; font-weight: bold; }"
             "QLineEdit#aiPlanFeedbackEdit { background-color: #0d1117; color: #f1f5f9; border: 1px solid #30363d; border-radius: 5px; padding: 2px 8px; font-size: 8.5pt; }"

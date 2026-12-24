@@ -270,7 +270,7 @@ namespace AiDwgCore.Rendering
             double trk = (textStyle.HasValue && textStyle.Value.Tracking > 0.05)
                 ? Math.Max(0.5, Math.Min(2.5, textStyle.Value.Tracking))
                 : 1.0;
-            double wf = Math.Max(0.15, Math.Min(3.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor)) * trk;
+            double wf = Math.Max(0.10, Math.Min(5.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor)) * trk;
             var pos = ToSvgMm(worldAnchor);
             double degSvg = -rotationRad * 180.0 / Math.PI;
 

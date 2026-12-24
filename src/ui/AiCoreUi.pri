@@ -25,6 +25,7 @@ HEADERS += \
     $$PWD/AiMarkdownViewer.h \
     $$PWD/AiOfficeStudioWidget.h \
     $$PWD/AiPlanReviewDialog.h \
+    $$PWD/AiPromptLibraryDialog.h \
     $$PWD/AiSchedulesUi.h \
     $$PWD/AiSecurityAuditWidget.h \
     $$PWD/AiSessionsSidebar.h \
@@ -46,6 +47,7 @@ SOURCES += \
     $$PWD/AiMarkdownViewer.cpp \
     $$PWD/AiOfficeStudioWidget.cpp \
     $$PWD/AiPlanReviewDialog.cpp \
+    $$PWD/AiPromptLibraryDialog.cpp \
     $$PWD/AiSchedulesUi.cpp \
     $$PWD/AiSecurityAuditWidget.cpp \
     $$PWD/AiSessionsSidebar.cpp \

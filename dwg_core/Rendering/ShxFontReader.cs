@@ -667,7 +667,7 @@ namespace AiDwgCore.Rendering
         public double MeasureLineWidth(string line, double capHeight, double widthFactor)
         {
             if (string.IsNullOrEmpty(line) || capHeight <= 1e-9) return 0.0;
-            double wf = Math.Max(0.15, Math.Min(3.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
+            double wf = Math.Max(0.10, Math.Min(5.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
             double sum = 0.0;
             foreach (char ch in line)
             {
@@ -713,7 +713,7 @@ namespace AiDwgCore.Rendering
             if (shx == null || !shx.SupportsText(text))
                 return false;
 
-            double wf = Math.Max(0.15, Math.Min(3.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
+            double wf = Math.Max(0.10, Math.Min(5.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
             double trk = textStyle.Value.Tracking > 0.05
                 ? Math.Max(0.5, Math.Min(2.5, textStyle.Value.Tracking))
                 : 1.0;

@@ -14,11 +14,12 @@ class QLabel;
 class QPushButton;
 class QPlainTextEdit;
 
-/// Compact, theme-aware live telemetry strip and expandable drawer for Core AiAgentRunner (APP02):
-/// - Measured context budget & automatic lossless compaction (`AiContextBudgetManager`, `AG04`)
-/// - Explicit DAG plan progress & selective target replanning (`AiDependencyPlan`, `AG07`)
-/// - Bounded parallel read batches & worker thread counts (`AiParallelReadScheduler`, `AG08`)
-/// - Read-only domain specialist delegations & findings (`AiSpecialistDelegator`, `AG11`)
+/// Compact, theme-aware session diagnostics strip (hidden by default; auto-revealed when actionable,
+/// or toggled explicitly via the chat overflow menu "Панель диагностики ИИ"):
+/// - Context window usage & one-click compaction
+/// - Active multi-step plan progress (shown only when a plan exists)
+/// - Parallel background read batches (shown only after a batch runs)
+/// - Specialist team runs (shown only when active or completed)
 class AICOREUI_EXPORT AiAgentTelemetryBar : public QFrame
 {
     Q_OBJECT
@@ -41,6 +42,10 @@ public:
     void updateRunnerState(const QString &stateLabel, bool coreRunnerActive);
     void applyTheme(bool dark);
     void resetForNewSession();
+
+    void setUserPinnedVisible(bool pinned);
+    bool isUserPinnedVisible() const { return mUserPinnedVisible; }
+    bool hasActionableActivity() const;
 
     void setDetailsExpanded(bool expanded);
     bool isDetailsExpanded() const { return mDetailsExpanded; }
@@ -65,8 +70,10 @@ private:
     void toggleDetails();
     void refreshLabels();
     void rebuildDetailsText();
+    void updateAutoVisibility();
 
     bool mDarkTheme = false;
+    bool mUserPinnedVisible = false;
     bool mDetailsExpanded = false;
     bool mCoreRunnerActive = true;
     QString mRunnerStateLabel = QStringLiteral("Готов");

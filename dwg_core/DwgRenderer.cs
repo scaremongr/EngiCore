@@ -3028,6 +3028,8 @@ namespace AiDwgCore
                         BackgroundColor = mt.BackgroundColor,
                         BackgroundScale = mt.BackgroundScale,
                         HorizontalWidth = mt.HorizontalWidth,
+                        VerticalHeight = mt.VerticalHeight,
+                        RectangleHeight = mt.RectangleHeight,
                         LineSpacing = mt.LineSpacing
                     };
                     if (mt.Style != null) effMt.Style = mt.Style;
@@ -3046,6 +3048,7 @@ namespace AiDwgCore
                     var mtFont = TrueTypeFontData.ResolveFont(
                         mtStyle.FontFamily, mtStyle.FontFilename,
                         mtStyle.Bold, mtStyle.Italic, out _, plain);
+                    mtWf = FitWidthFactorIfAutoCadSingleLine(plain, effMt, mtEffH, mtWrapW, mtWf, mtFont, mtStyle);
                     string wrapped = WrapTextIfNeeded(plain, mtEffH, mtWrapW, mtWf, mtFont, mtStyle);
 
                     double sx = Math.Sqrt(xf.M11 * xf.M11 + xf.M21 * xf.M21);
@@ -3238,22 +3241,22 @@ namespace AiDwgCore
                         if (useMText)
                         {
                             var amt = att.MText;
+                            double? attWfHint = att.WidthFactor > 0.05 ? att.WidthFactor : (double?)null;
                             if (MTextRichRenderer.NeedsRichRenderer(amt))
                             {
-                                MTextRichRenderer.DrawRichMText(amt, att.Style, canvas, xf, attCol, _monochromePlotActive, viewFilter, ref drawn);
+                                MTextRichRenderer.DrawRichMText(amt, att.Style, canvas, xf, attCol, _monochromePlotActive, viewFilter, ref drawn, attWfHint);
                                 continue;
                             }
                             TextMetrics.ExtractMTextFormatting(
-                                amt, out var amtStyle, out double amtEffH, out double amtWf, out double amtWrapW);
+                                amt, out var amtStyle, out double amtEffH, out double amtWf, out double amtWrapW, attWfHint);
                             if (amt.Style == null && att.Style != null)
                                 amtStyle = TextMetrics.ResolveCadTextStyle(att.Style, amt.Value, att.ObliqueAngle);
                             if (amt.Height <= 1e-4 && att.Height > 1e-4)
                                 amtEffH = att.Height;
-                            if (amtWf <= 0.05 && att.WidthFactor > 0.05)
-                                amtWf = att.WidthFactor;
                             var amtFont = TrueTypeFontData.ResolveFont(
                                 amtStyle.FontFamily, amtStyle.FontFilename,
                                 amtStyle.Bold, amtStyle.Italic, out _, attMTextPlain);
+                            amtWf = FitWidthFactorIfAutoCadSingleLine(attMTextPlain, amt, amtEffH, amtWrapW, amtWf, amtFont, amtStyle);
                             string wrappedAtt = WrapTextIfNeeded(attMTextPlain, amtEffH, amtWrapW, amtWf, amtFont, amtStyle);
 
                             double sx = Math.Sqrt(xf.M11 * xf.M11 + xf.M21 * xf.M21);
@@ -4327,7 +4330,7 @@ namespace AiDwgCore
                             HorizontalAlignment = ad.HorizontalAlignment,
                             VerticalAlignment = ad.VerticalAlignment,
                             Rotation = ad.Rotation,
-                            WidthFactor = ad.WidthFactor > 0.05 ? ad.WidthFactor : 0.85,
+                            WidthFactor = ad.WidthFactor,
                             Style = ad.Style
                         };
                         TextMetrics.ResolveTextEntityPlacement(
@@ -4386,12 +4389,16 @@ namespace AiDwgCore
                     string plain = DwgHelpers.CleanMText(evaluated);
                     if (!string.IsNullOrWhiteSpace(plain))
                     {
-                        var mlTextStyle = TextMetrics.ResolveCadTextStyle(effStyle, evaluated, 0.0);
-                        double mlWf = effStyle?.Width > 0.05 ? effStyle.Width : 0.85;
+                        TextMetrics.ExtractMTextFormatting(
+                            fakeMt, out var mlTextStyle, out double mlEffH, out double mlWf, out double mlWrapW);
+                        var mlFont = TrueTypeFontData.ResolveFont(
+                            mlTextStyle.FontFamily, mlTextStyle.FontFilename,
+                            mlTextStyle.Bold, mlTextStyle.Italic, out _, plain);
+                        string mlWrapped = WrapTextIfNeeded(plain, mlEffH, mlWrapW, mlWf, mlFont, mlTextStyle);
                         canvas.DrawText(
-                            plain,
+                            mlWrapped,
                             xf.Apply(ctx.TextLocation.X, ctx.TextLocation.Y),
-                            th * scaleApprox,
+                            mlEffH * scaleApprox,
                             xf.ApplyAngle(ctx.TextRotation),
                             txtCol,
                             att,
@@ -4462,7 +4469,9 @@ namespace AiDwgCore
             double extExo = (style?.ExtensionLineOffset ?? 1.5) * styleScale;
             double extExe = (style?.ExtensionLineExtension ?? 2.0) * styleScale;
             var dimTextStyle = TextMetrics.ResolveCadTextStyle(style?.Style, dim.Text, 0.0);
-            double dimWf = (style?.Style != null && style.Style.Width > 0.05) ? style.Style.Width : 0.85;
+            double dimWf = TextMetrics.ExtractInlineWidthFactor(
+                dim.Text,
+                (style?.Style != null && style.Style.Width > 0.05) ? style.Style.Width : TextMetrics.DefaultWidthFactor);
             var dimFont = TrueTypeFontData.ResolveFont(
                 dimTextStyle.FontFamily, dimTextStyle.FontFilename,
                 dimTextStyle.Bold, dimTextStyle.Italic, out _, dim.Text ?? "");
@@ -5049,19 +5058,21 @@ namespace AiDwgCore
                         continue;
                     }
 
-                    double wf = (cellTs?.Width > 0.05) ? cellTs.Width : TextMetrics.DefaultWidthFactor;
+                    double wf = TextMetrics.ExtractInlineWidthFactor(
+                        rawTxt,
+                        (cellTs?.Width > 0.05) ? cellTs.Width : TextMetrics.DefaultWidthFactor);
                     string plain = DwgHelpers.DecodeAutoCadControlCodes(DwgHelpers.GetMTextPlain(fakeMt));
                     var cellFont = TrueTypeFontData.ResolveFont(tStyle.FontFamily, tStyle.FontFilename, tStyle.Bold, tStyle.Italic, out _, plain);
-                    var lines = TextMetrics.WrapTextToWidth(plain, availW, th, wf, cellFont);
+                    var lines = TextMetrics.WrapTextToWidth(plain, availW, th, wf, cellFont, includeSafetyMargin: false);
                     double blockH = th + Math.Max(0, lines.Count - 1) * th * TextMetrics.DefaultLineSpacing;
                     if (blockH > availH && blockH > 1e-6)
                     {
                         th = Math.Max(0.8, th * (availH / blockH) * 0.95);
-                        lines = TextMetrics.WrapTextToWidth(plain, availW, th, wf, cellFont);
+                        lines = TextMetrics.WrapTextToWidth(plain, availW, th, wf, cellFont, includeSafetyMargin: false);
                     }
                     double maxW = lines.Count > 0 ? lines.Max(l => TextMetrics.MeasureLineWidth(l, th, wf, cellFont, includeSafetyMargin: false)) : 0.0;
                     if (maxW > availW && maxW > 1e-6)
-                        wf = Math.Max(0.25, wf * (availW / maxW) * 0.96);
+                        wf = Math.Max(0.15, wf * (availW / maxW) * 0.96);
 
                     canvas.DrawText(
                         string.Join("\n", lines),
@@ -5740,6 +5751,44 @@ namespace AiDwgCore
         private static void DrawProxyGraphics(Entity ent, ICanvas2D canvas, Xform2D xf, RgbColor col, double lwMm, Box2D viewFilter, ref int drawn)
         {
             ProxyGraphicsRenderer.Draw(ent, canvas, xf, col, lwMm, viewFilter, _monochromePlotActive, ref drawn);
+        }
+
+        /// <summary>
+        /// When AutoCAD recorded a single-line VerticalHeight (<= 1.65 * capHeight) for an MText without
+        /// explicit line breaks, slightly compress WidthFactor instead of wrapping into 2 vertical lines
+        /// when substitute font metrics are marginally wider than the original AutoCAD font.
+        /// </summary>
+        private static double FitWidthFactorIfAutoCadSingleLine(
+            string plain,
+            MText mt,
+            double capHeight,
+            double rectWidth,
+            double widthFactor,
+            TrueTypeFontData fontOverride,
+            TextRenderStyle style)
+        {
+            if (mt == null || string.IsNullOrEmpty(plain) || plain.IndexOf('\n') >= 0 ||
+                rectWidth <= capHeight * 1.1 || capHeight <= 1e-6)
+                return widthFactor;
+            if (mt.VerticalHeight < capHeight * 0.55 || mt.VerticalHeight > capHeight * 1.65)
+                return widthFactor;
+
+            ShxFont shxFont = !string.IsNullOrWhiteSpace(style.FontFilename)
+                ? ShxFont.TryResolve(style.FontFilename)
+                : null;
+            double unwrappedW = (shxFont != null && shxFont.SupportsText(plain))
+                ? shxFont.MeasureLineWidth(plain, capHeight, widthFactor)
+                : TextMetrics.MeasureLineWidth(plain, capHeight, widthFactor, fontOverride, includeSafetyMargin: false);
+            if (unwrappedW <= rectWidth * 1.02)
+                return widthFactor;
+
+            double targetW = (mt.HorizontalWidth >= capHeight * 0.8 && mt.HorizontalWidth <= rectWidth * 1.06)
+                ? Math.Min(rectWidth, mt.HorizontalWidth * 1.02)
+                : rectWidth;
+            double scale = targetW / unwrappedW;
+            if (scale >= 0.35 && scale < 1.0)
+                return Math.Max(0.10, widthFactor * scale);
+            return widthFactor;
         }
 
         private static string WrapTextIfNeeded(

@@ -183,6 +183,8 @@ private:
     QToolButton *mSchedulesBtn = nullptr;
     QToolButton *mMoreBtn = nullptr;
     QMenu *mMoreMenu = nullptr;
+    QAction *mToggleTelemetryAction = nullptr;
+    bool mShowTelemetryBar = false;
     QToolButton *mSettingsBtn = nullptr;
 
     // Floating zero-reflow Session Switcher Popover

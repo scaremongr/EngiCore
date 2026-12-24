@@ -6906,7 +6906,8 @@ QJsonObject AiCadOfficeEngine::createDwgDrawing(const QJsonObject &args)
 
     QString outForAcad = QFileInfo(outPath).absoluteFilePath();
     outForAcad.replace('\\', '/');
-    fullScr += QString("_SAVEAS 2018 \"%1\"\n_QUIT _Y\n").arg(outForAcad);
+    fullScr = QStringLiteral("FILEDIA 0\nCMDDIA 0\nEXPERT 5\nATTDIA 0\nATTREQ 0\nSECURELOAD 0\nBACKGROUNDPLOT 0\n") + fullScr;
+    fullScr += QString("_SAVEAS 2018 \"%1\"\n(if (> (getvar \"DBMOD\") 0) (command \"_.QUIT\" \"_Y\") (command \"_.QUIT\"))\n").arg(outForAcad);
 
     QFile sf(scrPath);
     if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
@@ -6924,7 +6925,16 @@ QJsonObject AiCadOfficeEngine::createDwgDrawing(const QJsonObject &args)
     QProcess proc;
     proc.start(exe, procArgs);
     const int timeoutMs = qBound(15, args.value("timeout_sec").toInt(120), 600) * 1000;
-    const auto waitRes = AiToolCancellation::waitForProcess(proc, timeoutMs);
+    AiStreamingProcessOptions sOpts;
+    sOpts.timeoutMs = timeoutMs;
+    sOpts.idlePromptTimeoutMs = qMin(20000, qMax(5000, timeoutMs / 2));
+    sOpts.closeStdinImmediately = true;
+    sOpts.autoDecodeConsoleText = true;
+    sOpts.progressPrefix = QStringLiteral("AutoCAD Core Console (DWG)");
+    const AiStreamingProcessResult sRes = AiToolCancellation::runStreamingProcess(proc, sOpts);
+    const auto waitRes = sRes.waitResult;
+    const QString stdOut = sRes.stdoutText.right(6000);
+    const QString stdErr = sRes.stderrText.right(2000);
     if (waitRes != AiProcWaitResult::Finished) {
         QFile::remove(scrPath);
         if (!lspPath.isEmpty()) QFile::remove(lspPath);
@@ -6932,11 +6942,11 @@ QJsonObject AiCadOfficeEngine::createDwgDrawing(const QJsonObject &args)
         if (waitRes == AiProcWaitResult::Cancelled) {
             return makeError("Создание DWG в AutoCAD Core Console остановлено пользователем.");
         }
-        return makeError("AutoCAD Core Console timed out while creating DWG.");
+        if (sRes.promptStalled) {
+            return makeError(QStringLiteral("AutoCAD Core Console завис в ожидании ввода: «%1».").arg(sRes.lastPromptLine));
+        }
+        return makeError(QStringLiteral("AutoCAD Core Console timed out while creating DWG. Last output: %1").arg(sRes.lastMeaningfulLine));
     }
-
-    const QString stdOut = QString::fromLocal8Bit(proc.readAllStandardOutput()).right(6000);
-    const QString stdErr = QString::fromLocal8Bit(proc.readAllStandardError()).right(2000);
 
     QFile::remove(scrPath);
     if (!lspPath.isEmpty()) QFile::remove(lspPath);
@@ -7065,7 +7075,7 @@ QJsonObject AiCadOfficeEngine::extractDwgSpecData(const QJsonObject &args)
         {
             QFile sf(scrPath);
             if (sf.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
-                sf.write(QString("(load \"%1\")\n(vp_extract_spec \"%2\")\n_QUIT _Y\n")
+                sf.write(QString("FILEDIA 0\nCMDDIA 0\nEXPERT 5\nSECURELOAD 0\n(load \"%1\")\n(vp_extract_spec \"%2\")\n(if (> (getvar \"DBMOD\") 0) (command \"_.QUIT\" \"_Y\") (command \"_.QUIT\"))\n")
                              .arg(lspForAcad, dumpForAcad)
                              .toUtf8());
                 sf.close();
@@ -7074,7 +7084,13 @@ QJsonObject AiCadOfficeEngine::extractDwgSpecData(const QJsonObject &args)
 
         QProcess proc;
         proc.start(exe, QStringList{"/i", QDir::toNativeSeparators(t.path), "/s", QDir::toNativeSeparators(scrPath), "/l", "ru-RU"});
-        const auto waitRes = AiToolCancellation::waitForProcess(proc, 90000);
+        AiStreamingProcessOptions extOpts;
+        extOpts.timeoutMs = 90000;
+        extOpts.idlePromptTimeoutMs = 20000;
+        extOpts.closeStdinImmediately = true;
+        extOpts.autoDecodeConsoleText = true;
+        extOpts.progressPrefix = QStringLiteral("AutoCAD Core Console (извлечение спецификации)");
+        const auto waitRes = AiToolCancellation::runStreamingProcess(proc, extOpts).waitResult;
         if (waitRes == AiProcWaitResult::Cancelled) {
             QFile::remove(scrPath);
             QFile::remove(dumpPath);

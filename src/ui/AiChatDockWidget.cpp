@@ -581,6 +581,11 @@ void AiChatDockWidget::loadSharedSettings()
     mSettings.toolScope = AiAgentService::toolScopeFromInt(
         s.value("toolScope", static_cast<int>(AiToolScope::Auto)).toInt());
     mSettings.economyMode = s.value("economyMode", false).toBool();
+    mShowTelemetryBar = s.value(QStringLiteral("ui/showTelemetryBar"), false).toBool();
+    if (mToggleTelemetryAction) {
+        const QSignalBlocker blk(mToggleTelemetryAction);
+        mToggleTelemetryAction->setChecked(mShowTelemetryBar);
+    }
 
     const bool customPrompt = s.value("hasCustomSystemPrompt", false).toBool();
     const QString savedPrompt = s.value("systemPrompt").toString().trimmed();
@@ -766,6 +771,18 @@ void AiChatDockWidget::setupUi()
     mMoreMenu->addAction(tr("ℹ️ Контекст и диагностика сессии..."), this, [this]() {
         if (auto *p = activePane()) p->triggerSessionInfo();
     });
+    mToggleTelemetryAction = mMoreMenu->addAction(tr("📊 Панель диагностики ИИ"));
+    mToggleTelemetryAction->setCheckable(true);
+    mToggleTelemetryAction->setChecked(mShowTelemetryBar);
+    connect(mToggleTelemetryAction, &QAction::toggled, this, [this](bool checked) {
+        mShowTelemetryBar = checked;
+        const AiHostAppIdentity appId = AiHostRegistry::host()->appIdentity();
+        QSettings s(appId.settingsOrg, appId.settingsApp);
+        s.setValue(QStringLiteral("ui/showTelemetryBar"), checked);
+        for (auto it = mLivePanes.cbegin(); it != mLivePanes.cend(); ++it) {
+            if (it.value()) it.value()->setTelemetryBarPinnedVisible(checked);
+        }
+    });
     mMoreMenu->addSeparator();
     mMoreMenu->addAction(tr("? Справка по ИИ-Инженеру"), this, [this]() {
         if (auto *p = activePane()) p->triggerOpenUserHelp();
@@ -934,6 +951,7 @@ AiChatSessionPane *AiChatDockWidget::activePane() const
 AiChatSessionPane *AiChatDockWidget::createSessionPane(const QString &existingSessionId)
 {
     auto *pane = new AiChatSessionPane(mService, mBridge, mSettings, mHasCustomSystemPrompt, mExecutionMode, existingSessionId, mSessionStack);
+    pane->setTelemetryBarPinnedVisible(mShowTelemetryBar);
     const QString sid = pane->sessionId();
     mSessionStack->addWidget(pane);
     mLivePanes.insert(sid, pane);
