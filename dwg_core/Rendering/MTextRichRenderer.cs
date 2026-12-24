@@ -119,6 +119,9 @@ namespace AiDwgCore.Rendering
                     case 'K':
                     case 'k':
                     case 'p':
+                    case 'W':
+                    case 'T':
+                    case 'Q':
                         return true;
                     case 'f':
                     case 'F':
@@ -182,7 +185,8 @@ namespace AiDwgCore.Rendering
                     Bold = state.Bold,
                     Italic = state.Italic,
                     ObliqueAngleRad = state.ObliqueRad,
-                    LineSpacingFactor = 0.0
+                    LineSpacingFactor = 0.0,
+                    Tracking = state.Tracking
                 };
                 var font = TrueTypeFontData.ResolveFont(st.FontFamily, st.FontFilename, st.Bold, st.Italic, out _, txt);
                 curPara.Runs.Add(new MTextRun
@@ -342,13 +346,13 @@ namespace AiDwgCore.Rendering
                                 continue;
                             case 'T':
                                 FlushBuf();
-                                if (double.TryParse(payload.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double trk) && trk >= 0.5 && trk <= 4.0)
+                                if (double.TryParse(payload.Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double trk) && trk >= 0.5 && trk <= 4.0)
                                     state.Tracking = trk;
                                 i = semi + 1;
                                 continue;
                             case 'Q':
                                 FlushBuf();
-                                if (double.TryParse(payload.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double qDeg))
+                                if (double.TryParse(payload.Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double qDeg))
                                     state.ObliqueRad = qDeg * Math.PI / 180.0;
                                 i = semi + 1;
                                 continue;
@@ -430,7 +434,7 @@ namespace AiDwgCore.Rendering
             if (string.IsNullOrEmpty(t)) return;
             bool rel = t.EndsWith("x", StringComparison.OrdinalIgnoreCase);
             if (rel) t = t.Substring(0, t.Length - 1).Trim();
-            if (double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v > 1e-4)
+            if (double.TryParse(t.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v > 1e-4)
             {
                 state.CapHeight = rel ? Math.Max(0.1, state.CapHeight * v) : Math.Max(0.1, v);
             }
@@ -442,7 +446,7 @@ namespace AiDwgCore.Rendering
             if (string.IsNullOrEmpty(t)) return;
             bool rel = t.EndsWith("x", StringComparison.OrdinalIgnoreCase);
             if (rel) t = t.Substring(0, t.Length - 1).Trim();
-            if (double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v > 0.05)
+            if (double.TryParse(t.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v > 0.05)
             {
                 double nw = rel ? (state.WidthFactor * v) : v;
                 state.WidthFactor = Math.Max(0.15, Math.Min(3.0, nw));
@@ -512,7 +516,8 @@ namespace AiDwgCore.Rendering
                 Bold = state.Bold,
                 Italic = state.Italic,
                 ObliqueAngleRad = state.ObliqueRad,
-                LineSpacingFactor = 0.0
+                LineSpacingFactor = 0.0,
+                Tracking = state.Tracking
             };
             var font = TrueTypeFontData.ResolveFont(st.FontFamily, st.FontFilename, st.Bold, st.Italic, out _, num + den);
             para.Runs.Add(new MTextRun
@@ -621,9 +626,9 @@ namespace AiDwgCore.Rendering
                 foreach (var run in para.Runs)
                 {
                     run.MeasuredWidth = MeasureRunWidth(run);
-                    if (!doWrap || run.IsFraction || cur.Width + run.MeasuredWidth <= wrapWidth * 1.02)
+                    if (!doWrap || run.IsFraction || cur.Width + run.MeasuredWidth <= wrapWidth * 1.04)
                     {
-                        if (doWrap && cur.Runs.Count > 0 && cur.Width + run.MeasuredWidth > wrapWidth * 1.02)
+                        if (doWrap && cur.Runs.Count > 0 && cur.Width + run.MeasuredWidth > wrapWidth * 1.04)
                         {
                             lines.Add(cur);
                             cur = new VisualLine { Align = para.Align, MaxCapHeight = defaultCapH };
@@ -641,7 +646,7 @@ namespace AiDwgCore.Rendering
                     {
                         string cand = chunk.ToString() + tok;
                         double candW = MeasureTextWidth(cand, run.CapHeight, run.WidthFactor, run.Style, run.ResolvedFont) * run.Tracking;
-                        if (cur.Width + candW <= wrapWidth * 1.02 || (cur.Runs.Count == 0 && chunk.Length == 0))
+                        if (cur.Width + candW <= wrapWidth * 1.04 || (cur.Runs.Count == 0 && chunk.Length == 0))
                         {
                             chunk.Append(tok);
                         }

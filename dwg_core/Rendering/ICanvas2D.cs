@@ -34,6 +34,7 @@ namespace AiDwgCore.Rendering
         public bool Italic;
         public double ObliqueAngleRad;
         public double LineSpacingFactor;
+        public double Tracking;
 
         public static TextRenderStyle Default => new TextRenderStyle
         {
@@ -42,7 +43,8 @@ namespace AiDwgCore.Rendering
             Bold = false,
             Italic = false,
             ObliqueAngleRad = 0.0,
-            LineSpacingFactor = 0.0
+            LineSpacingFactor = 0.0,
+            Tracking = 1.0
         };
     }
 

@@ -8,6 +8,7 @@
 #include "AiWebTools.h"
 
 #include <QDialog>
+#include <QJsonObject>
 #include <QList>
 #include <QString>
 #include <functional>
@@ -62,6 +63,13 @@ public:
     static AiProviderProfile duplicateProfile(const AiProviderProfile &src, const QList<AiProviderProfile> &existing);
     /// Create a new profile from a provider preset template (auto-copying API key from another profile of the same provider if present).
     static AiProviderProfile createProfileFromTemplate(const AiProviderProfile &tmpl, const QList<AiProviderProfile> &existing);
+    /// Merge centrally managed corporate profiles from admin policy (v_ai_admin_policy) into the user's profile list.
+    /// Keeps all personal profiles intact, prepends corporate profiles, and never leaks shared admin keys to user QSettings.
+    static void mergeCorporateProfiles(QList<AiProviderProfile> &profiles,
+                                       int &activeIndexOut,
+                                       int &helperIndexOut,
+                                       class QSettings *userSettings = nullptr,
+                                       const QJsonObject &policyOverride = QJsonObject());
     /// Load/save arbitrary user profile lists with seamless backward-compatible migration from legacy QSettings.
     static QList<AiProviderProfile> loadProfilesFromSettings(class QSettings &s,
                                                              int &activeIndexOut,

@@ -22,7 +22,7 @@ const char *kCoreFullRuUtf8 = R"GUIDE(# Ядро ИИ-Инженера (AiCore �
 
 ## 1. ДОКУМЕНТЫ WORD И EXCEL
 - `read_document_content(file_path)` — чтение Word/Excel/PDF/TXT/DWG (большие файлы читай частями через `offset_chars` / `start_page`).
-- `inspect_word_structure`, `build_gost_docx`, `edit_word_document`, `review_word_document`, `merge_word_documents`, `convert_to_pdf`.
+- `inspect_word_structure` (поддерживает `include_formatting=true`), `build_gost_docx` (универсальный генератор любых Word-документов с `doc_type='standard'` / `include_gost_frame=false` или ГОСТ с `include_gost_frame=true`; поддерживает `default_font`, цвета, маркеры `highlight`, `runs[]`, `callout`/`quote`/`divider`, колонтитулы и `page_numbers`), `edit_word_document` (включая `format_text`, `format_paragraphs`, `format_table`, `page_setup`, `headers_footers`, стилизованный `edit_table_cells`), `review_word_document`, `merge_word_documents`, `convert_to_pdf`.
 - `inspect_excel_structure`, `audit_excel_formulas`, `build_excel_pro`, `edit_excel_document`, `merge_excel_specs`.
 
 ## 2. ЧЕРТЕЖИ DWG / DXF И ЦИФРОВОЙ ДВОЙНИК (AiDwgCore)
@@ -70,7 +70,7 @@ You are an autonomous AI engineer, designer, and compliance reviewer working loc
 
 ## 1. WORD & EXCEL ENGINEERING DOCUMENTS
 - `read_document_content(file_path)` (chunk large files via `offset_chars` / `start_page`).
-- `inspect_word_structure`, `build_gost_docx`, `edit_word_document`, `review_word_document`, `merge_word_documents`, `convert_to_pdf`.
+- `inspect_word_structure` (with `include_formatting=true`), `build_gost_docx` (universal builder for ANY Word doc via `doc_type='standard'`/`include_gost_frame=false` or GOST frames via `include_gost_frame=true`; supports custom `default_font`, colors, `highlight`, `runs[]`, hyperlinks, `callout`/`quote`/`divider`, zebra tables, headers/footers & `page_numbers`), `edit_word_document` (full in-place formatting via `format_text`, `format_paragraphs`, `format_table`, `page_setup`, `headers_footers`, styled `edit_table_cells`), `review_word_document`, `merge_word_documents`, `convert_to_pdf`.
 - `inspect_excel_structure`, `audit_excel_formulas`, `build_excel_pro`, `edit_excel_document`, `merge_excel_specs`.
 
 ## 2. DWG / DXF DRAWINGS & PROJECT TWIN (AiDwgCore)

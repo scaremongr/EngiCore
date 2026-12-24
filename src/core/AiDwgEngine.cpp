@@ -1943,7 +1943,7 @@ QJsonObject AiDwgEngine::renderDwgPreview(const QJsonObject &args)
         });
         QObject::connect(worker, &QThread::finished, &waitLoop, &QEventLoop::quit);
         worker->start();
-        waitLoop.exec(QEventLoop::ExcludeUserInputEvents);
+        waitLoop.exec(QEventLoop::AllEvents);
         worker->wait();
         delete worker;
         if (cleanup) QFile::remove(srcPath);

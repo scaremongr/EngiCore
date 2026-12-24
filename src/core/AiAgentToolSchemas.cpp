@@ -100,6 +100,7 @@ QJsonObject wordTableCellSchema()
             itemNum(),
             propObjectItems(QJsonObject{
                 {"text", itemStr()},
+                {"runs", itemArrObj()},
                 {"colspan", itemInt()},
                 {"col_span", itemInt()},
                 {"rowspan", itemInt()},
@@ -125,9 +126,12 @@ QJsonObject wordTableRowsSchema()
 QJsonObject wordBlockItemSchema()
 {
     return propObjectItems(QJsonObject{
-        {"type", itemStr()}, {"text", itemStr()}, {"level", itemInt()}, {"align", itemStr()},
-        {"bold", itemBool()}, {"italic", itemBool()}, {"font_size_pt", itemNum()},
-        {"indent_first_line", itemBool()}, {"items", itemArrStr()}, {"caption", itemStr()},
+        {"type", itemStr()}, {"text", itemStr()}, {"runs", itemArrObj()},
+        {"level", itemInt()}, {"align", itemStr()},
+        {"font_name", itemStr()}, {"bold", itemBool()}, {"italic", itemBool()},
+        {"color", itemStr()}, {"highlight", itemStr()}, {"shading", itemStr()},
+        {"font_size_pt", itemNum()}, {"indent_first_line", itemBool()},
+        {"items", itemArrStr()}, {"caption", itemStr()},
         {"headers", itemArrStr()}, {"header_rows", wordTableRowsSchema()},
         {"rows", wordTableRowsSchema()}, {"col_widths_pct", itemArrNum()},
         {"header_fill", itemStr()}, {"file_path", itemStr()}, {"image_plot_id", itemInt()},
@@ -223,29 +227,44 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "inspect_word_structure",
-        "Inspect the complete structural outline of an existing Word (.docx, .doc, .rtf) document before making targeted edits: returns indexed top-level body elements (headings, paragraphs, tables, images), heading outline with section element ranges (start..end), table summaries (rows/cols/headers), Custom Document Properties (DOCPROPERTY / docProps/custom.xml), Content Controls (<w:sdt>), existing Word comments, and track-changes status.",
+        "Inspect structural outline of a Word (.docx/.doc/.rtf) doc before editing: body elements, heading ranges, tables, default_font/size, optional formatting (`include_formatting=true`), DOCPROPERTY, SDT controls, comments, track changes.",
         true, "cad_office",
         QJsonObject{
             {"plot_id", propInt("Host Word document ID (.docx / .doc / .rtf).")},
             {"file_path", propString("Optional local Word file path.")},
-            {"max_elements", propInt("Max body elements to list (default 250, max 800).")}
+            {"max_elements", propInt("Max body elements to list (default 250, max 800).")},
+            {"include_formatting", propBool("Include per-paragraph formatting summary (align, fonts, sizes, colors, highlights, b/i/u, shading).")}
         }));
 
     tools.append(makeToolDef(
         "edit_word_document",
-        "In-place OOXML editor for existing Word (.docx, .doc, .rtf) documents preserving GOST frame, headers/footers, section breaks, and styles. Prefer inspect_word_structure first to get exact table_index/element_index. Choose ONE primary editing mode per call (combinable with replacements/comments): (A) Text replacements in body/tables/headers/footers/footnotes (`replacements`, or with `track_changes=true` for Word Track Changes); (B) Table edits (`edit_table_cells` merge-aware, `insert_table_rows`, `delete_table_rows`, `replace_table`); (C) Structural section/block edits (`replace_section`, `insert_blocks_at`, `delete_elements`); (D) Document properties (`doc_properties`); (E) Append at end (`append_blocks`/`append_paragraphs`) OR full body rewrite keeping GOST frame (`replace_body_keep_frame=true` + `pages`/`blocks`). Optionally exports PDF (`also_export_pdf=true`) with visual self-check (`preview_pages`) and uploads back.",
+        "Universal in-place OOXML editor for any Word (.docx/.doc/.rtf) doc preserving frames, headers/footers, section breaks, and styles. Supports text replacements / Track Changes, rich formatting (`format_text`, `format_paragraphs`, `format_table`, `page_setup`, `headers_footers`), merge-aware table edits (`edit_table_cells` with text/runs[]/style-only updates, insert/delete/replace rows/tables), section/block edits, DOCPROPERTY, comments, and PDF export.",
         false, "cad_office",
         QJsonObject{
             {"plot_id", propInt("Source Host document ID (.docx / .doc / .rtf) to edit.")},
             {"file_path", propString("Optional local .docx / .doc / .rtf file path (if not using plot_id).")},
+            {"default_font", propString("Default font for newly inserted blocks (auto-detected if omitted).")},
+            {"default_font_size_pt", propNumber("Default font size (pt) for newly inserted blocks.")},
             {"replacements", propObject("Key-value map of exact old_text -> new_text replacements (works in body, tables, headers, footers/GOST stamps, footnotes/endnotes; preserves formatting and textboxes).")},
+            {"format_text", propArray("Format text runs in-place (splits runs at match bounds): [{match?, regex?, occurrence?, element_index?, paragraph_match?, table_index?, row?, col?, scope?:'body'|'headers_footers'|'all', font_name?, font_size_pt?, bold?, italic?, underline?, strike?, color?, highlight?, shading?, vert_align?, clear_formatting?}].",
+                                      itemObj())},
+            {"format_paragraphs", propArray("Format paragraphs in-place: [{element_index?, paragraph_match?, table_index?, apply_all?, align?, style?, line_spacing?, space_before_pt?, space_after_pt?, indent_left_mm?, indent_right_mm?, indent_first_line_mm?, shading?, border?, keep_next?, page_break_before?, font_name?, font_size_pt?, bold?, italic?, color?, highlight?}].",
+                                            itemObj())},
+            {"format_table", propArray("Style existing table: [{table_index, borders?, border_style?, border_color?, border_size_pt?, header_fill?, header_text_color?, stripe_fill?, font_name?, font_size_pt?, color?, align?, cell_padding_mm?}].",
+                                       itemObj())},
+            {"page_setup", propObject("Page layout: {section_index?, paper_size?:'A4'|'A3'|'A5'|'Letter'|'Legal', orientation?, margins_mm?, columns?:1..3}.")},
+            {"headers_footers", propObject("Default header/footer: {header_text?, header_align?, footer_text?, footer_align?, page_numbers?:bool, font_name?, font_size_pt?, color?}.")},
             {"track_changes", propBool("If true, applies `replacements` as real Word Track Changes (<w:del>/<w:ins>) instead of silent overwrite (default false).")},
             {"tracked_replacements", propObject("Optional separate map of old_text -> new_text to record strictly as Word Track Changes (<w:del>/<w:ins>).")},
             {"author", propString("Author name for Track Changes and Word Comments (default 'ИИ-Инженер').")},
             {"comments", propArray("Optional array of real Word margin comments (word/comments.xml): [{element_index?|paragraph_match?|(table_index,row,col), text, author?}].",
                                    wordCommentItemSchema())},
-            {"edit_table_cells", propArray("Targeted cell edits preserving cell formatting and respecting gridSpan/vMerge: [{table_index, row, col, text}] (0-based indices matching inspect_word_structure).",
-                                           propObjectItems(QJsonObject{{"table_index", itemInt()}, {"row", itemInt()}, {"col", itemInt()}, {"text", itemStr()}}))},
+            {"edit_table_cells", propArray("Cell edits (text, runs[], and/or style-only): [{table_index, row, col, text?, runs?, fill?, color?, highlight?, bold?, italic?, underline?, font_name?, font_size_pt?, align?, v_align?}].",
+                                           propObjectItems(QJsonObject{
+                                               {"table_index", itemInt()}, {"row", itemInt()}, {"col", itemInt()},
+                                               {"text", itemStr()}, {"runs", itemArrObj()},
+                                               {"fill", itemStr()}, {"color", itemStr()}, {"bold", itemBool()}
+                                           }))},
             {"insert_table_rows", propArray("PREFERRED for adding rows at any position (or end with before_row=-1): [{table_index, before_row, rows: [[...], ...]}].",
                                             propObjectItems(QJsonObject{{"table_index", itemInt()}, {"before_row", itemInt()}, {"rows", itemArr2DStr()}}))},
             {"delete_table_rows", propArray("Delete rows by 0-based indices: [{table_index, rows: [2, 4]}].",
@@ -842,13 +861,22 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "build_gost_docx",
-        "Generate a complete GOST R 21.101-2020 Word (.docx) document directly in one call — with native 20/5/5/5 mm GOST frame on every page, SPDS Form 5 title block on page 1 (40 mm, optional org logo, live PAGE/NUMPAGES) and Form 6 on pages 2+ (15 mm), word/styles.xml for real Heading1-3/TOC, mixed A4/A3 portrait/landscape pages in one doc, inline typography (**bold**, *italic*, ~~strike~~, ^{sup}, _{sub}), complex tables with header_rows & colspan/rowspan, embedded PNG/JPEG images, OR based on a corporate .docx template (template_plot_id). Optionally also exports PDF (also_export_pdf=true) with Vision preview_pages and uploads into the host project (staged in Plan Mode).",
+        "Universal Word (.docx) builder: creates ANY doc (`doc_type='standard'` or `include_gost_frame=false`) OR GOST R 21.101-2020 with frame/Form 5 & 6 (`gost_*`, default). Supports custom `default_font`/size/colors, margins, columns, headers/footers/`page_numbers`, mixed A4/A3/A5/Letter/Legal pages, rich `runs[]` (incl. `url` hyperlinks, color, highlight, shading, underline), inline markup (`**b**`, `*i*`, `++u++`, `~~s~~`, `{color:...}`, `{bg:...}`), `callout`/`quote`/`divider`, zebra tables, images, TOC, templates.",
         false, "cad_office",
         QJsonObject{
-            {"doc_type", propString("gost_text_doc (arbitrary multi-page GOST doc, default), gost_21_110_spec, or gost_drawing_list.")},
-            {"include_gost_frame", propBool("Draw native GOST R 21.101-2020 frame (20/5/5/5 mm) + Form 5 (page 1) and Form 6 (pages 2+) title blocks in footers (default true).")},
-            {"orientation", propString("Default orientation: 'portrait' (A4 книжная), 'landscape' (A4 альбомная), or 'auto'. Individual pages in `pages[]` can override `orientation` and `paper_size` ('A4'|'A3')!")},
-            {"paper_size", propString("Default paper size: 'A4' (default) or 'A3'.")},
+            {"doc_type", propString("'standard'|'report'|'contract'|'letter' (no GOST frame) or 'gost_text_doc' (default), 'gost_21_110_spec', 'gost_drawing_list'.")},
+            {"include_gost_frame", propBool("GOST frame & stamps (default true for gost_*, false otherwise).")},
+            {"default_font", propString("Body font family (default 'Times New Roman').")},
+            {"default_font_size_pt", propNumber("Body font size in pt (default 12).")},
+            {"default_color", propString("Body text color (#RRGGBB or name).")},
+            {"heading_color", propString("Heading1..6 color (#RRGGBB or name).")},
+            {"margins_mm", propObject("Custom margins in mm: {top,bottom,left,right}.")},
+            {"columns", propInt("Text columns (1..3).")},
+            {"header_text", propString("Running header text (non-GOST; optional header_align).")},
+            {"footer_text", propString("Running footer text (non-GOST; optional footer_align).")},
+            {"page_numbers", propBool("Live PAGE/NUMPAGES in custom footer (non-GOST).")},
+            {"orientation", propString("'portrait', 'landscape', or 'auto' (pages[] can override).")},
+            {"paper_size", propString("'A4' (default), 'A3', 'A5', 'Letter', or 'Legal'.")},
             {"template_plot_id", propInt("Optional host plot_id of a corporate .docx template (e.g. from project -1): preserves its GOST frame, headers/footers/emblem/styles and fills its body with `pages`/`blocks`.")},
             {"template_path", propString("Optional local path to a corporate .docx template.")},
             {"replacements", propObject("Optional text replacements in template headers/footers when using template_plot_id/template_path.")},

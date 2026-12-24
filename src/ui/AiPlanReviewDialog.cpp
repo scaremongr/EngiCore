@@ -3171,7 +3171,199 @@ void AiPlanReviewDialog::showActionDetails(int row)
     txt += tr("Параметры:\n%1").arg(QString::fromUtf8(QJsonDocument(a.arguments).toJson(QJsonDocument::Indented)));
     mJsonView->setPlainText(txt);
 
-    // 3. Populate Visual Preview & Interactive Compare Studio
+    // 3. Populate Visual Preview & Interactive Compare Studio (async for heavy DWG/PDF renders)
+    const QString visCacheKey = a.id.isEmpty() ? (a.toolName + QLatin1Char('|') + a.previewFilePath + QLatin1Char('|') + a.summary) : a.id;
+    const QString visFp = a.previewFilePath.trimmed();
+    const bool visHasFile = !visFp.isEmpty() && QFileInfo::exists(visFp);
+    const QString visExt = visHasFile ? QFileInfo(visFp).suffix().toLower() : QString();
+    const bool needsAsyncVisual = !mVisualCache.contains(visCacheKey) && visHasFile &&
+        (visExt == QLatin1String("dwg") || visExt == QLatin1String("dxf") || visExt == QLatin1String("pdf"));
+
+    if (needsAsyncVisual) {
+        const quint64 gen = ++mVisualLoadGen;
+        mCurrentVisuals = CachedActionVisuals{};
+        mFullscreenBtn->setVisible(false);
+        mPreviewStack->setCurrentWidget(mFilePreviewView);
+        mFilePreviewView->document()->setDefaultStyleSheet(AiTranscriptRenderer::documentStyleSheet(mDarkTheme, 9));
+        mFilePreviewView->setHtml(tr("<div style='padding:12px; color:%1;'>⏳ Подготовка превью чертежа / PDF…</div>")
+                                      .arg(mDarkTheme ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b")));
+        mDetailsTabs->setTabText(0, tr("👁 Подготовка превью…"));
+        mDetailsTabs->setTabText(1, tr("⇄ Карточка: Было → Станет (%1)").arg(diffRows.size()));
+        refreshVerificationUiForRow(row);
+
+        // Pre-resolve host DB original file + companion support_dirs before spawning pure-render QThread
+        const int existingPlotId = a.arguments.value(QStringLiteral("plot_id")).toInt(0);
+        QString origPath;
+        QJsonArray supportDirs;
+        if (existingPlotId > 0 && mTempDir && mTempDir->isValid()) {
+            auto *host = AiHostRegistry::host();
+            QString dbExt = visExt;
+            AiHostDocumentInfo docInfo;
+            if (host->getDocumentInfo(existingPlotId, docInfo) && !docInfo.extension.trimmed().isEmpty()) {
+                dbExt = docInfo.extension.trimmed().toLower();
+            }
+            const QString dst = mTempDir->filePath(QStringLiteral("orig_plot_%1.%2").arg(existingPlotId).arg(dbExt.isEmpty() ? QStringLiteral("bin") : dbExt));
+            if ((QFileInfo::exists(dst) && QFileInfo(dst).size() > 0) ||
+                (host->downloadDocumentFile(existingPlotId, dst) && QFileInfo::exists(dst) && QFileInfo(dst).size() > 0)) {
+                origPath = dst;
+            }
+            if (visExt == QLatin1String("dwg") || visExt == QLatin1String("dxf")) {
+                QString supDir;
+                QJsonArray compMeta;
+                host->resolveDrawingCompanionFiles(existingPlotId, supDir, compMeta);
+                if (!supDir.isEmpty()) supportDirs.append(supDir);
+            }
+        }
+        const QString tempRoot = (mTempDir && mTempDir->isValid()) ? mTempDir->path() : QString();
+        const auto companionImgs = a.companionImages;
+        QPointer<AiPlanReviewDialog> self(this);
+        QThread *worker = QThread::create([self, gen, visCacheKey, visFp, visExt, origPath, existingPlotId, supportDirs, tempRoot, companionImgs]() {
+            CachedActionVisuals vis;
+            vis.loaded = true;
+
+            auto renderDwgToPages = [&supportDirs](const QString &dwgPath) -> QList<QPair<QString, QString>> {
+                QList<QPair<QString, QString>> paperOut;
+                QList<QPair<QString, QString>> modelOut;
+                QJsonObject pArgs{
+                    {QStringLiteral("file_path"), dwgPath},
+                    {QStringLiteral("max_layouts"), 8},
+                    {QStringLiteral("max_px"), 1800},
+                    {QStringLiteral("time_budget_ms"), 6000},
+                    {QStringLiteral("skip_vision_base64"), true}
+                };
+                if (!supportDirs.isEmpty()) pArgs.insert(QStringLiteral("support_dirs"), supportDirs);
+                const QJsonObject pr = AiDwgEngine::renderDwgPreview(pArgs);
+                if (pr.value(QStringLiteral("ok")).toBool()) {
+                    const QJsonArray imgs = pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("images")).toArray();
+                    for (const QJsonValue &iv : imgs) {
+                        const QJsonObject io = iv.toObject();
+                        const QString ip = io.value(QStringLiteral("image_path")).toString();
+                        const QString lay = io.value(QStringLiteral("layout")).toString().trimmed();
+                        const bool isPaper = io.value(QStringLiteral("is_paper_space")).toBool(false);
+                        if (!ip.isEmpty() && QFileInfo::exists(ip)) {
+                            const QString lbl = lay.isEmpty() ? QFileInfo(ip).fileName() : lay;
+                            if (isPaper) paperOut.append({ip, lbl});
+                            else modelOut.append({ip, lbl});
+                        }
+                    }
+                }
+                paperOut.append(modelOut);
+                return paperOut;
+            };
+
+            auto renderPdfToPages = [&tempRoot](const QString &pdfPath, const QString &tag) -> QList<QPair<QString, QString>> {
+                QList<QPair<QString, QString>> out;
+                if (tempRoot.isEmpty()) return out;
+#ifdef _DEBUG
+                const QString pdfDll = QStringLiteral("Qt6Pdfd");
+#else
+                const QString pdfDll = QStringLiteral("Qt6Pdf");
+#endif
+                QLibrary pdfLib(pdfDll);
+                if (!pdfLib.load()) return out;
+                QPdfDocument pdf;
+                if (pdf.load(pdfPath) == QPdfDocument::Error::None && pdf.pageCount() > 0) {
+                    const int cnt = qMin(pdf.pageCount(), 16);
+                    const QString outDir = QDir(tempRoot).filePath(QStringLiteral("pdf_%1").arg(tag));
+                    QDir().mkpath(outDir);
+                    for (int i = 0; i < cnt; ++i) {
+                        QSizeF pt = pdf.pagePointSize(i);
+                        if (!pt.isValid() || pt.width() <= 0) pt = QSizeF(842.0, 595.0);
+                        const double maxPt = qMax(pt.width(), pt.height());
+                        const double targetMaxPx = qBound(2000.0, maxPt * (150.0 / 72.0), 3600.0);
+                        const double sc = targetMaxPx / maxPt;
+                        QImage raw = pdf.render(i, QSize(qMax(120, int(pt.width() * sc)),
+                                                         qMax(120, int(pt.height() * sc))));
+                        if (!raw.isNull()) {
+                            QImage white(raw.size(), QImage::Format_RGB32);
+                            white.fill(Qt::white);
+                            QPainter p(&white);
+                            p.drawImage(0, 0, raw);
+                            p.end();
+                            const QString pngP = QDir(outDir).filePath(QStringLiteral("p_%1.png").arg(i + 1));
+                            if (white.save(pngP, "PNG")) {
+                                out.append({pngP, QObject::tr("Стр. %1 из %2").arg(i + 1).arg(pdf.pageCount())});
+                            }
+                        }
+                    }
+                    pdf.close();
+                }
+                return out;
+            };
+
+            if (visExt == QLatin1String("dwg") || visExt == QLatin1String("dxf")) {
+                vis.afterPages = renderDwgToPages(visFp);
+                QSet<QString> seenPaths;
+                for (const auto &p : vis.afterPages) seenPaths.insert(QDir::cleanPath(p.first).toLower());
+                for (const auto &ci : companionImgs) {
+                    const QString cp = QDir::cleanPath(ci.first).toLower();
+                    if (!ci.first.isEmpty() && QFileInfo::exists(ci.first) && !seenPaths.contains(cp)) {
+                        vis.afterPages.append({ci.first, ci.second.isEmpty() ? QFileInfo(ci.first).fileName() : ci.second});
+                        seenPaths.insert(cp);
+                    }
+                }
+                if (!origPath.isEmpty()) {
+                    vis.beforePages = renderDwgToPages(origPath);
+                }
+                vis.preferCanvas = !vis.afterPages.isEmpty();
+            } else {
+                vis.afterPages = renderPdfToPages(visFp, QStringLiteral("after_") + visCacheKey.left(12));
+                if (!origPath.isEmpty()) {
+                    vis.beforePages = renderPdfToPages(origPath, QStringLiteral("before_%1").arg(existingPlotId));
+                }
+                vis.preferCanvas = !vis.afterPages.isEmpty();
+                if (!vis.preferCanvas) {
+                    const QJsonObject insp = AiCadOfficeEngine::inspectPdfBooklet(QJsonObject{{"file_path", visFp}});
+                    if (insp.value("ok").toBool()) {
+                        const QJsonObject r = insp.value("result").toObject();
+                        vis.richHtml = QStringLiteral("<div><b>PDF-документ:</b> страниц %1 · с текстом: %2 · сканов: %3</div>")
+                                           .arg(r.value("total_pages").toInt(0))
+                                           .arg(r.value("text_pages_count").toInt(0))
+                                           .arg(r.value("scan_only_pages_count").toInt(0));
+                    }
+                }
+            }
+
+            QMetaObject::invokeMethod(QCoreApplication::instance(), [self, gen, visCacheKey, vis]() {
+                if (!self) return;
+                self->mVisualCache.insert(visCacheKey, vis);
+                if (gen != self->mVisualLoadGen) return;
+                self->mCurrentVisuals = vis;
+                self->mFullscreenBtn->setVisible(vis.preferCanvas && !vis.afterPages.isEmpty());
+                if (vis.preferCanvas && !vis.afterPages.isEmpty()) {
+                    self->mPreviewStack->setCurrentWidget(self->mCanvasContainer);
+                    self->mSheetCombo->blockSignals(true);
+                    self->mSheetCombo->clear();
+                    for (int i = 0; i < vis.afterPages.size(); ++i) {
+                        const QString &lbl = vis.afterPages.at(i).second;
+                        self->mSheetCombo->addItem(tr("Лист %1/%2: %3").arg(i + 1).arg(vis.afterPages.size()).arg(lbl));
+                    }
+                    self->mSheetCombo->setCurrentIndex(0);
+                    self->mSheetCombo->setVisible(vis.afterPages.size() >= 1);
+                    self->mSheetCombo->blockSignals(false);
+                    self->syncCompareSheetAt(0);
+                    self->mDetailsTabs->setTabText(0, !vis.beforePages.isEmpty()
+                        ? tr("👁 Сравнение чертежа / PDF (Было ↔ Станет)")
+                        : tr("👁 Интерактивный просмотр (%1)").arg(vis.afterPages.size()));
+                    if (self->mDetailsTabs->currentIndex() != 2 && self->mDetailsTabs->currentIndex() != 3) {
+                        self->mDetailsTabs->setCurrentIndex(0);
+                    }
+                } else if (!vis.richHtml.trimmed().isEmpty()) {
+                    self->mPreviewStack->setCurrentWidget(self->mFilePreviewView);
+                    self->mFilePreviewView->setHtml(vis.richHtml);
+                    self->mDetailsTabs->setTabText(0, tr("👁 Предпросмотр документа"));
+                } else {
+                    self->mDetailsTabs->setTabText(0, tr("👁 Превью недоступно"));
+                    self->mFilePreviewView->setHtml(tr("<div style='padding:12px;'>Не удалось построить визуальное превью файла.</div>"));
+                }
+            }, Qt::QueuedConnection);
+        });
+        connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+        worker->start();
+        return;
+    }
+
+    ++mVisualLoadGen;
     mCurrentVisuals = loadVisualsForAction(a);
     const bool hasVisualPreview = mCurrentVisuals.preferCanvas || !mCurrentVisuals.richHtml.trimmed().isEmpty();
     mFullscreenBtn->setVisible(mCurrentVisuals.preferCanvas && !mCurrentVisuals.afterPages.isEmpty());

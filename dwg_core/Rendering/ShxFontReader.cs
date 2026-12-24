@@ -714,6 +714,9 @@ namespace AiDwgCore.Rendering
                 return false;
 
             double wf = Math.Max(0.15, Math.Min(3.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
+            double trk = textStyle.Value.Tracking > 0.05
+                ? Math.Max(0.5, Math.Min(2.5, textStyle.Value.Tracking))
+                : 1.0;
             double lsFactor = textStyle.Value.LineSpacingFactor > 0.25
                 ? textStyle.Value.LineSpacingFactor
                 : TextMetrics.DefaultLineSpacing;
@@ -746,7 +749,7 @@ namespace AiDwgCore.Rendering
             {
                 string line = lines[li];
                 if (string.IsNullOrWhiteSpace(line)) continue;
-                double lineW = shx.MeasureLineWidth(line, worldCapHeight, wf);
+                double lineW = shx.MeasureLineWidth(line, worldCapHeight, wf) * trk;
 
                 double baseX = 0.0;
                 if (attachment == AttachmentPointType.TopCenter ||
@@ -788,12 +791,12 @@ namespace AiDwgCore.Rendering
                     if (ch == ' ')
                     {
                         double spAdv = shx.TryResolveCode(' ', out int spCode) ? shx.GetGlyph(spCode).AdvanceX : 0.55;
-                        penX += spAdv * worldCapHeight * wf;
+                        penX += spAdv * worldCapHeight * wf * trk;
                         continue;
                     }
                     if (!shx.TryResolveCode(ch, out int gCode))
                     {
-                        penX += 0.65 * worldCapHeight * wf;
+                        penX += 0.65 * worldCapHeight * wf * trk;
                         continue;
                     }
                     var glyph = shx.GetGlyph(gCode);
@@ -811,7 +814,7 @@ namespace AiDwgCore.Rendering
                         }
                         canvas.DrawPolyline(worldPts, false, color, strokeMm);
                     }
-                    penX += glyph.AdvanceX * worldCapHeight * wf;
+                    penX += glyph.AdvanceX * worldCapHeight * wf * trk;
                 }
             }
             return true;

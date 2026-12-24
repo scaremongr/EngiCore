@@ -647,7 +647,10 @@ namespace AiDwgCore.Rendering
                 if (Math.Abs(angleDegScreen) > 0.1f)
                     _canvas.RotateDegrees(angleDegScreen);
 
-                float wf = (float)Math.Max(0.15, Math.Min(3.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
+                double trk = (textStyle.HasValue && textStyle.Value.Tracking > 0.05)
+                    ? Math.Max(0.5, Math.Min(2.5, textStyle.Value.Tracking))
+                    : 1.0;
+                float wf = (float)(Math.Max(0.15, Math.Min(3.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor)) * trk);
                 if (Math.Abs(wf - 1.0f) > 0.02f)
                     _canvas.Scale(wf, 1.0f);
 

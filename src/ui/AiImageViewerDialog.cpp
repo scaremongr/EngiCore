@@ -285,14 +285,14 @@ AiImageViewerDialog::AiImageViewerDialog(const QList<AiGalleryImage> &images,
     copyBtn->setToolTip(tr("Копировать картинку в буфер обмена (Ctrl+C)"));
     connect(copyBtn, &QPushButton::clicked, this, &AiImageViewerDialog::onCopyImageClicked);
 
-    auto *saveBtn = new QPushButton(tr("Сохранить…"), this);
-    connect(saveBtn, &QPushButton::clicked, this, &AiImageViewerDialog::onSaveAsClicked);
+    mSaveBtn = new QPushButton(tr("Сохранить…"), this);
+    connect(mSaveBtn, &QPushButton::clicked, this, &AiImageViewerDialog::onSaveAsClicked);
 
-    auto *openExtBtn = new QPushButton(tr("Открыть внешне"), this);
-    connect(openExtBtn, &QPushButton::clicked, this, &AiImageViewerDialog::onOpenExternalClicked);
+    mOpenExtBtn = new QPushButton(tr("Открыть внешне"), this);
+    connect(mOpenExtBtn, &QPushButton::clicked, this, &AiImageViewerDialog::onOpenExternalClicked);
 
-    auto *folderBtn = new QPushButton(tr("В папке"), this);
-    connect(folderBtn, &QPushButton::clicked, this, &AiImageViewerDialog::onRevealInFolderClicked);
+    mFolderBtn = new QPushButton(tr("В папке"), this);
+    connect(mFolderBtn, &QPushButton::clicked, this, &AiImageViewerDialog::onRevealInFolderClicked);
 
     mInteractiveEditBtn = new QPushButton(tr("🎨 Править чертёж"), this);
     mInteractiveEditBtn->setToolTip(tr("Открыть интерактивный редактор разметки чертежа для ИИ-агента"));
@@ -318,9 +318,9 @@ AiImageViewerDialog::AiImageViewerDialog(const QList<AiGalleryImage> &images,
     topRow->addWidget(fitBtn);
     topRow->addWidget(actualBtn);
     topRow->addWidget(copyBtn);
-    topRow->addWidget(saveBtn);
-    topRow->addWidget(openExtBtn);
-    topRow->addWidget(folderBtn);
+    topRow->addWidget(mSaveBtn);
+    topRow->addWidget(mOpenExtBtn);
+    topRow->addWidget(mFolderBtn);
     root->addLayout(topRow);
 
     // Interactive pan/zoom canvas
@@ -430,16 +430,38 @@ void AiImageViewerDialog::showImageAt(int index)
                 : QStringLiteral("QPushButton { border: 1px solid #64748b; border-radius: 4px; padding: 2px; }"));
     }
 
+    const QString docPath = (!im.sourceDocumentPath.isEmpty() && QFileInfo::exists(im.sourceDocumentPath))
+        ? im.sourceDocumentPath
+        : ((!im.sourceDwgPath.isEmpty() && QFileInfo::exists(im.sourceDwgPath)) ? im.sourceDwgPath : QString());
+    if (mOpenExtBtn && mFolderBtn && mSaveBtn) {
+        if (!docPath.isEmpty()) {
+            const QString extUp = QFileInfo(docPath).suffix().toUpper();
+            mOpenExtBtn->setText(extUp.isEmpty() ? tr("↗ Открыть файл") : tr("↗ Открыть %1").arg(extUp));
+            mOpenExtBtn->setToolTip(tr("Открыть исходный документ в системном приложении: %1").arg(QDir::toNativeSeparators(docPath)));
+            mFolderBtn->setToolTip(tr("Показать исходный документ в папке: %1").arg(QDir::toNativeSeparators(docPath)));
+            mSaveBtn->setToolTip(tr("Сохранить копию исходного документа (%1)").arg(extUp.isEmpty() ? tr("файл") : extUp));
+        } else {
+            mOpenExtBtn->setText(tr("Открыть внешне"));
+            mOpenExtBtn->setToolTip(tr("Открыть изображение в системном просмотрщике"));
+            mFolderBtn->setToolTip(tr("Показать файл в папке"));
+            mSaveBtn->setToolTip(tr("Сохранить изображение на диск"));
+        }
+    }
+
     const bool ok = mCanvas->loadImage(im.filePath);
     if (ok) {
         const QImage img = mCanvas->currentImage();
-        mMetaLabel->setText(tr("%1×%2 px · %3 КБ · %4 · Колесо мыши — масштаб, ЛКМ — перетаскивание, двойной клик — 1:1 / по окну")
-                                .arg(img.width())
-                                .arg(img.height())
-                                .arg(qMax<qint64>(1, fi.size() / 1024))
-                                .arg(QDir::toNativeSeparators(fi.absoluteFilePath())));
+        const QString displayPath = !docPath.isEmpty()
+            ? QStringLiteral("%1 (превью %2×%3 px)").arg(QDir::toNativeSeparators(docPath)).arg(img.width()).arg(img.height())
+            : QStringLiteral("%1×%2 px · %3 КБ · %4")
+                  .arg(img.width())
+                  .arg(img.height())
+                  .arg(qMax<qint64>(1, fi.size() / 1024))
+                  .arg(QDir::toNativeSeparators(fi.absoluteFilePath()));
+        mMetaLabel->setText(tr("%1 · Колесо мыши — масштаб, ЛКМ — перетаскивание, двойной клик — 1:1 / по окну")
+                                .arg(displayPath));
     } else {
-        mMetaLabel->setText(QDir::toNativeSeparators(im.filePath));
+        mMetaLabel->setText(QDir::toNativeSeparators(docPath.isEmpty() ? im.filePath : docPath));
     }
 }
 
@@ -485,7 +507,28 @@ void AiImageViewerDialog::onCopyImageClicked()
 void AiImageViewerDialog::onSaveAsClicked()
 {
     if (mCurrentIndex < 0 || mCurrentIndex >= mImages.size()) return;
-    const QString src = mImages.at(mCurrentIndex).filePath;
+    const auto &im = mImages.at(mCurrentIndex);
+    const QString docPath = (!im.sourceDocumentPath.isEmpty() && QFileInfo::exists(im.sourceDocumentPath))
+        ? im.sourceDocumentPath
+        : ((!im.sourceDwgPath.isEmpty() && QFileInfo::exists(im.sourceDwgPath)) ? im.sourceDwgPath : QString());
+    if (!docPath.isEmpty()) {
+        const QFileInfo dfi(docPath);
+        const QString ext = dfi.suffix().toLower();
+        const QString filter = ext.isEmpty()
+            ? tr("Все файлы (*.*)")
+            : tr("Файл %1 (*.%2);;Все файлы (*.*)").arg(ext.toUpper(), ext);
+        const QString dst = QFileDialog::getSaveFileName(
+            this,
+            tr("Сохранить документ"),
+            QDir::home().filePath(dfi.fileName()),
+            filter);
+        if (dst.isEmpty()) return;
+        QFile::remove(dst);
+        QFile::copy(docPath, dst);
+        return;
+    }
+
+    const QString src = im.filePath;
     const QFileInfo fi(src);
     const QString dst = QFileDialog::getSaveFileName(
         this,
@@ -506,13 +549,21 @@ void AiImageViewerDialog::onSaveAsClicked()
 void AiImageViewerDialog::onOpenExternalClicked()
 {
     if (mCurrentIndex < 0 || mCurrentIndex >= mImages.size()) return;
-    QDesktopServices::openUrl(QUrl::fromLocalFile(mImages.at(mCurrentIndex).filePath));
+    const auto &im = mImages.at(mCurrentIndex);
+    const QString target = (!im.sourceDocumentPath.isEmpty() && QFileInfo::exists(im.sourceDocumentPath))
+        ? im.sourceDocumentPath
+        : ((!im.sourceDwgPath.isEmpty() && QFileInfo::exists(im.sourceDwgPath)) ? im.sourceDwgPath : im.filePath);
+    QDesktopServices::openUrl(QUrl::fromLocalFile(target));
 }
 
 void AiImageViewerDialog::onRevealInFolderClicked()
 {
     if (mCurrentIndex < 0 || mCurrentIndex >= mImages.size()) return;
-    const QString nativePath = QDir::toNativeSeparators(QFileInfo(mImages.at(mCurrentIndex).filePath).absoluteFilePath());
+    const auto &im = mImages.at(mCurrentIndex);
+    const QString target = (!im.sourceDocumentPath.isEmpty() && QFileInfo::exists(im.sourceDocumentPath))
+        ? im.sourceDocumentPath
+        : ((!im.sourceDwgPath.isEmpty() && QFileInfo::exists(im.sourceDwgPath)) ? im.sourceDwgPath : im.filePath);
+    const QString nativePath = QDir::toNativeSeparators(QFileInfo(target).absoluteFilePath());
 #ifdef Q_OS_WIN
     QProcess::startDetached(QStringLiteral("explorer.exe"), QStringList{QStringLiteral("/select,"), nativePath});
 #else

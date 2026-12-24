@@ -1269,6 +1269,28 @@ void AiChatSessionPane::applyThemeAndFont()
         mAgentTelemetryBar->applyTheme(dark);
     }
 
+    if (mDeliverablesBar) {
+        if (dark) {
+            mDeliverablesBar->setStyleSheet(QStringLiteral(
+                "QFrame#aiDeliverablesBar { background-color: #0b2217; border: 1px solid #16a34a; border-radius: 6px; }"
+                "QFrame#aiDeliverablesBar QLabel { color: #dcfce7; font-size: 8.5pt; border: none; background: transparent; }"
+                "QFrame#aiDeliverablesBar QPushButton { min-height: 22px; max-height: 23px; padding: 0px 8px; border-radius: 4px; font-size: 8.2pt; "
+                "  background-color: #143624; color: #dcfce7; border: 1px solid #22c55e; }"
+                "QFrame#aiDeliverablesBar QPushButton:hover { background-color: #166534; color: #ffffff; }"
+                "QFrame#aiDeliverablesBar QPushButton#aiDeliverablePrimaryBtn { background-color: #16a34a; color: #ffffff; font-weight: bold; border: 1px solid #22c55e; }"
+                "QFrame#aiDeliverablesBar QPushButton#aiDeliverablePrimaryBtn:hover { background-color: #15803d; }"));
+        } else {
+            mDeliverablesBar->setStyleSheet(QStringLiteral(
+                "QFrame#aiDeliverablesBar { background-color: #f0fdf4; border: 1px solid #16a34a; border-radius: 6px; }"
+                "QFrame#aiDeliverablesBar QLabel { color: #14532d; font-size: 8.5pt; border: none; background: transparent; }"
+                "QFrame#aiDeliverablesBar QPushButton { min-height: 22px; max-height: 23px; padding: 0px 8px; border-radius: 4px; font-size: 8.2pt; "
+                "  background-color: #ffffff; color: #14532d; border: 1px solid #86efac; }"
+                "QFrame#aiDeliverablesBar QPushButton:hover { background-color: #dcfce7; border-color: #16a34a; }"
+                "QFrame#aiDeliverablesBar QPushButton#aiDeliverablePrimaryBtn { background-color: #16a34a; color: #ffffff; font-weight: bold; border: 1px solid #15803d; }"
+                "QFrame#aiDeliverablesBar QPushButton#aiDeliverablePrimaryBtn:hover { background-color: #15803d; }"));
+        }
+    }
+
     if (mStagingBar) {
         if (dark) {
             mStagingBar->setStyleSheet(QStringLiteral(
@@ -1540,6 +1562,16 @@ void AiChatSessionPane::setupUi()
 
     mAttachBar->setVisible(false);
     root->addWidget(mAttachBar);
+
+    // Pinned bar showing ONLY the latest active (non-superseded) deliverable files
+    mDeliverablesBar = new QFrame(container);
+    mDeliverablesBar->setObjectName(QStringLiteral("aiDeliverablesBar"));
+    mDeliverablesBar->setFrameShape(QFrame::NoFrame);
+    mDeliverablesLayout = new QVBoxLayout(mDeliverablesBar);
+    mDeliverablesLayout->setContentsMargins(8, 5, 8, 5);
+    mDeliverablesLayout->setSpacing(4);
+    mDeliverablesBar->setVisible(false);
+    root->addWidget(mDeliverablesBar);
 
     // Staging / Plan review bar (visible whenever there are pending DB changes in draft)
     mStagingBar = new QFrame(container);
@@ -2820,13 +2852,17 @@ void AiChatSessionPane::refreshProfileComboLabels()
         if (idx < 0 || idx >= mProfiles.size()) continue;
         const auto &p = mProfiles.at(idx);
         const AiProviderTrustTier tier = AiPrivacyShield::classifyProviderTier(p);
+        const QString corpPrefix = p.isCorporate ? QStringLiteral("🏢 ") : QString();
         const QString badge = p.supportsVision ? QStringLiteral("👁 ") : QStringLiteral("📝 ");
-        const QString label = badge + p.displayName;
+        const QString label = corpPrefix + badge + p.displayName;
         mProfileCombo->addItem(label, p.id);
         const int row = mProfileCombo->count() - 1;
+        const QString corpLine = p.isCorporate
+            ? tr("🏢 Корпоративный профиль (настроен администратором)\n")
+            : QString();
         mProfileCombo->setItemData(
             row,
-            tr("%1\nПровайдер: %2\nМодель: %3\nКонтур: %4\nРежим: %5")
+            corpLine + tr("%1\nПровайдер: %2\nМодель: %3\nКонтур: %4\nРежим: %5")
                 .arg(p.displayName,
                      AiLlmClient::providerTypeName(p.provider),
                      p.model,
@@ -5554,6 +5590,7 @@ const QStringList &planModeHeavyFileGeneratorTools()
         QStringLiteral("render_ifc_views"), QStringLiteral("build_cad_3d"),
         QStringLiteral("build_gost_docx"), QStringLiteral("build_excel_pro"),
         QStringLiteral("merge_excel_specs"), QStringLiteral("generate_iul_docx"), QStringLiteral("assemble_expertise_booklet"),
+        QStringLiteral("assemble_volume_release"), QStringLiteral("generate_word_redline"), QStringLiteral("recalculate_excel_formulas"),
         QStringLiteral("build_expertise_response_docx"), QStringLiteral("merge_pdf_files"),
         QStringLiteral("merge_word_documents"), QStringLiteral("convert_to_pdf")
     };
@@ -7467,6 +7504,7 @@ void AiChatSessionPane::resetConversation()
     mOverflowRetryPending = false;
     if (mCompactClient) mCompactClient->abort();
     updateStagingBar();
+    updateDeliverablesBar();
     updateAttachmentsBar();
     hideQuickChoices();
     updateIdleStatusLabel();
@@ -7657,14 +7695,24 @@ void AiChatSessionPane::saveCurrentSession(bool sync)
     auto serializeImages = [](const QList<AiChatImageItem> &imgs) {
         QJsonArray arr;
         for (const auto &im : imgs) {
-            arr.append(QJsonObject{{"path", im.filePath}, {"caption", im.caption}, {"tool", im.sourceTool}});
+            QJsonObject o{{"path", im.filePath}, {"caption", im.caption}, {"tool", im.sourceTool}};
+            if (!im.targetKey.isEmpty()) o.insert(QStringLiteral("target_key"), im.targetKey);
+            if (!im.sourceDwgPath.isEmpty()) o.insert(QStringLiteral("source_dwg_path"), im.sourceDwgPath);
+            if (!im.sourceLayout.isEmpty()) o.insert(QStringLiteral("source_layout"), im.sourceLayout);
+            if (im.sourcePlotId > 0) o.insert(QStringLiteral("source_plot_id"), im.sourcePlotId);
+            if (!im.sourceDocumentPath.isEmpty()) o.insert(QStringLiteral("source_doc_path"), im.sourceDocumentPath);
+            arr.append(o);
         }
         return arr;
     };
     auto serializeFiles = [](const QList<AiChatFileCard> &files) {
         QJsonArray arr;
         for (const auto &fc : files) {
-            arr.append(QJsonObject{{"path", fc.filePath}, {"label", fc.label}, {"kind", fc.kind}, {"size", fc.sizeBytes}});
+            QJsonObject o{{"path", fc.filePath}, {"label", fc.label}, {"kind", fc.kind}, {"size", fc.sizeBytes}};
+            if (!fc.targetKey.isEmpty()) o.insert(QStringLiteral("target_key"), fc.targetKey);
+            if (fc.versionNum > 0) o.insert(QStringLiteral("version_num"), fc.versionNum);
+            if (fc.superseded) o.insert(QStringLiteral("superseded"), true);
+            arr.append(o);
         }
         return arr;
     };
@@ -7887,7 +7935,16 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
             const QJsonObject io = iv.toObject();
             const QString p = io.value("path").toString();
             if (!p.isEmpty() && QFileInfo::exists(p)) {
-                out.append(AiChatImageItem{p, io.value("caption").toString(), io.value("tool").toString()});
+                AiChatImageItem im;
+                im.filePath = p;
+                im.caption = io.value("caption").toString();
+                im.sourceTool = io.value("tool").toString();
+                im.targetKey = io.value(QStringLiteral("target_key")).toString();
+                im.sourceDwgPath = io.value(QStringLiteral("source_dwg_path")).toString();
+                im.sourceLayout = io.value(QStringLiteral("source_layout")).toString();
+                im.sourcePlotId = io.value(QStringLiteral("source_plot_id")).toInt(0);
+                im.sourceDocumentPath = io.value(QStringLiteral("source_doc_path")).toString();
+                out.append(im);
             }
         }
         return out;
@@ -7898,8 +7955,15 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
             const QJsonObject fo = fv.toObject();
             const QString p = fo.value("path").toString();
             if (!p.isEmpty() && QFileInfo::exists(p)) {
-                out.append(AiChatFileCard{p, fo.value("label").toString(), fo.value("kind").toString(),
-                                          fo.value("size").toVariant().toLongLong()});
+                AiChatFileCard fc;
+                fc.filePath = p;
+                fc.label = fo.value("label").toString();
+                fc.kind = fo.value("kind").toString();
+                fc.sizeBytes = fo.value("size").toVariant().toLongLong();
+                fc.targetKey = fo.value(QStringLiteral("target_key")).toString();
+                fc.versionNum = fo.value(QStringLiteral("version_num")).toInt(0);
+                fc.superseded = fo.value(QStringLiteral("superseded")).toBool(false);
+                out.append(fc);
             }
         }
         return out;
@@ -8017,6 +8081,7 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
     }
 
     updateStagingBar();
+    updateDeliverablesBar();
     updateAttachmentsBar();
     if (!mAttachedLocalFolders.isEmpty()) {
         checkAttachedFolderTwinSync(false);
@@ -9365,7 +9430,8 @@ void AiChatSessionPane::openGalleryAt(const QList<AiChatImageItem> &images, int 
                 images[i].sourceTool,
                 images[i].sourceDwgPath,
                 images[i].sourceLayout,
-                images[i].sourcePlotId
+                images[i].sourcePlotId,
+                images[i].sourceDocumentPath
             });
         }
     }
@@ -9616,98 +9682,147 @@ void AiChatSessionPane::previewDeliverableFile(const QString &filePath, const QS
     }
 
     if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) {
-        QApplication::setOverrideCursor(Qt::WaitCursor);
-        const QJsonObject ren = AiDwgEngine::renderDwgPreview(QJsonObject{
-            {QStringLiteral("file_path"), fi.absoluteFilePath()},
-            {QStringLiteral("max_layouts"), 8},
-            {QStringLiteral("max_px"), 1800},
-            {QStringLiteral("time_budget_ms"), 6000},
-            {QStringLiteral("skip_vision_base64"), true}
-        });
-        QApplication::restoreOverrideCursor();
-
-        if (!ren.value(QStringLiteral("ok")).toBool()) {
-            appendSystemNote(tr("Не удалось сгенерировать превью чертежа «%1»: %2")
-                                 .arg(fi.fileName().toHtmlEscaped(),
-                                      ren.value(QStringLiteral("error")).toString().toHtmlEscaped()),
-                             true);
+        const QString absPath = fi.absoluteFilePath();
+        const QString previewKey = QDir::cleanPath(absPath).toLower();
+        if (mActivePreviewPath == previewKey) {
             return;
         }
-        const QJsonArray imgs = ren.value(QStringLiteral("result")).toObject().value(QStringLiteral("images")).toArray();
-        QList<AiChatImageItem> gal;
-        for (const QJsonValue &v : imgs) {
-            const QJsonObject o = v.toObject();
-            const QString imgP = o.value(QStringLiteral("image_path")).toString();
-            const QString lay = o.value(QStringLiteral("layout")).toString();
-            if (!imgP.isEmpty() && QFileInfo::exists(imgP)) {
-                AiChatImageItem item;
-                item.filePath = imgP;
-                item.caption = lay.isEmpty() ? baseLabel : QStringLiteral("%1 · %2").arg(fi.fileName(), lay);
-                item.sourceTool = QStringLiteral("render_dwg_preview");
-                item.sourceDwgPath = fi.absoluteFilePath();
-                item.sourceLayout = lay;
-                gal.append(item);
+        const quint64 prevToken = ++mPreviewRunToken;
+        mActivePreviewPath = previewKey;
+        const QString fileName = fi.fileName();
+        QPointer<AiChatSessionPane> guard(this);
+        if (mStatusLabel) {
+            mStatusLabel->setText(tr("⏳ Подготовка превью «%1»…").arg(fileName));
+        }
+        QThread *worker = QThread::create([guard, prevToken, absPath, fileName, baseLabel]() {
+            const QJsonObject ren = AiDwgEngine::renderDwgPreview(QJsonObject{
+                {QStringLiteral("file_path"), absPath},
+                {QStringLiteral("max_layouts"), 8},
+                {QStringLiteral("max_px"), 2200},
+                {QStringLiteral("time_budget_ms"), 8000},
+                {QStringLiteral("skip_vision_base64"), true}
+            });
+            QList<AiChatImageItem> gal;
+            QString errText;
+            if (!ren.value(QStringLiteral("ok")).toBool()) {
+                errText = ren.value(QStringLiteral("error")).toString();
+            } else {
+                const QJsonArray imgs = ren.value(QStringLiteral("result")).toObject().value(QStringLiteral("images")).toArray();
+                for (const QJsonValue &v : imgs) {
+                    const QJsonObject o = v.toObject();
+                    const QString imgP = o.value(QStringLiteral("image_path")).toString();
+                    const QString lay = o.value(QStringLiteral("layout")).toString();
+                    if (!imgP.isEmpty() && QFileInfo::exists(imgP)) {
+                        AiChatImageItem item;
+                        item.filePath = imgP;
+                        item.caption = lay.isEmpty() ? baseLabel : QStringLiteral("%1 · %2").arg(fileName, lay);
+                        item.sourceTool = QStringLiteral("render_dwg_preview");
+                        item.sourceDwgPath = absPath;
+                        item.sourceLayout = lay;
+                        item.sourceDocumentPath = absPath;
+                        gal.append(item);
+                    }
+                }
             }
-        }
-        if (gal.isEmpty()) {
-            appendSystemNote(tr("Превью чертежа «%1» не содержит отображаемых листов.").arg(fi.fileName().toHtmlEscaped()), true);
-            return;
-        }
-        openGalleryAt(gal, 0);
+            QMetaObject::invokeMethod(QCoreApplication::instance(), [guard, prevToken, fileName, gal, errText]() {
+                if (!guard || prevToken != guard->mPreviewRunToken) return;
+                guard->mActivePreviewPath.clear();
+                if (!guard->mBusy) guard->updateIdleStatusLabel();
+                if (!errText.isEmpty()) {
+                    guard->appendSystemNote(tr("Не удалось сгенерировать превью чертежа «%1»: %2")
+                                                .arg(fileName.toHtmlEscaped(), errText.toHtmlEscaped()),
+                                            true);
+                    return;
+                }
+                if (gal.isEmpty()) {
+                    guard->appendSystemNote(tr("Превью чертежа «%1» не содержит отображаемых листов.").arg(fileName.toHtmlEscaped()), true);
+                    return;
+                }
+                guard->openGalleryAt(gal, 0);
+            }, Qt::QueuedConnection);
+        });
+        connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+        worker->start();
         return;
     }
 
     if (ext == QLatin1String("pdf")) {
-#ifdef _DEBUG
-        const QString pdfDll = QStringLiteral("Qt6Pdfd");
-#else
-        const QString pdfDll = QStringLiteral("Qt6Pdf");
-#endif
-        QLibrary pdfLib(pdfDll);
-        if (pdfLib.load()) {
-            QApplication::setOverrideCursor(Qt::WaitCursor);
-            QPdfDocument pdf;
+        const QString absPath = fi.absoluteFilePath();
+        const QString previewKey = QDir::cleanPath(absPath).toLower();
+        if (mActivePreviewPath == previewKey) {
+            return;
+        }
+        const quint64 prevToken = ++mPreviewRunToken;
+        mActivePreviewPath = previewKey;
+        const QString fileName = fi.fileName();
+        const QString baseName24 = fi.completeBaseName().left(24);
+        const qint64 mtimeSec = fi.lastModified().toSecsSinceEpoch();
+        const QString mediaDir = sessionMediaDir();
+        QPointer<AiChatSessionPane> guard(this);
+        if (mStatusLabel) {
+            mStatusLabel->setText(tr("⏳ Подготовка превью «%1»…").arg(fileName));
+        }
+        QThread *worker = QThread::create([guard, prevToken, absPath, fileName, caption, baseName24, mtimeSec, mediaDir]() {
             QList<AiChatImageItem> gal;
-            if (pdf.load(fi.absoluteFilePath()) == QPdfDocument::Error::None && pdf.pageCount() > 0) {
-                const int pagesToRender = qMin(pdf.pageCount(), 24);
-                const QString outDir = QDir(sessionMediaDir()).filePath(
-                    QStringLiteral("pdf_prev_%1_%2")
-                        .arg(fi.completeBaseName().left(24))
-                        .arg(fi.lastModified().toSecsSinceEpoch()));
-                QDir().mkpath(outDir);
-                for (int i = 0; i < pagesToRender; ++i) {
-                    const QString pngPath = QDir(outDir).filePath(QStringLiteral("page_%1.png").arg(i + 1));
-                    if (!QFileInfo::exists(pngPath)) {
-                        QSizeF pt = pdf.pagePointSize(i);
-                        if (!pt.isValid() || pt.width() <= 0) pt = QSizeF(842.0, 595.0);
-                        const double sc = 1800.0 / qMax(pt.width(), pt.height());
-                        QImage raw = pdf.render(i, QSize(qMax(120, int(pt.width() * sc)),
-                                                         qMax(120, int(pt.height() * sc))));
-                        if (!raw.isNull()) {
-                            QImage white(raw.size(), QImage::Format_RGB32);
-                            white.fill(Qt::white);
-                            QPainter painter(&white);
-                            painter.drawImage(0, 0, raw);
-                            painter.end();
-                            white.save(pngPath, "PNG");
+#ifdef _DEBUG
+            const QString pdfDll = QStringLiteral("Qt6Pdfd");
+#else
+            const QString pdfDll = QStringLiteral("Qt6Pdf");
+#endif
+            QLibrary pdfLib(pdfDll);
+            if (pdfLib.load()) {
+                QPdfDocument pdf;
+                if (pdf.load(absPath) == QPdfDocument::Error::None && pdf.pageCount() > 0) {
+                    const int totalPages = pdf.pageCount();
+                    const int pagesToRender = qMin(totalPages, 24);
+                    const QString outDir = QDir(mediaDir).filePath(
+                        QStringLiteral("pdf_prev_hi_%1_%2").arg(baseName24).arg(mtimeSec));
+                    QDir().mkpath(outDir);
+                    for (int i = 0; i < pagesToRender; ++i) {
+                        const QString pngPath = QDir(outDir).filePath(QStringLiteral("page_%1.png").arg(i + 1));
+                        if (!QFileInfo::exists(pngPath)) {
+                            QSizeF pt = pdf.pagePointSize(i);
+                            if (!pt.isValid() || pt.width() <= 0) pt = QSizeF(842.0, 595.0);
+                            const double maxPt = qMax(pt.width(), pt.height());
+                            const double targetMaxPx = qBound(2000.0, maxPt * (150.0 / 72.0), 3600.0);
+                            const double sc = targetMaxPx / maxPt;
+                            QImage raw = pdf.render(i, QSize(qMax(120, int(pt.width() * sc)),
+                                                             qMax(120, int(pt.height() * sc))));
+                            if (!raw.isNull()) {
+                                QImage white(raw.size(), QImage::Format_RGB32);
+                                white.fill(Qt::white);
+                                QPainter painter(&white);
+                                painter.drawImage(0, 0, raw);
+                                painter.end();
+                                white.save(pngPath, "PNG");
+                            }
+                        }
+                        if (QFileInfo::exists(pngPath)) {
+                            AiChatImageItem item;
+                            item.filePath = pngPath;
+                            item.caption = QObject::tr("%1 · стр. %2 из %3").arg(fileName).arg(i + 1).arg(totalPages);
+                            item.sourceTool = QStringLiteral("pdf_preview");
+                            item.sourceDocumentPath = absPath;
+                            gal.append(item);
                         }
                     }
-                    if (QFileInfo::exists(pngPath)) {
-                        gal.append(AiChatImageItem{
-                            pngPath,
-                            tr("%1 · стр. %2 из %3").arg(fi.fileName()).arg(i + 1).arg(pdf.pageCount()),
-                            QStringLiteral("pdf_preview")
-                        });
-                    }
+                    pdf.close();
                 }
-                pdf.close();
             }
-            QApplication::restoreOverrideCursor();
-            if (!gal.isEmpty()) {
-                openGalleryAt(gal, 0);
-                return;
-            }
-        }
+            QMetaObject::invokeMethod(QCoreApplication::instance(), [guard, prevToken, absPath, caption, gal]() {
+                if (!guard || prevToken != guard->mPreviewRunToken) return;
+                guard->mActivePreviewPath.clear();
+                if (!guard->mBusy) guard->updateIdleStatusLabel();
+                if (!gal.isEmpty()) {
+                    guard->openGalleryAt(gal, 0);
+                } else {
+                    guard->openLocalFileOrViewer(absPath, caption);
+                }
+            }, Qt::QueuedConnection);
+        });
+        connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+        worker->start();
+        return;
     }
 
     openLocalFileOrViewer(filePath, caption);
@@ -9968,53 +10083,76 @@ void AiChatSessionPane::previewAttachedPlot(int plotId, const QString &label)
                               ext == QLatin1String("bmp") || ext == QLatin1String("webp"));
     if (canLightbox) {
         if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) {
-            QApplication::setOverrideCursor(Qt::WaitCursor);
             QString cachedPath;
             quint64 dwgId = 0;
             bool needsCleanup = false;
             const bool ready = AiDwgEngine::prepareCachedPlotDwg(plotId, cachedPath, &dwgId, &needsCleanup);
             QJsonObject xMap;
             QJsonArray xMeta;
+            QString supportDir;
+            QJsonArray compMeta;
             if (ready) {
                 AiDwgEngine::resolveVProjectXrefsCached(plotId, xMap, xMeta, nullptr, dwgId);
+                AiHostRegistry::host()->resolveDrawingCompanionFiles(plotId, supportDir, compMeta, nullptr, dwgId);
             }
-            QApplication::restoreOverrideCursor();
             if (ready) {
-                QApplication::setOverrideCursor(Qt::WaitCursor);
+                const QString previewKey = QStringLiteral("plot:%1").arg(plotId);
+                if (mActivePreviewPath == previewKey) {
+                    return;
+                }
+                const quint64 prevToken = ++mPreviewRunToken;
+                mActivePreviewPath = previewKey;
+                const QString absDwgPath = QFileInfo(cachedPath).absoluteFilePath();
+                const QString baseCap = QStringLiteral("#%1 %2").arg(plotId).arg(label);
                 QJsonObject pArgs{
-                    {QStringLiteral("file_path"), QFileInfo(cachedPath).absoluteFilePath()},
+                    {QStringLiteral("file_path"), absDwgPath},
                     {QStringLiteral("max_layouts"), 8},
-                    {QStringLiteral("max_px"), 1800},
-                    {QStringLiteral("time_budget_ms"), 6000},
+                    {QStringLiteral("max_px"), 2200},
+                    {QStringLiteral("time_budget_ms"), 8000},
                     {QStringLiteral("skip_vision_base64"), true}
                 };
                 if (!xMap.isEmpty()) pArgs.insert(QStringLiteral("xref_map"), xMap);
-                const QJsonObject ren = AiDwgEngine::renderDwgPreview(pArgs);
-                QApplication::restoreOverrideCursor();
-                if (ren.value(QStringLiteral("ok")).toBool()) {
-                    const QJsonArray imgs = ren.value(QStringLiteral("result")).toObject().value(QStringLiteral("images")).toArray();
+                if (!supportDir.isEmpty()) pArgs.insert(QStringLiteral("support_dirs"), QJsonArray{supportDir});
+                QPointer<AiChatSessionPane> guard(this);
+                if (mStatusLabel) {
+                    mStatusLabel->setText(tr("⏳ Подготовка превью чертежа #%1…").arg(plotId));
+                }
+                QThread *worker = QThread::create([guard, prevToken, pArgs, absDwgPath, plotId, baseCap]() {
+                    const QJsonObject ren = AiDwgEngine::renderDwgPreview(pArgs);
                     QList<AiChatImageItem> gal;
-                    const QString baseCap = QStringLiteral("#%1 %2").arg(plotId).arg(label);
-                    for (const QJsonValue &v : imgs) {
-                        const QJsonObject o = v.toObject();
-                        const QString imgP = o.value(QStringLiteral("image_path")).toString();
-                        const QString lay = o.value(QStringLiteral("layout")).toString();
-                        if (!imgP.isEmpty() && QFileInfo::exists(imgP)) {
-                            AiChatImageItem item;
-                            item.filePath = imgP;
-                            item.caption = lay.isEmpty() ? baseCap : QStringLiteral("%1 · %2").arg(baseCap, lay);
-                            item.sourceTool = QStringLiteral("render_dwg_preview");
-                            item.sourceDwgPath = QFileInfo(cachedPath).absoluteFilePath();
-                            item.sourcePlotId = plotId;
-                            item.sourceLayout = lay;
-                            gal.append(item);
+                    if (ren.value(QStringLiteral("ok")).toBool()) {
+                        const QJsonArray imgs = ren.value(QStringLiteral("result")).toObject().value(QStringLiteral("images")).toArray();
+                        for (const QJsonValue &v : imgs) {
+                            const QJsonObject o = v.toObject();
+                            const QString imgP = o.value(QStringLiteral("image_path")).toString();
+                            const QString lay = o.value(QStringLiteral("layout")).toString();
+                            if (!imgP.isEmpty() && QFileInfo::exists(imgP)) {
+                                AiChatImageItem item;
+                                item.filePath = imgP;
+                                item.caption = lay.isEmpty() ? baseCap : QStringLiteral("%1 · %2").arg(baseCap, lay);
+                                item.sourceTool = QStringLiteral("render_dwg_preview");
+                                item.sourceDwgPath = absDwgPath;
+                                item.sourcePlotId = plotId;
+                                item.sourceLayout = lay;
+                                item.sourceDocumentPath = absDwgPath;
+                                gal.append(item);
+                            }
                         }
                     }
-                    if (!gal.isEmpty()) {
-                        openGalleryAt(gal, 0);
-                        return;
-                    }
-                }
+                    QMetaObject::invokeMethod(QCoreApplication::instance(), [guard, prevToken, plotId, gal]() {
+                        if (!guard || prevToken != guard->mPreviewRunToken) return;
+                        guard->mActivePreviewPath.clear();
+                        if (!guard->mBusy) guard->updateIdleStatusLabel();
+                        if (!gal.isEmpty()) {
+                            guard->openGalleryAt(gal, 0);
+                        } else {
+                            guard->onAnchorClicked(QUrl(QStringLiteral("vproject://plot/%1").arg(plotId)));
+                        }
+                    }, Qt::QueuedConnection);
+                });
+                connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+                worker->start();
+                return;
             }
         } else {
             const QString tmpPath = QDir(sessionMediaDir()).filePath(QStringLiteral("attached_plot_%1.%2").arg(plotId).arg(ext));
@@ -10325,13 +10463,196 @@ void AiChatSessionPane::flushTurnFinalVisualsIfAny()
     e.files = mTurnFinalFiles;
     mTurnFinalImages.clear();
     mTurnFinalFiles.clear();
+    const bool needsRerender = applyDeliverableVersioningAcrossTurns(e.files);
     const int entryIdx = mTranscript.size();
     mTranscript.append(e);
     if (mChatView) {
-        appendCleanHtmlBlock(AiTranscriptRenderer::renderEntryHtml(
-            e, mToolLogs, isDarkTheme(), &mCapturedTables, &mCapturedCodeBlocks, entryIdx));
+        if (needsRerender) {
+            rerenderTranscript();
+        } else {
+            appendCleanHtmlBlock(AiTranscriptRenderer::renderEntryHtml(
+                e, mToolLogs, isDarkTheme(), &mCapturedTables, &mCapturedCodeBlocks, entryIdx));
+        }
         mChatView->verticalScrollBar()->setValue(mChatView->verticalScrollBar()->maximum());
     }
+    updateDeliverablesBar();
+}
+
+bool AiChatSessionPane::applyDeliverableVersioningAcrossTurns(QList<AiChatFileCard> &newFiles)
+{
+    if (newFiles.isEmpty()) return false;
+    bool supersededAny = false;
+
+    auto sameDeliverable = [](const AiChatFileCard &older, const AiChatFileCard &newer) -> bool {
+        if (older.superseded) return false;
+        const QString oldKind = older.kind.trimmed().toLower();
+        const QString newKind = newer.kind.trimmed().toLower();
+        if (!oldKind.isEmpty() && !newKind.isEmpty() && oldKind != newKind) return false;
+
+        const QString oldTk = older.targetKey.trimmed().toLower();
+        const QString newTk = newer.targetKey.trimmed().toLower();
+        if (!oldTk.isEmpty() && !newTk.isEmpty() && oldTk == newTk) return true;
+
+        const QString oldName = QFileInfo(older.filePath).fileName().toLower();
+        const QString newName = QFileInfo(newer.filePath).fileName().toLower();
+        if (!oldName.isEmpty() && oldName == newName) return true;
+
+        if (oldTk.startsWith(QLatin1String("album:")) && newTk.startsWith(QLatin1String("album:"))) return true;
+        if (oldTk.startsWith(QLatin1String("gen:")) && newTk.startsWith(QLatin1String("gen:"))) {
+            const QString oldTool = oldTk.section(QLatin1Char('|'), 0, 0);
+            const QString newTool = newTk.section(QLatin1Char('|'), 0, 0);
+            if (oldTool == newTool) return true;
+        }
+        return false;
+    };
+
+    for (auto &fc : newFiles) {
+        if (fc.filePath.trimmed().isEmpty()) continue;
+        int maxPrevVer = 0;
+        for (auto &entry : mTranscript) {
+            for (auto &oldFc : entry.files) {
+                if (!sameDeliverable(oldFc, fc)) continue;
+                const int oldVer = oldFc.versionNum > 0 ? oldFc.versionNum : 1;
+                if (oldVer > maxPrevVer) maxPrevVer = oldVer;
+                oldFc.versionNum = oldVer;
+                oldFc.superseded = true;
+                supersededAny = true;
+            }
+        }
+        fc.versionNum = maxPrevVer + 1;
+        fc.superseded = false;
+    }
+    return supersededAny;
+}
+
+void AiChatSessionPane::updateDeliverablesBar()
+{
+    if (!mDeliverablesBar || !mDeliverablesLayout) return;
+
+    // Clear previous widgets cleanly
+    while (QLayoutItem *item = mDeliverablesLayout->takeAt(0)) {
+        if (QWidget *w = item->widget()) {
+            w->deleteLater();
+        } else if (QLayout *sub = item->layout()) {
+            while (QLayoutItem *si = sub->takeAt(0)) {
+                if (QWidget *sw = si->widget()) sw->deleteLater();
+                delete si;
+            }
+            delete sub;
+        }
+        delete item;
+    }
+
+    QList<AiChatFileCard> active;
+    QSet<QString> seenKeys;
+    int totalActive = 0;
+
+    for (int i = mTranscript.size() - 1; i >= 0; --i) {
+        const auto &files = mTranscript.at(i).files;
+        for (int j = files.size() - 1; j >= 0; --j) {
+            const auto &fc = files.at(j);
+            if (fc.superseded) continue;
+            const QFileInfo fi(fc.filePath.trimmed());
+            if (!fi.exists() || !fi.isFile()) continue;
+            const QString pathKey = QDir::cleanPath(fi.absoluteFilePath()).toLower();
+            const QString tkKey = fc.targetKey.trimmed().isEmpty()
+                ? pathKey
+                : (fc.targetKey.trimmed().toLower() + QLatin1Char('|') + fc.kind.trimmed().toLower());
+            if (seenKeys.contains(pathKey) || seenKeys.contains(tkKey)) continue;
+            seenKeys.insert(pathKey);
+            seenKeys.insert(tkKey);
+            ++totalActive;
+            if (active.size() < 3) {
+                active.append(fc);
+            }
+        }
+    }
+
+    if (active.isEmpty()) {
+        mDeliverablesBar->setVisible(false);
+        return;
+    }
+
+    auto formatBytes = [](qint64 sz) -> QString {
+        return sz >= 1024 * 1024
+            ? QStringLiteral("%1 МБ").arg(sz / (1024.0 * 1024.0), 0, 'f', 1)
+            : QStringLiteral("%1 КБ").arg(qMax<qint64>(1, sz / 1024));
+    };
+
+    for (const auto &fc : active) {
+        const QFileInfo fi(fc.filePath);
+        const QString ext = fi.suffix().toLower();
+        const QString dispName = fc.label.isEmpty() ? fi.fileName() : fc.label;
+        const QString verTag = fc.versionNum >= 2
+            ? tr("✓ v%1").arg(fc.versionNum)
+            : tr("✓ Итог");
+        const QString icon = (ext == QLatin1String("pdf")) ? QStringLiteral("📕")
+            : ((ext == QLatin1String("docx") || ext == QLatin1String("doc")) ? QStringLiteral("📄")
+            : ((ext == QLatin1String("xlsx") || ext == QLatin1String("xls")) ? QStringLiteral("📊")
+            : ((ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) ? QStringLiteral("📐")
+            : ((ext == QLatin1String("ifc")) ? QStringLiteral("🧊") : QStringLiteral("📎")))));
+        const qint64 sz = fc.sizeBytes > 0 ? fc.sizeBytes : fi.size();
+
+        auto *row = new QHBoxLayout();
+        row->setSpacing(5);
+        row->setContentsMargins(0, 0, 0, 0);
+
+        auto *lbl = new QLabel(QStringLiteral("<b>%1</b> · %2 %3 (%4)")
+                                   .arg(verTag.toHtmlEscaped(), icon, dispName.toHtmlEscaped(), formatBytes(sz)),
+                               mDeliverablesBar);
+        lbl->setTextFormat(Qt::RichText);
+        lbl->setToolTip(QDir::toNativeSeparators(fi.absoluteFilePath()));
+        lbl->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        row->addWidget(lbl, 1);
+
+        const QString openLbl = (ext == QLatin1String("pdf")) ? tr("↗ Открыть PDF")
+            : ((ext == QLatin1String("docx") || ext == QLatin1String("doc")) ? tr("↗ Открыть Word")
+            : ((ext == QLatin1String("xlsx") || ext == QLatin1String("xls")) ? tr("↗ Открыть Excel")
+            : ((ext == QLatin1String("dwg") || ext == QLatin1String("dxf")) ? tr("↗ Открыть DWG")
+            : tr("↗ Открыть"))));
+        const QString absPath = fi.absoluteFilePath();
+        const QString cap = dispName;
+
+        auto *openBtn = new QPushButton(openLbl, mDeliverablesBar);
+        openBtn->setObjectName(QStringLiteral("aiDeliverablePrimaryBtn"));
+        openBtn->setCursor(Qt::PointingHandCursor);
+        connect(openBtn, &QPushButton::clicked, this, [this, absPath, cap]() {
+            openArtifactContextually(absPath, cap, true);
+        });
+        row->addWidget(openBtn);
+
+        if (ext == QLatin1String("pdf") || ext == QLatin1String("dwg") || ext == QLatin1String("dxf") ||
+            ext == QLatin1String("docx") || ext == QLatin1String("xlsx") || ext == QLatin1String("ifc")) {
+            auto *prevBtn = new QPushButton(tr("👁 Превью"), mDeliverablesBar);
+            prevBtn->setCursor(Qt::PointingHandCursor);
+            connect(prevBtn, &QPushButton::clicked, this, [this, absPath, cap, ext]() {
+                if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf") || ext == QLatin1String("pdf")) {
+                    previewDeliverableFile(absPath, cap);
+                } else {
+                    openArtifactContextually(absPath, cap, false);
+                }
+            });
+            row->addWidget(prevBtn);
+        }
+
+        auto *dirBtn = new QPushButton(QStringLiteral("📁"), mDeliverablesBar);
+        dirBtn->setToolTip(tr("Показать в папке"));
+        dirBtn->setCursor(Qt::PointingHandCursor);
+        dirBtn->setFixedWidth(28);
+        connect(dirBtn, &QPushButton::clicked, this, [this, absPath]() {
+            revealFileInExplorer(absPath);
+        });
+        row->addWidget(dirBtn);
+
+        mDeliverablesLayout->addLayout(row);
+    }
+
+    if (totalActive > active.size()) {
+        auto *moreLbl = new QLabel(tr("Ещё актуальных файлов: %1 (см. карточки выше в чате)").arg(totalActive - active.size()),
+                                   mDeliverablesBar);
+        mDeliverablesLayout->addWidget(moreLbl);
+    }
+    mDeliverablesBar->setVisible(true);
 }
 
 void AiChatSessionPane::exportMessageToWord(int entryIndex)
@@ -10658,6 +10979,22 @@ void AiChatSessionPane::extractToolVisualsAndFiles(const QString &toolName,
         for (auto &im : imagesOut) {
             if (im.sourceDwgPath.isEmpty()) im.sourceDwgPath = detectedDwgPath;
             if (im.sourcePlotId <= 0 && detectedPlotId > 0) im.sourcePlotId = detectedPlotId;
+        }
+    }
+
+    // Bind every preview thumbnail to its real parent deliverable file (PDF / Word / Excel / DWG / IFC)
+    // so Lightbox "↗ Открыть PDF / В папке / Сохранить…" always operates on the real document instead of a temp PNG.
+    QString primaryDocForPreview;
+    if (!primaryPath.isEmpty() && QFileInfo::exists(primaryPath) && isDeliverableExt(QFileInfo(primaryPath).suffix().toLower())) {
+        primaryDocForPreview = QDir::cleanPath(primaryPath);
+    } else if (!filesOut.isEmpty()) {
+        primaryDocForPreview = filesOut.first().filePath;
+    }
+    if (!primaryDocForPreview.isEmpty()) {
+        for (auto &im : imagesOut) {
+            if (im.sourceDocumentPath.isEmpty()) {
+                im.sourceDocumentPath = primaryDocForPreview;
+            }
         }
     }
 }
@@ -12684,26 +13021,37 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
         extractQuickChoices(cleanResp.content, &dummySuggestMulti).isEmpty() &&
         AiLlmClient::looksLikePrematureToolDrop(cleanResp.content);
 
-    const bool isFinalAnswer = (cleanResp.toolCalls.isEmpty() && !shouldAutoNudgePrematureDrop) || !mService;
+        const bool isFinalAnswer = (cleanResp.toolCalls.isEmpty() && !shouldAutoNudgePrematureDrop) || !mService;
     if (!cleanResp.content.isEmpty() || (isFinalAnswer && (!mTurnFinalImages.isEmpty() || !mTurnFinalFiles.isEmpty()))) {
         AiTranscriptEntry e;
         e.kind = AiTranscriptEntry::Kind::Message;
         e.roleTitle = tr("ИИ-Инженер");
         e.rawText = cleanResp.content;
         e.isUser = false;
+        bool needsRerender = false;
+        bool addedFiles = false;
         if (isFinalAnswer) {
             e.images = mTurnFinalImages;
             e.files = mTurnFinalFiles;
             mTurnFinalImages.clear();
             mTurnFinalFiles.clear();
             if (!e.files.isEmpty()) {
+                addedFiles = true;
+                needsRerender = applyDeliverableVersioningAcrossTurns(e.files);
                 notifySessionFilesChanged();
             }
         }
         const int entryIdx = mTranscript.size();
         mTranscript.append(e);
         appendedAnyEntry = true;
-        appendCleanHtmlBlock(AiTranscriptRenderer::renderEntryHtml(e, mToolLogs, dark, &mCapturedTables, &mCapturedCodeBlocks, entryIdx));
+        if (needsRerender) {
+            rerenderTranscript();
+        } else {
+            appendCleanHtmlBlock(AiTranscriptRenderer::renderEntryHtml(e, mToolLogs, dark, &mCapturedTables, &mCapturedCodeBlocks, entryIdx));
+        }
+        if (addedFiles) {
+            updateDeliverablesBar();
+        }
     }
     if (appendedAnyEntry && sb) {
         sb->setValue(stickToBottom ? sb->maximum() : savedScrollVal);
@@ -13366,10 +13714,18 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
         }
     }
 
+    auto cancelFlag = std::make_shared<std::atomic_bool>(false);
+    mActiveToolCancelFlag = cancelFlag;
     AiBackgroundToolTask task;
     QString prepErr;
     AiToolAccessDecision prepDec;
-    if (!mService->prepareBackgroundTool(tc.name, adjustedArgs, workerCtx, task, &prepErr, &prepDec)) {
+    bool prepOk = false;
+    {
+        AiToolCancelScope cancelScope(cancelFlag.get());
+        prepOk = mService->prepareBackgroundTool(tc.name, adjustedArgs, workerCtx, task, &prepErr, &prepDec);
+    }
+    if (!prepOk) {
+        mActiveToolCancelFlag.reset();
         finishSingleToolCall(tc, !prepDec.allowed && !prepDec.denialCode.isEmpty()
                                      ? AiToolAccessPolicy::makeDeniedResponse(prepDec)
                                      : QJsonObject{{"ok", false}, {"error", prepErr}},
@@ -13377,8 +13733,6 @@ void AiChatSessionPane::dispatchHeavyToolAsync(const AiToolCall &tc,
         return;
     }
 
-    auto cancelFlag = std::make_shared<std::atomic_bool>(false);
-    mActiveToolCancelFlag = cancelFlag;
     const quint64 token = ++mActiveToolRunToken;
     QPointer<AiChatSessionPane> guard(this);
 
@@ -13879,8 +14233,21 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
         const QString stagedPath = resObjForLog.value(QStringLiteral("staged_file_path")).toString().trimmed();
         if (!rawOutPath.isEmpty()) extraKeys.append(rawOutPath);
         if (!stagedPath.isEmpty()) extraKeys.append(stagedPath);
-        const int effPlotId = resObjForLog.value(QStringLiteral("plot_id")).toInt(
-            tc.arguments.value(QStringLiteral("plot_id")).toInt(0));
+        int effPlotId = resObjForLog.value(QStringLiteral("plot_id")).toInt(
+            tc.arguments.value(QStringLiteral("plot_id")).toInt(
+                tc.arguments.value(QStringLiteral("plot_id_new")).toInt(0)));
+        if (effPlotId <= 0 && tc.arguments.value(QStringLiteral("drawings")).isArray()) {
+            const QJsonArray drArr = tc.arguments.value(QStringLiteral("drawings")).toArray();
+            if (!drArr.isEmpty() && drArr.first().isObject()) {
+                effPlotId = drArr.first().toObject().value(QStringLiteral("plot_id")).toInt(0);
+            }
+        }
+        if (effPlotId <= 0 && tc.arguments.value(QStringLiteral("plot_ids")).isArray()) {
+            const QJsonArray pidArr = tc.arguments.value(QStringLiteral("plot_ids")).toArray();
+            if (!pidArr.isEmpty()) {
+                effPlotId = pidArr.first().toInt(0);
+            }
+        }
 
         QString canonicalTargetKey;
         if (effPlotId > 0) {
@@ -13926,7 +14293,28 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
 
         const bool isCad3dCap3 = (tc.name == QLatin1String("build_cad_3d") &&
                                   tc.arguments.value(QStringLiteral("mode")).toString().trimmed().compare(QLatin1String("capabilities"), Qt::CaseInsensitive) == 0);
-        if (planModeHeavyFileGeneratorTools().contains(tc.name) && !isCad3dCap3) {
+        if (tc.name == QLatin1String("publish_dwg_album")) {
+            const int albProjId = tc.arguments.value(QStringLiteral("project_id")).toInt(0);
+            const QString albSec = tc.arguments.value(QStringLiteral("section")).toString().trimmed().toLower();
+            const QString albDir = tc.arguments.value(QStringLiteral("input_dir")).toString(
+                tc.arguments.value(QStringLiteral("folder_path")).toString()).trimmed();
+            const QString albumKey = effPlotId > 0
+                ? QStringLiteral("album:plot:%1").arg(effPlotId)
+                : (albProjId > 0
+                       ? QStringLiteral("album:project:%1|%2").arg(albProjId).arg(albSec)
+                       : (!albDir.isEmpty()
+                              ? QStringLiteral("album:dir:%1").arg(QDir::cleanPath(albDir).toLower())
+                              : QStringLiteral("album:default")));
+            extraKeys.append(albumKey);
+            canonicalTargetKey = albumKey;
+        } else if (tc.name == QLatin1String("extract_dwg_boq")) {
+            const int boqProjId = tc.arguments.value(QStringLiteral("project_id")).toInt(0);
+            const QString boqKey = effPlotId > 0
+                ? QStringLiteral("boq:plot:%1").arg(effPlotId)
+                : (boqProjId > 0 ? QStringLiteral("boq:project:%1").arg(boqProjId) : QStringLiteral("boq:default"));
+            extraKeys.append(boqKey);
+            if (canonicalTargetKey.isEmpty()) canonicalTargetKey = boqKey;
+        } else if (planModeHeavyFileGeneratorTools().contains(tc.name) && !isCad3dCap3) {
             // Re-generating the same brand-new document/drawing (e.g. build_gost_docx called twice with
             // the same code/sheet/name after Vision self-check) produces a new random UID suffix on disk,
             // so assign a stable logical generator key to supersede the earlier rough draft cleanly!
@@ -14247,12 +14635,23 @@ void AiChatSessionPane::appendUserOrAssistantMessage(const QString &roleTitle,
     e.isUser = isUser;
     e.images = images;
     e.files = files;
+    bool needsRerender = false;
+    if (!isUser && !e.files.isEmpty()) {
+        needsRerender = applyDeliverableVersioningAcrossTurns(e.files);
+    }
     const int entryIdx = mTranscript.size();
     mTranscript.append(e);
 
-    appendCleanHtmlBlock(AiTranscriptRenderer::renderEntryHtml(
-        e, mToolLogs, isDarkTheme(), &mCapturedTables, &mCapturedCodeBlocks, entryIdx));
+    if (needsRerender) {
+        rerenderTranscript();
+    } else {
+        appendCleanHtmlBlock(AiTranscriptRenderer::renderEntryHtml(
+            e, mToolLogs, isDarkTheme(), &mCapturedTables, &mCapturedCodeBlocks, entryIdx));
+    }
     mChatView->verticalScrollBar()->setValue(mChatView->verticalScrollBar()->maximum());
+    if (!isUser && !e.files.isEmpty()) {
+        updateDeliverablesBar();
+    }
 
     if (isUser) {
         mHasLastError = false;

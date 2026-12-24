@@ -129,7 +129,15 @@ namespace AiDwgCore.Core
                 {
                     string fam = fm.Groups[1].Value.Trim();
                     if (!string.IsNullOrEmpty(fam))
+                    {
                         res.FontFamily = fam;
+                        if (!fam.EndsWith(".shx", StringComparison.OrdinalIgnoreCase) &&
+                            !fam.EndsWith(".ttf", StringComparison.OrdinalIgnoreCase) &&
+                            !fam.EndsWith(".otf", StringComparison.OrdinalIgnoreCase))
+                        {
+                            res.FontFilename = null;
+                        }
+                    }
                     string opts = fm.Groups[2].Value;
                     if (!string.IsNullOrEmpty(opts))
                     {
@@ -286,7 +294,8 @@ namespace AiDwgCore.Core
             double availWidth,
             double capHeight,
             double widthFactor = DefaultWidthFactor,
-            TrueTypeFontData fontOverride = null)
+            TrueTypeFontData fontOverride = null,
+            bool includeSafetyMargin = true)
         {
             var res = new List<string>();
             if (string.IsNullOrWhiteSpace(text)) return res;
@@ -303,7 +312,7 @@ namespace AiDwgCore.Core
             {
                 string para = rawPara.Trim();
                 if (para.Length == 0) continue;
-                if (MeasureLineWidth(para, capHeight, widthFactor, fontOverride) <= availWidth)
+                if (MeasureLineWidth(para, capHeight, widthFactor, fontOverride, includeSafetyMargin) <= availWidth)
                 {
                     res.Add(para);
                     continue;
@@ -315,29 +324,29 @@ namespace AiDwgCore.Core
                 {
                     if (cur.Length == 0)
                     {
-                        if (MeasureLineWidth(word, capHeight, widthFactor, fontOverride) <= availWidth)
+                        if (MeasureLineWidth(word, capHeight, widthFactor, fontOverride, includeSafetyMargin) <= availWidth)
                         {
                             cur = word;
                         }
                         else
                         {
-                            AppendBrokenToken(word, availWidth, capHeight, widthFactor, fontOverride, res, out cur);
+                            AppendBrokenToken(word, availWidth, capHeight, widthFactor, fontOverride, res, out cur, includeSafetyMargin);
                         }
                     }
                     else
                     {
                         string cand = cur + " " + word;
-                        if (MeasureLineWidth(cand, capHeight, widthFactor, fontOverride) <= availWidth)
+                        if (MeasureLineWidth(cand, capHeight, widthFactor, fontOverride, includeSafetyMargin) <= availWidth)
                         {
                             cur = cand;
                         }
                         else
                         {
                             res.Add(cur);
-                            if (MeasureLineWidth(word, capHeight, widthFactor, fontOverride) <= availWidth)
+                            if (MeasureLineWidth(word, capHeight, widthFactor, fontOverride, includeSafetyMargin) <= availWidth)
                                 cur = word;
                             else
-                                AppendBrokenToken(word, availWidth, capHeight, widthFactor, fontOverride, res, out cur);
+                                AppendBrokenToken(word, availWidth, capHeight, widthFactor, fontOverride, res, out cur, includeSafetyMargin);
                         }
                     }
                 }
@@ -349,7 +358,8 @@ namespace AiDwgCore.Core
         private static void AppendBrokenToken(
             string token, double availWidth, double capHeight, double widthFactor,
             TrueTypeFontData fontOverride,
-            List<string> lines, out string remainder)
+            List<string> lines, out string remainder,
+            bool includeSafetyMargin = true)
         {
             // Try clean split points ('-', '/', '.', '_') before mid-word hard breaks
             remainder = "";
@@ -361,7 +371,7 @@ namespace AiDwgCore.Core
                 for (int end = pos + 1; end <= token.Length; end++)
                 {
                     string sub = token.Substring(pos, end - pos);
-                    if (MeasureLineWidth(sub, capHeight, widthFactor, fontOverride) <= availWidth)
+                    if (MeasureLineWidth(sub, capHeight, widthFactor, fontOverride, includeSafetyMargin) <= availWidth)
                     {
                         bestEnd = end;
                         char lastCh = token[end - 1];

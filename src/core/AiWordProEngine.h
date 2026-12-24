@@ -37,6 +37,10 @@ public:
         int docPropertiesUpdated = 0;
         int commentsAdded = 0;
         int trackedChangesApplied = 0;
+        int textRunsFormatted = 0;
+        int paragraphsFormatted = 0;
+        int tablesFormatted = 0;
+        int pageSetupUpdated = 0;
         QStringList warnings;
     };
 

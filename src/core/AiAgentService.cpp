@@ -401,18 +401,26 @@ const QSet<QString> &universalHeavyBackgroundTools()
         QStringLiteral("audit_normative_references"),
         QStringLiteral("compare_document_versions"),
         QStringLiteral("inspect_pdf_booklet"),
+        QStringLiteral("read_pdf_pages"),
         QStringLiteral("merge_pdf_files"),
         QStringLiteral("inspect_word_structure"),
         QStringLiteral("review_word_document"),
+        QStringLiteral("generate_word_redline"),
         QStringLiteral("convert_to_pdf"),
         QStringLiteral("merge_word_documents"),
         QStringLiteral("inspect_excel_structure"),
         QStringLiteral("audit_excel_formulas"),
+        QStringLiteral("recalculate_excel_formulas"),
         QStringLiteral("build_excel_pro"),
         QStringLiteral("merge_excel_specs"),
         QStringLiteral("generate_iul_docx"),
         QStringLiteral("assemble_expertise_booklet"),
+        QStringLiteral("assemble_volume_release"),
         QStringLiteral("audit_project_consistency"),
+        QStringLiteral("inspect_project_twin"),
+        QStringLiteral("validate_project_twin"),
+        QStringLiteral("diff_project_twin"),
+        QStringLiteral("check_project_sync"),
         QStringLiteral("audit_ifc_model"),
         QStringLiteral("extract_ifc_boq"),
         QStringLiteral("diff_ifc_models"),
@@ -3846,18 +3854,26 @@ QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const
     if (toolName == QStringLiteral("audit_normative_references")) return AiEngineeringTools::auditNormativeReferences(workerArgs);
     if (toolName == QStringLiteral("compare_document_versions")) return AiEngineeringTools::compareDocumentVersions(workerArgs);
     if (toolName == QStringLiteral("inspect_pdf_booklet")) return AiCadOfficeEngine::inspectPdfBooklet(workerArgs);
+    if (toolName == QStringLiteral("read_pdf_pages")) return execReadPdfPagesTool(workerArgs);
     if (toolName == QStringLiteral("merge_pdf_files")) return AiCadOfficeEngine::mergePdfFiles(workerArgs);
     if (toolName == QStringLiteral("inspect_word_structure")) return AiWordProEngine::inspectWordStructure(workerArgs);
     if (toolName == QStringLiteral("review_word_document")) return AiWordProEngine::reviewWordDocument(workerArgs);
+    if (toolName == QStringLiteral("generate_word_redline")) return execGenerateWordRedlineTool(workerArgs);
     if (toolName == QStringLiteral("convert_to_pdf")) return AiCadOfficeEngine::convertToPdf(workerArgs);
     if (toolName == QStringLiteral("merge_word_documents")) return AiWordProEngine::mergeWordDocuments(workerArgs);
     if (toolName == QStringLiteral("inspect_excel_structure")) return AiExcelProEngine::inspectExcelStructure(workerArgs);
     if (toolName == QStringLiteral("audit_excel_formulas")) return AiExcelProEngine::auditExcelFormulas(workerArgs);
+    if (toolName == QStringLiteral("recalculate_excel_formulas")) return execRecalculateExcelFormulasTool(workerArgs);
     if (toolName == QStringLiteral("build_excel_pro")) return AiExcelProEngine::buildExcelPro(workerArgs);
     if (toolName == QStringLiteral("merge_excel_specs")) return AiExcelProEngine::mergeExcelSpecs(workerArgs);
     if (toolName == QStringLiteral("generate_iul_docx")) return AiDeliverableEngine::generateIulDocx(workerArgs);
     if (toolName == QStringLiteral("assemble_expertise_booklet")) return AiDeliverableEngine::assembleExpertiseBooklet(workerArgs);
+    if (toolName == QStringLiteral("assemble_volume_release")) return execAssembleVolumeReleaseTool(workerArgs);
     if (toolName == QStringLiteral("audit_project_consistency")) return AiDeliverableEngine::auditCrossDocumentConsistency(workerArgs);
+    if (toolName == QStringLiteral("inspect_project_twin")) return execInspectProjectTwinTool(workerArgs);
+    if (toolName == QStringLiteral("validate_project_twin")) return execValidateProjectTwinTool(workerArgs);
+    if (toolName == QStringLiteral("diff_project_twin")) return execDiffProjectTwinTool(workerArgs);
+    if (toolName == QStringLiteral("check_project_sync")) return execCheckProjectSyncTool(workerArgs);
     if (toolName == QStringLiteral("audit_ifc_model")) return AiBimEngine::auditIfcModel(workerArgs);
     if (toolName == QStringLiteral("extract_ifc_boq")) return AiBimEngine::extractIfcBoq(workerArgs);
     if (toolName == QStringLiteral("diff_ifc_models")) return AiBimEngine::diffIfcModels(workerArgs);

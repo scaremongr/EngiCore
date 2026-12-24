@@ -419,6 +419,1070 @@ QString ensureRelationship(const QString &relsPath, const QString &relType, cons
     return newId;
 }
 
+// ---------- Universal OOXML Formatting Helpers (ECMA-376 strict child order) ----------
+
+QString normColorHex(QString s, bool treatWhiteAsEmpty = false)
+{
+    s = s.trimmed();
+    if (s.startsWith(QChar('#'))) s.remove(0, 1);
+    const QString low = s.toLower();
+    if (low.isEmpty() || low == QStringLiteral("none") || low == QStringLiteral("transparent") ||
+        (treatWhiteAsEmpty && (low == QStringLiteral("white") || low == QStringLiteral("ffffff") ||
+                               low == QStringLiteral("fff") || low == QStringLiteral("белый")))) {
+        return QString();
+    }
+    if (low == QStringLiteral("auto")) return QStringLiteral("auto");
+    static const QHash<QString, QString> kColors = {
+        {QStringLiteral("black"), QStringLiteral("000000")},
+        {QStringLiteral("черный"), QStringLiteral("000000")},
+        {QStringLiteral("чёрный"), QStringLiteral("000000")},
+        {QStringLiteral("white"), QStringLiteral("FFFFFF")},
+        {QStringLiteral("белый"), QStringLiteral("FFFFFF")},
+        {QStringLiteral("red"), QStringLiteral("FF0000")},
+        {QStringLiteral("красный"), QStringLiteral("FF0000")},
+        {QStringLiteral("darkred"), QStringLiteral("C00000")},
+        {QStringLiteral("dark_red"), QStringLiteral("C00000")},
+        {QStringLiteral("dark-red"), QStringLiteral("C00000")},
+        {QStringLiteral("темно-красный"), QStringLiteral("C00000")},
+        {QStringLiteral("тёмно-красный"), QStringLiteral("C00000")},
+        {QStringLiteral("green"), QStringLiteral("008000")},
+        {QStringLiteral("зеленый"), QStringLiteral("008000")},
+        {QStringLiteral("зелёный"), QStringLiteral("008000")},
+        {QStringLiteral("darkgreen"), QStringLiteral("006400")},
+        {QStringLiteral("dark_green"), QStringLiteral("006400")},
+        {QStringLiteral("dark-green"), QStringLiteral("006400")},
+        {QStringLiteral("темно-зеленый"), QStringLiteral("006400")},
+        {QStringLiteral("тёмно-зелёный"), QStringLiteral("006400")},
+        {QStringLiteral("blue"), QStringLiteral("0000FF")},
+        {QStringLiteral("синий"), QStringLiteral("0000FF")},
+        {QStringLiteral("darkblue"), QStringLiteral("1F4E79")},
+        {QStringLiteral("dark_blue"), QStringLiteral("1F4E79")},
+        {QStringLiteral("dark-blue"), QStringLiteral("1F4E79")},
+        {QStringLiteral("navy"), QStringLiteral("1F4E79")},
+        {QStringLiteral("темно-синий"), QStringLiteral("1F4E79")},
+        {QStringLiteral("тёмно-синий"), QStringLiteral("1F4E79")},
+        {QStringLiteral("cyan"), QStringLiteral("00B0F0")},
+        {QStringLiteral("aqua"), QStringLiteral("00B0F0")},
+        {QStringLiteral("голубой"), QStringLiteral("00B0F0")},
+        {QStringLiteral("yellow"), QStringLiteral("FFFF00")},
+        {QStringLiteral("желтый"), QStringLiteral("FFFF00")},
+        {QStringLiteral("жёлтый"), QStringLiteral("FFFF00")},
+        {QStringLiteral("orange"), QStringLiteral("ED7D31")},
+        {QStringLiteral("оранжевый"), QStringLiteral("ED7D31")},
+        {QStringLiteral("purple"), QStringLiteral("7030A0")},
+        {QStringLiteral("violet"), QStringLiteral("7030A0")},
+        {QStringLiteral("фиолетовый"), QStringLiteral("7030A0")},
+        {QStringLiteral("magenta"), QStringLiteral("FF00FF")},
+        {QStringLiteral("pink"), QStringLiteral("FF00FF")},
+        {QStringLiteral("розовый"), QStringLiteral("FF00FF")},
+        {QStringLiteral("пурпурный"), QStringLiteral("FF00FF")},
+        {QStringLiteral("gray"), QStringLiteral("808080")},
+        {QStringLiteral("grey"), QStringLiteral("808080")},
+        {QStringLiteral("серый"), QStringLiteral("808080")},
+        {QStringLiteral("lightgray"), QStringLiteral("D9D9D9")},
+        {QStringLiteral("lightgrey"), QStringLiteral("D9D9D9")},
+        {QStringLiteral("light_gray"), QStringLiteral("D9D9D9")},
+        {QStringLiteral("light-gray"), QStringLiteral("D9D9D9")},
+        {QStringLiteral("светло-серый"), QStringLiteral("D9D9D9")},
+        {QStringLiteral("darkgray"), QStringLiteral("595959")},
+        {QStringLiteral("darkgrey"), QStringLiteral("595959")},
+        {QStringLiteral("dark_gray"), QStringLiteral("595959")},
+        {QStringLiteral("dark-gray"), QStringLiteral("595959")},
+        {QStringLiteral("темно-серый"), QStringLiteral("595959")},
+        {QStringLiteral("тёмно-серый"), QStringLiteral("595959")}
+    };
+    const auto it = kColors.constFind(low);
+    if (it != kColors.constEnd()) return it.value();
+    static const QRegularExpression hex3Re(QStringLiteral("^[0-9A-Fa-f]{3}$"));
+    if (hex3Re.match(s).hasMatch()) {
+        return QStringLiteral("%1%1%2%2%3%3").arg(s[0]).arg(s[1]).arg(s[2]).toUpper();
+    }
+    static const QRegularExpression hex6Re(QStringLiteral("^[0-9A-Fa-f]{6}$"));
+    return hex6Re.match(s).hasMatch() ? s.toUpper() : QString();
+}
+
+QString normHighlightVal(const QString &raw, QString &fallbackShadingHexOut)
+{
+    fallbackShadingHexOut.clear();
+    const QString s = raw.trimmed();
+    const QString low = s.toLower();
+    if (low.isEmpty()) return QString();
+    static const QHash<QString, QString> kHl = {
+        {QStringLiteral("yellow"), QStringLiteral("yellow")},
+        {QStringLiteral("желтый"), QStringLiteral("yellow")},
+        {QStringLiteral("жёлтый"), QStringLiteral("yellow")},
+        {QStringLiteral("green"), QStringLiteral("green")},
+        {QStringLiteral("зеленый"), QStringLiteral("green")},
+        {QStringLiteral("зелёный"), QStringLiteral("green")},
+        {QStringLiteral("cyan"), QStringLiteral("cyan")},
+        {QStringLiteral("aqua"), QStringLiteral("cyan")},
+        {QStringLiteral("голубой"), QStringLiteral("cyan")},
+        {QStringLiteral("бирюзовый"), QStringLiteral("cyan")},
+        {QStringLiteral("magenta"), QStringLiteral("magenta")},
+        {QStringLiteral("pink"), QStringLiteral("magenta")},
+        {QStringLiteral("розовый"), QStringLiteral("magenta")},
+        {QStringLiteral("пурпурный"), QStringLiteral("magenta")},
+        {QStringLiteral("blue"), QStringLiteral("blue")},
+        {QStringLiteral("синий"), QStringLiteral("blue")},
+        {QStringLiteral("red"), QStringLiteral("red")},
+        {QStringLiteral("красный"), QStringLiteral("red")},
+        {QStringLiteral("darkblue"), QStringLiteral("darkBlue")},
+        {QStringLiteral("dark_blue"), QStringLiteral("darkBlue")},
+        {QStringLiteral("dark-blue"), QStringLiteral("darkBlue")},
+        {QStringLiteral("navy"), QStringLiteral("darkBlue")},
+        {QStringLiteral("темно-синий"), QStringLiteral("darkBlue")},
+        {QStringLiteral("тёмно-синий"), QStringLiteral("darkBlue")},
+        {QStringLiteral("darkcyan"), QStringLiteral("darkCyan")},
+        {QStringLiteral("dark_cyan"), QStringLiteral("darkCyan")},
+        {QStringLiteral("dark-cyan"), QStringLiteral("darkCyan")},
+        {QStringLiteral("teal"), QStringLiteral("darkCyan")},
+        {QStringLiteral("darkgreen"), QStringLiteral("darkGreen")},
+        {QStringLiteral("dark_green"), QStringLiteral("darkGreen")},
+        {QStringLiteral("dark-green"), QStringLiteral("darkGreen")},
+        {QStringLiteral("темно-зеленый"), QStringLiteral("darkGreen")},
+        {QStringLiteral("тёмно-зелёный"), QStringLiteral("darkGreen")},
+        {QStringLiteral("darkmagenta"), QStringLiteral("darkMagenta")},
+        {QStringLiteral("dark_magenta"), QStringLiteral("darkMagenta")},
+        {QStringLiteral("dark-magenta"), QStringLiteral("darkMagenta")},
+        {QStringLiteral("purple"), QStringLiteral("darkMagenta")},
+        {QStringLiteral("фиолетовый"), QStringLiteral("darkMagenta")},
+        {QStringLiteral("darkred"), QStringLiteral("darkRed")},
+        {QStringLiteral("dark_red"), QStringLiteral("darkRed")},
+        {QStringLiteral("dark-red"), QStringLiteral("darkRed")},
+        {QStringLiteral("темно-красный"), QStringLiteral("darkRed")},
+        {QStringLiteral("тёмно-красный"), QStringLiteral("darkRed")},
+        {QStringLiteral("darkyellow"), QStringLiteral("darkYellow")},
+        {QStringLiteral("dark_yellow"), QStringLiteral("darkYellow")},
+        {QStringLiteral("dark-yellow"), QStringLiteral("darkYellow")},
+        {QStringLiteral("darkgray"), QStringLiteral("darkGray")},
+        {QStringLiteral("darkgrey"), QStringLiteral("darkGray")},
+        {QStringLiteral("dark_gray"), QStringLiteral("darkGray")},
+        {QStringLiteral("dark-gray"), QStringLiteral("darkGray")},
+        {QStringLiteral("темно-серый"), QStringLiteral("darkGray")},
+        {QStringLiteral("тёмно-серый"), QStringLiteral("darkGray")},
+        {QStringLiteral("lightgray"), QStringLiteral("lightGray")},
+        {QStringLiteral("lightgrey"), QStringLiteral("lightGray")},
+        {QStringLiteral("light_gray"), QStringLiteral("lightGray")},
+        {QStringLiteral("light-gray"), QStringLiteral("lightGray")},
+        {QStringLiteral("gray"), QStringLiteral("lightGray")},
+        {QStringLiteral("grey"), QStringLiteral("lightGray")},
+        {QStringLiteral("серый"), QStringLiteral("lightGray")},
+        {QStringLiteral("светло-серый"), QStringLiteral("lightGray")},
+        {QStringLiteral("black"), QStringLiteral("black")},
+        {QStringLiteral("черный"), QStringLiteral("black")},
+        {QStringLiteral("чёрный"), QStringLiteral("black")},
+        {QStringLiteral("white"), QStringLiteral("white")},
+        {QStringLiteral("белый"), QStringLiteral("white")},
+        {QStringLiteral("none"), QStringLiteral("none")},
+        {QStringLiteral("transparent"), QStringLiteral("none")},
+        {QStringLiteral("нет"), QStringLiteral("none")},
+        {QStringLiteral("снять"), QStringLiteral("none")}
+    };
+    const auto it = kHl.constFind(low);
+    if (it != kHl.constEnd()) return it.value();
+    const QString hx = normColorHex(s, false);
+    if (!hx.isEmpty() && hx != QStringLiteral("auto")) fallbackShadingHexOut = hx;
+    return QString();
+}
+
+QString normUnderline(const QJsonValue &v)
+{
+    if (v.isBool()) return v.toBool() ? QStringLiteral("single") : QStringLiteral("none");
+    const QString s = v.toString().trimmed().toLower();
+    if (s.isEmpty()) return QString();
+    if (s == QStringLiteral("true") || s == QStringLiteral("1") || s == QStringLiteral("yes") ||
+        s == QStringLiteral("single") || s == QStringLiteral("underline")) return QStringLiteral("single");
+    if (s == QStringLiteral("false") || s == QStringLiteral("0") || s == QStringLiteral("no") ||
+        s == QStringLiteral("none")) return QStringLiteral("none");
+    if (s == QStringLiteral("double") || s == QStringLiteral("dotted") || s == QStringLiteral("dash") ||
+        s == QStringLiteral("dashed") || s == QStringLiteral("wave") || s == QStringLiteral("thick") ||
+        s == QStringLiteral("words")) return (s == QStringLiteral("dashed")) ? QStringLiteral("dash") : s;
+    return QString();
+}
+
+QString normBorderStyleStr(const QString &raw, const QString &fallback = QStringLiteral("single"))
+{
+    const QString s = raw.trimmed().toLower();
+    if (s == QStringLiteral("none") || s == QStringLiteral("nil")) return QStringLiteral("none");
+    if (s == QStringLiteral("single") || s == QStringLiteral("solid")) return QStringLiteral("single");
+    if (s == QStringLiteral("double")) return QStringLiteral("double");
+    if (s == QStringLiteral("dashed") || s == QStringLiteral("dash")) return QStringLiteral("dashed");
+    if (s == QStringLiteral("dotted") || s == QStringLiteral("dot")) return QStringLiteral("dotted");
+    if (s == QStringLiteral("thick")) return QStringLiteral("thick");
+    return fallback;
+}
+
+QString normParaAlign(const QString &raw, const QString &fallback = QStringLiteral("left"))
+{
+    const QString a = raw.trimmed().toLower();
+    if (a == QStringLiteral("left") || a == QStringLiteral("start")) return QStringLiteral("left");
+    if (a == QStringLiteral("right") || a == QStringLiteral("end")) return QStringLiteral("right");
+    if (a == QStringLiteral("center") || a == QStringLiteral("centre")) return QStringLiteral("center");
+    if (a == QStringLiteral("both") || a == QStringLiteral("justify") || a == QStringLiteral("justified")) return QStringLiteral("both");
+    return fallback;
+}
+
+int mmToDxa(double mm) { return qRound(mm * 1440.0 / 25.4); }
+int ptToDxa(double pt) { return qRound(pt * 20.0); }
+
+int orderIndexOf(const QStringList &order, const QString &tag)
+{
+    return order.indexOf(tag);
+}
+
+void removeChildTag(QDomElement &parent, const QString &tagName)
+{
+    if (parent.isNull()) return;
+    QDomElement el = parent.firstChildElement(tagName);
+    while (!el.isNull()) {
+        QDomElement next = el.nextSiblingElement(tagName);
+        parent.removeChild(el);
+        el = next;
+    }
+}
+
+QDomElement upsertOrderedChild(QDomDocument &dom, QDomElement &parent, const QString &tagName, const QStringList &order)
+{
+    QDomElement existing = parent.firstChildElement(tagName);
+    if (!existing.isNull()) return existing;
+    QDomElement created = dom.createElement(tagName);
+    const int targetIdx = orderIndexOf(order, tagName);
+    if (targetIdx >= 0) {
+        for (QDomElement ch = parent.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+            const int chIdx = orderIndexOf(order, ch.tagName());
+            if (chIdx > targetIdx) {
+                parent.insertBefore(created, ch);
+                return created;
+            }
+        }
+    }
+    parent.appendChild(created);
+    return created;
+}
+
+QDomElement ensureFirstChildElement(QDomDocument &dom, QDomElement &parent, const QString &tagName)
+{
+    QDomElement el = parent.firstChildElement(tagName);
+    if (!el.isNull()) return el;
+    el = dom.createElement(tagName);
+    if (!parent.firstChild().isNull()) parent.insertBefore(el, parent.firstChild());
+    else parent.appendChild(el);
+    return el;
+}
+
+const QStringList &kRPrOrder()
+{
+    static const QStringList o = {
+        QStringLiteral("w:rStyle"), QStringLiteral("w:rFonts"), QStringLiteral("w:b"), QStringLiteral("w:bCs"),
+        QStringLiteral("w:i"), QStringLiteral("w:iCs"), QStringLiteral("w:caps"), QStringLiteral("w:smallCaps"),
+        QStringLiteral("w:strike"), QStringLiteral("w:dstrike"), QStringLiteral("w:outline"), QStringLiteral("w:shadow"),
+        QStringLiteral("w:emboss"), QStringLiteral("w:imprint"), QStringLiteral("w:noProof"), QStringLiteral("w:snapToGrid"),
+        QStringLiteral("w:vanish"), QStringLiteral("w:webHidden"), QStringLiteral("w:color"), QStringLiteral("w:spacing"),
+        QStringLiteral("w:w"), QStringLiteral("w:kern"), QStringLiteral("w:position"), QStringLiteral("w:sz"),
+        QStringLiteral("w:szCs"), QStringLiteral("w:highlight"), QStringLiteral("w:u"), QStringLiteral("w:effect"),
+        QStringLiteral("w:bdr"), QStringLiteral("w:shd"), QStringLiteral("w:fitText"), QStringLiteral("w:vertAlign"),
+        QStringLiteral("w:rtl"), QStringLiteral("w:cs"), QStringLiteral("w:em"), QStringLiteral("w:lang"),
+        QStringLiteral("w:eastAsianLayout"), QStringLiteral("w:specVanish"), QStringLiteral("w:oMath")
+    };
+    return o;
+}
+
+const QStringList &kPPrOrder()
+{
+    static const QStringList o = {
+        QStringLiteral("w:pStyle"), QStringLiteral("w:keepNext"), QStringLiteral("w:keepLines"),
+        QStringLiteral("w:pageBreakBefore"), QStringLiteral("w:framePr"), QStringLiteral("w:widowControl"),
+        QStringLiteral("w:numPr"), QStringLiteral("w:suppressLineNumbers"), QStringLiteral("w:pBdr"),
+        QStringLiteral("w:shd"), QStringLiteral("w:tabs"), QStringLiteral("w:suppressAutoHyphens"),
+        QStringLiteral("w:kinsoku"), QStringLiteral("w:wordWrap"), QStringLiteral("w:overflowPunct"),
+        QStringLiteral("w:topLinePunct"), QStringLiteral("w:autoSpaceDE"), QStringLiteral("w:autoSpaceDN"),
+        QStringLiteral("w:bidi"), QStringLiteral("w:adjustRightInd"), QStringLiteral("w:snapToGrid"),
+        QStringLiteral("w:spacing"), QStringLiteral("w:ind"), QStringLiteral("w:contextualSpacing"),
+        QStringLiteral("w:mirrorIndents"), QStringLiteral("w:suppressOverlap"), QStringLiteral("w:jc"),
+        QStringLiteral("w:textDirection"), QStringLiteral("w:textAlignment"), QStringLiteral("w:textboxTightWrap"),
+        QStringLiteral("w:outlineLvl"), QStringLiteral("w:divId"), QStringLiteral("w:cnfStyle"),
+        QStringLiteral("w:rPr"), QStringLiteral("w:sectPr")
+    };
+    return o;
+}
+
+const QStringList &kTcPrOrder()
+{
+    static const QStringList o = {
+        QStringLiteral("w:cnfStyle"), QStringLiteral("w:tcW"), QStringLiteral("w:gridSpan"),
+        QStringLiteral("w:hMerge"), QStringLiteral("w:vMerge"), QStringLiteral("w:tcBorders"),
+        QStringLiteral("w:shd"), QStringLiteral("w:noWrap"), QStringLiteral("w:tcMar"),
+        QStringLiteral("w:textDirection"), QStringLiteral("w:tcFitText"), QStringLiteral("w:vAlign"),
+        QStringLiteral("w:hideMark")
+    };
+    return o;
+}
+
+const QStringList &kTblPrOrder()
+{
+    static const QStringList o = {
+        QStringLiteral("w:tblStyle"), QStringLiteral("w:tblpPr"), QStringLiteral("w:tblOverlap"),
+        QStringLiteral("w:bidiVisual"), QStringLiteral("w:tblStyleRowBandSize"), QStringLiteral("w:tblStyleColBandSize"),
+        QStringLiteral("w:tblW"), QStringLiteral("w:jc"), QStringLiteral("w:tblCellSpacing"),
+        QStringLiteral("w:tblInd"), QStringLiteral("w:tblBorders"), QStringLiteral("w:shd"),
+        QStringLiteral("w:tblLayout"), QStringLiteral("w:tblCellMar"), QStringLiteral("w:tblLook"),
+        QStringLiteral("w:tblCaption"), QStringLiteral("w:tblDescription")
+    };
+    return o;
+}
+
+const QStringList &kSectPrOrder()
+{
+    static const QStringList o = {
+        QStringLiteral("w:headerReference"), QStringLiteral("w:footerReference"),
+        QStringLiteral("w:footnotePr"), QStringLiteral("w:endnotePr"), QStringLiteral("w:type"),
+        QStringLiteral("w:pgSz"), QStringLiteral("w:pgMar"), QStringLiteral("w:paperSrc"),
+        QStringLiteral("w:pgBorders"), QStringLiteral("w:lnNumType"), QStringLiteral("w:pgNumType"),
+        QStringLiteral("w:cols"), QStringLiteral("w:formProt"), QStringLiteral("w:vAlign"),
+        QStringLiteral("w:noEndnote"), QStringLiteral("w:titlePg"), QStringLiteral("w:textDirection"),
+        QStringLiteral("w:bidi"), QStringLiteral("w:rtlGutter"), QStringLiteral("w:docGrid")
+    };
+    return o;
+}
+
+bool hasRunStyleKeys(const QJsonObject &obj)
+{
+    static const char *kKeys[] = {
+        "font_name", "font", "font_size_pt", "bold", "italic", "underline",
+        "strike", "all_caps", "small_caps", "color", "text_color",
+        "highlight", "shading", "bg_color", "vert_align", "clear_formatting"
+    };
+    for (const char *k : kKeys) {
+        if (obj.contains(QLatin1String(k))) return true;
+    }
+    return false;
+}
+
+bool hasCellStyleKeys(const QJsonObject &obj)
+{
+    if (hasRunStyleKeys(obj)) return true;
+    static const char *kKeys[] = {"fill", "align", "v_align", "borders"};
+    for (const char *k : kKeys) {
+        if (obj.contains(QLatin1String(k))) return true;
+    }
+    return false;
+}
+
+bool hasParagraphStyleKeys(const QJsonObject &obj)
+{
+    static const char *kKeys[] = {
+        "align", "style", "line_spacing", "space_before_pt", "space_after_pt",
+        "indent_left_mm", "indent_right_mm", "indent_first_line_mm", "hanging_indent_mm",
+        "shading", "fill", "border", "keep_next", "keep_lines", "page_break_before"
+    };
+    for (const char *k : kKeys) {
+        if (obj.contains(QLatin1String(k))) return true;
+    }
+    return false;
+}
+
+bool applyRunStylePatchToRun(QDomDocument &dom, QDomElement &rElem, const QJsonObject &styleObj)
+{
+    if (rElem.isNull() || !hasRunStyleKeys(styleObj)) return false;
+    QDomElement rPr = ensureFirstChildElement(dom, rElem, QStringLiteral("w:rPr"));
+    bool changed = false;
+
+    if (styleObj.value(QStringLiteral("clear_formatting")).toBool(false)) {
+        while (rPr.hasChildNodes()) rPr.removeChild(rPr.firstChild());
+        changed = true;
+    }
+
+    const QString fontName = styleObj.contains(QStringLiteral("font_name"))
+        ? styleObj.value(QStringLiteral("font_name")).toString().trimmed()
+        : styleObj.value(QStringLiteral("font")).toString().trimmed();
+    if (!fontName.isEmpty()) {
+        QDomElement rf = upsertOrderedChild(dom, rPr, QStringLiteral("w:rFonts"), kRPrOrder());
+        rf.setAttribute(QStringLiteral("w:ascii"), fontName);
+        rf.setAttribute(QStringLiteral("w:hAnsi"), fontName);
+        rf.setAttribute(QStringLiteral("w:cs"), fontName);
+        rf.removeAttribute(QStringLiteral("w:asciiTheme"));
+        rf.removeAttribute(QStringLiteral("w:hAnsiTheme"));
+        rf.removeAttribute(QStringLiteral("w:cstheme"));
+        changed = true;
+    }
+
+    auto applyBoolPair = [&](const char *key, const QString &tag, const QString &csTag) {
+        const QString k = QLatin1String(key);
+        if (!styleObj.contains(k) || !styleObj.value(k).isBool()) return;
+        const bool val = styleObj.value(k).toBool();
+        QDomElement el = upsertOrderedChild(dom, rPr, tag, kRPrOrder());
+        if (val) el.removeAttribute(QStringLiteral("w:val"));
+        else el.setAttribute(QStringLiteral("w:val"), QStringLiteral("0"));
+        if (!csTag.isEmpty()) {
+            QDomElement cel = upsertOrderedChild(dom, rPr, csTag, kRPrOrder());
+            if (val) cel.removeAttribute(QStringLiteral("w:val"));
+            else cel.setAttribute(QStringLiteral("w:val"), QStringLiteral("0"));
+        }
+        changed = true;
+    };
+    applyBoolPair("bold", QStringLiteral("w:b"), QStringLiteral("w:bCs"));
+    applyBoolPair("italic", QStringLiteral("w:i"), QStringLiteral("w:iCs"));
+    applyBoolPair("all_caps", QStringLiteral("w:caps"), QString());
+    applyBoolPair("small_caps", QStringLiteral("w:smallCaps"), QString());
+    applyBoolPair("strike", QStringLiteral("w:strike"), QString());
+
+    const QString rawColor = styleObj.contains(QStringLiteral("color"))
+        ? styleObj.value(QStringLiteral("color")).toString()
+        : styleObj.value(QStringLiteral("text_color")).toString();
+    if (!rawColor.trimmed().isEmpty()) {
+        const QString c = normColorHex(rawColor, false);
+        if (!c.isEmpty()) {
+            QDomElement col = upsertOrderedChild(dom, rPr, QStringLiteral("w:color"), kRPrOrder());
+            col.setAttribute(QStringLiteral("w:val"), c);
+            col.removeAttribute(QStringLiteral("w:themeColor"));
+            col.removeAttribute(QStringLiteral("w:themeTint"));
+            col.removeAttribute(QStringLiteral("w:themeShade"));
+            changed = true;
+        }
+    }
+
+    if (styleObj.contains(QStringLiteral("font_size_pt")) && styleObj.value(QStringLiteral("font_size_pt")).isDouble()) {
+        const int halfPt = qBound(10, qRound(styleObj.value(QStringLiteral("font_size_pt")).toDouble(12.0) * 2.0), 144);
+        QDomElement sz = upsertOrderedChild(dom, rPr, QStringLiteral("w:sz"), kRPrOrder());
+        sz.setAttribute(QStringLiteral("w:val"), QString::number(halfPt));
+        QDomElement szCs = upsertOrderedChild(dom, rPr, QStringLiteral("w:szCs"), kRPrOrder());
+        szCs.setAttribute(QStringLiteral("w:val"), QString::number(halfPt));
+        changed = true;
+    }
+
+    if (styleObj.contains(QStringLiteral("highlight"))) {
+        QString fallbackShd;
+        const QString hl = normHighlightVal(styleObj.value(QStringLiteral("highlight")).toString(), fallbackShd);
+        if (hl == QStringLiteral("none")) {
+            removeChildTag(rPr, QStringLiteral("w:highlight"));
+            changed = true;
+        } else if (!hl.isEmpty()) {
+            QDomElement hEl = upsertOrderedChild(dom, rPr, QStringLiteral("w:highlight"), kRPrOrder());
+            hEl.setAttribute(QStringLiteral("w:val"), hl);
+            changed = true;
+        } else if (!fallbackShd.isEmpty()) {
+            removeChildTag(rPr, QStringLiteral("w:highlight"));
+            QDomElement shd = upsertOrderedChild(dom, rPr, QStringLiteral("w:shd"), kRPrOrder());
+            shd.setAttribute(QStringLiteral("w:val"), QStringLiteral("clear"));
+            shd.setAttribute(QStringLiteral("w:color"), QStringLiteral("auto"));
+            shd.setAttribute(QStringLiteral("w:fill"), fallbackShd);
+            changed = true;
+        }
+    }
+
+    if (styleObj.contains(QStringLiteral("underline"))) {
+        const QString u = normUnderline(styleObj.value(QStringLiteral("underline")));
+        if (!u.isEmpty()) {
+            QDomElement uEl = upsertOrderedChild(dom, rPr, QStringLiteral("w:u"), kRPrOrder());
+            uEl.setAttribute(QStringLiteral("w:val"), u);
+            changed = true;
+        }
+    }
+
+    const QString rawShd = styleObj.contains(QStringLiteral("shading"))
+        ? styleObj.value(QStringLiteral("shading")).toString()
+        : styleObj.value(QStringLiteral("bg_color")).toString();
+    if (!rawShd.trimmed().isEmpty()) {
+        const QString lowShd = rawShd.trimmed().toLower();
+        if (lowShd == QStringLiteral("none") || lowShd == QStringLiteral("transparent")) {
+            removeChildTag(rPr, QStringLiteral("w:shd"));
+            changed = true;
+        } else {
+            const QString hx = normColorHex(rawShd, false);
+            if (!hx.isEmpty() && hx != QStringLiteral("auto")) {
+                QDomElement shd = upsertOrderedChild(dom, rPr, QStringLiteral("w:shd"), kRPrOrder());
+                shd.setAttribute(QStringLiteral("w:val"), QStringLiteral("clear"));
+                shd.setAttribute(QStringLiteral("w:color"), QStringLiteral("auto"));
+                shd.setAttribute(QStringLiteral("w:fill"), hx);
+                changed = true;
+            }
+        }
+    }
+
+    if (styleObj.contains(QStringLiteral("vert_align"))) {
+        const QString va = styleObj.value(QStringLiteral("vert_align")).toString().trimmed().toLower();
+        if (va == QStringLiteral("baseline") || va == QStringLiteral("none")) {
+            removeChildTag(rPr, QStringLiteral("w:vertAlign"));
+            changed = true;
+        } else if (va == QStringLiteral("superscript") || va == QStringLiteral("sup")) {
+            upsertOrderedChild(dom, rPr, QStringLiteral("w:vertAlign"), kRPrOrder())
+                .setAttribute(QStringLiteral("w:val"), QStringLiteral("superscript"));
+            changed = true;
+        } else if (va == QStringLiteral("subscript") || va == QStringLiteral("sub")) {
+            upsertOrderedChild(dom, rPr, QStringLiteral("w:vertAlign"), kRPrOrder())
+                .setAttribute(QStringLiteral("w:val"), QStringLiteral("subscript"));
+            changed = true;
+        }
+    }
+
+    return changed;
+}
+
+bool applyBordersToParent(QDomDocument &dom,
+                          QDomElement &parent,
+                          const QString &bordersTag,
+                          const QJsonValue &borderVal,
+                          const QStringList &parentOrder,
+                          bool isTable)
+{
+    if (borderVal.isNull() || borderVal.isUndefined()) return false;
+    QString style = QStringLiteral("single");
+    QString color = QStringLiteral("000000");
+    int sz = isTable ? 6 : 6;
+    int space = isTable ? 0 : 4;
+    bool top = false, bottom = false, left = false, right = false, insideH = false, insideV = false;
+    bool clearAll = false;
+
+    if (borderVal.isString()) {
+        const QString b = borderVal.toString().trimmed().toLower();
+        if (b == QStringLiteral("none") || b == QStringLiteral("nil")) {
+            clearAll = true;
+        } else if (b == QStringLiteral("box") || b == QStringLiteral("all")) {
+            top = bottom = left = right = true;
+            if (isTable) insideH = insideV = true;
+        } else if (b == QStringLiteral("left")) {
+            left = true;
+            sz = 18;
+            space = isTable ? 0 : 8;
+        } else if (b == QStringLiteral("bottom")) {
+            bottom = true;
+        } else if (b == QStringLiteral("top")) {
+            top = true;
+        } else if (b == QStringLiteral("right")) {
+            right = true;
+        } else {
+            style = normBorderStyleStr(b, QStringLiteral("single"));
+            top = bottom = left = right = true;
+            if (isTable) insideH = insideV = true;
+        }
+    } else if (borderVal.isObject()) {
+        const QJsonObject bo = borderVal.toObject();
+        style = normBorderStyleStr(bo.value(QStringLiteral("style")).toString(), QStringLiteral("single"));
+        if (style == QStringLiteral("none")) clearAll = true;
+        const QString c = normColorHex(bo.value(QStringLiteral("color")).toString(), false);
+        if (!c.isEmpty() && c != QStringLiteral("auto")) color = c;
+        if (bo.contains(QStringLiteral("size_pt"))) {
+            sz = qBound(2, qRound(bo.value(QStringLiteral("size_pt")).toDouble(0.75) * 8.0), 96);
+        }
+        if (bo.contains(QStringLiteral("space_pt"))) {
+            space = qBound(0, qRound(bo.value(QStringLiteral("space_pt")).toDouble(isTable ? 0.0 : 4.0)), 31);
+        }
+        const QJsonValue sv = bo.value(QStringLiteral("sides"));
+        if (sv.isArray()) {
+            for (const QJsonValue &item : sv.toArray()) {
+                const QString s = item.toString().trimmed().toLower();
+                if (s == QStringLiteral("top")) top = true;
+                else if (s == QStringLiteral("bottom")) bottom = true;
+                else if (s == QStringLiteral("left")) left = true;
+                else if (s == QStringLiteral("right")) right = true;
+                else if (s == QStringLiteral("all") || s == QStringLiteral("box")) {
+                    top = bottom = left = right = true;
+                    if (isTable) insideH = insideV = true;
+                }
+            }
+        } else if (sv.isString()) {
+            const QString s = sv.toString().trimmed().toLower();
+            if (s == QStringLiteral("top")) top = true;
+            else if (s == QStringLiteral("bottom")) bottom = true;
+            else if (s == QStringLiteral("left")) left = true;
+            else if (s == QStringLiteral("right")) right = true;
+            else {
+                top = bottom = left = right = true;
+                if (isTable) insideH = insideV = true;
+            }
+        } else {
+            top = bottom = left = right = true;
+            if (isTable) insideH = insideV = true;
+        }
+    } else {
+        return false;
+    }
+
+    QDomElement bdr = upsertOrderedChild(dom, parent, bordersTag, parentOrder);
+    while (bdr.hasChildNodes()) bdr.removeChild(bdr.firstChild());
+    auto addEdge = [&](const QString &edgeTag, const QString &val, int edgeSz) {
+        QDomElement e = dom.createElement(edgeTag);
+        e.setAttribute(QStringLiteral("w:val"), val);
+        e.setAttribute(QStringLiteral("w:sz"), QString::number(val == QStringLiteral("none") ? 0 : edgeSz));
+        e.setAttribute(QStringLiteral("w:space"), QString::number(val == QStringLiteral("none") ? 0 : space));
+        e.setAttribute(QStringLiteral("w:color"), val == QStringLiteral("none") ? QStringLiteral("auto") : color);
+        bdr.appendChild(e);
+    };
+    if (clearAll) {
+        for (const QString &t : {QStringLiteral("w:top"), QStringLiteral("w:left"), QStringLiteral("w:bottom"), QStringLiteral("w:right")}) {
+            addEdge(t, QStringLiteral("none"), 0);
+        }
+        if (isTable) {
+            addEdge(QStringLiteral("w:insideH"), QStringLiteral("none"), 0);
+            addEdge(QStringLiteral("w:insideV"), QStringLiteral("none"), 0);
+        }
+        return true;
+    }
+    if (top) addEdge(QStringLiteral("w:top"), style, sz);
+    if (left) addEdge(QStringLiteral("w:left"), style, sz);
+    if (bottom) addEdge(QStringLiteral("w:bottom"), style, sz);
+    if (right) addEdge(QStringLiteral("w:right"), style, sz);
+    if (insideH) addEdge(QStringLiteral("w:insideH"), style, qMax(2, sz / 2));
+    if (insideV) addEdge(QStringLiteral("w:insideV"), style, qMax(2, sz / 2));
+    return top || left || bottom || right || insideH || insideV;
+}
+
+bool applyParagraphStylePatch(QDomDocument &dom,
+                              QDomElement &pElem,
+                              const QJsonObject &styleObj,
+                              const HostHeadingStyles &hostStyles)
+{
+    if (pElem.isNull()) return false;
+    bool changed = false;
+
+    if (hasParagraphStyleKeys(styleObj)) {
+        QDomElement pPr = ensureFirstChildElement(dom, pElem, QStringLiteral("w:pPr"));
+        if (styleObj.contains(QStringLiteral("style"))) {
+            QString stId = styleObj.value(QStringLiteral("style")).toString().trimmed();
+            static const QRegularExpression reH(QStringLiteral("^Heading(\\d)$"), QRegularExpression::CaseInsensitiveOption);
+            const auto mh = reH.match(stId);
+            if (mh.hasMatch()) {
+                const QString mapped = hostStyles.levelToStyleId.value(mh.captured(1).toInt());
+                if (!mapped.isEmpty()) stId = mapped;
+            }
+            if (!stId.isEmpty()) {
+                upsertOrderedChild(dom, pPr, QStringLiteral("w:pStyle"), kPPrOrder())
+                    .setAttribute(QStringLiteral("w:val"), stId);
+                changed = true;
+            }
+        }
+        auto applyPBool = [&](const char *key, const QString &tag) {
+            const QString k = QLatin1String(key);
+            if (!styleObj.contains(k) || !styleObj.value(k).isBool()) return;
+            if (styleObj.value(k).toBool()) {
+                upsertOrderedChild(dom, pPr, tag, kPPrOrder()).removeAttribute(QStringLiteral("w:val"));
+            } else {
+                removeChildTag(pPr, tag);
+            }
+            changed = true;
+        };
+        applyPBool("keep_next", QStringLiteral("w:keepNext"));
+        applyPBool("keep_lines", QStringLiteral("w:keepLines"));
+        applyPBool("page_break_before", QStringLiteral("w:pageBreakBefore"));
+
+        if (styleObj.contains(QStringLiteral("border"))) {
+            if (applyBordersToParent(dom, pPr, QStringLiteral("w:pBdr"), styleObj.value(QStringLiteral("border")), kPPrOrder(), false)) {
+                changed = true;
+            }
+        }
+        const QString rawShd = styleObj.contains(QStringLiteral("shading"))
+            ? styleObj.value(QStringLiteral("shading")).toString()
+            : styleObj.value(QStringLiteral("fill")).toString();
+        if (!rawShd.trimmed().isEmpty()) {
+            const QString lowShd = rawShd.trimmed().toLower();
+            if (lowShd == QStringLiteral("none") || lowShd == QStringLiteral("transparent")) {
+                removeChildTag(pPr, QStringLiteral("w:shd"));
+                changed = true;
+            } else {
+                const QString hx = normColorHex(rawShd, false);
+                if (!hx.isEmpty() && hx != QStringLiteral("auto")) {
+                    QDomElement shd = upsertOrderedChild(dom, pPr, QStringLiteral("w:shd"), kPPrOrder());
+                    shd.setAttribute(QStringLiteral("w:val"), QStringLiteral("clear"));
+                    shd.setAttribute(QStringLiteral("w:color"), QStringLiteral("auto"));
+                    shd.setAttribute(QStringLiteral("w:fill"), hx);
+                    changed = true;
+                }
+            }
+        }
+        if (styleObj.contains(QStringLiteral("space_before_pt")) ||
+            styleObj.contains(QStringLiteral("space_after_pt")) ||
+            styleObj.contains(QStringLiteral("line_spacing"))) {
+            QDomElement sp = upsertOrderedChild(dom, pPr, QStringLiteral("w:spacing"), kPPrOrder());
+            if (styleObj.contains(QStringLiteral("space_before_pt"))) {
+                sp.setAttribute(QStringLiteral("w:before"), QString::number(qMax(0, ptToDxa(styleObj.value(QStringLiteral("space_before_pt")).toDouble(0.0)))));
+            }
+            if (styleObj.contains(QStringLiteral("space_after_pt"))) {
+                sp.setAttribute(QStringLiteral("w:after"), QString::number(qMax(0, ptToDxa(styleObj.value(QStringLiteral("space_after_pt")).toDouble(0.0)))));
+            }
+            if (styleObj.contains(QStringLiteral("line_spacing"))) {
+                const int lineTw = qBound(160, qRound(styleObj.value(QStringLiteral("line_spacing")).toDouble(1.15) * 240.0), 720);
+                sp.setAttribute(QStringLiteral("w:line"), QString::number(lineTw));
+                sp.setAttribute(QStringLiteral("w:lineRule"), QStringLiteral("auto"));
+            }
+            changed = true;
+        }
+        if (styleObj.contains(QStringLiteral("indent_left_mm")) ||
+            styleObj.contains(QStringLiteral("indent_right_mm")) ||
+            styleObj.contains(QStringLiteral("indent_first_line_mm")) ||
+            styleObj.contains(QStringLiteral("hanging_indent_mm"))) {
+            QDomElement ind = upsertOrderedChild(dom, pPr, QStringLiteral("w:ind"), kPPrOrder());
+            if (styleObj.contains(QStringLiteral("indent_left_mm"))) {
+                ind.setAttribute(QStringLiteral("w:left"), QString::number(qMax(0, mmToDxa(styleObj.value(QStringLiteral("indent_left_mm")).toDouble(0.0)))));
+            }
+            if (styleObj.contains(QStringLiteral("indent_right_mm"))) {
+                ind.setAttribute(QStringLiteral("w:right"), QString::number(qMax(0, mmToDxa(styleObj.value(QStringLiteral("indent_right_mm")).toDouble(0.0)))));
+            }
+            if (styleObj.contains(QStringLiteral("hanging_indent_mm"))) {
+                ind.removeAttribute(QStringLiteral("w:firstLine"));
+                ind.setAttribute(QStringLiteral("w:hanging"), QString::number(qMax(0, mmToDxa(styleObj.value(QStringLiteral("hanging_indent_mm")).toDouble(0.0)))));
+            } else if (styleObj.contains(QStringLiteral("indent_first_line_mm"))) {
+                ind.removeAttribute(QStringLiteral("w:hanging"));
+                ind.setAttribute(QStringLiteral("w:firstLine"), QString::number(qMax(0, mmToDxa(styleObj.value(QStringLiteral("indent_first_line_mm")).toDouble(0.0)))));
+            }
+            changed = true;
+        }
+        if (styleObj.contains(QStringLiteral("align"))) {
+            upsertOrderedChild(dom, pPr, QStringLiteral("w:jc"), kPPrOrder())
+                .setAttribute(QStringLiteral("w:val"), normParaAlign(styleObj.value(QStringLiteral("align")).toString()));
+            changed = true;
+        }
+    }
+
+    // Apply run-level style keys to all text runs inside paragraph when supplied on format_paragraphs
+    if (hasRunStyleKeys(styleObj)) {
+        // Avoid duplicating paragraph-level shading onto every run when shading/fill was meant for paragraph background
+        QJsonObject runPatch = styleObj;
+        if (hasParagraphStyleKeys(styleObj)) {
+            runPatch.remove(QStringLiteral("shading"));
+            runPatch.remove(QStringLiteral("bg_color"));
+        }
+        if (hasRunStyleKeys(runPatch)) {
+            const QDomNodeList runs = pElem.elementsByTagName(QStringLiteral("w:r"));
+            for (int ri = 0; ri < runs.count(); ++ri) {
+                QDomElement r = runs.at(ri).toElement();
+                const QString pTag = r.parentNode().toElement().tagName();
+                if (pTag == QStringLiteral("w:del")) continue;
+                if (!r.firstChildElement(QStringLiteral("w:t")).isNull()) {
+                    if (applyRunStylePatchToRun(dom, r, runPatch)) changed = true;
+                }
+            }
+        }
+    }
+    return changed;
+}
+
+bool isPureTextRunSimple(const QDomElement &r, QDomElement &tOut)
+{
+    tOut = QDomElement();
+    int tCount = 0;
+    for (QDomElement ch = r.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+        const QString tag = ch.tagName();
+        if (tag == QStringLiteral("w:rPr")) continue;
+        if (tag == QStringLiteral("w:t")) {
+            tOut = ch;
+            ++tCount;
+        } else {
+            return false;
+        }
+    }
+    return tCount == 1;
+}
+
+int formatTextInParagraph(QDomDocument &dom, QDomElement &pElem, const QJsonObject &rule, QStringList &warnings)
+{
+    if (pElem.isNull() || !hasRunStyleKeys(rule)) return 0;
+    const QString matchStr = rule.value(QStringLiteral("match")).toString();
+    const bool useRegex = rule.value(QStringLiteral("regex")).toBool(false);
+    const bool caseSensitive = rule.value(QStringLiteral("case_sensitive")).toBool(false);
+    const QJsonValue occVal = rule.value(QStringLiteral("occurrence"));
+    int occIndex = -1; // -1 = all, >= 1 = 1-based match index
+    if (occVal.isDouble()) occIndex = qMax(1, occVal.toInt(1));
+    else if (occVal.isString() && occVal.toString().trimmed().compare(QStringLiteral("first"), Qt::CaseInsensitive) == 0) occIndex = 1;
+
+    int formatted = 0;
+
+    auto makeSplitRun = [&](const QDomElement &origRPr, const QString &text) {
+        QDomElement r = dom.createElement(QStringLiteral("w:r"));
+        if (!origRPr.isNull()) r.appendChild(origRPr.cloneNode(true));
+        QDomElement t = dom.createElement(QStringLiteral("w:t"));
+        t.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
+        t.appendChild(dom.createTextNode(text));
+        r.appendChild(t);
+        return r;
+    };
+
+    // Format every pure text run inside container if matchStr is empty
+    if (matchStr.isEmpty()) {
+        const QDomNodeList rList = pElem.elementsByTagName(QStringLiteral("w:r"));
+        for (int i = 0; i < rList.count(); ++i) {
+            QDomElement r = rList.at(i).toElement();
+            if (r.parentNode().toElement().tagName() == QStringLiteral("w:del")) continue;
+            QDomElement t;
+            if (!isPureTextRunSimple(r, t)) continue;
+            if (applyRunStylePatchToRun(dom, r, rule)) formatted++;
+        }
+        return formatted;
+    }
+
+    QRegularExpression rx;
+    if (useRegex) {
+        QRegularExpression::PatternOptions opts = caseSensitive ? QRegularExpression::NoPatternOption : QRegularExpression::CaseInsensitiveOption;
+        rx = QRegularExpression(matchStr, opts);
+        if (!rx.isValid()) {
+            warnings.append(QStringLiteral("format_text: некорректное регулярное выражение «%1»: %2").arg(matchStr, rx.errorString()));
+            return 0;
+        }
+    }
+
+    int globalMatchCounter = 0;
+    auto processContainer = [&](QDomElement container) {
+        // Group contiguous pure-text runs (never crossing w:del, m:oMath, w:fldChar, w:drawing, etc.)
+        QList<QList<QDomElement>> groups;
+        QList<QDomElement> cur;
+        for (QDomElement ch = container.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+            QDomElement t;
+            if (ch.tagName() == QStringLiteral("w:r") && isPureTextRunSimple(ch, t)) {
+                cur.append(ch);
+            } else {
+                if (!cur.isEmpty()) {
+                    groups.append(cur);
+                    cur.clear();
+                }
+            }
+        }
+        if (!cur.isEmpty()) groups.append(cur);
+
+        for (const QList<QDomElement> &grp : groups) {
+            struct Slice {
+                QDomElement r;
+                QString text;
+                int startOff = 0;
+                int endOff = 0;
+            };
+            QList<Slice> slices;
+            QString combined;
+            for (const QDomElement &r : grp) {
+                const QString txt = r.firstChildElement(QStringLiteral("w:t")).text();
+                const int sOff = static_cast<int>(combined.size());
+                combined += txt;
+                slices.append({r, txt, sOff, static_cast<int>(combined.size())});
+            }
+            if (combined.isEmpty()) continue;
+
+            QList<QPair<int, int>> matches; // [start, end)
+            if (useRegex) {
+                auto it = rx.globalMatch(combined);
+                while (it.hasNext()) {
+                    const auto m = it.next();
+                    if (m.capturedLength() <= 0) continue;
+                    globalMatchCounter++;
+                    if (occIndex > 0 && globalMatchCounter != occIndex) continue;
+                    matches.append({static_cast<int>(m.capturedStart()), static_cast<int>(m.capturedEnd())});
+                }
+            } else {
+                const Qt::CaseSensitivity cs = caseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive;
+                int pos = 0;
+                while (pos < combined.size()) {
+                    const int found = combined.indexOf(matchStr, pos, cs);
+                    if (found < 0) break;
+                    globalMatchCounter++;
+                    if (occIndex < 0 || globalMatchCounter == occIndex) {
+                        matches.append({found, found + matchStr.size()});
+                    }
+                    pos = found + qMax(1, matchStr.size());
+                }
+            }
+            if (matches.isEmpty()) continue;
+
+            // Process matches in reverse order so earlier slices and offsets stay intact
+            for (int mi = matches.size() - 1; mi >= 0; --mi) {
+                const int mStart = matches[mi].first;
+                const int mEnd = matches[mi].second;
+                int firstIdx = -1, lastIdx = -1;
+                for (int si = 0; si < slices.size(); ++si) {
+                    if (slices[si].endOff > mStart && slices[si].startOff < mEnd) {
+                        if (firstIdx < 0) firstIdx = si;
+                        lastIdx = si;
+                    }
+                }
+                if (firstIdx < 0 || lastIdx < 0) continue;
+
+                const QDomElement anchor = slices[firstIdx].r;
+                const QDomElement firstRPr = slices[firstIdx].r.firstChildElement(QStringLiteral("w:rPr"));
+                const QDomElement lastRPr = slices[lastIdx].r.firstChildElement(QStringLiteral("w:rPr"));
+
+                const int prefixLen = mStart - slices[firstIdx].startOff;
+                const int suffixStartInLast = mEnd - slices[lastIdx].startOff;
+                const QString prefix = prefixLen > 0 ? slices[firstIdx].text.left(prefixLen) : QString();
+                const QString suffix = suffixStartInLast < slices[lastIdx].text.size()
+                    ? slices[lastIdx].text.mid(suffixStartInLast)
+                    : QString();
+
+                QDomElement newPrefixRun;
+                if (!prefix.isEmpty()) {
+                    newPrefixRun = makeSplitRun(firstRPr, prefix);
+                    container.insertBefore(newPrefixRun, anchor);
+                }
+
+                // Styled run piece(s) preserving each spanned run's original rPr!
+                for (int si = firstIdx; si <= lastIdx; ++si) {
+                    const int segStart = (si == firstIdx) ? prefixLen : 0;
+                    const int segEnd = (si == lastIdx) ? suffixStartInLast : slices[si].text.size();
+                    const QString segText = slices[si].text.mid(segStart, segEnd - segStart);
+                    if (segText.isEmpty()) continue;
+                    const QDomElement segRPr = slices[si].r.firstChildElement(QStringLiteral("w:rPr"));
+                    QDomElement segRun = makeSplitRun(segRPr, segText);
+                    if (applyRunStylePatchToRun(dom, segRun, rule)) formatted++;
+                    container.insertBefore(segRun, anchor);
+                }
+
+                if (!suffix.isEmpty()) {
+                    container.insertBefore(makeSplitRun(lastRPr, suffix), anchor);
+                }
+                for (int si = firstIdx; si <= lastIdx; ++si) {
+                    container.removeChild(slices[si].r);
+                }
+
+                if (!prefix.isEmpty()) {
+                    slices[firstIdx].r = newPrefixRun;
+                    slices[firstIdx].text = prefix;
+                    slices[firstIdx].endOff = slices[firstIdx].startOff + prefix.size();
+                } else {
+                    slices[firstIdx].endOff = slices[firstIdx].startOff;
+                }
+                for (int si = firstIdx + 1; si <= lastIdx; ++si) {
+                    slices[si].endOff = slices[si].startOff;
+                }
+            }
+        }
+    };
+
+    processContainer(pElem);
+    std::function<void(const QDomElement &)> visitInline = [&](const QDomElement &parent) {
+        for (QDomElement ch = parent.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+            const QString tag = ch.tagName();
+            if (tag == QStringLiteral("w:hyperlink")) {
+                processContainer(ch);
+                visitInline(ch);
+            } else if (tag == QStringLiteral("w:sdt")) {
+                QDomElement sc = ch.firstChildElement(QStringLiteral("w:sdtContent"));
+                if (!sc.isNull() && sc.firstChildElement(QStringLiteral("w:p")).isNull()) {
+                    processContainer(sc);
+                    visitInline(sc);
+                }
+            }
+        }
+    };
+    visitInline(pElem);
+    return formatted;
+}
+
+QList<QDomElement> collectTargetParagraphsForRule(const QDomElement &body,
+                                                  const QDomDocument &dom,
+                                                  const QJsonObject &rule,
+                                                  bool isMainBody)
+{
+    QList<QDomElement> targets;
+    if (!isMainBody) {
+        const QDomNodeList ps = dom.elementsByTagName(QStringLiteral("w:p"));
+        for (int i = 0; i < ps.count(); ++i) targets.append(ps.at(i).toElement());
+        return targets;
+    }
+    if (body.isNull()) return targets;
+
+    const QList<QDomElement> elems = directBodyElements(body);
+    const QList<QDomElement> tbls = AiWordProEngine::collectIndexedTables(body);
+
+    const bool hasElemIdx = rule.contains(QStringLiteral("element_index")) || rule.contains(QStringLiteral("element_indices"));
+    const bool hasTblIdx = rule.contains(QStringLiteral("table_index"));
+    const QString pMatch = rule.value(QStringLiteral("paragraph_match")).toString().trimmed();
+
+    if (hasTblIdx) {
+        const int tIdx = rule.value(QStringLiteral("table_index")).toInt(-1);
+        if (tIdx >= 0 && tIdx < tbls.size()) {
+            QDomElement tbl = tbls[tIdx];
+            const bool hasRow = rule.contains(QStringLiteral("row"));
+            const bool hasCol = rule.contains(QStringLiteral("col"));
+            const int targetRow = rule.value(QStringLiteral("row")).toInt(-1);
+            const int targetCol = rule.value(QStringLiteral("col")).toInt(-1);
+            int r = 0;
+            for (QDomElement tr = tbl.firstChildElement(QStringLiteral("w:tr")); !tr.isNull(); tr = tr.nextSiblingElement(QStringLiteral("w:tr")), ++r) {
+                if (hasRow && r != targetRow) continue;
+                if (hasCol) {
+                    QDomElement tc = findCellAtVisualCol(tr, targetCol);
+                    if (!tc.isNull()) {
+                        const QDomNodeList ps = tc.elementsByTagName(QStringLiteral("w:p"));
+                        for (int pi = 0; pi < ps.count(); ++pi) targets.append(ps.at(pi).toElement());
+                    }
+                } else {
+                    const QDomNodeList ps = tr.elementsByTagName(QStringLiteral("w:p"));
+                    for (int pi = 0; pi < ps.count(); ++pi) targets.append(ps.at(pi).toElement());
+                }
+            }
+        }
+        return targets;
+    }
+
+    if (hasElemIdx) {
+        QSet<int> idxs;
+        if (rule.contains(QStringLiteral("element_index"))) idxs.insert(rule.value(QStringLiteral("element_index")).toInt(-1));
+        for (const QJsonValue &iv : rule.value(QStringLiteral("element_indices")).toArray()) idxs.insert(iv.toInt(-1));
+        for (int i = 0; i < elems.size(); ++i) {
+            if (!idxs.contains(i)) continue;
+            if (elems[i].tagName() == QStringLiteral("w:p")) {
+                targets.append(elems[i]);
+            } else {
+                const QDomNodeList ps = elems[i].elementsByTagName(QStringLiteral("w:p"));
+                for (int pi = 0; pi < ps.count(); ++pi) targets.append(ps.at(pi).toElement());
+            }
+        }
+        return targets;
+    }
+
+    const QDomNodeList allPs = body.elementsByTagName(QStringLiteral("w:p"));
+    for (int i = 0; i < allPs.count(); ++i) {
+        QDomElement p = allPs.at(i).toElement();
+        if (p.parentNode().toElement().tagName() == QStringLiteral("w:del")) continue;
+        if (!pMatch.isEmpty() && !extractElemText(p).contains(pMatch, Qt::CaseInsensitive)) continue;
+        targets.append(p);
+    }
+    return targets;
+}
+
+QByteArray buildHeaderOrFooterXmlPart(bool isHeader,
+                                      const QString &text,
+                                      bool includePageNumbers,
+                                      const QString &align,
+                                      const QString &fontName,
+                                      int halfPtSize,
+                                      const QString &color)
+{
+    auto esc = [](QString s) {
+        s.replace(QLatin1Char('&'), QStringLiteral("&amp;"));
+        s.replace(QLatin1Char('<'), QStringLiteral("&lt;"));
+        s.replace(QLatin1Char('>'), QStringLiteral("&gt;"));
+        s.replace(QLatin1Char('"'), QStringLiteral("&quot;"));
+        return s;
+    };
+    const QString rootTag = isHeader ? QStringLiteral("w:hdr") : QStringLiteral("w:ftr");
+    const QString effFont = esc(fontName.isEmpty() ? QStringLiteral("Times New Roman") : fontName);
+    const QString effCol = (!color.isEmpty() && color != QStringLiteral("auto"))
+        ? QStringLiteral("<w:color w:val=\"%1\"/>").arg(esc(color))
+        : QString();
+    const QString rPr = QStringLiteral("<w:rPr><w:rFonts w:ascii=\"%1\" w:hAnsi=\"%1\" w:cs=\"%1\"/>%2<w:sz w:val=\"%3\"/><w:szCs w:val=\"%3\"/></w:rPr>")
+        .arg(effFont, effCol).arg(qBound(12, halfPtSize, 48));
+    QString inner;
+    if (!text.trimmed().isEmpty()) {
+        inner += QStringLiteral("<w:r>%1<w:t xml:space=\"preserve\">%2</w:t></w:r>").arg(rPr, esc(text.trimmed()));
+    }
+    if (includePageNumbers) {
+        if (!inner.isEmpty()) inner += QStringLiteral("<w:r>%1<w:t xml:space=\"preserve\">   |   </w:t></w:r>").arg(rPr);
+        inner += QStringLiteral(
+            "<w:r>%1<w:fldChar w:fldCharType=\"begin\"/></w:r>"
+            "<w:r>%1<w:instrText xml:space=\"preserve\"> PAGE </w:instrText></w:r>"
+            "<w:r>%1<w:fldChar w:fldCharType=\"separate\"/></w:r>"
+            "<w:r>%1<w:t>1</w:t></w:r>"
+            "<w:r>%1<w:fldChar w:fldCharType=\"end\"/></w:r>"
+            "<w:r>%1<w:t xml:space=\"preserve\"> / </w:t></w:r>"
+            "<w:r>%1<w:fldChar w:fldCharType=\"begin\"/></w:r>"
+            "<w:r>%1<w:instrText xml:space=\"preserve\"> NUMPAGES </w:instrText></w:r>"
+            "<w:r>%1<w:fldChar w:fldCharType=\"separate\"/></w:r>"
+            "<w:r>%1<w:t>1</w:t></w:r>"
+            "<w:r>%1<w:fldChar w:fldCharType=\"end\"/></w:r>").arg(rPr);
+    }
+    return QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<%1 xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" "
+        "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+        "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/><w:jc w:val=\"%2\"/></w:pPr>%3</w:p></%1>")
+        .arg(rootTag, normParaAlign(align, QStringLiteral("center")), inner).toUtf8();
+}
+
 bool prepareDocxFromSource(const QString &srcPath,
                            const QString &uid,
                            QString &outDocxPath,
@@ -591,6 +1655,114 @@ QJsonObject AiWordProEngine::inspectWordStructure(const QJsonObject &args)
         return makeError(QStringLiteral("Анализ структуры Word остановлен пользователем."));
     }
 
+    const bool includeFormatting = args.value(QStringLiteral("include_formatting")).toBool(false);
+    QString defaultFontName;
+    int defaultFontHalfPt = 0;
+    QList<QJsonObject> elemFormattingByIdx;
+    if (QFileInfo::exists(docxPath)) {
+        AiOoxmlWorkDir inspWork(QStringLiteral("wp_insp_fmt"));
+        QString unzipErr;
+        if (inspWork.isValid() && AiCadOfficeEngine::extractZipToDir(docxPath, inspWork.path(), &unzipErr)) {
+            QFile sf(inspWork.path() + QStringLiteral("/word/styles.xml"));
+            QDomDocument sdom;
+            if (sf.open(QIODevice::ReadOnly) && sdom.setContent(&sf, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+                auto pullFont = [&](const QDomElement &rPr) {
+                    if (rPr.isNull()) return;
+                    if (defaultFontName.isEmpty()) {
+                        const QDomElement rf = rPr.firstChildElement(QStringLiteral("w:rFonts"));
+                        if (!rf.isNull()) {
+                            QString fn = rf.attribute(QStringLiteral("w:ascii")).trimmed();
+                            if (fn.isEmpty()) fn = rf.attribute(QStringLiteral("w:hAnsi")).trimmed();
+                            if (!fn.isEmpty()) defaultFontName = fn;
+                        }
+                    }
+                    if (defaultFontHalfPt <= 0) {
+                        const QDomElement sz = rPr.firstChildElement(QStringLiteral("w:sz"));
+                        if (!sz.isNull()) {
+                            const int v = sz.attribute(QStringLiteral("w:val")).toInt();
+                            if (v >= 8 && v <= 144) defaultFontHalfPt = v;
+                        }
+                    }
+                };
+                const QDomNodeList sts = sdom.elementsByTagName(QStringLiteral("w:style"));
+                for (int si = 0; si < sts.count(); ++si) {
+                    const QDomElement st = sts.at(si).toElement();
+                    if (st.attribute(QStringLiteral("w:type")) != QStringLiteral("paragraph")) continue;
+                    if (st.attribute(QStringLiteral("w:styleId")).compare(QStringLiteral("Normal"), Qt::CaseInsensitive) == 0 ||
+                        st.attribute(QStringLiteral("w:default")) == QStringLiteral("1")) {
+                        pullFont(st.firstChildElement(QStringLiteral("w:rPr")));
+                    }
+                }
+                const QDomNodeList dd = sdom.elementsByTagName(QStringLiteral("w:rPrDefault"));
+                if (dd.count() > 0) pullFont(dd.at(0).toElement().firstChildElement(QStringLiteral("w:rPr")));
+            }
+            if (includeFormatting) {
+                QFile df(inspWork.path() + QStringLiteral("/word/document.xml"));
+                QDomDocument ddom;
+                if (df.open(QIODevice::ReadOnly) && ddom.setContent(&df, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+                    const QDomElement b = ddom.documentElement().firstChildElement(QStringLiteral("w:body"));
+                    const QList<QDomElement> direct = directBodyElements(b);
+                    for (const QDomElement &el : direct) {
+                        QJsonObject fo;
+                        if (el.tagName() == QStringLiteral("w:p")) {
+                            const QDomElement pPr = el.firstChildElement(QStringLiteral("w:pPr"));
+                            if (!pPr.isNull()) {
+                                const QDomElement jc = pPr.firstChildElement(QStringLiteral("w:jc"));
+                                if (!jc.isNull()) fo.insert(QStringLiteral("align"), jc.attribute(QStringLiteral("w:val")));
+                                const QDomElement pShd = pPr.firstChildElement(QStringLiteral("w:shd"));
+                                if (!pShd.isNull() && !pShd.attribute(QStringLiteral("w:fill")).isEmpty()) {
+                                    fo.insert(QStringLiteral("shading"), pShd.attribute(QStringLiteral("w:fill")));
+                                }
+                            }
+                            QStringList fonts, colors, highlights;
+                            QJsonArray sizes;
+                            bool anyBold = false, anyItalic = false, anyUnderline = false;
+                            const QDomNodeList rs = el.elementsByTagName(QStringLiteral("w:r"));
+                            for (int ri = 0; ri < rs.count(); ++ri) {
+                                const QDomElement rPr = rs.at(ri).toElement().firstChildElement(QStringLiteral("w:rPr"));
+                                if (rPr.isNull()) continue;
+                                const QDomElement rf = rPr.firstChildElement(QStringLiteral("w:rFonts"));
+                                if (!rf.isNull()) {
+                                    const QString fn = rf.attribute(QStringLiteral("w:ascii")).trimmed();
+                                    if (!fn.isEmpty() && !fonts.contains(fn)) fonts.append(fn);
+                                }
+                                const QDomElement sz = rPr.firstChildElement(QStringLiteral("w:sz"));
+                                if (!sz.isNull()) {
+                                    const double pt = sz.attribute(QStringLiteral("w:val")).toDouble() / 2.0;
+                                    if (pt > 0 && !sizes.contains(pt)) sizes.append(pt);
+                                }
+                                const QDomElement col = rPr.firstChildElement(QStringLiteral("w:color"));
+                                if (!col.isNull()) {
+                                    const QString cv = col.attribute(QStringLiteral("w:val")).trimmed();
+                                    if (!cv.isEmpty() && !colors.contains(cv)) colors.append(cv);
+                                }
+                                const QDomElement hl = rPr.firstChildElement(QStringLiteral("w:highlight"));
+                                if (!hl.isNull()) {
+                                    const QString hv = hl.attribute(QStringLiteral("w:val")).trimmed();
+                                    if (!hv.isEmpty() && !highlights.contains(hv)) highlights.append(hv);
+                                }
+                                const QDomElement bEl = rPr.firstChildElement(QStringLiteral("w:b"));
+                                if (!bEl.isNull() && bEl.attribute(QStringLiteral("w:val")) != QStringLiteral("0")) anyBold = true;
+                                const QDomElement iEl = rPr.firstChildElement(QStringLiteral("w:i"));
+                                if (!iEl.isNull() && iEl.attribute(QStringLiteral("w:val")) != QStringLiteral("0")) anyItalic = true;
+                                const QDomElement uEl = rPr.firstChildElement(QStringLiteral("w:u"));
+                                if (!uEl.isNull() && uEl.attribute(QStringLiteral("w:val")) != QStringLiteral("none")) anyUnderline = true;
+                            }
+                            if (!fonts.isEmpty()) fo.insert(QStringLiteral("fonts"), QJsonArray::fromStringList(fonts));
+                            if (!sizes.isEmpty()) fo.insert(QStringLiteral("font_sizes_pt"), sizes);
+                            if (!colors.isEmpty()) fo.insert(QStringLiteral("colors"), QJsonArray::fromStringList(colors));
+                            if (!highlights.isEmpty()) fo.insert(QStringLiteral("highlights"), QJsonArray::fromStringList(highlights));
+                            if (anyBold) fo.insert(QStringLiteral("bold"), true);
+                            if (anyItalic) fo.insert(QStringLiteral("italic"), true);
+                            if (anyUnderline) fo.insert(QStringLiteral("underline"), true);
+                        }
+                        elemFormattingByIdx.append(fo);
+                    }
+                }
+            }
+        }
+    }
+
     auto inspectTableModel = [](const AiWordTable &tbl, int elemIndex) -> QJsonObject {
         QJsonArray headerCells;
         QJsonArray sampleRows;
@@ -718,6 +1890,9 @@ QJsonObject AiWordProEngine::inspectWordStructure(const QJsonObject &args)
         }
 
         if (elementsJson.size() < maxElements) {
+            if (includeFormatting && i < elemFormattingByIdx.size() && !elemFormattingByIdx[i].isEmpty()) {
+                item.insert(QStringLiteral("formatting"), elemFormattingByIdx[i]);
+            }
             elementsJson.append(item);
         }
     }
@@ -776,6 +1951,8 @@ QJsonObject AiWordProEngine::inspectWordStructure(const QJsonObject &args)
         {"elements", elementsJson},
         {"elements_truncated", bodyBlocks.size() > elementsJson.size()}
     };
+    if (!defaultFontName.isEmpty()) res.insert(QStringLiteral("default_font"), defaultFontName);
+    if (defaultFontHalfPt > 0) res.insert(QStringLiteral("default_font_size_pt"), defaultFontHalfPt / 2.0);
     if (!docPropsJson.isEmpty()) res.insert("doc_properties", docPropsJson);
     if (!sdtJson.isEmpty()) res.insert("content_controls", sdtJson);
     if (!commentsJson.isEmpty()) res.insert("existing_comments", commentsJson);
@@ -1433,13 +2610,109 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
                             break;
                         }
                     }
-                    if (!hasTextField) {
-                        stats.warnings.append(QStringLiteral("edit_table_cells: не указано поле text для ячейки (%1,%2) таблицы #%3 — ячейка не изменена.")
+                    const bool hasRunsArr = co.value(QStringLiteral("runs")).isArray() && !co.value(QStringLiteral("runs")).toArray().isEmpty();
+                    const bool hasStyleOnly = hasCellStyleKeys(co);
+                    if (!hasTextField && !hasRunsArr && !hasStyleOnly) {
+                        stats.warnings.append(QStringLiteral("edit_table_cells: не указано поле text/runs или параметры стиля для ячейки (%1,%2) таблицы #%3 — ячейка не изменена.")
                                                   .arg(row).arg(col).arg(tIdx));
                         done = true;
                         break;
                     }
-                    setCellTextPreservingStyle(docDom, tc, newCellText);
+                    if (hasRunsArr) {
+                        // Replace cell text with styled runs preserving existing <w:tcPr> and first <w:pPr>
+                        QDomElement firstP = tc.firstChildElement(QStringLiteral("w:p"));
+                        QDomElement tplPPr = firstP.isNull() ? QDomElement() : firstP.firstChildElement(QStringLiteral("w:pPr")).cloneNode(true).toElement();
+                        QDomElement tplRPr = (!firstP.isNull() && !firstP.firstChildElement(QStringLiteral("w:r")).isNull())
+                            ? firstP.firstChildElement(QStringLiteral("w:r")).firstChildElement(QStringLiteral("w:rPr")).cloneNode(true).toElement()
+                            : QDomElement();
+                        QList<QDomNode> toRem;
+                        for (QDomNode n = tc.firstChild(); !n.isNull(); n = n.nextSibling()) {
+                            if (n.isElement() && n.toElement().tagName() == QStringLiteral("w:tcPr")) continue;
+                            toRem.append(n);
+                        }
+                        for (const QDomNode &n : toRem) tc.removeChild(n);
+                        QDomElement np = docDom.createElement(QStringLiteral("w:p"));
+                        if (!tplPPr.isNull()) np.appendChild(tplPPr);
+                        for (const QJsonValue &rv : co.value(QStringLiteral("runs")).toArray()) {
+                            QDomElement nr = docDom.createElement(QStringLiteral("w:r"));
+                            if (!tplRPr.isNull()) nr.appendChild(tplRPr.cloneNode(true));
+                            QString rTxt;
+                            if (rv.isObject()) {
+                                const QJsonObject ro = rv.toObject();
+                                rTxt = ro.value(QStringLiteral("text")).toVariant().toString();
+                                applyRunStylePatchToRun(docDom, nr, ro);
+                            } else {
+                                rTxt = rv.toVariant().toString();
+                            }
+                            QDomElement nt = docDom.createElement(QStringLiteral("w:t"));
+                            nt.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
+                            nt.appendChild(docDom.createTextNode(rTxt));
+                            nr.appendChild(nt);
+                            np.appendChild(nr);
+                        }
+                        tc.appendChild(np);
+                    } else if (hasTextField) {
+                        setCellTextPreservingStyle(docDom, tc, newCellText);
+                    }
+
+                    // Cell-level <w:tcPr> formatting: fill/shading, v_align, borders
+                    if (co.contains(QStringLiteral("fill")) || co.contains(QStringLiteral("shading")) ||
+                        co.contains(QStringLiteral("v_align")) || co.contains(QStringLiteral("borders"))) {
+                        QDomElement tcPr = ensureFirstChildElement(docDom, tc, QStringLiteral("w:tcPr"));
+                        const QString rawFill = co.contains(QStringLiteral("fill"))
+                            ? co.value(QStringLiteral("fill")).toString()
+                            : co.value(QStringLiteral("shading")).toString();
+                        if (!rawFill.trimmed().isEmpty()) {
+                            const QString lf = rawFill.trimmed().toLower();
+                            if (lf == QStringLiteral("none") || lf == QStringLiteral("transparent")) {
+                                removeChildTag(tcPr, QStringLiteral("w:shd"));
+                            } else {
+                                const QString hx = normColorHex(rawFill, false);
+                                if (!hx.isEmpty() && hx != QStringLiteral("auto")) {
+                                    QDomElement shd = upsertOrderedChild(docDom, tcPr, QStringLiteral("w:shd"), kTcPrOrder());
+                                    shd.setAttribute(QStringLiteral("w:val"), QStringLiteral("clear"));
+                                    shd.setAttribute(QStringLiteral("w:color"), QStringLiteral("auto"));
+                                    shd.setAttribute(QStringLiteral("w:fill"), hx);
+                                }
+                            }
+                        }
+                        if (co.contains(QStringLiteral("v_align"))) {
+                            const QString va = co.value(QStringLiteral("v_align")).toString().trimmed().toLower();
+                            if (va == QStringLiteral("top") || va == QStringLiteral("center") || va == QStringLiteral("bottom")) {
+                                upsertOrderedChild(docDom, tcPr, QStringLiteral("w:vAlign"), kTcPrOrder())
+                                    .setAttribute(QStringLiteral("w:val"), va);
+                            }
+                        }
+                        if (co.contains(QStringLiteral("borders"))) {
+                            applyBordersToParent(docDom, tcPr, QStringLiteral("w:tcBorders"), co.value(QStringLiteral("borders")), kTcPrOrder(), false);
+                        }
+                    }
+
+                    // Paragraph alignment inside cell
+                    if (co.contains(QStringLiteral("align"))) {
+                        const QString al = normParaAlign(co.value(QStringLiteral("align")).toString());
+                        const QDomNodeList cps = tc.elementsByTagName(QStringLiteral("w:p"));
+                        for (int pi = 0; pi < cps.count(); ++pi) {
+                            QDomElement cp = cps.at(pi).toElement();
+                            QDomElement pPr = ensureFirstChildElement(docDom, cp, QStringLiteral("w:pPr"));
+                            upsertOrderedChild(docDom, pPr, QStringLiteral("w:jc"), kPPrOrder())
+                                .setAttribute(QStringLiteral("w:val"), al);
+                        }
+                    }
+
+                    // Run-level formatting applied to all runs in cell (unless explicit runs[] already styled individually)
+                    if (!hasRunsArr && hasRunStyleKeys(co)) {
+                        QJsonObject runPatch = co;
+                        runPatch.remove(QStringLiteral("shading"));
+                        runPatch.remove(QStringLiteral("bg_color"));
+                        if (hasRunStyleKeys(runPatch)) {
+                            const QDomNodeList crs = tc.elementsByTagName(QStringLiteral("w:r"));
+                            for (int ri = 0; ri < crs.count(); ++ri) {
+                                QDomElement cr = crs.at(ri).toElement();
+                                applyRunStylePatchToRun(docDom, cr, runPatch);
+                            }
+                        }
+                    }
                     stats.cellsEdited++;
                     done = true;
                 }
@@ -1758,6 +3031,292 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
     if (!commentsArr.isEmpty()) {
         const QString author = args.value("author").toString(QStringLiteral("ИИ-Инженер"));
         stats.commentsAdded = applyCommentsToWorkDir(workDir, docDom, commentsArr, author, stats.warnings);
+    }
+
+    // 11. Universal in-place table formatting: format_table: [{table_index, borders?, border_style?, border_color?, border_size_pt?, header_fill?, header_text_color?, stripe_fill?, font_name?, font_size_pt?, color?, align?, cell_padding_mm?}]
+    const QJsonArray fmtTables = asArrayOrSingleObject(args.value(QStringLiteral("format_table")));
+    if (!fmtTables.isEmpty()) {
+        const QList<QDomElement> tbls = collectIndexedTables(body);
+        for (const QJsonValue &tv : fmtTables) {
+            const QJsonObject to = tv.toObject();
+            const int tIdx = to.value(QStringLiteral("table_index")).toInt(0);
+            if (tIdx < 0 || tIdx >= tbls.size()) {
+                stats.warnings.append(QStringLiteral("format_table: table_index=%1 вне диапазона (0..%2)").arg(tIdx).arg(tbls.size() - 1));
+                continue;
+            }
+            QDomElement tbl = tbls[tIdx];
+            QDomElement tblPr = ensureFirstChildElement(docDom, tbl, QStringLiteral("w:tblPr"));
+            bool tblChanged = false;
+
+            if (to.contains(QStringLiteral("align"))) {
+                upsertOrderedChild(docDom, tblPr, QStringLiteral("w:jc"), kTblPrOrder())
+                    .setAttribute(QStringLiteral("w:val"), normParaAlign(to.value(QStringLiteral("align")).toString()));
+                tblChanged = true;
+            }
+            if (to.contains(QStringLiteral("borders")) || to.contains(QStringLiteral("border_style")) ||
+                to.contains(QStringLiteral("border_color")) || to.contains(QStringLiteral("border_size_pt"))) {
+                QJsonValue bVal = to.value(QStringLiteral("borders"));
+                if (bVal.isUndefined() || bVal.isNull()) {
+                    bVal = QJsonObject{
+                        {QStringLiteral("style"), to.value(QStringLiteral("border_style")).toString(QStringLiteral("single"))},
+                        {QStringLiteral("color"), to.value(QStringLiteral("border_color")).toString(QStringLiteral("000000"))},
+                        {QStringLiteral("size_pt"), to.contains(QStringLiteral("border_size_pt")) ? to.value(QStringLiteral("border_size_pt")).toDouble(0.75) : 0.75},
+                        {QStringLiteral("sides"), QStringLiteral("all")}
+                    };
+                }
+                if (applyBordersToParent(docDom, tblPr, QStringLiteral("w:tblBorders"), bVal, kTblPrOrder(), true)) {
+                    tblChanged = true;
+                }
+            }
+            if (to.contains(QStringLiteral("cell_padding_mm"))) {
+                const int padTw = qMax(0, mmToDxa(to.value(QStringLiteral("cell_padding_mm")).toDouble(1.5)));
+                QDomElement mar = upsertOrderedChild(docDom, tblPr, QStringLiteral("w:tblCellMar"), kTblPrOrder());
+                while (mar.hasChildNodes()) mar.removeChild(mar.firstChild());
+                for (const QString &side : {QStringLiteral("w:top"), QStringLiteral("w:left"), QStringLiteral("w:bottom"), QStringLiteral("w:right")}) {
+                    QDomElement s = docDom.createElement(side);
+                    s.setAttribute(QStringLiteral("w:w"), QString::number(padTw));
+                    s.setAttribute(QStringLiteral("w:type"), QStringLiteral("dxa"));
+                    mar.appendChild(s);
+                }
+                tblChanged = true;
+            }
+
+            const QString hdrFill = normColorHex(to.value(QStringLiteral("header_fill")).toString(), false);
+            const QString hdrTextCol = normColorHex(to.value(QStringLiteral("header_text_color")).toString(), false);
+            const QString stripeFill = normColorHex(to.value(QStringLiteral("stripe_fill")).toString(), false);
+            QJsonObject cellRunPatch;
+            for (const char *rk : {"font_name", "font", "font_size_pt", "color", "text_color", "bold", "italic", "underline"}) {
+                const QString k = QLatin1String(rk);
+                if (to.contains(k)) cellRunPatch.insert(k, to.value(k));
+            }
+
+            if (!hdrFill.isEmpty() || !hdrTextCol.isEmpty() || !stripeFill.isEmpty() || !cellRunPatch.isEmpty()) {
+                int rIdx = 0;
+                for (QDomElement tr = tbl.firstChildElement(QStringLiteral("w:tr")); !tr.isNull(); tr = tr.nextSiblingElement(QStringLiteral("w:tr")), ++rIdx) {
+                    const bool isHdr = (rIdx == 0) || !tr.firstChildElement(QStringLiteral("w:trPr")).firstChildElement(QStringLiteral("w:tblHeader")).isNull();
+                    const bool isStripe = !isHdr && !stripeFill.isEmpty() && ((rIdx - 1) % 2 == 1);
+                    const QString rowFill = isHdr ? hdrFill : (isStripe ? stripeFill : QString());
+                    for (QDomElement tc = tr.firstChildElement(QStringLiteral("w:tc")); !tc.isNull(); tc = tc.nextSiblingElement(QStringLiteral("w:tc"))) {
+                        if (!rowFill.isEmpty() && rowFill != QStringLiteral("auto")) {
+                            QDomElement tcPr = ensureFirstChildElement(docDom, tc, QStringLiteral("w:tcPr"));
+                            QDomElement shd = upsertOrderedChild(docDom, tcPr, QStringLiteral("w:shd"), kTcPrOrder());
+                            shd.setAttribute(QStringLiteral("w:val"), QStringLiteral("clear"));
+                            shd.setAttribute(QStringLiteral("w:color"), QStringLiteral("auto"));
+                            shd.setAttribute(QStringLiteral("w:fill"), rowFill);
+                            tblChanged = true;
+                        }
+                        if (!cellRunPatch.isEmpty() || (isHdr && !hdrTextCol.isEmpty())) {
+                            QJsonObject rp = cellRunPatch;
+                            if (isHdr && !hdrTextCol.isEmpty()) rp.insert(QStringLiteral("color"), hdrTextCol);
+                            const QDomNodeList crs = tc.elementsByTagName(QStringLiteral("w:r"));
+                            for (int ri = 0; ri < crs.count(); ++ri) {
+                                QDomElement cr = crs.at(ri).toElement();
+                                if (applyRunStylePatchToRun(docDom, cr, rp)) tblChanged = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (tblChanged) stats.tablesFormatted++;
+        }
+    }
+
+    // 12. Universal in-place text/run formatting: format_text: [{match?, regex?, case_sensitive?, occurrence?, element_index?, element_indices?, paragraph_match?, table_index?, row?, col?, scope?, font_name?, font_size_pt?, bold?, italic?, underline?, strike?, all_caps?, small_caps?, color?, highlight?, shading?, vert_align?, clear_formatting?}]
+    const QJsonArray fmtTextArr = asArrayOrSingleObject(args.value(QStringLiteral("format_text")));
+    if (!fmtTextArr.isEmpty()) {
+        for (const QJsonValue &rv : fmtTextArr) {
+            const QJsonObject ro = rv.toObject();
+            const QString scope = ro.value(QStringLiteral("scope")).toString(QStringLiteral("body")).trimmed().toLower();
+            int ruleHits = 0;
+            if (scope != QStringLiteral("headers_footers")) {
+                QList<QDomElement> targets = collectTargetParagraphsForRule(body, docDom, ro, true);
+                for (QDomElement &p : targets) {
+                    ruleHits += formatTextInParagraph(docDom, p, ro, stats.warnings);
+                }
+            }
+            if (scope == QStringLiteral("headers_footers") || scope == QStringLiteral("all")) {
+                QDir wDir(workDir + QStringLiteral("/word"));
+                for (const QString &hf : wDir.entryList(QStringList{QStringLiteral("header*.xml"), QStringLiteral("footer*.xml")}, QDir::Files)) {
+                    const QString fullHf = wDir.filePath(hf);
+                    QDomDocument hdom;
+                    QFile f(fullHf);
+                    if (!f.open(QIODevice::ReadOnly) || !hdom.setContent(&f, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) continue;
+                    f.close();
+                    int hfHits = 0;
+                    QList<QDomElement> hTargets = collectTargetParagraphsForRule(QDomElement(), hdom, ro, false);
+                    for (QDomElement &p : hTargets) {
+                        hfHits += formatTextInParagraph(hdom, p, ro, stats.warnings);
+                    }
+                    if (hfHits > 0 && f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                        f.write(hdom.toByteArray(-1));
+                        f.close();
+                    }
+                    ruleHits += hfHits;
+                }
+            }
+            if (ruleHits == 0) {
+                const QString m = ro.value(QStringLiteral("match")).toString().trimmed();
+                stats.warnings.append(QStringLiteral("format_text: совпадений не найдено%1.")
+                                          .arg(m.isEmpty() ? QString() : QStringLiteral(" для «%1»").arg(m.left(60))));
+            }
+            stats.textRunsFormatted += ruleHits;
+        }
+    }
+
+    // 13. Universal in-place paragraph formatting: format_paragraphs: [{element_index?, element_indices?, paragraph_match?, table_index?, row?, col?, apply_all?, align?, style?, line_spacing?, space_before_pt?, space_after_pt?, indent_left_mm?, indent_right_mm?, indent_first_line_mm?, hanging_indent_mm?, shading?, border?, keep_next?, keep_lines?, page_break_before?, font_name?, font_size_pt?, bold?, italic?, underline?, color?, highlight?}]
+    const QJsonArray fmtParasArr = asArrayOrSingleObject(args.value(QStringLiteral("format_paragraphs")));
+    if (!fmtParasArr.isEmpty()) {
+        for (const QJsonValue &pv : fmtParasArr) {
+            const QJsonObject po = pv.toObject();
+            const bool hasTarget = po.contains(QStringLiteral("element_index")) || po.contains(QStringLiteral("element_indices")) ||
+                                   po.contains(QStringLiteral("table_index")) || !po.value(QStringLiteral("paragraph_match")).toString().trimmed().isEmpty() ||
+                                   po.value(QStringLiteral("apply_all")).toBool(false);
+            if (!hasTarget) {
+                stats.warnings.append(QStringLiteral("format_paragraphs: не указан целевой элемент (element_index / paragraph_match / table_index / apply_all=true)."));
+                continue;
+            }
+            QList<QDomElement> targets = collectTargetParagraphsForRule(body, docDom, po, true);
+            for (QDomElement &p : targets) {
+                if (applyParagraphStylePatch(docDom, p, po, hostStyles)) {
+                    stats.paragraphsFormatted++;
+                }
+            }
+        }
+    }
+
+    // 14. Universal page_setup & headers_footers on existing document
+    const QJsonObject pageSetup = args.value(QStringLiteral("page_setup")).toObject();
+    if (!pageSetup.isEmpty()) {
+        QList<QDomElement> sectPrs;
+        const QDomNodeList spList = body.elementsByTagName(QStringLiteral("w:sectPr"));
+        for (int i = 0; i < spList.count(); ++i) sectPrs.append(spList.at(i).toElement());
+        if (!sectPrs.isEmpty()) {
+            const int sIdx = pageSetup.contains(QStringLiteral("section_index"))
+                ? qBound(0, pageSetup.value(QStringLiteral("section_index")).toInt(sectPrs.size() - 1), sectPrs.size() - 1)
+                : (sectPrs.size() - 1);
+            QDomElement sp = sectPrs[sIdx];
+            bool changed = false;
+
+            if (pageSetup.contains(QStringLiteral("paper_size")) || pageSetup.contains(QStringLiteral("orientation"))) {
+                QDomElement pgSz = upsertOrderedChild(docDom, sp, QStringLiteral("w:pgSz"), kSectPrOrder());
+                int w = pgSz.attribute(QStringLiteral("w:w")).toInt();
+                int h = pgSz.attribute(QStringLiteral("w:h")).toInt();
+                if (w <= 0 || h <= 0) { w = 11906; h = 16838; }
+                bool land = (pgSz.attribute(QStringLiteral("w:orient")).compare(QStringLiteral("landscape"), Qt::CaseInsensitive) == 0) || (w > h);
+                int pW = qMin(w, h), pH = qMax(w, h);
+                const QString ps = pageSetup.value(QStringLiteral("paper_size")).toString().trimmed().toUpper();
+                if (ps == QStringLiteral("A4")) { pW = 11906; pH = 16838; }
+                else if (ps == QStringLiteral("A3")) { pW = 16838; pH = 23811; }
+                else if (ps == QStringLiteral("A5")) { pW = 8391; pH = 11906; }
+                else if (ps == QStringLiteral("LETTER")) { pW = 12240; pH = 15840; }
+                else if (ps == QStringLiteral("LEGAL")) { pW = 12240; pH = 20160; }
+                const QString ori = pageSetup.value(QStringLiteral("orientation")).toString().trimmed().toLower();
+                if (ori == QStringLiteral("landscape") || ori == QStringLiteral("album")) land = true;
+                else if (ori == QStringLiteral("portrait") || ori == QStringLiteral("book")) land = false;
+                pgSz.setAttribute(QStringLiteral("w:w"), QString::number(land ? pH : pW));
+                pgSz.setAttribute(QStringLiteral("w:h"), QString::number(land ? pW : pH));
+                if (land) pgSz.setAttribute(QStringLiteral("w:orient"), QStringLiteral("landscape"));
+                else pgSz.removeAttribute(QStringLiteral("w:orient"));
+                changed = true;
+            }
+            if (pageSetup.contains(QStringLiteral("margins_mm"))) {
+                QDomElement pgMar = upsertOrderedChild(docDom, sp, QStringLiteral("w:pgMar"), kSectPrOrder());
+                const QJsonValue mv = pageSetup.value(QStringLiteral("margins_mm"));
+                if (mv.isObject()) {
+                    const QJsonObject mo = mv.toObject();
+                    if (mo.contains(QStringLiteral("top"))) pgMar.setAttribute(QStringLiteral("w:top"), QString::number(qMax(0, mmToDxa(mo.value(QStringLiteral("top")).toDouble(15.0)))));
+                    if (mo.contains(QStringLiteral("bottom"))) pgMar.setAttribute(QStringLiteral("w:bottom"), QString::number(qMax(0, mmToDxa(mo.value(QStringLiteral("bottom")).toDouble(15.0)))));
+                    if (mo.contains(QStringLiteral("left"))) pgMar.setAttribute(QStringLiteral("w:left"), QString::number(qMax(0, mmToDxa(mo.value(QStringLiteral("left")).toDouble(20.0)))));
+                    if (mo.contains(QStringLiteral("right"))) pgMar.setAttribute(QStringLiteral("w:right"), QString::number(qMax(0, mmToDxa(mo.value(QStringLiteral("right")).toDouble(10.0)))));
+                } else if (mv.isDouble()) {
+                    const QString tw = QString::number(qMax(0, mmToDxa(mv.toDouble(15.0))));
+                    pgMar.setAttribute(QStringLiteral("w:top"), tw);
+                    pgMar.setAttribute(QStringLiteral("w:bottom"), tw);
+                    pgMar.setAttribute(QStringLiteral("w:left"), tw);
+                    pgMar.setAttribute(QStringLiteral("w:right"), tw);
+                }
+                changed = true;
+            }
+            if (pageSetup.contains(QStringLiteral("columns"))) {
+                const int cols = qBound(1, pageSetup.value(QStringLiteral("columns")).toInt(1), 3);
+                QDomElement cEl = upsertOrderedChild(docDom, sp, QStringLiteral("w:cols"), kSectPrOrder());
+                cEl.setAttribute(QStringLiteral("w:num"), QString::number(cols));
+                cEl.setAttribute(QStringLiteral("w:space"), QStringLiteral("425"));
+                changed = true;
+            }
+            if (changed) stats.pageSetupUpdated++;
+        }
+    }
+
+    const QJsonObject hfCfg = args.value(QStringLiteral("headers_footers")).toObject();
+    if (!hfCfg.isEmpty()) {
+        QDomElement sp = body.firstChildElement(QStringLiteral("w:sectPr"));
+        if (sp.isNull()) {
+            sp = docDom.createElement(QStringLiteral("w:sectPr"));
+            body.appendChild(sp);
+        }
+        const QString hfFont = hfCfg.value(QStringLiteral("font_name")).toString(QStringLiteral("Times New Roman")).trimmed();
+        const int hfHalfPt = hfCfg.contains(QStringLiteral("font_size_pt"))
+            ? qBound(12, qRound(hfCfg.value(QStringLiteral("font_size_pt")).toDouble(9.0) * 2.0), 48)
+            : 18;
+        const QString hfColor = normColorHex(hfCfg.value(QStringLiteral("color")).toString(QStringLiteral("595959")), false);
+
+        auto upsertTypedSectionRef = [&](const QString &tagName, const QString &typeVal, const QString &rId) {
+            QDomElement found;
+            for (QDomElement el = sp.firstChildElement(tagName); !el.isNull(); el = el.nextSiblingElement(tagName)) {
+                if (el.attribute(QStringLiteral("w:type")).compare(typeVal, Qt::CaseInsensitive) == 0) {
+                    found = el;
+                    break;
+                }
+            }
+            if (!found.isNull()) {
+                found.setAttribute(QStringLiteral("r:id"), rId);
+                return;
+            }
+            QDomElement ref = docDom.createElement(tagName);
+            ref.setAttribute(QStringLiteral("w:type"), typeVal);
+            ref.setAttribute(QStringLiteral("r:id"), rId);
+            const int targetIdx = orderIndexOf(kSectPrOrder(), tagName);
+            for (QDomElement ch = sp.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+                if (orderIndexOf(kSectPrOrder(), ch.tagName()) > targetIdx) {
+                    sp.insertBefore(ref, ch);
+                    return;
+                }
+            }
+            sp.appendChild(ref);
+        };
+
+        if (hfCfg.contains(QStringLiteral("header_text"))) {
+            const QString hText = hfCfg.value(QStringLiteral("header_text")).toString();
+            const QString hAlign = hfCfg.value(QStringLiteral("header_align")).toString(QStringLiteral("right"));
+            const QByteArray bytes = buildHeaderOrFooterXmlPart(true, hText, false, hAlign, hfFont, hfHalfPt, hfColor);
+            const QString relName = QStringLiteral("header_ai.xml");
+            QFile hf(workDir + QStringLiteral("/word/") + relName);
+            if (hf.open(QIODevice::WriteOnly | QIODevice::Truncate)) hf.write(bytes);
+            const QString rId = ensureRelationship(workDir + QStringLiteral("/word/_rels/document.xml.rels"),
+                                                   QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"),
+                                                   relName);
+            ensureContentTypeOverride(workDir, QStringLiteral("/word/") + relName,
+                                      QStringLiteral("application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"));
+            upsertTypedSectionRef(QStringLiteral("w:headerReference"), QStringLiteral("default"), rId);
+            stats.pageSetupUpdated++;
+        }
+        if (hfCfg.contains(QStringLiteral("footer_text")) || hfCfg.value(QStringLiteral("page_numbers")).toBool(false)) {
+            const QString fText = hfCfg.value(QStringLiteral("footer_text")).toString();
+            const bool pNums = hfCfg.value(QStringLiteral("page_numbers")).toBool(false);
+            const QString fAlign = hfCfg.value(QStringLiteral("footer_align")).toString(QStringLiteral("center"));
+            const QByteArray bytes = buildHeaderOrFooterXmlPart(false, fText, pNums, fAlign, hfFont, hfHalfPt, hfColor);
+            const QString relName = QStringLiteral("footer_ai.xml");
+            QFile ff(workDir + QStringLiteral("/word/") + relName);
+            if (ff.open(QIODevice::WriteOnly | QIODevice::Truncate)) ff.write(bytes);
+            const QString rId = ensureRelationship(workDir + QStringLiteral("/word/_rels/document.xml.rels"),
+                                                   QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer"),
+                                                   relName);
+            ensureContentTypeOverride(workDir, QStringLiteral("/word/") + relName,
+                                      QStringLiteral("application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"));
+            upsertTypedSectionRef(QStringLiteral("w:footerReference"), QStringLiteral("default"), rId);
+            stats.pageSetupUpdated++;
+        }
     }
 }
 

@@ -7859,6 +7859,41 @@ cad.dim(1500, 3500, 5500, 3500, 150);
                     }
                 Assert(ink > 300, $"Expected >300 non-white pixels in rich MText PNG, got {ink}");
             }
+
+            // Regression checks for APOT3 MText formatting (\T, \W, \Q, stacked fractions, tight numeric wrap)
+            var mtT = new MText { Value = @"\T0.9;Ремонт покрытия" };
+            var mtW = new MText { Value = @"\W0.8;Устройство \W0.9;\T0.9;- Тип 3" };
+            var mtQ = new MText { Value = @"\Q15;Наклонный текст" };
+            Assert(MTextRichRenderer.NeedsRichRenderer(mtT), "NeedsRichRenderer must return true for \\T0.9;");
+            Assert(MTextRichRenderer.NeedsRichRenderer(mtW), "NeedsRichRenderer must return true for \\W0.8;");
+            Assert(MTextRichRenderer.NeedsRichRenderer(mtQ), "NeedsRichRenderer must return true for \\Q15;");
+            string plainT = DwgHelpers.GetMTextPlain(mtT);
+            string plainW = DwgHelpers.GetMTextPlain(mtW);
+            Assert(!plainT.Contains("T0.9;") && plainT == "Ремонт покрытия",
+                $"GetMTextPlain leaked \\T code: '{plainT}'");
+            Assert(!plainW.Contains("W0.8;") && !plainW.Contains("W0.9;") && !plainW.Contains("T0.9;"),
+                $"GetMTextPlain leaked \\W/\\T codes: '{plainW}'");
+            Assert(DwgHelpers.CleanMText(@"\S+0.02^-0.01;").Contains("+0.02"),
+                "CleanMText must preserve stacked fraction content");
+
+            // PdfVectorCanvas must emit Tc and reset 0 Tc when Tracking != 1.0
+            var tcBuilder = new PdfDocumentBuilder();
+            using (var tcCanvas = new PdfVectorCanvas(tcBuilder, new Box2D(0, 0, 100, 50), 100, 50, 1.0))
+            {
+                var stTc = TextRenderStyle.Default;
+                stTc.Tracking = 0.85;
+                tcCanvas.DrawText("Кол. уч.", new XY(10, 20), 3.5, 0.0, RgbColor.Black, AttachmentPointType.BottomLeft, 0.9, false, stTc);
+                string streamTxt = Encoding.ASCII.GetString(tcCanvas.BuildContentBytes());
+                Assert(streamTxt.Contains(" Tc\n") || streamTxt.Contains(" Tc\r\n"), "PdfVectorCanvas must emit Tc for tracking != 1.0");
+                Assert(streamTxt.Contains("0 Tc\n") || streamTxt.Contains("0 Tc\r\n"), "PdfVectorCanvas must reset 0 Tc after Tj");
+            }
+
+            // Tight numeric label "0.45" inside exact-fit RectangleWidth must not wrap onto 2 lines
+            var numFont = TrueTypeFontData.TryLoadSystemFont();
+            double exactNumW = TextMetrics.MeasureLineWidth("0.45", 2.5, 0.9, numFont, includeSafetyMargin: false);
+            var wrappedNum = TextMetrics.WrapTextToWidth("0.45", exactNumW * 1.04, 2.5, 0.9, numFont, includeSafetyMargin: false);
+            Assert(wrappedNum.Count == 1 && wrappedNum[0] == "0.45",
+                $"Tight numeric '0.45' wrapped unexpectedly: [{string.Join(" | ", wrappedNum)}]");
         }
 
         private static byte[] BuildSyntheticUnifontShx()

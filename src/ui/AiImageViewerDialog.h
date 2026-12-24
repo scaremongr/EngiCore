@@ -19,6 +19,7 @@ struct AICOREUI_EXPORT AiGalleryImage {
     QString sourceDwgPath;
     QString sourceLayout;
     int sourcePlotId = 0;
+    QString sourceDocumentPath;
 };
 
 class AiZoomableImageCanvas;
@@ -80,6 +81,9 @@ private:
     QPushButton *mPrevBtn = nullptr;
     QPushButton *mNextBtn = nullptr;
     QPushButton *mInteractiveEditBtn = nullptr;
+    QPushButton *mSaveBtn = nullptr;
+    QPushButton *mOpenExtBtn = nullptr;
+    QPushButton *mFolderBtn = nullptr;
     QScrollArea *mFilmstripScroll = nullptr;
     QHBoxLayout *mFilmstripLayout = nullptr;
     QList<QPushButton *> mFilmButtons;

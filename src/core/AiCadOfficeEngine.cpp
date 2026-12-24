@@ -2452,11 +2452,212 @@ static QString normalizeHexColor(QString s, bool treatWhiteAsEmpty = false)
     if (s.startsWith(QChar('#'))) s.remove(0, 1);
     const QString low = s.toLower();
     if (low.isEmpty() || low == QStringLiteral("none") || low == QStringLiteral("transparent") ||
-        (treatWhiteAsEmpty && (low == QStringLiteral("white") || low == QStringLiteral("ffffff")))) {
+        (treatWhiteAsEmpty && (low == QStringLiteral("white") || low == QStringLiteral("ffffff") ||
+                               low == QStringLiteral("fff") || low == QStringLiteral("белый")))) {
         return QString();
     }
-    static const QRegularExpression hexRe(QStringLiteral("^[0-9A-Fa-f]{6}$"));
-    return hexRe.match(s).hasMatch() ? s.toUpper() : QString();
+    if (low == QStringLiteral("auto")) return QStringLiteral("auto");
+
+    static const QHash<QString, QString> kNamedColors = {
+        {QStringLiteral("black"), QStringLiteral("000000")},
+        {QStringLiteral("черный"), QStringLiteral("000000")},
+        {QStringLiteral("чёрный"), QStringLiteral("000000")},
+        {QStringLiteral("white"), QStringLiteral("FFFFFF")},
+        {QStringLiteral("белый"), QStringLiteral("FFFFFF")},
+        {QStringLiteral("red"), QStringLiteral("FF0000")},
+        {QStringLiteral("красный"), QStringLiteral("FF0000")},
+        {QStringLiteral("darkred"), QStringLiteral("C00000")},
+        {QStringLiteral("dark_red"), QStringLiteral("C00000")},
+        {QStringLiteral("dark-red"), QStringLiteral("C00000")},
+        {QStringLiteral("темно-красный"), QStringLiteral("C00000")},
+        {QStringLiteral("тёмно-красный"), QStringLiteral("C00000")},
+        {QStringLiteral("green"), QStringLiteral("008000")},
+        {QStringLiteral("зеленый"), QStringLiteral("008000")},
+        {QStringLiteral("зелёный"), QStringLiteral("008000")},
+        {QStringLiteral("darkgreen"), QStringLiteral("006400")},
+        {QStringLiteral("dark_green"), QStringLiteral("006400")},
+        {QStringLiteral("dark-green"), QStringLiteral("006400")},
+        {QStringLiteral("темно-зеленый"), QStringLiteral("006400")},
+        {QStringLiteral("тёмно-зелёный"), QStringLiteral("006400")},
+        {QStringLiteral("blue"), QStringLiteral("0000FF")},
+        {QStringLiteral("синий"), QStringLiteral("0000FF")},
+        {QStringLiteral("darkblue"), QStringLiteral("1F4E79")},
+        {QStringLiteral("dark_blue"), QStringLiteral("1F4E79")},
+        {QStringLiteral("dark-blue"), QStringLiteral("1F4E79")},
+        {QStringLiteral("navy"), QStringLiteral("1F4E79")},
+        {QStringLiteral("темно-синий"), QStringLiteral("1F4E79")},
+        {QStringLiteral("тёмно-синий"), QStringLiteral("1F4E79")},
+        {QStringLiteral("cyan"), QStringLiteral("00B0F0")},
+        {QStringLiteral("aqua"), QStringLiteral("00B0F0")},
+        {QStringLiteral("голубой"), QStringLiteral("00B0F0")},
+        {QStringLiteral("yellow"), QStringLiteral("FFFF00")},
+        {QStringLiteral("желтый"), QStringLiteral("FFFF00")},
+        {QStringLiteral("жёлтый"), QStringLiteral("FFFF00")},
+        {QStringLiteral("orange"), QStringLiteral("ED7D31")},
+        {QStringLiteral("оранжевый"), QStringLiteral("ED7D31")},
+        {QStringLiteral("purple"), QStringLiteral("7030A0")},
+        {QStringLiteral("violet"), QStringLiteral("7030A0")},
+        {QStringLiteral("фиолетовый"), QStringLiteral("7030A0")},
+        {QStringLiteral("magenta"), QStringLiteral("FF00FF")},
+        {QStringLiteral("pink"), QStringLiteral("FF00FF")},
+        {QStringLiteral("розовый"), QStringLiteral("FF00FF")},
+        {QStringLiteral("пурпурный"), QStringLiteral("FF00FF")},
+        {QStringLiteral("gray"), QStringLiteral("808080")},
+        {QStringLiteral("grey"), QStringLiteral("808080")},
+        {QStringLiteral("серый"), QStringLiteral("808080")},
+        {QStringLiteral("lightgray"), QStringLiteral("D9D9D9")},
+        {QStringLiteral("lightgrey"), QStringLiteral("D9D9D9")},
+        {QStringLiteral("light_gray"), QStringLiteral("D9D9D9")},
+        {QStringLiteral("light-gray"), QStringLiteral("D9D9D9")},
+        {QStringLiteral("светло-серый"), QStringLiteral("D9D9D9")},
+        {QStringLiteral("darkgray"), QStringLiteral("595959")},
+        {QStringLiteral("darkgrey"), QStringLiteral("595959")},
+        {QStringLiteral("dark_gray"), QStringLiteral("595959")},
+        {QStringLiteral("dark-gray"), QStringLiteral("595959")},
+        {QStringLiteral("темно-серый"), QStringLiteral("595959")},
+        {QStringLiteral("тёмно-серый"), QStringLiteral("595959")}
+    };
+    const auto nit = kNamedColors.constFind(low);
+    if (nit != kNamedColors.constEnd()) return nit.value();
+
+    static const QRegularExpression hex3Re(QStringLiteral("^[0-9A-Fa-f]{3}$"));
+    if (hex3Re.match(s).hasMatch()) {
+        return QStringLiteral("%1%1%2%2%3%3").arg(s[0]).arg(s[1]).arg(s[2]).toUpper();
+    }
+    static const QRegularExpression hex6Re(QStringLiteral("^[0-9A-Fa-f]{6}$"));
+    return hex6Re.match(s).hasMatch() ? s.toUpper() : QString();
+}
+
+static QString normalizeHighlightColor(const QString &raw, QString &fallbackShadingHexOut)
+{
+    fallbackShadingHexOut.clear();
+    const QString s = raw.trimmed();
+    const QString low = s.toLower();
+    if (low.isEmpty()) return QString();
+
+    static const QHash<QString, QString> kHighlightMap = {
+        {QStringLiteral("yellow"), QStringLiteral("yellow")},
+        {QStringLiteral("желтый"), QStringLiteral("yellow")},
+        {QStringLiteral("жёлтый"), QStringLiteral("yellow")},
+        {QStringLiteral("green"), QStringLiteral("green")},
+        {QStringLiteral("зеленый"), QStringLiteral("green")},
+        {QStringLiteral("зелёный"), QStringLiteral("green")},
+        {QStringLiteral("cyan"), QStringLiteral("cyan")},
+        {QStringLiteral("aqua"), QStringLiteral("cyan")},
+        {QStringLiteral("голубой"), QStringLiteral("cyan")},
+        {QStringLiteral("бирюзовый"), QStringLiteral("cyan")},
+        {QStringLiteral("magenta"), QStringLiteral("magenta")},
+        {QStringLiteral("pink"), QStringLiteral("magenta")},
+        {QStringLiteral("розовый"), QStringLiteral("magenta")},
+        {QStringLiteral("пурпурный"), QStringLiteral("magenta")},
+        {QStringLiteral("blue"), QStringLiteral("blue")},
+        {QStringLiteral("синий"), QStringLiteral("blue")},
+        {QStringLiteral("red"), QStringLiteral("red")},
+        {QStringLiteral("красный"), QStringLiteral("red")},
+        {QStringLiteral("darkblue"), QStringLiteral("darkBlue")},
+        {QStringLiteral("dark_blue"), QStringLiteral("darkBlue")},
+        {QStringLiteral("dark-blue"), QStringLiteral("darkBlue")},
+        {QStringLiteral("navy"), QStringLiteral("darkBlue")},
+        {QStringLiteral("темно-синий"), QStringLiteral("darkBlue")},
+        {QStringLiteral("тёмно-синий"), QStringLiteral("darkBlue")},
+        {QStringLiteral("darkcyan"), QStringLiteral("darkCyan")},
+        {QStringLiteral("dark_cyan"), QStringLiteral("darkCyan")},
+        {QStringLiteral("dark-cyan"), QStringLiteral("darkCyan")},
+        {QStringLiteral("teal"), QStringLiteral("darkCyan")},
+        {QStringLiteral("darkgreen"), QStringLiteral("darkGreen")},
+        {QStringLiteral("dark_green"), QStringLiteral("darkGreen")},
+        {QStringLiteral("dark-green"), QStringLiteral("darkGreen")},
+        {QStringLiteral("темно-зеленый"), QStringLiteral("darkGreen")},
+        {QStringLiteral("тёмно-зелёный"), QStringLiteral("darkGreen")},
+        {QStringLiteral("darkmagenta"), QStringLiteral("darkMagenta")},
+        {QStringLiteral("dark_magenta"), QStringLiteral("darkMagenta")},
+        {QStringLiteral("dark-magenta"), QStringLiteral("darkMagenta")},
+        {QStringLiteral("purple"), QStringLiteral("darkMagenta")},
+        {QStringLiteral("фиолетовый"), QStringLiteral("darkMagenta")},
+        {QStringLiteral("darkred"), QStringLiteral("darkRed")},
+        {QStringLiteral("dark_red"), QStringLiteral("darkRed")},
+        {QStringLiteral("dark-red"), QStringLiteral("darkRed")},
+        {QStringLiteral("темно-красный"), QStringLiteral("darkRed")},
+        {QStringLiteral("тёмно-красный"), QStringLiteral("darkRed")},
+        {QStringLiteral("darkyellow"), QStringLiteral("darkYellow")},
+        {QStringLiteral("dark_yellow"), QStringLiteral("darkYellow")},
+        {QStringLiteral("dark-yellow"), QStringLiteral("darkYellow")},
+        {QStringLiteral("darkgray"), QStringLiteral("darkGray")},
+        {QStringLiteral("darkgrey"), QStringLiteral("darkGray")},
+        {QStringLiteral("dark_gray"), QStringLiteral("darkGray")},
+        {QStringLiteral("dark-gray"), QStringLiteral("darkGray")},
+        {QStringLiteral("темно-серый"), QStringLiteral("darkGray")},
+        {QStringLiteral("тёмно-серый"), QStringLiteral("darkGray")},
+        {QStringLiteral("lightgray"), QStringLiteral("lightGray")},
+        {QStringLiteral("lightgrey"), QStringLiteral("lightGray")},
+        {QStringLiteral("light_gray"), QStringLiteral("lightGray")},
+        {QStringLiteral("light-gray"), QStringLiteral("lightGray")},
+        {QStringLiteral("gray"), QStringLiteral("lightGray")},
+        {QStringLiteral("grey"), QStringLiteral("lightGray")},
+        {QStringLiteral("серый"), QStringLiteral("lightGray")},
+        {QStringLiteral("светло-серый"), QStringLiteral("lightGray")},
+        {QStringLiteral("black"), QStringLiteral("black")},
+        {QStringLiteral("черный"), QStringLiteral("black")},
+        {QStringLiteral("чёрный"), QStringLiteral("black")},
+        {QStringLiteral("white"), QStringLiteral("white")},
+        {QStringLiteral("белый"), QStringLiteral("white")},
+        {QStringLiteral("none"), QStringLiteral("none")},
+        {QStringLiteral("transparent"), QStringLiteral("none")},
+        {QStringLiteral("нет"), QStringLiteral("none")},
+        {QStringLiteral("снять"), QStringLiteral("none")}
+    };
+    const auto hit = kHighlightMap.constFind(low);
+    if (hit != kHighlightMap.constEnd()) return hit.value();
+
+    // Arbitrary hex or named color (e.g. #FFE699, orange) -> fallback to <w:shd> shading
+    const QString hex = normalizeHexColor(s, false);
+    if (!hex.isEmpty() && hex != QStringLiteral("auto")) {
+        fallbackShadingHexOut = hex;
+    }
+    return QString();
+}
+
+static QString normalizeUnderlineVal(const QJsonValue &v)
+{
+    if (v.isBool()) return v.toBool() ? QStringLiteral("single") : QStringLiteral("none");
+    const QString s = v.toString().trimmed().toLower();
+    if (s.isEmpty()) return QString();
+    if (s == QStringLiteral("true") || s == QStringLiteral("1") || s == QStringLiteral("yes") ||
+        s == QStringLiteral("single") || s == QStringLiteral("underline")) {
+        return QStringLiteral("single");
+    }
+    if (s == QStringLiteral("false") || s == QStringLiteral("0") || s == QStringLiteral("no") ||
+        s == QStringLiteral("none")) {
+        return QStringLiteral("none");
+    }
+    if (s == QStringLiteral("double") || s == QStringLiteral("dotted") || s == QStringLiteral("dash") ||
+        s == QStringLiteral("dashed") || s == QStringLiteral("wave") || s == QStringLiteral("thick") ||
+        s == QStringLiteral("words")) {
+        return (s == QStringLiteral("dashed")) ? QStringLiteral("dash") : s;
+    }
+    return QString();
+}
+
+static QString normalizeBorderStyle(const QString &raw, const QString &fallback = QStringLiteral("single"))
+{
+    const QString s = raw.trimmed().toLower();
+    if (s == QStringLiteral("none") || s == QStringLiteral("nil")) return QStringLiteral("none");
+    if (s == QStringLiteral("single") || s == QStringLiteral("solid")) return QStringLiteral("single");
+    if (s == QStringLiteral("double")) return QStringLiteral("double");
+    if (s == QStringLiteral("dashed") || s == QStringLiteral("dash")) return QStringLiteral("dashed");
+    if (s == QStringLiteral("dotted") || s == QStringLiteral("dot")) return QStringLiteral("dotted");
+    if (s == QStringLiteral("thick")) return QStringLiteral("thick");
+    return fallback;
+}
+
+static int mmToTwips(double mm)
+{
+    return qRound(mm * 1440.0 / 25.4);
+}
+
+static int ptToTwips(double pt)
+{
+    return qRound(pt * 20.0);
 }
 
 static QString normAlign(const QString &raw, const QString &fallback = QStringLiteral("left"))
@@ -2478,21 +2679,64 @@ struct EmbeddedImage {
     qint64 cyEmu = 0;
 };
 
+struct EmbeddedHyperlink {
+    QString rId;
+    QString url;
+};
+
 struct PageGeom {
-    QString paperSize = QStringLiteral("A4"); // "A4" or "A3"
+    QString paperSize = QStringLiteral("A4"); // "A4", "A3", "A5", "Letter", "Legal"
     bool landscape = false;
+    bool hasCustomMargins = false;
+    int marTop = 850;
+    int marRight = 567;
+    int marBottom = 850;
+    int marLeft = 1134;
+    int columns = 1;
 
     bool isA3() const { return paperSize.compare(QStringLiteral("A3"), Qt::CaseInsensitive) == 0; }
-    int pageW() const { return isA3() ? (landscape ? 23811 : 16838) : (landscape ? 16838 : 11906); }
-    int pageH() const { return isA3() ? (landscape ? 16838 : 23811) : (landscape ? 11906 : 16838); }
-    // Body width inside GOST margins (left=25mm=1417, right=10mm=567)
-    int bodyW() const { return pageW() - 1417 - 567; }
+    bool isA5() const { return paperSize.compare(QStringLiteral("A5"), Qt::CaseInsensitive) == 0; }
+    bool isLetter() const { return paperSize.compare(QStringLiteral("Letter"), Qt::CaseInsensitive) == 0; }
+    bool isLegal() const { return paperSize.compare(QStringLiteral("Legal"), Qt::CaseInsensitive) == 0; }
+    int portraitW() const {
+        if (isA3()) return 16838;
+        if (isA5()) return 8391;
+        if (isLetter() || isLegal()) return 12240;
+        return 11906; // A4
+    }
+    int portraitH() const {
+        if (isA3()) return 23811;
+        if (isA5()) return 11906;
+        if (isLetter()) return 15840;
+        if (isLegal()) return 20160;
+        return 16838; // A4
+    }
+    int pageW() const { return landscape ? portraitH() : portraitW(); }
+    int pageH() const { return landscape ? portraitW() : portraitH(); }
+    // Body width inside margins (GOST defaults or custom margins)
+    int bodyW() const {
+        if (hasCustomMargins) return qMax(2000, pageW() - marLeft - marRight);
+        return pageW() - 1417 - 567;
+    }
+    int contentW(bool includeGostFrame) const {
+        if (includeGostFrame) return pageW() - 1417 - 567;
+        return hasCustomMargins ? qMax(2000, pageW() - marLeft - marRight) : (pageW() - 1134 - 567);
+    }
     // Exact stamp tblInd aligning 10482-twip (185mm) stamp flush with right GOST border (bodyW + 280)
     // compensating for Word's tblCellMar.left = 35 dxa border offset
     int stampTblInd() const { return (bodyW() + 280) - 10482 + 35; }
-    double maxImgWidthMm() const { return isA3() ? (landscape ? 372.0 : 250.0) : (landscape ? 250.0 : 168.0); }
-    double maxImgHeightMm() const { return isA3() ? (landscape ? 200.0 : 320.0) : (landscape ? 128.0 : 200.0); }
-    bool operator==(const PageGeom &o) const { return isA3() == o.isA3() && landscape == o.landscape; }
+    double maxImgWidthMm() const { return qMax(40.0, (contentW(true) * 25.4 / 1440.0) - 4.0); }
+    double maxImgHeightMm() const {
+        const double hMm = (pageH() - (hasCustomMargins ? (marTop + marBottom) : 1701)) * 25.4 / 1440.0;
+        return qMax(40.0, hMm - 42.0);
+    }
+    bool operator==(const PageGeom &o) const {
+        return paperSize.compare(o.paperSize, Qt::CaseInsensitive) == 0 &&
+               landscape == o.landscape &&
+               hasCustomMargins == o.hasCustomMargins &&
+               (!hasCustomMargins || (marTop == o.marTop && marRight == o.marRight && marBottom == o.marBottom && marLeft == o.marLeft)) &&
+               columns == o.columns;
+    }
     bool operator!=(const PageGeom &o) const { return !(*this == o); }
 };
 
@@ -2511,12 +2755,17 @@ struct RenderContext {
     bool landscape = false;
     PageGeom currentGeom;
     bool includeGostFrame = true;
+    QString defaultFont = QStringLiteral("Times New Roman");
+    int defaultHalfPt = 24;
+    QString defaultColor;
+    QString headingColor;
     QString defaultHeaderFill; // Empty by default = white GOST 2.105 / GOST R 21.101 table header
     int nextImgIndex = 1;
     int nextRelIdNum = 20;
     int nextDocPrId = 100;
     int nextFooterNum = 3;
     QList<EmbeddedImage> images;
+    QList<EmbeddedHyperlink> hyperlinks;
     QList<ExtraFooterPart> extraFooters;
     QList<TocEntry> tocHeadings;
     QStringList warnings;
@@ -2527,6 +2776,73 @@ struct RenderContext {
     int pagesRendered = 1;
     int sectionsRendered = 1;
 };
+
+static void detectDefaultFontFromWorkDir(const QString &workDir, QString &fontOut, int &halfPtOut)
+{
+    QFile sf(workDir + QStringLiteral("/word/styles.xml"));
+    QDomDocument sdom;
+    if (!sf.open(QIODevice::ReadOnly) || !sdom.setContent(&sf, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+        return;
+    }
+    QString foundFont;
+    int foundHalfPt = 0;
+
+    auto extractFromRPr = [&](const QDomElement &rPr) {
+        if (rPr.isNull()) return;
+        if (foundFont.isEmpty()) {
+            const QDomElement rf = rPr.firstChildElement(QStringLiteral("w:rFonts"));
+            if (!rf.isNull()) {
+                QString fn = rf.attribute(QStringLiteral("w:ascii")).trimmed();
+                if (fn.isEmpty()) fn = rf.attribute(QStringLiteral("w:hAnsi")).trimmed();
+                if (!fn.isEmpty()) foundFont = fn;
+            }
+        }
+        if (foundHalfPt <= 0) {
+            const QDomElement sz = rPr.firstChildElement(QStringLiteral("w:sz"));
+            if (!sz.isNull()) {
+                const int v = sz.attribute(QStringLiteral("w:val")).toInt();
+                if (v >= 8 && v <= 144) foundHalfPt = v;
+            }
+        }
+    };
+
+    const QDomNodeList styles = sdom.elementsByTagName(QStringLiteral("w:style"));
+    for (int i = 0; i < styles.count(); ++i) {
+        const QDomElement st = styles.at(i).toElement();
+        if (st.attribute(QStringLiteral("w:type")) != QStringLiteral("paragraph")) continue;
+        const bool isNormal = st.attribute(QStringLiteral("w:styleId")).compare(QStringLiteral("Normal"), Qt::CaseInsensitive) == 0 ||
+                              st.attribute(QStringLiteral("w:default")) == QStringLiteral("1");
+        if (isNormal) extractFromRPr(st.firstChildElement(QStringLiteral("w:rPr")));
+    }
+    const QDomNodeList docDefs = sdom.elementsByTagName(QStringLiteral("w:rPrDefault"));
+    if (docDefs.count() > 0) {
+        extractFromRPr(docDefs.at(0).toElement().firstChildElement(QStringLiteral("w:rPr")));
+    }
+    if (!foundFont.isEmpty()) fontOut = foundFont;
+    if (foundHalfPt > 0) halfPtOut = foundHalfPt;
+}
+
+static void applyCustomMarginsAndCols(const QJsonObject &obj, PageGeom &geom)
+{
+    if (obj.contains(QStringLiteral("margins_mm"))) {
+        const QJsonValue mv = obj.value(QStringLiteral("margins_mm"));
+        if (mv.isObject()) {
+            const QJsonObject mo = mv.toObject();
+            geom.hasCustomMargins = true;
+            if (mo.contains(QStringLiteral("top"))) geom.marTop = qMax(0, mmToTwips(mo.value(QStringLiteral("top")).toDouble(15.0)));
+            if (mo.contains(QStringLiteral("bottom"))) geom.marBottom = qMax(0, mmToTwips(mo.value(QStringLiteral("bottom")).toDouble(15.0)));
+            if (mo.contains(QStringLiteral("left"))) geom.marLeft = qMax(0, mmToTwips(mo.value(QStringLiteral("left")).toDouble(20.0)));
+            if (mo.contains(QStringLiteral("right"))) geom.marRight = qMax(0, mmToTwips(mo.value(QStringLiteral("right")).toDouble(10.0)));
+        } else if (mv.isDouble()) {
+            const int tw = qMax(0, mmToTwips(mv.toDouble(15.0)));
+            geom.hasCustomMargins = true;
+            geom.marTop = geom.marBottom = geom.marLeft = geom.marRight = tw;
+        }
+    }
+    if (obj.contains(QStringLiteral("columns"))) {
+        geom.columns = qBound(1, obj.value(QStringLiteral("columns")).toInt(1), 3);
+    }
+}
 
 static bool loadImageForWord(const QString &filePath, double requestedWidthMm, RenderContext &ctx, EmbeddedImage &out)
 {
@@ -2603,27 +2919,153 @@ static bool loadImageForWord(const QString &filePath, double requestedWidthMm, R
     return true;
 }
 
-// Strict ECMA-376 CT_RPr child order: rFonts -> b -> i -> strike -> sz -> szCs -> vertAlign
-static QString makeStyledRunXml(const QString &text, bool bold, bool italic, bool strike,
-                                int halfPtSize, const QString &vertAlign = QString())
+struct RunStyle {
+    QString fontName;
+    int halfPtSize = 24;
+    bool hasFontSize = false;
+    bool bold = false;
+    bool hasBold = false;
+    bool italic = false;
+    bool hasItalic = false;
+    QString underline; // "", "none", "single", "double", "dotted", "dash", "wave", "thick", "words"
+    bool strike = false;
+    bool hasStrike = false;
+    bool allCaps = false;
+    bool hasAllCaps = false;
+    bool smallCaps = false;
+    bool hasSmallCaps = false;
+    QString color;     // "RRGGBB" or "auto"
+    QString highlight; // ST_HighlightColor or "none"
+    QString shading;   // "RRGGBB" or "none"
+    QString vertAlign; // "superscript", "subscript"
+};
+
+static RunStyle parseRunStyleFromObject(const QJsonObject &obj, const RunStyle &baseStyle)
+{
+    RunStyle st = baseStyle;
+    const QString rawFont = obj.contains(QStringLiteral("font_name"))
+        ? obj.value(QStringLiteral("font_name")).toString().trimmed()
+        : obj.value(QStringLiteral("font")).toString().trimmed();
+    if (!rawFont.isEmpty()) st.fontName = rawFont;
+
+    if (obj.contains(QStringLiteral("font_size_pt")) && obj.value(QStringLiteral("font_size_pt")).isDouble()) {
+        st.halfPtSize = qBound(10, qRound(obj.value(QStringLiteral("font_size_pt")).toDouble(12.0) * 2.0), 144);
+        st.hasFontSize = true;
+    }
+    if (obj.contains(QStringLiteral("bold")) && obj.value(QStringLiteral("bold")).isBool()) {
+        st.bold = obj.value(QStringLiteral("bold")).toBool();
+        st.hasBold = true;
+    }
+    if (obj.contains(QStringLiteral("italic")) && obj.value(QStringLiteral("italic")).isBool()) {
+        st.italic = obj.value(QStringLiteral("italic")).toBool();
+        st.hasItalic = true;
+    }
+    if (obj.contains(QStringLiteral("underline"))) {
+        const QString u = normalizeUnderlineVal(obj.value(QStringLiteral("underline")));
+        if (!u.isEmpty()) st.underline = u;
+    }
+    if (obj.contains(QStringLiteral("strike")) && obj.value(QStringLiteral("strike")).isBool()) {
+        st.strike = obj.value(QStringLiteral("strike")).toBool();
+        st.hasStrike = true;
+    }
+    if (obj.contains(QStringLiteral("all_caps")) && obj.value(QStringLiteral("all_caps")).isBool()) {
+        st.allCaps = obj.value(QStringLiteral("all_caps")).toBool();
+        st.hasAllCaps = true;
+    }
+    if (obj.contains(QStringLiteral("small_caps")) && obj.value(QStringLiteral("small_caps")).isBool()) {
+        st.smallCaps = obj.value(QStringLiteral("small_caps")).toBool();
+        st.hasSmallCaps = true;
+    }
+    const QString rawColor = obj.contains(QStringLiteral("color"))
+        ? obj.value(QStringLiteral("color")).toString()
+        : obj.value(QStringLiteral("text_color")).toString();
+    if (!rawColor.trimmed().isEmpty()) {
+        const QString c = normalizeHexColor(rawColor, false);
+        if (!c.isEmpty()) st.color = c;
+    }
+    if (obj.contains(QStringLiteral("highlight"))) {
+        QString fallbackShd;
+        const QString hl = normalizeHighlightColor(obj.value(QStringLiteral("highlight")).toString(), fallbackShd);
+        if (!hl.isEmpty()) {
+            st.highlight = hl;
+        } else if (!fallbackShd.isEmpty()) {
+            st.shading = fallbackShd;
+        }
+    }
+    const QString rawShd = obj.contains(QStringLiteral("shading"))
+        ? obj.value(QStringLiteral("shading")).toString()
+        : obj.value(QStringLiteral("bg_color")).toString();
+    if (!rawShd.trimmed().isEmpty()) {
+        const QString lowShd = rawShd.trimmed().toLower();
+        if (lowShd == QStringLiteral("none") || lowShd == QStringLiteral("transparent")) {
+            st.shading = QStringLiteral("none");
+        } else {
+            const QString hx = normalizeHexColor(rawShd, false);
+            if (!hx.isEmpty() && hx != QStringLiteral("auto")) st.shading = hx;
+        }
+    }
+    if (obj.contains(QStringLiteral("vert_align"))) {
+        const QString va = obj.value(QStringLiteral("vert_align")).toString().trimmed().toLower();
+        if (va == QStringLiteral("superscript") || va == QStringLiteral("sup")) st.vertAlign = QStringLiteral("superscript");
+        else if (va == QStringLiteral("subscript") || va == QStringLiteral("sub")) st.vertAlign = QStringLiteral("subscript");
+    }
+    return st;
+}
+
+// Strict ECMA-376 CT_RPr child order:
+// rFonts -> b -> bCs -> i -> iCs -> caps -> smallCaps -> strike -> color -> sz -> szCs -> highlight -> u -> shd -> vertAlign
+static QString makeStyledRunXml(const QString &text, const RunStyle &st, const QString &fallbackFont)
 {
     if (text.isEmpty()) return QString();
+    const QString font = st.fontName.isEmpty() ? (fallbackFont.isEmpty() ? QStringLiteral("Times New Roman") : fallbackFont) : st.fontName;
+    const QString escFont = xmlEsc(font);
     QString r = QStringLiteral("<w:r><w:rPr>"
-                               "<w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/>");
-    if (bold) r += QStringLiteral("<w:b/>");
-    if (italic) r += QStringLiteral("<w:i/>");
-    if (strike) r += QStringLiteral("<w:strike/>");
-    r += QStringLiteral("<w:sz w:val=\"%1\"/><w:szCs w:val=\"%1\"/>").arg(halfPtSize);
-    if (!vertAlign.isEmpty()) r += QStringLiteral("<w:vertAlign w:val=\"%1\"/>").arg(vertAlign);
+                               "<w:rFonts w:ascii=\"%1\" w:hAnsi=\"%1\" w:cs=\"%1\"/>").arg(escFont);
+    if (st.bold) r += QStringLiteral("<w:b/><w:bCs/>");
+    else if (st.hasBold) r += QStringLiteral("<w:b w:val=\"0\"/><w:bCs w:val=\"0\"/>");
+    if (st.italic) r += QStringLiteral("<w:i/><w:iCs/>");
+    else if (st.hasItalic) r += QStringLiteral("<w:i w:val=\"0\"/><w:iCs w:val=\"0\"/>");
+    if (st.allCaps) r += QStringLiteral("<w:caps/>");
+    else if (st.hasAllCaps) r += QStringLiteral("<w:caps w:val=\"0\"/>");
+    if (st.smallCaps) r += QStringLiteral("<w:smallCaps/>");
+    else if (st.hasSmallCaps) r += QStringLiteral("<w:smallCaps w:val=\"0\"/>");
+    if (st.strike) r += QStringLiteral("<w:strike/>");
+    else if (st.hasStrike) r += QStringLiteral("<w:strike w:val=\"0\"/>");
+    if (!st.color.isEmpty()) r += QStringLiteral("<w:color w:val=\"%1\"/>").arg(xmlEsc(st.color));
+    r += QStringLiteral("<w:sz w:val=\"%1\"/><w:szCs w:val=\"%1\"/>").arg(st.halfPtSize);
+    if (!st.highlight.isEmpty() && st.highlight != QStringLiteral("none")) {
+        r += QStringLiteral("<w:highlight w:val=\"%1\"/>").arg(xmlEsc(st.highlight));
+    }
+    if (!st.underline.isEmpty() && st.underline != QStringLiteral("none")) {
+        r += QStringLiteral("<w:u w:val=\"%1\"/>").arg(xmlEsc(st.underline));
+    }
+    if (!st.shading.isEmpty() && st.shading != QStringLiteral("none")) {
+        r += QStringLiteral("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"%1\"/>").arg(xmlEsc(st.shading));
+    }
+    if (!st.vertAlign.isEmpty()) r += QStringLiteral("<w:vertAlign w:val=\"%1\"/>").arg(xmlEsc(st.vertAlign));
     r += QStringLiteral("</w:rPr><w:t xml:space=\"preserve\">%1</w:t></w:r>").arg(xmlEsc(text));
     return r;
 }
 
-// Parses inline engineering typography: **bold**, *italic*, ~~strike~~, ^{superscript}, _{subscript}
-static QString renderRichRunsXml(const QString &text, bool baseBold, bool baseItalic, int halfPtSize, bool parseInline = true)
+// Backward-compatible helper used by TOC/internal callers
+static QString makeStyledRunXml(const QString &text, bool bold, bool italic, bool strike,
+                                int halfPtSize, const QString &vertAlign = QString())
+{
+    RunStyle st;
+    st.bold = bold;
+    st.italic = italic;
+    st.strike = strike;
+    st.halfPtSize = halfPtSize;
+    st.vertAlign = vertAlign;
+    return makeStyledRunXml(text, st, QStringLiteral("Times New Roman"));
+}
+
+// Parses inline typography: **bold**, *italic*, ~~strike~~, ++underline++, ^{sup}, _{sub},
+// {color:#HEX|name}...{/color}, {bg:#HEX|name}...{/bg}
+static QString renderRichRunsXml(const QString &text, const RunStyle &baseStyle, bool parseInline, const QString &fallbackFont)
 {
     if (!parseInline || text.isEmpty()) {
-        return makeStyledRunXml(text, baseBold, baseItalic, false, halfPtSize);
+        return makeStyledRunXml(text, baseStyle, fallbackFont);
     }
     QString out;
     QString buf;
@@ -2632,54 +3074,109 @@ static QString renderRichRunsXml(const QString &text, bool baseBold, bool baseIt
 
     auto flush = [&]() {
         if (!buf.isEmpty()) {
-            out += makeStyledRunXml(buf, baseBold, baseItalic, false, halfPtSize);
+            out += makeStyledRunXml(buf, baseStyle, fallbackFont);
             buf.clear();
         }
     };
 
     while (i < n) {
-        // 1. Superscript ^{...}
+        // 1. {color:...}...{/color}
+        if (i + 8 < n && text.mid(i, 7) == QLatin1String("{color:")) {
+            const int closeOpen = text.indexOf(QLatin1Char('}'), i + 7);
+            const int closeTag = closeOpen > i ? text.indexOf(QLatin1String("{/color}"), closeOpen + 1) : -1;
+            if (closeOpen > i + 7 && closeTag > closeOpen) {
+                const QString colVal = normalizeHexColor(text.mid(i + 7, closeOpen - (i + 7)), false);
+                if (!colVal.isEmpty()) {
+                    flush();
+                    RunStyle sub = baseStyle;
+                    sub.color = colVal;
+                    out += renderRichRunsXml(text.mid(closeOpen + 1, closeTag - (closeOpen + 1)), sub, true, fallbackFont);
+                    i = closeTag + 8;
+                    continue;
+                }
+            }
+        }
+        // 2. {bg:...}...{/bg}
+        if (i + 5 < n && text.mid(i, 4) == QLatin1String("{bg:")) {
+            const int closeOpen = text.indexOf(QLatin1Char('}'), i + 4);
+            const int closeTag = closeOpen > i ? text.indexOf(QLatin1String("{/bg}"), closeOpen + 1) : -1;
+            if (closeOpen > i + 4 && closeTag > closeOpen) {
+                QString shdHex;
+                const QString hl = normalizeHighlightColor(text.mid(i + 4, closeOpen - (i + 4)), shdHex);
+                if (!hl.isEmpty() || !shdHex.isEmpty()) {
+                    flush();
+                    RunStyle sub = baseStyle;
+                    if (!hl.isEmpty()) sub.highlight = hl;
+                    else sub.shading = shdHex;
+                    out += renderRichRunsXml(text.mid(closeOpen + 1, closeTag - (closeOpen + 1)), sub, true, fallbackFont);
+                    i = closeTag + 5;
+                    continue;
+                }
+            }
+        }
+        // 3. Superscript ^{...}
         if (i + 2 < n && text[i] == '^' && text[i + 1] == '{') {
             const int end = text.indexOf('}', i + 2);
             if (end > i + 2) {
                 flush();
-                out += makeStyledRunXml(text.mid(i + 2, end - i - 2), baseBold, baseItalic, false, halfPtSize, QStringLiteral("superscript"));
+                RunStyle sub = baseStyle;
+                sub.vertAlign = QStringLiteral("superscript");
+                out += makeStyledRunXml(text.mid(i + 2, end - i - 2), sub, fallbackFont);
                 i = end + 1;
                 continue;
             }
         }
-        // 2. Subscript _{...}
+        // 4. Subscript _{...}
         if (i + 2 < n && text[i] == '_' && text[i + 1] == '{') {
             const int end = text.indexOf('}', i + 2);
             if (end > i + 2) {
                 flush();
-                out += makeStyledRunXml(text.mid(i + 2, end - i - 2), baseBold, baseItalic, false, halfPtSize, QStringLiteral("subscript"));
+                RunStyle sub = baseStyle;
+                sub.vertAlign = QStringLiteral("subscript");
+                out += makeStyledRunXml(text.mid(i + 2, end - i - 2), sub, fallbackFont);
                 i = end + 1;
                 continue;
             }
         }
-        // 3. Bold **...**
+        // 5. Bold **...**
         if (i + 3 < n && text[i] == '*' && text[i + 1] == '*') {
             const int end = text.indexOf(QStringLiteral("**"), i + 2);
             if (end > i + 2) {
                 flush();
-                out += makeStyledRunXml(text.mid(i + 2, end - i - 2), true, baseItalic, false, halfPtSize);
+                RunStyle sub = baseStyle;
+                sub.bold = true;
+                sub.hasBold = true;
+                out += renderRichRunsXml(text.mid(i + 2, end - i - 2), sub, true, fallbackFont);
                 i = end + 2;
                 continue;
             }
         }
-        // 4. Strikethrough ~~...~~
+        // 6. Underline ++...++
+        if (i + 3 < n && text[i] == '+' && text[i + 1] == '+') {
+            const int end = text.indexOf(QStringLiteral("++"), i + 2);
+            if (end > i + 2) {
+                flush();
+                RunStyle sub = baseStyle;
+                sub.underline = QStringLiteral("single");
+                out += renderRichRunsXml(text.mid(i + 2, end - i - 2), sub, true, fallbackFont);
+                i = end + 2;
+                continue;
+            }
+        }
+        // 7. Strikethrough ~~...~~
         if (i + 3 < n && text[i] == '~' && text[i + 1] == '~') {
             const int end = text.indexOf(QStringLiteral("~~"), i + 2);
             if (end > i + 2) {
                 flush();
-                out += makeStyledRunXml(text.mid(i + 2, end - i - 2), baseBold, baseItalic, true, halfPtSize);
+                RunStyle sub = baseStyle;
+                sub.strike = true;
+                sub.hasStrike = true;
+                out += renderRichRunsXml(text.mid(i + 2, end - i - 2), sub, true, fallbackFont);
                 i = end + 2;
                 continue;
             }
         }
-        // 5. Italic *...* (non-space after opening * and non-space before closing *;
-        //    never split numeric/engineering dimensions like 50*50*5 or L100*63*8)
+        // 8. Italic *...* (never split numeric/engineering dimensions like 50*50*5 or L100*63*8)
         if (i + 2 < n && text[i] == '*' && !text[i + 1].isSpace() && text[i + 1] != '*') {
             const bool prevAlnum = (i > 0 && text[i - 1].isLetterOrNumber());
             const int end = text.indexOf('*', i + 1);
@@ -2687,7 +3184,10 @@ static QString renderRichRunsXml(const QString &text, bool baseBold, bool baseIt
                 const bool nextAlnum = (end + 1 < n && text[end + 1].isLetterOrNumber());
                 if (!nextAlnum) {
                     flush();
-                    out += makeStyledRunXml(text.mid(i + 1, end - i - 1), baseBold, true, false, halfPtSize);
+                    RunStyle sub = baseStyle;
+                    sub.italic = true;
+                    sub.hasItalic = true;
+                    out += renderRichRunsXml(text.mid(i + 1, end - i - 1), sub, true, fallbackFont);
                     i = end + 1;
                     continue;
                 }
@@ -2697,6 +3197,162 @@ static QString renderRichRunsXml(const QString &text, bool baseBold, bool baseIt
     }
     flush();
     return out;
+}
+
+static QString renderRichRunsXml(const QString &text, bool baseBold, bool baseItalic, int halfPtSize, bool parseInline = true)
+{
+    RunStyle st;
+    st.bold = baseBold;
+    st.italic = baseItalic;
+    st.halfPtSize = halfPtSize;
+    return renderRichRunsXml(text, st, parseInline, QStringLiteral("Times New Roman"));
+}
+
+static QString renderRunsArrayXml(const QJsonArray &runsArr, const RunStyle &baseStyle, RenderContext &ctx)
+{
+    QString out;
+    for (const QJsonValue &rv : runsArr) {
+        if (rv.isString()) {
+            out += makeStyledRunXml(sanitizeDocText(rv.toString()), baseStyle, ctx.defaultFont);
+            continue;
+        }
+        if (!rv.isObject()) continue;
+        const QJsonObject ro = rv.toObject();
+        const QString text = sanitizeDocText(ro.value(QStringLiteral("text")).toVariant().toString());
+        if (text.isEmpty()) continue;
+        RunStyle st = parseRunStyleFromObject(ro, baseStyle);
+        const QString url = ro.value(QStringLiteral("url")).toString().trimmed();
+        if (!url.isEmpty()) {
+            if (st.color.isEmpty()) st.color = QStringLiteral("0563C1");
+            if (st.underline.isEmpty()) st.underline = QStringLiteral("single");
+            const QString rId = QStringLiteral("rId%1").arg(ctx.nextRelIdNum++);
+            ctx.hyperlinks.append({rId, url});
+            out += QStringLiteral("<w:hyperlink r:id=\"%1\">%2</w:hyperlink>")
+                       .arg(xmlEsc(rId), makeStyledRunXml(text, st, ctx.defaultFont));
+        } else {
+            out += makeStyledRunXml(text, st, ctx.defaultFont);
+        }
+    }
+    return out;
+}
+
+static QString renderParagraphBordersXml(const QJsonValue &borderVal)
+{
+    if (borderVal.isNull() || borderVal.isUndefined()) return QString();
+    QString style = QStringLiteral("single");
+    QString color = QStringLiteral("000000");
+    int sz = 6; // 0.75pt (in eighths of a point)
+    int space = 4;
+    bool top = false, bottom = false, left = false, right = false;
+
+    if (borderVal.isString()) {
+        const QString b = borderVal.toString().trimmed().toLower();
+        if (b.isEmpty() || b == QStringLiteral("none")) return QString();
+        if (b == QStringLiteral("box") || b == QStringLiteral("all")) {
+            top = bottom = left = right = true;
+        } else if (b == QStringLiteral("left")) {
+            left = true;
+            sz = 18; // 2.25pt accent bar
+            space = 8;
+        } else if (b == QStringLiteral("bottom")) {
+            bottom = true;
+        } else if (b == QStringLiteral("top")) {
+            top = true;
+        } else {
+            return QString();
+        }
+    } else if (borderVal.isObject()) {
+        const QJsonObject bo = borderVal.toObject();
+        style = normalizeBorderStyle(bo.value(QStringLiteral("style")).toString(), QStringLiteral("single"));
+        if (style == QStringLiteral("none")) return QString();
+        const QString c = normalizeHexColor(bo.value(QStringLiteral("color")).toString(), false);
+        if (!c.isEmpty() && c != QStringLiteral("auto")) color = c;
+        if (bo.contains(QStringLiteral("size_pt"))) {
+            sz = qBound(2, qRound(bo.value(QStringLiteral("size_pt")).toDouble(0.75) * 8.0), 96);
+        }
+        if (bo.contains(QStringLiteral("space_pt"))) {
+            space = qBound(0, qRound(bo.value(QStringLiteral("space_pt")).toDouble(4.0)), 31);
+        }
+        const QJsonValue sidesV = bo.value(QStringLiteral("sides"));
+        if (sidesV.isArray()) {
+            for (const QJsonValue &sv : sidesV.toArray()) {
+                const QString s = sv.toString().trimmed().toLower();
+                if (s == QStringLiteral("top")) top = true;
+                else if (s == QStringLiteral("bottom")) bottom = true;
+                else if (s == QStringLiteral("left")) left = true;
+                else if (s == QStringLiteral("right")) right = true;
+                else if (s == QStringLiteral("all") || s == QStringLiteral("box")) top = bottom = left = right = true;
+            }
+        } else if (sidesV.isString()) {
+            const QString s = sidesV.toString().trimmed().toLower();
+            if (s == QStringLiteral("top")) top = true;
+            else if (s == QStringLiteral("bottom")) bottom = true;
+            else if (s == QStringLiteral("left")) left = true;
+            else if (s == QStringLiteral("right")) right = true;
+            else top = bottom = left = right = true;
+        } else {
+            top = bottom = left = right = true;
+        }
+    } else {
+        return QString();
+    }
+
+    if (!top && !bottom && !left && !right) return QString();
+    auto edge = [&](const char *tag) {
+        return QStringLiteral("<w:%1 w:val=\"%2\" w:sz=\"%3\" w:space=\"%4\" w:color=\"%5\"/>")
+            .arg(QLatin1String(tag), style).arg(sz).arg(space).arg(color);
+    };
+    QString xml = QStringLiteral("<w:pBdr>");
+    if (top) xml += edge("top");
+    if (left) xml += edge("left");
+    if (bottom) xml += edge("bottom");
+    if (right) xml += edge("right");
+    xml += QStringLiteral("</w:pBdr>");
+    return xml;
+}
+
+struct ParagraphStyle {
+    QString styleId;
+    QString align = QStringLiteral("left");
+    int spaceBefore = 0;
+    int spaceAfter = 100;
+    int lineSpacing = 276;
+    int firstLineIndentDxa = 0;
+    int leftIndentDxa = 0;
+    int rightIndentDxa = 0;
+    int hangingDxa = 0;
+    bool keepNext = false;
+    bool keepLines = false;
+    bool pageBreakBefore = false;
+    QString shading;
+    QString bordersXml;
+};
+
+// Strict ECMA-376 CT_PPr order: pStyle -> keepNext -> keepLines -> pageBreakBefore -> pBdr -> shd -> spacing -> ind -> jc
+static QString renderParagraphXml(const QString &innerRunsXml, const ParagraphStyle &ps)
+{
+    QString xml = QStringLiteral("<w:p><w:pPr>");
+    if (!ps.styleId.isEmpty()) xml += QStringLiteral("<w:pStyle w:val=\"%1\"/>").arg(xmlEsc(ps.styleId));
+    if (ps.keepNext) xml += QStringLiteral("<w:keepNext/>");
+    if (ps.keepLines) xml += QStringLiteral("<w:keepLines/>");
+    if (ps.pageBreakBefore) xml += QStringLiteral("<w:pageBreakBefore/>");
+    if (!ps.bordersXml.isEmpty()) xml += ps.bordersXml;
+    if (!ps.shading.isEmpty() && ps.shading != QStringLiteral("none")) {
+        xml += QStringLiteral("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"%1\"/>").arg(xmlEsc(ps.shading));
+    }
+    xml += QStringLiteral("<w:spacing w:before=\"%1\" w:after=\"%2\" w:line=\"%3\" w:lineRule=\"auto\"/>")
+               .arg(ps.spaceBefore).arg(ps.spaceAfter).arg(ps.lineSpacing);
+    if (ps.firstLineIndentDxa > 0 || ps.leftIndentDxa > 0 || ps.rightIndentDxa > 0 || ps.hangingDxa > 0) {
+        xml += QStringLiteral("<w:ind");
+        if (ps.leftIndentDxa > 0) xml += QStringLiteral(" w:left=\"%1\"").arg(ps.leftIndentDxa);
+        if (ps.rightIndentDxa > 0) xml += QStringLiteral(" w:right=\"%1\"").arg(ps.rightIndentDxa);
+        if (ps.hangingDxa > 0) xml += QStringLiteral(" w:hanging=\"%1\"").arg(ps.hangingDxa);
+        else if (ps.firstLineIndentDxa > 0) xml += QStringLiteral(" w:firstLine=\"%1\"").arg(ps.firstLineIndentDxa);
+        xml += QStringLiteral("/>");
+    }
+    xml += QStringLiteral("<w:jc w:val=\"%1\"/>").arg(normAlign(ps.align));
+    xml += QStringLiteral("</w:pPr>%1</w:p>\n").arg(innerRunsXml);
+    return xml;
 }
 
 static QString renderSingleParagraphXml(const QString &text,
@@ -2714,25 +3370,21 @@ static QString renderSingleParagraphXml(const QString &text,
                                         const QString &styleId = QString(),
                                         bool parseInline = true)
 {
-    QString xml;
-    xml += QStringLiteral("<w:p><w:pPr>");
-    // Strict ECMA-376 CT_PPr order: pStyle -> keepNext -> spacing -> ind -> jc
-    if (!styleId.isEmpty()) xml += QStringLiteral("<w:pStyle w:val=\"%1\"/>").arg(styleId);
-    if (keepNext) xml += QStringLiteral("<w:keepNext/>");
-    xml += QStringLiteral("<w:spacing w:before=\"%1\" w:after=\"%2\" w:line=\"%3\" w:lineRule=\"auto\"/>")
-               .arg(spaceBefore).arg(spaceAfter).arg(lineSpacing);
-    if (firstLineIndentDxa > 0 || leftIndentDxa > 0 || hangingDxa > 0) {
-        xml += QStringLiteral("<w:ind");
-        if (leftIndentDxa > 0) xml += QStringLiteral(" w:left=\"%1\"").arg(leftIndentDxa);
-        if (hangingDxa > 0) xml += QStringLiteral(" w:hanging=\"%1\"").arg(hangingDxa);
-        else if (firstLineIndentDxa > 0) xml += QStringLiteral(" w:firstLine=\"%1\"").arg(firstLineIndentDxa);
-        xml += QStringLiteral("/>");
-    }
-    xml += QStringLiteral("<w:jc w:val=\"%1\"/>").arg(normAlign(align));
-    xml += QStringLiteral("</w:pPr>");
-    xml += renderRichRunsXml(sanitizeDocText(text), bold, italic, halfPtSize, parseInline);
-    xml += QStringLiteral("</w:p>\n");
-    return xml;
+    ParagraphStyle ps;
+    ps.styleId = styleId;
+    ps.align = align;
+    ps.spaceBefore = spaceBefore;
+    ps.spaceAfter = spaceAfter;
+    ps.lineSpacing = lineSpacing;
+    ps.firstLineIndentDxa = firstLineIndentDxa;
+    ps.leftIndentDxa = leftIndentDxa;
+    ps.hangingDxa = hangingDxa;
+    ps.keepNext = keepNext;
+    RunStyle rs;
+    rs.bold = bold;
+    rs.italic = italic;
+    rs.halfPtSize = halfPtSize;
+    return renderParagraphXml(renderRichRunsXml(sanitizeDocText(text), rs, parseInline, QStringLiteral("Times New Roman")), ps);
 }
 
 static QString renderMultiLineParagraphXml(const QString &text,
@@ -2821,12 +3473,23 @@ static QString renderImageBlockXml(const QJsonObject &obj, RenderContext &ctx)
 
 struct TableCellSpec {
     QString text;
+    QJsonArray runs;
     int colspan = 1;
     int rowspan = 1;
     bool hasBold = false;
     bool bold = false;
+    bool hasItalic = false;
     bool italic = false;
+    bool hasStrike = false;
+    bool strike = false;
+    QString underline;
+    QString fontName;
+    int halfPtSize = 0;
+    QString color;
+    QString highlight;
+    QString textShading;
     QString align;
+    QString vAlign; // "top", "center", "bottom"
     QString fill;
 };
 
@@ -2836,11 +3499,34 @@ static TableCellSpec parseTableCellSpec(const QJsonValue &v)
     if (v.isObject()) {
         const QJsonObject o = v.toObject();
         c.text = sanitizeDocText(o.value("text").toVariant().toString());
+        if (o.value(QStringLiteral("runs")).isArray()) c.runs = o.value(QStringLiteral("runs")).toArray();
         c.colspan = qMax(1, o.contains("colspan") ? o.value("colspan").toInt(1) : o.value("col_span").toInt(1));
         c.rowspan = qMax(1, o.contains("rowspan") ? o.value("rowspan").toInt(1) : o.value("row_span").toInt(1));
-        if (o.contains("bold")) { c.hasBold = true; c.bold = o.value("bold").toBool(false); }
-        c.italic = o.value("italic").toBool(false);
+        if (o.contains("bold") && o.value("bold").isBool()) { c.hasBold = true; c.bold = o.value("bold").toBool(false); }
+        if (o.contains("italic") && o.value("italic").isBool()) { c.hasItalic = true; c.italic = o.value("italic").toBool(false); }
+        if (o.contains("strike") && o.value("strike").isBool()) { c.hasStrike = true; c.strike = o.value("strike").toBool(false); }
+        if (o.contains("underline")) c.underline = normalizeUnderlineVal(o.value("underline"));
+        const QString rf = o.contains(QStringLiteral("font_name"))
+            ? o.value(QStringLiteral("font_name")).toString().trimmed()
+            : o.value(QStringLiteral("font")).toString().trimmed();
+        if (!rf.isEmpty()) c.fontName = rf;
+        if (o.contains(QStringLiteral("font_size_pt")) && o.value(QStringLiteral("font_size_pt")).isDouble()) {
+            c.halfPtSize = qBound(10, qRound(o.value(QStringLiteral("font_size_pt")).toDouble(10.0) * 2.0), 144);
+        }
+        const QString rc = o.contains(QStringLiteral("color"))
+            ? o.value(QStringLiteral("color")).toString()
+            : o.value(QStringLiteral("text_color")).toString();
+        if (!rc.trimmed().isEmpty()) c.color = normalizeHexColor(rc, false);
+        if (o.contains(QStringLiteral("highlight"))) {
+            QString fbShd;
+            c.highlight = normalizeHighlightColor(o.value(QStringLiteral("highlight")).toString(), fbShd);
+            if (!fbShd.isEmpty()) c.textShading = fbShd;
+        }
         c.align = o.value("align").toString().trimmed();
+        const QString va = o.value(QStringLiteral("v_align")).toString().trimmed().toLower();
+        if (va == QStringLiteral("top") || va == QStringLiteral("center") || va == QStringLiteral("bottom")) {
+            c.vAlign = va;
+        }
         const QString rawFill = !o.value("fill").toString().trimmed().isEmpty()
                                     ? o.value("fill").toString()
                                     : o.value("shading").toString();
@@ -3063,7 +3749,8 @@ static QString renderTableXml(const QString &caption,
                               int fontSizeHalfPt,
                               RenderContext &ctx,
                               const QJsonArray &headerRowsJson = QJsonArray(),
-                              const QString &headerFill = QString())
+                              const QString &headerFill = QString(),
+                              const QJsonObject &tableStyleOpts = QJsonObject())
 {
     const QString cleanCaption = sanitizeDocText(caption);
     const QString effHeaderFill = normalizeHexColor(headerFill, true);
@@ -3135,9 +3822,7 @@ static QString renderTableXml(const QString &caption,
     }
     if (colCount <= 0) return QString();
 
-    const int totalTableTwips = ctx.includeGostFrame
-        ? ctx.currentGeom.bodyW()
-        : (ctx.currentGeom.pageW() - 1134 - 567);
+    const int totalTableTwips = ctx.currentGeom.contentW(ctx.includeGostFrame);
 
     // Measure font-aware column metrics across header + up to 200 data rows, respecting colspan/rowspan carry-overs!
     constexpr int kCellMarH = 170;   // tblCellMar left=85 + right=85 dxa
@@ -3376,29 +4061,65 @@ static QString renderTableXml(const QString &caption,
         centerCol.append(isClassicNarrow || isShortTabularHeader || isAllShortNumDate);
     }
 
+    const QString tblFont = tableStyleOpts.contains(QStringLiteral("font_name"))
+        ? tableStyleOpts.value(QStringLiteral("font_name")).toString().trimmed()
+        : (tableStyleOpts.contains(QStringLiteral("font")) ? tableStyleOpts.value(QStringLiteral("font")).toString().trimmed() : QString());
+    const QString effTblFont = tblFont.isEmpty() ? ctx.defaultFont : tblFont;
+    const QString tblTextColor = normalizeHexColor(tableStyleOpts.value(QStringLiteral("color")).toString(), false);
+    const QString effTblTextColor = tblTextColor.isEmpty() ? ctx.defaultColor : tblTextColor;
+    const QString headerTextColor = normalizeHexColor(tableStyleOpts.value(QStringLiteral("header_text_color")).toString(), false);
+    const QString stripeFill = normalizeHexColor(tableStyleOpts.value(QStringLiteral("stripe_fill")).toString(), true);
+    const QString tblBorderStyle = tableStyleOpts.contains(QStringLiteral("border_style"))
+        ? normalizeBorderStyle(tableStyleOpts.value(QStringLiteral("border_style")).toString(), QStringLiteral("single"))
+        : (tableStyleOpts.value(QStringLiteral("borders")).isString()
+               ? normalizeBorderStyle(tableStyleOpts.value(QStringLiteral("borders")).toString(), QStringLiteral("single"))
+               : QStringLiteral("single"));
+    const QString tblBorderColorRaw = normalizeHexColor(tableStyleOpts.value(QStringLiteral("border_color")).toString(), false);
+    const QString tblBorderColor = (!tblBorderColorRaw.isEmpty() && tblBorderColorRaw != QStringLiteral("auto"))
+        ? tblBorderColorRaw
+        : QStringLiteral("000000");
+    const int outerBorderSz = tableStyleOpts.contains(QStringLiteral("border_size_pt"))
+        ? qBound(2, qRound(tableStyleOpts.value(QStringLiteral("border_size_pt")).toDouble(1.0) * 8.0), 48)
+        : 8;
+    const int innerBorderSz = qMax(2, outerBorderSz / 2);
+    const QString tblAlignRaw = tableStyleOpts.value(QStringLiteral("align")).toString().trimmed();
+    const QString tblJcXml = tblAlignRaw.isEmpty() ? QString() : QStringLiteral("<w:jc w:val=\"%1\"/>").arg(normAlign(tblAlignRaw));
+
     QString xml;
     if (!cleanCaption.isEmpty()) {
-        xml += renderSingleParagraphXml(cleanCaption, false, false, 24, QStringLiteral("left"), 120, 60, 0, 0, 0, true);
+        ParagraphStyle capPs;
+        capPs.align = QStringLiteral("left");
+        capPs.spaceBefore = 120;
+        capPs.spaceAfter = 60;
+        capPs.keepNext = true;
+        RunStyle capRs;
+        capRs.fontName = effTblFont;
+        capRs.halfPtSize = 24;
+        capRs.color = effTblTextColor;
+        xml += renderParagraphXml(renderRichRunsXml(cleanCaption, capRs, true, effTblFont), capPs);
     }
 
-    // Strict ECMA-376 CT_TblPr order: tblW -> tblBorders -> tblLayout -> tblCellMar
+    auto borderEdgeXml = [&](const char *tag, int sz) -> QString {
+        if (tblBorderStyle == QStringLiteral("none")) {
+            return QStringLiteral("<w:%1 w:val=\"none\" w:sz=\"0\" w:space=\"0\" w:color=\"auto\"/>").arg(QLatin1String(tag));
+        }
+        return QStringLiteral("<w:%1 w:val=\"%2\" w:sz=\"%3\" w:space=\"0\" w:color=\"%4\"/>")
+            .arg(QLatin1String(tag), tblBorderStyle).arg(sz).arg(tblBorderColor);
+    };
+
+    // Strict ECMA-376 CT_TblPr order: tblW -> jc -> tblBorders -> tblLayout -> tblCellMar
+    xml += QStringLiteral("<w:tbl><w:tblPr><w:tblW w:w=\"%1\" w:type=\"dxa\"/>%2<w:tblBorders>").arg(totalTableTwips).arg(tblJcXml);
+    xml += borderEdgeXml("top", outerBorderSz) + borderEdgeXml("left", outerBorderSz) +
+           borderEdgeXml("bottom", outerBorderSz) + borderEdgeXml("right", outerBorderSz) +
+           borderEdgeXml("insideH", innerBorderSz) + borderEdgeXml("insideV", innerBorderSz);
     xml += QStringLiteral(
-        "<w:tbl><w:tblPr>"
-        "<w:tblW w:w=\"%1\" w:type=\"dxa\"/>"
-        "<w:tblBorders>"
-        "<w:top w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"000000\"/>"
-        "<w:left w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"000000\"/>"
-        "<w:bottom w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"000000\"/>"
-        "<w:right w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"000000\"/>"
-        "<w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"000000\"/>"
-        "<w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"000000\"/>"
         "</w:tblBorders>"
         "<w:tblLayout w:type=\"fixed\"/>"
         "<w:tblCellMar>"
         "<w:top w:w=\"60\" w:type=\"dxa\"/><w:left w:w=\"85\" w:type=\"dxa\"/>"
         "<w:bottom w:w=\"60\" w:type=\"dxa\"/><w:right w:w=\"85\" w:type=\"dxa\"/>"
         "</w:tblCellMar>"
-        "</w:tblPr>\n<w:tblGrid>").arg(totalTableTwips);
+        "</w:tblPr>\n<w:tblGrid>");
     for (int tw : colTwips) {
         xml += QStringLiteral("<w:gridCol w:w=\"%1\"/>").arg(tw);
     }
@@ -3417,22 +4138,29 @@ static QString renderTableXml(const QString &caption,
         return qMax(200, s);
     };
 
-    // Determine last header row so we can draw a crisp 1pt GOST divider line below white headers
+    // Determine last header row so we can draw a crisp divider line below headers
     // and attach header rows to the first data row with <w:keepNext/>
     int lastHeaderRowIdx = -1;
     for (int r = 0; r < allRows.size(); ++r) {
         if (allRows[r].first) lastHeaderRowIdx = r;
     }
     const bool hasDataAfterHeader = (lastHeaderRowIdx >= 0 && lastHeaderRowIdx + 1 < allRows.size());
-    const QString headerDividerBordersXml =
-        QStringLiteral("<w:tcBorders><w:bottom w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"000000\"/></w:tcBorders>");
+    const QString headerDividerBordersXml = (tblBorderStyle == QStringLiteral("none"))
+        ? QString()
+        : QStringLiteral("<w:tcBorders><w:bottom w:val=\"%1\" w:sz=\"%2\" w:space=\"0\" w:color=\"%3\"/></w:tcBorders>")
+              .arg(tblBorderStyle).arg(outerBorderSz).arg(tblBorderColor);
 
+    int dataRowCounter = 0;
     for (int rowIdx = 0; rowIdx < allRows.size(); ++rowIdx) {
         const auto &pr = allRows[rowIdx];
         const bool isHeader = pr.first;
         const bool isLastHeaderRow = (rowIdx == lastHeaderRowIdx && hasDataAfterHeader);
         const QList<TableCellSpec> &rowCells = pr.second;
-        if (!isHeader) ctx.rowsWritten++;
+        const bool isStripedRow = (!isHeader && !stripeFill.isEmpty() && (dataRowCounter % 2 == 1));
+        if (!isHeader) {
+            ctx.rowsWritten++;
+            dataRowCounter++;
+        }
 
         xml += QStringLiteral("<w:tr><w:trPr><w:cantSplit/>");
         if (isHeader) xml += QStringLiteral("<w:tblHeader/>");
@@ -3444,7 +4172,7 @@ static QString renderTableXml(const QString &caption,
             if (vMerges[c].remaining > 0) {
                 const int span = qBound(1, vMerges[c].spanCols, colCount - c);
                 const QString contFill = vMerges[c].fill;
-                const bool emitHdrBottom = (isLastHeaderRow && vMerges[c].remaining == 1);
+                const bool emitHdrBottom = (isLastHeaderRow && vMerges[c].remaining == 1 && !headerDividerBordersXml.isEmpty());
                 // Strict ECMA-376 CT_TcPr order: tcW -> gridSpan -> vMerge -> tcBorders -> shd -> vAlign
                 xml += QStringLiteral("<w:tc><w:tcPr><w:tcW w:w=\"%1\" w:type=\"dxa\"/>").arg(sumSpanTwips(c, span));
                 if (span > 1) xml += QStringLiteral("<w:gridSpan w:val=\"%1\"/>").arg(span);
@@ -3467,13 +4195,16 @@ static QString renderTableXml(const QString &caption,
                 if (vMerges[c + k].remaining > 0) { spanCols = k; break; }
             }
             const int spanRows = qMax(1, cell.rowspan);
-            // GOST 2.105 / GOST R 21.101: table headers have white background by default unless explicitly requested
-            const QString fill = !cell.fill.isEmpty() ? cell.fill : (isHeader ? effHeaderFill : QString());
+            const QString fill = !cell.fill.isEmpty()
+                ? cell.fill
+                : (isHeader ? effHeaderFill : (isStripedRow ? stripeFill : QString()));
             const bool cellBold = cell.hasBold ? cell.bold : isHeader;
+            const bool cellItalic = cell.hasItalic ? cell.italic : false;
             const QString cellAlign = !cell.align.isEmpty()
                 ? normAlign(cell.align)
                 : (isHeader ? QStringLiteral("center") : (centerCol[c] ? QStringLiteral("center") : QStringLiteral("left")));
-            const bool emitHdrBottom = (isLastHeaderRow && spanRows == 1);
+            const QString cellVAlign = cell.vAlign.isEmpty() ? QStringLiteral("center") : cell.vAlign;
+            const bool emitHdrBottom = (isLastHeaderRow && spanRows == 1 && !headerDividerBordersXml.isEmpty());
 
             if (spanRows > 1) {
                 for (int k = 0; k < spanCols && (c + k) < colCount; ++k) {
@@ -3489,17 +4220,42 @@ static QString renderTableXml(const QString &caption,
             if (spanRows > 1) xml += QStringLiteral("<w:vMerge w:val=\"restart\"/>");
             if (emitHdrBottom) xml += headerDividerBordersXml;
             if (!fill.isEmpty()) xml += QStringLiteral("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"%1\"/>").arg(xmlEsc(fill));
-            xml += QStringLiteral("<w:vAlign w:val=\"center\"/></w:tcPr>");
+            xml += QStringLiteral("<w:vAlign w:val=\"%1\"/></w:tcPr>").arg(cellVAlign);
 
-            const QStringList lines = cell.text.split(QChar('\n'));
-            for (const QString &ln : lines) {
-                // Strict ECMA-376 CT_PPr order: keepNext -> spacing -> jc
+            RunStyle cellRs;
+            cellRs.fontName = cell.fontName.isEmpty() ? effTblFont : cell.fontName;
+            cellRs.halfPtSize = cell.halfPtSize > 0 ? cell.halfPtSize : fontSizeHalfPt;
+            cellRs.bold = cellBold;
+            cellRs.hasBold = cell.hasBold;
+            cellRs.italic = cellItalic;
+            cellRs.hasItalic = cell.hasItalic;
+            cellRs.strike = cell.strike;
+            cellRs.hasStrike = cell.hasStrike;
+            cellRs.underline = cell.underline;
+            cellRs.color = !cell.color.isEmpty()
+                ? cell.color
+                : (isHeader && !headerTextColor.isEmpty() ? headerTextColor : effTblTextColor);
+            cellRs.highlight = cell.highlight;
+            cellRs.shading = cell.textShading;
+
+            if (!cell.runs.isEmpty()) {
                 xml += QStringLiteral("<w:p><w:pPr>");
                 if (isHeader && hasDataAfterHeader) xml += QStringLiteral("<w:keepNext/>");
                 xml += QStringLiteral("<w:spacing w:before=\"20\" w:after=\"20\" w:line=\"240\" w:lineRule=\"auto\"/>"
                                       "<w:jc w:val=\"%1\"/></w:pPr>").arg(cellAlign);
-                xml += renderRichRunsXml(ln, cellBold, cell.italic, fontSizeHalfPt, true);
+                xml += renderRunsArrayXml(cell.runs, cellRs, ctx);
                 xml += QStringLiteral("</w:p>");
+            } else {
+                const QStringList lines = cell.text.split(QChar('\n'));
+                for (const QString &ln : lines) {
+                    // Strict ECMA-376 CT_PPr order: keepNext -> spacing -> jc
+                    xml += QStringLiteral("<w:p><w:pPr>");
+                    if (isHeader && hasDataAfterHeader) xml += QStringLiteral("<w:keepNext/>");
+                    xml += QStringLiteral("<w:spacing w:before=\"20\" w:after=\"20\" w:line=\"240\" w:lineRule=\"auto\"/>"
+                                          "<w:jc w:val=\"%1\"/></w:pPr>").arg(cellAlign);
+                    xml += renderRichRunsXml(ln, cellRs, true, effTblFont);
+                    xml += QStringLiteral("</w:p>");
+                }
             }
             xml += QStringLiteral("</w:tc>");
             c += spanCols;
@@ -3564,67 +4320,258 @@ static QString renderBlockXml(const QJsonObject &block, RenderContext &ctx)
         return renderTocBlockXml(block, ctx);
     }
 
+    // Helper to build universal ParagraphStyle + RunStyle from a block JSON object
+    auto buildParaStyleFromBlock = [](const QJsonObject &blk, const QString &defaultAlign, int defaultBefore, int defaultAfter,
+                                      int defaultLineSpacing, int defaultFirstLineDxa, int defaultLeftDxa, int defaultHangingDxa,
+                                      bool defaultKeepNext, const QString &styleId) -> ParagraphStyle {
+        ParagraphStyle ps;
+        ps.styleId = blk.value(QStringLiteral("style")).toString(styleId).trimmed();
+        ps.align = normAlign(blk.value(QStringLiteral("align")).toString(), defaultAlign);
+        ps.spaceBefore = blk.contains(QStringLiteral("space_before_pt"))
+            ? qMax(0, ptToTwips(blk.value(QStringLiteral("space_before_pt")).toDouble(0.0)))
+            : defaultBefore;
+        ps.spaceAfter = blk.contains(QStringLiteral("space_after_pt"))
+            ? qMax(0, ptToTwips(blk.value(QStringLiteral("space_after_pt")).toDouble(5.0)))
+            : defaultAfter;
+        ps.lineSpacing = blk.contains(QStringLiteral("line_spacing"))
+            ? qBound(160, qRound(blk.value(QStringLiteral("line_spacing")).toDouble(1.15) * 240.0), 720)
+            : defaultLineSpacing;
+        if (blk.contains(QStringLiteral("indent_first_line_mm"))) {
+            ps.firstLineIndentDxa = qMax(0, mmToTwips(blk.value(QStringLiteral("indent_first_line_mm")).toDouble(0.0)));
+        } else if (blk.contains(QStringLiteral("indent_first_line"))) {
+            ps.firstLineIndentDxa = blk.value(QStringLiteral("indent_first_line")).toBool(defaultFirstLineDxa > 0) ? 709 : 0;
+        } else {
+            ps.firstLineIndentDxa = defaultFirstLineDxa;
+        }
+        ps.leftIndentDxa = blk.contains(QStringLiteral("indent_left_mm"))
+            ? qMax(0, mmToTwips(blk.value(QStringLiteral("indent_left_mm")).toDouble(0.0)))
+            : defaultLeftDxa;
+        ps.rightIndentDxa = blk.contains(QStringLiteral("indent_right_mm"))
+            ? qMax(0, mmToTwips(blk.value(QStringLiteral("indent_right_mm")).toDouble(0.0)))
+            : 0;
+        ps.hangingDxa = blk.contains(QStringLiteral("hanging_indent_mm"))
+            ? qMax(0, mmToTwips(blk.value(QStringLiteral("hanging_indent_mm")).toDouble(0.0)))
+            : defaultHangingDxa;
+        ps.keepNext = blk.contains(QStringLiteral("keep_next"))
+            ? blk.value(QStringLiteral("keep_next")).toBool(defaultKeepNext)
+            : defaultKeepNext;
+        ps.keepLines = blk.value(QStringLiteral("keep_lines")).toBool(false);
+        ps.pageBreakBefore = blk.value(QStringLiteral("page_break_before")).toBool(false);
+        const QString rawShd = blk.contains(QStringLiteral("shading"))
+            ? blk.value(QStringLiteral("shading")).toString()
+            : blk.value(QStringLiteral("fill")).toString();
+        if (!rawShd.trimmed().isEmpty()) {
+            const QString hx = normalizeHexColor(rawShd, false);
+            if (!hx.isEmpty() && hx != QStringLiteral("auto")) ps.shading = hx;
+        }
+        if (blk.contains(QStringLiteral("border"))) {
+            ps.bordersXml = renderParagraphBordersXml(blk.value(QStringLiteral("border")));
+        }
+        return ps;
+    };
+
+    auto makeBaseRunStyle = [&](const QJsonObject &blk, int defaultHalfPt, bool defaultBold, bool defaultItalic, const QString &defaultColor) -> RunStyle {
+        RunStyle rs;
+        rs.fontName = ctx.defaultFont;
+        rs.halfPtSize = defaultHalfPt;
+        rs.bold = defaultBold;
+        rs.italic = defaultItalic;
+        rs.color = defaultColor;
+        return parseRunStyleFromObject(blk, rs);
+    };
+
+    if (type == QStringLiteral("divider") || type == QStringLiteral("hr") || type == QStringLiteral("rule")) {
+        const QString c = normalizeHexColor(block.value(QStringLiteral("color")).toString(), false);
+        const QString col = (!c.isEmpty() && c != QStringLiteral("auto")) ? c : QStringLiteral("BFBFBF");
+        const int sz = block.contains(QStringLiteral("size_pt"))
+            ? qBound(2, qRound(block.value(QStringLiteral("size_pt")).toDouble(1.0) * 8.0), 48)
+            : 8;
+        const QString style = normalizeBorderStyle(block.value(QStringLiteral("border_style")).toString(), QStringLiteral("single"));
+        ParagraphStyle ps;
+        ps.spaceBefore = block.contains(QStringLiteral("space_before_pt")) ? qMax(0, ptToTwips(block.value(QStringLiteral("space_before_pt")).toDouble(4.0))) : 80;
+        ps.spaceAfter = block.contains(QStringLiteral("space_after_pt")) ? qMax(0, ptToTwips(block.value(QStringLiteral("space_after_pt")).toDouble(4.0))) : 80;
+        ps.lineSpacing = 120;
+        ps.bordersXml = QStringLiteral("<w:pBdr><w:bottom w:val=\"%1\" w:sz=\"%2\" w:space=\"1\" w:color=\"%3\"/></w:pBdr>")
+            .arg(style).arg(sz).arg(col);
+        return renderParagraphXml(QString(), ps);
+    }
+
+    if (type == QStringLiteral("callout") || type == QStringLiteral("quote") || type == QStringLiteral("box")) {
+        const bool isQuote = (type == QStringLiteral("quote"));
+        const QString defaultFill = isQuote ? QStringLiteral("F7F7F7") : QStringLiteral("F2F6FC");
+        const QString defaultBorderColor = isQuote ? QStringLiteral("A6A6A6") : QStringLiteral("2B579A");
+        QJsonObject eff = block;
+        if (!eff.contains(QStringLiteral("shading")) && !eff.contains(QStringLiteral("fill"))) {
+            eff.insert(QStringLiteral("shading"), defaultFill);
+        }
+        if (!eff.contains(QStringLiteral("border"))) {
+            eff.insert(QStringLiteral("border"), QJsonObject{
+                {QStringLiteral("style"), QStringLiteral("single")},
+                {QStringLiteral("color"), block.value(QStringLiteral("border_color")).toString(defaultBorderColor)},
+                {QStringLiteral("size_pt"), block.contains(QStringLiteral("border_size_pt")) ? block.value(QStringLiteral("border_size_pt")).toDouble(3.0) : 3.0},
+                {QStringLiteral("sides"), (type == QStringLiteral("box")) ? QStringLiteral("box") : QStringLiteral("left")},
+                {QStringLiteral("space_pt"), 8.0}
+            });
+        }
+        ParagraphStyle ps = buildParaStyleFromBlock(eff, QStringLiteral("both"), 80, 100, 260, 0, 280, 0, false,
+                                                    isQuote ? QStringLiteral("Quote") : QString());
+        ps.rightIndentDxa = qMax(ps.rightIndentDxa, 180);
+        RunStyle baseRs = makeBaseRunStyle(block, ctx.defaultHalfPt, false, isQuote, ctx.defaultColor);
+        const QString title = block.value(QStringLiteral("title")).toString().trimmed();
+        const QString text = block.value(QStringLiteral("text")).toString();
+        const QJsonArray runsArr = block.value(QStringLiteral("runs")).toArray();
+        QString out;
+        if (!title.isEmpty()) {
+            ParagraphStyle tPs = ps;
+            tPs.spaceAfter = 40;
+            tPs.keepNext = true;
+            RunStyle tRs = baseRs;
+            tRs.bold = true;
+            tRs.italic = false;
+            if (block.contains(QStringLiteral("border_color")) || !isQuote) {
+                const QString tc = normalizeHexColor(block.value(QStringLiteral("border_color")).toString(defaultBorderColor), false);
+                if (!tc.isEmpty() && !block.contains(QStringLiteral("color"))) tRs.color = tc;
+            }
+            out += renderParagraphXml(renderRichRunsXml(sanitizeDocText(title), tRs, true, ctx.defaultFont), tPs);
+            ps.spaceBefore = 0;
+        }
+        if (!runsArr.isEmpty()) {
+            out += renderParagraphXml(renderRunsArrayXml(runsArr, baseRs, ctx), ps);
+        } else if (!text.trimmed().isEmpty()) {
+            const QStringList lines = sanitizeDocText(text).split(QLatin1Char('\n'));
+            for (int li = 0; li < lines.size(); ++li) {
+                ParagraphStyle lPs = ps;
+                if (li > 0) lPs.spaceBefore = 0;
+                if (li < lines.size() - 1) lPs.spaceAfter = 40;
+                out += renderParagraphXml(renderRichRunsXml(lines[li], baseRs, block.value(QStringLiteral("parse_inline")).toBool(true), ctx.defaultFont), lPs);
+            }
+        }
+        return out;
+    }
+
     if (type == QStringLiteral("heading") || type == QStringLiteral("title") || type == QStringLiteral("header")) {
         const QString text = block.value("text").toString().trimmed();
-        if (text.isEmpty()) return QString();
-        const int level = qBound(1, block.value("level").toInt(1), 3);
-        const int defaultHalfPt = (level == 1) ? 28 : (level == 2 ? 26 : 24);
-        const int halfPt = block.contains("font_size_pt")
-            ? qBound(16, qRound(block.value("font_size_pt").toDouble(14.0) * 2.0), 48)
-            : defaultHalfPt;
-        const QString defaultAlign = (level == 1) ? QStringLiteral("center") : QStringLiteral("left");
-        const QString align = normAlign(block.value("align").toString(), defaultAlign);
+        const QJsonArray runsArr = block.value(QStringLiteral("runs")).toArray();
+        if (text.isEmpty() && runsArr.isEmpty()) return QString();
+        const int level = qBound(1, block.value("level").toInt(1), 6);
+        const int defaultHalfPt = (level == 1) ? 28 : (level == 2 ? 26 : (level == 3 ? 24 : 22));
+        const QString defaultAlign = (level == 1 && ctx.includeGostFrame) ? QStringLiteral("center") : QStringLiteral("left");
         const int before = (level == 1) ? 140 : 120;
         const int after = (level == 1) ? 140 : 100;
         const QString styleId = QStringLiteral("Heading%1").arg(level);
-        return renderSingleParagraphXml(text, true, false, halfPt, align, before, after, 0, 0, 0, true, 276, styleId);
+        ParagraphStyle ps = buildParaStyleFromBlock(block, defaultAlign, before, after, 276, 0, 0, 0, true, styleId);
+        const QString hColor = !ctx.headingColor.isEmpty() ? ctx.headingColor : ctx.defaultColor;
+        RunStyle rs = makeBaseRunStyle(block, defaultHalfPt, true, false, hColor);
+        const QString inner = !runsArr.isEmpty()
+            ? renderRunsArrayXml(runsArr, rs, ctx)
+            : renderRichRunsXml(sanitizeDocText(text), rs, block.value(QStringLiteral("parse_inline")).toBool(true), ctx.defaultFont);
+        return renderParagraphXml(inner, ps);
     }
 
     if (type == QStringLiteral("paragraph") || type == QStringLiteral("text") || type == QStringLiteral("p")) {
         const QString text = block.value("text").toString();
-        if (text.trimmed().isEmpty()) return QString();
-        const QString align = normAlign(block.value("align").toString(), QStringLiteral("both"));
+        const QJsonArray runsArr = block.value(QStringLiteral("runs")).toArray();
+        if (text.trimmed().isEmpty() && runsArr.isEmpty()) return QString();
+        const QString defaultAlign = ctx.includeGostFrame ? QStringLiteral("both") : QStringLiteral("left");
+        const QString align = normAlign(block.value("align").toString(), defaultAlign);
         const bool bold = block.value("bold").toBool(false);
-        const bool italic = block.value("italic").toBool(false);
         const bool parseInline = block.value("parse_inline").toBool(true);
-        const int halfPt = qBound(14, qRound(block.value("font_size_pt").toDouble(12.0) * 2.0), 44);
-        const bool defaultIndent = (align == QStringLiteral("both") || align == QStringLiteral("left")) && !bold;
-        const bool indent = block.contains("indent_first_line")
-            ? block.value("indent_first_line").toBool(defaultIndent)
-            : defaultIndent;
-        return renderMultiLineParagraphXml(text, bold, italic, halfPt, align, 0, 100, indent, parseInline);
+        const bool defaultIndent = ctx.includeGostFrame && (align == QStringLiteral("both") || align == QStringLiteral("left")) && !bold;
+        ParagraphStyle ps = buildParaStyleFromBlock(block, defaultAlign, 0, 100, 276, defaultIndent ? 709 : 0, 0, 0, false, QString());
+        RunStyle rs = makeBaseRunStyle(block, ctx.defaultHalfPt, bold, block.value("italic").toBool(false), ctx.defaultColor);
+        if (!runsArr.isEmpty()) {
+            return renderParagraphXml(renderRunsArrayXml(runsArr, rs, ctx), ps);
+        }
+        const QStringList lines = sanitizeDocText(text).split(QLatin1Char('\n'));
+        QString out;
+        for (int li = 0; li < lines.size(); ++li) {
+            const QString ln = lines[li].trimmed();
+            if (ln.isEmpty() && lines.size() > 1) continue;
+            ParagraphStyle lPs = ps;
+            if (li > 0) lPs.spaceBefore = 0;
+            out += renderParagraphXml(renderRichRunsXml(ln, rs, parseInline, ctx.defaultFont), lPs);
+        }
+        return out;
     }
 
     if (type == QStringLiteral("bullet_list") || type == QStringLiteral("bullets") ||
         type == QStringLiteral("list") || type == QStringLiteral("ul")) {
         const QJsonArray items = block.value("items").toArray();
-        const int halfPt = qBound(14, qRound(block.value("font_size_pt").toDouble(12.0) * 2.0), 36);
+        const QString bulletChar = block.value(QStringLiteral("bullet_char")).toString(
+            ctx.includeGostFrame ? QStringLiteral("–") : QStringLiteral("•")).trimmed();
+        const bool parseInline = block.value(QStringLiteral("parse_inline")).toBool(true);
+        RunStyle baseRs = makeBaseRunStyle(block, ctx.defaultHalfPt, false, false, ctx.defaultColor);
         QString out;
         for (int i = 0; i < items.size(); ++i) {
-            const QString itemTxt = items.at(i).toVariant().toString().trimmed();
-            if (itemTxt.isEmpty()) continue;
-            const QString prefix = itemTxt.startsWith(QStringLiteral("–")) || itemTxt.startsWith(QStringLiteral("- "))
-                ? itemTxt
-                : QStringLiteral("– ") + itemTxt;
-            out += renderSingleParagraphXml(prefix, false, false, halfPt, QStringLiteral("both"),
-                                            0, i == items.size() - 1 ? 100 : 50,
-                                            0, 709, 240);
+            const QJsonValue iv = items.at(i);
+            int level = 0;
+            QString itemTxt;
+            QJsonArray itemRuns;
+            RunStyle itemRs = baseRs;
+            if (iv.isObject()) {
+                const QJsonObject io = iv.toObject();
+                level = qBound(0, io.value(QStringLiteral("level")).toInt(0), 4);
+                itemTxt = io.value(QStringLiteral("text")).toVariant().toString().trimmed();
+                if (io.value(QStringLiteral("runs")).isArray()) itemRuns = io.value(QStringLiteral("runs")).toArray();
+                itemRs = parseRunStyleFromObject(io, baseRs);
+            } else {
+                itemTxt = iv.toVariant().toString().trimmed();
+            }
+            if (itemTxt.isEmpty() && itemRuns.isEmpty()) continue;
+            const int leftInd = 709 + level * 420;
+            ParagraphStyle ps = buildParaStyleFromBlock(block, QStringLiteral("both"), 0, i == items.size() - 1 ? 100 : 50,
+                                                        276, 0, leftInd, 260, false, QString());
+            QString inner;
+            if (!itemRuns.isEmpty()) {
+                inner = makeStyledRunXml(bulletChar + QStringLiteral(" "), itemRs, ctx.defaultFont) +
+                        renderRunsArrayXml(itemRuns, itemRs, ctx);
+            } else {
+                const QString prefix = itemTxt.startsWith(QStringLiteral("–")) || itemTxt.startsWith(QStringLiteral("- ")) ||
+                                       itemTxt.startsWith(QStringLiteral("•"))
+                    ? itemTxt
+                    : (bulletChar + QStringLiteral(" ") + itemTxt);
+                inner = renderRichRunsXml(sanitizeDocText(prefix), itemRs, parseInline, ctx.defaultFont);
+            }
+            out += renderParagraphXml(inner, ps);
         }
         return out;
     }
 
     if (type == QStringLiteral("numbered_list") || type == QStringLiteral("ordered_list") || type == QStringLiteral("ol")) {
         const QJsonArray items = block.value("items").toArray();
-        const int halfPt = qBound(14, qRound(block.value("font_size_pt").toDouble(12.0) * 2.0), 36);
         const int startNum = qMax(1, block.value("start").toInt(1));
+        const bool parseInline = block.value(QStringLiteral("parse_inline")).toBool(true);
+        RunStyle baseRs = makeBaseRunStyle(block, ctx.defaultHalfPt, false, false, ctx.defaultColor);
         QString out;
+        int counter = startNum;
         for (int i = 0; i < items.size(); ++i) {
-            const QString itemTxt = items.at(i).toVariant().toString().trimmed();
-            if (itemTxt.isEmpty()) continue;
-            const QString line = QStringLiteral("%1. %2").arg(startNum + i).arg(itemTxt);
-            out += renderSingleParagraphXml(line, false, false, halfPt, QStringLiteral("both"),
-                                            0, i == items.size() - 1 ? 100 : 50,
-                                            0, 709, 320);
+            const QJsonValue iv = items.at(i);
+            int level = 0;
+            QString itemTxt;
+            QJsonArray itemRuns;
+            RunStyle itemRs = baseRs;
+            if (iv.isObject()) {
+                const QJsonObject io = iv.toObject();
+                level = qBound(0, io.value(QStringLiteral("level")).toInt(0), 4);
+                itemTxt = io.value(QStringLiteral("text")).toVariant().toString().trimmed();
+                if (io.value(QStringLiteral("runs")).isArray()) itemRuns = io.value(QStringLiteral("runs")).toArray();
+                itemRs = parseRunStyleFromObject(io, baseRs);
+            } else {
+                itemTxt = iv.toVariant().toString().trimmed();
+            }
+            if (itemTxt.isEmpty() && itemRuns.isEmpty()) continue;
+            const int leftInd = 709 + level * 420;
+            ParagraphStyle ps = buildParaStyleFromBlock(block, QStringLiteral("both"), 0, i == items.size() - 1 ? 100 : 50,
+                                                        276, 0, leftInd, 320, false, QString());
+            const QString numPrefix = QStringLiteral("%1. ").arg(counter++);
+            QString inner;
+            if (!itemRuns.isEmpty()) {
+                inner = makeStyledRunXml(numPrefix, itemRs, ctx.defaultFont) +
+                        renderRunsArrayXml(itemRuns, itemRs, ctx);
+            } else {
+                inner = renderRichRunsXml(sanitizeDocText(numPrefix + itemTxt), itemRs, parseInline, ctx.defaultFont);
+            }
+            out += renderParagraphXml(inner, ps);
         }
         return out;
     }
@@ -3644,7 +4591,8 @@ static QString renderBlockXml(const QJsonObject &block, RenderContext &ctx)
                               block.value("col_widths_pct").toArray(),
                               halfPt, ctx,
                               block.value("header_rows").toArray(),
-                              tblHeaderFill);
+                              tblHeaderFill,
+                              block);
     }
 
     if (type == QStringLiteral("image") || type == QStringLiteral("picture") ||
@@ -3668,7 +4616,7 @@ static QString renderBlockXml(const QJsonObject &block, RenderContext &ctx)
         copy.insert("type", QStringLiteral("bullet_list"));
         return renderBlockXml(copy, ctx);
     }
-    if (block.contains("text")) {
+    if (block.contains("text") || block.contains(QStringLiteral("runs"))) {
         QJsonObject copy = block;
         copy.insert("type", QStringLiteral("paragraph"));
         return renderBlockXml(copy, ctx);
@@ -3790,27 +4738,37 @@ static PageGeom resolvePageGeom(const QJsonObject &obj, const PageGeom &fallback
 {
     PageGeom g = fallback;
     const QString ps = obj.value("paper_size").toString().trimmed().toUpper();
-    if (ps == QStringLiteral("A3") || ps == QStringLiteral("A4")) g.paperSize = ps;
+    if (ps == QStringLiteral("A3") || ps == QStringLiteral("A4") || ps == QStringLiteral("A5")) {
+        g.paperSize = ps;
+    } else if (ps == QStringLiteral("LETTER")) {
+        g.paperSize = QStringLiteral("Letter");
+    } else if (ps == QStringLiteral("LEGAL")) {
+        g.paperSize = QStringLiteral("Legal");
+    }
     const QString ori = obj.value("orientation").toString().trimmed().toLower();
     if (ori == QStringLiteral("landscape") || ori == QStringLiteral("album")) g.landscape = true;
     else if (ori == QStringLiteral("portrait") || ori == QStringLiteral("book")) g.landscape = false;
+    applyCustomMarginsAndCols(obj, g);
     return g;
 }
 
 static QString buildSectPrForGeom(const PageGeom &geom, bool includeGostFrame,
                                   const QString &rIdFtrFirst, const QString &rIdFtrDefault,
-                                  bool nextPageSection = false);
+                                  bool nextPageSection = false,
+                                  const QString &rIdHdrDefault = QString());
 
 static QString renderPagesOrBlocksXml(const QJsonArray &pages, const QJsonArray &blocks,
                                       RenderContext &ctx, bool allowSectionBreaks = false,
                                       const QString &firstSecFtr1 = QString(),
-                                      const QString &firstSecFtr2 = QString())
+                                      const QString &firstSecFtr2 = QString(),
+                                      const QString &firstSecHdrDefault = QString())
 {
     collectHeadingsForToc(pages, blocks, ctx.tocHeadings);
     QString xml;
     const PageGeom defaultGeom = ctx.currentGeom;
     bool inFirstSection = true;
     QString activeFtrDefault = firstSecFtr2;
+    QString activeHdrDefault = firstSecHdrDefault;
 
     if (!pages.isEmpty()) {
         ctx.pagesRendered = pages.size();
@@ -3826,7 +4784,7 @@ static QString renderPagesOrBlocksXml(const QJsonArray &pages, const QJsonArray 
                     // Close previous section with exact OOXML section break paragraph
                     const QString closeFirst = inFirstSection ? firstSecFtr1 : QString();
                     xml += QStringLiteral("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>");
-                    xml += buildSectPrForGeom(ctx.currentGeom, ctx.includeGostFrame, closeFirst, activeFtrDefault, !inFirstSection);
+                    xml += buildSectPrForGeom(ctx.currentGeom, ctx.includeGostFrame, closeFirst, activeFtrDefault, !inFirstSection, activeHdrDefault);
                     xml += QStringLiteral("</w:pPr></w:p>\n");
                     inFirstSection = false;
                     ctx.sectionsRendered++;
@@ -3842,7 +4800,7 @@ static QString renderPagesOrBlocksXml(const QJsonArray &pages, const QJsonArray 
                         ctx.extraFooters.append(efp);
                         activeFtrDefault = efp.rId;
                     } else {
-                        activeFtrDefault.clear();
+                        activeFtrDefault = firstSecFtr2;
                     }
                 } else {
                     xml += renderPageBreakXml();
@@ -4262,39 +5220,111 @@ static QByteArray buildSettingsXml(bool hasGostFrame)
     return xml.toUtf8();
 }
 
-static QByteArray buildStylesXml()
+static QByteArray buildStylesXml(const QString &defaultFont = QStringLiteral("Times New Roman"),
+                                 int defaultHalfPt = 24,
+                                 const QString &defaultColor = QString(),
+                                 const QString &headingColor = QString())
 {
-    return QByteArray(
+    const QString f = xmlEsc(defaultFont.isEmpty() ? QStringLiteral("Times New Roman") : defaultFont);
+    const QString defColXml = !defaultColor.isEmpty()
+        ? QStringLiteral("<w:color w:val=\"%1\"/>").arg(xmlEsc(defaultColor))
+        : QString();
+    const QString effHdrCol = !headingColor.isEmpty() ? headingColor : defaultColor;
+    const QString hdrColXml = !effHdrCol.isEmpty()
+        ? QStringLiteral("<w:color w:val=\"%1\"/>").arg(xmlEsc(effHdrCol))
+        : QString();
+
+    auto headingStyle = [&](int lvl, int halfPt) {
+        return QStringLiteral(
+            "<w:style w:type=\"paragraph\" w:styleId=\"Heading%1\">"
+            "<w:name w:val=\"heading %1\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>"
+            "<w:pPr><w:keepNext/><w:outlineLvl w:val=\"%2\"/></w:pPr>"
+            "<w:rPr><w:rFonts w:ascii=\"%3\" w:hAnsi=\"%3\" w:cs=\"%3\"/><w:b/><w:bCs/>%4<w:sz w:val=\"%5\"/><w:szCs w:val=\"%5\"/></w:rPr>"
+            "</w:style>").arg(lvl).arg(lvl - 1).arg(f, hdrColXml).arg(halfPt);
+    };
+
+    QString xml = QStringLiteral(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
         "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+        "<w:docDefaults><w:rPrDefault><w:rPr>"
+        "<w:rFonts w:ascii=\"%1\" w:hAnsi=\"%1\" w:cs=\"%1\"/>%2<w:sz w:val=\"%3\"/><w:szCs w:val=\"%3\"/>"
+        "</w:rPr></w:rPrDefault></w:docDefaults>"
         "<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\">"
         "<w:name w:val=\"Normal\"/>"
-        "<w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/><w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/></w:rPr>"
-        "</w:style>"
-        "<w:style w:type=\"paragraph\" w:styleId=\"Heading1\">"
-        "<w:name w:val=\"heading 1\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>"
-        "<w:pPr><w:keepNext/><w:outlineLvl w:val=\"0\"/></w:pPr>"
-        "<w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/><w:b/><w:sz w:val=\"28\"/><w:szCs w:val=\"28\"/></w:rPr>"
-        "</w:style>"
-        "<w:style w:type=\"paragraph\" w:styleId=\"Heading2\">"
-        "<w:name w:val=\"heading 2\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>"
-        "<w:pPr><w:keepNext/><w:outlineLvl w:val=\"1\"/></w:pPr>"
-        "<w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/><w:b/><w:sz w:val=\"26\"/><w:szCs w:val=\"26\"/></w:rPr>"
-        "</w:style>"
-        "<w:style w:type=\"paragraph\" w:styleId=\"Heading3\">"
-        "<w:name w:val=\"heading 3\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>"
-        "<w:pPr><w:keepNext/><w:outlineLvl w:val=\"2\"/></w:pPr>"
-        "<w:rPr><w:rFonts w:ascii=\"Times New Roman\" w:hAnsi=\"Times New Roman\" w:cs=\"Times New Roman\"/><w:b/><w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/></w:rPr>"
-        "</w:style>"
-        "</w:styles>");
+        "<w:rPr><w:rFonts w:ascii=\"%1\" w:hAnsi=\"%1\" w:cs=\"%1\"/>%2<w:sz w:val=\"%3\"/><w:szCs w:val=\"%3\"/></w:rPr>"
+        "</w:style>").arg(f, defColXml).arg(defaultHalfPt);
+    xml += headingStyle(1, qMax(28, defaultHalfPt + 4));
+    xml += headingStyle(2, qMax(26, defaultHalfPt + 2));
+    xml += headingStyle(3, qMax(24, defaultHalfPt));
+    xml += headingStyle(4, qMax(22, defaultHalfPt));
+    xml += headingStyle(5, qMax(20, defaultHalfPt));
+    xml += headingStyle(6, qMax(18, defaultHalfPt));
+    xml += QStringLiteral(
+        "<w:style w:type=\"paragraph\" w:styleId=\"Quote\">"
+        "<w:name w:val=\"Quote\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>"
+        "<w:rPr><w:rFonts w:ascii=\"%1\" w:hAnsi=\"%1\" w:cs=\"%1\"/><w:i/><w:iCs/>%2<w:sz w:val=\"%3\"/><w:szCs w:val=\"%3\"/></w:rPr>"
+        "</w:style></w:styles>").arg(f, defColXml).arg(defaultHalfPt);
+    return xml.toUtf8();
 }
 
-// Strict ECMA-376 CT_SectPr child order: footerReference -> type -> pgSz -> pgMar -> pgBorders -> titlePg
+static QByteArray buildSimpleHeaderOrFooterXml(bool isHeader,
+                                               const QString &text,
+                                               bool includePageNumbers,
+                                               const QString &align,
+                                               const QString &fontName,
+                                               int halfPtSize,
+                                               const QString &color)
+{
+    const QString rootTag = isHeader ? QStringLiteral("w:hdr") : QStringLiteral("w:ftr");
+    const QString effFont = xmlEsc(fontName.isEmpty() ? QStringLiteral("Times New Roman") : fontName);
+    const QString effColor = (!color.isEmpty() && color != QStringLiteral("auto"))
+        ? QStringLiteral("<w:color w:val=\"%1\"/>").arg(xmlEsc(color))
+        : QString();
+    const QString rPr = QStringLiteral("<w:rPr><w:rFonts w:ascii=\"%1\" w:hAnsi=\"%1\" w:cs=\"%1\"/>%2<w:sz w:val=\"%3\"/><w:szCs w:val=\"%3\"/></w:rPr>")
+        .arg(effFont, effColor).arg(qBound(12, halfPtSize, 48));
+
+    QString inner;
+    if (!text.trimmed().isEmpty()) {
+        inner += QStringLiteral("<w:r>%1<w:t xml:space=\"preserve\">%2</w:t></w:r>")
+            .arg(rPr, xmlEsc(text.trimmed()));
+    }
+    if (includePageNumbers) {
+        if (!inner.isEmpty()) {
+            inner += QStringLiteral("<w:r>%1<w:t xml:space=\"preserve\">   |   </w:t></w:r>").arg(rPr);
+        }
+        inner += QStringLiteral(
+            "<w:r>%1<w:fldChar w:fldCharType=\"begin\"/></w:r>"
+            "<w:r>%1<w:instrText xml:space=\"preserve\"> PAGE </w:instrText></w:r>"
+            "<w:r>%1<w:fldChar w:fldCharType=\"separate\"/></w:r>"
+            "<w:r>%1<w:t>1</w:t></w:r>"
+            "<w:r>%1<w:fldChar w:fldCharType=\"end\"/></w:r>"
+            "<w:r>%1<w:t xml:space=\"preserve\"> / </w:t></w:r>"
+            "<w:r>%1<w:fldChar w:fldCharType=\"begin\"/></w:r>"
+            "<w:r>%1<w:instrText xml:space=\"preserve\"> NUMPAGES </w:instrText></w:r>"
+            "<w:r>%1<w:fldChar w:fldCharType=\"separate\"/></w:r>"
+            "<w:r>%1<w:t>1</w:t></w:r>"
+            "<w:r>%1<w:fldChar w:fldCharType=\"end\"/></w:r>").arg(rPr);
+    }
+
+    const QString xml = QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<%1 xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" "
+        "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+        "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/><w:jc w:val=\"%2\"/></w:pPr>%3</w:p>"
+        "</%1>").arg(rootTag, normAlign(align, QStringLiteral("center")), inner);
+    return xml.toUtf8();
+}
+
+// Strict ECMA-376 CT_SectPr child order: headerReference -> footerReference -> type -> pgSz -> pgMar -> pgBorders -> cols -> titlePg
 static QString buildSectPrForGeom(const PageGeom &geom, bool includeGostFrame,
                                   const QString &rIdFtrFirst, const QString &rIdFtrDefault,
-                                  bool nextPageSection)
+                                  bool nextPageSection,
+                                  const QString &rIdHdrDefault)
 {
     QString xml = QStringLiteral("<w:sectPr>");
+    if (!rIdHdrDefault.isEmpty()) {
+        xml += QStringLiteral("<w:headerReference w:type=\"default\" r:id=\"%1\"/>").arg(rIdHdrDefault);
+    }
     if (!rIdFtrFirst.isEmpty()) {
         xml += QStringLiteral("<w:footerReference w:type=\"first\" r:id=\"%1\"/>").arg(rIdFtrFirst);
     }
@@ -4320,7 +5350,15 @@ static QString buildSectPrForGeom(const PageGeom &geom, bool includeGostFrame,
             "<w:right w:val=\"single\" w:sz=\"12\" w:space=\"14\" w:color=\"000000\"/>"
             "</w:pgBorders>").arg(bottomSpace);
     } else {
-        xml += QStringLiteral("<w:pgMar w:top=\"850\" w:right=\"567\" w:bottom=\"850\" w:left=\"1134\" w:header=\"425\" w:footer=\"425\" w:gutter=\"0\"/>");
+        const int mTop = geom.hasCustomMargins ? geom.marTop : 850;
+        const int mRight = geom.hasCustomMargins ? geom.marRight : 567;
+        const int mBottom = geom.hasCustomMargins ? geom.marBottom : 850;
+        const int mLeft = geom.hasCustomMargins ? geom.marLeft : 1134;
+        xml += QStringLiteral("<w:pgMar w:top=\"%1\" w:right=\"%2\" w:bottom=\"%3\" w:left=\"%4\" w:header=\"425\" w:footer=\"425\" w:gutter=\"0\"/>")
+            .arg(mTop).arg(mRight).arg(mBottom).arg(mLeft);
+    }
+    if (geom.columns > 1) {
+        xml += QStringLiteral("<w:cols w:num=\"%1\" w:space=\"425\"/>").arg(geom.columns);
     }
     if (!rIdFtrFirst.isEmpty()) {
         xml += QStringLiteral("<w:titlePg/>");
@@ -4533,6 +5571,41 @@ static void injectMediaAndRelsIntoWorkDir(const QString &workDir, const QList<Em
     }
 }
 
+static void injectHyperlinksIntoWorkDir(const QString &workDir, const QList<EmbeddedHyperlink> &hyperlinks)
+{
+    if (hyperlinks.isEmpty()) return;
+    const QString relsDirPath = workDir + QStringLiteral("/word/_rels");
+    QDir().mkpath(relsDirPath);
+    const QString relsPath = relsDirPath + QStringLiteral("/document.xml.rels");
+    QDomDocument relsDom;
+    if (QFileInfo::exists(relsPath)) {
+        QFile rf(relsPath);
+        if (rf.open(QIODevice::ReadOnly)) {
+            relsDom.setContent(&rf);
+            rf.close();
+        }
+    }
+    if (relsDom.documentElement().isNull()) {
+        relsDom.setContent(QStringLiteral(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>"));
+    }
+    QDomElement relsRoot = relsDom.documentElement();
+    for (const EmbeddedHyperlink &hl : hyperlinks) {
+        QDomElement rel = relsDom.createElement(QStringLiteral("Relationship"));
+        rel.setAttribute(QStringLiteral("Id"), hl.rId);
+        rel.setAttribute(QStringLiteral("Type"), QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"));
+        rel.setAttribute(QStringLiteral("Target"), hl.url);
+        rel.setAttribute(QStringLiteral("TargetMode"), QStringLiteral("External"));
+        relsRoot.appendChild(rel);
+    }
+    QFile rf(relsPath);
+    if (rf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        rf.write(relsDom.toByteArray(-1));
+        rf.close();
+    }
+}
+
 } // namespace WordOoxml
 
 QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
@@ -4682,6 +5755,15 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
     WordOoxml::RenderContext renderCtx;
     renderCtx.nextRelIdNum = WordOoxml::scanNextRelIdNum(workDir);
     renderCtx.nextImgIndex = WordOoxml::scanNextMediaIndex(workDir);
+    renderCtx.includeGostFrame = false; // Default to clean universal blocks unless host template dictates otherwise
+    WordOoxml::detectDefaultFontFromWorkDir(workDir, renderCtx.defaultFont, renderCtx.defaultHalfPt);
+    {
+        const QString explicitFont = args.value(QStringLiteral("default_font")).toString().trimmed();
+        if (!explicitFont.isEmpty()) renderCtx.defaultFont = explicitFont;
+        if (args.contains(QStringLiteral("default_font_size_pt")) && args.value(QStringLiteral("default_font_size_pt")).isDouble()) {
+            renderCtx.defaultHalfPt = qBound(10, qRound(args.value(QStringLiteral("default_font_size_pt")).toDouble(12.0) * 2.0), 144);
+        }
+    }
 
     auto collectOmmlSkippedMatches = [&](const QDomDocument &dom) {
         if (replacements.isEmpty()) return;
@@ -4922,6 +6004,7 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
             QDomElement body = dom.documentElement().firstChildElement("w:body");
             renderCtx.landscape = WordOoxml::detectLandscapeFromDom(dom);
             renderCtx.currentGeom.landscape = renderCtx.landscape;
+            renderCtx.includeGostFrame = !dom.elementsByTagName(QStringLiteral("w:pgBorders")).isEmpty();
 
             if (replaceBodyKeepFrame && !body.isNull()) {
                 QJsonArray effectiveBlocks = blocksArr;
@@ -5041,13 +6124,17 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
     if (!renderCtx.images.isEmpty()) {
         WordOoxml::injectMediaAndRelsIntoWorkDir(workDir, renderCtx.images);
     }
+    if (!renderCtx.hyperlinks.isEmpty()) {
+        WordOoxml::injectHyperlinksIntoWorkDir(workDir, renderCtx.hyperlinks);
+    }
 
     const int totalWordChanges = replacedCount + paragraphsAdded + rowsAdded + renderCtx.blocksRendered +
         renderCtx.tablesRendered + renderCtx.imagesEmbedded + (replaceBodyKeepFrame ? 1 : 0) +
         advStats.cellsEdited + advStats.tableRowsInserted + advStats.tableRowsDeleted +
         advStats.tablesReplaced + advStats.sectionsReplaced + advStats.insertionsApplied +
         advStats.elementsDeleted + advStats.docPropertiesUpdated + advStats.commentsAdded +
-        advStats.trackedChangesApplied;
+        advStats.trackedChangesApplied + advStats.textRunsFormatted + advStats.paragraphsFormatted +
+        advStats.tablesFormatted + advStats.pageSetupUpdated;
 
     QStringList allWarnings = renderCtx.warnings + advStats.warnings;
     if (ommlSkippedMatches > 0) {
@@ -5079,7 +6166,12 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
             hasNonEmptyArrArg("blocks") ||
             hasNonEmptyArrArg("append_blocks") ||
             hasNonEmptyArrArg("append_paragraphs") ||
-            hasNonEmptyArrArg("append_table_rows");
+            hasNonEmptyArrArg("append_table_rows") ||
+            hasNonEmptyArrArg("format_text") ||
+            hasNonEmptyArrArg("format_paragraphs") ||
+            hasNonEmptyArrArg("format_table") ||
+            !args.value(QStringLiteral("page_setup")).toObject().isEmpty() ||
+            !args.value(QStringLiteral("headers_footers")).toObject().isEmpty();
         if (!anyWordEditOpsProvided) {
             return QStringLiteral(
                 "ВНИМАНИЕ: в edit_word_document/review_word_document НЕ передан ни один параметр изменений "
@@ -5213,6 +6305,10 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
     if (advStats.docPropertiesUpdated > 0) res.insert("doc_properties_updated", advStats.docPropertiesUpdated);
     if (advStats.commentsAdded > 0) res.insert("comments_added", advStats.commentsAdded);
     if (advStats.trackedChangesApplied > 0) res.insert("tracked_changes_applied", advStats.trackedChangesApplied);
+    if (advStats.textRunsFormatted > 0) res.insert("text_runs_formatted", advStats.textRunsFormatted);
+    if (advStats.paragraphsFormatted > 0) res.insert("paragraphs_formatted", advStats.paragraphsFormatted);
+    if (advStats.tablesFormatted > 0) res.insert("tables_formatted", advStats.tablesFormatted);
+    if (advStats.pageSetupUpdated > 0) res.insert("page_setup_updated", advStats.pageSetupUpdated);
     if (ommlSkippedMatches > 0) {
         res.insert("omml_skipped_matches", ommlSkippedMatches);
         res.insert("skipped_omml_keys", QJsonArray::fromStringList(skippedOmmlKeys));
@@ -6119,7 +7215,10 @@ bool countNonEmptyWordBlocks(const QJsonArray &blocks, int &nonEmptyCount)
                 !bo.value(QStringLiteral("text")).toString().trimmed().isEmpty()) {
                 ++nonEmptyCount;
             }
-        } else if (type == QLatin1String("toc") || type == QLatin1String("signature_block") || type == QLatin1String("formula")) {
+        } else if (type == QLatin1String("toc") || type == QLatin1String("signature_block") || type == QLatin1String("formula") ||
+                   type == QLatin1String("divider") || type == QLatin1String("hr") || type == QLatin1String("rule")) {
+            ++nonEmptyCount;
+        } else if (bo.value(QStringLiteral("runs")).isArray() && !bo.value(QStringLiteral("runs")).toArray().isEmpty()) {
             ++nonEmptyCount;
         } else {
             if (!bo.value(QStringLiteral("text")).toString().trimmed().isEmpty() ||
@@ -6359,6 +7458,15 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &rawArgsIn)
 
         WordOoxml::RenderContext ctx;
         ctx.defaultHeaderFill = WordOoxml::normalizeHexColor(args.value("header_fill").toString(), true);
+        WordOoxml::detectDefaultFontFromWorkDir(workDir, ctx.defaultFont, ctx.defaultHalfPt);
+        if (!args.value(QStringLiteral("default_font")).toString().trimmed().isEmpty()) {
+            ctx.defaultFont = args.value(QStringLiteral("default_font")).toString().trimmed();
+        }
+        if (args.contains(QStringLiteral("default_font_size_pt")) && args.value(QStringLiteral("default_font_size_pt")).isDouble()) {
+            ctx.defaultHalfPt = qBound(10, qRound(args.value(QStringLiteral("default_font_size_pt")).toDouble(12.0) * 2.0), 144);
+        }
+        ctx.defaultColor = WordOoxml::normalizeHexColor(args.value(QStringLiteral("default_color")).toString(), false);
+        ctx.headingColor = WordOoxml::normalizeHexColor(args.value(QStringLiteral("heading_color")).toString(), false);
         ctx.nextRelIdNum = WordOoxml::scanNextRelIdNum(workDir);
         ctx.nextImgIndex = WordOoxml::scanNextMediaIndex(workDir);
         {
@@ -6434,6 +7542,9 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &rawArgsIn)
         if (!ctx.images.isEmpty()) {
             WordOoxml::injectMediaAndRelsIntoWorkDir(workDir, ctx.images);
         }
+        if (!ctx.hyperlinks.isEmpty()) {
+            WordOoxml::injectHyperlinksIntoWorkDir(workDir, ctx.hyperlinks);
+        }
 
         if (AiToolCancellation::isCancelled()) {
             return makeError(QStringLiteral("Сборка документа Word остановлена пользователем."));
@@ -6480,19 +7591,41 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &rawArgsIn)
         return makeOk(res);
     }
 
-    // Path A: Build complete GOST R 21.101-2020 .docx from scratch (with real frame + Form 5 & Form 6 footers,
-    // styles.xml for Heading/TOC, and optional mixed A4/A3 portrait/landscape sections!)
+    // Path A: Build complete .docx from scratch — universal (non-GOST) OR GOST R 21.101-2020 with
+    // real frame + Form 5 & Form 6 footers, styles.xml for Heading1..6/Quote/TOC, custom fonts/colors,
+    // custom headers/footers & page numbers, hyperlinks, and mixed A4/A3/A5/Letter/Legal sections!
     WordOoxml::RenderContext ctx;
     ctx.landscape = landscape;
     ctx.includeGostFrame = includeGostFrame;
     ctx.defaultHeaderFill = WordOoxml::normalizeHexColor(args.value("header_fill").toString(), true);
+    if (!args.value(QStringLiteral("default_font")).toString().trimmed().isEmpty()) {
+        ctx.defaultFont = args.value(QStringLiteral("default_font")).toString().trimmed();
+    }
+    if (args.contains(QStringLiteral("default_font_size_pt")) && args.value(QStringLiteral("default_font_size_pt")).isDouble()) {
+        ctx.defaultHalfPt = qBound(10, qRound(args.value(QStringLiteral("default_font_size_pt")).toDouble(12.0) * 2.0), 144);
+    }
+    ctx.defaultColor = WordOoxml::normalizeHexColor(args.value(QStringLiteral("default_color")).toString(), false);
+    ctx.headingColor = WordOoxml::normalizeHexColor(args.value(QStringLiteral("heading_color")).toString(), false);
     ctx.currentGeom.landscape = landscape;
     const QString paperSizeArg = args.value("paper_size").toString(QStringLiteral("A4")).trimmed().toUpper();
-    if (paperSizeArg == QStringLiteral("A3") || paperSizeArg == QStringLiteral("A4")) {
+    if (paperSizeArg == QStringLiteral("A3") || paperSizeArg == QStringLiteral("A4") || paperSizeArg == QStringLiteral("A5")) {
         ctx.currentGeom.paperSize = paperSizeArg;
+    } else if (paperSizeArg == QStringLiteral("LETTER")) {
+        ctx.currentGeom.paperSize = QStringLiteral("Letter");
+    } else if (paperSizeArg == QStringLiteral("LEGAL")) {
+        ctx.currentGeom.paperSize = QStringLiteral("Legal");
     }
+    WordOoxml::applyCustomMarginsAndCols(args, ctx.currentGeom);
 
-    // Determine Section 1's page geometry (first page may override default orientation/paper_size)
+    const QString customHeaderText = args.value(QStringLiteral("header_text")).toString().trimmed();
+    const QString customFooterText = args.value(QStringLiteral("footer_text")).toString().trimmed();
+    const bool customPageNumbers = args.value(QStringLiteral("page_numbers")).toBool(false);
+    const QString customHeaderAlign = args.value(QStringLiteral("header_align")).toString(QStringLiteral("right")).trimmed();
+    const QString customFooterAlign = args.value(QStringLiteral("footer_align")).toString(QStringLiteral("center")).trimmed();
+    const bool hasCustomHeader = !includeGostFrame && !customHeaderText.isEmpty();
+    const bool hasCustomFooter = !includeGostFrame && (!customFooterText.isEmpty() || customPageNumbers);
+
+    // Determine Section 1's page geometry (first page may override default orientation/paper_size/margins/columns)
     WordOoxml::PageGeom firstSecGeom = ctx.currentGeom;
     if (!pagesArr.isEmpty() && pagesArr.at(0).isObject()) {
         firstSecGeom = WordOoxml::resolvePageGeom(pagesArr.at(0).toObject(), ctx.currentGeom);
@@ -6500,12 +7633,13 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &rawArgsIn)
         ctx.landscape = firstSecGeom.landscape;
     }
 
+    const QString rIdHdr1 = hasCustomHeader ? QStringLiteral("rIdHdr1") : QString();
     const QString rIdFtr1 = includeGostFrame ? QStringLiteral("rIdFtr1") : QString();
-    const QString rIdFtr2 = includeGostFrame ? QStringLiteral("rIdFtr2") : QString();
+    const QString rIdFtr2 = (includeGostFrame || hasCustomFooter) ? QStringLiteral("rIdFtr2") : QString();
 
     QString bodyXml;
     if (hasStructuredBody) {
-        bodyXml = WordOoxml::renderPagesOrBlocksXml(pagesArr, blocksArr, ctx, true, rIdFtr1, rIdFtr2);
+        bodyXml = WordOoxml::renderPagesOrBlocksXml(pagesArr, blocksArr, ctx, true, rIdFtr1, rIdFtr2, rIdHdr1);
     } else {
         bodyXml = renderBodyFragment(ctx);
     }
@@ -6533,7 +7667,8 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &rawArgsIn)
         "xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\n"
         "<w:body>\n");
     docXml += bodyXml;
-    docXml += WordOoxml::buildSectPrForGeom(ctx.currentGeom, includeGostFrame, finalFtrFirst, finalFtrDefault, hasExtraSections);
+    docXml += WordOoxml::buildSectPrForGeom(ctx.currentGeom, includeGostFrame, finalFtrFirst, finalFtrDefault,
+                                            hasExtraSections || ctx.sectionsRendered > 1, rIdHdr1);
     docXml += QStringLiteral("</w:body></w:document>\n");
 
     // [Content_Types].xml
@@ -6557,6 +7692,9 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &rawArgsIn)
         "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
         "<Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>"
         "<Override PartName=\"/word/settings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml\"/>");
+    if (hasCustomHeader) {
+        ctXml += QStringLiteral("<Override PartName=\"/word/header1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/>");
+    }
     if (includeGostFrame) {
         ctXml += QStringLiteral(
             "<Override PartName=\"/word/footer1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>"
@@ -6565,6 +7703,8 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &rawArgsIn)
             ctXml += QStringLiteral("<Override PartName=\"/word/%1\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>")
                          .arg(ef.fileName);
         }
+    } else if (hasCustomFooter) {
+        ctXml += QStringLiteral("<Override PartName=\"/word/footer2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>");
     }
     QJsonObject customDocProps = args.value("doc_properties").toObject();
     auto putPropIfMissing = [&](const QString &propName, const QString &val) {
@@ -6605,6 +7745,10 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &rawArgsIn)
         "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
         "<Relationship Id=\"rIdSet1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings\" Target=\"settings.xml\"/>"
         "<Relationship Id=\"rIdSty1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>");
+    if (hasCustomHeader) {
+        docRelsXml += QStringLiteral(
+            "<Relationship Id=\"rIdHdr1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/header\" Target=\"header1.xml\"/>");
+    }
     if (includeGostFrame) {
         docRelsXml += QStringLiteral(
             "<Relationship Id=\"rIdFtr1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"footer1.xml\"/>"
@@ -6614,11 +7758,19 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &rawArgsIn)
                 "<Relationship Id=\"%1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"%2\"/>")
                 .arg(ef.rId, ef.fileName);
         }
+    } else if (hasCustomFooter) {
+        docRelsXml += QStringLiteral(
+            "<Relationship Id=\"rIdFtr2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"footer2.xml\"/>");
     }
     for (const auto &im : ctx.images) {
         docRelsXml += QStringLiteral(
             "<Relationship Id=\"%1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/%2\"/>")
             .arg(im.rId, WordOoxml::xmlEsc(im.fileName));
+    }
+    for (const auto &hl : ctx.hyperlinks) {
+        docRelsXml += QStringLiteral(
+            "<Relationship Id=\"%1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"%2\" TargetMode=\"External\"/>")
+            .arg(WordOoxml::xmlEsc(hl.rId), WordOoxml::xmlEsc(hl.url));
     }
     docRelsXml += QStringLiteral("</Relationships>");
 
@@ -6626,10 +7778,22 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &rawArgsIn)
         {QStringLiteral("[Content_Types].xml"), ctXml.toUtf8()},
         {QStringLiteral("_rels/.rels"), rootRelsStr.toUtf8()},
         {QStringLiteral("word/_rels/document.xml.rels"), docRelsXml.toUtf8()},
-        {QStringLiteral("word/styles.xml"), WordOoxml::buildStylesXml()},
+        {QStringLiteral("word/styles.xml"), WordOoxml::buildStylesXml(ctx.defaultFont, ctx.defaultHalfPt, ctx.defaultColor, ctx.headingColor)},
         {QStringLiteral("word/settings.xml"), WordOoxml::buildSettingsXml(includeGostFrame)},
         {QStringLiteral("word/document.xml"), docXml.toUtf8()}
     };
+    if (hasCustomHeader) {
+        entries.append({QStringLiteral("word/header1.xml"),
+                        WordOoxml::buildSimpleHeaderOrFooterXml(true, customHeaderText, false, customHeaderAlign,
+                                                                ctx.defaultFont, qMax(16, ctx.defaultHalfPt - 4),
+                                                                QStringLiteral("595959"))});
+    }
+    if (!includeGostFrame && hasCustomFooter) {
+        entries.append({QStringLiteral("word/footer2.xml"),
+                        WordOoxml::buildSimpleHeaderOrFooterXml(false, customFooterText, customPageNumbers, customFooterAlign,
+                                                                ctx.defaultFont, qMax(16, ctx.defaultHalfPt - 4),
+                                                                QStringLiteral("595959"))});
+    }
     if (!customDocProps.isEmpty()) {
         QString cpXml = QStringLiteral(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"

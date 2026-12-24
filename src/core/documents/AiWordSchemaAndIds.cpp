@@ -172,10 +172,12 @@ bool AiWordStampFields::resolveFromArgs(const QJsonObject &args,
                                  out.projectName, out.usedAliases, errOut)) {
         return false;
     }
+    const QString docType = args.value(QStringLiteral("doc_type")).toString().trimmed().toLower();
+    const bool defaultIncludeFrame = docType.isEmpty() || docType.startsWith(QStringLiteral("gost"));
     if (!resolveBoolAliasGroup(args,
                                {QStringLiteral("include_gost_frame"), QStringLiteral("with_frame"), QStringLiteral("gost_frame")},
                                QStringLiteral("рамка ГОСТ"),
-                               true,
+                               defaultIncludeFrame,
                                out.includeGostFrame, out.usedAliases, errOut)) {
         return false;
     }
@@ -226,6 +228,13 @@ bool AiWordBlockSchemaValidator::validateTableCell(const QJsonValue &cellVal,
         if (errOut) {
             *errOut = QStringLiteral("Конфликт заливки ячейки [%1,%2]: 'fill'='%3' и 'shading'='%4'.")
                           .arg(rowIdx).arg(colIdx).arg(fillA, fillB);
+        }
+        return false;
+    }
+    if (obj.contains(QStringLiteral("runs")) && !obj.value(QStringLiteral("runs")).isArray()) {
+        if (errOut) {
+            *errOut = QStringLiteral("Поле 'runs' в ячейке [%1,%2] должно быть массивом.")
+                          .arg(rowIdx).arg(colIdx);
         }
         return false;
     }

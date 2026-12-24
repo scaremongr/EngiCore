@@ -394,6 +394,16 @@ void AiChatDockWidget::openSettings(int initialTab)
     onOpenSettingsAtTab(initialTab);
 }
 
+void AiChatDockWidget::reloadEnterpriseSettings()
+{
+    loadSharedSettings();
+    for (auto it = mLivePanes.cbegin(); it != mLivePanes.cend(); ++it) {
+        if (auto *p = it.value()) {
+            p->applySharedSettings(mSettings, mHasCustomSystemPrompt, false);
+        }
+    }
+}
+
 void AiChatDockWidget::startNewSession()
 {
     onNewSessionRequested();

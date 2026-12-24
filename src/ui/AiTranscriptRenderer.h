@@ -28,6 +28,7 @@ struct AiChatImageItem {
     QString sourceDwgPath;
     QString sourceLayout;
     int sourcePlotId = 0;
+    QString sourceDocumentPath;
 };
 
 struct AiChatFileCard {
@@ -36,6 +37,8 @@ struct AiChatFileCard {
     QString kind; // docx, xlsx, pdf, dwg, md, other
     qint64 sizeBytes = 0;
     QString targetKey; // Logical document/plot identity (e.g. "plot:12345" or canonical path) for iterative superseding
+    int versionNum = 0;      // 1, 2, 3... when regenerated across turns
+    bool superseded = false; // true when a newer version of the same deliverable exists later in the chat
 };
 
 struct AiStagedAction {

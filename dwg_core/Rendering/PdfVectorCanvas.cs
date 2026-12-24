@@ -1022,6 +1022,20 @@ namespace AiDwgCore.Rendering
 
         public PdfFontSlot ResolveAndRegisterFont(TextRenderStyle? style, string text)
         {
+            const int MaxCompactFontBytes = 4 * 1024 * 1024;
+            TrueTypeFontData PickCompactIfMegaFont(TrueTypeFontData candidate, bool bold, bool italic)
+            {
+                if (candidate == null || candidate.RawBytes == null || candidate.RawBytes.Length <= MaxCompactFontBytes)
+                    return candidate;
+                var compact = TrueTypeFontData.ResolveFont("Arial", "arial.ttf", bold, italic, out _, text);
+                if (compact != null && compact.RawBytes != null && compact.RawBytes.Length <= MaxCompactFontBytes && compact.SupportsText(text))
+                    return compact;
+                var sysDef = Font;
+                if (sysDef != null && sysDef.RawBytes != null && sysDef.RawBytes.Length <= MaxCompactFontBytes && sysDef.SupportsText(text))
+                    return sysDef;
+                return candidate;
+            }
+
             if (style.HasValue && (!string.IsNullOrWhiteSpace(style.Value.FontFamily) || !string.IsNullOrWhiteSpace(style.Value.FontFilename)))
             {
                 var resolved = TrueTypeFontData.ResolveFont(
@@ -1032,7 +1046,7 @@ namespace AiDwgCore.Rendering
                     out _,
                     text);
                 if (resolved != null)
-                    return RegisterFont(resolved);
+                    return RegisterFont(PickCompactIfMegaFont(resolved, style.Value.Bold, style.Value.Italic));
             }
             else if (style.HasValue && (style.Value.Bold || style.Value.Italic))
             {
@@ -1041,7 +1055,7 @@ namespace AiDwgCore.Rendering
                 {
                     var styled = TrueTypeFontData.ResolveFont(def.FamilyName, null, style.Value.Bold, style.Value.Italic, out _, text);
                     if (styled != null)
-                        return RegisterFont(styled);
+                        return RegisterFont(PickCompactIfMegaFont(styled, style.Value.Bold, style.Value.Italic));
                 }
             }
             return EnsureDefaultFontSlot();
@@ -1832,12 +1846,17 @@ namespace AiDwgCore.Rendering
 
             string gsTag = color.A < 255 ? _docBuilder.RegisterAlphaState(color.A) : null;
 
+            double trk = (textStyle.HasValue && textStyle.Value.Tracking > 0.05)
+                ? Math.Max(0.5, Math.Min(2.5, textStyle.Value.Tracking))
+                : 1.0;
+
             for (int li = 0; li < lines.Length; li++)
             {
                 string line = lines[li];
                 if (string.IsNullOrWhiteSpace(line)) continue;
 
-                double lineWidthPt = MeasureLinePt(line, fontSizePt, slot.FontData) * wf;
+                double unscaledLinePt = MeasureLinePt(line, fontSizePt, slot.FontData);
+                double lineWidthPt = unscaledLinePt * wf * trk;
 
                 double localX = 0.0;
                 if (attachment == AttachmentPointType.TopCenter ||
@@ -1884,7 +1903,17 @@ namespace AiDwgCore.Rendering
                 _stream.AppendLine($"{F(color.R / 255.0)} {F(color.G / 255.0)} {F(color.B / 255.0)} rg");
                 _stream.AppendLine($"/{slot.ResourceTag} {F(fontSizePt)} Tf");
                 _stream.AppendLine($"{F(a)} {F(b)} {F(c)} {F(d)} {F(tx)} {F(ty)} Tm");
+                bool emitTc = Math.Abs(trk - 1.0) > 1e-3 && line.Length > 0;
+                if (emitTc)
+                {
+                    double tcPt = (trk - 1.0) * (unscaledLinePt / line.Length);
+                    _stream.AppendLine($"{F(tcPt)} Tc");
+                }
                 _stream.Append(EncodePdfStringLiteral(line, slot)).AppendLine(" Tj");
+                if (emitTc)
+                {
+                    _stream.AppendLine("0 Tc");
+                }
                 _stream.AppendLine("ET");
                 if (gsTag != null) _stream.AppendLine("Q");
             }
