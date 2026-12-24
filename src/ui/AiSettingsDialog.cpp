@@ -684,6 +684,62 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     setWindowTitle(tr("Настройки ИИ-Инженера"));
     setMinimumSize(700, 500);
+    const bool darkTheme = (AiHostRegistry::host() && AiHostRegistry::host()->themeOverride() == 2) ||
+                           ((!AiHostRegistry::host() || AiHostRegistry::host()->themeOverride() == 0) &&
+                            palette().color(QPalette::Window).lightness() < 128);
+    if (darkTheme) {
+        QPalette dp = palette();
+        dp.setColor(QPalette::Window, QColor(QStringLiteral("#0d1117")));
+        dp.setColor(QPalette::WindowText, QColor(QStringLiteral("#e2e8f0")));
+        dp.setColor(QPalette::Base, QColor(QStringLiteral("#161b22")));
+        dp.setColor(QPalette::AlternateBase, QColor(QStringLiteral("#1c2128")));
+        dp.setColor(QPalette::Text, QColor(QStringLiteral("#f1f5f9")));
+        dp.setColor(QPalette::Button, QColor(QStringLiteral("#21262d")));
+        dp.setColor(QPalette::ButtonText, QColor(QStringLiteral("#f1f5f9")));
+        dp.setColor(QPalette::Mid, QColor(QStringLiteral("#64748b")));
+        dp.setColor(QPalette::Dark, QColor(QStringLiteral("#30363d")));
+        dp.setColor(QPalette::Light, QColor(QStringLiteral("#475569")));
+        dp.setColor(QPalette::Highlight, QColor(QStringLiteral("#1f6feb")));
+        dp.setColor(QPalette::HighlightedText, QColor(QStringLiteral("#ffffff")));
+        setPalette(dp);
+        setStyleSheet(QStringLiteral(
+            "QDialog { background-color: #0d1117; color: #e2e8f0; }"
+            "QWidget { color: #e2e8f0; }"
+            "QTabWidget::pane { background-color: #0d1117; border: 1px solid #30363d; border-radius: 4px; }"
+            "QTabBar::tab { background-color: #161b22; color: #94a3b8; border: 1px solid #30363d; border-bottom: none; padding: 5px 10px; margin-right: 2px; border-top-left-radius: 4px; border-top-right-radius: 4px; }"
+            "QTabBar::tab:selected { background-color: #0d1117; color: #f8fafc; font-weight: bold; }"
+            "QTabBar::tab:hover:!selected { background-color: #21262d; color: #e2e8f0; }"
+            "QGroupBox { background-color: #0d1117; border: 1px solid #30363d; border-radius: 6px; margin-top: 10px; padding-top: 8px; color: #e2e8f0; }"
+            "QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; left: 10px; padding: 0 4px; color: #cbd5e1; }"
+            "QFrame { background-color: #161b22; border-color: #30363d; }"
+            "QScrollArea, QScrollArea > QWidget > QWidget { background-color: #0d1117; border: none; }"
+            "QListWidget { background-color: #161b22; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; }"
+            "QListWidget::item:selected { background-color: #1f6feb; color: #ffffff; }"
+            "QListWidget::item:hover:!selected { background-color: #21262d; }"
+            "QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit { background-color: #161b22; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 3px 6px; }"
+            "QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QPlainTextEdit:disabled { background-color: #11161d; color: #64748b; }"
+            "QComboBox QAbstractItemView { background-color: #161b22; color: #f1f5f9; selection-background-color: #1f6feb; border: 1px solid #30363d; }"
+            "QPushButton { background-color: #21262d; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 4px 10px; }"
+            "QPushButton:hover { background-color: #30363d; }"
+            "QPushButton:disabled { color: #64748b; background-color: #161b22; }"
+            "QToolButton { background-color: #21262d; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 2px 4px; }"
+            "QToolButton:hover { background-color: #30363d; }"
+            "QToolButton:checked { background-color: #1f6feb; border-color: #388bfd; }"
+            "QCheckBox, QLabel { color: #e2e8f0; background: transparent; }"
+            "QCheckBox { min-height: 20px; spacing: 6px; }"
+            "QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #64748b; border-radius: 3px; background-color: #161b22; }"
+            "QCheckBox::indicator:hover { border-color: #93c5fd; }"
+            "QCheckBox::indicator:checked { background-color: #1f6feb; border: 2px solid #93c5fd; }"
+            "QCheckBox::indicator:disabled { background-color: #11161d; border-color: #30363d; }"
+            "QCheckBox:disabled { color: #64748b; }"
+            "QSplitter::handle { background-color: #30363d; }"));
+    }
+    const QString mutedColor = darkTheme ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b");
+    const QString warnColor = darkTheme ? QStringLiteral("#fbbf24") : QStringLiteral("#92400e");
+    const QString infoColor = darkTheme ? QStringLiteral("#93c5fd") : QStringLiteral("#1e3a8a");
+    const QString errColor = darkTheme ? QStringLiteral("#f87171") : QStringLiteral("#b91c1c");
+    const QString okColor = darkTheme ? QStringLiteral("#4ade80") : QStringLiteral("#15803d");
+    const QString neutralResultColor = darkTheme ? QStringLiteral("#cbd5e1") : QStringLiteral("#374151");
     {
         QScreen *scr = parent ? parent->screen() : nullptr;
         if (!scr) scr = QGuiApplication::screenAt(QCursor::pos());
@@ -763,7 +819,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     // ── Left Column: Profiles List (resizable, stretches vertically) ──
     auto *leftCol = new QWidget(splitter);
-    leftCol->setMinimumWidth(205);
+    leftCol->setMinimumWidth(220);
     leftCol->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
     auto *listGroupLay = new QVBoxLayout(leftCol);
     listGroupLay->setContentsMargins(0, 0, 6, 0);
@@ -778,8 +834,9 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     profilesList->setAlternatingRowColors(false);
     profilesList->setUniformItemSizes(false);
     profilesList->setWordWrap(false);
+    profilesList->setTextElideMode(Qt::ElideRight);
     profilesList->setSpacing(2);
-    profilesList->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    profilesList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     profilesList->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     profilesList->setContextMenuPolicy(Qt::CustomContextMenu);
     profilesList->installEventFilter(this);
@@ -789,7 +846,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         "Alt+↑ / Alt+↓ — переместить выше/ниже; Del — удалить"));
     listGroupLay->addWidget(profilesList, 1);
 
-    // Row 1 under list: + Добавить | Копия | Удалить
+    // Row 1 under list: + Добавить | Копия
     auto *profTopBtns = new QHBoxLayout();
     profTopBtns->setContentsMargins(0, 0, 0, 0);
     profTopBtns->setSpacing(4);
@@ -804,44 +861,45 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     dupProfileBtn->setObjectName(QStringLiteral("aiSettingsDupProfileBtn"));
     dupProfileBtn->setToolTip(tr("Дублировать выбранный профиль (Ctrl+D)"));
 
-    auto *delProfileBtn = new QPushButton(tr("Удалить"), leftCol);
-    delProfileBtn->setObjectName(QStringLiteral("aiSettingsDelProfileBtn"));
-    delProfileBtn->setToolTip(tr("Удалить выбранный профиль (Del)"));
-
     profTopBtns->addWidget(addProfileBtn, 1);
     profTopBtns->addWidget(dupProfileBtn, 0);
-    profTopBtns->addWidget(delProfileBtn, 0);
     listGroupLay->addLayout(profTopBtns, 0);
 
-    // Row 2 under list: ↑ | ↓ | ★ Активный
+    // Row 2 under list: ★ Активный | ↑ | ↓ | 🗑
     auto *profBottomBtns = new QHBoxLayout();
     profBottomBtns->setContentsMargins(0, 0, 0, 0);
     profBottomBtns->setSpacing(4);
-
-    auto *moveUpBtn = new QPushButton(QStringLiteral("↑"), leftCol);
-    moveUpBtn->setObjectName(QStringLiteral("aiSettingsMoveUpBtn"));
-    moveUpBtn->setFixedWidth(30);
-    moveUpBtn->setToolTip(tr("Переместить профиль выше (Alt+↑)"));
-
-    auto *moveDownBtn = new QPushButton(QStringLiteral("↓"), leftCol);
-    moveDownBtn->setObjectName(QStringLiteral("aiSettingsMoveDownBtn"));
-    moveDownBtn->setFixedWidth(30);
-    moveDownBtn->setToolTip(tr("Переместить профиль ниже (Alt+↓)"));
 
     auto *setActiveBtn = new QPushButton(tr("★ Активный"), leftCol);
     setActiveBtn->setObjectName(QStringLiteral("aiSettingsSetActiveBtn"));
     setActiveBtn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     setActiveBtn->setToolTip(tr("Назначить выбранный профиль активным по умолчанию (Пробел)"));
 
+    auto *moveUpBtn = new QPushButton(QStringLiteral("↑"), leftCol);
+    moveUpBtn->setObjectName(QStringLiteral("aiSettingsMoveUpBtn"));
+    moveUpBtn->setFixedWidth(28);
+    moveUpBtn->setToolTip(tr("Переместить профиль выше (Alt+↑)"));
+
+    auto *moveDownBtn = new QPushButton(QStringLiteral("↓"), leftCol);
+    moveDownBtn->setObjectName(QStringLiteral("aiSettingsMoveDownBtn"));
+    moveDownBtn->setFixedWidth(28);
+    moveDownBtn->setToolTip(tr("Переместить профиль ниже (Alt+↓)"));
+
+    auto *delProfileBtn = new QPushButton(QStringLiteral("🗑"), leftCol);
+    delProfileBtn->setObjectName(QStringLiteral("aiSettingsDelProfileBtn"));
+    delProfileBtn->setFixedWidth(30);
+    delProfileBtn->setToolTip(tr("Удалить выбранный профиль (Del)"));
+
+    profBottomBtns->addWidget(setActiveBtn, 1);
     profBottomBtns->addWidget(moveUpBtn, 0);
     profBottomBtns->addWidget(moveDownBtn, 0);
-    profBottomBtns->addWidget(setActiveBtn, 1);
+    profBottomBtns->addWidget(delProfileBtn, 0);
     listGroupLay->addLayout(profBottomBtns, 0);
 
     if (customProvidersLocked) {
         auto *lockLbl = new QLabel(tr("🔒 Добавление личных API-провайдеров ограничено администратором."), leftCol);
         lockLbl->setWordWrap(true);
-        lockLbl->setStyleSheet(QStringLiteral("color: #92400e; font-size: 85%;"));
+        lockLbl->setStyleSheet(QStringLiteral("color: %1; font-size: 85%;").arg(warnColor));
         listGroupLay->addWidget(lockLbl, 0);
     }
 
@@ -852,7 +910,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     rightScroll->setFrameShape(QFrame::NoFrame);
     rightScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     rightScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    splitter->setSizes({245, 650});
+    splitter->setSizes({250, 645});
     auto *rightPane = new QWidget(rightScroll);
     auto *rightCol = new QVBoxLayout(rightPane);
     rightCol->setContentsMargins(6, 0, 4, 0);
@@ -867,8 +925,9 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     emptyStateLabel->setWordWrap(true);
     emptyStateLabel->setFrameShape(QFrame::StyledPanel);
     emptyStateLabel->setMargin(10);
-    emptyStateLabel->setStyleSheet(QStringLiteral(
-        "QLabel#aiSettingsEmptyStateLabel { background-color: #f8fafc; color: #334155; border: 1px dashed #94a3b8; border-radius: 6px; }"));
+    emptyStateLabel->setStyleSheet(darkTheme
+        ? QStringLiteral("QLabel#aiSettingsEmptyStateLabel { background-color: #161b22; color: #cbd5e1; border: 1px dashed #475569; border-radius: 6px; }")
+        : QStringLiteral("QLabel#aiSettingsEmptyStateLabel { background-color: #f8fafc; color: #334155; border: 1px dashed #94a3b8; border-radius: 6px; }"));
     emptyStateLabel->setVisible(mData.profiles.isEmpty());
     rightCol->addWidget(emptyStateLabel, 0);
 
@@ -878,8 +937,9 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         rightPane);
     corpBannerLbl->setObjectName(QStringLiteral("aiSettingsCorpBanner"));
     corpBannerLbl->setWordWrap(true);
-    corpBannerLbl->setStyleSheet(QStringLiteral(
-        "QLabel#aiSettingsCorpBanner { background-color: #eff6ff; color: #1e3a8a; border: 1px solid #93c5fd; border-radius: 6px; padding: 7px 9px; }"));
+    corpBannerLbl->setStyleSheet(darkTheme
+        ? QStringLiteral("QLabel#aiSettingsCorpBanner { background-color: #172554; color: #bfdbfe; border: 1px solid #3b82f6; border-radius: 6px; padding: 7px 9px; }")
+        : QStringLiteral("QLabel#aiSettingsCorpBanner { background-color: #eff6ff; color: #1e3a8a; border: 1px solid #93c5fd; border-radius: 6px; padding: 7px 9px; }"));
     corpBannerLbl->setVisible(false);
     rightCol->addWidget(corpBannerLbl, 0);
 
@@ -1117,7 +1177,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         tr("💡 По умолчанию параметры уже настроены под инженерные задачи (наведите курсор для подсказки)."),
         paramsGroup);
     paramsHintLabel->setWordWrap(true);
-    paramsHintLabel->setStyleSheet(QStringLiteral("color: #64748b; font-size: 85%;"));
+    paramsHintLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 85%;").arg(mutedColor));
     paramsLay->addWidget(paramsHintLabel);
 
     auto *visionCheck = new QCheckBox(tr("👁 Поддержка Vision (картинки / PDF)"), paramsGroup);
@@ -1141,7 +1201,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     auto *hintLabel = new QLabel(infoFrame);
     hintLabel->setWordWrap(true);
-    hintLabel->setStyleSheet(QStringLiteral("color: #64748b; font-size: 88%;"));
+    hintLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 88%;").arg(mutedColor));
 
     auto *testRow = new QHBoxLayout();
     testRow->setContentsMargins(0, 2, 0, 0);
@@ -1180,7 +1240,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         }
     });
 
-    auto setTestStatus = [testStatusEdit, copyStatusBtn](const QString &msg, const QString &colorHex) {
+    auto setTestStatus = [testStatusEdit, copyStatusBtn, darkTheme](const QString &msg, const QString &colorHex) {
         const QString trimmed = msg.trimmed();
         if (trimmed.isEmpty()) {
             testStatusEdit->clear();
@@ -1190,8 +1250,9 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         }
         testStatusEdit->setPlainText(trimmed);
         testStatusEdit->setStyleSheet(QStringLiteral(
-            "QPlainTextEdit#aiSettingsTestStatusEdit { color: %1; background: transparent; border: 1px solid #cbd5e1; border-radius: 4px; padding: 2px 4px; }")
-            .arg(colorHex.isEmpty() ? QStringLiteral("#1e293b") : colorHex));
+            "QPlainTextEdit#aiSettingsTestStatusEdit { color: %1; background: transparent; border: 1px solid %2; border-radius: 4px; padding: 2px 4px; }")
+            .arg(colorHex.isEmpty() ? (darkTheme ? QStringLiteral("#e2e8f0") : QStringLiteral("#1e293b")) : colorHex,
+                 darkTheme ? QStringLiteral("#30363d") : QStringLiteral("#cbd5e1")));
         const int lineEst = qMax(trimmed.count(QLatin1Char('\n')) + 1, (trimmed.size() / 76) + 1);
         const int h = qBound(34, 14 + lineEst * 17, 132);
         testStatusEdit->setFixedHeight(h);
@@ -1253,7 +1314,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
                                    .arg(source, extra), privTab);
         gpoWarn->setWordWrap(true);
         gpoWarn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
-        gpoWarn->setStyleSheet("color: #92400e; font-weight: bold;");
+        gpoWarn->setStyleSheet(QStringLiteral("color: %1; font-weight: bold;").arg(warnColor));
         privLayout->addWidget(gpoWarn, 0);
     }
 
@@ -1283,13 +1344,12 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     orZdrCheck->setToolTip(tr("Ограничивает маршрутизацию OpenRouter исключительно провайдерами с контрактом нулевого хранения логов (часть моделей может быть недоступна)."));
 
     auto *orRow = new QWidget(privTab);
-    orRow->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    auto *orLay = new QHBoxLayout(orRow);
+    orRow->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    auto *orLay = new QVBoxLayout(orRow);
     orLay->setContentsMargins(0, 0, 0, 0);
-    orLay->setSpacing(12);
+    orLay->setSpacing(3);
     orLay->addWidget(orDenyCheck);
     orLay->addWidget(orZdrCheck);
-    orLay->addStretch(1);
 
     auto *dlpScopeCombo = new QComboBox(privTab);
     configureShrinkableCombo(dlpScopeCombo, 10);
@@ -1319,7 +1379,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         "⚠️ Совет: DLP маскирует текст, но при разрешённом Vision реквизиты со сканов и штампов DWG могут уйти как картинки. "
         "Рекомендуется скрывать изображения для внешних облаков."), privTab);
     dlpVisionWarn->setWordWrap(true);
-    dlpVisionWarn->setStyleSheet("color: #b45309; font-size: 86%;");
+    dlpVisionWarn->setStyleSheet(QStringLiteral("color: %1; font-size: 86%;").arg(darkTheme ? QStringLiteral("#fbbf24") : QStringLiteral("#b45309")));
     auto updateDlpVisionWarn = [dlpScopeCombo, visionBlockCombo, dlpVisionWarn]() {
         const bool dlpOn = dlpScopeCombo->currentData().toInt() != static_cast<int>(AiPrivacyScope::Off);
         const bool visOff = visionBlockCombo->currentData().toInt() == static_cast<int>(AiPrivacyScope::Off);
@@ -1352,12 +1412,12 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     dlpMcpCheck->setChecked(mData.privacy.dlpMaskMcpBridge);
     dlpMcpCheck->setToolTip(tr("Обратимо маскирует ответы локального MCP Named Pipe для внешних клиентов (Claude Desktop / Cursor). Закрытые проекты на мосте блокируются всегда."));
     dlpCatGrid->addWidget(dlpOrgsCheck, 0, 0);
-    dlpCatGrid->addWidget(dlpPeopleCheck, 0, 1);
-    dlpCatGrid->addWidget(dlpProjectsCheck, 1, 0);
-    dlpCatGrid->addWidget(dlpPathsCheck, 1, 1);
-    dlpCatGrid->addWidget(dlpReqCheck, 2, 0);
-    dlpCatGrid->addWidget(dlpWebCheck, 2, 1);
-    dlpCatGrid->addWidget(dlpMcpCheck, 3, 0, 1, 2);
+    dlpCatGrid->addWidget(dlpPeopleCheck, 1, 0);
+    dlpCatGrid->addWidget(dlpProjectsCheck, 2, 0);
+    dlpCatGrid->addWidget(dlpPathsCheck, 3, 0);
+    dlpCatGrid->addWidget(dlpReqCheck, 4, 0);
+    dlpCatGrid->addWidget(dlpWebCheck, 5, 0);
+    dlpCatGrid->addWidget(dlpMcpCheck, 6, 0);
 
     auto *confBox = new QWidget(privTab);
     confBox->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
@@ -1426,7 +1486,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     retentionDaysSpin->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     auto *storageStatsLbl = new QLabel(storageBox);
     storageStatsLbl->setWordWrap(true);
-    storageStatsLbl->setStyleSheet(QStringLiteral("color: #64748b; font-size: 86%;"));
+    storageStatsLbl->setStyleSheet(QStringLiteral("color: %1; font-size: 86%;").arg(mutedColor));
     auto refreshStorageStatsLbl = [storageStatsLbl]() {
         const QJsonObject sum = AiSessionStore::classifiedStorageSummary();
         storageStatsLbl->setText(
@@ -1482,7 +1542,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     auto *dpapiLabel = new QLabel(tr("🔐 Хранение секретов: все API-ключи провайдеров, веб-поиска и пароль прокси автоматически шифруются через Windows DPAPI (привязаны к текущей учётной записи Windows)."), privTab);
     dpapiLabel->setWordWrap(true);
     dpapiLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
-    dpapiLabel->setStyleSheet("color: #64748b; font-size: 88%;");
+    dpapiLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 88%;").arg(mutedColor));
     privLayout->addWidget(dpapiLabel, 0);
 
     tabs->addTab(makeTabScroll(privTab, tabs), tr("🛡️ Конфиденциальность и DLP"));
@@ -1577,9 +1637,9 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     autoKbCheck->setToolTip(tr("Автоматически обновлять базу знаний проекта (PROJECT.md) в фоновом режиме."));
     autoKbCheck->setChecked(mData.autoUpdateProjectKnowledge);
     perfGrid->addWidget(streamCheck, 0, 0);
-    perfGrid->addWidget(cacheCheck, 0, 1);
-    perfGrid->addWidget(economyCheck, 1, 0);
-    perfGrid->addWidget(autoKbCheck, 1, 1);
+    perfGrid->addWidget(cacheCheck, 1, 0);
+    perfGrid->addWidget(economyCheck, 2, 0);
+    perfGrid->addWidget(autoKbCheck, 3, 0);
 
     globalForm->addRow(tr("Рассуждения:"), reasoningCombo);
     globalForm->addRow(tr("Инструменты:"), scopeCombo);
@@ -1655,12 +1715,12 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         webGroup->setEnabled(false);
         auto *webLockLbl = new QLabel(tr("⛔ Веб-поиск отключён администратором."), webGroup);
         webLockLbl->setWordWrap(true);
-        webLockLbl->setStyleSheet(QStringLiteral("color: #991b1b; font-weight: bold;"));
+        webLockLbl->setStyleSheet(QStringLiteral("color: %1; font-weight: bold;").arg(darkTheme ? QStringLiteral("#f87171") : QStringLiteral("#991b1b")));
         webForm->addRow(webLockLbl);
     } else if (corpSearxngForced) {
         auto *sxLockLbl = new QLabel(tr("🔒 Администратором задан корпоративный SearXNG."), webGroup);
         sxLockLbl->setWordWrap(true);
-        sxLockLbl->setStyleSheet(QStringLiteral("color: #1e3a8a; font-size: 86%;"));
+        sxLockLbl->setStyleSheet(QStringLiteral("color: %1; font-size: 86%;").arg(infoColor));
         webForm->addRow(sxLockLbl);
     }
 
@@ -1706,7 +1766,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     auto *webHintLabel = new QLabel(webGroup);
     webHintLabel->setWordWrap(true);
-    webHintLabel->setStyleSheet(QStringLiteral("color: #6b7280; font-size: 11px;"));
+    webHintLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 11px;").arg(mutedColor));
 
     auto updateWebProviderFields = [webProviderCombo, webCredLabel, webKeyEdit, webUrlEdit, webFolderLabel, webFolderIdEdit, webHintLabel]() {
         const QString prov = webProviderCombo->currentData().toString();
@@ -1792,7 +1852,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     testWebSearchBtn->setToolTip(tr("Выполнить тестовый запрос «ГОСТ Р 21.101-2020» с текущими (ещё не сохранёнными) настройками и показать реальный источник выдачи."));
     auto *webTestResultLabel = new QLabel(webTestWrap);
     webTestResultLabel->setWordWrap(true);
-    webTestResultLabel->setStyleSheet(QStringLiteral("font-size: 11px; color: #374151;"));
+    webTestResultLabel->setStyleSheet(QStringLiteral("font-size: 11px; color: %1;").arg(neutralResultColor));
     webTestRow->addWidget(testWebSearchBtn, 0);
     webTestRow->addWidget(webTestResultLabel, 1);
 
@@ -1815,7 +1875,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     if (corpProxyForced) {
         auto *pxLockLbl = new QLabel(tr("🔒 Параметры прокси принудительно заданы администратором."), proxyGroup);
         pxLockLbl->setWordWrap(true);
-        pxLockLbl->setStyleSheet(QStringLiteral("color: #1e3a8a; font-size: 86%;"));
+        pxLockLbl->setStyleSheet(QStringLiteral("color: %1; font-size: 86%;").arg(infoColor));
         proxyForm->addRow(pxLockLbl);
     }
 
@@ -1990,13 +2050,17 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         rebuildHelperCombo();
     };
 
-    auto updateTierBanner = [this, urlEdit, providerTypeCombo, tierBanner]() {
+    auto updateTierBanner = [this, darkTheme, urlEdit, providerTypeCombo, tierBanner]() {
         if (mEditedIdx < 0 || mEditedIdx >= mData.profiles.size()) return;
         const auto prov = AiLlmClient::providerTypeFromInt(providerTypeCombo->currentData().toInt());
         const AiProviderTrustTier tier = AiPrivacyShield::classifyEndpointUrl(urlEdit->text().trimmed(), prov);
-        const QString color = (tier == AiProviderTrustTier::Local) ? QStringLiteral("#1f6b47")
-                            : (tier == AiProviderTrustTier::RussianCloud) ? QStringLiteral("#255387")
-                            : QStringLiteral("#475569");
+        const QString color = darkTheme
+            ? ((tier == AiProviderTrustTier::Local) ? QStringLiteral("#4ade80")
+               : (tier == AiProviderTrustTier::RussianCloud) ? QStringLiteral("#60a5fa")
+               : QStringLiteral("#fbbf24"))
+            : ((tier == AiProviderTrustTier::Local) ? QStringLiteral("#1f6b47")
+               : (tier == AiProviderTrustTier::RussianCloud) ? QStringLiteral("#255387")
+               : QStringLiteral("#475569"));
         tierBanner->setStyleSheet(QStringLiteral("color: %1;").arg(color));
         tierBanner->setText(tr("<b>Контур:</b> %1 %2").arg(
             AiPrivacyShield::tierBadge(tier),
@@ -2978,9 +3042,9 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     connect(testWebSearchBtn, &QPushButton::clicked, this,
             [this, collectAllUiToData, webGroup, webProviderCombo, webKeyEdit, webFolderIdEdit, webUrlEdit,
-             webDomainsEdit, webSslCheck, testWebSearchBtn, webTestResultLabel]() {
+             webDomainsEdit, webSslCheck, testWebSearchBtn, webTestResultLabel, errColor, okColor, neutralResultColor]() {
         if (!webGroup->isChecked()) {
-            webTestResultLabel->setStyleSheet(QStringLiteral("font-size: 11px; color: #b91c1c;"));
+            webTestResultLabel->setStyleSheet(QStringLiteral("font-size: 11px; color: %1;").arg(errColor));
             webTestResultLabel->setText(tr("Сначала включите галочку «Веб-поиск и Интернет»."));
             return;
         }
@@ -3002,22 +3066,22 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         }
 
         testWebSearchBtn->setEnabled(false);
-        webTestResultLabel->setStyleSheet(QStringLiteral("font-size: 11px; color: #374151;"));
+        webTestResultLabel->setStyleSheet(QStringLiteral("font-size: 11px; color: %1;").arg(neutralResultColor));
         webTestResultLabel->setText(tr("Проверка поиска..."));
 
         QPointer<AiSettingsDialog> self(this);
         QPointer<QPushButton> btnPtr(testWebSearchBtn);
         QPointer<QLabel> lblPtr(webTestResultLabel);
-        QThread *worker = QThread::create([self, btnPtr, lblPtr, tmpCfg, hasProf, profCopy]() {
+        QThread *worker = QThread::create([self, btnPtr, lblPtr, tmpCfg, hasProf, profCopy, errColor, okColor]() {
             const QJsonObject res = AiWebTools::testWebSearch(
                 tmpCfg, QStringLiteral("ГОСТ Р 21.101-2020"), hasProf ? &profCopy : nullptr);
             if (!self) return;
-            QMetaObject::invokeMethod(self, [self, btnPtr, lblPtr, res]() {
+            QMetaObject::invokeMethod(self, [self, btnPtr, lblPtr, res, errColor, okColor]() {
                 if (!self) return;
                 if (btnPtr) btnPtr->setEnabled(true);
                 if (!lblPtr) return;
                 if (!res.value(QStringLiteral("ok")).toBool(false)) {
-                    lblPtr->setStyleSheet(QStringLiteral("font-size: 11px; color: #b91c1c;"));
+                    lblPtr->setStyleSheet(QStringLiteral("font-size: 11px; color: %1;").arg(errColor));
                     lblPtr->setText(tr("Ошибка: %1").arg(res.value(QStringLiteral("error")).toString()));
                     return;
                 }
@@ -3031,7 +3095,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
                     const QString d = item.value(QStringLiteral("domain")).toString();
                     top.append(QStringLiteral("%1) %2 (%3)").arg(i + 1).arg(t, d));
                 }
-                lblPtr->setStyleSheet(QStringLiteral("font-size: 11px; color: #15803d;"));
+                lblPtr->setStyleSheet(QStringLiteral("font-size: 11px; color: %1;").arg(okColor));
                 if (top.isEmpty()) {
                     lblPtr->setText(tr("OK · %1 · найдено 0 источников (ответ получен).").arg(used));
                 } else {

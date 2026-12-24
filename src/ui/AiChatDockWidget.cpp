@@ -319,8 +319,14 @@ AiChatDockWidget::~AiChatDockWidget()
         delete mScheduleToast;
         mScheduleToast = nullptr;
     }
+    if (mScheduler) {
+        QObject::disconnect(mScheduler, nullptr, this, nullptr);
+    }
     for (auto it = mLivePanes.cbegin(); it != mLivePanes.cend(); ++it) {
         if (it.value()) {
+            // Disconnect before saving & before child panes are deleted in ~QWidget(),
+            // otherwise child teardown signals invoke slots on a partially-destroyed dock.
+            QObject::disconnect(it.value(), nullptr, this, nullptr);
             it.value()->saveSessionNow();
         }
     }
@@ -1429,6 +1435,7 @@ void AiChatDockWidget::applyTheme()
                 "QLineEdit#aiHeaderTitleEdit { background-color: #0d1117; color: #f1f5f9; border: 1px solid #3b82f6; border-radius: 5px; padding: 0px 7px; font-size: 8.5pt; font-weight: bold; }"
                 "QToolButton#aiHeaderIconBtn { border: 1px solid #30363d; border-radius: 5px; "
                 "  background-color: #21262d; color: #e2e8f0; font-size: 9pt; padding: 0px 3px; }"
+                "QToolButton#aiHeaderIconBtn::menu-indicator { image: none; width: 0px; }"
                 "QToolButton#aiHeaderIconBtn:hover { background-color: #30363d; border-color: #4b5563; color: #ffffff; }"
                 "QToolButton#aiHeaderSchedBtn { border: 1px solid #30363d; border-radius: 5px; "
                 "  background-color: #21262d; color: #e2e8f0; font-size: 8.5pt; padding: 0px 5px; }"
@@ -1452,6 +1459,7 @@ void AiChatDockWidget::applyTheme()
                 "QLineEdit#aiHeaderTitleEdit { background-color: #ffffff; color: #0f172a; border: 1px solid #2563eb; border-radius: 5px; padding: 0px 7px; font-size: 8.5pt; font-weight: bold; }"
                 "QToolButton#aiHeaderIconBtn { border: 1px solid #cbd5e1; border-radius: 5px; "
                 "  background-color: #ffffff; color: #334155; font-size: 9pt; padding: 0px 3px; }"
+                "QToolButton#aiHeaderIconBtn::menu-indicator { image: none; width: 0px; }"
                 "QToolButton#aiHeaderIconBtn:hover { background-color: #e2e8f0; border-color: #94a3b8; color: #0f172a; }"
                 "QToolButton#aiHeaderSchedBtn { border: 1px solid #cbd5e1; border-radius: 5px; "
                 "  background-color: #ffffff; color: #334155; font-size: 8.5pt; padding: 0px 5px; }"

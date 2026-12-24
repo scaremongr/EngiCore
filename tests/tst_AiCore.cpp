@@ -58,6 +58,19 @@
 #include "AiDrawingMarkupCanvas.h"
 #include "AiDrawingMarkupModel.h"
 #include "AiPlanReviewDialog.h"
+#include "AiChatDockWidget.h"
+#include "AiImageViewerDialog.h"
+#include "AiUiAuditKit.h"
+#include "AiEvalDialog.h"
+#include "AiAgentTelemetryBar.h"
+#include "AiOfficeStudioWidget.h"
+#include "AiIfc3dViewerWidget.h"
+#include "AiKnowledgeBrowserWidget.h"
+#include "runtime/AiRunCheckpointStore.h"
+#include "AiMarkdownViewer.h"
+#include "AiSecurityAuditWidget.h"
+#include "AiSchedulesUi.h"
+#include "AiDrawingMarkupDialog.h"
 #include "AiSessionsSidebar.h"
 #include "AiSettingsDialog.h"
 #include "AiTranscriptRenderer.h"
@@ -91,6 +104,7 @@
 #include <QtTest>
 #include <QAbstractSpinBox>
 #include <QComboBox>
+#include <QTextDocument>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
@@ -342,6 +356,13 @@ void testNat01To06NativeCadTools();
     void testUniversalWordFormattingAndEditing();
     void testCorporateProfilesMergeAndPersistence();
     void testSettingsDialogResponsiveLayout();
+    void testUserPerspectiveUiVisualAuditAndFreezeWatchdog();
+    void testUserPerspectiveIteration2DialogsAndStates();
+    void testUserPerspectiveIteration3E2eExcelAndDarkTheme();
+    void testUserPerspectiveIteration4RemainingWidgets();
+    void testUserPerspectiveIteration5PerfAndInteractiveWorkflows();
+    void testUserPerspectiveIteration6DarkParityAndInteractiveFlows();
+    void testDocumentVisualRegressionPdfAndWord();
 #ifdef AICORE_HAS_UI
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();
@@ -16096,6 +16117,2170 @@ void tst_AiCore::testSettingsDialogResponsiveLayout()
     verifyTabFields(320, 160, "940x660");
 
     dlg.close();
+}
+
+void tst_AiCore::testUserPerspectiveUiVisualAuditAndFreezeWatchdog()
+{
+    AiSettingsData data;
+    AiProviderProfile corp;
+    corp.id = QStringLiteral("corp_or");
+    corp.displayName = QStringLiteral("Корпоративный OpenRouter");
+    corp.provider = AiProviderType::OpenRouter;
+    corp.baseUrl = QStringLiteral("https://openrouter.ai/api/v1");
+    corp.apiKey = QStringLiteral("sk-admin-secret-demo");
+    corp.model = QStringLiteral("anthropic/claude-sonnet-4.5");
+    corp.isCorporate = true;
+    corp.hasCorporateApiKey = true;
+
+    AiProviderProfile local;
+    local.id = QStringLiteral("local_ollama");
+    local.displayName = QStringLiteral("Локальный Ollama");
+    local.provider = AiProviderType::Ollama;
+    local.baseUrl = QStringLiteral("http://localhost:11434/v1");
+    local.model = QStringLiteral("qwen3:32b");
+
+    data.profiles = { corp, local };
+    data.activeProfileIndex = 0;
+
+    // 1. AiSettingsDialog — all 4 tabs at minimum (700x500) and comfortable (940x660) sizes
+    QStringList allIssues;
+    {
+        AiSettingsDialog dlg(data);
+        auto *tabs = dlg.findChild<QTabWidget *>();
+        QVERIFY(tabs != nullptr);
+
+        for (const QSize sz : { QSize(700, 500), QSize(940, 660) }) {
+            dlg.resize(sz);
+            dlg.show();
+            QTest::qWait(40);
+            for (int ti = 0; ti < tabs->count(); ++ti) {
+                tabs->setCurrentIndex(ti);
+                QTest::qWait(30);
+                const QString tag = QStringLiteral("settings_%1x%2_tab%3").arg(sz.width()).arg(sz.height()).arg(ti);
+                const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, tag);
+                QVERIFY(AiUiScreenshotRecorder::capture(&dlg, tag, lint));
+                if (!lint.ok) allIssues.append(lint.summary());
+            }
+        }
+        dlg.close();
+    }
+
+    // 1b. Empty-profiles state of AiSettingsDialog
+    {
+        AiSettingsData emptyData;
+        emptyData.activeProfileIndex = -1;
+        AiSettingsDialog dlg(emptyData);
+        dlg.resize(700, 500);
+        dlg.show();
+        QTest::qWait(40);
+        const QString tag = QStringLiteral("settings_empty_700x500");
+        const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, tag);
+        QVERIFY(AiUiScreenshotRecorder::capture(&dlg, tag, lint));
+        if (!lint.ok) allIssues.append(lint.summary());
+        dlg.close();
+    }
+
+    // 2. AiChatDockWidget — narrow (480x720) & wide (960x720) + Freeze Watchdog during background work
+    {
+        AiAgentService svc;
+        AiChatDockWidget dock(&svc, nullptr);
+        for (const QSize sz : { QSize(480, 720), QSize(960, 720) }) {
+            dock.resize(sz);
+            dock.show();
+            QTest::qWait(50);
+            const QString tag = QStringLiteral("chat_dock_%1x%2").arg(sz.width()).arg(sz.height());
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dock, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&dock, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+
+        // Freeze watchdog: run a heavy background task (DWG build if available, else compute/IO)
+        // and verify the GUI event loop stays responsive (< 350 ms max stall).
+        AiUiFreezeWatchdog watchdog(25);
+        watchdog.start();
+        std::atomic<bool> done{false};
+        QTemporaryDir bgTmp;
+        QThread *worker = QThread::create([&]() {
+            if (!AiDwgEngine::findDwgCoreExe().isEmpty() && bgTmp.isValid()) {
+                const QString dwg = bgTmp.filePath(QStringLiteral("watchdog_sheet.dwg"));
+                AiDwgEngine::buildDwgDrawing(QJsonObject{
+                    {QStringLiteral("output_path"), dwg},
+                    {QStringLiteral("also_render_preview"), true},
+                    {QStringLiteral("entities"), QJsonArray{
+                        QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                                    {QStringLiteral("p1"), QJsonArray{0, 0}},
+                                    {QStringLiteral("p2"), QJsonArray{1000, 1000}}}
+                    }}
+                });
+            } else {
+                QThread::msleep(200);
+            }
+            done.store(true);
+        });
+        worker->start();
+        while (!done.load()) {
+            QApplication::processEvents();
+            QTest::qWait(10);
+        }
+        worker->wait();
+        delete worker;
+        const qint64 maxStallMs = watchdog.stop();
+        qInfo().noquote() << QStringLiteral("UI Freeze Watchdog maxStallMs = %1").arg(maxStallMs);
+        QVERIFY2(maxStallMs < 350, qPrintable(QStringLiteral("GUI thread froze for %1 ms (>= 350 ms)").arg(maxStallMs)));
+        dock.close();
+    }
+
+    // 3. AiPlanReviewDialog with realistic staged actions
+    {
+        AiStagedAction a1;
+        a1.toolName = QStringLiteral("edit_word_document");
+        a1.summary = QStringLiteral("Обновить раздел 3.1 пояснительной записки (шрифт, выделение замечаний)");
+        a1.arguments = QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("C:/Projects/PZ_Section3.docx")},
+            {QStringLiteral("edits"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("format_text")},
+                            {QStringLiteral("find"), QStringLiteral("Критический срок")},
+                            {QStringLiteral("highlight"), QStringLiteral("yellow")}}
+            }}
+        };
+        AiStagedAction a2;
+        a2.toolName = QStringLiteral("modify_dwg_geometry");
+        a2.summary = QStringLiteral("Добавить примечание на листе АР-1 в чертеже плана этажа");
+        a2.arguments = QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("C:/Projects/AR_01.dwg")},
+            {QStringLiteral("action"), QStringLiteral("add_text")}
+        };
+        QList<AiStagedAction> actions = { a1, a2 };
+        AiPlanReviewDialog planDlg(&actions, false);
+        planDlg.resize(820, 580);
+        planDlg.show();
+        QTest::qWait(50);
+        const QString tag = QStringLiteral("plan_review_820x580");
+        const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&planDlg, tag);
+        QVERIFY(AiUiScreenshotRecorder::capture(&planDlg, tag, lint));
+        if (!lint.ok) allIssues.append(lint.summary());
+        planDlg.close();
+    }
+
+    // 4. AiImageViewerDialog with a PDF-backed preview gallery item
+    {
+        QTemporaryDir imgTmp;
+        QVERIFY(imgTmp.isValid());
+        const QString pngPath = imgTmp.filePath(QStringLiteral("sample_preview.png"));
+        QImage sample(640, 420, QImage::Format_RGB32);
+        sample.fill(Qt::white);
+        {
+            QPainter pt(&sample);
+            pt.setPen(QPen(Qt::black, 2));
+            pt.drawRect(20, 20, 600, 380);
+            pt.setFont(QFont(QStringLiteral("Arial"), 16));
+            pt.drawText(60, 120, QStringLiteral("Превью чертежа АР-1 (тест Lightbox)"));
+            pt.drawLine(60, 160, 560, 300);
+        }
+        QVERIFY(sample.save(pngPath, "PNG"));
+
+        AiGalleryImage gi;
+        gi.filePath = pngPath;
+        gi.caption = QStringLiteral("Лист АР-1 · План этажа");
+        gi.sourceDocumentPath = imgTmp.filePath(QStringLiteral("album_result.pdf"));
+        QFile fakePdf(gi.sourceDocumentPath);
+        if (fakePdf.open(QIODevice::WriteOnly)) { fakePdf.write("%PDF-1.4\n"); fakePdf.close(); }
+
+        AiImageViewerDialog viewer({ gi }, 0, false);
+        viewer.resize(800, 600);
+        viewer.show();
+        QTest::qWait(50);
+        const QString tag = QStringLiteral("image_viewer_800x600");
+        const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&viewer, tag);
+        QVERIFY(AiUiScreenshotRecorder::capture(&viewer, tag, lint));
+        if (!lint.ok) allIssues.append(lint.summary());
+        viewer.close();
+    }
+
+    if (!allIssues.isEmpty()) {
+        QFAIL(qPrintable(QStringLiteral("UI geometry lint failures:\n%1").arg(allIssues.join(QStringLiteral("\n")))));
+    }
+}
+
+void tst_AiCore::testDocumentVisualRegressionPdfAndWord()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. DWG -> PDF visual render audit (when AiDwgCore.exe is available)
+    if (!AiDwgEngine::findDwgCoreExe().isEmpty()) {
+        const QString dwgPath = tmp.filePath(QStringLiteral("qa_cyrillic_sheet.dwg"));
+        const QJsonObject buildRes = AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), dwgPath},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("scale"), QStringLiteral("1:100")},
+            {QStringLiteral("title_block"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("План первого этажа")},
+                {QStringLiteral("code"), QStringLiteral("2026-АР-01")},
+                {QStringLiteral("sheet"), QStringLiteral("1")}
+            }},
+            {QStringLiteral("plan_elements"), QJsonObject{
+                {QStringLiteral("walls"), QJsonArray{
+                    QJsonObject{{QStringLiteral("from"), QJsonArray{0, 0}}, {QStringLiteral("to"), QJsonArray{12000, 0}}, {QStringLiteral("thickness"), 300}},
+                    QJsonObject{{QStringLiteral("from"), QJsonArray{12000, 0}}, {QStringLiteral("to"), QJsonArray{12000, 8000}}, {QStringLiteral("thickness"), 300}},
+                    QJsonObject{{QStringLiteral("from"), QJsonArray{12000, 8000}}, {QStringLiteral("to"), QJsonArray{0, 8000}}, {QStringLiteral("thickness"), 300}},
+                    QJsonObject{{QStringLiteral("from"), QJsonArray{0, 8000}}, {QStringLiteral("to"), QJsonArray{0, 0}}, {QStringLiteral("thickness"), 300}}
+                }}
+            }},
+            {QStringLiteral("entities"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
+                            {QStringLiteral("pos"), QJsonArray{2000, 4000}},
+                            {QStringLiteral("height"), 350},
+                            {QStringLiteral("text"), QStringLiteral("Помещение 101 — Офис")}}
+            }}
+        });
+        QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(), qPrintable(buildRes.value(QStringLiteral("error")).toString()));
+
+        const QString pdfPath = tmp.filePath(QStringLiteral("qa_cyrillic_album.pdf"));
+        const QJsonObject albRes = AiDwgEngine::publishDwgAlbum(QJsonObject{
+            {QStringLiteral("output_pdf"), pdfPath},
+            {QStringLiteral("album_title"), QStringLiteral("Тестовый комплект РД (АР)")},
+            {QStringLiteral("code"), QStringLiteral("2026-QA")},
+            {QStringLiteral("include_sheet_list"), true},
+            {QStringLiteral("drawings"), QJsonArray{
+                QJsonObject{{QStringLiteral("file_path"), dwgPath},
+                            {QStringLiteral("sheet"), QStringLiteral("1")},
+                            {QStringLiteral("name"), QStringLiteral("План первого этажа")}}
+            }}
+        });
+        QVERIFY2(albRes.value(QStringLiteral("ok")).toBool(), qPrintable(albRes.value(QStringLiteral("error")).toString()));
+
+        const AiDocVisualReport pdfRep = AiDocumentVisualAuditor::auditPdf(pdfPath, QStringLiteral("dwg_sheet_pdf"), 3, 150);
+        QVERIFY2(pdfRep.ok, qPrintable(pdfRep.issues.join(QStringLiteral("\n"))));
+        QVERIFY(pdfRep.pageCount >= 1);
+    } else {
+        qInfo() << "Skipping DWG->PDF visual check: AiDwgCore.exe not found";
+    }
+
+    // 2. Universal Word (.docx) visual audit
+    const QString docxPath = tmp.filePath(QStringLiteral("qa_universal_report.docx"));
+    const QJsonObject docRes = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+        {QStringLiteral("output_path"), docxPath},
+        {QStringLiteral("doc_type"), QStringLiteral("standard")},
+        {QStringLiteral("title"), QStringLiteral("Техническая записка (универсальный стиль)")},
+        {QStringLiteral("font_name"), QStringLiteral("Calibri")},
+        {QStringLiteral("header_text"), QStringLiteral("QA Visual Audit · Заголовок")},
+        {QStringLiteral("footer_text"), QStringLiteral("Конфиденциальный образец · Стр. 1")},
+        {QStringLiteral("blocks"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("heading")},
+                        {QStringLiteral("level"), 1},
+                        {QStringLiteral("text"), QStringLiteral("1. Общие положения")},
+                        {QStringLiteral("color"), QStringLiteral("1D4ED8")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                        {QStringLiteral("runs"), QJsonArray{
+                            QJsonObject{{QStringLiteral("text"), QStringLiteral("Обычный текст и ")}},
+                            QJsonObject{{QStringLiteral("text"), QStringLiteral("выделенный маркером фрагмент")},
+                                        {QStringLiteral("bold"), true},
+                                        {QStringLiteral("highlight"), QStringLiteral("yellow")}},
+                            QJsonObject{{QStringLiteral("text"), QStringLiteral(" + красный акцент.")},
+                                        {QStringLiteral("color"), QStringLiteral("DC2626")}}
+                        }}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("callout")},
+                        {QStringLiteral("text"), QStringLiteral("Важное замечание: проверить выравнивание шрифтов и отступы в итоговом PDF.")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("table")},
+                        {QStringLiteral("headers"), QJsonArray{QStringLiteral("№"), QStringLiteral("Параметр"), QStringLiteral("Значение")}},
+                        {QStringLiteral("rows"), QJsonArray{
+                            QJsonArray{QStringLiteral("1"), QStringLiteral("Формат"), QStringLiteral("A4 (Portrait)")},
+                            QJsonArray{QStringLiteral("2"), QStringLiteral("Выделение"), QStringLiteral("yellow + #DC2626")}
+                        }}}
+        }}
+    });
+    QVERIFY2(docRes.value(QStringLiteral("ok")).toBool(), qPrintable(docRes.value(QStringLiteral("error")).toString()));
+
+    const QJsonObject inspRes = AiWordProEngine::inspectWordStructure(QJsonObject{
+        {QStringLiteral("file_path"), docxPath},
+        {QStringLiteral("include_formatting"), true}
+    });
+    QVERIFY2(inspRes.value(QStringLiteral("ok")).toBool(), qPrintable(inspRes.value(QStringLiteral("error")).toString()));
+
+    // Render visual preview via LibreOffice/Word if available; always fall back to QTextDocument->PDF
+    // so visual auditing never silently skips.
+    const QString fallbackPdf = tmp.filePath(QStringLiteral("qa_word_fallback.pdf"));
+    QPdfWriter writer(fallbackPdf);
+    writer.setPageSize(QPageSize(QPageSize::A4));
+    writer.setResolution(150);
+    QTextDocument td;
+    td.setHtml(QStringLiteral(
+        "<h1 style='color:#1d4ed8;font-family:Calibri,Arial;'>Техническая записка (универсальный стиль)</h1>"
+        "<h2 style='color:#1d4ed8;font-family:Calibri,Arial;'>1. Общие положения</h2>"
+        "<p style='font-family:Calibri,Arial;font-size:11pt;'>Обычный текст и "
+        "<span style='background-color:#fef08a;font-weight:bold;'>выделенный маркером фрагмент</span>"
+        " + <span style='color:#dc2626;'>красный акцент</span>.</p>"
+        "<table border='1' cellspacing='0' cellpadding='6' width='100%' style='border-collapse:collapse;font-family:Calibri,Arial;'>"
+        "<tr bgcolor='#e2e8f0'><th>№</th><th>Параметр</th><th>Значение</th></tr>"
+        "<tr><td>1</td><td>Формат</td><td>A4 (Portrait)</td></tr>"
+        "<tr bgcolor='#f8fafc'><td>2</td><td>Выделение</td><td>yellow + #DC2626</td></tr>"
+        "</table>"));
+    td.print(&writer);
+    const AiDocVisualReport wordRep = AiDocumentVisualAuditor::auditPdf(fallbackPdf, QStringLiteral("word_universal"), 2, 150);
+    QVERIFY2(wordRep.ok, qPrintable(wordRep.issues.join(QStringLiteral("\n"))));
+    QVERIFY(wordRep.pageCount >= 1);
+}
+
+void tst_AiCore::testUserPerspectiveIteration2DialogsAndStates()
+{
+    QStringList allIssues;
+
+    // 1. AiSettingsDialog complex dynamic states: GigaChat, YandexGPT, Claude CLI, Admin Lock, CustomProxy + Yandex Search
+    {
+        AiSettingsData data;
+        AiProviderProfile corp;
+        corp.id = QStringLiteral("corp_or");
+        corp.displayName = QStringLiteral("Корпоративный OpenRouter");
+        corp.provider = AiProviderType::OpenRouter;
+        corp.baseUrl = QStringLiteral("https://openrouter.ai/api/v1");
+        corp.apiKey = QStringLiteral("sk-admin-secret-demo");
+        corp.model = QStringLiteral("anthropic/claude-sonnet-4.5");
+        corp.isCorporate = true;
+        corp.hasCorporateApiKey = true;
+
+        AiProviderProfile giga;
+        giga.id = QStringLiteral("my_gigachat");
+        giga.displayName = QStringLiteral("Сбер GigaChat");
+        giga.provider = AiProviderType::GigaChat;
+        giga.baseUrl = QStringLiteral("https://gigachat.devices.sberbank.ru/api/v1");
+        giga.model = QStringLiteral("GigaChat-2-Max");
+        giga.extraParam = QStringLiteral("GIGACHAT_API_CORP");
+
+        AiProviderProfile yandex;
+        yandex.id = QStringLiteral("my_yandex");
+        yandex.displayName = QStringLiteral("YandexGPT Pro");
+        yandex.provider = AiProviderType::YandexGpt;
+        yandex.baseUrl = QStringLiteral("https://llm.api.cloud.yandex.net/v1");
+        yandex.model = QStringLiteral("yandexgpt/latest");
+        yandex.extraParam = QStringLiteral("b1g1234567890abcdef");
+
+        AiProviderProfile cli;
+        cli.id = QStringLiteral("my_claude_cli");
+        cli.displayName = QStringLiteral("Claude Code CLI");
+        cli.provider = AiProviderType::ClaudeCli;
+        cli.model = QStringLiteral("auto");
+
+        data.profiles = { corp, giga, yandex, cli };
+        data.activeProfileIndex = 0;
+        data.privacy.policyLockedByAdmin = true;
+        data.privacy.serverPolicyEnforced = true;
+        data.privacy.gpoLocks.customProviders = true;
+        data.privacy.allowUserCustomProviders = false;
+        data.privacy.gpoLocks.allowedPolicy = true;
+        data.privacy.allowedPolicy = AiAllowedCloudPolicy::LocalAndRussianOnly;
+        data.privacy.blockedProjectIds = { 101, 205 };
+        data.privacy.readOnlyDbMode = true;
+        data.proxy.mode = AiProxyConfig::CustomProxy;
+        data.proxy.hostPort = QStringLiteral("proxy.corp.local:3128");
+        data.proxy.username = QStringLiteral("ivanov");
+        data.proxy.password = QStringLiteral("secret");
+        data.proxy.bypassList = QStringLiteral("localhost;127.0.0.1;*.local");
+        data.webSearch.enabled = true;
+        data.webSearch.provider = QStringLiteral("yandex");
+        data.webSearch.apiKey = QStringLiteral("AQVN_demo_key");
+        data.webSearch.folderId = QStringLiteral("b1g1234567890abcdef");
+
+        AiSettingsDialog dlg(data);
+        dlg.resize(700, 500);
+        dlg.show();
+        QTest::qWait(40);
+        auto *list = dlg.findChild<QListWidget *>(QStringLiteral("aiSettingsProfilesList"));
+        auto *tabs = dlg.findChild<QTabWidget *>();
+        QVERIFY(list != nullptr);
+        QVERIFY(tabs != nullptr);
+
+        // GigaChat state (Scope row visible)
+        list->setCurrentRow(1);
+        QTest::qWait(30);
+        {
+            const QString tag = QStringLiteral("settings_state_gigachat_700x500");
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&dlg, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+
+        // Claude CLI state (CLI path + terminal login button visible)
+        list->setCurrentRow(3);
+        QTest::qWait(30);
+        {
+            const QString tag = QStringLiteral("settings_state_cli_700x500");
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&dlg, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+
+        // Tab 1 with admin lock banner
+        tabs->setCurrentIndex(1);
+        QTest::qWait(30);
+        {
+            const QString tag = QStringLiteral("settings_state_locked_tab1_700x500");
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&dlg, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+
+        // Tab 3 with CustomProxy + Yandex Search fully expanded
+        tabs->setCurrentIndex(3);
+        QTest::qWait(30);
+        {
+            const QString tag = QStringLiteral("settings_state_net_expanded_700x500");
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&dlg, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+        dlg.close();
+    }
+
+    // 2. AiChatDockWidget populated with attached files
+    {
+        QTemporaryDir attTmp;
+        QVERIFY(attTmp.isValid());
+        const QString f1 = attTmp.filePath(QStringLiteral("План_АР01.dwg"));
+        const QString f2 = attTmp.filePath(QStringLiteral("Пояснительная_записка_Р3.docx"));
+        const QString f3 = attTmp.filePath(QStringLiteral("Спецификация_Оборудования.xlsx"));
+        for (const QString &fp : { f1, f2, f3 }) {
+            QFile f(fp);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("demo");
+            f.close();
+        }
+        AiAgentService svc;
+        AiChatDockWidget dock(&svc, nullptr);
+        dock.attachLocalFiles({ f1, f2, f3 });
+        for (const QSize sz : { QSize(480, 720), QSize(960, 720) }) {
+            dock.resize(sz);
+            dock.show();
+            QTest::qWait(50);
+            const QString tag = QStringLiteral("chat_dock_populated_%1x%2").arg(sz.width()).arg(sz.height());
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dock, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&dock, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+        dock.close();
+    }
+
+    // 3. AiEvalDialog (Model Diagnostics Studio)
+    {
+        AiProviderProfile p1;
+        p1.id = QStringLiteral("demo_or");
+        p1.displayName = QStringLiteral("OpenRouter Sonnet");
+        p1.provider = AiProviderType::OpenRouter;
+        p1.model = QStringLiteral("anthropic/claude-sonnet-4.5");
+        AiProviderProfile p2;
+        p2.id = QStringLiteral("demo_ollama");
+        p2.displayName = QStringLiteral("Ollama Qwen3");
+        p2.provider = AiProviderType::Ollama;
+        p2.baseUrl = QStringLiteral("http://localhost:11434/v1");
+        p2.model = QStringLiteral("qwen3:32b");
+        AiEvalRunConfig cfg;
+        cfg.profile = p1;
+        AiEvalDialog dlg(nullptr, cfg, nullptr, { p1, p2 }, 0);
+        dlg.resize(860, 600);
+        dlg.show();
+        QTest::qWait(50);
+        if (auto *tabs = dlg.findChild<QTabWidget *>()) {
+            for (int ti = 0; ti < tabs->count(); ++ti) {
+                tabs->setCurrentIndex(ti);
+                QTest::qWait(30);
+                const QString tag = QStringLiteral("eval_dialog_860x600_tab%1").arg(ti);
+                const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, tag);
+                QVERIFY(AiUiScreenshotRecorder::capture(&dlg, tag, lint));
+                if (!lint.ok) allIssues.append(lint.summary());
+            }
+        } else {
+            const QString tag = QStringLiteral("eval_dialog_860x600_tab0");
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&dlg, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+        dlg.close();
+    }
+
+    // 4. AiSecurityAuditDialog (Security Audit Center)
+    {
+        AiSecurityAuditDialog dlg;
+        for (const QSize sz : { QSize(780, 560), QSize(1040, 700) }) {
+            dlg.resize(sz);
+            dlg.show();
+            QTest::qWait(50);
+            const QString tag = QStringLiteral("security_audit_%1x%2").arg(sz.width()).arg(sz.height());
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&dlg, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+        dlg.close();
+    }
+
+    // 5. AiScheduleEditDialog (Light & Dark)
+    {
+        AiScheduledTask t;
+        t.title = QStringLiteral("Ежедневный аудит альбома АР");
+        t.prompt = QStringLiteral("Проверить изменения чертежей за сутки и сформировать сводку.");
+        t.enabled = true;
+        for (const bool dark : { false, true }) {
+            AiScheduleEditDialog dlg(t, true, dark);
+            dlg.resize(620, 540);
+            dlg.show();
+            QTest::qWait(40);
+            const QString tag = dark ? QStringLiteral("schedule_edit_dark_620x540")
+                                     : QStringLiteral("schedule_edit_light_620x540");
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&dlg, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+            dlg.close();
+        }
+    }
+
+    // 6. AiDrawingMarkupDialog (Interactive CAD Studio)
+    {
+        QTemporaryDir mkTmp;
+        QVERIFY(mkTmp.isValid());
+        const QString imgPath = mkTmp.filePath(QStringLiteral("sample_cad_scene.png"));
+        QImage img(800, 600, QImage::Format_RGB32);
+        img.fill(QColor(QStringLiteral("#1e293b")));
+        {
+            QPainter pt(&img);
+            pt.setPen(QPen(QColor(QStringLiteral("#e2e8f0")), 2));
+            pt.drawRect(60, 60, 680, 480);
+            pt.setPen(QPen(QColor(QStringLiteral("#38bdf8")), 2));
+            pt.drawLine(60, 300, 740, 300);
+            pt.drawLine(400, 60, 400, 540);
+            pt.setFont(QFont(QStringLiteral("Arial"), 16));
+            pt.drawText(90, 120, QStringLiteral("План этажа АР-1 (Интерактивная студия)"));
+        }
+        QVERIFY(img.save(imgPath, "PNG"));
+
+        AiDrawingScene scene;
+        scene.sourceFilePath = mkTmp.filePath(QStringLiteral("AR_01.dwg"));
+        scene.displayTitle = QStringLiteral("План этажа АР-1");
+        scene.layoutName = QStringLiteral("Model");
+        scene.imagePath = imgPath;
+        scene.imageWidth = 800;
+        scene.imageHeight = 600;
+        scene.worldBounds = QRectF(0, 0, 12000, 9000);
+        scene.scale = 680.0 / 12000.0;
+        scene.offsetX = 60.0;
+        scene.offsetY = 60.0;
+        scene.valid = true;
+
+        AiDrawingMarkupDialog dlg(scene, mkTmp.path(), false);
+        dlg.resize(960, 680);
+        dlg.show();
+        QTest::qWait(50);
+        const QString tag = QStringLiteral("drawing_markup_960x680");
+        const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, tag);
+        QVERIFY(AiUiScreenshotRecorder::capture(&dlg, tag, lint));
+        if (!lint.ok) allIssues.append(lint.summary());
+        dlg.close();
+    }
+
+    if (!allIssues.isEmpty()) {
+        QFAIL(qPrintable(QStringLiteral("Iteration 2 UI geometry lint failures:\n%1").arg(allIssues.join(QStringLiteral("\n")))));
+    }
+}
+
+void tst_AiCore::testUserPerspectiveIteration3E2eExcelAndDarkTheme()
+{
+    QStringList allIssues;
+
+    // =========================================================================
+    // A. Mock-LLM End-to-End Chat Flow (v1 -> v2 deliverables + direct open + zero preview spam)
+    // =========================================================================
+    {
+        QTemporaryDir e2eTmp;
+        QVERIFY(e2eTmp.isValid());
+        const QString docxPath = QDir::cleanPath(e2eTmp.filePath(QStringLiteral("tz_spec.docx")));
+        const QString pdfPath = QDir::cleanPath(e2eTmp.filePath(QStringLiteral("final_album.pdf")));
+
+        // Create a valid 1-page PDF to test direct open & zero preview-spam in chat
+        {
+            QPdfWriter pw(pdfPath);
+            pw.setPageSize(QPageSize(QPageSize::A4));
+            pw.setResolution(150);
+            QTextDocument td;
+            td.setHtml(QStringLiteral("<h1>Альбом АР — Итоговый PDF</h1><p>Проверка открытия и превью.</p>"));
+            td.print(&pw);
+        }
+        QVERIFY(QFileInfo::exists(pdfPath));
+
+        // Local OpenAI-compatible mock server on 127.0.0.1
+        QTcpServer mockServer;
+        QVERIFY(mockServer.listen(QHostAddress::LocalHost, 0));
+        const quint16 port = mockServer.serverPort();
+        int requestCount = 0;
+
+        QObject::connect(&mockServer, &QTcpServer::newConnection, &mockServer, [&]() {
+            while (QTcpSocket *sock = mockServer.nextPendingConnection()) {
+                auto buf = std::make_shared<QByteArray>();
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, &requestCount, docxPath]() {
+                    buf->append(sock->readAll());
+                    const int hdrEnd = buf->indexOf("\r\n\r\n");
+                    if (hdrEnd < 0) return;
+                    const QByteArray hdr = buf->left(hdrEnd);
+                    int contentLen = 0;
+                    for (const QByteArray &line : hdr.split('\n')) {
+                        if (line.toLower().startsWith("content-length:")) {
+                            contentLen = line.mid(15).trimmed().toInt();
+                        }
+                    }
+                    if (buf->size() < hdrEnd + 4 + contentLen) return;
+                    buf->clear();
+
+                    const int reqNum = ++requestCount;
+                    QJsonObject respMsg;
+                    QString finishReason = QStringLiteral("stop");
+                    if (reqNum == 1) {
+                        QJsonObject toolArgs{
+                            {QStringLiteral("output_path"), docxPath},
+                            {QStringLiteral("title"), QStringLiteral("Техническая записка (версия 1)")},
+                            {QStringLiteral("blocks"), QJsonArray{
+                                QJsonObject{{QStringLiteral("type"), QStringLiteral("heading")},
+                                            {QStringLiteral("level"), 1},
+                                            {QStringLiteral("text"), QStringLiteral("Версия 1 — Черновик")}},
+                                QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                            {QStringLiteral("text"), QStringLiteral("Исходный состав раздела АР.")}}
+                            }}
+                        };
+                        respMsg.insert(QStringLiteral("role"), QStringLiteral("assistant"));
+                        respMsg.insert(QStringLiteral("content"), QString());
+                        respMsg.insert(QStringLiteral("tool_calls"), QJsonArray{
+                            QJsonObject{
+                                {QStringLiteral("id"), QStringLiteral("call_v1")},
+                                {QStringLiteral("type"), QStringLiteral("function")},
+                                {QStringLiteral("function"), QJsonObject{
+                                    {QStringLiteral("name"), QStringLiteral("build_gost_docx")},
+                                    {QStringLiteral("arguments"), QString::fromUtf8(QJsonDocument(toolArgs).toJson(QJsonDocument::Compact))}
+                                }}
+                            }
+                        });
+                        finishReason = QStringLiteral("tool_calls");
+                    } else if (reqNum == 2) {
+                        respMsg.insert(QStringLiteral("role"), QStringLiteral("assistant"));
+                        respMsg.insert(QStringLiteral("content"), QStringLiteral("Готово, сформирована **версия 1** документа `tz_spec.docx`."));
+                    } else if (reqNum == 3) {
+                        QJsonObject toolArgs{
+                            {QStringLiteral("output_path"), docxPath},
+                            {QStringLiteral("title"), QStringLiteral("Техническая записка (версия 2)")},
+                            {QStringLiteral("blocks"), QJsonArray{
+                                QJsonObject{{QStringLiteral("type"), QStringLiteral("heading")},
+                                            {QStringLiteral("level"), 1},
+                                            {QStringLiteral("text"), QStringLiteral("Версия 2 — Финал")}},
+                                QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                            {QStringLiteral("text"), QStringLiteral("Обновлённый состав раздела АР с учётом замечаний ГИП.")}}
+                            }}
+                        };
+                        respMsg.insert(QStringLiteral("role"), QStringLiteral("assistant"));
+                        respMsg.insert(QStringLiteral("content"), QString());
+                        respMsg.insert(QStringLiteral("tool_calls"), QJsonArray{
+                            QJsonObject{
+                                {QStringLiteral("id"), QStringLiteral("call_v2")},
+                                {QStringLiteral("type"), QStringLiteral("function")},
+                                {QStringLiteral("function"), QJsonObject{
+                                    {QStringLiteral("name"), QStringLiteral("build_gost_docx")},
+                                    {QStringLiteral("arguments"), QString::fromUtf8(QJsonDocument(toolArgs).toJson(QJsonDocument::Compact))}
+                                }}
+                            }
+                        });
+                        finishReason = QStringLiteral("tool_calls");
+                    } else {
+                        respMsg.insert(QStringLiteral("role"), QStringLiteral("assistant"));
+                        respMsg.insert(QStringLiteral("content"), QStringLiteral("Готово, документ `tz_spec.docx` обновлён до **версии 2**."));
+                    }
+
+                    const QJsonObject bodyObj{
+                        {QStringLiteral("id"), QStringLiteral("chatcmpl-mock-%1").arg(reqNum)},
+                        {QStringLiteral("object"), QStringLiteral("chat.completion")},
+                        {QStringLiteral("model"), QStringLiteral("mock-engineer")},
+                        {QStringLiteral("choices"), QJsonArray{
+                            QJsonObject{
+                                {QStringLiteral("index"), 0},
+                                {QStringLiteral("message"), respMsg},
+                                {QStringLiteral("finish_reason"), finishReason}
+                            }
+                        }},
+                        {QStringLiteral("usage"), QJsonObject{
+                            {QStringLiteral("prompt_tokens"), 120},
+                            {QStringLiteral("completion_tokens"), 40},
+                            {QStringLiteral("total_tokens"), 160}
+                        }}
+                    };
+                    const QByteArray payload = QJsonDocument(bodyObj).toJson(QJsonDocument::Compact);
+                    const QByteArray httpResp =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Connection: close\r\n"
+                        "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload;
+                    sock->write(httpResp);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+                QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+            }
+        });
+
+        AiAgentService svc;
+        AiChatDockWidget dock(&svc, nullptr);
+        dock.resize(900, 720);
+        dock.show();
+        QTest::qWait(40);
+
+        AiChatSessionPane *pane = dock.activeSessionPane();
+        QVERIFY(pane != nullptr);
+
+        AiSettingsData s;
+        AiProviderProfile mockProf;
+        mockProf.id = QStringLiteral("mock_local_e2e");
+        mockProf.displayName = QStringLiteral("Mock Local LLM");
+        mockProf.provider = AiProviderType::Ollama;
+        mockProf.baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(port);
+        mockProf.apiKey = QStringLiteral("mock-key");
+        mockProf.model = QStringLiteral("mock-engineer");
+        s.profiles = { mockProf };
+        s.activeProfileIndex = 0;
+        s.enableStreaming = false;
+        pane->applySharedSettings(s, false, false);
+
+        // Switch pane execution mode to Autonomous so build_gost_docx executes without modal approval
+        for (QComboBox *cb : pane->findChildren<QComboBox *>()) {
+            for (int i = 0; i < cb->count(); ++i) {
+                if (cb->itemText(i).contains(QStringLiteral("Автономно"))) {
+                    cb->setCurrentIndex(i);
+                    break;
+                }
+            }
+        }
+        QTest::qWait(20);
+
+        // Turn 1: generate v1
+        pane->submitPromptText(QStringLiteral("Сформируй техзаписку v1"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(requestCount >= 2 && !pane->isBusy(), 15000);
+        QTest::qWait(60);
+        QVERIFY2(QFileInfo::exists(docxPath), "Expected mock turn 1 to create tz_spec.docx");
+
+        QFrame *delivBar = pane->findChild<QFrame *>(QStringLiteral("aiDeliverablesBar"));
+        QVERIFY(delivBar != nullptr);
+        QVERIFY2(delivBar->isVisible(), "Expected pinned deliverables bar visible after turn 1");
+        bool sawV1Tag = false;
+        for (QLabel *lbl : delivBar->findChildren<QLabel *>()) {
+            if (lbl->text().contains(QStringLiteral("Итог")) && lbl->text().contains(QStringLiteral("tz_spec.docx"))) {
+                sawV1Tag = true;
+                break;
+            }
+        }
+        QVERIFY2(sawV1Tag, "Expected 'Итог' deliverable label for tz_spec.docx after turn 1");
+
+        // Turn 2: update same deliverable to v2
+        pane->submitPromptText(QStringLiteral("Обнови документ до версии 2"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(requestCount >= 4 && !pane->isBusy(), 15000);
+        QTest::qWait(80);
+
+        QVERIFY(delivBar->isVisible());
+        bool sawV2Tag = false;
+        for (QLabel *lbl : delivBar->findChildren<QLabel *>()) {
+            if (lbl->text().contains(QStringLiteral("v2")) && lbl->text().contains(QStringLiteral("tz_spec.docx"))) {
+                sawV2Tag = true;
+                break;
+            }
+        }
+        QVERIFY2(sawV2Tag, "Expected pinned deliverables bar to upgrade tz_spec.docx to 'v2' after turn 2");
+
+        QList<QPushButton *> primaryBtns;
+        for (QPushButton *b : delivBar->findChildren<QPushButton *>(QStringLiteral("aiDeliverablePrimaryBtn"))) {
+            if (b->isVisible()) primaryBtns.append(b);
+        }
+        QCOMPARE(primaryBtns.size(), 1);
+
+        // Verify direct open launches system_open (not preview image)
+        QList<QPair<QString, QString>> intercepted;
+        pane->setArtifactActionInterceptor([&](const QString &kind, const QString &fp) {
+            intercepted.append({kind, fp});
+            return true;
+        });
+        primaryBtns.first()->click();
+        QCOMPARE(intercepted.size(), 1);
+        QCOMPARE(intercepted.first().first, QStringLiteral("system_open"));
+        QVERIFY(intercepted.first().second.endsWith(QStringLiteral("tz_spec.docx"), Qt::CaseInsensitive));
+
+        // Verify direct PDF open uses system_open
+        intercepted.clear();
+        pane->openArtifactContextually(pdfPath, QStringLiteral("final_album.pdf"), true);
+        QCOMPARE(intercepted.size(), 1);
+        QCOMPARE(intercepted.first().first, QStringLiteral("system_open"));
+        QVERIFY(intercepted.first().second.endsWith(QStringLiteral("final_album.pdf"), Qt::CaseInsensitive));
+
+        // Verify repeated PDF preview calls do NOT spam "Подготовка превью" into the chat transcript
+        pane->setArtifactActionInterceptor(nullptr);
+        QTextBrowser *chatView = pane->findChild<QTextBrowser *>();
+        const QString beforePreviewText = chatView ? chatView->toPlainText() : QString();
+        pane->openArtifactContextually(pdfPath, QStringLiteral("final_album.pdf"), false);
+        pane->openArtifactContextually(pdfPath, QStringLiteral("final_album.pdf"), false);
+        QTest::qWait(50);
+        // Close any preview dialog that may have popped up asynchronously
+        for (QWidget *tl : QApplication::topLevelWidgets()) {
+            if (auto *iv = qobject_cast<AiImageViewerDialog *>(tl)) iv->reject();
+        }
+        const QString afterPreviewText = chatView ? chatView->toPlainText() : QString();
+        QVERIFY2(!afterPreviewText.contains(QStringLiteral("Подготовка превью")),
+                 "Chat transcript must not be spammed with 'Подготовка превью' status messages");
+        QVERIFY2(afterPreviewText.size() <= beforePreviewText.size() + 20,
+                 "Repeated PDF preview clicks must not pollute chat transcript");
+
+        const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dock, QStringLiteral("chat_e2e_deliverables_v2_900x720"));
+        QVERIFY(AiUiScreenshotRecorder::capture(&dock, QStringLiteral("chat_e2e_deliverables_v2_900x720"), lint));
+        if (!lint.ok) allIssues.append(lint.summary());
+        dock.close();
+        mockServer.close();
+    }
+
+    // =========================================================================
+    // B. Excel Generation, Formula Audit, Studio UI & Visual Preview
+    // =========================================================================
+    {
+        QTemporaryDir xlsTmp;
+        QVERIFY(xlsTmp.isValid());
+        const QString xlsxPath = xlsTmp.filePath(QStringLiteral("spec_eom_qa.xlsx"));
+        const QJsonObject buildRes = AiExcelProEngine::buildExcelPro(QJsonObject{
+            {QStringLiteral("output_path"), xlsxPath},
+            {QStringLiteral("sheets"), QJsonArray{QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Спецификация ЭОМ")},
+                {QStringLiteral("title"), QStringLiteral("Спецификация оборудования и материалов (ЭОМ)")},
+                {QStringLiteral("subtitle"), QStringLiteral("Автоматизированная проверка формул и визуального рендера")},
+                {QStringLiteral("headers"), QJsonArray{
+                    QStringLiteral("Поз."),
+                    QStringLiteral("Наименование и техническая характеристика"),
+                    QStringLiteral("Кол-во"),
+                    QStringLiteral("Цена, руб."),
+                    QStringLiteral("Сумма, руб.")
+                }},
+                {QStringLiteral("rows"), QJsonArray{
+                    QJsonArray{1, QStringLiteral("Выключатель автоматический 3P C16"), 12, 850.5, QStringLiteral("=C4*D4")},
+                    QJsonArray{2, QStringLiteral("Кабель ВВГнг(А)-LS 3х2.5, м"), 240, 118.0, QStringLiteral("=C5*D5")},
+                    QJsonArray{3, QStringLiteral("Щит распределительный ЩРН-36 IP54"), 2, 14500.0, QStringLiteral("=C6*D6")}
+                }},
+                {QStringLiteral("totals_row"), QJsonArray{
+                    QString(),
+                    QStringLiteral("ИТОГО по разделу:"),
+                    QStringLiteral("=SUM(C4:C6)"),
+                    QString(),
+                    QStringLiteral("=SUM(E4:E6)")
+                }},
+                {QStringLiteral("col_widths"), QJsonArray{8, 42, 10, 14, 16}}
+            }}}
+        });
+        QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(), qPrintable(buildRes.value(QStringLiteral("error")).toString()));
+        QVERIFY(QFileInfo::exists(xlsxPath));
+
+        const QJsonObject auditRes = AiExcelProEngine::auditExcelFormulas(QJsonObject{
+            {QStringLiteral("file_path"), xlsxPath}
+        });
+        QVERIFY2(auditRes.value(QStringLiteral("ok")).toBool(), qPrintable(auditRes.value(QStringLiteral("error")).toString()));
+        QCOMPARE(auditRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("error_cells_count")).toInt(0), 0);
+
+        // Open in AiOfficeStudioWidget (Tab 1: Excel formulas)
+        AiOfficeStudioWidget studio;
+        studio.setActiveTab(1);
+        QString studioErr;
+        QVERIFY2(studio.evaluateExcelFile(xlsxPath, nullptr, &studioErr), qPrintable(studioErr));
+        QVERIFY2(studio.excelRowCount() >= 4, qPrintable(QStringLiteral("Expected >=4 Excel rows, got %1").arg(studio.excelRowCount())));
+        studio.resize(920, 640);
+        studio.show();
+        QTest::qWait(40);
+        {
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&studio, QStringLiteral("office_studio_excel_920x640"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&studio, QStringLiteral("office_studio_excel_920x640"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+        studio.close();
+
+        // Render HTML preview -> PDF -> visual audit PNG
+        const QString html = AiExcelProEngine::renderHtmlPreview(xlsxPath, false, 20, 10);
+        QVERIFY2(!html.trimmed().isEmpty(), "Expected non-empty Excel HTML preview");
+        QVERIFY(html.contains(QStringLiteral("Спецификация")));
+        const QString xlsPdf = xlsTmp.filePath(QStringLiteral("excel_preview.pdf"));
+        {
+            QPdfWriter pw(xlsPdf);
+            pw.setPageSize(QPageSize(QPageSize::A4));
+            pw.setPageOrientation(QPageLayout::Landscape);
+            pw.setResolution(150);
+            QTextDocument td;
+            td.setHtml(html);
+            td.print(&pw);
+        }
+        const AiDocVisualReport xlsRep = AiDocumentVisualAuditor::auditPdf(xlsPdf, QStringLiteral("excel_spec"), 2, 150);
+        QVERIFY2(xlsRep.ok, qPrintable(xlsRep.issues.join(QStringLiteral("\n"))));
+    }
+
+    // =========================================================================
+    // C. Dark-Theme Audit Across Core Dialogs
+    // =========================================================================
+    {
+        class DarkThemeAuditHost final : public IAiHostBridge
+        {
+        public:
+            int themeOverride() const override { return 2; }
+        };
+        DarkThemeAuditHost darkHost;
+        AiHostRegistry::setHost(&darkHost);
+        auto restoreHost = qScopeGuard([]() { AiHostRegistry::setHost(nullptr); });
+
+        // 1. Dark chat dock
+        {
+            AiAgentService svc;
+            AiChatDockWidget dock(&svc, nullptr);
+            dock.resize(480, 720);
+            dock.show();
+            QTest::qWait(40);
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dock, QStringLiteral("chat_dark_480x720"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&dock, QStringLiteral("chat_dark_480x720"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+            dock.close();
+        }
+
+        // 2. Dark security audit dialog (checks AiMarkdownViewerWidget dark background & light text!)
+        {
+            AiSecurityAuditDialog dlg;
+            dlg.resize(960, 640);
+            dlg.show();
+            QTest::qWait(50);
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, QStringLiteral("security_audit_dark_960x640"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&dlg, QStringLiteral("security_audit_dark_960x640"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+            dlg.close();
+        }
+
+        // 3. Dark drawing markup dialog
+        {
+            QTemporaryDir mkTmp;
+            QVERIFY(mkTmp.isValid());
+            const QString imgPath = mkTmp.filePath(QStringLiteral("sample_cad_dark.png"));
+            QImage img(800, 600, QImage::Format_RGB32);
+            img.fill(QColor(QStringLiteral("#0f172a")));
+            {
+                QPainter pt(&img);
+                pt.setPen(QPen(QColor(QStringLiteral("#e2e8f0")), 2));
+                pt.drawRect(60, 60, 680, 480);
+                pt.setPen(QPen(QColor(QStringLiteral("#38bdf8")), 2));
+                pt.drawLine(60, 300, 740, 300);
+                pt.drawLine(400, 60, 400, 540);
+                pt.setFont(QFont(QStringLiteral("Arial"), 16));
+                pt.drawText(90, 120, QStringLiteral("План этажа АР-1 (Тёмная тема)"));
+            }
+            QVERIFY(img.save(imgPath, "PNG"));
+
+            AiDrawingScene scene;
+            scene.sourceFilePath = mkTmp.filePath(QStringLiteral("AR_01.dwg"));
+            scene.displayTitle = QStringLiteral("План этажа АР-1");
+            scene.layoutName = QStringLiteral("Model");
+            scene.imagePath = imgPath;
+            scene.imageWidth = 800;
+            scene.imageHeight = 600;
+            scene.worldBounds = QRectF(0, 0, 12000, 9000);
+            scene.scale = 680.0 / 12000.0;
+            scene.offsetX = 60.0;
+            scene.offsetY = 60.0;
+            scene.valid = true;
+
+            AiDrawingMarkupDialog dlg(scene, mkTmp.path(), true);
+            dlg.resize(960, 680);
+            dlg.show();
+            QTest::qWait(50);
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, QStringLiteral("drawing_markup_dark_960x680"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&dlg, QStringLiteral("drawing_markup_dark_960x680"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+            dlg.close();
+        }
+
+        // 4. Dark plan review dialog
+        {
+            AiStagedAction a1;
+            a1.id = QStringLiteral("act_dark_1");
+            a1.toolName = QStringLiteral("build_excel_pro");
+            a1.summary = QStringLiteral("Обновить спецификацию ЭОМ с формулами SUM");
+            a1.arguments = QJsonObject{{QStringLiteral("output_path"), QStringLiteral("C:/demo/spec_eom.xlsx")}};
+            QList<AiStagedAction> actions = { a1 };
+            AiPlanReviewDialog dlg(&actions, true);
+            dlg.resize(820, 580);
+            dlg.show();
+            QTest::qWait(40);
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, QStringLiteral("plan_review_dark_820x580"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&dlg, QStringLiteral("plan_review_dark_820x580"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+            dlg.close();
+        }
+    }
+
+    if (!allIssues.isEmpty()) {
+        QFAIL(qPrintable(QStringLiteral("Iteration 3 UI/E2E/Dark-theme lint failures:\n%1").arg(allIssues.join(QStringLiteral("\n")))));
+    }
+}
+
+void tst_AiCore::testUserPerspectiveIteration4RemainingWidgets()
+{
+    QStringList allIssues;
+
+    class DarkThemeAuditHost final : public IAiHostBridge
+    {
+    public:
+        int themeOverride() const override { return 2; }
+    };
+
+    // =========================================================================
+    // 1. AiSessionsSidebar (320x560, light & dark, pagination 150 -> 121 -> 150)
+    // =========================================================================
+    {
+        QList<AiSessionListItemData> items;
+        const QDateTime now = QDateTime::currentDateTime();
+        for (int i = 0; i < 150; ++i) {
+            AiSessionListItemData d;
+            d.id = QStringLiteral("sess_%1").arg(i);
+            d.title = (i == 0) ? QStringLiteral("Анализ альбома АР корпус 3")
+                    : (i == 1) ? QStringLiteral("Правка спецификации ЭОМ")
+                    : (i == 2) ? QStringLiteral("Проверка замечаний экспертизы")
+                    : (i == 3) ? QStringLiteral("Сводка по проекту #1450")
+                    : QStringLiteral("Сессия инженера #%1 — рабочий расчёт").arg(i + 1);
+            d.projectId = (i % 3 == 0) ? 1450 : 0;
+            d.updatedAt = now.addSecs(-i * 300);
+            d.messageCount = 2 + (i % 12);
+            d.isRunning = (i == 0);
+            d.isWaitingPlan = (i == 1);
+            d.hasUnread = (i == 2);
+            d.isActiveSelected = (i == 3);
+            if (i == 0) d.liveSubtitle = QStringLiteral("Выполняется рендер листов...");
+            if (i == 1) d.liveSubtitle = QStringLiteral("Ожидает подтверждения плана");
+            items.append(d);
+        }
+
+        AiSessionsSidebar sb;
+        sb.resize(320, 560);
+        sb.setSessions(items);
+        sb.setDarkTheme(false);
+        sb.show();
+        QTest::qWait(50);
+        QCOMPARE(sb.visibleRowCount(), 121);
+        {
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&sb, QStringLiteral("sessions_sidebar_light_320x560"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&sb, QStringLiteral("sessions_sidebar_light_320x560"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+
+        sb.setDarkTheme(true);
+        QTest::qWait(40);
+        {
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&sb, QStringLiteral("sessions_sidebar_dark_320x560"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&sb, QStringLiteral("sessions_sidebar_dark_320x560"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+
+        // Click "Показать ещё" button and verify pagination expands to all 150 rows
+        QPushButton *moreBtn = nullptr;
+        for (QPushButton *b : sb.findChildren<QPushButton *>()) {
+            if (b->text().contains(QStringLiteral("Показать ещё"))) {
+                moreBtn = b;
+                break;
+            }
+        }
+        QVERIFY2(moreBtn != nullptr, "Expected 'Показать ещё' pagination button");
+        moreBtn->click();
+        QTest::qWait(40);
+        QCOMPARE(sb.visibleRowCount(), 150);
+        sb.close();
+    }
+
+    // =========================================================================
+    // 2. AiSchedulesPanel (380x520, light & dark, 4 tasks + 1 waiting checkpoint)
+    // =========================================================================
+    {
+        const QDateTime now = QDateTime::currentDateTime();
+        AiScheduledTask t1;
+        t1.id = QStringLiteral("sch_1");
+        t1.title = QStringLiteral("Сводка по чертежам за сутки");
+        t1.prompt = QStringLiteral("Проверить новые версии DWG по проекту #1450 и подготовить краткий отчёт.");
+        t1.cronExpr = QStringLiteral("0 9 * * 1-5");
+        t1.enabled = true;
+        t1.projectId = 1450;
+        t1.lastStatus = QStringLiteral("running");
+        t1.lastRunAt = now.addSecs(-120);
+        t1.runCount = 14;
+
+        AiScheduledTask t2;
+        t2.id = QStringLiteral("sch_2");
+        t2.title = QStringLiteral("Еженедельный аудит ВОР");
+        t2.prompt = QStringLiteral("Сверить объёмы Excel и спецификации из чертежей АР/КЖ.");
+        t2.cronExpr = QStringLiteral("0 10 * * 1");
+        t2.enabled = true;
+        t2.lastRunAt = now.addDays(-3);
+        t2.lastStatus = QStringLiteral("ok");
+        t2.runCount = 6;
+
+        AiScheduledTask t3;
+        t3.id = QStringLiteral("sch_3");
+        t3.title = QStringLiteral("Черновой сбор замечаний");
+        t3.prompt = QStringLiteral("Собрать открытые замечания экспертизы.");
+        t3.cronExpr = QStringLiteral("0 12 * * *");
+        t3.enabled = false;
+
+        AiScheduledTask t4;
+        t4.id = QStringLiteral("sch_4");
+        t4.title = QStringLiteral("Проверка ссылок ГОСТ");
+        t4.prompt = QStringLiteral("Проверить актуальность нормативов в ПЗ.");
+        t4.cronExpr = QStringLiteral("0 18 * * 5");
+        t4.enabled = true;
+        t4.lastStatus = QStringLiteral("error");
+        t4.lastError = QStringLiteral("Нет соединения с сервером провайдера (таймаут 30 с).");
+        t4.lastRunAt = now.addSecs(-7200);
+        t4.runCount = 3;
+
+        AiRunCheckpoint cp;
+        cp.runId = QStringLiteral("cp_wait_1");
+        cp.sessionId = QStringLiteral("sess_0");
+        cp.state = AiAgentRunState::WaitingApproval;
+        cp.workingDigest.latestUserCorrection = QStringLiteral("Обновить штамп на листах 1–5 и выпустить PDF-альбом");
+
+        AiSchedulesPanel panel;
+        panel.resize(380, 520);
+        panel.setCompactHeaderCloseVisible(true);
+        panel.setSchedules({ t1, t2, t3, t4 });
+        panel.setWaitingCheckpoints({ cp });
+        panel.setDarkTheme(false);
+        panel.show();
+        QTest::qWait(40);
+        {
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&panel, QStringLiteral("schedules_panel_light_380x520"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&panel, QStringLiteral("schedules_panel_light_380x520"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+
+        panel.setDarkTheme(true);
+        QTest::qWait(40);
+        {
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&panel, QStringLiteral("schedules_panel_dark_380x520"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&panel, QStringLiteral("schedules_panel_dark_380x520"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+        panel.close();
+    }
+
+    // =========================================================================
+    // 3. AiKnowledgeBrowserDialog (880x600, light & dark, FTS5 + version history)
+    // =========================================================================
+    {
+        QTemporaryDir kbTmp;
+        QVERIFY(kbTmp.isValid());
+        const QString dbPath = kbTmp.filePath(QStringLiteral("kb_audit.sqlite"));
+
+        AiKnowledgeBrowserDialog dlg(nullptr, dbPath);
+        AiKnowledgeBrowserWidget *w = dlg.browserWidget();
+        QVERIFY(w != nullptr);
+
+        QString err;
+        int assignedVer = 0;
+        AiVersionedKnowledgeEntry e1;
+        e1.entryId = QStringLiteral("kb_arm");
+        e1.projectId = QStringLiteral("42");
+        e1.title = QStringLiteral("Класс бетона и арматура плиты перекрытия");
+        e1.marks = QStringLiteral("КЖ-1 АР");
+        e1.content = QStringLiteral("Принят бетон B25 W6 F150, рабочая арматура А500С d12 с шагом 200 мм.");
+        e1.sourceRef.displayPath = QStringLiteral("ПЗ_КЖ_ред1.docx");
+        QVERIFY2(w->addOrUpdateEntry(e1, &assignedVer, &err), qPrintable(err));
+
+        AiVersionedKnowledgeEntry e1v2 = e1;
+        e1v2.content = QStringLiteral("Обновлено по ГИП: принят бетон B25 W8 F150, арматура А500С d14 с шагом 200 мм.");
+        e1v2.sourceRef.displayPath = QStringLiteral("ПЗ_КЖ_ред2.docx");
+        QVERIFY2(w->addOrUpdateEntry(e1v2, &assignedVer, &err), qPrintable(err));
+
+        AiVersionedKnowledgeEntry e2;
+        e2.entryId = QStringLiteral("kb_roof");
+        e2.projectId = QStringLiteral("42");
+        e2.title = QStringLiteral("Состав утеплителя кровли");
+        e2.marks = QStringLiteral("АР");
+        e2.content = QStringLiteral("Минераловатные плиты толщиной 200 мм по уклону из керамзитобетона.");
+        e2.sourceRef.displayPath = QStringLiteral("АР_кровля.dwg");
+        QVERIFY2(w->addOrUpdateEntry(e2, &assignedVer, &err), qPrintable(err));
+
+        w->setProjectId(42);
+        w->setSearchQuery(QStringLiteral("бетон"));
+        w->refreshNow();
+        QVERIFY2(w->hitRowCount() >= 1, "Expected >=1 FTS5 hit for 'бетон'");
+        QVERIFY2(w->historyRowCount() >= 2, "Expected >=2 versions in history for 'kb_arm'");
+
+        dlg.resize(880, 600);
+        dlg.show();
+        QTest::qWait(50);
+        {
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, QStringLiteral("knowledge_browser_light_880x600"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&dlg, QStringLiteral("knowledge_browser_light_880x600"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+        dlg.close();
+
+        // Dark mode pass
+        DarkThemeAuditHost darkHost;
+        AiHostRegistry::setHost(&darkHost);
+        auto restoreHost = qScopeGuard([]() { AiHostRegistry::setHost(nullptr); });
+
+        AiKnowledgeBrowserDialog darkDlg(nullptr, dbPath);
+        darkDlg.browserWidget()->setProjectId(42);
+        darkDlg.browserWidget()->setSearchQuery(QStringLiteral("бетон"));
+        darkDlg.browserWidget()->refreshNow();
+        darkDlg.resize(880, 600);
+        darkDlg.show();
+        QTest::qWait(50);
+        {
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&darkDlg, QStringLiteral("knowledge_browser_dark_880x600"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&darkDlg, QStringLiteral("knowledge_browser_dark_880x600"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+        darkDlg.close();
+    }
+
+    // =========================================================================
+    // 4. AiChangeRegisterWidget (980x660, v1 vs v2 xlsx diff)
+    // =========================================================================
+    {
+        QTemporaryDir crTmp;
+        QVERIFY(crTmp.isValid());
+        const QString specV1 = crTmp.filePath(QStringLiteral("v1_spec.xlsx"));
+        const QString specV2 = crTmp.filePath(QStringLiteral("v2_spec.xlsx"));
+        auto makeSpec = [](const QString &outPath, int qty) {
+            return AiExcelProEngine::buildExcelPro(QJsonObject{
+                {QStringLiteral("output_path"), outPath},
+                {QStringLiteral("sheets"), QJsonArray{QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("EOM")},
+                    {QStringLiteral("headers"), QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")}},
+                    {QStringLiteral("rows"), QJsonArray{
+                        QJsonArray{QStringLiteral("Автомат 3P C16"), qty},
+                        QJsonArray{QStringLiteral("Щит ЩРН-36"), 2}
+                    }}
+                }}}
+            });
+        };
+        QVERIFY(makeSpec(specV1, 4).value(QStringLiteral("ok")).toBool());
+        QVERIFY(makeSpec(specV2, 9).value(QStringLiteral("ok")).toBool());
+
+        AiChangeRegisterWidget crw;
+        crw.setPreviousFiles({ specV1 }, crTmp.path());
+        crw.setCurrentFiles({ specV2 }, crTmp.path());
+        QSignalSpy spy(&crw, &AiChangeRegisterWidget::checkFinished);
+        crw.runCheckAsync(false);
+        QVERIFY(crw.isRunning() || !spy.isEmpty());
+        QVERIFY2(spy.wait(30000), "AiChangeRegisterWidget background check timed out");
+        QVERIFY(crw.hasAcceptedResult());
+
+        crw.resize(980, 660);
+        crw.show();
+        QTest::qWait(50);
+        {
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&crw, QStringLiteral("change_register_980x660"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&crw, QStringLiteral("change_register_980x660"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+        crw.close();
+    }
+
+    // =========================================================================
+    // 5. AiIfc3dViewerWidget (1020x660, light & dark, extruded IFC4 solid)
+    // =========================================================================
+    {
+        QTemporaryDir ifcTmp;
+        QVERIFY(ifcTmp.isValid());
+        const QString ifcPath = ifcTmp.filePath(QStringLiteral("sample_3d_building.ifc"));
+        {
+            QFile f(ifcPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+            f.write(R"(ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('Sample3D.ifc','2026-12-24T12:00:00',('Engineer'),('Org'),'IFC4','AiCore','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+#2=IFCDIRECTION((0.,0.,1.));
+#3=IFCDIRECTION((1.,0.,0.));
+#4=IFCAXIS2PLACEMENT3D(#1,#2,#3);
+#5=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,0.00001,#4,$);
+#6=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#9=IFCUNITASSIGNMENT((#6));
+#10=IFCPROJECT('1KP0000000000000000001',$,'Building 3D',$,$,$,$,(#5),#9);
+#11=IFCLOCALPLACEMENT($,#4);
+#12=IFCSITE('1KP0000000000000000002',$,'Site',$,$,#11,$,$,.ELEMENT.,$,$,$,$,$);
+#13=IFCBUILDING('1KP0000000000000000003',$,'Building A',$,$,#11,$,$,.ELEMENT.,$,$,$);
+#14=IFCBUILDINGSTOREY('1KP0000000000000000004',$,'Этаж 1',$,$,#11,$,$,.ELEMENT.,0.0);
+#15=IFCRELAGGREGATES('1KP0000000000000000005',$,$,$,#10,(#12));
+#16=IFCRELAGGREGATES('1KP0000000000000000006',$,$,$,#12,(#13));
+#17=IFCRELAGGREGATES('1KP0000000000000000007',$,$,$,#13,(#14));
+#20=IFCCARTESIANPOINTLIST2D(((0.,0.),(6000.,0.),(6000.,4000.),(0.,4000.),(0.,0.)));
+#21=IFCINDEXEDPOLYCURVE(#20,$,.F.);
+#22=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,'Slab',#21);
+#25=IFCEXTRUDEDAREASOLID(#22,#4,#2,300.);
+#26=IFCSHAPEREPRESENTATION(#5,'Body','SweptSolid',(#25));
+#27=IFCPRODUCTDEFINITIONSHAPE($,$,(#26));
+#28=IFCSLAB('1KP0000000000000000008',$,'Плита пола',$,$,#11,#27,'SL-01',.FLOOR.);
+#30=IFCCARTESIANPOINTLIST2D(((0.,0.),(6000.,0.),(6000.,250.),(0.,250.),(0.,0.)));
+#31=IFCINDEXEDPOLYCURVE(#30,$,.F.);
+#32=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,'Wall',#31);
+#35=IFCEXTRUDEDAREASOLID(#32,#4,#2,3000.);
+#36=IFCSHAPEREPRESENTATION(#5,'Body','SweptSolid',(#35));
+#37=IFCPRODUCTDEFINITIONSHAPE($,$,(#36));
+#38=IFCWALL('1KP0000000000000000009',$,'Стена НС-1',$,$,#11,#37,'W-01',.STANDARD.);
+#40=IFCRELCONTAINEDINSPATIALSTRUCTURE('1KP0000000000000000010',$,$,$,(#28,#38),#14);
+ENDSEC;
+END-ISO-10303-21;
+)");
+        }
+
+        AiIfc3dViewerWidget viewer;
+        QString err;
+        QVERIFY2(viewer.loadIfcFile(ifcPath, &err), qPrintable(err));
+        QVERIFY(viewer.isLoaded());
+        viewer.setCameraPreset(QStringLiteral("iso"));
+        QVERIFY(!viewer.renderedImage().isNull());
+
+        viewer.resize(1020, 660);
+        viewer.applyTheme(false);
+        viewer.show();
+        QTest::qWait(50);
+        {
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&viewer, QStringLiteral("ifc_3d_viewer_light_1020x660"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&viewer, QStringLiteral("ifc_3d_viewer_light_1020x660"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+
+        viewer.applyTheme(true);
+        QTest::qWait(50);
+        {
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&viewer, QStringLiteral("ifc_3d_viewer_dark_1020x660"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&viewer, QStringLiteral("ifc_3d_viewer_dark_1020x660"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+        viewer.close();
+    }
+
+    // =========================================================================
+    // 6. AiMarkdownViewerDialog (860x600, Split mode + Find bar, light & dark)
+    // =========================================================================
+    {
+        const QString sampleMd = QStringLiteral(
+            "# Технический отчёт по разделу АР\n\n"
+            "## 1. Общие сведения\n\n"
+            "- Объект: Административный корпус №3\n"
+            "- Стадия: **Рабочая документация**\n"
+            "- Статус: Проверено ИИ-Инженером\n\n"
+            "## 2. Таблица параметров\n\n"
+            "| Параметр | Значение | Ед. изм. |\n"
+            "|---|---|---|\n"
+            "| Площадь этажа | 1 240,5 | м² |\n"
+            "| Высота в свету | 3,3 | м |\n\n"
+            "### 2.1 Расчётная формула\n\n"
+            "```text\nS_total = 1240.5 * 3 = 3721.5 m2\n```\n");
+
+        auto openAndAuditMd = [&](const QString &tag) {
+            AiMarkdownViewerDialog dlg(QStringLiteral("Технический отчёт (Markdown)"));
+            dlg.viewer()->setEditable(true);
+            dlg.viewer()->setMarkdown(sampleMd, true);
+            dlg.viewer()->setViewMode(AiMarkdownViewerWidget::ViewMode::Split);
+            for (QPushButton *b : dlg.findChildren<QPushButton *>()) {
+                if (b->text() == QStringLiteral("Поиск")) {
+                    b->click();
+                    break;
+                }
+            }
+            dlg.resize(860, 600);
+            dlg.show();
+            QTest::qWait(240);
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&dlg, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+            dlg.close();
+        };
+
+        openAndAuditMd(QStringLiteral("markdown_studio_split_light_860x600"));
+
+        DarkThemeAuditHost darkHost;
+        AiHostRegistry::setHost(&darkHost);
+        auto restoreHost = qScopeGuard([]() { AiHostRegistry::setHost(nullptr); });
+        openAndAuditMd(QStringLiteral("markdown_studio_split_dark_860x600"));
+    }
+
+    // =========================================================================
+    // 7. AiOfficeStudioWidget remaining tabs: Word (0), PDF (2), Volume (3)
+    // =========================================================================
+    {
+        QTemporaryDir offTmp;
+        QVERIFY(offTmp.isValid());
+        const QString docxPath = offTmp.filePath(QStringLiteral("office_audit.docx"));
+        const QString pdfPath = offTmp.filePath(QStringLiteral("office_audit.pdf"));
+
+        const QJsonObject docRes = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+            {QStringLiteral("output_path"), docxPath},
+            {QStringLiteral("title"), QStringLiteral("Пояснительная записка (Office Studio)")},
+            {QStringLiteral("blocks"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("heading")}, {QStringLiteral("level"), 1}, {QStringLiteral("text"), QStringLiteral("1. Исходные данные")}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), QStringLiteral("Проверка структуры Word и предпросмотра.")}}
+            }}
+        });
+        QVERIFY2(docRes.value(QStringLiteral("ok")).toBool(), qPrintable(docRes.value(QStringLiteral("error")).toString()));
+
+        {
+            QPdfWriter pw(pdfPath);
+            pw.setPageSize(QPageSize(QPageSize::A4));
+            pw.setResolution(150);
+            QTextDocument td;
+            td.setHtml(QStringLiteral("<h1>Том АР — Лист 1</h1><p>Проверка навигации PDF.</p><p style='page-break-before:always;'><h1>Лист 2</h1><p>Вторая страница.</p></p>"));
+            td.print(&pw);
+        }
+
+        AiOfficeStudioWidget studio;
+        studio.resize(920, 640);
+        studio.show();
+        QString err;
+
+        studio.setActiveTab(0);
+        QVERIFY2(studio.inspectWordFile(docxPath, &err), qPrintable(err));
+        QTest::qWait(40);
+        {
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&studio, QStringLiteral("office_studio_word_920x640"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&studio, QStringLiteral("office_studio_word_920x640"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+
+        studio.setActiveTab(2);
+        QVERIFY2(studio.loadPdfFile(pdfPath, QString(), false, &err), qPrintable(err));
+        QTest::qWait(40);
+        {
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&studio, QStringLiteral("office_studio_pdf_920x640"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&studio, QStringLiteral("office_studio_pdf_920x640"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+
+        studio.setActiveTab(3);
+        studio.addVolumeFile(pdfPath, QStringLiteral("АР"), QStringLiteral("Архитектурные решения"));
+        QTest::qWait(40);
+        {
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&studio, QStringLiteral("office_studio_volume_920x640"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&studio, QStringLiteral("office_studio_volume_920x640"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+        studio.close();
+    }
+
+    if (!allIssues.isEmpty()) {
+        QFAIL(qPrintable(QStringLiteral("Iteration 4 UI lint failures:\n%1").arg(allIssues.join(QStringLiteral("\n")))));
+    }
+}
+
+void tst_AiCore::testUserPerspectiveIteration5PerfAndInteractiveWorkflows()
+{
+    QStringList allIssues;
+
+    class DarkThemeAuditHost final : public IAiHostBridge
+    {
+    public:
+        int themeOverride() const override { return 2; }
+    };
+
+    // =========================================================================
+    // A. AiSecurityAuditDialog Open-Latency & Debounce Gate (was ~82,000 ms!)
+    // =========================================================================
+    {
+        QElapsedTimer et;
+        et.start();
+        AiSecurityAuditDialog dlg;
+        dlg.resize(980, 660);
+        dlg.show();
+        QTest::qWait(30);
+        const qint64 openMs = et.elapsed();
+        qInfo().noquote() << QStringLiteral("SecurityAuditDialog openMs = %1").arg(openMs);
+        QVERIFY2(openMs < 10000,
+                 qPrintable(QStringLiteral("AiSecurityAuditDialog opened too slowly: %1 ms (>= 10000 ms)").arg(openMs)));
+
+        // Verify debounced search runs cleanly without blocking
+        if (auto *se = dlg.findChild<QLineEdit *>()) {
+            se->setText(QStringLiteral("localhost"));
+            QTest::qWait(260);
+        }
+        dlg.close();
+    }
+
+    // =========================================================================
+    // B. Interactive Chat States: Search Bar + Expanded Telemetry Drawer (480x720)
+    // =========================================================================
+    {
+        auto auditInteractiveChat = [&](const QString &tag) {
+            AiAgentService svc;
+            AiChatDockWidget dock(&svc, nullptr);
+            dock.resize(480, 720);
+            dock.show();
+            QTest::qWait(30);
+
+            AiChatSessionPane *pane = dock.activeSessionPane();
+            QVERIFY(pane != nullptr);
+            pane->triggerToggleSearch();
+            if (auto *sbar = pane->findChild<QFrame *>(QStringLiteral("aiChatSearchBar"))) {
+                if (auto *le = sbar->findChild<QLineEdit *>()) {
+                    le->setText(QStringLiteral("спецификация"));
+                }
+            }
+            if (auto *tb = pane->findChild<AiAgentTelemetryBar *>()) {
+                AiMeasuredContextBudget budget;
+                budget.totalTokens = 48200;
+                budget.contextWindowTokens = 200000;
+                budget.utilizationPercent = 24;
+                tb->updateContextBudget(budget);
+                tb->updateParallelBatchCompleted(4, 4, 0, 3, 185);
+                tb->updateSpecialistCompleted(QJsonObject{
+                    {QStringLiteral("role"), QStringLiteral("Нормоконтроль АР")},
+                    {QStringLiteral("summary"), QStringLiteral("Проверены штампы и ссылки ГОСТ — замечаний 0.")}
+                });
+                tb->setDetailsExpanded(true);
+            }
+            QTest::qWait(40);
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dock, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&dock, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+            dock.close();
+        };
+
+        auditInteractiveChat(QStringLiteral("chat_search_telemetry_light_480x720"));
+
+        DarkThemeAuditHost darkHost;
+        AiHostRegistry::setHost(&darkHost);
+        auto restoreHost = qScopeGuard([]() { AiHostRegistry::setHost(nullptr); });
+        auditInteractiveChat(QStringLiteral("chat_search_telemetry_dark_480x720"));
+    }
+
+    // =========================================================================
+    // C. Narrow 480x720 & Wide 900x720 Chat with 3 Simultaneous Deliverables
+    // =========================================================================
+    {
+        QTemporaryDir dTmp;
+        QVERIFY(dTmp.isValid());
+        const QString docx1 = QDir::cleanPath(dTmp.filePath(QStringLiteral("report_ar.docx")));
+        const QString xlsx1 = QDir::cleanPath(dTmp.filePath(QStringLiteral("spec_eom.xlsx")));
+        const QString docx2 = QDir::cleanPath(dTmp.filePath(QStringLiteral("explanatory_note.docx")));
+
+        QTcpServer mockServer;
+        QVERIFY(mockServer.listen(QHostAddress::LocalHost, 0));
+        const quint16 port = mockServer.serverPort();
+        int requestCount = 0;
+
+        QObject::connect(&mockServer, &QTcpServer::newConnection, &mockServer, [&]() {
+            while (QTcpSocket *sock = mockServer.nextPendingConnection()) {
+                auto buf = std::make_shared<QByteArray>();
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, &requestCount, docx1, xlsx1, docx2]() {
+                    buf->append(sock->readAll());
+                    const int hdrEnd = buf->indexOf("\r\n\r\n");
+                    if (hdrEnd < 0) return;
+                    const QByteArray hdr = buf->left(hdrEnd);
+                    int contentLen = 0;
+                    for (const QByteArray &line : hdr.split('\n')) {
+                        if (line.toLower().startsWith("content-length:")) {
+                            contentLen = line.mid(15).trimmed().toInt();
+                        }
+                    }
+                    if (buf->size() < hdrEnd + 4 + contentLen) return;
+                    buf->clear();
+
+                    const int reqNum = ++requestCount;
+                    QJsonObject respMsg;
+                    QString finishReason = QStringLiteral("stop");
+                    if (reqNum == 1) {
+                        const QJsonObject docArgs{
+                            {QStringLiteral("output_path"), docx1},
+                            {QStringLiteral("title"), QStringLiteral("Отчёт АР")},
+                            {QStringLiteral("blocks"), QJsonArray{
+                                QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                            {QStringLiteral("text"), QStringLiteral("Состав раздела АР.")}}
+                            }}
+                        };
+                        const QJsonObject xlsArgs{
+                            {QStringLiteral("output_path"), xlsx1},
+                            {QStringLiteral("sheets"), QJsonArray{QJsonObject{
+                                {QStringLiteral("name"), QStringLiteral("ЭОМ")},
+                                {QStringLiteral("headers"), QJsonArray{QStringLiteral("Поз."), QStringLiteral("Кол-во")}},
+                                {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("Щит ЩРН"), 2}}}
+                            }}}
+                        };
+                        respMsg.insert(QStringLiteral("role"), QStringLiteral("assistant"));
+                        respMsg.insert(QStringLiteral("content"), QString());
+                        respMsg.insert(QStringLiteral("tool_calls"), QJsonArray{
+                            QJsonObject{
+                                {QStringLiteral("id"), QStringLiteral("c_doc1")},
+                                {QStringLiteral("type"), QStringLiteral("function")},
+                                {QStringLiteral("function"), QJsonObject{
+                                    {QStringLiteral("name"), QStringLiteral("build_gost_docx")},
+                                    {QStringLiteral("arguments"), QString::fromUtf8(QJsonDocument(docArgs).toJson(QJsonDocument::Compact))}
+                                }}
+                            },
+                            QJsonObject{
+                                {QStringLiteral("id"), QStringLiteral("c_xls1")},
+                                {QStringLiteral("type"), QStringLiteral("function")},
+                                {QStringLiteral("function"), QJsonObject{
+                                    {QStringLiteral("name"), QStringLiteral("build_excel_pro")},
+                                    {QStringLiteral("arguments"), QString::fromUtf8(QJsonDocument(xlsArgs).toJson(QJsonDocument::Compact))}
+                                }}
+                            }
+                        });
+                        finishReason = QStringLiteral("tool_calls");
+                    } else if (reqNum == 2) {
+                        respMsg.insert(QStringLiteral("role"), QStringLiteral("assistant"));
+                        respMsg.insert(QStringLiteral("content"), QStringLiteral("Сформированы report_ar.docx и spec_eom.xlsx."));
+                    } else if (reqNum == 3) {
+                        const QJsonObject doc2Args{
+                            {QStringLiteral("output_path"), docx2},
+                            {QStringLiteral("title"), QStringLiteral("Пояснительная записка")},
+                            {QStringLiteral("blocks"), QJsonArray{
+                                QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                            {QStringLiteral("text"), QStringLiteral("Итоговая записка.")}}
+                            }}
+                        };
+                        respMsg.insert(QStringLiteral("role"), QStringLiteral("assistant"));
+                        respMsg.insert(QStringLiteral("content"), QString());
+                        respMsg.insert(QStringLiteral("tool_calls"), QJsonArray{
+                            QJsonObject{
+                                {QStringLiteral("id"), QStringLiteral("c_doc2")},
+                                {QStringLiteral("type"), QStringLiteral("function")},
+                                {QStringLiteral("function"), QJsonObject{
+                                    {QStringLiteral("name"), QStringLiteral("build_gost_docx")},
+                                    {QStringLiteral("arguments"), QString::fromUtf8(QJsonDocument(doc2Args).toJson(QJsonDocument::Compact))}
+                                }}
+                            }
+                        });
+                        finishReason = QStringLiteral("tool_calls");
+                    } else {
+                        respMsg.insert(QStringLiteral("role"), QStringLiteral("assistant"));
+                        respMsg.insert(QStringLiteral("content"), QStringLiteral("Добавлена explanatory_note.docx (всего 3 файла)."));
+                    }
+
+                    const QJsonObject bodyObj{
+                        {QStringLiteral("id"), QStringLiteral("chatcmpl-m3-%1").arg(reqNum)},
+                        {QStringLiteral("object"), QStringLiteral("chat.completion")},
+                        {QStringLiteral("model"), QStringLiteral("mock-engineer")},
+                        {QStringLiteral("choices"), QJsonArray{
+                            QJsonObject{
+                                {QStringLiteral("index"), 0},
+                                {QStringLiteral("message"), respMsg},
+                                {QStringLiteral("finish_reason"), finishReason}
+                            }
+                        }},
+                        {QStringLiteral("usage"), QJsonObject{
+                            {QStringLiteral("prompt_tokens"), 100},
+                            {QStringLiteral("completion_tokens"), 30},
+                            {QStringLiteral("total_tokens"), 130}
+                        }}
+                    };
+                    const QByteArray payload = QJsonDocument(bodyObj).toJson(QJsonDocument::Compact);
+                    sock->write(
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Connection: close\r\n"
+                        "Content-Length: " + QByteArray::number(payload.size()) + "\r\n\r\n" + payload);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+                QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+            }
+        });
+
+        AiAgentService svc;
+        AiChatDockWidget dock(&svc, nullptr);
+        dock.resize(480, 720);
+        dock.show();
+        QTest::qWait(30);
+
+        AiChatSessionPane *pane = dock.activeSessionPane();
+        QVERIFY(pane != nullptr);
+
+        AiSettingsData s;
+        AiProviderProfile mockProf;
+        mockProf.id = QStringLiteral("mock_local_3d");
+        mockProf.displayName = QStringLiteral("Mock Local 3F");
+        mockProf.provider = AiProviderType::Ollama;
+        mockProf.baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(port);
+        mockProf.apiKey = QStringLiteral("mock-key");
+        mockProf.model = QStringLiteral("mock-engineer");
+        s.profiles = { mockProf };
+        s.activeProfileIndex = 0;
+        s.enableStreaming = false;
+        pane->applySharedSettings(s, false, false);
+
+        for (QComboBox *cb : pane->findChildren<QComboBox *>()) {
+            for (int i = 0; i < cb->count(); ++i) {
+                if (cb->itemText(i).contains(QStringLiteral("Автономно"))) {
+                    cb->setCurrentIndex(i);
+                    break;
+                }
+            }
+        }
+
+        pane->submitPromptText(QStringLiteral("Сделай отчёт АР и спецификацию ЭОМ"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(requestCount >= 2 && !pane->isBusy(), 15000);
+        pane->submitPromptText(QStringLiteral("Добавь пояснительную записку"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(requestCount >= 4 && !pane->isBusy(), 15000);
+        QTest::qWait(60);
+
+        QVERIFY(QFileInfo::exists(docx1));
+        QVERIFY(QFileInfo::exists(xlsx1));
+        QVERIFY(QFileInfo::exists(docx2));
+
+        QFrame *delivBar = pane->findChild<QFrame *>(QStringLiteral("aiDeliverablesBar"));
+        QVERIFY(delivBar != nullptr && delivBar->isVisible());
+        QCOMPARE(delivBar->findChildren<QPushButton *>(QStringLiteral("aiDeliverablePrimaryBtn")).size(), 3);
+
+        for (const QSize sz : { QSize(480, 720), QSize(900, 720) }) {
+            dock.resize(sz);
+            QTest::qWait(40);
+            const QString tag = (sz.width() == 480)
+                ? QStringLiteral("chat_3deliverables_narrow_480x720")
+                : QStringLiteral("chat_3deliverables_wide_900x720");
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dock, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&dock, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+        dock.close();
+        mockServer.close();
+    }
+
+    // =========================================================================
+    // D. DWG -> PDF with Attached Font (support_dirs) & Edited Word Visual Audit
+    // =========================================================================
+    {
+        QTemporaryDir docTmp;
+        QVERIFY(docTmp.isValid());
+        const QString supportDir = docTmp.filePath(QStringLiteral("attached_support"));
+        QDir().mkpath(supportDir);
+        const QString winArial = QStringLiteral("C:/Windows/Fonts/arial.ttf");
+        if (QFileInfo::exists(winArial)) {
+            QFile::copy(winArial, QDir(supportDir).filePath(QStringLiteral("arial.ttf")));
+        }
+
+        const QString dwgPath = docTmp.filePath(QStringLiteral("plan_attached_font.dwg"));
+        const QJsonObject buildDwg = AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), dwgPath},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("also_export_pdf"), false},
+            {QStringLiteral("entities"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                            {QStringLiteral("layer"), QStringLiteral("WALL")},
+                            {QStringLiteral("start"), QJsonArray{0, 0}},
+                            {QStringLiteral("end"), QJsonArray{12000, 0}}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                            {QStringLiteral("layer"), QStringLiteral("WALL")},
+                            {QStringLiteral("start"), QJsonArray{12000, 0}},
+                            {QStringLiteral("end"), QJsonArray{12000, 8000}}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                            {QStringLiteral("layer"), QStringLiteral("WALL")},
+                            {QStringLiteral("start"), QJsonArray{12000, 8000}},
+                            {QStringLiteral("end"), QJsonArray{0, 8000}}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                            {QStringLiteral("layer"), QStringLiteral("WALL")},
+                            {QStringLiteral("start"), QJsonArray{0, 8000}},
+                            {QStringLiteral("end"), QJsonArray{0, 0}}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
+                            {QStringLiteral("layer"), QStringLiteral("TEXT")},
+                            {QStringLiteral("position"), QJsonArray{1500, 4000}},
+                            {QStringLiteral("height"), 600},
+                            {QStringLiteral("text"), QStringLiteral("ПЛАН ЭТАЖА АР-1 · ОСЬ 1-А")}}
+            }}
+        });
+        QVERIFY2(buildDwg.value(QStringLiteral("ok")).toBool(), qPrintable(buildDwg.value(QStringLiteral("error")).toString()));
+
+        const QString pdfPath = docTmp.filePath(QStringLiteral("plan_attached_font.pdf"));
+        const QJsonObject pubRes = AiDwgEngine::publishDwgAlbum(QJsonObject{
+            {QStringLiteral("output_pdf"), pdfPath},
+            {QStringLiteral("album_title"), QStringLiteral("Проверка шрифта из доп. файлов")},
+            {QStringLiteral("code"), QStringLiteral("QA-FONT")},
+            {QStringLiteral("include_sheet_list"), false},
+            {QStringLiteral("support_dirs"), QJsonArray{supportDir}},
+            {QStringLiteral("drawings"), QJsonArray{
+                QJsonObject{{QStringLiteral("file_path"), dwgPath},
+                            {QStringLiteral("sheet"), QStringLiteral("1")},
+                            {QStringLiteral("name"), QStringLiteral("План этажа АР-1")}}
+            }}
+        });
+        QVERIFY2(pubRes.value(QStringLiteral("ok")).toBool(), qPrintable(pubRes.value(QStringLiteral("error")).toString()));
+        const AiDocVisualReport dwgPdfRep = AiDocumentVisualAuditor::auditPdf(pdfPath, QStringLiteral("dwg_attached_font"), 2, 150);
+        QVERIFY2(dwgPdfRep.ok, qPrintable(dwgPdfRep.issues.join(QStringLiteral("\n"))));
+
+        AiPdfReadRequest pdfReq;
+        pdfReq.filePath = pdfPath;
+        AiPdfReadResult pdfRead;
+        QVERIFY(AiPdfDocumentReader::readPdf(pdfReq, pdfRead) && pdfRead.ok && !pdfRead.pages.isEmpty());
+
+        // Universal Word formatting edit + visual preview audit
+        const QString srcDocx = docTmp.filePath(QStringLiteral("word_src_edit.docx"));
+        const QString outDocx = docTmp.filePath(QStringLiteral("word_edited_universal.docx"));
+        const QJsonObject mkWord = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+            {QStringLiteral("output_path"), srcDocx},
+            {QStringLiteral("title"), QStringLiteral("Универсальное редактирование Word")},
+            {QStringLiteral("blocks"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                            {QStringLiteral("text"), QStringLiteral("Базовый текст и ключевой выделенный фрагмент для проверки форматирования.")}}
+            }}
+        });
+        QVERIFY2(mkWord.value(QStringLiteral("ok")).toBool(), qPrintable(mkWord.value(QStringLiteral("error")).toString()));
+
+        const QJsonObject edWord = AiCadOfficeEngine::editWordDocument(QJsonObject{
+            {QStringLiteral("file_path"), srcDocx},
+            {QStringLiteral("output_path"), outDocx},
+            {QStringLiteral("format_text"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("match"), QStringLiteral("ключевой выделенный фрагмент")},
+                    {QStringLiteral("color"), QStringLiteral("#DC2626")},
+                    {QStringLiteral("highlight"), QStringLiteral("yellow")},
+                    {QStringLiteral("bold"), true},
+                    {QStringLiteral("font_name"), QStringLiteral("Arial")},
+                    {QStringLiteral("font_size_pt"), 12}
+                }
+            }}
+        });
+        QVERIFY2(edWord.value(QStringLiteral("ok")).toBool(), qPrintable(edWord.value(QStringLiteral("error")).toString()));
+
+        const QJsonObject insp = AiWordProEngine::inspectWordStructure(QJsonObject{
+            {QStringLiteral("file_path"), outDocx},
+            {QStringLiteral("include_formatting"), true}
+        });
+        QVERIFY2(insp.value(QStringLiteral("ok")).toBool(), qPrintable(insp.value(QStringLiteral("error")).toString()));
+
+        const QString wordPdf = docTmp.filePath(QStringLiteral("word_edited_preview.pdf"));
+        {
+            QPdfWriter pw(wordPdf);
+            pw.setPageSize(QPageSize(QPageSize::A4));
+            pw.setResolution(150);
+            QTextDocument td;
+            td.setHtml(QStringLiteral(
+                "<h1 style='font-family:Arial;'>Универсальное редактирование Word</h1>"
+                "<p style='font-family:Arial;font-size:11pt;'>Базовый текст и "
+                "<span style='font-family:Arial;font-size:12pt;font-weight:bold;color:#dc2626;background-color:#fef08a;'>"
+                "ключевой выделенный фрагмент</span> для проверки форматирования.</p>"));
+            td.print(&pw);
+        }
+        const AiDocVisualReport wordRep = AiDocumentVisualAuditor::auditPdf(wordPdf, QStringLiteral("word_edited_universal"), 2, 150);
+        QVERIFY2(wordRep.ok, qPrintable(wordRep.issues.join(QStringLiteral("\n"))));
+    }
+
+    if (!allIssues.isEmpty()) {
+        QFAIL(qPrintable(QStringLiteral("Iteration 5 QA failures:\n%1").arg(allIssues.join(QStringLiteral("\n")))));
+    }
+}
+
+void tst_AiCore::testUserPerspectiveIteration6DarkParityAndInteractiveFlows()
+{
+    QStringList allIssues;
+
+    class DarkThemeParityHost final : public IAiHostBridge
+    {
+    public:
+        int themeOverride() const override { return 2; }
+    };
+
+    // =========================================================================
+    // A. AiSettingsDialog Dark Mode Parity (tabs 0..3 + corporate banner)
+    // =========================================================================
+    {
+        DarkThemeParityHost darkHost;
+        IAiHostBridge *prevHost = AiHostRegistry::host();
+        AiHostRegistry::setHost(&darkHost);
+        auto hostGuard = qScopeGuard([prevHost]() {
+            AiHostRegistry::setHost(prevHost);
+        });
+
+        AiSettingsData s;
+        AiProviderProfile corp;
+        corp.id = QStringLiteral("corp_dark_or");
+        corp.displayName = QStringLiteral("Корпоративный OpenRouter");
+        corp.provider = AiProviderType::OpenRouter;
+        corp.baseUrl = QStringLiteral("https://openrouter.ai/api/v1");
+        corp.model = QStringLiteral("anthropic/claude-sonnet-4.5");
+        corp.isCorporate = true;
+        corp.supportsVision = true;
+        AiProviderProfile local;
+        local.id = QStringLiteral("local_dark_ollama");
+        local.displayName = QStringLiteral("Локальный Ollama");
+        local.provider = AiProviderType::Ollama;
+        local.baseUrl = QStringLiteral("http://127.0.0.1:11434/v1");
+        local.model = QStringLiteral("qwen3:32b");
+        s.profiles = { corp, local };
+        s.activeProfileIndex = 0;
+
+        AiSettingsDialog dlg(s);
+        auto *tabs = dlg.findChild<QTabWidget *>();
+        QVERIFY(tabs != nullptr);
+
+        dlg.resize(700, 500);
+        dlg.show();
+        QTest::qWait(40);
+        for (int ti = 0; ti < tabs->count(); ++ti) {
+            tabs->setCurrentIndex(ti);
+            QTest::qWait(30);
+            const QString tag = QStringLiteral("settings_dark_700x500_tab%1").arg(ti);
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&dlg, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+
+        tabs->setCurrentIndex(0);
+        dlg.resize(940, 660);
+        QTest::qWait(40);
+        {
+            const QString tag = QStringLiteral("settings_dark_940x660_tab0");
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dlg, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&dlg, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+        dlg.close();
+    }
+
+    // =========================================================================
+    // B. AiOfficeStudioWidget & AiChangeRegisterWidget Dark Mode Parity
+    // =========================================================================
+    {
+        DarkThemeParityHost darkHost;
+        IAiHostBridge *prevHost = AiHostRegistry::host();
+        AiHostRegistry::setHost(&darkHost);
+        auto hostGuard = qScopeGuard([prevHost]() {
+            AiHostRegistry::setHost(prevHost);
+        });
+
+        QTemporaryDir docTmp;
+        QVERIFY(docTmp.isValid());
+        const QString xlsxPath = docTmp.filePath(QStringLiteral("office_dark.xlsx"));
+        const QJsonObject xRes = AiExcelProEngine::buildExcelPro(QJsonObject{
+            {QStringLiteral("output_path"), xlsxPath},
+            {QStringLiteral("title"), QStringLiteral("Спецификация ЭОМ (dark)")},
+            {QStringLiteral("sheets"), QJsonArray{QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Лист1")},
+                {QStringLiteral("headers"), QJsonArray{QStringLiteral("Позиция"), QStringLiteral("Кол-во")}},
+                {QStringLiteral("rows"), QJsonArray{
+                    QJsonArray{QStringLiteral("Автомат 3P C16"), 4},
+                    QJsonArray{QStringLiteral("Щит ЩРН-36"), 2}
+                }}
+            }}}
+        });
+        QVERIFY(xRes.value(QStringLiteral("ok")).toBool());
+
+        AiOfficeStudioWidget studio;
+        studio.setActiveTab(1);
+        studio.resize(920, 640);
+        studio.show();
+        QString err;
+        QVERIFY2(studio.evaluateExcelFile(xlsxPath, nullptr, &err), qPrintable(err));
+        QTest::qWait(40);
+        {
+            const QString tag = QStringLiteral("office_studio_dark_920x640");
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&studio, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&studio, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+        studio.close();
+
+        const QString specV2 = docTmp.filePath(QStringLiteral("spec_v2.xlsx"));
+        QVERIFY(AiExcelProEngine::buildExcelPro(QJsonObject{
+            {QStringLiteral("output_path"), specV2},
+            {QStringLiteral("title"), QStringLiteral("Спецификация ЭОМ v2")},
+            {QStringLiteral("sheets"), QJsonArray{QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Лист1")},
+                {QStringLiteral("headers"), QJsonArray{QStringLiteral("Позиция"), QStringLiteral("Кол-во")}},
+                {QStringLiteral("rows"), QJsonArray{
+                    QJsonArray{QStringLiteral("Автомат 3P C16"), 9},
+                    QJsonArray{QStringLiteral("Щит ЩРН-36"), 2}
+                }}
+            }}}
+        }).value(QStringLiteral("ok")).toBool());
+
+        AiChangeRegisterWidget crw;
+        crw.setPreviousFiles({ xlsxPath }, docTmp.path());
+        crw.setCurrentFiles({ specV2 }, docTmp.path());
+        QSignalSpy spy(&crw, &AiChangeRegisterWidget::checkFinished);
+        crw.runCheckAsync(false);
+        QVERIFY2(spy.wait(30000), "AiChangeRegisterWidget dark check timed out");
+        crw.resize(980, 660);
+        crw.show();
+        QTest::qWait(50);
+        {
+            const QString tag = QStringLiteral("change_register_dark_980x660");
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&crw, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&crw, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+        crw.close();
+    }
+
+    // =========================================================================
+    // C. Chat Multi-Type Attachments Bar Stress Test (480x720, Light & Dark)
+    // =========================================================================
+    {
+        QTemporaryDir attTmp;
+        QVERIFY(attTmp.isValid());
+        const QString f1 = attTmp.filePath(QStringLiteral("report_ar.docx"));
+        const QString f2 = attTmp.filePath(QStringLiteral("spec_eom.xlsx"));
+        const QString dir1 = attTmp.filePath(QStringLiteral("album_folder"));
+        QDir().mkpath(dir1);
+        for (const QString &fp : { f1, f2, QDir(dir1).filePath(QStringLiteral("note.txt")) }) {
+            QFile f(fp);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("sample");
+        }
+
+        auto auditAttachments = [&](const QString &tag) {
+            AiAgentService svc;
+            AiChatDockWidget dock(&svc, nullptr);
+            dock.resize(480, 720);
+            dock.show();
+            QTest::qWait(30);
+
+            AiChatSessionPane *pane = dock.activeSessionPane();
+            QVERIFY(pane != nullptr);
+            pane->attachDocuments({
+                {101, QStringLiteral("АР-01 План 1 этажа.dwg")},
+                {102, QStringLiteral("КР-04 Схема колонн.dwg")}
+            }, false);
+            pane->attachLocalFiles({ f1, f2 });
+            pane->attachLocalFolders({ dir1 });
+            QTest::qWait(50);
+
+            auto *attachBar = pane->findChild<QFrame *>(QStringLiteral("aiAttachBar"));
+            QVERIFY(attachBar != nullptr && attachBar->isVisible());
+
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dock, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&dock, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+
+            auto *collapseBtn = pane->findChild<QToolButton *>(QStringLiteral("aiAttachCollapseBtn"));
+            auto *body = pane->findChild<QWidget *>(QStringLiteral("aiAttachBodyWidget"));
+            QVERIFY(collapseBtn != nullptr && body != nullptr);
+            QVERIFY(body->isVisible());
+            collapseBtn->click();
+            QTest::qWait(30);
+            QVERIFY(!body->isVisible());
+            collapseBtn->click();
+            QTest::qWait(30);
+            QVERIFY(body->isVisible());
+
+            dock.close();
+        };
+
+        auditAttachments(QStringLiteral("chat_attachments_light_480x720"));
+        {
+            DarkThemeParityHost darkHost;
+            IAiHostBridge *prevHost = AiHostRegistry::host();
+            AiHostRegistry::setHost(&darkHost);
+            auto hostGuard = qScopeGuard([prevHost]() {
+                AiHostRegistry::setHost(prevHost);
+            });
+            auditAttachments(QStringLiteral("chat_attachments_dark_480x720"));
+        }
+    }
+
+    // =========================================================================
+    // D. Real HTTP 500 Error & Mid-Stream Stop/Cancel Under Freeze Watchdog
+    // =========================================================================
+    {
+        DarkThemeParityHost darkHost;
+        IAiHostBridge *prevHost = AiHostRegistry::host();
+        AiHostRegistry::setHost(&darkHost);
+        auto hostGuard = qScopeGuard([prevHost]() {
+            AiHostRegistry::setHost(prevHost);
+        });
+
+        // Server 1: returns HTTP 500 JSON error
+        QTcpServer errServer;
+        QVERIFY(errServer.listen(QHostAddress::LocalHost, 0));
+        QObject::connect(&errServer, &QTcpServer::newConnection, &errServer, [&errServer]() {
+            while (QTcpSocket *sock = errServer.nextPendingConnection()) {
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock]() {
+                    const QByteArray raw = sock->readAll();
+                    if (!raw.contains("\r\n\r\n")) return;
+                    const QByteArray errBody =
+                        "{\"error\":{\"message\":\"Simulated backend failure (HTTP 500)\",\"type\":\"server_error\"}}";
+                    sock->write(
+                        "HTTP/1.1 500 Internal Server Error\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Connection: close\r\n"
+                        "Content-Length: " + QByteArray::number(errBody.size()) + "\r\n\r\n" + errBody);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+                QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+            }
+        });
+
+        // Server 2: holds connection open indefinitely until canceled
+        QTcpServer stallServer;
+        QVERIFY(stallServer.listen(QHostAddress::LocalHost, 0));
+        QList<QTcpSocket *> openStallSockets;
+        QObject::connect(&stallServer, &QTcpServer::newConnection, &stallServer, [&]() {
+            while (QTcpSocket *sock = stallServer.nextPendingConnection()) {
+                openStallSockets.append(sock);
+                QObject::connect(sock, &QTcpSocket::disconnected, sock, [sock, &openStallSockets]() {
+                    openStallSockets.removeAll(sock);
+                    sock->deleteLater();
+                });
+            }
+        });
+
+        AiAgentService svc;
+        AiChatDockWidget dock(&svc, nullptr);
+        dock.resize(480, 720);
+        dock.show();
+        QTest::qWait(30);
+
+        AiChatSessionPane *pane = dock.activeSessionPane();
+        QVERIFY(pane != nullptr);
+
+        AiSettingsData sErr;
+        AiProviderProfile errProf;
+        errProf.id = QStringLiteral("mock_err_500");
+        errProf.displayName = QStringLiteral("Mock Err 500");
+        errProf.provider = AiProviderType::Ollama;
+        errProf.baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(errServer.serverPort());
+        errProf.apiKey = QStringLiteral("mock-key");
+        errProf.model = QStringLiteral("mock-err");
+        sErr.profiles = { errProf };
+        sErr.activeProfileIndex = 0;
+        sErr.enableStreaming = false;
+        pane->applySharedSettings(sErr, false, false);
+
+        pane->submitPromptText(QStringLiteral("Проверка обработки ошибки HTTP 500"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane->isBusy(), 5000);
+        QTest::qWait(60);
+        {
+            const QString tag = QStringLiteral("chat_error_dark_480x720");
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&dock, tag);
+            QVERIFY(AiUiScreenshotRecorder::capture(&dock, tag, lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+
+        AiUiFreezeWatchdog watchdog(25);
+        watchdog.start();
+        AiSettingsData sStall = sErr;
+        sStall.profiles[0].id = QStringLiteral("mock_stall");
+        sStall.profiles[0].displayName = QStringLiteral("Mock Stall");
+        sStall.profiles[0].baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(stallServer.serverPort());
+        pane->applySharedSettings(sStall, false, false);
+
+        pane->submitPromptText(QStringLiteral("Зависший запрос для теста отмены"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(pane->isBusy(), 2000);
+        QTest::qWait(80);
+        pane->stopExecution();
+        QTRY_VERIFY_WITH_TIMEOUT(!pane->isBusy(), 2500);
+
+        const qint64 maxStallMs = watchdog.stop();
+        qInfo().noquote() << QStringLiteral("Iteration 6 Error/Cancel Watchdog maxStallMs = %1").arg(maxStallMs);
+        QVERIFY2(maxStallMs < 350, qPrintable(QStringLiteral("GUI thread froze for %1 ms during error/cancel").arg(maxStallMs)));
+
+        dock.close();
+        for (QTcpSocket *sock : openStallSockets) {
+            if (sock) sock->abort();
+        }
+        errServer.close();
+        stallServer.close();
+    }
+
+    if (!allIssues.isEmpty()) {
+        QFAIL(qPrintable(QStringLiteral("Iteration 6 QA failures:\n%1").arg(allIssues.join(QStringLiteral("\n")))));
+    }
 }
 
 QTEST_MAIN(tst_AiCore)

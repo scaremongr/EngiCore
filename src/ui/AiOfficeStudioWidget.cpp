@@ -1,4 +1,5 @@
 #include "AiOfficeStudioWidget.h"
+#include "AiHostBridge.h"
 #include "documents/AiWordDocumentModel.h"
 
 #include <QAbstractItemView>
@@ -27,6 +28,45 @@ AiOfficeStudioWidget::AiOfficeStudioWidget(QWidget *parent)
 
 void AiOfficeStudioWidget::buildUi()
 {
+    const bool dark = (AiHostRegistry::host() && AiHostRegistry::host()->themeOverride() == 2) ||
+                      ((!AiHostRegistry::host() || AiHostRegistry::host()->themeOverride() == 0) &&
+                       palette().color(QPalette::Window).lightness() < 128);
+    if (dark) {
+        QPalette dp = palette();
+        dp.setColor(QPalette::Window, QColor(QStringLiteral("#0d1117")));
+        dp.setColor(QPalette::WindowText, QColor(QStringLiteral("#e2e8f0")));
+        dp.setColor(QPalette::Base, QColor(QStringLiteral("#161b22")));
+        dp.setColor(QPalette::Text, QColor(QStringLiteral("#f1f5f9")));
+        dp.setColor(QPalette::Button, QColor(QStringLiteral("#21262d")));
+        dp.setColor(QPalette::ButtonText, QColor(QStringLiteral("#f1f5f9")));
+        dp.setColor(QPalette::Mid, QColor(QStringLiteral("#64748b")));
+        dp.setColor(QPalette::Highlight, QColor(QStringLiteral("#1f6feb")));
+        dp.setColor(QPalette::HighlightedText, QColor(QStringLiteral("#ffffff")));
+        setPalette(dp);
+        setStyleSheet(QStringLiteral(
+            "QWidget { background-color: #0d1117; color: #e2e8f0; }"
+            "QTabWidget::pane { background-color: #0d1117; border: 1px solid #30363d; border-radius: 4px; }"
+            "QTabBar::tab { background-color: #161b22; color: #94a3b8; border: 1px solid #30363d; border-bottom: none; padding: 5px 10px; margin-right: 2px; border-top-left-radius: 4px; border-top-right-radius: 4px; }"
+            "QTabBar::tab:selected { background-color: #0d1117; color: #f8fafc; font-weight: bold; }"
+            "QTabBar::tab:hover:!selected { background-color: #21262d; color: #e2e8f0; }"
+            "QLineEdit, QPlainTextEdit, QListWidget { background-color: #161b22; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 3px 6px; }"
+            "QTableWidget { background-color: #0d1117; alternate-background-color: #161b22; color: #e2e8f0; gridline-color: #30363d; border: 1px solid #30363d; }"
+            "QHeaderView, QHeaderView::section, QTableCornerButton::section { background-color: #161b22; color: #cbd5e1; border: 1px solid #30363d; padding: 4px; }"
+            "QPushButton { background-color: #21262d; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 4px 10px; }"
+            "QPushButton:hover { background-color: #30363d; }"
+            "QToolButton { background-color: #21262d; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 2px 4px; }"
+            "QToolButton:hover { background-color: #30363d; }"
+            "QToolButton:checked { background-color: #1f6feb; border-color: #388bfd; }"
+            "QCheckBox, QLabel { color: #e2e8f0; background: transparent; }"
+            "QCheckBox { min-height: 20px; spacing: 6px; }"
+            "QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #64748b; border-radius: 3px; background-color: #161b22; }"
+            "QCheckBox::indicator:hover { border-color: #93c5fd; }"
+            "QCheckBox::indicator:checked { background-color: #1f6feb; border: 2px solid #93c5fd; }"
+            "QCheckBox::indicator:disabled { background-color: #11161d; border-color: #30363d; }"
+            "QSplitter::handle { background-color: #30363d; }"));
+    }
+    const QString mutedColor = dark ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b");
+
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(8, 8, 8, 8);
     root->setSpacing(6);
@@ -35,7 +75,7 @@ void AiOfficeStudioWidget::buildUi()
         tr("📄 Office-студия ядра AiCore (без Microsoft Office / CLI-обёрток): модель Word, Track Changes Redline, пересчёт формул Excel, постраничный PDF и сборка тома."),
         this);
     hdr->setWordWrap(true);
-    hdr->setStyleSheet(QStringLiteral("font-size: 8.5pt; color: #64748b;"));
+    hdr->setStyleSheet(QStringLiteral("font-size: 8.5pt; color: %1;").arg(mutedColor));
     root->addWidget(hdr);
 
     mTabs = new QTabWidget(this);
@@ -234,8 +274,11 @@ QWidget *AiOfficeStudioWidget::buildExcelTab(QWidget *parent)
     srcRow->addWidget(evalBtn);
     lay->addLayout(srcRow);
 
+    const bool dark = (AiHostRegistry::host() && AiHostRegistry::host()->themeOverride() == 2) ||
+                      ((!AiHostRegistry::host() || AiHostRegistry::host()->themeOverride() == 0) &&
+                       palette().color(QPalette::Window).lightness() < 128);
     mExcelStatusLabel = new QLabel(tr("Укажите файл .xlsx для локального пересчёта формул."), page);
-    mExcelStatusLabel->setStyleSheet(QStringLiteral("font-size: 8.5pt; color: #64748b;"));
+    mExcelStatusLabel->setStyleSheet(QStringLiteral("font-size: 8.5pt; color: %1;").arg(dark ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b")));
     lay->addWidget(mExcelStatusLabel);
 
     mExcelTable = new QTableWidget(0, 5, page);
@@ -449,6 +492,7 @@ bool AiOfficeStudioWidget::loadPdfFile(const QString &pdfPath,
     }
 
     mPdfResult = out;
+    if (mPdfPathEdit) mPdfPathEdit->setText(pdfPath);
     if (mPdfPageList) {
         mPdfPageList->clear();
         for (const AiPdfPageContent &pg : mPdfResult.pages) {

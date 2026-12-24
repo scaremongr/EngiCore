@@ -77,6 +77,8 @@ private:
 
     bool mDark = false;
     bool mActiveOnly = false;
+    bool mNeedsRebuild = false;
+    int mRenderLimit = 120;
     int mSpinnerFrame = 0;
     QString mEditingSessionId;
 

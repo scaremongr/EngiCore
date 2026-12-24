@@ -289,11 +289,21 @@ AiScheduleEditDialog::AiScheduleEditDialog(const AiScheduledTask &initial,
     setMinimumWidth(500);
     resize(540, 500);
 
+    if (mDark) {
+        setStyleSheet(QStringLiteral(
+            "QDialog { background-color: #0d1117; color: #e2e8f0; }"
+            "QLabel, QCheckBox, QRadioButton { color: #e2e8f0; }"
+            "QLineEdit, QPlainTextEdit, QSpinBox, QComboBox, QDateTimeEdit { background-color: #161b22; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 2px 6px; }"
+            "QPushButton { background-color: #21262d; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 3px 10px; }"
+            "QPushButton:hover { background-color: #30363d; }"));
+    }
+
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(14, 14, 14, 14);
     root->setSpacing(10);
 
     auto *form = new QFormLayout();
+    form->setObjectName(QStringLiteral("aiSchedEditForm"));
     form->setSpacing(8);
 
     mTitleEdit = new QLineEdit(this);
@@ -452,8 +462,13 @@ void AiScheduleEditDialog::applyPresetDelayMinutes(int minutes)
 void AiScheduleEditDialog::onScheduleTypeToggled()
 {
     const bool isCron = mCronRadio->isChecked();
-    mCronGroup->setVisible(isCron);
-    mOneShotGroup->setVisible(!isCron);
+    if (auto *form = findChild<QFormLayout *>(QStringLiteral("aiSchedEditForm"))) {
+        form->setRowVisible(mCronGroup, isCron);
+        form->setRowVisible(mOneShotGroup, !isCron);
+    } else {
+        mCronGroup->setVisible(isCron);
+        mOneShotGroup->setVisible(!isCron);
+    }
     updateLivePreview();
 }
 
@@ -686,22 +701,34 @@ void AiSchedulesPanel::applyTheme()
     if (mDark) {
         setStyleSheet(QStringLiteral(
             "AiSchedulesPanel { background-color: #0d1117; color: #e2e8f0; }"
-            "QListWidget#aiSchedList { background: transparent; border: none; }"
+            "QListWidget#aiSchedList, QListWidget#aiSchedCheckpointsList { background: transparent; border: none; }"
+            "QScrollBar:vertical { background: transparent; width: 7px; margin: 2px 1px; }"
+            "QScrollBar::handle:vertical { background: #334155; border-radius: 3px; min-height: 24px; }"
+            "QScrollBar::handle:vertical:hover { background: #60a5fa; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }"
             "QPushButton#aiSchedNewBtn { background-color: #1f6feb; color: #ffffff; border: 1px solid #388bfd; border-radius: 5px; padding: 0px 9px; font-weight: bold; font-size: 8.5pt; }"
             "QPushButton#aiSchedNewBtn:hover { background-color: #388bfd; }"
             "QToolButton#aiSchedCloseBtn { background-color: #21262d; color: #cbd5e1; border: 1px solid #30363d; border-radius: 5px; font-weight: bold; }"
             "QToolButton#aiSchedCloseBtn:hover { background-color: #30363d; color: #ffffff; }"));
         if (mHeaderTitle) mHeaderTitle->setStyleSheet(QStringLiteral("color: #f1f5f9; background: transparent;"));
+        if (mCheckpointsHeader) mCheckpointsHeader->setStyleSheet(QStringLiteral("color: #f1f5f9; font-weight: 600; font-size: 8.5pt; padding-top: 4px; background: transparent;"));
         if (mEmptyLabel) mEmptyLabel->setStyleSheet(QStringLiteral("color: #94a3b8; font-size: 8.5pt; background: transparent;"));
     } else {
         setStyleSheet(QStringLiteral(
             "AiSchedulesPanel { background-color: #f8fafc; color: #0f172a; }"
-            "QListWidget#aiSchedList { background: transparent; border: none; }"
+            "QListWidget#aiSchedList, QListWidget#aiSchedCheckpointsList { background: transparent; border: none; }"
+            "QScrollBar:vertical { background: transparent; width: 7px; margin: 2px 1px; }"
+            "QScrollBar::handle:vertical { background: #cbd5e1; border-radius: 3px; min-height: 24px; }"
+            "QScrollBar::handle:vertical:hover { background: #3b82f6; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }"
             "QPushButton#aiSchedNewBtn { background-color: #2563eb; color: #ffffff; border: 1px solid #1d4ed8; border-radius: 5px; padding: 0px 9px; font-weight: bold; font-size: 8.5pt; }"
             "QPushButton#aiSchedNewBtn:hover { background-color: #1d4ed8; }"
             "QToolButton#aiSchedCloseBtn { background-color: #ffffff; color: #475569; border: 1px solid #cbd5e1; border-radius: 5px; font-weight: bold; }"
             "QToolButton#aiSchedCloseBtn:hover { background-color: #e2e8f0; color: #0f172a; }"));
         if (mHeaderTitle) mHeaderTitle->setStyleSheet(QStringLiteral("color: #0f172a; background: transparent;"));
+        if (mCheckpointsHeader) mCheckpointsHeader->setStyleSheet(QStringLiteral("color: #0f172a; font-weight: 600; font-size: 8.5pt; padding-top: 4px; background: transparent;"));
         if (mEmptyLabel) mEmptyLabel->setStyleSheet(QStringLiteral("color: #64748b; font-size: 8.5pt; background: transparent;"));
     }
 }
@@ -758,7 +785,17 @@ void AiSchedulesPanel::rebuildCheckpointsList()
     for (const CheckpointEntry &e : mCheckpoints) {
         auto *item = new QListWidgetItem(mCheckpointsList);
         auto *rowW = new QFrame(mCheckpointsList);
+        rowW->setObjectName(QStringLiteral("aiCheckpointCard"));
         rowW->setFrameShape(QFrame::StyledPanel);
+        rowW->setStyleSheet(mDark
+            ? QStringLiteral("QFrame#aiCheckpointCard { background-color: #161b22; border: 1px solid #30363d; border-radius: 6px; }"
+                             "QFrame#aiCheckpointCard QLabel { color: #e2e8f0; border: none; background: transparent; }"
+                             "QFrame#aiCheckpointCard QPushButton { background-color: #21262d; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 0px 8px; }"
+                             "QFrame#aiCheckpointCard QPushButton:hover { background-color: #30363d; }")
+            : QStringLiteral("QFrame#aiCheckpointCard { background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 6px; }"
+                             "QFrame#aiCheckpointCard QLabel { color: #0f172a; border: none; background: transparent; }"
+                             "QFrame#aiCheckpointCard QPushButton { background-color: #f8fafc; color: #0f172a; border: 1px solid #cbd5e1; border-radius: 4px; padding: 0px 8px; }"
+                             "QFrame#aiCheckpointCard QPushButton:hover { background-color: #e2e8f0; }"));
         auto *rowLay = new QHBoxLayout(rowW);
         rowLay->setContentsMargins(8, 5, 8, 5);
         rowLay->setSpacing(6);

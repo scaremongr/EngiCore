@@ -12,6 +12,7 @@
 #include <QMutex>
 #include <QString>
 #include <QStringList>
+#include <memory>
 
 struct AICORE_EXPORT AiSecurityAuditEvent {
     QString eventId;
@@ -104,6 +105,9 @@ public:
     AiJournalIntegrityReport verifyDecisionChain() const;
 
     QString generateMarkdownReport(const AiSecurityAuditReportOptions &opts = {}) const;
+    QString generateMarkdownReport(const QList<AiSecurityAuditEvent> &events,
+                                   const AiSecurityAuditSummary &summary,
+                                   const AiSecurityAuditReportOptions &opts) const;
     bool exportMarkdownReport(const QString &filePath,
                               const AiSecurityAuditReportOptions &opts,
                               QString *errOut = nullptr) const;
@@ -123,6 +127,19 @@ private:
     mutable QMutex mMutex;
     QString mRootDirOverride;
     quint64 mGeneration = 0;
+
+    mutable QString mCachedRootDir;
+    mutable quint64 mCachedGeneration = 0;
+    mutable qint64 mCachedFileSize = -1;
+    mutable qint64 mCachedFileMtimeMs = -1;
+    mutable qint64 mCachedPrevFileSize = -1;
+    mutable QList<AiSecurityAuditEvent> mCachedAllEvents;
+    mutable bool mHasCachedEvents = false;
+
+    mutable std::unique_ptr<AiSecurityDecisionJournal> mCachedJournal;
+    mutable QString mCachedJournalDir;
+    mutable qint64 mCachedActiveJournalSize = -1;
+    mutable qint64 mCachedActiveJournalMtimeMs = -1;
 };
 
 #endif // AISECURITYAUDITCENTER_H

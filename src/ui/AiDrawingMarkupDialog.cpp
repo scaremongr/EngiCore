@@ -532,7 +532,7 @@ void AiDrawingMarkupDialog::setupUi()
     rightLay->addWidget(mListHeaderLabel);
 
     mAnnList = new QListWidget(rightBox);
-    mAnnList->setMinimumHeight(110);
+    mAnnList->setMinimumHeight(72);
     mAnnList->setMaximumHeight(200);
     mAnnList->setAlternatingRowColors(true);
     connect(mAnnList, &QListWidget::currentRowChanged, this, &AiDrawingMarkupDialog::onAnnotationsListRowChanged);
@@ -542,8 +542,8 @@ void AiDrawingMarkupDialog::setupUi()
     mInspectorPanel = new QFrame(rightBox);
     mInspectorPanel->setObjectName(QStringLiteral("aiMarkupInspector"));
     auto *inspLay = new QVBoxLayout(mInspectorPanel);
-    inspLay->setContentsMargins(8, 8, 8, 8);
-    inspLay->setSpacing(6);
+    inspLay->setContentsMargins(7, 6, 7, 6);
+    inspLay->setSpacing(4);
 
     auto *inspHead = new QHBoxLayout();
     mInspectorTitleLabel = new QLabel(tr("Параметры правки"), mInspectorPanel);
@@ -607,7 +607,7 @@ void AiDrawingMarkupDialog::setupUi()
 
     mCommentEdit = new QPlainTextEdit(mInspectorPanel);
     mCommentEdit->setPlaceholderText(tr("Опишите, что сделать в этой области…\nНапример: «Эту лестницу перечертить, сделать ступеньки шире (проступь 300 мм)»\n(Ctrl+Enter — отправить агенту · Esc — вернуться к холсту)"));
-    mCommentEdit->setMinimumHeight(74);
+    mCommentEdit->setMinimumHeight(52);
     mCommentEdit->setMaximumHeight(115);
     mCommentEdit->installEventFilter(this);
     connect(mCommentEdit, &QPlainTextEdit::textChanged, this, &AiDrawingMarkupDialog::onSelectedCommentChanged);
@@ -626,7 +626,7 @@ void AiDrawingMarkupDialog::setupUi()
     inspLay->addWidget(mEntitiesHeaderLabel);
 
     mEntitiesList = new QListWidget(mInspectorPanel);
-    mEntitiesList->setMinimumHeight(90);
+    mEntitiesList->setMinimumHeight(52);
     connect(mEntitiesList, &QListWidget::itemChanged, this, &AiDrawingMarkupDialog::onEntityCheckItemChanged);
     inspLay->addWidget(mEntitiesList, 1);
 
@@ -639,7 +639,7 @@ void AiDrawingMarkupDialog::setupUi()
 
     mGeneralNoteEdit = new QPlainTextEdit(rightBox);
     mGeneralNoteEdit->setPlaceholderText(tr("Например: «После правок обнови штамп и сохрани новой версией»"));
-    mGeneralNoteEdit->setMaximumHeight(54);
+    mGeneralNoteEdit->setMaximumHeight(46);
     mGeneralNoteEdit->installEventFilter(this);
     connect(mGeneralNoteEdit, &QPlainTextEdit::textChanged, this, &AiDrawingMarkupDialog::updateActionButtonsState);
     rightLay->addWidget(mGeneralNoteEdit);
@@ -655,7 +655,7 @@ void AiDrawingMarkupDialog::setupUi()
     // Action buttons
     mSendBtn = new QPushButton(tr("🚀 Отправить ИИ-агенту"), rightBox);
     mSendBtn->setObjectName(QStringLiteral("aiMarkupPrimaryBtn"));
-    mSendBtn->setMinimumHeight(36);
+    mSendBtn->setMinimumHeight(32);
     connect(mSendBtn, &QPushButton::clicked, this, &AiDrawingMarkupDialog::onSendToAgentClicked);
     rightLay->addWidget(mSendBtn);
 

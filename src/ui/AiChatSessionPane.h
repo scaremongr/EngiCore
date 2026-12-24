@@ -33,6 +33,7 @@ class QDragMoveEvent;
 class QDropEvent;
 class QComboBox;
 class QFrame;
+class QGridLayout;
 class QHBoxLayout;
 class QLabel;
 class QLineEdit;
@@ -503,6 +504,7 @@ private:
     QToolButton *mAttachCollapseBtn = nullptr;
     QLabel *mAttachLabel = nullptr;
     QWidget *mAttachBodyWidget = nullptr;
+    QWidget *mAttachTwinRowWidget = nullptr;
     QLabel *mAttachHintLabel = nullptr;
     QPushButton *mTwinStatusBtn = nullptr;
     QPushButton *mTwinCheckSyncBtn = nullptr;
@@ -511,7 +513,7 @@ private:
     QMenu *mAttachActionsMenu = nullptr;
     QPushButton *mRegisterCorrBtn = nullptr;
     QPushButton *mReviewDocsBtn = nullptr;
-    QHBoxLayout *mAttachChipsLayout = nullptr;
+    QGridLayout *mAttachChipsLayout = nullptr;
     bool mAttachBarCollapsed = false;
     QList<AiAttachedDoc> mAttachedDocs;
     QStringList mAttachedLocalFiles;

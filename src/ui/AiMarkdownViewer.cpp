@@ -208,12 +208,15 @@ bool AiMarkdownViewerWidget::isDarkTheme() const
     const int themeOv = AiHostRegistry::host()->themeOverride();
     if (themeOv == 2) return true;
     if (themeOv == 1) return false;
+    const QColor baseCol = mPreview ? mPreview->palette().color(QPalette::Base) : palette().color(QPalette::Window);
+    if (baseCol.isValid()) {
+        return baseCol.lightness() < 128;
+    }
     if (QGuiApplication::styleHints() &&
         QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark) {
         return true;
     }
-    const QColor baseCol = mPreview ? mPreview->palette().color(QPalette::Base) : palette().color(QPalette::Window);
-    return baseCol.lightness() < 128;
+    return false;
 }
 
 void AiMarkdownViewerWidget::applyThemeAndFont()
@@ -238,7 +241,7 @@ void AiMarkdownViewerWidget::applyThemeAndFont()
               "QWidget#aiMdToolbar QPushButton#aiSaveBtn:hover { background-color: #1d4ed8; }";
         mToolbar->setStyleSheet(
             "QWidget#aiMdToolbar QPushButton { min-width: 0px; min-height: 22px; max-height: 24px; padding: 0px 7px; font-size: 8.5pt; }"
-            "QWidget#aiMdToolbar QPushButton#aiCompactBtn { padding: 0px 2px; font-weight: bold; }"
+            "QWidget#aiMdToolbar QPushButton#aiCompactBtn { min-width: 28px; max-width: 34px; padding: 0px 4px; font-weight: bold; }"
             + saveStyle);
     }
 
@@ -279,7 +282,8 @@ void AiMarkdownViewerWidget::applyThemeAndFont()
         ef.setStyleHint(QFont::Monospace);
         ef.setPointSize(mFontPointSize);
         mEditor->setFont(ef);
-        mEditor->setStyleSheet(QString("QPlainTextEdit { font-family: Consolas, monospace; font-size: %1pt; }").arg(mFontPointSize) + mdScrollCss);
+        const QString edBg = dark ? QStringLiteral("background-color: #0d1117; color: #e5e7eb; ") : QStringLiteral("background-color: #ffffff; color: #0f172a; ");
+        mEditor->setStyleSheet(QString("QPlainTextEdit { %1font-family: Consolas, monospace; font-size: %2pt; }").arg(edBg).arg(mFontPointSize) + mdScrollCss);
     }
 
     if (mPreview) {
@@ -287,7 +291,16 @@ void AiMarkdownViewerWidget::applyThemeAndFont()
         pf.setPointSize(mFontPointSize);
         mPreview->setFont(pf);
         mPreview->document()->setDefaultFont(pf);
-        mPreview->setStyleSheet(QString("QTextBrowser { font-size: %1pt; padding: 6px; }").arg(mFontPointSize) + mdScrollCss);
+        const QString pvBg = dark ? QStringLiteral("background-color: #0d1117; color: #e5e7eb; ") : QStringLiteral("background-color: #ffffff; color: #0f172a; ");
+        mPreview->setStyleSheet(QString("QTextBrowser { %1font-size: %2pt; padding: 6px; }").arg(pvBg).arg(mFontPointSize) + mdScrollCss);
+    }
+
+    if (mTocList) {
+        mTocList->setStyleSheet(
+            (dark
+                 ? QStringLiteral("QListWidget { background-color: #0d1117; color: #e2e8f0; border: 1px solid #30363d; }")
+                 : QStringLiteral("QListWidget { background-color: #ffffff; color: #0f172a; border: 1px solid #cbd5e1; }")) +
+            mdScrollCss);
     }
 
     renderPreviewNow();

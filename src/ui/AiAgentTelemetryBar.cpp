@@ -242,15 +242,13 @@ void AiAgentTelemetryBar::refreshLabels()
 {
     if (mContextBudgetBtn) {
         if (!mHasBudget) {
-            mContextBudgetBtn->setText(tr("📊 Контекст: расчёт…"));
+            mContextBudgetBtn->setText(tr("📊 —"));
         } else {
-            QString txt = tr("📊 Контекст: %1% (%2/%3) · Схем: %4")
+            QString txt = tr("📊 %1% (%2)")
                               .arg(mBudget.utilizationPercent)
-                              .arg(formatKiloTokens(mBudget.totalTokens),
-                                   formatKiloTokens(mBudget.contextWindowTokens))
-                              .arg(mBudget.toolSchemasCount);
+                              .arg(formatKiloTokens(mBudget.totalTokens));
             if (mCompactionCount > 0) {
-                txt += tr(" · Сжатий: %1").arg(mCompactionCount);
+                txt += tr(" · Сж.%1").arg(mCompactionCount);
             }
             mContextBudgetBtn->setText(txt);
             mContextBudgetBtn->setToolTip(
@@ -278,13 +276,13 @@ void AiAgentTelemetryBar::refreshLabels()
     if (mDagPlanBtn) {
         const QJsonArray steps = mPlanJson.value(QStringLiteral("steps")).toArray();
         if (steps.isEmpty()) {
-            mDagPlanBtn->setText(tr("🗺️ План DAG: —"));
+            mDagPlanBtn->setText(tr("🗺️ DAG: —"));
             mDagPlanBtn->setToolTip(tr("Явный граф шагов DAG (AiDependencyPlan): появится при многошаговом плане"));
         } else {
             const int done = mPlanJson.value(QStringLiteral("completed_count")).toInt(0);
-            QString txt = tr("🗺️ План DAG: %1/%2").arg(done).arg(steps.size());
+            QString txt = tr("🗺️ DAG: %1/%2").arg(done).arg(steps.size());
             if (mReplanCount > 0) {
-                txt += tr(" · ↻%1").arg(mReplanCount);
+                txt += tr(" ↻%1").arg(mReplanCount);
             }
             mDagPlanBtn->setText(txt);
             mDagPlanBtn->setToolTip(
@@ -297,13 +295,9 @@ void AiAgentTelemetryBar::refreshLabels()
 
     if (mParallelBtn) {
         if (mParallelRunning) {
-            mParallelBtn->setText(tr("⚡ Паралл. чтение: %1 (до %2 пот.)…")
-                                      .arg(mLastBatchSize)
-                                      .arg(qMax(1, mLastBatchConcurrency)));
+            mParallelBtn->setText(tr("⚡ Потоки: %1…").arg(mLastBatchSize));
         } else if (mParallelBatchCount > 0) {
-            mParallelBtn->setText(tr("⚡ Паралл. чтение: %1 (%2 пот.)")
-                                      .arg(mLastBatchSize)
-                                      .arg(qMax(1, mLastBatchThreads)));
+            mParallelBtn->setText(tr("⚡ Потоки: %1").arg(mLastBatchSize));
             mParallelBtn->setToolTip(
                 tr("Последний пакет параллельного чтения (AiParallelReadScheduler):\n"
                    "• Задач в пакете: %1 (успешно: %2, ошибок: %3)\n"
@@ -316,29 +310,33 @@ void AiAgentTelemetryBar::refreshLabels()
                     .arg(mLastBatchDurationMs)
                     .arg(mParallelBatchCount));
         } else {
-            mParallelBtn->setText(tr("⚡ Паралл. чтение: готово"));
+            mParallelBtn->setText(tr("⚡ Потоки"));
             mParallelBtn->setToolTip(tr("Ограниченное параллельное чтение независимых документов (AiParallelReadScheduler)"));
         }
     }
 
     if (mSpecialistBtn) {
         if (mSpecialistRunning) {
-            mSpecialistBtn->setText(tr("🎓 Специалист: %1…").arg(mActiveSpecialistRole));
+            mSpecialistBtn->setText(tr("🎓 Спец.: %1…").arg(mActiveSpecialistRole.left(12)));
         } else if (!mSpecialistRecords.isEmpty()) {
             int totalFindings = 0;
             for (const QJsonValue &v : mSpecialistRecords) {
                 totalFindings += v.toObject().value(QStringLiteral("findings_count")).toInt(0);
             }
-            mSpecialistBtn->setText(tr("🎓 Специалисты: %1 (находок: %2)")
+            mSpecialistBtn->setText(tr("🎓 Спец.: %1 (%2)")
                                         .arg(mSpecialistRecords.size())
                                         .arg(totalFindings));
         } else {
-            mSpecialistBtn->setText(tr("🎓 Специалисты: 0"));
+            mSpecialistBtn->setText(tr("🎓 Спец.: 0"));
         }
     }
 
     if (mRunnerStateBadge) {
         mRunnerStateBadge->setText(
+            mCoreRunnerActive
+                ? mRunnerStateLabel
+                : mRunnerStateLabel);
+        mRunnerStateBadge->setToolTip(
             mCoreRunnerActive
                 ? tr("⚙️ Core Runner · %1").arg(mRunnerStateLabel)
                 : tr("Чат · %1").arg(mRunnerStateLabel));
@@ -457,6 +455,7 @@ void AiAgentTelemetryBar::applyTheme(bool dark)
         "QFrame#aiAgentTelemetryBar QPushButton:hover { background-color: %4; border-color: #3b82f6; }"
         "QFrame#aiAgentTelemetryBar QLabel#aiTelemetryRunnerLabel { color: %6; font-size: 8pt; padding-right: 4px; }"
         "QFrame#aiTelemetryDetailsFrame { background-color: %7; border-top: 1px solid %2; }"
+        "QFrame#aiTelemetryDetailsFrame QLabel { color: %5; background: transparent; }"
         "QPlainTextEdit#aiTelemetryDetailsView { background-color: %7; color: %5; border: 1px solid %2; "
         "  border-radius: 4px; font-family: Consolas, monospace; font-size: 8pt; }")
                       .arg(bg, border, pillBg, pillHover, pillText, muted, detBg));

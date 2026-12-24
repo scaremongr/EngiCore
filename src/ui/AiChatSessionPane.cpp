@@ -49,6 +49,7 @@
 #include <QFormLayout>
 #include <QFrame>
 #include <QGuiApplication>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHideEvent>
 #include <QIcon>
@@ -1098,11 +1099,12 @@ void AiChatSessionPane::applyThemeAndFont()
         mChatView->document()->setDefaultFont(f);
         mChatView->document()->setIndentWidth(qMax(20.0, mChatFontPointSize * 2.2));
         const QString chatBg = dark ? QStringLiteral("#13171f") : QStringLiteral("#ffffff");
+        const QString chatFg = dark ? QStringLiteral("#e5e7eb") : QStringLiteral("#0f172a");
         const QString chatBd = dark ? QStringLiteral("#262e3a") : QStringLiteral("#e2e8f0");
         mChatView->setStyleSheet(
-            QStringLiteral("QTextBrowser { font-size: %1pt; background-color: %2; border: 1px solid %3; border-radius: 6px; padding: 2px 4px; } ")
+            QStringLiteral("QTextBrowser { font-size: %1pt; background-color: %2; color: %3; border: 1px solid %4; border-radius: 6px; padding: 2px 4px; } ")
                 .arg(mChatFontPointSize)
-                .arg(chatBg, chatBd) + scrollCss);
+                .arg(chatBg, chatFg, chatBd) + scrollCss);
     }
     if (mInputEdit) {
         QFont f = mInputEdit->font();
@@ -1529,12 +1531,6 @@ void AiChatSessionPane::setupUi()
     connect(clearDocsBtn, &QPushButton::clicked, this, &AiChatSessionPane::onClearAttachedDocsClicked);
     attachHeaderRow->addWidget(mAttachCollapseBtn, 0);
     attachHeaderRow->addWidget(mAttachLabel, 1);
-    attachHeaderRow->addWidget(mTwinStatusBtn, 0);
-    attachHeaderRow->addWidget(mTwinCheckSyncBtn, 0);
-    attachHeaderRow->addWidget(mTwinProjectTeamBtn, 0);
-    attachHeaderRow->addWidget(mAttachActionsBtn, 0);
-    attachHeaderRow->addWidget(mRegisterCorrBtn, 0);
-    attachHeaderRow->addWidget(mReviewDocsBtn, 0);
     attachHeaderRow->addWidget(clearDocsBtn, 0);
     attachOuter->addLayout(attachHeaderRow);
 
@@ -1542,10 +1538,35 @@ void AiChatSessionPane::setupUi()
     mAttachBodyWidget->setObjectName(QStringLiteral("aiAttachBodyWidget"));
     auto *attachBodyLayout = new QVBoxLayout(mAttachBodyWidget);
     attachBodyLayout->setContentsMargins(0, 0, 0, 0);
-    attachBodyLayout->setSpacing(2);
+    attachBodyLayout->setSpacing(3);
 
-    mAttachChipsLayout = new QHBoxLayout();
-    mAttachChipsLayout->setSpacing(3);
+    auto *attachActionsRow = new QHBoxLayout();
+    attachActionsRow->setContentsMargins(0, 0, 0, 0);
+    attachActionsRow->setSpacing(4);
+    attachActionsRow->addWidget(mAttachActionsBtn, 0);
+    attachActionsRow->addWidget(mRegisterCorrBtn, 0);
+    attachActionsRow->addWidget(mReviewDocsBtn, 0);
+    attachActionsRow->addStretch(1);
+    attachBodyLayout->addLayout(attachActionsRow);
+
+    mAttachTwinRowWidget = new QWidget(mAttachBodyWidget);
+    mAttachTwinRowWidget->setObjectName(QStringLiteral("aiAttachTwinRowWidget"));
+    auto *attachTwinRow = new QHBoxLayout(mAttachTwinRowWidget);
+    attachTwinRow->setContentsMargins(0, 0, 0, 0);
+    attachTwinRow->setSpacing(4);
+    attachTwinRow->addWidget(mTwinStatusBtn, 0);
+    attachTwinRow->addWidget(mTwinCheckSyncBtn, 0);
+    attachTwinRow->addWidget(mTwinProjectTeamBtn, 0);
+    attachTwinRow->addStretch(1);
+    mAttachTwinRowWidget->setVisible(false);
+    attachBodyLayout->addWidget(mAttachTwinRowWidget);
+
+    mAttachChipsLayout = new QGridLayout();
+    mAttachChipsLayout->setContentsMargins(0, 0, 0, 0);
+    mAttachChipsLayout->setHorizontalSpacing(4);
+    mAttachChipsLayout->setVerticalSpacing(3);
+    mAttachChipsLayout->setColumnStretch(0, 1);
+    mAttachChipsLayout->setColumnStretch(1, 1);
     attachBodyLayout->addLayout(mAttachChipsLayout);
 
     mAttachHintLabel = new QLabel(mAttachBodyWidget);
@@ -2130,6 +2151,7 @@ void AiChatSessionPane::updateAttachmentsBar()
     }
 
     int shownChips = 0;
+    int chipSlot = 0;
     constexpr int maxTotalChips = 5;
 
     auto makeChipCapsule = [this](const QString &text,
@@ -2141,7 +2163,7 @@ void AiChatSessionPane::updateAttachmentsBar()
         chip->setObjectName(QStringLiteral("aiAttachChip"));
         chip->setFrameShape(QFrame::NoFrame);
         chip->setFixedHeight(23);
-        chip->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+        chip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         auto *cl = new QHBoxLayout(chip);
         cl->setContentsMargins(3, 1, 2, 1);
         cl->setSpacing(1);
@@ -2150,6 +2172,7 @@ void AiChatSessionPane::updateAttachmentsBar()
         mainBtn->setObjectName(QStringLiteral("aiAttachChipMain"));
         mainBtn->setCursor(Qt::PointingHandCursor);
         mainBtn->setFixedHeight(20);
+        mainBtn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         mainBtn->setText(text);
         if (!icon.isNull()) {
             mainBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
@@ -2171,7 +2194,7 @@ void AiChatSessionPane::updateAttachmentsBar()
             if (onDetach) onDetach();
         });
 
-        cl->addWidget(mainBtn, 0);
+        cl->addWidget(mainBtn, 1);
         cl->addWidget(closeBtn, 0);
         return chip;
     };
@@ -2200,7 +2223,8 @@ void AiChatSessionPane::updateAttachmentsBar()
                 mAnnouncedAttachedPlots.remove(pid);
                 updateAttachmentsBar();
             });
-        mAttachChipsLayout->addWidget(chip);
+        mAttachChipsLayout->addWidget(chip, chipSlot / 2, chipSlot % 2);
+        ++chipSlot;
     }
 
     auto fileIconForExt = [](const QString &ext) -> QString {
@@ -2258,7 +2282,8 @@ void AiChatSessionPane::updateAttachmentsBar()
                 mSessionDirty = true;
                 updateAttachmentsBar();
             });
-        mAttachChipsLayout->addWidget(chip);
+        mAttachChipsLayout->addWidget(chip, chipSlot / 2, chipSlot % 2);
+        ++chipSlot;
     }
 
     for (int i = 0; i < mAttachedLocalFiles.size() && shownChips < maxTotalChips; ++i, ++shownChips) {
@@ -2324,7 +2349,8 @@ void AiChatSessionPane::updateAttachmentsBar()
                 mAnnouncedAttachedFiles.remove(fPath);
                 updateAttachmentsBar();
             });
-        mAttachChipsLayout->addWidget(chip);
+        mAttachChipsLayout->addWidget(chip, chipSlot / 2, chipSlot % 2);
+        ++chipSlot;
     }
 
     if (totalCount > shownChips) {
@@ -2360,9 +2386,10 @@ void AiChatSessionPane::updateAttachmentsBar()
             });
         }
         moreBtn->setMenu(moreMenu);
-        mAttachChipsLayout->addWidget(moreBtn);
+        moreBtn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        mAttachChipsLayout->addWidget(moreBtn, chipSlot / 2, chipSlot % 2);
+        ++chipSlot;
     }
-    mAttachChipsLayout->addStretch(1);
 
     // Pre-send smart attachment diagnostics (OCR/Vision warning & large batch tip)
     if (mAttachHintLabel) {
@@ -3766,6 +3793,9 @@ void AiChatSessionPane::updateTwinStatusUi()
     }
     if (mTwinProjectTeamBtn) {
         mTwinProjectTeamBtn->setVisible(!mAttachBarCollapsed && hasTwin);
+    }
+    if (mAttachTwinRowWidget) {
+        mAttachTwinRowWidget->setVisible(!mAttachBarCollapsed && (hasTwin || !mAttachedLocalFolders.isEmpty()));
     }
     emit projectTwinStatusChanged(summary, tip, hasTwin, allInSync, firstFolder);
 }
@@ -8350,12 +8380,14 @@ void AiChatSessionPane::clearQuickChoicesLayout()
         while (QLayoutItem *item = lay->takeAt(0)) {
             if (QLayout *childLay = item->layout()) {
                 clearLay(childLay);
-                delete childLay;
+                delete childLay; // childLay == item; deleting both causes double-free crash
             } else if (QWidget *w = item->widget()) {
                 w->hide();
                 w->deleteLater();
+                delete item;
+            } else {
+                delete item;
             }
-            delete item;
         }
     };
     clearLay(mChoicesLayout);
@@ -10512,7 +10544,19 @@ bool AiChatSessionPane::applyDeliverableVersioningAcrossTurns(QList<AiChatFileCa
         if (oldTk.startsWith(QLatin1String("gen:")) && newTk.startsWith(QLatin1String("gen:"))) {
             const QString oldTool = oldTk.section(QLatin1Char('|'), 0, 0);
             const QString newTool = newTk.section(QLatin1Char('|'), 0, 0);
-            if (oldTool == newTool) return true;
+            if (oldTool == newTool) {
+                // Only supersede differently-named outputs from the same tool when they share
+                // an auto-generated UUID suffix stem (e.g. album_9745993e.pdf -> album_b8120c1a.pdf).
+                // Distinct explicitly-named documents (report_ar.docx vs explanatory_note.docx) stay active.
+                static const QRegularExpression reHexTail(QStringLiteral("_[0-9a-f]{6,12}$"), QRegularExpression::CaseInsensitiveOption);
+                const QString oldBase = QFileInfo(older.filePath).completeBaseName().toLower();
+                const QString newBase = QFileInfo(newer.filePath).completeBaseName().toLower();
+                if (reHexTail.match(oldBase).hasMatch() && reHexTail.match(newBase).hasMatch()) {
+                    QString oldStem = oldBase; oldStem.remove(reHexTail);
+                    QString newStem = newBase; newStem.remove(reHexTail);
+                    if (oldStem == newStem) return true;
+                }
+            }
         }
         return false;
     };
@@ -10544,14 +10588,16 @@ void AiChatSessionPane::updateDeliverablesBar()
     while (QLayoutItem *item = mDeliverablesLayout->takeAt(0)) {
         if (QWidget *w = item->widget()) {
             w->deleteLater();
+            delete item;
         } else if (QLayout *sub = item->layout()) {
             while (QLayoutItem *si = sub->takeAt(0)) {
                 if (QWidget *sw = si->widget()) sw->deleteLater();
                 delete si;
             }
-            delete sub;
+            delete sub; // sub == item; deleting both causes double-free crash
+        } else {
+            delete item;
         }
-        delete item;
     }
 
     QList<AiChatFileCard> active;

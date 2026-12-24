@@ -619,6 +619,11 @@ AiSessionsSidebar::AiSessionsSidebar(QWidget *parent)
     mSearchEdit->setClearButtonEnabled(true);
     mSearchEdit->setFixedHeight(25);
     connect(mSearchEdit, &QLineEdit::textChanged, this, [this](const QString &) {
+        mRenderLimit = 120;
+        if (!isVisible()) {
+            mNeedsRebuild = true;
+            return;
+        }
         rebuildVisibleList();
     });
     root->addWidget(mSearchEdit);
@@ -706,6 +711,9 @@ void AiSessionsSidebar::setCompactHeaderCloseVisible(bool visible)
 
 int AiSessionsSidebar::visibleRowCount() const
 {
+    if (mNeedsRebuild) {
+        return qMin(filteredItems().size(), mRenderLimit);
+    }
     return mList ? mList->count() : 0;
 }
 
@@ -722,13 +730,21 @@ void AiSessionsSidebar::setFilterText(const QString &text)
 void AiSessionsSidebar::setActiveOnlyFilter(bool activeOnly)
 {
     mActiveOnly = activeOnly;
+    mRenderLimit = 120;
     if (mAllFilterBtn) mAllFilterBtn->setChecked(!mActiveOnly);
     if (mActiveFilterBtn) mActiveFilterBtn->setChecked(mActiveOnly);
+    if (!isVisible()) {
+        mNeedsRebuild = true;
+        return;
+    }
     rebuildVisibleList();
 }
 
 void AiSessionsSidebar::beginInlineRename(const QString &sessionId)
 {
+    if (mNeedsRebuild) {
+        rebuildVisibleList();
+    }
     if (auto *rw = mRowWidgets.value(sessionId, nullptr)) {
         rw->startInlineRename();
     }
@@ -757,15 +773,26 @@ void AiSessionsSidebar::setSessions(const QList<AiSessionListItemData> &items)
     Q_UNUSED(anyRunning);
     syncSpinnerTimerState();
 
+    // Defer building row widgets while popup/sidebar is hidden so opening chat dock
+    // stays instant even with 1,000+ saved historical sessions.
+    if (!isVisible()) {
+        mNeedsRebuild = true;
+        return;
+    }
+
     // Fast in-place update if displayed IDs didn't change (prevents scroll jump & preserves inline QLineEdit!)
     const QList<AiSessionListItemData> nextVisible = filteredItems();
+    const int renderCount = qMin(nextVisible.size(), mRenderLimit);
     QStringList nextIds;
-    nextIds.reserve(nextVisible.size());
-    for (const auto &d : nextVisible) nextIds.append(d.id);
+    nextIds.reserve(renderCount);
+    for (int i = 0; i < renderCount; ++i) nextIds.append(nextVisible[i].id);
 
-    if (nextIds == mDisplayedIds && mList->count() == nextVisible.size()) {
+    const bool hasMoreRow = (nextVisible.size() > renderCount);
+    const int expectedListCount = renderCount + (hasMoreRow ? 1 : 0);
+    if (!mNeedsRebuild && nextIds == mDisplayedIds && mList->count() == expectedListCount) {
         const QString glyph = spinnerGlyphAt(mSpinnerFrame);
-        for (const auto &d : nextVisible) {
+        for (int i = 0; i < renderCount; ++i) {
+            const auto &d = nextVisible[i];
             if (auto *rw = mRowWidgets.value(d.id, nullptr)) {
                 if (!rw->isEditingInline()) {
                     rw->updateData(d, mDark, glyph);
@@ -776,9 +803,10 @@ void AiSessionsSidebar::setSessions(const QList<AiSessionListItemData> &items)
     }
 
     // If user is actively editing a row inline, defer full rebuild until editing finishes unless that row was deleted
-    if (!mEditingSessionId.isEmpty() && nextIds.contains(mEditingSessionId)) {
+    if (!mNeedsRebuild && !mEditingSessionId.isEmpty() && nextIds.contains(mEditingSessionId)) {
         const QString glyph = spinnerGlyphAt(mSpinnerFrame);
-        for (const auto &d : nextVisible) {
+        for (int i = 0; i < renderCount; ++i) {
+            const auto &d = nextVisible[i];
             if (auto *rw = mRowWidgets.value(d.id, nullptr)) {
                 if (!rw->isEditingInline()) {
                     rw->updateData(d, mDark, glyph);
@@ -814,15 +842,19 @@ QList<AiSessionListItemData> AiSessionsSidebar::filteredItems() const
 void AiSessionsSidebar::rebuildVisibleList()
 {
     if (!mList) return;
+    mNeedsRebuild = false;
     const QList<AiSessionListItemData> visible = filteredItems();
+    const int renderCount = qMin(visible.size(), mRenderLimit);
     const QString glyph = spinnerGlyphAt(mSpinnerFrame);
 
+    mList->setUpdatesEnabled(false);
     mList->clear();
     mRowWidgets.clear();
     mDisplayedIds.clear();
     mEditingSessionId.clear();
 
-    for (const auto &d : visible) {
+    for (int i = 0; i < renderCount; ++i) {
+        const auto &d = visible[i];
         auto *item = new QListWidgetItem(mList);
         item->setData(Qt::UserRole, d.id);
         item->setSizeHint(QSize(160, 46));
@@ -844,6 +876,26 @@ void AiSessionsSidebar::rebuildVisibleList()
         mDisplayedIds.append(d.id);
     }
 
+    if (visible.size() > renderCount) {
+        const int remaining = visible.size() - renderCount;
+        const int step = qMin(remaining, 120);
+        auto *moreItem = new QListWidgetItem(mList);
+        moreItem->setFlags(Qt::NoItemFlags);
+        moreItem->setSizeHint(QSize(160, 32));
+        auto *moreBtn = new QPushButton(tr("Показать ещё %1 (осталось %2)").arg(step).arg(remaining), mList);
+        moreBtn->setObjectName(QStringLiteral("aiFilterPill"));
+        moreBtn->setCursor(Qt::PointingHandCursor);
+        moreBtn->setFixedHeight(26);
+        connect(moreBtn, &QPushButton::clicked, this, [this]() {
+            mRenderLimit += 120;
+            rebuildVisibleList();
+        });
+        mList->addItem(moreItem);
+        mList->setItemWidget(moreItem, moreBtn);
+    }
+
+    mList->setUpdatesEnabled(true);
+
     const bool empty = visible.isEmpty();
     mList->setVisible(!empty);
     mEmptyLabel->setVisible(empty);
@@ -852,6 +904,9 @@ void AiSessionsSidebar::rebuildVisibleList()
 void AiSessionsSidebar::showEvent(QShowEvent *event)
 {
     QWidget::showEvent(event);
+    if (mNeedsRebuild) {
+        rebuildVisibleList();
+    }
     syncSpinnerTimerState();
 }
 
@@ -936,6 +991,7 @@ void AiSessionsSidebar::applyTheme()
             "QToolButton#aiSidebarCloseBtn { background-color: #21262d; color: #cbd5e1; border: 1px solid #30363d; border-radius: 5px; padding: 0px; font-size: 11pt; font-weight: bold; }"
             "QToolButton#aiSidebarCloseBtn:hover { background-color: #dc2626; border-color: #f87171; color: #ffffff; }"
             "QToolButton#aiSidebarCloseBtn:pressed { background-color: #991b1b; padding-top: 1px; }"));
+        if (mHeaderTitle) mHeaderTitle->setStyleSheet(QStringLiteral("color: #f1f5f9; background: transparent;"));
     } else {
         setStyleSheet(QStringLiteral(
             "QWidget#aiSessionsSidebar { background-color: #f8fafc; border: none; }"
@@ -973,5 +1029,6 @@ void AiSessionsSidebar::applyTheme()
             "QToolButton#aiSidebarCloseBtn { background-color: #ffffff; color: #475569; border: 1px solid #cbd5e1; border-radius: 5px; padding: 0px; font-size: 11pt; font-weight: bold; }"
             "QToolButton#aiSidebarCloseBtn:hover { background-color: #dc2626; border-color: #b91c1c; color: #ffffff; }"
             "QToolButton#aiSidebarCloseBtn:pressed { background-color: #991b1b; padding-top: 1px; }"));
+        if (mHeaderTitle) mHeaderTitle->setStyleSheet(QStringLiteral("color: #0f172a; background: transparent;"));
     }
 }
