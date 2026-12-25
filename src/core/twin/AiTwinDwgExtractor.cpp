@@ -450,9 +450,17 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
                     room.boundsMm = AiRectMm{x0, y0, x1, y1};
                 }
             }
+            if (ro.value(QStringLiteral("polygon_mm")).isArray()) {
+                for (const QJsonValue &pv : ro.value(QStringLiteral("polygon_mm")).toArray()) {
+                    const QJsonArray xy = pv.toArray();
+                    if (xy.size() >= 2) {
+                        room.polygonMm.append(AiPoint2dMm{xy.at(0).toDouble(), xy.at(1).toDouble()});
+                    }
+                }
+            }
             double area = ro.value(QStringLiteral("area_m2")).toDouble(0.0);
-            if (area > 0.0 && room.hasBoundsMm) {
-                const double calcArea = room.boundsMm.areaM2();
+            if (area > 0.0 && (room.hasBoundsMm || room.hasPolygonMm())) {
+                const double calcArea = room.hasPolygonMm() ? room.polygonAreaM2() : room.boundsMm.areaM2();
                 const double relDiff = std::abs(area - calcArea) / std::max(calcArea, 1e-9);
                 if (relDiff > 0.45) {
                     res.warnings.append(
@@ -460,9 +468,10 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
                             .arg(srcName, room.number).arg(calcArea, 0, 'f', 2).arg(area, 0, 'f', 2));
                     room.hasBoundsMm = false;
                     room.boundsMm = AiRectMm{};
+                    room.polygonMm.clear();
                 }
-            } else if (area <= 0.0 && room.hasBoundsMm) {
-                area = room.boundsMm.areaM2();
+            } else if (area <= 0.0 && (room.hasBoundsMm || room.hasPolygonMm())) {
+                area = room.hasPolygonMm() ? room.polygonAreaM2() : room.boundsMm.areaM2();
             }
             if (area <= 0.0) {
                 area = 1.0;
@@ -633,11 +642,136 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
     if (!opts.projectId.trimmed().isEmpty()) {
         ir.parameters.insert(QStringLiteral("project_id"), opts.projectId.trimmed());
     }
+    // W3-16: Map extracted paired centerline walls & snapped doors/windows into Building IR (when AEC grid/levels exist)
+    int totalWallsExtracted = 0;
+    int totalOpeningsExtracted = 0;
+    if (!ir.grid.x.isEmpty() && !ir.grid.y.isEmpty() && !ir.levels.isEmpty()) {
+        const AiGridAxis &refX = ir.grid.x.first();
+        const AiGridAxis &refY = ir.grid.y.first();
+        const QString defaultLevelId = ir.levels.first().id;
+        QHash<int, QString> wallTypeByThick;
+
+        auto ensureWallType = [&](double thickMm, const QString &layer) -> QString {
+            const int tRound = qBound(50, static_cast<int>(std::round(thickMm / 10.0) * 10.0), 800);
+            if (wallTypeByThick.contains(tRound)) return wallTypeByThick.value(tRound);
+            AiWallType wt;
+            wt.id = QStringLiteral("WT_EX_%1").arg(tRound);
+            int suf = 2;
+            const QString baseId = wt.id;
+            while (globalUsedIds.contains(normKey(wt.id))) wt.id = QStringLiteral("%1_%2").arg(baseId).arg(suf++);
+            globalUsedIds.insert(normKey(wt.id));
+            wt.thicknessMm = static_cast<double>(tRound);
+            wt.loadBearing = (tRound >= 200);
+            wt.material = wt.loadBearing ? QStringLiteral("masonry") : QStringLiteral("partition");
+            wt.layer = layer.isEmpty() ? QStringLiteral("IR_Стены") : layer;
+            ir.wallTypes.append(wt);
+            wallTypeByThick.insert(tRound, wt.id);
+            return wt.id;
+        };
+
+        for (int idx = 0; idx < extractedPayloads.size(); ++idx) {
+            const QJsonObject payload = extractedPayloads.at(idx);
+            const QString lvlId = (idx < levelOrder.size() && !levelOrder.at(idx).isEmpty())
+                ? levelOrder.at(idx) : defaultLevelId;
+            QHash<QString, QString> localToGlobalWallId;
+            QHash<QString, double> wallLenById;
+
+            const QJsonArray wallsArr = payload.value(QStringLiteral("walls")).toArray();
+            for (const QJsonValue &wv : wallsArr) {
+                const QJsonObject wo = wv.toObject();
+                const QJsonArray p1a = wo.value(QStringLiteral("p1")).toArray();
+                const QJsonArray p2a = wo.value(QStringLiteral("p2")).toArray();
+                if (p1a.size() < 2 || p2a.size() < 2) continue;
+                const double x1 = p1a.at(0).toDouble();
+                const double y1 = p1a.at(1).toDouble();
+                const double x2 = p2a.at(0).toDouble();
+                const double y2 = p2a.at(1).toDouble();
+                const double wLen = std::hypot(x2 - x1, y2 - y1);
+                if (wLen < 150.0) continue;
+
+                const QString rawWid = wo.value(QStringLiteral("id")).toString(QStringLiteral("W%1").arg(totalWallsExtracted + 1));
+                QString wid = QStringLiteral("W_%1_%2").arg(idx + 1).arg(sanitizeToken(rawWid, QStringLiteral("EX")));
+                int suf = 2;
+                const QString baseWid = wid;
+                while (globalUsedIds.contains(normKey(wid))) wid = QStringLiteral("%1_%2").arg(baseWid).arg(suf++);
+                globalUsedIds.insert(normKey(wid));
+
+                AiBuildingWall bw;
+                bw.id = wid;
+                bw.level = lvlId;
+                bw.type = ensureWallType(wo.value(QStringLiteral("thickness_mm")).toDouble(200.0),
+                                         wo.value(QStringLiteral("layer")).toString());
+                bw.from.axisX = refX.id;
+                bw.from.axisY = refY.id;
+                bw.from.dxMm = std::round((x1 - refX.coordMm) * 10.0) / 10.0;
+                bw.from.dyMm = std::round((y1 - refY.coordMm) * 10.0) / 10.0;
+                bw.from.hasDx = true;
+                bw.from.hasDy = true;
+                bw.to.axisX = refX.id;
+                bw.to.axisY = refY.id;
+                bw.to.dxMm = std::round((x2 - refX.coordMm) * 10.0) / 10.0;
+                bw.to.dyMm = std::round((y2 - refY.coordMm) * 10.0) / 10.0;
+                bw.to.hasDx = true;
+                bw.to.hasDy = true;
+                ir.walls.append(bw);
+                localToGlobalWallId.insert(rawWid, wid);
+                wallLenById.insert(wid, wLen);
+                ++totalWallsExtracted;
+            }
+
+            // Track occupied intervals per host wall to prevent overlapping openings
+            QHash<QString, QList<QPair<double, double>>> usedIntervals;
+            const QJsonArray opsArr = payload.value(QStringLiteral("openings")).toArray();
+            for (const QJsonValue &ov : opsArr) {
+                const QJsonObject oo = ov.toObject();
+                const QString localHost = oo.value(QStringLiteral("host_wall_id")).toString();
+                if (!localToGlobalWallId.contains(localHost)) continue;
+                const QString hostWid = localToGlobalWallId.value(localHost);
+                const double wLen = wallLenById.value(hostWid);
+                double off = oo.value(QStringLiteral("offset_mm")).toDouble(0.0);
+                double width = oo.value(QStringLiteral("width_mm")).toDouble(900.0);
+                if (width < 200.0 || off < 100.0 || off + width > wLen - 100.0) continue;
+
+                bool overlaps = false;
+                for (const auto &iv : usedIntervals.value(hostWid)) {
+                    if (off < iv.second + 50.0 && off + width + 50.0 > iv.first) {
+                        overlaps = true;
+                        break;
+                    }
+                }
+                if (overlaps) continue;
+                usedIntervals[hostWid].append({off, off + width});
+
+                AiBuildingOpening op;
+                const QString kind = oo.value(QStringLiteral("kind")).toString(QStringLiteral("door")).toLower();
+                op.id = QStringLiteral("OP_%1_%2").arg(idx + 1).arg(totalOpeningsExtracted + 1);
+                int suf = 2;
+                const QString baseOpId = op.id;
+                while (globalUsedIds.contains(normKey(op.id))) op.id = QStringLiteral("%1_%2").arg(baseOpId).arg(suf++);
+                globalUsedIds.insert(normKey(op.id));
+                op.kind = (kind == QLatin1String("window")) ? QStringLiteral("window") : QStringLiteral("door");
+                op.mark = (op.kind == QLatin1String("window"))
+                    ? QStringLiteral("OK-%1").arg(totalOpeningsExtracted + 1)
+                    : QStringLiteral("D-%1").arg(totalOpeningsExtracted + 1);
+                op.hostWallId = hostWid;
+                op.offsetMm = std::round(off * 10.0) / 10.0;
+                op.widthMm = std::round(width * 10.0) / 10.0;
+                op.heightMm = oo.value(QStringLiteral("height_mm")).toDouble(op.kind == QLatin1String("window") ? 1500.0 : 2100.0);
+                op.sillMm = oo.value(QStringLiteral("sill_mm")).toDouble(op.kind == QLatin1String("window") ? 900.0 : 0.0);
+                op.swing = oo.value(QStringLiteral("swing")).toString(op.kind == QLatin1String("window") ? QStringLiteral("fixed") : QStringLiteral("in_left"));
+                ir.openings.append(op);
+                ++totalOpeningsExtracted;
+            }
+        }
+    }
+
     ir.parameters.insert(QStringLiteral("extracted_from_dwg"), true);
     ir.parameters.insert(QStringLiteral("extracted_sources_count"), extractedPayloads.size());
     ir.parameters.insert(QStringLiteral("extracted_contours_count"), totalContoursExtracted);
     ir.parameters.insert(QStringLiteral("extracted_tables_count"), totalTablesExtracted);
     ir.parameters.insert(QStringLiteral("extracted_block_groups_count"), totalBlockGroups);
+    ir.parameters.insert(QStringLiteral("extracted_walls_count"), totalWallsExtracted);
+    ir.parameters.insert(QStringLiteral("extracted_openings_count"), totalOpeningsExtracted);
 
     // Choose domain so both AEC plans (>=2 axes per direction) and bare/sparse DWGs pass validate()
     ir.domain = (ir.grid.x.size() >= 2 && ir.grid.y.size() >= 2)

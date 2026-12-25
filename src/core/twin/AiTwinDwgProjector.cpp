@@ -279,9 +279,29 @@ bool projectGenericNonAec(const AiBuildingIr &ir,
         const QString nKind = node.value(QStringLiteral("kind")).toString().trimmed();
         const QJsonObject props = node.value(QStringLiteral("props")).toObject();
 
+        auto getNum = [&](const QString &key) -> double {
+            if (node.contains(key) && node.value(key).isDouble()) return node.value(key).toDouble();
+            if (props.contains(key) && props.value(key).isDouble()) return props.value(key).toDouble();
+            return 0.0;
+        };
+        auto getArr = [&](const QString &key) -> QJsonArray {
+            if (node.value(key).isArray()) return node.value(key).toArray();
+            if (props.value(key).isArray()) return props.value(key).toArray();
+            return {};
+        };
+
         AiRectMm rect;
-        const QJsonArray bArr = props.value(QStringLiteral("bounds_mm")).toArray();
-        const QJsonArray fpArr = props.value(QStringLiteral("footprint_mm")).toArray();
+        bool isCircle = false;
+        double circleRadiusMm = 0.0;
+        QString dimText;
+        const QJsonArray bArr = getArr(QStringLiteral("bounds_mm"));
+        const QJsonArray fpArr = getArr(QStringLiteral("footprint_mm"));
+        const QJsonArray posArr = getArr(QStringLiteral("position_mm")).isEmpty()
+            ? getArr(QStringLiteral("center_mm"))
+            : getArr(QStringLiteral("position_mm"));
+        const double diam = getNum(QStringLiteral("diameter_mm"));
+        const double rad = getNum(QStringLiteral("radius_mm"));
+
         if (bArr.size() >= 4) {
             rect = AiRectMm{
                 std::min(bArr.at(0).toDouble(), bArr.at(2).toDouble()),
@@ -289,35 +309,86 @@ bool projectGenericNonAec(const AiBuildingIr &ir,
                 std::max(bArr.at(0).toDouble(), bArr.at(2).toDouble()),
                 std::max(bArr.at(1).toDouble(), bArr.at(3).toDouble())
             };
+            dimText = QStringLiteral("%1x%2").arg(rect.widthMm(), 0, 'f', 0).arg(rect.depthMm(), 0, 'f', 0);
+        } else if (diam > 1.0 || rad > 0.5) {
+            isCircle = true;
+            circleRadiusMm = (diam > 1.0) ? (diam * 0.5) : rad;
+            const double cx = posArr.size() >= 2 ? posArr.at(0).toDouble() : (cursorX + circleRadiusMm);
+            const double cy = posArr.size() >= 2 ? posArr.at(1).toDouble() : circleRadiusMm;
+            rect = AiRectMm{cx - circleRadiusMm, cy - circleRadiusMm, cx + circleRadiusMm, cy + circleRadiusMm};
+            if (posArr.size() < 2) cursorX += circleRadiusMm * 2.0 + 400.0;
+            dimText = QStringLiteral("Ø%1").arg(circleRadiusMm * 2.0, 0, 'f', 0);
         } else if (fpArr.size() >= 2 && fpArr.at(0).toDouble() > 1.0 && fpArr.at(1).toDouble() > 1.0) {
             const double w = fpArr.at(0).toDouble();
             const double h = fpArr.at(1).toDouble();
-            rect = AiRectMm{cursorX, 0.0, cursorX + w, h};
-            cursorX += w + 600.0;
+            const double x0 = posArr.size() >= 2 ? (posArr.at(0).toDouble() - w * 0.5) : cursorX;
+            const double y0 = posArr.size() >= 2 ? (posArr.at(1).toDouble() - h * 0.5) : 0.0;
+            rect = AiRectMm{x0, y0, x0 + w, y0 + h};
+            if (posArr.size() < 2) cursorX += w + 600.0;
+            dimText = QStringLiteral("%1x%2").arg(w, 0, 'f', 0).arg(h, 0, 'f', 0);
         } else {
-            double w = props.value(QStringLiteral("width_mm")).toDouble(0.0);
-            double h = props.value(QStringLiteral("height_mm")).toDouble(props.value(QStringLiteral("depth_mm")).toDouble(0.0));
+            double w = getNum(QStringLiteral("width_mm"));
+            if (w <= 1.0) w = getNum(QStringLiteral("dx_mm"));
+            double h = getNum(QStringLiteral("height_mm"));
+            if (h <= 1.0) h = getNum(QStringLiteral("depth_mm"));
+            if (h <= 1.0) h = getNum(QStringLiteral("dy_mm"));
             if (w <= 1.0) w = 1200.0;
             if (h <= 1.0) h = 800.0;
-            rect = AiRectMm{cursorX, 0.0, cursorX + w, h};
-            cursorX += w + 400.0;
+            const double x0 = posArr.size() >= 2 ? (posArr.at(0).toDouble() - w * 0.5) : cursorX;
+            const double y0 = posArr.size() >= 2 ? (posArr.at(1).toDouble() - h * 0.5) : 0.0;
+            rect = AiRectMm{x0, y0, x0 + w, y0 + h};
+            if (posArr.size() < 2) cursorX += w + 400.0;
+            dimText = QStringLiteral("%1x%2").arg(w, 0, 'f', 0).arg(h, 0, 'f', 0);
         }
 
         AiBoundaryElement2d bel;
         bel.id = nid.isEmpty() ? QStringLiteral("NODE_%1").arg(i + 1) : nid;
-        bel.kind = QStringLiteral("rect");
         bel.layer = QStringLiteral("IR_Элементы");
         bel.hatchPattern = QStringLiteral("ANSI31");
         bel.hatchLayer = QStringLiteral("IR_Штриховка");
         bel.boundsMm = rect;
+        if (isCircle) {
+            bel.kind = QStringLiteral("polygon");
+            const AiPoint2dMm ctr = rectCenter(rect);
+            const int segs = 24;
+            for (int si = 0; si < segs; ++si) {
+                const double ang = (2.0 * M_PI * si) / segs;
+                bel.verticesMm.append(AiPoint2dMm{
+                    ctr.xMm + circleRadiusMm * std::cos(ang),
+                    ctr.yMm + circleRadiusMm * std::sin(ang)
+                });
+            }
+        } else {
+            bel.kind = QStringLiteral("rect");
+        }
         sceneOut.boundaries.append(bel);
         nodeRects.insert(normKey(bel.id), rect);
         maxNodeX = std::max(maxNodeX, rect.maxX);
         minNodeY = std::min(minNodeY, rect.minY);
 
+        // Render explicit ports[] markers when present on node/props
+        const QJsonArray ports = getArr(QStringLiteral("ports"));
+        for (int pi = 0; pi < ports.size(); ++pi) {
+            const QJsonObject po = ports.at(pi).toObject();
+            const QString pid = po.value(QStringLiteral("id")).toString(QStringLiteral("P%1").arg(pi + 1));
+            const QJsonArray pxy = po.value(QStringLiteral("offset_mm")).toArray();
+            const AiPoint2dMm ctr = rectCenter(rect);
+            const double px = ctr.xMm + (pxy.size() >= 2 ? pxy.at(0).toDouble() : rect.widthMm() * 0.5);
+            const double py = ctr.yMm + (pxy.size() >= 2 ? pxy.at(1).toDouble() : 0.0);
+            AiAnnotationItem2d pAnn;
+            pAnn.id = QStringLiteral("port:%1:%2").arg(bel.id, pid);
+            pAnn.text = pid;
+            pAnn.style = QStringLiteral("text");
+            pAnn.layer = QStringLiteral("IR_Порты");
+            pAnn.preferredPosMm = AiPoint2dMm{px, py};
+            pAnn.textHeightPaperMm = 1.6;
+            sceneOut.annotations.append(pAnn);
+        }
+
         AiAnnotationItem2d ann;
         ann.id = QStringLiteral("node_label:%1").arg(bel.id);
         ann.text = nKind.isEmpty() ? bel.id : QStringLiteral("%1 (%2)").arg(bel.id, nKind);
+        if (!dimText.isEmpty()) ann.text += QStringLiteral(" %1").arg(dimText);
         ann.style = QStringLiteral("text");
         ann.layer = QStringLiteral("IR_Аннотации");
         ann.preferredPosMm = rectCenter(rect);
@@ -737,16 +808,35 @@ bool AiTwinDwgProjector::projectPlan(const AiBuildingIr &ir,
             return false;
         }
         const AiRectMm clearRect = subtractObstaclesPickLargest(roomBox, obstacleRects, 140.0);
-        const double areaVal = (r.areaM2 > 0.0) ? r.areaM2 : roomBox.areaM2();
+        if (r.hasPolygonMm()) {
+            AiBoundaryElement2d rPoly;
+            rPoly.id = QStringLiteral("room_poly:%1").arg(r.id);
+            rPoly.kind = QStringLiteral("polygon");
+            rPoly.layer = QStringLiteral("IR_Помещения_Контур");
+            rPoly.boundsMm = roomBox;
+            rPoly.verticesMm = r.polygonMm;
+            sceneOut.boundaries.append(rPoly);
+        }
+        const double areaVal = (r.areaM2 > 0.0) ? r.areaM2 : (r.hasPolygonMm() ? r.polygonAreaM2() : roomBox.areaM2());
         totalAreaM2 += areaVal;
         const QString areaText = cLoc.toString(areaVal, 'f', 1).replace(QLatin1Char('.'), QLatin1Char(','));
+
+        AiPoint2dMm tagPos = rectCenter(clearRect);
+        if (r.hasPolygonMm() && obstacleRects.isEmpty()) {
+            double cx = 0.0, cy = 0.0;
+            for (const AiPoint2dMm &pt : r.polygonMm) { cx += pt.xMm; cy += pt.yMm; }
+            const AiPoint2dMm avg{cx / r.polygonMm.size(), cy / r.polygonMm.size()};
+            if (avg.xMm >= roomBox.minX && avg.xMm <= roomBox.maxX && avg.yMm >= roomBox.minY && avg.yMm <= roomBox.maxY) {
+                tagPos = avg;
+            }
+        }
 
         AiAnnotationItem2d tag;
         tag.id = QStringLiteral("room_tag:%1").arg(r.id);
         tag.text = r.name.trimmed().isEmpty() ? r.id : r.name.trimmed();
         tag.style = QStringLiteral("room_tag");
         tag.layer = QStringLiteral("IR_Помещения");
-        tag.preferredPosMm = rectCenter(clearRect);
+        tag.preferredPosMm = tagPos;
         tag.textHeightPaperMm = 2.5;
         tag.confinementBoundsMm = insetBox(clearRect, 150.0, 450.0);
         tag.hasConfinement = tag.confinementBoundsMm.isValid();
