@@ -488,6 +488,15 @@ if(AICORE_BUILD_TESTS)
     endif()
     add_test(NAME AiCoreAgentTests COMMAND AiCoreAgentTests -v1 -o -,txt)
 
+    add_executable(AiCoreLlmTransportTests
+        tests/tst_AiLlmTransport.cpp
+    )
+    target_link_libraries(AiCoreLlmTransportTests PRIVATE AiCore::Core Qt6::Test Qt6::Network)
+    if(MSVC)
+        target_compile_options(AiCoreLlmTransportTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
+    endif()
+    add_test(NAME AiCoreLlmTransportTests COMMAND AiCoreLlmTransportTests -v1 -o -,txt)
+
     add_executable(AiCoreSecurityTests
         tests/tst_AiSecurity.cpp
         tests/AiTestFixtures.h

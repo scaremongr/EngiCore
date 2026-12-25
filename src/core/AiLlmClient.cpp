@@ -225,6 +225,255 @@ QJsonObject parseToolArgsDetailed(const QJsonValue &argsVal,
     return {};
 }
 
+// ---------------------------------------------------------------------------
+// Anthropic extended thinking
+// ---------------------------------------------------------------------------
+
+// Private history fields of an assistant message produced by Claude. Every key that starts with '_' stays
+// inside the application: provider body builders either translate it or drop it.
+constexpr const char *kAnthropicBlocksKey = "_anthropic_thinking_blocks"; // signed blocks, verbatim
+constexpr const char *kAnthropicLayoutKey = "_anthropic_block_layout";    // original order of all blocks
+
+/// Claude generation parsed from a model id ("claude-sonnet-4-5-20250929", "anthropic/claude-opus-4.8",
+/// "claude-3-7-sonnet-latest"). Proxies with custom names yield known() == false.
+struct ClaudeGeneration {
+    QString family;
+    int version = 0; // major * 100 + minor
+
+    bool known() const { return version > 0; }
+    bool supportsThinking() const { return !known() || version >= 307; }
+    /// 4.6+: thinking {type: adaptive} + output_config.effort. budget_tokens is rejected since 4.7.
+    bool adaptiveThinking() const { return version >= 406; }
+    bool rejectsSampling() const { return version >= 407; }
+    bool thinksByDefault() const { return version >= 500; }
+    bool canDisableThinking() const
+    {
+        if (!thinksByDefault()) return true;
+        if (family == QLatin1String("haiku")) return true;
+        return version == 500 && (family == QLatin1String("opus") || family == QLatin1String("sonnet"));
+    }
+};
+
+ClaudeGeneration parseClaudeGeneration(const QString &modelId)
+{
+    static const QRegularExpression re(
+        QStringLiteral("claude-(?:([a-z]+)-)?(\\d+)(?:[-.](\\d{1,2})(?!\\d))?"),
+        QRegularExpression::CaseInsensitiveOption);
+    ClaudeGeneration g;
+    const QRegularExpressionMatch m = re.match(modelId);
+    if (m.hasMatch()) {
+        g.family = m.captured(1).toLower();
+        g.version = m.captured(2).toInt() * 100 + m.captured(3).toInt();
+    }
+    return g;
+}
+
+/// Only blocks Claude can verify may be echoed: signed `thinking` (its text may legitimately be empty when
+/// the display is omitted) and `redacted_thinking` with data.
+bool isReplayableThinkingBlock(const QJsonObject &block)
+{
+    const QString type = block.value("type").toString();
+    if (type == QLatin1String("thinking")) return !block.value("signature").toString().isEmpty();
+    if (type == QLatin1String("redacted_thinking")) return !block.value("data").toString().isEmpty();
+    return false;
+}
+
+bool isThinkingBlockType(const QString &type)
+{
+    return type == QLatin1String("thinking") || type == QLatin1String("redacted_thinking");
+}
+
+/// One content block of a Claude answer, filled by both the JSON and the SSE parser.
+struct AnthropicBlock {
+    QString type;
+    QString text;      // text or thinking, verbatim
+    QString signature;
+    QString data;      // redacted_thinking payload
+    QString id;
+    QString name;
+    QJsonValue input;  // object (JSON) or accumulated string (SSE)
+};
+
+/// Builds the response and the normalized history message from ordered blocks. Returns false in `ok`
+/// (with an empty error) when there is neither text nor a tool call.
+AiLlmResponse assembleAnthropicResponse(const QList<AnthropicBlock> &blocks)
+{
+    AiLlmResponse res;
+    res.ok = true;
+    QStringList textParts;
+    QStringList thinkingParts;
+    QJsonArray toolCalls;
+    QJsonArray signedBlocks;
+    QJsonArray layout;
+
+    for (const AnthropicBlock &b : blocks) {
+        if (b.type == QLatin1String("text")) {
+            if (b.text.isEmpty()) continue;
+            textParts.append(b.text);
+            layout.append(QJsonObject{{"type", "text"}, {"text", b.text}});
+        } else if (isThinkingBlockType(b.type)) {
+            const QJsonObject original = b.type == QLatin1String("thinking")
+                ? QJsonObject{{"type", b.type}, {"thinking", b.text}, {"signature", b.signature}}
+                : QJsonObject{{"type", b.type}, {"data", b.data}};
+            if (!b.text.trimmed().isEmpty()) thinkingParts.append(b.text.trimmed());
+            if (isReplayableThinkingBlock(original)) {
+                layout.append(QJsonObject{{"type", "thinking"}, {"index", signedBlocks.size()}});
+                signedBlocks.append(original);
+            }
+        } else if (b.type == QLatin1String("tool_use") && !b.name.isEmpty()) {
+            AiToolCall call;
+            call.id = b.id.isEmpty() ? ("toolu_" + QUuid::createUuid().toString(QUuid::Id128).left(12)) : b.id;
+            call.name = b.name;
+            call.arguments = parseToolArgsDetailed(b.input, &call.argumentsParseFailed, &call.rawArgumentsSnippet);
+            res.toolCalls.append(call);
+            layout.append(QJsonObject{{"type", "tool_use"}, {"id", call.id}});
+            toolCalls.append(QJsonObject{
+                {"id", call.id},
+                {"type", "function"},
+                {"function", QJsonObject{
+                    {"name", call.name},
+                    {"arguments", QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Compact))}
+                }}
+            });
+        }
+    }
+
+    res.content = textParts.join("\n").trimmed();
+    res.reasoning = thinkingParts.join("\n").trimmed();
+    if (res.content.isEmpty() && res.toolCalls.isEmpty()) {
+        if (res.reasoning.isEmpty()) {
+            res.ok = false;
+            return res;
+        }
+        res.content = res.reasoning;
+        res.reasoning.clear();
+    }
+
+    QJsonObject msg{{"role", "assistant"}, {"content", res.content}};
+    if (!toolCalls.isEmpty()) msg.insert("tool_calls", toolCalls);
+    if (!signedBlocks.isEmpty()) {
+        msg.insert(QLatin1String(kAnthropicBlocksKey), signedBlocks);
+        msg.insert(QLatin1String(kAnthropicLayoutKey), layout);
+    }
+    res.rawAssistantMessage = msg;
+    return res;
+}
+
+/// Converts a normalized assistant message to Claude content blocks. Signed thinking returns to its exact
+/// original position; histories without a layout get thinking first, then text, then tool calls.
+QJsonArray anthropicAssistantBlocks(const QJsonObject &msg)
+{
+    QJsonArray toolUses;
+    for (const QJsonValue &tcVal : msg.value("tool_calls").toArray()) {
+        const QJsonObject tc = tcVal.toObject();
+        const QJsonObject fn = tc.value("function").toObject();
+        toolUses.append(QJsonObject{
+            {"type", "tool_use"},
+            {"id", tc.value("id").toString()},
+            {"name", fn.value("name").toString()},
+            {"input", parseToolArgsDetailed(fn.value("arguments"))}
+        });
+    }
+    const QString content = msg.value("content").toString();
+    const QJsonArray thinking = msg.value(QLatin1String(kAnthropicBlocksKey)).toArray();
+    const QJsonArray layout = msg.value(QLatin1String(kAnthropicLayoutKey)).toArray();
+
+    // The history may have been masked or shortened since the answer arrived: the current text always wins
+    // over the remembered pieces.
+    QStringList layoutTexts;
+    for (const QJsonValue &v : layout) {
+        const QJsonObject e = v.toObject();
+        if (e.value("type").toString() == QLatin1String("text")) layoutTexts.append(e.value("text").toString());
+    }
+    const bool textsIntact = !layoutTexts.isEmpty() && layoutTexts.join("\n").trimmed() == content;
+
+    QJsonArray out;
+    bool textPlaced = content.trimmed().isEmpty();
+    QSet<int> usedThinking;
+    QSet<int> usedTools;
+    auto placeText = [&]() {
+        if (!textPlaced) out.append(QJsonObject{{"type", "text"}, {"text", content}});
+        textPlaced = true;
+    };
+    auto placeThinking = [&](int i) {
+        if (i < 0 || i >= thinking.size() || usedThinking.contains(i)) return;
+        usedThinking.insert(i);
+        if (isReplayableThinkingBlock(thinking.at(i).toObject())) out.append(thinking.at(i));
+    };
+
+    if (layout.isEmpty()) {
+        for (int i = 0; i < thinking.size(); ++i) placeThinking(i);
+    }
+    for (const QJsonValue &v : layout) {
+        const QJsonObject e = v.toObject();
+        const QString type = e.value("type").toString();
+        if (type == QLatin1String("thinking")) {
+            placeThinking(e.value("index").toInt(-1));
+        } else if (type == QLatin1String("text")) {
+            if (!textsIntact) {
+                placeText();
+            } else if (!e.value("text").toString().trimmed().isEmpty()) {
+                out.append(QJsonObject{{"type", "text"}, {"text", e.value("text").toString()}});
+                textPlaced = true;
+            }
+        } else if (type == QLatin1String("tool_use")) {
+            placeText();
+            for (int i = 0; i < toolUses.size(); ++i) {
+                if (!usedTools.contains(i) && toolUses.at(i).toObject().value("id") == e.value("id")) {
+                    usedTools.insert(i);
+                    out.append(toolUses.at(i));
+                    break;
+                }
+            }
+        }
+    }
+    placeText();
+    for (int i = 0; i < toolUses.size(); ++i) {
+        if (!usedTools.contains(i)) out.append(toolUses.at(i));
+    }
+    // Claude rejects an assistant message that ends with a thinking block.
+    while (!out.isEmpty() && isThinkingBlockType(out.last().toObject().value("type").toString())) {
+        out.removeLast();
+    }
+    return out;
+}
+
+/// True when the open tool loop (assistant messages after the last genuine user message) started without a
+/// verifiable thinking block. Claude up to 4.5 answers HTTP 400 if thinking is enabled for such a loop.
+bool openToolTurnLacksThinking(const QJsonArray &anthropicMessages)
+{
+    int firstAssistant = -1;
+    for (int i = anthropicMessages.size() - 1; i >= 0; --i) {
+        const QJsonObject m = anthropicMessages.at(i).toObject();
+        if (m.value("role").toString() == QLatin1String("assistant")) {
+            firstAssistant = i;
+            continue;
+        }
+        bool hasToolResult = false;
+        for (const QJsonValue &b : m.value("content").toArray()) {
+            hasToolResult = hasToolResult || b.toObject().value("type").toString() == QLatin1String("tool_result");
+        }
+        if (!hasToolResult) break;
+    }
+    if (firstAssistant < 0) return false;
+    const QJsonArray blocks = anthropicMessages.at(firstAssistant).toObject().value("content").toArray();
+    return !isThinkingBlockType(blocks.first().toObject().value("type").toString());
+}
+
+void stripAnthropicThinkingBlocks(QJsonArray &anthropicMessages)
+{
+    for (int i = 0; i < anthropicMessages.size(); ++i) {
+        QJsonObject m = anthropicMessages.at(i).toObject();
+        if (m.value("role").toString() != QLatin1String("assistant")) continue;
+        QJsonArray kept;
+        for (const QJsonValue &b : m.value("content").toArray()) {
+            if (!isThinkingBlockType(b.toObject().value("type").toString())) kept.append(b);
+        }
+        m.insert("content", kept);
+        anthropicMessages[i] = m;
+    }
+}
+
 QString extractShortProviderErrorReason(const QByteArray &body)
 {
     const QJsonDocument doc = QJsonDocument::fromJson(body);
@@ -1790,8 +2039,11 @@ QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
         if (turnReasoning.isEmpty()) {
             turnReasoning = msg.value("reasoning_content").toString();
         }
-        msg.remove("_turn_reasoning");
         msg.remove("reasoning_content");
+        // Private history fields ("_turn_reasoning", "_anthropic_*") never leave the application as is.
+        for (const QString &key : msg.keys()) {
+            if (key.startsWith(QLatin1Char('_'))) msg.remove(key);
+        }
         const bool isActiveToolTurn =
             keepToolTurnReasoning &&
             !turnReasoning.isEmpty() &&
@@ -2586,22 +2838,7 @@ QJsonObject AiLlmClient::convertOpenAiToAnthropicBody(const AiProviderProfile &p
             continue;
         }
         if (role == "assistant") {
-            QJsonArray blocks;
-            const QString txt = m.value("content").toString();
-            if (!txt.isEmpty()) {
-                blocks.append(QJsonObject{{"type", "text"}, {"text", txt}});
-            }
-            for (const QJsonValue &tcVal : m.value("tool_calls").toArray()) {
-                const QJsonObject tc = tcVal.toObject();
-                const QJsonObject fn = tc.value("function").toObject();
-                const QJsonObject inputObj = parseToolArgsDetailed(fn.value("arguments"));
-                blocks.append(QJsonObject{
-                    {"type", "tool_use"},
-                    {"id", tc.value("id").toString()},
-                    {"name", fn.value("name").toString()},
-                    {"input", inputObj}
-                });
-            }
+            const QJsonArray blocks = anthropicAssistantBlocks(m);
             if (!blocks.isEmpty()) {
                 anthropicMessages.append(QJsonObject{{"role", "assistant"}, {"content", blocks}});
             }
@@ -2634,21 +2871,58 @@ QJsonObject AiLlmClient::convertOpenAiToAnthropicBody(const AiProviderProfile &p
     body.insert("model", profile.model.trimmed());
     const int userMaxOut = (options.maxOutputTokens > 0) ? options.maxOutputTokens : profile.maxOutputTokens;
     const AiReasoningEffort eff = options.reasoningEffort;
-    if (eff == AiReasoningEffort::Low || eff == AiReasoningEffort::Medium || eff == AiReasoningEffort::High) {
-        const int budget = (eff == AiReasoningEffort::Low) ? 1024
-                           : (eff == AiReasoningEffort::Medium) ? 4096 : 10000;
-        body.insert("thinking", QJsonObject{
-            {"type", "enabled"},
-            {"budget_tokens", budget}
-        });
-        // Anthropic requires max_tokens > budget_tokens and forbids custom temperature when thinking is enabled
-        const int minTotal = budget + 4096;
-        body.insert("max_tokens", (userMaxOut > budget + 512) ? userMaxOut : minTotal);
-    } else {
-        body.insert("max_tokens", userMaxOut > 0 ? userMaxOut : 4096);
-        if (profile.temperature >= 0.0) {
-            body.insert("temperature", profile.temperature);
+    const ClaudeGeneration gen = parseClaudeGeneration(profile.model);
+    const bool wantsThinking = gen.supportsThinking() &&
+        (eff == AiReasoningEffort::Low || eff == AiReasoningEffort::Medium || eff == AiReasoningEffort::High);
+    bool thinkingActive = false;
+    bool replayThinking = true;
+    int defaultMaxTokens = 4096;
+
+    if (gen.adaptiveThinking()) {
+        // Adaptive models accept a history without thinking blocks, so an effort change in the middle of a
+        // tool turn needs no special care. The visible summary has to be requested explicitly since 4.7.
+        if (wantsThinking) {
+            thinkingActive = true;
+            body.insert("thinking", QJsonObject{{"type", "adaptive"}, {"display", "summarized"}});
+            body.insert("output_config", QJsonObject{{"effort",
+                eff == AiReasoningEffort::Low ? "low" : eff == AiReasoningEffort::Medium ? "medium" : "high"}});
+            defaultMaxTokens = eff == AiReasoningEffort::High ? 32000 : 16000; // shared by thinking and answer
+        } else if (eff == AiReasoningEffort::Off && gen.thinksByDefault()) {
+            if (gen.canDisableThinking()) {
+                body.insert("thinking", QJsonObject{{"type", "disabled"}});
+                replayThinking = false;
+            } else {
+                thinkingActive = true;
+                body.insert("output_config", QJsonObject{{"effort", "low"}});
+            }
+        } else {
+            thinkingActive = gen.thinksByDefault();
+            replayThinking = thinkingActive;
         }
+        if (userMaxOut > 0) defaultMaxTokens = userMaxOut;
+    } else {
+        // A tool loop that began without signed thinking cannot be continued with thinking enabled:
+        // finish it in plain mode, the next user question gets thinking again.
+        thinkingActive = wantsThinking && !openToolTurnLacksThinking(anthropicMessages);
+        // Unknown names (corporate proxies) may think on their own, so in Auto keep what they signed.
+        replayThinking = thinkingActive || (eff == AiReasoningEffort::Auto && !gen.known());
+        if (thinkingActive) {
+            const int budget = (eff == AiReasoningEffort::Low) ? 1024
+                               : (eff == AiReasoningEffort::Medium) ? 4096 : 10000;
+            body.insert("thinking", QJsonObject{{"type", "enabled"}, {"budget_tokens", budget}});
+            // Anthropic requires max_tokens > budget_tokens
+            defaultMaxTokens = (userMaxOut > budget + 512) ? userMaxOut : budget + 4096;
+        } else if (userMaxOut > 0) {
+            defaultMaxTokens = userMaxOut;
+        }
+    }
+    body.insert("max_tokens", defaultMaxTokens);
+    // A custom temperature is incompatible with thinking and was removed from the API in 4.7.
+    if (profile.temperature >= 0.0 && !thinkingActive && !gen.rejectsSampling()) {
+        body.insert("temperature", profile.temperature);
+    }
+    if (!replayThinking) {
+        stripAnthropicThinkingBlocks(anthropicMessages);
     }
     if (!systemText.isEmpty()) {
         if (enablePromptCaching && systemText.size() >= 1000) {
@@ -2834,62 +3108,30 @@ AiLlmResponse AiLlmClient::parseAnthropicResponse(const QByteArray &raw)
 
     const QJsonObject root = doc.object();
     const QJsonArray contentArr = root.value("content").toArray();
-    AiLlmResponse res;
-    res.ok = true;
-
-    QStringList textParts;
-    QStringList thinkingParts;
-    QJsonArray openAiToolCalls;
-
+    QList<AnthropicBlock> blocks;
     for (const QJsonValue &bVal : contentArr) {
-        const QJsonObject block = bVal.toObject();
-        const QString bType = block.value("type").toString();
-        if (bType == "text") {
-            textParts.append(block.value("text").toString());
-        } else if (bType == "thinking") {
-            const QString th = block.value("thinking").toString().trimmed();
-            if (!th.isEmpty()) thinkingParts.append(th);
-        } else if (bType == "tool_use") {
-            AiToolCall call;
-            call.id = block.value("id").toString();
-            call.name = block.value("name").toString();
-            call.arguments = block.value("input").toObject();
-            res.toolCalls.append(call);
-
-            openAiToolCalls.append(QJsonObject{
-                {"id", call.id},
-                {"type", "function"},
-                {"function", QJsonObject{
-                    {"name", call.name},
-                    {"arguments", QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Compact))}
-                }}
-            });
-        }
+        const QJsonObject src = bVal.toObject();
+        AnthropicBlock b;
+        b.type = src.value("type").toString();
+        b.text = src.value(b.type == QLatin1String("thinking") ? "thinking" : "text").toString();
+        b.signature = src.value("signature").toString();
+        b.data = src.value("data").toString();
+        b.id = src.value("id").toString();
+        b.name = src.value("name").toString();
+        b.input = src.value("input");
+        blocks.append(b);
     }
 
-    res.content = textParts.join("\n").trimmed();
-    res.reasoning = thinkingParts.join("\n").trimmed();
-    if (res.content.isEmpty() && res.toolCalls.isEmpty()) {
-        if (!res.reasoning.isEmpty()) {
-            res.content = res.reasoning;
-            res.reasoning.clear();
-        } else {
-            const QString stopReason = root.value("stop_reason").toString();
-            return AiLlmResponse{
-                false,
-                QStringLiteral("Anthropic вернул пустой ответ (stop_reason=%1). Попробуйте повторить запрос или очистить чат.")
-                    .arg(stopReason.isEmpty() ? QStringLiteral("unknown") : stopReason),
-                {}, {}, {}
-            };
-        }
+    AiLlmResponse res = assembleAnthropicResponse(blocks);
+    if (!res.ok) {
+        const QString stopReason = root.value("stop_reason").toString();
+        return AiLlmResponse{
+            false,
+            QStringLiteral("Anthropic вернул пустой ответ (stop_reason=%1). Попробуйте повторить запрос или очистить чат.")
+                .arg(stopReason.isEmpty() ? QStringLiteral("unknown") : stopReason),
+            {}, {}, {}
+        };
     }
-    QJsonObject normMsg;
-    normMsg.insert("role", "assistant");
-    normMsg.insert("content", res.content);
-    if (!openAiToolCalls.isEmpty()) {
-        normMsg.insert("tool_calls", openAiToolCalls);
-    }
-    res.rawAssistantMessage = normMsg;
     if (root.contains("usage") && root.value("usage").isObject()) {
         const QJsonObject u = root.value("usage").toObject();
         res.usage.promptTokens = u.value("input_tokens").toInt(0) + u.value("cache_read_input_tokens").toInt(0) + u.value("cache_creation_input_tokens").toInt(0);
@@ -2908,10 +3150,7 @@ AiLlmResponse AiLlmClient::parseAnthropicSseStream(const QByteArray &rawSse)
     }
 
     struct BlockAcc {
-        QString type;
-        QString text;
-        QString id;
-        QString name;
+        AnthropicBlock block;
         QString inputJson;
     };
     QMap<int, BlockAcc> blocks;
@@ -2938,22 +3177,28 @@ AiLlmResponse AiLlmClient::parseAnthropicSseStream(const QByteArray &rawSse)
         } else if (evType == "content_block_start") {
             const int idx = obj.value("index").toInt(0);
             const QJsonObject cb = obj.value("content_block").toObject();
-            BlockAcc b;
+            BlockAcc acc;
+            AnthropicBlock &b = acc.block;
             b.type = cb.value("type").toString();
-            b.text = b.type == "thinking" ? cb.value("thinking").toString() : cb.value("text").toString();
+            b.text = cb.value(b.type == QLatin1String("thinking") ? "thinking" : "text").toString();
+            b.signature = cb.value("signature").toString();
+            b.data = cb.value("data").toString();
             b.id = cb.value("id").toString();
             b.name = cb.value("name").toString();
-            blocks.insert(idx, b);
+            b.input = cb.value("input");
+            blocks.insert(idx, acc);
         } else if (evType == "content_block_delta") {
-            const int idx = obj.value("index").toInt(0);
+            BlockAcc &acc = blocks[obj.value("index").toInt(0)];
             const QJsonObject delta = obj.value("delta").toObject();
             const QString dt = delta.value("type").toString();
             if (dt == "text_delta") {
-                blocks[idx].text += delta.value("text").toString();
+                acc.block.text += delta.value("text").toString();
             } else if (dt == "thinking_delta") {
-                blocks[idx].text += delta.value("thinking").toString();
+                acc.block.text += delta.value("thinking").toString();
+            } else if (dt == "signature_delta") {
+                acc.block.signature += delta.value("signature").toString();
             } else if (dt == "input_json_delta") {
-                blocks[idx].inputJson += delta.value("partial_json").toString();
+                acc.inputJson += delta.value("partial_json").toString();
             }
         } else if (evType == "message_delta") {
             stopReason = obj.value("delta").toObject().value("stop_reason").toString();
@@ -2965,61 +3210,28 @@ AiLlmResponse AiLlmClient::parseAnthropicSseStream(const QByteArray &rawSse)
     }
 
     usage.totalTokens = usage.promptTokens + usage.completionTokens;
-    if (!apiError.isEmpty() && blocks.isEmpty()) {
+    // An error event in the middle of a stream means the answer is incomplete, whatever has arrived so far.
+    if (!apiError.isEmpty() && (blocks.isEmpty() || stopReason.isEmpty())) {
         return AiLlmResponse{false, QStringLiteral("Ошибка Anthropic: %1").arg(apiError), {}, {}, {}, usage};
     }
 
-    AiLlmResponse res;
-    res.ok = true;
+    QList<AnthropicBlock> ordered;
+    for (auto it = blocks.cbegin(); it != blocks.cend(); ++it) {
+        AnthropicBlock b = it->block;
+        // Some gateways put the complete input into content_block_start and send no deltas.
+        if (!it->inputJson.isEmpty()) b.input = it->inputJson;
+        ordered.append(b);
+    }
+    AiLlmResponse res = assembleAnthropicResponse(ordered);
+    if (!res.ok) {
+        return AiLlmResponse{
+            false,
+            QStringLiteral("Anthropic вернул пустой поток (stop_reason=%1).")
+                .arg(stopReason.isEmpty() ? QStringLiteral("unknown") : stopReason),
+            {}, {}, {}, usage
+        };
+    }
     res.usage = usage;
-    QStringList textParts;
-    QStringList thinkingParts;
-    QJsonArray openAiToolCalls;
-
-    for (auto it = blocks.constBegin(); it != blocks.constEnd(); ++it) {
-        const auto &b = it.value();
-        if (b.type == "text") {
-            if (!b.text.isEmpty()) textParts.append(b.text);
-        } else if (b.type == "thinking") {
-            if (!b.text.trimmed().isEmpty()) thinkingParts.append(b.text.trimmed());
-        } else if (b.type == "tool_use" && !b.name.isEmpty()) {
-            AiToolCall call;
-            call.id = b.id.isEmpty() ? ("toolu_" + QUuid::createUuid().toString(QUuid::Id128).left(12)) : b.id;
-            call.name = b.name;
-            call.arguments = parseToolArgsDetailed(b.inputJson, &call.argumentsParseFailed, &call.rawArgumentsSnippet);
-            res.toolCalls.append(call);
-            openAiToolCalls.append(QJsonObject{
-                {"id", call.id},
-                {"type", "function"},
-                {"function", QJsonObject{
-                    {"name", call.name},
-                    {"arguments", QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Compact))}
-                }}
-            });
-        }
-    }
-
-    res.content = textParts.join("\n").trimmed();
-    res.reasoning = thinkingParts.join("\n").trimmed();
-    if (res.content.isEmpty() && res.toolCalls.isEmpty()) {
-        if (!res.reasoning.isEmpty()) {
-            res.content = res.reasoning;
-            res.reasoning.clear();
-        } else {
-            return AiLlmResponse{
-                false,
-                QStringLiteral("Anthropic вернул пустой поток (stop_reason=%1).")
-                    .arg(stopReason.isEmpty() ? QStringLiteral("unknown") : stopReason),
-                {}, {}, {}, usage
-            };
-        }
-    }
-
-    QJsonObject normMsg;
-    normMsg.insert("role", "assistant");
-    normMsg.insert("content", res.content);
-    if (!openAiToolCalls.isEmpty()) normMsg.insert("tool_calls", openAiToolCalls);
-    res.rawAssistantMessage = normMsg;
     return res;
 }
 
