@@ -1,4 +1,6 @@
 #include "AiAgentService.h"
+#include "AiCliSubscriptionBackend.h"
+#include "AiDomainGuide.h"
 #include "AiDwgEngine.h"
 #include "AiHostBridge.h"
 #include "AiTestFixtures.h"
@@ -137,6 +139,10 @@ private slots:
     void testW302UniversalScaleAndProfileNormalization();
     void testW302StandaloneStripsHostDbFieldsAndCustomHostKeepsThem();
     void testW302UnknownArgumentDiagnosticsAndLevenshteinSuggestions();
+    void testW303DomainGuideCookbooksAndFallback();
+    void testW303DynamicPromptActiveGroupsAndVisionFlag();
+    void testW303CompactAndCliSchemaPreservesSemanticsAndBudget();
+    void testW303SchemasFreeOfInternalCardPrefixesAndCleanEnglish();
 };
 
 void tst_AiWave3Aci::testW301BuildParityAndRepoListsValid()
@@ -528,6 +534,221 @@ void tst_AiWave3Aci::testW302UnknownArgumentDiagnosticsAndLevenshteinSuggestions
         {{"plot_di", 123}});
     QVERIFY(!hostPlotTypo.ok);
     QVERIFY(hostPlotTypo.suggestions.value(QStringLiteral("plot_di")).toArray().contains(QStringLiteral("plot_id")));
+}
+
+void tst_AiWave3Aci::testW303DomainGuideCookbooksAndFallback()
+{
+    AiHostRegistry::setHost(nullptr);
+    AiAgentService svc;
+    const AiToolExecutionContext roCtx = AiToolExecutionContext::makeTrustedProgrammatic();
+
+    const QString fullEn = AiDomainGuide::loadFullGuideForLanguage(QStringLiteral("en"));
+    const QString fullRu = AiDomainGuide::loadFullGuideForLanguage(QStringLiteral("ru"));
+    QVERIFY(!fullEn.isEmpty());
+    QVERIFY(!fullRu.isEmpty());
+
+    const QStringList expectedTopics = {
+        QStringLiteral("cad_script"),
+        QStringLiteral("dwg_edit"),
+        QStringLiteral("twin_3d"),
+        QStringLiteral("office_docs"),
+        QStringLiteral("engineering_calcs"),
+        QStringLiteral("mcp_workspace")
+    };
+    QCOMPARE(AiDomainGuide::availableCookbookTopics(), expectedTopics);
+
+    for (const QString &topic : expectedTopics) {
+        const QString cbEn = AiDomainGuide::guideByTopicForLanguage(topic, QStringLiteral("en"));
+        const QString cbRu = AiDomainGuide::guideByTopicForLanguage(topic, QStringLiteral("ru"));
+        QVERIFY2(!cbEn.isEmpty() && cbEn.size() < fullEn.size(),
+                 qPrintable(QStringLiteral("EN cookbook %1 invalid size: %2 vs full %3").arg(topic).arg(cbEn.size()).arg(fullEn.size())));
+        QVERIFY2(!cbRu.isEmpty() && cbRu.size() < fullRu.size(),
+                 qPrintable(QStringLiteral("RU cookbook %1 invalid size: %2 vs full %3").arg(topic).arg(cbRu.size()).arg(fullRu.size())));
+        QVERIFY2(cbEn != cbRu, qPrintable(QStringLiteral("Cookbook %1 should localize RU vs EN").arg(topic)));
+    }
+
+    // cad_script must provide real cad.* API reference and 2 minimal runnable examples
+    const QString cadScript = AiDomainGuide::guideByTopicForLanguage(QStringLiteral("cad_script"), QStringLiteral("en"));
+    QVERIFY(cadScript.contains(QStringLiteral("cad.subtract")));
+    QVERIFY(cadScript.contains(QStringLiteral("cad.addPaperTable")));
+    QVERIFY(cadScript.contains(QStringLiteral("cad.geom.dist")));
+    QVERIFY(cadScript.count(QStringLiteral("```js")) >= 2);
+
+    // Tool call get_domain_guide(topic="cad_script") and legacy alias "ifc4"
+    const QJsonObject cadRes = svc.executeTool(
+        QStringLiteral("get_domain_guide"),
+        QJsonObject{{QStringLiteral("topic"), QStringLiteral("cad_script")}},
+        roCtx);
+    QVERIFY(cadRes.value(QStringLiteral("ok")).toBool());
+    const QJsonObject cadPayload = cadRes.value(QStringLiteral("result")).toObject();
+    QCOMPARE(cadPayload.value(QStringLiteral("matched_cookbook")).toBool(), true);
+    QCOMPARE(cadPayload.value(QStringLiteral("source")).toString(), QStringLiteral("cookbook"));
+    QVERIFY(cadPayload.value(QStringLiteral("guide")).toString().contains(QStringLiteral("cad.subtract")));
+    QVERIFY(cadPayload.value(QStringLiteral("available_topics")).toArray().size() == 6);
+
+    const QJsonObject ifcRes = svc.executeTool(
+        QStringLiteral("get_domain_guide"),
+        QJsonObject{{QStringLiteral("topic"), QStringLiteral("ifc4")}},
+        roCtx);
+    QVERIFY(ifcRes.value(QStringLiteral("ok")).toBool());
+    const QString ifcText = ifcRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("guide")).toString();
+    QVERIFY(ifcText.contains(QStringLiteral("IFCTRIANGULATEDFACESET")));
+    QVERIFY(ifcText.contains(QStringLiteral("IFCBOOLEANRESULT")));
+    QVERIFY(ifcText.contains(QStringLiteral("build_cad_3d")));
+
+    // Invalid/unknown topic falls back cleanly without crashing and lists available_topics
+    const QJsonObject unknownRes = svc.executeTool(
+        QStringLiteral("get_domain_guide"),
+        QJsonObject{{QStringLiteral("topic"), QStringLiteral("nonexistent_topic_xyz")}},
+        roCtx);
+    QVERIFY(unknownRes.value(QStringLiteral("ok")).toBool());
+    const QJsonObject unknownPayload = unknownRes.value(QStringLiteral("result")).toObject();
+    QCOMPARE(unknownPayload.value(QStringLiteral("matched_cookbook")).toBool(), false);
+    QVERIFY(!unknownPayload.value(QStringLiteral("guide")).toString().isEmpty());
+    QVERIFY(unknownPayload.value(QStringLiteral("available_topics")).toArray().contains(QStringLiteral("cad_script")));
+}
+
+void tst_AiWave3Aci::testW303DynamicPromptActiveGroupsAndVisionFlag()
+{
+    const QRegularExpression cardCodeRe(
+        QStringLiteral(R"(\b(ECO0[1-9]|NAT0[1-9]|SYNC0[1-9]|ORCH0[1-9]|BIM3D0[1-9]|GLOB0[1-9]|OFF0[1-9]|INT0[1-9])\b)"));
+
+    // 1. Dynamic prompt with no active groups must NOT advertise inactive domain tools as loaded
+    AiSystemPromptOptions emptyOpts;
+    emptyOpts.compact = false;
+    emptyOpts.language = QStringLiteral("en");
+    emptyOpts.standardsProfileId = QStringLiteral("ISO_5457");
+    emptyOpts.supportsVision = false;
+    emptyOpts.dynamicToolGroups = true;
+    emptyOpts.activeToolGroups = {};
+
+    const QString dynEmpty = AiDomainGuide::assembleSystemPrompt(emptyOpts);
+    QVERIFY(dynEmpty.contains(QStringLiteral("enable_tool_group")));
+    QVERIFY(dynEmpty.contains(QStringLiteral("request_tool_group")));
+    for (const char *gid : {"word", "excel", "dwg_analysis", "dwg_edit", "cad_utilities", "bim", "expertise_pdf"}) {
+        QVERIFY2(dynEmpty.contains(QLatin1String(gid)), qPrintable(QStringLiteral("Missing group ID %1").arg(QLatin1String(gid))));
+    }
+    QVERIFY(!dynEmpty.contains(QStringLiteral("build_excel_pro")));
+    QVERIFY(!dynEmpty.contains(QStringLiteral("build_gost_docx")));
+    QVERIFY(!dynEmpty.contains(QStringLiteral("build_cad_3d")));
+    QVERIFY(!dynEmpty.contains(QStringLiteral("Vision PNG")));
+    QVERIFY(!dynEmpty.contains(QStringLiteral("render_ifc_views")));
+    QVERIFY(!cardCodeRe.match(dynEmpty).hasMatch());
+
+    // 2. Activating dwg_edit and bim adds those workflows and keeps Twin guidance consistent
+    AiSystemPromptOptions activeOpts = emptyOpts;
+    activeOpts.activeToolGroups = {QStringLiteral("dwg_editing"), QStringLiteral("bim")};
+    const QString dynActive = AiDomainGuide::assembleSystemPrompt(activeOpts);
+    QVERIFY(dynActive.contains(QStringLiteral("build_dwg_drawing")));
+    QVERIFY(dynActive.contains(QStringLiteral("build_project_package_from_twin")));
+    QVERIFY(dynActive.contains(QStringLiteral("build_cad_3d")));
+    QVERIFY(!dynActive.contains(QStringLiteral("build_excel_pro")));
+    QVERIFY(!dynActive.contains(QStringLiteral("Vision PNG")));
+
+    // 3. Russian compact & full prompts with supportsVision=false must also be clean of internal card codes & Vision PNG workflow
+    for (bool compact : {false, true}) {
+        AiSystemPromptOptions ruOpts;
+        ruOpts.compact = compact;
+        ruOpts.language = QStringLiteral("ru");
+        ruOpts.supportsVision = false;
+        ruOpts.dynamicToolGroups = false;
+        const QString p = AiDomainGuide::assembleSystemPrompt(ruOpts);
+        QVERIFY(!cardCodeRe.match(p).hasMatch());
+        QVERIFY(!p.contains(QStringLiteral("Vision PNG")));
+        QVERIFY(p.contains(QStringLiteral("build_project_package_from_twin")));
+        QVERIFY(p.contains(QStringLiteral("только текст"), Qt::CaseInsensitive));
+    }
+}
+
+void tst_AiWave3Aci::testW303CompactAndCliSchemaPreservesSemanticsAndBudget()
+{
+    AiHostRegistry::setHost(nullptr);
+    AiAgentService svc;
+
+    const QJsonArray compactAll = svc.openAiToolDefinitions(true, AiToolScope::All);
+    auto findFn = [](const QJsonArray &defs, const QString &name) -> QJsonObject {
+        for (const QJsonValue &v : defs) {
+            const QJsonObject fn = v.toObject().value(QStringLiteral("function")).toObject();
+            if (fn.value(QStringLiteral("name")).toString() == name) return fn;
+        }
+        return {};
+    };
+
+    // Compact Economy schema preserves semantic micro-hints and anyOf
+    const QJsonObject buildDwgProps = findFn(compactAll, QStringLiteral("build_dwg_drawing"))
+                                          .value(QStringLiteral("parameters")).toObject()
+                                          .value(QStringLiteral("properties")).toObject();
+    QVERIFY(buildDwgProps.value(QStringLiteral("cad_script")).toObject().value(QStringLiteral("description")).toString().contains(QStringLiteral("get_domain_guide(topic='cad_script')")));
+    QVERIFY(!buildDwgProps.value(QStringLiteral("scale")).toObject().value(QStringLiteral("description")).toString().isEmpty());
+
+    const QJsonObject readDocProps = findFn(compactAll, QStringLiteral("read_document_content"))
+                                         .value(QStringLiteral("parameters")).toObject()
+                                         .value(QStringLiteral("properties")).toObject();
+    QVERIFY(readDocProps.value(QStringLiteral("start_page")).toObject().value(QStringLiteral("description")).toString().contains(QStringLiteral("1-based")));
+
+    const QJsonObject etransmitProps = findFn(compactAll, QStringLiteral("package_dwg_etransmit"))
+                                           .value(QStringLiteral("parameters")).toObject()
+                                           .value(QStringLiteral("properties")).toObject();
+    QVERIFY(etransmitProps.value(QStringLiteral("files")).toObject().value(QStringLiteral("items")).toObject().contains(QStringLiteral("anyOf")));
+
+    // CLI schema compaction keeps critical hints & anyOf even on tools >550 bytes and stays < 75000 bytes
+    const QJsonArray msgs{
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), QStringLiteral("Engineer")}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("Inspect drawing")}}
+    };
+    const QString cliPrompt = AiCliSubscriptionBackend::buildPromptForCli(msgs, compactAll, false);
+    qInfo().noquote() << QStringLiteral("W3-03 CLI prompt bytes: %1").arg(cliPrompt.toUtf8().size());
+    QVERIFY2(cliPrompt.toUtf8().size() < 75000,
+             qPrintable(QStringLiteral("CLI prompt exceeded 75000 bytes: %1").arg(cliPrompt.toUtf8().size())));
+    QVERIFY(cliPrompt.contains(QStringLiteral("get_domain_guide(topic='cad_script')")));
+    QVERIFY(cliPrompt.contains(QStringLiteral("1-based")));
+    QVERIFY(cliPrompt.contains(QStringLiteral("anyOf")));
+    QVERIFY(cliPrompt.contains(QStringLiteral("\"enum\"")));
+}
+
+void tst_AiWave3Aci::testW303SchemasFreeOfInternalCardPrefixesAndCleanEnglish()
+{
+    AiAgentService svc;
+    const QJsonArray defs = svc.coreToolDefinitions();
+    const QRegularExpression cardCodeRe(
+        QStringLiteral(R"(\b(ECO0[1-9]|NAT0[1-9]|SYNC0[1-9]|ORCH0[1-9]|BIM3D0[1-9]|GLOB0[1-9]|OFF0[1-9])\b)"));
+    const QSet<QString> cleanedTools75to83 = {
+        QStringLiteral("propagate_project_changes"),
+        QStringLiteral("plan_project_team"),
+        QStringLiteral("manage_dwg_layer_state"),
+        QStringLiteral("write_workspace_file"),
+        QStringLiteral("run_autocad_script"),
+        QStringLiteral("manage_dwg_plot_style"),
+        QStringLiteral("package_dwg_etransmit"),
+        QStringLiteral("manage_dwg_tables"),
+        QStringLiteral("extract_dwg_data"),
+        QStringLiteral("wblock_export_dwg"),
+        QStringLiteral("inspect_cad_pattern")
+    };
+    const QRegularExpression cyrillicRe(QStringLiteral("[\\x{0400}-\\x{04FF}]"));
+
+    int checkedCleaned = 0;
+    for (const QJsonValue &v : defs) {
+        const QJsonObject def = v.toObject();
+        const QString name = def.value(QStringLiteral("name")).toString();
+        const QString desc = def.value(QStringLiteral("description")).toString();
+        QVERIFY2(!cardCodeRe.match(desc).hasMatch(),
+                 qPrintable(QStringLiteral("Tool %1 leaks internal card code in description: %2").arg(name, desc.left(120))));
+        if (cleanedTools75to83.contains(name)) {
+            ++checkedCleaned;
+            QVERIFY2(!cyrillicRe.match(desc).hasMatch(),
+                     qPrintable(QStringLiteral("Tool %1 description still contains Cyrillic: %2").arg(name, desc.left(120))));
+            const QJsonObject props = def.value(QStringLiteral("inputSchema")).toObject().value(QStringLiteral("properties")).toObject();
+            for (auto it = props.constBegin(); it != props.constEnd(); ++it) {
+                const QString pdesc = it.value().toObject().value(QStringLiteral("description")).toString();
+                QVERIFY2(!cyrillicRe.match(pdesc).hasMatch(),
+                         qPrintable(QStringLiteral("Tool %1 param %2 still contains Cyrillic: %3").arg(name, it.key(), pdesc)));
+                QVERIFY2(!cardCodeRe.match(pdesc).hasMatch(),
+                         qPrintable(QStringLiteral("Tool %1 param %2 leaks card code: %3").arg(name, it.key(), pdesc)));
+            }
+        }
+    }
+    QCOMPARE(checkedCleaned, cleanedTools75to83.size());
 }
 
 QTEST_MAIN(tst_AiWave3Aci)

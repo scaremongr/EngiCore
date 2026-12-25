@@ -3057,16 +3057,23 @@ AiProviderProfile AiChatSessionPane::helperProfile() const
 
 QString AiChatSessionPane::effectiveSystemPrompt() const
 {
-    QString prompt = (mHasCustomSystemPrompt && !mSystemPrompt.trimmed().isEmpty())
-        ? mSystemPrompt
-        : (mEconomyMode ? AiDomainGuide::loadCompactGuide() : AiDomainGuide::loadFullGuide());
-    if (!currentProfile().supportsVision) {
-        prompt += QStringLiteral(
-            "\n\n[Режим модели: только текст (без Vision)] PNG-изображения не передаются в диалог модели. "
-            "Для анализа и ревью DWG/PDF опирайся на inspect_dwg, audit_dwg, extract_dwg_data, query_dwg_spatial и read_document_content; "
-            "вызывай render_dwg_preview / render_dwg_region / inspect_document_images только если пользователь явно попросил показать превью или требуется OCR скана.");
+    if (mHasCustomSystemPrompt && !mSystemPrompt.trimmed().isEmpty()) {
+        QString prompt = mSystemPrompt;
+        if (!currentProfile().supportsVision) {
+            prompt += QStringLiteral(
+                "\n\n[Режим модели: только текст (без Vision)] PNG-изображения не передаются в диалог модели. "
+                "Для анализа и ревью DWG/PDF опирайся на inspect_dwg, audit_dwg, extract_dwg_data, query_dwg_spatial и read_document_content; "
+                "вызывай render_dwg_preview / render_dwg_region / inspect_document_images только если пользователь явно попросил показать превью или требуется OCR скана.");
+        }
+        return prompt;
     }
-    return prompt;
+
+    AiSystemPromptOptions opts;
+    opts.compact = mEconomyMode;
+    opts.supportsVision = currentProfile().supportsVision;
+    opts.dynamicToolGroups = (mToolScope == AiToolScope::Auto);
+    opts.activeToolGroups = mActiveToolGroups;
+    return AiDomainGuide::assembleSystemPrompt(opts);
 }
 
 void AiChatSessionPane::onProfileChanged(int comboIndex)
