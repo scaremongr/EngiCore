@@ -172,6 +172,7 @@ public:
     const AiRunContext &runContext() const { return mRunCtx; }
     AiAgentRunState state() const { return mState; }
     AiRunDeliveryStatus deliveryStatus() const { return mDeliveryStatus; }
+    QString lastDeliveryReason() const { return mLastDeliveryReason; }
     const AiTargetVerificationLedger &verificationLedger() const { return mVerificationLedger; }
     void registerArtifactDependency(const QString &derivedPath, const QString &upstreamPath);
     quint64 stateVersion() const { return mStateVersion; }
@@ -312,6 +313,7 @@ private:
     QJsonObject mIncompleteReport;
     AiTargetVerificationLedger mVerificationLedger;
     AiRunDeliveryStatus mDeliveryStatus = AiRunDeliveryStatus::Answer;
+    QString mLastDeliveryReason;
     bool mHadAnyMutationAttempt = false;
     bool mAwaitingAsyncTransport = false;
     bool mInPumpLoop = false;

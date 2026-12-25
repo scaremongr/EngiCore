@@ -133,12 +133,13 @@ QString quotaCliMessagesPrefixHash(const QJsonArray &msgs, int count)
 #include <QVBoxLayout>
 
 /// Live IAiModelTransport bridge for Core AiAgentRunner preserving APP01 egress gate,
-/// DLP masking/unmasking, token telemetry, and AiSecurityAuditCenter logging.
+/// DLP masking/unmasking, QUOTA01 stateful CLI-resume, token telemetry, and AiSecurityAuditCenter logging.
 class AiProtectedChatTransport final : public IAiModelTransport
 {
 public:
-    explicit AiProtectedChatTransport(AiChatSessionPane *pane)
+    explicit AiProtectedChatTransport(AiChatSessionPane *pane, bool allowStatefulCliResume = true)
         : mPane(pane)
+        , mAllowStatefulCliResume(allowStatefulCliResume)
     {}
 
     bool isOffline() const override { return false; }
@@ -173,6 +174,66 @@ public:
             return;
         }
 
+        const bool useStatefulCli =
+            mAllowStatefulCliResume &&
+            !req.requestId.startsWith(QLatin1String("spec_")) &&
+            AiCliSubscriptionBackend::isCliProvider(req.profile.provider);
+        bool localPendingStateful = false;
+        bool localPendingResume = false;
+        int localPendingMsgCount = 0;
+        QString localPendingProfileFp;
+        QHash<QString, QString> localPendingToolHashes;
+        QString localPendingPrefixHash;
+
+        // QUOTA01: resume only when provider+model+baseUrl+extraParam, the tool catalog, and the
+        // already-synced message prefix all match. Otherwise cold-start and capture a fresh session id.
+        if (useStatefulCli) {
+            const QString profileFp = quotaCliProfileFingerprint(req.profile);
+            const int total = outboundMsgs.size();
+            const bool sameProfile = profileFp == mPane->mCliSessionProfileFingerprint;
+            QJsonArray addedTools;
+            QHash<QString, QString> currentToolHashes;
+            const bool toolsCompatible = AiCliSubscriptionBackend::computeAddedToolsForResume(
+                mPane->mCliSessionSyncedToolHashes, req.tools, &addedTools, &currentToolHashes);
+            const bool prefixOk =
+                !mPane->mCliSessionId.isEmpty() &&
+                mPane->mCliSessionLastSyncedMessageCount >= 0 &&
+                mPane->mCliSessionLastSyncedMessageCount < total &&
+                mPane->mCliSessionHashPrefixCount >= 0 &&
+                mPane->mCliSessionHashPrefixCount <= mPane->mCliSessionLastSyncedMessageCount &&
+                quotaCliMessagesPrefixHash(outboundMsgs, mPane->mCliSessionHashPrefixCount) == mPane->mCliSessionPrefixHash;
+            const bool stateUsable = !mPane->mCliSessionId.isEmpty() && sameProfile && toolsCompatible && prefixOk;
+            if (!stateUsable) {
+                mPane->resetCliSessionState();
+                addedTools = QJsonArray();
+            }
+            opts.cliStatefulSession = true;
+            if (stateUsable) {
+                opts.cliResumeSessionId = mPane->mCliSessionId;
+                opts.cliSentMessageCount = mPane->mCliSessionLastSyncedMessageCount;
+                QJsonArray delta;
+                for (int i = mPane->mCliSessionLastSyncedMessageCount; i < total; ++i) {
+                    delta.append(outboundMsgs.at(i));
+                }
+                opts.cliDeltaMessages = delta;
+                opts.cliAddedTools = addedTools;
+            }
+            localPendingStateful = true;
+            localPendingResume = stateUsable;
+            localPendingMsgCount = total;
+            localPendingProfileFp = profileFp;
+            localPendingToolHashes = currentToolHashes;
+            localPendingPrefixHash = quotaCliMessagesPrefixHash(outboundMsgs, total);
+            mPane->mCliPendingStateful = true;
+            mPane->mCliPendingResume = stateUsable;
+            mPane->mCliPendingMessageCount = total;
+            mPane->mCliPendingProfileFingerprint = profileFp;
+            mPane->mCliPendingSyncedToolHashes = currentToolHashes;
+            mPane->mCliPendingPrefixHash = localPendingPrefixHash;
+        } else if (mAllowStatefulCliResume && !req.requestId.startsWith(QLatin1String("spec_"))) {
+            mPane->resetCliSessionState();
+        }
+
         mPane->mCoreRunnerOwnsLiveClient = true;
         mPane->mCurrentRequestMasked = usedMask;
 
@@ -205,53 +266,166 @@ public:
                 });
         }
 
+        const AiProviderProfile profCopy = req.profile;
+        const bool allowCliCommit = mAllowStatefulCliResume && !req.requestId.startsWith(QLatin1String("spec_"));
         auto finishConn = std::make_shared<QMetaObject::Connection>();
+        auto activeState = std::make_shared<ActiveRequest>();
+        activeState->requestId = req.requestId;
+        activeState->onFinished = onFinished;
+        activeState->deltaConn = deltaConn;
+        activeState->reasonConn = reasonConn;
+        activeState->toolStartConn = toolStartConn;
+        mActiveReq = activeState;
+
         *finishConn = QObject::connect(
             mPane->mLlmClient, &AiLlmClient::chatFinished, mPane.data(),
-            [paneGuard, finishConn, deltaConn, reasonConn, toolStartConn, onFinished, usedMask, reqId = req.requestId](const AiLlmResponse &resp) {
+            [this, activeState, paneGuard, finishConn, deltaConn, reasonConn, toolStartConn, onFinished, usedMask,
+             reqId = req.requestId, profCopy, allowCliCommit,
+             localPendingStateful, localPendingResume, localPendingMsgCount,
+             localPendingProfileFp, localPendingToolHashes, localPendingPrefixHash](const AiLlmResponse &resp) {
                 QObject::disconnect(deltaConn);
                 QObject::disconnect(reasonConn);
                 QObject::disconnect(toolStartConn);
                 QObject::disconnect(*finishConn);
+                if (activeState->completed) {
+                    return;
+                }
+                activeState->completed = true;
+                if (mActiveReq == activeState) {
+                    mActiveReq.reset();
+                }
                 AiLlmResponse effective = resp;
                 if (paneGuard) {
                     paneGuard->mCoreRunnerOwnsLiveClient = false;
-                    if (resp.usage.promptTokens > 0 || resp.usage.completionTokens > 0) {
-                        if (resp.usage.promptTokens > 0) {
-                            paneGuard->mLastPromptTokens = resp.usage.promptTokens;
-                            paneGuard->mMsgCountAtLastPrompt = paneGuard->mMessages.size();
+                    const bool isResumedCliTurn =
+                        localPendingStateful && localPendingResume && !resp.cliUsedResumeFallback;
+                    const AiTokenUsage effectiveUsage = AiCliSubscriptionBackend::normalizeTurnUsage(
+                        profCopy.provider,
+                        isResumedCliTurn,
+                        resp.usage,
+                        paneGuard->mCliSessionCumulativePromptTokens,
+                        paneGuard->mCliSessionCumulativeCachedTokens,
+                        paneGuard->mLastPromptTokens);
+                    effective.usage = effectiveUsage;
+                    if (effectiveUsage.promptTokens > 0 || effectiveUsage.completionTokens > 0) {
+                        if (effectiveUsage.promptTokens > 0) {
+                            paneGuard->mLastPromptTokens = effectiveUsage.promptTokens;
+                            paneGuard->mMsgCountAtLastPrompt = qMax(paneGuard->mMessages.size(), localPendingMsgCount);
                         }
-                        paneGuard->mSessionPromptTokens += resp.usage.promptTokens;
-                        paneGuard->mSessionCompletionTokens += resp.usage.completionTokens;
-                        paneGuard->mSessionCachedTokens += resp.usage.cachedTokens;
-                        if (resp.usage.costUsd >= 0.0) {
-                            paneGuard->mSessionCostUsd += resp.usage.costUsd;
+                        paneGuard->mSessionPromptTokens += effectiveUsage.promptTokens;
+                        paneGuard->mSessionCompletionTokens += effectiveUsage.completionTokens;
+                        paneGuard->mSessionCachedTokens += effectiveUsage.cachedTokens;
+                        if (effectiveUsage.costUsd >= 0.0) {
+                            paneGuard->mSessionCostUsd += effectiveUsage.costUsd;
                             paneGuard->mHasCostInfo = true;
                         }
+                        QJsonArray pidArr;
+                        for (int pid : paneGuard->collectInvolvedProjectIds()) {
+                            if (pid > 0) pidArr.append(pid);
+                        }
+                        AiHostRegistry::host()->recordRemoteSecurityAuditEvent(QJsonObject{
+                            {QStringLiteral("event_type"), QStringLiteral("llm_usage")},
+                            {QStringLiteral("purpose"), QStringLiteral("chat_usage")},
+                            {QStringLiteral("decision_code"), QStringLiteral("response_completed")},
+                            {QStringLiteral("tier"), AiPrivacyShield::tierCode(AiPrivacyShield::classifyProviderTier(profCopy))},
+                            {QStringLiteral("provider"), profCopy.id},
+                            {QStringLiteral("host"), QUrl::fromUserInput(profCopy.baseUrl.trimmed()).host()},
+                            {QStringLiteral("model"), profCopy.model},
+                            {QStringLiteral("project_ids"), pidArr},
+                            {QStringLiteral("prompt_tokens"), effectiveUsage.promptTokens},
+                            {QStringLiteral("completion_tokens"), effectiveUsage.completionTokens},
+                            {QStringLiteral("blocked"), false}
+                        });
                     }
-                    effective = paneGuard->unmaskResponseIfNeeded(resp, usedMask);
+
+                    // QUOTA01: commit or invalidate stateful CLI session mirror
+                    if (allowCliCommit && localPendingStateful) {
+                        if (!resp.ok) {
+                            paneGuard->resetCliSessionState();
+                        } else {
+                            if (!resp.cliSessionId.trimmed().isEmpty()) {
+                                paneGuard->mCliSessionId = resp.cliSessionId.trimmed();
+                            } else if (localPendingResume && !resp.cliUsedResumeFallback) {
+                                // Remote CLI did not echo the id: keep the known session id for the next resume.
+                            } else {
+                                paneGuard->mCliSessionId.clear();
+                            }
+                            if (paneGuard->mCliSessionId.isEmpty()) {
+                                paneGuard->resetCliSessionState();
+                            } else {
+                                paneGuard->mCliSessionProfileFingerprint = localPendingProfileFp;
+                                paneGuard->mCliSessionSyncedToolHashes = localPendingToolHashes;
+                                paneGuard->mCliSessionLastSyncedMessageCount = localPendingMsgCount + 1;
+                                paneGuard->mCliSessionHashPrefixCount = localPendingMsgCount;
+                                paneGuard->mCliSessionPrefixHash = localPendingPrefixHash;
+                                paneGuard->mCliPendingStateful = false;
+                                paneGuard->mCliPendingResume = false;
+                                paneGuard->mCliPendingMessageCount = 0;
+                                paneGuard->mCliPendingProfileFingerprint.clear();
+                                paneGuard->mCliPendingSyncedToolHashes.clear();
+                                paneGuard->mCliPendingPrefixHash.clear();
+                            }
+                        }
+                    }
+
+                    effective = paneGuard->unmaskResponseIfNeeded(effective, usedMask);
                 }
                 const QString rid = QStringLiteral("live_") + (reqId.isEmpty()
                     ? QUuid::createUuid().toString(QUuid::Id128).left(12)
                     : reqId);
                 if (onFinished) onFinished(rid, effective);
             });
+        activeState->finishConn = *finishConn;
 
         mPane->mLlmClient->sendChat(req.profile, outboundMsgs, req.tools, opts);
     }
 
     void cancel() override
     {
+        auto active = mActiveReq;
+        mActiveReq.reset();
+        if (active) {
+            QObject::disconnect(active->deltaConn);
+            QObject::disconnect(active->reasonConn);
+            QObject::disconnect(active->toolStartConn);
+            QObject::disconnect(active->finishConn);
+        }
         if (mPane) {
             mPane->mCoreRunnerOwnsLiveClient = false;
             if (mPane->mLlmClient) {
                 mPane->mLlmClient->abort();
             }
         }
+        // AiLlmClient::abort() increments mRequestGen and suppresses chatFinished, so notify
+        // AiAgentRunner asynchronously so CoT-loop recovery / cancellation finishes cleanly.
+        if (active && !active->completed && active->onFinished) {
+            active->completed = true;
+            FinishedFn cb = std::move(active->onFinished);
+            const QString rid = QStringLiteral("cancelled_") + active->requestId;
+            QPointer<AiChatSessionPane> paneGuard(mPane);
+            QTimer::singleShot(0, paneGuard.data(), [cb = std::move(cb), rid]() {
+                AiLlmResponse cancelResp;
+                cancelResp.ok = false;
+                cancelResp.error = QStringLiteral("cancelled");
+                cb(rid, cancelResp);
+            });
+        }
     }
 
 private:
+    struct ActiveRequest {
+        QString requestId;
+        FinishedFn onFinished;
+        QMetaObject::Connection deltaConn;
+        QMetaObject::Connection reasonConn;
+        QMetaObject::Connection toolStartConn;
+        QMetaObject::Connection finishConn;
+        bool completed = false;
+    };
+
     QPointer<AiChatSessionPane> mPane;
+    bool mAllowStatefulCliResume = true;
+    std::shared_ptr<ActiveRequest> mActiveReq;
 };
 
 #ifdef Q_OS_WIN
@@ -12129,6 +12303,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
             chatCtx.fileBoundary.enforceBoundaries = true;
             chatCtx.fileBoundary.allowedReadRoots = mAttachedLocalFolders;
             chatCtx.fileBoundary.allowedWriteRoots = mAttachedLocalFolders;
+            chatCtx.fileBoundary.workspaceOutputRoot = mAttachedLocalFolders.first();
         }
         const AiRunContext runCtx = AiRunContext::create(
             QStringLiteral("interactive_chat"), chatCtx,
@@ -12141,6 +12316,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
         rCfg.systemPrompt = effectiveSystemPrompt();
         rCfg.toolScope = mToolScope;
         rCfg.compactTools = mEconomyMode;
+        rCfg.readOnlyAttachments = false;
         rCfg.reasoningEffort = mReasoningFallbackPending ? AiReasoningEffort::Auto : mReasoningEffort;
         rCfg.contextWindowTokens = ctxWindow;
         rCfg.autoCompactContext = true;
@@ -12161,12 +12337,16 @@ void AiChatSessionPane::sendChatCompletionRequest()
 
         AiAgentRunnerDeps rDeps;
         rDeps.toolService = mService;
+        syncWorkspaceOverlayConfig();
         if (!mAttachedLocalFolders.isEmpty()) {
             rDeps.workspaceOverlay = &mWorkspaceOverlay;
         }
-        rDeps.transport = mCustomCoreTransport
-            ? mCustomCoreTransport
-            : std::make_shared<AiProtectedChatTransport>(this);
+        if (mCustomCoreTransport) {
+            rDeps.transport = mCustomCoreTransport;
+        } else {
+            rDeps.transport = std::make_shared<AiProtectedChatTransport>(this, /*allowStatefulCliResume=*/true);
+            rDeps.subagentTransport = std::make_shared<AiProtectedChatTransport>(this, /*allowStatefulCliResume=*/false);
+        }
 
         mActiveCoreRunner = std::make_shared<AiAgentRunner>(runCtx, rCfg, rDeps);
         std::weak_ptr<void> weakLife(mRunnerObserverLifetime);
@@ -12281,6 +12461,32 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     }
                     selfGuard->scheduleStreamingPreviewRender();
                 }
+            } else if (ev.kind == QLatin1String("stream_reasoning_delta")) {
+                const QString chunk = ev.payload.value(QStringLiteral("chunk")).toString();
+                if (!chunk.isEmpty() && selfGuard->mBusy) {
+                    const bool firstReasoningChunk = selfGuard->mStreamingReasoningBuffer.isEmpty();
+                    selfGuard->mStreamingReasoningBuffer += chunk;
+                    selfGuard->mBusyPhase = tr("💭 Размышляет… (%1 симв.)").arg(selfGuard->mStreamingReasoningBuffer.size());
+                    if (firstReasoningChunk) {
+                        selfGuard->onSpinnerTick();
+                    }
+                }
+            } else if (ev.kind == QLatin1String("stream_tool_call_started")) {
+                const QString toolName = ev.payload.value(QStringLiteral("tool")).toString();
+                if (!toolName.isEmpty() && selfGuard->mBusy) {
+                    selfGuard->setBusyPhase(tr("Подготовка: %1...").arg(friendlyToolName(toolName)));
+                }
+            } else if (ev.kind == QLatin1String("reasoning_loop_aborted")) {
+                const QString reason = ev.payload.value(QStringLiteral("reason")).toString().trimmed();
+                const int attempt = ev.payload.value(QStringLiteral("recovery_attempt")).toInt(1);
+                const int maxRec = ev.payload.value(QStringLiteral("max_recoveries")).toInt(2);
+                selfGuard->mStreamingReasoningBuffer.clear();
+                selfGuard->mLastLoopCheckChars = 0;
+                selfGuard->appendSystemNote(
+                    tr("↻ Обнаружено зацикливание рассуждений (CoT%1) — автоматически перевожу модель к конкретному действию (%2/%3)…")
+                        .arg(reason.isEmpty() ? QString() : QStringLiteral(": ") + reason.toHtmlEscaped())
+                        .arg(attempt)
+                        .arg(maxRec));
             } else if (ev.kind == QLatin1String("assistant_turn")) {
                 if (selfGuard->mStreamRenderTimer) selfGuard->mStreamRenderTimer->stop();
                 const bool hadCommittedThinking = selfGuard->mStreamThinkingCommitted;
@@ -12317,12 +12523,22 @@ void AiChatSessionPane::sendChatCompletionRequest()
             } else if (ev.kind == QLatin1String("tool_executed")) {
                 const QString tName = ev.payload.value(QStringLiteral("tool")).toString();
                 selfGuard->setBusyPhase(tr("Инструмент: %1…").arg(friendlyToolName(tName)));
+                if (selfGuard->mActiveCoreRunner) {
+                    selfGuard->mTurnVerificationLedger = selfGuard->mActiveCoreRunner->verificationLedger();
+                }
                 if (tName != QLatin1String("ask_user_options")) {
                     const QJsonObject tArgs = ev.payload.value(QStringLiteral("args")).toObject();
                     const QJsonObject tRes = ev.payload.value(QStringLiteral("result")).toObject();
+                    const QJsonArray tVisionImages = ev.payload.value(QStringLiteral("vision_images")).toArray();
                     const bool tOk = ev.payload.value(QStringLiteral("ok")).toBool(false);
                     QString shortErr = ev.payload.value(QStringLiteral("error")).toString().section(QLatin1Char('\n'), 0, 0).trimmed();
                     if (shortErr.size() > 90) shortErr = shortErr.left(87) + QStringLiteral("...");
+
+                    QJsonObject prettyPayload = ev.payload;
+                    if (prettyPayload.contains(QStringLiteral("vision_images"))) {
+                        prettyPayload.insert(QStringLiteral("vision_images_count"), tVisionImages.size());
+                        prettyPayload.remove(QStringLiteral("vision_images"));
+                    }
 
                     AiToolLogEntry logEntry;
                     logEntry.toolName = tName;
@@ -12330,11 +12546,11 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     logEntry.targetSummary = formatToolTarget(tName, tArgs, tRes);
                     logEntry.outcomeSummary = tOk ? formatToolOutcome(tName, tArgs, tRes) : QString();
                     logEntry.argsPretty = QString::fromUtf8(QJsonDocument(tArgs).toJson(QJsonDocument::Indented));
-                    logEntry.resultPretty = QString::fromUtf8(QJsonDocument(ev.payload).toJson(QJsonDocument::Indented));
+                    logEntry.resultPretty = QString::fromUtf8(QJsonDocument(prettyPayload).toJson(QJsonDocument::Indented));
                     logEntry.ok = tOk;
                     logEntry.shortError = shortErr;
                     if (tOk) {
-                        extractToolVisualsAndFiles(tName, tRes, QJsonArray(), selfGuard->sessionMediaDir(),
+                        extractToolVisualsAndFiles(tName, tRes, tVisionImages, selfGuard->sessionMediaDir(),
                                                    logEntry.images, logEntry.files);
                     }
                     const int logIdx = selfGuard->mToolLogs.size();
@@ -12356,8 +12572,16 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 selfGuard->mStreamingReasoningBuffer.clear();
                 selfGuard->mStreamThinkingCommitted = false;
                 selfGuard->mStreamThinkingEntryIdx = -1;
-                if (selfGuard->mActiveCoreRunner && !selfGuard->mActiveCoreRunner->messages().isEmpty()) {
-                    selfGuard->mMessages = selfGuard->mActiveCoreRunner->messages();
+                if (selfGuard->mActiveCoreRunner) {
+                    if (!selfGuard->mActiveCoreRunner->messages().isEmpty()) {
+                        selfGuard->mMessages = selfGuard->mActiveCoreRunner->messages();
+                    }
+                    selfGuard->mActiveToolGroups.unite(selfGuard->mActiveCoreRunner->activeGroups());
+                    selfGuard->mTurnVerificationLedger = selfGuard->mActiveCoreRunner->verificationLedger();
+                    selfGuard->mLastDeliveryStatus = AiRunDeliveryStatus::Waiting;
+                    selfGuard->mLastDeliveryReason = selfGuard->mActiveCoreRunner->lastDeliveryReason().isEmpty()
+                        ? QStringLiteral("waiting_for_user_input")
+                        : selfGuard->mActiveCoreRunner->lastDeliveryReason();
                 }
                 selfGuard->setBusy(false);
                 if (selfGuard->mAgentTelemetryBar) {
@@ -12389,16 +12613,41 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 selfGuard->mStreamingReasoningBuffer.clear();
                 selfGuard->mStreamThinkingCommitted = false;
                 selfGuard->mStreamThinkingEntryIdx = -1;
-                if (selfGuard->mActiveCoreRunner && !selfGuard->mActiveCoreRunner->messages().isEmpty()) {
-                    selfGuard->mMessages = selfGuard->mActiveCoreRunner->messages();
+                if (selfGuard->mActiveCoreRunner) {
+                    if (!selfGuard->mActiveCoreRunner->messages().isEmpty()) {
+                        selfGuard->mMessages = selfGuard->mActiveCoreRunner->messages();
+                    }
+                    selfGuard->mActiveToolGroups.unite(selfGuard->mActiveCoreRunner->activeGroups());
+                    selfGuard->mTurnVerificationLedger = selfGuard->mActiveCoreRunner->verificationLedger();
+                    selfGuard->mTurnVerificationLedger.refreshStaleness();
+                    selfGuard->mLastDeliveryStatus = selfGuard->mActiveCoreRunner->deliveryStatus();
+                    selfGuard->mLastDeliveryReason = selfGuard->mActiveCoreRunner->lastDeliveryReason();
                 }
                 const QString answerText = ev.payload.value(QStringLiteral("content")).toString();
+                if (selfGuard->mLastDeliveryReason.isEmpty()) {
+                    QString reason;
+                    selfGuard->mLastDeliveryStatus = AiTargetVerificationLedger::classifyDeliveryStatus(
+                        selfGuard->mTurnVerificationLedger,
+                        !answerText.trimmed().isEmpty(),
+                        false,
+                        !selfGuard->mStagedActions.isEmpty() ||
+                            (selfGuard->mActiveCoreRunner && selfGuard->mActiveCoreRunner->hasStagedPlan()),
+                        !selfGuard->mTurnVerificationLedger.isEmpty(),
+                        false,
+                        &reason);
+                    selfGuard->mLastDeliveryReason = reason;
+                }
                 const QList<AiChatImageItem> finalImgs = selfGuard->mTurnFinalImages;
-                const QList<AiChatFileCard> finalFiles = selfGuard->mTurnFinalFiles;
+                QList<AiChatFileCard> finalFiles = selfGuard->mTurnFinalFiles;
                 selfGuard->mTurnFinalImages.clear();
                 selfGuard->mTurnFinalFiles.clear();
                 if (!answerText.isEmpty() || !finalImgs.isEmpty() || !finalFiles.isEmpty()) {
+                    const bool needsRerender = !finalFiles.isEmpty()
+                        && selfGuard->applyDeliverableVersioningAcrossTurns(finalFiles);
                     selfGuard->appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, answerText, finalImgs, finalFiles);
+                    if (needsRerender) {
+                        selfGuard->rerenderTranscript();
+                    }
                     if (!answerText.isEmpty()) {
                         bool suggestMulti = false;
                         const QList<AiQuickChoice> choices = selfGuard->extractQuickChoices(answerText, &suggestMulti);
@@ -12408,29 +12657,94 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     }
                     if (!finalFiles.isEmpty()) {
                         selfGuard->notifySessionFilesChanged();
+                        selfGuard->updateDeliverablesBar();
+                    }
+                }
+                if (selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::Error) {
+                    QStringList details;
+                    for (const auto &fr : selfGuard->mTurnVerificationLedger.failedRecords()) {
+                        details << QStringLiteral("%1 (%2)").arg(QFileInfo(fr.targetKey).fileName(), fr.outcome.status);
+                    }
+                    for (const auto &sr : selfGuard->mTurnVerificationLedger.staleRecords()) {
+                        details << QStringLiteral("%1 (устарел: %2)").arg(QFileInfo(sr.targetKey).fileName(), sr.staleReason);
+                    }
+                    if (!details.isEmpty()) {
+                        selfGuard->appendSystemNote(
+                            tr("⚠ Итог помечен как ошибка (%1): %2")
+                                .arg(aiRunDeliveryStatusToString(selfGuard->mLastDeliveryStatus),
+                                     details.join(QStringLiteral("; ")).toHtmlEscaped()), true);
+                    }
+                } else if (selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::PartialResult) {
+                    QStringList details;
+                    for (const auto &fr : selfGuard->mTurnVerificationLedger.failedRecords()) {
+                        details << QStringLiteral("%1 (%2)").arg(QFileInfo(fr.targetKey).fileName(), fr.outcome.status);
+                    }
+                    for (const auto &sr : selfGuard->mTurnVerificationLedger.staleRecords()) {
+                        details << QStringLiteral("%1 (устарел)").arg(QFileInfo(sr.targetKey).fileName());
+                    }
+                    if (!details.isEmpty()) {
+                        selfGuard->appendSystemNote(
+                            tr("⚠ Частичный результат: часть файлов подтверждена, но есть непроверенные или устаревшие цели: %1")
+                                .arg(details.join(QStringLiteral("; ")).toHtmlEscaped()), false);
                     }
                 }
                 if (selfGuard->mAgentTelemetryBar) {
-                    selfGuard->mAgentTelemetryBar->updateRunnerState(tr("Готов"), true);
+                    QString runnerLabel = tr("Готов");
+                    if (selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::Error) runnerLabel = tr("Ошибка проверки");
+                    else if (selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::PartialResult) runnerLabel = tr("Частичный результат");
+                    else if (selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::Draft)
+                        runnerLabel = selfGuard->mTurnVerificationLedger.hasAnyUnverifiedDiskOutput()
+                            ? tr("Черновик (без доменной проверки)")
+                            : tr("Черновик");
+                    else if (selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::Waiting) runnerLabel = tr("Ожидание");
+                    else if (selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::VerifiedDelivery) runnerLabel = tr("Подтверждено");
+                    selfGuard->mAgentTelemetryBar->updateRunnerState(runnerLabel, true);
                 }
                 selfGuard->setBusy(false);
                 selfGuard->refreshContextBudgetIndicator();
                 selfGuard->saveCurrentSession();
+                selfGuard->maybeTriggerBackgroundKnowledgeUpdate(answerText);
             } else if (ev.kind == QLatin1String("failed") ||
                        ev.kind == QLatin1String("cancelled") ||
                        ev.kind == QLatin1String("budget_exhausted") ||
-                       ev.kind == QLatin1String("policy_blocked")) {
+                       ev.kind == QLatin1String("policy_blocked") ||
+                       ev.kind == QLatin1String("empty_output") ||
+                       ev.kind == QLatin1String("edit_verification_failed") ||
+                       ev.kind == QLatin1String("reasoning_loop_detected") ||
+                       (AiAgentRunner::isTerminalState(ev.state) && ev.state != AiAgentRunState::Completed)) {
                 if (selfGuard->mStreamRenderTimer) selfGuard->mStreamRenderTimer->stop();
                 selfGuard->removeStreamingPreviewTail();
                 selfGuard->mStreamingBuffer.clear();
                 selfGuard->mStreamingReasoningBuffer.clear();
                 selfGuard->mStreamThinkingCommitted = false;
                 selfGuard->mStreamThinkingEntryIdx = -1;
-                if (selfGuard->mAgentTelemetryBar) {
-                    selfGuard->mAgentTelemetryBar->updateRunnerState(
-                        ev.kind == QLatin1String("cancelled") ? tr("Отменён") : tr("Ошибка"), true);
-                }
+                selfGuard->mTurnFinalImages.clear();
+                selfGuard->mTurnFinalFiles.clear();
                 const QString errMsg = ev.payload.value(QStringLiteral("error")).toString().trimmed();
+                if (selfGuard->mActiveCoreRunner) {
+                    if (!selfGuard->mActiveCoreRunner->messages().isEmpty()) {
+                        selfGuard->mMessages = selfGuard->mActiveCoreRunner->messages();
+                    }
+                    selfGuard->mActiveToolGroups.unite(selfGuard->mActiveCoreRunner->activeGroups());
+                    selfGuard->mTurnVerificationLedger = selfGuard->mActiveCoreRunner->verificationLedger();
+                    selfGuard->mTurnVerificationLedger.refreshStaleness();
+                    selfGuard->mLastDeliveryStatus = selfGuard->mActiveCoreRunner->deliveryStatus();
+                    selfGuard->mLastDeliveryReason = selfGuard->mActiveCoreRunner->lastDeliveryReason();
+                }
+                if (ev.kind != QLatin1String("cancelled") &&
+                    selfGuard->mLastDeliveryStatus != AiRunDeliveryStatus::PartialResult) {
+                    selfGuard->mLastDeliveryStatus = AiRunDeliveryStatus::Error;
+                }
+                if (selfGuard->mLastDeliveryReason.isEmpty()) {
+                    selfGuard->mLastDeliveryReason = errMsg.isEmpty() ? ev.kind : errMsg;
+                }
+                if (selfGuard->mAgentTelemetryBar) {
+                    QString stateLabel = tr("Ошибка");
+                    if (ev.kind == QLatin1String("cancelled")) stateLabel = tr("Отменён");
+                    else if (selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::PartialResult) stateLabel = tr("Частичный результат");
+                    else if (ev.kind == QLatin1String("edit_verification_failed")) stateLabel = tr("Ошибка проверки");
+                    selfGuard->mAgentTelemetryBar->updateRunnerState(stateLabel, true);
+                }
                 if (!(ev.kind == QLatin1String("cancelled") && selfGuard->mIgnoreNextRunnerCancelNote)) {
                     const QString displayErr = errMsg.isEmpty()
                         ? (ev.kind == QLatin1String("cancelled")
