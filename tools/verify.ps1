@@ -500,7 +500,9 @@ function Test-AiCoreConfiguration {
 
     $wave4Slots = @(
         'testS201RunnerVisionImagesCotRecoveryAndDeliveryReason',
-        'testS202OverlayConsolidatedStagedChangesAndNoOpFilter'
+        'testS202OverlayConsolidatedStagedChangesAndNoOpFilter',
+        'testS203OrthogonalShowcaseSavingsAliasesAndLint',
+        'testS203ExternalEdmsToolProviderAutoGroupNormalizationTypoAndGuide'
     )
     if ($Ui -eq 'ON') {
         $wave4Slots += 'testS201LiveChatDefaultCoreRunnerDelegateQuotaAndHonesty'
