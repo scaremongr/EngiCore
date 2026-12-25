@@ -45,10 +45,10 @@
 | 8 | `W3-08` | `[x]` | `b009f44` | `W3-01` | Универсальные координатные привязки и выражения (`CoordinateAnchorResolver`) в `dwg_core` |
 | 9 | `W3-09` | `[x]` | `bef10b8` | `W3-08` | Stateful-сессии `DwgEditSession`, кроссплатформенный демон и масштаб 50 000+ объектов |
 | 10 | `W3-10` | `[x]` | `babd4d4` | `W3-09` | Современный JS в `CadScriptInterpreter`, макросы, честный `TRIM`, `handle_remap`, `TableEntity` |
-| 11 | `W3-11` | `[x]` | `71c5f19` | `W3-10` | Самоконтроль и авто-ремонт геометрии (`DrawingQualityScorer`, `TopologyEngine`, `MepNetworkAnalyzer`) *(CI Gate после W3-11)* |
+| 11 | `W3-11` | `[x]` | `71c5f19`, `f603a97` | `W3-10` | Самоконтроль и авто-ремонт геометрии (`DrawingQualityScorer`, `TopologyEngine`, `MepNetworkAnalyzer`) *(CI Gate после W3-11)* |
 | 12 | `W3-12` | `[x]` | `8096862` | `W3-01` | Встроенная песочница инженерных расчётов `AiEngineeringSolver` (СЛАУ, корни, единицы СИ) |
-| 13 | `W3-13` | `[~]` | — | `W3-12` | Исправление `AiCalcRegistry` ($I_n \le I_z$, КЗ, воздуховоды, балки) и подключение 6 модулей `engineering/*` |
-| 14 | `W3-14` | `[ ]` | — | `W3-01` | Транзакционные движки Word (`OFF04–OFF09`), авто-пересчёт `<v>` Excel и `crop_rect`/Vision/OCR PDF |
+| 13 | `W3-13` | `[x]` | `f8eb2ff` | `W3-12` | Исправление `AiCalcRegistry` ($I_n \le I_z$, КЗ, воздуховоды, балки) и подключение 6 модулей `engineering/*` |
+| 14 | `W3-14` | `[~]` | — | `W3-01` | Транзакционные движки Word (`OFF04–OFF09`), авто-пересчёт `<v>` Excel и `crop_rect`/Vision/OCR PDF |
 | 15 | `W3-15` | `[ ]` | — | `W3-13`, `W3-14` | Универсальная сверка (`AiReconciliationEngine`) + инструменты памяти и поиска по папке *(CI Gate после W3-15)* |
 | 16 | `W3-16` | `[ ]` | — | `W3-12`, `W3-14` | Предметно-независимый Project Twin и недеструктивный `propagate_project_changes` |
 | 17 | `W3-17` | `[ ]` | — | `W3-01` | Нативные 3D CSG булевы операции (`AiParametric3dEngine`), честный 3D→2D HLR и проёмы плит в `AiIfcBuilder` |
