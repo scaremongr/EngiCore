@@ -1,10 +1,18 @@
 #include "AiBimEngine.h"
 #include "AiAgentService.h"
 #include "AiExcelProEngine.h"
+#include "engineering/AiBcfIssueExporter.h"
+#include "engineering/AiCrossSourceLinker.h"
 #include "engineering/AiIfc2dSlicer.h"
 #include "engineering/AiIfc3dSceneRenderer.h"
 #include "engineering/AiIfcBuilder.h"
+#include "engineering/AiIfcGeometryProvider.h"
 #include "engineering/AiIfcModelIndex.h"
+#include "engineering/AiIfcRevisionDiffer.h"
+#include "engineering/AiIncrementalDisciplineRegister.h"
+#include "engineering/AiMepGraphCalcVerifier.h"
+#include "engineering/AiMepGraphExtractor.h"
+#include "engineering/AiSpatialClashEngine.h"
 #include "twin/AiBuildingIr.h"
 #include "twin/AiProjectTwinSync.h"
 
@@ -1322,8 +1330,76 @@ QJsonObject AiBimEngine::diffIfcModels(const QJsonObject &args)
     QJsonObject byClassObj;
     for (auto it = byClass.cbegin(); it != byClass.cend(); ++it) byClassObj.insert(it.key(), it.value());
 
-    return makeOk(QJsonObject{
-        {"engine", QStringLiteral("AiBimEngine C++ IFC GlobalId Diff")},
+    // W3-13: Run geometric & address-aware revision diff via AiIfcRevisionDiffer
+    AiIfcLoadOptions loadOldOpts;
+    loadOldOpts.fileId = QFileInfo(oldPath).fileName();
+    loadOldOpts.revisionId = QStringLiteral("old");
+    AiIfcLoadOptions loadNewOpts;
+    loadNewOpts.fileId = QFileInfo(newPath).fileName();
+    loadNewOpts.revisionId = QStringLiteral("new");
+    const AiIfcModelIndex oldIdx = AiIfcModelIndex::loadFromFile(oldPath, loadOldOpts);
+    const AiIfcModelIndex newIdx = AiIfcModelIndex::loadFromFile(newPath, loadNewOpts);
+
+    AiIfcDiffOptions diffOpts;
+    diffOpts.positionTolMeters = qMax(1e-6, args.value(QStringLiteral("position_tol_m")).toDouble(1e-3));
+    diffOpts.quantityTol = qMax(1e-6, args.value(QStringLiteral("quantity_tol")).toDouble(1e-4));
+    diffOpts.trackPropertyChanges = args.value(QStringLiteral("track_property_changes")).toBool(true);
+    diffOpts.trackQuantityChanges = args.value(QStringLiteral("track_quantity_changes")).toBool(true);
+
+    QJsonArray movedArr;
+    int movedCount = 0;
+    int stepRenumberedCount = 0;
+    QJsonObject revisionDiffJson;
+    if (oldIdx.isOk() && newIdx.isOk()) {
+        const AiIfcDiffReport revDiff = AiIfcRevisionDiffer::compare(oldIdx, newIdx, diffOpts);
+        if (revDiff.ok) {
+            movedCount = revDiff.movedCount;
+            stepRenumberedCount = revDiff.stepRenumberedCount;
+            revisionDiffJson = revDiff.toJson();
+
+            QSet<QString> alreadyModifiedGids;
+            for (const QJsonValue &mv : modifiedArr) {
+                alreadyModifiedGids.insert(mv.toObject().value(QStringLiteral("global_id")).toString());
+            }
+
+            for (const AiIfcDiffEntry &entry : revDiff.entries) {
+                const bool isMoved = entry.changeKinds.contains(AiIfcDiffChangeKind::Moved);
+                if (!isMoved) continue;
+                if (movedArr.size() < maxChanges) {
+                    movedArr.append(entry.toJson());
+                }
+                if (!alreadyModifiedGids.contains(entry.globalId)) {
+                    ++modifiedCount;
+                    --unchangedCount;
+                    if (unchangedCount < 0) unchangedCount = 0;
+                    bumpClass(entry.ifcClass.toUpper(), "modified");
+                    alreadyModifiedGids.insert(entry.globalId);
+                    if (modifiedArr.size() < maxChanges) {
+                        const QString moveDesc = QStringLiteral("перемещение: %1 м ([%2,%3,%4] → [%5,%6,%7])")
+                            .arg(entry.moveDistanceMeters, 0, 'f', 3)
+                            .arg(entry.oldOriginMeters.x, 0, 'f', 2)
+                            .arg(entry.oldOriginMeters.y, 0, 'f', 2)
+                            .arg(entry.oldOriginMeters.z, 0, 'f', 2)
+                            .arg(entry.newOriginMeters.x, 0, 'f', 2)
+                            .arg(entry.newOriginMeters.y, 0, 'f', 2)
+                            .arg(entry.newOriginMeters.z, 0, 'f', 2);
+                        modifiedArr.append(QJsonObject{
+                            {"global_id", entry.globalId},
+                            {"ifc_class", entry.ifcClass.toUpper()},
+                            {"category", russianCategoryForIfcClass(entry.ifcClass.toUpper())},
+                            {"name", entry.name},
+                            {"storey", entry.newStorey},
+                            {"move_distance_m", entry.moveDistanceMeters},
+                            {"changes", QJsonArray{moveDesc}}
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    QJsonObject resObj{
+        {"engine", QStringLiteral("AiBimEngine C++ IFC GlobalId + Geometric Revision Diff")},
         {"old_file", mOld.fileName},
         {"new_file", mNew.fileName},
         {"old_elements_total", oldMap.size()},
@@ -1331,13 +1407,20 @@ QJsonObject AiBimEngine::diffIfcModels(const QJsonObject &args)
         {"added_count", addedCount},
         {"deleted_count", deletedCount},
         {"modified_count", modifiedCount},
+        {"moved_count", movedCount},
+        {"step_renumbered_count", stepRenumberedCount},
         {"unchanged_count", unchangedCount},
-        {"has_changes", (addedCount + deletedCount + modifiedCount) > 0},
+        {"has_changes", (addedCount + deletedCount + modifiedCount + movedCount) > 0},
         {"summary_by_class", byClassObj},
         {"added", addedArr},
         {"deleted", deletedArr},
-        {"modified", modifiedArr}
-    });
+        {"modified", modifiedArr},
+        {"moved", movedArr}
+    };
+    if (!revisionDiffJson.isEmpty()) {
+        resObj.insert(QStringLiteral("revision_diff"), revisionDiffJson);
+    }
+    return makeOk(resObj);
 }
 
 QJsonObject AiBimEngine::buildIfcFromTwin(const QJsonObject &args)
@@ -1503,4 +1586,392 @@ QJsonObject AiBimEngine::renderIfcViews(const QJsonObject &args)
     }
 
     return AiIfc3dScene::renderMultiViewPngs(ifcPath, outDir, views, width, height, opts);
+}
+
+QJsonObject AiBimEngine::detectIfcClashes(const QJsonObject &args)
+{
+    const QString singlePath = args.value(QStringLiteral("file_path")).toString().trimmed();
+    const QString pathA = args.value(QStringLiteral("file_path_a")).toString(singlePath).trimmed();
+    const QString pathB = args.value(QStringLiteral("file_path_b")).toString(singlePath).trimmed();
+    if (pathA.isEmpty() || pathB.isEmpty()) {
+        return makeError(QStringLiteral("Укажите file_path (для сводной IFC-модели) либо пару file_path_a и file_path_b."));
+    }
+    const bool sameModel = (QFileInfo(pathA).absoluteFilePath() == QFileInfo(pathB).absoluteFilePath());
+
+    const AiIfcModelIndex idxA = AiIfcModelIndex::loadFromFile(pathA);
+    if (!idxA.isOk()) {
+        return makeError(QStringLiteral("Ошибка загрузки IFC A: %1").arg(idxA.diagnostics().errorMessage));
+    }
+    const AiIfcGeometryProviderReport geomA = AiIfcGeometryProvider::extractFromIfcFile(pathA, idxA);
+    if (!geomA.ok) {
+        return makeError(QStringLiteral("Ошибка извлечения геометрии IFC A: %1").arg(geomA.errorMessage));
+    }
+
+    AiIfcModelIndex idxB;
+    AiIfcGeometryProviderReport geomB;
+    if (!sameModel) {
+        idxB = AiIfcModelIndex::loadFromFile(pathB);
+        if (!idxB.isOk()) {
+            return makeError(QStringLiteral("Ошибка загрузки IFC B: %1").arg(idxB.diagnostics().errorMessage));
+        }
+        geomB = AiIfcGeometryProvider::extractFromIfcFile(pathB, idxB);
+        if (!geomB.ok) {
+            return makeError(QStringLiteral("Ошибка извлечения геометрии IFC B: %1").arg(geomB.errorMessage));
+        }
+    }
+
+    auto readClassSet = [&](const QString &key, const QStringList &defaults) {
+        QSet<QString> s;
+        const QJsonArray arr = args.value(key).toArray();
+        if (arr.isEmpty()) {
+            for (const QString &d : defaults) s.insert(d.toUpper());
+        } else {
+            for (const QJsonValue &v : arr) {
+                const QString c = v.toString().trimmed().toUpper();
+                if (!c.isEmpty()) s.insert(c);
+            }
+        }
+        return s;
+    };
+
+    const QSet<QString> defaultArchStruct = readClassSet(QStringLiteral("classes_a"), {
+        QStringLiteral("IFCWALL"), QStringLiteral("IFCWALLSTANDARDCASE"), QStringLiteral("IFCSLAB"),
+        QStringLiteral("IFCBEAM"), QStringLiteral("IFCCOLUMN"), QStringLiteral("IFCFOOTING"),
+        QStringLiteral("IFCSTAIR"), QStringLiteral("IFCROOF")
+    });
+    const QSet<QString> defaultMep = readClassSet(QStringLiteral("classes_b"), {
+        QStringLiteral("IFCPIPESEGMENT"), QStringLiteral("IFCPIPEFITTING"), QStringLiteral("IFCDUCTSEGMENT"),
+        QStringLiteral("IFCDUCTFITTING"), QStringLiteral("IFCFLOWSEGMENT"), QStringLiteral("IFCFLOWTERMINAL"),
+        QStringLiteral("IFCFLOWCONTROLLER"), QStringLiteral("IFCFLOWFITTING"), QStringLiteral("IFCCABLECARRIERSEGMENT"),
+        QStringLiteral("IFCCABLESEGMENT"), QStringLiteral("IFCDISTRIBUTIONELEMENT")
+    });
+    const bool filterA = args.value(QStringLiteral("classes_a")).isArray() || sameModel;
+    const bool filterB = args.value(QStringLiteral("classes_b")).isArray() || sameModel;
+    const QString discNameA = args.value(QStringLiteral("discipline_a")).toString(QStringLiteral("AR_KR"));
+    const QString discNameB = args.value(QStringLiteral("discipline_b")).toString(QStringLiteral("MEP"));
+    const QString coordSysA = args.value(QStringLiteral("coord_system_a")).toString(QStringLiteral("PROJECT_LOCAL_M"));
+    const QString coordSysB = args.value(QStringLiteral("coord_system_b")).toString(QStringLiteral("PROJECT_LOCAL_M"));
+
+    auto toSpatialElements = [&](const AiIfcGeometryProviderReport &geomRep,
+                                 const QString &discName,
+                                 const QString &coordSys,
+                                 bool applyFilter,
+                                 const QSet<QString> &allowedClasses) {
+        QList<AiSpatialElement> out;
+        for (const AiIfcElementGeometry &eg : geomRep.geometries) {
+            if (eg.isOpeningVoid || !eg.worldBounds.valid) continue;
+            const QString cls = eg.ifcClass.toUpper();
+            if (cls == QLatin1String("IFCSPACE") || cls == QLatin1String("IFCOPENINGELEMENT")) continue;
+            if (applyFilter && !allowedClasses.contains(cls)) continue;
+            AiSpatialElement se;
+            se.elementId = eg.address.globalId.isEmpty() ? QStringLiteral("#%1").arg(eg.address.stepId) : eg.address.globalId;
+            se.discipline = discName;
+            se.name = eg.name;
+            se.coordinateSystemId = coordSys;
+            se.worldBounds = eg.worldBounds;
+            se.hasKnownZ = true;
+            se.geometryAccuracy = eg.accuracy;
+            for (const AiIfcGeometryOpeningCut &op : eg.openings) {
+                if (op.worldBox.valid) se.voidOpenings.append(op.worldBox);
+            }
+            out.append(se);
+        }
+        return out;
+    };
+
+    const QList<AiSpatialElement> elemsA = toSpatialElements(geomA, discNameA, coordSysA, filterA, defaultArchStruct);
+    const QList<AiSpatialElement> elemsB = toSpatialElements(sameModel ? geomA : geomB, discNameB, coordSysB, filterB, defaultMep);
+
+    AiSpatialClashOptions opts;
+    opts.contactToleranceMeters = qMax(0.0, args.value(QStringLiteral("contact_tolerance_m")).toDouble(1e-3));
+    opts.clearanceMeters = qMax(0.0, args.value(QStringLiteral("clearance_m")).toDouble(0.0));
+    opts.includeSeparatedZDiagnostics = args.value(QStringLiteral("include_separated_z")).toBool(false);
+
+    const AiSpatialClashReport clashRep = AiSpatialClashEngine::checkDisciplines(elemsA, elemsB, opts);
+    QJsonObject res = clashRep.toJson();
+    res.insert(QStringLiteral("discipline_a_elements"), elemsA.size());
+    res.insert(QStringLiteral("discipline_b_elements"), elemsB.size());
+
+    // Optional IDS / information requirements check
+    QList<AiBcfTopic> bcfTopics;
+    const QJsonArray reqArr = args.value(QStringLiteral("requirements")).toArray();
+    if (!reqArr.isEmpty()) {
+        QList<AiInfoRequirementRule> rules;
+        for (const QJsonValue &rv : reqArr) {
+            if (!rv.isObject()) continue;
+            const QJsonObject ro = rv.toObject();
+            AiInfoRequirementRule rule;
+            rule.ruleId = ro.value(QStringLiteral("rule_id")).toString();
+            rule.ruleKind = ro.value(QStringLiteral("rule_kind")).toString();
+            rule.targetIfcClass = ro.value(QStringLiteral("target_ifc_class")).toString();
+            rule.propertyName = ro.value(QStringLiteral("property_name")).toString();
+            rule.expectedPattern = ro.value(QStringLiteral("expected_pattern")).toString();
+            rule.minQuantity = ro.value(QStringLiteral("min_quantity")).toDouble(0.0);
+            rule.severity = ro.value(QStringLiteral("severity")).toString(QStringLiteral("Error"));
+            rules.append(rule);
+        }
+        const AiInfoCheckReport chk = AiBcfIssueExporter::checkModelRequirements(idxA, rules);
+        res.insert(QStringLiteral("requirements_check"), chk.toJson());
+        for (const AiInfoRequirementFinding &f : chk.findings) {
+            AiBcfTopic t;
+            t.title = QStringLiteral("[%1] %2").arg(f.ruleId, f.ifcClass);
+            t.description = f.message;
+            t.author = QStringLiteral("EngiCore");
+            t.priority = f.severity;
+            t.ifcGlobalId = f.elementGlobalId;
+            t.cameraPositionMeters = AiVec3d{f.cameraTargetMeters.x + 2.0, f.cameraTargetMeters.y - 2.0, f.cameraTargetMeters.z + 1.5};
+            t.cameraDirection = AiVec3d{-0.577, 0.577, -0.577};
+            bcfTopics.append(t);
+        }
+    }
+
+    for (const AiSpatialClashFinding &cf : clashRep.findings) {
+        if (!cf.isConfirmedClash && cf.kind != AiSpatialClashKind::ClearanceViolation) continue;
+        AiBcfTopic t;
+        t.title = QStringLiteral("%1: %2 vs %3").arg(aiSpatialClashKindToString(cf.kind), cf.elementAId, cf.elementBId);
+        t.description = cf.explanation;
+        t.author = QStringLiteral("EngiCore");
+        t.priority = cf.isConfirmedClash ? QStringLiteral("High") : QStringLiteral("Normal");
+        t.ifcGlobalId = cf.elementBId;
+        const AiVec3d center{
+            0.5 * (cf.clashRegion.min.x + cf.clashRegion.max.x),
+            0.5 * (cf.clashRegion.min.y + cf.clashRegion.max.y),
+            0.5 * (cf.clashRegion.min.z + cf.clashRegion.max.z)
+        };
+        t.cameraPositionMeters = AiVec3d{center.x + 2.0, center.y - 2.0, center.z + 1.5};
+        t.cameraDirection = AiVec3d{-0.577, 0.577, -0.577};
+        bcfTopics.append(t);
+    }
+
+    const QString bcfOutPath = args.value(QStringLiteral("output_bcf_path")).toString(
+        args.value(QStringLiteral("output_path")).toString()).trimmed();
+    if (!bcfOutPath.isEmpty()) {
+        const QString bcfVer = args.value(QStringLiteral("bcf_version")).toString(QStringLiteral("2.1")).trimmed();
+        const AiBcfExportResult exp = AiBcfIssueExporter::exportBcfZip(bcfOutPath, bcfTopics, bcfVer);
+        res.insert(QStringLiteral("bcf_export"), exp.toJson());
+        if (!exp.ok) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), exp.errorMessage},
+                {QStringLiteral("result"), res}
+            };
+        }
+        res.insert(QStringLiteral("output_bcf_path"), exp.outputPath);
+    }
+
+    return makeOk(res);
+}
+
+QJsonObject AiBimEngine::verifyMepGraph(const QJsonObject &args)
+{
+    const QJsonArray segsArr = args.value(QStringLiteral("segments")).toArray();
+    if (segsArr.isEmpty()) {
+        return makeError(QStringLiteral("Укажите непустой массив segments для извлечения графа инженерной сети."));
+    }
+
+    auto readVec3 = [](const QJsonValue &v) -> AiVec3d {
+        const QJsonArray a = v.toArray();
+        return AiVec3d{
+            a.size() > 0 ? a.at(0).toDouble() : 0.0,
+            a.size() > 1 ? a.at(1).toDouble() : 0.0,
+            a.size() > 2 ? a.at(2).toDouble() : 0.0
+        };
+    };
+
+    QList<AiMepSourceSegment> segments;
+    for (int i = 0; i < segsArr.size(); ++i) {
+        if (!segsArr.at(i).isObject()) continue;
+        const QJsonObject o = segsArr.at(i).toObject();
+        AiMepSourceSegment seg;
+        seg.segmentId = o.value(QStringLiteral("segment_id")).toString(o.value(QStringLiteral("id")).toString(QStringLiteral("S%1").arg(i + 1)));
+        seg.sheetHandle = o.value(QStringLiteral("sheet_handle")).toString(o.value(QStringLiteral("handle")).toString());
+        seg.layer = o.value(QStringLiteral("layer")).toString(QStringLiteral("MEP"));
+        seg.startM = readVec3(o.value(QStringLiteral("start_m")));
+        seg.endM = readVec3(o.value(QStringLiteral("end_m")));
+        seg.diameterOrSection = o.value(QStringLiteral("diameter_or_section")).toDouble(0.0);
+        seg.isDoubleLinePair = o.value(QStringLiteral("is_double_line_pair")).toBool(false);
+        seg.doubleLinePairId = o.value(QStringLiteral("double_line_pair_id")).toString();
+        segments.append(seg);
+    }
+
+    QList<AiMepExplicitConnector> connectors;
+    const QJsonArray connArr = args.value(QStringLiteral("connectors")).toArray();
+    for (int i = 0; i < connArr.size(); ++i) {
+        if (!connArr.at(i).isObject()) continue;
+        const QJsonObject o = connArr.at(i).toObject();
+        AiMepExplicitConnector c;
+        c.connectorId = o.value(QStringLiteral("connector_id")).toString(QStringLiteral("C%1").arg(i + 1));
+        c.sheetHandle = o.value(QStringLiteral("sheet_handle")).toString();
+        c.positionM = readVec3(o.value(QStringLiteral("position_m")));
+        c.layer = o.value(QStringLiteral("layer")).toString();
+        const QString k = o.value(QStringLiteral("kind")).toString().trimmed().toLower();
+        if (k == QLatin1String("cross") || k == QLatin1String("cross_fitting")) c.kind = AiMepConnectorKind::CrossFitting;
+        else if (k == QLatin1String("transition")) c.kind = AiMepConnectorKind::Transition;
+        else if (k == QLatin1String("elbow")) c.kind = AiMepConnectorKind::Elbow;
+        else if (k == QLatin1String("equipment_port") || k == QLatin1String("port")) c.kind = AiMepConnectorKind::EquipmentPort;
+        else c.kind = AiMepConnectorKind::Tee;
+        connectors.append(c);
+    }
+
+    AiMepExtractOptions exOpts;
+    exOpts.endpointSnapToleranceM = qMax(0.0, args.value(QStringLiteral("endpoint_snap_tolerance_m")).toDouble(0.05));
+    exOpts.designReserveFactor = qMax(1.0, args.value(QStringLiteral("design_reserve_factor")).toDouble(1.10));
+    exOpts.lengthRoundingDecimals = qBound(0, args.value(QStringLiteral("length_rounding_decimals")).toInt(2), 6);
+    exOpts.mergeCrossingWithoutConnector = args.value(QStringLiteral("merge_crossing_without_connector")).toBool(false);
+
+    const AiMepGraphResult graph = AiMepGraphExtractor::extract(segments, connectors, exOpts);
+    if (!graph.ok) {
+        return makeError(graph.errorMessage.isEmpty() ? QStringLiteral("Ошибка извлечения графа сети.") : graph.errorMessage);
+    }
+
+    QList<AiMepBranchCalcInput> branchInputs;
+    const QJsonArray branchesArr = args.value(QStringLiteral("branch_inputs")).toArray();
+    for (const QJsonValue &bv : branchesArr) {
+        if (!bv.isObject()) continue;
+        const QJsonObject o = bv.toObject();
+        AiMepBranchCalcInput bi;
+        bi.componentId = o.value(QStringLiteral("component_id")).toInt(1);
+        bi.branchLabel = o.value(QStringLiteral("branch_label")).toString();
+        bi.procedureId = o.value(QStringLiteral("procedure_id")).toString(QStringLiteral("voltage_drop"));
+        bi.calcProfileId = o.value(QStringLiteral("calc_profile_id")).toString(QStringLiteral("gost_32144_2013"));
+        bi.parameters = o.value(QStringLiteral("parameters")).toObject();
+        const QJsonObject srcObj = o.value(QStringLiteral("input_sources")).toObject();
+        for (auto it = srcObj.constBegin(); it != srcObj.constEnd(); ++it) {
+            bi.inputSources.insert(it.key(), it.value().toString());
+        }
+        if (o.contains(QStringLiteral("reference_value")) && o.value(QStringLiteral("reference_value")).isDouble()) {
+            bi.hasReferenceValue = true;
+            bi.referenceValue = o.value(QStringLiteral("reference_value")).toDouble();
+        }
+        bi.referenceOutputKey = o.value(QStringLiteral("reference_output_key")).toString(QStringLiteral("dU_percent"));
+        bi.referenceUnit = o.value(QStringLiteral("reference_unit")).toString(QStringLiteral("%"));
+        bi.allowedAbsTolerance = qMax(0.0, o.value(QStringLiteral("allowed_abs_tolerance")).toDouble(0.05));
+        bi.referenceSource = o.value(QStringLiteral("reference_source")).toString();
+        branchInputs.append(bi);
+    }
+
+    QJsonObject res{
+        {QStringLiteral("graph"), graph.toJson()}
+    };
+    if (!branchInputs.isEmpty()) {
+        AiNormReferenceRecord norm;
+        const QJsonObject normObj = args.value(QStringLiteral("norm_reference")).toObject();
+        norm.normId = normObj.value(QStringLiteral("norm_id")).toString(QStringLiteral("ГОСТ 32144-2013"));
+        norm.publisher = normObj.value(QStringLiteral("publisher")).toString(QStringLiteral("Росстандарт"));
+        norm.edition = normObj.value(QStringLiteral("edition")).toString(QStringLiteral("2013"));
+        norm.verifiedAtUtcIso = normObj.value(QStringLiteral("verified_at_utc")).toString();
+        norm.scope = normObj.value(QStringLiteral("scope")).toString(QStringLiteral("MEP"));
+        norm.sourceRef = normObj.value(QStringLiteral("source_ref")).toString();
+        norm.confirmedSource = normObj.value(QStringLiteral("confirmed_source")).toBool(false);
+        norm.maxCacheAgeDays = qMax(1, normObj.value(QStringLiteral("max_cache_age_days")).toInt(90));
+        norm.fromCache = normObj.value(QStringLiteral("from_cache")).toBool(false);
+
+        const AiMepVerificationProtocol prot = AiMepGraphCalcVerifier::verifyGraph(graph, branchInputs, norm);
+        res.insert(QStringLiteral("protocol"), prot.toJson());
+        res.insert(QStringLiteral("markdown_report"), prot.toMarkdownReport());
+    }
+    return makeOk(res);
+}
+
+QJsonObject AiBimEngine::linkCrossSourceRevisions(const QJsonObject &args)
+{
+    const QJsonArray recArr = args.value(QStringLiteral("records")).toArray();
+    const QJsonArray rowsArr = args.value(QStringLiteral("discipline_rows")).toArray();
+    if (recArr.isEmpty() && rowsArr.isEmpty()) {
+        return makeError(QStringLiteral("Укажите непустой массив records (для AiCrossSourceLinker) или discipline_rows (для реестра дисциплин)."));
+    }
+
+    auto parseSourceKind = [](const QString &s) {
+        const QString k = s.trimmed().toLower();
+        if (k == QLatin1String("dwg") || k == QLatin1String("dwg_block_insert") || k == QLatin1String("dwgblockinsert")) {
+            return AiSourceKind::DwgBlockInsert;
+        }
+        if (k == QLatin1String("xlsx") || k == QLatin1String("xlsx_row") || k == QLatin1String("xlsxrow")) {
+            return AiSourceKind::XlsxRow;
+        }
+        if (k == QLatin1String("pdf") || k == QLatin1String("pdf_fragment") || k == QLatin1String("pdffragment")) {
+            return AiSourceKind::PdfFragment;
+        }
+        return AiSourceKind::IfcElement;
+    };
+
+    QJsonObject res;
+    if (!recArr.isEmpty()) {
+        QList<AiCrossSourceRecord> records;
+        for (const QJsonValue &rv : recArr) {
+            if (!rv.isObject()) continue;
+            const QJsonObject o = rv.toObject();
+            AiCrossSourceRecord rec;
+            rec.sourceKind = parseSourceKind(o.value(QStringLiteral("source_kind")).toString());
+            rec.sourceId = o.value(QStringLiteral("source_id")).toString();
+            rec.revisionId = o.value(QStringLiteral("revision_id")).toString();
+            rec.instanceKey = o.value(QStringLiteral("instance_key")).toString();
+            rec.canonicalKey = o.value(QStringLiteral("canonical_key")).toString();
+            rec.displayName = o.value(QStringLiteral("display_name")).toString();
+            rec.quantity = o.value(QStringLiteral("quantity")).toDouble(1.0);
+            rec.unit = o.value(QStringLiteral("unit")).toString();
+            rec.isXrefMirror = o.value(QStringLiteral("is_xref_mirror")).toBool(false);
+            rec.xrefOriginSourceId = o.value(QStringLiteral("xref_origin_source_id")).toString();
+            const QJsonObject attrs = o.value(QStringLiteral("attributes")).toObject();
+            for (auto it = attrs.constBegin(); it != attrs.constEnd(); ++it) {
+                rec.attributes.insert(it.key(), it.value().toString());
+            }
+            records.append(rec);
+        }
+
+        AiCrossSourceLinkConfig cfg;
+        cfg.quantityTolerance = qMax(0.0, args.value(QStringLiteral("quantity_tolerance")).toDouble(1e-3));
+        const QJsonObject aliasObj = args.value(QStringLiteral("alias_dictionary")).toObject();
+        for (auto it = aliasObj.constBegin(); it != aliasObj.constEnd(); ++it) {
+            cfg.aliasDictionary.insert(it.key(), it.value().toString());
+        }
+        const QJsonObject revObj = args.value(QStringLiteral("expected_revisions")).toObject();
+        for (auto it = revObj.constBegin(); it != revObj.constEnd(); ++it) {
+            cfg.expectedRevisionsBySourceId.insert(it.key(), it.value().toString());
+        }
+        for (const QJsonValue &mv : args.value(QStringLiteral("confirmed_mappings")).toArray()) {
+            if (!mv.isObject()) continue;
+            const QJsonObject mo = mv.toObject();
+            AiConfirmedLinkMapping m;
+            m.sourceInstanceKey = mo.value(QStringLiteral("source_instance_key")).toString();
+            m.targetCanonicalKey = mo.value(QStringLiteral("target_canonical_key")).toString();
+            m.boundRevisionId = mo.value(QStringLiteral("bound_revision_id")).toString();
+            m.confirmedBy = mo.value(QStringLiteral("confirmed_by")).toString();
+            cfg.confirmedMappings.append(m);
+        }
+
+        const AiCrossSourceReconcileReport rep = AiCrossSourceLinker::reconcile(records, cfg);
+        if (!rep.ok) {
+            return makeError(rep.errorMessage.isEmpty() ? QStringLiteral("Ошибка кросс-источниковой сверки.") : rep.errorMessage);
+        }
+        res.insert(QStringLiteral("reconciliation"), rep.toJson());
+    }
+
+    if (!rowsArr.isEmpty()) {
+        QList<AiDisciplineRowInput> inputs;
+        for (const QJsonValue &rv : rowsArr) {
+            if (!rv.isObject()) continue;
+            const QJsonObject o = rv.toObject();
+            AiDisciplineRowInput ri;
+            ri.rowKey = o.value(QStringLiteral("row_key")).toString();
+            ri.ifcGlobalId = o.value(QStringLiteral("ifc_global_id")).toString();
+            ri.dwgRegionHandle = o.value(QStringLiteral("dwg_region_handle")).toString();
+            ri.xlsxCellRef = o.value(QStringLiteral("xlsx_cell_ref")).toString();
+            ri.discipline = o.value(QStringLiteral("discipline")).toString();
+            ri.measuredQuantity = o.value(QStringLiteral("measured_quantity")).toDouble(0.0);
+            ri.specQuantity = o.value(QStringLiteral("spec_quantity")).toDouble(0.0);
+            ri.tolerance = qMax(0.0, o.value(QStringLiteral("tolerance")).toDouble(1e-3));
+            ri.calcProcedureId = o.value(QStringLiteral("calc_procedure_id")).toString();
+            ri.calcInputs = o.value(QStringLiteral("calc_inputs")).toObject();
+            ri.calcProfileId = o.value(QStringLiteral("calc_profile_id")).toString(QStringLiteral("gost_32144_2013"));
+            ri.revisionId = o.value(QStringLiteral("revision_id")).toString();
+            inputs.append(ri);
+        }
+        AiIncrementalDisciplineRegister reg;
+        const AiDisciplineUpdateStats stats = reg.fullRebuild(inputs);
+        res.insert(QStringLiteral("discipline_register"), reg.toJson());
+        res.insert(QStringLiteral("discipline_stats"), stats.toJson());
+    }
+
+    return makeOk(res);
 }

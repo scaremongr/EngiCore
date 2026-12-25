@@ -326,11 +326,14 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("engineering_calc", "engineering", E::None, false, true, "Pure C++ engineering math and unit conversions");
         list << makeDesc("run_engineering_calc", "engineering", E::None, false, true, "Deterministic normative engineering calculator registry");
         list << makeDesc("solve_engineering_notebook", "engineering", E::None, false, true, "Sandboxed pure C++ engineering calculation notebook with matrices, solve_linear, solve_root, and SI units");
+        list << makeDesc("verify_mep_graph", "engineering", E::None, false, true, "Extract MEP network graph and verify branches against normative calculation procedures");
+        list << makeDesc("link_cross_source_revisions", "engineering", E::None, false, true, "Reconcile cross-source IFC/DWG/XLSX/PDF quantities with provenance and incremental discipline register");
         list << makeDesc("audit_normative_references", "engineering", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Audit normative references locally (optional online verify)");
         list << makeDesc("compare_document_versions", "engineering", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Compare two versions of DOCX/XLSX/DWG/PDF");
         list << makeDesc("audit_ifc_model", "bim", E::ReadInput, false, true, "Audit IFC model (optional XLSX report export)");
         list << makeDesc("extract_ifc_boq", "bim", E::ReadInput, false, true, "Extract IFC BOQ (optional XLSX export)");
         list << makeDesc("diff_ifc_models", "bim", E::ReadInput, false, true, "Compare two IFC models");
+        list << makeDesc("detect_ifc_clashes", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "3D spatial clash detection on IFC models with optional BCF 2.1/3.0 export");
         list << makeDesc("build_ifc_from_twin", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Build OpenBIM IFC4 STEP model from project_twin.json");
         list << makeDesc("slice_ifc_to_dwg", "bim", E::ReadInput | E::ExportFile | E::CreateTempFile | E::ManagedLocalCad, false, false, "Slice 3D IFC plans, sections, and facades to 2D DWG");
         list << makeDesc("render_ifc_views", "bim", E::ReadInput | E::CreateTempFile, false, true, "Render headless multi-view PNGs from 3D IFC");

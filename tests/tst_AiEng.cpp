@@ -67,6 +67,7 @@ private slots:
     void testIfcPolygonalFaceSetAndCompactMechanicalSlicing();
     void testBuildCad3dParametricAndScriptAdapters();
     void testW312EngineeringSolverLinearRootUnitsAndSandbox();
+    void testW313NormativeCalcsAndEngineeringToolWiring();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -3553,6 +3554,311 @@ void tst_AiEng::testW312EngineeringSolverLinearRootUnitsAndSandbox()
         roCtx);
     QVERIFY2(ecRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(ecRes).toJson(QJsonDocument::Compact)));
     QVERIFY(std::abs(ecRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("results")).toObject().value(QStringLiteral("hyp")).toObject().value(QStringLiteral("value")).toDouble() - 5.0) < 1e-9);
+}
+
+void tst_AiEng::testW313NormativeCalcsAndEngineeringToolWiring()
+{
+    // 1. voltage_drop with X0 reactance and conductor temperature correction
+    const AiCalcResult vdBase = AiCalcRegistry::execute(
+        QStringLiteral("voltage_drop"),
+        QJsonObject{
+            {QStringLiteral("L_m"), 60.0},
+            {QStringLiteral("S_mm2"), 4.0},
+            {QStringLiteral("I_a"), 18.0},
+            {QStringLiteral("phases"), 3},
+            {QStringLiteral("cos_phi"), 0.85}
+        });
+    const AiCalcResult vdHotX0 = AiCalcRegistry::execute(
+        QStringLiteral("voltage_drop"),
+        QJsonObject{
+            {QStringLiteral("L_m"), 60.0},
+            {QStringLiteral("S_mm2"), 4.0},
+            {QStringLiteral("I_a"), 18.0},
+            {QStringLiteral("phases"), 3},
+            {QStringLiteral("cos_phi"), 0.85},
+            {QStringLiteral("X0_ohm_per_km"), 0.12},
+            {QStringLiteral("temp_c"), 70.0}
+        });
+    QVERIFY(vdBase.ok && vdHotX0.ok);
+    QVERIFY(vdHotX0.outputs.value(QStringLiteral("dU_reactive_v")) > 0.05);
+    QVERIFY(vdHotX0.outputs.value(QStringLiteral("dU_resistive_v")) > vdBase.outputs.value(QStringLiteral("dU_resistive_v")));
+    QVERIFY(vdHotX0.outputs.value(QStringLiteral("dU_v")) > vdBase.outputs.value(QStringLiteral("dU_v")));
+
+    // 2. electrical_groups_load_drop: Ib <= In <= Iz coordination (20 A load -> 25 A MCB on 2.5 mm2 Cu Iz=21 A)
+    const QJsonObject uncoordGroup{
+        {QStringLiteral("name"), QStringLiteral("Gr_Coord")},
+        {QStringLiteral("P_kw"), 3.91}, // ~20 A at 230 V, cos_phi=0.85
+        {QStringLiteral("L_m"), 15.0},
+        {QStringLiteral("S_mm2"), 2.5},
+        {QStringLiteral("phases"), 1},
+        {QStringLiteral("cos_phi"), 0.85}
+    };
+    const AiCalcResult coordFail = AiCalcRegistry::execute(
+        QStringLiteral("electrical_groups_load_drop"),
+        QJsonObject{{QStringLiteral("groups"), QJsonArray{uncoordGroup}}});
+    QVERIFY(coordFail.ok);
+    QVERIFY(!coordFail.warnings.isEmpty());
+    QVERIFY(!coordFail.details.value(QStringLiteral("all_groups_coordinated_ok")).toBool());
+    const QJsonObject g0Fail = coordFail.details.value(QStringLiteral("groups")).toArray().first().toObject();
+    QCOMPARE(g0Fail.value(QStringLiteral("recommended_mcb_a")).toInt(), 25);
+    QCOMPARE(g0Fail.value(QStringLiteral("coordination_ok")).toBool(), false);
+    QVERIFY(g0Fail.value(QStringLiteral("recommended_s_mm2")).toDouble() >= 4.0);
+    QVERIFY(g0Fail.value(QStringLiteral("recommended_cable_iz_a")).toDouble() >= 25.0);
+
+    const AiCalcResult coordAuto = AiCalcRegistry::execute(
+        QStringLiteral("electrical_groups_load_drop"),
+        QJsonObject{
+            {QStringLiteral("groups"), QJsonArray{uncoordGroup}},
+            {QStringLiteral("auto_upgrade_cable"), true}
+        });
+    QVERIFY(coordAuto.ok);
+    QVERIFY(coordAuto.details.value(QStringLiteral("all_groups_coordinated_ok")).toBool());
+    const QJsonObject g0Auto = coordAuto.details.value(QStringLiteral("groups")).toArray().first().toObject();
+    QCOMPARE(g0Auto.value(QStringLiteral("effective_S_mm2")).toDouble(), 4.0);
+    QCOMPARE(g0Auto.value(QStringLiteral("cable_upgraded")).toBool(), true);
+    QCOMPARE(g0Auto.value(QStringLiteral("coordination_ok")).toBool(), true);
+
+    // 3. short_circuit_phase_zero (pass, trip-fail, invalid)
+    const AiCalcResult scOk = AiCalcRegistry::execute(
+        QStringLiteral("short_circuit_phase_zero"),
+        QJsonObject{
+            {QStringLiteral("L_m"), 15.0},
+            {QStringLiteral("S_mm2"), 4.0},
+            {QStringLiteral("transformer_kva"), 400.0},
+            {QStringLiteral("mcb_a"), 20.0},
+            {QStringLiteral("mcb_curve"), QStringLiteral("C")}
+        });
+    QVERIFY(scOk.ok);
+    QVERIFY(scOk.outputs.value(QStringLiteral("I_k1_a")) > 300.0);
+    QVERIFY(scOk.outputs.value(QStringLiteral("I_k3_a")) > scOk.outputs.value(QStringLiteral("I_k1_a")));
+    QCOMPARE(scOk.details.value(QStringLiteral("instantaneous_trip_ok")).toBool(), true);
+
+    const AiCalcResult scTripFail = AiCalcRegistry::execute(
+        QStringLiteral("short_circuit"),
+        QJsonObject{
+            {QStringLiteral("L_m"), 180.0},
+            {QStringLiteral("S_mm2"), 1.5},
+            {QStringLiteral("mcb_a"), 32.0},
+            {QStringLiteral("mcb_curve"), QStringLiteral("D")}
+        });
+    QVERIFY(scTripFail.ok);
+    QCOMPARE(scTripFail.details.value(QStringLiteral("instantaneous_trip_ok")).toBool(), false);
+    QVERIFY(!scTripFail.warnings.isEmpty());
+
+    const AiCalcResult scBad = AiCalcRegistry::execute(
+        QStringLiteral("short_circuit_phase_zero"),
+        QJsonObject{{QStringLiteral("L_m"), 20.0}, {QStringLiteral("S_mm2"), 2.5}, {QStringLiteral("mcb_curve"), QStringLiteral("Z")}});
+    QVERIFY(!scBad.ok);
+    QCOMPARE(scBad.status, AiCalcStatus::OutOfDomain);
+
+    // 4. duct_aerodynamics_sizing (round, rectangular, invalid)
+    const AiCalcResult ductRound = AiCalcRegistry::execute(
+        QStringLiteral("duct_aerodynamics_sizing"),
+        QJsonObject{
+            {QStringLiteral("Q_m3h"), 1500.0},
+            {QStringLiteral("L_m"), 25.0},
+            {QStringLiteral("shape"), QStringLiteral("round")},
+            {QStringLiteral("max_velocity_ms"), 6.0}
+        });
+    QVERIFY(ductRound.ok);
+    QVERIFY(ductRound.outputs.value(QStringLiteral("selected_diameter_mm")) >= 250.0);
+    QVERIFY(ductRound.outputs.value(QStringLiteral("velocity_ms")) <= 6.0);
+    QVERIFY(ductRound.outputs.value(QStringLiteral("total_pressure_loss_pa")) > 0.0);
+
+    const AiCalcResult ductRect = AiCalcRegistry::execute(
+        QStringLiteral("duct_sizing"),
+        QJsonObject{
+            {QStringLiteral("Q_m3h"), 2200.0},
+            {QStringLiteral("L_m"), 30.0},
+            {QStringLiteral("shape"), QStringLiteral("rectangular")},
+            {QStringLiteral("max_velocity_ms"), 6.0}
+        });
+    QVERIFY(ductRect.ok);
+    QVERIFY(ductRect.outputs.value(QStringLiteral("selected_width_mm")) >= ductRect.outputs.value(QStringLiteral("selected_height_mm")));
+    QVERIFY(ductRect.outputs.value(QStringLiteral("equivalent_diameter_mm")) > 0.0);
+
+    const AiCalcResult ductBad = AiCalcRegistry::execute(
+        QStringLiteral("duct_aerodynamics_sizing"),
+        QJsonObject{{QStringLiteral("Q_m3h"), -50.0}, {QStringLiteral("L_m"), 10.0}});
+    QVERIFY(!ductBad.ok);
+    QCOMPARE(ductBad.status, AiCalcStatus::OutOfDomain);
+
+    // 5. preliminary_structural_sizing beam: cantilever, fixed_fixed, multi_span (2 & 3), shear check
+    const AiCalcResult beamSimple = AiCalcRegistry::execute(
+        QStringLiteral("beam_sizing"),
+        QJsonObject{{QStringLiteral("span_m"), 4.0}, {QStringLiteral("q_kn_m"), 10.0}, {QStringLiteral("support_condition"), QStringLiteral("simply_supported")}});
+    const AiCalcResult beamCant = AiCalcRegistry::execute(
+        QStringLiteral("beam_sizing"),
+        QJsonObject{{QStringLiteral("span_m"), 4.0}, {QStringLiteral("q_kn_m"), 10.0}, {QStringLiteral("support_condition"), QStringLiteral("cantilever")}});
+    const AiCalcResult beamFixed = AiCalcRegistry::execute(
+        QStringLiteral("beam_sizing"),
+        QJsonObject{{QStringLiteral("span_m"), 4.0}, {QStringLiteral("q_kn_m"), 10.0}, {QStringLiteral("support_condition"), QStringLiteral("fixed_fixed")}});
+    const AiCalcResult beamMulti2 = AiCalcRegistry::execute(
+        QStringLiteral("beam_sizing"),
+        QJsonObject{{QStringLiteral("span_m"), 4.0}, {QStringLiteral("q_kn_m"), 10.0}, {QStringLiteral("support_condition"), QStringLiteral("multi_span")}, {QStringLiteral("span_count"), 2}});
+    const AiCalcResult beamMulti3 = AiCalcRegistry::execute(
+        QStringLiteral("beam_sizing"),
+        QJsonObject{{QStringLiteral("span_m"), 4.0}, {QStringLiteral("q_kn_m"), 10.0}, {QStringLiteral("support_condition"), QStringLiteral("multi_span")}, {QStringLiteral("span_count"), 3}});
+    QVERIFY(beamSimple.ok && beamCant.ok && beamFixed.ok && beamMulti2.ok && beamMulti3.ok);
+    QVERIFY(beamCant.outputs.value(QStringLiteral("M_max_knm")) > beamSimple.outputs.value(QStringLiteral("M_max_knm")) * 3.9);
+    QVERIFY(beamFixed.outputs.value(QStringLiteral("M_max_knm")) < beamSimple.outputs.value(QStringLiteral("M_max_knm")));
+    QVERIFY(beamMulti2.outputs.value(QStringLiteral("Q_max_kn")) > beamSimple.outputs.value(QStringLiteral("Q_max_kn")));
+    QVERIFY(beamMulti3.outputs.value(QStringLiteral("M_max_knm")) < beamMulti2.outputs.value(QStringLiteral("M_max_knm")));
+    QVERIFY(beamCant.outputs.value(QStringLiteral("shear_utilization")) <= 1.0);
+    QCOMPARE(beamMulti3.details.value(QStringLiteral("span_count")).toInt(), 3);
+    const AiCalcResult beamBad = AiCalcRegistry::execute(
+        QStringLiteral("beam_sizing"),
+        QJsonObject{{QStringLiteral("span_m"), 4.0}, {QStringLiteral("q_kn_m"), 10.0}, {QStringLiteral("support_condition"), QStringLiteral("multi_span")}, {QStringLiteral("span_count"), 5}});
+    QVERIFY(!beamBad.ok);
+    QCOMPARE(beamBad.status, AiCalcStatus::OutOfDomain);
+
+    // 6. Wired agent tools: detect_ifc_clashes (+ .bcfzip), diff_ifc_models (moved element), verify_mep_graph, link_cross_source_revisions
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    auto writeClashIfc = [&](const QString &path, double pipeY) {
+        const QString content = QStringLiteral(
+            "ISO-10303-21;\n"
+            "HEADER;\n"
+            "FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');\n"
+            "FILE_NAME('clash.ifc','2026-01-01T00:00:00',(''),(''),'AiCore','','');\n"
+            "FILE_SCHEMA(('IFC4'));\n"
+            "ENDSEC;\n"
+            "DATA;\n"
+            "#1=IFCPROJECT('0Proj00000000000000001',#2,'Proj',$,$,$,$,(#10),#11);\n"
+            "#2=IFCOWNERHISTORY(#3,#4,$,.NOCHANGE.,$,$,$,0);\n"
+            "#3=IFCPERSONANDORGANIZATION(#5,#6,$);\n"
+            "#4=IFCAPPLICATION(#6,'1.0','AiCore','AiCore');\n"
+            "#5=IFCPERSON($,'Eng',$,$,$,$,$,$);\n"
+            "#6=IFCORGANIZATION($,'Org',$,$,$);\n"
+            "#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#12,$);\n"
+            "#11=IFCUNITASSIGNMENT((#13));\n"
+            "#12=IFCAXIS2PLACEMENT3D(#14,$,$);\n"
+            "#13=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+            "#14=IFCCARTESIANPOINT((0.,0.,0.));\n"
+            "#15=IFCAXIS2PLACEMENT3D(#14,$,$);\n"
+            "#16=IFCLOCALPLACEMENT($,#15);\n"
+            "#17=IFCSITE('0Site00000000000000001',#2,'Site',$,$,#16,$,$,.ELEMENT.,$,$,$,$,$);\n"
+            "#18=IFCBUILDING('0Bldg00000000000000001',#2,'Bldg',$,$,#16,$,$,.ELEMENT.,$,$,$);\n"
+            "#19=IFCBUILDINGSTOREY('0Stry00000000000000001',#2,'L1',$,$,#16,$,$,.ELEMENT.,0.);\n"
+            "#20=IFCRELAGGREGATES('0Agg100000000000000001',#2,$,$,#1,(#17));\n"
+            "#21=IFCRELAGGREGATES('0Agg200000000000000001',#2,$,$,#17,(#18));\n"
+            "#22=IFCRELAGGREGATES('0Agg300000000000000001',#2,$,$,#18,(#19));\n"
+            "#30=IFCCARTESIANPOINT((0.,0.,2.5));\n"
+            "#31=IFCAXIS2PLACEMENT3D(#30,$,$);\n"
+            "#32=IFCLOCALPLACEMENT(#16,#31);\n"
+            "#33=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.0,0.4);\n"
+            "#34=IFCAXIS2PLACEMENT3D(#14,$,$);\n"
+            "#35=IFCDIRECTION((0.,0.,1.));\n"
+            "#36=IFCEXTRUDEDAREASOLID(#33,#34,#35,0.5);\n"
+            "#37=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#36));\n"
+            "#38=IFCPRODUCTDEFINITIONSHAPE($,$,(#37));\n"
+            "#39=IFCBEAM('0Beam00000000000000001',#2,'B-1',$,$,#32,#38,'B-1');\n"
+            "#40=IFCCARTESIANPOINT((0.,%1,2.6));\n"
+            "#41=IFCAXIS2PLACEMENT3D(#40,$,$);\n"
+            "#42=IFCLOCALPLACEMENT(#16,#41);\n"
+            "#43=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.2,4.0);\n"
+            "#44=IFCAXIS2PLACEMENT3D(#14,$,$);\n"
+            "#45=IFCEXTRUDEDAREASOLID(#43,#44,#35,0.2);\n"
+            "#46=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#45));\n"
+            "#47=IFCPRODUCTDEFINITIONSHAPE($,$,(#46));\n"
+            "#48=IFCPIPESEGMENT('0Pipe00000000000000001',#2,'P-1',$,$,#42,#47,'P-1',.RIGIDSEGMENT.);\n"
+            "#50=IFCRELCONTAINEDINSPATIALSTRUCTURE('0RelC00000000000000001',#2,$,$,(#39,#48),#19);\n"
+            "ENDSEC;\n"
+            "END-ISO-10303-21;\n").arg(pipeY, 0, 'f', 2);
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+        f.write(content.toUtf8());
+        return true;
+    };
+
+    const QString ifc1 = tmp.filePath(QStringLiteral("rev1.ifc"));
+    const QString ifc2 = tmp.filePath(QStringLiteral("rev2.ifc"));
+    const QString bcfOut = tmp.filePath(QStringLiteral("clashes.bcfzip"));
+    QVERIFY(writeClashIfc(ifc1, 0.0));
+    QVERIFY(writeClashIfc(ifc2, 1.5));
+
+    AiAgentService svc;
+    const AiToolExecutionContext trustedCtx = AiToolExecutionContext::makeTrustedProgrammatic();
+
+    const QJsonObject clashResp = svc.executeTool(
+        QStringLiteral("detect_ifc_clashes"),
+        QJsonObject{
+            {QStringLiteral("file_path"), ifc1},
+            {QStringLiteral("output_bcf_path"), bcfOut}
+        },
+        trustedCtx);
+    QVERIFY2(clashResp.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(clashResp).toJson(QJsonDocument::Compact)));
+    const QJsonObject clashRes = clashResp.value(QStringLiteral("result")).toObject();
+    QVERIFY(clashRes.value(QStringLiteral("confirmed_hard_clash_count")).toInt() >= 1);
+    QString detVer, valErr;
+    QStringList topicGuids, ifcGuids;
+    QVERIFY2(AiBcfIssueExporter::validateBcfZip(bcfOut, &detVer, &topicGuids, &ifcGuids, &valErr), qPrintable(valErr));
+    QCOMPARE(detVer, QStringLiteral("2.1"));
+    QVERIFY(!topicGuids.isEmpty());
+
+    const QJsonObject diffResp = svc.executeTool(
+        QStringLiteral("diff_ifc_models"),
+        QJsonObject{
+            {QStringLiteral("file_path_old"), ifc1},
+            {QStringLiteral("file_path_new"), ifc2}
+        },
+        trustedCtx);
+    QVERIFY2(diffResp.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(diffResp).toJson(QJsonDocument::Compact)));
+    const QJsonObject diffRes = diffResp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(diffRes.value(QStringLiteral("has_changes")).toBool(), true);
+    QVERIFY(diffRes.value(QStringLiteral("moved_count")).toInt() >= 1);
+    const QJsonObject moved0 = diffRes.value(QStringLiteral("moved")).toArray().first().toObject();
+    QVERIFY(std::abs(moved0.value(QStringLiteral("move_distance_m")).toDouble() - 1.5) < 0.05);
+
+    const QJsonObject mepBad = svc.executeTool(QStringLiteral("verify_mep_graph"), QJsonObject{}, trustedCtx);
+    QVERIFY(!mepBad.value(QStringLiteral("ok")).toBool());
+
+    const QJsonObject mepOk = svc.executeTool(
+        QStringLiteral("verify_mep_graph"),
+        QJsonObject{
+            {QStringLiteral("segments"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("segment_id"), QStringLiteral("S1")},
+                    {QStringLiteral("layer"), QStringLiteral("EOM")},
+                    {QStringLiteral("start_m"), QJsonArray{0.0, 0.0, 0.0}},
+                    {QStringLiteral("end_m"), QJsonArray{10.0, 0.0, 0.0}}
+                }
+            }}
+        },
+        trustedCtx);
+    QVERIFY2(mepOk.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(mepOk).toJson(QJsonDocument::Compact)));
+    QCOMPARE(mepOk.value(QStringLiteral("result")).toObject().value(QStringLiteral("graph")).toObject().value(QStringLiteral("components")).toArray().size(), 1);
+
+    const QJsonObject linkBad = svc.executeTool(QStringLiteral("link_cross_source_revisions"), QJsonObject{}, trustedCtx);
+    QVERIFY(!linkBad.value(QStringLiteral("ok")).toBool());
+
+    const QJsonObject linkOk = svc.executeTool(
+        QStringLiteral("link_cross_source_revisions"),
+        QJsonObject{
+            {QStringLiteral("records"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("source_kind"), QStringLiteral("dwg")},
+                    {QStringLiteral("source_id"), QStringLiteral("plan.dwg")},
+                    {QStringLiteral("revision_id"), QStringLiteral("r1")},
+                    {QStringLiteral("instance_key"), QStringLiteral("V-1")},
+                    {QStringLiteral("canonical_key"), QStringLiteral("VALVE_DN50")},
+                    {QStringLiteral("quantity"), 4.0},
+                    {QStringLiteral("unit"), QStringLiteral("pcs")}
+                },
+                QJsonObject{
+                    {QStringLiteral("source_kind"), QStringLiteral("xlsx")},
+                    {QStringLiteral("source_id"), QStringLiteral("spec.xlsx")},
+                    {QStringLiteral("revision_id"), QStringLiteral("r1")},
+                    {QStringLiteral("instance_key"), QStringLiteral("ROW-1")},
+                    {QStringLiteral("canonical_key"), QStringLiteral("VALVE_DN50")},
+                    {QStringLiteral("quantity"), 6.0},
+                    {QStringLiteral("unit"), QStringLiteral("pcs")}
+                }
+            }}
+        },
+        trustedCtx);
+    QVERIFY2(linkOk.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(linkOk).toJson(QJsonDocument::Compact)));
+    QCOMPARE(linkOk.value(QStringLiteral("result")).toObject().value(QStringLiteral("reconciliation")).toObject().value(QStringLiteral("mismatch_count")).toInt(), 1);
 }
 
 QTEST_MAIN(tst_AiEng)

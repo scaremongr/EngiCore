@@ -164,12 +164,12 @@ QList<AiCalcProcedureMeta> buildCatalog()
         AiCalcProcedureMeta{
             QStringLiteral("voltage_drop"),
             QStringLiteral("1.0.0"),
-            QStringLiteral("Расчёт потерь напряжения в линии"),
+            QStringLiteral("Расчёт потерь напряжения в линии (с учётом X0 и температуры жилы)"),
             QStringLiteral("ПУЭ-7 п. 1.3.10 / ГОСТ 32144-2013"),
             QStringLiteral("dU_v:3dp; dU_percent,I_a:2dp"),
             {QStringLiteral("L_m|L_mm"), QStringLiteral("S_mm2"), QStringLiteral("I_a|P_kw")},
-            {QStringLiteral("phases"), QStringLiteral("U_v"), QStringLiteral("cos_phi"), QStringLiteral("material"), QStringLiteral("max_voltage_drop_pct")},
-            QStringLiteral("L_m > 0; S_mm2 > 0; phases in {1,3}; U_v > 0; 0 < cos_phi <= 1; material in {cu,al}")
+            {QStringLiteral("phases"), QStringLiteral("U_v"), QStringLiteral("cos_phi"), QStringLiteral("material"), QStringLiteral("max_voltage_drop_pct"), QStringLiteral("X0_ohm_per_km"), QStringLiteral("temp_c"), QStringLiteral("alpha_per_k")},
+            QStringLiteral("L_m > 0; S_mm2 > 0; phases in {1,3}; U_v > 0; 0 < cos_phi <= 1; material in {cu,al}; X0_ohm_per_km >= 0")
         },
         AiCalcProcedureMeta{
             QStringLiteral("pipe_flow"),
@@ -193,13 +193,23 @@ QList<AiCalcProcedureMeta> buildCatalog()
         },
         AiCalcProcedureMeta{
             QStringLiteral("electrical_groups_load_drop"),
-            QStringLiteral("1.0.0"),
-            QStringLiteral("Расчёт расчётных нагрузок, токов, номиналов аппаратов защиты и падения напряжения ЭОМ по группам"),
+            QStringLiteral("1.1.0"),
+            QStringLiteral("Расчёт нагрузок, токов, координации защиты (Ib <= In <= Iz) и падения напряжения ЭОМ по группам"),
             QStringLiteral("СП 256.1325800.2016 / ПУЭ-7 / ГОСТ 32144-2013"),
             QStringLiteral("power,I_a,dU_percent:2dp; dU_v:3dp"),
             {QStringLiteral("groups")},
-            {QStringLiteral("panel_simultaneity"), QStringLiteral("panel_U_v"), QStringLiteral("feeder_L_m"), QStringLiteral("feeder_S_mm2"), QStringLiteral("feeder_material"), QStringLiteral("material"), QStringLiteral("max_voltage_drop_pct")},
-            QStringLiteral("groups non-empty; P_kw > 0; L_m > 0; S_mm2 > 0; phases in {1,3}; 0 < kd <= 1; 0 < cos_phi <= 1")
+            {QStringLiteral("panel_simultaneity"), QStringLiteral("panel_U_v"), QStringLiteral("feeder_L_m"), QStringLiteral("feeder_S_mm2"), QStringLiteral("feeder_material"), QStringLiteral("feeder_X0_ohm_per_km"), QStringLiteral("material"), QStringLiteral("X0_ohm_per_km"), QStringLiteral("temp_c"), QStringLiteral("alpha_per_k"), QStringLiteral("max_voltage_drop_pct"), QStringLiteral("auto_upgrade_cable")},
+            QStringLiteral("groups non-empty; P_kw > 0; L_m > 0; S_mm2 > 0; phases in {1,3}; 0 < kd <= 1; 0 < cos_phi <= 1; checks Ib <= In <= Iz")
+        },
+        AiCalcProcedureMeta{
+            QStringLiteral("short_circuit_phase_zero"),
+            QStringLiteral("1.0.0"),
+            QStringLiteral("Расчёт токов КЗ (однофазный петли «фаза-нуль» и трёхфазный) и проверка кратности отсечки автомата"),
+            QStringLiteral("ГОСТ Р 50571.3 / IEC 60909 / ПУЭ-7 п. 1.7.79"),
+            QStringLiteral("impedance:4dp; I_k_a:1dp; trip_ratio:2dp"),
+            {QStringLiteral("L_m|L_mm"), QStringLiteral("S_mm2")},
+            {QStringLiteral("S_pe_mm2"), QStringLiteral("material"), QStringLiteral("pe_material"), QStringLiteral("U_phase_v"), QStringLiteral("U_line_v"), QStringLiteral("X0_ohm_per_km"), QStringLiteral("temp_c"), QStringLiteral("alpha_per_k"), QStringLiteral("transformer_kva"), QStringLiteral("transformer_uk_pct"), QStringLiteral("r_sys_mohm"), QStringLiteral("x_sys_mohm"), QStringLiteral("c_factor"), QStringLiteral("mcb_a"), QStringLiteral("mcb_curve")},
+            QStringLiteral("L_m > 0; S_mm2 > 0; S_pe_mm2 > 0; mcb_curve in {B,C,D}; temp_c in [-40,250]")
         },
         AiCalcProcedureMeta{
             QStringLiteral("hydraulic_pipe_sizing"),
@@ -212,14 +222,24 @@ QList<AiCalcProcedureMeta> buildCatalog()
             QStringLiteral("flow > 0; L_m > 0; max_velocity_ms in (0,5]; max_unit_head_loss_pa_m > 0; pipe catalog DN15..DN500")
         },
         AiCalcProcedureMeta{
-            QStringLiteral("preliminary_structural_sizing"),
+            QStringLiteral("duct_aerodynamics_sizing"),
             QStringLiteral("1.0.0"),
-            QStringLiteral("Предварительный подбор сечений балки, деревянного стропила или подошвы фундамента"),
+            QStringLiteral("Аэродинамический подбор круглого или прямоугольного воздуховода и расчёт потерь давления"),
+            QStringLiteral("СП 60.13330.2020 / Альтшуль (Дарси-Вейсбах)"),
+            QStringLiteral("dims_mm:int; velocity:2dp; dP_pa,unit_loss_pa_m:2dp"),
+            {QStringLiteral("Q_m3h|Q_m3s|Q_ls"), QStringLiteral("L_m|L_mm")},
+            {QStringLiteral("shape"), QStringLiteral("aspect_ratio"), QStringLiteral("fixed_diameter_mm"), QStringLiteral("fixed_width_mm"), QStringLiteral("fixed_height_mm"), QStringLiteral("max_velocity_ms"), QStringLiteral("max_unit_loss_pa_m"), QStringLiteral("roughness_mm"), QStringLiteral("air_temp_c"), QStringLiteral("local_loss_factor"), QStringLiteral("zeta_local")},
+            QStringLiteral("flow > 0; L_m > 0; shape in {round,rectangular}; max_velocity_ms in (0,30]; max_unit_loss_pa_m > 0")
+        },
+        AiCalcProcedureMeta{
+            QStringLiteral("preliminary_structural_sizing"),
+            QStringLiteral("1.1.0"),
+            QStringLiteral("Предварительный подбор сечений балки (1..3 пролёта, консоль, защемление), стропила или фундамента"),
             QStringLiteral("СП 16.13330.2017 / СП 64.13330.2017 / СП 22.13330.2016"),
             QStringLiteral("section_mm:catalog_or_50mm; width_m:0.05m; stresses,utilization:3dp"),
             {QStringLiteral("element_type"), QStringLiteral("beam/rafter: span_m+load; foundation: soil_R_kpa+load")},
-            {QStringLiteral("beam_material"), QStringLiteral("q_kn_m"), QStringLiteral("P_point_kn"), QStringLiteral("deflection_limit_ratio"), QStringLiteral("ry_mpa"), QStringLiteral("gamma_c"), QStringLiteral("gamma_f"), QStringLiteral("roof_slope_deg"), QStringLiteral("snow_load_kpa"), QStringLiteral("dead_load_kpa"), QStringLiteral("rafter_spacing_m"), QStringLiteral("foundation_kind"), QStringLiteral("linear_load_kn_m"), QStringLiteral("axial_load_kn"), QStringLiteral("foundation_depth_m")},
-            QStringLiteral("предварительный подбор; требует проверки конструктором/МКЭ. element_type in {beam,rafter,foundation}"),
+            {QStringLiteral("beam_material"), QStringLiteral("support_condition"), QStringLiteral("span_count"), QStringLiteral("q_kn_m"), QStringLiteral("P_point_kn"), QStringLiteral("deflection_limit_ratio"), QStringLiteral("ry_mpa"), QStringLiteral("rs_mpa"), QStringLiteral("gamma_c"), QStringLiteral("gamma_f"), QStringLiteral("roof_slope_deg"), QStringLiteral("snow_load_kpa"), QStringLiteral("dead_load_kpa"), QStringLiteral("rafter_spacing_m"), QStringLiteral("foundation_kind"), QStringLiteral("linear_load_kn_m"), QStringLiteral("axial_load_kn"), QStringLiteral("foundation_depth_m")},
+            QStringLiteral("предварительный подбор; требует проверки конструктором/МКЭ. element_type in {beam,rafter,foundation}; support_condition in {simply_supported,cantilever,fixed_fixed,fixed_pinned,multi_span}"),
             true,
             preliminaryStructuralDisclaimer()
         }
@@ -391,10 +411,20 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
                || canonicalProc == QStringLiteral("electrical_panel_groups")
                || canonicalProc == QStringLiteral("electrical_groups")) {
         canonicalProc = QStringLiteral("electrical_groups_load_drop");
+    } else if (canonicalProc == QStringLiteral("short_circuit")
+               || canonicalProc == QStringLiteral("short_circuit_loop")
+               || canonicalProc == QStringLiteral("phase_zero_loop")
+               || canonicalProc == QStringLiteral("ik1")) {
+        canonicalProc = QStringLiteral("short_circuit_phase_zero");
     } else if (canonicalProc == QStringLiteral("pipe_sizing")
                || canonicalProc == QStringLiteral("hvac_pipe_sizing")
                || canonicalProc == QStringLiteral("ov_vk_pipe_sizing")) {
         canonicalProc = QStringLiteral("hydraulic_pipe_sizing");
+    } else if (canonicalProc == QStringLiteral("duct_sizing")
+               || canonicalProc == QStringLiteral("hvac_duct_sizing")
+               || canonicalProc == QStringLiteral("aerodynamic_duct_sizing")
+               || canonicalProc == QStringLiteral("duct_aerodynamics")) {
+        canonicalProc = QStringLiteral("duct_aerodynamics_sizing");
     } else if (canonicalProc == QStringLiteral("structural_sizing")
                || canonicalProc == QStringLiteral("beam_sizing")
                || canonicalProc == QStringLiteral("rafter_sizing")
@@ -548,18 +578,32 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
 
         const QString matRaw = inputs.value(QStringLiteral("material")).toString(QStringLiteral("cu")).trimmed().toLower();
         double rho = 0.0;
+        double defaultAlpha = 0.00393;
         if (matRaw == QStringLiteral("cu") || matRaw == QStringLiteral("медь") || matRaw == QStringLiteral("copper")) {
             rho = profile.rhoCuOhmMm2PerM;
+            defaultAlpha = 0.00393;
         } else if (matRaw == QStringLiteral("al") || matRaw == QStringLiteral("алюминий") || matRaw == QStringLiteral("aluminum")) {
             rho = profile.rhoAlOhmMm2PerM;
+            defaultAlpha = 0.00403;
         } else {
             return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
                               QStringLiteral("Unsupported conductor material '%1' (expected cu or al).").arg(matRaw));
         }
 
-        if (lM <= 0.0 || sMm2 <= 0.0 || uV <= 0.0 || cosPhi <= 0.0 || cosPhi > 1.0 || maxDropPct <= 0.0) {
+        double x0OhmPerKm = 0.0;
+        QString x0Key;
+        const bool hasX0 = tryReadNumber(inputs, {QStringLiteral("X0_ohm_per_km"), QStringLiteral("x0_ohm_per_km"), QStringLiteral("x0_ohm_km")}, &x0OhmPerKm, &x0Key);
+        double tempC = 20.0;
+        QString tempKey;
+        const bool hasTemp = tryReadNumber(inputs, {QStringLiteral("temp_c"), QStringLiteral("conductor_temp_c")}, &tempC, &tempKey);
+        double alphaPerK = defaultAlpha;
+        QString alphaKey;
+        const bool hasAlpha = tryReadNumber(inputs, {QStringLiteral("alpha_per_k")}, &alphaPerK, &alphaKey);
+
+        if (lM <= 0.0 || sMm2 <= 0.0 || uV <= 0.0 || cosPhi <= 0.0 || cosPhi > 1.0 || maxDropPct <= 0.0
+            || x0OhmPerKm < 0.0 || tempC < -40.0 || tempC > 250.0 || alphaPerK < 0.0 || alphaPerK > 0.01) {
             return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
-                              QStringLiteral("Inputs out of domain: require L_m > 0, S_mm2 > 0, U_v > 0, 0 < cos_phi <= 1."));
+                              QStringLiteral("Inputs out of domain: require L_m > 0, S_mm2 > 0, U_v > 0, 0 < cos_phi <= 1, X0_ohm_per_km >= 0, -40 <= temp_c <= 250."));
         }
 
         double iA = iAIn;
@@ -588,8 +632,12 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
             return failResult(AiCalcStatus::OutOfDomain, meta, profile.id, QStringLiteral("I_a must be > 0."));
         }
 
+        const double rhoEff = rho * (1.0 + alphaPerK * (tempC - 20.0));
+        const double sinPhi = std::sqrt(std::max(0.0, 1.0 - cosPhi * cosPhi));
         const double factor = (phases == 3) ? std::sqrt(3.0) : 2.0;
-        const double dUV = factor * iA * (rho * lM / sMm2) * cosPhi;
+        const double dUResV = factor * iA * (rhoEff * lM / sMm2) * cosPhi;
+        const double dUReactV = factor * iA * ((x0OhmPerKm / 1000.0) * lM) * sinPhi;
+        const double dUV = dUResV + dUReactV;
         const double dUPct = (dUV / uV) * 100.0;
 
         AiCalcResult r;
@@ -619,15 +667,29 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
                                     : QStringLiteral("profile_default"), hasCos},
             AiCalcInputValue{QStringLiteral("max_voltage_drop_pct"), maxDropPct, QStringLiteral("%"),
                              hasMaxDrop ? resolveSource(inputSources, QStringLiteral("max_voltage_drop_pct"), maxDropKey, QStringLiteral("manual"))
-                                        : QStringLiteral("profile_default"), hasMaxDrop}
+                                        : QStringLiteral("profile_default"), hasMaxDrop},
+            AiCalcInputValue{QStringLiteral("X0_ohm_per_km"), x0OhmPerKm, QStringLiteral("Ohm/km"),
+                             hasX0 ? resolveSource(inputSources, QStringLiteral("X0_ohm_per_km"), x0Key, QStringLiteral("manual"))
+                                   : QStringLiteral("assumption"), hasX0},
+            AiCalcInputValue{QStringLiteral("temp_c"), tempC, QStringLiteral("C"),
+                             hasTemp ? resolveSource(inputSources, QStringLiteral("temp_c"), tempKey, QStringLiteral("manual"))
+                                     : QStringLiteral("assumption"), hasTemp}
         };
+        if (hasAlpha) {
+            r.resolvedInputs.append(AiCalcInputValue{QStringLiteral("alpha_per_k"), alphaPerK, QStringLiteral("1/K"),
+                resolveSource(inputSources, QStringLiteral("alpha_per_k"), alphaKey, QStringLiteral("manual")), true});
+        }
         r.outputs.insert(QStringLiteral("I_a"), roundDecimals(iA, 2));
         r.outputUnits.insert(QStringLiteral("I_a"), QStringLiteral("A"));
+        r.outputs.insert(QStringLiteral("dU_resistive_v"), roundDecimals(dUResV, 3));
+        r.outputUnits.insert(QStringLiteral("dU_resistive_v"), QStringLiteral("V"));
+        r.outputs.insert(QStringLiteral("dU_reactive_v"), roundDecimals(dUReactV, 3));
+        r.outputUnits.insert(QStringLiteral("dU_reactive_v"), QStringLiteral("V"));
         r.outputs.insert(QStringLiteral("dU_v"), roundDecimals(dUV, 3));
         r.outputUnits.insert(QStringLiteral("dU_v"), QStringLiteral("V"));
         r.outputs.insert(QStringLiteral("dU_percent"), roundDecimals(dUPct, 2));
         r.outputUnits.insert(QStringLiteral("dU_percent"), QStringLiteral("%"));
-        r.outputs.insert(QStringLiteral("rho_ohm_mm2_m"), rho);
+        r.outputs.insert(QStringLiteral("rho_ohm_mm2_m"), roundDecimals(rhoEff, 6));
         r.outputUnits.insert(QStringLiteral("rho_ohm_mm2_m"), QStringLiteral("Ohm*mm2/m"));
         if (dUPct > maxDropPct) {
             r.warnings.append(QStringLiteral("Voltage drop %1% exceeds profile limit %2%.")
@@ -1045,14 +1107,32 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
                               QStringLiteral("Feeder check requires both feeder_L_m and feeder_S_mm2."),
                               {hasFeederL ? QStringLiteral("feeder_S_mm2") : QStringLiteral("feeder_L_m")});
         }
+        double defaultX0 = 0.0;
+        tryReadNumber(inputs, {QStringLiteral("X0_ohm_per_km"), QStringLiteral("x0_ohm_per_km")}, &defaultX0);
+        double feederX0 = defaultX0;
+        tryReadNumber(inputs, {QStringLiteral("feeder_X0_ohm_per_km"), QStringLiteral("feeder_x0_ohm_per_km")}, &feederX0);
+        double tempC = 20.0;
+        tryReadNumber(inputs, {QStringLiteral("temp_c"), QStringLiteral("conductor_temp_c")}, &tempC);
+        const bool autoUpgradeCable = inputs.value(QStringLiteral("auto_upgrade_cable")).toBool(false);
+        double customAlpha = -1.0;
+        const bool hasCustomAlpha = tryReadNumber(inputs, {QStringLiteral("alpha_per_k")}, &customAlpha);
+        if (defaultX0 < 0.0 || feederX0 < 0.0 || tempC < -40.0 || tempC > 250.0 || (hasCustomAlpha && (customAlpha < 0.0 || customAlpha > 0.01))) {
+            return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
+                              QStringLiteral("X0_ohm_per_km >= 0 and temp_c in [-40, 250] required."));
+        }
+        auto alphaFor = [&](bool isCu) -> double {
+            return hasCustomAlpha ? customAlpha : (isCu ? 0.00393 : 0.00403);
+        };
+
         double feederRho = tmpRho;
+        bool feederIsCu = true;
         if (hasFeederL) {
             if (feederLM <= 0.0 || feederSMm2 <= 0.0) {
                 return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
                                   QStringLiteral("feeder_L_m and feeder_S_mm2 must be > 0."));
             }
             const QString feederMat = inputs.value(QStringLiteral("feeder_material")).toString(defaultMatRaw).trimmed().toLower();
-            if (!resolveRho(feederMat, &feederRho, nullptr)) {
+            if (!resolveRho(feederMat, &feederRho, &feederIsCu)) {
                 return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
                                   QStringLiteral("Unsupported feeder_material '%1'.").arg(feederMat));
             }
@@ -1068,14 +1148,15 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
             }
             return 400;
         };
+        struct CableAmpRow { double s; double cuA; };
+        static constexpr std::array<CableAmpRow, 15> kCableAmpTable = {{
+            {1.5, 15.0}, {2.5, 21.0}, {4.0, 27.0}, {6.0, 34.0}, {10.0, 50.0},
+            {16.0, 70.0}, {25.0, 85.0}, {35.0, 100.0}, {50.0, 135.0}, {70.0, 175.0},
+            {95.0, 215.0}, {120.0, 245.0}, {150.0, 280.0}, {185.0, 320.0}, {240.0, 370.0}
+        }};
         auto conservativeCableLimit = [](double sMm2, bool isCu) -> double {
-            struct Row { double s; double cuA; };
-            static constexpr std::array<Row, 11> kAmp = {{
-                {1.5, 15.0}, {2.5, 21.0}, {4.0, 27.0}, {6.0, 34.0}, {10.0, 50.0},
-                {16.0, 70.0}, {25.0, 85.0}, {35.0, 100.0}, {50.0, 135.0}, {70.0, 175.0}, {95.0, 215.0}
-            }};
             double limit = 0.0;
-            for (const Row& row : kAmp) {
+            for (const CableAmpRow& row : kCableAmpTable) {
                 if (sMm2 >= row.s - 1e-6) {
                     limit = row.cuA;
                 }
@@ -1085,8 +1166,18 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
             }
             return isCu ? limit : (limit * 0.78);
         };
+        auto pickCableSectionForAmpacity = [](double minA, bool isCu) -> double {
+            for (const CableAmpRow& row : kCableAmpTable) {
+                const double iz = isCu ? row.cuA : (row.cuA * 0.78);
+                if (iz >= minA - 1e-9) {
+                    return row.s;
+                }
+            }
+            return 240.0;
+        };
 
         double sumPInst = 0.0, sumPCalc = 0.0, sumQCalc = 0.0, maxGroupDropPct = 0.0;
+        bool allGroupsCoordinatedOk = true;
         QStringList warnings;
         QJsonArray groupDetails;
 
@@ -1141,6 +1232,8 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
             tryReadNumber(g, {QStringLiteral("cos_phi")}, &cosPhi);
             double uV = (phases == 3) ? profile.threePhaseVoltageV : profile.singlePhaseVoltageV;
             tryReadNumber(g, {QStringLiteral("U_v"), QStringLiteral("u_v")}, &uV);
+            double gX0 = defaultX0;
+            tryReadNumber(g, {QStringLiteral("X0_ohm_per_km"), QStringLiteral("x0_ohm_per_km")}, &gX0);
             const QString gMat = g.value(QStringLiteral("material")).toString(defaultMatRaw).trimmed().toLower();
             double rho = 0.0;
             bool isCu = true;
@@ -1149,23 +1242,52 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
                                   QStringLiteral("Unsupported material '%1' in groups[%2].").arg(gMat).arg(i));
             }
 
-            if (pKw <= 0.0 || lM <= 0.0 || sMm2 <= 0.0 || uV <= 0.0
+            if (pKw <= 0.0 || lM <= 0.0 || sMm2 <= 0.0 || uV <= 0.0 || gX0 < 0.0
                 || kd <= 0.0 || kd > 1.0 || cosPhi <= 0.0 || cosPhi > 1.0) {
                 return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
                                   QStringLiteral("groups[%1] (%2) parameters out of domain.").arg(i).arg(gName));
             }
 
             const double pCalc = pKw * kd;
-            const double tanPhi = std::tan(std::acos(std::clamp(cosPhi, 0.0, 1.0)));
+            const double sinPhi = std::sqrt(std::max(0.0, 1.0 - cosPhi * cosPhi));
+            const double tanPhi = (cosPhi > 1e-9) ? (sinPhi / cosPhi) : 0.0;
             const double qCalc = pCalc * tanPhi;
             const double iA = (phases == 3)
                 ? (pCalc * 1000.0) / (std::sqrt(3.0) * uV * cosPhi)
                 : (pCalc * 1000.0) / (uV * cosPhi);
+
+            double mcbOverride = 0.0;
+            const bool hasMcbOverride = tryReadNumber(g, {QStringLiteral("mcb_a")}, &mcbOverride);
+            const int mcbA = (hasMcbOverride && mcbOverride > 0.0)
+                ? static_cast<int>(std::llround(mcbOverride))
+                : pickMcbRating(iA);
+            const double origAmpLimit = conservativeCableLimit(sMm2, isCu);
+            const double requiredAmpForCoord = std::max(iA, static_cast<double>(mcbA));
+            const double recSMm2 = std::max(sMm2, pickCableSectionForAmpacity(requiredAmpForCoord, isCu));
+            const double recAmpLimit = conservativeCableLimit(recSMm2, isCu);
+
+            const bool origCoordOk = (iA <= static_cast<double>(mcbA) + 1e-9)
+                                  && (static_cast<double>(mcbA) <= origAmpLimit + 1e-9);
+            bool cableUpgraded = false;
+            double effSMm2 = sMm2;
+            double effAmpLimit = origAmpLimit;
+            bool coordOk = origCoordOk;
+            if (!origCoordOk && autoUpgradeCable && iA <= static_cast<double>(mcbA) + 1e-9) {
+                effSMm2 = recSMm2;
+                effAmpLimit = recAmpLimit;
+                cableUpgraded = (effSMm2 > sMm2 + 1e-9);
+                coordOk = (static_cast<double>(mcbA) <= effAmpLimit + 1e-9);
+            }
+            if (!coordOk) {
+                allGroupsCoordinatedOk = false;
+            }
+
+            const double rhoEff = rho * (1.0 + alphaFor(isCu) * (tempC - 20.0));
             const double factor = (phases == 3) ? std::sqrt(3.0) : 2.0;
-            const double dUV = factor * iA * (rho * lM / sMm2) * cosPhi;
+            const double dUResV = factor * iA * (rhoEff * lM / effSMm2) * cosPhi;
+            const double dUReactV = factor * iA * ((gX0 / 1000.0) * lM) * sinPhi;
+            const double dUV = dUResV + dUReactV;
             const double dUPct = (dUV / uV) * 100.0;
-            const int mcbA = pickMcbRating(iA);
-            const double ampLimit = conservativeCableLimit(sMm2, isCu);
 
             if (dUPct > maxDropPct) {
                 warnings.append(QStringLiteral("Группа %1: потеря напряжения %2% превышает предел %3%.")
@@ -1173,12 +1295,32 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
                                     .arg(roundDecimals(dUPct, 2), 0, 'f', 2)
                                     .arg(maxDropPct, 0, 'f', 2));
             }
-            if (iA > ampLimit) {
+            if (iA > effAmpLimit) {
                 warnings.append(QStringLiteral("Группа %1: расчётный ток %2 А превышает ориентировочный длительно допустимый ток жилы %3 мм2 (%4 А).")
                                     .arg(gName)
                                     .arg(roundDecimals(iA, 2), 0, 'f', 2)
-                                    .arg(sMm2, 0, 'g', 4)
-                                    .arg(roundDecimals(ampLimit, 1), 0, 'f', 1));
+                                    .arg(effSMm2, 0, 'g', 4)
+                                    .arg(roundDecimals(effAmpLimit, 1), 0, 'f', 1));
+            }
+            if (!origCoordOk) {
+                if (cableUpgraded) {
+                    warnings.append(QStringLiteral("Группа %1: сечение автоматически повышено с %2 до %3 мм2 (Iz=%4 А) для выполнения условия Ib(%5 А) <= In(%6 А) <= Iz.")
+                                        .arg(gName)
+                                        .arg(sMm2, 0, 'g', 4)
+                                        .arg(effSMm2, 0, 'g', 4)
+                                        .arg(roundDecimals(effAmpLimit, 1), 0, 'f', 1)
+                                        .arg(roundDecimals(iA, 2), 0, 'f', 2)
+                                        .arg(mcbA));
+                } else {
+                    warnings.append(QStringLiteral("Группа %1: нарушение координации защиты Ib <= In <= Iz (Ib=%2 А, In=%3 А, Iz(%4 мм2)=%5 А). Рекомендуется сечение >= %6 мм2 (Iz=%7 А).")
+                                        .arg(gName)
+                                        .arg(roundDecimals(iA, 2), 0, 'f', 2)
+                                        .arg(mcbA)
+                                        .arg(sMm2, 0, 'g', 4)
+                                        .arg(roundDecimals(origAmpLimit, 1), 0, 'f', 1)
+                                        .arg(recSMm2, 0, 'g', 4)
+                                        .arg(roundDecimals(recAmpLimit, 1), 0, 'f', 1));
+                }
             }
 
             sumPInst += pKw;
@@ -1186,7 +1328,7 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
             sumQCalc += qCalc;
             maxGroupDropPct = std::max(maxGroupDropPct, dUPct);
 
-            groupDetails.append(QJsonObject{
+            QJsonObject gd{
                 {QStringLiteral("name"), gName},
                 {QStringLiteral("phases"), phases},
                 {QStringLiteral("material"), gMat},
@@ -1195,24 +1337,52 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
                 {QStringLiteral("Q_calc_kvar"), roundDecimals(qCalc, 2)},
                 {QStringLiteral("I_a"), roundDecimals(iA, 2)},
                 {QStringLiteral("S_mm2"), sMm2},
+                {QStringLiteral("effective_S_mm2"), effSMm2},
                 {QStringLiteral("L_m"), roundDecimals(lM, 2)},
+                {QStringLiteral("dU_resistive_v"), roundDecimals(dUResV, 3)},
+                {QStringLiteral("dU_reactive_v"), roundDecimals(dUReactV, 3)},
                 {QStringLiteral("dU_v"), roundDecimals(dUV, 3)},
                 {QStringLiteral("dU_percent"), roundDecimals(dUPct, 2)},
                 {QStringLiteral("recommended_mcb_a"), mcbA},
-                {QStringLiteral("ampacity_ok"), iA <= ampLimit},
+                {QStringLiteral("cable_iz_a"), roundDecimals(effAmpLimit, 1)},
+                {QStringLiteral("recommended_s_mm2"), recSMm2},
+                {QStringLiteral("recommended_cable_iz_a"), roundDecimals(recAmpLimit, 1)},
+                {QStringLiteral("ampacity_ok"), iA <= effAmpLimit},
+                {QStringLiteral("coordination_ok"), coordOk},
+                {QStringLiteral("cable_upgraded"), cableUpgraded},
                 {QStringLiteral("drop_ok"), dUPct <= maxDropPct}
-            });
+            };
+            groupDetails.append(gd);
         }
 
         const double panelP = sumPCalc * panelSim;
         const double panelQ = sumQCalc * panelSim;
         const double panelS = std::hypot(panelP, panelQ);
         const double cosWeighted = (panelS > 1e-9) ? (panelP / panelS) : 1.0;
+        const double sinWeighted = std::sqrt(std::max(0.0, 1.0 - cosWeighted * cosWeighted));
         const double iPanel3ph = (panelS * 1000.0) / (std::sqrt(3.0) * panelUV);
+        const int mainMcbA = pickMcbRating(iPanel3ph);
         double feederDUPct = 0.0;
+        bool feederCoordOk = true;
+        double feederIz = 0.0;
+        double recFeederS = feederSMm2;
         if (hasFeederL) {
-            const double feederDUV = std::sqrt(3.0) * iPanel3ph * (feederRho * feederLM / feederSMm2) * cosWeighted;
+            const double feederRhoEff = feederRho * (1.0 + alphaFor(feederIsCu) * (tempC - 20.0));
+            const double feederDUV = std::sqrt(3.0) * iPanel3ph * feederLM
+                * ((feederRhoEff / feederSMm2) * cosWeighted + (feederX0 / 1000.0) * sinWeighted);
             feederDUPct = (feederDUV / panelUV) * 100.0;
+            feederIz = conservativeCableLimit(feederSMm2, feederIsCu);
+            recFeederS = std::max(feederSMm2, pickCableSectionForAmpacity(std::max(iPanel3ph, static_cast<double>(mainMcbA)), feederIsCu));
+            feederCoordOk = (iPanel3ph <= static_cast<double>(mainMcbA) + 1e-9)
+                         && (static_cast<double>(mainMcbA) <= feederIz + 1e-9);
+            if (!feederCoordOk) {
+                warnings.append(QStringLiteral("Вводной кабель: нарушение координации Ib(%1 А) <= In(%2 А) <= Iz(%3 мм2=%4 А). Рекомендуется сечение >= %5 мм2.")
+                                    .arg(roundDecimals(iPanel3ph, 2), 0, 'f', 2)
+                                    .arg(mainMcbA)
+                                    .arg(feederSMm2, 0, 'g', 4)
+                                    .arg(roundDecimals(feederIz, 1), 0, 'f', 1)
+                                    .arg(recFeederS, 0, 'g', 4));
+            }
         }
         const double totalWorstDrop = feederDUPct + maxGroupDropPct;
         if (totalWorstDrop > maxDropPct && maxGroupDropPct <= maxDropPct) {
@@ -1260,10 +1430,214 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
         r.outputUnits.insert(QStringLiteral("total_worst_dU_percent"), QStringLiteral("%"));
         r.outputs.insert(QStringLiteral("group_count"), static_cast<double>(groupsArr.size()));
         r.outputUnits.insert(QStringLiteral("group_count"), QStringLiteral("pcs"));
-        r.outputs.insert(QStringLiteral("recommended_main_mcb_a"), static_cast<double>(pickMcbRating(iPanel3ph)));
+        r.outputs.insert(QStringLiteral("recommended_main_mcb_a"), static_cast<double>(mainMcbA));
         r.outputUnits.insert(QStringLiteral("recommended_main_mcb_a"), QStringLiteral("A"));
         r.warnings = warnings;
-        r.details = QJsonObject{{QStringLiteral("groups"), groupDetails}};
+        QJsonObject detailsObj{
+            {QStringLiteral("groups"), groupDetails},
+            {QStringLiteral("all_groups_coordinated_ok"), allGroupsCoordinatedOk},
+            {QStringLiteral("temp_c"), tempC},
+            {QStringLiteral("X0_ohm_per_km"), defaultX0}
+        };
+        if (hasFeederL) {
+            detailsObj.insert(QStringLiteral("feeder_coordination_ok"), feederCoordOk);
+            detailsObj.insert(QStringLiteral("feeder_iz_a"), roundDecimals(feederIz, 1));
+            detailsObj.insert(QStringLiteral("recommended_feeder_s_mm2"), recFeederS);
+        }
+        r.details = detailsObj;
+        return r;
+    }
+
+    if (canonicalProc == QStringLiteral("short_circuit_phase_zero")) {
+        double lM = 0.0;
+        QString lKey;
+        AiCalcResult convErr;
+        const bool hasL = tryResolveLengthMeters(inputs, &lM, &lKey, &convErr);
+        if (!hasL && convErr.status == AiCalcStatus::OutOfDomain) {
+            convErr.procedureId = meta.id;
+            convErr.procedureVersion = meta.version;
+            convErr.calcProfileId = profile.id;
+            return convErr;
+        }
+        double sPhase = 0.0;
+        QString sKey;
+        const bool hasS = tryReadNumber(inputs, {QStringLiteral("S_mm2"), QStringLiteral("s_mm2"), QStringLiteral("S_phase_mm2")}, &sPhase, &sKey);
+        QStringList missing;
+        if (!hasL) missing.append(QStringLiteral("L_m|L_mm"));
+        if (!hasS) missing.append(QStringLiteral("S_mm2"));
+        if (!missing.isEmpty()) {
+            return failResult(AiCalcStatus::IncompleteInputs, meta, profile.id,
+                              QStringLiteral("Missing required input(s): %1.").arg(missing.join(QStringLiteral(", "))),
+                              missing);
+        }
+
+        double sPe = sPhase;
+        tryReadNumber(inputs, {QStringLiteral("S_pe_mm2"), QStringLiteral("s_pe_mm2")}, &sPe);
+        double uPhase = profile.singlePhaseVoltageV;
+        tryReadNumber(inputs, {QStringLiteral("U_phase_v"), QStringLiteral("u_phase_v")}, &uPhase);
+        double uLine = profile.threePhaseVoltageV;
+        tryReadNumber(inputs, {QStringLiteral("U_line_v"), QStringLiteral("u_line_v")}, &uLine);
+        double x0Km = 0.08;
+        tryReadNumber(inputs, {QStringLiteral("X0_ohm_per_km"), QStringLiteral("x0_ohm_per_km")}, &x0Km);
+        double tempC = 20.0;
+        tryReadNumber(inputs, {QStringLiteral("temp_c"), QStringLiteral("conductor_temp_c")}, &tempC);
+        double cFactor = 0.95;
+        tryReadNumber(inputs, {QStringLiteral("c_factor")}, &cFactor);
+        double mcbA = 0.0;
+        tryReadNumber(inputs, {QStringLiteral("mcb_a")}, &mcbA);
+        const QString curveRaw = inputs.value(QStringLiteral("mcb_curve")).toString(QStringLiteral("C")).trimmed().toUpper();
+        double kMag = 10.0;
+        if (curveRaw == QStringLiteral("B")) {
+            kMag = 5.0;
+        } else if (curveRaw == QStringLiteral("C")) {
+            kMag = 10.0;
+        } else if (curveRaw == QStringLiteral("D")) {
+            kMag = 20.0;
+        } else {
+            return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
+                              QStringLiteral("Unsupported mcb_curve '%1' (expected B, C, or D).").arg(curveRaw));
+        }
+
+        auto resolveScMat = [&](const QString& mat, double* outRho, double* outAlpha) -> bool {
+            const QString m = mat.trimmed().toLower();
+            if (m == QStringLiteral("cu") || m == QStringLiteral("copper") || m == QStringLiteral("медь")) {
+                *outRho = profile.rhoCuOhmMm2PerM;
+                *outAlpha = 0.00393;
+                return true;
+            }
+            if (m == QStringLiteral("al") || m == QStringLiteral("aluminum") || m == QStringLiteral("алюминий")) {
+                *outRho = profile.rhoAlOhmMm2PerM;
+                *outAlpha = 0.00403;
+                return true;
+            }
+            return false;
+        };
+
+        const QString matRaw = inputs.value(QStringLiteral("material")).toString(QStringLiteral("cu"));
+        const QString peMatRaw = inputs.value(QStringLiteral("pe_material")).toString(matRaw);
+        double rhoPh = 0.0, alphaPh = 0.0, rhoPe = 0.0, alphaPe = 0.0;
+        if (!resolveScMat(matRaw, &rhoPh, &alphaPh) || !resolveScMat(peMatRaw, &rhoPe, &alphaPe)) {
+            return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
+                              QStringLiteral("Unsupported conductor material (expected cu or al)."));
+        }
+        double customAlpha = 0.0;
+        if (tryReadNumber(inputs, {QStringLiteral("alpha_per_k")}, &customAlpha)) {
+            if (customAlpha < 0.0 || customAlpha > 0.01) {
+                return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
+                                  QStringLiteral("alpha_per_k must be in [0, 0.01]."));
+            }
+            alphaPh = customAlpha;
+            alphaPe = customAlpha;
+        }
+
+        if (lM <= 0.0 || sPhase <= 0.0 || sPe <= 0.0 || uPhase <= 0.0 || uLine <= 0.0
+            || x0Km < 0.0 || tempC < -40.0 || tempC > 250.0 || cFactor <= 0.5 || cFactor > 1.2 || mcbA < 0.0) {
+            return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
+                              QStringLiteral("short_circuit_phase_zero inputs out of domain."));
+        }
+
+        double rSysOhm = 0.015, xSysOhm = 0.025;
+        double trKva = 0.0, trUkPct = 4.5;
+        const bool hasTr = tryReadNumber(inputs, {QStringLiteral("transformer_kva")}, &trKva);
+        tryReadNumber(inputs, {QStringLiteral("transformer_uk_pct")}, &trUkPct);
+        QString sourceMode = QStringLiteral("default_upstream_impedance");
+        if (hasTr) {
+            if (trKva <= 0.0 || trUkPct <= 0.0 || trUkPct > 20.0) {
+                return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
+                                  QStringLiteral("transformer_kva must be > 0 and transformer_uk_pct in (0, 20]."));
+            }
+            const double zTr = (trUkPct / 100.0) * (uLine * uLine) / (trKva * 1000.0);
+            rSysOhm = zTr * 0.30;
+            xSysOhm = zTr * std::sqrt(std::max(0.0, 1.0 - 0.30 * 0.30));
+            sourceMode = QStringLiteral("transformer_uk");
+        }
+        double rSysMohm = 0.0, xSysMohm = 0.0;
+        if (tryReadNumber(inputs, {QStringLiteral("r_sys_mohm")}, &rSysMohm)) {
+            if (rSysMohm < 0.0) {
+                return failResult(AiCalcStatus::OutOfDomain, meta, profile.id, QStringLiteral("r_sys_mohm must be >= 0."));
+            }
+            rSysOhm = rSysMohm / 1000.0;
+            sourceMode = QStringLiteral("explicit_system_impedance");
+        }
+        if (tryReadNumber(inputs, {QStringLiteral("x_sys_mohm")}, &xSysMohm)) {
+            if (xSysMohm < 0.0) {
+                return failResult(AiCalcStatus::OutOfDomain, meta, profile.id, QStringLiteral("x_sys_mohm must be >= 0."));
+            }
+            xSysOhm = xSysMohm / 1000.0;
+            sourceMode = QStringLiteral("explicit_system_impedance");
+        }
+
+        const double rhoPhEff = rhoPh * (1.0 + alphaPh * (tempC - 20.0));
+        const double rhoPeEff = rhoPe * (1.0 + alphaPe * (tempC - 20.0));
+        const double rPhase = rhoPhEff * lM / sPhase;
+        const double rPe = rhoPeEff * lM / sPe;
+        const double xCable = (x0Km / 1000.0) * lM;
+
+        // Single-phase loop (phase + PE/N) and three-phase per-phase impedance
+        const double rLoop = rSysOhm + rPhase + rPe;
+        const double xLoop = xSysOhm + 2.0 * xCable;
+        const double zLoop = std::hypot(rLoop, xLoop);
+        const double iK1A = (zLoop > 1e-9) ? (cFactor * uPhase / zLoop) : 0.0;
+
+        const double r3ph = rSysOhm + rPhase;
+        const double x3ph = xSysOhm + xCable;
+        const double z3ph = std::hypot(r3ph, x3ph);
+        const double iK3A = (z3ph > 1e-9) ? (1.05 * uLine / (std::sqrt(3.0) * z3ph)) : 0.0;
+
+        AiCalcResult r;
+        r.ok = true;
+        r.status = AiCalcStatus::Ok;
+        r.procedureId = meta.id;
+        r.procedureVersion = meta.version;
+        r.calcProfileId = profile.id;
+        r.methodologySource = QStringLiteral("%1 (%2)").arg(meta.methodologySource, profile.standardRef);
+        r.roundingRule = meta.roundingRule;
+        r.resolvedInputs = {
+            AiCalcInputValue{QStringLiteral("L_m"), lM, QStringLiteral("m"),
+                             resolveSource(inputSources, QStringLiteral("L_m"), lKey, QStringLiteral("manual")), true},
+            AiCalcInputValue{QStringLiteral("S_mm2"), sPhase, QStringLiteral("mm2"),
+                             resolveSource(inputSources, QStringLiteral("S_mm2"), sKey, QStringLiteral("manual")), true},
+            AiCalcInputValue{QStringLiteral("S_pe_mm2"), sPe, QStringLiteral("mm2"), QStringLiteral("manual"), true},
+            AiCalcInputValue{QStringLiteral("temp_c"), tempC, QStringLiteral("C"), QStringLiteral("assumption"), true}
+        };
+        r.outputs.insert(QStringLiteral("R_loop_ohm"), roundDecimals(rLoop, 4));
+        r.outputUnits.insert(QStringLiteral("R_loop_ohm"), QStringLiteral("Ohm"));
+        r.outputs.insert(QStringLiteral("X_loop_ohm"), roundDecimals(xLoop, 4));
+        r.outputUnits.insert(QStringLiteral("X_loop_ohm"), QStringLiteral("Ohm"));
+        r.outputs.insert(QStringLiteral("Z_loop_ohm"), roundDecimals(zLoop, 4));
+        r.outputUnits.insert(QStringLiteral("Z_loop_ohm"), QStringLiteral("Ohm"));
+        r.outputs.insert(QStringLiteral("I_k1_a"), roundDecimals(iK1A, 1));
+        r.outputUnits.insert(QStringLiteral("I_k1_a"), QStringLiteral("A"));
+        r.outputs.insert(QStringLiteral("I_k3_a"), roundDecimals(iK3A, 1));
+        r.outputUnits.insert(QStringLiteral("I_k3_a"), QStringLiteral("A"));
+
+        QJsonObject detailsObj{
+            {QStringLiteral("source_impedance_mode"), sourceMode},
+            {QStringLiteral("r_sys_ohm"), roundDecimals(rSysOhm, 4)},
+            {QStringLiteral("x_sys_ohm"), roundDecimals(xSysOhm, 4)},
+            {QStringLiteral("mcb_curve"), curveRaw}
+        };
+        if (mcbA > 0.0) {
+            const double tripCurrentA = kMag * mcbA;
+            const double minRequiredIk1A = 1.1 * tripCurrentA;
+            const double tripRatio = iK1A / mcbA;
+            const bool tripOk = (iK1A >= minRequiredIk1A);
+            r.outputs.insert(QStringLiteral("trip_current_a"), roundDecimals(tripCurrentA, 1));
+            r.outputUnits.insert(QStringLiteral("trip_current_a"), QStringLiteral("A"));
+            r.outputs.insert(QStringLiteral("trip_ratio"), roundDecimals(tripRatio, 2));
+            r.outputUnits.insert(QStringLiteral("trip_ratio"), QStringLiteral("1"));
+            detailsObj.insert(QStringLiteral("mcb_a"), mcbA);
+            detailsObj.insert(QStringLiteral("instantaneous_trip_ok"), tripOk);
+            detailsObj.insert(QStringLiteral("min_required_ik1_a"), roundDecimals(minRequiredIk1A, 1));
+            if (!tripOk) {
+                r.warnings.append(QStringLiteral("Ток однофазного КЗ Ik1=%1 А недостаточен для гарантированного срабатывания электромагнитного расцепителя %2%3 (требуется >= %4 А).")
+                                      .arg(roundDecimals(iK1A, 1), 0, 'f', 1)
+                                      .arg(curveRaw)
+                                      .arg(mcbA, 0, 'g', 4)
+                                      .arg(roundDecimals(minRequiredIk1A, 1), 0, 'f', 1));
+            }
+        }
+        r.details = detailsObj;
         return r;
     }
 
@@ -1542,6 +1916,238 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
         return r;
     }
 
+    if (canonicalProc == QStringLiteral("duct_aerodynamics_sizing")) {
+        double lM = 0.0;
+        QString lKey;
+        AiCalcResult convErr;
+        const bool hasL = tryResolveLengthMeters(inputs, &lM, &lKey, &convErr);
+        if (!hasL && convErr.status == AiCalcStatus::OutOfDomain) {
+            convErr.procedureId = meta.id;
+            convErr.procedureVersion = meta.version;
+            convErr.calcProfileId = profile.id;
+            return convErr;
+        }
+        double qM3h = 0.0, qM3s = 0.0, qLs = 0.0;
+        QString qKey;
+        const bool hasQh = tryReadNumber(inputs, {QStringLiteral("Q_m3h"), QStringLiteral("q_m3h")}, &qM3h, &qKey);
+        const bool hasQs = tryReadNumber(inputs, {QStringLiteral("Q_m3s"), QStringLiteral("q_m3s")}, &qM3s, &qKey);
+        const bool hasQl = tryReadNumber(inputs, {QStringLiteral("Q_ls"), QStringLiteral("q_ls")}, &qLs, &qKey);
+        QStringList missing;
+        if (!hasL) missing.append(QStringLiteral("L_m|L_mm"));
+        if (!hasQh && !hasQs && !hasQl) missing.append(QStringLiteral("Q_m3h|Q_m3s|Q_ls"));
+        if (!missing.isEmpty()) {
+            return failResult(AiCalcStatus::IncompleteInputs, meta, profile.id,
+                              QStringLiteral("Missing required input(s): %1.").arg(missing.join(QStringLiteral(", "))),
+                              missing);
+        }
+        const double flowM3s = hasQs ? qM3s : (hasQh ? (qM3h / 3600.0) : (qLs / 1000.0));
+        if (lM <= 0.0 || flowM3s <= 0.0) {
+            return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
+                              QStringLiteral("Duct length L_m and airflow must be > 0."));
+        }
+
+        const QString shapeRaw = inputs.value(QStringLiteral("shape")).toString(QStringLiteral("round")).trimmed().toLower();
+        const bool isRound = (shapeRaw == QStringLiteral("round") || shapeRaw == QStringLiteral("circular") || shapeRaw == QStringLiteral("круглый"));
+        const bool isRect = (shapeRaw == QStringLiteral("rectangular") || shapeRaw == QStringLiteral("rect") || shapeRaw == QStringLiteral("прямоугольный"));
+        if (!isRound && !isRect) {
+            return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
+                              QStringLiteral("Unsupported duct shape '%1' (expected round or rectangular).").arg(shapeRaw));
+        }
+
+        double maxVel = 6.0, maxUnitLoss = 1.5, roughnessMm = 0.1, airTempC = 20.0;
+        double localFactor = 1.3, zetaLocal = 0.0, aspectRatio = 1.5;
+        tryReadNumber(inputs, {QStringLiteral("max_velocity_ms")}, &maxVel);
+        tryReadNumber(inputs, {QStringLiteral("max_unit_loss_pa_m"), QStringLiteral("max_unit_head_loss_pa_m")}, &maxUnitLoss);
+        tryReadNumber(inputs, {QStringLiteral("roughness_mm")}, &roughnessMm);
+        tryReadNumber(inputs, {QStringLiteral("air_temp_c")}, &airTempC);
+        const bool hasLocalFactor = tryReadNumber(inputs, {QStringLiteral("local_loss_factor")}, &localFactor);
+        const bool hasZeta = tryReadNumber(inputs, {QStringLiteral("zeta_local")}, &zetaLocal);
+        tryReadNumber(inputs, {QStringLiteral("aspect_ratio")}, &aspectRatio);
+        if (maxVel <= 0.0 || maxVel > 30.0 || maxUnitLoss <= 0.0 || roughnessMm < 0.0 || roughnessMm > 10.0
+            || airTempC < -40.0 || airTempC > 200.0 || localFactor < 1.0 || localFactor > 10.0
+            || zetaLocal < 0.0 || aspectRatio < 1.0 || aspectRatio > 6.0) {
+            return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
+                              QStringLiteral("duct_aerodynamics_sizing parameters out of domain."));
+        }
+
+        // Ideal gas dry air density & Sutherland/linear kinematic viscosity approximation
+        const double tempK = 273.15 + airTempC;
+        const double rhoAir = 353.0 / tempK;
+        const double muAir = 1.716e-5 * std::pow(tempK / 273.15, 1.5) * (273.15 + 110.4) / (tempK + 110.4);
+        const double nuAir = muAir / rhoAir;
+
+        auto evalDuct = [&](double areaM2, double dhM, double* outV, double* outRe, double* outLambda, double* outR, double* outPd) {
+            const double v = flowM3s / areaM2;
+            const double re = (v * dhM) / std::max(1e-12, nuAir);
+            const double relRough = (roughnessMm / 1000.0) / std::max(1e-6, dhM);
+            const double lam = (re < 2300.0)
+                ? (64.0 / std::max(1.0, re))
+                : (0.11 * std::pow(relRough + 68.0 / re, 0.25));
+            const double pd = 0.5 * rhoAir * v * v;
+            const double unitLoss = (lam / std::max(1e-6, dhM)) * pd;
+            *outV = v; *outRe = re; *outLambda = lam; *outR = unitLoss; *outPd = pd;
+        };
+
+        double selAreaM2 = 0.0, selDhM = 0.0, selDeqM = 0.0;
+        double selDMm = 0.0, selWMm = 0.0, selHMm = 0.0;
+        double vMs = 0.0, reNum = 0.0, lam = 0.0, unitLossPaM = 0.0, dynPressPa = 0.0;
+        bool constraintsMet = true;
+
+        if (isRound) {
+            double fixedDMm = 0.0;
+            const bool hasFixedD = tryReadNumber(inputs, {QStringLiteral("fixed_diameter_mm"), QStringLiteral("D_mm")}, &fixedDMm);
+            if (hasFixedD) {
+                if (fixedDMm <= 0.0) {
+                    return failResult(AiCalcStatus::OutOfDomain, meta, profile.id, QStringLiteral("fixed_diameter_mm must be > 0."));
+                }
+                selDMm = fixedDMm;
+                selDhM = selDMm / 1000.0;
+                selDeqM = selDhM;
+                selAreaM2 = kPi * selDhM * selDhM * 0.25;
+                evalDuct(selAreaM2, selDhM, &vMs, &reNum, &lam, &unitLossPaM, &dynPressPa);
+                constraintsMet = (vMs <= maxVel && unitLossPaM <= maxUnitLoss);
+            } else {
+                static constexpr std::array<int, 22> kRoundDucts = {
+                    100, 125, 160, 200, 250, 315, 355, 400, 450, 500, 560,
+                    630, 710, 800, 900, 1000, 1120, 1250, 1400, 1600, 1800, 2000
+                };
+                bool found = false;
+                for (int dMm : kRoundDucts) {
+                    const double dM = static_cast<double>(dMm) / 1000.0;
+                    const double area = kPi * dM * dM * 0.25;
+                    double v = 0, re = 0, l = 0, rLoss = 0, pd = 0;
+                    evalDuct(area, dM, &v, &re, &l, &rLoss, &pd);
+                    selDMm = dMm; selDhM = dM; selDeqM = dM; selAreaM2 = area;
+                    vMs = v; reNum = re; lam = l; unitLossPaM = rLoss; dynPressPa = pd;
+                    if (v <= maxVel && rLoss <= maxUnitLoss) {
+                        found = true;
+                        break;
+                    }
+                }
+                constraintsMet = found;
+            }
+        } else {
+            double fixedW = 0.0, fixedH = 0.0;
+            const bool hasFixedW = tryReadNumber(inputs, {QStringLiteral("fixed_width_mm")}, &fixedW);
+            const bool hasFixedH = tryReadNumber(inputs, {QStringLiteral("fixed_height_mm")}, &fixedH);
+            if (hasFixedW != hasFixedH) {
+                return failResult(AiCalcStatus::IncompleteInputs, meta, profile.id,
+                                  QStringLiteral("Rectangular fixed duct requires both fixed_width_mm and fixed_height_mm."),
+                                  {hasFixedW ? QStringLiteral("fixed_height_mm") : QStringLiteral("fixed_width_mm")});
+            }
+            if (hasFixedW) {
+                if (fixedW <= 0.0 || fixedH <= 0.0) {
+                    return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
+                                      QStringLiteral("fixed_width_mm and fixed_height_mm must be > 0."));
+                }
+                selWMm = fixedW; selHMm = fixedH;
+                const double aM = selWMm / 1000.0, bM = selHMm / 1000.0;
+                selAreaM2 = aM * bM;
+                selDhM = (2.0 * aM * bM) / (aM + bM);
+                selDeqM = 1.30 * std::pow(aM * bM, 0.625) / std::pow(aM + bM, 0.25);
+                evalDuct(selAreaM2, selDhM, &vMs, &reNum, &lam, &unitLossPaM, &dynPressPa);
+                constraintsMet = (vMs <= maxVel && unitLossPaM <= maxUnitLoss);
+            } else {
+                static constexpr std::array<int, 19> kRectSides = {
+                    100, 150, 200, 250, 300, 350, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1400, 1600, 1800, 2000
+                };
+                double bestArea = 1e18;
+                bool found = false;
+                for (int hMm : kRectSides) {
+                    for (int wMm : kRectSides) {
+                        if (wMm < hMm) continue;
+                        const double ratio = static_cast<double>(wMm) / static_cast<double>(hMm);
+                        if (ratio > aspectRatio * 1.25 + 1e-6) continue;
+                        const double aM = static_cast<double>(wMm) / 1000.0;
+                        const double bM = static_cast<double>(hMm) / 1000.0;
+                        const double area = aM * bM;
+                        if (area >= bestArea) continue;
+                        const double dh = (2.0 * aM * bM) / (aM + bM);
+                        double v = 0, re = 0, l = 0, rLoss = 0, pd = 0;
+                        evalDuct(area, dh, &v, &re, &l, &rLoss, &pd);
+                        if (v <= maxVel && rLoss <= maxUnitLoss) {
+                            bestArea = area;
+                            selWMm = wMm; selHMm = hMm; selAreaM2 = area; selDhM = dh;
+                            selDeqM = 1.30 * std::pow(aM * bM, 0.625) / std::pow(aM + bM, 0.25);
+                            vMs = v; reNum = re; lam = l; unitLossPaM = rLoss; dynPressPa = pd;
+                            found = true;
+                        }
+                    }
+                }
+                if (!found) {
+                    const double aM = 2.0, bM = 2.0;
+                    selWMm = 2000.0; selHMm = 2000.0; selAreaM2 = aM * bM;
+                    selDhM = 2.0; selDeqM = 1.30 * std::pow(aM * bM, 0.625) / std::pow(aM + bM, 0.25);
+                    evalDuct(selAreaM2, selDhM, &vMs, &reNum, &lam, &unitLossPaM, &dynPressPa);
+                }
+                constraintsMet = found;
+            }
+        }
+
+        const double frictionLossPa = unitLossPaM * lM;
+        const double localLossPa = (hasZeta && !hasLocalFactor)
+            ? (zetaLocal * dynPressPa)
+            : (frictionLossPa * (localFactor - 1.0) + zetaLocal * dynPressPa);
+        const double totalLossPa = frictionLossPa + localLossPa;
+
+        AiCalcResult r;
+        r.ok = true;
+        r.status = AiCalcStatus::Ok;
+        r.procedureId = meta.id;
+        r.procedureVersion = meta.version;
+        r.calcProfileId = profile.id;
+        r.methodologySource = meta.methodologySource;
+        r.roundingRule = meta.roundingRule;
+        r.resolvedInputs = {
+            AiCalcInputValue{QStringLiteral("Q_m3h"), flowM3s * 3600.0, QStringLiteral("m3/h"), QStringLiteral("manual"), true},
+            AiCalcInputValue{QStringLiteral("L_m"), lM, QStringLiteral("m"),
+                             resolveSource(inputSources, QStringLiteral("L_m"), lKey, QStringLiteral("manual")), true},
+            AiCalcInputValue{QStringLiteral("air_temp_c"), airTempC, QStringLiteral("C"), QStringLiteral("assumption"), true}
+        };
+        if (isRound) {
+            r.outputs.insert(QStringLiteral("selected_diameter_mm"), selDMm);
+            r.outputUnits.insert(QStringLiteral("selected_diameter_mm"), QStringLiteral("mm"));
+        } else {
+            r.outputs.insert(QStringLiteral("selected_width_mm"), selWMm);
+            r.outputUnits.insert(QStringLiteral("selected_width_mm"), QStringLiteral("mm"));
+            r.outputs.insert(QStringLiteral("selected_height_mm"), selHMm);
+            r.outputUnits.insert(QStringLiteral("selected_height_mm"), QStringLiteral("mm"));
+            r.outputs.insert(QStringLiteral("equivalent_diameter_mm"), roundDecimals(selDeqM * 1000.0, 1));
+            r.outputUnits.insert(QStringLiteral("equivalent_diameter_mm"), QStringLiteral("mm"));
+            r.outputs.insert(QStringLiteral("hydraulic_diameter_mm"), roundDecimals(selDhM * 1000.0, 1));
+            r.outputUnits.insert(QStringLiteral("hydraulic_diameter_mm"), QStringLiteral("mm"));
+        }
+        r.outputs.insert(QStringLiteral("area_m2"), roundDecimals(selAreaM2, 4));
+        r.outputUnits.insert(QStringLiteral("area_m2"), QStringLiteral("m2"));
+        r.outputs.insert(QStringLiteral("velocity_ms"), roundDecimals(vMs, 2));
+        r.outputUnits.insert(QStringLiteral("velocity_ms"), QStringLiteral("m/s"));
+        r.outputs.insert(QStringLiteral("reynolds"), roundDecimals(reNum, 0));
+        r.outputUnits.insert(QStringLiteral("reynolds"), QStringLiteral("1"));
+        r.outputs.insert(QStringLiteral("friction_factor"), roundDecimals(lam, 4));
+        r.outputUnits.insert(QStringLiteral("friction_factor"), QStringLiteral("1"));
+        r.outputs.insert(QStringLiteral("dynamic_pressure_pa"), roundDecimals(dynPressPa, 2));
+        r.outputUnits.insert(QStringLiteral("dynamic_pressure_pa"), QStringLiteral("Pa"));
+        r.outputs.insert(QStringLiteral("unit_pressure_loss_pa_m"), roundDecimals(unitLossPaM, 2));
+        r.outputUnits.insert(QStringLiteral("unit_pressure_loss_pa_m"), QStringLiteral("Pa/m"));
+        r.outputs.insert(QStringLiteral("friction_loss_pa"), roundDecimals(frictionLossPa, 2));
+        r.outputUnits.insert(QStringLiteral("friction_loss_pa"), QStringLiteral("Pa"));
+        r.outputs.insert(QStringLiteral("local_loss_pa"), roundDecimals(localLossPa, 2));
+        r.outputUnits.insert(QStringLiteral("local_loss_pa"), QStringLiteral("Pa"));
+        r.outputs.insert(QStringLiteral("total_pressure_loss_pa"), roundDecimals(totalLossPa, 2));
+        r.outputUnits.insert(QStringLiteral("total_pressure_loss_pa"), QStringLiteral("Pa"));
+        if (!constraintsMet) {
+            r.warnings.append(QStringLiteral("Ограничения скорости (%1 м/с) или удельных потерь (%2 Па/м) превышены.")
+                                  .arg(maxVel, 0, 'f', 1).arg(maxUnitLoss, 0, 'f', 2));
+        }
+        r.details = QJsonObject{
+            {QStringLiteral("shape"), isRound ? QStringLiteral("round") : QStringLiteral("rectangular")},
+            {QStringLiteral("constraints_met"), constraintsMet},
+            {QStringLiteral("air_density_kg_m3"), roundDecimals(rhoAir, 3)},
+            {QStringLiteral("roughness_mm"), roughnessMm}
+        };
+        return r;
+    }
+
     if (canonicalProc == QStringLiteral("preliminary_structural_sizing")) {
         const QString elemArg = inputs.value(QStringLiteral("element_type")).toString().trimmed().toLower();
         QString inferredElem;
@@ -1627,57 +2233,114 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
             }
             double defRatio = 250.0, gammaC = 0.95, gammaF = 1.15;
             double ryMpa = (bMat == QStringLiteral("steel")) ? 240.0 : 13.0;
+            double rsMpa = (bMat == QStringLiteral("steel")) ? (0.58 * ryMpa) : 1.6;
             tryReadNumber(inputs, {QStringLiteral("deflection_limit_ratio")}, &defRatio);
             tryReadNumber(inputs, {QStringLiteral("ry_mpa")}, &ryMpa);
+            tryReadNumber(inputs, {QStringLiteral("rs_mpa"), QStringLiteral("shear_limit_mpa")}, &rsMpa);
             tryReadNumber(inputs, {QStringLiteral("gamma_c")}, &gammaC);
             tryReadNumber(inputs, {QStringLiteral("gamma_f")}, &gammaF);
-            if (defRatio < 100.0 || defRatio > 1000.0 || ryMpa <= 0.0 || gammaC <= 0.5 || gammaC > 1.1 || gammaF < 1.0 || gammaF > 1.5) {
+            if (defRatio < 100.0 || defRatio > 1000.0 || ryMpa <= 0.0 || rsMpa <= 0.0 || gammaC <= 0.5 || gammaC > 1.1 || gammaF < 1.0 || gammaF > 1.5) {
                 return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
                                   QStringLiteral("Beam design factors out of domain."));
             }
 
+            const QString supportRaw = inputs.value(QStringLiteral("support_condition")).toString(QStringLiteral("simply_supported")).trimmed().toLower();
+            int spanCount = 1;
+            double spanCountVal = (supportRaw == QStringLiteral("multi_span")) ? 2.0 : 1.0;
+            tryReadNumber(inputs, {QStringLiteral("span_count")}, &spanCountVal);
+            spanCount = static_cast<int>(std::llround(spanCountVal));
+
+            double cMq = 1.0 / 8.0, cMp = 1.0 / 4.0;
+            double cQq = 0.5, cQp = 0.5;
+            double cFq = 5.0 / 384.0, cFp = 1.0 / 48.0;
+            QString canonicalSupport = supportRaw;
+            if (supportRaw == QStringLiteral("simply_supported") || supportRaw == QStringLiteral("pinned")) {
+                canonicalSupport = QStringLiteral("simply_supported");
+                spanCount = 1;
+            } else if (supportRaw == QStringLiteral("cantilever")) {
+                canonicalSupport = QStringLiteral("cantilever");
+                spanCount = 1;
+                cMq = 0.5; cMp = 1.0;
+                cQq = 1.0; cQp = 1.0;
+                cFq = 1.0 / 8.0; cFp = 1.0 / 3.0;
+            } else if (supportRaw == QStringLiteral("fixed_fixed") || supportRaw == QStringLiteral("fixed")) {
+                canonicalSupport = QStringLiteral("fixed_fixed");
+                spanCount = 1;
+                cMq = 1.0 / 12.0; cMp = 1.0 / 8.0;
+                cQq = 0.5; cQp = 0.5;
+                cFq = 1.0 / 384.0; cFp = 1.0 / 192.0;
+            } else if (supportRaw == QStringLiteral("fixed_pinned") || supportRaw == QStringLiteral("propped_cantilever")) {
+                canonicalSupport = QStringLiteral("fixed_pinned");
+                spanCount = 1;
+                cMq = 1.0 / 8.0; cMp = 3.0 / 16.0;
+                cQq = 5.0 / 8.0; cQp = 11.0 / 16.0;
+                cFq = 1.0 / 185.0; cFp = 1.0 / 107.0;
+            } else if (supportRaw == QStringLiteral("multi_span") || supportRaw == QStringLiteral("continuous")) {
+                canonicalSupport = QStringLiteral("multi_span");
+                if (spanCount != 2 && spanCount != 3) {
+                    return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
+                                      QStringLiteral("multi_span beam requires span_count in {2, 3}."));
+                }
+                if (spanCount == 2) {
+                    cMq = 1.0 / 8.0; cMp = 3.0 / 16.0;
+                    cQq = 5.0 / 8.0; cQp = 11.0 / 16.0;
+                    cFq = 1.0 / 185.0; cFp = 0.015;
+                } else {
+                    cMq = 0.10; cMp = 0.175;
+                    cQq = 0.60; cQp = 0.675;
+                    cFq = 0.0069; cFp = 0.012;
+                }
+            } else {
+                return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
+                                  QStringLiteral("Unsupported support_condition '%1' (expected simply_supported, cantilever, fixed_fixed, fixed_pinned, or multi_span).").arg(supportRaw));
+            }
+
             const double eMpa = (bMat == QStringLiteral("steel")) ? 206000.0 : 10000.0;
-            const double mMaxKnm = (qKnM * spanM * spanM / 8.0) + (pKn * spanM / 4.0);
-            const double qMaxKn = (qKnM * spanM * 0.5) + (pKn * 0.5);
+            const double mMaxKnm = (cMq * qKnM * spanM * spanM) + (cMp * pKn * spanM);
+            const double qMaxKn = (cQq * qKnM * spanM) + (cQp * pKn);
             const double wReqCm3 = (mMaxKnm * 1000.0) / (ryMpa * gammaC);
             const double qNormNm = (qKnM / gammaF) * 1000.0;
             const double pNormN = (pKn / gammaF) * 1000.0;
             const double ePa = eMpa * 1e6;
             const double fLimM = spanM / defRatio;
-            const double deltaNumM4 = (5.0 * qNormNm * std::pow(spanM, 4) / (384.0 * ePa))
-                                    + (pNormN * std::pow(spanM, 3) / (48.0 * ePa));
+            const double deltaNumM4 = (cFq * qNormNm * std::pow(spanM, 4) / ePa)
+                                    + (cFp * pNormN * std::pow(spanM, 3) / ePa);
             const double iReqCm4 = (deltaNumM4 / fLimM) * 1e8;
 
             QString designation;
             double wxCm3 = 0.0, ixCm4 = 0.0, widthMm = 0.0, heightMm = 0.0, massKgM = 0.0;
+            double shearStressMpa = 0.0;
+            const double shearAllowMpa = rsMpa * gammaC;
             if (bMat == QStringLiteral("steel")) {
-                struct SteelBeam { const char16_t* name; double wCm3; double iCm4; double hMm; double bMm; double kgM; };
+                struct SteelBeam { const char16_t* name; double wCm3; double iCm4; double hMm; double bMm; double twMm; double kgM; };
                 static constexpr std::array<SteelBeam, 14> kIBeams = {{
-                    {u"10Б1", 34.2, 171.0, 100, 55, 8.1}, {u"12Б1", 51.3, 308.0, 120, 64, 10.4},
-                    {u"14Б1", 72.1, 505.0, 140, 73, 12.9}, {u"16Б1", 98.7, 789.0, 160, 82, 15.8},
-                    {u"18Б1", 131.0, 1180.0, 180, 91, 18.8}, {u"20Б1", 184.0, 1840.0, 200, 100, 21.3},
-                    {u"23Б1", 252.0, 2900.0, 230, 110, 25.8}, {u"25Б1", 307.0, 3840.0, 248, 124, 25.7},
-                    {u"30Б1", 464.0, 6950.0, 296, 149, 32.9}, {u"35Б1", 652.0, 11410.0, 346, 174, 41.2},
-                    {u"40Б1", 894.0, 17870.0, 392, 199, 51.8}, {u"45Б1", 1182.0, 26590.0, 443, 199, 59.8},
-                    {u"50Б1", 1545.0, 38620.0, 492, 200, 73.0}, {u"60Б1", 2425.0, 72740.0, 596, 199, 94.6}
+                    {u"10Б1", 34.2, 171.0, 100, 55, 4.1, 8.1}, {u"12Б1", 51.3, 308.0, 120, 64, 4.4, 10.4},
+                    {u"14Б1", 72.1, 505.0, 140, 73, 4.7, 12.9}, {u"16Б1", 98.7, 789.0, 160, 82, 5.0, 15.8},
+                    {u"18Б1", 131.0, 1180.0, 180, 91, 5.3, 18.8}, {u"20Б1", 184.0, 1840.0, 200, 100, 5.6, 21.3},
+                    {u"23Б1", 252.0, 2900.0, 230, 110, 5.8, 25.8}, {u"25Б1", 307.0, 3840.0, 248, 124, 5.0, 25.7},
+                    {u"30Б1", 464.0, 6950.0, 296, 149, 5.5, 32.9}, {u"35Б1", 652.0, 11410.0, 346, 174, 6.0, 41.2},
+                    {u"40Б1", 894.0, 17870.0, 392, 199, 6.5, 51.8}, {u"45Б1", 1182.0, 26590.0, 443, 199, 7.6, 59.8},
+                    {u"50Б1", 1545.0, 38620.0, 492, 200, 8.8, 73.0}, {u"60Б1", 2425.0, 72740.0, 596, 199, 10.6, 94.6}
                 }};
                 bool found = false;
                 for (const SteelBeam& sb : kIBeams) {
-                    if (sb.wCm3 >= wReqCm3 && sb.iCm4 >= iReqCm4) {
+                    const double tauMpa = (qMaxKn * 1000.0) / (sb.hMm * sb.twMm);
+                    if (sb.wCm3 >= wReqCm3 && sb.iCm4 >= iReqCm4 && tauMpa <= shearAllowMpa) {
                         designation = QStringView(sb.name).toString();
                         wxCm3 = sb.wCm3;
                         ixCm4 = sb.iCm4;
                         heightMm = sb.hMm;
                         widthMm = sb.bMm;
                         massKgM = sb.kgM;
+                        shearStressMpa = tauMpa;
                         found = true;
                         break;
                     }
                 }
                 if (!found) {
                     return failResult(AiCalcStatus::OutOfDomain, meta, profile.id,
-                                      QStringLiteral("Required beam section (W=%1 cm3, I=%2 cm4) exceeds 60B1 I-beam catalog.")
-                                          .arg(wReqCm3, 0, 'f', 1).arg(iReqCm4, 0, 'f', 0));
+                                      QStringLiteral("Required beam section (W=%1 cm3, I=%2 cm4, Q=%3 kN) exceeds 60B1 I-beam catalog.")
+                                          .arg(wReqCm3, 0, 'f', 1).arg(iReqCm4, 0, 'f', 0).arg(qMaxKn, 0, 'f', 1));
                 }
             } else {
                 struct RectSec { double b; double h; };
@@ -1689,12 +2352,14 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
                 for (const RectSec& rs : kTimberBeams) {
                     const double w = (rs.b * rs.h * rs.h / 6.0) / 1000.0;
                     const double ix = (rs.b * rs.h * rs.h * rs.h / 12.0) / 10000.0;
-                    if (w >= wReqCm3 && ix >= iReqCm4) {
+                    const double tauMpa = 1.5 * (qMaxKn * 1000.0) / (rs.b * rs.h);
+                    if (w >= wReqCm3 && ix >= iReqCm4 && tauMpa <= shearAllowMpa) {
                         designation = QStringLiteral("%1x%2").arg(static_cast<int>(rs.b)).arg(static_cast<int>(rs.h));
                         wxCm3 = w;
                         ixCm4 = ix;
                         widthMm = rs.b;
                         heightMm = rs.h;
+                        shearStressMpa = tauMpa;
                         found = true;
                         break;
                     }
@@ -1725,6 +2390,10 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
             r.outputUnits.insert(QStringLiteral("section_height_mm"), QStringLiteral("mm"));
             r.outputs.insert(QStringLiteral("strength_utilization"), roundDecimals(wReqCm3 / wxCm3, 3));
             r.outputUnits.insert(QStringLiteral("strength_utilization"), QStringLiteral("1"));
+            r.outputs.insert(QStringLiteral("shear_stress_mpa"), roundDecimals(shearStressMpa, 2));
+            r.outputUnits.insert(QStringLiteral("shear_stress_mpa"), QStringLiteral("MPa"));
+            r.outputs.insert(QStringLiteral("shear_utilization"), roundDecimals(shearStressMpa / shearAllowMpa, 3));
+            r.outputUnits.insert(QStringLiteral("shear_utilization"), QStringLiteral("1"));
             r.outputs.insert(QStringLiteral("deflection_utilization"), roundDecimals(iReqCm4 / ixCm4, 3));
             r.outputUnits.insert(QStringLiteral("deflection_utilization"), QStringLiteral("1"));
             if (massKgM > 0.0) {
@@ -1734,9 +2403,12 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
             r.details = QJsonObject{
                 {QStringLiteral("element_type"), QStringLiteral("beam")},
                 {QStringLiteral("beam_material"), bMat},
+                {QStringLiteral("support_condition"), canonicalSupport},
+                {QStringLiteral("span_count"), spanCount},
                 {QStringLiteral("profile_designation"), designation},
                 {QStringLiteral("W_provided_cm3"), roundDecimals(wxCm3, 1)},
-                {QStringLiteral("I_provided_cm4"), roundDecimals(ixCm4, 1)}
+                {QStringLiteral("I_provided_cm4"), roundDecimals(ixCm4, 1)},
+                {QStringLiteral("shear_ok"), shearStressMpa <= shearAllowMpa}
             };
             return r;
         }
