@@ -878,6 +878,43 @@ bool AiPdfDocumentReader::ensurePdfRuntime(QString *errOut)
     return true;
 }
 
+QList<AiPdfTextFragment> AiPdfDocumentReader::extractTextLayer(QPdfDocument &pdf,
+                                                               int pageIndex0,
+                                                               const QString &documentSha256,
+                                                               int rotationDegrees,
+                                                               bool *approximateOut)
+{
+    QList<AiPdfTextFragment> out;
+    const QSizeF ptSize = pdf.pagePointSize(pageIndex0);
+    const QPdfSelection allText = pdf.getAllText(pageIndex0);
+    if (allText.text().trimmed().isEmpty()) return out;
+    PdfWordLocator locator(pdf, pageIndex0);
+    QList<LayoutCell> words;
+    for (const PdfWord &w : locator.locate(allText)) {
+        QRectF r = w.rect;
+        if (r.width() <= 0.0) r.setWidth(0.1);
+        if (r.height() <= 0.0) r.setHeight(0.1);
+        words.append(LayoutCell{w.text, r, int(w.text.size())});
+    }
+    if (approximateOut) *approximateOut = locator.approximate();
+    for (const LayoutRow &row : groupRows(words)) {
+        for (const LayoutCell &cell : mergeRowWords(row)) {
+            AiPdfTextFragment f;
+            f.text = cell.text;
+            f.source = QStringLiteral("text_layer");
+            f.region.documentSha256 = documentSha256;
+            f.region.pageNumber = pageIndex0 + 1;
+            f.region.rotationDegrees = rotationDegrees;
+            f.region.pageWidthPt = ptSize.width();
+            f.region.pageHeightPt = ptSize.height();
+            f.region.normalizedRect = pagePointToNormalized(cell.rect, ptSize);
+            if (f.region.normalizedRect.isEmpty()) f.region.normalizedRect = QRectF(0.0, 0.0, 1.0, 1.0);
+            out.append(f);
+        }
+    }
+    return out;
+}
+
 QJsonArray AiPdfDocumentReader::reconstructTables(const QList<AiPdfTextFragment> &fragments)
 {
     QJsonArray out;
@@ -1293,39 +1330,14 @@ bool AiPdfDocumentReader::readPdf(const AiPdfReadRequest &req, AiPdfReadResult &
 
         // 1. Text layer: locate words, group them into rows and split rows into cells by gaps
         QList<AiPdfTextFragment> textLayerFrags;
-        const QPdfSelection allText = pdf.getAllText(pageIdx);
-        if (!allText.text().trimmed().isEmpty()) {
-            PdfWordLocator locator(pdf, pageIdx);
-            QList<LayoutCell> words;
-            for (const PdfWord &w : locator.locate(allText)) {
-                QRectF r = w.rect;
-                if (r.width() <= 0.0) r.setWidth(0.1);
-                if (r.height() <= 0.0) r.setHeight(0.1);
-                words.append(LayoutCell{w.text, r, int(w.text.size())});
-            }
-            if (locator.approximate()) {
-                pc.limitations.append(QStringLiteral("page_%1_word_positions_approximate").arg(pc.pageNumber));
-                out.limitations.append(QStringLiteral("Страница %1: положение части слов оценено приближённо; "
-                                                      "границы столбцов проверьте по изображению.").arg(pc.pageNumber));
-            }
-            for (const LayoutRow &row : groupRows(words)) {
-                for (const LayoutCell &cell : mergeRowWords(row)) {
-                    QRectF norm = pagePointToNormalized(cell.rect, ptSize);
-                    if (norm.isEmpty()) norm = QRectF(0.0, 0.0, 1.0, 1.0);
-                    if (!cropNorm.isEmpty() && norm.intersected(cropNorm).isEmpty()) continue;
-                    AiPdfTextFragment f;
-                    f.text = cell.text;
-                    f.source = QStringLiteral("text_layer");
-                    f.uncertain = false;
-                    f.region.documentSha256 = out.documentSha256;
-                    f.region.pageNumber = pc.pageNumber;
-                    f.region.rotationDegrees = pc.rotationDegrees;
-                    f.region.pageWidthPt = ptSize.width();
-                    f.region.pageHeightPt = ptSize.height();
-                    f.region.normalizedRect = norm;
-                    textLayerFrags.append(f);
-                }
-            }
+        bool approximate = false;
+        for (const AiPdfTextFragment &f : extractTextLayer(pdf, pageIdx, out.documentSha256, pc.rotationDegrees, &approximate)) {
+            if (cropNorm.isEmpty() || !f.region.normalizedRect.intersected(cropNorm).isEmpty()) textLayerFrags.append(f);
+        }
+        if (approximate) {
+            pc.limitations.append(QStringLiteral("page_%1_word_positions_approximate").arg(pc.pageNumber));
+            out.limitations.append(QStringLiteral("Страница %1: положение части слов оценено приближённо; "
+                                                  "границы столбцов проверьте по изображению.").arg(pc.pageNumber));
         }
         pc.hasTextLayer = !textLayerFrags.isEmpty();
 

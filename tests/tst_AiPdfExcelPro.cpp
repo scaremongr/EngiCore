@@ -17,10 +17,12 @@
 #include <QPdfWriter>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
+#include <atomic>
 #include <functional>
 
 #include "AiCadOfficeEngine.h"
 #include "AiHostBridge.h"
+#include "AiToolCancellation.h"
 #include "documents/AiPdfDocumentReader.h"
 
 // Wave 4 Stream 5: PDF intelligence, vector PDF -> DXF, Excel and volume deliverables.
@@ -187,6 +189,29 @@ void drawGostStamp(MmPdf &p, double pageW, double pageH)
     p.text(x + 100, y + 48, "1:100", 2.5);
 }
 
+/// One A3 sheet of a plan. The size text and the circular node differ between revisions.
+void drawPlanSheet(MmPdf &p, int sheet, const QString &dimension, double nodeX, int sheetsTotal)
+{
+    p.rect(20, 5, 395, 287, 0.5);
+    for (int i = 0; i <= 6; ++i) p.line(50 + i * 30, 40, 50 + i * 30, 160, 0.35);
+    for (int i = 0; i <= 4; ++i) p.line(50, 40 + i * 30, 230, 40 + i * 30, 0.35);
+    p.text(130, 36, dimension, 3.5);
+    p.painter().setPen(QPen(Qt::black, 0.5));
+    p.painter().setBrush(Qt::NoBrush);
+    p.painter().drawEllipse(QPointF(nodeX, 200), 8, 8);
+    p.text(60, 230, QStringLiteral("Лист чертежа номер %1, участок %2").arg(sheet).arg(sheet * 7), 3.0);
+    p.text(60, 240 + sheet * 4, QStringLiteral("Примечание к участку %1").arg(QChar(0x0410 + sheet)), 3.0);
+    const double x = 415 - 185, y = 292 - 55;
+    p.rect(x, y, 185, 55, 0.5);
+    p.text(x + 95, y + 8, "2027-15-АР.С1", 5.0);
+    p.text(x + 137, y + 24, "Стадия", 1.8);
+    p.text(x + 153, y + 24, "Лист", 1.8);
+    p.text(x + 169, y + 24, "Листов", 1.8);
+    p.text(x + 141, y + 33, "Р", 2.5);
+    p.text(x + 157, y + 33, QString::number(sheet), 2.5);
+    p.text(x + 172, y + 33, QString::number(sheetsTotal), 2.5);
+}
+
 } // namespace
 
 class tst_AiPdfExcelPro : public QObject
@@ -198,6 +223,9 @@ private slots:
     void testS501SingleTextObjectLineSplitsIntoColumns();
     void testS501TitleBlockGostIsoAsme();
     void testS501DenseDrawingIsReadInSeconds();
+    void testS502InsertedSheetDoesNotShiftThePairs();
+    void testS502RegionsRedlineAndTableChanges();
+    void testS502BoundariesErrorsAndCancel();
 };
 
 void tst_AiPdfExcelPro::testS501RuntimeErrorNamesHostNotVProject()
@@ -368,6 +396,165 @@ void tst_AiPdfExcelPro::testS501DenseDrawingIsReadInSeconds()
     QVERIFY(!tables.isEmpty());
     QCOMPARE(tables.first().toObject().value(QStringLiteral("column_count")).toInt(), 20);
     qInfo("dense page: %lld ms", static_cast<long long>(ms));
+}
+
+void tst_AiPdfExcelPro::testS502InsertedSheetDoesNotShiftThePairs()
+{
+    QTemporaryDir tmp;
+    const QString r1 = tmp.filePath(QStringLiteral("Rev1.pdf")), r2 = tmp.filePath(QStringLiteral("Rev2.pdf"));
+    {
+        MmPdf p(r1, QSizeF(420, 297));
+        for (int i = 1; i <= 4; ++i) {
+            if (i > 1) p.newPage(QSizeF(420, 297));
+            drawPlanSheet(p, i, QStringLiteral("6000"), 300, 4);
+        }
+    }
+    {
+        MmPdf p(r2, QSizeF(210, 297));
+        p.text(60, 120, QStringLiteral("ПРОЕКТНАЯ ДОКУМЕНТАЦИЯ"), 5.0);
+        p.text(60, 140, QStringLiteral("Титульный лист тома"), 4.0);
+        for (int i = 1; i <= 4; ++i) {
+            p.newPage(QSizeF(420, 297));
+            drawPlanSheet(p, i, i == 3 ? QStringLiteral("6300") : QStringLiteral("6000"), i == 3 ? 320 : 300, 4);
+        }
+    }
+    const QString out = tmp.filePath(QStringLiteral("redline.pdf"));
+    const QJsonObject res = AiCadOfficeEngine::inspectPdfBooklet(QJsonObject{
+        {QStringLiteral("file_path"), r2}, {QStringLiteral("compare_with_path"), r1}, {QStringLiteral("output_diff_pdf"), out}});
+    QVERIFY2(res.value("ok").toBool(), qPrintable(compact(res)));
+    const QJsonObject o = res.value("result").toObject();
+    const QJsonObject sum = o.value("diff_summary").toObject();
+    QCOMPARE(sum.value("identical").toBool(true), false);
+    QVERIFY2(sum.value("added_pages").toInt() == 1, qPrintable(compact(sum) + compact(o.value("changed_pages"))));
+    QCOMPARE(sum.value("removed_pages").toInt(), 0);
+    QCOMPARE(sum.value("changed_pages").toInt(), 1);
+    QCOMPARE(sum.value("unchanged_pages").toInt(), 3);
+
+    const QJsonArray pages = o.value("changed_pages").toArray();
+    QCOMPARE(pages.size(), 2);
+    QCOMPARE(pages.at(0).toObject().value("status").toString(), QStringLiteral("added"));
+    QCOMPARE(pages.at(0).toObject().value("new_page").toInt(), 1);
+    const QJsonObject ch = pages.at(1).toObject();
+    QCOMPARE(ch.value("old_page").toInt(), 3);
+    QCOMPARE(ch.value("new_page").toInt(), 4);
+    QCOMPARE(ch.value("removed_text").toArray(), (QJsonArray{QStringLiteral("6000")}));
+    QCOMPARE(ch.value("added_text").toArray(), (QJsonArray{QStringLiteral("6300")}));
+
+    // The size text sits at (130..145, 32..37) mm, the node moved from x=300 to x=320 at y=200.
+    bool dim = false, node = false;
+    for (const QJsonValue &v : o.value("changed_regions").toArray()) {
+        if (v.toObject().value("new_page").toInt() != 4) continue;
+        const QJsonArray mm = v.toObject().value("rect_mm").toArray();
+        const QRectF r(mm.at(0).toDouble(), mm.at(1).toDouble(), mm.at(2).toDouble(), mm.at(3).toDouble());
+        dim = dim || (r.top() > 28 && r.bottom() < 40 && r.left() > 126 && r.right() < 150);
+        node = node || (r.contains(QPointF(328, 200)) && r.top() > 188 && r.bottom() < 212);
+    }
+    QVERIFY2(dim && node, qPrintable(compact(o.value("changed_regions"))));
+
+    QPdfDocument check;
+    QCOMPARE(check.load(out), QPdfDocument::Error::None);
+    QCOMPARE(check.pageCount(), 2);
+    QVERIFY(qAbs(check.pagePointSize(1).width() - 420 * 72 / 25.4) < 3.0);
+
+    // Same file against itself: identical, no Redline file, no images.
+    const QString noOut = tmp.filePath(QStringLiteral("none.pdf"));
+    const QJsonObject same = AiCadOfficeEngine::inspectPdfBooklet(QJsonObject{
+        {QStringLiteral("file_path"), r2}, {QStringLiteral("compare_with_path"), r2}, {QStringLiteral("output_diff_pdf"), noOut}});
+    QVERIFY(same.value("result").toObject().value("diff_summary").toObject().value("identical").toBool());
+    QVERIFY(!same.value("result").toObject().contains(QStringLiteral("_vision_images")));
+    QVERIFY(!QFileInfo::exists(noOut));
+}
+
+void tst_AiPdfExcelPro::testS502RegionsRedlineAndTableChanges()
+{
+    QTemporaryDir tmp;
+    const auto make = [&](const char *name, const QString &qty, double shift) {
+        const QString path = tmp.filePath(QLatin1String(name));
+        MmPdf p(path, QSizeF(210, 297));
+        p.painter().translate(shift, 0);
+        const QList<QStringList> rows = {{"Поз.", "Наименование", "Кол."}, {"1", "Плита", "4"}, {"2", "Болт", qty}, {"3", "Гайка", "8"}};
+        for (int r = 0; r < rows.size(); ++r) {
+            p.text(30 + shift, 50 + r * 8, rows.at(r).at(0));
+            p.text(50 + shift, 50 + r * 8, rows.at(r).at(1));
+            p.text(120 + shift, 50 + r * 8, rows.at(r).at(2));
+            p.line(28, 52 + r * 8, 140, 52 + r * 8);
+        }
+        p.rect(30, 150, 120, 60, 0.7);
+        return path;
+    };
+    const QString a = make("a.pdf", QStringLiteral("8"), 0.0), b = make("b.pdf", QStringLiteral("16"), 0.0);
+    const QString shifted = make("c.pdf", QStringLiteral("8"), 1.5);
+
+    const QJsonObject o = AiCadOfficeEngine::inspectPdfBooklet(QJsonObject{
+        {QStringLiteral("file_path"), b}, {QStringLiteral("compare_with_path"), a}}).value("result").toObject();
+    const QJsonArray tc = o.value("changed_pages").toArray().at(0).toObject().value("table_changes").toArray();
+    QVERIFY2(tc.size() == 1, qPrintable(compact(o.value("changed_pages"))));
+    QCOMPARE(tc.at(0).toObject().value("row_key").toString(), QStringLiteral("2"));
+    QCOMPARE(tc.at(0).toObject().value("column").toString(), QStringLiteral("Кол."));
+    QCOMPARE(tc.at(0).toObject().value("old").toString(), QStringLiteral("8"));
+    QCOMPARE(tc.at(0).toObject().value("new").toString(), QStringLiteral("16"));
+    QCOMPARE(o.value("changed_regions").toArray().size(), 1);
+
+    // The Redline image keeps the legend colours: unchanged, removed, added.
+    const QString url = o.value("_vision_images").toArray().at(0).toString();
+    QVERIFY(url.startsWith(QStringLiteral("data:image/png;base64,")));
+    const QImage img = QImage::fromData(QByteArray::fromBase64(url.mid(22).toLatin1())).convertToFormat(QImage::Format_RGB32);
+    int common = 0, added = 0, removed = 0;
+    for (int y = 0; y < img.height(); ++y) {
+        for (int x = 0; x < img.width(); ++x) {
+            const QRgb c = img.pixel(x, y);
+            common += c == qRgb(0x94, 0xA3, 0xB8);
+            added += c == qRgb(0x16, 0xA3, 0x4A);
+            removed += c == qRgb(0xDC, 0x26, 0x26);
+        }
+    }
+    QVERIFY2(common > 500 && added > 5 && removed > 5, qPrintable(QStringLiteral("%1 %2 %3").arg(common).arg(added).arg(removed)));
+
+    // A sheet printed with another margin is not a sheet full of changes.
+    const QJsonObject s = AiCadOfficeEngine::inspectPdfBooklet(QJsonObject{
+        {QStringLiteral("file_path"), shifted}, {QStringLiteral("compare_with_path"), a}}).value("result").toObject();
+    QVERIFY2(s.value("changed_regions").toArray().isEmpty(), qPrintable(compact(s.value("changed_regions"))));
+}
+
+void tst_AiPdfExcelPro::testS502BoundariesErrorsAndCancel()
+{
+    QTemporaryDir tmp, outside;
+    const QString a = tmp.filePath(QStringLiteral("a.pdf")), b = tmp.filePath(QStringLiteral("b.pdf"));
+    { MmPdf p(a, QSizeF(210, 297)); p.text(30, 30, QStringLiteral("Версия один")); }
+    { MmPdf p(b, QSizeF(210, 297)); p.text(30, 30, QStringLiteral("Версия два")); }
+    const auto run = [&](QJsonObject extra) {
+        extra.insert(QStringLiteral("file_path"), b);
+        if (!extra.contains(QStringLiteral("compare_with_path"))) extra.insert(QStringLiteral("compare_with_path"), a);
+        return AiCadOfficeEngine::inspectPdfBooklet(extra);
+    };
+    const QJsonArray roots{QFileInfo(tmp.path()).canonicalFilePath()};
+    const QString evil = outside.filePath(QStringLiteral("x.pdf"));
+
+    QVERIFY(!run({{"output_diff_pdf", evil}, {"_allowed_write_roots", roots}, {"_allowed_read_roots", roots}}).value("ok").toBool());
+    QVERIFY(!QFileInfo::exists(evil));
+    QVERIFY(QFile::copy(a, evil));
+    QVERIFY(!run({{"compare_with_path", evil}, {"_allowed_read_roots", roots}}).value("ok").toBool());
+    QVERIFY(!run({{"compare_with_path", tmp.filePath("missing.pdf")}}).value("ok").toBool());
+
+    // Neither a source revision nor an existing file may be replaced silently.
+    QFile fa(a);
+    QVERIFY(fa.open(QIODevice::ReadOnly));
+    const QByteArray before = fa.readAll();
+    fa.close();
+    QVERIFY(!run({{"output_diff_pdf", a}, {"overwrite_dest", true}}).value("ok").toBool());
+    const QString busy = tmp.filePath(QStringLiteral("busy.pdf"));
+    { QFile f(busy); QVERIFY(f.open(QIODevice::WriteOnly)); f.write("keep"); }
+    QVERIFY(!run({{"output_diff_pdf", busy}}).value("ok").toBool());
+    { QFile f(busy); QVERIFY(f.open(QIODevice::ReadOnly)); QCOMPARE(f.readAll(), QByteArray("keep")); }
+    QVERIFY(run({{"output_diff_pdf", busy}, {"overwrite_dest", true}}).value("ok").toBool());
+    QVERIFY(fa.open(QIODevice::ReadOnly));
+    QCOMPARE(fa.readAll(), before);
+
+    std::atomic_bool cancel{true};
+    AiToolCancelScope scope(&cancel);
+    QVERIFY(!run({{"output_diff_pdf", tmp.filePath("c.pdf")}}).value("ok").toBool());
+    QVERIFY(!QFileInfo::exists(tmp.filePath(QStringLiteral("c.pdf"))));
+    QVERIFY(QDir(tmp.path()).entryList({QStringLiteral(".aipdf*")}, QDir::Files | QDir::Hidden).isEmpty());
 }
 
 QTEST_MAIN(tst_AiPdfExcelPro)

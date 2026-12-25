@@ -14,6 +14,8 @@
 #include <QStringList>
 #include <functional>
 
+class QPdfDocument;
+
 struct AICORE_EXPORT AiPdfRegionRef
 {
     QString documentSha256;
@@ -104,6 +106,13 @@ public:
     /// Checks that QPdfDocument can be used. QtPdf is linked at build time, so only the
     /// Windows build (delay-loaded DLL) can fail; the message names the actual host app.
     static bool ensurePdfRuntime(QString *errOut = nullptr);
+
+    /// Text layer of one page as positioned cells in reading order (no rendering, no OCR).
+    static QList<AiPdfTextFragment> extractTextLayer(QPdfDocument &pdf,
+                                                     int pageIndex0,
+                                                     const QString &documentSha256 = QString(),
+                                                     int rotationDegrees = 0,
+                                                     bool *approximateOut = nullptr);
 
     /// Rebuilds tables from positioned fragments: columns come from the fullest row, and a
     /// cell missing in the source stays "" in its own column.
