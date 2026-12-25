@@ -12,14 +12,101 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 #ifdef AICORE_HAS_UI
 #include "AiAgentService.h"
 #endif
+
+namespace {
+
+class MockSdkToolProvider final : public IAiToolProvider
+{
+public:
+    MockSdkToolProvider(QString id, QJsonArray defs)
+        : mId(std::move(id)), mDefs(std::move(defs))
+    {
+    }
+
+    QString providerId() const override { return mId; }
+    QJsonArray toolDefinitions() const override { return mDefs; }
+    bool handlesTool(const QString &toolName) const override
+    {
+        for (const QJsonValue &v : mDefs) {
+            const QJsonObject o = v.toObject();
+            if (o.value(QStringLiteral("name")).toString() == toolName) {
+                return true;
+            }
+        }
+        return false;
+    }
+    QJsonObject executeTool(const QString &toolName, const QJsonObject &arguments) override
+    {
+        Q_UNUSED(arguments);
+        return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("tool"), toolName}};
+    }
+
+private:
+    QString mId;
+    QJsonArray mDefs;
+};
+
+class MockSdkDrainHost final : public IAiHostBridge
+{
+public:
+    void enqueueBackgroundIo(bool needsRemoteDb, std::function<void()> work) const override
+    {
+        Q_UNUSED(needsRemoteDb);
+        if (!work) return;
+        std::lock_guard<std::mutex> lk(mMutex);
+        mWorkers.emplace_back([work = std::move(work)]() { work(); });
+    }
+
+    void waitBackgroundIoIdle(int timeoutMs) const override
+    {
+        Q_UNUSED(timeoutMs);
+        waitCalled.store(true, std::memory_order_release);
+        std::vector<std::thread> toJoin;
+        {
+            std::lock_guard<std::mutex> lk(mMutex);
+            toJoin.swap(mWorkers);
+        }
+        for (std::thread &t : toJoin) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+    }
+
+    mutable std::atomic_bool waitCalled{false};
+
+private:
+    mutable std::mutex mMutex;
+    mutable std::vector<std::thread> mWorkers;
+};
+
+QJsonObject makeSimpleToolDef(const QString &name)
+{
+    return QJsonObject{
+        {QStringLiteral("name"), name},
+        {QStringLiteral("description"), QStringLiteral("Synthetic SDK test tool")},
+        {QStringLiteral("inputSchema"), QJsonObject{
+             {QStringLiteral("type"), QStringLiteral("object")},
+             {QStringLiteral("properties"), QJsonObject{}}
+         }}
+    };
+}
+
+} // namespace
 
 class AiSdkIsolationTests : public QObject
 {
@@ -224,6 +311,172 @@ private slots:
         QVERIFY2(probe.value(QStringLiteral("has_png")).toBool(), "PNG image format missing");
         QVERIFY2(probe.value(QStringLiteral("tls_supported")).toBool(),
                  qPrintable(QStringLiteral("TLS backend unavailable (backend=%1)").arg(probe.value(QStringLiteral("tls_backend")).toString())));
+    }
+
+    void testHostRegistryDuplicateProviderAndValidation()
+    {
+        MockSdkToolProvider pEmpty(QString(), QJsonArray{makeSimpleToolDef(QStringLiteral("empty_id_tool"))});
+        MockSdkToolProvider p1(QStringLiteral("sdk_alpha"), QJsonArray{makeSimpleToolDef(QStringLiteral("alpha_unique"))});
+        MockSdkToolProvider p1DupCase(QStringLiteral("SDK_ALPHA"), QJsonArray{makeSimpleToolDef(QStringLiteral("alpha_other"))});
+        MockSdkToolProvider pConflict(QStringLiteral("sdk_beta"), QJsonArray{
+            makeSimpleToolDef(QStringLiteral("alpha_unique")),
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("bad_schema_tool")},
+                {QStringLiteral("inputSchema"), QStringLiteral("not-an-object")}
+            }
+        });
+
+        auto cleanupProviders = qScopeGuard([&]() {
+            AiHostRegistry::unregisterToolProvider(&pConflict);
+            AiHostRegistry::unregisterToolProvider(&p1DupCase);
+            AiHostRegistry::unregisterToolProvider(&p1);
+            AiHostRegistry::unregisterToolProvider(&pEmpty);
+        });
+
+        QString err;
+        QVERIFY(!AiHostRegistry::tryRegisterToolProvider(nullptr, &err));
+        QVERIFY(!err.isEmpty());
+
+        QVERIFY(!AiHostRegistry::tryRegisterToolProvider(&pEmpty, &err));
+        QVERIFY(err.contains(QStringLiteral("empty")));
+
+        const quint64 gen0 = AiHostRegistry::toolProvidersGeneration();
+        QVERIFY2(AiHostRegistry::tryRegisterToolProvider(&p1, &err), qPrintable(err));
+        const quint64 gen1 = AiHostRegistry::toolProvidersGeneration();
+        QVERIFY(gen1 > gen0);
+
+        // Same pointer & case-insensitive duplicate providerId must be rejected without bumping generation
+        QVERIFY(!AiHostRegistry::tryRegisterToolProvider(&p1, &err));
+        QVERIFY(!AiHostRegistry::tryRegisterToolProvider(&p1DupCase, &err));
+        QVERIFY(err.contains(QStringLiteral("Duplicate")));
+        QCOMPARE(AiHostRegistry::toolProvidersGeneration(), gen1);
+
+        QStringList warnings;
+        QVERIFY2(AiHostRegistry::validateRegisteredProviders(&warnings),
+                 qPrintable(warnings.join(QStringLiteral("; "))));
+        QVERIFY(warnings.isEmpty());
+
+        // Second provider with conflicting tool name and invalid inputSchema fails validation
+        QVERIFY2(AiHostRegistry::tryRegisterToolProvider(&pConflict, &err), qPrintable(err));
+        QVERIFY(!AiHostRegistry::validateRegisteredProviders(&warnings));
+        const QString joined = warnings.join(QStringLiteral("\n"));
+        QVERIFY2(joined.contains(QStringLiteral("alpha_unique"))
+                     && joined.contains(QStringLiteral("sdk_alpha"))
+                     && joined.contains(QStringLiteral("sdk_beta")),
+                 qPrintable(joined));
+        QVERIFY2(joined.contains(QStringLiteral("bad_schema_tool")), qPrintable(joined));
+    }
+
+    void testHostScopeGuardLifecycleAndIoDrain()
+    {
+        QVERIFY(!AiHostRegistry::hasCustomHost());
+        MockSdkDrainHost host;
+        MockSdkToolProvider provider(QStringLiteral("scoped_dms"), QJsonArray{makeSimpleToolDef(QStringLiteral("scoped_dms_ping"))});
+        std::atomic_bool bgFinished{false};
+
+        {
+            AiHostScopeGuard guard(&host, {&provider}, 3000);
+            QVERIFY(guard.isActive());
+            QVERIFY(AiHostRegistry::hasCustomHost());
+            QCOMPARE(AiHostRegistry::host(), static_cast<IAiHostBridge *>(&host));
+            QVERIFY(AiHostRegistry::globalToolProviders().contains(&provider));
+
+            host.enqueueBackgroundIo(false, [&bgFinished]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                bgFinished.store(true, std::memory_order_release);
+            });
+            QVERIFY(!bgFinished.load(std::memory_order_acquire));
+        }
+
+        // Guard exit must have unregistered provider, restored default host, and drained background IO
+        QVERIFY(host.waitCalled.load(std::memory_order_acquire));
+        QVERIFY(bgFinished.load(std::memory_order_acquire));
+        QVERIFY(!AiHostRegistry::hasCustomHost());
+        QVERIFY(!AiHostRegistry::globalToolProviders().contains(&provider));
+    }
+
+    void testHostRegistryMultithreadedStress()
+    {
+        constexpr int kWriterCount = 4;
+        constexpr int kReaderCount = 4;
+        constexpr int kIterations = 200;
+
+        // Keep providers & hosts alive across the entire concurrent stress test
+        std::vector<std::unique_ptr<MockSdkToolProvider>> providers;
+        std::vector<std::unique_ptr<IAiHostBridge>> hosts;
+        for (int w = 0; w < kWriterCount; ++w) {
+            providers.push_back(std::make_unique<MockSdkToolProvider>(
+                QStringLiteral("stress_provider_%1").arg(w),
+                QJsonArray{makeSimpleToolDef(QStringLiteral("stress_tool_%1").arg(w))}));
+            hosts.push_back(std::make_unique<IAiHostBridge>());
+        }
+
+        std::atomic_bool done{false};
+        std::atomic_int readSamples{0};
+        std::atomic_int writeOps{0};
+        std::atomic_bool genMonotonicOk{true};
+        std::atomic_bool hostNonNullOk{true};
+        std::vector<std::thread> threads;
+
+        for (int r = 0; r < kReaderCount; ++r) {
+            threads.emplace_back([&]() {
+                quint64 lastGen = 0;
+                while (!done.load(std::memory_order_acquire)) {
+                    const quint64 g1 = AiHostRegistry::toolProvidersGeneration();
+                    if (g1 < lastGen) {
+                        genMonotonicOk.store(false, std::memory_order_release);
+                    }
+                    lastGen = g1;
+                    IAiHostBridge *h = AiHostRegistry::host();
+                    if (h == nullptr) {
+                        hostNonNullOk.store(false, std::memory_order_release);
+                    }
+                    (void)AiHostRegistry::hasCustomHost();
+                    const QList<IAiToolProvider *> list = AiHostRegistry::globalToolProviders();
+                    Q_UNUSED(list);
+                    QStringList warns;
+                    (void)AiHostRegistry::validateRegisteredProviders(&warns);
+                    readSamples.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+
+        for (int w = 0; w < kWriterCount; ++w) {
+            threads.emplace_back([&, w]() {
+                for (int i = 0; i < kIterations; ++i) {
+                    QString err;
+                    (void)AiHostRegistry::tryRegisterToolProvider(providers[w].get(), &err);
+                    if (w == 0 && (i % 4 == 0)) {
+                        AiHostRegistry::setHost(hosts[i % kWriterCount].get());
+                    }
+                    std::this_thread::yield();
+                    AiHostRegistry::unregisterToolProvider(providers[w].get());
+                    if (w == 0 && (i % 4 == 0)) {
+                        AiHostRegistry::setHost(nullptr);
+                    }
+                    writeOps.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+
+        for (int idx = kReaderCount; idx < static_cast<int>(threads.size()); ++idx) {
+            threads[idx].join();
+        }
+        done.store(true, std::memory_order_release);
+        for (int idx = 0; idx < kReaderCount; ++idx) {
+            threads[idx].join();
+        }
+
+        AiHostRegistry::setHost(nullptr);
+        for (auto &p : providers) {
+            AiHostRegistry::unregisterToolProvider(p.get());
+        }
+
+        QVERIFY(genMonotonicOk.load(std::memory_order_acquire));
+        QVERIFY(hostNonNullOk.load(std::memory_order_acquire));
+        QCOMPARE(writeOps.load(), kWriterCount * kIterations);
+        QVERIFY(readSamples.load() > 0);
+        QVERIFY(!AiHostRegistry::hasCustomHost());
     }
 };
 

@@ -7,11 +7,12 @@
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
-#include <QMutexLocker>
-#include <QRecursiveMutex>
+#include <QReadLocker>
+#include <QReadWriteLock>
 #include <QRunnable>
 #include <QStandardPaths>
 #include <QThreadPool>
+#include <QWriteLocker>
 #include <atomic>
 
 namespace {
@@ -20,10 +21,10 @@ class StandaloneDefaultHost final : public IAiHostBridge
 {
 };
 
-QRecursiveMutex &registryMutex()
+QReadWriteLock &registryLock()
 {
-    static QRecursiveMutex m;
-    return m;
+    static QReadWriteLock lock(QReadWriteLock::Recursive);
+    return lock;
 }
 
 IAiHostBridge *gExplicitHost = nullptr;
@@ -35,6 +36,51 @@ QList<AiToolProviderFactoryFn> gDefaultProviderFactories;
 QList<IAiToolProvider *> gFactoryProviderInstances;
 bool gFactoriesMaterialized = false;
 std::atomic<quint64> gProviderGeneration{1};
+
+void bumpGeneration()
+{
+    gProviderGeneration.fetch_add(1, std::memory_order_acq_rel);
+}
+
+QString normalizedProviderId(const IAiToolProvider *provider)
+{
+    return provider ? provider->providerId().trimmed().toLower() : QString();
+}
+
+void materializeFactoryProvidersLocked()
+{
+    if (gFactoriesMaterialized || gDefaultProviderFactories.isEmpty()) {
+        return;
+    }
+    gFactoriesMaterialized = true;
+    for (AiToolProviderFactoryFn fn : gDefaultProviderFactories) {
+        if (!fn) continue;
+        if (IAiToolProvider *p = fn()) {
+            const QString id = normalizedProviderId(p);
+            bool dup = gFactoryProviderInstances.contains(p);
+            if (!dup && !id.isEmpty()) {
+                for (IAiToolProvider *existing : gFactoryProviderInstances) {
+                    if (normalizedProviderId(existing) == id) {
+                        dup = true;
+                        break;
+                    }
+                }
+            }
+            if (!dup) {
+                gFactoryProviderInstances.append(p);
+            }
+        }
+    }
+}
+
+IAiHostBridge *exchangeExplicitHost(IAiHostBridge *newHost)
+{
+    QWriteLocker wl(&registryLock());
+    IAiHostBridge *prev = gExplicitHost;
+    gExplicitHost = newHost;
+    bumpGeneration();
+    return prev;
+}
 
 } // namespace
 
@@ -474,7 +520,10 @@ namespace {
 
 QString localSharedPromptsJsonPath()
 {
-    const QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    QString base = AiCoreSdk::config().appDataRootDir;
+    if (base.isEmpty()) {
+        base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    }
     QDir().mkpath(base);
     return QDir(base).filePath(QStringLiteral("ai_prompts_library.json"));
 }
@@ -661,22 +710,36 @@ void IAiHostBridge::incrementSharedPromptUsage(qint64 promptId) const
 
 void AiHostRegistry::setHost(IAiHostBridge *host)
 {
-    QMutexLocker lk(&registryMutex());
+    QWriteLocker wl(&registryLock());
     gExplicitHost = host;
-    gProviderGeneration.fetch_add(1, std::memory_order_relaxed);
+    bumpGeneration();
 }
 
 void AiHostRegistry::registerDefaultHostFactory(AiHostFactoryFn factory)
 {
-    QMutexLocker lk(&registryMutex());
+    QWriteLocker wl(&registryLock());
     gDefaultHostFactory = factory;
     gFactoryHostInstance = nullptr;
-    gProviderGeneration.fetch_add(1, std::memory_order_relaxed);
+    bumpGeneration();
 }
 
 IAiHostBridge *AiHostRegistry::host()
 {
-    QMutexLocker lk(&registryMutex());
+    {
+        QReadLocker rl(&registryLock());
+        if (gExplicitHost) {
+            return gExplicitHost;
+        }
+        if (!gDefaultHostFactory) {
+            static StandaloneDefaultHost sDefaultHost;
+            return &sDefaultHost;
+        }
+        if (gFactoryHostInstance) {
+            return gFactoryHostInstance;
+        }
+    }
+
+    QWriteLocker wl(&registryLock());
     if (gExplicitHost) {
         return gExplicitHost;
     }
@@ -694,54 +757,112 @@ IAiHostBridge *AiHostRegistry::host()
 
 bool AiHostRegistry::hasCustomHost()
 {
-    QMutexLocker lk(&registryMutex());
+    QReadLocker rl(&registryLock());
     return gExplicitHost != nullptr || gDefaultHostFactory != nullptr;
+}
+
+bool AiHostRegistry::tryRegisterToolProvider(IAiToolProvider *provider, QString *errOut)
+{
+    if (!provider) {
+        if (errOut) {
+            *errOut = QStringLiteral("Cannot register null IAiToolProvider.");
+        }
+        return false;
+    }
+
+    const QString candidateId = normalizedProviderId(provider);
+    if (candidateId.isEmpty()) {
+        if (errOut) {
+            *errOut = QStringLiteral("Cannot register IAiToolProvider with empty providerId().");
+        }
+        return false;
+    }
+
+    QWriteLocker wl(&registryLock());
+    if (gExplicitProviders.contains(provider)) {
+        if (errOut) {
+            *errOut = QStringLiteral("IAiToolProvider '%1' is already registered.").arg(provider->providerId().trimmed());
+        }
+        return false;
+    }
+
+    materializeFactoryProvidersLocked();
+    for (IAiToolProvider *existing : gFactoryProviderInstances) {
+        if (existing == provider) {
+            if (errOut) {
+                *errOut = QStringLiteral("IAiToolProvider '%1' is already registered via factory.")
+                              .arg(provider->providerId().trimmed());
+            }
+            return false;
+        }
+        if (normalizedProviderId(existing) == candidateId) {
+            if (errOut) {
+                *errOut = QStringLiteral("Duplicate tool providerId '%1' conflicts with an active factory provider.")
+                              .arg(provider->providerId().trimmed());
+            }
+            return false;
+        }
+    }
+    for (IAiToolProvider *existing : gExplicitProviders) {
+        if (normalizedProviderId(existing) == candidateId) {
+            if (errOut) {
+                *errOut = QStringLiteral("Duplicate tool providerId '%1' is already registered.")
+                              .arg(provider->providerId().trimmed());
+            }
+            return false;
+        }
+    }
+
+    gExplicitProviders.append(provider);
+    bumpGeneration();
+    if (errOut) {
+        errOut->clear();
+    }
+    return true;
 }
 
 void AiHostRegistry::registerToolProvider(IAiToolProvider *provider)
 {
-    if (!provider) return;
-    QMutexLocker lk(&registryMutex());
-    if (!gExplicitProviders.contains(provider)) {
-        gExplicitProviders.append(provider);
-        gProviderGeneration.fetch_add(1, std::memory_order_relaxed);
-    }
+    (void)tryRegisterToolProvider(provider, nullptr);
 }
 
 void AiHostRegistry::unregisterToolProvider(IAiToolProvider *provider)
 {
     if (!provider) return;
-    QMutexLocker lk(&registryMutex());
+    QWriteLocker wl(&registryLock());
     if (gExplicitProviders.removeAll(provider) > 0) {
-        gProviderGeneration.fetch_add(1, std::memory_order_relaxed);
+        bumpGeneration();
     }
 }
 
 void AiHostRegistry::registerDefaultToolProviderFactory(AiToolProviderFactoryFn factory)
 {
     if (!factory) return;
-    QMutexLocker lk(&registryMutex());
+    QWriteLocker wl(&registryLock());
     if (!gDefaultProviderFactories.contains(factory)) {
         gDefaultProviderFactories.append(factory);
         gFactoriesMaterialized = false;
-        gProviderGeneration.fetch_add(1, std::memory_order_relaxed);
+        bumpGeneration();
     }
 }
 
 QList<IAiToolProvider *> AiHostRegistry::globalToolProviders()
 {
-    QMutexLocker lk(&registryMutex());
-    if (!gFactoriesMaterialized && !gDefaultProviderFactories.isEmpty()) {
-        gFactoriesMaterialized = true;
-        for (AiToolProviderFactoryFn fn : gDefaultProviderFactories) {
-            if (!fn) continue;
-            if (IAiToolProvider *p = fn()) {
-                if (!gFactoryProviderInstances.contains(p)) {
-                    gFactoryProviderInstances.append(p);
+    {
+        QReadLocker rl(&registryLock());
+        if (gFactoriesMaterialized || gDefaultProviderFactories.isEmpty()) {
+            QList<IAiToolProvider *> result = gFactoryProviderInstances;
+            for (IAiToolProvider *p : gExplicitProviders) {
+                if (p && !result.contains(p)) {
+                    result.append(p);
                 }
             }
+            return result;
         }
     }
+
+    QWriteLocker wl(&registryLock());
+    materializeFactoryProvidersLocked();
     QList<IAiToolProvider *> result = gFactoryProviderInstances;
     for (IAiToolProvider *p : gExplicitProviders) {
         if (p && !result.contains(p)) {
@@ -751,7 +872,195 @@ QList<IAiToolProvider *> AiHostRegistry::globalToolProviders()
     return result;
 }
 
+bool AiHostRegistry::validateRegisteredProviders(QStringList *warningsOut)
+{
+    QStringList warnings;
+    const QList<IAiToolProvider *> providers = globalToolProviders();
+
+    QHash<QString, QString> seenProviderIds; // normalized -> original
+    QHash<QString, QString> toolOwners;      // toolName -> providerId
+
+    for (IAiToolProvider *p : providers) {
+        if (!p) {
+            warnings.append(QStringLiteral("Null IAiToolProvider pointer found in registry."));
+            continue;
+        }
+        const QString rawId = p->providerId().trimmed();
+        const QString normId = rawId.toLower();
+        if (normId.isEmpty()) {
+            warnings.append(QStringLiteral("Tool provider has an empty providerId()."));
+        } else if (seenProviderIds.contains(normId)) {
+            warnings.append(QStringLiteral("Duplicate providerId '%1' (also registered as '%2').")
+                                .arg(rawId, seenProviderIds.value(normId)));
+        } else {
+            seenProviderIds.insert(normId, rawId);
+        }
+
+        const QString displayId = rawId.isEmpty() ? QStringLiteral("<unnamed>") : rawId;
+        const QJsonArray defs = p->toolDefinitions();
+        QSet<QString> providerTools;
+
+        for (int i = 0; i < defs.size(); ++i) {
+            const QJsonValue &dv = defs.at(i);
+            if (!dv.isObject()) {
+                warnings.append(QStringLiteral("Provider '%1' toolDefinitions[%2] is not a JSON object.")
+                                    .arg(displayId)
+                                    .arg(i));
+                continue;
+            }
+            const QJsonObject obj = dv.toObject();
+            const bool isOpenAiWrapped = obj.contains(QStringLiteral("function")) && obj.value(QStringLiteral("function")).isObject();
+            const QJsonObject fnObj = isOpenAiWrapped ? obj.value(QStringLiteral("function")).toObject() : obj;
+            const QString toolName = fnObj.value(QStringLiteral("name")).toString().trimmed();
+            if (toolName.isEmpty()) {
+                warnings.append(QStringLiteral("Provider '%1' toolDefinitions[%2] is missing non-empty 'name'.")
+                                    .arg(displayId)
+                                    .arg(i));
+                continue;
+            }
+
+            const QString schemaKey = isOpenAiWrapped ? QStringLiteral("parameters") : QStringLiteral("inputSchema");
+            if (fnObj.contains(schemaKey)) {
+                const QJsonValue schemaVal = fnObj.value(schemaKey);
+                if (!schemaVal.isObject()) {
+                    warnings.append(QStringLiteral("Provider '%1' tool '%2' has non-object '%3'.")
+                                        .arg(displayId, toolName, schemaKey));
+                } else {
+                    const QJsonObject schemaObj = schemaVal.toObject();
+                    const QString schemaType = schemaObj.value(QStringLiteral("type")).toString();
+                    if (!schemaType.isEmpty() && schemaType != QLatin1String("object")) {
+                        warnings.append(QStringLiteral("Provider '%1' tool '%2' schema type is '%3' (expected 'object').")
+                                            .arg(displayId, toolName, schemaType));
+                    }
+                    if (schemaObj.contains(QStringLiteral("properties"))
+                        && !schemaObj.value(QStringLiteral("properties")).isObject()) {
+                        warnings.append(QStringLiteral("Provider '%1' tool '%2' schema 'properties' must be an object.")
+                                            .arg(displayId, toolName));
+                    }
+                }
+            }
+
+            if (providerTools.contains(toolName)) {
+                warnings.append(QStringLiteral("Provider '%1' declares duplicate tool '%2'.")
+                                    .arg(displayId, toolName));
+            } else {
+                providerTools.insert(toolName);
+            }
+
+            if (toolOwners.contains(toolName)) {
+                warnings.append(QStringLiteral("Tool name conflict: '%1' declared by both '%2' and '%3'.")
+                                    .arg(toolName, toolOwners.value(toolName), displayId));
+            } else {
+                toolOwners.insert(toolName, displayId);
+            }
+        }
+    }
+
+    if (warningsOut) {
+        *warningsOut = warnings;
+    }
+    return warnings.isEmpty();
+}
+
 quint64 AiHostRegistry::toolProvidersGeneration()
 {
-    return gProviderGeneration.load(std::memory_order_relaxed);
+    return gProviderGeneration.load(std::memory_order_acquire);
+}
+
+// ── AiHostScopeGuard ───────────────────────────────────────────────────────
+
+AiHostScopeGuard::AiHostScopeGuard(IAiHostBridge *host,
+                                   const QList<IAiToolProvider *> &providers,
+                                   int shutdownWaitMs)
+    : mActive(true)
+    , mInstalledHost(host)
+    , mPreviousHost(exchangeExplicitHost(host))
+    , mShutdownWaitMs(shutdownWaitMs)
+{
+    for (IAiToolProvider *p : providers) {
+        addToolProvider(p, nullptr);
+    }
+}
+
+AiHostScopeGuard::~AiHostScopeGuard()
+{
+    release();
+}
+
+AiHostScopeGuard::AiHostScopeGuard(AiHostScopeGuard &&other) noexcept
+    : mActive(other.mActive)
+    , mInstalledHost(other.mInstalledHost)
+    , mPreviousHost(other.mPreviousHost)
+    , mRegisteredProviders(std::move(other.mRegisteredProviders))
+    , mShutdownWaitMs(other.mShutdownWaitMs)
+{
+    other.mActive = false;
+    other.mInstalledHost = nullptr;
+    other.mPreviousHost = nullptr;
+    other.mRegisteredProviders.clear();
+}
+
+AiHostScopeGuard &AiHostScopeGuard::operator=(AiHostScopeGuard &&other) noexcept
+{
+    if (this != &other) {
+        release();
+        mActive = other.mActive;
+        mInstalledHost = other.mInstalledHost;
+        mPreviousHost = other.mPreviousHost;
+        mRegisteredProviders = std::move(other.mRegisteredProviders);
+        mShutdownWaitMs = other.mShutdownWaitMs;
+        other.mActive = false;
+        other.mInstalledHost = nullptr;
+        other.mPreviousHost = nullptr;
+        other.mRegisteredProviders.clear();
+    }
+    return *this;
+}
+
+bool AiHostScopeGuard::addToolProvider(IAiToolProvider *provider, QString *errOut)
+{
+    if (!mActive) {
+        if (errOut) {
+            *errOut = QStringLiteral("AiHostScopeGuard has already been released.");
+        }
+        return false;
+    }
+    if (!AiHostRegistry::tryRegisterToolProvider(provider, errOut)) {
+        return false;
+    }
+    mRegisteredProviders.append(provider);
+    return true;
+}
+
+void AiHostScopeGuard::release()
+{
+    if (!mActive) {
+        return;
+    }
+    mActive = false;
+
+    // 1. Detach all tool providers registered via this guard first.
+    const QList<IAiToolProvider *> providersToRemove = mRegisteredProviders;
+    mRegisteredProviders.clear();
+    for (int i = providersToRemove.size() - 1; i >= 0; --i) {
+        AiHostRegistry::unregisterToolProvider(providersToRemove.at(i));
+    }
+
+    // 2. Restore previous explicit host so no new callers acquire mInstalledHost.
+    IAiHostBridge *departingHost = mInstalledHost;
+    IAiHostBridge *prevHost = mPreviousHost;
+    mInstalledHost = nullptr;
+    mPreviousHost = nullptr;
+    {
+        QWriteLocker wl(&registryLock());
+        if (gExplicitHost == departingHost) {
+            gExplicitHost = prevHost;
+            bumpGeneration();
+        }
+    }
+
+    // 3. Drain background I/O on the departing host before the caller destroys it.
+    if (departingHost) {
+        departingHost->waitBackgroundIoIdle(mShutdownWaitMs);
+    }
 }
