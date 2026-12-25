@@ -554,7 +554,7 @@ QJsonObject execRecalculateExcelFormulasTool(const QJsonObject &arguments)
     const QString outPath = arguments.value(QStringLiteral("output_path")).toString().trimmed();
     const QJsonArray editsArr = arguments.value(QStringLiteral("edits")).toArray();
 
-    if (!editsArr.isEmpty() && !outPath.isEmpty()) {
+    if (!outPath.isEmpty()) {
         AiExcelTargetedEditRequest req;
         req.sourcePath = filePath;
         req.outputPath = outPath;
@@ -607,6 +607,25 @@ QJsonObject execReadPdfPagesTool(const QJsonObject &arguments)
     req.pageRange = arguments.value(QStringLiteral("page_range")).toString().trimmed();
     req.enableOcr = arguments.value(QStringLiteral("enable_ocr")).toBool(true);
     req.renderDpi = arguments.value(QStringLiteral("render_dpi")).toInt(150);
+    req.rotationDegrees = arguments.value(QStringLiteral("rotation_degrees")).toInt(-1);
+    req.includeVisionImages = arguments.value(QStringLiteral("include_vision_images")).toBool(false);
+    req.ocrLanguages = arguments.value(QStringLiteral("ocr_languages")).toString().trimmed();
+
+    const QJsonValue cropVal = arguments.value(QStringLiteral("crop_rect"));
+    if (cropVal.isArray()) {
+        const QJsonArray ca = cropVal.toArray();
+        if (ca.size() == 4) {
+            req.cropNormalizedRect = QRectF(ca.at(0).toDouble(), ca.at(1).toDouble(),
+                                            ca.at(2).toDouble(), ca.at(3).toDouble());
+        }
+    } else if (cropVal.isObject()) {
+        const QJsonObject co = cropVal.toObject();
+        req.cropNormalizedRect = QRectF(
+            co.value(QStringLiteral("x")).toDouble(),
+            co.value(QStringLiteral("y")).toDouble(),
+            co.value(QStringLiteral("width")).toDouble(co.value(QStringLiteral("w")).toDouble()),
+            co.value(QStringLiteral("height")).toDouble(co.value(QStringLiteral("h")).toDouble()));
+    }
 
     AiPdfReadResult out;
     if (!AiPdfDocumentReader::readPdf(req, out) || !out.ok) {
@@ -616,7 +635,11 @@ QJsonObject execReadPdfPagesTool(const QJsonObject &arguments)
             {QStringLiteral("result"), out.toJson()}
         };
     }
-    return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), out.toJson()}};
+    QJsonObject resJson = out.toJson();
+    if (!out.visionImages.isEmpty()) {
+        resJson.insert(QStringLiteral("_vision_images"), out.visionImages);
+    }
+    return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), resJson}};
 }
 
 QJsonObject execAssembleVolumeReleaseTool(const QJsonObject &arguments)

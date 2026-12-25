@@ -9,6 +9,7 @@
 #include "AiToolCancellation.h"
 #include "AiWindowsOcr.h"
 #include "AiWordProEngine.h"
+#include "documents/AiExcelFormulaEvaluator.h"
 #include "documents/AiExcelWorkbookModel.h"
 #include "documents/AiOoxmlPackage.h"
 #include "documents/AiWordDocumentModel.h"
@@ -5924,9 +5925,15 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
                 }
             }
 
-            // 2. Minimal-span cross-run fallback ONLY when pass 1 did not match (handles placeholders
-            //    split across adjacent <w:t> runs while preserving bold/italic formatting on all other runs!)
-            if (!anyMatchedInRuns && tNodes.size() > 1) {
+            // 2. Minimal-span cross-run fallback for placeholders split across <w:proofErr>/<w:bookmarkStart>/<w:t> runs.
+            //    Runs even if pass 1 matched a different run, skipping keys equal to any replacement value to avoid chaining.
+            if (tNodes.size() > 1) {
+                QSet<QString> replValues;
+                if (anyMatchedInRuns) {
+                    for (auto it = replacements.constBegin(); it != replacements.constEnd(); ++it) {
+                        replValues.insert(it.value().toVariant().toString());
+                    }
+                }
                 struct TSpan {
                     QDomElement el;
                     QString text;
@@ -5953,6 +5960,7 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
                 while (mit.hasNext()) {
                     const auto m = mit.next();
                     const QString orig = m.captured(0);
+                    if (anyMatchedInRuns && replValues.contains(orig)) continue;
                     const QString repl = replacements.value(orig).toVariant().toString();
                     if (repl == orig) continue; // Ignore no-op same old/new text across runs
                     matches.append({int(m.capturedStart()), int(m.capturedEnd()), repl});
@@ -6132,6 +6140,100 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
                 advStats.trackedChangesApplied += AiWordProEngine::applyTrackedReplacementsToDom(dom, replacements, author, nextRevId);
             } else {
                 applyReplacementsToDom(dom);
+            }
+            // W3-14: Support stamp/table cell edits inside header*.xml / footer*.xml
+            const bool isHdr = relXml.contains(QStringLiteral("/header"));
+            const bool isFtr = relXml.contains(QStringLiteral("/footer"));
+            if (isHdr || isFtr) {
+                const QJsonValue editCellsVal = args.value(QStringLiteral("edit_table_cells"));
+                QJsonArray editCells;
+                if (editCellsVal.isArray()) editCells = editCellsVal.toArray();
+                else if (editCellsVal.isObject()) editCells.append(editCellsVal);
+                if (!editCells.isEmpty()) {
+                    const QString basePart = relXml.mid(QStringLiteral("word/").size());
+                    const QList<QDomElement> hfTbls = AiWordProEngine::collectIndexedTables(dom.documentElement());
+                    for (const QJsonValue &cv : editCells) {
+                        const QJsonObject co = cv.toObject();
+                        const QString scope = co.value(QStringLiteral("scope")).toString().trimmed().toLower();
+                        const QString partTarget = co.value(QStringLiteral("part_path")).toString(
+                            co.value(QStringLiteral("part")).toString()).trimmed();
+                        const bool hasFtrIdx = co.contains(QStringLiteral("footer_table_index"));
+                        const bool hasHdrIdx = co.contains(QStringLiteral("header_table_index"));
+                        bool matchesPart = false;
+                        int tIdx = co.value(QStringLiteral("table_index")).toInt(0);
+                        if (!partTarget.isEmpty()) {
+                            matchesPart = (partTarget.compare(relXml, Qt::CaseInsensitive) == 0 ||
+                                           partTarget.compare(basePart, Qt::CaseInsensitive) == 0);
+                        } else if (hasFtrIdx && isFtr) {
+                            tIdx = co.value(QStringLiteral("footer_table_index")).toInt(0);
+                            matchesPart = true;
+                        } else if (hasHdrIdx && isHdr) {
+                            tIdx = co.value(QStringLiteral("header_table_index")).toInt(0);
+                            matchesPart = true;
+                        } else if (scope == QLatin1String("headers_footers") ||
+                                   (scope == QLatin1String("footer") && isFtr) ||
+                                   (scope == QLatin1String("header") && isHdr)) {
+                            matchesPart = true;
+                        }
+                        if (!matchesPart) continue;
+                        if (tIdx < 0 || tIdx >= hfTbls.size()) continue;
+                        const int row = co.value(QStringLiteral("row")).toInt(-1);
+                        const int col = co.value(QStringLiteral("col")).toInt(-1);
+                        if (row < 0 || col < 0) continue;
+                        QDomElement tbl = hfTbls[tIdx];
+                        int r = 0;
+                        for (QDomElement tr = tbl.firstChildElement(QStringLiteral("w:tr")); !tr.isNull(); tr = tr.nextSiblingElement(QStringLiteral("w:tr")), ++r) {
+                            if (r != row) continue;
+                            int vc = 0;
+                            for (QDomElement tc = tr.firstChildElement(QStringLiteral("w:tc")); !tc.isNull(); tc = tc.nextSiblingElement(QStringLiteral("w:tc"))) {
+                                int span = 1;
+                                const QDomElement tcPr = tc.firstChildElement(QStringLiteral("w:tcPr"));
+                                if (!tcPr.isNull()) {
+                                    const QDomElement gs = tcPr.firstChildElement(QStringLiteral("w:gridSpan"));
+                                    if (!gs.isNull()) span = qMax(1, gs.attribute(QStringLiteral("w:val")).toInt());
+                                }
+                                if (col >= vc && col < vc + span) {
+                                    QString val;
+                                    for (const char *tk : {"text", "value", "new_text", "content"}) {
+                                        const QString k = QLatin1String(tk);
+                                        if (co.contains(k)) { val = co.value(k).toVariant().toString(); break; }
+                                    }
+                                    // Preserve existing <w:tcPr>, <w:bookmarkStart/End>, <w:pPr>, <w:rPr>
+                                    QDomElement p = tc.firstChildElement(QStringLiteral("w:p"));
+                                    if (p.isNull()) {
+                                        p = dom.createElement(QStringLiteral("w:p"));
+                                        tc.appendChild(p);
+                                    }
+                                    const QDomNodeList tNodes = p.elementsByTagName(QStringLiteral("w:t"));
+                                    if (tNodes.count() > 0) {
+                                        QDomElement t0 = tNodes.at(0).toElement();
+                                        t0.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
+                                        while (t0.hasChildNodes()) t0.removeChild(t0.firstChild());
+                                        t0.appendChild(dom.createTextNode(val));
+                                        for (int k = 1; k < tNodes.count(); ++k) {
+                                            QDomElement ex = tNodes.at(k).toElement();
+                                            while (ex.hasChildNodes()) ex.removeChild(ex.firstChild());
+                                        }
+                                    } else {
+                                        QDomElement rEl = p.firstChildElement(QStringLiteral("w:r"));
+                                        if (rEl.isNull()) {
+                                            rEl = dom.createElement(QStringLiteral("w:r"));
+                                            p.appendChild(rEl);
+                                        }
+                                        QDomElement tEl = dom.createElement(QStringLiteral("w:t"));
+                                        tEl.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
+                                        tEl.appendChild(dom.createTextNode(val));
+                                        rEl.appendChild(tEl);
+                                    }
+                                    advStats.cellsEdited++;
+                                    break;
+                                }
+                                vc += span;
+                            }
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -6570,6 +6672,23 @@ QJsonObject AiCadOfficeEngine::editExcelDocument(const QJsonObject &args)
             removeStagedPack();
             return makeError(QStringLiteral("Проверка собранного .xlsx после правки не пройдена: %1")
                                  .arg(verifyErr.isEmpty() ? QStringLiteral("отсутствует xl/workbook.xml") : verifyErr));
+        }
+    }
+
+    // W3-14: Automatically compute and embed cached <v> values for all supported formulas (no Excel needed)
+    {
+        const QString recalcPath = stagedPackPath + QStringLiteral(".recalc");
+        AiExcelTargetedEditRequest rReq;
+        rReq.sourcePath = stagedPackPath;
+        rReq.outputPath = recalcPath;
+        rReq.overwriteDest = true;
+        rReq.updateComputedCaches = true;
+        AiExcelTargetedEditResult rRes;
+        if (AiExcelFormulaEvaluator::applyTargetedEdits(rReq, rRes) && rRes.ok && QFileInfo::exists(recalcPath)) {
+            QFile::remove(stagedPackPath);
+            QFile::rename(recalcPath, stagedPackPath);
+        } else if (QFileInfo::exists(recalcPath)) {
+            QFile::remove(recalcPath);
         }
     }
 

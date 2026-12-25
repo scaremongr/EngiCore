@@ -608,6 +608,53 @@ bool AiExcelWorkbookModel::loadFromPackage(const AiOoxmlPackage &pkg,
             expr.replace(kErrTokRe, QStringLiteral(" "));
         }
 
+        // 4b.5 3D sheet-span references (e.g. Sheet1:Sheet3!D10 or 'Sheet 1:Sheet 3'!A1:B2)
+        static const QRegularExpression kRef3dRe(
+            QStringLiteral("(?<![A-Za-z0-9_\\.])(?:'([^':]+):([^']+)'|([A-Za-z0-9_\\.\\x{0400}-\\x{04FF}]+):([A-Za-z0-9_\\.\\x{0400}-\\x{04FF}]+))!(\\$?[A-Za-z]{1,3}\\$?\\d{1,7})(?::(\\$?[A-Za-z]{1,3}\\$?\\d{1,7}))?(?![A-Za-z0-9_\\(])"));
+        {
+            QVector<QPair<int, int>> spans3d;
+            auto it3d = kRef3dRe.globalMatch(expr);
+            while (it3d.hasNext()) {
+                const auto m = it3d.next();
+                spans3d.append({m.capturedStart(), m.capturedEnd()});
+                const QString rawS1 = !m.captured(1).isEmpty() ? m.captured(1) : m.captured(3);
+                const QString rawS2 = !m.captured(2).isEmpty() ? m.captured(2) : m.captured(4);
+                const QString s1Name = resolveSheetExactName(outModel.sheets, normalizeSheetPrefix(rawS1));
+                const QString s2Name = resolveSheetExactName(outModel.sheets, normalizeSheetPrefix(rawS2));
+                int r1 = 0, c1 = 0;
+                if (!parseCellCoord(m.captured(5), r1, c1)) continue;
+                int r2 = r1, c2 = c1;
+                if (!m.captured(6).isEmpty() && !parseCellCoord(m.captured(6), r2, c2)) continue;
+                int sIdx1 = -1, sIdx2 = -1;
+                for (int si = 0; si < outModel.sheets.size(); ++si) {
+                    if (outModel.sheets.at(si).name == s1Name) sIdx1 = si;
+                    if (outModel.sheets.at(si).name == s2Name) sIdx2 = si;
+                }
+                if (sIdx1 < 0 || sIdx2 < 0) {
+                    outModel.graph.edges.append(AiExcelDependencyEdge{fromAddr, m.captured(0), QStringLiteral("unknown")});
+                    outModel.graph.unknownDependencyCells.insert(fromAddr);
+                    continue;
+                }
+                const int minR = qMin(r1, r2), maxR = qMax(r1, r2);
+                const int minC = qMin(c1, c2), maxC = qMax(c1, c2);
+                for (int si = qMin(sIdx1, sIdx2); si <= qMax(sIdx1, sIdx2); ++si) {
+                    const QString &sn = outModel.sheets.at(si).name;
+                    for (int rr = minR; rr <= maxR; ++rr) {
+                        for (int cc = minC; cc <= maxC; ++cc) {
+                            const QString tgt = makeFullAddr(sn, makeCellRef(rr, cc));
+                            outModel.graph.edges.append(AiExcelDependencyEdge{fromAddr, tgt, QStringLiteral("cell")});
+                            appendUniqueStr(outModel.graph.dependenciesByCell[fromAddr], tgt);
+                            appendUniqueStr(outModel.graph.dependentsByCell[tgt], fromAddr);
+                        }
+                    }
+                }
+            }
+            for (int i = spans3d.size() - 1; i >= 0; --i) {
+                expr.replace(spans3d.at(i).first, spans3d.at(i).second - spans3d.at(i).first,
+                             QString(spans3d.at(i).second - spans3d.at(i).first, QLatin1Char(' ')));
+            }
+        }
+
         // 4c. Sheet-qualified or local cell / range references
         QVector<QPair<int, int>> matchedSpans;
         {

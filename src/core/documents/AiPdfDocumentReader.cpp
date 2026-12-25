@@ -2,6 +2,7 @@
 
 #include "AiToolCancellation.h"
 
+#include <QBuffer>
 #include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
@@ -12,11 +13,146 @@
 #include <QPdfDocument>
 #include <QPdfDocumentRenderOptions>
 #include <QPdfSelection>
+#include <QProcess>
 #include <QRegularExpression>
+#include <QStandardPaths>
+#include <QTemporaryFile>
 #include <QtMath>
 #include <algorithm>
 
 namespace {
+
+QString findTesseractExecutable()
+{
+    return QStandardPaths::findExecutable(QStringLiteral("tesseract"));
+}
+
+QString resolveTesseractLanguages(const QString &tesseractExe, const QString &requestedLangs)
+{
+    const QString req = requestedLangs.trimmed();
+    if (!req.isEmpty()) return req;
+    if (tesseractExe.isEmpty()) return QStringLiteral("eng");
+    QProcess proc;
+    proc.start(tesseractExe, {QStringLiteral("--list-langs")});
+    if (!proc.waitForFinished(4000)) return QStringLiteral("eng");
+    const QString out = QString::fromUtf8(proc.readAllStandardOutput() + "\n" + proc.readAllStandardError());
+    const QStringList lines = out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    bool hasEng = false, hasRus = false;
+    for (const QString &ln : lines) {
+        const QString t = ln.trimmed().toLower();
+        if (t == QLatin1String("eng")) hasEng = true;
+        else if (t == QLatin1String("rus")) hasRus = true;
+    }
+    if (hasRus && hasEng) return QStringLiteral("rus+eng");
+    if (hasRus) return QStringLiteral("rus");
+    return QStringLiteral("eng");
+}
+
+bool runTesseractCliOcr(const QString &tesseractExe,
+                        const QImage &image,
+                        const QString &requestedLangs,
+                        QList<AiOcrTextBox> &boxesOut,
+                        QString &langOut,
+                        QString &errOut)
+{
+    boxesOut.clear();
+    if (tesseractExe.isEmpty() || image.isNull()) {
+        errOut = QStringLiteral("Tesseract CLI недоступен.");
+        return false;
+    }
+    QTemporaryFile tmpPng;
+    tmpPng.setFileTemplate(QStringLiteral("aicore_ocr_XXXXXX.png"));
+    if (!tmpPng.open()) {
+        errOut = QStringLiteral("Не удалось создать временный PNG для Tesseract.");
+        return false;
+    }
+    const QString tmpPath = tmpPng.fileName();
+    tmpPng.close();
+    if (!image.save(tmpPath, "PNG")) {
+        errOut = QStringLiteral("Не удалось сохранить временный PNG для Tesseract.");
+        return false;
+    }
+
+    langOut = resolveTesseractLanguages(tesseractExe, requestedLangs);
+    QProcess proc;
+    proc.start(tesseractExe, {tmpPath, QStringLiteral("stdout"), QStringLiteral("-l"), langOut, QStringLiteral("--psm"), QStringLiteral("6"), QStringLiteral("tsv")});
+    if (!proc.waitForFinished(25000)) {
+        proc.kill();
+        errOut = QStringLiteral("Таймаут вызова Tesseract CLI.");
+        return false;
+    }
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+        errOut = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+        if (errOut.isEmpty()) errOut = QStringLiteral("Tesseract завершился с кодом %1.").arg(proc.exitCode());
+        return false;
+    }
+    const QString tsv = QString::fromUtf8(proc.readAllStandardOutput());
+    const QStringList lines = tsv.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (int i = 1; i < lines.size(); ++i) {
+        const QStringList cols = lines.at(i).split(QLatin1Char('\t'));
+        if (cols.size() < 12) continue;
+        if (cols.at(0).trimmed() != QLatin1String("5")) continue; // word level
+        const QString word = cols.at(11).trimmed();
+        if (word.isEmpty()) continue;
+        const int x = cols.at(6).toInt();
+        const int y = cols.at(7).toInt();
+        const int w = cols.at(8).toInt();
+        const int h = cols.at(9).toInt();
+        AiOcrTextBox b;
+        b.text = word;
+        b.pixelRect = QRectF(x, y, qMax(1, w), qMax(1, h));
+        boxesOut.append(b);
+    }
+    return true;
+}
+
+QJsonArray reconstructTableRows(const QList<AiPdfTextFragment> &sortedFrags)
+{
+    QJsonArray rows;
+    QJsonArray curRow;
+    double curBandY = -1.0;
+    double prevRightX = -1.0;
+    QString curCell;
+    auto flushCell = [&]() {
+        const QString t = curCell.trimmed();
+        if (!t.isEmpty()) curRow.append(t);
+        curCell.clear();
+    };
+    auto flushRow = [&]() {
+        flushCell();
+        if (!curRow.isEmpty()) rows.append(curRow);
+        curRow = QJsonArray{};
+        prevRightX = -1.0;
+    };
+    for (const AiPdfTextFragment &f : sortedFrags) {
+        const QString txt = f.text.trimmed();
+        if (txt.isEmpty()) continue;
+        const QRectF r = f.region.normalizedRect;
+        if (curBandY < 0.0) {
+            curBandY = r.top();
+            curCell = txt;
+            prevRightX = r.right();
+            continue;
+        }
+        if (qAbs(r.top() - curBandY) > 0.012) {
+            flushRow();
+            curBandY = r.top();
+            curCell = txt;
+            prevRightX = r.right();
+            continue;
+        }
+        const double xGap = r.left() - prevRightX;
+        if (xGap > 0.018) {
+            flushCell();
+            curCell = txt;
+        } else {
+            curCell += QLatin1Char(' ') + txt;
+        }
+        prevRightX = qMax(prevRightX, r.right());
+    }
+    flushRow();
+    return rows;
+}
 
 QRectF clampNormRect(const QRectF &r)
 {
@@ -286,6 +422,7 @@ QJsonObject AiPdfPageContent::toJson() const
         {QStringLiteral("ocr_unavailable"), ocrUnavailable},
         {QStringLiteral("duplicate_ocr_fragments_dropped"), duplicateOcrFragmentsDropped},
         {QStringLiteral("fragments"), fragArr},
+        {QStringLiteral("table_rows"), tableRows},
         {QStringLiteral("combined_text"), combinedText},
         {QStringLiteral("limitations"), QJsonArray::fromStringList(limitations)}
     };
@@ -632,6 +769,8 @@ bool AiPdfDocumentReader::readPdf(const AiPdfReadRequest &req, AiPdfReadResult &
         if (needsOcr) {
             pc.ocrAttempted = true;
             bool available = false;
+            bool useTesseract = false;
+            QString tesseractExe;
             if (req.simulateOcrUnavailable) {
                 available = false;
             } else if (req.customOcrCallback) {
@@ -641,7 +780,15 @@ bool AiPdfDocumentReader::readPdf(const AiPdfReadRequest &req, AiPdfReadResult &
                     ocrAvailabilityChecked = true;
                     systemOcrAvailable = AiWindowsOcr::isAvailable();
                 }
-                available = systemOcrAvailable;
+                if (systemOcrAvailable) {
+                    available = true;
+                } else {
+                    tesseractExe = findTesseractExecutable();
+                    if (!tesseractExe.isEmpty()) {
+                        available = true;
+                        useTesseract = true;
+                    }
+                }
             }
 
             if (!available) {
@@ -660,6 +807,8 @@ bool AiPdfDocumentReader::readPdf(const AiPdfReadRequest &req, AiPdfReadResult &
                 bool okOcr = false;
                 if (req.customOcrCallback) {
                     okOcr = req.customOcrCallback(targetImg, boxes, lang, ocrErr);
+                } else if (useTesseract) {
+                    okOcr = runTesseractCliOcr(tesseractExe, targetImg, req.ocrLanguages, boxes, lang, ocrErr);
                 } else {
                     QString unusedFull;
                     okOcr = AiWindowsOcr::recognizeImageDetailed(targetImg, boxes, unusedFull, &lang, &ocrErr);
@@ -722,6 +871,22 @@ bool AiPdfDocumentReader::readPdf(const AiPdfReadRequest &req, AiPdfReadResult &
                              if (qAbs(dy) > 0.01) return dy < 0.0;
                              return a.region.normalizedRect.left() < b.region.normalizedRect.left();
                          });
+
+        pc.tableRows = reconstructTableRows(pc.fragments);
+
+        if (req.includeVisionImages && !targetImg.isNull()) {
+            QImage scaled = targetImg;
+            if (scaled.width() > 1600 || scaled.height() > 1600) {
+                scaled = scaled.scaled(1600, 1600, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            }
+            QByteArray pngBytes;
+            QBuffer buf(&pngBytes);
+            buf.open(QIODevice::WriteOnly);
+            if (scaled.save(&buf, "PNG") && !pngBytes.isEmpty()) {
+                out.visionImages.append(QStringLiteral("data:image/png;base64,") +
+                                        QString::fromLatin1(pngBytes.toBase64()));
+            }
+        }
 
         QStringList lines;
         for (const AiPdfTextFragment &f : pc.fragments) {

@@ -4,6 +4,7 @@
 #include "AiCore_global.h"
 #include "AiWindowsOcr.h"
 
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
 #include <QRectF>
@@ -53,6 +54,7 @@ struct AICORE_EXPORT AiPdfPageContent
     QString ocrLanguage;
     int duplicateOcrFragmentsDropped = 0;
     QList<AiPdfTextFragment> fragments;
+    QJsonArray tableRows;
     QString combinedText;
     QStringList limitations;
 
@@ -67,6 +69,8 @@ struct AICORE_EXPORT AiPdfReadRequest
     int renderDpi = 150;           // Clamped 72..300
     int rotationDegrees = -1;      // -1 = auto, or explicit 0|90|180|270
     bool enableOcr = true;
+    bool includeVisionImages = false;
+    QString ocrLanguages;          // Optional e.g. "eng", "rus+eng"; empty = auto
     bool simulateOcrUnavailable = false;
     std::function<bool(const QImage &image,
                        QList<AiOcrTextBox> &boxesOut,
@@ -82,6 +86,7 @@ struct AICORE_EXPORT AiPdfReadResult
     int totalPages = 0;
     QList<int> selectedPages;
     QList<AiPdfPageContent> pages;
+    QJsonArray visionImages;
     bool complete = true;
     QStringList limitations;
     QString error;

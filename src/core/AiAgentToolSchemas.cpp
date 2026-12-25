@@ -325,6 +325,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"plot_id", propInt("Source Host Word document ID.")},
             {"file_path", propString("Optional local Word file path.")},
             {"author", propString("Reviewer author name (default 'ИИ-Инженер').")},
+            {"action", propString("Optional action: 'review' (default) or 'inspect_review' (lists tracked revisions & threaded comments via AiWordReviewEngine).")},
+            {"review_ops", propArray("Optional structured review operations [{kind: accept_revision|reject_revision|add_tracked_replacement|add_comment|reply_comment|set_thread_resolved|delete_comment, revision_id?, comment_id?, target_substring?, replacement_text?, comment_text?, resolved?, part_path?, block_path?}].")},
             {"comments", propArray("Array of review comments: [{element_index?|paragraph_match?|(table_index,row,col), text, author?}].",
                                    wordCommentItemSchema())},
             {"replacements", propObject("Optional map of old_text -> new_text recorded strictly as Word Track Changes (<w:del>/<w:ins>).")},
@@ -1571,12 +1573,16 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "read_pdf_pages",
-        "Read selected PDF pages (1-based ranges like '1-3,5') with automatic rotation normalization, optional cropped region, text-layer/OCR provenance, and deduplication.",
+        "Read selected PDF pages (1-based ranges like '1-3,5') with automatic or explicit rotation normalization, normalized crop_rect [x,y,w,h], 2D table row reconstruction, optional Vision PNG rendering, text-layer/OCR provenance (Windows OCR + cross-platform Tesseract CLI fallback), and deduplication.",
         true, "expertise",
         QJsonObject{
             {"file_path", propString("Path to the PDF file.")},
             {"page_range", propString("Optional 1-based page range, e.g. '1-2,4' (omit for all pages).")},
-            {"enable_ocr", propBool("Run Windows OCR on scan pages lacking a text layer (default true).")},
+            {"crop_rect", propArray("Optional normalized crop rectangle [x, y, width, height] in 0..1 (top-left origin), e.g. [0.55, 0.80, 0.45, 0.20] for a title block.")},
+            {"rotation_degrees", propInt("Optional explicit rotation override: -1 (auto, default), 0, 90, 180, or 270.")},
+            {"include_vision_images", propBool("Attach rendered (and cropped) page PNGs as _vision_images for Vision inspection (default false).")},
+            {"ocr_languages", propString("Optional Tesseract OCR languages (e.g. 'eng', 'rus+eng'); empty = auto-select installed languages.")},
+            {"enable_ocr", propBool("Run OCR (Windows OCR / Tesseract CLI) on scan or mixed pages (default true).")},
             {"render_dpi", propInt("Render DPI for scan inspection/OCR (72..300, default 150).")}
         },
         {"file_path"}));
