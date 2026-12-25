@@ -1,4 +1,5 @@
 #include "AiSecurityAuditWidget.h"
+#include "AiDialogTheme.h"
 #include "AiHostBridge.h"
 #include "AiMarkdownViewer.h"
 
@@ -37,10 +38,11 @@ void AiSecurityAuditWidget::buildUi()
     root->setSpacing(8);
 
     // 1. Top KPI strip
+    const bool dark = AiDialogTheme::isDark(this);
     auto *kpiFrame = new QFrame(this);
-    kpiFrame->setFrameShape(QFrame::StyledPanel);
+    kpiFrame->setProperty("aiRole", QStringLiteral("card"));
     auto *kpiLayout = new QHBoxLayout(kpiFrame);
-    kpiLayout->setContentsMargins(10, 8, 10, 8);
+    kpiLayout->setContentsMargins(12, 8, 12, 8);
     kpiLayout->setSpacing(14);
 
     mProfileBadge = new QLabel(kpiFrame);
@@ -108,11 +110,16 @@ void AiSecurityAuditWidget::buildUi()
     auto *btnRow = new QHBoxLayout();
     btnRow->setSpacing(8);
 
-    auto *refreshBtn = new QPushButton(tr("🔄 Обновить"), this);
-    auto *verifyBtn = new QPushButton(tr("🔐 Проверить SHA-256 цепочку"), this);
-    auto *saveMdBtn = new QPushButton(tr("📄 Сохранить отчёт (.md)…"), this);
-    auto *exportSiemBtn = new QPushButton(tr("📤 Экспорт SIEM (.json / .cef)…"), this);
-    auto *openDirBtn = new QPushButton(tr("📂 Папка логов"), this);
+    auto *refreshBtn = new QPushButton(tr("Обновить"), this);
+    refreshBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Refresh, dark, false, 13));
+    auto *verifyBtn = new QPushButton(tr("Проверить SHA-256 цепочку"), this);
+    verifyBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Shield, dark, false, 13));
+    auto *saveMdBtn = new QPushButton(tr("Отчёт (.md)…"), this);
+    saveMdBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::FileText, dark, false, 13));
+    auto *exportSiemBtn = new QPushButton(tr("Экспорт SIEM…"), this);
+    exportSiemBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Download, dark, false, 13));
+    auto *openDirBtn = new QPushButton(tr("Папка логов"), this);
+    openDirBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Folder, dark, false, 13));
 
     btnRow->addWidget(refreshBtn);
     btnRow->addWidget(verifyBtn);
@@ -136,11 +143,8 @@ void AiSecurityAuditWidget::buildUi()
         tr("Объём"),
         tr("Основание")
     });
-    mEventsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    AiDialogTheme::styleDataTable(mEventsTable);
     mEventsTable->setSelectionMode(QAbstractItemView::SingleSelection);
-    mEventsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    mEventsTable->setAlternatingRowColors(true);
-    mEventsTable->verticalHeader()->setVisible(false);
     mEventsTable->horizontalHeader()->setStretchLastSection(true);
     mEventsTable->setColumnWidth(0, 108);
     mEventsTable->setColumnWidth(1, 130);
@@ -394,32 +398,26 @@ void AiSecurityAuditWidget::onOpenFolderClicked()
 AiSecurityAuditDialog::AiSecurityAuditDialog(QWidget *parent)
     : QDialog(parent)
 {
-    setWindowTitle(tr("🛡️ Аудит безопасности и отчёт ИБ — AiCore"));
+    setWindowTitle(tr("Аудит безопасности и отчёт ИБ — AiCore"));
     resize(1180, 760);
 
-    const bool dark = (AiHostRegistry::host()->themeOverride() == 2) ||
-                      (AiHostRegistry::host()->themeOverride() == 0 &&
-                       palette().color(QPalette::Window).lightness() < 128);
-    if (dark) {
-        setStyleSheet(QStringLiteral(
-            "QDialog, AiSecurityAuditWidget { background-color: #0d1117; color: #e2e8f0; }"
-            "QFrame { background-color: #161b22; color: #e2e8f0; border-color: #30363d; }"
-            "QLabel, QCheckBox { color: #e2e8f0; background: transparent; }"
-            "QLineEdit, QComboBox { background-color: #161b22; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 2px 6px; }"
-            "QPushButton { background-color: #21262d; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 3px 10px; }"
-            "QPushButton:hover { background-color: #30363d; }"
-            "QTableWidget { background-color: #0d1117; alternate-background-color: #161b22; color: #e2e8f0; gridline-color: #30363d; border: 1px solid #30363d; }"
-            "QHeaderView::section { background-color: #161b22; color: #cbd5e1; border: 1px solid #30363d; padding: 4px; }"));
-    }
+    const bool dark = AiDialogTheme::isDark(this);
+    AiDialogTheme::apply(this, dark);
 
     auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
     mWidget = new AiSecurityAuditWidget(this);
     layout->addWidget(mWidget, 1);
 
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
-    if (auto *closeBtn = buttons->button(QDialogButtonBox::Close)) {
-        closeBtn->setText(tr("Закрыть"));
-    }
-    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
-    layout->addWidget(buttons);
+    auto *footerBar = new QFrame(this);
+    footerBar->setObjectName(QStringLiteral("aiDialogFooterBar"));
+    footerBar->setStyleSheet(AiDialogTheme::footerBarStyle(dark));
+    auto *footLay = new QHBoxLayout(footerBar);
+    footLay->setContentsMargins(12, 8, 12, 8);
+    footLay->addStretch(1);
+    auto *closeBtn = new QPushButton(tr("Закрыть"), footerBar);
+    connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
+    footLay->addWidget(closeBtn);
+    layout->addWidget(footerBar, 0);
 }

@@ -1,5 +1,6 @@
 #include "AiSettingsDialog.h"
 #include "AiCliSubscriptionBackend.h"
+#include "AiDialogTheme.h"
 #include "AiSecurityAuditWidget.h"
 #include "AiSessionStore.h"
 #include "AiDomainGuide.h"
@@ -684,62 +685,15 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     setWindowTitle(tr("Настройки ИИ-Инженера"));
     setMinimumSize(700, 500);
-    const bool darkTheme = (AiHostRegistry::host() && AiHostRegistry::host()->themeOverride() == 2) ||
-                           ((!AiHostRegistry::host() || AiHostRegistry::host()->themeOverride() == 0) &&
-                            palette().color(QPalette::Window).lightness() < 128);
-    if (darkTheme) {
-        QPalette dp = palette();
-        dp.setColor(QPalette::Window, QColor(QStringLiteral("#0d1117")));
-        dp.setColor(QPalette::WindowText, QColor(QStringLiteral("#e2e8f0")));
-        dp.setColor(QPalette::Base, QColor(QStringLiteral("#161b22")));
-        dp.setColor(QPalette::AlternateBase, QColor(QStringLiteral("#1c2128")));
-        dp.setColor(QPalette::Text, QColor(QStringLiteral("#f1f5f9")));
-        dp.setColor(QPalette::Button, QColor(QStringLiteral("#21262d")));
-        dp.setColor(QPalette::ButtonText, QColor(QStringLiteral("#f1f5f9")));
-        dp.setColor(QPalette::Mid, QColor(QStringLiteral("#64748b")));
-        dp.setColor(QPalette::Dark, QColor(QStringLiteral("#30363d")));
-        dp.setColor(QPalette::Light, QColor(QStringLiteral("#475569")));
-        dp.setColor(QPalette::Highlight, QColor(QStringLiteral("#1f6feb")));
-        dp.setColor(QPalette::HighlightedText, QColor(QStringLiteral("#ffffff")));
-        setPalette(dp);
-        setStyleSheet(QStringLiteral(
-            "QDialog { background-color: #0d1117; color: #e2e8f0; }"
-            "QWidget { color: #e2e8f0; }"
-            "QTabWidget::pane { background-color: #0d1117; border: 1px solid #30363d; border-radius: 4px; }"
-            "QTabBar::tab { background-color: #161b22; color: #94a3b8; border: 1px solid #30363d; border-bottom: none; padding: 5px 10px; margin-right: 2px; border-top-left-radius: 4px; border-top-right-radius: 4px; }"
-            "QTabBar::tab:selected { background-color: #0d1117; color: #f8fafc; font-weight: bold; }"
-            "QTabBar::tab:hover:!selected { background-color: #21262d; color: #e2e8f0; }"
-            "QGroupBox { background-color: #0d1117; border: 1px solid #30363d; border-radius: 6px; margin-top: 10px; padding-top: 8px; color: #e2e8f0; }"
-            "QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; left: 10px; padding: 0 4px; color: #cbd5e1; }"
-            "QFrame { background-color: #161b22; border-color: #30363d; }"
-            "QScrollArea, QScrollArea > QWidget > QWidget { background-color: #0d1117; border: none; }"
-            "QListWidget { background-color: #161b22; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; }"
-            "QListWidget::item:selected { background-color: #1f6feb; color: #ffffff; }"
-            "QListWidget::item:hover:!selected { background-color: #21262d; }"
-            "QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit { background-color: #161b22; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 3px 6px; }"
-            "QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QPlainTextEdit:disabled { background-color: #11161d; color: #64748b; }"
-            "QComboBox QAbstractItemView { background-color: #161b22; color: #f1f5f9; selection-background-color: #1f6feb; border: 1px solid #30363d; }"
-            "QPushButton { background-color: #21262d; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 4px 10px; }"
-            "QPushButton:hover { background-color: #30363d; }"
-            "QPushButton:disabled { color: #64748b; background-color: #161b22; }"
-            "QToolButton { background-color: #21262d; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 2px 4px; }"
-            "QToolButton:hover { background-color: #30363d; }"
-            "QToolButton:checked { background-color: #1f6feb; border-color: #388bfd; }"
-            "QCheckBox, QLabel { color: #e2e8f0; background: transparent; }"
-            "QCheckBox { min-height: 20px; spacing: 6px; }"
-            "QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #64748b; border-radius: 3px; background-color: #161b22; }"
-            "QCheckBox::indicator:hover { border-color: #93c5fd; }"
-            "QCheckBox::indicator:checked { background-color: #1f6feb; border: 2px solid #93c5fd; }"
-            "QCheckBox::indicator:disabled { background-color: #11161d; border-color: #30363d; }"
-            "QCheckBox:disabled { color: #64748b; }"
-            "QSplitter::handle { background-color: #30363d; }"));
-    }
-    const QString mutedColor = darkTheme ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b");
+    const bool darkTheme = AiDialogTheme::isDark(this);
+    AiDialogTheme::apply(this, darkTheme);
+    const AiDialogPalette themePal = AiDialogTheme::palette(darkTheme);
+    const QString mutedColor = themePal.textMuted.name();
     const QString warnColor = darkTheme ? QStringLiteral("#fbbf24") : QStringLiteral("#92400e");
     const QString infoColor = darkTheme ? QStringLiteral("#93c5fd") : QStringLiteral("#1e3a8a");
     const QString errColor = darkTheme ? QStringLiteral("#f87171") : QStringLiteral("#b91c1c");
     const QString okColor = darkTheme ? QStringLiteral("#4ade80") : QStringLiteral("#15803d");
-    const QString neutralResultColor = darkTheme ? QStringLiteral("#cbd5e1") : QStringLiteral("#374151");
+    const QString neutralResultColor = themePal.textSecondary.name();
     {
         QScreen *scr = parent ? parent->screen() : nullptr;
         if (!scr) scr = QGuiApplication::screenAt(QCursor::pos());
@@ -785,7 +739,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         fl->setRowWrapPolicy(QFormLayout::DontWrapRows);
         fl->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
         fl->setVerticalSpacing(7);
-        fl->setHorizontalSpacing(10);
+        fl->setHorizontalSpacing(8);
     };
 
     const QJsonObject enterprisePolicy = AiHostRegistry::host()
@@ -798,34 +752,61 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
                                    !enterprisePolicy.value(QStringLiteral("searxng_url")).toString().trimmed().isEmpty();
 
     auto *rootLayout = new QVBoxLayout(this);
-    rootLayout->setContentsMargins(10, 10, 10, 10);
-    rootLayout->setSpacing(8);
+    rootLayout->setContentsMargins(0, 0, 0, 0);
+    rootLayout->setSpacing(0);
 
-    auto *tabs = new QTabWidget(this);
-    rootLayout->addWidget(tabs, 1);
+    auto *bodyRow = new QHBoxLayout();
+    bodyRow->setContentsMargins(0, 0, 0, 0);
+    bodyRow->setSpacing(0);
+
+    auto *sidebarFrame = new QFrame(this);
+    sidebarFrame->setObjectName(QStringLiteral("aiDialogSidebarFrame"));
+    sidebarFrame->setStyleSheet(AiDialogTheme::sidebarFrameStyle(darkTheme));
+    auto *sidebarLay = new QVBoxLayout(sidebarFrame);
+    sidebarLay->setContentsMargins(4, 12, 4, 10);
+    sidebarLay->setSpacing(8);
+
+    auto *sidebarTitle = new QLabel(tr("Настройки ИИ"), sidebarFrame);
+    sidebarTitle->setStyleSheet(QStringLiteral("font-size: 9.8pt; font-weight: 700; color: %1; padding: 0px 6px 2px 6px;")
+                                    .arg(themePal.textPrimary.name()));
+    sidebarLay->addWidget(sidebarTitle, 0);
+
+    auto *contentWrap = new QWidget(this);
+    auto *contentLay = new QVBoxLayout(contentWrap);
+    contentLay->setContentsMargins(6, 6, 6, 4);
+    contentLay->setSpacing(0);
+
+    auto *tabs = new QTabWidget(contentWrap);
+    contentLay->addWidget(tabs, 1);
+
+    bodyRow->addWidget(sidebarFrame, 0);
+    bodyRow->addWidget(contentWrap, 1);
+    rootLayout->addLayout(bodyRow, 1);
 
     // =========================================================================
     // TAB 0: Профили моделей (resizable QSplitter Master–Detail)
     // =========================================================================
     auto *modelsTab = new QWidget(tabs);
     auto *masterDetailRow = new QHBoxLayout(modelsTab);
-    masterDetailRow->setContentsMargins(8, 8, 8, 8);
+    masterDetailRow->setContentsMargins(2, 2, 2, 2);
     masterDetailRow->setSpacing(0);
 
     auto *splitter = new QSplitter(Qt::Horizontal, modelsTab);
     splitter->setChildrenCollapsible(false);
-    splitter->setHandleWidth(6);
+    splitter->setHandleWidth(5);
     masterDetailRow->addWidget(splitter, 1);
 
     // ── Left Column: Profiles List (resizable, stretches vertically) ──
     auto *leftCol = new QWidget(splitter);
-    leftCol->setMinimumWidth(220);
+    leftCol->setMinimumWidth(166);
     leftCol->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
     auto *listGroupLay = new QVBoxLayout(leftCol);
-    listGroupLay->setContentsMargins(0, 0, 6, 0);
+    listGroupLay->setContentsMargins(0, 0, 4, 0);
     listGroupLay->setSpacing(6);
 
-    auto *listHeaderLabel = new QLabel(tr("<b>Мои профили</b>"), leftCol);
+    auto *listHeaderLabel = new QLabel(tr("Профили моделей"), leftCol);
+    listHeaderLabel->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 9pt; color: %1; padding: 2px 2px 0px 2px;")
+                                       .arg(themePal.textPrimary.name()));
     listGroupLay->addWidget(listHeaderLabel, 0);
 
     auto *profilesList = new QListWidget(leftCol);
@@ -835,6 +816,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     profilesList->setUniformItemSizes(false);
     profilesList->setWordWrap(false);
     profilesList->setTextElideMode(Qt::ElideRight);
+    profilesList->setIconSize(QSize(16, 16));
     profilesList->setSpacing(2);
     profilesList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     profilesList->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
@@ -851,13 +833,17 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     profTopBtns->setContentsMargins(0, 0, 0, 0);
     profTopBtns->setSpacing(4);
 
-    auto *addProfileBtn = new QPushButton(tr("+ Добавить"), leftCol);
+    auto *addProfileBtn = new QPushButton(tr("Добавить"), leftCol);
+    addProfileBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Plus, darkTheme, false, 13));
     addProfileBtn->setObjectName(QStringLiteral("aiSettingsAddProfileBtn"));
     addProfileBtn->setToolTip(tr("Создать новый профиль (подписка CLI, локальный сервер или API) · Insert"));
     auto *addProfileMenu = new QMenu(addProfileBtn);
     addProfileBtn->setMenu(addProfileMenu);
 
-    auto *dupProfileBtn = new QPushButton(tr("Копия"), leftCol);
+    auto *dupProfileBtn = new QPushButton(leftCol);
+    dupProfileBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Copy, darkTheme, false, 13));
+    dupProfileBtn->setFixedWidth(26);
+    dupProfileBtn->setStyleSheet(QStringLiteral("padding: 4px 2px;"));
     dupProfileBtn->setObjectName(QStringLiteral("aiSettingsDupProfileBtn"));
     dupProfileBtn->setToolTip(tr("Дублировать выбранный профиль (Ctrl+D)"));
 
@@ -865,29 +851,38 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     profTopBtns->addWidget(dupProfileBtn, 0);
     listGroupLay->addLayout(profTopBtns, 0);
 
-    // Row 2 under list: ★ Активный | ↑ | ↓ | 🗑
+    // Row 2 under list: Активный | ↑ | ↓ | 🗑
     auto *profBottomBtns = new QHBoxLayout();
     profBottomBtns->setContentsMargins(0, 0, 0, 0);
-    profBottomBtns->setSpacing(4);
+    profBottomBtns->setSpacing(3);
 
-    auto *setActiveBtn = new QPushButton(tr("★ Активный"), leftCol);
+    auto *setActiveBtn = new QPushButton(tr("Активен"), leftCol);
+    setActiveBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Star, darkTheme, false, 13));
     setActiveBtn->setObjectName(QStringLiteral("aiSettingsSetActiveBtn"));
+    setActiveBtn->setStyleSheet(QStringLiteral("padding: 5px 5px;"));
     setActiveBtn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     setActiveBtn->setToolTip(tr("Назначить выбранный профиль активным по умолчанию (Пробел)"));
 
-    auto *moveUpBtn = new QPushButton(QStringLiteral("↑"), leftCol);
+    auto *moveUpBtn = new QPushButton(leftCol);
+    moveUpBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::ArrowUp, darkTheme, false, 13));
     moveUpBtn->setObjectName(QStringLiteral("aiSettingsMoveUpBtn"));
-    moveUpBtn->setFixedWidth(28);
+    moveUpBtn->setFixedWidth(25);
+    moveUpBtn->setStyleSheet(QStringLiteral("padding: 4px 2px;"));
     moveUpBtn->setToolTip(tr("Переместить профиль выше (Alt+↑)"));
 
-    auto *moveDownBtn = new QPushButton(QStringLiteral("↓"), leftCol);
+    auto *moveDownBtn = new QPushButton(leftCol);
+    moveDownBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::ArrowDown, darkTheme, false, 13));
     moveDownBtn->setObjectName(QStringLiteral("aiSettingsMoveDownBtn"));
-    moveDownBtn->setFixedWidth(28);
+    moveDownBtn->setFixedWidth(25);
+    moveDownBtn->setStyleSheet(QStringLiteral("padding: 4px 2px;"));
     moveDownBtn->setToolTip(tr("Переместить профиль ниже (Alt+↓)"));
 
-    auto *delProfileBtn = new QPushButton(QStringLiteral("🗑"), leftCol);
+    auto *delProfileBtn = new QPushButton(leftCol);
+    delProfileBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Trash, darkTheme, false, 13));
+    delProfileBtn->setProperty("aiRole", QStringLiteral("danger"));
     delProfileBtn->setObjectName(QStringLiteral("aiSettingsDelProfileBtn"));
-    delProfileBtn->setFixedWidth(30);
+    delProfileBtn->setFixedWidth(26);
+    delProfileBtn->setStyleSheet(QStringLiteral("padding: 4px 2px;"));
     delProfileBtn->setToolTip(tr("Удалить выбранный профиль (Del)"));
 
     profBottomBtns->addWidget(setActiveBtn, 1);
@@ -897,57 +892,54 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     listGroupLay->addLayout(profBottomBtns, 0);
 
     if (customProvidersLocked) {
-        auto *lockLbl = new QLabel(tr("🔒 Добавление личных API-провайдеров ограничено администратором."), leftCol);
+        auto *lockLbl = new QLabel(tr("Добавление личных API-провайдеров ограничено администратором."), leftCol);
         lockLbl->setWordWrap(true);
-        lockLbl->setStyleSheet(QStringLiteral("color: %1; font-size: 85%;").arg(warnColor));
+        lockLbl->setStyleSheet(QStringLiteral("color: %1; font-size: 8.5pt;").arg(warnColor));
         listGroupLay->addWidget(lockLbl, 0);
     }
 
     // ── Right Column: Clean Top-Anchored Profile Form inside ScrollArea (fits any screen / DPI) ──
     auto *rightScroll = new QScrollArea(splitter);
-    rightScroll->setMinimumWidth(360);
+    rightScroll->setMinimumWidth(285);
     rightScroll->setWidgetResizable(true);
     rightScroll->setFrameShape(QFrame::NoFrame);
     rightScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     rightScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    splitter->setSizes({250, 645});
+    splitter->setSizes({172, 580});
+    splitter->setStretchFactor(0, 0);
+    splitter->setStretchFactor(1, 1);
     auto *rightPane = new QWidget(rightScroll);
     auto *rightCol = new QVBoxLayout(rightPane);
-    rightCol->setContentsMargins(6, 0, 4, 0);
-    rightCol->setSpacing(8);
+    rightCol->setContentsMargins(4, 0, 2, 0);
+    rightCol->setSpacing(10);
 
     auto *emptyStateLabel = new QLabel(
-        tr("<b>Список профилей пуст.</b> Нажмите «<b>+ Добавить</b>» слева (или клавишу <b>Insert</b>), "
+        tr("<b>Список профилей пуст.</b> Нажмите «<b>Добавить</b>» слева (или клавишу <b>Insert</b>), "
            "чтобы подключить <b>подписку через CLI</b> (Claude Code, OpenAI Codex, Gemini CLI), "
            "<b>локальный сервер</b> (Ollama, LM Studio / vLLM) или <b>облачный API</b>."),
         rightPane);
     emptyStateLabel->setObjectName(QStringLiteral("aiSettingsEmptyStateLabel"));
     emptyStateLabel->setWordWrap(true);
-    emptyStateLabel->setFrameShape(QFrame::StyledPanel);
-    emptyStateLabel->setMargin(10);
-    emptyStateLabel->setStyleSheet(darkTheme
-        ? QStringLiteral("QLabel#aiSettingsEmptyStateLabel { background-color: #161b22; color: #cbd5e1; border: 1px dashed #475569; border-radius: 6px; }")
-        : QStringLiteral("QLabel#aiSettingsEmptyStateLabel { background-color: #f8fafc; color: #334155; border: 1px dashed #94a3b8; border-radius: 6px; }"));
+    emptyStateLabel->setStyleSheet(AiDialogTheme::calloutStyle(AiCalloutKind::Info, darkTheme, 10, 12));
     emptyStateLabel->setVisible(mData.profiles.isEmpty());
     rightCol->addWidget(emptyStateLabel, 0);
 
     auto *corpBannerLbl = new QLabel(
-        tr("<b>🏢 Корпоративный профиль (настроен администратором).</b> "
+        tr("<b>Корпоративный профиль (настроен администратором).</b> "
            "Вы можете выбрать его активным для чата или переключиться на свой личный профиль."),
         rightPane);
     corpBannerLbl->setObjectName(QStringLiteral("aiSettingsCorpBanner"));
     corpBannerLbl->setWordWrap(true);
-    corpBannerLbl->setStyleSheet(darkTheme
-        ? QStringLiteral("QLabel#aiSettingsCorpBanner { background-color: #172554; color: #bfdbfe; border: 1px solid #3b82f6; border-radius: 6px; padding: 7px 9px; }")
-        : QStringLiteral("QLabel#aiSettingsCorpBanner { background-color: #eff6ff; color: #1e3a8a; border: 1px solid #93c5fd; border-radius: 6px; padding: 7px 9px; }"));
+    corpBannerLbl->setStyleSheet(AiDialogTheme::calloutStyle(AiCalloutKind::Info, darkTheme, 8, 10));
     corpBannerLbl->setVisible(false);
     rightCol->addWidget(corpBannerLbl, 0);
 
     // Group 1: Connection & Model
+    // Ensure zero horizontal overflow inside narrow QScrollAreas
     auto *connGroup = new QGroupBox(tr("Подключение и модель"), rightPane);
     connGroup->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Maximum);
     auto *form = new QFormLayout(connGroup);
-    form->setContentsMargins(10, 8, 10, 10);
+    form->setContentsMargins(0, 0, 0, 0);
     configureForm(form);
 
     auto *profileNameEdit = new QLineEdit(connGroup);
@@ -1003,12 +995,13 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     keyEdit->setEchoMode(QLineEdit::Password);
     auto *revealKeyBtn = new QToolButton(keyRowWidget);
     revealKeyBtn->setObjectName(QStringLiteral("aiSettingsRevealKeyBtn"));
-    revealKeyBtn->setText(QStringLiteral("👁"));
+    revealKeyBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Eye, darkTheme, false, 14));
     revealKeyBtn->setCheckable(true);
-    revealKeyBtn->setFixedSize(26, 24);
+    revealKeyBtn->setFixedSize(26, 26);
     revealKeyBtn->setToolTip(tr("Показать / скрыть API-ключ"));
-    connect(revealKeyBtn, &QToolButton::toggled, this, [keyEdit](bool show) {
+    connect(revealKeyBtn, &QToolButton::toggled, this, [keyEdit, revealKeyBtn, darkTheme](bool show) {
         keyEdit->setEchoMode(show ? QLineEdit::Normal : QLineEdit::Password);
+        revealKeyBtn->setIcon(AiDialogTheme::buttonIcon(show ? AiIcon::EyeOff : AiIcon::Eye, darkTheme, false, 14));
     });
     keyRow->addWidget(keyEdit, 1);
     keyRow->addWidget(revealKeyBtn, 0);
@@ -1021,8 +1014,10 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     auto *modelCombo = new QComboBox(modelRowWidget);
     modelCombo->setEditable(true);
     configureShrinkableCombo(modelCombo, 10);
-    auto *refreshModelsBtn = new QPushButton(tr("↻ Список"), modelRowWidget);
+    auto *refreshModelsBtn = new QPushButton(tr("Список"), modelRowWidget);
+    refreshModelsBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Refresh, darkTheme, false, 13));
     refreshModelsBtn->setObjectName(QStringLiteral("aiSettingsRefreshModelsBtn"));
+    refreshModelsBtn->setStyleSheet(QStringLiteral("padding: 5px 7px;"));
     configureCompactButton(refreshModelsBtn);
     refreshModelsBtn->setToolTip(tr("Загрузить актуальный каталог моделей с сервера провайдера (/models)"));
     modelRow->addWidget(modelCombo, 1);
@@ -1044,7 +1039,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     auto *paramsGroup = new QGroupBox(tr("Параметры ответа и памяти модели"), rightPane);
     paramsGroup->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Maximum);
     auto *paramsLay = new QVBoxLayout(paramsGroup);
-    paramsLay->setContentsMargins(10, 7, 10, 9);
+    paramsLay->setContentsMargins(0, 0, 0, 0);
     paramsLay->setSpacing(6);
 
     auto *paramsForm = new QFormLayout();
@@ -1082,7 +1077,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     tempSpin->setRange(0.0, 1.5);
     tempSpin->setSingleStep(0.1);
     tempSpin->setDecimals(2);
-    tempSpin->setFixedWidth(68);
+    tempSpin->setFixedWidth(74);
     tempSpin->setToolTip(tempTip);
 
     tempRow->addWidget(tempPresetCombo, 1);
@@ -1121,7 +1116,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     ctxSpin->setSingleStep(16);
     ctxSpin->setValue(128);
     ctxSpin->setSuffix(tr("K"));
-    ctxSpin->setFixedWidth(82);
+    ctxSpin->setFixedWidth(86);
     ctxSpin->setToolTip(ctxTip);
     ctxSpin->setVisible(false);
 
@@ -1156,7 +1151,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     maxOutSpin->setRange(512, 64000);
     maxOutSpin->setSingleStep(1024);
     maxOutSpin->setValue(8192);
-    maxOutSpin->setFixedWidth(92);
+    maxOutSpin->setFixedWidth(96);
     maxOutSpin->setToolTip(maxOutTip);
     maxOutSpin->setVisible(false);
 
@@ -1180,7 +1175,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     paramsHintLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 85%;").arg(mutedColor));
     paramsLay->addWidget(paramsHintLabel);
 
-    auto *visionCheck = new QCheckBox(tr("👁 Поддержка Vision (картинки / PDF)"), paramsGroup);
+    auto *visionCheck = new QCheckBox(tr("Поддержка Vision (картинки / PDF)"), paramsGroup);
     visionCheck->setToolTip(tr("Если включено, в модель передаются изображения страниц PDF, вставленные скриншоты и PNG-рендеры чертежей DWG.\nЕсли выключено, сканы и PDF читаются локально через встроенный Windows OCR."));
     auto *sslIgnoreCheck = new QCheckBox(tr("Игнорировать ошибки SSL-сертификата"), paramsGroup);
     sslIgnoreCheck->setToolTip(tr("Включайте для серверов с сертификатами Минцифры РФ (GigaChat) или внутрисетевых корпоративных серверов с самоподписанным сертификатом."));
@@ -1190,11 +1185,11 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     // Compact contour & provider hint box + connection test
     auto *infoFrame = new QFrame(rightPane);
-    infoFrame->setFrameShape(QFrame::StyledPanel);
+    infoFrame->setProperty("aiRole", QStringLiteral("card"));
     infoFrame->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Maximum);
     auto *infoLay = new QVBoxLayout(infoFrame);
-    infoLay->setContentsMargins(10, 7, 10, 7);
-    infoLay->setSpacing(4);
+    infoLay->setContentsMargins(12, 9, 12, 9);
+    infoLay->setSpacing(5);
 
     auto *tierBanner = new QLabel(infoFrame);
     tierBanner->setWordWrap(true);
@@ -1206,11 +1201,12 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     auto *testRow = new QHBoxLayout();
     testRow->setContentsMargins(0, 2, 0, 0);
     testRow->setSpacing(6);
-    auto *testBtn = new QPushButton(tr("Проверить подключение"), infoFrame);
+    auto *testBtn = new QPushButton(tr("Проверить"), infoFrame);
     testBtn->setObjectName(QStringLiteral("aiSettingsTestConnectionBtn"));
+    testBtn->setToolTip(tr("Проверить подключение к модели"));
     testBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
 
-    auto *cliLoginBtn = new QPushButton(tr("Открыть терминал для входа"), infoFrame);
+    auto *cliLoginBtn = new QPushButton(tr("Вход в CLI"), infoFrame);
     cliLoginBtn->setObjectName(QStringLiteral("aiSettingsCliLoginBtn"));
     cliLoginBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     cliLoginBtn->setCursor(Qt::PointingHandCursor);
@@ -1230,7 +1226,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     auto *copyStatusBtn = new QToolButton(infoFrame);
     copyStatusBtn->setObjectName(QStringLiteral("aiSettingsCopyStatusBtn"));
-    copyStatusBtn->setText(QStringLiteral("📋"));
+    copyStatusBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Copy, darkTheme, false, 14));
     copyStatusBtn->setFixedSize(26, 26);
     copyStatusBtn->setToolTip(tr("Скопировать текст результата / ошибки в буфер обмена"));
     copyStatusBtn->setVisible(false);
@@ -1282,7 +1278,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     // =========================================================================
     auto *privTab = new QWidget(tabs);
     auto *privLayout = new QVBoxLayout(privTab);
-    privLayout->setContentsMargins(10, 10, 10, 10);
+    privLayout->setContentsMargins(6, 6, 6, 6);
     privLayout->setSpacing(8);
 
     auto *privInfo = new QLabel(tr(
@@ -1293,7 +1289,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         privTab);
     privInfo->setWordWrap(true);
     privInfo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
-    privInfo->setStyleSheet("padding: 6px 8px; border: 1px solid #64748b; border-radius: 4px;");
+    privInfo->setStyleSheet(AiDialogTheme::calloutStyle(AiCalloutKind::Info, darkTheme, 7, 10));
     privLayout->addWidget(privInfo, 0);
 
     if (mData.privacy.policyLockedByAdmin) {
@@ -1330,7 +1326,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     policyCombo->setCurrentIndex(qBound(0, static_cast<int>(mData.privacy.allowedPolicy), 2));
     if (mData.privacy.gpoLocks.allowedPolicy) policyCombo->setEnabled(false);
 
-    auto *orDenyCheck = new QCheckBox(tr("data_collection = \"deny\""), privTab);
+    auto *orDenyCheck = new QCheckBox(tr("Запрет сбора (deny)"), privTab);
     orDenyCheck->setChecked(mData.privacy.openRouterDenyDataCollection);
     if (mData.privacy.gpoLocks.openRouterZdr) orDenyCheck->setEnabled(false);
     orDenyCheck->setToolTip(tr(
@@ -1338,7 +1334,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         "Исключает провайдеров, которые сохраняют промпты. Для части моделей (напр. DeepSeek)\n"
         "может перенаправлять запросы на хосты со строгим парсером tool-calls."));
 
-    auto *orZdrCheck = new QCheckBox(tr("Zero Data Retention (zdr = true)"), privTab);
+    auto *orZdrCheck = new QCheckBox(tr("Строгий ZDR (zdr=true)"), privTab);
     orZdrCheck->setChecked(mData.privacy.openRouterStrictZdr);
     if (mData.privacy.gpoLocks.openRouterZdr) orZdrCheck->setEnabled(false);
     orZdrCheck->setToolTip(tr("Ограничивает маршрутизацию OpenRouter исключительно провайдерами с контрактом нулевого хранения логов (часть моделей может быть недоступна)."));
@@ -1347,15 +1343,15 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     orRow->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     auto *orLay = new QVBoxLayout(orRow);
     orLay->setContentsMargins(0, 0, 0, 0);
-    orLay->setSpacing(3);
+    orLay->setSpacing(2);
     orLay->addWidget(orDenyCheck);
     orLay->addWidget(orZdrCheck);
 
     auto *dlpScopeCombo = new QComboBox(privTab);
     configureShrinkableCombo(dlpScopeCombo, 10);
     dlpScopeCombo->addItem(tr("Выкл (передавать тексты как есть)"), static_cast<int>(AiPrivacyScope::Off));
-    dlpScopeCombo->addItem(tr("🛡️ Внешние облачные API"), static_cast<int>(AiPrivacyScope::ForeignOnly));
-    dlpScopeCombo->addItem(tr("🛡️ Все облака (внешние и РФ)"), static_cast<int>(AiPrivacyScope::AllExternal));
+    dlpScopeCombo->addItem(tr("Внешние облачные API"), static_cast<int>(AiPrivacyScope::ForeignOnly));
+    dlpScopeCombo->addItem(tr("Все облака (внешние и РФ)"), static_cast<int>(AiPrivacyScope::AllExternal));
     dlpScopeCombo->setCurrentIndex(qBound(0, static_cast<int>(mData.privacy.dlpMaskingScope), 2));
     if (mData.privacy.gpoLocks.dlpMaskingScope) dlpScopeCombo->setEnabled(false);
     dlpScopeCombo->setToolTip(tr(
@@ -1393,31 +1389,35 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     dlpCatWrap->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     auto *dlpCatGrid = new QGridLayout(dlpCatWrap);
     dlpCatGrid->setContentsMargins(0, 0, 0, 0);
-    dlpCatGrid->setHorizontalSpacing(14);
+    dlpCatGrid->setHorizontalSpacing(8);
     dlpCatGrid->setVerticalSpacing(3);
-    auto *dlpOrgsCheck = new QCheckBox(tr("Организации (БД + ОПФ)"), dlpCatWrap);
+    auto *dlpOrgsCheck = new QCheckBox(tr("Организации"), dlpCatWrap);
     dlpOrgsCheck->setChecked(mData.privacy.dlpMaskOrganizations);
-    auto *dlpPeopleCheck = new QCheckBox(tr("ФИО, ГИПы и логины"), dlpCatWrap);
+    auto *dlpPeopleCheck = new QCheckBox(tr("ФИО / логины"), dlpCatWrap);
     dlpPeopleCheck->setChecked(mData.privacy.dlpMaskPeople);
-    auto *dlpProjectsCheck = new QCheckBox(tr("Проекты и договоры"), dlpCatWrap);
+    auto *dlpProjectsCheck = new QCheckBox(tr("Проекты"), dlpCatWrap);
+    dlpProjectsCheck->setToolTip(tr("Названия и шифры проектов, номера договоров"));
     dlpProjectsCheck->setChecked(mData.privacy.dlpMaskProjectsAndContracts);
-    auto *dlpPathsCheck = new QCheckBox(tr("Адреса, кадастр и пути"), dlpCatWrap);
+    auto *dlpPathsCheck = new QCheckBox(tr("Адреса и пути"), dlpCatWrap);
     dlpPathsCheck->setChecked(mData.privacy.dlpMaskAddressesAndPaths);
-    auto *dlpReqCheck = new QCheckBox(tr("ИНН/КПП/ОГРН, контакты"), dlpCatWrap);
+    auto *dlpReqCheck = new QCheckBox(tr("Реквизиты"), dlpCatWrap);
+    dlpReqCheck->setToolTip(tr("ИНН, КПП, ОГРН, счета, БИК, СНИЛС, телефоны и e-mail"));
     dlpReqCheck->setChecked(mData.privacy.dlpMaskRequisitesAndContacts);
-    auto *dlpWebCheck = new QCheckBox(tr("DLP-фильтр веб-поиска"), dlpCatWrap);
+    auto *dlpWebCheck = new QCheckBox(tr("Веб-фильтр"), dlpCatWrap);
     dlpWebCheck->setChecked(mData.privacy.dlpProtectWebTools);
     if (mData.privacy.gpoLocks.webToolsBlocked) dlpWebCheck->setEnabled(false);
-    auto *dlpMcpCheck = new QCheckBox(tr("DLP на MCP-мосте"), dlpCatWrap);
+    auto *dlpMcpCheck = new QCheckBox(tr("MCP-мост"), dlpCatWrap);
     dlpMcpCheck->setChecked(mData.privacy.dlpMaskMcpBridge);
     dlpMcpCheck->setToolTip(tr("Обратимо маскирует ответы локального MCP Named Pipe для внешних клиентов (Claude Desktop / Cursor). Закрытые проекты на мосте блокируются всегда."));
     dlpCatGrid->addWidget(dlpOrgsCheck, 0, 0);
     dlpCatGrid->addWidget(dlpPeopleCheck, 1, 0);
     dlpCatGrid->addWidget(dlpProjectsCheck, 2, 0);
     dlpCatGrid->addWidget(dlpPathsCheck, 3, 0);
-    dlpCatGrid->addWidget(dlpReqCheck, 4, 0);
-    dlpCatGrid->addWidget(dlpWebCheck, 5, 0);
-    dlpCatGrid->addWidget(dlpMcpCheck, 6, 0);
+    dlpCatGrid->addWidget(dlpReqCheck, 0, 1);
+    dlpCatGrid->addWidget(dlpWebCheck, 1, 1);
+    dlpCatGrid->addWidget(dlpMcpCheck, 2, 1);
+    dlpCatGrid->setColumnStretch(0, 1);
+    dlpCatGrid->setColumnStretch(1, 1);
 
     auto *confBox = new QWidget(privTab);
     confBox->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
@@ -1427,7 +1427,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     auto *confIdsEdit = new QLineEdit(AiPrivacyShield::formatProjectIdList(mData.privacy.confidentialProjectIds), confBox);
     configureShrinkableEdit(confIdsEdit);
     confIdsEdit->setPlaceholderText(tr("ID закрытых проектов через запятую: 12, 45, 108"));
-    auto *confAllowRuCheck = new QCheckBox(tr("Разрешать РФ-облако (иначе только локально)"), confBox);
+    auto *confAllowRuCheck = new QCheckBox(tr("Разрешать РФ-облака"), confBox);
     confAllowRuCheck->setChecked(mData.privacy.confidentialAllowRussian);
     confVLay->addWidget(confIdsEdit);
     confVLay->addWidget(confAllowRuCheck);
@@ -1437,14 +1437,14 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     auto *auditVLay = new QVBoxLayout(auditBox);
     auditVLay->setContentsMargins(0, 0, 0, 0);
     auditVLay->setSpacing(4);
-    auto *auditCheck = new QCheckBox(tr("Вести локальный журнал аудита (только метаданные)"), auditBox);
+    auto *auditCheck = new QCheckBox(tr("Журнал аудита (метаданные)"), auditBox);
     auditCheck->setToolTip(tr("Тексты запросов, содержимое файлов и API-ключи никогда не сохраняются в журнал."));
     auditCheck->setChecked(mData.privacy.auditLogEnabled);
     if (mData.privacy.gpoLocks.auditLogEnabled) auditCheck->setEnabled(false);
     auto *auditBtnsRow = new QHBoxLayout();
     auditBtnsRow->setContentsMargins(0, 0, 0, 0);
     auditBtnsRow->setSpacing(6);
-    auto *openAuditBtn = new QPushButton(tr("Открыть центр аудита…"), auditBox);
+    auto *openAuditBtn = new QPushButton(tr("Центр аудита…"), auditBox);
     configureCompactButton(openAuditBtn);
     connect(openAuditBtn, &QPushButton::clicked, this, [this]() {
         AiSecurityAuditDialog dlg(this);
@@ -1463,12 +1463,12 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     auditVLay->addLayout(auditBtnsRow);
 
     privForm->addRow(tr("Контуры:"), policyCombo);
-    privForm->addRow(tr("OpenRouter ZDR:"), orRow);
-    privForm->addRow(tr("DLP-маскировка:"), dlpScopeCombo);
-    privForm->addRow(tr("Категории DLP:"), dlpCatWrap);
-    privForm->addRow(tr("Vision-картинки:"), visionBlockCombo);
+    privForm->addRow(tr("OpenRouter:"), orRow);
+    privForm->addRow(tr("Режим DLP:"), dlpScopeCombo);
+    privForm->addRow(tr("Категории:"), dlpCatWrap);
+    privForm->addRow(tr("Vision:"), visionBlockCombo);
     privForm->addRow(QString(), dlpVisionWarn);
-    privForm->addRow(tr("Закрытые проекты:"), confBox);
+    privForm->addRow(tr("Закр. проекты:"), confBox);
     privForm->addRow(tr("Аудит-лог:"), auditBox);
 
     auto *storageBox = new QWidget(privTab);
@@ -1483,9 +1483,11 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     retentionDaysSpin->setRange(1, 3650);
     retentionDaysSpin->setValue(AiSessionStore::defaultRetentionDays());
     retentionDaysSpin->setSuffix(tr(" дн."));
+    retentionDaysSpin->setMinimumWidth(78);
     retentionDaysSpin->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     auto *storageStatsLbl = new QLabel(storageBox);
     storageStatsLbl->setWordWrap(true);
+    storageStatsLbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     storageStatsLbl->setStyleSheet(QStringLiteral("color: %1; font-size: 86%;").arg(mutedColor));
     auto refreshStorageStatsLbl = [storageStatsLbl]() {
         const QJsonObject sum = AiSessionStore::classifiedStorageSummary();
@@ -1503,7 +1505,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     auto *storageBtnRow = new QHBoxLayout();
     storageBtnRow->setContentsMargins(0, 0, 0, 0);
     storageBtnRow->setSpacing(6);
-    auto *migrateSessBtn = new QPushButton(tr("Мигрировать"), storageBox);
+    auto *migrateSessBtn = new QPushButton(tr("Миграция"), storageBox);
     configureCompactButton(migrateSessBtn);
     connect(migrateSessBtn, &QPushButton::clicked, this, [this, refreshStorageStatsLbl]() {
         const AiMigrationReport rep = AiSessionStore::migrateLegacySessionsToClassified();
@@ -1524,41 +1526,48 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     storageBtnRow->addStretch(1);
     storageVLay->addLayout(storageTopRow);
     storageVLay->addLayout(storageBtnRow);
-    privForm->addRow(tr("Хранение (DPAPI):"), storageBox);
+    privForm->addRow(tr("Хранение:"), storageBox);
 
-    privLayout->addLayout(privForm, 0);
+    auto *dlpCard = new QGroupBox(tr("Контур облаков и DLP-маскировка"), privTab);
+    dlpCard->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Maximum);
+    auto *dlpCardLay = new QVBoxLayout(dlpCard);
+    dlpCardLay->setContentsMargins(0, 0, 0, 0);
+    dlpCardLay->addLayout(privForm);
+    privLayout->addWidget(dlpCard, 0);
 
-    // Place expanding stop-terms editor outside QFormLayout so vertical stretching expands ONLY this box
-    auto *termsLabel = new QLabel(tr("Стоп-слова для DLP-маскировки (названия объектов, заказчиков, кодовые слова — по одному на строку):"), privTab);
-    termsLabel->setWordWrap(true);
-    privLayout->addWidget(termsLabel, 0);
+    auto *termsCard = new QGroupBox(tr("Корпоративные стоп-слова DLP (по одному на строку)"), privTab);
+    termsCard->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    auto *termsCardLay = new QVBoxLayout(termsCard);
+    termsCardLay->setContentsMargins(0, 0, 0, 0);
+    termsCardLay->setSpacing(6);
 
-    auto *termsEdit = new QPlainTextEdit(mData.privacy.customProtectedTerms.join(QLatin1Char('\n')), privTab);
+    auto *termsEdit = new QPlainTextEdit(mData.privacy.customProtectedTerms.join(QLatin1Char('\n')), termsCard);
     termsEdit->setPlaceholderText(tr("Например:\nСпецобъект Северный-5\nООО «Заказчик»\nШифр-2026-Секрет"));
-    termsEdit->setMinimumHeight(72);
+    termsEdit->setMinimumHeight(68);
     termsEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    privLayout->addWidget(termsEdit, 1);
+    termsCardLay->addWidget(termsEdit, 1);
 
-    auto *dpapiLabel = new QLabel(tr("🔐 Хранение секретов: все API-ключи провайдеров, веб-поиска и пароль прокси автоматически шифруются через Windows DPAPI (привязаны к текущей учётной записи Windows)."), privTab);
+    auto *dpapiLabel = new QLabel(tr("Хранение секретов: все API-ключи провайдеров, веб-поиска и пароль прокси шифруются через Windows DPAPI."), termsCard);
     dpapiLabel->setWordWrap(true);
     dpapiLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
-    dpapiLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 88%;").arg(mutedColor));
-    privLayout->addWidget(dpapiLabel, 0);
+    dpapiLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 8.5pt;").arg(mutedColor));
+    termsCardLay->addWidget(dpapiLabel, 0);
+    privLayout->addWidget(termsCard, 1);
 
-    tabs->addTab(makeTabScroll(privTab, tabs), tr("🛡️ Конфиденциальность и DLP"));
+    tabs->addTab(makeTabScroll(privTab, tabs), tr("Защита и DLP"));
 
     // =========================================================================
     // TAB 2: Чат и агент (global agent settings + expanding System Prompt editor)
     // =========================================================================
     auto *agentTab = new QWidget(tabs);
     auto *agentLayout = new QVBoxLayout(agentTab);
-    agentLayout->setContentsMargins(10, 10, 10, 10);
+    agentLayout->setContentsMargins(6, 6, 6, 6);
     agentLayout->setSpacing(8);
 
     auto *globalGroup = new QGroupBox(tr("Поведение агента, экономия токенов и интерфейс чата"), agentTab);
     globalGroup->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Maximum);
     auto *globalForm = new QFormLayout(globalGroup);
-    globalForm->setContentsMargins(10, 8, 10, 10);
+    globalForm->setContentsMargins(0, 0, 0, 0);
     configureForm(globalForm);
 
     auto *reasoningCombo = new QComboBox(globalGroup);
@@ -1600,23 +1609,22 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     fontAndStepsWrap->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     auto *fontAndStepsRow = new QHBoxLayout(fontAndStepsWrap);
     fontAndStepsRow->setContentsMargins(0, 0, 0, 0);
-    fontAndStepsRow->setSpacing(8);
+    fontAndStepsRow->setSpacing(6);
     auto *fontSpin = new QSpinBox(fontAndStepsWrap);
     fontSpin->setRange(7, 18);
     fontSpin->setSuffix(" pt");
     fontSpin->setValue(mData.chatFontPointSize);
-    fontSpin->setFixedWidth(74);
+    fontSpin->setFixedWidth(76);
 
     auto *maxStepsSpin = new QSpinBox(fontAndStepsWrap);
     maxStepsSpin->setRange(0, 250);
-    maxStepsSpin->setSpecialValueText(tr("Без лимита"));
+    maxStepsSpin->setSpecialValueText(tr("∞"));
     maxStepsSpin->setValue(qBound(0, mData.maxAgentSteps, 250));
-    maxStepsSpin->setFixedWidth(100);
+    maxStepsSpin->setFixedWidth(76);
     maxStepsSpin->setToolTip(tr("Максимум последовательных вызовов инструментов за один ход (0 = без лимита, защита от зацикливания работает отдельно)."));
 
     fontAndStepsRow->addWidget(fontSpin);
-    fontAndStepsRow->addSpacing(8);
-    fontAndStepsRow->addWidget(new QLabel(tr("Макс. циклов:"), fontAndStepsWrap));
+    fontAndStepsRow->addWidget(new QLabel(tr("Циклы:"), fontAndStepsWrap));
     fontAndStepsRow->addWidget(maxStepsSpin);
     fontAndStepsRow->addStretch(1);
 
@@ -1624,22 +1632,25 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     perfWrap->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     auto *perfGrid = new QGridLayout(perfWrap);
     perfGrid->setContentsMargins(0, 0, 0, 0);
-    perfGrid->setHorizontalSpacing(14);
-    perfGrid->setVerticalSpacing(3);
-    auto *streamCheck = new QCheckBox(tr("Streaming (потоковый вывод)"), perfWrap);
+    perfGrid->setHorizontalSpacing(8);
+    perfGrid->setVerticalSpacing(2);
+    auto *streamCheck = new QCheckBox(tr("Streaming"), perfWrap);
     streamCheck->setChecked(mData.enableStreaming);
-    auto *cacheCheck = new QCheckBox(tr("Prompt Caching (кэш)"), perfWrap);
+    auto *cacheCheck = new QCheckBox(tr("Кэш промпта"), perfWrap);
+    cacheCheck->setToolTip(tr("Prompt Caching — ускоряет ответы и снижает стоимость повторных запросов"));
     cacheCheck->setChecked(mData.enablePromptCaching);
-    auto *economyCheck = new QCheckBox(tr("⚡ Экономия токенов (−65%)"), perfWrap);
+    auto *economyCheck = new QCheckBox(tr("Экономия"), perfWrap);
     economyCheck->setToolTip(tr("Компактный системный гайд и сжатые схемы инструментов для экономии входных токенов."));
     economyCheck->setChecked(mData.economyMode);
-    auto *autoKbCheck = new QCheckBox(tr("Автообновление PROJECT.md"), perfWrap);
+    auto *autoKbCheck = new QCheckBox(tr("Авто-БЗ"), perfWrap);
     autoKbCheck->setToolTip(tr("Автоматически обновлять базу знаний проекта (PROJECT.md) в фоновом режиме."));
     autoKbCheck->setChecked(mData.autoUpdateProjectKnowledge);
     perfGrid->addWidget(streamCheck, 0, 0);
-    perfGrid->addWidget(cacheCheck, 1, 0);
-    perfGrid->addWidget(economyCheck, 2, 0);
-    perfGrid->addWidget(autoKbCheck, 3, 0);
+    perfGrid->addWidget(cacheCheck, 0, 1);
+    perfGrid->addWidget(economyCheck, 1, 0);
+    perfGrid->addWidget(autoKbCheck, 1, 1);
+    perfGrid->setColumnStretch(0, 1);
+    perfGrid->setColumnStretch(1, 1);
 
     globalForm->addRow(tr("Рассуждения:"), reasoningCombo);
     globalForm->addRow(tr("Инструменты:"), scopeCombo);
@@ -1667,21 +1678,31 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     }
     agentLayout->addWidget(globalGroup, 0);
 
+    auto *promptCard = new QGroupBox(tr("Системный промпт"), agentTab);
+    promptCard->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    auto *promptCardLay = new QVBoxLayout(promptCard);
+    promptCardLay->setContentsMargins(0, 0, 0, 0);
+    promptCardLay->setSpacing(6);
+
     auto *promptHeaderRow = new QHBoxLayout();
     QString guideSrc;
     AiDomainGuide::loadFullGuide(&guideSrc);
-    auto *promptLabel = new QLabel(tr("Системный промпт (источник: %1):").arg(guideSrc), agentTab);
+    auto *promptLabel = new QLabel(tr("Источник: %1").arg(guideSrc), promptCard);
+    promptLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 8.5pt;").arg(mutedColor));
     promptLabel->setWordWrap(true);
-    auto *resetPromptBtn = new QPushButton(tr("Сбросить к гайду"), agentTab);
+    promptLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    auto *resetPromptBtn = new QPushButton(tr("Сбросить"), promptCard);
+    resetPromptBtn->setToolTip(tr("Сбросить системный промпт к встроенному инженерному гайду"));
     configureCompactButton(resetPromptBtn);
     promptHeaderRow->addWidget(promptLabel, 1);
     promptHeaderRow->addWidget(resetPromptBtn, 0);
-    agentLayout->addLayout(promptHeaderRow, 0);
+    promptCardLay->addLayout(promptHeaderRow, 0);
 
-    auto *promptEdit = new QPlainTextEdit(mData.systemPrompt, agentTab);
+    auto *promptEdit = new QPlainTextEdit(mData.systemPrompt, promptCard);
     promptEdit->setMinimumHeight(110);
     promptEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    agentLayout->addWidget(promptEdit, 1);
+    promptCardLay->addWidget(promptEdit, 1);
+    agentLayout->addWidget(promptCard, 1);
 
     connect(resetPromptBtn, &QPushButton::clicked, this, [promptEdit]() {
         promptEdit->setPlainText(AiDomainGuide::loadFullGuide());
@@ -1694,7 +1715,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     // =========================================================================
     auto *netTab = new QWidget(tabs);
     auto *netLayout = new QVBoxLayout(netTab);
-    netLayout->setContentsMargins(10, 10, 10, 10);
+    netLayout->setContentsMargins(6, 6, 6, 6);
     netLayout->setSpacing(10);
 
     // ── Web search & normative lookup settings ──
@@ -1707,7 +1728,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         "Доступ к локальной сети (localhost, 192.168.x.x, 10.x.x.x) всегда аппаратно заблокирован."));
 
     auto *webForm = new QFormLayout(webGroup);
-    webForm->setContentsMargins(10, 8, 10, 8);
+    webForm->setContentsMargins(0, 0, 0, 0);
     configureForm(webForm);
 
     if (!mData.privacy.webSearchAllowed) {
@@ -1766,6 +1787,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
 
     auto *webHintLabel = new QLabel(webGroup);
     webHintLabel->setWordWrap(true);
+    webHintLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     webHintLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 11px;").arg(mutedColor));
 
     auto updateWebProviderFields = [webProviderCombo, webCredLabel, webKeyEdit, webUrlEdit, webFolderLabel, webFolderIdEdit, webHintLabel]() {
@@ -1829,7 +1851,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     configureShrinkableEdit(webDomainsEdit);
     webDomainsEdit->setPlaceholderText(tr("Пусто = любые публичные сайты"));
     webDomainsEdit->setToolTip(tr("Белый список доменов через запятую. Если пусто — разрешены любые публичные HTTPS/HTTP сайты (внутренние IP всегда запрещены)."));
-    auto *normPresetBtn = new QPushButton(tr("Нормативы РФ"), webDomainsWrap);
+    auto *normPresetBtn = new QPushButton(tr("Нормативы"), webDomainsWrap);
     configureCompactButton(normPresetBtn);
     normPresetBtn->setToolTip(tr("Ограничить веб-доступ проверенными базами ГОСТ/СП/законодательства РФ (docs.cntd.ru, minstroyrf.gov.ru, consultant.ru, garant.ru и др.)"));
     connect(normPresetBtn, &QPushButton::clicked, this, [webDomainsEdit]() {
@@ -1838,7 +1860,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     webDomainsRow->addWidget(webDomainsEdit, 1);
     webDomainsRow->addWidget(normPresetBtn, 0);
 
-    auto *webSslCheck = new QCheckBox(tr("Игнорировать ошибки SSL веб-поиска"), webGroup);
+    auto *webSslCheck = new QCheckBox(tr("Игнорировать ошибки SSL"), webGroup);
     webSslCheck->setToolTip(tr("Включайте при использовании корпоративного HTTPS-прокси с перехватом трафика."));
     webSslCheck->setChecked(mData.webSearch.ignoreSslErrors);
 
@@ -1852,6 +1874,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     testWebSearchBtn->setToolTip(tr("Выполнить тестовый запрос «ГОСТ Р 21.101-2020» с текущими (ещё не сохранёнными) настройками и показать реальный источник выдачи."));
     auto *webTestResultLabel = new QLabel(webTestWrap);
     webTestResultLabel->setWordWrap(true);
+    webTestResultLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     webTestResultLabel->setStyleSheet(QStringLiteral("font-size: 11px; color: %1;").arg(neutralResultColor));
     webTestRow->addWidget(testWebSearchBtn, 0);
     webTestRow->addWidget(webTestResultLabel, 1);
@@ -1869,7 +1892,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     auto *proxyGroup = new QGroupBox(tr("Корпоративный HTTP/HTTPS-прокси (WinHTTP)"), netTab);
     proxyGroup->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Maximum);
     auto *proxyForm = new QFormLayout(proxyGroup);
-    proxyForm->setContentsMargins(10, 8, 10, 8);
+    proxyForm->setContentsMargins(0, 0, 0, 0);
     configureForm(proxyForm);
 
     if (corpProxyForced) {
@@ -1939,8 +1962,23 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     netLayout->addWidget(proxyGroup, 0);
     netLayout->addStretch(1);
 
-    tabs->addTab(makeTabScroll(netTab, tabs), tr("Сеть и веб-поиск"));
+    tabs->addTab(makeTabScroll(netTab, tabs), tr("Сеть и прокси"));
     tabs->setCurrentIndex(qBound(0, initialTab, tabs->count() - 1));
+
+    // Bind modern left sidebar navigation to the hidden-tabbar QTabWidget
+    auto *sidebarNav = AiDialogTheme::createBoundSidebar(
+        tabs,
+        {
+            {tr("Модели"), AiIcon::Models},
+            {tr("Защита"), AiIcon::Shield},
+            {tr("Агент"), AiIcon::ChatAgent},
+            {tr("Сеть"), AiIcon::Globe}
+        },
+        darkTheme,
+        114,
+        sidebarFrame);
+    sidebarLay->addWidget(sidebarNav, 0);
+    sidebarLay->addStretch(1);
 
     // =========================================================================
     // Profile list + editor synchronization (unlimited profiles)
@@ -1975,20 +2013,44 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         helperCombo->blockSignals(false);
     };
 
-    auto refreshProfileListItem = [this, profilesList](int idx) {
+    auto refreshProfileListItem = [this, profilesList, darkTheme](int idx) {
         if (idx < 0 || idx >= mData.profiles.size() || idx >= profilesList->count()) return;
         const auto &p = mData.profiles[idx];
         const bool isActive = (idx == mData.activeProfileIndex);
         const bool ready = isProfileReadyForChat(p);
         const AiProviderTrustTier tier = AiPrivacyShield::classifyProviderTier(p);
-        const QString star = isActive ? QStringLiteral("★ ") : QString();
-        const QString corpBadge = p.isCorporate ? QStringLiteral("🏢 ") : QString();
-        const QString vis = p.supportsVision ? QStringLiteral("👁 ") : QStringLiteral("📝 ");
-        QString label = star + corpBadge + AiPrivacyShield::tierBadge(tier) + QLatin1Char(' ') + vis + p.displayName;
-        if (!p.model.trimmed().isEmpty()) {
-            label += QStringLiteral("\n    %1").arg(p.model.trimmed());
+        const bool isCli = AiLlmClient::isCliSubscriptionProvider(p.provider);
+
+        AiIcon ic = AiIcon::Cloud;
+        QColor icCol = darkTheme ? QColor(QStringLiteral("#94a3b8")) : QColor(QStringLiteral("#64748b"));
+        if (p.isCorporate) {
+            ic = AiIcon::Building;
+            icCol = darkTheme ? QColor(QStringLiteral("#60a5fa")) : QColor(QStringLiteral("#2563eb"));
+        } else if (isCli) {
+            ic = AiIcon::Terminal;
+            icCol = darkTheme ? QColor(QStringLiteral("#a78bfa")) : QColor(QStringLiteral("#7c3aed"));
+        } else if (tier == AiProviderTrustTier::Local) {
+            ic = AiIcon::Home;
+            icCol = darkTheme ? QColor(QStringLiteral("#4ade80")) : QColor(QStringLiteral("#16a34a"));
+        } else if (tier == AiProviderTrustTier::RussianCloud) {
+            ic = AiIcon::Cloud;
+            icCol = darkTheme ? QColor(QStringLiteral("#38bdf8")) : QColor(QStringLiteral("#0284c7"));
         }
+
+        const QString titleLine = (isActive ? QStringLiteral("★ ") : QString()) + p.displayName;
+        QStringList metaParts;
+        if (p.isCorporate) metaParts << tr("Корп.");
+        else if (isCli) metaParts << QStringLiteral("CLI");
+        else if (tier == AiProviderTrustTier::Local) metaParts << tr("Лок.");
+        else if (tier == AiProviderTrustTier::RussianCloud) metaParts << tr("РФ");
+        if (!p.model.trimmed().isEmpty()) metaParts << p.model.trimmed();
+        if (p.supportsVision) metaParts << QStringLiteral("Vision");
+        const QString label = metaParts.isEmpty()
+            ? titleLine
+            : (titleLine + QLatin1Char('\n') + metaParts.join(QStringLiteral(" · ")));
+
         auto *item = profilesList->item(idx);
+        item->setIcon(AiDialogTheme::icon(ic, icCol, 16));
         item->setText(label);
         QFont f = item->font();
         f.setBold(isActive);
@@ -1999,14 +2061,14 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             item->setData(Qt::ForegroundRole, QVariant());
         }
         const QString corpTip = p.isCorporate
-            ? tr("🏢 Корпоративный профиль (настроен администратором)\n")
+            ? tr("Корпоративный профиль (настроен администратором)\n")
             : QString();
         item->setToolTip(corpTip + tr("%1\nПровайдер: %2\nМодель: %3\nСтатус: %4%5")
                              .arg(p.displayName,
                                   AiLlmClient::providerTypeName(p.provider),
                                   p.model.isEmpty() ? tr("(не указана)") : p.model,
                                   ready ? tr("Настроен (отображается в чате)") : tr("Не задан API-ключ (скрыт в быстром списке чата)"),
-                                  isActive ? tr("\n★ Активный профиль по умолчанию") : QString()));
+                                  isActive ? tr("\nАктивный профиль по умолчанию") : QString()));
     };
 
     auto rebuildProfilesList = [this, profilesList, refreshProfileListItem, customProvidersLocked,
@@ -2043,7 +2105,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         moveUpBtn->setEnabled(hasProfiles && !isCorp && clamped > 0 && !mData.profiles[clamped - 1].isCorporate);
         moveDownBtn->setEnabled(hasProfiles && !isCorp && clamped + 1 < mData.profiles.size());
         setActiveBtn->setEnabled(hasProfiles && clamped != mData.activeProfileIndex);
-        setActiveBtn->setText((hasProfiles && clamped == mData.activeProfileIndex) ? tr("★ Активный") : tr("☆ Сделать активным"));
+        setActiveBtn->setText((hasProfiles && clamped == mData.activeProfileIndex) ? tr("Активен") : tr("Выбрать"));
         if (mEvalBtn) {
             mEvalBtn->setEnabled(hasProfiles);
         }
@@ -2301,7 +2363,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             moveUpBtn->setEnabled(false);
             moveDownBtn->setEnabled(false);
             setActiveBtn->setEnabled(false);
-            setActiveBtn->setText(tr("★ Активный"));
+            setActiveBtn->setText(tr("Активен"));
             return;
         }
         emptyStateLabel->setVisible(false);
@@ -2398,7 +2460,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         moveUpBtn->setEnabled(!isCorp && idx > 0 && !mData.profiles[idx - 1].isCorporate);
         moveDownBtn->setEnabled(!isCorp && idx + 1 < mData.profiles.size());
         setActiveBtn->setEnabled(idx != mData.activeProfileIndex);
-        setActiveBtn->setText(idx == mData.activeProfileIndex ? tr("★ Активный") : tr("☆ Сделать активным"));
+        setActiveBtn->setText(idx == mData.activeProfileIndex ? tr("Активен") : tr("Выбрать"));
 
         const bool showExtraRow = isCli || (p.provider == AiProviderType::GigaChat || p.provider == AiProviderType::YandexGpt);
         form->setRowVisible(extraEdit, showExtraRow);
@@ -2458,7 +2520,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             extraLabel->setText(tr("Доп. параметр:"));
             extraEdit->setPlaceholderText(tr("Не требуется"));
             keyEdit->setPlaceholderText("sk-or-v1-...");
-            hintLabel->setText(tr("OpenRouter: нажмите «Обновить» для загрузки каталога. Нажмите «⧉» слева, чтобы создать ещё один профиль OpenRouter с другой моделью и тем же ключом."));
+            hintLabel->setText(tr("OpenRouter: нажмите «Список» для загрузки каталога. Нажмите кнопку копирования слева, чтобы создать ещё один профиль с тем же ключом."));
             break;
         case AiProviderType::DeepSeek:
             urlEdit->setPlaceholderText(QString());
@@ -2676,7 +2738,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         if (prev >= 0 && prev < mData.profiles.size()) refreshProfileListItem(prev);
         refreshProfileListItem(mEditedIdx);
         setActiveBtn->setEnabled(false);
-        setActiveBtn->setText(tr("★ Активный"));
+        setActiveBtn->setText(tr("Активен"));
     };
     connect(setActiveBtn, &QPushButton::clicked, this, markEditedAsActive);
     connect(profilesList, &QListWidget::itemDoubleClicked, this, [markEditedAsActive](QListWidgetItem *) {
@@ -3108,12 +3170,17 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     });
 
     // =========================================================================
-    // Bottom bar: compact Config menu + Diagnostics + OK/Cancel (zero overlap at 700px!)
+    // Bottom footer bar: Config template + Diagnostics + Save/Cancel
     // =========================================================================
-    auto *bottomRow = new QHBoxLayout();
-    bottomRow->setSpacing(6);
+    auto *footerBar = new QFrame(this);
+    footerBar->setObjectName(QStringLiteral("aiDialogFooterBar"));
+    footerBar->setStyleSheet(AiDialogTheme::footerBarStyle(darkTheme));
+    auto *bottomRow = new QHBoxLayout(footerBar);
+    bottomRow->setContentsMargins(12, 8, 12, 8);
+    bottomRow->setSpacing(8);
 
-    auto *cfgMenuBtn = new QPushButton(tr("Конфиг ▾"), this);
+    auto *cfgMenuBtn = new QPushButton(tr("Шаблон"), footerBar);
+    cfgMenuBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Sliders, darkTheme, false, 14));
     cfgMenuBtn->setObjectName(QStringLiteral("aiSettingsConfigMenuBtn"));
     configureCompactButton(cfgMenuBtn);
     cfgMenuBtn->setToolTip(tr("Экспорт или импорт шаблона настроек (JSON)"));
@@ -3232,8 +3299,9 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
                                  tr("Настройки загружены в форму. Проверьте вкладки и нажмите «Сохранить»."));
     });
 
-    auto *evalBtn = new QPushButton(tr("🧪 Диагностика"), this);
+    auto *evalBtn = new QPushButton(tr("Диагностика"), footerBar);
     mEvalBtn = evalBtn;
+    evalBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Beaker, darkTheme, false, 14));
     evalBtn->setObjectName(QStringLiteral("aiSettingsEvalBtn"));
     configureCompactButton(evalBtn);
     evalBtn->setEnabled(!mData.profiles.isEmpty());
@@ -3258,11 +3326,12 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         dlg.exec();
     });
 
-    auto *okBtn = new QPushButton(tr("Сохранить"), this);
+    auto *okBtn = new QPushButton(tr("Сохранить"), footerBar);
     okBtn->setObjectName(QStringLiteral("aiSettingsOkBtn"));
+    okBtn->setProperty("aiRole", QStringLiteral("primary"));
     okBtn->setDefault(true);
     configureCompactButton(okBtn);
-    auto *cancelBtn = new QPushButton(tr("Отмена"), this);
+    auto *cancelBtn = new QPushButton(tr("Отмена"), footerBar);
     cancelBtn->setObjectName(QStringLiteral("aiSettingsCancelBtn"));
     configureCompactButton(cancelBtn);
     connect(okBtn, &QPushButton::clicked, this, [this, collectAllUiToData]() {
@@ -3276,7 +3345,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     bottomRow->addStretch(1);
     bottomRow->addWidget(okBtn, 0);
     bottomRow->addWidget(cancelBtn, 0);
-    rootLayout->addLayout(bottomRow, 0);
+    rootLayout->addWidget(footerBar, 0);
 }
 
 void AiSettingsDialog::showEvent(QShowEvent *ev)

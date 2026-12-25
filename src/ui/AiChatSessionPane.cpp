@@ -1,4 +1,5 @@
 #include "AiChatSessionPane.h"
+#include "AiDialogTheme.h"
 #include "runtime/AiAgentRunner.h"
 #include "runtime/AiContextBudgetManager.h"
 #include "runtime/AiSpecialistDelegator.h"
@@ -777,6 +778,7 @@ AiChatSessionPane::AiChatSessionPane(AiAgentService *service,
     , mBgKbClient(new AiLlmClient(this))
     , mCompactClient(new AiLlmClient(this))
 {
+    AiDialogTheme::ensureFontFallbacks();
     setObjectName("AiChatSessionPane");
     setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
     setMinimumWidth(220);
@@ -7324,6 +7326,7 @@ void AiChatSessionPane::resetConversation()
     mWelcomeCardsAnchorPos = -1;
     mSessionDirty = false;
     mChatView->clear();
+    mWelcomeCardsAnchorPos = 0;
     const auto p = currentProfile();
     const int savedCount = AiSessionStore::listSessions().size();
     const QString sessionsHint = savedCount > 0
@@ -7432,7 +7435,9 @@ void AiChatSessionPane::appendWelcomeQuickStartCards()
              cardCells.at(0), cardCells.at(1),
              cardCells.at(2), cardCells.at(3),
              cardCells.at(4), cardCells.at(5));
-    mWelcomeCardsAnchorPos = mChatView->document()->rootFrame()->lastCursorPosition().position();
+    if (mWelcomeCardsAnchorPos < 0) {
+        mWelcomeCardsAnchorPos = mChatView->document()->rootFrame()->lastCursorPosition().position();
+    }
     appendCleanHtmlBlock(welcomeCards);
 }
 
@@ -7440,7 +7445,12 @@ void AiChatSessionPane::dismissWelcomeQuickStartCards()
 {
     if (!mWelcomeCardsVisible) return;
     mWelcomeCardsVisible = false;
-    if (mChatView && mWelcomeCardsAnchorPos >= 0) {
+    if (mChatView && mWelcomeCardsAnchorPos == 0) {
+        mChatView->clear();
+        mWelcomeCardsAnchorPos = -1;
+        return;
+    }
+    if (mChatView && mWelcomeCardsAnchorPos > 0) {
         QTextDocument *doc = mChatView->document();
         const int maxPos = qMax(0, doc->characterCount() - 1);
         if (mWelcomeCardsAnchorPos <= maxPos) {
@@ -10454,7 +10464,8 @@ void AiChatSessionPane::updateDeliverablesBar()
 
         if (ext == QLatin1String("pdf") || ext == QLatin1String("dwg") || ext == QLatin1String("dxf") ||
             ext == QLatin1String("docx") || ext == QLatin1String("xlsx") || ext == QLatin1String("ifc")) {
-            auto *prevBtn = new QPushButton(tr("👁 Превью"), mDeliverablesBar);
+            auto *prevBtn = new QPushButton(tr("Превью"), mDeliverablesBar);
+        prevBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Eye, isDarkTheme(), false, 13));
             prevBtn->setCursor(Qt::PointingHandCursor);
             connect(prevBtn, &QPushButton::clicked, this, [this, absPath, cap, ext]() {
                 if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf") || ext == QLatin1String("pdf")) {

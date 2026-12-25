@@ -1,4 +1,5 @@
 #include "AiPromptLibraryDialog.h"
+#include "AiDialogTheme.h"
 
 #include <QAbstractItemView>
 #include <QCheckBox>
@@ -140,59 +141,54 @@ void AiPromptLibraryDialog::clampToAvailableScreen()
 
 void AiPromptLibraryDialog::buildUi()
 {
-    if (mDarkTheme) {
-        QPalette dp = palette();
-        dp.setColor(QPalette::Window, QColor(QStringLiteral("#0d1117")));
-        dp.setColor(QPalette::WindowText, QColor(QStringLiteral("#e2e8f0")));
-        dp.setColor(QPalette::Base, QColor(QStringLiteral("#161b22")));
-        dp.setColor(QPalette::Text, QColor(QStringLiteral("#f1f5f9")));
-        dp.setColor(QPalette::Button, QColor(QStringLiteral("#21262d")));
-        dp.setColor(QPalette::ButtonText, QColor(QStringLiteral("#f1f5f9")));
-        dp.setColor(QPalette::Highlight, QColor(QStringLiteral("#1f6feb")));
-        dp.setColor(QPalette::HighlightedText, QColor(QStringLiteral("#ffffff")));
-        setPalette(dp);
-        setStyleSheet(promptLibDarkStyleSheet());
-    }
+    AiDialogTheme::apply(this, mDarkTheme);
+    const AiDialogPalette pal = AiDialogTheme::palette(mDarkTheme);
 
     auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(10, 10, 10, 10);
-    root->setSpacing(8);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
+
+    auto *bodyWrap = new QWidget(this);
+    auto *bodyLay = new QVBoxLayout(bodyWrap);
+    bodyLay->setContentsMargins(12, 12, 12, 10);
+    bodyLay->setSpacing(10);
 
     // Header + storage badge
     auto *hdrRow = new QHBoxLayout();
-    auto *titleLbl = new QLabel(tr("<b>📚 Общая база промптов и сценариев</b>"), this);
-    titleLbl->setStyleSheet(QStringLiteral("font-size: 11pt;"));
-    mStorageBanner = new QLabel(this);
+    auto *titleLbl = new QLabel(tr("Библиотека промптов и сценариев"), bodyWrap);
+    titleLbl->setStyleSheet(QStringLiteral("font-size: 11.5pt; font-weight: 700; color: %1;").arg(pal.textPrimary.name()));
+    mStorageBanner = new QLabel(bodyWrap);
     mStorageBanner->setWordWrap(false);
-    mStorageBanner->setStyleSheet(QStringLiteral("color: %1; font-size: 8.5pt;")
-                                      .arg(mDarkTheme ? QStringLiteral("#94a3b8") : QStringLiteral("#475569")));
+    mStorageBanner->setStyleSheet(QStringLiteral("color: %1; font-size: 8.5pt;").arg(pal.textMuted.name()));
     hdrRow->addWidget(titleLbl, 0);
     hdrRow->addStretch(1);
     hdrRow->addWidget(mStorageBanner, 0);
-    root->addLayout(hdrRow);
+    bodyLay->addLayout(hdrRow);
 
     // Filter bar
     auto *fltRow = new QHBoxLayout();
     fltRow->setSpacing(6);
-    mSearchEdit = new QLineEdit(this);
+    mSearchEdit = new QLineEdit(bodyWrap);
     setupExpandingEdit(mSearchEdit, 140);
+    mSearchEdit->setClearButtonEnabled(true);
     mSearchEdit->setPlaceholderText(tr("Поиск по названию, тегам, описанию или тексту…"));
     connect(mSearchEdit, &QLineEdit::textChanged, this, &AiPromptLibraryDialog::applyFilters);
 
-    mScopeFilter = new QComboBox(this);
+    mScopeFilter = new QComboBox(bodyWrap);
     setupExpandingCombo(mScopeFilter, 10);
     mScopeFilter->addItem(tr("Все доступные"), QStringLiteral("all"));
-    mScopeFilter->addItem(tr("🏢 Общие (команда)"), QStringLiteral("shared"));
-    mScopeFilter->addItem(tr("★ Мои личные"), QStringLiteral("personal"));
-    mScopeFilter->addItem(tr("📌 Базовые (встроенные)"), QStringLiteral("builtin"));
+    mScopeFilter->addItem(tr("Общие (команда)"), QStringLiteral("shared"));
+    mScopeFilter->addItem(tr("Мои личные"), QStringLiteral("personal"));
+    mScopeFilter->addItem(tr("Базовые (встроенные)"), QStringLiteral("builtin"));
     connect(mScopeFilter, qOverload<int>(&QComboBox::currentIndexChanged), this, &AiPromptLibraryDialog::applyFilters);
 
-    mCategoryFilter = new QComboBox(this);
+    mCategoryFilter = new QComboBox(bodyWrap);
     setupExpandingCombo(mCategoryFilter, 10);
     mCategoryFilter->addItem(tr("Все категории"), QString());
     connect(mCategoryFilter, qOverload<int>(&QComboBox::currentIndexChanged), this, &AiPromptLibraryDialog::applyFilters);
 
-    auto *refreshBtn = new QPushButton(tr("↻ Обновить"), this);
+    auto *refreshBtn = new QPushButton(tr("Обновить"), bodyWrap);
+    refreshBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Refresh, mDarkTheme, false, 13));
     refreshBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
     connect(refreshBtn, &QPushButton::clicked, this, &AiPromptLibraryDialog::reloadFromStorage);
 
@@ -200,42 +196,44 @@ void AiPromptLibraryDialog::buildUi()
     fltRow->addWidget(mScopeFilter, 1);
     fltRow->addWidget(mCategoryFilter, 1);
     fltRow->addWidget(refreshBtn, 0);
-    root->addLayout(fltRow);
+    bodyLay->addLayout(fltRow);
 
     // Main split view
-    auto *splitter = new QSplitter(Qt::Horizontal, this);
+    auto *splitter = new QSplitter(Qt::Horizontal, bodyWrap);
     splitter->setChildrenCollapsible(false);
 
-    // Left: table of prompts (3 clean columns so Название always gets generous width!)
+    // Left: table of prompts
     auto *leftWrap = new QWidget(splitter);
     auto *leftLay = new QVBoxLayout(leftWrap);
-    leftLay->setContentsMargins(0, 0, 0, 0);
+    leftLay->setContentsMargins(0, 0, 2, 0);
     leftLay->setSpacing(6);
 
     mTable = new QTableWidget(0, 3, leftWrap);
     mTable->setMinimumWidth(290);
     mTable->setHorizontalHeaderLabels({tr("Название"), tr("Доступ"), tr("Исп.")});
+    AiDialogTheme::styleDataTable(mTable);
     mTable->horizontalHeader()->setMinimumSectionSize(38);
     mTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     mTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
-    mTable->setColumnWidth(1, 88);
+    mTable->setColumnWidth(1, 82);
     mTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Fixed);
     mTable->setColumnWidth(2, 46);
-    mTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     mTable->setSelectionMode(QAbstractItemView::SingleSelection);
-    mTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    mTable->setAlternatingRowColors(true);
-    mTable->verticalHeader()->setVisible(false);
     connect(mTable, &QTableWidget::itemSelectionChanged, this, &AiPromptLibraryDialog::onSelectionChanged);
     connect(mTable, &QTableWidget::cellDoubleClicked, this, [this](int, int) { onInsertClicked(); });
     leftLay->addWidget(mTable, 1);
 
     auto *leftBtns = new QHBoxLayout();
     leftBtns->setSpacing(6);
-    auto *newBtn = new QPushButton(tr("＋ Новый"), leftWrap);
+    auto *newBtn = new QPushButton(tr("Новый"), leftWrap);
+    newBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Plus, mDarkTheme, false, 13));
     mDupBtn = new QPushButton(tr("Копия"), leftWrap);
+    mDupBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Copy, mDarkTheme, false, 13));
     mDeleteBtn = new QPushButton(tr("Удалить"), leftWrap);
-    auto *ioBtn = new QPushButton(tr("JSON ▾"), leftWrap);
+    mDeleteBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Trash, mDarkTheme, false, 13));
+    mDeleteBtn->setProperty("aiRole", QStringLiteral("danger"));
+    auto *ioBtn = new QPushButton(tr("JSON"), leftWrap);
+    ioBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Download, mDarkTheme, false, 13));
     auto *ioMenu = new QMenu(ioBtn);
     connect(ioMenu->addAction(tr("Экспорт промптов в JSON…")), &QAction::triggered,
             this, &AiPromptLibraryDialog::onExportJsonClicked);
@@ -255,14 +253,15 @@ void AiPromptLibraryDialog::buildUi()
     // Right: editor pane
     auto *editorBox = new QGroupBox(tr("Параметры и текст промпта"), splitter);
     auto *edLay = new QVBoxLayout(editorBox);
-    edLay->setSpacing(6);
+    edLay->setContentsMargins(0, 0, 0, 0);
+    edLay->setSpacing(8);
 
     auto *form = new QFormLayout();
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     form->setRowWrapPolicy(QFormLayout::DontWrapRows);
     form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    form->setHorizontalSpacing(8);
-    form->setVerticalSpacing(6);
+    form->setHorizontalSpacing(10);
+    form->setVerticalSpacing(7);
 
     mTitleEdit = new QLineEdit(editorBox);
     setupExpandingEdit(mTitleEdit);
@@ -275,10 +274,10 @@ void AiPromptLibraryDialog::buildUi()
 
     mScopeEdit = new QComboBox(editorBox);
     setupExpandingCombo(mScopeEdit, 12);
-    mScopeEdit->addItem(tr("🏢 Общий для всех пользователей"), true);
-    mScopeEdit->addItem(tr("★ Личный (только для меня)"), false);
+    mScopeEdit->addItem(tr("Общий (для всей команды)"), true);
+    mScopeEdit->addItem(tr("Личный (только для меня)"), false);
 
-    mPinnedCheck = new QCheckBox(tr("📌 Закрепить в меню «Сценарии»"), editorBox);
+    mPinnedCheck = new QCheckBox(tr("Закрепить в меню «Сценарии»"), editorBox);
 
     mTagsEdit = new QLineEdit(editorBox);
     setupExpandingEdit(mTagsEdit);
@@ -304,9 +303,9 @@ void AiPromptLibraryDialog::buildUi()
     auto *edFoot = new QHBoxLayout();
     mMetaLabel = new QLabel(editorBox);
     mMetaLabel->setWordWrap(true);
-    mMetaLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 8.5pt;")
-                                  .arg(mDarkTheme ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b")));
-    mSaveBtn = new QPushButton(tr("💾 Сохранить"), editorBox);
+    mMetaLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 8.2pt;").arg(pal.textMuted.name()));
+    mSaveBtn = new QPushButton(tr("Сохранить"), editorBox);
+    mSaveBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Check, mDarkTheme, false, 13));
     mSaveBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
     edFoot->addWidget(mMetaLabel, 1);
     edFoot->addWidget(mSaveBtn, 0);
@@ -317,17 +316,23 @@ void AiPromptLibraryDialog::buildUi()
     splitter->setStretchFactor(0, 4);
     splitter->setStretchFactor(1, 5);
     splitter->setSizes({340, 440});
-    root->addWidget(splitter, 1);
+    bodyLay->addWidget(splitter, 1);
+    root->addWidget(bodyWrap, 1);
 
-    // Clean bottom action bar (only primary dialog actions — zero button squeezing!)
-    auto *btnRow = new QHBoxLayout();
+    // Unified footer bar
+    auto *footerBar = new QFrame(this);
+    footerBar->setObjectName(QStringLiteral("aiDialogFooterBar"));
+    footerBar->setStyleSheet(AiDialogTheme::footerBarStyle(mDarkTheme));
+    auto *btnRow = new QHBoxLayout(footerBar);
+    btnRow->setContentsMargins(12, 8, 12, 8);
     btnRow->setSpacing(8);
 
-    mInsertBtn = new QPushButton(tr("Вставить в чат"), this);
-    mSendBtn = new QPushButton(tr("▶ Отправить"), this);
+    mInsertBtn = new QPushButton(tr("Вставить в чат"), footerBar);
+    mSendBtn = new QPushButton(tr("Отправить"), footerBar);
+    mSendBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Play, mDarkTheme, true, 12));
+    mSendBtn->setProperty("aiRole", QStringLiteral("primary"));
     mSendBtn->setDefault(true);
-    mSendBtn->setStyleSheet(QStringLiteral("QPushButton { font-weight: bold; padding: 5px 14px; }"));
-    auto *closeBtn = new QPushButton(tr("Закрыть"), this);
+    auto *closeBtn = new QPushButton(tr("Закрыть"), footerBar);
 
     for (auto *b : {mInsertBtn, mSendBtn, closeBtn}) {
         b->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
@@ -345,16 +350,14 @@ void AiPromptLibraryDialog::buildUi()
     btnRow->addWidget(mInsertBtn);
     btnRow->addWidget(mSendBtn);
     btnRow->addWidget(closeBtn);
-    root->addLayout(btnRow);
+    root->addWidget(footerBar, 0);
 }
 
 void AiPromptLibraryDialog::reloadFromStorage()
 {
     auto *host = AiHostRegistry::host();
     if (mStorageBanner) {
-        mStorageBanner->setText(host->isRemotePromptsStorageAvailable()
-            ? tr("🗄️ %1").arg(host->remotePromptsStorageLabel())
-            : tr("💾 %1").arg(host->remotePromptsStorageLabel()));
+        mStorageBanner->setText(host->remotePromptsStorageLabel());
     }
     QString err;
     mStoredItems.clear();
@@ -449,7 +452,7 @@ void AiPromptLibraryDialog::applyFilters()
         mTable->setItem(r, 0, titleItem);
         const QString scopeLabel = e.isBuiltIn
             ? tr("Базовый")
-            : (e.item.isShared ? tr("🏢 Общий") : tr("★ Личный"));
+            : (e.item.isShared ? tr("Общий") : tr("Личный"));
         mTable->setItem(r, 1, new QTableWidgetItem(scopeLabel));
         mTable->setItem(r, 2, new QTableWidgetItem(e.isBuiltIn ? QStringLiteral("—") : QString::number(e.item.usageCount)));
         if (!e.isBuiltIn && prevSelId > 0 && e.item.id == prevSelId) {
