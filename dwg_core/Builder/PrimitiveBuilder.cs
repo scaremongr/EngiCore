@@ -892,47 +892,62 @@ namespace AiDwgCore.Builder
                 }
             }
 
-            var hatch = BuildHatchFromRings(outer, holes, patternName, patScale);
-            if (hatch != null && Math.Abs(angleRad) > 1e-6)
-                hatch.PatternAngle = angleRad;
+            var hatch = BuildHatchFromRings(outer, holes, patternName, patScale, ToDouble(spec["angle_deg"], 0.0));
             return hatch;
         }
 
         public static Hatch BuildHatchFromPolyline(LwPolyline pl, string materialOrPattern, double effScale)
         {
             if (pl == null || pl.Vertices.Count < 3) return null;
-            var pat = GostStandards.CreateGostHatchPattern(materialOrPattern, 2.8);
-            bool isSolid = pat.Name.Equals("SOLID", StringComparison.OrdinalIgnoreCase);
-
-            var hatch = new Hatch
-            {
-                IsSolid = isSolid,
-                Pattern = pat,
-                PatternType = isSolid ? HatchPatternType.SolidFill : HatchPatternType.Custom,
-                PatternScale = isSolid ? 1.0 : Math.Max(0.001, effScale)
-            };
-
-            var bp = new Hatch.BoundaryPath
-            {
-                Flags = BoundaryPathFlags.External | BoundaryPathFlags.Polyline
-            };
-            bp.Edges.Add(new Hatch.BoundaryPath.Polyline(pl));
-            hatch.Paths.Add(bp);
-            return hatch;
+            return BuildHatchFromRings(
+                pl.Vertices.Select(v => v.Location).ToList(),
+                null,
+                materialOrPattern,
+                effScale,
+                0.0);
         }
 
-        public static Hatch BuildHatchFromRings(IList<XY> outer, IList<List<XY>> holes, string materialOrPattern, double effScale)
+        public static Hatch BuildHatchFromRings(IList<XY> outer, IList<List<XY>> holes, string materialOrPattern, double effScale, double angleDeg = 0.0)
         {
             if (outer == null || outer.Count < 3) return null;
             var pat = GostStandards.CreateGostHatchPattern(materialOrPattern, 2.8);
             bool isSolid = pat.Name.Equals("SOLID", StringComparison.OrdinalIgnoreCase);
+            double angleRad = GeometryMath2D.DegToRad(angleDeg);
+            double patScale = isSolid ? 1.0 : Math.Max(0.001, effScale);
+
+            if (!isSolid && pat.Lines != null && (Math.Abs(angleRad) > 1e-6 || Math.Abs(patScale - 1.0) > 1e-6))
+            {
+                double ca = Math.Cos(angleRad);
+                double sa = Math.Sin(angleRad);
+                foreach (var ln in pat.Lines)
+                {
+                    if (Math.Abs(angleRad) > 1e-6)
+                    {
+                        ln.Angle += angleRad;
+                        ln.BasePoint = new XY(
+                            ln.BasePoint.X * ca - ln.BasePoint.Y * sa,
+                            ln.BasePoint.X * sa + ln.BasePoint.Y * ca);
+                        ln.Offset = new XY(
+                            ln.Offset.X * ca - ln.Offset.Y * sa,
+                            ln.Offset.X * sa + ln.Offset.Y * ca);
+                    }
+                    if (!pat.Name.StartsWith("GOST_", StringComparison.OrdinalIgnoreCase) && Math.Abs(patScale - 1.0) > 1e-6)
+                    {
+                        ln.BasePoint = new XY(ln.BasePoint.X * patScale, ln.BasePoint.Y * patScale);
+                        ln.Offset = new XY(ln.Offset.X * patScale, ln.Offset.Y * patScale);
+                        for (int di = 0; di < ln.DashLengths.Count; di++)
+                            ln.DashLengths[di] *= patScale;
+                    }
+                }
+            }
 
             var hatch = new Hatch
             {
                 IsSolid = isSolid,
                 Pattern = pat,
                 PatternType = isSolid ? HatchPatternType.SolidFill : HatchPatternType.Custom,
-                PatternScale = isSolid ? 1.0 : Math.Max(0.001, effScale)
+                PatternScale = patScale,
+                PatternAngle = isSolid ? 0.0 : angleRad
             };
 
             var outerBp = new Hatch.BoundaryPath
