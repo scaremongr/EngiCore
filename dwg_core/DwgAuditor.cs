@@ -72,10 +72,16 @@ namespace AiDwgCore
             // 1. Proxy / vertical objects notice
             if (proxies.HasProxies)
             {
+                string gfxInfo = proxies.TotalGraphicsCheckedProxies > 0
+                    ? $"с валидной PROXYGRAPHICS-геометрией: {proxies.ProxiesWithGraphicsCount}/{proxies.TotalGraphicsCheckedProxies} ({Math.Round(proxies.ProxyGraphicsRatio * 100.0, 1)}%), пустых прокси: {proxies.EmptyProxiesCount}. "
+                    : "";
+                string advice = proxies.EmptyProxiesCount == 0 && proxies.ProxiesWithGraphicsCount > 0
+                    ? "Чтение и печать/рендер безопасны нативно; для редактирования без потери спецсвойств используйте allow_proxy_save или run_autocad_script."
+                    : "Для безопасного редактирования и полного отображения пустых прокси рекомендуется run_autocad_script (AutoCAD Core Console).";
                 AddIssue("info", "proxy_objects_present", "", "", "",
-                    $"В чертеже обнаружены прокси-объекты/спецэлементы (прокси: {proxies.ProxyEntityCount}, неизвестных: {proxies.UnknownEntityCount}, таблиц: {proxies.ComplexTableCount}). " +
-                    (proxies.ProxyClasses.Count > 0 ? "Классы: " + string.Join(", ", proxies.ProxyClasses.Take(8)) + ". " : "") +
-                    "Для безопасного редактирования без потери прокси рекомендуется AutoCAD Core Console.");
+                    $"В чертеже обнаружены прокси-объекты/спецэлементы (прокси: {proxies.ProxyEntityCount}, неизвестных: {proxies.UnknownEntityCount}, таблиц: {proxies.ComplexTableCount}; {gfxInfo}" +
+                    (proxies.ProxyClasses.Count > 0 ? "классы: " + string.Join(", ", proxies.ProxyClasses.Take(8)) + "). " : "). ") +
+                    advice);
             }
 
             // 2. XRefs check
@@ -335,6 +341,12 @@ namespace AiDwgCore
                 ["checked_entities"] = checkedEntities,
                 ["has_proxies"] = proxies.HasProxies,
                 ["proxy_entity_count"] = proxies.ProxyEntityCount,
+                ["unknown_entity_count"] = proxies.UnknownEntityCount,
+                ["proxies_with_graphics_count"] = proxies.ProxiesWithGraphicsCount,
+                ["empty_proxies_count"] = proxies.EmptyProxiesCount,
+                ["proxy_graphics_ratio"] = Math.Round(proxies.ProxyGraphicsRatio, 3),
+                ["proxy_classes"] = new JArray(proxies.ProxyClasses),
+                ["proxy_summary"] = proxies.ToSummaryJson(),
                 ["error_count"] = errorCount,
                 ["warning_count"] = warningCount,
                 ["info_count"] = infoCount,

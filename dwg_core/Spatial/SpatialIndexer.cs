@@ -294,7 +294,7 @@ namespace AiDwgCore.Spatial
                     string bName = ins.Block?.Name ?? "";
                     bool isXref = XrefResolver.IsXrefBlock(ins.Block);
 
-                    void Expand(BlockRecord block, string name, string xrefName, string directory)
+                    void Expand(BlockRecord block, string name, string xrefName, string directory, double unitScale = 1.0)
                     {
                         var grid = new InsertGrid(ins);
                         string childPath = string.IsNullOrEmpty(blockPath) ? name : blockPath + "/" + name;
@@ -302,7 +302,11 @@ namespace AiDwgCore.Spatial
                         var local = Box2D.Empty;
                         bool array = grid.Rows > 1 || grid.Columns > 1;
                         if (traversal.Window.IsValid)
+                        {
                             local = GeometryMath2D.GetCachedBlockLocalBounds(block, depth + 1);
+                            if (local.IsValid && Math.Abs(unitScale - 1.0) > 1e-9 && unitScale > 0.0)
+                                local = new Box2D(local.MinX * unitScale, local.MinY * unitScale, local.MaxX * unitScale, local.MaxY * unitScale);
+                        }
                         if (!array && traversal.Window.IsValid && local.IsValid)
                         {
                             var singleChild = Xform2D.Multiply(xf, grid.First);
@@ -320,13 +324,14 @@ namespace AiDwgCore.Spatial
                         for (int column = range.firstColumn; column < range.endColumn; column++)
                         {
                             var parent = grid.CellParent(xf, row, column);
-                            var child = Xform2D.Multiply(parent, grid.First);
-                            if (traversal.Window.IsValid && local.IsValid && !child.TransformBox(local).Intersects(traversal.Window, 1e-9))
+                            var baseChild = Xform2D.Multiply(parent, grid.First);
+                            if (traversal.Window.IsValid && local.IsValid && !baseChild.TransformBox(local).Intersects(traversal.Window, 1e-9))
                             {
                                 traversal.Windowed = true;
                                 traversal.PrunedBlocks++;
                                 continue;
                             }
+                            var child = XrefResolver.ApplyUnitScale(baseChild, unitScale);
                             if (++traversal.Cells > 180000)
                                 throw new InvalidOperationException("MINSERT: превышен лимит обхода 180000 вхождений. Уточните область поиска.");
                             var clip = ins.SpatialFilter == null ? activeClip : new SpatialClip(activeClip, ins, parent);
@@ -348,7 +353,7 @@ namespace AiDwgCore.Spatial
                             try
                             {
                                 string nextXref = string.IsNullOrEmpty(currentXrefName) ? rec.BlockName : (currentXrefName + "|" + rec.BlockName);
-                                Expand(rec.Document.ModelSpace, rec.BlockName, nextXref, Path.GetDirectoryName(rec.ResolvedPath));
+                                Expand(rec.Document.ModelSpace, rec.BlockName, nextXref, Path.GetDirectoryName(rec.ResolvedPath), rec.AppliedUnitScale);
                             }
                             finally
                             {

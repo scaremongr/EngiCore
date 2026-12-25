@@ -716,7 +716,7 @@ namespace AiDwgCore.Rendering
                         continue;
 
                     var insXf = Xform2D.FromInsert(ins);
-                    var xrefToCanvas = Xform2D.Multiply(entityToCanvasWorld, insXf);
+                    var xrefToCanvas = XrefResolver.ApplyUnitScale(Xform2D.Multiply(entityToCanvasWorld, insXf), rec.AppliedUnitScale);
                     bool hasXClip = XrefResolver.TryGetXClipWorldPolygon(ins, entityToCanvasWorld, out var xClipPoly, out var xClipBox);
 
                     // Compute combined canvas-space clip rect for R-Tree culling inside huge XRef drawings!

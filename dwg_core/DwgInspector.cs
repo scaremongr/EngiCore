@@ -904,28 +904,40 @@ namespace AiDwgCore
                 }
             }
 
-            // External references (XRefs)
+            // External references (XRefs) with INSUNITS auto-reconciliation metadata
             var xrefsArr = new JArray();
-            foreach (var br in doc.BlockRecords)
+            using (var inspXrefCtx = XrefResolver.BeginScope(path, req))
             {
-                if (br == null) continue;
-                bool isXref = br.Flags.HasFlag(BlockTypeFlags.XRef) || br.Flags.HasFlag(BlockTypeFlags.XRefOverlay);
-                var xrefPath = br.BlockEntity?.XRefPath ?? "";
-                if (!isXref && string.IsNullOrWhiteSpace(xrefPath)) continue;
-
-                bool isAbs = !string.IsNullOrWhiteSpace(xrefPath) &&
-                             (Path.IsPathRooted(xrefPath) || xrefPath.StartsWith("\\\\"));
-                bool hasXClip = layouts.Any(l => l.Block.Entities.OfType<Insert>()
-                    .Any(i => i.Block != null && i.Block.Name.Equals(br.Name, StringComparison.OrdinalIgnoreCase) && i.SpatialFilter != null));
-                xrefsArr.Add(new JObject
+                string hostDir = string.IsNullOrEmpty(path) ? "" : (Path.GetDirectoryName(Path.GetFullPath(path)) ?? "");
+                foreach (var br in doc.BlockRecords)
                 {
-                    ["name"] = br.Name,
-                    ["path"] = xrefPath,
-                    ["is_overlay"] = br.Flags.HasFlag(BlockTypeFlags.XRefOverlay),
-                    ["is_unloaded"] = br.IsUnloaded,
-                    ["is_absolute_path"] = isAbs,
-                    ["has_xclip"] = hasXClip
-                });
+                    if (br == null) continue;
+                    bool isXref = br.Flags.HasFlag(BlockTypeFlags.XRef) || br.Flags.HasFlag(BlockTypeFlags.XRefOverlay);
+                    var xrefPath = br.BlockEntity?.XRefPath ?? "";
+                    if (!isXref && string.IsNullOrWhiteSpace(xrefPath)) continue;
+
+                    bool isAbs = !string.IsNullOrWhiteSpace(xrefPath) &&
+                                 (Path.IsPathRooted(xrefPath) || xrefPath.StartsWith("\\\\"));
+                    bool hasXClip = layouts.Any(l => l.Block.Entities.OfType<Insert>()
+                        .Any(i => i.Block != null && i.Block.Name.Equals(br.Name, StringComparison.OrdinalIgnoreCase) && i.SpatialFilter != null));
+                    var xRec = inspXrefCtx.Resolve(br, doc, hostDir, 0);
+                    var xObj = new JObject
+                    {
+                        ["name"] = br.Name,
+                        ["path"] = xrefPath,
+                        ["is_overlay"] = br.Flags.HasFlag(BlockTypeFlags.XRefOverlay),
+                        ["is_unloaded"] = br.IsUnloaded,
+                        ["is_absolute_path"] = isAbs,
+                        ["has_xclip"] = hasXClip,
+                        ["status"] = xRec?.Status ?? "",
+                        ["applied_unit_scale"] = Math.Round(xRec?.AppliedUnitScale ?? 1.0, 6),
+                        ["xref_units"] = (xRec?.XrefUnits ?? ACadSharp.Types.Units.UnitsType.Unitless).ToString(),
+                        ["host_units"] = doc.Header.InsUnits.ToString()
+                    };
+                    if (!string.IsNullOrEmpty(xRec?.UnitWarning))
+                        xObj["unit_warning"] = xRec.UnitWarning;
+                    xrefsArr.Add(xObj);
+                }
             }
 
             // Block counts summary (legacy display field preserved for backward compatibility)
@@ -1025,7 +1037,11 @@ namespace AiDwgCore
                 ["proxy_entity_count"] = proxies.ProxyEntityCount,
                 ["unknown_entity_count"] = proxies.UnknownEntityCount,
                 ["complex_table_count"] = proxies.ComplexTableCount,
+                ["proxies_with_graphics_count"] = proxies.ProxiesWithGraphicsCount,
+                ["empty_proxies_count"] = proxies.EmptyProxiesCount,
+                ["proxy_graphics_ratio"] = Math.Round(proxies.ProxyGraphicsRatio, 3),
                 ["proxy_classes"] = new JArray(proxies.ProxyClasses),
+                ["proxy_summary"] = proxies.ToSummaryJson(),
                 ["total_entities"] = totalEntities,
                 ["total_inserts"] = totalInserts,
                 ["total_texts"] = totalTexts,

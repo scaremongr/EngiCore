@@ -1342,7 +1342,7 @@ namespace AiDwgCore.Spatial
                         {
                             try
                             {
-                                var childXf = Xform2D.Multiply(xf, grid.First);
+                                var childXf = XrefResolver.ApplyUnitScale(Xform2D.Multiply(xf, grid.First), rec.AppliedUnitScale);
                                 var firstCell = Box2D.Empty;
                                 foreach (var sub in rec.Document.ModelSpace.Entities)
                                 {
