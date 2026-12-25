@@ -199,6 +199,7 @@ struct VolumePiece
     QString pdfPath;
     QString label;
     int pageCount = 0;
+    QString artifactId;
 };
 
 /// Merges through AiDwgCore, which copies PDF pages without rasterizing them.
@@ -648,9 +649,9 @@ bool AiVolumeReleaseAssembler::assembleVolume(const AiVolumeReleaseRequest &req,
         for (const AiVolumeSheetIndexEntry &s : resOut.sheetIndex) indexByArtifactId.insert(s.artifactId, s);
         for (AiVolumeBookmarkEntry &b : resOut.bookmarks) b.targetPageNumber += added;
         resOut.totalPages += added;
-        pieces.append(VolumePiece{frontPdf, frontMatterStyle(front.standardsProfile).contents, added});
+        pieces.append(VolumePiece{frontPdf, frontMatterStyle(front.standardsProfile).contents, added, QStringLiteral("front_matter")});
     }
-    for (const ResolvedEntry &re : resolved) pieces.append(VolumePiece{re.pdfPath, re.entry.title, re.pageCount});
+    for (const ResolvedEntry &re : resolved) pieces.append(VolumePiece{re.pdfPath, re.entry.title, re.pageCount, re.entry.artifactId});
 
     // 2. Map source remarks -> output volume PDF pages keeping canonical locators intact
     for (const AiVolumeRemarkInput &rm : req.remarks) {
@@ -705,7 +706,7 @@ bool AiVolumeReleaseAssembler::assembleVolume(const AiVolumeReleaseRequest &req,
         for (const VolumePiece &re : pieces) {
             QPdfDocument srcPdf;
             if (srcPdf.load(re.pdfPath) != QPdfDocument::Error::None) {
-                resOut.missingOrCorruptItems.append(QStringLiteral("%1: reopen_pdf_failed").arg(re.label));
+                resOut.missingOrCorruptItems.append(QStringLiteral("%1: reopen_pdf_failed").arg(re.artifactId));
                 resOut.error = QStringLiteral("Не удалось повторно открыть PDF для сборки: %1").arg(re.pdfPath);
                 return false;
             }
