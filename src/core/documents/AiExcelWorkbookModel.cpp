@@ -219,7 +219,127 @@ QString resolveSheetExactName(const QList<AiExcelSheetSnapshot> &sheets, const Q
     return {};
 }
 
+bool readTablePart(const QDomDocument &dom, AiExcelTable &t)
+{
+    const QDomElement root = dom.documentElement();
+    if (xlLocalTag(root) != QLatin1String("table")) return false;
+    t.name = xlAttrLocal(root, QStringLiteral("displayName")).trimmed();
+    if (t.name.isEmpty()) t.name = xlAttrLocal(root, QStringLiteral("name")).trimmed();
+    const auto b = parseMergeBounds(xlAttrLocal(root, QStringLiteral("ref")));
+    if (t.name.isEmpty() || b.size() != 2) return false;
+    t.row1 = b.at(0).first;
+    t.col1 = b.at(0).second;
+    t.row2 = b.at(1).first;
+    t.col2 = b.at(1).second;
+    const QString header = xlAttrLocal(root, QStringLiteral("headerRowCount"));
+    t.headerRows = header.isEmpty() ? 1 : header.toInt();
+    t.totalsRows = xlAttrLocal(root, QStringLiteral("totalsRowCount")).toInt();
+    static const QRegularExpression escRe(QStringLiteral("_x([0-9A-Fa-f]{4})_"));
+    for (const QDomElement &c : xlDirectChildrenByLocal(xlFirstChildByLocal(root, QStringLiteral("tableColumns")), QStringLiteral("tableColumn"))) {
+        QString name = xlAttrLocal(c, QStringLiteral("name"));
+        for (auto m = escRe.match(name); m.hasMatch(); m = escRe.match(name, m.capturedStart() + 1))
+            name.replace(m.capturedStart(), m.capturedLength(), QChar(m.captured(1).toUShort(nullptr, 16)));
+        t.columns.append(name.simplified());
+    }
+    return t.columns.size() == t.col2 - t.col1 + 1;
+}
+
+/// A1 form of the bracket part of a structured reference ("" = the whole data body).
+QString tableRefToA1(const AiExcelTable &t, const QString &inner, int currentRow)
+{
+    const QString refErr = QStringLiteral("#REF!");
+    bool thisRow = false, all = false, headers = false, totals = false, data = false;
+    int c1 = 0, c2 = t.columns.size() - 1;
+    bool ok = true;
+    auto column = [&](const QString &raw) {
+        QString name;
+        for (int i = 0; i < raw.size(); ++i) {
+            if (raw.at(i) == QLatin1Char('\'') && i + 1 < raw.size()) ++i;
+            name += raw.at(i);
+        }
+        name = name.simplified();
+        for (int i = 0; i < t.columns.size(); ++i) if (t.columns.at(i).compare(name, Qt::CaseInsensitive) == 0) return i;
+        ok = false;
+        return 0;
+    };
+    auto special = [&](const QString &raw) {
+        const QString s = raw.trimmed().toLower();
+        if (s == QLatin1String("#all")) all = true;
+        else if (s == QLatin1String("#headers")) headers = true;
+        else if (s == QLatin1String("#totals")) totals = true;
+        else if (s == QLatin1String("#data")) data = true;
+        else if (s == QLatin1String("#this row")) thisRow = true;
+        else ok = false;
+    };
+
+    QString s = inner.trimmed();
+    if (s.startsWith(QLatin1Char('@'))) {
+        thisRow = true;
+        s = s.mid(1).trimmed();
+    }
+    if (s.startsWith(QLatin1Char('['))) {
+        QStringList cols;
+        for (int i = 0; i < s.size() && ok;) {
+            const QChar ch = s.at(i);
+            if (ch != QLatin1Char('[')) {
+                ok = ch.isSpace() || ch == QLatin1Char(',') || ch == QLatin1Char(':');
+                ++i;
+                continue;
+            }
+            int e = i + 1;
+            while (e < s.size() && s.at(e) != QLatin1Char(']')) e += s.at(e) == QLatin1Char('\'') ? 2 : 1;
+            const QString item = s.mid(i + 1, e - i - 1);
+            if (item.startsWith(QLatin1Char('#'))) special(item);
+            else cols.append(item);
+            i = e + 1;
+        }
+        if (cols.size() > 2) ok = false;
+        if (!cols.isEmpty()) {
+            c1 = column(cols.first());
+            c2 = column(cols.last());
+        }
+    } else if (s.startsWith(QLatin1Char('#'))) {
+        special(s);
+    } else if (!s.isEmpty()) {
+        c1 = c2 = column(s);
+    }
+    if (!ok) return refErr;
+
+    const int d1 = t.row1 + t.headerRows, d2 = t.row2 - t.totalsRows;
+    int r1 = d1, r2 = d2;
+    if (thisRow) {
+        if (currentRow < d1 || currentRow > d2) return QStringLiteral("#VALUE!");
+        r1 = r2 = currentRow;
+    } else if (all) {
+        r1 = t.row1;
+        r2 = t.row2;
+    } else if (headers || totals) {
+        if ((headers && t.headerRows == 0) || (totals && t.totalsRows == 0)) return refErr;
+        r1 = headers ? t.row1 : (data ? d1 : t.row2);
+        r2 = totals ? t.row2 : (data ? d2 : t.row1);
+    }
+    if (c1 > c2) std::swap(c1, c2);
+    QString sheet = t.sheetName;
+    sheet.replace(QLatin1Char('\''), QStringLiteral("''"));
+    const QString a = QStringLiteral("$%1$%2").arg(colNumToLetters(t.col1 + c1)).arg(r1);
+    const QString b = QStringLiteral("$%1$%2").arg(colNumToLetters(t.col1 + c2)).arg(r2);
+    // A column with one data row stays a range: SUMIF and INDEX need one.
+    return QStringLiteral("'%1'!%2").arg(sheet, thisRow && c1 == c2 ? a : a + QLatin1Char(':') + b);
+}
+
 } // namespace
+
+QJsonObject AiExcelTable::toJson() const
+{
+    return QJsonObject{
+        {QStringLiteral("name"), name},
+        {QStringLiteral("sheet_name"), sheetName},
+        {QStringLiteral("ref"), makeCellRef(row1, col1) + QLatin1Char(':') + makeCellRef(row2, col2)},
+        {QStringLiteral("header_rows"), headerRows},
+        {QStringLiteral("totals_rows"), totalsRows},
+        {QStringLiteral("columns"), QJsonArray::fromStringList(columns)}
+    };
+}
 
 QJsonObject AiExcelDefinedName::toJson() const
 {
@@ -390,8 +510,27 @@ bool AiExcelWorkbookModel::loadFromPackage(const AiOoxmlPackage &pkg,
             }
         }
         dn.formulaRef = dnEl.text().trimmed();
-        dn.isExternal = dn.formulaRef.contains(QLatin1Char('[')) && dn.formulaRef.contains(QLatin1Char(']'));
         outModel.definedNames.append(dn);
+    }
+
+    // 2b. Structured tables: names and columns are needed before any formula is read
+    for (const SheetMeta &sm : sheetMetas) {
+        for (const AiOoxmlRelationship &r : outModel.packageAudit.relationshipsBySource.value(sm.partPath)) {
+            if (r.isExternal || !r.type.endsWith(QLatin1String("/table")) || !pkg.hasPart(r.resolvedPartPath)) continue;
+            QDomDocument tDom;
+            AiExcelTable t;
+            if (!tDom.setContent(pkg.partBytes(r.resolvedPartPath)) || !readTablePart(tDom, t)) {
+                outModel.parseErrors.append(QStringLiteral("Не удалось разобрать таблицу Excel '%1'.").arg(r.resolvedPartPath));
+                continue;
+            }
+            t.sheetName = sm.name;
+            t.partPath = r.resolvedPartPath;
+            outModel.tables.append(t);
+        }
+    }
+    for (AiExcelDefinedName &dn : outModel.definedNames) {
+        dn.resolvedRef = resolveStructuredRefs(dn.formulaRef, dn.localSheetName, 0, 0, outModel.tables);
+        dn.isExternal = dn.resolvedRef.contains(QLatin1Char('[')) && dn.resolvedRef.contains(QLatin1Char(']'));
     }
 
     // 3. Parse every worksheet XML (cells, merges, hidden rows, shared formulas)
@@ -411,10 +550,11 @@ bool AiExcelWorkbookModel::loadFromPackage(const AiOoxmlPackage &pkg,
         snap.name = sm.name;
         snap.sheetId = sm.sheetId;
         snap.hidden = sm.hidden;
-        for (const AiExcelDefinedName &dn : outModel.definedNames) {
-            if (dn.localSheetName.isEmpty() ||
-                dn.localSheetName.compare(sm.name, Qt::CaseInsensitive) == 0) {
-                snap.definedNames.insert(dn.name, dn.formulaRef);
+        for (const bool local : {false, true}) {
+            for (const AiExcelDefinedName &dn : outModel.definedNames) {
+                if (local ? dn.localSheetName.compare(sm.name, Qt::CaseInsensitive) == 0 : dn.localSheetName.isEmpty()) {
+                    snap.definedNames.insert(dn.name, dn.formulaRef);
+                }
             }
         }
 
@@ -504,6 +644,7 @@ bool AiExcelWorkbookModel::loadFromPackage(const AiOoxmlPackage &pkg,
                         }
                     } else {
                         cs.expandedFormula = cs.formula;
+                        cs.isArrayFormula = fType == QLatin1String("array");
                     }
                 }
 
@@ -586,7 +727,10 @@ bool AiExcelWorkbookModel::loadFromPackage(const AiOoxmlPackage &pkg,
                                      const QString &exprRaw,
                                      int depth,
                                      const auto &selfRef) -> void {
-        if (depth > 4) return;
+        if (depth > 16) { // Names that refer to each other
+            outModel.graph.unknownDependencyCells.insert(fromAddr);
+            return;
+        }
         QString expr = stripStringLiterals(exprRaw);
         if (expr.isEmpty()) return;
 
@@ -729,34 +873,38 @@ bool AiExcelWorkbookModel::loadFromPackage(const AiOoxmlPackage &pkg,
             for (int k = 0; k < ln; ++k) remainder[st + k] = QLatin1Char(' ');
         }
 
+        // Sheet-qualified names: Sheet2!Total
+        static const QRegularExpression kSheetNameRefRe(
+            QStringLiteral("(?:'([^']+)'|([A-Za-z0-9_\\.\\x{0400}-\\x{04FF}]+))!([A-Za-z_\\x{0400}-\\x{04FF}][A-Za-z0-9_\\.\\x{0400}-\\x{04FF}]*)"));
+        {
+            QString masked = remainder;
+            auto it = kSheetNameRefRe.globalMatch(remainder);
+            while (it.hasNext()) {
+                const auto m = it.next();
+                const QString sheet = resolveSheetExactName(outModel.sheets, m.captured(1).isEmpty() ? m.captured(2) : m.captured(1));
+                const AiExcelDefinedName *dn = sheet.isEmpty() ? nullptr : outModel.findDefinedName(m.captured(3), sheet);
+                if (!dn) continue; // reported as unknown by the scan below
+                outModel.graph.edges.append(AiExcelDependencyEdge{fromAddr, dn->name, QStringLiteral("defined_name")});
+                if (dn->isExternal) outModel.graph.externalDependencyCells.insert(fromAddr);
+                else selfRef(fromAddr, sheet, dn->resolvedRef, depth + 1, selfRef);
+                masked.replace(m.capturedStart(), m.capturedLength(), QString(m.capturedLength(), QLatin1Char(' ')));
+            }
+            remainder = masked;
+        }
+
         auto idIt = kBareIdentRe.globalMatch(remainder);
         while (idIt.hasNext()) {
             const QString tok = idIt.next().captured(1);
             const QString tokUp = tok.toUpper();
             if (tokUp == QLatin1String("TRUE") || tokUp == QLatin1String("FALSE")) continue;
 
-            const AiExcelDefinedName *matchedDn = nullptr;
-            for (const AiExcelDefinedName &dn : outModel.definedNames) {
-                if (dn.name.compare(tok, Qt::CaseInsensitive) == 0 &&
-                    dn.localSheetName.compare(currentSheet, Qt::CaseInsensitive) == 0) {
-                    matchedDn = &dn;
-                    break;
-                }
-            }
-            if (!matchedDn) {
-                for (const AiExcelDefinedName &dn : outModel.definedNames) {
-                    if (dn.name.compare(tok, Qt::CaseInsensitive) == 0 && dn.localSheetName.isEmpty()) {
-                        matchedDn = &dn;
-                        break;
-                    }
-                }
-            }
+            const AiExcelDefinedName *matchedDn = outModel.findDefinedName(tok, currentSheet);
             if (matchedDn) {
                 outModel.graph.edges.append(AiExcelDependencyEdge{fromAddr, matchedDn->name, QStringLiteral("defined_name")});
                 if (matchedDn->isExternal) {
                     outModel.graph.externalDependencyCells.insert(fromAddr);
                 } else {
-                    selfRef(fromAddr, currentSheet, matchedDn->formulaRef, depth + 1, selfRef);
+                    selfRef(fromAddr, currentSheet, matchedDn->resolvedRef, depth + 1, selfRef);
                 }
             } else {
                 outModel.graph.edges.append(AiExcelDependencyEdge{fromAddr, tok, QStringLiteral("unknown")});
@@ -771,7 +919,9 @@ bool AiExcelWorkbookModel::loadFromPackage(const AiOoxmlPackage &pkg,
             if (cs.formula.isEmpty()) continue;
             const QString expr = !cs.expandedFormula.isEmpty() ? cs.expandedFormula : cs.formula;
             const QString fromAddr = makeFullAddr(sh.name, cs.ref);
-            resolveFormulaTargets(fromAddr, sh.name, expr, 0, resolveFormulaTargets);
+            const QString resolved = resolveStructuredRefs(expr, sh.name, cs.row, cs.col, outModel.tables);
+            if (resolved != expr) cs.resolvedFormula = resolved;
+            resolveFormulaTargets(fromAddr, sh.name, resolved, 0, resolveFormulaTargets);
             cs.directDependencies = outModel.graph.dependenciesByCell.value(fromAddr);
         }
     }
@@ -917,6 +1067,106 @@ const AiExcelCellSnapshot *AiExcelWorkbookModel::findCell(const QString &sheetNa
     return (it != sh->cells.constEnd()) ? &it.value() : nullptr;
 }
 
+const AiExcelDefinedName *AiExcelWorkbookModel::findDefinedName(const QString &name, const QString &sheetName) const
+{
+    const AiExcelDefinedName *global = nullptr;
+    for (const AiExcelDefinedName &dn : definedNames) {
+        if (dn.name.compare(name, Qt::CaseInsensitive) != 0) continue;
+        if (dn.localSheetName.isEmpty()) {
+            if (!global) global = &dn;
+        } else if (dn.localSheetName.compare(sheetName, Qt::CaseInsensitive) == 0) {
+            return &dn;
+        }
+    }
+    return global;
+}
+
+QString AiExcelWorkbookModel::resolveStructuredRefs(const QString &formula,
+                                                    const QString &sheetName,
+                                                    int row1,
+                                                    int col1,
+                                                    const QList<AiExcelTable> &tables)
+{
+    if (tables.isEmpty() || formula.isEmpty()) return formula;
+    const AiExcelTable *own = nullptr; // [@Col] refers to the table around the cell
+    for (const AiExcelTable &t : tables) {
+        if (t.sheetName.compare(sheetName, Qt::CaseInsensitive) == 0 && row1 >= t.row1 && row1 <= t.row2 &&
+            col1 >= t.col1 && col1 <= t.col2) own = &t;
+    }
+    auto findTable = [&](const QString &n) -> const AiExcelTable * {
+        for (const AiExcelTable &t : tables) if (t.name.compare(n, Qt::CaseInsensitive) == 0) return &t;
+        return nullptr;
+    };
+    auto isIdent = [](QChar c) {
+        return c.isLetterOrNumber() || c == QLatin1Char('_') || c == QLatin1Char('.') || c == QLatin1Char('\\') || c == QLatin1Char('?');
+    };
+    auto closing = [&](int open) { // index of the matching ']', honouring the ' escape; -1 if none
+        int depth = 0;
+        for (int k = open; k < formula.size(); ++k) {
+            const QChar c = formula.at(k);
+            if (c == QLatin1Char('\'')) ++k;
+            else if (c == QLatin1Char('[')) ++depth;
+            else if (c == QLatin1Char(']') && --depth == 0) return k;
+        }
+        return -1;
+    };
+
+    QString out;
+    const int n = formula.size();
+    int i = 0;
+    while (i < n) {
+        const QChar ch = formula.at(i);
+        if (ch == QLatin1Char('"') || ch == QLatin1Char('\'')) { // text literal or quoted sheet name
+            int k = i + 1;
+            while (k < n) {
+                if (formula.at(k) != ch) { ++k; continue; }
+                if (k + 1 < n && formula.at(k + 1) == ch) { k += 2; continue; }
+                break;
+            }
+            out += formula.mid(i, k + 1 - i);
+            i = k + 1;
+            continue;
+        }
+        if (ch == QLatin1Char('[')) {
+            const int e = closing(i);
+            if (e < 0) return formula;
+            const QChar after = e + 1 < n ? formula.at(e + 1) : QChar();
+            QString ref;
+            if (own && !isIdent(after) && after != QLatin1Char('!') && after != QLatin1Char('\''))
+                ref = tableRefToA1(*own, formula.mid(i + 1, e - i - 1), row1);
+            out += ref.isEmpty() ? formula.mid(i, e + 1 - i) : ref;
+            i = e + 1;
+            continue;
+        }
+        if (ch.isLetter() || ch == QLatin1Char('_') || ch == QLatin1Char('\\')) {
+            const int start = i;
+            while (i < n && isIdent(formula.at(i))) ++i;
+            const QString ident = formula.mid(start, i - start);
+            const bool qualified = start > 0 && (formula.at(start - 1) == QLatin1Char('!') || formula.at(start - 1) == QLatin1Char('$'));
+            const AiExcelTable *t = qualified ? nullptr : findTable(ident);
+            const QChar next = i < n ? formula.at(i) : QChar();
+            if (next == QLatin1Char('[')) {
+                const int e = closing(i);
+                if (e < 0) return formula;
+                out += t ? tableRefToA1(*t, formula.mid(i + 1, e - i - 1), row1) : formula.mid(start, e + 1 - start);
+                i = e + 1;
+            } else {
+                out += t && next != QLatin1Char('(') && next != QLatin1Char('!') ? tableRefToA1(*t, QString(), row1) : ident;
+            }
+            continue;
+        }
+        if (ch.isDigit() || ch == QLatin1Char('$')) { // keep A1-like tails such as $AB12 together
+            const int start = i++;
+            while (i < n && isIdent(formula.at(i))) ++i;
+            out += formula.mid(start, i - start);
+            continue;
+        }
+        out += ch;
+        ++i;
+    }
+    return out;
+}
+
 QList<AiExcelFormulaDiffItem> AiExcelWorkbookModel::diffFormulasAgainst(const AiExcelWorkbookModel &newer) const
 {
     QList<AiExcelFormulaDiffItem> out;
@@ -979,6 +1229,7 @@ QJsonObject AiExcelWorkbookModel::toSummaryJson() const
         {QStringLiteral("complete"), complete},
         {QStringLiteral("sheets"), shArr},
         {QStringLiteral("defined_names_count"), definedNames.size()},
+        {QStringLiteral("tables_count"), tables.size()},
         {QStringLiteral("dependency_graph"), graph.toJson()},
         {QStringLiteral("limitations"), QJsonArray::fromStringList(limitations)},
         {QStringLiteral("parse_errors"), QJsonArray::fromStringList(parseErrors)}
@@ -1889,6 +2140,238 @@ QString AiExcelStructuralRefPlan::rewriteFormulaForRowShift(const QString &formu
     return out;
 }
 
+namespace {
+
+/// Shifts a space-separated sqref. Fully deleted areas are dropped. baseBefore/baseAfter are the
+/// first cell the rule formulas refer to and the original cell that becomes the first one.
+bool shiftSqref(const QString &sqref, int threshold, int delta, QString &out,
+                QPair<int, int> &baseBefore, QPair<int, int> &baseAfter, QString *errOut)
+{
+    QStringList kept;
+    baseBefore = baseAfter = {0, 0};
+    const int delEnd = threshold - delta - 1;
+    for (const QString &tok : sqref.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts)) {
+        const auto b = parseMergeBounds(tok);
+        if (b.size() != 2) { // whole columns such as A:A do not move with rows
+            kept.append(tok);
+            continue;
+        }
+        int lo = b.at(0).first, hi = b.at(1).first;
+        if (baseBefore.first == 0) baseBefore = {lo, b.at(0).second};
+        int firstKept = lo;
+        if (delta > 0) {
+            if (lo >= threshold) lo += delta;
+            if (hi >= threshold) hi += delta;
+            if (hi > kExcelMaxRow) {
+                if (errOut) *errOut = QStringLiteral("диапазон '%1' выходит за последнюю строку Excel.").arg(tok);
+                return false;
+            }
+        } else {
+            if (lo >= threshold && hi <= delEnd) continue;
+            if (lo >= threshold && lo <= delEnd) firstKept = delEnd + 1;
+            lo = lo > delEnd ? lo + delta : qMin(lo, threshold);
+            hi = hi > delEnd ? hi + delta : qMin(hi, threshold - 1);
+        }
+        if (baseAfter.first == 0) baseAfter = {firstKept, b.at(0).second};
+        const QString a = makeCellRef(lo, b.at(0).second), z = makeCellRef(hi, b.at(1).second);
+        kept.append(a == z ? a : a + QLatin1Char(':') + z);
+    }
+    out = kept.join(QLatin1Char(' '));
+    return true;
+}
+
+void setElementText(QDomElement el, const QString &text)
+{
+    while (el.hasChildNodes()) el.removeChild(el.firstChild());
+    el.appendChild(el.ownerDocument().createTextNode(text));
+}
+
+/// Formula-bearing leaves of a rule: formula, formula1, formula2 and xm:f.
+void collectRuleFormulas(const QDomElement &el, QList<QDomElement> &out)
+{
+    static const QSet<QString> tags = {QStringLiteral("formula"), QStringLiteral("formula1"), QStringLiteral("formula2"), QStringLiteral("f")};
+    if (el.firstChildElement().isNull()) {
+        if (tags.contains(xlLocalTag(el))) out.append(el);
+        return;
+    }
+    for (QDomElement c = el.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) collectRuleFormulas(c, out);
+}
+
+/// Elements that own an sqref: attribute form (main schema) or an xm:sqref child (x14).
+void collectSqrefOwners(const QDomElement &el, QList<QDomElement> &out)
+{
+    const QString tag = xlLocalTag(el);
+    if (tag == QLatin1String("sheetData") || tag == QLatin1String("sheetViews")) return;
+    if (el.hasAttribute(QStringLiteral("sqref")) || !xlFirstChildByLocal(el, QStringLiteral("sqref")).isNull()) {
+        out.append(el);
+        return;
+    }
+    for (QDomElement c = el.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) collectSqrefOwners(c, out);
+}
+
+/// Removes an emptied rule together with containers that must not stay empty.
+void removeWithEmptyParents(QDomElement el)
+{
+    while (true) {
+        QDomElement parent = el.parentNode().toElement();
+        if (parent.isNull()) return;
+        parent.removeChild(el);
+        if (parent.parentNode().toElement().isNull()) return; // <worksheet> itself
+        int left = 0;
+        for (QDomElement c = parent.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) ++left;
+        if (left > 0) {
+            if (parent.hasAttribute(QStringLiteral("count"))) parent.setAttribute(QStringLiteral("count"), left);
+            return;
+        }
+        el = parent;
+    }
+}
+
+bool shiftSortRefs(const QDomElement &el, int threshold, int delta, bool &changed)
+{
+    for (QDomElement c = el.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) {
+        const QString tag = xlLocalTag(c);
+        if (tag == QLatin1String("sheetData")) continue;
+        if (tag == QLatin1String("sortState") || tag == QLatin1String("sortCondition")) {
+            const QString ref = xlAttrLocal(c, QStringLiteral("ref"));
+            QString next, err;
+            if (shiftSingleRangeStringForRowOp(ref, threshold, delta, false, next, err) && next != ref) {
+                c.setAttribute(QStringLiteral("ref"), next);
+                changed = true;
+            }
+        }
+        shiftSortRefs(c, threshold, delta, changed);
+    }
+    return true;
+}
+
+} // namespace
+
+bool AiExcelStructuralRefPlan::shiftWorksheetMetadata(QDomDocument &wsDom,
+                                                      const QString &currentSheetName,
+                                                      const QString &targetSheetName,
+                                                      const QStringList &sheetOrder,
+                                                      int thresholdRow1,
+                                                      int delta,
+                                                      bool *changedOut,
+                                                      QString *errOut)
+{
+    if (changedOut) *changedOut = false;
+    bool changed = false;
+    const bool same = currentSheetName.compare(targetSheetName, Qt::CaseInsensitive) == 0;
+    QList<QDomElement> owners;
+    collectSqrefOwners(wsDom.documentElement(), owners);
+    for (const QDomElement &owner : owners) {
+        QDomElement el = owner;
+        QDomElement child = xlFirstChildByLocal(el, QStringLiteral("sqref"));
+        const bool asAttr = el.hasAttribute(QStringLiteral("sqref"));
+        const QString before = asAttr ? el.attribute(QStringLiteral("sqref")) : child.text();
+        QString after = before;
+        QPair<int, int> b0, b1;
+        if (same) {
+            if (!shiftSqref(before, thresholdRow1, delta, after, b0, b1, errOut)) return false;
+            if (after.isEmpty() && !before.trimmed().isEmpty()) {
+                removeWithEmptyParents(el);
+                changed = true;
+                continue;
+            }
+        }
+        QList<QDomElement> formulas;
+        collectRuleFormulas(el, formulas);
+        for (const QDomElement &f : formulas) {
+            const QString old = f.text();
+            QString cur = old;
+            // Relative references count from the first cell: when it is deleted, move the base first.
+            if (b0.first > 0 && b1.first > 0) cur = expandSharedFormulaExpr(cur, b1.first - b0.first, b1.second - b0.second);
+            bool ch = false;
+            QString unsup;
+            const QString next = rewriteFormulaForRowShift(cur, currentSheetName, targetSheetName, sheetOrder,
+                                                           thresholdRow1, delta, 0, false, ch, unsup);
+            if (!unsup.isEmpty()) {
+                // INDIRECT/OFFSET cannot be rewritten; a rule that does not move keeps its meaning.
+                if (after == before && !unsup.startsWith(QLatin1String("unsupported_3d"))) continue;
+                if (errOut) *errOut = QStringLiteral("правило для '%1' содержит неподдерживаемую зависимость (%2).").arg(before, unsup);
+                return false;
+            }
+            if (next != old) {
+                setElementText(f, next);
+                changed = true;
+            }
+        }
+        if (after != before) {
+            if (asAttr) el.setAttribute(QStringLiteral("sqref"), after);
+            else setElementText(child, after);
+            changed = true;
+        }
+    }
+    if (same) shiftSortRefs(wsDom.documentElement(), thresholdRow1, delta, changed);
+    if (changedOut) *changedOut = changed;
+    return true;
+}
+
+bool AiExcelStructuralRefPlan::shiftTablePart(QDomDocument &tableDom,
+                                              const QString &tableSheetName,
+                                              const QString &targetSheetName,
+                                              const QStringList &sheetOrder,
+                                              int thresholdRow1,
+                                              int delta,
+                                              bool *changedOut,
+                                              QString *errOut)
+{
+    if (changedOut) *changedOut = false;
+    auto fail = [&](const QString &m) {
+        if (errOut) *errOut = m;
+        return false;
+    };
+    bool changed = false;
+    QDomElement root = tableDom.documentElement();
+    if (tableSheetName.compare(targetSheetName, Qt::CaseInsensitive) == 0) {
+        AiExcelTable t;
+        if (!readTablePart(tableDom, t)) return fail(QStringLiteral("некорректное описание таблицы Excel на листе '%1'.").arg(tableSheetName));
+        if (delta < 0) {
+            const int delEnd = thresholdRow1 - delta - 1;
+            const int d1 = t.row1 + t.headerRows, d2 = t.row2 - t.totalsRows;
+            auto hits = [&](int a, int b) { return qMin(b, delEnd) - qMax(a, thresholdRow1) + 1; };
+            if (t.headerRows > 0 && hits(t.row1, d1 - 1) > 0)
+                return fail(QStringLiteral("удаляется строка заголовка таблицы '%1'.").arg(t.name));
+            if (t.totalsRows > 0 && hits(d2 + 1, t.row2) > 0)
+                return fail(QStringLiteral("удаляется строка итогов таблицы '%1'.").arg(t.name));
+            if (hits(d1, d2) >= d2 - d1 + 1)
+                return fail(QStringLiteral("удаляются все строки данных таблицы '%1'.").arg(t.name));
+        }
+        QList<QDomElement> refs{root};
+        const QDomElement af = xlFirstChildByLocal(root, QStringLiteral("autoFilter"));
+        if (!af.isNull()) refs.append(af);
+        for (QDomElement &el : refs) {
+            const QString ref = xlAttrLocal(el, QStringLiteral("ref"));
+            QString next, err;
+            if (!shiftSingleRangeStringForRowOp(ref, thresholdRow1, delta, false, next, err)) return fail(err);
+            if (next != ref) {
+                el.setAttribute(QStringLiteral("ref"), next);
+                changed = true;
+            }
+        }
+        shiftSortRefs(root, thresholdRow1, delta, changed);
+    }
+    for (const QDomElement &col : xlDirectChildrenByLocal(xlFirstChildByLocal(root, QStringLiteral("tableColumns")), QStringLiteral("tableColumn"))) {
+        for (const char *tag : {"calculatedColumnFormula", "totalsRowFormula"}) {
+            const QDomElement f = xlFirstChildByLocal(col, QLatin1String(tag));
+            if (f.isNull()) continue;
+            bool ch = false;
+            QString unsup;
+            const QString next = rewriteFormulaForRowShift(f.text(), tableSheetName, targetSheetName, sheetOrder,
+                                                           thresholdRow1, delta, 0, false, ch, unsup);
+            if (!unsup.isEmpty()) return fail(QStringLiteral("формула столбца таблицы содержит неподдерживаемую зависимость (%1).").arg(unsup));
+            if (ch) {
+                setElementText(f, next);
+                changed = true;
+            }
+        }
+    }
+    if (changedOut) *changedOut = changed;
+    return true;
+}
+
 bool AiExcelStructuralRefPlan::expandSharedFormulasInWorksheet(QDomDocument &wsDom,
                                                                const QString &sheetName,
                                                                int *expandedCountOut,
@@ -2179,24 +2662,6 @@ bool AiExcelStructuralRefPlan::buildAndValidateFromArgs(const QString &workDir,
         if (!sheetDoms.contains(shName)) continue;
         const QDomElement wsRoot = sheetDoms[shName].documentElement();
 
-        const QDomElement tableParts = xlFirstChildByLocal(wsRoot, QStringLiteral("tableParts"));
-        if (!tableParts.isNull() && !xlDirectChildrenByLocal(tableParts, QStringLiteral("tablePart")).isEmpty()) {
-            return fail(QStringLiteral("Структурная правка отклонена: лист '%1' содержит структурированную таблицу Excel (Table/ListObject).").arg(shName));
-        }
-
-        for (const QDomElement &cf : xlDirectChildrenByLocal(wsRoot, QStringLiteral("conditionalFormatting"))) {
-            if (sqrefOverlapsMinRow(xlAttrLocal(cf, QStringLiteral("sqref")), minRow)) {
-                return fail(QStringLiteral("Структурная правка отклонена: лист '%1' содержит условное форматирование, затрагиваемое сдвигом строк.").arg(shName));
-            }
-        }
-
-        const QDomElement dvs = xlFirstChildByLocal(wsRoot, QStringLiteral("dataValidations"));
-        for (const QDomElement &dv : xlDirectChildrenByLocal(dvs, QStringLiteral("dataValidation"))) {
-            if (sqrefOverlapsMinRow(xlAttrLocal(dv, QStringLiteral("sqref")), minRow)) {
-                return fail(QStringLiteral("Структурная правка отклонена: лист '%1' содержит проверку данных (dataValidation), затрагиваемую сдвигом строк.").arg(shName));
-            }
-        }
-
         const QDomElement hls = xlFirstChildByLocal(wsRoot, QStringLiteral("hyperlinks"));
         for (const QDomElement &hl : xlDirectChildrenByLocal(hls, QStringLiteral("hyperlink"))) {
             if (sqrefOverlapsMinRow(xlAttrLocal(hl, QStringLiteral("ref")), minRow)) {
@@ -2224,6 +2689,39 @@ bool AiExcelStructuralRefPlan::buildAndValidateFromArgs(const QString &workDir,
                 }
                 curRef = nextRef;
             }
+        }
+    }
+
+    // 3b. Dry-run conditional formatting / data validation on every sheet and every table part
+    for (const auto &sp : sheetParts) {
+        if (sheetDoms.contains(sp.first)) {
+            QDomDocument sim = sheetDoms[sp.first].cloneNode(true).toDocument();
+            for (const AiExcelStructuralEditOp &op : planOut.ops) {
+                const int delta = (op.kind == AiExcelStructuralEditOp::Kind::InsertRows) ? op.count : -op.count;
+                QString err;
+                if (!shiftWorksheetMetadata(sim, sp.first, op.sheetName, planOut.sheetOrder, op.startRow1, delta, nullptr, &err)) {
+                    return fail(QStringLiteral("Структурная правка отклонена: лист '%1', %2").arg(sp.first, err));
+                }
+            }
+        }
+        const QString relsPath = workDir + QLatin1Char('/') + relsFileForPart(sp.second);
+        QDomDocument rDom;
+        if (!QFileInfo::exists(relsPath) || !readStrictDomFile(relsPath, rDom, nullptr)) continue;
+        for (const QDomElement &rel : xlDirectChildrenByLocal(rDom.documentElement(), QStringLiteral("Relationship"))) {
+            if (!xlAttrLocal(rel, QStringLiteral("Type")).endsWith(QLatin1String("/table"))) continue;
+            const QString part = normalizeZipRelPath(partDirOf(sp.second), xlAttrLocal(rel, QStringLiteral("Target")));
+            QDomDocument tDom;
+            if (!readStrictDomFile(workDir + QLatin1Char('/') + part, tDom, nullptr)) {
+                return fail(QStringLiteral("Структурная правка отклонена: не удалось разобрать таблицу Excel '%1'.").arg(part));
+            }
+            for (const AiExcelStructuralEditOp &op : planOut.ops) {
+                const int delta = (op.kind == AiExcelStructuralEditOp::Kind::InsertRows) ? op.count : -op.count;
+                QString err;
+                if (!shiftTablePart(tDom, sp.first, op.sheetName, planOut.sheetOrder, op.startRow1, delta, nullptr, &err)) {
+                    return fail(QStringLiteral("Структурная правка отклонена: %1").arg(err));
+                }
+            }
+            planOut.tableSheetByPart.insert(part, sp.first);
         }
     }
 
@@ -2434,9 +2932,34 @@ bool AiExcelStructuralRefPlan::applyExternalDependents(const QString &workDir,
             }
         }
 
+        for (const AiExcelStructuralEditOp &op : plan.ops) {
+            const int delta = (op.kind == AiExcelStructuralEditOp::Kind::InsertRows) ? op.count : -op.count;
+            bool ch = false;
+            if (!shiftWorksheetMetadata(wsDom, shName, op.sheetName, plan.sheetOrder, op.startRow1, delta, &ch, errOut)) return false;
+            modified = modified || ch;
+        }
+
         if (modified) {
             if (!writeUtf8DomFile(fullPath, wsDom, errOut)) return false;
             appendUniqueStr(statsOut.touchedSheets, shName);
+        }
+    }
+
+    // 1b. Structured tables
+    for (auto it = plan.tableSheetByPart.constBegin(); it != plan.tableSheetByPart.constEnd(); ++it) {
+        const QString fullPath = workDir + QLatin1Char('/') + it.key();
+        QDomDocument tDom;
+        if (!readStrictDomFile(fullPath, tDom, errOut)) return false;
+        bool modified = false;
+        for (const AiExcelStructuralEditOp &op : plan.ops) {
+            const int delta = (op.kind == AiExcelStructuralEditOp::Kind::InsertRows) ? op.count : -op.count;
+            bool ch = false;
+            if (!shiftTablePart(tDom, it.value(), op.sheetName, plan.sheetOrder, op.startRow1, delta, &ch, errOut)) return false;
+            modified = modified || ch;
+        }
+        if (modified) {
+            if (!writeUtf8DomFile(fullPath, tDom, errOut)) return false;
+            ++statsOut.tablesUpdated;
         }
     }
 

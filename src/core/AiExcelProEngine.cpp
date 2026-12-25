@@ -2399,6 +2399,10 @@ void shiftWorksheetRows(QDomDocument &dom,
             }
         }
     }
+
+    // 4. Conditional formatting, data validation, sort ranges and their x14 extensions.
+    // The same call has already succeeded on a copy in buildAndValidateFromArgs.
+    AiExcelStructuralRefPlan::shiftWorksheetMetadata(dom, sheetName, sheetName, sheetOrder, thresholdRow1, delta);
 }
 
 void updateSheetDimensionAndInvalidateFormulas(QDomDocument &dom)
