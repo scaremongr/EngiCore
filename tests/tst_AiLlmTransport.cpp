@@ -316,6 +316,14 @@ private slots:
     void testS401ThinkingConfigMatchesClaudeGeneration();
     void testS401InterleavedBlocksKeepOriginalOrder();
     void testS401AnthropicBrokenResponsesFailCleanly();
+
+    void testS402StreamedToolCallExtensionsEqualJsonParser();
+    void testS402ParallelCallsWithRepeatedOrMissingIndexStaySeparate();
+    void testS402TurnReasoningIsStoredByBothParsers();
+    void testS402GeminiSignatureReturnsOnSecondTurn();
+    void testS402ForeignExtensionsAreRemovedForStrictProviders();
+    void testS402ReasoningOffMapping();
+    void testS402BrokenStreamsAreErrors();
 };
 
 void tst_AiLlmTransport::initTestCase()
@@ -483,6 +491,204 @@ void tst_AiLlmTransport::testS401AnthropicBrokenResponsesFailCleanly()
         sseEvent(QJsonObject{{"type", "error"}, {"error", QJsonObject{{"message", "Overloaded"}}}}));
     QVERIFY(!apiErr.ok);
     QVERIFY(apiErr.error.contains(QStringLiteral("Overloaded")));
+}
+
+// ============================================================================
+// S4-02 · Provider extension fields and reasoning on tool turns
+// ============================================================================
+
+static QByteArray openAiChunk(const QJsonObject &delta, const QJsonValue &finish = QJsonValue::Null)
+{
+    return sseData(QJsonObject{{"choices", QJsonArray{QJsonObject{{"index", 0}, {"delta", delta}, {"finish_reason", finish}}}}});
+}
+
+static const QByteArray kDone = "data: [DONE]\n\n";
+static const QString kGoogleSig = QStringLiteral("CpwBAXLI2nw/3Yb+Q==");
+
+static AiProviderProfile staticProfile(AiProviderType type, const char *model)
+{
+    return makeProfile(type, QStringLiteral("http://127.0.0.1:1/v1"), QString::fromLatin1(model));
+}
+
+void tst_AiLlmTransport::testS402StreamedToolCallExtensionsEqualJsonParser()
+{
+    const QJsonObject google{{"google", QJsonObject{{"thought_signature", kGoogleSig}}}};
+    QJsonObject c0 = toolCall("c0", "inspect_dwg", "{\"path\":\"a.dwg\"}");
+    c0.insert("extra_content", google);
+    c0.insert("provider_specific_fields", QJsonObject{{"a", 1}, {"nested", QJsonObject{{"x", "1"}, {"y", "2"}}}});
+    QJsonObject c1 = toolCall("c1", "read_file", "{\"path\":\"b\"}");
+    c1.insert("thought_signature", "sig-b");
+
+    const AiLlmResponse json = AiLlmClient::parseOpenAiResponse(compact(QJsonObject{{"choices", QJsonArray{QJsonObject{
+        {"finish_reason", "tool_calls"},
+        {"message", QJsonObject{{"role", "assistant"}, {"content", ""}, {"tool_calls", QJsonArray{c0, c1}}}}}}}}));
+
+    auto part = [](int index, QJsonObject o) { o.insert("index", index); return QJsonObject{{"tool_calls", QJsonArray{o}}}; };
+    const QByteArray stream =
+        openAiChunk(part(0, {{"id", "c0"}, {"type", "function"}, {"function", QJsonObject{{"name", "inspect_dwg"}, {"arguments", ""}}},
+                             {"provider_specific_fields", QJsonObject{{"a", 1}, {"nested", QJsonObject{{"x", "1"}}}}}})) +
+        openAiChunk(part(1, {{"id", "c1"}, {"function", QJsonObject{{"name", "read_file"}, {"arguments", "{\"path\":"}}}})) +
+        openAiChunk(part(0, {{"function", QJsonObject{{"arguments", "{\"path\":\"a.dwg\"}"}}}, {"extra_content", google}})) +
+        openAiChunk(part(1, {{"function", QJsonObject{{"arguments", "\"b\"}"}}}, {"thought_signature", "sig-b"}})) +
+        openAiChunk(part(0, {{"extra_content", QJsonObject{{"google", QJsonObject{{"thought_signature", ""}}}}},
+                             {"provider_specific_fields", QJsonObject{{"nested", QJsonObject{{"y", "2"}}}}}})) +
+        openAiChunk(QJsonObject(), "tool_calls") + kDone;
+    const AiLlmResponse sse = AiLlmClient::parseOpenAiSseStream(stream);
+
+    QVERIFY(json.ok);
+    QVERIFY(sse.ok);
+    QCOMPARE(sse.toolCalls.size(), 2);
+    QCOMPARE(sse.rawAssistantMessage["tool_calls"].toArray(), json.rawAssistantMessage["tool_calls"].toArray());
+    QCOMPARE(sse.rawAssistantMessage["tool_calls"].toArray().at(0).toObject()["extra_content"].toObject(), google);
+}
+
+void tst_AiLlmTransport::testS402ParallelCallsWithRepeatedOrMissingIndexStaySeparate()
+{
+    auto tc = [](const char *id, const char *name, const char *args) {
+        return QJsonObject{{"id", id}, {"function", QJsonObject{{"name", name}, {"arguments", args}}}};
+    };
+    // Gemini and Ollama mark every parallel call with index 0; some gateways send no index at all.
+    for (const bool withIndex : {true, false}) {
+        QByteArray stream;
+        for (QJsonObject o : {tc("a", "f1", "{\"n\":1}"), tc("b", "f2", "{\"n\":2}")}) {
+            if (withIndex) o.insert("index", 0);
+            stream += openAiChunk(QJsonObject{{"tool_calls", QJsonArray{o}}});
+        }
+        const AiLlmResponse r = AiLlmClient::parseOpenAiSseStream(stream + openAiChunk({}, "tool_calls") + kDone);
+        QCOMPARE(r.toolCalls.size(), 2);
+        QCOMPARE(r.toolCalls.at(0).name, QStringLiteral("f1"));
+        QCOMPARE(r.toolCalls.at(1).id, QStringLiteral("b"));
+        QCOMPARE(r.toolCalls.at(1).arguments["n"].toInt(), 2);
+        QVERIFY(!r.toolCalls.at(0).argumentsParseFailed);
+    }
+    // Repeating id and name on every chunk must not duplicate the name.
+    QByteArray repeated;
+    for (const char *piece : {"{\"n\"", ":3}"}) {
+        QJsonObject o = tc("a", "f1", piece);
+        o.insert("index", 0);
+        repeated += openAiChunk(QJsonObject{{"tool_calls", QJsonArray{o}}});
+    }
+    const AiLlmResponse r = AiLlmClient::parseOpenAiSseStream(repeated + kDone);
+    QCOMPARE(r.toolCalls.size(), 1);
+    QCOMPARE(r.toolCalls.first().name, QStringLiteral("f1"));
+    QCOMPARE(r.toolCalls.first().arguments["n"].toInt(), 3);
+}
+
+void tst_AiLlmTransport::testS402TurnReasoningIsStoredByBothParsers()
+{
+    const QJsonArray calls{toolCall("c0", "inspect_dwg", "{}")};
+    const AiLlmResponse json = AiLlmClient::parseOpenAiResponse(compact(QJsonObject{{"choices", QJsonArray{QJsonObject{
+        {"message", QJsonObject{{"content", ""}, {"reasoning_content", "Сначала слои."}, {"tool_calls", calls}}}}}}}));
+    QJsonObject indexed = calls.first().toObject();
+    indexed.insert("index", 0);
+    const AiLlmResponse sse = AiLlmClient::parseOpenAiSseStream(
+        openAiChunk({{"reasoning_content", "Сначала "}}) + openAiChunk({{"reasoning_content", "слои."}}) +
+        openAiChunk({{"tool_calls", QJsonArray{indexed}}}, "tool_calls") + kDone);
+    for (const AiLlmResponse &r : {json, sse}) {
+        QCOMPARE(r.rawAssistantMessage["_turn_reasoning"].toString(), QStringLiteral("Сначала слои."));
+        // DeepSeek needs it back as reasoning_content, also when a rendered sheet follows the tool result.
+        const QJsonObject body = AiLlmClient::buildOpenAiChatBody(
+            staticProfile(AiProviderType::DeepSeek, "deepseek-reasoner"),
+            {userMsg("q"), r.rawAssistantMessage, toolMsg("c0", "{}"),
+             userMsg(QJsonArray{imagePart(QStringLiteral("data:image/png;base64,AAAA"))})},
+            sampleTools());
+        QCOMPARE(body["messages"].toArray().at(1).toObject()["reasoning_content"].toString(), QStringLiteral("Сначала слои."));
+    }
+    // A plain answer carries no reasoning into history.
+    const AiLlmResponse plain = AiLlmClient::parseOpenAiSseStream(
+        openAiChunk({{"reasoning_content", "x"}}) + openAiChunk({{"content", "ok"}}, "stop") + kDone);
+    QVERIFY(!plain.rawAssistantMessage.contains("_turn_reasoning"));
+
+    // OpenRouter: reasoning_details go back unmodified instead of plain text.
+    const QJsonObject encrypted{{"type", "reasoning.encrypted"}, {"id", "r1"}, {"index", 1}, {"data", "ZGF0YQ=="}};
+    const AiLlmResponse routed = AiLlmClient::parseOpenAiSseStream(
+        openAiChunk({{"reasoning", "ab"}, {"reasoning_details", QJsonArray{QJsonObject{{"type", "reasoning.text"}, {"index", 0}, {"text", "a"}}}}}) +
+        openAiChunk({{"reasoning_details", QJsonArray{QJsonObject{{"type", "reasoning.text"}, {"index", 0}, {"text", "b"}, {"signature", "s"}}, encrypted}}}) +
+        openAiChunk({{"tool_calls", QJsonArray{indexed}}}, "tool_calls") + kDone);
+    const QJsonObject body = AiLlmClient::buildOpenAiChatBody(staticProfile(AiProviderType::OpenRouter, "anthropic/claude-sonnet-4.5"),
+                                                              {userMsg("q"), routed.rawAssistantMessage, toolMsg("c0", "{}")}, {});
+    const QJsonObject echoed = body["messages"].toArray().at(1).toObject();
+    const QJsonArray expected{QJsonObject{{"type", "reasoning.text"}, {"index", 0}, {"text", "ab"}, {"signature", "s"}}, encrypted};
+    QCOMPARE(echoed["reasoning_details"].toArray(), expected);
+    QVERIFY(!echoed.contains("reasoning_content"));
+}
+
+void tst_AiLlmTransport::testS402GeminiSignatureReturnsOnSecondTurn()
+{
+    QJsonObject call = toolCall("function-call-1", "inspect_dwg", "{}");
+    call.insert("index", 0);
+    call.insert("extra_content", QJsonObject{{"google", QJsonObject{{"thought_signature", kGoogleSig}}}});
+    const QList<QByteArray> events{openAiChunk({{"role", "assistant"}, {"tool_calls", QJsonArray{call}}}),
+                                   openAiChunk({}, "tool_calls"), kDone};
+    LoopbackProvider provider({sseReply(events, 7), sseReply({openAiChunk({{"content", "Готово"}}, "stop"), kDone})});
+    const AiProviderProfile prof = makeProfile(AiProviderType::GoogleGemini, provider.url(), "gemini-3-pro-preview");
+    AiLlmClient client;
+    QJsonArray history{userMsg("q")};
+    const AiLlmResponse first = runChat(client, prof, history, sampleTools(), withEffort(AiReasoningEffort::High, true));
+    QVERIFY2(first.ok, qPrintable(first.error));
+    history.append(first.rawAssistantMessage);
+    history.append(toolMsg("function-call-1", "{}"));
+    QVERIFY(runChat(client, prof, history, sampleTools(), withEffort(AiReasoningEffort::High, true)).ok);
+    auto signatureOf = [](const QJsonObject &body) {
+        return body["messages"].toArray().at(1).toObject()["tool_calls"].toArray().at(0).toObject()["extra_content"]
+            .toObject()["google"].toObject()["thought_signature"].toString();
+    };
+    QCOMPARE(signatureOf(provider.bodies.at(1)), kGoogleSig);
+
+    // A step produced by another model has no signature; Gemini 3 requires one for the open turn.
+    const QJsonArray foreign{userMsg("q"), QJsonObject{{"role", "assistant"}, {"tool_calls", QJsonArray{toolCall("x", "inspect_dwg", "{}")}}},
+                             toolMsg("x", "{}")};
+    QCOMPARE(signatureOf(AiLlmClient::buildOpenAiChatBody(staticProfile(AiProviderType::GoogleGemini, "gemini-3-pro-preview"), foreign, {})),
+             QStringLiteral("skip_thought_signature_validator"));
+    QVERIFY(signatureOf(AiLlmClient::buildOpenAiChatBody(staticProfile(AiProviderType::GoogleGemini, "gemini-2.5-pro"), foreign, {})).isEmpty());
+}
+
+void tst_AiLlmTransport::testS402ForeignExtensionsAreRemovedForStrictProviders()
+{
+    QJsonObject call = toolCall("c", "inspect_dwg", "{}");
+    call.insert("extra_content", QJsonObject{{"google", QJsonObject{{"thought_signature", kGoogleSig}}}});
+    const QJsonArray msgs{userMsg("q"), QJsonObject{{"role", "assistant"}, {"content", ""}, {"tool_calls", QJsonArray{call}}}, toolMsg("c", "{}")};
+    QVERIFY(!compact(AiLlmClient::buildOpenAiChatBody(staticProfile(AiProviderType::OpenAI, "gpt-5"), msgs, {})).contains("extra_content"));
+    QVERIFY(!compact(AiLlmClient::buildOpenAiChatBody(staticProfile(AiProviderType::DeepSeek, "deepseek-chat"), msgs, {})).contains("extra_content"));
+    QVERIFY(compact(AiLlmClient::buildOpenAiChatBody(staticProfile(AiProviderType::CustomOpenAi, "gemini-3-pro"), msgs, {})).contains("extra_content"));
+}
+
+void tst_AiLlmTransport::testS402ReasoningOffMapping()
+{
+    auto effort = [](AiProviderType type, const char *model) {
+        const QJsonObject b = AiLlmClient::buildOpenAiChatBody(staticProfile(type, model), {userMsg("q")}, {}, false,
+                                                               withEffort(AiReasoningEffort::Off));
+        return b.contains("reasoning_effort") ? b["reasoning_effort"].toString() : QStringLiteral("<omitted>");
+    };
+    const auto openAi = AiProviderType::OpenAI;
+    const auto gemini = AiProviderType::GoogleGemini;
+    QCOMPARE(effort(openAi, "gpt-5.1"), QStringLiteral("none"));
+    QCOMPARE(effort(openAi, "gpt-5.4-mini"), QStringLiteral("none"));
+    QCOMPARE(effort(openAi, "gpt-5"), QStringLiteral("minimal"));
+    QCOMPARE(effort(openAi, "gpt-5-mini-2025-08-07"), QStringLiteral("minimal"));
+    QCOMPARE(effort(openAi, "o4-mini"), QStringLiteral("low"));
+    QCOMPARE(effort(openAi, "o3"), QStringLiteral("low"));
+    QCOMPARE(effort(openAi, "gpt-4o"), QStringLiteral("<omitted>"));
+    QCOMPARE(effort(gemini, "gemini-2.5-flash"), QStringLiteral("none"));
+    QCOMPARE(effort(gemini, "gemini-2.5-pro"), QStringLiteral("low"));
+    QCOMPARE(effort(gemini, "gemini-3-pro-preview"), QStringLiteral("low"));
+    QCOMPARE(effort(gemini, "gemini-2.0-flash"), QStringLiteral("<omitted>"));
+    QCOMPARE(effort(AiProviderType::CustomOpenAi, "corp-model"), QStringLiteral("none"));
+}
+
+void tst_AiLlmTransport::testS402BrokenStreamsAreErrors()
+{
+    // Garbage and truncated events are skipped, a mid-stream provider error is never a finished answer.
+    const QByteArray err = sseData(QJsonObject{{"error", QJsonObject{{"message", "upstream died"}}}});
+    QJsonObject call = toolCall("c", "delete_file", "{\"path\":\"a");
+    call.insert("index", 0);
+    const AiLlmResponse r = AiLlmClient::parseOpenAiSseStream(
+        "data: {oops\n\n" + openAiChunk({{"tool_calls", QJsonArray{call}}}) + err);
+    QVERIFY(!r.ok);
+    QVERIFY(r.error.contains("upstream died"));
+    QVERIFY(r.toolCalls.isEmpty());
+    QVERIFY(!AiLlmClient::parseOpenAiSseStream("data: {oops\n\n" + kDone).ok);
+    QVERIFY(!AiLlmClient::parseOpenAiResponse("{\"choices\":[]}").ok);
 }
 
 QTEST_GUILESS_MAIN(tst_AiLlmTransport)

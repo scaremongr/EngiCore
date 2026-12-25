@@ -474,6 +474,163 @@ void stripAnthropicThinkingBlocks(QJsonArray &anthropicMessages)
     }
 }
 
+// ---------------------------------------------------------------------------
+// OpenAI-compatible provider extensions
+// ---------------------------------------------------------------------------
+
+constexpr const char *kReasoningDetailsKey = "_turn_reasoning_details"; // OpenRouter reasoning_details, verbatim
+constexpr const char *kGeminiSkipSignature = "skip_thought_signature_validator";
+
+/// Merges streamed fragments of provider fields. Objects merge recursively; an empty value never erases
+/// something that has already arrived.
+void mergeNonEmpty(QJsonObject &target, const QJsonObject &patch)
+{
+    for (auto it = patch.begin(); it != patch.end(); ++it) {
+        const QJsonValue v = it.value();
+        if (v.isObject() && target.value(it.key()).isObject()) {
+            QJsonObject merged = target.value(it.key()).toObject();
+            mergeNonEmpty(merged, v.toObject());
+            target.insert(it.key(), merged);
+            continue;
+        }
+        const bool empty = v.isNull() || v.isUndefined() || (v.isString() && v.toString().isEmpty()) ||
+                           (v.isDouble() && v.toDouble() == 0.0) || (v.isObject() && v.toObject().isEmpty()) ||
+                           (v.isArray() && v.toArray().isEmpty());
+        if (!empty || !target.contains(it.key())) target.insert(it.key(), v);
+    }
+}
+
+/// Reassembles the tool_calls array of a non-streamed answer from streamed deltas.
+class ToolCallAssembler
+{
+public:
+    void add(const QJsonObject &delta)
+    {
+        const QJsonObject fn = delta.value("function").toObject();
+        const QString name = fn.value("name").toString();
+        Slot &slot = mSlots[slotFor(delta, name)];
+
+        QJsonObject ext = delta;
+        for (const char *key : {"index", "id", "type", "function"}) ext.remove(QLatin1String(key));
+        QJsonObject fnExt = fn;
+        fnExt.remove("name");
+        fnExt.remove("arguments");
+        mergeNonEmpty(slot.call, ext);
+        mergeNonEmpty(slot.function, fnExt);
+
+        if (!delta.value("id").toString().isEmpty()) slot.id = delta.value("id").toString();
+        if (slot.name != name) slot.name += name; // some gateways repeat the full name on every chunk
+        const QJsonValue args = fn.value("arguments");
+        if (args.isObject()) {
+            slot.args = QString::fromUtf8(QJsonDocument(args.toObject()).toJson(QJsonDocument::Compact));
+        } else {
+            slot.args += args.toString();
+        }
+    }
+
+    QJsonArray toolCalls() const
+    {
+        QJsonArray out;
+        for (const Slot &slot : mSlots) {
+            QJsonObject call = slot.call;
+            QJsonObject fn = slot.function;
+            fn.insert("name", slot.name);
+            fn.insert("arguments", slot.args);
+            call.insert("id", slot.id);
+            call.insert("type", QStringLiteral("function"));
+            call.insert("function", fn);
+            out.append(call);
+        }
+        return out;
+    }
+
+private:
+    struct Slot {
+        QString id;
+        QString name;
+        QString args;
+        QJsonObject call;
+        QJsonObject function;
+    };
+
+    int slotFor(const QJsonObject &delta, const QString &name)
+    {
+        const QString id = delta.value("id").toString();
+        const bool hasIndex = delta.value("index").isDouble();
+        const int index = delta.value("index").toInt();
+        int found = -1;
+        if (hasIndex) {
+            found = mSlotByIndex.value(index, -1);
+        } else if (!id.isEmpty()) {
+            for (int i = 0; i < mSlots.size(); ++i) {
+                if (mSlots.at(i).id == id) found = i;
+            }
+        } else if (name.isEmpty() || mSlots.isEmpty() || mSlots.last().name.isEmpty()) {
+            found = mSlots.size() - 1;
+        }
+        // Gemini and Ollama put index 0 on every parallel call: a named chunk with another id is a new call.
+        const bool otherCall = found >= 0 && !name.isEmpty() && !id.isEmpty() &&
+                               !mSlots.at(found).id.isEmpty() && mSlots.at(found).id != id;
+        if (found < 0 || otherCall) {
+            mSlots.append(Slot());
+            found = mSlots.size() - 1;
+        }
+        if (hasIndex) mSlotByIndex.insert(index, found);
+        return found;
+    }
+
+    QList<Slot> mSlots;
+    QHash<int, int> mSlotByIndex;
+};
+
+/// Appends streamed OpenRouter reasoning_details; fragments of one text or summary entry are glued together.
+void appendReasoningDetails(QJsonArray &target, const QJsonArray &fragments)
+{
+    for (const QJsonValue &v : fragments) {
+        QJsonObject f = v.toObject();
+        const QString type = f.value("type").toString();
+        const QString textKey = type == QLatin1String("reasoning.text") ? QStringLiteral("text")
+                              : type == QLatin1String("reasoning.summary") ? QStringLiteral("summary") : QString();
+        if (!textKey.isEmpty() && !target.isEmpty()) {
+            QJsonObject last = target.last().toObject();
+            if (last.value("type") == f.value("type") && last.value("index") == f.value("index")) {
+                const QString glued = last.value(textKey).toString() + f.value(textKey).toString();
+                mergeNonEmpty(last, f);
+                last.insert(textKey, glued);
+                target[target.size() - 1] = last;
+                continue;
+            }
+        }
+        target.append(f);
+    }
+}
+
+/// Value of `reasoning_effort` that turns reasoning off, or down to the minimum the model allows.
+/// An empty string means the model has no such switch and the parameter must be omitted.
+QString reasoningOffEffort(AiProviderType provider, const QString &modelLow)
+{
+    if (provider == AiProviderType::GoogleGemini) {
+        static const QRegularExpression verRe(QStringLiteral("gemini-(\\d+)(?:\\.(\\d+))?"));
+        const QRegularExpressionMatch m = verRe.match(modelLow);
+        const int version = m.hasMatch() ? m.captured(1).toInt() * 100 + m.captured(2).toInt() : 0;
+        if (m.hasMatch() && version < 205) return QString();
+        if (version == 205 && modelLow.contains(QLatin1String("flash"))) return QStringLiteral("none");
+        return modelLow.contains(QLatin1String("gemini")) ? QStringLiteral("low") : QString();
+    }
+    if (provider == AiProviderType::OpenAI) {
+        static const QRegularExpression oSeries(QStringLiteral("^o\\d"));
+        static const QRegularExpression gpt(QStringLiteral("^gpt-(\\d+)(?:\\.(\\d+))?"));
+        if (modelLow.startsWith(QLatin1String("o1-mini")) || modelLow.startsWith(QLatin1String("o1-preview"))) return QString();
+        if (oSeries.match(modelLow).hasMatch()) return QStringLiteral("low");
+        const QRegularExpressionMatch m = gpt.match(modelLow);
+        if (!m.hasMatch() || m.captured(1).toInt() < 5) return QString();
+        if (modelLow.contains(QLatin1String("-pro"))) return QString();
+        if (modelLow.contains(QLatin1String("codex"))) return QStringLiteral("low");
+        return m.captured(1).toInt() == 5 && m.captured(2).toInt() == 0 ? QStringLiteral("minimal") : QStringLiteral("none");
+    }
+    return QStringLiteral("none");
+}
+
 QString extractShortProviderErrorReason(const QByteArray &body)
 {
     const QJsonDocument doc = QJsonDocument::fromJson(body);
@@ -2025,13 +2182,33 @@ QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
     //    with non-empty tool_calls and non-empty _turn_reasoning/reasoning_content) on all OpenAI-compatible
     //    gateways/local servers (OpenRouter, DeepSeek, Ollama, vLLM/LM Studio, DashScope, Zhipu, Moonshot,
     //    CustomOpenAi), and strip it from older turns to save tokens.
+    //    A rendered sheet that the agent attaches after a tool result is a "user" message too, but it does not
+    //    start a new turn.
     int lastUserIdx = -1;
-    for (int i = messages.size() - 1; i >= 0; --i) {
-        if (messages[i].toObject().value("role").toString() == QLatin1String("user")) {
+    bool afterToolResult = false;
+    for (int i = 0; i < messages.size(); ++i) {
+        const QJsonObject m = messages[i].toObject();
+        const QString role = m.value("role").toString();
+        if (role == QLatin1String("user")) {
+            bool hasImage = false;
+            for (const QJsonValue &part : m.value("content").toArray()) {
+                hasImage = hasImage || part.toObject().value("type").toString() == QLatin1String("image_url");
+            }
+            if (afterToolResult && hasImage) continue;
             lastUserIdx = i;
-            break;
         }
+        afterToolResult = role == QLatin1String("tool");
     }
+    const bool isOpenRouter = profile.provider == AiProviderType::OpenRouter || urlLow.contains("openrouter.ai");
+    const bool isGeminiDirect = profile.provider == AiProviderType::GoogleGemini ||
+                                urlLow.contains("generativelanguage.googleapis.com");
+    // These APIs validate messages strictly and never produce extension fields themselves, so anything found in
+    // the history belongs to another provider the user has switched from.
+    const bool dropForeignExtensions = !isGeminiDirect && !isOpenRouter &&
+        (profile.provider == AiProviderType::OpenAI || urlLow.contains("api.openai.com") || isDeepSeekDirect ||
+         profile.provider == AiProviderType::GigaChat || profile.provider == AiProviderType::YandexGpt);
+    static const QRegularExpression geminiMajorRe(QStringLiteral("gemini-(\\d+)"));
+    const bool needsGeminiSignature = isGeminiDirect && geminiMajorRe.match(mLow).captured(1).toInt() >= 3;
     QJsonArray preparedMessages;
     for (int i = 0; i < messages.size(); ++i) {
         QJsonObject msg = messages[i].toObject();
@@ -2039,19 +2216,25 @@ QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
         if (turnReasoning.isEmpty()) {
             turnReasoning = msg.value("reasoning_content").toString();
         }
+        const QJsonArray turnDetails = msg.value(QLatin1String(kReasoningDetailsKey)).toArray();
         msg.remove("reasoning_content");
         // Private history fields ("_turn_reasoning", "_anthropic_*") never leave the application as is.
         for (const QString &key : msg.keys()) {
             if (key.startsWith(QLatin1Char('_'))) msg.remove(key);
         }
         const bool isActiveToolTurn =
-            keepToolTurnReasoning &&
-            !turnReasoning.isEmpty() &&
             msg.value("role").toString() == QLatin1String("assistant") &&
             i > lastUserIdx &&
             !msg.value("tool_calls").toArray().isEmpty();
-        if (isActiveToolTurn) {
+        if (isActiveToolTurn && isOpenRouter && !turnDetails.isEmpty()) {
+            // Carries signatures and encrypted reasoning that plain text cannot represent.
+            msg.insert("reasoning_details", turnDetails);
+        } else if (isActiveToolTurn && keepToolTurnReasoning && !turnReasoning.isEmpty()) {
             msg.insert("reasoning_content", turnReasoning);
+        }
+        if (dropForeignExtensions) {
+            msg.remove("extra_content");
+            msg.remove("provider_specific_fields");
         }
         // Guarantee every historical assistant tool_call carries a valid JSON object string in function.arguments
         // (strict upstream validators like OpenRouter/Meta/Google/OpenAI return HTTP 400 otherwise).
@@ -2081,7 +2264,22 @@ QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
                     const QJsonObject recovered = parseToolArgsDetailed(rawArgsVal);
                     fn.insert("arguments", QString::fromUtf8(QJsonDocument(recovered).toJson(QJsonDocument::Compact)));
                 }
+                if (dropForeignExtensions) {
+                    fn = QJsonObject{{"name", fn.value("name")}, {"arguments", fn.value("arguments")}};
+                    tc = QJsonObject{{"id", tcId}, {"type", QStringLiteral("function")}};
+                }
                 tc.insert("function", fn);
+                if (needsGeminiSignature && isActiveToolTurn && cleanTcs.isEmpty()) {
+                    // Gemini 3+ rejects an open tool turn whose first call has no thought signature. Calls made
+                    // by another model get the documented validator bypass.
+                    QJsonObject extra = tc.value("extra_content").toObject();
+                    QJsonObject google = extra.value("google").toObject();
+                    if (google.value("thought_signature").toString().isEmpty()) {
+                        google.insert("thought_signature", QLatin1String(kGeminiSkipSignature));
+                        extra.insert("google", google);
+                        tc.insert("extra_content", extra);
+                    }
+                }
                 cleanTcs.append(tc);
             }
             if (!cleanTcs.isEmpty()) {
@@ -2231,7 +2429,8 @@ QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
             }
         } else {
             // GigaChat (3.5/4 Reasoning), OpenAI (GPT-5/o3/o4), Google Gemini, or generic OpenAI-compatible gateway
-            body.insert("reasoning_effort", effortStr);
+            const QString value = eff == AiReasoningEffort::Off ? reasoningOffEffort(profile.provider, mLow) : effortStr;
+            if (!value.isEmpty()) body.insert("reasoning_effort", value);
         }
     }
 
@@ -2435,15 +2634,27 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
         std::move(onStreamEnd));
 }
 
-AiLlmResponse AiLlmClient::parseOpenAiResponse(const QByteArray &raw)
-{
-    QJsonParseError parseErr;
-    const QJsonDocument doc = QJsonDocument::fromJson(raw, &parseErr);
-    if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
-        return AiLlmResponse{false, QStringLiteral("Некорректный JSON: %1").arg(parseErr.errorString()), {}, {}, {}};
-    }
+namespace {
 
-    const QJsonObject root = doc.object();
+AiTokenUsage parseOpenAiUsage(const QJsonObject &u)
+{
+    AiTokenUsage usage;
+    usage.promptTokens = u.value("prompt_tokens").toInt(0);
+    usage.completionTokens = u.value("completion_tokens").toInt(0);
+    usage.totalTokens = u.value("total_tokens").toInt(0);
+    if (usage.totalTokens <= 0) usage.totalTokens = usage.promptTokens + usage.completionTokens;
+    usage.cachedTokens = u.value("prompt_tokens_details").toObject().value("cached_tokens").toInt(
+        u.value("prompt_cache_hit_tokens").toInt(0));
+    if (u.value("cost").isDouble()) {
+        usage.costUsd = u.value("cost").toDouble(-1.0);
+    }
+    return usage;
+}
+
+/// Interprets a chat completion object. The SSE parser reassembles the same object from deltas first, so both
+/// delivery modes give identical results.
+AiLlmResponse interpretOpenAiCompletion(const QJsonObject &root, const QByteArray &raw, bool streamed)
+{
     if (root.contains("error") && root.value("error").isObject()) {
         const QString errMsg = root.value("error").toObject().value("message").toString();
         if (!errMsg.isEmpty()) {
@@ -2577,32 +2788,40 @@ AiLlmResponse AiLlmClient::parseOpenAiResponse(const QByteArray &raw)
         } else {
             return AiLlmResponse{
                 false,
-                QStringLiteral("Модель вернула пустой ответ (finish_reason=%1). Попробуйте повторить запрос или очистить чат.")
+                (streamed ? QStringLiteral("Модель вернула пустой поток (finish_reason=%1). Попробуйте повторить запрос.")
+                          : QStringLiteral("Модель вернула пустой ответ (finish_reason=%1). Попробуйте повторить запрос или очистить чат."))
                     .arg(finishReason.isEmpty() ? QStringLiteral("unknown") : finishReason),
-                {}, {}, {}
+                {}, {}, {}, parseOpenAiUsage(root.value("usage").toObject())
             };
         }
     }
 
-    // Keep rawAssistantMessage clean for subsequent turns (don't echo huge reasoning blobs back into history)
+    // Reasoning is echoed only while a tool turn is open (see buildOpenAiChatBody), so a plain answer drops it.
+    const QJsonArray details = message.value("reasoning_details").toArray();
     message.remove("reasoning");
     message.remove("reasoning_content");
     message.remove("reasoning_details");
-    res.rawAssistantMessage = message;
-
-    // Parse OpenAI / OpenRouter / DeepSeek token usage
-    if (root.contains("usage") && root.value("usage").isObject()) {
-        const QJsonObject u = root.value("usage").toObject();
-        res.usage.promptTokens = u.value("prompt_tokens").toInt(0);
-        res.usage.completionTokens = u.value("completion_tokens").toInt(0);
-        res.usage.totalTokens = u.value("total_tokens").toInt(res.usage.promptTokens + res.usage.completionTokens);
-        res.usage.cachedTokens = u.value("prompt_tokens_details").toObject().value("cached_tokens").toInt(
-            u.value("prompt_cache_hit_tokens").toInt(0));
-        if (u.contains("cost") && u.value("cost").isDouble()) {
-            res.usage.costUsd = u.value("cost").toDouble(-1.0);
-        }
+    if (!res.toolCalls.isEmpty()) {
+        if (!res.reasoning.isEmpty()) message.insert("_turn_reasoning", res.reasoning);
+        if (!details.isEmpty()) message.insert(QLatin1String(kReasoningDetailsKey), details);
     }
+    message.insert("role", "assistant");
+    if (streamed || !res.content.isEmpty()) message.insert("content", res.content);
+    res.rawAssistantMessage = message;
+    res.usage = parseOpenAiUsage(root.value("usage").toObject());
     return res;
+}
+
+} // namespace
+
+AiLlmResponse AiLlmClient::parseOpenAiResponse(const QByteArray &raw)
+{
+    QJsonParseError parseErr;
+    const QJsonDocument doc = QJsonDocument::fromJson(raw, &parseErr);
+    if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+        return AiLlmResponse{false, QStringLiteral("Некорректный JSON: %1").arg(parseErr.errorString()), {}, {}, {}};
+    }
+    return interpretOpenAiCompletion(doc.object(), raw, false);
 }
 
 AiLlmResponse AiLlmClient::parseOpenAiSseStream(const QByteArray &rawSse)
@@ -2613,17 +2832,14 @@ AiLlmResponse AiLlmClient::parseOpenAiSseStream(const QByteArray &rawSse)
     }
 
     QString content;
+    QString refusal;
     QString reasoning;
     QString finishReason;
     QString apiError;
-    AiTokenUsage usage;
-
-    struct PendingTool {
-        QString id;
-        QString name;
-        QString argsBuf;
-    };
-    QMap<int, PendingTool> toolsByIdx;
+    QJsonObject usage;
+    QJsonObject messageExtra;
+    QJsonArray reasoningDetails;
+    ToolCallAssembler tools;
 
     const QList<QByteArray> lines = rawSse.split('\n');
     for (QByteArray line : lines) {
@@ -2636,20 +2852,9 @@ AiLlmResponse AiLlmClient::parseOpenAiSseStream(const QByteArray &rawSse)
         if (!doc.isObject()) continue;
         const QJsonObject root = doc.object();
 
-        if (root.contains("error") && root.value("error").isObject()) {
-            const QString msg = root.value("error").toObject().value("message").toString();
-            if (!msg.isEmpty()) apiError = msg;
-        }
-        if (root.contains("usage") && root.value("usage").isObject()) {
-            const QJsonObject u = root.value("usage").toObject();
-            if (u.value("prompt_tokens").toInt(0) > 0) usage.promptTokens = u.value("prompt_tokens").toInt(0);
-            if (u.value("completion_tokens").toInt(0) > 0) usage.completionTokens = u.value("completion_tokens").toInt(0);
-            if (u.value("total_tokens").toInt(0) > 0) usage.totalTokens = u.value("total_tokens").toInt(0);
-            const int cached = u.value("prompt_tokens_details").toObject().value("cached_tokens").toInt(
-                u.value("prompt_cache_hit_tokens").toInt(0));
-            if (cached > 0) usage.cachedTokens = cached;
-            if (u.contains("cost") && u.value("cost").isDouble()) usage.costUsd = u.value("cost").toDouble(-1.0);
-        }
+        const QString errorText = root.value("error").toObject().value("message").toString();
+        if (!errorText.isEmpty()) apiError = errorText;
+        mergeNonEmpty(usage, root.value("usage").toObject());
 
         const QJsonArray choices = root.value("choices").toArray();
         if (choices.isEmpty()) continue;
@@ -2658,108 +2863,45 @@ AiLlmResponse AiLlmClient::parseOpenAiSseStream(const QByteArray &rawSse)
             finishReason = c0.value("finish_reason").toString();
         }
         const QJsonObject delta = c0.value("delta").toObject();
-        if (delta.contains("content") && delta.value("content").isString()) {
-            content += delta.value("content").toString();
-        }
-        if (delta.contains("reasoning") && delta.value("reasoning").isString()) {
+        content += delta.value("content").toString();
+        refusal += delta.value("refusal").toString();
+        const QJsonArray detailFragments = delta.value("reasoning_details").toArray();
+        if (delta.value("reasoning").isString()) {
             reasoning += delta.value("reasoning").toString();
-        } else if (delta.contains("reasoning_content") && delta.value("reasoning_content").isString()) {
+        } else if (delta.value("reasoning_content").isString()) {
             reasoning += delta.value("reasoning_content").toString();
-        } else if (delta.value("reasoning_details").isArray()) {
-            for (const QJsonValue &rv : delta.value("reasoning_details").toArray()) {
+        } else {
+            for (const QJsonValue &rv : detailFragments) {
                 const QJsonObject ro = rv.toObject();
-                const QString part = ro.value("text").isString() ? ro.value("text").toString() : ro.value("summary").toString();
-                if (!part.isEmpty()) reasoning += part;
+                reasoning += ro.value("text").isString() ? ro.value("text").toString() : ro.value("summary").toString();
             }
         }
+        appendReasoningDetails(reasoningDetails, detailFragments);
+        if (delta.value("extra_content").isObject()) {
+            mergeNonEmpty(messageExtra, delta.value("extra_content").toObject());
+        }
         for (const QJsonValue &tcv : delta.value("tool_calls").toArray()) {
-            const QJsonObject tc = tcv.toObject();
-            const int idx = tc.value("index").toInt(0);
-            auto &pt = toolsByIdx[idx];
-            if (!tc.value("id").toString().isEmpty()) pt.id = tc.value("id").toString();
-            const QJsonObject fn = tc.value("function").toObject();
-            if (!fn.value("name").toString().isEmpty()) pt.name += fn.value("name").toString();
-            if (!fn.value("arguments").toString().isEmpty()) pt.argsBuf += fn.value("arguments").toString();
+            tools.add(tcv.toObject());
         }
     }
 
-    if (!apiError.isEmpty() && content.isEmpty() && toolsByIdx.isEmpty()) {
-        return AiLlmResponse{false, QStringLiteral("Ошибка API: %1").arg(apiError), {}, {}, {}, usage};
+    // A provider error in the middle of a stream leaves a cut answer: running its half-built tool calls or
+    // showing it as complete would be wrong.
+    if (!apiError.isEmpty() && (finishReason.isEmpty() || finishReason == QLatin1String("error"))) {
+        return AiLlmResponse{false, QStringLiteral("Ошибка API: %1").arg(apiError), {}, {}, {}, parseOpenAiUsage(usage)};
     }
 
-    AiLlmResponse res;
-    res.ok = true;
-    res.content = content.trimmed();
-    res.usage = usage;
-    if (res.usage.totalTokens == 0) {
-        res.usage.totalTokens = res.usage.promptTokens + res.usage.completionTokens;
-    }
-
-    QJsonArray normToolCalls;
-    for (auto it = toolsByIdx.constBegin(); it != toolsByIdx.constEnd(); ++it) {
-        const auto &pt = it.value();
-        if (pt.name.trimmed().isEmpty()) continue;
-        AiToolCall call;
-        call.id = pt.id.isEmpty() ? ("call_" + QUuid::createUuid().toString(QUuid::Id128).left(12)) : pt.id;
-        call.name = pt.name.trimmed();
-        call.arguments = parseToolArgsDetailed(pt.argsBuf, &call.argumentsParseFailed, &call.rawArgumentsSnippet);
-        res.toolCalls.append(call);
-        normToolCalls.append(QJsonObject{
-            {"id", call.id},
-            {"type", "function"},
-            {"function", QJsonObject{
-                {"name", call.name},
-                {"arguments", QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Compact))}
-            }}
-        });
-    }
-
-    res.reasoning = reasoning.trimmed();
-    if (res.content.contains(QStringLiteral("<think>"), Qt::CaseInsensitive)) {
-        static const QRegularExpression thinkRe(
-            QStringLiteral("<think>([\\s\\S]*?)</think>"),
-            QRegularExpression::CaseInsensitiveOption);
-        QStringList extracted;
-        auto it = thinkRe.globalMatch(res.content);
-        while (it.hasNext()) {
-            const QString t = it.next().captured(1).trimmed();
-            if (!t.isEmpty()) extracted << t;
-        }
-        res.content.remove(thinkRe);
-        const int unclosedIdx = res.content.indexOf(QStringLiteral("<think>"), 0, Qt::CaseInsensitive);
-        if (unclosedIdx >= 0) {
-            const QString tailThink = res.content.mid(unclosedIdx + 7).trimmed();
-            if (!tailThink.isEmpty()) extracted << tailThink;
-            res.content = res.content.left(unclosedIdx);
-        }
-        res.content = res.content.trimmed();
-        if (!extracted.isEmpty()) {
-            if (!res.reasoning.isEmpty()) res.reasoning += QStringLiteral("\n");
-            res.reasoning += extracted.join(QStringLiteral("\n"));
-        }
-    }
-    if (res.content.isEmpty() && res.toolCalls.isEmpty()) {
-        if (!res.reasoning.isEmpty()) {
-            res.content = res.reasoning;
-            res.reasoning.clear();
-        } else {
-            return AiLlmResponse{
-                false,
-                QStringLiteral("Модель вернула пустой поток (finish_reason=%1). Попробуйте повторить запрос.")
-                    .arg(finishReason.isEmpty() ? QStringLiteral("unknown") : finishReason),
-                {}, {}, {}, usage
-            };
-        }
-    }
-
-    QJsonObject normMsg;
-    normMsg.insert("role", "assistant");
-    normMsg.insert("content", res.content);
-    if (!normToolCalls.isEmpty()) {
-        normMsg.insert("tool_calls", normToolCalls);
-    }
-    res.rawAssistantMessage = normMsg;
-    return res;
+    QJsonObject message{{"role", "assistant"}, {"content", content}};
+    if (!refusal.isEmpty()) message.insert("refusal", refusal);
+    if (!reasoning.isEmpty()) message.insert("reasoning", reasoning);
+    if (!reasoningDetails.isEmpty()) message.insert("reasoning_details", reasoningDetails);
+    if (!messageExtra.isEmpty()) message.insert("extra_content", messageExtra);
+    const QJsonArray toolCalls = tools.toolCalls();
+    if (!toolCalls.isEmpty()) message.insert("tool_calls", toolCalls);
+    return interpretOpenAiCompletion(
+        QJsonObject{{"choices", QJsonArray{QJsonObject{{"finish_reason", finishReason}, {"message", message}}}},
+                    {"usage", usage}},
+        rawSse, true);
 }
 
 QJsonObject AiLlmClient::convertOpenAiToAnthropicBody(const AiProviderProfile &profile,
