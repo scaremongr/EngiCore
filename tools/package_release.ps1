@@ -395,37 +395,67 @@ if ($SmokeTestBundle) {
         Write-Host '==> [Smoke 3/6] Running bundled AiDwgCore.exe --self-test...'
         $bundledDwg = Join-Path $dwgOut 'AiDwgCore.exe'
         $dwgSelfOut = Join-Path $smokeTemp 'dwg_bundle.json'
-        $dwgOutDir = Join-Path $smokeTemp 'dwg_selftest_out'
+        $dwgSelfErr = Join-Path $smokeTemp 'dwg_bundle.err'
+        $dwgOutDir = Join-Path $smokeTemp 'dwg'
         New-Item -Path $dwgOutDir -ItemType Directory -Force | Out-Null
         $dwgProc = Start-Process -FilePath $bundledDwg -ArgumentList @('--self-test', '--out-dir', $dwgOutDir) `
-            -RedirectStandardOutput $dwgSelfOut -Wait -PassThru -NoNewWindow
+            -WorkingDirectory $dwgOut -RedirectStandardOutput $dwgSelfOut -RedirectStandardError $dwgSelfErr -Wait -PassThru -NoNewWindow
         if ($dwgProc.ExitCode -ne 0 -or !(Test-Path -LiteralPath $dwgSelfOut)) {
+            $dwgOutTxt = if (Test-Path -LiteralPath $dwgSelfOut) { Get-Content -LiteralPath $dwgSelfOut -Raw -Encoding UTF8 } else { '' }
+            $dwgErrTxt = if (Test-Path -LiteralPath $dwgSelfErr) { Get-Content -LiteralPath $dwgSelfErr -Raw -Encoding UTF8 } else { '' }
+            if ($dwgOutTxt.Length -gt 4000) { $dwgOutTxt = $dwgOutTxt.Substring(0, 4000) + "`n... (truncated)" }
+            if ($dwgErrTxt.Length -gt 4000) { $dwgErrTxt = $dwgErrTxt.Substring(0, 4000) + "`n... (truncated)" }
+            Write-Host "    [Smoke 3/6] AiDwgCore STDOUT:`n$dwgOutTxt"
+            Write-Host "    [Smoke 3/6] AiDwgCore STDERR:`n$dwgErrTxt"
             throw "Bundled AiDwgCore.exe --self-test failed with exit code $($dwgProc.ExitCode)"
         }
-        $dwgJson = Get-Content -LiteralPath $dwgSelfOut -Raw -Encoding UTF8 | ConvertFrom-Json
+        $dwgRaw = Get-Content -LiteralPath $dwgSelfOut -Raw -Encoding UTF8
+        $dwgJson = $dwgRaw | ConvertFrom-Json
         if (-not $dwgJson.ok -or -not $dwgJson.result.all_passed) {
+            $dwgErrTxt = if (Test-Path -LiteralPath $dwgSelfErr) { Get-Content -LiteralPath $dwgSelfErr -Raw -Encoding UTF8 } else { '' }
+            $dwgPreview = if ($dwgRaw.Length -gt 4000) { $dwgRaw.Substring(0, 4000) + "`n... (truncated)" } else { $dwgRaw }
+            Write-Host "    [Smoke 3/6] AiDwgCore STDOUT:`n$dwgPreview"
+            Write-Host "    [Smoke 3/6] AiDwgCore STDERR:`n$dwgErrTxt"
             throw 'Bundled AiDwgCore.exe --self-test JSON did not report ok/all_passed'
         }
 
         # Check 4: Portable AiCoreCheck.exe --version and --input manifest check
         Write-Host '==> [Smoke 4/6] Running portable AiCoreCheck.exe --version & manifest check...'
         $cli = Join-Path $binOut 'AiCoreCheck.exe'
-        $verProc = Start-Process -FilePath $cli -ArgumentList @('--version') -Wait -PassThru -NoNewWindow
+        $verOut = Join-Path $smokeTemp 'cli_ver.out'
+        $verErr = Join-Path $smokeTemp 'cli_ver.err'
+        $verProc = Start-Process -FilePath $cli -ArgumentList @('--version') `
+            -WorkingDirectory $binOut -RedirectStandardOutput $verOut -RedirectStandardError $verErr -Wait -PassThru -NoNewWindow
         if ($verProc.ExitCode -ne 0) {
+            $vOutTxt = if (Test-Path -LiteralPath $verOut) { Get-Content -LiteralPath $verOut -Raw -Encoding UTF8 } else { '' }
+            $vErrTxt = if (Test-Path -LiteralPath $verErr) { Get-Content -LiteralPath $verErr -Raw -Encoding UTF8 } else { '' }
+            Write-Host "    [Smoke 4/6] --version STDOUT:`n$vOutTxt"
+            Write-Host "    [Smoke 4/6] --version STDERR:`n$vErrTxt"
             throw "Portable AiCoreCheck.exe --version failed with exit code $($verProc.ExitCode)"
         }
         $smokeManifest = Join-Path $smokeTemp 'smoke_manifest.json'
         $smokeOut = Join-Path $smokeTemp 'out'
+        $chkOut = Join-Path $smokeTemp 'cli_chk.out'
+        $chkErr = Join-Path $smokeTemp 'cli_chk.err'
         $mObj = [PSCustomObject]@{
             schema_version = 1
             current = @((Join-Path $smokeTemp 'missing_spec.xlsx'))
         }
         [System.IO.File]::WriteAllText($smokeManifest, (ConvertTo-Json -InputObject $mObj -Depth 4), $utf8NoBom)
-        $chkProc = Start-Process -FilePath $cli -ArgumentList @('--input', $smokeManifest, '--out', $smokeOut) -Wait -PassThru -NoNewWindow
+        $chkProc = Start-Process -FilePath $cli -ArgumentList @('--input', $smokeManifest, '--out', $smokeOut) `
+            -WorkingDirectory $binOut -RedirectStandardOutput $chkOut -RedirectStandardError $chkErr -Wait -PassThru -NoNewWindow
         if ($chkProc.ExitCode -ne 20) {
+            $cOutTxt = if (Test-Path -LiteralPath $chkOut) { Get-Content -LiteralPath $chkOut -Raw -Encoding UTF8 } else { '' }
+            $cErrTxt = if (Test-Path -LiteralPath $chkErr) { Get-Content -LiteralPath $chkErr -Raw -Encoding UTF8 } else { '' }
+            Write-Host "    [Smoke 4/6] --input STDOUT:`n$cOutTxt"
+            Write-Host "    [Smoke 4/6] --input STDERR:`n$cErrTxt"
             throw "Portable AiCoreCheck.exe incomplete smoke check returned $($chkProc.ExitCode), expected 20"
         }
         if (!(Test-Path -LiteralPath (Join-Path $smokeOut 'register.json'))) {
+            $cOutTxt = if (Test-Path -LiteralPath $chkOut) { Get-Content -LiteralPath $chkOut -Raw -Encoding UTF8 } else { '' }
+            $cErrTxt = if (Test-Path -LiteralPath $chkErr) { Get-Content -LiteralPath $chkErr -Raw -Encoding UTF8 } else { '' }
+            Write-Host "    [Smoke 4/6] --input STDOUT:`n$cOutTxt"
+            Write-Host "    [Smoke 4/6] --input STDERR:`n$cErrTxt"
             throw 'Portable AiCoreCheck.exe did not write register.json'
         }
 
@@ -481,8 +511,15 @@ if ($SmokeTestBundle) {
         if ($IncludeGui) {
             Write-Host '==> [Smoke 6/6] Running portable AiEngineer.exe --local-pilot --smoke-test...'
             $gui = Join-Path $binOut 'AiEngineer.exe'
-            $guiProc = Start-Process -FilePath $gui -ArgumentList @('--local-pilot', '--smoke-test') -Wait -PassThru -NoNewWindow
+            $guiOut = Join-Path $smokeTemp 'gui.out'
+            $guiErr = Join-Path $smokeTemp 'gui.err'
+            $guiProc = Start-Process -FilePath $gui -ArgumentList @('--local-pilot', '--smoke-test') `
+                -WorkingDirectory $binOut -RedirectStandardOutput $guiOut -RedirectStandardError $guiErr -Wait -PassThru -NoNewWindow
             if ($guiProc.ExitCode -ne 0) {
+                $gOutTxt = if (Test-Path -LiteralPath $guiOut) { Get-Content -LiteralPath $guiOut -Raw -Encoding UTF8 } else { '' }
+                $gErrTxt = if (Test-Path -LiteralPath $guiErr) { Get-Content -LiteralPath $guiErr -Raw -Encoding UTF8 } else { '' }
+                Write-Host "    [Smoke 6/6] AiEngineer STDOUT:`n$gOutTxt"
+                Write-Host "    [Smoke 6/6] AiEngineer STDERR:`n$gErrTxt"
                 throw "Portable AiEngineer.exe --local-pilot --smoke-test failed with exit code $($guiProc.ExitCode)"
             }
         } else {
