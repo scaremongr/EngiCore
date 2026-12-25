@@ -1,6 +1,7 @@
 #include "AiOfficeConversionAdapter.h"
 
 #include "AiCadOfficeEngine.h"
+#include "AiNativeOfficeRenderer.h"
 #include "AiToolCancellation.h"
 
 #include <QDir>
@@ -242,7 +243,10 @@ bool AiOfficeConversionAdapter::convertDocument(const AiOfficeConversionRequest 
     }
 
     const QString srcExt = extractNormalizedExtension(req.sourcePath);
-    if (!req.customBackendRunner && req.simulateEditorsUnavailable) {
+    const QString pref = req.preferredBackend.trimmed().toLower();
+    const bool canUseNativeQt = (fmt == QLatin1String("pdf")) && AiNativeOfficeRenderer::supportsExtension(srcExt);
+
+    if (!req.customBackendRunner && req.simulateEditorsUnavailable && !(req.allowNativeFallback && canUseNativeQt)) {
         resOut.reasonCode = QStringLiteral("editor_unavailable");
         resOut.degradationNote = QStringLiteral("редактор недоступен: %1").arg(cap.degradationBehavior);
         resOut.error = resOut.degradationNote;
@@ -297,11 +301,13 @@ bool AiOfficeConversionAdapter::convertDocument(const AiOfficeConversionRequest 
             return false;
         }
     } else {
-        const QString soffice = findLibreOfficeExecutable();
-        const bool hasWordCom = isWordComAvailable();
+        const bool forceNative = (pref == QLatin1String("native_qt"));
+        const QString soffice = (req.simulateEditorsUnavailable || forceNative) ? QString() : findLibreOfficeExecutable();
+        const bool hasWordCom = (req.simulateEditorsUnavailable || forceNative) ? false : isWordComAvailable();
         QString chosen;
-        const QString pref = req.preferredBackend.trimmed().toLower();
-        if (pref == QLatin1String("libreoffice")) {
+        if (forceNative) {
+            if (canUseNativeQt) chosen = QStringLiteral("native_qt");
+        } else if (pref == QLatin1String("libreoffice")) {
             if (!soffice.isEmpty()) chosen = QStringLiteral("libreoffice");
         } else if (pref == QLatin1String("word_com")) {
             if (hasWordCom) chosen = QStringLiteral("word_com");
@@ -309,6 +315,7 @@ bool AiOfficeConversionAdapter::convertDocument(const AiOfficeConversionRequest 
             if (srcExt == QLatin1String("odt") && !soffice.isEmpty()) chosen = QStringLiteral("libreoffice");
             else if (hasWordCom) chosen = QStringLiteral("word_com");
             else if (!soffice.isEmpty()) chosen = QStringLiteral("libreoffice");
+            else if (req.allowNativeFallback && canUseNativeQt) chosen = QStringLiteral("native_qt");
         }
 
         if (chosen.isEmpty()) {
@@ -318,6 +325,20 @@ bool AiOfficeConversionAdapter::convertDocument(const AiOfficeConversionRequest 
             return false;
         }
 
+        if (chosen == QLatin1String("native_qt")) {
+            resOut.backendUsed = QStringLiteral("native_qt");
+            if (req.simulateEditorsUnavailable) {
+                resOut.degradationNote = QStringLiteral("Внешние офисные редакторы недоступны; использован встроенный C++/Qt рендерер (native_qt).");
+            }
+            AiNativeOfficeRenderResult nRes;
+            if (!AiNativeOfficeRenderer::renderToPdf(req.sourcePath, stagedOut, nRes)) {
+                resOut.reasonCode = QStringLiteral("conversion_failed");
+                resOut.error = nRes.error.isEmpty()
+                    ? QStringLiteral("Ошибка встроенного C++/Qt рендеринга в PDF.")
+                    : nRes.error;
+                return false;
+            }
+        } else {
         bool qCancelled = false;
         if (!lockConversionQueueWithCancel(qCancelled)) {
             resOut.reasonCode = QStringLiteral("cancelled");
@@ -357,11 +378,22 @@ bool AiOfficeConversionAdapter::convertDocument(const AiOfficeConversionRequest 
             }
             const QString produced = workDir + QLatin1Char('/') + QFileInfo(req.sourcePath).completeBaseName() + QLatin1Char('.') + fmt;
             if (!QFileInfo::exists(produced)) {
-                resOut.reasonCode = QStringLiteral("conversion_failed");
-                resOut.error = QStringLiteral("LibreOffice завершил работу без создания результата.");
-                return false;
-            }
-            if (QFileInfo(produced).absoluteFilePath().compare(QFileInfo(stagedOut).absoluteFilePath(), Qt::CaseInsensitive) != 0) {
+                if (req.allowNativeFallback && canUseNativeQt) {
+                    AiNativeOfficeRenderResult nRes;
+                    if (AiNativeOfficeRenderer::renderToPdf(req.sourcePath, stagedOut, nRes)) {
+                        resOut.backendUsed = QStringLiteral("native_qt");
+                        resOut.degradationNote = QStringLiteral("LibreOffice не создал PDF; выполнен откат на встроенный C++/Qt рендерер (native_qt).");
+                    } else {
+                        resOut.reasonCode = QStringLiteral("conversion_failed");
+                        resOut.error = QStringLiteral("LibreOffice завершил работу без создания результата.");
+                        return false;
+                    }
+                } else {
+                    resOut.reasonCode = QStringLiteral("conversion_failed");
+                    resOut.error = QStringLiteral("LibreOffice завершил работу без создания результата.");
+                    return false;
+                }
+            } else if (QFileInfo(produced).absoluteFilePath().compare(QFileInfo(stagedOut).absoluteFilePath(), Qt::CaseInsensitive) != 0) {
                 QFile::remove(stagedOut);
                 QFile::rename(produced, stagedOut);
             }
@@ -371,18 +403,31 @@ bool AiOfficeConversionAdapter::convertDocument(const AiOfficeConversionRequest 
                                         : (fmt == QLatin1String("pdf") ? 17 : 16);
             QString comErr;
             if (!AiCadOfficeEngine::convertOfficeToFile(req.sourcePath, stagedOut, isExcel, fmtCode, false, &comErr)) {
-                if (AiToolCancellation::isCancelled()) {
-                    resOut.reasonCode = QStringLiteral("cancelled");
-                    resOut.ownProcessTerminated = true;
-                } else if (comErr.contains(QStringLiteral("ожидания"), Qt::CaseInsensitive)) {
-                    resOut.reasonCode = QStringLiteral("timeout");
-                    resOut.ownProcessTerminated = true;
+                if (!AiToolCancellation::isCancelled() && req.allowNativeFallback && canUseNativeQt) {
+                    AiNativeOfficeRenderResult nRes;
+                    if (AiNativeOfficeRenderer::renderToPdf(req.sourcePath, stagedOut, nRes)) {
+                        resOut.backendUsed = QStringLiteral("native_qt");
+                        resOut.degradationNote = QStringLiteral("MS Office COM завершился с ошибкой (%1); выполнен откат на встроенный C++/Qt рендерер (native_qt).").arg(comErr);
+                    } else {
+                        resOut.reasonCode = QStringLiteral("conversion_failed");
+                        resOut.error = comErr;
+                        return false;
+                    }
                 } else {
-                    resOut.reasonCode = QStringLiteral("conversion_failed");
+                    if (AiToolCancellation::isCancelled()) {
+                        resOut.reasonCode = QStringLiteral("cancelled");
+                        resOut.ownProcessTerminated = true;
+                    } else if (comErr.contains(QStringLiteral("ожидания"), Qt::CaseInsensitive)) {
+                        resOut.reasonCode = QStringLiteral("timeout");
+                        resOut.ownProcessTerminated = true;
+                    } else {
+                        resOut.reasonCode = QStringLiteral("conversion_failed");
+                    }
+                    resOut.error = comErr;
+                    return false;
                 }
-                resOut.error = comErr;
-                return false;
             }
+        }
         }
     }
 
