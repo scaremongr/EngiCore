@@ -498,6 +498,16 @@ function Test-AiCoreConfiguration {
     $wave3Program = Join-Path $build 'bin\Release\AiCoreWave3Tests.exe'
     Run-MandatoryQTest -StepName "${prefix}_qtest_wave3" -Executable $wave3Program -LogPath $wave3Log -RequiredSlots $wave3Slots
 
+    $sdkSlots = @(
+        'testAbiVersionAndVerifyContract',
+        'testSdkInitConfigIsolatedPathsAndValidation',
+        'testDockWidgetPublicHeaderIsolation',
+        'testRuntimeCapabilitiesProbe'
+    )
+    $sdkLog = Join-Path $logs "${BuildDir}_sdk.txt"
+    $sdkProgram = Join-Path $build 'bin\Release\AiCoreSdkTests.exe'
+    Run-MandatoryQTest -StepName "${prefix}_qtest_sdk" -Executable $sdkProgram -LogPath $sdkLog -RequiredSlots $sdkSlots
+
     $cliExe = Join-Path $build 'bin\Release\AiCoreCheck.exe'
     Invoke-TimedStep -StepName "${prefix}_cli_binary_check" -LogPath '' -Action {
         $totals.mandatory_checked += 1

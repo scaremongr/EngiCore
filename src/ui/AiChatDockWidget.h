@@ -2,13 +2,6 @@
 #define AICHATDOCKWIDGET_H
 
 #include "AiCoreUi_global.h"
-#include "AiAgentService.h"
-#include "AiCronSchedule.h"
-#include "AiLlmClient.h"
-#include "AiPrivacyShield.h"
-#include "AiSessionsSidebar.h"
-#include "AiSettingsDialog.h"
-#include "AiTranscriptRenderer.h"
 
 #include <QDockWidget>
 #include <QHash>
@@ -17,7 +10,9 @@
 #include <QPointer>
 #include <QString>
 #include <QStringList>
+#include <memory>
 
+class QAction;
 class QFrame;
 class QHideEvent;
 class QLineEdit;
@@ -37,6 +32,11 @@ class AiSchedulerManager;
 class AiSchedulesPanel;
 class AiScheduleToast;
 class AiSessionHeaderButton;
+class AiSessionsSidebar;
+struct AiScheduledTask;
+enum class AiExecutionMode;
+enum class AiReasoningEffort;
+enum class AiToolScope;
 
 /// Multi-session AI Engineer Dock Widget.
 /// Uses an instant floating Session Selector Popover (Qt::Popup) so opening/closing
@@ -121,11 +121,6 @@ private slots:
     void onOpenSettingsAtTab(int initialTab);
     void onPaneStatusChanged(const QString &sessionId);
     void onPaneSessionPersisted(const QString &sessionId);
-    void onPaneGlobalPrefsChanged(const QString &activeProfileId,
-                                  AiExecutionMode execMode,
-                                  AiReasoningEffort reasoning,
-                                  AiToolScope scope,
-                                  bool economyMode);
     void onPaneFontSizeDeltaRequested(int delta);
     void onHeaderTitleEditFinished();
     void onToggleSchedulesPopup();
@@ -134,7 +129,6 @@ private slots:
     void onToggleScheduleEnabledRequested(const QString &taskId, bool enabled);
     void onRunScheduleNowRequested(const QString &taskId);
     void onDeleteScheduleRequested(const QString &taskId);
-    void onScheduledTaskTriggered(const AiScheduledTask &task);
     void onPaneScheduledRunFinished(const QString &scheduleId,
                                     const QString &sessionId,
                                     bool ok,
@@ -143,6 +137,13 @@ private slots:
     void applyTheme();
 
 private:
+    void onPaneGlobalPrefsChanged(const QString &activeProfileId,
+                                  AiExecutionMode execMode,
+                                  AiReasoningEffort reasoning,
+                                  AiToolScope scope,
+                                  bool economyMode);
+    void onScheduledTaskTriggered(const AiScheduledTask &task);
+
     void setupUi();
     void loadSharedSettings();
     void saveSharedSettings();
@@ -165,10 +166,10 @@ private:
     AiBridgeServer *mBridge = nullptr;
     QPointer<AiSchedulerManager> mScheduler;
 
-    // Shared settings pushed to all live session panes
-    AiSettingsData mSettings;
+    // Pimpl-isolated settings & execution state so public header stays decoupled from internal types
+    struct Private;
+    std::unique_ptr<Private> d;
     bool mHasCustomSystemPrompt = false;
-    AiExecutionMode mExecutionMode = AiExecutionMode::PlanStaging;
 
     // Layout widgets (static geometry — zero reflow on session popup!)
     QWidget *mHeaderBar = nullptr;

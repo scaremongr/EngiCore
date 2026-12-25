@@ -44,6 +44,7 @@ endif()
 # =============================================================================
 set(AICORE_CORE_HEADERS
     src/core/AiCore_global.h
+    src/core/AiCoreSdk.h
     src/core/AiHostBridge.h
     src/core/AiHostRevisionCoordinator.h
     src/core/AiAgentService.h
@@ -154,6 +155,7 @@ set(AICORE_CORE_HEADERS
 )
 
 set(AICORE_CORE_SOURCES
+    src/core/AiCoreSdk.cpp
     src/core/AiHostBridge.cpp
     src/core/AiHostRevisionCoordinator.cpp
     src/core/AiAgentService.cpp
@@ -592,4 +594,18 @@ if(AICORE_BUILD_TESTS)
         endif()
         add_test(NAME AiCoreUiTests COMMAND AiCoreUiTests -v1 -o -,txt)
     endif()
+
+    add_executable(AiCoreSdkTests
+        tests/tst_AiSdkIsolation.cpp
+    )
+    target_link_libraries(AiCoreSdkTests PRIVATE AiCore::Core Qt6::Test Qt6::Sql Qt6::Network Qt6::Gui)
+    target_compile_definitions(AiCoreSdkTests PRIVATE AICORE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    if(AICORE_BUILD_UI)
+        target_link_libraries(AiCoreSdkTests PRIVATE AiCore::Ui Qt6::Widgets)
+        target_compile_definitions(AiCoreSdkTests PRIVATE AICORE_HAS_UI=1)
+    endif()
+    if(MSVC)
+        target_compile_options(AiCoreSdkTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
+    endif()
+    add_test(NAME AiCoreSdkTests COMMAND AiCoreSdkTests -v1 -o -,txt)
 endif()
