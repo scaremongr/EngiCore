@@ -29,8 +29,8 @@ namespace AiDwgCore.Audit
             string outputPath = (req.Value<string>("output_path") ?? "").Trim();
             string layoutFilter = (req.Value<string>("layout") ?? "").Trim();
             bool force = req.Value<bool?>("force") ?? false;
-            double overkillTol = Math.Max(0.05, req.Value<double?>("overkill_tolerance") ?? 0.5);
-            double snapTol = Math.Max(0.2, req.Value<double?>("snap_tolerance") ?? 15.0);
+            double overkillTolMm = Math.Max(0.05, req.Value<double?>("overkill_tolerance") ?? 0.5);
+            double snapTolMm = Math.Max(0.2, req.Value<double?>("snap_tolerance") ?? 15.0);
 
             if (string.IsNullOrWhiteSpace(outputPath))
                 outputPath = inputPath;
@@ -50,6 +50,7 @@ namespace AiDwgCore.Audit
                 opsSet.Add("remove_zero_length");
                 opsSet.Add("overkill_duplicates");
                 opsSet.Add("snap_gaps");
+                opsSet.Add("snap_t_junctions");
                 opsSet.Add("resolve_text_overlaps");
             }
 
@@ -70,6 +71,9 @@ namespace AiDwgCore.Audit
                 };
             }
 
+            double modelMmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
+            double modelUnitsPerMm = 1.0 / Math.Max(1e-6, modelMmPerUnit);
+
             var layouts = DwgHelpers.GetLayouts(doc);
             if (!string.IsNullOrEmpty(layoutFilter))
             {
@@ -83,12 +87,17 @@ namespace AiDwgCore.Audit
             int overkillRemovedCount = 0;
             int overkillMergedCount = 0;
             int snappedGapsCount = 0;
+            int snappedTJunctionsCount = 0;
             int resolvedTextOverlapsCount = 0;
+            var unresolvedOverlapsJson = new JArray();
 
             foreach (var lay in layouts)
             {
                 if (lay?.Block?.Entities == null) continue;
                 var block = lay.Block;
+                double unitsPerMm = lay.IsPaperSpace ? 1.0 : modelUnitsPerMm;
+                double overkillTol = overkillTolMm * unitsPerMm;
+                double snapTol = snapTolMm * unitsPerMm;
 
                 if (opsSet.Contains("flatten_2d"))
                     flattenedCount += FlattenBlock(block);
@@ -104,18 +113,26 @@ namespace AiDwgCore.Audit
                 }
 
                 if (opsSet.Contains("snap_gaps") && !lay.IsPaperSpace)
-                    snappedGapsCount += SnapMicroGaps(block, snapTol);
+                    snappedGapsCount += SnapMicroGaps(block, snapTol, unitsPerMm);
+
+                if ((opsSet.Contains("snap_t_junctions") || opsSet.Contains("snap_gaps")) && !lay.IsPaperSpace)
+                    snappedTJunctionsCount += SnapTJunctions(block, snapTol, unitsPerMm);
 
                 if (opsSet.Contains("resolve_text_overlaps"))
-                    resolvedTextOverlapsCount += AnnotationLayoutSolver.ResolveOverlaps(block);
+                {
+                    var rep = AnnotationLayoutSolver.ResolveOverlapsDetailed(block);
+                    resolvedTextOverlapsCount += rep.MovedCount;
+                    foreach (var u in rep.ToUnresolvedJson())
+                        unresolvedOverlapsJson.Add(u);
+                }
             }
 
             DwgHelpers.SaveDocument(doc, outputPath);
 
             int totalFixes = flattenedCount + removedZeroCount + overkillRemovedCount +
-                             overkillMergedCount + snappedGapsCount + resolvedTextOverlapsCount;
+                             overkillMergedCount + snappedGapsCount + snappedTJunctionsCount + resolvedTextOverlapsCount;
 
-            return new JObject
+            var res = new JObject
             {
                 ["saved"] = true,
                 ["output_path"] = outputPath,
@@ -125,10 +142,14 @@ namespace AiDwgCore.Audit
                 ["overkill_removed"] = overkillRemovedCount,
                 ["overkill_merged_lines"] = overkillMergedCount,
                 ["snapped_gaps"] = snappedGapsCount,
+                ["snapped_t_junctions"] = snappedTJunctionsCount,
                 ["resolved_text_overlaps"] = resolvedTextOverlapsCount,
                 ["operations_run"] = new JArray(opsSet.OrderBy(x => x)),
                 ["parser_warnings"] = new JArray(warnings)
             };
+            if (unresolvedOverlapsJson.Count > 0)
+                res["unresolved_overlaps"] = unresolvedOverlapsJson;
+            return res;
         }
 
         private static int FlattenBlock(BlockRecord block)
@@ -397,7 +418,7 @@ namespace AiDwgCore.Audit
             return (removed, merged);
         }
 
-        private static int SnapMicroGaps(BlockRecord block, double snapTol)
+        private static int SnapMicroGaps(BlockRecord block, double snapTol, double unitsPerMm = 1.0)
         {
             // Collect editable endpoint references on Lines and open LwPolylines
             var refs = new List<(string layer, Func<XY> get, Action<XY> set, Entity owner)>();
@@ -427,6 +448,7 @@ namespace AiDwgCore.Audit
 
             if (refs.Count < 2) return 0;
 
+            double minGap = 0.05 * unitsPerMm;
             var tree = RTree2D<int>.BuildFrom(refs.Select((r, idx) =>
             {
                 var p = r.get();
@@ -453,7 +475,7 @@ namespace AiDwgCore.Audit
                     if (!refs[i].layer.Equals(refs[j].layer, StringComparison.OrdinalIgnoreCase)) continue;
 
                     double d = GeometryMath2D.Distance(p1, refs[j].get());
-                    if (d > 0.05 && d <= snapTol && d < bestD)
+                    if (d > minGap && d <= snapTol && d < bestD)
                     {
                         bestD = d;
                         bestJ = j;
@@ -472,6 +494,121 @@ namespace AiDwgCore.Audit
                 }
             }
 
+            return snapped;
+        }
+
+        private static int SnapTJunctions(BlockRecord block, double snapTol, double unitsPerMm = 1.0)
+        {
+            var refs = new List<(string layer, Func<XY> get, Action<XY> set, Entity owner)>();
+            var segs = new List<(XY a, XY b, string layer, Entity owner)>();
+
+            foreach (var ent in block.Entities)
+            {
+                if (ent == null || ent.IsInvisible) continue;
+                string layer = ent.Layer?.Name ?? "0";
+                if (Core.DrawingStandardProfile.IsStampOrFrameLayer(layer))
+                    continue;
+
+                if (ent is Line ln)
+                {
+                    var a = new XY(ln.StartPoint.X, ln.StartPoint.Y);
+                    var b = new XY(ln.EndPoint.X, ln.EndPoint.Y);
+                    segs.Add((a, b, layer, ln));
+                    refs.Add((layer, () => new XY(ln.StartPoint.X, ln.StartPoint.Y),
+                        p => ln.StartPoint = new XYZ(p.X, p.Y, ln.StartPoint.Z), ln));
+                    refs.Add((layer, () => new XY(ln.EndPoint.X, ln.EndPoint.Y),
+                        p => ln.EndPoint = new XYZ(p.X, p.Y, ln.EndPoint.Z), ln));
+                }
+                else if (ent is LwPolyline lwp && lwp.Vertices != null && lwp.Vertices.Count >= 2)
+                {
+                    int vc = lwp.Vertices.Count;
+                    int segCount = lwp.IsClosed ? vc : vc - 1;
+                    for (int vi = 0; vi < segCount; vi++)
+                    {
+                        var pa = lwp.Vertices[vi].Location;
+                        var pb = lwp.Vertices[(vi + 1) % vc].Location;
+                        segs.Add((pa, pb, layer, lwp));
+                    }
+                    if (!lwp.IsClosed)
+                    {
+                        var v0 = lwp.Vertices[0];
+                        var vLast = lwp.Vertices[vc - 1];
+                        refs.Add((layer, () => v0.Location, p => v0.Location = p, lwp));
+                        refs.Add((layer, () => vLast.Location, p => vLast.Location = p, lwp));
+                    }
+                }
+            }
+
+            if (refs.Count == 0 || segs.Count == 0) return 0;
+
+            double minGap = 0.05 * unitsPerMm;
+            var segEntries = new List<RTreeEntry<int>>(segs.Count);
+            for (int si = 0; si < segs.Count; si++)
+            {
+                var sb = Box2D.Empty;
+                sb.Include(segs[si].a);
+                sb.Include(segs[si].b);
+                segEntries.Add(new RTreeEntry<int>(sb, si));
+            }
+            var segTree = RTree2D<int>.BuildFrom(segEntries);
+
+            var ptEntries = refs.Select((r, idx) =>
+            {
+                var p = r.get();
+                return new RTreeEntry<int>(new Box2D(p.X, p.Y, p.X, p.Y), idx);
+            }).ToList();
+            var ptTree = RTree2D<int>.BuildFrom(ptEntries);
+
+            int snapped = 0;
+            for (int i = 0; i < refs.Count; i++)
+            {
+                var p = refs[i].get();
+                var layer = refs[i].layer;
+                // Skip endpoints that are already touching another endpoint on the same layer
+                bool alreadyConnected = false;
+                var endBox = new Box2D(p.X - minGap, p.Y - minGap, p.X + minGap, p.Y + minGap);
+                foreach (var ph in ptTree.Query(endBox))
+                {
+                    int j = ph.Value;
+                    if (j == i || ReferenceEquals(refs[i].owner, refs[j].owner)) continue;
+                    if (!refs[j].layer.Equals(layer, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (GeometryMath2D.Distance(p, refs[j].get()) <= minGap)
+                    {
+                        alreadyConnected = true;
+                        break;
+                    }
+                }
+                if (alreadyConnected) continue;
+
+                double bestD = double.PositiveInfinity;
+                XY bestProj = p;
+                bool found = false;
+                var qBox = new Box2D(p.X - snapTol, p.Y - snapTol, p.X + snapTol, p.Y + snapTol);
+                foreach (var hit in segTree.Query(qBox))
+                {
+                    var seg = segs[hit.Value];
+                    if (ReferenceEquals(seg.owner, refs[i].owner)) continue;
+                    if (!seg.layer.Equals(layer, StringComparison.OrdinalIgnoreCase)) continue;
+                    double segLen = GeometryMath2D.Distance(seg.a, seg.b);
+                    if (segLen <= minGap * 2.0) continue;
+
+                    double d = GeometryMath2D.DistancePointToSegment(p, seg.a, seg.b, out XY closest);
+                    if (d <= minGap || d > snapTol || d >= bestD) continue;
+                    double t = GeometryMath2D.Distance(seg.a, closest) / segLen;
+                    if (t > 0.01 && t < 0.99)
+                    {
+                        bestD = d;
+                        bestProj = closest;
+                        found = true;
+                    }
+                }
+
+                if (found)
+                {
+                    refs[i].set(bestProj);
+                    snapped++;
+                }
+            }
             return snapped;
         }
     }

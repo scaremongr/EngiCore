@@ -200,6 +200,7 @@ namespace AiDwgCore.Builder
             anchorResolver.IndexDocument(doc, doc.ModelSpace);
             CadScriptResult scriptRes = null;
             int overlapsResolved = 0;
+            var unresolvedOverlapsJson = new JArray();
             var createdSheets = new JArray();
             using (CoordinateAnchorResolver.PushScope(anchorResolver))
             {
@@ -524,7 +525,13 @@ namespace AiDwgCore.Builder
             overlapsResolved = 0;
             if (autoResolveOverlaps)
             {
-                overlapsResolved += AnnotationLayoutSolver.ResolveOverlaps(doc.ModelSpace);
+                var modelOvRep = AnnotationLayoutSolver.ResolveOverlapsDetailed(doc.ModelSpace);
+                overlapsResolved += modelOvRep.MovedCount;
+                foreach (var u in modelOvRep.ToUnresolvedJson())
+                {
+                    u["layout"] = "Model";
+                    unresolvedOverlapsJson.Add(u);
+                }
             }
 
             // 7. Paper Space GOST Sheets (general_data / paginated GOST 21.110 spec / gost_sheet / sheets / auto_sheet)
@@ -616,7 +623,15 @@ namespace AiDwgCore.Builder
                 if (lay != null)
                 {
                     if (autoResolveOverlaps)
-                        overlapsResolved += AnnotationLayoutSolver.ResolveOverlaps(lay.AssociatedBlock);
+                    {
+                        var sheetOvRep = AnnotationLayoutSolver.ResolveOverlapsDetailed(lay.AssociatedBlock);
+                        overlapsResolved += sheetOvRep.MovedCount;
+                        foreach (var u in sheetOvRep.ToUnresolvedJson())
+                        {
+                            u["layout"] = lay.Name;
+                            unresolvedOverlapsJson.Add(u);
+                        }
+                    }
                     createdSheets.Add(lay.Name);
                     generatedSheetLayouts.Add(lay);
                 }
@@ -734,6 +749,8 @@ namespace AiDwgCore.Builder
                 ["quality_report"] = qualityReport,
                 ["parser_warnings"] = new JArray(warnings)
             };
+            if (unresolvedOverlapsJson.Count > 0)
+                result["unresolved_overlaps"] = unresolvedOverlapsJson;
             if (anchorResolver.XAxisCount > 0 || anchorResolver.YAxisCount > 0 || anchorResolver.DatumPointCount > 0)
                 result["anchor_summary"] = anchorResolver.BuildSummaryJson();
 
