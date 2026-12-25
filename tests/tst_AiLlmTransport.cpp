@@ -443,6 +443,7 @@ class tst_AiLlmTransport : public QObject
 
 private slots:
     void initTestCase();
+    void init();
 
     void testS401AnthropicSignedThinkingSurvivesSecondToolTurnJson();
     void testS401AnthropicSignedThinkingSurvivesSecondToolTurnSse();
@@ -468,11 +469,25 @@ private slots:
     void testS403ToolCallJsonRepair();
     void testS403BrokenToolCallsAreReportedNotGuessed();
     void testS403StreamFilterFollowsJsonStrings();
+
+    void testS404RejectedParameterIsDroppedOnceAndRemembered();
+    void testS404UnrelatedBadRequestIsNotRetried();
+    void testS404AnthropicFallbacks();
+    void testS404RejectedThinkingSignatureIsRecovered();
+    void testS404DefaultOutputLimits();
+    void testS404TruncatedToolCallGetsRecoveryHint();
+    void testS404TruncatedTextIsContinued();
+    void testS404FailedContinuationKeepsFirstPart();
 };
 
 void tst_AiLlmTransport::initTestCase()
 {
     QStandardPaths::setTestModeEnabled(true);
+}
+
+void tst_AiLlmTransport::init()
+{
+    AiLlmClient::resetLearnedParameterLimits();
 }
 
 // ============================================================================
@@ -1077,6 +1092,246 @@ void tst_AiLlmTransport::testS403StreamFilterFollowsJsonStrings()
         QCOMPARE(shown, QStringLiteral("До  между  тег <tool_call> в тексте"));
         QCOMPARE(acc.finalizeResponse(0, QString(), QStringLiteral("cli")).toolCalls.size(), 2);
     }
+}
+
+// ============================================================================
+// S4-04 · Rejected parameters and truncated answers
+// ============================================================================
+
+static Reply badRequest(const char *message, int status = 400)
+{
+    return jsonReply(QJsonObject{{"error", QJsonObject{{"message", QString::fromUtf8(message)}, {"type", "invalid_request_error"}}}}, status);
+}
+
+static Reply openAiText(const char *text, const char *finish = "stop")
+{
+    return jsonReply(QJsonObject{
+        {"choices", QJsonArray{QJsonObject{{"finish_reason", finish},
+                                           {"message", QJsonObject{{"role", "assistant"}, {"content", QString::fromUtf8(text)}}}}}},
+        {"usage", QJsonObject{{"prompt_tokens", 100}, {"completion_tokens", 7}, {"total_tokens", 107}}}});
+}
+
+void tst_AiLlmTransport::testS404RejectedParameterIsDroppedOnceAndRemembered()
+{
+    struct Case { const char *error; const char *param; const char *id; int status; };
+    for (const Case &c : {Case{"Unsupported parameter: 'reasoning_effort' is not supported with this model.", "reasoning_effort", "reasoning", 400},
+                          Case{"Unsupported value: 'temperature' does not support 0.2 with this model.", "temperature", "temperature", 400},
+                          Case{"[{'type': 'extra_forbidden', 'loc': ('body', 'stream_options')}]", "stream_options", "stream_options", 422}}) {
+        AiLlmClient::resetLearnedParameterLimits();
+        const QList<QByteArray> ok{openAiChunk({{"content", "ok"}}, "stop"), kDone};
+        LoopbackProvider provider({badRequest(c.error, c.status), sseReply(ok), sseReply(ok)});
+        AiProviderProfile prof = makeProfile(AiProviderType::OpenAI, provider.url(), "corp-model");
+        prof.temperature = 0.2;
+        AiLlmClient client;
+        QSignalSpy retries(&client, &AiLlmClient::retryScheduled);
+        const AiChatOptions opts = withEffort(AiReasoningEffort::High, true);
+
+        const AiLlmResponse first = runChat(client, prof, {userMsg("q")}, sampleTools(), opts);
+        QVERIFY2(first.ok, qPrintable(first.error));
+        QCOMPARE(first.content, QStringLiteral("ok"));
+        QCOMPARE(provider.bodies.size(), 2);
+        QVERIFY2(provider.bodies.at(0).contains(QLatin1String(c.param)), c.param);
+        // Nothing but the rejected parameter differs.
+        QJsonObject expected = provider.bodies.at(0);
+        expected.remove(QLatin1String(c.param));
+        QCOMPARE(provider.bodies.at(1), expected);
+        QVERIFY(first.transport.capabilityFallbackUsed);
+        QCOMPARE(first.transport.httpAttempts, 2);
+        QCOMPARE(first.transport.adaptedParameters, QStringList{QString::fromLatin1(c.id)});
+        QCOMPARE(retries.count(), 0);
+        QCOMPARE(AiLlmClient::learnedParameterLimits(prof), QStringList{QString::fromLatin1(c.id)});
+
+        // The next request, even from another client, is right from the start.
+        AiLlmClient other;
+        const AiLlmResponse second = runChat(other, prof, {userMsg("q2")}, sampleTools(), opts);
+        QVERIFY(second.ok);
+        QCOMPARE(provider.bodies.size(), 3);
+        QVERIFY(!provider.bodies.at(2).contains(QLatin1String(c.param)));
+        QVERIFY(!second.transport.capabilityFallbackUsed);
+        QCOMPARE(second.transport.adaptedParameters, QStringList{QString::fromLatin1(c.id)});
+
+        AiProviderProfile otherModel = prof;
+        otherModel.model = QStringLiteral("other");
+        QVERIFY(AiLlmClient::learnedParameterLimits(otherModel).isEmpty());
+    }
+}
+
+void tst_AiLlmTransport::testS404UnrelatedBadRequestIsNotRetried()
+{
+    for (const char *error : {"Invalid schema for function 'inspect_dwg'",
+                              "This model's maximum context length is 8192 tokens, reasoning_effort high, you requested 9000 tokens"}) {
+        LoopbackProvider provider({badRequest(error), openAiText("must not be asked")});
+        AiLlmClient client;
+        const AiProviderProfile prof = makeProfile(AiProviderType::OpenAI, provider.url(), "gpt-5");
+        const AiLlmResponse r = runChat(client, prof, {userMsg("q")}, {}, withEffort(AiReasoningEffort::High));
+        QVERIFY(!r.ok);
+        QVERIFY(r.error.contains(QString::fromUtf8(error).left(30)));
+        QCOMPARE(provider.bodies.size(), 1);
+    }
+    // The server keeps refusing: one repeat, no loop, nothing is learned.
+    const char *refusal = "Unknown parameter: 'reasoning_effort'";
+    LoopbackProvider provider({badRequest(refusal), badRequest(refusal), badRequest(refusal)});
+    AiLlmClient client;
+    const AiProviderProfile prof = makeProfile(AiProviderType::OpenAI, provider.url(), "gpt-5");
+    QVERIFY(!runChat(client, prof, {userMsg("q")}, {}, withEffort(AiReasoningEffort::High)).ok);
+    QCOMPARE(provider.bodies.size(), 2);
+    QVERIFY(AiLlmClient::learnedParameterLimits(prof).isEmpty());
+
+    QVERIFY(AiLlmClient::isUnsupportedReasoningError("HTTP 400: `thinking` is not supported"));
+    QVERIFY(!AiLlmClient::isUnsupportedReasoningError("HTTP 400: Invalid `signature` in `thinking` block"));
+}
+
+void tst_AiLlmTransport::testS404AnthropicFallbacks()
+{
+    // A proxy alias hides the generation: budget_tokens is refused, then the output limit.
+    LoopbackProvider provider({
+        badRequest("\"thinking.type.enabled\" is not supported for this model. Use \"thinking.type.adaptive\" and \"output_config.effort\"."),
+        badRequest("max_tokens: 18192 > 16000, which is the maximum allowed number of output tokens for corp-claude"),
+        jsonReply(anthropicFinal()), jsonReply(anthropicFinal())});
+    const AiProviderProfile prof = makeProfile(AiProviderType::AnthropicClaude, provider.url(), "corp-claude");
+    AiLlmClient client;
+    const AiLlmResponse r = runChat(client, prof, {userMsg("q")}, {}, withEffort(AiReasoningEffort::High));
+    QVERIFY2(r.ok, qPrintable(r.error));
+    QCOMPARE(provider.bodies.at(0)["thinking"].toObject()["type"].toString(), QStringLiteral("enabled"));
+    QCOMPARE(provider.bodies.at(1)["thinking"].toObject()["type"].toString(), QStringLiteral("adaptive"));
+    QCOMPARE(provider.bodies.at(1)["output_config"].toObject()["effort"].toString(), QStringLiteral("high"));
+    QCOMPARE(provider.bodies.at(2)["max_tokens"].toInt(), 16000);
+    QVERIFY(runChat(client, prof, {userMsg("q")}, {}, withEffort(AiReasoningEffort::High)).ok);
+    QCOMPARE(provider.bodies.at(3), provider.bodies.at(2));
+
+    // Prompt caching is refused by some gateways; a tool argument named cache_control is not a parameter.
+    LoopbackProvider gateway({badRequest("system.0.cache_control: Extra inputs are not permitted"), jsonReply(anthropicFinal())});
+    AiProviderProfile old = makeProfile(AiProviderType::AnthropicClaude, gateway.url(), "claude-sonnet-4-5");
+    QJsonArray tools = sampleTools();
+    QJsonObject tool = tools.at(0).toObject();
+    QJsonObject fn = tool["function"].toObject();
+    fn["parameters"] = QJsonObject{{"type", "object"}, {"properties", QJsonObject{{"cache_control", QJsonObject{{"type", "string"}}}}}};
+    tool["function"] = fn;
+    tools[0] = tool;
+    QVERIFY(runChat(client, old, {QJsonObject{{"role", "system"}, {"content", QString(1200, 'x')}}, userMsg("q")}, tools, {}).ok);
+    QCOMPARE(compact(gateway.bodies.at(0)).count("\"ephemeral\""), 2);
+    QCOMPARE(compact(gateway.bodies.at(1)).count("\"ephemeral\""), 0);
+    QVERIFY(gateway.bodies.at(1)["tools"].toArray().at(0).toObject()["input_schema"].toObject()["properties"].toObject().contains("cache_control"));
+}
+
+void tst_AiLlmTransport::testS404RejectedThinkingSignatureIsRecovered()
+{
+    LoopbackProvider provider({
+        badRequest("messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."),
+        jsonReply(anthropicFinal()), jsonReply(anthropicFinal())});
+    const AiProviderProfile prof = makeProfile(AiProviderType::AnthropicClaude, provider.url(), "claude-opus-5-5");
+    const AiLlmResponse turn = AiLlmClient::parseAnthropicResponse(compact(anthropicToolTurn()));
+    QJsonArray history{userMsg("edited question"), turn.rawAssistantMessage, toolMsg("toolu_1", "{}")};
+    AiLlmClient client;
+    const AiLlmResponse r = runChat(client, prof, history, sampleTools(), withEffort(AiReasoningEffort::High));
+    QVERIFY2(r.ok, qPrintable(r.error));
+    QVERIFY(compact(provider.bodies.at(0)).contains(kSigA.toUtf8().left(20)));
+    QVERIFY(!compact(provider.bodies.at(1)).contains("redacted_thinking"));
+    QCOMPARE(provider.bodies.at(1)["thinking"].toObject()["type"].toString(), QStringLiteral("adaptive"));
+    // It is a property of these blocks, not of the model. The refused blocks are not sent again.
+    QVERIFY(AiLlmClient::learnedParameterLimits(prof).isEmpty());
+    history.append(QJsonObject{{"role", "assistant"}, {"content", "ok"}});
+    history.append(userMsg("next"));
+    QVERIFY(runChat(client, prof, history, sampleTools(), withEffort(AiReasoningEffort::High)).ok);
+    QCOMPARE(provider.bodies.size(), 3);
+    QVERIFY(!compact(provider.bodies.at(2)).contains("redacted_thinking"));
+}
+
+void tst_AiLlmTransport::testS404DefaultOutputLimits()
+{
+    auto maxTokens = [](const char *model, int userLimit = 0) {
+        AiProviderProfile p = staticProfile(AiProviderType::AnthropicClaude, model);
+        p.maxOutputTokens = userLimit;
+        return AiLlmClient::convertOpenAiToAnthropicBody(p, {userMsg("q")}, {})["max_tokens"].toInt();
+    };
+    QCOMPARE(maxTokens("claude-sonnet-4-5"), 8192);
+    QCOMPARE(maxTokens("corp-claude"), 8192);
+    QCOMPARE(maxTokens("claude-opus-4-8"), 8192);
+    QCOMPARE(maxTokens("claude-3-haiku-20240307"), 4096);
+    QCOMPARE(maxTokens("claude-sonnet-4-5", 3000), 3000);
+}
+
+void tst_AiLlmTransport::testS404TruncatedToolCallGetsRecoveryHint()
+{
+    const QString cut = QStringLiteral("{\"path\":\"a.dwg\",\"code\":\"for i in range(");
+    QJsonObject call = toolCall("c", "cad_script", cut);
+    call.insert("index", 0);
+    const AiLlmResponse openAi = AiLlmClient::parseOpenAiSseStream(
+        openAiChunk({{"tool_calls", QJsonArray{call}}}) + openAiChunk({}, "length") + kDone);
+    // The non-streamed Anthropic API returns the part that has arrived as a valid object.
+    const AiLlmResponse claude = AiLlmClient::parseAnthropicResponse(compact(QJsonObject{
+        {"stop_reason", "max_tokens"}, {"content", QJsonArray{QJsonObject{{"type", "tool_use"}, {"id", "t"}, {"name", "cad_script"},
+                                                                       {"input", QJsonObject{{"path", "a.dwg"}}}}}}}));
+    for (const AiLlmResponse &r : {openAi, claude}) {
+        QVERIFY(r.ok);
+        QVERIFY(r.truncatedByMaxTokens);
+        QCOMPARE(r.toolCalls.size(), 1);
+        const AiToolCall &tc = r.toolCalls.first();
+        QVERIFY(tc.truncatedByMaxTokens);
+        QVERIFY(tc.argumentsParseFailed);
+        QVERIFY(tc.arguments.isEmpty());
+        QVERIFY(tc.recoveryHint.contains("delegate_engineering_task"));
+        // The runner forwards 240 characters, the UI and the evaluator 140.
+        for (const char *word : {"max_tokens", "2 вызова", "cad_script", "delegate_engineering_task"}) {
+            QVERIFY2(tc.rawArgumentsSnippet.left(140).contains(QString::fromUtf8(word)), word);
+        }
+        QVERIFY(tc.rawArgumentsSnippet.contains("a.dwg"));
+    }
+    // A complete call is executed even if the text after it was cut; ordinary broken JSON has no such mark.
+    call = toolCall("c", "f", "{\"a\":1}");
+    call.insert("index", 0);
+    const AiLlmResponse whole = AiLlmClient::parseOpenAiSseStream(openAiChunk({{"tool_calls", QJsonArray{call}}}, "length") + kDone);
+    QVERIFY(whole.truncatedByMaxTokens);
+    QVERIFY(!whole.toolCalls.first().argumentsParseFailed);
+    call = toolCall("c", "f", "{\"a\":");
+    call.insert("index", 0);
+    const AiLlmResponse broken = AiLlmClient::parseOpenAiSseStream(openAiChunk({{"tool_calls", QJsonArray{call}}}, "tool_calls") + kDone);
+    QVERIFY(broken.toolCalls.first().argumentsParseFailed);
+    QVERIFY(!broken.toolCalls.first().truncatedByMaxTokens);
+}
+
+void tst_AiLlmTransport::testS404TruncatedTextIsContinued()
+{
+    LoopbackProvider provider({
+        sseReply({openAiChunk({{"content", "Раздел 1. Перечень помещений и их пло"}}, "length"), kDone}, 5),
+        // The model repeats the end of the first part before going on.
+        sseReply({openAiChunk({{"content", "Перечень помещений и их площади:"}}), openAiChunk({{"content", " 12 "}}, "length"), kDone}),
+        sseReply({openAiChunk({{"content", "м²."}}, "stop"), kDone})});
+    const AiProviderProfile prof = makeProfile(AiProviderType::OpenAI, provider.url(), "gpt-5");
+    AiLlmClient client;
+    QSignalSpy finished(&client, &AiLlmClient::chatFinished);
+    const AiLlmResponse r = runChat(client, prof, {userMsg("q")}, {}, withEffort(AiReasoningEffort::Auto, true));
+    QVERIFY2(r.ok, qPrintable(r.error));
+    QCOMPARE(r.content, QStringLiteral("Раздел 1. Перечень помещений и их площади: 12 м²."));
+    QCOMPARE(r.rawAssistantMessage["content"].toString(), r.content);
+    QVERIFY(!r.truncatedByMaxTokens);
+    QCOMPARE(r.transport.continuationCount, 2);
+    QCOMPARE(r.transport.httpAttempts, 3);
+    QCOMPARE(finished.count(), 1);
+    const QJsonArray lastMessages = provider.bodies.at(2)["messages"].toArray();
+    QCOMPARE(lastMessages.size(), 3); // question, everything collected so far, request to go on
+    QCOMPARE(lastMessages.at(1).toObject()["content"].toString(), QStringLiteral("Раздел 1. Перечень помещений и их площади: 12 "));
+
+    // A limit chosen by the user is respected.
+    LoopbackProvider limited({openAiText("коротко", "length"), openAiText("лишнее")});
+    AiProviderProfile capped = makeProfile(AiProviderType::OpenAI, limited.url(), "gpt-5");
+    capped.maxOutputTokens = 50;
+    const AiLlmResponse cut = runChat(client, capped, {userMsg("q")}, {}, {});
+    QCOMPARE(cut.content, QStringLiteral("коротко"));
+    QVERIFY(cut.truncatedByMaxTokens);
+    QCOMPARE(limited.bodies.size(), 1);
+}
+
+void tst_AiLlmTransport::testS404FailedContinuationKeepsFirstPart()
+{
+    LoopbackProvider provider({openAiText("Первая часть", "length"), badRequest("boom", 500)});
+    AiLlmClient client;
+    const AiLlmResponse r = runChat(client, makeProfile(AiProviderType::CustomOpenAi, provider.url(), "m"), {userMsg("q")}, {}, {});
+    QVERIFY2(r.ok, qPrintable(r.error));
+    QCOMPARE(r.content, QStringLiteral("Первая часть"));
+    QVERIFY(r.truncatedByMaxTokens);
+    QCOMPARE(r.usage.completionTokens, 7);
+    QCOMPARE(r.rawAssistantMessage["role"].toString(), QStringLiteral("assistant"));
 }
 
 int main(int argc, char **argv)
