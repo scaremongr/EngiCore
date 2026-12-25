@@ -60,7 +60,11 @@ public:
     AiTransportMetadata lastTransportMetadata() const override { return *mLast; }
 
 private:
+    void dropConnections();
+
     AiLlmClient *mClient = nullptr;
+    // Subscriptions of the current request; a cancelled request never emits chatFinished to remove them itself.
+    std::shared_ptr<QList<QMetaObject::Connection>> mConnections = std::make_shared<QList<QMetaObject::Connection>>();
     // Shared with the finish handler, which may outlive this object.
     std::shared_ptr<AiTransportMetadata> mLast = std::make_shared<AiTransportMetadata>();
 };

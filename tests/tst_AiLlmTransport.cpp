@@ -487,6 +487,14 @@ private slots:
     void testS405BrokenConnectionIsNotAnAnswer();
     void testS405CompletedAnswerSurvivesOpenSocket();
     void testS405TransportMetadataAndReplay();
+
+    void testS406AnthropicAgentLoopKeepsEverySignature();
+    void testS406DeepSeekReasoningFollowsTheOpenTurn();
+    void testS406SeveralRejectedParametersInOneDialogue();
+    void testS406AbortOfHungStream();
+    void testS406AbortBeforeRetryAndDestruction();
+    void testS406CancelledTransportStaysSilent();
+    void testS406CliDialogueWithImagesAndNestedCode();
 };
 
 void tst_AiLlmTransport::initTestCase()
@@ -1526,6 +1534,24 @@ void tst_AiLlmTransport::testS405CompletedAnswerSurvivesOpenSocket()
         QCOMPARE(resp.toolCalls.size(), anthropic ? 1 : 0);
         QVERIFY(!resp.transport.idleTimeout);
     }
+
+    // The visible text is complete, and nothing is printed after the final signal.
+    for (const bool holdOpen : {false, true}) {
+        Reply r = sseReply({openAiChunk({{"content", "Раз "}}) + openAiChunk({{"content", "два "}}) +
+                            openAiChunk({{"content", "три"}}, "stop") + kDone});
+        r.holdOpen = holdOpen;
+        LoopbackProvider provider({r});
+        QString shown;
+        QString shownAtFinish;
+        const auto c1 = connect(&client, &AiLlmClient::streamDelta, &client, [&](const QString &t) { shown += t; });
+        const auto c2 = connect(&client, &AiLlmClient::chatFinished, &client, [&]() { shownAtFinish = shown; });
+        QVERIFY(runChat(client, makeProfile(AiProviderType::OpenAI, provider.url(), "gpt-5"), {userMsg("q")}, {}, opts).ok);
+        QTest::qWait(50);
+        disconnect(c1);
+        disconnect(c2);
+        QCOMPARE(shownAtFinish, QStringLiteral("Раз два три"));
+        QCOMPARE(shown, shownAtFinish);
+    }
 }
 
 void tst_AiLlmTransport::testS405TransportMetadataAndReplay()
@@ -1581,6 +1607,242 @@ void tst_AiLlmTransport::testS405TransportMetadataAndReplay()
     const AiLlmResponse viaCli = runChat(client, MockCli::profile(AiProviderType::ClaudeCli), visionHistory(), {}, {});
     QCOMPARE(viaCli.transport.cliVisionFilesCount, 2);
     QVERIFY(viaCli.transport.timeToFirstTokenMs >= 0);
+}
+
+// ============================================================================
+// S4-06 · Whole dialogues against the loopback provider and the mock CLI
+// ============================================================================
+
+void tst_AiLlmTransport::testS406AnthropicAgentLoopKeepsEverySignature()
+{
+    // Two tool steps in one turn, streamed and plain, then the answer. Each step has its own signature.
+    const QString sigB = QStringLiteral("U0lHTkFUVVJFLUI=");
+    QJsonObject step2 = anthropicToolTurn();
+    step2["content"] = QJsonArray{QJsonObject{{"type", "thinking"}, {"thinking", ""}, {"signature", sigB}},
+                                  QJsonObject{{"type", "tool_use"}, {"id", "toolu_2"}, {"name", "inspect_dwg"}, {"input", QJsonObject{{"path", "b.dwg"}}}}};
+    LoopbackProvider provider({sseReply(anthropicToolTurnSse(), 5), jsonReply(step2), jsonReply(anthropicFinal())});
+    const AiProviderProfile prof = makeProfile(AiProviderType::AnthropicClaude, provider.url(), "claude-sonnet-4-5");
+    AiLlmClient client;
+    QJsonArray history{userMsg("Сравни a.dwg и b.dwg")};
+    QString answer;
+    for (int step = 0; step < 3; ++step) {
+        const AiLlmResponse r = runChat(client, prof, history, sampleTools(), withEffort(AiReasoningEffort::High, step == 0));
+        QVERIFY2(r.ok, qPrintable(r.error));
+        answer = r.content;
+        // The history passes through JSON text, as it does when a chat is saved and reopened.
+        history.append(QJsonDocument::fromJson(compact(r.rawAssistantMessage)).object());
+        for (const AiToolCall &tc : r.toolCalls) history.append(toolMsg(tc.id, "{\"ok\":true}"));
+    }
+    QCOMPARE(answer, QStringLiteral("Готово."));
+    QCOMPARE(provider.bodies.size(), 3);
+
+    // What the API validates: blocks are verbatim, come before tool_use, and every call has its result next.
+    const QJsonArray last = provider.bodies.at(2)["messages"].toArray();
+    QCOMPARE(last.size(), 5);
+    const QJsonArray first = last.at(1).toObject()["content"].toArray();
+    QCOMPARE(blockTypes(first), (QStringList{"thinking", "redacted_thinking", "text", "tool_use"}));
+    QCOMPARE(first.at(0).toObject(), (QJsonObject{{"type", "thinking"}, {"thinking", kThink}, {"signature", kSigA}}));
+    QCOMPARE(first.at(1).toObject()["data"].toString(), QStringLiteral("cmVkYWN0ZWQ="));
+    const QJsonArray second = last.at(3).toObject()["content"].toArray();
+    QCOMPARE(blockTypes(second), (QStringList{"thinking", "tool_use"}));
+    QCOMPARE(second.at(0).toObject()["signature"].toString(), sigB);
+    for (const int i : {2, 4}) {
+        const QJsonObject result = last.at(i).toObject()["content"].toArray().at(0).toObject();
+        QCOMPARE(result["type"].toString(), QStringLiteral("tool_result"));
+        QCOMPARE(result["tool_use_id"].toString(), i == 2 ? QStringLiteral("toolu_1") : QStringLiteral("toolu_2"));
+    }
+    // Thinking stays enabled on every step, and the common prefix of the history does not change.
+    for (const QJsonObject &body : provider.bodies) QVERIFY(body.contains("thinking"));
+    QCOMPARE(provider.bodies.at(1)["messages"].toArray().at(1).toObject()["content"].toArray().at(0), first.at(0));
+}
+
+void tst_AiLlmTransport::testS406DeepSeekReasoningFollowsTheOpenTurn()
+{
+    QJsonObject call = toolCall("call_0", "inspect_dwg", "{\"path\":");
+    call.insert("index", 0);
+    const QJsonObject rest{{"index", 0}, {"function", QJsonObject{{"arguments", "\"a.dwg\"}"}}}};
+    const QList<QByteArray> step1{openAiChunk({{"role", "assistant"}, {"reasoning_content", "Нужно открыть"}}),
+                                  openAiChunk({{"reasoning_content", " чертёж."}}),
+                                  openAiChunk({{"tool_calls", QJsonArray{call}}}), openAiChunk({{"tool_calls", QJsonArray{rest}}}),
+                                  openAiChunk({}, "tool_calls"), kDone};
+    const QList<QByteArray> step2{openAiChunk({{"reasoning_content", "Готовлю вывод"}}), openAiChunk({{"content", "Три слоя"}}, "stop"), kDone};
+    LoopbackProvider provider({sseReply(step1, 5), sseReply(step2, 3), sseReply(step2)});
+    const AiProviderProfile prof = makeProfile(AiProviderType::DeepSeek, provider.url(), "deepseek-reasoner");
+    AiLlmClient client;
+    QSignalSpy reasoning(&client, &AiLlmClient::streamReasoningDelta);
+    const AiChatOptions opts = withEffort(AiReasoningEffort::High, true);
+
+    QJsonArray history{userMsg("Сколько слоёв?")};
+    const AiLlmResponse first = runChat(client, prof, history, sampleTools(), opts);
+    QVERIFY2(first.ok, qPrintable(first.error));
+    QCOMPARE(first.toolCalls.size(), 1);
+    QCOMPARE(first.toolCalls.first().arguments["path"].toString(), QStringLiteral("a.dwg"));
+    QVERIFY(reasoning.count() >= 2);
+    history.append(first.rawAssistantMessage);
+    history.append(toolMsg("call_0", "{\"layers\":3}"));
+    const AiLlmResponse second = runChat(client, prof, history, sampleTools(), opts);
+    QVERIFY2(second.ok, qPrintable(second.error));
+    QCOMPARE(second.content, QStringLiteral("Три слоя"));
+    QCOMPARE(provider.bodies.at(1)["messages"].toArray().at(1).toObject()["reasoning_content"].toString(),
+             QStringLiteral("Нужно открыть чертёж."));
+
+    // The turn is over: old reasoning is not paid for again.
+    history.append(second.rawAssistantMessage);
+    history.append(userMsg("А блоков?"));
+    QVERIFY(runChat(client, prof, history, sampleTools(), opts).ok);
+    QVERIFY(!compact(provider.bodies.at(2)).contains("reasoning_content"));
+    QVERIFY(!compact(provider.bodies.at(2)).contains("_turn_reasoning"));
+}
+
+void tst_AiLlmTransport::testS406SeveralRejectedParametersInOneDialogue()
+{
+    QJsonObject call = toolCall("c1", "inspect_dwg", "{}");
+    call.insert("index", 0);
+    LoopbackProvider provider({badRequest("Unsupported parameter: 'reasoning_effort' is not supported with this model."),
+                               badRequest("Unsupported value: 'temperature' does not support 0.2 with this model."),
+                               sseReply({openAiChunk({{"tool_calls", QJsonArray{call}}}, "tool_calls"), kDone}, 9),
+                               sseReply({openAiChunk({{"content", "ok"}}, "stop"), kDone})});
+    AiProviderProfile prof = makeProfile(AiProviderType::OpenAI, provider.url(), "corp-model");
+    prof.temperature = 0.2;
+    const AiChatOptions opts = withEffort(AiReasoningEffort::Medium, true);
+    AiLlmClient client;
+    QSignalSpy finished(&client, &AiLlmClient::chatFinished);
+    QJsonArray history{userMsg("q")};
+    const AiLlmResponse first = runChat(client, prof, history, sampleTools(), opts);
+    QVERIFY2(first.ok, qPrintable(first.error));
+    QCOMPARE(first.toolCalls.size(), 1);
+    QCOMPARE(first.transport.httpAttempts, 3);
+    QCOMPARE(first.transport.adaptedParameters, (QStringList{"reasoning", "temperature"}));
+
+    history.append(first.rawAssistantMessage);
+    history.append(toolMsg("c1", "{}"));
+    const AiLlmResponse second = runChat(client, prof, history, sampleTools(), opts);
+    QVERIFY(second.ok);
+    QCOMPARE(second.transport.httpAttempts, 1);
+    QCOMPARE(provider.bodies.size(), 4);
+    for (const int i : {2, 3}) {
+        QVERIFY(!provider.bodies.at(i).contains("reasoning_effort"));
+        QVERIFY(!provider.bodies.at(i).contains("temperature"));
+        QVERIFY(provider.bodies.at(i).contains("tools"));
+    }
+    QCOMPARE(finished.count(), 2); // the user sees no intermediate errors
+}
+
+void tst_AiLlmTransport::testS406AbortOfHungStream()
+{
+    for (const bool fromSlot : {false, true}) {
+        Reply hung = sseReply({openAiChunk({{"content", "Начало"}})});
+        hung.holdOpen = true;
+        LoopbackProvider provider({hung, sseReply({openAiChunk({{"content", "Новый"}}, "stop"), kDone})});
+        const AiProviderProfile prof = makeProfile(AiProviderType::OpenAI, provider.url(), "gpt-5");
+        AiChatOptions opts = withEffort(AiReasoningEffort::Auto, true);
+        opts.streamIdleTimeoutMs = 400;
+        AiLlmClient client;
+        QSignalSpy finished(&client, &AiLlmClient::chatFinished);
+        QSignalSpy deltas(&client, &AiLlmClient::streamDelta);
+        QMetaObject::Connection stop;
+        if (fromSlot) stop = connect(&client, &AiLlmClient::streamDelta, &client, [&client]() { client.abort(); });
+        client.sendChat(prof, {userMsg("q")}, {}, opts);
+        QTRY_COMPARE(deltas.count(), 1);
+        client.abort();
+        client.abort();
+        QVERIFY(!client.isBusy());
+        QTRY_COMPARE(provider.disconnects, 1);
+        QTest::qWait(600); // neither the closed socket nor the watchdog may report anything
+        QCOMPARE(finished.count(), 0);
+
+        disconnect(stop);
+        QCOMPARE(runChat(client, prof, {userMsg("q")}, {}, opts).content, QStringLiteral("Новый"));
+        QCOMPARE(finished.count(), 1);
+    }
+}
+
+void tst_AiLlmTransport::testS406AbortBeforeRetryAndDestruction()
+{
+    {
+        LoopbackProvider provider({badRequest("overloaded", 503), openAiText("late")});
+        AiLlmClient client;
+        QSignalSpy finished(&client, &AiLlmClient::chatFinished);
+        QSignalSpy retry(&client, &AiLlmClient::retryScheduled);
+        client.sendChat(makeProfile(AiProviderType::OpenAI, provider.url(), "gpt-5"), {userMsg("q")}, {}, {});
+        QTRY_COMPARE(retry.count(), 1);
+        client.abort();
+        QTest::qWait(2500);
+        QCOMPARE(provider.bodies.size(), 1);
+        QCOMPARE(finished.count(), 0);
+    }
+    Reply hung = sseReply({openAiChunk({{"content", "Начало"}})});
+    hung.holdOpen = true;
+    LoopbackProvider provider({hung});
+    auto client = std::make_unique<AiLlmClient>();
+    QSignalSpy deltas(client.get(), &AiLlmClient::streamDelta);
+    client->sendChat(makeProfile(AiProviderType::OpenAI, provider.url(), "gpt-5"), {userMsg("q")}, {}, withEffort(AiReasoningEffort::Auto, true));
+    QTRY_COMPARE(deltas.count(), 1);
+    client.reset();
+    QTRY_COMPARE(provider.disconnects, 1);
+}
+
+void tst_AiLlmTransport::testS406CancelledTransportStaysSilent()
+{
+    Reply hung = sseReply({openAiChunk({{"content", "старый"}})});
+    hung.holdOpen = true;
+    LoopbackProvider provider({hung, sseReply({openAiChunk({{"content", "новый"}}, "stop"), kDone})});
+    AiLlmClient client;
+    AiLiveLlmTransport live(&client);
+    AiModelRequest req;
+    req.profile = makeProfile(AiProviderType::OpenAI, provider.url(), "gpt-5");
+    req.messages = {userMsg("q")};
+    req.options = withEffort(AiReasoningEffort::Auto, true);
+    QString oldText;
+    QString newText;
+    int oldFinished = 0;
+    int newFinished = 0;
+    live.sendRequest(req, [&](const QString &t) { oldText += t; }, [&](const QString &, const AiLlmResponse &) { ++oldFinished; });
+    QTRY_COMPARE(oldText, QStringLiteral("старый"));
+    live.cancel();
+    live.sendRequest(req, [&](const QString &t) { newText += t; }, [&](const QString &, const AiLlmResponse &) { ++newFinished; });
+    QTRY_COMPARE(newFinished, 1);
+    QCOMPARE(newText, QStringLiteral("новый"));
+    // Callbacks of the cancelled request never see the answer to the next one.
+    QCOMPARE(oldText, QStringLiteral("старый"));
+    QCOMPARE(oldFinished, 0);
+}
+
+void tst_AiLlmTransport::testS406CliDialogueWithImagesAndNestedCode()
+{
+    const QStringList before = visionDirs();
+    const QString code = QStringLiteral("using System; // </tool_call>\nvar s = \"{\\\"a\\\": [1, 2}\";\nif (x < 1 && y > 2) {\n\tWrite($\"{s}\");\n}\n```json\n{\"name\":\"fake\",\"arguments\":{}}\n```");
+    const QJsonObject args{{"code", code}, {"options", QJsonObject{{"layers", QJsonArray{"0", "АР-01"}}, {"dry_run", true}}}};
+    const QString answer = QStringLiteral("Вижу лист.\n<tool_call>\n%1\n</tool_call>")
+                               .arg(QString::fromUtf8(compact(QJsonObject{{"name", "cad_script"}, {"arguments", args}})));
+    for (const AiProviderType type : {AiProviderType::CodexCli, AiProviderType::ClaudeCli, AiProviderType::GeminiCli}) {
+        MockCli cli("tool_call", answer);
+        AiLlmClient client;
+        QString shown;
+        connect(&client, &AiLlmClient::streamDelta, &client, [&shown](const QString &t) { shown += t; });
+        QJsonArray history = visionHistory();
+        const AiLlmResponse first = runChat(client, MockCli::profile(type), history, sampleTools(), withEffort(AiReasoningEffort::Auto, true));
+        QVERIFY2(first.ok, qPrintable(first.error));
+        QCOMPARE(first.toolCalls.size(), 1);
+        QCOMPARE(first.toolCalls.first().arguments, args);
+        QCOMPARE(first.content, QStringLiteral("Вижу лист."));
+        QCOMPARE(first.transport.cliVisionFilesCount, 2);
+        QVERIFY2(!shown.contains("cad_script"), qPrintable(shown));
+
+        // The images belong to the open turn, so the next step gets them again in a directory of its own.
+        history.append(first.rawAssistantMessage);
+        history.append(toolMsg(first.toolCalls.first().id, "{\"ok\":true}"));
+        QVERIFY(runChat(client, MockCli::profile(type), history, sampleTools(), {}).ok);
+        QCOMPARE(cli.runs().size(), 2);
+        QStringList paths;
+        for (const QJsonObject &run : cli.runs()) {
+            QCOMPARE(run["files"].toArray().size(), 2);
+            QCOMPARE(run["files"].toArray().at(0).toObject()["width"].toInt(), 31); // readable while the CLI runs
+            paths << run["files"].toArray().at(0).toObject()["path"].toString();
+        }
+        QVERIFY(paths.at(0) != paths.at(1));
+        QTRY_COMPARE(visionDirs(), before);
+    }
 }
 
 int main(int argc, char **argv)

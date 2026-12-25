@@ -7,6 +7,8 @@
 #include <QSaveFile>
 #include <QUuid>
 
+#include <utility>
+
 // ============================================================================
 // AiTransportMetadata
 // ============================================================================
@@ -84,50 +86,49 @@ void AiLiveLlmTransport::sendRequest(const AiModelRequest &req,
         return;
     }
 
-    QObject *ctx = mClient;
-    QMetaObject::Connection deltaConn;
-    if (onStreamDelta) {
-        deltaConn = QObject::connect(mClient, &AiLlmClient::streamDelta, ctx,
-                                     [onStreamDelta](const QString &chunk) {
-                                         onStreamDelta(chunk);
-                                     });
-    }
-    QMetaObject::Connection reasonConn;
-    if (req.onReasoningDelta) {
-        reasonConn = QObject::connect(mClient, &AiLlmClient::streamReasoningDelta, ctx,
-                                      [cb = req.onReasoningDelta](const QString &chunk) {
-                                          cb(chunk);
-                                      });
-    }
-    QMetaObject::Connection toolStartConn;
-    if (req.onToolCallStarted) {
-        toolStartConn = QObject::connect(mClient, &AiLlmClient::streamToolCallStarted, ctx,
-                                         [cb = req.onToolCallStarted](const QString &toolName) {
-                                             cb(toolName);
-                                         });
-    }
-
+    // Only one request is active at a time, callbacks of the previous one must not see this answer.
+    dropConnections();
     *mLast = AiTransportMetadata();
-    auto finishConn = std::make_shared<QMetaObject::Connection>();
-    *finishConn = QObject::connect(
+    auto connections = std::make_shared<QList<QMetaObject::Connection>>();
+    mConnections = connections;
+    QObject *ctx = mClient;
+    if (onStreamDelta) {
+        connections->append(QObject::connect(mClient, &AiLlmClient::streamDelta, ctx,
+                                             [onStreamDelta](const QString &chunk) { onStreamDelta(chunk); }));
+    }
+    if (req.onReasoningDelta) {
+        connections->append(QObject::connect(mClient, &AiLlmClient::streamReasoningDelta, ctx,
+                                             [cb = req.onReasoningDelta](const QString &chunk) { cb(chunk); }));
+    }
+    if (req.onToolCallStarted) {
+        connections->append(QObject::connect(mClient, &AiLlmClient::streamToolCallStarted, ctx,
+                                             [cb = req.onToolCallStarted](const QString &toolName) { cb(toolName); }));
+    }
+    connections->append(QObject::connect(
         mClient, &AiLlmClient::chatFinished, ctx,
-        [finishConn, deltaConn, reasonConn, toolStartConn, onFinished, last = mLast, reqId = req.requestId](const AiLlmResponse &resp) {
-            *last = resp.transport;
-            QObject::disconnect(deltaConn);
-            QObject::disconnect(reasonConn);
-            QObject::disconnect(toolStartConn);
-            QObject::disconnect(*finishConn);
+        [connections, onFinished, last = mLast, reqId = req.requestId](const AiLlmResponse &resp) {
+            // Copies: disconnecting may destroy this lambda together with everything it has captured.
+            const FinishedFn done = onFinished;
             const QString rid = QStringLiteral("live_") + (reqId.isEmpty()
                 ? QUuid::createUuid().toString(QUuid::Id128).left(12)
                 : reqId);
-            if (onFinished) onFinished(rid, resp);
-        });
+            *last = resp.transport;
+            const QList<QMetaObject::Connection> own = std::exchange(*connections, {});
+            for (const QMetaObject::Connection &c : own) QObject::disconnect(c);
+            if (done) done(rid, resp);
+        }));
 
     mClient->sendChat(req.profile, req.messages, req.tools, req.options);
 }
 
+void AiLiveLlmTransport::dropConnections()
+{
+    for (const QMetaObject::Connection &c : std::exchange(*mConnections, {})) QObject::disconnect(c);
+}
+
 void AiLiveLlmTransport::cancel()
 {
+    dropConnections();
     if (mClient) {
         mClient->abort();
     }
