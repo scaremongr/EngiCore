@@ -545,7 +545,14 @@ function Test-AiCoreConfiguration {
             'testS602PdfLiveReloadPagesAndRegion',
             'testS602DwgLiveReloadLayoutsAndRegion',
             'testS602OfficeAndMarkdownPreview',
-            'testS602FollowsSessionArtifacts'
+            'testS602FollowsSessionArtifacts',
+            'testS603MeshImportObjStlJson',
+            'testS603MeshImportRejectsDamagedFiles',
+            'testS603ComponentTreeSoloAndDimensions',
+            'testS603SectionPlaneAxesAndInversion',
+            'testS603MeasureThreeD',
+            'testS603ClashPipeThroughBeam',
+            'testS603PreviewPaneStlLiveReload'
         )
         $workbenchLog = Join-Path $logs "${BuildDir}_workbench.txt"
         $workbenchProgram = Join-Path $build 'bin\Release\AiCoreWorkbenchTests.exe'

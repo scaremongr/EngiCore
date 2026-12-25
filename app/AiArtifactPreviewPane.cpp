@@ -531,8 +531,10 @@ AiArtifactPreviewPane::Kind AiArtifactPreviewPane::kindForFile(const QString &fi
         {QStringLiteral("txt"), Kind::Html},  {QStringLiteral("csv"), Kind::Html},
         {QStringLiteral("png"), Kind::Image}, {QStringLiteral("jpg"), Kind::Image},
         {QStringLiteral("jpeg"), Kind::Image}, {QStringLiteral("bmp"), Kind::Image},
-        {QStringLiteral("ifc"), Kind::Model3d}};
+        {QStringLiteral("ifc"), Kind::Model3d}, {QStringLiteral("obj"), Kind::Model3d},
+        {QStringLiteral("stl"), Kind::Model3d}};
     if (filePath.trimmed().isEmpty()) return Kind::None;
+    if (AiIfc3dScene::isMeshJsonFile(filePath)) return Kind::Model3d; // other JSON is project data
     return kKinds.value(QFileInfo(filePath).suffix().toLower(), Kind::Unsupported);
 }
 
@@ -822,18 +824,20 @@ void AiArtifactPreviewPane::loadModel3d(bool isRefresh)
     if (!mViewer) {
         mViewer = new AiIfc3dViewerWidget(mStack);
         mViewer->applyTheme(mDark);
+        mViewer->setCompactMode(true);
+        connect(mViewer, &AiIfc3dViewerWidget::sendClashToAgentRequested,
+                this, [this](const QString &summary, const QString &pngPath) {
+            emit promptRequested({mPath, pngPath}, summary + tr("\n\nПредложи, как устранить коллизию."));
+        });
         mStack->addWidget(mViewer);
     }
-    const AiIfc3dCamera cam = mViewer->camera();
     const QString stamp = fileStamp(mPath);
     QString err;
     LoadResult res;
-    res.ok = mViewer->loadIfcFile(mPath, &err);
+    const bool sameFile = mViewer->isLoaded() && QFileInfo(mViewer->currentFilePath()) == QFileInfo(mPath);
+    res.ok = isRefresh && sameFile ? mViewer->reloadModelFile(&err) : mViewer->loadModelFile(mPath, &err);
     res.error = err;
-    if (res.ok) {
-        mLoadedStamp = stamp;
-        if (isRefresh) mViewer->setCameraAngles(cam.yawDeg, cam.pitchDeg, cam.zoom);
-    }
+    if (res.ok) mLoadedStamp = stamp;
     applyResult(res, isRefresh);
     if (res.ok) mStack->setCurrentWidget(mViewer);
 }
