@@ -39,8 +39,8 @@
 | 2 | `W3-02` | `[x]` | `e59c9a2` | `W3-01` | Универсальная нормализация параметров, масштабов, профилей и очистка схем от мёртвых полей хоста |
 | 3 | `W3-03` | `[x]` | `dddbd55` | `W3-02` | Динамический системный промпт, живой cookbook `get_domain_guide(topic=...)`, семантика Economy/CLI |
 | 4 | `W3-04` | `[x]` | `1289e15` | `W3-02` | Устранение Catch-22 итеративной правки + `AiWorkspaceOverlay` для `Autonomous` и `PlanStaging` |
-| 5 | `W3-05` | `[~]` | — | `W3-03`, `W3-04` | Единый `AiAgentRunner`, авто-активация групп, честный `LoopGuard` и `VerificationLedger` |
-| 6 | `W3-06` | `[ ]` | — | `W3-05` | `EngineeringFactsLedger` при сжатии и пишущие субагенты (`delegate_engineering_task`) |
+| 5 | `W3-05` | `[x]` | `8f20fed` | `W3-03`, `W3-04` | Единый `AiAgentRunner`, авто-активация групп, честный `LoopGuard` и `VerificationLedger` |
+| 6 | `W3-06` | `[~]` | — | `W3-05` | `EngineeringFactsLedger` при сжатии и пишущие субагенты (`delegate_engineering_task`) |
 | 7 | `W3-07` | `[ ]` | — | `W3-05` | Полноценный универсальный MCP-сервер (`AiCoreCheck --mcp`) *(CI Gate после W3-07)* |
 | 8 | `W3-08` | `[ ]` | — | `W3-01` | Универсальные координатные привязки и выражения (`CoordinateAnchorResolver`) в `dwg_core` |
 | 9 | `W3-09` | `[ ]` | — | `W3-08` | Stateful-сессии `DwgEditSession`, кроссплатформенный демон и масштаб 50 000+ объектов |
