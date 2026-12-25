@@ -1,4 +1,5 @@
 #include "AiBimEngine.h"
+#include "AiAgentService.h"
 #include "AiExcelProEngine.h"
 #include "engineering/AiIfc2dSlicer.h"
 #include "engineering/AiIfc3dSceneRenderer.h"
@@ -1456,7 +1457,7 @@ QJsonObject AiBimEngine::sliceIfcToDwg(const QJsonObject &args)
     if (!lMode.isEmpty()) opts.layoutMode = lMode;
     const QString sFmt = args.value(QStringLiteral("sheet_format")).toString().trimmed();
     if (!sFmt.isEmpty()) opts.sheetFormat = sFmt;
-    opts.requestedScaleDenom = args.value(QStringLiteral("scale")).toDouble(0.0);
+    opts.requestedScaleDenom = AiAgentService::parseUniversalScaleDenominator(args.value(QStringLiteral("scale")), 0.0);
     opts.projectCode = args.value(QStringLiteral("project_code")).toString().trimmed();
     opts.projectName = args.value(QStringLiteral("project_name")).toString().trimmed();
     const QString stage = args.value(QStringLiteral("stage")).toString().trimmed();

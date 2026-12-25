@@ -104,7 +104,7 @@ namespace AiDwgCore.Diff
 
             var lay = SpatialIndexer.ResolveLayout(doc, layoutName);
             var cloudLayer = GostStandards.EnsureLayer(doc, layerName);
-            double scaleDenom = req.Value<double?>("scale_denominator") ?? (lay.IsPaperSpace ? 1.0 : 100.0);
+            double scaleDenom = GostStandards.ParseScaleDenominator(req["scale_denominator"] ?? req["scale"], lay.IsPaperSpace ? 1.0 : 100.0);
             double effScale = Math.Max(1.0, scaleDenom);
 
             double pad = req.Value<double?>("padding") ?? (4.5 * effScale);

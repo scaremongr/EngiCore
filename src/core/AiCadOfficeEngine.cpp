@@ -1,4 +1,5 @@
 #include "AiCadOfficeEngine.h"
+#include "AiAgentService.h"
 #include "AiDwgEngine.h"
 #include "AiExcelProEngine.h"
 #include "AiFileBoundaryPolicy.h"
@@ -9796,7 +9797,7 @@ QJsonObject AiCadOfficeEngine::buildCad3d(const QJsonObject &args)
     const QString stdProfile = args.value(QStringLiteral("standards_profile")).toString(QStringLiteral("RU_GOST")).trimmed();
     const QString layoutMode = args.value(QStringLiteral("layout_mode")).toString(QStringLiteral("single_sheet")).trimmed();
     const QString sheetFormat = args.value(QStringLiteral("sheet_format")).toString(QStringLiteral("AUTO")).trimmed();
-    const double scaleDenom = args.value(QStringLiteral("scale")).toDouble(0.0);
+    const double scaleDenom = AiAgentService::parseUniversalScaleDenominator(args.value(QStringLiteral("scale")), 0.0);
 
     QStringList dwgViews;
     if (args.contains(QStringLiteral("dwg_views"))) {

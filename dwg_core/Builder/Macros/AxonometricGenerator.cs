@@ -58,7 +58,7 @@ namespace AiDwgCore.Builder.Macros
             var created = new List<Entity>();
             if (doc == null || targetBlock == null || spec == null) return created;
 
-            double scale = Math.Max(1.0, spec.Value<double?>("scale") ?? modelScale);
+            double scale = Math.Max(1.0, GostStandards.ParseScaleDenominator(spec["scale"], modelScale));
             string unitsStr = (spec.Value<string>("units") ?? "mm").Trim().ToLowerInvariant();
             double coordMult = (unitsStr == "m" || unitsStr == "meters") ? 1000.0 : 1.0;
 

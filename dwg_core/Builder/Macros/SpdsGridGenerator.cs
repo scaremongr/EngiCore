@@ -38,7 +38,7 @@ namespace AiDwgCore.Builder.Macros
             var created = new List<Entity>();
             if (doc == null || targetBlock == null || spec == null) return created;
 
-            double scale = Math.Max(1.0, spec.Value<double?>("scale") ?? modelScale);
+            double scale = Math.Max(1.0, GostStandards.ParseScaleDenominator(spec["scale"], modelScale));
             var origin = PrimitiveBuilder.ParseXY(spec["origin"]);
             bool bothSides = spec.Value<bool?>("both_sides") ?? false;
             bool includeDims = spec.Value<bool?>("include_dimensions") ?? true;

@@ -145,18 +145,19 @@ namespace AiDwgCore.Core
         }
 
         /// <summary>
-        /// Parses GOST 2.302 scale specification ("1:100", "100", "1:50", "2:1", "0.01")
+        /// Parses drafting scale specification ("1:100", "1/100", "M 1:50", "100", "2:1", "0.01")
         /// into scale denominator M where 1 mm on paper = M units in ModelSpace.
         /// </summary>
         public static double ParseScaleDenominator(string scaleStr, double fallback = 100.0)
         {
             if (string.IsNullOrWhiteSpace(scaleStr)) return fallback;
-            var s = scaleStr.Trim().Replace("М", "").Replace("M", "").Trim();
-            int colon = s.IndexOf(':');
-            if (colon > 0)
+            var s = scaleStr.Trim().Replace("М", "").Replace("M", "").Replace("м", "").Replace("m", "").Trim();
+            int sep = s.IndexOf(':');
+            if (sep <= 0) sep = s.IndexOf('/');
+            if (sep > 0)
             {
-                if (double.TryParse(s.Substring(0, colon).Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double num) &&
-                    double.TryParse(s.Substring(colon + 1).Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double den) &&
+                if (double.TryParse(s.Substring(0, sep).Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double num) &&
+                    double.TryParse(s.Substring(sep + 1).Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double den) &&
                     num > 1e-9 && den > 1e-9)
                 {
                     return den / num;
@@ -164,11 +165,28 @@ namespace AiDwgCore.Core
             }
             if (double.TryParse(s.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double val) && val > 1e-9)
             {
-                // If user passed 0.01 meaning 1:100, invert; if >= 0.5 treat as denominator
+                // If user passed 0.01 meaning 1:100, invert; if >= 0.2 treat as denominator (supports 2:1 = 0.5, 5:1 = 0.2)
                 if (val < 0.2) return 1.0 / val;
                 return val;
             }
             return fallback;
+        }
+
+        /// <summary>
+        /// Parses a JSON scale token (string like "1:100" / "2:1" / "1/50" or numeric 100 / 0.5 / 0.01).
+        /// </summary>
+        public static double ParseScaleDenominator(Newtonsoft.Json.Linq.JToken token, double fallback = 100.0)
+        {
+            if (token == null || token.Type == Newtonsoft.Json.Linq.JTokenType.Null || token.Type == Newtonsoft.Json.Linq.JTokenType.Undefined)
+                return fallback;
+            if (token.Type == Newtonsoft.Json.Linq.JTokenType.Integer || token.Type == Newtonsoft.Json.Linq.JTokenType.Float)
+            {
+                double val = (double)token;
+                if (double.IsNaN(val) || double.IsInfinity(val) || val <= 1e-9)
+                    return fallback;
+                return val < 0.2 ? 1.0 / val : val;
+            }
+            return ParseScaleDenominator(token.ToString(), fallback);
         }
 
         public static string FormatScaleLabel(double denom)

@@ -124,11 +124,34 @@ public:
                                                     const QStringList &attachedExtensions = QStringList());
     static QSet<QString> groupsContainingTool(const QString &toolName);
 
+    /// Result of validating top-level argument keys against a tool's schema properties.
+    struct AiUnknownArgsValidation {
+        bool ok = true;
+        QStringList unknownKeys;
+        QJsonObject suggestions;
+        QString error;
+    };
+
+    /// Parses universal drafting scale representations ("1:100", "М 1:50", "1/100", "2:1", "100", 100, 0.01)
+    /// into a scale denominator M where 1 mm on paper = M model units. Returns `fallback` on invalid input.
+    static double parseUniversalScaleDenominator(const QJsonValue &val,
+                                                 double fallback = 0.0,
+                                                 bool *okOut = nullptr);
+
+    /// Formats a positive scale denominator as a standard ratio label ("1:100", "2:1", "1:2.5").
+    static QString formatUniversalScaleLabel(double denom);
+
     /// Normalizes common LLM argument mistakes (JSON-encoded strings for object/array, string numbers/booleans,
-    /// and safe parameter name aliases like path->file_path, sheet_name->sheet, doc_id->plot_id).
+    /// and safe parameter name aliases like path->file_path, output_path->output_*, sheet_name->sheet, doc_id->plot_id).
     static QJsonObject normalizeToolArguments(const QString &toolName,
                                               const QJsonObject &rawArgs,
                                               QStringList *notesOut = nullptr);
+
+    /// Validates top-level argument keys against the tool's schema properties (ignoring internal '_' keys and run_id).
+    /// Unknown keys produce an actionable self-correction error with Levenshtein suggestions.
+    static AiUnknownArgsValidation validateTopLevelArguments(const QString &toolName,
+                                                             const QJsonObject &normalizedArgs,
+                                                             const QJsonObject &inputSchema = QJsonObject());
 
     /// Returns up to `maxSuggestions` closest registered tool names by edit distance + substring match.
     static QStringList suggestSimilarToolNames(const QString &unknownName, int maxSuggestions = 3);

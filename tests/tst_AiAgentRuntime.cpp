@@ -2036,7 +2036,7 @@ void tst_AiAgentRuntime::testP02DeliveryStatusesPerTargetLedgerStalePdfAndZeroLi
             QStringLiteral("edit_excel_document"),
             QJsonObject{{QStringLiteral("file_path"), tmp.filePath(QStringLiteral("nonexistent.xlsx"))},
                         {QStringLiteral("output_path"), badOut},
-                        {QStringLiteral("operations"), QJsonArray{}}},
+                        {QStringLiteral("edit_cells"), QJsonArray{}}},
             false, QString()
         };
         AiAgentRunnerDeps deps;

@@ -36,7 +36,7 @@ namespace AiDwgCore.Builder.Macros
             var created = new List<Entity>();
             if (doc == null || targetBlock == null || spec == null) return created;
 
-            double effScale = Math.Max(1.0, spec.Value<double?>("scale") ?? modelScale);
+            double effScale = Math.Max(1.0, GostStandards.ParseScaleDenominator(spec["scale"], modelScale));
             var rawPts = PrimitiveBuilder.ParsePointList(spec["centerline"] ?? spec["points"] ?? spec["axis"]);
             if (rawPts.Count < 2)
             {
@@ -404,7 +404,7 @@ namespace AiDwgCore.Builder.Macros
             var created = new List<Entity>();
             if (doc == null || targetBlock == null || spec == null) return created;
 
-            double effScale = Math.Max(1.0, spec.Value<double?>("scale") ?? modelScale);
+            double effScale = Math.Max(1.0, GostStandards.ParseScaleDenominator(spec["scale"], modelScale));
             string mark = (spec.Value<string>("mark") ?? spec.Value<string>("name") ?? "ФМ-1").Trim();
             double span = PrimitiveBuilder.ToDouble(spec["span_mm"] ?? spec["span"], 18000.0);
             double hBase = PrimitiveBuilder.ToDouble(spec["height_mm"] ?? spec["height"], 2200.0);

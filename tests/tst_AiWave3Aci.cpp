@@ -1,11 +1,16 @@
+#include "AiAgentService.h"
 #include "AiDwgEngine.h"
+#include "AiHostBridge.h"
 #include "AiTestFixtures.h"
+#include "runtime/AiToolCatalog.h"
 
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QSet>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
@@ -128,6 +133,10 @@ private slots:
     void testW301BuildParityAndRepoListsValid();
     void testW301BuildParityDetectsMissingEntry();
     void testW301Wave3HarnessDwgCoreAndTempIsolation();
+    void testW302OutputAndInputPathAliasesAcrossAllToolGroups();
+    void testW302UniversalScaleAndProfileNormalization();
+    void testW302StandaloneStripsHostDbFieldsAndCustomHostKeepsThem();
+    void testW302UnknownArgumentDiagnosticsAndLevenshteinSuggestions();
 };
 
 void tst_AiWave3Aci::testW301BuildParityAndRepoListsValid()
@@ -235,6 +244,290 @@ void tst_AiWave3Aci::testW301Wave3HarnessDwgCoreAndTempIsolation()
     QVERIFY(snap.exists);
     QVERIFY(snap.size > 0);
     QVERIFY(!snap.sha256.isEmpty());
+}
+
+void tst_AiWave3Aci::testW302OutputAndInputPathAliasesAcrossAllToolGroups()
+{
+    auto norm = [](const QString &tool, const QJsonObject &args) {
+        return AiAgentService::normalizeToolArguments(tool, args);
+    };
+
+    // 1. output_path routes to every specialized output key
+    QCOMPARE(norm(QStringLiteral("publish_dwg_album"), {{"output_path", "/tmp/alb.pdf"}})
+                 .value(QStringLiteral("output_pdf")).toString(),
+             QStringLiteral("/tmp/alb.pdf"));
+    QCOMPARE(norm(QStringLiteral("publish_dwg_album"), {{"output_path", "/tmp/alb_dir"}})
+                 .value(QStringLiteral("output_dir")).toString(),
+             QStringLiteral("/tmp/alb_dir"));
+    QCOMPARE(norm(QStringLiteral("coordinate_project_drawings"), {{"output_path", "/tmp/coord.dwg"}})
+                 .value(QStringLiteral("output_dwg")).toString(),
+             QStringLiteral("/tmp/coord.dwg"));
+    QCOMPARE(norm(QStringLiteral("analyze_mep_network"), {{"output_path", "/tmp/mep.dwg"}})
+                 .value(QStringLiteral("output_annotated_dwg")).toString(),
+             QStringLiteral("/tmp/mep.dwg"));
+    QCOMPARE(norm(QStringLiteral("diff_dwg_drawings"), {{"output_path", "/tmp/diff.dwg"}})
+                 .value(QStringLiteral("output_revcloud_path")).toString(),
+             QStringLiteral("/tmp/diff.dwg"));
+    QCOMPARE(norm(QStringLiteral("extract_ifc_boq"), {{"output_path", "/tmp/boq.xlsx"}})
+                 .value(QStringLiteral("output_xlsx")).toString(),
+             QStringLiteral("/tmp/boq.xlsx"));
+    QCOMPARE(norm(QStringLiteral("audit_ifc_model"), {{"output_path", "/tmp/audit.xlsx"}})
+                 .value(QStringLiteral("export_report_xlsx")).toString(),
+             QStringLiteral("/tmp/audit.xlsx"));
+    QCOMPARE(norm(QStringLiteral("extract_dwg_boq"), {{"output_path", "/tmp/spec.dwg"}})
+                 .value(QStringLiteral("output_spec_dwg")).toString(),
+             QStringLiteral("/tmp/spec.dwg"));
+    QCOMPARE(norm(QStringLiteral("package_dwg_etransmit"), {{"output_path", "/tmp/pkg.zip"}})
+                 .value(QStringLiteral("output_zip_path")).toString(),
+             QStringLiteral("/tmp/pkg.zip"));
+    QCOMPARE(norm(QStringLiteral("extract_dwg_data"), {{"output_path", "/tmp/data.csv"}})
+                 .value(QStringLiteral("output_csv_path")).toString(),
+             QStringLiteral("/tmp/data.csv"));
+    QCOMPARE(norm(QStringLiteral("extract_dwg_data"), {{"output_path", "/tmp/data.json"}})
+                 .value(QStringLiteral("output_json_path")).toString(),
+             QStringLiteral("/tmp/data.json"));
+    QCOMPARE(norm(QStringLiteral("build_cad_3d"), {{"output_path", "/tmp/out3d"}})
+                 .value(QStringLiteral("output_dir")).toString(),
+             QStringLiteral("/tmp/out3d"));
+
+    // 2. Reverse output aliasing
+    QCOMPARE(norm(QStringLiteral("build_dwg_drawing"), {{"output_dwg", "/tmp/plan.dwg"}})
+                 .value(QStringLiteral("output_path")).toString(),
+             QStringLiteral("/tmp/plan.dwg"));
+    QCOMPARE(norm(QStringLiteral("build_excel_pro"), {{"output_xlsx", "/tmp/spec.xlsx"}})
+                 .value(QStringLiteral("output_path")).toString(),
+             QStringLiteral("/tmp/spec.xlsx"));
+
+    // 3. Diff/compare old/new input path aliasing
+    const QJsonObject cmpNorm = norm(QStringLiteral("compare_document_versions"),
+                                     {{"old_file_path", "a.dwg"}, {"new_file_path", "b.dwg"}});
+    QCOMPARE(cmpNorm.value(QStringLiteral("file_path_old")).toString(), QStringLiteral("a.dwg"));
+    QCOMPARE(cmpNorm.value(QStringLiteral("file_path_new")).toString(), QStringLiteral("b.dwg"));
+    QVERIFY(!cmpNorm.contains(QStringLiteral("old_file_path")));
+
+    const QJsonObject diffNorm = norm(QStringLiteral("diff_dwg_drawings"),
+                                      {{"old_file_path", "v1.dwg"}, {"new_file_path", "v2.dwg"}});
+    QCOMPARE(diffNorm.value(QStringLiteral("file_old")).toString(), QStringLiteral("v1.dwg"));
+    QCOMPARE(diffNorm.value(QStringLiteral("file_new")).toString(), QStringLiteral("v2.dwg"));
+
+    const QJsonObject redlineNorm = norm(QStringLiteral("generate_word_redline"),
+                                         {{"file_path_old", "r1.docx"}, {"file_path_new", "r2.docx"}});
+    QCOMPARE(redlineNorm.value(QStringLiteral("old_file_path")).toString(), QStringLiteral("r1.docx"));
+    QCOMPARE(redlineNorm.value(QStringLiteral("new_file_path")).toString(), QStringLiteral("r2.docx"));
+
+    // 4. files[] string-array and object-array normalization + anyOf schema validity
+    const QJsonObject iulNorm = norm(QStringLiteral("generate_iul_docx"),
+                                     {{"files", QJsonArray{QStringLiteral("a.pdf")}}});
+    QCOMPARE(iulNorm.value(QStringLiteral("files")).toArray().at(0).toObject().value(QStringLiteral("file_path")).toString(),
+             QStringLiteral("a.pdf"));
+
+    const QJsonObject iulSingle = norm(QStringLiteral("generate_iul_docx"),
+                                       {{"file_path", "single.pdf"}});
+    QVERIFY(!iulSingle.contains(QStringLiteral("file_path")));
+    QCOMPARE(iulSingle.value(QStringLiteral("files")).toArray().at(0).toObject().value(QStringLiteral("file_path")).toString(),
+             QStringLiteral("single.pdf"));
+
+    const QJsonObject auditNorm = norm(QStringLiteral("audit_project_consistency"),
+                                       {{"files", QJsonArray{QStringLiteral("p.dwg")}}});
+    QCOMPARE(auditNorm.value(QStringLiteral("files")).toArray().at(0).toObject().value(QStringLiteral("file_path")).toString(),
+             QStringLiteral("p.dwg"));
+
+    const QJsonObject boqNorm = norm(QStringLiteral("extract_dwg_boq"),
+                                     {{"files", QJsonArray{QJsonObject{{"file_path", "b.dwg"}}}}});
+    QCOMPARE(boqNorm.value(QStringLiteral("files")).toArray().at(0).toString(), QStringLiteral("b.dwg"));
+
+    AiAgentService svc;
+    const QList<AiProviderSchemaIssue> issues = AiToolCatalog::lintProviderSchemas(svc.toolDefinitions());
+    QVERIFY2(issues.isEmpty(), qPrintable(issues.isEmpty() ? QString() : issues.first().message));
+}
+
+void tst_AiWave3Aci::testW302UniversalScaleAndProfileNormalization()
+{
+    bool ok = false;
+    QVERIFY(qAbs(AiAgentService::parseUniversalScaleDenominator(QStringLiteral("1:100"), -1.0, &ok) - 100.0) < 1e-6);
+    QVERIFY(ok);
+    QVERIFY(qAbs(AiAgentService::parseUniversalScaleDenominator(QStringLiteral("2:1"), -1.0, &ok) - 0.5) < 1e-6);
+    QVERIFY(ok);
+    QVERIFY(qAbs(AiAgentService::parseUniversalScaleDenominator(QStringLiteral("5:1"), -1.0, &ok) - 0.2) < 1e-6);
+    QVERIFY(ok);
+    QVERIFY(qAbs(AiAgentService::parseUniversalScaleDenominator(QStringLiteral("100"), -1.0, &ok) - 100.0) < 1e-6);
+    QVERIFY(ok);
+    QVERIFY(qAbs(AiAgentService::parseUniversalScaleDenominator(100.0, -1.0, &ok) - 100.0) < 1e-6);
+    QVERIFY(ok);
+    QVERIFY(qAbs(AiAgentService::parseUniversalScaleDenominator(QStringLiteral("М 1:50"), -1.0, &ok) - 50.0) < 1e-6);
+    QVERIFY(ok);
+    QVERIFY(qAbs(AiAgentService::parseUniversalScaleDenominator(QStringLiteral("1/25"), -1.0, &ok) - 25.0) < 1e-6);
+    QVERIFY(ok);
+    QVERIFY(qAbs(AiAgentService::parseUniversalScaleDenominator(0.01, -1.0, &ok) - 100.0) < 1e-6);
+    QVERIFY(ok);
+
+    // Invalid scale inputs
+    for (const QJsonValue &bad : QList<QJsonValue>{QStringLiteral("abc"), QStringLiteral("-5"), QStringLiteral("1:0"), QString()}) {
+        ok = true;
+        QCOMPARE(AiAgentService::parseUniversalScaleDenominator(bad, 42.0, &ok), 42.0);
+        QVERIFY(!ok);
+    }
+
+    // Coercion in normalizeToolArguments (string -> number and number -> string)
+    const QJsonObject sliceNorm = AiAgentService::normalizeToolArguments(
+        QStringLiteral("slice_ifc_to_dwg"), {{"scale", "1:100"}});
+    QVERIFY(sliceNorm.value(QStringLiteral("scale")).isDouble());
+    QVERIFY(qAbs(sliceNorm.value(QStringLiteral("scale")).toDouble() - 100.0) < 1e-6);
+
+    const QJsonObject cad3dNorm = AiAgentService::normalizeToolArguments(
+        QStringLiteral("build_cad_3d"), {{"scale", "2:1"}});
+    QVERIFY(cad3dNorm.value(QStringLiteral("scale")).isDouble());
+    QVERIFY(qAbs(cad3dNorm.value(QStringLiteral("scale")).toDouble() - 0.5) < 1e-6);
+
+    const QJsonObject diffScaleNorm = AiAgentService::normalizeToolArguments(
+        QStringLiteral("diff_dwg_drawings"), {{"scale", "1:50"}});
+    QVERIFY(qAbs(diffScaleNorm.value(QStringLiteral("scale_denominator")).toDouble() - 50.0) < 1e-6);
+
+    const QJsonObject buildScale50 = AiAgentService::normalizeToolArguments(
+        QStringLiteral("build_dwg_drawing"), {{"scale", 50}});
+    QCOMPARE(buildScale50.value(QStringLiteral("scale")).toString(), QStringLiteral("1:50"));
+
+    const QJsonObject modScale2x = AiAgentService::normalizeToolArguments(
+        QStringLiteral("modify_dwg_geometry"), {{"scale", 0.5}});
+    QCOMPARE(modScale2x.value(QStringLiteral("scale")).toString(), QStringLiteral("2:1"));
+
+    // Bidirectional standard_profile <-> standards_profile + ISO_GENERIC -> ISO_5457
+    const QJsonObject buildProf = AiAgentService::normalizeToolArguments(
+        QStringLiteral("build_dwg_drawing"), {{"standards_profile", "ISO_GENERIC"}});
+    QCOMPARE(buildProf.value(QStringLiteral("standard_profile")).toString(), QStringLiteral("ISO_5457"));
+    QVERIFY(!buildProf.contains(QStringLiteral("standards_profile")));
+
+    const QJsonObject sliceProf = AiAgentService::normalizeToolArguments(
+        QStringLiteral("slice_ifc_to_dwg"), {{"standard_profile", "ISO_GENERIC"}});
+    QCOMPARE(sliceProf.value(QStringLiteral("standards_profile")).toString(), QStringLiteral("ISO_5457"));
+
+    const QJsonObject bogusProf = AiAgentService::normalizeToolArguments(
+        QStringLiteral("build_dwg_drawing"), {{"standard_profile", "BOGUS_STD"}});
+    QCOMPARE(bogusProf.value(QStringLiteral("standard_profile")).toString(), QStringLiteral("BOGUS_STD"));
+}
+
+void tst_AiWave3Aci::testW302StandaloneStripsHostDbFieldsAndCustomHostKeepsThem()
+{
+    AiHostRegistry::setHost(nullptr);
+    QVERIFY(!AiHostRegistry::hasCustomHost());
+
+    AiAgentService svc;
+    const QJsonArray standaloneDefs = svc.openAiToolDefinitions(false, AiToolScope::All);
+    const QJsonArray standaloneGroupDefs = svc.openAiToolDefinitionsForGroups(
+        false, {QStringLiteral("dwg_edit"), QStringLiteral("word"), QStringLiteral("excel")});
+    const qsizetype standaloneBytes = QJsonDocument(standaloneDefs).toJson(QJsonDocument::Compact).size();
+
+    auto findProps = [](const QJsonArray &defs, const QString &toolName) -> QJsonObject {
+        for (const QJsonValue &v : defs) {
+            const QJsonObject fn = v.toObject().value(QStringLiteral("function")).toObject();
+            if (fn.value(QStringLiteral("name")).toString() == toolName) {
+                return fn.value(QStringLiteral("parameters")).toObject().value(QStringLiteral("properties")).toObject();
+            }
+        }
+        return {};
+    };
+
+    const QStringList forbiddenInStandalone = {
+        QStringLiteral("plot_id"), QStringLiteral("plot_id_old"), QStringLiteral("plot_id_new"),
+        QStringLiteral("plot_ids"), QStringLiteral("save_as_new_version"), QStringLiteral("target_project_id"),
+        QStringLiteral("type_id"), QStringLiteral("tree_leaf_name"), QStringLiteral("version_comment")
+    };
+    for (const QJsonValue &v : standaloneDefs) {
+        const QJsonObject fn = v.toObject().value(QStringLiteral("function")).toObject();
+        const QString tn = fn.value(QStringLiteral("name")).toString();
+        const QJsonObject props = fn.value(QStringLiteral("parameters")).toObject().value(QStringLiteral("properties")).toObject();
+        for (const QString &fk : forbiddenInStandalone) {
+            QVERIFY2(!props.contains(fk), qPrintable(QStringLiteral("Standalone tool %1 leaked host key %2").arg(tn, fk)));
+        }
+        if (props.contains(QStringLiteral("project_id"))) {
+            QVERIFY2(props.value(QStringLiteral("project_id")).toObject().value(QStringLiteral("type")).toString() != QLatin1String("integer"),
+                     qPrintable(QStringLiteral("Standalone tool %1 leaked integer project_id").arg(tn)));
+        }
+    }
+    // Group definitions also strip plot_id
+    QVERIFY(!findProps(standaloneGroupDefs, QStringLiteral("edit_dwg_attributes")).contains(QStringLiteral("plot_id")));
+    // Nested drawings[] / files[] must also not expose plot_id in standalone
+    const QJsonObject coordDrawings = findProps(standaloneDefs, QStringLiteral("coordinate_project_drawings"))
+                                          .value(QStringLiteral("drawings")).toObject()
+                                          .value(QStringLiteral("items")).toObject()
+                                          .value(QStringLiteral("properties")).toObject();
+    QVERIFY(!coordDrawings.contains(QStringLiteral("plot_id")));
+    // String project_id on extract_twin_from_dwg MUST remain!
+    QVERIFY(findProps(standaloneDefs, QStringLiteral("extract_twin_from_dwg")).contains(QStringLiteral("project_id")));
+
+    // Register custom mock host -> all host-DB fields must reappear!
+    class MockDmsHost final : public IAiHostBridge {};
+    MockDmsHost mockHost;
+    AiHostRegistry::setHost(&mockHost);
+    auto restoreHost = qScopeGuard([]() { AiHostRegistry::setHost(nullptr); });
+    QVERIFY(AiHostRegistry::hasCustomHost());
+
+    const QJsonArray hostDefs = svc.openAiToolDefinitions(false, AiToolScope::All);
+    const qsizetype hostBytes = QJsonDocument(hostDefs).toJson(QJsonDocument::Compact).size();
+    const QJsonObject editAttrsHost = findProps(hostDefs, QStringLiteral("edit_dwg_attributes"));
+    QVERIFY(editAttrsHost.contains(QStringLiteral("plot_id")));
+    QVERIFY(editAttrsHost.contains(QStringLiteral("save_as_new_version")));
+    QVERIFY(editAttrsHost.contains(QStringLiteral("target_project_id")));
+    QVERIFY(editAttrsHost.contains(QStringLiteral("type_id")));
+    QVERIFY(editAttrsHost.contains(QStringLiteral("tree_leaf_name")));
+    QVERIFY2(hostBytes - standaloneBytes >= 15000,
+             qPrintable(QStringLiteral("Expected >=15KB schema savings in standalone, got host=%1 standalone=%2")
+                            .arg(hostBytes).arg(standaloneBytes)));
+}
+
+void tst_AiWave3Aci::testW302UnknownArgumentDiagnosticsAndLevenshteinSuggestions()
+{
+    AiHostRegistry::setHost(nullptr);
+    AiAgentService svc;
+    AiToolCatalog catalog(&svc);
+
+    // 1. Positive path: valid args + reserved internal keys pass
+    const auto okCheck = AiAgentService::validateTopLevelArguments(
+        QStringLiteral("build_dwg_drawing"),
+        {{"output_path", "/tmp/x.dwg"}, {"scale", "1:100"}, {"_workspace_output_root", "/tmp"}});
+    QVERIFY2(okCheck.ok, qPrintable(okCheck.error));
+
+    // 2. Typo keys fail with Levenshtein suggestions in AiToolCatalog
+    const auto typoOut = catalog.validateInvocation(
+        QStringLiteral("build_dwg_drawing"),
+        {{"outpt_path", "/tmp/x.dwg"}},
+        AiToolScope::All,
+        {});
+    QVERIFY(!typoOut.ok);
+    QCOMPARE(typoOut.denialCode, QStringLiteral("unknown_argument"));
+    QVERIFY2(typoOut.error.contains(QStringLiteral("output_path")), qPrintable(typoOut.error));
+
+    // 3. Typo keys fail cleanly in AiAgentService::executeTool too
+    const QJsonObject execTypo = svc.executeTool(
+        QStringLiteral("inspect_dwg"),
+        {{"fiel_path", "/tmp/nonexistent.dwg"}});
+    QCOMPARE(execTypo.value(QStringLiteral("ok")).toBool(true), false);
+    QCOMPARE(execTypo.value(QStringLiteral("denial_code")).toString(), QStringLiteral("unknown_argument"));
+    const QJsonArray sugg = execTypo.value(QStringLiteral("suggestions")).toObject().value(QStringLiteral("fiel_path")).toArray();
+    QVERIFY2(sugg.contains(QStringLiteral("file_path")), qPrintable(execTypo.value(QStringLiteral("error")).toString()));
+
+    const auto scaleTypo = AiAgentService::validateTopLevelArguments(
+        QStringLiteral("build_dwg_drawing"),
+        {{"scael", "1:50"}});
+    QVERIFY(!scaleTypo.ok);
+    QVERIFY(scaleTypo.suggestions.value(QStringLiteral("scael")).toArray().contains(QStringLiteral("scale")));
+
+    // 4. Standalone must NOT suggest hidden plot_id; custom host CAN suggest plot_id
+    const auto standalonePlotTypo = AiAgentService::validateTopLevelArguments(
+        QStringLiteral("inspect_dwg"),
+        {{"plot_di", 123}});
+    QVERIFY(!standalonePlotTypo.ok);
+    QVERIFY(!standalonePlotTypo.suggestions.value(QStringLiteral("plot_di")).toArray().contains(QStringLiteral("plot_id")));
+
+    class MockDmsHost2 final : public IAiHostBridge {};
+    MockDmsHost2 mockHost;
+    AiHostRegistry::setHost(&mockHost);
+    auto restoreHost = qScopeGuard([]() { AiHostRegistry::setHost(nullptr); });
+    const auto hostPlotTypo = AiAgentService::validateTopLevelArguments(
+        QStringLiteral("inspect_dwg"),
+        {{"plot_di", 123}});
+    QVERIFY(!hostPlotTypo.ok);
+    QVERIFY(hostPlotTypo.suggestions.value(QStringLiteral("plot_di")).toArray().contains(QStringLiteral("plot_id")));
 }
 
 QTEST_MAIN(tst_AiWave3Aci)

@@ -61,7 +61,7 @@ namespace AiDwgCore.Builder.Macros
             if (doc == null || targetBlock == null || spec == null) return created;
 
             // Schematics per GOST 2.702 / 21.613 honor explicit spec["scale"] or inherited modelScale (default 1.0)
-            double scale = Math.Max(0.2, spec.Value<double?>("scale") ?? (modelScale > 0.1 ? modelScale : 1.0));
+            double scale = Math.Max(0.2, GostStandards.ParseScaleDenominator(spec["scale"], modelScale > 0.1 ? modelScale : 1.0));
             var origin = PrimitiveBuilder.ParseXY(spec["origin"]);
             double colStep = PrimitiveBuilder.ToDouble(spec["col_spacing"], 55.0 * scale);
             double rowStep = PrimitiveBuilder.ToDouble(spec["row_spacing"], 42.0 * scale);
