@@ -707,7 +707,7 @@ private:
     AiAgentTelemetryBar *mAgentTelemetryBar = nullptr;
     std::shared_ptr<int> mRunnerObserverLifetime = std::make_shared<int>(1);
     bool mUseCoreAgentRunner = true;
-    bool mForceCoreRunnerOnLiveChat = false;
+    bool mForceCoreRunnerOnLiveChat = true;
     bool mCoreRunnerOwnsLiveClient = false;
     bool mIgnoreNextRunnerCancelNote = false;
     std::shared_ptr<IAiModelTransport> mCustomCoreTransport;

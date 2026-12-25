@@ -858,12 +858,28 @@ void AiAgentRunner::finalizeVerificationFailure(const QString &stepId)
 {
     mLastError = QStringLiteral("Не все правки прошли проверку (%1 ошибок): нельзя объявить успех.")
                      .arg(mVerificationLedger.failedRecords().size());
-    mDeliveryStatus = mVerificationLedger.hasAnyVerified()
-        ? AiRunDeliveryStatus::PartialResult
-        : AiRunDeliveryStatus::Error;
+    mDeliveryStatus = AiTargetVerificationLedger::classifyDeliveryStatus(
+        mVerificationLedger,
+        !mFinalAnswer.trimmed().isEmpty(),
+        false,
+        hasStagedPlan(),
+        mHadAnyMutationAttempt,
+        false,
+        &mLastDeliveryReason);
+    if (mDeliveryStatus != AiRunDeliveryStatus::PartialResult && mDeliveryStatus != AiRunDeliveryStatus::Error) {
+        mDeliveryStatus = mVerificationLedger.hasAnyVerified()
+            ? AiRunDeliveryStatus::PartialResult
+            : AiRunDeliveryStatus::Error;
+    }
+    if (mLastDeliveryReason.isEmpty()) {
+        mLastDeliveryReason = mLastError;
+    }
     mDecisions.append(QStringLiteral("edit_self_verification_blocked"));
-    transitionTo(AiAgentRunState::Failed, QStringLiteral("edit_verification_failed"), stepId,
-                 mVerificationLedger.toJson());
+    QJsonObject payload = mVerificationLedger.toJson();
+    payload.insert(QStringLiteral("error"), mLastError);
+    payload.insert(QStringLiteral("delivery_status"), aiRunDeliveryStatusToString(mDeliveryStatus));
+    payload.insert(QStringLiteral("delivery_reason"), mLastDeliveryReason);
+    transitionTo(AiAgentRunState::Failed, QStringLiteral("edit_verification_failed"), stepId, payload);
 }
 
 void AiAgentRunner::handleModelResponse(const QString &responseId,
@@ -901,10 +917,13 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
         }
         mLastError = QStringLiteral("Обнаружено повторное зацикливание рассуждений модели (CoT loop).");
         mDeliveryStatus = AiRunDeliveryStatus::Error;
+        mLastDeliveryReason = QStringLiteral("reasoning_loop_detected");
         mDecisions.append(QStringLiteral("reasoning_loop_detected"));
         transitionTo(AiAgentRunState::Failed, QStringLiteral("reasoning_loop_detected"), stepId,
                      QJsonObject{{QStringLiteral("error"), mLastError},
-                                 {QStringLiteral("recoveries"), mCotLoopRecoveries}});
+                                 {QStringLiteral("recoveries"), mCotLoopRecoveries},
+                                 {QStringLiteral("delivery_status"), aiRunDeliveryStatusToString(mDeliveryStatus)},
+                                 {QStringLiteral("delivery_reason"), mLastDeliveryReason}});
         return;
     }
 
@@ -1160,9 +1179,12 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
         if (resp.content.trimmed().isEmpty() && !mVerificationLedger.hasAnyVerified() && !hasStagedPlan()) {
             mLastError = QStringLiteral("Пустая выдача: модель вернула пустой ответ без подтверждённых результатов.");
             mDeliveryStatus = AiRunDeliveryStatus::Error;
+            mLastDeliveryReason = QStringLiteral("empty_output_rejected");
             mDecisions.append(QStringLiteral("empty_output_rejected"));
             transitionTo(AiAgentRunState::Failed, QStringLiteral("empty_output"), stepId,
-                         QJsonObject{{QStringLiteral("error"), mLastError}});
+                         QJsonObject{{QStringLiteral("error"), mLastError},
+                                     {QStringLiteral("delivery_status"), aiRunDeliveryStatusToString(mDeliveryStatus)},
+                                     {QStringLiteral("delivery_reason"), mLastDeliveryReason}});
             return;
         }
         // Re-check policy BEFORE delivering final answer (catches policy tightening during execution!)
@@ -1173,18 +1195,21 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
             mConfig.systemPrompt, resolveToolsForRequest(), mMessages, mConfig.contextWindowTokens);
         emitEvent(QStringLiteral("context_budget_updated"), stepId, mLastMeasuredBudget.toJson());
         mFinalAnswer = resp.content;
+        mVerificationLedger.refreshStaleness();
         mDeliveryStatus = AiTargetVerificationLedger::classifyDeliveryStatus(
             mVerificationLedger,
             !mFinalAnswer.trimmed().isEmpty(),
             false,
             hasStagedPlan(),
             mHadAnyMutationAttempt,
-            false);
+            false,
+            &mLastDeliveryReason);
         mDecisions.append(QStringLiteral("final_answer"));
         transitionTo(AiAgentRunState::Completed, QStringLiteral("completed"), stepId,
                      QJsonObject{{QStringLiteral("content"), mFinalAnswer},
                                  {QStringLiteral("reasoning"), resp.reasoning},
-                                 {QStringLiteral("delivery_status"), aiRunDeliveryStatusToString(mDeliveryStatus)}});
+                                 {QStringLiteral("delivery_status"), aiRunDeliveryStatusToString(mDeliveryStatus)},
+                                 {QStringLiteral("delivery_reason"), mLastDeliveryReason}});
         return;
     }
 
@@ -1213,6 +1238,8 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
                         if (!s.isEmpty()) mPendingOptions << s;
                     }
                     mDecisions.append(QStringLiteral("waiting_input:%1").arg(mPendingQuestion.left(64)));
+                    mDeliveryStatus = AiRunDeliveryStatus::Waiting;
+                    mLastDeliveryReason = QStringLiteral("waiting_for_user_input");
                     ++mStepCount;
                     transitionTo(AiAgentRunState::WaitingInput, QStringLiteral("waiting_input"), stepId,
                                  QJsonObject{{QStringLiteral("question"), mPendingQuestion},
@@ -1681,7 +1708,7 @@ void AiAgentRunner::finishExecutedToolRecord(const AiToolCall &tc,
         }
     }
 
-    emitEvent(QStringLiteral("tool_executed"), stepId, QJsonObject{
+    QJsonObject toolExecEv{
         {QStringLiteral("tool"), tc.name},
         {QStringLiteral("args"), normArgs},
         {QStringLiteral("raw_args"), tc.arguments},
@@ -1693,7 +1720,11 @@ void AiAgentRunner::finishExecutedToolRecord(const AiToolCall &tc,
         {QStringLiteral("error"), rec.error},
         {QStringLiteral("normalization_notes"), QJsonArray::fromStringList(normalizationNotes)},
         {QStringLiteral("duration_ms"), elapsedMs}
-    });
+    };
+    if (!extractedVisionImages.isEmpty()) {
+        toolExecEv.insert(QStringLiteral("vision_images"), extractedVisionImages);
+    }
+    emitEvent(QStringLiteral("tool_executed"), stepId, toolExecEv);
 
     // Wrap tool response strictly as untrusted tool payload (prompt-injection in documents stays passive data)
     // and strip raw base64 _vision_images so image payloads never bloat LLM text token usage.

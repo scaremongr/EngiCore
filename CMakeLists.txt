@@ -572,6 +572,24 @@ if(AICORE_BUILD_TESTS)
         add_dependencies(AiCoreWave3Tests AiCoreCheck)
     endif()
 
+    add_executable(AiCoreWave4Tests
+        tests/tst_AiWave4Product.cpp
+        tests/AiTestFixtures.h
+        tests/AiTestFixtures.cpp
+    )
+    target_link_libraries(AiCoreWave4Tests PRIVATE AiCore::Core Qt6::Test Qt6::Xml Qt6::Sql Qt6::Network Qt6::Pdf)
+    if(AICORE_BUILD_UI)
+        target_link_libraries(AiCoreWave4Tests PRIVATE AiCore::Ui Qt6::Widgets)
+        target_compile_definitions(AiCoreWave4Tests PRIVATE AICORE_HAS_UI=1)
+    endif()
+    if(MSVC)
+        target_compile_options(AiCoreWave4Tests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
+    endif()
+    add_test(NAME AiCoreWave4Tests COMMAND AiCoreWave4Tests -v1 -o -,txt)
+    if(TARGET AiCoreCheck)
+        add_dependencies(AiCoreWave4Tests AiCoreCheck)
+    endif()
+
     if(AICORE_BUILD_UI)
         add_executable(AiCoreUiTests
             tests/tst_AiDrawingUi.cpp

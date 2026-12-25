@@ -498,6 +498,16 @@ function Test-AiCoreConfiguration {
     $wave3Program = Join-Path $build 'bin\Release\AiCoreWave3Tests.exe'
     Run-MandatoryQTest -StepName "${prefix}_qtest_wave3" -Executable $wave3Program -LogPath $wave3Log -RequiredSlots $wave3Slots
 
+    $wave4Slots = @(
+        'testS201RunnerVisionImagesCotRecoveryAndDeliveryReason'
+    )
+    if ($Ui -eq 'ON') {
+        $wave4Slots += 'testS201LiveChatDefaultCoreRunnerDelegateQuotaAndHonesty'
+    }
+    $wave4Log = Join-Path $logs "${BuildDir}_wave4.txt"
+    $wave4Program = Join-Path $build 'bin\Release\AiCoreWave4Tests.exe'
+    Run-MandatoryQTest -StepName "${prefix}_qtest_wave4" -Executable $wave4Program -LogPath $wave4Log -RequiredSlots $wave4Slots
+
     $cliExe = Join-Path $build 'bin\Release\AiCoreCheck.exe'
     Invoke-TimedStep -StepName "${prefix}_cli_binary_check" -LogPath '' -Action {
         $totals.mandatory_checked += 1
