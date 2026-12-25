@@ -1,4 +1,5 @@
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -21,15 +22,18 @@
 #include <functional>
 
 #include "AiCadOfficeEngine.h"
+#include "AiDeliverableEngine.h"
 #include "AiDwgEngine.h"
 #include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
+#include "AiReconciliationEngine.h"
 #include "AiToolCancellation.h"
 #include "documents/AiExcelFormulaEvaluator.h"
 #include "documents/AiExcelWorkbookModel.h"
 #include "documents/AiOoxmlPackage.h"
 #include "documents/AiPdfDocumentReader.h"
 #include "documents/AiPdfVectorExtractor.h"
+#include "documents/AiVolumeReleaseAssembler.h"
 
 // Wave 4 Stream 5: PDF intelligence, vector PDF -> DXF, Excel and volume deliverables.
 // Every input is synthesized here; no external files, OCR or MS Office are needed.
@@ -397,6 +401,82 @@ QByteArray partOf(const QString &xlsx, const char *part)
     return pkg.partBytes(QLatin1String(part));
 }
 
+QString sha256Of(const QString &path)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    return QString::fromLatin1(QCryptographicHash::hash(f.readAll(), QCryptographicHash::Sha256).toHex());
+}
+
+/// Fragment of the page whose whole text equals `text`, as a rectangle in displayed millimetres.
+QRectF textRectMm(const QString &path, int page, const QString &text)
+{
+    const QJsonObject o = readPage(path, page);
+    const double w = o.value(QStringLiteral("page_width_pt")).toDouble() * 25.4 / 72, h = o.value(QStringLiteral("page_height_pt")).toDouble() * 25.4 / 72;
+    for (const QJsonValue &v : o.value(QStringLiteral("fragments")).toArray()) {
+        if (v.toObject().value(QStringLiteral("text")).toString() != text) continue;
+        const QJsonObject r = v.toObject().value(QStringLiteral("region")).toObject().value(QStringLiteral("normalized_rect")).toObject();
+        return QRectF(r.value(QStringLiteral("x")).toDouble() * w, r.value(QStringLiteral("y")).toDouble() * h,
+                      r.value(QStringLiteral("width")).toDouble() * w, r.value(QStringLiteral("height")).toDouble() * h);
+    }
+    return {};
+}
+
+int vectorPaths(const QString &path, int page)
+{
+    AiPdfVectorRequest req;
+    req.pdfPath = path;
+    req.pageNumber = page;
+    AiPdfVectorPage out;
+    return AiPdfVectorExtractor::extractPage(req, out) ? out.vectorPathsCount : -1;
+}
+
+/// Rows of a ruled table with columns 8 mm high; the widths are in millimetres.
+void drawTable(MmPdf &p, double x0, double y0, const QList<double> &w, const QList<QStringList> &rows)
+{
+    double y = y0;
+    for (const QStringList &row : rows) {
+        double x = x0;
+        for (int c = 0; c < w.size(); ++c) {
+            if (!row.value(c).isEmpty()) p.text(x + 1.5, y + 5.5, row.value(c), 2.5);
+            p.rect(x, y, w.at(c), 8);
+            x += w.at(c);
+        }
+        y += 8;
+    }
+}
+
+/// Three documents of a volume: an A3 plan, an 11-page A4 note and a page stored with /Rotate 90.
+QList<AiVolumeArtifactEntry> writeVolumeParts(const QTemporaryDir &tmp)
+{
+    const QString plan = tmp.filePath(QStringLiteral("plan.pdf")), note = tmp.filePath(QStringLiteral("note.pdf")),
+                  turned = tmp.filePath(QStringLiteral("turned.pdf"));
+    { MmPdf p(plan, QSizeF(420, 297)); drawPlanSheet(p, 1, QStringLiteral("30000"), 100, 1); }
+    {
+        MmPdf p(note, QSizeF(210, 297));
+        for (int i = 1; i <= 11; ++i) {
+            if (i > 1) p.newPage(QSizeF(210, 297));
+            p.text(30, 40, QStringLiteral("Пояснительная записка, раздел %1").arg(i));
+        }
+    }
+    writeRawPdf(turned, {"<< /Type /Catalog /Pages 2 0 R >>",
+                         "<< /Type /Pages /Kids [3 0 R] /Count 1 /Rotate 90 /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> >>",
+                         "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>",
+                         streamObj("1 0 0 1 50 50 cm 0 0 m 300 0 l S BT /F1 12 Tf 0 1 -1 0 100 100 Tm (SCHEME) Tj ET"),
+                         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"});
+    const auto entry = [](const QString &id, const QString &title, const QString &code, const QString &path) {
+        AiVolumeArtifactEntry e;
+        e.artifactId = id;
+        e.kind = QStringLiteral("pdf");
+        e.title = title;
+        e.sectionCode = code;
+        e.sourcePath = path;
+        return e;
+    };
+    return {entry("a", "План этажа", "2027-15-АР1", plan), entry("b", "Пояснительная записка", "2027-15-ПЗ", note),
+            entry("c", "Схема щита", "2027-15-ЭОМ", turned)};
+}
+
 } // namespace
 
 class tst_AiPdfExcelPro : public QObject
@@ -418,6 +498,11 @@ private slots:
     void testS504NamesTablesAndFunctions();
     void testS504RowInsertKeepsTableValidationAndChart();
     void testS504RowDeleteAndRefusals();
+    void testS505VolumeTitleContentsAndNumbers();
+    void testS505VolumeProfilesErrorsAndFallback();
+    void testS505ExpertiseBookletContents();
+    void testS505PdfSpecificationRows();
+    void testS505PdfSpecAgainstDwgAndExcel();
 };
 
 void tst_AiPdfExcelPro::testS501RuntimeErrorNamesHostNotVProject()
@@ -1078,6 +1163,340 @@ void tst_AiPdfExcelPro::testS504RowDeleteAndRefusals()
         QVERIFY2(compact(r).contains(QStringLiteral("Структурная правка отклонена")), qPrintable(compact(r)));
         QVERIFY(!QFileInfo::exists(out) || partOf(out, "xl/tables/table1.xml") == partOf(src, "xl/tables/table1.xml"));
     }
+}
+
+void tst_AiPdfExcelPro::testS505VolumeTitleContentsAndNumbers()
+{
+    QTemporaryDir tmp;
+    AiVolumeReleaseRequest req;
+    req.volumeCode = QStringLiteral("2027-15-АР");
+    req.projectName = QStringLiteral("Жилой дом по ул. Лесной");
+    req.outputDir = tmp.filePath(QStringLiteral("out"));
+    req.volumeBaseName = QStringLiteral("vol");
+    req.entries = writeVolumeParts(tmp);
+    AiVolumeRemarkInput remark;
+    remark.remarkId = QStringLiteral("r1");
+    remark.sourceArtifactId = QStringLiteral("b");
+    remark.sourcePageNumber = 3;
+    req.remarks = {remark};
+    req.frontMatter.titlePage = req.frontMatter.tableOfContents = req.frontMatter.stampPageNumbers = true;
+    req.frontMatter.volumeTitle = QStringLiteral("Том 3. Архитектурные решения");
+    req.frontMatter.organization = QStringLiteral("ООО Проект");
+    AiVolumeReleaseResult res;
+    QVERIFY2(AiVolumeReleaseAssembler::assembleVolume(req, res), qPrintable(res.error));
+    QVERIFY2(res.warnings.isEmpty(), qPrintable(res.warnings.join('\n')));
+    QCOMPARE(res.totalPages, 15); // title, contents, 1 + 11 + 1
+    QCOMPARE(res.sheetIndex.at(1).startPage, 4);
+    QCOMPARE(res.sheetIndex.at(1).endPage, 14);
+    QCOMPARE(res.mappedRemarks.first().outputPdfPageNumber, 6);
+    QCOMPARE(res.frontMatter.value("page_content").toString(), QStringLiteral("vector"));
+
+    const QString title = readPage(res.volumePdfPath, 1).value("combined_text").toString();
+    for (const char *t : {"ООО Проект", "Жилой дом по ул. Лесной", "Том 3. Архитектурные решения", "2027-15-АР"}) {
+        QVERIFY2(title.contains(QString::fromUtf8(t)), qPrintable(title));
+    }
+    // What is printed in the contents is what the volume really holds.
+    const QJsonObject toc = readPage(res.volumePdfPath, 2);
+    const QString tocText = toc.value("combined_text").toString();
+    const QJsonArray rows = toc.value("structured_tables").toArray().first().toObject().value("rows").toArray();
+    QCOMPARE(rowOf(rows, "1").mid(1, 4), QStringList({"2027-15-АР1", "План этажа", "3", "1"}));
+    QCOMPARE(rowOf(rows, "2").mid(1, 4), QStringList({"2027-15-ПЗ", "Пояснительная записка", "4–14", "11"}));
+    QCOMPARE(rowOf(rows, "3").mid(1, 4), QStringList({"2027-15-ЭОМ", "Схема щита", "15", "1"}));
+    QVERIFY2(tocText.contains("Всего страниц в томе: 15"), qPrintable(tocText));
+    const QString sha = sha256Of(req.entries.first().sourcePath);
+    QCOMPARE(rowOf(rows, "1").value(5).remove(QLatin1Char(' ')), sha);
+    QVERIFY(readPage(res.volumePdfPath, 4).value("combined_text").toString().contains("раздел 1"));
+    QVERIFY(readPage(res.volumePdfPath, 14).value("combined_text").toString().contains("раздел 11"));
+
+    // Numbers stand in the upper right corner of the displayed sheet, also on the rotated page.
+    QVERIFY(textRectMm(res.volumePdfPath, 1, "1").isEmpty());
+    const QList<AiPdfPageGeometry> geometry = AiPdfVectorExtractor::readPageGeometry(res.volumePdfPath);
+    QCOMPARE(geometry.size(), 15);
+    for (int page : {2, 3, 9, 14, 15}) {
+        const QRectF r = textRectMm(res.volumePdfPath, page, QString::number(page));
+        const double width = page == 3 ? 420.0 : page == 15 ? 297.0 : 210.0;
+        QVERIFY2(!r.isEmpty() && qAbs(width - 8.0 - r.right()) < 1.0 && r.top() > 4.0 && r.bottom() < 12.5,
+                 qPrintable(QStringLiteral("p%1: %2 %3 %4 %5").arg(page).arg(r.left()).arg(r.top()).arg(r.right()).arg(r.bottom())));
+    }
+    // The drawing is still a drawing.
+    QCOMPARE(vectorPaths(res.volumePdfPath, 3), vectorPaths(req.entries.first().sourcePath, 1));
+    QVERIFY(vectorPaths(res.volumePdfPath, 3) > 10);
+
+    // The same request gives the same structure fingerprint; another layout gives another one.
+    AiVolumeReleaseResult again, plain;
+    req.overwriteDest = true;
+    QVERIFY(AiVolumeReleaseAssembler::assembleVolume(req, again));
+    QCOMPARE(again.structureFingerprintSha256, res.structureFingerprintSha256);
+    req.frontMatter = AiVolumeFrontMatterOptions{};
+    QVERIFY(AiVolumeReleaseAssembler::assembleVolume(req, plain));
+    QVERIFY(plain.structureFingerprintSha256 != res.structureFingerprintSha256);
+    QCOMPARE(plain.totalPages, 13);
+    QVERIFY(!plain.toJson().contains("front_matter") && !plain.toJson().contains("warnings"));
+}
+
+void tst_AiPdfExcelPro::testS505VolumeProfilesErrorsAndFallback()
+{
+    QTemporaryDir tmp;
+    AiVolumeReleaseRequest req;
+    req.volumeCode = QStringLiteral("P-100");
+    req.projectName = QStringLiteral("Pump station");
+    req.outputDir = tmp.filePath(QStringLiteral("out"));
+    req.volumeBaseName = QStringLiteral("vol");
+    req.overwriteDest = true;
+    const QList<AiVolumeArtifactEntry> parts = writeVolumeParts(tmp);
+    req.entries = {parts.first()};
+    AiVolumeReleaseResult res;
+
+    // 60 documents need several contents pages, and the page numbers allow for them.
+    for (int i = 0; i < 59; ++i) {
+        AiVolumeArtifactEntry e = parts.first();
+        e.artifactId = QStringLiteral("x%1").arg(i);
+        e.title = QStringLiteral("Drawing %1").arg(i + 2);
+        req.entries.append(e);
+    }
+    struct { const char *profile, *heading; double w; } const cases[] = {
+        {"ISO_5457", "TABLE OF CONTENTS", 210.0}, {"ASME_Y14", "TABLE OF CONTENTS", 215.9}, {"UNIVERSAL", "СОДЕРЖАНИЕ / CONTENTS", 210.0}};
+    for (const auto &c : cases) {
+        req.frontMatter = AiVolumeFrontMatterOptions{};
+        req.frontMatter.tableOfContents = req.frontMatter.stampPageNumbers = true;
+        req.frontMatter.standardsProfile = QLatin1String(c.profile);
+        QVERIFY2(AiVolumeReleaseAssembler::assembleVolume(req, res), qPrintable(res.error));
+        QVERIFY(res.tocPages >= 2);
+        QCOMPARE(res.totalPages, res.tocPages + 60);
+        QCOMPARE(res.sheetIndex.first().startPage, res.tocPages + 1);
+        const QJsonObject first = readPage(res.volumePdfPath, 1);
+        QVERIFY2(first.value("combined_text").toString().contains(QString::fromUtf8(c.heading)), c.profile);
+        QVERIFY(qAbs(first.value("page_width_pt").toDouble() * 25.4 / 72 - c.w) < 0.5);
+        const QRectF num = textRectMm(res.volumePdfPath, 1, "1"); // The document in row 1 also has the text "1"
+        QVERIFY(!num.isEmpty());
+        const QRectF last = textRectMm(res.volumePdfPath, res.totalPages, QString::number(res.totalPages));
+        QVERIFY2(last.left() > 380 && last.top() > 285, c.profile);
+    }
+
+    req.entries = {parts.first()};
+    req.frontMatter.pageNumberCorner = QStringLiteral("middle");
+    QVERIFY(!AiVolumeReleaseAssembler::assembleVolume(req, res) && res.error.contains("middle"));
+    req.frontMatter.pageNumberCorner = QStringLiteral("bottom_left");
+    req.frontMatter.standardsProfile = QStringLiteral("DIN_9999");
+    QVERIFY(!AiVolumeReleaseAssembler::assembleVolume(req, res) && res.error.contains("DIN_9999"));
+    req.frontMatter.standardsProfile = QStringLiteral("RU_GOST");
+    AiPdfPageNumberOptions num;
+    QString err;
+    const QString modern = tmp.filePath(QStringLiteral("modern.pdf")), stamped = tmp.filePath(QStringLiteral("stamped.pdf"));
+    QVERIFY(writeModernPdf(modern, {"<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>", streamObj("0 0 m 9 9 l S")}));
+    QVERIFY(!AiPdfVectorExtractor::stampPageNumbers(modern, stamped, num, &err) && !err.isEmpty() && !QFileInfo::exists(stamped));
+
+    // Without a working AiDwgCore the volume is still released, and the loss of vectors is stated.
+    const QByteArray core = qgetenv("AICORE_DWG_CORE");
+    const QString dummy = tmp.filePath(QStringLiteral("not_a_program.txt"));
+    { QFile f(dummy); QVERIFY(f.open(QIODevice::WriteOnly)); f.write("x"); }
+    qputenv("AICORE_DWG_CORE", dummy.toLocal8Bit());
+    qputenv("VPROJECT_AI_DWG_DISABLE_SERVER", "1");
+    const bool ok = AiVolumeReleaseAssembler::assembleVolume(req, res);
+    qunsetenv("VPROJECT_AI_DWG_DISABLE_SERVER");
+    if (core.isEmpty()) qunsetenv("AICORE_DWG_CORE"); else qputenv("AICORE_DWG_CORE", core);
+    QVERIFY2(ok, qPrintable(res.error));
+    QCOMPARE(res.frontMatter.value("page_content").toString(), QStringLiteral("raster"));
+    QVERIFY(res.warnings.join(' ').contains("растром"));
+    const QRectF left = textRectMm(res.volumePdfPath, 2, "2");
+    QVERIFY(!left.isEmpty() && left.left() < 10 && left.top() > 280);
+
+    std::atomic_bool cancel{true};
+    AiToolCancelScope scope(&cancel);
+    QVERIFY(!AiVolumeReleaseAssembler::assembleVolume(req, res) && !res.published);
+}
+
+void tst_AiPdfExcelPro::testS505ExpertiseBookletContents()
+{
+    QTemporaryDir tmp;
+    const QList<AiVolumeArtifactEntry> parts = writeVolumeParts(tmp);
+    const QString scan = tmp.filePath(QStringLiteral("scan.png"));
+    QImage img(600, 800, QImage::Format_RGB32);
+    img.fill(Qt::lightGray);
+    QVERIFY(img.save(scan));
+    QJsonArray sources;
+    for (const AiVolumeArtifactEntry &e : parts) {
+        sources.append(QJsonObject{{"file_path", e.sourcePath}, {"label", e.title}, {"designation", e.sectionCode}});
+    }
+    sources.append(QJsonObject{{"file_path", scan}, {"label", "Скан письма"}});
+    const QString pdf = tmp.filePath(QStringLiteral("volume.pdf"));
+    QJsonObject args{{"sources", sources}, {"title", "Том 3"}, {"cipher", "2027-15-АР"}, {"output_dir", tmp.filePath("o")},
+                     {"output_pdf", pdf}, {"title_page", true}, {"table_of_contents", true}, {"stamp_page_numbers", true}};
+    const QJsonObject res = AiDeliverableEngine::assembleExpertiseBooklet(args);
+    QVERIFY2(res.value("ok").toBool(), qPrintable(compact(res)));
+    const QJsonObject out = res.value("result").toObject();
+    QCOMPARE(out.value("front_matter").toObject().value("page_content").toString(), QStringLiteral("vector"));
+    QCOMPARE(out.value("booklet_inspection").toObject().value("total_pages").toInt(), 16);
+    const QJsonArray contents = out.value("volume_contents").toArray();
+    QCOMPARE(contents.at(3).toObject().value("start_page").toInt(), 16);
+    QCOMPARE(contents.at(3).toObject().value("source_sha256").toString(), sha256Of(scan));
+    const QJsonArray rows = readPage(pdf, 2).value("structured_tables").toArray().first().toObject().value("rows").toArray();
+    QCOMPARE(rowOf(rows, "2").value(3), QStringLiteral("4–14"));
+    QVERIFY(!textRectMm(pdf, 9, "9").isEmpty());
+
+    args.insert("merge_pdf", false);
+    QVERIFY(!AiDeliverableEngine::assembleExpertiseBooklet(args).value("ok").toBool());
+}
+
+void tst_AiPdfExcelPro::testS505PdfSpecificationRows()
+{
+    const auto table = [](const QList<QStringList> &rows) {
+        QJsonArray a;
+        for (const QStringList &r : rows) a.append(QJsonArray::fromStringList(r));
+        return QJsonArray{QJsonObject{{"rows", a}}};
+    };
+    const auto read = [&](const QList<QJsonArray> &pages) {
+        QJsonArray a;
+        for (int i = 0; i < pages.size(); ++i) a.append(QJsonObject{{"page_number", i + 1}, {"structured_tables", pages.at(i)}});
+        return AiReconciliationEngine::specSourcesFromPdfTables("s.pdf", "sha", a);
+    };
+    const auto text = [](const AiPdfSpecExtraction &x) {
+        QStringList s;
+        for (const AiReconcileSpecSource &i : x.items) {
+            s << QStringLiteral("%1|%2|%3|%4").arg(i.name, i.mark, QString::number(i.qty, 'g', 10), i.unit);
+        }
+        return s;
+    };
+    // GOST 21.110 with a two-line header, column numbers, a section heading, wrapped names, totals and a continuation page.
+    const AiPdfSpecExtraction gost = read({
+        table({{"Поз.", "Наименование и", "Тип, марка", "Ед.", "Кол."},
+               {"", "техническая характеристика", "", "изм.", ""},
+               {"1", "2", "3", "4", "5"},
+               {"", "Отопление", "", "", ""},
+               {"1", "Кран шаровой", "КШ-50", "шт.", "4"},
+               {"", "фланцевый, DN50", "", "", ""},
+               {"", "Труба стальная", "", "", ""},
+               {"2", "", "", "м", "1 250,5"},
+               {"", "DN50", "", "", ""},
+               {"3", "Изоляция", "", "м²", "по проекту"},
+               {"4", "Фильтр", "ФС-1", "", "2 компл."},
+               {"", "Итого", "", "", "1258"}}),
+        table({{"5", "Насос", "НЦ-3", "шт.", "2"}})});
+    QCOMPARE(text(gost), QStringList({"Кран шаровой фланцевый, DN50|КШ-50|4|шт.", "Труба стальная DN50||1250.5|м",
+                                      "Фильтр|ФС-1|2|компл.", "Насос|НЦ-3|2|шт."}));
+    QCOMPARE(gost.items.last().address, QStringLiteral("стр.2:T1:R1"));
+    QCOMPARE(gost.uncertainItems.size(), 1);
+    QVERIFY(gost.uncertainItems.first().toObject().value("reason").toString().contains("по проекту"));
+
+    // An English BOM: Item is a position number, the comma separates thousands.
+    QCOMPARE(text(read({table({{"Item", "Description", "Qty", "Unit"}, {"1", "Gate valve", "1,250", "pcs"}, {"2", "Pipe", "12.5", "m"}})})),
+             QStringList({"Gate valve||1250|pcs", "Pipe||12.5|m"}));
+    // The same digits in a Russian table are a decimal fraction.
+    QCOMPARE(text(read({table({{"Поз.", "Наименование конструкций", "Кол.", "Ед."}, {"1", "Сталь", "1,250", "т"}})})), QStringList("Сталь||1.25|т"));
+    // Not specifications: contents with page counts, a revision block.
+    QCOMPARE(read({table({{"№", "Наименование", "Кол-во страниц"}, {"1", "План", "3"}}),
+                   table({{"Изм.", "Кол.уч", "Лист"}, {"1", "2", "3"}})}).specTables, 0);
+
+    // Units of one kind are brought together, units of different kinds are not compared.
+    const auto src = [](const char *name, double qty, const char *unit) {
+        AiReconcileSpecSource s;
+        s.name = QString::fromUtf8(name);
+        s.qty = qty;
+        s.unit = QString::fromUtf8(unit);
+        return s;
+    };
+    const QJsonObject rec = AiReconciliationEngine::reconcileSpecifications(
+        {src("Труба", 1500, "мм"), src("Труба", 0.5, "м"), src("Кабель", 10, "м"), src("Сталь", 2, "т"), src("Лоток", 3, "шт")},
+        {src("Труба", 2, "м"), src("Кабель", 10, "шт"), src("Сталь", 1900, "кг"), src("Муфта", 1, "шт")});
+    QStringList types;
+    for (const QJsonValue &v : rec.value("items").toArray()) {
+        const QJsonObject o = v.toObject();
+        types << o.value("left").toObject().value("item").toString() + o.value("right").toObject().value("item").toString() + ":" + o.value("result_type").toString();
+    }
+    types.sort();
+    QCOMPARE(types, QStringList({"КабельКабель:unit_mismatch", "Лоток:only_in_left", "Муфта:only_in_right",
+                                 "СтальСталь:quantity_mismatch", "ТрубаТруба:matched"}));
+}
+
+void tst_AiPdfExcelPro::testS505PdfSpecAgainstDwgAndExcel()
+{
+    QTemporaryDir tmp;
+    const QString dwg = tmp.filePath(QStringLiteral("plan.dxf")), pdf = tmp.filePath(QStringLiteral("spec.pdf")),
+                  xlsx = tmp.filePath(QStringLiteral("vor.xlsx"));
+    QJsonArray entities;
+    for (int i = 0; i < 4; ++i) entities.append(QJsonObject{{"type", "insert"}, {"block", "EOM_BREAKER"}, {"pos", QJsonArray{100 + i * 60, 100}}});
+    for (int i = 0; i < 2; ++i) entities.append(QJsonObject{{"type", "insert"}, {"block", "EOM_SOCKET"}, {"pos", QJsonArray{100 + i * 60, 200}}});
+    const QJsonObject built = AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {"output_path", dwg}, {"also_render_preview", false}, {"also_export_pdf", false}, {"entities", entities}});
+    QVERIFY2(built.value("ok").toBool(), qPrintable(compact(built)));
+    {
+        MmPdf p(pdf, QSizeF(297, 210));
+        drawTable(p, 20, 20, {12, 90, 45, 20, 20},
+                  {{"Поз.", "Наименование", "Тип, марка", "Ед. изм.", "Кол."},
+                   {"1", "Выключатель", "EOM_BREAKER", "шт.", "4"},
+                   {"2", "Розетка", "EOM_SOCKET", "шт.", "3"},
+                   {"3", "Кабель ВВГнг 3х2,5", "", "м", "120"}});
+    }
+    {
+        // A name wrapped inside its cell with the quantity in the middle, tight columns, a frame around the table.
+        const QString wrapped = tmp.filePath(QStringLiteral("wrapped.pdf"));
+        {
+            MmPdf p(wrapped, QSizeF(297, 210));
+            p.rect(20, 5, 272, 200, 0.5);
+            const double x[] = {20, 30, 80, 92, 102};
+            for (double v : x) p.line(v, 20, v, 60);
+            for (double h : {20.0, 28.0, 44.0, 60.0}) p.line(20, h, 102, h);
+            p.text(21, 25, "Поз.", 2.5); p.text(35, 25, "Наименование", 2.5); p.text(81, 25, "Ед.", 2.5); p.text(93, 25, "Кол.", 2.5);
+            p.text(31, 32.5, "Кран шаровой", 2.5); p.text(31, 37, "Фланцевый стальной", 2.5); p.text(31, 41.5, "DN50 PN16", 2.5);
+            p.text(23, 37, "1", 2.5); p.text(83, 37, "шт.", 2.5); p.text(94, 37, "4", 2.5);
+            p.text(31, 53, "Задвижка", 2.5); p.text(23, 53, "2", 2.5); p.text(94, 53, "2", 2.5);
+        }
+        const QJsonObject table = readPage(wrapped).value("structured_tables").toArray().first().toObject();
+        QVERIFY(table.value("ruled").toBool());
+        QCOMPARE(compact(table.value("rows")), QStringLiteral("[[\"Поз.\",\"Наименование\",\"Ед.\",\"Кол.\"],[\"1\",\"Кран шаровой Фланцевый стальной DN50 PN16\",\"шт.\",\"4\"],[\"2\",\"Задвижка\",\"\",\"2\"]]"));
+    }
+    const auto audit = [&](const QStringList &files) {
+        return AiDeliverableEngine::auditCrossDocumentConsistency(
+                   QJsonObject{{"files", QJsonArray::fromStringList(files)}, {"check_norms", false}}).value("result").toObject();
+    };
+    const auto qtyOf = [](const QJsonObject &r, const QString &item) {
+        for (const QJsonValue &v : r.value("cross_matches").toArray()) {
+            const QJsonObject o = v.toObject();
+            if (o.value("spec_item").toString() == item) {
+                return QStringLiteral("%1:%2/%3").arg(o.value("result_type").toString()).arg(o.value("dwg_qty").toDouble()).arg(o.value("spec_qty").toDouble());
+            }
+        }
+        return QString();
+    };
+    const QJsonObject a = audit({dwg, pdf});
+    QVERIFY2(a.value("cross_check").toObject().value("executed").toBool(), qPrintable(compact(a)));
+    QCOMPARE(a.value("cross_check").toObject().value("spec_source").toString(), QStringLiteral("pdf"));
+    QCOMPARE(qtyOf(a, "EOM_BREAKER"), QStringLiteral("matched:4/4"));
+    QCOMPARE(qtyOf(a, "EOM_SOCKET"), QStringLiteral("quantity_mismatch:2/3"));
+    QVERIFY(compact(a.value("findings")).contains("стр.1:T1:R3"));
+
+    // The same specification in Excel: the PDF copy is not added to the Excel quantities.
+    QVERIFY(AiCadOfficeEngine::writeStoreZip(xlsx, {
+        {"[Content_Types].xml", QByteArray(kXl) + "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+            "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+            "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+            "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>"},
+        {"_rels/.rels", relsXml({{"officeDocument", "xl/workbook.xml"}})},
+        {"xl/workbook.xml", QByteArray(kXl) + "<workbook " + kMainNs + "><sheets><sheet name=\"ВОР\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"},
+        {"xl/_rels/workbook.xml.rels", relsXml({{"worksheet", "worksheets/sheet1.xml"}})},
+        {"xl/worksheets/sheet1.xml", sheetXml({{"Поз.", "Наименование", "Марка", "Ед. изм.", "Кол."},
+                                              {"1", "Выключатель", "EOM_BREAKER", "шт.", "4"},
+                                              {"2", "Розетка", "EOM_SOCKET", "шт.", "2"},
+                                              {"3", "Кабель ВВГнг 3х2,5", "", "км", "0.12"}})}}));
+    const QJsonObject b = audit({dwg, pdf, xlsx});
+    QCOMPARE(b.value("cross_check").toObject().value("spec_source").toString(), QStringLiteral("excel"));
+    QCOMPARE(qtyOf(b, "EOM_BREAKER"), QStringLiteral("matched:4/4"));
+    QCOMPARE(qtyOf(b, "EOM_SOCKET"), QStringLiteral("matched:2/2"));
+    const QJsonObject px = b.value("cross_check_pdf_excel").toObject();
+    QVERIFY2(px.value("executed").toBool(), qPrintable(compact(px)));
+    QCOMPARE(px.value("counts").toObject().value("matched").toInt(), 2);
+    QCOMPARE(px.value("counts").toObject().value("quantity_mismatch").toInt(), 1);
+
+    // PDF and Excel without a drawing are compared as well.
+    QVERIFY(audit({pdf, xlsx}).value("cross_check_pdf_excel").toObject().value("executed").toBool());
+
+    // An unreadable quantity makes the audit incomplete instead of silently dropping the row.
+    const QString bad = tmp.filePath(QStringLiteral("bad.pdf"));
+    { MmPdf p(bad, QSizeF(297, 210)); drawSpecTable(p, 20, 20, true); }
+    const QJsonObject c = audit({dwg, bad});
+    QVERIFY(c.value("incomplete").toBool());
+    QCOMPARE(c.value("cross_check").toObject().value("status").toString(), QStringLiteral("partial"));
 }
 
 QTEST_MAIN(tst_AiPdfExcelPro)

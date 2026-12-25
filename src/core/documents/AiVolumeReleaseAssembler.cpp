@@ -1,14 +1,18 @@
 #include "AiVolumeReleaseAssembler.h"
 
 #include "AiOfficeConversionAdapter.h"
+#include "AiDomainGuide.h"
+#include "AiDwgEngine.h"
 #include "AiOoxmlPackage.h"
 #include "AiPdfDocumentReader.h"
+#include "AiPdfVectorExtractor.h"
 #include "AiToolCancellation.h"
 
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -18,6 +22,7 @@
 #include <QPdfDocument>
 #include <QPdfWriter>
 #include <QTemporaryDir>
+#include <QTextOption>
 #include <QtMath>
 #include <algorithm>
 
@@ -53,7 +58,342 @@ QPageLayout makeExactPageLayoutPt(const QSizeF &ptSize)
     return QPageLayout(ps, QPageLayout::Portrait, QMarginsF(0, 0, 0, 0), QPageLayout::Point);
 }
 
+// ── Title page and contents ─────────────────────────────────────────────────
+struct FrontMatterStyle
+{
+    QSizeF pageMm{210.0, 297.0};
+    QMarginsF marginsMm{20.0, 5.0, 5.0, 5.0}; // Drawing frame, GOST 2.301
+    bool frame = true;
+    QString corner = QStringLiteral("top_right"); // GOST R 21.101: running volume page numbers
+    double insetXmm = 8.0;
+    double insetYmm = 7.0;
+    QString contents = QStringLiteral("СОДЕРЖАНИЕ ТОМА");
+    QStringList columns = {QStringLiteral("№"), QStringLiteral("Обозначение"), QStringLiteral("Наименование"),
+                           QStringLiteral("Страницы"), QStringLiteral("Кол-во страниц"), QStringLiteral("SHA-256 исходного файла")};
+    QString total = QStringLiteral("Всего страниц в томе: %1");
+    QString stage = QStringLiteral("Стадия: %1");
+    QString code = QStringLiteral("Шифр: %1");
+    QString chief = QStringLiteral("Главный инженер проекта: %1");
+};
+
+FrontMatterStyle frontMatterStyle(const QString &profile)
+{
+    FrontMatterStyle s;
+    if (profile == QLatin1String("RU_GOST")) return s;
+    s.marginsMm = QMarginsF(20.0, 10.0, 10.0, 10.0); // ISO 5457: 20 mm filing margin
+    s.corner = QStringLiteral("bottom_right");
+    s.insetXmm = 12.0;
+    s.insetYmm = 4.0;
+    if (profile == QLatin1String("UNIVERSAL")) {
+        s.frame = false;
+        s.contents = QStringLiteral("СОДЕРЖАНИЕ / CONTENTS");
+        s.columns = {QStringLiteral("№ / No."), QStringLiteral("Обозначение / Code"), QStringLiteral("Наименование / Title"),
+                     QStringLiteral("Страницы / Pages"), QStringLiteral("Кол-во стр. / Page count"), QStringLiteral("SHA-256")};
+        s.total = QStringLiteral("Всего страниц / Total pages: %1");
+        s.stage = QStringLiteral("Стадия / Stage: %1");
+        s.code = QStringLiteral("Шифр / Document No.: %1");
+        s.chief = QStringLiteral("ГИП / Chief engineer: %1");
+        return s;
+    }
+    s.contents = QStringLiteral("TABLE OF CONTENTS");
+    s.columns = {QStringLiteral("No."), QStringLiteral("Document No."), QStringLiteral("Title"),
+                 QStringLiteral("Pages"), QStringLiteral("Page count"), QStringLiteral("Source file SHA-256")};
+    s.total = QStringLiteral("Total pages in volume: %1");
+    s.stage = QStringLiteral("Stage: %1");
+    s.code = QStringLiteral("Document No.: %1");
+    s.chief = QStringLiteral("Chief engineer: %1");
+    if (profile == QLatin1String("ASME_Y14")) s.pageMm = QSizeF(215.9, 279.4); // ANSI A
+    return s;
+}
+
+/// Draws in millimetres from the top left corner of the sheet.
+class SheetPainter
+{
+public:
+    SheetPainter(const QString &path, const QString &title, const FrontMatterStyle &style)
+        : mStyle(style), mWriter(path)
+    {
+        mWriter.setResolution(300);
+        mWriter.setTitle(title);
+        mWriter.setPageLayout(makeExactPageLayoutPt(style.pageMm * 72.0 / 25.4));
+        mOk = mPainter.begin(&mWriter);
+    }
+    ~SheetPainter()
+    {
+        if (mOk) mPainter.end();
+    }
+    bool ok() const { return mOk; }
+    void nextPage()
+    {
+        if (mPages++ > 0) mOk = mWriter.newPage() && mOk;
+        if (mStyle.frame) {
+            const QMarginsF m = mStyle.marginsMm;
+            rect(QRectF(m.left(), m.top(), mStyle.pageMm.width() - m.left() - m.right(),
+                        mStyle.pageMm.height() - m.top() - m.bottom()), 0.5);
+        }
+    }
+    /// 64 hash digits as two equal lines
+    static QString hashLines(const QString &sha) { return sha.left(32) + QLatin1Char('\n') + sha.mid(32); }
+    double textHeight(double widthMm, const QString &text, double sizeMm, bool mono = false)
+    {
+        mPainter.setFont(font(sizeMm, false, mono));
+        return mPainter.boundingRect(QRectF(0, 0, widthMm * kPx, 1e6), text, option(Qt::AlignLeft)).height() / kPx;
+    }
+    void text(const QRectF &mm, const QString &s, double sizeMm, Qt::Alignment align, bool bold = false, bool mono = false)
+    {
+        mPainter.setPen(Qt::black);
+        mPainter.setFont(font(sizeMm, bold, mono));
+        mPainter.drawText(px(mm), s, option(align));
+    }
+    void rect(const QRectF &mm, double penMm)
+    {
+        mPainter.setPen(QPen(Qt::black, penMm * kPx));
+        mPainter.setBrush(Qt::NoBrush);
+        mPainter.drawRect(px(mm));
+    }
+
+private:
+    static constexpr double kPx = 300.0 / 25.4;
+    static QRectF px(const QRectF &mm) { return QRectF(mm.topLeft() * kPx, mm.size() * kPx); }
+    static QTextOption option(Qt::Alignment align)
+    {
+        QTextOption o(align);
+        o.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+        return o;
+    }
+    static QFont font(double sizeMm, bool bold, bool mono)
+    {
+        QFont f(mono ? QStringList{QStringLiteral("Courier New"), QStringLiteral("Liberation Mono"), QStringLiteral("DejaVu Sans Mono")}
+                     : QStringList{QStringLiteral("Arial"), QStringLiteral("Liberation Sans"), QStringLiteral("DejaVu Sans")});
+        f.setPixelSize(qMax(1, qRound(sizeMm * kPx)));
+        f.setBold(bold);
+        return f;
+    }
+
+    FrontMatterStyle mStyle;
+    QPdfWriter mWriter;
+    QPainter mPainter;
+    int mPages = 0;
+    bool mOk = false;
+};
+
+/// The merged page must look like its source page: guards against fonts or resources lost in merging.
+bool samePage(QPdfDocument &a, int pageA, QPdfDocument &b, int pageB)
+{
+    const QSizeF sa = a.pagePointSize(pageA), sb = b.pagePointSize(pageB);
+    if (qAbs(sa.width() - sb.width()) > 1.0 || qAbs(sa.height() - sb.height()) > 1.0) return false;
+    const QSize px = sa.scaled(480.0, 480.0, Qt::KeepAspectRatio).toSize().expandedTo(QSize(8, 8));
+    const QImage ia = compositePdfWhite(a.render(pageA, px)).convertToFormat(QImage::Format_Grayscale8);
+    const QImage ib = compositePdfWhite(b.render(pageB, px)).convertToFormat(QImage::Format_Grayscale8);
+    if (ia.isNull() || ib.isNull() || ia.size() != ib.size()) return false;
+    int differing = 0;
+    for (int y = 0; y < ia.height(); ++y) {
+        const uchar *la = ia.constScanLine(y), *lb = ib.constScanLine(y);
+        for (int x = 0; x < ia.width(); ++x) differing += qAbs(int(la[x]) - int(lb[x])) > 48;
+    }
+    return differing <= qMax(4, ia.width() * ia.height() / 5000);
+}
+
+struct VolumePiece
+{
+    QString pdfPath;
+    QString label;
+    int pageCount = 0;
+};
+
+/// Merges through AiDwgCore, which copies PDF pages without rasterizing them.
+bool mergePiecesAsVector(const QList<VolumePiece> &pieces, const QString &title, const QString &outPdf, QString &why)
+{
+    if (AiDwgEngine::findDwgCoreExe().isEmpty()) {
+        why = QStringLiteral("модуль AiDwgCore не найден");
+        return false;
+    }
+    QJsonArray sources;
+    for (const VolumePiece &p : pieces) {
+        sources.append(QJsonObject{{QStringLiteral("file_path"), p.pdfPath}, {QStringLiteral("label"), p.label}});
+    }
+    const QJsonObject res = AiDwgEngine::mergePdfLossless(QJsonObject{
+        {QStringLiteral("sources"), sources}, {QStringLiteral("title"), title},
+        {QStringLiteral("add_bookmarks"), true}, {QStringLiteral("output_path"), outPdf}});
+    if (!res.value(QStringLiteral("ok")).toBool()) {
+        why = res.value(QStringLiteral("error")).toString(QStringLiteral("AiDwgCore не собрал том"));
+        return false;
+    }
+    QPdfDocument merged;
+    if (merged.load(outPdf) != QPdfDocument::Error::None) {
+        why = QStringLiteral("собранный AiDwgCore файл не открывается");
+        return false;
+    }
+    int page = 0;
+    for (const VolumePiece &p : pieces) {
+        QPdfDocument src;
+        if (src.load(p.pdfPath) != QPdfDocument::Error::None) {
+            why = QStringLiteral("не удалось повторно открыть «%1»").arg(p.label);
+            return false;
+        }
+        for (int i = 0; i < p.pageCount; ++i, ++page) {
+            if (AiToolCancellation::isCancelled()) return false;
+            if (page >= merged.pageCount() || !samePage(src, i, merged, page)) {
+                why = QStringLiteral("после векторной сборки изменилась страница %1 документа «%2»").arg(i + 1).arg(p.label);
+                return false;
+            }
+        }
+    }
+    return page == merged.pageCount();
+}
+
 } // namespace
+
+bool AiVolumeFrontMatterOptions::normalize(QString *errOut)
+{
+    bool known = false;
+    const QString id = AiDomainGuide::normalizeStandardsProfileId(standardsProfile, &known);
+    if (!known) {
+        if (errOut) {
+            *errOut = QStringLiteral("Неизвестный профиль оформления тома «%1»: допустимы RU_GOST, ISO_5457, ASME_Y14, UNIVERSAL.")
+                          .arg(standardsProfile);
+        }
+        return false;
+    }
+    standardsProfile = id;
+    pageNumberCorner = pageNumberCorner.trimmed().toLower();
+    if (pageNumberCorner.isEmpty()) pageNumberCorner = frontMatterStyle(id).corner;
+    if (!AiPdfVectorExtractor::isPageNumberCorner(pageNumberCorner)) {
+        if (errOut) {
+            *errOut = QStringLiteral("Неизвестный угол нумерации «%1»: допустимы top_left, top_right, bottom_left, bottom_right.")
+                          .arg(pageNumberCorner);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool AiVolumeReleaseAssembler::renderFrontMatter(const AiVolumeFrontMatterOptions &options,
+                                                 const QString &volumeCode,
+                                                 const QString &projectName,
+                                                 QList<AiVolumeSheetIndexEntry> &index,
+                                                 const QString &outPdf,
+                                                 int &titlePagesOut,
+                                                 int &tocPagesOut,
+                                                 QString *errOut)
+{
+    titlePagesOut = tocPagesOut = 0;
+    const FrontMatterStyle st = frontMatterStyle(options.standardsProfile);
+    const QRectF area(st.marginsMm.left(), st.marginsMm.top(),
+                      st.pageMm.width() - st.marginsMm.left() - st.marginsMm.right(),
+                      st.pageMm.height() - st.marginsMm.top() - st.marginsMm.bottom());
+    SheetPainter p(outPdf, (volumeCode + QLatin1Char(' ') + projectName).trimmed(), st);
+    if (!p.ok()) {
+        if (errOut) *errOut = QStringLiteral("Не удалось создать PDF титула и оглавления тома.");
+        return false;
+    }
+
+    // Row heights do not depend on the page numbers, so the number of contents pages is known
+    // before the numbers are filled in.
+    const double pad = 1.2, body = 3.0, shaSize = 2.4;
+    QList<double> widths = {12, 34, 0, 22, 19, 50};
+    widths[2] = area.width() - 12 - 34 - 22 - 19 - 50;
+    const auto rowHeight = [&](const QStringList &cells) {
+        double h = 8.0;
+        for (int c = 0; c < cells.size(); ++c) {
+            const bool mono = c == 5 && !cells.at(c).contains(QLatin1Char(' '));
+            h = qMax(h, p.textHeight(widths.at(c) - 2 * pad, cells.at(c), mono ? shaSize : body, mono) + 2 * pad);
+        }
+        return h;
+    };
+    const double tableTop = area.top() + 24.0, tableBottom = area.bottom() - 16.0;
+    const double headHeight = rowHeight(st.columns);
+    QList<QList<int>> tocPages;
+    QList<double> heights;
+    if (options.tableOfContents) {
+        tocPages.append(QList<int>());
+        double y = tableTop + headHeight;
+        for (int i = 0; i < index.size(); ++i) {
+            const AiVolumeSheetIndexEntry &e = index.at(i);
+            heights.append(rowHeight({QString::number(i + 1), e.sectionCode, e.title, QString(), QString::number(e.pageCount), p.hashLines(e.sourceSha256)}));
+            if (tableTop + headHeight + heights.last() > tableBottom) {
+                if (errOut) *errOut = QStringLiteral("Наименование документа «%1…» не помещается на странице оглавления.").arg(e.title.left(60));
+                return false;
+            }
+            if (y + heights.last() > tableBottom) {
+                tocPages.append(QList<int>());
+                y = tableTop + headHeight;
+            }
+            y += heights.last();
+            tocPages.last().append(i);
+        }
+    }
+
+    titlePagesOut = options.titlePage ? 1 : 0;
+    tocPagesOut = int(tocPages.size());
+    int total = titlePagesOut + tocPagesOut;
+    for (AiVolumeSheetIndexEntry &e : index) {
+        e.startPage += titlePagesOut + tocPagesOut;
+        e.endPage += titlePagesOut + tocPagesOut;
+        total = qMax(total, e.endPage);
+    }
+
+    if (options.titlePage) {
+        p.nextPage();
+        const QRectF in = area.adjusted(10, 10, -10, -10);
+        const auto band = [&](double from, double to) {
+            return QRectF(in.left(), in.top() + from * in.height(), in.width(), (to - from) * in.height());
+        };
+        p.text(band(0.0, 0.12), options.organization, 5.0, Qt::AlignHCenter | Qt::AlignTop);
+        p.text(band(0.18, 0.36), projectName, 6.0, Qt::AlignHCenter | Qt::AlignVCenter);
+        p.text(band(0.38, 0.62), options.volumeTitle, 8.0, Qt::AlignHCenter | Qt::AlignVCenter, true);
+        if (!volumeCode.isEmpty()) p.text(band(0.63, 0.71), st.code.arg(volumeCode), 5.5, Qt::AlignHCenter | Qt::AlignVCenter);
+        if (!options.stage.isEmpty()) p.text(band(0.71, 0.77), st.stage.arg(options.stage), 4.5, Qt::AlignHCenter | Qt::AlignVCenter);
+        if (!options.chiefEngineer.isEmpty()) p.text(band(0.82, 0.90), st.chief.arg(options.chiefEngineer), 4.5, Qt::AlignLeft | Qt::AlignVCenter);
+        p.text(band(0.94, 1.0), options.releaseYear, 5.0, Qt::AlignHCenter | Qt::AlignBottom);
+    }
+    for (int page = 0; page < tocPages.size(); ++page) {
+        p.nextPage();
+        p.text(QRectF(area.left() + 25, area.top() + 8, area.width() - 50, 7), st.contents, 5.0, Qt::AlignCenter, true);
+        p.text(QRectF(area.left() + 4, area.top() + 16, area.width() - 8, 6), volumeCode, 3.5, Qt::AlignCenter);
+        double y = tableTop;
+        const auto drawRow = [&](const QStringList &cells, double h, bool head) {
+            double x = area.left();
+            for (int c = 0; c < cells.size(); ++c) {
+                const QRectF cell(x, y, widths.at(c), h);
+                p.rect(cell, 0.25);
+                const bool mono = !head && c == 5;
+                const Qt::Alignment align = head || c == 0 || c == 3 || c == 4 ? Qt::AlignCenter : Qt::AlignLeft | Qt::AlignVCenter;
+                p.text(cell.adjusted(pad, pad, -pad, -pad), cells.at(c), mono ? shaSize : body, align, false, mono);
+                x += widths.at(c);
+            }
+            y += h;
+        };
+        drawRow(st.columns, headHeight, true);
+        for (int i : tocPages.at(page)) {
+            const AiVolumeSheetIndexEntry &e = index.at(i);
+            const QString pages = e.startPage == e.endPage ? QString::number(e.startPage)
+                                                           : QStringLiteral("%1–%2").arg(e.startPage).arg(e.endPage);
+            drawRow({QString::number(i + 1), e.sectionCode, e.title, pages, QString::number(e.pageCount), p.hashLines(e.sourceSha256)},
+                    heights.at(i), false);
+        }
+        if (page + 1 == tocPages.size()) {
+            p.text(QRectF(area.left() + 4, y + 3, area.width() - 8, 6), st.total.arg(total), 3.5, Qt::AlignLeft | Qt::AlignVCenter);
+        }
+    }
+    if (!p.ok() && errOut) *errOut = QStringLiteral("Не удалось записать страницы титула и оглавления тома.");
+    return p.ok();
+}
+
+bool AiVolumeReleaseAssembler::stampVolumePages(const AiVolumeFrontMatterOptions &options,
+                                                int titlePages,
+                                                const QString &inPdf,
+                                                const QString &outPdf,
+                                                QString *errOut)
+{
+    const FrontMatterStyle st = frontMatterStyle(options.standardsProfile);
+    AiPdfPageNumberOptions num;
+    num.corner = options.pageNumberCorner.isEmpty() ? st.corner : options.pageNumberCorner;
+    num.firstNumberedPage = titlePages + 1;
+    num.insetXmm = st.insetXmm;
+    num.insetYmm = st.insetYmm;
+    return AiPdfVectorExtractor::stampPageNumbers(inPdf, outPdf, num, errOut);
+}
 
 QJsonObject AiVolumeMappedRemark::toJson() const
 {
@@ -129,6 +469,8 @@ QJsonObject AiVolumeReleaseResult::toJson() const
         {QStringLiteral("untouched_parts_protocol"), upArr},
         {QStringLiteral("missing_or_corrupt_items"), QJsonArray::fromStringList(missingOrCorruptItems)}
     };
+    if (!frontMatter.isEmpty()) obj.insert(QStringLiteral("front_matter"), frontMatter);
+    if (!warnings.isEmpty()) obj.insert(QStringLiteral("warnings"), QJsonArray::fromStringList(warnings));
     if (!error.isEmpty()) obj.insert(QStringLiteral("error"), error);
     return obj;
 }
@@ -151,6 +493,8 @@ bool AiVolumeReleaseAssembler::assembleVolume(const AiVolumeReleaseRequest &req,
         resOut.error = QStringLiteral("Список вложений тома пуст.");
         return false;
     }
+    AiVolumeFrontMatterOptions front = req.frontMatter;
+    if (front.any() && !front.normalize(&resOut.error)) return false;
 
     const QString cleanDir = QDir::cleanPath(req.outputDir);
     const QString finalPdfPath = cleanDir + QLatin1Char('/') + req.volumeBaseName.trimmed() + QStringLiteral(".pdf");
@@ -292,6 +636,22 @@ bool AiVolumeReleaseAssembler::assembleVolume(const AiVolumeReleaseRequest &req,
 
     resOut.totalPages = runningPage1 - 1;
 
+    // 1b. Title page and contents go first; every page number below already includes them.
+    QList<VolumePiece> pieces;
+    if (front.titlePage || front.tableOfContents) {
+        const QString frontPdf = stageDir.filePath(QStringLiteral("front_matter.pdf"));
+        if (!renderFrontMatter(front, req.volumeCode, req.projectName, resOut.sheetIndex, frontPdf,
+                               resOut.titlePages, resOut.tocPages, &resOut.error)) {
+            return false;
+        }
+        const int added = resOut.titlePages + resOut.tocPages;
+        for (const AiVolumeSheetIndexEntry &s : resOut.sheetIndex) indexByArtifactId.insert(s.artifactId, s);
+        for (AiVolumeBookmarkEntry &b : resOut.bookmarks) b.targetPageNumber += added;
+        resOut.totalPages += added;
+        pieces.append(VolumePiece{frontPdf, frontMatterStyle(front.standardsProfile).contents, added});
+    }
+    for (const ResolvedEntry &re : resolved) pieces.append(VolumePiece{re.pdfPath, re.entry.title, re.pageCount});
+
     // 2. Map source remarks -> output volume PDF pages keeping canonical locators intact
     for (const AiVolumeRemarkInput &rm : req.remarks) {
         if (!indexByArtifactId.contains(rm.sourceArtifactId)) {
@@ -322,18 +682,30 @@ bool AiVolumeReleaseAssembler::assembleVolume(const AiVolumeReleaseRequest &req,
     }
 
     // 3. Render merged volume PDF into staging file first
-    const QString stagedPdf = stageDir.filePath(QStringLiteral("volume_staged.pdf"));
-    {
+    QString stagedPdf = stageDir.filePath(QStringLiteral("volume_staged.pdf"));
+    bool vectorPages = false;
+    if (front.any()) {
+        QString why;
+        vectorPages = mergePiecesAsVector(pieces, (req.volumeCode + QLatin1Char(' ') + req.projectName).trimmed(), stagedPdf, why);
+        if (AiToolCancellation::isCancelled()) {
+            resOut.error = QStringLiteral("Сборка PDF-тома отменена пользователем.");
+            return false;
+        }
+        if (!vectorPages) {
+            resOut.warnings.append(QStringLiteral("Страницы тома сохранены растром 150 dpi без текстового слоя: %1.").arg(why));
+        }
+    }
+    if (!vectorPages) {
         QPdfWriter writer(stagedPdf);
         writer.setResolution(150);
         writer.setTitle(req.volumeCode + QStringLiteral(" ") + req.projectName);
         QPainter painter;
         bool painterActive = false;
 
-        for (const ResolvedEntry &re : resolved) {
+        for (const VolumePiece &re : pieces) {
             QPdfDocument srcPdf;
             if (srcPdf.load(re.pdfPath) != QPdfDocument::Error::None) {
-                resOut.missingOrCorruptItems.append(QStringLiteral("%1: reopen_pdf_failed").arg(re.entry.artifactId));
+                resOut.missingOrCorruptItems.append(QStringLiteral("%1: reopen_pdf_failed").arg(re.label));
                 resOut.error = QStringLiteral("Не удалось повторно открыть PDF для сборки: %1").arg(re.pdfPath);
                 return false;
             }
@@ -368,6 +740,25 @@ bool AiVolumeReleaseAssembler::assembleVolume(const AiVolumeReleaseRequest &req,
         if (painterActive) painter.end();
     }
 
+    if (front.stampPageNumbers) {
+        const QString numbered = stageDir.filePath(QStringLiteral("volume_numbered.pdf"));
+        if (!stampVolumePages(front, resOut.titlePages, stagedPdf, numbered, &resOut.error)) return false;
+        stagedPdf = numbered;
+    }
+    if (front.any()) {
+        resOut.frontMatter = QJsonObject{
+            {QStringLiteral("standards_profile"), front.standardsProfile},
+            {QStringLiteral("title_pages"), resOut.titlePages},
+            {QStringLiteral("toc_pages"), resOut.tocPages},
+            {QStringLiteral("page_numbers"), front.stampPageNumbers},
+            {QStringLiteral("page_content"), vectorPages ? QStringLiteral("vector") : QStringLiteral("raster")}
+        };
+        if (front.stampPageNumbers) {
+            resOut.frontMatter.insert(QStringLiteral("page_number_corner"), front.pageNumberCorner);
+            resOut.frontMatter.insert(QStringLiteral("first_numbered_page"), resOut.titlePages + 1);
+        }
+    }
+
     // 4. Post-merge verification on staged PDF before publishing
     {
         QPdfDocument verifyPdf;
@@ -389,7 +780,7 @@ bool AiVolumeReleaseAssembler::assembleVolume(const AiVolumeReleaseRequest &req,
         for (const AiVolumeBookmarkEntry &b : resOut.bookmarks) bmArr.append(b.toJson());
         for (const AiVolumeMappedRemark &r : resOut.mappedRemarks) rmArr.append(r.toJson());
         for (const AiVolumeUntouchedPartRecord &u : resOut.untouchedPartsProtocol) upArr.append(u.toJson());
-        const QJsonObject canonical{
+        QJsonObject canonical{
             {QStringLiteral("volume_code"), req.volumeCode},
             {QStringLiteral("project_name"), req.projectName},
             {QStringLiteral("total_pages"), resOut.totalPages},
@@ -398,6 +789,12 @@ bool AiVolumeReleaseAssembler::assembleVolume(const AiVolumeReleaseRequest &req,
             {QStringLiteral("mapped_remarks"), rmArr},
             {QStringLiteral("untouched_parts_protocol"), upArr}
         };
+        if (front.any()) {
+            // The merge engine is an environment detail, the requested layout is not.
+            QJsonObject fm = resOut.frontMatter;
+            fm.remove(QStringLiteral("page_content"));
+            canonical.insert(QStringLiteral("front_matter"), fm);
+        }
         const QByteArray bytes = QJsonDocument(canonical).toJson(QJsonDocument::Compact);
         resOut.structureFingerprintSha256 = QString::fromLatin1(
             QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());

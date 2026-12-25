@@ -8,6 +8,8 @@
 #include "AiFileBoundaryPolicy.h"
 #include "AiReconciliationEngine.h"
 #include "AiToolCancellation.h"
+#include "documents/AiPdfDocumentReader.h"
+#include "documents/AiVolumeReleaseAssembler.h"
 #include "documents/AiWordSchemaAndIds.h"
 
 #include <QCryptographicHash>
@@ -18,7 +20,9 @@
 #include <QHash>
 #include <QJsonArray>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSet>
+#include <QTemporaryDir>
 #include <QUuid>
 #include <array>
 
@@ -312,6 +316,26 @@ QJsonObject AiDeliverableEngine::assembleExpertiseBooklet(const QJsonObject &arg
     const bool exportIulPdf = args.value("iul_to_pdf").toBool(false);
     const int dpi = qBound(96, args.value("dpi").toInt(150), 250);
 
+    AiVolumeFrontMatterOptions front;
+    front.titlePage = args.value("title_page").toBool(false);
+    front.tableOfContents = args.value("table_of_contents").toBool(false);
+    front.stampPageNumbers = args.value("stamp_page_numbers").toBool(false);
+    front.pageNumberCorner = args.value("page_number_corner").toString();
+    front.standardsProfile = args.value("standards_profile").toString(QStringLiteral("RU_GOST"));
+    front.volumeTitle = volumeTitle;
+    front.organization = args.value("organization").toString().trimmed();
+    front.stage = args.value("stage").toString().trimmed();
+    front.chiefEngineer = args.value("chief_engineer").toString(args.value("gip").toString()).trimmed();
+    front.releaseYear = args.value("release_year").toVariant().toString().trimmed();
+    if (front.any()) {
+        QString frontErr;
+        if (!front.normalize(&frontErr)) return makeError(frontErr);
+        if (!mergeIntoSinglePdf) {
+            return makeError(QStringLiteral("Титул, оглавление и сквозная нумерация доступны только при сборке в один PDF (merge_pdf=true)."));
+        }
+        if (!AiPdfDocumentReader::ensurePdfRuntime(&frontErr)) return makeError(frontErr);
+    }
+
     QString outDir = args.value("output_dir").toString().trimmed();
     if (outDir.isEmpty()) {
         const QString outBaseDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, AiCadOfficeEngine::defaultTempDir());
@@ -411,6 +435,7 @@ QJsonObject AiDeliverableEngine::assembleExpertiseBooklet(const QJsonObject &arg
             {"label", label},
             {"source_path", srcPath},
             {"pdf_path", pdfPath},
+            {"designation", itemCipher},
             {"size_bytes", outSz}
         });
         if (!mergeIntoSinglePdf) {
@@ -425,19 +450,107 @@ QJsonObject AiDeliverableEngine::assembleExpertiseBooklet(const QJsonObject &arg
 
     QString bookletPdfPath;
     QJsonObject bookletInspection;
+    QJsonObject frontMatter;
+    QJsonArray volumeContents;
     if (mergeIntoSinglePdf) {
         bookletPdfPath = args.value("output_pdf").toString().trimmed();
         if (bookletPdfPath.isEmpty()) {
             bookletPdfPath = QDir(outDir).filePath(QStringLiteral("%1_%2.pdf").arg(sanitizeFileName(cipher), sanitizeFileName(volumeTitle)));
         }
-        const QJsonObject mRes = AiCadOfficeEngine::mergePdfFiles(QJsonObject{
-            {"sources", pdfSourcesForMerge},
-            {"title", volumeTitle},
-            {"dpi", dpi},
-            {"output_path", bookletPdfPath}
-        });
+        // Title page, contents and numbers are completed in a private folder; only the finished
+        // volume replaces the output file.
+        QTemporaryDir stage;
+        if (front.any() && !stage.isValid()) return makeError(QStringLiteral("Не удалось создать временный каталог сборки тома."));
+        const QString mergedPath = front.any() ? stage.filePath(QStringLiteral("merged.pdf")) : bookletPdfPath;
+        const auto merge = [&](const QJsonArray &sourcesToMerge) {
+            return AiCadOfficeEngine::mergePdfFiles(QJsonObject{
+                {"sources", sourcesToMerge},
+                {"title", volumeTitle},
+                {"dpi", dpi},
+                {"output_path", mergedPath}
+            });
+        };
+        const auto pagesAdded = [](const QJsonObject &mergeRes) {
+            const QJsonObject r = mergeRes.value("result").toObject();
+            QList<int> n;
+            for (const QJsonValue &s : (r.contains("sources_detail") ? r.value("sources_detail") : r.value("sources")).toArray()) {
+                n.append(s.toObject().value("pages_added").toInt());
+            }
+            return n;
+        };
+        QJsonObject mRes = merge(pdfSourcesForMerge);
         if (!mRes.value("ok").toBool()) {
             return makeError(QStringLiteral("Ошибка сшивки PDF-тома: %1").arg(mRes.value("error").toString()));
+        }
+        if (front.any()) {
+            int titlePages = 0, tocPages = 0;
+            QString frontErr;
+            const QList<int> counts = pagesAdded(mRes);
+            if (front.titlePage || front.tableOfContents) {
+                if (counts.size() != convertedItems.size()) {
+                    return makeError(QStringLiteral("Сборщик PDF не сообщил число страниц каждого документа: оглавление не построено."));
+                }
+                QList<AiVolumeSheetIndexEntry> index;
+                int next = 1;
+                for (int i = 0; i < convertedItems.size(); ++i) {
+                    const QJsonObject item = convertedItems.at(i).toObject();
+                    AiVolumeSheetIndexEntry e;
+                    e.title = item.value("label").toString();
+                    e.sectionCode = item.value("designation").toString();
+                    e.artifactId = QString::number(i + 1);
+                    e.kind = QFileInfo(item.value("source_path").toString()).suffix().toLower();
+                    e.startPage = next;
+                    e.pageCount = counts.at(i);
+                    e.endPage = next + e.pageCount - 1;
+                    next += e.pageCount;
+                    QFile src(item.value("source_path").toString());
+                    QCryptographicHash h(QCryptographicHash::Sha256);
+                    if (!src.open(QIODevice::ReadOnly) || !h.addData(&src)) {
+                        return makeError(QStringLiteral("Не удалось прочитать исходный файл «%1» для контрольной суммы.").arg(e.title));
+                    }
+                    e.sourceSha256 = QString::fromLatin1(h.result().toHex());
+                    index.append(e);
+                }
+                const QString frontPdf = stage.filePath(QStringLiteral("front_matter.pdf"));
+                if (!AiVolumeReleaseAssembler::renderFrontMatter(front, cipher, objectName, index, frontPdf, titlePages, tocPages, &frontErr)) {
+                    return makeError(frontErr);
+                }
+                QJsonArray withFront{QJsonObject{{"file_path", frontPdf}, {"label", QStringLiteral("Титул и содержание")}}};
+                for (const QJsonValue &s : pdfSourcesForMerge) withFront.append(s);
+                mRes = merge(withFront);
+                if (!mRes.value("ok").toBool()) {
+                    return makeError(QStringLiteral("Ошибка сшивки PDF-тома: %1").arg(mRes.value("error").toString()));
+                }
+                if (pagesAdded(mRes) != QList<int>{titlePages + tocPages} + counts) {
+                    return makeError(QStringLiteral("Число страниц изменилось при повторной сшивке: оглавление было бы неверным, том не выпущен."));
+                }
+                for (const AiVolumeSheetIndexEntry &e : index) volumeContents.append(e.toJson());
+            }
+            QString finished = mergedPath;
+            if (front.stampPageNumbers) {
+                finished = stage.filePath(QStringLiteral("numbered.pdf"));
+                if (!AiVolumeReleaseAssembler::stampVolumePages(front, titlePages, mergedPath, finished, &frontErr)) return makeError(frontErr);
+            }
+            const bool vector = mRes.value("result").toObject().value("lossless_vector").toBool(false);
+            if (!vector) {
+                warnings.append(QStringLiteral("Модуль AiDwgCore не найден: страницы тома сохранены растром %1 dpi без текстового слоя.").arg(dpi));
+            }
+            frontMatter = QJsonObject{
+                {"standards_profile", front.standardsProfile},
+                {"title_pages", titlePages},
+                {"toc_pages", tocPages},
+                {"page_numbers", front.stampPageNumbers},
+                {"page_content", vector ? QStringLiteral("vector") : QStringLiteral("raster")}
+            };
+            if (front.stampPageNumbers) frontMatter.insert("page_number_corner", front.pageNumberCorner);
+
+            QFile done(finished);
+            QSaveFile target(bookletPdfPath);
+            QDir().mkpath(QFileInfo(bookletPdfPath).absolutePath());
+            if (!done.open(QIODevice::ReadOnly) || !target.open(QIODevice::WriteOnly) ||
+                target.write(done.readAll()) != done.size() || !target.commit()) {
+                return makeError(QStringLiteral("Не удалось записать PDF-том: %1").arg(bookletPdfPath));
+            }
         }
 
         const qint64 bookletSz = QFileInfo(bookletPdfPath).size();
@@ -523,6 +636,8 @@ QJsonObject AiDeliverableEngine::assembleExpertiseBooklet(const QJsonObject &arg
     if (!bookletInspection.isEmpty()) {
         out.insert("booklet_inspection", bookletInspection);
     }
+    if (!frontMatter.isEmpty()) out.insert("front_matter", frontMatter);
+    if (!volumeContents.isEmpty()) out.insert("volume_contents", volumeContents);
     if (!iulResult.isEmpty()) {
         const QString iulDocxPath = iulResult.value("file_path").toString(iulResult.value("output_path").toString());
         out.insert("iul_docx_path", iulDocxPath);
@@ -813,6 +928,10 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
     QList<AiReconcileDwgInsert> reconcileDwgInserts;
     QList<AiReconcileDwgInsert> dwgMeasuredCandidates;
     QList<AiReconcileSpecSource> reconcileSpecSources;
+    QList<AiReconcileSpecSource> pdfSpecSources; // Kept apart: a PDF usually repeats the Excel specification
+    int pdfSpecTables = 0;
+    int pdfUncertainCount = 0;
+    QStringList pdfUnreadPages;
     QJsonArray reconcileInputVersions;
     int excelRowsScanned = 0;
     int excelHiddenSkipped = 0;
@@ -1438,17 +1557,66 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                                QStringLiteral("Обнаружено пустых страниц в PDF: %1.").arg(r.value("blank_pages_count").toInt()),
                                QStringLiteral("Удалите пустые листы перед загрузкой в экспертизу."));
                 }
+                // Specification tables of the text layer take part in the quantity reconciliation.
+                AiPdfReadRequest specReq;
+                specReq.filePath = path;
+                specReq.enableOcr = false;
+                AiPdfReadResult specRead;
+                bool pdfPartial = false;
+                if (AiPdfDocumentReader::readPdf(specReq, specRead)) {
+                    QJsonArray pages;
+                    QStringList scans;
+                    for (const AiPdfPageContent &pc : specRead.pages) {
+                        pages.append(QJsonObject{{"page_number", pc.pageNumber}, {"structured_tables", pc.structuredTables}});
+                        if (pc.contentKind == QLatin1String("scan")) scans << QString::number(pc.pageNumber);
+                    }
+                    const AiPdfSpecExtraction spec =
+                        AiReconciliationEngine::specSourcesFromPdfTables(docLabel, specRead.documentSha256, pages);
+                    if (!scans.isEmpty()) {
+                        pdfUnreadPages << QStringLiteral("%1: стр. %2").arg(docLabel, scans.join(QStringLiteral(", ")));
+                    }
+                    if (spec.specTables > 0) {
+                        checksPerformed << QStringLiteral("extract_pdf_specification");
+                        pdfSpecTables += spec.specTables;
+                        pdfSpecSources.append(spec.items);
+                        reconcileInputVersions.append(QJsonObject{
+                            {QStringLiteral("file"), docLabel},
+                            {QStringLiteral("file_path"), path},
+                            {QStringLiteral("format"), ext},
+                            {QStringLiteral("role"), QStringLiteral("specification")},
+                            {QStringLiteral("sha256"), specRead.documentSha256}
+                        });
+                    }
+                    for (const QJsonValue &uv : spec.uncertainItems) {
+                        const QJsonObject u = uv.toObject();
+                        const QString address = u.value(QStringLiteral("address")).toString();
+                        const QString why = u.value(QStringLiteral("reason")).toString();
+                        pdfPartial = true;
+                        ++pdfUncertainCount;
+                        checksSkipped << QStringLiteral("uncertain_quantity_%1").arg(address);
+                        addFinding(QStringLiteral("warning"), QStringLiteral("PDF / неполные количества"), docLabel, plotId,
+                                   QStringLiteral("[%1] %2 — %3").arg(address, u.value(QStringLiteral("name")).toString(), why),
+                                   QStringLiteral("Проверьте строку спецификации в PDF: в сверку количеств она не вошла."));
+                        addIncompleteReason(QStringLiteral("%1 (%2): %3").arg(docLabel, address, why));
+                    }
+                } else {
+                    pdfPartial = true;
+                    fileErrors << specRead.error;
+                    checksSkipped << QStringLiteral("extract_pdf_specification");
+                    addIncompleteReason(QStringLiteral("%1: таблицы PDF не прочитаны (%2)").arg(docLabel, specRead.error));
+                }
                 ++pdfFilesChecked;
-                ++checkedCount;
+                if (pdfPartial) ++partiallyCheckedCount;
+                else ++checkedCount;
                 filesStatusArr.append(QJsonObject{
                     {"document", docLabel},
                     {"file_path", path},
                     {"format", ext},
-                    {"status", QStringLiteral("checked")},
+                    {"status", pdfPartial ? QStringLiteral("partially_checked") : QStringLiteral("checked")},
                     {"truncated", false},
                     {"checks_performed", QJsonArray::fromStringList(checksPerformed)},
-                    {"checks_skipped", QJsonArray{}},
-                    {"errors", QJsonArray{}}
+                    {"checks_skipped", QJsonArray::fromStringList(checksSkipped)},
+                    {"errors", QJsonArray::fromStringList(fileErrors)}
                 });
             } else {
                 const QString pErr = pr.value("error").toString(QStringLiteral("Ошибка инспекции PDF."));
@@ -1500,56 +1668,61 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
     reconcileResult.countingScope = AiReconciliationEngine::countingScopeName(
         AiReconciliationEngine::parseCountingScope(args.value(QStringLiteral("counting_scope")).toString()));
 
-    if (dwgRequested && excelRequested) {
+    // Without Excel tables the specification of the PDF volume takes their place.
+    const bool specFromPdf = !excelRequested && pdfSpecTables > 0;
+    const QString specKind = specFromPdf ? QStringLiteral("PDF") : QStringLiteral("Excel");
+    const QList<AiReconcileSpecSource> &mainSpecSources = specFromPdf ? pdfSpecSources : reconcileSpecSources;
+    const bool specTruncated = specFromPdf ? pdfUncertainCount > 0 : excelTruncated;
+    AiReconciliationOptions recOpts;
+    {
+        // Sort input versions deterministically by file name & sha256 so input order never changes results
+        QList<QJsonObject> verList;
+        for (const QJsonValue &vv : reconcileInputVersions) verList.append(vv.toObject());
+        std::sort(verList.begin(), verList.end(), [](const QJsonObject &a, const QJsonObject &b) {
+            if (a.value(QStringLiteral("file")).toString() != b.value(QStringLiteral("file")).toString()) {
+                return a.value(QStringLiteral("file")).toString() < b.value(QStringLiteral("file")).toString();
+            }
+            return a.value(QStringLiteral("sha256")).toString() < b.value(QStringLiteral("sha256")).toString();
+        });
+        QJsonArray sortedVersions;
+        for (const QJsonObject &vo : verList) sortedVersions.append(vo);
+
+        recOpts.countingScope = AiReconciliationEngine::parseCountingScope(
+            args.value(QStringLiteral("counting_scope")).toString());
+        recOpts.dedupPaperSpaceDuplicates = args.value(QStringLiteral("dedup_paper_repeats")).toBool(false);
+        recOpts.inputVersions = sortedVersions;
+
+        const QJsonObject dictObj = args.value(QStringLiteral("project_dictionary")).toObject();
+        for (auto it = dictObj.constBegin(); it != dictObj.constEnd(); ++it) {
+            recOpts.projectDictionary.insert(it.key(), it.value().toString());
+        }
+        for (const QJsonValue &uv : args.value(QStringLiteral("allowed_units")).toArray()) {
+            recOpts.allowedUnits.insert(AiReconciliationEngine::normalizeUnit(uv.toString()));
+        }
+    }
+
+    if (dwgRequested && (excelRequested || specFromPdf)) {
         if (!dwgContractValid) {
             crossCheckReason = dwgContractReason;
         } else if (dwgInspectFailed || excelReadFailed) {
-            crossCheckReason = QStringLiteral("Сверка DWG ↔ Excel не выполнена из-за ошибки чтения DWG или Excel.");
-        } else if (reconcileDwgInserts.isEmpty() || reconcileSpecSources.isEmpty()) {
+            crossCheckReason = QStringLiteral("Сверка DWG ↔ %1 не выполнена из-за ошибки чтения DWG или %1.").arg(specKind);
+        } else if (reconcileDwgInserts.isEmpty() || mainSpecSources.isEmpty()) {
             crossCheckReason = reconcileDwgInserts.isEmpty()
-                ? QStringLiteral("Сверка DWG ↔ Excel не выполнена: в чертежах DWG не найдено учитываемых блоков.")
-                : QStringLiteral("Сверка DWG ↔ Excel не выполнена: в спецификациях Excel не найдено подходящих строк с количеством.");
+                ? QStringLiteral("Сверка DWG ↔ %1 не выполнена: в чертежах DWG не найдено учитываемых блоков.").arg(specKind)
+                : QStringLiteral("Сверка DWG ↔ %1 не выполнена: в спецификациях %1 не найдено подходящих строк с количеством.").arg(specKind);
         } else {
             crossCheckExecuted = true;
-            crossCheckStatus = (dwgTruncated || excelTruncated) ? QStringLiteral("partial") : QStringLiteral("executed");
-            crossCheckReason = (dwgTruncated || excelTruncated)
-                ? QStringLiteral("Сверка выполнена частично: входные данные были усечены лимитами чтения.")
-                : QStringLiteral("Двусторонняя сверка позиций DWG ↔ Excel выполнена.");
-
-            // Sort input versions deterministically by file name & sha256 so input order never changes results
-            QList<QJsonObject> verList;
-            for (const QJsonValue &vv : reconcileInputVersions) verList.append(vv.toObject());
-            std::sort(verList.begin(), verList.end(), [](const QJsonObject &a, const QJsonObject &b) {
-                if (a.value(QStringLiteral("file")).toString() != b.value(QStringLiteral("file")).toString()) {
-                    return a.value(QStringLiteral("file")).toString() < b.value(QStringLiteral("file")).toString();
-                }
-                return a.value(QStringLiteral("sha256")).toString() < b.value(QStringLiteral("sha256")).toString();
-            });
-            QJsonArray sortedVersions;
-            for (const QJsonObject &vo : verList) sortedVersions.append(vo);
-
-            AiReconciliationOptions recOpts;
-            recOpts.countingScope = AiReconciliationEngine::parseCountingScope(
-                args.value(QStringLiteral("counting_scope")).toString());
-            recOpts.dedupPaperSpaceDuplicates = args.value(QStringLiteral("dedup_paper_repeats")).toBool(false);
-            recOpts.inputVersions = sortedVersions;
-
-            const QJsonObject dictObj = args.value(QStringLiteral("project_dictionary")).toObject();
-            for (auto it = dictObj.constBegin(); it != dictObj.constEnd(); ++it) {
-                recOpts.projectDictionary.insert(it.key(), it.value().toString());
-            }
-            const QJsonArray unitsArr = args.value(QStringLiteral("allowed_units")).toArray();
-            if (!unitsArr.isEmpty()) {
-                for (const QJsonValue &uv : unitsArr) {
-                    recOpts.allowedUnits.insert(AiReconciliationEngine::normalizeUnit(uv.toString()));
-                }
-            }
+            crossCheckStatus = (dwgTruncated || specTruncated) ? QStringLiteral("partial") : QStringLiteral("executed");
+            crossCheckReason = (dwgTruncated || specTruncated)
+                ? (specFromPdf ? QStringLiteral("Сверка DWG ↔ PDF выполнена частично: прочитаны не все количества.")
+                               : QStringLiteral("Сверка выполнена частично: входные данные были усечены лимитами чтения."))
+                : QStringLiteral("Двусторонняя сверка позиций DWG ↔ %1 выполнена.").arg(specKind);
 
             // Only promote DWG measured layer lengths/areas when they correspond to a non-discrete (length/area/volume)
             // spec key or project dictionary rule, preventing unrelated drafting layers from flooding only_in_dwg.
             if (!dwgMeasuredCandidates.isEmpty()) {
                 QSet<QString> measuredSpecKeys;
-                for (const AiReconcileSpecSource &src : reconcileSpecSources) {
+                for (const AiReconcileSpecSource &src : mainSpecSources) {
                     const QString dim = AiReconciliationEngine::unitDimension(src.unit);
                     if (dim == QLatin1String("length") || dim == QLatin1String("area") || dim == QLatin1String("volume")) {
                         const QString kt = !src.mark.trimmed().isEmpty() ? src.mark.trimmed() : src.name.trimmed();
@@ -1572,7 +1745,7 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                 }
             }
 
-            reconcileResult = AiReconciliationEngine::reconcile(reconcileDwgInserts, reconcileSpecSources, recOpts);
+            reconcileResult = AiReconciliationEngine::reconcile(reconcileDwgInserts, mainSpecSources, recOpts);
 
             for (const AiReconciliationEntry &e : reconcileResult.items) {
                 const QJsonObject firstSpecSrc = e.specSources.isEmpty() ? QJsonObject{} : e.specSources.first().toObject();
@@ -1610,12 +1783,13 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                     const QString addrHint = specAddress.isEmpty() ? QStringLiteral("адрес не определён") : specAddress;
                     addFinding(QStringLiteral("critical"), QStringLiteral("Сверка DWG ↔ Спецификация"),
                                QStringLiteral("%1 ↔ %2").arg(e.dwgItem, e.specItem), 0,
-                               QStringLiteral("Расхождение количества на %1 [%2]: на чертежах DWG — %3, в спецификации Excel (%4) — %5!")
+                               QStringLiteral("Расхождение количества на %1 [%2]: на чертежах DWG — %3, в спецификации %6 (%4) — %5!")
                                    .arg(e.absDiff, 0, 'g', 6)
                                    .arg(e.ruleId)
                                    .arg(e.dwgQty, 0, 'g', 6)
                                    .arg(addrHint)
-                                   .arg(e.specQty, 0, 'g', 6),
+                                   .arg(e.specQty, 0, 'g', 6)
+                                   .arg(specKind),
                                QStringLiteral("Актуализируйте количество в ячейке %1 или проверьте расстановку блоков на чертеже.").arg(addrHint));
                 } else if (e.resultType == QLatin1String("unit_mismatch")) {
                     addFinding(QStringLiteral("critical"), QStringLiteral("Сверка DWG ↔ Спецификация (единицы)"),
@@ -1629,8 +1803,8 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                                QStringLiteral("Добавьте однозначное сопоставление в словарь проекта (project_dictionary)."));
                 } else if (e.resultType == QLatin1String("only_in_dwg")) {
                     addFinding(QStringLiteral("warning"), QStringLiteral("Сверка DWG ↔ Спецификация"), e.dwgItem, 0,
-                               QStringLiteral("Блок/элемент «%1» (на чертежах: %2 шт.) не найден в спецификации Excel.")
-                                   .arg(e.dwgItem).arg(e.dwgQty, 0, 'g', 6),
+                               QStringLiteral("Блок/элемент «%1» (на чертежах: %2 шт.) не найден в спецификации %3.")
+                                   .arg(e.dwgItem).arg(e.dwgQty, 0, 'g', 6).arg(specKind),
                                QStringLiteral("Проверьте, включена ли позиция в спецификацию оборудования/материалов."));
                 } else if (e.resultType == QLatin1String("only_in_spec")) {
                     const QString addrHint = specAddress.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(specAddress);
@@ -1647,14 +1821,71 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
             addIncompleteReason(crossCheckReason);
         }
     } else if (dwgRequested) {
-        crossCheckReason = QStringLiteral("В комплекте нет таблиц Excel для двусторонней сверки с DWG.");
+        crossCheckReason = pdfUnreadPages.isEmpty()
+            ? QStringLiteral("В комплекте нет таблиц Excel или спецификаций в PDF для двусторонней сверки с DWG.")
+            : QStringLiteral("В комплекте нет таблиц Excel, а страницы PDF без текстового слоя не читались (%1).").arg(pdfUnreadPages.join(QStringLiteral("; ")));
     } else if (excelRequested) {
         crossCheckReason = QStringLiteral("В комплекте нет чертежей DWG/DXF для двусторонней сверки со спецификациями Excel.");
     } else {
         crossCheckReason = QStringLiteral("В комплекте нет пары DWG + Excel для двусторонней сверки.");
     }
 
+    // E1. The specification printed in the PDF volume against the Excel BOQ
+    QJsonObject pdfExcelCheck{{"executed", false}, {"pdf_spec_tables", pdfSpecTables}, {"pdf_positions", pdfSpecSources.size()},
+                              {"pdf_uncertain_quantities", pdfUncertainCount}};
+    if (!pdfUnreadPages.isEmpty()) {
+        pdfExcelCheck.insert(QStringLiteral("pages_without_text_layer"), QJsonArray::fromStringList(pdfUnreadPages));
+    }
+    bool pdfExcelSkipped = false;
+    if (pdfSpecTables > 0 && excelRequested) {
+        if (excelReadFailed || pdfSpecSources.isEmpty() || reconcileSpecSources.isEmpty()) {
+            pdfExcelSkipped = true;
+            const QString why = excelReadFailed ? QStringLiteral("Сверка PDF ↔ Excel не выполнена из-за ошибки чтения Excel.")
+                                                : QStringLiteral("Сверка PDF ↔ Excel не выполнена: в одном из документов нет строк с количеством.");
+            pdfExcelCheck.insert(QStringLiteral("reason"), why);
+            addIncompleteReason(why);
+        } else {
+            const QJsonObject rec = AiReconciliationEngine::reconcileSpecifications(pdfSpecSources, reconcileSpecSources, recOpts);
+            for (auto it = rec.constBegin(); it != rec.constEnd(); ++it) pdfExcelCheck.insert(it.key(), it.value());
+            pdfExcelCheck.insert(QStringLiteral("executed"), true);
+            pdfExcelCheck.insert(QStringLiteral("status"), pdfUncertainCount > 0 || excelTruncated ? QStringLiteral("partial")
+                                                                                                 : QStringLiteral("executed"));
+            const auto where = [](const QJsonObject &side) {
+                QStringList a;
+                for (const QJsonValue &s : side.value(QStringLiteral("sources")).toArray()) {
+                    a << s.toObject().value(QStringLiteral("address")).toString();
+                }
+                return a.join(QStringLiteral(", "));
+            };
+            const auto amount = [](const QJsonObject &side) {
+                return (QString::number(side.value(QStringLiteral("qty")).toDouble(), 'g', 10) + QLatin1Char(' ') +
+                        side.value(QStringLiteral("unit")).toString()).trimmed();
+            };
+            const QString category = QStringLiteral("Сверка PDF-спецификация ↔ Excel");
+            for (const QJsonValue &iv : rec.value(QStringLiteral("items")).toArray()) {
+                const QJsonObject it = iv.toObject();
+                const QString type = it.value(QStringLiteral("result_type")).toString();
+                const QJsonObject l = it.value(QStringLiteral("left")).toObject(), r = it.value(QStringLiteral("right")).toObject();
+                if (type == QLatin1String("matched")) continue;
+                if (type == QLatin1String("quantity_mismatch") || type == QLatin1String("unit_mismatch")) {
+                    addFinding(QStringLiteral("critical"), category, l.value(QStringLiteral("item")).toString(), 0,
+                               QStringLiteral("%1 PDF (%2): %3; Excel (%4): %5.")
+                                   .arg(it.value(QStringLiteral("explanation")).toString(), where(l), amount(l), where(r), amount(r)),
+                               QStringLiteral("Выясните, какая из спецификаций актуальна, и выпустите их в одной редакции."));
+                } else {
+                    const bool onlyExcel = type == QLatin1String("only_in_right");
+                    const QJsonObject s = onlyExcel ? r : l;
+                    addFinding(QStringLiteral("warning"), category, s.value(QStringLiteral("item")).toString(), 0,
+                               QStringLiteral("%1 (%2): %3. %4").arg(onlyExcel ? QStringLiteral("Только в Excel") : QStringLiteral("Только в PDF"),
+                                                                    where(s), amount(s), it.value(QStringLiteral("explanation")).toString()),
+                               QStringLiteral("Проверьте полноту второй спецификации или добавьте правило в словарь проекта."));
+                }
+            }
+        }
+    }
+
     const QJsonObject crossCheckObj{
+        {"spec_source", specKind.toLower()},
         {"status", crossCheckStatus},
         {"executed", crossCheckExecuted},
         {"reason", crossCheckReason},
@@ -1728,7 +1959,7 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
 
     const bool incomplete = (failedCount > 0) || (missingCount > 0) || (partiallyCheckedCount > 0) ||
                             (unsupportedCount > 0) || !dwgContractValid ||
-                            (dwgRequested && excelRequested && !crossCheckExecuted) ||
+                            (dwgRequested && (excelRequested || specFromPdf) && !crossCheckExecuted) || pdfExcelSkipped ||
                             (checkDwgClashes && dwgCoordList.size() >= 2 && !coordExecuted);
 
     QJsonArray rulesSummary{
@@ -1739,6 +1970,9 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
         QJsonObject{{"rule", QStringLiteral("cross_check_dwg_spec")},
                     {"status", crossCheckStatus},
                     {"reason", crossCheckReason}},
+        QJsonObject{{"rule", QStringLiteral("cross_check_pdf_excel")},
+                    {"status", pdfSpecTables == 0 || !excelRequested ? QStringLiteral("not_applicable")
+                                                                     : (pdfExcelSkipped ? QStringLiteral("not_executed") : pdfExcelCheck.value(QStringLiteral("status")).toString())}},
         QJsonObject{{"rule", QStringLiteral("dwg_clash_coordination")},
                     {"status", (!checkDwgClashes || dwgCoordList.size() < 2) ? QStringLiteral("not_applicable") : (coordExecuted ? QStringLiteral("executed") : QStringLiteral("failed"))}}
     };
@@ -1774,6 +2008,7 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
         }},
         {"rules_summary", rulesSummary},
         {"cross_check", crossCheckObj},
+        {"cross_check_pdf_excel", pdfExcelCheck},
         {"complete", !incomplete},
         {"incomplete", incomplete},
         {"incomplete_reasons", QJsonArray::fromStringList(incompleteReasons)},

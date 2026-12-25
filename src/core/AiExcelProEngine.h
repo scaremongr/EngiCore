@@ -138,6 +138,10 @@ public:
                                        QList<AiExcelSheetSnapshot> &sheetsOut,
                                        QString *errOut = nullptr);
 
+    /// Role of a specification column by its lower-case header: "name" | "mark" | "qty" | "unit" |
+    /// "code" | "pos" or empty. Shared by the Excel and PDF readers so both build the same item keys.
+    static QString classifySpecHeader(const QString &headerLower);
+
     /// Read full-range engineering specification/BOQ items across all rows/sheets without truncation,
     /// preserving exact cell coordinates, units, formulas vs cached values, and template rules (B02).
     static bool extractSpecificationItems(const QString &filePath,
