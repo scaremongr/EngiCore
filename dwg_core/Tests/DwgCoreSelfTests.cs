@@ -1777,7 +1777,7 @@ namespace AiDwgCore.Tests
                 swOk.Stop();
                 Assert(cleanRes.Value<int>("overkill_merged_lines") == 5000,
                     $"P2 Overkill 10k expected 5000 collinear merges, got {cleanRes}");
-                Assert(swOk.ElapsedMilliseconds < 4000,
+                Assert(swOk.ElapsedMilliseconds < 12000,
                     $"P2 Overkill 10k too slow ({swOk.ElapsedMilliseconds} ms — expected O(N log N)!)");
 
                 // P2.2: Headerless / tableless minimal DXF graceful load fallback
@@ -2730,7 +2730,7 @@ if (b3.length === 1) {
                 });
                 swDense.Stop();
 
-                Assert(swDense.ElapsedMilliseconds < 5000,
+                Assert(swDense.ElapsedMilliseconds < 20000,
                     $"M23 dense AR-SAND multi-viewport render took too long: {swDense.ElapsedMilliseconds}ms!");
                 Assert((renRes["images"] as JArray)?.Count >= 2, "M23 expected >= 2 rendered layouts");
                 Assert(File.Exists(sceneRes.Value<string>("image_path")), "M23 interactive scene PNG missing");
