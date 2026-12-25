@@ -147,6 +147,7 @@ struct AiEvalCaseReport {
     QString executionMode = QStringLiteral("live_model"); // "live_model" | "recorded_replay" | "prepared_model_test"
     int avgToolSchemasCount = 0;
     qint64 avgToolSchemasBytes = 0;
+    QStringList schemaRecoveryNotes;
 };
 
 struct AiEvalRunConfig {
@@ -166,6 +167,7 @@ struct AiEvalRunConfig {
     QString gitCommit;
     QString customCasesDir;
     QString executionMode = QStringLiteral("live_model");
+    bool legacyAutoOutputPathFallback = false; // W3-18: disabled by default to stop masking missing output_path
 };
 
 struct AiEvalSuiteReport {
@@ -247,6 +249,8 @@ public:
     static QString defaultReportsDir();
     static QString renderMarkdownReport(const AiEvalSuiteReport &suite);
     static QJsonObject suiteReportToJson(const AiEvalSuiteReport &suite);
+    static QJsonObject classifyAciBottlenecks(const AiEvalSuiteReport &suite, QString *markdownOut = nullptr);
+    static QJsonObject classifyAciBottlenecksFromJson(const QJsonObject &reportJson, QString *markdownOut = nullptr);
 
     /// Unit-testable offline helpers (creates temp fixtures for a case & runs deterministic checks)
     static bool prepareFixturesForCase(const QString &caseId,

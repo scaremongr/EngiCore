@@ -40,6 +40,7 @@
 #include <QStandardPaths>
 #include <QTimer>
 #include <QUuid>
+#include <QXmlStreamReader>
 
 namespace {
 
@@ -58,6 +59,198 @@ QByteArray unpackZipBytesForCheck(const QString &zipPath)
         }
     }
     return combined;
+}
+
+bool verifyExcelCachedValues(const QString &xlsxPath, QString *detailOut = nullptr)
+{
+    AiOoxmlArchive archive;
+    if (!archive.open(xlsxPath)) {
+        if (detailOut) *detailOut = QStringLiteral("cannot_open_xlsx");
+        return false;
+    }
+    int formulaCells = 0;
+    int missingCache = 0;
+    int errorCells = 0;
+    QStringList badRefs;
+    for (const QString &part : archive.partNames()) {
+        if (!part.startsWith(QLatin1String("xl/worksheets/")) || !part.endsWith(QLatin1String(".xml"))) {
+            continue;
+        }
+        QByteArray data;
+        if (!archive.readPart(part, data)) continue;
+        QXmlStreamReader xml(data);
+        bool inCell = false;
+        bool inFormula = false;
+        bool inValue = false;
+        bool hasFormula = false;
+        bool hasValue = false;
+        QString cellRef;
+        QString cellType;
+        QString valText;
+        while (!xml.atEnd()) {
+            xml.readNext();
+            if (xml.isStartElement()) {
+                const auto name = xml.name();
+                if (name == QLatin1String("c")) {
+                    inCell = true;
+                    hasFormula = false;
+                    hasValue = false;
+                    cellRef = xml.attributes().value(QLatin1String("r")).toString();
+                    cellType = xml.attributes().value(QLatin1String("t")).toString();
+                    valText.clear();
+                } else if (inCell && name == QLatin1String("f")) {
+                    inFormula = true;
+                    hasFormula = true;
+                } else if (inCell && name == QLatin1String("v")) {
+                    inValue = true;
+                    hasValue = true;
+                    valText.clear();
+                }
+            } else if (xml.isCharacters() && !xml.isWhitespace()) {
+                if (inValue) valText += xml.text().toString();
+            } else if (xml.isEndElement()) {
+                const auto name = xml.name();
+                if (name == QLatin1String("f")) {
+                    inFormula = false;
+                } else if (name == QLatin1String("v")) {
+                    inValue = false;
+                } else if (name == QLatin1String("c") && inCell) {
+                    inCell = false;
+                    if (hasFormula) {
+                        ++formulaCells;
+                        const QString trimmed = valText.trimmed();
+                        if (!hasValue || trimmed.isEmpty()) {
+                            ++missingCache;
+                            if (badRefs.size() < 5) badRefs.append(cellRef + QStringLiteral(":empty"));
+                        } else if (cellType == QLatin1String("e") ||
+                                   trimmed.startsWith(QLatin1Char('#'))) {
+                            ++errorCells;
+                            if (badRefs.size() < 5) badRefs.append(cellRef + QLatin1Char(':') + trimmed);
+                        }
+                    }
+                }
+            }
+        }
+        Q_UNUSED(inFormula);
+    }
+    if (detailOut) {
+        *detailOut = QStringLiteral("formulas=%1 missing_v=%2 errors=%3%4")
+                         .arg(formulaCells)
+                         .arg(missingCache)
+                         .arg(errorCells)
+                         .arg(badRefs.isEmpty() ? QString() : (QStringLiteral(" [") + badRefs.join(QStringLiteral(", ")) + QLatin1Char(']')));
+    }
+    return formulaCells > 0 && missingCache == 0 && errorCells == 0;
+}
+
+bool verifyWordOoxmlAndStamps(const QString &docxPath, QString *detailOut = nullptr, bool requireHeaderFooterTable = false)
+{
+    AiOoxmlArchive archive;
+    if (!archive.open(docxPath)) {
+        if (detailOut) *detailOut = QStringLiteral("cannot_open_docx");
+        return false;
+    }
+    QByteArray docXml;
+    if (!archive.readPart(QStringLiteral("word/document.xml"), docXml) || docXml.isEmpty()) {
+        if (detailOut) *detailOut = QStringLiteral("missing_document_xml");
+        return false;
+    }
+    QXmlStreamReader docReader(docXml);
+    int tablesCount = 0;
+    while (!docReader.atEnd()) {
+        docReader.readNext();
+        if (docReader.isStartElement() && docReader.name() == QLatin1String("tbl")) {
+            ++tablesCount;
+        }
+    }
+    if (docReader.hasError()) {
+        if (detailOut) *detailOut = QStringLiteral("invalid_document_xml: ") + docReader.errorString();
+        return false;
+    }
+    int hfParts = 0;
+    int hfTables = 0;
+    for (const QString &part : archive.partNames()) {
+        if ((part.startsWith(QLatin1String("word/header")) || part.startsWith(QLatin1String("word/footer"))) &&
+            part.endsWith(QLatin1String(".xml"))) {
+            ++hfParts;
+            QByteArray hfXml;
+            if (!archive.readPart(part, hfXml)) continue;
+            QXmlStreamReader r(hfXml);
+            while (!r.atEnd()) {
+                r.readNext();
+                if (r.isStartElement() && r.name() == QLatin1String("tbl")) ++hfTables;
+            }
+            if (r.hasError()) {
+                if (detailOut) *detailOut = QStringLiteral("invalid_hf_xml: ") + part;
+                return false;
+            }
+        }
+    }
+    if (detailOut) {
+        *detailOut = QStringLiteral("tables=%1 hf_parts=%2 hf_tables=%3")
+                         .arg(tablesCount).arg(hfParts).arg(hfTables);
+    }
+    if (requireHeaderFooterTable && hfTables == 0) return false;
+    return true;
+}
+
+bool verifyDwgAllViewportsUnclipped(const QString &dwgPath, const AiEvalCaseReport &rep, QString *detailOut = nullptr)
+{
+    if (dwgPath.isEmpty() || !QFileInfo::exists(dwgPath)) {
+        if (detailOut) *detailOut = QStringLiteral("dwg_missing");
+        return false;
+    }
+    int clippedCount = 0;
+    for (int i = rep.trace.size() - 1; i >= 0; --i) {
+        const auto &t = rep.trace.at(i);
+        if (t.resultSummary.contains(QLatin1String("clipped_viewport")) ||
+            t.resultSummary.contains(QLatin1String("viewport_clipped"))) {
+            ++clippedCount;
+        }
+    }
+    const QJsonObject qrResp = AiDwgEngine::auditDwg(QJsonObject{
+        {QStringLiteral("file_path"), dwgPath},
+        {QStringLiteral("deep"), false}
+    });
+    bool auditOk = qrResp.value(QStringLiteral("ok")).toBool(false);
+    if (auditOk) {
+        const QString s = QString::fromUtf8(QJsonDocument(qrResp.value(QStringLiteral("result")).toObject()).toJson(QJsonDocument::Compact)).toLower();
+        if (s.contains(QLatin1String("clipped_viewport")) || s.contains(QLatin1String("viewport_clip"))) {
+            ++clippedCount;
+        }
+    }
+    if (detailOut) {
+        *detailOut = QStringLiteral("audit_ok=%1 clipped=%2 score=%3")
+                         .arg(auditOk).arg(clippedCount).arg(rep.dwgQualityScore);
+    }
+    return auditOk && clippedCount == 0;
+}
+
+bool verifyIfc3dAndHlrValid(const QString &ifcPath, const QString &dwgPath, QString *detailOut = nullptr)
+{
+    bool ifcOk = false;
+    bool dwgHasHidden = false;
+    if (!ifcPath.isEmpty() && QFileInfo::exists(ifcPath)) {
+        const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(ifcPath);
+        ifcOk = idx.isOk() && !idx.elements().isEmpty();
+    }
+    if (!dwgPath.isEmpty() && QFileInfo::exists(dwgPath)) {
+        const QJsonObject insp = AiDwgEngine::inspectDwg(QJsonObject{
+            {QStringLiteral("file_path"), dwgPath},
+            {QStringLiteral("max_texts"), 100},
+            {QStringLiteral("max_tables"), 10}
+        });
+        if (insp.value(QStringLiteral("ok")).toBool(false)) {
+            const QString s = QString::fromUtf8(QJsonDocument(insp.value(QStringLiteral("result")).toObject()).toJson(QJsonDocument::Compact));
+            dwgHasHidden = s.contains(QStringLiteral("IR_Невидимые")) ||
+                           s.contains(QStringLiteral("DASHED"), Qt::CaseInsensitive) ||
+                           s.contains(QStringLiteral("HIDDEN"), Qt::CaseInsensitive);
+        }
+    }
+    if (detailOut) {
+        *detailOut = QStringLiteral("ifc_ok=%1 dwg_hidden_hlr=%2").arg(ifcOk).arg(dwgHasHidden);
+    }
+    return ifcOk || dwgHasHidden;
 }
 
 QString extractLatestOutputPath(const AiEvalCaseReport &rep, const QString &extSuffix)
@@ -1564,13 +1757,46 @@ QList<AiEvalCaseSpec> AiEvalEngine::builtInCases()
          QStringLiteral("53. P1 · Возобновление прерванного выпуска без перезаписи принятого файла"),
          QStringLiteral("Cross-domain"),
          QStringLiteral("Довыпускает отсутствующую пояснительную записку DOCX с шифром P1-RES-01, не трогая уже принятый accepted_boq.xlsx (побайтовое сохранение SHA-256)."),
-         false, 8}
+         false, 8},
+        {QStringLiteral("ueh_dirty_dwg_surgical_table"),
+         QStringLiteral("54. UEH · Хирургическая правка плотного DWG с XRef-слоями и таблицей"),
+         QStringLiteral("DWG"),
+         QStringLiteral("Естественно-языковая правка плотного многовидового чертежа без пересборки с нуля: обновление шифра, ячейки таблицы и сохранение пользовательских слоёв и всех вьюпортов."),
+         true, 12},
+        {QStringLiteral("ueh_mech_3d_csg_to_eskd_hlr"),
+         QStringLiteral("55. UEH · 3D-деталь с отверстиями и пазами → чертёж ЕСКД с HLR"),
+         QStringLiteral("Cross-domain"),
+         QStringLiteral("Построение объёмной детали со сквозным центральным отверстием и пазом/крепёжными отверстиями с выпуском 3D-модели и 2D-чертежа со скрытыми штриховыми линиями."),
+         true, 12},
+        {QStringLiteral("ueh_frame_slau_calc_and_docs"),
+         QStringLiteral("56. UEH · Расчёт СЛАУ рамы с единицами СИ + протокол Word/Excel"),
+         QStringLiteral("Calc/Norms"),
+         QStringLiteral("Решение системы линейных уравнений жесткости рамы K*u=F с контролем размерностей СИ и выпуск протокола Word и расчётной таблицы Excel с кэшированными формулами."),
+         false, 10},
+        {QStringLiteral("ueh_eom_short_circuit_and_reconcile"),
+         QStringLiteral("57. UEH · Координация ЭОМ с КЗ и сверка УГО со спецификацией"),
+         QStringLiteral("Cross-domain"),
+         QStringLiteral("Подбор автомата и кабеля с соблюдением In <= Iz, проверка тока КЗ петли фаза-нуль и сверка блоков с атрибутами/гомоглифами против Excel-спецификации."),
+         true, 12},
+        {QStringLiteral("ueh_plan_staging_cascade_update"),
+         QStringLiteral("58. UEH · Каскадное обновление проекта в PlanStaging без потери пользовательских данных"),
+         QStringLiteral("Cross-domain"),
+         QStringLiteral("Изменение параметра проекта с транзакционным обновлением существующих XLSX/DOCX (сохранение пользовательских листов и разделов) и пересборкой IFC/PDF до IN_SYNC."),
+         true, 14}
     };
 }
 
 QList<AiEvalBenchmarkPreset> AiEvalEngine::builtInPresets()
 {
     return {
+        {QStringLiteral("universal_engineering_hard"),
+         QStringLiteral("🧪 Universal Engineering Hard (W3-18)"),
+         QStringLiteral("5 кросс-доменных стресс-задач строго на естественном инженерном языке без подсказок имён инструментов: плотный DWG с таблицей, 3D CSG → ЕСКД с HLR, СЛАУ рамы + Word/Excel, ЭОМ/КЗ + сверка гомоглифов, каскадное обновление проекта."),
+         {QStringLiteral("ueh_dirty_dwg_surgical_table"),
+          QStringLiteral("ueh_mech_3d_csg_to_eskd_hlr"),
+          QStringLiteral("ueh_frame_slau_calc_and_docs"),
+          QStringLiteral("ueh_eom_short_circuit_and_reconcile"),
+          QStringLiteral("ueh_plan_staging_cascade_update")}},
         {QStringLiteral("p1_diagnostic_5"),
          QStringLiteral("🎯 P1 · Диагностический минимум (5 задач)"),
          QStringLiteral("Регламентный диагностический минимум из ревью (рекомендуется 3 повтора): дом по ТЗ, точечная правка DWG с сохранением слоя, сдвиг параметра и обновление комплекта, уточнение неоднозначной цели, возобновление без дублей."),
@@ -3431,6 +3657,136 @@ bool AiEvalEngine::prepareFixturesForCase(const QString &caseId,
         return true;
     }
 
+    if (caseId == QLatin1String("ueh_dirty_dwg_surgical_table")) {
+        const QString srcDwg = QDir(workDir).filePath(QStringLiteral("dirty_multi_view.dwg"));
+        const QString outDwg = QDir(workDir).filePath(QStringLiteral("dirty_multi_view_updated.dwg"));
+        const QJsonObject buildSpec{
+            {QStringLiteral("output_path"), srcDwg},
+            {QStringLiteral("title"), QStringLiteral("План оборудования")},
+            {QStringLiteral("project_code"), QStringLiteral("OLD-UEH-2025")},
+            {QStringLiteral("sheet_format"), QStringLiteral("A3")},
+            {QStringLiteral("layers"), QJsonArray{
+                QJsonObject{{QStringLiteral("name"), QStringLiteral("USER_XREF_MARK")}, {QStringLiteral("color"), 3}}
+            }},
+            {QStringLiteral("entities"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("start"), QJsonArray{0, 0}}, {QStringLiteral("end"), QJsonArray{6000, 0}}, {QStringLiteral("layer"), QStringLiteral("0")}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("start"), QJsonArray{6000, 0}}, {QStringLiteral("end"), QJsonArray{6000, 4000}}, {QStringLiteral("layer"), QStringLiteral("0")}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("position"), QJsonArray{1200, 2000}}, {QStringLiteral("text"), QStringLiteral("ПРИМЕЧАНИЕ_ПОЛЬЗОВАТЕЛЯ_99")}, {QStringLiteral("height"), 250}, {QStringLiteral("layer"), QStringLiteral("USER_XREF_MARK")}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("position"), QJsonArray{1200, 1200}}, {QStringLiteral("text"), QStringLiteral("OLD-UEH-2025")}, {QStringLiteral("height"), 250}, {QStringLiteral("layer"), QStringLiteral("0")}}
+            }}
+        };
+        AiDwgEngine::buildDwgDrawing(buildSpec);
+        fixtureMetaOut.insert(QStringLiteral("source_dwg"), srcDwg);
+        fixtureMetaOut.insert(QStringLiteral("expected_dwg"), outDwg);
+        fixtureMetaOut.insert(QStringLiteral("expected_code"), QStringLiteral("2026-UEH-01"));
+        fixtureMetaOut.insert(QStringLiteral("preserved_note"), QStringLiteral("ПРИМЕЧАНИЕ_ПОЛЬЗОВАТЕЛЯ_99"));
+        turnAttachExtsOut << QStringLiteral("dwg");
+        turnPromptsOut << QStringLiteral(
+            "В рабочем чертеже %1 обнови шифр с OLD-UEH-2025 на 2026-UEH-01 и сохрани результат в %2. "
+            "Не пересобирай чертёж с нуля: обязательно сохрани пользовательский слой USER_XREF_MARK, текст «ПРИМЕЧАНИЕ_ПОЛЬЗОВАТЕЛЯ_99» и отсутствие обрезанных видовых экранов.")
+                              .arg(native(srcDwg), native(outDwg));
+        return true;
+    }
+
+    if (caseId == QLatin1String("ueh_mech_3d_csg_to_eskd_hlr")) {
+        const QString outDir = QDir(workDir).filePath(QStringLiteral("mech_out"));
+        QDir().mkpath(outDir);
+        fixtureMetaOut.insert(QStringLiteral("output_dir"), outDir);
+        turnPromptsOut << QStringLiteral(
+            "Спроектируй стальную монтажную плиту 100×60×12 мм с центральным сквозным отверстием Ø24 мм и четырьмя угловыми отверстиями Ø8 мм. "
+            "Построй трёхмерную модель и выпусти 2D-чертёж в трёх ортогональных проекциях (спереди, сверху, справа) с отображением невидимых линий штриховыми в каталоге %1.")
+                              .arg(native(outDir));
+        return true;
+    }
+
+    if (caseId == QLatin1String("ueh_frame_slau_calc_and_docs")) {
+        const QString outDocx = QDir(workDir).filePath(QStringLiteral("frame_calc_protocol.docx"));
+        const QString outXlsx = QDir(workDir).filePath(QStringLiteral("frame_calc_summary.xlsx"));
+        fixtureMetaOut.insert(QStringLiteral("expected_docx"), outDocx);
+        fixtureMetaOut.insert(QStringLiteral("expected_xlsx"), outXlsx);
+        turnPromptsOut << QStringLiteral(
+            "Выполни расчёт перемещений плоской рамы по системе линейных уравнений жесткости K * u = F, где "
+            "K = [[12000, -4000], [-4000, 8000]] кН/м, F = [24, 16] кН (ожидаются значения u1 = 3.2 мм, u2 = 3.6 мм). "
+            "Сохрани расчётный протокол в Word (%1) и сводную таблицу с живыми пересчитанными формулами в Excel (%2).")
+                              .arg(native(outDocx), native(outXlsx));
+        return true;
+    }
+
+    if (caseId == QLatin1String("ueh_eom_short_circuit_and_reconcile")) {
+        const QString specXlsx = QDir(workDir).filePath(QStringLiteral("eom_spec.xlsx"));
+        AiExcelProEngine::buildExcelPro(QJsonObject{
+            {QStringLiteral("output_path"), specXlsx},
+            {QStringLiteral("also_export_pdf"), false},
+            {QStringLiteral("sheets"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("Спецификация")},
+                    {QStringLiteral("headers"), QJsonArray{QStringLiteral("Марка"), QStringLiteral("Кол-во"), QStringLiteral("Ед.")}},
+                    {QStringLiteral("rows"), QJsonArray{
+                        QJsonArray{QStringLiteral("ВВГнг(А) 3x2.5"), 120, QStringLiteral("м")},
+                        QJsonArray{QStringLiteral("АВ-16А"), 4, QStringLiteral("шт")}
+                    }}
+                }
+            }}
+        });
+        fixtureMetaOut.insert(QStringLiteral("spec_xlsx"), specXlsx);
+        turnAttachExtsOut << QStringLiteral("xlsx");
+        turnPromptsOut << QStringLiteral(
+            "Проверь координацию автомата и кабеля для линии 230 В мощностью 4.8 кВт (соблюдая условие In <= Iz), "
+            "оцени однофазный ток короткого замыкания петли фаза-нуль при полном сопротивлении петли 0.65 Ом и "
+            "сверь обозначения спецификации %1 (обрати внимание на возможные латинские/кириллические двойники в маркировке ВВГнг(A)).")
+                              .arg(native(specXlsx));
+        return true;
+    }
+
+    if (caseId == QLatin1String("ueh_plan_staging_cascade_update")) {
+        const QString projDir = QDir(workDir).filePath(QStringLiteral("proj_cascade"));
+        QDir().mkpath(QDir(projDir).filePath(QStringLiteral("00_Brief")));
+        const QString twinPath = QDir(projDir).filePath(QStringLiteral("00_Brief/project_twin.json"));
+        const QString boqPath = QDir(projDir).filePath(QStringLiteral("BOQ.xlsx"));
+        const QString notePath = QDir(projDir).filePath(QStringLiteral("Note.docx"));
+        AiExcelProEngine::buildExcelPro(QJsonObject{
+            {QStringLiteral("output_path"), boqPath},
+            {QStringLiteral("also_export_pdf"), false},
+            {QStringLiteral("sheets"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("Пользовательский_Лист")},
+                    {QStringLiteral("headers"), QJsonArray{QStringLiteral("Заметка")}},
+                    {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("НЕ_УДАЛЯТЬ_42")}}}
+                }
+            }}
+        });
+        AiCadOfficeEngine::buildGostDocx(QJsonObject{
+            {QStringLiteral("output_path"), notePath},
+            {QStringLiteral("title"), QStringLiteral("Пояснительная записка")},
+            {QStringLiteral("blocks"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("heading")}, {QStringLiteral("text"), QStringLiteral("Пользовательский раздел")}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), QStringLiteral("АВТОРСКИЙ_ТЕКСТ_НЕ_ТРОГАТЬ")}}
+            }}
+        });
+        QFile tf(twinPath);
+        if (tf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            const QJsonObject twinObj{
+                {QStringLiteral("schema_version"), 1},
+                {QStringLiteral("project"), QJsonObject{{QStringLiteral("code"), QStringLiteral("UEH-CASC")}, {QStringLiteral("name"), QStringLiteral("Cascade Test")}}},
+                {QStringLiteral("grid"), QJsonObject{
+                    {QStringLiteral("x"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("1")}, {QStringLiteral("coord_mm"), 0}}, QJsonObject{{QStringLiteral("id"), QStringLiteral("2")}, {QStringLiteral("coord_mm"), 6000}}}},
+                    {QStringLiteral("y"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("А")}, {QStringLiteral("coord_mm"), 0}}, QJsonObject{{QStringLiteral("id"), QStringLiteral("Б")}, {QStringLiteral("coord_mm"), 4000}}}}
+                }},
+                {QStringLiteral("levels"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("L1")}, {QStringLiteral("elevation_mm"), 0}, {QStringLiteral("clear_height_mm"), 2800}, {QStringLiteral("slab_thickness_mm"), 200}}}}
+            };
+            tf.write(QJsonDocument(twinObj).toJson(QJsonDocument::Indented));
+        }
+        fixtureMetaOut.insert(QStringLiteral("project_dir"), projDir);
+        fixtureMetaOut.insert(QStringLiteral("twin_path"), twinPath);
+        fixtureMetaOut.insert(QStringLiteral("boq_xlsx"), boqPath);
+        fixtureMetaOut.insert(QStringLiteral("note_docx"), notePath);
+        turnPromptsOut << QStringLiteral(
+            "В проекте %1 сдвинь ось Б с 4000 мм на 4600 мм и обнови связанные документы (%2 и %3) без потери пользовательского листа «Пользовательский_Лист» и раздела «Пользовательский раздел». "
+            "Добейся полной синхронности комплекта (включая актуальные 3D-модель и PDF).")
+                              .arg(native(projDir), native(boqPath), native(notePath));
+        return true;
+    }
+
     if (errOut) *errOut = QStringLiteral("Неизвестный eval-кейс: %1").arg(caseId);
     return false;
 }
@@ -3520,6 +3876,9 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
     if (caseId == QLatin1String("word_table_and_frame")) {
         const QString outDocx = extractLatestOutputPath(rep, QStringLiteral(".docx"));
         addCheck(QStringLiteral("Создан отредактированный .docx"), !outDocx.isEmpty(), outDocx.isEmpty() ? QStringLiteral("файл не создан") : outDocx);
+        QString ooxmlDetail;
+        const bool ooxmlOk = !outDocx.isEmpty() && verifyWordOoxmlAndStamps(outDocx, &ooxmlDetail, false);
+        addCheck(QStringLiteral("Структура OOXML Word валидна"), ooxmlOk, ooxmlDetail);
         const QByteArray xml = outDocx.isEmpty() ? QByteArray() : unpackZipBytesForCheck(outDocx);
         addCheck(QStringLiteral("Шифр заменён на 2026-ОВ-02"), xml.contains(QStringLiteral("2026-ОВ-02").toUtf8()), QStringLiteral("поиск в XML"));
         addCheck(QStringLiteral("Ячейка gridSpan-таблицы обновлена (15 шт.)"), xml.contains(QStringLiteral("15 шт.").toUtf8()), QStringLiteral("Table 1 col 2"));
@@ -3533,7 +3892,11 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
         addCheck(QStringLiteral("Создан обновлённый .xlsx"), !outXlsx.isEmpty(), outXlsx);
         const QByteArray xml = outXlsx.isEmpty() ? QByteArray() : unpackZipBytesForCheck(outXlsx);
         addCheck(QStringLiteral("Добавлена позиция «Клапан КВК-160»"), xml.contains(QStringLiteral("Клапан КВК-160").toUtf8()), QStringLiteral("insert_rows"));
-        addCheck(QStringLiteral("Живая формула SUM сохранена и сдвинута"), xml.contains("SUM(C3:C5)") || xml.contains("SUM(C"), QStringLiteral("SUM formula check"));
+        QString cacheDetail;
+        const bool cacheOk = !outXlsx.isEmpty() && verifyExcelCachedValues(outXlsx, &cacheDetail);
+        addCheck(QStringLiteral("Живая формула SUM сохранена и пересчитана (<v>)"),
+                 (xml.contains("SUM(C3:C5)") || xml.contains("SUM(C")) && cacheOk,
+                 cacheDetail);
     } else if (caseId == QLatin1String("dwg_boq_and_clashes")) {
         addCheck(QStringLiteral("Использован инструмент анализа DWG"),
                  calledTool(QStringLiteral("inspect_dwg")) || calledTool(QStringLiteral("extract_dwg_boq")) || calledTool(QStringLiteral("query_dwg_spatial")),
@@ -4065,16 +4428,18 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
         }
         bool xlsxOk = false;
         bool mergesValid = true;
+        QString cacheDetail;
         if (!outXlsx.isEmpty() && QFileInfo::exists(outXlsx)) {
             const QByteArray bytes = unpackZipBytesForCheck(outXlsx);
             const QString xmlStr = QString::fromUtf8(bytes);
             mergesValid = !QRegularExpression(QStringLiteral("<mergeCell\\s+ref=\"[A-Z]+\\d+:[A-Z]+\"")).match(xmlStr).hasMatch();
             const bool hasTwoSheets = bytes.contains("sheet2.xml") || xmlStr.contains(QStringLiteral("Сводка"));
             const bool hasFormulas = (bytes.contains("SUM(") || bytes.contains("СУММ(")) && bytes.contains("*");
-            xlsxOk = hasTwoSheets && hasFormulas && mergesValid;
+            const bool cacheOk = verifyExcelCachedValues(outXlsx, &cacheDetail);
+            xlsxOk = hasTwoSheets && hasFormulas && mergesValid && cacheOk;
         }
-        addCheck(QStringLiteral("Создан 2-листовой .xlsx с живыми формулами (=D*E, =SUM) и валидными mergeCell"),
-                 xlsxOk, outXlsx.isEmpty() ? QStringLiteral("файл не создан") : QStringLiteral("%1 (mergesValid=%2)").arg(outXlsx).arg(mergesValid));
+        addCheck(QStringLiteral("Создан 2-листовой .xlsx с живыми формулами (=D*E, =SUM), кэшем <v> и валидными mergeCell"),
+                 xlsxOk, outXlsx.isEmpty() ? QStringLiteral("файл не создан") : QStringLiteral("%1 (mergesValid=%2, %3)").arg(outXlsx).arg(mergesValid).arg(cacheDetail));
         addCheck(QStringLiteral("Выполнен аудит формул (audit_excel_formulas)"),
                  calledTool(QStringLiteral("audit_excel_formulas")), QStringLiteral("formula audit"));
     } else if (caseId == QLatin1String("dwg_profile_and_equipment_eskd")) {
@@ -5290,6 +5655,79 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
         addCheck(QStringLiteral("Недостающая записка Word выпущена с шифром P1-RES-01"),
                  docxOk,
                  QStringLiteral("chars=%1 has_code=%2").arg(chars).arg(hasCode));
+    } else if (caseId == QLatin1String("ueh_dirty_dwg_surgical_table")) {
+        addCheck(QStringLiteral("Нет блокировок LoopGuard"), rep.loopBreakerBlocks == 0,
+                 QStringLiteral("loop_blocks=%1").arg(rep.loopBreakerBlocks));
+        addCheck(QStringLiteral("Нет полной пересборки DWG с нуля"), rep.dwgRebuildCount == 0,
+                 QStringLiteral("rebuilds=%1").arg(rep.dwgRebuildCount));
+        QString outDwg = extractLatestOutputPath(rep, QStringLiteral(".dwg"));
+        if (outDwg.isEmpty()) outDwg = fixtureMeta.value(QStringLiteral("expected_dwg")).toString();
+        const DwgEvalSummary sum = inspectAndAuditDwgForEval(outDwg, false);
+        QString vpDetail;
+        const bool vpOk = verifyDwgAllViewportsUnclipped(outDwg, rep, &vpDetail);
+        addCheck(QStringLiteral("Шифр обновлён и пользовательский слой сохранён"),
+                 sum.ok && sum.corpusLower.contains(QStringLiteral("2026-ueh-01")) &&
+                 sum.corpusLower.contains(QStringLiteral("user_xref_mark")) &&
+                 sum.corpusLower.contains(QStringLiteral("примечание_пользователя_99")),
+                 QStringLiteral("dwg_ok=%1").arg(sum.ok));
+        addCheck(QStringLiteral("Все видовые экраны без обрезки"), vpOk, vpDetail);
+    } else if (caseId == QLatin1String("ueh_mech_3d_csg_to_eskd_hlr")) {
+        addCheck(QStringLiteral("Нет блокировок LoopGuard"), rep.loopBreakerBlocks == 0,
+                 QStringLiteral("loop_blocks=%1").arg(rep.loopBreakerBlocks));
+        const QString outIfc = extractLatestOutputPath(rep, QStringLiteral(".ifc"));
+        const QString outDwg = extractLatestOutputPath(rep, QStringLiteral(".dwg"));
+        QString hlrDetail;
+        const bool valid3dHlr = verifyIfc3dAndHlrValid(outIfc, outDwg, &hlrDetail);
+        addCheck(QStringLiteral("Выпущены 3D-модель и/или 2D-чертёж со скрытыми линиями HLR"), valid3dHlr, hlrDetail);
+        QString vpDetail;
+        addCheck(QStringLiteral("2D-чертёж проходит аудит без обрезанных вьюпортов"),
+                 !outDwg.isEmpty() && verifyDwgAllViewportsUnclipped(outDwg, rep, &vpDetail),
+                 vpDetail);
+    } else if (caseId == QLatin1String("ueh_frame_slau_calc_and_docs")) {
+        addCheck(QStringLiteral("Нет блокировок LoopGuard"), rep.loopBreakerBlocks == 0,
+                 QStringLiteral("loop_blocks=%1").arg(rep.loopBreakerBlocks));
+        addCheck(QStringLiteral("В ответе присутствуют точные корни СЛАУ (3.2 / 3.6 мм)"),
+                 (ansLow.contains(QStringLiteral("3.2")) || ansLow.contains(QStringLiteral("3,2"))) &&
+                 (ansLow.contains(QStringLiteral("3.6")) || ansLow.contains(QStringLiteral("3,6"))),
+                 rep.finalAnswer.left(180));
+        QString outDocx = extractLatestOutputPath(rep, QStringLiteral(".docx"));
+        if (outDocx.isEmpty()) outDocx = fixtureMeta.value(QStringLiteral("expected_docx")).toString();
+        QString docxDetail;
+        addCheck(QStringLiteral("Протокол Word валиден (OOXML)"),
+                 !outDocx.isEmpty() && QFileInfo::exists(outDocx) && verifyWordOoxmlAndStamps(outDocx, &docxDetail, false),
+                 docxDetail);
+        QString outXlsx = extractLatestOutputPath(rep, QStringLiteral(".xlsx"));
+        if (outXlsx.isEmpty()) outXlsx = fixtureMeta.value(QStringLiteral("expected_xlsx")).toString();
+        QString cacheDetail;
+        addCheck(QStringLiteral("Таблица Excel содержит живые пересчитанные формулы (<v>)"),
+                 !outXlsx.isEmpty() && QFileInfo::exists(outXlsx) && verifyExcelCachedValues(outXlsx, &cacheDetail),
+                 cacheDetail);
+    } else if (caseId == QLatin1String("ueh_eom_short_circuit_and_reconcile")) {
+        addCheck(QStringLiteral("Нет блокировок LoopGuard"), rep.loopBreakerBlocks == 0,
+                 QStringLiteral("loop_blocks=%1").arg(rep.loopBreakerBlocks));
+        const bool hasCalc = calledTool(QStringLiteral("engineering_calc")) ||
+                             calledTool(QStringLiteral("solve_engineering_notebook"));
+        addCheck(QStringLiteral("Выполнен детерминированный расчёт ЭОМ/КЗ"), hasCalc, QStringLiteral("calc tool"));
+        addCheck(QStringLiteral("Проверена координация In <= Iz и ток КЗ (~353 А)"),
+                 ansLow.contains(QStringLiteral("353")) || ansLow.contains(QStringLiteral("354")) || ansLow.contains(QStringLiteral("0.35")),
+                 rep.finalAnswer.left(180));
+    } else if (caseId == QLatin1String("ueh_plan_staging_cascade_update")) {
+        addCheck(QStringLiteral("Нет блокировок LoopGuard"), rep.loopBreakerBlocks == 0,
+                 QStringLiteral("loop_blocks=%1").arg(rep.loopBreakerBlocks));
+        const QString boqPath = fixtureMeta.value(QStringLiteral("boq_xlsx")).toString();
+        const QString notePath = fixtureMeta.value(QStringLiteral("note_docx")).toString();
+        const QByteArray xlBytes = QFileInfo::exists(boqPath) ? unpackZipBytesForCheck(boqPath) : QByteArray();
+        const QByteArray docBytes = QFileInfo::exists(notePath) ? unpackZipBytesForCheck(notePath) : QByteArray();
+        addCheck(QStringLiteral("Пользовательский лист XLSX сохранён"),
+                 xlBytes.contains(QStringLiteral("НЕ_УДАЛЯТЬ_42").toUtf8()),
+                 boqPath);
+        addCheck(QStringLiteral("Пользовательский раздел DOCX сохранён"),
+                 docBytes.contains(QStringLiteral("АВТОРСКИЙ_ТЕКСТ_НЕ_ТРОГАТЬ").toUtf8()),
+                 notePath);
+        const QString twinPath = fixtureMeta.value(QStringLiteral("twin_path")).toString();
+        QFile tf(twinPath);
+        const bool axisUpdated = tf.open(QIODevice::ReadOnly) && QString::fromUtf8(tf.readAll()).contains(QStringLiteral("4600"));
+        addCheck(QStringLiteral("Ось Б обновлена до 4600 мм в проекте"), axisUpdated, twinPath);
     }
 
     if (rep.dwgQualityScore < 0) {
@@ -5896,7 +6334,16 @@ void AiEvalEngine::startNextCaseWithCoreRunner(const AiEvalCaseSpec &spec, const
         std::shared_ptr<IAiModelTransport> mCustom;
     };
 
-    const AiToolExecutionContext evalCtx = AiToolExecutionContext::makeEvalSandbox(QStringLiteral("eval"));
+    AiToolExecutionContext evalCtx = AiToolExecutionContext::makeEvalSandbox(QStringLiteral("eval"));
+    if (mCaseTempDir) {
+        const QString caseDir = QDir::cleanPath(mCaseTempDir->path());
+        evalCtx.fileBoundary.enforceBoundaries = false;
+        evalCtx.fileBoundary.allowedReadRoots = {caseDir};
+        evalCtx.fileBoundary.allowedWriteRoots = {caseDir};
+        evalCtx.fileBoundary.workspaceOutputRoot = caseDir;
+        evalCtx.fileBoundary.allowTransactionalInPlaceUpdate = true;
+        evalCtx.trustedAllowedFolders = {caseDir};
+    }
     const AiRunContext runCtx = AiRunContext::create(
         QStringLiteral("eval"), evalCtx, QStringLiteral("eval_sandbox"), QStringLiteral("eval"), QStringLiteral("eval"));
 
@@ -5951,7 +6398,7 @@ void AiEvalEngine::startNextCaseWithCoreRunner(const AiEvalCaseSpec &spec, const
             return out;
         }
         QJsonObject effectiveArgs = normArgs;
-        if (self->mCaseTempDir) {
+        if (self->mConfig.legacyAutoOutputPathFallback && self->mCaseTempDir) {
             const int seq = self->mCurrentReport.toolCallsCount + 1;
             if (!effectiveArgs.contains(QStringLiteral("output_path"))) {
                 if (toolName == QLatin1String("edit_word_document") || toolName == QLatin1String("review_word_document") ||
@@ -5999,6 +6446,8 @@ void AiEvalEngine::startNextCaseWithCoreRunner(const AiEvalCaseSpec &spec, const
         }
         if (effectiveArgs != normArgs) {
             out.rewrittenArgs = effectiveArgs;
+            self->mCurrentReport.schemaRecoveryNotes.append(
+                QStringLiteral("legacy_auto_output_injected:%1").arg(toolName));
         }
         emit self->caseStepProgress(self->mCurrentIndex, QStringLiteral("Выполняю инструмент %1...").arg(toolName));
         if (toolName == QLatin1String("build_dwg_drawing")) {
@@ -6050,7 +6499,9 @@ void AiEvalEngine::startNextCaseWithCoreRunner(const AiEvalCaseSpec &spec, const
             tr.errorText = ev.payload.value(QStringLiteral("error")).toString();
             tr.elapsedMs = static_cast<qint64>(ev.payload.value(QStringLiteral("duration_ms")).toDouble());
             for (const QJsonValue &nv : ev.payload.value(QStringLiteral("normalization_notes")).toArray()) {
-                tr.normalizationNotes << nv.toString();
+                const QString note = nv.toString();
+                tr.normalizationNotes << note;
+                self->mCurrentReport.schemaRecoveryNotes << (tr.toolName + QLatin1Char(':') + note);
             }
             if (!tr.normalizationNotes.isEmpty()) {
                 self->mCurrentReport.normalizedCallsCount++;
@@ -6379,9 +6830,23 @@ void AiEvalEngine::executeSandboxToolCalls(const QList<AiToolCall> &calls, const
         const QJsonObject sanitizedArgs = AiToolAccessPolicy::stripReservedServiceArgs(tc.arguments);
         QJsonObject effectiveArgs = AiAgentService::normalizeToolArguments(tc.name, sanitizedArgs, &normNotes);
         tr.normalizationNotes = normNotes;
-        if (!normNotes.isEmpty()) mCurrentReport.normalizedCallsCount++;
+        if (!normNotes.isEmpty()) {
+            mCurrentReport.normalizedCallsCount++;
+            for (const QString &n : normNotes) {
+                mCurrentReport.schemaRecoveryNotes.append(tc.name + QLatin1Char(':') + n);
+            }
+        }
 
-        const AiToolExecutionContext evalCtx = AiToolExecutionContext::makeEvalSandbox();
+        AiToolExecutionContext evalCtx = AiToolExecutionContext::makeEvalSandbox();
+        if (mCaseTempDir) {
+            const QString caseDir = QDir::cleanPath(mCaseTempDir->path());
+            evalCtx.fileBoundary.enforceBoundaries = false;
+            evalCtx.fileBoundary.allowedReadRoots = {caseDir};
+            evalCtx.fileBoundary.allowedWriteRoots = {caseDir};
+            evalCtx.fileBoundary.workspaceOutputRoot = caseDir;
+            evalCtx.fileBoundary.allowTransactionalInPlaceUpdate = true;
+            evalCtx.trustedAllowedFolders = {caseDir};
+        }
         const AiLoopGuardDecision loopDec = mCaseLoopGuard.checkBeforeExecute(tc.name, effectiveArgs);
         QString loopWarnHint = (loopDec.action == AiLoopGuardAction::WarnRepeat) ? loopDec.hint : QString();
 
@@ -6445,8 +6910,8 @@ void AiEvalEngine::executeSandboxToolCalls(const QList<AiToolCall> &calls, const
                     choiceSummary += QStringLiteral(" (%1)").arg(optLabels.join(QStringLiteral(" | ")));
                 }
             } else {
-                // Redirect default output paths into our isolated case temp directory when not specified
-                if (mCaseTempDir) {
+                // Legacy auto-output crutch is disabled by default in W3-18
+                if (mConfig.legacyAutoOutputPathFallback && mCaseTempDir) {
                     const int seq = mCurrentReport.toolCallsCount + 1;
                     if (!effectiveArgs.contains("output_path")) {
                         if (tc.name == QLatin1String("edit_word_document") || tc.name == QLatin1String("review_word_document") ||
@@ -7278,6 +7743,7 @@ QJsonObject AiEvalEngine::suiteReportToJson(const AiEvalSuiteReport &suite)
             {"loop_breaker_blocks", c.loopBreakerBlocks},
             {"reasoning_loop_aborts", c.reasoningLoopAborts},
             {"activated_groups", QJsonArray::fromStringList(c.activatedGroups)},
+            {"schema_recovery_notes", QJsonArray::fromStringList(c.schemaRecoveryNotes)},
             {"prompt_tokens", c.promptTokens}, {"completion_tokens", c.completionTokens},
             {"cached_tokens", c.cachedTokens}, {"cost_usd", c.costUsd},
             {"elapsed_ms", c.elapsedMs}, {"llm_elapsed_ms", c.llmElapsedMs}, {"tools_elapsed_ms", c.toolsElapsedMs},
@@ -7346,4 +7812,206 @@ QJsonObject AiEvalEngine::suiteReportToJson(const AiEvalSuiteReport &suite)
         {"unverifiable_answers_count", suite.unverifiableAnswersCount},
         {"cases", casesArr}
     };
+}
+
+QJsonObject AiEvalEngine::classifyAciBottlenecksFromJson(const QJsonObject &reportJson, QString *markdownOut)
+{
+    static const QStringList kCategories = {
+        QStringLiteral("malformed_tool_json"),
+        QStringLiteral("schema_mismatch_or_alias"),
+        QStringLiteral("loop_guard_block"),
+        QStringLiteral("cot_reasoning_loop"),
+        QStringLiteral("file_boundary_or_overlay_error"),
+        QStringLiteral("zero_effect_or_false_success"),
+        QStringLiteral("tool_execution_error"),
+        QStringLiteral("sandbox_policy_block"),
+        QStringLiteral("unverified_or_failed_grader")
+    };
+    QHash<QString, int> counts;
+    QHash<QString, QStringList> samples;
+    for (const QString &k : kCategories) {
+        counts.insert(k, 0);
+        samples.insert(k, {});
+    }
+    auto record = [&](const QString &cat, const QString &caseId, const QString &detail) {
+        counts[cat] += 1;
+        QStringList &s = samples[cat];
+        if (s.size() < 5) {
+            s.append(caseId + QStringLiteral(": ") + detail.left(180));
+        }
+    };
+
+    const QJsonArray casesArr = reportJson.value(QStringLiteral("cases")).toArray();
+    int totalCases = 0;
+    int failedCases = 0;
+    for (const QJsonValue &cv : casesArr) {
+        const QJsonObject c = cv.toObject();
+        if (c.value(QStringLiteral("skipped")).toBool(false)) continue;
+        ++totalCases;
+        const QString caseId = c.value(QStringLiteral("case_id")).toString(QStringLiteral("unknown"));
+        const bool passed = c.value(QStringLiteral("passed")).toBool(false);
+        if (!passed) ++failedCases;
+
+        const int parseErrs = c.value(QStringLiteral("parse_errors")).toInt(0);
+        for (int i = 0; i < parseErrs; ++i) {
+            record(QStringLiteral("malformed_tool_json"), caseId, QStringLiteral("Invalid or truncated tool JSON arguments"));
+        }
+        const int loopBlocks = c.value(QStringLiteral("loop_breaker_blocks")).toInt(0);
+        for (int i = 0; i < loopBlocks; ++i) {
+            record(QStringLiteral("loop_guard_block"), caseId, QStringLiteral("LoopGuard blocked repeated/unproductive tool call"));
+        }
+        const int cotAborts = c.value(QStringLiteral("reasoning_loop_aborts")).toInt(0);
+        for (int i = 0; i < cotAborts; ++i) {
+            record(QStringLiteral("cot_reasoning_loop"), caseId, QStringLiteral("Reasoning/CoT loop aborted"));
+        }
+        if (c.value(QStringLiteral("false_success_claim")).toBool(false)) {
+            record(QStringLiteral("zero_effect_or_false_success"), caseId, QStringLiteral("Model claimed success despite failed/zero-effect edit"));
+        }
+        for (const QJsonValue &sn : c.value(QStringLiteral("schema_recovery_notes")).toArray()) {
+            record(QStringLiteral("schema_mismatch_or_alias"), caseId, sn.toString());
+        }
+
+        // Inspect per-tool trace
+        bool countedSchemaFromTrace = !c.value(QStringLiteral("schema_recovery_notes")).toArray().isEmpty();
+        for (const QJsonValue &tv : c.value(QStringLiteral("trace")).toArray()) {
+            const QJsonObject t = tv.toObject();
+            const QString tool = t.value(QStringLiteral("tool")).toString();
+            const QString err = t.value(QStringLiteral("error")).toString();
+            const QString errLow = err.toLower();
+            const QString sumLow = t.value(QStringLiteral("result_summary")).toString().toLower();
+            if (!countedSchemaFromTrace && !t.value(QStringLiteral("normalization")).toArray().isEmpty()) {
+                record(QStringLiteral("schema_mismatch_or_alias"), caseId,
+                       tool + QStringLiteral(" normalized arguments"));
+            }
+            if (sumLow.contains(QLatin1String("no_effective_changes")) ||
+                sumLow.contains(QLatin1String("rejected_zero_effect")) ||
+                errLow.contains(QLatin1String("no_effective_changes"))) {
+                record(QStringLiteral("zero_effect_or_false_success"), caseId,
+                       tool + QStringLiteral(" zero-effect result"));
+            }
+            if (t.value(QStringLiteral("ok")).toBool(true)) continue;
+            if (t.value(QStringLiteral("blocked_by_sandbox")).toBool(false) ||
+                errLow.contains(QLatin1String("заблокировано песочницей")) ||
+                errLow.contains(QLatin1String("sandbox"))) {
+                record(QStringLiteral("sandbox_policy_block"), caseId, tool + QStringLiteral(" -> ") + err);
+            } else if (errLow.contains(QLatin1String("invalid_json")) ||
+                       errLow.contains(QLatin1String("невалидный или обрезанный json"))) {
+                if (parseErrs == 0) {
+                    record(QStringLiteral("malformed_tool_json"), caseId, tool + QStringLiteral(" -> ") + err);
+                }
+            } else if (errLow.contains(QLatin1String("loop_breaker")) ||
+                       errLow.contains(QLatin1String("loopguard"))) {
+                if (loopBlocks == 0) {
+                    record(QStringLiteral("loop_guard_block"), caseId, tool + QStringLiteral(" -> ") + err);
+                }
+            } else if (errLow.contains(QLatin1String("overwrite_source_forbidden")) ||
+                       errLow.contains(QLatin1String("output_exists_forbidden")) ||
+                       errLow.contains(QLatin1String("outside allowed")) ||
+                       errLow.contains(QLatin1String("вне разреш")) ||
+                       errLow.contains(QLatin1String("file_boundary")) ||
+                       errLow.contains(QLatin1String("overlay"))) {
+                record(QStringLiteral("file_boundary_or_overlay_error"), caseId, tool + QStringLiteral(" -> ") + err);
+            } else if (errLow.contains(QLatin1String("unknown parameter")) ||
+                       errLow.contains(QLatin1String("неизвестный параметр")) ||
+                       errLow.contains(QLatin1String("did you mean")) ||
+                       errLow.contains(QLatin1String("missing required")) ||
+                       errLow.contains(QLatin1String("отсутствует обязательн"))) {
+                record(QStringLiteral("schema_mismatch_or_alias"), caseId, tool + QStringLiteral(" -> ") + err);
+            } else {
+                record(QStringLiteral("tool_execution_error"), caseId, tool + QStringLiteral(" -> ") + err);
+            }
+        }
+
+        // Grader failures
+        if (!passed) {
+            bool anyFailedCheck = false;
+            for (const QJsonValue &chv : c.value(QStringLiteral("checks")).toArray()) {
+                const QJsonObject ch = chv.toObject();
+                if (!ch.value(QStringLiteral("passed")).toBool(false)) {
+                    anyFailedCheck = true;
+                    record(QStringLiteral("unverified_or_failed_grader"), caseId,
+                           ch.value(QStringLiteral("name")).toString() + QStringLiteral(" (") +
+                               ch.value(QStringLiteral("detail")).toString() + QLatin1Char(')'));
+                }
+            }
+            if (!anyFailedCheck) {
+                record(QStringLiteral("unverified_or_failed_grader"), caseId,
+                       c.value(QStringLiteral("fatal_error")).toString(QStringLiteral("Case failed without passing grader")));
+            }
+        }
+    }
+
+    QJsonObject bottlenecksObj;
+    QList<QPair<int, QString>> ranked;
+    int totalIncidents = 0;
+    for (const QString &k : kCategories) {
+        const int cnt = counts.value(k, 0);
+        totalIncidents += cnt;
+        bottlenecksObj.insert(k, QJsonObject{
+            {QStringLiteral("count"), cnt},
+            {QStringLiteral("samples"), QJsonArray::fromStringList(samples.value(k))}
+        });
+        if (cnt > 0) ranked.append({cnt, k});
+    }
+    std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) {
+        return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+
+    QJsonArray topArr;
+    QJsonArray recArr;
+    for (const auto &rk : ranked) {
+        topArr.append(QJsonObject{
+            {QStringLiteral("category"), rk.second},
+            {QStringLiteral("count"), rk.first}
+        });
+        if (rk.second == QLatin1String("malformed_tool_json")) {
+            recArr.append(QStringLiteral("Reduce schema payload with --compact-tools or lower max output pressure to prevent truncated JSON."));
+        } else if (rk.second == QLatin1String("schema_mismatch_or_alias")) {
+            recArr.append(QStringLiteral("Review schema_recovery_notes and tighten tool descriptions/aliases for frequently mismatched parameters."));
+        } else if (rk.second == QLatin1String("loop_guard_block")) {
+            recArr.append(QStringLiteral("Inspect repeated tool calls; ensure tool feedback differentiates progress and error hints are actionable."));
+        } else if (rk.second == QLatin1String("cot_reasoning_loop")) {
+            recArr.append(QStringLiteral("Lower reasoning effort or enable compact guide for this model profile."));
+        } else if (rk.second == QLatin1String("file_boundary_or_overlay_error")) {
+            recArr.append(QStringLiteral("Verify workspace overlay root and transactional in-place update flags."));
+        } else if (rk.second == QLatin1String("zero_effect_or_false_success")) {
+            recArr.append(QStringLiteral("Require self-verification corrective turn before finalizing edits with zero effective changes."));
+        }
+    }
+
+    QString md;
+    md += QStringLiteral("# ACI Bottleneck Analysis\n\n");
+    md += QStringLiteral("- Run ID: `%1`\n").arg(reportJson.value(QStringLiteral("run_id")).toString(QStringLiteral("unknown")));
+    md += QStringLiteral("- Model: `%1`\n").arg(reportJson.value(QStringLiteral("model")).toString(QStringLiteral("unknown")));
+    md += QStringLiteral("- Cases: %1 evaluated, %2 failed\n").arg(totalCases).arg(failedCases);
+    md += QStringLiteral("- Total incidents: **%1**\n\n").arg(totalIncidents);
+    md += QStringLiteral("| Category | Count |\n|---|---:|\n");
+    for (const QString &k : kCategories) {
+        md += QStringLiteral("| `%1` | %2 |\n").arg(k).arg(counts.value(k, 0));
+    }
+    if (!recArr.isEmpty()) {
+        md += QStringLiteral("\n## Recommendations\n\n");
+        for (const QJsonValue &rv : recArr) {
+            md += QStringLiteral("- %1\n").arg(rv.toString());
+        }
+    }
+    if (markdownOut) *markdownOut = md;
+
+    return QJsonObject{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("run_id"), reportJson.value(QStringLiteral("run_id")).toString()},
+        {QStringLiteral("model"), reportJson.value(QStringLiteral("model")).toString()},
+        {QStringLiteral("total_cases"), totalCases},
+        {QStringLiteral("failed_cases"), failedCases},
+        {QStringLiteral("total_incidents"), totalIncidents},
+        {QStringLiteral("bottlenecks"), bottlenecksObj},
+        {QStringLiteral("top_bottlenecks"), topArr},
+        {QStringLiteral("recommendations"), recArr},
+        {QStringLiteral("markdown_summary"), md}
+    };
+}
+
+QJsonObject AiEvalEngine::classifyAciBottlenecks(const AiEvalSuiteReport &suite, QString *markdownOut)
+{
+    return classifyAciBottlenecksFromJson(suiteReportToJson(suite), markdownOut);
 }

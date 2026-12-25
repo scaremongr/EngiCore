@@ -590,7 +590,7 @@ void AiEvalStore::recomputeDerivedMetrics(AiEvalSuiteReport &suite)
         suite.efficiencyIndex = 0.0;
     } else {
         const double qComponent = 0.60 * suite.qualityScorePct;
-        const double penalty = double(totalToolErrors + totalParseErrors + totalLoopBlocks * 2 + totalCotAborts * 2);
+        const double penalty = double(totalToolErrors + totalParseErrors * 2 + totalLoopBlocks * 3 + totalCotAborts * 3);
         const double denom = std::max(1.0, double(totalToolCalls + evaluated));
         const double reliabilityFactor = std::clamp(1.0 - (penalty / denom), 0.0, 1.0);
         const double relComponent = 20.0 * reliabilityFactor;
@@ -598,7 +598,8 @@ void AiEvalStore::recomputeDerivedMetrics(AiEvalSuiteReport &suite)
         const double avgCaseSec = double(speedMs) / (1000.0 * evaluated);
         const double speedFactor = std::clamp(1.0 / (1.0 + (avgCaseSec / 45.0)), 0.0, 1.0);
         const double speedComponent = 20.0 * speedFactor;
-        suite.efficiencyIndex = std::clamp(qComponent + relComponent + speedComponent, 0.0, 100.0);
+        const double incidentDeduction = std::min(30.0, double(totalLoopBlocks * 5 + totalParseErrors * 3 + totalCotAborts * 4));
+        suite.efficiencyIndex = std::clamp(qComponent + relComponent + speedComponent - incidentDeduction, 0.0, 100.0);
     }
 }
 
@@ -680,6 +681,9 @@ AiEvalSuiteReport AiEvalStore::suiteReportFromJson(const QJsonObject &obj, const
         c.reasoningLoopAborts = co.value(QStringLiteral("reasoning_loop_aborts")).toInt(0);
         for (const QJsonValue &gv : co.value(QStringLiteral("activated_groups")).toArray()) {
             c.activatedGroups.append(gv.toString());
+        }
+        for (const QJsonValue &sn : co.value(QStringLiteral("schema_recovery_notes")).toArray()) {
+            c.schemaRecoveryNotes.append(sn.toString());
         }
         c.promptTokens = co.value(QStringLiteral("prompt_tokens")).toInt(0);
         c.completionTokens = co.value(QStringLiteral("completion_tokens")).toInt(0);

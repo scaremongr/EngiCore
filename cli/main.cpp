@@ -15,6 +15,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
@@ -542,6 +543,21 @@ int main(int argc, char *argv[])
                                             QStringLiteral("Compare --candidate <report.json> against --baseline <report.json>."));
     const QCommandLineOption evalImportBaselineOpt(QStringLiteral("eval-import-baseline"),
                                                    QStringLiteral("Import --input <report.json> as a marked golden baseline into --out <reports_dir>."));
+    const QCommandLineOption evalRunOpt(QStringLiteral("eval-run"),
+                                        QStringLiteral("Run headless eval suite via AiAgentRunner (--preset/--cases, --profile-json, --repeats, --out)."));
+    const QCommandLineOption evalAnalyzeTracesOpt(QStringLiteral("eval-analyze-traces"),
+                                                  QStringLiteral("Analyze an eval report.json and classify ACI bottlenecks."),
+                                                  QStringLiteral("report_json"));
+    const QCommandLineOption presetOpt(QStringLiteral("preset"),
+                                       QStringLiteral("Eval preset ID for --eval-run (e.g. universal_engineering_hard)."), QStringLiteral("id"));
+    const QCommandLineOption casesOpt(QStringLiteral("cases"),
+                                      QStringLiteral("Comma-separated eval case IDs for --eval-run."), QStringLiteral("ids"));
+    const QCommandLineOption profileJsonOpt(QStringLiteral("profile-json"),
+                                            QStringLiteral("Path to provider profile JSON (supports 'mock_responses' for offline replay)."), QStringLiteral("file"));
+    const QCommandLineOption repeatsOpt(QStringLiteral("repeats"),
+                                        QStringLiteral("Repeat count per case for --eval-run (default 1)."), QStringLiteral("n"), QStringLiteral("1"));
+    const QCommandLineOption evalLegacyAutoOutputOpt(QStringLiteral("eval-legacy-auto-output"),
+                                                     QStringLiteral("Enable legacy eval_out_%1 auto-output substitution (disabled by default)."));
     const QCommandLineOption workDirOpt(QStringLiteral("work-dir"),
                                         QStringLiteral("Case sandbox working directory containing fixture_meta.json."), QStringLiteral("dir"));
     const QCommandLineOption traceOpt(QStringLiteral("trace"),
@@ -563,7 +579,7 @@ int main(int argc, char *argv[])
     const QCommandLineOption baselineOpt(QStringLiteral("baseline"),
                                          QStringLiteral("Baseline report.json for --eval-compare."), QStringLiteral("file"));
     const QCommandLineOption outMdOpt(QStringLiteral("out-md"),
-                                      QStringLiteral("Optional Markdown output file for --eval-compare."), QStringLiteral("file"));
+                                      QStringLiteral("Optional Markdown output file for --eval-compare / --eval-analyze-traces."), QStringLiteral("file"));
     const QCommandLineOption mcpOpt(QStringLiteral("mcp"),
                                     QStringLiteral("Run stdio Model Context Protocol (MCP) server exposing AiCore tools."));
     const QCommandLineOption workspaceOpt(QStringLiteral("workspace"),
@@ -575,9 +591,9 @@ int main(int argc, char *argv[])
                                                  QStringLiteral("Standards profile ID for --mcp (RU_GOST, ISO_5457, ASME_Y14, UNIVERSAL)."),
                                                  QStringLiteral("id"));
     const QCommandLineOption compactToolsOpt(QStringLiteral("compact-tools"),
-                                             QStringLiteral("Expose compact tool schemas in --mcp tools/list."));
+                                             QStringLiteral("Expose compact tool schemas in --mcp tools/list or --eval-run."));
     const QCommandLineOption localPilotOpt(QStringLiteral("local-pilot"),
-                                           QStringLiteral("Enforce AiRuntimeProfile::LocalPilot inside --mcp."));
+                                           QStringLiteral("Enforce AiRuntimeProfile::LocalPilot inside --mcp or --eval-run."));
 
     parser.addOption(inputOpt);
     parser.addOption(outOpt);
@@ -590,6 +606,13 @@ int main(int argc, char *argv[])
     parser.addOption(evalGradeOpt);
     parser.addOption(evalCompareOpt);
     parser.addOption(evalImportBaselineOpt);
+    parser.addOption(evalRunOpt);
+    parser.addOption(evalAnalyzeTracesOpt);
+    parser.addOption(presetOpt);
+    parser.addOption(casesOpt);
+    parser.addOption(profileJsonOpt);
+    parser.addOption(repeatsOpt);
+    parser.addOption(evalLegacyAutoOutputOpt);
     parser.addOption(workDirOpt);
     parser.addOption(traceOpt);
     parser.addOption(baselineLabelOpt);
@@ -632,6 +655,217 @@ int main(int argc, char *argv[])
         mcpCfg.compactTools = parser.isSet(compactToolsOpt);
         mcpCfg.localPilot = parser.isSet(localPilotOpt);
         return runMcpStdioServer(mcpCfg);
+    }
+
+    if (parser.isSet(evalAnalyzeTracesOpt)) {
+        const QString reportPath = parser.value(evalAnalyzeTracesOpt).trimmed();
+        QFile rf(reportPath);
+        if (reportPath.isEmpty() || !rf.exists() || !rf.open(QIODevice::ReadOnly)) {
+            return failWithError(QStringLiteral("Cannot open eval report JSON: %1").arg(reportPath), 2);
+        }
+        QJsonParseError pe;
+        const QJsonDocument doc = QJsonDocument::fromJson(rf.readAll(), &pe);
+        if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
+            return failWithError(QStringLiteral("Invalid eval report JSON: %1").arg(pe.errorString()), 2);
+        }
+        QString mdSummary;
+        const QJsonObject analysis = AiEvalEngine::classifyAciBottlenecksFromJson(doc.object(), &mdSummary);
+        const QString outJsonPath = parser.value(outOpt).trimmed();
+        if (!outJsonPath.isEmpty()) {
+            QDir().mkpath(QFileInfo(outJsonPath).absolutePath());
+            QFile outF(outJsonPath);
+            if (!outF.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                return failWithError(QStringLiteral("Cannot write bottleneck JSON: %1").arg(outJsonPath), 2);
+            }
+            outF.write(QJsonDocument(analysis).toJson(QJsonDocument::Indented));
+        }
+        const QString outMdPath = parser.value(outMdOpt).trimmed();
+        if (!outMdPath.isEmpty()) {
+            QDir().mkpath(QFileInfo(outMdPath).absolutePath());
+            QFile mdF(outMdPath);
+            if (!mdF.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                return failWithError(QStringLiteral("Cannot write bottleneck Markdown: %1").arg(outMdPath), 2);
+            }
+            mdF.write(mdSummary.toUtf8());
+        }
+        printJsonStdout(QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("report_path"), QDir::toNativeSeparators(QFileInfo(reportPath).absoluteFilePath())},
+            {QStringLiteral("analysis"), analysis}
+        });
+        return 0;
+    }
+
+    if (parser.isSet(evalRunOpt)) {
+        std::unique_ptr<AiScopedRuntimeProfile> optLocalGuard;
+        if (parser.isSet(localPilotOpt)) {
+            optLocalGuard = std::make_unique<AiScopedRuntimeProfile>(AiRuntimeProfile::LocalPilot);
+        }
+        const QString profPath = parser.value(profileJsonOpt).trimmed();
+        if (profPath.isEmpty()) {
+            return failWithError(QStringLiteral("Required option: --profile-json <file>."), 2);
+        }
+        QFile pf(profPath);
+        if (!pf.exists() || !pf.open(QIODevice::ReadOnly)) {
+            return failWithError(QStringLiteral("Cannot open profile JSON: %1").arg(profPath), 2);
+        }
+        QJsonParseError pe;
+        const QJsonDocument pDoc = QJsonDocument::fromJson(pf.readAll(), &pe);
+        if (pe.error != QJsonParseError::NoError || !pDoc.isObject()) {
+            return failWithError(QStringLiteral("Invalid profile JSON: %1").arg(pe.errorString()), 2);
+        }
+        const QJsonObject pObj = pDoc.object();
+
+        AiEvalRunConfig cfg;
+        cfg.profile.id = pObj.value(QStringLiteral("id")).toString(QStringLiteral("cli_eval"));
+        cfg.profile.displayName = pObj.value(QStringLiteral("name")).toString(pObj.value(QStringLiteral("provider")).toString(QStringLiteral("CLI")));
+        cfg.profile.baseUrl = pObj.value(QStringLiteral("base_url")).toString();
+        cfg.profile.apiKey = pObj.value(QStringLiteral("api_key")).toString();
+        cfg.profile.model = pObj.value(QStringLiteral("model")).toString(QStringLiteral("cli-model"));
+        cfg.profile.supportsVision = pObj.value(QStringLiteral("supports_vision")).toBool(false);
+        cfg.profile.maxOutputTokens = pObj.value(QStringLiteral("max_output_tokens")).toInt(0);
+        cfg.compactTools = parser.isSet(compactToolsOpt);
+        cfg.enableStreaming = pObj.value(QStringLiteral("enable_streaming")).toBool(false);
+        cfg.repeatCount = qMax(1, parser.value(repeatsOpt).toInt());
+        cfg.presetId = parser.value(presetOpt).trimmed();
+        cfg.customCasesDir = parser.value(customCasesDirOpt).trimmed();
+        cfg.legacyAutoOutputPathFallback = parser.isSet(evalLegacyAutoOutputOpt);
+        cfg.outputDir = parser.value(outOpt).trimmed();
+        if (cfg.outputDir.isEmpty()) {
+            cfg.outputDir = AiEvalEngine::defaultReportsDir();
+        }
+        QDir().mkpath(cfg.outputDir);
+
+        const QString casesCsv = parser.value(casesOpt).trimmed();
+        if (!casesCsv.isEmpty()) {
+            for (const QString &cid : casesCsv.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+                const QString t = cid.trimmed();
+                if (!t.isEmpty()) cfg.selectedCaseIds.append(t);
+            }
+        } else if (!cfg.presetId.isEmpty()) {
+            bool foundPreset = false;
+            for (const auto &pr : AiEvalEngine::builtInPresets()) {
+                if (pr.id == cfg.presetId) {
+                    cfg.selectedCaseIds = pr.caseIds;
+                    foundPreset = true;
+                    break;
+                }
+            }
+            if (!foundPreset) {
+                return failWithError(QStringLiteral("Unknown --preset '%1'.").arg(cfg.presetId), 2);
+            }
+        }
+
+        // Scripted offline mock transport support for deterministic CLI & CI testing
+        class ScriptedEvalTransport final : public IAiModelTransport {
+        public:
+            explicit ScriptedEvalTransport(QJsonArray script) : mScript(std::move(script)) {}
+            bool isOffline() const override { return true; }
+            void sendRequest(const AiModelRequest &,
+                             StreamTextFn onStreamDelta,
+                             FinishedFn onFinished) override {
+                Q_UNUSED(onStreamDelta);
+                AiLlmResponse resp;
+                resp.ok = true;
+                if (mIdx < mScript.size()) {
+                    const QJsonObject step = mScript.at(mIdx++).toObject();
+                    resp.ok = step.value(QStringLiteral("ok")).toBool(true);
+                    resp.error = step.value(QStringLiteral("error")).toString();
+                    resp.content = step.value(QStringLiteral("content")).toString();
+                    resp.reasoning = step.value(QStringLiteral("reasoning")).toString();
+                    resp.usage.promptTokens = step.value(QStringLiteral("prompt_tokens")).toInt(100);
+                    resp.usage.completionTokens = step.value(QStringLiteral("completion_tokens")).toInt(50);
+                    resp.usage.totalTokens = resp.usage.promptTokens + resp.usage.completionTokens;
+                    for (const QJsonValue &tv : step.value(QStringLiteral("tool_calls")).toArray()) {
+                        const QJsonObject to = tv.toObject();
+                        AiToolCall tc;
+                        tc.id = to.value(QStringLiteral("id")).toString(QStringLiteral("mock_tc_%1").arg(mIdx));
+                        tc.name = to.value(QStringLiteral("name")).toString();
+                        const QJsonValue argsVal = to.value(QStringLiteral("arguments"));
+                        if (argsVal.isString()) {
+                            const QString raw = argsVal.toString();
+                            QJsonParseError ape;
+                            const QJsonDocument adoc = QJsonDocument::fromJson(raw.toUtf8(), &ape);
+                            if (ape.error == QJsonParseError::NoError && adoc.isObject()) {
+                                tc.arguments = adoc.object();
+                            } else {
+                                tc.argumentsParseFailed = true;
+                                tc.rawArgumentsSnippet = raw.left(500);
+                            }
+                        } else if (argsVal.isObject()) {
+                            tc.arguments = argsVal.toObject();
+                        }
+                        resp.toolCalls.append(tc);
+                    }
+                } else {
+                    resp.content = QStringLiteral("Done.");
+                }
+                if (onFinished) onFinished(QStringLiteral("mock_%1").arg(mIdx), resp);
+            }
+            void cancel() override {}
+        private:
+            QJsonArray mScript;
+            int mIdx = 0;
+        };
+
+        AiAgentService service;
+        AiEvalEngine engine(&service);
+        if (pObj.contains(QStringLiteral("mock_responses")) && pObj.value(QStringLiteral("mock_responses")).isArray()) {
+            cfg.executionMode = QStringLiteral("recorded_replay");
+            engine.setCustomModelTransport(std::make_shared<ScriptedEvalTransport>(
+                pObj.value(QStringLiteral("mock_responses")).toArray()));
+        }
+
+        AiEvalSuiteReport finishedSuite;
+        bool suiteDone = false;
+        QEventLoop loop;
+        QObject::connect(&engine, &AiEvalEngine::suiteFinished, &loop,
+                         [&](const AiEvalSuiteReport &rep) {
+                             finishedSuite = rep;
+                             suiteDone = true;
+                             loop.quit();
+                         });
+        engine.startSuite(cfg);
+        if (!suiteDone) {
+            loop.exec();
+        }
+
+        QString mdBottlenecks;
+        const QJsonObject bottlenecks = AiEvalEngine::classifyAciBottlenecks(finishedSuite, &mdBottlenecks);
+        const QString runDir = finishedSuite.runDir.isEmpty() ? cfg.outputDir : finishedSuite.runDir;
+        QDir().mkpath(runDir);
+        const QString bnPath = QDir(runDir).filePath(QStringLiteral("bottlenecks.json"));
+        {
+            QFile bf(bnPath);
+            if (bf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                bf.write(QJsonDocument(bottlenecks).toJson(QJsonDocument::Indented));
+            }
+        }
+        const QString outReportPath = QDir(runDir).filePath(QStringLiteral("report.json"));
+        if (!QFileInfo::exists(outReportPath)) {
+            QFile rf(outReportPath);
+            if (rf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                rf.write(QJsonDocument(AiEvalEngine::suiteReportToJson(finishedSuite)).toJson(QJsonDocument::Indented));
+            }
+        }
+
+        const int evaluated = qMax(0, finishedSuite.totalCases - finishedSuite.skippedCases);
+        const bool allPass = (evaluated > 0) && (finishedSuite.passedCases == evaluated);
+        printJsonStdout(QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("all_passed"), allPass},
+            {QStringLiteral("run_id"), finishedSuite.runId},
+            {QStringLiteral("preset_id"), finishedSuite.presetId},
+            {QStringLiteral("total_cases"), finishedSuite.totalCases},
+            {QStringLiteral("passed_cases"), finishedSuite.passedCases},
+            {QStringLiteral("skipped_cases"), finishedSuite.skippedCases},
+            {QStringLiteral("quality_score_pct"), finishedSuite.qualityScorePct},
+            {QStringLiteral("efficiency_index"), finishedSuite.efficiencyIndex},
+            {QStringLiteral("report_path"), QDir::toNativeSeparators(finishedSuite.jsonReportPath.isEmpty() ? outReportPath : finishedSuite.jsonReportPath)},
+            {QStringLiteral("bottlenecks_path"), QDir::toNativeSeparators(bnPath)},
+            {QStringLiteral("total_incidents"), bottlenecks.value(QStringLiteral("total_incidents")).toInt(0)}
+        });
+        return allPass ? 0 : 10;
     }
 
     // Enforce zero external cloud/LLM/bridge/scheduler calls for non-MCP headless verification
