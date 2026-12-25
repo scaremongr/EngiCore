@@ -284,6 +284,7 @@ ALL_BINS=(
 if [[ -f "$ROOT/tests/tst_W1Office.cpp" ]]; then
     ALL_BINS+=(AiCoreW1OfficeTests)
 fi
+ALL_BINS+=(AiCorePdfExcelTests)
 
 for bin in "${ALL_BINS[@]}"; do
     run_qtest_binary "$BUILD_DIR" "$bin"

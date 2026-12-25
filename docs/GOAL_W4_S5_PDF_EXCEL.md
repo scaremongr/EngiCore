@@ -29,7 +29,7 @@
 ## Спецификации
 
 ### S5-01
-- Единый хелпер `AiPdfDocumentReader::ensurePdfRuntime(QString *err)`. Не-Windows: `Qt6::Pdf` связан на этапе сборки, проверка всегда успешна. Windows: проверяется delay-load библиотека; текст ошибки называет приложение хоста из `appIdentity().appName`.
+- Единый хелпер `AiPdfDocumentReader::ensurePdfRuntime(QString *err)`. Не-Windows: `Qt6::Pdf` связан на этапе сборки, проверка всегда успешна. Windows: проверяется delay-load библиотека; текст ошибки называет приложение хоста из `appIdentity().hostExecutableName` (поля `appName` в `AiHostAppIdentity` нет).
 - Текст страницы делится на ячейки по индивидуальным прямоугольникам символов. Новая ячейка: зазор `dx > 1.3 * charWidth` или вертикальный скачок.
 - `structuredTables`: колонки по X-кластерам, пустая ячейка сохраняется как `""` на своём месте. `titleBlockFields`: шифр, наименование, лист, листов, масштаб, стадия, организация (ГОСТ / ISO 7200 / ASME).
 - `table_rows` сохраняется для старых потребителей.

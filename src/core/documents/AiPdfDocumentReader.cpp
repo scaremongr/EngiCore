@@ -1,11 +1,15 @@
 #include "AiPdfDocumentReader.h"
 
+#include "AiHostBridge.h"
 #include "AiToolCancellation.h"
 
 #include <QBuffer>
+#include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QImage>
 #include <QJsonArray>
 #include <QLibrary>
@@ -19,6 +23,7 @@
 #include <QTemporaryFile>
 #include <QtMath>
 #include <algorithm>
+#include <initializer_list>
 
 namespace {
 
@@ -106,52 +111,444 @@ bool runTesseractCliOcr(const QString &tesseractExe,
     return true;
 }
 
-QJsonArray reconstructTableRows(const QList<AiPdfTextFragment> &sortedFrags)
+// ── Text geometry ───────────────────────────────────────────────────────────
+struct PdfWord
 {
-    QJsonArray rows;
-    QJsonArray curRow;
-    double curBandY = -1.0;
-    double prevRightX = -1.0;
-    QString curCell;
-    auto flushCell = [&]() {
-        const QString t = curCell.trimmed();
-        if (!t.isEmpty()) curRow.append(t);
-        curCell.clear();
-    };
-    auto flushRow = [&]() {
-        flushCell();
-        if (!curRow.isEmpty()) rows.append(curRow);
-        curRow = QJsonArray{};
-        prevRightX = -1.0;
-    };
-    for (const AiPdfTextFragment &f : sortedFrags) {
-        const QString txt = f.text.trimmed();
-        if (txt.isEmpty()) continue;
-        const QRectF r = f.region.normalizedRect;
-        if (curBandY < 0.0) {
-            curBandY = r.top();
-            curCell = txt;
-            prevRightX = r.right();
-            continue;
+    QString text;
+    int start = 0;
+    int line = 0;
+    QRectF rect; // page points, top-left origin
+};
+
+QRectF unitedRect(const QRectF &a, const QRectF &b)
+{
+    if (a.isNull()) return b;
+    if (b.isNull()) return a;
+    return QRectF(QPointF(qMin(a.left(), b.left()), qMin(a.top(), b.top())),
+                  QPointF(qMax(a.right(), b.right()), qMax(a.bottom(), b.bottom())));
+}
+
+/// Every QPdfDocument::getSelectionAtIndex() call reloads the page, so asking for each
+/// character separately takes minutes on a dense drawing. PDFium already returns one
+/// rectangle per text object: a single call for the whole page is enough when the
+/// rectangles match characters or words one to one, and only ambiguous ranges are split.
+class PdfWordLocator
+{
+public:
+    PdfWordLocator(QPdfDocument &pdf, int page) : mPdf(pdf), mPage(page) { mClock.start(); }
+
+    QList<PdfWord> locate(const QPdfSelection &all)
+    {
+        mText = all.text();
+        int line = 0;
+        for (int i = 0; i < mText.size();) {
+            if (mText.at(i).isSpace()) {
+                if (mText.at(i) == QLatin1Char('\n')) ++line;
+                ++i;
+                continue;
+            }
+            int e = i;
+            while (e < mText.size() && !mText.at(e).isSpace()) ++e;
+            mWords.append(PdfWord{mText.mid(i, e - i), i, line, {}});
+            i = e;
         }
-        if (qAbs(r.top() - curBandY) > 0.012) {
-            flushRow();
-            curBandY = r.top();
-            curCell = txt;
-            prevRightX = r.right();
-            continue;
+        if (!mWords.isEmpty() && !assign(0, mWords.size(), rectsOf(all))) {
+            split(0, mWords.size());
         }
-        const double xGap = r.left() - prevRightX;
-        if (xGap > 0.018) {
-            flushCell();
-            curCell = txt;
-        } else {
-            curCell += QLatin1Char(' ') + txt;
-        }
-        prevRightX = qMax(prevRightX, r.right());
+        return mWords;
     }
-    flushRow();
+
+    bool approximate() const { return mApproximate; }
+
+private:
+    static constexpr qint64 kBudgetMs = 6000;
+
+    static QList<QRectF> rectsOf(const QPdfSelection &sel)
+    {
+        QList<QRectF> out;
+        const QList<QPolygonF> polys = sel.bounds();
+        out.reserve(polys.size());
+        for (const QPolygonF &p : polys) out.append(p.boundingRect());
+        return out;
+    }
+
+    static bool plausible(const QRectF &r, int chars, double fontH)
+    {
+        const double h = qMax(fontH, qMin(r.width(), r.height()));
+        return qMax(r.width(), r.height()) <= 1.9 * h * qMax(1, chars) + h;
+    }
+
+    bool assign(int a, int b, const QList<QRectF> &rects)
+    {
+        if (rects.isEmpty()) return false;
+        if (b - a == 1) {
+            QRectF u;
+            for (const QRectF &r : rects) u = unitedRect(u, r);
+            mWords[a].rect = u;
+            return true;
+        }
+        int chars = 0;
+        for (int i = a; i < b; ++i) chars += mWords.at(i).text.size();
+        const bool perChar = rects.size() == chars;
+        if (!perChar && rects.size() != b - a) return false;
+
+        QList<double> heights;
+        for (const QRectF &r : rects) heights.append(r.height());
+        std::nth_element(heights.begin(), heights.begin() + heights.size() / 2, heights.end());
+        const double fontH = heights.at(heights.size() / 2);
+
+        QList<QRectF> found;
+        int k = 0;
+        for (int i = a; i < b; ++i) {
+            QRectF u = rects.at(k++);
+            const int len = mWords.at(i).text.size();
+            if (perChar) {
+                for (int c = 1; c < len; ++c) u = unitedRect(u, rects.at(k++));
+            }
+            if (!plausible(u, len, fontH)) return false;
+            found.append(u);
+        }
+        for (int i = a; i < b; ++i) mWords[i].rect = found.at(i - a);
+        return true;
+    }
+
+    void query(int a, int b)
+    {
+        const int start = mWords.at(a).start;
+        const int end = mWords.at(b - 1).start + mWords.at(b - 1).text.size();
+        const QPdfSelection sel = mPdf.getSelectionAtIndex(mPage, start, end - start);
+        const QList<QRectF> rects = rectsOf(sel);
+        if (assign(a, b, rects)) return;
+        if (b - a == 1) return;
+        if (mClock.elapsed() > kBudgetMs) {
+            interpolate(a, b, sel.boundingRectangle());
+            return;
+        }
+        split(a, b);
+    }
+
+    void split(int a, int b)
+    {
+        if (b - a <= 1) {
+            query(a, b);
+            return;
+        }
+        // Prefer line boundaries: text objects rarely cross them.
+        if (mWords.at(a).line != mWords.at(b - 1).line) {
+            for (int i = a; i < b;) {
+                int e = i + 1;
+                while (e < b && mWords.at(e).line == mWords.at(i).line) ++e;
+                query(i, e);
+                i = e;
+            }
+            return;
+        }
+        const int mid = a + (b - a) / 2;
+        query(a, mid);
+        query(mid, b);
+    }
+
+    void interpolate(int a, int b, const QRectF &r)
+    {
+        mApproximate = true;
+        const int start = mWords.at(a).start;
+        const int end = mWords.at(b - 1).start + mWords.at(b - 1).text.size();
+        const double step = r.width() / qMax(1, end - start);
+        for (int i = a; i < b; ++i) {
+            const PdfWord &w = mWords.at(i);
+            mWords[i].rect = QRectF(r.left() + step * (w.start - start), r.top(),
+                                    step * w.text.size(), r.height());
+        }
+    }
+
+    QPdfDocument &mPdf;
+    int mPage;
+    QString mText;
+    QList<PdfWord> mWords;
+    QElapsedTimer mClock;
+    bool mApproximate = false;
+};
+
+// ── Rows, cells, tables ─────────────────────────────────────────────────────
+struct LayoutCell
+{
+    QString text;
+    QRectF rect;
+    int len = 0;
+};
+using LayoutRow = QList<LayoutCell>;
+
+bool isVerticalText(const LayoutCell &c)
+{
+    return c.text.size() >= 3 && c.rect.height() > 1.6 * c.rect.width();
+}
+
+QRectF rowBand(const LayoutRow &row)
+{
+    QRectF u;
+    for (const LayoutCell &c : row) u = unitedRect(u, c.rect);
+    return u;
+}
+
+/// Groups cells into visual rows (top to bottom, left to right). Glyph boxes are tight, so
+/// rows are matched by vertical overlap instead of equal tops.
+QList<LayoutRow> groupRows(QList<LayoutCell> cells)
+{
+    std::sort(cells.begin(), cells.end(), [](const LayoutCell &a, const LayoutCell &b) {
+        const double ca = a.rect.center().y(), cb = b.rect.center().y();
+        return ca != cb ? ca < cb : a.rect.left() < b.rect.left();
+    });
+    struct Band { double top; double bottom; LayoutRow cells; };
+    QList<Band> bands;
+    for (const LayoutCell &c : cells) {
+        int best = -1;
+        double bestOverlap = 0.0;
+        for (int i = bands.size() - 1; i >= 0 && i >= bands.size() - 5; --i) {
+            const Band &bd = bands.at(i);
+            const double ov = qMin(bd.bottom, c.rect.bottom()) - qMax(bd.top, c.rect.top());
+            const double minH = qMin(bd.bottom - bd.top, c.rect.height());
+            if (ov >= 0.5 * minH && ov > bestOverlap) {
+                bestOverlap = ov;
+                best = i;
+            }
+        }
+        if (best < 0) {
+            bands.append(Band{c.rect.top(), c.rect.bottom(), LayoutRow{c}});
+            continue;
+        }
+        Band &bd = bands[best];
+        bd.cells.append(c);
+        // A dash or a dot must not define the band; a normal glyph replaces it.
+        if (c.rect.height() > bd.bottom - bd.top && c.rect.height() < 2.5 * qMax(1e-9, bd.bottom - bd.top)) {
+            bd.top = c.rect.top();
+            bd.bottom = c.rect.bottom();
+        }
+    }
+    std::stable_sort(bands.begin(), bands.end(), [](const Band &a, const Band &b) {
+        return a.top + a.bottom < b.top + b.bottom;
+    });
+    QList<LayoutRow> rows;
+    for (Band &bd : bands) {
+        std::stable_sort(bd.cells.begin(), bd.cells.end(), [](const LayoutCell &a, const LayoutCell &b) {
+            return a.rect.left() < b.rect.left();
+        });
+        rows.append(bd.cells);
+    }
     return rows;
+}
+
+/// Joins neighbouring words of a row; a gap above 1.3 character widths starts a new cell.
+LayoutRow mergeRowWords(const LayoutRow &words)
+{
+    LayoutRow out;
+    for (const LayoutCell &w : words) {
+        if (!out.isEmpty()) {
+            LayoutCell &p = out.last();
+            const double h = qMax(p.rect.height(), w.rect.height());
+            const double cw = qMax(0.45 * h, (p.rect.width() + w.rect.width()) / qMax(1, p.len + w.len));
+            const bool vertical = isVerticalText(p) || isVerticalText(w);
+            if (!vertical && w.rect.left() - p.rect.right() <= 1.3 * cw) {
+                p.text += QLatin1Char(' ') + w.text;
+                p.rect = unitedRect(p.rect, w.rect);
+                p.len += w.len + 1;
+                continue;
+            }
+        }
+        out.append(w);
+    }
+    return out;
+}
+
+struct LayoutTable
+{
+    QRectF bbox;
+    int headerRow = -1;
+    QList<QPair<double, double>> columns;
+    QList<QStringList> rows;
+    int firstRow = 0;
+    int lastRow = 0;
+};
+
+/// Assigns row cells to columns in left-to-right order with the smallest total distance.
+QList<int> assignColumns(const LayoutRow &row, const QList<QPair<double, double>> &cols)
+{
+    const int n = row.size(), m = cols.size();
+    if (n == m) {
+        QList<int> id;
+        for (int i = 0; i < n; ++i) id.append(i);
+        return id;
+    }
+    const double inf = 1e18;
+    auto cost = [&](int i, int j) {
+        const QRectF &r = row.at(i).rect;
+        const double gap = qMax(r.left(), cols.at(j).first) - qMin(r.right(), cols.at(j).second);
+        const double centre = qAbs(r.center().x() - 0.5 * (cols.at(j).first + cols.at(j).second));
+        return (gap > 0.0 ? gap * 10.0 : 0.0) + centre;
+    };
+    QList<QList<double>> dp(n + 1, QList<double>(m + 1, inf));
+    for (int j = 0; j <= m; ++j) dp[0][j] = 0.0;
+    for (int i = 1; i <= n; ++i) {
+        for (int j = i; j <= m; ++j) {
+            dp[i][j] = qMin(dp[i][j - 1], dp[i - 1][j - 1] + cost(i - 1, j - 1));
+        }
+    }
+    QList<int> res(n, 0);
+    int j = m;
+    for (int i = n; i >= 1; --i) {
+        while (j > i && dp[i][j] == dp[i][j - 1]) --j;
+        res[i - 1] = --j;
+    }
+    return res;
+}
+
+LayoutTable buildTable(const QList<LayoutRow> &rows, int from, int to)
+{
+    LayoutTable t;
+    t.firstRow = from;
+    t.lastRow = to;
+    int anchor = from;
+    for (int i = from; i <= to; ++i) {
+        t.bbox = unitedRect(t.bbox, rowBand(rows.at(i)));
+        if (rows.at(i).size() > rows.at(anchor).size()) anchor = i;
+    }
+    for (const LayoutCell &c : rows.at(anchor)) t.columns.append({c.rect.left(), c.rect.right()});
+
+    // Full rows map one to one and show the real extent of each column first.
+    for (int i = from; i <= to; ++i) {
+        const LayoutRow &row = rows.at(i);
+        if (row.size() != t.columns.size()) continue;
+        bool aligned = true;
+        for (int k = 0; k < row.size() && aligned; ++k) {
+            const double prevR = k > 0 ? t.columns.at(k - 1).second : -1e18;
+            const double nextL = k + 1 < row.size() ? t.columns.at(k + 1).first : 1e18;
+            aligned = row.at(k).rect.right() > prevR && row.at(k).rect.left() < nextL;
+        }
+        if (!aligned) continue;
+        for (int k = 0; k < row.size(); ++k) {
+            t.columns[k].first = qMin(t.columns[k].first, row.at(k).rect.left());
+            t.columns[k].second = qMax(t.columns[k].second, row.at(k).rect.right());
+        }
+    }
+    for (int i = from; i <= to; ++i) {
+        QStringList line;
+        for (int k = 0; k < t.columns.size(); ++k) line.append(QString());
+        const QList<int> map = assignColumns(rows.at(i), t.columns);
+        for (int k = 0; k < map.size(); ++k) line[map.at(k)] = rows.at(i).at(k).text;
+        t.rows.append(line);
+    }
+    int alpha = 0;
+    for (const LayoutCell &c : rows.at(anchor)) {
+        for (const QChar ch : c.text) {
+            if (ch.isLetter()) { ++alpha; break; }
+        }
+    }
+    if (anchor - from <= 2 && alpha * 2 > rows.at(anchor).size()) t.headerRow = anchor - from;
+    return t;
+}
+
+QList<LayoutTable> findTables(const QList<LayoutRow> &rows)
+{
+    QList<LayoutTable> out;
+    QList<double> pitches;
+    for (int i = 1; i < rows.size(); ++i) {
+        if (rows.at(i).size() >= 2 && rows.at(i - 1).size() >= 2) {
+            pitches.append(rowBand(rows.at(i)).center().y() - rowBand(rows.at(i - 1)).center().y());
+        }
+    }
+    if (pitches.isEmpty()) return out;
+    std::nth_element(pitches.begin(), pitches.begin() + pitches.size() / 2, pitches.end());
+    const double maxGap = 2.6 * pitches.at(pitches.size() / 2);
+
+    for (int i = 0; i < rows.size();) {
+        if (rows.at(i).size() < 2) { ++i; continue; }
+        int last = i, multi = 1, widest = rows.at(i).size();
+        for (int k = i + 1; k < rows.size() && k - last <= 2; ++k) {
+            if (rowBand(rows.at(k)).center().y() - rowBand(rows.at(k - 1)).center().y() > maxGap) break;
+            if (rows.at(k).size() >= 2) {
+                last = k;
+                ++multi;
+                widest = qMax(widest, int(rows.at(k).size()));
+            }
+        }
+        // Trailing one-cell rows (a position that has only a name) still belong to the table.
+        while (last + 1 < rows.size() && multi >= 2 && rows.at(last + 1).size() == 1 && widest >= 3 &&
+               rowBand(rows.at(last + 1)).center().y() - rowBand(rows.at(last)).center().y() <= 0.6 * maxGap) {
+            ++last;
+        }
+        if (multi >= 3 || (multi >= 2 && widest >= 3)) out.append(buildTable(rows, i, last));
+        i = last + 1;
+    }
+    return out;
+}
+
+QList<LayoutRow> layoutRows(const QList<AiPdfTextFragment> &fragments)
+{
+    QList<LayoutCell> cells;
+    for (const AiPdfTextFragment &f : fragments) {
+        const QString t = f.text.simplified();
+        if (t.isEmpty() || f.region.normalizedRect.isEmpty()) continue;
+        // Work in points: normalized axes have different scales on a non-square page.
+        const double w = f.region.pageWidthPt > 0 ? f.region.pageWidthPt : 1.0;
+        const double h = f.region.pageHeightPt > 0 ? f.region.pageHeightPt : 1.0;
+        const QRectF n = f.region.normalizedRect;
+        cells.append(LayoutCell{t, QRectF(n.x() * w, n.y() * h, n.width() * w, n.height() * h), int(t.size())});
+    }
+    QList<LayoutRow> rows;
+    for (const LayoutRow &r : groupRows(cells)) rows.append(mergeRowWords(r));
+    return rows;
+}
+
+QJsonObject normRectJson(const QRectF &ptRect, double w, double h)
+{
+    return QJsonObject{
+        {QStringLiteral("x"), ptRect.x() / w},
+        {QStringLiteral("y"), ptRect.y() / h},
+        {QStringLiteral("width"), ptRect.width() / w},
+        {QStringLiteral("height"), ptRect.height() / h}
+    };
+}
+
+// ── Title block ─────────────────────────────────────────────────────────────
+QString titleLabelField(const QString &text)
+{
+    static const QHash<QString, QString> map = [] {
+        QHash<QString, QString> m;
+        auto add = [&m](const char *field, std::initializer_list<const char *> labels) {
+            for (const char *l : labels) m.insert(QString::fromUtf8(l), QLatin1String(field));
+        };
+        add("code", {"обозначение", "шифр", "номер документа", "номер чертежа", "document number", "document no",
+                     "doc no", "drawing number", "drawing no", "dwg no", "dwg number", "drg no",
+                     "identification number"});
+        add("title", {"наименование", "title", "drawing title", "document title", "название"});
+        add("sheet", {"лист", "sheet", "sheet no", "sheet number"});
+        add("sheets_total", {"листов", "sheets", "number of sheets", "no of sheets", "total sheets"});
+        add("scale", {"масштаб", "scale"});
+        add("stage", {"стадия", "лит", "литера", "stage", "phase", "document status", "status"});
+        add("organization", {"организация", "company", "legal owner", "owner", "organization", "organisation"});
+        add("revision", {"rev", "revision", "revision index", "ревизия"});
+        return m;
+    }();
+    QString k = text.toLower().simplified();
+    k.remove(QLatin1Char('.'));
+    while (!k.isEmpty() && (k.endsWith(QLatin1Char(':')) || k.endsWith(QLatin1Char(' ')))) k.chop(1);
+    return map.value(k);
+}
+
+bool titleValueFits(const QString &field, const QString &v)
+{
+    static const QRegularExpression num(QStringLiteral("^\\d{1,4}(?:\\.\\d{1,3})?$"));
+    static const QRegularExpression scale(QStringLiteral("^(?:\\d+(?:[.,]\\d+)?\\s*[:/]\\s*\\d+(?:[.,]\\d+)?|NTS|N\\.T\\.S\\.?|FULL|б/м|-|—)$"),
+                                          QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression digit(QStringLiteral("\\d"));
+    static const QRegularExpression letter(QStringLiteral("\\p{L}"));
+    static const QRegularExpression ratio(QStringLiteral("^\\d{1,4}\\s*/\\s*\\d{1,4}$"));
+    if (field == QLatin1String("sheet")) return num.match(v).hasMatch() || ratio.match(v).hasMatch();
+    if (field == QLatin1String("sheets_total")) return num.match(v).hasMatch();
+    if (field == QLatin1String("scale")) return scale.match(v).hasMatch();
+    if (field == QLatin1String("stage")) return v.size() <= 24 && letter.match(v).hasMatch();
+    if (field == QLatin1String("revision")) return v.size() <= 6;
+    if (field == QLatin1String("code")) return v.size() >= 3 && digit.match(v).hasMatch();
+    return v.size() >= 3 && letter.match(v).hasMatch();
 }
 
 QRectF clampNormRect(const QRectF &r)
@@ -423,9 +820,15 @@ QJsonObject AiPdfPageContent::toJson() const
         {QStringLiteral("duplicate_ocr_fragments_dropped"), duplicateOcrFragmentsDropped},
         {QStringLiteral("fragments"), fragArr},
         {QStringLiteral("table_rows"), tableRows},
+        {QStringLiteral("structured_tables"), structuredTables},
+        {QStringLiteral("title_block_fields"), titleBlockFields},
         {QStringLiteral("combined_text"), combinedText},
         {QStringLiteral("limitations"), QJsonArray::fromStringList(limitations)}
     };
+    if (!titleBlockFields.isEmpty()) {
+        obj.insert(QStringLiteral("title_block_rect"), normRectJson(titleBlockRect, 1.0, 1.0));
+        obj.insert(QStringLiteral("title_block_inferred_fields"), QJsonArray::fromStringList(titleBlockInferredFields));
+    }
     if (!ocrError.isEmpty()) obj.insert(QStringLiteral("ocr_error"), ocrError);
     if (!ocrLanguage.isEmpty()) obj.insert(QStringLiteral("ocr_language"), ocrLanguage);
     return obj;
@@ -449,6 +852,239 @@ QJsonObject AiPdfReadResult::toJson() const
     };
     if (!error.isEmpty()) obj.insert(QStringLiteral("error"), error);
     return obj;
+}
+
+bool AiPdfDocumentReader::ensurePdfRuntime(QString *errOut)
+{
+#ifdef Q_OS_WIN
+#ifdef _DEBUG
+    const QString dll = QStringLiteral("Qt6Pdfd");
+#else
+    const QString dll = QStringLiteral("Qt6Pdf");
+#endif
+    QLibrary lib(dll);
+    if (!lib.load()) {
+        if (errOut) {
+            const QString app = AiHostRegistry::host()->appIdentity().hostExecutableName;
+            *errOut = QStringLiteral("Для работы с PDF требуется библиотека %1.dll рядом с %2.")
+                          .arg(dll, app.isEmpty() ? QCoreApplication::applicationName() : app);
+        }
+        return false;
+    }
+#else
+    // Qt6::Pdf is an ordinary link dependency here: without it the process would not start.
+    Q_UNUSED(errOut);
+#endif
+    return true;
+}
+
+QJsonArray AiPdfDocumentReader::reconstructTables(const QList<AiPdfTextFragment> &fragments)
+{
+    QJsonArray out;
+    if (fragments.isEmpty()) return out;
+    const double pw = qMax(1.0, fragments.first().region.pageWidthPt);
+    const double ph = qMax(1.0, fragments.first().region.pageHeightPt);
+    const QList<LayoutTable> tables = findTables(layoutRows(fragments));
+    for (const LayoutTable &t : tables) {
+        QJsonArray cols;
+        for (int c = 0; c < t.columns.size(); ++c) {
+            cols.append(QJsonObject{
+                {QStringLiteral("index"), c},
+                {QStringLiteral("x0"), t.columns.at(c).first / pw},
+                {QStringLiteral("x1"), t.columns.at(c).second / pw},
+                {QStringLiteral("header"), t.headerRow >= 0 ? t.rows.at(t.headerRow).at(c) : QString()}
+            });
+        }
+        QJsonArray rows;
+        for (const QStringList &r : t.rows) rows.append(QJsonArray::fromStringList(r));
+        out.append(QJsonObject{
+            {QStringLiteral("index"), out.size()},
+            {QStringLiteral("bbox"), normRectJson(t.bbox, pw, ph)},
+            {QStringLiteral("column_count"), int(t.columns.size())},
+            {QStringLiteral("row_count"), int(t.rows.size())},
+            {QStringLiteral("header_row_index"), t.headerRow},
+            {QStringLiteral("columns"), cols},
+            {QStringLiteral("rows"), rows}
+        });
+    }
+    return out;
+}
+
+QJsonObject AiPdfDocumentReader::detectTitleBlock(const QList<AiPdfTextFragment> &fragments,
+                                                  const QSizeF &pagePtSize,
+                                                  QRectF *normRectOut,
+                                                  QStringList *inferredFieldsOut)
+{
+    if (normRectOut) *normRectOut = QRectF();
+    if (inferredFieldsOut) inferredFieldsOut->clear();
+    const double pw = pagePtSize.width(), ph = pagePtSize.height();
+    if (fragments.isEmpty() || pw <= 0.0 || ph <= 0.0) return {};
+
+    // GOST 2.104 (185x55 mm), ISO 7200 (180 mm wide) and the ASME Y14.1 blocks all fit here.
+    constexpr double kPtPerMm = 72.0 / 25.4;
+    const QRectF zone(qMax(0.0, pw - 205.0 * kPtPerMm), qMax(ph * 0.5, ph - 85.0 * kPtPerMm), pw, ph);
+    LayoutRow cells;
+    for (const LayoutRow &row : layoutRows(fragments)) {
+        for (const LayoutCell &c : row) {
+            if (zone.contains(c.rect.center())) cells.append(c);
+        }
+    }
+    if (cells.isEmpty()) return {};
+
+    QHash<QString, QString> found;
+    QHash<QString, double> score;
+    QRectF bounds;
+    int labelHits = 0;
+    QList<bool> used(cells.size(), false);
+    auto offer = [&](const QString &field, const QString &value, double s, const QRectF &r) {
+        if (!titleValueFits(field, value) || s <= score.value(field, 0.0)) return;
+        found.insert(field, value);
+        score.insert(field, s);
+        bounds = unitedRect(bounds, r);
+    };
+
+    QStringList labels;
+    for (const LayoutCell &c : cells) labels.append(titleLabelField(c.text));
+
+    // "SHEET 1 OF 3", "Лист 1 из 5", "Sheet 2/7"
+    static const QRegularExpression ofRe(
+        QStringLiteral("^(?:sheet|лист|page)\\s*[:№]?\\s*(\\d+)\\s*(?:of|из|/)\\s*(\\d+)$"),
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    static const QRegularExpression inlineRe(QStringLiteral("^([\\p{L} .]{2,24}?)\\s*[:№]\\s*(\\S.*)$"),
+                                             QRegularExpression::UseUnicodePropertiesOption);
+    static const QRegularExpression inlineNumRe(QStringLiteral("^(\\p{L}+)\\s+(\\d\\S*)$"),
+                                                QRegularExpression::UseUnicodePropertiesOption);
+
+    for (int i = 0; i < cells.size(); ++i) {
+        const LayoutCell &c = cells.at(i);
+        const auto mo = ofRe.match(c.text);
+        if (mo.hasMatch()) {
+            offer(QStringLiteral("sheet"), mo.captured(1), 9.0, c.rect);
+            offer(QStringLiteral("sheets_total"), mo.captured(2), 9.0, c.rect);
+            used[i] = true;
+            ++labelHits;
+            continue;
+        }
+        if (labels.at(i).isEmpty()) {
+            for (const QRegularExpression *re : {&inlineRe, &inlineNumRe}) {
+                const auto m = re->match(c.text);
+                const QString field = m.hasMatch() ? titleLabelField(m.captured(1)) : QString();
+                if (field.isEmpty()) continue;
+                offer(field, m.captured(2).trimmed(), 8.0, c.rect);
+                used[i] = true;
+                ++labelHits;
+                break;
+            }
+            continue;
+        }
+
+        used[i] = true;
+        // "Лист" is also a heading of the change table; the real one shares a row with its peers.
+        int peers = 0;
+        for (int k = 0; k < cells.size(); ++k) {
+            if (k == i || labels.at(k).isEmpty() || labels.at(k) == labels.at(i)) continue;
+            if (qAbs(cells.at(k).rect.center().y() - c.rect.center().y()) <= c.rect.height()) ++peers;
+        }
+        int bestIdx = -1;
+        double bestScore = 0.0;
+        for (int k = 0; k < cells.size(); ++k) {
+            if (k == i || !labels.at(k).isEmpty() || !titleValueFits(labels.at(i), cells.at(k).text)) continue;
+            const QRectF &v = cells.at(k).rect;
+            const double h = qMax(c.rect.height(), 5.0);
+            const double dy = v.center().y() - c.rect.center().y();
+            const double overlap = qMin(v.right(), c.rect.right()) - qMax(v.left(), c.rect.left());
+            double s = 0.0;
+            if (dy > 0.4 * h && v.top() - c.rect.bottom() <= 12.0 * kPtPerMm &&
+                overlap > -0.6 * qMin(v.width(), c.rect.width())) {
+                s = 6.0 - (v.top() - c.rect.bottom()) / (12.0 * kPtPerMm) * 3.0 + (overlap > 0 ? 1.0 : 0.0);
+            } else if (qAbs(dy) <= 0.6 * h && v.left() >= c.rect.right() - 1.0 &&
+                       v.left() - c.rect.right() <= 25.0 * kPtPerMm) {
+                bool blocked = false;
+                for (int q = 0; q < cells.size() && !blocked; ++q) {
+                    const QRectF &o = cells.at(q).rect;
+                    blocked = q != i && q != k && qAbs(o.center().y() - c.rect.center().y()) <= 0.6 * h &&
+                              o.left() > c.rect.right() - 1.0 && o.right() < v.left() + 1.0;
+                }
+                if (!blocked) s = 4.0 - (v.left() - c.rect.right()) / (25.0 * kPtPerMm) * 2.0;
+            }
+            if (s > bestScore) {
+                bestScore = s;
+                bestIdx = k;
+            }
+        }
+        if (bestIdx >= 0) {
+            ++labelHits;
+            offer(labels.at(i), cells.at(bestIdx).text, bestScore + 0.5 * qMin(peers, 3),
+                  unitedRect(c.rect, cells.at(bestIdx).rect));
+        }
+    }
+
+    const QStringList ratio = found.value(QStringLiteral("sheet")).split(QLatin1Char('/'));
+    if (ratio.size() == 2) {
+        found.insert(QStringLiteral("sheet"), ratio.at(0).trimmed());
+        if (!found.contains(QStringLiteral("sheets_total"))) {
+            found.insert(QStringLiteral("sheets_total"), ratio.at(1).trimmed());
+        }
+    }
+
+    // GOST 21.101 prints neither "шифр" nor "наименование": recognize them by their form.
+    static const QRegularExpression codeRe(
+        QStringLiteral("^(?=.*\\d)[\\p{Lu}\\d]+(?:[-./][\\p{L}\\d]+)+$"),
+        QRegularExpression::UseUnicodePropertiesOption);
+    static const QRegularExpression dateRe(QStringLiteral("^\\d{1,4}[./-]\\d{1,2}(?:[./-]\\d{1,4})?$"));
+    static const QRegularExpression scaleRe(QStringLiteral("^\\d{1,3}\\s*:\\s*\\d{1,5}$"));
+    static const QRegularExpression orgRe(
+        QStringLiteral("(?:^|[\\s\"«])(?:ООО|ОАО|ПАО|ЗАО|АО|ИП|ГУП|МУП|ФГУП|НИИ|LLC|Ltd|Inc|GmbH|Corp|Co|S\\.A|B\\.V)(?:[\\s\"«.,]|$)"),
+        QRegularExpression::UseUnicodePropertiesOption);
+    auto infer = [&](const QString &field, int idx) {
+        if (idx < 0) return;
+        found.insert(field, cells.at(idx).text);
+        used[idx] = true;
+        bounds = unitedRect(bounds, cells.at(idx).rect);
+        if (inferredFieldsOut) inferredFieldsOut->append(field);
+    };
+    for (int i = 0; i < cells.size(); ++i) {
+        for (auto it = found.constBegin(); it != found.constEnd(); ++it) {
+            if (it.value() == cells.at(i).text) used[i] = true;
+        }
+    }
+    auto tallest = [&](auto accept) {
+        int best = -1;
+        for (int i = 0; i < cells.size(); ++i) {
+            if (used.at(i) || isVerticalText(cells.at(i)) || !accept(cells.at(i).text)) continue;
+            if (best < 0 || cells.at(i).rect.height() > cells.at(best).rect.height() * 1.05) best = i;
+        }
+        return best;
+    };
+    if (labelHits >= 1 && !found.contains(QStringLiteral("code"))) {
+        infer(QStringLiteral("code"), tallest([&](const QString &t) {
+            return t.size() >= 4 && codeRe.match(t).hasMatch() && !dateRe.match(t).hasMatch();
+        }));
+    }
+    if (labelHits < 2 && !(labelHits == 1 && found.contains(QStringLiteral("code")))) {
+        if (inferredFieldsOut) inferredFieldsOut->clear();
+        return {};
+    }
+    if (!found.contains(QStringLiteral("scale"))) {
+        infer(QStringLiteral("scale"), tallest([&](const QString &t) { return scaleRe.match(t).hasMatch(); }));
+    }
+    if (!found.contains(QStringLiteral("organization"))) {
+        infer(QStringLiteral("organization"), tallest([&](const QString &t) { return orgRe.match(t).hasMatch(); }));
+    }
+    if (!found.contains(QStringLiteral("title"))) {
+        infer(QStringLiteral("title"), tallest([&](const QString &t) {
+            int letters = 0;
+            for (const QChar ch : t) letters += ch.isLetter() ? 1 : 0;
+            return letters >= 8 && t.contains(QLatin1Char(' '));
+        }));
+    }
+
+    QJsonObject out;
+    for (auto it = found.constBegin(); it != found.constEnd(); ++it) out.insert(it.key(), it.value());
+    if (normRectOut) {
+        *normRectOut = QRectF(bounds.x() / pw, bounds.y() / ph, bounds.width() / pw, bounds.height() / ph);
+    }
+    return out;
 }
 
 int AiPdfDocumentReader::normalizeRotationDegrees(int deg)
@@ -607,14 +1243,7 @@ bool AiPdfDocumentReader::readPdf(const AiPdfReadRequest &req, AiPdfReadResult &
     out.documentSha256 = QString::fromLatin1(
         QCryptographicHash::hash(rawBytes, QCryptographicHash::Sha256).toHex());
 
-#ifdef _DEBUG
-    const QString pdfDllName = QStringLiteral("Qt6Pdfd");
-#else
-    const QString pdfDllName = QStringLiteral("Qt6Pdf");
-#endif
-    QLibrary pdfLib(pdfDllName);
-    if (!pdfLib.load()) {
-        out.error = QStringLiteral("Для чтения PDF требуется библиотека %1.dll.").arg(pdfDllName);
+    if (!ensurePdfRuntime(&out.error)) {
         out.complete = false;
         return false;
     }
@@ -662,50 +1291,40 @@ bool AiPdfDocumentReader::readPdf(const AiPdfReadRequest &req, AiPdfReadResult &
 
         out.selectedPages.append(pc.pageNumber);
 
-        // 1. Extract text layer line by line with point bounds -> canonical normalizedRect
+        // 1. Text layer: locate words, group them into rows and split rows into cells by gaps
         QList<AiPdfTextFragment> textLayerFrags;
-        const QString fullText = pdf.getAllText(pageIdx).text();
-        if (!fullText.trimmed().isEmpty()) {
-            int pos = 0;
-            while (pos < fullText.size()) {
-                int nl = fullText.indexOf(QLatin1Char('\n'), pos);
-                if (nl < 0) nl = fullText.size();
-                const int rawLen = nl - pos;
-                QString rawLine = fullText.mid(pos, rawLen);
-                if (rawLine.endsWith(QLatin1Char('\r'))) rawLine.chop(1);
-
-                // Trim whitespace offsets so boundingRectangle is exact around visible characters
-                int lead = 0;
-                while (lead < rawLine.size() && rawLine.at(lead).isSpace()) ++lead;
-                int trail = rawLine.size();
-                while (trail > lead && rawLine.at(trail - 1).isSpace()) --trail;
-
-                if (trail > lead) {
-                    const QString cleanLine = rawLine.mid(lead, trail - lead);
-                    const QPdfSelection sel = pdf.getSelectionAtIndex(pageIdx, pos + lead, trail - lead);
-                    QRectF norm = pagePointToNormalized(sel.boundingRectangle(), ptSize);
-                    if (norm.isEmpty()) {
-                        norm = QRectF(0.0, 0.0, 1.0, 1.0);
-                    }
-                    bool keep = true;
-                    if (!cropNorm.isEmpty()) {
-                        keep = !norm.intersected(cropNorm).isEmpty();
-                    }
-                    if (keep) {
-                        AiPdfTextFragment f;
-                        f.text = cleanLine;
-                        f.source = QStringLiteral("text_layer");
-                        f.uncertain = false;
-                        f.region.documentSha256 = out.documentSha256;
-                        f.region.pageNumber = pc.pageNumber;
-                        f.region.rotationDegrees = pc.rotationDegrees;
-                        f.region.pageWidthPt = ptSize.width();
-                        f.region.pageHeightPt = ptSize.height();
-                        f.region.normalizedRect = norm;
-                        textLayerFrags.append(f);
-                    }
+        const QPdfSelection allText = pdf.getAllText(pageIdx);
+        if (!allText.text().trimmed().isEmpty()) {
+            PdfWordLocator locator(pdf, pageIdx);
+            QList<LayoutCell> words;
+            for (const PdfWord &w : locator.locate(allText)) {
+                QRectF r = w.rect;
+                if (r.width() <= 0.0) r.setWidth(0.1);
+                if (r.height() <= 0.0) r.setHeight(0.1);
+                words.append(LayoutCell{w.text, r, int(w.text.size())});
+            }
+            if (locator.approximate()) {
+                pc.limitations.append(QStringLiteral("page_%1_word_positions_approximate").arg(pc.pageNumber));
+                out.limitations.append(QStringLiteral("Страница %1: положение части слов оценено приближённо; "
+                                                      "границы столбцов проверьте по изображению.").arg(pc.pageNumber));
+            }
+            for (const LayoutRow &row : groupRows(words)) {
+                for (const LayoutCell &cell : mergeRowWords(row)) {
+                    QRectF norm = pagePointToNormalized(cell.rect, ptSize);
+                    if (norm.isEmpty()) norm = QRectF(0.0, 0.0, 1.0, 1.0);
+                    if (!cropNorm.isEmpty() && norm.intersected(cropNorm).isEmpty()) continue;
+                    AiPdfTextFragment f;
+                    f.text = cell.text;
+                    f.source = QStringLiteral("text_layer");
+                    f.uncertain = false;
+                    f.region.documentSha256 = out.documentSha256;
+                    f.region.pageNumber = pc.pageNumber;
+                    f.region.rotationDegrees = pc.rotationDegrees;
+                    f.region.pageWidthPt = ptSize.width();
+                    f.region.pageHeightPt = ptSize.height();
+                    f.region.normalizedRect = norm;
+                    textLayerFrags.append(f);
                 }
-                pos = nl + 1;
             }
         }
         pc.hasTextLayer = !textLayerFrags.isEmpty();
@@ -864,15 +1483,58 @@ bool AiPdfDocumentReader::readPdf(const AiPdfReadRequest &req, AiPdfReadResult &
             }
         }
 
-        // 7. Sort fragments in canonical reading order (top-to-bottom, left-to-right)
-        std::stable_sort(pc.fragments.begin(), pc.fragments.end(),
-                         [](const AiPdfTextFragment &a, const AiPdfTextFragment &b) {
-                             const double dy = a.region.normalizedRect.top() - b.region.normalizedRect.top();
-                             if (qAbs(dy) > 0.01) return dy < 0.0;
-                             return a.region.normalizedRect.left() < b.region.normalizedRect.left();
-                         });
+        // 7. Canonical reading order. Rows are clustered first: a "nearly equal y" comparator
+        // is not a strict weak ordering and must not be passed to std::sort.
+        QStringList lines;
+        {
+            QList<LayoutCell> cells;
+            for (int i = 0; i < pc.fragments.size(); ++i) {
+                const QRectF n = pc.fragments.at(i).region.normalizedRect;
+                cells.append(LayoutCell{QString::number(i),
+                                        QRectF(n.x() * ptSize.width(), n.y() * ptSize.height(),
+                                               n.width() * ptSize.width(), n.height() * ptSize.height()), 1});
+            }
+            QList<AiPdfTextFragment> ordered;
+            for (const LayoutRow &row : groupRows(cells)) {
+                QStringList line;
+                for (const LayoutCell &c : row) {
+                    ordered.append(pc.fragments.at(c.text.toInt()));
+                    if (!ordered.last().text.isEmpty()) line.append(ordered.last().text);
+                }
+                if (!line.isEmpty()) lines.append(line.join(QLatin1Char(' ')));
+            }
+            pc.fragments = ordered;
+        }
 
-        pc.tableRows = reconstructTableRows(pc.fragments);
+        // 8. Title block first: its cells must not leak into the columns of a table above it
+        pc.titleBlockFields = detectTitleBlock(pc.fragments, ptSize, &pc.titleBlockRect, &pc.titleBlockInferredFields);
+        QList<AiPdfTextFragment> body;
+        for (const AiPdfTextFragment &f : pc.fragments) {
+            const QPointF c = f.region.normalizedRect.center();
+            const bool inBlock = !pc.titleBlockRect.isEmpty() && c.y() >= pc.titleBlockRect.top() - 0.002 &&
+                                 c.x() * ptSize.width() >= ptSize.width() - 205.0 * 72.0 / 25.4;
+            if (!inBlock) body.append(f);
+        }
+        pc.structuredTables = reconstructTables(body);
+        QList<bool> emitted(pc.structuredTables.size(), false);
+        for (const LayoutRow &row : layoutRows(pc.fragments)) {
+            const double cy = rowBand(row).center().y() / qMax(1.0, ptSize.height());
+            int tableIdx = -1;
+            for (int t = 0; t < pc.structuredTables.size(); ++t) {
+                const QJsonObject bb = pc.structuredTables.at(t).toObject().value(QStringLiteral("bbox")).toObject();
+                const double top = bb.value(QStringLiteral("y")).toDouble();
+                if (cy >= top && cy <= top + bb.value(QStringLiteral("height")).toDouble()) tableIdx = t;
+            }
+            if (tableIdx < 0) {
+                QJsonArray flat;
+                for (const LayoutCell &c : row) flat.append(c.text);
+                pc.tableRows.append(flat);
+            } else if (!emitted.at(tableIdx)) {
+                emitted[tableIdx] = true;
+                const QJsonArray rows = pc.structuredTables.at(tableIdx).toObject().value(QStringLiteral("rows")).toArray();
+                for (const QJsonValue &rv : rows) pc.tableRows.append(rv);
+            }
+        }
 
         if (req.includeVisionImages && !targetImg.isNull()) {
             QImage scaled = targetImg;
@@ -888,10 +1550,6 @@ bool AiPdfDocumentReader::readPdf(const AiPdfReadRequest &req, AiPdfReadResult &
             }
         }
 
-        QStringList lines;
-        for (const AiPdfTextFragment &f : pc.fragments) {
-            if (!f.text.isEmpty()) lines.append(f.text);
-        }
         pc.combinedText = lines.join(QChar('\n'));
         out.pages.append(pc);
     }

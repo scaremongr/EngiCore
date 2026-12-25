@@ -554,6 +554,22 @@ if(AICORE_BUILD_TESTS)
         add_test(NAME AiCoreW1OfficeTests COMMAND AiCoreW1OfficeTests -v1 -o -,txt)
     endif()
 
+    add_executable(AiCorePdfExcelTests
+        tests/tst_AiPdfExcelPro.cpp
+    )
+    target_link_libraries(AiCorePdfExcelTests PRIVATE AiCore::Core Qt6::Test Qt6::Xml Qt6::Gui Qt6::Pdf)
+    if(MSVC)
+        target_compile_options(AiCorePdfExcelTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
+    endif()
+    if(WIN32 AND MSVC AND AICORE_BUILD_SHARED)
+        target_link_libraries(AiCorePdfExcelTests PRIVATE delayimp)
+        target_link_options(AiCorePdfExcelTests PRIVATE
+            $<$<CONFIG:Debug>:/DELAYLOAD:Qt6Pdfd.dll>
+            $<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:Qt6Pdf.dll>
+        )
+    endif()
+    add_test(NAME AiCorePdfExcelTests COMMAND AiCorePdfExcelTests -v1 -o -,txt)
+
     add_executable(AiCoreWave3Tests
         tests/tst_AiWave3Aci.cpp
         tests/AiTestFixtures.h
