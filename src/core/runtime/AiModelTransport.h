@@ -42,6 +42,8 @@ public:
                              StreamTextFn onStreamDelta,
                              FinishedFn onFinished) = 0;
     virtual void cancel() = 0;
+    /// How the last finished answer was obtained: parameter fallbacks, cache, truncation, images, timings.
+    virtual AiTransportMetadata lastTransportMetadata() const { return {}; }
 };
 
 /// Live model transport delegating directly to AiLlmClient (zero behavioral change for production UI).
@@ -55,9 +57,12 @@ public:
                      StreamTextFn onStreamDelta,
                      FinishedFn onFinished) override;
     void cancel() override;
+    AiTransportMetadata lastTransportMetadata() const override { return *mLast; }
 
 private:
     AiLlmClient *mClient = nullptr;
+    // Shared with the finish handler, which may outlive this object.
+    std::shared_ptr<AiTransportMetadata> mLast = std::make_shared<AiTransportMetadata>();
 };
 
 /// Single scripted turn in an offline recorded dialogue (AG01).
@@ -111,8 +116,10 @@ public:
                      StreamTextFn onStreamDelta,
                      FinishedFn onFinished) override;
     void cancel() override;
+    AiTransportMetadata lastTransportMetadata() const override { return mLast; }
 
 private:
+    AiTransportMetadata mLast;
     QList<AiRecordedTurn> mTurns;
     int mCursor = 0;
     bool mCancelled = false;

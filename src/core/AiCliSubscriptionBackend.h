@@ -149,6 +149,7 @@ public:
         bool suppressToolCallStream = false;
         bool insideToolCallTag = false;
         QString streamTagHoldback;
+        QString stopReason;   // of the last assistant message, when the CLI reports it
         QString cliSessionId; // Codex thread_id / Claude session_id extracted from stream-json
 
         struct LineDelta {

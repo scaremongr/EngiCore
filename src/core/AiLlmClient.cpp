@@ -109,6 +109,59 @@ struct AiLlmClient::PendingHttpRequest {
     ChunkCallback onChunk;
     StreamFlushCallback onStreamEnd;
     std::shared_ptr<ParameterAdaptation> adaptation;
+    std::shared_ptr<StreamProgress> progress;
+};
+
+/// Activity of one HTTP exchange. Updated by the thread that reads the socket, watched by the client thread.
+struct AiLlmClient::StreamProgress {
+    enum Stage { Waiting = 0, Answering, Finished, Closed };
+
+    explicit StreamProgress(qint64 waitMs = 120000, qint64 idleMs = 120000)
+        : waitLimitMs(waitMs), idleLimitMs(idleMs)
+    {
+        clock.start();
+    }
+
+    void touch() { lastActivityMs.store(clock.elapsed()); }
+    /// Something visible arrived. Reasoning keeps the long limit: the model may fall silent while it thinks.
+    void token(bool answer)
+    {
+        qint64 unset = -1;
+        firstTokenMs.compare_exchange_strong(unset, clock.elapsed());
+        if (stage.load() < Finished) stage.store(answer ? Answering : Waiting);
+    }
+    void restart()
+    {
+        stage.store(Waiting);
+        touch();
+        QMutexLocker lock(&mutex);
+        received.clear();
+    }
+    void append(const QByteArray &chunk)
+    {
+        QMutexLocker lock(&mutex);
+        received += chunk;
+    }
+    qint64 silenceMs() const { return clock.elapsed() - lastActivityMs.load(); }
+    qint64 limitMs() const
+    {
+        switch (stage.load()) {
+        case Answering: return idleLimitMs;
+        case Finished: return qMin<qint64>(idleLimitMs, 15000); // only usage may follow finish_reason
+        case Closed: return qMin<qint64>(idleLimitMs, 2000);    // the stream has said goodbye, the socket has not
+        default: return waitLimitMs;
+        }
+    }
+
+    const qint64 waitLimitMs;
+    const qint64 idleLimitMs;
+    QElapsedTimer clock;
+    std::atomic<qint64> lastActivityMs{0};
+    std::atomic<qint64> firstTokenMs{-1};
+    std::atomic<int> stage{Waiting};
+    std::atomic_bool timedOut{false};
+    QMutex mutex;
+    QByteArray received; // copy of a streamed body, usable when the server never closes the connection
 };
 
 /// Parameter adjustments of one request. Written by the thread that builds the body before the request starts
@@ -132,6 +185,7 @@ struct AiLlmClient::ChatRun {
     QString reasoning;
     AiTokenUsage usage;
     AiTransportMetadata meta;
+    QElapsedTimer clock;
 };
 
 namespace {
@@ -326,8 +380,6 @@ struct AnthropicBlock {
     QJsonValue input;  // object (JSON) or accumulated string (SSE)
 };
 
-void applyFinishReason(AiLlmResponse &res, const QString &reason, const QString &verbatimText, bool lastCallIncomplete = false);
-
 /// Builds the response and the normalized history message from ordered blocks. Returns false in `ok`
 /// (with an empty error) when there is neither text nor a tool call.
 AiLlmResponse assembleAnthropicResponse(const QList<AnthropicBlock> &blocks, const QString &stopReason)
@@ -385,7 +437,7 @@ AiLlmResponse assembleAnthropicResponse(const QList<AnthropicBlock> &blocks, con
 
     // A non-streamed tool call cut by the limit comes as a valid object with missing fields.
     const bool lastBlockIsCall = !blocks.isEmpty() && blocks.last().type == QLatin1String("tool_use");
-    applyFinishReason(res, stopReason, textParts.join("\n"), lastBlockIsCall && blocks.last().input.isObject());
+    AiLlmClient::applyFinishReason(res, stopReason, textParts.join("\n"), lastBlockIsCall && blocks.last().input.isObject());
 
     QJsonObject msg{{"role", "assistant"}, {"content", res.content}};
     if (!toolCalls.isEmpty()) msg.insert("tool_calls", toolCalls);
@@ -982,33 +1034,74 @@ void applyLearnedLimits(QJsonObject &body, const QString &cacheKey, QStringList 
 // Answers cut by the output limit
 // ---------------------------------------------------------------------------
 
-/// Marks an answer that hit the output limit. `lastCallIncomplete` - the provider returned a valid but partial
-/// arguments object. Consumers show the model only the beginning of rawArgumentsSnippet, so the advice goes first.
-void applyFinishReason(AiLlmResponse &res, const QString &reason, const QString &verbatimText, bool lastCallIncomplete)
+int timeoutSetting(int option, const char *environmentName, int fallback)
 {
-    res.transport.finishReason = reason;
-    const QString low = reason.toLower();
-    if (low != QLatin1String("length") && low != QLatin1String("max_tokens")) return;
-    res.truncatedByMaxTokens = true;
-    res.transport.truncatedByMaxTokens = true;
-    if (res.toolCalls.isEmpty()) {
-        if (!verbatimText.trimmed().isEmpty()) res.verbatimContent = verbatimText;
-        return;
+    if (option > 0) return option;
+    bool ok = false;
+    const int fromEnvironment = qEnvironmentVariableIntValue(environmentName, &ok);
+    return ok && fromEnvironment > 0 ? fromEnvironment : fallback;
+}
+
+/// True when an SSE body contains the end of the answer, so a broken connection has lost nothing.
+bool hasStreamEnd(const QByteArray &body)
+{
+    static const QRegularExpression endRe(QStringLiteral(
+        "^data:\\s*(?:\\[DONE\\]|.*\"finish_reason\"\\s*:\\s*\"|.*\"type\"\\s*:\\s*\"message_stop\")"),
+        QRegularExpression::MultilineOption);
+    return QString::fromUtf8(body).contains(endRe);
+}
+
+/// Providers require the results of parallel calls to follow the call message directly and accept only text in
+/// them. Images returned by a tool or attached between two results move behind the last result, in order.
+QJsonArray groupToolResults(const QJsonArray &messages)
+{
+    QJsonArray out;
+    QJsonArray images;
+    QSet<QString> open; // calls still waiting for a result
+    auto flush = [&]() {
+        for (const QJsonValue &v : images) out.append(v);
+        images = QJsonArray();
+    };
+    for (const QJsonValue &v : messages) {
+        QJsonObject m = v.toObject();
+        const QString role = m.value("role").toString();
+        const QJsonArray parts = m.value("content").toArray();
+        if (role == QLatin1String("tool")) {
+            open.remove(m.value("tool_call_id").toString());
+            if (m.value("content").isArray()) {
+                QStringList texts;
+                QJsonArray moved;
+                for (const QJsonValue &p : parts) {
+                    const QJsonObject part = p.toObject();
+                    if (part.value("type").toString() == QLatin1String("image_url")) moved.append(part);
+                    else if (!part.value("text").toString().isEmpty()) texts.append(part.value("text").toString());
+                }
+                if (!moved.isEmpty()) {
+                    moved.prepend(QJsonObject{{"type", "text"}, {"text", QStringLiteral("Изображения к результату инструмента %1:")
+                                                                             .arg(m.value("tool_call_id").toString())}});
+                    images.append(QJsonObject{{"role", "user"}, {"content", moved}});
+                    if (texts.isEmpty()) texts.append(QStringLiteral("Изображения приложены следующим сообщением."));
+                }
+                m.insert("content", texts.join(QLatin1Char('\n')));
+            }
+            out.append(m);
+            continue;
+        }
+        bool hasImage = false;
+        for (const QJsonValue &p : parts) {
+            hasImage = hasImage || p.toObject().value("type").toString() == QLatin1String("image_url");
+        }
+        if (role == QLatin1String("user") && hasImage && !open.isEmpty()) {
+            images.append(m);
+            continue;
+        }
+        flush();
+        open.clear();
+        for (const QJsonValue &tc : m.value("tool_calls").toArray()) open.insert(tc.toObject().value("id").toString());
+        out.append(m);
     }
-    AiToolCall &call = res.toolCalls.last();
-    if (!call.argumentsParseFailed && !lastCallIncomplete && !call.arguments.isEmpty()) return;
-    if (!call.argumentsParseFailed) {
-        call.rawArgumentsSnippet = QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Compact)).left(240);
-    }
-    call.argumentsParseFailed = true;
-    call.arguments = {};
-    call.truncatedByMaxTokens = true;
-    call.recoveryHint = QStringLiteral(
-        "Ответ упёрся в лимит max_tokens, аргументы вызова %1 пришли не полностью. Раздели операцию на 2 вызова, "
-        "сожми повторы циклом в cad_script или передай часть работы через delegate_engineering_task.").arg(call.name);
-    call.rawArgumentsSnippet = QStringLiteral(
-        "ОБРЕЗАНО max_tokens: раздели на 2 вызова, сожми cad_script циклом или вызови delegate_engineering_task. Начало: ")
-        + call.rawArgumentsSnippet;
+    flush();
+    return out;
 }
 
 /// Joins a cut text with its continuation. Models often repeat the last words, such a repetition is dropped.
@@ -1074,12 +1167,19 @@ QString winErrorText(DWORD err)
     return res;
 }
 
+/// Request progress reported from inside the blocking WinHTTP calls.
+struct WinHttpActivity {
+    std::function<void()> touch;
+    int receiveTimeoutMs = 150000; // safety net, the activity watchdog of the client fires earlier
+};
+
 struct WinHttpSyncResult {
     bool transportOk = false;
     int statusCode = 0;
     QByteArray body;
     QString error;
     int retryAfterSec = -1;
+    bool interrupted = false;
 };
 
 WinHttpSyncResult performWinHttpRequest(const QString &method,
@@ -1088,7 +1188,8 @@ WinHttpSyncResult performWinHttpRequest(const QString &method,
                                         const QByteArray &body,
                                         bool ignoreSslErrors,
                                         const std::shared_ptr<AiLlmClient::CancelHandle> &cancelHandle,
-                                        const std::function<void(const QByteArray &)> &onChunk = nullptr)
+                                        const std::function<void(const QByteArray &)> &onChunk,
+                                        const WinHttpActivity &activity)
 {
     WinHttpSyncResult res;
     const QUrl url(urlStr);
@@ -1164,8 +1265,11 @@ WinHttpSyncResult performWinHttpRequest(const QString &method,
         return res;
     }
 
-    // Timeouts: resolve 15s, connect 20s, send 60s, receive 120s
-    WinHttpSetTimeouts(hSession, 15000, 20000, 60000, 120000);
+    // Timeouts: resolve 15s, connect 20s, send 60s. Waiting for headers has a separate limit of 90 s by default,
+    // too short for a model that thinks before it answers.
+    WinHttpSetTimeouts(hSession, 15000, 20000, 60000, activity.receiveTimeoutMs);
+    DWORD responseTimeout = static_cast<DWORD>(activity.receiveTimeoutMs);
+    WinHttpSetOption(hSession, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &responseTimeout, sizeof(responseTimeout));
 
     // Enable TLS 1.2 + TLS 1.3 where supported
     DWORD secureProtocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
@@ -1274,6 +1378,7 @@ WinHttpSyncResult performWinHttpRequest(const QString &method,
             return res;
         }
         offset += static_cast<int>(written);
+        activity.touch();
     }
 
     if (cancelHandle && cancelHandle->cancelled.load()) {
@@ -1300,6 +1405,7 @@ WinHttpSyncResult performWinHttpRequest(const QString &method,
         &statusSize,
         WINHTTP_NO_HEADER_INDEX);
     res.statusCode = static_cast<int>(statusCode);
+    activity.touch();
 
     if (res.statusCode == 429 || res.statusCode == 503) {
         auto queryHeaderStr = [&](DWORD infoLevel, LPCWSTR customName) -> QString {
@@ -1320,6 +1426,18 @@ WinHttpSyncResult performWinHttpRequest(const QString &method,
     }
 
     QByteArray outBody;
+    // The status and the part of the body that has arrived are kept: a stream may already contain the whole answer.
+    auto connectionLost = [&](const char *call) {
+        const DWORD code = GetLastError();
+        const bool cancelled = cancelHandle && cancelHandle->cancelled.load();
+        res.error = cancelled ? QStringLiteral("Cancelled")
+                              : QStringLiteral("%1 failed: %2").arg(QLatin1String(call), winErrorText(code));
+        closeAll();
+        res.transportOk = !cancelled;
+        res.interrupted = !cancelled;
+        res.body = outBody;
+        return res;
+    };
     for (;;) {
         if (cancelHandle && cancelHandle->cancelled.load()) {
             res.error = QStringLiteral("Cancelled");
@@ -1328,24 +1446,17 @@ WinHttpSyncResult performWinHttpRequest(const QString &method,
         }
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
-            res.error = (cancelHandle && cancelHandle->cancelled.load())
-                ? QStringLiteral("Cancelled")
-                : QString("WinHttpQueryDataAvailable failed: %1").arg(winErrorText(GetLastError()));
-            closeAll();
-            return res;
+            return connectionLost("WinHttpQueryDataAvailable");
         }
         if (avail == 0) break;
 
         QByteArray chunk(static_cast<int>(avail), '\0');
         DWORD downloaded = 0;
         if (!WinHttpReadData(hRequest, chunk.data(), avail, &downloaded)) {
-            res.error = (cancelHandle && cancelHandle->cancelled.load())
-                ? QStringLiteral("Cancelled")
-                : QString("WinHttpReadData failed: %1").arg(winErrorText(GetLastError()));
-            closeAll();
-            return res;
+            return connectionLost("WinHttpReadData");
         }
         outBody.append(chunk.constData(), static_cast<int>(downloaded));
+        activity.touch();
         if (onChunk && res.statusCode >= 200 && res.statusCode < 300 && downloaded > 0) {
             onChunk(QByteArray(chunk.constData(), static_cast<int>(downloaded)));
         }
@@ -1374,6 +1485,8 @@ AiLlmClient::AiLlmClient(QObject *parent)
         }
         dispatchHttpAttempt(req, nextAttempt);
     });
+    mActivityTimer = new QTimer(this);
+    connect(mActivityTimer, &QTimer::timeout, this, &AiLlmClient::checkStreamActivity);
 }
 
 AiLlmClient::~AiLlmClient()
@@ -1406,6 +1519,10 @@ void AiLlmClient::abort()
         proc->deleteLater();
     }
     mCliVisionDir.reset();
+    mActiveReq.reset();
+    if (mActivityTimer) {
+        mActivityTimer->stop();
+    }
     mBusy = false;
 }
 
@@ -1587,6 +1704,34 @@ bool AiLlmClient::isUnsupportedReasoningError(const QString &errorText)
            low.contains("http 400") ||
            low.contains("http 422") ||
            low.contains("ошибка api");
+}
+
+void AiLlmClient::applyFinishReason(AiLlmResponse &res, const QString &reason, const QString &verbatimText, bool lastCallIncomplete)
+{
+    res.transport.finishReason = reason;
+    const QString low = reason.toLower();
+    if (low != QLatin1String("length") && low != QLatin1String("max_tokens")) return;
+    res.truncatedByMaxTokens = true;
+    res.transport.truncatedByMaxTokens = true;
+    if (res.toolCalls.isEmpty()) {
+        if (!verbatimText.trimmed().isEmpty()) res.verbatimContent = verbatimText;
+        return;
+    }
+    // Consumers show the model only the beginning of rawArgumentsSnippet, so the advice goes first.
+    AiToolCall &call = res.toolCalls.last();
+    if (!call.argumentsParseFailed && !lastCallIncomplete && !call.arguments.isEmpty()) return;
+    if (!call.argumentsParseFailed) {
+        call.rawArgumentsSnippet = QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Compact)).left(240);
+    }
+    call.argumentsParseFailed = true;
+    call.arguments = {};
+    call.truncatedByMaxTokens = true;
+    call.recoveryHint = QStringLiteral(
+        "Ответ упёрся в лимит max_tokens, аргументы вызова %1 пришли не полностью. Раздели операцию на 2 вызова, "
+        "сожми повторы циклом в cad_script или передай часть работы через delegate_engineering_task.").arg(call.name);
+    call.rawArgumentsSnippet = QStringLiteral(
+        "ОБРЕЗАНО max_tokens: раздели на 2 вызова, сожми cad_script циклом или вызови delegate_engineering_task. Начало: ")
+        + call.rawArgumentsSnippet;
 }
 
 QStringList AiLlmClient::learnedParameterLimits(const AiProviderProfile &profile)
@@ -2043,7 +2188,8 @@ void AiLlmClient::sendHttpAsync(const QString &method,
                                 int maxRetries,
                                 BodyBuilder bodyBuilder,
                                 StreamFlushCallback onStreamEnd,
-                                std::shared_ptr<ParameterAdaptation> adaptation)
+                                std::shared_ptr<ParameterAdaptation> adaptation,
+                                std::shared_ptr<StreamProgress> progress)
 {
     ++mRequestGen;
     setProperty("_aiReqGen", QVariant::fromValue(mRequestGen));
@@ -2069,6 +2215,7 @@ void AiLlmClient::sendHttpAsync(const QString &method,
     req->onChunk = std::move(onChunk);
     req->onStreamEnd = std::move(onStreamEnd);
     req->adaptation = std::move(adaptation);
+    req->progress = progress ? std::move(progress) : std::make_shared<StreamProgress>();
 
     dispatchHttpAttempt(req, 0);
 }
@@ -2085,6 +2232,10 @@ void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
     if (req->adaptation) {
         ++req->adaptation->httpAttempts;
     }
+    req->progress->restart();
+    mActiveReq = req;
+    mActivityTimer->start(static_cast<int>(qBound(
+        qint64(20), qMin<qint64>(req->progress->waitLimitMs, req->progress->idleLimitMs) / 4, qint64(1000))));
 
 #ifdef Q_OS_WIN
     QPointer<AiLlmClient> self(this);
@@ -2094,12 +2245,16 @@ void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
             req->body = req->bodyBuilder();
             req->bodyBuilder = nullptr;
         }
+        const std::shared_ptr<StreamProgress> progress = req->progress;
+        progress->touch();
+        const WinHttpActivity activity{[progress]() { progress->touch(); },
+                                       static_cast<int>(qMax(progress->waitLimitMs, progress->idleLimitMs) + 30000)};
         const WinHttpSyncResult r = performWinHttpRequest(
-            req->method, req->url, req->headers, req->body, req->ignoreSslErrors, cancel, req->onChunk);
+            req->method, req->url, req->headers, req->body, req->ignoreSslErrors, cancel, req->onChunk, activity);
         if (req->onStreamEnd && !cancel->cancelled.load()) {
             req->onStreamEnd();
         }
-        HttpResult out{r.transportOk, r.statusCode, r.body, r.error, r.retryAfterSec};
+        HttpResult out{r.transportOk, r.statusCode, r.body, r.error, r.retryAfterSec, r.interrupted};
         if (!self) {
             return;
         }
@@ -2123,7 +2278,6 @@ void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
     }
     const QUrl url(req->url);
     QNetworkRequest netReq(url);
-    netReq.setTransferTimeout(120000);
     for (const auto &hdr : req->headers) {
         netReq.setRawHeader(hdr.first.toUtf8(), hdr.second.toUtf8());
     }
@@ -2160,10 +2314,13 @@ void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
     }
 
     auto bodyBuf = std::make_shared<QByteArray>();
+    QObject::connect(reply, &QNetworkReply::uploadProgress, this, [req]() { req->progress->touch(); });
+    QObject::connect(reply, &QNetworkReply::metaDataChanged, this, [req]() { req->progress->touch(); });
     QObject::connect(reply, &QNetworkReply::readyRead, this, [reply, req, cancel, bodyBuf]() {
         if (cancel->cancelled.load()) return;
         const QByteArray chunk = reply->readAll();
         if (chunk.isEmpty()) return;
+        req->progress->touch();
         bodyBuf->append(chunk);
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (req->onChunk && status >= 200 && status < 300) {
@@ -2174,7 +2331,7 @@ void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
     QPointer<AiLlmClient> self(this);
     QObject::connect(reply, &QNetworkReply::finished, this, [self, nam, reply, req, attempt, cancel, bodyBuf]() {
         const int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        const QByteArray tail = reply->readAll();
+        const QByteArray tail = reply->isOpen() ? reply->readAll() : QByteArray();
         if (!tail.isEmpty()) {
             bodyBuf->append(tail);
             if (req->onChunk && !cancel->cancelled.load() && statusCode >= 200 && statusCode < 300) {
@@ -2186,9 +2343,9 @@ void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
         }
         const QNetworkReply::NetworkError netErr = reply->error();
         const bool transportOk = (statusCode > 0) || (netErr == QNetworkReply::NoError);
-        const QString errStr = (netErr != QNetworkReply::NoError && !transportOk)
-                                   ? reply->errorString()
-                                   : QString();
+        // Qt also reports 4xx/5xx answers as errors; only a failure after a 2xx status means a cut body.
+        const bool interrupted = netErr != QNetworkReply::NoError && statusCode >= 200 && statusCode < 300;
+        const QString errStr = (interrupted || !transportOk) ? reply->errorString() : QString();
         int retryAfterSec = -1;
         const QByteArray ra = reply->rawHeader("Retry-After").trimmed();
         if (!ra.isEmpty()) {
@@ -2209,7 +2366,7 @@ void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
         if (self->mCancelHandle == cancel) {
             self->mCancelHandle.reset();
         }
-        HttpResult out{transportOk, statusCode, *bodyBuf, errStr, retryAfterSec};
+        HttpResult out{transportOk, statusCode, *bodyBuf, errStr, retryAfterSec, interrupted};
         self->completeHttpAttempt(req, attempt, out);
     });
 #endif
@@ -2217,6 +2374,8 @@ void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
 
 void AiLlmClient::completeHttpAttempt(const std::shared_ptr<PendingHttpRequest> &req, int attempt, const HttpResult &result)
 {
+    mActivityTimer->stop();
+    mActiveReq.reset();
     const bool success = result.transportOk && result.statusCode >= 200 && result.statusCode < 300;
     if (ParameterAdaptation *a = req->adaptation.get()) {
         if (success && !a->tried.isEmpty()) {
@@ -2270,6 +2429,49 @@ void AiLlmClient::completeHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
     if (req->callback) {
         req->callback(result);
     }
+}
+
+void AiLlmClient::checkStreamActivity()
+{
+    const std::shared_ptr<PendingHttpRequest> req = mActiveReq;
+    if (!req || req->gen != mRequestGen) {
+        mActivityTimer->stop();
+        return;
+    }
+    StreamProgress &progress = *req->progress;
+    if (progress.silenceMs() < progress.limitMs()) return;
+
+    HttpResult result;
+    if (progress.stage.load() >= StreamProgress::Finished) {
+        // The answer is complete, only the connection was left open.
+        QMutexLocker lock(&progress.mutex);
+        result.transportOk = true;
+        result.statusCode = 200;
+        result.body = progress.received;
+    } else {
+        progress.timedOut.store(true);
+        result.error = QStringLiteral("провайдер не присылал данных %1 с, запрос остановлен по таймауту простоя")
+                           .arg(qMax<qint64>(1, progress.limitMs() / 1000));
+    }
+    if (mCancelHandle) {
+        mCancelHandle->cancel();
+        mCancelHandle.reset();
+    }
+    // Late chunks of the closed connection belong to a previous generation and are dropped.
+    ++mRequestGen;
+    setProperty("_aiReqGen", QVariant::fromValue(mRequestGen));
+    mActivityTimer->stop();
+    mActiveReq.reset();
+    mBusy = false;
+    if (req->callback) req->callback(result);
+}
+
+QString AiLlmClient::interruptedBodyError(const HttpResult &result, bool streamed)
+{
+    if (!result.interrupted) return QString();
+    const bool complete = streamed ? hasStreamEnd(result.body) : QJsonDocument::fromJson(result.body).isObject();
+    if (complete) return QString();
+    return QStringLiteral("Соединение оборвалось до конца ответа (%1). Повторите запрос.").arg(result.error);
 }
 
 void AiLlmClient::finishChatRun(const std::shared_ptr<ChatRun> &run, AiLlmResponse response)
@@ -2330,6 +2532,10 @@ void AiLlmClient::finishChatRun(const std::shared_ptr<ChatRun> &run, AiLlmRespon
     response.transport.capabilityFallbackUsed = run->meta.capabilityFallbackUsed;
     response.transport.adaptedParameters = run->meta.adaptedParameters;
     response.transport.continuationCount = run->meta.continuationCount;
+    response.transport.timeToFirstTokenMs = run->meta.timeToFirstTokenMs;
+    response.transport.idleTimeout = run->meta.idleTimeout;
+    response.transport.totalMs = run->clock.elapsed();
+    response.transport.cachedTokens = response.usage.cachedTokens;
     emit chatFinished(response);
 }
 
@@ -2675,11 +2881,12 @@ int AiLlmClient::turnStartIndex(const QJsonArray &openAiMessages)
 }
 
 QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
-                                             const QJsonArray &messages,
+                                             const QJsonArray &sourceMessages,
                                              const QJsonArray &tools,
                                              bool isTest,
                                              const AiChatOptions &options)
 {
+    const QJsonArray messages = groupToolResults(sourceMessages);
     QString modelName = profile.model.trimmed();
     if (profile.provider == AiProviderType::YandexGpt &&
         !modelName.startsWith("gpt://") &&
@@ -2956,7 +3163,7 @@ QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
         if (profile.provider == AiProviderType::OpenAI ||
             profile.provider == AiProviderType::OpenRouter ||
             profile.provider == AiProviderType::DeepSeek ||
-            isDashScope || isZhipu || isMoonshot) {
+            isGeminiDirect || isDashScope || isZhipu || isMoonshot) {
             body.insert("stream_options", QJsonObject{{"include_usage", true}});
         }
     }
@@ -3041,11 +3248,20 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
         run->messages = messages;
         run->tools = tools;
         run->options = options;
+        run->clock.start();
         run->bearerToken = overrideBearerToken;
     }
     auto adaptation = std::make_shared<ParameterAdaptation>();
     adaptation->cacheKey = learnedLimitsKey(profile);
-    auto finish = [this, run, adaptation](const AiLlmResponse &response) {
+    const int waitLimitMs = isTest ? 120000 : timeoutSetting(options.firstTokenTimeoutMs, "AICORE_LLM_FIRST_TOKEN_TIMEOUT_MS",
+                                                             useStream ? 300000 : 600000);
+    const int idleLimitMs = isTest ? 120000 : timeoutSetting(options.streamIdleTimeoutMs, "AICORE_LLM_STREAM_IDLE_TIMEOUT_MS", 120000);
+    auto progress = std::make_shared<StreamProgress>(waitLimitMs, idleLimitMs);
+    const qint64 startedMs = run->clock.elapsed();
+    auto finish = [this, run, adaptation, progress, startedMs](const AiLlmResponse &response) {
+        const qint64 firstToken = progress->firstTokenMs.load();
+        if (run->meta.timeToFirstTokenMs < 0 && firstToken >= 0) run->meta.timeToFirstTokenMs = startedMs + firstToken;
+        run->meta.idleTimeout = run->meta.idleTimeout || progress->timedOut.load();
         run->meta.httpAttempts += adaptation->httpAttempts;
         run->meta.capabilityFallbackUsed = run->meta.capabilityFallbackUsed || !adaptation->tried.isEmpty();
         for (const QString &id : adaptation->applied) {
@@ -3070,7 +3286,8 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
         auto coalescer = std::make_shared<SseDeltaCoalescer>();
         coalescer->self = self;
         coalescer->expectedGen = expectedGen;
-        chunkCb = [self, expectedGen, sseBuf, seenToolNames, coalescer](const QByteArray &chunk) {
+        chunkCb = [self, expectedGen, sseBuf, seenToolNames, coalescer, progress](const QByteArray &chunk) {
+            progress->append(chunk);
             sseBuf->append(chunk);
             for (;;) {
                 const int nl = sseBuf->indexOf('\n');
@@ -3079,6 +3296,7 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
                 sseBuf->remove(0, nl + 1);
                 if (!line.startsWith("data:")) continue;
                 const QByteArray payload = line.mid(5).trimmed();
+                if (payload == "[DONE]") progress->stage.store(StreamProgress::Closed);
                 if (payload.isEmpty() || payload == "[DONE]") continue;
                 const QJsonDocument d = QJsonDocument::fromJson(payload);
                 if (!d.isObject()) continue;
@@ -3087,6 +3305,7 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
                 const QJsonObject delta = choices.first().toObject().value("delta").toObject();
                 const QString txt = delta.value("content").toString();
                 if (!txt.isEmpty()) {
+                    progress->token(true);
                     coalescer->pushContent(txt);
                 }
                 QString rTxt;
@@ -3100,9 +3319,15 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
                     }
                 }
                 if (!rTxt.isEmpty()) {
+                    progress->token(false);
                     coalescer->pushReasoning(rTxt);
                 }
-                for (const QJsonValue &tcv : delta.value("tool_calls").toArray()) {
+                const QJsonArray toolDeltas = delta.value("tool_calls").toArray();
+                if (!toolDeltas.isEmpty()) progress->token(true);
+                if (!choices.first().toObject().value("finish_reason").toString().isEmpty()) {
+                    progress->stage.store(StreamProgress::Finished);
+                }
+                for (const QJsonValue &tcv : toolDeltas) {
                     const QJsonObject tco = tcv.toObject();
                     const int idx = tco.value("index").toInt(0);
                     const QString tName = tco.value("function").toObject().value("name").toString();
@@ -3140,6 +3365,12 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
                 else finish(AiLlmResponse{false, msg, {}, {}, {}, {}});
                 return;
             }
+            const QString cut = interruptedBodyError(r, useStream);
+            if (!cut.isEmpty()) {
+                if (isTest) emit testFinished(false, cut);
+                else finish(AiLlmResponse{false, cut, {}, {}, {}, {}});
+                return;
+            }
             const QByteArray trimmed = r.body.trimmed();
             const bool isSsePayload = useStream &&
                 (trimmed.startsWith("data:") || trimmed.startsWith(":") || trimmed.contains("\ndata:"));
@@ -3158,24 +3389,50 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
         isTest ? 0 : 3,
         std::move(bodyBuilder),
         std::move(onStreamEnd),
-        adaptation);
+        adaptation,
+        progress);
 }
 
 namespace {
 
+/// Reads `usage` in the dialects met behind OpenAI-compatible URLs, including the native Gemini `usageMetadata`.
 AiTokenUsage parseOpenAiUsage(const QJsonObject &u)
 {
+    auto first = [&u](std::initializer_list<const char *> names) {
+        for (const char *name : names) {
+            const int n = u.value(QLatin1String(name)).toInt(0);
+            if (n > 0) return n;
+        }
+        return 0;
+    };
     AiTokenUsage usage;
-    usage.promptTokens = u.value("prompt_tokens").toInt(0);
-    usage.completionTokens = u.value("completion_tokens").toInt(0);
-    usage.totalTokens = u.value("total_tokens").toInt(0);
-    if (usage.totalTokens <= 0) usage.totalTokens = usage.promptTokens + usage.completionTokens;
-    usage.cachedTokens = u.value("prompt_tokens_details").toObject().value("cached_tokens").toInt(
-        u.value("prompt_cache_hit_tokens").toInt(0));
+    usage.promptTokens = first({"prompt_tokens", "input_tokens", "promptTokenCount", "prompt_token_count"});
+    usage.completionTokens = first({"completion_tokens", "output_tokens"});
+    if (usage.completionTokens == 0) {
+        usage.completionTokens = first({"candidatesTokenCount", "candidates_token_count"}) +
+                                 first({"thoughtsTokenCount", "thoughts_token_count"});
+    }
+    usage.totalTokens = first({"total_tokens", "totalTokenCount", "total_token_count"});
+    if (usage.totalTokens == 0) usage.totalTokens = usage.promptTokens + usage.completionTokens;
+    usage.cachedTokens = first({"prompt_cache_hit_tokens", "cached_content_token_count", "cachedContentTokenCount",
+                                "cache_read_input_tokens", "cached_tokens"});
+    for (const char *details : {"prompt_tokens_details", "input_tokens_details"}) {
+        usage.cachedTokens = qMax(usage.cachedTokens,
+                                  u.value(QLatin1String(details)).toObject().value("cached_tokens").toInt(0));
+    }
     if (u.value("cost").isDouble()) {
         usage.costUsd = u.value("cost").toDouble(-1.0);
     }
     return usage;
+}
+
+QJsonObject usageObject(const QJsonObject &root)
+{
+    for (const char *key : {"usage", "usageMetadata", "usage_metadata"}) {
+        const QJsonObject u = root.value(QLatin1String(key)).toObject();
+        if (!u.isEmpty()) return u;
+    }
+    return {};
 }
 
 /// Interprets a chat completion object. The SSE parser reassembles the same object from deltas first, so both
@@ -3309,7 +3566,7 @@ AiLlmResponse interpretOpenAiCompletion(const QJsonObject &root, const QByteArra
         message.insert("content", res.content);
     }
 
-    applyFinishReason(res, finishReason, res.content.isEmpty() || hadInlineThinking ? res.content
+    AiLlmClient::applyFinishReason(res, finishReason, res.content.isEmpty() || hadInlineThinking ? res.content
                                                                                     : message.value("content").toString());
     if (res.content.isEmpty() && res.toolCalls.isEmpty()) {
         if (!res.reasoning.isEmpty()) {
@@ -3321,7 +3578,7 @@ AiLlmResponse interpretOpenAiCompletion(const QJsonObject &root, const QByteArra
                 (streamed ? QStringLiteral("Модель вернула пустой поток (finish_reason=%1). Попробуйте повторить запрос.")
                           : QStringLiteral("Модель вернула пустой ответ (finish_reason=%1). Попробуйте повторить запрос или очистить чат."))
                     .arg(finishReason.isEmpty() ? QStringLiteral("unknown") : finishReason),
-                {}, {}, {}, parseOpenAiUsage(root.value("usage").toObject())
+                {}, {}, {}, parseOpenAiUsage(usageObject(root))
             };
         }
     }
@@ -3338,7 +3595,7 @@ AiLlmResponse interpretOpenAiCompletion(const QJsonObject &root, const QByteArra
     message.insert("role", "assistant");
     if (streamed || !res.content.isEmpty()) message.insert("content", res.content);
     res.rawAssistantMessage = message;
-    res.usage = parseOpenAiUsage(root.value("usage").toObject());
+    res.usage = parseOpenAiUsage(usageObject(root));
     return res;
 }
 
@@ -3384,7 +3641,7 @@ AiLlmResponse AiLlmClient::parseOpenAiSseStream(const QByteArray &rawSse)
 
         const QString errorText = root.value("error").toObject().value("message").toString();
         if (!errorText.isEmpty()) apiError = errorText;
-        mergeNonEmpty(usage, root.value("usage").toObject());
+        mergeNonEmpty(usage, usageObject(root));
 
         const QJsonArray choices = root.value("choices").toArray();
         if (choices.isEmpty()) continue;
@@ -3443,7 +3700,7 @@ QJsonObject AiLlmClient::convertOpenAiToAnthropicBody(const AiProviderProfile &p
     QString systemText;
     QJsonArray anthropicMessages;
 
-    for (const QJsonValue &v : messages) {
+    for (const QJsonValue &v : groupToolResults(messages)) {
         const QJsonObject m = v.toObject();
         const QString role = m.value("role").toString();
 
@@ -3679,10 +3936,19 @@ void AiLlmClient::sendAnthropic(const AiProviderProfile &profile,
         run->messages = messages;
         run->tools = tools;
         run->options = options;
+        run->clock.start();
     }
     auto adaptation = std::make_shared<ParameterAdaptation>();
     adaptation->cacheKey = learnedLimitsKey(profile);
-    auto finish = [this, run, adaptation](const AiLlmResponse &response) {
+    const int waitLimitMs = isTest ? 120000 : timeoutSetting(options.firstTokenTimeoutMs, "AICORE_LLM_FIRST_TOKEN_TIMEOUT_MS",
+                                                             useStream ? 300000 : 600000);
+    const int idleLimitMs = isTest ? 120000 : timeoutSetting(options.streamIdleTimeoutMs, "AICORE_LLM_STREAM_IDLE_TIMEOUT_MS", 120000);
+    auto progress = std::make_shared<StreamProgress>(waitLimitMs, idleLimitMs);
+    const qint64 startedMs = run->clock.elapsed();
+    auto finish = [this, run, adaptation, progress, startedMs](const AiLlmResponse &response) {
+        const qint64 firstToken = progress->firstTokenMs.load();
+        if (run->meta.timeToFirstTokenMs < 0 && firstToken >= 0) run->meta.timeToFirstTokenMs = startedMs + firstToken;
+        run->meta.idleTimeout = run->meta.idleTimeout || progress->timedOut.load();
         run->meta.httpAttempts += adaptation->httpAttempts;
         run->meta.capabilityFallbackUsed = run->meta.capabilityFallbackUsed || !adaptation->tried.isEmpty();
         for (const QString &id : adaptation->applied) {
@@ -3710,7 +3976,8 @@ void AiLlmClient::sendAnthropic(const AiProviderProfile &profile,
         auto coalescer = std::make_shared<SseDeltaCoalescer>();
         coalescer->self = self;
         coalescer->expectedGen = expectedGen;
-        chunkCb = [self, expectedGen, sseBuf, coalescer](const QByteArray &chunk) {
+        chunkCb = [self, expectedGen, sseBuf, coalescer, progress](const QByteArray &chunk) {
+            progress->append(chunk);
             sseBuf->append(chunk);
             for (;;) {
                 const int nl = sseBuf->indexOf('\n');
@@ -3726,6 +3993,7 @@ void AiLlmClient::sendAnthropic(const AiProviderProfile &profile,
                 if (evType == "content_block_delta") {
                     const QJsonObject delta = obj.value("delta").toObject();
                     const QString dType = delta.value("type").toString();
+                    progress->token(dType == "text_delta" || dType == "input_json_delta");
                     if (dType == "text_delta") {
                         const QString txt = delta.value("text").toString();
                         if (!txt.isEmpty()) coalescer->pushContent(txt);
@@ -3733,6 +4001,10 @@ void AiLlmClient::sendAnthropic(const AiProviderProfile &profile,
                         const QString th = delta.value("thinking").toString();
                         if (!th.isEmpty()) coalescer->pushReasoning(th);
                     }
+                } else if (evType == "message_stop") {
+                    progress->stage.store(StreamProgress::Closed);
+                } else if (evType == "content_block_stop") {
+                    progress->token(false); // the model may think before it opens the next block
                 } else if (evType == "content_block_start") {
                     const QJsonObject cb = obj.value("content_block").toObject();
                     if (cb.value("type").toString() == "tool_use") {
@@ -3771,6 +4043,12 @@ void AiLlmClient::sendAnthropic(const AiProviderProfile &profile,
                 else finish(AiLlmResponse{false, msg, {}, {}, {}, {}});
                 return;
             }
+            const QString cut = interruptedBodyError(r, useStream);
+            if (!cut.isEmpty()) {
+                if (isTest) emit testFinished(false, cut);
+                else finish(AiLlmResponse{false, cut, {}, {}, {}, {}});
+                return;
+            }
             const QByteArray trimmed = r.body.trimmed();
             const bool isSsePayload = useStream &&
                 (trimmed.startsWith("event:") || trimmed.startsWith("data:") || trimmed.contains("\ndata:"));
@@ -3789,7 +4067,8 @@ void AiLlmClient::sendAnthropic(const AiProviderProfile &profile,
         isTest ? 0 : 3,
         std::move(bodyBuilder),
         std::move(onStreamEnd),
-        adaptation);
+        adaptation,
+        progress);
 }
 
 AiLlmResponse AiLlmClient::parseAnthropicResponse(const QByteArray &raw)
@@ -3983,8 +4262,22 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
         QByteArray stdoutPending;
         QByteArray stderrBuf;
         bool completed = false;
+        QElapsedTimer clock;
+        qint64 firstTokenMs = -1;
+        int visionFiles = 0;
+
+        AiLlmResponse finish(AiLlmResponse response) const
+        {
+            response.transport.cliVisionFilesCount = visionFiles;
+            response.transport.cachedTokens = response.usage.cachedTokens;
+            response.transport.timeToFirstTokenMs = firstTokenMs;
+            response.transport.totalMs = clock.elapsed();
+            return response;
+        }
     };
     auto state = std::make_shared<CliRunState>();
+    state->clock.start();
+    state->visionFiles = vision.paths.size();
     state->acc.provider = profile.provider;
     state->acc.suppressToolCallStream = !isTest && !tools.isEmpty();
 
@@ -4025,7 +4318,7 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
         if (isTest) {
             emit testFinished(false, msg);
         } else {
-            emit chatFinished(AiLlmResponse{false, msg, {}, {}, {}, {}});
+            emit chatFinished(state->finish(AiLlmResponse{false, msg, {}, {}, {}, {}}));
         }
     });
 
@@ -4047,6 +4340,9 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
             const QByteArray line = state->stdoutPending.left(nl + 1);
             state->stdoutPending.remove(0, nl + 1);
             const auto d = state->acc.feedStdoutLine(line);
+            if (state->firstTokenMs < 0 && !(state->acc.accumulatedText.isEmpty() && state->acc.accumulatedReasoning.isEmpty())) {
+                state->firstTokenMs = state->clock.elapsed();
+            }
             if (!isTest && options.enableStreaming) {
                 if (!d.reasoningDelta.isEmpty()) emit streamReasoningDelta(d.reasoningDelta);
                 if (!d.textDelta.isEmpty()) emit streamDelta(d.textDelta);
@@ -4069,7 +4365,7 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
         if (isTest) {
             emit testFinished(false, msg);
         } else {
-            emit chatFinished(AiLlmResponse{false, msg, {}, {}, {}, {}});
+            emit chatFinished(state->finish(AiLlmResponse{false, msg, {}, {}, {}, {}}));
         }
     });
 
@@ -4086,6 +4382,9 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
             if (nl >= 0) state->stdoutPending.remove(0, nl + 1);
             else state->stdoutPending.clear();
             const auto d = state->acc.feedStdoutLine(line);
+            if (state->firstTokenMs < 0 && !(state->acc.accumulatedText.isEmpty() && state->acc.accumulatedReasoning.isEmpty())) {
+                state->firstTokenMs = state->clock.elapsed();
+            }
             if (!isTest && options.enableStreaming) {
                 if (!d.reasoningDelta.isEmpty()) emit streamReasoningDelta(d.reasoningDelta);
                 if (!d.textDelta.isEmpty()) emit streamDelta(d.textDelta);
@@ -4112,7 +4411,7 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
             sendCliSubscription(profile, messages, tools, false, cold);
             return;
         }
-        AiLlmResponse finalResp = resp;
+        AiLlmResponse finalResp = state->finish(resp);
         if (options.cliFallbackColdStart) {
             finalResp.cliUsedResumeFallback = true;
         }

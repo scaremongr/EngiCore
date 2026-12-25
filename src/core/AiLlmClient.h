@@ -93,6 +93,14 @@ struct AICORE_EXPORT AiTransportMetadata {
     int continuationCount = 0;           // extra requests that finished an answer cut by the output limit
     bool truncatedByMaxTokens = false;
     QString finishReason;                // as reported by the provider
+    int cachedTokens = 0;                // prompt tokens served from the provider cache
+    int cliVisionFilesCount = 0;         // images handed over to a subscription CLI
+    qint64 timeToFirstTokenMs = -1;      // text, reasoning or tool call, whichever came first; -1 without streaming
+    qint64 totalMs = -1;
+    bool idleTimeout = false;            // the provider went silent and the request was closed
+
+    QJsonObject toJson() const;
+    static AiTransportMetadata fromJson(const QJsonObject &obj);
 };
 
 struct AiProxyConfig {
@@ -114,6 +122,10 @@ struct AiChatOptions {
     AiReasoningEffort reasoningEffort = AiReasoningEffort::Auto;
     int maxOutputTokens = 0; // 0 = use profile.maxOutputTokens / provider default
     bool autoContinueTruncated = true; // finish a text answer cut by the output limit, unless the user set that limit
+    // Silence limits of the HTTP stream, any received byte counts as activity. 0 = environment variable
+    // AICORE_LLM_FIRST_TOKEN_TIMEOUT_MS / AICORE_LLM_STREAM_IDLE_TIMEOUT_MS or the default.
+    int firstTokenTimeoutMs = 0; // while the model has not started to answer or is thinking (300 s, 600 s without streaming)
+    int streamIdleTimeoutMs = 0; // between chunks of the answer itself (120 s)
     bool openRouterDenyDataCollection = false; // OpenRouter provider.data_collection = "deny" (opt-in)
     bool openRouterStrictZdr = false;          // OpenRouter provider.zdr = true (Zero Data Retention endpoints only)
     QString requestPurpose = QStringLiteral("chat");
@@ -228,6 +240,10 @@ public:
     /// Index of the last user message that starts a turn, or -1. A rendered sheet attached after a tool result
     /// has the "user" role too, but it continues the open turn.
     static int turnStartIndex(const QJsonArray &openAiMessages);
+    /// Marks an answer that hit the output limit. `lastCallIncomplete` means that the provider returned a valid
+    /// but partial arguments object. `verbatimText` is the untrimmed answer text.
+    static void applyFinishReason(AiLlmResponse &response, const QString &reason, const QString &verbatimText,
+                                  bool lastCallIncomplete = false);
     static AiLlmResponse parseOpenAiResponse(const QByteArray &raw);
     static AiLlmResponse parseAnthropicResponse(const QByteArray &raw);
     static AiLlmResponse parseOpenAiSseStream(const QByteArray &rawSse);
@@ -251,6 +267,7 @@ private:
         QByteArray body;
         QString error;
         int retryAfterSec = -1;
+        bool interrupted = false; // headers arrived, but the connection broke before the end of the body
     };
 
     using HttpCallback = std::function<void(const HttpResult &)>;
@@ -261,6 +278,7 @@ private:
     struct PendingHttpRequest;
     struct ParameterAdaptation;
     struct ChatRun;
+    struct StreamProgress;
 
     void sendHttpAsync(const QString &method,
                        const QString &url,
@@ -272,10 +290,15 @@ private:
                        int maxRetries = 0,
                        BodyBuilder bodyBuilder = nullptr,
                        StreamFlushCallback onStreamEnd = nullptr,
-                       std::shared_ptr<ParameterAdaptation> adaptation = nullptr);
+                       std::shared_ptr<ParameterAdaptation> adaptation = nullptr,
+                       std::shared_ptr<StreamProgress> progress = nullptr);
     void dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> &req, int attempt);
     /// Decides what follows a finished attempt: parameter adaptation, a delayed retry or the callback.
     void completeHttpAttempt(const std::shared_ptr<PendingHttpRequest> &req, int attempt, const HttpResult &result);
+    /// Closes a request whose connection has been silent for longer than allowed.
+    void checkStreamActivity();
+    /// Empty when the body is complete enough to be parsed, otherwise the error to show.
+    static QString interruptedBodyError(const HttpResult &result, bool streamed);
     /// Emits chatFinished, or first asks the model to finish a text cut by the output limit.
     void finishChatRun(const std::shared_ptr<ChatRun> &run, AiLlmResponse response);
 
@@ -309,6 +332,8 @@ private:
     QTimer *mRetryTimer = nullptr;
     std::shared_ptr<PendingHttpRequest> mPendingRetryReq;
     int mPendingRetryAttempt = 0;
+    QTimer *mActivityTimer = nullptr;
+    std::shared_ptr<PendingHttpRequest> mActiveReq;
     quint64 mRequestGen = 0;
     bool mBusy = false;
     ChatTransportOverrideFn mChatTransportOverride;
