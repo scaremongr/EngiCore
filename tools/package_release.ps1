@@ -1,4 +1,4 @@
-# Windows PowerShell 5.1+ / VS 2022+ x64. Packages hardened portable AiEngineer / AiCoreCheck bundles
+﻿# Windows PowerShell 5.1+ / VS 2022+ x64. Packages hardened portable AiEngineer / AiCoreCheck bundles
 # runnable on clean Windows 10/11 without Qt, Visual Studio, Python, or .NET 8 Runtime.
 param(
     [string]$Version = '1.0.0-pilot.1',
@@ -253,7 +253,7 @@ $cliLauncher = @(
 [System.IO.File]::WriteAllText((Join-Path $OutDir 'AiCoreCheck.cmd'), $cliLauncher, $utf8NoBom)
 
 $startHereLines = @(
-    "AiEngineer / AiCoreCheck — Portable Release $Version (Windows x64)",
+    "AiEngineer / AiCoreCheck - Portable Release $Version (Windows x64)",
     "================================================================",
     "",
     "1. Автономная работа:",
