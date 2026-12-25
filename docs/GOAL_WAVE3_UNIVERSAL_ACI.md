@@ -41,7 +41,7 @@
 | 4 | `W3-04` | `[x]` | `1289e15` | `W3-02` | Устранение Catch-22 итеративной правки + `AiWorkspaceOverlay` для `Autonomous` и `PlanStaging` |
 | 5 | `W3-05` | `[x]` | `8f20fed` | `W3-03`, `W3-04` | Единый `AiAgentRunner`, авто-активация групп, честный `LoopGuard` и `VerificationLedger` |
 | 6 | `W3-06` | `[x]` | `21395df` | `W3-05` | `EngineeringFactsLedger` при сжатии и пишущие субагенты (`delegate_engineering_task`) |
-| 7 | `W3-07` | `[~]` | — | `W3-05` | Полноценный универсальный MCP-сервер (`AiCoreCheck --mcp`) *(CI Gate после W3-07)* |
+| 7 | `W3-07` | `[x]` | `02f37bb` | `W3-05` | Полноценный универсальный MCP-сервер (`AiCoreCheck --mcp`) *(CI Gate после W3-07)* |
 | 8 | `W3-08` | `[ ]` | — | `W3-01` | Универсальные координатные привязки и выражения (`CoordinateAnchorResolver`) в `dwg_core` |
 | 9 | `W3-09` | `[ ]` | — | `W3-08` | Stateful-сессии `DwgEditSession`, кроссплатформенный демон и масштаб 50 000+ объектов |
 | 10 | `W3-10` | `[ ]` | — | `W3-09` | Современный JS в `CadScriptInterpreter`, макросы, честный `TRIM`, `handle_remap`, `TableEntity` |
