@@ -65,6 +65,7 @@ struct AICORE_EXPORT AiToolExecutionContext {
     bool forceNoDbUpload = false;
     bool forceSandboxTempOnly = false;
     QString continuedFromDraft;
+    QString sessionSpillDir;
     AiFileBoundaryContext fileBoundary;
 
     static AiToolExecutionContext makeTrustedProgrammatic(

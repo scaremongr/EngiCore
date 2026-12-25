@@ -26,7 +26,7 @@ enum class AiSpecialistRole {
     NormController
 };
 
-/// Bounded read-only sub-task delegated to a domain specialist (AG11 / ORCH02).
+/// Bounded sub-task delegated to a domain specialist or domain-neutral engineering sub-agent (AG11 / ORCH02 / W3-06).
 struct AICORE_EXPORT AiSpecialistTaskRequest {
     AiSpecialistRole role = AiSpecialistRole::DrawingAnalyst;
     QString prompt;
@@ -39,9 +39,19 @@ struct AICORE_EXPORT AiSpecialistTaskRequest {
     AiProviderProfile profile;
     int contextWindowTokens = 32768;
     std::shared_ptr<std::atomic_bool> cancelToken;
+    // W3-06 domain-neutral writing sub-agent extensions (defaults preserve AG11/ORCH02 read-only invariants)
+    bool allowWrites = false;
+    bool domainNeutral = false;
+    QString taskTitle;
+    QStringList allowedWriteRoots;
+    QString workspaceOutputRoot;
+    bool hasParentAccessContext = false;
+    AiToolExecutionContext parentAccessContext;
+    AiWorkspaceOverlay *workspaceOverlay = nullptr;
+    int maxStepsOverride = 0;
 };
 
-/// Structured read-only proposal returned to the lead coordinator (never executes writes directly) (AG11 / ORCH02).
+/// Structured proposal / artifact report returned to the lead coordinator (AG11 / ORCH02 / W3-06).
 struct AICORE_EXPORT AiSpecialistProposal {
     AiSpecialistRole role = AiSpecialistRole::DrawingAnalyst;
     QString disciplineCode;
@@ -62,6 +72,8 @@ struct AICORE_EXPORT AiSpecialistProposal {
     int blockedWriteAttempts = 0;
     QStringList blockedTools;
     QStringList allowedDocIdsPassed;
+    bool writesAllowed = false;
+    QStringList producedArtifacts;
 
     static QString roleToString(AiSpecialistRole r);
     static QString roleDisplayName(AiSpecialistRole r);

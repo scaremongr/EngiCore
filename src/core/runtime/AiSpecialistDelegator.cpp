@@ -110,6 +110,36 @@ QString roleSystemPrompt(AiSpecialistRole r,
     return base;
 }
 
+QString domainNeutralSystemPrompt(const QString &taskTitle,
+                                  bool allowWrites,
+                                  const QList<AiDocumentRef> &allowedDocs,
+                                  const QStringList &allowedWriteRoots)
+{
+    QStringList refs;
+    for (const AiDocumentRef &d : allowedDocs) {
+        refs << (d.displayPath.isEmpty() ? d.logicalId : d.displayPath);
+    }
+    QString prompt = QStringLiteral(
+        "Ты — изолированный инженерный субагент для выполнения конкретной подзадачи%1. "
+        "Не предполагай конкретную отрасль и не требуй наличия project_twin.json. ")
+        .arg(taskTitle.trimmed().isEmpty() ? QString() : QStringLiteral(" «%1»").arg(taskTitle.trimmed()));
+    if (allowWrites) {
+        prompt += QStringLiteral(
+            "Запись и обновление файлов разрешены СТРОГО в пределах разрешённого рабочего каталога (%1) с проверкой целостности. ")
+            .arg(allowedWriteRoots.isEmpty() ? QStringLiteral("текущая рабочая область") : allowedWriteRoots.join(QStringLiteral(", ")));
+    } else {
+        prompt += QStringLiteral(
+            "Режим ТОЛЬКО ЧТЕНИЕ: любая запись и изменение файлов запрещены. ");
+    }
+    if (!refs.isEmpty()) {
+        prompt += QStringLiteral("Релевантные файлы: [%1]. ").arg(refs.join(QStringLiteral(", ")));
+    }
+    prompt += QStringLiteral(
+        "Работай экономно, опирайся только на фактические результаты инструментов и верни краткий структурированный итог "
+        "(JSON с полями summary, findings_count, proposed_actions или чёткий Markdown-отчёт с путями созданных файлов).");
+    return prompt;
+}
+
 bool artifactMatchesDiscipline(const AiTwinArtifact &art, AiSpecialistRole role)
 {
     if (role == AiSpecialistRole::NormController) {
@@ -262,7 +292,9 @@ QJsonObject AiSpecialistProposal::toJson() const
         {QStringLiteral("isolated_message_count"), isolatedMessageCount},
         {QStringLiteral("blocked_write_attempts"), blockedWriteAttempts},
         {QStringLiteral("blocked_tools"), QJsonArray::fromStringList(blockedTools)},
-        {QStringLiteral("allowed_doc_ids"), QJsonArray::fromStringList(allowedDocIdsPassed)}
+        {QStringLiteral("allowed_doc_ids"), QJsonArray::fromStringList(allowedDocIdsPassed)},
+        {QStringLiteral("writes_allowed"), writesAllowed},
+        {QStringLiteral("produced_artifacts"), QJsonArray::fromStringList(producedArtifacts)}
     };
 }
 
@@ -354,14 +386,67 @@ AiSpecialistProposal AiSpecialistDelegator::runSpecialist(const AiSpecialistTask
         return prop;
     }
 
-    // Strict privilege narrowing: read-only, zero local exports, zero project mutation, zero external apps
-    AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly(QStringLiteral("cli_headless"), false);
-    if (!request.allowedReadRoots.isEmpty()) {
-        roCtx.fileBoundary.enforceBoundaries = true;
-        roCtx.fileBoundary.allowedReadRoots = request.allowedReadRoots;
-        roCtx.fileBoundary.allowedWriteRoots.clear();
+    prop.writesAllowed = request.allowWrites;
+
+    AiToolExecutionContext childCtx;
+    if (request.allowWrites) {
+        const QStringList writeRoots = !request.allowedWriteRoots.isEmpty()
+            ? request.allowedWriteRoots
+            : (request.hasParentAccessContext ? request.parentAccessContext.fileBoundary.allowedWriteRoots : QStringList{});
+        const QStringList readRoots = !request.allowedReadRoots.isEmpty()
+            ? request.allowedReadRoots
+            : (request.hasParentAccessContext ? request.parentAccessContext.fileBoundary.allowedReadRoots : writeRoots);
+
+        if (!writeRoots.isEmpty()) {
+            childCtx = AiToolExecutionContext::makeInteractiveChat(2 /*Autonomous*/, writeRoots, false);
+            childCtx.channel = QStringLiteral("cli_headless");
+            childCtx.fileBoundary.enforceBoundaries = true;
+            childCtx.fileBoundary.allowedReadRoots = readRoots;
+            childCtx.fileBoundary.allowedWriteRoots = writeRoots;
+            childCtx.fileBoundary.workspaceOutputRoot = !request.workspaceOutputRoot.isEmpty()
+                ? request.workspaceOutputRoot
+                : writeRoots.first();
+            childCtx.fileBoundary.allowTransactionalInPlaceUpdate = true;
+        } else {
+            childCtx = AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("cli_headless"));
+        }
+        childCtx.forceNoDbUpload = true;
+        childCtx.allowProjectMutate = false;
+        childCtx.allowScheduleMutate = false;
+        childCtx.allowExternalProcesses = false;
+        childCtx.allowNetwork = false;
+        if (request.hasParentAccessContext) {
+            childCtx = childCtx.intersectWith(request.parentAccessContext);
+            // Never escalate past parent's channel-derived write permissions or roots
+            childCtx.allowProjectMutate = false;
+            childCtx.allowScheduleMutate = false;
+            childCtx.allowNetwork = false;
+            childCtx.forceNoDbUpload = true;
+            if (!request.parentAccessContext.allowLocalExport) {
+                prop.denied = true;
+                prop.denialCode = QStringLiteral("local_export_forbidden");
+                prop.error = QStringLiteral("Родительский запуск работает без права записи; субагент с allow_writes=true запрещён.");
+                return prop;
+            }
+        }
+    } else {
+        // Strict privilege narrowing: read-only, zero local exports, zero project mutation, zero external apps
+        childCtx = AiToolExecutionContext::makeReadOnly(QStringLiteral("cli_headless"), false);
+        if (!request.allowedReadRoots.isEmpty()) {
+            childCtx.fileBoundary.enforceBoundaries = true;
+            childCtx.fileBoundary.allowedReadRoots = request.allowedReadRoots;
+            childCtx.fileBoundary.allowedWriteRoots.clear();
+        } else if (request.hasParentAccessContext && request.parentAccessContext.fileBoundary.enforceBoundaries) {
+            childCtx.fileBoundary.enforceBoundaries = true;
+            childCtx.fileBoundary.allowedReadRoots = request.parentAccessContext.fileBoundary.allowedReadRoots;
+            childCtx.fileBoundary.allowedWriteRoots.clear();
+        }
+        if (request.hasParentAccessContext && !request.parentAccessContext.sessionSpillDir.isEmpty()) {
+            childCtx.sessionSpillDir = request.parentAccessContext.sessionSpillDir;
+        }
     }
-    AiRunContext runCtx = AiRunContext::create(QStringLiteral("cli_headless"), roCtx);
+
+    AiRunContext runCtx = AiRunContext::create(QStringLiteral("cli_headless"), childCtx);
     runCtx.runId = QStringLiteral("spec_%1_%2").arg(AiSpecialistProposal::roleToString(request.role)).arg(parentBudgetInOut.usedModelRequests);
     if (request.cancelToken) {
         runCtx.cancelToken = request.cancelToken;
@@ -375,10 +460,15 @@ AiSpecialistProposal AiSpecialistDelegator::runSpecialist(const AiSpecialistTask
 
     AiAgentRunnerConfig cfg;
     cfg.profile = request.profile;
-    cfg.systemPrompt = roleSystemPrompt(request.role, request.allowedDocRefs, request.sharedTwinDigestMarkdown);
+    cfg.systemPrompt = request.domainNeutral
+        ? domainNeutralSystemPrompt(request.taskTitle, request.allowWrites, request.allowedDocRefs, childCtx.fileBoundary.allowedWriteRoots)
+        : roleSystemPrompt(request.role, request.allowedDocRefs, request.sharedTwinDigestMarkdown);
     cfg.toolScope = AiToolScope::Auto;
-    cfg.readOnlyAttachments = true;
-    cfg.contextWindowTokens = qMax(4096, request.contextWindowTokens);
+    cfg.readOnlyAttachments = !request.allowWrites;
+    cfg.delegationDepth = request.delegationDepth + 1;
+    cfg.contextWindowTokens = request.domainNeutral
+        ? qBound(15000, request.contextWindowTokens, 35000)
+        : qMax(4096, request.contextWindowTokens);
     for (const QString &grp : request.allowedToolGroups) {
         const QString tg = grp.trimmed().toLower();
         if (!tg.isEmpty()) cfg.initialActiveGroups.insert(tg);
@@ -395,11 +485,15 @@ AiSpecialistProposal AiSpecialistDelegator::runSpecialist(const AiSpecialistTask
     cfg.executionBudget.maxCostUsd = remainingCostLimit(
         parentBudgetInOut.maxCostUsd, parentBudgetInOut.usedCostUsd,
         request.budgetSlice.maxCostUsd);
-    cfg.maxSteps = qBound(2, cfg.executionBudget.maxModelRequests + 1, 10);
+    const int baseSteps = request.maxStepsOverride > 0
+        ? qBound(2, request.maxStepsOverride, 12)
+        : qBound(2, cfg.executionBudget.maxModelRequests + 1, 10);
+    cfg.maxSteps = qMin(baseSteps, qMax(2, cfg.executionBudget.maxModelRequests + 1));
 
     AiAgentRunnerDeps deps;
     deps.toolService = toolService;
     deps.transport = transport;
+    deps.workspaceOverlay = request.workspaceOverlay;
 
     AiAgentRunner runner(runCtx, cfg, deps);
     runner.setWorkingDigest(minimalDigest);
@@ -468,6 +562,12 @@ AiSpecialistProposal AiSpecialistDelegator::runSpecialist(const AiSpecialistTask
             ++prop.blockedWriteAttempts;
             prop.blockedTools << tr.toolName;
         } else if (tr.ok) {
+            for (const char *ak : {"output_path", "output_dwg", "output_xlsx", "output_docx", "output_pdf"}) {
+                const QString ap = tr.result.value(QLatin1String(ak)).toString().trimmed();
+                if (!ap.isEmpty() && !prop.producedArtifacts.contains(ap)) {
+                    prop.producedArtifacts.append(ap);
+                }
+            }
             // Capture read evidence locators from successful inspections
             AiDocumentLocator loc;
             loc.kind = AiDocumentLocator::Kind::DwgEntity;
@@ -490,7 +590,7 @@ AiSpecialistProposal AiSpecialistDelegator::runSpecialist(const AiSpecialistTask
         prop.proposedActions.append(QJsonObject{
             {QStringLiteral("proposal"), prop.summary},
             {QStringLiteral("role"), AiSpecialistProposal::roleToString(request.role)},
-            {QStringLiteral("read_only_proposal"), true}
+            {QStringLiteral("read_only_proposal"), !request.allowWrites}
         });
         prop.findingsCount = 1;
     }

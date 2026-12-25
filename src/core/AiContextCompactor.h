@@ -4,7 +4,10 @@
 #include "AiCore_global.h"
 
 #include <QJsonArray>
+#include <QJsonObject>
+#include <QList>
 #include <QString>
+#include <QStringList>
 
 enum class AiCompactionAction {
     None = 0,
@@ -32,8 +35,34 @@ struct AiToolSpillResult {
     bool spilled = false;
     QString contentForHistory;
     QString spillFilePath;
+    QString spillId;
     int originalChars = 0;
     int omittedChars = 0;
+};
+
+/// Non-volatile structured engineering facts preserved across Tier-1/Tier-2/fallback compaction (W3-06).
+struct AICORE_EXPORT AiEngineeringFactsLedger {
+    struct ActiveFileFact {
+        QString path;
+        QString sha256;
+        QString kind;
+    };
+
+    QList<ActiveFileFact> activeFiles;
+    QStringList axesAndDatums;
+    QStringList dwgExtentsAndSheets;
+    QStringList recentHandles;
+    QStringList excelSheetsAndRanges;
+    QStringList wordTablesAndSections;
+    QStringList calcConstants;
+    QStringList spillIds;
+
+    bool isEmpty() const;
+    void mergeFrom(const AiEngineeringFactsLedger &other);
+    QString toPinnedMarkdown(int maxChars = 4000) const;
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiEngineeringFactsLedger &out);
+    static AiEngineeringFactsLedger extractFromMessages(const QJsonArray &messages, int endIndex = -1);
 };
 
 /// Adaptive 3-tier context manager for long engineering dialogues:

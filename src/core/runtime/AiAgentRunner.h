@@ -116,6 +116,7 @@ struct AICORE_EXPORT AiAgentRunnerDeps {
     AiWorkspaceOverlay *workspaceOverlay = nullptr;
     ToolInterceptFn toolInterceptor;
     AiToolLoopGuard *loopGuard = nullptr;
+    std::shared_ptr<IAiModelTransport> subagentTransport;
 };
 
 /// Configuration for a single AiAgentRunner execution.
@@ -148,6 +149,8 @@ struct AICORE_EXPORT AiAgentRunnerConfig {
     int maxCotLoopRecoveries = 2;
     int maxVerificationCorrectiveTurns = 1;
     bool allowStepLimitWrapup = false;
+    int delegationDepth = 0;
+    QString sessionSpillDir;
 };
 
 /// Headless unified agent loop & state machine (AG02).
@@ -266,6 +269,7 @@ private:
                                const QString &stepId);
     bool tryExecuteParallelReadBatch(const QList<AiToolCall> &calls, const QString &stepId);
     void finalizeVerificationFailure(const QString &stepId);
+    QString ensureSessionSpillDir();
     QJsonArray resolveToolsForRequest() const;
     AiAgentCommandResult makeConflictResult() const;
 
