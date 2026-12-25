@@ -1,0 +1,439 @@
+name: EngiCore Release & Artifacts
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+    branches:
+      - main
+      - 'goal/w4-sdk-and-releases'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (SemVer, e.g. 1.0.0). Leave empty for auto version."
+        required: false
+        default: ""
+        type: string
+      publish_github_release:
+        description: "Publish a GitHub Release with attached archives"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-packages:
+    name: Windows Portable, CLI/MCP & Split SDK Packages
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute release version
+        id: ver
+        shell: pwsh
+        run: |
+          $shortSha = (& git rev-parse --short=7 HEAD).Trim()
+          $ref = "${{ github.ref }}"
+          $inpVer = "${{ inputs.version }}".Trim()
+          if ($ref.StartsWith('refs/tags/v')) {
+            $v = $ref.Substring('refs/tags/v'.Length)
+          } elseif ($inpVer) {
+            $v = $inpVer
+          } else {
+            $v = "1.0.0-build.$shortSha"
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "short_sha=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Computed version: $v"
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup MSBuild (.NET Framework 4.8)
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Setup Qt 6.10.1 (MSVC 2022 x64 + qtpdf)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.10.1'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+          modules: 'qtpdf'
+          install-deps: 'false'
+
+      - name: Build AiDwgCore (net48 Release + Debug) & run self-test
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msbuild = (Get-Command msbuild.exe).Source
+          foreach ($cfg in @('Release', 'Debug')) {
+            Write-Host "==> Building AiDwgCore ($cfg / net48)..."
+            & $msbuild dwg_core\AiDwgCore.csproj /restore /t:Build "/p:Configuration=$cfg" /p:Platform=x64 /p:TargetFrameworks=net48 /p:AiDwgCoreDeployDir= /verbosity:minimal
+            if ($LASTEXITCODE -ne 0) { throw "AiDwgCore net48 $cfg build failed ($LASTEXITCODE)" }
+          }
+          New-Item -Path artifacts\release_verify\dwg_net48 -ItemType Directory -Force | Out-Null
+          .\dwg_core\bin\Release\net48\AiDwgCore.exe --self-test --out-dir artifacts\release_verify\dwg_net48 | Set-Content -LiteralPath artifacts\release_verify\dwg_net48.json -Encoding UTF8
+          if ($LASTEXITCODE -ne 0) { throw "AiDwgCore net48 self-test failed ($LASTEXITCODE)" }
+          $r48 = Get-Content -LiteralPath artifacts\release_verify\dwg_net48.json -Raw -Encoding UTF8 | ConvertFrom-Json
+          if (-not $r48.ok -or -not $r48.result.all_passed) {
+            throw 'AiDwgCore net48 self-test JSON did not report ok/all_passed'
+          }
+
+      - name: Configure & build CMake (Release + Debug SDK libs + CLI + GUI + AiCoreSdkTests)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $qtRoot = Split-Path -Parent (Split-Path -Parent (Get-Command qmake.exe).Source)
+          $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $cmGen = 'Visual Studio 17 2022'
+          $instVer = & $vswhere -latest -version '[17.0,)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion | Select-Object -First 1
+          if ($instVer -and ($instVer.Trim() -match '^(\d+)')) {
+            $major = [int]$Matches[1]
+            $helpText = (& cmake --help 2>$null | Out-String)
+            $matchedGen = ''
+            foreach ($line in ($helpText -split "`r?`n")) {
+              if ($line -match "^\s*\*?\s*(Visual Studio $major\s+\d{4})\b") {
+                $matchedGen = $Matches[1].Trim()
+                break
+              }
+            }
+            if ($matchedGen) { $cmGen = $matchedGen }
+            elseif ($major -eq 18) { $cmGen = 'Visual Studio 18 2026' }
+          }
+          Write-Host "==> Configuring build_release with generator: $cmGen"
+          cmake -S . -B build_release -G $cmGen -A x64 -T host=x64 `
+            "-DCMAKE_PREFIX_PATH=$qtRoot" `
+            -DAICORE_BUILD_UI=ON `
+            -DAICORE_BUILD_APP=ON `
+            -DAICORE_BUILD_CLI=ON `
+            -DAICORE_BUILD_TESTS=ON `
+            -DAICORE_BUILD_SHARED=ON
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
+
+          Write-Host '==> Building Release targets...'
+          cmake --build build_release --config Release --target AiCore AiCoreUi AiEngineer AiCoreCheck AiCoreSdkTests --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw "CMake Release build failed ($LASTEXITCODE)" }
+
+          Write-Host '==> Building Debug SDK targets...'
+          cmake --build build_release --config Debug --target AiCore AiCoreUi --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw "CMake Debug SDK build failed ($LASTEXITCODE)" }
+
+          Write-Host '==> Running AiCoreSdkTests (Release)...'
+          $env:PATH = "$(Join-Path $qtRoot 'bin');$env:PATH"
+          $env:QT_PLUGIN_PATH = Join-Path $qtRoot 'plugins'
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $env:AICORE_DWG_CORE = (Resolve-Path 'dwg_core\bin\Release\net48\AiDwgCore.exe').Path
+          .\build_release\bin\Release\AiCoreSdkTests.exe -v1
+          if ($LASTEXITCODE -ne 0) { throw "AiCoreSdkTests failed ($LASTEXITCODE)" }
+
+      - name: Package & smoke-test portable GUI and CLI/MCP ZIPs
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = "${{ steps.ver.outputs.version }}"
+          $qtRoot = Split-Path -Parent (Split-Path -Parent (Get-Command qmake.exe).Source)
+          New-Item -Path dist -ItemType Directory -Force | Out-Null
+
+          Write-Host '==> Packaging portable GUI AiEngineer...'
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\package_release.ps1 `
+            -Version $ver -QtRoot $qtRoot -BuildDir 'build_release' -DwgFramework 'net48' `
+            -SmokeTestBundle -ZipPath "dist\AiEngineer-$ver-win64-portable.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Portable GUI package_release.ps1 failed ($LASTEXITCODE)" }
+
+          Write-Host '==> Packaging lightweight headless CLI/MCP AiCoreCheck...'
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\package_release.ps1 `
+            -Version $ver -QtRoot $qtRoot -BuildDir 'build_release' -DwgFramework 'net48' `
+            -HeadlessOnly -SmokeTestBundle -ZipPath "dist\AiCoreCheck-$ver-win64-cli-mcp.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Headless CLI/MCP package_release.ps1 failed ($LASTEXITCODE)" }
+
+      - name: Package split Release/Debug SDKs & verify out-of-tree SdkDmsHostSample
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = "${{ steps.ver.outputs.version }}"
+          $qtRoot = Split-Path -Parent (Split-Path -Parent (Get-Command qmake.exe).Source)
+          $qmakeExe = Join-Path $qtRoot 'bin\qmake.exe'
+          $qtVer = (& $qmakeExe -query QT_VERSION).Trim()
+
+          $stageRoot = Join-Path (Resolve-Path '.').Path 'artifacts\sdk_staging'
+          $sdkFullDir = Join-Path $stageRoot "AiCoreSDK-$ver"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\package_sdk.ps1 `
+            -Version $ver -Configs Release,Debug -QtRoot $qtRoot -DwgFramework 'net48' `
+            -BuildDir 'build_release' -SkipBuild -SkipTests -SplitArchives -OutDir $sdkFullDir
+          if ($LASTEXITCODE -ne 0) { throw "package_sdk.ps1 failed ($LASTEXITCODE)" }
+
+          $relZip = Join-Path $stageRoot "AiCoreSDK-$ver-win64-msvc2022-qt$qtVer-release.zip"
+          $dbgZip = Join-Path $stageRoot "AiCoreSDK-$ver-win64-msvc2022-qt$qtVer-debug.zip"
+          if (!(Test-Path -LiteralPath $relZip) -or !(Test-Path -LiteralPath $dbgZip)) {
+            throw "Expected split SDK archives missing: $relZip / $dbgZip"
+          }
+          Copy-Item -LiteralPath $relZip -Destination (Join-Path 'dist' (Split-Path -Leaf $relZip)) -Force
+          Copy-Item -LiteralPath $dbgZip -Destination (Join-Path 'dist' (Split-Path -Leaf $dbgZip)) -Force
+
+          # Unpack Release SDK ZIP into clean temp directory outside repo & build+run SdkDmsHostSample (CMake + qmake)
+          $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("AiSdkRelTest_" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+          $unpackedSdk = Join-Path $tmpRoot 'sdk'
+          $cmakeBuild = Join-Path $tmpRoot 'cmake_build'
+          $qmakeBuild = Join-Path $tmpRoot 'qmake_build'
+          New-Item -Path $unpackedSdk, $cmakeBuild, $qmakeBuild -ItemType Directory -Force | Out-Null
+          try {
+            Expand-Archive -LiteralPath $relZip -DestinationPath $unpackedSdk -Force
+            $sampleSrc = (Resolve-Path 'examples\sdk_dms_host_sample').Path
+
+            $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+            $cmGen = 'Visual Studio 17 2022'
+            $instVer = & $vswhere -latest -version '[17.0,)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion | Select-Object -First 1
+            if ($instVer -and ($instVer.Trim() -match '^(\d+)')) {
+              $major = [int]$Matches[1]
+              $helpText = (& cmake --help 2>$null | Out-String)
+              $matchedGen = ''
+              foreach ($line in ($helpText -split "`r?`n")) {
+                if ($line -match "^\s*\*?\s*(Visual Studio $major\s+\d{4})\b") {
+                  $matchedGen = $Matches[1].Trim()
+                  break
+                }
+              }
+              if ($matchedGen) { $cmGen = $matchedGen }
+              elseif ($major -eq 18) { $cmGen = 'Visual Studio 18 2026' }
+            }
+
+            $env:QT_QPA_PLATFORM = 'offscreen'
+            $env:AICORE_SDK_DIR = $unpackedSdk
+            $env:PATH = "$(Join-Path $unpackedSdk 'bin\release');$(Join-Path $qtRoot 'bin');$env:PATH"
+            $env:QT_PLUGIN_PATH = Join-Path $qtRoot 'plugins'
+
+            Write-Host "==> Verifying unpacked Release SDK ZIP via CMake ($cmGen)..."
+            cmake -S $sampleSrc -B $cmakeBuild -G $cmGen -A x64 -T host=x64 "-DCMAKE_PREFIX_PATH=$qtRoot;$unpackedSdk"
+            if ($LASTEXITCODE -ne 0) { throw "Sample CMake configure failed ($LASTEXITCODE)" }
+            cmake --build $cmakeBuild --config Release
+            if ($LASTEXITCODE -ne 0) { throw "Sample CMake build failed ($LASTEXITCODE)" }
+            & (Join-Path $cmakeBuild 'Release\SdkDmsHostSample.exe') --sdk-root $unpackedSdk
+            if ($LASTEXITCODE -ne 0) { throw "Sample CMake run failed ($LASTEXITCODE)" }
+
+            Write-Host '==> Verifying unpacked Release SDK ZIP via qmake...'
+            $vcVars = & $vswhere -latest -version '[17.0,)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Auxiliary\Build\vcvars64.bat' | Select-Object -First 1
+            if (-not $vcVars -or !(Test-Path -LiteralPath $vcVars)) { throw 'vcvars64.bat not found' }
+            $sdkFwd = $unpackedSdk.Replace('\', '/')
+            $proPath = Join-Path $sampleSrc 'SdkDmsHostSample.pro'
+            cmd.exe /c "call `"$vcVars`" && cd /d `"$qmakeBuild`" && `"$qmakeExe`" `"$proPath`" `"CONFIG+=release`" `"AICORE_SDK_DIR=$sdkFwd`" && nmake"
+            if ($LASTEXITCODE -ne 0) { throw "Sample qmake build failed ($LASTEXITCODE)" }
+            $qExe = Join-Path $qmakeBuild 'release\SdkDmsHostSample.exe'
+            if (!(Test-Path -LiteralPath $qExe)) { $qExe = Join-Path $qmakeBuild 'SdkDmsHostSample.exe' }
+            & $qExe --sdk-root $unpackedSdk
+            if ($LASTEXITCODE -ne 0) { throw "Sample qmake run failed ($LASTEXITCODE)" }
+          } finally {
+            if (Test-Path -LiteralPath $tmpRoot) {
+              Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Upload AiEngineer portable ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AiEngineer-win64-portable
+          path: dist/AiEngineer-*-win64-portable.zip
+          if-no-files-found: error
+
+      - name: Upload AiCoreCheck CLI/MCP ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AiCoreCheck-win64-cli-mcp
+          path: dist/AiCoreCheck-*-win64-cli-mcp.zip
+          if-no-files-found: error
+
+      - name: Upload AiCoreSDK Release ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AiCoreSDK-win64-release
+          path: dist/AiCoreSDK-*-release.zip
+          if-no-files-found: error
+
+      - name: Upload AiCoreSDK Debug ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AiCoreSDK-win64-debug
+          path: dist/AiCoreSDK-*-debug.zip
+          if-no-files-found: error
+
+  build-linux-packages:
+    name: Linux Headless CLI/MCP & SDK Package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute release version
+        id: ver
+        run: |
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          REF="${{ github.ref }}"
+          INP_VER="${{ inputs.version }}"
+          if [[ "$REF" == refs/tags/v* ]]; then
+            VER="${REF#refs/tags/v}"
+          elif [[ -n "$INP_VER" ]]; then
+            VER="$INP_VER"
+          else
+            VER="1.0.0-build.$SHORT_SHA"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "Computed version: $VER"
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install Linux Qt6 & font dependencies
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            qt6-base-dev qt6-pdf-dev libqt6sql6-sqlite libfontconfig1 fonts-liberation fonts-dejavu-core jq ninja-build
+
+      - name: Build dwg_core (net8.0) & run self-test
+        run: |
+          set -euo pipefail
+          dotnet build dwg_core/AiDwgCore.csproj -c Release -f net8.0 -p:Platform=x64 -p:TargetFrameworks=net8.0 -p:AiDwgCoreDeployDir= --nologo
+          mkdir -p artifacts/release_verify/dwg_linux
+          ./dwg_core/bin/Release/net8.0/AiDwgCore --self-test --out-dir artifacts/release_verify/dwg_linux > artifacts/release_verify/dwg_linux.json
+          jq -e '.ok == true and .result.all_passed == true' artifacts/release_verify/dwg_linux.json >/dev/null
+
+      - name: Build headless AiCore + AiCoreCheck + AiCoreSdkTests
+        run: |
+          set -euo pipefail
+          cmake -S . -B build_linux_rel -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAICORE_BUILD_UI=OFF \
+            -DAICORE_BUILD_APP=OFF \
+            -DAICORE_BUILD_CLI=ON \
+            -DAICORE_BUILD_TESTS=ON \
+            -DAICORE_BUILD_SHARED=ON
+          cmake --build build_linux_rel --target AiCore AiCoreCheck AiCoreSdkTests --parallel "$(nproc)"
+          export QT_QPA_PLATFORM=offscreen
+          export LD_LIBRARY_PATH="$PWD/build_linux_rel/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export AICORE_DWG_CORE="$PWD/dwg_core/bin/Release/net8.0/AiDwgCore"
+          ./build_linux_rel/bin/AiCoreSdkTests -v1
+
+      - name: Package AiCoreCheck linux-x64 tarball & verify out-of-tree SdkDmsHostSample
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.version }}"
+          PKG_NAME="AiCoreCheck-$VER-linux-x64"
+          STAGE="$PWD/staging/$PKG_NAME"
+          mkdir -p "$STAGE/bin/AiDwgCore" dist
+          cmake --install build_linux_rel --prefix "$STAGE" >/dev/null
+          cp -f build_linux_rel/bin/AiCoreCheck "$STAGE/bin/"
+          cp -a dwg_core/bin/Release/net8.0/. "$STAGE/bin/AiDwgCore/"
+          {
+            echo "version=$VER"
+            echo "git_commit=${{ steps.ver.outputs.short_sha }}"
+            echo "platform=linux-x64"
+            echo "built_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "$STAGE/VERSION.txt"
+
+          tar -C staging -czf "dist/$PKG_NAME.tar.gz" "$PKG_NAME"
+
+          # Verify out-of-tree SdkDmsHostSample against installed headless prefix
+          TMP_BUILD="$(mktemp -d)"
+          trap 'rm -rf "$TMP_BUILD"' EXIT
+          cmake -S examples/sdk_dms_host_sample -B "$TMP_BUILD" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$STAGE"
+          cmake --build "$TMP_BUILD" --parallel "$(nproc)"
+          env QT_QPA_PLATFORM=offscreen \
+            LD_LIBRARY_PATH="$STAGE/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            "$TMP_BUILD/SdkDmsHostSample" --sdk-root "$STAGE" --dwg-core "$STAGE/bin/AiDwgCore/AiDwgCore"
+
+      - name: Upload AiCoreCheck Linux tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AiCoreCheck-linux-x64
+          path: dist/AiCoreCheck-*-linux-x64.tar.gz
+          if-no-files-found: error
+
+  checksums-and-release:
+    name: Checksums & Optional GitHub Release
+    needs: [build-windows-packages, build-linux-packages]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all built package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release_assets
+          ls -lh
+          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload SHA256SUMS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: release_assets/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_github_release == true)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          REF="${{ github.ref }}"
+          INP_VER="${{ inputs.version }}"
+          if [[ "$REF" == refs/tags/v* ]]; then
+            VER="${REF#refs/tags/v}"
+            TAG="$REF"
+            TAG="${TAG#refs/tags/}"
+          elif [[ -n "$INP_VER" ]]; then
+            VER="$INP_VER"
+            TAG="v$VER"
+          else
+            VER="1.0.0-build.$SHORT_SHA"
+            TAG="v$VER"
+          fi
+
+          cat > /tmp/release_notes.md <<EOF
+          ## EngiCore / AiCore \`$VER\`
+
+          ### Portable Windows Packages (zero Qt / VS / Python / .NET 8 SDK required)
+          - **\`AiEngineer-$VER-win64-portable.zip\`** — Full desktop GUI + demo pilot (\`examples/house_2f_pilot\`) + bundled \`AiDwgCore (net48)\`. Double-click \`AiEngineer.cmd\` or run \`AiEngineer.cmd --local-pilot\`.
+          - **\`AiCoreCheck-$VER-win64-cli-mcp.zip\`** — Lightweight headless CLI & MCP server (\`AiCoreCheck.cmd --mcp --workspace <dir>\`).
+
+          ### Prebuilt Binary SDKs for Host DMS / VProject
+          - **\`AiCoreSDK-$VER-win64-msvc2022-qt6.10.1-release.zip\`** & **\`-debug.zip\`** — Headers, \`.lib\`, \`.pdb\`, \`.dll\`, \`AiDwgCore (net48)\`, \`aicore_sdk.pri\`, \`cmake/AiCoreConfig.cmake\`, and \`sdk_manifest.json\`.
+          - Consume via \`tools/fetch_aicore_sdk.ps1\` (\`aicore-sdk.json\`) or set \`AICORE_SDK_DIR=<unpacked-dir>\`.
+
+          ### Linux Headless Package
+          - **\`AiCoreCheck-$VER-linux-x64.tar.gz\`** — Headless CLI/MCP + \`AiDwgCore (net8.0)\` + installed \`libAiCore.so\`/headers/CMake config.
+
+          ### Verification
+          All archives are verified with \`SHA256SUMS.txt\` and passed isolated smoke tests + out-of-tree \`examples/sdk_dms_host_sample\`.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_assets/*.zip release_assets/*.tar.gz release_assets/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" release_assets/*.zip release_assets/*.tar.gz release_assets/SHA256SUMS.txt \
+              --title "EngiCore $VER" \
+              --notes-file /tmp/release_notes.md \
+              --target "${{ github.sha }}"
+          fi
