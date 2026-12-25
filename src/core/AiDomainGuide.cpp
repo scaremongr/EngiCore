@@ -693,13 +693,13 @@ const char *kCookbookOfficeDocsRu = R"COOKBOOK(## Справочник: `office_
   - `inspect_pdf_booklet`, `read_pdf_pages` (`start_page`/`max_pages` с 1), `merge_pdf_files`, `compare_document_versions`, `audit_project_consistency`.)COOKBOOK";
 
 const char *kCookbookEngineeringCalcsEn = R"COOKBOOK(## Cookbook: `engineering_calcs` (Deterministic Calculations & Standards)
-- **Always compute numerically — never estimate in prose:** call `engineering_calc` (alias `run_engineering_calc`) before writing load, sizing, flow, electrical, or structural numbers into drawings or reports.
+- **Always compute numerically — never estimate in prose:** call `engineering_calc` (alias `run_engineering_calc`) or `solve_engineering_notebook` (multi-line scripts, vectors/matrices, `solve_linear(A, b)`, `solve_root(fn(x)=>..., a, b)`, SI dimensional algebra like `12.5_kN * 4200_mm` and `.to("kN*m")`) before writing load, sizing, flow, electrical, or structural numbers into drawings or reports.
 - **Units discipline (SI):** explicitly verify input units (`mm` vs `m`, `W` vs `kW`, `N` vs `kN`, `Pa` vs `MPa`, `A`, `V`, `deg` vs `rad`) and state output units in tables and reports.
 - **Standards verification:** use `audit_normative_references` to verify cited standards against documents; when searching externally via `web_search` / `fetch_web_page`, send only anonymized standard codes and public component specs (strict NDA).
 - **Traceability:** record key assumptions, formulas, inputs, and safety factors so Excel formulas and Word calculation notes match the verified tool output.)COOKBOOK";
 
 const char *kCookbookEngineeringCalcsRu = R"COOKBOOK(## Справочник: `engineering_calcs` (детерминированные расчёты и нормы)
-- **Всегда считай инструментом, не в уме:** вызывай `engineering_calc` (алиас `run_engineering_calc`) до записи нагрузок, сечений, расходов, электрических или прочностных величин в чертежи и отчёты.
+- **Всегда считай инструментом, не в уме:** вызывай `engineering_calc` (алиас `run_engineering_calc`) или `solve_engineering_notebook` (многострочные скрипты, матрицы, `solve_linear(A, b)`, `solve_root(fn(x)=>..., a, b)`, алгебра размерностей СИ вида `12.5_kN * 4200_mm` и `.to("kN*m")`) до записи нагрузок, сечений, расходов, электрических или прочностных величин в чертежи и отчёты.
 - **Дисциплина единиц СИ:** явно проверяй входные единицы (`мм` и `м`, `Вт` и `кВт`, `Н` и `кН`, `Па` и `МПа`, `А`, `В`, `град` и `рад`) и указывай единицы измерения в таблицах и пояснениях.
 - **Проверка норм:** используй `audit_normative_references` для сверки ссылок на стандарты; при внешнем поиске `web_search` / `fetch_web_page` передавай только обезличенные шифры норм и публичные марки оборудования (NDA).
 - **Воспроизводимость:** фиксируй исходные допущения, формулы и коэффициенты запаса, чтобы формулы Excel и пояснительная записка совпадали с выводом расчёта.)COOKBOOK";

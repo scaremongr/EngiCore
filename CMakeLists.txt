@@ -86,6 +86,7 @@ set(AICORE_CORE_HEADERS
     src/core/documents/AiWordVisualPreviewEngine.h
     src/core/engineering/AiBcfIssueExporter.h
     src/core/engineering/AiCalcRegistry.h
+    src/core/engineering/AiEngineeringSolver.h
     src/core/engineering/AiCrossSourceLinker.h
     src/core/engineering/AiIfc2dSlicer.h
     src/core/engineering/AiIfc3dSceneRenderer.h
@@ -197,6 +198,7 @@ set(AICORE_CORE_SOURCES
     src/core/documents/AiWordVisualPreviewEngine.cpp
     src/core/engineering/AiBcfIssueExporter.cpp
     src/core/engineering/AiCalcRegistry.cpp
+    src/core/engineering/AiEngineeringSolver.cpp
     src/core/engineering/AiCrossSourceLinker.cpp
     src/core/engineering/AiIfc2dSlicer.cpp
     src/core/engineering/AiIfc3dSceneRenderer.cpp

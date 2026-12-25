@@ -8,6 +8,7 @@
 #include "AiToolCancellation.h"
 #include "engineering/AiBcfIssueExporter.h"
 #include "engineering/AiCalcRegistry.h"
+#include "engineering/AiEngineeringSolver.h"
 #include "engineering/AiCrossSourceLinker.h"
 #include "engineering/AiIfc2dSlicer.h"
 #include "engineering/AiIfc3dSceneRenderer.h"
@@ -65,6 +66,7 @@ private slots:
     void testReadDocumentContentTextual3dFormats();
     void testIfcPolygonalFaceSetAndCompactMechanicalSlicing();
     void testBuildCad3dParametricAndScriptAdapters();
+    void testW312EngineeringSolverLinearRootUnitsAndSandbox();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -3431,6 +3433,126 @@ void tst_AiEng::testBuildCad3dParametricAndScriptAdapters()
     QVERIFY(ifcText.contains(QStringLiteral("IFCBOOLEANRESULT")));
     QVERIFY(ifcText.contains(QStringLiteral("build_cad_3d")));
     QVERIFY(ifcText.size() < fullText.size());
+}
+
+void tst_AiEng::testW312EngineeringSolverLinearRootUnitsAndSandbox()
+{
+    // (a) Statically indeterminate 2-span continuous beam (equal spans L=6m, EI=const, q=10 kN/m)
+    //     Two-node rotational stiffness system (fixed-pin-pin):
+    //       At B (middle support): (4EI/L + 4EI/L)*thetaB + (2EI/L)*thetaC = qL^2/12 - qL^2/12 = 0
+    //       At C (right pinned):   (2EI/L)*thetaB + (4EI/L)*thetaC = -qL^2/12
+    //     Or classic 2-span pin-pin-pin with fixed left end (supports A-fixed, B-pin, C-pin):
+    //       Three-moment / slope-deflection with uniform q=10, L=6 -> M_B = -qL^2/8 (for symmetric 2-span pin-pin-pin!)
+    const QString beamScript = QStringLiteral(
+        "let L = 6.0\n"
+        "let q = 10.0\n"
+        "let EI = 20000.0\n"
+        "# Symmetric 2-span continuous beam A(pin)-B(pin)-C(pin): unknown rotations thetaA, thetaB, thetaC\n"
+        "# Fixed-end moments: span AB = +/-qL^2/12, span BC = +/-qL^2/12\n"
+        "let k = EI / L\n"
+        "let fem = q * L^2 / 12.0\n"
+        "let K = [[4*k, 2*k, 0], [2*k, 8*k, 2*k], [0, 2*k, 4*k]]\n"
+        "let F = [fem, 0.0, -fem]\n"
+        "let theta = solve_linear(K, F)\n"
+        "let residual = K * theta\n"
+        "let M_B = -(fem + 2*k*(2*theta[1] + theta[0]))\n"
+        "output(\"M_B_kNm\", M_B)\n"
+        "output(\"thetaB\", theta[1])\n"
+        "assert(abs(M_B - (-q*L^2/8.0)) < 1e-6, \"Exact symmetric 2-span moment M_B = -qL^2/8\")\n"
+        "assert(abs(theta[1]) < 1e-9, \"Symmetry: rotation at center support B = 0\")\n"
+        "assert(norm([residual[0]-F[0], residual[1]-F[1], residual[2]-F[2]]) < 1e-8, \"Linear equilibrium K*theta == F\")\n"
+    );
+    const QJsonObject beamRep = AiEngineeringSolver::evaluateScript(beamScript);
+    QVERIFY2(beamRep.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(beamRep).toJson(QJsonDocument::Compact)));
+    QVERIFY2(beamRep.value(QStringLiteral("all_assertions_passed")).toBool(), qPrintable(QJsonDocument(beamRep).toJson(QJsonDocument::Compact)));
+    const double mB = beamRep.value(QStringLiteral("results")).toObject().value(QStringLiteral("M_B_kNm")).toObject().value(QStringLiteral("value")).toDouble();
+    QVERIFY(std::abs(mB - (-45.0)) < 1e-6);
+
+    // (b) Implicit Colebrook-White Darcy friction factor solved via Brent's method
+    const QString colebrookScript = QStringLiteral(
+        "let eps = 0.00015\n"
+        "let D = 0.25\n"
+        "let Re = 120000.0\n"
+        "let f = solve_root(fn(lam) => 1.0/sqrt(lam) + 2.0*log10(eps/(3.7*D) + 2.51/(Re*sqrt(lam))), 0.005, 0.1, 1e-12, 100)\n"
+        "let res = 1.0/sqrt(f) + 2.0*log10(eps/(3.7*D) + 2.51/(Re*sqrt(f)))\n"
+        "output(\"darcy_f\", f)\n"
+        "output(\"residual\", res)\n"
+        "assert(abs(res) < 1e-9, \"Colebrook-White residual < 1e-9\")\n"
+        "assert(f > 0.015 && f < 0.025, \"Physical Darcy f range\")\n"
+    );
+    const QJsonObject cbRep = AiEngineeringSolver::evaluateScript(colebrookScript);
+    QVERIFY2(cbRep.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(cbRep).toJson(QJsonDocument::Compact)));
+    QVERIFY(cbRep.value(QStringLiteral("all_assertions_passed")).toBool());
+    const double fRes = cbRep.value(QStringLiteral("results")).toObject().value(QStringLiteral("residual")).toObject().value(QStringLiteral("value")).toDouble();
+    QVERIFY(std::abs(fRes) < 1e-9);
+
+    // (c) SI dimensional algebra: valid multiplication/conversion & incompatible addition error
+    const QString siOkScript = QStringLiteral(
+        "let F = 12.5_kN\n"
+        "let arm = 4200_mm\n"
+        "let M = (F * arm).to(\"kN*m\")\n"
+        "step(\"Bending moment\", M)\n"
+        "output(\"M_kNm\", M)\n"
+        "let area = 250_mm * 400_mm\n"
+        "output(\"stress_MPa\", to(500_kN / area, \"MPa\"))\n"
+        "assert(abs(value(M) - 52500.0) < 1e-6, \"SI value of moment is 52500 N*m\")\n"
+    );
+    const QJsonObject siOk = AiEngineeringSolver::evaluateScript(siOkScript);
+    QVERIFY2(siOk.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(siOk).toJson(QJsonDocument::Compact)));
+    QVERIFY(siOk.value(QStringLiteral("all_assertions_passed")).toBool());
+    const QJsonObject mObj = siOk.value(QStringLiteral("results")).toObject().value(QStringLiteral("M_kNm")).toObject();
+    QVERIFY(std::abs(mObj.value(QStringLiteral("value")).toDouble() - 52.5) < 1e-6);
+    QCOMPARE(mObj.value(QStringLiteral("unit")).toString(), QStringLiteral("kN*m"));
+    const double sigMpa = siOk.value(QStringLiteral("results")).toObject().value(QStringLiteral("stress_MPa")).toObject().value(QStringLiteral("value")).toDouble();
+    QVERIFY(std::abs(sigMpa - 5.0) < 1e-6);
+
+    const QString siBadScript = QStringLiteral(
+        "let p = 10_kW\n"
+        "let s = 5_MPa\n"
+        "let bad = p + s\n"
+    );
+    const QJsonObject siBad = AiEngineeringSolver::evaluateScript(siBadScript);
+    QVERIFY(!siBad.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(siBad.value(QStringLiteral("line")).toInt(), 3);
+    QVERIFY(siBad.value(QStringLiteral("error")).toString().contains(QStringLiteral("размерност")));
+
+    // (d) Sandbox limits & singular matrix guard
+    AiEngineeringSolver::Limits tightLimits;
+    tightLimits.maxSteps = 5000;
+    tightLimits.maxTimeMs = 500;
+    const QJsonObject infRep = AiEngineeringSolver::evaluateScript(QStringLiteral("let i = 0\nwhile (true) { i += 1 }\n"), {}, tightLimits);
+    QVERIFY(!infRep.value(QStringLiteral("ok")).toBool());
+    QVERIFY(infRep.value(QStringLiteral("error")).toString().contains(QStringLiteral("лимит"))
+            || infRep.value(QStringLiteral("error")).toString().contains(QStringLiteral("таймаут")));
+
+    const QJsonObject singRep = AiEngineeringSolver::evaluateScript(QStringLiteral("let x = solve_linear([[1,2],[2,4]], [3,6])\n"));
+    QVERIFY(!singRep.value(QStringLiteral("ok")).toBool());
+    QVERIFY(singRep.value(QStringLiteral("error")).toString().contains(QStringLiteral("вырождена")));
+
+    // (e) End-to-end tool dispatch: solve_engineering_notebook & engineering_calc(mode="notebook")
+    AiAgentService svc;
+    const AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly();
+    const QJsonObject toolRes = svc.executeTool(
+        QStringLiteral("solve_engineering_notebook"),
+        QJsonObject{
+            {QStringLiteral("script"), QStringLiteral("output(\"R\", to(230_V / 16_A, \"Ohm\"))")},
+        },
+        roCtx);
+    QVERIFY2(toolRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(toolRes).toJson(QJsonDocument::Compact)));
+    const QJsonObject trObj = toolRes.value(QStringLiteral("result")).toObject();
+    QVERIFY(std::abs(trObj.value(QStringLiteral("results")).toObject().value(QStringLiteral("R")).toObject().value(QStringLiteral("value")).toDouble() - 14.375) < 1e-6);
+    QVERIFY(trObj.value(QStringLiteral("markdown_report")).toString().contains(QStringLiteral("R")));
+
+    const QJsonObject ecRes = svc.executeTool(
+        QStringLiteral("engineering_calc"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("notebook")},
+            {QStringLiteral("inputs"), QJsonObject{{QStringLiteral("a"), 3.0}, {QStringLiteral("b"), 4.0}}},
+            {QStringLiteral("script"), QStringLiteral("output(\"hyp\", sqrt(a^2 + b^2))")}
+        },
+        roCtx);
+    QVERIFY2(ecRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(ecRes).toJson(QJsonDocument::Compact)));
+    QVERIFY(std::abs(ecRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("results")).toObject().value(QStringLiteral("hyp")).toObject().value(QStringLiteral("value")).toDouble() - 5.0) < 1e-9);
 }
 
 QTEST_MAIN(tst_AiEng)

@@ -1033,10 +1033,12 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "engineering_calc",
-        "OPTIONAL on-demand deterministic pure-C++ engineering calculator: call ONLY when the user's task requires arithmetic verification, unit conversion, BOQ/specification sum/VAT checking, or normative engineering calculation (do NOT call on general search/overview questions!). Supports modes: 'expression', 'convert', 'table_sum', 'formula', 'registry', and 'list_procedures'. Supports normative calculators: heat_loss_radiators (СП 50/60.13330), electrical_groups_load_drop (СП 256/ПУЭ-7), hydraulic_pipe_sizing (СП 30/60.13330), and preliminary_structural_sizing (балка/стропило/фундамент — предварительный подбор; требует проверки конструктором/МКЭ).",
+        "OPTIONAL on-demand deterministic pure-C++ engineering calculator: call ONLY when the user's task requires arithmetic verification, unit conversion, BOQ/specification sum/VAT checking, multi-line scripted calculation with SI units/matrices/solvers, or normative engineering calculation (do NOT call on general search/overview questions!). Supports modes: 'expression', 'convert', 'table_sum', 'formula', 'registry', 'list_procedures', and 'notebook' (alias: solve_engineering_notebook). Supports normative calculators: heat_loss_radiators (СП 50/60.13330), electrical_groups_load_drop (СП 256/ПУЭ-7), hydraulic_pipe_sizing (СП 30/60.13330), and preliminary_structural_sizing (балка/стропило/фундамент — предварительный подбор; требует проверки конструктором/МКЭ).",
         true, "engineering",
         QJsonObject{
-            {"mode", propString("Mode: 'expression' | 'convert' | 'table_sum' | 'formula' | 'registry' | 'list_procedures' (auto-detected if omitted).")},
+            {"mode", propString("Mode: 'expression' | 'convert' | 'table_sum' | 'formula' | 'registry' | 'list_procedures' | 'notebook' (auto-detected if omitted).")},
+            {"script", propString("Multi-line calculation script for mode='notebook' (supports variables, fn/lambdas, loops, matrices, solve_linear(A,b), solve_root(fn(x)=>...,a,b), SI unit literals like 12.5_kN*4200_mm, .to('kN*m'), assert()).")},
+            {"code", propString("Alias of 'script' for mode='notebook'.")},
             {"expression", propString("Math expression for mode='expression', e.g. 'sqrt(3) * 380 * 42.5 * 0.85 / 1000'.")},
             {"expressions", propArray("Batch array of math expressions to evaluate at once.")},
             {"value", propNumber("Numeric value for mode='convert'.")},
@@ -1050,10 +1052,22 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"expected_weight", propNumber("Claimed total weight to verify against computed weight.")},
             {"formula", propString("Formula/procedure name: three_phase_current | single_phase_current | voltage_drop | pipe_flow | heat_loss_radiators | electrical_groups_load_drop | hydraulic_pipe_sizing | preliminary_structural_sizing | pipe_volume | heat_power | steel_pipe_weight | concrete_volume.")},
             {"procedure", propString("Registry procedure ID for mode='registry' (or run_engineering_calc alias).")},
-            {"inputs", propObject("Structured inputs object for registry procedures (alternative to flat params).")},
+            {"inputs", propObject("Structured inputs object for registry procedures or notebook scripts (alternative to flat params).")},
             {"params", propObject("Named numeric parameters for mode='formula', e.g. {P_kw: 45, U_v: 380, cos_phi: 0.85}.")},
             {"calc_profile", propString("Normative calculation profile: gost_32144_2013 | pue_legacy_380 | nec_us_480.")},
             {"precision", propInt("Rounding decimals (default 6).")}
+        }));
+
+    tools.append(makeToolDef(
+        "solve_engineering_notebook",
+        "Sandboxed deterministic pure-C++20 engineering calculation notebook (zero filesystem/network/Python, <=2000ms budget). Use for any non-standard mechanics, frames/beams (solve_linear(A, b) Gaussian elimination), implicit hydraulics like Colebrook-White (solve_root(fn(x)=>..., a, b) Brent/secant), tabular aggregations, assertions, and strict SI dimensional algebra [L,M,T,I,Theta,N] (e.g. 12.5_kN * 4200_mm -> .to('kN*m'); adding 10_kW + 5_MPa immediately raises a line-numbered unit error). Returns structured inputs, steps, results with SI units, assertions, and markdown_report.",
+        true, "engineering",
+        QJsonObject{
+            {"script", propString("Multi-line calculation script. Supports let/const, compound assign (+=/-=/*=/=), if/else, while, for (i=0;i<n;i+=1) / for (x in arr), fn name(a,b){...}, lambda fn(x)=>expr, vectors/matrices, solve_linear(A,b), solve_root(f,a,b[,tol,max_iter]), det, transpose, matmul/A*B, dot, norm, sum/mean/min/max, unit literals (mm,m,N,kN,Pa,kPa,MPa,GPa,W,kW,V,A,Ohm,kg,s,h,m2,m3,m3_h,deg,rad...), to(x,'kN*m')/x.to('kN*m'), input/step/output/assert.")},
+            {"code", propString("Alias of 'script'.")},
+            {"inputs", propObject("Optional pre-populated variables (numbers, arrays, strings, or {value, unit} objects).")},
+            {"max_time_ms", propInt("Optional wall-clock timeout in ms (50..2000, default 2000).")},
+            {"max_steps", propInt("Optional operation step limit (100..500000, default 200000).")}
         }));
 
     tools.append(makeToolDef(

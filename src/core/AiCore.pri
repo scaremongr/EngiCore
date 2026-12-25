@@ -54,6 +54,7 @@ HEADERS += \
     $$PWD/documents/AiWordVisualPreviewEngine.h \
     $$PWD/engineering/AiBcfIssueExporter.h \
     $$PWD/engineering/AiCalcRegistry.h \
+    $$PWD/engineering/AiEngineeringSolver.h \
     $$PWD/engineering/AiCrossSourceLinker.h \
     $$PWD/engineering/AiIfc2dSlicer.h \
     $$PWD/engineering/AiIfc3dSceneRenderer.h \
@@ -164,6 +165,7 @@ SOURCES += \
     $$PWD/documents/AiWordVisualPreviewEngine.cpp \
     $$PWD/engineering/AiBcfIssueExporter.cpp \
     $$PWD/engineering/AiCalcRegistry.cpp \
+    $$PWD/engineering/AiEngineeringSolver.cpp \
     $$PWD/engineering/AiCrossSourceLinker.cpp \
     $$PWD/engineering/AiIfc2dSlicer.cpp \
     $$PWD/engineering/AiIfc3dSceneRenderer.cpp \
