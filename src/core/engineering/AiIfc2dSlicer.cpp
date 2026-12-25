@@ -191,7 +191,8 @@ void addPolySpecial(AiLayout2dScene &scene,
                     double lwMm,
                     short color,
                     const QString &hatchPattern = QString(),
-                    double padMm = 25.0)
+                    double padMm = 25.0,
+                    const QString &linetype = QString())
 {
     if (pts.size() < 2) return;
     AiRectMm b{pts.first().xMm, pts.first().yMm, pts.first().xMm, pts.first().yMm};
@@ -219,6 +220,9 @@ void addPolySpecial(AiLayout2dScene &scene,
     };
     if (!hatchPattern.isEmpty()) {
         sp.props.insert(QStringLiteral("hatch_pattern"), hatchPattern);
+    }
+    if (!linetype.isEmpty()) {
+        sp.props.insert(QStringLiteral("linetype"), linetype);
     }
     scene.specialElements.append(sp);
 }
@@ -264,6 +268,277 @@ AiVec3d computeFaceUnitNormalMm(const QList<AiVec3d> &vertsMm, bool &okOut)
     return {nx / len, ny / len, nz / len};
 }
 
+// ---------------------------------------------------------------------------
+// BVH-accelerated 3D -> 2D geometric Hidden-Line Removal (HLR)
+// ---------------------------------------------------------------------------
+
+struct HlrTri2d
+{
+    double ax = 0.0, ay = 0.0, ad = 0.0;
+    double bx = 0.0, by = 0.0, bd = 0.0;
+    double cx = 0.0, cy = 0.0, cd = 0.0;
+    double uMin = 0.0, uMax = 0.0;
+    double vMin = 0.0, vMax = 0.0;
+    double maxDepth = 0.0;
+    double area2 = 0.0; // signed (b-a)x(c-a) > 0 after normalization
+    // Depth plane coefficients d(u,v) = d0 + du * (u - ax) + dv * (v - ay)
+    double du = 0.0, dv = 0.0;
+};
+
+struct HlrBvhNode
+{
+    double uMin = 0.0, uMax = 0.0;
+    double vMin = 0.0, vMax = 0.0;
+    double maxDepth = 0.0;
+    int left = -1;
+    int right = -1;
+    int start = 0;
+    int count = 0;
+};
+
+class HlrOccluderBvh
+{
+public:
+    double depthEps = 0.25;
+    double minSegMm = 0.25;
+
+    static HlrOccluderBvh buildFromScene(
+        const SliceModelContext &ctx,
+        const std::function<AiPoint2dMm(const AiVec3d &)> &projectFn,
+        const AiVec3d &viewDirUnit,
+        bool hasCutFilter = false,
+        const std::function<bool(const SlicedGeomItem &)> &includeItemFn = {})
+    {
+        HlrOccluderBvh bvh;
+        bvh.depthEps = ctx.isAecBuilding ? 5.0 : std::max(0.05, ctx.maxExtentMm * 1e-4);
+        bvh.minSegMm = ctx.isAecBuilding ? 2.0 : std::max(0.15, ctx.maxExtentMm * 5e-4);
+
+        auto dotView = [&](const AiVec3d &p) {
+            return p.x * viewDirUnit.x + p.y * viewDirUnit.y + p.z * viewDirUnit.z;
+        };
+
+        for (const SlicedGeomItem &it : ctx.items) {
+            if (!it.indexElem || it.indexElem->ifcClass == QLatin1String("IFCSPACE")) continue;
+            if (hasCutFilter && includeItemFn && !includeItemFn(it)) continue;
+            if (!it.geom || it.geom->surfaceFaces.isEmpty()) continue;
+
+            for (const AiFace3d &f : it.geom->surfaceFaces) {
+                const int nv = f.vertices.size();
+                if (nv < 3) continue;
+                const AiVec3d aMm{f.vertices.at(0).x * kMToMm, f.vertices.at(0).y * kMToMm, f.vertices.at(0).z * kMToMm};
+                const AiPoint2dMm pa = projectFn(aMm);
+                const double da = dotView(aMm);
+                for (int i = 1; i + 1 < nv; ++i) {
+                    const AiVec3d bMm{f.vertices.at(i).x * kMToMm, f.vertices.at(i).y * kMToMm, f.vertices.at(i).z * kMToMm};
+                    const AiVec3d cMm{f.vertices.at(i + 1).x * kMToMm, f.vertices.at(i + 1).y * kMToMm, f.vertices.at(i + 1).z * kMToMm};
+                    const AiPoint2dMm pb = projectFn(bMm);
+                    const AiPoint2dMm pc = projectFn(cMm);
+                    const double db = dotView(bMm);
+                    const double dc = dotView(cMm);
+
+                    double a2 = (pb.xMm - pa.xMm) * (pc.yMm - pa.yMm) - (pb.yMm - pa.yMm) * (pc.xMm - pa.xMm);
+                    if (std::abs(a2) < 1e-3) continue;
+
+                    HlrTri2d tri;
+                    tri.ax = pa.xMm; tri.ay = pa.yMm; tri.ad = da;
+                    if (a2 > 0.0) {
+                        tri.bx = pb.xMm; tri.by = pb.yMm; tri.bd = db;
+                        tri.cx = pc.xMm; tri.cy = pc.yMm; tri.cd = dc;
+                        tri.area2 = a2;
+                    } else {
+                        tri.bx = pc.xMm; tri.by = pc.yMm; tri.bd = dc;
+                        tri.cx = pb.xMm; tri.cy = pb.yMm; tri.cd = db;
+                        tri.area2 = -a2;
+                    }
+                    tri.uMin = std::min({tri.ax, tri.bx, tri.cx});
+                    tri.uMax = std::max({tri.ax, tri.bx, tri.cx});
+                    tri.vMin = std::min({tri.ay, tri.by, tri.cy});
+                    tri.vMax = std::max({tri.ay, tri.by, tri.cy});
+                    tri.maxDepth = std::max({tri.ad, tri.bd, tri.cd});
+
+                    const double bu = tri.bx - tri.ax, bv = tri.by - tri.ay, bd0 = tri.bd - tri.ad;
+                    const double cu = tri.cx - tri.ax, cv = tri.cy - tri.ay, cd0 = tri.cd - tri.ad;
+                    tri.du = (bd0 * cv - cd0 * bv) / tri.area2;
+                    tri.dv = (bu * cd0 - cu * bd0) / tri.area2;
+                    bvh.m_tris.append(tri);
+                }
+            }
+        }
+
+        if (!bvh.m_tris.isEmpty()) {
+            bvh.m_order.resize(bvh.m_tris.size());
+            for (int i = 0; i < bvh.m_order.size(); ++i) bvh.m_order[i] = i;
+            bvh.buildNode(0, bvh.m_order.size());
+        }
+        return bvh;
+    }
+
+    bool empty() const { return m_nodes.isEmpty(); }
+
+    // Splits a projected 3D segment (pA->pB) into exact visible and occluded [t0,t1] intervals in [0,1].
+    void classifySegment(const AiPoint2dMm &pa, double da,
+                         const AiPoint2dMm &pb, double db,
+                         QList<QPair<double, double>> &visibleOut,
+                         QList<QPair<double, double>> &hiddenOut) const
+    {
+        visibleOut.clear();
+        hiddenOut.clear();
+        const double len2d = std::hypot(pb.xMm - pa.xMm, pb.yMm - pa.yMm);
+        if (len2d <= 1e-6) return;
+        if (m_nodes.isEmpty()) {
+            visibleOut.append({0.0, 1.0});
+            return;
+        }
+
+        const double suMin = std::min(pa.xMm, pb.xMm);
+        const double suMax = std::max(pa.xMm, pb.xMm);
+        const double svMin = std::min(pa.yMm, pb.yMm);
+        const double svMax = std::max(pa.yMm, pb.yMm);
+        const double minSegD = std::min(da, db);
+        const double dx = pb.xMm - pa.xMm;
+        const double dy = pb.yMm - pa.yMm;
+        const double dd = db - da;
+
+        QList<QPair<double, double>> occluded;
+        QList<int> stack;
+        stack.reserve(64);
+        stack.append(0);
+
+        while (!stack.isEmpty()) {
+            const int ni = stack.takeLast();
+            const HlrBvhNode &node = m_nodes.at(ni);
+            if (node.uMax < suMin - 1e-4 || node.uMin > suMax + 1e-4 ||
+                node.vMax < svMin - 1e-4 || node.vMin > svMax + 1e-4 ||
+                node.maxDepth <= minSegD + depthEps) {
+                continue;
+            }
+            if (node.left < 0) {
+                for (int k = node.start; k < node.start + node.count; ++k) {
+                    const HlrTri2d &tri = m_tris.at(m_order.at(k));
+                    if (tri.uMax < suMin - 1e-4 || tri.uMin > suMax + 1e-4 ||
+                        tri.vMax < svMin - 1e-4 || tri.vMin > svMax + 1e-4 ||
+                        tri.maxDepth <= minSegD + depthEps) {
+                        continue;
+                    }
+                    double t0 = 0.0, t1 = 1.0;
+                    // Clip segment against all 3 CCW half-spaces of triangle
+                    const double vx[3] = {tri.ax, tri.bx, tri.cx};
+                    const double vy[3] = {tri.ay, tri.by, tri.cy};
+                    bool inside = true;
+                    for (int e = 0; e < 3; ++e) {
+                        const int en = (e + 1) % 3;
+                        const double ex = vx[en] - vx[e];
+                        const double ey = vy[en] - vy[e];
+                        const double s0 = ex * (pa.yMm - vy[e]) - ey * (pa.xMm - vx[e]);
+                        const double ds = ex * dy - ey * dx;
+                        if (std::abs(ds) < 1e-12) {
+                            if (s0 < -1e-6) { inside = false; break; }
+                        } else {
+                            const double tHit = -s0 / ds;
+                            if (ds > 0.0) t0 = std::max(t0, tHit);
+                            else t1 = std::min(t1, tHit);
+                            if (t0 >= t1 - 1e-6) { inside = false; break; }
+                        }
+                    }
+                    if (!inside) continue;
+
+                    // Linear depth inequality: dTri(t) - dSeg(t) > depthEps
+                    const double f0 = (tri.ad + tri.du * (pa.xMm - tri.ax) + tri.dv * (pa.yMm - tri.ay)) - da;
+                    const double df = (tri.du * dx + tri.dv * dy) - dd;
+                    if (std::abs(df) < 1e-12) {
+                        if (f0 <= depthEps) continue;
+                    } else {
+                        const double tEq = (depthEps - f0) / df;
+                        if (df > 0.0) t0 = std::max(t0, tEq);
+                        else t1 = std::min(t1, tEq);
+                        if (t0 >= t1 - 1e-6) continue;
+                    }
+                    occluded.append({std::clamp(t0, 0.0, 1.0), std::clamp(t1, 0.0, 1.0)});
+                }
+            } else {
+                stack.append(node.left);
+                stack.append(node.right);
+            }
+        }
+
+        if (occluded.isEmpty()) {
+            visibleOut.append({0.0, 1.0});
+            return;
+        }
+        std::sort(occluded.begin(), occluded.end(), [](const auto &a, const auto &b) {
+            return a.first < b.first;
+        });
+        QList<QPair<double, double>> merged;
+        for (const auto &iv : occluded) {
+            if (iv.second <= iv.first + 1e-5) continue;
+            if (merged.isEmpty() || iv.first > merged.last().second + 1e-5) {
+                merged.append(iv);
+            } else {
+                merged.last().second = std::max(merged.last().second, iv.second);
+            }
+        }
+
+        const double tEps = minSegMm / len2d;
+        double cur = 0.0;
+        for (const auto &iv : merged) {
+            if (iv.first - cur > tEps) visibleOut.append({cur, iv.first});
+            if (iv.second - iv.first > tEps) hiddenOut.append(iv);
+            cur = std::max(cur, iv.second);
+        }
+        if (1.0 - cur > tEps) visibleOut.append({cur, 1.0});
+    }
+
+private:
+    QList<HlrTri2d> m_tris;
+    QList<int> m_order;
+    QList<HlrBvhNode> m_nodes;
+
+    int buildNode(int start, int count)
+    {
+        const int idx = m_nodes.size();
+        m_nodes.append(HlrBvhNode{});
+        double uMin = m_tris.at(m_order.at(start)).uMin;
+        double uMax = m_tris.at(m_order.at(start)).uMax;
+        double vMin = m_tris.at(m_order.at(start)).vMin;
+        double vMax = m_tris.at(m_order.at(start)).vMax;
+        double maxD = m_tris.at(m_order.at(start)).maxDepth;
+        for (int i = start + 1; i < start + count; ++i) {
+            const HlrTri2d &t = m_tris.at(m_order.at(i));
+            uMin = std::min(uMin, t.uMin);
+            uMax = std::max(uMax, t.uMax);
+            vMin = std::min(vMin, t.vMin);
+            vMax = std::max(vMax, t.vMax);
+            maxD = std::max(maxD, t.maxDepth);
+        }
+        m_nodes[idx].uMin = uMin;
+        m_nodes[idx].uMax = uMax;
+        m_nodes[idx].vMin = vMin;
+        m_nodes[idx].vMax = vMax;
+        m_nodes[idx].maxDepth = maxD;
+
+        if (count <= 8) {
+            m_nodes[idx].start = start;
+            m_nodes[idx].count = count;
+            return idx;
+        }
+        const bool splitU = (uMax - uMin) >= (vMax - vMin);
+        const int mid = start + count / 2;
+        std::nth_element(m_order.begin() + start, m_order.begin() + mid, m_order.begin() + start + count,
+                           [&](int a, int b) {
+                               const HlrTri2d &ta = m_tris.at(a);
+                               const HlrTri2d &tb = m_tris.at(b);
+                               const double ca = splitU ? (ta.uMin + ta.uMax) : (ta.vMin + ta.vMax);
+                               const double cb = splitU ? (tb.uMin + tb.uMax) : (tb.vMin + tb.vMax);
+                               return ca < cb;
+                           });
+        const int leftIdx = buildNode(start, mid - start);
+        const int rightIdx = buildNode(mid, start + count - mid);
+        m_nodes[idx].left = leftIdx;
+        m_nodes[idx].right = rightIdx;
+        return idx;
+    }
+};
+
 bool projectItemFacesTo2d(AiLayout2dScene &scene,
                           const SlicedGeomItem &it,
                           const QString &idPrefix,
@@ -272,7 +547,10 @@ bool projectItemFacesTo2d(AiLayout2dScene &scene,
                           const AiVec3d &viewDirUnit,
                           double lwMm,
                           short color,
-                          double padMm)
+                          double padMm,
+                          const HlrOccluderBvh *hlrBvh = nullptr,
+                          bool emitHiddenLines = false,
+                          QSet<QSegKey2d> *globalVisibleSeen = nullptr)
 {
     if (!it.geom || it.geom->surfaceFaces.isEmpty()) {
         return false;
@@ -340,34 +618,96 @@ bool projectItemFacesTo2d(AiLayout2dScene &scene,
         }
     }
 
-    QSet<QSegKey2d> seen2d;
-    int emitted = 0;
-    constexpr int kMaxEdgesPerItem = 4000;
+    struct CandEdge
+    {
+        AiPoint2dMm pa;
+        AiPoint2dMm pb;
+        double da = 0.0;
+        double db = 0.0;
+    };
+    QList<CandEdge> candidates;
+    candidates.reserve(edgeMap.size());
+    auto dotView = [&](const AiVec3d &p) {
+        return p.x * viewDirUnit.x + p.y * viewDirUnit.y + p.z * viewDirUnit.z;
+    };
     for (auto eIt = edgeMap.constBegin(); eIt != edgeMap.constEnd(); ++eIt) {
-        if (emitted >= kMaxEdgesPerItem) break;
         const EdgeInfo &info = eIt.value();
         const bool isBoundary = (info.faceCount == 1);
         const bool isSilhouette = (info.hasFront && info.hasNonFront);
         if (!isBoundary && !isSilhouette && !info.isCrease) continue;
-
         const AiPoint2dMm pa = projectFn(info.aMm);
         const AiPoint2dMm pb = projectFn(info.bMm);
-        const QKey2d q0 = quantize2dMm(pa);
-        const QKey2d q1 = quantize2dMm(pb);
-        if (q0 == q1) continue;
-        const QSegKey2d sk = (q0 < q1) ? QSegKey2d{q0, q1} : QSegKey2d{q1, q0};
-        if (seen2d.contains(sk)) continue;
-        seen2d.insert(sk);
+        if (quantize2dMm(pa) == quantize2dMm(pb)) continue;
+        candidates.append(CandEdge{pa, pb, dotView(info.aMm), dotView(info.bMm)});
+    }
+    // Sort front-to-back so visible front segments claim seenVisible before hidden rear edges
+    std::sort(candidates.begin(), candidates.end(), [](const CandEdge &a, const CandEdge &b) {
+        return std::max(a.da, a.db) > std::max(b.da, b.db);
+    });
 
-        addPolySpecial(scene,
-                       QStringLiteral("%1_%2").arg(idPrefix).arg(++emitted),
-                       layer,
-                       {pa, pb},
-                       false,
-                       lwMm,
-                       color,
-                       QString(),
-                       padMm);
+    QSet<QSegKey2d> localVis;
+    QSet<QSegKey2d> &seenVis = globalVisibleSeen ? *globalVisibleSeen : localVis;
+    QSet<QSegKey2d> seenHid;
+    int emitted = 0;
+    constexpr int kMaxEdgesPerItem = 4000;
+
+    auto lerpPt = [](const AiPoint2dMm &a, const AiPoint2dMm &b, double t) {
+        return AiPoint2dMm{a.xMm + (b.xMm - a.xMm) * t, a.yMm + (b.yMm - a.yMm) * t};
+    };
+
+    QList<QPair<double, double>> visIvs;
+    QList<QPair<double, double>> hidIvs;
+    for (const CandEdge &ce : candidates) {
+        if (emitted >= kMaxEdgesPerItem) break;
+        if (hlrBvh && !hlrBvh->empty()) {
+            hlrBvh->classifySegment(ce.pa, ce.da, ce.pb, ce.db, visIvs, hidIvs);
+        } else {
+            visIvs = {{0.0, 1.0}};
+            hidIvs.clear();
+        }
+        for (const auto &iv : visIvs) {
+            if (emitted >= kMaxEdgesPerItem) break;
+            const AiPoint2dMm p0 = lerpPt(ce.pa, ce.pb, iv.first);
+            const AiPoint2dMm p1 = lerpPt(ce.pa, ce.pb, iv.second);
+            const QKey2d q0 = quantize2dMm(p0);
+            const QKey2d q1 = quantize2dMm(p1);
+            if (q0 == q1) continue;
+            const QSegKey2d sk = (q0 < q1) ? QSegKey2d{q0, q1} : QSegKey2d{q1, q0};
+            if (seenVis.contains(sk)) continue;
+            seenVis.insert(sk);
+            addPolySpecial(scene,
+                           QStringLiteral("%1_%2").arg(idPrefix).arg(++emitted),
+                           layer,
+                           {p0, p1},
+                           false,
+                           lwMm,
+                           color,
+                           QString(),
+                           padMm);
+        }
+        if (emitHiddenLines) {
+            for (const auto &iv : hidIvs) {
+                if (emitted >= kMaxEdgesPerItem) break;
+                const AiPoint2dMm p0 = lerpPt(ce.pa, ce.pb, iv.first);
+                const AiPoint2dMm p1 = lerpPt(ce.pa, ce.pb, iv.second);
+                const QKey2d q0 = quantize2dMm(p0);
+                const QKey2d q1 = quantize2dMm(p1);
+                if (q0 == q1) continue;
+                const QSegKey2d sk = (q0 < q1) ? QSegKey2d{q0, q1} : QSegKey2d{q1, q0};
+                if (seenVis.contains(sk) || seenHid.contains(sk)) continue;
+                seenHid.insert(sk);
+                addPolySpecial(scene,
+                               QStringLiteral("%1_h_%2").arg(idPrefix).arg(++emitted),
+                               QStringLiteral("IR_Невидимые"),
+                               {p0, p1},
+                               false,
+                               0.13,
+                               8,
+                               QString(),
+                               padMm,
+                               QStringLiteral("DASHED"));
+            }
+        }
     }
     return emitted > 0;
 }
@@ -682,6 +1022,12 @@ bool buildTopProjectionScene(const SliceModelContext &ctx,
     QList<double> rawYStations{ctx.minYMm, ctx.maxYMm};
     int seq = 0;
 
+    const bool emitHidden = opts.hasIncludeHiddenLines ? opts.includeHiddenLines : (!ctx.isAecBuilding);
+    auto topProjFn = [](const AiVec3d &p) { return AiPoint2dMm{p.x, p.y}; };
+    const AiVec3d topViewDir{0.0, 0.0, 1.0};
+    const HlrOccluderBvh topHlr = HlrOccluderBvh::buildFromScene(ctx, topProjFn, topViewDir);
+    QSet<QSegKey2d> topVisSeen;
+
     for (const SlicedGeomItem &it : ctx.items) {
         if (it.indexElem->ifcClass == QLatin1String("IFCSPACE")) continue;
         if (it.maxXMm - it.minXMm < minSpanMm && it.maxYMm - it.minYMm < minSpanMm) continue;
@@ -690,9 +1036,10 @@ bool buildTopProjectionScene(const SliceModelContext &ctx,
             sceneOut, it,
             QStringLiteral("ifc_top_%1").arg(++seq),
             QStringLiteral("IR_Элементы"),
-            [](const AiVec3d &p) { return AiPoint2dMm{p.x, p.y}; },
-            AiVec3d{0.0, 0.0, 1.0},
-            0.25, 7, padMm);
+            topProjFn,
+            topViewDir,
+            0.25, 7, padMm,
+            &topHlr, emitHidden, &topVisSeen);
         if (!projected) {
             if (it.maxXMm - it.minXMm >= minSpanMm && it.maxYMm - it.minYMm >= minSpanMm) {
                 addPolySpecial(sceneOut,
@@ -903,11 +1250,16 @@ bool buildPlanSliceScene(const SliceModelContext &ctx,
                     [](const AiVec3d &p) { return AiPoint2dMm{p.x, p.y}; },
                     0.30, 7, padMm);
                 if (!drewMesh) {
+                    const bool emitHidden = opts.hasIncludeHiddenLines ? opts.includeHiddenLines : (!ctx.isAecBuilding);
+                    auto planProjFn = [](const AiVec3d &p) { return AiPoint2dMm{p.x, p.y}; };
+                    const AiVec3d planViewDir{0.0, 0.0, 1.0};
+                    const HlrOccluderBvh planHlr = HlrOccluderBvh::buildFromScene(ctx, planProjFn, planViewDir);
                     drewMesh = projectItemFacesTo2d(
                         sceneOut, it, idP, QStringLiteral("IR_Элементы"),
-                        [](const AiVec3d &p) { return AiPoint2dMm{p.x, p.y}; },
-                        AiVec3d{0.0, 0.0, 1.0},
-                        0.25, 7, padMm);
+                        planProjFn,
+                        planViewDir,
+                        0.25, 7, padMm,
+                        &planHlr, emitHidden);
                 }
             }
             if (!drewMesh) {
@@ -1121,13 +1473,21 @@ bool buildSectionSliceScene(const SliceModelContext &ctx,
             slicedCountOut++;
         } else if (itemVMin >= cutCoordMm - (ctx.isAecBuilding ? 200.0 : cutTolMm)) {
             if (!ctx.isAecBuilding && it.geom && !it.geom->surfaceFaces.isEmpty()) {
+                const bool emitHidden = opts.hasIncludeHiddenLines ? opts.includeHiddenLines : (!ctx.isAecBuilding);
                 const AiVec3d viewDir = alongX ? AiVec3d{0.0, -1.0, 0.0} : AiVec3d{-1.0, 0.0, 0.0};
                 auto projFn = [alongX](const AiVec3d &p) {
                     return AiPoint2dMm{alongX ? p.x : p.y, p.z};
                 };
+                const HlrOccluderBvh secHlr = HlrOccluderBvh::buildFromScene(
+                    ctx, projFn, viewDir, true,
+                    [alongX, cutCoordMm, cutTolMm](const SlicedGeomItem &cand) {
+                        const double vMin = alongX ? cand.minYMm : cand.minXMm;
+                        return vMin >= cutCoordMm - cutTolMm;
+                    });
                 if (projectItemFacesTo2d(sceneOut, it, QStringLiteral("ifc_sec_bg_%1").arg(++seq),
                                          QStringLiteral("IR_Фасад_Линии"), projFn, viewDir,
-                                         0.18, 8, padMm)) {
+                                         0.18, 8, padMm,
+                                         &secHlr, emitHidden)) {
                     slicedCountOut++;
                     continue;
                 }
@@ -1237,6 +1597,11 @@ bool buildFacadeSliceScene(const SliceModelContext &ctx,
     }
     rawZStations.append(ctx.maxZMm);
 
+    const bool emitHidden = opts.hasIncludeHiddenLines ? opts.includeHiddenLines : (!ctx.isAecBuilding);
+    auto facProjFn = [&](const AiVec3d &p) { return AiPoint2dMm{mapU(p.x, p.y), p.z}; };
+    const HlrOccluderBvh facHlr = HlrOccluderBvh::buildFromScene(ctx, facProjFn, viewDirUnit);
+    QSet<QSegKey2d> facVisSeen;
+
     int seq = 0;
     for (const SlicedGeomItem &it : ctx.items) {
         const QString &cls = it.indexElem->ifcClass;
@@ -1281,14 +1646,15 @@ bool buildFacadeSliceScene(const SliceModelContext &ctx,
             rawUStations.append(itemUMax);
             slicedCountOut++;
         } else {
-            // Project arbitrary solid/proxy/mechanical elements truthfully via 3D faces!
+            // Project arbitrary solid/proxy/mechanical elements truthfully via 3D faces with HLR!
             const bool projected = projectItemFacesTo2d(
                 sceneOut, it,
                 QStringLiteral("ifc_fac_obj_%1").arg(++seq),
                 QStringLiteral("IR_Фасад_Контур"),
-                [&](const AiVec3d &p) { return AiPoint2dMm{mapU(p.x, p.y), p.z}; },
+                facProjFn,
                 viewDirUnit,
-                0.25, 7, padMm);
+                0.25, 7, padMm,
+                &facHlr, emitHidden, &facVisSeen);
             if (!projected && itemUMax - itemUMin >= minSpanMm && it.maxZMm - it.minZMm >= minSpanMm) {
                 addPolySpecial(sceneOut,
                                QStringLiteral("ifc_fac_objbox_%1").arg(seq),

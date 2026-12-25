@@ -1545,6 +1545,10 @@ QJsonObject AiBimEngine::sliceIfcToDwg(const QJsonObject &args)
     opts.projectName = args.value(QStringLiteral("project_name")).toString().trimmed();
     const QString stage = args.value(QStringLiteral("stage")).toString().trimmed();
     if (!stage.isEmpty()) opts.stage = stage;
+    if (args.contains(QStringLiteral("include_hidden_lines")) && !args.value(QStringLiteral("include_hidden_lines")).isNull()) {
+        opts.hasIncludeHiddenLines = true;
+        opts.includeHiddenLines = args.value(QStringLiteral("include_hidden_lines")).toBool(true);
+    }
 
     const bool renderPreview = args.value(QStringLiteral("also_render_preview")).toBool(true);
     AiIfcSliceResult res;

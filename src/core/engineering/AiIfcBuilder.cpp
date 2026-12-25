@@ -1145,11 +1145,15 @@ bool AiIfcBuilder::buildFromBuildingIr(const AiBuildingIr &ir,
                 continue;
             }
             const double slabT = std::max(150.0, lvl.level.slabThicknessMm > 10.0 ? lvl.level.slabThicknessMm : 200.0);
+            const double slabMinX = fp.minX - 100.0;
+            const double slabMinY = fp.minY - 100.0;
+            const double slabMaxX = fp.maxX + 100.0;
+            const double slabMaxY = fp.maxY + 100.0;
             const int slAxId = sw.addAxis2Placement3d(0.0, 0.0, 0.0);
             const int slPlaceId = sw.addLocalPlacement(lvl.placementId, slAxId);
             const int slShapeId = sw.addBoxProductShape(bodySubCtxId,
-                                                        fp.minX - 100.0, fp.minY - 100.0, -slabT,
-                                                        fp.maxX + 100.0, fp.maxY + 100.0, 0.0);
+                                                        slabMinX, slabMinY, -slabT,
+                                                        slabMaxX, slabMaxY, 0.0);
             const QString sTitle = QStringLiteral("Плита перекрытия %1").arg(lvl.level.id);
             const int slabId = sw.add(QStringLiteral("IFCSLAB"),
                                       QStringLiteral("%1,#%2,%3,$,'FloorSlab',#%4,#%5,%6,.FLOOR.")
@@ -1159,17 +1163,76 @@ bool AiIfcBuilder::buildFromBuildingIr(const AiBuildingIr &ir,
                                           .arg(slPlaceId)
                                           .arg(slShapeId)
                                           .arg(stepStr(QStringLiteral("SLAB-%1").arg(lvl.level.id))));
+
+            // Cut stair and MEP shaft openings through upper-level floor slabs
+            double totalCutAreaM2 = 0.0;
+            if (i > 0) {
+                const QString curLvlKey = normKey(lvl.level.id);
+                const QString prevLvlKey = normKey(levelCtxs[i - 1].level.id);
+                for (const AiBuildingShaft &sh : ir.shafts) {
+                    AiRectMm shBox;
+                    if (!ir.resolveShaftBounds(sh, shBox, nullptr) || !shBox.isValid()) {
+                        continue;
+                    }
+                    bool cutsThisSlab = false;
+                    if (sh.levels.isEmpty()) {
+                        cutsThisSlab = false;
+                    } else {
+                        for (const QString &lid : sh.levels) {
+                            const QString lk = normKey(lid);
+                            if (lk == curLvlKey || lk == prevLvlKey) {
+                                cutsThisSlab = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!cutsThisSlab) continue;
+
+                    const double ox0 = std::max(slabMinX, shBox.minX);
+                    const double oy0 = std::max(slabMinY, shBox.minY);
+                    const double ox1 = std::min(slabMaxX, shBox.maxX);
+                    const double oy1 = std::min(slabMaxY, shBox.maxY);
+                    if (ox1 - ox0 <= 50.0 || oy1 - oy0 <= 50.0) continue;
+                    const double cutAreaM2 = ((ox1 - ox0) * (oy1 - oy0)) * 1e-6;
+                    if (cutAreaM2 <= 0.01) continue;
+
+                    const QString opKey = QStringLiteral("slabop_%1_%2").arg(lvl.level.id, sh.id);
+                    const int opAxId = sw.addAxis2Placement3d(0.0, 0.0, 0.0);
+                    const int opPlaceId = sw.addLocalPlacement(slPlaceId, opAxId);
+                    const int opShapeId = sw.addBoxProductShape(bodySubCtxId,
+                                                                ox0, oy0, -slabT - 20.0,
+                                                                ox1, oy1, 20.0);
+                    const int opId = sw.add(QStringLiteral("IFCOPENINGELEMENT"),
+                                            QStringLiteral("%1,#%2,%3,$,'SlabOpening',#%4,#%5,%6,.OPENING.")
+                                                .arg(stepStr(sw.nextGuid(opKey)))
+                                                .arg(ownerHistId)
+                                                .arg(stepStr(QStringLiteral("Проём %1 (%2)").arg(sh.id, lvl.level.id)))
+                                                .arg(opPlaceId)
+                                                .arg(opShapeId)
+                                                .arg(stepStr(QStringLiteral("SLABOP-%1-%2").arg(lvl.level.id, sh.id))));
+                    sw.add(QStringLiteral("IFCRELVOIDSELEMENT"),
+                           QStringLiteral("%1,#%2,$,$,#%3,#%4")
+                               .arg(stepStr(sw.nextGuid(opKey + QStringLiteral("_void"))))
+                               .arg(ownerHistId)
+                               .arg(slabId)
+                               .arg(opId));
+                    out.openingVoidCount++;
+                    totalCutAreaM2 += cutAreaM2;
+                }
+            }
+
             sw.attachPropertySet(ownerHistId, slabId, QStringLiteral("Pset_SlabCommon"),
                                  {sw.addLabelProp(QStringLiteral("Reference"), QStringLiteral("Monolith %1mm").arg(qRound(slabT))),
                                   sw.addBoolProp(QStringLiteral("LoadBearing"), true),
                                   sw.addBoolProp(QStringLiteral("IsExternal"), i == 0),
                                   sw.addLabelProp(QStringLiteral("FireRating"), QStringLiteral("REI 90"))},
                                  QStringLiteral("slab_") + lvl.level.id);
-            const double spanX = (fp.maxX - fp.minX + 200.0) * 0.001;
-            const double spanY = (fp.maxY - fp.minY + 200.0) * 0.001;
+            const double spanX = (slabMaxX - slabMinX) * 0.001;
+            const double spanY = (slabMaxY - slabMinY) * 0.001;
+            const double netAreaM2 = std::max(0.0, spanX * spanY - totalCutAreaM2);
             sw.attachQuantities(ownerHistId, slabId, QStringLiteral("BaseQuantities"),
-                                {sw.addQtyAreaM2(QStringLiteral("NetArea"), spanX * spanY),
-                                 sw.addQtyVolumeM3(QStringLiteral("NetVolume"), spanX * spanY * (slabT * 0.001))},
+                                {sw.addQtyAreaM2(QStringLiteral("NetArea"), netAreaM2),
+                                 sw.addQtyVolumeM3(QStringLiteral("NetVolume"), netAreaM2 * (slabT * 0.001))},
                                 QStringLiteral("slab_") + lvl.level.id);
             lvl.containedElemIds.append(slabId);
             allClassifiedIds.append(slabId);
@@ -1194,21 +1257,94 @@ bool AiIfcBuilder::buildFromBuildingIr(const AiBuildingIr &ir,
             const QString rfType = ir.roof.type.trimmed().isEmpty() ? QStringLiteral("Gable") : ir.roof.type.trimmed();
             const QString rfTypeLower = rfType.toLower();
             const bool isFlatRoof = (rfTypeLower == QLatin1String("flat"));
+            const bool isHipRoof = (rfTypeLower == QLatin1String("hip"));
             const QString ifcRoofEnum = isFlatRoof
                 ? QStringLiteral(".FLAT_ROOF.")
-                : (rfTypeLower == QLatin1String("hip") ? QStringLiteral(".HIP_ROOF.") : QStringLiteral(".GABLE_ROOF."));
+                : (isHipRoof ? QStringLiteral(".HIP_ROOF.") : QStringLiteral(".GABLE_ROOF."));
 
             const int rfAxId = sw.addAxis2Placement3d(0.0, 0.0, 0.0);
             const int rfPlaceId = sw.addLocalPlacement(rLvl.placementId, rfAxId);
             int rfShapeId = 0;
+            const double x0 = fp.minX - oh, x1 = fp.maxX + oh;
+            const double y0 = fp.minY - oh, y1 = fp.maxY + oh;
+            const double spanX = (x1 - x0) * 0.001;
+            const double spanY = (y1 - y0) * 0.001;
+            double roofVolM3 = spanX * spanY * (roofH * 0.001) * 0.5;
+
             if (isFlatRoof) {
                 rfShapeId = sw.addBoxProductShape(bodySubCtxId,
-                                                  fp.minX - oh, fp.minY - oh, relEavesZ,
-                                                  fp.maxX + oh, fp.maxY + oh, relEavesZ + roofH);
+                                                  x0, y0, relEavesZ,
+                                                  x1, y1, relEavesZ + roofH);
+                roofVolM3 = spanX * spanY * (roofH * 0.001);
+            } else if (isHipRoof) {
+                const double wX = x1 - x0;
+                const double wY = y1 - y0;
+                const bool ridgeAlongY = (ir.roof.ridgeAxis.trimmed().compare(QLatin1String("y"), Qt::CaseInsensitive) == 0);
+                const double zTop = relEavesZ + roofH;
+                QList<QPair<QPair<double, double>, double>> verts;
+                QList<std::array<int, 3>> tris;
+                // Base eaves rectangle CCW when viewed from above
+                verts.append({{x0, y0}, relEavesZ}); // 0
+                verts.append({{x1, y0}, relEavesZ}); // 1
+                verts.append({{x1, y1}, relEavesZ}); // 2
+                verts.append({{x0, y1}, relEavesZ}); // 3
+                double ridgeLenMm = 0.0;
+                if (!ridgeAlongY) {
+                    const double inset = std::min(0.5 * wY, 0.5 * wX);
+                    const double rx0 = x0 + inset;
+                    const double rx1 = x1 - inset;
+                    const double ym = 0.5 * (y0 + y1);
+                    ridgeLenMm = std::max(0.0, rx1 - rx0);
+                    if (ridgeLenMm > 10.0) {
+                        verts.append({{rx0, ym}, zTop}); // 4
+                        verts.append({{rx1, ym}, zTop}); // 5
+                        tris = {
+                            {0, 2, 1}, {0, 3, 2},             // bottom (-Z)
+                            {0, 1, 5}, {0, 5, 4},             // south trapezoid
+                            {2, 3, 4}, {2, 4, 5},             // north trapezoid
+                            {3, 0, 4},                        // west hip triangle
+                            {1, 2, 5}                         // east hip triangle
+                        };
+                    } else {
+                        verts.append({{0.5 * (x0 + x1), ym}, zTop}); // 4 pyramid apex
+                        tris = {
+                            {0, 2, 1}, {0, 3, 2},
+                            {0, 1, 4}, {1, 2, 4}, {2, 3, 4}, {3, 0, 4}
+                        };
+                    }
+                    roofVolM3 = ((roofH * 0.001) / 6.0) * (2.0 * spanX * spanY + (ridgeLenMm * 0.001) * spanY);
+                } else {
+                    const double inset = std::min(0.5 * wX, 0.5 * wY);
+                    const double ry0 = y0 + inset;
+                    const double ry1 = y1 - inset;
+                    const double xm = 0.5 * (x0 + x1);
+                    ridgeLenMm = std::max(0.0, ry1 - ry0);
+                    if (ridgeLenMm > 10.0) {
+                        verts.append({{xm, ry0}, zTop}); // 4
+                        verts.append({{xm, ry1}, zTop}); // 5
+                        tris = {
+                            {0, 2, 1}, {0, 3, 2},             // bottom (-Z)
+                            {1, 2, 5}, {1, 5, 4},             // east trapezoid
+                            {3, 0, 4}, {3, 4, 5},             // west trapezoid
+                            {0, 1, 4},                        // south hip triangle
+                            {2, 3, 5}                         // north hip triangle
+                        };
+                    } else {
+                        verts.append({{xm, 0.5 * (y0 + y1)}, zTop}); // 4 pyramid apex
+                        tris = {
+                            {0, 2, 1}, {0, 3, 2},
+                            {0, 1, 4}, {1, 2, 4}, {2, 3, 4}, {3, 0, 4}
+                        };
+                    }
+                    roofVolM3 = ((roofH * 0.001) / 6.0) * (2.0 * spanX * spanY + (ridgeLenMm * 0.001) * spanX);
+                }
+                const int hipItemId = sw.addTriangulatedMeshShapeItem(verts, tris);
+                const int hipRepId = sw.add(QStringLiteral("IFCSHAPEREPRESENTATION"),
+                                            QStringLiteral("#%1,'Body','Tessellation',(#%2)").arg(bodySubCtxId).arg(hipItemId));
+                rfShapeId = sw.add(QStringLiteral("IFCPRODUCTDEFINITIONSHAPE"),
+                                   QStringLiteral("$,$,(#%1)").arg(hipRepId));
             } else {
                 const bool ridgeAlongY = (ir.roof.ridgeAxis.trimmed().compare(QLatin1String("y"), Qt::CaseInsensitive) == 0);
-                const double x0 = fp.minX - oh, x1 = fp.maxX + oh;
-                const double y0 = fp.minY - oh, y1 = fp.maxY + oh;
                 if (!ridgeAlongY) {
                     const QList<QPair<double, double>> tri{{y0, 0.0}, {y1, 0.0}, {(y0 + y1) * 0.5, roofH}};
                     rfShapeId = sw.addExtrudedPolygonProductShape(bodySubCtxId, tri, x1 - x0,
@@ -1239,11 +1375,9 @@ bool AiIfcBuilder::buildFromBuildingIr(const AiBuildingIr &ir,
                                   sw.addRealProp(QStringLiteral("SlopeDeg"), ir.roof.slopeDeg),
                                   sw.addLabelProp(QStringLiteral("RidgeAxis"), ir.roof.ridgeAxis.isEmpty() ? QStringLiteral("x") : ir.roof.ridgeAxis)},
                                  QStringLiteral("roof"));
-            const double spanX = (fp.maxX - fp.minX + 2.0 * oh) * 0.001;
-            const double spanY = (fp.maxY - fp.minY + 2.0 * oh) * 0.001;
             sw.attachQuantities(ownerHistId, roofId, QStringLiteral("BaseQuantities"),
                                 {sw.addQtyAreaM2(QStringLiteral("NetArea"), spanX * spanY),
-                                 sw.addQtyVolumeM3(QStringLiteral("NetVolume"), spanX * spanY * (roofH * 0.001) * 0.5)},
+                                 sw.addQtyVolumeM3(QStringLiteral("NetVolume"), roofVolM3)},
                                 QStringLiteral("roof"));
             rLvl.containedElemIds.append(roofId);
             allClassifiedIds.append(roofId);

@@ -49,6 +49,7 @@ struct AICORE_EXPORT AiIfcGeometryOpeningCut
     QString openingGlobalId;
     AiAabb3d worldBox;
     double cutVolumeM3 = 0.0;
+    QList<AiFace3d> surfaceFaces;
 
     QJsonObject toJson() const;
 };

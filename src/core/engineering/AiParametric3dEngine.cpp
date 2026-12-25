@@ -3,14 +3,17 @@
 #include <QColor>
 #include <QDir>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QUuid>
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 
 namespace {
 
@@ -1154,6 +1157,925 @@ QColor parsePartColor(const QString &hex)
     return QColor(QStringLiteral("#8A96A3"));
 }
 
+// ---------------------------------------------------------------------------
+// Pure C++20 BSP-tree CSG Boolean Engine (watertight two-manifold solids)
+// ---------------------------------------------------------------------------
+
+constexpr double kCsgEps = 1e-5;
+constexpr double kCsgWeldScale = 10000.0; // 1e-4 mm quantization grid
+constexpr int kMaxBspDepth = 160;
+constexpr int kMaxBspPolygons = 60000;
+
+Vec3 vAdd(const Vec3 &a, const Vec3 &b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+Vec3 vScale(const Vec3 &a, double s) { return {a.x * s, a.y * s, a.z * s}; }
+Vec3 vNeg(const Vec3 &a) { return {-a.x, -a.y, -a.z}; }
+Vec3 vLerp(const Vec3 &a, const Vec3 &b, double t)
+{
+    return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t};
+}
+Vec3 vNormalize(const Vec3 &a, bool *ok = nullptr)
+{
+    const double len = vLen(a);
+    if (!std::isfinite(len) || len <= 1e-12) {
+        if (ok) *ok = false;
+        return {0.0, 0.0, 1.0};
+    }
+    if (ok) *ok = true;
+    return {a.x / len, a.y / len, a.z / len};
+}
+
+struct QuantKey
+{
+    qint64 x = 0;
+    qint64 y = 0;
+    qint64 z = 0;
+    bool operator==(const QuantKey &o) const { return x == o.x && y == o.y && z == o.z; }
+};
+
+inline uint qHash(const QuantKey &k, uint seed = 0) noexcept
+{
+    uint h = seed;
+    h ^= ::qHash(k.x, seed + 0x9e3779b9u);
+    h ^= ::qHash(k.y, seed + 0x85ebca6bu) + (h << 6) + (h >> 2);
+    h ^= ::qHash(k.z, seed + 0xc2b2ae35u) + (h << 6) + (h >> 2);
+    return h;
+}
+
+inline QuantKey quantizeVec3(const Vec3 &v, double scale = kCsgWeldScale)
+{
+    return {static_cast<qint64>(std::llround(v.x * scale)),
+            static_cast<qint64>(std::llround(v.y * scale)),
+            static_cast<qint64>(std::llround(v.z * scale))};
+}
+
+void weldAndCleanMesh(AiParametric3dPartMesh &mesh, double scale = kCsgWeldScale)
+{
+    QList<Vec3> newVerts;
+    newVerts.reserve(mesh.vertices.size());
+    QHash<QuantKey, int> vertMap;
+    vertMap.reserve(mesh.vertices.size());
+    QList<int> remap(mesh.vertices.size(), -1);
+
+    for (int i = 0; i < mesh.vertices.size(); ++i) {
+        const Vec3 &v = mesh.vertices.at(i);
+        if (!isFiniteVec3(v)) continue;
+        const QuantKey k = quantizeVec3(v, scale);
+        auto it = vertMap.constFind(k);
+        if (it != vertMap.constEnd()) {
+            remap[i] = it.value();
+        } else {
+            const int idx = newVerts.size();
+            newVerts.append(v);
+            vertMap.insert(k, idx);
+            remap[i] = idx;
+        }
+    }
+
+    QList<std::array<int, 3>> newTris;
+    newTris.reserve(mesh.triangles.size());
+    for (const auto &t : mesh.triangles) {
+        if (t[0] < 0 || t[1] < 0 || t[2] < 0 ||
+            t[0] >= remap.size() || t[1] >= remap.size() || t[2] >= remap.size()) {
+            continue;
+        }
+        const int a = remap[t[0]];
+        const int b = remap[t[1]];
+        const int c = remap[t[2]];
+        if (a < 0 || b < 0 || c < 0 || a == b || b == c || c == a) continue;
+        const Vec3 cross = vCross(vSub(newVerts.at(b), newVerts.at(a)),
+                                  vSub(newVerts.at(c), newVerts.at(a)));
+        if (vLen(cross) <= 1e-10) continue;
+        newTris.append({a, b, c});
+    }
+
+    mesh.vertices = std::move(newVerts);
+    mesh.triangles = std::move(newTris);
+}
+
+void weldTJunctions(AiParametric3dPartMesh &mesh, double tol = 1e-3, int maxPasses = 4)
+{
+    if (mesh.vertices.isEmpty() || mesh.triangles.isEmpty()) return;
+    if (mesh.triangles.size() > 8000) return;
+
+    const double tolSq = tol * tol;
+    for (int pass = 0; pass < maxPasses; ++pass) {
+        bool anySplit = false;
+        // Collect boundary/unmatched directed edges first for fast targeted splitting
+        QHash<quint64, int> edgeCounts;
+        auto edgeKey = [](int a, int b) -> quint64 {
+            return (static_cast<quint64>(static_cast<quint32>(a)) << 32) |
+                   static_cast<quint32>(b);
+        };
+        for (const auto &t : mesh.triangles) {
+            edgeCounts[edgeKey(t[0], t[1])] += 1;
+            edgeCounts[edgeKey(t[1], t[2])] += 1;
+            edgeCounts[edgeKey(t[2], t[0])] += 1;
+        }
+
+        // Vertices incident to unmatched edges are the only possible T-junction apexes
+        QSet<int> candidateVerts;
+        for (auto it = edgeCounts.constBegin(); it != edgeCounts.constEnd(); ++it) {
+            const int a = static_cast<int>(it.key() >> 32);
+            const int b = static_cast<int>(it.key() & 0xffffffffu);
+            if (it.value() != 1 || edgeCounts.value(edgeKey(b, a), 0) != 1) {
+                candidateVerts.insert(a);
+                candidateVerts.insert(b);
+            }
+        }
+        if (candidateVerts.isEmpty()) break;
+
+        QList<int> candList = candidateVerts.values();
+        QList<std::array<int, 3>> nextTris;
+        nextTris.reserve(mesh.triangles.size() + 32);
+
+        for (const auto &t : mesh.triangles) {
+            bool split = false;
+            for (int e = 0; e < 3; ++e) {
+                const int ia = t[e];
+                const int ib = t[(e + 1) % 3];
+                const int ic = t[(e + 2) % 3];
+                if (edgeCounts.value(edgeKey(ia, ib), 0) == 1 &&
+                    edgeCounts.value(edgeKey(ib, ia), 0) == 1) {
+                    continue;
+                }
+                const Vec3 &pa = mesh.vertices.at(ia);
+                const Vec3 &pb = mesh.vertices.at(ib);
+                const Vec3 ab = vSub(pb, pa);
+                const double abLenSq = vDot(ab, ab);
+                if (abLenSq <= tolSq) continue;
+
+                const double minX = std::min(pa.x, pb.x) - tol;
+                const double maxX = std::max(pa.x, pb.x) + tol;
+                const double minY = std::min(pa.y, pb.y) - tol;
+                const double maxY = std::max(pa.y, pb.y) + tol;
+                const double minZ = std::min(pa.z, pb.z) - tol;
+                const double maxZ = std::max(pa.z, pb.z) + tol;
+
+                int bestV = -1;
+                double bestT = 0.5;
+                double bestDistSq = tolSq;
+                for (int iv : candList) {
+                    if (iv == ia || iv == ib || iv == ic) continue;
+                    const Vec3 &pv = mesh.vertices.at(iv);
+                    if (pv.x < minX || pv.x > maxX ||
+                        pv.y < minY || pv.y > maxY ||
+                        pv.z < minZ || pv.z > maxZ) {
+                        continue;
+                    }
+                    const double param = vDot(vSub(pv, pa), ab) / abLenSq;
+                    if (param <= 1e-4 || param >= 1.0 - 1e-4) continue;
+                    const Vec3 proj = vAdd(pa, vScale(ab, param));
+                    const double dSq = vDistSq(pv, proj);
+                    if (dSq < bestDistSq) {
+                        bestDistSq = dSq;
+                        bestV = iv;
+                        bestT = param;
+                    }
+                }
+                if (bestV >= 0) {
+                    Q_UNUSED(bestT);
+                    nextTris.append({ia, bestV, ic});
+                    nextTris.append({bestV, ib, ic});
+                    split = true;
+                    anySplit = true;
+                    break;
+                }
+            }
+            if (!split) nextTris.append(t);
+        }
+        mesh.triangles = std::move(nextTris);
+        if (!anySplit) break;
+    }
+    weldAndCleanMesh(mesh, kCsgWeldScale);
+}
+
+struct CsgPlane
+{
+    Vec3 normal{0.0, 0.0, 1.0};
+    double w = 0.0;
+    bool valid = false;
+
+    static CsgPlane fromPoints(const Vec3 &a, const Vec3 &b, const Vec3 &c)
+    {
+        CsgPlane p;
+        const Vec3 raw = vCross(vSub(b, a), vSub(c, a));
+        p.normal = vNormalize(raw, &p.valid);
+        if (p.valid) {
+            p.w = vDot(p.normal, a);
+        }
+        return p;
+    }
+
+    void flip()
+    {
+        normal = vNeg(normal);
+        w = -w;
+    }
+};
+
+struct CsgPoly
+{
+    QList<Vec3> verts;
+    CsgPlane plane;
+
+    void flip()
+    {
+        std::reverse(verts.begin(), verts.end());
+        plane.flip();
+    }
+};
+
+void splitPolygonByPlane(const CsgPlane &plane,
+                         const CsgPoly &poly,
+                         QList<CsgPoly> &coplanarFront,
+                         QList<CsgPoly> &coplanarBack,
+                         QList<CsgPoly> &front,
+                         QList<CsgPoly> &back)
+{
+    constexpr int COPLANAR = 0;
+    constexpr int FRONT = 1;
+    constexpr int BACK = 2;
+    constexpr int SPANNING = 3;
+
+    int polyType = 0;
+    QList<int> types;
+    types.reserve(poly.verts.size());
+    for (const Vec3 &v : poly.verts) {
+        const double t = vDot(plane.normal, v) - plane.w;
+        const int type = (t < -kCsgEps) ? BACK : (t > kCsgEps ? FRONT : COPLANAR);
+        polyType |= type;
+        types.append(type);
+    }
+
+    switch (polyType) {
+    case COPLANAR:
+        if (vDot(plane.normal, poly.plane.normal) > 0.0) coplanarFront.append(poly);
+        else coplanarBack.append(poly);
+        break;
+    case FRONT:
+        front.append(poly);
+        break;
+    case BACK:
+        back.append(poly);
+        break;
+    case SPANNING: {
+        QList<Vec3> f;
+        QList<Vec3> b;
+        const int n = poly.verts.size();
+        for (int i = 0; i < n; ++i) {
+            const int j = (i + 1) % n;
+            const int ti = types.at(i);
+            const int tj = types.at(j);
+            const Vec3 &vi = poly.verts.at(i);
+            const Vec3 &vj = poly.verts.at(j);
+            if (ti != BACK) f.append(vi);
+            if (ti != FRONT) b.append(vi);
+            if ((ti | tj) == SPANNING) {
+                const double denom = vDot(plane.normal, vSub(vj, vi));
+                if (std::abs(denom) > 1e-14) {
+                    const double t = std::clamp((plane.w - vDot(plane.normal, vi)) / denom, 0.0, 1.0);
+                    const Vec3 inter = vLerp(vi, vj, t);
+                    f.append(inter);
+                    b.append(inter);
+                }
+            }
+        }
+        auto compactPoly = [&](QList<Vec3> &pts, QList<CsgPoly> &dest) {
+            QList<Vec3> clean;
+            clean.reserve(pts.size());
+            for (const Vec3 &pt : pts) {
+                if (clean.isEmpty() || vDistSq(clean.last(), pt) > 1e-10) {
+                    clean.append(pt);
+                }
+            }
+            while (clean.size() >= 2 && vDistSq(clean.first(), clean.last()) <= 1e-10) {
+                clean.removeLast();
+            }
+            if (clean.size() >= 3) {
+                dest.append(CsgPoly{std::move(clean), poly.plane});
+            }
+        };
+        compactPoly(f, front);
+        compactPoly(b, back);
+        break;
+    }
+    }
+}
+
+struct CsgNode
+{
+    CsgPlane plane;
+    bool hasPlane = false;
+    std::unique_ptr<CsgNode> front;
+    std::unique_ptr<CsgNode> back;
+    QList<CsgPoly> polygons;
+
+    void invert()
+    {
+        for (CsgPoly &p : polygons) p.flip();
+        if (hasPlane) plane.flip();
+        if (front) front->invert();
+        if (back) back->invert();
+        std::swap(front, back);
+    }
+
+    QList<CsgPoly> clipPolygons(const QList<CsgPoly> &polysIn, int *polyBudget = nullptr) const
+    {
+        if (!hasPlane) return polysIn;
+        QList<CsgPoly> f;
+        QList<CsgPoly> b;
+        for (const CsgPoly &p : polysIn) {
+            splitPolygonByPlane(plane, p, f, b, f, b);
+            if (polyBudget && (f.size() + b.size()) > *polyBudget) break;
+        }
+        if (front) f = front->clipPolygons(f, polyBudget);
+        if (back) b = back->clipPolygons(b, polyBudget);
+        else b.clear();
+        f.append(b);
+        return f;
+    }
+
+    void clipTo(const CsgNode &bsp)
+    {
+        int budget = kMaxBspPolygons;
+        polygons = bsp.clipPolygons(polygons, &budget);
+        if (front) front->clipTo(bsp);
+        if (back) back->clipTo(bsp);
+    }
+
+    void allPolygons(QList<CsgPoly> &out) const
+    {
+        out.append(polygons);
+        if (front) front->allPolygons(out);
+        if (back) back->allPolygons(out);
+    }
+
+    void build(const QList<CsgPoly> &polysIn, int depth = 0)
+    {
+        if (polysIn.isEmpty()) return;
+        if (depth >= kMaxBspDepth) {
+            polygons.append(polysIn);
+            return;
+        }
+        if (!hasPlane) {
+            // Choose middle polygon to keep BSP depth balanced on radial primitives
+            const int pivotIdx = polysIn.size() / 2;
+            const CsgPoly &piv = polysIn.at(pivotIdx);
+            if (!piv.plane.valid) return;
+            plane = piv.plane;
+            hasPlane = true;
+        }
+        QList<CsgPoly> f;
+        QList<CsgPoly> b;
+        for (const CsgPoly &p : polysIn) {
+            splitPolygonByPlane(plane, p, polygons, polygons, f, b);
+        }
+        if (!f.isEmpty()) {
+            if (!front) front = std::make_unique<CsgNode>();
+            front->build(f, depth + 1);
+        }
+        if (!b.isEmpty()) {
+            if (!back) back = std::make_unique<CsgNode>();
+            back->build(b, depth + 1);
+        }
+    }
+};
+
+QList<CsgPoly> meshToCsgPolys(const AiParametric3dPartMesh &mesh)
+{
+    QList<CsgPoly> out;
+    out.reserve(mesh.triangles.size());
+    for (const auto &t : mesh.triangles) {
+        if (t[0] < 0 || t[1] < 0 || t[2] < 0 ||
+            t[0] >= mesh.vertices.size() || t[1] >= mesh.vertices.size() || t[2] >= mesh.vertices.size()) {
+            continue;
+        }
+        const Vec3 &a = mesh.vertices.at(t[0]);
+        const Vec3 &b = mesh.vertices.at(t[1]);
+        const Vec3 &c = mesh.vertices.at(t[2]);
+        const CsgPlane pl = CsgPlane::fromPoints(a, b, c);
+        if (!pl.valid) continue;
+        out.append(CsgPoly{{a, b, c}, pl});
+    }
+    return out;
+}
+
+AiParametric3dPartMesh csgPolysToMesh(const QList<CsgPoly> &polys,
+                                      const AiParametric3dPartMesh &metaTemplate)
+{
+    AiParametric3dPartMesh out;
+    out.name = metaTemplate.name;
+    out.material = metaTemplate.material;
+    out.colorHex = metaTemplate.colorHex;
+    out.ifcClass = metaTemplate.ifcClass;
+    for (const CsgPoly &p : polys) {
+        if (p.verts.size() < 3) continue;
+        const int base = out.vertices.size();
+        for (const Vec3 &v : p.verts) out.vertices.append(v);
+        for (int i = 2; i < p.verts.size(); ++i) {
+            out.triangles.append({base, base + i - 1, base + i});
+        }
+    }
+    weldAndCleanMesh(out, kCsgWeldScale);
+    weldTJunctions(out, 1e-3, 8);
+    return out;
+}
+
+bool bboxesOverlap(const AiParametric3dPartMesh &a, const AiParametric3dPartMesh &b, double margin = 1e-3)
+{
+    for (int k = 0; k < 3; ++k) {
+        if (a.bboxMax[k] + margin < b.bboxMin[k] || b.bboxMax[k] + margin < a.bboxMin[k]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void appendMesh(AiParametric3dPartMesh &dst, const AiParametric3dPartMesh &src)
+{
+    const int offset = dst.vertices.size();
+    dst.vertices.append(src.vertices);
+    for (const auto &t : src.triangles) {
+        dst.triangles.append({t[0] + offset, t[1] + offset, t[2] + offset});
+    }
+}
+
+void buildOrthoBasis(const Vec3 &dirRaw, Vec3 &uOut, Vec3 &vOut, Vec3 &wOut)
+{
+    bool ok = false;
+    wOut = vNormalize(dirRaw, &ok);
+    if (!ok) wOut = {0.0, 0.0, 1.0};
+    const Vec3 ref = (std::abs(wOut.z) < 0.9) ? Vec3{0.0, 0.0, 1.0} : Vec3{1.0, 0.0, 0.0};
+    uOut = vNormalize(vCross(ref, wOut));
+    vOut = vNormalize(vCross(wOut, uOut));
+}
+
+void orientMeshAlongAxis(AiParametric3dPartMesh &mesh, const Vec3 &axisDir, const Vec3 &origin)
+{
+    Vec3 u, v, w;
+    buildOrthoBasis(axisDir, u, v, w);
+    for (Vec3 &p : mesh.vertices) {
+        const Vec3 local = p;
+        p = {
+            origin.x + u.x * local.x + v.x * local.y + w.x * local.z,
+            origin.y + u.y * local.x + v.y * local.y + w.y * local.z,
+            origin.z + u.z * local.x + v.z * local.y + w.z * local.z
+        };
+    }
+}
+
+bool makeCsgCylinderZ(double radius, double z0, double z1, int segments,
+                      AiParametric3dPartMesh &out, QString *errOut)
+{
+    QJsonObject cyl;
+    cyl.insert(QStringLiteral("radius"), radius);
+    cyl.insert(QStringLiteral("height"), z1 - z0);
+    cyl.insert(QStringLiteral("segments"), std::clamp(segments, 8, 96));
+    cyl.insert(QStringLiteral("center"), false);
+    if (!buildCylinderOrFrustum(cyl, false, out, errOut)) return false;
+    for (Vec3 &v : out.vertices) v.z += z0;
+    return true;
+}
+
+bool makeCsgFrustumZ(double rBot, double rTop, double z0, double z1, int segments,
+                     AiParametric3dPartMesh &out, QString *errOut)
+{
+    QJsonObject cone;
+    cone.insert(QStringLiteral("radius_bottom"), rBot);
+    cone.insert(QStringLiteral("radius_top"), rTop);
+    cone.insert(QStringLiteral("height"), z1 - z0);
+    cone.insert(QStringLiteral("segments"), std::clamp(segments, 8, 96));
+    cone.insert(QStringLiteral("center"), false);
+    if (!buildCylinderOrFrustum(cone, true, out, errOut)) return false;
+    for (Vec3 &v : out.vertices) v.z += z0;
+    return true;
+}
+
+Vec3 parseAxisVector(const QJsonValue &val, const Vec3 &fallback)
+{
+    if (val.isString()) {
+        const QString s = val.toString().trimmed().toLower();
+        if (s == QLatin1String("x") || s == QLatin1String("+x")) return {1.0, 0.0, 0.0};
+        if (s == QLatin1String("-x")) return {-1.0, 0.0, 0.0};
+        if (s == QLatin1String("y") || s == QLatin1String("+y")) return {0.0, 1.0, 0.0};
+        if (s == QLatin1String("-y")) return {0.0, -1.0, 0.0};
+        if (s == QLatin1String("-z")) return {0.0, 0.0, -1.0};
+        return {0.0, 0.0, 1.0};
+    }
+    Vec3 v = fallback;
+    if (readVec3(val, v, fallback)) {
+        bool ok = false;
+        const Vec3 n = vNormalize(v, &ok);
+        if (ok) return n;
+    }
+    return fallback;
+}
+
+bool buildPartRecursive(const QJsonObject &po,
+                        int depth,
+                        AiParametric3dPartMesh &outMesh,
+                        QString *errOut);
+
+bool applySingleHole(AiParametric3dPartMesh &target,
+                     const QJsonObject &holeObj,
+                     QString *errOut)
+{
+    computeMeshMetrics(target);
+    double r = holeObj.value(QStringLiteral("radius")).toDouble(0.0);
+    if (r <= 1e-6) {
+        const double d = holeObj.value(QStringLiteral("diameter")).toDouble(0.0);
+        if (d > 1e-6) r = 0.5 * d;
+    }
+    if (!std::isfinite(r) || r <= 1e-6) {
+        if (errOut) *errOut = QStringLiteral("hole requires positive 'diameter' or 'radius'.");
+        return false;
+    }
+    const int segments = std::clamp(holeObj.value(QStringLiteral("segments")).toInt(24), 8, 96);
+    const Vec3 centerFallback{
+        0.5 * (target.bboxMin[0] + target.bboxMax[0]),
+        0.5 * (target.bboxMin[1] + target.bboxMax[1]),
+        0.5 * (target.bboxMin[2] + target.bboxMax[2])
+    };
+    Vec3 pos = centerFallback;
+    if (!readVec3(holeObj.value(QStringLiteral("position")), pos, centerFallback)) {
+        readVec3(holeObj.value(QStringLiteral("center")), pos, centerFallback);
+    }
+
+    const Vec3 axis = holeObj.contains(QStringLiteral("direction"))
+        ? parseAxisVector(holeObj.value(QStringLiteral("direction")), {0.0, 0.0, 1.0})
+        : parseAxisVector(holeObj.value(QStringLiteral("axis")), {0.0, 0.0, 1.0});
+
+    // Determine span along axis
+    const double diag = std::hypot(target.bboxMax[0] - target.bboxMin[0],
+                                   std::hypot(target.bboxMax[1] - target.bboxMin[1],
+                                              target.bboxMax[2] - target.bboxMin[2]));
+    const double depth = holeObj.value(QStringLiteral("depth")).toDouble(0.0);
+    const bool isThrough = (depth <= 1e-6) || holeObj.value(QStringLiteral("through")).toBool(false);
+    const double margin = 2.0;
+
+    // Project bbox onto axis to find top/bottom relative to pos
+    double minProj = std::numeric_limits<double>::max();
+    double maxProj = std::numeric_limits<double>::lowest();
+    for (int ix = 0; ix < 2; ++ix) {
+        for (int iy = 0; iy < 2; ++iy) {
+            for (int iz = 0; iz < 2; ++iz) {
+                const Vec3 corner{
+                    ix ? target.bboxMax[0] : target.bboxMin[0],
+                    iy ? target.bboxMax[1] : target.bboxMin[1],
+                    iz ? target.bboxMax[2] : target.bboxMin[2]
+                };
+                const double pr = vDot(vSub(corner, pos), axis);
+                minProj = std::min(minProj, pr);
+                maxProj = std::max(maxProj, pr);
+            }
+        }
+    }
+
+    const double z0 = isThrough ? (minProj - margin) : (maxProj - depth);
+    const double z1 = isThrough ? (maxProj + margin) : (maxProj + margin);
+    if (z1 - z0 <= 1e-5 || diag <= 1e-6) {
+        if (errOut) *errOut = QStringLiteral("hole cutter span is degenerate.");
+        return false;
+    }
+
+    // Build a single watertight revolved cutter solid (bore + optional counterbore + optional chamfer)
+    // to eliminate multi-pass coplanar/grazing seams between bore and chamfer/counterbore walls.
+    const double chamfer = holeObj.value(QStringLiteral("chamfer")).toDouble(0.0);
+    double cbR = holeObj.value(QStringLiteral("counterbore_radius")).toDouble(0.0);
+    if (cbR <= 1e-6) {
+        const double cbD = holeObj.value(QStringLiteral("counterbore_diameter")).toDouble(0.0);
+        if (cbD > 1e-6) cbR = 0.5 * cbD;
+    }
+    const double cbDepth = holeObj.value(QStringLiteral("counterbore_depth")).toDouble(0.0);
+    const bool hasCb = (cbR > r + 1e-4 && cbDepth > 1e-4);
+    const bool hasCh = (chamfer > 1e-4);
+
+    QJsonArray prof;
+    prof.append(QJsonArray{0.0, z0});
+    prof.append(QJsonArray{r, z0});
+    if (hasCb) {
+        const double cbZ = maxProj - cbDepth;
+        if (cbZ > z0 + 1e-4) {
+            prof.append(QJsonArray{r, cbZ});
+        }
+        prof.append(QJsonArray{cbR, cbZ});
+        if (hasCh && (maxProj - chamfer) > cbZ + 1e-4) {
+            prof.append(QJsonArray{cbR, maxProj - chamfer});
+            prof.append(QJsonArray{cbR + chamfer + margin, z1});
+        } else {
+            prof.append(QJsonArray{cbR, z1});
+        }
+    } else if (hasCh && (maxProj - chamfer) > z0 + 1e-4) {
+        prof.append(QJsonArray{r, maxProj - chamfer});
+        prof.append(QJsonArray{r + chamfer + margin, z1});
+    } else {
+        prof.append(QJsonArray{r, z1});
+    }
+    prof.append(QJsonArray{0.0, z1});
+
+    QJsonObject revObj;
+    revObj.insert(QStringLiteral("profile"), prof);
+    revObj.insert(QStringLiteral("angle_deg"), 360.0);
+    revObj.insert(QStringLiteral("segments"), segments);
+
+    AiParametric3dPartMesh cutter;
+    if (!buildRevolvePrimitive(revObj, cutter, errOut)) return false;
+    orientMeshAlongAxis(cutter, axis, pos);
+    computeMeshMetrics(cutter);
+
+    AiParametric3dPartMesh res;
+    if (!AiParametric3dEngine::csgBoolean(target, cutter, QStringLiteral("subtract"), res, errOut)) {
+        return false;
+    }
+    target = std::move(res);
+    return true;
+}
+
+bool applyShellModifier(AiParametric3dPartMesh &target,
+                        double thickness,
+                        const QString &openFaceRaw,
+                        QString *errOut)
+{
+    computeMeshMetrics(target);
+    if (!std::isfinite(thickness) || thickness <= 1e-4) {
+        if (errOut) *errOut = QStringLiteral("shell requires positive 'thickness'.");
+        return false;
+    }
+    const double sx = target.bboxMax[0] - target.bboxMin[0];
+    const double sy = target.bboxMax[1] - target.bboxMin[1];
+    const double sz = target.bboxMax[2] - target.bboxMin[2];
+    if (sx <= 2.0 * thickness + 1e-3 ||
+        sy <= 2.0 * thickness + 1e-3 ||
+        sz <= 2.0 * thickness + 1e-3) {
+        if (errOut) *errOut = QStringLiteral("shell thickness exceeds half of part dimensions.");
+        return false;
+    }
+
+    const Vec3 c{
+        0.5 * (target.bboxMin[0] + target.bboxMax[0]),
+        0.5 * (target.bboxMin[1] + target.bboxMax[1]),
+        0.5 * (target.bboxMin[2] + target.bboxMax[2])
+    };
+    const double fx = (sx - 2.0 * thickness) / sx;
+    const double fy = (sy - 2.0 * thickness) / sy;
+    const double fz = (sz - 2.0 * thickness) / sz;
+
+    AiParametric3dPartMesh inner = target;
+    const QString openFace = openFaceRaw.trimmed().toLower();
+    double shiftX = 0.0, shiftY = 0.0, shiftZ = 0.0;
+    double scaleX = fx, scaleY = fy, scaleZ = fz;
+    if (openFace == QLatin1String("+z") || openFace == QLatin1String("top")) {
+        scaleZ = (sz + 2.0) / sz;
+        shiftZ = thickness + 1.0;
+    } else if (openFace == QLatin1String("-z") || openFace == QLatin1String("bottom")) {
+        scaleZ = (sz + 2.0) / sz;
+        shiftZ = -(thickness + 1.0);
+    } else if (openFace == QLatin1String("+x")) {
+        scaleX = (sx + 2.0) / sx;
+        shiftX = thickness + 1.0;
+    } else if (openFace == QLatin1String("-x")) {
+        scaleX = (sx + 2.0) / sx;
+        shiftX = -(thickness + 1.0);
+    } else if (openFace == QLatin1String("+y")) {
+        scaleY = (sy + 2.0) / sy;
+        shiftY = thickness + 1.0;
+    } else if (openFace == QLatin1String("-y")) {
+        scaleY = (sy + 2.0) / sy;
+        shiftY = -(thickness + 1.0);
+    }
+
+    for (Vec3 &v : inner.vertices) {
+        v.x = c.x + (v.x - c.x) * scaleX + shiftX;
+        v.y = c.y + (v.y - c.y) * scaleY + shiftY;
+        v.z = c.z + (v.z - c.z) * scaleZ + shiftZ;
+    }
+    computeMeshMetrics(inner);
+    AiParametric3dPartMesh res;
+    if (!AiParametric3dEngine::csgBoolean(target, inner, QStringLiteral("subtract"), res, errOut)) {
+        return false;
+    }
+    target = std::move(res);
+    return true;
+}
+
+bool buildPartRecursive(const QJsonObject &po,
+                        int depth,
+                        AiParametric3dPartMesh &pm,
+                        QString *errOut)
+{
+    if (depth > 16) {
+        if (errOut) *errOut = QStringLiteral("Parametric 3D CSG nesting depth exceeded.");
+        return false;
+    }
+
+    const QString pType = po.value(QStringLiteral("type")).toString().trimmed().toLower();
+    pm.name = po.value(QStringLiteral("name")).toString(pm.name.isEmpty() ? QStringLiteral("Part") : pm.name).trimmed();
+    pm.material = po.value(QStringLiteral("material")).toString(pm.material.isEmpty() ? QStringLiteral("Default") : pm.material).trimmed();
+    pm.colorHex = po.value(QStringLiteral("color")).toString(pm.colorHex.isEmpty() ? QStringLiteral("#8A96A3") : pm.colorHex).trimmed();
+    pm.ifcClass = po.value(QStringLiteral("ifc_class")).toString(pm.ifcClass.isEmpty() ? QStringLiteral("IFCBUILDINGELEMENTPROXY") : pm.ifcClass).trimmed().toUpper();
+    if (!pm.ifcClass.startsWith(QLatin1String("IFC"))) {
+        pm.ifcClass = QStringLiteral("IFCBUILDINGELEMENTPROXY");
+    }
+
+    bool ok = false;
+    if (pType == QLatin1String("box")) ok = buildBoxPrimitive(po, pm, errOut);
+    else if (pType == QLatin1String("cylinder")) ok = buildCylinderOrFrustum(po, false, pm, errOut);
+    else if (pType == QLatin1String("cone") || pType == QLatin1String("frustum")) ok = buildCylinderOrFrustum(po, true, pm, errOut);
+    else if (pType == QLatin1String("sphere")) ok = buildSpherePrimitive(po, pm, errOut);
+    else if (pType == QLatin1String("extrude")) ok = buildExtrudePrimitive(po, pm, errOut);
+    else if (pType == QLatin1String("loft")) ok = buildLoftPrimitive(po, pm, errOut);
+    else if (pType == QLatin1String("revolve")) ok = buildRevolvePrimitive(po, pm, errOut);
+    else if (pType == QLatin1String("mesh")) ok = buildMeshPrimitive(po, pm, errOut);
+    else if (pType == QLatin1String("boolean") || pType == QLatin1String("csg") ||
+             pType == QLatin1String("union") || pType == QLatin1String("subtract") ||
+             pType == QLatin1String("intersect")) {
+        QString op = po.value(QStringLiteral("op")).toString(
+            po.value(QStringLiteral("operation")).toString()).trimmed().toLower();
+        if (op.isEmpty()) {
+            op = (pType == QLatin1String("boolean") || pType == QLatin1String("csg"))
+                ? QStringLiteral("subtract")
+                : pType;
+        }
+        AiParametric3dPartMesh acc;
+        QList<QJsonObject> tools;
+        if (po.contains(QStringLiteral("base")) && po.value(QStringLiteral("base")).isObject()) {
+            if (!buildPartRecursive(po.value(QStringLiteral("base")).toObject(), depth + 1, acc, errOut)) {
+                return false;
+            }
+            if (po.value(QStringLiteral("tool")).isObject()) tools.append(po.value(QStringLiteral("tool")).toObject());
+            if (po.value(QStringLiteral("cutter")).isObject()) tools.append(po.value(QStringLiteral("cutter")).toObject());
+            const QJsonArray arr = po.contains(QStringLiteral("tools"))
+                ? po.value(QStringLiteral("tools")).toArray()
+                : po.value(QStringLiteral("cutters")).toArray();
+            for (const QJsonValue &v : arr) {
+                if (v.isObject()) tools.append(v.toObject());
+            }
+        } else {
+            const QJsonArray ops = po.value(QStringLiteral("operands")).toArray();
+            if (ops.size() < 2) {
+                if (errOut) *errOut = QStringLiteral("CSG '%1' requires 'base'+'tool(s)' or at least 2 'operands'.").arg(op);
+                return false;
+            }
+            if (!ops.at(0).isObject() || !buildPartRecursive(ops.at(0).toObject(), depth + 1, acc, errOut)) {
+                return false;
+            }
+            for (int i = 1; i < ops.size(); ++i) {
+                if (!ops.at(i).isObject()) {
+                    if (errOut) *errOut = QStringLiteral("CSG operand[%1] must be an object.").arg(i);
+                    return false;
+                }
+                tools.append(ops.at(i).toObject());
+            }
+        }
+        if (tools.isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("CSG '%1' requires at least one tool/cutter operand.").arg(op);
+            return false;
+        }
+        // Preserve parent metadata if explicitly provided
+        acc.name = pm.name;
+        acc.material = pm.material;
+        acc.colorHex = pm.colorHex;
+        acc.ifcClass = pm.ifcClass;
+        for (const QJsonObject &toolObj : tools) {
+            AiParametric3dPartMesh toolMesh;
+            if (!buildPartRecursive(toolObj, depth + 1, toolMesh, errOut)) {
+                return false;
+            }
+            AiParametric3dPartMesh res;
+            if (!AiParametric3dEngine::csgBoolean(acc, toolMesh, op, res, errOut)) {
+                return false;
+            }
+            acc = std::move(res);
+        }
+        pm = std::move(acc);
+        ok = true;
+    } else if (pType == QLatin1String("shell")) {
+        const QJsonObject baseObj = po.contains(QStringLiteral("base"))
+            ? po.value(QStringLiteral("base")).toObject()
+            : po.value(QStringLiteral("part")).toObject();
+        if (baseObj.isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("shell requires 'base' or 'part' object.");
+            return false;
+        }
+        AiParametric3dPartMesh baseMesh;
+        if (!buildPartRecursive(baseObj, depth + 1, baseMesh, errOut)) return false;
+        const double thick = po.value(QStringLiteral("thickness")).toDouble(
+            po.value(QStringLiteral("wall_thickness")).toDouble(0.0));
+        const QString openFace = po.value(QStringLiteral("open_face")).toString();
+        if (!applyShellModifier(baseMesh, thick, openFace, errOut)) return false;
+        baseMesh.name = pm.name;
+        baseMesh.material = pm.material;
+        baseMesh.colorHex = pm.colorHex;
+        baseMesh.ifcClass = pm.ifcClass;
+        pm = std::move(baseMesh);
+        ok = true;
+    } else if (pType == QLatin1String("array_linear")) {
+        const QJsonObject srcObj = po.contains(QStringLiteral("source"))
+            ? po.value(QStringLiteral("source")).toObject()
+            : po.value(QStringLiteral("part")).toObject();
+        const int count = std::clamp(po.value(QStringLiteral("count")).toInt(0), 0, 128);
+        if (srcObj.isEmpty() || count <= 0) {
+            if (errOut) *errOut = QStringLiteral("array_linear requires 'source'/'part' and 'count' > 0.");
+            return false;
+        }
+        Vec3 step{0.0, 0.0, 0.0};
+        if (!readVec3(po.value(QStringLiteral("step")), step, step)) {
+            readVec3(po.value(QStringLiteral("offset")), step, step);
+        }
+        AiParametric3dPartMesh proto;
+        if (!buildPartRecursive(srcObj, depth + 1, proto, errOut)) return false;
+        pm.vertices.clear();
+        pm.triangles.clear();
+        for (int i = 0; i < count; ++i) {
+            AiParametric3dPartMesh inst = proto;
+            const Vec3 delta = vScale(step, static_cast<double>(i));
+            for (Vec3 &v : inst.vertices) v = vAdd(v, delta);
+            appendMesh(pm, inst);
+        }
+        ok = true;
+    } else if (pType == QLatin1String("array_circular")) {
+        const QJsonObject srcObj = po.contains(QStringLiteral("source"))
+            ? po.value(QStringLiteral("source")).toObject()
+            : po.value(QStringLiteral("part")).toObject();
+        const int count = std::clamp(po.value(QStringLiteral("count")).toInt(0), 0, 128);
+        if (srcObj.isEmpty() || count <= 0) {
+            if (errOut) *errOut = QStringLiteral("array_circular requires 'source'/'part' and 'count' > 0.");
+            return false;
+        }
+        const double radius = po.value(QStringLiteral("radius")).toDouble(0.0);
+        const double startDeg = po.value(QStringLiteral("start_angle_deg")).toDouble(0.0);
+        const double totalDeg = po.value(QStringLiteral("total_angle_deg")).toDouble(360.0);
+        const bool fullCircle = std::abs(std::abs(totalDeg) - 360.0) < 1e-3;
+        const bool rotateItems = po.value(QStringLiteral("rotate_items")).toBool(true);
+        const Vec3 axis = parseAxisVector(po.value(QStringLiteral("axis")), {0.0, 0.0, 1.0});
+        Vec3 center{0.0, 0.0, 0.0};
+        readVec3(po.value(QStringLiteral("center")), center, center);
+
+        AiParametric3dPartMesh proto;
+        if (!buildPartRecursive(srcObj, depth + 1, proto, errOut)) return false;
+        Vec3 u, v, w;
+        buildOrthoBasis(axis, u, v, w);
+        pm.vertices.clear();
+        pm.triangles.clear();
+        for (int i = 0; i < count; ++i) {
+            const double frac = (count == 1)
+                ? 0.0
+                : (fullCircle ? (static_cast<double>(i) / count) : (static_cast<double>(i) / (count - 1)));
+            const double angRad = (startDeg + totalDeg * frac) * (kPi / 180.0);
+            const double ca = std::cos(angRad);
+            const double sa = std::sin(angRad);
+            const Vec3 radOffset = vAdd(vScale(u, radius * ca), vScale(v, radius * sa));
+            AiParametric3dPartMesh inst = proto;
+            for (Vec3 &pt : inst.vertices) {
+                Vec3 local = pt;
+                if (rotateItems) {
+                    const double lx = vDot(local, u);
+                    const double ly = vDot(local, v);
+                    const double lz = vDot(local, w);
+                    const double rx = lx * ca - ly * sa;
+                    const double ry = lx * sa + ly * ca;
+                    local = vAdd(vAdd(vScale(u, rx), vScale(v, ry)), vScale(w, lz));
+                }
+                pt = vAdd(vAdd(center, radOffset), local);
+            }
+            appendMesh(pm, inst);
+        }
+        ok = true;
+    } else {
+        if (errOut) {
+            *errOut = QStringLiteral("Unsupported primitive type '%1' (supported: box, cylinder, cone, frustum, sphere, extrude, loft, revolve, mesh, boolean/union/subtract/intersect, shell, array_linear, array_circular).").arg(pType);
+        }
+    }
+    if (!ok) return false;
+
+    // Optional inline shell modifier
+    const double inlineShell = po.value(QStringLiteral("shell_thickness_mm")).toDouble(0.0);
+    if (inlineShell > 1e-4 && pType != QLatin1String("shell")) {
+        if (!applyShellModifier(pm, inlineShell, po.value(QStringLiteral("open_face")).toString(), errOut)) {
+            return false;
+        }
+    }
+
+    // Optional inline holes[] modifier (applied in part local coordinates before outer transforms)
+    if (po.contains(QStringLiteral("holes")) && po.value(QStringLiteral("holes")).isArray()) {
+        const QJsonArray holes = po.value(QStringLiteral("holes")).toArray();
+        for (int hi = 0; hi < holes.size(); ++hi) {
+            if (!holes.at(hi).isObject()) {
+                if (errOut) *errOut = QStringLiteral("holes[%1] must be an object.").arg(hi);
+                return false;
+            }
+            QString holeErr;
+            if (!applySingleHole(pm, holes.at(hi).toObject(), &holeErr)) {
+                if (errOut) *errOut = QStringLiteral("holes[%1]: %2").arg(hi).arg(holeErr);
+                return false;
+            }
+        }
+    }
+
+    applyPartTransforms(po, pm);
+    return true;
+}
+
 } // namespace
 
 QJsonObject AiParametric3dModel::toSummaryJson() const
@@ -1169,6 +2091,7 @@ QJsonObject AiParametric3dModel::toSummaryJson() const
             {QStringLiteral("triangles_count"), p.triangles.size()},
             {QStringLiteral("volume_mm3"), std::round(p.volumeMm3 * 100.0) * 0.01},
             {QStringLiteral("surface_area_mm2"), std::round(p.surfaceAreaMm2 * 100.0) * 0.01},
+            {QStringLiteral("is_manifold"), p.isManifold},
             {QStringLiteral("bbox_min_mm"), QJsonArray{p.bboxMin[0], p.bboxMin[1], p.bboxMin[2]}},
             {QStringLiteral("bbox_max_mm"), QJsonArray{p.bboxMax[0], p.bboxMax[1], p.bboxMax[2]}}
         });
@@ -1188,6 +2111,139 @@ QJsonObject AiParametric3dModel::toSummaryJson() const
         {QStringLiteral("bbox_min_mm"), QJsonArray{bboxMin[0], bboxMin[1], bboxMin[2]}},
         {QStringLiteral("bbox_max_mm"), QJsonArray{bboxMax[0], bboxMax[1], bboxMax[2]}}
     };
+}
+
+bool AiParametric3dEngine::isWatertightManifold(const AiParametric3dPartMesh &mesh)
+{
+    if (mesh.vertices.size() < 4 || mesh.triangles.size() < 4) return false;
+    AiParametric3dPartMesh clean = mesh;
+    weldAndCleanMesh(clean, kCsgWeldScale);
+    if (clean.triangles.size() < 4) return false;
+
+    QHash<quint64, int> dirEdges;
+    dirEdges.reserve(clean.triangles.size() * 3);
+    auto ekey = [](int a, int b) -> quint64 {
+        return (static_cast<quint64>(static_cast<quint32>(a)) << 32) |
+               static_cast<quint32>(b);
+    };
+    double signedVol6 = 0.0;
+    for (const auto &t : clean.triangles) {
+        dirEdges[ekey(t[0], t[1])] += 1;
+        dirEdges[ekey(t[1], t[2])] += 1;
+        dirEdges[ekey(t[2], t[0])] += 1;
+        const Vec3 &a = clean.vertices.at(t[0]);
+        const Vec3 &b = clean.vertices.at(t[1]);
+        const Vec3 &c = clean.vertices.at(t[2]);
+        signedVol6 += vDot(a, vCross(b, c));
+    }
+    if (signedVol6 <= 1e-6) return false;
+    for (auto it = dirEdges.constBegin(); it != dirEdges.constEnd(); ++it) {
+        if (it.value() != 1) return false;
+        const int a = static_cast<int>(it.key() >> 32);
+        const int b = static_cast<int>(it.key() & 0xffffffffu);
+        if (dirEdges.value(ekey(b, a), 0) != 1) return false;
+    }
+    return true;
+}
+
+bool AiParametric3dEngine::csgBoolean(const AiParametric3dPartMesh &aIn,
+                                      const AiParametric3dPartMesh &bIn,
+                                      const QString &opRaw,
+                                      AiParametric3dPartMesh &outMesh,
+                                      QString *errOut)
+{
+    const QString op = opRaw.trimmed().toLower();
+    if (op != QLatin1String("union") &&
+        op != QLatin1String("subtract") &&
+        op != QLatin1String("intersect")) {
+        if (errOut) {
+            *errOut = QStringLiteral("Unsupported CSG op '%1' (expected: union, subtract, intersect).").arg(opRaw);
+        }
+        return false;
+    }
+    if (aIn.triangles.isEmpty() || bIn.triangles.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("CSG operands must have non-empty triangle meshes.");
+        return false;
+    }
+
+    AiParametric3dPartMesh aMesh = aIn;
+    AiParametric3dPartMesh bMesh = bIn;
+    computeMeshMetrics(aMesh);
+    computeMeshMetrics(bMesh);
+
+    if (!bboxesOverlap(aMesh, bMesh, 1e-3)) {
+        if (op == QLatin1String("union")) {
+            outMesh = aMesh;
+            appendMesh(outMesh, bMesh);
+            weldAndCleanMesh(outMesh, kCsgWeldScale);
+            computeMeshMetrics(outMesh);
+            outMesh.isManifold = isWatertightManifold(outMesh);
+            return true;
+        }
+        if (op == QLatin1String("subtract")) {
+            outMesh = aMesh;
+            outMesh.isManifold = isWatertightManifold(outMesh);
+            return true;
+        }
+        if (errOut) *errOut = QStringLiteral("CSG intersect produced an empty solid (disjoint operands).");
+        return false;
+    }
+
+    const QList<CsgPoly> polysA = meshToCsgPolys(aMesh);
+    const QList<CsgPoly> polysB = meshToCsgPolys(bMesh);
+    if (polysA.isEmpty() || polysB.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("CSG operands contain no valid non-degenerate faces.");
+        return false;
+    }
+
+    CsgNode a;
+    CsgNode b;
+    a.build(polysA);
+    b.build(polysB);
+
+    if (op == QLatin1String("union")) {
+        a.clipTo(b);
+        b.clipTo(a);
+        b.invert();
+        b.clipTo(a);
+        b.invert();
+        QList<CsgPoly> all;
+        a.allPolygons(all);
+        b.allPolygons(all);
+        outMesh = csgPolysToMesh(all, aMesh);
+    } else if (op == QLatin1String("subtract")) {
+        a.invert();
+        a.clipTo(b);
+        b.clipTo(a);
+        b.invert();
+        b.clipTo(a);
+        b.invert();
+        QList<CsgPoly> all;
+        a.allPolygons(all);
+        b.allPolygons(all);
+        // Flip back to outward normals
+        for (CsgPoly &p : all) p.flip();
+        outMesh = csgPolysToMesh(all, aMesh);
+    } else { // intersect
+        a.invert();
+        b.clipTo(a);
+        b.invert();
+        a.clipTo(b);
+        b.clipTo(a);
+        QList<CsgPoly> all;
+        a.allPolygons(all);
+        b.allPolygons(all);
+        for (CsgPoly &p : all) p.flip();
+        outMesh = csgPolysToMesh(all, aMesh);
+    }
+
+    if (outMesh.triangles.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("CSG '%1' produced an empty solid.").arg(op);
+        return false;
+    }
+    computeMeshMetrics(outMesh);
+    outMesh.isManifold = isWatertightManifold(outMesh);
+    return true;
 }
 
 bool AiParametric3dEngine::buildFromJson(const QJsonObject &spec,
@@ -1211,36 +2267,16 @@ bool AiParametric3dEngine::buildFromJson(const QJsonObject &spec,
             return false;
         }
         const QJsonObject po = partsArr.at(i).toObject();
-        const QString pType = po.value(QStringLiteral("type")).toString().trimmed().toLower();
         AiParametric3dPartMesh pm;
         pm.name = po.value(QStringLiteral("name")).toString(QStringLiteral("Part_%1").arg(i + 1)).trimmed();
         if (pm.name.isEmpty()) pm.name = QStringLiteral("Part_%1").arg(i + 1);
-        pm.material = po.value(QStringLiteral("material")).toString(QStringLiteral("Default")).trimmed();
-        pm.colorHex = po.value(QStringLiteral("color")).toString(QStringLiteral("#8A96A3")).trimmed();
-        pm.ifcClass = po.value(QStringLiteral("ifc_class")).toString(QStringLiteral("IFCBUILDINGELEMENTPROXY")).trimmed().toUpper();
-        if (!pm.ifcClass.startsWith(QLatin1String("IFC"))) {
-            pm.ifcClass = QStringLiteral("IFCBUILDINGELEMENTPROXY");
-        }
 
-        bool ok = false;
         QString partErr;
-        if (pType == QLatin1String("box")) ok = buildBoxPrimitive(po, pm, &partErr);
-        else if (pType == QLatin1String("cylinder")) ok = buildCylinderOrFrustum(po, false, pm, &partErr);
-        else if (pType == QLatin1String("cone") || pType == QLatin1String("frustum")) ok = buildCylinderOrFrustum(po, true, pm, &partErr);
-        else if (pType == QLatin1String("sphere")) ok = buildSpherePrimitive(po, pm, &partErr);
-        else if (pType == QLatin1String("extrude")) ok = buildExtrudePrimitive(po, pm, &partErr);
-        else if (pType == QLatin1String("loft")) ok = buildLoftPrimitive(po, pm, &partErr);
-        else if (pType == QLatin1String("revolve")) ok = buildRevolvePrimitive(po, pm, &partErr);
-        else if (pType == QLatin1String("mesh")) ok = buildMeshPrimitive(po, pm, &partErr);
-        else {
-            partErr = QStringLiteral("Unsupported primitive type '%1' (supported: box, cylinder, cone, frustum, sphere, extrude, loft, revolve, mesh).").arg(pType);
-        }
-        if (!ok) {
+        if (!buildPartRecursive(po, 0, pm, &partErr)) {
             if (errOut) *errOut = QStringLiteral("parts[%1] ('%2'): %3").arg(i).arg(pm.name, partErr);
             return false;
         }
 
-        applyPartTransforms(po, pm);
         for (const Vec3 &v : pm.vertices) {
             if (!isFiniteVec3(v)) {
                 if (errOut) *errOut = QStringLiteral("parts[%1] ('%2') produced non-finite coordinates.").arg(i).arg(pm.name);
@@ -1253,6 +2289,7 @@ bool AiParametric3dEngine::buildFromJson(const QJsonObject &spec,
         }
 
         computeMeshMetrics(pm);
+        pm.isManifold = isWatertightManifold(pm);
         if (!hasBounds) {
             for (int k = 0; k < 3; ++k) { outModel.bboxMin[k] = pm.bboxMin[k]; outModel.bboxMax[k] = pm.bboxMax[k]; }
             hasBounds = true;

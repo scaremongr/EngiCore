@@ -10045,6 +10045,10 @@ QJsonObject AiCadOfficeEngine::buildCad3d(const QJsonObject &args)
             slOpts.requestedScaleDenom = scaleDenom;
             slOpts.projectName = rawName;
             slOpts.projectCode = args.value(QStringLiteral("project_code")).toString().trimmed();
+            if (args.contains(QStringLiteral("include_hidden_lines")) && !args.value(QStringLiteral("include_hidden_lines")).isNull()) {
+                slOpts.hasIncludeHiddenLines = true;
+                slOpts.includeHiddenLines = args.value(QStringLiteral("include_hidden_lines")).toBool(true);
+            }
             AiIfcSliceResult slRes;
             if (AiIfc2dSlicer::sliceIfcToDwg(ifcPath, dwgPath, slOpts, slRes, true) && slRes.ok) {
                 resObj.insert(QStringLiteral("dwg_path"), QDir::toNativeSeparators(slRes.dwgPath));

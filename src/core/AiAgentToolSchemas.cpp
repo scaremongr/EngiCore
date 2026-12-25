@@ -1271,6 +1271,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"project_code", propString("Optional title block code.")},
             {"project_name", propString("Optional project name.")},
             {"stage", propString("Optional stage (e.g. 'П' or 'РД').")},
+            {"include_hidden_lines", propBool("Enable dashed hidden edges via geometric 3D HLR on layer IR_Невидимые (default: auto — true for compact mechanical parts/details, false for architectural facades).")},
             {"also_render_preview", propBool("Render sheet PNG preview via AiDwgCore (default true).")}
         },
         {"file_path"}));
@@ -1295,13 +1296,13 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "build_cad_3d",
-        "Universal dual-tier 3D CAD builder with guaranteed 3D->2D synchronization (Single Source of Truth). mode='capabilities' inspects native engine + optional external B-Rep kernels (FreeCADCmd, CadQuery, build123d, OCCT CLI). mode='build_parametric' (pure C++20, zero external deps, mm units) builds arbitrary mechanical/industrial solids from parts[] primitives (box w/ chamfer, cylinder w/ bevel, cone/frustum, sphere, extrude w/ fillet/taper/bevel, loft w/ variable cross-sections & sharp edge/apex support, revolve, mesh) and exports IFC4 + STL/OBJ + synchronized 2D DWG views + 3D Vision PNGs in one call. mode='execute_script' runs a Python B-Rep script via FreeCADCmd/CadQuery/build123d when installed and exports STEP/STL/IFC4 + synchronized 2D DWG + PNGs.",
+        "Universal dual-tier 3D CAD builder with guaranteed 3D->2D synchronization (Single Source of Truth). mode='capabilities' inspects native engine + optional external B-Rep kernels (FreeCADCmd, CadQuery, build123d, OCCT CLI). mode='build_parametric' (pure C++20, zero external deps, mm units) builds arbitrary mechanical/industrial solids from parts[] primitives (box w/ chamfer, cylinder w/ bevel, cone/frustum, sphere, extrude w/ fillet/taper/bevel, loft w/ variable cross-sections & sharp edge/apex support, revolve, mesh) plus watertight BSP CSG booleans (boolean/union/subtract/intersect), hole modifiers (through/blind/chamfer/counterbore), shell, and linear/circular 3D arrays, exporting IFC4 + STL/OBJ + synchronized 2D DWG views with 3D HLR hidden lines + 3D Vision PNGs in one call. mode='execute_script' runs a Python B-Rep script via FreeCADCmd/CadQuery/build123d when installed and exports STEP/STL/IFC4 + synchronized 2D DWG + PNGs.",
         false, "bim",
         QJsonObject{
             {"mode", propEnum("Operation mode: capabilities, build_parametric (native C++20), or execute_script (external FreeCAD/CadQuery/build123d B-Rep).",
                               {QStringLiteral("capabilities"), QStringLiteral("build_parametric"), QStringLiteral("execute_script")})},
             {"name", propString("Model base name used for output filenames (default 'model_3d').")},
-            {"parts", propArray("For mode='build_parametric': array of part objects {name, type: box|cylinder|cone|frustum|sphere|extrude|loft|revolve|mesh, material?, color? (#RRGGBB), ifc_class?, translate?: [x,y,z], rotate_deg?: [rx,ry,rz], scale?: [sx,sy,sz], mirror?: 'x'|'y'|'z', ...primitive params} in millimeters.",
+            {"parts", propArray("For mode='build_parametric': array of part objects {name, type: box|cylinder|cone|frustum|sphere|extrude|loft|revolve|mesh|boolean|union|subtract|intersect|shell|array_linear|array_circular, material?, color? (#RRGGBB), ifc_class?, holes?: [{position|center, diameter|radius, depth?, axis?, chamfer?, counterbore_diameter?, counterbore_depth?}], shell_thickness_mm?, open_face?, translate?: [x,y,z], rotate_deg?: [rx,ry,rz], scale?: [sx,sy,sz], mirror?: 'x'|'y'|'z', ...primitive/CSG params} in millimeters.",
                                 propObjectItems(QJsonObject{{"name", itemStr()}, {"type", itemStr()}, {"material", itemStr()}, {"color", itemStr()}}))},
             {"script", propString("For mode='execute_script': Python script assigning RESULT_SHAPE (or EXPORT_PARTS=[(name, shape), ...]) in FreeCAD/CadQuery/build123d.")},
             {"output_dir", propString("Target directory for generated files (.ifc, .stl, .obj, .step, .dwg, views_3d/*.png). Auto-generated in temp dir if omitted.")},
@@ -1310,6 +1311,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"export_step", propBool("Export STEP in execute_script mode (default true).")},
             {"export_dwg", propBool("Automatically project synchronized 2D DWG drawing from the 3D model (default true).")},
             {"dwg_views", propStringArray("2D projection views for synchronized DWG (default ['front', 'top', 'right']).")},
+            {"include_hidden_lines", propBool("Render dashed hidden edges via geometric 3D HLR on layer IR_Невидимые (default true for mechanical parts).")},
             {"render_views", propStringArray("3D Vision PNG views (default ['iso_sw', 'front', 'top', 'right']; pass [] to skip).")},
             {"layout_mode", propEnum("DWG sheet layout mode (default 'single_sheet').", {"single_sheet", "multi_sheet"})},
             {"standards_profile", propString("Drafting profile ('RU_GOST', 'ISO_5457', 'ASME_Y14', 'UNIVERSAL'; 'ISO_GENERIC' accepted as alias; default 'RU_GOST').")},

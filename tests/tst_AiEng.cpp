@@ -68,6 +68,7 @@ private slots:
     void testBuildCad3dParametricAndScriptAdapters();
     void testW312EngineeringSolverLinearRootUnitsAndSandbox();
     void testW313NormativeCalcsAndEngineeringToolWiring();
+    void testW317Native3dCsgHlrSlabOpeningsAndHipRoof();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -1352,7 +1353,7 @@ void tst_AiEng::testBim3d01IfcBuilderFromTwinAuditGeometryAndClashRoundtrip()
     QVERIFY(QFileInfo::exists(ifcPath) && QFileInfo(ifcPath).size() > 2048);
     QCOMPARE(buildRes.storeyCount, 2);
     QCOMPARE(buildRes.wallCount, 9);
-    QCOMPARE(buildRes.openingVoidCount, 3);
+    QCOMPARE(buildRes.openingVoidCount, 4); // 2 windows + 1 door + 1 upper floor slab stair shaft opening
     QCOMPARE(buildRes.windowCount, 2);
     QCOMPARE(buildRes.doorCount, 1);
     QCOMPARE(buildRes.stairCount, 1);
@@ -3859,6 +3860,326 @@ void tst_AiEng::testW313NormativeCalcsAndEngineeringToolWiring()
         trustedCtx);
     QVERIFY2(linkOk.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(linkOk).toJson(QJsonDocument::Compact)));
     QCOMPARE(linkOk.value(QStringLiteral("result")).toObject().value(QStringLiteral("reconciliation")).toObject().value(QStringLiteral("mismatch_count")).toInt(), 1);
+}
+
+void tst_AiEng::testW317Native3dCsgHlrSlabOpeningsAndHipRoof()
+{
+    QString exeErr, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &exeErr), qPrintable(exeErr));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Negative CSG tests (invalid op, disjoint intersect, excessive shell thickness)
+    {
+        AiParametric3dModel badM;
+        QString badErr;
+        const QJsonObject badOpSpec{
+            {QStringLiteral("name"), QStringLiteral("bad_op")},
+            {QStringLiteral("parts"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("B1")},
+                    {QStringLiteral("type"), QStringLiteral("boolean")},
+                    {QStringLiteral("op"), QStringLiteral("xor_invalid")},
+                    {QStringLiteral("base"), QJsonObject{{QStringLiteral("type"), QStringLiteral("box")}, {QStringLiteral("size"), QJsonArray{20, 20, 20}}}},
+                    {QStringLiteral("tool"), QJsonObject{{QStringLiteral("type"), QStringLiteral("box")}, {QStringLiteral("size"), QJsonArray{10, 10, 10}}}}
+                }
+            }}
+        };
+        QVERIFY(!AiParametric3dEngine::buildFromJson(badOpSpec, badM, &badErr));
+        QVERIFY(!badErr.isEmpty());
+
+        badErr.clear();
+        const QJsonObject disjointSpec{
+            {QStringLiteral("name"), QStringLiteral("disjoint")},
+            {QStringLiteral("parts"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("D1")},
+                    {QStringLiteral("type"), QStringLiteral("intersect")},
+                    {QStringLiteral("base"), QJsonObject{{QStringLiteral("type"), QStringLiteral("box")}, {QStringLiteral("size"), QJsonArray{10, 10, 10}}}},
+                    {QStringLiteral("tool"), QJsonObject{{QStringLiteral("type"), QStringLiteral("box")}, {QStringLiteral("size"), QJsonArray{10, 10, 10}}, {QStringLiteral("translate"), QJsonArray{100, 0, 0}}}}
+                }
+            }}
+        };
+        QVERIFY(!AiParametric3dEngine::buildFromJson(disjointSpec, badM, &badErr));
+        QVERIFY(badErr.contains(QLatin1String("empty"), Qt::CaseInsensitive));
+
+        badErr.clear();
+        const QJsonObject badShellSpec{
+            {QStringLiteral("name"), QStringLiteral("bad_shell")},
+            {QStringLiteral("parts"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("S1")},
+                    {QStringLiteral("type"), QStringLiteral("shell")},
+                    {QStringLiteral("thickness"), 15.0},
+                    {QStringLiteral("base"), QJsonObject{{QStringLiteral("type"), QStringLiteral("box")}, {QStringLiteral("size"), QJsonArray{20, 20, 20}}}}
+                }
+            }}
+        };
+        QVERIFY(!AiParametric3dEngine::buildFromJson(badShellSpec, badM, &badErr));
+        QVERIFY(!badErr.isEmpty());
+    }
+
+    // 2. Flange with hub + central bore + 6 circular bolt holes via native CSG subtract/union/array_circular
+    constexpr double kPi = 3.14159265358979323846;
+    const double rFlange = 60.0, hFlange = 12.0;
+    const double rHub = 30.0, hHub = 28.0; // hub extends z=[12..40]
+    const double rBore = 16.0;
+    const double rBolt = 5.0, rPcd = 45.0;
+    const QJsonObject flangeSpec{
+        {QStringLiteral("name"), QStringLiteral("flange_w317")},
+        {QStringLiteral("parts"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("FlangeBody")},
+                {QStringLiteral("type"), QStringLiteral("subtract")},
+                {QStringLiteral("ifc_class"), QStringLiteral("IFCMECHANICALFASTENER")},
+                {QStringLiteral("base"), QJsonObject{
+                    {QStringLiteral("type"), QStringLiteral("union")},
+                    {QStringLiteral("base"), QJsonObject{
+                        {QStringLiteral("type"), QStringLiteral("cylinder")},
+                        {QStringLiteral("radius"), rFlange},
+                        {QStringLiteral("height"), hFlange},
+                        {QStringLiteral("segments"), 20}
+                    }},
+                    {QStringLiteral("tool"), QJsonObject{
+                        {QStringLiteral("type"), QStringLiteral("cylinder")},
+                        {QStringLiteral("radius"), rHub},
+                        {QStringLiteral("height"), hHub},
+                        {QStringLiteral("segments"), 18},
+                        {QStringLiteral("translate"), QJsonArray{0.0, 0.0, hFlange}}
+                    }}
+                }},
+                {QStringLiteral("tools"), QJsonArray{
+                    QJsonObject{
+                        {QStringLiteral("type"), QStringLiteral("cylinder")},
+                        {QStringLiteral("radius"), rBore},
+                        {QStringLiteral("height"), hFlange + hHub + 10.0},
+                        {QStringLiteral("segments"), 16},
+                        {QStringLiteral("translate"), QJsonArray{0.0, 0.0, -5.0}}
+                    },
+                    QJsonObject{
+                        {QStringLiteral("type"), QStringLiteral("array_circular")},
+                        {QStringLiteral("count"), 6},
+                        {QStringLiteral("radius"), rPcd},
+                        {QStringLiteral("source"), QJsonObject{
+                            {QStringLiteral("type"), QStringLiteral("cylinder")},
+                            {QStringLiteral("radius"), rBolt},
+                            {QStringLiteral("height"), hFlange + 10.0},
+                            {QStringLiteral("segments"), 12},
+                            {QStringLiteral("translate"), QJsonArray{0.0, 0.0, -5.0}}
+                        }}
+                    }
+                }}
+            }
+        }}
+    };
+
+    AiParametric3dModel flangeModel;
+    QString err;
+    QElapsedTimer tmr;
+    tmr.start();
+    QVERIFY2(AiParametric3dEngine::buildFromJson(flangeSpec, flangeModel, &err), qPrintable(err));
+    QVERIFY2(tmr.elapsed() < 15000, qPrintable(QStringLiteral("Flange CSG took %1 ms").arg(tmr.elapsed())));
+    QCOMPARE(flangeModel.parts.size(), 1);
+    const AiParametric3dPartMesh &flange = flangeModel.parts.first();
+    const double exactVol = kPi * rFlange * rFlange * hFlange
+                          + kPi * rHub * rHub * hHub
+                          - kPi * rBore * rBore * (hFlange + hHub)
+                          - 6.0 * kPi * rBolt * rBolt * hFlange;
+    // Allow small faceted cylinder approximation tolerance (<6%)
+    QVERIFY2(std::abs(flange.volumeMm3 - exactVol) / exactVol < 0.06,
+             qPrintable(QStringLiteral("vol=%1 expected=%2").arg(flange.volumeMm3).arg(exactVol)));
+    QVERIFY2(flange.isManifold, "Flange CSG output must be a watertight manifold");
+
+    // Inline holes[] + chamfer and shell sanity check
+    const QJsonObject blockHoleSpec{
+        {QStringLiteral("name"), QStringLiteral("block_hole")},
+        {QStringLiteral("parts"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Block")},
+                {QStringLiteral("type"), QStringLiteral("box")},
+                {QStringLiteral("size"), QJsonArray{60.0, 40.0, 20.0}},
+                {QStringLiteral("center"), true},
+                {QStringLiteral("holes"), QJsonArray{
+                    QJsonObject{
+                        {QStringLiteral("center"), QJsonArray{0.0, 0.0, 0.0}},
+                        {QStringLiteral("diameter"), 12.0},
+                        {QStringLiteral("chamfer"), 1.5},
+                        {QStringLiteral("segments"), 16}
+                    }
+                }}
+            },
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("OpenBox")},
+                {QStringLiteral("type"), QStringLiteral("shell")},
+                {QStringLiteral("thickness"), 2.0},
+                {QStringLiteral("open_face"), QStringLiteral("+z")},
+                {QStringLiteral("base"), QJsonObject{
+                    {QStringLiteral("type"), QStringLiteral("box")},
+                    {QStringLiteral("size"), QJsonArray{40.0, 30.0, 20.0}}
+                }}
+            }
+        }}
+    };
+    AiParametric3dModel bhModel;
+    QVERIFY2(AiParametric3dEngine::buildFromJson(blockHoleSpec, bhModel, &err), qPrintable(err));
+    QCOMPARE(bhModel.parts.size(), 2);
+    QVERIFY(bhModel.parts.at(0).volumeMm3 < 60.0 * 40.0 * 20.0 - 1500.0);
+    QVERIFY(bhModel.parts.at(0).isManifold);
+    const double expectedShellVol = 40.0 * 30.0 * 20.0 - 36.0 * 26.0 * 18.0;
+    QVERIFY2(std::abs(bhModel.parts.at(1).volumeMm3 - expectedShellVol) < 50.0,
+             qPrintable(QStringLiteral("shell vol=%1 expected=%2").arg(bhModel.parts.at(1).volumeMm3).arg(expectedShellVol)));
+
+    // Export flange to IFC4 and slice 3 views with HLR on vs off
+    const QString flangeIfc = QDir(tmp.path()).filePath(QStringLiteral("flange.ifc"));
+    QVERIFY2(AiParametric3dEngine::exportIfc4(flangeModel, flangeIfc, &err), qPrintable(err));
+
+    AiIfcSliceOptions hlrOnOpts;
+    hlrOnOpts.views = {QStringLiteral("front"), QStringLiteral("top"), QStringLiteral("right")};
+    hlrOnOpts.hasIncludeHiddenLines = true;
+    hlrOnOpts.includeHiddenLines = true;
+    hlrOnOpts.layoutMode = QStringLiteral("single_sheet");
+    AiIfcSliceResult hlrOnRes;
+    const QString hlrDwg = QDir(tmp.path()).filePath(QStringLiteral("flange_hlr.dwg"));
+    QVERIFY2(AiIfc2dSlicer::sliceIfcToDwg(flangeIfc, hlrDwg, hlrOnOpts, hlrOnRes, false), qPrintable(hlrOnRes.error));
+    QVERIFY(QFileInfo::exists(hlrDwg));
+
+    int hiddenCountOn = 0;
+    int dashedCountOn = 0;
+    int visibleCountOn = 0;
+    for (const AiTwinProjectedView &vs : hlrOnRes.bundle.views) {
+        for (const AiLayoutSpecialElement2d &sp : vs.scene.specialElements) {
+            if (sp.layer == QStringLiteral("IR_Невидимые")) {
+                hiddenCountOn++;
+                if (sp.props.value(QStringLiteral("linetype")).toString() == QLatin1String("DASHED")) {
+                    dashedCountOn++;
+                }
+            } else {
+                visibleCountOn++;
+            }
+        }
+    }
+    QVERIFY2(visibleCountOn > 20, qPrintable(QStringLiteral("visible=%1").arg(visibleCountOn)));
+    QVERIFY2(hiddenCountOn > 0 && dashedCountOn == hiddenCountOn,
+             qPrintable(QStringLiteral("hidden=%1 dashed=%2").arg(hiddenCountOn).arg(dashedCountOn)));
+
+    AiIfcSliceOptions hlrOffOpts = hlrOnOpts;
+    hlrOffOpts.hasIncludeHiddenLines = true;
+    hlrOffOpts.includeHiddenLines = false;
+    AiIfcSliceResult hlrOffRes;
+    QVERIFY2(AiIfc2dSlicer::sliceIfcToBundle(flangeIfc, hlrOffOpts, hlrOffRes), qPrintable(hlrOffRes.error));
+    int hiddenCountOff = 0;
+    for (const AiTwinProjectedView &vs : hlrOffRes.bundle.views) {
+        for (const AiLayoutSpecialElement2d &sp : vs.scene.specialElements) {
+            if (sp.layer == QStringLiteral("IR_Невидимые")) hiddenCountOff++;
+        }
+    }
+    QCOMPARE(hiddenCountOff, 0);
+
+    // 3. 2-storey building IR with stair shaft opening in upper IFCSLAB + true 4-slope hip roof
+    AiBuildingIr ir;
+    ir.project.code = QStringLiteral("W317-HIP");
+    ir.project.name = QStringLiteral("W317 Test House");
+    ir.grid.x = {{QStringLiteral("1"), 0.0}, {QStringLiteral("2"), 8000.0}};
+    ir.grid.y = {{QStringLiteral("A"), 0.0}, {QStringLiteral("B"), 6000.0}};
+    AiBuildingLevel l1;
+    l1.id = QStringLiteral("L1"); l1.elevationMm = 0.0; l1.clearHeightMm = 2800.0; l1.slabThicknessMm = 200.0;
+    AiBuildingLevel l2;
+    l2.id = QStringLiteral("L2"); l2.elevationMm = 3000.0; l2.clearHeightMm = 2800.0; l2.slabThicknessMm = 200.0;
+    ir.levels = {l1, l2};
+    AiWallType wtExt; wtExt.id = QStringLiteral("EXT"); wtExt.thicknessMm = 300.0; wtExt.loadBearing = true;
+    AiWallType wtInt; wtInt.id = QStringLiteral("INT"); wtInt.thicknessMm = 200.0; wtInt.loadBearing = false;
+    ir.wallTypes = {wtExt, wtInt};
+
+    auto makeAnchor = [](const QString &ax, const QString &ay, double dx = 0.0, double dy = 0.0) {
+        AiAxisAnchor a;
+        a.axisX = ax; a.axisY = ay;
+        if (dx != 0.0) { a.dxMm = dx; a.hasDx = true; }
+        if (dy != 0.0) { a.dyMm = dy; a.hasDy = true; }
+        return a;
+    };
+    AiBuildingWall w1; w1.id = QStringLiteral("W1"); w1.level = QStringLiteral("L1"); w1.type = QStringLiteral("EXT");
+    w1.from = makeAnchor(QStringLiteral("1"), QStringLiteral("A")); w1.to = makeAnchor(QStringLiteral("2"), QStringLiteral("A"));
+    AiBuildingWall w2 = w1; w2.id = QStringLiteral("W2"); w2.from = makeAnchor(QStringLiteral("2"), QStringLiteral("A")); w2.to = makeAnchor(QStringLiteral("2"), QStringLiteral("B"));
+    AiBuildingWall w3 = w1; w3.id = QStringLiteral("W3"); w3.from = makeAnchor(QStringLiteral("2"), QStringLiteral("B")); w3.to = makeAnchor(QStringLiteral("1"), QStringLiteral("B"));
+    AiBuildingWall w4 = w1; w4.id = QStringLiteral("W4"); w4.from = makeAnchor(QStringLiteral("1"), QStringLiteral("B")); w4.to = makeAnchor(QStringLiteral("1"), QStringLiteral("A"));
+    // Angled interior wall with door opening (45 deg)
+    AiBuildingWall wAng; wAng.id = QStringLiteral("W_ANG"); wAng.level = QStringLiteral("L1"); wAng.type = QStringLiteral("INT");
+    wAng.from = makeAnchor(QStringLiteral("1"), QStringLiteral("A"), 1000.0, 1000.0);
+    wAng.to = makeAnchor(QStringLiteral("1"), QStringLiteral("A"), 5000.0, 5000.0);
+    ir.walls = {w1, w2, w3, w4, wAng};
+    AiBuildingOpening opDoor;
+    opDoor.id = QStringLiteral("D_ANG"); opDoor.hostWallId = QStringLiteral("W_ANG");
+    opDoor.kind = QStringLiteral("door"); opDoor.offsetMm = 1500.0;
+    opDoor.widthMm = 900.0; opDoor.heightMm = 2100.0; opDoor.sillMm = 0.0;
+    ir.openings = {opDoor};
+    AiBuildingWall wL2 = w1; wL2.id = QStringLiteral("W1_L2"); wL2.level = QStringLiteral("L2");
+    AiBuildingWall wL2b = w2; wL2b.id = QStringLiteral("W2_L2"); wL2b.level = QStringLiteral("L2");
+    AiBuildingWall wL2c = w3; wL2c.id = QStringLiteral("W3_L2"); wL2c.level = QStringLiteral("L2");
+    AiBuildingWall wL2d = w4; wL2d.id = QStringLiteral("W4_L2"); wL2d.level = QStringLiteral("L2");
+    ir.walls.append({wL2, wL2b, wL2c, wL2d});
+    AiBuildingShaft stair;
+    stair.id = QStringLiteral("STAIR1"); stair.kind = QStringLiteral("stair");
+    stair.anchor = makeAnchor(QStringLiteral("1"), QStringLiteral("A"), 2000.0, 2000.0);
+    stair.widthMm = 2000.0; stair.depthMm = 2500.0; // 2.0m x 2.5m = 5.0 m2
+    stair.levels = {QStringLiteral("L1"), QStringLiteral("L2")};
+    ir.shafts = {stair};
+    ir.roof.present = true;
+    ir.roof.baseLevel = QStringLiteral("L2");
+    ir.roof.type = QStringLiteral("Hip");
+    ir.roof.ridgeAxis = QStringLiteral("x");
+    ir.roof.overhangMm = 500.0;
+    ir.roof.ridgeElevationMm = 8000.0; // roofH = 2.0m above top of L2 walls (6.0m)
+
+    const QString bldgIfc = QDir(tmp.path()).filePath(QStringLiteral("house_hip_w317.ifc"));
+    AiIfcBuildOptions buildOpts;
+    buildOpts.schema = QStringLiteral("IFC4");
+    buildOpts.outputPath = bldgIfc;
+    buildOpts.failOnValidationErrors = false;
+    AiIfcBuildResult buildRes;
+    QVERIFY2(AiIfcBuilder::buildFromBuildingIr(ir, buildOpts, buildRes), qPrintable(buildRes.error));
+    QVERIFY(buildRes.openingVoidCount >= 2); // angled door + upper slab stair opening
+
+    QFile rf(bldgIfc);
+    QVERIFY(rf.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString stepText = QString::fromUtf8(rf.readAll());
+    QVERIFY(stepText.contains(QLatin1String(".HIP_ROOF.")));
+    QVERIFY(stepText.contains(QLatin1String("IFCTRIANGULATEDFACESET")));
+    QVERIFY(stepText.contains(QLatin1String("SlabOpening")));
+
+    // Check IFC geometry provider extracts both slab opening cut + surfaceFaces and hip roof faces
+    const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(bldgIfc);
+    QVERIFY2(idx.isOk(), qPrintable(idx.diagnostics().errorMessage));
+    const AiIfcGeometryProviderReport geomRep = AiIfcGeometryProvider::extractFromIfcFile(bldgIfc, idx);
+    QVERIFY2(geomRep.ok, qPrintable(geomRep.errorMessage));
+    bool foundVoidedSlab = false;
+    bool foundHipRoofMesh = false;
+    bool foundAngledWallOpeningFaces = false;
+    for (const AiIfcElementGeometry &g : geomRep.geometries) {
+        if (g.ifcClass == QLatin1String("IFCSLAB") && !g.openings.isEmpty()) {
+            foundVoidedSlab = true;
+            QVERIFY(!g.openings.first().surfaceFaces.isEmpty());
+        }
+        if (g.ifcClass == QLatin1String("IFCROOF") && g.surfaceFaces.size() >= 6) {
+            foundHipRoofMesh = true;
+        }
+        if (g.ifcClass == QLatin1String("IFCWALL") && g.name.contains(QLatin1String("W_ANG")) && !g.openings.isEmpty()) {
+            foundAngledWallOpeningFaces = !g.openings.first().surfaceFaces.isEmpty();
+        }
+    }
+    QVERIFY(foundVoidedSlab);
+    QVERIFY(foundHipRoofMesh);
+    QVERIFY(foundAngledWallOpeningFaces);
+
+    // Render 3D scene headlessly (exercises local-frame angled wall cut + slab opening cut)
+    AiIfc3dScene scene;
+    QVERIFY2(scene.loadFromIfcFile(bldgIfc, &err), qPrintable(err));
+    AiIfc3dRenderOptions rOpts;
+    rOpts.widthPx = 640;
+    rOpts.heightPx = 480;
+    rOpts.camera = AiIfc3dCamera::fromPreset(QStringLiteral("iso_sw"));
+    const QImage img = scene.render(rOpts);
+    QVERIFY(!img.isNull() && img.width() == 640 && img.height() == 480);
 }
 
 QTEST_MAIN(tst_AiEng)

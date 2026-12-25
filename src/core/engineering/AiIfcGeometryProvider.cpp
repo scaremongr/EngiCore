@@ -1645,10 +1645,12 @@ AiIfcGeometryProviderReport AiIfcGeometryProvider::extractFromIfcFile(const QStr
             AiAabb3d openBox;
             QString openGid;
             const auto oIdxIt = report.stepIdToGeomIndex.constFind(openStepId);
+            QList<AiFace3d> openFaces;
             if (oIdxIt != report.stepIdToGeomIndex.constEnd()) {
                 const AiIfcElementGeometry& openGeom = report.geometries.at(oIdxIt.value());
                 openBox = openGeom.worldBounds;
                 openGid = openGeom.address.globalId;
+                openFaces = openGeom.surfaceFaces;
             } else {
                 const auto oEntIt = ents.constFind(openStepId);
                 if (oEntIt != ents.constEnd()) {
@@ -1662,6 +1664,7 @@ AiIfcGeometryProviderReport AiIfcGeometryProvider::extractFromIfcFile(const QStr
                     AiIfcElementGeometry tempOpen;
                     extractEntityShapeFromRaw(ents, openStepId, openMat, scaleToM, tempOpen);
                     openBox = tempOpen.worldBounds;
+                    openFaces = std::move(tempOpen.surfaceFaces);
                 }
             }
             if (!openBox.valid) {
@@ -1676,7 +1679,8 @@ AiIfcGeometryProviderReport AiIfcGeometryProvider::extractFromIfcFile(const QStr
                 openStepId,
                 openGid,
                 openBox,
-                cutVol
+                cutVol,
+                std::move(openFaces)
             });
             host.openingsVolumeM3 += cutVol;
         }

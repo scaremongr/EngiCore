@@ -25,6 +25,8 @@ struct AICORE_EXPORT AiIfcSliceOptions
     QString projectCode;
     QString projectName;
     QString stage = QStringLiteral("П");
+    bool hasIncludeHiddenLines = false; // false => auto (true for mechanical parts/details, false for AEC facades)
+    bool includeHiddenLines = false;
 };
 
 struct AICORE_EXPORT AiIfcSliceResult
