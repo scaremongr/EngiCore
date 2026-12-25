@@ -509,6 +509,8 @@ function Test-AiCoreConfiguration {
     if ($Ui -eq 'ON') {
         $wave4Slots += 'testS201LiveChatDefaultCoreRunnerDelegateQuotaAndHonesty'
         $wave4Slots += 'testS202PlanStagingConsolidationLocalAndEdmsHostProvider'
+        $wave4Slots += 'testS206PlanReviewVisualBeforeAfterTwinEdmsAndSchemaLint'
+        $wave4Slots += 'testS206AutonomousTurnFileRollbackByteForByteAndModelContext'
     }
     $wave4Log = Join-Path $logs "${BuildDir}_wave4.txt"
     $wave4Program = Join-Path $build 'bin\Release\AiCoreWave4Tests.exe'

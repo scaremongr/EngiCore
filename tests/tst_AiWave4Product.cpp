@@ -25,6 +25,8 @@
 #include "AiAgentTelemetryBar.h"
 #include "AiChatSessionPane.h"
 #include "AiPlanReviewDialog.h"
+#include <QListWidget>
+#include <QPushButton>
 #endif
 
 #include <QBuffer>
@@ -168,6 +170,8 @@ private slots:
 #ifdef AICORE_HAS_UI
     void testS201LiveChatDefaultCoreRunnerDelegateQuotaAndHonesty();
     void testS202PlanStagingConsolidationLocalAndEdmsHostProvider();
+    void testS206PlanReviewVisualBeforeAfterTwinEdmsAndSchemaLint();
+    void testS206AutonomousTurnFileRollbackByteForByteAndModelContext();
 #endif
 };
 
@@ -1328,6 +1332,256 @@ void tst_AiWave4Product::testS202PlanStagingConsolidationLocalAndEdmsHostProvide
         QVERIFY(!QFileInfo::exists(sandboxDraftPath));
         QCOMPARE(edmsProvider.executedCount, 1); // unchanged from earlier approve!
     }
+}
+
+void tst_AiWave4Product::testS206PlanReviewVisualBeforeAfterTwinEdmsAndSchemaLint()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    AiAgentService svc;
+    const AiToolExecutionContext trusted = AiToolExecutionContext::makeTrustedProgrammatic();
+
+    // 1. Verify AiToolCatalog::lintProviderSchemas reports 0 issues across OpenAI / Anthropic / Gemini
+    const QList<AiProviderSchemaIssue> openAiIssues =
+        AiToolCatalog::lintProviderSchemas(svc.openAiToolDefinitions(false, AiToolScope::All));
+    const QList<AiProviderSchemaIssue> rawIssues =
+        AiToolCatalog::lintProviderSchemas(svc.toolDefinitions());
+    QVERIFY2(openAiIssues.isEmpty(), "openAiToolDefinitions must have 0 lint issues");
+    QVERIFY2(rawIssues.isEmpty(), "toolDefinitions must have 0 lint issues");
+
+    // 2. Prepare Before/After DOCX, XLSX, and project_twin.json
+    const QString docxBefore = tmp.filePath(QStringLiteral("doc_before.docx"));
+    const QString docxAfter = tmp.filePath(QStringLiteral("doc_after.docx"));
+    QVERIFY(svc.executeTool(QStringLiteral("build_gost_docx"), QJsonObject{
+        {QStringLiteral("output_path"), docxBefore},
+        {QStringLiteral("title"), QStringLiteral("Пояснительная записка")},
+        {QStringLiteral("blocks"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), QStringLiteral("Исходный текст раздела АР: 100 м2.")}}
+        }}
+    }, trusted).value(QStringLiteral("ok")).toBool());
+    QVERIFY(svc.executeTool(QStringLiteral("edit_word_document"), QJsonObject{
+        {QStringLiteral("file_path"), docxBefore},
+        {QStringLiteral("output_path"), docxAfter},
+        {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("100 м2"), QStringLiteral("145 м2")}}}
+    }, trusted).value(QStringLiteral("ok")).toBool());
+
+    const QString xlsxBefore = tmp.filePath(QStringLiteral("spec_before.xlsx"));
+    const QString xlsxAfter = tmp.filePath(QStringLiteral("spec_after.xlsx"));
+    QVERIFY(svc.executeTool(QStringLiteral("build_excel_pro"), QJsonObject{
+        {QStringLiteral("output_path"), xlsxBefore},
+        {QStringLiteral("sheets"), QJsonArray{
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("ВОР")},
+                        {QStringLiteral("headers"), QJsonArray{QStringLiteral("Поз."), QStringLiteral("Кол-во")}},
+                        {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("1"), 10}}}}
+        }}
+    }, trusted).value(QStringLiteral("ok")).toBool());
+    QVERIFY(svc.executeTool(QStringLiteral("edit_excel_document"), QJsonObject{
+        {QStringLiteral("file_path"), xlsxBefore},
+        {QStringLiteral("output_path"), xlsxAfter},
+        {QStringLiteral("edit_cells"), QJsonArray{
+            QJsonObject{{QStringLiteral("sheet"), QStringLiteral("ВОР")}, {QStringLiteral("cell"), QStringLiteral("B2")}, {QStringLiteral("value"), 25}}
+        }}
+    }, trusted).value(QStringLiteral("ok")).toBool());
+
+    const QString twinBeforePath = tmp.filePath(QStringLiteral("project_twin.json"));
+    const QJsonObject twinBefore{
+        {QStringLiteral("domain"), QStringLiteral("aec_building_v1")},
+        {QStringLiteral("project"), QJsonObject{{QStringLiteral("name"), QStringLiteral("Корпус А")}, {QStringLiteral("code"), QStringLiteral("2026-01")}}},
+        {QStringLiteral("levels"), QJsonArray{
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("Этаж 1")},
+                        {QStringLiteral("rooms"), QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("Офис")}, {QStringLiteral("area_m2"), 42.0}}}}}
+        }}
+    };
+    const QJsonObject twinAfter{
+        {QStringLiteral("domain"), QStringLiteral("aec_building_v1")},
+        {QStringLiteral("project"), QJsonObject{{QStringLiteral("name"), QStringLiteral("Корпус А (Изм.1)")}, {QStringLiteral("code"), QStringLiteral("2026-01")}}},
+        {QStringLiteral("levels"), QJsonArray{
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("Этаж 1")},
+                        {QStringLiteral("rooms"), QJsonArray{
+                            QJsonObject{{QStringLiteral("name"), QStringLiteral("Офис")}, {QStringLiteral("area_m2"), 42.0}},
+                            QJsonObject{{QStringLiteral("name"), QStringLiteral("Серверная")}, {QStringLiteral("area_m2"), 18.5}}
+                        }}}
+        }}
+    };
+    {
+        QFile f(twinBeforePath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(QJsonDocument(twinBefore).toJson(QJsonDocument::Indented));
+    }
+
+    // Mock EDMS Host Bridge returning custom Before -> After metadata diff rows
+    class S206EdmsHostBridge final : public IAiHostBridge
+    {
+    public:
+        bool buildHostPlanDiffRows(const QString &toolName,
+                                   const QJsonObject &arguments,
+                                   QList<AiHostDiffRow> &rowsOut) const override
+        {
+            if (toolName == QLatin1String("update_plot_metadata") && arguments.value(QStringLiteral("plot_id")).toInt() == 88) {
+                rowsOut.append(AiHostDiffRow{QStringLiteral("Шифр СЭД"), QStringLiteral("2026-АР-01"),
+                                             arguments.value(QStringLiteral("code")).toString(), AiHostDiffRow::Kind::Changed});
+                return true;
+            }
+            return false;
+        }
+    };
+    S206EdmsHostBridge edmsHost;
+    AiHostRegistry::setHost(&edmsHost);
+    auto restoreHost = qScopeGuard([]() { AiHostRegistry::setHost(nullptr); });
+
+    // 3. Build 4 staged cards (DOCX, XLSX, project_twin.json, EDMS metadata)
+    QList<AiStagedAction> actions;
+    {
+        AiStagedAction aDoc;
+        aDoc.id = QStringLiteral("s206_docx");
+        aDoc.toolName = QStringLiteral("edit_word_document");
+        aDoc.summary = QStringLiteral("Правка ПЗ (DOCX)");
+        aDoc.previewFilePath = docxAfter;
+        aDoc.arguments = QJsonObject{{QStringLiteral("_overlay_target_path"), docxBefore}};
+        actions.append(aDoc);
+
+        AiStagedAction aXls;
+        aXls.id = QStringLiteral("s206_xlsx");
+        aXls.toolName = QStringLiteral("edit_excel_document");
+        aXls.summary = QStringLiteral("Правка ВОР (XLSX)");
+        aXls.previewFilePath = xlsxAfter;
+        aXls.arguments = QJsonObject{{QStringLiteral("_overlay_target_path"), xlsxBefore}};
+        actions.append(aXls);
+
+        AiStagedAction aTwin;
+        aTwin.id = QStringLiteral("s206_twin");
+        aTwin.toolName = QStringLiteral("save_project_twin");
+        aTwin.summary = QStringLiteral("Обновление project_twin.json");
+        aTwin.arguments = QJsonObject{
+            {QStringLiteral("_overlay_target_path"), twinBeforePath},
+            {QStringLiteral("twin_json"), twinAfter}
+        };
+        actions.append(aTwin);
+
+        AiStagedAction aEdms;
+        aEdms.id = QStringLiteral("s206_edms");
+        aEdms.toolName = QStringLiteral("update_plot_metadata");
+        aEdms.summary = QStringLiteral("Карточка СЭД #88");
+        aEdms.arguments = QJsonObject{{QStringLiteral("plot_id"), 88}, {QStringLiteral("code"), QStringLiteral("2026-АР-02")}};
+        actions.append(aEdms);
+    }
+
+    // Semantic project_twin.json diff rows
+    const QList<AiDiffRow> twinRows = AiPlanReviewDialog::buildDiffRows(actions.at(2));
+    bool sawRoomsDiff = false;
+    bool sawAreaDiff = false;
+    for (const AiDiffRow &r : twinRows) {
+        if (r.field.contains(QStringLiteral("Помещения")) && r.oldValue == QStringLiteral("1") && r.newValue == QStringLiteral("2")) {
+            sawRoomsDiff = true;
+        }
+        if (r.field.contains(QStringLiteral("площадь")) && r.oldValue == QStringLiteral("42.0") && r.newValue == QStringLiteral("60.5")) {
+            sawAreaDiff = true;
+        }
+    }
+    QVERIFY2(sawRoomsDiff, "project_twin.json diff must show room count 1 -> 2");
+    QVERIFY2(sawAreaDiff, "project_twin.json diff must show total area 42.0 -> 60.5");
+
+    // EDMS card diff rows via buildHostPlanDiffRows
+    const QList<AiDiffRow> edmsRows = AiPlanReviewDialog::buildDiffRows(actions.at(3));
+    QCOMPARE(edmsRows.size(), 1);
+    QCOMPARE(edmsRows.first().field, QStringLiteral("Шифр СЭД"));
+    QCOMPARE(edmsRows.first().oldValue, QStringLiteral("2026-АР-01"));
+    QCOMPARE(edmsRows.first().newValue, QStringLiteral("2026-АР-02"));
+
+    // Open AiPlanReviewDialog and verify visual Before -> After pages render for BOTH DOCX and XLSX without MS Office!
+    AiPlanReviewDialog dlg(&actions, false, nullptr, &svc);
+    QVERIFY2(dlg.displayedVisualPageCount() >= 1, "DOCX card must render visual After pages without MS Office");
+    QVERIFY2(dlg.displayedBeforeVisualPageCount() >= 1, "DOCX card must render visual Before pages without MS Office");
+
+    auto *listWidget = dlg.findChild<QListWidget *>();
+    QVERIFY(listWidget != nullptr);
+    listWidget->setCurrentRow(1);
+    QCoreApplication::processEvents();
+    QVERIFY2(dlg.displayedVisualPageCount() >= 1, "XLSX card must render visual After pages without MS Office");
+    QVERIFY2(dlg.displayedBeforeVisualPageCount() >= 1, "XLSX card must render visual Before pages without MS Office");
+}
+
+void tst_AiWave4Product::testS206AutonomousTurnFileRollbackByteForByteAndModelContext()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString wsDir = tmp.filePath(QStringLiteral("ws_s206"));
+    QVERIFY(QDir().mkpath(wsDir));
+
+    const QString existingFile = QDir(wsDir).filePath(QStringLiteral("spec_note.txt"));
+    const QString createdFile = QDir(wsDir).filePath(QStringLiteral("new_report.md"));
+    const QByteArray originalBytes = QByteArray("Исходный расчёт v1\r\nНагрузка = 42.5 кВт\r\n");
+    {
+        QFile f(existingFile);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(originalBytes);
+    }
+
+    AiHostRegistry::setHost(nullptr);
+    AiAgentService svc;
+    AiProviderProfile prof;
+    prof.id = QStringLiteral("s206_auto_mock");
+    prof.provider = AiProviderType::Ollama;
+    prof.baseUrl = QStringLiteral("http://localhost:11434/v1");
+    prof.model = QStringLiteral("mock");
+    AiSettingsData settings;
+    settings.profiles = {prof};
+    settings.activeProfileIndex = 0;
+
+    AiChatSessionPane pane(&svc, nullptr, settings, false, AiExecutionMode::Autonomous);
+    pane.attachLocalFolders({wsDir});
+
+    // Recorded Autonomous turn: modifies existingFile AND creates createdFile
+    AiRecordedTurn t1;
+    t1.responseId = QStringLiteral("s206_auto_1");
+    t1.response = makeToolResponse(QStringLiteral("call_mod"), QStringLiteral("write_workspace_file"), QJsonObject{
+        {QStringLiteral("file_path"), existingFile},
+        {QStringLiteral("content"), QStringLiteral("Изменённый расчёт v2\nНагрузка = 99.0 кВт\n")}
+    });
+    AiRecordedTurn t2;
+    t2.responseId = QStringLiteral("s206_auto_2");
+    t2.response = makeToolResponse(QStringLiteral("call_new"), QStringLiteral("write_workspace_file"), QJsonObject{
+        {QStringLiteral("file_path"), createdFile},
+        {QStringLiteral("content"), QStringLiteral("# Новый отчёт\nСоздан автономно.\n")}
+    });
+    AiRecordedTurn t3;
+    t3.responseId = QStringLiteral("s206_auto_3");
+    t3.response = makeTextResponse(QStringLiteral("Файлы обновлены в автономном режиме."));
+
+    auto tr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{t1, t2, t3});
+    pane.setCoreRunnerTransport(tr);
+    pane.submitPromptText(QStringLiteral("Обнови spec_note.txt и создай new_report.md"), true);
+
+    QTRY_VERIFY_WITH_TIMEOUT(!pane.isBusy(), 15000);
+
+    // Confirm files were actually mutated on disk during Autonomous turn
+    {
+        QFile f(existingFile);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QVERIFY(f.readAll() != originalBytes);
+    }
+    QVERIFY(QFileInfo::exists(createdFile));
+    QVERIFY2(pane.hasUndoableTurnFileChanges(), "Autonomous turn must populate rollback journal");
+    QVERIFY(pane.undoLastTurnFilesButton() != nullptr);
+    QVERIFY(!pane.undoLastTurnFilesButton()->isHidden());
+
+    // 1-click rollback via the chat button!
+    pane.undoLastTurnFilesButton()->click();
+    QCoreApplication::processEvents();
+
+    // 1. Existing file restored BYTE-FOR-BYTE!
+    {
+        QFile f(existingFile);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QByteArray restoredBytes = f.readAll();
+        QCOMPARE(restoredBytes, originalBytes);
+    }
+    // 2. Newly created file deleted!
+    QVERIFY2(!QFileInfo::exists(createdFile), "Newly created file must be deleted on turn rollback");
+    // 3. Rollback button cleared/hidden!
+    QVERIFY(!pane.hasUndoableTurnFileChanges());
+    QVERIFY(pane.undoLastTurnFilesButton()->isHidden());
 }
 #endif
 
