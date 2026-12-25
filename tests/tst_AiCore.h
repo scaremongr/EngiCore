@@ -1,0 +1,99 @@
+#pragma once
+
+#include <QObject>
+
+class tst_AiCore : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void testStandaloneIdentityAndUniversalTools();
+    void testCustomHostBridgeAndToolProviderPlugin();
+    void testWordProStandaloneRoundtrip();
+    void testExcelProStandaloneRoundtrip();
+    void testDwgCoreStandaloneRoundtrip();
+    void testDwgOutputSafetyR01ToR03();
+    void testDwgOutputSafetyMocksCancelAndAcadFallback();
+    void testCompareDocumentVersionsR04ToR09AndR15();
+    void testCrossDocumentAuditR10ToR13AndR16();
+    void testIfcBimAndDeliverablesStandalone();
+    void testEngineeringCalcNormsAndSqlGuard();
+    void testArchiveIndexFts5Standalone();
+    void testDlpPrivacyShieldStandalone();
+    void testCronScheduleStandalone();
+    void testLoopGuardAndNormalization();
+    void testHarnessSpillPrunerCacheCompactionAndCanonicalLoopGuard();
+    void testPrematureToolDropDetection();
+    void testToolAccessPolicyMatrixAndR17();
+    void testFileBoundaryPolicyAndOwnedCleanup();
+    void testA07OoxmlDocxXlsxReadingAndSafety();
+    void testA08LocalPilotProfileZeroOutboundAndRestore();
+    void testB01DwgStructuredBlockInsertsContractAndPagination();
+    void testB02ExcelFullSpecReaderFormulasAndTemplates();
+    void testB03ProvableTwoWayReconciliationR14AndDeterminism();
+    void testB04PackageSnapshotRevisionPairingAndStaleness();
+    void testB05ChangeRegisterRecheckAndFormulaInjectionGuard();
+    void testB06HeadlessCliCheckExitCodesOutputsAndCancel();
+    void testC01HostBoundaryVersionConflictAndR18();
+    void testC02EvalBenchmarkReproducibilityAndHoldoutSplit();
+    void testC03PilotGateScoringAndStopCriteria();
+    void testOff02WordUnifiedDocumentModelAndCompleteness();
+    void testOff03StampFieldsCellSchemaAndIdAllocator();
+    void testOff04WordRangeReplacementsAndAtomicBatch();
+    void testOff05WordStructuralTableAndBlockEdits();
+    void testOff06WordTrackChangesAndComments();
+    void testOff07WordStructuralDiffAndRedlineDocx();
+    void testOff08WordTemplateGeneratorAndComplexCoverage();
+    void testOff09WordPartGraphMergeAndPackageTypes();
+    void testOff10PdfPaginationCoordinatesAndOcrDedup();
+    void testOff11OfficeConversionAdapterIsolationAndCancel();
+    void testOff12WordVisualPreviewEngineAndShift();
+    void testOff13ExcelWorkbookModelAndDependencyGraph();
+    void testOff14ExcelLocalRecalculationAndTargetedEdits();
+    void testOff15ReproducibleVolumeAssemblyAndIntegrityGate();
+    void testF01PilotBaselineOfflineR12AndR10();
+    void testF02UnifiedContractsLocatorsCoverageAndB05B06();
+    void testF03RunContextIsolationChannelsAndWorkerThread();
+    void testF04DraftTransactionDwgXlsxAndCrashRecovery();
+    void testF05CppCSharpProtocolNegotiationAndRefClient();
+    void testAg02CoreAgentRunnerAcrossCliEvalAndUi();
+    void testAg03PerRunToolCatalogValidationAndLocalProviders();
+    void testCad01BoundaryConflictAuditPurgeFlagsAndPreviewLayout();
+    void testCadx01Universal2dQualityInvariants();
+    void testEval01MetricsStoreBaselinesCustomCasesAndCli();
+    void testCliSubscriptionBackendAndMcp();
+    void testQuota03ToolCatalogBudgetAndDigests();
+    void testPlot01To04MultiLayoutPlotSettingsPdfAndStitch();
+    void testBench01To03CadHardMultiviewSurgicalEditAndPresets();
+    void testOrch03BenchHouseVerticalSliceEvalAndScoring();
+    void testEco01To04CadEcoTools();
+    void testEco04StoreyAwareCoordination();
+    void testNat01To06NativeCadTools();
+    void testP1DiagnosticFiveCasesAndMetrics();
+    void testWebSearchProvidersBatchNativeAndNoSilentWiki();
+    void testW1DeliveryCoreAndEvalTruthfulness();
+    void testCodexCliUsageNormalizationAndCompactPrompt();
+    void testCompactorPinsOriginalUserBriefAcrossRepeatedCompactions();
+    void testDirtyKeyNormalizationAndEmptyOfficeRefusal();
+    void testUniversalWordFormattingAndEditing();
+#ifdef AICORE_HAS_UI
+    void testCorporateProfilesMergeAndPersistence();
+    void testSettingsDialogResponsiveLayout();
+    void testUserPerspectiveUiVisualAuditAndFreezeWatchdog();
+    void testUserPerspectiveIteration2DialogsAndStates();
+    void testUserPerspectiveIteration3E2eExcelAndDarkTheme();
+    void testUserPerspectiveIteration4RemainingWidgets();
+    void testUserPerspectiveIteration5PerfAndInteractiveWorkflows();
+    void testUserPerspectiveIteration6DarkParityAndInteractiveFlows();
+    void testUserPerspectiveIteration7LifetimeStreamingAndInteractions();
+    void testIteration8PromptsTelemetryAndAutocadHang();
+    void testDocumentVisualRegressionPdfAndWord();
+    void testAiCoreUiWidgetsStandalone();
+    void testB07ChangeRegisterUiWorkflowWithoutChat();
+    void testOff12PlanReviewAsyncWordVisualDiff();
+    void testAg02ChatSessionPaneSafeDetachOnClose();
+    void testP1CrossChannelParityWithoutRouteSwitch();
+    void testW1DeliveryClientTruthfulnessAcrossUiCoreEval();
+    void testSoftLoopBreakerAndPlanModeTwinPackageStaging();
+#endif
+};

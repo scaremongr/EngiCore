@@ -282,7 +282,7 @@ function Test-AiCoreConfiguration {
     }
 
     Invoke-TimedStep -StepName "${prefix}_build" -LogPath '' -Action {
-        Invoke-AiCoreCheck 'cmake' @('--build', $build, '--config', 'Release', '--parallel', '3')
+        Invoke-AiCoreCheck 'cmake' @('--build', $build, '--config', 'Release', '--parallel', '2')
     }
 
     $coreSlots = @(
