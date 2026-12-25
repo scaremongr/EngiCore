@@ -69,6 +69,7 @@ private slots:
     void testW312EngineeringSolverLinearRootUnitsAndSandbox();
     void testW313NormativeCalcsAndEngineeringToolWiring();
     void testW317Native3dCsgHlrSlabOpeningsAndHipRoof();
+    void testS301AutoZoomIssuesOnA1Sheet();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -4180,6 +4181,121 @@ void tst_AiEng::testW317Native3dCsgHlrSlabOpeningsAndHipRoof()
     rOpts.camera = AiIfc3dCamera::fromPreset(QStringLiteral("iso_sw"));
     const QImage img = scene.render(rOpts);
     QVERIFY(!img.isNull() && img.width() == 640 && img.height() == 480);
+}
+
+void tst_AiEng::testS301AutoZoomIssuesOnA1Sheet()
+{
+    QString exeErr, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &exeErr), qPrintable(exeErr));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString a1Dwg = QDir(tmp.path()).filePath(QStringLiteral("s301_a1_sheet.dwg"));
+    const QString modDwg = QDir(tmp.path()).filePath(QStringLiteral("s301_a1_sheet_mod.dwg"));
+
+    // 1. Build an A1 sheet with deliberate text-on-line & text-on-text collisions
+    const QJsonObject buildArgs{
+        {QStringLiteral("output_path"), a1Dwg},
+        {QStringLiteral("scale"), QStringLiteral("1:100")},
+        {QStringLiteral("auto_resolve_overlaps"), false},
+        {QStringLiteral("also_render_preview"), true},
+        {QStringLiteral("gost_sheet"), QJsonObject{
+            {QStringLiteral("format"), QStringLiteral("A1")},
+            {QStringLiteral("orientation"), QStringLiteral("landscape")},
+            {QStringLiteral("layout_name"), QStringLiteral("Лист_А1")},
+            {QStringLiteral("scale"), QStringLiteral("1:100")}
+        }},
+        {QStringLiteral("layers"), QJsonArray{
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("АР_Стены")}, {QStringLiteral("color"), 7}, {QStringLiteral("lineweight"), 0.35}},
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("АР_Тексты")}, {QStringLiteral("color"), 7}, {QStringLiteral("lineweight"), 0.18}}
+        }},
+        {QStringLiteral("entities"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("rect")}, {QStringLiteral("layer"), QStringLiteral("АР_Стены")}, {QStringLiteral("p1"), QJsonArray{0, 0}}, {QStringLiteral("p2"), QJsonArray{24000, 14000}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("АР_Стены")}, {QStringLiteral("p1"), QJsonArray{0, 7000}}, {QStringLiteral("p2"), QJsonArray{24000, 7000}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("layer"), QStringLiteral("АР_Тексты")}, {QStringLiteral("pos"), QJsonArray{4000, 6900}}, {QStringLiteral("height"), 250}, {QStringLiteral("text"), QStringLiteral("НАЕЗД_НА_СТЕНУ")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("layer"), QStringLiteral("АР_Тексты")}, {QStringLiteral("pos"), QJsonArray{16000, 3000}}, {QStringLiteral("height"), 250}, {QStringLiteral("text"), QStringLiteral("ПОДПИСЬ_ОДИН")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("layer"), QStringLiteral("АР_Тексты")}, {QStringLiteral("pos"), QJsonArray{16050, 3020}}, {QStringLiteral("height"), 250}, {QStringLiteral("text"), QStringLiteral("ПОДПИСЬ_ДВА")}}
+        }}
+    };
+
+    const QJsonObject buildResp = AiDwgEngine::buildDwgDrawing(buildArgs);
+    QVERIFY2(buildResp.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(buildResp).toJson(QJsonDocument::Compact)));
+    const QJsonObject buildRes = buildResp.value(QStringLiteral("result")).toObject();
+
+    const QJsonArray visImgs = buildRes.value(QStringLiteral("_vision_images")).toArray();
+    const QJsonArray autoZooms = buildRes.value(QStringLiteral("auto_zoom_issues")).toArray();
+    QVERIFY2(autoZooms.size() >= 1 && autoZooms.size() <= 2, qPrintable(QJsonDocument(buildRes).toJson(QJsonDocument::Compact)));
+    // Must contain overview PNG + zoomed issue crop(s) right after it
+    QVERIFY2(visImgs.size() >= 1 + autoZooms.size(), qPrintable(QStringLiteral("Expected overview + auto-zoom crops in _vision_images")));
+    QVERIFY(!visImgs.first().toObject().value(QStringLiteral("auto_zoom_issue")).toBool(false));
+    bool foundAutoZoomVision = false;
+    for (int i = 1; i < visImgs.size(); ++i) {
+        const QJsonObject vi = visImgs.at(i).toObject();
+        if (vi.value(QStringLiteral("auto_zoom_issue")).toBool(false)) {
+            foundAutoZoomVision = true;
+            QVERIFY(vi.value(QStringLiteral("label")).toString().contains(QStringLiteral("#HANDLE")));
+            QVERIFY(!vi.value(QStringLiteral("data_url")).toString().isEmpty());
+        }
+    }
+    QVERIFY(foundAutoZoomVision);
+
+    for (const QJsonValue &azv : autoZooms) {
+        const QJsonObject az = azv.toObject();
+        QVERIFY(az.value(QStringLiteral("show_grid")).toBool(false));
+        QVERIFY(az.value(QStringLiteral("show_handles")).toBool(false));
+        QVERIFY(!az.value(QStringLiteral("handles")).toArray().isEmpty());
+        QCOMPARE(az.value(QStringLiteral("bbox")).toArray().size(), 4);
+        const QString imgPath = az.value(QStringLiteral("image_path")).toString();
+        QVERIFY2(QFileInfo::exists(imgPath), qPrintable(imgPath));
+        const QImage cropImg(imgPath);
+        QVERIFY(!cropImg.isNull());
+        const int maxDim = qMax(cropImg.width(), cropImg.height());
+        QVERIFY2(maxDim >= 1000 && maxDim <= 1200, qPrintable(QStringLiteral("Unexpected crop dim: %1x%2").arg(cropImg.width()).arg(cropImg.height())));
+    }
+
+    // 2. Opt-out via auto_zoom_issues=false must suppress crops
+    QJsonObject optOutArgs = buildArgs;
+    optOutArgs.insert(QStringLiteral("output_path"), QDir(tmp.path()).filePath(QStringLiteral("s301_optout.dwg")));
+    optOutArgs.insert(QStringLiteral("auto_zoom_issues"), false);
+    const QJsonObject optOutResp = AiDwgEngine::buildDwgDrawing(optOutArgs);
+    QVERIFY(optOutResp.value(QStringLiteral("ok")).toBool());
+    QVERIFY(optOutResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("auto_zoom_issues")).toArray().isEmpty());
+
+    // 3. auditDwg(deep=true, also_render_preview=true) must return overview + auto-zoom crops
+    const QJsonObject auditResp = AiDwgEngine::auditDwg(QJsonObject{
+        {QStringLiteral("file_path"), a1Dwg},
+        {QStringLiteral("deep"), true},
+        {QStringLiteral("also_render_preview"), true}
+    });
+    QVERIFY2(auditResp.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(auditResp).toJson(QJsonDocument::Compact)));
+    const QJsonObject auditRes = auditResp.value(QStringLiteral("result")).toObject();
+    const QJsonArray auditAutoZoom = auditRes.value(QStringLiteral("auto_zoom_issues")).toArray();
+    const QJsonArray auditVis = auditRes.value(QStringLiteral("_vision_images")).toArray();
+    QVERIFY2(auditAutoZoom.size() >= 1 && auditAutoZoom.size() <= 2, qPrintable(QJsonDocument(auditRes).toJson(QJsonDocument::Compact)));
+    QVERIFY(auditVis.size() >= 1 + auditAutoZoom.size());
+
+    // 4. modifyDwgGeometry with also_render_preview=true must attach auto-zoom crops when collisions remain
+    const QJsonObject modResp = AiDwgEngine::modifyDwgGeometry(QJsonObject{
+        {QStringLiteral("file_path"), a1Dwg},
+        {QStringLiteral("output_path"), modDwg},
+        {QStringLiteral("also_render_preview"), true},
+        {QStringLiteral("operations"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("add")},
+                {QStringLiteral("entities"), QJsonArray{
+                    QJsonObject{
+                        {QStringLiteral("type"), QStringLiteral("line")},
+                        {QStringLiteral("layer"), QStringLiteral("АР_Стены")},
+                        {QStringLiteral("p1"), QJsonArray{1000, 1000}},
+                        {QStringLiteral("p2"), QJsonArray{3000, 1000}}
+                    }
+                }}
+            }
+        }}
+    });
+    QVERIFY2(modResp.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(modResp).toJson(QJsonDocument::Compact)));
+    const QJsonObject modRes = modResp.value(QStringLiteral("result")).toObject();
+    QVERIFY(!modRes.value(QStringLiteral("auto_zoom_issues")).toArray().isEmpty());
 }
 
 QTEST_MAIN(tst_AiEng)
