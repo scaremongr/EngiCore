@@ -184,6 +184,8 @@ AiToolExecutionContext AiToolExecutionContext::makeInteractiveChat(int execution
     if (ctx.mode == AiToolAccessMode::InteractivePlanStaging) {
         ctx.forceNoDbUpload = true;
         ctx.forceSandboxTempOnly = true;
+    } else if (ctx.mode == AiToolAccessMode::InteractiveAutonomous && !attachedFolders.isEmpty()) {
+        ctx.fileBoundary.allowTransactionalInPlaceUpdate = true;
     }
     return ctx;
 }
@@ -263,6 +265,8 @@ AiToolExecutionContext AiToolExecutionContext::intersectWith(const AiToolExecuti
                 out.fileBoundary.allowTempWrites && policyFloor.fileBoundary.allowTempWrites;
             out.fileBoundary.allowOverwriteExisting =
                 out.fileBoundary.allowOverwriteExisting && policyFloor.fileBoundary.allowOverwriteExisting;
+            out.fileBoundary.allowTransactionalInPlaceUpdate =
+                out.fileBoundary.allowTransactionalInPlaceUpdate && policyFloor.fileBoundary.allowTransactionalInPlaceUpdate;
         }
     }
     if (out.trustedAllowedFolders.isEmpty() && !policyFloor.trustedAllowedFolders.isEmpty()) {

@@ -5711,13 +5711,32 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
         }
     }
 
+    const bool inPlaceAllowed = args.value(QStringLiteral("_allow_transactional_in_place")).toBool(false);
+    auto canInPlaceOffice = [&]() -> bool {
+        if (!inPlaceAllowed || plotId > 0 || convertedFromLegacy || srcPath.trimmed().isEmpty()) {
+            return false;
+        }
+        const QJsonArray wRootsArr = args.value(QStringLiteral("_allowed_write_roots")).toArray();
+        if (wRootsArr.isEmpty()) return true;
+        QStringList roots;
+        for (const QJsonValue &v : wRootsArr) {
+            if (v.isString() && !v.toString().trimmed().isEmpty()) roots.append(v.toString());
+        }
+        const QString srcCanon = AiFileBoundaryPolicy::resolveCanonicalPath(srcPath, false);
+        return !srcCanon.isEmpty() && AiFileBoundaryPolicy::isCanonicalPathInsideRoots(srcCanon, roots);
+    };
+
     QString outPath = args.value("output_path").toString().trimmed();
     const bool wantLegacyDocOut = convertedFromLegacy && origExt == "doc" &&
                                   (outPath.isEmpty() || outPath.endsWith(QStringLiteral(".doc"), Qt::CaseInsensitive));
     if (outPath.isEmpty()) {
-        const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, defaultTempDir());
-        outPath = defaultOutDir + QStringLiteral("%1_%2%3")
-                      .arg(baseName, uid, wantLegacyDocOut ? QStringLiteral(".doc") : QStringLiteral(".docx"));
+        if (canInPlaceOffice() && !wantLegacyDocOut) {
+            outPath = srcPath;
+        } else {
+            const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, defaultTempDir());
+            outPath = defaultOutDir + QStringLiteral("%1_%2%3")
+                          .arg(baseName, uid, wantLegacyDocOut ? QStringLiteral(".doc") : QStringLiteral(".docx"));
+        }
     }
 
     AiOoxmlWorkDir workTempDir(QStringLiteral("edit_docx"));
@@ -6249,19 +6268,25 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
         return makeError(QStringLiteral("Редактирование .docx остановлено пользователем перед публикацией."));
     }
 
+    QString createdBackupPath;
     if (QFileInfo::exists(packedDocxPath)) {
-        const QString backupDocxPath = docxTargetInfo.absolutePath() + QStringLiteral("/.aicore_bak_%1.docx").arg(uid);
-        if (!QFile::rename(packedDocxPath, backupDocxPath)) {
-            removeStagedDocx();
-            return makeError(QStringLiteral("Не удалось безопасно заменить существующий .docx: %1").arg(packedDocxPath));
+        if (inPlaceAllowed) {
+            QString bErr;
+            const QString bkDir = QDir(defaultTempDir()).filePath(QStringLiteral(".aicore_backups"));
+            createdBackupPath = AiFileBoundaryPolicy::createBackupCopy(packedDocxPath, bkDir, &bErr);
+            if (createdBackupPath.isEmpty()) {
+                removeStagedDocx();
+                return makeError(bErr.isEmpty() ? QStringLiteral("Не удалось создать резервную копию .docx перед заменой.") : bErr);
+            }
         }
-        if (!QFile::rename(stagedDocxPath, packedDocxPath)) {
-            QFile::rename(backupDocxPath, packedDocxPath);
+        QString mvErr;
+        if (!AiFileBoundaryPolicy::atomicReplaceFile(stagedDocxPath, packedDocxPath, true, &mvErr)) {
             removeStagedDocx();
-            return makeError(QStringLiteral("Не удалось опубликовать отредактированный .docx: %1").arg(packedDocxPath));
+            return makeError(mvErr.isEmpty()
+                                 ? QStringLiteral("Не удалось безопасно заменить существующий .docx: %1").arg(packedDocxPath)
+                                 : mvErr);
         }
-        QFile::remove(backupDocxPath);
-    } else if (!QFile::rename(stagedDocxPath, packedDocxPath)) {
+    } else if (!AiFileBoundaryPolicy::atomicReplaceFile(stagedDocxPath, packedDocxPath, true)) {
         removeStagedDocx();
         return makeError(QStringLiteral("Не удалось опубликовать отредактированный .docx: %1").arg(packedDocxPath));
     }
@@ -6296,6 +6321,10 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
         {"saved", true},
         {"no_effective_changes", false}
     };
+    if (!createdBackupPath.isEmpty()) {
+        res.insert("backup_path", createdBackupPath);
+        res.insert("in_place_updated", true);
+    }
     if (advStats.cellsEdited > 0) res.insert("cells_edited", advStats.cellsEdited);
     if (advStats.tableRowsInserted > 0) res.insert("table_rows_inserted", advStats.tableRowsInserted);
     if (advStats.tableRowsDeleted > 0) res.insert("table_rows_deleted", advStats.tableRowsDeleted);
@@ -6451,13 +6480,32 @@ QJsonObject AiCadOfficeEngine::editExcelDocument(const QJsonObject &args)
         }
     }
 
+    const bool inPlaceAllowed = args.value(QStringLiteral("_allow_transactional_in_place")).toBool(false);
+    auto canInPlaceExcel = [&]() -> bool {
+        if (!inPlaceAllowed || plotId > 0 || convertedFromLegacy || srcPath.trimmed().isEmpty()) {
+            return false;
+        }
+        const QJsonArray wRootsArr = args.value(QStringLiteral("_allowed_write_roots")).toArray();
+        if (wRootsArr.isEmpty()) return true;
+        QStringList roots;
+        for (const QJsonValue &v : wRootsArr) {
+            if (v.isString() && !v.toString().trimmed().isEmpty()) roots.append(v.toString());
+        }
+        const QString srcCanon = AiFileBoundaryPolicy::resolveCanonicalPath(srcPath, false);
+        return !srcCanon.isEmpty() && AiFileBoundaryPolicy::isCanonicalPathInsideRoots(srcCanon, roots);
+    };
+
     QString outPath = args.value("output_path").toString().trimmed();
     const bool wantLegacyXlsOut = convertedFromLegacy && origExt == "xls" &&
                                   (outPath.isEmpty() || outPath.endsWith(QStringLiteral(".xls"), Qt::CaseInsensitive));
     if (outPath.isEmpty()) {
-        const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, defaultTempDir());
-        outPath = defaultOutDir + QStringLiteral("%1_%2%3")
-                      .arg(baseName, uid, wantLegacyXlsOut ? QStringLiteral(".xls") : QStringLiteral(".xlsx"));
+        if (canInPlaceExcel() && !wantLegacyXlsOut) {
+            outPath = srcPath;
+        } else {
+            const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, defaultTempDir());
+            outPath = defaultOutDir + QStringLiteral("%1_%2%3")
+                          .arg(baseName, uid, wantLegacyXlsOut ? QStringLiteral(".xls") : QStringLiteral(".xlsx"));
+        }
     }
 
     AiOoxmlWorkDir workTempDir(QStringLiteral("edit_xlsx"));
@@ -6530,20 +6578,52 @@ QJsonObject AiCadOfficeEngine::editExcelDocument(const QJsonObject &args)
         return makeError(QStringLiteral("Редактирование .xlsx остановлено пользователем перед публикацией."));
     }
 
-    // Atomic-style replacement into packedXlsxPath (preserving backup if rename fails)
+    const int totalExcelChanges = replacedCount + excelStats.cellsEdited + excelStats.rowsInserted + excelStats.rowsDeleted;
+    if (totalExcelChanges == 0 && (inPlaceAllowed || QFileInfo::exists(packedXlsxPath))) {
+        removeStagedPack();
+        QJsonObject noOpRes{
+            {"output_path", QString()},
+            {"replacements_applied", 0},
+            {"cells_edited", 0},
+            {"rows_inserted", 0},
+            {"rows_deleted", 0},
+            {"edited", false},
+            {"saved", false},
+            {"no_effective_changes", true}
+        };
+        QStringList allExcelWarnings = excelStats.warnings;
+        const QString zeroWarn = !allExcelWarnings.isEmpty()
+            ? QStringLiteral("В книге Excel выполнено 0 фактических изменений (%1). Исходный файл не изменён.")
+                  .arg(allExcelWarnings.join(QStringLiteral(" ")))
+            : QStringLiteral("В книге Excel выполнено 0 фактических изменений. Исходный файл не изменён.");
+        noOpRes.insert("warning", zeroWarn);
+        allExcelWarnings.append(zeroWarn);
+        QJsonArray wArr;
+        for (const QString &w : allExcelWarnings) wArr.append(w);
+        noOpRes.insert("warnings", wArr);
+        return makeOk(noOpRes);
+    }
+
+    // Atomic replacement into packedXlsxPath with rollback backup in transactional in-place mode
+    QString createdExcelBackup;
     if (QFileInfo::exists(packedXlsxPath)) {
-        const QString backupPath = targetInfo.absolutePath() + QStringLiteral("/.aicore_bak_%1.xlsx").arg(uid);
-        if (!QFile::rename(packedXlsxPath, backupPath)) {
-            removeStagedPack();
-            return makeError(QStringLiteral("Не удалось безопасно заменить существующий файл: %1").arg(packedXlsxPath));
+        if (inPlaceAllowed) {
+            QString bErr;
+            const QString bkDir = QDir(defaultTempDir()).filePath(QStringLiteral(".aicore_backups"));
+            createdExcelBackup = AiFileBoundaryPolicy::createBackupCopy(packedXlsxPath, bkDir, &bErr);
+            if (createdExcelBackup.isEmpty()) {
+                removeStagedPack();
+                return makeError(bErr.isEmpty() ? QStringLiteral("Не удалось создать резервную копию .xlsx перед заменой.") : bErr);
+            }
         }
-        if (!QFile::rename(stagedPackPath, packedXlsxPath)) {
-            QFile::rename(backupPath, packedXlsxPath);
+        QString mvErr;
+        if (!AiFileBoundaryPolicy::atomicReplaceFile(stagedPackPath, packedXlsxPath, true, &mvErr)) {
             removeStagedPack();
-            return makeError(QStringLiteral("Не удалось опубликовать отредактированный .xlsx: %1").arg(packedXlsxPath));
+            return makeError(mvErr.isEmpty()
+                                 ? QStringLiteral("Не удалось безопасно заменить существующий файл: %1").arg(packedXlsxPath)
+                                 : mvErr);
         }
-        QFile::remove(backupPath);
-    } else if (!QFile::rename(stagedPackPath, packedXlsxPath)) {
+    } else if (!AiFileBoundaryPolicy::atomicReplaceFile(stagedPackPath, packedXlsxPath, true)) {
         removeStagedPack();
         return makeError(QStringLiteral("Не удалось опубликовать отредактированный .xlsx: %1").arg(packedXlsxPath));
     }
@@ -6570,14 +6650,19 @@ QJsonObject AiCadOfficeEngine::editExcelDocument(const QJsonObject &args)
         {"cells_edited", excelStats.cellsEdited},
         {"rows_inserted", excelStats.rowsInserted},
         {"rows_deleted", excelStats.rowsDeleted},
-        {"edited", true}
+        {"edited", true},
+        {"saved", true},
+        {"no_effective_changes", totalExcelChanges == 0}
     };
+    if (!createdExcelBackup.isEmpty()) {
+        res.insert("backup_path", createdExcelBackup);
+        res.insert("in_place_updated", true);
+    }
     if (!excelStats.editedSheets.isEmpty()) {
         QJsonArray esArr;
         for (const QString &sn : excelStats.editedSheets) esArr.append(sn);
         res.insert("edited_sheets", esArr);
     }
-    const int totalExcelChanges = replacedCount + excelStats.cellsEdited + excelStats.rowsInserted + excelStats.rowsDeleted;
     QStringList allExcelWarnings = excelStats.warnings;
     if (totalExcelChanges == 0) {
         res.insert("no_effective_changes", true);
@@ -6728,6 +6813,7 @@ QJsonObject AiCadOfficeEngine::convertToPdf(const QJsonObject &args)
     const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, defaultTempDir());
     AiOwnedOutputTarget outputTarget;
     QString targetErr;
+    const bool inPlaceAllowed = args.value(QStringLiteral("_allow_transactional_in_place")).toBool(false);
     if (!outputTarget.prepare(QStringList{srcPath},
                               args.value("output_path").toString(),
                               defaultOutDir,
@@ -6736,7 +6822,8 @@ QJsonObject AiCadOfficeEngine::convertToPdf(const QJsonObject &args)
                               QStringLiteral("pdf"),
                               QStringLiteral("pdf"),
                               args.value("_allow_overwrite_existing").toBool(false),
-                              targetErr)) {
+                              targetErr,
+                              inPlaceAllowed)) {
         cleanup();
         return makeError(targetErr);
     }
@@ -6814,6 +6901,10 @@ QJsonObject AiCadOfficeEngine::convertToPdf(const QJsonObject &args)
         {"engine", engineUsed},
         {"converted", true}
     };
+    if (!outputTarget.backupPath().isEmpty()) {
+        res.insert("backup_path", outputTarget.backupPath());
+        res.insert("in_place_updated", true);
+    }
     if (reportedPlotId > 0) res.insert("source_plot_id", reportedPlotId);
     if (!visionImages.isEmpty()) res.insert("_vision_images", visionImages);
 

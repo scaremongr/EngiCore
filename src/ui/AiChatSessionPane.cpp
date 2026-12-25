@@ -5749,6 +5749,14 @@ QString AiChatSessionPane::buildAttachedFolderTwinDigestBlock(const QString &fol
         .arg(digest.markdown);
 }
 
+void AiChatSessionPane::syncWorkspaceOverlayConfig()
+{
+    const AiWorkspaceOverlayMode oMode = (mExecutionMode == AiExecutionMode::PlanStaging)
+        ? AiWorkspaceOverlayMode::PlanStaging
+        : AiWorkspaceOverlayMode::Autonomous;
+    mWorkspaceOverlay.configure(oMode, mAttachedLocalFolders, AiCadOfficeEngine::defaultTempDir());
+}
+
 bool AiChatSessionPane::tryStageLocalFolderSaveAction(const QString &sourceToolName,
                                                       const QJsonObject &origArgs,
                                                       const QString &draftOutPath,
@@ -5759,6 +5767,7 @@ bool AiChatSessionPane::tryStageLocalFolderSaveAction(const QString &sourceToolN
     if (draftOutPath.trimmed().isEmpty() || mAttachedLocalFolders.isEmpty()) {
         return false;
     }
+    syncWorkspaceOverlayConfig();
     // manage_dwg_layer_state may OUTPUT a different artifact (.las) than its DWG input:
     // never use the input file_path as the implicit save target for it.
     const bool isEditorTool = planModeFileEditorTools().contains(sourceToolName) &&
@@ -5800,6 +5809,7 @@ bool AiChatSessionPane::tryStageLocalFolderSaveAction(const QString &sourceToolN
     }
     act.summary = describeAction(act.toolName, act.arguments);
     act = upsertStagedUploadAction(act, srcDraftPath);
+    mWorkspaceOverlay.registerDraft(resolvedTarget, draftOutPath, sourceToolName);
     wasStaged = true;
 
     QJsonObject rObj = resultEnvelope.value(QStringLiteral("result")).toObject();
@@ -5875,6 +5885,8 @@ bool AiChatSessionPane::tryStageLocalFolderPackageAction(const QString &sourceTo
         act.previewFilePath = QDir::toNativeSeparators(gf);
         act.summary = describeAction(act.toolName, act.arguments);
         upsertStagedUploadAction(act, QString());
+        syncWorkspaceOverlayConfig();
+        mWorkspaceOverlay.registerDraft(targetFile, gf, sourceToolName);
         ++stagedCount;
     }
     wasStaged = (stagedCount > 0);
@@ -6957,6 +6969,7 @@ void AiChatSessionPane::onReviewPlanClicked()
         mStagedActions.clear();
         mActiveDwgDraftByPlotId.clear();
         mActiveTwinDraftByTargetPath.clear();
+        mWorkspaceOverlay.discardAll();
         mReadToolCache.clear();
         updateStagingBar();
         mPendingPlanEvents.append(AiTranscriptRenderer::formatPlanDiscardContextNote(discarded, mStagedActions, true));
@@ -7033,6 +7046,7 @@ void AiChatSessionPane::onDiscardPlanClicked()
     mStagedActions.clear();
     mActiveDwgDraftByPlotId.clear();
     mActiveTwinDraftByTargetPath.clear();
+    mWorkspaceOverlay.discardAll();
     mReadToolCache.clear();
     updateStagingBar();
     mPendingPlanEvents.append(AiTranscriptRenderer::formatPlanDiscardContextNote(discarded, mStagedActions, true));
@@ -7166,6 +7180,9 @@ void AiChatSessionPane::finishStagedActionStep(int idx, const AiStagedAction &ac
             if (appliedPid > 0) mActiveDwgDraftByPlotId.remove(appliedPid);
         } else if (act.toolName == QLatin1String("save_local_file")) {
             const QString tgt = act.arguments.value(QStringLiteral("target_path")).toString().trimmed();
+            if (!tgt.isEmpty()) {
+                mWorkspaceOverlay.discardTarget(tgt);
+            }
             if (tgt.endsWith(QLatin1String(".json"), Qt::CaseInsensitive)) {
                 mActiveTwinDraftByTargetPath.clear();
                 mInjectedFolderTwinSig.clear();
@@ -7299,6 +7316,7 @@ void AiChatSessionPane::resetConversation()
     mStagedActions.clear();
     mActiveDwgDraftByPlotId.clear();
     mActiveTwinDraftByTargetPath.clear();
+    mWorkspaceOverlay.discardAll();
     mPendingPlanEvents.clear();
     mCurrentTurnStagedActionIds.clear();
     mTurnFinalImages.clear();
@@ -7843,6 +7861,7 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
     mStagedActions.clear();
     mActiveDwgDraftByPlotId.clear();
     mActiveTwinDraftByTargetPath.clear();
+    mWorkspaceOverlay.discardAll();
     for (const QJsonValue &v : payload.value("staged_actions").toArray()) {
         const QJsonObject o = v.toObject();
         AiStagedAction a;
@@ -13313,6 +13332,10 @@ void AiChatSessionPane::runNextPendingToolCall()
 
     if (readOnly || isAutoBgKb) {
         QJsonObject effectiveArgs = accessDec.normalizedArgs;
+        if (mExecutionMode == AiExecutionMode::PlanStaging && !mAttachedLocalFolders.isEmpty()) {
+            syncWorkspaceOverlayConfig();
+            mWorkspaceOverlay.rewriteReadArgs(tc.name, effectiveArgs);
+        }
         if (mExecutionMode == AiExecutionMode::PlanStaging &&
             (tc.name == QLatin1String("validate_project_twin") ||
              tc.name == QLatin1String("inspect_project_twin") ||
@@ -13354,6 +13377,9 @@ void AiChatSessionPane::runNextPendingToolCall()
         AiToolExecutionContext draftCtx = chatCtx;
         draftCtx.forceNoDbUpload = true;
         draftCtx.forceSandboxTempOnly = true;
+        if (!mAttachedLocalFolders.isEmpty()) {
+            syncWorkspaceOverlayConfig();
+        }
         if (tc.name == QLatin1String("run_autocad_script")) {
             QJsonObject localArgs;
             QString resolvedTargetOut;
@@ -13362,12 +13388,18 @@ void AiChatSessionPane::runNextPendingToolCall()
                 finishSingleToolCall(tc, prepErrEnv, false, false);
                 return;
             }
+            if (!mAttachedLocalFolders.isEmpty()) {
+                mWorkspaceOverlay.rewriteReadArgs(tc.name, localArgs);
+            }
             dispatchHeavyToolAsync(tc, localArgs, draftCtx, true, false, false);
             return;
         }
         if (planModeFileEditorTools().contains(tc.name)) {
             QJsonObject localArgs = accessDec.normalizedArgs;
             stripAllDbUploadArgs(localArgs, /*keepInputProjectId=*/true);
+            if (!mAttachedLocalFolders.isEmpty()) {
+                mWorkspaceOverlay.rewriteReadArgs(tc.name, localArgs);
+            }
             sanitizeDraftOutputPathsForSandbox(localArgs);
             dispatchHeavyToolAsync(tc, localArgs, draftCtx, true, false, false);
             return;
@@ -13378,6 +13410,9 @@ void AiChatSessionPane::runNextPendingToolCall()
             QJsonObject localArgs = accessDec.normalizedArgs;
             const bool keepInputPid = (tc.name == QStringLiteral("assemble_expertise_booklet"));
             stripAllDbUploadArgs(localArgs, keepInputPid);
+            if (!mAttachedLocalFolders.isEmpty()) {
+                mWorkspaceOverlay.rewriteReadArgs(tc.name, localArgs);
+            }
             if (tc.name == QLatin1String("build_dwg_from_twin") ||
                 tc.name == QLatin1String("build_project_package_from_twin") ||
                 tc.name == QLatin1String("project_2d_elevations_and_sections") ||

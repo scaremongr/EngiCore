@@ -11,6 +11,7 @@
 #include <QStandardPaths>
 #include <QUrl>
 #include <QUuid>
+#include <cstdio>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -319,16 +320,19 @@ bool atomicMoveFile(const QString &srcStaging,
                  .arg(QDir::toNativeSeparators(dstFinal)).arg(errCode);
     return false;
 #else
-    if (allowOverwriteExisting && (QFileInfo::exists(dstFinal) || QFileInfo(dstFinal).isSymLink())) {
-        QFile::remove(dstFinal);
-    }
     if (!allowOverwriteExisting && (QFileInfo::exists(dstFinal) || QFileInfo(dstFinal).isSymLink())) {
         outAlreadyExists = true;
         errOut = QStringLiteral("Целевой файл уже существует и перезапись запрещена: %1")
                      .arg(QDir::toNativeSeparators(dstFinal));
         return false;
     }
-    if (QFile::rename(srcStaging, dstFinal)) {
+    if (allowOverwriteExisting) {
+        const QByteArray srcBytes = QFile::encodeName(srcStaging);
+        const QByteArray dstBytes = QFile::encodeName(dstFinal);
+        if (::rename(srcBytes.constData(), dstBytes.constData()) == 0) {
+            return true;
+        }
+    } else if (QFile::rename(srcStaging, dstFinal)) {
         return true;
     }
     if (!allowOverwriteExisting && (QFileInfo::exists(dstFinal) || QFileInfo(dstFinal).isSymLink())) {
@@ -344,7 +348,14 @@ bool atomicMoveFile(const QString &srcStaging,
         errOut = QStringLiteral("Не удалось скопировать результат в целевой каталог %1.").arg(dstFinal);
         return false;
     }
-    if (QFile::rename(siblingTmp, dstFinal)) {
+    if (allowOverwriteExisting) {
+        const QByteArray sibBytes = QFile::encodeName(siblingTmp);
+        const QByteArray dstBytes = QFile::encodeName(dstFinal);
+        if (::rename(sibBytes.constData(), dstBytes.constData()) == 0) {
+            QFile::remove(srcStaging);
+            return true;
+        }
+    } else if (QFile::rename(siblingTmp, dstFinal)) {
         QFile::remove(srcStaging);
         return true;
     }
@@ -455,11 +466,17 @@ bool AiOwnedOutputTarget::prepare(const QStringList &protectedInputPaths,
                                   const QString &opTag,
                                   const QString &ext,
                                   bool allowOverwriteExisting,
-                                  QString &errOut)
+                                  QString &errOut,
+                                  bool allowTransactionalInPlace,
+                                  const QString &backupDir)
 {
     discard();
     mProtectedPaths = protectedInputPaths;
-    mAllowOverwriteExisting = allowOverwriteExisting;
+    mAllowTransactionalInPlace = allowTransactionalInPlace;
+    mAllowOverwriteExisting = allowOverwriteExisting || allowTransactionalInPlace;
+    mBackupDir = backupDir.trimmed();
+    mBackupPath.clear();
+    mExistedBeforeCommit = false;
 
     const QString cleanExt = ext.trimmed().isEmpty() ? QStringLiteral("out") : ext.trimmed().toLower();
     const QString reqTrimmed = requestedOutPathRaw.trimmed();
@@ -472,6 +489,9 @@ bool AiOwnedOutputTarget::prepare(const QStringList &protectedInputPaths,
     if (stageDir.isEmpty()) stageDir = baseOutDir;
     if (!stageDir.isEmpty() && !stageDir.endsWith(QLatin1Char('/')) && !stageDir.endsWith(QLatin1Char('\\'))) {
         stageDir.append(QLatin1Char('/'));
+    }
+    if (mBackupDir.isEmpty()) {
+        mBackupDir = stageDir + QStringLiteral(".aicore_backups");
     }
 
     auto matchesProtected = [&](const QString &cand) -> bool {
@@ -506,12 +526,12 @@ bool AiOwnedOutputTarget::prepare(const QStringList &protectedInputPaths,
                          .arg(QDir::toNativeSeparators(reqTrimmed));
             return false;
         }
-        if (matchesProtected(reqTrimmed)) {
+        if (!mAllowTransactionalInPlace && matchesProtected(reqTrimmed)) {
             errOut = QStringLiteral("Перезапись исходного файла запрещена: output_path совпадает с входным файлом (%1). Укажите новый путь.")
                          .arg(QDir::toNativeSeparators(reqTrimmed));
             return false;
         }
-        if (!allowOverwriteExisting && (reqInfo.exists() || reqInfo.isSymLink())) {
+        if (!mAllowOverwriteExisting && (reqInfo.exists() || reqInfo.isSymLink())) {
             errOut = QStringLiteral("Целевой файл уже существует и перезапись без явного подтверждения запрещена: %1. Укажите новый output_path.")
                          .arg(QDir::toNativeSeparators(reqTrimmed));
             return false;
@@ -586,11 +606,13 @@ bool AiOwnedOutputTarget::commit(QString &committedPathOut, QString &errOut)
         return false;
     }
     const QFileInfo dstInfo(mFinalPath);
-    for (const QString &p : mProtectedPaths) {
-        if (AiFileBoundaryPolicy::areSameCanonicalPath(mFinalPath, p)) {
-            discard();
-            errOut = QStringLiteral("Перезапись исходного файла запрещена.");
-            return false;
+    if (!mAllowTransactionalInPlace) {
+        for (const QString &p : mProtectedPaths) {
+            if (AiFileBoundaryPolicy::areSameCanonicalPath(mFinalPath, p)) {
+                discard();
+                errOut = QStringLiteral("Перезапись исходного файла запрещена.");
+                return false;
+            }
         }
     }
     if (!mAllowOverwriteExisting && (dstInfo.exists() || dstInfo.isSymLink())) {
@@ -598,6 +620,18 @@ bool AiOwnedOutputTarget::commit(QString &committedPathOut, QString &errOut)
         errOut = QStringLiteral("Целевой файл уже существует и перезапись запрещена: %1")
                      .arg(QDir::toNativeSeparators(mFinalPath));
         return false;
+    }
+
+    mExistedBeforeCommit = dstInfo.exists() && dstInfo.isFile();
+    if (mAllowTransactionalInPlace && mExistedBeforeCommit) {
+        QString bErr;
+        const QString bk = AiFileBoundaryPolicy::createBackupCopy(mFinalPath, mBackupDir, &bErr);
+        if (bk.isEmpty()) {
+            discard();
+            errOut = bErr.isEmpty() ? QStringLiteral("Не удалось создать резервную копию перед атомарной заменой.") : bErr;
+            return false;
+        }
+        mBackupPath = bk;
     }
 
     QDir().mkpath(dstInfo.absolutePath());
@@ -611,6 +645,34 @@ bool AiOwnedOutputTarget::commit(QString &committedPathOut, QString &errOut)
     mPrepared = false;
     mStagingPath.clear();
     committedPathOut = QDir::toNativeSeparators(mFinalPath);
+    return true;
+}
+
+bool AiOwnedOutputTarget::rollbackCommitted(QString *errOut)
+{
+    if (!mCommitted || mFinalPath.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Нет зафиксированной транзакции для отката.");
+        return false;
+    }
+    if (!mExistedBeforeCommit) {
+        if (QFileInfo::exists(mFinalPath) && !QFile::remove(mFinalPath)) {
+            if (errOut) *errOut = QStringLiteral("Не удалось удалить созданный файл при откате: %1").arg(mFinalPath);
+            return false;
+        }
+        mCommitted = false;
+        return true;
+    }
+    if (mBackupPath.isEmpty() || !QFileInfo::exists(mBackupPath)) {
+        if (errOut) *errOut = QStringLiteral("Резервная копия для отката отсутствует: %1").arg(mBackupPath);
+        return false;
+    }
+    QString mvErr;
+    if (!AiFileBoundaryPolicy::atomicReplaceFile(mBackupPath, mFinalPath, true, &mvErr)) {
+        if (errOut) *errOut = mvErr;
+        return false;
+    }
+    mBackupPath.clear();
+    mCommitted = false;
     return true;
 }
 
@@ -952,19 +1014,21 @@ AiFileBoundaryCheckResult AiFileBoundaryPolicy::validate(const QString &toolName
                     .arg(entry.rawPath, entry.fieldPath);
                 return res;
             }
-            for (const QString &readCanon : resolvedReadCanonPaths) {
-                if (QString::compare(canon, readCanon, Qt::CaseInsensitive) == 0) {
-                    res.allowed = false;
-                    res.denialCode = QStringLiteral("overwrite_source_forbidden");
-                    res.offendingField = entry.fieldPath;
-                    res.offendingPath = entry.rawPath;
-                    res.denialReason = QStringLiteral(
-                        "Перезапись входного файла «%1» через поле «%2» запрещена.")
-                        .arg(entry.rawPath, entry.fieldPath);
-                    return res;
+            if (!boundary.allowTransactionalInPlaceUpdate) {
+                for (const QString &readCanon : resolvedReadCanonPaths) {
+                    if (QString::compare(canon, readCanon, Qt::CaseInsensitive) == 0) {
+                        res.allowed = false;
+                        res.denialCode = QStringLiteral("overwrite_source_forbidden");
+                        res.offendingField = entry.fieldPath;
+                        res.offendingPath = entry.rawPath;
+                        res.denialReason = QStringLiteral(
+                            "Перезапись входного файла «%1» через поле «%2» запрещена.")
+                            .arg(entry.rawPath, entry.fieldPath);
+                        return res;
+                    }
                 }
             }
-            if (!boundary.allowOverwriteExisting) {
+            if (!boundary.allowOverwriteExisting && !boundary.allowTransactionalInPlaceUpdate) {
                 const QFileInfo fi(canon);
                 if (fi.exists() || fi.isSymLink()) {
                     res.allowed = false;
@@ -1001,6 +1065,9 @@ void AiFileBoundaryPolicy::injectBoundaryContextArgs(QJsonObject &effectiveArgs,
     }
     if (boundary.allowOverwriteExisting) {
         effectiveArgs.insert(QStringLiteral("_allow_overwrite_existing"), true);
+    }
+    if (boundary.allowTransactionalInPlaceUpdate) {
+        effectiveArgs.insert(QStringLiteral("_allow_transactional_in_place"), true);
     }
     if (boundary.enforceBoundaries) {
         QStringList rRoots = boundary.allowedReadRoots + extraAllowedReadRoots;
@@ -1041,4 +1108,48 @@ QString AiFileBoundaryPolicy::resolveDefaultOutputDir(const QJsonObject &args,
         base.append(QLatin1Char('/'));
     }
     return base;
+}
+
+bool AiFileBoundaryPolicy::atomicReplaceFile(const QString &srcStaging,
+                                             const QString &dstFinal,
+                                             bool allowOverwriteExisting,
+                                             QString *errOut,
+                                             bool *alreadyExistsOut)
+{
+    bool localAlreadyExists = false;
+    QString localErr;
+    const QFileInfo dstInfo(dstFinal);
+    if (!dstInfo.dir().exists()) {
+        QDir().mkpath(dstInfo.absolutePath());
+    }
+    const bool ok = atomicMoveFile(srcStaging, dstFinal, allowOverwriteExisting, localAlreadyExists, localErr);
+    if (alreadyExistsOut) *alreadyExistsOut = localAlreadyExists;
+    if (errOut && !ok) *errOut = localErr;
+    return ok;
+}
+
+QString AiFileBoundaryPolicy::createBackupCopy(const QString &existingPath,
+                                               const QString &backupDir,
+                                               QString *errOut)
+{
+    const QFileInfo fi(existingPath);
+    if (!fi.exists() || !fi.isFile()) {
+        if (errOut) *errOut = QStringLiteral("Исходный файл для резервной копии не найден: %1").arg(existingPath);
+        return {};
+    }
+    const QString baseDir = backupDir.trimmed().isEmpty()
+        ? (QDir::tempPath() + QStringLiteral("/aicore_backups"))
+        : backupDir.trimmed();
+    if (!QDir().mkpath(baseDir)) {
+        if (errOut) *errOut = QStringLiteral("Не удалось создать каталог резервных копий: %1").arg(baseDir);
+        return {};
+    }
+    const QString ext = fi.suffix().isEmpty() ? QStringLiteral("bak") : fi.suffix();
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(12);
+    const QString bkPath = QDir(baseDir).filePath(QStringLiteral("%1_%2.%3").arg(fi.completeBaseName(), uid, ext));
+    if (!QFile::copy(fi.absoluteFilePath(), bkPath)) {
+        if (errOut) *errOut = QStringLiteral("Не удалось скопировать файл в резервную копию: %1").arg(bkPath);
+        return {};
+    }
+    return QDir::toNativeSeparators(bkPath);
 }

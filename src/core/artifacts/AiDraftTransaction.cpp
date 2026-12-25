@@ -268,6 +268,7 @@ QJsonObject AiPublishReceipt::toJson() const
     };
     if (!artifact.artifactId.isEmpty()) o.insert(QStringLiteral("artifact"), artifact.toJson());
     if (!approval.approvalId.isEmpty()) o.insert(QStringLiteral("approval"), approval.toJson());
+    if (!backupPath.isEmpty()) o.insert(QStringLiteral("backup_path"), backupPath);
     if (!hostResponse.isEmpty()) o.insert(QStringLiteral("host_response"), hostResponse);
     if (!error.isEmpty()) o.insert(QStringLiteral("error"), error);
     return o;
@@ -292,6 +293,7 @@ bool AiPublishReceipt::fromJson(const QJsonObject &obj, AiPublishReceipt &out, Q
     r.idempotencyKey = obj.value(QStringLiteral("idempotency_key")).toString();
     r.releasedPath = obj.value(QStringLiteral("released_path")).toString();
     r.releasedSha256 = obj.value(QStringLiteral("released_sha256")).toString().trimmed().toLower();
+    r.backupPath = obj.value(QStringLiteral("backup_path")).toString();
     r.hostResponse = obj.value(QStringLiteral("host_response")).toObject();
     r.error = obj.value(QStringLiteral("error")).toString();
     r.noEffectiveChanges = obj.value(QStringLiteral("no_effective_changes")).toBool(false);
@@ -403,7 +405,8 @@ bool AiDraftTransaction::begin(const AiRunContext &runCtx,
                                const QString &tempDir,
                                const QString &journalDir,
                                bool allowOverwriteExisting,
-                               QString *errOut)
+                               QString *errOut,
+                               bool allowTransactionalInPlace)
 {
     mTarget.discard();
     mReceipt = AiPublishReceipt{};
@@ -430,7 +433,8 @@ bool AiDraftTransaction::begin(const AiRunContext &runCtx,
                          cleanFmt,
                          cleanFmt,
                          allowOverwriteExisting,
-                         prepErr)) {
+                         prepErr,
+                         allowTransactionalInPlace)) {
         mReceipt.state = AiTransactionState::Aborted;
         mReceipt.error = prepErr;
         if (errOut) *errOut = prepErr;
@@ -662,9 +666,41 @@ bool AiDraftTransaction::commitLocal(qint64 nowUtcMs, AiPublishReceipt &receiptO
     mReceipt.state = AiTransactionState::Published;
     mReceipt.releasedPath = committedPath;
     mReceipt.releasedSha256 = finalSha;
+    mReceipt.backupPath = mTarget.backupPath();
     mReceipt.error.clear();
     persistJournal();
     receiptOut = mReceipt;
+    return true;
+}
+
+bool AiDraftTransaction::rollbackLocal(QString *errOut)
+{
+    if (mReceipt.state != AiTransactionState::Published) {
+        if (errOut) *errOut = QStringLiteral("Откат возможен только для зафиксированной локальной транзакции.");
+        return false;
+    }
+    QString rbErr;
+    if (!mTarget.rollbackCommitted(&rbErr)) {
+        // Fallback: if transaction was recovered or backupPath is stored in receipt
+        if (!mReceipt.backupPath.isEmpty() && QFileInfo::exists(mReceipt.backupPath) &&
+            !mReceipt.releasedPath.isEmpty()) {
+            if (!AiFileBoundaryPolicy::atomicReplaceFile(mReceipt.backupPath, mReceipt.releasedPath, true, &rbErr)) {
+                if (errOut) *errOut = rbErr;
+                return false;
+            }
+            mReceipt.backupPath.clear();
+        } else {
+            if (errOut) *errOut = rbErr;
+            return false;
+        }
+    } else {
+        mReceipt.backupPath.clear();
+    }
+    mReceipt.state = AiTransactionState::Aborted;
+    mReceipt.error = QStringLiteral("rolled_back");
+    if (!mJournalFilePath.isEmpty()) {
+        persistJournal();
+    }
     return true;
 }
 

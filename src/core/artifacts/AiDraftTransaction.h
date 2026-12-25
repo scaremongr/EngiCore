@@ -76,6 +76,7 @@ struct AICORE_EXPORT AiPublishReceipt {
     AiApprovalRecord approval;
     QString releasedPath;
     QString releasedSha256;
+    QString backupPath;
     QJsonObject hostResponse;
     QString error;
     bool noEffectiveChanges = false;
@@ -114,12 +115,14 @@ public:
                const QString &tempDir,
                const QString &journalDir,
                bool allowOverwriteExisting = false,
-               QString *errOut = nullptr);
+               QString *errOut = nullptr,
+               bool allowTransactionalInPlace = false);
 
     void setIntendedHostTarget(int targetProjectId, int targetDocId = 0);
 
     QString stagingPath() const { return mTarget.stagingPath(); }
     QString finalPath() const { return mTarget.finalPath(); }
+    QString backupPath() const { return mReceipt.backupPath.isEmpty() ? mTarget.backupPath() : mReceipt.backupPath; }
     QString journalFilePath() const { return mJournalFilePath; }
     AiTransactionState state() const { return mReceipt.state; }
     const AiPublishReceipt &receipt() const { return mReceipt; }
@@ -141,6 +144,7 @@ public:
     void abort(const QString &reason = QStringLiteral("aborted_by_caller"));
 
     bool commitLocal(qint64 nowUtcMs, AiPublishReceipt &receiptOut);
+    bool rollbackLocal(QString *errOut = nullptr);
 
     bool commitToHost(const IAiHostBridge &host,
                       int targetProjectId,

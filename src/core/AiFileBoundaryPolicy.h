@@ -14,6 +14,7 @@ struct AICORE_EXPORT AiFileBoundaryContext {
     bool enforceBoundaries = false;
     bool blockNetworkPaths = false;
     bool allowOverwriteExisting = false;
+    bool allowTransactionalInPlaceUpdate = false;
 
     QStringList allowedReadRoots;
     QStringList allowedWriteRoots;
@@ -94,20 +95,29 @@ public:
                  const QString &opTag,
                  const QString &ext,
                  bool allowOverwriteExisting,
-                 QString &errOut);
+                 QString &errOut,
+                 bool allowTransactionalInPlace = false,
+                 const QString &backupDir = QString());
 
     QString stagingPath() const { return mStagingPath; }
     QString finalPath() const { return mFinalPath; }
+    QString backupPath() const { return mBackupPath; }
+    bool existedBeforeCommit() const { return mExistedBeforeCommit; }
     bool isPrepared() const { return mPrepared; }
 
     void discard();
     bool commit(QString &committedPathOut, QString &errOut);
+    bool rollbackCommitted(QString *errOut = nullptr);
 
 private:
     QStringList mProtectedPaths;
     QString mStagingPath;
     QString mFinalPath;
+    QString mBackupDir;
+    QString mBackupPath;
     bool mAllowOverwriteExisting = false;
+    bool mAllowTransactionalInPlace = false;
+    bool mExistedBeforeCommit = false;
     bool mPrepared = false;
     bool mCommitted = false;
 };
@@ -149,6 +159,18 @@ public:
 
     /// Resolves the default directory for omitted output paths (`_workspace_output_root` if set, else `fallbackTempDir`).
     static QString resolveDefaultOutputDir(const QJsonObject &args, const QString &fallbackTempDir);
+
+    /// Atomically moves `srcStaging` to `dstFinal` (POSIX rename without remove gap / Win32 MoveFileExW).
+    static bool atomicReplaceFile(const QString &srcStaging,
+                                  const QString &dstFinal,
+                                  bool allowOverwriteExisting,
+                                  QString *errOut = nullptr,
+                                  bool *alreadyExistsOut = nullptr);
+
+    /// Creates a unique backup copy of an existing file inside `backupDir` (or sibling `.aicore_backups` under temp).
+    static QString createBackupCopy(const QString &existingPath,
+                                    const QString &backupDir,
+                                    QString *errOut = nullptr);
 };
 
 #endif // AIFILEBOUNDARYPOLICY_H

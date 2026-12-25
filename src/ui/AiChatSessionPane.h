@@ -5,6 +5,7 @@
 #include "AiAgentService.h"
 #include "AiLlmClient.h"
 #include "AiPrivacyShield.h"
+#include "artifacts/AiWorkspaceOverlay.h"
 #include "runtime/AiEditSelfVerificationGate.h"
 #include "runtime/AiModelTransport.h"
 #include "AiSessionsSidebar.h"
@@ -490,6 +491,8 @@ private:
     QHash<QString, QJsonObject> mReadToolCache;
     QHash<int, QString> mActiveDwgDraftByPlotId; // Latest local DWG draft per plot_id for iterative multi-step editing
     QHash<QString, QString> mActiveTwinDraftByTargetPath; // Latest local project_twin.json draft in Plan Mode
+    AiWorkspaceOverlay mWorkspaceOverlay; // Universal virtual workspace draft overlay (W3-04)
+    void syncWorkspaceOverlayConfig();
     QString resolveActiveTwinDraftForArgs(const QJsonObject &args) const;
     QString activeDwgDraftPathForPlot(int plotId) const;
     int findTrackedDraftPlotIdByPath(const QString &filePath) const;

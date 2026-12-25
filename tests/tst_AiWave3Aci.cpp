@@ -4,6 +4,9 @@
 #include "AiDwgEngine.h"
 #include "AiHostBridge.h"
 #include "AiTestFixtures.h"
+#include "artifacts/AiDraftTransaction.h"
+#include "artifacts/AiWorkspaceOverlay.h"
+#include "runtime/AiRunContext.h"
 #include "runtime/AiToolCatalog.h"
 
 #include <QCoreApplication>
@@ -143,6 +146,10 @@ private slots:
     void testW303DynamicPromptActiveGroupsAndVisionFlag();
     void testW303CompactAndCliSchemaPreservesSemanticsAndBudget();
     void testW303SchemasFreeOfInternalCardPrefixesAndCleanEnglish();
+    void testW304AutonomousEndToEndBuildInspectModifyAuditPublishInPlace();
+    void testW304PlanStagingEndToEndVirtualOverlayAndApprove();
+    void testW304NoEffectiveChangesErrorCancelAndBoundaryPreservesOriginalByteForByte();
+    void testW304DraftTransactionBackupAndRollback();
 };
 
 void tst_AiWave3Aci::testW301BuildParityAndRepoListsValid()
@@ -749,6 +756,457 @@ void tst_AiWave3Aci::testW303SchemasFreeOfInternalCardPrefixesAndCleanEnglish()
         }
     }
     QCOMPARE(checkedCleaned, cleanedTools75to83.size());
+}
+
+void tst_AiWave3Aci::testW304AutonomousEndToEndBuildInspectModifyAuditPublishInPlace()
+{
+    QString err, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ws = tmp.filePath(QStringLiteral("ws"));
+    const QString sb = tmp.filePath(QStringLiteral("sb"));
+    QVERIFY(QDir().mkpath(ws));
+    QVERIFY(QDir().mkpath(sb));
+
+    AiWorkspaceOverlay overlay;
+    overlay.configure(AiWorkspaceOverlayMode::Autonomous, {ws}, sb);
+    AiAgentService svc;
+    const AiToolExecutionContext baseCtx = AiToolExecutionContext::makeInteractiveChat(2, {ws}, false);
+
+    // 1. Build 01_AR/Plan.dwg
+    const QJsonObject buildRes = overlay.executeTool(
+        svc, QStringLiteral("build_dwg_drawing"),
+        QJsonObject{
+            {QStringLiteral("output_path"), QStringLiteral("01_AR/Plan.dwg")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("sheet"), QJsonObject{{QStringLiteral("format"), QStringLiteral("A3")},
+                                                  {QStringLiteral("orientation"), QStringLiteral("landscape")},
+                                                  {QStringLiteral("scale"), QStringLiteral("1:50")}}},
+            {QStringLiteral("entities"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                            {QStringLiteral("layer"), QStringLiteral("0")},
+                            {QStringLiteral("p1"), QJsonArray{0, 0}},
+                            {QStringLiteral("p2"), QJsonArray{5000, 0}}}
+            }}
+        },
+        baseCtx);
+    QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(buildRes).toJson(QJsonDocument::Compact))));
+    const QString planPath = QDir(ws).filePath(QStringLiteral("01_AR/Plan.dwg"));
+    QVERIFY(QFileInfo::exists(planPath));
+    const QString shaInitial = AiWorkspaceOverlay::computeFileSha256Hex(planPath);
+
+    // 2. Inspect 01_AR/Plan.dwg
+    const QJsonObject insp1 = overlay.executeTool(
+        svc, QStringLiteral("inspect_dwg"),
+        QJsonObject{{QStringLiteral("file_path"), QStringLiteral("01_AR/Plan.dwg")}},
+        baseCtx);
+    QVERIFY2(insp1.value(QStringLiteral("ok")).toBool(),
+             qPrintable(insp1.value(QStringLiteral("error")).toString()));
+
+    // 3. Modify in-place with explicit file_path == output_path (no Catch-22!)
+    const QJsonObject mod1 = overlay.executeTool(
+        svc, QStringLiteral("modify_dwg_geometry"),
+        QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("01_AR/Plan.dwg")},
+            {QStringLiteral("output_path"), QStringLiteral("01_AR/Plan.dwg")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("operations"), QJsonArray{
+                QJsonObject{{QStringLiteral("op"), QStringLiteral("add")},
+                            {QStringLiteral("entities"), QJsonArray{
+                                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                                            {QStringLiteral("layer"), QStringLiteral("0")},
+                                            {QStringLiteral("p1"), QJsonArray{0, 3000}},
+                                            {QStringLiteral("p2"), QJsonArray{5000, 3000}}}
+                            }}}
+            }}
+        },
+        baseCtx);
+    QVERIFY2(mod1.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(mod1).toJson(QJsonDocument::Compact))));
+    QCOMPARE(mod1.value(QStringLiteral("result")).toObject().value(QStringLiteral("in_place_updated")).toBool(), true);
+    const QString shaAfterMod1 = AiWorkspaceOverlay::computeFileSha256Hex(planPath);
+    QVERIFY2(shaAfterMod1 != shaInitial, "In-place modify_dwg_geometry must update the file contents");
+
+    // 4. Modify in-place with omitted output_path
+    const QJsonObject mod2 = overlay.executeTool(
+        svc, QStringLiteral("modify_dwg_geometry"),
+        QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("01_AR/Plan.dwg")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("operations"), QJsonArray{
+                QJsonObject{{QStringLiteral("op"), QStringLiteral("add")},
+                            {QStringLiteral("entities"), QJsonArray{
+                                QJsonObject{{QStringLiteral("type"), QStringLiteral("circle")},
+                                            {QStringLiteral("layer"), QStringLiteral("0")},
+                                            {QStringLiteral("center"), QJsonArray{2500, 1500}},
+                                            {QStringLiteral("radius"), 400}}
+                            }}}
+            }}
+        },
+        baseCtx);
+    QVERIFY2(mod2.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(mod2).toJson(QJsonDocument::Compact))));
+    const QString shaAfterMod2 = AiWorkspaceOverlay::computeFileSha256Hex(planPath);
+    QVERIFY2(shaAfterMod2 != shaAfterMod1, "Omitted output_path in Autonomous must update the workspace file in place");
+
+    // 5. Audit & Publish album from 01_AR
+    const QJsonObject auditRes = overlay.executeTool(
+        svc, QStringLiteral("audit_dwg"),
+        QJsonObject{{QStringLiteral("file_path"), QStringLiteral("01_AR/Plan.dwg")}},
+        baseCtx);
+    QVERIFY2(auditRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(auditRes.value(QStringLiteral("error")).toString()));
+
+    const QJsonObject pubRes = overlay.executeTool(
+        svc, QStringLiteral("publish_dwg_album"),
+        QJsonObject{
+            {QStringLiteral("folder_path"), QStringLiteral("01_AR")},
+            {QStringLiteral("output_pdf"), QStringLiteral("01_AR/Album.pdf")}
+        },
+        baseCtx);
+    QVERIFY2(pubRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(pubRes).toJson(QJsonDocument::Compact))));
+    const QString albumPdf = QDir(ws).filePath(QStringLiteral("01_AR/Album.pdf"));
+    QVERIFY(QFileInfo::exists(albumPdf) && QFileInfo(albumPdf).size() > 200);
+
+    // 6. Full rollback reverts all edits and removes created files cleanly
+    QString rbErr;
+    QVERIFY2(overlay.rollbackApplied(&rbErr), qPrintable(rbErr));
+    QVERIFY(!QFileInfo::exists(albumPdf));
+    QVERIFY(!QFileInfo::exists(planPath));
+}
+
+void tst_AiWave3Aci::testW304PlanStagingEndToEndVirtualOverlayAndApprove()
+{
+    QString err, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ws = tmp.filePath(QStringLiteral("ws"));
+    const QString sb = tmp.filePath(QStringLiteral("sb"));
+    QVERIFY(QDir().mkpath(QDir(ws).filePath(QStringLiteral("01_AR"))));
+    QVERIFY(QDir().mkpath(sb));
+
+    AiAgentService svc;
+    // Seed an existing DWG on disk to prove PlanStaging never modifies it before approval
+    const QString existingDiskDwg = QDir(ws).filePath(QStringLiteral("01_AR/Existing.dwg"));
+    const QJsonObject seedRes = svc.executeTool(
+        QStringLiteral("build_dwg_drawing"),
+        QJsonObject{
+            {QStringLiteral("output_path"), existingDiskDwg},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("entities"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                            {QStringLiteral("layer"), QStringLiteral("0")},
+                            {QStringLiteral("p1"), QJsonArray{0, 0}},
+                            {QStringLiteral("p2"), QJsonArray{2000, 0}}}
+            }}
+        });
+    QVERIFY2(seedRes.value(QStringLiteral("ok")).toBool(), qPrintable(seedRes.value(QStringLiteral("error")).toString()));
+    const QString existingOrigSha = AiWorkspaceOverlay::computeFileSha256Hex(existingDiskDwg);
+
+    AiWorkspaceOverlay overlay;
+    overlay.configure(AiWorkspaceOverlayMode::PlanStaging, {ws}, sb);
+    const AiToolExecutionContext baseCtx = AiToolExecutionContext::makeInteractiveChat(0, {ws}, false);
+
+    // 1. Build new virtual 01_AR/Plan.dwg -> does NOT touch disk
+    const QJsonObject buildRes = overlay.executeTool(
+        svc, QStringLiteral("build_dwg_drawing"),
+        QJsonObject{
+            {QStringLiteral("output_path"), QStringLiteral("01_AR/Plan.dwg")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("sheet"), QJsonObject{{QStringLiteral("format"), QStringLiteral("A3")},
+                                                  {QStringLiteral("orientation"), QStringLiteral("landscape")},
+                                                  {QStringLiteral("scale"), QStringLiteral("1:50")}}},
+            {QStringLiteral("entities"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                            {QStringLiteral("layer"), QStringLiteral("0")},
+                            {QStringLiteral("p1"), QJsonArray{0, 0}},
+                            {QStringLiteral("p2"), QJsonArray{4000, 0}}}
+            }}
+        },
+        baseCtx);
+    QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(buildRes).toJson(QJsonDocument::Compact))));
+    const QString planDiskPath = QDir(ws).filePath(QStringLiteral("01_AR/Plan.dwg"));
+    QVERIFY(!QFileInfo::exists(planDiskPath));
+    QVERIFY(overlay.hasDraft(QStringLiteral("01_AR/Plan.dwg")));
+    QCOMPARE(overlay.draftFor(QStringLiteral("01_AR/Plan.dwg")).revision, 1);
+
+    // 2. Inspect & Modify & Audit virtual 01_AR/Plan.dwg
+    const QJsonObject inspRes = overlay.executeTool(
+        svc, QStringLiteral("inspect_dwg"),
+        QJsonObject{{QStringLiteral("file_path"), QStringLiteral("01_AR/Plan.dwg")}},
+        baseCtx);
+    QVERIFY2(inspRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(inspRes.value(QStringLiteral("error")).toString()));
+
+    const QJsonObject modRes = overlay.executeTool(
+        svc, QStringLiteral("modify_dwg_geometry"),
+        QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("01_AR/Plan.dwg")},
+            {QStringLiteral("output_path"), QStringLiteral("01_AR/Plan.dwg")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("operations"), QJsonArray{
+                QJsonObject{{QStringLiteral("op"), QStringLiteral("add")},
+                            {QStringLiteral("entities"), QJsonArray{
+                                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                                            {QStringLiteral("layer"), QStringLiteral("0")},
+                                            {QStringLiteral("p1"), QJsonArray{0, 2000}},
+                                            {QStringLiteral("p2"), QJsonArray{4000, 2000}}}
+                            }}}
+            }}
+        },
+        baseCtx);
+    QVERIFY2(modRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(modRes).toJson(QJsonDocument::Compact))));
+    QCOMPARE(overlay.draftFor(QStringLiteral("01_AR/Plan.dwg")).revision, 2);
+    QVERIFY(!QFileInfo::exists(planDiskPath));
+
+    const QJsonObject auditRes = overlay.executeTool(
+        svc, QStringLiteral("audit_dwg"),
+        QJsonObject{{QStringLiteral("file_path"), QStringLiteral("01_AR/Plan.dwg")}},
+        baseCtx);
+    QVERIFY2(auditRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(auditRes.value(QStringLiteral("error")).toString()));
+
+    // 3. Modify existing file in PlanStaging -> disk file stays byte-for-byte identical!
+    const QJsonObject modEx = overlay.executeTool(
+        svc, QStringLiteral("modify_dwg_geometry"),
+        QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("01_AR/Existing.dwg")},
+            {QStringLiteral("output_path"), QStringLiteral("01_AR/Existing.dwg")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("operations"), QJsonArray{
+                QJsonObject{{QStringLiteral("op"), QStringLiteral("add")},
+                            {QStringLiteral("entities"), QJsonArray{
+                                QJsonObject{{QStringLiteral("type"), QStringLiteral("circle")},
+                                            {QStringLiteral("layer"), QStringLiteral("0")},
+                                            {QStringLiteral("center"), QJsonArray{1000, 500}},
+                                            {QStringLiteral("radius"), 200}}
+                            }}}
+            }}
+        },
+        baseCtx);
+    QVERIFY2(modEx.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(modEx).toJson(QJsonDocument::Compact))));
+    QCOMPARE(AiWorkspaceOverlay::computeFileSha256Hex(existingDiskDwg), existingOrigSha);
+
+    // 4. Publish virtual folder 01_AR (sees both virtual Plan.dwg and shadowed Existing.dwg!)
+    const QJsonObject pubRes = overlay.executeTool(
+        svc, QStringLiteral("publish_dwg_album"),
+        QJsonObject{
+            {QStringLiteral("folder_path"), QStringLiteral("01_AR")},
+            {QStringLiteral("output_pdf"), QStringLiteral("01_AR/Album.pdf")}
+        },
+        baseCtx);
+    QVERIFY2(pubRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(pubRes).toJson(QJsonDocument::Compact))));
+    const QString albumDiskPath = QDir(ws).filePath(QStringLiteral("01_AR/Album.pdf"));
+    QVERIFY(!QFileInfo::exists(albumDiskPath));
+    QVERIFY(overlay.hasDraft(QStringLiteral("01_AR/Album.pdf")));
+    QCOMPARE(AiWorkspaceOverlay::computeFileSha256Hex(existingDiskDwg), existingOrigSha);
+
+    // 5. Approve / applyAllToDisk commits all drafts atomically with exact SHA-256
+    const QString planDraftSha = overlay.draftFor(QStringLiteral("01_AR/Plan.dwg")).sha256;
+    const QString exDraftSha = overlay.draftFor(QStringLiteral("01_AR/Existing.dwg")).sha256;
+    const QString albumDraftSha = overlay.draftFor(QStringLiteral("01_AR/Album.pdf")).sha256;
+    QString applyErr;
+    QVERIFY2(overlay.applyAllToDisk(&applyErr), qPrintable(applyErr));
+    QCOMPARE(AiWorkspaceOverlay::computeFileSha256Hex(planDiskPath), planDraftSha);
+    QCOMPARE(AiWorkspaceOverlay::computeFileSha256Hex(existingDiskDwg), exDraftSha);
+    QCOMPARE(AiWorkspaceOverlay::computeFileSha256Hex(albumDiskPath), albumDraftSha);
+
+    // 6. Discard leaves disk untouched
+    const QJsonObject discardedEdit = overlay.executeTool(
+        svc, QStringLiteral("write_workspace_file"),
+        QJsonObject{{QStringLiteral("file_path"), QStringLiteral("01_AR/notes.txt")},
+                    {QStringLiteral("content"), QStringLiteral("draft only")}},
+        baseCtx);
+    QVERIFY(discardedEdit.value(QStringLiteral("ok")).toBool());
+    QVERIFY(!QFileInfo::exists(QDir(ws).filePath(QStringLiteral("01_AR/notes.txt"))));
+    overlay.discardAll();
+    QVERIFY(!QFileInfo::exists(QDir(ws).filePath(QStringLiteral("01_AR/notes.txt"))));
+}
+
+void tst_AiWave3Aci::testW304NoEffectiveChangesErrorCancelAndBoundaryPreservesOriginalByteForByte()
+{
+    QString err, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &err), qPrintable(err));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ws = tmp.filePath(QStringLiteral("ws"));
+    const QString sb = tmp.filePath(QStringLiteral("sb"));
+    const QString outside = tmp.filePath(QStringLiteral("outside"));
+    QVERIFY(QDir().mkpath(ws));
+    QVERIFY(QDir().mkpath(sb));
+    QVERIFY(QDir().mkpath(outside));
+
+    AiWorkspaceOverlay autoOv;
+    autoOv.configure(AiWorkspaceOverlayMode::Autonomous, {ws}, sb);
+    AiAgentService svc;
+    const AiToolExecutionContext autoCtx = AiToolExecutionContext::makeInteractiveChat(2, {ws}, false);
+
+    // 1. Format universality: .docx, .xlsx, .las/.json, .dwg all support iterative in-place updates
+    const QJsonObject docRes = autoOv.executeTool(
+        svc, QStringLiteral("build_gost_docx"),
+        QJsonObject{{QStringLiteral("title"), QStringLiteral("Spec")},
+                    {QStringLiteral("intro_text"), QStringLiteral("Version 1")},
+                    {QStringLiteral("output_path"), QStringLiteral("docs/report.docx")}},
+        autoCtx);
+    QVERIFY2(docRes.value(QStringLiteral("ok")).toBool(), qPrintable(docRes.value(QStringLiteral("error")).toString()));
+    const QString docxPath = QDir(ws).filePath(QStringLiteral("docs/report.docx"));
+    const QString docxSha1 = AiWorkspaceOverlay::computeFileSha256Hex(docxPath);
+    const QJsonObject docEdit = autoOv.executeTool(
+        svc, QStringLiteral("edit_word_document"),
+        QJsonObject{{QStringLiteral("file_path"), QStringLiteral("docs/report.docx")},
+                    {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("Version 1"), QStringLiteral("Version 2")}}}},
+        autoCtx);
+    QVERIFY2(docEdit.value(QStringLiteral("ok")).toBool(), qPrintable(docEdit.value(QStringLiteral("error")).toString()));
+    QVERIFY(AiWorkspaceOverlay::computeFileSha256Hex(docxPath) != docxSha1);
+
+    const QJsonObject xlsRes = autoOv.executeTool(
+        svc, QStringLiteral("build_excel_pro"),
+        QJsonObject{
+            {QStringLiteral("output_path"), QStringLiteral("docs/boq.xlsx")},
+            {QStringLiteral("sheets"), QJsonArray{QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Data")},
+                {QStringLiteral("headers"), QJsonArray{QStringLiteral("Item"), QStringLiteral("Qty")}},
+                {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("Bolt"), 10}}}
+            }}}
+        },
+        autoCtx);
+    QVERIFY2(xlsRes.value(QStringLiteral("ok")).toBool(), qPrintable(xlsRes.value(QStringLiteral("error")).toString()));
+    const QString xlsxPath = QDir(ws).filePath(QStringLiteral("docs/boq.xlsx"));
+    const QString xlsxSha1 = AiWorkspaceOverlay::computeFileSha256Hex(xlsxPath);
+
+    // No-op Excel edit must leave original byte-for-byte untouched!
+    const QJsonObject xlsNoOp = autoOv.executeTool(
+        svc, QStringLiteral("edit_excel_document"),
+        QJsonObject{{QStringLiteral("file_path"), QStringLiteral("docs/boq.xlsx")},
+                    {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("DOES_NOT_EXIST_999"), QStringLiteral("X")}}}},
+        autoCtx);
+    QVERIFY(xlsNoOp.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(xlsNoOp.value(QStringLiteral("result")).toObject().value(QStringLiteral("no_effective_changes")).toBool(), true);
+    QCOMPARE(AiWorkspaceOverlay::computeFileSha256Hex(xlsxPath), xlsxSha1);
+
+    // Effective Excel edit updates in place
+    const QJsonObject xlsEdit = autoOv.executeTool(
+        svc, QStringLiteral("edit_excel_document"),
+        QJsonObject{{QStringLiteral("file_path"), QStringLiteral("docs/boq.xlsx")},
+                    {QStringLiteral("edit_cells"), QJsonArray{
+                        QJsonObject{{QStringLiteral("sheet"), QStringLiteral("Data")},
+                                    {QStringLiteral("cell"), QStringLiteral("B2")},
+                                    {QStringLiteral("value"), 25}}
+                    }}},
+        autoCtx);
+    QVERIFY2(xlsEdit.value(QStringLiteral("ok")).toBool(), qPrintable(xlsEdit.value(QStringLiteral("error")).toString()));
+    QVERIFY(AiWorkspaceOverlay::computeFileSha256Hex(xlsxPath) != xlsxSha1);
+
+    // 2. DWG no_effective_changes and invalid operation preserve original byte-for-byte
+    const QJsonObject dwgBuild = autoOv.executeTool(
+        svc, QStringLiteral("build_dwg_drawing"),
+        QJsonObject{
+            {QStringLiteral("output_path"), QStringLiteral("cad/part.dwg")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("entities"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
+                            {QStringLiteral("layer"), QStringLiteral("0")},
+                            {QStringLiteral("position"), QJsonArray{0, 0}},
+                            {QStringLiteral("text"), QStringLiteral("KEEP_ME")},
+                            {QStringLiteral("height"), 100}}
+            }}
+        },
+        autoCtx);
+    QVERIFY2(dwgBuild.value(QStringLiteral("ok")).toBool(), qPrintable(dwgBuild.value(QStringLiteral("error")).toString()));
+    const QString dwgPath = QDir(ws).filePath(QStringLiteral("cad/part.dwg"));
+    const QString dwgSha1 = AiWorkspaceOverlay::computeFileSha256Hex(dwgPath);
+
+    const QJsonObject dwgNoOp = autoOv.executeTool(
+        svc, QStringLiteral("replace_dwg_text"),
+        QJsonObject{{QStringLiteral("file_path"), QStringLiteral("cad/part.dwg")},
+                    {QStringLiteral("output_path"), QStringLiteral("cad/part.dwg")},
+                    {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("MISSING_TOKEN_XYZ"), QStringLiteral("NEW")}}}},
+        autoCtx);
+    QVERIFY(dwgNoOp.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(dwgNoOp.value(QStringLiteral("result")).toObject().value(QStringLiteral("no_effective_changes")).toBool(), true);
+    QCOMPARE(AiWorkspaceOverlay::computeFileSha256Hex(dwgPath), dwgSha1);
+
+    // 3. Path traversal outside workspace is rejected in both modes and creates nothing outside ws
+    const QJsonObject badAuto = autoOv.executeTool(
+        svc, QStringLiteral("write_workspace_file"),
+        QJsonObject{{QStringLiteral("file_path"), QStringLiteral("../outside/evil.txt")},
+                    {QStringLiteral("content"), QStringLiteral("nope")}},
+        autoCtx);
+    QVERIFY(!badAuto.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(badAuto.value(QStringLiteral("denial_code")).toString(), QStringLiteral("write_path_outside_boundary"));
+    QVERIFY(!QFileInfo::exists(QDir(outside).filePath(QStringLiteral("evil.txt"))));
+
+    AiWorkspaceOverlay stageOv;
+    stageOv.configure(AiWorkspaceOverlayMode::PlanStaging, {ws}, sb);
+    const QJsonObject badStage = stageOv.executeTool(
+        svc, QStringLiteral("write_workspace_file"),
+        QJsonObject{{QStringLiteral("file_path"), QStringLiteral("../outside/evil2.txt")},
+                    {QStringLiteral("content"), QStringLiteral("nope")}},
+        AiToolExecutionContext::makeInteractiveChat(0, {ws}, false));
+    QVERIFY(!badStage.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(badStage.value(QStringLiteral("denial_code")).toString(), QStringLiteral("write_path_outside_boundary"));
+    QVERIFY(!QFileInfo::exists(QDir(outside).filePath(QStringLiteral("evil2.txt"))));
+}
+
+void tst_AiWave3Aci::testW304DraftTransactionBackupAndRollback()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString targetPath = tmp.filePath(QStringLiteral("existing.txt"));
+    const QString tempDir = tmp.filePath(QStringLiteral("stage"));
+    const QString journalDir = tmp.filePath(QStringLiteral("journal"));
+    QVERIFY(QDir().mkpath(tempDir));
+    QVERIFY(QDir().mkpath(journalDir));
+
+    {
+        QFile f(targetPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(f.write("ORIGINAL_CONTENT_V1"), qint64(19));
+    }
+    const QString origSha = AiWorkspaceOverlay::computeFileSha256Hex(targetPath);
+
+    AiRunContext runCtx;
+    runCtx.runId = QStringLiteral("w304_tx_test");
+    runCtx.channel = QStringLiteral("chat");
+    runCtx.accessContext = AiToolExecutionContext::makeInteractiveChat(2, {tmp.path()}, false);
+
+    AiDraftTransaction tx;
+    QString err;
+    // Default allowTransactionalInPlace=false must STILL reject source overwrite!
+    QVERIFY(!tx.begin(runCtx, QStringLiteral("txt"), {targetPath}, targetPath, tmp.path(), tempDir, journalDir, false, &err, false));
+
+    // With allowTransactionalInPlace=true, stage -> approve -> commitLocal creates backup and swaps atomically
+    QVERIFY2(tx.begin(runCtx, QStringLiteral("txt"), {targetPath}, targetPath, tmp.path(), tempDir, journalDir, false, &err, true),
+             qPrintable(err));
+    {
+        QFile sf(tx.stagingPath());
+        QVERIFY(sf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(sf.write("UPDATED_CONTENT_V2"), qint64(18));
+    }
+    QVERIFY2(tx.stageProducedArtifact({}, QStringLiteral("v1"), true, &err), qPrintable(err));
+    QVERIFY2(tx.approve(QStringLiteral("tester"), QStringLiteral("in-place test"), QStringLiteral("idem_w304_1"), 0, 0, &err),
+             qPrintable(err));
+
+    AiPublishReceipt receipt;
+    QVERIFY2(tx.commitLocal(0, receipt), qPrintable(receipt.error));
+    QCOMPARE(receipt.state, AiTransactionState::Published);
+    QVERIFY(!receipt.backupPath.isEmpty() && QFileInfo::exists(receipt.backupPath));
+    QVERIFY(AiWorkspaceOverlay::computeFileSha256Hex(targetPath) != origSha);
+
+    // Rollback restores original file byte-for-byte
+    QVERIFY2(tx.rollbackLocal(&err), qPrintable(err));
+    QCOMPARE(AiWorkspaceOverlay::computeFileSha256Hex(targetPath), origSha);
 }
 
 QTEST_MAIN(tst_AiWave3Aci)
