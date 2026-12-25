@@ -68,11 +68,14 @@ namespace AiDwgCore.Tests
                 ["handles"] = new JArray(handle), ["handles ["] = new JArray("bad") });
             var caps = Program.DispatchWithCache(new JObject { ["op"] = "capabilities" }, cache);
             var actions = caps["modify_actions"].Values<string>().ToArray();
-            check(actions.Length == 37 && actions.Distinct(StringComparer.OrdinalIgnoreCase).Count() == 37 &&
+            check(actions.Length == 47 && actions.Distinct(StringComparer.OrdinalIgnoreCase).Count() == 47 &&
                 actions.Contains("translate") && actions.Contains("script") &&
                 actions.Contains("explode") && actions.Contains("burst") && actions.Contains("join") &&
                 actions.Contains("fillet") && actions.Contains("chamfer") && actions.Contains("trim") &&
-                actions.Contains("extend") && actions.Contains("align") && actions.Contains("pedit_join"),
+                actions.Contains("extend") && actions.Contains("align") && actions.Contains("pedit_join") &&
+                actions.Contains("insert_vertex") && actions.Contains("move_vertex") && actions.Contains("delete_vertex") &&
+                actions.Contains("set_bulge") && actions.Contains("break") && actions.Contains("boolean_contours") &&
+                actions.Contains("edit_data_table"),
                 "F05 CAD action compatibility");
 
             // A broken restriction must not turn a targeted delete into a whole-layer delete.

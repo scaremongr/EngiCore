@@ -5016,6 +5016,9 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             RunW309StatefulSessionAndScaleTests(dir, Assert);
             passed.Add("w309_stateful_session_and_scale");
 
+            RunW310ScriptMacrosTrimRemapTablesTests(dir, Assert);
+            passed.Add("w310_script_macros_trim_remap_tables");
+
             swTotal.Stop();
             return new JObject
             {
@@ -6204,12 +6207,25 @@ cad.dim(1500, 3500, 5500, 3500, 150);
                     ["action"] = "trim",
                     ["handles"] = new JArray { DwgHelpers.FormatHandle(target.Handle) },
                     ["boundary_handles"] = new JArray { DwgHelpers.FormatHandle(cutter.Handle) },
-                    ["pick_point"] = new JArray(15, 0)
+                    ["pick_point"] = new JArray(5, 0)
                 });
-                Assert(rt["doc_path"] != null, "NAT01 trim must save: " + rt["res"]);
+                Assert(rt["doc_path"] != null, "NAT01 trim (default cut_picked) must save: " + rt["res"]);
                 var td = Load(rt["doc_path"].ToString());
                 Assert(td.ModelSpace.Entities.OfType<Line>().Any(l =>
-                    Math.Abs(l.StartPoint.X - 10) < 1e-6 && Math.Abs(l.EndPoint.X - 20) < 1e-6), "NAT01 trim must keep [10,20] segment");
+                    Math.Abs(l.StartPoint.X - 10) < 1e-6 && Math.Abs(l.EndPoint.X - 20) < 1e-6), "NAT01 trim cut_picked must cut [0,10] and keep [10,20] segment");
+
+                var rtKeep = Modify(p, "trim_keep", new JObject
+                {
+                    ["action"] = "trim",
+                    ["trim_mode"] = "keep_picked",
+                    ["handles"] = new JArray { DwgHelpers.FormatHandle(target.Handle) },
+                    ["boundary_handles"] = new JArray { DwgHelpers.FormatHandle(cutter.Handle) },
+                    ["pick_point"] = new JArray(15, 0)
+                });
+                Assert(rtKeep["doc_path"] != null, "NAT01 trim (keep_picked) must save: " + rtKeep["res"]);
+                var tdKeep = Load(rtKeep["doc_path"].ToString());
+                Assert(tdKeep.ModelSpace.Entities.OfType<Line>().Any(l =>
+                    Math.Abs(l.StartPoint.X - 10) < 1e-6 && Math.Abs(l.EndPoint.X - 20) < 1e-6), "NAT01 trim keep_picked must keep [10,20] segment");
 
                 string pe = Next("extend_src.dwg");
                 var de = new CadDocument(ACadVersion.AC1032);
@@ -10276,6 +10292,224 @@ END-ISO-10303-21;
                 "W3-09 full view must keep all 30 insert_handles: " + fullGrp);
             Assert(!inspFull.Value<bool>("xref_layers_grouped") && (inspFull["layers"] as JArray)?.Count >= 30,
                 "W3-09 full view must keep all XRef layers in layers[]");
+        }
+
+        private static void RunW310ScriptMacrosTrimRemapTablesTests(string dir, Action<bool, string> Assert)
+        {
+            string wdir = Path.Combine(dir, "w310_macros_remap_tables");
+            Directory.CreateDirectory(wdir);
+            bool Near(double a, double b) => Math.Abs(a - b) < 1e-2;
+            CadDocument Load(string p) { var w = new List<string>(); return DwgHelpers.LoadDocument(p, w); }
+
+            // 1. Modern JS syntax + topological macros (wall, doorInWall, windowInWall, roomTag, hatchAtPoint) + native MultiLeader
+            string scriptDwg = Path.Combine(wdir, "w310_script.dwg");
+            string js =
+                "let arr = [10, 20, 30, 40];\n" +
+                "let [first, , third = 99, ...tail] = arr;\n" +
+                "let obj = { a: 5, nested: { v: 7 }, b: 2, c: 3 };\n" +
+                "let { a: A, nested: { v: V }, miss = 11, ...objRest } = obj;\n" +
+                "let bits = ((1 << 4) | (6 ^ 2)) & ~1;\n" + // 16 | 4 = 20, 20 & ~1 = 20
+                "let shr = (-8 >> 1);\n" + // -4
+                "let ushr = (16 >>> 2);\n" + // 4
+                "let cnt = 0;\n" +
+                "do { cnt++; } while (cnt < 3);\n" +
+                "let ft = 0;\n" +
+                "switch (cnt) { case 3: ft += 1; case 4: ft += 2; break; default: ft = -99; }\n" +
+                "let fb = null ?? 'OK';\n" +
+                "let optNil = obj?.missing?.arr[0]?.();\n" +
+                "let sumKeys = 0;\n" +
+                "for (let { k } of [{ k: 1 }, { k: 2 }]) { sumKeys += k; }\n" +
+                "let summary = `${first}_${third}_${tail.length}_${A}_${V}_${miss}_${bits}_${shr}_${ushr}_${ft}_${fb}_${optNil ?? 'N'}_${sumKeys}_${objRest.b}`;\n" +
+                "cad.rect(0, 0, 5000, 4000, { layer: '0' });\n" +
+                "cad.hatchAtPoint(2500, 2000, 'ANSI31', 100);\n" +
+                "cad.mleader([5000, 4000], [6000, 4800], summary);\n" +
+                "let w1 = cad.wall([0, 0], [5000, 0], 250);\n" +
+                "cad.doorInWall(w1, 1000, 900);\n" +
+                "cad.windowInWall(w1, 3000, 1200);\n" +
+                "cad.roomTag([2500, 2000], '101', 'Office', '20.0');\n";
+            var scRes = DwgBuilder.BuildDrawing(new JObject
+            {
+                ["output_path"] = scriptDwg,
+                ["units"] = "mm",
+                ["scale"] = "1:50",
+                ["also_render_preview"] = false,
+                ["cad_script"] = js
+            });
+            Assert(scRes.Value<bool>("created") && File.Exists(scriptDwg), "W3-10 script build failed: " + scRes);
+            var scDoc = Load(scriptDwg);
+            Assert(scDoc.ModelSpace.Entities.OfType<Hatch>().Any(), "W3-10 cad.hatchAtPoint must create a Hatch entity");
+            var mldr = scDoc.ModelSpace.Entities.OfType<MultiLeader>().FirstOrDefault();
+            Assert(mldr != null && (mldr.ContextData?.TextLabel ?? "").Contains("10_30_1_5_7_11_20_-4_4_3_OK_N_3_2"),
+                "W3-10 modern JS / native MultiLeader mismatch: " + (mldr?.ContextData?.TextLabel ?? "null"));
+            Assert(scDoc.ModelSpace.Entities.OfType<Insert>().Any(i => i.Block != null && i.Block.Name.Contains("DOOR")),
+                "W3-10 cad.doorInWall must insert door block");
+            Assert(scDoc.ModelSpace.Entities.OfType<Insert>().Any(i => i.Block != null && i.Block.Name.Contains("WINDOW")),
+                "W3-10 cad.windowInWall must insert window block");
+            Assert(scDoc.ModelSpace.Entities.OfType<Insert>().Any(i => i.Block != null && i.Block.Name.Contains("ROOM_TAG")),
+                "W3-10 cad.roomTag must insert room tag block");
+
+            // 2. Single-batch 2-step trim (cut_picked) + fillet using ORIGINAL handle via handle_remap
+            string batchSrc = Path.Combine(wdir, "batch_src.dwg");
+            string batchOut = Path.Combine(wdir, "batch_out.dwg");
+            string hHoriz, hVert;
+            {
+                var d = new CadDocument(ACadVersion.AC1032);
+                var lh = new Line(new XYZ(-500, 0, 0), new XYZ(1000, 0, 0)) { Layer = d.Layers["0"] };
+                var lv = new Line(new XYZ(0, -500, 0), new XYZ(0, 1000, 0)) { Layer = d.Layers["0"] };
+                d.ModelSpace.Entities.Add(lh);
+                d.ModelSpace.Entities.Add(lv);
+                DwgWriter.Write(batchSrc, d);
+                var ld = Load(batchSrc);
+                hHoriz = DwgHelpers.FormatHandle(ld.ModelSpace.Entities.OfType<Line>().First(l => Near(l.StartPoint.X, -500)).Handle);
+                hVert = DwgHelpers.FormatHandle(ld.ModelSpace.Entities.OfType<Line>().First(l => Near(l.StartPoint.Y, -500)).Handle);
+            }
+            var batchRes = DwgGeometryModifier.ModifyGeometry(new JObject
+            {
+                ["file_path"] = batchSrc,
+                ["output_path"] = batchOut,
+                ["also_render_preview"] = false,
+                ["operations"] = new JArray
+                {
+                    new JObject
+                    {
+                        ["action"] = "trim",
+                        ["handles"] = new JArray(hHoriz),
+                        ["boundary_handles"] = new JArray(hVert),
+                        ["pick_point"] = new JArray(-250, 0)
+                    },
+                    new JObject
+                    {
+                        ["action"] = "fillet",
+                        ["handles"] = new JArray(hHoriz, hVert),
+                        ["radius"] = 100
+                    }
+                }
+            });
+            Assert(batchRes.Value<bool>("saved"), "W3-10 trim+fillet batch failed: " + batchRes);
+            Assert(batchRes["handle_remap"] is JObject hmap && hmap.Count >= 1,
+                "W3-10 handle_remap must be emitted after trim+fillet batch: " + batchRes);
+            var batchDoc = Load(batchOut);
+            Assert(batchDoc.ModelSpace.Entities.OfType<Arc>().Any(a => Near(a.Radius, 100)),
+                "W3-10 fillet step after trim via handle_remap must create R=100 arc");
+
+            // 3. PolylineEditing2D wired actions (insert_vertex, move_vertex, set_bulge, break, boolean_contours)
+            string polySrc = Path.Combine(wdir, "poly_src.dwg");
+            string polyOut = Path.Combine(wdir, "poly_out.dwg");
+            string hPoly;
+            {
+                var d = new CadDocument(ACadVersion.AC1032);
+                var pl = new LwPolyline { IsClosed = false, Layer = d.Layers["0"] };
+                pl.Vertices.Add(new LwPolyline.Vertex(new XY(0, 0)));
+                pl.Vertices.Add(new LwPolyline.Vertex(new XY(1000, 0)));
+                pl.Vertices.Add(new LwPolyline.Vertex(new XY(1000, 500)));
+                d.ModelSpace.Entities.Add(pl);
+                DwgWriter.Write(polySrc, d);
+                hPoly = DwgHelpers.FormatHandle(Load(polySrc).ModelSpace.Entities.OfType<LwPolyline>().First().Handle);
+            }
+            var polyRes = DwgGeometryModifier.ModifyGeometry(new JObject
+            {
+                ["file_path"] = polySrc,
+                ["output_path"] = polyOut,
+                ["also_render_preview"] = false,
+                ["operations"] = new JArray
+                {
+                    new JObject { ["action"] = "insert_vertex", ["handles"] = new JArray(hPoly), ["segment_index"] = 0, ["point"] = new JArray(500, 0) },
+                    new JObject { ["action"] = "move_vertex", ["handles"] = new JArray(hPoly), ["vertex_index"] = 1, ["point"] = new JArray(500, 200) },
+                    new JObject { ["action"] = "set_bulge", ["handles"] = new JArray(hPoly), ["segment_index"] = 0, ["bulge"] = 0.5 }
+                }
+            });
+            Assert(polyRes.Value<bool>("saved"), "W3-10 polyline ops failed: " + polyRes);
+            var polyDoc = Load(polyOut);
+            var editedPl = polyDoc.ModelSpace.Entities.OfType<LwPolyline>().FirstOrDefault();
+            Assert(editedPl != null && editedPl.Vertices.Count == 4 && Math.Abs(editedPl.Vertices[0].Bulge - 0.5) < 1e-3 && Near(editedPl.Vertices[1].Location.Y, 200),
+                "W3-10 edited polyline mismatch");
+
+            // 4. Stretch updating associative DimensionLinear
+            string dimSrc = Path.Combine(wdir, "dim_src.dwg");
+            string dimOut = Path.Combine(wdir, "dim_out.dwg");
+            {
+                var d = new CadDocument(ACadVersion.AC1032);
+                d.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(1000, 0, 0)) { Layer = d.Layers["0"] });
+                d.ModelSpace.Entities.Add(new DimensionLinear
+                {
+                    FirstPoint = new XYZ(0, 0, 0),
+                    SecondPoint = new XYZ(1000, 0, 0),
+                    DefinitionPoint = new XYZ(1000, 200, 0),
+                    TextMiddlePoint = new XYZ(500, 200, 0),
+                    Layer = d.Layers["0"]
+                });
+                DwgWriter.Write(dimSrc, d);
+            }
+            var stRes = DwgGeometryModifier.ModifyGeometry(new JObject
+            {
+                ["file_path"] = dimSrc,
+                ["output_path"] = dimOut,
+                ["also_render_preview"] = false,
+                ["operations"] = new JArray
+                {
+                    new JObject
+                    {
+                        ["action"] = "stretch",
+                        ["window"] = new JArray(800, -100, 1200, 300),
+                        ["delta"] = new JArray(500, 0)
+                    }
+                }
+            });
+            Assert(stRes.Value<bool>("saved"), "W3-10 stretch dim failed: " + stRes);
+            var stDim = Load(dimOut).ModelSpace.Entities.OfType<DimensionLinear>().FirstOrDefault();
+            Assert(stDim != null && Near(stDim.SecondPoint.X, 1500) && Near(stDim.FirstPoint.X, 0),
+                "W3-10 stretch must move DimensionLinear.SecondPoint from 1000 to 1500, got " + (stDim == null ? "null" : stDim.SecondPoint.ToString()));
+
+            // 5. TableEntity edit_data_table + DwgEditor.ReplaceText round-trip
+            string tblSrc = Path.Combine(wdir, "tbl_src.dwg");
+            string tblOut = Path.Combine(wdir, "tbl_out.dwg");
+            string tblRep = Path.Combine(wdir, "tbl_rep.dwg");
+            {
+                var d = new CadDocument(ACadVersion.AC1032);
+                GostTableGenerator.UpsertTable(d, d.ModelSpace, "W310_TBL", new JObject
+                {
+                    ["title"] = "Spec",
+                    ["pos"] = new JArray(0, 0),
+                    ["raw_units"] = true,
+                    ["col_widths"] = new JArray(20, 110, 25),
+                    ["headers"] = new JArray("Pos", "Name", "Qty"),
+                    ["rows"] = JArray.Parse("[[\"1\", \"OLD_VALVE\", \"4\"]]")
+                }, 1.0);
+                DwgWriter.Write(tblSrc, d);
+            }
+            string hTbl = DwgHelpers.FormatHandle(Load(tblSrc).ModelSpace.Entities.OfType<TableEntity>().First().Handle);
+            var teRes = DwgGeometryModifier.ModifyGeometry(new JObject
+            {
+                ["file_path"] = tblSrc,
+                ["output_path"] = tblOut,
+                ["also_render_preview"] = false,
+                ["operations"] = new JArray
+                {
+                    new JObject
+                    {
+                        ["action"] = "edit_data_table",
+                        ["handles"] = new JArray(hTbl),
+                        ["updates"] = new JArray(new JObject { ["row"] = 1, ["col"] = 2, ["value"] = "9" }),
+                        ["add_rows"] = JArray.Parse("[[\"2\", \"PUMP\", \"1\"]]")
+                    }
+                }
+            });
+            Assert(teRes.Value<bool>("saved"), "W3-10 edit_data_table failed: " + teRes);
+            var tblCheck = Load(tblOut).ModelSpace.Entities.OfType<TableEntity>().First();
+            var rowsCheck = DwgHelpers.ExtractTableContent(tblCheck, 20, out _);
+            Assert(rowsCheck.Count >= 3 && rowsCheck[1][2] == "9" && rowsCheck[2][1] == "PUMP",
+                "W3-10 TableEntity edits did not survive round-trip: " + JArray.FromObject(rowsCheck));
+
+            var repRes = DwgEditor.ReplaceText(new JObject
+            {
+                ["file_path"] = tblOut,
+                ["output_path"] = tblRep,
+                ["replacements"] = new JObject { ["OLD_VALVE"] = "NEW_VALVE" }
+            });
+            Assert(repRes.Value<bool>("saved"), "W3-10 DwgEditor.ReplaceText on TableEntity failed: " + repRes);
+            var rowsRep = DwgHelpers.ExtractTableContent(Load(tblRep).ModelSpace.Entities.OfType<TableEntity>().First(), 20, out _);
+            Assert(rowsRep.Count >= 2 && rowsRep[1][1] == "NEW_VALVE",
+                "W3-10 TableEntity ReplaceText did not survive round-trip: " + JArray.FromObject(rowsRep));
         }
     }
 }

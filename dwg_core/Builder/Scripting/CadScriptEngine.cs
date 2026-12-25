@@ -383,6 +383,15 @@ namespace AiDwgCore.Builder.Scripting
                     ["anchor"] = (NativeScriptFunc)FnResolvePoint,
                     ["axisX"] = (NativeScriptFunc)FnAxisX,
                     ["axisY"] = (NativeScriptFunc)FnAxisY,
+                    ["doubleSegment"] = (NativeScriptFunc)FnDoubleSegment,
+                    ["wall"] = (NativeScriptFunc)FnWall,
+                    ["openingInWall"] = (NativeScriptFunc)FnOpeningInWall,
+                    ["doorInWall"] = (NativeScriptFunc)FnDoorInWall,
+                    ["windowInWall"] = (NativeScriptFunc)FnWindowInWall,
+                    ["zoneTag"] = (NativeScriptFunc)FnZoneTag,
+                    ["roomTag"] = (NativeScriptFunc)FnZoneTag,
+                    ["hatchAtPoint"] = (NativeScriptFunc)FnHatchAtPoint,
+                    ["mleader"] = (NativeScriptFunc)FnMLeader,
                     ["geom"] = BuildGeomNamespace()
                 };
             }
@@ -2745,6 +2754,400 @@ namespace AiDwgCore.Builder.Scripting
                 if (resolver != null && resolver.TryGetYAxis(name, out val))
                     return val;
                 throw new InvalidOperationException("Ось/база Y '" + name + "' не найдена.");
+            }
+
+            // ===================== W3-10: TOPOLOGICAL MACROS & NATIVE MLEADER =====================
+
+            private sealed class ScriptWallRecord
+            {
+                public int Id;
+                public XY A;
+                public XY B;
+                public double Thickness;
+                public string Layer;
+                public List<int> EntityIds = new List<int>();
+                public List<Tuple<double, double>> Openings = new List<Tuple<double, double>>();
+            }
+
+            private readonly Dictionary<int, ScriptWallRecord> _walls = new Dictionary<int, ScriptWallRecord>();
+            private int _nextWallId = 1;
+
+            private object FnDoubleSegment(List<object> a)
+            {
+                return FnWall(a);
+            }
+
+            private object FnWall(List<object> a)
+            {
+                if (a == null || a.Count < 2)
+                    throw new ArgumentException("cad.wall(p1, p2, thickness?, opts?) требует минимум 2 аргумента.");
+
+                // Polyline form: cad.wall([[x,y], ...], thickness, opts?)
+                if (a[0] is List<object> ptsList && ptsList.Count >= 2 && IsPointArg(ptsList[0]))
+                {
+                    double thPoly = a.Count >= 2 ? Math.Abs(CadScriptEvaluator.ToNumber(a[1])) : 200.0;
+                    if (thPoly < 1e-3) thPoly = 200.0;
+                    var optsPoly = AsOpts(a.ElementAtOrDefault(2));
+                    bool closed = GetOptBool(optsPoly, "closed", false);
+                    var wallIds = new List<object>();
+                    int segCount = closed ? ptsList.Count : ptsList.Count - 1;
+                    for (int i = 0; i < segCount; i++)
+                    {
+                        var pa = ptsList[i];
+                        var pb = ptsList[(i + 1) % ptsList.Count];
+                        wallIds.Add(CreateSingleWall(ToXY(pa), ToXY(pb), thPoly, optsPoly));
+                    }
+                    return wallIds;
+                }
+
+                // Single segment form: cad.wall(p1, p2, thickness?, opts?) OR (x1, y1, x2, y2, thickness?, opts?)
+                XY p1, p2;
+                double th;
+                Dictionary<string, object> opts;
+                if (IsPointArg(a[0]) && IsPointArg(a[1]))
+                {
+                    p1 = ToXY(a[0]);
+                    p2 = ToXY(a[1]);
+                    th = a.Count >= 3 && !(a[2] is Dictionary<string, object>) ? Math.Abs(CadScriptEvaluator.ToNumber(a[2])) : 200.0;
+                    opts = a.Count >= 3 && a[2] is Dictionary<string, object> d2 ? d2 : AsOpts(a.ElementAtOrDefault(3));
+                }
+                else
+                {
+                    p1 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1)));
+                    p2 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3)));
+                    th = a.Count >= 5 && !(a[4] is Dictionary<string, object>) ? Math.Abs(CadScriptEvaluator.ToNumber(a[4])) : 200.0;
+                    opts = a.Count >= 5 && a[4] is Dictionary<string, object> d4 ? d4 : AsOpts(a.ElementAtOrDefault(5));
+                }
+                if (th < 1e-3) th = 200.0;
+                return CreateSingleWall(p1, p2, th, opts);
+            }
+
+            private double CreateSingleWall(XY p1, XY p2, double thickness, Dictionary<string, object> opts)
+            {
+                double dx = p2.X - p1.X;
+                double dy = p2.Y - p1.Y;
+                double len = Math.Sqrt(dx * dx + dy * dy);
+                if (len < 1e-6) return -1.0;
+
+                string lay = GetOptStr(opts, "layer", "АР_Стены");
+                int wid = _nextWallId++;
+                var rec = new ScriptWallRecord
+                {
+                    Id = wid,
+                    A = p1,
+                    B = p2,
+                    Thickness = thickness,
+                    Layer = lay
+                };
+                RebuildWallEntities(rec, opts);
+                _walls[wid] = rec;
+                return wid;
+            }
+
+            private void RebuildWallEntities(ScriptWallRecord rec, Dictionary<string, object> opts)
+            {
+                // Remove previous entities for this wall if rebuilding after opening cut
+                foreach (int oldId in rec.EntityIds)
+                {
+                    if (oldId >= 0 && oldId < _registry.Count && _registry[oldId] != null)
+                    {
+                        var oldEnt = _registry[oldId];
+                        _targetBlock.Entities.Remove(oldEnt);
+                        _entityToIdx.Remove(oldEnt);
+                        _registry[oldId] = null;
+                    }
+                }
+                rec.EntityIds.Clear();
+
+                double dx = rec.B.X - rec.A.X;
+                double dy = rec.B.Y - rec.A.Y;
+                double len = Math.Sqrt(dx * dx + dy * dy);
+                if (len < 1e-6) return;
+                double ux = dx / len, uy = dy / len;
+                double nx = -uy * (rec.Thickness * 0.5), ny = ux * (rec.Thickness * 0.5);
+
+                // Merge overlapping openings and compute solid spans
+                var merged = new List<Tuple<double, double>>();
+                foreach (var op in rec.Openings.OrderBy(o => o.Item1))
+                {
+                    double s = Math.Max(0.0, op.Item1);
+                    double e = Math.Min(len, op.Item2);
+                    if (e - s < 1e-3) continue;
+                    if (merged.Count > 0 && s <= merged[merged.Count - 1].Item2 + 1e-3)
+                    {
+                        var prev = merged[merged.Count - 1];
+                        merged[merged.Count - 1] = Tuple.Create(prev.Item1, Math.Max(prev.Item2, e));
+                    }
+                    else
+                    {
+                        merged.Add(Tuple.Create(s, e));
+                    }
+                }
+
+                var spans = new List<Tuple<double, double>>();
+                double cur = 0.0;
+                foreach (var m in merged)
+                {
+                    if (m.Item1 - cur > 1e-2) spans.Add(Tuple.Create(cur, m.Item1));
+                    cur = Math.Max(cur, m.Item2);
+                }
+                if (len - cur > 1e-2) spans.Add(Tuple.Create(cur, len));
+
+                var wallOpts = opts != null ? new Dictionary<string, object>(opts, StringComparer.Ordinal) : new Dictionary<string, object>(StringComparer.Ordinal);
+                if (!wallOpts.ContainsKey("layer")) wallOpts["layer"] = rec.Layer;
+
+                foreach (var sp in spans)
+                {
+                    XY sa = new XY(rec.A.X + ux * sp.Item1, rec.A.Y + uy * sp.Item1);
+                    XY sb = new XY(rec.A.X + ux * sp.Item2, rec.A.Y + uy * sp.Item2);
+                    var quad = new List<XY>
+                    {
+                        new XY(sa.X + nx, sa.Y + ny),
+                        new XY(sb.X + nx, sb.Y + ny),
+                        new XY(sb.X - nx, sb.Y - ny),
+                        new XY(sa.X - nx, sa.Y - ny)
+                    };
+                    var pl = ProceduralGeometry.MakeLwPolyline(quad, closed: true, constantWidth: 0.0);
+                    int eid = RegisterEntity(pl, wallOpts, rec.Layer, preferCanonicalLayer: true);
+                    rec.EntityIds.Add(eid);
+                    string pat = GetOptStr(wallOpts, "hatch", null);
+                    if (!string.IsNullOrWhiteSpace(pat))
+                    {
+                        double hScale = GetOptDouble(wallOpts, "hatchScale", _effScale);
+                        var h = PrimitiveBuilder.BuildHatchFromRings(quad, null, pat, hScale);
+                        if (h != null)
+                        {
+                            int hid = RegisterEntity(h, new Dictionary<string, object> { ["layer"] = "АР_Штриховка" }, "АР_Штриховка", preferCanonicalLayer: true);
+                            rec.EntityIds.Add(hid);
+                        }
+                    }
+                }
+            }
+
+            private object FnDoorInWall(List<object> a)
+            {
+                var args = a != null ? new List<object>(a) : new List<object>();
+                var opts = args.Count >= 4 && args[3] is Dictionary<string, object> d
+                    ? new Dictionary<string, object>(d, StringComparer.Ordinal)
+                    : new Dictionary<string, object>(StringComparer.Ordinal);
+                if (!opts.ContainsKey("kind")) opts["kind"] = "door";
+                if (args.Count < 4) args.Add(opts);
+                else args[3] = opts;
+                return FnOpeningInWall(args);
+            }
+
+            private object FnWindowInWall(List<object> a)
+            {
+                var args = a != null ? new List<object>(a) : new List<object>();
+                var opts = args.Count >= 4 && args[3] is Dictionary<string, object> d
+                    ? new Dictionary<string, object>(d, StringComparer.Ordinal)
+                    : new Dictionary<string, object>(StringComparer.Ordinal);
+                if (!opts.ContainsKey("kind")) opts["kind"] = "window";
+                if (args.Count < 4) args.Add(opts);
+                else args[3] = opts;
+                return FnOpeningInWall(args);
+            }
+
+            private object FnOpeningInWall(List<object> a)
+            {
+                if (a == null || a.Count < 3)
+                    throw new ArgumentException("cad.openingInWall(wallId, offset, width, opts?) требует 3 аргумента.");
+                int wid = (int)Math.Round(CadScriptEvaluator.ToNumber(a[0]));
+                ScriptWallRecord rec;
+                if (!_walls.TryGetValue(wid, out rec))
+                    throw new ArgumentException("cad.openingInWall: стена id=" + wid + " не найдена.");
+
+                double offset = Math.Max(0.0, CadScriptEvaluator.ToNumber(a[1]));
+                double width = Math.Max(1.0, CadScriptEvaluator.ToNumber(a[2]));
+                var opts = AsOpts(a.ElementAtOrDefault(3));
+                string kind = (GetOptStr(opts, "kind", "opening") ?? "opening").Trim().ToLowerInvariant();
+
+                rec.Openings.Add(Tuple.Create(offset, offset + width));
+                RebuildWallEntities(rec, null);
+
+                double dx = rec.B.X - rec.A.X;
+                double dy = rec.B.Y - rec.A.Y;
+                double len = Math.Sqrt(dx * dx + dy * dy);
+                double ux = dx / len, uy = dy / len;
+                double rot = Math.Atan2(dy, dx);
+                double cx = rec.A.X + ux * offset;
+                double cy = rec.A.Y + uy * offset;
+
+                if (kind == "door" || kind == "door_single" || kind == "door_double")
+                {
+                    string sym = (kind == "door_double" || GetOptBool(opts, "double", false)) ? "AR_DOOR_DOUBLE" : "AR_DOOR_SINGLE";
+                    var blk = GostSymbols.EnsureSymbolBlock(_doc, sym);
+                    var ins = GostSymbols.CreateBlockInsert(blk, new XYZ(cx, cy, 0), _doc.Layers["0"], width, width, rot, null);
+                    return (double)RegisterEntity(ins, opts, "АР_Двери", preferCanonicalLayer: true);
+                }
+                if (kind == "window")
+                {
+                    var blk = GostSymbols.EnsureSymbolBlock(_doc, "AR_WINDOW");
+                    var ins = GostSymbols.CreateBlockInsert(blk, new XYZ(cx, cy, 0), _doc.Layers["0"], width, rec.Thickness, rot, null);
+                    return (double)RegisterEntity(ins, opts, "АР_Окна", preferCanonicalLayer: true);
+                }
+                return (double)wid;
+            }
+
+            private object FnZoneTag(List<object> a)
+            {
+                if (a == null || a.Count < 3)
+                    throw new ArgumentException("cad.zoneTag/roomTag(posOrX, yOrNum, numOrName, nameOrArea?, area?, opts?)");
+                XY pos;
+                string num, name, areaStr;
+                Dictionary<string, object> opts;
+                if (IsPointArg(a[0]))
+                {
+                    pos = ToXY(a[0]);
+                    num = Convert.ToString(a.ElementAtOrDefault(1) ?? "", CultureInfo.InvariantCulture);
+                    name = Convert.ToString(a.ElementAtOrDefault(2) ?? "", CultureInfo.InvariantCulture);
+                    areaStr = a.Count >= 4 && !(a[3] is Dictionary<string, object>)
+                        ? Convert.ToString(a[3], CultureInfo.InvariantCulture)
+                        : "";
+                    opts = a.Count >= 4 && a[3] is Dictionary<string, object> d3 ? d3 : AsOpts(a.ElementAtOrDefault(4));
+                }
+                else
+                {
+                    pos = new XY(CadScriptEvaluator.ToNumber(a[0]), CadScriptEvaluator.ToNumber(a[1]));
+                    num = Convert.ToString(a.ElementAtOrDefault(2) ?? "", CultureInfo.InvariantCulture);
+                    name = Convert.ToString(a.ElementAtOrDefault(3) ?? "", CultureInfo.InvariantCulture);
+                    areaStr = a.Count >= 5 && !(a[4] is Dictionary<string, object>)
+                        ? Convert.ToString(a[4], CultureInfo.InvariantCulture)
+                        : "";
+                    opts = a.Count >= 5 && a[4] is Dictionary<string, object> d4 ? d4 : AsOpts(a.ElementAtOrDefault(5));
+                }
+                var blk = GostSymbols.EnsureSymbolBlock(_doc, "SPDS_ROOM_TAG");
+                var attrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["NUM"] = num,
+                    ["NAME"] = name,
+                    ["AREA"] = areaStr
+                };
+                var ins = GostSymbols.CreateBlockInsert(blk, new XYZ(pos.X, pos.Y, 0), _doc.Layers["0"], _effScale, _effScale, 0.0, attrs);
+                return (double)RegisterEntity(ins, opts, "СПДС_Текст", preferCanonicalLayer: true);
+            }
+
+            private object FnHatchAtPoint(List<object> a)
+            {
+                if (a == null || a.Count < 2)
+                    throw new ArgumentException("cad.hatchAtPoint(x, y, pattern?, scale?, opts?)");
+                XY seed;
+                int optBase;
+                if (IsPointArg(a[0]))
+                {
+                    seed = ToXY(a[0]);
+                    optBase = 1;
+                }
+                else
+                {
+                    seed = new XY(CadScriptEvaluator.ToNumber(a[0]), CadScriptEvaluator.ToNumber(a[1]));
+                    optBase = 2;
+                }
+                string pattern = a.Count > optBase ? (Convert.ToString(a[optBase], CultureInfo.InvariantCulture) ?? "SOLID") : "SOLID";
+                double sc = a.Count > optBase + 1 && !(a[optBase + 1] is Dictionary<string, object>)
+                    ? CadScriptEvaluator.ToNumber(a[optBase + 1])
+                    : _effScale;
+                var opts = a.Count > optBase + 1 && a[optBase + 1] is Dictionary<string, object> d1
+                    ? d1
+                    : AsOpts(a.ElementAtOrDefault(optBase + 2));
+
+                var rawSegs = new List<(XY a, XY b)>();
+                foreach (var ent in _targetBlock.Entities)
+                {
+                    if (ent == null || ent.IsInvisible) continue;
+                    var segs = SpatialIndexer.ExtractEntitySegments(ent, Xform2D.Identity);
+                    foreach (var s in segs)
+                        rawSegs.Add((s.A, s.B));
+                }
+                if (rawSegs.Count < 3)
+                {
+                    _warnings.Add("cad.hatchAtPoint: недостаточно границ для поиска замкнутого контура.");
+                    return -1.0;
+                }
+
+                List<TopologyEngine.DetectedRoom> smallIslands;
+                var topoWarnings = new List<string>();
+                var faces = TopologyEngine.ExtractMinimalFaces(
+                    rawSegs, snapTol: Math.Max(0.5, _effScale * 0.1), unitToM: 0.001,
+                    minAreaM2: 1e-6, maxAreaM2: 1e8, warnings: topoWarnings, out smallIslands);
+                var allCandidates = new List<TopologyEngine.DetectedRoom>();
+                if (faces != null) allCandidates.AddRange(faces);
+                if (smallIslands != null) allCandidates.AddRange(smallIslands);
+
+                TopologyEngine.DetectedRoom best = null;
+                double bestArea = double.MaxValue;
+                foreach (var f in allCandidates)
+                {
+                    if (f?.Polygon == null || f.Polygon.Count < 3) continue;
+                    if (!PolygonBoolean2D.PointInPolySet(seed, new List<List<XY>> { f.Polygon })) continue;
+                    double area = Math.Abs(PolygonBoolean2D.SignedArea(f.Polygon));
+                    if (area > 1e-6 && area < bestArea)
+                    {
+                        bestArea = area;
+                        best = f;
+                    }
+                }
+                if (best == null)
+                {
+                    _warnings.Add($"cad.hatchAtPoint: точка ({seed.X:F1}, {seed.Y:F1}) не находится внутри замкнутого контура.");
+                    return -1.0;
+                }
+                var hatch = PrimitiveBuilder.BuildHatchFromRings(best.Polygon, null, pattern, sc <= 0 ? _effScale : sc);
+                if (hatch == null) return -1.0;
+                return (double)RegisterEntity(hatch, opts, "АР_Штриховка", preferCanonicalLayer: true);
+            }
+
+            private object FnMLeader(List<object> a)
+            {
+                if (a == null || a.Count < 3)
+                    throw new ArgumentException("cad.mleader(targetPt, textPt, text, opts?)");
+                XY targetPt, textPt;
+                string text;
+                Dictionary<string, object> opts;
+                if (IsPointArg(a[0]) && IsPointArg(a[1]))
+                {
+                    targetPt = ToXY(a[0]);
+                    textPt = ToXY(a[1]);
+                    text = Convert.ToString(a[2] ?? "", CultureInfo.InvariantCulture);
+                    opts = AsOpts(a.ElementAtOrDefault(3));
+                }
+                else
+                {
+                    targetPt = new XY(CadScriptEvaluator.ToNumber(a[0]), CadScriptEvaluator.ToNumber(a[1]));
+                    textPt = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3)));
+                    text = Convert.ToString(a.ElementAtOrDefault(4) ?? "", CultureInfo.InvariantCulture);
+                    opts = AsOpts(a.ElementAtOrDefault(5));
+                }
+
+                double textH = GetOptDouble(opts, "height", 2.5 * _effScale);
+                double arrowSz = GetOptDouble(opts, "arrowSize", 2.5 * _effScale);
+                double landingDist = GetOptDouble(opts, "landing", 4.0 * _effScale);
+                bool rightSide = textPt.X >= targetPt.X;
+                var ml = new MultiLeader
+                {
+                    EnableLanding = true,
+                    PathType = MultiLeaderPathType.StraightLineSegments
+                };
+                ml.ContextData.HasTextContents = true;
+                ml.ContextData.TextLabel = text;
+                ml.ContextData.TextHeight = textH;
+                ml.ContextData.TextLocation = new XYZ(textPt.X, textPt.Y, 0);
+                ml.ContextData.TextAttachmentPoint = rightSide ? TextAttachmentPointType.Left : TextAttachmentPointType.Right;
+                ml.ContextData.ArrowheadSize = arrowSz;
+                var mlRoot = new ACadSharp.Objects.MultiLeaderObjectContextData.LeaderRoot
+                {
+                    ConnectionPoint = new XYZ(textPt.X + (rightSide ? -landingDist : landingDist), textPt.Y, 0),
+                    Direction = new XYZ(rightSide ? 1 : -1, 0, 0),
+                    LandingDistance = landingDist
+                };
+                var mlLine = new ACadSharp.Objects.MultiLeaderObjectContextData.LeaderLine
+                {
+                    PathType = MultiLeaderPathType.StraightLineSegments
+                };
+                mlLine.Points.Add(new XYZ(targetPt.X, targetPt.Y, 0));
+                mlRoot.Lines.Add(mlLine);
+                ml.ContextData.LeaderRoots.Add(mlRoot);
+                return (double)RegisterEntity(ml, opts, "СПДС_Текст", preferCanonicalLayer: true);
             }
 
             private static XY ToXY(object val)

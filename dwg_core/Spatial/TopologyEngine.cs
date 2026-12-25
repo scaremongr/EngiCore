@@ -502,7 +502,7 @@ namespace AiDwgCore.Spatial
             }
         }
 
-        private static List<DetectedRoom> ExtractMinimalFaces(
+        internal static List<DetectedRoom> ExtractMinimalFaces(
             List<(XY a, XY b)> rawSegments,
             double snapTol,
             double unitToM,
