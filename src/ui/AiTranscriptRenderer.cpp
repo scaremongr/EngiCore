@@ -895,7 +895,7 @@ QString AiTranscriptRenderer::renderFileCardsHtml(const QList<AiChatFileCard> &f
             actionsParts << QStringLiteral("<a href='%1/%2' style='font-weight:bold;'>↗ Открыть PDF</a>")
                                 .arg(openPrefix).arg(i);
             if (!previewPrefix.isEmpty()) {
-                actionsParts << QStringLiteral("<a href='%1/%2'>👁 Просмотр</a>")
+                actionsParts << QStringLiteral("<a href='%1/%2'>Просмотр</a>")
                                     .arg(previewPrefix).arg(i);
             }
         } else if (isCad) {
@@ -904,7 +904,7 @@ QString AiTranscriptRenderer::renderFileCardsHtml(const QList<AiChatFileCard> &f
                                     .arg(editDwgPrefix).arg(i);
             }
             if (!previewPrefix.isEmpty()) {
-                actionsParts << QStringLiteral("<a href='%1/%2'>👁 Превью</a>")
+                actionsParts << QStringLiteral("<a href='%1/%2'>Превью</a>")
                                     .arg(previewPrefix).arg(i);
             }
             actionsParts << QStringLiteral("<a href='%1/%2'>↗ Открыть %3</a>")
@@ -918,7 +918,7 @@ QString AiTranscriptRenderer::renderFileCardsHtml(const QList<AiChatFileCard> &f
                                 .arg(openPrefix).arg(i);
         } else if (isOffice) {
             if (!previewPrefix.isEmpty()) {
-                actionsParts << QStringLiteral("<a href='%1/%2' style='font-weight:bold;'>👁 Просмотр</a>")
+                actionsParts << QStringLiteral("<a href='%1/%2' style='font-weight:bold;'>Просмотр</a>")
                                     .arg(previewPrefix).arg(i);
             }
             const QString appName = (ext == QLatin1String("xlsx") || ext == QLatin1String("xls"))
@@ -927,7 +927,7 @@ QString AiTranscriptRenderer::renderFileCardsHtml(const QList<AiChatFileCard> &f
             actionsParts << QStringLiteral("<a href='%1/%2'>↗ Открыть %3</a>")
                                 .arg(openPrefix).arg(i).arg(appName);
         } else if (isImg && !previewPrefix.isEmpty()) {
-            actionsParts << QStringLiteral("<a href='%1/%2'>👁 Превью</a>")
+            actionsParts << QStringLiteral("<a href='%1/%2'>Превью</a>")
                                 .arg(previewPrefix).arg(i);
             actionsParts << QStringLiteral("<a href='%1/%2'>Открыть</a>").arg(openPrefix).arg(i);
         } else {
@@ -1283,7 +1283,7 @@ QString AiTranscriptRenderer::renderEntryHtml(const AiTranscriptEntry &entry,
                                       .arg(entry.toolLogIndex)
                                       .arg(fIdx)
                                       .arg(tip.toHtmlEscaped(), icon, fname.toHtmlEscaped());
-                    mediaLinks += QStringLiteral(" · <a href=\"vproject-ai://tool-preview-file/%1/%2\" title=\"Быстрое превью чертежа\">👁 Превью</a>")
+                    mediaLinks += QStringLiteral(" · <a href=\"vproject-ai://tool-preview-file/%1/%2\" title=\"Быстрое превью чертежа\">Превью</a>")
                                       .arg(entry.toolLogIndex)
                                       .arg(fIdx);
                 } else if (isOfficeOrPdfOrIfc) {

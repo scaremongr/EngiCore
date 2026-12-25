@@ -1,4 +1,5 @@
 #include "AiSchedulesUi.h"
+#include "AiDialogTheme.h"
 #include "AiSchedulerManager.h"
 #include "runtime/AiRunCheckpointStore.h"
 
@@ -289,18 +290,16 @@ AiScheduleEditDialog::AiScheduleEditDialog(const AiScheduledTask &initial,
     setMinimumWidth(500);
     resize(540, 500);
 
-    if (mDark) {
-        setStyleSheet(QStringLiteral(
-            "QDialog { background-color: #0d1117; color: #e2e8f0; }"
-            "QLabel, QCheckBox, QRadioButton { color: #e2e8f0; }"
-            "QLineEdit, QPlainTextEdit, QSpinBox, QComboBox, QDateTimeEdit { background-color: #161b22; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 2px 6px; }"
-            "QPushButton { background-color: #21262d; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 3px 10px; }"
-            "QPushButton:hover { background-color: #30363d; }"));
-    }
+    AiDialogTheme::apply(this, mDark);
 
     auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(14, 14, 14, 14);
-    root->setSpacing(10);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
+
+    auto *bodyWrap = new QWidget(this);
+    auto *bodyLay = new QVBoxLayout(bodyWrap);
+    bodyLay->setContentsMargins(14, 14, 14, 10);
+    bodyLay->setSpacing(10);
 
     auto *form = new QFormLayout();
     form->setObjectName(QStringLiteral("aiSchedEditForm"));
@@ -412,22 +411,29 @@ AiScheduleEditDialog::AiScheduleEditDialog(const AiScheduledTask &initial,
     mEnabledCheck->setChecked(initial.enabled);
     form->addRow(QString(), mEnabledCheck);
 
-    root->addLayout(form, 1);
+    bodyLay->addLayout(form, 1);
 
-    mErrorLabel = new QLabel(this);
+    mErrorLabel = new QLabel(bodyWrap);
     mErrorLabel->setWordWrap(true);
     mErrorLabel->setVisible(false);
     mErrorLabel->setStyleSheet(QStringLiteral("color: #dc2626; font-weight: bold; font-size: 8.5pt;"));
-    root->addWidget(mErrorLabel);
+    bodyLay->addWidget(mErrorLabel);
+    root->addWidget(bodyWrap, 1);
 
-    auto *btnRow = new QHBoxLayout();
+    auto *footerBar = new QFrame(this);
+    footerBar->setObjectName(QStringLiteral("aiDialogFooterBar"));
+    footerBar->setStyleSheet(AiDialogTheme::footerBarStyle(mDark));
+    auto *btnRow = new QHBoxLayout(footerBar);
+    btnRow->setContentsMargins(12, 8, 12, 8);
+    btnRow->setSpacing(8);
     btnRow->addStretch(1);
-    auto *cancelBtn = new QPushButton(tr("Отмена"), this);
-    mSaveBtn = new QPushButton(isNew ? tr("Создать расписание") : tr("Сохранить"), this);
+    auto *cancelBtn = new QPushButton(tr("Отмена"), footerBar);
+    mSaveBtn = new QPushButton(isNew ? tr("Создать расписание") : tr("Сохранить"), footerBar);
+    mSaveBtn->setProperty("aiRole", QStringLiteral("primary"));
     mSaveBtn->setDefault(true);
-    btnRow->addWidget(cancelBtn);
     btnRow->addWidget(mSaveBtn);
-    root->addLayout(btnRow);
+    btnRow->addWidget(cancelBtn);
+    root->addWidget(footerBar, 0);
 
     connect(mCronRadio, &QRadioButton::toggled, this, &AiScheduleEditDialog::onScheduleTypeToggled);
     connect(mCronEdit, &QLineEdit::textChanged, this, &AiScheduleEditDialog::updateLivePreview);

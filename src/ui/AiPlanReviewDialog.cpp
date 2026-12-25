@@ -803,7 +803,7 @@ ActionBadgeInfo classifyStagedActionBadge(const AiStagedAction &act, bool dark)
         };
     }
     return {
-        QStringLiteral("🗂"),
+        QStringLiteral("▪"),
         dark ? QStringLiteral("#1e293b") : QStringLiteral("#f1f5f9"),
         dark ? QStringLiteral("#93c5fd") : QStringLiteral("#334155"),
         AiTranscriptRenderer::friendlyToolName(t)
@@ -1641,8 +1641,8 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
 
     auto *hdrTitle = new QLabel(
         AiHostRegistry::host()->isHostReady()
-            ? tr("<b>📝 Проверка черновика плана</b> — проверьте визуальные изменения и отметьте пункты для сохранения %1").arg(AiHostRegistry::identity().storageLabelLoc)
-            : tr("<b>📝 Проверка черновика плана</b> — проверьте визуальные изменения и отметьте пункты для сохранения на диск"),
+            ? tr("<b>Проверка черновика плана</b> — проверьте визуальные изменения и отметьте пункты для сохранения %1").arg(AiHostRegistry::identity().storageLabelLoc)
+            : tr("<b>Проверка черновика плана</b> — проверьте визуальные изменения и отметьте пункты для сохранения на диск"),
         headerCard);
     hdrTitle->setWordWrap(true);
 
@@ -1654,7 +1654,7 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     selAllBtn->setCursor(Qt::PointingHandCursor);
     selAllBtn->setFixedHeight(25);
 
-    auto *selNoneBtn = new QPushButton(tr("☐ Снять все"), headerCard);
+    auto *selNoneBtn = new QPushButton(tr("Снять все"), headerCard);
     selNoneBtn->setObjectName(QStringLiteral("aiPlanSecondaryBtn"));
     selNoneBtn->setCursor(Qt::PointingHandCursor);
     selNoneBtn->setFixedHeight(25);
@@ -1795,7 +1795,7 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     mModeCurtainBtn = makeModePill(tr("⟷ Шторка"), tr("Интерактивная вертикальная шторка: слева БЫЛО (в Базе), справа СТАНЕТ (потяните разделитель мышью)"));
     mModeOverlayBtn = makeModePill(tr("🎨 Наложение"), tr("Цветовое наложение отличий: красным — что удалено (Было), зелёным — что добавлено (Станет)"));
     mModeSideBySideBtn = makeModePill(tr("▥ Рядом"), tr("Два синхронных окна рядом (Было слева, Станет справа) с общим зумом и перемещением"));
-    mModeAfterOnlyBtn = makeModePill(tr("👁 Станет"), tr("Показать только новый черновик"));
+    mModeAfterOnlyBtn = makeModePill(tr("Станет"), tr("Показать только новый черновик"));
 
     mBlinkBeforeBtn = new QPushButton(tr("⇄ Зажать: Было"), mCompareModeGroup);
     mBlinkBeforeBtn->setObjectName(QStringLiteral("aiPlanSecondaryBtn"));
@@ -1915,7 +1915,7 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     });
     mPreviewStack->addWidget(mFilePreviewView);
 
-    mDetailsTabs->addTab(mPreviewStack, tr("👁 Визуальное превью и сравнение"));
+    mDetailsTabs->addTab(mPreviewStack, tr("Визуальное превью и сравнение"));
 
     // ── Tab 1: Structured Before -> After Fields Table ──
     mDiffTable = new QTableWidget(0, 3, mDetailsTabs);
@@ -3202,7 +3202,7 @@ void AiPlanReviewDialog::showActionDetails(int row)
         mFilePreviewView->document()->setDefaultStyleSheet(AiTranscriptRenderer::documentStyleSheet(mDarkTheme, 9));
         mFilePreviewView->setHtml(tr("<div style='padding:12px; color:%1;'>⏳ Подготовка превью чертежа / PDF…</div>")
                                       .arg(mDarkTheme ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b")));
-        mDetailsTabs->setTabText(0, tr("👁 Подготовка превью…"));
+        mDetailsTabs->setTabText(0, tr("Подготовка превью…"));
         mDetailsTabs->setTabText(1, tr("⇄ Карточка: Было → Станет (%1)").arg(diffRows.size()));
         refreshVerificationUiForRow(row);
 
@@ -3358,17 +3358,17 @@ void AiPlanReviewDialog::showActionDetails(int row)
                     self->mSheetCombo->blockSignals(false);
                     self->syncCompareSheetAt(0);
                     self->mDetailsTabs->setTabText(0, !vis.beforePages.isEmpty()
-                        ? tr("👁 Сравнение чертежа / PDF (Было ↔ Станет)")
-                        : tr("👁 Интерактивный просмотр (%1)").arg(vis.afterPages.size()));
+                        ? tr("Сравнение чертежа / PDF (Было ↔ Станет)")
+                        : tr("Интерактивный просмотр (%1)").arg(vis.afterPages.size()));
                     if (self->mDetailsTabs->currentIndex() != 2 && self->mDetailsTabs->currentIndex() != 3) {
                         self->mDetailsTabs->setCurrentIndex(0);
                     }
                 } else if (!vis.richHtml.trimmed().isEmpty()) {
                     self->mPreviewStack->setCurrentWidget(self->mFilePreviewView);
                     self->mFilePreviewView->setHtml(vis.richHtml);
-                    self->mDetailsTabs->setTabText(0, tr("👁 Предпросмотр документа"));
+                    self->mDetailsTabs->setTabText(0, tr("Предпросмотр документа"));
                 } else {
-                    self->mDetailsTabs->setTabText(0, tr("👁 Превью недоступно"));
+                    self->mDetailsTabs->setTabText(0, tr("Превью недоступно"));
                     self->mFilePreviewView->setHtml(tr("<div style='padding:12px;'>Не удалось построить визуальное превью файла.</div>"));
                 }
             }, Qt::QueuedConnection);
@@ -3397,15 +3397,15 @@ void AiPlanReviewDialog::showActionDetails(int row)
 
         syncCompareSheetAt(0);
         mDetailsTabs->setTabText(0, !mCurrentVisuals.beforePages.isEmpty()
-            ? tr("👁 Сравнение чертежа / PDF (Было ↔ Станет)")
-            : tr("👁 Интерактивный просмотр (%1)").arg(mCurrentVisuals.afterPages.size()));
+            ? tr("Сравнение чертежа / PDF (Было ↔ Станет)")
+            : tr("Интерактивный просмотр (%1)").arg(mCurrentVisuals.afterPages.size()));
     } else {
         mPreviewStack->setCurrentWidget(mFilePreviewView);
         mFilePreviewView->document()->setDefaultStyleSheet(AiTranscriptRenderer::documentStyleSheet(mDarkTheme, 9));
         mFilePreviewView->document()->setIndentWidth(20.0);
         if (!mCurrentVisuals.richHtml.trimmed().isEmpty()) {
             mFilePreviewView->setHtml(mCurrentVisuals.richHtml);
-            mDetailsTabs->setTabText(0, tr("👁 Предпросмотр документа"));
+            mDetailsTabs->setTabText(0, tr("Предпросмотр документа"));
         } else {
             // Render a clean visual summary card of the DB field changes right in Tab 0 as well
             const QString bdCol = mDarkTheme ? QStringLiteral("#30363d") : QStringLiteral("#cbd5e1");
@@ -3433,7 +3433,7 @@ void AiPlanReviewDialog::showActionDetails(int row)
             }
             summaryHtml += QStringLiteral("</table>");
             mFilePreviewView->setHtml(summaryHtml);
-            mDetailsTabs->setTabText(0, tr("👁 Сводка изменений"));
+            mDetailsTabs->setTabText(0, tr("Сводка изменений"));
         }
     }
 
@@ -3703,7 +3703,7 @@ void AiPlanReviewDialog::refreshVerificationUiForRow(int row)
                                             .arg(snap.approvalVersion));
             mVerificationBadge->setStyleSheet(QStringLiteral("color: #16a34a; font-size: 8pt; font-weight: 600;"));
         } else if (hasRec) {
-            mVerificationBadge->setText(tr("🧾 Черновик %1 (%2) · Версия плана v%3")
+            mVerificationBadge->setText(tr("Черновик %1 (%2) · Версия плана v%3")
                                             .arg(rec.transactionId, AiPublishReceipt::stateToString(rec.state))
                                             .arg(snap.approvalVersion));
             mVerificationBadge->setStyleSheet(QStringLiteral("color: #2563eb; font-size: 8pt; font-weight: 600;"));
