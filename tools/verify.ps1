@@ -707,7 +707,8 @@ try {
             $prSet = Get-PriSourceSet -Text $p.PriText -VarName $p.Pri -Prefix $p.Prefix
             $missingInCm = @($prSet | Where-Object { -not $cmSet.Contains($_) } | Sort-Object)
             $missingInPr = @($cmSet | Where-Object { -not $prSet.Contains($_) } | Sort-Object)
-            $all = New-Object 'System.Collections.Generic.HashSet[string]' $cmSet
+            $all = New-Object 'System.Collections.Generic.HashSet[string]'
+            $all.UnionWith($cmSet)
             $all.UnionWith($prSet)
             $missingDisk = @($all | Where-Object { -not (Test-Path -LiteralPath (Join-Path $root ($_ -replace '/', '\'))) } | Sort-Object)
             if ($missingInCm.Count -gt 0) { $issues.Add("$($p.Cm) missing from CMake: $($missingInCm -join ', ')") }
