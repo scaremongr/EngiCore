@@ -1,8 +1,10 @@
 #include "AiCadOfficeEngine.h"
 #include "AiDwgEngine.h"
+#include "AiFileBoundaryPolicy.h"
 #include "AiHostBridge.h"
 #include "AiToolCancellation.h"
 #include "documents/AiPdfDocumentReader.h"
+#include "documents/AiPdfVisualDiffEngine.h"
 
 #include <QDir>
 #include <QFile>
@@ -199,6 +201,42 @@ QPageLayout makeExactPointPageLayout(const QSizeF &ptSize)
     return QPageLayout(ps, QPageLayout::Portrait, QMarginsF(0, 0, 0, 0), QPageLayout::Point);
 }
 
+/// Checks an optional path argument against the caller's boundary metadata. The shared policy
+/// extracts paths by field name and does not know these fields, so the engine enforces the
+/// same roots itself instead of trusting that somebody else has done it.
+bool boundaryAllows(const QJsonObject &args, const char *field, const QString &path, bool isWrite, QString *errOut)
+{
+    if (args.value(QStringLiteral("_block_network_paths")).toBool(false) && AiFileBoundaryPolicy::isNetworkOrUncPath(path)) {
+        *errOut = QStringLiteral("Сетевой или UNC-путь в поле «%1» запрещён: %2").arg(QLatin1String(field), path);
+        return false;
+    }
+    const QString key = isWrite ? QStringLiteral("_allowed_write_roots") : QStringLiteral("_allowed_read_roots");
+    if (!args.contains(key)) return true;
+    const QStringList roots = args.value(key).toVariant().toStringList();
+    const QString canon = AiFileBoundaryPolicy::resolveCanonicalPath(path, false);
+    if (canon.isEmpty() || roots.isEmpty() || !AiFileBoundaryPolicy::isCanonicalPathInsideRoots(canon, roots)) {
+        *errOut = QStringLiteral("Путь «%1» (поле «%2») выходит за пределы разрешённых папок.").arg(path, QLatin1String(field));
+        return false;
+    }
+    return true;
+}
+
+/// Relative output names land in the workspace output folder, not in the process directory.
+QString resolveOutputArg(const QJsonObject &args, const char *field, const QString &fallbackDir)
+{
+    const QString raw = args.value(QLatin1String(field)).toString().trimmed();
+    if (raw.isEmpty() || !QDir::isRelativePath(raw)) return raw;
+    return QDir::cleanPath(AiFileBoundaryPolicy::resolveDefaultOutputDir(args, fallbackDir) + raw);
+}
+
+bool overwriteAllowed(const QJsonObject &args)
+{
+    if (args.contains(QStringLiteral("_allowed_write_roots"))) {
+        return args.value(QStringLiteral("_allow_overwrite_existing")).toBool(false);
+    }
+    return args.value(QStringLiteral("overwrite_dest")).toBool(false);
+}
+
 } // namespace
 
 QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
@@ -340,6 +378,33 @@ QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
     }
 
     pdf.close();
+
+    QJsonObject extras;
+    const QString comparePath = args.value(QStringLiteral("compare_with_path")).toString().trimmed();
+    if (!comparePath.isEmpty()) {
+        AiPdfDiffRequest dreq;
+        dreq.oldPdfPath = comparePath;
+        dreq.newPdfPath = filePath;
+        dreq.outputDiffPdf = resolveOutputArg(args, "output_diff_pdf", defaultTempDir());
+        dreq.includeImages = args.value(QStringLiteral("include_diff_images")).toBool(true);
+        dreq.maxImages = args.value(QStringLiteral("max_diff_images")).toInt(4);
+        dreq.overwriteOutput = overwriteAllowed(args);
+        QString err;
+        if (!boundaryAllows(args, "compare_with_path", comparePath, false, &err) ||
+            (!dreq.outputDiffPdf.isEmpty() && !boundaryAllows(args, "output_diff_pdf", dreq.outputDiffPdf, true, &err))) {
+            cleanup();
+            return makeError(err);
+        }
+        AiPdfDiffResult diff;
+        if (!AiPdfVisualDiffEngine::comparePdf(dreq, diff)) {
+            cleanup();
+            return makeError(diff.error);
+        }
+        extras.insert(QStringLiteral("diff_summary"), diff.summaryJson());
+        extras.insert(QStringLiteral("changed_pages"), diff.changedPagesJson());
+        extras.insert(QStringLiteral("changed_regions"), diff.changedRegionsJson());
+        if (!diff.visionImages.isEmpty()) extras.insert(QStringLiteral("_vision_images"), diff.visionImages);
+    }
     cleanup();
 
     if (blankPagesCount > 0) {
@@ -364,7 +429,7 @@ QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
         breakdownObj.insert(it.key(), it.value());
     }
 
-    return makeOk(QJsonObject{
+    QJsonObject res{
         {"plot_id", reportedPlotId},
         {"title", docTitle.isEmpty() ? QFileInfo(filePath).fileName() : docTitle},
         {"file_size_bytes", fileSizeBytes},
@@ -380,7 +445,9 @@ QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
         {"warnings", warnings},
         {"pages_truncated", totalPages > maxDetail},
         {"pages", pagesArr}
-    });
+    };
+    for (auto it = extras.constBegin(); it != extras.constEnd(); ++it) res.insert(it.key(), it.value());
+    return makeOk(res);
 }
 
 QJsonObject AiCadOfficeEngine::mergePdfFiles(const QJsonObject &args)

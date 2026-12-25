@@ -43,6 +43,7 @@ HEADERS += \
     $$PWD/documents/AiExcelFormulaEvaluator.h \
     $$PWD/documents/AiExcelWorkbookModel.h \
     $$PWD/documents/AiPdfDocumentReader.h \
+    $$PWD/documents/AiPdfVisualDiffEngine.h \
     $$PWD/documents/AiWordDocumentModel.h \
     $$PWD/documents/AiWordDiffRedlineEngine.h \
     $$PWD/documents/AiWordEditEngine.h \
@@ -154,6 +155,7 @@ SOURCES += \
     $$PWD/documents/AiExcelFormulaEvaluator.cpp \
     $$PWD/documents/AiExcelWorkbookModel.cpp \
     $$PWD/documents/AiPdfDocumentReader.cpp \
+    $$PWD/documents/AiPdfVisualDiffEngine.cpp \
     $$PWD/documents/AiWordDocumentModel.cpp \
     $$PWD/documents/AiWordDiffRedlineEngine.cpp \
     $$PWD/documents/AiWordEditEngine.cpp \
