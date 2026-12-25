@@ -1,0 +1,997 @@
+#include "AiArtifactPreviewPane.h"
+
+#include "AiDwgEngine.h"
+#include "AiExcelProEngine.h"
+#include "AiIfc3dViewerWidget.h"
+#include "AiMarkdownViewer.h"
+#include "documents/AiPdfDocumentReader.h"
+#include "documents/AiWordDocumentModel.h"
+
+#include <QBuffer>
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QFileSystemWatcher>
+#include <QHBoxLayout>
+#include <QImageReader>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QLabel>
+#include <QLibrary>
+#include <QLineEdit>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPdfDocument>
+#include <QPushButton>
+#include <QSignalBlocker>
+#include <QSpinBox>
+#include <QStackedWidget>
+#include <QTabBar>
+#include <QTextBrowser>
+#include <QThread>
+#include <QTimer>
+#include <QToolButton>
+#include <QUuid>
+#include <QVBoxLayout>
+#include <QWheelEvent>
+
+#include <algorithm>
+#include <cmath>
+#include <functional>
+
+/// Zoomable / pannable image canvas with an optional rubber-band region selection.
+class PreviewCanvas final : public QWidget
+{
+public:
+    explicit PreviewCanvas(QWidget *parent = nullptr) : QWidget(parent)
+    {
+        setObjectName(QStringLiteral("aiPreviewCanvas"));
+        setMinimumSize(200, 160);
+        setFocusPolicy(Qt::StrongFocus);
+    }
+
+    std::function<void(const QRectF &)> onRegionSelected;
+
+    void setImage(const QImage &img, bool keepView)
+    {
+        const bool sameSize = img.size() == mImage.size();
+        mImage = img;
+        if (!keepView || !sameSize) mFit = true;
+        update();
+    }
+    const QImage &image() const { return mImage; }
+
+    void fitToView()
+    {
+        mFit = true;
+        update();
+    }
+    void setSelecting(bool on)
+    {
+        mSelecting = on;
+        setCursor(on ? Qt::CrossCursor : Qt::ArrowCursor);
+        if (!on) mRegion = QRectF();
+        update();
+    }
+    bool isSelecting() const { return mSelecting; }
+    void setRegion(const QRectF &imageRect)
+    {
+        mRegion = imageRect;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.fillRect(rect(), palette().color(QPalette::AlternateBase));
+        if (mImage.isNull()) return;
+        if (mFit) applyFit();
+        p.setRenderHint(QPainter::SmoothPixmapTransform, mScale < 2.0);
+        p.drawImage(QRectF(mOffset, QSizeF(mImage.size()) * mScale), mImage);
+        if (!mRegion.isEmpty()) {
+            const QRectF r(mOffset + mRegion.topLeft() * mScale, mRegion.size() * mScale);
+            p.setPen(QPen(QColor(234, 88, 12), 2));
+            p.setBrush(QColor(249, 115, 22, 45));
+            p.drawRect(r);
+        }
+    }
+    void wheelEvent(QWheelEvent *e) override
+    {
+        const double factor = std::pow(1.15, e->angleDelta().y() / 120.0);
+        const double next = qBound(0.02, mScale * factor, 40.0);
+        const QPointF anchor = toImage(e->position());
+        mFit = false;
+        mScale = next;
+        mOffset = e->position() - anchor * mScale;
+        update();
+        e->accept();
+    }
+    void mousePressEvent(QMouseEvent *e) override
+    {
+        mLast = e->pos();
+        if (mSelecting && e->button() == Qt::LeftButton && !mImage.isNull()) {
+            mDragStart = toImage(e->position());
+            mDragging = true;
+            mRegion = QRectF();
+        }
+        e->accept();
+    }
+    void mouseMoveEvent(QMouseEvent *e) override
+    {
+        if (mDragging) {
+            mRegion = QRectF(mDragStart, toImage(e->position())).normalized().intersected(QRectF(mImage.rect()));
+            update();
+        } else if (e->buttons() & (Qt::LeftButton | Qt::MiddleButton | Qt::RightButton)) {
+            mFit = false;
+            mOffset += QPointF(e->pos() - mLast);
+            update();
+        }
+        mLast = e->pos();
+        e->accept();
+    }
+    void mouseReleaseEvent(QMouseEvent *e) override
+    {
+        if (mDragging) {
+            mDragging = false;
+            // Ignore accidental clicks: require a visibly dragged rectangle.
+            if (mRegion.width() * mScale >= 6 && mRegion.height() * mScale >= 6) {
+                if (onRegionSelected) onRegionSelected(mRegion);
+            } else {
+                mRegion = QRectF();
+                update();
+            }
+        }
+        e->accept();
+    }
+    void mouseDoubleClickEvent(QMouseEvent *) override { fitToView(); }
+
+private:
+    QPointF toImage(const QPointF &w) const { return (w - mOffset) / mScale; }
+    void applyFit()
+    {
+        const double sx = width() / double(mImage.width());
+        const double sy = height() / double(mImage.height());
+        mScale = std::max(0.02, std::min(sx, sy) * 0.98);
+        mOffset = QPointF((width() - mImage.width() * mScale) / 2, (height() - mImage.height() * mScale) / 2);
+    }
+
+    QImage mImage;
+    double mScale = 1.0;
+    QPointF mOffset;
+    bool mFit = true;
+    bool mSelecting = false;
+    bool mDragging = false;
+    QPointF mDragStart;
+    QPoint mLast;
+    QRectF mRegion;
+};
+
+namespace {
+
+constexpr int kDebounceMs = 250;
+constexpr int kMaxTrackedFiles = 64;
+
+bool ensurePdfModule(QString *err)
+{
+#ifdef Q_OS_WIN
+#ifdef QT_DEBUG
+    const QString name = QStringLiteral("Qt6Pdfd");
+#else
+    const QString name = QStringLiteral("Qt6Pdf");
+#endif
+    if (!QLibrary(name).load()) { // delay-loaded DLL: never call into it when it is absent
+        *err = AiArtifactPreviewPane::tr("Модуль %1.dll не найден, просмотр PDF недоступен.").arg(name);
+        return false;
+    }
+#else
+    Q_UNUSED(err);
+#endif
+    return true;
+}
+
+/// Loads from memory so the preview never keeps the agent's output file locked.
+bool openPdf(const QString &path, QByteArray &bytes, QBuffer &buffer, QPdfDocument &doc, QString *err)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        *err = f.errorString();
+        return false;
+    }
+    bytes = f.readAll();
+    buffer.setData(bytes);
+    buffer.open(QIODevice::ReadOnly);
+    doc.load(&buffer);
+    if (doc.status() != QPdfDocument::Status::Ready || doc.pageCount() <= 0) {
+        *err = AiArtifactPreviewPane::tr("PDF повреждён, защищён паролем или ещё записывается.");
+        return false;
+    }
+    return true;
+}
+
+QImage renderPdfPage(QPdfDocument &doc, int page0, double longSidePx)
+{
+    const QSizeF pt = doc.pagePointSize(page0);
+    const double k = longSidePx / std::max(1.0, std::max(pt.width(), pt.height()));
+    const QImage page = doc.render(page0, (pt * k).toSize().expandedTo(QSize(1, 1)));
+    if (page.isNull()) return page;
+    QImage out(page.size(), QImage::Format_RGB32); // PDF pages have a transparent background
+    out.fill(Qt::white);
+    QPainter p(&out);
+    p.drawImage(0, 0, page);
+    return out;
+}
+
+QString docxHtml(const AiWordDocumentModel &model)
+{
+    constexpr int kMaxBlocks = 600;
+    QString html;
+    int count = 0;
+    for (const AiWordBlock &b : model.mainBody.blocks) {
+        if (++count > kMaxBlocks) {
+            html += QStringLiteral("<p><i>%1</i></p>")
+                        .arg(AiArtifactPreviewPane::tr("Показано начало документа (%1 блоков из %2).")
+                                 .arg(kMaxBlocks).arg(model.mainBody.blocks.size()));
+            break;
+        }
+        if (b.kind == AiWordBlock::Kind::Table) {
+            html += QStringLiteral("<table border='1' cellspacing='0' cellpadding='4'>");
+            for (const AiWordTableRow &row : b.table.rows) {
+                html += QStringLiteral("<tr>");
+                for (const AiWordTableCell &c : row.cells) {
+                    html += QStringLiteral("<td colspan='%1'>%2</td>")
+                                .arg(std::max(1, c.gridSpan)).arg(c.plainText().toHtmlEscaped());
+                }
+                html += QStringLiteral("</tr>");
+            }
+            html += QStringLiteral("</table>");
+            continue;
+        }
+        const QString text = b.plainText().toHtmlEscaped();
+        if (text.trimmed().isEmpty()) continue;
+        const int level = b.kind == AiWordBlock::Kind::Paragraph ? b.paragraph.headingLevel : 0;
+        html += level > 0 ? QStringLiteral("<h%1>%2</h%1>").arg(qBound(1, level, 6)).arg(text)
+                          : QStringLiteral("<p>%1</p>").arg(text);
+    }
+    return html;
+}
+
+QJsonArray toBbox(const QRectF &r)
+{
+    return {r.left(), r.top(), r.right(), r.bottom()};
+}
+
+QString bboxText(const QRectF &r)
+{
+    return QStringLiteral("[%1, %2, %3, %4]")
+        .arg(r.left(), 0, 'f', 1).arg(r.top(), 0, 'f', 1).arg(r.right(), 0, 'f', 1).arg(r.bottom(), 0, 'f', 1);
+}
+
+AiPreviewRegion captureDwg(const QString &path, const AiDrawingScene &scene, const QRectF &px,
+                           const QImage &overview, const QString &workDir, const QString &outPng)
+{
+    AiPreviewRegion out;
+    const QRectF canvas = scene.pixelRectToCanvasWorld(px);
+    QRectF native;
+    QString space, vpHandle, vpScale;
+    scene.mapPixelRectToNativeWorld(px, native, space, vpHandle, vpScale);
+
+    // A vector re-render keeps small text legible; the overview crop is only a fallback.
+    QImage crop;
+    const QJsonObject tile = AiDwgEngine::renderDwgInteractiveTile(QJsonObject{
+        {QStringLiteral("file_path"), path},
+        {QStringLiteral("layout"), scene.layoutName},
+        {QStringLiteral("world_bbox"), toBbox(canvas)},
+        {QStringLiteral("output_dir"), workDir},
+        {QStringLiteral("include_pickables"), false},
+        {QStringLiteral("max_px"), 1600}});
+    if (tile.value(QStringLiteral("ok")).toBool()) {
+        crop.load(tile.value(QStringLiteral("result")).toObject().value(QStringLiteral("image_path")).toString());
+    }
+    if (crop.isNull()) crop = overview.copy(px.toAlignedRect());
+    if (crop.isNull() || !crop.save(outPng, "PNG")) {
+        out.error = AiArtifactPreviewPane::tr("Не удалось сохранить фрагмент чертежа.");
+        return out;
+    }
+
+    const bool model = space != QLatin1String("P");
+    const QString queryLayout = model ? QStringLiteral("Model") : scene.layoutName;
+    QStringList lines;
+    lines << QStringLiteral("[ DWG: %1, лист «%2», пространство: %3, bbox=%4%5 ]")
+                 .arg(QDir::toNativeSeparators(path), scene.layoutName,
+                      model ? QStringLiteral("Model") : QStringLiteral("Paper"), bboxText(native),
+                      vpScale.isEmpty() ? QString() : QStringLiteral(", видовой экран %1 М %2").arg(vpHandle, vpScale));
+
+    const QJsonObject resp = AiDwgEngine::queryDwgSpatial(QJsonObject{
+        {QStringLiteral("file_path"), path},
+        {QStringLiteral("layout"), queryLayout},
+        {QStringLiteral("bbox"), toBbox(native)},
+        {QStringLiteral("max_results"), 60}});
+    if (resp.value(QStringLiteral("ok")).toBool()) {
+        const QJsonObject res = resp.value(QStringLiteral("result")).toObject();
+        const QJsonArray items = res.value(QStringLiteral("items")).toArray();
+        lines << QStringLiteral("Объектов в рамке: %1, показано: %2")
+                     .arg(res.value(QStringLiteral("matched_count")).toInt()).arg(items.size());
+        for (const QJsonValue &v : items) {
+            const QJsonObject o = v.toObject();
+            const QString text = o.value(QStringLiteral("text")).toString().simplified().left(80);
+            lines << QStringLiteral("- #%1 %2, слой «%3»%4")
+                         .arg(o.value(QStringLiteral("handle")).toString(), o.value(QStringLiteral("type")).toString(),
+                              o.value(QStringLiteral("layer")).toString(),
+                              text.isEmpty() ? QString() : QStringLiteral(", текст: «%1»").arg(text));
+        }
+    } else {
+        lines << QStringLiteral("Список объектов не получен: %1").arg(resp.value(QStringLiteral("error")).toString());
+    }
+    out.ok = true;
+    out.pngPath = outPng;
+    out.contextText = lines.join(QLatin1Char('\n'));
+    return out;
+}
+
+AiPreviewRegion capturePdf(const QString &path, int page, const QRectF &px, const QSize &viewSize,
+                           const QString &outPng)
+{
+    AiPreviewRegion out;
+    if (!ensurePdfModule(&out.error)) return out;
+    QByteArray bytes;
+    QBuffer buffer;
+    QPdfDocument doc;
+    if (!openPdf(path, bytes, buffer, doc, &out.error)) return out;
+    if (page < 1 || page > doc.pageCount()) {
+        out.error = AiArtifactPreviewPane::tr("В обновлённом PDF нет страницы %1.").arg(page);
+        return out;
+    }
+
+    // Re-render so the crop is about 1400 px wide, within a bounded full-page size.
+    const double viewLong = std::max(viewSize.width(), viewSize.height());
+    const double boost = qBound(1.0, 1400.0 / std::max(1.0, std::max(px.width(), px.height())), 6000.0 / viewLong);
+    const QImage full = renderPdfPage(doc, page - 1, viewLong * std::max(1.0, boost));
+    const double kx = full.width() / double(viewSize.width());
+    const double ky = full.height() / double(viewSize.height());
+    const QImage crop = full.copy(QRectF(px.x() * kx, px.y() * ky, px.width() * kx, px.height() * ky).toAlignedRect());
+    if (crop.isNull() || !crop.save(outPng, "PNG")) {
+        out.error = AiArtifactPreviewPane::tr("Не удалось сохранить фрагмент PDF.");
+        return out;
+    }
+
+    const QSizeF pt = doc.pagePointSize(page - 1);
+    const double sx = pt.width() / viewSize.width();
+    const double sy = pt.height() / viewSize.height();
+    QStringList lines;
+    lines << QStringLiteral("[ стр. %1, rect=[%2,%3,%4,%5] ]").arg(page)
+                 .arg(px.x() * sx, 0, 'f', 1).arg(px.y() * sy, 0, 'f', 1)
+                 .arg(px.width() * sx, 0, 'f', 1).arg(px.height() * sy, 0, 'f', 1);
+    lines << QStringLiteral("PDF: %1 (rect в пунктах от левого верхнего угла страницы)").arg(QDir::toNativeSeparators(path));
+
+    AiPdfReadRequest req;
+    req.filePath = path;
+    req.pageRange = QString::number(page);
+    req.cropNormalizedRect = AiPdfDocumentReader::renderedPixelToNormalized(
+        px, viewSize, AiPdfDocumentReader::detectPdfPageRotation(bytes, page - 1));
+    AiPdfReadResult res;
+    QString text;
+    if (AiPdfDocumentReader::readPdf(req, res) && !res.pages.isEmpty()) {
+        text = res.pages.first().combinedText.trimmed().left(4000);
+    }
+    lines << (text.isEmpty() ? QStringLiteral("Текст в области не распознан, смотри изображение.")
+                             : QStringLiteral("Текст фрагмента:\n%1").arg(text));
+    out.ok = true;
+    out.pngPath = outPng;
+    out.contextText = lines.join(QLatin1Char('\n'));
+    return out;
+}
+
+} // namespace
+
+AiArtifactPreviewPane::AiArtifactPreviewPane(QWidget *parent)
+    : QWidget(parent)
+{
+    setObjectName(QStringLiteral("aiArtifactPreviewPane"));
+    setMinimumWidth(320);
+    auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(6, 6, 6, 6);
+    root->setSpacing(4);
+
+    auto makeTool = [this](const QString &name, const QString &text, const QString &tip) {
+        auto *b = new QToolButton(this);
+        b->setObjectName(name);
+        b->setText(text);
+        b->setToolTip(tip);
+        return b;
+    };
+
+    auto *head = new QHBoxLayout();
+    mTitle = new QLabel(tr("Предпросмотр"), this);
+    mTitle->setObjectName(QStringLiteral("aiPreviewTitle"));
+    mTitle->setStyleSheet(QStringLiteral("font-weight: 600;"));
+    mTitle->setTextFormat(Qt::PlainText);
+    mTitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    mBadge = new QLabel(this);
+    mBadge->setObjectName(QStringLiteral("aiPreviewBadge"));
+    mBadge->setStyleSheet(QStringLiteral(
+        "background-color: #16a34a; color: white; border-radius: 4px; padding: 1px 6px; font-size: 8pt;"));
+    mBadge->hide();
+    auto *openBtn = makeTool(QStringLiteral("aiPreviewOpenBtn"), tr("↗"), tr("Открыть файл"));
+    auto *hideBtn = makeTool(QStringLiteral("aiPreviewHideBtn"), tr("✕"), tr("Скрыть панель (Ctrl+Shift+P)"));
+    head->addWidget(mTitle, 1);
+    head->addWidget(mBadge);
+    head->addWidget(openBtn);
+    head->addWidget(hideBtn);
+    root->addLayout(head);
+
+    auto *tools = new QHBoxLayout();
+    mPageSpin = new QSpinBox(this);
+    mPageSpin->setObjectName(QStringLiteral("aiPreviewPageSpin"));
+    mPageSpin->setPrefix(tr("стр. "));
+    mPageSpin->setKeyboardTracking(false);
+    mPageTotal = new QLabel(this);
+    mFitBtn = makeTool(QStringLiteral("aiPreviewFitBtn"), tr("Вписать"), tr("Показать лист целиком"));
+    mMarkupBtn = makeTool(QStringLiteral("aiPreviewMarkupBtn"), tr("✏️ Разметить в CAD-студии"),
+                          tr("Открыть чертёж в интерактивной студии разметки"));
+    mRegionBtn = makeTool(QStringLiteral("aiPreviewRegionBtn"), tr("🎯 Указать область ИИ"),
+                          tr("Выделите рамкой фрагмент и опишите правку"));
+    mRegionBtn->setCheckable(true);
+    tools->addWidget(mPageSpin);
+    tools->addWidget(mPageTotal);
+    tools->addWidget(mFitBtn);
+    tools->addWidget(mMarkupBtn);
+    tools->addWidget(mRegionBtn);
+    tools->addStretch(1);
+    root->addLayout(tools);
+
+    mStack = new QStackedWidget(this);
+    mCanvas = new PreviewCanvas(mStack);
+    mBrowser = new QTextBrowser(mStack);
+    mBrowser->setObjectName(QStringLiteral("aiPreviewBrowser"));
+    mBrowser->setOpenLinks(false);
+    mStack->addWidget(mCanvas);
+    mStack->addWidget(mBrowser);
+    root->addWidget(mStack, 1);
+
+    mLayoutTabs = new QTabBar(this);
+    mLayoutTabs->setObjectName(QStringLiteral("aiPreviewLayoutTabs"));
+    mLayoutTabs->setShape(QTabBar::RoundedSouth);
+    mLayoutTabs->setExpanding(false);
+    root->addWidget(mLayoutTabs);
+
+    mRegionBar = new QWidget(this);
+    auto *regionLay = new QHBoxLayout(mRegionBar);
+    regionLay->setContentsMargins(0, 0, 0, 0);
+    mRegionEdit = new QLineEdit(mRegionBar);
+    mRegionEdit->setObjectName(QStringLiteral("aiPreviewRegionEdit"));
+    mRegionEdit->setPlaceholderText(tr("Что сделать с выделенной областью?"));
+    auto *sendBtn = new QPushButton(tr("Отправить ИИ"), mRegionBar);
+    sendBtn->setObjectName(QStringLiteral("aiPreviewRegionSendBtn"));
+    regionLay->addWidget(mRegionEdit, 1);
+    regionLay->addWidget(sendBtn);
+    root->addWidget(mRegionBar);
+
+    mStatus = new QLabel(this);
+    mStatus->setObjectName(QStringLiteral("aiPreviewStatus"));
+    mStatus->setWordWrap(true);
+    mStatus->setTextFormat(Qt::PlainText);
+    root->addWidget(mStatus);
+
+    mWatcher = new QFileSystemWatcher(this);
+    mDebounce = new QTimer(this);
+    mDebounce->setSingleShot(true);
+    mDebounce->setInterval(kDebounceMs);
+    connect(mWatcher, &QFileSystemWatcher::fileChanged, this, [this]() { mDebounce->start(); });
+    connect(mWatcher, &QFileSystemWatcher::directoryChanged, this, [this]() { mDebounce->start(); });
+    connect(mDebounce, &QTimer::timeout, this, &AiArtifactPreviewPane::onDebounce);
+
+    connect(mFitBtn, &QToolButton::clicked, this, [this]() { mCanvas->fitToView(); });
+    connect(mPageSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, &AiArtifactPreviewPane::setCurrentPage);
+    connect(mLayoutTabs, &QTabBar::currentChanged, this, [this](int i) {
+        if (i >= 0) setCurrentLayout(mLayoutTabs->tabData(i).toString());
+    });
+    connect(mMarkupBtn, &QToolButton::clicked, this, [this]() { emit drawingMarkupRequested(mPath); });
+    connect(openBtn, &QToolButton::clicked, this, [this]() {
+        if (!mPath.isEmpty()) emit openExternallyRequested(mPath);
+    });
+    connect(hideBtn, &QToolButton::clicked, this, &AiArtifactPreviewPane::hideRequested);
+    connect(mRegionBtn, &QToolButton::toggled, this, &AiArtifactPreviewPane::setSelectionMode);
+    mCanvas->onRegionSelected = [this](const QRectF &r) {
+        mSelectedRect = r;
+        setRegionBarVisible(true);
+        mRegionEdit->setFocus();
+    };
+    auto send = [this]() {
+        if (mRegionEdit->text().trimmed().isEmpty()) {
+            setStatus(tr("Опишите, что сделать с выделенной областью."));
+            return;
+        }
+        sendRegionToAgent(mSelectedRect, mRegionEdit->text());
+    };
+    connect(sendBtn, &QPushButton::clicked, this, send);
+    connect(mRegionEdit, &QLineEdit::returnPressed, this, send);
+
+    updateChrome();
+}
+
+AiArtifactPreviewPane::~AiArtifactPreviewPane()
+{
+    ++mGeneration;
+    ++mRegionToken;
+    for (const QPointer<QThread> &w : std::as_const(mWorkers)) {
+        if (w) w->wait(3000);
+    }
+}
+
+AiArtifactPreviewPane::Kind AiArtifactPreviewPane::kindForFile(const QString &filePath)
+{
+    static const QHash<QString, Kind> kKinds = {
+        {QStringLiteral("dwg"), Kind::Dwg},   {QStringLiteral("dxf"), Kind::Dwg},
+        {QStringLiteral("pdf"), Kind::Pdf},   {QStringLiteral("xlsx"), Kind::Html},
+        {QStringLiteral("xlsm"), Kind::Html}, {QStringLiteral("docx"), Kind::Html},
+        {QStringLiteral("md"), Kind::Html},   {QStringLiteral("markdown"), Kind::Html},
+        {QStringLiteral("txt"), Kind::Html},  {QStringLiteral("csv"), Kind::Html},
+        {QStringLiteral("png"), Kind::Image}, {QStringLiteral("jpg"), Kind::Image},
+        {QStringLiteral("jpeg"), Kind::Image}, {QStringLiteral("bmp"), Kind::Image},
+        {QStringLiteral("ifc"), Kind::Model3d}};
+    if (filePath.trimmed().isEmpty()) return Kind::None;
+    return kKinds.value(QFileInfo(filePath).suffix().toLower(), Kind::Unsupported);
+}
+
+bool AiArtifactPreviewPane::canPreview(const QString &filePath)
+{
+    const Kind k = kindForFile(filePath);
+    return k != Kind::None && k != Kind::Unsupported;
+}
+
+QString AiArtifactPreviewPane::fileStamp(const QString &path)
+{
+    const QFileInfo fi(path);
+    if (!fi.isFile()) return {};
+    return QStringLiteral("%1|%2").arg(fi.size()).arg(fi.lastModified().toMSecsSinceEpoch());
+}
+
+void AiArtifactPreviewPane::showFile(const QString &filePath)
+{
+    const QString path = QDir::cleanPath(QFileInfo(filePath).absoluteFilePath());
+    if (path == mPath) {
+        refreshNow();
+        return;
+    }
+    mPath = path;
+    mKind = kindForFile(path);
+    mPage = 1;
+    mPageCount = 0;
+    mLayout.clear();
+    mScene = AiDrawingScene();
+    mLoadedStamp.clear();
+    mPreviewText.clear();
+    mBadge->hide();
+    mReloadPending = false;
+    mLoading = false;
+    mRegionBtn->setChecked(false);
+    mCanvas->setImage(QImage(), false);
+    mBrowser->clear();
+    rebuildLayoutTabs();
+    updateChrome();
+    rewatch();
+    startLoad(false);
+}
+
+void AiArtifactPreviewPane::refreshNow()
+{
+    if (mPath.isEmpty()) return;
+    startLoad(!mLoadedStamp.isEmpty());
+}
+
+QString AiArtifactPreviewPane::setSessionFiles(const QList<QPair<QString, QString>> &generatedFiles)
+{
+    QHash<QString, QString> stamps;
+    QString newest;
+    qint64 newestTime = -1;
+    for (const auto &gen : generatedFiles) {
+        if (gen.first.trimmed().isEmpty() || !canPreview(gen.first)) continue;
+        const QFileInfo fi(gen.first);
+        const QString path = QDir::cleanPath(fi.absoluteFilePath());
+        const QString stamp = fileStamp(path);
+        if (stamp.isEmpty()) continue;
+        stamps.insert(path, stamp);
+        const qint64 t = fi.lastModified().toMSecsSinceEpoch();
+        if (mSessionStamps.value(path) != stamp && t > newestTime) {
+            newest = path;
+            newestTime = t;
+        }
+        if (stamps.size() >= kMaxTrackedFiles) break;
+    }
+    mSessionStamps = stamps;
+    if (newest.isEmpty()) {
+        rewatch();
+        return {};
+    }
+    // The watcher may already have loaded exactly this version of the file.
+    if (newest != mPath || fileStamp(newest) != mLoadedStamp) showFile(newest);
+    rewatch();
+    return newest;
+}
+
+void AiArtifactPreviewPane::rewatch()
+{
+    QStringList want;
+    if (!mPath.isEmpty()) {
+        if (QFileInfo::exists(mPath)) want << mPath;
+        // The folder is watched too: atomic saves replace the file and drop the file watch.
+        const QString dir = QFileInfo(mPath).absolutePath();
+        if (QFileInfo::exists(dir)) want << dir;
+    }
+    for (auto it = mSessionStamps.cbegin(); it != mSessionStamps.cend(); ++it) {
+        if (QFileInfo::exists(it.key())) want << it.key();
+    }
+    want.removeDuplicates();
+    const QStringList have = mWatcher->files() + mWatcher->directories();
+    QStringList drop;
+    for (const QString &p : have) {
+        if (!want.contains(p)) drop << p;
+    }
+    QStringList add;
+    for (const QString &p : std::as_const(want)) {
+        if (!have.contains(p)) add << p;
+    }
+    if (!drop.isEmpty()) mWatcher->removePaths(drop);
+    if (!add.isEmpty()) mWatcher->addPaths(add);
+}
+
+void AiArtifactPreviewPane::onDebounce()
+{
+    rewatch();
+    // Another session artifact was rewritten by the agent: follow it.
+    QString changed;
+    for (auto it = mSessionStamps.begin(); it != mSessionStamps.end(); ++it) {
+        const QString now = fileStamp(it.key());
+        if (now.isEmpty() || now == it.value()) continue;
+        it.value() = now;
+        if (it.key() != mPath) changed = it.key();
+    }
+    const QString current = fileStamp(mPath);
+    if (!current.isEmpty() && current != mLoadedStamp) {
+        startLoad(!mLoadedStamp.isEmpty());
+    } else if (!changed.isEmpty()) {
+        showFile(changed);
+    }
+}
+
+void AiArtifactPreviewPane::startWorker(QThread *worker)
+{
+    mWorkers.removeIf([](const QPointer<QThread> &w) { return w.isNull(); });
+    mWorkers.append(worker);
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+}
+
+void AiArtifactPreviewPane::startLoad(bool isRefresh)
+{
+    if (!isRefresh) mRetriesLeft = 3;
+    if (mKind == Kind::Unsupported || mKind == Kind::None) {
+        setStatus(tr("Для этого типа файла нет встроенного просмотра."));
+        return;
+    }
+    if (!QFileInfo(mPath).isFile()) {
+        setStatus(tr("Файл не найден: %1").arg(QDir::toNativeSeparators(mPath)), true);
+        return;
+    }
+    if (mKind == Kind::Model3d) {
+        loadModel3d(isRefresh);
+        return;
+    }
+    if (mLoading) { // coalesce bursts of writes into one follow-up reload
+        mReloadPending = true;
+        return;
+    }
+    mLoading = true;
+    setStatus(isRefresh ? tr("Обновление…") : tr("Загрузка…"));
+
+    const quint64 gen = ++mGeneration;
+    const QString path = mPath;
+    const QString layout = mLayout;
+    const QString workDir = mWorkDir.path();
+    const Kind kind = mKind;
+    const int page = mPage;
+    const bool dark = mDark;
+    const QString stamp = fileStamp(path);
+    QPointer<AiArtifactPreviewPane> guard(this);
+    startWorker(QThread::create([=]() {
+        const LoadResult res = loadFile(path, kind, layout, page, workDir, dark);
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [guard, gen, stamp, res, isRefresh]() {
+            if (!guard || guard->mGeneration != gen) return;
+            guard->mLoading = false;
+            if (res.ok) guard->mLoadedStamp = stamp;
+            guard->applyResult(res, isRefresh);
+        }, Qt::QueuedConnection);
+    }));
+}
+
+AiArtifactPreviewPane::LoadResult AiArtifactPreviewPane::loadFile(const QString &path, Kind kind,
+                                                                  const QString &layout, int page,
+                                                                  const QString &workDir, bool dark)
+{
+    LoadResult r;
+    const QString ext = QFileInfo(path).suffix().toLower();
+    if (kind == Kind::Dwg) {
+        const QJsonObject resp = AiDwgEngine::renderDwgInteractiveScene(QJsonObject{
+            {QStringLiteral("file_path"), path},
+            {QStringLiteral("layout"), layout},
+            {QStringLiteral("output_dir"), QDir(workDir).filePath(QUuid::createUuid().toString(QUuid::Id128))},
+            {QStringLiteral("max_px"), 2600}});
+        if (!resp.value(QStringLiteral("ok")).toBool()) {
+            r.error = resp.value(QStringLiteral("error")).toString();
+            return r;
+        }
+        r.scene = AiDrawingScene::fromJson(resp.value(QStringLiteral("result")).toObject(), path);
+        r.ok = r.scene.valid && r.image.load(r.scene.imagePath);
+        QDir(QFileInfo(r.scene.imagePath).absolutePath()).removeRecursively(); // our own per-render folder
+        if (!r.ok) r.error = tr("Не удалось прочитать изображение листа.");
+    } else if (kind == Kind::Pdf) {
+        if (!ensurePdfModule(&r.error)) return r;
+        QByteArray bytes;
+        QBuffer buffer;
+        QPdfDocument doc;
+        if (!openPdf(path, bytes, buffer, doc, &r.error)) return r;
+        r.pageCount = doc.pageCount();
+        const int page0 = qBound(0, page - 1, r.pageCount - 1);
+        r.pagePointSize = doc.pagePointSize(page0);
+        r.image = renderPdfPage(doc, page0, 2200);
+        r.ok = !r.image.isNull();
+        if (!r.ok) r.error = tr("Не удалось отрисовать страницу PDF.");
+    } else if (kind == Kind::Image) {
+        QImageReader reader(path);
+        reader.setAutoTransform(true);
+        r.ok = reader.read(&r.image);
+        if (!r.ok) r.error = reader.errorString();
+    } else if (ext == QLatin1String("xlsx") || ext == QLatin1String("xlsm")) {
+        r.html = AiExcelProEngine::renderHtmlPreview(path, dark, 200, 24);
+        r.ok = !r.html.trimmed().isEmpty();
+        if (!r.ok) r.error = tr("Не удалось прочитать книгу Excel.");
+    } else if (ext == QLatin1String("docx")) {
+        AiWordDocumentModel model;
+        r.ok = AiWordDocumentModel::loadFromFile(path, model, &r.error);
+        if (r.ok) r.html = docxHtml(model);
+    } else {
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly)) {
+            r.error = f.errorString();
+            return r;
+        }
+        constexpr qint64 kMaxText = 2 * 1024 * 1024;
+        const QString text = QString::fromUtf8(f.read(kMaxText));
+        r.html = ext == QLatin1String("md") || ext == QLatin1String("markdown")
+            ? AiMarkdownViewerWidget::renderMarkdownToHtml(text, dark, 10)
+            : QStringLiteral("<pre>%1</pre>").arg(text.toHtmlEscaped());
+        r.ok = true;
+    }
+    return r;
+}
+
+void AiArtifactPreviewPane::applyResult(const LoadResult &res, bool isRefresh)
+{
+    if (mReloadPending) {
+        mReloadPending = false;
+        startLoad(isRefresh);
+        return;
+    }
+    if (!res.ok) {
+        // A file caught in the middle of a write usually becomes readable a moment later.
+        if (mRetriesLeft > 0) {
+            --mRetriesLeft;
+            const quint64 gen = mGeneration;
+            QTimer::singleShot(400, this, [this, gen]() {
+                if (gen == mGeneration && !mLoading) startLoad(true);
+            });
+            return;
+        }
+        setStatus(tr("Не удалось показать файл: %1").arg(res.error), true);
+        emit previewLoaded(mPath, false);
+        return;
+    }
+
+    mRetriesLeft = 3;
+    if (mKind == Kind::Html) {
+        mBrowser->setHtml(res.html);
+        mPreviewText = mBrowser->toPlainText();
+        mStack->setCurrentWidget(mBrowser);
+    } else {
+        mCanvas->setImage(res.image, isRefresh);
+        mStack->setCurrentWidget(mCanvas);
+    }
+    if (mKind == Kind::Dwg) {
+        mScene = res.scene;
+        mLayout = res.scene.layoutName;
+        rebuildLayoutTabs();
+    } else if (mKind == Kind::Pdf) {
+        mPageCount = res.pageCount;
+        mPagePointSize = res.pagePointSize;
+        mPage = qBound(1, mPage, std::max(1, mPageCount));
+    }
+    if (isRefresh) {
+        mBadge->setText(tr("Обновлено %1").arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss"))));
+        mBadge->show();
+    }
+    setStatus(QString());
+    updateChrome();
+    emit previewLoaded(mPath, true);
+}
+
+void AiArtifactPreviewPane::loadModel3d(bool isRefresh)
+{
+    if (!mViewer) {
+        mViewer = new AiIfc3dViewerWidget(mStack);
+        mViewer->applyTheme(mDark);
+        mStack->addWidget(mViewer);
+    }
+    const AiIfc3dCamera cam = mViewer->camera();
+    const QString stamp = fileStamp(mPath);
+    QString err;
+    LoadResult res;
+    res.ok = mViewer->loadIfcFile(mPath, &err);
+    res.error = err;
+    if (res.ok) {
+        mLoadedStamp = stamp;
+        if (isRefresh) mViewer->setCameraAngles(cam.yawDeg, cam.pitchDeg, cam.zoom);
+    }
+    applyResult(res, isRefresh);
+    if (res.ok) mStack->setCurrentWidget(mViewer);
+}
+
+void AiArtifactPreviewPane::setStatus(const QString &text, bool error)
+{
+    mStatus->setStyleSheet(error ? QStringLiteral("color: #dc2626;") : QString());
+    mStatus->setText(text);
+    mStatus->setVisible(!text.isEmpty());
+}
+
+void AiArtifactPreviewPane::updateChrome()
+{
+    mTitle->setText(mPath.isEmpty() ? tr("Предпросмотр") : QFileInfo(mPath).fileName());
+    mTitle->setToolTip(QDir::toNativeSeparators(mPath));
+    const bool pdf = mKind == Kind::Pdf;
+    const bool dwg = mKind == Kind::Dwg;
+    mPageSpin->setVisible(pdf);
+    mPageTotal->setVisible(pdf);
+    if (pdf) {
+        const QSignalBlocker block(mPageSpin);
+        mPageSpin->setRange(1, std::max(1, mPageCount));
+        mPageSpin->setValue(mPage);
+        mPageTotal->setText(tr("из %1").arg(mPageCount));
+    }
+    mFitBtn->setVisible(pdf || dwg || mKind == Kind::Image);
+    mMarkupBtn->setVisible(dwg);
+    mRegionBtn->setVisible(pdf || dwg);
+    mRegionBtn->setText(pdf ? tr("🎯 Указать область PDF для ИИ") : tr("🎯 Указать область ИИ"));
+    mLayoutTabs->setVisible(dwg && mLayoutTabs->count() > 1);
+    if (!mRegionBtn->isChecked()) setRegionBarVisible(false);
+}
+
+void AiArtifactPreviewPane::rebuildLayoutTabs()
+{
+    const QSignalBlocker block(mLayoutTabs);
+    while (mLayoutTabs->count() > 0) mLayoutTabs->removeTab(0);
+    for (const AiDrawingLayoutInfo &l : std::as_const(mScene.availableLayouts)) {
+        const int i = mLayoutTabs->addTab(l.isPaperSpace ? l.name : tr("Модель"));
+        mLayoutTabs->setTabData(i, l.name);
+        if (l.name == mLayout) mLayoutTabs->setCurrentIndex(i);
+    }
+}
+
+QStringList AiArtifactPreviewPane::layoutNames() const
+{
+    QStringList names;
+    for (const AiDrawingLayoutInfo &l : mScene.availableLayouts) names << l.name;
+    return names;
+}
+
+void AiArtifactPreviewPane::setCurrentLayout(const QString &layoutName)
+{
+    if (mKind != Kind::Dwg || layoutName == mLayout) return;
+    mLayout = layoutName;
+    mRegionBtn->setChecked(false);
+    mLoading = false; // supersede a load of the previous sheet
+    startLoad(false);
+}
+
+void AiArtifactPreviewPane::setCurrentPage(int page)
+{
+    if (mKind != Kind::Pdf || mPageCount <= 0) return;
+    const int p = qBound(1, page, mPageCount);
+    if (p == mPage) return;
+    mPage = p;
+    mRegionBtn->setChecked(false);
+    mLoading = false;
+    startLoad(false);
+}
+
+QImage AiArtifactPreviewPane::previewImage() const { return mCanvas->image(); }
+QString AiArtifactPreviewPane::previewText() const { return mPreviewText; }
+QString AiArtifactPreviewPane::updatedBadgeText() const { return mBadge->isHidden() ? QString() : mBadge->text(); }
+
+void AiArtifactPreviewPane::setRegionBarVisible(bool visible)
+{
+    mRegionBar->setVisible(visible);
+    if (!visible) mRegionEdit->clear();
+}
+
+void AiArtifactPreviewPane::setSelectionMode(bool enabled)
+{
+    const bool on = enabled && (mKind == Kind::Dwg || mKind == Kind::Pdf) && !mCanvas->image().isNull();
+    {
+        const QSignalBlocker block(mRegionBtn);
+        mRegionBtn->setChecked(on);
+    }
+    mCanvas->setSelecting(on);
+    if (!on) {
+        mSelectedRect = QRectF();
+        setRegionBarVisible(false);
+    }
+    setStatus(on ? tr("Выделите фрагмент рамкой на чертеже.") : QString());
+}
+
+void AiArtifactPreviewPane::sendRegionToAgent(const QRectF &imageRect, const QString &comment)
+{
+    mPendingComment = comment.trimmed();
+    captureRegion(imageRect);
+    mSendWhenReady = true;
+}
+
+void AiArtifactPreviewPane::captureRegion(const QRectF &imageRect)
+{
+    mSendWhenReady = false;
+    const quint64 token = ++mRegionToken;
+    const QImage view = mCanvas->image();
+    const QRectF px = imageRect.normalized().intersected(QRectF(view.rect()));
+    if ((mKind != Kind::Dwg && mKind != Kind::Pdf) || px.width() < 2 || px.height() < 2) {
+        AiPreviewRegion bad;
+        bad.error = tr("Выделенная область пуста.");
+        QTimer::singleShot(0, this, [this, bad, token]() { deliverRegion(bad, token); });
+        return;
+    }
+    setStatus(tr("Подготовка фрагмента…"));
+
+    // The chat reads the PNG later, so it must outlive this pane.
+    const QString outDir = QDir(QDir::tempPath()).filePath(QStringLiteral("aicore_ai/preview_regions"));
+    QDir().mkpath(outDir);
+    const QString png = QDir(outDir).filePath(QStringLiteral("%1_%2.png").arg(
+        QFileInfo(mPath).completeBaseName(), QUuid::createUuid().toString(QUuid::Id128).left(8)));
+
+    const QString path = mPath;
+    const QString workDir = mWorkDir.path();
+    const bool isDwg = mKind == Kind::Dwg;
+    const int page = mPage;
+    AiDrawingScene scene = mScene;
+    scene.spatialGrid.reset(); // lazily built caches must not be shared across threads
+    scene.snapGrid.reset();
+    QPointer<AiArtifactPreviewPane> guard(this);
+    startWorker(QThread::create([=]() {
+        const AiPreviewRegion region = isDwg ? captureDwg(path, scene, px, view, workDir, png)
+                                             : capturePdf(path, page, px, view.size(), png);
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [guard, region, token]() {
+            if (guard) guard->deliverRegion(region, token);
+        }, Qt::QueuedConnection);
+    }));
+}
+
+void AiArtifactPreviewPane::deliverRegion(const AiPreviewRegion &region, quint64 token)
+{
+    if (token != mRegionToken) return;
+    const bool send = mSendWhenReady;
+    mSendWhenReady = false;
+    if (region.ok) setStatus(QString());
+    else setStatus(region.error, true);
+    emit regionReady(region);
+    if (!region.ok || !send) return;
+    const QString comment = mPendingComment;
+    mRegionBtn->setChecked(false);
+    emit promptRequested({region.pngPath, mPath}, comment + QStringLiteral("\n\n") + region.contextText);
+}
+
+void AiArtifactPreviewPane::applyTheme(bool dark)
+{
+    if (mDark == dark) return;
+    mDark = dark;
+    if (mViewer) mViewer->applyTheme(dark);
+    if (mKind == Kind::Html && !mPath.isEmpty() && !mLoadedStamp.isEmpty()) startLoad(false);
+}

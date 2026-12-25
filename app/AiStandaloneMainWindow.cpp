@@ -1,4 +1,6 @@
 #include "AiStandaloneMainWindow.h"
+#include "AiArtifactPreviewPane.h"
+#include "AiFirstRunWizard.h"
 #include "AiStandaloneHostBridge.h"
 #include "AiWorkspaceExplorer.h"
 
@@ -38,11 +40,14 @@
 #include <QMimeData>
 #include <QPushButton>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSplitter>
 #include <QStatusBar>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
+
+#include <algorithm>
 
 AiStandaloneMainWindow::AiStandaloneMainWindow(QWidget *parent)
     : QMainWindow(parent)
@@ -86,6 +91,10 @@ AiStandaloneMainWindow::AiStandaloneMainWindow(QWidget *parent)
     } else {
         openChangeRegisterTool();
     }
+
+    if (AiFirstRunWizard::shouldAutoShow()) {
+        QTimer::singleShot(400, this, [this]() { openFirstRunWizard(); });
+    }
 }
 
 AiStandaloneMainWindow::~AiStandaloneMainWindow()
@@ -117,6 +126,17 @@ void AiStandaloneMainWindow::setupCentralLayout()
 
     connect(mChatDock, &AiChatDockWidget::activeSessionFilesChanged,
             mExplorer, &AiWorkspaceExplorer::setSessionFiles);
+    connect(mChatDock, &AiChatDockWidget::activeSessionFilesChanged,
+            this, [this](const QStringList &, const QList<QPair<QString, QString>> &generated) {
+        const bool any = std::any_of(generated.cbegin(), generated.cend(), [](const auto &g) {
+            return QFileInfo(g.first).isFile() && AiArtifactPreviewPane::canPreview(g.first);
+        });
+        if (!any && !mPreviewPane) return;
+        const QString changed = ensurePreviewPane()->setSessionFiles(generated);
+        if (!changed.isEmpty() && !mPreviewDismissed) setPreviewVisible(true);
+    });
+    connect(mExplorer, &AiWorkspaceExplorer::previewFileRequested,
+            this, &AiStandaloneMainWindow::previewFile);
     connect(mChatDock, &AiChatDockWidget::openIfc3dViewerRequested,
             this, [this](const QString &ifcPath) {
         openIfc3dViewerTool(ifcPath);
@@ -183,6 +203,84 @@ void AiStandaloneMainWindow::setupCentralLayout()
         statusBar()->showMessage(tr("Рабочая папка: %1").arg(QDir::toNativeSeparators(folder)), 4000);
         updateStatusBarIndicators();
     });
+}
+
+AiArtifactPreviewPane *AiStandaloneMainWindow::ensurePreviewPane()
+{
+    if (mPreviewPane) return mPreviewPane;
+    mPreviewPane = new AiArtifactPreviewPane(mSplitter);
+    mPreviewPane->applyTheme(AiStandaloneHostBridge::instance().isEffectiveDarkTheme());
+    mPreviewPane->hide();
+    mSplitter->addWidget(mPreviewPane);
+    mSplitter->setStretchFactor(2, 1);
+    connect(mPreviewPane, &AiArtifactPreviewPane::hideRequested, this, [this]() {
+        mPreviewDismissed = true;
+        setPreviewVisible(false);
+    });
+    connect(mPreviewPane, &AiArtifactPreviewPane::promptRequested,
+            this, [this](const QStringList &files, const QString &prompt) {
+        if (mChatDock) mChatDock->sendPromptWithAttachments(files, prompt, true);
+    });
+    connect(mPreviewPane, &AiArtifactPreviewPane::drawingMarkupRequested, this, [this](const QString &path) {
+        if (mChatDock) mChatDock->openDrawingMarkupForFile(path);
+    });
+    connect(mPreviewPane, &AiArtifactPreviewPane::openExternallyRequested, this, [this](const QString &path) {
+        if (mChatDock) mChatDock->openDeliverableFile(path);
+    });
+    return mPreviewPane;
+}
+
+void AiStandaloneMainWindow::setPreviewVisible(bool visible)
+{
+    if (!visible && !mPreviewPane) return;
+    AiArtifactPreviewPane *pane = ensurePreviewPane();
+    if (visible && pane->isHidden()) {
+        const AiHostAppIdentity id = AiHostRegistry::host()->appIdentity();
+        const int saved = QSettings(id.settingsOrg, id.settingsApp)
+                              .value(QStringLiteral("standalone/preview_width"), 0).toInt();
+        QList<int> sizes = mSplitter->sizes();
+        pane->show();
+        if (sizes.size() == 3) {
+            const int room = sizes.at(1) + sizes.at(2);
+            const int want = qBound(320, saved > 0 ? saved : room * 45 / 100, std::max(320, room - 380));
+            sizes[1] = std::max(0, room - want);
+            sizes[2] = want;
+            mSplitter->setSizes(sizes);
+        }
+    } else {
+        pane->setVisible(visible);
+    }
+    if (mTogglePreviewAct) {
+        const QSignalBlocker block(mTogglePreviewAct);
+        mTogglePreviewAct->setChecked(visible);
+    }
+}
+
+void AiStandaloneMainWindow::previewFile(const QString &filePath)
+{
+    if (filePath.trimmed().isEmpty()) return;
+    mPreviewDismissed = false;
+    ensurePreviewPane()->showFile(filePath);
+    setPreviewVisible(true);
+}
+
+AiFirstRunWizard *AiStandaloneMainWindow::openFirstRunWizard()
+{
+    if (!mFirstRunWizard) {
+        mFirstRunWizard = new AiFirstRunWizard(this);
+        mFirstRunWizard->setAttribute(Qt::WA_DeleteOnClose);
+        if (mExplorer) mFirstRunWizard->setWorkspaceFolder(mExplorer->rootFolder());
+        connect(mFirstRunWizard, &AiFirstRunWizard::settingsApplied, this, [this](const QString &folder) {
+            if (mChatDock) mChatDock->reloadEnterpriseSettings();
+            if (!folder.isEmpty() && mExplorer) mExplorer->setRootFolder(folder);
+            updateStatusBarIndicators();
+        });
+        mFirstRunWizard->startDiagnostics();
+    }
+    mFirstRunWizard->show();
+    mFirstRunWizard->raise();
+    mFirstRunWizard->activateWindow();
+    return mFirstRunWizard;
 }
 
 QDialog *AiStandaloneMainWindow::createToolDialog(const QString &objectName,
@@ -427,6 +525,15 @@ void AiStandaloneMainWindow::setupMenus()
         if (mExplorer) mExplorer->setVisible(visible);
     });
 
+    mTogglePreviewAct = viewMenu->addAction(tr("Панель предпросмотра"));
+    mTogglePreviewAct->setObjectName(QStringLiteral("aiActionTogglePreview"));
+    mTogglePreviewAct->setCheckable(true);
+    mTogglePreviewAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+P")));
+    connect(mTogglePreviewAct, &QAction::toggled, this, [this](bool visible) {
+        mPreviewDismissed = !visible;
+        setPreviewVisible(visible);
+    });
+
     viewMenu->addSeparator();
 
     QMenu *themeMenu = viewMenu->addMenu(tr("Тема оформления"));
@@ -452,6 +559,9 @@ void AiStandaloneMainWindow::setupMenus()
     helpMenu->addAction(tr("📘 Инженерное руководство AiCore"), this, [this]() {
         if (mChatDock) mChatDock->openDomainGuide();
     });
+    QAction *wizardAct = helpMenu->addAction(tr("🧭 Мастер быстрой настройки и проверка окружения…"),
+                                             this, [this]() { openFirstRunWizard(); });
+    wizardAct->setObjectName(QStringLiteral("aiActionFirstRunWizard"));
     helpMenu->addSeparator();
     helpMenu->addAction(tr("О программе AiEngineer…"), this, &AiStandaloneMainWindow::onShowAbout);
 }
@@ -469,6 +579,13 @@ void AiStandaloneMainWindow::setupStatusBar()
         statusBar()->addPermanentWidget(btn);
         return btn;
     };
+
+    mPreviewStatusBtn = makePill(tr("Показать или скрыть панель предпросмотра (Ctrl+Shift+P)"));
+    mPreviewStatusBtn->setObjectName(QStringLiteral("aiPreviewStatusBtn"));
+    mPreviewStatusBtn->setText(tr("👁 Предпросмотр"));
+    connect(mPreviewStatusBtn, &QPushButton::clicked, this, [this]() {
+        if (mTogglePreviewAct) mTogglePreviewAct->toggle();
+    });
 
     mTwinStatusBtn = makePill(tr("Статус Project Twin (project_twin.json). Нажмите, чтобы проверить синхронизацию."));
     mTwinStatusBtn->setObjectName(QStringLiteral("aiTwinStatusBtn"));
@@ -659,6 +776,9 @@ void AiStandaloneMainWindow::applyTheme()
     }
     if (mIfc3dViewerWidget) {
         mIfc3dViewerWidget->applyTheme(dark);
+    }
+    if (mPreviewPane) {
+        mPreviewPane->applyTheme(dark);
     }
 }
 
@@ -851,7 +971,13 @@ void AiStandaloneMainWindow::saveWindowState()
     QSettings st(id.settingsOrg, id.settingsApp);
 
     st.setValue(QStringLiteral("standalone/window_geometry"), saveGeometry());
-    if (mSplitter) st.setValue(QStringLiteral("standalone/splitter_state"), mSplitter->saveState());
+    if (mPreviewPane && !mPreviewPane->isHidden()) {
+        st.setValue(QStringLiteral("standalone/preview_width"), mPreviewPane->width());
+    }
+    // The saved layout covers explorer + chat; a three-pane state would not fit the next start.
+    if (mSplitter && mSplitter->count() == 2) {
+        st.setValue(QStringLiteral("standalone/splitter_state"), mSplitter->saveState());
+    }
     if (mExplorer) {
         st.setValue(QStringLiteral("standalone/show_explorer"), mExplorer->isVisible());
         st.setValue(QStringLiteral("standalone/workspace_folder"), mExplorer->rootFolder());

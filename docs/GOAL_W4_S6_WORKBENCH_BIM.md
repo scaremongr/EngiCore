@@ -12,7 +12,7 @@
 - `src/core/engineering/AiIfc3dSceneRenderer.{h,cpp}`, `AiIfcBuilder.{h,cpp}`, `AiIfcModelIndex.{h,cpp}`
 - `src/core/twin/AiTwinDwgExtractor.{h,cpp}`, `src/core/twin/AiBuildingIr.{h,cpp}`
 - `tests/tst_AiTwin.cpp`, `tests/tst_AiWorkbenchUi.cpp` (новый), `tests/AiCoreWorkbenchTests.pro` (новый)
-- Только регистрация: `CMakeLists.txt`, `AiCoreAll.pro`, `tools/verify.ps1`, `tools/verify_linux.sh`, `tests/AiCoreUiTests.pro` (этот таргет компилирует исходники `app/`, без новых файлов он не соберётся)
+- Только регистрация: `CMakeLists.txt`, `AiCoreAll.pro`, `tools/verify.ps1`, `tools/verify_linux.sh`
 - `docs/GOAL_W4_S6_WORKBENCH_BIM.md`
 
 Не трогать: `AiChatDockWidget.*`, `AiChatSessionPane.*`, `AiPlanReviewDialog.*`, `AiParametric3dEngine.*`, `AiStepExchange.*`, `AiMaterialCatalog.*`, `AiIfc2dSlicer.*`, `dwg_core/**`, `AiLlmClient.*`, `AiPdf*`, `AiExcel*`, `AiAgentService.*`, `AiAgentToolSchemas.cpp`. С чатом `app/` общается только через публичный интерфейс `AiChatDockWidget`.
@@ -21,9 +21,9 @@
 
 | Порядок | ID | Статус | Коммит | Зависимости | Задача и критерий приёмки (DoD) |
 |---:|---|---|---|---|---|
-| 1 | `S6-01` | `[~]` | — | — | Мастер первого запуска `AiFirstRunWizard`: диагностика ядра, подключение ИИ, рабочая папка. |
-| 2 | `S6-02` | `[ ]` | — | — | Живая панель предпросмотра `AiArtifactPreviewPane` с автообновлением и выделением области для ИИ. |
-| 3 | `S6-03` | `[ ]` | — | `S6-02` | Универсальный 3D-инспектор: `.ifc`/`.obj`/`.stl`/JSON, сечения X/Y/Z, рулетка, коллизии. **ВОРОТА CI #1.** |
+| 1 | `S6-01` | `[x]` | — | — | Мастер первого запуска `AiFirstRunWizard`: диагностика ядра, подключение ИИ, рабочая папка. |
+| 2 | `S6-02` | `[x]` | — | — | Живая панель предпросмотра `AiArtifactPreviewPane` с автообновлением и выделением области для ИИ. |
+| 3 | `S6-03` | `[~]` | — | `S6-02` | Универсальный 3D-инспектор: `.ifc`/`.obj`/`.stl`/JSON, сечения X/Y/Z, рулетка, коллизии. **ВОРОТА CI #1.** |
 | 4 | `S6-04` | `[ ]` | — | — | Обратный инжиниринг `DWG → Twin`: двухлинейные стены, проёмы с `host_wall_id`, `mech_assembly_v1`. |
 | 5 | `S6-05` | `[ ]` | — | — | `AiIfcBuilder`/`AiIfcModelIndex`: вальмовая крыша, MEP-трассы, количества и `Pset_*`. |
 | 6 | `S6-06` | `[ ]` | — | `S6-01..05` | Стенд `AiCoreWorkbenchTests` + `AiCoreTwinTests`. **ФИНАЛЬНЫЕ ВОРОТА CI.** |
@@ -62,6 +62,12 @@
 ### S6-06 · Стенд
 - `tests/tst_AiWorkbenchUi.cpp` и новые случаи `tests/tst_AiTwin.cpp`; `verify_linux.sh --all`, зелёный `EngiCore Windows CI`.
 
+## Запросы координатору (файлы вне границ потока)
+
+- `app/AiStandaloneHostBridge.{h,cpp}`: переопределить `activeStandardsProfileId()`, чтобы он возвращал `QSettings: standards/default_profile`. Мастер сохраняет выбор, но без этой правки ядро продолжает работать по `RU_GOST`; мастер прямо об этом сообщает.
+- `tests/AiCoreUiTests.pro`: добавить `app/AiFirstRunWizard.*` и `app/AiArtifactPreviewPane.*`. Таргет CMake уже обновлён, этот qmake-проект не входит в `AiCoreAll.pro` и в CI.
+
 ## Журнал прогресса
 
 - Создана ветка и отдельное рабочее дерево от `origin/main` (`5191d88`).
+- `S6-01`, `S6-02`: мастер, панель предпросмотра и таргет `AiCoreWorkbenchTests`. Linux (Qt 6.4.2, offscreen): Workbench 9/9, `AiCoreUiTests` 30/30 до и после правок.
