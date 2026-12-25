@@ -766,6 +766,19 @@ bool AiRoomBoundsAxes::fromJson(const QJsonObject &obj, AiRoomBoundsAxes &out, Q
     return true;
 }
 
+double AiBuildingRoom::polygonAreaM2() const
+{
+    if (polygonMm.size() < 3) return 0.0;
+    double twice = 0.0;
+    const int n = polygonMm.size();
+    for (int i = 0; i < n; ++i) {
+        const AiPoint2dMm &a = polygonMm.at(i);
+        const AiPoint2dMm &b = polygonMm.at((i + 1) % n);
+        twice += (a.xMm * b.yMm) - (b.xMm * a.yMm);
+    }
+    return std::abs(twice) * 0.5 / 1.0e6;
+}
+
 QJsonObject AiBuildingRoom::toJson() const
 {
     QJsonObject obj{
@@ -780,6 +793,13 @@ QJsonObject AiBuildingRoom::toJson() const
     }
     if (boundsAxes.valid) {
         obj.insert(QStringLiteral("bounds_axes"), boundsAxes.toJson());
+    }
+    if (hasPolygonMm()) {
+        QJsonArray polyArr;
+        for (const AiPoint2dMm &pt : polygonMm) {
+            polyArr.append(QJsonArray{pt.xMm, pt.yMm});
+        }
+        obj.insert(QStringLiteral("polygon_mm"), polyArr);
     }
     if (!wallIds.isEmpty()) {
         obj.insert(QStringLiteral("wall_ids"), QJsonArray::fromStringList(wallIds));
@@ -822,6 +842,35 @@ bool AiBuildingRoom::fromJson(const QJsonObject &obj, AiBuildingRoom &out, QStri
             if (!AiRoomBoundsAxes::fromJson(v.toObject(), r.boundsAxes, errOut)) {
                 return false;
             }
+        }
+    }
+    if (obj.value(QStringLiteral("polygon_mm")).isArray()) {
+        const QJsonArray pArr = obj.value(QStringLiteral("polygon_mm")).toArray();
+        for (const QJsonValue &pv : pArr) {
+            if (pv.isArray()) {
+                const QJsonArray xy = pv.toArray();
+                if (xy.size() >= 2) {
+                    r.polygonMm.append(AiPoint2dMm{xy.at(0).toDouble(), xy.at(1).toDouble()});
+                }
+            } else if (pv.isObject()) {
+                const QJsonObject po = pv.toObject();
+                r.polygonMm.append(AiPoint2dMm{
+                    po.value(QStringLiteral("x")).toDouble(po.value(QStringLiteral("x_mm")).toDouble()),
+                    po.value(QStringLiteral("y")).toDouble(po.value(QStringLiteral("y_mm")).toDouble())
+                });
+            }
+        }
+        if (r.polygonMm.size() >= 3 && !r.hasBoundsMm) {
+            double minX = r.polygonMm.first().xMm, maxX = minX;
+            double minY = r.polygonMm.first().yMm, maxY = minY;
+            for (const AiPoint2dMm &pt : r.polygonMm) {
+                minX = std::min(minX, pt.xMm);
+                maxX = std::max(maxX, pt.xMm);
+                minY = std::min(minY, pt.yMm);
+                maxY = std::max(maxY, pt.yMm);
+            }
+            r.boundsMm = AiRectMm{minX, minY, maxX, maxY};
+            r.hasBoundsMm = true;
         }
     }
     if (obj.value(QStringLiteral("wall_ids")).isArray()) {
@@ -1690,6 +1739,18 @@ bool AiBuildingIr::resolveRoomBounds(const AiBuildingRoom &room, AiRectMm &out, 
         out = room.boundsMm;
         return true;
     }
+    if (room.hasPolygonMm()) {
+        double minX = room.polygonMm.first().xMm, maxX = minX;
+        double minY = room.polygonMm.first().yMm, maxY = minY;
+        for (const AiPoint2dMm &pt : room.polygonMm) {
+            minX = std::min(minX, pt.xMm);
+            maxX = std::max(maxX, pt.xMm);
+            minY = std::min(minY, pt.yMm);
+            maxY = std::max(maxY, pt.yMm);
+        }
+        out = AiRectMm{minX, minY, maxX, maxY};
+        return true;
+    }
     if (errOut) *errOut = QStringLiteral("У помещения '%1' не заданы границы.").arg(room.id);
     return false;
 }
@@ -1823,12 +1884,193 @@ double AiBuildingIr::totalComputedRoomAreaM2() const
 {
     double sum = 0.0;
     for (const AiBuildingRoom &r : rooms) {
+        if (r.hasPolygonMm()) {
+            sum += r.polygonAreaM2();
+            continue;
+        }
         AiRectMm rect;
         if (resolveRoomBounds(r, rect) && rect.isValid()) {
             sum += rect.areaM2();
         }
     }
     return sum;
+}
+
+namespace {
+
+struct TwinExprParser {
+    QString src;
+    int pos = 0;
+    const QHash<QString, double> &vars;
+    QString error;
+
+    void skipWs() { while (pos < src.size() && src.at(pos).isSpace()) ++pos; }
+    double parseExpr() {
+        double v = parseTerm();
+        while (error.isEmpty()) {
+            skipWs();
+            if (pos < src.size() && src.at(pos) == QLatin1Char('+')) { ++pos; v += parseTerm(); }
+            else if (pos < src.size() && src.at(pos) == QLatin1Char('-')) { ++pos; v -= parseTerm(); }
+            else break;
+        }
+        return v;
+    }
+    double parseTerm() {
+        double v = parseUnary();
+        while (error.isEmpty()) {
+            skipWs();
+            if (pos < src.size() && src.at(pos) == QLatin1Char('*')) { ++pos; v *= parseUnary(); }
+            else if (pos < src.size() && src.at(pos) == QLatin1Char('/')) {
+                ++pos;
+                const double d = parseUnary();
+                if (std::abs(d) < 1e-12) { error = QStringLiteral("division_by_zero"); return 0.0; }
+                v /= d;
+            } else break;
+        }
+        return v;
+    }
+    double parseUnary() {
+        skipWs();
+        if (pos < src.size() && src.at(pos) == QLatin1Char('-')) { ++pos; return -parseUnary(); }
+        if (pos < src.size() && src.at(pos) == QLatin1Char('+')) { ++pos; return parseUnary(); }
+        return parsePrimary();
+    }
+    double parsePrimary() {
+        skipWs();
+        if (pos >= src.size()) { error = QStringLiteral("unexpected_end"); return 0.0; }
+        if (src.at(pos) == QLatin1Char('(')) {
+            ++pos;
+            const double v = parseExpr();
+            skipWs();
+            if (pos >= src.size() || src.at(pos) != QLatin1Char(')')) { error = QStringLiteral("missing_rparen"); return 0.0; }
+            ++pos;
+            return v;
+        }
+        if (src.at(pos).isDigit() || src.at(pos) == QLatin1Char('.')) {
+            const int st = pos;
+            while (pos < src.size() && (src.at(pos).isDigit() || src.at(pos) == QLatin1Char('.'))) ++pos;
+            if (pos < src.size() && (src.at(pos) == QLatin1Char('e') || src.at(pos) == QLatin1Char('E'))) {
+                ++pos;
+                if (pos < src.size() && (src.at(pos) == QLatin1Char('+') || src.at(pos) == QLatin1Char('-'))) ++pos;
+                while (pos < src.size() && src.at(pos).isDigit()) ++pos;
+            }
+            bool ok = false;
+            const double d = src.mid(st, pos - st).toDouble(&ok);
+            if (!ok || !std::isfinite(d)) { error = QStringLiteral("invalid_number"); return 0.0; }
+            return d;
+        }
+        if (src.at(pos).isLetter() || src.at(pos) == QLatin1Char('_')) {
+            const int st = pos;
+            while (pos < src.size() && (src.at(pos).isLetterOrNumber() || src.at(pos) == QLatin1Char('_') || src.at(pos) == QLatin1Char('.'))) ++pos;
+            const QString ident = src.mid(st, pos - st);
+            skipWs();
+            if (pos < src.size() && src.at(pos) == QLatin1Char('(')) {
+                ++pos;
+                QList<double> args;
+                skipWs();
+                if (pos < src.size() && src.at(pos) != QLatin1Char(')')) {
+                    while (error.isEmpty()) {
+                        args.append(parseExpr());
+                        skipWs();
+                        if (pos < src.size() && src.at(pos) == QLatin1Char(',')) { ++pos; continue; }
+                        break;
+                    }
+                }
+                if (pos >= src.size() || src.at(pos) != QLatin1Char(')')) { error = QStringLiteral("missing_func_rparen"); return 0.0; }
+                ++pos;
+                const QString fn = ident.toLower();
+                if (fn == QLatin1String("abs") && args.size() == 1) return std::abs(args[0]);
+                if (fn == QLatin1String("sqrt") && args.size() == 1) return args[0] >= 0.0 ? std::sqrt(args[0]) : 0.0;
+                if (fn == QLatin1String("round") && args.size() == 1) return std::round(args[0]);
+                if (fn == QLatin1String("floor") && args.size() == 1) return std::floor(args[0]);
+                if (fn == QLatin1String("ceil") && args.size() == 1) return std::ceil(args[0]);
+                if (fn == QLatin1String("pow") && args.size() == 2) return std::pow(args[0], args[1]);
+                if (fn == QLatin1String("min") && !args.isEmpty()) { double m = args[0]; for (double a : args) m = std::min(m, a); return m; }
+                if (fn == QLatin1String("max") && !args.isEmpty()) { double m = args[0]; for (double a : args) m = std::max(m, a); return m; }
+                error = QStringLiteral("unknown_func:%1").arg(ident);
+                return 0.0;
+            }
+            if (!vars.contains(ident)) {
+                error = QStringLiteral("unknown_param:%1").arg(ident);
+                return 0.0;
+            }
+            return vars.value(ident);
+        }
+        error = QStringLiteral("unexpected_char:%1").arg(src.at(pos));
+        return 0.0;
+    }
+};
+
+} // namespace
+
+QHash<QString, double> AiBuildingIr::evaluateNumericParameters(QStringList *errorsOut) const
+{
+    QHash<QString, double> resolved;
+    QHash<QString, QString> formulas;
+    for (auto it = parameters.constBegin(); it != parameters.constEnd(); ++it) {
+        if (it.value().isDouble()) {
+            const double d = it.value().toDouble();
+            if (std::isfinite(d)) resolved.insert(it.key(), d);
+        } else if (it.value().isString()) {
+            const QString raw = it.value().toString().trimmed();
+            const bool explicitFormula = raw.startsWith(QLatin1Char('='));
+            const QString s = explicitFormula ? raw.mid(1).trimmed() : raw;
+            if (!s.isEmpty()) {
+                bool numOk = false;
+                const double d = s.toDouble(&numOk);
+                if (numOk && std::isfinite(d)) {
+                    resolved.insert(it.key(), d);
+                } else if (explicitFormula) {
+                    formulas.insert(it.key(), s);
+                } else if (s.contains(QRegularExpression(QStringLiteral("[+\\-*/()]")))) {
+                    // Only treat unprefixed strings as formulas if all identifiers refer to parameters or math funcs
+                    // (never treat codes like "SYNC06-HOUSE-2F" or dates like "2026-12-25" as expressions!).
+                    static const QSet<QString> kFuncs = {
+                        QStringLiteral("abs"), QStringLiteral("sqrt"), QStringLiteral("round"),
+                        QStringLiteral("floor"), QStringLiteral("ceil"), QStringLiteral("pow"),
+                        QStringLiteral("min"), QStringLiteral("max")
+                    };
+                    static const QRegularExpression idRe(QStringLiteral("[A-Za-z_][A-Za-z0-9_\\.]*"));
+                    auto mit = idRe.globalMatch(s);
+                    bool sawParam = false;
+                    bool allKnown = true;
+                    while (mit.hasNext()) {
+                        const QString tok = mit.next().captured(0);
+                        if (parameters.contains(tok) && tok != it.key()) sawParam = true;
+                        else if (!kFuncs.contains(tok.toLower())) { allKnown = false; break; }
+                    }
+                    if (sawParam && allKnown) {
+                        formulas.insert(it.key(), s);
+                    }
+                }
+            }
+        }
+    }
+    const int maxPasses = qMax(1, formulas.size() + 2);
+    for (int pass = 0; pass < maxPasses && !formulas.isEmpty(); ++pass) {
+        bool progressed = false;
+        QStringList keys = formulas.keys();
+        for (const QString &k : keys) {
+            TwinExprParser p{formulas.value(k), 0, resolved, QString()};
+            const double v = p.parseExpr();
+            p.skipWs();
+            if (p.error.isEmpty() && p.pos == p.src.size() && std::isfinite(v)) {
+                resolved.insert(k, v);
+                formulas.remove(k);
+                progressed = true;
+            }
+        }
+        if (!progressed) break;
+    }
+    if (errorsOut && !formulas.isEmpty()) {
+        for (auto it = formulas.constBegin(); it != formulas.constEnd(); ++it) {
+            TwinExprParser p{it.value(), 0, resolved, QString()};
+            p.parseExpr();
+            errorsOut->append(QStringLiteral("parameters.%1 ('%2'): %3")
+                                  .arg(it.key(), it.value(), p.error.isEmpty() ? QStringLiteral("unresolved_cycle_or_trailing") : p.error));
+        }
+    }
+    return resolved;
 }
 
 double AiBuildingIr::totalElectricalPowerKw() const
@@ -1989,6 +2231,178 @@ AiIrValidationReport AiBuildingIr::validate() const
         if (kind.isEmpty()) {
             addError(1, QStringLiteral("missing_constraint_kind"), id.isEmpty() ? QStringLiteral("constraints[%1]").arg(i) : id,
                      QStringLiteral("Ограничение '%1' должно содержать 'kind'.").arg(id));
+        }
+    }
+
+    // W3-16: Evaluate parametric expressions & check geometric constraints across any domain
+    {
+        QStringList paramErrs;
+        const QHash<QString, double> resolvedParams = evaluateNumericParameters(&paramErrs);
+        for (const QString &pe : paramErrs) {
+            addError(2, QStringLiteral("invalid_parameter_expression"), pe,
+                     QStringLiteral("Не удалось вычислить параметрическое выражение: %1").arg(pe));
+        }
+
+        // Index node rects/centers/dimensions for geometric constraint checking
+        struct NodeGeom {
+            bool hasCenter = false;
+            AiPoint2dMm center;
+            bool hasRect = false;
+            AiRectMm rect;
+            double value = 0.0;
+            bool hasValue = false;
+            bool hasDir = false;
+            double dirAngleRad = 0.0;
+        };
+        QHash<QString, NodeGeom> geomMap;
+        for (const QJsonValue &nv : nodes) {
+            const QJsonObject no = nv.toObject();
+            const QString nid = no.value(QStringLiteral("id")).toString().trimmed();
+            if (nid.isEmpty()) continue;
+            const QJsonObject props = no.value(QStringLiteral("props")).toObject();
+            auto getNum = [&](const QString &key, bool *okOut) -> double {
+                const QJsonValue v = no.contains(key) ? no.value(key) : props.value(key);
+                if (v.isDouble()) { if (okOut) *okOut = true; return v.toDouble(); }
+                if (okOut) *okOut = false;
+                return 0.0;
+            };
+            NodeGeom g;
+            const QJsonArray bArr = no.value(QStringLiteral("bounds_mm")).isArray()
+                ? no.value(QStringLiteral("bounds_mm")).toArray()
+                : props.value(QStringLiteral("bounds_mm")).toArray();
+            if (bArr.size() >= 4) {
+                g.rect = AiRectMm{
+                    std::min(bArr.at(0).toDouble(), bArr.at(2).toDouble()),
+                    std::min(bArr.at(1).toDouble(), bArr.at(3).toDouble()),
+                    std::max(bArr.at(0).toDouble(), bArr.at(2).toDouble()),
+                    std::max(bArr.at(1).toDouble(), bArr.at(3).toDouble())
+                };
+                g.hasRect = g.rect.isValid();
+                if (g.hasRect) {
+                    g.center = AiPoint2dMm{(g.rect.minX + g.rect.maxX) * 0.5, (g.rect.minY + g.rect.maxY) * 0.5};
+                    g.hasCenter = true;
+                    g.value = std::max(g.rect.widthMm(), g.rect.depthMm());
+                    g.hasValue = true;
+                }
+            }
+            const QJsonArray pArr = no.value(QStringLiteral("position_mm")).isArray()
+                ? no.value(QStringLiteral("position_mm")).toArray()
+                : props.value(QStringLiteral("position_mm")).toArray();
+            if (!g.hasCenter && pArr.size() >= 2) {
+                g.center = AiPoint2dMm{pArr.at(0).toDouble(), pArr.at(1).toDouble()};
+                g.hasCenter = true;
+            }
+            bool okD = false;
+            const double diam = getNum(QStringLiteral("diameter_mm"), &okD);
+            if (okD && !g.hasValue) { g.value = diam; g.hasValue = true; }
+            bool okA = false;
+            const double angDeg = getNum(QStringLiteral("angle_deg"), &okA);
+            if (okA) { g.dirAngleRad = angDeg * M_PI / 180.0; g.hasDir = true; }
+            geomMap.insert(nid, g);
+        }
+        // Also index rooms & resolved walls
+        for (const AiBuildingRoom &rm : rooms) {
+            AiRectMm rr;
+            if (resolveRoomBounds(rm, rr) && rr.isValid()) {
+                NodeGeom g;
+                g.rect = rr;
+                g.hasRect = true;
+                g.center = AiPoint2dMm{(rr.minX + rr.maxX) * 0.5, (rr.minY + rr.maxY) * 0.5};
+                g.hasCenter = true;
+                g.value = rm.hasPolygonMm() ? rm.polygonAreaM2() : rr.areaM2();
+                g.hasValue = true;
+                geomMap.insert(rm.id, g);
+            }
+        }
+        for (const AiBuildingWall &w : walls) {
+            AiResolvedWall rw;
+            if (resolveWall(w, rw)) {
+                NodeGeom g;
+                g.center = AiPoint2dMm{(rw.startMm.xMm + rw.endMm.xMm) * 0.5, (rw.startMm.yMm + rw.endMm.yMm) * 0.5};
+                g.hasCenter = true;
+                g.value = rw.lengthMm;
+                g.hasValue = true;
+                g.dirAngleRad = std::atan2(rw.endMm.yMm - rw.startMm.yMm, rw.endMm.xMm - rw.startMm.xMm);
+                g.hasDir = true;
+                geomMap.insert(w.id, g);
+            }
+        }
+        auto rectGap = [](const AiRectMm &a, const AiRectMm &b) -> double {
+            const double dx = std::max({0.0, a.minX - b.maxX, b.minX - a.maxX});
+            const double dy = std::max({0.0, a.minY - b.maxY, b.minY - a.maxY});
+            return std::hypot(dx, dy);
+        };
+        auto resolveConstraintTargetValue = [&](const QJsonObject &cObj, const QString &key, double defVal) -> double {
+            const QJsonValue v = cObj.value(key);
+            if (v.isDouble()) return v.toDouble();
+            if (v.isString()) {
+                QString s = v.toString().trimmed();
+                if (s.startsWith(QStringLiteral("param:"))) s = s.mid(6);
+                if (resolvedParams.contains(s)) return resolvedParams.value(s);
+            }
+            return defVal;
+        };
+
+        for (const QJsonValue &cv : constraints) {
+            const QJsonObject cObj = cv.toObject();
+            const QString cid = cObj.value(QStringLiteral("id")).toString().trimmed();
+            const QString kind = cObj.value(QStringLiteral("kind")).toString().trimmed().toLower();
+            QStringList targets;
+            if (cObj.value(QStringLiteral("targets")).isArray()) {
+                for (const QJsonValue &tv : cObj.value(QStringLiteral("targets")).toArray()) {
+                    const QString t = tv.toString().trimmed();
+                    if (!t.isEmpty()) targets.append(t);
+                }
+            }
+            if (targets.size() < 2) continue;
+            if (!geomMap.contains(targets[0]) || !geomMap.contains(targets[1])) continue;
+            const NodeGeom &g0 = geomMap.value(targets[0]);
+            const NodeGeom &g1 = geomMap.value(targets[1]);
+            const double tol = cObj.value(QStringLiteral("tolerance_mm")).toDouble(1.0);
+
+            if (kind == QLatin1String("distance") && g0.hasCenter && g1.hasCenter) {
+                const double expected = resolveConstraintTargetValue(cObj, QStringLiteral("value_mm"),
+                    resolveConstraintTargetValue(cObj, QStringLiteral("value"), -1.0));
+                if (expected >= 0.0) {
+                    const double actual = std::hypot(g1.center.xMm - g0.center.xMm, g1.center.yMm - g0.center.yMm);
+                    if (std::abs(actual - expected) > tol) {
+                        addError(4, QStringLiteral("constraint_distance_violated"), cid,
+                                 QStringLiteral("Ограничение distance '%1' нарушено: факт %2 мм, ожидается %3 мм (допуск %4 мм).")
+                                     .arg(cid).arg(actual, 0, 'f', 1).arg(expected, 0, 'f', 1).arg(tol, 0, 'f', 1));
+                    }
+                }
+            } else if (kind == QLatin1String("min_clearance") && g0.hasRect && g1.hasRect) {
+                const double minClr = resolveConstraintTargetValue(cObj, QStringLiteral("min_mm"),
+                    resolveConstraintTargetValue(cObj, QStringLiteral("value_mm"), 0.0));
+                const double gap = rectGap(g0.rect, g1.rect);
+                if (gap + tol < minClr) {
+                    addError(4, QStringLiteral("constraint_min_clearance_violated"), cid,
+                             QStringLiteral("Ограничение min_clearance '%1' нарушено: зазор %2 мм < %3 мм.")
+                                 .arg(cid).arg(gap, 0, 'f', 1).arg(minClr, 0, 'f', 1));
+                }
+            } else if (kind == QLatin1String("coincident") && g0.hasCenter && g1.hasCenter) {
+                const double dist = std::hypot(g1.center.xMm - g0.center.xMm, g1.center.yMm - g0.center.yMm);
+                if (dist > tol) {
+                    addError(4, QStringLiteral("constraint_coincident_violated"), cid,
+                             QStringLiteral("Ограничение coincident '%1' нарушено: смещение %2 мм > %3 мм.")
+                                 .arg(cid).arg(dist, 0, 'f', 2).arg(tol, 0, 'f', 2));
+                }
+            } else if (kind == QLatin1String("equal") && g0.hasValue && g1.hasValue) {
+                if (std::abs(g0.value - g1.value) > tol) {
+                    addError(4, QStringLiteral("constraint_equal_violated"), cid,
+                             QStringLiteral("Ограничение equal '%1' нарушено: %2 != %3.")
+                                 .arg(cid).arg(g0.value, 0, 'f', 2).arg(g1.value, 0, 'f', 2));
+                }
+            } else if (kind == QLatin1String("parallel") && g0.hasDir && g1.hasDir) {
+                double diff = std::abs(std::fmod(g0.dirAngleRad - g1.dirAngleRad, M_PI));
+                if (diff > M_PI * 0.5) diff = M_PI - diff;
+                const double tolRad = cObj.value(QStringLiteral("tolerance_deg")).toDouble(1.0) * M_PI / 180.0;
+                if (diff > tolRad) {
+                    addError(4, QStringLiteral("constraint_parallel_violated"), cid,
+                             QStringLiteral("Ограничение parallel '%1' нарушено: угол расхождения %2°.")
+                                 .arg(cid).arg(diff * 180.0 / M_PI, 0, 'f', 2));
+                }
+            }
         }
     }
 
@@ -2642,7 +3056,7 @@ void AiBuildingIr::runAecDomainValidation(AiIrValidationReport &report) const
                          bErr.isEmpty() ? QStringLiteral("Помещение '%1' имеет некорректную геометрию границ.").arg(r.id) : bErr);
                 continue;
             }
-            const double calcArea = rect.areaM2();
+            const double calcArea = r.hasPolygonMm() ? r.polygonAreaM2() : rect.areaM2();
             const double relDiff = std::abs(r.areaM2 - calcArea) / std::max(calcArea, 1e-9);
             if (relDiff > 0.50) {
                 addError(6, QStringLiteral("room_area_gross_mismatch"), r.id,

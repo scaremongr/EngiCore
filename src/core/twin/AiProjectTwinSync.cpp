@@ -1,9 +1,11 @@
 #include "twin/AiProjectTwinSync.h"
 #include "twin/AiTwinDwgProjector.h"
+#include "AiBimEngine.h"
 #include "AiCadOfficeEngine.h"
 #include "AiDwgEngine.h"
 #include "AiExcelProEngine.h"
 #include "AiToolCancellation.h"
+#include "AiWordProEngine.h"
 #include "artifacts/AiDraftTransaction.h"
 #include "runtime/AiContextBudgetManager.h"
 #include "runtime/AiRunContext.h"
@@ -1903,10 +1905,12 @@ AiCascadeExecutionReport AiProjectTwinSync::propagateProjectChanges(
         const bool supportedDwg = isDwgArtifactKind(kLower);
         const bool supportedXlsx = (kLower == QLatin1String("xlsx"));
         const bool supportedDocx = (kLower == QLatin1String("docx"));
+        const bool supportedIfc = (kLower == QLatin1String("ifc"));
+        const bool supportedPdf = (kLower == QLatin1String("pdf"));
 
-        if (!supportedDwg && !supportedXlsx && !supportedDocx) {
+        if (!supportedDwg && !supportedXlsx && !supportedDocx && !supportedIfc && !supportedPdf) {
             ex.status = QStringLiteral("skipped");
-            ex.error = QStringLiteral("Формат '%1' обновляется отдельной публикацией альбома.").arg(step.kind);
+            ex.error = QStringLiteral("Формат '%1' не поддерживается каскадной синхронизацией.").arg(step.kind);
             report.steps.append(ex);
             report.skippedCount++;
             continue;
@@ -1995,9 +1999,83 @@ AiCascadeExecutionReport AiProjectTwinSync::propagateProjectChanges(
             }
             producedOk = true;
         } else if (supportedXlsx) {
-            const QJsonObject xlResp = AiExcelProEngine::buildExcelPro(buildSyncBoqExcelArgs(ir, tx.stagingPath()));
+            QJsonObject xlResp;
+            if (QFileInfo::exists(ex.resolvedPath)) {
+                // Non-destructive transactional update of existing workbook: preserve ALL user sheets, formulas & formatting
+                QJsonObject repl{
+                    {QStringLiteral("{{project_code}}"), ir.project.code},
+                    {QStringLiteral("{{project_name}}"), ir.project.name},
+                    {QStringLiteral("{{total_area_m2}}"), QString::number(ir.totalDeclaredRoomAreaM2(), 'f', 2)},
+                    {QStringLiteral("{{total_power_kw}}"), QString::number(ir.totalElectricalPowerKw(), 'f', 2)},
+                    {QStringLiteral("{{model_sha256}}"), report.irSha256.left(12)}
+                };
+                const QHash<QString, double> evalParams = ir.evaluateNumericParameters();
+                for (auto pit = evalParams.constBegin(); pit != evalParams.constEnd(); ++pit) {
+                    repl.insert(QStringLiteral("{{param:%1}}").arg(pit.key()), QString::number(pit.value(), 'g', 10));
+                    repl.insert(QStringLiteral("{{%1}}").arg(pit.key()), QString::number(pit.value(), 'g', 10));
+                }
+                QJsonArray cellEdits;
+                const QJsonObject insp = AiExcelProEngine::inspectExcelStructure(QJsonObject{{QStringLiteral("file_path"), ex.resolvedPath}});
+                if (insp.value(QStringLiteral("ok")).toBool()) {
+                    const QJsonArray sheets = insp.value(QStringLiteral("result")).toObject().value(QStringLiteral("sheets")).toArray();
+                    QHash<QString, double> roomAreaByNumOrName;
+                    for (const AiBuildingRoom &r : ir.rooms) {
+                        const double aVal = (r.areaM2 > 0.0) ? r.areaM2 : (r.hasPolygonMm() ? r.polygonAreaM2() : 0.0);
+                        if (!r.number.trimmed().isEmpty()) roomAreaByNumOrName.insert(r.number.trimmed().toLower(), aVal);
+                        if (!r.name.trimmed().isEmpty()) roomAreaByNumOrName.insert(r.name.trimmed().toLower(), aVal);
+                    }
+                    for (const QJsonValue &sv : sheets) {
+                        const QJsonObject so = sv.toObject();
+                        const QString shName = so.value(QStringLiteral("name")).toString();
+                        const QJsonArray sample = so.value(QStringLiteral("sample_rows")).toArray();
+                        for (int ri = 0; ri < sample.size(); ++ri) {
+                            const QJsonArray row = sample.at(ri).toArray();
+                            if (row.size() < 2) continue;
+                            const QString firstCell = row.at(0).toString().trimmed().toLower();
+                            const QString secondCell = row.at(1).toString().trimmed().toLower();
+                            double targetArea = -1.0;
+                            if (roomAreaByNumOrName.contains(firstCell)) targetArea = roomAreaByNumOrName.value(firstCell);
+                            else if (roomAreaByNumOrName.contains(secondCell)) targetArea = roomAreaByNumOrName.value(secondCell);
+                            if (targetArea >= 0.0 && row.size() >= 3 && shName.contains(QStringLiteral("Эксплик"), Qt::CaseInsensitive)) {
+                                cellEdits.append(QJsonObject{
+                                    {QStringLiteral("sheet"), shName},
+                                    {QStringLiteral("row"), ri + 1},
+                                    {QStringLiteral("col"), 3},
+                                    {QStringLiteral("value"), targetArea}
+                                });
+                            }
+                            if (firstCell.contains(QStringLiteral("общая площадь")) || firstCell.contains(QStringLiteral("total_area"))) {
+                                cellEdits.append(QJsonObject{
+                                    {QStringLiteral("sheet"), shName},
+                                    {QStringLiteral("row"), ri + 1},
+                                    {QStringLiteral("col"), 2},
+                                    {QStringLiteral("value"), ir.totalDeclaredRoomAreaM2()}
+                                });
+                            }
+                            if (firstCell.contains(QStringLiteral("суммарная мощность")) || firstCell.contains(QStringLiteral("total_power"))) {
+                                cellEdits.append(QJsonObject{
+                                    {QStringLiteral("sheet"), shName},
+                                    {QStringLiteral("row"), ri + 1},
+                                    {QStringLiteral("col"), 2},
+                                    {QStringLiteral("value"), ir.totalElectricalPowerKw()}
+                                });
+                            }
+                        }
+                    }
+                }
+                QJsonObject editArgs{
+                    {QStringLiteral("file_path"), ex.resolvedPath},
+                    {QStringLiteral("output_path"), tx.stagingPath()},
+                    {QStringLiteral("overwrite_dest"), true},
+                    {QStringLiteral("replacements"), repl}
+                };
+                if (!cellEdits.isEmpty()) editArgs.insert(QStringLiteral("edit_cells"), cellEdits);
+                xlResp = AiCadOfficeEngine::editExcelDocument(editArgs);
+            } else {
+                xlResp = AiExcelProEngine::buildExcelPro(buildSyncBoqExcelArgs(ir, tx.stagingPath()));
+            }
             if (!xlResp.value(QStringLiteral("ok")).toBool(false)) {
-                const QString xErr = xlResp.value(QStringLiteral("error")).toString(QStringLiteral("Ошибка пересчёта XLSX."));
+                const QString xErr = xlResp.value(QStringLiteral("error")).toString(QStringLiteral("Ошибка обновления XLSX."));
                 tx.abort(xErr);
                 ex.status = QStringLiteral("failed");
                 ex.error = xErr;
@@ -2009,12 +2087,93 @@ AiCascadeExecutionReport AiProjectTwinSync::propagateProjectChanges(
             }
             producedOk = true;
         } else if (supportedDocx) {
-            const QJsonObject dxResp = AiCadOfficeEngine::buildGostDocx(buildSyncSummaryDocxArgs(ir, tx.stagingPath()));
+            QJsonObject dxResp;
+            if (QFileInfo::exists(ex.resolvedPath)) {
+                // Non-destructive transactional update of existing DOCX: preserve ALL user sections, styles, headers & tables
+                QJsonObject repl{
+                    {QStringLiteral("{{project_code}}"), ir.project.code},
+                    {QStringLiteral("{{project_name}}"), ir.project.name},
+                    {QStringLiteral("{{total_area_m2}}"), QString::number(ir.totalDeclaredRoomAreaM2(), 'f', 2)},
+                    {QStringLiteral("{{total_power_kw}}"), QString::number(ir.totalElectricalPowerKw(), 'f', 2)},
+                    {QStringLiteral("{{model_sha256}}"), report.irSha256.left(12)}
+                };
+                const QHash<QString, double> evalParams = ir.evaluateNumericParameters();
+                for (auto pit = evalParams.constBegin(); pit != evalParams.constEnd(); ++pit) {
+                    repl.insert(QStringLiteral("{{param:%1}}").arg(pit.key()), QString::number(pit.value(), 'g', 10));
+                    repl.insert(QStringLiteral("{{%1}}").arg(pit.key()), QString::number(pit.value(), 'g', 10));
+                }
+                QJsonObject docProps{
+                    {QStringLiteral("TotalAreaM2"), QString::number(ir.totalDeclaredRoomAreaM2(), 'f', 2)},
+                    {QStringLiteral("TotalPowerKw"), QString::number(ir.totalElectricalPowerKw(), 'f', 2)},
+                    {QStringLiteral("ProjectCode"), ir.project.code},
+                    {QStringLiteral("TwinSha256"), report.irSha256.left(12)}
+                };
+                dxResp = AiCadOfficeEngine::editWordDocument(QJsonObject{
+                    {QStringLiteral("file_path"), ex.resolvedPath},
+                    {QStringLiteral("output_path"), tx.stagingPath()},
+                    {QStringLiteral("overwrite_dest"), true},
+                    {QStringLiteral("replacements"), repl},
+                    {QStringLiteral("doc_properties"), docProps}
+                });
+            } else {
+                dxResp = AiCadOfficeEngine::buildGostDocx(buildSyncSummaryDocxArgs(ir, tx.stagingPath()));
+            }
             if (!dxResp.value(QStringLiteral("ok")).toBool(false)) {
                 const QString wErr = dxResp.value(QStringLiteral("error")).toString(QStringLiteral("Ошибка обновления DOCX."));
                 tx.abort(wErr);
                 ex.status = QStringLiteral("failed");
                 ex.error = wErr;
+                ex.journalPath = tx.journalFilePath();
+                ex.transactionId = tx.receipt().transactionId;
+                report.steps.append(ex);
+                report.failedCount++;
+                continue;
+            }
+            producedOk = true;
+        } else if (supportedIfc) {
+            const QJsonObject ifcResp = AiBimEngine::buildIfcFromTwin(QJsonObject{
+                {QStringLiteral("twin_json"), ir.toJson(false)},
+                {QStringLiteral("output_path"), tx.stagingPath()},
+                {QStringLiteral("overwrite_dest"), true}
+            });
+            if (!ifcResp.value(QStringLiteral("ok")).toBool(false)) {
+                const QString iErr = ifcResp.value(QStringLiteral("error")).toString(QStringLiteral("Ошибка пересборки IFC."));
+                tx.abort(iErr);
+                ex.status = QStringLiteral("failed");
+                ex.error = iErr;
+                ex.journalPath = tx.journalFilePath();
+                ex.transactionId = tx.receipt().transactionId;
+                report.steps.append(ex);
+                report.failedCount++;
+                continue;
+            }
+            producedOk = true;
+        } else if (supportedPdf) {
+            QJsonArray dwgFiles;
+            for (const AiTwinArtifact &a : ir.artifacts) {
+                if (isDwgArtifactKind(normKey(a.kind))) {
+                    const QString absDwg = QDir::isAbsolutePath(a.path) ? a.path : QDir(rootDir).filePath(a.path);
+                    if (QFileInfo::exists(absDwg)) dwgFiles.append(absDwg);
+                }
+            }
+            if (dwgFiles.isEmpty()) {
+                tx.abort(QStringLiteral("Не найдено DWG-артефактов для пересборки PDF-альбома."));
+                ex.status = QStringLiteral("skipped");
+                ex.error = QStringLiteral("Нет исходных DWG-файлов для публикации PDF.");
+                report.steps.append(ex);
+                report.skippedCount++;
+                continue;
+            }
+            const QJsonObject pdfResp = AiDwgEngine::publishDwgAlbum(QJsonObject{
+                {QStringLiteral("files"), dwgFiles},
+                {QStringLiteral("output_path"), tx.stagingPath()},
+                {QStringLiteral("overwrite_dest"), true}
+            });
+            if (!pdfResp.value(QStringLiteral("ok")).toBool(false)) {
+                const QString pErr = pdfResp.value(QStringLiteral("error")).toString(QStringLiteral("Ошибка публикации PDF-альбома."));
+                tx.abort(pErr);
+                ex.status = QStringLiteral("failed");
+                ex.error = pErr;
                 ex.journalPath = tx.journalFilePath();
                 ex.transactionId = tx.receipt().transactionId;
                 report.steps.append(ex);

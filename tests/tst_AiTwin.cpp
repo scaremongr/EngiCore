@@ -1,5 +1,8 @@
 #include "AiAgentService.h"
+#include "AiBimEngine.h"
+#include "AiCadOfficeEngine.h"
 #include "AiDwgEngine.h"
+#include "AiExcelProEngine.h"
 #include "AiToolCancellation.h"
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
@@ -52,6 +55,7 @@ private slots:
     void testQuota04DenseKrEomAnnotationLayout();
     void testStrictConfinementKeepsRoomTagInsideTightRoom();
     void testTwinPackageMatchesLegacyFloorArtifactNames();
+    void testW316ParametricPolygonWallsOpeningsAndNonDestructiveSync();
 };
 
 namespace {
@@ -3253,6 +3257,226 @@ void tst_AiTwin::testTwinPackageMatchesLegacyFloorArtifactNames()
     QVERIFY(QFileInfo::exists(QDir(root).filePath(QStringLiteral("01_AR/AR_02_Plan_2F.dwg"))));
     QVERIFY(QFileInfo::exists(QDir(root).filePath(QStringLiteral("02_KR/KR_01_Plan.dwg"))));
     QVERIFY(QFileInfo::exists(QDir(root).filePath(QStringLiteral("03_EOM/EOM_01_Plan.dwg"))));
+}
+
+void tst_AiTwin::testW316ParametricPolygonWallsOpeningsAndNonDestructiveSync()
+{
+    // 1. Parametric expressions & geometric constraints (distance, min_clearance, coincident, equal, parallel)
+    {
+        AiBuildingIr ir;
+        ir.domain = QStringLiteral("generic");
+        ir.project.code = QStringLiteral("W316-GEN");
+        ir.project.name = QStringLiteral("Universal Parametric Assembly");
+        ir.parameters = QJsonObject{
+            {QStringLiteral("span_a"), 4000.0},
+            {QStringLiteral("span_b"), 5000.0},
+            {QStringLiteral("total_span"), QStringLiteral("span_a + span_b")},
+            {QStringLiteral("min_gap"), 500.0}
+        };
+        QStringList pErrs;
+        const QHash<QString, double> eval = ir.evaluateNumericParameters(&pErrs);
+        QVERIFY2(pErrs.isEmpty(), qPrintable(pErrs.join(QStringLiteral("; "))));
+        QCOMPARE(eval.value(QStringLiteral("total_span")), 9000.0);
+
+        ir.nodes = QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("N1")}, {QStringLiteral("kind"), QStringLiteral("pump")},
+                        {QStringLiteral("bounds_mm"), QJsonArray{0, 0, 1000, 600}}, {QStringLiteral("angle_deg"), 0.0}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("N2")}, {QStringLiteral("kind"), QStringLiteral("tank")},
+                        {QStringLiteral("bounds_mm"), QJsonArray{1600, 0, 2600, 600}}, {QStringLiteral("angle_deg"), 0.0}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("N3")}, {QStringLiteral("kind"), QStringLiteral("vessel")},
+                        {QStringLiteral("diameter_mm"), 1400.0},
+                        {QStringLiteral("position_mm"), QJsonArray{4500, 700}}}
+        };
+        ir.constraints = QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("C_CLR")}, {QStringLiteral("kind"), QStringLiteral("min_clearance")},
+                        {QStringLiteral("targets"), QJsonArray{QStringLiteral("N1"), QStringLiteral("N2")}},
+                        {QStringLiteral("min_mm"), QStringLiteral("param:min_gap")}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("C_EQ")}, {QStringLiteral("kind"), QStringLiteral("equal")},
+                        {QStringLiteral("targets"), QJsonArray{QStringLiteral("N1"), QStringLiteral("N2")}}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("C_PAR")}, {QStringLiteral("kind"), QStringLiteral("parallel")},
+                        {QStringLiteral("targets"), QJsonArray{QStringLiteral("N1"), QStringLiteral("N2")}}}
+        };
+        const AiIrValidationReport okRep = ir.validate();
+        QVERIFY2(okRep.ok, qPrintable(QString::fromUtf8(QJsonDocument(okRep.toJson()).toJson(QJsonDocument::Compact))));
+
+        // Verify non-AEC projector draws real dimensions & circular polygon (NOT hardcoded 1200x800 boxes)
+        AiLayout2dScene genScene;
+        AiTwinProjectionOptions genOpts;
+        QString projErr;
+        QVERIFY2(AiTwinDwgProjector::projectPlan(ir, genOpts, genScene, nullptr, &projErr), qPrintable(projErr));
+        bool foundCircle = false;
+        bool foundRealRect = false;
+        for (const AiBoundaryElement2d &b : genScene.boundaries) {
+            if (b.id == QLatin1String("N3") && b.kind == QLatin1String("polygon") && b.verticesMm.size() >= 12) {
+                foundCircle = true;
+            }
+            if (b.id == QLatin1String("N1") && std::abs(b.boundsMm.widthMm() - 1000.0) < 1.0 && std::abs(b.boundsMm.depthMm() - 600.0) < 1.0) {
+                foundRealRect = true;
+            }
+        }
+        QVERIFY2(foundCircle, "Expected cylindrical node N3 to project as polygon circle.");
+        QVERIFY2(foundRealRect, "Expected node N1 to keep real 1000x600 bounds.");
+
+        // Violate min_clearance constraint (gap 600 < 900) and verify validate() catches it
+        ir.parameters.insert(QStringLiteral("min_gap"), 900.0);
+        const AiIrValidationReport badRep = ir.validate();
+        QVERIFY2(!badRep.ok, "Violated min_clearance constraint must fail validation.");
+    }
+
+    // 2. Polygonal L-shaped room (area 28 m² vs 36 m² bbox)
+    {
+        AiBuildingRoom rm;
+        rm.id = QStringLiteral("RM_L");
+        rm.number = QStringLiteral("101");
+        rm.name = QStringLiteral("L-Hall");
+        rm.level = QStringLiteral("L1");
+        rm.polygonMm = {
+            {0, 0}, {6000, 0}, {6000, 2000}, {2000, 2000}, {2000, 6000}, {0, 6000}
+        }; // 6*2 + 2*4 = 20 m² (bbox 6*6 = 36 m²)
+        rm.areaM2 = 20.0;
+        QVERIFY(qAbs(rm.polygonAreaM2() - 20.0) < 0.01);
+        const QJsonObject j = rm.toJson();
+        AiBuildingRoom rm2;
+        QString rErr;
+        QVERIFY2(AiBuildingRoom::fromJson(j, rm2, &rErr), qPrintable(rErr));
+        QCOMPARE(rm2.polygonMm.size(), 6);
+        QVERIFY(qAbs(rm2.polygonAreaM2() - 20.0) < 0.01);
+    }
+
+    // 3. extract_twin_from_dwg -> build_ifc_from_twin recovers paired walls & door arc opening
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString root = tmp.path();
+    const QString dwgPath = QDir(root).filePath(QStringLiteral("w316_arch.dwg"));
+    const QJsonObject buildDwg = AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {QStringLiteral("output_path"), dwgPath},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("entities"), QJsonArray{
+            // Grid axes (2x2 so AEC domain is detected)
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("Оси")}, {QStringLiteral("p1"), QJsonArray{0, -1000}}, {QStringLiteral("p2"), QJsonArray{0, 7000}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("Оси")}, {QStringLiteral("p1"), QJsonArray{6000, -1000}}, {QStringLiteral("p2"), QJsonArray{6000, 7000}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("Оси")}, {QStringLiteral("p1"), QJsonArray{-1000, 0}}, {QStringLiteral("p2"), QJsonArray{7000, 0}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("Оси")}, {QStringLiteral("p1"), QJsonArray{-1000, 6000}}, {QStringLiteral("p2"), QJsonArray{7000, 6000}}},
+            // Paired parallel wall lines (200 mm thick, 6000 mm long) on layer Стены
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("АР_Стены")}, {QStringLiteral("p1"), QJsonArray{0, 0}}, {QStringLiteral("p2"), QJsonArray{6000, 0}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("АР_Стены")}, {QStringLiteral("p1"), QJsonArray{0, 200}}, {QStringLiteral("p2"), QJsonArray{6000, 200}}},
+            // Door swing Arc (R=900 mm, 0..90 deg) near wall centerline at x=2500
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("arc")}, {QStringLiteral("layer"), QStringLiteral("АР_Двери")}, {QStringLiteral("center"), QJsonArray{2500, 100}}, {QStringLiteral("radius"), 900}, {QStringLiteral("start_angle"), 0}, {QStringLiteral("end_angle"), 90}}
+        }}
+    });
+    QVERIFY2(buildDwg.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(buildDwg).toJson(QJsonDocument::Compact))));
+
+    AiTwinDwgExtractionOptions exOpts;
+    exOpts.outputPath = QDir(root).filePath(QStringLiteral("w316_extracted_twin.json"));
+    exOpts.writeOutput = true;
+    const AiTwinDwgExtractionResult exRes = AiTwinDwgExtractor::extractFromFiles({dwgPath}, exOpts);
+    QVERIFY2(exRes.ok, qPrintable(exRes.error));
+    QVERIFY2(!exRes.ir.walls.isEmpty(), "extract_twin_from_dwg must recover paired wall centerlines.");
+    QVERIFY2(!exRes.ir.openings.isEmpty(), "extract_twin_from_dwg must recover door swing arc openings.");
+
+    const QString ifcOut = QDir(root).filePath(QStringLiteral("w316_from_dwg.ifc"));
+    const QJsonObject ifcRes = AiBimEngine::buildIfcFromTwin(QJsonObject{
+        {QStringLiteral("twin_json"), exRes.ir.toJson(false)},
+        {QStringLiteral("output_path"), ifcOut},
+        {QStringLiteral("overwrite_dest"), true}
+    });
+    QVERIFY2(ifcRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(ifcRes).toJson(QJsonDocument::Compact))));
+    QFile ifcF(ifcOut);
+    QVERIFY(ifcF.open(QIODevice::ReadOnly));
+    const QString ifcText = QString::fromUtf8(ifcF.readAll());
+    QVERIFY(ifcText.contains(QStringLiteral("IFCWALL")));
+    QVERIFY(ifcText.contains(QStringLiteral("IFCOPENINGELEMENT")));
+
+    // 4. Non-destructive propagateProjectChanges preserves custom XLSX sheets & DOCX sections, updates placeholders, rebuilds IFC
+    const QString syncRoot = QDir(root).filePath(QStringLiteral("sync_proj"));
+    QVERIFY(QDir().mkpath(syncRoot));
+    const QString userXlsx = QDir(syncRoot).filePath(QStringLiteral("boq.xlsx"));
+    const QString userDocx = QDir(syncRoot).filePath(QStringLiteral("pz.docx"));
+    const QString syncIfc = QDir(syncRoot).filePath(QStringLiteral("model.ifc"));
+
+    const QJsonObject mkXlsx = AiExcelProEngine::buildExcelPro(QJsonObject{
+        {QStringLiteral("output_path"), userXlsx},
+        {QStringLiteral("overwrite_dest"), true},
+        {QStringLiteral("sheets"), QJsonArray{
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("UserNotes")},
+                        {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("CUSTOM_USER_KEEP_77")}, QJsonArray{QStringLiteral("{{total_area_m2}}")}}}}
+        }}
+    });
+    QVERIFY(mkXlsx.value(QStringLiteral("ok")).toBool());
+
+    const QJsonObject mkDocx = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+        {QStringLiteral("output_path"), userDocx},
+        {QStringLiteral("overwrite_dest"), true},
+        {QStringLiteral("title"), QStringLiteral("PZ")},
+        {QStringLiteral("blocks"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("heading")}, {QStringLiteral("text"), QStringLiteral("Custom")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), QStringLiteral("USER_SECTION_KEEP_99 area={{total_area_m2}}")}}
+        }}
+    });
+    QVERIFY2(mkDocx.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(mkDocx).toJson(QJsonDocument::Compact))));
+
+    AiBuildingIr syncIr;
+    syncIr.domain = QStringLiteral("aec_building_v1");
+    syncIr.project.code = QStringLiteral("W316-SYNC");
+    syncIr.project.name = QStringLiteral("Sync House");
+    syncIr.grid.x = {{QStringLiteral("1"), 0.0}, {QStringLiteral("2"), 6000.0}};
+    syncIr.grid.y = {{QStringLiteral("A"), 0.0}, {QStringLiteral("B"), 5000.0}};
+    syncIr.levels = {{QStringLiteral("L1"), QStringLiteral("1 этаж"), 0.0, 3000.0}};
+    syncIr.wallTypes = {{QStringLiteral("WT200"), 200.0, true, QStringLiteral("brick"), QStringLiteral("IR_Стены")}};
+    AiBuildingWall sw;
+    sw.id = QStringLiteral("W1"); sw.level = QStringLiteral("L1"); sw.type = QStringLiteral("WT200");
+    sw.from.axisX = QStringLiteral("1"); sw.from.axisY = QStringLiteral("A");
+    sw.to.axisX = QStringLiteral("2"); sw.to.axisY = QStringLiteral("A");
+    syncIr.walls.append(sw);
+    AiBuildingRoom sr;
+    sr.id = QStringLiteral("R1"); sr.number = QStringLiteral("1"); sr.name = QStringLiteral("Office"); sr.level = QStringLiteral("L1");
+    sr.hasBoundsMm = true; sr.boundsMm = {0, 0, 6000, 5000}; sr.areaM2 = 30.0;
+    syncIr.rooms.append(sr);
+
+    auto makeArt = [](const QString &id, const QString &kind, const QString &relPath) {
+        AiTwinArtifact a;
+        a.logicalId = id;
+        a.kind = kind;
+        a.path = relPath;
+        a.sourceIrSha256 = QStringLiteral("old_sha");
+        a.status = QStringLiteral("STALE");
+        return a;
+    };
+    syncIr.artifacts = {
+        makeArt(QStringLiteral("boq_xlsx"), QStringLiteral("xlsx"), QStringLiteral("boq.xlsx")),
+        makeArt(QStringLiteral("pz_docx"), QStringLiteral("docx"), QStringLiteral("pz.docx")),
+        makeArt(QStringLiteral("bim_ifc"), QStringLiteral("ifc"), QStringLiteral("model.ifc"))
+    };
+
+    const QString twinPath = QDir(syncRoot).filePath(QStringLiteral("project_twin.json"));
+    QString saveErr;
+    QVERIFY2(syncIr.saveToFile(twinPath, &saveErr), qPrintable(saveErr));
+
+    const AiToolExecutionContext toolCtx = AiToolExecutionContext::makeInteractiveChat(2, {syncRoot}, false);
+    AiRunContext runCtx = AiRunContext::create(QStringLiteral("local_pilot"), toolCtx);
+    AiCascadeExecutionOptions cOpts;
+    cOpts.projectRootDir = syncRoot;
+    cOpts.stageOnly = false;
+    cOpts.applyChanges = true;
+    cOpts.renderPreviews = false;
+    const AiCascadeExecutionReport cRep = AiProjectTwinSync::propagateProjectChanges(twinPath, runCtx, cOpts);
+    QVERIFY2(cRep.failedCount == 0 && cRep.appliedCount >= 3,
+             qPrintable(QString::fromUtf8(QJsonDocument(cRep.toJson()).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(syncIfc));
+
+    // Verify custom sheet & custom section survived non-destructive update AND placeholder updated to 30.00!
+    const QJsonObject xlRead = AiCadOfficeEngine::readDocumentContent(QJsonObject{{QStringLiteral("file_path"), userXlsx}, {QStringLiteral("full_read"), true}});
+    const QString xlFlat = QString::fromUtf8(QJsonDocument(xlRead).toJson(QJsonDocument::Compact));
+    QVERIFY2(xlFlat.contains(QStringLiteral("CUSTOM_USER_KEEP_77")), "propagateProjectChanges destroyed custom XLSX sheet!");
+    QVERIFY2(xlFlat.contains(QStringLiteral("30.00")), "propagateProjectChanges did not update {{total_area_m2}} in XLSX!");
+
+    const QJsonObject dxRead = AiCadOfficeEngine::readDocumentContent(QJsonObject{{QStringLiteral("file_path"), userDocx}, {QStringLiteral("full_read"), true}});
+    const QString dxFlat = QString::fromUtf8(QJsonDocument(dxRead).toJson(QJsonDocument::Compact));
+    QVERIFY2(dxFlat.contains(QStringLiteral("USER_SECTION_KEEP_99")), "propagateProjectChanges destroyed custom DOCX section!");
+    QVERIFY2(dxFlat.contains(QStringLiteral("30.00")), "propagateProjectChanges did not update {{total_area_m2}} in DOCX!");
 }
 
 QTEST_MAIN(tst_AiTwin)

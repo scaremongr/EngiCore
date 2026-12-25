@@ -167,8 +167,12 @@ struct AICORE_EXPORT AiBuildingRoom
     bool hasBoundsMm = false;
     AiRectMm boundsMm;
     AiRoomBoundsAxes boundsAxes;
+    QList<AiPoint2dMm> polygonMm;
     QStringList wallIds;
     double areaM2 = 0.0;
+
+    bool hasPolygonMm() const { return polygonMm.size() >= 3; }
+    double polygonAreaM2() const;
 
     QJsonObject toJson() const;
     static bool fromJson(const QJsonObject &obj, AiBuildingRoom &out, QString *errOut = nullptr);
@@ -345,6 +349,7 @@ public:
     double totalDeclaredRoomAreaM2() const;
     double totalComputedRoomAreaM2() const;
     double totalElectricalPowerKw() const;
+    QHash<QString, double> evaluateNumericParameters(QStringList *errorsOut = nullptr) const;
     QJsonObject buildInspectSummary(bool includeResolvedGeometry = true) const;
 
     QString effectiveDomain() const;

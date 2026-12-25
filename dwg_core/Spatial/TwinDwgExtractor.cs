@@ -124,6 +124,28 @@ namespace AiDwgCore.Spatial
                    ContainsCI(layer, "PARTIT");
         }
 
+        private static bool IsDoorName(string name)
+        {
+            return ContainsCI(name, "ДВЕР") ||
+                   ContainsCI(name, "DOOR") ||
+                   ContainsCI(name, "OPENING_DOOR") ||
+                   ContainsCI(name, "ДВ-") ||
+                   ContainsCI(name, "ДВ_") ||
+                   ContainsCI(name, "DS-") ||
+                   ContainsCI(name, "DR_");
+        }
+
+        private static bool IsWindowName(string name)
+        {
+            return ContainsCI(name, "ОКН") ||
+                   ContainsCI(name, "WINDOW") ||
+                   ContainsCI(name, "WIN_") ||
+                   ContainsCI(name, "WIN-") ||
+                   ContainsCI(name, "ОК-") ||
+                   ContainsCI(name, "ОК_") ||
+                   ContainsCI(name, "GLAZ");
+        }
+
         private static bool IsContourCandidateLayer(string layer)
         {
             if (IsAxisLayer(layer) || ContainsCI(layer, "РАЗМЕР") || ContainsCI(layer, "DIM") ||
@@ -342,6 +364,8 @@ namespace AiDwgCore.Spatial
             var closedContours = new List<ClosedContourItem>();
             var roomLabels = new List<RoomLabelItem>();
             var wallsRaw = new JArray();
+            var doorArcs = new List<(string handle, string layer, double cx, double cy, double radius, double startDeg, double endDeg)>();
+            var openingBlockCandidates = new List<(string handle, string blockName, string layer, string kind, double x, double y, double widthMm, double heightMm, double sillMm, double rotDeg)>();
             var blockGroups = new Dictionary<string, BlockGroupAcc>(StringComparer.OrdinalIgnoreCase);
             int totalBlockInserts = 0;
 
@@ -587,6 +611,23 @@ namespace AiDwgCore.Spatial
                                 });
                             }
                         }
+                        else if (IsWallLayer(lyr) && pts.Count >= 2 && wallsRaw.Count < MaxWallSegments)
+                        {
+                            for (int pi = 0; pi + 1 < pts.Count && wallsRaw.Count < MaxWallSegments; ++pi)
+                            {
+                                double segLen = Math.Sqrt(Math.Pow(pts[pi + 1][0] - pts[pi][0], 2) +
+                                                          Math.Pow(pts[pi + 1][1] - pts[pi][1], 2));
+                                if (segLen < 50.0) continue;
+                                wallsRaw.Add(new JObject
+                                {
+                                    ["handle"] = hStr + ":" + pi.ToString(CultureInfo.InvariantCulture),
+                                    ["layer"] = lyr,
+                                    ["p1"] = new JArray(Math.Round(pts[pi][0], 2), Math.Round(pts[pi][1], 2)),
+                                    ["p2"] = new JArray(Math.Round(pts[pi + 1][0], 2), Math.Round(pts[pi + 1][1], 2)),
+                                    ["length_mm"] = Math.Round(segLen, 2)
+                                });
+                            }
+                        }
                     }
                     else if (ent is Polyline2D p2d && p2d.Vertices != null && p2d.Vertices.Count >= 3)
                     {
@@ -760,6 +801,20 @@ namespace AiDwgCore.Spatial
                             });
                         }
                     }
+                    else if (ent is Arc arc && !lay.IsPaperSpace)
+                    {
+                        double rad = arc.Radius;
+                        double startDeg = arc.StartAngle * 180.0 / Math.PI;
+                        double endDeg = arc.EndAngle * 180.0 / Math.PI;
+                        double sweep = endDeg - startDeg;
+                        while (sweep < 0.0) sweep += 360.0;
+                        while (sweep > 360.0) sweep -= 360.0;
+                        if (rad >= 400.0 && rad <= 1500.0 && sweep >= 60.0 && sweep <= 120.0 && doorArcs.Count < 400)
+                        {
+                            doorArcs.Add((hStr, lyr, arc.Center.X, arc.Center.Y, rad, startDeg, endDeg));
+                        }
+                    }
+                    // Also check door/window inserts via generic Insert capture below (from blockGroups after loop)
                 }
             }
 
@@ -931,6 +986,15 @@ namespace AiDwgCore.Spatial
                         Math.Round(bestContour.MaxX, 2),
                         Math.Round(bestContour.MaxY, 2));
                     rObj["contour_handle"] = bestContour.Handle;
+                    if (bestContour.Vertices != null && bestContour.Vertices.Count >= 3)
+                    {
+                        var polyArr = new JArray();
+                        foreach (var vp in bestContour.Vertices)
+                        {
+                            polyArr.Add(new JArray(Math.Round(vp[0], 2), Math.Round(vp[1], 2)));
+                        }
+                        rObj["polygon_mm"] = polyArr;
+                    }
                 }
                 else
                 {
@@ -944,7 +1008,7 @@ namespace AiDwgCore.Spatial
             foreach (var c in closedContours)
             {
                 if (!c.IsRoomLikeLayer || usedContourHandles.Contains(c.Handle)) continue;
-                roomsArr.Add(new JObject
+                var uObj = new JObject
                 {
                     ["number"] = "R" + unnamedIdx.ToString(CultureInfo.InvariantCulture),
                     ["name"] = "Помещение " + unnamedIdx.ToString(CultureInfo.InvariantCulture),
@@ -955,7 +1019,17 @@ namespace AiDwgCore.Spatial
                     ["contour_handle"] = c.Handle,
                     ["source_handle"] = c.Handle,
                     ["source"] = "closed_contour"
-                });
+                };
+                if (c.Vertices != null && c.Vertices.Count >= 3)
+                {
+                    var polyArr = new JArray();
+                    foreach (var vp in c.Vertices)
+                    {
+                        polyArr.Add(new JArray(Math.Round(vp[0], 2), Math.Round(vp[1], 2)));
+                    }
+                    uObj["polygon_mm"] = polyArr;
+                }
+                roomsArr.Add(uObj);
                 unnamedIdx++;
             }
 
@@ -995,6 +1069,185 @@ namespace AiDwgCore.Spatial
                 projectMeta["raw_attributes"] = rawStampTexts;
             }
 
+            // 4. W3-16: Pair parallel wall segments into centerline walls with thickness, then snap door arcs & door/window blocks
+            var wallsOutArr = new JArray();
+            var wallRecords = new List<(string id, string layer, double x1, double y1, double x2, double y2, double length, double thickness)>();
+            var unpairedSegs = new List<(string handle, string layer, double x1, double y1, double x2, double y2, double length)>();
+
+            foreach (var tok in wallsRaw)
+            {
+                var wo = tok as JObject;
+                if (wo == null) continue;
+                var p1a = wo["p1"] as JArray;
+                var p2a = wo["p2"] as JArray;
+                if (p1a == null || p2a == null || p1a.Count < 2 || p2a.Count < 2) continue;
+                double x1 = p1a[0].Value<double>();
+                double y1 = p1a[1].Value<double>();
+                double x2 = p2a[0].Value<double>();
+                double y2 = p2a[1].Value<double>();
+                double len = Math.Sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1));
+                if (len < 100.0) continue;
+                string wLyr = wo.Value<string>("layer") ?? "";
+                double? explicitThick = wo.Value<double?>("thickness_mm");
+                if (explicitThick.HasValue && explicitThick.Value >= 40.0 && explicitThick.Value <= 1000.0)
+                {
+                    string wid = "W_EX_" + (wallRecords.Count + 1).ToString(CultureInfo.InvariantCulture);
+                    wallRecords.Add((wid, wLyr, x1, y1, x2, y2, len, explicitThick.Value));
+                }
+                else
+                {
+                    unpairedSegs.Add((wo.Value<string>("handle") ?? "", wLyr, x1, y1, x2, y2, len));
+                }
+            }
+
+            var usedSeg = new bool[unpairedSegs.Count];
+            for (int i = 0; i < unpairedSegs.Count; ++i)
+            {
+                if (usedSeg[i]) continue;
+                var a = unpairedSegs[i];
+                double adx = (a.x2 - a.x1) / a.length;
+                double ady = (a.y2 - a.y1) / a.length;
+                double anx = -ady;
+                double any = adx;
+
+                int bestJ = -1;
+                double bestThick = double.MaxValue;
+                double bestT0 = 0.0, bestT1 = 0.0, bestSignedOff = 0.0;
+
+                for (int j = i + 1; j < unpairedSegs.Count; ++j)
+                {
+                    if (usedSeg[j]) continue;
+                    var b = unpairedSegs[j];
+                    double bdx = (b.x2 - b.x1) / b.length;
+                    double bdy = (b.y2 - b.y1) / b.length;
+                    double dot = Math.Abs(adx * bdx + ady * bdy);
+                    if (dot < 0.985) continue; // ~10 deg tolerance
+
+                    double off1 = (b.x1 - a.x1) * anx + (b.y1 - a.y1) * any;
+                    double off2 = (b.x2 - a.x1) * anx + (b.y2 - a.y1) * any;
+                    double perpDist = Math.Abs(0.5 * (off1 + off2));
+                    if (perpDist < 50.0 || perpDist > 600.0) continue;
+
+                    double tb1 = (b.x1 - a.x1) * adx + (b.y1 - a.y1) * ady;
+                    double tb2 = (b.x2 - a.x1) * adx + (b.y2 - a.y1) * ady;
+                    double ov0 = Math.Max(0.0, Math.Min(tb1, tb2));
+                    double ov1 = Math.Min(a.length, Math.Max(tb1, tb2));
+                    if (ov1 - ov0 < 200.0) continue;
+
+                    if (perpDist < bestThick)
+                    {
+                        bestThick = perpDist;
+                        bestJ = j;
+                        bestT0 = ov0;
+                        bestT1 = ov1;
+                        bestSignedOff = 0.5 * (off1 + off2);
+                    }
+                }
+
+                if (bestJ >= 0)
+                {
+                    usedSeg[i] = true;
+                    usedSeg[bestJ] = true;
+                    double cx1 = a.x1 + adx * bestT0 + anx * (bestSignedOff * 0.5);
+                    double cy1 = a.y1 + ady * bestT0 + any * (bestSignedOff * 0.5);
+                    double cx2 = a.x1 + adx * bestT1 + anx * (bestSignedOff * 0.5);
+                    double cy2 = a.y1 + ady * bestT1 + any * (bestSignedOff * 0.5);
+                    double cLen = Math.Sqrt((cx2 - cx1) * (cx2 - cx1) + (cy2 - cy1) * (cy2 - cy1));
+                    string wid = "W_EX_" + (wallRecords.Count + 1).ToString(CultureInfo.InvariantCulture);
+                    wallRecords.Add((wid, a.layer, cx1, cy1, cx2, cy2, cLen, Math.Round(bestThick, 0)));
+                }
+            }
+
+            foreach (var w in wallRecords)
+            {
+                wallsOutArr.Add(new JObject
+                {
+                    ["id"] = w.id,
+                    ["layer"] = w.layer,
+                    ["p1"] = new JArray(Math.Round(w.x1, 2), Math.Round(w.y1, 2)),
+                    ["p2"] = new JArray(Math.Round(w.x2, 2), Math.Round(w.y2, 2)),
+                    ["length_mm"] = Math.Round(w.length, 2),
+                    ["thickness_mm"] = Math.Round(w.thickness, 2)
+                });
+            }
+
+            // Collect opening candidates from door/window block groups as well
+            foreach (var biTok in blockItemsArr)
+            {
+                var bio = biTok as JObject;
+                if (bio == null) continue;
+                string bName = bio.Value<string>("block_name") ?? "";
+                string bLyr = bio.Value<string>("layer") ?? "";
+                string oKind = "";
+                if (IsDoorName(bName) || IsDoorName(bLyr)) oKind = "door";
+                else if (IsWindowName(bName) || IsWindowName(bLyr)) oKind = "window";
+                if (oKind.Length == 0) continue;
+                var samples = bio["sample_positions_mm"] as JArray;
+                if (samples == null) continue;
+                int si = 0;
+                foreach (var sp in samples)
+                {
+                    var sa = sp as JArray;
+                    if (sa == null || sa.Count < 2) continue;
+                    double sx = sa[0].Value<double>();
+                    double sy = sa[1].Value<double>();
+                    double defW = oKind == "door" ? 900.0 : 1200.0;
+                    double defH = oKind == "door" ? 2100.0 : 1500.0;
+                    double defSill = oKind == "door" ? 0.0 : 900.0;
+                    openingBlockCandidates.Add((bName + "#" + si.ToString(CultureInfo.InvariantCulture), bName, bLyr, oKind, sx, sy, defW, defH, defSill, 0.0));
+                    si++;
+                }
+            }
+
+            var openingsOutArr = new JArray();
+            void TrySnapOpening(string opHandle, string opKind, double px, double py, double widthMm, double heightMm, double sillMm, string swing)
+            {
+                int bestIdx = -1;
+                double bestDist = 800.0;
+                double bestOffset = 0.0;
+                for (int wi = 0; wi < wallRecords.Count; ++wi)
+                {
+                    var w = wallRecords[wi];
+                    double dx = (w.x2 - w.x1) / w.length;
+                    double dy = (w.y2 - w.y1) / w.length;
+                    double t = (px - w.x1) * dx + (py - w.y1) * dy;
+                    if (t < 0.0 || t > w.length) continue;
+                    double perp = Math.Abs((px - w.x1) * (-dy) + (py - w.y1) * dx);
+                    if (perp < bestDist)
+                    {
+                        bestDist = perp;
+                        bestIdx = wi;
+                        bestOffset = t;
+                    }
+                }
+                if (bestIdx < 0) return;
+                var hw = wallRecords[bestIdx];
+                double effW = Math.Min(widthMm, Math.Max(300.0, hw.length - 200.0));
+                double offStart = Math.Max(100.0, Math.Min(bestOffset - effW * 0.5, hw.length - effW - 100.0));
+                if (offStart + effW > hw.length - 50.0) return;
+                openingsOutArr.Add(new JObject
+                {
+                    ["id"] = (opKind == "door" ? "D_EX_" : "WN_EX_") + (openingsOutArr.Count + 1).ToString(CultureInfo.InvariantCulture),
+                    ["kind"] = opKind,
+                    ["host_wall_id"] = hw.id,
+                    ["offset_mm"] = Math.Round(offStart, 1),
+                    ["width_mm"] = Math.Round(effW, 1),
+                    ["height_mm"] = Math.Round(heightMm, 1),
+                    ["sill_mm"] = Math.Round(sillMm, 1),
+                    ["swing"] = swing,
+                    ["source_handle"] = opHandle
+                });
+            }
+
+            foreach (var da in doorArcs)
+            {
+                TrySnapOpening(da.handle, "door", da.cx, da.cy, da.radius, 2100.0, 0.0, "in_left");
+            }
+            foreach (var ob in openingBlockCandidates)
+            {
+                TrySnapOpening(ob.handle, ob.kind, ob.x, ob.y, ob.widthMm, ob.heightMm, ob.sillMm, ob.kind == "door" ? "in_left" : "fixed");
+            }
+
             return new JObject
             {
                 ["file_path"] = Path.GetFullPath(filePath),
@@ -1011,6 +1264,8 @@ namespace AiDwgCore.Spatial
                 ["rooms"] = roomsArr,
                 ["closed_contours"] = contoursArr,
                 ["walls_raw"] = wallsRaw,
+                ["walls"] = wallsOutArr,
+                ["openings"] = openingsOutArr,
                 ["block_inserts"] = new JObject
                 {
                     ["total_count"] = totalBlockInserts,
