@@ -379,6 +379,10 @@ namespace AiDwgCore.Builder.Scripting
                     ["listLayers"] = (NativeScriptFunc)(a => _doc.Layers.Select(l => (object)l.Name).ToList()),
                     ["clearLayer"] = (NativeScriptFunc)FnClearLayer,
                     ["autoDimensions"] = (NativeScriptFunc)FnAutoDimensions,
+                    ["pt"] = (NativeScriptFunc)FnResolvePoint,
+                    ["anchor"] = (NativeScriptFunc)FnResolvePoint,
+                    ["axisX"] = (NativeScriptFunc)FnAxisX,
+                    ["axisY"] = (NativeScriptFunc)FnAxisY,
                     ["geom"] = BuildGeomNamespace()
                 };
             }
@@ -530,11 +534,21 @@ namespace AiDwgCore.Builder.Scripting
 
             // ===================== BASIC GEOMETRY =====================
 
+            private static bool IsPointArg(object v)
+            {
+                if (v is List<object>) return true;
+                if (v is Dictionary<string, object> d)
+                    return d.ContainsKey("x") || d.ContainsKey("y") || d.ContainsKey("ref") || d.ContainsKey("anchor");
+                if (v is string s)
+                    return CoordinateAnchorResolver.IsSymbolicString(s);
+                return false;
+            }
+
             private object FnLine(List<object> a)
             {
                 XY p1, p2;
                 Dictionary<string, object> opts = null;
-                if (a.Count >= 2 && a[0] is List<object> && a[1] is List<object>)
+                if (a.Count >= 2 && IsPointArg(a[0]) && IsPointArg(a[1]))
                 {
                     p1 = ToXY(a[0]);
                     p2 = ToXY(a[1]);
@@ -554,7 +568,7 @@ namespace AiDwgCore.Builder.Scripting
             {
                 XY p1, p2;
                 Dictionary<string, object> opts = null;
-                if (a.Count >= 2 && a[0] is List<object> && a[1] is List<object>)
+                if (a.Count >= 2 && IsPointArg(a[0]) && IsPointArg(a[1]))
                 {
                     p1 = ToXY(a[0]); p2 = ToXY(a[1]); opts = AsOpts(a.ElementAtOrDefault(2));
                 }
@@ -613,10 +627,23 @@ namespace AiDwgCore.Builder.Scripting
 
             private object FnCircle(List<object> a)
             {
-                double cx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
-                double cy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
-                double r = Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)));
-                var opts = AsOpts(a.ElementAtOrDefault(3));
+                double cx, cy, r;
+                Dictionary<string, object> opts;
+                if (a.Count >= 2 && IsPointArg(a[0]))
+                {
+                    XY cp = ToXY(a[0]);
+                    cx = cp.X;
+                    cy = cp.Y;
+                    r = Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1)));
+                    opts = AsOpts(a.ElementAtOrDefault(2));
+                }
+                else
+                {
+                    cx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
+                    cy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
+                    r = Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)));
+                    opts = AsOpts(a.ElementAtOrDefault(3));
+                }
                 if (r < 1e-6) return -1.0;
                 var c = new Circle { Center = new XYZ(cx, cy, 0), Radius = r };
                 int id = RegisterEntity(c, opts);
@@ -2645,8 +2672,111 @@ namespace AiDwgCore.Builder.Scripting
                 return ids;
             }
 
+            private static JToken ScriptValueToJToken(object val)
+            {
+                if (val == null) return JValue.CreateNull();
+                if (val is JToken jt) return jt;
+                if (val is string s) return new JValue(s);
+                if (val is bool b) return new JValue(b);
+                if (val is int i) return new JValue(i);
+                if (val is long l) return new JValue(l);
+                if (val is double d) return new JValue(d);
+                if (val is float f) return new JValue((double)f);
+                if (val is List<object> list)
+                {
+                    var arr = new JArray();
+                    foreach (var item in list) arr.Add(ScriptValueToJToken(item));
+                    return arr;
+                }
+                if (val is Dictionary<string, object> dict)
+                {
+                    var obj = new JObject();
+                    foreach (var kv in dict) obj[kv.Key] = ScriptValueToJToken(kv.Value);
+                    return obj;
+                }
+                return new JValue(val.ToString());
+            }
+
+            private object FnResolvePoint(List<object> a)
+            {
+                if (a == null || a.Count == 0)
+                    return new Dictionary<string, object>(StringComparer.Ordinal) { ["x"] = 0.0, ["y"] = 0.0 };
+
+                JToken tok = (a.Count >= 2)
+                    ? (JToken)new JArray(ScriptValueToJToken(a[0]), ScriptValueToJToken(a[1]))
+                    : ScriptValueToJToken(a[0]);
+
+                var resolver = CoordinateAnchorResolver.Current;
+                if (resolver != null)
+                {
+                    XYZ pt;
+                    string err;
+                    if (!resolver.TryResolvePoint(tok, out pt, out err))
+                        throw new InvalidOperationException(err ?? ("Не удалось разрешить координатную привязку: " + tok));
+                    return new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        ["x"] = pt.X,
+                        ["y"] = pt.Y
+                    };
+                }
+                var xy = PrimitiveBuilder.ParseXY(tok);
+                return new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["x"] = xy.X,
+                    ["y"] = xy.Y
+                };
+            }
+
+            private object FnAxisX(List<object> a)
+            {
+                string name = a != null && a.Count > 0 ? Convert.ToString(a[0], CultureInfo.InvariantCulture) : "";
+                var resolver = CoordinateAnchorResolver.Current;
+                double val;
+                if (resolver != null && resolver.TryGetXAxis(name, out val))
+                    return val;
+                throw new InvalidOperationException("Ось/база X '" + name + "' не найдена.");
+            }
+
+            private object FnAxisY(List<object> a)
+            {
+                string name = a != null && a.Count > 0 ? Convert.ToString(a[0], CultureInfo.InvariantCulture) : "";
+                var resolver = CoordinateAnchorResolver.Current;
+                double val;
+                if (resolver != null && resolver.TryGetYAxis(name, out val))
+                    return val;
+                throw new InvalidOperationException("Ось/база Y '" + name + "' не найдена.");
+            }
+
             private static XY ToXY(object val)
             {
+                var resolver = CoordinateAnchorResolver.Current;
+                if (resolver != null && val != null)
+                {
+                    if (val is string s && CoordinateAnchorResolver.IsSymbolicString(s))
+                    {
+                        XYZ pt;
+                        string err;
+                        if (resolver.TryResolvePoint(new JValue(s), out pt, out err))
+                            return new XY(pt.X, pt.Y);
+                        return new XY(0, 0);
+                    }
+                    if (val is Dictionary<string, object> dr && (dr.ContainsKey("ref") || dr.ContainsKey("anchor")))
+                    {
+                        XYZ pt;
+                        string err;
+                        if (resolver.TryResolvePoint(ScriptValueToJToken(dr), out pt, out err))
+                            return new XY(pt.X, pt.Y);
+                        return new XY(0, 0);
+                    }
+                    if (val is List<object> lr && lr.Count >= 2 && (lr[0] is string || lr[1] is string))
+                    {
+                        XYZ pt;
+                        string err;
+                        if (resolver.TryResolvePoint(ScriptValueToJToken(lr), out pt, out err))
+                            return new XY(pt.X, pt.Y);
+                        return new XY(0, 0);
+                    }
+                }
                 if (val is List<object> list && list.Count >= 2)
                     return new XY(CadScriptEvaluator.ToNumber(list[0]), CadScriptEvaluator.ToNumber(list[1]));
                 if (val is Dictionary<string, object> d)

@@ -3521,6 +3521,8 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
         {QStringLiteral("operations"), operations}
     };
     if (args.contains(QStringLiteral("xref_map"))) modReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
+    if (args.contains(QStringLiteral("datums"))) modReq.insert(QStringLiteral("datums"), args.value(QStringLiteral("datums")));
+    if (args.contains(QStringLiteral("strict_anchors"))) modReq.insert(QStringLiteral("strict_anchors"), args.value(QStringLiteral("strict_anchors")));
     if (!modLibPath.isEmpty()) modReq.insert(QStringLiteral("library_path"), QDir::toNativeSeparators(modLibPath));
     if (args.contains(QStringLiteral("library_paths"))) modReq.insert(QStringLiteral("library_paths"), args.value(QStringLiteral("library_paths")));
     forwardBoundaryArgsToDwgCore(args, modReq);

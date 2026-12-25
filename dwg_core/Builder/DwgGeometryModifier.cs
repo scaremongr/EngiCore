@@ -125,8 +125,11 @@ namespace AiDwgCore.Builder
         private static bool ValidPoint(JToken p)
         {
             if (p is JArray pair)
-                return pair.Count >= 2 && pair.Take(3).All(IsFiniteNumber);
+                return pair.Count >= 2 && pair.Take(3).All(t => IsFiniteNumber(t) || (t.Type == JTokenType.String && CoordinateAnchorResolver.IsSymbolicString(t.Value<string>())));
+            if (p != null && p.Type == JTokenType.String)
+                return CoordinateAnchorResolver.IsSymbolicString(p.Value<string>());
             if (!(p is JObject obj)) return false;
+            if (CoordinateAnchorResolver.LooksLikePointToken(obj)) return true;
             var z = obj["z"] ?? obj["Z"];
             return IsFiniteNumber(obj["x"] ?? obj["X"]) && IsFiniteNumber(obj["y"] ?? obj["Y"]) &&
                 (z == null || IsFiniteNumber(z));
@@ -541,6 +544,7 @@ namespace AiDwgCore.Builder
                     changedHandleSet.Add(ce.Handle);
                     if (addedHandles.Count < 100) addedHandles.Add(DwgHelpers.FormatHandle(ce.Handle));
                 }
+                CoordinateAnchorResolver.Current?.IndexEntity(ce);
                 if (ce.Owner != doc.ModelSpace) return;
                 if (addedEntitiesTrack.Count < 400) addedEntitiesTrack.Add(ce);
                 else if (!trackLimitReported)
@@ -554,6 +558,13 @@ namespace AiDwgCore.Builder
                 if (ce != null && ce.Handle != 0) changedHandleSet.Add(ce.Handle);
             }
 
+            var anchorResolver = new CoordinateAnchorResolver();
+            if (reqContext != null && reqContext["datums"] != null)
+                anchorResolver.RegisterFromDatumsSpec(reqContext["datums"]);
+            anchorResolver.IndexDocument(doc, doc.ModelSpace);
+
+            using (CoordinateAnchorResolver.PushScope(anchorResolver))
+            {
             for (int i = 0; i < operations.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
@@ -1517,6 +1528,16 @@ namespace AiDwgCore.Builder
                 }
             }
 
+            } // using CoordinateAnchorResolver.PushScope
+
+            if (anchorResolver.UnresolvedErrors.Count > 0)
+            {
+                foreach (var ue in anchorResolver.UnresolvedErrors)
+                    builderWarnings.Add(ue);
+                if (reqContext != null && (reqContext.Value<bool?>("strict_anchors") ?? false))
+                    throw new ArgumentException("Ошибка координатных привязок: " + string.Join("; ", anchorResolver.UnresolvedErrors));
+            }
+
             if (autoResolveOverlaps)
             {
                 overlapsResolved += AnnotationLayoutSolver.ResolveOverlaps(doc.ModelSpace);
@@ -1611,6 +1632,8 @@ namespace AiDwgCore.Builder
             };
             if (!multipleChangedLayouts && !string.IsNullOrEmpty(changedLayoutName))
                 resObj["changed_layout"] = changedLayoutName;
+            if (anchorResolver.XAxisCount > 0 || anchorResolver.YAxisCount > 0 || anchorResolver.DatumPointCount > 0)
+                resObj["anchor_summary"] = anchorResolver.BuildSummaryJson();
             if (changedBBox.IsValid)
             {
                 resObj["changed_bbox"] = new JArray(

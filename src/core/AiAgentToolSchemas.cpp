@@ -615,7 +615,9 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"stage", propString("Stage (П, Р, IFC, For Construction).")},
             {"section", propString("Section/discipline (АР, КР, ОВ, ВК, ЭОМ, ARCH, STR, MEP).")},
             {"name_top", propString("Top title / building name.")},
-            {"name", propString("Main drawing title.")}
+            {"name", propString("Main drawing title.")},
+            {"datums", propObject("Optional named coordinate axes/datums for symbolic anchors (e.g. {x:{'1':0,'2':6000}, y:{'A':0,'B':4500}, points:{'P0':[0,0]}}). Supports '@axis:2+125', '@handle:1A4.end', '@bbox:1A4.ne', {ref,dx,dy}.")},
+            {"strict_anchors", propBool("If true, fail immediately when any symbolic coordinate anchor cannot be resolved instead of falling back with a warning (default false).")}
         }));
 
     tools.append(makeToolDef(
@@ -657,6 +659,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"tree_leaf_name", propString("Optional branch name/path when uploading as a new document.")},
             {"action", propString("Optional shortcut action instead of operations: 'cleanup_geometry', 'add_revision_clouds', 'auto_dimension' (SPDS 2-tier exterior dimension chains + optional auto_sheet=true), or 'auto_sheet' (frame raw ModelSpace onto optimal GOST sheet & scale).")},
             {"auto_sheet", propBool("When action='auto_dimension', also frame onto optimal GOST Paper Space sheet.")},
+            {"datums", propObject("Optional named coordinate axes/datums for symbolic anchors (existing drawing axes and handles are auto-indexed).")},
+            {"strict_anchors", propBool("If true, fail immediately when any symbolic coordinate anchor cannot be resolved instead of falling back with a warning (default false).")},
             {"cleanup_operations", propArray("When action='cleanup_geometry', subset of ['flatten_2d','remove_zero_length','overkill_duplicates','snap_gaps','resolve_text_overlaps'] (default all).", QJsonObject{{"type", "string"}})},
             {"snap_tolerance", propNumber("Optional gap snap tolerance in mm for cleanup_geometry (default 15.0).")}
         }));
