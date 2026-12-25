@@ -10,6 +10,8 @@
 #include <QString>
 #include <QStringList>
 
+#include <array>
+
 struct AICORE_EXPORT AiPoint2dMm
 {
     double xMm = 0.0;
@@ -237,11 +239,64 @@ struct AICORE_EXPORT AiHeatingSpec
     static bool fromJson(const QJsonObject &obj, AiHeatingSpec &out, QString *errOut = nullptr);
 };
 
+/// Инженерная система (В1, Т1, П1...), в которую входят участки и оконечные устройства.
+struct AICORE_EXPORT AiMepSystem
+{
+    QString id;
+    QString name;
+    QString kind; // свободная метка: water_supply, sewerage, heating, ventilation, electrical...
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiMepSystem &out, QString *errOut = nullptr);
+};
+
+/// Прямой участок трубы, воздуховода или лотка. Координаты осевой линии - абсолютные,
+/// в миллиметрах проекта (Z от нуля проекта, а не от пола этажа).
+struct AICORE_EXPORT AiMepSegment
+{
+    QString id;
+    QString system;
+    QString level;    // пусто - этаж определяется по отметке
+    QString kind;     // pipe | duct | cable_tray
+    double diameterMm = 0.0; // круглое сечение; иначе widthMm x heightMm
+    double widthMm = 0.0;
+    double heightMm = 0.0;
+    std::array<double, 3> startMm{0.0, 0.0, 0.0};
+    std::array<double, 3> endMm{0.0, 0.0, 0.0};
+    QString material;
+    QString mark;
+
+    bool isRound() const { return diameterMm > 0.0; }
+    double lengthMm() const;
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiMepSegment &out, QString *errOut = nullptr);
+};
+
+/// Оконечное устройство (радиатор, решётка, прибор): габаритный блок с центром в positionMm.
+struct AICORE_EXPORT AiMepTerminal
+{
+    QString id;
+    QString system;
+    QString level;
+    QString kind;
+    QString name;
+    std::array<double, 3> positionMm{0.0, 0.0, 0.0};
+    std::array<double, 3> sizeMm{0.0, 0.0, 0.0};
+    QString material;
+    QString mark;
+
+    QJsonObject toJson() const;
+    static bool fromJson(const QJsonObject &obj, AiMepTerminal &out, QString *errOut = nullptr);
+};
+
 struct AICORE_EXPORT AiBuildingMep
 {
     bool present = false;
     QList<AiElectricalPanel> electricalPanels;
     AiHeatingSpec heating;
+    QList<AiMepSystem> systems;
+    QList<AiMepSegment> segments;
+    QList<AiMepTerminal> terminals;
 
     double totalElectricalPowerKw() const;
     QJsonObject toJson() const;
