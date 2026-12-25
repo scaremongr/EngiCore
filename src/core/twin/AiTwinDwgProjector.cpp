@@ -352,7 +352,7 @@ bool projectGenericNonAec(const AiBuildingIr &ir,
             const AiPoint2dMm ctr = rectCenter(rect);
             const int segs = 24;
             for (int si = 0; si < segs; ++si) {
-                const double ang = (2.0 * M_PI * si) / segs;
+                const double ang = (2.0 * kPi * si) / segs;
                 bel.verticesMm.append(AiPoint2dMm{
                     ctr.xMm + circleRadiusMm * std::cos(ang),
                     ctr.yMm + circleRadiusMm * std::sin(ang)

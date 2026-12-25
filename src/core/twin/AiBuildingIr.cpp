@@ -20,6 +20,7 @@ constexpr double kGeomEps = 1e-6;
 constexpr double kWallBodyEps = 1e-3;
 constexpr double kMinStoreyHeightMm = 2000.0;
 constexpr double kMinOpeningPierMm = 100.0;
+constexpr double kPi = 3.14159265358979323846;
 
 QString normKey(const QString &s)
 {
@@ -2297,7 +2298,7 @@ AiIrValidationReport AiBuildingIr::validate() const
             if (okD && !g.hasValue) { g.value = diam; g.hasValue = true; }
             bool okA = false;
             const double angDeg = getNum(QStringLiteral("angle_deg"), &okA);
-            if (okA) { g.dirAngleRad = angDeg * M_PI / 180.0; g.hasDir = true; }
+            if (okA) { g.dirAngleRad = angDeg * kPi / 180.0; g.hasDir = true; }
             geomMap.insert(nid, g);
         }
         // Also index rooms & resolved walls
@@ -2394,13 +2395,13 @@ AiIrValidationReport AiBuildingIr::validate() const
                                  .arg(cid).arg(g0.value, 0, 'f', 2).arg(g1.value, 0, 'f', 2));
                 }
             } else if (kind == QLatin1String("parallel") && g0.hasDir && g1.hasDir) {
-                double diff = std::abs(std::fmod(g0.dirAngleRad - g1.dirAngleRad, M_PI));
-                if (diff > M_PI * 0.5) diff = M_PI - diff;
-                const double tolRad = cObj.value(QStringLiteral("tolerance_deg")).toDouble(1.0) * M_PI / 180.0;
+                double diff = std::abs(std::fmod(g0.dirAngleRad - g1.dirAngleRad, kPi));
+                if (diff > kPi * 0.5) diff = kPi - diff;
+                const double tolRad = cObj.value(QStringLiteral("tolerance_deg")).toDouble(1.0) * kPi / 180.0;
                 if (diff > tolRad) {
                     addError(4, QStringLiteral("constraint_parallel_violated"), cid,
                              QStringLiteral("Ограничение parallel '%1' нарушено: угол расхождения %2°.")
-                                 .arg(cid).arg(diff * 180.0 / M_PI, 0, 'f', 2));
+                                 .arg(cid).arg(diff * 180.0 / kPi, 0, 'f', 2));
                 }
             }
         }
