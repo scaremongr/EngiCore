@@ -1,4 +1,5 @@
 #include "AiHostBridge.h"
+#include "AiCoreSdk.h"
 #include "AiPrivacyShield.h"
 #include "AiSessionStore.h"
 
@@ -49,12 +50,12 @@ bool IAiHostBridge::isHostReady() const
 
 QString IAiHostBridge::tempDataDir() const
 {
-    return {};
+    return AiCoreSdk::config().tempRootDir;
 }
 
 QString IAiHostBridge::baseDataDir() const
 {
-    return {};
+    return AiCoreSdk::config().appDataRootDir;
 }
 
 QString IAiHostBridge::databaseName() const
@@ -79,7 +80,7 @@ QStringList IAiHostBridge::additionalTempCleanupDirs() const
 
 QStringList IAiHostBridge::additionalDwgCoreSearchPaths() const
 {
-    return {};
+    return AiCoreSdk::resolvedDwgCoreSearchPaths();
 }
 
 std::unique_ptr<AiHostSilentGuard> IAiHostBridge::createSilentLogGuard() const

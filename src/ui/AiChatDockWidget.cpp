@@ -1,11 +1,18 @@
 #include "AiChatDockWidget.h"
+#include "AiAgentService.h"
 #include "AiBridgeServer.h"
 #include "AiChatSessionPane.h"
+#include "AiCronSchedule.h"
 #include "AiDomainGuide.h"
 #include "AiHostBridge.h"
+#include "AiLlmClient.h"
+#include "AiPrivacyShield.h"
 #include "AiSchedulerManager.h"
 #include "AiSchedulesUi.h"
 #include "AiSessionStore.h"
+#include "AiSessionsSidebar.h"
+#include "AiSettingsDialog.h"
+#include "AiTranscriptRenderer.h"
 #include "AiWebTools.h"
 
 #include <QApplication>
@@ -255,6 +262,12 @@ private:
     QString mSuffix;
 };
 
+struct AiChatDockWidget::Private
+{
+    AiSettingsData settings;
+    AiExecutionMode executionMode = AiExecutionMode::PlanStaging;
+};
+
 AiChatDockWidget::AiChatDockWidget(AiAgentService *service,
                                    AiBridgeServer *bridge,
                                    QWidget *parent,
@@ -263,6 +276,7 @@ AiChatDockWidget::AiChatDockWidget(AiAgentService *service,
     , mService(service)
     , mBridge(bridge)
     , mScheduler(scheduler ? scheduler : (service ? service->schedulerManager() : nullptr))
+    , d(std::make_unique<Private>())
 {
     setObjectName(QStringLiteral("AiChatDockWidget"));
     setFeatures(QDockWidget::DockWidgetClosable | QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable);
@@ -405,7 +419,7 @@ void AiChatDockWidget::reloadEnterpriseSettings()
     loadSharedSettings();
     for (auto it = mLivePanes.cbegin(); it != mLivePanes.cend(); ++it) {
         if (auto *p = it.value()) {
-            p->applySharedSettings(mSettings, mHasCustomSystemPrompt, false);
+            p->applySharedSettings(d->settings, mHasCustomSystemPrompt, false);
         }
     }
 }
@@ -572,17 +586,17 @@ void AiChatDockWidget::loadSharedSettings()
 {
     const AiHostAppIdentity appId = AiHostRegistry::host()->appIdentity();
     QSettings s(appId.settingsOrg, appId.settingsApp);
-    mSettings.profiles = AiSettingsDialog::loadProfilesFromSettings(s, mSettings.activeProfileIndex, mSettings.helperProfileIndex);
-    mSettings.chatFontPointSize = qBound(7, s.value("chatFontPointSize", 9).toInt(), 18);
-    mSettings.maxAgentSteps = qBound(5, s.value("maxAgentSteps", 30).toInt(), 100);
-    mSettings.autoUpdateProjectKnowledge = s.value("autoUpdateProjectKnowledge", true).toBool();
-    mSettings.enableStreaming = s.value("enableStreaming", true).toBool();
-    mSettings.enablePromptCaching = s.value("enablePromptCaching", true).toBool();
-    mSettings.reasoningEffort = AiLlmClient::reasoningEffortFromInt(
+    d->settings.profiles = AiSettingsDialog::loadProfilesFromSettings(s, d->settings.activeProfileIndex, d->settings.helperProfileIndex);
+    d->settings.chatFontPointSize = qBound(7, s.value("chatFontPointSize", 9).toInt(), 18);
+    d->settings.maxAgentSteps = qBound(5, s.value("maxAgentSteps", 30).toInt(), 100);
+    d->settings.autoUpdateProjectKnowledge = s.value("autoUpdateProjectKnowledge", true).toBool();
+    d->settings.enableStreaming = s.value("enableStreaming", true).toBool();
+    d->settings.enablePromptCaching = s.value("enablePromptCaching", true).toBool();
+    d->settings.reasoningEffort = AiLlmClient::reasoningEffortFromInt(
         s.value("reasoningEffort", static_cast<int>(AiReasoningEffort::Auto)).toInt());
-    mSettings.toolScope = AiAgentService::toolScopeFromInt(
+    d->settings.toolScope = AiAgentService::toolScopeFromInt(
         s.value("toolScope", static_cast<int>(AiToolScope::Auto)).toInt());
-    mSettings.economyMode = s.value("economyMode", false).toBool();
+    d->settings.economyMode = s.value("economyMode", false).toBool();
     mShowTelemetryBar = s.value(QStringLiteral("ui/showTelemetryBar"), false).toBool();
     if (mToggleTelemetryAction) {
         const QSignalBlocker blk(mToggleTelemetryAction);
@@ -593,43 +607,43 @@ void AiChatDockWidget::loadSharedSettings()
     const QString savedPrompt = s.value("systemPrompt").toString().trimmed();
     if (customPrompt && !savedPrompt.isEmpty()) {
         mHasCustomSystemPrompt = true;
-        mSettings.systemPrompt = savedPrompt;
+        d->settings.systemPrompt = savedPrompt;
     } else {
         mHasCustomSystemPrompt = false;
-        mSettings.systemPrompt = AiDomainGuide::loadFullGuide();
+        d->settings.systemPrompt = AiDomainGuide::loadFullGuide();
     }
 
     const int savedMode = s.value("executionMode", static_cast<int>(AiExecutionMode::PlanStaging)).toInt();
     if (savedMode >= 0 && savedMode <= static_cast<int>(AiExecutionMode::Autonomous)) {
-        mExecutionMode = static_cast<AiExecutionMode>(savedMode);
+        d->executionMode = static_cast<AiExecutionMode>(savedMode);
     } else {
-        mExecutionMode = AiExecutionMode::PlanStaging;
+        d->executionMode = AiExecutionMode::PlanStaging;
     }
 
     AiLlmClient::loadProxyFromSettings();
-    mSettings.proxy = AiLlmClient::proxyConfig();
+    d->settings.proxy = AiLlmClient::proxyConfig();
     AiWebTools::setConfig(AiWebTools::loadFromSettings());
-    mSettings.webSearch = AiWebTools::config();
-    mSettings.privacy = AiPrivacyShield::loadFromSettings();
-    mSettings.mcpPipePath = mBridge ? mBridge->fullPipePath() : QString();
+    d->settings.webSearch = AiWebTools::config();
+    d->settings.privacy = AiPrivacyShield::loadFromSettings();
+    d->settings.mcpPipePath = mBridge ? mBridge->fullPipePath() : QString();
 }
 
 void AiChatDockWidget::saveSharedSettings()
 {
     const AiHostAppIdentity appId = AiHostRegistry::host()->appIdentity();
     QSettings s(appId.settingsOrg, appId.settingsApp);
-    AiSettingsDialog::saveProfilesToSettings(s, mSettings.profiles, mSettings.activeProfileIndex, mSettings.helperProfileIndex);
-    s.setValue("systemPrompt", mSettings.systemPrompt);
+    AiSettingsDialog::saveProfilesToSettings(s, d->settings.profiles, d->settings.activeProfileIndex, d->settings.helperProfileIndex);
+    s.setValue("systemPrompt", d->settings.systemPrompt);
     s.setValue("hasCustomSystemPrompt", mHasCustomSystemPrompt);
-    s.setValue("executionMode", static_cast<int>(mExecutionMode));
-    s.setValue("chatFontPointSize", mSettings.chatFontPointSize);
-    s.setValue("maxAgentSteps", mSettings.maxAgentSteps);
-    s.setValue("autoUpdateProjectKnowledge", mSettings.autoUpdateProjectKnowledge);
-    s.setValue("enableStreaming", mSettings.enableStreaming);
-    s.setValue("enablePromptCaching", mSettings.enablePromptCaching);
-    s.setValue("reasoningEffort", static_cast<int>(mSettings.reasoningEffort));
-    s.setValue("toolScope", static_cast<int>(mSettings.toolScope));
-    s.setValue("economyMode", mSettings.economyMode);
+    s.setValue("executionMode", static_cast<int>(d->executionMode));
+    s.setValue("chatFontPointSize", d->settings.chatFontPointSize);
+    s.setValue("maxAgentSteps", d->settings.maxAgentSteps);
+    s.setValue("autoUpdateProjectKnowledge", d->settings.autoUpdateProjectKnowledge);
+    s.setValue("enableStreaming", d->settings.enableStreaming);
+    s.setValue("enablePromptCaching", d->settings.enablePromptCaching);
+    s.setValue("reasoningEffort", static_cast<int>(d->settings.reasoningEffort));
+    s.setValue("toolScope", static_cast<int>(d->settings.toolScope));
+    s.setValue("economyMode", d->settings.economyMode);
 }
 
 void AiChatDockWidget::scheduleTempFilesCleanup()
@@ -952,7 +966,7 @@ AiChatSessionPane *AiChatDockWidget::activePane() const
 
 AiChatSessionPane *AiChatDockWidget::createSessionPane(const QString &existingSessionId)
 {
-    auto *pane = new AiChatSessionPane(mService, mBridge, mSettings, mHasCustomSystemPrompt, mExecutionMode, existingSessionId, mSessionStack);
+    auto *pane = new AiChatSessionPane(mService, mBridge, d->settings, mHasCustomSystemPrompt, d->executionMode, existingSessionId, mSessionStack);
     pane->setTelemetryBarPinnedVisible(mShowTelemetryBar);
     const QString sid = pane->sessionId();
     mSessionStack->addWidget(pane);
@@ -1153,7 +1167,7 @@ void AiChatDockWidget::onOpenSettingsAtTab(int initialTab)
 {
     if (mSessionsPopup && mSessionsPopup->isVisible()) mSessionsPopup->hide();
 
-    AiSettingsData init = mSettings;
+    AiSettingsData init = d->settings;
     init.proxy = AiLlmClient::proxyConfig();
     init.webSearch = AiWebTools::config();
     init.privacy = AiPrivacyShield::config();
@@ -1163,21 +1177,21 @@ void AiChatDockWidget::onOpenSettingsAtTab(int initialTab)
     if (dlg.exec() != QDialog::Accepted) return;
 
     const AiSettingsData res = dlg.resultData();
-    const QString prevActiveId = (mSettings.activeProfileIndex >= 0 && mSettings.activeProfileIndex < mSettings.profiles.size())
-        ? mSettings.profiles[mSettings.activeProfileIndex].id : QString();
+    const QString prevActiveId = (d->settings.activeProfileIndex >= 0 && d->settings.activeProfileIndex < d->settings.profiles.size())
+        ? d->settings.profiles[d->settings.activeProfileIndex].id : QString();
     const QString newActiveId = (res.activeProfileIndex >= 0 && res.activeProfileIndex < res.profiles.size())
         ? res.profiles[res.activeProfileIndex].id : QString();
     const bool activeDefaultChanged = (prevActiveId != newActiveId);
 
-    mSettings = res;
+    d->settings = res;
     AiLlmClient::saveProxyToSettings(res.proxy);
     AiWebTools::saveToSettings(res.webSearch);
     AiPrivacyShield::saveToSettings(res.privacy);
-    mSettings.privacy = AiPrivacyShield::config();
+    d->settings.privacy = AiPrivacyShield::config();
 
     const QString defaultGuide = AiDomainGuide::loadFullGuide().trimmed();
-    if (mSettings.systemPrompt.trimmed().isEmpty() || mSettings.systemPrompt.trimmed() == defaultGuide) {
-        mSettings.systemPrompt = defaultGuide;
+    if (d->settings.systemPrompt.trimmed().isEmpty() || d->settings.systemPrompt.trimmed() == defaultGuide) {
+        d->settings.systemPrompt = defaultGuide;
         mHasCustomSystemPrompt = false;
     } else {
         mHasCustomSystemPrompt = true;
@@ -1187,7 +1201,7 @@ void AiChatDockWidget::onOpenSettingsAtTab(int initialTab)
     for (auto it = mLivePanes.cbegin(); it != mLivePanes.cend(); ++it) {
         if (auto *p = it.value()) {
             const bool syncProfile = activeDefaultChanged && (p == activePane());
-            p->applySharedSettings(mSettings, mHasCustomSystemPrompt, syncProfile);
+            p->applySharedSettings(d->settings, mHasCustomSystemPrompt, syncProfile);
         }
     }
 }
@@ -1218,29 +1232,29 @@ void AiChatDockWidget::onPaneGlobalPrefsChanged(const QString &activeProfileId,
                                                 bool economyMode)
 {
     if (!activeProfileId.isEmpty()) {
-        for (int i = 0; i < mSettings.profiles.size(); ++i) {
-            if (mSettings.profiles[i].id == activeProfileId) {
-                mSettings.activeProfileIndex = i;
+        for (int i = 0; i < d->settings.profiles.size(); ++i) {
+            if (d->settings.profiles[i].id == activeProfileId) {
+                d->settings.activeProfileIndex = i;
                 break;
             }
         }
     }
-    mExecutionMode = execMode;
-    mSettings.reasoningEffort = reasoning;
-    mSettings.toolScope = scope;
-    mSettings.economyMode = economyMode;
+    d->executionMode = execMode;
+    d->settings.reasoningEffort = reasoning;
+    d->settings.toolScope = scope;
+    d->settings.economyMode = economyMode;
     saveSharedSettings();
 }
 
 void AiChatDockWidget::onPaneFontSizeDeltaRequested(int delta)
 {
-    const int next = qBound(7, mSettings.chatFontPointSize + delta, 18);
-    if (next == mSettings.chatFontPointSize) return;
-    mSettings.chatFontPointSize = next;
+    const int next = qBound(7, d->settings.chatFontPointSize + delta, 18);
+    if (next == d->settings.chatFontPointSize) return;
+    d->settings.chatFontPointSize = next;
     saveSharedSettings();
     for (auto it = mLivePanes.cbegin(); it != mLivePanes.cend(); ++it) {
         if (auto *p = it.value()) {
-            p->applySharedSettings(mSettings, mHasCustomSystemPrompt, false);
+            p->applySharedSettings(d->settings, mHasCustomSystemPrompt, false);
         }
     }
 }

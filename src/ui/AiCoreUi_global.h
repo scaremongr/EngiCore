@@ -3,6 +3,8 @@
 
 #include <QtCore/qglobal.h>
 
+#include "AiCore_global.h"
+
 #if defined(AICOREUI_STATIC)
 #  define AICOREUI_EXPORT
 #elif defined(AICOREUI_LIBRARY)
@@ -10,5 +12,8 @@
 #else
 #  define AICOREUI_EXPORT Q_DECL_IMPORT
 #endif
+
+#define AICOREUI_ABI_VERSION AICORE_ABI_VERSION
+#define AICOREUI_SDK_VERSION_STR AICORE_SDK_VERSION_STR
 
 #endif // AICOREUI_GLOBAL_H
