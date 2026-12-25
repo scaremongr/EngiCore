@@ -669,9 +669,14 @@ void tst_AiCore::testDwgOutputSafetyR01ToR03()
         const QString srcGeom = tmp.filePath(QStringLiteral("r01_geom.dwg"));
         QVERIFY(QFile::copy(baseM13, srcGeom));
         const FileSnapshot beforeSnap = snapshotFile(srcGeom);
+#ifdef Q_OS_WIN
         const QString caseVariant = tmp.filePath(QStringLiteral("R01_GEOM.DWG"));
+        const QStringList dstList{srcGeom, caseVariant};
+#else
+        const QStringList dstList{srcGeom};
+#endif
 
-        for (const QString &dst : {srcGeom, caseVariant}) {
+        for (const QString &dst : dstList) {
             host.resetCounts();
             const QJsonObject noOpRes = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
                 {QStringLiteral("file_path"), srcGeom},
@@ -709,8 +714,13 @@ void tst_AiCore::testDwgOutputSafetyR01ToR03()
         const QString srcAttr = tmp.filePath(QStringLiteral("r01_attr.dwg"));
         QVERIFY(QFile::copy(sampleMaster, srcAttr));
         const FileSnapshot attrSnap = snapshotFile(srcAttr);
+#ifdef Q_OS_WIN
         const QString attrCase = tmp.filePath(QStringLiteral("R01_ATTR.DWG"));
-        for (const QString &dst : {srcAttr, attrCase}) {
+        const QStringList attrDstList{srcAttr, attrCase};
+#else
+        const QStringList attrDstList{srcAttr};
+#endif
+        for (const QString &dst : attrDstList) {
             host.resetCounts();
             const QJsonObject rNo = svc.executeTool(QStringLiteral("edit_dwg_attributes"), QJsonObject{
                 {QStringLiteral("file_path"), srcAttr},
@@ -742,8 +752,13 @@ void tst_AiCore::testDwgOutputSafetyR01ToR03()
         const QString srcTxt = tmp.filePath(QStringLiteral("r01_txt.dwg"));
         QVERIFY(QFile::copy(sampleMaster, srcTxt));
         const FileSnapshot txtSnap = snapshotFile(srcTxt);
+#ifdef Q_OS_WIN
         const QString txtCase = tmp.filePath(QStringLiteral("R01_TXT.DWG"));
-        for (const QString &dst : {srcTxt, txtCase}) {
+        const QStringList txtDstList{srcTxt, txtCase};
+#else
+        const QStringList txtDstList{srcTxt};
+#endif
+        for (const QString &dst : txtDstList) {
             host.resetCounts();
             const QJsonObject rNo = svc.executeTool(QStringLiteral("replace_dwg_text"), QJsonObject{
                 {QStringLiteral("file_path"), srcTxt},
@@ -1057,7 +1072,79 @@ void tst_AiCore::testDwgOutputSafetyR01ToR03()
 void tst_AiCore::testDwgOutputSafetyMocksCancelAndAcadFallback()
 {
 #ifndef Q_OS_WIN
-    QSKIP("Mock .cmd/.ps1 executor test is Windows-specific.");
+    const QString realDwgCore = AiDwgEngine::findDwgCoreExe();
+    QVERIFY2(!realDwgCore.isEmpty(), "Real AiDwgCore is required to prepare sample DWG.");
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString srcDwg = tmp.filePath(QStringLiteral("mock_src.dwg"));
+    QVERIFY(AiTestFixtures::createSampleDwgWithAttrsAndText(srcDwg));
+    const FileSnapshot srcSnap = snapshotFile(srcDwg);
+    QVERIFY(srcSnap.exists);
+
+    // 1) Invalid/missing source file must fail cleanly without touching existing files
+    const QString outMissing = tmp.filePath(QStringLiteral("missing_out.dwg"));
+    const QJsonObject badSrc = AiDwgEngine::replaceDwgText(QJsonObject{
+        {QStringLiteral("file_path"), tmp.filePath(QStringLiteral("does_not_exist.dwg"))},
+        {QStringLiteral("output_path"), outMissing},
+        {QStringLiteral("replacements"), QJsonArray{
+            QJsonObject{{QStringLiteral("find"), QStringLiteral("A")},
+                        {QStringLiteral("replace"), QStringLiteral("B")}}
+        }}
+    });
+    QVERIFY(!badSrc.value(QStringLiteral("ok")).toBool());
+    QVERIFY(!QFileInfo::exists(outMissing));
+
+    // 2) POSIX mock AICORE_DWG_CORE that writes a partial output then fails -> source intact & no partial dest
+    const QString mockSh = tmp.filePath(QStringLiteral("mock_dwgcore.sh"));
+    {
+        QFile f(mockSh);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        f.write(
+            "#!/bin/sh\n"
+            "req=''; res=''\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  case \"$1\" in\n"
+            "    --req) req=\"$2\"; shift 2 ;;\n"
+            "    --res) res=\"$2\"; shift 2 ;;\n"
+            "    *) shift ;;\n"
+            "  esac\n"
+            "done\n"
+            "if [ -n \"$req\" ] && command -v python3 >/dev/null 2>&1; then\n"
+            "  out=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get(\"output_path\",\"\"))' \"$req\")\n"
+            "  if [ -n \"$out\" ]; then printf 'PARTIAL_BROKEN' > \"$out\"; fi\n"
+            "fi\n"
+            "if [ -n \"$res\" ]; then\n"
+            "  printf '{\"ok\":false,\"error\":\"Mock POSIX backend failure\"}' > \"$res\"\n"
+            "fi\n"
+            "exit 1\n");
+        f.close();
+        QFile::setPermissions(mockSh,
+                              QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
+                              QFileDevice::ReadGroup | QFileDevice::ExeGroup |
+                              QFileDevice::ReadOther | QFileDevice::ExeOther);
+    }
+
+    const QByteArray prevCore = qgetenv("AICORE_DWG_CORE");
+    const bool hadCore = qEnvironmentVariableIsSet("AICORE_DWG_CORE");
+    auto restoreCore = qScopeGuard([&]() {
+        if (hadCore) qputenv("AICORE_DWG_CORE", prevCore); else qunsetenv("AICORE_DWG_CORE");
+    });
+    qputenv("AICORE_DWG_CORE", mockSh.toUtf8());
+
+    const QString outDest = tmp.filePath(QStringLiteral("mock_failed_out.dwg"));
+    const QJsonObject failRes = AiDwgEngine::replaceDwgText(QJsonObject{
+        {QStringLiteral("file_path"), srcDwg},
+        {QStringLiteral("output_path"), outDest},
+        {QStringLiteral("replacements"), QJsonArray{
+            QJsonObject{{QStringLiteral("find"), QStringLiteral("OLD")},
+                        {QStringLiteral("replace"), QStringLiteral("NEW")}}
+        }}
+    });
+    QVERIFY(!failRes.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(snapshotFile(srcDwg).sha256, srcSnap.sha256);
+    QVERIFY2(!QFileInfo::exists(outDest), "Partial output from failed backend must not be committed to destination.");
+    return;
 #else
     const QString realDwgCore = AiDwgEngine::findDwgCoreExe();
     QVERIFY2(!realDwgCore.isEmpty(), "Real AiDwgCore.exe is required to prepare sample DWG.");
@@ -4560,7 +4647,13 @@ void tst_AiCore::testB05ChangeRegisterRecheckAndFormulaInjectionGuard()
 
 void tst_AiCore::testB06HeadlessCliCheckExitCodesOutputsAndCancel()
 {
-    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("AiCoreCheck.exe"));
+    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(
+#ifdef Q_OS_WIN
+        QStringLiteral("AiCoreCheck.exe")
+#else
+        QStringLiteral("AiCoreCheck")
+#endif
+    );
     QVERIFY2(QFileInfo::exists(cliExe), qPrintable(QStringLiteral("Missing AiCoreCheck.exe at %1").arg(cliExe)));
 
     QString err;
@@ -5168,7 +5261,13 @@ void tst_AiCore::testAiCoreUiWidgetsStandalone()
 void tst_AiCore::testB07ChangeRegisterUiWorkflowWithoutChat()
 {
     const AiScopedRuntimeProfile localPilot(AiRuntimeProfile::LocalPilot);
-    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("AiCoreCheck.exe"));
+    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(
+#ifdef Q_OS_WIN
+        QStringLiteral("AiCoreCheck.exe")
+#else
+        QStringLiteral("AiCoreCheck")
+#endif
+    );
     QVERIFY(QFileInfo::exists(cliExe));
 
     QString err;
@@ -8403,7 +8502,13 @@ void tst_AiCore::testF01PilotBaselineOfflineR12AndR10()
     const AiScopedRuntimeProfile localPilotGuard(AiRuntimeProfile::LocalPilot);
     AiPrivacyShield::resetOutboundCounters();
 
-    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("AiCoreCheck.exe"));
+    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(
+#ifdef Q_OS_WIN
+        QStringLiteral("AiCoreCheck.exe")
+#else
+        QStringLiteral("AiCoreCheck")
+#endif
+    );
     QVERIFY2(QFileInfo::exists(cliExe), qPrintable(QStringLiteral("Missing AiCoreCheck.exe at %1").arg(cliExe)));
 
     QTemporaryDir tmp;
@@ -8569,7 +8674,13 @@ void tst_AiCore::testF01PilotBaselineOfflineR12AndR10()
 void tst_AiCore::testF02UnifiedContractsLocatorsCoverageAndB05B06()
 {
     const AiScopedRuntimeProfile localPilotGuard(AiRuntimeProfile::LocalPilot);
-    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("AiCoreCheck.exe"));
+    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(
+#ifdef Q_OS_WIN
+        QStringLiteral("AiCoreCheck.exe")
+#else
+        QStringLiteral("AiCoreCheck")
+#endif
+    );
     QVERIFY2(QFileInfo::exists(cliExe), qPrintable(QStringLiteral("Missing AiCoreCheck.exe at %1").arg(cliExe)));
 
     QTemporaryDir tmp;
@@ -8855,7 +8966,13 @@ void tst_AiCore::testF03RunContextIsolationChannelsAndWorkerThread()
     QCOMPARE(expRes.value(QStringLiteral("denial_code")).toString(), QStringLiteral("run_timeout_exceeded"));
 
     // 6. Verify second client AiCoreCheck emits run_id and cli_headless channel cleanly
-    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("AiCoreCheck.exe"));
+    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(
+#ifdef Q_OS_WIN
+        QStringLiteral("AiCoreCheck.exe")
+#else
+        QStringLiteral("AiCoreCheck")
+#endif
+    );
     const QString mPath = dirB + QStringLiteral("/f03_manifest.json");
     const QString cliOutDir = dirB + QStringLiteral("/cli_out");
     {
@@ -8924,8 +9041,10 @@ void tst_AiCore::testF04DraftTransactionDwgXlsxAndCrashRecovery()
     {
         AiDraftTransaction txSame;
         QVERIFY(!txSame.begin(runCtx, QStringLiteral("dwg"), {srcDwg}, srcDwg, workDir, tempDir, journalDir, false, &err));
+#ifdef Q_OS_WIN
         const QString caseVar = workDir + QStringLiteral("/F04_SOURCE.DWG");
         QVERIFY(!txSame.begin(runCtx, QStringLiteral("dwg"), {srcDwg}, caseVar, workDir, tempDir, journalDir, false, &err));
+#endif
         QCOMPARE(AiTestFixtures::snapshotFile(srcDwg).sha256, origDwgSha);
     }
 
@@ -10007,6 +10126,7 @@ void tst_AiCore::testCad01BoundaryConflictAuditPurgeFlagsAndPreviewLayout()
              QStringLiteral("empty_layers_only"));
 
     // Mock AutoCAD Core Console runner executes explicit flags
+#ifdef Q_OS_WIN
     const QString mockAcadPs1 = tmp.filePath(QStringLiteral("mock_acad_purge.ps1"));
     {
         QFile f(mockAcadPs1);
@@ -10031,6 +10151,32 @@ void tst_AiCore::testCad01BoundaryConflictAuditPurgeFlagsAndPreviewLayout()
                     .arg(QDir::toNativeSeparators(mockAcadPs1)).toUtf8());
     }
     qputenv("AUTOCAD_CORE_CONSOLE", QDir::toNativeSeparators(mockAcadCmd).toUtf8());
+#else
+    const QString mockAcadSh = tmp.filePath(QStringLiteral("mock_acad_purge.sh"));
+    {
+        QFile f(mockAcadSh);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        f.write(
+            "#!/bin/sh\n"
+            "in_dwg=''; scr=''\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  case \"$1\" in\n"
+            "    /i) in_dwg=\"$2\"; shift 2 ;;\n"
+            "    /s) scr=\"$2\"; shift 2 ;;\n"
+            "    *) shift ;;\n"
+            "  esac\n"
+            "done\n"
+            "save_path=$(python3 -c 'import re,sys; t=open(sys.argv[1],encoding=\"utf-8\").read(); m=re.search(r\"_SAVEAS\\s+\\S+\\s+\\\"([^\\\"]+)\\\"\", t); print(m.group(1) if m else \"\")' \"$scr\")\n"
+            "if [ -n \"$in_dwg\" ] && [ -n \"$save_path\" ]; then cp -f \"$in_dwg\" \"$save_path\"; exit 0; fi\n"
+            "exit 1\n");
+        f.close();
+        QFile::setPermissions(mockAcadSh,
+                              QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
+                              QFileDevice::ReadGroup | QFileDevice::ExeGroup |
+                              QFileDevice::ReadOther | QFileDevice::ExeOther);
+    }
+    qputenv("AUTOCAD_CORE_CONSOLE", mockAcadSh.toUtf8());
+#endif
     const QString purgeAcadOut = tmp.filePath(QStringLiteral("purge_acad.dwg"));
     const QJsonObject purgeAcadOk = svc.executeTool(QStringLiteral("audit_purge_dwg"), QJsonObject{
         {QStringLiteral("file_path"), sampleDwg},
@@ -10392,7 +10538,13 @@ void tst_AiCore::testEval01MetricsStoreBaselinesCustomCasesAndCli()
     QVERIFY(csv.contains(QStringLiteral("Antigravity Ref")));
 
     // 5. AiCoreCheck CLI eval bridge end-to-end
-    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("AiCoreCheck.exe"));
+    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(
+#ifdef Q_OS_WIN
+        QStringLiteral("AiCoreCheck.exe")
+#else
+        QStringLiteral("AiCoreCheck")
+#endif
+    );
     if (QFileInfo::exists(cliExe)) {
         auto runCli = [&](const QStringList &args, QJsonObject &outJson) -> bool {
             QProcess proc;
@@ -11080,7 +11232,13 @@ void tst_AiCore::testCliSubscriptionBackendAndMcp()
 #endif
 
     // 4. AiCoreCheck.exe --mcp stdio JSON-RPC 2.0 server test
-    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("AiCoreCheck.exe"));
+    const QString cliExe = QDir(QCoreApplication::applicationDirPath()).filePath(
+#ifdef Q_OS_WIN
+        QStringLiteral("AiCoreCheck.exe")
+#else
+        QStringLiteral("AiCoreCheck")
+#endif
+    );
     if (QFileInfo::exists(cliExe)) {
         QProcess mcp;
         mcp.start(cliExe, {QStringLiteral("--mcp")});
@@ -12015,7 +12173,78 @@ void tst_AiCore::testOrch03BenchHouseVerticalSliceEvalAndScoring()
 void tst_AiCore::testEco01To04CadEcoTools()
 {
 #ifndef Q_OS_WIN
-    QSKIP("ECO mock accoreconsole (.cmd/.ps1) runner is Windows-specific.");
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString folder = tmp.filePath(QStringLiteral("workspace"));
+    QVERIFY(QDir().mkpath(folder));
+    QString err;
+    QString dwgCoreExe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(dwgCoreExe, &err), qPrintable(err));
+    const QString samplePath = QDir(folder).filePath(QStringLiteral("eco_sample.dwg"));
+    QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(samplePath, &err), qPrintable(err));
+
+    AiAgentService svc;
+    const AiToolExecutionContext chatCtx = AiToolExecutionContext::makeInteractiveChat(
+        2, QStringList{folder}, true);
+
+    const QJsonObject exp = svc.executeTool(
+        QStringLiteral("manage_dwg_layer_state"),
+        QJsonObject{
+            {QStringLiteral("action"), QStringLiteral("export")},
+            {QStringLiteral("file_path"), QStringLiteral("eco_sample.dwg")},
+            {QStringLiteral("output_path"), QStringLiteral("eco_state.las")},
+            {QStringLiteral("state_name"), QStringLiteral("ECO_TEST")}
+        },
+        chatCtx);
+    QVERIFY2(exp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(exp).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(QDir(folder).filePath(QStringLiteral("eco_state.las"))));
+
+    const QJsonObject insp = svc.executeTool(
+        QStringLiteral("manage_dwg_layer_state"),
+        QJsonObject{{QStringLiteral("action"), QStringLiteral("inspect")},
+                    {QStringLiteral("file_path"), QStringLiteral("eco_state.las")}},
+        chatCtx);
+    QVERIFY2(insp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(insp).toJson(QJsonDocument::Compact))));
+    QCOMPARE(insp.value(QStringLiteral("result")).toObject().value(QStringLiteral("state_name")).toString(),
+             QStringLiteral("ECO_TEST"));
+
+    const QJsonObject wfOk = svc.executeTool(
+        QStringLiteral("write_workspace_file"),
+        QJsonObject{{QStringLiteral("file_path"), QStringLiteral("notes/eco.txt")},
+                    {QStringLiteral("content"), QStringLiteral("ECO_OK\n")},
+                    {QStringLiteral("overwrite"), true}},
+        chatCtx);
+    QVERIFY(wfOk.value(QStringLiteral("ok")).toBool());
+    QVERIFY(QFileInfo::exists(QDir(folder).filePath(QStringLiteral("notes/eco.txt"))));
+
+    const QJsonObject wfBad = svc.executeTool(
+        QStringLiteral("write_workspace_file"),
+        QJsonObject{{QStringLiteral("file_path"), QStringLiteral("../escape.txt")},
+                    {QStringLiteral("content"), QStringLiteral("nope")}},
+        chatCtx);
+    QVERIFY(!wfBad.value(QStringLiteral("ok")).toBool());
+
+    const QByteArray prevAcad = qgetenv("AUTOCAD_CORE_CONSOLE");
+    const bool hadAcad = qEnvironmentVariableIsSet("AUTOCAD_CORE_CONSOLE");
+    auto restoreAcad = qScopeGuard([&]() {
+        if (hadAcad) qputenv("AUTOCAD_CORE_CONSOLE", prevAcad); else qunsetenv("AUTOCAD_CORE_CONSOLE");
+    });
+    qputenv("AUTOCAD_CORE_CONSOLE", "disabled");
+    const QJsonObject noAcad = svc.executeTool(
+        QStringLiteral("run_autocad_script"),
+        QJsonObject{
+            {QStringLiteral("file_path"), samplePath},
+            {QStringLiteral("script_content"), QStringLiteral("; no console\n")},
+            {QStringLiteral("output_path"), QStringLiteral("eco_script_out/noacad.dwg")},
+            {QStringLiteral("autocad_console_path"), tmp.filePath(QStringLiteral("no_such_accoreconsole.exe"))}
+        },
+        chatCtx);
+    QVERIFY(!noAcad.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(noAcad.value(QStringLiteral("error_code")).toString(), QStringLiteral("autocad_console_unavailable"));
+    QVERIFY(noAcad.value(QStringLiteral("hint")).toString().contains(QStringLiteral("manage_dwg_layer_state")));
+    QVERIFY(noAcad.value(QStringLiteral("hint")).toString().contains(QStringLiteral("write_workspace_file")));
 #else
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
@@ -12541,8 +12770,8 @@ exit 0
             QVERIFY(!QFileInfo::exists(QDir(folder).filePath(QStringLiteral("eco_script_out/noacad.dwg"))));
         }
     }
-}
 #endif
+}
 
 void tst_AiCore::testEco04StoreyAwareCoordination()
 {
@@ -15863,11 +16092,19 @@ void tst_AiCore::testUniversalWordFormattingAndEditing()
         QVERIFY(docXml.contains(QStringLiteral("w:fill=\"E8EEF5\"")));
         QVERIFY(docXml.contains(QStringLiteral("w:fill=\"FFF2CC\"")));
         QVERIFY(docXml.contains(QStringLiteral("w:val=\"double\"")));
-        QVERIFY(docXml.contains(QStringLiteral("w:cols w:num=\"2\"")));
         QVERIFY(docXml.contains(QStringLiteral("w:orient=\"landscape\"")));
 
         QDomDocument ddom;
         QVERIFY(ddom.setContent(docBytes));
+        bool foundTwoCols = false;
+        const QDomNodeList colNodes = ddom.elementsByTagName(QStringLiteral("w:cols"));
+        for (int i = 0; i < colNodes.count(); ++i) {
+            if (colNodes.at(i).toElement().attribute(QStringLiteral("w:num")) == QStringLiteral("2")) {
+                foundTwoCols = true;
+                break;
+            }
+        }
+        QVERIFY2(foundTwoCols, "Expected w:cols element with w:num=\"2\"");
         const QDomNodeList rPrs = ddom.elementsByTagName(QStringLiteral("w:rPr"));
         for (int i = 0; i < rPrs.count(); ++i) QVERIFY(assertChildOrder(rPrs.at(i).toElement(), rPrOrder, QStringLiteral("edited rPr")));
         const QDomNodeList pPrs = ddom.elementsByTagName(QStringLiteral("w:pPr"));
@@ -18697,6 +18934,7 @@ void tst_AiCore::testIteration8PromptsTelemetryAndAutocadHang()
             QVERIFY(f.open(QIODevice::WriteOnly));
             f.write("AC1032MOCK");
         }
+#ifdef Q_OS_WIN
         const QString mockPs1 = tmp.filePath(QStringLiteral("mock_hang.ps1"));
         const QString mockCmd = tmp.filePath(QStringLiteral("mock_hang.cmd"));
         const QString psScript = QString::fromUtf8(R"PS(
@@ -18731,6 +18969,42 @@ exit 0
             f.write(QStringLiteral("@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%1\" %*\r\nexit /b %ERRORLEVEL%\r\n")
                         .arg(QDir::toNativeSeparators(mockPs1)).toUtf8());
         }
+        const QString mockExe = QDir::toNativeSeparators(mockCmd);
+#else
+        const QString mockSh = tmp.filePath(QStringLiteral("mock_hang.sh"));
+        {
+            QFile f(mockSh);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+            f.write(
+                "#!/bin/sh\n"
+                "scr=''\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  case \"$1\" in\n"
+                "    /s) scr=\"$2\"; shift 2 ;;\n"
+                "    *) shift ;;\n"
+                "  esac\n"
+                "done\n"
+                "python3 - \"$scr\" <<'PY'\n"
+                "import sys, time\n"
+                "txt = open(sys.argv[1], encoding='utf-8').read()\n"
+                "out = sys.stdout.buffer\n"
+                "if 'MODE=HANG' in txt:\n"
+                "    out.write('Loading script...\\r\\nSpecify next point or [Undo]: '.encode('utf-16-le'))\n"
+                "    out.flush()\n"
+                "    time.sleep(30)\n"
+                "else:\n"
+                "    out.write('ГОТОВО: чертёж обработан успешно\\r\\n'.encode('utf-16-le'))\n"
+                "    out.flush()\n"
+                "PY\n"
+                "exit 0\n");
+            f.close();
+            QFile::setPermissions(mockSh,
+                                  QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
+                                  QFileDevice::ReadGroup | QFileDevice::ExeGroup |
+                                  QFileDevice::ReadOther | QFileDevice::ExeOther);
+        }
+        const QString mockExe = mockSh;
+#endif
 
         AiAgentService svc;
         AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("interactive_chat"));
@@ -18746,7 +19020,7 @@ exit 0
                 {QStringLiteral("file_path"), QDir::toNativeSeparators(dwgPath)},
                 {QStringLiteral("script_content"), QStringLiteral("; MODE=UTF16\n(princ)\n")},
                 {QStringLiteral("timeout_sec"), 15},
-                {QStringLiteral("autocad_console_path"), QDir::toNativeSeparators(mockCmd)}
+                {QStringLiteral("autocad_console_path"), mockExe}
             },
             ctx);
         QVERIFY2(okRes.value(QStringLiteral("ok")).toBool(), qPrintable(QString::fromUtf8(QJsonDocument(okRes).toJson(QJsonDocument::Compact))));
@@ -18763,7 +19037,7 @@ exit 0
                 {QStringLiteral("script_content"), QStringLiteral("; MODE=HANG\n")},
                 {QStringLiteral("timeout_sec"), 20},
                 {QStringLiteral("idle_timeout_sec"), 1},
-                {QStringLiteral("autocad_console_path"), QDir::toNativeSeparators(mockCmd)}
+                {QStringLiteral("autocad_console_path"), mockExe}
             },
             ctx);
         QVERIFY(!hangRes.value(QStringLiteral("ok")).toBool());

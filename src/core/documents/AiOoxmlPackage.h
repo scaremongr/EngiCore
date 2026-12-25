@@ -13,6 +13,9 @@
 #include <QString>
 #include <QStringList>
 
+class QDomDocument;
+class QIODevice;
+
 enum class AiOoxmlPackageKind {
     Unknown = 0,
     Docx,
@@ -109,6 +112,24 @@ public:
     static QString packageKindToString(AiOoxmlPackageKind kind);
     static QString partStatusToString(AiOoxmlPartStatus status);
     static QString normalizePartPath(const QString &rawPath);
+
+    /// Parses XML into QDomDocument while preserving whitespace-only text nodes
+    /// (such as <w:t xml:space="preserve"> </w:t>) on both Qt 6.4 and Qt 6.5+.
+    static bool setDomContentPreserveSpaces(QDomDocument &dom,
+                                            const QByteArray &xmlBytes,
+                                            QString *errorMsgOut = nullptr,
+                                            int *errorLineOut = nullptr,
+                                            int *errorColOut = nullptr);
+    static bool setDomContentPreserveSpaces(QDomDocument &dom,
+                                            const QString &xmlText,
+                                            QString *errorMsgOut = nullptr,
+                                            int *errorLineOut = nullptr,
+                                            int *errorColOut = nullptr);
+    static bool setDomContentPreserveSpaces(QDomDocument &dom,
+                                            QIODevice *device,
+                                            QString *errorMsgOut = nullptr,
+                                            int *errorLineOut = nullptr,
+                                            int *errorColOut = nullptr);
 
     bool open(const QString &packagePath,
               const AiOoxmlLimits &limits = AiOoxmlArchive::effectiveDefaultLimits(),

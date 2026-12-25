@@ -212,10 +212,12 @@ bool AiMarkdownViewerWidget::isDarkTheme() const
     if (baseCol.isValid()) {
         return baseCol.lightness() < 128;
     }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
     if (QGuiApplication::styleHints() &&
         QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark) {
         return true;
     }
+#endif
     return false;
 }
 

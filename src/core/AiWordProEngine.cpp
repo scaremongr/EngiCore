@@ -1,4 +1,5 @@
 #include "AiWordProEngine.h"
+#include "documents/AiOoxmlPackage.h"
 #include "AiCadOfficeEngine.h"
 #include "AiHostBridge.h"
 #include "AiOoxmlArchive.h"
@@ -13,6 +14,7 @@
 #include <QFileInfo>
 #include <QHash>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QRegularExpression>
 #include <QSet>
 #include <QUuid>
@@ -94,7 +96,7 @@ HostHeadingStyles loadHostHeadingStyles(const QString &workDir)
     HostHeadingStyles hs;
     QFile sf(workDir + QStringLiteral("/word/styles.xml"));
     QDomDocument sdom;
-    if (!sf.open(QIODevice::ReadOnly) || !sdom.setContent(&sf, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+    if (!sf.open(QIODevice::ReadOnly) || !AiOoxmlPackage::setDomContentPreserveSpaces(sdom, &sf)) {
         return hs;
     }
     static const QRegularExpression reName(QStringLiteral("^(?:heading|заголовок)\\s*(\\d)$"),
@@ -288,7 +290,7 @@ QList<QDomNode> parseFragmentNodes(QDomDocument &targetDom, const QString &fragm
         "xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">") +
         fragmentXml + QStringLiteral("</w:root>");
     QDomDocument tmp;
-    if (!tmp.setContent(wrapped, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) return out;
+    if (!AiOoxmlPackage::setDomContentPreserveSpaces(tmp, wrapped)) return out;
     const QDomElement root = tmp.documentElement();
     for (QDomNode n = root.firstChild(); !n.isNull(); n = n.nextSibling()) {
         if (n.isElement()) out.append(targetDom.importNode(n, true));
@@ -1524,7 +1526,7 @@ void AiWordProEngine::enableTrackRevisionsInSettings(const QString &workDir)
     QDomDocument dom;
     if (QFileInfo::exists(settingsPath)) {
         QFile f(settingsPath);
-        if (f.open(QIODevice::ReadOnly)) dom.setContent(&f, QDomDocument::ParseOption::PreserveSpacingOnlyNodes);
+        if (f.open(QIODevice::ReadOnly)) AiOoxmlPackage::setDomContentPreserveSpaces(dom, &f);
     }
     if (dom.documentElement().isNull()) {
         dom.setContent(QStringLiteral(
@@ -1665,7 +1667,7 @@ QJsonObject AiWordProEngine::inspectWordStructure(const QJsonObject &args)
         if (inspWork.isValid() && AiCadOfficeEngine::extractZipToDir(docxPath, inspWork.path(), &unzipErr)) {
             QFile sf(inspWork.path() + QStringLiteral("/word/styles.xml"));
             QDomDocument sdom;
-            if (sf.open(QIODevice::ReadOnly) && sdom.setContent(&sf, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+            if (sf.open(QIODevice::ReadOnly) && AiOoxmlPackage::setDomContentPreserveSpaces(sdom, &sf)) {
                 auto pullFont = [&](const QDomElement &rPr) {
                     if (rPr.isNull()) return;
                     if (defaultFontName.isEmpty()) {
@@ -1699,7 +1701,7 @@ QJsonObject AiWordProEngine::inspectWordStructure(const QJsonObject &args)
             if (includeFormatting) {
                 QFile df(inspWork.path() + QStringLiteral("/word/document.xml"));
                 QDomDocument ddom;
-                if (df.open(QIODevice::ReadOnly) && ddom.setContent(&df, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+                if (df.open(QIODevice::ReadOnly) && AiOoxmlPackage::setDomContentPreserveSpaces(ddom, &df)) {
                     const QDomElement b = ddom.documentElement().firstChildElement(QStringLiteral("w:body"));
                     const QList<QDomElement> direct = directBodyElements(b);
                     for (const QDomElement &el : direct) {
@@ -2360,7 +2362,7 @@ int AiWordProEngine::applyDocPropertiesToWorkDir(const QString &workDir,
         const QString p = wordDir.filePath(hf);
         QDomDocument hdom;
         QFile f(p);
-        if (!f.open(QIODevice::ReadOnly) || !hdom.setContent(&f, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) continue;
+        if (!f.open(QIODevice::ReadOnly) || !AiOoxmlPackage::setDomContentPreserveSpaces(hdom, &f)) continue;
         f.close();
         refreshDomProps(hdom);
         if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -3140,7 +3142,7 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
                     const QString fullHf = wDir.filePath(hf);
                     QDomDocument hdom;
                     QFile f(fullHf);
-                    if (!f.open(QIODevice::ReadOnly) || !hdom.setContent(&f, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) continue;
+                    if (!f.open(QIODevice::ReadOnly) || !AiOoxmlPackage::setDomContentPreserveSpaces(hdom, &f)) continue;
                     f.close();
                     int hfHits = 0;
                     QList<QDomElement> hTargets = collectTargetParagraphsForRule(QDomElement(), hdom, ro, false);
@@ -3427,7 +3429,7 @@ QJsonObject AiWordProEngine::mergeWordDocuments(const QJsonObject &args)
     QDomDocument baseDom;
     {
         QFile f(baseWorkDir + QStringLiteral("/word/document.xml"));
-        if (!f.open(QIODevice::ReadOnly) || !baseDom.setContent(&f, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+        if (!f.open(QIODevice::ReadOnly) || !AiOoxmlPackage::setDomContentPreserveSpaces(baseDom, &f)) {
             cleanup();
             return makeError(QStringLiteral("Повреждённый базовый .docx (word/document.xml)."));
         }
@@ -3536,7 +3538,7 @@ QJsonObject AiWordProEngine::mergeWordDocuments(const QJsonObject &args)
         QDomDocument srcDom;
         {
             QFile sf(srcWorkDir + QStringLiteral("/word/document.xml"));
-            if (sf.open(QIODevice::ReadOnly)) srcDom.setContent(&sf, QDomDocument::ParseOption::PreserveSpacingOnlyNodes);
+            if (sf.open(QIODevice::ReadOnly)) AiOoxmlPackage::setDomContentPreserveSpaces(srcDom, &sf);
         }
         const QDomElement srcBody = srcDom.documentElement().firstChildElement(QStringLiteral("w:body"));
         if (!srcBody.isNull()) {

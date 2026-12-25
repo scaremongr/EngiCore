@@ -1,4 +1,5 @@
 #include "AiWordStructureEditor.h"
+#include "AiOoxmlPackage.h"
 
 #include "AiToolCancellation.h"
 
@@ -417,7 +418,7 @@ bool AiWordStructureEditor::applyStructuralEdits(const AiWordStructureEditReques
         }
         IndexedPartDom st;
         st.partPath = norm;
-        if (!st.dom.setContent(pkg.partBytes(norm), QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+        if (!AiOoxmlPackage::setDomContentPreserveSpaces(st.dom, pkg.partBytes(norm))) {
             resOut.error = QStringLiteral("Не удалось разобрать XML-часть '%1'.").arg(norm);
             return false;
         }

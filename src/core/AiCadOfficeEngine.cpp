@@ -1269,7 +1269,7 @@ bool AiCadOfficeEngine::packDirToStoreZip(const QString &srcDir, const QString &
 {
     QDir base(srcDir);
     QList<QPair<QString, QByteArray>> entries;
-    QDirIterator it(srcDir, QDir::Files, QDirIterator::Subdirectories);
+    QDirIterator it(srcDir, QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
     while (it.hasNext()) {
         const QString absPath = it.next();
         QString relPath = base.relativeFilePath(absPath);
@@ -1677,7 +1677,7 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                 return makeError(err);
             }
             QDomDocument ssDom;
-            if (ssDom.setContent(ssBytes, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+            if (AiOoxmlPackage::setDomContentPreserveSpaces(ssDom, ssBytes)) {
                 const QDomNodeList siList = ssDom.elementsByTagName("si");
                 for (int i = 0; i < siList.count(); ++i) {
                     QString txt;
@@ -1775,7 +1775,7 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                 return makeError(err);
             }
             QDomDocument wsDom;
-            if (!wsDom.setContent(wsBytes, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+            if (!AiOoxmlPackage::setDomContentPreserveSpaces(wsDom, wsBytes)) {
                 cleanup();
                 return makeError(QStringLiteral("Не удалось разобрать XML листа Excel (%1).").arg(orderedSheets[sIdx].second));
             }
@@ -2781,7 +2781,7 @@ static void detectDefaultFontFromWorkDir(const QString &workDir, QString &fontOu
 {
     QFile sf(workDir + QStringLiteral("/word/styles.xml"));
     QDomDocument sdom;
-    if (!sf.open(QIODevice::ReadOnly) || !sdom.setContent(&sf, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+    if (!sf.open(QIODevice::ReadOnly) || !AiOoxmlPackage::setDomContentPreserveSpaces(sdom, &sf)) {
         return;
     }
     QString foundFont;
@@ -5461,7 +5461,7 @@ static bool insertFragmentIntoBody(QDomDocument &dom, QDomElement &body, const Q
         fragmentXml + QStringLiteral("</w:root>");
 
     QDomDocument fragDom;
-    if (!fragDom.setContent(wrapped, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+    if (!AiOoxmlPackage::setDomContentPreserveSpaces(fragDom, wrapped)) {
         return false;
     }
 
@@ -5992,7 +5992,7 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
         if (!f.open(QIODevice::ReadOnly)) continue;
         QDomDocument dom;
         // CRITICAL: PreserveSpacingOnlyNodes keeps <w:t xml:space="preserve"> </w:t> single-space runs intact!
-        if (!dom.setContent(&f, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+        if (!AiOoxmlPackage::setDomContentPreserveSpaces(dom, &f)) {
             f.close();
             continue;
         }
@@ -7496,7 +7496,7 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &rawArgsIn)
         QDomDocument dom;
         {
             QFile df(docXmlPath);
-            if (!df.open(QIODevice::ReadOnly) || !dom.setContent(&df, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+            if (!df.open(QIODevice::ReadOnly) || !AiOoxmlPackage::setDomContentPreserveSpaces(dom, &df)) {
                 return makeError(QStringLiteral("Повреждённый шаблон Word: отсутствует или некорректен word/document.xml."));
             }
         }
@@ -7525,7 +7525,7 @@ QJsonObject AiCadOfficeEngine::buildGostDocx(const QJsonObject &rawArgsIn)
                 const QString fullHf = wordDir.filePath(hf);
                 QDomDocument hdom;
                 QFile f(fullHf);
-                if (!f.open(QIODevice::ReadOnly) || !hdom.setContent(&f, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) continue;
+                if (!f.open(QIODevice::ReadOnly) || !AiOoxmlPackage::setDomContentPreserveSpaces(hdom, &f)) continue;
                 f.close();
                 const QDomNodeList pList = hdom.elementsByTagName(QStringLiteral("w:p"));
                 for (int i = 0; i < pList.count(); ++i) {

@@ -1,4 +1,5 @@
 #include "AiWordDiffRedlineEngine.h"
+#include "AiOoxmlPackage.h"
 
 #include "AiToolCancellation.h"
 #include "AiWordSchemaAndIds.h"
@@ -47,11 +48,12 @@ QByteArray serializeDrDomUtf8(const QDomDocument &dom)
 
 bool parseDrDomStrict(const QByteArray &xmlBytes, QDomDocument &domOut, QString *errOut)
 {
-    const auto res = domOut.setContent(xmlBytes, QDomDocument::ParseOption::PreserveSpacingOnlyNodes);
-    if (!res) {
+    QString xmlErr; int xmlLine = 0; int xmlCol = 0;
+    const bool ok = AiOoxmlPackage::setDomContentPreserveSpaces(domOut, xmlBytes, &xmlErr, &xmlLine, &xmlCol);
+    if (!ok) {
         if (errOut) {
             *errOut = QStringLiteral("Ошибка разбора XML (%1:%2): %3")
-                          .arg(res.errorLine).arg(res.errorColumn).arg(res.errorMessage);
+                          .arg(xmlLine).arg(xmlCol).arg(xmlErr);
         }
         return false;
     }

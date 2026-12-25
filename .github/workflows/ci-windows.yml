@@ -67,6 +67,29 @@ jobs:
           path: artifacts/verify/dwg_linux.json
           if-no-files-found: ignore
 
+  cpp-linux-qt6:
+    name: Linux C++ / Qt6 & CAD Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Run verify_linux.sh --all --no-ctest
+        run: bash ./tools/verify_linux.sh --all --no-ctest
+
+      - name: Upload Linux C++/Qt6 verify logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-cpp-linux-artifacts
+          path: artifacts/verify/
+          if-no-files-found: ignore
+
   hygiene-and-cad:
     name: Hygiene & C# CAD Self-Test
     runs-on: windows-latest

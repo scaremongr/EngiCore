@@ -119,7 +119,11 @@ QString AiTargetVerificationLedger::normalizeTargetKey(const QString &rawTarget)
     }
     if (looksLikeFilePath(trimmed)) {
         const QFileInfo fi(trimmed);
+#ifdef Q_OS_WIN
         return QDir::cleanPath(fi.absoluteFilePath()).toLower();
+#else
+        return QDir::cleanPath(fi.absoluteFilePath());
+#endif
     }
     return trimmed;
 }

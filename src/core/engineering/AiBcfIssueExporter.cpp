@@ -439,7 +439,7 @@ bool AiBcfIssueExporter::validateBcfZip(const QString& bcfPath,
     QString versionId;
     QXmlStreamReader vr(verBytes);
     while (!vr.atEnd()) {
-        if (vr.readNextStartElement() && vr.name() == QLatin1String("Version")) {
+        if (vr.readNext() == QXmlStreamReader::StartElement && vr.name() == QLatin1String("Version")) {
             versionId = vr.attributes().value(QStringLiteral("VersionId")).toString();
         }
     }
@@ -462,7 +462,7 @@ bool AiBcfIssueExporter::validateBcfZip(const QString& bcfPath,
         if (!arc.readPart(mp, mBytes, errOut)) return false;
         QXmlStreamReader mr(mBytes);
         while (!mr.atEnd()) {
-            if (mr.readNextStartElement() && mr.name() == QLatin1String("Topic")) {
+            if (mr.readNext() == QXmlStreamReader::StartElement && mr.name() == QLatin1String("Topic")) {
                 const QString tg = mr.attributes().value(QStringLiteral("Guid")).toString();
                 if (!tg.isEmpty()) foundTopics.append(tg);
             }
@@ -478,7 +478,7 @@ bool AiBcfIssueExporter::validateBcfZip(const QString& bcfPath,
         if (!arc.readPart(vp, vBytes, errOut)) return false;
         QXmlStreamReader xr(vBytes);
         while (!xr.atEnd()) {
-            if (xr.readNextStartElement() && xr.name() == QLatin1String("Component")) {
+            if (xr.readNext() == QXmlStreamReader::StartElement && xr.name() == QLatin1String("Component")) {
                 const QString ig = xr.attributes().value(QStringLiteral("IfcGuid")).toString();
                 if (!ig.isEmpty()) foundIfcGuids.append(ig);
             }

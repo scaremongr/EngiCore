@@ -1,4 +1,5 @@
 #include "AiWordDocumentModel.h"
+#include "AiOoxmlPackage.h"
 
 #include "AiToolCancellation.h"
 
@@ -97,7 +98,7 @@ void parseStylesXml(const QByteArray &bytes,
 {
     if (bytes.isEmpty()) return;
     QDomDocument sdom;
-    if (!sdom.setContent(bytes, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+    if (!AiOoxmlPackage::setDomContentPreserveSpaces(sdom, bytes)) {
         return;
     }
 
@@ -833,7 +834,7 @@ QList<AiWordNote> parseNotesPart(const AiOoxmlPackage &pkg,
     if (!pkg.hasPart(partPath)) return out;
 
     QDomDocument ndom;
-    if (!ndom.setContent(pkg.partBytes(partPath), QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+    if (!AiOoxmlPackage::setDomContentPreserveSpaces(ndom, pkg.partBytes(partPath))) {
         errorsOut.append(QStringLiteral("Не удалось разобрать XML-часть заметок '%1'.").arg(partPath));
         return out;
     }
@@ -1183,7 +1184,7 @@ bool AiWordDocumentModel::loadFromPackage(const AiOoxmlPackage &pkg,
     // 2. Parse main document part
     {
         QDomDocument dom;
-        if (!dom.setContent(pkg.partBytes(mainPart), QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+        if (!AiOoxmlPackage::setDomContentPreserveSpaces(dom, pkg.partBytes(mainPart))) {
             const QString msg = QStringLiteral("Не удалось разобрать XML-структуру '%1'.").arg(mainPart);
             outModel.parseErrors.append(msg);
             if (errOut) *errOut = msg;
@@ -1231,7 +1232,7 @@ bool AiWordDocumentModel::loadFromPackage(const AiOoxmlPackage &pkg,
         if (!isHdr && !isFtr) continue;
 
         QDomDocument hfDom;
-        if (!hfDom.setContent(pkg.partBytes(p), QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+        if (!AiOoxmlPackage::setDomContentPreserveSpaces(hfDom, pkg.partBytes(p))) {
             outModel.parseErrors.append(QStringLiteral("Не удалось разобрать колонтитул '%1'.").arg(p));
             continue;
         }
@@ -1270,8 +1271,7 @@ bool AiWordDocumentModel::loadFromPackage(const AiOoxmlPackage &pkg,
     // 5. Parse word/comments.xml
     if (pkg.hasPart(QStringLiteral("word/comments.xml"))) {
         QDomDocument cdom;
-        if (!cdom.setContent(pkg.partBytes(QStringLiteral("word/comments.xml")),
-                             QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+        if (!AiOoxmlPackage::setDomContentPreserveSpaces(cdom, pkg.partBytes(QStringLiteral("word/comments.xml")))) {
             outModel.parseErrors.append(QStringLiteral("Не удалось разобрать XML-часть 'word/comments.xml'."));
         } else {
             for (const QDomElement &ce : directChildrenByLocal(cdom.documentElement(), QStringLiteral("comment"))) {

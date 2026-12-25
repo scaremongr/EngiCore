@@ -1,4 +1,5 @@
 #include "AiExcelProEngine.h"
+#include "documents/AiOoxmlPackage.h"
 #include "AiCadOfficeEngine.h"
 #include "AiOoxmlArchive.h"
 #include "AiToolCancellation.h"
@@ -171,7 +172,7 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
             return false;
         }
         QDomDocument dom;
-        if (dom.setContent(ssBytes, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+        if (AiOoxmlPackage::setDomContentPreserveSpaces(dom, ssBytes)) {
             const QDomNodeList sis = dom.elementsByTagName(QStringLiteral("si"));
             sharedStrings.reserve(sis.size());
             for (int i = 0; i < sis.size(); ++i) {
@@ -271,7 +272,7 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
             return false;
         }
         QDomDocument sDom;
-        if (!sDom.setContent(wsBytes, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+        if (!AiOoxmlPackage::setDomContentPreserveSpaces(sDom, wsBytes)) {
             if (errOut) *errOut = QStringLiteral("Ошибка разбора XML листа %1.").arg(ps.relTarget);
             return false;
         }
@@ -2447,7 +2448,7 @@ void finalizeWorkbookRecalculation(const QString &workDir)
         const QString relsPath = workDir + QStringLiteral("/xl/_rels/workbook.xml.rels");
         QDomDocument rDom;
         QFile f(relsPath);
-        if (f.open(QIODevice::ReadOnly) && rDom.setContent(&f)) {
+        if (f.open(QIODevice::ReadOnly) && AiOoxmlPackage::setDomContentPreserveSpaces(rDom, &f)) {
             f.close();
             bool changed = false;
             const QDomNodeList rels = rDom.elementsByTagName(QStringLiteral("Relationship"));
@@ -2467,7 +2468,7 @@ void finalizeWorkbookRecalculation(const QString &workDir)
     const QString wbPath = workDir + QStringLiteral("/xl/workbook.xml");
     QDomDocument wbDom;
     QFile wf(wbPath);
-    if (wf.open(QIODevice::ReadOnly) && wbDom.setContent(&wf, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+    if (wf.open(QIODevice::ReadOnly) && wbDom.setContent(&wf)) {
         wf.close();
         QDomElement root = wbDom.documentElement();
         if (!root.isNull()) {
@@ -2511,7 +2512,7 @@ void AiExcelProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
         const QString fullPath = workDir + QLatin1Char('/') + sheets[sIdx].relPath;
         QFile f(fullPath);
         QDomDocument dom;
-        if (!f.open(QIODevice::ReadOnly) || !dom.setContent(&f, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+        if (!f.open(QIODevice::ReadOnly) || !AiOoxmlPackage::setDomContentPreserveSpaces(dom, &f)) {
             statsOut.warnings.append(QStringLiteral("Не удалось прочитать лист «%1» (%2).").arg(sheets[sIdx].name, sheets[sIdx].relPath));
             return nullptr;
         }
@@ -2523,7 +2524,7 @@ void AiExcelProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
     {
         QFile sf(workDir + QStringLiteral("/xl/sharedStrings.xml"));
         QDomDocument sdom;
-        if (sf.open(QIODevice::ReadOnly) && sdom.setContent(&sf, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+        if (sf.open(QIODevice::ReadOnly) && AiOoxmlPackage::setDomContentPreserveSpaces(sdom, &sf)) {
             const QDomNodeList sis = sdom.elementsByTagName(QStringLiteral("si"));
             sharedStrings.reserve(sis.count());
             for (int i = 0; i < sis.count(); ++i) {
@@ -2613,7 +2614,7 @@ void AiExcelProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
                 if (QFileInfo::exists(ssPath)) {
                     QFile f(ssPath);
                     QDomDocument sdom;
-                    if (f.open(QIODevice::ReadOnly) && sdom.setContent(&f, QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+                    if (f.open(QIODevice::ReadOnly) && AiOoxmlPackage::setDomContentPreserveSpaces(sdom, &f)) {
                         f.close();
                         bool modified = false;
                         const QDomNodeList tNodes = sdom.elementsByTagName(QStringLiteral("t"));

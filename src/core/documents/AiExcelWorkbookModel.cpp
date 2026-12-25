@@ -1,4 +1,5 @@
 #include "AiExcelWorkbookModel.h"
+#include "AiOoxmlPackage.h"
 
 #include "AiToolCancellation.h"
 
@@ -1225,11 +1226,14 @@ bool readStrictDomFile(const QString &path, QDomDocument &domOut, QString *errOu
         if (errOut) *errOut = QStringLiteral("Не удалось открыть XML-часть '%1'.").arg(path);
         return false;
     }
-    const auto res = domOut.setContent(f.readAll(), QDomDocument::ParseOption::PreserveSpacingOnlyNodes);
-    if (!res) {
+    QString xmlErr;
+    int xmlLine = 0;
+    int xmlCol = 0;
+    const bool ok = AiOoxmlPackage::setDomContentPreserveSpaces(domOut, f.readAll(), &xmlErr, &xmlLine, &xmlCol);
+    if (!ok) {
         if (errOut) {
             *errOut = QStringLiteral("Ошибка XML в '%1' (%2:%3): %4")
-                          .arg(path).arg(res.errorLine).arg(res.errorColumn).arg(res.errorMessage);
+                          .arg(path).arg(xmlLine).arg(xmlCol).arg(xmlErr);
         }
         return false;
     }

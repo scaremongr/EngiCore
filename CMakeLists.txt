@@ -290,7 +290,7 @@ else()
 endif()
 
 if(MSVC)
-    target_compile_options(AiCore PRIVATE /Zc:__cplusplus /MP /utf-8)
+    target_compile_options(AiCore PRIVATE /Zc:__cplusplus /MP /utf-8 /bigobj)
 endif()
 
 if(WIN32)
@@ -314,6 +314,7 @@ if(AICORE_BUILD_UI)
         src/ui/AiChangeRegisterWidget.h
         src/ui/AiChatDockWidget.h
         src/ui/AiChatSessionPane.h
+        src/ui/AiDialogTheme.h
         src/ui/AiDrawingMarkupCanvas.h
         src/ui/AiDrawingMarkupDialog.h
         src/ui/AiDrawingMarkupModel.h
@@ -324,6 +325,7 @@ if(AICORE_BUILD_UI)
         src/ui/AiMarkdownViewer.h
         src/ui/AiOfficeStudioWidget.h
         src/ui/AiPlanReviewDialog.h
+        src/ui/AiPromptLibraryDialog.h
         src/ui/AiSchedulesUi.h
         src/ui/AiSecurityAuditWidget.h
         src/ui/AiSessionsSidebar.h
@@ -336,6 +338,7 @@ if(AICORE_BUILD_UI)
         src/ui/AiChangeRegisterWidget.cpp
         src/ui/AiChatDockWidget.cpp
         src/ui/AiChatSessionPane.cpp
+        src/ui/AiDialogTheme.cpp
         src/ui/AiDrawingMarkupCanvas.cpp
         src/ui/AiDrawingMarkupDialog.cpp
         src/ui/AiDrawingMarkupModel.cpp
@@ -346,6 +349,7 @@ if(AICORE_BUILD_UI)
         src/ui/AiMarkdownViewer.cpp
         src/ui/AiOfficeStudioWidget.cpp
         src/ui/AiPlanReviewDialog.cpp
+        src/ui/AiPromptLibraryDialog.cpp
         src/ui/AiSchedulesUi.cpp
         src/ui/AiSecurityAuditWidget.cpp
         src/ui/AiSessionsSidebar.cpp
@@ -381,7 +385,7 @@ if(AICORE_BUILD_UI)
     endif()
 
     if(MSVC)
-        target_compile_options(AiCoreUi PRIVATE /Zc:__cplusplus /MP /utf-8)
+        target_compile_options(AiCoreUi PRIVATE /Zc:__cplusplus /MP /utf-8 /bigobj)
     endif()
 
     if(WIN32)
@@ -451,7 +455,7 @@ if(AICORE_BUILD_TESTS)
         target_compile_definitions(AiCoreTests PRIVATE AICORE_HAS_UI=1)
     endif()
     if(MSVC)
-        target_compile_options(AiCoreTests PRIVATE /Zc:__cplusplus /utf-8)
+        target_compile_options(AiCoreTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
     add_test(NAME AiCoreStandaloneTests COMMAND AiCoreTests -v1 -o -,txt)
 
@@ -462,7 +466,7 @@ if(AICORE_BUILD_TESTS)
     )
     target_link_libraries(AiCoreContractTests PRIVATE AiCore::Core Qt6::Test Qt6::Xml)
     if(MSVC)
-        target_compile_options(AiCoreContractTests PRIVATE /Zc:__cplusplus /utf-8)
+        target_compile_options(AiCoreContractTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
     add_test(NAME AiCoreContractTests COMMAND AiCoreContractTests -v1 -o -,txt)
 
@@ -473,7 +477,7 @@ if(AICORE_BUILD_TESTS)
     )
     target_link_libraries(AiCoreAgentTests PRIVATE AiCore::Core Qt6::Test Qt6::Xml Qt6::Sql)
     if(MSVC)
-        target_compile_options(AiCoreAgentTests PRIVATE /Zc:__cplusplus /utf-8)
+        target_compile_options(AiCoreAgentTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
     add_test(NAME AiCoreAgentTests COMMAND AiCoreAgentTests -v1 -o -,txt)
 
@@ -488,7 +492,7 @@ if(AICORE_BUILD_TESTS)
         target_compile_definitions(AiCoreSecurityTests PRIVATE AICORE_HAS_UI=1)
     endif()
     if(MSVC)
-        target_compile_options(AiCoreSecurityTests PRIVATE /Zc:__cplusplus /utf-8)
+        target_compile_options(AiCoreSecurityTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
     add_test(NAME AiCoreSecurityTests COMMAND AiCoreSecurityTests -v1 -o -,txt)
 
@@ -499,7 +503,7 @@ if(AICORE_BUILD_TESTS)
     )
     target_link_libraries(AiCoreIntlTests PRIVATE AiCore::Core Qt6::Test Qt6::Xml Qt6::Sql Qt6::Network)
     if(MSVC)
-        target_compile_options(AiCoreIntlTests PRIVATE /Zc:__cplusplus /utf-8)
+        target_compile_options(AiCoreIntlTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
     add_test(NAME AiCoreIntlTests COMMAND AiCoreIntlTests -v1 -o -,txt)
 
@@ -510,7 +514,7 @@ if(AICORE_BUILD_TESTS)
     )
     target_link_libraries(AiCoreEngTests PRIVATE AiCore::Core Qt6::Test Qt6::Xml Qt6::Sql Qt6::Network)
     if(MSVC)
-        target_compile_options(AiCoreEngTests PRIVATE /Zc:__cplusplus /utf-8)
+        target_compile_options(AiCoreEngTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
     add_test(NAME AiCoreEngTests COMMAND AiCoreEngTests -v1 -o -,txt)
 
@@ -521,7 +525,7 @@ if(AICORE_BUILD_TESTS)
     )
     target_link_libraries(AiCoreTwinTests PRIVATE AiCore::Core Qt6::Test Qt6::Xml)
     if(MSVC)
-        target_compile_options(AiCoreTwinTests PRIVATE /Zc:__cplusplus /utf-8)
+        target_compile_options(AiCoreTwinTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
     add_test(NAME AiCoreTwinTests COMMAND AiCoreTwinTests -v1 -o -,txt)
 
@@ -531,7 +535,7 @@ if(AICORE_BUILD_TESTS)
         )
         target_link_libraries(AiCoreW1OfficeTests PRIVATE AiCore::Core Qt6::Test Qt6::Xml Qt6::Gui Qt6::Pdf)
         if(MSVC)
-            target_compile_options(AiCoreW1OfficeTests PRIVATE /Zc:__cplusplus /utf-8)
+            target_compile_options(AiCoreW1OfficeTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
         endif()
         if(WIN32 AND MSVC AND AICORE_BUILD_SHARED)
             target_link_libraries(AiCoreW1OfficeTests PRIVATE delayimp)
@@ -542,6 +546,21 @@ if(AICORE_BUILD_TESTS)
         endif()
         add_test(NAME AiCoreW1OfficeTests COMMAND AiCoreW1OfficeTests -v1 -o -,txt)
     endif()
+
+    add_executable(AiCoreWave3Tests
+        tests/tst_AiWave3Aci.cpp
+        tests/AiTestFixtures.h
+        tests/AiTestFixtures.cpp
+    )
+    target_link_libraries(AiCoreWave3Tests PRIVATE AiCore::Core Qt6::Test Qt6::Xml Qt6::Sql Qt6::Network Qt6::Pdf)
+    if(AICORE_BUILD_UI)
+        target_link_libraries(AiCoreWave3Tests PRIVATE AiCore::Ui Qt6::Widgets)
+        target_compile_definitions(AiCoreWave3Tests PRIVATE AICORE_HAS_UI=1)
+    endif()
+    if(MSVC)
+        target_compile_options(AiCoreWave3Tests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
+    endif()
+    add_test(NAME AiCoreWave3Tests COMMAND AiCoreWave3Tests -v1 -o -,txt)
 
     if(AICORE_BUILD_UI)
         add_executable(AiCoreUiTests
@@ -559,7 +578,7 @@ if(AICORE_BUILD_TESTS)
         target_link_libraries(AiCoreUiTests PRIVATE AiCore::Core AiCore::Ui Qt6::Test Qt6::Widgets Qt6::Xml Qt6::Sql Qt6::Network)
         target_compile_definitions(AiCoreUiTests PRIVATE AICORE_HAS_UI=1)
         if(MSVC)
-            target_compile_options(AiCoreUiTests PRIVATE /Zc:__cplusplus /utf-8)
+            target_compile_options(AiCoreUiTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
         endif()
         add_test(NAME AiCoreUiTests COMMAND AiCoreUiTests -v1 -o -,txt)
     endif()

@@ -268,11 +268,17 @@ function Test-AiCoreConfiguration {
     }
 
     Invoke-TimedStep -StepName "${prefix}_configure" -LogPath '' -Action {
-        Invoke-AiCoreCheck 'cmake' @(
-            '-S', $root, '-B', $build, '-G', $script:ResolvedCMakeGenerator, '-A', 'x64',
+        $cmakeArgs = @(
+            '-S', $root, '-B', $build, '-G', $script:ResolvedCMakeGenerator, '-A', 'x64'
+        )
+        if ($script:ResolvedCMakeGenerator -like 'Visual Studio*') {
+            $cmakeArgs += @('-T', 'host=x64')
+        }
+        $cmakeArgs += @(
             "-DCMAKE_PREFIX_PATH=$QtRoot", "-DAICORE_BUILD_UI=$Ui", "-DAICORE_BUILD_APP=$Ui",
             '-DAICORE_BUILD_TESTS=ON', '-DAICORE_BUILD_SHARED=ON'
         )
+        Invoke-AiCoreCheck 'cmake' $cmakeArgs
     }
 
     Invoke-TimedStep -StepName "${prefix}_build" -LogPath '' -Action {
@@ -483,6 +489,15 @@ function Test-AiCoreConfiguration {
         Run-MandatoryQTest -StepName "${prefix}_qtest_w1_office" -Executable $w1OfficeProgram -LogPath $w1OfficeLog -RequiredSlots $w1OfficeSlots
     }
 
+    $wave3Slots = @(
+        'testW301BuildParityAndRepoListsValid',
+        'testW301BuildParityDetectsMissingEntry',
+        'testW301Wave3HarnessDwgCoreAndTempIsolation'
+    )
+    $wave3Log = Join-Path $logs "${BuildDir}_wave3.txt"
+    $wave3Program = Join-Path $build 'bin\Release\AiCoreWave3Tests.exe'
+    Run-MandatoryQTest -StepName "${prefix}_qtest_wave3" -Executable $wave3Program -LogPath $wave3Log -RequiredSlots $wave3Slots
+
     $cliExe = Join-Path $build 'bin\Release\AiCoreCheck.exe'
     Invoke-TimedStep -StepName "${prefix}_cli_binary_check" -LogPath '' -Action {
         $totals.mandatory_checked += 1
@@ -652,6 +667,58 @@ try {
     $script:ResolvedCMakeGenerator = Resolve-CMakeGeneratorName -ExplicitGenerator $CMakeGenerator -VsWhere $vsWherePath
 
     Collect-ToolchainVersions
+
+    Invoke-TimedStep -StepName 'build_parity_check' -LogPath '' -Action {
+        $cmakePath = Join-Path $root 'CMakeLists.txt'
+        $corePriPath = Join-Path $root 'src\core\AiCore.pri'
+        $uiPriPath = Join-Path $root 'src\ui\AiCoreUi.pri'
+        $cmakeText = Get-Content -LiteralPath $cmakePath -Raw -Encoding UTF8
+        $corePriText = Get-Content -LiteralPath $corePriPath -Raw -Encoding UTF8
+        $uiPriText = Get-Content -LiteralPath $uiPriPath -Raw -Encoding UTF8
+
+        function Get-CmakeSourceSet([string]$Text, [string]$VarName) {
+            $m = [regex]::Match($Text, "(?s)set\s*\(\s*$([regex]::Escape($VarName))\b([^)]*)\)")
+            if (-not $m.Success) { throw "Could not find CMake variable '$VarName' in CMakeLists.txt" }
+            $set = New-Object 'System.Collections.Generic.HashSet[string]'
+            foreach ($im in [regex]::Matches($m.Groups[1].Value, '\bsrc/[^\s#)]+')) {
+                [void]$set.Add($im.Value.Trim())
+            }
+            return $set
+        }
+        function Get-PriSourceSet([string]$Text, [string]$VarName, [string]$Prefix) {
+            $m = [regex]::Match($Text, "(?s)\b$([regex]::Escape($VarName))\s*\+=\s*(.*?)(?:\r?\n\r?\n|\r?\n[A-Z_]+\s*\+=|\r?\nwin32|\z)")
+            if (-not $m.Success) { throw "Could not find qmake variable '$VarName'" }
+            $set = New-Object 'System.Collections.Generic.HashSet[string]'
+            foreach ($im in [regex]::Matches($m.Groups[1].Value, '\$\$PWD/([^\s\\]+)')) {
+                [void]$set.Add($Prefix + $im.Groups[1].Value.Trim())
+            }
+            return $set
+        }
+
+        $pairs = @(
+            @{ Cm = 'AICORE_CORE_HEADERS'; PriText = $corePriText; Pri = 'HEADERS'; Prefix = 'src/core/' },
+            @{ Cm = 'AICORE_CORE_SOURCES'; PriText = $corePriText; Pri = 'SOURCES'; Prefix = 'src/core/' },
+            @{ Cm = 'AICORE_UI_HEADERS';   PriText = $uiPriText;   Pri = 'HEADERS'; Prefix = 'src/ui/' },
+            @{ Cm = 'AICORE_UI_SOURCES';   PriText = $uiPriText;   Pri = 'SOURCES'; Prefix = 'src/ui/' }
+        )
+        $issues = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($p in $pairs) {
+            $cmSet = Get-CmakeSourceSet -Text $cmakeText -VarName $p.Cm
+            $prSet = Get-PriSourceSet -Text $p.PriText -VarName $p.Pri -Prefix $p.Prefix
+            $missingInCm = @($prSet | Where-Object { -not $cmSet.Contains($_) } | Sort-Object)
+            $missingInPr = @($cmSet | Where-Object { -not $prSet.Contains($_) } | Sort-Object)
+            $all = New-Object 'System.Collections.Generic.HashSet[string]' $cmSet
+            $all.UnionWith($prSet)
+            $missingDisk = @($all | Where-Object { -not (Test-Path -LiteralPath (Join-Path $root ($_ -replace '/', '\'))) } | Sort-Object)
+            if ($missingInCm.Count -gt 0) { $issues.Add("$($p.Cm) missing from CMake: $($missingInCm -join ', ')") }
+            if ($missingInPr.Count -gt 0) { $issues.Add("$($p.Cm) missing from .pri: $($missingInPr -join ', ')") }
+            if ($missingDisk.Count -gt 0) { $issues.Add("$($p.Cm) missing on disk: $($missingDisk -join ', ')") }
+        }
+        if ($issues.Count -gt 0) {
+            throw ("CMake/qmake parity check failed:`n" + ($issues -join "`n"))
+        }
+        Write-Host 'CMake/qmake source parity check passed.'
+    }
 
     if ($useDotNet8) {
         $versions.cad_tfm = 'net8.0'

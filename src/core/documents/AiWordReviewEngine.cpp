@@ -1,4 +1,5 @@
 #include "AiWordReviewEngine.h"
+#include "AiOoxmlPackage.h"
 
 #include "AiToolCancellation.h"
 #include "AiWordSchemaAndIds.h"
@@ -48,11 +49,12 @@ QByteArray serializeDomUtf8(const QDomDocument &dom)
 
 bool parseDomStrict(const QByteArray &xmlBytes, QDomDocument &domOut, QString *errOut)
 {
-    const auto parseRes = domOut.setContent(xmlBytes, QDomDocument::ParseOption::PreserveSpacingOnlyNodes);
-    if (!parseRes) {
+    QString xmlErr; int xmlLine = 0; int xmlCol = 0;
+    const bool ok = AiOoxmlPackage::setDomContentPreserveSpaces(domOut, xmlBytes, &xmlErr, &xmlLine, &xmlCol);
+    if (!ok) {
         if (errOut) {
             *errOut = QStringLiteral("Ошибка разбора XML (%1:%2): %3")
-                          .arg(parseRes.errorLine).arg(parseRes.errorColumn).arg(parseRes.errorMessage);
+                          .arg(xmlLine).arg(xmlCol).arg(xmlErr);
         }
         return false;
     }
