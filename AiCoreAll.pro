@@ -6,15 +6,17 @@
 
 TEMPLATE = subdirs
 
-SUBDIRS += core cli ui app tests
+SUBDIRS += core cli ui app tests wave3_tests
 
-core.file  = src/core/AiCore.pro
-cli.file   = cli/AiCoreCheck.pro
-ui.file    = src/ui/AiCoreUi.pro
-app.file   = app/AiEngineer.pro
-tests.file = tests/AiCoreTests.pro
+core.file        = src/core/AiCore.pro
+cli.file         = cli/AiCoreCheck.pro
+ui.file          = src/ui/AiCoreUi.pro
+app.file         = app/AiEngineer.pro
+tests.file       = tests/AiCoreTests.pro
+wave3_tests.file = tests/AiCoreWave3Tests.pro
 
-cli.depends   = core
-ui.depends    = core
-app.depends   = core ui
-tests.depends = core ui cli
+cli.depends         = core
+ui.depends          = core
+app.depends         = core ui
+tests.depends       = core ui cli
+wave3_tests.depends = core ui cli

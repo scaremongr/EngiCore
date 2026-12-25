@@ -791,6 +791,7 @@ public:
         outTimedOut = true;
         stopUnlocked();
         return false;
+#else
         Q_UNUSED(exePath);
         Q_UNUSED(request);
         Q_UNUSED(timeoutMs);

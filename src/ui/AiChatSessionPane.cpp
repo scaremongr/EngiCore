@@ -1062,10 +1062,12 @@ bool AiChatSessionPane::isDarkTheme() const
     const int themeOv = AiHostRegistry::host()->themeOverride();
     if (themeOv == 2) return true;
     if (themeOv == 1) return false;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
     if (QGuiApplication::styleHints() &&
         QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark) {
         return true;
     }
+#endif
     const QColor baseCol = mChatView ? mChatView->palette().color(QPalette::Base)
                                      : palette().color(QPalette::Window);
     return baseCol.lightness() < 128;

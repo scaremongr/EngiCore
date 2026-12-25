@@ -1,4 +1,5 @@
 #include "AiWordEditEngine.h"
+#include "AiOoxmlPackage.h"
 
 #include "AiToolCancellation.h"
 
@@ -379,7 +380,7 @@ bool AiWordEditEngine::applyBatchReplacements(const AiWordBatchReplaceRequest &r
         PartDomState st;
         st.partPath = partPath;
         st.partRole = partRole;
-        if (!st.dom.setContent(pkg.partBytes(partPath), QDomDocument::ParseOption::PreserveSpacingOnlyNodes)) {
+        if (!AiOoxmlPackage::setDomContentPreserveSpaces(st.dom, pkg.partBytes(partPath))) {
             resOut.error = QStringLiteral("Не удалось разобрать XML-часть '%1'.").arg(partPath);
             return false;
         }

@@ -5,6 +5,7 @@
 
 #include <QCryptographicHash>
 #include <QDir>
+#include <QDomDocument>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -766,4 +767,149 @@ bool AiOoxmlPackage::commitDraftToFile(const QString &destPath,
 
     reportOut.ok = true;
     return true;
+}
+
+#if QT_VERSION < QT_VERSION_CHECK(6, 5, 0)
+namespace {
+
+bool buildDomPreservingSpacesQt64(QXmlStreamReader &reader,
+                                  QDomDocument &dom,
+                                  QString *errorMsgOut,
+                                  int *errorLineOut,
+                                  int *errorColOut)
+{
+    dom = QDomDocument();
+    QList<QDomNode> stack;
+    bool hasRoot = false;
+    while (!reader.atEnd()) {
+        const auto token = reader.readNext();
+        switch (token) {
+        case QXmlStreamReader::StartElement: {
+            QDomElement elem = dom.createElement(reader.qualifiedName().toString());
+            for (const QXmlStreamNamespaceDeclaration &ns : reader.namespaceDeclarations()) {
+                const QString prefix = ns.prefix().toString();
+                const QString attrName = prefix.isEmpty()
+                                             ? QStringLiteral("xmlns")
+                                             : (QStringLiteral("xmlns:") + prefix);
+                elem.setAttribute(attrName, ns.namespaceUri().toString());
+            }
+            for (const QXmlStreamAttribute &attr : reader.attributes()) {
+                elem.setAttribute(attr.qualifiedName().toString(), attr.value().toString());
+            }
+            QDomNode inserted = stack.isEmpty() ? dom.appendChild(elem) : stack.last().appendChild(elem);
+            stack.append(inserted);
+            hasRoot = true;
+            break;
+        }
+        case QXmlStreamReader::EndElement:
+            if (!stack.isEmpty()) {
+                stack.removeLast();
+            }
+            break;
+        case QXmlStreamReader::Characters: {
+            const QString txt = reader.text().toString();
+            if (!txt.isEmpty() && !stack.isEmpty()) {
+                if (reader.isCDATA()) {
+                    stack.last().appendChild(dom.createCDATASection(txt));
+                } else {
+                    stack.last().appendChild(dom.createTextNode(txt));
+                }
+            }
+            break;
+        }
+        case QXmlStreamReader::Comment: {
+            QDomComment c = dom.createComment(reader.text().toString());
+            if (stack.isEmpty()) dom.appendChild(c); else stack.last().appendChild(c);
+            break;
+        }
+        case QXmlStreamReader::ProcessingInstruction: {
+            QDomProcessingInstruction pi = dom.createProcessingInstruction(
+                reader.processingInstructionTarget().toString(),
+                reader.processingInstructionData().toString());
+            if (stack.isEmpty()) dom.appendChild(pi); else stack.last().appendChild(pi);
+            break;
+        }
+        case QXmlStreamReader::EntityReference:
+            if (!stack.isEmpty()) {
+                stack.last().appendChild(dom.createEntityReference(reader.name().toString()));
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    if (reader.hasError()) {
+        if (errorMsgOut) *errorMsgOut = reader.errorString();
+        if (errorLineOut) *errorLineOut = int(reader.lineNumber());
+        if (errorColOut) *errorColOut = int(reader.columnNumber());
+        dom = QDomDocument();
+        return false;
+    }
+    if (!hasRoot) {
+        if (errorMsgOut) *errorMsgOut = QStringLiteral("Unexpected end of XML document.");
+        if (errorLineOut) *errorLineOut = int(reader.lineNumber());
+        if (errorColOut) *errorColOut = int(reader.columnNumber());
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+#endif
+
+bool AiOoxmlPackage::setDomContentPreserveSpaces(QDomDocument &dom,
+                                                 const QByteArray &xmlBytes,
+                                                 QString *errorMsgOut,
+                                                 int *errorLineOut,
+                                                 int *errorColOut)
+{
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    const auto res = dom.setContent(xmlBytes, QDomDocument::ParseOption::PreserveSpacingOnlyNodes);
+    if (!res) {
+        if (errorMsgOut) *errorMsgOut = res.errorMessage;
+        if (errorLineOut) *errorLineOut = res.errorLine;
+        if (errorColOut) *errorColOut = res.errorColumn;
+        return false;
+    }
+    return true;
+#else
+    QXmlStreamReader reader(xmlBytes);
+    reader.setNamespaceProcessing(false);
+    return buildDomPreservingSpacesQt64(reader, dom, errorMsgOut, errorLineOut, errorColOut);
+#endif
+}
+
+bool AiOoxmlPackage::setDomContentPreserveSpaces(QDomDocument &dom,
+                                                 const QString &xmlText,
+                                                 QString *errorMsgOut,
+                                                 int *errorLineOut,
+                                                 int *errorColOut)
+{
+    return setDomContentPreserveSpaces(dom, xmlText.toUtf8(), errorMsgOut, errorLineOut, errorColOut);
+}
+
+bool AiOoxmlPackage::setDomContentPreserveSpaces(QDomDocument &dom,
+                                                 QIODevice *device,
+                                                 QString *errorMsgOut,
+                                                 int *errorLineOut,
+                                                 int *errorColOut)
+{
+    if (!device) {
+        if (errorMsgOut) *errorMsgOut = QStringLiteral("Null XML device.");
+        return false;
+    }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    const auto res = dom.setContent(device, QDomDocument::ParseOption::PreserveSpacingOnlyNodes);
+    if (!res) {
+        if (errorMsgOut) *errorMsgOut = res.errorMessage;
+        if (errorLineOut) *errorLineOut = res.errorLine;
+        if (errorColOut) *errorColOut = res.errorColumn;
+        return false;
+    }
+    return true;
+#else
+    QXmlStreamReader reader(device);
+    reader.setNamespaceProcessing(false);
+    return buildDomPreservingSpacesQt64(reader, dom, errorMsgOut, errorLineOut, errorColOut);
+#endif
 }

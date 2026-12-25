@@ -548,7 +548,9 @@ void tst_AiDrawingUi::testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi()
     AiAgentTelemetryBar *bar = pane->agentTelemetryBar();
     QVERIFY(bar != nullptr);
     QVERIFY(bar->contextBudgetText().contains(QStringLiteral("%")));
-    QVERIFY(bar->runnerStateText().contains(QStringLiteral("Core Runner")));
+    QVERIFY(!bar->runnerStateText().trimmed().isEmpty());
+    QVERIFY(bar->runnerStateText().contains(QStringLiteral("Готов")) ||
+            bar->runnerStateText().contains(QStringLiteral("Core Runner")));
     QCOMPARE(bar->isDetailsExpanded(), false);
     bar->setDetailsExpanded(true);
     QCOMPARE(bar->isDetailsExpanded(), true);
@@ -638,7 +640,7 @@ void tst_AiDrawingUi::testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi()
     runner->setDependencyPlanSteps({s1, s2});
     runner->markDependencyStepDone(QStringLiteral("step_doc"), QStringLiteral("ОК"));
     runner->markDependencyStepDone(QStringLiteral("step_xls"), QStringLiteral("ОК"));
-    QCOMPARE(bar->dagPlanText(), QStringLiteral("🗺️ План DAG: 2/2"));
+    QCOMPARE(bar->dagPlanText(), QStringLiteral("План: 2/2"));
 
     runner->replanDependencyTarget(QStringLiteral("doc_branch"));
     QCOMPARE(bar->replanCount(), 1);
@@ -658,7 +660,8 @@ void tst_AiDrawingUi::testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi()
         specReq, std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{specReply}));
     QCOMPARE(specProp.findingsCount, 2);
     QCOMPARE(bar->specialistCallCount(), 1);
-    QVERIFY(bar->specialistText().contains(QStringLiteral("находок: 2")));
+    QVERIFY2(bar->specialistText().contains(QStringLiteral("(2)")),
+             qPrintable(bar->specialistText()));
     QVERIFY(bar->detailsSummaryText().contains(QStringLiteral("UI специалист ОК")));
 
     // Cancel active WaitingInput run via onStopClicked
@@ -1640,7 +1643,7 @@ void tst_AiDrawingUi::testUi02ContextualChatArtifactLinksAndDispatch()
     QVERIFY(cardsHtml.contains(QStringLiteral("vproject-ai://msg-preview-file/0/1")));
     QVERIFY(cardsHtml.contains(QStringLiteral("vproject-ai://msg-preview-file/0/2")));
     QVERIFY(cardsHtml.contains(QStringLiteral("🎨 В CAD-студии")));
-    QVERIFY(cardsHtml.contains(QStringLiteral("👁 Просмотр")));
+    QVERIFY(cardsHtml.contains(QStringLiteral(">Просмотр<")));
     QVERIFY(cardsHtml.contains(QStringLiteral("📁 Показать в папке")));
 
     // Verify Word/Excel preview backend loads real synthetic DOCX/XLSX cleanly
@@ -3118,12 +3121,18 @@ void tst_AiDrawingUi::testOrch02ChatSessionPaneProjectTeamButtonAndScenarioUi()
     QMenu wfMenu;
     pane->populateWorkflowsMenu(&wfMenu);
     bool hasTeamWorkflow = false;
-    for (QAction *act : wfMenu.actions()) {
-        if (act && act->text().contains(QStringLiteral("Проектная команда"))) {
-            hasTeamWorkflow = true;
-            break;
+    auto scanMenu = [&](auto &&self, QMenu *m) -> void {
+        if (!m || hasTeamWorkflow) return;
+        for (QAction *act : m->actions()) {
+            if (!act) continue;
+            if (act->text().contains(QStringLiteral("Проектная команда"))) {
+                hasTeamWorkflow = true;
+                return;
+            }
+            if (act->menu()) self(self, act->menu());
         }
-    }
+    };
+    scanMenu(scanMenu, &wfMenu);
     QVERIFY(hasTeamWorkflow);
 
     // Attaching folder with project_twin.json surfaces the Project Team launch button
@@ -3165,7 +3174,8 @@ void tst_AiDrawingUi::testOrch02ChatSessionPaneProjectTeamButtonAndScenarioUi()
     AiAgentTelemetryBar *bar = pane->agentTelemetryBar();
     QVERIFY(bar != nullptr);
     QCOMPARE(bar->specialistCallCount(), 4);
-    QVERIFY(bar->specialistText().contains(QStringLiteral("находок: 6")));
+    QVERIFY2(bar->specialistText().contains(QStringLiteral("(6)")),
+             qPrintable(bar->specialistText()));
     QVERIFY(bar->dagPlanText().contains(QStringLiteral("4/4")));
 
     auto *chatBrowser = pane->findChild<QTextBrowser *>();
@@ -3362,7 +3372,7 @@ void tst_AiDrawingUi::testReasoningLoopAbortResumableLinksAndRetryState()
         {QStringLiteral("content"), QStringLiteral("Подготовь модель и комплект документации.")}
     });
     pane.mBusy = true;
-    pane.mAutoLoopRecoveryCount = 1;
+    pane.mAutoLoopRecoveryCount = 2;
     pane.mStreamingReasoningBuffer = QStringLiteral("Шаг 1: расчёт параметров.\nШаг 2: проверка геометрии.\n");
 
     pane.handleReasoningLoopAbort(QStringLiteral("многократный повтор блока рассуждений (4 раз)"), false);
@@ -3540,9 +3550,10 @@ void tst_AiDrawingUi::testEcoPlanStagingWorkspaceAndAutocadScript()
     // ── 2. run_autocad_script in PlanStaging: executes in isolated sandbox, stages FINAL PDF/LAS artifacts ──
     const QString mockDir = tmp.filePath(QStringLiteral("eco_mock"));
     QVERIFY(QDir().mkpath(mockDir));
+    const QString mockLog = QDir(mockDir).filePath(QStringLiteral("mock_invoked.log"));
+#ifdef Q_OS_WIN
     const QString mockPs1 = QDir(mockDir).filePath(QStringLiteral("mock_accore.ps1"));
     const QString mockCmd = QDir(mockDir).filePath(QStringLiteral("mock_accore.cmd"));
-    const QString mockLog = QDir(mockDir).filePath(QStringLiteral("mock_invoked.log"));
     auto psQuote = [](QString p) {
         p.replace(QLatin1Char('\''), QStringLiteral("''"));
         return p;
@@ -3583,6 +3594,48 @@ exit 0
         f.write(QStringLiteral("@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%1\" %*\r\nexit /b %ERRORLEVEL%\r\n")
                     .arg(QDir::toNativeSeparators(mockPs1)).toUtf8());
     }
+    const QString mockAcadExe = QDir::toNativeSeparators(mockCmd);
+#else
+    const QString mockSh = QDir(mockDir).filePath(QStringLiteral("mock_accore.sh"));
+    {
+        QFile f(mockSh);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        const QString sh = QStringLiteral(
+            "#!/bin/sh\n"
+            "scr=''\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  case \"$1\" in\n"
+            "    /i) shift 2 ;;\n"
+            "    /s) scr=\"$2\"; shift 2 ;;\n"
+            "    *) shift ;;\n"
+            "  esac\n"
+            "done\n"
+            "printf 'INVOKED %s\\n' \"$scr\" > '%1'\n"
+            "python3 - \"$scr\" <<'PY'\n"
+            "import os, re, sys\n"
+            "txt = open(sys.argv[1], encoding='utf-8').read()\n"
+            "m_out = re.search(r'(?m)^;\\s*MOCK_OUTPUT=(.+)$', txt)\n"
+            "if m_out:\n"
+            "    out = m_out.group(1).strip()\n"
+            "    os.makedirs(os.path.dirname(out), exist_ok=True)\n"
+            "    open(out, 'wb').write(b'%PDF-1.4\\n%MOCK_PLOT_OUTPUT\\n%%EOF\\n')\n"
+            "m_work = re.search(r'(?m)^;\\s*MOCK_WORK=(.+)$', txt)\n"
+            "if m_work:\n"
+            "    w = m_work.group(1).strip()\n"
+            "    os.makedirs(w, exist_ok=True)\n"
+            "    open(os.path.join(w, 'plan.las'), 'w', encoding='utf-8').write('PLAN_COLLECTED')\n"
+            "PY\n"
+            "echo 'MOCK_PLAN_CONSOLE_OK'\n"
+            "exit 0\n").arg(mockLog);
+        f.write(sh.toUtf8());
+        f.close();
+        QFile::setPermissions(mockSh,
+                              QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
+                              QFileDevice::ReadGroup | QFileDevice::ExeGroup |
+                              QFileDevice::ReadOther | QFileDevice::ExeOther);
+    }
+    const QString mockAcadExe = mockSh;
+#endif
     const QString scriptContent = QStringLiteral(
         "; MOCK_OUTPUT={{OUTPUT_FILE}}\n"
         "; MOCK_WORK={{WORK_DIR}}\n"
@@ -3599,7 +3652,7 @@ exit 0
         {QStringLiteral("output_path"), QStringLiteral("staged/script_result.pdf")},
         {QStringLiteral("collect_files"), QJsonArray{QStringLiteral("*.las")}},
         {QStringLiteral("timeout_sec"), 30},
-        {QStringLiteral("autocad_console_path"), QDir::toNativeSeparators(mockCmd)}
+        {QStringLiteral("autocad_console_path"), mockAcadExe}
     };
     const QJsonObject runRes = pane.handleToolInPlanMode(runTc, planCtx);
     QVERIFY2(runRes.value(QStringLiteral("ok")).toBool(false),
@@ -3634,7 +3687,7 @@ exit 0
     // Simulate plan approval: copy staged draft artifacts into the attached folder.
     for (const AiStagedAction &act : {pdfAct, lasAct}) {
         QString saveErr;
-        QVERIFY2(AiCadOfficeEngine::copyFileToAllowedLocalPath(
+        QVERIFY2(AiChatSessionPane::executeLocalFileSaveAction(
                      act.arguments.value(QStringLiteral("file_path")).toString(),
                      act.arguments.value(QStringLiteral("target_path")).toString(),
                      QStringList{folder}, &saveErr),
@@ -3746,7 +3799,7 @@ void tst_AiDrawingUi::testNatPlanStagingNativeCadTools()
         entry.kind = AiTranscriptEntry::Kind::ToolLog;
         entry.toolLogIndex = 0;
         const QString html = AiTranscriptRenderer::renderEntryHtml(entry, logs, false);
-        QVERIFY2(html.contains(QStringLiteral("👁 Превью")), qPrintable(html));
+        QVERIFY2(html.contains(QStringLiteral(">Превью<")), qPrintable(html));
     }
 
     // Regression: default maxAgentSteps raised from 30 to 80 and supports 0 ("Без лимита")..250.

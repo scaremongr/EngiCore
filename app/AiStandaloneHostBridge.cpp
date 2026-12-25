@@ -62,7 +62,11 @@ bool AiStandaloneHostBridge::isEffectiveDarkTheme() const
 {
     if (mThemeMode == DarkTheme) return true;
     if (mThemeMode == LightTheme) return false;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
     return QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
+#else
+    return QGuiApplication::palette().color(QPalette::Window).lightness() < 128;
+#endif
 }
 
 void AiStandaloneHostBridge::setThemeMode(int mode)

@@ -30,6 +30,7 @@
 #include <winhttp.h>
 #else
 #include <QNetworkAccessManager>
+#include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #endif
@@ -52,8 +53,22 @@ struct AiLlmClient::CancelHandle {
         if (reqToClose) {
             WinHttpCloseHandle(static_cast<HINTERNET>(reqToClose));
         }
+#else
+        QPointer<QNetworkReply> rep;
+        {
+            QMutexLocker lock(&mutex);
+            rep = reply;
+            reply = nullptr;
+        }
+        if (rep) {
+            QMetaObject::invokeMethod(rep, "abort", Qt::QueuedConnection);
+        }
 #endif
     }
+
+#ifndef Q_OS_WIN
+    QPointer<QNetworkReply> reply;
+#endif
 
 #ifdef Q_OS_WIN
     bool attachRequest(HINTERNET req)
@@ -1297,12 +1312,117 @@ void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
     connect(worker, &QThread::finished, worker, &QObject::deleteLater);
     worker->start();
 #else
-    Q_UNUSED(attempt);
-    HttpResult out{false, 0, {}, "Unsupported platform", -1};
-    mBusy = false;
-    if (req->callback) {
-        req->callback(out);
+    if (req->body.isEmpty() && req->bodyBuilder) {
+        req->body = req->bodyBuilder();
+        req->bodyBuilder = nullptr;
     }
+    const QUrl url(req->url);
+    QNetworkRequest netReq(url);
+    netReq.setTransferTimeout(120000);
+    for (const auto &hdr : req->headers) {
+        netReq.setRawHeader(hdr.first.toUtf8(), hdr.second.toUtf8());
+    }
+
+    auto *nam = new QNetworkAccessManager(this);
+    const QString hostLower = url.host().toLower();
+    if (hostLower == QLatin1String("127.0.0.1") || hostLower == QLatin1String("localhost") ||
+        hostLower == QLatin1String("::1")) {
+        nam->setProxy(QNetworkProxy::NoProxy);
+    }
+
+    const QByteArray method = req->method.toUpper().toUtf8();
+    QNetworkReply *reply = nullptr;
+    if (method == "GET") {
+        reply = nam->get(netReq);
+    } else if (method == "POST") {
+        reply = nam->post(netReq, req->body);
+    } else if (method == "PUT") {
+        reply = nam->put(netReq, req->body);
+    } else if (method == "DELETE") {
+        reply = nam->deleteResource(netReq);
+    } else {
+        reply = nam->sendCustomRequest(netReq, method, req->body);
+    }
+
+    if (req->ignoreSslErrors) {
+        QObject::connect(reply, &QNetworkReply::sslErrors, reply, [reply](const QList<QSslError> &) {
+            reply->ignoreSslErrors();
+        });
+    }
+    {
+        QMutexLocker lock(&cancel->mutex);
+        cancel->reply = reply;
+    }
+
+    auto bodyBuf = std::make_shared<QByteArray>();
+    QObject::connect(reply, &QNetworkReply::readyRead, this, [reply, req, cancel, bodyBuf]() {
+        if (cancel->cancelled.load()) return;
+        const QByteArray chunk = reply->readAll();
+        if (chunk.isEmpty()) return;
+        bodyBuf->append(chunk);
+        if (req->onChunk) {
+            req->onChunk(chunk);
+        }
+    });
+
+    QPointer<AiLlmClient> self(this);
+    QObject::connect(reply, &QNetworkReply::finished, this, [self, nam, reply, req, attempt, cancel, bodyBuf]() {
+        const QByteArray tail = reply->readAll();
+        if (!tail.isEmpty()) {
+            bodyBuf->append(tail);
+            if (req->onChunk && !cancel->cancelled.load()) {
+                req->onChunk(tail);
+            }
+        }
+        if (req->onStreamEnd && !cancel->cancelled.load()) {
+            req->onStreamEnd();
+        }
+        const int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QNetworkReply::NetworkError netErr = reply->error();
+        const bool transportOk = (statusCode > 0) || (netErr == QNetworkReply::NoError);
+        const QString errStr = (netErr != QNetworkReply::NoError && !transportOk)
+                                   ? reply->errorString()
+                                   : QString();
+        int retryAfterSec = -1;
+        const QByteArray ra = reply->rawHeader("Retry-After").trimmed();
+        if (!ra.isEmpty()) {
+            bool ok = false;
+            const int secs = ra.toInt(&ok);
+            if (ok && secs >= 0) retryAfterSec = secs;
+        }
+        {
+            QMutexLocker lock(&cancel->mutex);
+            cancel->reply = nullptr;
+        }
+        reply->deleteLater();
+        nam->deleteLater();
+
+        if (!self || cancel->cancelled.load() || req->gen != self->mRequestGen) {
+            return;
+        }
+        if (self->mCancelHandle == cancel) {
+            self->mCancelHandle.reset();
+        }
+        HttpResult out{transportOk, statusCode, *bodyBuf, errStr, retryAfterSec};
+        if (attempt < req->maxRetries &&
+            out.transportOk &&
+            AiLlmClient::isTransientHttpError(out.statusCode, out.body)) {
+            const int delayMs = AiLlmClient::computeRetryDelayMs(attempt, out.statusCode, out.retryAfterSec, out.body);
+            const QString reason = extractShortProviderErrorReason(out.body);
+            self->mBusy = true;
+            self->mPendingRetryReq = req;
+            self->mPendingRetryAttempt = attempt + 1;
+            emit self->retryScheduled(attempt + 1, req->maxRetries, delayMs, out.statusCode, reason);
+            if (self->mRetryTimer && self->mRequestGen == req->gen) {
+                self->mRetryTimer->start(delayMs);
+            }
+            return;
+        }
+        self->mBusy = false;
+        if (req->callback) {
+            req->callback(out);
+        }
+    });
 #endif
 }
 
