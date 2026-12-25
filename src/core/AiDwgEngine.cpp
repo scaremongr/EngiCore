@@ -40,6 +40,14 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -838,10 +846,143 @@ public:
         stopUnlocked();
         return false;
 #else
-        Q_UNUSED(exePath);
-        Q_UNUSED(request);
-        Q_UNUSED(timeoutMs);
-        Q_UNUSED(outResponse);
+        const QFileInfo fi(exePath);
+        const QDateTime mtime = fi.lastModified();
+
+        if (!isRunningUnlocked() || m_exePath != exePath || m_exeMtime != mtime) {
+            stopUnlocked();
+            if (!startUnlocked(exePath, mtime)) {
+                return false;
+            }
+        }
+
+        const QString reqId = QUuid::createUuid().toString(QUuid::Id128).left(12);
+        QJsonObject payload = request;
+        payload.insert(QStringLiteral("id"), reqId);
+
+        QByteArray lineBytes = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+        lineBytes.append('\n');
+
+        QElapsedTimer timer;
+        timer.start();
+
+        const char *ptr = lineBytes.constData();
+        ssize_t remaining = static_cast<ssize_t>(lineBytes.size());
+        while (remaining > 0) {
+            if (AiToolCancellation::isCancelled()) {
+                outWasCancelled = true;
+                stopUnlocked();
+                return false;
+            }
+            if (timer.elapsed() >= timeoutMs) {
+                outTimedOut = true;
+                stopUnlocked();
+                return false;
+            }
+            if (!isRunningUnlocked()) {
+                drainStderrUnlocked();
+                stopUnlocked();
+                return false;
+            }
+            struct pollfd pfd{};
+            pfd.fd = m_fdStdinWrite;
+            pfd.events = POLLOUT;
+            const int pr = ::poll(&pfd, 1, 20);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                drainStderrUnlocked();
+                stopUnlocked();
+                return false;
+            }
+            if (pr == 0) continue;
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                drainStderrUnlocked();
+                stopUnlocked();
+                return false;
+            }
+            const ssize_t written = ::write(m_fdStdinWrite, ptr, static_cast<size_t>(std::min<ssize_t>(remaining, 16384)));
+            if (written < 0) {
+                if (errno == EINTR || errno == EAGAIN) continue;
+                drainStderrUnlocked();
+                stopUnlocked();
+                return false;
+            }
+            if (written == 0) {
+                drainStderrUnlocked();
+                stopUnlocked();
+                return false;
+            }
+            ptr += written;
+            remaining -= written;
+        }
+
+        char chunk[8192];
+        while (timer.elapsed() < timeoutMs) {
+            if (AiToolCancellation::isCancelled()) {
+                outWasCancelled = true;
+                stopUnlocked();
+                return false;
+            }
+            drainStderrUnlocked();
+
+            int nlIdx = -1;
+            while ((nlIdx = m_readBuf.indexOf('\n')) >= 0) {
+                QByteArray rawLine = m_readBuf.left(nlIdx).trimmed();
+                m_readBuf.remove(0, nlIdx + 1);
+                if (rawLine.isEmpty()) continue;
+
+                QJsonParseError perr;
+                const QJsonDocument doc = QJsonDocument::fromJson(rawLine, &perr);
+                if (perr.error != QJsonParseError::NoError || !doc.isObject()) {
+                    stopUnlocked();
+                    return false;
+                }
+                const QJsonObject obj = doc.object();
+                if (!obj.value(QStringLiteral("id")).toString().isEmpty() &&
+                    obj.value(QStringLiteral("id")).toString() != reqId) {
+                    continue;
+                }
+                outResponse = obj;
+                return true;
+            }
+
+            const qint64 leftMs = std::max<qint64>(1, timeoutMs - timer.elapsed());
+            const int waitSlice = static_cast<int>(std::min<qint64>(leftMs, 20));
+            struct pollfd pfds[2]{};
+            pfds[0].fd = m_fdStdoutRead;
+            pfds[0].events = POLLIN;
+            pfds[1].fd = m_fdStderrRead;
+            pfds[1].events = POLLIN;
+            const nfds_t nfds = (m_fdStderrRead >= 0) ? 2 : 1;
+            const int pr = ::poll(pfds, nfds, waitSlice);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                stopUnlocked();
+                return false;
+            }
+            if (pr > 0 && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+                const ssize_t n = ::read(m_fdStdoutRead, chunk, sizeof(chunk));
+                if (n > 0) {
+                    m_readBuf.append(chunk, static_cast<int>(n));
+                } else if (n == 0) {
+                    drainStderrUnlocked();
+                    stopUnlocked();
+                    return false;
+                } else if (errno != EAGAIN && errno != EINTR) {
+                    drainStderrUnlocked();
+                    stopUnlocked();
+                    return false;
+                }
+            }
+            if (pr == 0 && !isRunningUnlocked()) {
+                drainStderrUnlocked();
+                stopUnlocked();
+                return false;
+            }
+        }
+
+        outTimedOut = true;
+        stopUnlocked();
         return false;
 #endif
     }
@@ -997,7 +1138,144 @@ private:
     HANDLE m_hStderrRead = nullptr;
     HANDLE m_hJob = nullptr;
 #else
-    void stopUnlocked() {}
+    bool isRunningUnlocked() const
+    {
+        if (m_pid <= 0) return false;
+        int status = 0;
+        const pid_t r = ::waitpid(m_pid, &status, WNOHANG);
+        return r == 0;
+    }
+
+    void drainStderrUnlocked()
+    {
+        if (m_fdStderrRead < 0) return;
+        char buf[2048];
+        for (;;) {
+            const ssize_t got = ::read(m_fdStderrRead, buf, sizeof(buf));
+            if (got <= 0) break;
+            m_lastStderr.append(buf, static_cast<int>(got));
+            if (m_lastStderr.size() > 4096) {
+                m_lastStderr = m_lastStderr.right(4096);
+            }
+        }
+    }
+
+    static void setNonBlocking(int fd)
+    {
+        const int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) {
+            ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        }
+    }
+
+    bool startUnlocked(const QString &exePath, const QDateTime &mtime)
+    {
+        int stdinPipe[2] = {-1, -1};
+        int stdoutPipe[2] = {-1, -1};
+        int stderrPipe[2] = {-1, -1};
+        if (::pipe(stdinPipe) != 0) return false;
+        if (::pipe(stdoutPipe) != 0) {
+            ::close(stdinPipe[0]);
+            ::close(stdinPipe[1]);
+            return false;
+        }
+        const bool hasStderr = (::pipe(stderrPipe) == 0);
+
+        const QByteArray exeBytes = QFile::encodeName(exePath);
+        const pid_t pid = ::fork();
+        if (pid < 0) {
+            ::close(stdinPipe[0]);
+            ::close(stdinPipe[1]);
+            ::close(stdoutPipe[0]);
+            ::close(stdoutPipe[1]);
+            if (hasStderr) {
+                ::close(stderrPipe[0]);
+                ::close(stderrPipe[1]);
+            }
+            return false;
+        }
+        if (pid == 0) {
+            ::dup2(stdinPipe[0], STDIN_FILENO);
+            ::dup2(stdoutPipe[1], STDOUT_FILENO);
+            if (hasStderr) {
+                ::dup2(stderrPipe[1], STDERR_FILENO);
+            } else {
+                ::dup2(stdoutPipe[1], STDERR_FILENO);
+            }
+            ::close(stdinPipe[0]);
+            ::close(stdinPipe[1]);
+            ::close(stdoutPipe[0]);
+            ::close(stdoutPipe[1]);
+            if (hasStderr) {
+                ::close(stderrPipe[0]);
+                ::close(stderrPipe[1]);
+            }
+            char arg0[] = "--server";
+            char *argv[] = { const_cast<char *>(exeBytes.constData()), arg0, nullptr };
+            ::execvp(exeBytes.constData(), argv);
+            ::_exit(127);
+        }
+
+        ::close(stdinPipe[0]);
+        ::close(stdoutPipe[1]);
+        if (hasStderr) ::close(stderrPipe[1]);
+
+        setNonBlocking(stdinPipe[1]);
+        setNonBlocking(stdoutPipe[0]);
+        if (hasStderr) setNonBlocking(stderrPipe[0]);
+
+        m_pid = pid;
+        m_fdStdinWrite = stdinPipe[1];
+        m_fdStdoutRead = stdoutPipe[0];
+        m_fdStderrRead = hasStderr ? stderrPipe[0] : -1;
+        m_exePath = exePath;
+        m_exeMtime = mtime;
+        m_readBuf.clear();
+        m_lastStderr.clear();
+        return true;
+    }
+
+    void stopUnlocked()
+    {
+        if (m_fdStdinWrite >= 0) {
+            const char *bye = "{\"op\":\"shutdown\"}\n";
+            const ssize_t ignored = ::write(m_fdStdinWrite, bye, strlen(bye));
+            Q_UNUSED(ignored);
+            ::close(m_fdStdinWrite);
+            m_fdStdinWrite = -1;
+        }
+        if (m_fdStdoutRead >= 0) {
+            ::close(m_fdStdoutRead);
+            m_fdStdoutRead = -1;
+        }
+        if (m_fdStderrRead >= 0) {
+            drainStderrUnlocked();
+            ::close(m_fdStderrRead);
+            m_fdStderrRead = -1;
+        }
+        if (m_pid > 0) {
+            int status = 0;
+            bool exited = false;
+            for (int i = 0; i < 20; ++i) {
+                if (::waitpid(m_pid, &status, WNOHANG) == m_pid) {
+                    exited = true;
+                    break;
+                }
+                QThread::msleep(20);
+            }
+            if (!exited) {
+                ::kill(m_pid, SIGKILL);
+                ::waitpid(m_pid, &status, 0);
+            }
+            m_pid = -1;
+        }
+        m_readBuf.clear();
+    }
+
+    pid_t m_pid = -1;
+    int m_fdStdinWrite = -1;
+    int m_fdStdoutRead = -1;
+    int m_fdStderrRead = -1;
 #endif
 
     QMutex m_mutex;
@@ -3455,6 +3733,44 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
         return autoDimensionDwg(adArgs);
     }
 
+    // W3-09: stateful edit session actions (checkpoint/undo/redo/session_history/close)
+    const QString sessionId = args.value(QStringLiteral("session_id")).toString().trimmed();
+    QString sessionAction = args.value(QStringLiteral("session_action")).toString().trimmed().toLower();
+    if (sessionAction.isEmpty() && !sessionId.isEmpty() &&
+        (topAction == QStringLiteral("checkpoint") || topAction == QStringLiteral("undo") ||
+         topAction == QStringLiteral("redo") || topAction == QStringLiteral("session_history") ||
+         topAction == QStringLiteral("history") || topAction == QStringLiteral("close") ||
+         topAction == QStringLiteral("session_close"))) {
+        sessionAction = topAction;
+    }
+    const bool isReadOnlySessionAction = !sessionId.isEmpty() &&
+        (sessionAction == QStringLiteral("checkpoint") ||
+         sessionAction == QStringLiteral("session_history") ||
+         sessionAction == QStringLiteral("history") ||
+         sessionAction == QStringLiteral("close") ||
+         sessionAction == QStringLiteral("session_close"));
+    const bool isUndoRedoAction = !sessionId.isEmpty() &&
+        (sessionAction == QStringLiteral("undo") || sessionAction == QStringLiteral("redo"));
+    if (isReadOnlySessionAction) {
+        QJsonObject sessReq{
+            {QStringLiteral("op"), QStringLiteral("modify_geometry")},
+            {QStringLiteral("session_id"), sessionId},
+            {QStringLiteral("session_action"), sessionAction}
+        };
+        if (args.contains(QStringLiteral("checkpoint_label"))) {
+            sessReq.insert(QStringLiteral("checkpoint_label"), args.value(QStringLiteral("checkpoint_label")));
+        }
+        const QString rawFile = args.value(QStringLiteral("file_path")).toString().trimmed();
+        if (!rawFile.isEmpty()) {
+            sessReq.insert(QStringLiteral("file_path"), QDir::toNativeSeparators(rawFile));
+        }
+        if (args.contains(QStringLiteral("allow_proxy_save"))) {
+            sessReq.insert(QStringLiteral("allow_proxy_save"), args.value(QStringLiteral("allow_proxy_save")));
+        }
+        forwardBoundaryArgsToDwgCore(args, sessReq);
+        return runDwgCore(sessReq, 60000);
+    }
+
     if (operations.isEmpty() && !inlineScript.isEmpty()) {
         operations.append(QJsonObject{
             {QStringLiteral("action"), QStringLiteral("run_script")},
@@ -3462,7 +3778,7 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
             {QStringLiteral("layout"), args.value(QStringLiteral("layout")).toString()}
         });
     }
-    if (operations.isEmpty()) {
+    if (operations.isEmpty() && !isUndoRedoAction) {
         return makeError(QStringLiteral("Укажите непустой массив operations (или параметр cad_script) для геометрической правки чертежа."));
     }
 
@@ -3520,6 +3836,15 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
         {QStringLiteral("auto_resolve_overlaps"), args.value(QStringLiteral("auto_resolve_overlaps")).toBool(false)},
         {QStringLiteral("operations"), operations}
     };
+    if (!sessionId.isEmpty()) {
+        modReq.insert(QStringLiteral("session_id"), sessionId);
+        if (!sessionAction.isEmpty()) {
+            modReq.insert(QStringLiteral("session_action"), sessionAction);
+        }
+        if (args.contains(QStringLiteral("checkpoint_label"))) {
+            modReq.insert(QStringLiteral("checkpoint_label"), args.value(QStringLiteral("checkpoint_label")));
+        }
+    }
     if (args.contains(QStringLiteral("xref_map"))) modReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
     if (args.contains(QStringLiteral("datums"))) modReq.insert(QStringLiteral("datums"), args.value(QStringLiteral("datums")));
     if (args.contains(QStringLiteral("strict_anchors"))) modReq.insert(QStringLiteral("strict_anchors"), args.value(QStringLiteral("strict_anchors")));

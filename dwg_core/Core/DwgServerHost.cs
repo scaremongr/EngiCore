@@ -46,7 +46,7 @@ namespace AiDwgCore.Core
             "modify_geometry", "diff_drawings", "batch", "dynamic_snaps",
             "native_edit_2d", "plot_style_ctb_stb", "etransmit_package",
             "manage_tables_purge", "extract_data", "wblock_export", "cad_patterns",
-            "compare_pdf", "verify_corpus"
+            "compare_pdf", "verify_corpus", "session_edit"
         };
 
         public static JObject BuildCapabilitiesPayload()
@@ -129,6 +129,7 @@ namespace AiDwgCore.Core
                     else if (op == "cache_clear")
                     {
                         cache.Clear();
+                        AiDwgCore.Spatial.SpatialIndexer.ClearCache();
                         response = new JObject
                         {
                             ["ok"] = true,

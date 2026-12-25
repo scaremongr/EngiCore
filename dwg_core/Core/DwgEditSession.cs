@@ -45,6 +45,7 @@ namespace AiDwgCore.Core
         private readonly Stack<byte[]> _undoStack = new Stack<byte[]>();
         private readonly Stack<byte[]> _redoStack = new Stack<byte[]>();
         private readonly List<SessionJournalEntry> _journal = new List<SessionJournalEntry>();
+        private readonly List<JObject> _checkpoints = new List<JObject>();
         private byte[] _currentSnapshot;
 
         public string SourcePath { get; private set; }
@@ -57,6 +58,7 @@ namespace AiDwgCore.Core
         public int UndoCount => _undoStack.Count;
         public int RedoCount => _redoStack.Count;
         public IReadOnlyList<SessionJournalEntry> Journal => _journal;
+        public IReadOnlyList<JObject> Checkpoints => _checkpoints;
 
         private DwgEditSession() { }
 
@@ -92,7 +94,67 @@ namespace AiDwgCore.Core
             return session;
         }
 
+        public JObject Checkpoint(string label = null)
+        {
+            string lbl = string.IsNullOrWhiteSpace(label) ? ("cp_" + (_checkpoints.Count + 1)) : label.Trim();
+            var cp = new JObject
+            {
+                ["label"] = lbl,
+                ["sha256"] = CurrentSha256,
+                ["undo_depth"] = _undoStack.Count,
+                ["journal_index"] = _journal.Count,
+                ["timestamp_utc"] = DateTime.UtcNow.ToString("o")
+            };
+            _checkpoints.Add(cp);
+            _journal.Add(new SessionJournalEntry
+            {
+                Index = _journal.Count,
+                Actions = new List<string> { "checkpoint" },
+                Summary = "checkpoint: " + lbl,
+                BeforeSha256 = CurrentSha256,
+                AfterSha256 = CurrentSha256,
+                TimestampUtc = DateTime.UtcNow
+            });
+            return cp;
+        }
+
+        public JObject BuildHistoryJson(string sessionId = null)
+        {
+            var jArr = new JArray();
+            foreach (var e in _journal)
+            {
+                jArr.Add(new JObject
+                {
+                    ["index"] = e.Index,
+                    ["actions"] = new JArray(e.Actions),
+                    ["summary"] = e.Summary ?? "",
+                    ["before_sha256"] = e.BeforeSha256 ?? "",
+                    ["after_sha256"] = e.AfterSha256 ?? "",
+                    ["affected_handles"] = new JArray(e.AffectedHandles),
+                    ["timestamp_utc"] = e.TimestampUtc.ToString("o")
+                });
+            }
+            return new JObject
+            {
+                ["session_id"] = sessionId ?? "",
+                ["source_path"] = SourcePath ?? "",
+                ["base_sha256"] = BaseSha256 ?? "",
+                ["current_sha256"] = CurrentSha256 ?? "",
+                ["can_undo"] = CanUndo,
+                ["can_redo"] = CanRedo,
+                ["undo_count"] = UndoCount,
+                ["redo_count"] = RedoCount,
+                ["checkpoints"] = new JArray(_checkpoints),
+                ["history"] = jArr
+            };
+        }
+
         public SessionBatchResult ApplyBatch(JArray operations, CancellationToken ct = default)
+        {
+            return ApplyBatch(operations, defaultScale: 0.0, reqContext: null, ct: ct);
+        }
+
+        public SessionBatchResult ApplyBatch(JArray operations, double defaultScale, JObject reqContext, CancellationToken ct = default)
         {
             if (operations == null || operations.Count == 0)
             {
@@ -121,7 +183,7 @@ namespace AiDwgCore.Core
                 CadDocument workingDoc = DeserializeFromBytes(_currentSnapshot);
                 var warnings = new List<string>();
                 JObject summary = DwgGeometryModifier.ApplyOperationsToDocument(
-                    workingDoc, operations, defaultScale: 0.0, ct: ct, warnings: warnings);
+                    workingDoc, operations, defaultScale: defaultScale, ct: ct, warnings: warnings);
 
                 if (summary.Value<bool>("no_effective_changes"))
                 {
@@ -336,6 +398,198 @@ namespace AiDwgCore.Core
             if (bytes == null || bytes.Length == 0) return "";
             using (var sha = SHA256.Create())
                 return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
+        }
+    }
+
+    /// <summary>
+    /// Thread-safe bounded LRU store of active DwgEditSession instances keyed by session_id (W3-09).
+    /// Supports checkpoint, undo, redo, session_history, close, and stateful operations batches.
+    /// </summary>
+    internal static class DwgEditSessionStore
+    {
+        private const int MaxSessions = 16;
+        private static readonly object Gate = new object();
+        private static readonly Dictionary<string, DwgEditSession> Sessions =
+            new Dictionary<string, DwgEditSession>(StringComparer.Ordinal);
+        private static readonly LinkedList<string> LruOrder = new LinkedList<string>();
+
+        public static void Clear()
+        {
+            lock (Gate)
+            {
+                Sessions.Clear();
+                LruOrder.Clear();
+            }
+        }
+
+        private static void TouchUnlocked(string id)
+        {
+            LruOrder.Remove(id);
+            LruOrder.AddFirst(id);
+        }
+
+        private static DwgEditSession GetOrOpen(string sessionId, string filePath, bool allowProxySave, out bool created)
+        {
+            created = false;
+            lock (Gate)
+            {
+                DwgEditSession existing;
+                if (Sessions.TryGetValue(sessionId, out existing))
+                {
+                    TouchUnlocked(sessionId);
+                    return existing;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(filePath))
+                throw new ArgumentException("Сессия '" + sessionId + "' не найдена; укажите file_path для открытия новой сессии.");
+
+            var opened = DwgEditSession.Open(filePath, allowProxySave);
+            lock (Gate)
+            {
+                DwgEditSession race;
+                if (Sessions.TryGetValue(sessionId, out race))
+                {
+                    TouchUnlocked(sessionId);
+                    return race;
+                }
+                while (Sessions.Count >= MaxSessions && LruOrder.Last != null)
+                {
+                    string evict = LruOrder.Last.Value;
+                    LruOrder.RemoveLast();
+                    Sessions.Remove(evict);
+                }
+                Sessions[sessionId] = opened;
+                LruOrder.AddFirst(sessionId);
+                created = true;
+                return opened;
+            }
+        }
+
+        public static JObject HandleModifyRequest(JObject req)
+        {
+            string sessionId = (req.Value<string>("session_id") ?? "").Trim();
+            string sessionAction = (req.Value<string>("session_action") ?? req.Value<string>("action") ?? "").Trim().ToLowerInvariant();
+            string filePath = (req.Value<string>("file_path") ?? "").Trim();
+            string outPath = (req.Value<string>("output_path") ?? "").Trim();
+            bool allowProxySave = req.Value<bool?>("allow_proxy_save") ?? false;
+            bool overwriteExisting = req.Value<bool?>("overwrite_existing") ?? true;
+
+            if (sessionAction == "close" || sessionAction == "session_close")
+            {
+                bool removed;
+                lock (Gate)
+                {
+                    removed = Sessions.Remove(sessionId);
+                    LruOrder.Remove(sessionId);
+                }
+                return new JObject
+                {
+                    ["session_id"] = sessionId,
+                    ["session_action"] = "close",
+                    ["closed"] = removed,
+                    ["saved"] = false
+                };
+            }
+
+            bool created;
+            var session = GetOrOpen(sessionId, filePath, allowProxySave, out created);
+
+            if (sessionAction == "checkpoint")
+            {
+                string label = req.Value<string>("checkpoint_label") ?? req.Value<string>("label");
+                JObject cp;
+                JObject hist;
+                lock (Gate)
+                {
+                    cp = session.Checkpoint(label);
+                    hist = session.BuildHistoryJson(sessionId);
+                }
+                hist["session_action"] = "checkpoint";
+                hist["checkpoint"] = cp;
+                hist["saved"] = false;
+                hist["session_created"] = created;
+                return hist;
+            }
+
+            if (sessionAction == "session_history" || sessionAction == "history")
+            {
+                JObject hist;
+                lock (Gate)
+                {
+                    hist = session.BuildHistoryJson(sessionId);
+                }
+                hist["session_action"] = "session_history";
+                hist["saved"] = false;
+                hist["session_created"] = created;
+                return hist;
+            }
+
+            if (sessionAction == "undo" || sessionAction == "redo")
+            {
+                bool ok;
+                JObject hist;
+                string exported = "";
+                lock (Gate)
+                {
+                    ok = (sessionAction == "undo") ? session.Undo() : session.Redo();
+                    if (!ok)
+                    {
+                        throw new InvalidOperationException(
+                            sessionAction == "undo"
+                                ? "Нечего откатывать: стек undo сессии '" + sessionId + "' пуст."
+                                : "Нечего повторять: стек redo сессии '" + sessionId + "' пуст.");
+                    }
+                    if (!string.IsNullOrEmpty(outPath))
+                    {
+                        exported = session.ExportPreviewDraft(outPath, overwriteExisting);
+                        AiDwgCore.Spatial.SpatialIndexer.ClearCache();
+                    }
+                    hist = session.BuildHistoryJson(sessionId);
+                }
+                hist["session_action"] = sessionAction;
+                hist["ok"] = true;
+                hist["saved"] = !string.IsNullOrEmpty(exported);
+                if (!string.IsNullOrEmpty(exported))
+                    hist["output_path"] = exported;
+                return hist;
+            }
+
+            var ops = req["operations"] as JArray;
+            if (ops == null || ops.Count == 0)
+            {
+                throw new ArgumentException("Укажите operations или session_action ('checkpoint'|'undo'|'redo'|'session_history'|'close').");
+            }
+
+            double defaultScale = GostStandards.ParseScaleDenominator(req["scale"], 0.0);
+            SessionBatchResult batch;
+            string savedPath = "";
+            JObject history;
+            lock (Gate)
+            {
+                batch = session.ApplyBatch(ops, defaultScale, req, CancellationToken.None);
+                if (!batch.Success)
+                    throw new InvalidOperationException(batch.Error);
+                if (!batch.NoEffectiveChanges && !string.IsNullOrEmpty(outPath))
+                {
+                    savedPath = session.ExportPreviewDraft(outPath, overwriteExisting);
+                    AiDwgCore.Spatial.SpatialIndexer.ClearCache();
+                }
+                history = session.BuildHistoryJson(sessionId);
+            }
+
+            var res = batch.Summary != null ? (JObject)batch.Summary.DeepClone() : new JObject();
+            res["session_id"] = sessionId;
+            res["session_created"] = created;
+            res["current_sha256"] = batch.StateSha256;
+            res["undo_count"] = history["undo_count"];
+            res["redo_count"] = history["redo_count"];
+            res["can_undo"] = history["can_undo"];
+            res["can_redo"] = history["can_redo"];
+            res["saved"] = !string.IsNullOrEmpty(savedPath);
+            if (!string.IsNullOrEmpty(savedPath))
+                res["output_path"] = savedPath;
+            return res;
         }
     }
 }

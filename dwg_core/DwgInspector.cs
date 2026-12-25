@@ -335,6 +335,8 @@ namespace AiDwgCore
             var blocksArr = new JArray();
             foreach (var g in sortedGroups.Take(maxBlocks))
             {
+                bool capHandles = (view == "chat") && g.Handles.Count > 25;
+                var handlesOut = capHandles ? g.Handles.Take(25) : g.Handles;
                 blocksArr.Add(new JObject
                 {
                     ["name"] = g.Name,
@@ -347,7 +349,9 @@ namespace AiDwgCore
                     ["xref_name"] = g.XrefName,
                     ["source_file"] = g.SourceFile,
                     ["count"] = g.Count,
-                    ["insert_handles"] = new JArray(g.Handles)
+                    ["total_count"] = g.Count,
+                    ["handles_truncated"] = capHandles,
+                    ["insert_handles"] = new JArray(handlesOut)
                 });
             }
 
@@ -491,6 +495,7 @@ namespace AiDwgCore
             var tablesArr = new JArray();
             var overriddenDimsArr = new JArray();
 
+            var modelExtents = AiDwgCore.Spatial.Box2D.Empty;
             int totalEntities = 0;
             int totalTexts = 0;
             int totalDims = 0;
@@ -522,6 +527,12 @@ namespace AiDwgCore
                         layerName.IndexOf(filterLayer, StringComparison.OrdinalIgnoreCase) < 0)
                         continue;
 
+                    if (!lay.IsPaperSpace)
+                    {
+                        var eb = AiDwgCore.Spatial.GeometryMath2D.ComputeEntityBounds(ent, AiDwgCore.Spatial.Xform2D.Identity, 0);
+                        if (eb.IsValid) modelExtents.Include(eb);
+                    }
+
                     totalEntities++;
                     layEntities++;
                     layerEntityCounts[layerName] = layerEntityCounts.TryGetValue(layerName, out var c) ? c + 1 : 1;
@@ -542,15 +553,27 @@ namespace AiDwgCore
                                     rowCells.Add(cellTxt);
                                 rowsOut.Add(rowCells);
                             }
+                            double tx = Math.Round(tbl.InsertPoint.X, 2);
+                            double ty = Math.Round(tbl.InsertPoint.Y, 2);
                             var tblJson = new JObject
                             {
                                 ["handle"] = DwgHelpers.FormatHandle(tbl.Handle),
                                 ["layout"] = lay.Name,
                                 ["layer"] = layerName,
+                                ["x"] = tx,
+                                ["y"] = ty,
+                                ["pos"] = new JArray(tx, ty),
                                 ["row_count"] = Math.Max(tbl.Rows?.Count ?? 0, extractedRows.Count),
                                 ["col_count"] = maxCols,
                                 ["rows"] = rowsOut
                             };
+                            var tb = AiDwgCore.Spatial.GeometryMath2D.ComputeEntityBounds(tbl, AiDwgCore.Spatial.Xform2D.Identity, 0);
+                            if (tb.IsValid)
+                            {
+                                tblJson["bbox"] = new JArray(
+                                    Math.Round(tb.MinX, 2), Math.Round(tb.MinY, 2),
+                                    Math.Round(tb.MaxX, 2), Math.Round(tb.MaxY, 2));
+                            }
                             if (!string.IsNullOrEmpty(tblTitle))
                                 tblJson["title"] = tblTitle;
                             tablesArr.Add(tblJson);
@@ -612,12 +635,17 @@ namespace AiDwgCore
                         var txt = DwgHelpers.GetMTextPlain(mt);
                         if (!string.IsNullOrWhiteSpace(txt) && MatchesQuery(txt) && textsArr.Count < maxTexts)
                         {
+                            double mx = Math.Round(mt.InsertPoint.X, 2);
+                            double my = Math.Round(mt.InsertPoint.Y, 2);
                             textsArr.Add(new JObject
                             {
                                 ["handle"] = DwgHelpers.FormatHandle(mt.Handle),
                                 ["type"] = "MTEXT",
                                 ["layout"] = lay.Name,
                                 ["layer"] = layerName,
+                                ["x"] = mx,
+                                ["y"] = my,
+                                ["pos"] = new JArray(mx, my),
                                 ["height"] = Math.Round(mt.Height, 2),
                                 ["text"] = txt
                             });
@@ -630,12 +658,17 @@ namespace AiDwgCore
                         var txt = (te.Value ?? "").Trim();
                         if (!string.IsNullOrWhiteSpace(txt) && MatchesQuery(txt) && textsArr.Count < maxTexts)
                         {
+                            double tx = Math.Round(te.InsertPoint.X, 2);
+                            double ty = Math.Round(te.InsertPoint.Y, 2);
                             textsArr.Add(new JObject
                             {
                                 ["handle"] = DwgHelpers.FormatHandle(te.Handle),
                                 ["type"] = "TEXT",
                                 ["layout"] = lay.Name,
                                 ["layer"] = layerName,
+                                ["x"] = tx,
+                                ["y"] = ty,
+                                ["pos"] = new JArray(tx, ty),
                                 ["height"] = Math.Round(te.Height, 2),
                                 ["text"] = txt
                             });
@@ -647,11 +680,38 @@ namespace AiDwgCore
                         var txt = DwgHelpers.CleanMText(ml.ContextData?.TextLabel ?? "");
                         if (!string.IsNullOrWhiteSpace(txt) && MatchesQuery(txt) && mleadersArr.Count < 150)
                         {
+                            double lx = 0.0, ly = 0.0;
+                            bool hasLoc = false;
+                            if (ml.ContextData != null)
+                            {
+                                var tl = ml.ContextData.TextLocation;
+                                if (!double.IsNaN(tl.X) && !double.IsNaN(tl.Y) &&
+                                    (Math.Abs(tl.X) > 1e-6 || Math.Abs(tl.Y) > 1e-6))
+                                {
+                                    lx = tl.X;
+                                    ly = tl.Y;
+                                    hasLoc = true;
+                                }
+                            }
+                            if (!hasLoc)
+                            {
+                                var mb = AiDwgCore.Spatial.GeometryMath2D.ComputeEntityBounds(ml, AiDwgCore.Spatial.Xform2D.Identity, 0);
+                                if (mb.IsValid)
+                                {
+                                    lx = mb.Center.X;
+                                    ly = mb.Center.Y;
+                                }
+                            }
+                            double rlx = Math.Round(lx, 2);
+                            double rly = Math.Round(ly, 2);
                             mleadersArr.Add(new JObject
                             {
                                 ["handle"] = DwgHelpers.FormatHandle(ml.Handle),
                                 ["layout"] = lay.Name,
                                 ["layer"] = layerName,
+                                ["x"] = rlx,
+                                ["y"] = rly,
+                                ["pos"] = new JArray(rlx, rly),
                                 ["text"] = txt
                             });
                         }
@@ -865,6 +925,74 @@ namespace AiDwgCore
                 blocksSummary.Add(bo);
             }
 
+            bool explicitChatView = string.Equals((req.Value<string>("view") ?? "").Trim(), "chat", StringComparison.OrdinalIgnoreCase);
+            bool xrefLayersGrouped = false;
+            var xrefLayersSummary = new JArray();
+            var layersOut = layersArr;
+            if (explicitChatView && xrefLayersCount > 25)
+            {
+                xrefLayersGrouped = true;
+                layersOut = new JArray();
+                var groupedXref = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                foreach (var lObj in layersArr.OfType<JObject>())
+                {
+                    if (lObj.Value<bool>("is_xref_layer"))
+                    {
+                        string xn = lObj.Value<string>("xref_name") ?? "";
+                        if (string.IsNullOrEmpty(xn))
+                        {
+                            string nm = lObj.Value<string>("name") ?? "";
+                            int bar = nm.IndexOf('|');
+                            xn = bar > 0 ? nm.Substring(0, bar) : "XRef";
+                        }
+                        List<string> lst;
+                        if (!groupedXref.TryGetValue(xn, out lst))
+                        {
+                            lst = new List<string>();
+                            groupedXref[xn] = lst;
+                        }
+                        lst.Add(lObj.Value<string>("name") ?? "");
+                    }
+                    else
+                    {
+                        layersOut.Add(lObj);
+                    }
+                }
+                foreach (var kv in groupedXref.OrderByDescending(k => k.Value.Count).ThenBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
+                {
+                    xrefLayersSummary.Add(new JObject
+                    {
+                        ["xref_name"] = kv.Key,
+                        ["layer_count"] = kv.Value.Count,
+                        ["sample_layers"] = new JArray(kv.Value.Take(5))
+                    });
+                }
+            }
+
+            JArray attrBlocksOut = attributedBlocks;
+            bool attrDeduped = false;
+            if (explicitChatView && structured["block_inserts"] is JArray biArr && biArr.Count > 0 && attributedBlocks.Count > 0)
+            {
+                var emittedHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var bi in biArr.OfType<JObject>())
+                {
+                    string h = (bi.Value<string>("handle") ?? "").Trim();
+                    if (!string.IsNullOrEmpty(h)) emittedHandles.Add(h);
+                }
+                var remainingAttr = new JArray();
+                foreach (var ab in attributedBlocks.OfType<JObject>())
+                {
+                    string h = (ab.Value<string>("handle") ?? "").Trim();
+                    if (!string.IsNullOrEmpty(h) && emittedHandles.Contains(h))
+                    {
+                        attrDeduped = true;
+                        continue;
+                    }
+                    remainingAttr.Add(ab);
+                }
+                attrBlocksOut = remainingAttr;
+            }
+
             var res = new JObject
             {
                 ["schema_version"] = structured["schema_version"],
@@ -891,7 +1019,7 @@ namespace AiDwgCore
                 ["layouts"] = layoutsJson,
                 ["layers_count"] = layersArr.Count,
                 ["xref_layers_count"] = xrefLayersCount,
-                ["layers"] = layersArr,
+                ["layers"] = layersOut,
                 ["xrefs"] = xrefsArr,
                 ["blocks"] = structured["blocks"],
                 ["blocks_total_groups"] = structured["blocks_total_groups"],
@@ -904,7 +1032,8 @@ namespace AiDwgCore
                 ["limits"] = structured["limits"],
                 ["completeness"] = structured["completeness"],
                 ["blocks_summary"] = blocksSummary,
-                ["attributed_blocks"] = attributedBlocks,
+                ["attributed_blocks"] = attrBlocksOut,
+                ["attributed_blocks_count"] = attributedBlocks.Count,
                 ["texts"] = textsArr,
                 ["texts_truncated"] = totalTexts > textsArr.Count,
                 ["mleaders"] = mleadersArr,
@@ -912,6 +1041,21 @@ namespace AiDwgCore
                 ["overridden_dimensions"] = overriddenDimsArr,
                 ["parser_warnings"] = new JArray(warnings)
             };
+            if (modelExtents.IsValid)
+            {
+                res["model_extents"] = new JArray(
+                    Math.Round(modelExtents.MinX, 3), Math.Round(modelExtents.MinY, 3),
+                    Math.Round(modelExtents.MaxX, 3), Math.Round(modelExtents.MaxY, 3));
+            }
+            if (xrefLayersGrouped)
+            {
+                res["xref_layers_grouped"] = true;
+                res["xref_layers_summary"] = xrefLayersSummary;
+            }
+            if (attrDeduped)
+            {
+                res["attributed_blocks_deduped_in_chat"] = true;
+            }
             // ECO01: full drawing configuration so the agent can inspect/apply .las and
             // manage styles/linetypes/layouts/layer states without AutoCAD installed.
             var extendedCfg = DwgLayerState.BuildExtendedInspection(doc, warnings);
