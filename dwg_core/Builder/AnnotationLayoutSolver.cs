@@ -6,6 +6,7 @@ using ACadSharp.Tables;
 using AiDwgCore.Core;
 using AiDwgCore.Spatial;
 using CSMath;
+using Newtonsoft.Json.Linq;
 
 namespace AiDwgCore.Builder
 {
@@ -24,6 +25,7 @@ namespace AiDwgCore.Builder
         public string LabelB;
         public Box2D OverlapBox;
         public string Reason;
+        public XY SuggestedOffset;
     }
 
     internal sealed class AnnotationLayoutReport
@@ -33,6 +35,31 @@ namespace AiDwgCore.Builder
         public int TotalLabels;
         public List<AnnotationOverlapIssue> UnresolvedOverlaps = new List<AnnotationOverlapIssue>();
         public bool Complete => UnresolvedOverlaps.Count == 0;
+
+        public JArray ToUnresolvedJson()
+        {
+            var arr = new JArray();
+            foreach (var u in UnresolvedOverlaps)
+            {
+                if (u == null) continue;
+                arr.Add(new JObject
+                {
+                    ["handle_a"] = u.HandleA ?? "",
+                    ["handle_b"] = u.HandleB ?? "",
+                    ["label_a"] = u.LabelA ?? "",
+                    ["label_b"] = u.LabelB ?? "",
+                    ["reason"] = u.Reason ?? "",
+                    ["overlap_bbox"] = u.OverlapBox.IsValid
+                        ? new JArray(
+                            Math.Round(u.OverlapBox.MinX, 2), Math.Round(u.OverlapBox.MinY, 2),
+                            Math.Round(u.OverlapBox.MaxX, 2), Math.Round(u.OverlapBox.MaxY, 2))
+                        : new JArray(),
+                    ["suggested_offset"] = new JArray(
+                        Math.Round(u.SuggestedOffset.X, 2), Math.Round(u.SuggestedOffset.Y, 2))
+                });
+            }
+            return arr;
+        }
     }
 
     internal static class AnnotationLayoutSolver
@@ -382,6 +409,33 @@ namespace AiDwgCore.Builder
                 placedTree.Insert(slot.CurrentObb.ToAabb(), slot);
             }
 
+            XY ComputeSuggestedOffset(LabelSlot sa, Box2D boxA, Box2D obstacleBox, double sepDx, double sepDy)
+            {
+                double h = Math.Max(sa.CapHeight, 1.5 * unitsPerMm);
+                double pad = Math.Max(0.25 * unitsPerMm, h * paddingFactor);
+                var dirs = new[]
+                {
+                    new XY(0, 1), new XY(0, -1), new XY(1, 0), new XY(-1, 0),
+                    new XY(0.707, 0.707), new XY(-0.707, 0.707), new XY(0.707, -0.707), new XY(-0.707, -0.707)
+                };
+                foreach (double mult in new[] { 1.5, 2.5, 4.0, 6.0 })
+                {
+                    double step = h * mult + Math.Max(0.0, Math.Min(obstacleBox.Width, obstacleBox.Height) * 0.35);
+                    foreach (var d in dirs)
+                    {
+                        var offset = new XY(d.X * step, d.Y * step);
+                        var cand = new Obb2D(new XY(sa.CurrentObb.Center.X + offset.X, sa.CurrentObb.Center.Y + offset.Y),
+                            sa.CurrentObb.HalfWidth, sa.CurrentObb.HalfHeight, sa.CurrentObb.AngleRad);
+                        if (!HasCollision(cand, pad, h, unitsPerMm, placedTree, obstacleTree, lineSegs, lineTree))
+                            return offset;
+                    }
+                }
+                double sLen = Math.Sqrt(sepDx * sepDx + sepDy * sepDy);
+                if (sLen < 1e-6) { sepDx = 0.0; sepDy = 1.0; sLen = 1.0; }
+                double fb = h * 2.5;
+                return new XY(sepDx / sLen * fb, sepDy / sLen * fb);
+            }
+
             // Final pass: verify residual collisions between placed labels and fixed obstacles
             for (int i = 0; i < ordered.Count; i++)
             {
@@ -394,18 +448,25 @@ namespace AiDwgCore.Builder
                     if (!sa.CurrentObb.Intersects(sb.CurrentObb)) continue;
 
                     var boxB = sb.CurrentObb.ToAabb();
+                    var ovBox = new Box2D(
+                        Math.Max(boxA.MinX, boxB.MinX),
+                        Math.Max(boxA.MinY, boxB.MinY),
+                        Math.Min(boxA.MaxX, boxB.MaxX),
+                        Math.Min(boxA.MaxY, boxB.MaxY));
+                    var mover = sa.IsFixed ? sb : sa;
+                    var anchorBox = sa.IsFixed ? boxA : boxB;
+                    var moverBox = sa.IsFixed ? boxB : boxA;
+                    var sug = ComputeSuggestedOffset(mover, moverBox, anchorBox,
+                        moverBox.Center.X - anchorBox.Center.X, moverBox.Center.Y - anchorBox.Center.Y);
                     report.UnresolvedOverlaps.Add(new AnnotationOverlapIssue
                     {
                         HandleA = DwgHelpers.FormatHandle(sa.Entity.Handle),
                         HandleB = DwgHelpers.FormatHandle(sb.Entity.Handle),
                         LabelA = sa.PlainText,
                         LabelB = sb.PlainText,
-                        OverlapBox = new Box2D(
-                            Math.Max(boxA.MinX, boxB.MinX),
-                            Math.Max(boxA.MinY, boxB.MinY),
-                            Math.Min(boxA.MaxX, boxB.MaxX),
-                            Math.Min(boxA.MaxY, boxB.MaxY)),
-                        Reason = "label_overlap"
+                        OverlapBox = ovBox,
+                        Reason = "label_overlap",
+                        SuggestedOffset = sug
                     });
                 }
 
@@ -415,18 +476,22 @@ namespace AiDwgCore.Builder
                     {
                         if (obs.Bounds.OverlapArea(boxA) > boxA.Area * 0.20)
                         {
+                            var ovBox = new Box2D(
+                                Math.Max(boxA.MinX, obs.Bounds.MinX),
+                                Math.Max(boxA.MinY, obs.Bounds.MinY),
+                                Math.Min(boxA.MaxX, obs.Bounds.MaxX),
+                                Math.Min(boxA.MaxY, obs.Bounds.MaxY));
+                            var sug = ComputeSuggestedOffset(sa, boxA, obs.Bounds,
+                                boxA.Center.X - obs.Bounds.Center.X, boxA.Center.Y - obs.Bounds.Center.Y);
                             report.UnresolvedOverlaps.Add(new AnnotationOverlapIssue
                             {
                                 HandleA = DwgHelpers.FormatHandle(sa.Entity.Handle),
                                 HandleB = DwgHelpers.FormatHandle(obs.Value.Handle),
                                 LabelA = sa.PlainText,
                                 LabelB = obs.Value.ObjectType.ToString(),
-                                OverlapBox = new Box2D(
-                                    Math.Max(boxA.MinX, obs.Bounds.MinX),
-                                    Math.Max(boxA.MinY, obs.Bounds.MinY),
-                                    Math.Min(boxA.MaxX, obs.Bounds.MaxX),
-                                    Math.Min(boxA.MaxY, obs.Bounds.MaxY)),
-                                Reason = "obstacle_overlap"
+                                OverlapBox = ovBox,
+                                Reason = "obstacle_overlap",
+                                SuggestedOffset = sug
                             });
                         }
                     }

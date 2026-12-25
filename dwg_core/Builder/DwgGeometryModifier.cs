@@ -535,6 +535,7 @@ namespace AiDwgCore.Builder
             int copiedCount = 0;
             int propsChangedCount = 0;
             int overlapsResolved = 0;
+            var unresolvedOverlapsJson = new JArray();
             var addedHandles = new JArray();
             var scriptLogs = new JArray();
 
@@ -1490,7 +1491,16 @@ namespace AiDwgCore.Builder
 
                     case GeometryAction.ResolveOverlaps:
                     {
-                        overlapsResolved += AnnotationLayoutSolver.ResolveOverlaps(targetBlk);
+                        var ovRep = AnnotationLayoutSolver.ResolveOverlapsDetailed(targetBlk);
+                        overlapsResolved += ovRep.MovedCount;
+                        string layName = targetBlk == doc.ModelSpace
+                            ? "Model"
+                            : (layouts.FirstOrDefault(l => l.Block == targetBlk)?.Name ?? "");
+                        foreach (var u in ovRep.ToUnresolvedJson())
+                        {
+                            u["layout"] = layName;
+                            unresolvedOverlapsJson.Add(u);
+                        }
                         break;
                     }
 
@@ -1850,7 +1860,13 @@ namespace AiDwgCore.Builder
 
             if (autoResolveOverlaps)
             {
-                overlapsResolved += AnnotationLayoutSolver.ResolveOverlaps(doc.ModelSpace);
+                var ovRep = AnnotationLayoutSolver.ResolveOverlapsDetailed(doc.ModelSpace);
+                overlapsResolved += ovRep.MovedCount;
+                foreach (var u in ovRep.ToUnresolvedJson())
+                {
+                    u["layout"] = "Model";
+                    unresolvedOverlapsJson.Add(u);
+                }
             }
 
             int totalEffect = addedCount + deletedCount + transformedCount + copiedCount + propsChangedCount + overlapsResolved;
@@ -1876,6 +1892,8 @@ namespace AiDwgCore.Builder
                     noOpRes["builder_warnings"] = new JArray(builderWarnings);
                 if (scriptLogs.Count > 0)
                     noOpRes["script_log"] = scriptLogs;
+                if (unresolvedOverlapsJson.Count > 0)
+                    noOpRes["unresolved_overlaps"] = unresolvedOverlapsJson;
                 return noOpRes;
             }
 
@@ -1884,7 +1902,14 @@ namespace AiDwgCore.Builder
                 RefitSingleMainViewportsIfClipped(doc, preEditModelBounds, forceEvenIfPreviouslyCropped: explicitRefit == true);
             }
 
-            var qualityReport = Audit.DrawingQualityScorer.EvaluateDocument(doc);
+            DrawingStandardProfile activeProfile = null;
+            if (reqContext != null)
+            {
+                var profTok = reqContext["standard_profile"] ?? reqContext["standards_profile"];
+                if (profTok != null)
+                    activeProfile = DrawingStandardProfile.ResolveFromToken(profTok, strictString: false);
+            }
+            var qualityReport = Audit.DrawingQualityScorer.EvaluateDocument(doc, activeProfile);
             var changedHandlesArr = new JArray();
             var changedBBox = Box2D.Empty;
             foreach (ulong ch in changedHandleSet)
@@ -1940,6 +1965,8 @@ namespace AiDwgCore.Builder
                 ["quality_report"] = qualityReport,
                 ["parser_warnings"] = new JArray(warnings)
             };
+            if (unresolvedOverlapsJson.Count > 0)
+                resObj["unresolved_overlaps"] = unresolvedOverlapsJson;
             if (!multipleChangedLayouts && !string.IsNullOrEmpty(changedLayoutName))
                 resObj["changed_layout"] = changedLayoutName;
             if (anchorResolver.XAxisCount > 0 || anchorResolver.YAxisCount > 0 || anchorResolver.DatumPointCount > 0)

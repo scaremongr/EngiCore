@@ -664,7 +664,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"session_id", propString("Optional stateful edit session ID held in persistent AiDwgCore --server daemon. Supports iterative batches with checkpoint/undo/redo/session_history/close.")},
             {"session_action", propString("Optional stateful session command when session_id is set: 'checkpoint', 'undo', 'redo', 'session_history', or 'close'.")},
             {"checkpoint_label", propString("Optional human-readable label when session_action='checkpoint'.")},
-            {"cleanup_operations", propArray("When action='cleanup_geometry', subset of ['flatten_2d','remove_zero_length','overkill_duplicates','snap_gaps','resolve_text_overlaps'] (default all).", QJsonObject{{"type", "string"}})},
+            {"cleanup_operations", propArray("When action='cleanup_geometry', subset of ['flatten_2d','remove_zero_length','overkill_duplicates','snap_gaps','snap_t_junctions','resolve_text_overlaps'] (default all).", QJsonObject{{"type", "string"}})},
             {"snap_tolerance", propNumber("Optional gap snap tolerance in mm for cleanup_geometry (default 15.0).")}
         }));
 

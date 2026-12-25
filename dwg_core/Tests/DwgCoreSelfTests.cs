@@ -5019,6 +5019,9 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             RunW310ScriptMacrosTrimRemapTablesTests(dir, Assert);
             passed.Add("w310_script_macros_trim_remap_tables");
 
+            RunW311QualityTopologyMepSelfHealTests(dir, Assert);
+            passed.Add("w311_quality_topology_mep_selfheal");
+
             swTotal.Stop();
             return new JObject
             {
@@ -10510,6 +10513,232 @@ END-ISO-10303-21;
             var rowsRep = DwgHelpers.ExtractTableContent(Load(tblRep).ModelSpace.Entities.OfType<TableEntity>().First(), 20, out _);
             Assert(rowsRep.Count >= 2 && rowsRep[1][1] == "NEW_VALVE",
                 "W3-10 TableEntity ReplaceText did not survive round-trip: " + JArray.FromObject(rowsRep));
+        }
+
+        private static void RunW311QualityTopologyMepSelfHealTests(string dir, Action<bool, string> Assert)
+        {
+            string wdir = Path.Combine(dir, "w311");
+            Directory.CreateDirectory(wdir);
+
+            // 1. Multi-viewport clipping detection on a 3-viewport PaperSpace sheet (1 clipped + 2 unclipped)
+            {
+                var doc = new CadDocument(ACadVersion.AC1032);
+                doc.Header.InsUnits = ACadSharp.Types.Units.UnitsType.Millimeters;
+                var lyr0 = doc.Layers["0"];
+                // Three widely separated geometry clusters: (0,0)-(1000,1000), (10000,0)-(11000,1000), (20000,0)-(21000,1000)
+                foreach (double ox in new[] { 0.0, 10000.0, 20000.0 })
+                {
+                    var pl = new LwPolyline { IsClosed = true, Layer = lyr0 };
+                    pl.Vertices.Add(new LwPolyline.Vertex(new XY(ox, 0)));
+                    pl.Vertices.Add(new LwPolyline.Vertex(new XY(ox + 1000, 0)));
+                    pl.Vertices.Add(new LwPolyline.Vertex(new XY(ox + 1000, 1000)));
+                    pl.Vertices.Add(new LwPolyline.Vertex(new XY(ox, 1000)));
+                    doc.ModelSpace.Entities.Add(pl);
+                }
+
+                // Viewport 1: frames cluster 1 cleanly (1200x1200 model window)
+                doc.PaperSpace.Entities.Add(new Viewport
+                {
+                    Center = new XYZ(70, 150, 0),
+                    Width = 60,
+                    Height = 60,
+                    ViewCenter = new XY(500, 500),
+                    ViewHeight = 1200,
+                    Status = ViewportStatusFlags.CurrentlyAlwaysEnabled
+                });
+                // Viewport 2: frames cluster 2 cleanly
+                doc.PaperSpace.Entities.Add(new Viewport
+                {
+                    Center = new XYZ(150, 150, 0),
+                    Width = 60,
+                    Height = 60,
+                    ViewCenter = new XY(10500, 500),
+                    ViewHeight = 1200,
+                    Status = ViewportStatusFlags.CurrentlyAlwaysEnabled
+                });
+                // Viewport 3: intentionally clips cluster 3 (only 600x600 window on a 1000x1000 cluster!)
+                doc.PaperSpace.Entities.Add(new Viewport
+                {
+                    Center = new XYZ(230, 150, 0),
+                    Width = 60,
+                    Height = 60,
+                    ViewCenter = new XY(20500, 500),
+                    ViewHeight = 600,
+                    Status = ViewportStatusFlags.CurrentlyAlwaysEnabled
+                });
+
+                var qrBad = DrawingQualityScorer.EvaluateDocument(doc);
+                var vpsBad = qrBad["viewports"] as JArray;
+                Assert(vpsBad != null && vpsBad.Count == 3, "W3-11 expected 3 viewport reports: " + qrBad);
+                Assert(vpsBad.Count(v => v.Value<bool>("clipped")) == 1,
+                    "W3-11 expected exactly 1 clipped viewport on 3-viewport sheet, got: " + vpsBad);
+
+                // Fix viewport 3 -> 0 clipped
+                var vp3 = doc.PaperSpace.Entities.OfType<Viewport>().Last(v => !v.RepresentsPaper);
+                vp3.ViewHeight = 1200;
+                var qrOk = DrawingQualityScorer.EvaluateDocument(doc);
+                var vpsOk = qrOk["viewports"] as JArray;
+                Assert(vpsOk != null && vpsOk.Count(v => v.Value<bool>("clipped")) == 0,
+                    "W3-11 fixed 3-viewport sheet should have 0 clipped viewports, got: " + vpsOk);
+            }
+
+            // 2. AutoDimensionEngine on an 80x40 mm mechanical part (produces valid dims + crisp scale <= 1:1)
+            {
+                string partPath = Path.Combine(wdir, "mech_80x40.dwg");
+                string partOut = Path.Combine(wdir, "mech_80x40_dim.dwg");
+                var doc = new CadDocument(ACadVersion.AC1032);
+                doc.Header.InsUnits = ACadSharp.Types.Units.UnitsType.Millimeters;
+                var lyr = GostStandards.EnsureLayer(doc, "Контур", 7, 0.5);
+                var pl = new LwPolyline { IsClosed = true, Layer = lyr };
+                pl.Vertices.Add(new LwPolyline.Vertex(new XY(0, 0)));
+                pl.Vertices.Add(new LwPolyline.Vertex(new XY(80, 0)));
+                pl.Vertices.Add(new LwPolyline.Vertex(new XY(80, 40)));
+                pl.Vertices.Add(new LwPolyline.Vertex(new XY(0, 40)));
+                doc.ModelSpace.Entities.Add(pl);
+                // Internal step line at X=25 mm
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(25, 0, 0), new XYZ(25, 40, 0)) { Layer = lyr });
+                DwgWriter.Write(partPath, doc);
+
+                var adRes = AutoDimensionEngine.AutoDimensionDrawing(new JObject
+                {
+                    ["file_path"] = partPath,
+                    ["output_path"] = partOut,
+                    ["add_dimensions"] = true
+                });
+                Assert(adRes.Value<int>("dimensions_added") >= 3,
+                    "W3-11 AutoDimensionEngine on 80x40mm part must add >= 3 dimensions: " + adRes);
+                Assert(adRes.Value<double>("scale_denominator") <= 1.0,
+                    "W3-11 80x40mm part on A3 should pick scale <= 1:1 (enlargement), got: " + adRes);
+            }
+
+            // 3. TopologyEngine open_gaps + DwgGeometryCleaner snap_t_junctions self-healing loop
+            {
+                string gapDwg = Path.Combine(wdir, "room_t_gap.dwg");
+                string healedDwg = Path.Combine(wdir, "room_t_healed.dwg");
+                var doc = new CadDocument(ACadVersion.AC1032);
+                doc.Header.InsUnits = ACadSharp.Types.Units.UnitsType.Millimeters;
+                var wallLyr = GostStandards.EnsureLayer(doc, "АР_Стены", 7, 0.5);
+                // Continuous horizontal bottom & top walls (0..8000) and left/right outer walls closing 8x4m box,
+                // plus an interior partition stopping 10 mm short of the continuous top wall (T-junction gap!).
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(8000, 0, 0)) { Layer = wallLyr });
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(8000, 0, 0), new XYZ(8000, 4000, 0)) { Layer = wallLyr });
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(8000, 4000, 0), new XYZ(0, 4000, 0)) { Layer = wallLyr });
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(0, 4000, 0), new XYZ(0, 0, 0)) { Layer = wallLyr });
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(4000, 0, 0), new XYZ(4000, 3990, 0)) { Layer = wallLyr });
+                // Wait: TopologyEngine's default snapTol is 18 mm; use a 30 mm gap so before heal it is definitely open,
+                // and heal with snap_tolerance = 35 mm!
+                doc.ModelSpace.Entities.Remove(doc.ModelSpace.Entities.Last());
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(4000, 0, 0), new XYZ(4000, 3970, 0)) { Layer = wallLyr });
+                DwgWriter.Write(gapDwg, doc);
+
+                var topoBefore = TopologyEngine.ExtractTopology(new JObject { ["file_path"] = gapDwg });
+                Assert(topoBefore.Value<int>("open_gaps_count") >= 1,
+                    "W3-11 expected open_gaps_count >= 1 before T-junction heal: " + topoBefore);
+                var firstGap = ((JArray)topoBefore["open_gaps"])[0] as JObject;
+                Assert(firstGap != null && Math.Abs(firstGap.Value<double>("gap_mm") - 30.0) <= 2.0,
+                    "W3-11 expected ~30 mm open gap, got: " + firstGap);
+
+                var cleanRes = DwgGeometryCleaner.CleanupGeometry(new JObject
+                {
+                    ["file_path"] = gapDwg,
+                    ["output_path"] = healedDwg,
+                    ["operations"] = new JArray("snap_t_junctions"),
+                    ["snap_tolerance"] = 35.0
+                });
+                Assert(cleanRes.Value<int>("snapped_t_junctions") >= 1,
+                    "W3-11 expected snapped_t_junctions >= 1: " + cleanRes);
+
+                var topoAfter = TopologyEngine.ExtractTopology(new JObject { ["file_path"] = healedDwg });
+                Assert(topoAfter.Value<int>("rooms_count") >= 2 && topoAfter.Value<int>("open_gaps_count") == 0,
+                    "W3-11 after snap_t_junctions expected 2 closed rooms and 0 open gaps: " + topoAfter);
+            }
+
+            // 4. MepNetworkAnalyzer on a 4-branch tree + disconnected gap + viewport refit on table dock
+            {
+                string treeDwg = Path.Combine(wdir, "mep_tree.dwg");
+                string treeOut = Path.Combine(wdir, "mep_tree_out.dwg");
+                var doc = new CadDocument(ACadVersion.AC1032);
+                doc.Header.InsUnits = ACadSharp.Types.Units.UnitsType.Millimeters;
+                var hvacLyr = GostStandards.EnsureLayer(doc, "ОВ_Воздуховоды", 4, 0.35);
+                // Trunk from (0,0) to (12000,0) with 4 branch takeoffs (each 5000 mm -> total tree = 32 m, critical path = 17 m!)
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(12000, 0, 0)) { Layer = hvacLyr });
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(3000, 0, 0), new XYZ(3000, 5000, 0)) { Layer = hvacLyr });
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(6000, 0, 0), new XYZ(6000, -5000, 0)) { Layer = hvacLyr });
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(9000, 0, 0), new XYZ(9000, 5000, 0)) { Layer = hvacLyr });
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(12000, 0, 0), new XYZ(12000, -5000, 0)) { Layer = hvacLyr });
+                // Disconnected separate segment on same layer (gap = 2000 mm from x=12000 to x=14000)
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(14000, 0, 0), new XYZ(18000, 0, 0)) { Layer = hvacLyr });
+
+                // PaperSpace layout with wide viewport overlapping docked top_right table area
+                doc.PaperSpace.Entities.Add(new Line(new XYZ(20, 5, 0), new XYZ(415, 5, 0)) { Layer = doc.Layers["0"] });
+                doc.PaperSpace.Entities.Add(new Line(new XYZ(20, 292, 0), new XYZ(415, 292, 0)) { Layer = doc.Layers["0"] });
+                doc.PaperSpace.Entities.Add(new Viewport
+                {
+                    Center = new XYZ(210, 148, 0),
+                    Width = 360,
+                    Height = 220,
+                    ViewCenter = new XY(9000, 0),
+                    ViewHeight = 14000,
+                    Status = ViewportStatusFlags.CurrentlyAlwaysEnabled
+                });
+                DwgWriter.Write(treeDwg, doc);
+
+                var hvacRes = MepNetworkAnalyzer.AnalyzeMepNetwork(new JObject
+                {
+                    ["file_path"] = treeDwg,
+                    ["mode"] = "hvac",
+                    ["flow_m3h"] = 2000.0,
+                    ["root_point"] = new JArray(0, 0),
+                    ["annotate_output_path"] = treeOut
+                });
+                var brArr = hvacRes["branches"] as JArray;
+                Assert(brArr != null && brArr.Count == 2, "W3-11 expected 2 HVAC components (tree + disconnected): " + hvacRes);
+                var mainTree = brArr[0] as JObject;
+                Assert(mainTree != null &&
+                       mainTree.Value<int>("sub_branches_count") == 4 &&
+                       mainTree.Value<double>("critical_path_length_m") < mainTree.Value<double>("total_tree_length_m") - 10.0,
+                       "W3-11 expected 4-branch tree with critical path < total tree length: " + mainTree);
+                Assert(hvacRes.Value<int>("disconnected_gaps_count") >= 1,
+                    "W3-11 expected disconnected_gaps_count >= 1: " + hvacRes);
+
+                // Verify viewport stayed unclipped after PaperSpace table docking
+                var vpAfter = DwgHelpers.LoadDocumentFromDisk(treeOut, null).PaperSpace.Entities.OfType<Viewport>().First(v => !v.RepresentsPaper);
+                double vpViewW = vpAfter.Width * (vpAfter.ViewHeight / Math.Max(1.0, vpAfter.Height));
+                Assert(vpViewW >= 18000.0 * 0.95,
+                    $"W3-11 viewport after table dock clipped model (viewW={vpViewW}, vpW={vpAfter.Width}, viewH={vpAfter.ViewHeight})");
+            }
+
+            // 5. AnnotationLayoutSolver returns unresolved_overlaps with non-zero suggested_offset
+            {
+                var doc = new CadDocument(ACadVersion.AC1032);
+                var stampLyr = GostStandards.EnsureLayer(doc, "СПДС_Штамп", 7, 0.25);
+                var txtLyr = GostStandards.EnsureLayer(doc, "СПДС_Текст", 7, 0.25);
+                // Dense immovable obstacle grid exceeding solver's 6x search radius so solver reports unresolved collision
+                for (int r = -10; r <= 10; r++)
+                {
+                    for (int c = -6; c <= 6; c++)
+                    {
+                        doc.ModelSpace.Entities.Add(new TextEntity("LOCKED_BLOCK_WALL")
+                        {
+                            InsertPoint = new XYZ(c * 25, r * 5, 0),
+                            Height = 5.0,
+                            Layer = stampLyr
+                        });
+                    }
+                }
+                doc.ModelSpace.Entities.Add(new TextEntity("TRAPPED_LABEL")
+                {
+                    InsertPoint = new XYZ(0, 0, 0),
+                    Height = 5.0,
+                    Layer = txtLyr
+                });
+                var rep = AnnotationLayoutSolver.ResolveOverlapsDetailed(doc.ModelSpace);
+                var unres = rep.ToUnresolvedJson();
+                Assert(unres.Count >= 1, "W3-11 expected >= 1 unresolved overlap in trapped cluster");
+                var off = unres[0]["suggested_offset"] as JArray;
+                Assert(off != null && off.Count == 2 && (Math.Abs((double)off[0]) > 0.1 || Math.Abs((double)off[1]) > 0.1),
+                    "W3-11 expected non-zero suggested_offset, got: " + unres[0]);
+            }
         }
     }
 }

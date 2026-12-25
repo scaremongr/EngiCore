@@ -72,6 +72,7 @@ namespace AiDwgCore.Spatial
 
             // 1. Collect architectural boundary segments (walls + door/window opening bridges)
             var wallSegments = new List<(XY a, XY b)>();
+            var wallSegHandles = new List<string>();
             var wallPolyRects = new List<Box2D>();
 
             foreach (var it in topItems)
@@ -82,8 +83,12 @@ namespace AiDwgCore.Spatial
 
                 if (isWallLayer && it.Segments != null && it.Segments.Count > 0)
                 {
+                    string hStr = DwgHelpers.FormatHandle(it.EntityHandle);
                     foreach (var s in it.Segments)
+                    {
                         wallSegments.Add((s.A, s.B));
+                        wallSegHandles.Add(hStr);
+                    }
                     if (it.Entity is LwPolyline lwp && lwp.IsClosed && it.WorldBounds.Area > 0)
                     {
                         double minDimM = Math.Min(it.WorldBounds.Width, it.WorldBounds.Height) * unitScaleToMeters;
@@ -99,6 +104,7 @@ namespace AiDwgCore.Spatial
                                      it.LayerName.IndexOf("Окн", StringComparison.OrdinalIgnoreCase) >= 0;
                     if (isOpening)
                     {
+                        string hStr = DwgHelpers.FormatHandle(it.EntityHandle);
                         // Bridge opening jamb-to-jamb along the host wall axis so rooms with doors/windows close cleanly!
                         double span = Math.Abs(ins.XScale) > 100 ? ins.XScale : it.WorldBounds.Width;
                         double cos = Math.Cos(ins.Rotation), sin = Math.Sin(ins.Rotation);
@@ -110,6 +116,7 @@ namespace AiDwgCore.Spatial
                         var b0 = new XY(p0.X - ux * ext, p0.Y - uy * ext);
                         var b1 = new XY(p1.X + ux * ext, p1.Y + uy * ext);
                         wallSegments.Add((b0, b1));
+                        wallSegHandles.Add(hStr);
 
                         // Also bridge both outer/inner faces of double-line walls (up to +/- 220 mm normal)
                         var nearbyWalls = tree.Query(it.WorldBounds.Inflate(250.0))
@@ -129,15 +136,17 @@ namespace AiDwgCore.Spatial
                         {
                             wallSegments.Add((new XY(b0.X + nx * wallHalfT, b0.Y + ny * wallHalfT),
                                               new XY(b1.X + nx * wallHalfT, b1.Y + ny * wallHalfT)));
+                            wallSegHandles.Add(hStr);
                             wallSegments.Add((new XY(b0.X - nx * wallHalfT, b0.Y - ny * wallHalfT),
                                               new XY(b1.X - nx * wallHalfT, b1.Y - ny * wallHalfT)));
+                            wallSegHandles.Add(hStr);
                         }
                     }
                 }
             }
 
-            // 2. Planar Graph Half-Edge Face Extraction -> Closed Rooms + small interior islands (columns/shafts)
-            var rooms = ExtractMinimalFaces(wallSegments, snapTol, unitScaleToMeters, minRoomAreaM2, maxRoomAreaM2, warnings, out var smallIslands);
+            // 2. Planar Graph Half-Edge Face Extraction -> Closed Rooms + small interior islands + open contour gaps
+            var rooms = ExtractMinimalFaces(wallSegments, wallSegHandles, snapTol, unitScaleToMeters, minRoomAreaM2, maxRoomAreaM2, warnings, out var smallIslands, out var openGapsJson);
 
             // Filter out polygons that are actually solid wall strips (very high aspect ratio or exact match to a wall rectangle)
             rooms = rooms.Where(r => !IsWallStripPolygon(r, wallPolyRects, unitScaleToMeters)).ToList();
@@ -353,6 +362,8 @@ namespace AiDwgCore.Spatial
                 ["rooms"] = roomsJson,
                 ["networks_count"] = networksJson.Count,
                 ["networks"] = networksJson,
+                ["open_gaps_count"] = openGapsJson.Count,
+                ["open_gaps"] = openGapsJson,
                 ["resolved_xrefs"] = xrefCtx.ToSummaryJson(),
                 ["parser_warnings"] = new JArray(warnings)
             };
@@ -511,36 +522,66 @@ namespace AiDwgCore.Spatial
             List<string> warnings,
             out List<DetectedRoom> smallIslands)
         {
+            return ExtractMinimalFaces(rawSegments, null, snapTol, unitToM, minAreaM2, maxAreaM2, warnings, out smallIslands, out _);
+        }
+
+        internal static List<DetectedRoom> ExtractMinimalFaces(
+            List<(XY a, XY b)> rawSegments,
+            List<string> rawHandles,
+            double snapTol,
+            double unitToM,
+            double minAreaM2,
+            double maxAreaM2,
+            List<string> warnings,
+            out List<DetectedRoom> smallIslands,
+            out JArray openGaps)
+        {
             var rooms = new List<DetectedRoom>();
             smallIslands = new List<DetectedRoom>();
+            openGaps = new JArray();
             if (rawSegments == null || rawSegments.Count < 3) return rooms;
 
-            // 1. Split segments at all pairwise intersections & T-junctions
-            var splitSegs = SplitAllIntersections(rawSegments, snapTol, warnings);
+            // 1. Split segments at all pairwise intersections & T-junctions via R-tree (no short-wall truncation!)
+            var splitSegs = SplitAllIntersections(rawSegments, rawHandles, snapTol, warnings, out var splitHandles);
             if (splitSegs.Count < 3) return rooms;
 
-            // 2. Cluster endpoints within snapTol into unique graph vertices
+            // 2. Cluster endpoints within snapTol into unique graph vertices (using R-tree for large plans)
             var vertices = new List<XY>();
-            int GetOrAddVertex(XY p)
+            var vertexHandles = new List<HashSet<string>>();
+            var vertexTree = new RTree2D<int>();
+            int GetOrAddVertex(XY p, string hdl)
             {
-                for (int i = 0; i < vertices.Count; i++)
+                var qBox = new Box2D(p.X - snapTol, p.Y - snapTol, p.X + snapTol, p.Y + snapTol);
+                foreach (var hit in vertexTree.Query(qBox))
                 {
-                    if (GeometryMath2D.Distance(vertices[i], p) <= snapTol)
-                        return i;
+                    if (GeometryMath2D.Distance(vertices[hit.Value], p) <= snapTol)
+                    {
+                        if (!string.IsNullOrEmpty(hdl) && hdl != "0")
+                            vertexHandles[hit.Value].Add(hdl);
+                        return hit.Value;
+                    }
                 }
+                int idx = vertices.Count;
                 vertices.Add(p);
-                return vertices.Count - 1;
+                var hs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (!string.IsNullOrEmpty(hdl) && hdl != "0") hs.Add(hdl);
+                vertexHandles.Add(hs);
+                vertexTree.Insert(new Box2D(p.X, p.Y, p.X, p.Y), idx);
+                return idx;
             }
 
             var edgeSet = new HashSet<(int, int)>();
             var outEdges = new Dictionary<int, List<HalfEdge>>();
             var allHalfEdges = new List<HalfEdge>();
+            var splitSegOwners = new List<(int u, int v, XY a, XY b, string hdl)>();
             int heId = 0;
 
-            foreach (var (a, b) in splitSegs)
+            for (int si = 0; si < splitSegs.Count; si++)
             {
-                int u = GetOrAddVertex(a);
-                int v = GetOrAddVertex(b);
+                var (a, b) = splitSegs[si];
+                string hdl = (splitHandles != null && si < splitHandles.Count) ? splitHandles[si] : "";
+                int u = GetOrAddVertex(a, hdl);
+                int v = GetOrAddVertex(b, hdl);
                 if (u == v) continue;
                 var key = u < v ? (u, v) : (v, u);
                 if (!edgeSet.Add(key)) continue;
@@ -558,6 +599,91 @@ namespace AiDwgCore.Spatial
                 outEdges[v].Add(e2);
                 allHalfEdges.Add(e1);
                 allHalfEdges.Add(e2);
+                splitSegOwners.Add((u, v, pu, pv, hdl));
+            }
+
+            // 2b. Collect dangling degree-1 vertices and report exact open_gaps coordinates & handles
+            var dangling = outEdges.Where(kv => kv.Value.Count == 1).Select(kv => kv.Key).ToList();
+            if (dangling.Count > 0)
+            {
+                double maxReportGapMm = Math.Max(1500.0, snapTol * unitToM * 1000.0 * 10.0);
+                double maxReportGapRaw = maxReportGapMm / Math.Max(1e-6, unitToM * 1000.0);
+                var paired = new HashSet<int>();
+                var segEntries = new List<RTreeEntry<int>>(splitSegOwners.Count);
+                for (int si = 0; si < splitSegOwners.Count; si++)
+                {
+                    var sb = Box2D.Empty;
+                    sb.Include(splitSegOwners[si].a);
+                    sb.Include(splitSegOwners[si].b);
+                    segEntries.Add(new RTreeEntry<int>(sb, si));
+                }
+                var segTree = segEntries.Count > 0 ? RTree2D<int>.BuildFrom(segEntries) : null;
+
+                foreach (int v in dangling)
+                {
+                    if (paired.Contains(v) || openGaps.Count >= 100) continue;
+                    var p1 = vertices[v];
+                    double bestD = double.PositiveInfinity;
+                    XY bestP2 = p1;
+                    int bestOtherV = -1;
+                    var gapHandles = new HashSet<string>(vertexHandles[v], StringComparer.OrdinalIgnoreCase);
+
+                    // Pair against nearest other dangling endpoint first
+                    foreach (int u in dangling)
+                    {
+                        if (u == v || paired.Contains(u)) continue;
+                        double d = GeometryMath2D.Distance(p1, vertices[u]);
+                        if (d > snapTol * 0.5 && d <= maxReportGapRaw && d < bestD)
+                        {
+                            bestD = d;
+                            bestP2 = vertices[u];
+                            bestOtherV = u;
+                        }
+                    }
+
+                    // Also check nearest non-incident edge (for near-miss T-junction gaps)
+                    string bestEdgeHdl = "";
+                    if (segTree != null)
+                    {
+                        double searchR = Math.Min(maxReportGapRaw, double.IsInfinity(bestD) ? maxReportGapRaw : bestD);
+                        var qBox = new Box2D(p1.X - searchR, p1.Y - searchR, p1.X + searchR, p1.Y + searchR);
+                        foreach (var hit in segTree.Query(qBox))
+                        {
+                            var seg = splitSegOwners[hit.Value];
+                            if (seg.u == v || seg.v == v) continue;
+                            double d = GeometryMath2D.DistancePointToSegment(p1, seg.a, seg.b, out XY closest);
+                            if (d > snapTol * 0.5 && d < bestD)
+                            {
+                                bestD = d;
+                                bestP2 = closest;
+                                bestOtherV = -1;
+                                bestEdgeHdl = seg.hdl ?? "";
+                            }
+                        }
+                    }
+
+                    if (!double.IsInfinity(bestD))
+                    {
+                        paired.Add(v);
+                        if (bestOtherV >= 0)
+                        {
+                            paired.Add(bestOtherV);
+                            foreach (var h in vertexHandles[bestOtherV]) gapHandles.Add(h);
+                        }
+                        else if (!string.IsNullOrEmpty(bestEdgeHdl) && bestEdgeHdl != "0")
+                        {
+                            gapHandles.Add(bestEdgeHdl);
+                        }
+                        double gapMm = bestD * unitToM * 1000.0;
+                        openGaps.Add(new JObject
+                        {
+                            ["p1"] = new JArray(Math.Round(p1.X, 2), Math.Round(p1.Y, 2)),
+                            ["p2"] = new JArray(Math.Round(bestP2.X, 2), Math.Round(bestP2.Y, 2)),
+                            ["gap_mm"] = Math.Round(gapMm, 2),
+                            ["handles"] = new JArray(gapHandles.OrderBy(h => h, StringComparer.OrdinalIgnoreCase))
+                        });
+                    }
+                }
             }
 
             // Sort outgoing half-edges CCW at each vertex
@@ -630,38 +756,50 @@ namespace AiDwgCore.Spatial
             return rooms;
         }
 
-        private static List<(XY a, XY b)> SplitAllIntersections(List<(XY a, XY b)> segs, double tol, List<string> warnings)
+        private static List<(XY a, XY b)> SplitAllIntersections(
+            List<(XY a, XY b)> segs,
+            List<string> segHandles,
+            double tol,
+            List<string> warnings,
+            out List<string> outHandles)
         {
-            const int MaxWallSegments = 1200;
+            const int PathologicalCap = 25000;
             List<(XY a, XY b)> workSegs = segs;
-            if (segs.Count > MaxWallSegments)
+            List<string> workHandles = segHandles;
+            if (segs.Count > PathologicalCap)
             {
-                warnings?.Add($"Топология: обнаружено {segs.Count} сегментов стен — для защиты производительности обработаны {MaxWallSegments} наиболее длинных сегментов; часть мелких контуров могла быть пропущена.");
-                workSegs = segs
-                    .OrderByDescending(s => GeometryMath2D.Distance(s.a, s.b))
-                    .Take(MaxWallSegments)
-                    .ToList();
+                warnings?.Add($"Топология: обнаружено {segs.Count} сегментов стен — превышен защитный лимит {PathologicalCap}; часть сегментов ограничена без выборочного удаления коротких простенков.");
+                workSegs = segs.Take(PathologicalCap).ToList();
+                workHandles = segHandles != null ? segHandles.Take(PathologicalCap).ToList() : null;
             }
             int n = workSegs.Count;
             var cuts = new List<double>[n];
-            for (int i = 0; i < n; i++) cuts[i] = new List<double> { 0.0, 1.0 };
+            var boxes = new Box2D[n];
+            var entries = new List<RTreeEntry<int>>(n);
+            for (int i = 0; i < n; i++)
+            {
+                cuts[i] = new List<double> { 0.0, 1.0 };
+                var (p1, p2) = workSegs[i];
+                var b = new Box2D(Math.Min(p1.X, p2.X), Math.Min(p1.Y, p2.Y), Math.Max(p1.X, p2.X), Math.Max(p1.Y, p2.Y)).Inflate(tol);
+                boxes[i] = b;
+                entries.Add(new RTreeEntry<int>(b, i));
+            }
+            var rtree = RTree2D<int>.BuildFrom(entries);
 
             for (int i = 0; i < n; i++)
             {
                 var (a1, a2) = workSegs[i];
                 double lenA = GeometryMath2D.Distance(a1, a2);
-                if (lenA < tol) continue;
+                if (lenA < tol * 0.25) continue;
 
-                var boxA = new Box2D(Math.Min(a1.X, a2.X), Math.Min(a1.Y, a2.Y), Math.Max(a1.X, a2.X), Math.Max(a1.Y, a2.Y)).Inflate(tol);
-
-                for (int j = i + 1; j < n; j++)
+                foreach (var hit in rtree.Query(boxes[i]))
                 {
+                    int j = hit.Value;
+                    if (j <= i) continue;
                     var (b1, b2) = workSegs[j];
                     double lenB = GeometryMath2D.Distance(b1, b2);
-                    if (lenB < tol) continue;
-
-                    var boxB = new Box2D(Math.Min(b1.X, b2.X), Math.Min(b1.Y, b2.Y), Math.Max(b1.X, b2.X), Math.Max(b1.Y, b2.Y)).Inflate(tol);
-                    if (!boxA.Intersects(boxB)) continue;
+                    if (lenB < tol * 0.25) continue;
+                    if (!boxes[i].Intersects(boxes[j])) continue;
 
                     if (GeometryMath2D.SegmentsIntersect(a1, a2, b1, b2, out XY ip, 1e-4))
                     {
@@ -691,9 +829,11 @@ namespace AiDwgCore.Spatial
             }
 
             var outSegs = new List<(XY a, XY b)>();
+            outHandles = new List<string>();
             for (int i = 0; i < n; i++)
             {
                 var (p1, p2) = workSegs[i];
+                string hdl = (workHandles != null && i < workHandles.Count) ? workHandles[i] : "";
                 var ts = cuts[i];
                 ts.Sort();
                 double prev = 0.0;
@@ -703,7 +843,10 @@ namespace AiDwgCore.Spatial
                     var qa = new XY(p1.X + (p2.X - p1.X) * prev, p1.Y + (p2.Y - p1.Y) * prev);
                     var qb = new XY(p1.X + (p2.X - p1.X) * ts[k], p1.Y + (p2.Y - p1.Y) * ts[k]);
                     if (GeometryMath2D.Distance(qa, qb) > tol * 0.25)
+                    {
                         outSegs.Add((qa, qb));
+                        outHandles.Add(hdl);
+                    }
                     prev = ts[k];
                 }
             }

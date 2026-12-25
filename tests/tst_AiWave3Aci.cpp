@@ -173,6 +173,7 @@ private slots:
     void testW308CoordinateAnchorsBuildModifyAndInvalidError();
     void testW309PersistentDaemonSessionAndInspector();
     void testW310ModernJsTrimRemapAndTableEdit();
+    void testW311QualityTopologyMepAndSmallPartAutoDim();
 };
 
 void tst_AiWave3Aci::testW301BuildParityAndRepoListsValid()
@@ -3089,6 +3090,121 @@ void tst_AiWave3Aci::testW310ModernJsTrimRemapAndTableEdit()
              qPrintable(QString::fromUtf8(QJsonDocument(inspRes).toJson(QJsonDocument::Compact))));
     const QString mlText = inspRes.value(QStringLiteral("mleaders")).toArray().first().toObject().value(QStringLiteral("text")).toString();
     QVERIFY2(mlText.contains(QLatin1String("OK_10_500_N")), qPrintable(mlText));
+}
+
+void tst_AiWave3Aci::testW311QualityTopologyMepAndSmallPartAutoDim()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ws = tmp.filePath(QStringLiteral("ws"));
+    const QString sb = tmp.filePath(QStringLiteral("sb"));
+    QVERIFY(QDir().mkpath(ws));
+    QVERIFY(QDir().mkpath(sb));
+
+    AiWorkspaceOverlay overlay;
+    overlay.configure(AiWorkspaceOverlayMode::Autonomous, {ws}, sb);
+    AiAgentService svc;
+    const AiToolExecutionContext ctx = AiToolExecutionContext::makeInteractiveChat(2, {ws}, false);
+
+    // 1. Build an unclosed room plan (T-junction gap of 30 mm) and verify open_gaps -> cleanup snap_t_junctions -> closed rooms
+    const QJsonObject buildGapOk = overlay.executeTool(
+        svc, QStringLiteral("build_dwg_drawing"),
+        QJsonObject{
+            {QStringLiteral("output_path"), QStringLiteral("w311_room_gap.dwg")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("entities"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("АР_Стены")}, {QStringLiteral("p1"), QJsonArray{0, 0}}, {QStringLiteral("p2"), QJsonArray{8000, 0}}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("АР_Стены")}, {QStringLiteral("p1"), QJsonArray{8000, 0}}, {QStringLiteral("p2"), QJsonArray{8000, 4000}}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("АР_Стены")}, {QStringLiteral("p1"), QJsonArray{8000, 4000}}, {QStringLiteral("p2"), QJsonArray{0, 4000}}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("АР_Стены")}, {QStringLiteral("p1"), QJsonArray{0, 4000}}, {QStringLiteral("p2"), QJsonArray{0, 0}}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("АР_Стены")}, {QStringLiteral("p1"), QJsonArray{4000, 0}}, {QStringLiteral("p2"), QJsonArray{4000, 3970}}}
+            }}
+        },
+        ctx);
+    QVERIFY2(buildGapOk.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(buildGapOk).toJson(QJsonDocument::Compact))));
+
+    const QJsonObject topoBefore = overlay.executeTool(
+        svc, QStringLiteral("query_dwg_spatial"),
+        QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("w311_room_gap.dwg")},
+            {QStringLiteral("mode"), QStringLiteral("topology")}
+        },
+        ctx);
+    QVERIFY2(topoBefore.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(topoBefore).toJson(QJsonDocument::Compact))));
+    QVERIFY2(topoBefore.value(QStringLiteral("result")).toObject().value(QStringLiteral("open_gaps_count")).toInt() >= 1,
+             qPrintable(QString::fromUtf8(QJsonDocument(topoBefore).toJson(QJsonDocument::Compact))));
+
+    const QJsonObject healRes = overlay.executeTool(
+        svc, QStringLiteral("modify_dwg_geometry"),
+        QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("w311_room_gap.dwg")},
+            {QStringLiteral("output_path"), QStringLiteral("w311_room_healed.dwg")},
+            {QStringLiteral("action"), QStringLiteral("cleanup_geometry")},
+            {QStringLiteral("cleanup_operations"), QJsonArray{QStringLiteral("snap_t_junctions")}},
+            {QStringLiteral("snap_tolerance"), 35.0}
+        },
+        ctx);
+    QVERIFY2(healRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(healRes).toJson(QJsonDocument::Compact))));
+    QVERIFY2(healRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("snapped_t_junctions")).toInt() >= 1,
+             qPrintable(QString::fromUtf8(QJsonDocument(healRes).toJson(QJsonDocument::Compact))));
+
+    const QJsonObject topoAfter = overlay.executeTool(
+        svc, QStringLiteral("query_dwg_spatial"),
+        QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("w311_room_healed.dwg")},
+            {QStringLiteral("mode"), QStringLiteral("topology")}
+        },
+        ctx);
+    QVERIFY2(topoAfter.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(topoAfter).toJson(QJsonDocument::Compact))));
+    const QJsonObject topoAfterObj = topoAfter.value(QStringLiteral("result")).toObject();
+    QVERIFY2(topoAfterObj.value(QStringLiteral("rooms_count")).toInt() >= 2
+                 && topoAfterObj.value(QStringLiteral("open_gaps_count")).toInt() == 0,
+             qPrintable(QString::fromUtf8(QJsonDocument(topoAfterObj).toJson(QJsonDocument::Compact))));
+
+    // 2. Small mechanical part (80x40 mm) auto-dimensioning via C++ tool
+    const QJsonObject partBuild = overlay.executeTool(
+        svc, QStringLiteral("build_dwg_drawing"),
+        QJsonObject{
+            {QStringLiteral("output_path"), QStringLiteral("w311_part.dwg")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("scale"), QStringLiteral("1:1")},
+            {QStringLiteral("entities"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("polyline")}, {QStringLiteral("layer"), QStringLiteral("Контур")}, {QStringLiteral("closed"), true},
+                    {QStringLiteral("points"), QJsonArray{QJsonArray{0, 0}, QJsonArray{80, 0}, QJsonArray{80, 40}, QJsonArray{0, 40}}}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("Контур")}, {QStringLiteral("p1"), QJsonArray{25, 0}}, {QStringLiteral("p2"), QJsonArray{25, 40}}}
+            }}
+        },
+        ctx);
+    QVERIFY2(partBuild.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(partBuild).toJson(QJsonDocument::Compact))));
+
+    const QJsonObject dimRes = overlay.executeTool(
+        svc, QStringLiteral("modify_dwg_geometry"),
+        QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("w311_part.dwg")},
+            {QStringLiteral("output_path"), QStringLiteral("w311_part_dim.dwg")},
+            {QStringLiteral("action"), QStringLiteral("auto_dimension")}
+        },
+        ctx);
+    QVERIFY2(dimRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(dimRes).toJson(QJsonDocument::Compact))));
+    const QJsonObject dimObj = dimRes.value(QStringLiteral("result")).toObject();
+    QVERIFY2(dimObj.value(QStringLiteral("dimensions_added")).toInt() >= 3,
+             qPrintable(QString::fromUtf8(QJsonDocument(dimObj).toJson(QJsonDocument::Compact))));
+
+    // 3. Invalid/missing file returns explicit error
+    const QJsonObject badTopo = overlay.executeTool(
+        svc, QStringLiteral("query_dwg_spatial"),
+        QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("w311_does_not_exist.dwg")},
+            {QStringLiteral("mode"), QStringLiteral("topology")}
+        },
+        ctx);
+    QVERIFY2(!badTopo.value(QStringLiteral("ok")).toBool(), "Missing DWG must fail explicitly.");
 }
 
 QTEST_MAIN(tst_AiWave3Aci)

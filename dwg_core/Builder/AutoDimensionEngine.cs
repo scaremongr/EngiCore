@@ -24,7 +24,7 @@ namespace AiDwgCore.Builder
     /// </summary>
     internal static class AutoDimensionEngine
     {
-        private static readonly double[] GostScales = { 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000 };
+        private static readonly double[] GostScales = { 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000 };
 
         public static JObject AutoDimensionDrawing(JObject req)
         {
@@ -80,13 +80,38 @@ namespace AiDwgCore.Builder
             bool doDims = req.Value<bool?>("add_dimensions") ?? true;
             bool doAutoSheet = req.Value<bool?>("auto_sheet") ?? req.Value<bool?>("create_gost_sheet") ?? false;
             bool bothSides = req.Value<bool?>("both_sides") ?? false;
-            double clusterTol = Math.Max(30.0 * unitsPerMm, (req.Value<double?>("cluster_tolerance_mm") ?? 420.0) * unitsPerMm);
-            double minSegmentLen = Math.Max(100.0 * unitsPerMm, (req.Value<double?>("min_segment_mm") ?? 450.0) * unitsPerMm);
             double scaleDenom = GostStandards.ParseScaleDenominator(req.Value<string>("scale"), 0.0);
 
-            // 1. Collect structural/wall segments & overall geometry bounds
+            // 1. Collect overall geometry bounds first so tolerances adapt cleanly across 50 mm parts, plans, and site maps
             SpatialIndexer.BuildIndex(lay, expandBlocks: true, extractSegments: true, out var items, expandXrefs: true);
             var geomBounds = Box2D.Empty;
+            foreach (var it in items)
+            {
+                if (it.Entity is TextEntity || it.Entity is MText || it.Entity is Dimension || it.Entity is MultiLeader || it.Entity is Hatch)
+                    continue;
+                if (IsAnnotationLayer(it.LayerName)) continue;
+                if (it.WorldBounds.IsValid) geomBounds.Include(it.WorldBounds);
+            }
+
+            if (!geomBounds.IsValid)
+                geomBounds = new Box2D(0, 0, 10000 * unitsPerMm, 6000 * unitsPerMm);
+
+            double extentMm = Math.Max(geomBounds.Width, geomBounds.Height) * mmPerUnit;
+            bool isSmallPart = extentMm > 0.0 && extentMm < 2000.0;
+
+            double defaultClusterMm = isSmallPart
+                ? Math.Max(0.5, Math.Min(420.0, extentMm * 0.04))
+                : 420.0;
+            double clusterFloorMm = isSmallPart ? Math.Max(0.2, extentMm * 0.005) : 30.0;
+            double defaultMinSegMm = isSmallPart
+                ? Math.Max(1.0, Math.Min(450.0, extentMm * 0.06))
+                : 450.0;
+            double minSegFloorMm = isSmallPart ? Math.Max(0.5, extentMm * 0.01) : 100.0;
+
+            double clusterTol = Math.Max(clusterFloorMm * unitsPerMm, (req.Value<double?>("cluster_tolerance_mm") ?? defaultClusterMm) * unitsPerMm);
+            double minSegmentLen = Math.Max(minSegFloorMm * unitsPerMm, (req.Value<double?>("min_segment_mm") ?? defaultMinSegMm) * unitsPerMm);
+            double axisOrthoTol = (isSmallPart ? Math.Max(0.05, extentMm * 0.005) : 15.0) * unitsPerMm;
+
             var verticalXs = new List<double>();
             var horizontalYs = new List<double>();
 
@@ -95,7 +120,6 @@ namespace AiDwgCore.Builder
                 if (it.Entity is TextEntity || it.Entity is MText || it.Entity is Dimension || it.Entity is MultiLeader || it.Entity is Hatch)
                     continue;
                 if (IsAnnotationLayer(it.LayerName)) continue;
-                if (it.WorldBounds.IsValid) geomBounds.Include(it.WorldBounds);
 
                 // Skip stairs/doors/windows/furniture when extracting outer structural wall stations
                 // so stair treads NEVER produce noisy 600/660/60 mm exterior dimension chains!
@@ -109,15 +133,12 @@ namespace AiDwgCore.Builder
                     double len = GeometryMath2D.Distance(seg.A, seg.B);
                     if (len < minSegmentLen) continue;
 
-                    if (dx <= Math.Max(15.0 * unitsPerMm, dy * 0.02) && dy >= minSegmentLen)
+                    if (dx <= Math.Max(axisOrthoTol, dy * 0.02) && dy >= minSegmentLen)
                         verticalXs.Add((seg.A.X + seg.B.X) * 0.5);
-                    else if (dy <= Math.Max(15.0 * unitsPerMm, dx * 0.02) && dx >= minSegmentLen)
+                    else if (dy <= Math.Max(axisOrthoTol, dx * 0.02) && dx >= minSegmentLen)
                         horizontalYs.Add((seg.A.Y + seg.B.Y) * 0.5);
                 }
             }
-
-            if (!geomBounds.IsValid)
-                geomBounds = new Box2D(0, 0, 10000 * unitsPerMm, 6000 * unitsPerMm);
 
             // Auto-pick scale denominator if not specified
             if (scaleDenom <= 0.0)
@@ -144,38 +165,45 @@ namespace AiDwgCore.Builder
                 bool hasOverallHorizDim = false;
                 bool hasOverallVertDim = false;
 
+                double minExistingSpan = (isSmallPart ? Math.Max(0.5, extentMm * 0.02) : 10.0) * unitsPerMm;
+                double overallMatchTolMm = isSmallPart ? Math.Max(0.5, extentMm * 0.04) : 450.0;
+                double coveredTolMm = isSmallPart ? Math.Max(0.5, extentMm * 0.03) : 280.0;
+
                 foreach (var exDim in blk.Entities.OfType<DimensionLinear>())
                 {
                     if (exDim == null || exDim.IsInvisible) continue;
                     double dx = Math.Abs(exDim.SecondPoint.X - exDim.FirstPoint.X);
                     double dy = Math.Abs(exDim.SecondPoint.Y - exDim.FirstPoint.Y);
                     bool isH = Math.Abs(Math.Sin(exDim.Rotation)) < 0.5;
-                    if (isH && dx > 10.0 * unitsPerMm)
+                    if (isH && dx > minExistingSpan)
                     {
                         existingHorizDimYs.Add(exDim.DefinitionPoint.Y);
                         existingHorizStations.Add(exDim.FirstPoint.X);
                         existingHorizStations.Add(exDim.SecondPoint.X);
-                        if (Math.Abs(dx - geomBounds.Width) <= Math.Max(450.0 * unitsPerMm, geomBounds.Width * 0.04))
+                        if (Math.Abs(dx - geomBounds.Width) <= Math.Max(overallMatchTolMm * unitsPerMm, geomBounds.Width * 0.04))
                             hasOverallHorizDim = true;
                     }
-                    else if (!isH && dy > 10.0 * unitsPerMm)
+                    else if (!isH && dy > minExistingSpan)
                     {
                         existingVertDimXs.Add(exDim.DefinitionPoint.X);
                         existingVertStations.Add(exDim.FirstPoint.Y);
                         existingVertStations.Add(exDim.SecondPoint.Y);
-                        if (Math.Abs(dy - geomBounds.Height) <= Math.Max(450.0 * unitsPerMm, geomBounds.Height * 0.04))
+                        if (Math.Abs(dy - geomBounds.Height) <= Math.Max(overallMatchTolMm * unitsPerMm, geomBounds.Height * 0.04))
                             hasOverallVertDim = true;
                     }
                 }
 
                 // Merge nearby double-line wall faces into clean architectural centerlines/stations
-                int roundDigits = unitsPerMm >= 0.5 ? 1 : (unitsPerMm >= 0.01 ? 3 : 4);
+                int roundDigits = unitsPerMm >= 0.5 ? (isSmallPart ? 2 : 1) : (unitsPerMm >= 0.01 ? 3 : 4);
                 var xStations = ClusterValues(verticalXs, clusterTol, geomBounds.MinX, geomBounds.MaxX, roundDigits);
                 var yStations = ClusterValues(horizontalYs, clusterTol, geomBounds.MinY, geomBounds.MaxY, roundDigits);
 
                 // Cap excessive dense stations (keep overall extremes + largest structural intervals)
-                xStations = PruneStations(xStations, 14, minStep: Math.Max(500.0, scaleDenom * 5.0) * unitsPerMm);
-                yStations = PruneStations(yStations, 14, minStep: Math.Max(500.0, scaleDenom * 5.0) * unitsPerMm);
+                double minPruneStepMm = isSmallPart
+                    ? Math.Max(extentMm * 0.05, scaleDenom * 5.0)
+                    : Math.Max(500.0, scaleDenom * 5.0);
+                xStations = PruneStations(xStations, 14, minStep: minPruneStepMm * unitsPerMm);
+                yStations = PruneStations(yStations, 14, minStep: minPruneStepMm * unitsPerMm);
                 chainXStations = xStations.Count;
                 chainYStations = yStations.Count;
 
@@ -185,7 +213,7 @@ namespace AiDwgCore.Builder
                 bool AllStationsCovered(List<double> stations, List<double> covered)
                 {
                     if (covered.Count < 2) return false;
-                    return stations.All(s => covered.Any(c => Math.Abs(c - s) <= Math.Max(280.0 * unitsPerMm, clusterTol * 0.75)));
+                    return stations.All(s => covered.Any(c => Math.Abs(c - s) <= Math.Max(coveredTolMm * unitsPerMm, clusterTol * 0.75)));
                 }
 
                 double ResolveClearTierCoord(double preferred, List<double> occupied, double step, bool goNegative)
