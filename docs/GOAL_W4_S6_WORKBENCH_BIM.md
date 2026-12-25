@@ -1,0 +1,67 @@
+# Goal Wave 4 · Stream 6: Standalone Workbench, Live Preview, 3D Viewer, Twin Reverse-Engineering (`S6-01 .. S6-06`)
+
+Ветка: `goal/w4-standalone-workbench-and-3d-bim` (создана от `origin/main` `5191d88`).
+Рабочее дерево: `EngiCore-w4-s6`. Основное дерево `EngiCore` в момент старта занято Потоком 3, поэтому ветка в нём не переключалась.
+
+## Границы файлов потока
+
+Разрешено редактировать и создавать ТОЛЬКО:
+- `app/AiStandaloneMainWindow.{h,cpp}`, `app/AiWorkspaceExplorer.{h,cpp}`, `app/AiEngineer.pro`
+- `app/AiFirstRunWizard.{h,cpp}` (новый), `app/AiArtifactPreviewPane.{h,cpp}` (новый)
+- `src/ui/AiIfc3dViewerWidget.{h,cpp}`, `src/ui/AiOfficeStudioWidget.{h,cpp}`
+- `src/core/engineering/AiIfc3dSceneRenderer.{h,cpp}`, `AiIfcBuilder.{h,cpp}`, `AiIfcModelIndex.{h,cpp}`
+- `src/core/twin/AiTwinDwgExtractor.{h,cpp}`, `src/core/twin/AiBuildingIr.{h,cpp}`
+- `tests/tst_AiTwin.cpp`, `tests/tst_AiWorkbenchUi.cpp` (новый), `tests/AiCoreWorkbenchTests.pro` (новый)
+- Только регистрация: `CMakeLists.txt`, `AiCoreAll.pro`, `tools/verify.ps1`, `tools/verify_linux.sh`, `tests/AiCoreUiTests.pro` (этот таргет компилирует исходники `app/`, без новых файлов он не соберётся)
+- `docs/GOAL_W4_S6_WORKBENCH_BIM.md`
+
+Не трогать: `AiChatDockWidget.*`, `AiChatSessionPane.*`, `AiPlanReviewDialog.*`, `AiParametric3dEngine.*`, `AiStepExchange.*`, `AiMaterialCatalog.*`, `AiIfc2dSlicer.*`, `dwg_core/**`, `AiLlmClient.*`, `AiPdf*`, `AiExcel*`, `AiAgentService.*`, `AiAgentToolSchemas.cpp`. С чатом `app/` общается только через публичный интерфейс `AiChatDockWidget`.
+
+## Очередь карточек (`GOAL_QUEUE`)
+
+| Порядок | ID | Статус | Коммит | Зависимости | Задача и критерий приёмки (DoD) |
+|---:|---|---|---|---|---|
+| 1 | `S6-01` | `[~]` | — | — | Мастер первого запуска `AiFirstRunWizard`: диагностика ядра, подключение ИИ, рабочая папка. |
+| 2 | `S6-02` | `[ ]` | — | — | Живая панель предпросмотра `AiArtifactPreviewPane` с автообновлением и выделением области для ИИ. |
+| 3 | `S6-03` | `[ ]` | — | `S6-02` | Универсальный 3D-инспектор: `.ifc`/`.obj`/`.stl`/JSON, сечения X/Y/Z, рулетка, коллизии. **ВОРОТА CI #1.** |
+| 4 | `S6-04` | `[ ]` | — | — | Обратный инжиниринг `DWG → Twin`: двухлинейные стены, проёмы с `host_wall_id`, `mech_assembly_v1`. |
+| 5 | `S6-05` | `[ ]` | — | — | `AiIfcBuilder`/`AiIfcModelIndex`: вальмовая крыша, MEP-трассы, количества и `Pset_*`. |
+| 6 | `S6-06` | `[ ]` | — | `S6-01..05` | Стенд `AiCoreWorkbenchTests` + `AiCoreTwinTests`. **ФИНАЛЬНЫЕ ВОРОТА CI.** |
+
+## Спецификации
+
+### S6-01 · Мастер первого запуска
+- Неблокирующий `QDialog` (`show()`, не `exec()`), пункт `Справка → Мастер быстрой настройки и проверка окружения…`.
+- Автопоказ запрещён, если выполнено хотя бы одно условие: `AICORE_SKIP_FIRST_RUN=1`, платформа `offscreen`/`minimal`, профиль LocalPilot, уже сохранён профиль провайдера, мастер ранее завершён или закрыт пользователем.
+- Шаг 1: статус `AiDwgCore` (путь, версия, форматы), `QtPdf`, выбор профиля оформления (`RU_GOST`/`ISO_5457`/`ASME_Y14`/`UNIVERSAL`) и темы.
+- Шаг 2: фоновая проверка Ollama (`127.0.0.1:11434`) и LM Studio (`127.0.0.1:1234`), CLI через `AiLlmClient::resolveCliExecutable`, облачные API с ключом и `AiLlmClient::testConnection`. Ключ уходит только выбранному провайдеру и хранится штатным хранилищем профилей.
+- Шаг 3: рабочая папка или копия демо-проекта из `examples/`, затем `reloadEnterpriseSettings()` и `setRootFolder()`.
+
+### S6-02 · Панель предпросмотра
+- Третья панель `mSplitter` (индексы 0 и 1 не меняются), скрыта до первого артефакта; `Ctrl+Shift+P`, меню `Вид`, кнопка в статус-баре.
+- `QFileSystemWatcher` с debounce 250 мс, устойчивость к атомарной замене файла (удаление и переименование), бейдж `Обновлено HH:mm:ss`.
+- Рендер DWG вне UI-потока; устаревшие результаты отбрасываются по номеру поколения.
+- Область ИИ: PNG-кроп и текст привязки (мировые координаты и объекты для DWG; страница, `rect` и текст для PDF), отправка через `sendPromptWithAttachments`.
+
+### S6-03 · Универсальный 3D-инспектор
+- `loadModelFile()` для `.ifc`, `.obj` (`o`/`g`/`usemtl`), ASCII/Binary `.stl`, JSON-мешей. Старый публичный API сохраняется.
+- Сечение по X/Y/Z с инверсией, рулетка по точкам поверхности, дерево компонентов с `Solo`, габариты.
+- Коллизии через `AiSpatialClashEngine`, подсветка, список, `sendClashToAgentRequested(summary, pngPath)`.
+
+### S6-04 · DWG → Twin
+- Пары параллельных линий на стеновых слоях, зазор `80..650 мм` → ось и `thickness_mm`; дедупликация, стыковка углов.
+- Двери и окна из `INSERT`: `host_wall_id`, `offset_mm`, `width_mm`.
+- Автоопределение `mech_assembly_v1`: позиции, спецификация, оси отверстий, габариты; результат проходит валидацию `AiBuildingIr`.
+
+### S6-05 · IFC
+- `roof_type == "hip"`: 4 наклонных ската с коньком, для почти квадратного плана шатёр.
+- `IfcFlowSegment` (круглое и прямоугольное сечение по 3D-отрезку), `IfcFlowTerminal`, `IfcSystem`.
+- `Qto_WallBaseQuantities`, `Qto_SlabBaseQuantities` за вычетом проёмов, `IfcPropertySet` с материалом и маркой.
+- Индексирование этих сущностей в `AiIfcModelIndex`, коллизии `MEP vs Structure`.
+
+### S6-06 · Стенд
+- `tests/tst_AiWorkbenchUi.cpp` и новые случаи `tests/tst_AiTwin.cpp`; `verify_linux.sh --all`, зелёный `EngiCore Windows CI`.
+
+## Журнал прогресса
+
+- Создана ветка и отдельное рабочее дерево от `origin/main` (`5191d88`).
