@@ -445,7 +445,10 @@ endif()
 if(AICORE_BUILD_TESTS)
     enable_testing()
     add_executable(AiCoreTests
+        tests/tst_AiCore.h
         tests/tst_AiCore.cpp
+        tests/tst_AiCorePart2.cpp
+        tests/tst_AiCorePart3.cpp
         tests/AiTestFixtures.h
         tests/AiTestFixtures.cpp
     )
@@ -455,7 +458,7 @@ if(AICORE_BUILD_TESTS)
         target_compile_definitions(AiCoreTests PRIVATE AICORE_HAS_UI=1)
     endif()
     if(MSVC)
-        target_compile_options(AiCoreTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj /Od /Zm200)
+        target_compile_options(AiCoreTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj /Od)
     endif()
     add_test(NAME AiCoreStandaloneTests COMMAND AiCoreTests -v1 -o -,txt)
 
