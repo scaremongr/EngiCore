@@ -220,6 +220,14 @@ QJsonObject parseToolArgsDetailed(const QJsonValue &argsVal,
         }
     }
 
+    // Last resort: raw line breaks in code strings, invalid escapes, trailing commas.
+    QJsonObject repaired;
+    if (AiCliSubscriptionBackend::parseLenientJsonObject(rawStr, &repaired) ||
+        (firstBrace >= 0 && lastBrace > firstBrace &&
+         AiCliSubscriptionBackend::parseLenientJsonObject(rawStr.mid(firstBrace, lastBrace - firstBrace + 1), &repaired))) {
+        return repaired;
+    }
+
     if (parseFailedOut) *parseFailedOut = true;
     if (rawSnippetOut) *rawSnippetOut = rawStr.left(240);
     return {};
@@ -1015,6 +1023,7 @@ void AiLlmClient::abort()
         AiCliSubscriptionBackend::terminateProcessTree(proc);
         proc->deleteLater();
     }
+    mCliVisionDir.reset();
     mBusy = false;
 }
 
@@ -1435,7 +1444,8 @@ QString AiLlmClient::formatHttpErrorForUser(int statusCode,
 bool AiLlmClient::guessModelSupportsVision(const QString &modelId, AiProviderType provider)
 {
     if (isCliSubscriptionProvider(provider)) {
-        return false;
+        // The CLI receives images as files; only the Codex Spark models are text-only.
+        return !modelId.contains(QLatin1String("spark"), Qt::CaseInsensitive);
     }
     const QString m = modelId.trimmed().toLower();
     if (m.isEmpty()) {
@@ -1455,7 +1465,7 @@ bool AiLlmClient::guessModelSupportsVision(const QString &modelId, AiProviderTyp
     if (m.contains("vision") || m.contains("-vl") || m.contains("vl:") || m.contains("llava") ||
         m.contains("pixtral") || m.contains("minicpm-v") || m.contains("internvl") ||
         m.contains("claude-3") || m.contains("claude-4") || m.contains("claude-sonnet") ||
-        m.contains("claude-opus") || m.contains("claude-haiku") ||
+        m.contains("claude-opus") || m.contains("claude-haiku") || m.contains("claude-fable") ||
         m.contains("gpt-4o") || m.contains("gpt-4.1") || m.contains("gpt-4.5") || m.contains("gpt-5") ||
         m.contains("openai/o3") || m.contains("openai/o4") || m == "o3" || m == "o4-mini" ||
         m.contains("gemini") || m.contains("gemma-3") || m.contains("gemma3") ||
@@ -1608,15 +1618,15 @@ QList<AiProviderProfile> AiLlmClient::builtInPresets()
         },
         AiProviderProfile{
             "claude_cli", "Claude Code CLI (подписка Pro/Max)", AiProviderType::ClaudeCli,
-            "", "", "auto", "", false, -1.0, false
+            "", "", "auto", "", false, -1.0, true
         },
         AiProviderProfile{
             "codex_cli", "OpenAI Codex CLI (подписка ChatGPT Plus/Pro)", AiProviderType::CodexCli,
-            "", "", "auto", "", false, -1.0, false
+            "", "", "auto", "", false, -1.0, true
         },
         AiProviderProfile{
             "gemini_cli", "Gemini CLI (подписка Google / AI Pro)", AiProviderType::GeminiCli,
-            "", "", "auto", "", false, -1.0, false
+            "", "", "auto", "", false, -1.0, true
         }
     };
 }
@@ -2153,6 +2163,26 @@ void AiLlmClient::ensureGigaChatTokenThenRun(const AiProviderProfile &profile,
         });
 }
 
+int AiLlmClient::turnStartIndex(const QJsonArray &openAiMessages)
+{
+    int start = -1;
+    bool afterToolResult = false;
+    for (int i = 0; i < openAiMessages.size(); ++i) {
+        const QJsonObject m = openAiMessages[i].toObject();
+        const QString role = m.value("role").toString();
+        if (role == QLatin1String("user")) {
+            bool hasImage = false;
+            for (const QJsonValue &part : m.value("content").toArray()) {
+                hasImage = hasImage || part.toObject().value("type").toString() == QLatin1String("image_url");
+            }
+            if (afterToolResult && hasImage) continue;
+            start = i;
+        }
+        afterToolResult = role == QLatin1String("tool");
+    }
+    return start;
+}
+
 QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
                                              const QJsonArray &messages,
                                              const QJsonArray &tools,
@@ -2182,23 +2212,7 @@ QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
     //    with non-empty tool_calls and non-empty _turn_reasoning/reasoning_content) on all OpenAI-compatible
     //    gateways/local servers (OpenRouter, DeepSeek, Ollama, vLLM/LM Studio, DashScope, Zhipu, Moonshot,
     //    CustomOpenAi), and strip it from older turns to save tokens.
-    //    A rendered sheet that the agent attaches after a tool result is a "user" message too, but it does not
-    //    start a new turn.
-    int lastUserIdx = -1;
-    bool afterToolResult = false;
-    for (int i = 0; i < messages.size(); ++i) {
-        const QJsonObject m = messages[i].toObject();
-        const QString role = m.value("role").toString();
-        if (role == QLatin1String("user")) {
-            bool hasImage = false;
-            for (const QJsonValue &part : m.value("content").toArray()) {
-                hasImage = hasImage || part.toObject().value("type").toString() == QLatin1String("image_url");
-            }
-            if (afterToolResult && hasImage) continue;
-            lastUserIdx = i;
-        }
-        afterToolResult = role == QLatin1String("tool");
-    }
+    const int lastUserIdx = turnStartIndex(messages);
     const bool isOpenRouter = profile.provider == AiProviderType::OpenRouter || urlLow.contains("openrouter.ai");
     const bool isGeminiDirect = profile.provider == AiProviderType::GoogleGemini ||
                                 urlLow.contains("generativelanguage.googleapis.com");
@@ -3404,9 +3418,6 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
     const bool statefulCli = !isTest && options.cliStatefulSession;
     const QString resumeId = statefulCli ? options.cliResumeSessionId.trimmed() : QString();
     const bool resumeAttempt = !resumeId.isEmpty();
-    const QStringList args = AiCliSubscriptionBackend::buildArguments(
-        profile, isTest, options.reasoningEffort,
-        resumeAttempt ? resumeId : QString(), statefulCli);
     QJsonArray deltaMessages = options.cliDeltaMessages;
     if (deltaMessages.isEmpty() && options.cliSentMessageCount > 0 &&
         options.cliSentMessageCount < messages.size()) {
@@ -3415,9 +3426,19 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
         }
     }
     const bool useDeltaPrompt = resumeAttempt && !deltaMessages.isEmpty();
+    AiCliSubscriptionBackend::VisionFiles vision;
+    if (!isTest && profile.supportsVision) {
+        // A resumed session has already seen everything before the delta.
+        vision = AiCliSubscriptionBackend::materializeVisionImages(
+            profile.provider, useDeltaPrompt ? deltaMessages : messages, !useDeltaPrompt);
+    }
     const QByteArray promptBytes = (useDeltaPrompt
-        ? AiCliSubscriptionBackend::buildDeltaPromptForCli(deltaMessages, isTest, options.cliAddedTools)
-        : AiCliSubscriptionBackend::buildPromptForCli(messages, tools, isTest)).toUtf8();
+        ? AiCliSubscriptionBackend::buildDeltaPromptForCli(deltaMessages, isTest, options.cliAddedTools, vision)
+        : AiCliSubscriptionBackend::buildPromptForCli(messages, tools, isTest, vision)).toUtf8();
+    const QStringList args = AiCliSubscriptionBackend::buildArguments(
+        profile, isTest, options.reasoningEffort,
+        resumeAttempt ? resumeId : QString(), statefulCli, vision);
+    mCliVisionDir = vision.dir; // the only owner once this function returns
 
     struct CliRunState {
         AiCliSubscriptionBackend::StreamAccumulator acc;
@@ -3459,6 +3480,7 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
         mBusy = false;
         proc->deleteLater();
         if (gen != mRequestGen) return;
+        mCliVisionDir.reset();
         const QString msg = AiCliSubscriptionBackend::formatCliTimeoutError(
             profile.provider, exePath, profile.model, timeoutMs, isTest,
             receivedAnyOutput, stdErrTail, stdOutTail);
@@ -3505,6 +3527,7 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
             profile.provider, exePath, -1, proc->errorString(), QString());
         proc->deleteLater();
         if (gen != mRequestGen) return;
+        mCliVisionDir.reset();
         if (isTest) {
             emit testFinished(false, msg);
         } else {
@@ -3534,6 +3557,7 @@ void AiLlmClient::sendCliSubscription(const AiProviderProfile &profile,
         mBusy = false;
         proc->deleteLater();
         if (gen != mRequestGen) return;
+        mCliVisionDir.reset();
 
         const QString stdErrStr = QString::fromUtf8(state->stderrBuf).trimmed();
         const AiLlmResponse resp = state->acc.finalizeResponse(exitCode, stdErrStr, exePath);
