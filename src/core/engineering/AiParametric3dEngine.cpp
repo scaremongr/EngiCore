@@ -2330,7 +2330,8 @@ QJsonObject AiParametric3dModel::toSummaryJson() const
             std::round((bboxMax[2] - bboxMin[2]) * 1000.0) * 0.001
         }},
         {QStringLiteral("bbox_min_mm"), QJsonArray{bboxMin[0], bboxMin[1], bboxMin[2]}},
-        {QStringLiteral("bbox_max_mm"), QJsonArray{bboxMax[0], bboxMax[1], bboxMax[2]}}
+        {QStringLiteral("bbox_max_mm"), QJsonArray{bboxMax[0], bboxMax[1], bboxMax[2]}},
+        {QStringLiteral("mates_applied"), appliedMates}
     };
 }
 
@@ -2612,6 +2613,207 @@ bool AiParametric3dEngine::buildFromJson(const QJsonObject &spec,
         computeMeshMetrics(pm);
         pm.isManifold = isWatertightManifold(pm);
         outModel.parts.append(pm);
+    }
+
+    // S3-05: Declarative 3D assembly mates[] solver with conflict detection
+    if (spec.contains(QStringLiteral("mates")) && spec.value(QStringLiteral("mates")).isArray()) {
+        const QJsonArray matesArr = spec.value(QStringLiteral("mates")).toArray();
+        QHash<QString, int> nameToIdx;
+        for (int i = 0; i < outModel.parts.size(); ++i) {
+            nameToIdx.insert(outModel.parts.at(i).name.trimmed().toLower(), i);
+        }
+
+        // Track locked translation axes per part to detect contradictory mates
+        struct PartLock { bool locked[3] = {false, false, false}; QString reason[3]; };
+        QList<PartLock> locks(outModel.parts.size());
+
+        auto parseFaceRef = [](const QString &raw, int &axisOut, int &sideOut) -> bool {
+            // sideOut: +1 for max face (right/back/top), -1 for min face (left/front/bottom), 0 for axis center
+            const QString s = raw.trimmed().toLower();
+            if (s == QLatin1String("top") || s == QLatin1String("+z") || s == QLatin1String("z_max")) { axisOut = 2; sideOut = +1; return true; }
+            if (s == QLatin1String("bottom") || s == QLatin1String("-z") || s == QLatin1String("z_min")) { axisOut = 2; sideOut = -1; return true; }
+            if (s == QLatin1String("right") || s == QLatin1String("+x") || s == QLatin1String("x_max")) { axisOut = 0; sideOut = +1; return true; }
+            if (s == QLatin1String("left") || s == QLatin1String("-x") || s == QLatin1String("x_min")) { axisOut = 0; sideOut = -1; return true; }
+            if (s == QLatin1String("back") || s == QLatin1String("+y") || s == QLatin1String("y_max")) { axisOut = 1; sideOut = +1; return true; }
+            if (s == QLatin1String("front") || s == QLatin1String("-y") || s == QLatin1String("y_min")) { axisOut = 1; sideOut = -1; return true; }
+            if (s == QLatin1String("axis_x") || s == QLatin1String("x") || s == QLatin1String("center_x")) { axisOut = 0; sideOut = 0; return true; }
+            if (s == QLatin1String("axis_y") || s == QLatin1String("y") || s == QLatin1String("center_y")) { axisOut = 1; sideOut = 0; return true; }
+            if (s == QLatin1String("axis_z") || s == QLatin1String("z") || s == QLatin1String("center_z")) { axisOut = 2; sideOut = 0; return true; }
+            return false;
+        };
+
+        auto faceCoord = [](const AiParametric3dPartMesh &p, int axis, int side) -> double {
+            if (side > 0) return p.bboxMax[axis];
+            if (side < 0) return p.bboxMin[axis];
+            return 0.5 * (p.bboxMin[axis] + p.bboxMax[axis]);
+        };
+
+        auto translatePart = [](AiParametric3dPartMesh &p, double dx, double dy, double dz) {
+            if (std::abs(dx) < 1e-12 && std::abs(dy) < 1e-12 && std::abs(dz) < 1e-12) return;
+            for (Vec3 &v : p.vertices) {
+                v.x += dx;
+                v.y += dy;
+                v.z += dz;
+            }
+            p.bboxMin[0] += dx; p.bboxMax[0] += dx;
+            p.bboxMin[1] += dy; p.bboxMax[1] += dy;
+            p.bboxMin[2] += dz; p.bboxMax[2] += dz;
+            p.centerOfMassMm[0] += dx;
+            p.centerOfMassMm[1] += dy;
+            p.centerOfMassMm[2] += dz;
+        };
+
+        auto axisChar = [](int a) -> QString {
+            return a == 0 ? QStringLiteral("X") : (a == 1 ? QStringLiteral("Y") : QStringLiteral("Z"));
+        };
+
+        for (int mi = 0; mi < matesArr.size(); ++mi) {
+            if (!matesArr.at(mi).isObject()) {
+                if (errOut) *errOut = QStringLiteral("mates[%1] must be a JSON object.").arg(mi);
+                return false;
+            }
+            const QJsonObject mo = matesArr.at(mi).toObject();
+            const QString mType = mo.value(QStringLiteral("type")).toString().trimmed().toLower();
+            // Anchor part ("target" / "part_a" / "anchor") and movable part ("part" / "part_b" / "moving")
+            const QString targetName = mo.value(QStringLiteral("target")).toString(
+                mo.value(QStringLiteral("part_a")).toString(
+                    mo.value(QStringLiteral("anchor")).toString())).trimmed();
+            const QString partName = mo.value(QStringLiteral("part")).toString(
+                mo.value(QStringLiteral("part_b")).toString(
+                    mo.value(QStringLiteral("moving")).toString())).trimmed();
+
+            const int tIdx = nameToIdx.value(targetName.toLower(), -1);
+            const int pIdx = nameToIdx.value(partName.toLower(), -1);
+            if (tIdx < 0 || pIdx < 0) {
+                if (errOut) {
+                    *errOut = QStringLiteral("mates[%1] (%2): unknown part name (target='%3', part='%4').")
+                                  .arg(mi).arg(mType, targetName, partName);
+                }
+                return false;
+            }
+            if (tIdx == pIdx) {
+                if (errOut) *errOut = QStringLiteral("mates[%1]: cannot mate part '%2' with itself.").arg(mi).arg(partName);
+                return false;
+            }
+
+            const AiParametric3dPartMesh &anchor = outModel.parts.at(tIdx);
+            AiParametric3dPartMesh &moving = outModel.parts[pIdx];
+            const double offsetMm = mo.value(QStringLiteral("offset_mm")).toDouble(
+                mo.value(QStringLiteral("distance_mm")).toDouble(0.0));
+            if (!std::isfinite(offsetMm)) {
+                if (errOut) *errOut = QStringLiteral("mates[%1]: non-finite offset_mm/distance_mm.").arg(mi);
+                return false;
+            }
+
+            double delta[3] = {0.0, 0.0, 0.0};
+            bool constrained[3] = {false, false, false};
+
+            if (mType == QLatin1String("coaxial")) {
+                const QString axStr = mo.value(QStringLiteral("axis")).toString(
+                    mo.value(QStringLiteral("face")).toString(QStringLiteral("axis_z"))).trimmed();
+                int mainAx = 2, sideTmp = 0;
+                if (!parseFaceRef(axStr, mainAx, sideTmp)) {
+                    if (errOut) *errOut = QStringLiteral("mates[%1] coaxial: invalid axis '%2'.").arg(mi).arg(axStr);
+                    return false;
+                }
+                for (int a = 0; a < 3; ++a) {
+                    if (a == mainAx) continue;
+                    const double targetC = 0.5 * (anchor.bboxMin[a] + anchor.bboxMax[a]);
+                    const double movingC = 0.5 * (moving.bboxMin[a] + moving.bboxMax[a]);
+                    delta[a] = targetC - movingC;
+                    constrained[a] = true;
+                }
+                if (std::abs(offsetMm) > 1e-9) {
+                    const double targetC = 0.5 * (anchor.bboxMin[mainAx] + anchor.bboxMax[mainAx]);
+                    const double movingC = 0.5 * (moving.bboxMin[mainAx] + moving.bboxMax[mainAx]);
+                    delta[mainAx] = (targetC + offsetMm) - movingC;
+                    constrained[mainAx] = true;
+                }
+            } else if (mType == QLatin1String("coincident_plane") || mType == QLatin1String("coincident") ||
+                       mType == QLatin1String("distance")) {
+                const QString tFaceStr = mo.value(QStringLiteral("target_face")).toString(
+                    mo.value(QStringLiteral("face_a")).toString(
+                        mo.value(QStringLiteral("target_plane")).toString())).trimmed();
+                const QString pFaceStr = mo.value(QStringLiteral("part_face")).toString(
+                    mo.value(QStringLiteral("face_b")).toString(
+                        mo.value(QStringLiteral("face")).toString(
+                            mo.value(QStringLiteral("plane")).toString()))).trimmed();
+                int tAx = 2, tSide = +1;
+                int pAx = 2, pSide = -1;
+                if (!parseFaceRef(tFaceStr, tAx, tSide) || !parseFaceRef(pFaceStr, pAx, pSide)) {
+                    if (errOut) {
+                        *errOut = QStringLiteral("mates[%1] (%2): invalid face specification (target_face='%3', part_face='%4').")
+                                      .arg(mi).arg(mType, tFaceStr, pFaceStr);
+                    }
+                    return false;
+                }
+                if (tAx != pAx) {
+                    if (errOut) {
+                        *errOut = QStringLiteral("mates[%1] (%2): incompatible non-parallel faces '%3' (%4) and '%5' (%6).")
+                                      .arg(mi).arg(mType, tFaceStr, axisChar(tAx), pFaceStr, axisChar(pAx));
+                    }
+                    return false;
+                }
+                // Positive distance/offset moves outward along anchor face normal (or +axis if center plane)
+                const double dirSign = (tSide != 0) ? static_cast<double>(tSide) : 1.0;
+                const double targetCoord = faceCoord(anchor, tAx, tSide) + dirSign * offsetMm;
+                const double movingCoord = faceCoord(moving, pAx, pSide);
+                delta[tAx] = targetCoord - movingCoord;
+                constrained[tAx] = true;
+            } else if (mType == QLatin1String("align_axes") || mType == QLatin1String("align")) {
+                const QString axStr = mo.value(QStringLiteral("axis")).toString(
+                    mo.value(QStringLiteral("part_face")).toString(
+                        mo.value(QStringLiteral("face")).toString(QStringLiteral("axis_z")))).trimmed();
+                int ax = 2, sideTmp = 0;
+                if (!parseFaceRef(axStr, ax, sideTmp)) {
+                    if (errOut) *errOut = QStringLiteral("mates[%1] align_axes: invalid axis '%2'.").arg(mi).arg(axStr);
+                    return false;
+                }
+                const double targetC = 0.5 * (anchor.bboxMin[ax] + anchor.bboxMax[ax]) + offsetMm;
+                const double movingC = 0.5 * (moving.bboxMin[ax] + moving.bboxMax[ax]);
+                delta[ax] = targetC - movingC;
+                constrained[ax] = true;
+            } else {
+                if (errOut) {
+                    *errOut = QStringLiteral("mates[%1]: unsupported mate type '%2' (supported: coaxial, coincident_plane, distance, align_axes).")
+                                  .arg(mi).arg(mType);
+                }
+                return false;
+            }
+
+            // Conflict / contradiction check against previously locked axes of the same movable part
+            for (int a = 0; a < 3; ++a) {
+                if (!constrained[a]) continue;
+                if (locks[pIdx].locked[a] && std::abs(delta[a]) > 1e-3) {
+                    if (errOut) {
+                        *errOut = QStringLiteral("Conflicting mate[%1] (%2) on part '%3': axis %4 already locked by %5 (contradiction delta=%6 mm).")
+                                      .arg(mi).arg(mType, moving.name, axisChar(a), locks[pIdx].reason[a])
+                                      .arg(delta[a], 0, 'f', 3);
+                    }
+                    return false;
+                }
+            }
+
+            translatePart(moving, delta[0], delta[1], delta[2]);
+            for (int a = 0; a < 3; ++a) {
+                if (constrained[a] && !locks[pIdx].locked[a]) {
+                    locks[pIdx].locked[a] = true;
+                    locks[pIdx].reason[a] = QStringLiteral("mates[%1](%2->%3)").arg(mi).arg(mType, anchor.name);
+                }
+            }
+
+            outModel.appliedMates.append(QJsonObject{
+                {QStringLiteral("index"), mi},
+                {QStringLiteral("type"), mType},
+                {QStringLiteral("target"), anchor.name},
+                {QStringLiteral("part"), moving.name},
+                {QStringLiteral("offset_mm"), offsetMm},
+                {QStringLiteral("applied_delta_mm"), QJsonArray{
+                    std::round(delta[0] * 1000.0) * 0.001,
+                    std::round(delta[1] * 1000.0) * 0.001,
+                    std::round(delta[2] * 1000.0) * 0.001}}
+            });
+        }
     }
 
     recomputeModelMassProperties(outModel);

@@ -73,6 +73,7 @@ private slots:
     void testS301AutoZoomIssuesOnA1Sheet();
     void testS302DynamicBlockReconciliation();
     void testS304MaterialCatalogAndMassPropertiesInTitleBlock();
+    void testS305NativeStepAp214AndAssemblyMates();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -4536,6 +4537,164 @@ void tst_AiEng::testS304MaterialCatalogAndMassPropertiesInTitleBlock()
     QVERIFY2(inspDump.contains(expectedMassLabel) && inspDump.contains(QStringLiteral("Сталь 45")),
              qPrintable(QStringLiteral("Generated DWG title block missing mass '%1' or material 'Сталь 45': %2")
                             .arg(expectedMassLabel, inspDump.left(1200))));
+}
+
+void tst_AiEng::testS305NativeStepAp214AndAssemblyMates()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Assemble 3 parts strictly via declarative mates[] (parts start offset far apart, mates snap them!)
+    //    - BasePlate: 160 x 160 x 20 mm centered in XY at (0,0), z in [0, 20]
+    //    - HubSleeve: cylinder R=40, H=80 starting displaced at (300, -250, -50) -> coaxial(axis_z) + coincident_plane(top/bottom) -> z in [20, 100], centered at (0,0)
+    //    - TopCap: cylinder R=55, H=15 starting displaced at (-180, 120, 400) -> coaxial(axis_z) + distance(top/bottom, offset_mm=10) -> z in [110, 125], centered at (0,0)
+    const QJsonObject asmArgs{
+        {QStringLiteral("mode"), QStringLiteral("build_parametric")},
+        {QStringLiteral("name"), QStringLiteral("Узел_подшипника_S305")},
+        {QStringLiteral("material"), QStringLiteral("Сталь 45")},
+        {QStringLiteral("output_dir"), tmp.path()},
+        {QStringLiteral("export_step"), true},
+        {QStringLiteral("export_stl"), false},
+        {QStringLiteral("export_obj"), false},
+        {QStringLiteral("export_dwg"), false},
+        {QStringLiteral("render_views"), QJsonArray{}},
+        {QStringLiteral("parts"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("BasePlate")},
+                {QStringLiteral("material"), QStringLiteral("Ст3")},
+                {QStringLiteral("color"), QStringLiteral("#7A8FA6")},
+                {QStringLiteral("type"), QStringLiteral("box")},
+                {QStringLiteral("size"), QJsonArray{160.0, 160.0, 20.0}},
+                {QStringLiteral("translate"), QJsonArray{-80.0, -80.0, 0.0}}
+            },
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("HubSleeve")},
+                {QStringLiteral("material"), QStringLiteral("Сталь 45")},
+                {QStringLiteral("color"), QStringLiteral("#5C7694")},
+                {QStringLiteral("type"), QStringLiteral("cylinder")},
+                {QStringLiteral("radius"), 40.0},
+                {QStringLiteral("height"), 80.0},
+                {QStringLiteral("segments"), 36},
+                {QStringLiteral("translate"), QJsonArray{300.0, -250.0, -50.0}}
+            },
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("TopCap")},
+                {QStringLiteral("material"), QStringLiteral("Д16Т")},
+                {QStringLiteral("color"), QStringLiteral("#C5D2DE")},
+                {QStringLiteral("type"), QStringLiteral("cylinder")},
+                {QStringLiteral("radius"), 55.0},
+                {QStringLiteral("height"), 15.0},
+                {QStringLiteral("segments"), 36},
+                {QStringLiteral("translate"), QJsonArray{-180.0, 120.0, 400.0}}
+            }
+        }},
+        {QStringLiteral("mates"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("coaxial")}, {QStringLiteral("target"), QStringLiteral("BasePlate")}, {QStringLiteral("part"), QStringLiteral("HubSleeve")}, {QStringLiteral("axis"), QStringLiteral("axis_z")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("coincident_plane")}, {QStringLiteral("target"), QStringLiteral("BasePlate")}, {QStringLiteral("target_face"), QStringLiteral("top")}, {QStringLiteral("part"), QStringLiteral("HubSleeve")}, {QStringLiteral("part_face"), QStringLiteral("bottom")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("coaxial")}, {QStringLiteral("target"), QStringLiteral("HubSleeve")}, {QStringLiteral("part"), QStringLiteral("TopCap")}, {QStringLiteral("axis"), QStringLiteral("axis_z")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("distance")}, {QStringLiteral("target"), QStringLiteral("HubSleeve")}, {QStringLiteral("target_face"), QStringLiteral("top")}, {QStringLiteral("part"), QStringLiteral("TopCap")}, {QStringLiteral("part_face"), QStringLiteral("bottom")}, {QStringLiteral("offset_mm"), 10.0}}
+        }}
+    };
+
+    const QJsonObject buildResp = AiCadOfficeEngine::buildCad3d(asmArgs);
+    QVERIFY2(buildResp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(buildResp).toJson(QJsonDocument::Compact))));
+    const QJsonObject buildRes = buildResp.value(QStringLiteral("result")).toObject();
+    const QString stepPath = buildRes.value(QStringLiteral("step_path")).toString();
+    QVERIFY2(!stepPath.isEmpty() && QFileInfo::exists(stepPath), "build_cad_3d(export_step=true) must create .step without FreeCAD");
+    QCOMPARE(buildRes.value(QStringLiteral("mates_applied")).toArray().size(), 4);
+
+    // Verify assembled bbox: X in [-80,80] (160), Y in [-80,80] (160), Z in [0, 125] (125)
+    const QJsonArray builtBbox = buildRes.value(QStringLiteral("bbox_mm")).toArray();
+    QCOMPARE(builtBbox.size(), 3);
+    QVERIFY(std::abs(builtBbox.at(0).toDouble() - 160.0) < 0.1);
+    QVERIFY(std::abs(builtBbox.at(1).toDouble() - 160.0) < 0.1);
+    QVERIFY(std::abs(builtBbox.at(2).toDouble() - 125.0) < 0.1);
+
+    // Verify STEP AP214 raw header & assembly entities
+    {
+        QFile sf(stepPath);
+        QVERIFY(sf.open(QIODevice::ReadOnly));
+        const QString stepTxt = QString::fromUtf8(sf.readAll());
+        QVERIFY(stepTxt.contains(QLatin1String("ISO-10303-21;")));
+        QVERIFY(stepTxt.contains(QLatin1String("AUTOMOTIVE_DESIGN")));
+        QVERIFY(stepTxt.contains(QLatin1String("NEXT_ASSEMBLY_USAGE_OCCURRENCE")));
+        QVERIFY(stepTxt.contains(QLatin1String("FACETED_BREP")));
+        QVERIFY(stepTxt.contains(QLatin1String("CLOSED_SHELL")));
+        QVERIFY(stepTxt.contains(QLatin1String("COLOUR_RGB")));
+        QVERIFY(stepTxt.contains(QLatin1String("STYLED_ITEM")));
+    }
+
+    // 2. Native inspect_step_iges on clean machine without FreeCAD (adapter_cli_path="__none__", skip_system_discovery=true)
+    const QJsonObject inspResp = AiCadOfficeEngine::inspectOrConvertStepIges(QJsonObject{
+        {QStringLiteral("mode"), QStringLiteral("inspect")},
+        {QStringLiteral("file_path"), stepPath},
+        {QStringLiteral("adapter_cli_path"), QStringLiteral("__none__")},
+        {QStringLiteral("skip_system_discovery"), true}
+    });
+    QVERIFY2(inspResp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(inspResp).toJson(QJsonDocument::Compact))));
+    const QJsonObject inspRes = inspResp.value(QStringLiteral("result")).toObject();
+    QVERIFY(inspRes.value(QStringLiteral("native_step_engine")).toBool());
+    QCOMPARE(inspRes.value(QStringLiteral("parts_count")).toInt(), 3);
+    QCOMPARE(inspRes.value(QStringLiteral("solids_count")).toInt(), 3);
+    QCOMPARE(inspRes.value(QStringLiteral("assembly_relations_count")).toInt(), 3);
+    QVERIFY(inspRes.value(QStringLiteral("faces_count")).toInt() > 100);
+
+    QStringList readPartNames;
+    for (const QJsonValue &pv : inspRes.value(QStringLiteral("parts")).toArray()) {
+        readPartNames.append(pv.toObject().value(QStringLiteral("name")).toString());
+    }
+    QVERIFY2(readPartNames.contains(QStringLiteral("BasePlate")) &&
+             readPartNames.contains(QStringLiteral("HubSleeve")) &&
+             readPartNames.contains(QStringLiteral("TopCap")),
+             qPrintable(readPartNames.join(QStringLiteral(", "))));
+
+    const QJsonArray stepSize = inspRes.value(QStringLiteral("bbox_mm")).toObject().value(QStringLiteral("size")).toArray();
+    QCOMPARE(stepSize.size(), 3);
+    QVERIFY(std::abs(stepSize.at(0).toDouble() - 160.0) < 0.2);
+    QVERIFY(std::abs(stepSize.at(1).toDouble() - 160.0) < 0.2);
+    QVERIFY(std::abs(stepSize.at(2).toDouble() - 125.0) < 0.2);
+
+    // 3. Native conversion STEP -> STL & STEP -> IFC4 without FreeCAD
+    const QString outStl = QDir(tmp.path()).filePath(QStringLiteral("from_step.stl"));
+    const QJsonObject convStl = AiCadOfficeEngine::inspectOrConvertStepIges(QJsonObject{
+        {QStringLiteral("mode"), QStringLiteral("convert_to_stl")},
+        {QStringLiteral("file_path"), stepPath},
+        {QStringLiteral("output_path"), outStl},
+        {QStringLiteral("adapter_cli_path"), QStringLiteral("__none__")},
+        {QStringLiteral("skip_system_discovery"), true}
+    });
+    QVERIFY2(convStl.value(QStringLiteral("ok")).toBool(), qPrintable(convStl.value(QStringLiteral("error")).toString()));
+    QVERIFY(QFileInfo(outStl).size() > 500);
+
+    const QString outIfc = QDir(tmp.path()).filePath(QStringLiteral("from_step.ifc"));
+    const QJsonObject convIfc = AiCadOfficeEngine::inspectOrConvertStepIges(QJsonObject{
+        {QStringLiteral("mode"), QStringLiteral("convert_to_ifc")},
+        {QStringLiteral("file_path"), stepPath},
+        {QStringLiteral("output_path"), outIfc},
+        {QStringLiteral("adapter_cli_path"), QStringLiteral("__none__")},
+        {QStringLiteral("skip_system_discovery"), true}
+    });
+    QVERIFY2(convIfc.value(QStringLiteral("ok")).toBool(), qPrintable(convIfc.value(QStringLiteral("error")).toString()));
+    QVERIFY(QFileInfo(outIfc).size() > 500);
+
+    // 4. Contradictory mates detection must fail cleanly with explicit diagnostic!
+    QJsonObject badSpec = asmArgs;
+    QJsonArray badMates = asmArgs.value(QStringLiteral("mates")).toArray();
+    badMates.append(QJsonObject{
+        {QStringLiteral("type"), QStringLiteral("distance")},
+        {QStringLiteral("target"), QStringLiteral("BasePlate")},
+        {QStringLiteral("target_face"), QStringLiteral("top")},
+        {QStringLiteral("part"), QStringLiteral("HubSleeve")},
+        {QStringLiteral("part_face"), QStringLiteral("bottom")},
+        {QStringLiteral("offset_mm"), 45.0} // contradicts coincident_plane(offset=0) on Z!
+    });
+    badSpec.insert(QStringLiteral("mates"), badMates);
+    AiParametric3dModel badModel;
+    QString conflictErr;
+    QVERIFY(!AiParametric3dEngine::buildFromJson(badSpec, badModel, &conflictErr));
+    QVERIFY2(conflictErr.contains(QLatin1String("Conflicting mate"), Qt::CaseInsensitive), qPrintable(conflictErr));
 }
 
 QTEST_MAIN(tst_AiEng)
