@@ -323,6 +323,12 @@ QString imageDataUrl(int w, int h, const char *format = "PNG")
     return QStringLiteral("data:image/%1;base64,%2").arg(QString::fromLatin1(format).toLower(), QString::fromLatin1(bytes.toBase64()));
 }
 
+/// Windows converts environment variables to the ANSI code page, so text travels as base64.
+QString mockVariable(const char *name)
+{
+    return QString::fromUtf8(QByteArray::fromBase64(qgetenv(name)));
+}
+
 /// Plays a subscription CLI. The parent test selects the behaviour through AICORE_MOCK_CLI and reads what the
 /// process has seen from AICORE_MOCK_LOG (one JSON object per run).
 int runMockCli(int argc, char **argv)
@@ -356,7 +362,7 @@ int runMockCli(int argc, char **argv)
                                 {"file_mode", int(QFile::permissions(f))},
                                 {"dir_mode", int(QFile::permissions(QFileInfo(f).absolutePath()))}});
     }
-    QFile log(qEnvironmentVariable("AICORE_MOCK_LOG"));
+    QFile log(mockVariable("AICORE_MOCK_LOG"));
     if (!log.open(QIODevice::Append)) return 4;
     log.write(compact(QJsonObject{{"args", QJsonArray::fromStringList(args)}, {"prompt", prompt}, {"files", seen}}) + "\n");
     log.close();
@@ -367,7 +373,7 @@ int runMockCli(int argc, char **argv)
         return 7;
     }
     const QString answer = mode == QLatin1String("tool_call")
-        ? qEnvironmentVariable("AICORE_MOCK_ANSWER") : QStringLiteral("Вижу изображений: %1").arg(files.size());
+        ? mockVariable("AICORE_MOCK_ANSWER") : QStringLiteral("Вижу изображений: %1").arg(files.size());
     QList<QJsonObject> events;
     if (codex) {
         events << QJsonObject{{"type", "thread.started"}, {"thread_id", "thread-1"}}
@@ -391,8 +397,8 @@ public:
     explicit MockCli(const char *mode, const QString &answer = QString())
     {
         qputenv("AICORE_MOCK_CLI", mode);
-        qputenv("AICORE_MOCK_LOG", logPath().toUtf8());
-        qputenv("AICORE_MOCK_ANSWER", answer.toUtf8());
+        qputenv("AICORE_MOCK_LOG", logPath().toUtf8().toBase64());
+        qputenv("AICORE_MOCK_ANSWER", answer.toUtf8().toBase64());
     }
     ~MockCli()
     {
