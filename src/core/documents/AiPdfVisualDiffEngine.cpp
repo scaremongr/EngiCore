@@ -325,27 +325,26 @@ QList<Cluster> clusterChanges(const std::vector<quint8> &diff, int w, int h, dou
     return out;
 }
 
-/// "#12" in a 3x5 bitmap font: QPainter::drawText needs QGuiApplication, which CLI hosts lack.
-void drawTag(QImage &img, int x, int y, int number, int scale)
+/// "#12" in a small bitmap font: QPainter::drawText needs QGuiApplication, which CLI hosts lack.
+void drawTag(QImage &img, int x, int bottom, int number, int scale)
 {
-    static const quint16 glyphs[11] = {
-        0b111101101101111, 0b010110010010111, 0b111001111100111, 0b111001111001111, 0b101101111001001,
-        0b111100111001111, 0b111100111101111, 0b111001001001001, 0b111101111101111, 0b111101111001111,
-        0b101111101111101 // '#'
-    };
+    static const char *const digitRows[10] = {
+        "111101101101111", "010110010010111", "111001111100111", "111001111001111", "101101111001001",
+        "111100111001111", "111100111101111", "111001001001001", "111101111101111", "111101111001111"};
+    static const char hash[] = "0101011111010101111101010";
     const QString digits = QString::number(number);
-    const int width = (4 * (int(digits.size()) + 1) + 1) * scale, height = 7 * scale;
+    const int width = (8 + 4 * int(digits.size())) * scale, height = 7 * scale;
     x = qBound(0, x, qMax(0, img.width() - width));
-    y = qBound(0, y, qMax(0, img.height() - height));
+    const int y = qBound(0, bottom - height, qMax(0, img.height() - height));
     QPainter p(&img);
     p.fillRect(QRect(x, y, width, height), QColor::fromRgb(kFrame));
-    for (int c = 0; c <= digits.size(); ++c) {
-        const quint16 g = glyphs[c == 0 ? 10 : digits.at(c - 1).digitValue()];
-        for (int bit = 0; bit < 15; ++bit) {
-            if (!(g & (1 << (14 - bit)))) continue;
-            p.fillRect(QRect(x + (1 + c * 4 + bit % 3) * scale, y + (1 + bit / 3) * scale, scale, scale), Qt::white);
+    auto glyph = [&](const char *bits, int cols, int col0) {
+        for (int i = 0; i < cols * 5; ++i) {
+            if (bits[i] == '1') p.fillRect(QRect(x + (col0 + i % cols) * scale, y + (1 + i / cols) * scale, scale, scale), Qt::white);
         }
-    }
+    };
+    glyph(hash, 5, 1);
+    for (int c = 0; c < digits.size(); ++c) glyph(digitRows[digits.at(c).digitValue()], 3, 7 + c * 4);
 }
 
 QImage solidInk(const InkMask &m, QRgb color)
@@ -404,8 +403,8 @@ QImage comparePixels(const QImage &oldImg, const QImage &newImg, double pxPerMm,
     pd.regionsTotal = clusters.size();
     pd.changedPixelRatio = clusters.isEmpty() ? 0.0 : double(changed) / double(qMax<qint64>(1, ink));
 
-    const int pad = qMax(2, qRound(0.8 * pxPerMm));
-    const int tag = qMax(1, qRound(0.45 * pxPerMm));
+    const int pad = qMax(4, qRound(2.0 * pxPerMm)); // keeps the frame clear of the changed glyph
+    const int tag = qMax(2, qRound(0.7 * pxPerMm));
     for (int i = 0; i < clusters.size() && i < maxRegions; ++i) {
         const Cluster &c = clusters.at(i);
         const QRect box = c.box.adjusted(-pad, -pad, pad, pad).intersected(QRect(0, 0, w, h));
@@ -421,7 +420,7 @@ QImage comparePixels(const QImage &oldImg, const QImage &newImg, double pxPerMm,
         p.setPen(QPen(QColor::fromRgb(kFrame), qMax(1, qRound(0.35 * pxPerMm))));
         p.drawRect(box.adjusted(0, 0, -1, -1));
         p.end();
-        drawTag(img, box.x(), box.y() - 7 * tag, r.number, tag);
+        drawTag(img, box.x(), box.y(), r.number, tag);
     }
     return img;
 }
