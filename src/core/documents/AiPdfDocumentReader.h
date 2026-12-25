@@ -100,6 +100,8 @@ struct AICORE_EXPORT AiPdfReadResult
     QJsonObject toJson() const;
 };
 
+struct AiPdfPageGeometry;
+
 class AICORE_EXPORT AiPdfDocumentReader
 {
 public:
@@ -108,11 +110,14 @@ public:
     static bool ensurePdfRuntime(QString *errOut = nullptr);
 
     /// Text layer of one page as positioned cells in reading order (no rendering, no OCR).
+    /// `geometry` (AiPdfVectorExtractor::readPageGeometry) is needed for pages with /Rotate or a
+    /// shifted page box: some QtPdf versions report text there in unrotated user space.
     static QList<AiPdfTextFragment> extractTextLayer(QPdfDocument &pdf,
                                                      int pageIndex0,
                                                      const QString &documentSha256 = QString(),
                                                      int rotationDegrees = 0,
-                                                     bool *approximateOut = nullptr);
+                                                     bool *approximateOut = nullptr,
+                                                     const AiPdfPageGeometry *geometry = nullptr);
 
     /// Rebuilds tables from positioned fragments: columns come from the fullest row, and a
     /// cell missing in the source stays "" in its own column.

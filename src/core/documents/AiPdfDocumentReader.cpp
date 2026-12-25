@@ -1,4 +1,5 @@
 #include "AiPdfDocumentReader.h"
+#include "AiPdfVectorExtractor.h"
 
 #include "AiHostBridge.h"
 #include "AiToolCancellation.h"
@@ -132,10 +133,60 @@ QRectF unitedRect(const QRectF &a, const QRectF &b)
 /// character separately takes minutes on a dense drawing. PDFium already returns one
 /// rectangle per text object: a single call for the whole page is enough when the
 /// rectangles match characters or words one to one, and only ambiguous ranges are split.
+/// Whether this QtPdf build reports text rectangles on the displayed sheet. Older versions
+/// ignore /Rotate and the page box origin. Measured once on a page with a known answer.
+bool qtPdfReportsDisplayedText()
+{
+    static const bool displayed = [] {
+        const QByteArray body("BT /F1 10 Tf 0 1 -1 0 150 100 Tm (PROBE) Tj ET");
+        const QList<QByteArray> objects = {
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /Rotate 90 /MediaBox [50 50 350 650] /Contents 4 0 R "
+            "/Resources << /Font << /F1 5 0 R >> >> >>",
+            "<< /Length " + QByteArray::number(body.size()) + " >>\nstream\n" + body + "\nendstream",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"};
+        QByteArray data("%PDF-1.4\n"), table;
+        for (int i = 0; i < objects.size(); ++i) {
+            table += QByteArray::number(data.size()).rightJustified(10, '0') + " 00000 n \n";
+            data += QByteArray::number(i + 1) + " 0 obj\n" + objects.at(i) + "\nendobj\n";
+        }
+        const QByteArray start = QByteArray::number(data.size());
+        data += "xref\n0 6\n0000000000 65535 f \n" + table + "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n" + start + "\n%%EOF\n";
+        QBuffer buffer(&data);
+        QPdfDocument pdf;
+        if (!buffer.open(QIODevice::ReadOnly)) return false;
+        pdf.load(&buffer);
+        if (pdf.pageCount() != 1) return false;
+        // On the displayed 600 x 300 sheet the word starts 50 pt from the left, 100 pt from the top.
+        const QRectF r = pdf.getAllText(0).boundingRectangle();
+        return r.width() > r.height() && qAbs(r.left() - 50) < 5 && qAbs(r.bottom() - 100) < 5;
+    }();
+    return displayed;
+}
+
+QTransform textToDisplay(const AiPdfPageGeometry *g, const QSizeF &pagePt)
+{
+    if (!g || g->box.isEmpty() || pagePt.isEmpty()) return {};
+    if (g->rotationDegrees == 0 && qAbs(g->box.left()) < 0.01 && qAbs(g->box.top()) < 0.01) return {};
+    if (qtPdfReportsDisplayedText()) return {};
+    const double w = g->box.width(), h = g->box.height();
+    // Reported rectangle -> user space relative to the page box (Y up) -> displayed sheet (Y down).
+    const QTransform user(1, 0, 0, -1, -g->box.left(), pagePt.height() - g->box.top());
+    QTransform view(1, 0, 0, -1, 0, h);
+    if (g->rotationDegrees == 90) view = QTransform(0, 1, 1, 0, 0, 0);
+    else if (g->rotationDegrees == 180) view = QTransform(-1, 0, 0, 1, w, 0);
+    else if (g->rotationDegrees == 270) view = QTransform(0, -1, -1, 0, h, w);
+    const double shownW = g->rotationDegrees % 180 ? h : w;
+    const double k = pagePt.width() / shownW;
+    return user * view * QTransform::fromScale(k, k);
+}
+
 class PdfWordLocator
 {
 public:
-    PdfWordLocator(QPdfDocument &pdf, int page) : mPdf(pdf), mPage(page) { mClock.start(); }
+    PdfWordLocator(QPdfDocument &pdf, int page, const QTransform &toDisplay)
+        : mPdf(pdf), mPage(page), mToDisplay(toDisplay) { mClock.start(); }
 
     QList<PdfWord> locate(const QPdfSelection &all)
     {
@@ -163,12 +214,12 @@ public:
 private:
     static constexpr qint64 kBudgetMs = 6000;
 
-    static QList<QRectF> rectsOf(const QPdfSelection &sel)
+    QList<QRectF> rectsOf(const QPdfSelection &sel) const
     {
         QList<QRectF> out;
         const QList<QPolygonF> polys = sel.bounds();
         out.reserve(polys.size());
-        for (const QPolygonF &p : polys) out.append(p.boundingRect());
+        for (const QPolygonF &p : polys) out.append(mToDisplay.mapRect(p.boundingRect()));
         return out;
     }
 
@@ -221,7 +272,7 @@ private:
         if (assign(a, b, rects)) return;
         if (b - a == 1) return;
         if (mClock.elapsed() > kBudgetMs) {
-            interpolate(a, b, sel.boundingRectangle());
+            interpolate(a, b, mToDisplay.mapRect(sel.boundingRectangle()));
             return;
         }
         split(a, b);
@@ -263,6 +314,7 @@ private:
 
     QPdfDocument &mPdf;
     int mPage;
+    QTransform mToDisplay;
     QString mText;
     QList<PdfWord> mWords;
     QElapsedTimer mClock;
@@ -882,13 +934,14 @@ QList<AiPdfTextFragment> AiPdfDocumentReader::extractTextLayer(QPdfDocument &pdf
                                                                int pageIndex0,
                                                                const QString &documentSha256,
                                                                int rotationDegrees,
-                                                               bool *approximateOut)
+                                                               bool *approximateOut,
+                                                               const AiPdfPageGeometry *geometry)
 {
     QList<AiPdfTextFragment> out;
     const QSizeF ptSize = pdf.pagePointSize(pageIndex0);
     const QPdfSelection allText = pdf.getAllText(pageIndex0);
     if (allText.text().trimmed().isEmpty()) return out;
-    PdfWordLocator locator(pdf, pageIndex0);
+    PdfWordLocator locator(pdf, pageIndex0, textToDisplay(geometry, ptSize));
     QList<LayoutCell> words;
     for (const PdfWord &w : locator.locate(allText)) {
         QRectF r = w.rect;
@@ -1304,6 +1357,8 @@ bool AiPdfDocumentReader::readPdf(const AiPdfReadRequest &req, AiPdfReadResult &
     const QRectF cropNorm = clampNormRect(req.cropNormalizedRect);
     const int renderDpi = qBound(72, req.renderDpi, 300);
 
+    const QList<AiPdfPageGeometry> geometry = AiPdfVectorExtractor::readPageGeometry(rawBytes);
+
     bool ocrAvailabilityChecked = false;
     bool systemOcrAvailable = false;
 
@@ -1318,20 +1373,21 @@ bool AiPdfDocumentReader::readPdf(const AiPdfReadRequest &req, AiPdfReadResult &
         // If explicit rotation requested, render-rotate by that angle; otherwise 0 since PDFium already applies intrinsic /Rotate.
         const int viewRotation = (req.rotationDegrees >= 0) ? normalizeRotationDegrees(req.rotationDegrees) : 0;
 
+        const AiPdfPageGeometry *geo = geometry.size() == out.totalPages ? &geometry.at(pageIdx) : nullptr;
         AiPdfPageContent pc;
         pc.pageNumber = pageIdx + 1;
         pc.pageWidthPt = ptSize.width();
         pc.pageHeightPt = ptSize.height();
         pc.rotationDegrees = (req.rotationDegrees >= 0)
                                  ? viewRotation
-                                 : detectPdfPageRotation(rawBytes, pageIdx);
+                                 : geo ? geo->rotationDegrees : detectPdfPageRotation(rawBytes, pageIdx);
 
         out.selectedPages.append(pc.pageNumber);
 
         // 1. Text layer: locate words, group them into rows and split rows into cells by gaps
         QList<AiPdfTextFragment> textLayerFrags;
         bool approximate = false;
-        for (const AiPdfTextFragment &f : extractTextLayer(pdf, pageIdx, out.documentSha256, pc.rotationDegrees, &approximate)) {
+        for (const AiPdfTextFragment &f : extractTextLayer(pdf, pageIdx, out.documentSha256, pc.rotationDegrees, &approximate, geo)) {
             if (cropNorm.isEmpty() || !f.region.normalizedRect.intersected(cropNorm).isEmpty()) textLayerFrags.append(f);
         }
         if (approximate) {

@@ -75,6 +75,7 @@ set(AICORE_CORE_HEADERS
     src/core/documents/AiExcelFormulaEvaluator.h
     src/core/documents/AiExcelWorkbookModel.h
     src/core/documents/AiPdfDocumentReader.h
+    src/core/documents/AiPdfVectorExtractor.h
     src/core/documents/AiPdfVisualDiffEngine.h
     src/core/documents/AiWordDocumentModel.h
     src/core/documents/AiWordDiffRedlineEngine.h
@@ -188,6 +189,7 @@ set(AICORE_CORE_SOURCES
     src/core/documents/AiExcelFormulaEvaluator.cpp
     src/core/documents/AiExcelWorkbookModel.cpp
     src/core/documents/AiPdfDocumentReader.cpp
+    src/core/documents/AiPdfVectorExtractor.cpp
     src/core/documents/AiPdfVisualDiffEngine.cpp
     src/core/documents/AiWordDocumentModel.cpp
     src/core/documents/AiWordDiffRedlineEngine.cpp

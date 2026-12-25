@@ -1,0 +1,90 @@
+#ifndef AIPDFVECTOREXTRACTOR_H
+#define AIPDFVECTOREXTRACTOR_H
+
+#include "AiCore_global.h"
+
+#include <QByteArray>
+#include <QJsonObject>
+#include <QList>
+#include <QPointF>
+#include <QRectF>
+#include <QRgb>
+#include <QSizeF>
+#include <QString>
+#include <QStringList>
+
+struct AICORE_EXPORT AiPdfVectorRequest
+{
+    QString pdfPath;
+    int pageNumber = 1;              // 1-based
+    double drawingScale = 1.0;       // 100 for a 1:100 sheet: model mm = paper mm * scale
+    double chordToleranceMm = 0.02;  // Largest curve deviation, measured on paper
+    QString layerMode = QStringLiteral("kind"); // "kind" | "color" | "source" (PDF optional content)
+    bool includeText = true;
+};
+
+struct AICORE_EXPORT AiPdfVectorEntity
+{
+    enum class Kind { Line, Polyline, Text };
+
+    Kind kind = Kind::Line;
+    QList<QPointF> points;           // Model mm, Y up; the insertion point for text
+    bool closed = false;
+    bool filled = false;
+    bool dashed = false;
+    double lineWidthMm = 0.0;        // On paper
+    QRgb color = 0xFF000000;
+    QString text;
+    double textHeight = 0.0;         // Cap height, model mm
+    double rotationDeg = 0.0;
+    QString sourceLayer;             // Optional content group name when the PDF has layers
+    QString layer;
+};
+
+struct AICORE_EXPORT AiPdfVectorPage
+{
+    bool ok = false;
+    int pageNumber = 0;
+    int pageCount = 0;
+    QSizeF pageMm;                   // As displayed (after /Rotate)
+    int rotationDegrees = 0;
+    double drawingScale = 1.0;
+    int vectorPathsCount = 0;
+    int rasterImagesCount = 0;
+    int curvesFlattened = 0;
+    int whiteFillsSkipped = 0;
+    bool isRasterOnlyScan = false;
+    QString textSource;              // "content_stream" | "qpdf_text_layer" | "none"
+    QList<AiPdfVectorEntity> entities;
+    QRectF modelExtents;             // left/top are the minimum X/Y in model mm
+    QStringList limitations;
+    QString error;
+
+    QJsonObject statsJson() const;
+};
+
+struct AICORE_EXPORT AiPdfPageGeometry
+{
+    QRectF box;                      // CropBox in user space units
+    int rotationDegrees = 0;
+    double userUnit = 1.0;
+};
+
+/// Reads vector geometry from a PDF page without external libraries and writes it as an
+/// AutoCAD R2000 ASCII DXF in real millimetres.
+class AICORE_EXPORT AiPdfVectorExtractor
+{
+public:
+    static bool extractPage(const AiPdfVectorRequest &req, AiPdfVectorPage &out);
+    static bool writeDxf(const AiPdfVectorPage &page, const QString &dxfPath,
+                         bool allowOverwrite, QString *errOut = nullptr);
+
+    /// Page boxes and /Rotate for every page; empty when the file cannot be parsed.
+    static QList<AiPdfPageGeometry> readPageGeometry(const QString &pdfPath);
+    static QList<AiPdfPageGeometry> readPageGeometry(const QByteArray &pdfData);
+
+    /// Accepts "1:100", "1/50", "2:1", "100" or a number; false for anything else.
+    static bool parseDrawingScale(const QString &text, double &scaleOut);
+};
+
+#endif // AIPDFVECTOREXTRACTOR_H
