@@ -83,6 +83,34 @@ function Resolve-MSBuildForSdk {
 function Resolve-CMakeGeneratorForSdk {
     param([string]$Explicit)
     if ($Explicit -and $Explicit.Trim()) { return $Explicit.Trim() }
+    $vswhereCandidates = @(
+        (Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'),
+        'C:\ProgramData\Chocolatey\bin\vswhere.exe'
+    )
+    $cmd = Get-Command 'vswhere.exe' -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { $vswhereCandidates += $cmd.Source }
+    $major = 0
+    foreach ($vs in $vswhereCandidates) {
+        if ($vs -and (Test-Path -LiteralPath $vs)) {
+            $instVer = & $vs -latest -version '[17.0,)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion | Select-Object -First 1
+            if ($instVer -and ($instVer.Trim() -match '^(\d+)')) {
+                $major = [int]$Matches[1]
+                break
+            }
+        }
+    }
+    if ($major -gt 0) {
+        $helpText = (& cmake --help 2>$null | Out-String)
+        if ($helpText) {
+            foreach ($line in ($helpText -split "`r?`n")) {
+                if ($line -match "^\s*\*?\s*(Visual Studio $major\s+\d{4})\b") {
+                    return $Matches[1].Trim()
+                }
+            }
+        }
+        if ($major -eq 17) { return 'Visual Studio 17 2022' }
+        if ($major -eq 18) { return 'Visual Studio 18 2026' }
+    }
     return 'Visual Studio 17 2022'
 }
 

@@ -228,8 +228,24 @@ jobs:
 
           try {
             $sampleSrc = (Resolve-Path 'examples\sdk_dms_host_sample').Path
-            Write-Host '==> Building SdkDmsHostSample via CMake against prebuilt SDK...'
-            cmake -S $sampleSrc -B $cmakeBuild -G 'Visual Studio 17 2022' -A x64 -T host=x64 "-DCMAKE_PREFIX_PATH=$qtRoot;$sdkDir"
+            $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+            $cmGen = 'Visual Studio 17 2022'
+            $instVer = & $vswhere -latest -version '[17.0,)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion | Select-Object -First 1
+            if ($instVer -and ($instVer.Trim() -match '^(\d+)')) {
+              $major = [int]$Matches[1]
+              $helpText = (& cmake --help 2>$null | Out-String)
+              $matchedGen = ''
+              foreach ($line in ($helpText -split "`r?`n")) {
+                if ($line -match "^\s*\*?\s*(Visual Studio $major\s+\d{4})\b") {
+                  $matchedGen = $Matches[1].Trim()
+                  break
+                }
+              }
+              if ($matchedGen) { $cmGen = $matchedGen }
+              elseif ($major -eq 18) { $cmGen = 'Visual Studio 18 2026' }
+            }
+            Write-Host "==> Building SdkDmsHostSample via CMake ($cmGen) against prebuilt SDK..."
+            cmake -S $sampleSrc -B $cmakeBuild -G $cmGen -A x64 -T host=x64 "-DCMAKE_PREFIX_PATH=$qtRoot;$sdkDir"
             if ($LASTEXITCODE -ne 0) { throw "Sample CMake configure failed ($LASTEXITCODE)" }
             cmake --build $cmakeBuild --config Release
             if ($LASTEXITCODE -ne 0) { throw "Sample CMake build failed ($LASTEXITCODE)" }
@@ -237,12 +253,12 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Sample CMake run failed ($LASTEXITCODE)" }
 
             Write-Host '==> Building SdkDmsHostSample via qmake (aicore_sdk.pri)...'
-            $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
             $vcVars = & $vswhere -latest -version '[17.0,)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Auxiliary\Build\vcvars64.bat' | Select-Object -First 1
             if (-not $vcVars -or !(Test-Path -LiteralPath $vcVars)) { throw 'vcvars64.bat not found' }
             $proPath = Join-Path $sampleSrc 'SdkDmsHostSample.pro'
             $qmakeExe = Join-Path $qtRoot 'bin\qmake.exe'
-            $cmdLine = "call `"$vcVars`" && cd /d `"$qmakeBuild`" && `"$qmakeExe`" `"$proPath`" `"CONFIG+=release`" `"AICORE_SDK_DIR=$sdkDir`" && nmake"
+            $sdkDirFwd = $sdkDir.Replace('\', '/')
+            $cmdLine = "call `"$vcVars`" && cd /d `"$qmakeBuild`" && `"$qmakeExe`" `"$proPath`" `"CONFIG+=release`" `"AICORE_SDK_DIR=$sdkDirFwd`" && nmake"
             cmd.exe /c $cmdLine
             if ($LASTEXITCODE -ne 0) { throw "Sample qmake build failed ($LASTEXITCODE)" }
             $qExe = Join-Path $qmakeBuild 'release\SdkDmsHostSample.exe'
