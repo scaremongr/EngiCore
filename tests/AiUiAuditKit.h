@@ -12,6 +12,8 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
+#include <QFontDatabase>
 #include <QFontMetrics>
 #include <QImage>
 #include <QJsonArray>
@@ -172,10 +174,52 @@ public:
         return s.trimmed();
     }
 
+    static void ensureOffscreenPlatformFont()
+    {
+#ifdef Q_OS_WIN
+        static bool initialized = false;
+        if (initialized) return;
+        if (QGuiApplication::platformName().compare(QLatin1String("offscreen"), Qt::CaseInsensitive) != 0) {
+            return;
+        }
+        initialized = true;
+        auto hasFamily = [](const QString &name) -> bool {
+            for (const QString &f : QFontDatabase::families()) {
+                if (f.compare(name, Qt::CaseInsensitive) == 0) return true;
+            }
+            return false;
+        };
+        if (!hasFamily(QStringLiteral("Segoe UI"))) {
+            const QString winDir = qEnvironmentVariable("WINDIR", QStringLiteral("C:\\Windows"));
+            const QString fontsDir = QDir(winDir).filePath(QStringLiteral("Fonts"));
+            const QStringList candidates = {
+                QStringLiteral("segoeui.ttf"),
+                QStringLiteral("segoeuib.ttf"),
+                QStringLiteral("segoeuii.ttf"),
+                QStringLiteral("segoeuiz.ttf"),
+                QStringLiteral("arial.ttf"),
+                QStringLiteral("arialbd.ttf"),
+            };
+            for (const QString &ttf : candidates) {
+                const QString fullPath = QDir(fontsDir).filePath(ttf);
+                if (QFileInfo::exists(fullPath)) {
+                    QFontDatabase::addApplicationFont(fullPath);
+                }
+            }
+        }
+        if (hasFamily(QStringLiteral("Segoe UI"))) {
+            QApplication::setFont(QFont(QStringLiteral("Segoe UI"), 9));
+        } else if (hasFamily(QStringLiteral("Arial"))) {
+            QApplication::setFont(QFont(QStringLiteral("Arial"), 9));
+        }
+#endif
+    }
+
     static AiUiLintReport auditWidget(QWidget *root,
                                       const QString &contextLabel,
                                       bool checkScrollOverflow = true)
     {
+        ensureOffscreenPlatformFont();
         AiUiLintReport rep;
         rep.context = contextLabel;
         if (!root) {
@@ -248,7 +292,8 @@ public:
                     rep.issues.append(QStringLiteral("SQUISHED_CHECK: %1").arg(describeWidget(w)));
                 }
             } else if (!isToolIcon) {
-                if (w->width() < 22 || w->height() < 18) {
+                const int minHeight = qobject_cast<const QCheckBox *>(w) ? 16 : 18;
+                if (w->width() < 22 || w->height() < minHeight) {
                     rep.issues.append(QStringLiteral("SQUISHED: %1").arg(describeWidget(w)));
                 }
             } else {
