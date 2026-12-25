@@ -2164,7 +2164,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
         {QStringLiteral("build_gost_docx"),
          QStringLiteral(" Example: {\"output_path\":\"pz.docx\",\"title\":\"Пояснительная записка\",\"blocks\":[{\"type\":\"heading\",\"level\":1,\"text\":\"1. Общие данные\"}]}")},
         {QStringLiteral("edit_excel_document"),
-         QStringLiteral(" Example: {\"file_path\":\"spec.xlsx\",\"edits\":[{\"sheet\":\"ВОР\",\"cell\":\"C5\",\"value\":12,\"recalculate\":true}]}")},
+         QStringLiteral(" Example: {\"file_path\":\"spec.xlsx\",\"edit_cells\":[{\"sheet\":\"ВОР\",\"cell\":\"C5\",\"value\":12}]}")},
         {QStringLiteral("build_excel_pro"),
          QStringLiteral(" Example: {\"output_path\":\"spec.xlsx\",\"sheets\":[{\"name\":\"ВОР\",\"headers\":[\"Поз.\",\"Кол-во\"],\"rows\":[[\"1\",10]]}]}")},
         {QStringLiteral("engineering_calc"),

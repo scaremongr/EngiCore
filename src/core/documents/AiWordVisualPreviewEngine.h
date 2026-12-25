@@ -32,6 +32,8 @@ struct AICORE_EXPORT AiWordVisualPreviewRequest
     QRectF cropNormalizedRect;
     QString expectedRenderer;
     QString expectedFontProfile;
+    bool forceNativeRenderer = false;
+    bool simulateEditorsUnavailable = false;
     std::function<bool(const QString &srcDocPath,
                        const QString &outPdfPath,
                        QString &rendererUsedOut,

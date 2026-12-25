@@ -1,7 +1,13 @@
 #include "AiAgentService.h"
 #include "AiCliSubscriptionBackend.h"
 #include "AiDomainGuide.h"
+#include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
+#include "AiWordProEngine.h"
+#include "documents/AiNativeOfficeRenderer.h"
+#include "documents/AiOfficeConversionAdapter.h"
+#include "documents/AiWordReviewEngine.h"
+#include "documents/AiWordVisualPreviewEngine.h"
 #include "AiLlmClient.h"
 #include "AiTestFixtures.h"
 #include "artifacts/AiDraftTransaction.h"
@@ -151,6 +157,7 @@ private slots:
     void testS202OverlayConsolidatedStagedChangesAndNoOpFilter();
     void testS203OrthogonalShowcaseSavingsAliasesAndLint();
     void testS203ExternalEdmsToolProviderAutoGroupNormalizationTypoAndGuide();
+    void testS204NativeOfficeRendererDocxAndXlsxWithoutExternalEditors();
 #ifdef AICORE_HAS_UI
     void testS201LiveChatDefaultCoreRunnerDelegateQuotaAndHonesty();
     void testS202PlanStagingConsolidationLocalAndEdmsHostProvider();
@@ -701,6 +708,176 @@ void tst_AiWave4Product::testS203ExternalEdmsToolProviderAutoGroupNormalizationT
     QCOMPARE(runner.toolTrace().at(1).denialCode, QStringLiteral("unknown_argument"));
     QVERIFY2(runner.toolTrace().at(1).error.contains(QStringLiteral("include_history")),
              qPrintable(runner.toolTrace().at(1).error));
+}
+
+void tst_AiWave4Product::testS204NativeOfficeRendererDocxAndXlsxWithoutExternalEditors()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    auto countNonWhitePixels = [](const QImage &img) -> qint64 {
+        if (img.isNull()) return 0;
+        const QImage rgb = img.convertToFormat(QImage::Format_RGB32);
+        qint64 count = 0;
+        for (int y = 0; y < rgb.height(); ++y) {
+            const QRgb *line = reinterpret_cast<const QRgb *>(rgb.constScanLine(y));
+            for (int x = 0; x < rgb.width(); ++x) {
+                if (qRed(line[x]) < 245 || qGreen(line[x]) < 245 || qBlue(line[x]) < 245) {
+                    ++count;
+                }
+            }
+        }
+        return count;
+    };
+
+    // 1. Build a GOST DOCX with stamp, heading, table, and Track Changes
+    const QString docxBefore = tmp.filePath(QStringLiteral("pz_before.docx"));
+    const QString docxAfter = tmp.filePath(QStringLiteral("pz_after.docx"));
+    AiAgentService svc;
+    const AiToolExecutionContext trusted = AiToolExecutionContext::makeTrustedProgrammatic();
+
+    const QJsonObject buildDocxArgs{
+        {QStringLiteral("output_path"), docxBefore},
+        {QStringLiteral("title"), QStringLiteral("Пояснительная записка ЭОМ")},
+        {QStringLiteral("code"), QStringLiteral("2026-ПЗ-ЭОМ-01")},
+        {QStringLiteral("include_gost_frame"), true},
+        {QStringLiteral("blocks"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("heading")}, {QStringLiteral("level"), 1},
+                        {QStringLiteral("text"), QStringLiteral("1. Основные технические решения")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                        {QStringLiteral("text"), QStringLiteral("Расчётная мощность объекта составляет 120 кВт при напряжении 0,4 кВ.")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("table")},
+                        {QStringLiteral("headers"), QJsonArray{QStringLiteral("Поз."), QStringLiteral("Наименование"), QStringLiteral("Мощность, кВт")}},
+                        {QStringLiteral("rows"), QJsonArray{
+                            QJsonArray{QStringLiteral("1"), QStringLiteral("ВРУ-1"), QStringLiteral("85")},
+                            QJsonArray{QStringLiteral("2"), QStringLiteral("ЩО-1"), QStringLiteral("35")}
+                        }}}
+        }}
+    };
+    const QJsonObject builtDoc = svc.executeTool(QStringLiteral("build_gost_docx"), buildDocxArgs, trusted);
+    QVERIFY2(builtDoc.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(builtDoc).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(docxBefore));
+
+    // Create modified DOCX ("after") changing a paragraph & table value
+    const QJsonObject editDocRes = svc.executeTool(QStringLiteral("edit_word_document"), QJsonObject{
+        {QStringLiteral("file_path"), docxBefore},
+        {QStringLiteral("output_path"), docxAfter},
+        {QStringLiteral("replacements"), QJsonObject{
+            {QStringLiteral("120 кВт"), QStringLiteral("165 кВт")},
+            {QStringLiteral("85"), QStringLiteral("130")}
+        }}
+    }, trusted);
+    QVERIFY2(editDocRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(editDocRes).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(docxAfter));
+
+    // 2. Convert DOCX -> PDF with external editors simulated UNAVAILABLE (no MS Office, no LibreOffice)
+    const QString pdfDocxOut = tmp.filePath(QStringLiteral("pz_native.pdf"));
+    AiOfficeConversionRequest convReq;
+    convReq.sourcePath = docxBefore;
+    convReq.outputPath = pdfDocxOut;
+    convReq.targetFormat = QStringLiteral("pdf");
+    convReq.overwriteDest = true;
+    convReq.simulateEditorsUnavailable = true;
+    AiOfficeConversionResult convRes;
+    QVERIFY2(AiOfficeConversionAdapter::convertDocument(convReq, convRes), qPrintable(convRes.error));
+    QCOMPARE(convRes.backendUsed, QStringLiteral("native_qt"));
+    QVERIFY(QFileInfo(pdfDocxOut).size() > 1500);
+
+    // 3. Visual page-by-page compare of DOCX without MS Office / LibreOffice
+    AiWordVisualPreviewRequest prevReq;
+    prevReq.beforePath = docxBefore;
+    prevReq.afterPath = docxAfter;
+    prevReq.simulateEditorsUnavailable = true;
+    prevReq.maxPages = 4;
+    AiWordVisualPreviewResult prevRes;
+    QVERIFY2(AiWordVisualPreviewEngine::renderCompare(prevReq, prevRes), qPrintable(prevRes.error));
+    QCOMPARE(prevRes.rendererUsed, QStringLiteral("native_qt"));
+    QVERIFY(prevRes.pages.size() >= 1);
+    QVERIFY(!prevRes.pages.first().beforeImage.isNull());
+    QVERIFY(!prevRes.pages.first().afterImage.isNull());
+    QVERIFY(!prevRes.pages.first().overlayImage.isNull());
+    QVERIFY2(countNonWhitePixels(prevRes.pages.first().afterImage) > 500,
+             "Rendered DOCX page must contain real visible ink pixels");
+    double maxDocxDiff = 0.0;
+    for (const AiWordVisualPageDiff &pd : prevRes.pages) {
+        maxDocxDiff = qMax(maxDocxDiff, pd.pixelDiffRatio);
+    }
+    qInfo().noquote() << QStringLiteral("S2-04 DOCX visual compare: pages=%1 maxDiff=%2")
+                             .arg(prevRes.pages.size()).arg(maxDocxDiff, 0, 'f', 6);
+    QVERIFY2(maxDocxDiff > 0.0001,
+             qPrintable(QStringLiteral("Expected visible pixel diff for changed DOCX text, got max=%1 across %2 pages")
+                            .arg(maxDocxDiff).arg(prevRes.pages.size())));
+
+    // 4. Direct PNG rendering of DOCX
+    QStringList docxPngs;
+    AiNativeOfficeRenderResult pngRes;
+    QVERIFY2(AiNativeOfficeRenderer::renderToPngFiles(docxBefore, tmp.filePath(QStringLiteral("docx_pngs")), docxPngs, pngRes),
+             qPrintable(pngRes.error));
+    QVERIFY(!docxPngs.isEmpty());
+    QVERIFY(pngRes.tablesRendered >= 1);
+    QVERIFY(QFileInfo(docxPngs.first()).size() > 1000);
+
+    // 5. Build XLSX with formulas + merges, modify 1 cell, convert to PDF & visual diff without Office/LO
+    const QString xlsxBefore = tmp.filePath(QStringLiteral("spec_before.xlsx"));
+    const QString xlsxAfter = tmp.filePath(QStringLiteral("spec_after.xlsx"));
+    const QJsonObject buildXlsxArgs{
+        {QStringLiteral("output_path"), xlsxBefore},
+        {QStringLiteral("sheets"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("ВОР")},
+                {QStringLiteral("title"), QStringLiteral("Ведомость объёмов работ — ЭОМ")},
+                {QStringLiteral("headers"), QJsonArray{QStringLiteral("Поз."), QStringLiteral("Наименование"), QStringLiteral("Кол-во"), QStringLiteral("Цена"), QStringLiteral("Сумма")}},
+                {QStringLiteral("rows"), QJsonArray{
+                    QJsonArray{QStringLiteral("1"), QStringLiteral("Кабель ВВГнг(А)-LS 3х2,5"), 100, 120, QStringLiteral("=C3*D3")},
+                    QJsonArray{QStringLiteral("2"), QStringLiteral("Автомат C16"), 10, 450, QStringLiteral("=C4*D4")},
+                    QJsonArray{QStringLiteral(""), QStringLiteral("ИТОГО"), QStringLiteral(""), QStringLiteral(""), QStringLiteral("=SUM(E3:E4)")}
+                }}
+            }
+        }}
+    };
+    const QJsonObject builtXlsx = svc.executeTool(QStringLiteral("build_excel_pro"), buildXlsxArgs, trusted);
+    QVERIFY2(builtXlsx.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(builtXlsx).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(xlsxBefore));
+
+    const QJsonObject editXlsxRes = svc.executeTool(QStringLiteral("edit_excel_document"), QJsonObject{
+        {QStringLiteral("file_path"), xlsxBefore},
+        {QStringLiteral("output_path"), xlsxAfter},
+        {QStringLiteral("edit_cells"), QJsonArray{
+            QJsonObject{{QStringLiteral("sheet"), QStringLiteral("ВОР")}, {QStringLiteral("cell"), QStringLiteral("C3")}, {QStringLiteral("value"), 250}}
+        }}
+    }, trusted);
+    QVERIFY2(editXlsxRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(editXlsxRes).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(xlsxAfter));
+
+    const QString pdfXlsxOut = tmp.filePath(QStringLiteral("spec_native.pdf"));
+    AiOfficeConversionRequest xlsConvReq;
+    xlsConvReq.sourcePath = xlsxBefore;
+    xlsConvReq.outputPath = pdfXlsxOut;
+    xlsConvReq.targetFormat = QStringLiteral("pdf");
+    xlsConvReq.overwriteDest = true;
+    xlsConvReq.simulateEditorsUnavailable = true;
+    AiOfficeConversionResult xlsConvRes;
+    QVERIFY2(AiOfficeConversionAdapter::convertDocument(xlsConvReq, xlsConvRes), qPrintable(xlsConvRes.error));
+    QCOMPARE(xlsConvRes.backendUsed, QStringLiteral("native_qt"));
+    QVERIFY(QFileInfo(pdfXlsxOut).size() > 1500);
+
+    AiWordVisualPreviewRequest xlsPrevReq;
+    xlsPrevReq.beforePath = xlsxBefore;
+    xlsPrevReq.afterPath = xlsxAfter;
+    xlsPrevReq.simulateEditorsUnavailable = true;
+    AiWordVisualPreviewResult xlsPrevRes;
+    QVERIFY2(AiWordVisualPreviewEngine::renderCompare(xlsPrevReq, xlsPrevRes), qPrintable(xlsPrevRes.error));
+    QCOMPARE(xlsPrevRes.rendererUsed, QStringLiteral("native_qt"));
+    QVERIFY(xlsPrevRes.pages.size() >= 1);
+    QVERIFY2(countNonWhitePixels(xlsPrevRes.pages.first().afterImage) > 500,
+             "Rendered XLSX page must contain real visible grid/text ink pixels");
+    QVERIFY2(xlsPrevRes.pages.first().pixelDiffRatio > 0.00005,
+             qPrintable(QStringLiteral("Expected visible pixel diff for changed XLSX cell, got %1")
+                            .arg(xlsPrevRes.pages.first().pixelDiffRatio)));
 }
 
 #ifdef AICORE_HAS_UI
