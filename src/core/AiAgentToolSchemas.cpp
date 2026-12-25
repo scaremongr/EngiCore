@@ -2048,6 +2048,63 @@ QJsonArray AiAgentService::coreToolDefinitions()
         },
         {"task"}));
 
+    tools.append(makeToolDef(
+        "search_workspace_files",
+        "Index attached/workspace folders into a local SQLite FTS5 search index (AiArchiveIndex) and search file contents by keywords with BM25 ranking and contextual snippets.",
+        false, "local_folders",
+        QJsonObject{
+            {"action", propEnum("Operation: 'search' (default; auto-indexes if dir_path/directories given or index empty) | 'index' | 'stats'.", {"search", "index", "stats"})},
+            {"query", propString("Search query text (required for action='search').")},
+            {"dir_path", propString("Workspace directory path to index/search (must be inside attached folders).")},
+            {"directories", propArray("Optional list of workspace directories to index/search.", itemStr())},
+            {"extensions", propArray("Optional lowercase extensions to index/filter (e.g. ['dwg','docx','xlsx','pdf','md','txt','json']).", itemStr())},
+            {"extension", propString("Optional single extension filter for search.")},
+            {"reindex", propBool("Force re-indexing even if files are already indexed (default false).")},
+            {"limit", propInt("Maximum search hits to return (default 15, max 100).")},
+            {"db_path", propString("Optional SQLite FTS5 index path inside workspace or temp dir.")}
+        }));
+
+    tools.append(makeToolDef(
+        "manage_project_knowledge",
+        "Manage versioned, source-bound project knowledge records in SQLite FTS5 (AiProjectKnowledgeIndex): upsert facts, query with project isolation and revision matching, view history, or revert to an earlier version.",
+        false, "local_folders",
+        QJsonObject{
+            {"action", propEnum("Operation: 'upsert' | 'query' | 'history' | 'revert'.", {"upsert", "query", "history", "revert"})},
+            {"project_id", propString("Logical project identifier for strict isolation (default 'default').")},
+            {"entry_id", propString("Stable knowledge entry ID (required for upsert/history/revert).")},
+            {"title", propString("Short title of the engineering fact or decision (upsert).")},
+            {"marks", propString("Optional discipline/tag markers, e.g. 'AR EOM HVAC' (upsert).")},
+            {"content", propString("Full factual statement, parameter value, or constraint (upsert).")},
+            {"source_ref", propString("Optional source file path or document reference (upsert).")},
+            {"query", propString("Full-text query string (query).")},
+            {"max_results", propInt("Maximum hits to return for query (default 5, max 50).")},
+            {"target_version", propInt("1-based version number to restore (revert).")},
+            {"db_path", propString("Optional SQLite knowledge DB path inside workspace or temp dir.")}
+        },
+        {"action"}));
+
+    tools.append(makeToolDef(
+        "build_revision_change_register",
+        "Compare two project revisions (directories or explicit file manifests) via AiChangeRegisterService, tracking new, recurring, and closed remarks including DWG, Excel formula, reconciliation, and normative findings, with optional JSON/XLSX export.",
+        false, "expertise_pdf",
+        QJsonObject{
+            {"previous_dir", propString("Directory containing the previous revision files.")},
+            {"current_dir", propString("Directory containing the current revision files.")},
+            {"previous_label", propString("Optional label for the previous revision.")},
+            {"current_label", propString("Optional label for the current revision.")},
+            {"previous_entries", propArray("Optional explicit previous file entries [{file_path, logical_id?, revision?, role?}].", itemObj())},
+            {"current_entries", propArray("Optional explicit current file entries [{file_path, logical_id?, revision?, role?}].", itemObj())},
+            {"counting_scope", propString("DWG counting scope: model_only | model_and_paper | model_and_xref | all.")},
+            {"dedup_paper_repeats", propBool("Deduplicate PaperSpace repeats of ModelSpace blocks (default false).")},
+            {"project_dictionary", propObject("Optional alias -> canonical item key map for reconciliation.")},
+            {"check_norms", propBool("Check outdated normative references in documents (default true).")},
+            {"check_dwg_clashes", propBool("Run DWG clash checks when comparing revisions (default false).")},
+            {"previous_register_json", propObject("Optional JSON register from an earlier run to serve as baseline.")},
+            {"output_json_path", propString("Optional output path for the change register JSON report.")},
+            {"output_xlsx_path", propString("Optional output path for the change register Excel (.xlsx) report.")},
+            {"output_path", propString("Optional output path (.xlsx or .json inferred from extension).")}
+        }));
+
         return tools;
     }();
     return s_coreTools;

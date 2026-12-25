@@ -2,11 +2,13 @@
 #include "AiCadOfficeEngine.h"
 #include "AiCliSubscriptionBackend.h"
 #include "AiContextCompactor.h"
+#include "AiDeliverableEngine.h"
 #include "AiDomainGuide.h"
 #include "AiDwgEngine.h"
 #include "AiEvalEngine.h"
 #include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
+#include "AiReconciliationEngine.h"
 #include "AiTestFixtures.h"
 #include "AiWordProEngine.h"
 #include "artifacts/AiDraftTransaction.h"
@@ -183,6 +185,7 @@ private slots:
     void testW310ModernJsTrimRemapAndTableEdit();
     void testW311QualityTopologyMepAndSmallPartAutoDim();
     void testW314WordOffEnginesExcelFormulaCacheAndPdfCropVision();
+    void testW315ReconciliationAttributesHomoglyphsLengthsAndStandaloneTools();
 };
 
 void tst_AiWave3Aci::testW301BuildParityAndRepoListsValid()
@@ -3599,6 +3602,332 @@ void tst_AiWave3Aci::testW314WordOffEnginesExcelFormulaCacheAndPdfCropVision()
         QJsonObject{{QStringLiteral("file_path"), QDir(root).filePath(QStringLiteral("missing.pdf"))}},
         ctx);
     QVERIFY(!badPdf.value(QStringLiteral("ok")).toBool());
+}
+
+void tst_AiWave3Aci::testW315ReconciliationAttributesHomoglyphsLengthsAndStandaloneTools()
+{
+    // ------------------------------------------------------------------
+    // 1. 15 distinct apparatuses sharing 1 generic UGO block name with
+    //    MARK attributes + Cyrillic/Latin homoglyphs (ВВГнг(А) vs ВВГнг(A))
+    // ------------------------------------------------------------------
+    {
+        QList<AiReconcileDwgInsert> inserts;
+        QList<AiReconcileSpecSource> specs;
+        for (int i = 1; i <= 15; ++i) {
+            AiReconcileDwgInsert ins;
+            ins.file = QStringLiteral("eom.dwg");
+            ins.insertId = QStringLiteral("M:%1").arg(i);
+            ins.handle = QStringLiteral("H%1").arg(i);
+            ins.name = QStringLiteral("UGO_APPARAT");
+            ins.blockName = QStringLiteral("UGO_APPARAT");
+            ins.space = QStringLiteral("ModelSpace");
+            ins.sourceKind = QStringLiteral("host");
+            // Cyrillic А (0x0410) in DWG attribute
+            const QString markCyr = QStringLiteral("ВВГнг(А)-%1").arg(i);
+            ins.attributes = QJsonObject{{QStringLiteral("MARK"), markCyr}};
+            inserts.append(ins);
+
+            // Latin A (0x0041) in Excel spec + deliberate mismatch on item #15 (spec qty = 3 vs dwg = 1)
+            const QString markLat = QStringLiteral("BBГнг(A)-%1").arg(i); // mixed Cyrillic/Latin homoglyphs
+            AiReconcileSpecSource src;
+            src.file = QStringLiteral("spec.xlsx");
+            src.sheet = QStringLiteral("EOM");
+            src.row = i + 1;
+            src.mark = markLat;
+            src.name = QStringLiteral("Cable device %1").arg(i);
+            src.unit = QStringLiteral("шт");
+            src.qty = (i == 15) ? 3.0 : 1.0;
+            src.address = QStringLiteral("EOM!E%1").arg(i + 1);
+            specs.append(src);
+        }
+        const AiReconciliationResult r = AiReconciliationEngine::reconcile(inserts, specs);
+        QCOMPARE(r.matchedCount, 14);
+        QCOMPARE(r.mismatchCount, 1);
+        QCOMPARE(r.onlyInDwgCount, 0);
+        QCOMPARE(r.onlyInSpecCount, 0);
+    }
+
+    // ------------------------------------------------------------------
+    // 2. coveredSpecKeys fix: 7 unplaced spec valves must ALL stay visible
+    //    in only_in_spec even with an unmatched generic valve on DWG
+    // ------------------------------------------------------------------
+    {
+        AiReconcileDwgInsert dwgValve;
+        dwgValve.file = QStringLiteral("ov.dwg");
+        dwgValve.insertId = QStringLiteral("M:1");
+        dwgValve.handle = QStringLiteral("V1");
+        dwgValve.name = QStringLiteral("КЛАПАН_DN25");
+        dwgValve.blockName = QStringLiteral("КЛАПАН_DN25");
+        dwgValve.space = QStringLiteral("ModelSpace");
+        dwgValve.sourceKind = QStringLiteral("host");
+
+        QList<AiReconcileSpecSource> specs;
+        for (int i = 1; i <= 7; ++i) {
+            AiReconcileSpecSource s;
+            s.file = QStringLiteral("ov_spec.xlsx");
+            s.sheet = QStringLiteral("OV");
+            s.row = i + 1;
+            s.name = QStringLiteral("КЛАПАН_ОГН_%1").arg(i);
+            s.unit = QStringLiteral("шт");
+            s.qty = 1.0;
+            specs.append(s);
+        }
+        const AiReconciliationResult r = AiReconciliationEngine::reconcile({dwgValve}, specs);
+        QCOMPARE(r.onlyInSpecCount, 7);
+    }
+
+    // ------------------------------------------------------------------
+    // 3. Linear / area / volume unit compatibility vs discrete mismatch
+    // ------------------------------------------------------------------
+    {
+        AiReconcileDwgInsert cableLen;
+        cableLen.file = QStringLiteral("eom.dwg");
+        cableLen.insertId = QStringLiteral("LEN:CABLE_1");
+        cableLen.handle = QStringLiteral("L1");
+        cableLen.name = QStringLiteral("CABLE_LINE_1");
+        cableLen.space = QStringLiteral("ModelSpace");
+        cableLen.sourceKind = QStringLiteral("layer_length");
+        cableLen.unit = QStringLiteral("м");
+        cableLen.measurementKind = QStringLiteral("length");
+        cableLen.groupMultiplier = 125.5;
+
+        AiReconcileDwgInsert cableLenMismatch = cableLen;
+        cableLenMismatch.name = QStringLiteral("CABLE_LINE_2");
+        cableLenMismatch.insertId = QStringLiteral("LEN:CABLE_2");
+
+        AiReconcileDwgInsert discreteBlk;
+        discreteBlk.file = QStringLiteral("eom.dwg");
+        discreteBlk.insertId = QStringLiteral("M:9");
+        discreteBlk.handle = QStringLiteral("D9");
+        discreteBlk.name = QStringLiteral("TRAY_BLK");
+        discreteBlk.blockName = QStringLiteral("TRAY_BLK");
+        discreteBlk.space = QStringLiteral("ModelSpace");
+        discreteBlk.sourceKind = QStringLiteral("host");
+
+        AiReconcileSpecSource sp1{QStringLiteral("s.xlsx"), QString(), QStringLiteral("S"), 2,
+                                  QStringLiteral("CABLE_LINE_1"), QString(), QString(), QString(), QString(), QString(),
+                                  QStringLiteral("м"), 125.5, QString(), false, QString(), QString()};
+        AiReconcileSpecSource sp2{QStringLiteral("s.xlsx"), QString(), QStringLiteral("S"), 3,
+                                  QStringLiteral("CABLE_LINE_2"), QString(), QString(), QString(), QString(), QString(),
+                                  QStringLiteral("пог.м"), 140.0, QString(), false, QString(), QString()};
+        AiReconcileSpecSource sp3{QStringLiteral("s.xlsx"), QString(), QStringLiteral("S"), 4,
+                                  QStringLiteral("TRAY_BLK"), QString(), QString(), QString(), QString(), QString(),
+                                  QStringLiteral("м"), 1.0, QString(), false, QString(), QString()};
+
+        const AiReconciliationResult r = AiReconciliationEngine::reconcile({cableLen, cableLenMismatch, discreteBlk}, {sp1, sp2, sp3});
+        QCOMPARE(r.matchedCount, 1);
+        QCOMPARE(r.mismatchCount, 1);
+        QCOMPARE(r.unitMismatchCount, 1);
+    }
+
+    // ------------------------------------------------------------------
+    // 4. Long DOCX (>45k chars) read completely without 40k truncation
+    // ------------------------------------------------------------------
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ws = tmp.filePath(QStringLiteral("ws"));
+    const QString sb = tmp.filePath(QStringLiteral("sb"));
+    QVERIFY(QDir().mkpath(ws));
+    QVERIFY(QDir().mkpath(sb));
+
+    const QString longFiller = QStringLiteral("Engineering paragraph filler text. ").repeated(1500); // >52k chars
+    const QString tailMarker = QStringLiteral("UNIQUE_TAIL_FACT_8842_VALVE_DN150");
+    const QByteArray contentTypes = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>)";
+    const QByteArray rootRels = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>)";
+    const QByteArray docXml = QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>"
+        "<w:p><w:r><w:t>%1</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>%2</w:t></w:r></w:p>"
+        "</w:body></w:document>").arg(longFiller, tailMarker).toUtf8();
+    const QString longDocx = QDir(ws).filePath(QStringLiteral("long_pz.docx"));
+    QVERIFY(AiCadOfficeEngine::writeStoreZip(longDocx, {
+        {QStringLiteral("[Content_Types].xml"), contentTypes},
+        {QStringLiteral("_rels/.rels"), rootRels},
+        {QStringLiteral("word/document.xml"), docXml}
+    }));
+
+    const QJsonObject auditRes = AiDeliverableEngine::auditCrossDocumentConsistency(QJsonObject{
+        {QStringLiteral("files"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), longDocx}}}},
+        {QStringLiteral("expected_project_code"), tailMarker},
+        {QStringLiteral("check_norms"), false}
+    });
+    QVERIFY2(auditRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(auditRes).toJson(QJsonDocument::Compact))));
+    const QJsonObject auditObj = auditRes.value(QStringLiteral("result")).toObject();
+    const QJsonArray fStatus = auditObj.value(QStringLiteral("files_status")).toArray();
+    QCOMPARE(fStatus.size(), 1);
+    QCOMPARE(fStatus.at(0).toObject().value(QStringLiteral("truncated")).toBool(), false);
+    // Tail marker past 50k chars must be found (no warning about missing project code!)
+    bool missingCodeWarn = false;
+    for (const QJsonValue &fv : auditObj.value(QStringLiteral("findings")).toArray()) {
+        if (fv.toObject().value(QStringLiteral("message")).toString().contains(tailMarker)) {
+            missingCodeWarn = true;
+        }
+    }
+    QVERIFY2(!missingCodeWarn, "audit_project_consistency truncated DOCX before finding tail marker past 50k chars.");
+
+    // ------------------------------------------------------------------
+    // 5. Standalone tools: search_workspace_files, manage_project_knowledge,
+    //    build_revision_change_register + boundary error check
+    // ------------------------------------------------------------------
+    AiAgentService svc;
+    AiWorkspaceOverlay overlay;
+    overlay.configure(AiWorkspaceOverlayMode::Autonomous, {ws}, sb);
+    const AiToolExecutionContext ctx = AiToolExecutionContext::makeInteractiveChat(2, {ws}, false);
+
+    // 5a. search_workspace_files finds hidden fact inside long DOCX & plain note
+    {
+        QFile note(QDir(ws).filePath(QStringLiteral("project_note.md")));
+        QVERIFY(note.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        note.write("Approved transformer capacity: TR_SPEC_630KVA_XYZ\n");
+        note.close();
+    }
+    const QJsonObject searchRes = overlay.executeTool(
+        svc, QStringLiteral("search_workspace_files"),
+        QJsonObject{
+            {QStringLiteral("action"), QStringLiteral("search")},
+            {QStringLiteral("dir_path"), ws},
+            {QStringLiteral("query"), QStringLiteral("TR_SPEC_630KVA_XYZ")},
+            {QStringLiteral("db_path"), QDir(sb).filePath(QStringLiteral("w315_archive.sqlite"))}
+        },
+        ctx);
+    QVERIFY2(searchRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(searchRes).toJson(QJsonDocument::Compact))));
+    QVERIFY2(!searchRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("hits")).toArray().isEmpty(),
+             "search_workspace_files must find TR_SPEC_630KVA_XYZ.");
+
+    // Out-of-boundary directory rejected
+    const QJsonObject badSearch = overlay.executeTool(
+        svc, QStringLiteral("search_workspace_files"),
+        QJsonObject{
+            {QStringLiteral("action"), QStringLiteral("search")},
+            {QStringLiteral("dir_path"), QStringLiteral("/etc")},
+            {QStringLiteral("query"), QStringLiteral("passwd")}
+        },
+        ctx);
+    QVERIFY(!badSearch.value(QStringLiteral("ok")).toBool());
+
+    // 5b. manage_project_knowledge: upsert v1 -> upsert v2 -> history -> revert -> query
+    const QString kbDb = QDir(sb).filePath(QStringLiteral("w315_kb.sqlite"));
+    const QJsonObject up1 = overlay.executeTool(
+        svc, QStringLiteral("manage_project_knowledge"),
+        QJsonObject{
+            {QStringLiteral("action"), QStringLiteral("upsert")},
+            {QStringLiteral("project_id"), QStringLiteral("PRJ_W315")},
+            {QStringLiteral("entry_id"), QStringLiteral("cable_main")},
+            {QStringLiteral("title"), QStringLiteral("Main feeder")},
+            {QStringLiteral("marks"), QStringLiteral("EOM")},
+            {QStringLiteral("content"), QStringLiteral("Main feeder VVGng 5x16mm2")},
+            {QStringLiteral("db_path"), kbDb}
+        },
+        ctx);
+    QVERIFY2(up1.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(up1).toJson(QJsonDocument::Compact))));
+    QCOMPARE(up1.value(QStringLiteral("result")).toObject().value(QStringLiteral("version")).toInt(), 1);
+
+    const QJsonObject up2 = overlay.executeTool(
+        svc, QStringLiteral("manage_project_knowledge"),
+        QJsonObject{
+            {QStringLiteral("action"), QStringLiteral("upsert")},
+            {QStringLiteral("project_id"), QStringLiteral("PRJ_W315")},
+            {QStringLiteral("entry_id"), QStringLiteral("cable_main")},
+            {QStringLiteral("title"), QStringLiteral("Main feeder")},
+            {QStringLiteral("marks"), QStringLiteral("EOM")},
+            {QStringLiteral("content"), QStringLiteral("Main feeder VVGng 5x25mm2")},
+            {QStringLiteral("db_path"), kbDb}
+        },
+        ctx);
+    QVERIFY(up2.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(up2.value(QStringLiteral("result")).toObject().value(QStringLiteral("version")).toInt(), 2);
+
+    const QJsonObject hist = overlay.executeTool(
+        svc, QStringLiteral("manage_project_knowledge"),
+        QJsonObject{
+            {QStringLiteral("action"), QStringLiteral("history")},
+            {QStringLiteral("project_id"), QStringLiteral("PRJ_W315")},
+            {QStringLiteral("entry_id"), QStringLiteral("cable_main")},
+            {QStringLiteral("db_path"), kbDb}
+        },
+        ctx);
+    QVERIFY(hist.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(hist.value(QStringLiteral("result")).toObject().value(QStringLiteral("versions")).toArray().size(), 2);
+
+    const QJsonObject rev = overlay.executeTool(
+        svc, QStringLiteral("manage_project_knowledge"),
+        QJsonObject{
+            {QStringLiteral("action"), QStringLiteral("revert")},
+            {QStringLiteral("project_id"), QStringLiteral("PRJ_W315")},
+            {QStringLiteral("entry_id"), QStringLiteral("cable_main")},
+            {QStringLiteral("target_version"), 1},
+            {QStringLiteral("db_path"), kbDb}
+        },
+        ctx);
+    QVERIFY(rev.value(QStringLiteral("ok")).toBool());
+
+    const QJsonObject qRes = overlay.executeTool(
+        svc, QStringLiteral("manage_project_knowledge"),
+        QJsonObject{
+            {QStringLiteral("action"), QStringLiteral("query")},
+            {QStringLiteral("project_id"), QStringLiteral("PRJ_W315")},
+            {QStringLiteral("query"), QStringLiteral("5x16mm2")},
+            {QStringLiteral("db_path"), kbDb}
+        },
+        ctx);
+    QVERIFY(qRes.value(QStringLiteral("ok")).toBool());
+    QVERIFY(!qRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("hits")).toArray().isEmpty());
+
+    // 5c. build_revision_change_register comparing rev1 vs rev2 directories with JSON + XLSX export
+    const QString rev1Dir = QDir(ws).filePath(QStringLiteral("rev1"));
+    const QString rev2Dir = QDir(ws).filePath(QStringLiteral("rev2"));
+    QVERIFY(QDir().mkpath(rev1Dir));
+    QVERIFY(QDir().mkpath(rev2Dir));
+    const QByteArray rev1DocXml = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+  <w:p><w:r><w:t>Ссылка на устаревший СНиП 2.04.05-91*.</w:t></w:r></w:p>
+</w:body></w:document>)";
+    const QByteArray rev2DocXml = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+  <w:p><w:r><w:t>Актуализировано по СП 60.13330.2020.</w:t></w:r></w:p>
+</w:body></w:document>)";
+    QVERIFY(AiCadOfficeEngine::writeStoreZip(QDir(rev1Dir).filePath(QStringLiteral("pz.docx")), {
+        {QStringLiteral("[Content_Types].xml"), contentTypes},
+        {QStringLiteral("_rels/.rels"), rootRels},
+        {QStringLiteral("word/document.xml"), rev1DocXml}
+    }));
+    QVERIFY(AiCadOfficeEngine::writeStoreZip(QDir(rev2Dir).filePath(QStringLiteral("pz.docx")), {
+        {QStringLiteral("[Content_Types].xml"), contentTypes},
+        {QStringLiteral("_rels/.rels"), rootRels},
+        {QStringLiteral("word/document.xml"), rev2DocXml}
+    }));
+    const QString regJson = QDir(ws).filePath(QStringLiteral("change_reg.json"));
+    const QJsonObject crRes = overlay.executeTool(
+        svc, QStringLiteral("build_revision_change_register"),
+        QJsonObject{
+            {QStringLiteral("previous_dir"), rev1Dir},
+            {QStringLiteral("current_dir"), rev2Dir},
+            {QStringLiteral("check_norms"), true},
+            {QStringLiteral("output_json_path"), regJson}
+        },
+        ctx);
+    QVERIFY2(crRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(crRes).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(regJson));
+
+    // Invalid missing current_dir fails explicitly
+    const QJsonObject badCr = overlay.executeTool(
+        svc, QStringLiteral("build_revision_change_register"),
+        QJsonObject{{QStringLiteral("current_dir"), QDir(ws).filePath(QStringLiteral("nope_dir"))}},
+        ctx);
+    QVERIFY(!badCr.value(QStringLiteral("ok")).toBool());
 }
 
 QTEST_MAIN(tst_AiWave3Aci)

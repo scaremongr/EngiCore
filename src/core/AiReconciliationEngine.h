@@ -34,6 +34,8 @@ struct AICORE_EXPORT AiReconcileDwgInsert {
     QString sourceKind;     // "host" | "xref"
     QJsonObject attributes;
     double groupMultiplier = 1.0; // <= 0 triggers auto-detection from attributes
+    QString unit;                 // empty = discrete block insert; "м"/"м²"/"м³" for measured polylines/hatches/IFC
+    QString measurementKind = QStringLiteral("discrete"); // "discrete" | "length" | "area" | "volume"
 };
 
 struct AICORE_EXPORT AiReconcileSpecSource {
@@ -125,6 +127,10 @@ public:
     static QString normalizeUnit(const QString &unitRaw);
     static QSet<QString> defaultDiscreteUnits();
     static bool isUnitCompatible(const QString &unitRaw, const QSet<QString> &allowedUnits);
+    static QString unitDimension(const QString &unitRaw);
+    static bool areUnitsDimensionCompatible(const QString &dwgUnit,
+                                            const QString &specUnit,
+                                            const QSet<QString> &allowedUnits);
 
     static AiCountingScope parseCountingScope(const QString &scopeStr);
     static QString countingScopeName(AiCountingScope scope);

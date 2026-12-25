@@ -811,6 +811,7 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
     QHash<QString, QPair<QString, double>> dwgItems;  // normKey -> (displayName, count)
     QHash<QString, QPair<QString, double>> specItems; // normKey -> (displayName, count)
     QList<AiReconcileDwgInsert> reconcileDwgInserts;
+    QList<AiReconcileDwgInsert> dwgMeasuredCandidates;
     QList<AiReconcileSpecSource> reconcileSpecSources;
     QJsonArray reconcileInputVersions;
     int excelRowsScanned = 0;
@@ -1079,6 +1080,53 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                             }
                         }
                     }
+                    // Collect measured layer lengths/areas (converted to m / m²) for non-discrete spec rows
+                    const QString insUnits = r.value(QStringLiteral("insunits")).toString(r.value(QStringLiteral("units")).toString()).trimmed().toLower();
+                    double lenToMeters = 0.001; // default mm -> m
+                    if (insUnits.contains(QStringLiteral("meter")) || insUnits == QLatin1String("m")) lenToMeters = 1.0;
+                    else if (insUnits.contains(QStringLiteral("centimeter")) || insUnits == QLatin1String("cm")) lenToMeters = 0.01;
+                    else if (insUnits.contains(QStringLiteral("inch"))) lenToMeters = 0.0254;
+                    else if (insUnits.contains(QStringLiteral("foot")) || insUnits.contains(QStringLiteral("feet"))) lenToMeters = 0.3048;
+                    const QJsonArray layersArr = r.value(QStringLiteral("layers")).toArray();
+                    for (const QJsonValue &lv : layersArr) {
+                        const QJsonObject lo = lv.toObject();
+                        const QString lName = lo.value(QStringLiteral("name")).toString().trimmed();
+                        if (lName.isEmpty()) continue;
+                        const double totLen = lo.value(QStringLiteral("total_length")).toDouble(0.0);
+                        if (totLen > 0.001) {
+                            AiReconcileDwgInsert mi;
+                            mi.file = docLabel;
+                            mi.fileSha256 = dwgSha;
+                            mi.insertId = QStringLiteral("LAYER_LEN:%1").arg(lName);
+                            mi.handle = QStringLiteral("LEN:%1").arg(lName);
+                            mi.name = lName;
+                            mi.blockName = lName;
+                            mi.layer = lName;
+                            mi.space = QStringLiteral("ModelSpace");
+                            mi.sourceKind = QStringLiteral("layer_length");
+                            mi.unit = QStringLiteral("м");
+                            mi.measurementKind = QStringLiteral("length");
+                            mi.groupMultiplier = totLen * lenToMeters;
+                            dwgMeasuredCandidates.append(mi);
+                        }
+                        const double totArea = lo.value(QStringLiteral("total_area")).toDouble(0.0);
+                        if (totArea > 0.001) {
+                            AiReconcileDwgInsert ma;
+                            ma.file = docLabel;
+                            ma.fileSha256 = dwgSha;
+                            ma.insertId = QStringLiteral("LAYER_AREA:%1").arg(lName);
+                            ma.handle = QStringLiteral("AREA:%1").arg(lName);
+                            ma.name = lName;
+                            ma.blockName = lName;
+                            ma.layer = lName;
+                            ma.space = QStringLiteral("ModelSpace");
+                            ma.sourceKind = QStringLiteral("layer_area");
+                            ma.unit = QStringLiteral("м²");
+                            ma.measurementKind = QStringLiteral("area");
+                            ma.groupMultiplier = totArea * lenToMeters * lenToMeters;
+                            dwgMeasuredCandidates.append(ma);
+                        }
+                    }
                 }
             } else {
                 dwgInspectFailed = true;
@@ -1248,9 +1296,9 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                 {"errors", QJsonArray::fromStringList(fileErrors)}
             });
         }
-        // C. Word documents (ПЗ, спецификации, титулы): metadata consistency + outdated GOST/SP check
+        // C. Word documents (ПЗ, спецификации, титулы): full read without 40k truncation + metadata consistency + outdated GOST/SP check
         else if (ext == QLatin1String("docx") || ext == QLatin1String("doc") || ext == QLatin1String("rtf")) {
-            const QJsonObject rc = AiCadOfficeEngine::readDocumentContent(QJsonObject{{"file_path", path}, {"max_chars", 40000}});
+            const QJsonObject rc = AiCadOfficeEngine::readDocumentContent(QJsonObject{{"file_path", path}, {"full_read", true}});
             if (!rc.value("ok").toBool()) {
                 const QString wErr = rc.value("error").toString(QStringLiteral("Ошибка чтения Word/RTF."));
                 fileErrors << wErr;
@@ -1273,10 +1321,59 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                 continue;
             }
             checksPerformed << QStringLiteral("read_document_content");
-            if (rc.value("result").toObject().value("truncated").toBool(false)) {
+            const QJsonObject rcObj = rc.value("result").toObject();
+            if (rcObj.value("truncated").toBool(false)) {
                 fileTruncated = true;
                 checksSkipped << QStringLiteral("full_document_text");
-                addIncompleteReason(QStringLiteral("%1: текст документа Word усечён лимитом 40000 символов.").arg(docLabel));
+                addIncompleteReason(QStringLiteral("%1: текст документа Word усечён лимитом чтения (2000000 символов).").arg(docLabel));
+            }
+            // Also extract specification rows from Word tables when present (without 40k cut)
+            const QJsonArray wordTables = rcObj.value(QStringLiteral("tables")).toArray();
+            if (!wordTables.isEmpty()) {
+                QString docSha;
+                {
+                    QFile wf(path);
+                    if (wf.open(QIODevice::ReadOnly)) {
+                        QCryptographicHash h(QCryptographicHash::Sha256);
+                        while (!wf.atEnd()) h.addData(wf.read(65536));
+                        docSha = QString::fromLatin1(h.result().toHex());
+                    }
+                }
+                for (int ti = 0; ti < wordTables.size(); ++ti) {
+                    const QJsonArray rows = wordTables.at(ti).toObject().value(QStringLiteral("rows")).toArray();
+                    if (rows.size() < 2) continue;
+                    int nameCol = -1, markCol = -1, qtyCol = -1, unitCol = -1;
+                    const QJsonArray hdr = rows.at(0).toArray();
+                    for (int ci = 0; ci < hdr.size(); ++ci) {
+                        const QString h = hdr.at(ci).toString().trimmed().toLower();
+                        if (h.contains(QStringLiteral("наимен")) || h.contains(QStringLiteral("name")) || h.contains(QStringLiteral("item"))) nameCol = ci;
+                        else if (h.contains(QStringLiteral("марк")) || h.contains(QStringLiteral("тип")) || h.contains(QStringLiteral("обознач")) || h.contains(QStringLiteral("mark")) || h.contains(QStringLiteral("type"))) markCol = ci;
+                        else if (h.contains(QStringLiteral("кол")) || h.contains(QStringLiteral("qty")) || h.contains(QStringLiteral("quant"))) qtyCol = ci;
+                        else if (h.contains(QStringLiteral("ед")) || h.contains(QStringLiteral("unit"))) unitCol = ci;
+                    }
+                    if (qtyCol < 0 || (nameCol < 0 && markCol < 0)) continue;
+                    for (int ri = 1; ri < rows.size(); ++ri) {
+                        const QJsonArray rArr = rows.at(ri).toArray();
+                        const QString nameVal = (nameCol >= 0 && nameCol < rArr.size()) ? rArr.at(nameCol).toString().trimmed() : QString();
+                        const QString markVal = (markCol >= 0 && markCol < rArr.size()) ? rArr.at(markCol).toString().trimmed() : QString();
+                        const QString qtyRaw = (qtyCol < rArr.size()) ? rArr.at(qtyCol).toString().trimmed().replace(QLatin1Char(','), QLatin1Char('.')) : QString();
+                        bool qtyOk = false;
+                        const double qtyVal = qtyRaw.toDouble(&qtyOk);
+                        if (!qtyOk || (nameVal.isEmpty() && markVal.isEmpty())) continue;
+                        AiReconcileSpecSource ws;
+                        ws.file = docLabel;
+                        ws.fileSha256 = docSha;
+                        ws.sheet = QStringLiteral("DOCX_T%1").arg(ti + 1);
+                        ws.row = ri + 1;
+                        ws.name = nameVal;
+                        ws.mark = markVal;
+                        ws.unit = (unitCol >= 0 && unitCol < rArr.size()) ? rArr.at(unitCol).toString().trimmed() : QString();
+                        ws.qty = qtyVal;
+                        ws.address = QStringLiteral("T%1:R%2").arg(ti + 1).arg(ri + 1);
+                        ws.templateKind = QStringLiteral("docx_spec_table");
+                        reconcileSpecSources.append(ws);
+                    }
+                }
             }
             const QString txt = AiArchiveIndex::flattenReadResultToText(rc);
             if (!expectedCode.isEmpty() && !txt.contains(expectedCode, Qt::CaseInsensitive)) {
@@ -1445,6 +1542,33 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
             if (!unitsArr.isEmpty()) {
                 for (const QJsonValue &uv : unitsArr) {
                     recOpts.allowedUnits.insert(AiReconciliationEngine::normalizeUnit(uv.toString()));
+                }
+            }
+
+            // Only promote DWG measured layer lengths/areas when they correspond to a non-discrete (length/area/volume)
+            // spec key or project dictionary rule, preventing unrelated drafting layers from flooding only_in_dwg.
+            if (!dwgMeasuredCandidates.isEmpty()) {
+                QSet<QString> measuredSpecKeys;
+                for (const AiReconcileSpecSource &src : reconcileSpecSources) {
+                    const QString dim = AiReconciliationEngine::unitDimension(src.unit);
+                    if (dim == QLatin1String("length") || dim == QLatin1String("area") || dim == QLatin1String("volume")) {
+                        const QString kt = !src.mark.trimmed().isEmpty() ? src.mark.trimmed() : src.name.trimmed();
+                        const QString nk = AiReconciliationEngine::normalizeKey(kt);
+                        if (!nk.isEmpty()) measuredSpecKeys.insert(nk);
+                    }
+                }
+                for (const AiReconcileDwgInsert &mc : dwgMeasuredCandidates) {
+                    const QString nk = AiReconciliationEngine::normalizeKey(mc.name);
+                    bool matched = measuredSpecKeys.contains(nk);
+                    if (!matched) {
+                        const auto dit = recOpts.projectDictionary.constFind(mc.name);
+                        if (dit != recOpts.projectDictionary.constEnd()) {
+                            matched = measuredSpecKeys.contains(AiReconciliationEngine::normalizeKey(dit.value()));
+                        }
+                    }
+                    if (matched) {
+                        reconcileDwgInserts.append(mc);
+                    }
                 }
             }
 
