@@ -4112,15 +4112,15 @@ void tst_AiTwin::testS605NetQuantitiesMinusOpenings()
         const AiIfcIndexedElement *wall = m.byTag(QStringLiteral("L1_S"));
         QVERIFY(wall);
         const QMap<QString, double> w = wall->quantitySets.value(QStringLiteral("Qto_WallBaseQuantities"));
-        const auto near = [](double a, double b) { return std::abs(a - b) < 1e-5; };
-        QVERIFY(near(w.value(QStringLiteral("Length")), 12.0));
-        QVERIFY(near(w.value(QStringLiteral("Height")), 3.1));
-        QVERIFY(near(w.value(QStringLiteral("Width")), 0.4));
-        QVERIFY(near(w.value(QStringLiteral("GrossSideArea")), 37.2));
-        QVERIFY(near(w.value(QStringLiteral("NetSideArea")), 33.0));
-        QVERIFY(near(w.value(QStringLiteral("GrossVolume")), 14.88));
-        QVERIFY(near(w.value(QStringLiteral("NetVolume")), 13.2));
-        QVERIFY(near(wall->lengthM, 12.0) && near(wall->areaM2, 33.0) && near(wall->volumeM3, 13.2));
+        const auto isNear = [](double a, double b) { return std::abs(a - b) < 1e-5; };
+        QVERIFY(isNear(w.value(QStringLiteral("Length")), 12.0));
+        QVERIFY(isNear(w.value(QStringLiteral("Height")), 3.1));
+        QVERIFY(isNear(w.value(QStringLiteral("Width")), 0.4));
+        QVERIFY(isNear(w.value(QStringLiteral("GrossSideArea")), 37.2));
+        QVERIFY(isNear(w.value(QStringLiteral("NetSideArea")), 33.0));
+        QVERIFY(isNear(w.value(QStringLiteral("GrossVolume")), 14.88));
+        QVERIFY(isNear(w.value(QStringLiteral("NetVolume")), 13.2));
+        QVERIFY(isNear(wall->lengthM, 12.0) && isNear(wall->areaM2, 33.0) && isNear(wall->volumeM3, 13.2));
         // Независимая проверка: объём тела за вычетом проёмов, посчитанный по геометрии файла.
         const AiIfcElementGeometry *wg = m.geometry.findByStepId(wall->address.stepId);
         QVERIFY(wg);
@@ -4132,15 +4132,15 @@ void tst_AiTwin::testS605NetQuantitiesMinusOpenings()
         const AiIfcIndexedElement *slab = m.byTag(QStringLiteral("SLAB-L2"));
         QVERIFY(slab);
         const QMap<QString, double> s = slab->quantitySets.value(QStringLiteral("Qto_SlabBaseQuantities"));
-        QVERIFY(near(s.value(QStringLiteral("GrossArea")), 108.36));
-        QVERIFY(near(s.value(QStringLiteral("NetArea")), 100.36));
-        QVERIFY(near(s.value(QStringLiteral("NetVolume")), 20.072));
-        QVERIFY(near(s.value(QStringLiteral("Width")), 0.2));
-        QVERIFY(near(slab->lengthM, 12.6)); // не толщина и не периметр
+        QVERIFY(isNear(s.value(QStringLiteral("GrossArea")), 108.36));
+        QVERIFY(isNear(s.value(QStringLiteral("NetArea")), 100.36));
+        QVERIFY(isNear(s.value(QStringLiteral("NetVolume")), 20.072));
+        QVERIFY(isNear(s.value(QStringLiteral("Width")), 0.2));
+        QVERIFY(isNear(slab->lengthM, 12.6)); // не толщина и не периметр
         const AiIfcElementGeometry *sg = m.geometry.findByStepId(slab->address.stepId);
         QVERIFY(sg && std::abs(sg->netVolumeM3 - 20.072) < 1e-3);
         const QMap<QString, double> s1 = m.byTag(QStringLiteral("SLAB-L1"))->quantitySets.value(QStringLiteral("Qto_SlabBaseQuantities"));
-        QVERIFY(near(s1.value(QStringLiteral("NetArea")), s1.value(QStringLiteral("GrossArea"))));
+        QVERIFY(isNear(s1.value(QStringLiteral("NetArea")), s1.value(QStringLiteral("GrossArea"))));
 
         QFile f(m.path);
         QVERIFY(f.open(QIODevice::ReadOnly));
