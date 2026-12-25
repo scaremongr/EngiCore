@@ -22,8 +22,12 @@
 
 #include "AiCadOfficeEngine.h"
 #include "AiDwgEngine.h"
+#include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
 #include "AiToolCancellation.h"
+#include "documents/AiExcelFormulaEvaluator.h"
+#include "documents/AiExcelWorkbookModel.h"
+#include "documents/AiOoxmlPackage.h"
 #include "documents/AiPdfDocumentReader.h"
 #include "documents/AiPdfVectorExtractor.h"
 
@@ -277,6 +281,122 @@ void drawPlanSheet(MmPdf &p, int sheet, const QString &dimension, double nodeX, 
     p.text(x + 172, y + 33, QString::number(sheetsTotal), 2.5);
 }
 
+// ── Synthetic workbook ──────────────────────────────────────────────────────
+const char kXl[] = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
+const char kMainNs[] = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" "
+                       "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
+const char kRelType[] = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
+
+QByteArray relsXml(const QList<QPair<QByteArray, QByteArray>> &typeTarget)
+{
+    QByteArray x = QByteArray(kXl) + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">";
+    for (int i = 0; i < typeTarget.size(); ++i) {
+        x += "<Relationship Id=\"rId" + QByteArray::number(i + 1) + "\" Type=\"" + kRelType + typeTarget.at(i).first +
+             "\" Target=\"" + typeTarget.at(i).second + "\"/>";
+    }
+    return x + "</Relationships>";
+}
+
+/// "=..." is a formula, "{=...}" an array formula, digits are numbers, the rest is text.
+QByteArray cellXml(const QString &ref, const QString &v)
+{
+    const QByteArray open = "<c r=\"" + ref.toUtf8() + "\"";
+    if (v.startsWith(QLatin1Char('='))) return open + "><f>" + v.mid(1).toHtmlEscaped().toUtf8() + "</f></c>";
+    if (v.startsWith(QLatin1String("{="))) {
+        return open + "><f t=\"array\" ref=\"" + ref.toUtf8() + "\">" + v.mid(2, v.size() - 3).toHtmlEscaped().toUtf8() + "</f></c>";
+    }
+    bool num = false;
+    v.toDouble(&num);
+    if (num) return open + "><v>" + v.toUtf8() + "</v></c>";
+    return open + " t=\"inlineStr\"><is><t>" + v.toHtmlEscaped().toUtf8() + "</t></is></c>";
+}
+
+QByteArray sheetXml(const QList<QStringList> &rows, const QByteArray &tail = {})
+{
+    QByteArray x = QByteArray(kXl) + "<worksheet " + kMainNs + "><sheetData>";
+    for (int r = 0; r < rows.size(); ++r) {
+        x += "<row r=\"" + QByteArray::number(r + 1) + "\">";
+        for (int c = 0; c < rows.at(r).size(); ++c) {
+            if (!rows.at(r).at(c).isEmpty()) x += cellXml(QChar('A' + c) + QString::number(r + 1), rows.at(r).at(c));
+        }
+        x += "</row>";
+    }
+    return x + "</sheetData>" + tail + "</worksheet>";
+}
+
+/// Sheet "Спец" holds the table "Ведомость" (A1:E6 with a totals row), a chart, list validation
+/// and conditional formatting; sheet "Расчёт" holds the given formulas in column B.
+bool writeTableWorkbook(const QString &path, const QStringList &formulas)
+{
+    const QList<QStringList> spec = {
+        {"Поз.", "Марка", "Кол.", "Масса", "Итого"},
+        {"1", "Б1", "2", "10.5", "=Ведомость[[#This Row],[Кол.]]*Ведомость[[#This Row],[Масса]]"},
+        {"2", "К1", "4", "8", "=Ведомость[[#This Row],[Кол.]]*Ведомость[[#This Row],[Масса]]"},
+        {"3", "Б1", "6", "12", "=[@[Кол.]]*[@Масса]"},
+        {"4", "П1", "1", "30", "=Ведомость[[#This Row],[Кол.]]*Ведомость[[#This Row],[Масса]]"},
+        {"Всего", "", "=SUBTOTAL(109,Ведомость[Кол.])", "", ""}};
+    QList<QStringList> calc;
+    for (int i = 0; i < formulas.size(); ++i) calc.append({QString::number(i + 1), formulas.at(i)});
+    const QByteArray table = QByteArray(kXl) + "<table " + kMainNs +
+        " id=\"1\" name=\"Ведомость\" displayName=\"Ведомость\" ref=\"A1:E6\" totalsRowCount=\"1\"><autoFilter ref=\"A1:E5\"/>"
+        "<tableColumns count=\"5\"><tableColumn id=\"1\" name=\"Поз.\"/><tableColumn id=\"2\" name=\"Марка\"/>"
+        "<tableColumn id=\"3\" name=\"Кол.\" totalsRowFunction=\"sum\"/><tableColumn id=\"4\" name=\"Масса\"/>"
+        "<tableColumn id=\"5\" name=\"Итого\"/></tableColumns><tableStyleInfo name=\"TableStyleMedium2\"/></table>";
+    const QByteArray tail =
+        "<conditionalFormatting sqref=\"D2:D5\"><cfRule type=\"expression\" dxfId=\"0\" priority=\"1\"><formula>$D2&gt;10</formula></cfRule></conditionalFormatting>"
+        "<dataValidations count=\"1\"><dataValidation type=\"list\" allowBlank=\"1\" sqref=\"B2:B5 G9\"><formula1>$G$3:$G$8</formula1></dataValidation></dataValidations>"
+        "<drawing r:id=\"rId2\"/><tableParts count=\"1\"><tablePart r:id=\"rId1\"/></tableParts>"
+        "<extLst><ext uri=\"{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}\" xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\">"
+        "<x14:dataValidations xmlns:xm=\"http://schemas.microsoft.com/office/excel/2006/main\" count=\"1\"><x14:dataValidation type=\"decimal\">"
+        "<x14:formula1><xm:f>Расчёт!$A$1</xm:f></x14:formula1><xm:sqref>C2:C5</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>";
+    const QByteArray calcTail =
+        "<conditionalFormatting sqref=\"A1:A9\"><cfRule type=\"expression\" priority=\"1\"><formula>Спец!$C$5&gt;A1</formula></cfRule></conditionalFormatting>";
+    const QByteArray workbook = QByteArray(kXl) + "<workbook " + kMainNs +
+        "><sheets><sheet name=\"Спец\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"Расчёт\" sheetId=\"2\" r:id=\"rId2\"/></sheets>"
+        "<definedNames><definedName name=\"Количества\">Ведомость[Кол.]</definedName><definedName name=\"Коэф\">1</definedName>"
+        "<definedName name=\"Коэф\" localSheetId=\"0\">2</definedName><definedName name=\"Коэф\" localSheetId=\"1\">1.5</definedName>"
+        "<definedName name=\"Масса_всего\">Спец!$D$2:$D$5</definedName>"
+        "<definedName name=\"Петля_А\">Петля_Б</definedName><definedName name=\"Петля_Б\">Петля_А</definedName></definedNames></workbook>";
+    const QByteArray chart = QByteArray(kXl) +
+        "<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart><c:plotArea><c:barChart><c:ser><c:idx val=\"0\"/>"
+        "<c:val><c:numRef><c:f>Спец!$C$2:$C$5</c:f><c:numCache><c:ptCount val=\"4\"/></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>";
+    const QByteArray drawing = QByteArray(kXl) +
+        "<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\"><xdr:twoCellAnchor><xdr:from><xdr:col>7</xdr:col>"
+        "<xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>12</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>15</xdr:row>"
+        "<xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame><a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:graphicData "
+        "uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" "
+        "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId1\"/></a:graphicData></a:graphic></xdr:graphicFrame></xdr:twoCellAnchor></xdr:wsDr>";
+    const QByteArray styles = QByteArray(kXl) + "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><dxfs count=\"1\"><dxf><font><b/></font></dxf></dxfs></styleSheet>";
+    QByteArray types = QByteArray(kXl) + "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+        "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>";
+    for (const auto &t : QList<QPair<QByteArray, QByteArray>>{{"workbook", "spreadsheetml.sheet.main"}, {"worksheets/sheet1", "spreadsheetml.worksheet"},
+             {"worksheets/sheet2", "spreadsheetml.worksheet"}, {"tables/table1", "spreadsheetml.table"}, {"styles", "spreadsheetml.styles"},
+             {"drawings/drawing1", "drawing"}, {"charts/chart1", "drawingml.chart"}}) {
+        types += "<Override PartName=\"/xl/" + t.first + ".xml\" ContentType=\"application/vnd.openxmlformats-officedocument." + t.second + "+xml\"/>";
+    }
+    return AiCadOfficeEngine::writeStoreZip(path, {
+        {"[Content_Types].xml", types + "</Types>"},
+        {"_rels/.rels", relsXml({{"officeDocument", "xl/workbook.xml"}})},
+        {"xl/workbook.xml", workbook},
+        {"xl/_rels/workbook.xml.rels", relsXml({{"worksheet", "worksheets/sheet1.xml"}, {"worksheet", "worksheets/sheet2.xml"}, {"styles", "styles.xml"}})},
+        {"xl/worksheets/sheet1.xml", sheetXml(spec, tail)},
+        {"xl/worksheets/sheet2.xml", sheetXml(calc, calcTail)},
+        {"xl/worksheets/_rels/sheet1.xml.rels", relsXml({{"table", "../tables/table1.xml"}, {"drawing", "../drawings/drawing1.xml"}})},
+        {"xl/tables/table1.xml", table},
+        {"xl/drawings/drawing1.xml", drawing},
+        {"xl/drawings/_rels/drawing1.xml.rels", relsXml({{"chart", "../charts/chart1.xml"}})},
+        {"xl/charts/chart1.xml", chart},
+        {"xl/styles.xml", styles}});
+}
+
+QByteArray partOf(const QString &xlsx, const char *part)
+{
+    AiOoxmlPackage pkg;
+    QString err;
+    if (!pkg.open(xlsx, AiOoxmlArchive::effectiveDefaultLimits(), &err)) return "OPEN FAILED: " + err.toUtf8();
+    return pkg.partBytes(QLatin1String(part));
+}
+
 } // namespace
 
 class tst_AiPdfExcelPro : public QObject
@@ -295,6 +415,9 @@ private slots:
     void testS503OperatorsFormsClipAndModernXref();
     void testS503RotatedPageMatchesTheDisplayedSheet();
     void testS503ScanScaleBoundariesAndCancel();
+    void testS504NamesTablesAndFunctions();
+    void testS504RowInsertKeepsTableValidationAndChart();
+    void testS504RowDeleteAndRefusals();
 };
 
 void tst_AiPdfExcelPro::testS501RuntimeErrorNamesHostNotVProject()
@@ -819,6 +942,142 @@ void tst_AiPdfExcelPro::testS503ScanScaleBoundariesAndCancel()
     AiPdfVectorPage page;
     QVERIFY(!AiPdfVectorExtractor::extractPage(req, page));
     QVERIFY(!page.error.isEmpty());
+}
+
+void tst_AiPdfExcelPro::testS504NamesTablesAndFunctions()
+{
+    struct Case { const char *formula; const char *expected; }; // "?" = needs Excel, otherwise the shown value
+    const QList<Case> cases = {
+        {"=SUM(Ведомость[Кол.])", "13"},
+        {"=SUMPRODUCT(Ведомость[Кол.],Ведомость[Масса])", "155"},
+        {"=COUNTIFS(Ведомость[Марка],\"Б1\",Ведомость[Кол.],\">2\")", "1"},
+        {"=SUMPRODUCT((Ведомость[Марка]=\"Б1\")*Ведомость[Кол.]*Ведомость[Масса])", "93"},
+        {"=SUMPRODUCT(--(Ведомость[Масса]>9),ROUND(Ведомость[Масса],0))", "53"},
+        {"=INDEX(Ведомость,MATCH(\"П1\",Ведомость[Марка],0),MATCH(\"Масса\",Ведомость[#Headers],0))", "30"},
+        {"=SUM(INDEX(Ведомость,0,3))", "13"},
+        {"=SUM(INDEX(Ведомость[[Кол.]:[Масса]],2,0))", "12"},
+        {"=SUM(INDEX(Спец!A2:D5,,3))", "13"},
+        {"=MATCH(12,INDEX(Спец!A2:D5,0,4),0)", "3"},
+        {"=INDEX(Спец!A2:D5,5,1)", "#REF!"},
+        {"=SUM(Количества)", "13"},
+        {"=Коэф", "1.5"},
+        {"=Спец!Коэф*10", "20"},
+        {"=AVERAGE(Масса_всего)", "15.125"},
+        {"=Петля_А", "?"},
+        {"=Ведомость[[#Totals],[Кол.]]", "13"},
+        {"=SUM(Ведомость[Итого])", "155"},
+        {"=Ведомость[Нет такого]", "?"},
+        {"=ROUND(COS(RADIANS(60)),10)", "0.5"},
+        {"=ROUND(DEGREES(ASIN(1)),10)", "90"},
+        {"=ROUND(DEGREES(ACOS(0.5)),10)", "60"},
+        {"=ASIN(2)", "#NUM!"},
+        {"=SIGN(-3)&\"/\"&TRUNC(-2.79,1)", "-1/-2.7"},
+        {"=_xlfn.IFS(SUM(Количества)>20,\"много\",SUM(Количества)>10,\"средне\",TRUE,\"мало\")", "средне"},
+        {"=_xlfn.IFS(FALSE,1)", "#N/A"},
+        {"=_xlfn.SWITCH(2,1,\"а\",2,\"б\",\"в\")", "б"},
+        {"=_xlfn.SWITCH(9,1,\"а\",2,\"б\",\"в\")", "в"},
+        {"=CHOOSE(2,10,20,30)", "20"},
+        {"=SUM(CHOOSE(1,Спец!C2:C3,Спец!C4:C5))", "6"},
+        {"=CHOOSE(4,1,2,3)", "#VALUE!"},
+        {"=_xlfn.XOR(TRUE,TRUE,TRUE)", "TRUE"},
+        {"=VALUE(\"12.5%\")", "0.125"},
+        {"=VALUE(\"12,5\")", "?"},
+        {"=VALUE(\"труба\")", "#VALUE!"},
+        {"=LEN(1/0)", "#DIV/0!"},
+        {"=ROUND(SUMPRODUCT(1/COUNTIF(Ведомость[Марка],Ведомость[Марка])),10)", "3"},
+        {"{=SUM(Спец!C2:C5*Спец!D2:D5)}", "155"},
+        {"=SUM(Спец!C2:INDEX(Спец!C2:C5,2))", "?"},
+        {"=SUMPRODUCT(Спец!A2:A5*Спец!C2:C4)", "#N/A"},
+        {"=MOD(-7,3)+POWER(2,3)+INT(-1.5)+EXP(0)+SQRT(16)", "13"},
+        {"=UPPER(LEFT(\"балка\",3))&MID(\"абвг\",2,2)&RIGHT(\"12345\",2)&LOWER(\"Ё\")&TRIM(\"  а  б \")&LEN(\"абв\")", "БАЛбв45ёа б3"},
+    };
+    QStringList formulas;
+    for (const Case &c : cases) formulas << QString::fromUtf8(c.formula);
+    QTemporaryDir tmp;
+    const QString path = tmp.filePath(QStringLiteral("book.xlsx"));
+    QVERIFY(writeTableWorkbook(path, formulas));
+
+    AiExcelWorkbookModel model;
+    QString err;
+    QVERIFY2(AiExcelWorkbookModel::loadFromFile(path, model, &err), qPrintable(err));
+    QCOMPARE(model.tables.size(), 1);
+    QCOMPARE(model.tables.first().columns.size(), 5);
+    QCOMPARE(model.definedNames.size(), 7);
+
+    AiExcelWorkbookEvalReport rep;
+    QVERIFY(AiExcelFormulaEvaluator::evaluateWorkbook(model, rep));
+    QStringList bad;
+    for (int i = 0; i < cases.size(); ++i) {
+        const AiExcelEvalCellResult r = rep.cellsByAddress.value(QStringLiteral("Расчёт!B%1").arg(i + 1));
+        const QString got = r.status == QLatin1String("requires_external_recalc") ? QStringLiteral("?") : r.computed.toDisplayString();
+        if (got != QString::fromUtf8(cases.at(i).expected))
+            bad << QStringLiteral("%1 -> %2 (%3), ожидалось %4").arg(formulas.at(i), got, r.reason, QString::fromUtf8(cases.at(i).expected));
+    }
+    QVERIFY2(bad.isEmpty(), qPrintable(bad.join(QLatin1Char('\n'))));
+    QCOMPARE(rep.cellsByAddress.value(QStringLiteral("Спец!E4")).computed.numberValue, 72.0);
+}
+
+void tst_AiPdfExcelPro::testS504RowInsertKeepsTableValidationAndChart()
+{
+    QTemporaryDir tmp;
+    const QString src = tmp.filePath(QStringLiteral("src.xlsx")), dst = tmp.filePath(QStringLiteral("dst.xlsx"));
+    QVERIFY(writeTableWorkbook(src, {"=SUM(Ведомость[Кол.])", "=Спец!C5", "=SUM(Масса_всего)"}));
+    const QJsonObject res = AiCadOfficeEngine::editExcelDocument(QJsonObject{
+        {"file_path", src}, {"output_path", dst},
+        {"insert_rows", QJsonArray{QJsonObject{{"sheet", "Спец"}, {"before_row", 4}, {"rows", QJsonArray{QJsonArray{9, "Б2", 10, 1}}}}}}});
+    QVERIFY2(res.value("ok").toBool(), qPrintable(compact(res)));
+    QCOMPARE(res.value("result").toObject().value("rows_inserted").toInt(), 1);
+
+    const QString table = QString::fromUtf8(partOf(dst, "xl/tables/table1.xml"));
+    QVERIFY2(table.contains("ref=\"A1:E7\"") && table.contains("<autoFilter ref=\"A1:E6\""), qPrintable(table));
+    const QString sheet = QString::fromUtf8(partOf(dst, "xl/worksheets/sheet1.xml").replace("&gt;", ">"));
+    QVERIFY2(sheet.contains("sqref=\"D2:D6\"") && sheet.contains("$D2>10"), qPrintable(sheet));
+    QVERIFY2(sheet.contains("sqref=\"B2:B6 G10\"") && sheet.contains("$G$3:$G$9"), qPrintable(sheet));
+    QVERIFY2(sheet.contains("<xm:sqref>C2:C6</xm:sqref>") && sheet.contains("Расчёт!$A$1<"), qPrintable(sheet));
+    QVERIFY(sheet.contains("<tablePart ") && sheet.contains("<drawing "));
+    QVERIFY(QString::fromUtf8(partOf(dst, "xl/worksheets/sheet2.xml").replace("&gt;", ">")).contains(QStringLiteral("Спец!$C$6>A1")));
+    QVERIFY(QString::fromUtf8(partOf(dst, "xl/charts/chart1.xml")).contains(QStringLiteral("Спец!$C$2:$C$6")));
+    for (const char *same : {"xl/drawings/drawing1.xml", "xl/drawings/_rels/drawing1.xml.rels", "xl/worksheets/_rels/sheet1.xml.rels", "xl/styles.xml"})
+        QVERIFY2(partOf(dst, same) == partOf(src, same) && !partOf(src, same).isEmpty(), same);
+
+    AiExcelWorkbookEvalReport rep;
+    QString err;
+    QVERIFY2(AiExcelFormulaEvaluator::evaluateFile(dst, rep, &err), qPrintable(err));
+    QCOMPARE(rep.cellsByAddress.value(QStringLiteral("Расчёт!B1")).computed.numberValue, 23.0);
+    QCOMPARE(rep.cellsByAddress.value(QStringLiteral("Расчёт!B2")).computed.numberValue, 1.0);
+    QCOMPARE(rep.cellsByAddress.value(QStringLiteral("Расчёт!B3")).computed.numberValue, 61.5);
+    QCOMPARE(rep.cellsByAddress.value(QStringLiteral("Спец!C7")).computed.numberValue, 23.0);
+}
+
+void tst_AiPdfExcelPro::testS504RowDeleteAndRefusals()
+{
+    QTemporaryDir tmp;
+    const QString src = tmp.filePath(QStringLiteral("src.xlsx"));
+    QVERIFY(writeTableWorkbook(src, {"=SUM(Ведомость[Кол.])"}));
+    const auto drop = [&](const QString &dst, const QJsonArray &rows) {
+        return AiCadOfficeEngine::editExcelDocument(QJsonObject{{"file_path", src}, {"output_path", dst},
+            {"delete_rows", QJsonArray{QJsonObject{{"sheet", "Спец"}, {"rows", rows}}}}});
+    };
+    const QString dst = tmp.filePath(QStringLiteral("dst.xlsx"));
+    const QJsonObject ok = drop(dst, {2, 3});
+    QVERIFY2(ok.value("ok").toBool(), qPrintable(compact(ok)));
+    QVERIFY(partOf(dst, "xl/tables/table1.xml").contains("ref=\"A1:E4\""));
+    const QString sheet = QString::fromUtf8(partOf(dst, "xl/worksheets/sheet1.xml").replace("&gt;", ">"));
+    // The first cell of the rule was deleted: the rule still tests its own row.
+    QVERIFY2(sheet.contains("sqref=\"D2:D3\"") && sheet.contains("$D2>10") && !sheet.contains("#REF!"), qPrintable(sheet));
+    QVERIFY2(sheet.contains("sqref=\"B2:B3 G7\""), qPrintable(sheet));
+    AiExcelWorkbookEvalReport rep;
+    QVERIFY(AiExcelFormulaEvaluator::evaluateFile(dst, rep));
+    QCOMPARE(rep.cellsByAddress.value(QStringLiteral("Расчёт!B1")).computed.numberValue, 7.0);
+
+    // The header, the totals row and the whole data body cannot be removed from a table.
+    int n = 0;
+    for (const QJsonArray &rows : {QJsonArray{1}, QJsonArray{6}, QJsonArray{2, 3, 4, 5}}) {
+        const QString out = tmp.filePath(QStringLiteral("bad%1.xlsx").arg(++n));
+        const QJsonObject r = drop(out, rows);
+        QVERIFY2(compact(r).contains(QStringLiteral("Структурная правка отклонена")), qPrintable(compact(r)));
+        QVERIFY(!QFileInfo::exists(out) || partOf(out, "xl/tables/table1.xml") == partOf(src, "xl/tables/table1.xml"));
+    }
 }
 
 QTEST_MAIN(tst_AiPdfExcelPro)

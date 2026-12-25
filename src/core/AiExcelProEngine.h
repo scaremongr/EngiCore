@@ -30,6 +30,8 @@ struct AICORE_EXPORT AiExcelCellSnapshot {
     int sharedFormulaIndex = -1;
     QString sharedFormulaRef;
     QString expandedFormula;
+    QString resolvedFormula;   // Structured references replaced with A1 ranges; empty = same as above
+    bool isArrayFormula = false;
     QStringList directDependencies;
     QStringList valueHistory;
 };
