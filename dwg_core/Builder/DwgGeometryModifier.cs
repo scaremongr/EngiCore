@@ -26,7 +26,8 @@ namespace AiDwgCore.Builder
         {
             Add, Delete, Move, Rotate, Scale, Mirror, Copy, SetProperties, Stretch, Offset,
             ClipToPolygon, MatchProperties, ResolveOverlaps, AttachXref, BindXref, DetachXref,
-            FixXrefPaths, RunScript, Explode, Burst, Join, Fillet, Chamfer, Trim, Extend, Align
+            FixXrefPaths, RunScript, Explode, Burst, Join, Fillet, Chamfer, Trim, Extend, Align,
+            InsertVertex, MoveVertex, DeleteVertex, SetBulge, Break, BooleanContours, EditDataTable
         }
 
         // F05 capabilities and CAD01 preflight must accept exactly the same vocabulary.
@@ -70,6 +71,16 @@ namespace AiDwgCore.Builder
                 { "trim", GeometryAction.Trim },
                 { "extend", GeometryAction.Extend },
                 { "align", GeometryAction.Align },
+                { "insert_vertex", GeometryAction.InsertVertex },
+                { "move_vertex", GeometryAction.MoveVertex },
+                { "delete_vertex", GeometryAction.DeleteVertex },
+                { "set_bulge", GeometryAction.SetBulge },
+                { "break", GeometryAction.Break },
+                { "boolean_contours", GeometryAction.BooleanContours },
+                { "edit_data_table", GeometryAction.EditDataTable },
+                { "edit_table", GeometryAction.EditDataTable },
+                { "edit_table_cell", GeometryAction.EditDataTable },
+                { "update_table_cell", GeometryAction.EditDataTable },
             };
 
         internal static string[] ActionNames() => Actions.Keys.ToArray();
@@ -113,7 +124,9 @@ namespace AiDwgCore.Builder
                     or GeometryAction.ClipToPolygon or GeometryAction.MatchProperties
                     or GeometryAction.Explode or GeometryAction.Burst or GeometryAction.Join
                     or GeometryAction.Fillet or GeometryAction.Chamfer
-                    or GeometryAction.Trim or GeometryAction.Extend or GeometryAction.Align)
+                    or GeometryAction.Trim or GeometryAction.Extend or GeometryAction.Align
+                    or GeometryAction.InsertVertex or GeometryAction.MoveVertex or GeometryAction.DeleteVertex
+                    or GeometryAction.SetBulge or GeometryAction.Break or GeometryAction.EditDataTable)
                 {
                     handles = ValidateTargetFilter(spec, context);
                 }
@@ -563,13 +576,70 @@ namespace AiDwgCore.Builder
                 anchorResolver.RegisterFromDatumsSpec(reqContext["datums"]);
             anchorResolver.IndexDocument(doc, doc.ModelSpace);
 
+            var handleRemap = new Dictionary<ulong, ulong>();
+            ulong ResolveRemapped(ulong h)
+            {
+                ulong cur = h;
+                for (int guard = 0; guard < 16; guard++)
+                {
+                    ulong next;
+                    if (!handleRemap.TryGetValue(cur, out next) || next == 0 || next == cur) break;
+                    cur = next;
+                }
+                return cur;
+            }
+            void MergeRemap(Dictionary<ulong, ulong> stepMap)
+            {
+                if (stepMap == null || stepMap.Count == 0) return;
+                foreach (var kv in stepMap)
+                {
+                    if (kv.Key == 0 || kv.Value == 0 || kv.Key == kv.Value) continue;
+                    handleRemap[kv.Key] = kv.Value;
+                }
+            }
+            string RewriteHandleStr(string raw)
+            {
+                ulong h;
+                if (!DwgHelpers.TryParseHandle(raw, out h)) return raw;
+                ulong mapped = ResolveRemapped(h);
+                return mapped != h ? DwgHelpers.FormatHandle(mapped) : raw;
+            }
+            JObject RewriteOpHandles(JObject orig)
+            {
+                if (orig == null || handleRemap.Count == 0) return orig;
+                var clone = (JObject)orig.DeepClone();
+                string[] singleKeys = { "handle", "source_handle", "handle_a", "handle_b", "table_handle" };
+                foreach (var k in singleKeys)
+                {
+                    if (clone[k] != null && clone[k].Type == JTokenType.String)
+                        clone[k] = RewriteHandleStr(clone[k].Value<string>());
+                }
+                string[] arrayKeys = { "handles", "target_handles", "boundary_handles", "cutting_handles", "boundary", "edges" };
+                foreach (var k in arrayKeys)
+                {
+                    if (clone[k] is JArray arr)
+                    {
+                        for (int ai = 0; ai < arr.Count; ai++)
+                        {
+                            if (arr[ai] != null && arr[ai].Type == JTokenType.String)
+                                arr[ai] = RewriteHandleStr(arr[ai].Value<string>());
+                        }
+                    }
+                }
+                return clone;
+            }
+
             using (CoordinateAnchorResolver.PushScope(anchorResolver))
             {
             for (int i = 0; i < operations.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
                 currentOpIndex = i;
-                var (action, opObj, handles) = operations[i];
+                var (action, rawOpObj, rawHandles) = operations[i];
+                var opObj = RewriteOpHandles(rawOpObj);
+                var handles = (rawHandles != null && handleRemap.Count > 0)
+                    ? new HashSet<ulong>(rawHandles.Select(ResolveRemapped))
+                    : rawHandles;
                 var targetBlk = targetBlocks[i];
 
                 switch (action)
@@ -1026,6 +1096,64 @@ namespace AiDwgCore.Builder
                                 arc.ApplyTransform(xfFull);
                                 modified = true;
                             }
+                            else if (ent is DimensionLinear dl)
+                            {
+                                bool m1 = PointInStretchZone(dl.FirstPoint.X, dl.FirstPoint.Y);
+                                bool m2 = PointInStretchZone(dl.SecondPoint.X, dl.SecondPoint.Y);
+                                bool md = PointInStretchZone(dl.DefinitionPoint.X, dl.DefinitionPoint.Y);
+                                bool mTxt = PointInStretchZone(dl.TextMiddlePoint.X, dl.TextMiddlePoint.Y);
+                                if (m1) dl.FirstPoint = new XYZ(dl.FirstPoint.X + delta.X, dl.FirstPoint.Y + delta.Y, dl.FirstPoint.Z);
+                                if (m2) dl.SecondPoint = new XYZ(dl.SecondPoint.X + delta.X, dl.SecondPoint.Y + delta.Y, dl.SecondPoint.Z);
+                                if (md) dl.DefinitionPoint = new XYZ(dl.DefinitionPoint.X + delta.X, dl.DefinitionPoint.Y + delta.Y, dl.DefinitionPoint.Z);
+                                if (mTxt) dl.TextMiddlePoint = new XYZ(dl.TextMiddlePoint.X + delta.X, dl.TextMiddlePoint.Y + delta.Y, dl.TextMiddlePoint.Z);
+                                else if (m1 ^ m2) dl.TextMiddlePoint = new XYZ(dl.TextMiddlePoint.X + delta.X * 0.5, dl.TextMiddlePoint.Y + delta.Y * 0.5, dl.TextMiddlePoint.Z);
+                                if (m1 || m2 || md || mTxt)
+                                {
+                                    dl.Block = null;
+                                    modified = true;
+                                }
+                            }
+                            else if (ent is DimensionAligned da)
+                            {
+                                bool m1 = PointInStretchZone(da.FirstPoint.X, da.FirstPoint.Y);
+                                bool m2 = PointInStretchZone(da.SecondPoint.X, da.SecondPoint.Y);
+                                bool md = PointInStretchZone(da.DefinitionPoint.X, da.DefinitionPoint.Y);
+                                bool mTxt = PointInStretchZone(da.TextMiddlePoint.X, da.TextMiddlePoint.Y);
+                                if (m1) da.FirstPoint = new XYZ(da.FirstPoint.X + delta.X, da.FirstPoint.Y + delta.Y, da.FirstPoint.Z);
+                                if (m2) da.SecondPoint = new XYZ(da.SecondPoint.X + delta.X, da.SecondPoint.Y + delta.Y, da.SecondPoint.Z);
+                                if (md) da.DefinitionPoint = new XYZ(da.DefinitionPoint.X + delta.X, da.DefinitionPoint.Y + delta.Y, da.DefinitionPoint.Z);
+                                if (mTxt) da.TextMiddlePoint = new XYZ(da.TextMiddlePoint.X + delta.X, da.TextMiddlePoint.Y + delta.Y, da.TextMiddlePoint.Z);
+                                else if (m1 ^ m2) da.TextMiddlePoint = new XYZ(da.TextMiddlePoint.X + delta.X * 0.5, da.TextMiddlePoint.Y + delta.Y * 0.5, da.TextMiddlePoint.Z);
+                                if (m1 || m2 || md || mTxt)
+                                {
+                                    da.Block = null;
+                                    modified = true;
+                                }
+                            }
+                            else if (ent is DimensionRadius dr)
+                            {
+                                bool ma = PointInStretchZone(dr.AngleVertex.X, dr.AngleVertex.Y);
+                                bool md = PointInStretchZone(dr.DefinitionPoint.X, dr.DefinitionPoint.Y);
+                                if (ma) dr.AngleVertex = new XYZ(dr.AngleVertex.X + delta.X, dr.AngleVertex.Y + delta.Y, dr.AngleVertex.Z);
+                                if (md) dr.DefinitionPoint = new XYZ(dr.DefinitionPoint.X + delta.X, dr.DefinitionPoint.Y + delta.Y, dr.DefinitionPoint.Z);
+                                if (ma || md)
+                                {
+                                    dr.Block = null;
+                                    modified = true;
+                                }
+                            }
+                            else if (ent is DimensionDiameter dd)
+                            {
+                                bool ma = PointInStretchZone(dd.AngleVertex.X, dd.AngleVertex.Y);
+                                bool md = PointInStretchZone(dd.DefinitionPoint.X, dd.DefinitionPoint.Y);
+                                if (ma) dd.AngleVertex = new XYZ(dd.AngleVertex.X + delta.X, dd.AngleVertex.Y + delta.Y, dd.AngleVertex.Z);
+                                if (md) dd.DefinitionPoint = new XYZ(dd.DefinitionPoint.X + delta.X, dd.DefinitionPoint.Y + delta.Y, dd.DefinitionPoint.Z);
+                                if (ma || md)
+                                {
+                                    dd.Block = null;
+                                    modified = true;
+                                }
+                            }
 
                             if (modified)
                             {
@@ -1449,6 +1577,7 @@ namespace AiDwgCore.Builder
                         addedCount += er.AddedCount;
                         deletedCount += er.DeletedCount;
                         transformedCount += er.TransformedCount;
+                        MergeRemap(er.HandleRemap);
                         foreach (var ce in er.Created) TrackAdded(ce);
                         break;
                     }
@@ -1468,6 +1597,7 @@ namespace AiDwgCore.Builder
                         addedCount += jr.AddedCount;
                         deletedCount += jr.DeletedCount;
                         transformedCount += jr.TransformedCount;
+                        MergeRemap(jr.HandleRemap);
                         foreach (var ce in jr.Created) TrackAdded(ce);
                         break;
                     }
@@ -1480,6 +1610,7 @@ namespace AiDwgCore.Builder
                         addedCount += fr.AddedCount;
                         deletedCount += fr.DeletedCount;
                         transformedCount += fr.TransformedCount;
+                        MergeRemap(fr.HandleRemap);
                         foreach (var ce in fr.Created) TrackAdded(ce);
                         break;
                     }
@@ -1499,6 +1630,7 @@ namespace AiDwgCore.Builder
                         addedCount += tr.AddedCount;
                         deletedCount += tr.DeletedCount;
                         transformedCount += tr.TransformedCount;
+                        MergeRemap(tr.HandleRemap);
                         foreach (var ce in tr.Created) TrackAdded(ce);
                         break;
                     }
@@ -1520,7 +1652,185 @@ namespace AiDwgCore.Builder
                         addedCount += ar.AddedCount;
                         deletedCount += ar.DeletedCount;
                         transformedCount += ar.TransformedCount;
+                        MergeRemap(ar.HandleRemap);
                         foreach (var ce in ar.Created) TrackAdded(ce);
+                        break;
+                    }
+
+                    case GeometryAction.InsertVertex:
+                    case GeometryAction.MoveVertex:
+                    case GeometryAction.DeleteVertex:
+                    case GeometryAction.SetBulge:
+                    {
+                        var targets = SelectTargetEntities(doc, opObj, handles);
+                        if (targets.Count == 0)
+                        {
+                            builderWarnings.Add(action + ": не найдена целевая полилиния (укажите handles / фильтр).");
+                            break;
+                        }
+                        int idx = opObj.Value<int?>("vertex_index") ?? opObj.Value<int?>("segment_index") ?? 0;
+                        double tol = opObj["tolerance_mm"] != null ? PrimitiveBuilder.ToDouble(opObj["tolerance_mm"], 1e-6) : 1e-6;
+                        foreach (var (owner, ent) in targets.ToList())
+                        {
+                            var pl = ent as LwPolyline;
+                            if (pl == null || owner?.Entities == null)
+                            {
+                                builderWarnings.Add($"{action}: #{DwgHelpers.FormatHandle(ent?.Handle ?? 0)} не является LwPolyline.");
+                                continue;
+                            }
+                            CurveEditing2D.PolylineEditResult pr;
+                            if (action == GeometryAction.InsertVertex)
+                                pr = PolylineEditing2D.InsertVertex(pl, idx, PrimitiveBuilder.ParseXY(opObj["point"] ?? opObj["pos"]), tol);
+                            else if (action == GeometryAction.MoveVertex)
+                                pr = PolylineEditing2D.MoveVertex(pl, idx, PrimitiveBuilder.ParseXY(opObj["point"] ?? opObj["new_location"] ?? opObj["pos"]));
+                            else if (action == GeometryAction.DeleteVertex)
+                                pr = PolylineEditing2D.DeleteVertex(pl, idx);
+                            else
+                                pr = PolylineEditing2D.SetSegmentBulge(pl, idx, PrimitiveBuilder.ToDouble(opObj["bulge"], 0.0));
+                            if (!pr.Success || pr.Polyline == null)
+                            {
+                                builderWarnings.Add($"{action}: {pr.Error}");
+                                continue;
+                            }
+                            ulong oldH = pl.Handle;
+                            if (owner.Entities.Remove(pl))
+                            {
+                                owner.Entities.Add(pr.Polyline);
+                                if (oldH != 0 && pr.Polyline.Handle != 0 && oldH != pr.Polyline.Handle)
+                                    handleRemap[oldH] = pr.Polyline.Handle;
+                                transformedCount++;
+                                TrackAdded(pr.Polyline);
+                            }
+                        }
+                        break;
+                    }
+
+                    case GeometryAction.Break:
+                    {
+                        var targets = SelectTargetEntities(doc, opObj, handles);
+                        if (targets.Count == 0)
+                        {
+                            builderWarnings.Add("break: не найдено целевых объектов.");
+                            break;
+                        }
+                        XY p1 = PrimitiveBuilder.ParseXY(opObj["p1"] ?? opObj["point"]);
+                        XY? p2 = opObj["p2"] != null ? (XY?)PrimitiveBuilder.ParseXY(opObj["p2"]) : null;
+                        bool removeGap = opObj.Value<bool?>("remove_gap") ?? (p2.HasValue);
+                        double tol = opObj["tolerance_mm"] != null ? PrimitiveBuilder.ToDouble(opObj["tolerance_mm"], 1e-6) : 1e-6;
+                        foreach (var (owner, ent) in targets.ToList())
+                        {
+                            if (owner?.Entities == null || ent == null) continue;
+                            var br = PolylineEditing2D.Break(ent, p1, p2, removeGap, tol);
+                            if (!br.Success || br.Pieces == null || br.Pieces.Count == 0)
+                            {
+                                builderWarnings.Add("break: " + br.Error);
+                                continue;
+                            }
+                            ulong oldH = ent.Handle;
+                            if (owner.Entities.Remove(ent))
+                            {
+                                deletedCount++;
+                                bool mappedFirst = false;
+                                foreach (var pieceEnt in br.Pieces)
+                                {
+                                    owner.Entities.Add(pieceEnt);
+                                    addedCount++;
+                                    if (!mappedFirst && oldH != 0 && pieceEnt.Handle != 0 && oldH != pieceEnt.Handle)
+                                    {
+                                        handleRemap[oldH] = pieceEnt.Handle;
+                                        mappedFirst = true;
+                                    }
+                                    TrackAdded(pieceEnt);
+                                }
+                            }
+                        }
+                        break;
+                    }
+
+                    case GeometryAction.BooleanContours:
+                    {
+                        ulong hA = 0, hB = 0;
+                        if (opObj["handle_a"] != null) DwgHelpers.TryParseHandle(opObj.Value<string>("handle_a"), out hA);
+                        if (opObj["handle_b"] != null) DwgHelpers.TryParseHandle(opObj.Value<string>("handle_b"), out hB);
+                        if ((hA == 0 || hB == 0) && opObj["handles"] is JArray hArr && hArr.Count >= 2)
+                        {
+                            DwgHelpers.TryParseHandle(hArr[0]?.ToString(), out hA);
+                            DwgHelpers.TryParseHandle(hArr[1]?.ToString(), out hB);
+                        }
+                        if (hA == 0 || hB == 0)
+                            throw new ArgumentException("boolean_contours: укажите handle_a и handle_b (или handles из 2 элементов).");
+                        string bop = (opObj.Value<string>("boolean_op") ?? opObj.Value<string>("mode") ?? "union").Trim().ToLowerInvariant();
+                        PolyBoolOp polyOp = PolyBoolOp.Union;
+                        if (bop == "subtract" || bop == "difference" || bop == "diff") polyOp = PolyBoolOp.Subtract;
+                        else if (bop == "intersect" || bop == "intersection") polyOp = PolyBoolOp.Intersect;
+                        else if (bop == "xor") polyOp = PolyBoolOp.Xor;
+                        var bRes = PolylineEditing2D.BooleanContoursByHandle(targetBlk, hA, hB, polyOp);
+                        if (!bRes.Success)
+                        {
+                            builderWarnings.Add("boolean_contours: " + bRes.Error);
+                            break;
+                        }
+                        bool keepSrc = opObj.Value<bool?>("keep_sources") ?? false;
+                        if (!keepSrc)
+                        {
+                            foreach (var eRm in targetBlk.Entities.Where(e => e != null && (e.Handle == hA || e.Handle == hB)).ToList())
+                            {
+                                targetBlk.Entities.Remove(eRm);
+                                deletedCount++;
+                            }
+                        }
+                        string layerName = opObj.Value<string>("layer");
+                        Layer outLayer = !string.IsNullOrEmpty(layerName) ? GostStandards.EnsureLayer(doc, layerName) : null;
+                        foreach (var ring in bRes.Outers.Concat(bRes.Holes))
+                        {
+                            if (outLayer != null) ring.Layer = outLayer;
+                            targetBlk.Entities.Add(ring);
+                            addedCount++;
+                            TrackAdded(ring);
+                        }
+                        break;
+                    }
+
+                    case GeometryAction.EditDataTable:
+                    {
+                        var targets = SelectTargetEntities(doc, opObj, handles);
+                        TableEntity targetTbl = targets.Select(t => t.entity).OfType<TableEntity>().FirstOrDefault();
+                        if (targetTbl == null && opObj["table_handle"] != null &&
+                            DwgHelpers.TryParseHandle(opObj.Value<string>("table_handle"), out ulong th))
+                        {
+                            targetTbl = doc.ModelSpace.Entities.OfType<TableEntity>().FirstOrDefault(t => t.Handle == th)
+                                ?? layouts.SelectMany(l => l.Block.Entities).OfType<TableEntity>().FirstOrDefault(t => t.Handle == th);
+                        }
+                        if (targetTbl == null)
+                        {
+                            builderWarnings.Add("edit_data_table: целевой TableEntity не найден.");
+                            break;
+                        }
+                        var updates = opObj["updates"] as JArray;
+                        if (updates == null && opObj["row"] != null && opObj["col"] != null)
+                        {
+                            updates = new JArray
+                            {
+                                new JObject
+                                {
+                                    ["row"] = opObj["row"],
+                                    ["col"] = opObj["col"],
+                                    ["value"] = opObj["value"] ?? opObj["text"] ?? ""
+                                }
+                            };
+                        }
+                        var addRows = opObj["add_rows"] as JArray;
+                        List<int> delRows = null;
+                        if (opObj["delete_rows"] is JArray drArr)
+                        {
+                            delRows = drArr.Select(v => v.Value<int>()).ToList();
+                        }
+                        int tblChanged = Macros.GostTableGenerator.ApplyTableEdits(doc, targetTbl, updates, addRows, delRows);
+                        if (tblChanged > 0)
+                        {
+                            propsChangedCount += tblChanged;
+                            TrackChanged(targetTbl);
+                        }
                         break;
                     }
                     default:
@@ -1634,6 +1944,15 @@ namespace AiDwgCore.Builder
                 resObj["changed_layout"] = changedLayoutName;
             if (anchorResolver.XAxisCount > 0 || anchorResolver.YAxisCount > 0 || anchorResolver.DatumPointCount > 0)
                 resObj["anchor_summary"] = anchorResolver.BuildSummaryJson();
+            if (handleRemap.Count > 0)
+            {
+                var remapJson = new JObject();
+                foreach (var kv in handleRemap)
+                {
+                    remapJson[DwgHelpers.FormatHandle(kv.Key)] = DwgHelpers.FormatHandle(ResolveRemapped(kv.Key));
+                }
+                resObj["handle_remap"] = remapJson;
+            }
             if (changedBBox.IsValid)
             {
                 resObj["changed_bbox"] = new JArray(

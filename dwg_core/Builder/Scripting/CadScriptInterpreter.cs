@@ -116,8 +116,10 @@ namespace AiDwgCore.Builder.Scripting
         EqEq, EqEqEq, BangEq, BangEqEq,
         Lt, LtEq, Gt, GtEq,
         AndAnd, OrOr, Bang,
+        QuestionDot, QuestionQuestion,
+        Amp, Pipe, Caret, Tilde, Shl, Shr, UShr,
         KwLet, KwConst, KwVar, KwFunction, KwReturn,
-        KwIf, KwElse, KwFor, KwOf, KwIn, KwWhile, KwBreak, KwContinue,
+        KwIf, KwElse, KwFor, KwOf, KwIn, KwWhile, KwDo, KwSwitch, KwCase, KwDefault, KwBreak, KwContinue,
         KwTry, KwCatch, KwFinally, KwThrow,
         KwTrue, KwFalse, KwNull, KwUndefined, KwNew, KwTypeof
     }
@@ -367,6 +369,10 @@ namespace AiDwgCore.Builder.Scripting
                 case "of": kind = TokKind.KwOf; break;
                 case "in": kind = TokKind.KwIn; break;
                 case "while": kind = TokKind.KwWhile; break;
+                case "do": kind = TokKind.KwDo; break;
+                case "switch": kind = TokKind.KwSwitch; break;
+                case "case": kind = TokKind.KwCase; break;
+                case "default": kind = TokKind.KwDefault; break;
                 case "break": kind = TokKind.KwBreak; break;
                 case "continue": kind = TokKind.KwContinue; break;
                 case "try": kind = TokKind.KwTry; break;
@@ -402,7 +408,10 @@ namespace AiDwgCore.Builder.Scripting
                 case ',': return Make(TokKind.Comma, ",");
                 case ';': return Make(TokKind.Semi, ";");
                 case ':': return Make(TokKind.Colon, ":");
-                case '?': return Make(TokKind.Question, "?");
+                case '?':
+                    if (n1 == '?') { Advance(); return Make(TokKind.QuestionQuestion, "??"); }
+                    if (n1 == '.' && !char.IsDigit(n2)) { Advance(); return Make(TokKind.QuestionDot, "?."); }
+                    return Make(TokKind.Question, "?");
                 case '.':
                     if (n1 == '.' && n2 == '.') { Advance(); Advance(); return Make(TokKind.Spread, "..."); }
                     return Make(TokKind.Dot, ".");
@@ -434,17 +443,24 @@ namespace AiDwgCore.Builder.Scripting
                     if (n1 == '=') { Advance(); return Make(TokKind.BangEq, "!="); }
                     return Make(TokKind.Bang, "!");
                 case '<':
+                    if (n1 == '<') { Advance(); return Make(TokKind.Shl, "<<"); }
                     if (n1 == '=') { Advance(); return Make(TokKind.LtEq, "<="); }
                     return Make(TokKind.Lt, "<");
                 case '>':
+                    if (n1 == '>' && n2 == '>') { Advance(); Advance(); return Make(TokKind.UShr, ">>>"); }
+                    if (n1 == '>') { Advance(); return Make(TokKind.Shr, ">>"); }
                     if (n1 == '=') { Advance(); return Make(TokKind.GtEq, ">="); }
                     return Make(TokKind.Gt, ">");
                 case '&':
                     if (n1 == '&') { Advance(); return Make(TokKind.AndAnd, "&&"); }
-                    break;
+                    return Make(TokKind.Amp, "&");
                 case '|':
                     if (n1 == '|') { Advance(); return Make(TokKind.OrOr, "||"); }
-                    break;
+                    return Make(TokKind.Pipe, "|");
+                case '^':
+                    return Make(TokKind.Caret, "^");
+                case '~':
+                    return Make(TokKind.Tilde, "~");
             }
             throw new CadScriptException($"Неожиданный символ '{c}'", line, col, GetSourceLine(line));
         }
@@ -452,25 +468,34 @@ namespace AiDwgCore.Builder.Scripting
 
     // ========================== AST NODES ==========================
 
+    internal abstract class DestructPattern { }
+    internal sealed class IdentPattern : DestructPattern { public string Name; }
+    internal sealed class ArrayPatternElem { public DestructPattern Pattern; public Expr DefaultExpr; public bool IsRest; }
+    internal sealed class ArrayPattern : DestructPattern { public List<ArrayPatternElem> Elements = new List<ArrayPatternElem>(); }
+    internal sealed class ObjPatternProp { public string Key; public DestructPattern Target; public Expr DefaultExpr; public bool IsRest; }
+    internal sealed class ObjPattern : DestructPattern { public List<ObjPatternProp> Props = new List<ObjPatternProp>(); }
+
     internal abstract class Stmt { public int Line; }
     internal sealed class BlockStmt : Stmt { public List<Stmt> Stmts = new List<Stmt>(); }
     internal sealed class ExprStmt : Stmt { public Expr Expr; }
     internal sealed class VarDeclStmt : Stmt
     {
         public string Name;
-        public List<string> DestructArray; // const [a, b] = ...
-        public List<string> DestructObj;   // const {x, y} = ...
+        public DestructPattern Pattern;
         public Expr Init;
     }
     internal sealed class MultiVarDeclStmt : Stmt { public List<VarDeclStmt> Decls = new List<VarDeclStmt>(); }
     internal sealed class FuncDeclStmt : Stmt { public string Name; public List<ParamSpec> Params; public List<Stmt> Body; }
     internal sealed class IfStmt : Stmt { public Expr Cond; public Stmt Then; public Stmt Else; }
     internal sealed class WhileStmt : Stmt { public Expr Cond; public Stmt Body; }
+    internal sealed class DoWhileStmt : Stmt { public Stmt Body; public Expr Cond; }
+    internal sealed class SwitchCase { public Expr Test; public List<Stmt> Stmts = new List<Stmt>(); }
+    internal sealed class SwitchStmt : Stmt { public Expr Discriminant; public List<SwitchCase> Cases = new List<SwitchCase>(); }
     internal sealed class ForStmt : Stmt { public Stmt Init; public Expr Cond; public Expr Update; public Stmt Body; }
     internal sealed class ForOfStmt : Stmt
     {
         public string VarName;
-        public List<string> DestructArray;
+        public DestructPattern Pattern;
         public bool IsForIn;
         public Expr Iterable;
         public Stmt Body;
@@ -498,9 +523,10 @@ namespace AiDwgCore.Builder.Scripting
     internal sealed class TernaryExpr : Expr { public Expr Cond; public Expr Then; public Expr Else; }
     internal sealed class AssignExpr : Expr { public TokKind Op; public Expr Target; public Expr Value; }
     internal sealed class UpdateExpr : Expr { public TokKind Op; public Expr Target; public bool Prefix; }
-    internal sealed class MemberExpr : Expr { public Expr Obj; public string Prop; }
-    internal sealed class IndexExpr : Expr { public Expr Obj; public Expr Index; }
-    internal sealed class CallExpr : Expr { public Expr Callee; public List<Expr> Args = new List<Expr>(); public List<bool> IsSpread = new List<bool>(); }
+    internal sealed class MemberExpr : Expr { public Expr Obj; public string Prop; public bool Optional; }
+    internal sealed class IndexExpr : Expr { public Expr Obj; public Expr Index; public bool Optional; }
+    internal sealed class CallExpr : Expr { public Expr Callee; public List<Expr> Args = new List<Expr>(); public List<bool> IsSpread = new List<bool>(); public bool Optional; }
+    internal sealed class OptionalChainExpr : Expr { public Expr Inner; }
     internal sealed class FuncExpr : Expr { public string Name; public List<ParamSpec> Params; public List<Stmt> Body; public Expr ExprBody; }
 
     // ========================== PARSER ==========================
@@ -568,6 +594,8 @@ namespace AiDwgCore.Builder.Scripting
                 case TokKind.KwFunction: return ParseFuncDecl();
                 case TokKind.KwIf: return ParseIf();
                 case TokKind.KwWhile: return ParseWhile();
+                case TokKind.KwDo: return ParseDoWhile();
+                case TokKind.KwSwitch: return ParseSwitch();
                 case TokKind.KwFor: return ParseFor();
                 case TokKind.KwReturn:
                 {
@@ -646,6 +674,58 @@ namespace AiDwgCore.Builder.Scripting
             return blk;
         }
 
+        private DestructPattern ParseDestructPattern()
+        {
+            if (Match(TokKind.LBracket))
+            {
+                var ap = new ArrayPattern();
+                while (!Check(TokKind.RBracket) && !Check(TokKind.Eof))
+                {
+                    if (Match(TokKind.Comma))
+                    {
+                        ap.Elements.Add(new ArrayPatternElem { Pattern = null });
+                        continue;
+                    }
+                    bool isRest = Match(TokKind.Spread);
+                    var pat = ParseDestructPattern();
+                    Expr def = (!isRest && Match(TokKind.Eq)) ? ParseAssignment() : null;
+                    ap.Elements.Add(new ArrayPatternElem { Pattern = pat, DefaultExpr = def, IsRest = isRest });
+                    if (isRest) break;
+                    if (!Match(TokKind.Comma)) break;
+                }
+                Expect(TokKind.RBracket, "']'");
+                return ap;
+            }
+            if (Match(TokKind.LBrace))
+            {
+                var op = new ObjPattern();
+                while (!Check(TokKind.RBrace) && !Check(TokKind.Eof))
+                {
+                    if (Match(TokKind.Spread))
+                    {
+                        string restName = Expect(TokKind.Ident, "имя переменной").Text;
+                        op.Props.Add(new ObjPatternProp { Key = restName, Target = new IdentPattern { Name = restName }, IsRest = true });
+                        break;
+                    }
+                    var keyTok = Peek();
+                    string key;
+                    if (keyTok.Kind == TokKind.String) { key = Advance().Text; }
+                    else { key = Expect(TokKind.Ident, "имя свойства").Text; }
+                    DestructPattern target;
+                    if (Match(TokKind.Colon))
+                        target = ParseDestructPattern();
+                    else
+                        target = new IdentPattern { Name = key };
+                    Expr def = Match(TokKind.Eq) ? ParseAssignment() : null;
+                    op.Props.Add(new ObjPatternProp { Key = key, Target = target, DefaultExpr = def });
+                    if (!Match(TokKind.Comma)) break;
+                }
+                Expect(TokKind.RBrace, "'}'");
+                return op;
+            }
+            return new IdentPattern { Name = Expect(TokKind.Ident, "имя переменной").Text };
+        }
+
         private Stmt ParseVarDecl(bool consumeSemi)
         {
             var kw = Advance(); // let / const / var
@@ -653,30 +733,9 @@ namespace AiDwgCore.Builder.Scripting
             do
             {
                 var d = new VarDeclStmt { Line = kw.Line };
-                if (Match(TokKind.LBracket))
+                if (Check(TokKind.LBracket) || Check(TokKind.LBrace))
                 {
-                    d.DestructArray = new List<string>();
-                    if (!Check(TokKind.RBracket))
-                    {
-                        do
-                        {
-                            if (Check(TokKind.Comma)) { d.DestructArray.Add(""); continue; }
-                            d.DestructArray.Add(Expect(TokKind.Ident, "имя переменной").Text);
-                        } while (Match(TokKind.Comma) && !Check(TokKind.RBracket));
-                    }
-                    Expect(TokKind.RBracket, "']'");
-                }
-                else if (Match(TokKind.LBrace))
-                {
-                    d.DestructObj = new List<string>();
-                    if (!Check(TokKind.RBrace))
-                    {
-                        do
-                        {
-                            d.DestructObj.Add(Expect(TokKind.Ident, "имя свойства").Text);
-                        } while (Match(TokKind.Comma) && !Check(TokKind.RBrace));
-                    }
-                    Expect(TokKind.RBrace, "'}'");
+                    d.Pattern = ParseDestructPattern();
                 }
                 else
                 {
@@ -740,12 +799,60 @@ namespace AiDwgCore.Builder.Scripting
             return new WhileStmt { Line = kw.Line, Cond = cond, Body = body };
         }
 
+        private DoWhileStmt ParseDoWhile()
+        {
+            var kw = Advance(); // 'do'
+            var body = ParseStatement();
+            Expect(TokKind.KwWhile, "'while'");
+            Expect(TokKind.LParen, "'('");
+            var cond = ParseExpr();
+            Expect(TokKind.RParen, "')'");
+            ConsumeOptionalSemi();
+            return new DoWhileStmt { Line = kw.Line, Body = body, Cond = cond };
+        }
+
+        private SwitchStmt ParseSwitch()
+        {
+            var kw = Advance(); // 'switch'
+            Expect(TokKind.LParen, "'('");
+            var disc = ParseExpr();
+            Expect(TokKind.RParen, "')'");
+            Expect(TokKind.LBrace, "'{'");
+            var sw = new SwitchStmt { Line = kw.Line, Discriminant = disc };
+            while (!Check(TokKind.RBrace) && !Check(TokKind.Eof))
+            {
+                SwitchCase sc = new SwitchCase();
+                if (Match(TokKind.KwCase))
+                {
+                    sc.Test = ParseExpr();
+                    Expect(TokKind.Colon, "':'");
+                }
+                else if (Match(TokKind.KwDefault))
+                {
+                    sc.Test = null;
+                    Expect(TokKind.Colon, "':'");
+                }
+                else
+                {
+                    throw new CadScriptException($"Ожидалось 'case' или 'default' внутри switch", Peek().Line, Peek().Col, null);
+                }
+                while (!Check(TokKind.KwCase) && !Check(TokKind.KwDefault) && !Check(TokKind.RBrace) && !Check(TokKind.Eof))
+                {
+                    if (Match(TokKind.Semi)) continue;
+                    sc.Stmts.Add(ParseStatement());
+                }
+                sw.Cases.Add(sc);
+            }
+            Expect(TokKind.RBrace, "'}'");
+            return sw;
+        }
+
         private Stmt ParseFor()
         {
             var kw = Advance();
             Expect(TokKind.LParen, "'('");
 
-            // Check for `for (const x of arr)` / `for (const [a,b] of pts)` / `for (let k in obj)`
+            // Check for `for (const x of arr)` / `for (const [a,b] of pts)` / `for (const {x,y} of objs)` / `for (let k in obj)`
             int save = _idx;
             bool hasDecl = Match(TokKind.KwLet) || Match(TokKind.KwConst) || Match(TokKind.KwVar);
             if (Check(TokKind.Ident) && (Peek(1).Kind == TokKind.KwOf || Peek(1).Kind == TokKind.KwIn))
@@ -757,25 +864,21 @@ namespace AiDwgCore.Builder.Scripting
                 var body = ParseStatement();
                 return new ForOfStmt { Line = kw.Line, VarName = varName, IsForIn = isIn, Iterable = iter, Body = body };
             }
-            if (Check(TokKind.LBracket))
+            if (Check(TokKind.LBracket) || Check(TokKind.LBrace))
             {
-                Advance();
-                var names = new List<string>();
-                bool validDestruct = true;
-                while (!Check(TokKind.RBracket) && !Check(TokKind.Eof))
+                try
                 {
-                    if (Check(TokKind.Ident)) names.Add(Advance().Text);
-                    else { validDestruct = false; break; }
-                    if (!Match(TokKind.Comma)) break;
+                    var pat = ParseDestructPattern();
+                    if (Check(TokKind.KwOf) || Check(TokKind.KwIn))
+                    {
+                        bool isIn = Advance().Kind == TokKind.KwIn;
+                        var iter = ParseExpr();
+                        Expect(TokKind.RParen, "')'");
+                        var body = ParseStatement();
+                        return new ForOfStmt { Line = kw.Line, Pattern = pat, IsForIn = isIn, Iterable = iter, Body = body };
+                    }
                 }
-                if (validDestruct && Match(TokKind.RBracket) && (Check(TokKind.KwOf) || Check(TokKind.KwIn)))
-                {
-                    bool isIn = Advance().Kind == TokKind.KwIn;
-                    var iter = ParseExpr();
-                    Expect(TokKind.RParen, "')'");
-                    var body = ParseStatement();
-                    return new ForOfStmt { Line = kw.Line, DestructArray = names, IsForIn = isIn, Iterable = iter, Body = body };
-                }
+                catch (CadScriptException) { }
             }
             // Restore for standard C-style for(init; cond; update)
             _idx = save;
@@ -873,7 +976,7 @@ namespace AiDwgCore.Builder.Scripting
 
         private Expr ParseTernary()
         {
-            var cond = ParseOr();
+            var cond = ParseNullish();
             if (Match(TokKind.Question))
             {
                 var thenE = ParseAssignment();
@@ -882,6 +985,17 @@ namespace AiDwgCore.Builder.Scripting
                 return new TernaryExpr { Line = cond.Line, Cond = cond, Then = thenE, Else = elseE };
             }
             return cond;
+        }
+
+        private Expr ParseNullish()
+        {
+            var left = ParseOr();
+            while (Check(TokKind.QuestionQuestion))
+            {
+                var op = Advance();
+                left = new BinaryExpr { Line = op.Line, Op = op.Kind, Left = left, Right = ParseOr() };
+            }
+            return left;
         }
 
         private Expr ParseOr()
@@ -897,8 +1011,41 @@ namespace AiDwgCore.Builder.Scripting
 
         private Expr ParseAnd()
         {
-            var left = ParseEquality();
+            var left = ParseBitOr();
             while (Check(TokKind.AndAnd))
+            {
+                var op = Advance();
+                left = new BinaryExpr { Line = op.Line, Op = op.Kind, Left = left, Right = ParseBitOr() };
+            }
+            return left;
+        }
+
+        private Expr ParseBitOr()
+        {
+            var left = ParseBitXor();
+            while (Check(TokKind.Pipe))
+            {
+                var op = Advance();
+                left = new BinaryExpr { Line = op.Line, Op = op.Kind, Left = left, Right = ParseBitXor() };
+            }
+            return left;
+        }
+
+        private Expr ParseBitXor()
+        {
+            var left = ParseBitAnd();
+            while (Check(TokKind.Caret))
+            {
+                var op = Advance();
+                left = new BinaryExpr { Line = op.Line, Op = op.Kind, Left = left, Right = ParseBitAnd() };
+            }
+            return left;
+        }
+
+        private Expr ParseBitAnd()
+        {
+            var left = ParseEquality();
+            while (Check(TokKind.Amp))
             {
                 var op = Advance();
                 left = new BinaryExpr { Line = op.Line, Op = op.Kind, Left = left, Right = ParseEquality() };
@@ -919,8 +1066,19 @@ namespace AiDwgCore.Builder.Scripting
 
         private Expr ParseRelational()
         {
-            var left = ParseAdditive();
+            var left = ParseShift();
             while (Check(TokKind.Lt) || Check(TokKind.LtEq) || Check(TokKind.Gt) || Check(TokKind.GtEq))
+            {
+                var op = Advance();
+                left = new BinaryExpr { Line = op.Line, Op = op.Kind, Left = left, Right = ParseShift() };
+            }
+            return left;
+        }
+
+        private Expr ParseShift()
+        {
+            var left = ParseAdditive();
+            while (Check(TokKind.Shl) || Check(TokKind.Shr) || Check(TokKind.UShr))
             {
                 var op = Advance();
                 left = new BinaryExpr { Line = op.Line, Op = op.Kind, Left = left, Right = ParseAdditive() };
@@ -964,7 +1122,7 @@ namespace AiDwgCore.Builder.Scripting
         private Expr ParseUnary()
         {
             var t = Peek();
-            if (t.Kind == TokKind.Minus || t.Kind == TokKind.Plus || t.Kind == TokKind.Bang || t.Kind == TokKind.KwTypeof)
+            if (t.Kind == TokKind.Minus || t.Kind == TokKind.Plus || t.Kind == TokKind.Bang || t.Kind == TokKind.Tilde || t.Kind == TokKind.KwTypeof)
             {
                 Advance();
                 return new UnaryExpr { Line = t.Line, Op = t.Kind, Operand = ParseUnary() };
@@ -985,9 +1143,41 @@ namespace AiDwgCore.Builder.Scripting
         private Expr ParsePostfix()
         {
             var expr = ParsePrimary();
+            bool hasOptional = false;
             while (true)
             {
-                if (Match(TokKind.Dot))
+                if (Match(TokKind.QuestionDot))
+                {
+                    hasOptional = true;
+                    if (Match(TokKind.LBracket))
+                    {
+                        int ln = Peek().Line;
+                        var idx = ParseExpr();
+                        Expect(TokKind.RBracket, "']'");
+                        expr = new IndexExpr { Line = ln, Obj = expr, Index = idx, Optional = true };
+                    }
+                    else if (Match(TokKind.LParen))
+                    {
+                        var call = new CallExpr { Line = expr.Line, Callee = expr, Optional = true };
+                        if (!Check(TokKind.RParen))
+                        {
+                            do
+                            {
+                                bool sp = Match(TokKind.Spread);
+                                call.Args.Add(ParseExpr());
+                                call.IsSpread.Add(sp);
+                            } while (Match(TokKind.Comma) && !Check(TokKind.RParen));
+                        }
+                        Expect(TokKind.RParen, "')'");
+                        expr = call;
+                    }
+                    else
+                    {
+                        var prop = Advance();
+                        expr = new MemberExpr { Line = prop.Line, Obj = expr, Prop = prop.Text, Optional = true };
+                    }
+                }
+                else if (Match(TokKind.Dot))
                 {
                     var prop = Advance(); // allow keywords as property names too (e.g. obj.of)
                     expr = new MemberExpr { Line = prop.Line, Obj = expr, Prop = prop.Text };
@@ -1024,7 +1214,7 @@ namespace AiDwgCore.Builder.Scripting
                     break;
                 }
             }
-            return expr;
+            return hasOptional ? (Expr)new OptionalChainExpr { Line = expr.Line, Inner = expr } : expr;
         }
 
         private Expr ParsePrimary()
@@ -1268,6 +1458,48 @@ namespace AiDwgCore.Builder.Scripting
                     catch (ContinueSignal) { continue; }
                 }
             }
+            else if (st is DoWhileStmt dw)
+            {
+                do
+                {
+                    Tick(dw.Line);
+                    try { ExecStmt(dw.Body, env); }
+                    catch (BreakSignal) { break; }
+                    catch (ContinueSignal) { }
+                } while (IsTruthy(EvalExpr(dw.Cond, env)));
+            }
+            else if (st is SwitchStmt sw)
+            {
+                object disc = EvalExpr(sw.Discriminant, env);
+                int matchIdx = -1;
+                int defaultIdx = -1;
+                for (int i = 0; i < sw.Cases.Count; i++)
+                {
+                    var sc = sw.Cases[i];
+                    if (sc.Test == null)
+                    {
+                        if (defaultIdx < 0) defaultIdx = i;
+                    }
+                    else if (matchIdx < 0 && ValuesEqual(disc, EvalExpr(sc.Test, env)))
+                    {
+                        matchIdx = i;
+                    }
+                }
+                int startIdx = matchIdx >= 0 ? matchIdx : defaultIdx;
+                if (startIdx >= 0)
+                {
+                    var swEnv = new ScriptEnv(env);
+                    bool broken = false;
+                    for (int i = startIdx; i < sw.Cases.Count && !broken; i++)
+                    {
+                        foreach (var inner in sw.Cases[i].Stmts)
+                        {
+                            try { ExecStmt(inner, swEnv); }
+                            catch (BreakSignal) { broken = true; break; }
+                        }
+                    }
+                }
+            }
             else if (st is ForStmt fs)
             {
                 var loopEnv = new ScriptEnv(env);
@@ -1300,16 +1532,10 @@ namespace AiDwgCore.Builder.Scripting
                     {
                         Tick(fo.Line);
                         var iterEnv = new ScriptEnv(env);
-                        if (fo.DestructArray != null)
-                        {
-                            var arr = item as List<object>;
-                            for (int i = 0; i < fo.DestructArray.Count; i++)
-                                iterEnv.Define(fo.DestructArray[i], (arr != null && i < arr.Count) ? arr[i] : null);
-                        }
+                        if (fo.Pattern != null)
+                            BindPattern(fo.Pattern, item, iterEnv);
                         else
-                        {
                             iterEnv.Define(fo.VarName, item);
-                        }
                         try { ExecStmt(fo.Body, iterEnv); }
                         catch (BreakSignal) { break; }
                         catch (ContinueSignal) { continue; }
@@ -1365,27 +1591,73 @@ namespace AiDwgCore.Builder.Scripting
             }
         }
 
+        private void BindPattern(DestructPattern pat, object val, ScriptEnv env)
+        {
+            if (pat == null) return;
+            if (pat is IdentPattern ip)
+            {
+                if (!string.IsNullOrEmpty(ip.Name))
+                    env.Define(ip.Name, val);
+                return;
+            }
+            if (pat is ArrayPattern ap)
+            {
+                var arr = val as List<object>;
+                for (int i = 0; i < ap.Elements.Count; i++)
+                {
+                    var el = ap.Elements[i];
+                    if (el.Pattern == null) continue; // hole
+                    if (el.IsRest)
+                    {
+                        var rest = (arr != null && i < arr.Count)
+                            ? arr.GetRange(i, arr.Count - i)
+                            : new List<object>();
+                        BindPattern(el.Pattern, rest, env);
+                        break;
+                    }
+                    object itemVal = (arr != null && i < arr.Count) ? arr[i] : null;
+                    if (itemVal == null && el.DefaultExpr != null)
+                        itemVal = EvalExpr(el.DefaultExpr, env);
+                    BindPattern(el.Pattern, itemVal, env);
+                }
+                return;
+            }
+            if (pat is ObjPattern op)
+            {
+                var dict = val as Dictionary<string, object>;
+                var usedKeys = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var prop in op.Props)
+                {
+                    if (prop.IsRest)
+                    {
+                        var rest = new Dictionary<string, object>(StringComparer.Ordinal);
+                        if (dict != null)
+                        {
+                            foreach (var kv in dict)
+                            {
+                                if (!usedKeys.Contains(kv.Key))
+                                    rest[kv.Key] = kv.Value;
+                            }
+                        }
+                        BindPattern(prop.Target, rest, env);
+                        break;
+                    }
+                    usedKeys.Add(prop.Key);
+                    object propVal = null;
+                    if (dict != null) dict.TryGetValue(prop.Key, out propVal);
+                    if (propVal == null && prop.DefaultExpr != null)
+                        propVal = EvalExpr(prop.DefaultExpr, env);
+                    BindPattern(prop.Target, propVal, env);
+                }
+            }
+        }
+
         private void ExecVarDecl(VarDeclStmt vd, ScriptEnv env)
         {
             object val = vd.Init != null ? EvalExpr(vd.Init, env) : null;
-            if (vd.DestructArray != null)
+            if (vd.Pattern != null)
             {
-                var arr = val as List<object>;
-                for (int i = 0; i < vd.DestructArray.Count; i++)
-                {
-                    if (!string.IsNullOrEmpty(vd.DestructArray[i]))
-                        env.Define(vd.DestructArray[i], (arr != null && i < arr.Count) ? arr[i] : null);
-                }
-            }
-            else if (vd.DestructObj != null)
-            {
-                var dict = val as Dictionary<string, object>;
-                foreach (var k in vd.DestructObj)
-                {
-                    object v = null;
-                    if (dict != null) dict.TryGetValue(k, out v);
-                    env.Define(k, v);
-                }
+                BindPattern(vd.Pattern, val, env);
             }
             else
             {
@@ -1453,6 +1725,7 @@ namespace AiDwgCore.Builder.Scripting
                     case TokKind.Minus: return -ToNumber(v);
                     case TokKind.Plus: return ToNumber(v);
                     case TokKind.Bang: return !IsTruthy(v);
+                    case TokKind.Tilde: return (double)(~ToInt32(v));
                     case TokKind.KwTypeof:
                         if (v == null) return "undefined";
                         if (v is bool) return "boolean";
@@ -1498,8 +1771,19 @@ namespace AiDwgCore.Builder.Scripting
             if (e is TernaryExpr te)
                 return IsTruthy(EvalExpr(te.Cond, env)) ? EvalExpr(te.Then, env) : EvalExpr(te.Else, env);
 
+            if (e is OptionalChainExpr oce)
+            {
+                bool shortCircuited;
+                return EvalChain(oce.Inner, env, out shortCircuited);
+            }
+
             if (e is BinaryExpr be)
             {
+                if (be.Op == TokKind.QuestionQuestion)
+                {
+                    object lv = EvalExpr(be.Left, env);
+                    return lv != null ? lv : EvalExpr(be.Right, env);
+                }
                 if (be.Op == TokKind.AndAnd)
                 {
                     object lv = EvalExpr(be.Left, env);
@@ -1524,6 +1808,12 @@ namespace AiDwgCore.Builder.Scripting
                     case TokKind.Slash: return ToNumber(l) / ToNumber(r);
                     case TokKind.Percent: return ToNumber(l) % ToNumber(r);
                     case TokKind.StarStar: return Math.Pow(ToNumber(l), ToNumber(r));
+                    case TokKind.Amp: return (double)(ToInt32(l) & ToInt32(r));
+                    case TokKind.Pipe: return (double)(ToInt32(l) | ToInt32(r));
+                    case TokKind.Caret: return (double)(ToInt32(l) ^ ToInt32(r));
+                    case TokKind.Shl: return (double)(ToInt32(l) << (ToInt32(r) & 31));
+                    case TokKind.Shr: return (double)(ToInt32(l) >> (ToInt32(r) & 31));
+                    case TokKind.UShr: return (double)(ToUInt32(l) >> (ToInt32(r) & 31));
                     case TokKind.Lt: return ToNumber(l) < ToNumber(r);
                     case TokKind.LtEq: return ToNumber(l) <= ToNumber(r);
                     case TokKind.Gt: return ToNumber(l) > ToNumber(r);
@@ -1579,6 +1869,82 @@ namespace AiDwgCore.Builder.Scripting
             }
 
             return null;
+        }
+
+        private object EvalChain(Expr e, ScriptEnv env, out bool shortCircuited)
+        {
+            shortCircuited = false;
+            if (e is MemberExpr me)
+            {
+                bool sc;
+                object target = EvalChain(me.Obj, env, out sc);
+                if (sc || (me.Optional && target == null))
+                {
+                    shortCircuited = true;
+                    return null;
+                }
+                return GetMember(target, me.Prop, me.Line);
+            }
+            if (e is IndexExpr ie)
+            {
+                bool sc;
+                object target = EvalChain(ie.Obj, env, out sc);
+                if (sc || (ie.Optional && target == null))
+                {
+                    shortCircuited = true;
+                    return null;
+                }
+                object idx = EvalExpr(ie.Index, env);
+                if (target is List<object> list)
+                {
+                    int i = (int)Math.Floor(ToNumber(idx));
+                    return (i >= 0 && i < list.Count) ? list[i] : null;
+                }
+                if (target is Dictionary<string, object> dict)
+                {
+                    object val;
+                    return dict.TryGetValue(ToScriptString(idx), out val) ? val : null;
+                }
+                if (target is string s)
+                {
+                    int i = (int)Math.Floor(ToNumber(idx));
+                    return (i >= 0 && i < s.Length) ? s[i].ToString() : null;
+                }
+                return null;
+            }
+            if (e is CallExpr ce)
+            {
+                bool sc;
+                object callee = EvalChain(ce.Callee, env, out sc);
+                if (sc || (ce.Optional && callee == null))
+                {
+                    shortCircuited = true;
+                    return null;
+                }
+                var args = new List<object>(ce.Args.Count);
+                for (int i = 0; i < ce.Args.Count; i++)
+                {
+                    object a = EvalExpr(ce.Args[i], env);
+                    if (ce.IsSpread[i] && a is List<object> sp) args.AddRange(sp);
+                    else args.Add(a);
+                }
+                return CallValue(callee, args, ce.Line);
+            }
+            return EvalExpr(e, env);
+        }
+
+        private static int ToInt32(object v)
+        {
+            double d = ToNumber(v);
+            if (double.IsNaN(d) || double.IsInfinity(d) || d == 0.0) return 0;
+            double truncated = Math.Truncate(d) % 4294967296.0;
+            if (truncated < 0) truncated += 4294967296.0;
+            return unchecked((int)(uint)truncated);
+        }
+
+        private static uint ToUInt32(object v)
+        {
+            return unchecked((uint)ToInt32(v));
         }
 
         private void AssignTarget(Expr target, object value, ScriptEnv env)

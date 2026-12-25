@@ -315,6 +315,40 @@ namespace AiDwgCore
                             });
                         }
                     }
+                    else if (ent is TableEntity tbl && tbl.Block != null)
+                    {
+                        if (handleFilter.Count > 0 && !handleFilter.Contains(tbl.Handle)) continue;
+                        var rows = DwgHelpers.ExtractTableContent(tbl, int.MaxValue, out _);
+                        var updates = new JArray();
+                        for (int r = 0; r < rows.Count; r++)
+                        {
+                            for (int c = 0; c < rows[r].Count; c++)
+                            {
+                                string oldVal = rows[r][c] ?? "";
+                                string newVal = ApplyAll(oldVal, false, out int hits);
+                                if (hits > 0 && newVal != oldVal)
+                                {
+                                    updates.Add(new JObject { ["row"] = r, ["col"] = c, ["value"] = newVal });
+                                    totalReplacements += hits;
+                                    changes.Add(new JObject
+                                    {
+                                        ["handle"] = DwgHelpers.FormatHandle(tbl.Handle),
+                                        ["type"] = "TABLE_CELL",
+                                        ["row"] = r,
+                                        ["col"] = c,
+                                        ["layout"] = lay.Name,
+                                        ["layer"] = layerName,
+                                        ["old_text"] = oldVal,
+                                        ["new_text"] = newVal
+                                    });
+                                }
+                            }
+                        }
+                        if (updates.Count > 0)
+                        {
+                            AiDwgCore.Builder.Macros.GostTableGenerator.ApplyTableEdits(doc, tbl, updates, null, null);
+                        }
+                    }
                     else if (includeAttributes && ent is Insert ins && ins.Attributes != null)
                     {
                         foreach (var att in ins.Attributes)

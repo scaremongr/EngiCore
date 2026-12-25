@@ -18,6 +18,7 @@ namespace AiDwgCore.Builder
         public int DeletedCount;
         public int TransformedCount;
         public readonly List<Entity> Created = new List<Entity>();
+        public readonly Dictionary<ulong, ulong> HandleRemap = new Dictionary<ulong, ulong>();
         public readonly JObject Details = new JObject();
     }
 
@@ -152,8 +153,11 @@ namespace AiDwgCore.Builder
         private static void ReplaceWholeEntity(BlockRecord owner, Entity oldEntity, Entity newEntity, EditResult2D res)
         {
             if (owner?.Entities == null || newEntity == null) return;
+            ulong oldHandle = oldEntity != null ? oldEntity.Handle : 0;
             if (!owner.Entities.Remove(oldEntity)) return;
             owner.Entities.Add(newEntity);
+            if (oldHandle != 0 && newEntity.Handle != 0 && oldHandle != newEntity.Handle)
+                res.HandleRemap[oldHandle] = newEntity.Handle;
             res.TransformedCount++;
             res.Created.Add(newEntity);
         }
@@ -609,6 +613,9 @@ namespace AiDwgCore.Builder
             }
             double tol = spec["tolerance_mm"] != null ? PrimitiveBuilder.ToDouble(spec["tolerance_mm"], 1e-4) : 1e-4;
             if (tol <= 0) tol = 1e-6;
+            string trimMode = (spec.Value<string>("trim_mode") ?? "cut_picked").Trim().ToLowerInvariant();
+            bool cutPicked = !extend && trimMode != "keep_picked" && trimMode != "keep";
+            if (!extend) res.Details["trim_mode"] = cutPicked ? "cut_picked" : "keep_picked";
 
             XY? pickSingle = spec["pick_point"] != null ? P(spec["pick_point"]) : (XY?)null;
             var pickArray = spec["pick_points"] as JArray;
@@ -632,6 +639,14 @@ namespace AiDwgCore.Builder
                     if (poly == null) continue;
                     XY fallback = extend ? poly.Vertices.Last().Location : poly.Vertices.First().Location;
                     XY usePick = pick ?? fallback;
+                    if (cutPicked && poly.Vertices.Count >= 2)
+                    {
+                        XY vFirst = poly.Vertices.First().Location;
+                        XY vLast = poly.Vertices.Last().Location;
+                        usePick = (GeometryMath2D.Distance(usePick, vFirst) <= GeometryMath2D.Distance(usePick, vLast))
+                            ? vLast
+                            : vFirst;
+                    }
                     CurveEditing2D.PolylineEditResult pr = extend
                         ? CurveEditing2D.ExtendPolyline(poly, boundaryEntities, usePick, tol)
                         : CurveEditing2D.TrimPolyline(poly, boundaryEntities, usePick, tol);
@@ -654,7 +669,7 @@ namespace AiDwgCore.Builder
                     if (PieceEquivalent(piece, ex.Piece, tol)) continue;
                     ReplacePiece(doc, owner, ent, 0, ex.Piece, res, warnings);
                 }
-                else
+                else if (!cutPicked)
                 {
                     XY keepPoint = pick ?? piece.A;
                     var tr = CurveEditing2D.Trim(piece, cutterPieces, keepPoint, tol);
@@ -662,8 +677,155 @@ namespace AiDwgCore.Builder
                     if (PieceEquivalent(piece, tr.Piece, tol)) continue;
                     ReplacePiece(doc, owner, ent, 0, tr.Piece, res, warnings);
                 }
+                else
+                {
+                    XY cutPt = pick ?? piece.B;
+                    var kept = TrimCutPickedPiece(piece, cutterPieces, cutPt, tol, out string trimErr);
+                    if (kept == null || kept.Count == 0)
+                    {
+                        warnings.Add("trim: " + (trimErr ?? "не удалось отрезать выбранный участок."));
+                        continue;
+                    }
+                    if (kept.Count == 1 && PieceEquivalent(piece, kept[0], tol)) continue;
+                    if (!ReplacePiece(doc, owner, ent, 0, kept[0], res, warnings)) continue;
+                    for (int ki = 1; ki < kept.Count; ki++)
+                    {
+                        Entity extraEnt = CurveEditing2D.ToEntity(kept[ki], ent);
+                        if (extraEnt != null)
+                        {
+                            owner.Entities.Add(extraEnt);
+                            res.AddedCount++;
+                            res.Created.Add(extraEnt);
+                        }
+                    }
+                }
             }
             return res;
+        }
+
+        private static List<CurvePiece2D> TrimCutPickedPiece(CurvePiece2D target, IList<CurvePiece2D> cutters,
+            XY cutPoint, double tol, out string error)
+        {
+            error = null;
+            double totalLen = target.Length;
+            if (!(totalLen > tol)) { error = "Вырожденная кривая."; return null; }
+            double paramTol = tol / totalLen;
+
+            var cuts = new List<double>();
+            foreach (var cutter in cutters)
+            {
+                var contacts = CurveIntersections2D.Find(target, cutter, tol);
+                for (int k = 0; k < contacts.Count; k++)
+                {
+                    var p = contacts.PointAt(k);
+                    double u;
+                    if (!target.IsArc)
+                    {
+                        u = GeometryMath2D.SegmentParameter(p, target.A, target.B);
+                        if (u > paramTol && u < 1.0 - paramTol) cuts.Add(u);
+                    }
+                    else
+                    {
+                        double angle = Atan2(p.Y - target.Center.Y, p.X - target.Center.X);
+                        double delta = ((angle - target.Start) * Sign(target.Sweep)) % CurvePiece2D.Turn;
+                        if (delta < 0) delta += CurvePiece2D.Turn;
+                        u = delta / Abs(target.Sweep);
+                        if (target.Full)
+                        {
+                            if (u >= 1.0 - paramTol) u = 0.0;
+                            cuts.Add(u);
+                        }
+                        else if (u > paramTol && u < 1.0 - paramTol)
+                        {
+                            cuts.Add(u);
+                        }
+                    }
+                }
+            }
+            cuts.Sort();
+            var distinct = new List<double>();
+            foreach (double u in cuts)
+            {
+                if (distinct.Count == 0 || Abs(u - distinct[distinct.Count - 1]) > paramTol)
+                    distinct.Add(u);
+            }
+            if (distinct.Count == 0)
+            {
+                error = "Режущие объекты не пересекают выбранную кривую.";
+                return null;
+            }
+
+            XY PiecePointAt(double u)
+            {
+                if (!target.IsArc)
+                    return new XY(target.A.X + (target.B.X - target.A.X) * u, target.A.Y + (target.B.Y - target.A.Y) * u);
+                double ang = target.Start + target.Sweep * u;
+                return new XY(target.Center.X + target.Radius * Cos(ang), target.Center.Y + target.Radius * Sin(ang));
+            }
+            CurvePiece2D SubPiece(double u0, double u1)
+            {
+                if (!target.IsArc) return new CurvePiece2D(PiecePointAt(u0), PiecePointAt(u1));
+                double s0 = target.Start + target.Sweep * u0;
+                double sw = target.Sweep * (u1 - u0);
+                return new CurvePiece2D(target.Center, target.Radius, s0, sw);
+            }
+
+            // Build contiguous spans [u0, u1]
+            var spans = new List<Tuple<double, double>>();
+            if (target.IsArc && target.Full)
+            {
+                if (distinct.Count < 2) { error = "Для замкнутой окружности нужно >= 2 точек пересечения."; return null; }
+                for (int i = 0; i < distinct.Count - 1; i++)
+                    spans.Add(Tuple.Create(distinct[i], distinct[i + 1]));
+                spans.Add(Tuple.Create(distinct[distinct.Count - 1], distinct[0] + 1.0));
+            }
+            else
+            {
+                double prev = 0.0;
+                foreach (double u in distinct)
+                {
+                    if (u - prev > paramTol) spans.Add(Tuple.Create(prev, u));
+                    prev = u;
+                }
+                if (1.0 - prev > paramTol) spans.Add(Tuple.Create(prev, 1.0));
+            }
+
+            // Find span closest to cutPoint and remove it
+            int cutSpanIdx = 0;
+            double bestDist = double.MaxValue;
+            for (int i = 0; i < spans.Count; i++)
+            {
+                double midU = 0.5 * (spans[i].Item1 + spans[i].Item2);
+                double d = GeometryMath2D.Distance(cutPoint, PiecePointAt(midU));
+                if (!target.IsArc)
+                {
+                    XY pa = PiecePointAt(spans[i].Item1);
+                    XY pb = PiecePointAt(spans[i].Item2);
+                    double t = Math.Max(0.0, Math.Min(1.0, GeometryMath2D.SegmentParameter(cutPoint, pa, pb)));
+                    XY proj = new XY(pa.X + (pb.X - pa.X) * t, pa.Y + (pb.Y - pa.Y) * t);
+                    d = GeometryMath2D.Distance(cutPoint, proj);
+                }
+                if (d < bestDist) { bestDist = d; cutSpanIdx = i; }
+            }
+
+            var resultPieces = new List<CurvePiece2D>();
+            for (int i = 0; i < spans.Count; i++)
+            {
+                if (i == cutSpanIdx) continue;
+                var sp = spans[i];
+                if (resultPieces.Count > 0 && i - 1 != cutSpanIdx)
+                {
+                    // Merge adjacent kept spans into one continuous piece
+                    var prevSp = spans[i - 1];
+                    resultPieces[resultPieces.Count - 1] = SubPiece(prevSp.Item1, sp.Item2);
+                    spans[i] = Tuple.Create(prevSp.Item1, sp.Item2);
+                }
+                else
+                {
+                    resultPieces.Add(SubPiece(sp.Item1, sp.Item2));
+                }
+            }
+            return resultPieces;
         }
 
         private static bool VerticesClose(LwPolyline a, LwPolyline b, double tol)

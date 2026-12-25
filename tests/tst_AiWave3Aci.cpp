@@ -172,6 +172,7 @@ private slots:
     void testW307McpServerReadonlyPlanAndLocalPilotModes();
     void testW308CoordinateAnchorsBuildModifyAndInvalidError();
     void testW309PersistentDaemonSessionAndInspector();
+    void testW310ModernJsTrimRemapAndTableEdit();
 };
 
 void tst_AiWave3Aci::testW301BuildParityAndRepoListsValid()
@@ -3031,6 +3032,63 @@ void tst_AiWave3Aci::testW309PersistentDaemonSessionAndInspector()
         {QStringLiteral("session_id"), sid},
         {QStringLiteral("session_action"), QStringLiteral("close")}
     }, ctx);
+}
+
+void tst_AiWave3Aci::testW310ModernJsTrimRemapAndTableEdit()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ws = tmp.filePath(QStringLiteral("ws"));
+    const QString sb = tmp.filePath(QStringLiteral("sb"));
+    QVERIFY(QDir().mkpath(ws));
+    QVERIFY(QDir().mkpath(sb));
+
+    AiWorkspaceOverlay overlay;
+    overlay.configure(AiWorkspaceOverlayMode::Autonomous, {ws}, sb);
+    AiAgentService svc;
+    const AiToolExecutionContext ctx = AiToolExecutionContext::makeInteractiveChat(2, {ws}, false);
+
+    // 1. Build drawing using modern JS (switch, do..while, ??, ?., bitwise, destructuring) + wall/door/hatchAtPoint/mleader
+    const QString script = QStringLiteral(
+        "let cfg = { w: 4000, h: 3000, extra: { tag: 'OK' } };\n"
+        "let { w: W, h: H, missing = 500, ...rest } = cfg;\n"
+        "let flags = ((1 << 3) | 2) & ~0;\n"
+        "let step = 0;\n"
+        "do { step++; } while (step < 2);\n"
+        "let mode = null;\n"
+        "let pat = mode ?? 'ANSI31';\n"
+        "let safeTag = cfg?.extra?.tag;\n"
+        "let nilTag = cfg?.nope?.deep[0]?.();\n"
+        "let label = '';\n"
+        "switch (step) { case 1: label = 'BAD'; break; case 2: label = safeTag; break; default: label = 'DEF'; }\n"
+        "cad.rect(0, 0, W, H, { layer: '0' });\n"
+        "cad.hatchAtPoint(W/2, H/2, pat, 100);\n"
+        "cad.mleader([W, H], [W+800, H+600], `${label}_${flags}_${missing}_${nilTag ?? 'N'}`);\n"
+        "let wallId = cad.wall([0, -2000], [5000, -2000], 300);\n"
+        "cad.doorInWall(wallId, 1200, 900);\n"
+    );
+    const QJsonObject buildRes = overlay.executeTool(
+        svc, QStringLiteral("build_dwg_drawing"),
+        QJsonObject{
+            {QStringLiteral("output_path"), QStringLiteral("w310_script.dwg")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("cad_script"), script}
+        },
+        ctx);
+    QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(buildRes).toJson(QJsonDocument::Compact))));
+
+    const QJsonObject insp = overlay.executeTool(
+        svc, QStringLiteral("inspect_dwg"),
+        QJsonObject{{QStringLiteral("file_path"), QStringLiteral("w310_script.dwg")}},
+        ctx);
+    QVERIFY2(insp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(insp).toJson(QJsonDocument::Compact))));
+    const QJsonObject inspRes = insp.value(QStringLiteral("result")).toObject();
+    QVERIFY2(inspRes.value(QStringLiteral("total_mleaders")).toInt() >= 1,
+             qPrintable(QString::fromUtf8(QJsonDocument(inspRes).toJson(QJsonDocument::Compact))));
+    const QString mlText = inspRes.value(QStringLiteral("mleaders")).toArray().first().toObject().value(QStringLiteral("text")).toString();
+    QVERIFY2(mlText.contains(QLatin1String("OK_10_500_N")), qPrintable(mlText));
 }
 
 QTEST_MAIN(tst_AiWave3Aci)

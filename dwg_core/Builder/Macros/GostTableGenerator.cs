@@ -148,6 +148,106 @@ namespace AiDwgCore.Builder.Macros
             return true;
         }
 
+        internal static int ApplyTableEdits(
+            CadDocument doc,
+            TableEntity table,
+            JArray updates,
+            JArray addRows,
+            IList<int> deleteRows)
+        {
+            if (doc == null || table == null || table.Block == null)
+                throw new ArgumentNullException(nameof(table));
+
+            var existingTitle = table.Block.Entities.OfType<TextEntity>().FirstOrDefault()?.Value ?? "";
+            var colWidths = new JArray(table.Columns.Select(c => c?.Width ?? 25.0));
+            var extractedGrid = DwgHelpers.ExtractTableContent(table, int.MaxValue, out string fbTitle);
+            if (string.IsNullOrEmpty(existingTitle) && !string.IsNullOrEmpty(fbTitle))
+                existingTitle = fbTitle;
+
+            int rowCount = Math.Max(table.Rows.Count, extractedGrid.Count);
+            int colCount = table.Columns.Count;
+            foreach (var er in extractedGrid)
+                if (er != null && er.Count > colCount) colCount = er.Count;
+            if (colWidths.Count < colCount)
+            {
+                while (colWidths.Count < colCount) colWidths.Add(30.0);
+            }
+            var grid = new List<List<string>>();
+            for (int r = 0; r < rowCount; r++)
+            {
+                var row = new List<string>();
+                for (int c = 0; c < colCount; c++)
+                {
+                    string val = "";
+                    if (r < table.Rows.Count && table.Rows[r] != null && c < table.Rows[r].Cells.Count)
+                        val = DwgHelpers.ExtractCellText(table.Rows[r].Cells[c]);
+                    if (string.IsNullOrEmpty(val) && r < extractedGrid.Count && c < extractedGrid[r].Count)
+                        val = extractedGrid[r][c] ?? "";
+                    row.Add(val);
+                }
+                grid.Add(row);
+            }
+
+            int changes = 0;
+            if (updates != null)
+            {
+                foreach (var u in updates.OfType<JObject>())
+                {
+                    int r = u.Value<int?>("row") ?? -1;
+                    int c = u.Value<int?>("col") ?? -1;
+                    if (r < 0 || r >= grid.Count)
+                        throw new ArgumentOutOfRangeException(nameof(updates), $"Строка {r} вне диапазона таблицы [0..{grid.Count - 1}].");
+                    if (c < 0 || c >= colCount)
+                        throw new ArgumentOutOfRangeException(nameof(updates), $"Столбец {c} вне диапазона таблицы [0..{colCount - 1}].");
+                    string newVal = u.Value<string>("value") ?? u.Value<string>("text") ?? "";
+                    if (!string.Equals(grid[r][c], newVal, StringComparison.Ordinal))
+                    {
+                        grid[r][c] = newVal;
+                        changes++;
+                    }
+                }
+            }
+            if (deleteRows != null && deleteRows.Count > 0)
+            {
+                foreach (int dr in deleteRows.Distinct().OrderByDescending(x => x))
+                {
+                    if (dr >= 0 && dr < grid.Count)
+                    {
+                        grid.RemoveAt(dr);
+                        changes++;
+                    }
+                }
+            }
+            if (addRows != null)
+            {
+                foreach (var ar in addRows.OfType<JArray>())
+                {
+                    var newRow = new List<string>();
+                    for (int c = 0; c < colCount; c++)
+                        newRow.Add(c < ar.Count ? (ar[c]?.ToString() ?? "") : "");
+                    grid.Add(newRow);
+                    changes++;
+                }
+            }
+            if (changes == 0) return 0;
+
+            var rowsArr = new JArray();
+            foreach (var r in grid) rowsArr.Add(new JArray(r));
+            var rebuiltSpec = new JObject
+            {
+                ["pos"] = new JArray(table.InsertPoint.X, table.InsertPoint.Y, table.InsertPoint.Z),
+                ["raw_units"] = true,
+                ["col_widths"] = colWidths,
+                ["rows"] = rowsArr,
+                ["layer"] = table.Layer?.Name ?? "СПДС_Таблицы"
+            };
+            if (!string.IsNullOrEmpty(existingTitle))
+                rebuiltSpec["title"] = existingTitle;
+
+            PopulateTableAndBlock(doc, table, table.Block, rebuiltSpec, 1.0);
+            return changes;
+        }
+
         private static string FormatTableKeyBlockName(string tableKey)
         {
             var sb = new System.Text.StringBuilder("*T_AIDWG_KEY_");
