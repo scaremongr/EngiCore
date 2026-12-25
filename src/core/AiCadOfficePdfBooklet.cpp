@@ -4,6 +4,7 @@
 #include "AiHostBridge.h"
 #include "AiToolCancellation.h"
 #include "documents/AiPdfDocumentReader.h"
+#include "documents/AiPdfVectorExtractor.h"
 #include "documents/AiPdfVisualDiffEngine.h"
 
 #include <QDir>
@@ -404,6 +405,42 @@ QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
         extras.insert(QStringLiteral("changed_pages"), diff.changedPagesJson());
         extras.insert(QStringLiteral("changed_regions"), diff.changedRegionsJson());
         if (!diff.visionImages.isEmpty()) extras.insert(QStringLiteral("_vision_images"), diff.visionImages);
+    }
+    const QString dxfPath = resolveOutputArg(args, "export_dxf_path", defaultTempDir());
+    if (!dxfPath.isEmpty()) {
+        QString err;
+        AiPdfVectorRequest vreq;
+        vreq.pdfPath = filePath;
+        vreq.pageNumber = args.value(QStringLiteral("export_page")).toInt(1);
+        vreq.layerMode = args.value(QStringLiteral("dxf_layer_mode")).toString(QStringLiteral("kind"));
+        const QJsonValue scale = args.value(QStringLiteral("drawing_scale"));
+        const QString scaleText = scale.isDouble() ? QString::number(scale.toDouble()) : scale.toString();
+        if (!scaleText.trimmed().isEmpty() && !AiPdfVectorExtractor::parseDrawingScale(scaleText, vreq.drawingScale)) {
+            err = QStringLiteral("Некорректный drawing_scale «%1»: ожидается, например, 1:100.").arg(scaleText);
+        } else if (QFileInfo(dxfPath).suffix().compare(QLatin1String("dxf"), Qt::CaseInsensitive) != 0) {
+            err = QStringLiteral("export_dxf_path должен указывать на файл .dxf: %1").arg(dxfPath);
+        } else {
+            boundaryAllows(args, "export_dxf_path", dxfPath, true, &err);
+        }
+        AiPdfVectorPage vec;
+        if (err.isEmpty() && !AiPdfVectorExtractor::extractPage(vreq, vec)) err = vec.error;
+        bool written = false;
+        if (err.isEmpty() && !vec.entities.isEmpty()) {
+            written = AiPdfVectorExtractor::writeDxf(vec, dxfPath, overwriteAllowed(args), &err);
+        }
+        if (!err.isEmpty()) {
+            cleanup();
+            return makeError(err);
+        }
+        QJsonObject stats = vec.statsJson();
+        stats.insert(QStringLiteral("dxf_created"), written);
+        if (written) stats.insert(QStringLiteral("dxf_path"), QDir::toNativeSeparators(dxfPath));
+        extras.insert(QStringLiteral("vector_export"), stats);
+        if (!written) {
+            warnings.append(vec.isRasterOnlyScan
+                                ? QStringLiteral("DXF не создан: страница %1 — растровый скан без векторной геометрии.").arg(vreq.pageNumber)
+                                : QStringLiteral("DXF не создан: на странице %1 нет векторной геометрии.").arg(vreq.pageNumber));
+        }
     }
     cleanup();
 

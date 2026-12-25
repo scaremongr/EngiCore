@@ -1,4 +1,5 @@
 #include "AiPdfVisualDiffEngine.h"
+#include "AiPdfVectorExtractor.h"
 
 #include "AiFileBoundaryPolicy.h"
 #include "AiPdfDocumentReader.h"
@@ -54,10 +55,11 @@ QImage renderOnWhite(QPdfDocument &pdf, int page, const QSize &px)
     return out;
 }
 
-bool loadSheet(QPdfDocument &pdf, int page, SheetInfo &out)
+bool loadSheet(QPdfDocument &pdf, int page, const QList<AiPdfPageGeometry> &geometry, SheetInfo &out)
 {
     out.sizePt = pdf.pagePointSize(page);
-    out.fragments = AiPdfDocumentReader::extractTextLayer(pdf, page);
+    out.fragments = AiPdfDocumentReader::extractTextLayer(pdf, page, {}, 0, nullptr,
+                                                          geometry.size() == pdf.pageCount() ? &geometry.at(page) : nullptr);
     const QJsonObject tb = AiPdfDocumentReader::detectTitleBlock(out.fragments, out.sizePt);
     out.code = tb.value(QStringLiteral("code")).toString().simplified().toUpper();
     out.sheet = tb.value(QStringLiteral("sheet")).toString();
@@ -646,15 +648,16 @@ bool AiPdfVisualDiffEngine::comparePdf(const AiPdfDiffRequest &req, AiPdfDiffRes
     out.newPageCount = newPdf.pageCount();
 
     QList<SheetInfo> olds, news;
-    struct Side { QPdfDocument &pdf; QList<SheetInfo> &list; };
-    for (const Side &side : {Side{oldPdf, olds}, Side{newPdf, news}}) {
+    struct Side { QPdfDocument &pdf; QList<SheetInfo> &list; QString path; };
+    for (const Side &side : {Side{oldPdf, olds, req.oldPdfPath}, Side{newPdf, news, req.newPdfPath}}) {
+        const QList<AiPdfPageGeometry> geometry = AiPdfVectorExtractor::readPageGeometry(side.path);
         for (int i = 0; i < side.pdf.pageCount(); ++i) {
             if (AiToolCancellation::isCancelled()) {
                 out.error = cancelled;
                 return false;
             }
             SheetInfo s;
-            if (!loadSheet(side.pdf, i, s)) {
+            if (!loadSheet(side.pdf, i, geometry, s)) {
                 out.error = QStringLiteral("Не удалось отрисовать страницу %1 для сравнения.").arg(i + 1);
                 return false;
             }
