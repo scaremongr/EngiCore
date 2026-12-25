@@ -5593,20 +5593,26 @@ void AiEvalEngine::startNextCase()
     }
     mCurrentReport.userPrompts = mCaseTurnPrompts;
 
-    const QString sysPrompt = !mConfig.systemPrompt.trimmed().isEmpty()
-        ? mConfig.systemPrompt
-        : (mConfig.compactTools ? AiDomainGuide::loadCompactGuide() : AiDomainGuide::loadFullGuide());
-
-    mCaseMessages = QJsonArray{
-        QJsonObject{{"role", "system"}, {"content", sysPrompt}}
-    };
-
-    // Seed turn 0
+    // Seed turn 0 active groups before assembling the dynamic system prompt
     const QString turn0Prompt = mCaseTurnPrompts.value(0);
     const QString ext0 = mCaseTurnAttachExts.value(0);
     for (const QString &g : AiAgentService::detectToolGroupsForContext(turn0Prompt, ext0.isEmpty() ? QStringList{} : QStringList{ext0})) {
         mCaseActiveGroups.insert(g);
     }
+
+    QString sysPrompt = mConfig.systemPrompt;
+    if (sysPrompt.trimmed().isEmpty()) {
+        AiSystemPromptOptions opts;
+        opts.compact = mConfig.compactTools;
+        opts.supportsVision = mConfig.profile.supportsVision;
+        opts.dynamicToolGroups = (mConfig.toolScope == AiToolScope::Auto);
+        opts.activeToolGroups = mCaseActiveGroups;
+        sysPrompt = AiDomainGuide::assembleSystemPrompt(opts);
+    }
+
+    mCaseMessages = QJsonArray{
+        QJsonObject{{"role", "system"}, {"content", sysPrompt}}
+    };
     mCaseMessages.append(QJsonObject{{"role", "user"}, {"content", turn0Prompt}});
     sendCurrentTurnToLlm();
 }

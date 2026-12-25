@@ -150,6 +150,79 @@ QString extractCompactStructuralHint(const QString &rawDesc, int maxChars = 84)
     return shortenCompactDesc(raw, qMin(48, maxChars));
 }
 
+bool isSemanticallyCriticalField(const QString &propName, const QString &desc, const QJsonObject &schema)
+{
+    const QString p = propName.toLower();
+    if (schema.contains(QStringLiteral("enum"))) return true;
+    if (p == QLatin1String("action") || p == QLatin1String("mode") || p == QLatin1String("format") ||
+        p == QLatin1String("scale") || p == QLatin1String("scale_denominator") ||
+        p == QLatin1String("standard_profile") || p == QLatin1String("standards_profile") ||
+        p == QLatin1String("encoding") || p == QLatin1String("line_endings") ||
+        p == QLatin1String("bbox") || p == QLatin1String("base_point") ||
+        p == QLatin1String("pick_point") || p == QLatin1String("origin") ||
+        p == QLatin1String("units") || p == QLatin1String("paper_units") ||
+        p == QLatin1String("start_page") || p == QLatin1String("max_pages") ||
+        p == QLatin1String("offset_chars") || p == QLatin1String("max_chars") ||
+        p == QLatin1String("sheet") || p == QLatin1String("orientation") ||
+        p.endsWith(QLatin1String("_mm")) || p.endsWith(QLatin1String("_deg")) ||
+        p.endsWith(QLatin1String("_sec")) || p.endsWith(QLatin1String("_ms")) ||
+        p.endsWith(QLatin1String("_index")) || p.endsWith(QLatin1String("_row")) ||
+        p.endsWith(QLatin1String("_col"))) {
+        return true;
+    }
+    const QString d = desc.toLower();
+    if (d.contains(QLatin1String("0-based")) || d.contains(QLatin1String("1-based")) ||
+        d.contains(QLatin1String("1:")) || d.contains(QLatin1String("millimeter")) ||
+        d.contains(QLatin1String(" in mm")) || d.contains(QLatin1String("(mm)")) ||
+        d.contains(QLatin1String("degree")) || d.contains(QLatin1String("seconds")) ||
+        d.contains(QLatin1String("мм")) || d.contains(QLatin1String("град")) ||
+        d.contains(QLatin1String("сек")) || d.contains(QLatin1String("с 1"))) {
+        return true;
+    }
+    return false;
+}
+
+QString extractSemanticMicroHint(const QString &propName, const QString &rawDesc, int maxChars = 56)
+{
+    const QString s = rawDesc.simplified();
+    if (s.isEmpty()) return QString();
+    const QString p = propName.toLower();
+    QStringList tags;
+    const QString low = s.toLower();
+    if (low.contains(QLatin1String("1-based"))) tags.append(QStringLiteral("1-based"));
+    else if (low.contains(QLatin1String("0-based"))) tags.append(QStringLiteral("0-based"));
+
+    if (p.endsWith(QLatin1String("_mm")) || low.contains(QLatin1String("(mm)")) ||
+        low.contains(QLatin1String("in mm")) || low.contains(QLatin1String("millimeter")) ||
+        low.contains(QLatin1String(" мм"))) {
+        tags.append(QStringLiteral("mm"));
+    } else if (p.endsWith(QLatin1String("_deg")) || low.contains(QLatin1String("degree")) ||
+               low.contains(QLatin1String("град"))) {
+        tags.append(QStringLiteral("deg"));
+    } else if (p.endsWith(QLatin1String("_sec")) || low.contains(QLatin1String("seconds"))) {
+        tags.append(QStringLiteral("sec"));
+    } else if (p.endsWith(QLatin1String("_ms")) || low.contains(QLatin1String("millisecond"))) {
+        tags.append(QStringLiteral("ms"));
+    }
+    if ((p == QLatin1String("scale") || p == QLatin1String("scale_denominator") || low.contains(QLatin1String("1:"))) &&
+        !low.contains(QLatin1String("dimscale"))) {
+        tags.append(QStringLiteral("e.g. '1:100' or 100"));
+    }
+    if (tags.isEmpty()) {
+        return shortenCompactDesc(s, maxChars);
+    }
+    const QString tagPrefix = tags.join(QStringLiteral(", "));
+    const int rem = maxChars - tagPrefix.size() - 3;
+    if (rem >= 16) {
+        const QString base = shortenCompactDesc(s, rem);
+        if (base.contains(tags.first(), Qt::CaseInsensitive)) {
+            return shortenCompactDesc(s, maxChars);
+        }
+        return tagPrefix + QStringLiteral(" — ") + base;
+    }
+    return tagPrefix;
+}
+
 QJsonObject compactToolSchema(const QJsonObject &schema, int depth, const QString &propName = QString())
 {
     QJsonObject out;
@@ -162,7 +235,10 @@ QJsonObject compactToolSchema(const QJsonObject &schema, int depth, const QStrin
           !itemsObj.contains(QStringLiteral("properties"))));
     const bool isKeyStringSpec = (depth == 1) && (schemaType == QLatin1String("string")) &&
         (propName == QLatin1String("cad_script") || propName == QLatin1String("spec_json"));
-    const bool keepCompactDesc = (depth == 1) && (isUntypedObject || isUntypedArray || isKeyStringSpec);
+    const QString rawDesc = schema.value(QStringLiteral("description")).toString();
+    const bool isCriticalSemantic = (depth == 1) && !rawDesc.isEmpty() &&
+        isSemanticallyCriticalField(propName, rawDesc, schema);
+    const bool keepCompactDesc = (depth == 1) && (isUntypedObject || isUntypedArray || isKeyStringSpec || isCriticalSemantic);
 
     for (auto it = schema.constBegin(); it != schema.constEnd(); ++it) {
         const QString k = it.key();
@@ -180,8 +256,10 @@ QJsonObject compactToolSchema(const QJsonObject &schema, int depth, const QStrin
                         "JS CAD: cad.layer, line, union/subtract, dim/dimRadius/dimDiameter, addPaperTable. API: get_domain_guide(topic='cad_script')."));
                 } else if (propName == QLatin1String("spec_json")) {
                     out.insert(k, QStringLiteral("Fallback: full JSON args string."));
-                } else {
+                } else if (isUntypedObject || isUntypedArray) {
                     out.insert(k, extractCompactStructuralHint(v.toString(), 68));
+                } else {
+                    out.insert(k, extractSemanticMicroHint(propName, v.toString(), 56));
                 }
             }
             continue;
@@ -197,7 +275,15 @@ QJsonObject compactToolSchema(const QJsonObject &schema, int depth, const QStrin
             }
             out.insert(k, propsOut);
         } else if (k == QLatin1String("items") && v.isObject()) {
-            out.insert(k, compactToolSchema(v.toObject(), depth + 1));
+            out.insert(k, compactToolSchema(v.toObject(), depth + 1, propName));
+        } else if (k == QLatin1String("anyOf") && v.isArray()) {
+            QJsonArray compactedBranches;
+            for (const QJsonValue &br : v.toArray()) {
+                compactedBranches.append(br.isObject()
+                    ? QJsonValue(compactToolSchema(br.toObject(), depth + 1, propName))
+                    : br);
+            }
+            out.insert(k, compactedBranches);
         } else {
             out.insert(k, v);
         }
@@ -4602,14 +4688,24 @@ QJsonObject AiAgentService::toolGetContext(const QJsonObject &)
 QJsonObject AiAgentService::toolGetDomainGuide(const QJsonObject &args)
 {
     const QString topic = args.value("topic").toString().trimmed();
+    const IAiHostBridge *host = AiHostRegistry::host();
+    const QString lang = host ? host->activeLocaleLanguage() : QStringLiteral("ru");
     QString src;
-    const QString full = AiDomainGuide::loadFullGuide(&src);
-    const QString text = topic.isEmpty() || topic.compare("all", Qt::CaseInsensitive) == 0
+    const QString full = AiDomainGuide::loadFullGuideForLanguage(lang, &src);
+    const bool isAll = topic.isEmpty() || topic.compare("all", Qt::CaseInsensitive) == 0;
+    const QString cookbook = isAll ? QString() : AiDomainGuide::cookbookByTopic(topic, lang);
+    const QString text = isAll
         ? full
-        : AiDomainGuide::guideByTopic(topic);
+        : (!cookbook.isEmpty() ? cookbook : AiDomainGuide::guideByTopicForLanguage(topic, lang));
+    QJsonArray availTopics;
+    for (const QString &t : AiDomainGuide::availableCookbookTopics()) {
+        availTopics.append(t);
+    }
     return makeOk(QJsonObject{
-        {"source", src},
-        {"topic", topic.isEmpty() ? QStringLiteral("all") : topic},
+        {"source", !cookbook.isEmpty() ? QStringLiteral("cookbook") : src},
+        {"topic", isAll ? QStringLiteral("all") : topic},
+        {"matched_cookbook", !cookbook.isEmpty()},
+        {"available_topics", availTopics},
         {"guide", text}
     });
 }

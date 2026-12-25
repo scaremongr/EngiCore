@@ -19,7 +19,55 @@
 
 namespace {
 
-QJsonObject compactSchemaForCli(const QJsonObject &schema, int depth, bool dropDescriptions)
+enum class CliSchemaDescMode {
+    ShortAll,
+    CriticalOnly,
+    Minimal
+};
+
+bool isCriticalCliField(const QString &propName, const QString &desc, const QJsonObject &schema, bool minimalOnly)
+{
+    const QString p = propName.toLower();
+    const QString d = desc.toLower();
+    if (p == QLatin1String("cad_script") || p == QLatin1String("scale") ||
+        p == QLatin1String("scale_denominator") ||
+        d.contains(QLatin1String("0-based")) || d.contains(QLatin1String("1-based")) ||
+        d.contains(QLatin1String("1:")) ||
+        p.endsWith(QLatin1String("_mm")) || p.endsWith(QLatin1String("_deg")) ||
+        p.endsWith(QLatin1String("_sec")) || p.endsWith(QLatin1String("_ms"))) {
+        return true;
+    }
+    if (minimalOnly) {
+        return false;
+    }
+    if (schema.contains(QStringLiteral("enum"))) return true;
+    const QString t = schema.value(QStringLiteral("type")).toString();
+    if (t == QLatin1String("object") && !schema.contains(QStringLiteral("properties"))) return true;
+    if (t == QLatin1String("array") && !schema.contains(QStringLiteral("items"))) return true;
+    return p == QLatin1String("action") || p == QLatin1String("mode") ||
+           p == QLatin1String("format") || p == QLatin1String("encoding") ||
+           p == QLatin1String("standard_profile") || p == QLatin1String("standards_profile") ||
+           p == QLatin1String("bbox") || p == QLatin1String("base_point") ||
+           p == QLatin1String("start_page") || p == QLatin1String("max_pages") ||
+           p == QLatin1String("units") || p == QLatin1String("paper_units") ||
+           d.contains(QLatin1String("(mm)")) || d.contains(QLatin1String("in mm")) ||
+           d.contains(QLatin1String("millimeter")) || d.contains(QLatin1String("degree"));
+}
+
+QString cliMicroHint(const QString &propName, const QString &rawDesc, int maxChars)
+{
+    QString d = rawDesc.simplified();
+    if (propName == QLatin1String("cad_script")) {
+        return QStringLiteral("JS CAD; API: get_domain_guide(topic='cad_script')");
+    }
+    if (d.size() > maxChars) {
+        const int sp = d.lastIndexOf(QLatin1Char(' '), maxChars - 3);
+        d = (sp > 12 ? d.left(sp) : d.left(maxChars - 3)) + QStringLiteral("...");
+    }
+    return d;
+}
+
+QJsonObject compactSchemaForCli(const QJsonObject &schema, int depth, CliSchemaDescMode mode, const QString &propName = QString())
 {
     QJsonObject out;
     for (const char *k : {"type", "required", "enum", "additionalProperties"}) {
@@ -28,27 +76,49 @@ QJsonObject compactSchemaForCli(const QJsonObject &schema, int depth, bool dropD
             out.insert(key, schema.value(key));
         }
     }
-    if (!dropDescriptions && depth < 2 && schema.contains(QStringLiteral("description"))) {
-        QString d = schema.value(QStringLiteral("description")).toString().simplified();
-        if (!d.isEmpty()) {
-            if (d.size() > 60) {
-                d = d.left(57) + QStringLiteral("...");
+    if (depth < 2 && schema.contains(QStringLiteral("description"))) {
+        const QString rawDesc = schema.value(QStringLiteral("description")).toString();
+        bool keep = false;
+        int cap = 56;
+        if (mode == CliSchemaDescMode::ShortAll) {
+            keep = !rawDesc.trimmed().isEmpty();
+            cap = 56;
+        } else if (mode == CliSchemaDescMode::CriticalOnly) {
+            keep = (depth == 1) && isCriticalCliField(propName, rawDesc, schema, false);
+            cap = 44;
+        } else {
+            keep = (depth == 1) && isCriticalCliField(propName, rawDesc, schema, true);
+            cap = 32;
+        }
+        if (keep) {
+            const QString hint = cliMicroHint(propName, rawDesc, cap);
+            if (!hint.isEmpty()) {
+                out.insert(QStringLiteral("description"), hint);
             }
-            out.insert(QStringLiteral("description"), d);
         }
     }
     if (schema.value(QStringLiteral("items")).isObject()) {
         out.insert(QStringLiteral("items"),
                    compactSchemaForCli(schema.value(QStringLiteral("items")).toObject(),
                                        depth + 1,
-                                       dropDescriptions));
+                                       mode,
+                                       propName));
+    }
+    if (schema.value(QStringLiteral("anyOf")).isArray()) {
+        QJsonArray branches;
+        for (const QJsonValue &br : schema.value(QStringLiteral("anyOf")).toArray()) {
+            branches.append(br.isObject()
+                ? QJsonValue(compactSchemaForCli(br.toObject(), depth + 1, mode, propName))
+                : br);
+        }
+        out.insert(QStringLiteral("anyOf"), branches);
     }
     if (schema.value(QStringLiteral("properties")).isObject()) {
         const QJsonObject props = schema.value(QStringLiteral("properties")).toObject();
         QJsonObject compactProps;
         for (auto it = props.constBegin(); it != props.constEnd(); ++it) {
             if (it.value().isObject()) {
-                compactProps.insert(it.key(), compactSchemaForCli(it.value().toObject(), depth + 1, dropDescriptions));
+                compactProps.insert(it.key(), compactSchemaForCli(it.value().toObject(), depth + 1, mode, it.key()));
             } else {
                 compactProps.insert(it.key(), it.value());
             }
@@ -68,9 +138,12 @@ QString compactToolSchemaLine(const QJsonObject &toolObj)
         desc = desc.left(157) + QStringLiteral("...");
     }
     const QJsonObject rawParams = fn.value(QStringLiteral("parameters")).toObject();
-    QByteArray paramsJson = QJsonDocument(compactSchemaForCli(rawParams, 0, false)).toJson(QJsonDocument::Compact);
+    QByteArray paramsJson = QJsonDocument(compactSchemaForCli(rawParams, 0, CliSchemaDescMode::ShortAll)).toJson(QJsonDocument::Compact);
     if (paramsJson.size() > 550) {
-        paramsJson = QJsonDocument(compactSchemaForCli(rawParams, 0, true)).toJson(QJsonDocument::Compact);
+        paramsJson = QJsonDocument(compactSchemaForCli(rawParams, 0, CliSchemaDescMode::CriticalOnly)).toJson(QJsonDocument::Compact);
+    }
+    if (paramsJson.size() > 1300) {
+        paramsJson = QJsonDocument(compactSchemaForCli(rawParams, 0, CliSchemaDescMode::Minimal)).toJson(QJsonDocument::Compact);
     }
     return QStringLiteral("- %1: %2\n  params: %3").arg(name, desc, QString::fromUtf8(paramsJson));
 }
