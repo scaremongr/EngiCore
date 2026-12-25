@@ -502,7 +502,10 @@ function Test-AiCoreConfiguration {
         'testAbiVersionAndVerifyContract',
         'testSdkInitConfigIsolatedPathsAndValidation',
         'testDockWidgetPublicHeaderIsolation',
-        'testRuntimeCapabilitiesProbe'
+        'testRuntimeCapabilitiesProbe',
+        'testHostRegistryDuplicateProviderAndValidation',
+        'testHostScopeGuardLifecycleAndIoDrain',
+        'testHostRegistryMultithreadedStress'
     )
     $sdkLog = Join-Path $logs "${BuildDir}_sdk.txt"
     $sdkProgram = Join-Path $build 'bin\Release\AiCoreSdkTests.exe'

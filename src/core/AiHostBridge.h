@@ -425,7 +425,13 @@ public:
     static bool hasCustomHost();
 
     /// Explicitly register / unregister a global tool provider (caller retains ownership).
+    /// Silently ignores nullptr, duplicate pointer, empty providerId(), or duplicate providerId().
     static void registerToolProvider(IAiToolProvider *provider);
+
+    /// Duplicate-safe registration returning false with *errOut on nullptr, empty providerId(),
+    /// already-registered pointer, or conflicting providerId() (case-insensitive).
+    static bool tryRegisterToolProvider(IAiToolProvider *provider, QString *errOut = nullptr);
+
     static void unregisterToolProvider(IAiToolProvider *provider);
 
     /// Register a lazy factory for a default global tool provider (safe in static init).
@@ -434,8 +440,52 @@ public:
     /// Returns all active global tool providers (initializing lazy factories on first use).
     static QList<IAiToolProvider *> globalToolProviders();
 
+    /// Validates all active tool providers: checks non-empty unique providerId(),
+    /// valid JSON tool schemas, and duplicate/conflicting tool names within or across providers.
+    /// Returns true iff no issues were found.
+    static bool validateRegisteredProviders(QStringList *warningsOut = nullptr);
+
     /// Monotonically incremented whenever global tool providers change (used for schema cache invalidation).
     static quint64 toolProvidersGeneration();
+};
+
+/// RAII scope guard for safely attaching and detaching a host bridge and its tool providers
+/// inside large host applications (DMS / VProject).
+/// On release() / destruction:
+///   1. Unregisters every tool provider registered through this guard.
+///   2. Restores the previous explicit host bridge so no new callers see the departing host.
+///   3. Calls waitBackgroundIoIdle(shutdownWaitMs) on the departing host before returning.
+class AICORE_EXPORT AiHostScopeGuard
+{
+public:
+    explicit AiHostScopeGuard(IAiHostBridge *host,
+                              const QList<IAiToolProvider *> &providers = {},
+                              int shutdownWaitMs = 5000);
+    ~AiHostScopeGuard();
+
+    AiHostScopeGuard(const AiHostScopeGuard &) = delete;
+    AiHostScopeGuard &operator=(const AiHostScopeGuard &) = delete;
+    AiHostScopeGuard(AiHostScopeGuard &&other) noexcept;
+    AiHostScopeGuard &operator=(AiHostScopeGuard &&other) noexcept;
+
+    /// Registers an additional provider owned by this scope guard.
+    bool addToolProvider(IAiToolProvider *provider, QString *errOut = nullptr);
+
+    /// Returns list of providers successfully registered through this guard (still active).
+    QList<IAiToolProvider *> registeredProviders() const { return mRegisteredProviders; }
+
+    /// Returns whether this guard is still active (not yet released).
+    bool isActive() const { return mActive; }
+
+    /// Idempotent manual teardown in strict safe order.
+    void release();
+
+private:
+    bool mActive = false;
+    IAiHostBridge *mInstalledHost = nullptr;
+    IAiHostBridge *mPreviousHost = nullptr;
+    QList<IAiToolProvider *> mRegisteredProviders;
+    int mShutdownWaitMs = 5000;
 };
 
 #endif // AIHOSTBRIDGE_H
