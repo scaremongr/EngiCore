@@ -115,7 +115,8 @@ namespace AiDwgCore.Audit
             var modelGeomBoxes = new List<Box2D>();
             var wallEnvelope = Box2D.Empty;
             var wallBoxes = new List<Box2D>();
-            var modelTexts = new List<(Obb2D obb, Box2D aabb, double height, string text, string layer, string handle, bool masked)>();
+            var modelTexts = new List<(Obb2D obb, Box2D aabb, double height, string text, string layer, string handle, bool masked, bool isDim)>();
+            var linearDimByHandle = new Dictionary<string, DimensionLinear>(StringComparer.OrdinalIgnoreCase);
             var modelAttrBoxes = new List<(Box2D box, string ownerBlock, XY insertPt, string label, string handle)>();
             var modelLineSegs = new List<(XY a, XY b, Box2D box, string layer, string handle)>();
             var clearanceArcs = new List<(XY center, double radius, double startRad, double sweepRad, Box2D box, string layer, string handle)>();
@@ -146,7 +147,7 @@ namespace AiDwgCore.Audit
                 {
                     TextMetrics.ResolveTextEntityPlacement(te, Xform2D.Identity, out XY a, out var att, out double h, out double wf, out double rot);
                     var obb = TextMetrics.ComputeTextObb(te.Value, a, h, wf, rot, att);
-                    modelTexts.Add((obb, obb.ToAabb(), h, te.Value.Trim(), lyr, hStr, false));
+                    modelTexts.Add((obb, obb.ToAabb(), h, te.Value.Trim(), lyr, hStr, false, false));
                 }
                 else if (ent is MText mt)
                 {
@@ -156,7 +157,7 @@ namespace AiDwgCore.Audit
                         double wf = TextMetrics.ExtractMTextWidthFactor(mt);
                         var obb = TextMetrics.ComputeTextObb(pl, new XY(mt.InsertPoint.X, mt.InsertPoint.Y), mt.Height, wf, mt.Rotation, mt.AttachmentPoint, mt.RectangleWidth);
                         bool hasBgMask = mt.BackgroundFillFlags != BackgroundFillFlags.None;
-                        modelTexts.Add((obb, obb.ToAabb(), mt.Height, pl, lyr, hStr, hasBgMask));
+                        modelTexts.Add((obb, obb.ToAabb(), mt.Height, pl, lyr, hStr, hasBgMask, false));
                     }
                 }
                 else if (ent is MultiLeader ml && ml.ContextData != null)
@@ -167,7 +168,7 @@ namespace AiDwgCore.Audit
                         double mlH = ml.ContextData.TextHeight > 1e-4 ? ml.ContextData.TextHeight : 2.5 * unitsPerMm;
                         var anchor = new XY(ml.ContextData.TextLocation.X, ml.ContextData.TextLocation.Y);
                         var obb = TextMetrics.ComputeTextObb(mlText, anchor, mlH, TextMetrics.DefaultWidthFactor, 0.0, AttachmentPointType.MiddleLeft);
-                        modelTexts.Add((obb, obb.ToAabb(), mlH, mlText, lyr, hStr, false));
+                        modelTexts.Add((obb, obb.ToAabb(), mlH, mlText, lyr, hStr, false, false));
                     }
                 }
                 else if (ent is TableEntity tbl)
@@ -177,7 +178,15 @@ namespace AiDwgCore.Audit
                 }
                 else if (ent is Dimension dAny)
                 {
-                    if (dAny is DimensionLinear dLin) linearDims.Add(dLin);
+                    double dRot = 0.0;
+                    if (dAny is DimensionLinear dLin)
+                    {
+                        linearDims.Add(dLin);
+                        if (hStr != "0") linearDimByHandle[hStr] = dLin;
+                        dRot = dLin.Rotation;
+                        while (dRot <= -Math.PI * 0.5) dRot += Math.PI;
+                        while (dRot > Math.PI * 0.5) dRot -= Math.PI;
+                    }
                     double ds = dAny.Style?.ScaleFactor ?? 0.0;
                     if (ds > 1e-4)
                     {
@@ -193,8 +202,8 @@ namespace AiDwgCore.Audit
                         var tp = new XY(dAny.TextMiddlePoint.X, dAny.TextMiddlePoint.Y);
                         if (Math.Abs(tp.X) < 1e-6 && Math.Abs(tp.Y) < 1e-6 && b.IsValid)
                             tp = b.Center;
-                        var dObb = TextMetrics.ComputeTextObb(dLabel, tp, dTextH, TextMetrics.DefaultWidthFactor, 0.0, AttachmentPointType.MiddleCenter);
-                        modelTexts.Add((dObb, dObb.ToAabb(), dTextH, dLabel, lyr, hStr, true));
+                        var dObb = TextMetrics.ComputeTextObb(dLabel, tp, dTextH, TextMetrics.DefaultWidthFactor, dRot, AttachmentPointType.MiddleCenter);
+                        modelTexts.Add((dObb, dObb.ToAabb(), dTextH, dLabel, lyr, hStr, true, true));
                     }
                 }
                 else if (ent is Hatch hatch)
@@ -224,7 +233,7 @@ namespace AiDwgCore.Audit
                             double ah = att.Height > 1e-4 ? att.Height : 2.5 * unitsPerMm;
                             var aPos = new XY(att.InsertPoint.X, att.InsertPoint.Y);
                             var aObb = TextMetrics.ComputeTextObb(att.Value.Trim(), aPos, ah, att.WidthFactor > 0.1 ? att.WidthFactor : TextMetrics.DefaultWidthFactor, att.Rotation, AttachmentPointType.BottomLeft);
-                            modelTexts.Add((aObb, aObb.ToAabb(), ah, att.Value.Trim(), att.Layer?.Name ?? lyr, hStr, false));
+                            modelTexts.Add((aObb, aObb.ToAabb(), ah, att.Value.Trim(), att.Layer?.Name ?? lyr, hStr, false, false));
                         }
                     }
                     if (ins.Block?.Entities != null && Math.Abs(ins.XScale) > 1e-4 && Math.Abs(ins.YScale) > 1e-4)
@@ -356,6 +365,27 @@ namespace AiDwgCore.Audit
                         int j = hit.Value;
                         if (j <= i) continue;
                         if (modelTexts[i].handle != "0" && modelTexts[i].handle == modelTexts[j].handle) continue;
+                        if (modelTexts[i].isDim && modelTexts[j].isDim &&
+                            linearDimByHandle.TryGetValue(modelTexts[i].handle, out var dA) &&
+                            linearDimByHandle.TryGetValue(modelTexts[j].handle, out var dB))
+                        {
+                            bool aHoriz = Math.Abs(Math.Sin(dA.Rotation)) < 0.5;
+                            bool bHoriz = Math.Abs(Math.Sin(dB.Rotation)) < 0.5;
+                            if (aHoriz == bHoriz)
+                            {
+                                double aLine = aHoriz ? dA.DefinitionPoint.Y : dA.DefinitionPoint.X;
+                                double bLine = bHoriz ? dB.DefinitionPoint.Y : dB.DefinitionPoint.X;
+                                double dimClear = Math.Max(dimClearFloor, Math.Max(modelTexts[i].height, modelTexts[j].height) * 1.4);
+                                double aMin = aHoriz ? Math.Min(dA.FirstPoint.X, dA.SecondPoint.X) : Math.Min(dA.FirstPoint.Y, dA.SecondPoint.Y);
+                                double aMax = aHoriz ? Math.Max(dA.FirstPoint.X, dA.SecondPoint.X) : Math.Max(dA.FirstPoint.Y, dA.SecondPoint.Y);
+                                double bMin = bHoriz ? Math.Min(dB.FirstPoint.X, dB.SecondPoint.X) : Math.Min(dB.FirstPoint.Y, dB.SecondPoint.Y);
+                                double bMax = bHoriz ? Math.Max(dB.FirstPoint.X, dB.SecondPoint.X) : Math.Max(dB.FirstPoint.Y, dB.SecondPoint.Y);
+                                double overlap = Math.Min(aMax, bMax) - Math.Max(aMin, bMin);
+                                double minSpan = Math.Min(aMax - aMin, bMax - bMin);
+                                if (Math.Abs(aLine - bLine) <= dimClear && overlap <= Math.Max(0.0, minSpan * 0.25))
+                                    continue;
+                            }
+                        }
                         if (modelTexts[i].obb.Intersects(modelTexts[j].obb, Math.Min(modelTexts[i].height, modelTexts[j].height) * 0.05))
                         {
                             textOverlaps++;
