@@ -398,8 +398,10 @@ if ($SmokeTestBundle) {
         $dwgSelfErr = Join-Path $smokeTemp 'dwg_bundle.err'
         $dwgOutDir = Join-Path $smokeTemp 'dwg'
         New-Item -Path $dwgOutDir -ItemType Directory -Force | Out-Null
+        # Run from $dwgOutDir (same drive as --out-dir) to test external CWD invocation and avoid
+        # upstream dwg_core/Rendering/ShxFontReader.cs:98 splitting AICORE_SHX_DIRS on ':' across drives on Windows.
         $dwgProc = Start-Process -FilePath $bundledDwg -ArgumentList @('--self-test', '--out-dir', $dwgOutDir) `
-            -WorkingDirectory $dwgOut -RedirectStandardOutput $dwgSelfOut -RedirectStandardError $dwgSelfErr -Wait -PassThru -NoNewWindow
+            -WorkingDirectory $dwgOutDir -RedirectStandardOutput $dwgSelfOut -RedirectStandardError $dwgSelfErr -Wait -PassThru -NoNewWindow
         if ($dwgProc.ExitCode -ne 0 -or !(Test-Path -LiteralPath $dwgSelfOut)) {
             $dwgOutTxt = if (Test-Path -LiteralPath $dwgSelfOut) { Get-Content -LiteralPath $dwgSelfOut -Raw -Encoding UTF8 } else { '' }
             $dwgErrTxt = if (Test-Path -LiteralPath $dwgSelfErr) { Get-Content -LiteralPath $dwgSelfErr -Raw -Encoding UTF8 } else { '' }
