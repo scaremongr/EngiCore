@@ -3,6 +3,7 @@
 #include "AiCadOfficeEngine.h"
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
+#include "AiReconciliationEngine.h"
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
 #include "AiToolCancellation.h"
@@ -70,6 +71,7 @@ private slots:
     void testW313NormativeCalcsAndEngineeringToolWiring();
     void testW317Native3dCsgHlrSlabOpeningsAndHipRoof();
     void testS301AutoZoomIssuesOnA1Sheet();
+    void testS302DynamicBlockReconciliation();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -4296,6 +4298,76 @@ void tst_AiEng::testS301AutoZoomIssuesOnA1Sheet()
     QVERIFY2(modResp.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(modResp).toJson(QJsonDocument::Compact)));
     const QJsonObject modRes = modResp.value(QStringLiteral("result")).toObject();
     QVERIFY(!modRes.value(QStringLiteral("auto_zoom_issues")).toArray().isEmpty());
+}
+
+void tst_AiEng::testS302DynamicBlockReconciliation()
+{
+    AiReconcileDwgInsert d1;
+    d1.file = QStringLiteral("plan.dwg");
+    d1.insertId = QStringLiteral("host:Model:101");
+    d1.handle = QStringLiteral("101");
+    d1.name = QStringLiteral("*U101");
+    d1.blockName = QStringLiteral("*U101");
+    d1.effectiveBlockName = QStringLiteral("Дверь_ДГ");
+    d1.layer = QStringLiteral("АР_Двери");
+    d1.layout = QStringLiteral("Model");
+    d1.space = QStringLiteral("ModelSpace");
+    d1.sourceKind = QStringLiteral("host");
+
+    AiReconcileDwgInsert d2 = d1;
+    d2.insertId = QStringLiteral("host:Model:102");
+    d2.handle = QStringLiteral("102");
+
+    AiReconcileDwgInsert qf;
+    qf.file = QStringLiteral("plan.dwg");
+    qf.insertId = QStringLiteral("host:Model:201");
+    qf.handle = QStringLiteral("201");
+    qf.name = QStringLiteral("*U202");
+    qf.blockName = QStringLiteral("*U202");
+    qf.attributes = QJsonObject{{QStringLiteral("effective_block_name"), QStringLiteral("QF_Breaker")}};
+    qf.layer = QStringLiteral("ЭОМ_Щиты");
+    qf.layout = QStringLiteral("Model");
+    qf.space = QStringLiteral("ModelSpace");
+    qf.sourceKind = QStringLiteral("host");
+
+    AiReconcileSpecSource s1;
+    s1.file = QStringLiteral("spec.xlsx");
+    s1.sheet = QStringLiteral("Spec");
+    s1.row = 2;
+    s1.name = QStringLiteral("Дверь_ДГ");
+    s1.mark = QStringLiteral("Дверь_ДГ");
+    s1.qty = 2.0;
+    s1.unit = QStringLiteral("шт");
+
+    AiReconcileSpecSource s2;
+    s2.file = QStringLiteral("spec.xlsx");
+    s2.sheet = QStringLiteral("Spec");
+    s2.row = 3;
+    s2.name = QStringLiteral("QF_Breaker");
+    s2.mark = QStringLiteral("QF_Breaker");
+    s2.qty = 1.0;
+    s2.unit = QStringLiteral("шт");
+
+    AiReconciliationOptions opts;
+    opts.countingScope = AiCountingScope::ModelOnly;
+    const AiReconciliationResult rec = AiReconciliationEngine::reconcile({d1, d2, qf}, {s1, s2}, opts);
+    QCOMPARE(rec.matchedCount, 2);
+    QCOMPARE(rec.mismatchCount, 0);
+    QCOMPARE(rec.onlyInDwgCount, 0);
+    QCOMPARE(rec.onlyInSpecCount, 0);
+    QCOMPARE(rec.excludedCount, 0);
+
+    bool sawRawU101 = false;
+    for (const AiReconciliationEntry &e : rec.items) {
+        for (const QJsonValue &sv : e.dwgSources) {
+            const QJsonObject so = sv.toObject();
+            if (so.value(QStringLiteral("effective_block_name")).toString() == QStringLiteral("Дверь_ДГ") &&
+                so.value(QStringLiteral("raw_block_name")).toString() == QStringLiteral("*U101")) {
+                sawRawU101 = true;
+            }
+        }
+    }
+    QVERIFY(sawRawU101);
 }
 
 QTEST_MAIN(tst_AiEng)

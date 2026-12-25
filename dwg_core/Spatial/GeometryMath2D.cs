@@ -45,7 +45,7 @@ namespace AiDwgCore.Spatial
         {
             if (double.IsNaN(x) || double.IsNaN(y) || double.IsInfinity(x) || double.IsInfinity(y))
                 return;
-            if (Math.Abs(x) > 1e9 || Math.Abs(y) > 1e9)
+            if (Math.Abs(x) > 1e13 || Math.Abs(y) > 1e13)
                 return;
             if (x < MinX) MinX = x;
             if (y < MinY) MinY = y;
