@@ -1858,6 +1858,7 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                 return a.join(QStringLiteral(", "));
             };
             const auto amount = [](const QJsonObject &side) {
+                if (!side.contains(QStringLiteral("qty"))) return QStringLiteral("в разных единицах (%1)").arg(side.value(QStringLiteral("unit")).toString());
                 return (QString::number(side.value(QStringLiteral("qty")).toDouble(), 'g', 10) + QLatin1Char(' ') +
                         side.value(QStringLiteral("unit")).toString()).trimmed();
             };

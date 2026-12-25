@@ -1431,6 +1431,11 @@ void tst_AiPdfExcelPro::testS505PdfSpecificationRows()
     types.sort();
     QCOMPARE(types, QStringList({"КабельКабель:unit_mismatch", "Лоток:only_in_left", "Муфта:only_in_right",
                                  "СтальСталь:quantity_mismatch", "ТрубаТруба:matched"}));
+    for (const QJsonValue &v : rec.value("items").toArray()) {
+        const QJsonObject l = v.toObject().value("left").toObject();
+        if (l.value("item").toString() == QStringLiteral("Труба")) QCOMPARE(QString("%1 %2").arg(l.value("qty").toDouble()).arg(l.value("unit").toString()), QStringLiteral("2 m"));
+        if (l.value("item").toString() == QStringLiteral("Сталь")) QCOMPARE(QString("%1 %2").arg(l.value("qty").toDouble()).arg(l.value("unit").toString()), QStringLiteral("2 т"));
+    }
 }
 
 void tst_AiPdfExcelPro::testS505PdfSpecAgainstDwgAndExcel()

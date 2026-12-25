@@ -410,10 +410,10 @@ double metricFactor(const QString &unitRaw, QString &baseOut)
 
 struct SpecSide {
     QString displayName;
-    QString unit;        // As printed; "a / b" when rows of one item cannot be added up
+    QString unit;        // As printed; the base unit when rows use several units of one kind
     QString base;        // Common unit of `qty`
     double qty = 0.0;
-    bool mixed = false;
+    bool mixed = false;  // Units of different kinds ("a / b"): there is no total
     bool viaDictionary = false;
     QList<AiReconcileSpecSource> sources;
 };
@@ -447,6 +447,8 @@ QMap<QString, SpecSide> groupSpecification(QList<AiReconcileSpecSource> rows, co
         } else if (g.base != base) {
             g.mixed = true;
             g.unit += QStringLiteral(" / ") + src.unit.trimmed();
+        } else if (factor > 0.0 && AiReconciliationEngine::normalizeUnit(g.unit) != AiReconciliationEngine::normalizeUnit(src.unit)) {
+            g.unit = base;
         }
         g.viaDictionary = g.viaDictionary || alias;
         g.qty += src.qty * (factor > 0.0 ? factor : 1.0);
@@ -1110,8 +1112,10 @@ QJsonObject AiReconciliationEngine::reconcileSpecifications(const QList<AiReconc
     const auto side = [](const SpecSide &s) {
         double printed = 0.0;
         for (const AiReconcileSpecSource &src : s.sources) printed += src.qty;
-        return QJsonObject{{QStringLiteral("item"), s.displayName}, {QStringLiteral("unit"), s.unit},
-                           {QStringLiteral("qty"), printed}, {QStringLiteral("sources"), buildSpecSourcesJson(s.sources)}};
+        QJsonObject o{{QStringLiteral("item"), s.displayName}, {QStringLiteral("unit"), s.unit},
+                      {QStringLiteral("sources"), buildSpecSourcesJson(s.sources)}};
+        if (!s.mixed) o.insert(QStringLiteral("qty"), s.unit == s.base ? s.qty : printed);
+        return o;
     };
     const auto add = [&](const QString &key, const QString &type, const SpecSide *a, const SpecSide *b,
                          const QString &explanation, const QJsonArray &candidates = {}) {
