@@ -17,7 +17,7 @@ if (-not $SummaryPath) {
     $SummaryPath = Join-Path $logs 'summary.json'
 }
 $oldEnv = @{}
-foreach ($key in 'PATH','QT_PLUGIN_PATH','QT_QPA_PLATFORM','QT_ASSUME_STDERR_HAS_CONSOLE','AICORE_DWG_CORE','AICORE_VERIFY_DWG_DIR','AICORE_REQUIRE_DWG_FIXTURES','AICORE_TEST_FIXTURES_DIR','AICORE_CONTRACTS_DIR') {
+foreach ($key in 'PATH','QT_PLUGIN_PATH','QT_QPA_PLATFORM','QT_QPA_FONTDIR','QT_ASSUME_STDERR_HAS_CONSOLE','AICORE_DWG_CORE','AICORE_VERIFY_DWG_DIR','AICORE_REQUIRE_DWG_FIXTURES','AICORE_TEST_FIXTURES_DIR','AICORE_CONTRACTS_DIR') {
     $oldEnv[$key] = [Environment]::GetEnvironmentVariable($key)
 }
 
@@ -789,6 +789,10 @@ try {
         $env:PATH = "$QtRoot\bin;$env:PATH"
         $env:QT_PLUGIN_PATH = Join-Path $QtRoot 'plugins'
         $env:QT_QPA_PLATFORM = 'offscreen'
+        if (-not $env:QT_QPA_FONTDIR) {
+            $winFonts = Join-Path $env:WINDIR 'Fonts'
+            if (Test-Path -LiteralPath $winFonts) { $env:QT_QPA_FONTDIR = $winFonts }
+        }
         $env:QT_ASSUME_STDERR_HAS_CONSOLE = '1'
         if ($Mode -in 'Desktop','All') { Test-AiCoreConfiguration 'build_cmake' 'ON' }
         if ($Mode -in 'Headless','All') { Test-AiCoreConfiguration 'build_headless' 'OFF' }

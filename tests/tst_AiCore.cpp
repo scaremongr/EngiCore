@@ -286,6 +286,13 @@ public:
 
 } // namespace
 
+void tst_AiCore::initTestCase()
+{
+#ifdef AICORE_HAS_UI
+    AiUiGeometryLinter::ensureOffscreenPlatformFont();
+#endif
+}
+
 void tst_AiCore::testStandaloneIdentityAndUniversalTools()
 {
     QVERIFY(!AiHostRegistry::hasCustomHost());

@@ -329,7 +329,7 @@ AiScheduleEditDialog::AiScheduleEditDialog(const AiScheduledTask &initial,
         auto *btn = new QPushButton(label, this);
         btn->setCursor(Qt::PointingHandCursor);
         btn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-        btn->setStyleSheet(QStringLiteral("padding: 2px 7px; font-size: 8pt;"));
+        btn->setStyleSheet(QStringLiteral("padding: 3px 7px; min-height: 18px; font-size: 8pt;"));
         connect(btn, &QPushButton::clicked, this, std::move(cb));
         presetsRow->addWidget(btn);
     };
