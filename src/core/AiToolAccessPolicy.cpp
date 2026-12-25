@@ -325,6 +325,7 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         // ── Engineering & BIM analysis ──────────────────────────────────────
         list << makeDesc("engineering_calc", "engineering", E::None, false, true, "Pure C++ engineering math and unit conversions");
         list << makeDesc("run_engineering_calc", "engineering", E::None, false, true, "Deterministic normative engineering calculator registry");
+        list << makeDesc("solve_engineering_notebook", "engineering", E::None, false, true, "Sandboxed pure C++ engineering calculation notebook with matrices, solve_linear, solve_root, and SI units");
         list << makeDesc("audit_normative_references", "engineering", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Audit normative references locally (optional online verify)");
         list << makeDesc("compare_document_versions", "engineering", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Compare two versions of DOCX/XLSX/DWG/PDF");
         list << makeDesc("audit_ifc_model", "bim", E::ReadInput, false, true, "Audit IFC model (optional XLSX report export)");

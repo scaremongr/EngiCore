@@ -411,6 +411,7 @@ QSet<QString> mergedProgressiveCoreTools(const QList<IAiToolProvider *> &provide
         QStringLiteral("request_tool_group"),
         QStringLiteral("engineering_calc"),
         QStringLiteral("run_engineering_calc"),
+        QStringLiteral("solve_engineering_notebook"),
         QStringLiteral("ask_user_options"),
         QStringLiteral("web_search"),
         QStringLiteral("search_web_images"),
@@ -4292,6 +4293,11 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         if (toolName == QLatin1String("web_search")) return AiWebTools::webSearch(arguments);
         if (toolName == QLatin1String("search_web_images")) return AiWebTools::searchImages(arguments);
         if (toolName == QLatin1String("fetch_web_page")) return AiWebTools::fetchWebPage(arguments);
+        if (toolName == QLatin1String("solve_engineering_notebook")) {
+            QJsonObject nbArgs = arguments;
+            nbArgs.insert(QStringLiteral("mode"), QStringLiteral("notebook"));
+            return AiEngineeringTools::engineeringCalc(nbArgs);
+        }
         if (toolName == QLatin1String("run_engineering_calc")) return execRunEngineeringCalcTool(arguments);
         if (toolName == QLatin1String("engineering_calc")) {
             const QString mode = arguments.value(QStringLiteral("mode")).toString().trimmed().toLower();

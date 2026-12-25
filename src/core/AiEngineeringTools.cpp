@@ -5,6 +5,7 @@
 #include "AiToolCancellation.h"
 #include "AiWebTools.h"
 #include "engineering/AiCalcRegistry.h"
+#include "engineering/AiEngineeringSolver.h"
 #include "intl/AiUnitCatalog.h"
 
 #include <QDir>
@@ -1336,10 +1337,15 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
     }
 
     if (mode.isEmpty()) {
-        if (args.contains("items")) mode = QStringLiteral("table_sum");
+        if (args.contains("script") || args.contains("code")) mode = QStringLiteral("notebook");
+        else if (args.contains("items")) mode = QStringLiteral("table_sum");
         else if (args.contains("from_unit") && args.contains("to_unit")) mode = QStringLiteral("convert");
         else if (!formulaName.isEmpty()) mode = QStringLiteral("formula");
         else mode = QStringLiteral("expression");
+    }
+
+    if (mode == QLatin1String("notebook") || mode == QLatin1String("script") || mode == QLatin1String("solver")) {
+        return AiEngineeringSolver::execute(args);
     }
 
     // If mode="formula" was passed with empty `formula` but with `expression` + `params`, substitute params and evaluate expression!
