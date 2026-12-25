@@ -11,12 +11,14 @@
 #include "documents/AiWordSchemaAndIds.h"
 #include "documents/AiWordStructureEditor.h"
 
+#include <QBuffer>
 #include <QDateTime>
 #include <QDir>
 #include <QDomDocument>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
@@ -276,6 +278,8 @@ void ensureDocumentNamespaces(QDomElement &docRoot)
         docRoot.setAttribute(QStringLiteral("xmlns:r"), QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships"));
     if (!docRoot.hasAttribute(QStringLiteral("xmlns:wp")))
         docRoot.setAttribute(QStringLiteral("xmlns:wp"), QStringLiteral("http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"));
+    if (!docRoot.hasAttribute(QStringLiteral("xmlns:m")))
+        docRoot.setAttribute(QStringLiteral("xmlns:m"), QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/math"));
     if (!docRoot.hasAttribute(QStringLiteral("xmlns:a")))
         docRoot.setAttribute(QStringLiteral("xmlns:a"), QStringLiteral("http://schemas.openxmlformats.org/drawingml/2006/main"));
     if (!docRoot.hasAttribute(QStringLiteral("xmlns:pic")))
@@ -3377,6 +3381,360 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
                                       QStringLiteral("application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"));
             upsertTypedSectionRef(QStringLiteral("w:footerReference"), QStringLiteral("default"), rId);
             stats.pageSetupUpdated++;
+        }
+    }
+
+    // 14. S2-05: Structural table column/merge/split operations via AiWordStructureEditor (with validateTableGrid)
+    auto applyStructuralTableOps = [&](const QString &argKey, AiWordStructureOp::Kind kind) {
+        const QJsonArray ops = asArrayOrSingleObject(args.value(argKey));
+        if (ops.isEmpty()) return;
+        const QList<QDomElement> tbls = collectIndexedTables(body);
+        for (const QJsonValue &ov : ops) {
+            const QJsonObject o = ov.toObject();
+            const int tIdx = o.value(QStringLiteral("table_index")).toInt(0);
+            if (tIdx < 0 || tIdx >= tbls.size()) {
+                stats.warnings.append(QStringLiteral("%1: table_index=%2 вне диапазона (0..%3).")
+                                          .arg(argKey).arg(tIdx).arg(tbls.size() - 1));
+                continue;
+            }
+            AiWordStructureOp sop;
+            sop.kind = kind;
+            if (kind == AiWordStructureOp::Kind::InsertTableColumn) {
+                sop.colIndex = o.contains(QStringLiteral("before_col"))
+                    ? o.value(QStringLiteral("before_col")).toInt(-1)
+                    : o.value(QStringLiteral("col_index")).toInt(-1);
+                sop.insertBefore = o.value(QStringLiteral("insert_before")).toBool(true);
+                if (o.contains(QStringLiteral("width_dxa"))) {
+                    sop.newColWidthDxa = o.value(QStringLiteral("width_dxa")).toInt(2000);
+                } else if (o.contains(QStringLiteral("width_mm"))) {
+                    sop.newColWidthDxa = qMax(240, mmToDxa(o.value(QStringLiteral("width_mm")).toDouble(35.0)));
+                }
+                const QJsonArray cellsArr = o.value(QStringLiteral("cells")).isArray()
+                    ? o.value(QStringLiteral("cells")).toArray()
+                    : o.value(QStringLiteral("values")).toArray();
+                for (const QJsonValue &cv : cellsArr) sop.rowTexts.append(cv.toVariant().toString());
+            } else if (kind == AiWordStructureOp::Kind::DeleteTableColumn) {
+                sop.colIndex = o.value(QStringLiteral("col_index")).toInt(-1);
+            } else if (kind == AiWordStructureOp::Kind::SetColumnWidths) {
+                if (o.value(QStringLiteral("widths_dxa")).isArray()) {
+                    for (const QJsonValue &wv : o.value(QStringLiteral("widths_dxa")).toArray()) {
+                        sop.colWidthsDxa.append(wv.toInt(0));
+                    }
+                } else if (o.value(QStringLiteral("widths_mm")).isArray()) {
+                    for (const QJsonValue &wv : o.value(QStringLiteral("widths_mm")).toArray()) {
+                        sop.colWidthsDxa.append(qMax(120, mmToDxa(wv.toDouble(25.0))));
+                    }
+                }
+            } else if (kind == AiWordStructureOp::Kind::MergeCells) {
+                sop.rowIndex = o.value(QStringLiteral("start_row")).toInt(o.value(QStringLiteral("row")).toInt(-1));
+                sop.colIndex = o.value(QStringLiteral("start_col")).toInt(o.value(QStringLiteral("col")).toInt(-1));
+                sop.endRowIndex = o.value(QStringLiteral("end_row")).toInt(sop.rowIndex);
+                sop.endColIndex = o.value(QStringLiteral("end_col")).toInt(sop.colIndex);
+            } else if (kind == AiWordStructureOp::Kind::SplitCell) {
+                sop.rowIndex = o.value(QStringLiteral("row")).toInt(-1);
+                sop.colIndex = o.value(QStringLiteral("col")).toInt(-1);
+            }
+
+            QDomElement tblEl = tbls[tIdx];
+            QString gridErr;
+            if (AiWordStructureEditor::applyTableOpToDom(docDom, tblEl, sop, &gridErr)) {
+                stats.tablesFormatted++;
+            } else {
+                stats.warnings.append(QStringLiteral("%1 (table #%2): %3").arg(argKey).arg(tIdx).arg(gridErr));
+            }
+        }
+    };
+    applyStructuralTableOps(QStringLiteral("insert_table_column"), AiWordStructureOp::Kind::InsertTableColumn);
+    applyStructuralTableOps(QStringLiteral("delete_table_column"), AiWordStructureOp::Kind::DeleteTableColumn);
+    applyStructuralTableOps(QStringLiteral("resize_table_columns"), AiWordStructureOp::Kind::SetColumnWidths);
+    applyStructuralTableOps(QStringLiteral("merge_table_cells"), AiWordStructureOp::Kind::MergeCells);
+    applyStructuralTableOps(QStringLiteral("split_table_cell"), AiWordStructureOp::Kind::SplitCell);
+
+    // Helper: resolve positional insertion anchor in <w:body> (returns element to insertBefore, or sectPr/null for end)
+    auto resolveInsertionAnchor = [&](const QJsonObject &spec) -> QDomElement {
+        const QString pos = spec.value(QStringLiteral("position")).toString(QStringLiteral("end")).trimmed().toLower();
+        const QList<QDomElement> elems = directBodyElements(body);
+        QDomElement sectPr = body.firstChildElement(QStringLiteral("w:sectPr"));
+        if (pos == QLatin1String("after_heading") || pos == QLatin1String("before_heading")) {
+            const QString hm = spec.value(QStringLiteral("heading_match")).toString().trimmed();
+            if (!hm.isEmpty()) {
+                const int idx = findHeadingElementIndex(elems, hm, nullptr, &hostStyles.styleIdToLevel);
+                if (idx >= 0) {
+                    if (pos == QLatin1String("before_heading")) return elems.at(idx);
+                    return (idx + 1 < elems.size()) ? elems.at(idx + 1) : sectPr;
+                }
+            }
+        } else if (pos == QLatin1String("after_index") || pos == QLatin1String("before_index")) {
+            const int idx = spec.value(QStringLiteral("element_index")).toInt(-1);
+            if (idx >= 0 && idx < elems.size()) {
+                if (pos == QLatin1String("before_index")) return elems.at(idx);
+                return (idx + 1 < elems.size()) ? elems.at(idx + 1) : sectPr;
+            }
+        }
+        return sectPr;
+    };
+
+    // 15. S2-05: Image insertion (insert_image) and replacement (replace_image) in existing .docx
+    auto registerImageInPackage = [&](const QString &imagePath,
+                                      double reqWidthMm,
+                                      double reqHeightMm,
+                                      QString &rIdOut,
+                                      qint64 &cxEmuOut,
+                                      qint64 &cyEmuOut,
+                                      QString &mediaFileOut,
+                                      QString &errOut) -> bool {
+        if (imagePath.trimmed().isEmpty() || !QFileInfo::exists(imagePath)) {
+            errOut = QStringLiteral("Файл изображения не найден: %1").arg(imagePath);
+            return false;
+        }
+        QImage img(imagePath);
+        if (img.isNull() || img.width() <= 0 || img.height() <= 0) {
+            errOut = QStringLiteral("Не удалось декодировать изображение: %1").arg(imagePath);
+            return false;
+        }
+        QString ext = QFileInfo(imagePath).suffix().trimmed().toLower();
+        QString contentType = QStringLiteral("image/png");
+        QByteArray imgBytes;
+        if (ext == QLatin1String("jpg") || ext == QLatin1String("jpeg")) {
+            ext = QStringLiteral("jpeg");
+            contentType = QStringLiteral("image/jpeg");
+            QFile f(imagePath);
+            if (f.open(QIODevice::ReadOnly)) imgBytes = f.readAll();
+        } else {
+            ext = QStringLiteral("png");
+            contentType = QStringLiteral("image/png");
+            QFile f(imagePath);
+            if (QFileInfo(imagePath).suffix().compare(QStringLiteral("png"), Qt::CaseInsensitive) == 0 && f.open(QIODevice::ReadOnly)) {
+                imgBytes = f.readAll();
+            } else {
+                QBuffer buf(&imgBytes);
+                buf.open(QIODevice::WriteOnly);
+                img.save(&buf, "PNG");
+            }
+        }
+        if (imgBytes.isEmpty()) {
+            errOut = QStringLiteral("Пустой файл изображения: %1").arg(imagePath);
+            return false;
+        }
+
+        const QString mediaDir = workDir + QStringLiteral("/word/media");
+        QDir().mkpath(mediaDir);
+        int seq = 1;
+        QString relTarget;
+        do {
+            relTarget = QStringLiteral("media/image_ai_%1.%2").arg(seq++).arg(ext);
+        } while (QFileInfo::exists(workDir + QStringLiteral("/word/") + relTarget));
+
+        QFile outF(workDir + QStringLiteral("/word/") + relTarget);
+        if (!outF.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            errOut = QStringLiteral("Не удалось записать изображение в пакет: %1").arg(relTarget);
+            return false;
+        }
+        outF.write(imgBytes);
+        outF.close();
+
+        ensureContentTypeDefault(workDir, ext, contentType);
+        rIdOut = ensureRelationship(workDir + QStringLiteral("/word/_rels/document.xml.rels"),
+                                    QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"),
+                                    relTarget);
+        mediaFileOut = relTarget;
+
+        const double maxW = isLandscape ? 240.0 : 155.0;
+        const double aspect = static_cast<double>(img.height()) / static_cast<double>(qMax(1, img.width()));
+        double wMm = reqWidthMm > 0.0 ? qMin(reqWidthMm, maxW) : qMin(maxW, qMax(40.0, img.width() * 25.4 / 96.0));
+        double hMm = reqHeightMm > 0.0 ? reqHeightMm : (wMm * aspect);
+        if (hMm > 220.0) {
+            const double scale = 220.0 / hMm;
+            hMm = 220.0;
+            wMm *= scale;
+        }
+        cxEmuOut = qMax<qint64>(360000, qRound64(wMm * 36000.0));
+        cyEmuOut = qMax<qint64>(360000, qRound64(hMm * 36000.0));
+        return true;
+    };
+
+    const QJsonArray insertImages = asArrayOrSingleObject(args.value(QStringLiteral("insert_image")));
+    if (!insertImages.isEmpty()) {
+        AiOoxmlIdAllocator idAlloc;
+        idAlloc.scanWorkDir(workDir);
+        idAlloc.scanDom(docDom, QStringLiteral("word/document.xml"));
+        for (const QJsonValue &iv : insertImages) {
+            const QJsonObject io = iv.toObject();
+            const QString imgPath = io.value(QStringLiteral("image_path")).toString(io.value(QStringLiteral("path")).toString()).trimmed();
+            QString rId, mediaTarget, imgErr;
+            qint64 cx = 0, cy = 0;
+            if (!registerImageInPackage(imgPath,
+                                        io.value(QStringLiteral("width_mm")).toDouble(0.0),
+                                        io.value(QStringLiteral("height_mm")).toDouble(0.0),
+                                        rId, cx, cy, mediaTarget, imgErr)) {
+                stats.warnings.append(QStringLiteral("insert_image: ") + imgErr);
+                continue;
+            }
+            const qint64 docPrId = idAlloc.nextDrawingId();
+            const QString picName = QFileInfo(mediaTarget).fileName();
+            const QString align = normParaAlign(io.value(QStringLiteral("align")).toString(QStringLiteral("center")));
+            const QString drawingXml = QStringLiteral(
+                "<w:p xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" "
+                "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+                "xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" "
+                "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+                "xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
+                "<w:pPr><w:jc w:val=\"%1\"/><w:spacing w:before=\"120\" w:after=\"120\"/></w:pPr>"
+                "<w:r><w:drawing>"
+                "<wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">"
+                "<wp:extent cx=\"%2\" cy=\"%3\"/>"
+                "<wp:docPr id=\"%4\" name=\"%5\"/>"
+                "<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect=\"1\"/></wp:cNvGraphicFramePr>"
+                "<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
+                "<pic:pic>"
+                "<pic:nvPicPr><pic:cNvPr id=\"%4\" name=\"%5\"/><pic:cNvPicPr/></pic:nvPicPr>"
+                "<pic:blipFill><a:blip r:embed=\"%6\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>"
+                "<pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"%2\" cy=\"%3\"/></a:xfrm>"
+                "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr>"
+                "</pic:pic></a:graphicData></a:graphic>"
+                "</wp:inline></w:drawing></w:r></w:p>")
+                .arg(align).arg(cx).arg(cy).arg(docPrId).arg(picName.toHtmlEscaped(), rId);
+            QDomDocument frag;
+            if (!frag.setContent(drawingXml)) {
+                stats.warnings.append(QStringLiteral("insert_image: ошибка формирования XML рисунка."));
+                continue;
+            }
+            const QDomElement anchor = resolveInsertionAnchor(io);
+            QDomNode importedImgP = docDom.importNode(frag.documentElement(), true);
+            if (!anchor.isNull()) body.insertBefore(importedImgP, anchor);
+            else body.appendChild(importedImgP);
+
+            const QString caption = io.value(QStringLiteral("caption")).toString().trimmed();
+            if (!caption.isEmpty()) {
+                QDomElement capP = docDom.createElement(QStringLiteral("w:p"));
+                QDomElement capPPr = docDom.createElement(QStringLiteral("w:pPr"));
+                QDomElement capJc = docDom.createElement(QStringLiteral("w:jc"));
+                capJc.setAttribute(QStringLiteral("w:val"), QStringLiteral("center"));
+                capPPr.appendChild(capJc);
+                capP.appendChild(capPPr);
+                QDomElement capR = docDom.createElement(QStringLiteral("w:r"));
+                QDomElement capRPr = docDom.createElement(QStringLiteral("w:rPr"));
+                capRPr.appendChild(docDom.createElement(QStringLiteral("w:i")));
+                capR.appendChild(capRPr);
+                QDomElement capT = docDom.createElement(QStringLiteral("w:t"));
+                capT.appendChild(docDom.createTextNode(caption));
+                capR.appendChild(capT);
+                capP.appendChild(capR);
+                if (!anchor.isNull()) body.insertBefore(capP, anchor);
+                else body.appendChild(capP);
+            }
+            stats.insertionsApplied++;
+        }
+    }
+
+    const QJsonArray replaceImages = asArrayOrSingleObject(args.value(QStringLiteral("replace_image")));
+    if (!replaceImages.isEmpty()) {
+        const QDomNodeList drawings = docDom.elementsByTagName(QStringLiteral("w:drawing"));
+        for (const QJsonValue &rv : replaceImages) {
+            const QJsonObject ro = rv.toObject();
+            const QString imgPath = ro.value(QStringLiteral("image_path")).toString(ro.value(QStringLiteral("path")).toString()).trimmed();
+            const int imgIdx = ro.value(QStringLiteral("image_index")).toInt(0);
+            const QString matchRelId = ro.value(QStringLiteral("rel_id")).toString().trimmed();
+            QDomElement targetDrawing;
+            if (!matchRelId.isEmpty()) {
+                for (int i = 0; i < drawings.count(); ++i) {
+                    const QDomElement d = drawings.at(i).toElement();
+                    const QDomNodeList blips = d.elementsByTagName(QStringLiteral("a:blip"));
+                    for (int b = 0; b < blips.count(); ++b) {
+                        if (blips.at(b).toElement().attribute(QStringLiteral("r:embed")) == matchRelId) {
+                            targetDrawing = d;
+                            break;
+                        }
+                    }
+                    if (!targetDrawing.isNull()) break;
+                }
+            } else if (imgIdx >= 0 && imgIdx < drawings.count()) {
+                targetDrawing = drawings.at(imgIdx).toElement();
+            }
+            if (targetDrawing.isNull()) {
+                stats.warnings.append(QStringLiteral("replace_image: целевое изображение (index=%1, rel_id='%2') не найдено.")
+                                          .arg(imgIdx).arg(matchRelId));
+                continue;
+            }
+            QString rId, mediaTarget, imgErr;
+            qint64 cx = 0, cy = 0;
+            if (!registerImageInPackage(imgPath,
+                                        ro.value(QStringLiteral("width_mm")).toDouble(0.0),
+                                        ro.value(QStringLiteral("height_mm")).toDouble(0.0),
+                                        rId, cx, cy, mediaTarget, imgErr)) {
+                stats.warnings.append(QStringLiteral("replace_image: ") + imgErr);
+                continue;
+            }
+            const QDomNodeList blips = targetDrawing.elementsByTagName(QStringLiteral("a:blip"));
+            for (int b = 0; b < blips.count(); ++b) {
+                blips.at(b).toElement().setAttribute(QStringLiteral("r:embed"), rId);
+            }
+            if (ro.contains(QStringLiteral("width_mm")) || ro.contains(QStringLiteral("height_mm"))) {
+                const QDomNodeList exts = targetDrawing.elementsByTagName(QStringLiteral("wp:extent"));
+                for (int e = 0; e < exts.count(); ++e) {
+                    exts.at(e).toElement().setAttribute(QStringLiteral("cx"), QString::number(cx));
+                    exts.at(e).toElement().setAttribute(QStringLiteral("cy"), QString::number(cy));
+                }
+                const QDomNodeList aExts = targetDrawing.elementsByTagName(QStringLiteral("a:ext"));
+                for (int e = 0; e < aExts.count(); ++e) {
+                    aExts.at(e).toElement().setAttribute(QStringLiteral("cx"), QString::number(cx));
+                    aExts.at(e).toElement().setAttribute(QStringLiteral("cy"), QString::number(cy));
+                }
+            }
+            stats.insertionsApplied++;
+        }
+    }
+
+    // 16. S2-05: Native editable Word OMML formulas (<m:oMathPara>/<m:oMath>) from LaTeX/engineering expressions
+    QJsonArray formulaSpecs = asArrayOrSingleObject(args.value(QStringLiteral("insert_formulas")));
+    if (formulaSpecs.isEmpty()) {
+        formulaSpecs = asArrayOrSingleObject(args.value(QStringLiteral("insert_formula")));
+    }
+    if (!formulaSpecs.isEmpty()) {
+        for (const QJsonValue &fv : formulaSpecs) {
+            const QJsonObject fo = fv.toObject();
+            const QString expr = fo.value(QStringLiteral("latex")).toString(
+                fo.value(QStringLiteral("expr")).toString(
+                    fo.value(QStringLiteral("formula")).toString())).trimmed();
+            if (expr.isEmpty()) {
+                stats.warnings.append(QStringLiteral("insert_formulas: пустое выражение формулы (latex/expr)."));
+                continue;
+            }
+            const bool displayBlock = fo.value(QStringLiteral("display")).toBool(true);
+            QDomElement formulaP = docDom.createElement(QStringLiteral("w:p"));
+            QDomElement fPPr = docDom.createElement(QStringLiteral("w:pPr"));
+            QDomElement fJc = docDom.createElement(QStringLiteral("w:jc"));
+            fJc.setAttribute(QStringLiteral("w:val"), displayBlock ? QStringLiteral("center") : QStringLiteral("left"));
+            fPPr.appendChild(fJc);
+            formulaP.appendChild(fPPr);
+
+            const QString prefixText = fo.value(QStringLiteral("prefix")).toString();
+            if (!prefixText.isEmpty()) {
+                QDomElement pr = docDom.createElement(QStringLiteral("w:r"));
+                QDomElement pt = docDom.createElement(QStringLiteral("w:t"));
+                pt.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
+                pt.appendChild(docDom.createTextNode(prefixText));
+                pr.appendChild(pt);
+                formulaP.appendChild(pr);
+            }
+
+            QDomElement ommlEl = AiWordStructureEditor::buildOmmlMathFromLatex(docDom, expr, displayBlock);
+            formulaP.appendChild(ommlEl);
+
+            const QString eqNum = fo.value(QStringLiteral("number")).toString().trimmed();
+            if (!eqNum.isEmpty()) {
+                QDomElement nr = docDom.createElement(QStringLiteral("w:r"));
+                QDomElement nt = docDom.createElement(QStringLiteral("w:t"));
+                nt.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
+                nt.appendChild(docDom.createTextNode(QStringLiteral("   (%1)").arg(eqNum)));
+                nr.appendChild(nt);
+                formulaP.appendChild(nr);
+            }
+
+            const QDomElement anchor = resolveInsertionAnchor(fo);
+            if (!anchor.isNull()) body.insertBefore(formulaP, anchor);
+            else body.appendChild(formulaP);
+            stats.insertionsApplied++;
         }
     }
 }
