@@ -499,10 +499,12 @@ function Test-AiCoreConfiguration {
     Run-MandatoryQTest -StepName "${prefix}_qtest_wave3" -Executable $wave3Program -LogPath $wave3Log -RequiredSlots $wave3Slots
 
     $wave4Slots = @(
-        'testS201RunnerVisionImagesCotRecoveryAndDeliveryReason'
+        'testS201RunnerVisionImagesCotRecoveryAndDeliveryReason',
+        'testS202OverlayConsolidatedStagedChangesAndNoOpFilter'
     )
     if ($Ui -eq 'ON') {
         $wave4Slots += 'testS201LiveChatDefaultCoreRunnerDelegateQuotaAndHonesty'
+        $wave4Slots += 'testS202PlanStagingConsolidationLocalAndEdmsHostProvider'
     }
     $wave4Log = Join-Path $logs "${BuildDir}_wave4.txt"
     $wave4Program = Join-Path $build 'bin\Release\AiCoreWave4Tests.exe'

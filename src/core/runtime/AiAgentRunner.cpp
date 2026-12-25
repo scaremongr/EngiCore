@@ -1772,7 +1772,8 @@ void AiAgentRunner::finishExecutedToolRecord(const AiToolCall &tc,
 
 bool AiAgentRunner::tryExecuteParallelReadBatch(const QList<AiToolCall> &calls, const QString &stepId)
 {
-    if (!mConfig.enableParallelReads || calls.size() < 2 || !mDeps.toolService || mDeps.toolInterceptor || mDeps.loopGuard) {
+    if (!mConfig.enableParallelReads || calls.size() < 2 || !mDeps.toolService ||
+        (mDeps.toolInterceptor && !mDeps.toolInterceptorOnlyForWrites) || mDeps.loopGuard) {
         return false;
     }
 

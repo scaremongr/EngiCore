@@ -371,8 +371,33 @@ QList<AiDiffRow> AiPlanReviewDialog::buildDiffRows(const AiStagedAction &action)
         const QString target = tool == QLatin1String("save_local_file")
             ? a.value(QStringLiteral("target_path")).toString().trimmed()
             : a.value(QStringLiteral("output_path")).toString().trimmed();
-        addRow(QStringLiteral("Целевой файл в рабочей папке"), QStringLiteral("—"),
-               QDir::toNativeSeparators(target.isEmpty() ? draft : target), AiDiffRow::Kind::Added);
+        const bool existedBefore = a.value(QStringLiteral("existed_before")).toBool(
+            !target.isEmpty() && QFileInfo::exists(target));
+        const int revCount = a.value(QStringLiteral("revision_count")).toInt(1);
+        const QString origSha = a.value(QStringLiteral("original_sha256")).toString().left(12);
+        const QString draftSha = a.value(QStringLiteral("draft_sha256")).toString().left(12);
+        addRow(QStringLiteral("Целевой файл в рабочей папке"),
+               existedBefore ? QStringLiteral("Существующий файл") : QStringLiteral("Отсутствует (новый)"),
+               QDir::toNativeSeparators(target.isEmpty() ? draft : target),
+               existedBefore ? AiDiffRow::Kind::Changed : AiDiffRow::Kind::Added);
+        if (revCount > 1 || !draftSha.isEmpty()) {
+            QStringList toolHist;
+            for (const QJsonValue &tv : a.value(QStringLiteral("tool_history")).toArray()) {
+                toolHist << tv.toString();
+            }
+            const QString beforeDesc = existedBefore
+                ? QStringLiteral("SHA-256: %1… (%2 Б)")
+                      .arg(origSha.isEmpty() ? QStringLiteral("—") : origSha)
+                      .arg(static_cast<qint64>(a.value(QStringLiteral("original_size_bytes")).toDouble(0)))
+                : QStringLiteral("—");
+            const QString afterDesc = QStringLiteral("SHA-256: %1… (%2 Б · правок за ход: %3%4)")
+                                          .arg(draftSha.isEmpty() ? QStringLiteral("—") : draftSha)
+                                          .arg(static_cast<qint64>(a.value(QStringLiteral("draft_size_bytes")).toDouble(QFileInfo(draft).size())))
+                                          .arg(revCount)
+                                          .arg(toolHist.isEmpty() ? QString() : QStringLiteral(" · ") + toolHist.join(QStringLiteral(" → ")));
+            addRow(QStringLiteral("Состояние файла (Было → Стало)"), beforeDesc, afterDesc,
+                   existedBefore ? AiDiffRow::Kind::Changed : AiDiffRow::Kind::Added);
+        }
         if (!draft.isEmpty()) {
             addRow(QStringLiteral("Черновик (temp)"), QStringLiteral("—"), QDir::toNativeSeparators(draft), AiDiffRow::Kind::Info);
             QFile pf(draft);

@@ -83,6 +83,9 @@ public:
     bool isApplyingPlan() const { return mApplyingPlan; }
     int busyElapsedSeconds() const { return (isBusy() && mBusyElapsed.isValid()) ? static_cast<int>(mBusyElapsed.elapsed() / 1000) : 0; }
     int stagedActionsCount() const { return mStagedActions.size(); }
+    const QList<AiStagedAction> &stagedActions() const { return mStagedActions; }
+    void approveStagedActions(const QList<int> &indices) { applyStagedActions(indices); }
+    void discardAllStagedActions() { onDiscardPlanClicked(); }
     bool isWaitingUserChoice() const;
     bool hasUnreadUpdate() const { return mHasUnreadUpdate; }
     bool hasLastError() const { return mHasLastError; }
@@ -310,6 +313,7 @@ private:
     void finishStagedActionStep(int idx, const AiStagedAction &act, const QJsonObject &res);
     void finalizePlanApply();
     QJsonObject handleToolInPlanMode(const AiToolCall &tc, const AiToolExecutionContext &accessCtx);
+    void syncOverlayDraftsToStagedActions();
     static QString describeAction(const QString &toolName, const QJsonObject &args);
     static QString formatPlotLabel(int plotId, const QJsonObject &fallbackObj = QJsonObject());
     static QString formatProjectLabel(int projectId, const QJsonObject &fallbackObj = QJsonObject());

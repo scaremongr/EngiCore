@@ -147,8 +147,10 @@ class tst_AiWave4Product : public QObject
 
 private slots:
     void testS201RunnerVisionImagesCotRecoveryAndDeliveryReason();
+    void testS202OverlayConsolidatedStagedChangesAndNoOpFilter();
 #ifdef AICORE_HAS_UI
     void testS201LiveChatDefaultCoreRunnerDelegateQuotaAndHonesty();
+    void testS202PlanStagingConsolidationLocalAndEdmsHostProvider();
 #endif
 };
 
@@ -422,6 +424,318 @@ void tst_AiWave4Product::testS201LiveChatDefaultCoreRunnerDelegateQuotaAndHonest
         QCOMPARE(cotPane.coreAgentRunner()->state(), AiAgentRunState::Completed);
         QVERIFY(cotPane.coreAgentRunner()->cotLoopRecoveryCount() >= 1);
         QCOMPARE(cotPane.lastDeliveryStatus(), AiRunDeliveryStatus::Answer);
+    }
+}
+#endif
+
+void tst_AiWave4Product::testS202OverlayConsolidatedStagedChangesAndNoOpFilter()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ws = tmp.path();
+    const QString existingPath = QDir(ws).filePath(QStringLiteral("existing.txt"));
+    {
+        QFile f(existingPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("v0_initial");
+    }
+
+    AiAgentService svc;
+    AiWorkspaceOverlay overlay;
+    overlay.configure(AiWorkspaceOverlayMode::PlanStaging, {ws});
+
+    AiToolExecutionContext ctx = AiToolExecutionContext::makeInteractiveChat(0 /*PlanStaging*/, {ws}, false);
+    const QString targetPath = QDir(ws).filePath(QStringLiteral("01_AR/PlanNotes.txt"));
+
+    // Create + edit twice in one turn -> must consolidate to 1 staged change with revision == 3
+    for (int i = 1; i <= 3; ++i) {
+        const QJsonObject res = overlay.executeTool(
+            svc, QStringLiteral("write_workspace_file"),
+            QJsonObject{
+                {QStringLiteral("file_path"), targetPath},
+                {QStringLiteral("content"), QStringLiteral("Revision %1 content").arg(i)}
+            },
+            ctx);
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(res).toJson(QJsonDocument::Compact))));
+    }
+    QVERIFY(!QFileInfo::exists(targetPath));
+
+    // Modify existing.txt then revert back to original content -> net no-op
+    QVERIFY(overlay.executeTool(
+        svc, QStringLiteral("write_workspace_file"),
+        QJsonObject{{QStringLiteral("file_path"), existingPath}, {QStringLiteral("content"), QStringLiteral("v1_changed")}},
+        ctx).value(QStringLiteral("ok")).toBool());
+    QVERIFY(overlay.executeTool(
+        svc, QStringLiteral("write_workspace_file"),
+        QJsonObject{{QStringLiteral("file_path"), existingPath}, {QStringLiteral("content"), QStringLiteral("v0_initial")}},
+        ctx).value(QStringLiteral("ok")).toBool());
+
+    const QList<AiWorkspaceDraftEntry> consolidated = overlay.consolidatedStagedChanges(false);
+    QCOMPARE(consolidated.size(), 1);
+    QCOMPARE(consolidated.first().revision, 3);
+    QCOMPARE(consolidated.first().existedOnDiskBefore, false);
+    QCOMPARE(consolidated.first().toolHistory.size(), 3);
+    QCOMPARE(consolidated.first().initialSourceToolName, QStringLiteral("write_workspace_file"));
+
+    const QList<AiWorkspaceDraftEntry> withNoOps = overlay.consolidatedStagedChanges(true);
+    QCOMPARE(withNoOps.size(), 2);
+
+    // Apply atomically to disk -> targetPath now holds revision 3
+    QString err;
+    QVERIFY2(overlay.applyTargetToDisk(targetPath, &err), qPrintable(err));
+    QFile rf(targetPath);
+    QVERIFY(rf.open(QIODevice::ReadOnly));
+    QCOMPARE(QString::fromUtf8(rf.readAll()), QStringLiteral("Revision 3 content"));
+    rf.close();
+
+    // Rollback deletes newly created file
+    QVERIFY2(overlay.rollbackApplied(&err), qPrintable(err));
+    QVERIFY(!QFileInfo::exists(targetPath));
+}
+
+#ifdef AICORE_HAS_UI
+namespace {
+
+class MockEdmsHostBridge final : public IAiHostBridge
+{
+public:
+    bool buildHostPlanDiffRows(const QString &toolName,
+                               const QJsonObject &args,
+                               QList<AiHostDiffRow> &rowsOut) const override
+    {
+        if (toolName != QLatin1String("edms_update_document_card")) {
+            return false;
+        }
+        AiHostDiffRow r1;
+        r1.field = QStringLiteral("СЭД Документ (plot_id)");
+        r1.oldValue = QStringLiteral("#%1").arg(args.value(QStringLiteral("plot_id")).toInt());
+        r1.newValue = QStringLiteral("#%1").arg(args.value(QStringLiteral("plot_id")).toInt());
+        r1.kind = AiHostDiffRow::Kind::Info;
+        AiHostDiffRow r2;
+        r2.field = QStringLiteral("Статус согласования");
+        r2.oldValue = QStringLiteral("Черновик");
+        r2.newValue = args.value(QStringLiteral("status")).toString();
+        r2.kind = AiHostDiffRow::Kind::Changed;
+        rowsOut << r1 << r2;
+        return true;
+    }
+};
+
+class MockEdmsToolProvider final : public IAiToolProvider
+{
+public:
+    int executedCount = 0;
+    QJsonObject lastExecutedArgs;
+
+    QString providerId() const override { return QStringLiteral("wave4_edms_mock"); }
+    QSet<QString> coreToolNames() const override { return {QStringLiteral("edms_update_document_card")}; }
+    QHash<QString, QSet<QString>> toolGroups() const override
+    {
+        return {{QStringLiteral("edms_docs"), {QStringLiteral("edms_update_document_card")}}};
+    }
+    QJsonArray toolDefinitions() const override
+    {
+        return QJsonArray{
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("edms_update_document_card")},
+                {QStringLiteral("description"), QStringLiteral("Updates EDMS document card status by plot_id.")},
+                {QStringLiteral("readOnly"), false},
+                {QStringLiteral("category"), QStringLiteral("host")},
+                {QStringLiteral("inputSchema"), QJsonObject{
+                    {QStringLiteral("type"), QStringLiteral("object")},
+                    {QStringLiteral("properties"), QJsonObject{
+                        {QStringLiteral("plot_id"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}}},
+                        {QStringLiteral("status"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}}
+                    }},
+                    {QStringLiteral("required"), QJsonArray{QStringLiteral("plot_id"), QStringLiteral("status")}}
+                }}
+            }
+        };
+    }
+    bool handlesTool(const QString &toolName) const override
+    {
+        return toolName == QLatin1String("edms_update_document_card");
+    }
+    QJsonObject executeTool(const QString &toolName, const QJsonObject &arguments) override
+    {
+        if (toolName != QLatin1String("edms_update_document_card")) {
+            return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("unknown")}};
+        }
+        ++executedCount;
+        lastExecutedArgs = arguments;
+        return QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("result"), QJsonObject{
+                {QStringLiteral("updated"), true},
+                {QStringLiteral("plot_id"), arguments.value(QStringLiteral("plot_id")).toInt()},
+                {QStringLiteral("status"), arguments.value(QStringLiteral("status")).toString()}
+            }}
+        };
+    }
+};
+
+} // namespace
+
+void tst_AiWave4Product::testS202PlanStagingConsolidationLocalAndEdmsHostProvider()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ws = tmp.path();
+
+    MockEdmsHostBridge edmsHost;
+    MockEdmsToolProvider edmsProvider;
+    AiHostRegistry::setHost(&edmsHost);
+    AiHostRegistry::registerToolProvider(&edmsProvider);
+    auto cleanupHost = qScopeGuard([&]() {
+        AiHostRegistry::unregisterToolProvider(&edmsProvider);
+        AiHostRegistry::setHost(nullptr);
+    });
+
+    AiAgentService svc;
+    AiProviderProfile prof;
+    prof.id = QStringLiteral("s202_plan_mock");
+    prof.provider = AiProviderType::Ollama;
+    prof.baseUrl = QStringLiteral("http://localhost:11434/v1");
+    prof.model = QStringLiteral("mock");
+    AiSettingsData settings;
+    settings.profiles = {prof};
+    settings.activeProfileIndex = 0;
+
+    // 1. Multi-step local folder writes + repeated EDMS write in PlanStaging via AiAgentRunner:
+    //    - 3 local writes to the same file -> consolidated into 1 save_local_file card
+    //    - 2 EDMS writes to plot_id=42 -> consolidated into 1 edms_update_document_card card
+    //    - ZERO disk writes and ZERO EDMS executions before Approve!
+    const QString localTarget = QDir(ws).filePath(QStringLiteral("01_AR/SheetNotes.txt"));
+    {
+        AiChatSessionPane pane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+        pane.attachLocalFolders({ws});
+
+        int step = 0;
+        pane.llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++step;
+                if (step == 1) {
+                    deliver(makeToolResponse(QStringLiteral("loc_1"), QStringLiteral("write_workspace_file"), QJsonObject{
+                        {QStringLiteral("file_path"), localTarget},
+                        {QStringLiteral("content"), QStringLiteral("Draft v1")}
+                    }));
+                } else if (step == 2) {
+                    deliver(makeToolResponse(QStringLiteral("loc_2"), QStringLiteral("write_workspace_file"), QJsonObject{
+                        {QStringLiteral("file_path"), localTarget},
+                        {QStringLiteral("content"), QStringLiteral("Draft v2")}
+                    }));
+                } else if (step == 3) {
+                    deliver(makeToolResponse(QStringLiteral("loc_3"), QStringLiteral("write_workspace_file"), QJsonObject{
+                        {QStringLiteral("file_path"), localTarget},
+                        {QStringLiteral("content"), QStringLiteral("Draft v3 FINAL")}
+                    }));
+                } else if (step == 4) {
+                    deliver(makeToolResponse(QStringLiteral("edms_1"), QStringLiteral("edms_update_document_card"), QJsonObject{
+                        {QStringLiteral("plot_id"), 42},
+                        {QStringLiteral("status"), QStringLiteral("В работе")}
+                    }));
+                } else if (step == 5) {
+                    deliver(makeToolResponse(QStringLiteral("edms_2"), QStringLiteral("edms_update_document_card"), QJsonObject{
+                        {QStringLiteral("plot_id"), 42},
+                        {QStringLiteral("status"), QStringLiteral("На согласовании")}
+                    }));
+                } else {
+                    deliver(makeTextResponse(QStringLiteral("План изменений подготовлен и ждёт утверждения.")));
+                }
+            });
+
+        pane.submitPromptText(QStringLiteral("Подготовь файл и обнови карточку документа в СЭД"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane.isBusy(), 15000);
+
+        // Neither disk nor EDMS was mutated before Approve!
+        QVERIFY(!QFileInfo::exists(localTarget));
+        QCOMPARE(edmsProvider.executedCount, 0);
+        QCOMPARE(pane.lastDeliveryStatus(), AiRunDeliveryStatus::Draft);
+
+        // Consolidated into exactly 2 cards: 1 local file (rev 3) + 1 EDMS card (plot_id=42 final status)
+        QCOMPARE(pane.stagedActionsCount(), 2);
+        const QList<AiStagedAction> actions = pane.stagedActions();
+        const AiStagedAction *localCard = nullptr;
+        const AiStagedAction *edmsCard = nullptr;
+        for (const AiStagedAction &act : actions) {
+            if (act.toolName == QLatin1String("save_local_file")) localCard = &act;
+            if (act.toolName == QLatin1String("edms_update_document_card")) edmsCard = &act;
+        }
+        QVERIFY(localCard != nullptr);
+        QVERIFY(edmsCard != nullptr);
+        QCOMPARE(localCard->arguments.value(QStringLiteral("revision_count")).toInt(), 3);
+        QCOMPARE(edmsCard->arguments.value(QStringLiteral("status")).toString(), QStringLiteral("На согласовании"));
+
+        // Verify AiPlanReviewDialog::buildDiffRows renders both local revision summary and host buildHostPlanDiffRows
+        const QList<AiDiffRow> localRows = AiPlanReviewDialog::buildDiffRows(*localCard);
+        bool sawRev3 = false;
+        for (const AiDiffRow &dr : localRows) {
+            if (dr.newValue.contains(QStringLiteral("правок за ход: 3"))) sawRev3 = true;
+        }
+        QVERIFY2(sawRev3, "Local card diff must show consolidated revision count");
+
+        const QList<AiDiffRow> hostRows = AiPlanReviewDialog::buildDiffRows(*edmsCard);
+        QCOMPARE(hostRows.size(), 2);
+        QCOMPARE(hostRows.at(1).field, QStringLiteral("Статус согласования"));
+        QCOMPARE(hostRows.at(1).newValue, QStringLiteral("На согласовании"));
+
+        // Approve all -> atomic disk commit + EDMS execution
+        pane.approveStagedActions({0, 1});
+        QTRY_VERIFY_WITH_TIMEOUT(!pane.isApplyingPlan(), 15000);
+        QCOMPARE(pane.stagedActionsCount(), 0);
+        QCOMPARE(edmsProvider.executedCount, 1);
+        QCOMPARE(edmsProvider.lastExecutedArgs.value(QStringLiteral("status")).toString(), QStringLiteral("На согласовании"));
+        QFile lf(localTarget);
+        QVERIFY(lf.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(lf.readAll()), QStringLiteral("Draft v3 FINAL"));
+    }
+
+    // 2. Discard clears both overlay drafts (removing sandbox file) and staged EDMS card with zero side effects
+    {
+        const QString discardTarget = QDir(ws).filePath(QStringLiteral("01_AR/DiscardMe.txt"));
+        AiChatSessionPane pane(&svc, nullptr, settings, false, AiExecutionMode::PlanStaging);
+        pane.attachLocalFolders({ws});
+
+        int step = 0;
+        pane.llmClient()->setChatTransportOverride(
+            [&](const AiProviderProfile &, const QJsonArray &, const QJsonArray &, const AiChatOptions &,
+                std::function<void(const AiLlmResponse &)> deliver) {
+                ++step;
+                if (step == 1) {
+                    deliver(makeToolResponse(QStringLiteral("d_loc"), QStringLiteral("write_workspace_file"), QJsonObject{
+                        {QStringLiteral("file_path"), discardTarget},
+                        {QStringLiteral("content"), QStringLiteral("Should be discarded")}
+                    }));
+                } else if (step == 2) {
+                    deliver(makeToolResponse(QStringLiteral("d_edms"), QStringLiteral("edms_update_document_card"), QJsonObject{
+                        {QStringLiteral("plot_id"), 99},
+                        {QStringLiteral("status"), QStringLiteral("Отклонено")}
+                    }));
+                } else {
+                    deliver(makeTextResponse(QStringLiteral("Черновик готов.")));
+                }
+            });
+
+        pane.submitPromptText(QStringLiteral("Создай черновик для отклонения"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane.isBusy(), 15000);
+        QCOMPARE(pane.stagedActionsCount(), 2);
+
+        QString sandboxDraftPath;
+        for (const AiStagedAction &act : pane.stagedActions()) {
+            if (act.toolName == QLatin1String("save_local_file")) {
+                sandboxDraftPath = act.previewFilePath;
+            }
+        }
+        QVERIFY(!sandboxDraftPath.isEmpty());
+        QVERIFY(QFileInfo::exists(sandboxDraftPath));
+
+        pane.discardAllStagedActions();
+        QCOMPARE(pane.stagedActionsCount(), 0);
+        QVERIFY(!QFileInfo::exists(discardTarget));
+        QVERIFY(!QFileInfo::exists(sandboxDraftPath));
+        QCOMPARE(edmsProvider.executedCount, 1); // unchanged from earlier approve!
     }
 }
 #endif
