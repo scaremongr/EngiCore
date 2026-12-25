@@ -2,6 +2,7 @@
 
 #include "AiOfficeConversionAdapter.h"
 #include "AiOoxmlPackage.h"
+#include "AiPdfDocumentReader.h"
 #include "AiToolCancellation.h"
 
 #include <QCryptographicHash>
@@ -11,7 +12,6 @@
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QLibrary>
 #include <QPageLayout>
 #include <QPageSize>
 #include <QPainter>
@@ -163,14 +163,7 @@ bool AiVolumeReleaseAssembler::assembleVolume(const AiVolumeReleaseRequest &req,
         return false;
     }
 
-#ifdef _DEBUG
-    const QString pdfDllName = QStringLiteral("Qt6Pdfd");
-#else
-    const QString pdfDllName = QStringLiteral("Qt6Pdf");
-#endif
-    QLibrary pdfLib(pdfDllName);
-    if (!pdfLib.load()) {
-        resOut.error = QStringLiteral("Для сборки PDF-тома требуется библиотека %1.dll.").arg(pdfDllName);
+    if (!AiPdfDocumentReader::ensurePdfRuntime(&resOut.error)) {
         return false;
     }
 

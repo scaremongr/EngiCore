@@ -1,0 +1,374 @@
+#include <QCoreApplication>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QFont>
+#include <QGuiApplication>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QPageLayout>
+#include <QPageSize>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPdfDocument>
+#include <QPdfWriter>
+#include <QTemporaryDir>
+#include <QtTest/QtTest>
+#include <functional>
+
+#include "AiCadOfficeEngine.h"
+#include "AiHostBridge.h"
+#include "documents/AiPdfDocumentReader.h"
+
+// Wave 4 Stream 5: PDF intelligence, vector PDF -> DXF, Excel and volume deliverables.
+// Every input is synthesized here; no external files, OCR or MS Office are needed.
+
+namespace {
+
+/// Draws one or more pages in millimetres with a top-left origin.
+class MmPdf
+{
+public:
+    MmPdf(const QString &path, const QSizeF &sizeMm) : mWriter(path)
+    {
+        mWriter.setResolution(600);
+        setPage(sizeMm);
+        mPainter.begin(&mWriter);
+        applyScale();
+    }
+    ~MmPdf() { mPainter.end(); }
+
+    void newPage(const QSizeF &sizeMm)
+    {
+        setPage(sizeMm);
+        mWriter.newPage();
+        applyScale();
+    }
+    void line(double x1, double y1, double x2, double y2, double w = 0.25, const QColor &c = Qt::black)
+    {
+        mPainter.setPen(QPen(c, w));
+        mPainter.drawLine(QPointF(x1, y1), QPointF(x2, y2));
+    }
+    void rect(double x, double y, double w, double h, double pen = 0.25)
+    {
+        mPainter.setPen(QPen(Qt::black, pen));
+        mPainter.setBrush(Qt::NoBrush);
+        mPainter.drawRect(QRectF(x, y, w, h));
+    }
+    void text(double x, double baselineY, const QString &s, double sizeMm = 3.0)
+    {
+        // The font is set in device pixels, so the millimetre scale is lifted while drawing.
+        const double k = 600.0 / 25.4;
+        mPainter.save();
+        mPainter.resetTransform();
+        QFont f(QStringLiteral("DejaVu Sans"));
+        f.setPixelSize(qRound(sizeMm * 1.35 * k));
+        mPainter.setFont(f);
+        mPainter.setPen(Qt::black);
+        mPainter.drawText(QPointF(x * k, baselineY * k), s);
+        mPainter.restore();
+    }
+    QPainter &painter() { return mPainter; }
+
+private:
+    void setPage(const QSizeF &mm)
+    {
+        const bool land = mm.width() > mm.height();
+        const QSizeF portrait = land ? mm.transposed() : mm;
+        mWriter.setPageLayout(QPageLayout(QPageSize(portrait, QPageSize::Millimeter, QString(), QPageSize::ExactMatch),
+                                          land ? QPageLayout::Landscape : QPageLayout::Portrait, QMarginsF()));
+    }
+    void applyScale()
+    {
+        mPainter.resetTransform();
+        mPainter.scale(600.0 / 25.4, 600.0 / 25.4);
+    }
+    QPdfWriter mWriter;
+    QPainter mPainter;
+};
+
+/// Writes a minimal PDF from raw objects (object 1 must be the catalog).
+bool writeRawPdf(const QString &path, const QList<QByteArray> &objects)
+{
+    QByteArray pdf("%PDF-1.4\n");
+    QList<qint64> offsets;
+    for (int i = 0; i < objects.size(); ++i) {
+        offsets << pdf.size();
+        pdf += QByteArray::number(i + 1) + " 0 obj\n" + objects.at(i) + "\nendobj\n";
+    }
+    const qint64 xref = pdf.size();
+    pdf += "xref\n0 " + QByteArray::number(objects.size() + 1) + "\n0000000000 65535 f \n";
+    for (qint64 o : offsets) pdf += QByteArray::number(o).rightJustified(10, '0') + " 00000 n \n";
+    pdf += "trailer\n<< /Size " + QByteArray::number(objects.size() + 1) + " /Root 1 0 R >>\nstartxref\n" +
+           QByteArray::number(xref) + "\n%%EOF\n";
+    QFile f(path);
+    return f.open(QIODevice::WriteOnly) && f.write(pdf) == pdf.size();
+}
+
+QByteArray streamObj(const QByteArray &body, const QByteArray &dict = {})
+{
+    return "<< " + dict + " /Length " + QByteArray::number(body.size()) + " >>\nstream\n" + body + "\nendstream";
+}
+
+QString compact(const QJsonValue &v)
+{
+    return QString::fromUtf8(v.isArray() ? QJsonDocument(v.toArray()).toJson(QJsonDocument::Compact)
+                                         : QJsonDocument(v.toObject()).toJson(QJsonDocument::Compact));
+}
+
+QJsonObject readPage(const QString &path, int page = 1)
+{
+    AiPdfReadRequest req;
+    req.filePath = path;
+    req.pageRange = QString::number(page);
+    req.enableOcr = false;
+    AiPdfReadResult res;
+    if (!AiPdfDocumentReader::readPdf(req, res)) return QJsonObject{{QStringLiteral("error"), res.error}};
+    return res.pages.first().toJson();
+}
+
+QStringList rowOf(const QJsonArray &rows, const QString &firstCell)
+{
+    for (const QJsonValue &r : rows) {
+        const QStringList cells = r.toVariant().toStringList();
+        if (!cells.isEmpty() && cells.first() == firstCell) return cells;
+    }
+    return {};
+}
+
+/// GOST 2.106-like specification: centred headers over left-aligned values, empty cells.
+void drawSpecTable(MmPdf &p, double x0, double y0, bool ruled)
+{
+    const QList<double> w = {10, 60, 65, 12, 18};
+    const QList<QStringList> rows = {
+        {"Поз.", "Обозначение", "Наименование", "Кол.", "Масса"},
+        {"1", "АБВ.301.001", "Плита опорная", "1", "12.5"},
+        {"2", "", "Болт М12х40 ГОСТ 7798-70", "8", "0.05"},
+        {"3", "", "Шайба 12", "8", ""},
+        {"4", "АБВ.301.004", "Втулка", "", "0.8"},
+        {"5", "", "Гайка М12", "8", "0.02"},
+    };
+    double y = y0;
+    for (int r = 0; r < rows.size(); ++r, y += 8) {
+        double x = x0;
+        for (int c = 0; c < w.size(); ++c) {
+            const QString t = rows.at(r).at(c);
+            const double approx = t.size() * 1.9;
+            if (!t.isEmpty()) p.text(r == 0 ? x + (w.at(c) - approx) / 2 : x + 1.5, y + 5.5, t, 2.5);
+            if (ruled) p.rect(x, y, w.at(c), 8);
+            x += w.at(c);
+        }
+    }
+}
+
+void drawGostStamp(MmPdf &p, double pageW, double pageH)
+{
+    const double x = pageW - 5 - 185, y = pageH - 5 - 55;
+    p.rect(x, y, 185, 55, 0.5);
+    p.text(x + 1, y + 24, "Изм.", 1.8);
+    p.text(x + 11, y + 24, "Кол.уч", 1.8);
+    p.text(x + 22, y + 24, "Лист", 1.8);
+    p.text(x + 32, y + 24, "№ док.", 1.8);
+    p.text(x + 45, y + 24, "Подп.", 1.8);
+    p.text(x + 57, y + 24, "Дата", 1.8);
+    p.text(x + 95, y + 8, "2027-15-АР.С1", 5.0);
+    p.text(x + 70, y + 20, "Жилой дом по ул. Лесной", 2.5);
+    p.text(x + 137, y + 24, "Стадия", 1.8);
+    p.text(x + 153, y + 24, "Лист", 1.8);
+    p.text(x + 169, y + 24, "Листов", 1.8);
+    p.text(x + 141, y + 33, "Р", 2.5);
+    p.text(x + 157, y + 33, "3", 2.5);
+    p.text(x + 172, y + 33, "12", 2.5);
+    p.text(x + 137, y + 48, "ООО Проект", 2.5);
+    p.text(x + 70, y + 35, "План этажа", 2.5);
+    p.text(x + 100, y + 48, "1:100", 2.5);
+}
+
+} // namespace
+
+class tst_AiPdfExcelPro : public QObject
+{
+    Q_OBJECT
+private slots:
+    void testS501RuntimeErrorNamesHostNotVProject();
+    void testS501SpecTableKeepsEmptyCellsInTheirColumns();
+    void testS501SingleTextObjectLineSplitsIntoColumns();
+    void testS501TitleBlockGostIsoAsme();
+    void testS501DenseDrawingIsReadInSeconds();
+};
+
+void tst_AiPdfExcelPro::testS501RuntimeErrorNamesHostNotVProject()
+{
+    // The old check asked QLibrary for "Qt6Pdf", which fails without the -dev symlink even
+    // though QtPdf is already linked, and then blamed a missing file next to VProject.exe.
+    const QDir root(QFileInfo(QStringLiteral(__FILE__)).absolutePath() + QStringLiteral("/.."));
+    for (const char *rel : {"src/core/AiCadOfficePdfBooklet.cpp", "src/core/documents/AiVolumeReleaseAssembler.cpp",
+                            "src/core/documents/AiPdfDocumentReader.cpp"}) {
+        QFile f(root.filePath(QLatin1String(rel)));
+        QVERIFY2(f.open(QIODevice::ReadOnly), rel);
+        const QByteArray src = f.readAll();
+        QVERIFY2(!src.contains("VProject.exe"), rel);
+    }
+    QTemporaryDir tmp;
+    const QString pdf = tmp.filePath(QStringLiteral("one.pdf"));
+    { MmPdf p(pdf, QSizeF(210, 297)); p.text(30, 30, QStringLiteral("Проверка чтения текста без внешних библиотек")); }
+    const QJsonObject res = AiCadOfficeEngine::inspectPdfBooklet(QJsonObject{{QStringLiteral("file_path"), pdf}});
+    QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(compact(res)));
+}
+
+void tst_AiPdfExcelPro::testS501SpecTableKeepsEmptyCellsInTheirColumns()
+{
+    QTemporaryDir tmp;
+    for (const bool ruled : {false, true}) {
+        const QString pdf = tmp.filePath(ruled ? QStringLiteral("ruled.pdf") : QStringLiteral("plain.pdf"));
+        {
+            MmPdf p(pdf, QSizeF(210, 297));
+            p.text(60, 15, QStringLiteral("Спецификация изделия"), 4.0);
+            drawSpecTable(p, 20, 30, ruled);
+            drawGostStamp(p, 210, 297);
+        }
+        const QJsonObject page = readPage(pdf);
+        const QJsonArray tables = page.value(QStringLiteral("structured_tables")).toArray();
+        QVERIFY2(tables.size() == 1, qPrintable(compact(tables) + compact(page.value(QStringLiteral("table_rows")))));
+        const QJsonObject t = tables.first().toObject();
+        QCOMPARE(t.value(QStringLiteral("column_count")).toInt(), 5);
+        QCOMPARE(t.value(QStringLiteral("header_row_index")).toInt(), 0);
+        const QJsonArray rows = t.value(QStringLiteral("rows")).toArray();
+        QCOMPARE(rows.size(), 6);
+        QCOMPARE(rowOf(rows, QStringLiteral("Поз.")),
+                 (QStringList{"Поз.", "Обозначение", "Наименование", "Кол.", "Масса"}));
+        QCOMPARE(rowOf(rows, QStringLiteral("1")), (QStringList{"1", "АБВ.301.001", "Плита опорная", "1", "12.5"}));
+        QCOMPARE(rowOf(rows, QStringLiteral("2")), (QStringList{"2", "", "Болт М12х40 ГОСТ 7798-70", "8", "0.05"}));
+        QCOMPARE(rowOf(rows, QStringLiteral("3")), (QStringList{"3", "", "Шайба 12", "8", ""}));
+        QCOMPARE(rowOf(rows, QStringLiteral("4")), (QStringList{"4", "АБВ.301.004", "Втулка", "", "0.8"}));
+        QCOMPARE(rowOf(rows, QStringLiteral("5")), (QStringList{"5", "", "Гайка М12", "8", "0.02"}));
+        // Legacy flat rows carry the same aligned cells.
+        QCOMPARE(rowOf(page.value(QStringLiteral("table_rows")).toArray(), QStringLiteral("3")),
+                 (QStringList{"3", "", "Шайба 12", "8", ""}));
+        QCOMPARE(page.value(QStringLiteral("title_block_fields")).toObject().value(QStringLiteral("sheet")).toString(),
+                 QStringLiteral("3"));
+    }
+}
+
+void tst_AiPdfExcelPro::testS501SingleTextObjectLineSplitsIntoColumns()
+{
+    // Report generators emit a whole table line as one Tj with padding spaces or as one TJ
+    // with large kerning: PDFium then returns a single rectangle for several columns.
+    QTemporaryDir tmp;
+    const QString pdf = tmp.filePath(QStringLiteral("mono.pdf"));
+    const QByteArray body =
+        "BT /F1 10 Tf 60 700 Td (Pos   Code         Name            Qty) Tj "
+        "0 -16 Td (1     AB-100       Base plate      2) Tj "
+        "0 -16 Td (2                  Washer          16) Tj "
+        "0 -16 Td (3     AB-300       Sleeve          4) Tj ET\n"
+        "BT /F2 10 Tf 60 400 Td [(Item) -6000 (Total) -6000 (Unit)] TJ "
+        "0 -16 Td [(Pipe) -6300 (25) -7500 (m)] TJ 0 -16 Td [(Valve) -5900 (4) -7900 (pcs)] TJ ET\n";
+    QVERIFY(writeRawPdf(pdf, {
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> /Contents 4 0 R >>",
+        streamObj(body),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    }));
+    const QJsonObject page = readPage(pdf);
+    const QJsonArray tables = page.value(QStringLiteral("structured_tables")).toArray();
+    QVERIFY2(tables.size() == 2, qPrintable(compact(page)));
+    const QJsonArray a = tables.at(0).toObject().value(QStringLiteral("rows")).toArray();
+    QCOMPARE(rowOf(a, QStringLiteral("Pos")), (QStringList{"Pos", "Code", "Name", "Qty"}));
+    QCOMPARE(rowOf(a, QStringLiteral("1")), (QStringList{"1", "AB-100", "Base plate", "2"}));
+    QCOMPARE(rowOf(a, QStringLiteral("2")), (QStringList{"2", "", "Washer", "16"}));
+    const QJsonArray b = tables.at(1).toObject().value(QStringLiteral("rows")).toArray();
+    QCOMPARE(rowOf(b, QStringLiteral("Item")), (QStringList{"Item", "Total", "Unit"}));
+    QCOMPARE(rowOf(b, QStringLiteral("Pipe")), (QStringList{"Pipe", "25", "m"}));
+    QCOMPARE(rowOf(b, QStringLiteral("Valve")), (QStringList{"Valve", "4", "pcs"}));
+}
+
+void tst_AiPdfExcelPro::testS501TitleBlockGostIsoAsme()
+{
+    QTemporaryDir tmp;
+    const auto fields = [&](const char *name, const QSizeF &mm, const std::function<void(MmPdf &)> &draw) {
+        const QString pdf = tmp.filePath(QLatin1String(name));
+        { MmPdf p(pdf, mm); draw(p); }
+        return readPage(pdf).value(QStringLiteral("title_block_fields")).toObject();
+    };
+
+    const QJsonObject gost = fields("gost.pdf", QSizeF(420, 297), [](MmPdf &p) { drawGostStamp(p, 420, 297); });
+    QVERIFY2(gost.value("code").toString() == "2027-15-АР.С1", qPrintable(compact(gost)));
+    QCOMPARE(gost.value("sheet").toString(), QStringLiteral("3"));
+    QCOMPARE(gost.value("sheets_total").toString(), QStringLiteral("12"));
+    QCOMPARE(gost.value("stage").toString(), QStringLiteral("Р"));
+    QCOMPARE(gost.value("scale").toString(), QStringLiteral("1:100"));
+    QCOMPARE(gost.value("organization").toString(), QStringLiteral("ООО Проект"));
+    QVERIFY(!gost.value("title").toString().isEmpty());
+
+    const QJsonObject iso = fields("iso.pdf", QSizeF(420, 297), [](MmPdf &p) {
+        const double x = 420 - 10 - 180, y = 297 - 10 - 40;
+        p.rect(x, y, 180, 40, 0.5);
+        p.text(x + 2, y + 4, "Legal owner", 1.8);      p.text(x + 2, y + 10, "Nordic Machines GmbH", 3.0);
+        p.text(x + 70, y + 4, "Title", 1.8);           p.text(x + 70, y + 10, "Gear housing", 3.0);
+        p.text(x + 70, y + 20, "Document number", 1.8); p.text(x + 70, y + 27, "NM-4410-02", 3.5);
+        p.text(x + 130, y + 20, "Rev.", 1.8);          p.text(x + 130, y + 27, "B", 3.0);
+        p.text(x + 150, y + 20, "Sheet", 1.8);         p.text(x + 150, y + 27, "2/7", 3.0);
+        p.text(x + 2, y + 20, "Scale", 1.8);           p.text(x + 2, y + 27, "1:5", 3.0);
+    });
+    QVERIFY2(iso.value("code").toString() == "NM-4410-02", qPrintable(compact(iso)));
+    QCOMPARE(iso.value("title").toString(), QStringLiteral("Gear housing"));
+    QCOMPARE(iso.value("organization").toString(), QStringLiteral("Nordic Machines GmbH"));
+    QCOMPARE(iso.value("revision").toString(), QStringLiteral("B"));
+    QCOMPARE(iso.value("scale").toString(), QStringLiteral("1:5"));
+    QCOMPARE(iso.value("sheet").toString(), QStringLiteral("2"));
+    QCOMPARE(iso.value("sheets_total").toString(), QStringLiteral("7"));
+
+    const QJsonObject asme = fields("asme.pdf", QSizeF(431.8, 279.4), [](MmPdf &p) {
+        const double x = 431.8 - 10 - 160, y = 279.4 - 10 - 50;
+        p.rect(x, y, 160, 50, 0.5);
+        p.text(x + 40, y + 5, "ACME Tooling Inc.", 3.5);
+        p.text(x + 40, y + 15, "TITLE", 1.8);          p.text(x + 40, y + 22, "SUPPORT BRACKET", 3.5);
+        p.text(x + 40, y + 30, "SIZE", 1.8);           p.text(x + 41, y + 37, "B", 3.5);
+        p.text(x + 60, y + 30, "DWG. NO.", 1.8);       p.text(x + 60, y + 37, "70-2218", 3.5);
+        p.text(x + 140, y + 30, "REV", 1.8);           p.text(x + 141, y + 37, "C", 3.5);
+        p.text(x + 40, y + 46, "SCALE: 1/4", 2.2);     p.text(x + 125, y + 46, "SHEET 1 OF 3", 2.2);
+    });
+    QVERIFY2(asme.value("code").toString() == "70-2218", qPrintable(compact(asme)));
+    QCOMPARE(asme.value("title").toString(), QStringLiteral("SUPPORT BRACKET"));
+    QCOMPARE(asme.value("revision").toString(), QStringLiteral("C"));
+    QCOMPARE(asme.value("scale").toString(), QStringLiteral("1/4"));
+    QCOMPARE(asme.value("sheet").toString(), QStringLiteral("1"));
+    QCOMPARE(asme.value("sheets_total").toString(), QStringLiteral("3"));
+
+    // Negative case: ordinary text in the corner is not a title block.
+    const QJsonObject none = fields("letter.pdf", QSizeF(210, 297), [](MmPdf &p) {
+        for (int i = 0; i < 12; ++i) p.text(30, 200 + i * 6, "Обычный текст письма без основной надписи");
+    });
+    QVERIFY2(none.isEmpty(), qPrintable(compact(none)));
+}
+
+void tst_AiPdfExcelPro::testS501DenseDrawingIsReadInSeconds()
+{
+    // One getSelectionAtIndex() per character reloads the page every time and needs minutes here.
+    QTemporaryDir tmp;
+    const QString pdf = tmp.filePath(QStringLiteral("dense.pdf"));
+    {
+        MmPdf p(pdf, QSizeF(841, 594));
+        for (int i = 0; i < 20000; ++i) p.line(10 + (i % 400) * 2, 10 + (i / 400) * 8, 11 + (i % 400) * 2, 12 + (i / 400) * 8);
+        for (int r = 0; r < 100; ++r) {
+            for (int c = 0; c < 20; ++c) p.text(12 + c * 40, 14 + r * 5, QStringLiteral("R%1C%2 x").arg(r).arg(c), 2.0);
+        }
+    }
+    QElapsedTimer clock;
+    clock.start();
+    const QJsonObject page = readPage(pdf);
+    const qint64 ms = clock.elapsed();
+    QVERIFY2(ms < 20000, qPrintable(QStringLiteral("%1 ms").arg(ms)));
+    const QJsonArray tables = page.value(QStringLiteral("structured_tables")).toArray();
+    QVERIFY(!tables.isEmpty());
+    QCOMPARE(tables.first().toObject().value(QStringLiteral("column_count")).toInt(), 20);
+    qInfo("dense page: %lld ms", static_cast<long long>(ms));
+}
+
+QTEST_MAIN(tst_AiPdfExcelPro)
+#include "tst_AiPdfExcelPro.moc"

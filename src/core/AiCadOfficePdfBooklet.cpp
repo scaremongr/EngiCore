@@ -2,6 +2,7 @@
 #include "AiDwgEngine.h"
 #include "AiHostBridge.h"
 #include "AiToolCancellation.h"
+#include "documents/AiPdfDocumentReader.h"
 
 #include <QDir>
 #include <QFile>
@@ -10,7 +11,6 @@
 #include <QImageReader>
 #include <QJsonArray>
 #include <QJsonObject>
-#include <QLibrary>
 #include <QPageLayout>
 #include <QPageSize>
 #include <QPainter>
@@ -242,15 +242,10 @@ QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
         return makeError(QStringLiteral("PDF-файл не найден: %1").arg(filePath));
     }
 
-#ifdef _DEBUG
-    const QString pdfDllName = QStringLiteral("Qt6Pdfd");
-#else
-    const QString pdfDllName = QStringLiteral("Qt6Pdf");
-#endif
-    QLibrary pdfLib(pdfDllName);
-    if (!pdfLib.load()) {
+    QString runtimeErr;
+    if (!AiPdfDocumentReader::ensurePdfRuntime(&runtimeErr)) {
         cleanup();
-        return makeError(QStringLiteral("Для проверки PDF-тома требуется библиотека %1.dll рядом с VProject.exe.").arg(pdfDllName));
+        return makeError(runtimeErr);
     }
 
     QPdfDocument pdf;
@@ -459,14 +454,9 @@ QJsonObject AiCadOfficeEngine::mergePdfFiles(const QJsonObject &args)
         }
     }
 
-#ifdef _DEBUG
-    const QString pdfDllName = QStringLiteral("Qt6Pdfd");
-#else
-    const QString pdfDllName = QStringLiteral("Qt6Pdf");
-#endif
-    QLibrary pdfLib(pdfDllName);
-    if (hasPdfSource && !pdfLib.load()) {
-        return makeError(QStringLiteral("Для сшивки PDF-файлов требуется библиотека %1.dll рядом с VProject.exe.").arg(pdfDllName));
+    QString runtimeErr;
+    if (hasPdfSource && !AiPdfDocumentReader::ensurePdfRuntime(&runtimeErr)) {
+        return makeError(runtimeErr);
     }
 
     // Pre-validate every source & strict page_range BEFORE opening any output writer
@@ -525,7 +515,7 @@ QJsonObject AiCadOfficeEngine::mergePdfFiles(const QJsonObject &args)
 
     QPdfWriter writer(tmpOutPath);
     writer.setResolution(dpi);
-    writer.setCreator(QStringLiteral("VProject AI Engineer"));
+    writer.setCreator(AiHostRegistry::identity().httpTitle);
     writer.setTitle(title);
 
     QPainter painter;

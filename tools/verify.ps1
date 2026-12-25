@@ -489,6 +489,16 @@ function Test-AiCoreConfiguration {
         Run-MandatoryQTest -StepName "${prefix}_qtest_w1_office" -Executable $w1OfficeProgram -LogPath $w1OfficeLog -RequiredSlots $w1OfficeSlots
     }
 
+    $pdfExcelSrc = Join-Path $root 'tests\tst_AiPdfExcelPro.cpp'
+    $pdfExcelMatches = [regex]::Matches((Get-Content -LiteralPath $pdfExcelSrc -Raw -Encoding UTF8), '\bvoid\s+(test[A-Za-z0-9_]+)\s*\(\s*\)\s*;')
+    $pdfExcelSlots = @($pdfExcelMatches | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    if ($pdfExcelSlots.Count -eq 0) {
+        throw "No QTest slots found in $pdfExcelSrc"
+    }
+    $pdfExcelLog = Join-Path $logs "${BuildDir}_pdf_excel.txt"
+    $pdfExcelProgram = Join-Path $build 'bin\Release\AiCorePdfExcelTests.exe'
+    Run-MandatoryQTest -StepName "${prefix}_qtest_pdf_excel" -Executable $pdfExcelProgram -LogPath $pdfExcelLog -RequiredSlots $pdfExcelSlots
+
     $wave3Slots = @(
         'testW301BuildParityAndRepoListsValid',
         'testW301BuildParityDetectsMissingEntry',
