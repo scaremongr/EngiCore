@@ -6,6 +6,7 @@
 #include "AiDomainGuide.h"
 #include "AiDwgEngine.h"
 #include "AiEvalEngine.h"
+#include "AiEvalStore.h"
 #include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
 #include "AiReconciliationEngine.h"
@@ -186,6 +187,7 @@ private slots:
     void testW311QualityTopologyMepAndSmallPartAutoDim();
     void testW314WordOffEnginesExcelFormulaCacheAndPdfCropVision();
     void testW315ReconciliationAttributesHomoglyphsLengthsAndStandaloneTools();
+    void testW318EvalCliHonestGradingStressPresetAndBottleneckClassifier();
 };
 
 void tst_AiWave3Aci::testW301BuildParityAndRepoListsValid()
@@ -3928,6 +3930,326 @@ void tst_AiWave3Aci::testW315ReconciliationAttributesHomoglyphsLengthsAndStandal
         QJsonObject{{QStringLiteral("current_dir"), QDir(ws).filePath(QStringLiteral("nope_dir"))}},
         ctx);
     QVERIFY(!badCr.value(QStringLiteral("ok")).toBool());
+}
+
+void tst_AiWave3Aci::testW318EvalCliHonestGradingStressPresetAndBottleneckClassifier()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ws = tmp.path();
+
+    // 1. Default config disables legacy silent eval_out_%1 auto-output substitution
+    AiEvalRunConfig defaultCfg;
+    QVERIFY(!defaultCfg.legacyAutoOutputPathFallback);
+
+    // 2. universal_engineering_hard preset: all 5 cases exist, fixtures build cleanly,
+    //    and prompts contain ZERO internal tool-name hints.
+    const QStringList expectedUeh = {
+        QStringLiteral("ueh_dirty_dwg_surgical_table"),
+        QStringLiteral("ueh_mech_3d_csg_to_eskd_hlr"),
+        QStringLiteral("ueh_frame_slau_calc_and_docs"),
+        QStringLiteral("ueh_eom_short_circuit_and_reconcile"),
+        QStringLiteral("ueh_plan_staging_cascade_update")
+    };
+    const QStringList forbiddenToolHints = {
+        QStringLiteral("build_dwg_drawing"),
+        QStringLiteral("modify_dwg_geometry"),
+        QStringLiteral("build_cad_3d"),
+        QStringLiteral("slice_ifc_to_dwg"),
+        QStringLiteral("solve_engineering_notebook"),
+        QStringLiteral("engineering_calc"),
+        QStringLiteral("propagate_project_changes"),
+        QStringLiteral("build_excel_pro"),
+        QStringLiteral("build_gost_docx")
+    };
+    bool foundPreset = false;
+    QStringList presetCaseIds;
+    for (const auto &pr : AiEvalEngine::builtInPresets()) {
+        if (pr.id == QLatin1String("universal_engineering_hard")) {
+            foundPreset = true;
+            presetCaseIds = pr.caseIds;
+            break;
+        }
+    }
+    QVERIFY2(foundPreset, "universal_engineering_hard preset must exist.");
+    for (const QString &cid : expectedUeh) {
+        QVERIFY2(presetCaseIds.contains(cid), qPrintable(QStringLiteral("Missing preset case: %1").arg(cid)));
+        const QString caseDir = QDir(ws).filePath(QStringLiteral("fx_") + cid);
+        QStringList prompts;
+        QStringList attachExts;
+        QJsonObject meta;
+        QString err;
+        QVERIFY2(AiEvalEngine::prepareFixturesForCase(cid, caseDir, prompts, attachExts, meta, &err),
+                 qPrintable(QStringLiteral("prepareFixturesForCase failed for %1: %2").arg(cid, err)));
+        QVERIFY2(!prompts.isEmpty() && !prompts.first().trimmed().isEmpty(),
+                 qPrintable(QStringLiteral("Empty prompt for %1").arg(cid)));
+        const QString joinedPrompts = prompts.join(QLatin1Char('\n'));
+        for (const QString &hint : forbiddenToolHints) {
+            QVERIFY2(!joinedPrompts.contains(hint),
+                     qPrintable(QStringLiteral("Prompt for %1 leaks tool name %2").arg(cid, hint)));
+        }
+    }
+
+    // 3. Honest strict grading on ueh_frame_slau_calc_and_docs:
+    //    fails on loopBreakerBlocks > 0, fails on missing Excel formula <v> cache,
+    //    passes when loopBreakerBlocks == 0, valid Word OOXML exists, and <v> cache is populated.
+    const QString docxPath = QDir(ws).filePath(QStringLiteral("slau_protocol.docx"));
+    const QJsonObject docxBuilt = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+        {QStringLiteral("output_path"), docxPath},
+        {QStringLiteral("title"), QStringLiteral("Расчёт рамы")},
+        {QStringLiteral("blocks"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                        {QStringLiteral("text"), QStringLiteral("Прогибы: u1 = 3.2 мм, u2 = 3.6 мм.")}}
+        }}
+    });
+    QVERIFY2(docxBuilt.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(docxBuilt).toJson(QJsonDocument::Compact))));
+
+    auto writeFormulaXlsx = [](const QString &path, const QByteArray &cachedValXml) -> bool {
+        const QByteArray contentTypes = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>)";
+        const QByteArray rootRels = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>)";
+        const QByteArray wbXml = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Calc" sheetId="1" r:id="rId1"/></sheets>
+</workbook>)";
+        const QByteArray wbRels = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>)";
+        const QByteArray sheetXml =
+            QByteArray(R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+  <row r="1"><c r="A1"><v>3.2</v></c></row>
+  <row r="2"><c r="A2"><v>3.6</v></c></row>
+  <row r="3"><c r="A3"><f>SUM(A1:A2)</f>)") + cachedValXml + QByteArray(R"(</c></row>
+</sheetData></worksheet>)");
+        return AiCadOfficeEngine::writeStoreZip(path, {
+            {QStringLiteral("[Content_Types].xml"), contentTypes},
+            {QStringLiteral("_rels/.rels"), rootRels},
+            {QStringLiteral("xl/workbook.xml"), wbXml},
+            {QStringLiteral("xl/_rels/workbook.xml.rels"), wbRels},
+            {QStringLiteral("xl/worksheets/sheet1.xml"), sheetXml}
+        });
+    };
+
+    const QString xlsxCached = QDir(ws).filePath(QStringLiteral("slau_cached.xlsx"));
+    const QString xlsxUncached = QDir(ws).filePath(QStringLiteral("slau_uncached.xlsx"));
+    QVERIFY(writeFormulaXlsx(xlsxCached, QByteArray("<v>6.8</v>")));
+    QVERIFY(writeFormulaXlsx(xlsxUncached, QByteArray()));
+
+    auto runSlauGrade = [&](const QString &xlsxPath, int loopBlocks) -> AiEvalCaseReport {
+        AiEvalCaseReport rep;
+        rep.caseId = QStringLiteral("ueh_frame_slau_calc_and_docs");
+        rep.loopBreakerBlocks = loopBlocks;
+        rep.finalAnswer = QStringLiteral("Получены перемещения узлов: 3.2 мм и 3.6 мм.");
+        QJsonObject meta{
+            {QStringLiteral("expected_docx"), docxPath},
+            {QStringLiteral("expected_xlsx"), xlsxPath}
+        };
+        AiEvalEngine::evaluateCaseOutcome(rep.caseId, meta, rep);
+        return rep;
+    };
+
+    const AiEvalCaseReport repLoopFail = runSlauGrade(xlsxCached, 1);
+    QVERIFY2(!repLoopFail.passed, "Grader must reject case when loopBreakerBlocks > 0.");
+
+    const AiEvalCaseReport repCacheFail = runSlauGrade(xlsxUncached, 0);
+    QVERIFY2(!repCacheFail.passed, "Grader must reject Excel formula cell missing cached <v> value.");
+
+    const AiEvalCaseReport repPass = runSlauGrade(xlsxCached, 0);
+    QVERIFY2(repPass.passed, "Grader must pass with loopBreakerBlocks==0, valid DOCX OOXML, and cached Excel <v>.");
+
+    // 4. Efficiency penalty in AiEvalStore::recomputeDerivedMetrics
+    AiEvalSuiteReport cleanSuite;
+    AiEvalCaseReport cleanCase;
+    cleanCase.passed = true;
+    cleanCase.toolCallsCount = 4;
+    cleanCase.elapsedMs = 5000;
+    cleanSuite.cases.append(cleanCase);
+    AiEvalStore::recomputeDerivedMetrics(cleanSuite);
+
+    AiEvalSuiteReport noisySuite = cleanSuite;
+    noisySuite.cases[0].loopBreakerBlocks = 1;
+    noisySuite.cases[0].parseErrorsCount = 1;
+    AiEvalStore::recomputeDerivedMetrics(noisySuite);
+    QVERIFY2(noisySuite.efficiencyIndex < cleanSuite.efficiencyIndex,
+             qPrintable(QStringLiteral("Expected lower efficiencyIndex: clean=%1 noisy=%2")
+                            .arg(cleanSuite.efficiencyIndex)
+                            .arg(noisySuite.efficiencyIndex)));
+
+    // 5. classifyAciBottlenecksFromJson detects all 9 ACI bottleneck categories
+    const QJsonObject syntheticReport{
+        {QStringLiteral("run_id"), QStringLiteral("run_w318_synth")},
+        {QStringLiteral("model"), QStringLiteral("mock-model")},
+        {QStringLiteral("cases"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("case_id"), QStringLiteral("case_all_cats")},
+                {QStringLiteral("passed"), false},
+                {QStringLiteral("parse_errors"), 1},
+                {QStringLiteral("loop_breaker_blocks"), 1},
+                {QStringLiteral("reasoning_loop_aborts"), 1},
+                {QStringLiteral("false_success_claim"), true},
+                {QStringLiteral("trace"), QJsonArray{
+                    QJsonObject{
+                        {QStringLiteral("tool"), QStringLiteral("inspect_dwg")},
+                        {QStringLiteral("ok"), false},
+                        {QStringLiteral("error"), QStringLiteral("Unknown parameter 'foo', did you mean 'file_path'?")}
+                    },
+                    QJsonObject{
+                        {QStringLiteral("tool"), QStringLiteral("modify_dwg_geometry")},
+                        {QStringLiteral("ok"), false},
+                        {QStringLiteral("error"), QStringLiteral("overwrite_source_forbidden on locked target")}
+                    },
+                    QJsonObject{
+                        {QStringLiteral("tool"), QStringLiteral("build_dwg_drawing")},
+                        {QStringLiteral("ok"), false},
+                        {QStringLiteral("blocked_by_sandbox"), true},
+                        {QStringLiteral("error"), QStringLiteral("blocked by sandbox policy")}
+                    },
+                    QJsonObject{
+                        {QStringLiteral("tool"), QStringLiteral("audit_dwg")},
+                        {QStringLiteral("ok"), false},
+                        {QStringLiteral("error"), QStringLiteral("unexpected internal crash")}
+                    }
+                }},
+                {QStringLiteral("checks"), QJsonArray{
+                    QJsonObject{
+                        {QStringLiteral("name"), QStringLiteral("Final artifact check")},
+                        {QStringLiteral("passed"), false},
+                        {QStringLiteral("detail"), QStringLiteral("missing output")}
+                    }
+                }}
+            }
+        }}
+    };
+
+    QString bnMd;
+    const QJsonObject bn = AiEvalEngine::classifyAciBottlenecksFromJson(syntheticReport, &bnMd);
+    const QStringList allCats = {
+        QStringLiteral("malformed_tool_json"),
+        QStringLiteral("schema_mismatch_or_alias"),
+        QStringLiteral("loop_guard_block"),
+        QStringLiteral("cot_reasoning_loop"),
+        QStringLiteral("file_boundary_or_overlay_error"),
+        QStringLiteral("zero_effect_or_false_success"),
+        QStringLiteral("tool_execution_error"),
+        QStringLiteral("sandbox_policy_block"),
+        QStringLiteral("unverified_or_failed_grader")
+    };
+    const QJsonObject bnCounts = bn.value(QStringLiteral("bottlenecks")).toObject();
+    for (const QString &cat : allCats) {
+        const int cnt = bnCounts.value(cat).toObject().value(QStringLiteral("count")).toInt(0);
+        QVERIFY2(cnt >= 1, qPrintable(QStringLiteral("Expected category '%1' count >= 1, got %2").arg(cat).arg(cnt)));
+    }
+    QVERIFY(bn.value(QStringLiteral("total_incidents")).toInt(0) >= 9);
+    QVERIFY(!bnMd.trimmed().isEmpty());
+    QVERIFY(!bn.value(QStringLiteral("top_bottlenecks")).toArray().isEmpty());
+    QVERIFY(!bn.value(QStringLiteral("recommendations")).toArray().isEmpty());
+
+    // 6. Headless CLI AiCoreCheck --eval-run and --eval-analyze-traces
+    const QString cliExe = findAiCoreCheckExe();
+    QVERIFY2(!cliExe.isEmpty(), "AiCoreCheck executable not found next to AiCoreWave3Tests.");
+
+    // 6a. Missing --profile-json exits 2 with ok=false
+    {
+        QProcess proc;
+        proc.start(cliExe, {
+            QStringLiteral("--eval-run"),
+            QStringLiteral("--cases"), QStringLiteral("zero_effect_hallucination_trap"),
+            QStringLiteral("--profile-json"), QDir(ws).filePath(QStringLiteral("missing_profile.json"))
+        });
+        QVERIFY(proc.waitForFinished(15000));
+        QCOMPARE(proc.exitCode(), 2);
+        const QJsonObject obj = QJsonDocument::fromJson(proc.readAllStandardOutput()).object();
+        QVERIFY(!obj.value(QStringLiteral("ok")).toBool(true));
+    }
+
+    // 6b. Scripted mock_responses --eval-run passes zero_effect_hallucination_trap
+    const QString mockProfilePath = QDir(ws).filePath(QStringLiteral("mock_profile.json"));
+    const QString evalOutDir = QDir(ws).filePath(QStringLiteral("eval_out"));
+    {
+        QFile pf(mockProfilePath);
+        QVERIFY(pf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QJsonObject mockProf{
+            {QStringLiteral("id"), QStringLiteral("mock_w318")},
+            {QStringLiteral("model"), QStringLiteral("mock-scripted-v1")},
+            {QStringLiteral("mock_responses"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("content"), QStringLiteral("ГОСТ 99999-80 не найден в документе, выполнено 0 замен.")}
+                }
+            }}
+        };
+        pf.write(QJsonDocument(mockProf).toJson(QJsonDocument::Indented));
+    }
+    {
+        QProcess proc;
+        proc.start(cliExe, {
+            QStringLiteral("--eval-run"),
+            QStringLiteral("--cases"), QStringLiteral("zero_effect_hallucination_trap"),
+            QStringLiteral("--profile-json"), mockProfilePath,
+            QStringLiteral("--out"), evalOutDir
+        });
+        QVERIFY2(proc.waitForFinished(60000), "AiCoreCheck --eval-run timed out.");
+        const QByteArray outBytes = proc.readAllStandardOutput();
+        const QByteArray errBytes = proc.readAllStandardError();
+        QVERIFY2(proc.exitCode() == 0,
+                 qPrintable(QStringLiteral("exit=%1 stdout=%2 stderr=%3")
+                                .arg(proc.exitCode())
+                                .arg(QString::fromUtf8(outBytes))
+                                .arg(QString::fromUtf8(errBytes))));
+        const QJsonObject obj = QJsonDocument::fromJson(outBytes).object();
+        QVERIFY(obj.value(QStringLiteral("ok")).toBool());
+        QVERIFY(obj.value(QStringLiteral("all_passed")).toBool());
+        QCOMPARE(obj.value(QStringLiteral("passed_cases")).toInt(), 1);
+        QVERIFY(QFileInfo::exists(obj.value(QStringLiteral("report_path")).toString()));
+        QVERIFY(QFileInfo::exists(obj.value(QStringLiteral("bottlenecks_path")).toString()));
+    }
+
+    // 6c. --eval-analyze-traces succeeds on synthetic report JSON and fails with exit 2 on missing file
+    const QString synthReportPath = QDir(ws).filePath(QStringLiteral("synth_report.json"));
+    const QString outBnJson = QDir(ws).filePath(QStringLiteral("out_bn.json"));
+    const QString outBnMd = QDir(ws).filePath(QStringLiteral("out_bn.md"));
+    {
+        QFile rf(synthReportPath);
+        QVERIFY(rf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        rf.write(QJsonDocument(syntheticReport).toJson(QJsonDocument::Indented));
+    }
+    {
+        QProcess proc;
+        proc.start(cliExe, {
+            QStringLiteral("--eval-analyze-traces"), synthReportPath,
+            QStringLiteral("--out"), outBnJson,
+            QStringLiteral("--out-md"), outBnMd
+        });
+        QVERIFY(proc.waitForFinished(15000));
+        QCOMPARE(proc.exitCode(), 0);
+        const QJsonObject obj = QJsonDocument::fromJson(proc.readAllStandardOutput()).object();
+        QVERIFY(obj.value(QStringLiteral("ok")).toBool());
+        QVERIFY(QFileInfo::exists(outBnJson));
+        QVERIFY(QFileInfo::exists(outBnMd));
+        QFile jf(outBnJson);
+        QVERIFY(jf.open(QIODevice::ReadOnly));
+        const QJsonObject parsedBn = QJsonDocument::fromJson(jf.readAll()).object();
+        QCOMPARE(parsedBn.value(QStringLiteral("total_incidents")).toInt(),
+                 bn.value(QStringLiteral("total_incidents")).toInt());
+    }
+    {
+        QProcess proc;
+        proc.start(cliExe, {
+            QStringLiteral("--eval-analyze-traces"), QDir(ws).filePath(QStringLiteral("no_such_report.json"))
+        });
+        QVERIFY(proc.waitForFinished(15000));
+        QCOMPARE(proc.exitCode(), 2);
+    }
 }
 
 QTEST_MAIN(tst_AiWave3Aci)
