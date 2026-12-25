@@ -5,6 +5,7 @@
 #include "engineering/AiMaterialCatalog.h"
 
 #include <QJsonObject>
+#include <QJsonArray>
 #include <QList>
 #include <QString>
 
@@ -52,6 +53,7 @@ struct AICORE_EXPORT AiParametric3dModel
     double inertiaTensorKgMm2[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}; // Ixx, Iyy, Izz, Ixy, Ixz, Iyz about assembly CoM
     double principalMomentsKgMm2[3] = {0.0, 0.0, 0.0};
     int totalTriangles = 0;
+    QJsonArray appliedMates;
 
     QJsonObject toSummaryJson() const;
     QJsonObject massPropertiesJson() const;
