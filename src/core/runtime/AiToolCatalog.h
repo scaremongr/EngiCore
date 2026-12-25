@@ -19,6 +19,7 @@ struct AICORE_EXPORT AiToolCatalogValidation {
     QString denialCode;
     QString error;
     QJsonObject normalizedArgs;
+    QStringList suggestedGroups;
 };
 
 /// Provider compatibility lint issue (OpenAI / Anthropic JSON-schema constraints) (AG03).
@@ -42,6 +43,7 @@ public:
     QJsonArray allDefinitions() const { return mDefinitions; }
     bool hasTool(const QString &toolName) const;
     QJsonObject definitionFor(const QString &toolName) const;
+    QStringList groupsForTool(const QString &toolName) const;
 
     /// Detects active groups from user prompt & attachments. When `readOnlyAttachment` is true,
     /// read-only CAD files activate `dwg_analysis` and explicitly exclude `dwg_edit`.

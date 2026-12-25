@@ -186,12 +186,32 @@ public:
                     onStreamDelta(chunk);
                 });
         }
+        QMetaObject::Connection reasonConn;
+        if (req.onReasoningDelta) {
+            reasonConn = QObject::connect(
+                mPane->mLlmClient, &AiLlmClient::streamReasoningDelta, mPane.data(),
+                [paneGuard, cb = req.onReasoningDelta](const QString &chunk) {
+                    if (!paneGuard || !paneGuard->mCoreRunnerOwnsLiveClient) return;
+                    cb(chunk);
+                });
+        }
+        QMetaObject::Connection toolStartConn;
+        if (req.onToolCallStarted) {
+            toolStartConn = QObject::connect(
+                mPane->mLlmClient, &AiLlmClient::streamToolCallStarted, mPane.data(),
+                [paneGuard, cb = req.onToolCallStarted](const QString &toolName) {
+                    if (!paneGuard || !paneGuard->mCoreRunnerOwnsLiveClient) return;
+                    cb(toolName);
+                });
+        }
 
         auto finishConn = std::make_shared<QMetaObject::Connection>();
         *finishConn = QObject::connect(
             mPane->mLlmClient, &AiLlmClient::chatFinished, mPane.data(),
-            [paneGuard, finishConn, deltaConn, onFinished, usedMask, reqId = req.requestId](const AiLlmResponse &resp) {
+            [paneGuard, finishConn, deltaConn, reasonConn, toolStartConn, onFinished, usedMask, reqId = req.requestId](const AiLlmResponse &resp) {
                 QObject::disconnect(deltaConn);
+                QObject::disconnect(reasonConn);
+                QObject::disconnect(toolStartConn);
                 QObject::disconnect(*finishConn);
                 AiLlmResponse effective = resp;
                 if (paneGuard) {
@@ -12139,6 +12159,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
 
         AiAgentRunnerDeps rDeps;
         rDeps.toolService = mService;
+        rDeps.workspaceOverlay = &mWorkspaceOverlay;
         rDeps.transport = mCustomCoreTransport
             ? mCustomCoreTransport
             : std::make_shared<AiProtectedChatTransport>(this);
@@ -12149,7 +12170,12 @@ void AiChatSessionPane::sendChatCompletionRequest()
         mActiveCoreRunner->addObserver(weakLife, [selfGuard](const AiAgentEvent &ev) {
             if (!selfGuard) return;
 
-            if (ev.kind == QLatin1String("state_changed")) {
+            if (ev.kind == QLatin1String("tool_groups_activated")) {
+                for (const QJsonValue &gv : ev.payload.value(QStringLiteral("groups")).toArray()) {
+                    const QString gid = gv.toString().trimmed();
+                    if (!gid.isEmpty()) selfGuard->mActiveToolGroups.insert(gid);
+                }
+            } else if (ev.kind == QLatin1String("state_changed")) {
                 const QString st = AiAgentRunner::stateToString(ev.state);
                 QString label = st;
                 if (ev.state == AiAgentRunState::Planning) label = tr("Планирование");

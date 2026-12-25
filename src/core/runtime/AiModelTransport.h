@@ -21,6 +21,8 @@ struct AICORE_EXPORT AiModelRequest {
     QJsonArray tools;
     AiChatOptions options;
     int turnIndex = 0;
+    std::function<void(const QString &chunk)> onReasoningDelta;
+    std::function<void(const QString &toolName)> onToolCallStarted;
 
     QJsonObject toJson() const;
 };
@@ -63,6 +65,7 @@ struct AICORE_EXPORT AiRecordedTurn {
     QString responseId;
     AiLlmResponse response;
     QStringList streamChunks;
+    QStringList reasoningChunks;
     bool interruptedMidArgument = false;
     bool duplicateResponseId = false;
 

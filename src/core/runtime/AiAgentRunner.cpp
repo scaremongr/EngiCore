@@ -1,6 +1,7 @@
 #include "AiAgentRunner.h"
 #include "AiContextCompactor.h"
 #include "AiToolAccessPolicy.h"
+#include "artifacts/AiWorkspaceOverlay.h"
 #include "runtime/AiRunCheckpointStore.h"
 #include "runtime/AiSpecialistDelegator.h"
 
@@ -375,6 +376,64 @@ AiAgentCommandResult AiAgentRunner::answer(quint64 expectedStateVersion, const Q
     return accepted;
 }
 
+AiAgentCommandResult AiAgentRunner::continueTurn(quint64 expectedStateVersion,
+                                                 const QString &nextUserPrompt,
+                                                 const QStringList &attachedExtensions)
+{
+    if (expectedStateVersion != mStateVersion
+        || (mState != AiAgentRunState::Completed && mState != AiAgentRunState::WaitingInput)) {
+        return makeConflictResult();
+    }
+    const QString stepId = QStringLiteral("step_%1_continue").arg(mStepCount);
+    if (!refreshAndValidatePolicy(QStringLiteral("continue_turn"), stepId)) {
+        return AiAgentCommandResult{false, QStringLiteral("policy_denied"), mLastError, mStateVersion, mState};
+    }
+
+    if (mState == AiAgentRunState::WaitingInput && !mPendingChoiceCallId.isEmpty()) {
+        mMessages.append(QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("tool")},
+            {QStringLiteral("tool_call_id"), mPendingChoiceCallId},
+            {QStringLiteral("content"), QString::fromUtf8(QJsonDocument(QJsonObject{
+                {QStringLiteral("continued_with_user_turn"), true}
+            }).toJson(QJsonDocument::Compact))}
+        });
+        mPendingChoiceCallId.clear();
+    }
+    mPendingQuestion.clear();
+    mPendingOptions.clear();
+    mTurnPendingVisionImages = QJsonArray{};
+    mStepLimitWrapupSent = false;
+    mAwaitingStepLimitWrapup = false;
+    mAwaitingVerificationCorrectiveTurn = false;
+    mAwaitingMalformedJsonRepair = false;
+    mStepCotLoopAborted = false;
+    mCycleGuard.reset();
+    if (mDeps.loopGuard) {
+        mDeps.loopGuard->reset();
+    }
+
+    for (const QString &ext : attachedExtensions) {
+        if (!ext.isEmpty() && !mConfig.attachedExtensions.contains(ext)) {
+            mConfig.attachedExtensions.append(ext);
+        }
+    }
+    if (mCatalog) {
+        mActiveGroups.unite(mCatalog->detectGroups(nextUserPrompt, attachedExtensions, mConfig.readOnlyAttachments));
+    } else {
+        mActiveGroups.unite(AiAgentService::detectToolGroupsForContext(nextUserPrompt, attachedExtensions));
+    }
+    mMessages.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("user")},
+        {QStringLiteral("content"), nextUserPrompt}
+    });
+    mDecisions.append(QStringLiteral("continue_turn"));
+
+    transitionTo(AiAgentRunState::Planning, QStringLiteral("state_changed"), stepId);
+    AiAgentCommandResult accepted{true, QString(), QString(), mStateVersion, mState};
+    pumpLoop();
+    return accepted;
+}
+
 AiStagedPlanSnapshot AiAgentRunner::stagePlanForApproval(const QList<AiStagedPlanAction> &actions,
                                                                const QString &summaryText)
 {
@@ -616,6 +675,15 @@ AiSpecialistProposal AiAgentRunner::delegateToSpecialist(const AiSpecialistTaskR
 
 void AiAgentRunner::pumpLoop()
 {
+    if (mInPumpLoop) {
+        return;
+    }
+    struct PumpGuard {
+        bool &flag;
+        explicit PumpGuard(bool &f) : flag(f) { flag = true; }
+        ~PumpGuard() { flag = false; }
+    } guard(mInPumpLoop);
+
     while (!isTerminalState(mState) &&
            mState != AiAgentRunState::WaitingInput &&
            mState != AiAgentRunState::WaitingApproval &&
@@ -624,14 +692,27 @@ void AiAgentRunner::pumpLoop()
         if (!refreshAndValidatePolicy(QStringLiteral("before_model_request"), stepId)) {
             return;
         }
+        bool sendToolFreeWrapup = false;
         if (mConfig.maxSteps > 0 && mStepCount >= mConfig.maxSteps) {
-            mLastError = QStringLiteral("Достигнут предел шагов агента (%1).").arg(mConfig.maxSteps);
-            mIncompleteReport = mExecutionBudget.buildIncompleteReport(&mDependencyPlan, mLastError);
-            transitionTo(AiAgentRunState::Failed, QStringLiteral("budget_exhausted"), stepId, mIncompleteReport);
-            return;
+            if (mConfig.allowStepLimitWrapup && !mStepLimitWrapupSent) {
+                mStepLimitWrapupSent = true;
+                mAwaitingStepLimitWrapup = true;
+                sendToolFreeWrapup = true;
+                mMessages.append(QJsonObject{
+                    {QStringLiteral("role"), QStringLiteral("user")},
+                    {QStringLiteral("content"),
+                     QStringLiteral("Достигнут лимит шагов (%1). Не вызывай инструменты — дай краткий итоговый ответ по уже полученным результатам.").arg(mConfig.maxSteps)}
+                });
+                emitEvent(QStringLiteral("step_limit_wrapup"), stepId, QJsonObject{{QStringLiteral("max_steps"), mConfig.maxSteps}});
+            } else {
+                mLastError = QStringLiteral("Достигнут предел шагов агента (%1).").arg(mConfig.maxSteps);
+                mIncompleteReport = mExecutionBudget.buildIncompleteReport(&mDependencyPlan, mLastError);
+                transitionTo(AiAgentRunState::Failed, QStringLiteral("budget_exhausted"), stepId, mIncompleteReport);
+                return;
+            }
         }
         QString budgetReason;
-        if (mExecutionBudget.isExhausted(&budgetReason)) {
+        if (!sendToolFreeWrapup && mExecutionBudget.isExhausted(&budgetReason)) {
             mLastError = budgetReason;
             mIncompleteReport = mExecutionBudget.buildIncompleteReport(&mDependencyPlan, budgetReason);
             transitionTo(AiAgentRunState::Failed, QStringLiteral("budget_exhausted"), stepId, mIncompleteReport);
@@ -641,7 +722,8 @@ void AiAgentRunner::pumpLoop()
         transitionTo(AiAgentRunState::RequestingModel, QStringLiteral("state_changed"), stepId,
                      QJsonObject{{QStringLiteral("turn"), mStepCount}});
 
-        const QJsonArray toolsForReq = resolveToolsForRequest();
+        const QJsonArray toolsForReq = sendToolFreeWrapup ? QJsonArray{} : resolveToolsForRequest();
+        const int toolsBytes = static_cast<int>(QJsonDocument(toolsForReq).toJson(QJsonDocument::Compact).size());
         AiContextBudgetManager::updateDigestFromMessages(mMessages, mWorkingDigest);
         mLastMeasuredBudget = AiContextBudgetManager::measureBudget(
             mConfig.systemPrompt, toolsForReq, mMessages, mConfig.contextWindowTokens);
@@ -669,18 +751,57 @@ void AiAgentRunner::pumpLoop()
             }
         }
 
+        // Reset per-request CoT watchdog state
+        mStepReasoningBuffer.clear();
+        mLastCotCheckLen = 0;
+        mStepHasTextDelta = false;
+        mStepCotLoopAborted = false;
+
         AiModelRequest req;
-        req.requestId = QStringLiteral("%1_s%2").arg(mRunCtx.runId).arg(mStepCount);
+        req.requestId = QStringLiteral("%1_s%2_r%3").arg(mRunCtx.runId).arg(mStepCount).arg(++mRequestSequence);
         req.profile = mConfig.profile;
         req.messages = mMessages;
         req.tools = toolsForReq;
-        req.options.reasoningEffort = mConfig.reasoningEffort;
+        req.options.reasoningEffort = mHasForcedReasoningEffort ? mForcedReasoningEffort : mConfig.reasoningEffort;
         req.options.enableStreaming = mConfig.enableStreaming;
         req.options.enablePromptCaching = mConfig.enablePromptCaching;
         if (mConfig.maxOutputTokens > 0) {
             req.options.maxOutputTokens = mConfig.maxOutputTokens;
         }
         req.turnIndex = mStepCount;
+        req.onReasoningDelta = [this, stepId](const QString &chunk) {
+            if (mStepCotLoopAborted) return;
+            mStepReasoningBuffer.append(chunk);
+            emitEvent(QStringLiteral("stream_reasoning_delta"), stepId, QJsonObject{{QStringLiteral("chunk"), chunk}});
+            if (!mStepHasTextDelta
+                && mStepReasoningBuffer.size() >= 2400
+                && (mStepReasoningBuffer.size() - mLastCotCheckLen) >= 800) {
+                mLastCotCheckLen = mStepReasoningBuffer.size();
+                const auto loopInfo = AiContextCompactor::detectReasoningLoop(mStepReasoningBuffer);
+                if (loopInfo.loopDetected) {
+                    mStepCotLoopAborted = true;
+                    emitEvent(QStringLiteral("reasoning_loop_aborted"), stepId, QJsonObject{
+                        {QStringLiteral("reason"), loopInfo.reason},
+                        {QStringLiteral("reasoning_chars"), mStepReasoningBuffer.size()},
+                        {QStringLiteral("recovery_attempt"), mCotLoopRecoveries + 1},
+                        {QStringLiteral("max_recoveries"), mConfig.maxCotLoopRecoveries}
+                    });
+                    if (mDeps.transport) {
+                        mDeps.transport->cancel();
+                    }
+                }
+            }
+        };
+        req.onToolCallStarted = [this, stepId](const QString &toolName) {
+            emitEvent(QStringLiteral("stream_tool_call_started"), stepId, QJsonObject{{QStringLiteral("tool"), toolName}});
+        };
+
+        emitEvent(QStringLiteral("model_request_started"), stepId, QJsonObject{
+            {QStringLiteral("request_id"), req.requestId},
+            {QStringLiteral("tools_count"), toolsForReq.size()},
+            {QStringLiteral("tools_bytes"), toolsBytes},
+            {QStringLiteral("tool_free_wrapup"), sendToolFreeWrapup}
+        });
 
         mAwaitingAsyncTransport = true;
         auto completedSynchronously = std::make_shared<bool>(false);
@@ -690,6 +811,7 @@ void AiAgentRunner::pumpLoop()
             req,
             [this, stepId](const QString &chunk) {
                 // Streaming chunks are strictly display-only
+                mStepHasTextDelta = true;
                 emitEvent(QStringLiteral("stream_delta"), stepId, QJsonObject{{QStringLiteral("chunk"), chunk}});
             },
             [this, completedSynchronously, dispatchVersion, stepId](const QString &responseId, const AiLlmResponse &resp) {
@@ -707,11 +829,57 @@ void AiAgentRunner::pumpLoop()
     }
 }
 
+void AiAgentRunner::finalizeVerificationFailure(const QString &stepId)
+{
+    mLastError = QStringLiteral("Не все правки прошли проверку (%1 ошибок): нельзя объявить успех.")
+                     .arg(mVerificationLedger.failedRecords().size());
+    mDeliveryStatus = mVerificationLedger.hasAnyVerified()
+        ? AiRunDeliveryStatus::PartialResult
+        : AiRunDeliveryStatus::Error;
+    mDecisions.append(QStringLiteral("edit_self_verification_blocked"));
+    transitionTo(AiAgentRunState::Failed, QStringLiteral("edit_verification_failed"), stepId,
+                 mVerificationLedger.toJson());
+}
+
 void AiAgentRunner::handleModelResponse(const QString &responseId,
                                         const AiLlmResponse &resp,
                                         const QString &stepId)
 {
     if (isTerminalState(mState) || mState == AiAgentRunState::Cancelling) {
+        return;
+    }
+
+    // Handle streaming CoT reasoning-loop abort cleanly before generic !resp.ok failure
+    if (mStepCotLoopAborted) {
+        const QString excerpt = AiContextCompactor::extractUsefulReasoningExcerpt(mStepReasoningBuffer);
+        mStepCotLoopAborted = false;
+        mStepReasoningBuffer.clear();
+        mLastCotCheckLen = 0;
+        if (mCotLoopRecoveries < mConfig.maxCotLoopRecoveries) {
+            ++mCotLoopRecoveries;
+            mHasForcedReasoningEffort = true;
+            mForcedReasoningEffort = (mCotLoopRecoveries == 1) ? AiReasoningEffort::Low : AiReasoningEffort::Off;
+            QString recoveryPrompt = QStringLiteral(
+                "Обнаружено зацикливание рассуждений (CoT loop). Немедленно переходи к конкретному действию или итоговому ответу без повторных проверок.");
+            if (!excerpt.trimmed().isEmpty()) {
+                recoveryPrompt += QStringLiteral("\nКраткая выжимка уже установленного:\n%1").arg(excerpt.left(800));
+            }
+            mMessages.append(QJsonObject{
+                {QStringLiteral("role"), QStringLiteral("user")},
+                {QStringLiteral("content"), recoveryPrompt}
+            });
+            mDecisions.append(QStringLiteral("cot_loop_recovery:%1").arg(mCotLoopRecoveries));
+            if (mDeps.transport && !mDeps.transport->isOffline()) {
+                pumpLoop();
+            }
+            return;
+        }
+        mLastError = QStringLiteral("Обнаружено повторное зацикливание рассуждений модели (CoT loop).");
+        mDeliveryStatus = AiRunDeliveryStatus::Error;
+        mDecisions.append(QStringLiteral("reasoning_loop_detected"));
+        transitionTo(AiAgentRunState::Failed, QStringLiteral("reasoning_loop_detected"), stepId,
+                     QJsonObject{{QStringLiteral("error"), mLastError},
+                                 {QStringLiteral("recoveries"), mCotLoopRecoveries}});
         return;
     }
 
@@ -726,6 +894,23 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
     }
 
     if (!resp.ok) {
+        if (mAwaitingVerificationCorrectiveTurn) {
+            // Fixed-length offline transport exhausted on optional corrective step:
+            // preserve the model's earlier answer & true ledger status (PartialResult/Error) instead of clobbering it.
+            mAwaitingVerificationCorrectiveTurn = false;
+            mFinalAnswer = mSavedFinalAnswerBeforeCorrection;
+            mSavedFinalAnswerBeforeCorrection.clear();
+            finalizeVerificationFailure(stepId);
+            return;
+        }
+        if (mAwaitingMalformedJsonRepair) {
+            mAwaitingMalformedJsonRepair = false;
+            mLastError = QStringLiteral("Разорванные аргументы вызова инструмента '%1'.").arg(mLastParseFailedToolName);
+            mDecisions.append(QStringLiteral("interrupted_arguments_rejected"));
+            transitionTo(AiAgentRunState::Failed, QStringLiteral("failed"), stepId,
+                         QJsonObject{{QStringLiteral("error"), mLastError}});
+            return;
+        }
         mLastError = resp.error.isEmpty() ? QStringLiteral("Сбой ответа модели.") : resp.error;
         const bool cancelledNow = mRunCtx.isCancelled();
         mDecisions.append(cancelledNow ? QStringLiteral("cancelled_on_model_error") : QStringLiteral("model_error"));
@@ -736,13 +921,16 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
         return;
     }
 
+    mAwaitingVerificationCorrectiveTurn = false;
+    mAwaitingMalformedJsonRepair = false;
     mExecutionBudget.recordModelUsage(resp.usage.promptTokens, resp.usage.completionTokens, resp.usage.costUsd);
 
     bool hasParseFailedTool = false;
+    QString firstParseFailedName;
     for (const AiToolCall &tc : resp.toolCalls) {
         if (tc.argumentsParseFailed) {
             hasParseFailedTool = true;
-            break;
+            if (firstParseFailedName.isEmpty()) firstParseFailedName = tc.name;
         }
     }
     const bool isEmptyDegenerate = resp.toolCalls.isEmpty() &&
@@ -769,14 +957,73 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
     }
     mConsecutiveDegenerateRetries = 0;
 
-    for (const AiToolCall &tc : resp.toolCalls) {
-        if (tc.argumentsParseFailed) {
-            mLastError = QStringLiteral("Разорванные аргументы вызова инструмента '%1'.").arg(tc.name);
-            mDecisions.append(QStringLiteral("interrupted_arguments_rejected"));
-            transitionTo(AiAgentRunState::Failed, QStringLiteral("failed"), stepId,
-                         QJsonObject{{QStringLiteral("error"), mLastError}});
+    if (hasParseFailedTool) {
+        if (mMalformedJsonRepairTurnsUsed < mConfig.maxMalformedJsonRepairTurns) {
+            ++mMalformedJsonRepairTurnsUsed;
+            mAwaitingMalformedJsonRepair = true;
+            mLastParseFailedToolName = firstParseFailedName;
+
+            QJsonArray tcArr;
+            for (int i = 0; i < resp.toolCalls.size(); ++i) {
+                const AiToolCall &tc = resp.toolCalls.at(i);
+                const QString callId = tc.id.isEmpty() ? QStringLiteral("bad_call_%1_%2").arg(mStepCount).arg(i) : tc.id;
+                const QString argsStr = tc.argumentsParseFailed
+                    ? tc.rawArgumentsSnippet.left(240)
+                    : QString::fromUtf8(QJsonDocument(tc.arguments).toJson(QJsonDocument::Compact));
+                tcArr.append(QJsonObject{
+                    {QStringLiteral("id"), callId},
+                    {QStringLiteral("type"), QStringLiteral("function")},
+                    {QStringLiteral("function"), QJsonObject{
+                        {QStringLiteral("name"), tc.name},
+                        {QStringLiteral("arguments"), argsStr}
+                    }}
+                });
+            }
+            mMessages.append(QJsonObject{
+                {QStringLiteral("role"), QStringLiteral("assistant")},
+                {QStringLiteral("content"), resp.content},
+                {QStringLiteral("tool_calls"), tcArr}
+            });
+            for (int i = 0; i < resp.toolCalls.size(); ++i) {
+                const AiToolCall &tc = resp.toolCalls.at(i);
+                const QString callId = tc.id.isEmpty() ? QStringLiteral("bad_call_%1_%2").arg(mStepCount).arg(i) : tc.id;
+                const QJsonObject errPayload = tc.argumentsParseFailed
+                    ? QJsonObject{
+                          {QStringLiteral("ok"), false},
+                          {QStringLiteral("error_code"), QStringLiteral("invalid_tool_arguments_json")},
+                          {QStringLiteral("tool"), tc.name},
+                          {QStringLiteral("error"), QStringLiteral("Malformed/truncated JSON arguments. Re-emit valid compact JSON matching the tool schema.")},
+                          {QStringLiteral("raw_arguments_snippet"), tc.rawArgumentsSnippet.left(240)}
+                      }
+                    : QJsonObject{
+                          {QStringLiteral("ok"), false},
+                          {QStringLiteral("skipped_due_to_sibling_parse_error"), true},
+                          {QStringLiteral("error"), QStringLiteral("Retry after fixing malformed sibling tool arguments.")}
+                      };
+                mMessages.append(QJsonObject{
+                    {QStringLiteral("role"), QStringLiteral("tool")},
+                    {QStringLiteral("tool_call_id"), callId},
+                    {QStringLiteral("content"), QString::fromUtf8(QJsonDocument(errPayload).toJson(QJsonDocument::Compact))}
+                });
+            }
+            emitEvent(QStringLiteral("malformed_json_repair"), stepId, QJsonObject{
+                {QStringLiteral("tool"), firstParseFailedName},
+                {QStringLiteral("attempt"), mMalformedJsonRepairTurnsUsed},
+                {QStringLiteral("max_attempts"), mConfig.maxMalformedJsonRepairTurns}
+            });
+            mDecisions.append(QStringLiteral("malformed_json_repair:%1").arg(firstParseFailedName));
+            ++mStepCount;
+            transitionTo(AiAgentRunState::Checking, QStringLiteral("state_changed"), stepId);
+            if (mDeps.transport && !mDeps.transport->isOffline()) {
+                pumpLoop();
+            }
             return;
         }
+        mLastError = QStringLiteral("Разорванные аргументы вызова инструмента '%1'.").arg(firstParseFailedName);
+        mDecisions.append(QStringLiteral("interrupted_arguments_rejected"));
+        transitionTo(AiAgentRunState::Failed, QStringLiteral("failed"), stepId,
+                     QJsonObject{{QStringLiteral("error"), mLastError}});
+        return;
     }
 
     QJsonObject assistantMsg = resp.rawAssistantMessage;
@@ -805,13 +1052,22 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
     }
     mMessages.append(assistantMsg);
     emitEvent(QStringLiteral("assistant_turn"), stepId, QJsonObject{
+        {QStringLiteral("ok"), resp.ok},
+        {QStringLiteral("error"), resp.error},
         {QStringLiteral("content"), resp.content},
         {QStringLiteral("reasoning"), resp.reasoning},
         {QStringLiteral("has_tool_calls"), !resp.toolCalls.isEmpty()},
-        {QStringLiteral("tool_calls_count"), resp.toolCalls.size()}
+        {QStringLiteral("tool_calls_count"), resp.toolCalls.size()},
+        {QStringLiteral("usage"), QJsonObject{
+            {QStringLiteral("prompt_tokens"), resp.usage.promptTokens},
+            {QStringLiteral("completion_tokens"), resp.usage.completionTokens},
+            {QStringLiteral("cached_tokens"), resp.usage.cachedTokens},
+            {QStringLiteral("cost_usd"), resp.usage.costUsd}
+        }}
     });
 
-    if (resp.toolCalls.isEmpty()) {
+    if (resp.toolCalls.isEmpty() || mAwaitingStepLimitWrapup) {
+        mAwaitingStepLimitWrapup = false;
         // Refresh disk hashes & upstream dependency staleness before allowing completion
         mVerificationLedger.refreshStaleness();
         if (mVerificationLedger.hasClarificationRequired()) {
@@ -823,6 +1079,7 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
             return;
         }
         if (mVerificationLedger.hasAnyStale()) {
+            mFinalAnswer = resp.content;
             mLastError = QStringLiteral("Обнаружен устаревший результат после изменения исходного файла.");
             mDeliveryStatus = mVerificationLedger.hasAnyVerified()
                 ? AiRunDeliveryStatus::PartialResult
@@ -833,14 +1090,46 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
             return;
         }
         if (mVerificationLedger.hasAnyFailure()) {
-            mLastError = QStringLiteral("Не все правки прошли проверку (%1 ошибок): нельзя объявить успех.")
-                             .arg(mVerificationLedger.failedRecords().size());
-            mDeliveryStatus = mVerificationLedger.hasAnyVerified()
-                ? AiRunDeliveryStatus::PartialResult
-                : AiRunDeliveryStatus::Error;
-            mDecisions.append(QStringLiteral("edit_self_verification_blocked"));
-            transitionTo(AiAgentRunState::Failed, QStringLiteral("edit_verification_failed"), stepId,
-                         mVerificationLedger.toJson());
+            mFinalAnswer = resp.content;
+            if (mVerificationCorrectiveTurnsUsed < mConfig.maxVerificationCorrectiveTurns) {
+                ++mVerificationCorrectiveTurnsUsed;
+                mAwaitingVerificationCorrectiveTurn = true;
+                mSavedFinalAnswerBeforeCorrection = resp.content;
+
+                QStringList lines;
+                QJsonArray failedChecksArr;
+                for (const AiTargetVerificationRecord &fr : mVerificationLedger.failedRecords()) {
+                    const QString checks = fr.outcome.failedChecks.join(QStringLiteral("; "));
+                    lines << QStringLiteral("- %1 (%2, status=%3): %4")
+                                 .arg(fr.targetKey, fr.toolName, fr.outcome.status,
+                                      checks.isEmpty() ? QStringLiteral("verification_failed") : checks);
+                    failedChecksArr.append(QJsonObject{
+                        {QStringLiteral("target_key"), fr.targetKey},
+                        {QStringLiteral("tool"), fr.toolName},
+                        {QStringLiteral("status"), fr.outcome.status},
+                        {QStringLiteral("failed_checks"), QJsonArray::fromStringList(fr.outcome.failedChecks)}
+                    });
+                }
+                const QString correctivePrompt = QStringLiteral(
+                    "Нельзя завершить задачу: не все правки прошли проверку:\n%1\n"
+                    "Исправь указанные проблемы и добейся подтверждённого результата, либо честно сообщи об ограничении.")
+                    .arg(lines.join(QLatin1Char('\n')));
+                mMessages.append(QJsonObject{
+                    {QStringLiteral("role"), QStringLiteral("user")},
+                    {QStringLiteral("content"), correctivePrompt}
+                });
+                emitEvent(QStringLiteral("verification_corrective_turn"), stepId, QJsonObject{
+                    {QStringLiteral("attempt"), mVerificationCorrectiveTurnsUsed},
+                    {QStringLiteral("failed_checks"), failedChecksArr}
+                });
+                mDecisions.append(QStringLiteral("verification_corrective_turn"));
+                transitionTo(AiAgentRunState::Checking, QStringLiteral("state_changed"), stepId);
+                if (mDeps.transport && !mDeps.transport->isOffline()) {
+                    pumpLoop();
+                }
+                return;
+            }
+            finalizeVerificationFailure(stepId);
             return;
         }
         if (resp.content.trimmed().isEmpty() && !mVerificationLedger.hasAnyVerified() && !hasStagedPlan()) {
@@ -914,8 +1203,11 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
 
             QElapsedTimer et;
             et.start();
-            QJsonObject normArgs = AiAgentService::normalizeToolArguments(tc.name, tc.arguments);
+            QStringList normNotes;
+            QJsonObject normArgs = AiAgentService::normalizeToolArguments(tc.name, tc.arguments, &normNotes);
             QJsonObject rawToolResult;
+            bool blockedBySandbox = false;
+            QString loopWarnHint;
 
             if (tc.name == QLatin1String("delegate_specialist")) {
                 const QString roleRaw = tc.arguments.value(QStringLiteral("role")).toString().trimmed().toLower();
@@ -951,9 +1243,12 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
                     {QStringLiteral("result"), prop.toJson()}
                 };
             } else {
-                const AiToolCatalogValidation catVal = mCatalog
+                AiToolCatalogValidation catVal = mCatalog
                     ? mCatalog->validateInvocation(tc.name, tc.arguments, mConfig.toolScope, mActiveGroups)
-                    : AiToolCatalogValidation{true, QString(), QString(), normArgs};
+                    : AiToolCatalogValidation{true, QString(), QString(), normArgs, {}};
+                if (!catVal.ok && catVal.denialCode == QLatin1String("tool_not_active_in_run")) {
+                    tryAutoActivateGroups(tc, catVal, stepId);
+                }
                 if (!catVal.normalizedArgs.isEmpty()) {
                     normArgs = catVal.normalizedArgs;
                 }
@@ -961,6 +1256,13 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
                 AiCycleGuardDecision cycleDec;
                 if (mConfig.enableCycleGuard && catVal.ok) {
                     cycleDec = mCycleGuard.checkBeforeExecute(tc.name, normArgs);
+                }
+                AiLoopGuardDecision lgDec;
+                if (mDeps.loopGuard && catVal.ok && !cycleDec.blocked) {
+                    lgDec = mDeps.loopGuard->checkBeforeExecute(tc.name, normArgs);
+                    if (lgDec.action == AiLoopGuardAction::WarnRepeat) {
+                        loopWarnHint = lgDec.hint;
+                    }
                 }
 
                 if (cycleDec.blocked) {
@@ -970,55 +1272,105 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
                         {QStringLiteral("denial_code"), cycleDec.denialCode},
                         {QStringLiteral("error"), cycleDec.reason}
                     };
-                } else if (!catVal.ok) {
+                } else if (lgDec.action == AiLoopGuardAction::BlockLoop) {
                     rawToolResult = QJsonObject{
+                        {QStringLiteral("ok"), false},
+                        {QStringLiteral("denied"), true},
+                        {QStringLiteral("denial_code"), QStringLiteral("loop_breaker_tripped")},
+                        {QStringLiteral("loop_breaker_tripped"), true},
+                        {QStringLiteral("error"), lgDec.hint}
+                    };
+                } else if (!catVal.ok) {
+                    QJsonObject errObj{
                         {QStringLiteral("ok"), false},
                         {QStringLiteral("denied"), true},
                         {QStringLiteral("denial_code"), catVal.denialCode},
                         {QStringLiteral("error"), catVal.error}
                     };
-                } else {
-                    const QString preTarget = AiEditSelfVerificationGate::extractTargetPathForTool(
-                        tc.name, tc.id, normArgs, QJsonObject{});
-                    const QString beforeSha = (preTarget.contains(QLatin1Char('/')) || preTarget.contains(QLatin1Char('\\')) ||
-                                               (preTarget.size() >= 3 && preTarget[1] == QLatin1Char(':')))
-                        ? AiEditSelfVerificationGate::computeFileSha256Hex(preTarget)
-                        : QString();
-
-                    rawToolResult = mDeps.toolService->executeTool(tc.name, tc.arguments, mRunCtx);
-                    mCycleGuard.recordResult(tc.name, normArgs, rawToolResult);
-                    mExecutionBudget.recordToolCall();
-                    const AiToolEffects polEffects = AiToolAccessPolicy::evaluateEffects(tc.name, normArgs);
-                    const bool isMutatingTool = isMutatingEffectSet(polEffects);
-                    const bool wasDenied = rawToolResult.value(QStringLiteral("denied")).toBool(false);
-                    const bool toolOk = rawToolResult.value(QStringLiteral("ok")).toBool(false);
-                    if (!wasDenied && isMutatingTool) {
-                        mHadAnyMutationAttempt = true;
+                    if (!catVal.suggestedGroups.isEmpty()) {
+                        errObj.insert(QStringLiteral("suggested_groups"), QJsonArray::fromStringList(catVal.suggestedGroups));
                     }
-                    if (!wasDenied && (isMutatingTool || (toolOk && static_cast<bool>(mDeps.editVerificationGate)))) {
-                        const AiTargetVerificationRecord rec = AiEditSelfVerificationGate::assessMutatingToolResult(
-                            tc.name, tc.id, normArgs, rawToolResult, beforeSha, false,
-                            mDeps.editVerificationGate, nowUtcMs());
-                        mVerificationLedger.recordAssessment(rec);
-                        for (const QString &dep : AiEditSelfVerificationGate::extractUpstreamDependencyPaths(rec.targetKey, normArgs)) {
-                            mVerificationLedger.registerDependency(rec.targetKey, dep);
+                    rawToolResult = errObj;
+                } else {
+                    QJsonObject execArgs = normArgs;
+                    bool intercepted = false;
+                    if (mDeps.toolInterceptor) {
+                        const AiToolInterceptOutcome ic = mDeps.toolInterceptor(tc.name, normArgs, mRunCtx);
+                        if (ic.handled) {
+                            intercepted = true;
+                            blockedBySandbox = ic.blockedBySandbox;
+                            rawToolResult = ic.syntheticResult;
+                        } else if (!ic.rewrittenArgs.isEmpty()) {
+                            execArgs = ic.rewrittenArgs;
+                            normArgs = ic.rewrittenArgs;
                         }
-                        if (toolOk) {
-                            rawToolResult.insert(QStringLiteral("verification"), rec.outcome.toJson());
-                            if (mDeps.editVerificationGate && !rec.outcome.passed) {
-                                rawToolResult.insert(QStringLiteral("ok"), false);
-                                rawToolResult.insert(QStringLiteral("denied"), true);
-                                rawToolResult.insert(QStringLiteral("denial_code"), rec.outcome.status);
-                                rawToolResult.insert(QStringLiteral("error"),
-                                                     QStringLiteral("Самопроверка правки не пройдена: %1").arg(rec.outcome.status));
+                    }
+
+                    if (!intercepted) {
+                        const QString preTarget = AiEditSelfVerificationGate::extractTargetPathForTool(
+                            tc.name, tc.id, normArgs, QJsonObject{});
+                        const QString beforeSha = (preTarget.contains(QLatin1Char('/')) || preTarget.contains(QLatin1Char('\\')) ||
+                                                   (preTarget.size() >= 3 && preTarget[1] == QLatin1Char(':')))
+                            ? AiEditSelfVerificationGate::computeFileSha256Hex(preTarget)
+                            : QString();
+
+                        if (mDeps.workspaceOverlay) {
+                            AiToolExecutionContext effCtx = mRunCtx.accessContext;
+                            effCtx.channel = mRunCtx.channel;
+                            effCtx.enforceChannelAllowlist = true;
+                            rawToolResult = mDeps.workspaceOverlay->executeTool(*mDeps.toolService, tc.name, execArgs, effCtx);
+                        } else {
+                            rawToolResult = mDeps.toolService->executeTool(tc.name, execArgs, mRunCtx);
+                        }
+                        mCycleGuard.recordResult(tc.name, normArgs, rawToolResult);
+                        if (mDeps.loopGuard) {
+                            const QString postHint = mDeps.loopGuard->recordResult(tc.name, normArgs, rawToolResult);
+                            if (!postHint.isEmpty()) {
+                                loopWarnHint = loopWarnHint.isEmpty() ? postHint : (loopWarnHint + QLatin1Char('\n') + postHint);
                             }
+                        }
+                        mExecutionBudget.recordToolCall();
+                        const AiToolEffects polEffects = AiToolAccessPolicy::evaluateEffects(tc.name, normArgs);
+                        const bool isMutatingTool = isMutatingEffectSet(polEffects);
+                        const bool wasDenied = rawToolResult.value(QStringLiteral("denied")).toBool(false);
+                        const bool toolOk = rawToolResult.value(QStringLiteral("ok")).toBool(false);
+                        if (!wasDenied && isMutatingTool) {
+                            mHadAnyMutationAttempt = true;
+                        }
+                        if (!wasDenied && (isMutatingTool || (toolOk && static_cast<bool>(mDeps.editVerificationGate)))) {
+                            const AiTargetVerificationRecord rec = AiEditSelfVerificationGate::assessMutatingToolResult(
+                                tc.name, tc.id, normArgs, rawToolResult, beforeSha,
+                                mDeps.workspaceOverlay && mDeps.workspaceOverlay->mode() == AiWorkspaceOverlayMode::PlanStaging,
+                                mDeps.editVerificationGate, nowUtcMs());
+                            mVerificationLedger.recordAssessment(rec);
+                            for (const QString &dep : AiEditSelfVerificationGate::extractUpstreamDependencyPaths(rec.targetKey, normArgs)) {
+                                mVerificationLedger.registerDependency(rec.targetKey, dep);
+                            }
+                            if (toolOk) {
+                                rawToolResult.insert(QStringLiteral("verification"), rec.outcome.toJson());
+                                if (mDeps.editVerificationGate && !rec.outcome.passed) {
+                                    rawToolResult.insert(QStringLiteral("ok"), false);
+                                    rawToolResult.insert(QStringLiteral("denied"), true);
+                                    rawToolResult.insert(QStringLiteral("denial_code"), rec.outcome.status);
+                                    rawToolResult.insert(QStringLiteral("error"),
+                                                         QStringLiteral("Самопроверка правки не пройдена: %1").arg(rec.outcome.status));
+                                }
+                            }
+                        }
+                    } else if (mDeps.loopGuard) {
+                        const QString postHint = mDeps.loopGuard->recordResult(tc.name, normArgs, rawToolResult);
+                        if (!postHint.isEmpty()) {
+                            loopWarnHint = loopWarnHint.isEmpty() ? postHint : (loopWarnHint + QLatin1Char('\n') + postHint);
                         }
                     }
                 }
             }
-            finishExecutedToolRecord(tc, normArgs, rawToolResult, et.elapsed(), stepId);
+            finishExecutedToolRecord(tc, normArgs, rawToolResult, et.elapsed(), stepId,
+                                     normNotes, blockedBySandbox, loopWarnHint);
         }
     }
+
+    flushPendingVisionImagesToMessages();
 
     ++mStepCount;
     transitionTo(AiAgentRunState::Checking, QStringLiteral("state_changed"), stepId);
@@ -1032,11 +1384,101 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
     }
 }
 
+bool AiAgentRunner::tryAutoActivateGroups(const AiToolCall &tc,
+                                          AiToolCatalogValidation &catValInOut,
+                                          const QString &stepId)
+{
+    if (!mCatalog || !mDeps.toolService || !mConfig.autoActivateToolGroups
+        || mConfig.toolScope != AiToolScope::Auto || catValInOut.suggestedGroups.isEmpty()) {
+        return false;
+    }
+    const AiToolDescriptor desc = AiToolAccessPolicy::descriptorForTool(tc.name);
+    if (mConfig.readOnlyAttachments && !desc.readOnlyByDefault) {
+        return false;
+    }
+    AiToolExecutionContext effCtx = mRunCtx.accessContext;
+    effCtx.channel = mRunCtx.channel;
+    effCtx.enforceChannelAllowlist = true;
+    const AiToolAccessDecision accessDec = mDeps.toolService->evaluateToolAccess(tc.name, tc.arguments, effCtx);
+    if (!accessDec.allowed) {
+        return false;
+    }
+    for (const QString &gid : catValInOut.suggestedGroups) {
+        mActiveGroups.insert(gid);
+    }
+    emitEvent(QStringLiteral("tool_groups_activated"), stepId, QJsonObject{
+        {QStringLiteral("groups"), QJsonArray::fromStringList(catValInOut.suggestedGroups)},
+        {QStringLiteral("tool"), tc.name},
+        {QStringLiteral("reason"), QStringLiteral("auto_activated_on_call")}
+    });
+    catValInOut = mCatalog->validateInvocation(tc.name, tc.arguments, mConfig.toolScope, mActiveGroups);
+    return catValInOut.ok;
+}
+
+void AiAgentRunner::flushPendingVisionImagesToMessages()
+{
+    if (mTurnPendingVisionImages.isEmpty()) {
+        return;
+    }
+    // Replace older multimodal vision turns with a compact text marker so base64 blobs do not accumulate
+    for (int i = 0; i < mMessages.size(); ++i) {
+        const QJsonObject msg = mMessages.at(i).toObject();
+        if (msg.value(QStringLiteral("role")).toString() != QLatin1String("user")) continue;
+        const bool isVisionTurn = msg.value(QStringLiteral("_aicore_vision_turn")).toBool(false);
+        if (isVisionTurn) {
+            mMessages[i] = QJsonObject{
+                {QStringLiteral("role"), QStringLiteral("user")},
+                {QStringLiteral("content"), QStringLiteral("[Предыдущее превью чертежа/документа уже просмотрено]")}
+            };
+        }
+    }
+
+    QJsonArray parts;
+    parts.append(QJsonObject{
+        {QStringLiteral("type"), QStringLiteral("text")},
+        {QStringLiteral("text"), QStringLiteral("Превью результатов инструментов для визуальной проверки:")}
+    });
+    for (const QJsonValue &iv : mTurnPendingVisionImages) {
+        QString url;
+        QString label;
+        if (iv.isObject()) {
+            const QJsonObject io = iv.toObject();
+            url = io.value(QStringLiteral("data_url")).toString();
+            if (url.isEmpty()) url = io.value(QStringLiteral("url")).toString();
+            label = io.value(QStringLiteral("label")).toString();
+        } else if (iv.isString()) {
+            url = iv.toString();
+        }
+        if (url.isEmpty()) continue;
+        if (!label.isEmpty()) {
+            parts.append(QJsonObject{
+                {QStringLiteral("type"), QStringLiteral("text")},
+                {QStringLiteral("text"), label}
+            });
+        }
+        parts.append(QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("image_url")},
+            {QStringLiteral("image_url"), QJsonObject{{QStringLiteral("url"), url}}}
+        });
+    }
+    mTurnPendingVisionImages = QJsonArray{};
+    if (parts.size() > 1) {
+        mMessages.append(QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("user")},
+            {QStringLiteral("_aicore_vision_turn"), true},
+            {QStringLiteral("content"), parts}
+        });
+    }
+}
+
 void AiAgentRunner::finishExecutedToolRecord(const AiToolCall &tc,
                                              const QJsonObject &normArgs,
                                              const QJsonObject &rawToolResult,
                                              qint64 elapsedMs,
-                                             const QString &stepId)
+                                             const QString &stepId,
+                                             const QStringList &normalizationNotes,
+                                             bool blockedBySandbox,
+                                             const QString &loopWarnHint)
 {
     AiAgentToolExecutionRecord rec;
     rec.callId = tc.id;
@@ -1046,8 +1488,10 @@ void AiAgentRunner::finishExecutedToolRecord(const AiToolCall &tc,
     rec.normalizedArgs = normArgs;
     rec.ok = rawToolResult.value(QStringLiteral("ok")).toBool(false);
     rec.denied = rawToolResult.value(QStringLiteral("denied")).toBool(false);
+    rec.blockedBySandbox = blockedBySandbox;
     rec.denialCode = rawToolResult.value(QStringLiteral("denial_code")).toString();
     rec.error = rawToolResult.value(QStringLiteral("error")).toString();
+    rec.normalizationNotes = normalizationNotes;
     rec.result = rawToolResult.value(QStringLiteral("result")).toObject();
     rec.durationMs = elapsedMs;
     rec.resultSummary = QString::fromUtf8(QJsonDocument(rec.ok ? rec.result : rawToolResult).toJson(QJsonDocument::Compact)).left(600);
@@ -1056,9 +1500,21 @@ void AiAgentRunner::finishExecutedToolRecord(const AiToolCall &tc,
     if (rec.ok) {
         const QString outPath = rec.result.value(QStringLiteral("output_path")).toString();
         if (!outPath.isEmpty()) mProducedArtifacts << outPath;
-        if (tc.name == QLatin1String("enable_tool_group")) {
+        if (tc.name == QLatin1String("enable_tool_group") || tc.name == QLatin1String("request_tool_group")) {
+            QStringList added;
             for (const QJsonValue &gv : rec.result.value(QStringLiteral("activated_groups")).toArray()) {
-                mActiveGroups.insert(gv.toString());
+                const QString g = gv.toString();
+                if (!g.isEmpty()) {
+                    mActiveGroups.insert(g);
+                    added << g;
+                }
+            }
+            if (!added.isEmpty()) {
+                emitEvent(QStringLiteral("tool_groups_activated"), stepId, QJsonObject{
+                    {QStringLiteral("groups"), QJsonArray::fromStringList(added)},
+                    {QStringLiteral("tool"), tc.name},
+                    {QStringLiteral("reason"), QStringLiteral("explicit_request")}
+                });
             }
         }
     } else if (rec.denied) {
@@ -1088,22 +1544,32 @@ void AiAgentRunner::finishExecutedToolRecord(const AiToolCall &tc,
 
     QJsonObject leanResult = rec.result;
     int strippedImages = 0;
+    QJsonArray extractedVisionImages;
     if (leanResult.contains(QStringLiteral("_vision_images"))) {
-        const QJsonArray imgs = leanResult.take(QStringLiteral("_vision_images")).toArray();
-        strippedImages = imgs.size();
+        extractedVisionImages = leanResult.take(QStringLiteral("_vision_images")).toArray();
+        strippedImages = extractedVisionImages.size();
         if (strippedImages > 0) {
             leanResult.insert(QStringLiteral("vision_images_stripped"), strippedImages);
+            if (mConfig.attachVisionImages && mConfig.profile.supportsVision) {
+                for (const QJsonValue &iv : extractedVisionImages) {
+                    if (mTurnPendingVisionImages.size() >= qMax(1, mConfig.maxVisionImagesPerTurn)) break;
+                    mTurnPendingVisionImages.append(iv);
+                }
+            }
         }
     }
 
     emitEvent(QStringLiteral("tool_executed"), stepId, QJsonObject{
         {QStringLiteral("tool"), tc.name},
-        {QStringLiteral("args"), tc.arguments},
+        {QStringLiteral("args"), normArgs},
+        {QStringLiteral("raw_args"), tc.arguments},
         {QStringLiteral("result"), leanResult},
         {QStringLiteral("ok"), rec.ok},
         {QStringLiteral("denied"), rec.denied},
+        {QStringLiteral("blocked_by_sandbox"), blockedBySandbox},
         {QStringLiteral("denial_code"), rec.denialCode},
         {QStringLiteral("error"), rec.error},
+        {QStringLiteral("normalization_notes"), QJsonArray::fromStringList(normalizationNotes)},
         {QStringLiteral("duration_ms"), elapsedMs}
     });
 
@@ -1115,8 +1581,15 @@ void AiAgentRunner::finishExecutedToolRecord(const AiToolCall &tc,
         if (resObj.contains(QStringLiteral("_vision_images"))) {
             const int imgCnt = resObj.take(QStringLiteral("_vision_images")).toArray().size();
             resObj.insert(QStringLiteral("vision_images_stripped"), imgCnt);
+            if (imgCnt > 0 && !(mConfig.attachVisionImages && mConfig.profile.supportsVision)) {
+                resObj.insert(QStringLiteral("vision_note"),
+                              QStringLiteral("Текущая модель не поддерживает Vision PNG; ориентируйся на текстовые метрики quality_report и JSON-результат."));
+            }
         }
         toolPayloadForLlm.insert(QStringLiteral("result"), resObj);
+    }
+    if (!loopWarnHint.isEmpty()) {
+        toolPayloadForLlm.insert(QStringLiteral("loop_breaker_hint"), loopWarnHint);
     }
     toolPayloadForLlm.insert(QStringLiteral("_untrusted_tool_data"), true);
     QString serializedStr = QString::fromUtf8(QJsonDocument(toolPayloadForLlm).toJson(QJsonDocument::Compact));
@@ -1141,7 +1614,7 @@ void AiAgentRunner::finishExecutedToolRecord(const AiToolCall &tc,
 
 bool AiAgentRunner::tryExecuteParallelReadBatch(const QList<AiToolCall> &calls, const QString &stepId)
 {
-    if (!mConfig.enableParallelReads || calls.size() < 2 || !mDeps.toolService) {
+    if (!mConfig.enableParallelReads || calls.size() < 2 || !mDeps.toolService || mDeps.toolInterceptor || mDeps.loopGuard) {
         return false;
     }
 
@@ -1157,12 +1630,16 @@ bool AiAgentRunner::tryExecuteParallelReadBatch(const QList<AiToolCall> &calls, 
     for (const AiToolCall &tc : calls) {
         if (tc.name == QLatin1String("ask_user_options") ||
             tc.name == QLatin1String("enable_tool_group") ||
+            tc.name == QLatin1String("request_tool_group") ||
             tc.name == QLatin1String("delegate_specialist")) {
             return false;
         }
-        const AiToolCatalogValidation catVal = mCatalog
+        AiToolCatalogValidation catVal = mCatalog
             ? mCatalog->validateInvocation(tc.name, tc.arguments, mConfig.toolScope, mActiveGroups)
-            : AiToolCatalogValidation{true, QString(), QString(), AiAgentService::normalizeToolArguments(tc.name, tc.arguments)};
+            : AiToolCatalogValidation{true, QString(), QString(), AiAgentService::normalizeToolArguments(tc.name, tc.arguments), {}};
+        if (!catVal.ok && catVal.denialCode == QLatin1String("tool_not_active_in_run")) {
+            tryAutoActivateGroups(tc, catVal, stepId);
+        }
         const QJsonObject normArgs = catVal.normalizedArgs.isEmpty()
             ? AiAgentService::normalizeToolArguments(tc.name, tc.arguments)
             : catVal.normalizedArgs;
@@ -1221,9 +1698,13 @@ bool AiAgentRunner::tryExecuteParallelReadBatch(const QList<AiToolCall> &calls, 
         }
 
         AiAgentService *svc = mDeps.toolService;
-        const AiToolCall tcCopy = tc;
-        spec.workFn = [svc, tcCopy](const AiRunContext &workerCtx) -> QJsonObject {
-            return svc->executeTool(tcCopy.name, tcCopy.arguments, workerCtx);
+        QJsonObject execArgs = normArgs;
+        if (mDeps.workspaceOverlay) {
+            mDeps.workspaceOverlay->rewriteReadArgs(tc.name, execArgs);
+        }
+        const QString tName = tc.name;
+        spec.workFn = [svc, tName, execArgs](const AiRunContext &workerCtx) -> QJsonObject {
+            return svc->executeTool(tName, execArgs, workerCtx);
         };
         specs.append(spec);
         toolNames << tc.name;

@@ -21,6 +21,7 @@
 #include <functional>
 #include <memory>
 
+class AiWorkspaceOverlay;
 struct AiRunCheckpoint;
 struct AiSpecialistTaskRequest;
 struct AiSpecialistProposal;
@@ -67,11 +68,21 @@ struct AICORE_EXPORT AiAgentToolExecutionRecord {
     QJsonObject normalizedArgs;
     bool ok = false;
     bool denied = false;
+    bool blockedBySandbox = false;
     QString denialCode;
     QString error;
+    QStringList normalizationNotes;
     QJsonObject result;
     QString resultSummary;
     qint64 durationMs = 0;
+};
+
+/// Optional interception result returned before invoking toolService->executeTool (W3-05).
+struct AICORE_EXPORT AiToolInterceptOutcome {
+    bool handled = false;
+    bool blockedBySandbox = false;
+    QJsonObject rewrittenArgs;
+    QJsonObject syntheticResult;
 };
 
 /// Result of issuing a state-version-checked command to AiAgentRunner.
@@ -90,6 +101,9 @@ struct AICORE_EXPORT AiAgentRunnerDeps {
     using EditVerifyFn = std::function<AiEditVerificationOutcome(const QString &toolName,
                                                                  const QJsonObject &normalizedArgs,
                                                                  const QJsonObject &toolResult)>;
+    using ToolInterceptFn = std::function<AiToolInterceptOutcome(const QString &toolName,
+                                                                 const QJsonObject &normalizedArgs,
+                                                                 const AiRunContext &ctx)>;
 
     AiAgentService *toolService = nullptr;
     std::shared_ptr<IAiModelTransport> transport;
@@ -99,6 +113,9 @@ struct AICORE_EXPORT AiAgentRunnerDeps {
     AiPlanStagingService::RevisionCheckFn planRevisionCheck;
     AiPlanStagingService::ApplyActionFn planApplyAction;
     EditVerifyFn editVerificationGate;
+    AiWorkspaceOverlay *workspaceOverlay = nullptr;
+    ToolInterceptFn toolInterceptor;
+    AiToolLoopGuard *loopGuard = nullptr;
 };
 
 /// Configuration for a single AiAgentRunner execution.
@@ -124,6 +141,13 @@ struct AICORE_EXPORT AiAgentRunnerConfig {
     bool enablePromptCaching = true;
     int maxOutputTokens = 0;
     int maxDegenerateRetries = 0; // >0 retries INVALID_TOOL_ARGUMENTS / EMPTY_RESPONSE before mutating history
+    bool autoActivateToolGroups = true;
+    bool attachVisionImages = true;
+    int maxVisionImagesPerTurn = 4;
+    int maxMalformedJsonRepairTurns = 2;
+    int maxCotLoopRecoveries = 2;
+    int maxVerificationCorrectiveTurns = 1;
+    bool allowStepLimitWrapup = false;
 };
 
 /// Headless unified agent loop & state machine (AG02).
@@ -152,6 +176,7 @@ public:
     const QJsonArray &messages() const { return mMessages; }
     const QList<AiAgentEvent> &events() const { return mEvents; }
     const QList<AiAgentToolExecutionRecord> &toolTrace() const { return mToolTrace; }
+    const QSet<QString> &activeGroups() const { return mActiveGroups; }
     QString finalAnswer() const { return mFinalAnswer; }
     QString lastError() const { return mLastError; }
     QString pendingQuestion() const { return mPendingQuestion; }
@@ -186,6 +211,9 @@ public:
 
     int compactionCount() const { return mCompactionCount; }
     int degenerateRetryCount() const { return mTotalDegenerateRetries; }
+    int malformedJsonRepairCount() const { return mMalformedJsonRepairTurnsUsed; }
+    int cotLoopRecoveryCount() const { return mCotLoopRecoveries; }
+    int verificationCorrectiveTurnCount() const { return mVerificationCorrectiveTurnsUsed; }
     int parallelBatchesExecuted() const { return mParallelBatchesExecuted; }
     int parallelReadsExecuted() const { return mParallelReadsExecuted; }
     int replanCount() const { return mReplanCount; }
@@ -198,6 +226,9 @@ public:
     /// Commands checked against `expectedStateVersion` to prevent stale/duplicate transitions.
     AiAgentCommandResult start(quint64 expectedStateVersion, const QString &userPrompt);
     AiAgentCommandResult answer(quint64 expectedStateVersion, const QString &userAnswer);
+    AiAgentCommandResult continueTurn(quint64 expectedStateVersion,
+                                      const QString &nextUserPrompt,
+                                      const QStringList &attachedExtensions = QStringList());
     AiAgentCommandResult approve(quint64 expectedStateVersion, const QJsonObject &approvalMeta = QJsonObject{});
     AiAgentCommandResult reject(quint64 expectedStateVersion, const QString &reason = QString());
     AiAgentCommandResult cancel(quint64 expectedStateVersion);
@@ -225,8 +256,16 @@ private:
                                   const QJsonObject &normArgs,
                                   const QJsonObject &rawToolResult,
                                   qint64 elapsedMs,
-                                  const QString &stepId);
+                                  const QString &stepId,
+                                  const QStringList &normalizationNotes = QStringList(),
+                                  bool blockedBySandbox = false,
+                                  const QString &loopWarnHint = QString());
+    void flushPendingVisionImagesToMessages();
+    bool tryAutoActivateGroups(const AiToolCall &tc,
+                               AiToolCatalogValidation &catValInOut,
+                               const QString &stepId);
     bool tryExecuteParallelReadBatch(const QList<AiToolCall> &calls, const QString &stepId);
+    void finalizeVerificationFailure(const QString &stepId);
     QJsonArray resolveToolsForRequest() const;
     AiAgentCommandResult makeConflictResult() const;
 
@@ -241,6 +280,7 @@ private:
     qint64 mStartedAtUtcMs = 0;
     qint64 mFinishedAtUtcMs = 0;
     int mStepCount = 0;
+    int mRequestSequence = 0;
     int mNextObserverId = 1;
 
     QJsonArray mMessages;
@@ -270,9 +310,26 @@ private:
     AiRunDeliveryStatus mDeliveryStatus = AiRunDeliveryStatus::Answer;
     bool mHadAnyMutationAttempt = false;
     bool mAwaitingAsyncTransport = false;
+    bool mInPumpLoop = false;
     int mCompactionCount = 0;
     int mConsecutiveDegenerateRetries = 0;
     int mTotalDegenerateRetries = 0;
+    int mMalformedJsonRepairTurnsUsed = 0;
+    bool mAwaitingMalformedJsonRepair = false;
+    QString mLastParseFailedToolName;
+    QString mStepReasoningBuffer;
+    int mLastCotCheckLen = 0;
+    bool mStepHasTextDelta = false;
+    bool mStepCotLoopAborted = false;
+    int mCotLoopRecoveries = 0;
+    bool mHasForcedReasoningEffort = false;
+    AiReasoningEffort mForcedReasoningEffort = AiReasoningEffort::Auto;
+    int mVerificationCorrectiveTurnsUsed = 0;
+    bool mAwaitingVerificationCorrectiveTurn = false;
+    QString mSavedFinalAnswerBeforeCorrection;
+    bool mStepLimitWrapupSent = false;
+    bool mAwaitingStepLimitWrapup = false;
+    QJsonArray mTurnPendingVisionImages;
     int mParallelBatchesExecuted = 0;
     int mParallelReadsExecuted = 0;
     int mReplanCount = 0;

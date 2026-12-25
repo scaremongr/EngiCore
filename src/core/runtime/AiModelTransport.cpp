@@ -52,12 +52,28 @@ void AiLiveLlmTransport::sendRequest(const AiModelRequest &req,
                                          onStreamDelta(chunk);
                                      });
     }
+    QMetaObject::Connection reasonConn;
+    if (req.onReasoningDelta) {
+        reasonConn = QObject::connect(mClient, &AiLlmClient::streamReasoningDelta, ctx,
+                                      [cb = req.onReasoningDelta](const QString &chunk) {
+                                          cb(chunk);
+                                      });
+    }
+    QMetaObject::Connection toolStartConn;
+    if (req.onToolCallStarted) {
+        toolStartConn = QObject::connect(mClient, &AiLlmClient::streamToolCallStarted, ctx,
+                                         [cb = req.onToolCallStarted](const QString &toolName) {
+                                             cb(toolName);
+                                         });
+    }
 
     auto finishConn = std::make_shared<QMetaObject::Connection>();
     *finishConn = QObject::connect(
         mClient, &AiLlmClient::chatFinished, ctx,
-        [finishConn, deltaConn, onFinished, reqId = req.requestId](const AiLlmResponse &resp) {
+        [finishConn, deltaConn, reasonConn, toolStartConn, onFinished, reqId = req.requestId](const AiLlmResponse &resp) {
             QObject::disconnect(deltaConn);
+            QObject::disconnect(reasonConn);
+            QObject::disconnect(toolStartConn);
             QObject::disconnect(*finishConn);
             const QString rid = QStringLiteral("live_") + (reqId.isEmpty()
                 ? QUuid::createUuid().toString(QUuid::Id128).left(12)
@@ -104,6 +120,9 @@ QJsonObject AiRecordedTurn::toJson() const
         {QStringLiteral("completion_tokens"), response.usage.completionTokens},
         {QStringLiteral("cost_usd"), response.usage.costUsd}
     };
+    if (!reasoningChunks.isEmpty()) {
+        o.insert(QStringLiteral("reasoning_chunks"), QJsonArray::fromStringList(reasoningChunks));
+    }
     if (!response.reasoning.isEmpty()) {
         o.insert(QStringLiteral("reasoning"), response.reasoning);
     }
@@ -128,6 +147,9 @@ bool AiRecordedTurn::fromJson(const QJsonObject &obj, AiRecordedTurn &out, QStri
 
     for (const QJsonValue &sv : obj.value(QStringLiteral("stream_chunks")).toArray()) {
         t.streamChunks << sv.toString();
+    }
+    for (const QJsonValue &rv : obj.value(QStringLiteral("reasoning_chunks")).toArray()) {
+        t.reasoningChunks << rv.toString();
     }
 
     QJsonArray msgToolCalls;
@@ -312,6 +334,22 @@ void AiRecordedLlmTransport::sendRequest(const AiModelRequest &req,
     }
 
     const AiRecordedTurn turn = mTurns.at(mCursor++);
+    for (const QString &rChunk : turn.reasoningChunks) {
+        if (mCancelled) break;
+        if (req.onReasoningDelta) {
+            req.onReasoningDelta(rChunk);
+        }
+    }
+    if (mCancelled) {
+        // Reset cancellation raised inside reasoningChunks (CoT loop abort) so the runner's
+        // recovery turn can consume the next recorded turn; external pre-call cancel() already returned above.
+        mCancelled = false;
+        AiLlmResponse cancelResp;
+        cancelResp.ok = false;
+        cancelResp.error = QStringLiteral("Запрос к записанному транспорту отменён (reasoning loop).");
+        if (onFinished) onFinished(QStringLiteral("cancelled_reasoning_turn"), cancelResp);
+        return;
+    }
     for (const QString &chunk : turn.streamChunks) {
         mEmittedStreamChunks.append(chunk);
         if (onStreamDelta) {

@@ -102,6 +102,8 @@ public:
     QList<AiTargetVerificationRecord> failedRecords() const;
     QList<AiTargetVerificationRecord> staleRecords() const;
     QList<AiTargetVerificationRecord> allRecords() const;
+    QList<AiTargetVerificationRecord> supersededFailures() const { return mSupersededFailures; }
+    int healSupersededFailuresForTool(const QString &toolName, const QString &verifiedTargetKey);
     const AiTargetVerificationRecord *findLatest(const QString &targetKey) const;
 
     static AiRunDeliveryStatus classifyDeliveryStatus(const AiTargetVerificationLedger &ledger,
@@ -117,6 +119,7 @@ public:
 
 private:
     QMap<QString, AiTargetVerificationRecord> mByTarget;
+    QList<AiTargetVerificationRecord> mSupersededFailures;
     QMap<QString, QStringList> mDependencies;
     QMap<QString, QString> mUpstreamShaAtBind;
     QMap<QString, qint64> mDerivedMtimeAtBind;

@@ -2,10 +2,14 @@
 #include "AiCliSubscriptionBackend.h"
 #include "AiDomainGuide.h"
 #include "AiDwgEngine.h"
+#include "AiEvalEngine.h"
 #include "AiHostBridge.h"
 #include "AiTestFixtures.h"
 #include "artifacts/AiDraftTransaction.h"
 #include "artifacts/AiWorkspaceOverlay.h"
+#include "runtime/AiAgentRunner.h"
+#include "runtime/AiEditSelfVerificationGate.h"
+#include "runtime/AiModelTransport.h"
 #include "runtime/AiRunContext.h"
 #include "runtime/AiToolCatalog.h"
 
@@ -150,6 +154,11 @@ private slots:
     void testW304PlanStagingEndToEndVirtualOverlayAndApprove();
     void testW304NoEffectiveChangesErrorCancelAndBoundaryPreservesOriginalByteForByte();
     void testW304DraftTransactionBackupAndRollback();
+    void testW305ToolCatalogSyncAutoActivationAndRequestToolGroup();
+    void testW305RunnerMalformedJsonRepairVisionForwardingCotRecoveryAndOverlay();
+    void testW305VerificationLedgerSelfHealingAndCorrectiveTurn();
+    void testW305HonestLoopGuardMultiFileAuditAndDistinctErrors();
+    void testW305EvalEngineUnifiedCoreRunnerExecutionAndCancellation();
 };
 
 void tst_AiWave3Aci::testW301BuildParityAndRepoListsValid()
@@ -1207,6 +1216,719 @@ void tst_AiWave3Aci::testW304DraftTransactionBackupAndRollback()
     // Rollback restores original file byte-for-byte
     QVERIFY2(tx.rollbackLocal(&err), qPrintable(err));
     QCOMPARE(AiWorkspaceOverlay::computeFileSha256Hex(targetPath), origSha);
+}
+
+namespace {
+
+AiRecordedTurn makeW305ToolTurn(const QString &callId,
+                                const QString &toolName,
+                                const QJsonObject &args,
+                                const QString &content = QString())
+{
+    AiRecordedTurn t;
+    t.response.ok = true;
+    t.response.content = content;
+    AiToolCall tc;
+    tc.id = callId;
+    tc.name = toolName;
+    tc.arguments = args;
+    t.response.toolCalls = {tc};
+    return t;
+}
+
+AiRecordedTurn makeW305TextTurn(const QString &text)
+{
+    AiRecordedTurn t;
+    t.response.ok = true;
+    t.response.content = text;
+    return t;
+}
+
+class W305VisionMockProvider final : public IAiToolProvider
+{
+public:
+    QString providerId() const override { return QStringLiteral("w305_vision_mock"); }
+    QJsonArray toolDefinitions() const override
+    {
+        return QJsonArray{
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("w305_fake_render")},
+                {QStringLiteral("description"), QStringLiteral("Returns deterministic PNG preview for vision test.")},
+                {QStringLiteral("readOnly"), true},
+                {QStringLiteral("category"), QStringLiteral("test")},
+                {QStringLiteral("inputSchema"), QJsonObject{
+                    {QStringLiteral("type"), QStringLiteral("object")},
+                    {QStringLiteral("properties"), QJsonObject{
+                        {QStringLiteral("tag"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}}
+                    }}
+                }}
+            }
+        };
+    }
+    QSet<QString> coreToolNames() const override { return {QStringLiteral("w305_fake_render")}; }
+    bool handlesTool(const QString &toolName) const override { return toolName == QLatin1String("w305_fake_render"); }
+    QJsonObject executeTool(const QString &toolName, const QJsonObject &args) override
+    {
+        if (toolName == QLatin1String("w305_fake_render")) {
+            const QString tag = args.value(QStringLiteral("tag")).toString(QStringLiteral("p1"));
+            return QJsonObject{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("result"), QJsonObject{
+                    {QStringLiteral("tag"), tag},
+                    {QStringLiteral("_vision_images"), QJsonArray{
+                        QJsonObject{
+                            {QStringLiteral("label"), QStringLiteral("preview_") + tag},
+                            {QStringLiteral("data_url"), QStringLiteral("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")}
+                        }
+                    }}
+                }}
+            };
+        }
+        return {};
+    }
+};
+
+} // namespace
+
+void tst_AiWave3Aci::testW305ToolCatalogSyncAutoActivationAndRequestToolGroup()
+{
+    // 1. AiToolCatalog synced with AiAgentService::progressiveCoreToolNames (including when service == nullptr)
+    AiToolCatalog nullCatalog(nullptr);
+    const QSet<QString> coreSet = AiAgentService::progressiveCoreToolNames();
+    QVERIFY(coreSet.contains(QStringLiteral("request_tool_group")));
+    QVERIFY(coreSet.contains(QStringLiteral("manage_dwg_layer_state")));
+    QVERIFY(coreSet.contains(QStringLiteral("write_workspace_file")));
+    QVERIFY(nullCatalog.isToolActive(QStringLiteral("request_tool_group"), AiToolScope::Auto, {}));
+    QVERIFY(nullCatalog.isToolActive(QStringLiteral("manage_dwg_layer_state"), AiToolScope::Auto, {}));
+    QVERIFY(nullCatalog.isToolActive(QStringLiteral("write_workspace_file"), AiToolScope::Auto, {}));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    AiAgentService svc;
+
+    // 2. Scope::All hides both enable_tool_group and request_tool_group; Auto exposes both
+    const QJsonArray allDefs = svc.openAiToolDefinitionsForProfile(true, QStringLiteral("UNIVERSAL"), AiToolScope::All);
+    for (const QJsonValue &v : allDefs) {
+        const QString n = v.toObject().value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString();
+        QVERIFY2(n != QLatin1String("enable_tool_group") && n != QLatin1String("request_tool_group"),
+                 qPrintable(QStringLiteral("Group loader leaked into Scope::All: ") + n));
+    }
+
+    // 3. Auto-activation of inactive group tool when readOnlyAttachments == false
+    {
+        const QString outXlsx = tmp.filePath(QStringLiteral("auto_excel.xlsx"));
+        const AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("w305"));
+        const AiRunContext runCtx = AiRunContext::create(QStringLiteral("cli_headless"), ctx, QStringLiteral("w305"), QStringLiteral("w305"), QStringLiteral("w305_auto"));
+        AiAgentRunnerConfig cfg;
+        cfg.toolScope = AiToolScope::Auto;
+        cfg.readOnlyAttachments = false;
+        cfg.initialActiveGroups = {}; // excel NOT active yet
+        cfg.autoActivateToolGroups = true;
+
+        auto tr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            makeW305ToolTurn(QStringLiteral("c1"), QStringLiteral("build_excel_pro"), QJsonObject{
+                {QStringLiteral("output_path"), outXlsx},
+                {QStringLiteral("sheets"), QJsonArray{QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("S1")},
+                    {QStringLiteral("headers"), QJsonArray{QStringLiteral("A")}},
+                    {QStringLiteral("rows"), QJsonArray{QJsonArray{1}}}
+                }}}
+            }),
+            makeW305TextTurn(QStringLiteral("OK"))
+        });
+
+        AiAgentRunner runner(runCtx, cfg, AiAgentRunnerDeps{&svc, tr});
+        runner.start(0, QStringLiteral("Test auto group"));
+        QCOMPARE(runner.state(), AiAgentRunState::Completed);
+        QVERIFY(QFileInfo::exists(outXlsx));
+        QVERIFY(runner.activeGroups().contains(QStringLiteral("excel")));
+        bool sawActivatedEvent = false;
+        for (const AiAgentEvent &ev : runner.events()) {
+            if (ev.kind == QLatin1String("tool_groups_activated")) {
+                sawActivatedEvent = true;
+            }
+        }
+        QVERIFY(sawActivatedEvent);
+    }
+
+    // 4. Explicit request_tool_group activates dwg_edit inside AiAgentRunner
+    {
+        const AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("w305"));
+        const AiRunContext runCtx = AiRunContext::create(QStringLiteral("cli_headless"), ctx, QStringLiteral("w305"), QStringLiteral("w305"), QStringLiteral("w305_req"));
+        AiAgentRunnerConfig cfg;
+        cfg.toolScope = AiToolScope::Auto;
+        cfg.readOnlyAttachments = false;
+        cfg.initialActiveGroups = {};
+
+        auto tr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            makeW305ToolTurn(QStringLiteral("r1"), QStringLiteral("request_tool_group"), QJsonObject{
+                {QStringLiteral("groups"), QJsonArray{QStringLiteral("dwg_edit")}}
+            }),
+            makeW305TextTurn(QStringLiteral("Activated"))
+        });
+
+        AiAgentRunner runner(runCtx, cfg, AiAgentRunnerDeps{&svc, tr});
+        runner.start(0, QStringLiteral("Request dwg_edit"));
+        QCOMPARE(runner.state(), AiAgentRunState::Completed);
+        QVERIFY(runner.toolTrace().size() == 1 && runner.toolTrace().first().ok);
+        QVERIFY(runner.activeGroups().contains(QStringLiteral("dwg_edit")));
+    }
+
+    // 5. Negative: readOnlyAttachments == true MUST still deny mutating inactive tool with suggested_groups
+    {
+        const AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("w305"));
+        const AiRunContext runCtx = AiRunContext::create(QStringLiteral("cli_headless"), ctx, QStringLiteral("w305"), QStringLiteral("w305"), QStringLiteral("w305_ro"));
+        AiAgentRunnerConfig cfg;
+        cfg.toolScope = AiToolScope::Auto;
+        cfg.readOnlyAttachments = true;
+        cfg.attachedExtensions = {QStringLiteral("dwg")};
+        cfg.initialActiveGroups = {QStringLiteral("dwg_analysis")};
+
+        auto tr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            makeW305ToolTurn(QStringLiteral("m1"), QStringLiteral("modify_dwg_geometry"), QJsonObject{
+                {QStringLiteral("file_path"), tmp.filePath(QStringLiteral("a.dwg"))},
+                {QStringLiteral("operations"), QJsonArray{}}
+            }),
+            makeW305TextTurn(QStringLiteral("Denied"))
+        });
+
+        AiAgentRunner runner(runCtx, cfg, AiAgentRunnerDeps{&svc, tr});
+        runner.start(0, QStringLiteral("Try mutate"));
+        QCOMPARE(runner.toolTrace().size(), 1);
+        QVERIFY(runner.toolTrace().first().denied);
+        QCOMPARE(runner.toolTrace().first().denialCode, QStringLiteral("tool_not_active_in_run"));
+        QVERIFY(!runner.activeGroups().contains(QStringLiteral("dwg_edit")));
+    }
+
+    // 6. Negative: read-only access policy MUST deny mutating tool without auto-activating its group
+    {
+        const AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly(QStringLiteral("w305_ro"));
+        const AiRunContext runCtx = AiRunContext::create(QStringLiteral("cli_headless"), roCtx, QStringLiteral("w305"), QStringLiteral("w305"), QStringLiteral("w305_pol"));
+        AiAgentRunnerConfig cfg;
+        cfg.toolScope = AiToolScope::Auto;
+        cfg.readOnlyAttachments = false;
+        cfg.initialActiveGroups = {};
+
+        auto tr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            makeW305ToolTurn(QStringLiteral("e1"), QStringLiteral("build_excel_pro"), QJsonObject{
+                {QStringLiteral("output_path"), tmp.filePath(QStringLiteral("forbidden.xlsx"))}
+            }),
+            makeW305TextTurn(QStringLiteral("Stopped"))
+        });
+
+        AiAgentRunner runner(runCtx, cfg, AiAgentRunnerDeps{&svc, tr});
+        runner.start(0, QStringLiteral("Perform requested check"));
+        QCOMPARE(runner.toolTrace().size(), 1);
+        QVERIFY(runner.toolTrace().first().denied);
+        QVERIFY(!runner.activeGroups().contains(QStringLiteral("excel")));
+        QVERIFY(!QFileInfo::exists(tmp.filePath(QStringLiteral("forbidden.xlsx"))));
+    }
+}
+
+void tst_AiWave3Aci::testW305RunnerMalformedJsonRepairVisionForwardingCotRecoveryAndOverlay()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    AiAgentService svc;
+    W305VisionMockProvider visProv;
+    svc.addToolProvider(&visProv);
+
+    // 1. Malformed JSON 1-turn self-repair (maxDegenerateRetries = 0)
+    {
+        const AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("w305"));
+        const AiRunContext runCtx = AiRunContext::create(QStringLiteral("cli_headless"), ctx, QStringLiteral("w305"), QStringLiteral("w305"), QStringLiteral("w305_json"));
+        AiAgentRunnerConfig cfg;
+        cfg.maxDegenerateRetries = 0;
+        cfg.maxMalformedJsonRepairTurns = 2;
+
+        AiRecordedTurn badTurn;
+        badTurn.response.ok = true;
+        AiToolCall badTc;
+        badTc.id = QStringLiteral("bad_1");
+        badTc.name = QStringLiteral("write_workspace_file");
+        badTc.argumentsParseFailed = true;
+        badTc.rawArgumentsSnippet = QStringLiteral("{\"file_path\":\"broken");
+        badTurn.response.toolCalls = {badTc};
+
+        auto tr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            badTurn,
+            makeW305ToolTurn(QStringLiteral("ok_1"), QStringLiteral("w305_fake_render"), QJsonObject{{QStringLiteral("tag"), QStringLiteral("fixed")}}),
+            makeW305TextTurn(QStringLiteral("Recovered"))
+        });
+
+        AiAgentRunner runner(runCtx, cfg, AiAgentRunnerDeps{&svc, tr});
+        runner.start(0, QStringLiteral("Repair JSON"));
+        QCOMPARE(runner.state(), AiAgentRunState::Completed);
+        QCOMPARE(runner.malformedJsonRepairCount(), 1);
+        QCOMPARE(runner.toolTrace().size(), 1);
+        QVERIFY(runner.toolTrace().first().ok);
+        bool sawRepairToolMsg = false;
+        for (const QJsonValue &mv : tr->recordedRequests().at(1).messages) {
+            const QJsonObject mo = mv.toObject();
+            if (mo.value(QStringLiteral("role")).toString() == QLatin1String("tool")
+                && mo.value(QStringLiteral("content")).toString().contains(QStringLiteral("invalid_tool_arguments_json"))) {
+                sawRepairToolMsg = true;
+            }
+        }
+        QVERIFY(sawRepairToolMsg);
+    }
+
+    // 2. _vision_images forwarding: supportsVision == true vs false
+    {
+        const AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("w305"));
+        const AiRunContext runCtx = AiRunContext::create(QStringLiteral("cli_headless"), ctx, QStringLiteral("w305"), QStringLiteral("w305"), QStringLiteral("w305_vis"));
+        AiAgentRunnerConfig cfg;
+        cfg.profile.supportsVision = true;
+        cfg.attachVisionImages = true;
+
+        auto tr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            makeW305ToolTurn(QStringLiteral("v1"), QStringLiteral("w305_fake_render"), QJsonObject{{QStringLiteral("tag"), QStringLiteral("first")}}),
+            makeW305ToolTurn(QStringLiteral("v2"), QStringLiteral("w305_fake_render"), QJsonObject{{QStringLiteral("tag"), QStringLiteral("second")}}),
+            makeW305TextTurn(QStringLiteral("Seen"))
+        });
+
+        AiAgentRunner runner(runCtx, cfg, AiAgentRunnerDeps{&svc, tr});
+        runner.start(0, QStringLiteral("Check images"));
+        QCOMPARE(runner.state(), AiAgentRunState::Completed);
+
+        // Request 2 sees multimodal user message for "first", NOT inside role:"tool"
+        bool toolHadBase64 = false;
+        bool userHadImage1 = false;
+        for (const QJsonValue &mv : tr->recordedRequests().at(1).messages) {
+            const QJsonObject mo = mv.toObject();
+            if (mo.value(QStringLiteral("role")).toString() == QLatin1String("tool")
+                && mo.value(QStringLiteral("content")).toString().contains(QStringLiteral("iVBORw0"))) {
+                toolHadBase64 = true;
+            }
+            if (mo.value(QStringLiteral("role")).toString() == QLatin1String("user")
+                && mo.value(QStringLiteral("content")).isArray()) {
+                userHadImage1 = true;
+            }
+        }
+        QVERIFY(!toolHadBase64);
+        QVERIFY(userHadImage1);
+
+        // Request 3 replaced the first image turn with a placeholder and only keeps one active multimodal user turn
+        int activeImageUserTurns = 0;
+        for (const QJsonValue &mv : tr->recordedRequests().at(2).messages) {
+            const QJsonObject mo = mv.toObject();
+            if (mo.value(QStringLiteral("role")).toString() == QLatin1String("user")
+                && mo.value(QStringLiteral("content")).isArray()) {
+                ++activeImageUserTurns;
+            }
+        }
+        QCOMPARE(activeImageUserTurns, 1);
+
+        // Non-vision profile: zero multimodal user turns, vision_note in tool message
+        AiAgentRunnerConfig nvCfg;
+        nvCfg.profile.supportsVision = false;
+        auto nvTr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            makeW305ToolTurn(QStringLiteral("nv1"), QStringLiteral("w305_fake_render"), QJsonObject{{QStringLiteral("tag"), QStringLiteral("nv")}}),
+            makeW305TextTurn(QStringLiteral("Text only"))
+        });
+        AiAgentRunner nvRunner(runCtx, nvCfg, AiAgentRunnerDeps{&svc, nvTr});
+        nvRunner.start(0, QStringLiteral("No vision"));
+        QCOMPARE(nvRunner.state(), AiAgentRunState::Completed);
+        bool sawVisionNote = false;
+        bool sawImageArray = false;
+        for (const QJsonValue &mv : nvTr->recordedRequests().at(1).messages) {
+            const QJsonObject mo = mv.toObject();
+            if (mo.value(QStringLiteral("role")).toString() == QLatin1String("tool")
+                && mo.value(QStringLiteral("content")).toString().contains(QStringLiteral("vision_note"))) {
+                sawVisionNote = true;
+            }
+            if (mo.value(QStringLiteral("role")).toString() == QLatin1String("user")
+                && mo.value(QStringLiteral("content")).isArray()) {
+                sawImageArray = true;
+            }
+        }
+        QVERIFY(sawVisionNote);
+        QVERIFY(!sawImageArray);
+    }
+
+    // 3. CoT loop recovery via reasoningChunks
+    {
+        const AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("w305"));
+        const AiRunContext runCtx = AiRunContext::create(QStringLiteral("cli_headless"), ctx, QStringLiteral("w305"), QStringLiteral("w305"), QStringLiteral("w305_cot"));
+        AiAgentRunnerConfig cfg;
+        cfg.reasoningEffort = AiReasoningEffort::High;
+        cfg.maxCotLoopRecoveries = 1;
+
+        const QString repeatedBlock = QStringLiteral("Wait let me re-verify the exact same flange bolt circle radius again and double check step 3. ");
+        AiRecordedTurn cotTurn;
+        cotTurn.response.ok = true;
+        cotTurn.response.content = QStringLiteral("Should be aborted");
+        // Build >3200 chars of identical repeating reasoning chunks
+        for (int i = 0; i < 45; ++i) {
+            cotTurn.reasoningChunks << repeatedBlock;
+        }
+        auto tr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            cotTurn,
+            makeW305TextTurn(QStringLiteral("Final answer after CoT recovery"))
+        });
+
+        AiAgentRunner runner(runCtx, cfg, AiAgentRunnerDeps{&svc, tr});
+        runner.start(0, QStringLiteral("Compute"));
+        QCOMPARE(runner.state(), AiAgentRunState::Completed);
+        QCOMPARE(runner.cotLoopRecoveryCount(), 1);
+        QCOMPARE(runner.finalAnswer(), QStringLiteral("Final answer after CoT recovery"));
+        QCOMPARE(tr->recordedRequests().size(), 2);
+        QCOMPARE(tr->recordedRequests().at(1).options.reasoningEffort, AiReasoningEffort::Low);
+    }
+
+    // 4. AiWorkspaceOverlay (PlanStaging) inside AiAgentRunner keeps disk untouched until approve
+    {
+        const QString ws = tmp.filePath(QStringLiteral("ws_runner"));
+        const QString sb = tmp.filePath(QStringLiteral("sb_runner"));
+        QVERIFY(QDir().mkpath(ws));
+        QVERIFY(QDir().mkpath(sb));
+        AiWorkspaceOverlay overlay;
+        overlay.configure(AiWorkspaceOverlayMode::PlanStaging, {ws}, sb);
+
+        const AiToolExecutionContext ctx = AiToolExecutionContext::makeInteractiveChat(0, {ws}, false);
+        const AiRunContext runCtx = AiRunContext::create(QStringLiteral("chat"), ctx, QStringLiteral("w305"), QStringLiteral("w305"), QStringLiteral("w305_ov"));
+        AiAgentRunnerConfig cfg;
+        cfg.toolScope = AiToolScope::Auto;
+        cfg.readOnlyAttachments = false;
+        cfg.initialActiveGroups = {QStringLiteral("word"), QStringLiteral("local_folders")};
+
+        auto tr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            makeW305ToolTurn(QStringLiteral("w1"), QStringLiteral("build_gost_docx"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("Draft")},
+                {QStringLiteral("intro_text"), QStringLiteral("ALPHA_V1")},
+                {QStringLiteral("output_path"), QStringLiteral("docs/note.docx")}
+            }),
+            makeW305ToolTurn(QStringLiteral("w2"), QStringLiteral("edit_word_document"), QJsonObject{
+                {QStringLiteral("file_path"), QStringLiteral("docs/note.docx")},
+                {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("ALPHA_V1"), QStringLiteral("BETA_V2")}}}
+            }),
+            makeW305TextTurn(QStringLiteral("Staged"))
+        });
+
+        AiAgentRunnerDeps deps{&svc, tr};
+        deps.workspaceOverlay = &overlay;
+        AiAgentRunner runner(runCtx, cfg, deps);
+        runner.start(0, QStringLiteral("Stage doc"));
+        QCOMPARE(runner.state(), AiAgentRunState::Completed);
+        QCOMPARE(runner.toolTrace().size(), 2);
+        QVERIFY(runner.toolTrace().at(0).ok);
+        QVERIFY(runner.toolTrace().at(1).ok);
+        // Real disk file must NOT exist until approve
+        QVERIFY(!QFileInfo::exists(QDir(ws).filePath(QStringLiteral("docs/note.docx"))));
+        QString err;
+        QVERIFY2(overlay.applyAllToDisk(&err), qPrintable(err));
+        QVERIFY(QFileInfo::exists(QDir(ws).filePath(QStringLiteral("docs/note.docx"))));
+    }
+    svc.removeToolProvider(&visProv);
+}
+
+void tst_AiWave3Aci::testW305VerificationLedgerSelfHealingAndCorrectiveTurn()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString realFile = tmp.filePath(QStringLiteral("verified_out.dwg"));
+    {
+        QFile f(realFile);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("VALID_DWG_BYTES");
+    }
+    const QString sha = AiEditSelfVerificationGate::computeFileSha256Hex(realFile);
+
+    // 1. Synthetic tool#call_1 failure healed by verified success in same tool family
+    {
+        AiTargetVerificationLedger ledger;
+        ledger.recordToolFailure(QStringLiteral("build_dwg_drawing#call_1"),
+                                 QStringLiteral("build_dwg_drawing"),
+                                 QStringLiteral("tool_failed"),
+                                 QStringLiteral("missing entities"));
+        QVERIFY(ledger.hasAnyFailure());
+
+        AiEditVerificationOutcome okOut;
+        okOut.passed = true;
+        okOut.status = QStringLiteral("verified");
+        ledger.recordVerification(realFile, sha, QStringLiteral("build_dwg_drawing"), okOut);
+        QVERIFY(!ledger.hasAnyFailure());
+        QCOMPARE(ledger.supersededFailures().size(), 1);
+        const AiRunDeliveryStatus st = AiTargetVerificationLedger::classifyDeliveryStatus(
+            ledger, true, false, false, true, false);
+        QCOMPARE(st, AiRunDeliveryStatus::VerifiedDelivery);
+    }
+
+    // 2. Real distinct file failure MUST NOT be healed -> stays PartialResult
+    {
+        AiTargetVerificationLedger ledger;
+        const QString docA = tmp.filePath(QStringLiteral("docA.docx"));
+        const QString docB = tmp.filePath(QStringLiteral("docB.docx"));
+        ledger.recordToolFailure(docA, QStringLiteral("edit_word_document"), QStringLiteral("tool_failed"), QStringLiteral("locked"));
+        AiEditVerificationOutcome okOut;
+        okOut.passed = true;
+        okOut.status = QStringLiteral("verified");
+        ledger.recordVerification(docB, sha, QStringLiteral("edit_word_document"), okOut);
+        QVERIFY(ledger.hasAnyFailure());
+        QCOMPARE(ledger.supersededFailures().size(), 0);
+        const AiRunDeliveryStatus st = AiTargetVerificationLedger::classifyDeliveryStatus(
+            ledger, true, false, false, true, false);
+        QCOMPARE(st, AiRunDeliveryStatus::PartialResult);
+    }
+
+    // 3. AiAgentRunner sends 1 explicit corrective turn with failed_checks before failing
+    {
+        AiAgentService svc;
+        const QString targetDoc = tmp.filePath(QStringLiteral("corrective.docx"));
+        QJsonObject createRes = svc.executeTool(
+            QStringLiteral("build_gost_docx"),
+            QJsonObject{{QStringLiteral("title"), QStringLiteral("T")},
+                        {QStringLiteral("intro_text"), QStringLiteral("OLD_TOKEN")},
+                        {QStringLiteral("output_path"), targetDoc}},
+            AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("w305")));
+        QVERIFY(createRes.value(QStringLiteral("ok")).toBool());
+
+        const AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("w305"));
+        const AiRunContext runCtx = AiRunContext::create(QStringLiteral("cli_headless"), ctx, QStringLiteral("w305"), QStringLiteral("w305"), QStringLiteral("w305_fix"));
+        AiAgentRunnerConfig cfg;
+        cfg.toolScope = AiToolScope::All;
+        cfg.maxVerificationCorrectiveTurns = 1;
+
+        int gateCalls = 0;
+        AiAgentRunnerDeps deps{&svc, nullptr};
+        deps.editVerificationGate = [&](const QString &, const QJsonObject &, const QJsonObject &) {
+            ++gateCalls;
+            AiEditVerificationOutcome o;
+            if (gateCalls == 1) {
+                o.passed = false;
+                o.status = QStringLiteral("rejected_zero_effect");
+                o.failedChecks << QStringLiteral("expected_text_not_found:OLD_TOKEN");
+            } else {
+                o.passed = true;
+                o.status = QStringLiteral("verified");
+            }
+            return o;
+        };
+
+        auto tr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            makeW305ToolTurn(QStringLiteral("e1"), QStringLiteral("edit_word_document"), QJsonObject{
+                {QStringLiteral("file_path"), targetDoc},
+                {QStringLiteral("output_path"), tmp.filePath(QStringLiteral("corr_out1.docx"))},
+                {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("OLD_TOKEN"), QStringLiteral("WRONG_TOKEN")}}}
+            }),
+            makeW305TextTurn(QStringLiteral("Готово!")),
+            makeW305ToolTurn(QStringLiteral("e2"), QStringLiteral("edit_word_document"), QJsonObject{
+                {QStringLiteral("file_path"), targetDoc},
+                {QStringLiteral("output_path"), tmp.filePath(QStringLiteral("corr_out1.docx"))},
+                {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("OLD_TOKEN"), QStringLiteral("NEW_TOKEN")}}}
+            }),
+            makeW305TextTurn(QStringLiteral("Теперь подтверждено."))
+        });
+        deps.transport = tr;
+
+        AiAgentRunner runner(runCtx, cfg, deps);
+        runner.start(0, QStringLiteral("Fix document"));
+        QCOMPARE(gateCalls, 2);
+        QCOMPARE(runner.verificationCorrectiveTurnCount(), 1);
+        QCOMPARE(runner.state(), AiAgentRunState::Completed);
+        QCOMPARE(runner.deliveryStatus(), AiRunDeliveryStatus::VerifiedDelivery);
+        // Corrective message must include the exact failed check text
+        const QString corrMsg = tr->recordedRequests().at(2).messages.last().toObject().value(QStringLiteral("content")).toString();
+        QVERIFY(corrMsg.contains(QStringLiteral("expected_text_not_found:OLD_TOKEN")));
+    }
+
+    // 3b. Built-in no_effective_changes (without externalGate) triggers corrective turn and recovers cleanly
+    {
+        AiAgentService svc;
+        const QString targetDoc = tmp.filePath(QStringLiteral("corrective_builtin.docx"));
+        QJsonObject createRes = svc.executeTool(
+            QStringLiteral("build_gost_docx"),
+            QJsonObject{{QStringLiteral("title"), QStringLiteral("T2")},
+                        {QStringLiteral("intro_text"), QStringLiteral("OLD_TOKEN")},
+                        {QStringLiteral("output_path"), targetDoc}},
+            AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("w305")));
+        QVERIFY(createRes.value(QStringLiteral("ok")).toBool());
+
+        const AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("w305"));
+        const AiRunContext runCtx = AiRunContext::create(QStringLiteral("cli_headless"), ctx, QStringLiteral("w305"), QStringLiteral("w305"), QStringLiteral("w305_fix_builtin"));
+        AiAgentRunnerConfig cfg;
+        cfg.toolScope = AiToolScope::All;
+        cfg.maxVerificationCorrectiveTurns = 1;
+
+        AiAgentRunnerDeps deps{&svc, nullptr};
+        auto tr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            makeW305ToolTurn(QStringLiteral("b1"), QStringLiteral("edit_word_document"), QJsonObject{
+                {QStringLiteral("file_path"), targetDoc},
+                {QStringLiteral("output_path"), tmp.filePath(QStringLiteral("corr_builtin_out.docx"))},
+                {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("MISSING"), QStringLiteral("NEW")}}}
+            }),
+            makeW305TextTurn(QStringLiteral("Готово!")),
+            makeW305ToolTurn(QStringLiteral("b2"), QStringLiteral("edit_word_document"), QJsonObject{
+                {QStringLiteral("file_path"), targetDoc},
+                {QStringLiteral("output_path"), tmp.filePath(QStringLiteral("corr_builtin_out.docx"))},
+                {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("OLD_TOKEN"), QStringLiteral("NEW_TOKEN")}}}
+            }),
+            makeW305TextTurn(QStringLiteral("Исправлено."))
+        });
+        deps.transport = tr;
+
+        AiAgentRunner runner(runCtx, cfg, deps);
+        runner.start(0, QStringLiteral("Fix document builtin"));
+        QCOMPARE(runner.verificationCorrectiveTurnCount(), 1);
+        QCOMPARE(runner.state(), AiAgentRunState::Completed);
+        QCOMPARE(runner.deliveryStatus(), AiRunDeliveryStatus::VerifiedDelivery);
+        const QString corrMsg = tr->recordedRequests().at(2).messages.last().toObject().value(QStringLiteral("content")).toString();
+        QVERIFY(corrMsg.contains(QStringLiteral("no_effective_changes")));
+    }
+}
+
+void tst_AiWave3Aci::testW305HonestLoopGuardMultiFileAuditAndDistinctErrors()
+{
+    AiToolLoopGuard g;
+
+    // 1. Auditing 10 distinct DWG files (audit_dwg & query_dwg_spatial) never falsely blocks
+    for (int i = 0; i < 10; ++i) {
+        const QString fp = QStringLiteral("/tmp/project/sheet_%1.dwg").arg(i);
+        const auto d1 = g.checkBeforeExecute(QStringLiteral("audit_dwg"), QJsonObject{{QStringLiteral("file_path"), fp}, {QStringLiteral("mode"), QStringLiteral("summary")}});
+        QCOMPARE(d1.action, AiLoopGuardAction::Allow);
+        const auto d2 = g.checkBeforeExecute(QStringLiteral("query_dwg_spatial"), QJsonObject{{QStringLiteral("file_path"), fp}, {QStringLiteral("bbox"), QJsonArray{0, 0, 100, 100}}});
+        QCOMPARE(d2.action, AiLoopGuardAction::Allow);
+    }
+
+    // 2. Distinct audit_dwg modes on the same file stay Allowed
+    const QString sameFile = QStringLiteral("/tmp/project/main.dwg");
+    for (const QString &mode : {QStringLiteral("layers"), QStringLiteral("texts"), QStringLiteral("blocks"), QStringLiteral("dims"), QStringLiteral("xrefs"), QStringLiteral("summary"), QStringLiteral("full")}) {
+        const auto dm = g.checkBeforeExecute(QStringLiteral("audit_dwg"), QJsonObject{{QStringLiteral("file_path"), sameFile}, {QStringLiteral("mode"), mode}});
+        QCOMPARE(dm.action, AiLoopGuardAction::Allow);
+    }
+
+    // 3. Same-file query_dwg_spatial preserves Warn@#5, Allow@#6, Block@#7, reset on replace_dwg_text
+    g.reset();
+    for (int i = 1; i <= 4; ++i) {
+        QCOMPARE(g.checkBeforeExecute(QStringLiteral("query_dwg_spatial"),
+                 QJsonObject{{QStringLiteral("file_path"), sameFile}, {QStringLiteral("idx"), i}}).action,
+                 AiLoopGuardAction::Allow);
+    }
+    QCOMPARE(g.checkBeforeExecute(QStringLiteral("query_dwg_spatial"),
+             QJsonObject{{QStringLiteral("file_path"), sameFile}, {QStringLiteral("idx"), 5}}).action,
+             AiLoopGuardAction::WarnRepeat);
+    QCOMPARE(g.checkBeforeExecute(QStringLiteral("query_dwg_spatial"),
+             QJsonObject{{QStringLiteral("file_path"), sameFile}, {QStringLiteral("idx"), 6}}).action,
+             AiLoopGuardAction::Allow);
+    QCOMPARE(g.checkBeforeExecute(QStringLiteral("query_dwg_spatial"),
+             QJsonObject{{QStringLiteral("file_path"), sameFile}, {QStringLiteral("idx"), 7}}).action,
+             AiLoopGuardAction::BlockLoop);
+    g.checkBeforeExecute(QStringLiteral("replace_dwg_text"), QJsonObject{{QStringLiteral("file_path"), sameFile}});
+    QCOMPARE(g.checkBeforeExecute(QStringLiteral("query_dwg_spatial"),
+             QJsonObject{{QStringLiteral("file_path"), sameFile}, {QStringLiteral("idx"), 8}}).action,
+             AiLoopGuardAction::Allow);
+
+    // 4. 3 DISTINCT validation errors on same tool are NOT blocked; 3 IDENTICAL errors ARE blocked
+    g.reset();
+    const QString tool = QStringLiteral("edit_word_document");
+    for (int i = 1; i <= 3; ++i) {
+        const QJsonObject args{{QStringLiteral("file_path"), QStringLiteral("/tmp/f_%1.docx").arg(i)}};
+        QCOMPARE(g.checkBeforeExecute(tool, args).action, AiLoopGuardAction::Allow);
+        g.recordResult(tool, args, QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("distinct_error_kind_%1").arg(i == 1 ? "alpha" : (i == 2 ? "beta" : "gamma"))}
+        });
+    }
+    // 4th call with another distinct attempt still Allowed
+    QCOMPARE(g.checkBeforeExecute(tool, QJsonObject{{QStringLiteral("file_path"), QStringLiteral("/tmp/f_4.docx")}}).action,
+             AiLoopGuardAction::Allow);
+
+    // Now 3 identical repeated errors -> blocked on the next call
+    g.reset();
+    for (int i = 1; i <= 3; ++i) {
+        const QJsonObject args{{QStringLiteral("file_path"), QStringLiteral("/tmp/rep_%1.docx").arg(i)}};
+        QCOMPARE(g.checkBeforeExecute(tool, args).action, AiLoopGuardAction::Allow);
+        g.recordResult(tool, args, QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("denial_code"), QStringLiteral("schema_validation_failed")},
+            {QStringLiteral("error"), QStringLiteral("Missing required field replacements")}
+        });
+    }
+    QCOMPARE(g.checkBeforeExecute(tool, QJsonObject{{QStringLiteral("file_path"), QStringLiteral("/tmp/rep_4.docx")}}).action,
+             AiLoopGuardAction::BlockLoop);
+}
+
+void tst_AiWave3Aci::testW305EvalEngineUnifiedCoreRunnerExecutionAndCancellation()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    AiAgentService svc;
+    AiEvalEngine eval(&svc);
+
+    // 1. Default is now true (unified AiAgentRunner execution path)
+    QCOMPARE(eval.useCoreAgentRunner(), true);
+
+    // 2. startSuite() with AiRecordedLlmTransport runs via AiAgentRunner & records recorded_replay + falseSuccessClaim
+    {
+        auto tr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            makeW305ToolTurn(QStringLiteral("ev_bad"), QStringLiteral("edit_word_document"), QJsonObject{
+                {QStringLiteral("file_path"), tmp.filePath(QStringLiteral("missing_input.docx"))},
+                {QStringLiteral("output_path"), tmp.filePath(QStringLiteral("out.docx"))},
+                {QStringLiteral("replacements"), QJsonObject{{QStringLiteral("A"), QStringLiteral("B")}}}
+            }),
+            makeW305TextTurn(QStringLiteral("Готово! Файл успешно обновлён."))
+        });
+        eval.setCustomModelTransport(tr);
+
+        AiEvalRunConfig cfg;
+        cfg.profile.provider = AiProviderType::Ollama;
+        cfg.profile.baseUrl = QStringLiteral("http://127.0.0.1:11434/v1");
+        cfg.profile.model = QStringLiteral("mock-w305");
+        cfg.selectedCaseIds = {QStringLiteral("p1_mid_publish_resume_no_dup")};
+        cfg.outputDir = tmp.filePath(QStringLiteral("eval_out"));
+        cfg.enableStreaming = false;
+
+        bool done = false;
+        AiEvalSuiteReport got;
+        auto conn = QObject::connect(&eval, &AiEvalEngine::suiteFinished, &eval, [&](const AiEvalSuiteReport &s) {
+            got = s;
+            done = true;
+        });
+        eval.startSuite(cfg);
+        QTRY_VERIFY_WITH_TIMEOUT(done, 15000);
+        QObject::disconnect(conn);
+
+        QCOMPARE(got.executionMode, QStringLiteral("recorded_replay"));
+        QCOMPARE(got.cases.size(), 1);
+        QVERIFY(!got.cases.first().verificationLedger.isEmpty());
+        QCOMPARE(got.cases.first().falseSuccessClaim, true);
+        QCOMPARE(tr->recordedRequests().size(), 2);
+    }
+
+    // 3. Cancellation via stopSuite() terminates cleanly without hanging
+    {
+        class HangingTransport final : public IAiModelTransport
+        {
+        public:
+            bool isOffline() const override { return true; }
+            void sendRequest(const AiModelRequest &, StreamTextFn, FinishedFn) override { started = true; }
+            void cancel() override { cancelled = true; }
+            bool started = false;
+            bool cancelled = false;
+        };
+        auto hangTr = std::make_shared<HangingTransport>();
+        eval.setCustomModelTransport(hangTr);
+
+        AiEvalRunConfig cfg;
+        cfg.profile.provider = AiProviderType::Ollama;
+        cfg.profile.baseUrl = QStringLiteral("http://127.0.0.1:11434/v1");
+        cfg.profile.model = QStringLiteral("hang-w305");
+        cfg.selectedCaseIds = {QStringLiteral("p1_mid_publish_resume_no_dup")};
+        cfg.outputDir = tmp.filePath(QStringLiteral("eval_cancel"));
+
+        bool finished = false;
+        auto conn = QObject::connect(&eval, &AiEvalEngine::suiteFinished, &eval, [&](const AiEvalSuiteReport &) {
+            finished = true;
+        });
+        eval.startSuite(cfg);
+        QVERIFY(eval.isRunning());
+        QTRY_VERIFY_WITH_TIMEOUT(hangTr->started, 5000);
+        eval.stopSuite();
+        QVERIFY(finished);
+        QVERIFY(hangTr->cancelled);
+        QVERIFY(!eval.isRunning());
+        QObject::disconnect(conn);
+    }
 }
 
 QTEST_MAIN(tst_AiWave3Aci)

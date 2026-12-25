@@ -109,6 +109,39 @@ QString depPairKey(const QString &derivedKey, const QString &upstreamKey)
     return derivedKey + QLatin1Char('|') + upstreamKey;
 }
 
+bool isSyntheticCallTargetKey(const QString &targetKey)
+{
+    return targetKey.contains(QLatin1Char('#')) && !looksLikeFilePath(targetKey);
+}
+
+QString toolFamilyKey(const QString &toolName)
+{
+    const QString t = toolName.trimmed().toLower();
+    if (t.contains(QLatin1String("dwg")) || t.contains(QLatin1String("cad"))) {
+        return QStringLiteral("dwg");
+    }
+    if (t.contains(QLatin1String("word")) || t.contains(QLatin1String("docx"))) {
+        return QStringLiteral("docx");
+    }
+    if (t.contains(QLatin1String("excel")) || t.contains(QLatin1String("xlsx"))) {
+        return QStringLiteral("xlsx");
+    }
+    if (t.contains(QLatin1String("pdf")) || t.contains(QLatin1String("album")) || t.contains(QLatin1String("booklet"))) {
+        return QStringLiteral("pdf");
+    }
+    if (t.contains(QLatin1String("ifc")) || t.contains(QLatin1String("bim"))) {
+        return QStringLiteral("ifc");
+    }
+    return t;
+}
+
+bool sameToolFamily(const QString &a, const QString &b)
+{
+    if (a.isEmpty() || b.isEmpty()) return false;
+    if (a == b) return true;
+    return toolFamilyKey(a) == toolFamilyKey(b);
+}
+
 } // namespace
 
 QString AiTargetVerificationLedger::normalizeTargetKey(const QString &rawTarget)
@@ -131,9 +164,32 @@ QString AiTargetVerificationLedger::normalizeTargetKey(const QString &rawTarget)
 void AiTargetVerificationLedger::clear()
 {
     mByTarget.clear();
+    mSupersededFailures.clear();
     mDependencies.clear();
     mUpstreamShaAtBind.clear();
     mDerivedMtimeAtBind.clear();
+}
+
+int AiTargetVerificationLedger::healSupersededFailuresForTool(const QString &toolName,
+                                                              const QString &verifiedTargetKey)
+{
+    int healed = 0;
+    const QString normVerified = normalizeTargetKey(verifiedTargetKey);
+    for (auto it = mByTarget.begin(); it != mByTarget.end(); ) {
+        const QString &key = it.key();
+        const AiTargetVerificationRecord &entry = it.value();
+        if (key != normVerified
+            && !entry.outcome.passed
+            && isSyntheticCallTargetKey(key)
+            && sameToolFamily(entry.toolName, toolName)) {
+            mSupersededFailures.append(entry);
+            it = mByTarget.erase(it);
+            ++healed;
+        } else {
+            ++it;
+        }
+    }
+    return healed;
 }
 
 void AiTargetVerificationLedger::recordAssessment(const AiTargetVerificationRecord &record)
@@ -148,6 +204,12 @@ void AiTargetVerificationLedger::recordAssessment(const AiTargetVerificationReco
         rec.checkedAtUtcMs = QDateTime::currentMSecsSinceEpoch();
     }
     mByTarget.insert(normKey, rec);
+
+    // A verified success supersedes earlier synthetic call-id failures (e.g. "build_dwg_drawing#call_1")
+    // from the same tool family, while preserving real distinct file-path failures for PartialResult.
+    if (rec.outcome.passed && rec.domainValidatorPassed && !rec.stale) {
+        healSupersededFailuresForTool(rec.toolName, normKey);
+    }
 
     // Only a passed, domain-validated, non-stale target refreshes dependency baselines.
     if (rec.outcome.passed && rec.domainValidatorPassed && !rec.stale) {
