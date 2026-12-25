@@ -11,6 +11,7 @@ using ACadSharp.Entities.ProxyGraphics;
 using ACadSharp.IO;
 using ACadSharp.Objects;
 using ACadSharp.Tables;
+using ACadSharp.Types.Units;
 using UglyToad.PdfPig;
 using AiDwgCore.Audit;
 using AiDwgCore.Builder;
@@ -223,6 +224,8 @@ namespace AiDwgCore.Tests
             passed.Add("s3_01_top_issues_bbox_space_handles_and_audit_deep");
             RunS302DynamicBlocksAndGeodeticPrecisionTests(dir, Assert);
             passed.Add("s3_02_dynamic_blocks_and_geodetic_double_precision");
+            RunS303InsUnitsReconciliationAndProxyDiagnosticsTests(dir, Assert);
+            passed.Add("s3_03_insunits_auto_scale_and_proxy_diagnostics");
 
             // 1. Exact Bulge Circle Area & Length + OBB + RTree2D
             {
@@ -11015,6 +11018,161 @@ END-ISO-10303-21;
                 Assert(File.Exists(originSvg) && File.Exists(geoSvg), "S3-02 SVG exports missing");
                 Assert(File.ReadAllText(originSvg) == File.ReadAllText(geoSvg),
                     "S3-02 geodetic SVG coordinates should match origin SVG identically");
+            }
+        }
+
+        private static void RunS303InsUnitsReconciliationAndProxyDiagnosticsTests(string dir, Action<bool, string> Assert)
+        {
+            // 1. INSUNITS conversion factor matrix (mm <-> m <-> cm <-> in <-> ft, plus Unitless warning)
+            Assert(Math.Abs(XrefContext.GetInsUnitsConversionFactor(UnitsType.Millimeters, UnitsType.Meters) - 0.001) < 1e-9, "S3-03 mm->m");
+            Assert(Math.Abs(XrefContext.GetInsUnitsConversionFactor(UnitsType.Meters, UnitsType.Millimeters) - 1000.0) < 1e-6, "S3-03 m->mm");
+            Assert(Math.Abs(XrefContext.GetInsUnitsConversionFactor(UnitsType.Centimeters, UnitsType.Meters) - 0.01) < 1e-9, "S3-03 cm->m");
+            Assert(Math.Abs(XrefContext.GetInsUnitsConversionFactor(UnitsType.Inches, UnitsType.Millimeters) - 25.4) < 1e-9, "S3-03 in->mm");
+            Assert(Math.Abs(XrefContext.GetInsUnitsConversionFactor(UnitsType.Feet, UnitsType.Millimeters) - 304.8) < 1e-9, "S3-03 ft->mm");
+            double uFac = XrefContext.GetInsUnitsConversionFactor(UnitsType.Unitless, UnitsType.Meters, out string uWarn);
+            Assert(Math.Abs(uFac - 1.0) < 1e-9 && !string.IsNullOrEmpty(uWarn), $"S3-03 Unitless->Meters should keep 1.0 with warning, got {uFac}, warn='{uWarn}'");
+
+            // 2. Building in Millimeters (10200 x 9000) overlaid on Site Plan in Meters (10.2 x 9.0) via XRef & ProjectCoordinator
+            string bldgMmPath = Path.Combine(dir, "s303_building_mm.dwg");
+            {
+                var docMm = new CadDocument(ACadVersion.AC1032);
+                docMm.Header.InsUnits = UnitsType.Millimeters;
+                var wallLyr = GostStandards.EnsureLayer(docMm, "АР_Стены", 7, 0.35);
+                var perim = new LwPolyline { Layer = wallLyr, IsClosed = true };
+                perim.Vertices.Add(new LwPolyline.Vertex(new XY(0, 0)));
+                perim.Vertices.Add(new LwPolyline.Vertex(new XY(10200, 0)));
+                perim.Vertices.Add(new LwPolyline.Vertex(new XY(10200, 9000)));
+                perim.Vertices.Add(new LwPolyline.Vertex(new XY(0, 9000)));
+                docMm.ModelSpace.Entities.Add(perim);
+                // Interior shear wall at X=5100 mm (= 5.1 m)
+                docMm.ModelSpace.Entities.Add(new Line(new XYZ(5100, 0, 0), new XYZ(5100, 9000, 0)) { Layer = wallLyr });
+                DwgWriter.Write(bldgMmPath, docMm);
+            }
+
+            string siteMPath = Path.Combine(dir, "s303_site_m.dwg");
+            {
+                var docM = new CadDocument(ACadVersion.AC1032);
+                docM.Header.InsUnits = UnitsType.Meters;
+                var gpLyr = GostStandards.EnsureLayer(docM, "ГП_Сети", 1, 0.35);
+                var siteRect = new LwPolyline { Layer = gpLyr, IsClosed = true };
+                siteRect.Vertices.Add(new LwPolyline.Vertex(new XY(0, 0)));
+                siteRect.Vertices.Add(new LwPolyline.Vertex(new XY(10.2, 0)));
+                siteRect.Vertices.Add(new LwPolyline.Vertex(new XY(10.2, 9.0)));
+                siteRect.Vertices.Add(new LwPolyline.Vertex(new XY(0, 9.0)));
+                docM.ModelSpace.Entities.Add(siteRect);
+                // Utility pipe crossing at Y=4.5 m -> must intersect building wall at (5.1, 4.5)!
+                docM.ModelSpace.Entities.Add(new Line(new XYZ(0, 4.5, 0), new XYZ(10.2, 4.5, 0)) { Layer = gpLyr });
+
+                // Attach building DWG as XRef with 1:1 insert scale (relying on INSUNITS auto-scale = 0.001!)
+                var xBr = new BlockRecord("BLDG_MM");
+                xBr.Flags = BlockTypeFlags.XRef;
+                xBr.BlockEntity.XRefPath = "s303_building_mm.dwg";
+                docM.BlockRecords.Add(xBr);
+                docM.ModelSpace.Entities.Add(new Insert(xBr) { InsertPoint = XYZ.Zero, XScale = 1.0, YScale = 1.0, ZScale = 1.0, Layer = gpLyr });
+                DwgWriter.Write(siteMPath, docM);
+            }
+
+            // 2a. DwgInspector reports applied_unit_scale = 0.001 on XRef
+            var inspRes = DwgInspector.Inspect(new JObject { ["file_path"] = siteMPath });
+            var xrefsArr = inspRes["xrefs"] as JArray;
+            Assert(xrefsArr != null && xrefsArr.Count == 1, $"S3-03 inspect xrefs missing: {inspRes}");
+            var x0 = xrefsArr[0] as JObject;
+            Assert(x0 != null && Math.Abs(x0.Value<double>("applied_unit_scale") - 0.001) < 1e-6 &&
+                   x0.Value<string>("xref_units") == "Millimeters" && x0.Value<string>("host_units") == "Meters",
+                $"S3-03 expected applied_unit_scale=0.001 (Millimeters->Meters), got: {x0}");
+
+            // 2b. SpatialIndexer with expandXrefs transforms XRef building bounds into exact [0..10.2, 0..9.0]
+            using (var xctx = XrefResolver.BeginScope(siteMPath, new JObject { ["auto_unit_scale"] = true }))
+            {
+                var siteLoaded = DwgHelpers.LoadDocumentFromDisk(siteMPath, null);
+                var modelSlice = DwgHelpers.GetLayouts(siteLoaded).First(l => !l.IsPaperSpace);
+                SpatialIndexer.BuildIndex(modelSlice, expandBlocks: true, extractSegments: true, out var items, expandXrefs: true);
+                var xrefItems = items.Where(it => !string.IsNullOrEmpty(it.XrefName)).ToList();
+                Assert(xrefItems.Count >= 2, $"S3-03 expected >= 2 expanded XRef items, got {xrefItems.Count}");
+                var xBounds = Box2D.Empty;
+                foreach (var xi in xrefItems) xBounds.Include(xi.WorldBounds);
+                Assert(Math.Abs(xBounds.MinX) < 1e-3 && Math.Abs(xBounds.MinY) < 1e-3 &&
+                       Math.Abs(xBounds.MaxX - 10.2) < 1e-3 && Math.Abs(xBounds.MaxY - 9.0) < 1e-3,
+                    $"S3-03 XRef building bounds should match site [0..10.2, 0..9.0], got [{xBounds.MinX:F3},{xBounds.MinY:F3}..{xBounds.MaxX:F3},{xBounds.MaxY:F3}]");
+            }
+
+            // 2c. ProjectCoordinator overlays Meters site plan + Millimeters building & detects exact clash at (5.1, 4.5)
+            var coordRes = ProjectCoordinator.CoordinateDrawings(new JObject
+            {
+                ["drawings"] = new JArray
+                {
+                    new JObject { ["discipline"] = "ГП_Метры", ["file_path"] = siteMPath, ["is_underlay"] = false },
+                    new JObject { ["discipline"] = "КР_Миллиметры", ["file_path"] = bldgMmPath, ["is_underlay"] = false }
+                },
+                ["auto_unit_scale"] = true,
+                ["render_composite_png"] = false,
+                ["render_top_clashes"] = 0
+            });
+            Assert(coordRes.Value<string>("base_units") == "Meters" && coordRes.Value<bool>("auto_unit_scale"),
+                $"S3-03 ProjectCoordinator base_units/auto_unit_scale mismatch: {coordRes}");
+            var discs = coordRes["disciplines"] as JArray;
+            Assert(discs != null && discs.Count == 2, $"S3-03 expected 2 disciplines: {coordRes}");
+            var dMm = discs[1] as JObject;
+            Assert(dMm != null && Math.Abs(dMm.Value<double>("applied_unit_scale") - 0.001) < 1e-6,
+                $"S3-03 expected applied_unit_scale=0.001 on mm discipline: {dMm}");
+            var dMmBounds = dMm["bounds"] as JArray;
+            Assert(dMmBounds != null && dMmBounds.Count == 4 &&
+                   Math.Abs(dMmBounds[2].Value<double>() - 10.2) < 1e-3 &&
+                   Math.Abs(dMmBounds[3].Value<double>() - 9.0) < 1e-3,
+                $"S3-03 mm discipline bounds not aligned to site [0..10.2, 0..9.0]: {dMm}");
+            var clashes = coordRes["clashes"] as JArray;
+            Assert(clashes != null && clashes.Count >= 1, $"S3-03 expected clash between site pipe (y=4.5m) & building wall (x=5100mm=5.1m): {coordRes}");
+            bool hitExact = clashes.OfType<JObject>().Any(c =>
+            {
+                var pt = c["point"] as JArray;
+                return pt != null && pt.Count >= 2 &&
+                       Math.Abs(pt[0].Value<double>() - 5.1) < 0.15 &&
+                       Math.Abs(pt[1].Value<double>() - 4.5) < 0.15;
+            });
+            Assert(hitExact, $"S3-03 expected clash near (5.1, 4.5), got: {clashes}");
+
+            // Opt-out auto_unit_scale=false leaves scale at 1.0
+            var coordNoScale = ProjectCoordinator.CoordinateDrawings(new JObject
+            {
+                ["drawings"] = new JArray
+                {
+                    new JObject { ["discipline"] = "ГП_Метры", ["file_path"] = siteMPath, ["is_underlay"] = false },
+                    new JObject { ["discipline"] = "КР_Миллиметры", ["file_path"] = bldgMmPath, ["is_underlay"] = false }
+                },
+                ["auto_unit_scale"] = false,
+                ["render_composite_png"] = false,
+                ["render_top_clashes"] = 0
+            });
+            Assert(Math.Abs(((JObject)coordNoScale["disciplines"][1]).Value<double>("applied_unit_scale") - 1.0) < 1e-6,
+                $"S3-03 auto_unit_scale=false should keep 1.0: {coordNoScale}");
+
+            // 3. Proxy diagnostics: PROXYGRAPHICS vs empty proxies breakdown in DetectProxies / inspect_dwg / audit_dwg
+            {
+                var proxyDoc = new CadDocument(ACadVersion.AC1032);
+                var peWithGfx = new ProxyEntity();
+                peWithGfx.ProxyGeometries.Add(new ProxyCircle { Center = new XYZ(50, 50, 0), Radius = 25.0 });
+                var peEmpty = new ProxyEntity();
+                proxyDoc.ModelSpace.Entities.Add(peWithGfx);
+                proxyDoc.ModelSpace.Entities.Add(peEmpty);
+
+                var pRep = DwgHelpers.DetectProxies(proxyDoc);
+                Assert(pRep.HasProxies && pRep.ProxyEntityCount == 2 &&
+                       pRep.ProxiesWithGraphicsCount == 1 && pRep.EmptyProxiesCount == 1 &&
+                       Math.Abs(pRep.ProxyGraphicsRatio - 0.5) < 1e-6,
+                    $"S3-03 proxy graphics ratio expected 1/2=0.5, got withGfx={pRep.ProxiesWithGraphicsCount}, empty={pRep.EmptyProxiesCount}, ratio={pRep.ProxyGraphicsRatio}");
+                var pJson = pRep.ToSummaryJson();
+                Assert(pJson["proxy_classes"] is JArray pc && pc.Count >= 1 &&
+                       pJson["proxy_class_details"] is JArray pcd && pcd.Count >= 1 &&
+                       Math.Abs(pJson.Value<double>("proxy_graphics_ratio") - 0.5) < 1e-3,
+                    $"S3-03 proxy summary JSON invalid: {pJson}");
+
+                // Verify inspect_dwg & audit_dwg expose proxy_summary on a real file (clean site DWG has 0 proxies, ratio=1.0)
+                Assert(inspRes["proxy_summary"] is JObject && !inspRes.Value<bool>("has_proxies"),
+                    $"S3-03 inspect_dwg missing proxy_summary: {inspRes}");
+                var audRes = DwgAuditor.Audit(new JObject { ["file_path"] = siteMPath });
+                Assert(audRes["proxy_summary"] is JObject && audRes["proxy_classes"] is JArray &&
+                       audRes.Value<int>("proxies_with_graphics_count") == 0 && audRes.Value<int>("empty_proxies_count") == 0,
+                    $"S3-03 audit_dwg missing proxy_summary fields: {audRes}");
             }
         }
     }

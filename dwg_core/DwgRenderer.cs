@@ -3151,9 +3151,10 @@ namespace AiDwgCore
                                         }
                                         if (!hasClip || childFilter.IsValid)
                                         {
-                                            var xEnts = FilterBlockEntitiesByView(rec.Document.ModelSpace, combinedXf, childFilter, out bool xUsedIdx);
+                                            var xrefXf = XrefResolver.ApplyUnitScale(combinedXf, rec.AppliedUnitScale);
+                                            var xEnts = FilterBlockEntitiesByView(rec.Document.ModelSpace, xrefXf, childFilter, out bool xUsedIdx);
                                             DrawEntitySequence(
-                                                xEnts, canvas, combinedXf, effLayer, vpFrozenLayers,
+                                                xEnts, canvas, xrefXf, effLayer, vpFrozenLayers,
                                                 childFilter,
                                                 Math.Max(1e-6, rec.Document.Header.LineTypeScale),
                                                 null, null, depth + 1, ref drawn, forcedColor,
