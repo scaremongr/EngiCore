@@ -15,6 +15,7 @@
 #include <memory>
 
 class QProcess;
+class QTemporaryDir;
 class QTimer;
 
 /// Supported LLM provider backends (Russian on-prem/cloud + international + local + CLI subscriptions).
@@ -204,6 +205,9 @@ public:
                                                     const QJsonArray &tools,
                                                     bool enablePromptCaching = true,
                                                     const AiChatOptions &options = AiChatOptions{});
+    /// Index of the last user message that starts a turn, or -1. A rendered sheet attached after a tool result
+    /// has the "user" role too, but it continues the open turn.
+    static int turnStartIndex(const QJsonArray &openAiMessages);
     static AiLlmResponse parseOpenAiResponse(const QByteArray &raw);
     static AiLlmResponse parseAnthropicResponse(const QByteArray &raw);
     static AiLlmResponse parseOpenAiSseStream(const QByteArray &rawSse);
@@ -272,6 +276,7 @@ private:
 
     std::shared_ptr<CancelHandle> mCancelHandle;
     QPointer<QProcess> mActiveCliProcess;
+    std::shared_ptr<QTemporaryDir> mCliVisionDir; // images of the running CLI request
     QTimer *mRetryTimer = nullptr;
     std::shared_ptr<PendingHttpRequest> mPendingRetryReq;
     int mPendingRetryAttempt = 0;

@@ -1,22 +1,32 @@
 // Contract tests for the LLM transport layer (S4-01..S4-06). Fully offline: a loopback HTTP/SSE server
 // on 127.0.0.1:0 plays the provider, and this very binary plays the subscription CLI.
 
+#include "AiCliSubscriptionBackend.h"
 #include "AiLlmClient.h"
 
+#include <QBuffer>
 #include <QCoreApplication>
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
 #include <QHash>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPointer>
+#include <QRegularExpression>
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QTemporaryDir>
+#include <QThread>
 #include <QTimer>
 #include <QtTest>
 
+#include <cstdio>
 #include <memory>
 
 namespace {
@@ -301,6 +311,130 @@ AiChatOptions withEffort(AiReasoningEffort eff, bool stream = false)
     return o;
 }
 
+QString imageDataUrl(int w, int h, const char *format = "PNG")
+{
+    QImage img(w, h, QImage::Format_RGB32);
+    img.fill(Qt::darkCyan);
+    QByteArray bytes;
+    QBuffer buf(&bytes);
+    buf.open(QIODevice::WriteOnly);
+    img.save(&buf, format);
+    return QStringLiteral("data:image/%1;base64,%2").arg(QString::fromLatin1(format).toLower(), QString::fromLatin1(bytes.toBase64()));
+}
+
+/// Plays a subscription CLI. The parent test selects the behaviour through AICORE_MOCK_CLI and reads what the
+/// process has seen from AICORE_MOCK_LOG (one JSON object per run).
+int runMockCli(int argc, char **argv)
+{
+    QCoreApplication app(argc, argv);
+    const QStringList args = app.arguments().mid(1);
+    const QString mode = qEnvironmentVariable("AICORE_MOCK_CLI");
+    QFile in;
+    if (!in.open(stdin, QIODevice::ReadOnly)) return 3;
+    const QString prompt = QString::fromUtf8(in.readAll());
+    const bool codex = args.value(0) == QLatin1String("exec");
+    const bool claude = args.value(0) == QLatin1String("-p");
+
+    QStringList files;
+    for (int i = 0; i + 1 < args.size(); ++i) {
+        if (args.at(i) == QLatin1String("--image")) files << args.at(i + 1);
+    }
+    if (claude) { // absolute paths listed in the prompt
+        for (const QString &line : prompt.split('\n')) {
+            if (line.startsWith("- ") && line.contains("vision_turn_")) files << line.mid(2).trimmed();
+        }
+    } else if (!codex) { // @path references with escaped spaces
+        static const QRegularExpression atRe(QStringLiteral("@((?:\\\\ |\\S)+)"));
+        for (auto it = atRe.globalMatch(prompt); it.hasNext();) files << it.next().captured(1).replace("\\ ", " ");
+    }
+    QJsonArray seen;
+    for (const QString &f : files) {
+        const QImage img(f);
+        seen.append(QJsonObject{{"path", QDir::fromNativeSeparators(f)}, {"width", img.width()}, {"height", img.height()},
+                                {"png", QFileInfo(f).suffix() == QLatin1String("png")},
+                                {"file_mode", int(QFile::permissions(f))},
+                                {"dir_mode", int(QFile::permissions(QFileInfo(f).absolutePath()))}});
+    }
+    QFile log(qEnvironmentVariable("AICORE_MOCK_LOG"));
+    if (!log.open(QIODevice::Append)) return 4;
+    log.write(compact(QJsonObject{{"args", QJsonArray::fromStringList(args)}, {"prompt", prompt}, {"files", seen}}) + "\n");
+    log.close();
+
+    if (mode == QLatin1String("hang")) QThread::sleep(120);
+    if (mode == QLatin1String("fail") || (mode == QLatin1String("fail_resume") && args.contains("resume"))) {
+        std::fputs("mock failure\n", stderr);
+        return 7;
+    }
+    const QString answer = mode == QLatin1String("tool_call")
+        ? qEnvironmentVariable("AICORE_MOCK_ANSWER") : QStringLiteral("Вижу изображений: %1").arg(files.size());
+    QList<QJsonObject> events;
+    if (codex) {
+        events << QJsonObject{{"type", "thread.started"}, {"thread_id", "thread-1"}}
+               << QJsonObject{{"type", "item.completed"}, {"item", QJsonObject{{"id", "i1"}, {"type", "agent_message"}, {"text", answer}}}};
+    } else if (claude) {
+        events << QJsonObject{{"type", "assistant"}, {"session_id", "s-1"},
+                              {"message", QJsonObject{{"content", QJsonArray{QJsonObject{{"type", "text"}, {"text", answer}}}}}}};
+    } else {
+        events << QJsonObject{{"type", "message"}, {"role", "assistant"}, {"content", answer}, {"delta", true}};
+    }
+    for (const QJsonObject &e : events) {
+        std::fputs((compact(e) + "\n").constData(), stdout);
+    }
+    return 0;
+}
+
+/// Runs the test binary itself as the CLI and collects its log.
+class MockCli
+{
+public:
+    explicit MockCli(const char *mode, const QString &answer = QString())
+    {
+        qputenv("AICORE_MOCK_CLI", mode);
+        qputenv("AICORE_MOCK_LOG", logPath().toUtf8());
+        qputenv("AICORE_MOCK_ANSWER", answer.toUtf8());
+    }
+    ~MockCli()
+    {
+        for (const char *v : {"AICORE_MOCK_CLI", "AICORE_MOCK_LOG", "AICORE_MOCK_ANSWER"}) qunsetenv(v);
+    }
+    QString logPath() const { return mDir.filePath(QStringLiteral("runs.jsonl")); }
+    QList<QJsonObject> runs() const
+    {
+        QList<QJsonObject> out;
+        QFile f(logPath());
+        if (!f.open(QIODevice::ReadOnly)) return out;
+        for (const QByteArray &line : f.readAll().split('\n')) {
+            const QJsonDocument d = QJsonDocument::fromJson(line);
+            if (d.isObject()) out.append(d.object());
+        }
+        return out;
+    }
+    static AiProviderProfile profile(AiProviderType type)
+    {
+        AiProviderProfile p = makeProfile(type, QCoreApplication::applicationFilePath(), QStringLiteral("auto"));
+        p.supportsVision = true;
+        return p;
+    }
+
+private:
+    QTemporaryDir mDir;
+};
+
+QStringList visionDirs()
+{
+    return QDir(QDir::tempPath()).entryList({QStringLiteral("aicore_cli_vision_*")}, QDir::Dirs | QDir::NoDotAndDotDot);
+}
+
+/// A tool turn whose rendered sheet and zoomed crop arrive as images.
+QJsonArray visionHistory()
+{
+    return {userMsg(QStringLiteral("Проверь лист")),
+            QJsonObject{{"role", "assistant"}, {"content", ""}, {"tool_calls", QJsonArray{toolCall("c1", "render_dwg_preview", "{}")}}},
+            toolMsg("c1", "{\"ok\":true}"),
+            userMsg(QJsonArray{QJsonObject{{"type", "text"}, {"text", "Лист и увеличенный фрагмент"}},
+                               imagePart(imageDataUrl(31, 17)), imagePart(imageDataUrl(12, 9, "JPEG"))})};
+}
+
 } // namespace
 
 class tst_AiLlmTransport : public QObject
@@ -324,6 +458,16 @@ private slots:
     void testS402ForeignExtensionsAreRemovedForStrictProviders();
     void testS402ReasoningOffMapping();
     void testS402BrokenStreamsAreErrors();
+
+    void testS403VisionFilesReachEveryCli();
+    void testS403ResumedSessionGetsOnlyNewImages();
+    void testS403VisionDirIsRemovedOnAbortErrorAndDestruction();
+    void testS403VisionSkipsOldBrokenAndExcessImages();
+    void testS403ToolCallWithClosingTagInsideArgument();
+    void testS403UnclosedAndFencedToolCalls();
+    void testS403ToolCallJsonRepair();
+    void testS403BrokenToolCallsAreReportedNotGuessed();
+    void testS403StreamFilterFollowsJsonStrings();
 };
 
 void tst_AiLlmTransport::initTestCase()
@@ -691,5 +835,255 @@ void tst_AiLlmTransport::testS402BrokenStreamsAreErrors()
     QVERIFY(!AiLlmClient::parseOpenAiResponse("{\"choices\":[]}").ok);
 }
 
-QTEST_GUILESS_MAIN(tst_AiLlmTransport)
+// ============================================================================
+// S4-03 · CLI subscriptions: images and tool calls
+// ============================================================================
+
+void tst_AiLlmTransport::testS403VisionFilesReachEveryCli()
+{
+    const QStringList before = visionDirs();
+    for (const AiProviderType type : {AiProviderType::CodexCli, AiProviderType::ClaudeCli, AiProviderType::GeminiCli}) {
+        MockCli cli("vision");
+        AiLlmClient client;
+        const AiLlmResponse r = runChat(client, MockCli::profile(type), visionHistory(), sampleTools(), {});
+        QVERIFY2(r.ok, qPrintable(r.error));
+        QCOMPARE(r.content, QStringLiteral("Вижу изображений: 2"));
+
+        QCOMPARE(cli.runs().size(), 1);
+        const QJsonObject run = cli.runs().first();
+        const QJsonArray files = run["files"].toArray();
+        QCOMPARE(files.size(), 2);
+        QCOMPARE(files.at(0).toObject()["width"].toInt(), 31);
+        QCOMPARE(files.at(0).toObject()["height"].toInt(), 17);
+        QCOMPARE(files.at(1).toObject()["width"].toInt(), 12); // JPEG arrives as PNG
+        for (const QJsonValue &v : files) {
+            const QJsonObject f = v.toObject();
+            QVERIFY(f["png"].toBool());
+            QVERIFY(!QFileInfo::exists(f["path"].toString()));
+#ifdef Q_OS_UNIX
+            const int foreign = QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup |
+                                QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther;
+            QCOMPARE(f["dir_mode"].toInt() & foreign, 0);
+            QCOMPARE(f["file_mode"].toInt() & foreign, 0);
+#endif
+        }
+        QVERIFY(files.at(0).toObject()["path"].toString().endsWith("/vision_turn_1_1.png"));
+        QVERIFY(files.at(1).toObject()["path"].toString().endsWith("/vision_turn_1_2.png"));
+        QVERIFY(!run["prompt"].toString().contains("base64"));
+        QVERIFY(run["prompt"].toString().contains(QStringLiteral("[Изображение: vision_turn_1_2.png]")));
+        QTRY_COMPARE(visionDirs(), before);
+    }
+}
+
+void tst_AiLlmTransport::testS403ResumedSessionGetsOnlyNewImages()
+{
+    MockCli cli("fail_resume");
+    QJsonArray history = visionHistory();
+    history.append(QJsonObject{{"role", "assistant"}, {"content", "Вижу лист"}});
+    const int sent = history.size();
+    history.append(userMsg(QJsonArray{QJsonObject{{"type", "text"}, {"text", "А это?"}}, imagePart(imageDataUrl(5, 4))}));
+    AiChatOptions opts;
+    opts.cliStatefulSession = true;
+    opts.cliResumeSessionId = QStringLiteral("thread-1");
+    opts.cliSentMessageCount = sent;
+
+    AiLlmClient client;
+    const AiLlmResponse r = runChat(client, MockCli::profile(AiProviderType::CodexCli), history, sampleTools(), opts);
+    QVERIFY2(r.ok, qPrintable(r.error));
+    QVERIFY(r.cliUsedResumeFallback);
+    // The resumed attempt failed; the cold start got its own copy of the same image.
+    QCOMPARE(cli.runs().size(), 2);
+    for (const QJsonObject &run : cli.runs()) {
+        QCOMPARE(run["files"].toArray().size(), 1);
+        QCOMPARE(run["files"].toArray().at(0).toObject()["width"].toInt(), 5);
+    }
+    QStringList args;
+    for (const QJsonValue &v : cli.runs().first()["args"].toArray()) args << v.toString();
+    QCOMPARE(args.mid(0, 3), (QStringList{"exec", "resume", "--image"}));
+    QVERIFY(args.at(4).startsWith("--")); // the list-valued option is closed by the next one
+    QCOMPARE(args.mid(args.size() - 2), (QStringList{"thread-1", "-"}));
+}
+
+void tst_AiLlmTransport::testS403VisionDirIsRemovedOnAbortErrorAndDestruction()
+{
+    const QStringList before = visionDirs();
+    const AiProviderProfile prof = MockCli::profile(AiProviderType::ClaudeCli);
+    {
+        MockCli cli("fail");
+        AiLlmClient client;
+        QVERIFY(!runChat(client, prof, visionHistory(), {}, {}).ok);
+        QCOMPARE(cli.runs().first()["files"].toArray().size(), 2);
+        QTRY_COMPARE(visionDirs(), before);
+    }
+    {
+        MockCli cli("hang");
+        AiLlmClient client;
+        client.sendChat(prof, visionHistory(), {}, {});
+        QTRY_COMPARE_WITH_TIMEOUT(cli.runs().size(), 1, 10000);
+        QCOMPARE(visionDirs().size(), before.size() + 1);
+        client.abort();
+        QTRY_COMPARE(visionDirs(), before);
+    }
+    {
+        MockCli cli("hang");
+        auto client = std::make_unique<AiLlmClient>();
+        client->sendChat(prof, visionHistory(), {}, {});
+        QTRY_COMPARE_WITH_TIMEOUT(cli.runs().size(), 1, 10000);
+        client.reset();
+        QTRY_COMPARE(visionDirs(), before);
+    }
+}
+
+void tst_AiLlmTransport::testS403VisionSkipsOldBrokenAndExcessImages()
+{
+    using Cli = AiCliSubscriptionBackend;
+    // Images of a finished turn are not sent again.
+    QJsonArray old = visionHistory();
+    old.append(QJsonObject{{"role", "assistant"}, {"content", "ok"}});
+    old.append(userMsg("next"));
+    QVERIFY(Cli::materializeVisionImages(AiProviderType::ClaudeCli, old, true).isEmpty());
+    QCOMPARE(Cli::materializeVisionImages(AiProviderType::ClaudeCli, old, false).paths.size(), 2);
+
+    // Unusable images leave a marker and do not shift the others.
+    const QJsonArray mixed{userMsg(QJsonArray{imagePart("data:image/png;base64,@@@"), imagePart("https://example.invalid/a.png"),
+                                              imagePart("data:image/png;base64,AAAA"), imagePart(imageDataUrl(3, 3))})};
+    const Cli::VisionFiles files = Cli::materializeVisionImages(AiProviderType::ClaudeCli, mixed, true);
+    QCOMPARE(files.paths.size(), 1);
+    QCOMPARE(files.pathsByMessage.value(0).size(), 4);
+    const QString prompt = Cli::buildPromptForCli(mixed, {}, false, files);
+    QCOMPARE(prompt.count(QStringLiteral("[Изображение опущено")), 3);
+    QVERIFY(prompt.contains(QStringLiteral("[Изображение: vision_turn_1_4.png]")));
+
+    QJsonArray many;
+    for (int i = 1; i <= Cli::kMaxVisionFiles + 2; ++i) many.append(imagePart(imageDataUrl(i, 1)));
+    const Cli::VisionFiles capped = Cli::materializeVisionImages(AiProviderType::CodexCli, {userMsg(many)}, true);
+    QCOMPARE(capped.paths.size(), Cli::kMaxVisionFiles);
+    QCOMPARE(QImage(capped.paths.last()).width(), Cli::kMaxVisionFiles + 2);
+
+    // A text-only profile writes nothing.
+    MockCli cli("vision");
+    AiProviderProfile textOnly = MockCli::profile(AiProviderType::ClaudeCli);
+    textOnly.supportsVision = false;
+    AiLlmClient client;
+    QVERIFY(runChat(client, textOnly, visionHistory(), {}, {}).ok);
+    QVERIFY(!compact(cli.runs().first()).contains("vision_turn_"));
+    QVERIFY(AiLlmClient::guessModelSupportsVision("auto", AiProviderType::ClaudeCli));
+    QVERIFY(!AiLlmClient::guessModelSupportsVision("gpt-5.3-codex-spark", AiProviderType::CodexCli));
+}
+
+void tst_AiLlmTransport::testS403ToolCallWithClosingTagInsideArgument()
+{
+    const QString code = QStringLiteral("doc = \"</tool_call>\"\nif (a < b) { print(\"<tool_call>{}\") }\n```json\n{\"x\": 1}\n```");
+    const QJsonObject call{{"name", "cad_script"}, {"arguments", QJsonObject{{"code", code}, {"dry_run", true}}}};
+    const QString text = QStringLiteral("Запускаю.\n<tool_call>%1</tool_call>\n<tool_call>{\"name\":\"b\",\"arguments\":{}}</tool_call>")
+                             .arg(QString::fromUtf8(compact(call)));
+    QString clean;
+    const QList<AiToolCall> calls = AiCliSubscriptionBackend::extractToolCallsFromText(text, &clean);
+    QCOMPARE(calls.size(), 2);
+    QCOMPARE(calls.at(0).arguments["code"].toString(), code);
+    QVERIFY(!calls.at(0).argumentsParseFailed);
+    QCOMPARE(calls.at(1).name, QStringLiteral("b"));
+    QCOMPARE(clean, QStringLiteral("Запускаю."));
+
+    // The same answer through the real process pipeline.
+    MockCli cli("tool_call", text);
+    AiLlmClient client;
+    const AiLlmResponse r = runChat(client, MockCli::profile(AiProviderType::CodexCli), {userMsg("q")}, sampleTools(), {});
+    QVERIFY2(r.ok, qPrintable(r.error));
+    QCOMPARE(r.toolCalls.size(), 2);
+    QCOMPARE(r.toolCalls.at(0).arguments["code"].toString(), code);
+}
+
+void tst_AiLlmTransport::testS403UnclosedAndFencedToolCalls()
+{
+    auto extract = [](const char *text, QString *clean = nullptr) {
+        return AiCliSubscriptionBackend::extractToolCallsFromText(QString::fromUtf8(text), clean);
+    };
+    QString clean;
+    // No closing tag; no closing tag and one brace missing; code fence inside the tag.
+    for (const char *t : {"Ок <tool_call>{\"name\":\"f\",\"arguments\":{\"a\":1}}",
+                          "Ок <tool_call>{\"name\":\"f\",\"arguments\":{\"a\":1}",
+                          "Ок <tool_call>\n```json\n{\"name\":\"f\",\"arguments\":{\"a\":1}}\n```\n</tool_call>",
+                          "Ок\n```tool_call\n{\"name\":\"f\",\"arguments\":{\"a\":1}}\n```",
+                          "Ок\n```json\n{\"name\": \"f\", \"arguments\": {\"a\": 1}}\n```"}) {
+        const QList<AiToolCall> calls = extract(t, &clean);
+        QVERIFY2(calls.size() == 1, t);
+        QCOMPARE(calls.first().name, QStringLiteral("f"));
+        QVERIFY2(!calls.first().argumentsParseFailed, t);
+        QCOMPARE(calls.first().arguments["a"].toInt(), 1);
+        QCOMPARE(clean, QStringLiteral("Ок"));
+    }
+    // An unclosed call before a complete one.
+    QCOMPARE(extract("<tool_call>{\"name\":\"a\",\"arguments\":{}}\n<tool_call>{\"name\":\"b\",\"arguments\":{}}</tool_call>").size(), 2);
+    // Ordinary json examples and a tag mentioned in prose stay text.
+    for (const char *t : {"```json\n{\"name\": \"Стена\", \"height\": 3000}\n```",
+                          "```json\n{\"name\": \"x\", \"arguments\": {}, \"note\": 1}\n```",
+                          "Я использую тег <tool_call> для вызовов."}) {
+        QVERIFY2(extract(t, &clean).isEmpty(), t);
+        QCOMPARE(clean, QString::fromUtf8(t));
+    }
+}
+
+void tst_AiLlmTransport::testS403ToolCallJsonRepair()
+{
+    const QString text = QString::fromUtf8(
+        "<tool_call>{\"name\":\"write\",\"arguments\":{\"code\":\"a = 1,\n\tb = [1, 2,]\",\"path\":\"D:\\Проекты\\АР.dwg\",\"n\":[1,2,],},}</tool_call>");
+    const QList<AiToolCall> calls = AiCliSubscriptionBackend::extractToolCallsFromText(text);
+    QCOMPARE(calls.size(), 1);
+    QVERIFY(!calls.first().argumentsParseFailed);
+    // The string content is untouched, including the comma that looks like a trailing one.
+    QCOMPARE(calls.first().arguments["code"].toString(), QStringLiteral("a = 1,\n\tb = [1, 2,]"));
+    QCOMPARE(calls.first().arguments["path"].toString(), QStringLiteral("D:\\Проекты\\АР.dwg"));
+    QCOMPARE(calls.first().arguments["n"].toArray().size(), 2);
+
+    // HTTP providers share the repair.
+    const AiLlmResponse http = AiLlmClient::parseOpenAiResponse(compact(QJsonObject{{"choices", QJsonArray{QJsonObject{
+        {"message", QJsonObject{{"tool_calls", QJsonArray{toolCall("c", "f", "{\"code\":\"x\ny\",}")}}}}}}}}));
+    QCOMPARE(http.toolCalls.first().arguments["code"].toString(), QStringLiteral("x\ny"));
+}
+
+void tst_AiLlmTransport::testS403BrokenToolCallsAreReportedNotGuessed()
+{
+    // Cut inside a string or a nested object; arguments lost by a premature brace; no JSON at all.
+    for (const char *t : {"<tool_call>{\"name\":\"f\",\"arguments\":{\"code\":\"line 1",
+                          "<tool_call>{\"name\":\"f\",\"arguments\":{\"a\":{\"b\":1}",
+                          "<tool_call>{\"name\":\"f\"},\"arguments\":{\"a\":1}}</tool_call>",
+                          "```tool_call\n{\"name\":\"f\",\"arguments\":{\"code\":\"x\n```"}) {
+        const QList<AiToolCall> calls = AiCliSubscriptionBackend::extractToolCallsFromText(QString::fromUtf8(t));
+        QVERIFY2(calls.size() == 1, t);
+        QCOMPARE(calls.first().name, QStringLiteral("f"));
+        QVERIFY2(calls.first().argumentsParseFailed, t);
+        QVERIFY(calls.first().arguments.isEmpty());
+        QVERIFY(!calls.first().rawArgumentsSnippet.isEmpty());
+    }
+    const QList<AiToolCall> none = AiCliSubscriptionBackend::extractToolCallsFromText("<tool_call>oops</tool_call>");
+    QCOMPARE(none.size(), 1);
+    QCOMPARE(none.first().name, QStringLiteral("invalid_tool_call"));
+}
+
+void tst_AiLlmTransport::testS403StreamFilterFollowsJsonStrings()
+{
+    const QString text = QString::fromUtf8(
+        "До <tool_call>{\"name\":\"f\",\"arguments\":{\"code\":\"\\\"</tool_call> секрет\"}}</tool_call> между "
+        "```tool_call\n{\"name\":\"g\",\"arguments\":{\"s\":\"```\"}}\n``` тег <tool_call> в тексте");
+    for (const int step : {1, 3, 1000}) {
+        AiCliSubscriptionBackend::StreamAccumulator acc;
+        acc.suppressToolCallStream = true;
+        QString shown;
+        for (int i = 0; i < text.size(); i += step) {
+            shown += acc.feedStdoutLine(compact(QJsonObject{{"type", "message"}, {"role", "assistant"}, {"delta", true},
+                                                            {"content", text.mid(i, step)}})).textDelta;
+        }
+        QCOMPARE(shown, QStringLiteral("До  между  тег <tool_call> в тексте"));
+        QCOMPARE(acc.finalizeResponse(0, QString(), QStringLiteral("cli")).toolCalls.size(), 2);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (qEnvironmentVariableIsSet("AICORE_MOCK_CLI")) return runMockCli(argc, argv);
+    QCoreApplication app(argc, argv);
+    tst_AiLlmTransport tc;
+    return QTest::qExec(&tc, argc, argv);
+}
 #include "tst_AiLlmTransport.moc"
