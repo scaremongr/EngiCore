@@ -115,6 +115,7 @@ struct AICORE_EXPORT AiAgentRunnerDeps {
     EditVerifyFn editVerificationGate;
     AiWorkspaceOverlay *workspaceOverlay = nullptr;
     ToolInterceptFn toolInterceptor;
+    bool toolInterceptorOnlyForWrites = false;
     AiToolLoopGuard *loopGuard = nullptr;
     std::shared_ptr<IAiModelTransport> subagentTransport;
 };

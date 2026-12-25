@@ -7033,7 +7033,37 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
         }
         act = upsertStagedUploadAction(act);
     } else {
-        mStagedActions.append(act);
+        // S2-02: consolidate repeated host / IAiToolProvider writes targeting the same entity into 1 card
+        auto customActionDedupeKey = [](const QString &tName, const QJsonObject &args) -> QString {
+            const int pid = args.value(QStringLiteral("plot_id")).toInt(
+                args.value(QStringLiteral("doc_id")).toInt(args.value(QStringLiteral("id")).toInt(0)));
+            if (pid > 0) {
+                return QStringLiteral("%1#plot:%2").arg(tName).arg(pid);
+            }
+            const QString strId = args.value(QStringLiteral("document_id")).toString(
+                args.value(QStringLiteral("entity_id")).toString(
+                    args.value(QStringLiteral("target_id")).toString())).trimmed();
+            if (!strId.isEmpty()) {
+                return QStringLiteral("%1#id:%2").arg(tName, strId.toLower());
+            }
+            return QString();
+        };
+        const QString newKey = customActionDedupeKey(act.toolName, act.arguments);
+        int existingIdx = -1;
+        if (!newKey.isEmpty()) {
+            for (int i = 0; i < mStagedActions.size(); ++i) {
+                if (customActionDedupeKey(mStagedActions.at(i).toolName, mStagedActions.at(i).arguments) == newKey) {
+                    existingIdx = i;
+                    break;
+                }
+            }
+        }
+        if (existingIdx >= 0) {
+            act.id = mStagedActions.at(existingIdx).id;
+            mStagedActions[existingIdx] = act;
+        } else {
+            mStagedActions.append(act);
+        }
         updateStagingBar();
     }
 
@@ -7048,6 +7078,75 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
                          .arg(AiHostRegistry::identity().storageLabelAcc)}
         }}
     };
+}
+
+void AiChatSessionPane::syncOverlayDraftsToStagedActions()
+{
+    if (mExecutionMode != AiExecutionMode::PlanStaging) {
+        return;
+    }
+    const QList<AiWorkspaceDraftEntry> consolidated = mWorkspaceOverlay.consolidatedStagedChanges();
+    bool changed = false;
+
+    for (const AiWorkspaceDraftEntry &entry : consolidated) {
+        const QString targetClean = QDir::cleanPath(entry.logicalTargetPath);
+        const QString targetKey = targetClean.toLower();
+        QJsonObject args{
+            {QStringLiteral("file_path"), entry.sandboxDraftPath},
+            {QStringLiteral("target_path"), targetClean},
+            {QStringLiteral("source_tool"), entry.sourceToolName},
+            {QStringLiteral("initial_source_tool"), entry.initialSourceToolName},
+            {QStringLiteral("existed_before"), entry.existedOnDiskBefore},
+            {QStringLiteral("original_sha256"), entry.originalDiskSha256},
+            {QStringLiteral("original_size_bytes"), static_cast<double>(entry.originalDiskSizeBytes)},
+            {QStringLiteral("draft_sha256"), entry.sha256},
+            {QStringLiteral("draft_size_bytes"), static_cast<double>(entry.sizeBytes)},
+            {QStringLiteral("revision_count"), entry.revision},
+            {QStringLiteral("tool_history"), QJsonArray::fromStringList(entry.toolHistory)}
+        };
+
+        const QString fileName = QFileInfo(targetClean).fileName();
+        QString summary = entry.existedOnDiskBefore
+            ? tr("Обновить локальный файл %1").arg(fileName)
+            : tr("Создать локальный файл %1").arg(fileName);
+        if (entry.revision > 1) {
+            summary += tr(" (%1 правок за ход)").arg(entry.revision);
+        }
+
+        int existingIdx = -1;
+        for (int i = 0; i < mStagedActions.size(); ++i) {
+            const AiStagedAction &ex = mStagedActions.at(i);
+            if (ex.toolName == QLatin1String("save_local_file") &&
+                QDir::cleanPath(ex.arguments.value(QStringLiteral("target_path")).toString()).toLower() == targetKey) {
+                existingIdx = i;
+                break;
+            }
+        }
+
+        if (existingIdx >= 0) {
+            AiStagedAction &ex = mStagedActions[existingIdx];
+            if (ex.arguments != args || ex.previewFilePath != entry.sandboxDraftPath || ex.summary != summary) {
+                ex.arguments = args;
+                ex.previewFilePath = entry.sandboxDraftPath;
+                ex.summary = summary;
+                changed = true;
+            }
+        } else {
+            AiStagedAction act;
+            act.id = QUuid::createUuid().toString(QUuid::Id128).left(8);
+            act.toolName = QStringLiteral("save_local_file");
+            act.arguments = args;
+            act.previewFilePath = entry.sandboxDraftPath;
+            act.summary = summary;
+            mStagedActions.append(act);
+            mCurrentTurnStagedActionIds.insert(act.id);
+            changed = true;
+        }
+    }
+
+    if (changed) {
+        updateStagingBar();
+    }
 }
 
 void AiChatSessionPane::showToolLogDialog(int index)
@@ -7203,6 +7302,9 @@ void AiChatSessionPane::onReviewPlanClicked()
                 if (a.toolName == QLatin1String("load_document_file")) {
                     const int pid = a.arguments.value(QStringLiteral("plot_id")).toInt(0);
                     if (pid > 0) mActiveDwgDraftByPlotId.remove(pid);
+                } else if (a.toolName == QLatin1String("save_local_file")) {
+                    const QString tgt = a.arguments.value(QStringLiteral("target_path")).toString().trimmed();
+                    if (!tgt.isEmpty()) mWorkspaceOverlay.discardTarget(tgt);
                 }
             }
         }
@@ -7300,7 +7402,9 @@ void AiChatSessionPane::processNextStagedAction()
         const QString srcPath = act.arguments.value(QStringLiteral("file_path")).toString();
         const QString targetPath = act.arguments.value(QStringLiteral("target_path")).toString();
         QString saveErr;
-        const bool ok = executeLocalFileSaveAction(srcPath, targetPath, mAttachedLocalFolders, &saveErr);
+        const bool ok = mWorkspaceOverlay.hasDraft(targetPath)
+            ? mWorkspaceOverlay.applyTargetToDisk(targetPath, &saveErr)
+            : executeLocalFileSaveAction(srcPath, targetPath, mAttachedLocalFolders, &saveErr);
         QJsonObject res;
         res.insert(QStringLiteral("ok"), ok);
         if (ok) {
@@ -12348,9 +12452,51 @@ void AiChatSessionPane::sendChatCompletionRequest()
             rDeps.subagentTransport = std::make_shared<AiProtectedChatTransport>(this, /*allowStatefulCliResume=*/false);
         }
 
+        QPointer<AiChatSessionPane> selfGuard(this);
+        if (mExecutionMode == AiExecutionMode::PlanStaging) {
+            rDeps.toolInterceptorOnlyForWrites = true;
+            rDeps.toolInterceptor = [selfGuard](const QString &toolName,
+                                                const QJsonObject &normArgs,
+                                                const AiRunContext &rc) -> AiToolInterceptOutcome {
+                AiToolInterceptOutcome out;
+                if (!selfGuard || !selfGuard->mService) return out;
+                if (selfGuard->mService->isReadOnlyToolCall(toolName, normArgs)) {
+                    return out;
+                }
+                const bool hasHostUploadTarget =
+                    normArgs.value(QStringLiteral("plot_id")).toInt(0) > 0 &&
+                    (normArgs.value(QStringLiteral("save_as_new_version")).toBool(false) ||
+                     normArgs.value(QStringLiteral("upload_to_db")).toBool(false) ||
+                     toolName == QLatin1String("load_document_file") ||
+                     toolName == QLatin1String("create_document_version") ||
+                     toolName == QLatin1String("update_plot_metadata"));
+                const bool isExplicitHostOrSpecialPlanTool =
+                    hasHostUploadTarget ||
+                    normArgs.value(QStringLiteral("target_project_id")).toInt(0) > 0 ||
+                    normArgs.value(QStringLiteral("upload_to_db")).toBool(false) ||
+                    toolName == QLatin1String("load_document_file") ||
+                    toolName == QLatin1String("create_document_version") ||
+                    toolName == QLatin1String("update_plot_metadata") ||
+                    toolName == QLatin1String("propagate_project_changes") ||
+                    toolName == QLatin1String("update_project_knowledge");
+                const bool isLocalOverlayWrite =
+                    !selfGuard->mAttachedLocalFolders.isEmpty() &&
+                    !isExplicitHostOrSpecialPlanTool &&
+                    selfGuard->mWorkspaceOverlay.isLocalFileWriteTool(toolName, normArgs);
+                if (isLocalOverlayWrite) {
+                    return out;
+                }
+                AiToolCall tc;
+                tc.name = toolName;
+                tc.arguments = normArgs;
+                out.handled = true;
+                out.syntheticResult = selfGuard->handleToolInPlanMode(tc, rc.accessContext);
+                return out;
+            };
+        }
+
         mActiveCoreRunner = std::make_shared<AiAgentRunner>(runCtx, rCfg, rDeps);
         std::weak_ptr<void> weakLife(mRunnerObserverLifetime);
-        QPointer<AiChatSessionPane> selfGuard(this);
         mActiveCoreRunner->addObserver(weakLife, [selfGuard](const AiAgentEvent &ev) {
             if (!selfGuard) return;
 
@@ -12526,6 +12672,9 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 if (selfGuard->mActiveCoreRunner) {
                     selfGuard->mTurnVerificationLedger = selfGuard->mActiveCoreRunner->verificationLedger();
                 }
+                if (selfGuard->mExecutionMode == AiExecutionMode::PlanStaging) {
+                    selfGuard->syncOverlayDraftsToStagedActions();
+                }
                 if (tName != QLatin1String("ask_user_options")) {
                     const QJsonObject tArgs = ev.payload.value(QStringLiteral("args")).toObject();
                     const QJsonObject tRes = ev.payload.value(QStringLiteral("result")).toObject();
@@ -12624,6 +12773,15 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     selfGuard->mLastDeliveryReason = selfGuard->mActiveCoreRunner->lastDeliveryReason();
                 }
                 const QString answerText = ev.payload.value(QStringLiteral("content")).toString();
+                if (selfGuard->mExecutionMode == AiExecutionMode::PlanStaging) {
+                    selfGuard->syncOverlayDraftsToStagedActions();
+                }
+                if (!selfGuard->mStagedActions.isEmpty() &&
+                    (selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::Answer ||
+                     selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::VerifiedDelivery)) {
+                    selfGuard->mLastDeliveryStatus = AiRunDeliveryStatus::Draft;
+                    selfGuard->mLastDeliveryReason = QStringLiteral("staged_for_plan_review");
+                }
                 if (selfGuard->mLastDeliveryReason.isEmpty()) {
                     QString reason;
                     selfGuard->mLastDeliveryStatus = AiTargetVerificationLedger::classifyDeliveryStatus(

@@ -14,8 +14,8 @@
 
 | Порядок | ID | Статус | Коммит | Зависимости | Краткое название |
 |---:|---|---|---|---|---|
-| 1 | `S2-01` | `[x]` | `(pending)` | — | Полный перевод живого чата `AiChatSessionPane` на единый `AiAgentRunner` + рабочий `delegate_engineering_task` в GUI |
-| 2 | `S2-02` | `[ ]` | — | `S2-01` | Консолидация `PlanStaging` между `AiAgentRunner`, `AiWorkspaceOverlay`, хост-действиями СЭД и `AiPlanReviewDialog` |
+| 1 | `S2-01` | `[x]` | `a88ee22` | — | Полный перевод живого чата `AiChatSessionPane` на единый `AiAgentRunner` + рабочий `delegate_engineering_task` в GUI |
+| 2 | `S2-02` | `[x]` | `(pending)` | `S2-01` | Консолидация `PlanStaging` между `AiAgentRunner`, `AiWorkspaceOverlay`, хост-действиями СЭД и `AiPlanReviewDialog` |
 | 3 | `S2-03` | `[ ]` | — | `S2-01` | Очистка витрины инструментов до <=50 ортогональных + эталонная стыковка с внешними инструментами СЭД (`IAiToolProvider`) *(Ворота CI #1)* |
 | 4 | `S2-04` | `[ ]` | — | `S2-01` | Автономный C++/Qt визуальный рендер `.docx` и `.xlsx` → PDF/PNG без MS Office / LibreOffice (`AiNativeOfficeRenderer`) |
 | 5 | `S2-05` | `[ ]` | — | `S2-04` | Полное промышленное редактирование Word: колонки/слияния (`AiWordStructureEditor`), вставка иллюстраций и нативные формулы OMML (`<m:oMath>`) |

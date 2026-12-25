@@ -22,12 +22,16 @@ enum class AiWorkspaceOverlayMode {
 struct AICORE_EXPORT AiWorkspaceDraftEntry {
     QString logicalTargetPath;
     QString sandboxDraftPath;
+    QString initialSourceToolName;
     QString sourceToolName;
+    QStringList toolHistory;
     QString sha256;
     qint64 sizeBytes = 0;
     int revision = 0;
+    int sequenceOrder = 0;
     bool existedOnDiskBefore = false;
     QString originalDiskSha256;
+    qint64 originalDiskSizeBytes = 0;
 };
 
 /// Tracks a committed write (either from Autonomous execution or applied PlanStaging commit)
@@ -86,6 +90,9 @@ public:
     bool hasDraft(const QString &logicalPath) const;
     AiWorkspaceDraftEntry draftFor(const QString &logicalPath) const;
     QList<AiWorkspaceDraftEntry> allDrafts() const;
+    /// S2-02: returns deterministically ordered, deduplicated final staged changes (1 entry per unique logical target).
+    QList<AiWorkspaceDraftEntry> consolidatedStagedChanges(bool includeNoOpUnchanged = false) const;
+    bool isLocalFileWriteTool(const QString &toolName, const QJsonObject &args) const;
     QList<AiWorkspaceBackupEntry> backupHistory() const { return mBackupHistory; }
 
     void registerDraft(const QString &logicalTargetPath,
@@ -139,6 +146,7 @@ private:
     QString mSandboxRoot;
     QHash<QString, AiWorkspaceDraftEntry> mDrafts;
     QList<AiWorkspaceBackupEntry> mBackupHistory;
+    int mNextDraftSeq = 1;
 };
 
 #endif // AIWORKSPACEOVERLAY_H
