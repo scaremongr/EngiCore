@@ -48,6 +48,7 @@ signals:
     void openDrawingMarkupRequested(const QString &dwgPath);
     void openIfc3dViewerRequested(const QString &ifcPath);
     void openMarkdownRequested(const QString &mdPath);
+    void previewFileRequested(const QString &filePath);
     void addToPreviousRevisionRequested(const QStringList &filePaths);
     void addToCurrentRevisionRequested(const QStringList &filePaths);
     void openSessionArtifactRequested(const QString &filePath);

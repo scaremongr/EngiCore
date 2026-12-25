@@ -1,4 +1,5 @@
 #include "AiWorkspaceExplorer.h"
+#include "AiArtifactPreviewPane.h"
 
 #include <QButtonGroup>
 #include <QDesktopServices>
@@ -619,6 +620,11 @@ void AiWorkspaceExplorer::onTreeContextMenu(const QPoint &pos)
         const QString f = files.first();
         const QString ext = extLowerOf(f);
         menu.addSeparator();
+        if (AiArtifactPreviewPane::canPreview(f)) {
+            menu.addAction(tr("👁 Показать в панели предпросмотра"), this, [this, f]() {
+                emit previewFileRequested(f);
+            });
+        }
 
         if (isCadExt(ext)) {
             menu.addAction(tr("✏️ Открыть в CAD-студии разметки…"), this, [this, f]() {
@@ -812,6 +818,11 @@ void AiWorkspaceExplorer::onSessionListContextMenu(const QPoint &pos)
     menu.addAction(tr("Открыть"), this, [this, path]() {
         emit openSessionArtifactRequested(path);
     });
+    if (AiArtifactPreviewPane::canPreview(path)) {
+        menu.addAction(tr("👁 Показать в панели предпросмотра"), this, [this, path]() {
+            emit previewFileRequested(path);
+        });
+    }
     if (isCadExt(ext)) {
         menu.addAction(tr("✏️ Открыть в CAD-студии разметки…"), this, [this, path]() {
             emit openDrawingMarkupRequested(path);

@@ -280,6 +280,7 @@ ALL_BINS=(
     AiCoreTwinTests
     AiCoreWave3Tests
     AiCoreUiTests
+    AiCoreWorkbenchTests
 )
 if [[ -f "$ROOT/tests/tst_W1Office.cpp" ]]; then
     ALL_BINS+=(AiCoreW1OfficeTests)
