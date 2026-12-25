@@ -3052,6 +3052,7 @@ QJsonArray AiAgentService::openAiToolDefinitionsForProfile(bool compact,
         const QJsonObject def = val.toObject();
         const QString name = def.value("name").toString();
         if (name == QLatin1String("enable_tool_group") || name == QLatin1String("request_tool_group")) continue;
+        if (!def.value(QStringLiteral("hiddenAliasOf")).toString().trimmed().isEmpty()) continue;
         if (hiddenTools.contains(name)) continue;
 
         QJsonObject fn;
@@ -3303,6 +3304,7 @@ QJsonArray AiAgentService::openAiToolDefinitionsForGroups(bool compact, const QS
         const QJsonObject def = val.toObject();
         const QString name = def.value("name").toString();
         if (!allowed.contains(name)) continue;
+        if (!def.value(QStringLiteral("hiddenAliasOf")).toString().trimmed().isEmpty()) continue;
         const bool isGroupLoader = (name == QLatin1String("enable_tool_group")
                                     || name == QLatin1String("request_tool_group"));
         if (!isGroupLoader && hiddenTools.contains(name)) continue;
@@ -3439,15 +3441,16 @@ QString AiAgentService::formatUniversalScaleLabel(double denom)
 
 QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
                                                    const QJsonObject &rawArgs,
-                                                   QStringList *notesOut)
+                                                   QStringList *notesOut,
+                                                   const QJsonObject &explicitSchemaProps)
 {
     static QMutex sPropsMutex;
     static quint64 sPropsGen = 0;
     static QHash<QString, QJsonObject> sSchemaPropsByTool;
     const quint64 curGen = AiHostRegistry::toolProvidersGeneration();
 
-    QJsonObject schemaProps;
-    {
+    QJsonObject schemaProps = explicitSchemaProps;
+    if (schemaProps.isEmpty()) {
         QMutexLocker lk(&sPropsMutex);
         if (sPropsGen != curGen || sSchemaPropsByTool.isEmpty()) {
             sSchemaPropsByTool.clear();

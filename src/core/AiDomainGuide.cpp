@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <algorithm>
 
 namespace {
 
@@ -189,13 +190,47 @@ QString groupIndexSection(bool en, bool compact, const QSet<QString> &active)
 {
     QStringList activeIds;
     QStringList inactiveLines;
+    QSet<QString> seenGroupIds;
     for (const GroupMeta &gm : kKnownToolGroups) {
         const QString id = QLatin1String(gm.id);
+        seenGroupIds.insert(id);
         if (active.contains(id)) {
             activeIds.append(id);
         } else {
             inactiveLines.append(QStringLiteral("- `%1`: %2")
                                      .arg(id, QString::fromUtf8(en ? gm.summaryEn : gm.summaryRu)));
+        }
+    }
+
+    // S2-03: include external host / EDMS IAiToolProvider groups dynamically in the table of contents
+    const QList<IAiToolProvider *> providers = AiHostRegistry::globalToolProviders();
+    for (IAiToolProvider *p : providers) {
+        if (!p) continue;
+        const QHash<QString, QSet<QString>> pg = p->toolGroups();
+        const QHash<QString, QString> pDescs = p->toolGroupDescriptions();
+        QStringList orderedIds = p->extraToolGroupOrder();
+        for (auto it = pg.constBegin(); it != pg.constEnd(); ++it) {
+            if (!it.key().isEmpty() && !orderedIds.contains(it.key())) {
+                orderedIds.append(it.key());
+            }
+        }
+        for (const QString &gid : orderedIds) {
+            const QString normId = gid.trimmed().toLower();
+            if (normId.isEmpty() || seenGroupIds.contains(normId)) continue;
+            seenGroupIds.insert(normId);
+            if (active.contains(normId)) {
+                activeIds.append(gid);
+            } else {
+                QString desc = pDescs.value(gid).trimmed();
+                if (desc.isEmpty()) {
+                    QStringList tnames = pg.value(gid).values();
+                    std::sort(tnames.begin(), tnames.end());
+                    desc = tnames.isEmpty()
+                        ? (en ? QStringLiteral("host/EDMS tools") : QStringLiteral("инструменты СЭД/хоста"))
+                        : tnames.join(QStringLiteral(", "));
+                }
+                inactiveLines.append(QStringLiteral("- `%1`: %2").arg(gid, desc));
+            }
         }
     }
     QString out;

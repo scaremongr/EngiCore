@@ -1541,7 +1541,8 @@ bool AiAgentRunner::tryAutoActivateGroups(const AiToolCall &tc,
         || mConfig.toolScope != AiToolScope::Auto || catValInOut.suggestedGroups.isEmpty()) {
         return false;
     }
-    const AiToolDescriptor desc = AiToolAccessPolicy::descriptorForTool(tc.name);
+    const AiToolDescriptor desc = AiToolAccessPolicy::descriptorForTool(
+        tc.name, mDeps.toolService->toolDefinitions());
     if (mConfig.readOnlyAttachments && !desc.readOnlyByDefault) {
         return false;
     }

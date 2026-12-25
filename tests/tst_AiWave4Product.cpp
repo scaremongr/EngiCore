@@ -1,5 +1,6 @@
 #include "AiAgentService.h"
 #include "AiCliSubscriptionBackend.h"
+#include "AiDomainGuide.h"
 #include "AiHostBridge.h"
 #include "AiLlmClient.h"
 #include "AiTestFixtures.h"
@@ -148,6 +149,8 @@ class tst_AiWave4Product : public QObject
 private slots:
     void testS201RunnerVisionImagesCotRecoveryAndDeliveryReason();
     void testS202OverlayConsolidatedStagedChangesAndNoOpFilter();
+    void testS203OrthogonalShowcaseSavingsAliasesAndLint();
+    void testS203ExternalEdmsToolProviderAutoGroupNormalizationTypoAndGuide();
 #ifdef AICORE_HAS_UI
     void testS201LiveChatDefaultCoreRunnerDelegateQuotaAndHonesty();
     void testS202PlanStagingConsolidationLocalAndEdmsHostProvider();
@@ -492,6 +495,212 @@ void tst_AiWave4Product::testS202OverlayConsolidatedStagedChangesAndNoOpFilter()
     // Rollback deletes newly created file
     QVERIFY2(overlay.rollbackApplied(&err), qPrintable(err));
     QVERIFY(!QFileInfo::exists(targetPath));
+}
+
+void tst_AiWave4Product::testS203OrthogonalShowcaseSavingsAliasesAndLint()
+{
+    AiHostRegistry::setHost(nullptr);
+    AiAgentService svc;
+
+    // 1. All 92+ definitions remain in toolDefinitions() with hiddenAliasOf metadata
+    const QJsonArray allRawDefs = svc.toolDefinitions();
+    QVERIFY2(allRawDefs.size() >= 90, qPrintable(QStringLiteral("Expected >=90 raw defs, got %1").arg(allRawDefs.size())));
+
+    int hiddenCount = 0;
+    qint64 rawOpenAiBytes = 0;
+    for (const QJsonValue &v : allRawDefs) {
+        const QJsonObject def = v.toObject();
+        if (!def.value(QStringLiteral("hiddenAliasOf")).toString().trimmed().isEmpty()) {
+            ++hiddenCount;
+        }
+        const QJsonObject wrapped{
+            {QStringLiteral("type"), QStringLiteral("function")},
+            {QStringLiteral("function"), QJsonObject{
+                {QStringLiteral("name"), def.value(QStringLiteral("name"))},
+                {QStringLiteral("description"), def.value(QStringLiteral("description"))},
+                {QStringLiteral("parameters"), def.value(QStringLiteral("inputSchema"))}
+            }}
+        };
+        rawOpenAiBytes += QJsonDocument(wrapped).toJson(QJsonDocument::Compact).size();
+    }
+    QVERIFY2(hiddenCount >= 40, qPrintable(QStringLiteral("Expected >=40 hidden aliases, got %1").arg(hiddenCount)));
+
+    // 2. LLM showcase (openAiToolDefinitions / MCP tools/list) is <= 50 tools and saves >= 35% bytes
+    const QJsonArray gostShowcase = svc.openAiToolDefinitionsForProfile(false, QStringLiteral("RU_GOST"), AiToolScope::All);
+    const QJsonArray univShowcase = svc.openAiToolDefinitionsForProfile(false, QStringLiteral("UNIVERSAL"), AiToolScope::All);
+    QVERIFY2(gostShowcase.size() <= 50,
+             qPrintable(QStringLiteral("RU_GOST showcase exceeded 50 tools: %1").arg(gostShowcase.size())));
+    QVERIFY2(univShowcase.size() <= 50,
+             qPrintable(QStringLiteral("UNIVERSAL showcase exceeded 50 tools: %1").arg(univShowcase.size())));
+
+    const qint64 showcaseBytes = QJsonDocument(gostShowcase).toJson(QJsonDocument::Compact).size();
+    const double savingsPct = (1.0 - static_cast<double>(showcaseBytes) / static_cast<double>(qMax<qint64>(1, rawOpenAiBytes))) * 100.0;
+    qInfo().noquote() << QStringLiteral("S2-03 showcase: RU_GOST=%1 tools, UNIVERSAL=%2 tools, bytes=%3 vs raw=%4 (savings=%5%)")
+                             .arg(gostShowcase.size()).arg(univShowcase.size())
+                             .arg(showcaseBytes).arg(rawOpenAiBytes)
+                             .arg(QString::number(savingsPct, 'f', 1));
+    QVERIFY2(savingsPct >= 35.0,
+             qPrintable(QStringLiteral("Expected >=35%% byte savings, got %1%%").arg(savingsPct)));
+
+    // 3. Complex canonical tools include 1 compact JSON Example in description
+    QHash<QString, QString> descByName;
+    for (const QJsonValue &v : gostShowcase) {
+        const QJsonObject fn = v.toObject().value(QStringLiteral("function")).toObject();
+        descByName.insert(fn.value(QStringLiteral("name")).toString(), fn.value(QStringLiteral("description")).toString());
+    }
+    for (const QString &complexTool : {QStringLiteral("build_dwg_drawing"), QStringLiteral("edit_word_document"),
+                                       QStringLiteral("engineering_calc"), QStringLiteral("delegate_engineering_task")}) {
+        QVERIFY2(descByName.contains(complexTool), qPrintable(QStringLiteral("Missing canonical tool: ") + complexTool));
+        QVERIFY2(descByName.value(complexTool).contains(QStringLiteral("Example: {")),
+                 qPrintable(QStringLiteral("Missing compact JSON Example in ") + complexTool));
+    }
+
+    // 4. Hidden legacy aliases remain 100% executable!
+    const AiToolExecutionContext trusted = AiToolExecutionContext::makeTrustedProgrammatic();
+    const QJsonObject enableRes = svc.executeTool(
+        QStringLiteral("enable_tool_group"),
+        QJsonObject{{QStringLiteral("groups"), QJsonArray{QStringLiteral("excel")}}}, trusted);
+    QVERIFY(enableRes.value(QStringLiteral("ok")).toBool());
+
+    const QJsonObject calcAliasRes = svc.executeTool(
+        QStringLiteral("solve_engineering_notebook"),
+        QJsonObject{
+            {QStringLiteral("inputs"), QJsonObject{{QStringLiteral("a"), 3}, {QStringLiteral("b"), 4}}},
+            {QStringLiteral("script"), QStringLiteral("c = sqrt(a^2 + b^2);")}
+        }, trusted);
+    QVERIFY2(calcAliasRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(calcAliasRes).toJson(QJsonDocument::Compact))));
+
+    const QJsonObject regCalcRes = svc.executeTool(
+        QStringLiteral("run_engineering_calc"),
+        QJsonObject{{QStringLiteral("action"), QStringLiteral("list_procedures")}}, trusted);
+    QVERIFY2(regCalcRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(regCalcRes).toJson(QJsonDocument::Compact))));
+
+    // 5. Provider schema linter reports ZERO issues across OpenAI / Anthropic / Gemini
+    const QList<AiProviderSchemaIssue> showcaseIssues = AiToolCatalog::lintProviderSchemas(gostShowcase);
+    QStringList issueMsgs;
+    for (const AiProviderSchemaIssue &iss : showcaseIssues) {
+        issueMsgs << QStringLiteral("[%1] %2: %3").arg(iss.providerTarget, iss.toolName, iss.message);
+    }
+    QVERIFY2(showcaseIssues.isEmpty(), qPrintable(issueMsgs.join(QLatin1Char('\n'))));
+}
+
+void tst_AiWave4Product::testS203ExternalEdmsToolProviderAutoGroupNormalizationTypoAndGuide()
+{
+    class EdmsRegistryProvider final : public IAiToolProvider
+    {
+    public:
+        int calls = 0;
+        QJsonObject lastArgs;
+
+        QString providerId() const override { return QStringLiteral("s203_edms_registry"); }
+        QHash<QString, QSet<QString>> toolGroups() const override
+        {
+            return {{QStringLiteral("edms_registry"), {QStringLiteral("edms_get_document")}}};
+        }
+        QStringList extraToolGroupOrder() const override { return {QStringLiteral("edms_registry")}; }
+        QHash<QString, QString> toolGroupDescriptions() const override
+        {
+            return {{QStringLiteral("edms_registry"), QStringLiteral("Реестр документов корпоративной СЭД (карточки, версии)")}};
+        }
+        QJsonArray toolDefinitions() const override
+        {
+            return QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("edms_get_document")},
+                    {QStringLiteral("description"), QStringLiteral("Read EDMS document metadata by plot_id.")},
+                    {QStringLiteral("readOnly"), true},
+                    {QStringLiteral("category"), QStringLiteral("host")},
+                    {QStringLiteral("inputSchema"), QJsonObject{
+                        {QStringLiteral("type"), QStringLiteral("object")},
+                        {QStringLiteral("properties"), QJsonObject{
+                            {QStringLiteral("plot_id"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}}},
+                            {QStringLiteral("include_history"), QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")}}}
+                        }},
+                        {QStringLiteral("required"), QJsonArray{QStringLiteral("plot_id")}}
+                    }}
+                }
+            };
+        }
+        bool handlesTool(const QString &toolName) const override
+        {
+            return toolName == QLatin1String("edms_get_document");
+        }
+        QJsonObject executeTool(const QString &toolName, const QJsonObject &arguments) override
+        {
+            if (toolName != QLatin1String("edms_get_document")) {
+                return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("unknown")}};
+            }
+            ++calls;
+            lastArgs = arguments;
+            return QJsonObject{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("result"), QJsonObject{
+                    {QStringLiteral("plot_id"), arguments.value(QStringLiteral("plot_id")).toInt()},
+                    {QStringLiteral("include_history"), arguments.value(QStringLiteral("include_history")).toBool(false)}
+                }}
+            };
+        }
+    };
+
+    EdmsRegistryProvider provider;
+    AiHostRegistry::registerToolProvider(&provider);
+    auto cleanup = qScopeGuard([&]() { AiHostRegistry::unregisterToolProvider(&provider); });
+
+    // 1. Dynamic AiDomainGuide table of contents displays external EDMS provider group
+    const QString dynGuide = AiDomainGuide::coreSystemPromptLayer(
+        false, QStringLiteral("ru"), true, true, QSet<QString>{});
+    QVERIFY2(dynGuide.contains(QStringLiteral("edms_registry")),
+             "Dynamic AiDomainGuide must list external IAiToolProvider groups");
+    QVERIFY2(dynGuide.contains(QStringLiteral("Реестр документов корпоративной СЭД")),
+             "Dynamic AiDomainGuide must show provider group description");
+
+    // 2. AiAgentRunner auto-activates provider group, normalizes aliases (doc_id:"77" -> plot_id:77, "true" -> true)
+    //    AND catches parameter typos via provider->toolDefinitions() with Levenshtein suggestion!
+    AiAgentService svc;
+    AiToolExecutionContext ctx = AiToolExecutionContext::makeReadOnly(QStringLiteral("cli_headless"), false);
+    const AiRunContext runCtx = AiRunContext::create(
+        QStringLiteral("cli_headless"), ctx, QStringLiteral("w4"), QStringLiteral("s203"), QStringLiteral("s203_edms"));
+
+    AiAgentRunnerConfig cfg;
+    cfg.toolScope = AiToolScope::Auto;
+    cfg.readOnlyAttachments = true;
+    cfg.initialActiveGroups = {}; // edms_registry NOT pre-activated!
+    cfg.autoActivateToolGroups = true;
+
+    AiRecordedTurn t1;
+    t1.responseId = QStringLiteral("s203_edms_1");
+    t1.response = makeToolResponse(QStringLiteral("c_edms_1"), QStringLiteral("edms_get_document"), QJsonObject{
+        {QStringLiteral("doc_id"), QStringLiteral("77")},
+        {QStringLiteral("include_history"), QStringLiteral("true")}
+    });
+    AiRecordedTurn t2;
+    t2.responseId = QStringLiteral("s203_edms_2");
+    t2.response = makeToolResponse(QStringLiteral("c_edms_typo"), QStringLiteral("edms_get_document"), QJsonObject{
+        {QStringLiteral("plot_id"), 77},
+        {QStringLiteral("include_histroy"), true}
+    });
+    AiRecordedTurn t3;
+    t3.responseId = QStringLiteral("s203_edms_3");
+    t3.response = makeTextResponse(QStringLiteral("Документ #77 проверен."));
+
+    auto tr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{t1, t2, t3});
+    AiAgentRunner runner(runCtx, cfg, AiAgentRunnerDeps{&svc, tr});
+    runner.start(0, QStringLiteral("Проверь карточку документа 77"));
+
+    QCOMPARE(runner.state(), AiAgentRunState::Completed);
+    QVERIFY(runner.activeGroups().contains(QStringLiteral("edms_registry")));
+    QCOMPARE(provider.calls, 1);
+    QCOMPARE(provider.lastArgs.value(QStringLiteral("plot_id")).toInt(), 77);
+    QCOMPARE(provider.lastArgs.value(QStringLiteral("include_history")).toBool(false), true);
+
+    QCOMPARE(runner.toolTrace().size(), 2);
+    QVERIFY(runner.toolTrace().at(0).ok);
+    QVERIFY(!runner.toolTrace().at(1).ok);
+    QCOMPARE(runner.toolTrace().at(1).denialCode, QStringLiteral("unknown_argument"));
+    QVERIFY2(runner.toolTrace().at(1).error.contains(QStringLiteral("include_history")),
+             qPrintable(runner.toolTrace().at(1).error));
 }
 
 #ifdef AICORE_HAS_UI
