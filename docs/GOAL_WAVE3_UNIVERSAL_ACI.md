@@ -37,7 +37,7 @@
 |---:|---|---|---|---|---|
 | 1 | `W3-01` | `[x]` | `a87ea81` | — | Починка красного Windows CI + паритет CMake/qmake + `tools/verify_linux.sh` + `AiCoreWave3Tests` |
 | 2 | `W3-02` | `[x]` | `e59c9a2` | `W3-01` | Универсальная нормализация параметров, масштабов, профилей и очистка схем от мёртвых полей хоста |
-| 3 | `W3-03` | `[ ]` | — | `W3-02` | Динамический системный промпт, живой cookbook `get_domain_guide(topic=...)`, семантика Economy/CLI |
+| 3 | `W3-03` | `[x]` | `dddbd55` | `W3-02` | Динамический системный промпт, живой cookbook `get_domain_guide(topic=...)`, семантика Economy/CLI |
 | 4 | `W3-04` | `[ ]` | — | `W3-02` | Устранение Catch-22 итеративной правки + `AiWorkspaceOverlay` для `Autonomous` и `PlanStaging` |
 | 5 | `W3-05` | `[ ]` | — | `W3-03`, `W3-04` | Единый `AiAgentRunner`, авто-активация групп, честный `LoopGuard` и `VerificationLedger` |
 | 6 | `W3-06` | `[ ]` | — | `W3-05` | `EngineeringFactsLedger` при сжатии и пишущие субагенты (`delegate_engineering_task`) |
