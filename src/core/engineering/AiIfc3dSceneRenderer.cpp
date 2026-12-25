@@ -1219,6 +1219,43 @@ bool readMeshJson(const QString &path, QList<RawMesh> &out, QString &unit, QStri
     return true;
 }
 
+/// Bit k of a face mask: draw the edge k -> k+1. An edge shared by two faces whose normals differ by
+/// less than acos(smoothCos) is a tessellation artefact, not a feature edge.
+QList<quint32> featureEdgeMasks(const QList<AiFace3d> &faces, double smoothCos, bool *closedOut = nullptr)
+{
+    struct EdgeUse { int face0 = -1, count = 0; bool feature = true; };
+    int nVerts = 0;
+    const QList<QList<int>> ids = weldFaces(faces, nVerts);
+    QHash<quint64, EdgeUse> edges;
+    auto edgeKey = [](int a, int b) { return (quint64(quint32(std::min(a, b))) << 32) | quint32(std::max(a, b)); };
+    for (int fi = 0; fi < ids.size(); ++fi) {
+        const QList<int> &row = ids.at(fi);
+        for (int k = 0; k < row.size(); ++k) {
+            EdgeUse &e = edges[edgeKey(row.at(k), row.at((k + 1) % row.size()))];
+            ++e.count;
+            if (e.count == 1) e.face0 = fi;
+            else if (e.count == 2) {
+                e.feature = std::fabs(vecDot3(faces.at(e.face0).normal, faces.at(fi).normal)) < smoothCos;
+            } else {
+                e.feature = true;
+            }
+        }
+    }
+    if (closedOut) {
+        *closedOut = std::all_of(edges.cbegin(), edges.cend(), [](const EdgeUse &e) { return e.count == 2; });
+    }
+    QList<quint32> masks;
+    masks.reserve(ids.size());
+    for (const QList<int> &row : ids) {
+        quint32 mask = 0;
+        for (int k = 0; k < row.size() && k < 32; ++k) {
+            if (edges.value(edgeKey(row.at(k), row.at((k + 1) % row.size()))).feature) mask |= (1u << k);
+        }
+        masks.append(mask);
+    }
+    return masks;
+}
+
 /// Normals, feature edges, bounds and properties of one component. False when nothing is drawable.
 bool finalizeMesh(RawMesh &raw, double toMeters, int index, AiIfc3dElementSummary &s)
 {
@@ -1248,35 +1285,9 @@ bool finalizeMesh(RawMesh &raw, double toMeters, int index, AiIfc3dElementSummar
         }
     }
 
-    // An edge between two nearly coplanar faces is a tessellation artefact, not a feature edge.
-    struct EdgeUse { int face0 = -1, k0 = 0, count = 0; bool feature = true; };
-    int nVerts = 0;
-    const QList<QList<int>> ids = weldFaces(s.surfaceFaces, nVerts);
-    QHash<quint64, EdgeUse> edges;
-    auto edgeKey = [](int a, int b) { return (quint64(quint32(std::min(a, b))) << 32) | quint32(std::max(a, b)); };
-    for (int fi = 0; fi < ids.size(); ++fi) {
-        const QList<int> &row = ids.at(fi);
-        for (int k = 0; k < row.size(); ++k) {
-            EdgeUse &e = edges[edgeKey(row.at(k), row.at((k + 1) % row.size()))];
-            ++e.count;
-            if (e.count == 1) e.face0 = fi;
-            else if (e.count == 2) {
-                e.feature = std::fabs(vecDot3(s.surfaceFaces.at(e.face0).normal, s.surfaceFaces.at(fi).normal)) < 0.906;
-            } else {
-                e.feature = true;
-            }
-        }
-    }
-    bool closed = degenerate == 0;
-    for (const EdgeUse &e : std::as_const(edges)) closed = closed && e.count == 2;
-    for (int fi = 0; fi < ids.size(); ++fi) {
-        const QList<int> &row = ids.at(fi);
-        quint32 mask = 0;
-        for (int k = 0; k < row.size() && k < 32; ++k) {
-            if (edges.value(edgeKey(row.at(k), row.at((k + 1) % row.size()))).feature) mask |= (1u << k);
-        }
-        s.faceEdgeMasks.append(mask);
-    }
+    bool closed = false;
+    s.faceEdgeMasks = featureEdgeMasks(s.surfaceFaces, 0.906, &closed);
+    closed = closed && degenerate == 0;
 
     s.stepId = 0;
     s.globalId = QStringLiteral("BODY-%1").arg(index + 1, 4, 10, QLatin1Char('0'));
@@ -1551,6 +1562,10 @@ bool AiIfc3dScene::loadFromIfcFile(const QString &ifcPath, QString *errOut)
         s.storey = el.storeyName;
         s.worldBounds = g->worldBounds;
         s.surfaceFaces = g->surfaceFaces;
+        if (std::any_of(s.surfaceFaces.cbegin(), s.surfaceFaces.cend(),
+                        [](const AiFace3d &f) { return f.vertices.size() == 3; })) {
+            s.faceEdgeMasks = featureEdgeMasks(s.surfaceFaces, 0.99999); // hide triangulation diagonals only
+        }
         if (g->hasStyleColor) {
             s.styleColor = QColor::fromRgbF(
                 qBound(0.0, g->styleR, 1.0),
@@ -1564,6 +1579,9 @@ bool AiIfc3dScene::loadFromIfcFile(const QString &ifcPath, QString *errOut)
             }
         }
         s.properties = el.effectiveProperties();
+        if (!el.systemNames.isEmpty()) {
+            s.properties.insert(QStringLiteral("IfcSystem"), el.systemNames.join(QStringLiteral(", ")));
+        }
         if (el.ifcClass == QLatin1String("IFCSPACE") && !el.longName.isEmpty()) {
             s.name = QStringLiteral("%1 — %2").arg(el.name, el.longName);
         }
