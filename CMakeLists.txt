@@ -609,3 +609,93 @@ if(AICORE_BUILD_TESTS)
     endif()
     add_test(NAME AiCoreSdkTests COMMAND AiCoreSdkTests -v1 -o -,txt)
 endif()
+
+# =============================================================================
+# SDK Install, MSVC Release PDBs & CMake Package Config Export
+# =============================================================================
+if(MSVC)
+    foreach(_sdk_tgt IN ITEMS AiCore AiCoreUi)
+        if(TARGET ${_sdk_tgt})
+            target_compile_options(${_sdk_tgt} PRIVATE $<$<CONFIG:Release>:/Zi /FS>)
+            target_link_options(${_sdk_tgt} PRIVATE $<$<CONFIG:Release>:/DEBUG /OPT:REF /OPT:ICF>)
+        endif()
+    endforeach()
+endif()
+
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+set_target_properties(AiCore PROPERTIES EXPORT_NAME Core)
+set(_AICORE_INSTALL_TARGETS AiCore)
+set(_AICORE_CONFIG_HAS_UI OFF)
+if(TARGET AiCoreUi)
+    set_target_properties(AiCoreUi PROPERTIES EXPORT_NAME Ui)
+    list(APPEND _AICORE_INSTALL_TARGETS AiCoreUi)
+    set(_AICORE_CONFIG_HAS_UI ON)
+endif()
+
+install(TARGETS ${_AICORE_INSTALL_TARGETS}
+    EXPORT AiCoreTargets
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+)
+
+if(MSVC AND AICORE_BUILD_SHARED)
+    foreach(_sdk_tgt IN ITEMS ${_AICORE_INSTALL_TARGETS})
+        install(FILES "$<TARGET_PDB_FILE:${_sdk_tgt}>"
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+            OPTIONAL
+        )
+    endforeach()
+endif()
+
+foreach(_hdr IN LISTS AICORE_CORE_HEADERS)
+    set(_hdr_abs "${CMAKE_CURRENT_SOURCE_DIR}/${_hdr}")
+    cmake_path(RELATIVE_PATH _hdr_abs BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/src/core" OUTPUT_VARIABLE _rel_hdr)
+    cmake_path(GET _rel_hdr PARENT_PATH _rel_dir)
+    install(FILES "${_hdr_abs}"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/AiCore/${_rel_dir}"
+    )
+endforeach()
+
+if(TARGET AiCoreUi)
+    foreach(_hdr IN LISTS AICORE_UI_HEADERS)
+        set(_hdr_abs "${CMAKE_CURRENT_SOURCE_DIR}/${_hdr}")
+        cmake_path(RELATIVE_PATH _hdr_abs BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/src/ui" OUTPUT_VARIABLE _rel_hdr)
+        cmake_path(GET _rel_hdr PARENT_PATH _rel_dir)
+        install(FILES "${_hdr_abs}"
+            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/AiCoreUi/${_rel_dir}"
+        )
+    endforeach()
+endif()
+
+install(EXPORT AiCoreTargets
+    FILE AiCoreTargets.cmake
+    NAMESPACE AiCore::
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/AiCore"
+)
+
+set(_AICORE_CONFIG_UI_DEP "")
+if(_AICORE_CONFIG_HAS_UI)
+    set(_AICORE_CONFIG_UI_DEP "find_dependency(Qt6 REQUIRED COMPONENTS Widgets)\n")
+endif()
+
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/cmake")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cmake/AiCoreConfig.cmake"
+"include(CMakeFindDependencyMacro)
+find_dependency(Qt6 REQUIRED COMPONENTS Core Gui Network Sql Xml Pdf)
+${_AICORE_CONFIG_UI_DEP}include(\"\${CMAKE_CURRENT_LIST_DIR}/AiCoreTargets.cmake\")
+")
+
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/cmake/AiCoreConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}"
+    COMPATIBILITY SameMajorVersion
+)
+
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/cmake/AiCoreConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/cmake/AiCoreConfigVersion.cmake"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/AiCore"
+)
