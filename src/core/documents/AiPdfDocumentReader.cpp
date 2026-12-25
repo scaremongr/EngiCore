@@ -161,7 +161,8 @@ bool qtPdfReportsDisplayedText()
         pdf.load(&buffer);
         if (pdf.pageCount() != 1) return false;
         // On the displayed 600 x 300 sheet the word starts 50 pt from the left, 100 pt from the top.
-        const QRectF r = pdf.getAllText(0).boundingRectangle();
+        // Newer versions map the corners through /Rotate and leave the rectangle with a negative size.
+        const QRectF r = pdf.getAllText(0).boundingRectangle().normalized();
         return r.width() > r.height() && qAbs(r.left() - 50) < 5 && qAbs(r.bottom() - 100) < 5;
     }();
     return displayed;
@@ -274,7 +275,7 @@ private:
         if (assign(a, b, rects)) return;
         if (b - a == 1) return;
         if (mClock.elapsed() > kBudgetMs) {
-            interpolate(a, b, mToDisplay.mapRect(sel.boundingRectangle()));
+            interpolate(a, b, mToDisplay.mapRect(sel.boundingRectangle().normalized()));
             return;
         }
         split(a, b);

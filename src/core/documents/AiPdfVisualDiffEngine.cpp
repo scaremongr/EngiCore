@@ -788,12 +788,14 @@ bool AiPdfVisualDiffEngine::comparePdf(const AiPdfDiffRequest &req, AiPdfDiffRes
     }
 
     if (redlinePages > 0) {
-        QPdfDocument check;
-        if (check.load(stagedPdf) != QPdfDocument::Error::None || check.pageCount() != redlinePages) {
-            out.error = QStringLiteral("Проверка Redline PDF не пройдена: ожидалось %1 стр.").arg(redlinePages);
-            return false;
+        {
+            // QPdfDocument::close() keeps the file open, and Windows then refuses to move it.
+            QPdfDocument check;
+            if (check.load(stagedPdf) != QPdfDocument::Error::None || check.pageCount() != redlinePages) {
+                out.error = QStringLiteral("Проверка Redline PDF не пройдена: ожидалось %1 стр.").arg(redlinePages);
+                return false;
+            }
         }
-        check.close();
         QString moveErr;
         if (!AiFileBoundaryPolicy::atomicReplaceFile(stagedPdf, outPdf, req.overwriteOutput, &moveErr)) {
             out.error = moveErr;
