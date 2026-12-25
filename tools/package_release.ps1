@@ -1,33 +1,50 @@
+# Windows PowerShell 5.1+ / VS 2022+ x64. Packages hardened portable AiEngineer / AiCoreCheck bundles
+# runnable on clean Windows 10/11 without Qt, Visual Studio, Python, or .NET 8 Runtime.
 param(
     [string]$Version = '1.0.0-pilot.1',
     [string]$OutDir = '',
     [string]$QtRoot = 'C:\Qt\6.10.1\msvc2022_64',
     [string]$BuildDir = 'build_cmake',
     [bool]$IncludeGui = $true,
+    [string]$DwgFramework = 'net48',
+    [string]$ZipPath = '',
+    [switch]$HeadlessOnly,
     [switch]$SmokeTestBundle
 )
 
 $ErrorActionPreference = 'Stop'
+if ($HeadlessOnly) {
+    $IncludeGui = $false
+}
+
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $OutDir) {
-    $OutDir = Join-Path $root ("artifacts\release\AiCore-$Version")
+    $bundlePrefix = if ($IncludeGui) { "AiEngineer-$Version-win64-portable" } else { "AiCoreCheck-$Version-win64-cli-mcp" }
+    $OutDir = Join-Path $root ("artifacts\release\$bundlePrefix")
 } elseif (-not [System.IO.Path]::IsPathRooted($OutDir)) {
     $OutDir = Join-Path $root $OutDir
 }
+if ($ZipPath -and (-not [System.IO.Path]::IsPathRooted($ZipPath))) {
+    $ZipPath = Join-Path $root $ZipPath
+}
 
+$QtRoot = (Resolve-Path -LiteralPath $QtRoot).Path
 $binSrc = Join-Path (Join-Path $root $BuildDir) 'bin\Release'
+
+# Prefer requested DwgFramework first (defaults to self-contained net48 for clean Windows 10/11)
 $dwgCandidates = @(
-    (Join-Path $root 'dwg_core\bin\Release\net8.0'),
+    (Join-Path $root "dwg_core\bin\Release\$DwgFramework"),
     (Join-Path $root 'dwg_core\bin\Release\net48'),
+    (Join-Path $root 'dwg_core\bin\Release\net8.0'),
     (Join-Path $root 'dwg_core\bin\Release')
-)
+) | Select-Object -Unique
 $dwgSrc = $dwgCandidates | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'AiDwgCore.exe') } | Select-Object -First 1
 
 if (!(Test-Path -LiteralPath (Join-Path $binSrc 'AiCoreCheck.exe'))) {
-    throw "AiCoreCheck.exe not found in $binSrc. Run tools\verify.ps1 first."
+    throw "AiCoreCheck.exe not found in $binSrc. Build Release binaries first."
 }
 if (-not $dwgSrc) {
-    throw "AiDwgCore.exe not found in dwg_core\bin\Release\{net8.0,net48}. Run tools\verify.ps1 first."
+    throw "AiDwgCore.exe not found in dwg_core\bin\Release\{$DwgFramework,net48,net8.0}."
 }
 $hasGuiExe = Test-Path -LiteralPath (Join-Path $binSrc 'AiEngineer.exe')
 if ($IncludeGui -and -not $hasGuiExe) {
@@ -56,10 +73,13 @@ foreach ($f in $coreFiles) {
 
 # 2. Copy AiDwgCore bundle into bin\AiDwgCore (matched by AiDwgEngine::findDwgCoreExe automatically)
 Copy-Item -Path (Join-Path $dwgSrc '*') -Destination $dwgOut -Recurse -Force
+$resolvedDwgTfm = Split-Path -Leaf $dwgSrc
+Write-Host "Bundled AiDwgCore from: $dwgSrc (requested: $DwgFramework)"
 
-# 3. Deploy Qt runtime dependencies via windeployqt (+ fallback direct copies + qoffscreen.dll for headless CI)
+# 3. Deploy Qt runtime dependencies via windeployqt (+ compiler runtime)
 $windeployqt = Join-Path $QtRoot 'bin\windeployqt.exe'
 $qtBin = Join-Path $QtRoot 'bin'
+$qtPlugins = Join-Path $QtRoot 'plugins'
 $prevPath = $env:PATH
 try {
     $env:PATH = "$qtBin;$env:PATH"
@@ -69,7 +89,7 @@ try {
             $deployTargets += @((Join-Path $binOut 'AiEngineer.exe'), (Join-Path $binOut 'AiCoreUi.dll'))
         }
         foreach ($dt in $deployTargets) {
-            & $windeployqt --release --no-translations --no-opengl-sw --no-system-d3d-compiler --dir $binOut $dt | Out-Null
+            & $windeployqt --release --compiler-runtime --no-translations --no-opengl-sw --no-system-d3d-compiler --dir $binOut $dt | Out-Null
             if ($LASTEXITCODE -ne 0) {
                 throw "windeployqt failed for $dt with exit code $LASTEXITCODE"
             }
@@ -79,6 +99,7 @@ try {
     $env:PATH = $prevPath
 }
 
+# Force-copy & assert required Qt6 DLLs
 $requiredQtDlls = @('Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Network.dll', 'Qt6Pdf.dll', 'Qt6Sql.dll', 'Qt6Xml.dll')
 if ($IncludeGui) { $requiredQtDlls += 'Qt6Widgets.dll' }
 foreach ($qd in $requiredQtDlls) {
@@ -87,19 +108,118 @@ foreach ($qd in $requiredQtDlls) {
     if ((Test-Path -LiteralPath $srcDll) -and !(Test-Path -LiteralPath $dstDll)) {
         Copy-Item -LiteralPath $srcDll -Destination $dstDll -Force
     }
+    if (!(Test-Path -LiteralPath $dstDll)) {
+        throw "Required Qt6 runtime DLL missing from bundle: $dstDll"
+    }
 }
-
-$platformsOut = Join-Path $binOut 'platforms'
-New-Item -Path $platformsOut -ItemType Directory -Force | Out-Null
-foreach ($plat in @('qwindows.dll', 'qoffscreen.dll')) {
-    $pSrc = Join-Path (Join-Path $QtRoot 'plugins\platforms') $plat
-    $pDst = Join-Path $platformsOut $plat
-    if (Test-Path -LiteralPath $pSrc) {
-        Copy-Item -LiteralPath $pSrc -Destination $pDst -Force
+foreach ($optDll in @('Qt6Svg.dll')) {
+    $srcDll = Join-Path $qtBin $optDll
+    $dstDll = Join-Path $binOut $optDll
+    if ((Test-Path -LiteralPath $srcDll) -and !(Test-Path -LiteralPath $dstDll)) {
+        Copy-Item -LiteralPath $srcDll -Destination $dstDll -Force
     }
 }
 
-# 4. Copy release docs & generate VERSION.txt + manifest_sha256.json
+# Force-copy & assert critical Qt6 plugins (TLS/Schannel for HTTPS, SQLite FTS5, JPEG/SVG/ICO Vision, Platforms, Styles)
+$requiredPlugins = @(
+    'platforms\qwindows.dll',
+    'platforms\qoffscreen.dll',
+    'tls\qschannelbackend.dll',
+    'sqldrivers\qsqlite.dll',
+    'imageformats\qjpeg.dll',
+    'imageformats\qico.dll'
+)
+$optionalPlugins = @(
+    'tls\qopensslbackend.dll',
+    'imageformats\qsvg.dll',
+    'iconengines\qsvgicon.dll'
+)
+if ($IncludeGui) {
+    $optionalPlugins += 'styles\qmodernwindowsstyle.dll'
+}
+
+foreach ($relPlugin in $requiredPlugins) {
+    $pSrc = Join-Path $qtPlugins $relPlugin
+    $pDst = Join-Path $binOut $relPlugin
+    $pDir = Split-Path -Parent $pDst
+    if (!(Test-Path -LiteralPath $pDir)) { New-Item -Path $pDir -ItemType Directory -Force | Out-Null }
+    if ((Test-Path -LiteralPath $pSrc) -and !(Test-Path -LiteralPath $pDst)) {
+        Copy-Item -LiteralPath $pSrc -Destination $pDst -Force
+    }
+    if (!(Test-Path -LiteralPath $pDst)) {
+        throw "Required Qt6 plugin missing from bundle: $pDst (expected source: $pSrc)"
+    }
+}
+foreach ($relPlugin in $optionalPlugins) {
+    $pSrc = Join-Path $qtPlugins $relPlugin
+    $pDst = Join-Path $binOut $relPlugin
+    $pDir = Split-Path -Parent $pDst
+    if (Test-Path -LiteralPath $pSrc) {
+        if (!(Test-Path -LiteralPath $pDir)) { New-Item -Path $pDir -ItemType Directory -Force | Out-Null }
+        if (!(Test-Path -LiteralPath $pDst)) {
+            Copy-Item -LiteralPath $pSrc -Destination $pDst -Force
+        }
+    }
+}
+
+# Ensure VC++ CRT runtime DLLs are bundled (fallback from VS Redist via vswhere or System32)
+$crtDlls = @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll', 'concrt140.dll')
+$crtSearchDirs = New-Object 'System.Collections.Generic.List[string]'
+$vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+if (Test-Path -LiteralPath $vswhere) {
+    $vsInst = & $vswhere -latest -version '[17.0,)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+    if ($vsInst) {
+        $redistRoot = Join-Path $vsInst 'VC\Redist\MSVC'
+        if (Test-Path -LiteralPath $redistRoot) {
+            Get-ChildItem -LiteralPath $redistRoot -Directory | Sort-Object Name -Descending | ForEach-Object {
+                Get-ChildItem -LiteralPath (Join-Path $_.FullName 'x64') -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue | ForEach-Object {
+                    $crtSearchDirs.Add($_.FullName) | Out-Null
+                }
+            }
+        }
+    }
+}
+$sys32 = Join-Path $env:WINDIR 'System32'
+if (Test-Path -LiteralPath $sys32) {
+    $crtSearchDirs.Add($sys32) | Out-Null
+}
+foreach ($crt in $crtDlls) {
+    $dstCrt = Join-Path $binOut $crt
+    if (Test-Path -LiteralPath $dstCrt) { continue }
+    foreach ($sDir in $crtSearchDirs) {
+        $cand = Join-Path $sDir $crt
+        if (Test-Path -LiteralPath $cand) {
+            Copy-Item -LiteralPath $cand -Destination $dstCrt -Force
+            break
+        }
+    }
+}
+foreach ($reqCrt in @('vcruntime140.dll', 'msvcp140.dll')) {
+    if (!(Test-Path -LiteralPath (Join-Path $binOut $reqCrt))) {
+        throw "Required VC++ runtime DLL missing from bundle: $reqCrt"
+    }
+}
+
+# 4. Copy demo pilot project (GUI bundle), release docs, root launchers, START_HERE_RU.txt & VERSION.txt
+if ($IncludeGui) {
+    $pilotSrc = Join-Path $root 'examples\house_2f_pilot'
+    if (Test-Path -LiteralPath $pilotSrc) {
+        $pilotDst = Join-Path $OutDir 'examples\house_2f_pilot'
+        New-Item -Path $pilotDst -ItemType Directory -Force | Out-Null
+        $pilotRootNorm = $pilotSrc.TrimEnd('\', '/')
+        Get-ChildItem -LiteralPath $pilotSrc -Recurse -File | ForEach-Object {
+            $rel = $_.FullName.Substring($pilotRootNorm.Length + 1)
+            if ($rel -match '(^|[\\/])(\.git|build[^\\/]*|artifacts)([\\/]|$)' -or $rel -match '\.(tmp|bak)$') {
+                return
+            }
+            $dstFile = Join-Path $pilotDst $rel
+            $dstDir = Split-Path -Parent $dstFile
+            if (!(Test-Path -LiteralPath $dstDir)) { New-Item -Path $dstDir -ItemType Directory -Force | Out-Null }
+            Copy-Item -LiteralPath $_.FullName -Destination $dstFile -Force
+        }
+    }
+}
+
 $docList = @(
     'RELEASE_NOTES_1.0.0_PILOT.md',
     'THIRD_PARTY_LICENSES.md',
@@ -114,6 +234,47 @@ foreach ($d in $docList) {
     }
 }
 
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+# Root launchers (.cmd)
+if ($IncludeGui) {
+    $guiLauncher = @(
+        '@echo off',
+        'setlocal',
+        'start "" "%~dp0bin\AiEngineer.exe" %*'
+    ) -join "`r`n"
+    [System.IO.File]::WriteAllText((Join-Path $OutDir 'AiEngineer.cmd'), $guiLauncher, $utf8NoBom)
+}
+$cliLauncher = @(
+    '@echo off',
+    'setlocal',
+    '"%~dp0bin\AiCoreCheck.exe" %*'
+) -join "`r`n"
+[System.IO.File]::WriteAllText((Join-Path $OutDir 'AiCoreCheck.cmd'), $cliLauncher, $utf8NoBom)
+
+$startHereLines = @(
+    "AiEngineer / AiCoreCheck — Portable Release $Version (Windows x64)",
+    "================================================================",
+    "",
+    "1. Автономная работа:",
+    "   Этот архив НЕ требует установки Qt, Visual Studio, Python или .NET 8 SDK.",
+    "   Для работы DWG-движка используется встроенный AiDwgCore ($resolvedDwgTfm).",
+    "",
+    "2. Быстрый старт (GUI):",
+    "   - Запустите AiEngineer.cmd двойным кликом.",
+    "   - Для офлайн-пилота (без сетевых отправок): AiEngineer.cmd --local-pilot",
+    "   - Демо-проект двухэтажного дома лежит в папке: examples\house_2f_pilot\",
+    "",
+    "3. Быстрый старт (CLI и MCP-сервер для агентов):",
+    "   - Проверка версии:      AiCoreCheck.cmd --version",
+    "   - Сверка комплекта:     AiCoreCheck.cmd --input manifest.json --out out_dir",
+    "   - Запуск MCP (stdio):   AiCoreCheck.cmd --mcp --workspace <папка>",
+    "",
+    "4. Подробная инструкция:",
+    "   docs\USER_QUICKSTART.md"
+) -join "`r`n"
+[System.IO.File]::WriteAllText((Join-Path $OutDir 'START_HERE_RU.txt'), $startHereLines, $utf8NoBom)
+
 $gitRev = ''
 try { $gitRev = (& git -C $root rev-parse --short HEAD 2>$null | Out-String).Trim() } catch {}
 $verContent = @(
@@ -121,10 +282,12 @@ $verContent = @(
     "git_commit=$gitRev",
     "build_dir=$BuildDir",
     "include_gui=$IncludeGui",
+    "dwg_framework=$resolvedDwgTfm",
     "built_at_utc=$([DateTime]::UtcNow.ToString('o'))"
 ) -join "`r`n"
-[System.IO.File]::WriteAllText((Join-Path $OutDir 'VERSION.txt'), $verContent, (New-Object System.Text.UTF8Encoding($false)))
+[System.IO.File]::WriteAllText((Join-Path $OutDir 'VERSION.txt'), $verContent, $utf8NoBom)
 
+# 5. Generate manifest_sha256.json
 $outRoot = $OutDir.TrimEnd('\', '/')
 $entries = New-Object 'System.Collections.Generic.List[object]'
 Get-ChildItem -LiteralPath $OutDir -Recurse -File | Sort-Object FullName | ForEach-Object {
@@ -141,105 +304,213 @@ $manifestObj = [PSCustomObject]@{
     schema_version = 1
     version = $Version
     git_commit = $gitRev
+    include_gui = [bool]$IncludeGui
+    dwg_framework = $resolvedDwgTfm
     files_count = $entries.Count
     files = @($entries.ToArray())
 }
 $manifestJson = ConvertTo-Json -InputObject $manifestObj -Depth 5
-[System.IO.File]::WriteAllText((Join-Path $OutDir 'manifest_sha256.json'), $manifestJson, (New-Object System.Text.UTF8Encoding($false)))
+[System.IO.File]::WriteAllText((Join-Path $OutDir 'manifest_sha256.json'), $manifestJson, $utf8NoBom)
 
-# 5. Isolated portable smoke test (strip Qt from PATH and clear env overrides!)
+# 6. Hardened isolated portable smoke test (strip Qt, MSVC, and .NET from PATH!)
 if ($SmokeTestBundle) {
     $savedPath = $env:PATH
     $savedPluginPath = $env:QT_PLUGIN_PATH
     $savedQpa = $env:QT_QPA_PLATFORM
     $savedCore = $env:AICORE_DWG_CORE
+    $savedLegacyCore = $env:VPROJECT_AI_DWG_CORE
     $smokeTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("AiCoreBundleSmoke_" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -Path $smokeTemp -ItemType Directory -Force | Out-Null
 
     try {
-        # Strip any Qt segments from PATH so only DLLs inside $binOut can resolve
+        # Strip Qt, Visual Studio/MSVC, and dotnet directories from PATH so only bundled DLLs + OS DLLs resolve
         $qtNorm = [System.IO.Path]::GetFullPath($QtRoot).TrimEnd('\').ToLowerInvariant()
         $cleanPathParts = ($savedPath -split ';') | Where-Object {
-            $_.Trim() -ne '' -and (-not $_.ToLowerInvariant().Contains($qtNorm))
+            $seg = $_.Trim()
+            if (-not $seg) { return $false }
+            $low = $seg.ToLowerInvariant()
+            if ($low.Contains($qtNorm)) { return $false }
+            if ($low -match '\\qt\\') { return $false }
+            if ($low -match 'microsoft visual studio') { return $false }
+            if ($low -match '\\vc\\tools\\') { return $false }
+            if ($low -match '\\dotnet(\\|$)') { return $false }
+            return $true
         }
         $env:PATH = ($cleanPathParts -join ';')
         Remove-Item Env:QT_PLUGIN_PATH -ErrorAction SilentlyContinue
         Remove-Item Env:AICORE_DWG_CORE -ErrorAction SilentlyContinue
+        Remove-Item Env:VPROJECT_AI_DWG_CORE -ErrorAction SilentlyContinue
         $env:QT_QPA_PLATFORM = 'offscreen'
 
+        # Check 1: manifest_sha256.json integrity (100% of files)
+        Write-Host '==> [Smoke 1/6] Verifying manifest_sha256.json integrity...'
         $manifestData = Get-Content -LiteralPath (Join-Path $OutDir 'manifest_sha256.json') -Raw -Encoding UTF8 | ConvertFrom-Json
         if ([int]$manifestData.files_count -ne $manifestData.files.Count) {
             throw "Manifest files_count ($($manifestData.files_count)) != actual files array length ($($manifestData.files.Count))"
         }
-        foreach ($requiredRel in @('bin/AiCoreCheck.exe', 'bin/AiDwgCore/AiDwgCore.exe', 'docs/THIRD_PARTY_LICENSES.md', 'VERSION.txt')) {
-            $mEntry = $manifestData.files | Where-Object { $_.path -eq $requiredRel } | Select-Object -First 1
-            if ($null -eq $mEntry) {
-                throw "Missing required payload entry in manifest_sha256.json: $requiredRel"
-            }
-            $diskPath = Join-Path $OutDir ($requiredRel.Replace('/', '\'))
+        foreach ($mEntry in $manifestData.files) {
+            $diskPath = Join-Path $OutDir ($mEntry.path.Replace('/', '\'))
             if (!(Test-Path -LiteralPath $diskPath)) {
                 throw "Manifest entry missing on disk: $diskPath"
             }
             $actualHash = (Get-FileHash -LiteralPath $diskPath -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actualHash -ne $mEntry.sha256) {
-                throw "SHA-256 mismatch for ${requiredRel}: expected $($mEntry.sha256), got $actualHash"
+                throw "SHA-256 mismatch for $($mEntry.path): expected $($mEntry.sha256), got $actualHash"
+            }
+        }
+        foreach ($reqRel in @('bin/AiCoreCheck.exe', 'bin/AiDwgCore/AiDwgCore.exe', 'bin/tls/qschannelbackend.dll', 'bin/sqldrivers/qsqlite.dll', 'bin/imageformats/qjpeg.dll', 'START_HERE_RU.txt', 'VERSION.txt')) {
+            if ($null -eq ($manifestData.files | Where-Object { $_.path -eq $reqRel } | Select-Object -First 1)) {
+                throw "Missing required payload entry in manifest_sha256.json: $reqRel"
             }
         }
 
+        # Check 2: In-process runtime capabilities probe (TLS/Schannel, QSQLITE+FTS5, JPEG encode) under stripped PATH
+        Write-Host '==> [Smoke 2/6] Probing TLS, SQLite FTS5, and JPEG plugins in isolated bundle copy...'
+        $sdkTestSrc = Join-Path $binSrc 'AiCoreSdkTests.exe'
+        $qtTestDll = Join-Path $qtBin 'Qt6Test.dll'
+        if (!(Test-Path -LiteralPath $sdkTestSrc) -or !(Test-Path -LiteralPath $qtTestDll)) {
+            throw "Cannot run plugin probe: missing AiCoreSdkTests.exe ($sdkTestSrc) or Qt6Test.dll ($qtTestDll)."
+        }
+        $probeBin = Join-Path $smokeTemp 'probe_bin'
+        Copy-Item -LiteralPath $binOut -Destination $probeBin -Recurse -Force
+        Copy-Item -LiteralPath $sdkTestSrc -Destination (Join-Path $probeBin 'AiCoreSdkTests.exe') -Force
+        Copy-Item -LiteralPath $qtTestDll -Destination (Join-Path $probeBin 'Qt6Test.dll') -Force
+        if (-not $IncludeGui) {
+            foreach ($extraPair in @(
+                @{ Src = (Join-Path $binSrc 'AiCoreUi.dll'); Dst = (Join-Path $probeBin 'AiCoreUi.dll') },
+                @{ Src = (Join-Path $qtBin 'Qt6Widgets.dll'); Dst = (Join-Path $probeBin 'Qt6Widgets.dll') }
+            )) {
+                if ((Test-Path -LiteralPath $extraPair.Src) -and !(Test-Path -LiteralPath $extraPair.Dst)) {
+                    Copy-Item -LiteralPath $extraPair.Src -Destination $extraPair.Dst -Force
+                }
+            }
+        }
+        $probeProc = Start-Process -FilePath (Join-Path $probeBin 'AiCoreSdkTests.exe') `
+            -ArgumentList @('testRuntimeCapabilitiesProbe') -WorkingDirectory $probeBin -Wait -PassThru -NoNewWindow
+        if ($probeProc.ExitCode -ne 0) {
+            throw "Isolated bundle plugin probe (TLS/SQLite-FTS5/JPEG) failed with exit code $($probeProc.ExitCode)"
+        }
+
+        # Check 3: Bundled AiDwgCore.exe --self-test
+        Write-Host '==> [Smoke 3/6] Running bundled AiDwgCore.exe --self-test...'
+        $bundledDwg = Join-Path $dwgOut 'AiDwgCore.exe'
+        $dwgSelfOut = Join-Path $smokeTemp 'dwg_bundle.json'
+        $dwgOutDir = Join-Path $smokeTemp 'dwg_selftest_out'
+        New-Item -Path $dwgOutDir -ItemType Directory -Force | Out-Null
+        $dwgProc = Start-Process -FilePath $bundledDwg -ArgumentList @('--self-test', '--out-dir', $dwgOutDir) `
+            -RedirectStandardOutput $dwgSelfOut -Wait -PassThru -NoNewWindow
+        if ($dwgProc.ExitCode -ne 0 -or !(Test-Path -LiteralPath $dwgSelfOut)) {
+            throw "Bundled AiDwgCore.exe --self-test failed with exit code $($dwgProc.ExitCode)"
+        }
+        $dwgJson = Get-Content -LiteralPath $dwgSelfOut -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (-not $dwgJson.ok -or -not $dwgJson.result.all_passed) {
+            throw 'Bundled AiDwgCore.exe --self-test JSON did not report ok/all_passed'
+        }
+
+        # Check 4: Portable AiCoreCheck.exe --version and --input manifest check
+        Write-Host '==> [Smoke 4/6] Running portable AiCoreCheck.exe --version & manifest check...'
         $cli = Join-Path $binOut 'AiCoreCheck.exe'
         $verProc = Start-Process -FilePath $cli -ArgumentList @('--version') -Wait -PassThru -NoNewWindow
         if ($verProc.ExitCode -ne 0) {
             throw "Portable AiCoreCheck.exe --version failed with exit code $($verProc.ExitCode)"
         }
-
-        # Run a real bundle manifest check with invalid/missing file -> must produce register.json + exit code 20 without Qt on PATH!
         $smokeManifest = Join-Path $smokeTemp 'smoke_manifest.json'
         $smokeOut = Join-Path $smokeTemp 'out'
         $mObj = [PSCustomObject]@{
             schema_version = 1
             current = @((Join-Path $smokeTemp 'missing_spec.xlsx'))
         }
-        $mJson = ConvertTo-Json -InputObject $mObj -Depth 4
-        [System.IO.File]::WriteAllText($smokeManifest, $mJson, (New-Object System.Text.UTF8Encoding($false)))
-
+        [System.IO.File]::WriteAllText($smokeManifest, (ConvertTo-Json -InputObject $mObj -Depth 4), $utf8NoBom)
         $chkProc = Start-Process -FilePath $cli -ArgumentList @('--input', $smokeManifest, '--out', $smokeOut) -Wait -PassThru -NoNewWindow
         if ($chkProc.ExitCode -ne 20) {
             throw "Portable AiCoreCheck.exe incomplete smoke check returned $($chkProc.ExitCode), expected 20"
         }
         if (!(Test-Path -LiteralPath (Join-Path $smokeOut 'register.json'))) {
-            throw "Portable AiCoreCheck.exe did not write register.json"
+            throw 'Portable AiCoreCheck.exe did not write register.json'
         }
 
-        # Verify bundled AiDwgCore.exe works cleanly from bin\AiDwgCore\
-        $bundledDwg = Join-Path $dwgOut 'AiDwgCore.exe'
-        $dwgSelfOut = Join-Path $smokeTemp 'dwg_bundle.json'
-        $dwgOutDir = Join-Path $smokeTemp 'dwg_selftest_out'
-        New-Item -Path $dwgOutDir -ItemType Directory -Force | Out-Null
-        $dwgProc = Start-Process -FilePath $bundledDwg -ArgumentList @('--self-test', '--out-dir', $dwgOutDir) -RedirectStandardOutput $dwgSelfOut -Wait -PassThru -NoNewWindow
-        if ($dwgProc.ExitCode -ne 0 -or !(Test-Path -LiteralPath $dwgSelfOut)) {
-            throw "Bundled AiDwgCore.exe --self-test failed with exit code $($dwgProc.ExitCode)"
-        }
-        $dwgJson = Get-Content -LiteralPath $dwgSelfOut -Raw -Encoding UTF8 | ConvertFrom-Json
-        if (-not $dwgJson.ok -or -not $dwgJson.result.all_passed) {
-            throw "Bundled AiDwgCore.exe --self-test JSON did not report ok/all_passed"
+        # Check 5: Portable AiCoreCheck.exe --mcp JSON-RPC stdio handshake (initialize + tools/list)
+        Write-Host '==> [Smoke 5/6] Running AiCoreCheck.exe --mcp JSON-RPC handshake...'
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $cli
+        $psi.Arguments = '--mcp --mode readonly'
+        $psi.WorkingDirectory = $binOut
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $mcpProc = [System.Diagnostics.Process]::Start($psi)
+        try {
+            $initReq = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"bundle-smoke","version":"1.0"}}}'
+            $listReq = '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+            $mcpProc.StandardInput.WriteLine($initReq)
+            $mcpProc.StandardInput.Flush()
+            $initLine = $mcpProc.StandardOutput.ReadLine()
+            if ([string]::IsNullOrWhiteSpace($initLine)) {
+                throw "MCP server returned empty response for initialize. stderr=$($mcpProc.StandardError.ReadToEnd())"
+            }
+            $initResp = $initLine | ConvertFrom-Json
+            if (-not $initResp.result -or -not $initResp.result.protocolVersion -or -not $initResp.result.serverInfo) {
+                throw "Invalid MCP initialize response: $initLine"
+            }
+            $mcpProc.StandardInput.WriteLine($listReq)
+            $mcpProc.StandardInput.Flush()
+            $listLine = $mcpProc.StandardOutput.ReadLine()
+            $mcpProc.StandardInput.Close()
+            if ([string]::IsNullOrWhiteSpace($listLine)) {
+                throw 'MCP server returned empty response for tools/list'
+            }
+            $listResp = $listLine | ConvertFrom-Json
+            if (-not $listResp.result -or -not $listResp.result.tools -or $listResp.result.tools.Count -lt 20) {
+                $cnt = if ($listResp.result -and $listResp.result.tools) { $listResp.result.tools.Count } else { 0 }
+                throw "MCP tools/list returned insufficient tools count: $cnt"
+            }
+            Write-Host "    MCP OK: protocol=$($initResp.result.protocolVersion), tools=$($listResp.result.tools.Count)"
+            if (-not $mcpProc.WaitForExit(5000)) {
+                $mcpProc.Kill()
+            }
+        } finally {
+            if ($mcpProc -and -not $mcpProc.HasExited) {
+                try { $mcpProc.Kill() } catch {}
+            }
+            if ($mcpProc) { $mcpProc.Dispose() }
         }
 
+        # Check 6: Portable AiEngineer.exe --local-pilot --smoke-test (GUI bundle)
         if ($IncludeGui) {
+            Write-Host '==> [Smoke 6/6] Running portable AiEngineer.exe --local-pilot --smoke-test...'
             $gui = Join-Path $binOut 'AiEngineer.exe'
             $guiProc = Start-Process -FilePath $gui -ArgumentList @('--local-pilot', '--smoke-test') -Wait -PassThru -NoNewWindow
             if ($guiProc.ExitCode -ne 0) {
                 throw "Portable AiEngineer.exe --local-pilot --smoke-test failed with exit code $($guiProc.ExitCode)"
             }
+        } else {
+            Write-Host '==> [Smoke 6/6] Skipped GUI smoke check (-HeadlessOnly).'
         }
     } finally {
         $env:PATH = $savedPath
         if ($null -ne $savedPluginPath) { $env:QT_PLUGIN_PATH = $savedPluginPath } else { Remove-Item Env:QT_PLUGIN_PATH -ErrorAction SilentlyContinue }
         if ($null -ne $savedQpa) { $env:QT_QPA_PLATFORM = $savedQpa } else { Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue }
         if ($null -ne $savedCore) { $env:AICORE_DWG_CORE = $savedCore } else { Remove-Item Env:AICORE_DWG_CORE -ErrorAction SilentlyContinue }
+        if ($null -ne $savedLegacyCore) { $env:VPROJECT_AI_DWG_CORE = $savedLegacyCore } else { Remove-Item Env:VPROJECT_AI_DWG_CORE -ErrorAction SilentlyContinue }
         if (Test-Path -LiteralPath $smokeTemp) {
             Remove-Item -LiteralPath $smokeTemp -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 }
 
-Write-Output "Release bundle packaged cleanly at: $OutDir (files: $($entries.Count), SmokeTestBundle: $SmokeTestBundle)"
+# 7. Optional ZIP packaging
+if ($ZipPath) {
+    $zipParent = Split-Path -Parent $ZipPath
+    if ($zipParent -and !(Test-Path -LiteralPath $zipParent)) {
+        New-Item -Path $zipParent -ItemType Directory -Force | Out-Null
+    }
+    if (Test-Path -LiteralPath $ZipPath) {
+        Remove-Item -LiteralPath $ZipPath -Force
+    }
+    Compress-Archive -Path (Join-Path $OutDir '*') -DestinationPath $ZipPath -Force
+    Write-Output "Created portable archive: $ZipPath"
+}
+
+Write-Output "Release bundle packaged cleanly at: $OutDir (files: $($entries.Count), IncludeGui: $IncludeGui, DwgTfm: $resolvedDwgTfm, SmokeTestBundle: $SmokeTestBundle)"
