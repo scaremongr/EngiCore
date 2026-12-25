@@ -10032,7 +10032,11 @@ QJsonObject AiCadOfficeEngine::buildCad3d(const QJsonObject &args)
         renderViews = {QStringLiteral("iso_sw"), QStringLiteral("front"), QStringLiteral("top"), QStringLiteral("right")};
     }
 
-    auto attachSync2dAndRenders = [&](const QString &ifcPath, QStringList &genFiles, QJsonObject &resObj) {
+    auto attachSync2dAndRenders = [&](const QString &ifcPath,
+                                      QStringList &genFiles,
+                                      QJsonObject &resObj,
+                                      double computedMassKg = 0.0,
+                                      const QString &computedMaterial = QString()) {
         if (ifcPath.isEmpty() || !QFileInfo::exists(ifcPath)) return;
 
         if (exportDwg && !dwgViews.isEmpty()) {
@@ -10045,6 +10049,17 @@ QJsonObject AiCadOfficeEngine::buildCad3d(const QJsonObject &args)
             slOpts.requestedScaleDenom = scaleDenom;
             slOpts.projectName = rawName;
             slOpts.projectCode = args.value(QStringLiteral("project_code")).toString().trimmed();
+            if (computedMassKg > 0.0) {
+                const bool isRuGost = slOpts.standardsProfile.startsWith(QLatin1String("RU_"), Qt::CaseInsensitive) ||
+                                      slOpts.standardsProfile.contains(QLatin1String("GOST"), Qt::CaseInsensitive);
+                slOpts.titleBlockMassText = AiMaterialCatalog::formatMassForTitleBlock(computedMassKg, isRuGost);
+                if (isRuGost) {
+                    slOpts.titleBlockForm = 1; // GOST 2.104 Form 1 (ESKD with Mass & Material cells)
+                }
+            }
+            if (!computedMaterial.trimmed().isEmpty()) {
+                slOpts.titleBlockMaterial = computedMaterial.trimmed();
+            }
             if (args.contains(QStringLiteral("include_hidden_lines")) && !args.value(QStringLiteral("include_hidden_lines")).isNull()) {
                 slOpts.hasIncludeHiddenLines = true;
                 slOpts.includeHiddenLines = args.value(QStringLiteral("include_hidden_lines")).toBool(true);
@@ -10135,7 +10150,7 @@ QJsonObject AiCadOfficeEngine::buildCad3d(const QJsonObject &args)
         if (!stlPath.isEmpty()) resOut.insert(QStringLiteral("stl_path"), QDir::toNativeSeparators(stlPath));
         if (!objPath.isEmpty()) resOut.insert(QStringLiteral("obj_path"), QDir::toNativeSeparators(objPath));
 
-        attachSync2dAndRenders(ifcPath, genFiles, resOut);
+        attachSync2dAndRenders(ifcPath, genFiles, resOut, model.totalMassKg, model.primaryMaterialLabel);
 
         QJsonArray gfArr;
         for (const QString &f : genFiles) gfArr.append(QDir::toNativeSeparators(f));

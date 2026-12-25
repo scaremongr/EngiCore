@@ -93,6 +93,7 @@ set(AICORE_CORE_HEADERS
     src/core/engineering/AiIfcBuilder.h
     src/core/engineering/AiIfcGeometryProvider.h
     src/core/engineering/AiIfcModelIndex.h
+    src/core/engineering/AiMaterialCatalog.h
     src/core/engineering/AiParametric3dEngine.h
     src/core/engineering/AiIfcRevisionDiffer.h
     src/core/engineering/AiIncrementalDisciplineRegister.h
@@ -205,6 +206,7 @@ set(AICORE_CORE_SOURCES
     src/core/engineering/AiIfcBuilder.cpp
     src/core/engineering/AiIfcGeometryProvider.cpp
     src/core/engineering/AiIfcModelIndex.cpp
+    src/core/engineering/AiMaterialCatalog.cpp
     src/core/engineering/AiParametric3dEngine.cpp
     src/core/engineering/AiIfcRevisionDiffer.cpp
     src/core/engineering/AiIncrementalDisciplineRegister.cpp

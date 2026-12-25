@@ -1928,7 +1928,26 @@ bool AiIfc2dSlicer::sliceIfcToDwg(const QString &ifcFilePath,
     QDir().mkpath(QFileInfo(cleanOut).absolutePath());
     out.dwgPath = QDir::cleanPath(QFileInfo(cleanOut).absoluteFilePath());
 
-    const QJsonObject dwgReq = out.bundle.toDwgBuilderRequestJson(out.dwgPath, alsoRenderPreview);
+    QJsonObject dwgReq = out.bundle.toDwgBuilderRequestJson(out.dwgPath, alsoRenderPreview);
+    if (!opts.titleBlockMassText.trimmed().isEmpty() ||
+        !opts.titleBlockMaterial.trimmed().isEmpty() ||
+        opts.titleBlockForm > 0) {
+        QJsonArray sheets = dwgReq.value(QStringLiteral("sheets")).toArray();
+        for (int i = 0; i < sheets.size(); ++i) {
+            QJsonObject sh = sheets.at(i).toObject();
+            if (!opts.titleBlockMassText.trimmed().isEmpty()) {
+                sh.insert(QStringLiteral("mass"), opts.titleBlockMassText.trimmed());
+            }
+            if (!opts.titleBlockMaterial.trimmed().isEmpty()) {
+                sh.insert(QStringLiteral("material"), opts.titleBlockMaterial.trimmed());
+            }
+            if (opts.titleBlockForm > 0) {
+                sh.insert(QStringLiteral("stamp_form"), opts.titleBlockForm);
+            }
+            sheets.replace(i, sh);
+        }
+        dwgReq.insert(QStringLiteral("sheets"), sheets);
+    }
     const QJsonObject dwgResp = AiDwgEngine::buildDwgDrawing(dwgReq);
     if (!dwgResp.value(QStringLiteral("ok")).toBool()) {
         out.ok = false;

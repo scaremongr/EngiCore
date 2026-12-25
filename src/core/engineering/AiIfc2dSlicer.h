@@ -25,6 +25,9 @@ struct AICORE_EXPORT AiIfcSliceOptions
     QString projectCode;
     QString projectName;
     QString stage = QStringLiteral("П");
+    QString titleBlockMassText;
+    QString titleBlockMaterial;
+    int titleBlockForm = 0; // 0 = auto (Form 1 when mass provided for RU_GOST, else Form 3)
     bool hasIncludeHiddenLines = false; // false => auto (true for mechanical parts/details, false for AEC facades)
     bool includeHiddenLines = false;
 };
