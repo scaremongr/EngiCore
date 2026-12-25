@@ -317,7 +317,8 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
         }},
         {QStringLiteral("bim"), {
             QStringLiteral("audit_ifc_model"), QStringLiteral("extract_ifc_boq"),
-            QStringLiteral("diff_ifc_models"), QStringLiteral("convert_cad_bim"),
+            QStringLiteral("diff_ifc_models"), QStringLiteral("detect_ifc_clashes"),
+            QStringLiteral("convert_cad_bim"),
             QStringLiteral("build_ifc_from_twin"), QStringLiteral("slice_ifc_to_dwg"),
             QStringLiteral("render_ifc_views"), QStringLiteral("inspect_step_iges"),
             QStringLiteral("build_cad_3d"),
@@ -412,6 +413,8 @@ QSet<QString> mergedProgressiveCoreTools(const QList<IAiToolProvider *> &provide
         QStringLiteral("engineering_calc"),
         QStringLiteral("run_engineering_calc"),
         QStringLiteral("solve_engineering_notebook"),
+        QStringLiteral("verify_mep_graph"),
+        QStringLiteral("link_cross_source_revisions"),
         QStringLiteral("ask_user_options"),
         QStringLiteral("web_search"),
         QStringLiteral("search_web_images"),
@@ -514,6 +517,7 @@ const QSet<QString> &universalHeavyBackgroundTools()
         QStringLiteral("audit_ifc_model"),
         QStringLiteral("extract_ifc_boq"),
         QStringLiteral("diff_ifc_models"),
+        QStringLiteral("detect_ifc_clashes"),
         QStringLiteral("build_ifc_from_twin"),
         QStringLiteral("slice_ifc_to_dwg"),
         QStringLiteral("render_ifc_views"),
@@ -2182,10 +2186,20 @@ bool isOrch01RegistryProcedureName(const QString &nameLower)
         || nameLower == QLatin1String("eom_groups")
         || nameLower == QLatin1String("electrical_panel_groups")
         || nameLower == QLatin1String("electrical_groups")
+        || nameLower == QLatin1String("short_circuit_phase_zero")
+        || nameLower == QLatin1String("short_circuit")
+        || nameLower == QLatin1String("short_circuit_loop")
+        || nameLower == QLatin1String("phase_zero_loop")
+        || nameLower == QLatin1String("ik1")
         || nameLower == QLatin1String("hydraulic_pipe_sizing")
         || nameLower == QLatin1String("pipe_sizing")
         || nameLower == QLatin1String("hvac_pipe_sizing")
         || nameLower == QLatin1String("ov_vk_pipe_sizing")
+        || nameLower == QLatin1String("duct_aerodynamics_sizing")
+        || nameLower == QLatin1String("duct_sizing")
+        || nameLower == QLatin1String("hvac_duct_sizing")
+        || nameLower == QLatin1String("aerodynamic_duct_sizing")
+        || nameLower == QLatin1String("duct_aerodynamics")
         || nameLower == QLatin1String("preliminary_structural_sizing")
         || nameLower == QLatin1String("structural_sizing")
         || nameLower == QLatin1String("beam_sizing")
@@ -3000,7 +3014,8 @@ QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
             QStringLiteral("output_annotated_dwg"), QStringLiteral("output_revcloud_path"),
             QStringLiteral("output_xlsx"), QStringLiteral("export_report_xlsx"),
             QStringLiteral("output_spec_dwg"), QStringLiteral("output_zip_path"),
-            QStringLiteral("output_csv_path"), QStringLiteral("output_json_path")
+            QStringLiteral("output_csv_path"), QStringLiteral("output_json_path"),
+            QStringLiteral("output_bcf_path")
         };
         QStringList allOutSources = kCanonicalOutputKeys;
         for (const QString &g : kGenericOutputAliases) {
@@ -4299,6 +4314,8 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
             return AiEngineeringTools::engineeringCalc(nbArgs);
         }
         if (toolName == QLatin1String("run_engineering_calc")) return execRunEngineeringCalcTool(arguments);
+        if (toolName == QLatin1String("verify_mep_graph")) return AiBimEngine::verifyMepGraph(arguments);
+        if (toolName == QLatin1String("link_cross_source_revisions")) return AiBimEngine::linkCrossSourceRevisions(arguments);
         if (toolName == QLatin1String("engineering_calc")) {
             const QString mode = arguments.value(QStringLiteral("mode")).toString().trimmed().toLower();
             const QString formula = arguments.value(QStringLiteral("formula")).toString().trimmed().toLower();
@@ -4317,6 +4334,7 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
             toolName == QLatin1String("audit_ifc_model") ||
             toolName == QLatin1String("extract_ifc_boq") ||
             toolName == QLatin1String("diff_ifc_models") ||
+            toolName == QLatin1String("detect_ifc_clashes") ||
             toolName == QLatin1String("build_ifc_from_twin") ||
             toolName == QLatin1String("slice_ifc_to_dwg") ||
             toolName == QLatin1String("render_ifc_views") ||
@@ -4640,6 +4658,7 @@ QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const
     if (toolName == QStringLiteral("audit_ifc_model")) return AiBimEngine::auditIfcModel(workerArgs);
     if (toolName == QStringLiteral("extract_ifc_boq")) return AiBimEngine::extractIfcBoq(workerArgs);
     if (toolName == QStringLiteral("diff_ifc_models")) return AiBimEngine::diffIfcModels(workerArgs);
+    if (toolName == QStringLiteral("detect_ifc_clashes")) return AiBimEngine::detectIfcClashes(workerArgs);
     if (toolName == QStringLiteral("build_ifc_from_twin")) return AiBimEngine::buildIfcFromTwin(workerArgs);
     if (toolName == QStringLiteral("slice_ifc_to_dwg")) return AiBimEngine::sliceIfcToDwg(workerArgs);
     if (toolName == QStringLiteral("render_ifc_views")) return AiBimEngine::renderIfcViews(workerArgs);

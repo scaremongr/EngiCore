@@ -1072,14 +1072,43 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "run_engineering_calc",
-        "Deterministic normative C++ calculation registry (AiCalcRegistry): executes heat_loss_radiators (СП 50/60.13330 теплопотери ограждений и подбор радиаторов), electrical_groups_load_drop (СП 256/ПУЭ-7 нагрузки и потери напряжения ЭОМ по группам), hydraulic_pipe_sizing (СП 30/60.13330 подбор диаметров трубопроводов ОВ/ВК и потерь напора), preliminary_structural_sizing (СП 16/64/22 предварительный подбор балок/стропил/фундаментов с обязательной маркировкой границ применимости «предварительный подбор; требует проверки конструктором/МКЭ»), or lists available procedures.",
+        "Deterministic normative C++ calculation registry (AiCalcRegistry): executes heat_loss_radiators (СП 50/60.13330), electrical_groups_load_drop (СП 256/ПУЭ-7 с проверкой координации Ib <= In <= Iz, X0 и temp_c), short_circuit_phase_zero (токи КЗ Ik1/Ik3 и кратность отсечки B/C/D), hydraulic_pipe_sizing (СП 30/60.13330), duct_aerodynamics_sizing (круглые и прямоугольные воздуховоды), preliminary_structural_sizing (балка 1..3 пролёта/консоль/защемление + срез, стропило, фундамент), or lists available procedures.",
         true, "engineering",
         QJsonObject{
             {"action", propString("Action: 'execute' (default) or 'list_procedures'.")},
-            {"procedure", propString("Procedure ID or alias: heat_loss_radiators (heat_loss, radiator_sizing), electrical_groups_load_drop (eom_groups), hydraulic_pipe_sizing (pipe_sizing, hvac_pipe_sizing), preliminary_structural_sizing (beam_sizing, rafter_sizing, foundation_sizing), three_phase_current, single_phase_current, voltage_drop, pipe_flow.")},
+            {"procedure", propString("Procedure ID or alias: heat_loss_radiators (heat_loss, radiator_sizing), electrical_groups_load_drop (eom_groups), short_circuit_phase_zero (short_circuit, ik1), hydraulic_pipe_sizing (pipe_sizing, hvac_pipe_sizing), duct_aerodynamics_sizing (duct_sizing, hvac_duct_sizing), preliminary_structural_sizing (beam_sizing, rafter_sizing, foundation_sizing), three_phase_current, single_phase_current, voltage_drop, pipe_flow.")},
             {"calc_profile", propString("Normative profile: 'gost_32144_2013' (default) | 'pue_legacy_380' | 'nec_us_480'.")},
             {"inputs", propObject("Procedure input parameters matching procedure meta (required_inputs / optional_inputs).")},
             {"input_sources", propObject("Optional source provenance map per input key, e.g. {L_m: 'model_extracted'}.") }
+        }));
+
+    tools.append(makeToolDef(
+        "verify_mep_graph",
+        "Extract a connected MEP network graph (AiMepGraphExtractor) from segments/connectors (collapsing double-line pairs, honoring explicit connectors, applying reserve factor) and optionally verify each branch against AiCalcRegistry normative procedures (AiMepGraphCalcVerifier) returning JSON + Markdown verification protocol.",
+        true, "engineering",
+        QJsonObject{
+            {"segments", propArray("Array of segment objects {segment_id?, sheet_handle?, layer?, start_m:[x,y,z], end_m:[x,y,z], diameter_or_section?, is_double_line_pair?, double_line_pair_id?}.")},
+            {"connectors", propArray("Optional array of explicit connectors {connector_id?, kind: tee|cross|transition|elbow|equipment_port, position_m:[x,y,z], layer?, sheet_handle?}.")},
+            {"endpoint_snap_tolerance_m", propNumber("Endpoint snapping tolerance in meters (default 0.05).")},
+            {"design_reserve_factor", propNumber("Length reserve multiplier >= 1.0 (default 1.10).")},
+            {"length_rounding_decimals", propInt("Rounding decimals for lengths (default 2).")},
+            {"merge_crossing_without_connector", propBool("Merge crossing lines without explicit connector (default false).")},
+            {"branch_inputs", propArray("Optional array of branch verification specs {component_id, branch_label, procedure_id, calc_profile_id?, parameters, reference_value?, reference_output_key?, allowed_abs_tolerance?}.")},
+            {"norm_reference", propObject("Optional normative reference freshness metadata {norm_id, publisher, edition, verified_at_utc, confirmed_source, max_cache_age_days}.")}
+        },
+        {"segments"}));
+
+    tools.append(makeToolDef(
+        "link_cross_source_revisions",
+        "Cross-source provenance reconciliation (AiCrossSourceLinker) across IFC, DWG, XLSX, and PDF records with alias dictionary, confirmed mappings, stale-revision detection, XRef mirror exclusion, and optional incremental discipline register evaluation (AiIncrementalDisciplineRegister).",
+        true, "engineering",
+        QJsonObject{
+            {"records", propArray("Array of cross-source records {source_kind: ifc|dwg|xlsx|pdf, source_id, revision_id, instance_key, canonical_key, display_name?, quantity, unit, is_xref_mirror?, xref_origin_source_id?, attributes?}.")},
+            {"alias_dictionary", propObject("Optional alias->canonical_key map.")},
+            {"expected_revisions", propObject("Optional source_id->expected_revision_id map to flag stale bindings.")},
+            {"confirmed_mappings", propArray("Optional confirmed mappings {source_instance_key, target_canonical_key, bound_revision_id, confirmed_by}.")},
+            {"quantity_tolerance", propNumber("Quantity match tolerance (default 0.001).")},
+            {"discipline_rows", propArray("Optional rows for AiIncrementalDisciplineRegister {row_key, ifc_global_id?, dwg_region_handle?, xlsx_cell_ref?, discipline?, measured_quantity, spec_quantity, calc_procedure_id?, calc_inputs?, calc_profile_id?, revision_id?}.")}
         }));
 
     tools.append(makeToolDef(
@@ -1180,6 +1209,26 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"version_old", propInt("Optional older version number when using single plot_id.")},
             {"version_new", propInt("Optional newer version number when using single plot_id.")},
             {"max_changes", propInt("Max entries per added/deleted/modified list (default 80, max 500).")}
+        }));
+
+    tools.append(makeToolDef(
+        "detect_ifc_clashes",
+        "Pure-C++20 3D spatial clash detection (AiSpatialClashEngine) across two disciplines of a federated IFC (file_path) or two separate IFC files (file_path_a + file_path_b), honoring opening voids and coordinate system mismatches. Optionally checks IDS/information requirements and exports a BCF 2.1/3.0 .bcfzip issue archive (AiBcfIssueExporter).",
+        false, "bim",
+        QJsonObject{
+            {"file_path", propString("Single federated .ifc model path (splits AR/KR vs MEP automatically by IFC class).")},
+            {"file_path_a", propString("Discipline A .ifc model path (alternative to file_path).")},
+            {"file_path_b", propString("Discipline B .ifc model path (alternative to file_path).")},
+            {"discipline_a", propString("Label for discipline A (default 'AR_KR').")},
+            {"discipline_b", propString("Label for discipline B (default 'MEP').")},
+            {"classes_a", propStringArray("Optional IFC classes filter for discipline A.")},
+            {"classes_b", propStringArray("Optional IFC classes filter for discipline B.")},
+            {"contact_tolerance_m", propNumber("Surface touch tolerance in meters (default 0.001).")},
+            {"clearance_m", propNumber("Required clearance distance in meters (default 0.0).")},
+            {"include_separated_z", propBool("Include separated-Z diagnostic pairs (default false).")},
+            {"requirements", propArray("Optional IDS rules {rule_id, rule_kind: required_property|property_regex|min_quantity, target_ifc_class, property_name, expected_pattern?, min_quantity?, severity?}.")},
+            {"output_bcf_path", propString("Optional output .bcfzip path for clash/requirement topics (alias: output_path).")},
+            {"bcf_version", propEnum("BCF archive schema version (default '2.1').", {"2.1", "3.0"})}
         }));
 
     tools.append(makeToolDef(

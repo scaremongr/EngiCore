@@ -166,7 +166,7 @@ void extractPathsFromObjectRecursive(const QString &toolName,
         "annotate_output_path", "output_revcloud_path", "output_spec_dwg",
         "output_merged_dwg", "export_report_xlsx", "export_report_docx",
         "report_xlsx_path", "report_docx_path", "output_dir", "target_path",
-        "output_zip_path", "output_csv_path", "output_json_path"
+        "output_zip_path", "output_csv_path", "output_json_path", "output_bcf_path"
     };
     for (const char *wk : kWriteKeys) {
         const QString k = QLatin1String(wk);

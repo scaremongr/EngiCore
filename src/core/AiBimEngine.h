@@ -38,6 +38,15 @@ public:
 
     /// BIM3D03: Renders multi-angle headless PNG views from 3D IFC for Vision inspection.
     static QJsonObject renderIfcViews(const QJsonObject &args);
+
+    /// W3-13: 3D spatial clash detection (AiSpatialClashEngine) with optional BCF 2.1/3.0 export & IDS check (AiBcfIssueExporter).
+    static QJsonObject detectIfcClashes(const QJsonObject &args);
+
+    /// W3-13: MEP network graph extraction and normative calculation verification (AiMepGraphExtractor + AiMepGraphCalcVerifier).
+    static QJsonObject verifyMepGraph(const QJsonObject &args);
+
+    /// W3-13: Cross-source reconciliation (AiCrossSourceLinker) and optional incremental discipline register evaluation.
+    static QJsonObject linkCrossSourceRevisions(const QJsonObject &args);
 };
 
 #endif // AIBIMENGINE_H

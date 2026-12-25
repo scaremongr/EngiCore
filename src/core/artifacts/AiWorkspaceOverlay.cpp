@@ -93,7 +93,8 @@ QStringList knownWriteFields()
         QStringLiteral("report_docx_path"),
         QStringLiteral("output_zip_path"),
         QStringLiteral("output_csv_path"),
-        QStringLiteral("output_json_path")
+        QStringLiteral("output_json_path"),
+        QStringLiteral("output_bcf_path")
     };
 }
 
