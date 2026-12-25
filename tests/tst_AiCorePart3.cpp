@@ -1725,7 +1725,7 @@ void tst_AiCore::testP1CrossChannelParityWithoutRouteSwitch()
         tc.arguments = QJsonObject{
             {QStringLiteral("file_path"), missingPath},
             {QStringLiteral("output_path"), missingPath + QStringLiteral(".out.xlsx")},
-            {QStringLiteral("operations"), QJsonArray{}}
+            {QStringLiteral("edit_cells"), QJsonArray{}}
         };
         AiLlmResponse r;
         r.ok = true;

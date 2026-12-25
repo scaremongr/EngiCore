@@ -4993,6 +4993,23 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             CheckWidthFactorSingleLineFidelity(dir, Assert);
             passed.Add("fix_text_width_factor_single_line_pdf_fidelity");
 
+            // W3-02: universal scale denominator parsing (strings, ratios with ':' or '/', prefixes, numbers, invalid)
+            {
+                bool Near(double a, double b) => Math.Abs(a - b) < 1e-6;
+                Assert(Near(GostStandards.ParseScaleDenominator(new JValue("1:100"), -1), 100.0), "W3-02 '1:100'");
+                Assert(Near(GostStandards.ParseScaleDenominator(new JValue("2:1"), -1), 0.5), "W3-02 '2:1'");
+                Assert(Near(GostStandards.ParseScaleDenominator(new JValue("1/50"), -1), 50.0), "W3-02 '1/50'");
+                Assert(Near(GostStandards.ParseScaleDenominator(new JValue("М 1:25"), -1), 25.0), "W3-02 'М 1:25'");
+                Assert(Near(GostStandards.ParseScaleDenominator(new JValue(100), -1), 100.0), "W3-02 int 100");
+                Assert(Near(GostStandards.ParseScaleDenominator(new JValue(0.5), -1), 0.5), "W3-02 double 0.5");
+                Assert(Near(GostStandards.ParseScaleDenominator(new JValue(0.01), -1), 100.0), "W3-02 double 0.01");
+                Assert(Near(GostStandards.ParseScaleDenominator(new JValue("1:2,5"), -1), 2.5), "W3-02 comma '1:2,5'");
+                Assert(Near(GostStandards.ParseScaleDenominator(new JValue("abc"), 77.0), 77.0), "W3-02 invalid fallback");
+                Assert(Near(GostStandards.ParseScaleDenominator(new JValue("1:0"), 77.0), 77.0), "W3-02 div-zero fallback");
+                Assert(Near(GostStandards.ParseScaleDenominator((JToken)null, 77.0), 77.0), "W3-02 null fallback");
+                passed.Add("w302_parse_scale_denominator_jtoken");
+            }
+
             swTotal.Stop();
             return new JObject
             {

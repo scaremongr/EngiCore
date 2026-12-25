@@ -41,7 +41,7 @@ namespace AiDwgCore.Builder.Macros
             if (kind == "facade" || kind == "elevation" || kind == "section")
                 return GenerateFacadeOrSection(doc, targetBlock, spec, modelScale);
 
-            double scale = Math.Max(1.0, spec.Value<double?>("scale") ?? modelScale);
+            double scale = Math.Max(1.0, GostStandards.ParseScaleDenominator(spec["scale"], modelScale));
             var origin = PrimitiveBuilder.ParseXY(spec["origin"]);
             string orient = (spec.Value<string>("orientation") ?? "horizontal").Trim().ToLowerInvariant();
             bool isWall = orient == "vertical" || orient == "wall" || kind == "wall_pie";
@@ -317,7 +317,7 @@ namespace AiDwgCore.Builder.Macros
             CadDocument doc, BlockRecord targetBlock, JObject spec, double modelScale)
         {
             var created = new List<Entity>();
-            double scale = Math.Max(1.0, spec.Value<double?>("scale") ?? modelScale);
+            double scale = Math.Max(1.0, GostStandards.ParseScaleDenominator(spec["scale"], modelScale));
             var origin = PrimitiveBuilder.ParseXY(spec["origin"]);
             double widthMm = Math.Max(3000.0, PrimitiveBuilder.ToDouble(spec["width_mm"] ?? spec["width"], 18000.0));
             double roofParapetMm = PrimitiveBuilder.ToDouble(spec["parapet_mm"], 900.0);
@@ -461,7 +461,7 @@ namespace AiDwgCore.Builder.Macros
             if (mode == "steel_joint" || mode == "km_node" || mode == "km" || mode == "steel")
                 return GenerateKmSteelJoint(doc, targetBlock, spec, modelScale, outDeferredPaperTables);
 
-            double scale = Math.Max(1.0, spec.Value<double?>("scale") ?? modelScale);
+            double scale = Math.Max(1.0, GostStandards.ParseScaleDenominator(spec["scale"], modelScale));
             var origin = PrimitiveBuilder.ParseXY(spec["origin"]);
             double widthMm = Math.Max(150.0, PrimitiveBuilder.ToDouble(spec["width_mm"] ?? spec["b_mm"], 400.0));
             double heightMm = Math.Max(150.0, PrimitiveBuilder.ToDouble(spec["height_mm"] ?? spec["h_mm"], 600.0));
@@ -816,7 +816,7 @@ namespace AiDwgCore.Builder.Macros
             CadDocument doc, BlockRecord targetBlock, JObject spec, double modelScale, IList<JObject> outDeferredPaperTables)
         {
             var created = new List<Entity>();
-            double scale = Math.Max(1.0, spec.Value<double?>("scale") ?? Math.Min(modelScale, 10.0));
+            double scale = Math.Max(1.0, GostStandards.ParseScaleDenominator(spec["scale"], Math.Min(modelScale, 10.0)));
             var origin = PrimitiveBuilder.ParseXY(spec["origin"]);
             var inv = CultureInfo.InvariantCulture;
 

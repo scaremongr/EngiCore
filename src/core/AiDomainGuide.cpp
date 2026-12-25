@@ -175,7 +175,9 @@ QString AiDomainGuide::normalizeStandardsProfileId(const QString &rawId, bool *r
     if (key == QLatin1String("iso") || key == QLatin1String("iso_eu") || key == QLatin1String("iso_5457") ||
         key == QLatin1String("iso5457") || key == QLatin1String("iso_7200") ||
         key == QLatin1String("iso_5457_7200") || key == QLatin1String("eu") ||
-        key == QLatin1String("en_iso") || key == QLatin1String("metric_iso")) {
+        key == QLatin1String("en_iso") || key == QLatin1String("metric_iso") ||
+        key == QLatin1String("iso_generic") || key == QLatin1String("iso_general") ||
+        key == QLatin1String("iso_standard")) {
         return ok(QStringLiteral("ISO_5457"));
     }
     if (key == QLatin1String("asme") || key == QLatin1String("us_asme") || key == QLatin1String("asme_y14") ||

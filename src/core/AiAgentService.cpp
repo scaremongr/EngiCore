@@ -33,6 +33,7 @@
 #include <QMap>
 #include <QMutex>
 #include <QMutexLocker>
+#include <cmath>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
@@ -2318,6 +2319,101 @@ QJsonArray AiAgentService::openAiToolDefinitions(bool compact, AiToolScope scope
     return openAiToolDefinitionsForProfile(compact, rawProfile, scope);
 }
 
+namespace {
+
+bool isStandaloneHiddenHostDbKey(const QString &key)
+{
+    static const QSet<QString> kHidden = {
+        QStringLiteral("plot_id"),
+        QStringLiteral("plot_id_old"),
+        QStringLiteral("plot_id_new"),
+        QStringLiteral("plot_ids"),
+        QStringLiteral("save_as_new_version"),
+        QStringLiteral("target_project_id"),
+        QStringLiteral("type_id"),
+        QStringLiteral("tree_leaf_name"),
+        QStringLiteral("version_comment"),
+        QStringLiteral("template_plot_id"),
+        QStringLiteral("library_plot_id"),
+        QStringLiteral("organization_logo_plot_id"),
+        QStringLiteral("upload_plot_id")
+    };
+    return kHidden.contains(key);
+}
+
+QJsonObject stripNestedPlotId(const QJsonObject &schema)
+{
+    QJsonObject out = schema;
+    if (out.contains(QStringLiteral("properties")) && out.value(QStringLiteral("properties")).isObject()) {
+        QJsonObject props = out.value(QStringLiteral("properties")).toObject();
+        if (props.contains(QStringLiteral("plot_id"))) {
+            props.remove(QStringLiteral("plot_id"));
+        }
+        for (auto it = props.begin(); it != props.end(); ++it) {
+            if (it.value().isObject()) {
+                it.value() = stripNestedPlotId(it.value().toObject());
+            }
+        }
+        out.insert(QStringLiteral("properties"), props);
+    }
+    if (out.contains(QStringLiteral("items")) && out.value(QStringLiteral("items")).isObject()) {
+        out.insert(QStringLiteral("items"), stripNestedPlotId(out.value(QStringLiteral("items")).toObject()));
+    }
+    if (out.contains(QStringLiteral("anyOf")) && out.value(QStringLiteral("anyOf")).isArray()) {
+        QJsonArray arr = out.value(QStringLiteral("anyOf")).toArray();
+        for (int i = 0; i < arr.size(); ++i) {
+            if (arr.at(i).isObject()) {
+                arr[i] = stripNestedPlotId(arr.at(i).toObject());
+            }
+        }
+        out.insert(QStringLiteral("anyOf"), arr);
+    }
+    if (out.contains(QStringLiteral("required")) && out.value(QStringLiteral("required")).isArray()) {
+        QJsonArray req;
+        for (const QJsonValue &rv : out.value(QStringLiteral("required")).toArray()) {
+            if (rv.toString() != QLatin1String("plot_id")) req.append(rv);
+        }
+        if (req.isEmpty()) out.remove(QStringLiteral("required"));
+        else out.insert(QStringLiteral("required"), req);
+    }
+    return out;
+}
+
+QJsonObject filterHostDbSchemaFields(const QJsonObject &schema, bool hasCustomHost)
+{
+    if (hasCustomHost) return schema;
+    QJsonObject out = schema;
+    QSet<QString> removedKeys;
+    if (out.contains(QStringLiteral("properties")) && out.value(QStringLiteral("properties")).isObject()) {
+        QJsonObject props = out.value(QStringLiteral("properties")).toObject();
+        for (auto it = props.begin(); it != props.end(); ) {
+            const QString k = it.key();
+            const QJsonObject po = it.value().toObject();
+            const bool isIntProjectId = (k == QLatin1String("project_id") &&
+                                         po.value(QStringLiteral("type")).toString() == QLatin1String("integer"));
+            if (isStandaloneHiddenHostDbKey(k) || isIntProjectId) {
+                removedKeys.insert(k);
+                it = props.erase(it);
+            } else {
+                it.value() = stripNestedPlotId(po);
+                ++it;
+            }
+        }
+        out.insert(QStringLiteral("properties"), props);
+    }
+    if (!removedKeys.isEmpty() && out.contains(QStringLiteral("required")) && out.value(QStringLiteral("required")).isArray()) {
+        QJsonArray req;
+        for (const QJsonValue &rv : out.value(QStringLiteral("required")).toArray()) {
+            if (!removedKeys.contains(rv.toString())) req.append(rv);
+        }
+        if (req.isEmpty()) out.remove(QStringLiteral("required"));
+        else out.insert(QStringLiteral("required"), req);
+    }
+    return out;
+}
+
+} // namespace
+
 QJsonArray AiAgentService::openAiToolDefinitionsForProfile(bool compact,
                                                            const QString &standardsProfileId,
                                                            AiToolScope scope) const
@@ -2325,6 +2421,7 @@ QJsonArray AiAgentService::openAiToolDefinitionsForProfile(bool compact,
     Q_UNUSED(scope);
     const quint64 globalGen = AiHostRegistry::toolProvidersGeneration();
     const bool useGlobalCache = mExtraProviders.isEmpty();
+    const bool hasCustomHost = AiHostRegistry::hasCustomHost();
 
     IAiHostBridge *host = AiHostRegistry::host();
     const QString rawProfile = standardsProfileId.trimmed().isEmpty()
@@ -2338,7 +2435,8 @@ QJsonArray AiAgentService::openAiToolDefinitionsForProfile(bool compact,
     }
     QStringList sortedHidden = hiddenTools.values();
     std::sort(sortedHidden.begin(), sortedHidden.end());
-    const QString cacheKey = (compact ? QStringLiteral("1|") : QStringLiteral("0|"))
+    const QString cacheKey = (hasCustomHost ? QStringLiteral("H1|") : QStringLiteral("H0|"))
+        + (compact ? QStringLiteral("1|") : QStringLiteral("0|"))
         + normProfile + QLatin1Char('|') + sortedHidden.join(QLatin1Char(','));
 
     static QMutex sAllDefsMutex;
@@ -2366,7 +2464,7 @@ QJsonArray AiAgentService::openAiToolDefinitionsForProfile(bool compact,
         fn.insert("name", name);
         const QString desc = def.value("description").toString();
         fn.insert("description", compact ? shortenCompactDesc(desc, 62) : desc);
-        const QJsonObject schema = def.value("inputSchema").toObject();
+        const QJsonObject schema = filterHostDbSchemaFields(def.value("inputSchema").toObject(), hasCustomHost);
         fn.insert("parameters", compact ? compactToolSchema(schema, 0) : schema);
 
         QJsonObject wrapper;
@@ -2539,6 +2637,7 @@ QJsonArray AiAgentService::openAiToolDefinitionsForGroups(bool compact, const QS
 {
     const quint64 globalGen = AiHostRegistry::toolProvidersGeneration();
     const bool useGlobalCache = mExtraProviders.isEmpty();
+    const bool hasCustomHost = AiHostRegistry::hasCustomHost();
 
     IAiHostBridge *host = AiHostRegistry::host();
     const QString normProfile = AiDomainGuide::normalizeStandardsProfileId(
@@ -2552,7 +2651,8 @@ QJsonArray AiAgentService::openAiToolDefinitionsForGroups(bool compact, const QS
 
     QStringList sortedGroups = activeGroups.values();
     std::sort(sortedGroups.begin(), sortedGroups.end());
-    const QString cacheKey = (compact ? QStringLiteral("1|") : QStringLiteral("0|"))
+    const QString cacheKey = (hasCustomHost ? QStringLiteral("H1|") : QStringLiteral("H0|"))
+        + (compact ? QStringLiteral("1|") : QStringLiteral("0|"))
         + normProfile + QLatin1Char('|') + sortedHidden.join(QLatin1Char(','))
         + QLatin1Char('|') + sortedGroups.join(QLatin1Char(','));
 
@@ -2592,7 +2692,7 @@ QJsonArray AiAgentService::openAiToolDefinitionsForGroups(bool compact, const QS
         const QString desc = def.value("description").toString();
         const bool keepFull = (name == QLatin1String("enable_tool_group"));
         fn.insert("description", (compact && !keepFull) ? shortenCompactDesc(desc, 96) : desc);
-        const QJsonObject schema = def.value("inputSchema").toObject();
+        const QJsonObject schema = filterHostDbSchemaFields(def.value("inputSchema").toObject(), hasCustomHost);
         fn.insert("parameters", (compact && !keepFull) ? compactToolSchema(schema, 0) : schema);
 
         out.append(QJsonObject{{"type", "function"}, {"function", fn}});
@@ -2649,6 +2749,74 @@ QJsonValue sanitizeDirtyJsonKeys(const QJsonValue &v)
     return out;
 }
 
+double AiAgentService::parseUniversalScaleDenominator(const QJsonValue &val,
+                                                     double fallback,
+                                                     bool *okOut)
+{
+    auto fail = [&]() {
+        if (okOut) *okOut = false;
+        return fallback;
+    };
+    auto finishOk = [&](double denom) {
+        if (std::isnan(denom) || std::isinf(denom) || denom <= 1e-9) return fail();
+        if (okOut) *okOut = true;
+        return denom;
+    };
+
+    if (val.isUndefined() || val.isNull()) return fail();
+    if (val.isDouble()) {
+        const double v = val.toDouble();
+        if (std::isnan(v) || std::isinf(v) || v <= 1e-9) return fail();
+        return finishOk(v < 0.2 ? (1.0 / v) : v);
+    }
+    if (!val.isString()) return fail();
+
+    QString s = val.toString().trimmed();
+    if (s.isEmpty()) return fail();
+    // Strip optional leading Russian/Latin scale prefix ("М ", "M ")
+    if (s.startsWith(QStringLiteral("М")) || s.startsWith(QStringLiteral("м")) ||
+        s.startsWith(QLatin1Char('M')) || s.startsWith(QLatin1Char('m'))) {
+        s = s.mid(1).trimmed();
+    }
+    s.replace(QLatin1Char(','), QLatin1Char('.'));
+
+    int sep = s.indexOf(QLatin1Char(':'));
+    if (sep <= 0) sep = s.indexOf(QLatin1Char('/'));
+    if (sep > 0) {
+        bool numOk = false, denOk = false;
+        const double num = s.left(sep).trimmed().toDouble(&numOk);
+        const double den = s.mid(sep + 1).trimmed().toDouble(&denOk);
+        if (!numOk || !denOk || num <= 1e-9 || den <= 1e-9) return fail();
+        return finishOk(den / num);
+    }
+
+    bool ok = false;
+    const double v = s.toDouble(&ok);
+    if (!ok || v <= 1e-9) return fail();
+    return finishOk(v < 0.2 ? (1.0 / v) : v);
+}
+
+QString AiAgentService::formatUniversalScaleLabel(double denom)
+{
+    if (std::isnan(denom) || std::isinf(denom) || denom <= 1e-9) {
+        return QString();
+    }
+    auto fmtClean = [](double x) -> QString {
+        const double r = std::round(x);
+        if (std::abs(x - r) < 1e-6) {
+            return QString::number(static_cast<qint64>(r));
+        }
+        QString s = QString::number(x, 'f', 3);
+        while (s.endsWith(QLatin1Char('0'))) s.chop(1);
+        if (s.endsWith(QLatin1Char('.'))) s.chop(1);
+        return s;
+    };
+    if (denom >= 1.0) {
+        return QStringLiteral("1:%1").arg(fmtClean(denom));
+    }
+    return QStringLiteral("%1:1").arg(fmtClean(1.0 / denom));
+}
+
 QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
                                                    const QJsonObject &rawArgs,
                                                    QStringList *notesOut)
@@ -2679,6 +2847,80 @@ QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
 
     // 1. Safe parameter name aliasing
     if (!schemaProps.isEmpty()) {
+        // 1a. Special multi-output routing for extract_dwg_data & publish_dwg_album
+        static const QStringList kGenericOutputAliases = {
+            QStringLiteral("output_path"), QStringLiteral("out_path"), QStringLiteral("output_file"),
+            QStringLiteral("dest_path"), QStringLiteral("destination"), QStringLiteral("save_path"),
+            QStringLiteral("target_path"), QStringLiteral("out_file")
+        };
+        if (toolName == QLatin1String("extract_dwg_data")) {
+            for (const QString &ak : kGenericOutputAliases) {
+                if (!args.contains(ak) || schemaProps.contains(ak)) continue;
+                const QString val = args.value(ak).toString().trimmed();
+                if (val.endsWith(QLatin1String(".json"), Qt::CaseInsensitive) && !args.contains(QStringLiteral("output_json_path"))) {
+                    args.insert(QStringLiteral("output_json_path"), args.take(ak));
+                    if (notesOut) notesOut->append(QStringLiteral("%1→output_json_path").arg(ak));
+                } else if (!args.contains(QStringLiteral("output_csv_path"))) {
+                    args.insert(QStringLiteral("output_csv_path"), args.take(ak));
+                    if (notesOut) notesOut->append(QStringLiteral("%1→output_csv_path").arg(ak));
+                }
+            }
+        } else if (toolName == QLatin1String("publish_dwg_album")) {
+            for (const QString &ak : kGenericOutputAliases) {
+                if (!args.contains(ak) || schemaProps.contains(ak)) continue;
+                const QString val = args.value(ak).toString().trimmed();
+                if (val.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive) && !args.contains(QStringLiteral("output_pdf"))) {
+                    args.insert(QStringLiteral("output_pdf"), args.take(ak));
+                    if (notesOut) notesOut->append(QStringLiteral("%1→output_pdf").arg(ak));
+                } else if (!val.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive) && !args.contains(QStringLiteral("output_dir"))) {
+                    args.insert(QStringLiteral("output_dir"), args.take(ak));
+                    if (notesOut) notesOut->append(QStringLiteral("%1→output_dir").arg(ak));
+                }
+            }
+        }
+
+        // 1b. Bidirectional output-file path aliasing across all writing tools
+        static const QStringList kCanonicalOutputKeys = {
+            QStringLiteral("output_path"), QStringLiteral("output_pdf"), QStringLiteral("output_dwg"),
+            QStringLiteral("output_annotated_dwg"), QStringLiteral("output_revcloud_path"),
+            QStringLiteral("output_xlsx"), QStringLiteral("export_report_xlsx"),
+            QStringLiteral("output_spec_dwg"), QStringLiteral("output_zip_path"),
+            QStringLiteral("output_csv_path"), QStringLiteral("output_json_path")
+        };
+        QStringList allOutSources = kCanonicalOutputKeys;
+        for (const QString &g : kGenericOutputAliases) {
+            if (!allOutSources.contains(g)) allOutSources.append(g);
+        }
+        for (const QString &cKey : kCanonicalOutputKeys) {
+            if (!schemaProps.contains(cKey) || args.contains(cKey)) continue;
+            for (const QString &aKey : allOutSources) {
+                if (aKey == cKey || schemaProps.contains(aKey) || !args.contains(aKey)) continue;
+                args.insert(cKey, args.take(aKey));
+                if (notesOut) notesOut->append(QStringLiteral("%1→%2").arg(aKey, cKey));
+                break;
+            }
+        }
+
+        // 1c. Output directory aliasing (only use output_path as dir if tool has no output_path/output_pdf)
+        if (schemaProps.contains(QStringLiteral("output_dir")) && !args.contains(QStringLiteral("output_dir"))) {
+            QStringList dirAliases = {
+                QStringLiteral("out_dir"), QStringLiteral("output_directory"),
+                QStringLiteral("dest_dir"), QStringLiteral("target_dir")
+            };
+            if (!schemaProps.contains(QStringLiteral("output_path")) &&
+                !schemaProps.contains(QStringLiteral("output_pdf"))) {
+                dirAliases.append(QStringLiteral("output_path"));
+                dirAliases.append(QStringLiteral("out_path"));
+            }
+            for (const QString &aKey : dirAliases) {
+                if (args.contains(aKey) && !schemaProps.contains(aKey)) {
+                    args.insert(QStringLiteral("output_dir"), args.take(aKey));
+                    if (notesOut) notesOut->append(QStringLiteral("%1→output_dir").arg(aKey));
+                    break;
+                }
+            }
+        }
+
         struct AliasRule { const char *alias; const char *canonical; };
         static const AliasRule kAliases[] = {
             {"path", "file_path"}, {"filepath", "file_path"}, {"filename", "file_path"},
@@ -2691,10 +2933,32 @@ QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
             {"table_idx", "table_index"}, {"tbl_index", "table_index"},
             {"find_replace", "replacements"}, {"replace", "replacements"}, {"text_replacements", "replacements"},
             {"cells", "edit_cells"}, {"cells", "edit_table_cells"},
-            {"file_old", "file_path_old"}, {"old_file", "file_path_old"}, {"old_path", "file_path_old"}, {"path_old", "file_path_old"}, {"dwg_old", "file_path_old"},
-            {"file_new", "file_path_new"}, {"new_file", "file_path_new"}, {"new_path", "file_path_new"}, {"path_new", "file_path_new"}, {"dwg_new", "file_path_new"},
-            {"file_path_old", "file_old"}, {"old_file", "file_old"}, {"old_path", "file_old"}, {"path_old", "file_old"}, {"dwg_old", "file_old"},
-            {"file_path_new", "file_new"}, {"new_file", "file_new"}, {"new_path", "file_new"}, {"path_new", "file_new"}, {"dwg_new", "file_new"},
+            {"file_old", "file_path_old"}, {"old_file_path", "file_path_old"}, {"old_file", "file_path_old"},
+            {"old_path", "file_path_old"}, {"path_old", "file_path_old"}, {"dwg_old", "file_path_old"},
+            {"baseline_path", "file_path_old"}, {"base_file", "file_path_old"},
+            {"file_new", "file_path_new"}, {"new_file_path", "file_path_new"}, {"new_file", "file_path_new"},
+            {"new_path", "file_path_new"}, {"path_new", "file_path_new"}, {"dwg_new", "file_path_new"},
+            {"revised_path", "file_path_new"}, {"target_file", "file_path_new"},
+            {"file_path_old", "file_old"}, {"old_file_path", "file_old"}, {"old_file", "file_old"},
+            {"old_path", "file_old"}, {"path_old", "file_old"}, {"dwg_old", "file_old"},
+            {"baseline_path", "file_old"}, {"base_file", "file_old"},
+            {"file_path_new", "file_new"}, {"new_file_path", "file_new"}, {"new_file", "file_new"},
+            {"new_path", "file_new"}, {"path_new", "file_new"}, {"dwg_new", "file_new"},
+            {"revised_path", "file_new"}, {"target_file", "file_new"},
+            {"file_path_old", "old_file_path"}, {"file_old", "old_file_path"}, {"old_file", "old_file_path"},
+            {"old_path", "old_file_path"}, {"path_old", "old_file_path"}, {"dwg_old", "old_file_path"},
+            {"baseline_path", "old_file_path"}, {"base_file", "old_file_path"},
+            {"file_path_new", "new_file_path"}, {"file_new", "new_file_path"}, {"new_file", "new_file_path"},
+            {"new_path", "new_file_path"}, {"path_new", "new_file_path"}, {"dwg_new", "new_file_path"},
+            {"revised_path", "new_file_path"}, {"target_file", "new_file_path"},
+            {"standards_profile", "standard_profile"}, {"profile", "standard_profile"},
+            {"standard_profile", "standards_profile"}, {"profile", "standards_profile"},
+            {"scale_denominator", "scale"}, {"scale_denom", "scale"},
+            {"scale", "scale_denominator"}, {"scale_denom", "scale_denominator"},
+            {"scale", "scale_denom"}, {"scale_denominator", "scale_denom"},
+            {"with_frame", "include_gost_frame"}, {"gost_frame", "include_gost_frame"},
+            {"designation", "cipher"}, {"document_name", "object_name"},
+            {"choices", "options"},
             {"group", "groups"}, {"tool_groups", "groups"},
             {"path", "folder_path"}, {"dir", "folder_path"}, {"directory", "folder_path"}, {"folder", "folder_path"},
             {"q", "query"}, {"search", "query"}
@@ -2706,6 +2970,22 @@ QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
                 !schemaProps.contains(aKey) && schemaProps.contains(cKey)) {
                 args.insert(cKey, args.take(aKey));
                 if (notesOut) notesOut->append(QStringLiteral("%1→%2").arg(aKey, cKey));
+            }
+        }
+
+        // 1d. Canonicalize recognized standards profile aliases (e.g. ISO_GENERIC -> ISO_5457)
+        for (const char *pk : {"standard_profile", "standards_profile"}) {
+            const QString pKey = QLatin1String(pk);
+            if (args.contains(pKey) && args.value(pKey).isString()) {
+                const QString rawProf = args.value(pKey).toString().trimmed();
+                if (!rawProf.isEmpty()) {
+                    bool recognized = false;
+                    const QString canon = AiDomainGuide::normalizeStandardsProfileId(rawProf, &recognized);
+                    if (recognized && canon != rawProf) {
+                        args.insert(pKey, canon);
+                        if (notesOut) notesOut->append(QStringLiteral("%1:%2→%3").arg(pKey, rawProf, canon));
+                    }
+                }
             }
         }
     }
@@ -2749,6 +3029,28 @@ QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
         const QJsonObject pSchema = it.value().toObject();
         const QString expectedType = pSchema.value("type").toString();
         const QJsonValue cur = args.value(key);
+        const bool isScaleKey = (key == QLatin1String("scale") ||
+                                 key == QLatin1String("scale_denominator") ||
+                                 key == QLatin1String("scale_denom"));
+
+        if (isScaleKey && expectedType == QLatin1String("number") && cur.isString()) {
+            bool ok = false;
+            const double dv = parseUniversalScaleDenominator(cur, 0.0, &ok);
+            if (ok) {
+                args.insert(key, dv);
+                if (notesOut) notesOut->append(QStringLiteral("%1:str→scale_num(%2)").arg(key).arg(dv));
+                continue;
+            }
+        } else if (isScaleKey && expectedType == QLatin1String("string") && cur.isDouble()) {
+            bool ok = false;
+            const double dv = parseUniversalScaleDenominator(cur, 0.0, &ok);
+            if (ok) {
+                const QString lbl = formatUniversalScaleLabel(dv);
+                args.insert(key, lbl);
+                if (notesOut) notesOut->append(QStringLiteral("%1:num→scale_str(%2)").arg(key, lbl));
+                continue;
+            }
+        }
 
         if (expectedType == QLatin1String("object") && cur.isString()) {
             const QByteArray raw = cur.toString().trimmed().toUtf8();
@@ -2892,11 +3194,58 @@ QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
     } else if (toolName == QLatin1String("generate_iul_docx")) {
         if ((!args.contains("files") || args.value("files").toArray().isEmpty())) {
             const QString fp = !args.value("file_path").toString().trimmed().isEmpty()
-                ? args.value("file_path").toString().trimmed()
-                : args.value("pdf_path").toString().trimmed();
+                ? args.take("file_path").toString().trimmed()
+                : args.take("pdf_path").toString().trimmed();
             if (!fp.isEmpty()) {
-                args.insert("files", QJsonArray{fp});
+                args.insert("files", QJsonArray{QJsonObject{{QStringLiteral("file_path"), fp}}});
                 if (notesOut) notesOut->append(QStringLiteral("file_path→files[]"));
+            }
+        }
+        if (args.value("files").isArray()) {
+            QJsonArray arr = args.value("files").toArray();
+            bool changed = false;
+            for (int i = 0; i < arr.size(); ++i) {
+                if (arr.at(i).isString()) {
+                    arr[i] = QJsonObject{{QStringLiteral("file_path"), arr.at(i).toString().trimmed()}};
+                    changed = true;
+                }
+            }
+            if (changed) {
+                args.insert("files", arr);
+                if (notesOut) notesOut->append(QStringLiteral("files[]:str→obj"));
+            }
+        }
+    } else if (toolName == QLatin1String("audit_project_consistency")) {
+        if (args.value("files").isArray()) {
+            QJsonArray arr = args.value("files").toArray();
+            bool changed = false;
+            for (int i = 0; i < arr.size(); ++i) {
+                if (arr.at(i).isString()) {
+                    arr[i] = QJsonObject{{QStringLiteral("file_path"), arr.at(i).toString().trimmed()}};
+                    changed = true;
+                }
+            }
+            if (changed) {
+                args.insert("files", arr);
+                if (notesOut) notesOut->append(QStringLiteral("files[]:str→obj"));
+            }
+        }
+    } else if (toolName == QLatin1String("extract_dwg_boq")) {
+        if (args.value("files").isArray()) {
+            QJsonArray arr = args.value("files").toArray();
+            bool changed = false;
+            for (int i = 0; i < arr.size(); ++i) {
+                if (arr.at(i).isObject()) {
+                    const QString fp = arr.at(i).toObject().value(QStringLiteral("file_path")).toString().trimmed();
+                    if (!fp.isEmpty()) {
+                        arr[i] = fp;
+                        changed = true;
+                    }
+                }
+            }
+            if (changed) {
+                args.insert("files", arr);
+                if (notesOut) notesOut->append(QStringLiteral("files[]:obj→str"));
             }
         }
     } else if (toolName == QLatin1String("engineering_calc")) {
@@ -2926,6 +3275,105 @@ QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
         }
     }
     return args;
+}
+
+AiAgentService::AiUnknownArgsValidation AiAgentService::validateTopLevelArguments(const QString &toolName,
+                                                                                  const QJsonObject &normalizedArgs,
+                                                                                  const QJsonObject &inputSchema)
+{
+    AiUnknownArgsValidation res;
+    if (normalizedArgs.isEmpty()) return res;
+
+    QJsonObject schema = inputSchema;
+    if (schema.isEmpty()) {
+        static QMutex sSchemaMutex;
+        static quint64 sSchemaGen = 0;
+        static QHash<QString, QJsonObject> sSchemaByTool;
+        const quint64 curGen = AiHostRegistry::toolProvidersGeneration();
+        QMutexLocker lk(&sSchemaMutex);
+        if (sSchemaGen != curGen || sSchemaByTool.isEmpty()) {
+            sSchemaByTool.clear();
+            AiAgentService tmp;
+            for (const QJsonValue &v : tmp.toolDefinitions()) {
+                const QJsonObject d = v.toObject();
+                sSchemaByTool.insert(
+                    d.value(QStringLiteral("name")).toString(),
+                    d.value(QStringLiteral("inputSchema")).toObject());
+            }
+            sSchemaGen = curGen;
+        }
+        schema = sSchemaByTool.value(toolName);
+    }
+
+    if (schema.value(QStringLiteral("additionalProperties")).toBool(false)) {
+        return res;
+    }
+    const QJsonObject props = schema.value(QStringLiteral("properties")).toObject();
+    if (props.isEmpty()) {
+        return res;
+    }
+
+    const bool hasCustomHost = AiHostRegistry::hasCustomHost();
+    QStringList candidateKeys;
+    for (auto it = props.constBegin(); it != props.constEnd(); ++it) {
+        const QString k = it.key();
+        const bool isIntProjectId = (k == QLatin1String("project_id") &&
+                                     it.value().toObject().value(QStringLiteral("type")).toString() == QLatin1String("integer"));
+        if (!hasCustomHost && (isStandaloneHiddenHostDbKey(k) || isIntProjectId)) {
+            continue;
+        }
+        candidateKeys.append(k);
+    }
+
+    QStringList errorParts;
+    for (auto it = normalizedArgs.constBegin(); it != normalizedArgs.constEnd(); ++it) {
+        const QString key = it.key();
+        if (key.startsWith(QLatin1Char('_')) || key == QLatin1String("run_id")) {
+            continue;
+        }
+        if (props.contains(key)) {
+            continue;
+        }
+        res.unknownKeys.append(key);
+
+        const QString low = key.toLower();
+        const QStringList tokens = low.split(QRegularExpression(QStringLiteral("[^a-z0-9]+")), Qt::SkipEmptyParts);
+        QList<QPair<int, QString>> scored;
+        for (const QString &cand : candidateKeys) {
+            const QString cLow = cand.toLower();
+            int score = levenshteinDistance(low, cLow) * 10;
+            if (cLow.contains(low) || low.contains(cLow)) score -= 25;
+            for (const QString &tok : tokens) {
+                if (tok.size() >= 2 && cLow.contains(tok)) score -= 8;
+            }
+            scored.append(qMakePair(score, cand));
+        }
+        std::sort(scored.begin(), scored.end(), [](const auto &a, const auto &b) {
+            if (a.first != b.first) return a.first < b.first;
+            return a.second < b.second;
+        });
+
+        QStringList top;
+        const int limit = qMin(3, scored.size());
+        for (int i = 0; i < limit; ++i) {
+            top.append(scored.at(i).second);
+        }
+        res.suggestions.insert(key, QJsonArray::fromStringList(top));
+        if (!top.isEmpty()) {
+            errorParts.append(QStringLiteral("'%1' (возможно, вы имели в виду: %2)").arg(key, top.join(QStringLiteral(", "))));
+        } else {
+            errorParts.append(QStringLiteral("'%1'").arg(key));
+        }
+    }
+
+    if (!res.unknownKeys.isEmpty()) {
+        res.ok = false;
+        res.error = QStringLiteral("Неизвестный параметр для инструмента '%1': %2. Допустимые поля: %3.")
+                        .arg(toolName,
+                             errorParts.join(QStringLiteral("; ")),
+                             candidateKeys.join(QStringLiteral(", ")));
+    }
+    return res;
 }
 
 QStringList AiAgentService::suggestSimilarToolNames(const QString &unknownName, int maxSuggestions)
@@ -3486,6 +3934,28 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         return AiToolAccessPolicy::makeDeniedResponse(dec);
     }
     const QJsonObject &arguments = dec.effectiveArgs;
+    {
+        QJsonObject effSchema;
+        for (const QJsonValue &dv : toolDefinitions()) {
+            const QJsonObject dObj = dv.toObject();
+            if (dObj.value(QStringLiteral("name")).toString() == toolName) {
+                effSchema = dObj.value(QStringLiteral("inputSchema")).toObject();
+                break;
+            }
+        }
+        if (!effSchema.isEmpty()) {
+            const AiUnknownArgsValidation uCheck = validateTopLevelArguments(toolName, arguments, effSchema);
+            if (!uCheck.ok) {
+                return QJsonObject{
+                    {QStringLiteral("ok"), false},
+                    {QStringLiteral("denial_code"), QStringLiteral("unknown_argument")},
+                    {QStringLiteral("unknown_arguments"), QJsonArray::fromStringList(uCheck.unknownKeys)},
+                    {QStringLiteral("suggestions"), uCheck.suggestions},
+                    {QStringLiteral("error"), uCheck.error}
+                };
+            }
+        }
+    }
 
     auto dispatch = [&]() -> QJsonObject {
         if (toolName == QLatin1String("enable_tool_group") || toolName == QLatin1String("request_tool_group")) {

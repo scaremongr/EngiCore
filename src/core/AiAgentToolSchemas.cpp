@@ -83,6 +83,17 @@ QJsonObject propObjectItems(const QJsonObject &properties)
     };
 }
 
+// Accepts either plain string paths or structured objects in strict JSON-Schema gateways.
+QJsonObject propStringOrObjectItems(const QJsonObject &objProperties)
+{
+    return QJsonObject{
+        {"anyOf", QJsonArray{
+            itemStr(),
+            propObjectItems(objProperties)
+        }}
+    };
+}
+
 QJsonObject wordCommentItemSchema()
 {
     return propObjectItems(QJsonObject{
@@ -586,6 +597,9 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"library_path", propString("Optional local path to corporate .dwg/.dwt block library.")},
             {"library_paths", propArray("Optional array of local corporate .dwg/.dwt block library paths.", QJsonObject{{"type", "string"}})},
             {"output_path", propString("Optional local output .dwg/.dxf path.")},
+            {"format", propString("Optional output CAD format ('dwg' default or 'dxf') or sheet format alias.")},
+            {"orientation", propString("Optional sheet orientation ('landscape' or 'portrait').")},
+            {"title_block", propObject("Optional title block / stamp fields {code?, name?, title?, sheet?, stage?, organization?, developer?, checker?, gip?, norm_control?}.")},
             {"plot_style", propString("Preview/PDF plot style: 'color' (default) or 'monochrome' (black-ink CTB).")},
             {"plot_style_path", propString("Optional path to a native AutoCAD .ctb plot style table for region preview/export.")},
             {"also_export_pdf", propBool("Also export standalone Vector PDF 1.4 with calibrated page dimensions (default false).")},
@@ -693,6 +707,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"around_handle", propString("For mode='spatial': find neighbors around this hex handle.")},
             {"axes", propArray("For mode='spatial': SPDS axis labels e.g. ['А','Б','1','2'].", QJsonObject{{"type", "string"}})},
             {"layers", propArray("Optional layer name filter.", QJsonObject{{"type", "string"}})},
+            {"types", propArray("Optional entity type filter (e.g. ['LINE','LWPOLYLINE','INSERT','TEXT']).", QJsonObject{{"type", "string"}})},
             {"wall_layers", propArray("For mode='topology': explicit wall layer names (auto-detected if omitted).", QJsonObject{{"type", "string"}})},
             {"network_layers", propArray("For mode='topology': MEP network layer names to trace.", QJsonObject{{"type", "string"}})},
             {"trace_networks", propBool("For mode='topology': trace connected cable/pipe networks (default true).")},
@@ -831,6 +846,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"plot_style", propString("Plot style: 'auto' (default - respects each layout's CTB stylesheet e.g. monochrome.ctb), 'color', or 'monochrome'.")},
             {"plot_style_path", propString("Optional path to a native AutoCAD .ctb/.stb plot style table applied to every album sheet.")},
             {"output_pdf", propString("Optional local output .pdf path for merged/both modes.")},
+            {"render_contact_sheet", propBool("Render a visual thumbnail contact sheet PNG of published album pages (default true).")},
             {"upload_to_project", propBool("Upload resulting album PDF into project_id (staged in Plan Mode).")},
             {"target_project_id", propInt("Optional Project ID to upload album PDF.")},
             {"type_id", propInt("Document tree branch ID (from list_document_tree_types) when uploading.")},
@@ -847,7 +863,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"project_id", propInt("Alternative: host Project ID to aggregate across DWGs (filtered by section).")},
             {"section", propString("Optional section filter when using project_id.")},
             {"file_path", propString("Optional local .dwg/.dxf path.")},
-            {"files", propArray("Optional local .dwg/.dxf paths.", QJsonObject{{"type", "string"}})},
+            {"files", propArray("Optional local .dwg/.dxf paths (string paths or {file_path, plot_id?} objects).",
+                                propStringOrObjectItems(QJsonObject{{"file_path", itemStr()}, {"plot_id", itemInt()}}))},
             {"units", propString("Drawing units: 'mm' (default) or 'm'.")},
             {"ceiling_height_m", propNumber("Ceiling height in m for wall finishing area calculation (default 3.0).")},
             {"generate_spec_dwg", propBool("Also generate native GOST 21.110-2013 Form 1 Specification Sheet DWG + Vision preview (default false).")},
@@ -1175,7 +1192,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"section_axis", propEnum("Section cut plane axis ('y' or 'x'; default 'y').", {"y", "x"})},
             {"section_cut_m", propNumber("Optional explicit section cut coordinate in meters.")},
             {"section_name", propString("Section designation label (default '1-1').")},
-            {"standards_profile", propString("Drafting profile ('RU_GOST', 'ISO_GENERIC', 'ASME_Y14'; default 'RU_GOST').")},
+            {"standards_profile", propString("Drafting profile ('RU_GOST', 'ISO_5457', 'ASME_Y14', 'UNIVERSAL'; 'ISO_GENERIC' accepted as alias; default 'RU_GOST').")},
             {"layout_mode", propEnum("Sheet arrangement mode (default 'multi_sheet').", {"multi_sheet", "single_sheet"})},
             {"sheet_format", propString("Sheet format ('AUTO', 'A4', 'A3', 'A2', 'A1', 'A0'; default 'AUTO').")},
             {"scale", propNumber("Optional scale denominator (e.g. 1, 2, 5, 50, or 100).")},
@@ -1223,7 +1240,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"dwg_views", propStringArray("2D projection views for synchronized DWG (default ['front', 'top', 'right']).")},
             {"render_views", propStringArray("3D Vision PNG views (default ['iso_sw', 'front', 'top', 'right']; pass [] to skip).")},
             {"layout_mode", propEnum("DWG sheet layout mode (default 'single_sheet').", {"single_sheet", "multi_sheet"})},
-            {"standards_profile", propString("Drafting profile ('RU_GOST', 'ISO_GENERIC', 'ASME_Y14'; default 'RU_GOST').")},
+            {"standards_profile", propString("Drafting profile ('RU_GOST', 'ISO_5457', 'ASME_Y14', 'UNIVERSAL'; 'ISO_GENERIC' accepted as alias; default 'RU_GOST').")},
             {"sheet_format", propString("Sheet format ('AUTO', 'A4', 'A3', 'A2', 'A1', 'A0'; default 'AUTO').")},
             {"scale", propNumber("Optional explicit DWG scale denominator (e.g. 1, 2, 5; 0=auto).")},
             {"project_code", propString("Optional title block code.")},
@@ -1246,7 +1263,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"output_path", propString("Optional target path for converted output (.ifc, .stl, .obj, .dxf) or preview (.png). Auto-generated in temp dir if omitted.")},
             {"adapter_cli_path", propString("Optional override path or command for FreeCADCmd / OpenCASCADE CLI executable (pass '__none__' to disable lookup cleanly).")},
             {"skip_system_discovery", propBool("Skip system PATH and standard FreeCAD installation scan; only use explicit adapter_cli_path or AICORE_MECH3D_CLI env var (default false).")},
-            {"standards_profile", propString("Engineering standards profile tag passed to adapter (default 'RU_GOST').")},
+            {"standards_profile", propString("Engineering standards profile tag ('RU_GOST', 'ISO_5457', 'ASME_Y14', 'UNIVERSAL'; 'ISO_GENERIC' accepted as alias; default 'RU_GOST').")},
             {"timeout_ms", propInt("CLI process execution timeout in milliseconds (default 60000, range 250..300000).")}
         }));
 
@@ -1318,8 +1335,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
         "Generate an official GOST 2.051 / Ministry of Construction Order 783/pr Information Certification Sheet (ИУЛ) in Word (.docx) + optional PDF with real computed MD5 & CRC32 checksums, exact byte sizes, timestamps, and sign-off table.",
         false, "deliverables",
         QJsonObject{
-            {"files", propArray("Array of file objects: [{file_path or plot_id, designation?, title?, version?}].",
-                                propObjectItems(QJsonObject{{"file_path", itemStr()}, {"plot_id", itemInt()}, {"designation", itemStr()}, {"title", itemStr()}, {"version", itemStr()}}))},
+            {"files", propArray("Array of file paths or objects: [{file_path or plot_id, designation?, title?, version?}].",
+                                propStringOrObjectItems(QJsonObject{{"file_path", itemStr()}, {"plot_id", itemInt()}, {"designation", itemStr()}, {"title", itemStr()}, {"version", itemStr()}}))},
             {"cipher", propString("Base document/volume cipher (e.g. '2026-01-ПЗ'; '-УЛ' appended automatically).")},
             {"object_name", propString("Project / object name.")},
             {"organization", propString("Design organization name.")},
@@ -1363,8 +1380,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"project_id", propInt("host project ID to audit (loads project card, consist, TU, and downloads active files).")},
             {"section", propString("Optional section filter (e.g. 'ОВ', 'ЭОМ', 'АР').")},
             {"plot_ids", propArray("Specific plot IDs to cross-check (optional).", QJsonObject{{"type", "integer"}})},
-            {"files", propArray("Explicit local files [{file_path, label?}] for standalone audit.",
-                                propObjectItems(QJsonObject{{"file_path", itemStr()}, {"plot_id", itemInt()}, {"label", itemStr()}}))},
+            {"files", propArray("Explicit local file paths or objects [{file_path, label?}] for standalone audit.",
+                                propStringOrObjectItems(QJsonObject{{"file_path", itemStr()}, {"plot_id", itemInt()}, {"label", itemStr()}}))},
             {"expected_meta", propObject("Expected {code, stage, object_name, gip} (auto-populated from project_id when given).")},
             {"max_files", propInt("Maximum project files to inspect in one run (default 15, max 40).")},
             {"check_norms", propBool("Also run outdated GOST/SP check on Word docs (default true).")},
@@ -1372,7 +1389,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"counting_scope", propString("DWG block counting scope: 'model_only' (default), 'model_and_paper', 'model_and_xref', or 'all'.")},
             {"project_dictionary", propObject("Optional alias map {dwg_or_spec_alias: canonical_key} for deterministic matching without substring guessing.")},
             {"generate_report_docx", propBool("Generate consolidated GIP remarks Word report (default false).")},
-            {"generate_report_xlsx", propBool("Generate consolidated GIP remarks Excel report (default false).")}
+            {"generate_report_xlsx", propBool("Generate consolidated GIP remarks Excel report (default false).")},
+            {"report_xlsx_path", propString("Optional output path for generated Excel remarks report.")}
         }));
 
     tools.append(makeToolDef(
@@ -1599,6 +1617,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
         QJsonObject{
             {"file_path", propString("Local path to project_twin.json (optional if folder_path or twin_json provided).")},
             {"folder_path", propString("Optional project folder containing project_twin.json or 00_Brief/project_twin.json.")},
+            {"project_root", propString("Optional project root directory for resolving relative twin paths and overrides.")},
             {"twin_json", propObject("Optional inline Building IR v1 JSON object.")},
             {"level", propString("Target building level ID for plan view (e.g. 'L1' or 'L2'; defaults to first level with walls).")},
             {"discipline", propString("Target discipline tag ('AR', 'KR', 'MEP'; default 'AR').")},
@@ -1786,6 +1805,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"output_path", propString("Опционально: итоговый файл (.pdf/.dwg/.dxf/.las/любой), который скрипт записал через {{OUTPUT_FILE}}/{{OUTPUT_DWG}} (или файл с тем же именем в WORK_DIR). В интерактивном чате — внутри прикреплённой папки.")},
             {"collect_files", propStringArray("Опционально: имена/маски дополнительных файлов, созданных скриптом в {{WORK_DIR}} (например [\"*.pdf\",\"*.las\",\"*.csv\"]); в PlanStaging ставятся на ревью как готовые файлы, в Autonomous копируются в прикреплённую папку.")},
             {"timeout_sec", propInt("Таймаут, сек (по умолчанию 120, максимум 600).")},
+            {"idle_timeout_sec", propInt("Опционально: таймаут простоя при ожидании интерактивного ввода, сек (для раннего обнаружения зависания скрипта).")},
             {"autocad_console_path", propString("Опционально: путь-переопределение к accoreconsole.exe (например для mock-runner в CI).")},
             {"keep_work_dir", propBool("Опционально: не удалять временную песочницу после прогона (для отладки).")}
         }));
@@ -1823,9 +1843,11 @@ QJsonArray AiAgentService::coreToolDefinitions()
         false, "cad_office",
         QJsonObject{
             {"file_path", propString("Главный исходный DWG (или используйте files[]).")},
-            {"files", propArray("Несколько исходных DWG: строки путей или объекты {file_path}.", itemObj())},
+            {"files", propArray("Несколько исходных DWG: строки путей или объекты {file_path}.",
+                                propStringOrObjectItems(QJsonObject{{"file_path", itemStr()}}))},
             {"output_zip_path", propString("Целевой .zip пакет ETRANSMIT (relative — внутри прикреплённой папки).")},
-            {"include_files", propArray("Дополнительные файлы (.ctb/.las/.lin/.pat/PDF/спецификации) — строки путей или {file_path, target_path?}.", itemObj())},
+            {"include_files", propArray("Дополнительные файлы (.ctb/.las/.lin/.pat/PDF/спецификации) — строки путей или {file_path, target_path?}.",
+                                        propStringOrObjectItems(QJsonObject{{"file_path", itemStr()}, {"target_path", itemStr()}}))},
             {"relative_xref_paths", propBool("Переписать XRef-пути на относительные в копиях DWG (по умолчанию true).")},
             {"bind_xrefs", propBool("Встроить XRef в копии DWG вместо относительных путей (по умолчанию false; прокси-защита требует allow_proxy_save=true).")},
             {"report_format", propEnum("Какие отчёты включить в ZIP: txt | json | both.", {"txt", "json", "both"})},

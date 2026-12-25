@@ -202,6 +202,16 @@ AiToolCatalogValidation AiToolCatalog::validateInvocation(const QString &toolNam
     const QJsonObject def = mDefByName.value(toolName);
     const QJsonObject schema = def.value(QStringLiteral("inputSchema")).toObject();
 
+    // 0. Unknown top-level argument diagnostics with Levenshtein suggestions
+    const AiAgentService::AiUnknownArgsValidation uCheck =
+        AiAgentService::validateTopLevelArguments(toolName, res.normalizedArgs, schema);
+    if (!uCheck.ok) {
+        res.ok = false;
+        res.denialCode = QStringLiteral("unknown_argument");
+        res.error = uCheck.error;
+        return res;
+    }
+
     // 1. Required fields check
     for (const QJsonValue &rv : schema.value(QStringLiteral("required")).toArray()) {
         const QString reqKey = rv.toString();

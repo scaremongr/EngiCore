@@ -176,7 +176,7 @@ namespace AiDwgCore.Builder.Macros
 
             var pos = PrimitiveBuilder.ParseXYZ(spec["pos"] ?? spec["origin"] ?? spec["insert_point"]);
             string title = (spec.Value<string>("title") ?? "").Trim();
-            double scale = Math.Max(0.1, spec.Value<double?>("scale") ?? effScale);
+            double scale = Math.Max(0.1, GostStandards.ParseScaleDenominator(spec["scale"], effScale));
 
             // Column headers & widths (in paper mm, scaled by effScale unless raw_units=true)
             bool rawUnits = spec.Value<bool?>("raw_units") ?? false;

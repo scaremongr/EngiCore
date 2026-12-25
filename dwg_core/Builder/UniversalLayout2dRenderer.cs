@@ -37,7 +37,7 @@ namespace AiDwgCore.Builder
             var effProfile = scene["standard_profile"] != null
                 ? Core.DrawingStandardProfile.ResolveFromToken(scene["standard_profile"])
                 : profile;
-            double scale = Math.Max(0.1, scene.Value<double?>("scale_denom") ?? defaultScale);
+            double scale = Math.Max(0.1, GostStandards.ParseScaleDenominator(scene["scale_denom"] ?? scene["scale"], defaultScale));
             var textStyle = GostStandards.EnsureGostTextStyle(doc);
             var dimStyle = GostStandards.EnsureDimStyleForProfile(doc, effProfile, scale);
 

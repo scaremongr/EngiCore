@@ -55,7 +55,7 @@ namespace AiDwgCore.Builder.Macros
             var created = new List<Entity>();
             if (doc == null || targetBlock == null || spec == null) return created;
 
-            double scale = Math.Max(1.0, spec.Value<double?>("scale") ?? modelScale);
+            double scale = Math.Max(1.0, GostStandards.ParseScaleDenominator(spec["scale"], modelScale));
             GostStandards.EnsureStandardSpdsLayers(doc);
 
             void Emit(Entity e)
