@@ -455,7 +455,7 @@ if(AICORE_BUILD_TESTS)
         target_compile_definitions(AiCoreTests PRIVATE AICORE_HAS_UI=1)
     endif()
     if(MSVC)
-        target_compile_options(AiCoreTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
+        target_compile_options(AiCoreTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj /Od /Zm200)
     endif()
     add_test(NAME AiCoreStandaloneTests COMMAND AiCoreTests -v1 -o -,txt)
 
