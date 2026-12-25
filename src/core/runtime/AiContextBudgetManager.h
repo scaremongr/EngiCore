@@ -1,6 +1,7 @@
 #ifndef AICONTEXTBUDGETMANAGER_H
 #define AICONTEXTBUDGETMANAGER_H
 
+#include "AiContextCompactor.h"
 #include "AiCore_global.h"
 #include "contracts/AiCoreContracts.h"
 
@@ -41,6 +42,7 @@ struct AICORE_EXPORT AiWorkingContextDigest {
     QStringList invalidatedLocatorReasons;
     QStringList openQuestions;
     QString latestUserCorrection;
+    AiEngineeringFactsLedger factsLedger;
     QJsonArray recentMessages;
 
     QString toSummaryBlock() const;

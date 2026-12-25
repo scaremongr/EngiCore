@@ -6,9 +6,11 @@
 #include "runtime/AiSpecialistDelegator.h"
 
 #include <QDateTime>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include <QThread>
 #include <QUuid>
 
@@ -101,6 +103,29 @@ AiAgentRunner::AiAgentRunner(const AiRunContext &runCtx,
     if (mConfig.readOnlyAttachments) {
         mActiveGroups.remove(QStringLiteral("dwg_edit"));
     }
+    ensureSessionSpillDir();
+}
+
+QString AiAgentRunner::ensureSessionSpillDir()
+{
+    if (!mConfig.sessionSpillDir.trimmed().isEmpty()) {
+        if (mRunCtx.accessContext.sessionSpillDir.trimmed().isEmpty()) {
+            mRunCtx.accessContext.sessionSpillDir = mConfig.sessionSpillDir.trimmed();
+        }
+        return mConfig.sessionSpillDir.trimmed();
+    }
+    if (!mRunCtx.accessContext.sessionSpillDir.trimmed().isEmpty()) {
+        return mRunCtx.accessContext.sessionSpillDir.trimmed();
+    }
+    QString safeRunId = mRunCtx.runId;
+    safeRunId.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9_-]")), QStringLiteral("_"));
+    safeRunId = safeRunId.left(64);
+    if (safeRunId.isEmpty()) {
+        safeRunId = QUuid::createUuid().toString(QUuid::Id128).left(12);
+    }
+    const QString dirPath = QDir(QDir::tempPath()).filePath(QStringLiteral("aicore_spills/%1").arg(safeRunId));
+    mRunCtx.accessContext.sessionSpillDir = dirPath;
+    return dirPath;
 }
 
 QString AiAgentRunner::stateToString(AiAgentRunState state)
@@ -1218,7 +1243,7 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
                 AiSpecialistTaskRequest specReq;
                 specReq.role = role;
                 specReq.prompt = tc.arguments.value(QStringLiteral("prompt")).toString();
-                specReq.delegationDepth = tc.arguments.value(QStringLiteral("delegation_depth")).toInt(0);
+                specReq.delegationDepth = qMax(mConfig.delegationDepth, tc.arguments.value(QStringLiteral("delegation_depth")).toInt(0));
                 for (const QJsonValue &dv : tc.arguments.value(QStringLiteral("allowed_docs")).toArray()) {
                     AiDocumentRef ref;
                     if (dv.isObject()) {
@@ -1242,6 +1267,103 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
                     {QStringLiteral("error"), prop.error},
                     {QStringLiteral("result"), prop.toJson()}
                 };
+            } else if (tc.name == QLatin1String("delegate_engineering_task")) {
+                AiToolCatalogValidation catVal = mCatalog
+                    ? mCatalog->validateInvocation(tc.name, tc.arguments, mConfig.toolScope, mActiveGroups)
+                    : AiToolCatalogValidation{true, QString(), QString(), normArgs, {}};
+                if (!catVal.ok && catVal.denialCode == QLatin1String("tool_not_active_in_run")) {
+                    tryAutoActivateGroups(tc, catVal, stepId);
+                }
+                if (!catVal.normalizedArgs.isEmpty()) {
+                    normArgs = catVal.normalizedArgs;
+                }
+                if (!catVal.ok) {
+                    rawToolResult = QJsonObject{
+                        {QStringLiteral("ok"), false},
+                        {QStringLiteral("denied"), true},
+                        {QStringLiteral("denial_code"), catVal.denialCode},
+                        {QStringLiteral("error"), catVal.error}
+                    };
+                } else {
+                    AiToolExecutionContext effCtx = mRunCtx.accessContext;
+                    effCtx.channel = mRunCtx.channel;
+                    effCtx.enforceChannelAllowlist = true;
+                    const AiToolAccessDecision accessDec = mDeps.toolService
+                        ? mDeps.toolService->evaluateToolAccess(tc.name, normArgs, effCtx)
+                        : AiToolAccessDecision{true};
+                    if (mDeps.toolService && !accessDec.allowed) {
+                        rawToolResult = AiToolAccessPolicy::makeDeniedResponse(accessDec);
+                    } else if (mConfig.delegationDepth >= 1) {
+                        rawToolResult = QJsonObject{
+                            {QStringLiteral("ok"), false},
+                            {QStringLiteral("denied"), true},
+                            {QStringLiteral("denial_code"), QStringLiteral("recursive_delegation_forbidden")},
+                            {QStringLiteral("error"), QStringLiteral("Повторное делегирование субагенту запрещено (depth=%1).").arg(mConfig.delegationDepth)}
+                        };
+                    } else {
+                        AiSpecialistTaskRequest specReq;
+                        specReq.domainNeutral = true;
+                        specReq.allowWrites = normArgs.value(QStringLiteral("allow_writes")).toBool(false);
+                        specReq.taskTitle = normArgs.value(QStringLiteral("title")).toString().trimmed();
+                        specReq.prompt = normArgs.value(QStringLiteral("task")).toString().trimmed();
+                        specReq.delegationDepth = mConfig.delegationDepth;
+                        specReq.hasParentAccessContext = true;
+                        specReq.parentAccessContext = mRunCtx.accessContext;
+                        specReq.allowedReadRoots = mRunCtx.accessContext.fileBoundary.allowedReadRoots;
+                        specReq.allowedWriteRoots = mRunCtx.accessContext.fileBoundary.allowedWriteRoots;
+                        specReq.workspaceOutputRoot = mRunCtx.accessContext.fileBoundary.workspaceOutputRoot;
+                        specReq.workspaceOverlay = mDeps.workspaceOverlay;
+                        specReq.contextWindowTokens = qBound(15000, normArgs.value(QStringLiteral("context_window_tokens")).toInt(24000), 35000);
+                        specReq.maxStepsOverride = qBound(2, normArgs.value(QStringLiteral("max_steps")).toInt(6), 12);
+                        specReq.profile = mConfig.profile;
+                        specReq.cancelToken = mRunCtx.cancelToken;
+                        specReq.budgetSlice.maxModelRequests = qBound(2, specReq.maxStepsOverride, 12);
+                        specReq.budgetSlice.maxToolCalls = qBound(4, specReq.maxStepsOverride * 3, 24);
+                        for (const QJsonValue &gv : normArgs.value(QStringLiteral("tool_groups")).toArray()) {
+                            const QString g = gv.toString().trimmed();
+                            if (!g.isEmpty()) specReq.allowedToolGroups.append(g);
+                        }
+                        for (const QJsonValue &fv : normArgs.value(QStringLiteral("allowed_files")).toArray()) {
+                            AiDocumentRef ref;
+                            if (fv.isObject()) {
+                                const QJsonObject fobj = fv.toObject();
+                                ref.logicalId = fobj.value(QStringLiteral("logical_id")).toString();
+                                ref.displayPath = fobj.value(QStringLiteral("path")).toString();
+                                ref.revision = fobj.value(QStringLiteral("revision")).toString();
+                            } else {
+                                ref.displayPath = fv.toString().trimmed();
+                                ref.logicalId = ref.displayPath;
+                            }
+                            if (!ref.logicalId.isEmpty() || !ref.displayPath.isEmpty()) {
+                                specReq.allowedDocRefs.append(ref);
+                            }
+                        }
+                        const AiSpecialistProposal prop = delegateToSpecialist(
+                            specReq, mDeps.subagentTransport ? mDeps.subagentTransport : mDeps.transport);
+                        for (const QString &ap : prop.producedArtifacts) {
+                            if (!ap.isEmpty() && !mProducedArtifacts.contains(ap)) {
+                                mProducedArtifacts.append(ap);
+                            }
+                        }
+                        emitEvent(QStringLiteral("specialist_delegated"), stepId, QJsonObject{
+                            {QStringLiteral("title"), specReq.taskTitle},
+                            {QStringLiteral("allow_writes"), specReq.allowWrites},
+                            {QStringLiteral("ok"), prop.ok},
+                            {QStringLiteral("denied"), prop.denied},
+                            {QStringLiteral("denial_code"), prop.denialCode},
+                            {QStringLiteral("produced_artifacts"), QJsonArray::fromStringList(prop.producedArtifacts)},
+                            {QStringLiteral("used_requests"), prop.usedRequests},
+                            {QStringLiteral("used_tool_calls"), prop.usedToolCalls}
+                        });
+                        rawToolResult = QJsonObject{
+                            {QStringLiteral("ok"), prop.ok},
+                            {QStringLiteral("denied"), prop.denied},
+                            {QStringLiteral("denial_code"), prop.denialCode},
+                            {QStringLiteral("error"), prop.error},
+                            {QStringLiteral("result"), prop.toJson()}
+                        };
+                    }
+                }
             } else {
                 AiToolCatalogValidation catVal = mCatalog
                     ? mCatalog->validateInvocation(tc.name, tc.arguments, mConfig.toolScope, mActiveGroups)
@@ -1596,14 +1718,19 @@ void AiAgentRunner::finishExecutedToolRecord(const AiToolCall &tc,
     // QUOTA03: compact verbose CAD/twin tool results for history; direct tool payloads stay full.
     serializedStr = AiContextCompactor::compactToolResultForHistory(tc.name, serializedStr, 32000);
     if (serializedStr.size() > 48000) {
-        const QJsonObject truncatedEnvelope{
-            {QStringLiteral("ok"), rec.ok},
-            {QStringLiteral("_untrusted_tool_data"), true},
-            {QStringLiteral("truncated"), true},
-            {QStringLiteral("original_chars"), serializedStr.size()},
-            {QStringLiteral("preview"), serializedStr.left(44000)}
-        };
-        serializedStr = QString::fromUtf8(QJsonDocument(truncatedEnvelope).toJson(QJsonDocument::Compact));
+        const AiToolSpillResult sp = AiContextCompactor::spillOversizedToolResult(
+            tc.name, serializedStr, 44000, ensureSessionSpillDir(), tc.id);
+        if (!sp.spillId.isEmpty() && !mWorkingDigest.factsLedger.spillIds.contains(sp.spillId)) {
+            mWorkingDigest.factsLedger.spillIds.append(sp.spillId);
+        }
+        const QJsonDocument spDoc = QJsonDocument::fromJson(sp.contentForHistory.toUtf8());
+        if (spDoc.isObject()) {
+            QJsonObject spObj = spDoc.object();
+            spObj.insert(QStringLiteral("_untrusted_tool_data"), true);
+            serializedStr = QString::fromUtf8(QJsonDocument(spObj).toJson(QJsonDocument::Compact));
+        } else {
+            serializedStr = sp.contentForHistory;
+        }
     }
     mMessages.append(QJsonObject{
         {QStringLiteral("role"), QStringLiteral("tool")},
@@ -1631,7 +1758,8 @@ bool AiAgentRunner::tryExecuteParallelReadBatch(const QList<AiToolCall> &calls, 
         if (tc.name == QLatin1String("ask_user_options") ||
             tc.name == QLatin1String("enable_tool_group") ||
             tc.name == QLatin1String("request_tool_group") ||
-            tc.name == QLatin1String("delegate_specialist")) {
+            tc.name == QLatin1String("delegate_specialist") ||
+            tc.name == QLatin1String("delegate_engineering_task")) {
             return false;
         }
         AiToolCatalogValidation catVal = mCatalog

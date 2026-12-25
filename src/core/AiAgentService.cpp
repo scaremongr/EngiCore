@@ -397,6 +397,8 @@ QSet<QString> mergedProgressiveCoreTools(const QList<IAiToolProvider *> &provide
 {
     QSet<QString> core = {
         QStringLiteral("enable_tool_group"),
+        QStringLiteral("read_spilled_tool_output"),
+        QStringLiteral("delegate_engineering_task"),
         QStringLiteral("get_context"),
         QStringLiteral("get_domain_guide"),
         QStringLiteral("read_document_content"),
@@ -4211,6 +4213,80 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         // Built-in universal AiCore tools
         if (toolName == QLatin1String("get_context")) return toolGetContext(arguments);
         if (toolName == QLatin1String("get_domain_guide")) return toolGetDomainGuide(arguments);
+        if (toolName == QLatin1String("read_spilled_tool_output")) {
+            const QString spillId = arguments.value(QStringLiteral("spill_id")).toString().trimmed();
+            static const QRegularExpression validSpillIdRe(QStringLiteral("^[A-Za-z0-9_-]{1,100}$"));
+            if (!validSpillIdRe.match(spillId).hasMatch()) {
+                return makeError(QStringLiteral(
+                    "Некорректный spill_id '%1'. Разрешены только символы [A-Za-z0-9_-], длина 1..100.").arg(spillId));
+            }
+            const QString spillDirRaw = arguments.value(QStringLiteral("_spill_dir")).toString().trimmed();
+            if (spillDirRaw.isEmpty()) {
+                return makeError(QStringLiteral(
+                    "Каталог spill-файлов текущей сессии не настроен (sessionSpillDir пуст)."));
+            }
+            const QFileInfo dirFi(spillDirRaw);
+            if (!dirFi.exists() || !dirFi.isDir()) {
+                return makeError(QStringLiteral(
+                    "Каталог spill-файлов текущей сессии не существует."));
+            }
+            const QString canonDir = dirFi.canonicalFilePath();
+            if (canonDir.isEmpty()) {
+                return makeError(QStringLiteral("Не удалось определить канонический путь каталога spill-файлов."));
+            }
+            const QString candidate = QDir(canonDir).filePath(spillId + QStringLiteral(".txt"));
+            const QFileInfo fileFi(candidate);
+            if (!fileFi.exists()) {
+                return makeError(QStringLiteral("Spill-файл с идентификатором '%1' не найден в текущей сессии.").arg(spillId));
+            }
+            if (fileFi.isSymLink()) {
+                return makeError(QStringLiteral("Доступ к символической ссылке в каталоге spill-файлов запрещён."));
+            }
+            const QString canonFile = fileFi.canonicalFilePath();
+            const QString canonPrefix = canonDir.endsWith(QLatin1Char('/')) ? canonDir : (canonDir + QLatin1Char('/'));
+            if (canonFile.isEmpty() || !canonFile.startsWith(canonPrefix,
+#ifdef Q_OS_WIN
+                                                              Qt::CaseInsensitive
+#else
+                                                              Qt::CaseSensitive
+#endif
+                                                              )) {
+                return makeError(QStringLiteral("Доступ за пределы каталога spill-файлов текущей сессии запрещён."));
+            }
+            QFile f(canonFile);
+            if (!f.open(QIODevice::ReadOnly)) {
+                return makeError(QStringLiteral("Не удалось открыть spill-файл '%1': %2").arg(spillId, f.errorString()));
+            }
+            const QString fullText = QString::fromUtf8(f.readAll());
+            f.close();
+
+            const int totalChars = fullText.size();
+            int offset = qMax(0, arguments.value(QStringLiteral("offset_chars")).toInt(0));
+            const int maxChars = qBound(256, arguments.value(QStringLiteral("max_chars")).toInt(12000), 40000);
+            if (offset > totalChars) offset = totalChars;
+            if (offset > 0 && offset < totalChars && fullText.at(offset).isLowSurrogate()) {
+                --offset;
+            }
+            int end = qMin(totalChars, offset + maxChars);
+            if (end > offset && end < totalChars && fullText.at(end - 1).isHighSurrogate()) {
+                --end;
+            }
+            const QString chunk = fullText.mid(offset, end - offset);
+            const bool hasMore = end < totalChars;
+            return makeOk(QJsonObject{
+                {QStringLiteral("spill_id"), spillId},
+                {QStringLiteral("total_chars"), totalChars},
+                {QStringLiteral("offset_chars"), offset},
+                {QStringLiteral("returned_chars"), chunk.size()},
+                {QStringLiteral("has_more"), hasMore},
+                {QStringLiteral("next_offset_chars"), hasMore ? end : totalChars},
+                {QStringLiteral("content"), chunk}
+            });
+        }
+        if (toolName == QLatin1String("delegate_engineering_task")) {
+            return makeError(QStringLiteral(
+                "Инструмент delegate_engineering_task должен исполняться через AiAgentRunner с активным транспортом модели."));
+        }
         if (toolName == QLatin1String("parse_expertise_remarks")) return AiCadOfficeEngine::parseExpertiseRemarks(arguments);
         if (toolName == QLatin1String("build_expertise_response_docx")) return AiCadOfficeEngine::buildExpertiseResponseDocx(arguments);
         if (toolName == QLatin1String("web_search")) return AiWebTools::webSearch(arguments);

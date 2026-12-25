@@ -272,6 +272,9 @@ AiToolExecutionContext AiToolExecutionContext::intersectWith(const AiToolExecuti
     if (out.trustedAllowedFolders.isEmpty() && !policyFloor.trustedAllowedFolders.isEmpty()) {
         out.trustedAllowedFolders = policyFloor.trustedAllowedFolders;
     }
+    if (out.sessionSpillDir.isEmpty() && !policyFloor.sessionSpillDir.isEmpty()) {
+        out.sessionSpillDir = policyFloor.sessionSpillDir;
+    }
     return out;
 }
 
@@ -298,6 +301,8 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("get_domain_guide", "context", E::ReadInput, false, true, "Static domain glossary and guides");
         list << makeDesc("enable_tool_group", "context", E::None, false, true, "Expand progressive tool group visibility");
         list << makeDesc("request_tool_group", "context", E::None, false, true, "Alias of enable_tool_group: activate specialized tool groups such as cad_utilities");
+        list << makeDesc("read_spilled_tool_output", "core", E::ReadInput, false, true, "Read a paged chunk of a spilled tool output from the current session");
+        list << makeDesc("delegate_engineering_task", "runtime", E::ReadInput, false, false, "Delegate a bounded domain-neutral engineering sub-task to an isolated sub-agent");
         list << makeDesc("list_attached_folder", "context", E::ReadInput, false, true, "List files inside caller-attached folders");
         list << makeDesc("ask_user_options", "ui", E::UiInteraction, false, true, "Present structured choice UI to user");
 
@@ -615,6 +620,17 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
 {
     const AiToolDescriptor desc = descriptorForTool(toolName, registeredToolDefs);
     AiToolEffects eff = desc.baseEffects;
+
+    if (toolName == QLatin1String("read_spilled_tool_output")) {
+        return AiToolEffect::ReadInput;
+    }
+
+    if (toolName == QLatin1String("delegate_engineering_task")) {
+        if (normalizedArgs.value(QStringLiteral("allow_writes")).toBool(false)) {
+            return AiToolEffect::ReadInput | AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
+        }
+        return AiToolEffect::ReadInput;
+    }
 
     if (toolName == QLatin1String("manage_schedule")) {
         bool validAction = false;
@@ -974,6 +990,9 @@ AiToolAccessDecision AiToolAccessPolicy::evaluate(const QString &toolName,
         }
         if (!ctx.continuedFromDraft.isEmpty()) {
             eff.insert(QStringLiteral("_continued_from_draft"), ctx.continuedFromDraft);
+        }
+        if (!ctx.sessionSpillDir.isEmpty()) {
+            eff.insert(QStringLiteral("_spill_dir"), ctx.sessionSpillDir);
         }
         return eff;
     };

@@ -1,5 +1,6 @@
 #include "AiAgentService.h"
 #include "AiCliSubscriptionBackend.h"
+#include "AiContextCompactor.h"
 #include "AiDomainGuide.h"
 #include "AiDwgEngine.h"
 #include "AiEvalEngine.h"
@@ -8,9 +9,11 @@
 #include "artifacts/AiDraftTransaction.h"
 #include "artifacts/AiWorkspaceOverlay.h"
 #include "runtime/AiAgentRunner.h"
+#include "runtime/AiContextBudgetManager.h"
 #include "runtime/AiEditSelfVerificationGate.h"
 #include "runtime/AiModelTransport.h"
 #include "runtime/AiRunContext.h"
+#include "runtime/AiSpecialistDelegator.h"
 #include "runtime/AiToolCatalog.h"
 
 #include <QCoreApplication>
@@ -159,6 +162,9 @@ private slots:
     void testW305VerificationLedgerSelfHealingAndCorrectiveTurn();
     void testW305HonestLoopGuardMultiFileAuditAndDistinctErrors();
     void testW305EvalEngineUnifiedCoreRunnerExecutionAndCancellation();
+    void testW306EngineeringFactsLedgerCompactionAndJsonLocators();
+    void testW306SpilledToolOutputSessionConfinementAndPaging();
+    void testW306DelegateEngineeringTaskWriteIsolationBudgetAndRecursion();
 };
 
 void tst_AiWave3Aci::testW301BuildParityAndRepoListsValid()
@@ -1928,6 +1934,493 @@ void tst_AiWave3Aci::testW305EvalEngineUnifiedCoreRunnerExecutionAndCancellation
         QVERIFY(hangTr->cancelled);
         QVERIFY(!eval.isRunning());
         QObject::disconnect(conn);
+    }
+}
+
+void tst_AiWave3Aci::testW306EngineeringFactsLedgerCompactionAndJsonLocators()
+{
+    QJsonArray msgs;
+    msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("system")},
+                            {QStringLiteral("content"), QStringLiteral("System prompt.")}});
+    msgs.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                            {QStringLiteral("content"), QStringLiteral("Проанализируй чертёж, Excel и Word и сохрани все факты.")}});
+    msgs.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("assistant")},
+        {QStringLiteral("content"), QStringLiteral("Проверяю файлы.")},
+        {QStringLiteral("tool_calls"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("c1")},
+                        {QStringLiteral("type"), QStringLiteral("function")},
+                        {QStringLiteral("function"), QJsonObject{
+                            {QStringLiteral("name"), QStringLiteral("inspect_dwg")},
+                            {QStringLiteral("arguments"), QStringLiteral("{\"file_path\":\"/proj/plan.dwg\"}")}
+                        }}}
+        }}
+    });
+    const QJsonObject dwgPayload{
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("result"), QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("/proj/plan.dwg")},
+            {QStringLiteral("sha256"), QStringLiteral("abcdef0123456789abcdef0123456789")},
+            {QStringLiteral("insunits"), QStringLiteral("Millimeters")},
+            {QStringLiteral("axes"), QJsonArray{QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("А"), QStringLiteral("Б")}},
+            {QStringLiteral("model_extents"), QJsonArray{0, 0, 12000, 9000}},
+            {QStringLiteral("handle"), QStringLiteral("1A4")},
+            {QStringLiteral("handles"), QJsonArray{QStringLiteral("2B8"), QStringLiteral("3C9")}},
+            {QStringLiteral("GlobalId"), QStringLiteral("2O2Fr$t4X7Zf8NOew3FLOH")},
+            {QStringLiteral("spill_id"), QStringLiteral("inspect_dwg_c1")}
+        }}
+    };
+    msgs.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("tool")},
+        {QStringLiteral("tool_call_id"), QStringLiteral("c1")},
+        {QStringLiteral("name"), QStringLiteral("inspect_dwg")},
+        {QStringLiteral("content"), QString::fromUtf8(QJsonDocument(dwgPayload).toJson(QJsonDocument::Compact))}
+    });
+    const QJsonObject officePayload{
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("result"), QJsonObject{
+            {QStringLiteral("sheets"), QJsonArray{
+                QJsonObject{{QStringLiteral("name"), QStringLiteral("Спецификация")},
+                            {QStringLiteral("range"), QStringLiteral("A1:F42")}}
+            }},
+            {QStringLiteral("tables"), QJsonArray{
+                QJsonObject{{QStringLiteral("index"), 2}, {QStringLiteral("title"), QStringLiteral("Нагрузки")}}
+            }},
+            {QStringLiteral("constants"), QJsonObject{
+                {QStringLiteral("P_total"), QStringLiteral("42.5 kW")},
+                {QStringLiteral("I_calc"), QStringLiteral("64.6 A")}
+            }}
+        }}
+    };
+    msgs.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("assistant")},
+        {QStringLiteral("content"), QStringLiteral("Проверяю Excel и Word.")},
+        {QStringLiteral("tool_calls"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("c2")},
+                        {QStringLiteral("type"), QStringLiteral("function")},
+                        {QStringLiteral("function"), QJsonObject{
+                            {QStringLiteral("name"), QStringLiteral("inspect_excel_structure")},
+                            {QStringLiteral("arguments"), QStringLiteral("{\"file_path\":\"/proj/spec.xlsx\"}")}
+                        }}}
+        }}
+    });
+    msgs.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("tool")},
+        {QStringLiteral("tool_call_id"), QStringLiteral("c2")},
+        {QStringLiteral("name"), QStringLiteral("inspect_excel_structure")},
+        {QStringLiteral("content"), QString::fromUtf8(QJsonDocument(officePayload).toJson(QJsonDocument::Compact))}
+    });
+    // Tail messages to keep after compaction
+    for (int i = 0; i < 6; ++i) {
+        msgs.append(QJsonObject{
+            {QStringLiteral("role"), (i % 2 == 0) ? QStringLiteral("assistant") : QStringLiteral("user")},
+            {QStringLiteral("content"), QStringLiteral("Шаг хвоста %1: продолжение расчёта.").arg(i)}
+        });
+    }
+
+    // 1. JSON quoted handles/arrays/GlobalId extracted cleanly into locators AND factsLedger
+    AiWorkingContextDigest digest;
+    AiContextBudgetManager::updateDigestFromMessages(msgs, digest);
+    QStringList extractedHandles;
+    QStringList extractedGlobalIds;
+    for (const AiDocumentLocator &loc : digest.locators) {
+        if (!loc.handle.isEmpty()) extractedHandles << loc.handle;
+        if (!loc.ifcGlobalId.isEmpty()) extractedGlobalIds << loc.ifcGlobalId;
+    }
+    QVERIFY(extractedHandles.contains(QStringLiteral("1A4")));
+    QVERIFY(extractedHandles.contains(QStringLiteral("2B8")));
+    QVERIFY(extractedHandles.contains(QStringLiteral("3C9")));
+    QVERIFY(extractedGlobalIds.contains(QStringLiteral("2O2Fr$t4X7Zf8NOew3FLOH")));
+    QVERIFY(!digest.factsLedger.isEmpty());
+
+    auto assertLedgerFactsPresent = [](const QString &text) {
+        QVERIFY2(text.contains(QLatin1String("[ENGINEERING_FACTS_LEDGER]")), qPrintable(text));
+        QVERIFY(text.contains(QLatin1String("1A4")));
+        QVERIFY(text.contains(QLatin1String("2B8")));
+        QVERIFY(text.contains(QLatin1String("3C9")));
+        QVERIFY(text.contains(QLatin1String("2O2Fr$t4X7Zf8NOew3FLOH")));
+        QVERIFY(text.contains(QLatin1String("Millimeters")));
+        QVERIFY(text.contains(QLatin1String("12000")));
+        QVERIFY(text.contains(QStringLiteral("Спецификация!A1:F42")));
+        QVERIFY(text.contains(QStringLiteral("table[2]:Нагрузки")));
+        QVERIFY(text.contains(QLatin1String("42.5 kW")));
+        QVERIFY(text.contains(QLatin1String("64.6 A")));
+        QVERIFY(text.contains(QLatin1String("inspect_dwg_c1")));
+    };
+
+    // 2. AiContextBudgetManager::compactPreservingWorkingState preserves facts
+    const AiContextCompactionResult budgetComp =
+        AiContextBudgetManager::compactPreservingWorkingState(msgs, digest, 128000, 1000, 4, true);
+    QVERIFY(budgetComp.compacted);
+    QVERIFY(budgetComp.balancedToolPairsVerified);
+    const QString budgetSummary = budgetComp.messages.at(1).toObject().value(QStringLiteral("content")).toString();
+    assertLedgerFactsPresent(budgetSummary);
+
+    // 3. applySemanticSummary pins ledger, keeps summary prefix, and drops blanket re-read ban
+    const int splitIdx = AiContextCompactor::findSafeSplitIndex(msgs, 6);
+    QVERIFY(splitIdx > 2);
+    const QJsonArray semComp = AiContextCompactor::applySemanticSummary(
+        msgs, splitIdx, QStringLiteral("## Цель\nКраткая сводка без дублирования."));
+    const QString semText = semComp.at(1).toObject().value(QStringLiteral("content")).toString();
+    QVERIFY(semText.contains(QStringLiteral("[Сжатая инженерная сводка")));
+    QVERIFY(!semText.contains(QStringLiteral("НЕ перечитывай повторно")));
+    assertLedgerFactsPresent(semText);
+
+    // Re-compaction preserves facts from the previously pinned block
+    QJsonArray twiceMsgs = semComp;
+    for (int i = 0; i < 6; ++i) {
+        twiceMsgs.append(QJsonObject{
+            {QStringLiteral("role"), (i % 2 == 0) ? QStringLiteral("assistant") : QStringLiteral("user")},
+            {QStringLiteral("content"), QStringLiteral("Повторный ход %1").arg(i)}
+        });
+    }
+    const int split2 = AiContextCompactor::findSafeSplitIndex(twiceMsgs, 4);
+    const QJsonArray semComp2 = AiContextCompactor::applySemanticSummary(
+        twiceMsgs, split2, QStringLiteral("## Цель\nВторая сводка."));
+    assertLedgerFactsPresent(semComp2.at(1).toObject().value(QStringLiteral("content")).toString());
+
+    // 4. applyDeterministicFallbackDigest also preserves all facts
+    QJsonArray fallbackMsgs = msgs;
+    QVERIFY(AiContextCompactor::applyDeterministicFallbackDigest(fallbackMsgs, 6));
+    const QString fbText = fallbackMsgs.at(1).toObject().value(QStringLiteral("content")).toString();
+    QVERIFY(!fbText.contains(QStringLiteral("НЕ перечитывай повторно")));
+    assertLedgerFactsPresent(fbText);
+}
+
+void tst_AiWave3Aci::testW306SpilledToolOutputSessionConfinementAndPaging()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString spillDir = tmp.filePath(QStringLiteral("session_spills"));
+    QVERIFY(QDir().mkpath(spillDir));
+
+    // 1. Spill oversized payload -> emits BOTH spill_file_path and spill_id
+    const QString tailMarker = QStringLiteral("END_MARKER_VERBATIM_W306_9981");
+    QString bigPayload = QString(52000, QLatin1Char('X'));
+    bigPayload.replace(0, 18, QStringLiteral("START_MARKER_W306_"));
+    bigPayload.append(tailMarker);
+    const AiToolSpillResult sp = AiContextCompactor::spillOversizedToolResult(
+        QStringLiteral("audit_dwg"), bigPayload, 12000, spillDir, QStringLiteral("call_42"));
+    QVERIFY(sp.spilled);
+    QVERIFY(!sp.spillFilePath.isEmpty());
+    QVERIFY(!sp.spillId.isEmpty());
+    const QJsonObject spJson = QJsonDocument::fromJson(sp.contentForHistory.toUtf8()).object();
+    QCOMPARE(spJson.value(QStringLiteral("spill_id")).toString(), sp.spillId);
+    QVERIFY(!spJson.value(QStringLiteral("spill_file_path")).toString().isEmpty());
+
+    AiAgentService svc;
+    AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("w306"));
+    ctx.sessionSpillDir = spillDir;
+
+    // 2. Success paging until tail marker is recovered verbatim
+    QString reconstructed;
+    int offset = 0;
+    int pages = 0;
+    while (pages < 40) {
+        const QJsonObject r = svc.executeTool(
+            QStringLiteral("read_spilled_tool_output"),
+            QJsonObject{{QStringLiteral("spill_id"), sp.spillId},
+                        {QStringLiteral("offset_chars"), offset},
+                        {QStringLiteral("max_chars"), 2000}},
+            ctx);
+        QVERIFY2(r.value(QStringLiteral("ok")).toBool(), qPrintable(r.value(QStringLiteral("error")).toString()));
+        const QJsonObject res = r.value(QStringLiteral("result")).toObject();
+        reconstructed.append(res.value(QStringLiteral("content")).toString());
+        ++pages;
+        if (!res.value(QStringLiteral("has_more")).toBool()) break;
+        offset = res.value(QStringLiteral("next_offset_chars")).toInt();
+    }
+    QVERIFY(pages > 2);
+    QVERIFY(reconstructed.startsWith(QStringLiteral("START_MARKER_W306_")));
+    QVERIFY(reconstructed.endsWith(tailMarker));
+
+    // 3. Invalid input / path traversal / missing session dir / symlink confinement
+    for (const QString &badId : {QStringLiteral("../escape"), QStringLiteral("a/b"), QStringLiteral("foo.txt"), QStringLiteral("missing_id_123")}) {
+        const QJsonObject br = svc.executeTool(
+            QStringLiteral("read_spilled_tool_output"),
+            QJsonObject{{QStringLiteral("spill_id"), badId}},
+            ctx);
+        QVERIFY2(!br.value(QStringLiteral("ok")).toBool(), qPrintable(QStringLiteral("Expected failure for spill_id=%1").arg(badId)));
+    }
+    AiToolExecutionContext noSpillCtx = AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("w306"));
+    QVERIFY(!svc.executeTool(QStringLiteral("read_spilled_tool_output"),
+                             QJsonObject{{QStringLiteral("spill_id"), sp.spillId}}, noSpillCtx).value(QStringLiteral("ok")).toBool());
+
+#ifdef Q_OS_UNIX
+    const QString outsideSecret = tmp.filePath(QStringLiteral("secret_outside.txt"));
+    {
+        QFile sf(outsideSecret);
+        QVERIFY(sf.open(QIODevice::WriteOnly));
+        sf.write("TOP_SECRET");
+    }
+    const QString symPath = QDir(spillDir).filePath(QStringLiteral("sym_escape.txt"));
+    if (QFile::link(outsideSecret, symPath)) {
+        const QJsonObject sr = svc.executeTool(
+            QStringLiteral("read_spilled_tool_output"),
+            QJsonObject{{QStringLiteral("spill_id"), QStringLiteral("sym_escape")}},
+            ctx);
+        QVERIFY(!sr.value(QStringLiteral("ok")).toBool());
+    }
+#endif
+
+    // 4. End-to-end AiAgentRunner auto-spill + factsLedger + read_spilled_tool_output
+    const QString runnerTail = QStringLiteral("RUNNER_SPILL_TAIL_OK_7741");
+    const QString runnerBig = QString(55000, QLatin1Char('Z')) + runnerTail;
+    AiToolExecutionContext runAccess = AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("cli_headless"));
+    runAccess.sessionSpillDir = tmp.filePath(QStringLiteral("runner_spills"));
+    const AiRunContext runCtx = AiRunContext::create(QStringLiteral("cli_headless"), runAccess, QStringLiteral("w306"), QStringLiteral("w306"), QStringLiteral("w306_spill"));
+    AiAgentRunnerConfig cfg;
+    cfg.toolScope = AiToolScope::All;
+
+    QString capturedSpillId;
+    AiAgentRunnerDeps deps{&svc, nullptr};
+    deps.toolInterceptor = [&](const QString &tName, const QJsonObject &, const AiRunContext &) -> AiToolInterceptOutcome {
+        if (tName == QLatin1String("get_context")) {
+            return AiToolInterceptOutcome{true, false, {}, QJsonObject{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("result"), QJsonObject{{QStringLiteral("blob"), runnerBig}}}
+            }};
+        }
+        return AiToolInterceptOutcome{};
+    };
+
+    class DynamicSpillTransport final : public IAiModelTransport
+    {
+    public:
+        DynamicSpillTransport(QString *spillIdOut) : mSpillIdOut(spillIdOut) {}
+        bool isOffline() const override { return true; }
+        void cancel() override {}
+        void sendRequest(const AiModelRequest &req, StreamTextFn, FinishedFn onFinished) override
+        {
+            ++mTurn;
+            AiLlmResponse resp;
+            resp.ok = true;
+            if (mTurn == 1) {
+                AiToolCall tc;
+                tc.id = QStringLiteral("sp_call_1");
+                tc.name = QStringLiteral("get_context");
+                resp.toolCalls << tc;
+            } else if (mTurn == 2) {
+                // Extract spill_id emitted by AiAgentRunner into the tool message
+                for (int i = req.messages.size() - 1; i >= 0; --i) {
+                    const QJsonObject m = req.messages.at(i).toObject();
+                    if (m.value(QStringLiteral("role")).toString() == QLatin1String("tool")) {
+                        const QJsonObject o = QJsonDocument::fromJson(m.value(QStringLiteral("content")).toString().toUtf8()).object();
+                        *mSpillIdOut = o.value(QStringLiteral("spill_id")).toString();
+                        break;
+                    }
+                }
+                AiToolCall tc;
+                tc.id = QStringLiteral("sp_call_2");
+                tc.name = QStringLiteral("read_spilled_tool_output");
+                tc.arguments = QJsonObject{
+                    {QStringLiteral("spill_id"), *mSpillIdOut},
+                    {QStringLiteral("offset_chars"), 54000},
+                    {QStringLiteral("max_chars"), 4000}
+                };
+                resp.toolCalls << tc;
+            } else {
+                resp.content = req.messages.last().toObject().value(QStringLiteral("content")).toString();
+            }
+            onFinished(QStringLiteral("sp_resp_%1").arg(mTurn), resp);
+        }
+    private:
+        int mTurn = 0;
+        QString *mSpillIdOut = nullptr;
+    };
+    deps.transport = std::make_shared<DynamicSpillTransport>(&capturedSpillId);
+
+    AiAgentRunner runner(runCtx, cfg, deps);
+    runner.start(0, QStringLiteral("Test auto spill"));
+    QCOMPARE(runner.state(), AiAgentRunState::Completed);
+    QVERIFY(!capturedSpillId.isEmpty());
+    QVERIFY(runner.workingDigest().factsLedger.spillIds.contains(capturedSpillId));
+    QVERIFY(runner.finalAnswer().contains(runnerTail));
+}
+
+void tst_AiWave3Aci::testW306DelegateEngineeringTaskWriteIsolationBudgetAndRecursion()
+{
+    QTemporaryDir tmp;
+    QTemporaryDir outsideTmp;
+    QVERIFY(tmp.isValid() && outsideTmp.isValid());
+    AiAgentService svc;
+
+    // 1. Success: domain-neutral (NO project_twin.json) writing sub-agent inside Autonomous workspace bounds
+    {
+        const QString outXlsx = tmp.filePath(QStringLiteral("sub_calc.xlsx"));
+        AiToolExecutionContext parentAccess = AiToolExecutionContext::makeInteractiveChat(2 /*Autonomous*/, {tmp.path()}, false);
+        parentAccess.channel = QStringLiteral("cli_headless");
+        parentAccess.fileBoundary.enforceBoundaries = true;
+        parentAccess.fileBoundary.allowedReadRoots = {tmp.path()};
+        parentAccess.fileBoundary.allowedWriteRoots = {tmp.path()};
+        parentAccess.fileBoundary.workspaceOutputRoot = tmp.path();
+
+        const AiRunContext runCtx = AiRunContext::create(QStringLiteral("cli_headless"), parentAccess, QStringLiteral("w306"), QStringLiteral("w306"), QStringLiteral("w306_del_ok"));
+        AiAgentRunnerConfig cfg;
+        cfg.toolScope = AiToolScope::Auto;
+        cfg.readOnlyAttachments = false;
+        cfg.executionBudget.maxModelRequests = 10;
+        cfg.executionBudget.maxToolCalls = 20;
+
+        auto parentTr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            makeW305ToolTurn(QStringLiteral("d1"), QStringLiteral("delegate_engineering_task"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("Create calculation sheet")},
+                {QStringLiteral("task"), QStringLiteral("Build Excel table")},
+                {QStringLiteral("allow_writes"), true},
+                {QStringLiteral("context_window_tokens"), 20000},
+                {QStringLiteral("max_steps"), 4},
+                {QStringLiteral("tool_groups"), QJsonArray{QStringLiteral("excel")}}
+            }),
+            makeW305TextTurn(QStringLiteral("Sub-agent finished."))
+        });
+        auto childTr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            makeW305ToolTurn(QStringLiteral("ch1"), QStringLiteral("build_excel_pro"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("Calc")},
+                {QStringLiteral("output_path"), outXlsx},
+                {QStringLiteral("sheets"), QJsonArray{
+                    QJsonObject{{QStringLiteral("name"), QStringLiteral("Calc")},
+                                {QStringLiteral("headers"), QJsonArray{QStringLiteral("Item"), QStringLiteral("Value")}},
+                                {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("P"), 42.5}}}}
+                }}
+            }),
+            makeW305TextTurn(QStringLiteral("{\"summary\":\"Created sub_calc.xlsx\",\"findings_count\":1}"))
+        });
+
+        AiAgentRunnerDeps deps{&svc, parentTr};
+        deps.subagentTransport = childTr;
+        AiAgentRunner runner(runCtx, cfg, deps);
+        runner.start(0, QStringLiteral("Delegate workbook build"));
+
+        QCOMPARE(runner.state(), AiAgentRunState::Completed);
+        QVERIFY2(QFileInfo::exists(outXlsx), qPrintable(QStringLiteral("Expected sub-agent xlsx at %1").arg(outXlsx)));
+        QCOMPARE(runner.toolTrace().size(), 1);
+        const QJsonObject delRes = runner.toolTrace().first().result;
+        QVERIFY(delRes.value(QStringLiteral("writes_allowed")).toBool());
+        QVERIFY(delRes.value(QStringLiteral("produced_artifacts")).toArray().size() >= 1);
+        // Budget reflects child usage (child made 2 model requests + 1 tool call)
+        QVERIFY(runner.executionBudget().usedModelRequests >= 2);
+        QVERIFY(runner.executionBudget().usedToolCalls >= 1);
+        // Domain-neutral prompt does not require project_twin.json
+        const QString childSys = childTr->recordedRequests().first().messages.first().toObject().value(QStringLiteral("content")).toString();
+        QVERIFY(childSys.contains(QStringLiteral("Не предполагай конкретную отрасль")));
+    }
+
+    // 2. PlanStaging overlay: child writes are staged in overlay without touching disk before applyAllToDisk
+    {
+        const QString stagedXlsx = tmp.filePath(QStringLiteral("staged_sub.xlsx"));
+        AiWorkspaceOverlay overlay;
+        overlay.configure(AiWorkspaceOverlayMode::PlanStaging, {tmp.path()});
+        AiToolExecutionContext parentAccess = AiToolExecutionContext::makeInteractiveChat(0 /*PlanStaging*/, {tmp.path()}, false);
+        parentAccess.channel = QStringLiteral("cli_headless");
+        parentAccess.fileBoundary.enforceBoundaries = true;
+        parentAccess.fileBoundary.allowedReadRoots = {tmp.path()};
+        parentAccess.fileBoundary.allowedWriteRoots = {tmp.path()};
+        parentAccess.fileBoundary.workspaceOutputRoot = tmp.path();
+
+        const AiRunContext runCtx = AiRunContext::create(QStringLiteral("cli_headless"), parentAccess, QStringLiteral("w306"), QStringLiteral("w306"), QStringLiteral("w306_del_plan"));
+        AiAgentRunnerConfig cfg;
+        cfg.toolScope = AiToolScope::Auto;
+        cfg.readOnlyAttachments = false;
+
+        auto parentTr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            makeW305ToolTurn(QStringLiteral("dp1"), QStringLiteral("delegate_engineering_task"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("Staged workbook")},
+                {QStringLiteral("task"), QStringLiteral("Stage Excel workbook")},
+                {QStringLiteral("allow_writes"), true},
+                {QStringLiteral("tool_groups"), QJsonArray{QStringLiteral("excel")}}
+            }),
+            makeW305TextTurn(QStringLiteral("Staged."))
+        });
+        auto childTr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            makeW305ToolTurn(QStringLiteral("cs1"), QStringLiteral("build_excel_pro"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("Staged")},
+                {QStringLiteral("output_path"), stagedXlsx},
+                {QStringLiteral("sheets"), QJsonArray{
+                    QJsonObject{{QStringLiteral("name"), QStringLiteral("S")},
+                                {QStringLiteral("headers"), QJsonArray{QStringLiteral("A")}},
+                                {QStringLiteral("rows"), QJsonArray{QJsonArray{1}}}}
+                }}
+            }),
+            makeW305TextTurn(QStringLiteral("Staged ok."))
+        });
+
+        AiAgentRunnerDeps deps{&svc, parentTr};
+        deps.workspaceOverlay = &overlay;
+        deps.subagentTransport = childTr;
+        AiAgentRunner runner(runCtx, cfg, deps);
+        runner.start(0, QStringLiteral("Delegate staged build"));
+
+        QCOMPARE(runner.state(), AiAgentRunState::Completed);
+        QVERIFY(!QFileInfo::exists(stagedXlsx));
+        QString applyErr;
+        QVERIFY2(overlay.applyAllToDisk(&applyErr), qPrintable(applyErr));
+        QVERIFY(QFileInfo::exists(stagedXlsx));
+    }
+
+    // 3. Invalid / security cases: read-only parent denies allow_writes; outside write blocked; recursion blocked
+    {
+        // 3a. Read-only parent denies allow_writes=true
+        AiToolExecutionContext roAccess = AiToolExecutionContext::makeReadOnly(QStringLiteral("cli_headless"), false);
+        const AiRunContext roCtx = AiRunContext::create(QStringLiteral("cli_headless"), roAccess, QStringLiteral("w306"), QStringLiteral("w306"), QStringLiteral("w306_del_ro"));
+        AiAgentRunnerConfig roCfg;
+        roCfg.toolScope = AiToolScope::Auto;
+        roCfg.readOnlyAttachments = true;
+        auto roTr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            makeW305ToolTurn(QStringLiteral("ro1"), QStringLiteral("delegate_engineering_task"), QJsonObject{
+                {QStringLiteral("task"), QStringLiteral("Try write under RO parent")},
+                {QStringLiteral("allow_writes"), true}
+            }),
+            makeW305TextTurn(QStringLiteral("Denied as expected."))
+        });
+        AiAgentRunnerDeps roDeps{&svc, roTr};
+        AiAgentRunner roRunner(roCtx, roCfg, roDeps);
+        roRunner.start(0, QStringLiteral("Try write"));
+        QCOMPARE(roRunner.toolTrace().size(), 1);
+        QVERIFY(roRunner.toolTrace().first().denied);
+        QCOMPARE(roRunner.toolTrace().first().denialCode, QStringLiteral("local_export_forbidden"));
+
+        // 3b. Child attempting write outside workspace root is blocked by AiFileBoundaryPolicy
+        const QString outsideXlsx = outsideTmp.filePath(QStringLiteral("escape.xlsx"));
+        AiToolExecutionContext rwAccess = AiToolExecutionContext::makeInteractiveChat(2 /*Autonomous*/, {tmp.path()}, false);
+        rwAccess.channel = QStringLiteral("cli_headless");
+        rwAccess.fileBoundary.enforceBoundaries = true;
+        rwAccess.fileBoundary.allowedReadRoots = {tmp.path()};
+        rwAccess.fileBoundary.allowedWriteRoots = {tmp.path()};
+        rwAccess.fileBoundary.workspaceOutputRoot = tmp.path();
+
+        AiSpecialistTaskRequest escReq;
+        escReq.domainNeutral = true;
+        escReq.allowWrites = true;
+        escReq.prompt = QStringLiteral("Escape workspace");
+        escReq.hasParentAccessContext = true;
+        escReq.parentAccessContext = rwAccess;
+        escReq.allowedReadRoots = {tmp.path()};
+        escReq.allowedWriteRoots = {tmp.path()};
+        escReq.workspaceOutputRoot = tmp.path();
+        escReq.allowedToolGroups = {QStringLiteral("excel")};
+        auto escChildTr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            makeW305ToolTurn(QStringLiteral("e1"), QStringLiteral("build_excel_pro"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("Bad")},
+                {QStringLiteral("output_path"), outsideXlsx},
+                {QStringLiteral("sheets"), QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("S")},
+                                                                  {QStringLiteral("headers"), QJsonArray{QStringLiteral("A")}},
+                                                                  {QStringLiteral("rows"), QJsonArray{QJsonArray{1}}}}}}
+            }),
+            makeW305TextTurn(QStringLiteral("Blocked."))
+        });
+        AiExecutionBudget budget;
+        const AiSpecialistProposal escProp = AiSpecialistDelegator().runSpecialist(escReq, budget, &svc, escChildTr);
+        QVERIFY(!QFileInfo::exists(outsideXlsx));
+        QVERIFY(escProp.blockedWriteAttempts >= 1);
+
+        // 3c. Nested delegation blocked with recursive_delegation_forbidden
+        AiSpecialistTaskRequest recReq;
+        recReq.domainNeutral = true;
+        recReq.delegationDepth = 1;
+        recReq.prompt = QStringLiteral("Nested call");
+        const AiSpecialistProposal recProp = AiSpecialistDelegator().runSpecialist(recReq, budget, &svc, escChildTr);
+        QVERIFY(recProp.denied);
+        QCOMPARE(recProp.denialCode, QStringLiteral("recursive_delegation_forbidden"));
     }
 }
 

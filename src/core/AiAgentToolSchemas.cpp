@@ -1946,6 +1946,32 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"patterns", propArray("export pat: [{name, description, lines:[{angle_deg, origin:[x,y], delta:[dx,dy], dashes:[...]}]}].", itemObj())}
         }));
 
+    tools.append(makeToolDef(
+        "read_spilled_tool_output",
+        "Read a paged UTF-8 chunk of an oversized tool output saved during the current session.",
+        false, "core",
+        QJsonObject{
+            {"spill_id", propString("Identifier from the spill_id field of a truncated tool response.")},
+            {"offset_chars", propInt("0-based character offset to start reading from (default 0).")},
+            {"max_chars", propInt("Maximum characters to return, clamped to 256..40000 (default 12000).")}
+        },
+        {"spill_id"}));
+
+    tools.append(makeToolDef(
+        "delegate_engineering_task",
+        "Delegate an isolated domain-neutral engineering sub-task to a sub-agent with a clean 15k-35k context window and bounded step budget.",
+        false, "runtime",
+        QJsonObject{
+            {"task", propString("Clear self-contained engineering sub-task prompt.")},
+            {"title", propString("Short label for the delegated sub-task.")},
+            {"allow_writes", propBool("Allow writing/updating artifacts inside parent workspace bounds (default false).")},
+            {"allowed_files", propArray("Optional workspace file paths relevant to the sub-task.", itemStr())},
+            {"tool_groups", propArray("Optional tool group IDs to pre-activate for the sub-agent.", itemStr())},
+            {"max_steps", propInt("Maximum sub-agent steps, clamped to 2..12 (default 6).")},
+            {"context_window_tokens", propInt("Isolated context window tokens, clamped to 15000..35000 (default 24000).")}
+        },
+        {"task"}));
+
         return tools;
     }();
     return s_coreTools;

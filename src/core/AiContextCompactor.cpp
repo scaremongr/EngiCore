@@ -812,6 +812,7 @@ AiToolSpillResult AiContextCompactor::spillOversizedToolResult(const QString &to
 
     res.spilled = true;
     QString savedPath;
+    QString computedSpillId;
     if (!spillDir.trimmed().isEmpty()) {
         QDir dir(spillDir);
         if (dir.mkpath(QStringLiteral("."))) {
@@ -819,7 +820,12 @@ AiToolSpillResult AiContextCompactor::spillOversizedToolResult(const QString &to
             if (safeTool.isEmpty()) safeTool = QStringLiteral("tool");
             QString safeId = sanitizeSpillSegment(callId);
             if (safeId.isEmpty()) safeId = QUuid::createUuid().toString(QUuid::Id128).left(10);
-            const QString candidate = dir.filePath(QStringLiteral("%1_%2.txt").arg(safeTool, safeId));
+            computedSpillId = QStringLiteral("%1_%2").arg(safeTool, safeId).left(100);
+            while (computedSpillId.endsWith(QLatin1Char('_')) || computedSpillId.endsWith(QLatin1Char('-'))) {
+                computedSpillId.chop(1);
+            }
+            if (computedSpillId.isEmpty()) computedSpillId = QStringLiteral("spill_item");
+            const QString candidate = dir.filePath(QStringLiteral("%1.txt").arg(computedSpillId));
             QFile f(candidate);
             if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
                 const QByteArray bytes = rawContent.toUtf8();
@@ -831,8 +837,9 @@ AiToolSpillResult AiContextCompactor::spillOversizedToolResult(const QString &to
         }
     }
     res.spillFilePath = savedPath;
+    res.spillId = savedPath.isEmpty() ? QString() : computedSpillId;
 
-    const int wrapperOverhead = 450 + savedPath.size();
+    const int wrapperOverhead = 520 + savedPath.size() + res.spillId.size();
     const int rawBudget = qMax(200, maxInlineChars - wrapperOverhead);
     // When the full verbatim payload is safely persisted to spill_file_path on disk,
     // keep a compact head+tail preview (<= 10,000 raw chars, <= ~14–15K after JSON escaping)
@@ -856,14 +863,570 @@ AiToolSpillResult AiContextCompactor::spillOversizedToolResult(const QString &to
         {QStringLiteral("note"),
          savedPath.isEmpty()
              ? QStringLiteral("Результат инструмента усечён (сохранены начало и конец). Используйте offset_chars/start_page для постраничного чтения.")
-             : QStringLiteral("Результат инструмента велик и полностью сохранён на диск (spill_file_path). Ниже показаны начало и конец; при необходимости дочитайте нужный фрагмент через offset_chars/start_page.")},
+             : QStringLiteral("Результат инструмента велик и полностью сохранён для текущей сессии. Используйте read_spilled_tool_output(spill_id=\"%1\", offset_chars=..., max_chars=...) для точного чтения любого фрагмента.").arg(res.spillId)},
         {QStringLiteral("preview"), preview}
     };
     if (!savedPath.isEmpty()) {
         trimmedObj.insert(QStringLiteral("spill_file_path"), savedPath);
+        trimmedObj.insert(QStringLiteral("spill_id"), res.spillId);
     }
     res.contentForHistory = QString::fromUtf8(QJsonDocument(trimmedObj).toJson(QJsonDocument::Compact));
     return res;
+}
+
+namespace {
+
+void ledgerAppendUnique(QStringList &list, const QString &raw, int maxItems)
+{
+    const QString s = raw.trimmed();
+    if (s.isEmpty()) return;
+    if (list.contains(s)) return;
+    list.append(s);
+    while (list.size() > maxItems) {
+        list.removeFirst();
+    }
+}
+
+void ledgerUpsertFile(QList<AiEngineeringFactsLedger::ActiveFileFact> &files,
+                      const QString &path,
+                      const QString &sha256 = QString(),
+                      const QString &kind = QString())
+{
+    const QString cleanPath = path.trimmed();
+    if (cleanPath.isEmpty()) return;
+    for (AiEngineeringFactsLedger::ActiveFileFact &f : files) {
+        if (f.path.compare(cleanPath, Qt::CaseInsensitive) == 0) {
+            if (!sha256.trimmed().isEmpty()) f.sha256 = sha256.trimmed();
+            if (!kind.trimmed().isEmpty()) f.kind = kind.trimmed();
+            return;
+        }
+    }
+    AiEngineeringFactsLedger::ActiveFileFact nf;
+    nf.path = cleanPath;
+    nf.sha256 = sha256.trimmed();
+    nf.kind = kind.trimmed();
+    files.append(nf);
+    while (files.size() > 32) {
+        files.removeFirst();
+    }
+}
+
+QString formatJsonExtent(const QJsonValue &v)
+{
+    if (v.isArray()) {
+        const QJsonArray a = v.toArray();
+        if (a.size() >= 4) {
+            return QStringLiteral("[%1, %2, %3, %4]")
+                .arg(a.at(0).toDouble())
+                .arg(a.at(1).toDouble())
+                .arg(a.at(2).toDouble())
+                .arg(a.at(3).toDouble());
+        }
+    } else if (v.isString()) {
+        return v.toString().trimmed();
+    }
+    return QString();
+}
+
+void parsePinnedLedgerMarkdownBlock(const QString &text, AiEngineeringFactsLedger &ledger)
+{
+    const QString startTag = QStringLiteral("[ENGINEERING_FACTS_LEDGER]");
+    const QString endTag = QStringLiteral("[/ENGINEERING_FACTS_LEDGER]");
+    int pos = 0;
+    while ((pos = text.indexOf(startTag, pos)) >= 0) {
+        const int bodyStart = pos + startTag.size();
+        const int endPos = text.indexOf(endTag, bodyStart);
+        const QString block = (endPos >= 0 ? text.mid(bodyStart, endPos - bodyStart) : text.mid(bodyStart));
+        pos = (endPos >= 0) ? endPos + endTag.size() : text.size();
+
+        QString section;
+        const QStringList lines = block.split(QLatin1Char('\n'));
+        for (const QString &rawLine : lines) {
+            const QString line = rawLine.trimmed();
+            if (line.isEmpty()) continue;
+            if (line.startsWith(QLatin1String("Files:"))) { section = QStringLiteral("files"); continue; }
+            if (line.startsWith(QLatin1String("Axes/Datums/Units:"))) { section = QStringLiteral("axes"); continue; }
+            if (line.startsWith(QLatin1String("DWG Extents/Sheets/Layers:"))) { section = QStringLiteral("dwg"); continue; }
+            if (line.startsWith(QLatin1String("Recent Handles/GlobalIds:"))) {
+                section = QStringLiteral("handles");
+                const QString inlineList = line.mid(QStringLiteral("Recent Handles/GlobalIds:").size()).trimmed();
+                if (!inlineList.isEmpty()) {
+                    for (const QString &h : inlineList.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+                        ledgerAppendUnique(ledger.recentHandles, h, 64);
+                    }
+                }
+                continue;
+            }
+            if (line.startsWith(QLatin1String("Excel Sheets/Ranges:"))) { section = QStringLiteral("excel"); continue; }
+            if (line.startsWith(QLatin1String("Word Tables/Sections:"))) { section = QStringLiteral("word"); continue; }
+            if (line.startsWith(QLatin1String("Calc Constants:"))) { section = QStringLiteral("calc"); continue; }
+            if (line.startsWith(QLatin1String("Spill IDs:"))) {
+                section = QStringLiteral("spill");
+                const QString inlineList = line.mid(QStringLiteral("Spill IDs:").size()).trimmed();
+                if (!inlineList.isEmpty()) {
+                    for (const QString &sid : inlineList.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+                        ledgerAppendUnique(ledger.spillIds, sid, 32);
+                    }
+                }
+                continue;
+            }
+
+            if (!line.startsWith(QLatin1String("- "))) continue;
+            const QString item = line.mid(2).trimmed();
+            if (section == QLatin1String("files")) {
+                const QStringList parts = item.split(QStringLiteral(" | "));
+                QString p = parts.value(0).trimmed();
+                QString sha;
+                QString kind;
+                for (int i = 1; i < parts.size(); ++i) {
+                    const QString kv = parts.at(i).trimmed();
+                    if (kv.startsWith(QLatin1String("sha256="))) sha = kv.mid(7);
+                    else if (kv.startsWith(QLatin1String("kind="))) kind = kv.mid(5);
+                }
+                ledgerUpsertFile(ledger.activeFiles, p, sha, kind);
+            } else if (section == QLatin1String("axes")) {
+                ledgerAppendUnique(ledger.axesAndDatums, item, 32);
+            } else if (section == QLatin1String("dwg")) {
+                ledgerAppendUnique(ledger.dwgExtentsAndSheets, item, 32);
+            } else if (section == QLatin1String("handles")) {
+                ledgerAppendUnique(ledger.recentHandles, item, 64);
+            } else if (section == QLatin1String("excel")) {
+                ledgerAppendUnique(ledger.excelSheetsAndRanges, item, 32);
+            } else if (section == QLatin1String("word")) {
+                ledgerAppendUnique(ledger.wordTablesAndSections, item, 32);
+            } else if (section == QLatin1String("calc")) {
+                ledgerAppendUnique(ledger.calcConstants, item, 32);
+            } else if (section == QLatin1String("spill")) {
+                ledgerAppendUnique(ledger.spillIds, item, 32);
+            }
+        }
+    }
+}
+
+void extractFactsFromJsonObject(const QJsonObject &obj,
+                                const QString &toolName,
+                                AiEngineeringFactsLedger &ledger,
+                                int depth = 0)
+{
+    if (depth > 4) return;
+
+    const QString sha = obj.value(QStringLiteral("sha256")).toString(
+        obj.value(QStringLiteral("file_sha256")).toString(
+            obj.value(QStringLiteral("after_sha256")).toString())).trimmed();
+    for (const char *pk : {"file_path", "output_path", "output_dwg", "output_xlsx", "output_docx", "output_pdf", "path"}) {
+        const QString p = obj.value(QLatin1String(pk)).toString().trimmed();
+        if (!p.isEmpty() && (p.contains(QLatin1Char('/')) || p.contains(QLatin1Char('\\')) || p.contains(QLatin1Char('.')))) {
+            ledgerUpsertFile(ledger.activeFiles, p, sha, toolName);
+        }
+    }
+
+    const QString spillId = obj.value(QStringLiteral("spill_id")).toString().trimmed();
+    if (!spillId.isEmpty()) {
+        ledgerAppendUnique(ledger.spillIds, spillId, 32);
+    }
+
+    // Units / INSUNITS / axes / datums
+    for (const char *uk : {"units", "insunits", "drawing_units"}) {
+        const QJsonValue uv = obj.value(QLatin1String(uk));
+        if (uv.isString() && !uv.toString().trimmed().isEmpty()) {
+            ledgerAppendUnique(ledger.axesAndDatums, QStringLiteral("%1=%2").arg(QLatin1String(uk), uv.toString().trimmed()), 32);
+        }
+    }
+    for (const char *ak : {"axes", "x_axes", "y_axes", "datums"}) {
+        const QJsonValue av = obj.value(QLatin1String(ak));
+        if (av.isArray()) {
+            QStringList vals;
+            for (const QJsonValue &item : av.toArray()) {
+                if (item.isString()) vals << item.toString().trimmed();
+                else if (item.isObject()) {
+                    const QJsonObject io = item.toObject();
+                    const QString lbl = io.value(QStringLiteral("label")).toString(
+                        io.value(QStringLiteral("name")).toString(io.value(QStringLiteral("id")).toString()));
+                    if (!lbl.isEmpty()) {
+                        const double posVal = io.value(QStringLiteral("pos")).toDouble(
+                            io.value(QStringLiteral("position")).toDouble(io.value(QStringLiteral("coord")).toDouble(0.0)));
+                        vals << (io.contains(QStringLiteral("pos")) || io.contains(QStringLiteral("position")) || io.contains(QStringLiteral("coord"))
+                                     ? QStringLiteral("%1@%2").arg(lbl).arg(posVal)
+                                     : lbl);
+                    }
+                }
+                if (vals.size() >= 16) break;
+            }
+            if (!vals.isEmpty()) {
+                ledgerAppendUnique(ledger.axesAndDatums, QStringLiteral("%1=[%2]").arg(QLatin1String(ak), vals.join(QStringLiteral(","))), 32);
+            }
+        }
+    }
+
+    // DWG extents, layouts, sheets, layers
+    for (const char *ek : {"model_extents", "extents", "bbox"}) {
+        if (obj.contains(QLatin1String(ek))) {
+            const QString ex = formatJsonExtent(obj.value(QLatin1String(ek)));
+            if (!ex.isEmpty()) {
+                ledgerAppendUnique(ledger.dwgExtentsAndSheets, QStringLiteral("%1=%2").arg(QLatin1String(ek), ex), 32);
+            }
+        }
+    }
+    for (const char *lk : {"layouts", "layers"}) {
+        const QJsonValue lv = obj.value(QLatin1String(lk));
+        if (lv.isArray() && !lv.toArray().isEmpty()) {
+            QStringList names;
+            for (const QJsonValue &item : lv.toArray()) {
+                if (item.isString()) names << item.toString().trimmed();
+                else if (item.isObject()) {
+                    const QString n = item.toObject().value(QStringLiteral("name")).toString().trimmed();
+                    if (!n.isEmpty()) names << n;
+                }
+                if (names.size() >= 16) break;
+            }
+            if (!names.isEmpty()) {
+                ledgerAppendUnique(ledger.dwgExtentsAndSheets, QStringLiteral("%1=[%2]").arg(QLatin1String(lk), names.join(QStringLiteral(","))), 32);
+            }
+        }
+    }
+
+    // Handles & GlobalIds
+    for (const char *hk : {"handle", "entity_handle", "global_id", "GlobalId"}) {
+        const QJsonValue hv = obj.value(QLatin1String(hk));
+        if (hv.isString()) {
+            const QString h = hv.toString().trimmed();
+            if (!h.isEmpty()) ledgerAppendUnique(ledger.recentHandles, h, 64);
+        }
+    }
+    for (const char *hak : {"handles", "insert_handles", "modified_handles", "created_handles"}) {
+        const QJsonArray ha = obj.value(QLatin1String(hak)).toArray();
+        for (const QJsonValue &hv : ha) {
+            if (hv.isString()) {
+                ledgerAppendUnique(ledger.recentHandles, hv.toString().trimmed(), 64);
+            }
+        }
+    }
+
+    // Excel sheets & ranges
+    const QJsonValue sheetsVal = obj.value(QStringLiteral("sheets"));
+    if (sheetsVal.isArray()) {
+        for (const QJsonValue &sv : sheetsVal.toArray()) {
+            if (sv.isString()) {
+                ledgerAppendUnique(ledger.excelSheetsAndRanges, sv.toString().trimmed(), 32);
+            } else if (sv.isObject()) {
+                const QJsonObject so = sv.toObject();
+                const QString name = so.value(QStringLiteral("name")).toString(
+                    so.value(QStringLiteral("title")).toString()).trimmed();
+                const QString range = so.value(QStringLiteral("range")).toString(
+                    so.value(QStringLiteral("used_range")).toString()).trimmed();
+                if (!name.isEmpty()) {
+                    const QString entry = !range.isEmpty() ? QStringLiteral("%1!%2").arg(name, range) : name;
+                    ledgerAppendUnique(ledger.excelSheetsAndRanges, entry, 32);
+                }
+            }
+        }
+    }
+    const QString sheetName = obj.value(QStringLiteral("sheet_name")).toString(
+        obj.value(QStringLiteral("sheet")).toString()).trimmed();
+    const QString rangeStr = obj.value(QStringLiteral("range")).toString(
+        obj.value(QStringLiteral("used_range")).toString()).trimmed();
+    if (!sheetName.isEmpty() && !rangeStr.isEmpty()) {
+        ledgerAppendUnique(ledger.excelSheetsAndRanges, QStringLiteral("%1!%2").arg(sheetName, rangeStr), 32);
+    } else if (!sheetName.isEmpty() && toolName.contains(QLatin1String("excel"), Qt::CaseInsensitive)) {
+        ledgerAppendUnique(ledger.excelSheetsAndRanges, sheetName, 32);
+    }
+
+    // Word tables & sections
+    const QJsonArray tablesArr = obj.value(QStringLiteral("tables")).toArray();
+    for (int ti = 0; ti < tablesArr.size() && ti < 16; ++ti) {
+        const QJsonValue tv = tablesArr.at(ti);
+        if (tv.isObject()) {
+            const QJsonObject to = tv.toObject();
+            const int idx = to.value(QStringLiteral("index")).toInt(to.value(QStringLiteral("table_index")).toInt(ti));
+            const QString cap = to.value(QStringLiteral("title")).toString(
+                to.value(QStringLiteral("caption")).toString(to.value(QStringLiteral("name")).toString())).trimmed();
+            ledgerAppendUnique(ledger.wordTablesAndSections,
+                               cap.isEmpty() ? QStringLiteral("table[%1]").arg(idx)
+                                             : QStringLiteral("table[%1]:%2").arg(idx).arg(cap.left(40)),
+                               32);
+        } else if (tv.isString()) {
+            ledgerAppendUnique(ledger.wordTablesAndSections, tv.toString().left(48), 32);
+        }
+    }
+    for (const char *sk : {"sections", "headings"}) {
+        const QJsonArray sa = obj.value(QLatin1String(sk)).toArray();
+        for (int si = 0; si < sa.size() && si < 16; ++si) {
+            const QJsonValue sv = sa.at(si);
+            if (sv.isString()) {
+                ledgerAppendUnique(ledger.wordTablesAndSections, sv.toString().left(48), 32);
+            } else if (sv.isObject()) {
+                const QString t = sv.toObject().value(QStringLiteral("title")).toString(
+                    sv.toObject().value(QStringLiteral("text")).toString()).trimmed();
+                if (!t.isEmpty()) ledgerAppendUnique(ledger.wordTablesAndSections, t.left(48), 32);
+            }
+        }
+    }
+
+    // Calculation constants
+    const QJsonObject constsObj = obj.value(QStringLiteral("constants")).toObject();
+    for (auto it = constsObj.constBegin(); it != constsObj.constEnd(); ++it) {
+        const QString vStr = it.value().isString() ? it.value().toString()
+            : (it.value().isDouble() ? QString::number(it.value().toDouble()) : QString());
+        if (!vStr.isEmpty()) {
+            ledgerAppendUnique(ledger.calcConstants, QStringLiteral("%1=%2").arg(it.key(), vStr), 32);
+        }
+    }
+    if (obj.contains(QStringLiteral("results")) && obj.value(QStringLiteral("results")).isObject()) {
+        const QJsonObject rObj = obj.value(QStringLiteral("results")).toObject();
+        for (auto it = rObj.constBegin(); it != rObj.constEnd(); ++it) {
+            if (it.value().isString()) {
+                ledgerAppendUnique(ledger.calcConstants, QStringLiteral("%1=%2").arg(it.key(), it.value().toString().left(40)), 32);
+            } else if (it.value().isDouble()) {
+                ledgerAppendUnique(ledger.calcConstants, QStringLiteral("%1=%2").arg(it.key()).arg(it.value().toDouble()), 32);
+            } else if (it.value().isObject()) {
+                const QJsonObject vo = it.value().toObject();
+                const QString unit = vo.value(QStringLiteral("unit")).toString().trimmed();
+                if (vo.contains(QStringLiteral("value"))) {
+                    ledgerAppendUnique(ledger.calcConstants,
+                                       QStringLiteral("%1=%2%3").arg(it.key()).arg(vo.value(QStringLiteral("value")).toDouble()).arg(unit.isEmpty() ? QString() : (QLatin1Char(' ') + unit)),
+                                       32);
+                }
+            }
+        }
+    }
+
+    // Recurse into nested "result" or arrays of small objects (entities, items)
+    if (obj.value(QStringLiteral("result")).isObject()) {
+        extractFactsFromJsonObject(obj.value(QStringLiteral("result")).toObject(), toolName, ledger, depth + 1);
+    }
+    for (const char *rk : {"entities", "items", "objects"}) {
+        const QJsonArray arr = obj.value(QLatin1String(rk)).toArray();
+        const int lim = qMin(arr.size(), 24);
+        for (int i = 0; i < lim; ++i) {
+            if (arr.at(i).isObject()) {
+                extractFactsFromJsonObject(arr.at(i).toObject(), toolName, ledger, depth + 1);
+            }
+        }
+    }
+}
+
+void extractFactsFromFreeText(const QString &text, AiEngineeringFactsLedger &ledger)
+{
+    if (text.isEmpty()) return;
+
+    parsePinnedLedgerMarkdownBlock(text, ledger);
+
+    static const QRegularExpression jsonHandleRe(
+        QStringLiteral("\"(?:entity_)?handle\"\\s*:\\s*\"([0-9A-Fa-f]{1,16})\""));
+    for (auto it = jsonHandleRe.globalMatch(text); it.hasNext(); ) {
+        ledgerAppendUnique(ledger.recentHandles, it.next().captured(1), 64);
+    }
+    static const QRegularExpression plainHandleRe(
+        QStringLiteral("\\bhandle\\s*[:=]\\s*(?:0[xX])?([0-9A-Fa-f]{1,16})\\b"));
+    for (auto it = plainHandleRe.globalMatch(text); it.hasNext(); ) {
+        ledgerAppendUnique(ledger.recentHandles, it.next().captured(1), 64);
+    }
+    static const QRegularExpression handleArrRe(
+        QStringLiteral("\"(?:handles|insert_handles|modified_handles|created_handles)\"\\s*:\\s*\\[([^\\]]{1,600})\\]"));
+    static const QRegularExpression quotedHexRe(QStringLiteral("\"([0-9A-Fa-f]{1,16})\""));
+    for (auto it = handleArrRe.globalMatch(text); it.hasNext(); ) {
+        const QString inner = it.next().captured(1);
+        for (auto qit = quotedHexRe.globalMatch(inner); qit.hasNext(); ) {
+            ledgerAppendUnique(ledger.recentHandles, qit.next().captured(1), 64);
+        }
+    }
+    static const QRegularExpression jsonGidRe(
+        QStringLiteral("\"(?:global_id|GlobalId)\"\\s*:\\s*\"([A-Za-z0-9_$]{10,32})\""));
+    for (auto it = jsonGidRe.globalMatch(text); it.hasNext(); ) {
+        ledgerAppendUnique(ledger.recentHandles, it.next().captured(1), 64);
+    }
+    static const QRegularExpression plainGidRe(
+        QStringLiteral("\\b[Gg]lobal[Ii][Dd]\\s*[:=]\\s*([A-Za-z0-9_$]{10,32})"));
+    for (auto it = plainGidRe.globalMatch(text); it.hasNext(); ) {
+        ledgerAppendUnique(ledger.recentHandles, it.next().captured(1), 64);
+    }
+    static const QRegularExpression excelRangeRe(
+        QStringLiteral("([A-Za-zА-Яа-яЁё0-9_.-]{1,32}!\\$?[A-Z]{1,3}\\$?[0-9]{1,6}(?::\\$?[A-Z]{1,3}\\$?[0-9]{1,6})?)"));
+    for (auto it = excelRangeRe.globalMatch(text); it.hasNext(); ) {
+        ledgerAppendUnique(ledger.excelSheetsAndRanges, it.next().captured(1), 32);
+    }
+    static const QRegularExpression calcConstRe(
+        QStringLiteral("\\b([A-Za-z][A-Za-z0-9_]{0,20})\\s*=\\s*(-?\\d+(?:[.,]\\d+)?\\s*(?:kW|MW|W|kVA|A|kA|V|kV|MPa|kPa|Pa|mm2|mm|cm|m2|m3/h|m3|kN\\*m|kN|N|kg|t|Hz|%|кВт|МВт|Вт|кВА|А|кА|В|кВ|МПа|кПа|Па|мм2|мм²|мм|см|м2|м²|м3/ч|м³/ч|м3|м³|кН·м|кН|Н|кг|т|Гц))\\b"));
+    for (auto it = calcConstRe.globalMatch(text); it.hasNext(); ) {
+        const auto m = it.next();
+        ledgerAppendUnique(ledger.calcConstants, QStringLiteral("%1 = %2").arg(m.captured(1), m.captured(2).simplified()), 32);
+    }
+    static const QRegularExpression spillIdRe(
+        QStringLiteral("\"spill_id\"\\s*:\\s*\"([A-Za-z0-9_-]{1,100})\""));
+    for (auto it = spillIdRe.globalMatch(text); it.hasNext(); ) {
+        ledgerAppendUnique(ledger.spillIds, it.next().captured(1), 32);
+    }
+}
+
+} // namespace
+
+bool AiEngineeringFactsLedger::isEmpty() const
+{
+    return activeFiles.isEmpty()
+        && axesAndDatums.isEmpty()
+        && dwgExtentsAndSheets.isEmpty()
+        && recentHandles.isEmpty()
+        && excelSheetsAndRanges.isEmpty()
+        && wordTablesAndSections.isEmpty()
+        && calcConstants.isEmpty()
+        && spillIds.isEmpty();
+}
+
+void AiEngineeringFactsLedger::mergeFrom(const AiEngineeringFactsLedger &other)
+{
+    for (const ActiveFileFact &f : other.activeFiles) {
+        ledgerUpsertFile(activeFiles, f.path, f.sha256, f.kind);
+    }
+    for (const QString &s : other.axesAndDatums) ledgerAppendUnique(axesAndDatums, s, 32);
+    for (const QString &s : other.dwgExtentsAndSheets) ledgerAppendUnique(dwgExtentsAndSheets, s, 32);
+    for (const QString &s : other.recentHandles) ledgerAppendUnique(recentHandles, s, 64);
+    for (const QString &s : other.excelSheetsAndRanges) ledgerAppendUnique(excelSheetsAndRanges, s, 32);
+    for (const QString &s : other.wordTablesAndSections) ledgerAppendUnique(wordTablesAndSections, s, 32);
+    for (const QString &s : other.calcConstants) ledgerAppendUnique(calcConstants, s, 32);
+    for (const QString &s : other.spillIds) ledgerAppendUnique(spillIds, s, 32);
+}
+
+QString AiEngineeringFactsLedger::toPinnedMarkdown(int maxChars) const
+{
+    if (isEmpty()) return QString();
+    QStringList lines;
+    lines << QStringLiteral("[ENGINEERING_FACTS_LEDGER]");
+    if (!activeFiles.isEmpty()) {
+        lines << QStringLiteral("Files:");
+        for (const ActiveFileFact &f : activeFiles) {
+            QString row = QStringLiteral("- %1").arg(f.path);
+            if (!f.sha256.isEmpty()) row += QStringLiteral(" | sha256=%1").arg(f.sha256.left(16));
+            if (!f.kind.isEmpty()) row += QStringLiteral(" | kind=%1").arg(f.kind);
+            lines << row;
+        }
+    }
+    if (!axesAndDatums.isEmpty()) {
+        lines << QStringLiteral("Axes/Datums/Units:");
+        for (const QString &s : axesAndDatums) lines << (QStringLiteral("- ") + s);
+    }
+    if (!dwgExtentsAndSheets.isEmpty()) {
+        lines << QStringLiteral("DWG Extents/Sheets/Layers:");
+        for (const QString &s : dwgExtentsAndSheets) lines << (QStringLiteral("- ") + s);
+    }
+    if (!recentHandles.isEmpty()) {
+        lines << QStringLiteral("Recent Handles/GlobalIds: ") + recentHandles.join(QStringLiteral(", "));
+    }
+    if (!excelSheetsAndRanges.isEmpty()) {
+        lines << QStringLiteral("Excel Sheets/Ranges:");
+        for (const QString &s : excelSheetsAndRanges) lines << (QStringLiteral("- ") + s);
+    }
+    if (!wordTablesAndSections.isEmpty()) {
+        lines << QStringLiteral("Word Tables/Sections:");
+        for (const QString &s : wordTablesAndSections) lines << (QStringLiteral("- ") + s);
+    }
+    if (!calcConstants.isEmpty()) {
+        lines << QStringLiteral("Calc Constants:");
+        for (const QString &s : calcConstants) lines << (QStringLiteral("- ") + s);
+    }
+    if (!spillIds.isEmpty()) {
+        lines << QStringLiteral("Spill IDs: ") + spillIds.join(QStringLiteral(", "));
+    }
+    lines << QStringLiteral("[/ENGINEERING_FACTS_LEDGER]");
+
+    QString out = lines.join(QLatin1Char('\n'));
+    if (maxChars > 120 && out.size() > maxChars) {
+        const QString tail = QStringLiteral("\n[/ENGINEERING_FACTS_LEDGER]");
+        out = out.left(maxChars - tail.size()) + tail;
+    }
+    return out;
+}
+
+QJsonObject AiEngineeringFactsLedger::toJson() const
+{
+    QJsonArray filesArr;
+    for (const ActiveFileFact &f : activeFiles) {
+        filesArr.append(QJsonObject{
+            {QStringLiteral("path"), f.path},
+            {QStringLiteral("sha256"), f.sha256},
+            {QStringLiteral("kind"), f.kind}
+        });
+    }
+    return QJsonObject{
+        {QStringLiteral("active_files"), filesArr},
+        {QStringLiteral("axes_and_datums"), QJsonArray::fromStringList(axesAndDatums)},
+        {QStringLiteral("dwg_extents_and_sheets"), QJsonArray::fromStringList(dwgExtentsAndSheets)},
+        {QStringLiteral("recent_handles"), QJsonArray::fromStringList(recentHandles)},
+        {QStringLiteral("excel_sheets_and_ranges"), QJsonArray::fromStringList(excelSheetsAndRanges)},
+        {QStringLiteral("word_tables_and_sections"), QJsonArray::fromStringList(wordTablesAndSections)},
+        {QStringLiteral("calc_constants"), QJsonArray::fromStringList(calcConstants)},
+        {QStringLiteral("spill_ids"), QJsonArray::fromStringList(spillIds)}
+    };
+}
+
+bool AiEngineeringFactsLedger::fromJson(const QJsonObject &obj, AiEngineeringFactsLedger &out)
+{
+    out = AiEngineeringFactsLedger{};
+    for (const QJsonValue &v : obj.value(QStringLiteral("active_files")).toArray()) {
+        const QJsonObject fo = v.toObject();
+        ledgerUpsertFile(out.activeFiles,
+                         fo.value(QStringLiteral("path")).toString(),
+                         fo.value(QStringLiteral("sha256")).toString(),
+                         fo.value(QStringLiteral("kind")).toString());
+    }
+    for (const QJsonValue &v : obj.value(QStringLiteral("axes_and_datums")).toArray()) ledgerAppendUnique(out.axesAndDatums, v.toString(), 32);
+    for (const QJsonValue &v : obj.value(QStringLiteral("dwg_extents_and_sheets")).toArray()) ledgerAppendUnique(out.dwgExtentsAndSheets, v.toString(), 32);
+    for (const QJsonValue &v : obj.value(QStringLiteral("recent_handles")).toArray()) ledgerAppendUnique(out.recentHandles, v.toString(), 64);
+    for (const QJsonValue &v : obj.value(QStringLiteral("excel_sheets_and_ranges")).toArray()) ledgerAppendUnique(out.excelSheetsAndRanges, v.toString(), 32);
+    for (const QJsonValue &v : obj.value(QStringLiteral("word_tables_and_sections")).toArray()) ledgerAppendUnique(out.wordTablesAndSections, v.toString(), 32);
+    for (const QJsonValue &v : obj.value(QStringLiteral("calc_constants")).toArray()) ledgerAppendUnique(out.calcConstants, v.toString(), 32);
+    for (const QJsonValue &v : obj.value(QStringLiteral("spill_ids")).toArray()) ledgerAppendUnique(out.spillIds, v.toString(), 32);
+    return true;
+}
+
+AiEngineeringFactsLedger AiEngineeringFactsLedger::extractFromMessages(const QJsonArray &messages, int endIndex)
+{
+    AiEngineeringFactsLedger ledger;
+    const int limit = (endIndex >= 0) ? qMin(endIndex, messages.size()) : messages.size();
+    for (int i = 0; i < limit; ++i) {
+        const QJsonObject msg = messages.at(i).toObject();
+        const QString role = msg.value(QStringLiteral("role")).toString();
+        const QString toolName = msg.value(QStringLiteral("name")).toString();
+
+        // Extract from tool_calls arguments inside assistant messages
+        const QJsonArray tcs = msg.value(QStringLiteral("tool_calls")).toArray();
+        for (const QJsonValue &tcv : tcs) {
+            const QJsonObject fn = tcv.toObject().value(QStringLiteral("function")).toObject();
+            const QString fnName = fn.value(QStringLiteral("name")).toString();
+            const QString argsRaw = fn.value(QStringLiteral("arguments")).toString();
+            if (!argsRaw.isEmpty()) {
+                const QJsonDocument adoc = QJsonDocument::fromJson(argsRaw.toUtf8());
+                if (adoc.isObject()) {
+                    extractFactsFromJsonObject(adoc.object(), fnName, ledger);
+                }
+                extractFactsFromFreeText(argsRaw, ledger);
+            }
+        }
+
+        const QJsonValue contentVal = msg.value(QStringLiteral("content"));
+        QString text;
+        if (contentVal.isString()) {
+            text = contentVal.toString();
+        } else if (contentVal.isArray()) {
+            QStringList parts;
+            for (const QJsonValue &pv : contentVal.toArray()) {
+                const QJsonObject po = pv.toObject();
+                if (po.value(QStringLiteral("type")).toString() == QLatin1String("text")) {
+                    parts << po.value(QStringLiteral("text")).toString();
+                }
+            }
+            text = parts.join(QLatin1Char('\n'));
+        }
+        if (text.isEmpty()) continue;
+
+        if (role == QLatin1String("tool")) {
+            const QJsonDocument doc = QJsonDocument::fromJson(text.toUtf8());
+            if (doc.isObject()) {
+                extractFactsFromJsonObject(doc.object(), toolName, ledger);
+            }
+        }
+        extractFactsFromFreeText(text, ledger);
+    }
+    return ledger;
 }
 
 int AiContextCompactor::findSafeSplitIndex(const QJsonArray &messages, int keepTail)
@@ -949,11 +1512,11 @@ QJsonArray AiContextCompactor::buildSemanticCompactionRequest(const QJsonArray &
         "ОБЯЗАТЕЛЬНЫЕ РАЗДЕЛЫ СВОДКИ (ничего не выдумывай, пиши только факты из диалога):\n"
         "1. **Цель и текущий прогресс** — чего хочет инженер, что уже выполнено, что осталось сделать.\n"
         "2. **Точные идентификаторы и пути** — ВСЕ упоминавшиеся `project_id`, `plot_id`, `task_id`, `techspec_id`, "
-        "`letter_id`, `contract_id`, `bim_id`, номера томов, шифры, версии и пути к созданным локальным файлам (`output_path`).\n"
-        "3. **Инженерные факты, расчёты и замечания** — все конкретные числа (мощности, диаметры, суммы, сроки ТУ, даты), "
+        "`letter_id`, `contract_id`, `bim_id`, `handles`, `spill_id`, номера томов, шифры, версии и пути к файлам (`output_path`).\n"
+        "3. **Инженерные факты, расчёты и замечания** — все конкретные числа (координаты, габариты, мощности, диаметры, суммы, сроки ТУ, даты), "
         "выявленные ошибки/нестыковки/устаревшие ГОСТ и СП с привязкой к документам/разделам/листам.\n"
-        "4. **Уже прочитанные документы** — перечень `plot_id`/файлов (и смещений/страниц), содержимое которых уже прочитано, "
-        "чтобы агент НЕ перечитывал их повторно.\n"
+        "4. **Прочитанные документы** — перечень `plot_id`/файлов (и смещений/страниц) для ориентира; точечное повторное чтение или "
+        "`read_spilled_tool_output` допустимо, когда нужно проверить точные координаты, `handles`, ячейки или формулы.\n"
         "5. **Решения и ограничения инженера** — выбранные варианты, предпочтения, согласованные или отложенные правки.\n\n"
         "Будь максимально конкретным и компактным (до 6000 символов). Не пиши вводных фраз — сразу давай структурированную сводку.").arg(AiHostRegistry::identity().productName);
 
@@ -984,9 +1547,9 @@ QJsonArray AiContextCompactor::buildCacheFriendlyCompactionRequest(const QJsonAr
         "НЕ вызывай инструменты — верни ТОЛЬКО структурированную инженерную сводку в Markdown (до 6000 символов).\n\n"
         "Обязательно включи:\n"
         "1. **Цель и текущий прогресс** — что запросил инженер, что выполнено, что осталось.\n"
-        "2. **Точные идентификаторы, шифры, пути и ревизии** — все `project_id`, `plot_id`, `output_path`, версии файлов.\n"
-        "3. **Инженерные факты, числа и замечания** — все расчёты, размеры, выявленные ошибки/расхождения.\n"
-        "4. **Уже прочитанные документы** — список файлов/страниц, которые НЕ нужно перечитывать.\n"
+        "2. **Точные идентификаторы, шифры, handles, пути и ревизии** — все `project_id`, `plot_id`, `output_path`, `spill_id`, версии файлов.\n"
+        "3. **Инженерные факты, числа и замечания** — все расчёты, оси, размеры, выявленные ошибки/расхождения.\n"
+        "4. **Прочитанные документы** — список файлов/страниц для справки (точечная перепроверка разрешена при необходимости).\n"
         "5. **Решения и ограничения инженера** — согласованные варианты и открытые вопросы.\n\n"
         "Не пиши вводных фраз и не вызывай инструменты — только готовая сводка.");
     req.append(QJsonObject{
@@ -1003,7 +1566,7 @@ const QString kPinnedBriefHeader = QStringLiteral(
 const QString kSummarySeparator = QStringLiteral("\n\n---\n\n");
 const QString kSummaryHeader = QStringLiteral(
     "[Сжатая инженерная сводка предыдущей части диалога — все ID, цифры, замечания и решения сохранены. "
-    "Документы из раздела «Уже прочитанные документы» НЕ перечитывай повторно без необходимости:]\n\n");
+    "Для проверки точных координат, handles, таблиц или формул разрешено точечное чтение файлов и вызов read_spilled_tool_output:]\n\n");
 
 QString extractMessageTextForPin(const QJsonObject &msg)
 {
@@ -1072,10 +1635,17 @@ QJsonArray AiContextCompactor::applySemanticSummary(const QJsonArray &messages,
     const QString cleanSummary = summaryMarkdown.trimmed();
     if (cleanSummary.isEmpty()) return messages;
 
+    const AiEngineeringFactsLedger ledger = AiEngineeringFactsLedger::extractFromMessages(messages, splitIndex);
+    const QString pinnedLedger = ledger.toPinnedMarkdown(4000);
+    QString summaryBody = cleanSummary.left(12000);
+    if (!pinnedLedger.isEmpty() && !summaryBody.contains(QLatin1String("[ENGINEERING_FACTS_LEDGER]"))) {
+        summaryBody = pinnedLedger + QStringLiteral("\n\n") + summaryBody;
+    }
+
     const QString pinnedBrief = extractPinnedBrief(messages, splitIndex);
     const QString combined = pinnedBrief.isEmpty()
-        ? (kSummaryHeader + cleanSummary.left(12000))
-        : (kPinnedBriefHeader + pinnedBrief + kSummarySeparator + kSummaryHeader + cleanSummary.left(12000));
+        ? (kSummaryHeader + summaryBody)
+        : (kPinnedBriefHeader + pinnedBrief + kSummarySeparator + kSummaryHeader + summaryBody);
 
     QJsonArray out;
     out.append(messages.at(0)); // Preserve original system prompt verbatim
@@ -1089,8 +1659,8 @@ QJsonArray AiContextCompactor::applySemanticSummary(const QJsonArray &messages,
         out.append(QJsonObject{
             {"role", "assistant"},
             {"content", QStringLiteral(
-                "Принял структурированную сводку предыдущей части диалога. Продолжаю работу с учётом всех "
-                "зафиксированных ID, технических параметров, замечаний и уже прочитанных документов.")}
+                "Принял структурированную сводку предыдущей части диалога и реестр инженерных фактов. Продолжаю работу с учётом всех "
+                "зафиксированных ID, handles, координат, технических параметров и замечаний; при необходимости уточню детали точечным чтением.")}
         });
     }
     for (int i = splitIndex; i < messages.size(); ++i) {
@@ -1160,10 +1730,14 @@ bool AiContextCompactor::applyDeterministicFallbackDigest(QJsonArray &messages, 
         }
     }
 
+    const AiEngineeringFactsLedger ledger = AiEngineeringFactsLedger::extractFromMessages(messages, split);
+    const QString pinnedLedger = ledger.toPinnedMarkdown(4000);
+
     QStringList md;
+    if (!pinnedLedger.isEmpty()) md << pinnedLedger;
     if (!userGoals.isEmpty()) md << (QStringLiteral("## Запросы инженера\n") + userGoals.join('\n'));
     if (!keyIds.isEmpty()) md << (QStringLiteral("## Зафиксированные ID и файлы\n- ") + keyIds.join(QStringLiteral("\n- ")));
-    if (!readDocs.isEmpty()) md << (QStringLiteral("## Уже прочитанные документы\n") + readDocs.join('\n'));
+    if (!readDocs.isEmpty()) md << (QStringLiteral("## Прочитанные документы\n") + readDocs.join('\n'));
     if (!assistantConclusions.isEmpty()) md << (QStringLiteral("## Промежуточные выводы ИИ\n") + assistantConclusions.join('\n'));
 
     const QString summary = md.join(QStringLiteral("\n\n"));

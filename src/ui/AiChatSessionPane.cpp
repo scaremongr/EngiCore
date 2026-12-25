@@ -12123,6 +12123,8 @@ void AiChatSessionPane::sendChatCompletionRequest()
         AiToolExecutionContext chatCtx = AiToolExecutionContext::makeInteractiveChat(
             static_cast<int>(mExecutionMode), mAttachedLocalFolders,
             !AiPrivacyShield::isLocalPilotProfile());
+        chatCtx.sessionSpillDir = QDir(QDir::tempPath()).filePath(
+            QStringLiteral("aicore_spills/%1").arg(mCurrentSessionId.isEmpty() ? QStringLiteral("default") : mCurrentSessionId));
         if (!mAttachedLocalFolders.isEmpty()) {
             chatCtx.fileBoundary.enforceBoundaries = true;
             chatCtx.fileBoundary.allowedReadRoots = mAttachedLocalFolders;
@@ -13199,10 +13201,12 @@ void AiChatSessionPane::runNextPendingToolCall()
         mAgentTelemetryBar->updateRunnerState(tr("Выполнение"), false);
     }
 
-    const AiToolExecutionContext chatCtx = AiToolExecutionContext::makeInteractiveChat(
+    AiToolExecutionContext chatCtx = AiToolExecutionContext::makeInteractiveChat(
         static_cast<int>(mExecutionMode),
         mAttachedLocalFolders,
         mPrivacyConfig.allowedPolicy != AiAllowedCloudPolicy::LocalOnly);
+    chatCtx.sessionSpillDir = QDir(QDir::tempPath()).filePath(
+        QStringLiteral("aicore_spills/%1").arg(mCurrentSessionId.isEmpty() ? QStringLiteral("default") : mCurrentSessionId));
     QJsonObject effectiveCallArgs = tc.arguments;
     if (mExecutionMode != AiExecutionMode::PlanStaging && !mAttachedLocalFolders.isEmpty()) {
         QString relPathErr;

@@ -99,48 +99,64 @@ void extractIdsFromText(const QString &text, AiWorkingContextDigest &digest)
         appendUnique(digest.activeDraftIds, dit.next().captured(1));
     }
 
-    static const QRegularExpression handleRe(QStringLiteral("\\bhandle\\s*[:=]\\s*([0-9A-Fa-fxX]+)\\b"));
-    QRegularExpressionMatchIterator hit = handleRe.globalMatch(text);
-    while (hit.hasNext()) {
-        const QString h = hit.next().captured(1);
-        bool exists = false;
+    auto addDwgHandle = [&](const QString &rawH) {
+        const QString h = rawH.trimmed();
+        if (h.isEmpty()) return;
         for (const AiDocumentLocator &loc : digest.locators) {
             if (loc.handle.compare(h, Qt::CaseInsensitive) == 0) {
-                exists = true;
-                break;
+                return;
             }
         }
-        if (!exists) {
-            AiDocumentLocator loc;
-            loc.kind = AiDocumentLocator::Kind::DwgEntity;
-            loc.handle = h;
-            if (!digest.activeDocuments.isEmpty()) {
-                loc.documentRef = digest.activeDocuments.first();
+        AiDocumentLocator loc;
+        loc.kind = AiDocumentLocator::Kind::DwgEntity;
+        loc.handle = h;
+        if (!digest.activeDocuments.isEmpty()) {
+            loc.documentRef = digest.activeDocuments.first();
+        }
+        digest.locators.append(loc);
+    };
+
+    auto addIfcGlobalId = [&](const QString &rawGid) {
+        const QString gid = rawGid.trimmed();
+        if (gid.isEmpty()) return;
+        for (const AiDocumentLocator &loc : digest.locators) {
+            if (loc.ifcGlobalId == gid) {
+                return;
             }
-            digest.locators.append(loc);
+        }
+        AiDocumentLocator loc;
+        loc.kind = AiDocumentLocator::Kind::IfcEntity;
+        loc.ifcGlobalId = gid;
+        if (!digest.activeDocuments.isEmpty()) {
+            loc.documentRef = digest.activeDocuments.first();
+        }
+        digest.locators.append(loc);
+    };
+
+    static const QRegularExpression handleRe(
+        QStringLiteral("(?:\"entity_handle\"|\"handle\")\\s*:\\s*\"(?:0[xX])?([0-9A-Fa-f]{1,16})\"|\\bhandle\\s*[:=]\\s*([0-9A-Fa-fxX]+)\\b"));
+    QRegularExpressionMatchIterator hit = handleRe.globalMatch(text);
+    while (hit.hasNext()) {
+        const QRegularExpressionMatch m = hit.next();
+        addDwgHandle(!m.captured(1).isEmpty() ? m.captured(1) : m.captured(2));
+    }
+
+    static const QRegularExpression handleArrRe(
+        QStringLiteral("\"(?:handles|insert_handles|modified_handles|created_handles)\"\\s*:\\s*\\[([^\\]]{1,600})\\]"));
+    static const QRegularExpression quotedHexRe(QStringLiteral("\"(?:0[xX])?([0-9A-Fa-f]{1,16})\""));
+    for (auto ait = handleArrRe.globalMatch(text); ait.hasNext(); ) {
+        const QString inner = ait.next().captured(1);
+        for (auto qit = quotedHexRe.globalMatch(inner); qit.hasNext(); ) {
+            addDwgHandle(qit.next().captured(1));
         }
     }
 
-    static const QRegularExpression globalIdRe(QStringLiteral("\\b[Gg]lobal[Ii][Dd]\\s*[:=]\\s*([A-Za-z0-9_$]{10,32})"));
+    static const QRegularExpression globalIdRe(
+        QStringLiteral("(?:\"global_id\"|\"GlobalId\")\\s*:\\s*\"([A-Za-z0-9_$]{10,32})\"|\\b[Gg]lobal[Ii][Dd]\\s*[:=]\\s*([A-Za-z0-9_$]{10,32})"));
     QRegularExpressionMatchIterator git = globalIdRe.globalMatch(text);
     while (git.hasNext()) {
-        const QString gid = git.next().captured(1);
-        bool exists = false;
-        for (const AiDocumentLocator &loc : digest.locators) {
-            if (loc.ifcGlobalId == gid) {
-                exists = true;
-                break;
-            }
-        }
-        if (!exists) {
-            AiDocumentLocator loc;
-            loc.kind = AiDocumentLocator::Kind::IfcEntity;
-            loc.ifcGlobalId = gid;
-            if (!digest.activeDocuments.isEmpty()) {
-                loc.documentRef = digest.activeDocuments.first();
-            }
-            digest.locators.append(loc);
-        }
+        const QRegularExpressionMatch m = git.next();
+        addIfcGlobalId(!m.captured(1).isEmpty() ? m.captured(1) : m.captured(2));
     }
 }
 
@@ -228,6 +244,9 @@ QString AiWorkingContextDigest::toSummaryBlock() const
     if (!openQuestions.isEmpty()) {
         lines << QStringLiteral("- OpenQuestions: %1").arg(openQuestions.join(QStringLiteral(" | ")));
     }
+    if (!factsLedger.isEmpty()) {
+        lines << factsLedger.toPinnedMarkdown(4000);
+    }
     return lines.join(QLatin1Char('\n'));
 }
 
@@ -244,6 +263,7 @@ QJsonObject AiWorkingContextDigest::toJson() const
         {QStringLiteral("invalidated_locator_reasons"), QJsonArray::fromStringList(invalidatedLocatorReasons)},
         {QStringLiteral("open_questions"), QJsonArray::fromStringList(openQuestions)},
         {QStringLiteral("latest_user_correction"), latestUserCorrection},
+        {QStringLiteral("facts_ledger"), factsLedger.toJson()},
         {QStringLiteral("recent_messages"), recentMessages}
     };
 }
@@ -269,6 +289,9 @@ bool AiWorkingContextDigest::fromJson(const QJsonObject &obj, AiWorkingContextDi
         out.openQuestions.append(v.toString());
     }
     out.latestUserCorrection = obj.value(QStringLiteral("latest_user_correction")).toString();
+    if (obj.value(QStringLiteral("facts_ledger")).isObject()) {
+        AiEngineeringFactsLedger::fromJson(obj.value(QStringLiteral("facts_ledger")).toObject(), out.factsLedger);
+    }
     out.recentMessages = obj.value(QStringLiteral("recent_messages")).toArray();
     return true;
 }
@@ -370,6 +393,7 @@ void AiContextBudgetManager::updateDigestFromMessages(const QJsonArray &messages
         tail.append(messages.at(i));
     }
     digestInOut.recentMessages = tail;
+    digestInOut.factsLedger.mergeFrom(AiEngineeringFactsLedger::extractFromMessages(messages));
 }
 
 int AiContextBudgetManager::updateActiveDocumentRevision(AiWorkingContextDigest &digestInOut,
