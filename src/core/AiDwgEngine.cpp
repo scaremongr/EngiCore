@@ -380,6 +380,31 @@ void forwardBoundaryArgsToDwgCore(const QJsonObject &args, QJsonObject &req)
     }
 }
 
+bool canInPlaceUpdateDwgSource(const QJsonObject &args,
+                               const QString &srcPath,
+                               int plotId,
+                               bool cleanupTempSrc)
+{
+    if (plotId > 0 || cleanupTempSrc || srcPath.trimmed().isEmpty()) {
+        return false;
+    }
+    if (!args.value(QStringLiteral("_allow_transactional_in_place")).toBool(false)) {
+        return false;
+    }
+    const QJsonArray wRootsArr = args.value(QStringLiteral("_allowed_write_roots")).toArray();
+    if (wRootsArr.isEmpty()) {
+        return true;
+    }
+    QStringList roots;
+    for (const QJsonValue &v : wRootsArr) {
+        if (v.isString() && !v.toString().trimmed().isEmpty()) {
+            roots.append(v.toString());
+        }
+    }
+    const QString srcCanon = AiFileBoundaryPolicy::resolveCanonicalPath(srcPath, false);
+    return !srcCanon.isEmpty() && AiFileBoundaryPolicy::isCanonicalPathInsideRoots(srcCanon, roots);
+}
+
 class OwnedDwgOutputTarget
 {
 public:
@@ -397,10 +422,15 @@ public:
                  const QString &opTag,
                  const QString &ext,
                  bool allowOverwriteExisting,
-                 QString &errOut)
+                 QString &errOut,
+                 bool allowTransactionalInPlace = false)
     {
         discard();
         mSrcPath = srcPath;
+        mTempDir = tempDir;
+        mAllowTransactionalInPlace = allowTransactionalInPlace;
+        mAllowOverwriteExisting = allowOverwriteExisting || allowTransactionalInPlace;
+        mBackupPath.clear();
         const QString cleanExt = ext.trimmed().isEmpty() ? QStringLiteral("dwg") : ext.trimmed().toLower();
         const QString reqTrimmed = requestedOutPathRaw.trimmed();
         QString outBaseDir = defaultOutDir.trimmed().isEmpty() ? tempDir : defaultOutDir;
@@ -429,12 +459,12 @@ public:
                              .arg(QDir::toNativeSeparators(reqTrimmed));
                 return false;
             }
-            if (areSameFileOrPath(mSrcPath, reqTrimmed)) {
+            if (!mAllowTransactionalInPlace && areSameFileOrPath(mSrcPath, reqTrimmed)) {
                 errOut = QStringLiteral("Перезапись исходного файла DWG запрещена: output_path совпадает с входным файлом (%1). Укажите новый путь.")
                              .arg(QDir::toNativeSeparators(reqTrimmed));
                 return false;
             }
-            if (!allowOverwriteExisting && (reqInfo.exists() || reqInfo.isSymLink())) {
+            if (!mAllowOverwriteExisting && (reqInfo.exists() || reqInfo.isSymLink())) {
                 errOut = QStringLiteral("Целевой файл уже существует и перезапись без явного подтверждения запрещена: %1. Укажите новый output_path.")
                              .arg(QDir::toNativeSeparators(reqTrimmed));
                 return false;
@@ -469,6 +499,7 @@ public:
 
     QString stagingPath() const { return mStagingPath; }
     QString finalPath() const { return mFinalPath; }
+    QString backupPath() const { return mBackupPath; }
 
     void discard()
     {
@@ -501,21 +532,32 @@ public:
             errOut = QStringLiteral("Исполнитель не создал непустой выходной файл DWG.");
             return false;
         }
-        if (areSameFileOrPath(mSrcPath, mFinalPath)) {
+        if (!mAllowTransactionalInPlace && areSameFileOrPath(mSrcPath, mFinalPath)) {
             discard();
             errOut = QStringLiteral("Перезапись исходного файла DWG запрещена.");
             return false;
         }
         const QFileInfo dstInfo(mFinalPath);
-        if (dstInfo.exists() || dstInfo.isSymLink()) {
+        if (!mAllowOverwriteExisting && (dstInfo.exists() || dstInfo.isSymLink())) {
             discard();
             errOut = QStringLiteral("Целевой файл появился во время операции и перезапись запрещена: %1")
                          .arg(QDir::toNativeSeparators(mFinalPath));
             return false;
         }
+        if (mAllowTransactionalInPlace && dstInfo.exists() && dstInfo.isFile()) {
+            QString bErr;
+            const QString bkDir = QDir(mTempDir).filePath(QStringLiteral(".aicore_backups"));
+            const QString bk = AiFileBoundaryPolicy::createBackupCopy(mFinalPath, bkDir, &bErr);
+            if (bk.isEmpty()) {
+                discard();
+                errOut = bErr.isEmpty() ? QStringLiteral("Не удалось создать резервную копию DWG перед заменой.") : bErr;
+                return false;
+            }
+            mBackupPath = bk;
+        }
         QDir().mkpath(dstInfo.absolutePath());
         bool alreadyExists = false;
-        if (!moveFileNoOverwriteAtomic(mStagingPath, mFinalPath, alreadyExists, errOut)) {
+        if (!AiFileBoundaryPolicy::atomicReplaceFile(mStagingPath, mFinalPath, mAllowOverwriteExisting, &errOut, &alreadyExists)) {
             Q_UNUSED(alreadyExists);
             discard();
             return false;
@@ -530,9 +572,13 @@ public:
 private:
     bool mPrepared = false;
     bool mCommitted = false;
+    bool mAllowOverwriteExisting = false;
+    bool mAllowTransactionalInPlace = false;
+    QString mTempDir;
     QString mSrcPath;
     QString mFinalPath;
     QString mStagingPath;
+    QString mBackupPath;
 };
 
 QString formatHostDocDisplayTitle(const AiHostDocumentInfo &doc)
@@ -2409,8 +2455,14 @@ QJsonObject AiDwgEngine::editDwgAttributes(const QJsonObject &args)
     OwnedDwgOutputTarget outputTarget;
     QString outErr;
     const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, tempDir);
-    if (!outputTarget.prepare(srcPath, args.value("output_path").toString(), defaultOutDir, tempDir, slug,
-                              QStringLiteral("attr"), ext, args.value("_allow_overwrite_existing").toBool(false), outErr)) {
+    const bool inPlaceAllowed = args.value(QStringLiteral("_allow_transactional_in_place")).toBool(false);
+    QString reqOut = args.value("output_path").toString().trimmed();
+    if (reqOut.isEmpty() && canInPlaceUpdateDwgSource(args, srcPath, plotId, cleanup)) {
+        reqOut = srcPath;
+    }
+    if (!outputTarget.prepare(srcPath, reqOut, defaultOutDir, tempDir, slug,
+                              QStringLiteral("attr"), ext, args.value("_allow_overwrite_existing").toBool(false), outErr,
+                              inPlaceAllowed)) {
         return makeError(outErr);
     }
     if (AiToolCancellation::isCancelled()) {
@@ -2553,6 +2605,10 @@ QJsonObject AiDwgEngine::editDwgAttributes(const QJsonObject &args)
     }
 
     finalResult.insert("output_path", committedPath);
+    if (!outputTarget.backupPath().isEmpty()) {
+        finalResult.insert("backup_path", outputTarget.backupPath());
+        finalResult.insert("in_place_updated", true);
+    }
     finalResult.insert("edited", true);
     finalResult.insert("saved", true);
     finalResult.insert("no_effective_changes", false);
@@ -2584,8 +2640,14 @@ QJsonObject AiDwgEngine::replaceDwgText(const QJsonObject &args)
     OwnedDwgOutputTarget outputTarget;
     QString outErr;
     const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, tempDir);
-    if (!outputTarget.prepare(srcPath, args.value("output_path").toString(), defaultOutDir, tempDir, slug,
-                              QStringLiteral("text"), ext, args.value("_allow_overwrite_existing").toBool(false), outErr)) {
+    const bool inPlaceAllowed = args.value(QStringLiteral("_allow_transactional_in_place")).toBool(false);
+    QString reqOut = args.value("output_path").toString().trimmed();
+    if (reqOut.isEmpty() && canInPlaceUpdateDwgSource(args, srcPath, plotId, cleanup)) {
+        reqOut = srcPath;
+    }
+    if (!outputTarget.prepare(srcPath, reqOut, defaultOutDir, tempDir, slug,
+                              QStringLiteral("text"), ext, args.value("_allow_overwrite_existing").toBool(false), outErr,
+                              inPlaceAllowed)) {
         return makeError(outErr);
     }
     if (AiToolCancellation::isCancelled()) {
@@ -2746,6 +2808,10 @@ QJsonObject AiDwgEngine::replaceDwgText(const QJsonObject &args)
     }
 
     finalResult.insert("output_path", committedPath);
+    if (!outputTarget.backupPath().isEmpty()) {
+        finalResult.insert("backup_path", outputTarget.backupPath());
+        finalResult.insert("in_place_updated", true);
+    }
     finalResult.insert("edited", true);
     finalResult.insert("saved", true);
     finalResult.insert("no_effective_changes", false);
@@ -2772,8 +2838,14 @@ QJsonObject AiDwgEngine::fixDwgLayers(const QJsonObject &args)
     OwnedDwgOutputTarget outputTarget;
     QString outErr;
     const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, tempDir);
-    if (!outputTarget.prepare(srcPath, args.value("output_path").toString(), defaultOutDir, tempDir, slug,
-                              QStringLiteral("layers"), ext, args.value("_allow_overwrite_existing").toBool(false), outErr)) {
+    const bool inPlaceAllowed = args.value(QStringLiteral("_allow_transactional_in_place")).toBool(false);
+    QString reqOut = args.value("output_path").toString().trimmed();
+    if (reqOut.isEmpty() && canInPlaceUpdateDwgSource(args, srcPath, plotId, cleanup)) {
+        reqOut = srcPath;
+    }
+    if (!outputTarget.prepare(srcPath, reqOut, defaultOutDir, tempDir, slug,
+                              QStringLiteral("layers"), ext, args.value("_allow_overwrite_existing").toBool(false), outErr,
+                              inPlaceAllowed)) {
         return makeError(outErr);
     }
     if (AiToolCancellation::isCancelled()) {
@@ -2860,6 +2932,10 @@ QJsonObject AiDwgEngine::fixDwgLayers(const QJsonObject &args)
         return makeError(commitErr);
     }
     finalResult.insert("output_path", committedPath);
+    if (!outputTarget.backupPath().isEmpty()) {
+        finalResult.insert("backup_path", outputTarget.backupPath());
+        finalResult.insert("in_place_updated", true);
+    }
     finalResult.insert("saved", true);
     finalResult.insert("plot_id", plotId);
     finalResult.insert("title", title);
@@ -2921,8 +2997,14 @@ QJsonObject AiDwgEngine::auditPurgeDwg(const QJsonObject &args)
     OwnedDwgOutputTarget outputTarget;
     QString outErr;
     const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, tempDir);
-    if (!outputTarget.prepare(srcPath, args.value("output_path").toString(), defaultOutDir, tempDir, slug,
-                              QStringLiteral("purged"), ext, args.value("_allow_overwrite_existing").toBool(false), outErr)) {
+    const bool inPlaceAllowed = args.value(QStringLiteral("_allow_transactional_in_place")).toBool(false);
+    QString reqOut = args.value("output_path").toString().trimmed();
+    if (reqOut.isEmpty() && canInPlaceUpdateDwgSource(args, srcPath, plotId, cleanup)) {
+        reqOut = srcPath;
+    }
+    if (!outputTarget.prepare(srcPath, reqOut, defaultOutDir, tempDir, slug,
+                              QStringLiteral("purged"), ext, args.value("_allow_overwrite_existing").toBool(false), outErr,
+                              inPlaceAllowed)) {
         return makeError(outErr);
     }
     if (AiToolCancellation::isCancelled()) {
@@ -3016,6 +3098,10 @@ QJsonObject AiDwgEngine::auditPurgeDwg(const QJsonObject &args)
         return makeError(commitErr);
     }
     finalResult.insert("output_path", committedPath);
+    if (!outputTarget.backupPath().isEmpty()) {
+        finalResult.insert("backup_path", outputTarget.backupPath());
+        finalResult.insert("in_place_updated", true);
+    }
     finalResult.insert("cleaned_size_bytes", QFileInfo(committedPath).size());
     finalResult.insert("saved", true);
     finalResult.insert("plot_id", plotId);
@@ -3144,9 +3230,21 @@ QJsonObject AiDwgEngine::buildDwgDrawing(const QJsonObject &rawArgs)
         libPath = downloadedLib;
     }
 
+    const bool inPlaceBuild = args.value(QStringLiteral("_allow_transactional_in_place")).toBool(false)
+                              && QFileInfo::exists(outPath);
+    const QString outExt = QFileInfo(outPath).suffix().isEmpty() ? QStringLiteral("dwg") : QFileInfo(outPath).suffix().toLower();
+    const QString coreOutPath = inPlaceBuild
+        ? (tempDir + QStringLiteral(".aidwg_build_stage_%1.%2").arg(uid, outExt))
+        : outPath;
+    auto stageCleanup = qScopeGuard([&]() {
+        if (inPlaceBuild && !coreOutPath.isEmpty() && QFileInfo::exists(coreOutPath)) {
+            QFile::remove(coreOutPath);
+        }
+    });
+
     QJsonObject req = args;
     req.insert(QStringLiteral("op"), QStringLiteral("build_drawing"));
-    req.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outPath));
+    req.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(coreOutPath));
     if (!tplPath.isEmpty()) {
         req.insert(QStringLiteral("template_path"), QDir::toNativeSeparators(tplPath));
     }
@@ -3251,6 +3349,23 @@ QJsonObject AiDwgEngine::buildDwgDrawing(const QJsonObject &rawArgs)
             "Проверьте формат примитивов entities (line: p1/p2, rect: p1/p2, polyline: points, circle: center/radius) "
             "или передайте спецификацию строкой в spec_json.")
             .arg(warns.isEmpty() ? QString() : QStringLiteral("Предупреждения ядра: %1. ").arg(warns.join(QStringLiteral("; ")))));
+    }
+    if (inPlaceBuild) {
+        if (!QFileInfo::exists(coreOutPath) || QFileInfo(coreOutPath).size() <= 0) {
+            return makeError(QStringLiteral("Построение DWG не создало непустой файл; существующий чертёж не изменён."));
+        }
+        QString bErr;
+        const QString bkDir = QDir(tempDir).filePath(QStringLiteral(".aicore_backups"));
+        const QString bk = AiFileBoundaryPolicy::createBackupCopy(outPath, bkDir, &bErr);
+        if (bk.isEmpty()) {
+            return makeError(bErr.isEmpty() ? QStringLiteral("Не удалось создать резервную копию перед заменой DWG.") : bErr);
+        }
+        QString mvErr;
+        if (!AiFileBoundaryPolicy::atomicReplaceFile(coreOutPath, outPath, true, &mvErr)) {
+            return makeError(mvErr);
+        }
+        resObj.insert(QStringLiteral("backup_path"), bk);
+        resObj.insert(QStringLiteral("in_place_updated"), true);
     }
     resObj.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outPath));
 
@@ -3366,8 +3481,14 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
     OwnedDwgOutputTarget outputTarget;
     QString outErr;
     const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, tempDir);
-    if (!outputTarget.prepare(srcPath, args.value(QStringLiteral("output_path")).toString(), defaultOutDir, tempDir, slug,
-                              QStringLiteral("geom"), ext, args.value(QStringLiteral("_allow_overwrite_existing")).toBool(false), outErr)) {
+    const bool inPlaceAllowed = args.value(QStringLiteral("_allow_transactional_in_place")).toBool(false);
+    QString reqOut = args.value(QStringLiteral("output_path")).toString().trimmed();
+    if (reqOut.isEmpty() && canInPlaceUpdateDwgSource(args, srcPath, plotId, cleanup)) {
+        reqOut = srcPath;
+    }
+    if (!outputTarget.prepare(srcPath, reqOut, defaultOutDir, tempDir, slug,
+                              QStringLiteral("geom"), ext, args.value(QStringLiteral("_allow_overwrite_existing")).toBool(false), outErr,
+                              inPlaceAllowed)) {
         return makeError(outErr);
     }
     if (AiToolCancellation::isCancelled()) {
@@ -3655,6 +3776,10 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
     }
 
     finalResult.insert(QStringLiteral("output_path"), committedPath);
+    if (!outputTarget.backupPath().isEmpty()) {
+        finalResult.insert(QStringLiteral("backup_path"), outputTarget.backupPath());
+        finalResult.insert(QStringLiteral("in_place_updated"), true);
+    }
     finalResult.insert(QStringLiteral("edited"), true);
     finalResult.insert(QStringLiteral("saved"), true);
     finalResult.insert(QStringLiteral("no_effective_changes"), false);
