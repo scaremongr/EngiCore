@@ -5,6 +5,7 @@
 #include "AiAgentService.h"
 #include "AiLlmClient.h"
 #include "AiPrivacyShield.h"
+#include "artifacts/AiDraftTransaction.h"
 #include "artifacts/AiWorkspaceOverlay.h"
 #include "runtime/AiEditSelfVerificationGate.h"
 #include "runtime/AiModelTransport.h"
@@ -86,6 +87,10 @@ public:
     const QList<AiStagedAction> &stagedActions() const { return mStagedActions; }
     void approveStagedActions(const QList<int> &indices) { applyStagedActions(indices); }
     void discardAllStagedActions() { onDiscardPlanClicked(); }
+    /// S2-06: 1-click byte-for-byte rollback of local file changes from the last Autonomous turn.
+    bool hasUndoableTurnFileChanges() const { return mLastTurnFileJournal.hasRollbackableChanges(); }
+    bool undoLastTurnFileChanges(QString *summaryOut = nullptr);
+    QPushButton *undoLastTurnFilesButton() const { return mUndoTurnFilesBtn; }
     bool isWaitingUserChoice() const;
     bool hasUnreadUpdate() const { return mHasUnreadUpdate; }
     bool hasLastError() const { return mHasLastError; }
@@ -257,6 +262,7 @@ private slots:
     void onReviewPlanClicked();
     void onApproveAllStagedClicked();
     void onDiscardPlanClicked();
+    void onUndoLastTurnFilesClicked();
     void onManageSessionsClicked();
     void rebuildSessionsMenu();
     void onOpenProjectKnowledgeClicked();
@@ -496,7 +502,10 @@ private:
     QHash<int, QString> mActiveDwgDraftByPlotId; // Latest local DWG draft per plot_id for iterative multi-step editing
     QHash<QString, QString> mActiveTwinDraftByTargetPath; // Latest local project_twin.json draft in Plan Mode
     AiWorkspaceOverlay mWorkspaceOverlay; // Universal virtual workspace draft overlay (W3-04)
+    AiTurnFileRollbackJournal mLastTurnFileJournal; // Per-turn file rollback journal for Autonomous mode (S2-06)
     void syncWorkspaceOverlayConfig();
+    void updateUndoTurnBarUi();
+    QString resolveLocalToolFilePath(const QString &rawPath) const;
     QString resolveActiveTwinDraftForArgs(const QJsonObject &args) const;
     QString activeDwgDraftPathForPlot(int plotId) const;
     int findTrackedDraftPlotIdByPath(const QString &filePath) const;
@@ -537,6 +546,9 @@ private:
     QPushButton *mReviewBtn = nullptr;
     QPushButton *mApproveBtn = nullptr;
     QPushButton *mDiscardBtn = nullptr;
+    QFrame *mUndoTurnBar = nullptr;
+    QLabel *mUndoTurnLabel = nullptr;
+    QPushButton *mUndoTurnFilesBtn = nullptr;
 
     QJsonArray mMessages;
     QList<AiStagedAction> mStagedActions;

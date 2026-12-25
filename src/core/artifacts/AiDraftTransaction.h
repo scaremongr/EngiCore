@@ -177,4 +177,52 @@ private:
     bool mBegan = false;
 };
 
+/// S2-06: Per-turn local file rollback journal (works even in Autonomous mode)
+/// enabling 1-click byte-for-byte restoration of modified files and deletion of
+/// newly created files from the last agent turn.
+struct AICORE_EXPORT AiTurnFileSnapshot {
+    QString targetPath;
+    bool existedBefore = false;
+    QString backupPath;
+    QString beforeSha256;
+    QString toolName;
+};
+
+class AICORE_EXPORT AiTurnFileRollbackJournal
+{
+public:
+    AiTurnFileRollbackJournal() = default;
+    ~AiTurnFileRollbackJournal();
+
+    void clear();
+    bool beginTurn(const QString &journalBaseDir = QString());
+
+    /// Snapshots original file bytes BEFORE a write tool mutates `filePath`.
+    /// Idempotent per canonical path within a turn (always keeps the pre-turn state).
+    void snapshotBeforeWrite(const QString &filePath, const QString &toolName);
+
+    /// Records any output/created path produced by a write tool after execution.
+    void recordTouchedPath(const QString &filePath, const QString &toolName);
+
+    /// True if at least one file was created or its on-disk bytes actually changed.
+    bool hasRollbackableChanges() const;
+    int changedFileCount() const;
+    QStringList touchedPaths() const;
+    QList<AiTurnFileSnapshot> snapshots() const { return mSnapshots; }
+
+    /// Restores modified files byte-for-byte and removes newly created files.
+    bool rollbackAll(QStringList &restoredPathsOut,
+                     QStringList &deletedPathsOut,
+                     QString *errOut = nullptr);
+
+private:
+    static QString normalizeKey(const QString &path);
+    static QString sha256HexOfFile(const QString &path);
+
+    QString mSessionBackupDir;
+    QList<AiTurnFileSnapshot> mSnapshots;
+    QHash<QString, int> mIndexByKey;
+    int mBackupSeq = 0;
+};
+
 #endif // AIDRAFTTRANSACTION_H

@@ -80,6 +80,7 @@ public:
     bool jumpToVisualRemark(const QString &remarkId);
     quint64 activeVisualGeneration() const { return mAsyncPreviewGen; }
     int displayedVisualPageCount() const { return mCurrentVisuals.afterPages.size(); }
+    int displayedBeforeVisualPageCount() const { return mCurrentVisuals.beforePages.size(); }
     int currentDisplayedSheetIndex() const { return mCurrentSheetIdx; }
     QString displayedVisualDiagnostics() const;
     bool isAsyncPreviewBusy() const { return mAsyncPreviewBusy; }

@@ -1839,6 +1839,25 @@ void AiChatSessionPane::setupUi()
     mStagingBar->setVisible(false);
     root->addWidget(mStagingBar);
 
+    // S2-06: Per-turn file rollback bar (shown after Autonomous-mode turns that modified/created local files)
+    mUndoTurnBar = new QFrame(container);
+    mUndoTurnBar->setObjectName(QStringLiteral("aiUndoTurnBar"));
+    mUndoTurnBar->setFrameShape(QFrame::NoFrame);
+    auto *undoLayout = new QHBoxLayout(mUndoTurnBar);
+    undoLayout->setContentsMargins(6, 4, 6, 4);
+    undoLayout->setSpacing(6);
+    mUndoTurnLabel = new QLabel(tr("Файлы изменены за последний ход"), mUndoTurnBar);
+    mUndoTurnLabel->setWordWrap(true);
+    mUndoTurnFilesBtn = new QPushButton(tr("↶ Откатить последние изменения файлов"), mUndoTurnBar);
+    mUndoTurnFilesBtn->setObjectName(QStringLiteral("aiUndoTurnFilesBtn"));
+    mUndoTurnFilesBtn->setCursor(Qt::PointingHandCursor);
+    mUndoTurnFilesBtn->setToolTip(tr("Побайтово восстановить изменённые файлы и удалить вновь созданные за последний ход агента"));
+    connect(mUndoTurnFilesBtn, &QPushButton::clicked, this, &AiChatSessionPane::onUndoLastTurnFilesClicked);
+    undoLayout->addWidget(mUndoTurnLabel, 1);
+    undoLayout->addWidget(mUndoTurnFilesBtn, 0);
+    mUndoTurnBar->setVisible(false);
+    root->addWidget(mUndoTurnBar);
+
     // Quick-choice options widget (appears when assistant proposes numbered/lettered choices to the engineer)
     mChoicesBar = new QFrame(container);
     mChoicesBar->setObjectName("aiChoicesBar");
@@ -7351,6 +7370,88 @@ void AiChatSessionPane::onDiscardPlanClicked()
     saveCurrentSession();
 }
 
+QString AiChatSessionPane::resolveLocalToolFilePath(const QString &rawPath) const
+{
+    const QString trimmed = rawPath.trimmed();
+    if (trimmed.isEmpty()) return {};
+    const QFileInfo fi(trimmed);
+    if (fi.isAbsolute()) {
+        return QDir::cleanPath(fi.absoluteFilePath());
+    }
+    if (!mAttachedLocalFolders.isEmpty()) {
+        return QDir::cleanPath(QDir(mAttachedLocalFolders.first()).filePath(trimmed));
+    }
+    return QDir::cleanPath(fi.absoluteFilePath());
+}
+
+void AiChatSessionPane::updateUndoTurnBarUi()
+{
+    if (!mUndoTurnBar || !mUndoTurnLabel || !mUndoTurnFilesBtn) return;
+    const bool show = (mExecutionMode != AiExecutionMode::PlanStaging) && mLastTurnFileJournal.hasRollbackableChanges();
+    mUndoTurnBar->setVisible(show);
+    mUndoTurnFilesBtn->setVisible(show);
+    if (show) {
+        const int cnt = mLastTurnFileJournal.changedFileCount();
+        mUndoTurnLabel->setText(tr("За последний ход изменено/создано файлов: %1").arg(cnt));
+        mUndoTurnFilesBtn->setEnabled(!mBusy);
+    }
+}
+
+bool AiChatSessionPane::undoLastTurnFileChanges(QString *summaryOut)
+{
+    if (!mLastTurnFileJournal.hasRollbackableChanges()) {
+        if (summaryOut) *summaryOut = tr("Нет изменений файлов последнего хода для отката.");
+        updateUndoTurnBarUi();
+        return false;
+    }
+
+    QStringList restored, deleted;
+    QString err;
+    const bool ok = mLastTurnFileJournal.rollbackAll(restored, deleted, &err);
+    updateUndoTurnBarUi();
+
+    if (!ok) {
+        const QString msg = tr("Ошибка отката последних изменений файлов: %1").arg(err);
+        if (summaryOut) *summaryOut = msg;
+        appendSystemNote(msg.toHtmlEscaped(), true);
+        return false;
+    }
+
+    QStringList parts;
+    if (!restored.isEmpty()) {
+        QStringList names;
+        for (const QString &p : restored) names << QFileInfo(p).fileName();
+        parts << tr("восстановлены: %1").arg(names.join(QStringLiteral(", ")));
+    }
+    if (!deleted.isEmpty()) {
+        QStringList names;
+        for (const QString &p : deleted) names << QFileInfo(p).fileName();
+        parts << tr("удалены новые: %1").arg(names.join(QStringLiteral(", ")));
+    }
+    const QString summary = tr("↶ Откат последних изменений файлов выполнен (%1).")
+                                .arg(parts.isEmpty() ? tr("без изменений") : parts.join(QStringLiteral("; ")));
+    if (summaryOut) *summaryOut = summary;
+
+    // Inform both the engineer (chat UI) and the LLM (conversation history) about the rollback
+    appendSystemNote(summary.toHtmlEscaped());
+    mMessages.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("system")},
+        {QStringLiteral("content"),
+         QStringLiteral("[Система: Пользователь откатил последние изменения файлов хода — %1. "
+                        "Учитывай это состояние файлов в следующих шагах.]")
+             .arg(parts.join(QStringLiteral("; ")))}
+    });
+    mReadToolCache.clear();
+    notifySessionFilesChanged();
+    saveCurrentSession();
+    return true;
+}
+
+void AiChatSessionPane::onUndoLastTurnFilesClicked()
+{
+    undoLastTurnFileChanges(nullptr);
+}
+
 void AiChatSessionPane::applyStagedActions(const QList<int> &indices)
 {
     if (!mService || mApplyingPlan) return;
@@ -12493,6 +12594,28 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 out.syntheticResult = selfGuard->handleToolInPlanMode(tc, rc.accessContext);
                 return out;
             };
+        } else {
+            // S2-06: In Autonomous mode, snapshot any target local files BEFORE write tools execute
+            // so the engineer can roll back all file mutations of the last turn in 1 click!
+            mLastTurnFileJournal.beginTurn(QDir::tempPath() + QStringLiteral("/aicore_turn_rollback"));
+            updateUndoTurnBarUi();
+            rDeps.toolInterceptorOnlyForWrites = true;
+            rDeps.toolInterceptor = [selfGuard](const QString &toolName,
+                                                const QJsonObject &normArgs,
+                                                const AiRunContext &) -> AiToolInterceptOutcome {
+                AiToolInterceptOutcome out; // pass-through (handled=false)
+                if (!selfGuard || !selfGuard->mService) return out;
+                if (selfGuard->mService->isReadOnlyToolCall(toolName, normArgs)) return out;
+                for (const char *k : {"output_path", "file_path", "path", "target_path", "dest_path"}) {
+                    const QString raw = normArgs.value(QLatin1String(k)).toString().trimmed();
+                    if (raw.isEmpty()) continue;
+                    const QString resolved = selfGuard->resolveLocalToolFilePath(raw);
+                    if (!resolved.isEmpty()) {
+                        selfGuard->mLastTurnFileJournal.snapshotBeforeWrite(resolved, toolName);
+                    }
+                }
+                return out;
+            };
         }
 
         mActiveCoreRunner = std::make_shared<AiAgentRunner>(runCtx, rCfg, rDeps);
@@ -12699,6 +12822,18 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     logEntry.ok = tOk;
                     logEntry.shortError = shortErr;
                     if (tOk) {
+                        if (selfGuard->mExecutionMode != AiExecutionMode::PlanStaging &&
+                            selfGuard->mService && !selfGuard->mService->isReadOnlyToolCall(tName, tArgs)) {
+                            const QJsonObject rSub = tRes.value(QStringLiteral("result")).isObject()
+                                ? tRes.value(QStringLiteral("result")).toObject()
+                                : tRes;
+                            for (const char *k : {"output_path", "file_path", "path", "written_path"}) {
+                                const QString p1 = selfGuard->resolveLocalToolFilePath(rSub.value(QLatin1String(k)).toString());
+                                if (!p1.isEmpty()) selfGuard->mLastTurnFileJournal.recordTouchedPath(p1, tName);
+                                const QString p2 = selfGuard->resolveLocalToolFilePath(tArgs.value(QLatin1String(k)).toString());
+                                if (!p2.isEmpty()) selfGuard->mLastTurnFileJournal.recordTouchedPath(p2, tName);
+                            }
+                        }
                         extractToolVisualsAndFiles(tName, tRes, tVisionImages, selfGuard->sessionMediaDir(),
                                                    logEntry.images, logEntry.files);
                     }
@@ -12859,6 +12994,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     selfGuard->mAgentTelemetryBar->updateRunnerState(runnerLabel, true);
                 }
                 selfGuard->setBusy(false);
+                selfGuard->updateUndoTurnBarUi();
                 selfGuard->refreshContextBudgetIndicator();
                 selfGuard->saveCurrentSession();
                 selfGuard->maybeTriggerBackgroundKnowledgeUpdate(answerText);
@@ -12912,6 +13048,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     selfGuard->appendSystemNote(displayErr.toHtmlEscaped(), ev.kind != QLatin1String("cancelled"));
                 }
                 selfGuard->setBusy(false);
+                selfGuard->updateUndoTurnBarUi();
                 selfGuard->refreshContextBudgetIndicator();
                 selfGuard->saveCurrentSession();
             }

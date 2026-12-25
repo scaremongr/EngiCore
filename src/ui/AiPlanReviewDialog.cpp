@@ -9,6 +9,7 @@
 #include "AiMarkdownViewer.h"
 #include "AiToolAccessPolicy.h"
 #include "AiToolCancellation.h"
+#include "documents/AiNativeOfficeRenderer.h"
 
 #include <QApplication>
 #include <QBuffer>
@@ -65,6 +66,7 @@
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 
@@ -128,6 +130,118 @@ QList<AiDiffRow> AiPlanReviewDialog::buildDiffRows(const AiStagedAction &action)
     auto addRow = [&](const QString &field, const QString &oldV, const QString &newV, AiDiffRow::Kind k) {
         rows.append(AiDiffRow{field, oldV, newV, k});
     };
+
+    // 0b. S2-06: Semantic "Before -> After" table for project_twin.json
+    const QString twinTargetPath = a.value(QStringLiteral("_overlay_target_path")).toString(
+        a.value(QStringLiteral("output_path")).toString(a.value(QStringLiteral("file_path")).toString())).trimmed();
+    const bool isTwinCard =
+        (tool == QLatin1String("save_project_twin")) ||
+        twinTargetPath.endsWith(QStringLiteral("project_twin.json"), Qt::CaseInsensitive) ||
+        action.previewFilePath.endsWith(QStringLiteral("project_twin.json"), Qt::CaseInsensitive);
+    if (isTwinCard) {
+        auto readJsonObj = [](const QString &p) -> QJsonObject {
+            if (p.isEmpty() || !QFileInfo::exists(p)) return {};
+            QFile f(p);
+            if (!f.open(QIODevice::ReadOnly)) return {};
+            const QJsonDocument d = QJsonDocument::fromJson(f.readAll());
+            return d.isObject() ? d.object() : QJsonObject{};
+        };
+        const QJsonObject oldTwin = readJsonObj(twinTargetPath);
+        QJsonObject newTwin = a.value(QStringLiteral("twin_json")).toObject();
+        if (newTwin.isEmpty() && !action.previewFilePath.trimmed().isEmpty()) {
+            newTwin = readJsonObj(action.previewFilePath.trimmed());
+        }
+        if (!newTwin.isEmpty()) {
+            const bool hadOld = !oldTwin.isEmpty();
+            auto compareField = [&](const QString &label, const QString &oldS, const QString &newS) {
+                if (oldS.isEmpty() && newS.isEmpty()) return;
+                if (oldS == newS) {
+                    addRow(label, oldS, newS, AiDiffRow::Kind::Info);
+                } else {
+                    addRow(label,
+                           oldS.isEmpty() ? QStringLiteral("—") : oldS,
+                           newS.isEmpty() ? QStringLiteral("(удалено)") : newS,
+                           oldS.isEmpty() ? AiDiffRow::Kind::Added
+                                          : (newS.isEmpty() ? AiDiffRow::Kind::Removed : AiDiffRow::Kind::Changed));
+                }
+            };
+            auto sumRoomArea = [](const QJsonObject &t) -> double {
+                double area = 0.0;
+                for (const QJsonValue &lv : t.value(QStringLiteral("levels")).toArray()) {
+                    for (const QJsonValue &rv : lv.toObject().value(QStringLiteral("rooms")).toArray()) {
+                        area += rv.toObject().value(QStringLiteral("area_m2")).toDouble(0.0);
+                    }
+                }
+                for (const QJsonValue &rv : t.value(QStringLiteral("rooms")).toArray()) {
+                    area += rv.toObject().value(QStringLiteral("area_m2")).toDouble(0.0);
+                }
+                return area;
+            };
+            auto countRooms = [](const QJsonObject &t) -> int {
+                int cnt = t.value(QStringLiteral("rooms")).toArray().size();
+                for (const QJsonValue &lv : t.value(QStringLiteral("levels")).toArray()) {
+                    cnt += lv.toObject().value(QStringLiteral("rooms")).toArray().size();
+                }
+                return cnt;
+            };
+
+            const QJsonObject oldProj = oldTwin.value(QStringLiteral("project")).toObject();
+            const QJsonObject newProj = newTwin.value(QStringLiteral("project")).toObject();
+            compareField(QStringLiteral("Проект · Название"),
+                         oldProj.value(QStringLiteral("name")).toString(),
+                         newProj.value(QStringLiteral("name")).toString());
+            compareField(QStringLiteral("Проект · Шифр"),
+                         oldProj.value(QStringLiteral("code")).toString(),
+                         newProj.value(QStringLiteral("code")).toString());
+            compareField(QStringLiteral("Домен модели"),
+                         oldTwin.value(QStringLiteral("domain")).toString(),
+                         newTwin.value(QStringLiteral("domain")).toString());
+
+            const int oldLevels = oldTwin.value(QStringLiteral("levels")).toArray().size();
+            const int newLevels = newTwin.value(QStringLiteral("levels")).toArray().size();
+            compareField(QStringLiteral("Этажи (levels)"),
+                         hadOld ? QString::number(oldLevels) : QString(),
+                         QString::number(newLevels));
+
+            const int oldRooms = countRooms(oldTwin);
+            const int newRooms = countRooms(newTwin);
+            compareField(QStringLiteral("Помещения (rooms)"),
+                         hadOld ? QString::number(oldRooms) : QString(),
+                         QString::number(newRooms));
+
+            const double oldArea = sumRoomArea(oldTwin);
+            const double newArea = sumRoomArea(newTwin);
+            if (oldArea > 0.0 || newArea > 0.0) {
+                compareField(QStringLiteral("Суммарная площадь, м²"),
+                             hadOld ? QString::number(oldArea, 'f', 1) : QString(),
+                             QString::number(newArea, 'f', 1));
+            }
+
+            // Semantic diff of remaining top-level sections (arrays / objects / scalars)
+            QSet<QString> allKeys;
+            for (const QString &k : oldTwin.keys()) allKeys.insert(k);
+            for (const QString &k : newTwin.keys()) allKeys.insert(k);
+            QStringList sortedKeys = allKeys.values();
+            std::sort(sortedKeys.begin(), sortedKeys.end());
+            for (const QString &k : sortedKeys) {
+                if (k == QLatin1String("project") || k == QLatin1String("domain") ||
+                    k == QLatin1String("levels") || k == QLatin1String("rooms")) {
+                    continue;
+                }
+                const QJsonValue ov = oldTwin.value(k);
+                const QJsonValue nv = newTwin.value(k);
+                if (ov == nv) continue;
+                auto summarizeVal = [](const QJsonValue &v) -> QString {
+                    if (v.isUndefined() || v.isNull()) return {};
+                    if (v.isArray()) return QStringLiteral("%1 элем.").arg(v.toArray().size());
+                    if (v.isObject()) return QStringLiteral("%1 полей").arg(v.toObject().size());
+                    return prettyVal(v);
+                };
+                compareField(QStringLiteral("Twin · %1").arg(k), summarizeVal(ov), summarizeVal(nv));
+            }
+            if (!rows.isEmpty()) return rows;
+        }
+    }
 
     // 1. Project Card (standalone fallback without DB)
     if (tool == "update_project_card") {
@@ -2825,6 +2939,40 @@ AiPlanReviewDialog::CachedActionVisuals AiPlanReviewDialog::loadVisualsForAction
         return QString();
     };
 
+    auto resolveBeforeOriginalPath = [&](const QString &fallbackExt) -> QString {
+        if (existingPlotId > 0) {
+            const QString dbOrig = downloadDbOriginalFile(existingPlotId, fallbackExt);
+            if (!dbOrig.isEmpty()) return dbOrig;
+        }
+        const QString cleanAfter = QDir::cleanPath(QFileInfo(fp).absoluteFilePath());
+        for (const char *k : {"_overlay_target_path", "target_path", "file_path", "output_path"}) {
+            const QString cand = a.arguments.value(QLatin1String(k)).toString().trimmed();
+            if (cand.isEmpty() || !QFileInfo::exists(cand) || !QFileInfo(cand).isFile()) continue;
+            const QString cleanCand = QDir::cleanPath(QFileInfo(cand).absoluteFilePath());
+            if (cleanCand.compare(cleanAfter, Qt::CaseInsensitive) != 0) {
+                return cleanCand;
+            }
+        }
+        return {};
+    };
+
+    auto renderNativeOfficeToPages = [this](const QString &officePath, const QString &tag) -> QList<QPair<QString, QString>> {
+        QList<QPair<QString, QString>> out;
+        if (!mTempDir || !mTempDir->isValid() || !AiNativeOfficeRenderer::supportsExtension(officePath)) return out;
+        const QString outDir = mTempDir->filePath(QStringLiteral("native_office_%1").arg(tag));
+        QStringList pngPaths;
+        AiNativeOfficeRenderResult nRes;
+        AiNativeOfficeRenderOptions nOpts;
+        nOpts.dpi = 140;
+        nOpts.maxPages = 16;
+        if (AiNativeOfficeRenderer::renderToPngFiles(officePath, outDir, pngPaths, nRes, nOpts)) {
+            for (int i = 0; i < pngPaths.size(); ++i) {
+                out.append({pngPaths.at(i), tr("Стр. %1 из %2").arg(i + 1).arg(pngPaths.size())});
+            }
+        }
+        return out;
+    };
+
     // ── Case A: CAD Drawings (DWG / DXF) ──
     if (hasLocalFile && (ext == QLatin1String("dwg") || ext == QLatin1String("dxf"))) {
         QApplication::setOverrideCursor(Qt::WaitCursor);
@@ -2839,11 +2987,9 @@ AiPlanReviewDialog::CachedActionVisuals AiPlanReviewDialog::loadVisualsForAction
                 seenPaths.insert(cp);
             }
         }
-        if (existingPlotId > 0) {
-            const QString origDwg = downloadDbOriginalFile(existingPlotId, ext);
-            if (!origDwg.isEmpty()) {
-                vis.beforePages = renderDwgToPages(origDwg);
-            }
+        const QString origDwg = resolveBeforeOriginalPath(ext);
+        if (!origDwg.isEmpty()) {
+            vis.beforePages = renderDwgToPages(origDwg);
         }
         QApplication::restoreOverrideCursor();
         vis.preferCanvas = !vis.afterPages.isEmpty();
@@ -2890,21 +3036,41 @@ AiPlanReviewDialog::CachedActionVisuals AiPlanReviewDialog::loadVisualsForAction
         }
         vis.preferCanvas = !vis.afterPages.isEmpty();
     }
-    // ── Case D: Excel Spreadsheets (.xlsx / .xls) ──
-    else if (hasLocalFile && (ext == QLatin1String("xlsx") || ext == QLatin1String("xls"))) {
+    // ── Case D: Excel Spreadsheets (.xlsx / .xlsm / .xls) — S2-06 Native Qt Visual Compare + HTML fallback ──
+    else if (hasLocalFile && (ext == QLatin1String("xlsx") || ext == QLatin1String("xlsm") || ext == QLatin1String("xls"))) {
+        const QString tag = QString::number(qHash(cacheKey), 16);
+        if (AiNativeOfficeRenderer::supportsExtension(fp)) {
+            vis.afterPages = renderNativeOfficeToPages(fp, QStringLiteral("xls_after_") + tag);
+            const QString origXlsx = resolveBeforeOriginalPath(ext);
+            if (!origXlsx.isEmpty() && AiNativeOfficeRenderer::supportsExtension(origXlsx)) {
+                vis.beforePages = renderNativeOfficeToPages(origXlsx, QStringLiteral("xls_before_") + tag);
+            }
+            vis.preferCanvas = !vis.afterPages.isEmpty();
+        }
         vis.richHtml = QStringLiteral("<div style='margin-bottom:6px;'><b>📊 Таблица Excel:</b> <code>%1</code> (%2 КБ)</div>")
                            .arg(fi.fileName().toHtmlEscaped())
                            .arg(qMax<qint64>(1, fi.size() / 1024))
                      + AiExcelProEngine::renderHtmlPreview(fp, mDarkTheme, 28, 12);
     }
-    // ── Case E: Word Documents (.docx / .doc / .rtf) — Side-by-Side Visual Diff + Structured Document View ──
-    else if (hasLocalFile && (ext == QLatin1String("docx") || ext == QLatin1String("doc") || ext == QLatin1String("rtf"))) {
+    // ── Case E: Word Documents (.docx / .docm / .doc / .rtf) — S2-06 Native Qt Page Diff + Structured View ──
+    else if (hasLocalFile && (ext == QLatin1String("docx") || ext == QLatin1String("docm") ||
+                              ext == QLatin1String("doc") || ext == QLatin1String("rtf"))) {
+        const QString tag = QString::number(qHash(cacheKey), 16);
+        const QString origWordPath = resolveBeforeOriginalPath(ext);
+        if (AiNativeOfficeRenderer::supportsExtension(fp)) {
+            vis.afterPages = renderNativeOfficeToPages(fp, QStringLiteral("doc_after_") + tag);
+            if (!origWordPath.isEmpty() && AiNativeOfficeRenderer::supportsExtension(origWordPath)) {
+                vis.beforePages = renderNativeOfficeToPages(origWordPath, QStringLiteral("doc_before_") + tag);
+            }
+            vis.preferCanvas = !vis.afterPages.isEmpty();
+        }
+
         QString html = QStringLiteral("<div style='margin-bottom:8px;'><b>📄 Документ Word:</b> <code>%1</code> (%2 КБ)</div>")
                            .arg(fi.fileName().toHtmlEscaped())
                            .arg(qMax<qint64>(1, fi.size() / 1024));
 
-        if (existingPlotId > 0) {
-            const QString origPath = downloadDbOriginalFile(existingPlotId, ext);
+        if (!origWordPath.isEmpty()) {
+            const QString origPath = origWordPath;
             if (!origPath.isEmpty()) {
                 const QJsonObject cmp = AiEngineeringTools::compareDocumentVersions(QJsonObject{
                     {"file_path_old", origPath},
