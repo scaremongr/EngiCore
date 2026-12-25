@@ -2360,14 +2360,18 @@ void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
         reply->deleteLater();
         nam->deleteLater();
 
-        if (!self || cancel->cancelled.load() || req->gen != self->mRequestGen) {
-            return;
-        }
-        if (self->mCancelHandle == cancel) {
-            self->mCancelHandle.reset();
-        }
-        HttpResult out{transportOk, statusCode, *bodyBuf, errStr, retryAfterSec, interrupted};
-        self->completeHttpAttempt(req, attempt, out);
+        if (!self) return;
+        const HttpResult out{transportOk, statusCode, *bodyBuf, errStr, retryAfterSec, interrupted};
+        // Queued like the deltas flushed above, so the last piece of text is delivered before chatFinished.
+        QMetaObject::invokeMethod(self, [self, req, attempt, cancel, out]() {
+            if (!self || cancel->cancelled.load() || req->gen != self->mRequestGen) {
+                return;
+            }
+            if (self->mCancelHandle == cancel) {
+                self->mCancelHandle.reset();
+            }
+            self->completeHttpAttempt(req, attempt, out);
+        }, Qt::QueuedConnection);
     });
 #endif
 }
@@ -3296,7 +3300,10 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
                 sseBuf->remove(0, nl + 1);
                 if (!line.startsWith("data:")) continue;
                 const QByteArray payload = line.mid(5).trimmed();
-                if (payload == "[DONE]") progress->stage.store(StreamProgress::Closed);
+                if (payload == "[DONE]") {
+                    coalescer->flush(true); // the connection may stay open, onStreamEnd is not guaranteed
+                    progress->stage.store(StreamProgress::Closed);
+                }
                 if (payload.isEmpty() || payload == "[DONE]") continue;
                 const QJsonDocument d = QJsonDocument::fromJson(payload);
                 if (!d.isObject()) continue;
@@ -3325,6 +3332,7 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
                 const QJsonArray toolDeltas = delta.value("tool_calls").toArray();
                 if (!toolDeltas.isEmpty()) progress->token(true);
                 if (!choices.first().toObject().value("finish_reason").toString().isEmpty()) {
+                    coalescer->flush(true);
                     progress->stage.store(StreamProgress::Finished);
                 }
                 for (const QJsonValue &tcv : toolDeltas) {
@@ -4002,6 +4010,7 @@ void AiLlmClient::sendAnthropic(const AiProviderProfile &profile,
                         if (!th.isEmpty()) coalescer->pushReasoning(th);
                     }
                 } else if (evType == "message_stop") {
+                    coalescer->flush(true);
                     progress->stage.store(StreamProgress::Closed);
                 } else if (evType == "content_block_stop") {
                     progress->token(false); // the model may think before it opens the next block
