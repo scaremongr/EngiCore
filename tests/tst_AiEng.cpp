@@ -72,6 +72,7 @@ private slots:
     void testW317Native3dCsgHlrSlabOpeningsAndHipRoof();
     void testS301AutoZoomIssuesOnA1Sheet();
     void testS302DynamicBlockReconciliation();
+    void testS304MaterialCatalogAndMassPropertiesInTitleBlock();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -4368,6 +4369,173 @@ void tst_AiEng::testS302DynamicBlockReconciliation()
         }
     }
     QVERIFY(sawRawU101);
+}
+
+void tst_AiEng::testS304MaterialCatalogAndMassPropertiesInTitleBlock()
+{
+    QString exeErr, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &exeErr), qPrintable(exeErr));
+
+    // 1. Verify AiMaterialCatalog coverage & custom overrides
+    AiMaterialSpec st45;
+    QVERIFY(AiMaterialCatalog::lookup(QStringLiteral("Сталь 45"), st45));
+    QCOMPARE(st45.densityKgM3, 7850.0);
+    QVERIFY(st45.youngsModulusGpa > 190.0 && st45.yieldStrengthMpa > 300.0);
+
+    AiMaterialSpec al6061;
+    QVERIFY(AiMaterialCatalog::lookup(QStringLiteral("6061-T6"), al6061));
+    QCOMPARE(al6061.densityKgM3, 2700.0);
+
+    AiMaterialSpec tiVt6;
+    QVERIFY(AiMaterialCatalog::lookup(QStringLiteral("ВТ6"), tiVt6));
+    QCOMPARE(tiVt6.densityKgM3, 4430.0);
+
+    AiMaterialSpec b25;
+    QVERIFY(AiMaterialCatalog::lookup(QStringLiteral("B25"), b25));
+    QCOMPARE(b25.densityKgM3, 2450.0);
+
+    AiMaterialSpec absPoly;
+    QVERIFY(AiMaterialCatalog::lookup(QStringLiteral("ABS"), absPoly));
+    QCOMPARE(absPoly.densityKgM3, 1050.0);
+
+    const AiMaterialSpec customMat = AiMaterialCatalog::resolveFromJson(QJsonObject{
+        {QStringLiteral("material"), QStringLiteral("CustomAlloyX")},
+        {QStringLiteral("density_kg_m3"), 5120.0},
+        {QStringLiteral("E_gpa"), 140.0},
+        {QStringLiteral("yield_mpa"), 420.0},
+        {QStringLiteral("lambda_w_mk"), 22.5}
+    });
+    QCOMPARE(customMat.densityKgM3, 5120.0);
+    QCOMPARE(customMat.youngsModulusGpa, 140.0);
+    QCOMPARE(customMat.yieldStrengthMpa, 420.0);
+    QCOMPARE(customMat.thermalConductivityWMk, 22.5);
+    QVERIFY(customMat.isCustom);
+
+    // 2. Build hollow steel cylinder with flange & 4 bolt holes (Сталь 45, 7850 kg/m3)
+    // Flange: R=90, h=20 (z=0..20) with 4 bolt holes r=8 at PCD radius 72 mm
+    // Sleeve: R=50, h=100 (z=20..120); central through-bore r=25 through both
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QJsonObject flangeWithHoles{
+        {QStringLiteral("name"), QStringLiteral("Фланец")},
+        {QStringLiteral("material"), QStringLiteral("Сталь 45")},
+        {QStringLiteral("type"), QStringLiteral("subtract")},
+        {QStringLiteral("base"), QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("cylinder")},
+            {QStringLiteral("radius"), 90.0},
+            {QStringLiteral("height"), 20.0},
+            {QStringLiteral("segments"), 72}
+        }},
+        {QStringLiteral("tools"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("cylinder")}, {QStringLiteral("radius"), 25.0}, {QStringLiteral("height"), 30.0}, {QStringLiteral("segments"), 72}, {QStringLiteral("translate"), QJsonArray{0.0, 0.0, -5.0}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("cylinder")}, {QStringLiteral("radius"), 8.0}, {QStringLiteral("height"), 30.0}, {QStringLiteral("segments"), 36}, {QStringLiteral("translate"), QJsonArray{72.0, 0.0, -5.0}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("cylinder")}, {QStringLiteral("radius"), 8.0}, {QStringLiteral("height"), 30.0}, {QStringLiteral("segments"), 36}, {QStringLiteral("translate"), QJsonArray{-72.0, 0.0, -5.0}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("cylinder")}, {QStringLiteral("radius"), 8.0}, {QStringLiteral("height"), 30.0}, {QStringLiteral("segments"), 36}, {QStringLiteral("translate"), QJsonArray{0.0, 72.0, -5.0}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("cylinder")}, {QStringLiteral("radius"), 8.0}, {QStringLiteral("height"), 30.0}, {QStringLiteral("segments"), 36}, {QStringLiteral("translate"), QJsonArray{0.0, -72.0, -5.0}}}
+        }}
+    };
+
+    const QJsonObject sleeveHollow{
+        {QStringLiteral("name"), QStringLiteral("Втулка")},
+        {QStringLiteral("material"), QStringLiteral("Сталь 45")},
+        {QStringLiteral("type"), QStringLiteral("subtract")},
+        {QStringLiteral("base"), QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("cylinder")},
+            {QStringLiteral("radius"), 50.0},
+            {QStringLiteral("height"), 100.0},
+            {QStringLiteral("segments"), 72},
+            {QStringLiteral("translate"), QJsonArray{0.0, 0.0, 20.0}}
+        }},
+        {QStringLiteral("tool"), QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("cylinder")},
+            {QStringLiteral("radius"), 25.0},
+            {QStringLiteral("height"), 110.0},
+            {QStringLiteral("segments"), 72},
+            {QStringLiteral("translate"), QJsonArray{0.0, 0.0, 15.0}}
+        }}
+    };
+
+    const QJsonObject cadArgs{
+        {QStringLiteral("mode"), QStringLiteral("build_parametric")},
+        {QStringLiteral("name"), QStringLiteral("Фланец_втулка_Ст45")},
+        {QStringLiteral("project_code"), QStringLiteral("КМД-01.001")},
+        {QStringLiteral("material"), QStringLiteral("Сталь 45")},
+        {QStringLiteral("standards_profile"), QStringLiteral("RU_GOST")},
+        {QStringLiteral("layout_mode"), QStringLiteral("single_sheet")},
+        {QStringLiteral("output_dir"), tmp.path()},
+        {QStringLiteral("export_stl"), false},
+        {QStringLiteral("export_obj"), false},
+        {QStringLiteral("export_dwg"), true},
+        {QStringLiteral("dwg_views"), QJsonArray{QStringLiteral("front"), QStringLiteral("top")}},
+        {QStringLiteral("render_views"), QJsonArray{}},
+        {QStringLiteral("parts"), QJsonArray{flangeWithHoles, sleeveHollow}}
+    };
+
+    const QJsonObject resp = AiCadOfficeEngine::buildCad3d(cadArgs);
+    QVERIFY2(resp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(resp).toJson(QJsonDocument::Compact))));
+    const QJsonObject res = resp.value(QStringLiteral("result")).toObject();
+    const QJsonObject mp = res.value(QStringLiteral("mass_properties")).toObject();
+    QVERIFY2(!mp.isEmpty(), "build_cad_3d must return mass_properties");
+
+    // Analytical reference values
+    constexpr double pi = 3.14159265358979323846;
+    const double vFlangeRing = pi * (90.0 * 90.0 - 25.0 * 25.0) * 20.0;
+    const double vFourHoles = 4.0 * pi * (8.0 * 8.0) * 20.0;
+    const double vFlange = vFlangeRing - vFourHoles;
+    const double vBoss = pi * (50.0 * 50.0 - 25.0 * 25.0) * 100.0;
+    const double vExpected = vFlange + vBoss;
+    const double mExpectedKg = vExpected * 7850.0 * 1e-9;
+    const double zcExpected = (vFlange * 10.0 + vBoss * 70.0) / vExpected;
+    const double rho = 7850.0 * 1e-9;
+    const double izzFlangeRing = 0.5 * (vFlangeRing * rho) * (90.0 * 90.0 + 25.0 * 25.0);
+    const double izzFourHoles = 4.0 * ((pi * 64.0 * 20.0) * rho) * (0.5 * 64.0 + 72.0 * 72.0);
+    const double izzBoss = 0.5 * (vBoss * rho) * (50.0 * 50.0 + 25.0 * 25.0);
+    const double izzExpected = izzFlangeRing - izzFourHoles + izzBoss;
+
+    const double gotMassKg = mp.value(QStringLiteral("mass_kg")).toDouble(0.0);
+    const double massRelErr = std::abs(gotMassKg - mExpectedKg) / mExpectedKg;
+    QVERIFY2(massRelErr < 0.005,
+             qPrintable(QStringLiteral("Mass relative error %1%% >= 0.5%% (got=%2 kg, expected=%3 kg)")
+                            .arg(massRelErr * 100.0, 0, 'f', 3).arg(gotMassKg, 0, 'f', 4).arg(mExpectedKg, 0, 'f', 4)));
+
+    const QJsonArray com = mp.value(QStringLiteral("center_of_mass_mm")).toArray();
+    QCOMPARE(com.size(), 3);
+    QVERIFY2(std::abs(com.at(0).toDouble()) < 0.1 && std::abs(com.at(1).toDouble()) < 0.1 &&
+             std::abs(com.at(2).toDouble() - zcExpected) < 0.25,
+             qPrintable(QStringLiteral("Center of mass mismatch: got=[%1,%2,%3], expected=[0,0,%4]")
+                            .arg(com.at(0).toDouble()).arg(com.at(1).toDouble()).arg(com.at(2).toDouble()).arg(zcExpected)));
+
+    const QJsonObject inertia = mp.value(QStringLiteral("inertia_tensor_kg_mm2")).toObject();
+    const double gotIzz = inertia.value(QStringLiteral("Izz")).toDouble(0.0);
+    const double izzRelErr = std::abs(gotIzz - izzExpected) / izzExpected;
+    QVERIFY2(izzRelErr < 0.01,
+             qPrintable(QStringLiteral("Izz relative error %1%% >= 1%% (got=%2, expected=%3)")
+                            .arg(izzRelErr * 100.0, 0, 'f', 3).arg(gotIzz).arg(izzExpected)));
+
+    const QJsonArray pmom = mp.value(QStringLiteral("principal_moments_kg_mm2")).toArray();
+    QCOMPARE(pmom.size(), 3);
+    QVERIFY(pmom.at(0).toDouble() > 0.0 && pmom.at(0).toDouble() <= pmom.at(1).toDouble() &&
+            pmom.at(1).toDouble() <= pmom.at(2).toDouble());
+
+    // 3. Verify generated 2D DWG title block carries the GOST 2.109 rounded mass & material!
+    const QString dwgPath = res.value(QStringLiteral("dwg_path")).toString();
+    QVERIFY2(!dwgPath.isEmpty() && QFileInfo::exists(dwgPath), qPrintable(dwgPath));
+    const QString expectedMassLabel = mp.value(QStringLiteral("mass_title_block_gost")).toString();
+    QVERIFY(!expectedMassLabel.isEmpty());
+
+    const QJsonObject insp = AiDwgEngine::inspectDwg(QJsonObject{
+        {QStringLiteral("file_path"), dwgPath},
+        {QStringLiteral("include_blocks"), true},
+        {QStringLiteral("max_block_samples"), 50}
+    });
+    QVERIFY(insp.value(QStringLiteral("ok")).toBool());
+    const QJsonObject inspRes = insp.value(QStringLiteral("result")).toObject();
+    const QString inspDump = QString::fromUtf8(QJsonDocument(inspRes).toJson(QJsonDocument::Compact));
+    QVERIFY2(inspDump.contains(expectedMassLabel) && inspDump.contains(QStringLiteral("Сталь 45")),
+             qPrintable(QStringLiteral("Generated DWG title block missing mass '%1' or material 'Сталь 45': %2")
+                            .arg(expectedMassLabel, inspDump.left(1200))));
 }
 
 QTEST_MAIN(tst_AiEng)

@@ -2,6 +2,7 @@
 #define AIPARAMETRIC3DENGINE_H
 
 #include "AiCore_global.h"
+#include "engineering/AiMaterialCatalog.h"
 
 #include <QJsonObject>
 #include <QList>
@@ -20,6 +21,7 @@ struct AICORE_EXPORT AiParametric3dPartMesh
 {
     QString name;
     QString material;
+    AiMaterialSpec materialSpec;
     QString colorHex;
     QString ifcClass;
     QList<AiParametric3dVec3> vertices;
@@ -28,20 +30,31 @@ struct AICORE_EXPORT AiParametric3dPartMesh
     double bboxMax[3] = {0.0, 0.0, 0.0};
     double volumeMm3 = 0.0;
     double surfaceAreaMm2 = 0.0;
+    double densityKgM3 = 7850.0;
+    double massKg = 0.0;
+    double centerOfMassMm[3] = {0.0, 0.0, 0.0};
+    double inertiaTensorKgMm2[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}; // Ixx, Iyy, Izz, Ixy, Ixz, Iyz about CoM
+    double principalMomentsKgMm2[3] = {0.0, 0.0, 0.0};             // sorted ascending I1 <= I2 <= I3
     bool isManifold = false;
 };
 
 struct AICORE_EXPORT AiParametric3dModel
 {
     QString modelName;
+    QString primaryMaterialLabel;
     QList<AiParametric3dPartMesh> parts;
     double bboxMin[3] = {0.0, 0.0, 0.0};
     double bboxMax[3] = {0.0, 0.0, 0.0};
     double totalVolumeMm3 = 0.0;
     double totalAreaMm2 = 0.0;
+    double totalMassKg = 0.0;
+    double centerOfMassMm[3] = {0.0, 0.0, 0.0};
+    double inertiaTensorKgMm2[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}; // Ixx, Iyy, Izz, Ixy, Ixz, Iyz about assembly CoM
+    double principalMomentsKgMm2[3] = {0.0, 0.0, 0.0};
     int totalTriangles = 0;
 
     QJsonObject toSummaryJson() const;
+    QJsonObject massPropertiesJson() const;
 };
 
 /// Pure-C++20 universal parametric 3D geometry & mesh builder.
@@ -65,6 +78,11 @@ public:
                            const QString &op,
                            AiParametric3dPartMesh &outMesh,
                            QString *errOut = nullptr);
+
+    /// Recomputes bbox, signed volume, surface area, mass, center of mass, inertia tensor,
+    /// and principal moments of inertia for a single part mesh and for an entire assembly.
+    static void recomputePartMassProperties(AiParametric3dPartMesh &mesh);
+    static void recomputeModelMassProperties(AiParametric3dModel &model);
 
     /// Checks closed two-manifold topology (every directed edge has exact opposite twin, positive volume).
     static bool isWatertightManifold(const AiParametric3dPartMesh &mesh);

@@ -281,12 +281,60 @@ void ensureOutwardWindingIfClosed(AiParametric3dPartMesh &mesh)
     }
 }
 
+void computeSymmetric3x3Eigenvalues(const double tensor[6], double outSorted[3])
+{
+    // Symmetric 3x3 matrix: [Ixx, Ixy, Ixz; Ixy, Iyy, Iyz; Ixz, Iyz, Izz]
+    double a[3][3] = {
+        {tensor[0], tensor[3], tensor[4]},
+        {tensor[3], tensor[1], tensor[5]},
+        {tensor[4], tensor[5], tensor[2]}
+    };
+    for (int iter = 0; iter < 32; ++iter) {
+        int p = 0, q = 1;
+        double maxOff = std::abs(a[0][1]);
+        if (std::abs(a[0][2]) > maxOff) { maxOff = std::abs(a[0][2]); p = 0; q = 2; }
+        if (std::abs(a[1][2]) > maxOff) { maxOff = std::abs(a[1][2]); p = 1; q = 2; }
+        if (maxOff <= 1e-12 * std::max({1.0, std::abs(a[0][0]), std::abs(a[1][1]), std::abs(a[2][2])})) {
+            break;
+        }
+        const double app = a[p][p];
+        const double aqq = a[q][q];
+        const double apq = a[p][q];
+        const double tau = (aqq - app) / (2.0 * apq);
+        const double t = (tau >= 0.0)
+            ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+            : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+        const double c = 1.0 / std::sqrt(1.0 + t * t);
+        const double s = t * c;
+        const int r = 3 - p - q;
+        const double arp = a[r][p];
+        const double arq = a[r][q];
+
+        a[p][p] = app - t * apq;
+        a[q][q] = aqq + t * apq;
+        a[p][q] = a[q][p] = 0.0;
+        a[r][p] = a[p][r] = c * arp - s * arq;
+        a[r][q] = a[q][r] = s * arp + c * arq;
+    }
+    outSorted[0] = std::max(0.0, a[0][0]);
+    outSorted[1] = std::max(0.0, a[1][1]);
+    outSorted[2] = std::max(0.0, a[2][2]);
+    std::sort(outSorted, outSorted + 3);
+}
+
 void computeMeshMetrics(AiParametric3dPartMesh &mesh)
 {
     if (mesh.vertices.isEmpty()) {
         mesh.volumeMm3 = 0.0;
         mesh.surfaceAreaMm2 = 0.0;
-        for (int k = 0; k < 3; ++k) { mesh.bboxMin[k] = 0.0; mesh.bboxMax[k] = 0.0; }
+        mesh.massKg = 0.0;
+        for (int k = 0; k < 3; ++k) {
+            mesh.bboxMin[k] = 0.0;
+            mesh.bboxMax[k] = 0.0;
+            mesh.centerOfMassMm[k] = 0.0;
+            mesh.principalMomentsKgMm2[k] = 0.0;
+        }
+        for (int k = 0; k < 6; ++k) mesh.inertiaTensorKgMm2[k] = 0.0;
         return;
     }
     mesh.bboxMin[0] = mesh.bboxMax[0] = mesh.vertices.first().x;
@@ -301,17 +349,93 @@ void computeMeshMetrics(AiParametric3dPartMesh &mesh)
         mesh.bboxMax[2] = std::max(mesh.bboxMax[2], v.z);
     }
 
+    // Shift origin to bounding-box center for numerical precision on far-from-origin solids
+    const Vec3 origin{
+        0.5 * (mesh.bboxMin[0] + mesh.bboxMax[0]),
+        0.5 * (mesh.bboxMin[1] + mesh.bboxMax[1]),
+        0.5 * (mesh.bboxMin[2] + mesh.bboxMax[2])
+    };
+
     double areaSum = 0.0;
-    double signedSum6 = 0.0;
+    double vol6 = 0.0;
+    double cxSum = 0.0, cySum = 0.0, czSum = 0.0;
+    double sxx = 0.0, syy = 0.0, szz = 0.0;
+    double sxy = 0.0, sxz = 0.0, syz = 0.0;
+
     for (const auto &t : mesh.triangles) {
-        const Vec3 &v0 = mesh.vertices.at(t[0]);
-        const Vec3 &v1 = mesh.vertices.at(t[1]);
-        const Vec3 &v2 = mesh.vertices.at(t[2]);
-        areaSum += 0.5 * vLen(vCross(vSub(v1, v0), vSub(v2, v0)));
-        signedSum6 += vDot(v0, vCross(v1, v2));
+        const Vec3 p0 = vSub(mesh.vertices.at(t[0]), origin);
+        const Vec3 p1 = vSub(mesh.vertices.at(t[1]), origin);
+        const Vec3 p2 = vSub(mesh.vertices.at(t[2]), origin);
+        areaSum += 0.5 * vLen(vCross(vSub(p1, p0), vSub(p2, p0)));
+
+        const double v6 = vDot(p0, vCross(p1, p2));
+        vol6 += v6;
+        cxSum += v6 * (p0.x + p1.x + p2.x);
+        cySum += v6 * (p0.y + p1.y + p2.y);
+        czSum += v6 * (p0.z + p1.z + p2.z);
+
+        sxx += v6 * (p0.x * p0.x + p1.x * p1.x + p2.x * p2.x + p0.x * p1.x + p1.x * p2.x + p2.x * p0.x);
+        syy += v6 * (p0.y * p0.y + p1.y * p1.y + p2.y * p2.y + p0.y * p1.y + p1.y * p2.y + p2.y * p0.y);
+        szz += v6 * (p0.z * p0.z + p1.z * p1.z + p2.z * p2.z + p0.z * p1.z + p1.z * p2.z + p2.z * p0.z);
+
+        sxy += v6 * (2.0 * (p0.x * p0.y + p1.x * p1.y + p2.x * p2.y)
+                     + p0.x * p1.y + p1.x * p0.y + p1.x * p2.y + p2.x * p1.y + p2.x * p0.y + p0.x * p2.y);
+        sxz += v6 * (2.0 * (p0.x * p0.z + p1.x * p1.z + p2.x * p2.z)
+                     + p0.x * p1.z + p1.x * p0.z + p1.x * p2.z + p2.x * p1.z + p2.x * p0.z + p0.x * p2.z);
+        syz += v6 * (2.0 * (p0.y * p0.z + p1.y * p1.z + p2.y * p2.z)
+                     + p0.y * p1.z + p1.y * p0.z + p1.y * p2.z + p2.y * p1.z + p2.y * p0.z + p0.y * p2.z);
     }
+
     mesh.surfaceAreaMm2 = areaSum;
-    mesh.volumeMm3 = std::abs(signedSum6) / 6.0;
+    const double sign = (vol6 < 0.0) ? -1.0 : 1.0;
+    vol6 *= sign;
+    cxSum *= sign; cySum *= sign; czSum *= sign;
+    sxx = (sxx * sign) / 60.0;
+    syy = (syy * sign) / 60.0;
+    szz = (szz * sign) / 60.0;
+    sxy = (sxy * sign) / 120.0;
+    sxz = (sxz * sign) / 120.0;
+    syz = (syz * sign) / 120.0;
+
+    mesh.volumeMm3 = vol6 / 6.0;
+    const double density = (std::isfinite(mesh.densityKgM3) && mesh.densityKgM3 > 0.0)
+        ? mesh.densityKgM3
+        : (mesh.materialSpec.densityKgM3 > 0.0 ? mesh.materialSpec.densityKgM3 : 7850.0);
+    mesh.densityKgM3 = density;
+    const double rhoKgPerMm3 = density * 1e-9;
+    mesh.massKg = mesh.volumeMm3 * rhoKgPerMm3;
+
+    if (vol6 > 1e-9) {
+        const double rx = cxSum / (4.0 * vol6);
+        const double ry = cySum / (4.0 * vol6);
+        const double rz = czSum / (4.0 * vol6);
+        mesh.centerOfMassMm[0] = origin.x + rx;
+        mesh.centerOfMassMm[1] = origin.y + ry;
+        mesh.centerOfMassMm[2] = origin.z + rz;
+
+        // Shift second moments from reference origin to center of mass
+        const double v = mesh.volumeMm3;
+        const double mxx = std::max(0.0, sxx - v * rx * rx);
+        const double myy = std::max(0.0, syy - v * ry * ry);
+        const double mzz = std::max(0.0, szz - v * rz * rz);
+        const double mxy = sxy - v * rx * ry;
+        const double mxz = sxz - v * rx * rz;
+        const double myz = syz - v * ry * rz;
+
+        mesh.inertiaTensorKgMm2[0] = rhoKgPerMm3 * (myy + mzz);
+        mesh.inertiaTensorKgMm2[1] = rhoKgPerMm3 * (mxx + mzz);
+        mesh.inertiaTensorKgMm2[2] = rhoKgPerMm3 * (mxx + myy);
+        mesh.inertiaTensorKgMm2[3] = -rhoKgPerMm3 * mxy;
+        mesh.inertiaTensorKgMm2[4] = -rhoKgPerMm3 * mxz;
+        mesh.inertiaTensorKgMm2[5] = -rhoKgPerMm3 * myz;
+        computeSymmetric3x3Eigenvalues(mesh.inertiaTensorKgMm2, mesh.principalMomentsKgMm2);
+    } else {
+        mesh.centerOfMassMm[0] = origin.x;
+        mesh.centerOfMassMm[1] = origin.y;
+        mesh.centerOfMassMm[2] = origin.z;
+        for (int k = 0; k < 6; ++k) mesh.inertiaTensorKgMm2[k] = 0.0;
+        for (int k = 0; k < 3; ++k) mesh.principalMomentsKgMm2[k] = 0.0;
+    }
 }
 
 bool readVec2Array(const QJsonValue &val, QList<Vec2> &out)
@@ -1870,7 +1994,15 @@ bool buildPartRecursive(const QJsonObject &po,
 
     const QString pType = po.value(QStringLiteral("type")).toString().trimmed().toLower();
     pm.name = po.value(QStringLiteral("name")).toString(pm.name.isEmpty() ? QStringLiteral("Part") : pm.name).trimmed();
-    pm.material = po.value(QStringLiteral("material")).toString(pm.material.isEmpty() ? QStringLiteral("Default") : pm.material).trimmed();
+    if (po.contains(QStringLiteral("material")) || po.contains(QStringLiteral("density_kg_m3")) ||
+        po.contains(QStringLiteral("density")) || po.contains(QStringLiteral("E_gpa")) ||
+        po.contains(QStringLiteral("yield_mpa")) || po.contains(QStringLiteral("lambda_w_mk"))) {
+        pm.materialSpec = AiMaterialCatalog::resolveFromJson(po, pm.material);
+        pm.material = pm.materialSpec.displayName;
+        pm.densityKgM3 = pm.materialSpec.densityKgM3;
+    } else if (pm.material.isEmpty()) {
+        pm.material = QStringLiteral("Default");
+    }
     pm.colorHex = po.value(QStringLiteral("color")).toString(pm.colorHex.isEmpty() ? QStringLiteral("#8A96A3") : pm.colorHex).trimmed();
     pm.ifcClass = po.value(QStringLiteral("ifc_class")).toString(pm.ifcClass.isEmpty() ? QStringLiteral("IFCBUILDINGELEMENTPROXY") : pm.ifcClass).trimmed().toUpper();
     if (!pm.ifcClass.startsWith(QLatin1String("IFC"))) {
@@ -2078,6 +2210,86 @@ bool buildPartRecursive(const QJsonObject &po,
 
 } // namespace
 
+QJsonObject AiParametric3dModel::massPropertiesJson() const
+{
+    auto r4 = [](double v) { return std::round(v * 10000.0) * 0.0001; };
+    auto r6 = [](double v) { return std::round(v * 1000000.0) * 0.000001; };
+    auto r2 = [](double v) { return std::round(v * 100.0) * 0.01; };
+    auto r3 = [](double v) { return std::round(v * 1000.0) * 0.001; };
+
+    QJsonArray partsMassArr;
+    for (const AiParametric3dPartMesh &p : parts) {
+        partsMassArr.append(QJsonObject{
+            {QStringLiteral("name"), p.name},
+            {QStringLiteral("material"), p.material},
+            {QStringLiteral("material_spec"), p.materialSpec.toJson()},
+            {QStringLiteral("density_kg_m3"), r2(p.densityKgM3)},
+            {QStringLiteral("volume_mm3"), r2(p.volumeMm3)},
+            {QStringLiteral("volume_m3"), r6(p.volumeMm3 * 1e-9)},
+            {QStringLiteral("mass_kg"), r4(p.massKg)},
+            {QStringLiteral("center_of_mass_mm"), QJsonArray{
+                r3(p.centerOfMassMm[0]), r3(p.centerOfMassMm[1]), r3(p.centerOfMassMm[2])}},
+            {QStringLiteral("inertia_tensor_kg_mm2"), QJsonObject{
+                {QStringLiteral("Ixx"), r2(p.inertiaTensorKgMm2[0])},
+                {QStringLiteral("Iyy"), r2(p.inertiaTensorKgMm2[1])},
+                {QStringLiteral("Izz"), r2(p.inertiaTensorKgMm2[2])},
+                {QStringLiteral("Ixy"), r2(p.inertiaTensorKgMm2[3])},
+                {QStringLiteral("Ixz"), r2(p.inertiaTensorKgMm2[4])},
+                {QStringLiteral("Iyz"), r2(p.inertiaTensorKgMm2[5])}
+            }},
+            {QStringLiteral("principal_moments_kg_mm2"), QJsonArray{
+                r2(p.principalMomentsKgMm2[0]),
+                r2(p.principalMomentsKgMm2[1]),
+                r2(p.principalMomentsKgMm2[2])}}
+        });
+    }
+
+    const QString massGost = AiMaterialCatalog::formatMassForTitleBlock(totalMassKg, true);
+    const QString massIso = AiMaterialCatalog::formatMassForTitleBlock(totalMassKg, false);
+    QJsonObject matObj;
+    if (!parts.isEmpty()) {
+        matObj = parts.first().materialSpec.toJson();
+    }
+
+    return QJsonObject{
+        {QStringLiteral("primary_material"), primaryMaterialLabel},
+        {QStringLiteral("primary_material_spec"), matObj},
+        {QStringLiteral("volume_mm3"), r2(totalVolumeMm3)},
+        {QStringLiteral("volume_m3"), r6(totalVolumeMm3 * 1e-9)},
+        {QStringLiteral("surface_area_mm2"), r2(totalAreaMm2)},
+        {QStringLiteral("mass_kg"), r4(totalMassKg)},
+        {QStringLiteral("mass_title_block_gost"), massGost},
+        {QStringLiteral("mass_title_block_iso"), massIso},
+        {QStringLiteral("center_of_mass_mm"), QJsonArray{
+            r3(centerOfMassMm[0]), r3(centerOfMassMm[1]), r3(centerOfMassMm[2])}},
+        {QStringLiteral("inertia_tensor_kg_mm2"), QJsonObject{
+            {QStringLiteral("Ixx"), r2(inertiaTensorKgMm2[0])},
+            {QStringLiteral("Iyy"), r2(inertiaTensorKgMm2[1])},
+            {QStringLiteral("Izz"), r2(inertiaTensorKgMm2[2])},
+            {QStringLiteral("Ixy"), r2(inertiaTensorKgMm2[3])},
+            {QStringLiteral("Ixz"), r2(inertiaTensorKgMm2[4])},
+            {QStringLiteral("Iyz"), r2(inertiaTensorKgMm2[5])}
+        }},
+        {QStringLiteral("inertia_tensor_kg_m2"), QJsonObject{
+            {QStringLiteral("Ixx"), r6(inertiaTensorKgMm2[0] * 1e-6)},
+            {QStringLiteral("Iyy"), r6(inertiaTensorKgMm2[1] * 1e-6)},
+            {QStringLiteral("Izz"), r6(inertiaTensorKgMm2[2] * 1e-6)},
+            {QStringLiteral("Ixy"), r6(inertiaTensorKgMm2[3] * 1e-6)},
+            {QStringLiteral("Ixz"), r6(inertiaTensorKgMm2[4] * 1e-6)},
+            {QStringLiteral("Iyz"), r6(inertiaTensorKgMm2[5] * 1e-6)}
+        }},
+        {QStringLiteral("principal_moments_kg_mm2"), QJsonArray{
+            r2(principalMomentsKgMm2[0]),
+            r2(principalMomentsKgMm2[1]),
+            r2(principalMomentsKgMm2[2])}},
+        {QStringLiteral("principal_moments_kg_m2"), QJsonArray{
+            r6(principalMomentsKgMm2[0] * 1e-6),
+            r6(principalMomentsKgMm2[1] * 1e-6),
+            r6(principalMomentsKgMm2[2] * 1e-6)}},
+        {QStringLiteral("parts"), partsMassArr}
+    };
+}
+
 QJsonObject AiParametric3dModel::toSummaryJson() const
 {
     QJsonArray partsArr;
@@ -2085,6 +2297,12 @@ QJsonObject AiParametric3dModel::toSummaryJson() const
         partsArr.append(QJsonObject{
             {QStringLiteral("name"), p.name},
             {QStringLiteral("material"), p.material},
+            {QStringLiteral("density_kg_m3"), std::round(p.densityKgM3 * 100.0) * 0.01},
+            {QStringLiteral("mass_kg"), std::round(p.massKg * 10000.0) * 0.0001},
+            {QStringLiteral("center_of_mass_mm"), QJsonArray{
+                std::round(p.centerOfMassMm[0] * 1000.0) * 0.001,
+                std::round(p.centerOfMassMm[1] * 1000.0) * 0.001,
+                std::round(p.centerOfMassMm[2] * 1000.0) * 0.001}},
             {QStringLiteral("color"), p.colorHex},
             {QStringLiteral("ifc_class"), p.ifcClass},
             {QStringLiteral("vertices_count"), p.vertices.size()},
@@ -2098,11 +2316,14 @@ QJsonObject AiParametric3dModel::toSummaryJson() const
     }
     return QJsonObject{
         {QStringLiteral("model_name"), modelName},
+        {QStringLiteral("primary_material"), primaryMaterialLabel},
         {QStringLiteral("parts_count"), parts.size()},
         {QStringLiteral("parts"), partsArr},
         {QStringLiteral("total_triangles"), totalTriangles},
         {QStringLiteral("volume_mm3"), std::round(totalVolumeMm3 * 100.0) * 0.01},
         {QStringLiteral("surface_area_mm2"), std::round(totalAreaMm2 * 100.0) * 0.01},
+        {QStringLiteral("mass_kg"), std::round(totalMassKg * 10000.0) * 0.0001},
+        {QStringLiteral("mass_properties"), massPropertiesJson()},
         {QStringLiteral("bbox_mm"), QJsonArray{
             std::round((bboxMax[0] - bboxMin[0]) * 1000.0) * 0.001,
             std::round((bboxMax[1] - bboxMin[1]) * 1000.0) * 0.001,
@@ -2111,6 +2332,89 @@ QJsonObject AiParametric3dModel::toSummaryJson() const
         {QStringLiteral("bbox_min_mm"), QJsonArray{bboxMin[0], bboxMin[1], bboxMin[2]}},
         {QStringLiteral("bbox_max_mm"), QJsonArray{bboxMax[0], bboxMax[1], bboxMax[2]}}
     };
+}
+
+void AiParametric3dEngine::recomputePartMassProperties(AiParametric3dPartMesh &mesh)
+{
+    computeMeshMetrics(mesh);
+}
+
+void AiParametric3dEngine::recomputeModelMassProperties(AiParametric3dModel &model)
+{
+    model.totalVolumeMm3 = 0.0;
+    model.totalAreaMm2 = 0.0;
+    model.totalMassKg = 0.0;
+    model.totalTriangles = 0;
+    for (int k = 0; k < 3; ++k) {
+        model.bboxMin[k] = 0.0;
+        model.bboxMax[k] = 0.0;
+        model.centerOfMassMm[k] = 0.0;
+        model.principalMomentsKgMm2[k] = 0.0;
+    }
+    for (int k = 0; k < 6; ++k) model.inertiaTensorKgMm2[k] = 0.0;
+
+    bool hasBounds = false;
+    double weightedCom[3] = {0.0, 0.0, 0.0};
+    QSet<QString> uniqueMats;
+    double heaviestMass = -1.0;
+    QString heaviestMat;
+
+    for (AiParametric3dPartMesh &pm : model.parts) {
+        computeMeshMetrics(pm);
+        if (!hasBounds && !pm.vertices.isEmpty()) {
+            for (int k = 0; k < 3; ++k) {
+                model.bboxMin[k] = pm.bboxMin[k];
+                model.bboxMax[k] = pm.bboxMax[k];
+            }
+            hasBounds = true;
+        } else if (!pm.vertices.isEmpty()) {
+            for (int k = 0; k < 3; ++k) {
+                model.bboxMin[k] = std::min(model.bboxMin[k], pm.bboxMin[k]);
+                model.bboxMax[k] = std::max(model.bboxMax[k], pm.bboxMax[k]);
+            }
+        }
+        model.totalVolumeMm3 += pm.volumeMm3;
+        model.totalAreaMm2 += pm.surfaceAreaMm2;
+        model.totalMassKg += pm.massKg;
+        model.totalTriangles += pm.triangles.size();
+        for (int k = 0; k < 3; ++k) {
+            weightedCom[k] += pm.massKg * pm.centerOfMassMm[k];
+        }
+        if (!pm.material.trimmed().isEmpty() && pm.material.compare(QLatin1String("Default"), Qt::CaseInsensitive) != 0) {
+            uniqueMats.insert(pm.material.trimmed());
+            if (pm.massKg > heaviestMass) {
+                heaviestMass = pm.massKg;
+                heaviestMat = pm.material.trimmed();
+            }
+        }
+    }
+
+    if (uniqueMats.size() == 1) {
+        model.primaryMaterialLabel = *uniqueMats.constBegin();
+    } else if (!heaviestMat.isEmpty()) {
+        model.primaryMaterialLabel = heaviestMat;
+    } else {
+        model.primaryMaterialLabel = QStringLiteral("Ст3");
+    }
+
+    if (model.totalMassKg > 1e-12) {
+        for (int k = 0; k < 3; ++k) {
+            model.centerOfMassMm[k] = weightedCom[k] / model.totalMassKg;
+        }
+        // Parallel-axis (Steiner) theorem for assembly inertia tensor about assembly CoM
+        for (const AiParametric3dPartMesh &pm : model.parts) {
+            const double dx = pm.centerOfMassMm[0] - model.centerOfMassMm[0];
+            const double dy = pm.centerOfMassMm[1] - model.centerOfMassMm[1];
+            const double dz = pm.centerOfMassMm[2] - model.centerOfMassMm[2];
+            model.inertiaTensorKgMm2[0] += pm.inertiaTensorKgMm2[0] + pm.massKg * (dy * dy + dz * dz);
+            model.inertiaTensorKgMm2[1] += pm.inertiaTensorKgMm2[1] + pm.massKg * (dx * dx + dz * dz);
+            model.inertiaTensorKgMm2[2] += pm.inertiaTensorKgMm2[2] + pm.massKg * (dx * dx + dy * dy);
+            model.inertiaTensorKgMm2[3] += pm.inertiaTensorKgMm2[3] - pm.massKg * (dx * dy);
+            model.inertiaTensorKgMm2[4] += pm.inertiaTensorKgMm2[4] - pm.massKg * (dx * dz);
+            model.inertiaTensorKgMm2[5] += pm.inertiaTensorKgMm2[5] - pm.massKg * (dy * dz);
+        }
+        computeSymmetric3x3Eigenvalues(model.inertiaTensorKgMm2, model.principalMomentsKgMm2);
+    }
 }
 
 bool AiParametric3dEngine::isWatertightManifold(const AiParametric3dPartMesh &mesh)
@@ -2260,7 +2564,8 @@ bool AiParametric3dEngine::buildFromJson(const QJsonObject &spec,
         return false;
     }
 
-    bool hasBounds = false;
+    const AiMaterialSpec defaultModelMat = AiMaterialCatalog::resolveFromJson(spec, QStringLiteral("Ст3"));
+
     for (int i = 0; i < partsArr.size(); ++i) {
         if (!partsArr.at(i).isObject()) {
             if (errOut) *errOut = QStringLiteral("parts[%1] must be a JSON object.").arg(i);
@@ -2270,11 +2575,27 @@ bool AiParametric3dEngine::buildFromJson(const QJsonObject &spec,
         AiParametric3dPartMesh pm;
         pm.name = po.value(QStringLiteral("name")).toString(QStringLiteral("Part_%1").arg(i + 1)).trimmed();
         if (pm.name.isEmpty()) pm.name = QStringLiteral("Part_%1").arg(i + 1);
+        pm.materialSpec = defaultModelMat;
+        pm.material = defaultModelMat.displayName;
+        pm.densityKgM3 = defaultModelMat.densityKgM3;
 
         QString partErr;
         if (!buildPartRecursive(po, 0, pm, &partErr)) {
             if (errOut) *errOut = QStringLiteral("parts[%1] ('%2'): %3").arg(i).arg(pm.name, partErr);
             return false;
+        }
+
+        // Resolve final part material (honoring part overrides or falling back to model-level material)
+        if (po.contains(QStringLiteral("material")) || po.contains(QStringLiteral("density_kg_m3")) ||
+            po.contains(QStringLiteral("density")) || po.contains(QStringLiteral("E_gpa")) ||
+            po.contains(QStringLiteral("yield_mpa")) || po.contains(QStringLiteral("lambda_w_mk"))) {
+            pm.materialSpec = AiMaterialCatalog::resolveFromJson(po, defaultModelMat.displayName);
+            pm.material = pm.materialSpec.displayName;
+            pm.densityKgM3 = pm.materialSpec.densityKgM3;
+        } else if (!pm.materialSpec.resolvedFromCatalog && !pm.materialSpec.isCustom) {
+            pm.materialSpec = defaultModelMat;
+            pm.material = defaultModelMat.displayName;
+            pm.densityKgM3 = defaultModelMat.densityKgM3;
         }
 
         for (const Vec3 &v : pm.vertices) {
@@ -2290,21 +2611,10 @@ bool AiParametric3dEngine::buildFromJson(const QJsonObject &spec,
 
         computeMeshMetrics(pm);
         pm.isManifold = isWatertightManifold(pm);
-        if (!hasBounds) {
-            for (int k = 0; k < 3; ++k) { outModel.bboxMin[k] = pm.bboxMin[k]; outModel.bboxMax[k] = pm.bboxMax[k]; }
-            hasBounds = true;
-        } else {
-            for (int k = 0; k < 3; ++k) {
-                outModel.bboxMin[k] = std::min(outModel.bboxMin[k], pm.bboxMin[k]);
-                outModel.bboxMax[k] = std::max(outModel.bboxMax[k], pm.bboxMax[k]);
-            }
-        }
-        outModel.totalVolumeMm3 += pm.volumeMm3;
-        outModel.totalAreaMm2 += pm.surfaceAreaMm2;
-        outModel.totalTriangles += pm.triangles.size();
         outModel.parts.append(pm);
     }
 
+    recomputeModelMassProperties(outModel);
     return true;
 }
 
@@ -2408,13 +2718,15 @@ bool AiParametric3dEngine::exportIfc4(const AiParametric3dModel &model,
         const int pMat = add(QStringLiteral("IFCPROPERTYSINGLEVALUE('Material',$,IFCLABEL('%1'),$)").arg(stepEsc(pm.material)));
         const int pVol = add(QStringLiteral("IFCPROPERTYSINGLEVALUE('Volume_mm3',$,IFCREAL(%1),$)").arg(fmtStepReal(pm.volumeMm3)));
         const int pArea = add(QStringLiteral("IFCPROPERTYSINGLEVALUE('SurfaceArea_mm2',$,IFCREAL(%1),$)").arg(fmtStepReal(pm.surfaceAreaMm2)));
+        const int pDens = add(QStringLiteral("IFCPROPERTYSINGLEVALUE('Density_kg_m3',$,IFCREAL(%1),$)").arg(fmtStepReal(pm.densityKgM3)));
+        const int pMass = add(QStringLiteral("IFCPROPERTYSINGLEVALUE('Mass_kg',$,IFCREAL(%1),$)").arg(fmtStepReal(pm.massKg)));
         const QString bboxTxt = QStringLiteral("%1 x %2 x %3")
                                     .arg(fmtStepReal(pm.bboxMax[0] - pm.bboxMin[0]),
                                          fmtStepReal(pm.bboxMax[1] - pm.bboxMin[1]),
                                          fmtStepReal(pm.bboxMax[2] - pm.bboxMin[2]));
         const int pBbox = add(QStringLiteral("IFCPROPERTYSINGLEVALUE('BBox_mm',$,IFCLABEL('%1'),$)").arg(stepEsc(bboxTxt)));
-        const int pset = add(QStringLiteral("IFCPROPERTYSET('%1',#%2,'Pset_Parametric3dGeometry',$,(#%3,#%4,#%5,#%6))")
-                                 .arg(makeIfcGlobalId()).arg(oh).arg(pMat).arg(pVol).arg(pArea).arg(pBbox));
+        const int pset = add(QStringLiteral("IFCPROPERTYSET('%1',#%2,'Pset_Parametric3dGeometry',$,(#%3,#%4,#%5,#%6,#%7,#%8))")
+                                 .arg(makeIfcGlobalId()).arg(oh).arg(pMat).arg(pVol).arg(pArea).arg(pDens).arg(pMass).arg(pBbox));
         add(QStringLiteral("IFCRELDEFINESBYPROPERTIES('%1',#%2,$,$,(#%3),#%4)")
                 .arg(makeIfcGlobalId()).arg(oh).arg(elId).arg(pset));
     }
