@@ -327,7 +327,9 @@ namespace AiDwgCore.Builder
                                 IsClosed = closed,
                                 Layer = polyLyr,
                                 LineWeight = GostStandards.MillimetersToLineWeight(lw),
-                                LineTypeScale = scale
+                                LineTypeScale = lt.Equals("Continuous", StringComparison.OrdinalIgnoreCase)
+                                    ? scale
+                                    : Math.Max(0.25, scale * 0.55)
                             };
                             foreach (var pt in pts)
                                 poly.Vertices.Add(new LwPolyline.Vertex(pt));
@@ -337,7 +339,21 @@ namespace AiDwgCore.Builder
                             if (closed && !string.IsNullOrEmpty(hp) && !hp.Equals("NONE", StringComparison.OrdinalIgnoreCase))
                             {
                                 var hl = GostStandards.EnsureLayer(doc, "IR_Штриховка", 8, 0.15);
-                                var h = PrimitiveBuilder.BuildHatchFromPolyline(poly, hp, scale);
+                                double hatchAngleDeg = PrimitiveBuilder.ToDouble(props["hatch_angle_deg"], 0.0);
+                                double hatchScaleMul = Math.Max(0.15, PrimitiveBuilder.ToDouble(props["hatch_scale_factor"], 1.0));
+                                double hatchScale = Math.Max(0.2, scale * hatchScaleMul);
+                                List<List<XY>> hatchHoles = null;
+                                if (props["hatch_holes"] is JArray hhArr && hhArr.Count > 0)
+                                {
+                                    hatchHoles = new List<List<XY>>();
+                                    foreach (var hTok in hhArr)
+                                    {
+                                        var hPts = PrimitiveBuilder.ParsePointList(hTok);
+                                        if (hPts.Count >= 3)
+                                            hatchHoles.Add(hPts);
+                                    }
+                                }
+                                var h = PrimitiveBuilder.BuildHatchFromRings(pts, hatchHoles, hp, hatchScale, hatchAngleDeg);
                                 if (h != null)
                                 {
                                     h.Layer = hl;

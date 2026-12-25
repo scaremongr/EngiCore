@@ -461,7 +461,7 @@ namespace AiDwgCore.Builder.Macros
                         }
 
                         string vpTitle = (vs.Value<string>("title") ?? "").Trim();
-                        double titleReserve = string.IsNullOrEmpty(vpTitle) ? 0.0 : 8.0;
+                        double titleReserve = string.IsNullOrEmpty(vpTitle) ? 0.0 : 9.0;
                         double vpW = Math.Max(30.0, pRect.Width);
                         double vpH = Math.Max(30.0, pRect.Height - titleReserve);
                         double vpCy = pRect.MinY + vpH * 0.5;
@@ -796,7 +796,7 @@ namespace AiDwgCore.Builder.Macros
             var res = new List<Box2D>();
             double w = Math.Max(40.0, right - left);
             double h = Math.Max(40.0, top - bot);
-            const double gap = 6.0;
+            const double gap = 10.0;
 
             if (count <= 1)
             {

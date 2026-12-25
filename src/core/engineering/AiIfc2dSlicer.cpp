@@ -192,7 +192,10 @@ void addPolySpecial(AiLayout2dScene &scene,
                     short color,
                     const QString &hatchPattern = QString(),
                     double padMm = 25.0,
-                    const QString &linetype = QString())
+                    const QString &linetype = QString(),
+                    double hatchAngleDeg = 0.0,
+                    double hatchScaleFactor = 1.0,
+                    const QList<QList<AiPoint2dMm>> &hatchHoles = {})
 {
     if (pts.size() < 2) return;
     AiRectMm b{pts.first().xMm, pts.first().yMm, pts.first().xMm, pts.first().yMm};
@@ -220,6 +223,26 @@ void addPolySpecial(AiLayout2dScene &scene,
     };
     if (!hatchPattern.isEmpty()) {
         sp.props.insert(QStringLiteral("hatch_pattern"), hatchPattern);
+        if (std::abs(hatchAngleDeg) > 1e-6) {
+            sp.props.insert(QStringLiteral("hatch_angle_deg"), hatchAngleDeg);
+        }
+        if (std::abs(hatchScaleFactor - 1.0) > 1e-6) {
+            sp.props.insert(QStringLiteral("hatch_scale_factor"), hatchScaleFactor);
+        }
+        if (!hatchHoles.isEmpty()) {
+            QJsonArray holesArr;
+            for (const QList<AiPoint2dMm> &hr : hatchHoles) {
+                if (hr.size() < 3) continue;
+                QJsonArray ringArr;
+                for (const AiPoint2dMm &hp : hr) {
+                    ringArr.append(QJsonArray{hp.xMm, hp.yMm});
+                }
+                holesArr.append(ringArr);
+            }
+            if (!holesArr.isEmpty()) {
+                sp.props.insert(QStringLiteral("hatch_holes"), holesArr);
+            }
+        }
     }
     if (!linetype.isEmpty()) {
         sp.props.insert(QStringLiteral("linetype"), linetype);
@@ -712,6 +735,35 @@ bool projectItemFacesTo2d(AiLayout2dScene &scene,
     return emitted > 0;
 }
 
+double polygonSignedArea2dMm(const QList<AiPoint2dMm> &poly)
+{
+    const int n = poly.size();
+    if (n < 3) return 0.0;
+    double s = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const AiPoint2dMm &a = poly.at(i);
+        const AiPoint2dMm &b = poly.at((i + 1) % n);
+        s += a.xMm * b.yMm - b.xMm * a.yMm;
+    }
+    return 0.5 * s;
+}
+
+bool pointInPolygon2dMm(const AiPoint2dMm &p, const QList<AiPoint2dMm> &poly)
+{
+    const int n = poly.size();
+    if (n < 3) return false;
+    bool inside = false;
+    for (int i = 0, j = n - 1; i < n; j = i++) {
+        const double xi = poly.at(i).xMm, yi = poly.at(i).yMm;
+        const double xj = poly.at(j).xMm, yj = poly.at(j).yMm;
+        if (((yi > p.yMm) != (yj > p.yMm)) &&
+            (p.xMm < (xj - xi) * (p.yMm - yi) / ((yj - yi) + 1e-18) + xi)) {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+
 bool sliceItemFacesByPlane(AiLayout2dScene &scene,
                            const SlicedGeomItem &it,
                            const QString &idPrefix,
@@ -721,23 +773,42 @@ bool sliceItemFacesByPlane(AiLayout2dScene &scene,
                            const std::function<AiPoint2dMm(const AiVec3d &)> &projectFn,
                            double lwMm,
                            short color,
-                           double padMm)
+                           double padMm,
+                           int partHatchIdx = -1)
 {
     if (!it.geom || it.geom->surfaceFaces.isEmpty()) {
         return false;
     }
 
+    // Simulation of Simplicity (SoS) tiny plane perturbation avoids slicing right along
+    // coplanar triangle edges/vertices, yielding clean 2-manifold closed 2D loops for hatching!
+    double effPlaneD = planeDMm;
+    bool nearVertex = false;
+    for (const AiFace3d &f : it.geom->surfaceFaces) {
+        for (const AiVec3d &vm : f.vertices) {
+            const double d = (vm.x * planeNormal.x + vm.y * planeNormal.y + vm.z * planeNormal.z) * kMToMm - planeDMm;
+            if (std::abs(d) < 2e-3) {
+                nearVertex = true;
+                break;
+            }
+        }
+        if (nearVertex) break;
+    }
+    if (nearVertex) {
+        effPlaneD += 0.00137;
+    }
+
     QSet<QSegKey2d> seen2d;
-    int emitted = 0;
+    QList<QPair<AiPoint2dMm, AiPoint2dMm>> rawSegs;
     constexpr int kMaxSegsPerItem = 4000;
-    constexpr double kEps = 1e-4;
+    constexpr double kEps = 1e-5;
 
     auto signedDist = [&](const AiVec3d &p) -> double {
-        return p.x * planeNormal.x + p.y * planeNormal.y + p.z * planeNormal.z - planeDMm;
+        return p.x * planeNormal.x + p.y * planeNormal.y + p.z * planeNormal.z - effPlaneD;
     };
 
     for (const AiFace3d &f : it.geom->surfaceFaces) {
-        if (emitted >= kMaxSegsPerItem) break;
+        if (rawSegs.size() >= kMaxSegsPerItem) break;
         if (f.vertices.size() < 3) continue;
         QList<AiVec3d> vMm;
         vMm.reserve(f.vertices.size());
@@ -766,7 +837,6 @@ bool sliceItemFacesByPlane(AiLayout2dScene &scene,
             }
         }
 
-        // Deduplicate near-identical hit points
         QList<AiPoint2dMm> uniq;
         for (const AiPoint2dMm &hp : hits) {
             bool dup = false;
@@ -781,7 +851,7 @@ bool sliceItemFacesByPlane(AiLayout2dScene &scene,
         if (uniq.size() < 2) continue;
 
         for (int i = 0; i + 1 < uniq.size(); ++i) {
-            if (emitted >= kMaxSegsPerItem) break;
+            if (rawSegs.size() >= kMaxSegsPerItem) break;
             const AiPoint2dMm &pa = uniq.at(i);
             const AiPoint2dMm &pb = uniq.at(i + 1);
             const QKey2d q0 = quantize2dMm(pa);
@@ -790,19 +860,394 @@ bool sliceItemFacesByPlane(AiLayout2dScene &scene,
             const QSegKey2d sk = (q0 < q1) ? QSegKey2d{q0, q1} : QSegKey2d{q1, q0};
             if (seen2d.contains(sk)) continue;
             seen2d.insert(sk);
-
-            addPolySpecial(scene,
-                           QStringLiteral("%1_%2").arg(idPrefix).arg(++emitted),
-                           layer,
-                           {pa, pb},
-                           false,
-                           lwMm,
-                           color,
-                           QString(),
-                           padMm);
+            rawSegs.append(qMakePair(pa, pb));
         }
     }
+
+    if (rawSegs.isEmpty()) return false;
+
+    // Chain intersection segments into closed 2D loops for true ANSI31 section hatching with island hole exclusion!
+    QList<bool> used(rawSegs.size(), false);
+    QList<QList<AiPoint2dMm>> closedLoops;
+    QList<QList<AiPoint2dMm>> openChains;
+    constexpr double kSnapTol = 0.45;
+    constexpr double kCloseTol = 1.0;
+
+    for (int startIdx = 0; startIdx < rawSegs.size(); ++startIdx) {
+        if (used.at(startIdx)) continue;
+        used[startIdx] = true;
+        QList<AiPoint2dMm> chain{rawSegs.at(startIdx).first, rawSegs.at(startIdx).second};
+
+        bool grew = true;
+        while (grew) {
+            grew = false;
+            // Try extending tail
+            int bestIdx = -1;
+            bool bestFlip = false;
+            double bestDist = kSnapTol;
+            const AiPoint2dMm tail = chain.last();
+            for (int j = 0; j < rawSegs.size(); ++j) {
+                if (used.at(j)) continue;
+                const double d0 = std::hypot(rawSegs.at(j).first.xMm - tail.xMm, rawSegs.at(j).first.yMm - tail.yMm);
+                const double d1 = std::hypot(rawSegs.at(j).second.xMm - tail.xMm, rawSegs.at(j).second.yMm - tail.yMm);
+                if (d0 < bestDist) { bestDist = d0; bestIdx = j; bestFlip = false; }
+                if (d1 < bestDist) { bestDist = d1; bestIdx = j; bestFlip = true; }
+            }
+            if (bestIdx >= 0) {
+                used[bestIdx] = true;
+                chain.append(bestFlip ? rawSegs.at(bestIdx).first : rawSegs.at(bestIdx).second);
+                grew = true;
+                if (chain.size() >= 4 &&
+                    std::hypot(chain.first().xMm - chain.last().xMm, chain.first().yMm - chain.last().yMm) <= kSnapTol) {
+                    break;
+                }
+                continue;
+            }
+            // Try extending head
+            const AiPoint2dMm head = chain.first();
+            bestIdx = -1; bestDist = kSnapTol;
+            for (int j = 0; j < rawSegs.size(); ++j) {
+                if (used.at(j)) continue;
+                const double d0 = std::hypot(rawSegs.at(j).first.xMm - head.xMm, rawSegs.at(j).first.yMm - head.yMm);
+                const double d1 = std::hypot(rawSegs.at(j).second.xMm - head.xMm, rawSegs.at(j).second.yMm - head.yMm);
+                if (d1 < bestDist) { bestDist = d1; bestIdx = j; bestFlip = false; }
+                if (d0 < bestDist) { bestDist = d0; bestIdx = j; bestFlip = true; }
+            }
+            if (bestIdx >= 0) {
+                used[bestIdx] = true;
+                chain.prepend(bestFlip ? rawSegs.at(bestIdx).second : rawSegs.at(bestIdx).first);
+                grew = true;
+            }
+        }
+
+        if (chain.size() >= 3 &&
+            std::hypot(chain.first().xMm - chain.last().xMm, chain.first().yMm - chain.last().yMm) <= kCloseTol) {
+            if (std::hypot(chain.first().xMm - chain.last().xMm, chain.first().yMm - chain.last().yMm) <= kCloseTol &&
+                chain.size() >= 4) {
+                chain.removeLast();
+            }
+            if (chain.size() >= 3 && std::abs(polygonSignedArea2dMm(chain)) > 0.25) {
+                closedLoops.append(chain);
+            }
+        } else {
+            openChains.append(chain);
+        }
+    }
+
+    int emitted = 0;
+    if (!closedLoops.isEmpty() && partHatchIdx >= 0) {
+        // Classify outer solid contours (even nesting depth) vs inner cavity holes (odd nesting depth)
+        const int nLoops = closedLoops.size();
+        QList<double> absAreas(nLoops, 0.0);
+        for (int i = 0; i < nLoops; ++i) {
+            absAreas[i] = std::abs(polygonSignedArea2dMm(closedLoops.at(i)));
+        }
+
+        QList<int> parentIdx(nLoops, -1);
+        QList<int> depth(nLoops, 0);
+        for (int i = 0; i < nLoops; ++i) {
+            // Test sample point (first vertex) of loop i inside larger loops
+            const AiPoint2dMm sample = closedLoops.at(i).first();
+            double bestParentArea = std::numeric_limits<double>::max();
+            int enclosingCount = 0;
+            for (int j = 0; j < nLoops; ++j) {
+                if (i == j || absAreas.at(j) <= absAreas.at(i) + 0.1) continue;
+                if (pointInPolygon2dMm(sample, closedLoops.at(j))) {
+                    enclosingCount++;
+                    if (absAreas.at(j) < bestParentArea) {
+                        bestParentArea = absAreas.at(j);
+                        parentIdx[i] = j;
+                    }
+                }
+            }
+            depth[i] = enclosingCount;
+        }
+
+        // GOST 2.306 / ISO 128: alternate 45 deg (0 deg on ANSI31) vs 135 deg (+90 deg on ANSI31)
+        // and vary pitch slightly for 3rd/4th touching parts in an assembly!
+        const double hatchAngleDeg = (partHatchIdx % 2 == 0) ? 0.0 : 90.0;
+        const double hatchScaleMul = ((partHatchIdx / 2) % 2 == 0) ? 1.0 : 0.72;
+
+        for (int i = 0; i < nLoops; ++i) {
+            if (depth.at(i) % 2 == 0) {
+                // Solid cross-section outer boundary: attach all immediate odd-depth inner cavities as island holes!
+                QList<QList<AiPoint2dMm>> holes;
+                for (int h = 0; h < nLoops; ++h) {
+                    if (depth.at(h) == depth.at(i) + 1 && parentIdx.at(h) == i) {
+                        holes.append(closedLoops.at(h));
+                    }
+                }
+                addPolySpecial(scene,
+                               QStringLiteral("%1_solid_%2").arg(idPrefix).arg(++emitted),
+                               layer,
+                               closedLoops.at(i),
+                               true,
+                               lwMm,
+                               color,
+                               QStringLiteral("ANSI31"),
+                               padMm,
+                               QString(),
+                               hatchAngleDeg,
+                               hatchScaleMul,
+                               holes);
+            } else {
+                // Inner cavity / hole boundary: crisp contour only, NO hatch inside the void!
+                addPolySpecial(scene,
+                               QStringLiteral("%1_hole_%2").arg(idPrefix).arg(++emitted),
+                               layer,
+                               closedLoops.at(i),
+                               true,
+                               lwMm,
+                               color,
+                               QString(),
+                               padMm);
+            }
+        }
+    } else {
+        for (const QList<AiPoint2dMm> &lp : closedLoops) {
+            addPolySpecial(scene, QStringLiteral("%1_loop_%2").arg(idPrefix).arg(++emitted),
+                           layer, lp, true, lwMm, color, QString(), padMm);
+        }
+    }
+
+    for (const QList<AiPoint2dMm> &oc : openChains) {
+        addPolySpecial(scene, QStringLiteral("%1_seg_%2").arg(idPrefix).arg(++emitted),
+                       layer, oc, false, lwMm, color, QString(), padMm);
+    }
     return emitted > 0;
+}
+
+/// Detects circular holes/bosses (face-on) and axisymmetric cylindrical bodies/bores (side-on)
+/// on 2D orthographic projections and emits thin dash-dot centerlines & center marks on IR_Осевые
+/// extending +2.5 mm in sheet scale (GOST 2.303 / ISO 128).
+void emitMechanicalCenterlines(AiLayout2dScene &scene,
+                               const SliceModelContext &ctx,
+                               const std::function<AiPoint2dMm(const AiVec3d &)> &projectFn,
+                               const AiVec3d &viewDirUnit,
+                               double scaleDenomHint,
+                               double padMm)
+{
+    if (ctx.isAecBuilding) return;
+    const double overshootMm = 2.5 * std::max(0.25, scaleDenomHint);
+
+    struct DetectedCircle3d
+    {
+        AiVec3d centerMm;
+        AiVec3d normalUnit;
+        double radiusMm = 0.0;
+    };
+    QList<DetectedCircle3d> allCircles;
+
+    // 1. Collect circular boundary edge loops on each planar face orientation (Z, X, Y) of every 3D solid
+    const AiVec3d kAxes[3] = { {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0} };
+
+    for (const SlicedGeomItem &it : ctx.items) {
+        if (!it.geom || it.geom->surfaceFaces.isEmpty()) continue;
+
+        for (int axIdx = 0; axIdx < 3; ++axIdx) {
+            const AiVec3d axN = kAxes[axIdx];
+            const AiVec3d axU = kAxes[(axIdx + 1) % 3];
+            const AiVec3d axV = kAxes[(axIdx + 2) % 3];
+            auto dot3 = [](const AiVec3d &a, const AiVec3d &b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
+
+            // Collect rim edges lying in planes perpendicular to axN from cylindrical/side wall faces
+            // (|dot(fn, axN)| < 0.25). This is 100% immune to BSP cap triangulation T-junctions!
+            QMap<qint64, QList<QPair<AiVec3d, AiVec3d>>> planeEdges;
+            for (const AiFace3d &f : it.geom->surfaceFaces) {
+                if (f.vertices.size() < 3) continue;
+                QList<AiVec3d> vMm;
+                vMm.reserve(f.vertices.size());
+                for (const AiVec3d &vm : f.vertices) {
+                    vMm.append(AiVec3d{vm.x * kMToMm, vm.y * kMToMm, vm.z * kMToMm});
+                }
+                bool okN = false;
+                const AiVec3d fn = computeFaceUnitNormalMm(vMm, okN);
+                if (!okN || std::abs(dot3(fn, axN)) > 0.25) continue;
+                const int nv = vMm.size();
+                for (int i = 0; i < nv; ++i) {
+                    const AiVec3d &p0 = vMm.at(i);
+                    const AiVec3d &p1 = vMm.at((i + 1) % nv);
+                    const double d0 = dot3(p0, axN);
+                    const double d1 = dot3(p1, axN);
+                    if (std::abs(d0 - d1) > 0.08) continue; // only rim edges perpendicular to axN
+                    const double segLen = std::sqrt((p1.x - p0.x) * (p1.x - p0.x) +
+                                                    (p1.y - p0.y) * (p1.y - p0.y) +
+                                                    (p1.z - p0.z) * (p1.z - p0.z));
+                    if (segLen < 0.05) continue;
+                    const qint64 planeKey = qRound64(0.5 * (d0 + d1) * 10.0); // 0.1 mm buckets
+                    planeEdges[planeKey].append(qMakePair(p0, p1));
+                }
+            }
+
+            // On each rim plane, deduplicate rim edges -> chain into closed loops -> fit circle!
+            for (auto pIt = planeEdges.constBegin(); pIt != planeEdges.constEnd(); ++pIt) {
+                const auto &edges = pIt.value();
+                QMap<QEdgeKey3d, QPair<AiVec3d, AiVec3d>> eGeom;
+                for (const auto &eg : edges) {
+                    const QKey3d k0 = quantize3dMm(eg.first);
+                    const QKey3d k1 = quantize3dMm(eg.second);
+                    if (k0 == k1) continue;
+                    const QEdgeKey3d ek = (k0 < k1) ? QEdgeKey3d{k0, k1} : QEdgeKey3d{k1, k0};
+                    if (!eGeom.contains(ek)) eGeom.insert(ek, eg);
+                }
+
+                QList<QPair<AiVec3d, AiVec3d>> bEdges = eGeom.values();
+                if (bEdges.size() < 8) continue;
+
+                // Chain boundary edges into closed loops
+                QList<bool> used(bEdges.size(), false);
+                for (int si = 0; si < bEdges.size(); ++si) {
+                    if (used.at(si)) continue;
+                    used[si] = true;
+                    QList<AiVec3d> loop{bEdges.at(si).first, bEdges.at(si).second};
+                    bool grew = true;
+                    while (grew) {
+                        grew = false;
+                        const AiVec3d tail = loop.last();
+                        for (int j = 0; j < bEdges.size(); ++j) {
+                            if (used.at(j)) continue;
+                            auto dist = [](const AiVec3d &a, const AiVec3d &b) {
+                                return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
+                            };
+                            if (dist(bEdges.at(j).first, tail) < 0.35) {
+                                used[j] = true; loop.append(bEdges.at(j).second); grew = true; break;
+                            }
+                            if (dist(bEdges.at(j).second, tail) < 0.35) {
+                                used[j] = true; loop.append(bEdges.at(j).first); grew = true; break;
+                            }
+                        }
+                    }
+                    if (loop.size() < 9) continue; // at least 8 distinct polygon vertices for a circle
+                    const AiVec3d &h = loop.first();
+                    const AiVec3d &tl = loop.last();
+                    if (std::sqrt((h.x - tl.x) * (h.x - tl.x) + (h.y - tl.y) * (h.y - tl.y) + (h.z - tl.z) * (h.z - tl.z)) > 0.6) {
+                        continue;
+                    }
+                    loop.removeLast();
+
+                    // Fit circle in (u, v) plane via bounding-box center (exact for full circles & resilient to non-uniform CSG tessellation)
+                    double uMin = 1e18, uMax = -1e18, vMin = 1e18, vMax = -1e18, nSum = 0.0;
+                    for (const AiVec3d &p : loop) {
+                        const double pu = dot3(p, axU), pv = dot3(p, axV);
+                        uMin = std::min(uMin, pu); uMax = std::max(uMax, pu);
+                        vMin = std::min(vMin, pv); vMax = std::max(vMax, pv);
+                        nSum += dot3(p, axN);
+                    }
+                    const double spanU = uMax - uMin;
+                    const double spanV = vMax - vMin;
+                    if (spanU < 3.0 || spanV < 3.0 || std::abs(spanU - spanV) > std::max(1.2, 0.10 * std::max(spanU, spanV))) {
+                        continue;
+                    }
+                    const double cu = 0.5 * (uMin + uMax);
+                    const double cv = 0.5 * (vMin + vMax);
+                    const double rEst = 0.25 * (spanU + spanV);
+                    double maxDev = 0.0;
+                    for (const AiVec3d &p : loop) {
+                        const double r = std::hypot(dot3(p, axU) - cu, dot3(p, axV) - cv);
+                        maxDev = std::max(maxDev, std::abs(r - rEst));
+                    }
+                    if (maxDev <= std::max(0.45, 0.06 * rEst)) {
+                        const double cn = nSum / loop.size();
+                        const AiVec3d center3d{
+                            axU.x * cu + axV.x * cv + axN.x * cn,
+                            axU.y * cu + axV.y * cv + axN.y * cn,
+                            axU.z * cu + axV.z * cv + axN.z * cn
+                        };
+                        allCircles.append(DetectedCircle3d{center3d, axN, rEst});
+                    }
+                }
+            }
+        }
+    }
+
+    if (allCircles.isEmpty()) return;
+
+    auto dot3 = [](const AiVec3d &a, const AiVec3d &b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
+    int clSeq = 0;
+
+    // 2A. Face-on circles (circle normal parallel to view direction -> crosshairs with +2.5 mm overshoot)
+    struct FaceCircle2d { double cx = 0.0; double cy = 0.0; double r = 0.0; };
+    QList<FaceCircle2d> faceCircles;
+    for (const DetectedCircle3d &c : allCircles) {
+        if (std::abs(dot3(c.normalUnit, viewDirUnit)) < 0.90) continue;
+        const AiPoint2dMm p2 = projectFn(c.centerMm);
+        bool merged = false;
+        for (FaceCircle2d &fc : faceCircles) {
+            if (std::hypot(fc.cx - p2.xMm, fc.cy - p2.yMm) < 1.2) {
+                fc.r = std::max(fc.r, c.radiusMm);
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) {
+            faceCircles.append(FaceCircle2d{p2.xMm, p2.yMm, c.radiusMm});
+        }
+    }
+    for (const FaceCircle2d &fc : faceCircles) {
+        const double arm = fc.r + overshootMm;
+        addPolySpecial(scene, QStringLiteral("ifc_cl_h_%1").arg(++clSeq), QStringLiteral("IR_Осевые"),
+                       {AiPoint2dMm{fc.cx - arm, fc.cy}, AiPoint2dMm{fc.cx + arm, fc.cy}},
+                       false, 0.18, 1, QString(), padMm, QStringLiteral("CENTER"));
+        addPolySpecial(scene, QStringLiteral("ifc_cl_v_%1").arg(++clSeq), QStringLiteral("IR_Осевые"),
+                       {AiPoint2dMm{fc.cx, fc.cy - arm}, AiPoint2dMm{fc.cx, fc.cy + arm}},
+                       false, 0.18, 1, QString(), padMm, QStringLiteral("CENTER"));
+    }
+
+    // 2B. Side-viewed cylinders / shafts / through-holes (circle normal perpendicular to view direction -> axis line)
+    struct AxisLine2d { AiPoint2dMm a; AiPoint2dMm b; };
+    QList<AxisLine2d> sideAxes;
+    for (int i = 0; i < allCircles.size(); ++i) {
+        const DetectedCircle3d &ci = allCircles.at(i);
+        if (std::abs(dot3(ci.normalUnit, viewDirUnit)) > 0.20) continue;
+        // Find all circles coaxial with ci along ci.normalUnit
+        const AiPoint2dMm pi2 = projectFn(ci.centerMm);
+        const AiVec3d stepPt{ci.centerMm.x + ci.normalUnit.x, ci.centerMm.y + ci.normalUnit.y, ci.centerMm.z + ci.normalUnit.z};
+        const AiPoint2dMm pStep = projectFn(stepPt);
+        double dirX = pStep.xMm - pi2.xMm;
+        double dirY = pStep.yMm - pi2.yMm;
+        const double dLen = std::hypot(dirX, dirY);
+        if (dLen < 1e-6) continue;
+        dirX /= dLen; dirY /= dLen;
+        const double perp = -dirY * pi2.xMm + dirX * pi2.yMm;
+
+        double sMin = dirX * pi2.xMm + dirY * pi2.yMm;
+        double sMax = sMin;
+        for (int j = 0; j < allCircles.size(); ++j) {
+            const DetectedCircle3d &cj = allCircles.at(j);
+            if (std::abs(dot3(ci.normalUnit, cj.normalUnit)) < 0.95) continue;
+            const AiPoint2dMm pj2 = projectFn(cj.centerMm);
+            const double perpJ = -dirY * pj2.xMm + dirX * pj2.yMm;
+            if (std::abs(perpJ - perp) > 1.2) continue;
+            const double sj = dirX * pj2.xMm + dirY * pj2.yMm;
+            sMin = std::min(sMin, sj);
+            sMax = std::max(sMax, sj);
+        }
+        if (sMax - sMin < 2.0) continue;
+
+        const double s0 = sMin - overshootMm;
+        const double s1 = sMax + overshootMm;
+        const AiPoint2dMm pa{dirX * s0 - dirY * perp, dirY * s0 + dirX * perp};
+        const AiPoint2dMm pb{dirX * s1 - dirY * perp, dirY * s1 + dirX * perp};
+
+        bool dup = false;
+        for (AxisLine2d &ex : sideAxes) {
+            if ((std::hypot(ex.a.xMm - pa.xMm, ex.a.yMm - pa.yMm) < 1.5 &&
+                 std::hypot(ex.b.xMm - pb.xMm, ex.b.yMm - pb.yMm) < 1.5) ||
+                (std::hypot(ex.a.xMm - pb.xMm, ex.a.yMm - pb.yMm) < 1.5 &&
+                 std::hypot(ex.b.xMm - pa.xMm, ex.b.yMm - pa.yMm) < 1.5)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            sideAxes.append(AxisLine2d{pa, pb});
+        }
+    }
+
+    for (const AxisLine2d &ax : sideAxes) {
+        addPolySpecial(scene, QStringLiteral("ifc_cl_ax_%1").arg(++clSeq), QStringLiteral("IR_Осевые"),
+                       {ax.a, ax.b}, false, 0.18, 1, QString(), padMm, QStringLiteral("CENTER"));
+    }
 }
 
 void addLevelMarkRight(AiLayout2dScene &scene,
@@ -1064,6 +1509,13 @@ bool buildTopProjectionScene(const SliceModelContext &ctx,
             *errOut = QStringLiteral("Вид сверху не содержит видимых 3D-элементов.");
         }
         return false;
+    }
+
+    if (!ctx.isAecBuilding) {
+        const double scHint = (opts.requestedScaleDenom > 0.0)
+            ? opts.requestedScaleDenom
+            : std::max(1.0, std::ceil(ctx.maxExtentMm / 120.0));
+        emitMechanicalCenterlines(sceneOut, ctx, topProjFn, topViewDir, scHint, padMm);
     }
 
     const QList<double> xStations = clusterStationsMm(rawXStations, stationTolMm, stationMinGapMm);
@@ -1394,6 +1846,7 @@ bool buildSectionSliceScene(const SliceModelContext &ctx,
     }
 
     int seq = 0;
+    int mechHatchPartIdx = 0;
     for (const SlicedGeomItem &it : ctx.items) {
         const QString &cls = it.indexElem->ifcClass;
         if (cls == QLatin1String("IFCSPACE")) continue;
@@ -1413,7 +1866,8 @@ bool buildSectionSliceScene(const SliceModelContext &ctx,
                 };
                 if (sliceItemFacesByPlane(sceneOut, it, QStringLiteral("ifc_sec_%1").arg(++seq),
                                           QStringLiteral("IR_Разрез_Контур"), pNormal, cutCoordMm,
-                                          projFn, 0.35, 7, padMm)) {
+                                          projFn, 0.35, 7, padMm, mechHatchPartIdx)) {
+                    mechHatchPartIdx++;
                     rawUStations << itemUMin << itemUMax;
                     rawZStations << it.minZMm << it.maxZMm;
                     slicedCountOut++;
@@ -1508,6 +1962,17 @@ bool buildSectionSliceScene(const SliceModelContext &ctx,
         }
     }
 
+    if (!ctx.isAecBuilding) {
+        const double scHint = (opts.requestedScaleDenom > 0.0)
+            ? opts.requestedScaleDenom
+            : std::max(1.0, std::ceil(ctx.maxExtentMm / 120.0));
+        const AiVec3d secViewDir = alongX ? AiVec3d{0.0, -1.0, 0.0} : AiVec3d{-1.0, 0.0, 0.0};
+        auto secProjFn = [alongX](const AiVec3d &p) {
+            return AiPoint2dMm{alongX ? p.x : p.y, p.z};
+        };
+        emitMechanicalCenterlines(sceneOut, ctx, secProjFn, secViewDir, scHint, padMm);
+    }
+
     if (rawUStations.size() < 2) {
         rawUStations << uMin << uMax;
     }
@@ -1535,8 +2000,15 @@ bool buildSectionSliceScene(const SliceModelContext &ctx,
         }
     }
 
-    const QString secName = opts.sectionName.trimmed().isEmpty() ? QStringLiteral("1-1") : opts.sectionName.trimmed();
-    const QString title = QStringLiteral("Разрез %1 (из IFC)").arg(secName);
+    QString secName = opts.sectionName.trimmed();
+    if (secName.isEmpty() || (!ctx.isAecBuilding && secName == QLatin1String("1-1"))) {
+        const bool isRu = opts.standardsProfile.startsWith(QLatin1String("RU_"), Qt::CaseInsensitive) ||
+                          opts.standardsProfile.contains(QLatin1String("GOST"), Qt::CaseInsensitive);
+        secName = ctx.isAecBuilding ? QStringLiteral("1-1") : (isRu ? QStringLiteral("А-А") : QStringLiteral("A-A"));
+    }
+    const QString title = ctx.isAecBuilding
+        ? QStringLiteral("Разрез %1 (из IFC)").arg(secName)
+        : QStringLiteral("Разрез %1").arg(secName);
     populateSheetMeta(ctx, opts, title, QStringLiteral("Разрез %1").arg(secName), sheetNum, sceneOut.sheet);
     return AiLayout2dEngine::compose(sceneOut, nullptr, errOut);
 }
@@ -1673,6 +2145,13 @@ bool buildFacadeSliceScene(const SliceModelContext &ctx,
             rawZStations.append(it.maxZMm);
             slicedCountOut++;
         }
+    }
+
+    if (!ctx.isAecBuilding) {
+        const double scHint = (opts.requestedScaleDenom > 0.0)
+            ? opts.requestedScaleDenom
+            : std::max(1.0, std::ceil(ctx.maxExtentMm / 120.0));
+        emitMechanicalCenterlines(sceneOut, ctx, facProjFn, viewDirUnit, scHint, padMm);
     }
 
     const QList<double> uStations = clusterStationsMm(rawUStations, stationTolMm, stationMinGapMm);
@@ -1864,12 +2343,56 @@ bool AiIfc2dSlicer::sliceIfcToBundle(const QString &ifcFilePath,
     }
 
     const double minAutoScale = ctx.isAecBuilding ? 50.0 : 1.0;
-    const double commonScale = (opts.requestedScaleDenom > 0.0)
+    double commonScale = (opts.requestedScaleDenom > 0.0)
         ? opts.requestedScaleDenom
         : std::max(minAutoScale, maxScale);
+
+    // S3-06: On single_sheet multi-view layouts, pick a common standard GOST/ISO scale
+    // that fits EVERY view's geometry + exterior dimension tiers inside its paper sub-viewport
+    // with guaranteed breathing margin (zero viewport clipping, zero scale mismatches!).
+    if (opts.requestedScaleDenom <= 0.0 && effLayout == QLatin1String("single_sheet") && builtViews.size() >= 2) {
+        const QString fmt = out.bundle.preferredSheetFormat.trimmed().toUpper();
+        double sheetW = 420.0, sheetH = 297.0; // A3 default for mechanical
+        if (fmt == QLatin1String("A4")) { sheetW = 297.0; sheetH = 210.0; }
+        else if (fmt == QLatin1String("A2")) { sheetW = 594.0; sheetH = 420.0; }
+        else if (fmt == QLatin1String("A1")) { sheetW = 841.0; sheetH = 594.0; }
+        else if (fmt == QLatin1String("A0")) { sheetW = 1189.0; sheetH = 841.0; }
+        else if (fmt == QLatin1String("AUTO") && ctx.isAecBuilding) { sheetW = 841.0; sheetH = 594.0; }
+
+        const double workW = std::max(80.0, sheetW - 31.0);
+        const double workH = std::max(80.0, sheetH - 72.0); // frame margins + 55 mm GOST stamp
+        const int nViews = builtViews.size();
+        const double slotW = (nViews == 2) ? (workW * 0.40 - 10.0)
+                           : (nViews == 3) ? (workW * 0.44 - 10.0)
+                           : (workW / std::ceil(std::sqrt(double(nViews))) - 12.0);
+        const double slotH = (nViews == 2) ? (workH - 12.0)
+                           : (nViews == 3) ? (workH * 0.50 - 16.0)
+                           : (workH / std::ceil(double(nViews) / std::ceil(std::sqrt(double(nViews)))) - 16.0);
+
+        double neededDenom = commonScale;
+        for (const AiTwinProjectedView &bv : builtViews) {
+            const AiRectMm tb = bv.scene.totalBoundsMm;
+            if (!tb.isValid()) continue;
+            const double reqW = ((tb.maxX - tb.minX) * 1.18) / std::max(30.0, slotW);
+            const double reqH = ((tb.maxY - tb.minY) * 1.18) / std::max(30.0, slotH);
+            neededDenom = std::max({neededDenom, reqW, reqH});
+        }
+        static const double kStdScales[] = {1, 2, 2.5, 4, 5, 10, 15, 20, 25, 50, 100, 200, 250, 500, 1000};
+        double picked = kStdScales[sizeof(kStdScales) / sizeof(kStdScales[0]) - 1];
+        for (double s : kStdScales) {
+            if (s >= neededDenom - 1e-6) {
+                picked = s;
+                break;
+            }
+        }
+        commonScale = std::max(commonScale, picked);
+    }
     out.bundle.commonScaleDenom = commonScale;
 
-    const double viewGapMm = ctx.isAecBuilding ? kViewGapMm : std::max(25.0, ctx.maxExtentMm * 0.25);
+    const double baseViewGapMm = ctx.isAecBuilding ? kViewGapMm : std::max(60.0, ctx.maxExtentMm * 0.45);
+    const double viewGapMm = (effLayout == QLatin1String("single_sheet"))
+        ? std::max(baseViewGapMm, commonScale * 520.0)
+        : baseViewGapMm;
     double cursorX = 0.0;
     for (int i = 0; i < builtViews.size(); ++i) {
         AiTwinProjectedView pv = builtViews.at(i);

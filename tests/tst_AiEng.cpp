@@ -74,6 +74,7 @@ private slots:
     void testS302DynamicBlockReconciliation();
     void testS304MaterialCatalogAndMassPropertiesInTitleBlock();
     void testS305NativeStepAp214AndAssemblyMates();
+    void testS306Mechanical2dSectionHatchCenterlinesAndZeroCollisions();
 };
 
 void tst_AiEng::testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects()
@@ -4695,6 +4696,210 @@ void tst_AiEng::testS305NativeStepAp214AndAssemblyMates()
     QString conflictErr;
     QVERIFY(!AiParametric3dEngine::buildFromJson(badSpec, badModel, &conflictErr));
     QVERIFY2(conflictErr.contains(QLatin1String("Conflicting mate"), Qt::CaseInsensitive), qPrintable(conflictErr));
+}
+
+void tst_AiEng::testS306Mechanical2dSectionHatchCenterlinesAndZeroCollisions()
+{
+    QString exeErr, exe;
+    QVERIFY2(AiTestFixtures::requireDwgCoreExe(exe, &exeErr), qPrintable(exeErr));
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // Build a 2-part mechanical assembly with holes via mates[]:
+    //  1) BaseFlange (Сталь 45): R=80, H=22 with central through-bore R=22 and 4 bolt holes R=7 at PCD=60
+    //  2) UpperSleeve (Д16Т): R=48, H=65 with central through-bore R=22 + horizontal cross-bore R=10 along Y
+    //     (so vertical section Y=0 cuts RIGHT through BOTH solid metal walls AND encircles the empty Y-bore cavity as a true island hole!)
+    const QJsonObject baseFlange{
+        {QStringLiteral("name"), QStringLiteral("BaseFlange")},
+        {QStringLiteral("material"), QStringLiteral("Сталь 45")},
+        {QStringLiteral("type"), QStringLiteral("subtract")},
+        {QStringLiteral("base"), QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("cylinder")},
+            {QStringLiteral("radius"), 80.0},
+            {QStringLiteral("height"), 22.0},
+            {QStringLiteral("segments"), 48}
+        }},
+        {QStringLiteral("tools"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("cylinder")}, {QStringLiteral("radius"), 22.0}, {QStringLiteral("height"), 32.0}, {QStringLiteral("segments"), 48}, {QStringLiteral("translate"), QJsonArray{0.0, 0.0, -5.0}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("cylinder")}, {QStringLiteral("radius"), 7.0}, {QStringLiteral("height"), 32.0}, {QStringLiteral("segments"), 24}, {QStringLiteral("translate"), QJsonArray{60.0, 0.0, -5.0}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("cylinder")}, {QStringLiteral("radius"), 7.0}, {QStringLiteral("height"), 32.0}, {QStringLiteral("segments"), 24}, {QStringLiteral("translate"), QJsonArray{-60.0, 0.0, -5.0}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("cylinder")}, {QStringLiteral("radius"), 7.0}, {QStringLiteral("height"), 32.0}, {QStringLiteral("segments"), 24}, {QStringLiteral("translate"), QJsonArray{0.0, 60.0, -5.0}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("cylinder")}, {QStringLiteral("radius"), 7.0}, {QStringLiteral("height"), 32.0}, {QStringLiteral("segments"), 24}, {QStringLiteral("translate"), QJsonArray{0.0, -60.0, -5.0}}}
+        }}
+    };
+
+    const QJsonObject upperSleeve{
+        {QStringLiteral("name"), QStringLiteral("UpperSleeve")},
+        {QStringLiteral("material"), QStringLiteral("Д16Т")},
+        {QStringLiteral("type"), QStringLiteral("subtract")},
+        {QStringLiteral("base"), QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("cylinder")},
+            {QStringLiteral("radius"), 48.0},
+            {QStringLiteral("height"), 65.0},
+            {QStringLiteral("segments"), 48}
+        }},
+        {QStringLiteral("tool"), QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("cylinder")},
+            {QStringLiteral("radius"), 22.0},
+            {QStringLiteral("height"), 75.0},
+            {QStringLiteral("segments"), 48},
+            {QStringLiteral("translate"), QJsonArray{0.0, 0.0, -5.0}}
+        }}
+    };
+
+    // Also include a solid housing plate with a through-bore along Y so the Y=0 section directly
+    // has a closed outer polygon containing a closed inner hole island!
+    const QJsonObject sideLug{
+        {QStringLiteral("name"), QStringLiteral("SideLug")},
+        {QStringLiteral("material"), QStringLiteral("Ст3")},
+        {QStringLiteral("type"), QStringLiteral("subtract")},
+        {QStringLiteral("base"), QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("box")},
+            {QStringLiteral("size"), QJsonArray{50.0, 40.0, 50.0}},
+            {QStringLiteral("translate"), QJsonArray{85.0, -20.0, 10.0}}
+        }},
+        {QStringLiteral("tool"), QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("cylinder")},
+            {QStringLiteral("radius"), 10.0},
+            {QStringLiteral("height"), 60.0},
+            {QStringLiteral("segments"), 24},
+            {QStringLiteral("rotate_deg"), QJsonArray{90.0, 0.0, 0.0}},
+            {QStringLiteral("translate"), QJsonArray{110.0, 30.0, 35.0}}
+        }}
+    };
+
+    const QJsonObject cadArgs{
+        {QStringLiteral("mode"), QStringLiteral("build_parametric")},
+        {QStringLiteral("name"), QStringLiteral("Корпус_фланцевый_S306")},
+        {QStringLiteral("project_code"), QStringLiteral("ЕСКД-306.000СБ")},
+        {QStringLiteral("standards_profile"), QStringLiteral("RU_GOST")},
+        {QStringLiteral("layout_mode"), QStringLiteral("single_sheet")},
+        {QStringLiteral("sheet_format"), QStringLiteral("A3")},
+        {QStringLiteral("output_dir"), tmp.path()},
+        {QStringLiteral("export_step"), true},
+        {QStringLiteral("export_stl"), false},
+        {QStringLiteral("export_obj"), false},
+        {QStringLiteral("export_dwg"), true},
+        {QStringLiteral("dwg_views"), QJsonArray{QStringLiteral("front"), QStringLiteral("top"), QStringLiteral("section")}},
+        {QStringLiteral("render_views"), QJsonArray{}},
+        {QStringLiteral("parts"), QJsonArray{baseFlange, upperSleeve, sideLug}},
+        {QStringLiteral("mates"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("coaxial")}, {QStringLiteral("target"), QStringLiteral("BaseFlange")}, {QStringLiteral("part"), QStringLiteral("UpperSleeve")}, {QStringLiteral("axis"), QStringLiteral("axis_z")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("coincident_plane")}, {QStringLiteral("target"), QStringLiteral("BaseFlange")}, {QStringLiteral("target_face"), QStringLiteral("top")}, {QStringLiteral("part"), QStringLiteral("UpperSleeve")}, {QStringLiteral("part_face"), QStringLiteral("bottom")}}
+        }}
+    };
+
+    const QJsonObject resp = AiCadOfficeEngine::buildCad3d(cadArgs);
+    QVERIFY2(resp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(resp).toJson(QJsonDocument::Compact))));
+    const QJsonObject res = resp.value(QStringLiteral("result")).toObject();
+
+    const QString stepPath = res.value(QStringLiteral("step_path")).toString();
+    const QString ifcPath = res.value(QStringLiteral("ifc_path")).toString();
+    const QString dwgPath = res.value(QStringLiteral("dwg_path")).toString();
+    QVERIFY2(!stepPath.isEmpty() && QFileInfo::exists(stepPath), "S3-06 missing .step");
+    QVERIFY2(!ifcPath.isEmpty() && QFileInfo::exists(ifcPath), "S3-06 missing .ifc");
+    QVERIFY2(!dwgPath.isEmpty() && QFileInfo::exists(dwgPath), "S3-06 missing .dwg");
+
+    // 1. Inspect DWG: verify Hatch entities exist in cut metal, centerlines exist on IR_Осевые, and mass is in title block!
+    const QJsonObject insp = AiDwgEngine::inspectDwg(QJsonObject{
+        {QStringLiteral("file_path"), dwgPath},
+        {QStringLiteral("include_blocks"), true},
+        {QStringLiteral("max_block_samples"), 50}
+    });
+    QVERIFY(insp.value(QStringLiteral("ok")).toBool());
+    const QJsonObject inspRes = insp.value(QStringLiteral("result")).toObject();
+    bool hasCenterlineLayer = false;
+    bool hasHatchLayer = false;
+    int centerlineCount = 0;
+    int hatchLayerCount = 0;
+    for (const QJsonValue &lv : inspRes.value(QStringLiteral("layers")).toArray()) {
+        const QJsonObject lo = lv.toObject();
+        const QString ln = lo.value(QStringLiteral("name")).toString();
+        const int ec = lo.value(QStringLiteral("entity_count")).toInt();
+        if (ln == QStringLiteral("IR_Осевые")) {
+            centerlineCount = ec;
+            hasCenterlineLayer = (ec >= 4);
+        }
+        if (ln == QStringLiteral("IR_Штриховка")) {
+            hatchLayerCount = ec;
+            hasHatchLayer = (ec >= 3);
+        }
+    }
+    QVERIFY2(hasCenterlineLayer,
+             qPrintable(QStringLiteral("S3-06 expected dash-dot centerlines on IR_Осевые (>= 4), got %1 (hatchLayer=%2, layers=%3)")
+                            .arg(centerlineCount).arg(hatchLayerCount)
+                            .arg(QString::fromUtf8(QJsonDocument(inspRes.value(QStringLiteral("layers")).toArray()).toJson(QJsonDocument::Compact)))));
+    QVERIFY2(hasHatchLayer,
+             qPrintable(QStringLiteral("S3-06 expected ANSI31 section hatches on IR_Штриховка (>= 3), got %1").arg(hatchLayerCount)));
+
+    // Verify title block carries computed GOST mass
+    const QString expectedMass = res.value(QStringLiteral("mass_properties")).toObject()
+                                     .value(QStringLiteral("mass_title_block_gost")).toString();
+    const QString inspDump = QString::fromUtf8(QJsonDocument(inspRes).toJson(QJsonDocument::Compact));
+    QVERIFY2(!expectedMass.isEmpty() && inspDump.contains(expectedMass),
+             qPrintable(QStringLiteral("S3-06 title block missing computed mass '%1'").arg(expectedMass)));
+
+    // 2. Verify actual Hatch entities & that empty bore/hole voids have NO solid hatch covering them
+    const QJsonObject qHatches = AiDwgEngine::queryDwgSpatial(QJsonObject{
+        {QStringLiteral("file_path"), dwgPath},
+        {QStringLiteral("mode"), QStringLiteral("list")},
+        {QStringLiteral("layout"), QStringLiteral("Model")},
+        {QStringLiteral("layers"), QJsonArray{QStringLiteral("IR_Штриховка")}},
+        {QStringLiteral("limit"), 50}
+    });
+    QVERIFY2(qHatches.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(qHatches).toJson(QJsonDocument::Compact))));
+    const QJsonArray hItems = qHatches.value(QStringLiteral("result")).toObject().value(QStringLiteral("items")).toArray();
+    int hatchEntities = 0;
+    for (const QJsonValue &hv : hItems) {
+        if (hv.toObject().value(QStringLiteral("type")).toString().contains(QLatin1String("Hatch"), Qt::CaseInsensitive)) {
+            hatchEntities++;
+        }
+    }
+    QVERIFY2(hatchEntities >= 3,
+             qPrintable(QStringLiteral("S3-06 expected >= 3 true Hatch entities, got %1 (items=%2)")
+                            .arg(hatchEntities)
+                            .arg(QString::fromUtf8(QJsonDocument(hItems).toJson(QJsonDocument::Compact)))));
+    // In hollow BaseFlange + UpperSleeve (central bore X in [-22, +22]), the section cuts into separate left & right
+    // wall hatches whose X spans do NOT bridge across the empty central bore [-18, +18]!
+    int splitHollowWallHatches = 0;
+    for (const QJsonValue &hv : hItems) {
+        const QJsonArray bb = hv.toObject().value(QStringLiteral("bbox")).toArray();
+        if (bb.size() == 4) {
+            const double w = bb.at(2).toDouble() - bb.at(0).toDouble();
+            const double h = bb.at(3).toDouble() - bb.at(1).toDouble();
+            // Flange wall width is 80 - 22 = 58 mm (split into 2 walls), sleeve wall width is 48 - 22 = 26 mm!
+            if (w > 15.0 && w < 70.0 && h > 15.0 && h < 70.0) {
+                splitHollowWallHatches++;
+            }
+        }
+    }
+    QVERIFY2(splitHollowWallHatches >= 4,
+             qPrintable(QStringLiteral("S3-06 expected >= 4 hollow-wall cut hatches (left & right walls around empty bore), got %1")
+                            .arg(splitHollowWallHatches)));
+
+    // 3. Deep quality audit: paper_space_collisions == 0 AND quality score >= 88!
+    const QJsonObject aud = AiDwgEngine::auditDwg(QJsonObject{
+        {QStringLiteral("file_path"), dwgPath},
+        {QStringLiteral("deep"), true},
+        {QStringLiteral("include_preview"), false}
+    });
+    QVERIFY2(aud.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(aud).toJson(QJsonDocument::Compact))));
+    const QJsonObject audRes = aud.value(QStringLiteral("result")).toObject();
+    const QJsonObject qScore = audRes.value(QStringLiteral("quality_report")).toObject();
+    const int score = qScore.value(QStringLiteral("score")).toInt(0);
+    const int paperCollisions = qScore.value(QStringLiteral("paper_space_collisions")).toInt(-1);
+    QVERIFY2(paperCollisions == 0,
+             qPrintable(QStringLiteral("S3-06 expected paper_space_collisions == 0, got %1 (quality=%2)")
+                            .arg(paperCollisions)
+                            .arg(QString::fromUtf8(QJsonDocument(qScore).toJson(QJsonDocument::Compact)).left(1200))));
+    QVERIFY2(score >= 88,
+             qPrintable(QStringLiteral("S3-06 expected quality score >= 88, got %1 (quality=%2)")
+                            .arg(score)
+                            .arg(QString::fromUtf8(QJsonDocument(qScore).toJson(QJsonDocument::Compact)).left(1200))));
 }
 
 QTEST_MAIN(tst_AiEng)
