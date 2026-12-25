@@ -221,6 +221,8 @@ namespace AiDwgCore.Tests
             passed.Add("hardening_05_mleader_block_rich_spline_and_table_formulas");
             RunS301AutoZoomTopIssuesTests(dir, Assert);
             passed.Add("s3_01_top_issues_bbox_space_handles_and_audit_deep");
+            RunS302DynamicBlocksAndGeodeticPrecisionTests(dir, Assert);
+            passed.Add("s3_02_dynamic_blocks_and_geodetic_double_precision");
 
             // 1. Exact Bulge Circle Area & Length + OBB + RTree2D
             {
@@ -10820,6 +10822,199 @@ END-ISO-10303-21;
                        !string.IsNullOrEmpty(iss.Value<string>("space")) &&
                        iss["handles"] is JArray,
                     $"S3-01 audit_deep top_issue missing required fields: {iss}");
+            }
+        }
+
+        private static void RunS302DynamicBlocksAndGeodeticPrecisionTests(string dir, Action<bool, string> Assert)
+        {
+            // (A) AutoCAD Dynamic Blocks (*U...) resolution via XData AcDbBlockRepBTag (1005) & ExtensionDictionary AcDbBlockRepresentation
+            {
+                string dynDwg = Path.Combine(dir, "s302_dynamic_blocks.dwg");
+                var doc = new CadDocument(ACadVersion.AC1032);
+                var archLyr = GostStandards.EnsureLayer(doc, "АР_Двери", 7, 0.25);
+                var elecLyr = GostStandards.EnsureLayer(doc, "ЭОМ_Щиты", 3, 0.25);
+
+                // Master dynamic block definitions
+                var masterDoor = new BlockRecord("Дверь_ДГ");
+                masterDoor.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(900, 0, 0)) { Layer = archLyr });
+                doc.BlockRecords.Add(masterDoor);
+
+                var masterBreaker = new BlockRecord("QF_Breaker");
+                masterBreaker.Entities.Add(new Circle(new XYZ(0, 0, 0), 120) { Layer = elecLyr });
+                doc.BlockRecords.Add(masterBreaker);
+
+                // Anonymous *U101 linked to masterDoor via XData "AcDbBlockRepBTag" (handle 1005)
+                var anonDoor = new BlockRecord("*U101");
+                anonDoor.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(1000, 0, 0)) { Layer = archLyr });
+                doc.BlockRecords.Add(anonDoor);
+                var repApp = new AppId("AcDbBlockRepBTag");
+                if (!doc.AppIds.Contains("AcDbBlockRepBTag")) doc.AppIds.Add(repApp);
+                else repApp = doc.AppIds["AcDbBlockRepBTag"];
+                var xdDoor = new ACadSharp.XData.ExtendedData();
+                xdDoor.Records.Add(new ACadSharp.XData.ExtendedDataHandle(masterDoor.Handle));
+                anonDoor.ExtendedData.Add(repApp, xdDoor);
+
+                // Anonymous *U202 linked to masterBreaker via ExtensionDictionary "AcDbBlockRepresentation" XRecord
+                var anonBreaker = new BlockRecord("*U202");
+                anonBreaker.Entities.Add(new Circle(new XYZ(0, 0, 0), 150) { Layer = elecLyr });
+                doc.BlockRecords.Add(anonBreaker);
+                var xdict = anonBreaker.CreateExtendedDictionary();
+                var xr = new XRecord("AcDbBlockRepresentation");
+                xr.CreateEntry(340, masterBreaker);
+                xdict.Add("AcDbBlockRepresentation", xr);
+
+                // Unlinked anonymous *U999 -> must safely fall back to "*U999"
+                var anonPlain = new BlockRecord("*U999");
+                anonPlain.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(100, 0, 0)));
+                doc.BlockRecords.Add(anonPlain);
+
+                var insDoor1 = new Insert(anonDoor) { InsertPoint = new XYZ(1000, 1000, 0), Layer = archLyr };
+                var insDoor2 = new Insert(anonDoor) { InsertPoint = new XYZ(3000, 1000, 0), Layer = archLyr };
+                var insBreaker = new Insert(anonBreaker) { InsertPoint = new XYZ(5000, 2000, 0), Layer = elecLyr };
+                var insPlain = new Insert(anonPlain) { InsertPoint = new XYZ(7000, 2000, 0) };
+                doc.ModelSpace.Entities.Add(insDoor1);
+                doc.ModelSpace.Entities.Add(insDoor2);
+                doc.ModelSpace.Entities.Add(insBreaker);
+                doc.ModelSpace.Entities.Add(insPlain);
+
+                // Direct in-memory checks
+                Assert(DwgHelpers.ResolveEffectiveBlockName(insDoor1) == "Дверь_ДГ",
+                    $"S3-02 XData AcDbBlockRepBTag resolve failed: '{DwgHelpers.ResolveEffectiveBlockName(insDoor1)}'");
+                Assert(DwgHelpers.ResolveEffectiveBlockName(insBreaker) == "QF_Breaker",
+                    $"S3-02 ExtensionDictionary AcDbBlockRepresentation resolve failed: '{DwgHelpers.ResolveEffectiveBlockName(insBreaker)}'");
+                Assert(DwgHelpers.ResolveEffectiveBlockName(insPlain) == "*U999",
+                    $"S3-02 unlinked *U999 must fallback safely: '{DwgHelpers.ResolveEffectiveBlockName(insPlain)}'");
+
+                // Roundtrip through DWG on disk and verify DwgInspector, BoqTakeoffEngine, DwgDataExtractor
+                DwgWriter.Write(dynDwg, doc);
+
+                var inspBlocks = DwgInspector.InspectBlockInserts(new JObject { ["file_path"] = dynDwg, ["view"] = "full" });
+                var bArr = inspBlocks["blocks"] as JArray;
+                var biArr = inspBlocks["block_inserts"] as JArray;
+                Assert(bArr != null && bArr.Count >= 2, $"S3-02 InspectBlocks missing resolved dynamic blocks: {inspBlocks}");
+                var doorGrp = bArr.OfType<JObject>().FirstOrDefault(b => b.Value<string>("effective_block_name") == "Дверь_ДГ");
+                var brkGrp = bArr.OfType<JObject>().FirstOrDefault(b => b.Value<string>("effective_block_name") == "QF_Breaker");
+                Assert(doorGrp != null && doorGrp.Value<int>("count") == 2,
+                    $"S3-02 expected Дверь_ДГ count=2 in blocks[]: {bArr}");
+                Assert(brkGrp != null && brkGrp.Value<int>("count") == 1,
+                    $"S3-02 expected QF_Breaker count=1 in blocks[]: {bArr}");
+                Assert(biArr != null && biArr.OfType<JObject>().Any(i => i.Value<string>("effective_block_name") == "Дверь_ДГ" && i.Value<string>("raw_block_name") == "*U101"),
+                    $"S3-02 expected raw_block_name=*U101 & effective_block_name=Дверь_ДГ in block_inserts[]: {biArr}");
+
+                var boq = BoqTakeoffEngine.ExtractBoqTakeoff(new JObject { ["file_path"] = dynDwg });
+                var boqItems = boq["equipment"] as JArray ?? boq["items"] as JArray ?? new JArray();
+                bool boqHasDoor = boqItems.OfType<JObject>().Any(x => (x.Value<string>("block_name") ?? "").Contains("Дверь_ДГ") && x.Value<int>("quantity") == 2);
+                bool boqHasBrk = boqItems.OfType<JObject>().Any(x => (x.Value<string>("block_name") ?? "").Contains("QF_Breaker") && x.Value<int>("quantity") == 1);
+                Assert(boqHasDoor && boqHasBrk, $"S3-02 BOQ takeoff failed to resolve dynamic blocks: {boq}");
+
+                var ext = DwgDataExtractor.Extract(new JObject
+                {
+                    ["file_path"] = dynDwg,
+                    ["block_names"] = new JArray("Дверь_ДГ", "QF_*"),
+                    ["fields"] = new JArray("handle", "block_name", "effective_block_name", "raw_block_name")
+                });
+                var extRows = ext["rows"] as JArray;
+                Assert(extRows != null && extRows.Count == 3, $"S3-02 DwgDataExtractor expected 3 dynamic block rows: {ext}");
+            }
+
+            // (B) Geodetic coordinates (> 10^9): circle R=300mm + polyline + text at (2.5e9, 5.4e9) vs (0, 0)
+            {
+                string BuildGeodeticDwg(string fileName, double ox, double oy)
+                {
+                    string p = Path.Combine(dir, fileName);
+                    var d = new CadDocument(ACadVersion.AC1032);
+                    var lyr = GostStandards.EnsureLayer(d, "ГП_Сеть", 7, 0.35);
+                    d.ModelSpace.Entities.Add(new Circle(new XYZ(ox, oy, 0), 300.0) { Layer = lyr });
+                    var poly = new LwPolyline { Layer = lyr, IsClosed = true };
+                    for (int k = 0; k < 8; k++)
+                    {
+                        double ang = k * Math.PI / 4.0;
+                        poly.Vertices.Add(new LwPolyline.Vertex(new XY(ox + 220.0 * Math.Cos(ang), oy + 220.0 * Math.Sin(ang))));
+                    }
+                    d.ModelSpace.Entities.Add(poly);
+                    d.ModelSpace.Entities.Add(new TextEntity("ГЕОДЕЗИЯ_300")
+                    {
+                        InsertPoint = new XYZ(ox - 120.0, oy - 35.0, 0),
+                        Height = 40.0,
+                        Layer = lyr
+                    });
+                    DwgWriter.Write(p, d);
+                    return p;
+                }
+
+                double gx = 2_500_000_000.0, gy = 5_400_000_000.0;
+                string originDwg = BuildGeodeticDwg("s302_origin.dwg", 0.0, 0.0);
+                string geoDwg = BuildGeodeticDwg("s302_geodetic.dwg", gx, gy);
+
+                // 1. PNG comparison (SkiaCanvas with double camera origin shift)
+                string originPng = Path.Combine(dir, "s302_origin.png");
+                string geoPng = Path.Combine(dir, "s302_geodetic.png");
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = originDwg, ["layout"] = "Model", ["output_path"] = originPng,
+                    ["bbox"] = new JArray(-400.0, -400.0, 400.0, 400.0),
+                    ["show_grid"] = false, ["show_handles"] = false, ["max_px"] = 800
+                });
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = geoDwg, ["layout"] = "Model", ["output_path"] = geoPng,
+                    ["bbox"] = new JArray(gx - 400.0, gy - 400.0, gx + 400.0, gy + 400.0),
+                    ["show_grid"] = false, ["show_handles"] = false, ["max_px"] = 800
+                });
+                Assert(File.Exists(originPng) && File.Exists(geoPng), "S3-02 PNG renders missing");
+
+                using (var bmpA = SkiaSharp.SKBitmap.Decode(originPng))
+                using (var bmpB = SkiaSharp.SKBitmap.Decode(geoPng))
+                {
+                    Assert(bmpA != null && bmpB != null && bmpA.Width == bmpB.Width && bmpA.Height == bmpB.Height,
+                        "S3-02 PNG bitmap dimensions mismatch");
+                    long diffPixels = 0;
+                    long nonWhitePixels = 0;
+                    int total = 0;
+                    // Skip top 40px header watermark bar which prints the world coordinate range
+                    for (int y = 40; y < bmpA.Height; y++)
+                    {
+                        for (int x = 0; x < bmpA.Width; x++)
+                        {
+                            total++;
+                            var ca = bmpA.GetPixel(x, y);
+                            var cb = bmpB.GetPixel(x, y);
+                            if (ca.Red < 245 || ca.Green < 245 || ca.Blue < 245) nonWhitePixels++;
+                            if (Math.Abs(ca.Red - cb.Red) > 2 || Math.Abs(ca.Green - cb.Green) > 2 || Math.Abs(ca.Blue - cb.Blue) > 2)
+                                diffPixels++;
+                        }
+                    }
+                    double matchRatio = 1.0 - (double)diffPixels / Math.Max(1, total);
+                    Assert(nonWhitePixels > 500, $"S3-02 origin PNG unexpectedly blank ({nonWhitePixels} ink px)");
+                    Assert(matchRatio >= 0.9999, $"S3-02 geodetic PNG drifted from origin PNG! matchRatio={matchRatio:0.00000}, diffPixels={diffPixels}/{total}");
+                }
+
+                // 2. PDF vector export comparison (PdfVectorCanvas with double camera origin shift)
+                string originPdf = Path.Combine(dir, "s302_origin.pdf");
+                string geoPdf = Path.Combine(dir, "s302_geodetic.pdf");
+                DwgRenderer.ExportVector(new JObject { ["file_path"] = originDwg, ["output_path"] = originPdf, ["format"] = "pdf", ["layout"] = "Model" });
+                DwgRenderer.ExportVector(new JObject { ["file_path"] = geoDwg, ["output_path"] = geoPdf, ["format"] = "pdf", ["layout"] = "Model" });
+                Assert(File.Exists(originPdf) && File.Exists(geoPdf), "S3-02 PDF exports missing");
+
+                var pdfCmp = Diff.PdfVisualComparer.Compare(new JObject
+                {
+                    ["reference_pdf"] = originPdf,
+                    ["actual_pdf"] = geoPdf,
+                    ["page"] = 1,
+                    ["render_width_px"] = 800
+                });
+                double pdfSsim = pdfCmp["summary"]?.Value<double>("min_ssim") ?? 0.0;
+                double pdfDriftMm = pdfCmp["summary"]?.Value<double>("max_bbox_drift_mm") ?? 999.0;
+                Assert(pdfSsim >= 0.999 && pdfDriftMm <= 0.05, $"S3-02 geodetic PDF SSIM/drift failed vs origin PDF: {pdfCmp}");
+
+                // 3. SVG vector export comparison (SvgVectorCanvas with double camera origin shift)
+                string originSvg = Path.Combine(dir, "s302_origin.svg");
+                string geoSvg = Path.Combine(dir, "s302_geodetic.svg");
+                DwgRenderer.ExportVector(new JObject { ["file_path"] = originDwg, ["output_path"] = originSvg, ["format"] = "svg", ["layout"] = "Model" });
+                DwgRenderer.ExportVector(new JObject { ["file_path"] = geoDwg, ["output_path"] = geoSvg, ["format"] = "svg", ["layout"] = "Model" });
+                Assert(File.Exists(originSvg) && File.Exists(geoSvg), "S3-02 SVG exports missing");
+                Assert(File.ReadAllText(originSvg) == File.ReadAllText(geoSvg),
+                    "S3-02 geodetic SVG coordinates should match origin SVG identically");
             }
         }
     }

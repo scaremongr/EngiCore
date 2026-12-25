@@ -1169,14 +1169,247 @@ namespace AiDwgCore
             if (pl?.Vertices == null || !pl.IsClosed) return 0;
             var verts = pl.Vertices.ToList();
             if (verts.Count < 3) return 0;
+            double x0 = verts[0].Location.X;
+            double y0 = verts[0].Location.Y;
             double area = 0;
             for (int i = 0; i < verts.Count; i++)
             {
                 var a = verts[i].Location;
                 var b = verts[(i + 1) % verts.Count].Location;
-                area += (a.X * b.Y - b.X * a.Y);
+                area += ((a.X - x0) * (b.Y - y0) - (b.X - x0) * (a.Y - y0));
             }
             return Math.Abs(area) * 0.5;
+        }
+
+        /// <summary>
+        /// Resolves the true dynamic block name for anonymous AutoCAD dynamic block instances (*U123).
+        /// Inspects XData ("AcDbBlockRepBTag" / code 1005 handle) and ExtensionDictionary
+        /// ("AcDbBlockRepresentation" / "AcDbBlockRepETag" / "ACDB_BLOCKREPRESENTATION_DATA") on both
+        /// the anonymous BlockRecord and the Insert entity, with a safe fallback to ins.Block.Name.
+        /// </summary>
+        public static string ResolveEffectiveBlockName(Insert ins)
+        {
+            if (ins == null) return string.Empty;
+            string rawName = ins.Block?.Name ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(rawName)) return string.Empty;
+            if (!rawName.StartsWith("*U", StringComparison.OrdinalIgnoreCase))
+                return rawName;
+
+            CadDocument doc = ins.Document ?? ins.Block?.Document;
+
+            bool TryLookupBlockByHandle(ulong handle, out string resolvedName)
+            {
+                resolvedName = null;
+                if (handle == 0 || doc == null) return false;
+                try
+                {
+                    if (doc.TryGetCadObject(handle, out BlockRecord br) &&
+                        br != null && !string.IsNullOrWhiteSpace(br.Name) && !br.Name.StartsWith("*"))
+                    {
+                        resolvedName = br.Name;
+                        return true;
+                    }
+                }
+                catch { }
+                try
+                {
+                    foreach (var br in doc.BlockRecords)
+                    {
+                        if (br != null && br.Handle == handle &&
+                            !string.IsNullOrWhiteSpace(br.Name) && !br.Name.StartsWith("*"))
+                        {
+                            resolvedName = br.Name;
+                            return true;
+                        }
+                    }
+                }
+                catch { }
+                return false;
+            }
+
+            bool TryResolveRawValue(object val, out string resolvedName)
+            {
+                resolvedName = null;
+                if (val == null) return false;
+                if (val is BlockRecord br && !string.IsNullOrWhiteSpace(br.Name) && !br.Name.StartsWith("*"))
+                {
+                    resolvedName = br.Name;
+                    return true;
+                }
+                if (val is CadObject co && co.Handle != 0 && TryLookupBlockByHandle(co.Handle, out resolvedName))
+                    return true;
+                if (val is ulong u && u != 0 && TryLookupBlockByHandle(u, out resolvedName))
+                    return true;
+                if (val is long l && l > 0 && TryLookupBlockByHandle((ulong)l, out resolvedName))
+                    return true;
+                if (val is string s && !string.IsNullOrWhiteSpace(s))
+                {
+                    string st = s.Trim();
+                    if (TryParseHandle(st, out ulong h) && TryLookupBlockByHandle(h, out resolvedName))
+                        return true;
+                    if (doc != null && !st.StartsWith("*"))
+                    {
+                        foreach (var cand in doc.BlockRecords)
+                        {
+                            if (cand != null && string.Equals(cand.Name, st, StringComparison.OrdinalIgnoreCase) &&
+                                !cand.Name.StartsWith("*"))
+                            {
+                                resolvedName = cand.Name;
+                                return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+
+            bool TryResolveFromXData(ACadSharp.XData.ExtendedDataDictionary xdataDict, out string resolvedName)
+            {
+                resolvedName = null;
+                if (xdataDict == null) return false;
+                string fallbackStringName = null;
+                try
+                {
+                    var appCandidates = new List<ACadSharp.XData.ExtendedData>();
+                    if (xdataDict.TryGet("AcDbBlockRepBTag", out var bTag) && bTag != null)
+                        appCandidates.Add(bTag);
+                    if (xdataDict.TryGet("AcDbBlockRepETag", out var eTag) && eTag != null)
+                        appCandidates.Add(eTag);
+                    if (xdataDict.TryGet("AcDbBlockRepresentation", out var repTag) && repTag != null)
+                        appCandidates.Add(repTag);
+                    foreach (var kv in xdataDict)
+                    {
+                        string appName = kv.Key?.Name ?? "";
+                        if (appName.IndexOf("BlockRep", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                            kv.Value != null && !appCandidates.Contains(kv.Value))
+                            appCandidates.Add(kv.Value);
+                    }
+
+                    foreach (var xd in appCandidates)
+                    {
+                        if (xd?.Records == null) continue;
+                        foreach (var rec in xd.Records)
+                        {
+                            if (rec == null) continue;
+                            if (rec.Code == DxfCode.ExtendedDataHandle ||
+                                rec.GetType().Name.IndexOf("Handle", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                if (TryResolveRawValue(rec.RawValue, out resolvedName))
+                                    return true;
+                            }
+                            else if (rec is ACadSharp.XData.ExtendedDataString eds && !string.IsNullOrWhiteSpace(eds.Value))
+                            {
+                                if (TryResolveRawValue(eds.Value, out resolvedName))
+                                    return true;
+                                string trimmed = eds.Value.Trim();
+                                if (!trimmed.StartsWith("*") && fallbackStringName == null &&
+                                    trimmed.IndexOf("AcDb", StringComparison.OrdinalIgnoreCase) < 0)
+                                    fallbackStringName = trimmed;
+                            }
+                        }
+                    }
+                }
+                catch { }
+                if (!string.IsNullOrWhiteSpace(fallbackStringName))
+                {
+                    resolvedName = fallbackStringName;
+                    return true;
+                }
+                return false;
+            }
+
+            bool TryResolveFromXRecord(XRecord xr, out string resolvedName)
+            {
+                resolvedName = null;
+                if (xr?.Entries == null) return false;
+                string fallbackStringName = null;
+                try
+                {
+                    foreach (var entry in xr.Entries)
+                    {
+                        if (entry == null || entry.Value == null) continue;
+                        int code = entry.Code;
+                        if (code == 340 || code == 330 || code == 350 || code == 360 || code == 1005 || code == 5)
+                        {
+                            if (TryResolveRawValue(entry.Value, out resolvedName))
+                                return true;
+                        }
+                        else if ((code == 1 || code == 2 || code == 300 || code == 1000) && entry.Value is string sv)
+                        {
+                            if (TryResolveRawValue(sv, out resolvedName))
+                                return true;
+                            string trimmed = sv.Trim();
+                            if (!string.IsNullOrWhiteSpace(trimmed) && !trimmed.StartsWith("*") &&
+                                trimmed.IndexOf("AcDb", StringComparison.OrdinalIgnoreCase) < 0 &&
+                                fallbackStringName == null)
+                                fallbackStringName = trimmed;
+                        }
+                    }
+                }
+                catch { }
+                if (!string.IsNullOrWhiteSpace(fallbackStringName))
+                {
+                    resolvedName = fallbackStringName;
+                    return true;
+                }
+                return false;
+            }
+
+            bool TryResolveFromDictionary(CadDictionary dict, int depth, out string resolvedName)
+            {
+                resolvedName = null;
+                if (dict == null || depth > 3) return false;
+                try
+                {
+                    var keyPriority = new[]
+                    {
+                        "AcDbBlockRepresentation",
+                        "ACDB_BLOCKREPRESENTATION_DATA",
+                        "AcDbBlockRepETag",
+                        "AcDbBlockRepBTag",
+                        "ACAD_ENHANCEDBLOCK"
+                    };
+                    foreach (var k in keyPriority)
+                    {
+                        if (dict.TryGetEntry(k, out NonGraphicalObject found) && found != null)
+                        {
+                            if (found is XRecord xr && TryResolveFromXRecord(xr, out resolvedName))
+                                return true;
+                            if (found is CadDictionary sub && TryResolveFromDictionary(sub, depth + 1, out resolvedName))
+                                return true;
+                            if (TryResolveRawValue(found, out resolvedName))
+                                return true;
+                        }
+                    }
+                    foreach (var entry in dict)
+                    {
+                        if (entry == null) continue;
+                        string eName = (entry as NonGraphicalObject)?.Name ?? "";
+                        bool isRepEntry = eName.IndexOf("BlockRep", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                          eName.IndexOf("EnhancedBlock", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                          depth > 0;
+                        if (!isRepEntry) continue;
+                        if (entry is XRecord xr && TryResolveFromXRecord(xr, out resolvedName))
+                            return true;
+                        if (entry is CadDictionary sub && TryResolveFromDictionary(sub, depth + 1, out resolvedName))
+                            return true;
+                    }
+                }
+                catch { }
+                return false;
+            }
+
+            // 1. Check XData on anonymous BlockRecord (standard AutoCAD AcDbBlockRepBTag -> 1005 handle) and on Insert
+            if (TryResolveFromXData(ins.Block?.ExtendedData, out string resolved) ||
+                TryResolveFromXData(ins.ExtendedData, out resolved))
+                return resolved;
+
+            // 2. Check ExtensionDictionary on anonymous BlockRecord and Insert (AcDbBlockRepresentation / XRecord)
+            if (TryResolveFromDictionary(ins.Block?.XDictionary, 0, out resolved) ||
+                TryResolveFromDictionary(ins.XDictionary, 0, out resolved))
+                return resolved;
+
+            return rawName;
         }
     }
 }

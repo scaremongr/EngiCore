@@ -179,7 +179,8 @@ namespace AiDwgCore.Spatial
 
                         if (it.Entity is Insert ins)
                         {
-                            string bName = ins.Block?.Name ?? it.BlockName ?? "";
+                            string bName = DwgHelpers.ResolveEffectiveBlockName(ins);
+                            if (string.IsNullOrWhiteSpace(bName)) bName = it.BlockName ?? "";
                             if (string.IsNullOrWhiteSpace(bName) || bName.StartsWith("*") || IsMetaBlock(bName))
                                 continue;
                             if (XrefResolver.IsXrefBlock(ins.Block)) continue;

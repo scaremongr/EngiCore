@@ -19,6 +19,10 @@ namespace AiDwgCore.Rendering
         private readonly double _scale; // pixels per world unit
         private readonly double _offsetX;
         private readonly double _offsetY;
+        private readonly double _cameraOriginX;
+        private readonly double _cameraOriginY;
+        private readonly double _centerPxX;
+        private readonly double _centerPxY;
         private readonly double _unitsPerMm;
         private int _clipDepth;
         private readonly Dictionary<int, SKFont> _fontCache = new Dictionary<int, SKFont>();
@@ -70,6 +74,12 @@ namespace AiDwgCore.Rendering
             _scale = Math.Min(scaleX, scaleY);
             _offsetX = marginPx + ((imgW - 2.0 * marginPx) - worldW * _scale) * 0.5;
             _offsetY = marginPx + ((imgH - 2.0 * marginPx) - worldH * _scale) * 0.5;
+            // Double-precision camera origin shift at the center of viewBounds eliminates
+            // float32 quantization & cancellation on geodetic coordinates (> 10^9).
+            _cameraOriginX = viewBounds.MinX + worldW * 0.5;
+            _cameraOriginY = viewBounds.MinY + worldH * 0.5;
+            _centerPxX = _offsetX + worldW * _scale * 0.5;
+            _centerPxY = _offsetY + worldH * _scale * 0.5;
 
             _bitmap = new SKBitmap(new SKImageInfo(imgW, imgH, SKColorType.Rgba8888, SKAlphaType.Premul));
             _canvas = new SKCanvas(_bitmap);
@@ -95,11 +105,16 @@ namespace AiDwgCore.Rendering
 
         internal static SKColor ToSk(RgbColor c) => new SKColor(c.R, c.G, c.B, c.A);
 
+        public void WorldToScreenDouble(double wx, double wy, out double sx, out double sy)
+        {
+            sx = _centerPxX + (wx - _cameraOriginX) * _scale;
+            sy = _centerPxY - (wy - _cameraOriginY) * _scale;
+        }
+
         public SKPoint WorldToScreen(double wx, double wy)
         {
-            float sx = (float)(_offsetX + (wx - _viewBounds.MinX) * _scale);
-            float sy = (float)(_offsetY + (_viewBounds.MaxY - wy) * _scale);
-            return new SKPoint(sx, sy);
+            WorldToScreenDouble(wx, wy, out double sx, out double sy);
+            return new SKPoint((float)sx, (float)sy);
         }
 
         public SKPoint WorldToScreen(XY pt) => WorldToScreen(pt.X, pt.Y);
@@ -287,10 +302,8 @@ namespace AiDwgCore.Rendering
             {
                 var p0 = worldPoints[0];
                 var p1 = worldPoints[1];
-                double x0 = _offsetX + (p0.X - _viewBounds.MinX) * _scale;
-                double y0 = _offsetY + (_viewBounds.MaxY - p0.Y) * _scale;
-                double x1 = _offsetX + (p1.X - _viewBounds.MinX) * _scale;
-                double y1 = _offsetY + (_viewBounds.MaxY - p1.Y) * _scale;
+                WorldToScreenDouble(p0.X, p0.Y, out double x0, out double y0);
+                WorldToScreenDouble(p1.X, p1.Y, out double x1, out double y1);
                 if (double.IsNaN(x0) || double.IsInfinity(x0) || double.IsNaN(y0) || double.IsInfinity(y0) ||
                     double.IsNaN(x1) || double.IsInfinity(x1) || double.IsNaN(y1) || double.IsInfinity(y1))
                     return;
@@ -334,8 +347,7 @@ namespace AiDwgCore.Rendering
             var rawY = new double[ptCount];
             for (int i = 0; i < ptCount; i++)
             {
-                double sx = _offsetX + (worldPoints[i].X - _viewBounds.MinX) * _scale;
-                double sy = _offsetY + (_viewBounds.MaxY - worldPoints[i].Y) * _scale;
+                WorldToScreenDouble(worldPoints[i].X, worldPoints[i].Y, out double sx, out double sy);
                 if (double.IsNaN(sx) || double.IsInfinity(sx) || double.IsNaN(sy) || double.IsInfinity(sy))
                     return;
                 rawX[i] = sx;
@@ -516,8 +528,7 @@ namespace AiDwgCore.Rendering
             double minSy = double.PositiveInfinity, maxSy = double.NegativeInfinity;
             for (int i = 0; i < ring.Count; i++)
             {
-                double sx = _offsetX + (ring[i].X - _viewBounds.MinX) * _scale;
-                double sy = _offsetY + (_viewBounds.MaxY - ring[i].Y) * _scale;
+                WorldToScreenDouble(ring[i].X, ring[i].Y, out double sx, out double sy);
                 if (double.IsNaN(sx) || double.IsNaN(sy) || double.IsInfinity(sx) || double.IsInfinity(sy))
                     return null;
                 if (sx < minSx) minSx = sx;
