@@ -17,6 +17,7 @@
 #include <QPdfDocument>
 #include <QPdfWriter>
 #include <QTemporaryDir>
+#include <QtMath>
 #include <QtTest/QtTest>
 #include <atomic>
 #include <functional>
@@ -446,6 +447,28 @@ void drawTable(MmPdf &p, double x0, double y0, const QList<double> &w, const QLi
     }
 }
 
+QJsonObject writeBlockPlan(const QString &path, int breakers, int sockets)
+{
+    QJsonArray entities;
+    for (int i = 0; i < breakers; ++i) entities.append(QJsonObject{{"type", "insert"}, {"block", "EOM_BREAKER"}, {"pos", QJsonArray{100 + i * 60, 100}}});
+    for (int i = 0; i < sockets; ++i) entities.append(QJsonObject{{"type", "insert"}, {"block", "EOM_SOCKET"}, {"pos", QJsonArray{100 + i * 60, 200}}});
+    return AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {"output_path", path}, {"also_render_preview", false}, {"also_export_pdf", false}, {"entities", entities}});
+}
+
+bool writeSpecWorkbook(const QString &path, const QList<QStringList> &rows)
+{
+    return AiCadOfficeEngine::writeStoreZip(path, {
+        {"[Content_Types].xml", QByteArray(kXl) + "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+            "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+            "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+            "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>"},
+        {"_rels/.rels", relsXml({{"officeDocument", "xl/workbook.xml"}})},
+        {"xl/workbook.xml", QByteArray(kXl) + "<workbook " + kMainNs + "><sheets><sheet name=\"ВОР\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"},
+        {"xl/_rels/workbook.xml.rels", relsXml({{"worksheet", "worksheets/sheet1.xml"}})},
+        {"xl/worksheets/sheet1.xml", sheetXml(rows)}});
+}
+
 /// Three documents of a volume: an A3 plan, an 11-page A4 note and a page stored with /Rotate 90.
 QList<AiVolumeArtifactEntry> writeVolumeParts(const QTemporaryDir &tmp)
 {
@@ -503,6 +526,7 @@ private slots:
     void testS505ExpertiseBookletContents();
     void testS505PdfSpecificationRows();
     void testS505PdfSpecAgainstDwgAndExcel();
+    void testS506ReleasedVolumeFeedsEveryOtherTool();
 };
 
 void tst_AiPdfExcelPro::testS501RuntimeErrorNamesHostNotVProject()
@@ -1414,11 +1438,7 @@ void tst_AiPdfExcelPro::testS505PdfSpecAgainstDwgAndExcel()
     QTemporaryDir tmp;
     const QString dwg = tmp.filePath(QStringLiteral("plan.dxf")), pdf = tmp.filePath(QStringLiteral("spec.pdf")),
                   xlsx = tmp.filePath(QStringLiteral("vor.xlsx"));
-    QJsonArray entities;
-    for (int i = 0; i < 4; ++i) entities.append(QJsonObject{{"type", "insert"}, {"block", "EOM_BREAKER"}, {"pos", QJsonArray{100 + i * 60, 100}}});
-    for (int i = 0; i < 2; ++i) entities.append(QJsonObject{{"type", "insert"}, {"block", "EOM_SOCKET"}, {"pos", QJsonArray{100 + i * 60, 200}}});
-    const QJsonObject built = AiDwgEngine::buildDwgDrawing(QJsonObject{
-        {"output_path", dwg}, {"also_render_preview", false}, {"also_export_pdf", false}, {"entities", entities}});
+    const QJsonObject built = writeBlockPlan(dwg, 4, 2);
     QVERIFY2(built.value("ok").toBool(), qPrintable(compact(built)));
     {
         MmPdf p(pdf, QSizeF(297, 210));
@@ -1467,18 +1487,10 @@ void tst_AiPdfExcelPro::testS505PdfSpecAgainstDwgAndExcel()
     QVERIFY(compact(a.value("findings")).contains("стр.1:T1:R3"));
 
     // The same specification in Excel: the PDF copy is not added to the Excel quantities.
-    QVERIFY(AiCadOfficeEngine::writeStoreZip(xlsx, {
-        {"[Content_Types].xml", QByteArray(kXl) + "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
-            "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
-            "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
-            "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>"},
-        {"_rels/.rels", relsXml({{"officeDocument", "xl/workbook.xml"}})},
-        {"xl/workbook.xml", QByteArray(kXl) + "<workbook " + kMainNs + "><sheets><sheet name=\"ВОР\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"},
-        {"xl/_rels/workbook.xml.rels", relsXml({{"worksheet", "worksheets/sheet1.xml"}})},
-        {"xl/worksheets/sheet1.xml", sheetXml({{"Поз.", "Наименование", "Марка", "Ед. изм.", "Кол."},
-                                              {"1", "Выключатель", "EOM_BREAKER", "шт.", "4"},
-                                              {"2", "Розетка", "EOM_SOCKET", "шт.", "2"},
-                                              {"3", "Кабель ВВГнг 3х2,5", "", "км", "0.12"}})}}));
+    QVERIFY(writeSpecWorkbook(xlsx, {{"Поз.", "Наименование", "Марка", "Ед. изм.", "Кол."},
+                                     {"1", "Выключатель", "EOM_BREAKER", "шт.", "4"},
+                                     {"2", "Розетка", "EOM_SOCKET", "шт.", "2"},
+                                     {"3", "Кабель ВВГнг 3х2,5", "", "км", "0.12"}}));
     const QJsonObject b = audit({dwg, pdf, xlsx});
     QCOMPARE(b.value("cross_check").toObject().value("spec_source").toString(), QStringLiteral("excel"));
     QCOMPARE(qtyOf(b, "EOM_BREAKER"), QStringLiteral("matched:4/4"));
@@ -1497,6 +1509,93 @@ void tst_AiPdfExcelPro::testS505PdfSpecAgainstDwgAndExcel()
     const QJsonObject c = audit({dwg, bad});
     QVERIFY(c.value("incomplete").toBool());
     QCOMPARE(c.value("cross_check").toObject().value("status").toString(), QStringLiteral("partial"));
+}
+
+/// One kit in two revisions: a released volume is compared, exported to DXF and reconciled as is.
+void tst_AiPdfExcelPro::testS506ReleasedVolumeFeedsEveryOtherTool()
+{
+    QTemporaryDir tmp;
+    const QString dwg = tmp.filePath(QStringLiteral("eom.dxf")), xlsx = tmp.filePath(QStringLiteral("vor.xlsx"));
+    const QJsonObject built = writeBlockPlan(dwg, 4, 2);
+    QVERIFY2(built.value("ok").toBool(), qPrintable(compact(built)));
+    QVERIFY(writeSpecWorkbook(xlsx, {{"Поз.", "Наименование", "Марка", "Ед.", "Кол."},
+                                     {"1", "Выключатель", "EOM_BREAKER", "шт.", "4"}, {"2", "Розетка", "EOM_SOCKET", "шт.", "2"}}));
+
+    const auto release = [&](int rev, const QString &dimension, double nodeX, const QString &sockets, bool titlePage) {
+        const QString plan = tmp.filePath(QStringLiteral("plan%1.pdf").arg(rev)), spec = tmp.filePath(QStringLiteral("spec%1.pdf").arg(rev));
+        { MmPdf p(plan, QSizeF(420, 297)); drawPlanSheet(p, 1, dimension, nodeX, 2); }
+        {
+            MmPdf p(spec, QSizeF(210, 297));
+            drawTable(p, 20, 30, {12, 60, 40, 15, 20}, {{"Поз.", "Наименование", "Тип, марка", "Ед.", "Кол."},
+                                                       {"1", "Выключатель", "EOM_BREAKER", "шт.", "4"},
+                                                       {"2", "Розетка", "EOM_SOCKET", "шт.", sockets}});
+            drawGostStamp(p, 210, 297);
+        }
+        AiVolumeReleaseRequest req;
+        req.volumeCode = QStringLiteral("2027-15-ЭОМ");
+        req.projectName = QStringLiteral("Жилой дом");
+        req.outputDir = tmp.filePath(QStringLiteral("rev%1").arg(rev));
+        req.volumeBaseName = QStringLiteral("volume");
+        for (const QString &path : {plan, spec}) {
+            AiVolumeArtifactEntry e;
+            e.artifactId = QFileInfo(path).completeBaseName();
+            e.kind = QStringLiteral("pdf");
+            e.title = path == plan ? QStringLiteral("План") : QStringLiteral("Спецификация");
+            e.sourcePath = path;
+            req.entries.append(e);
+        }
+        req.frontMatter.titlePage = titlePage;
+        req.frontMatter.tableOfContents = req.frontMatter.stampPageNumbers = true;
+        AiVolumeReleaseResult res;
+        if (!AiVolumeReleaseAssembler::assembleVolume(req, res)) qWarning("%s", qPrintable(res.error));
+        return res;
+    };
+    const AiVolumeReleaseResult v1 = release(1, QStringLiteral("30000"), 100, QStringLiteral("3"), false);
+    const AiVolumeReleaseResult v2 = release(2, QStringLiteral("31500"), 130, QStringLiteral("2"), true);
+    QVERIFY(v1.ok && v2.ok);
+    QCOMPARE(v1.totalPages, 3);
+    QCOMPARE(v2.totalPages, 4);
+
+    // 1. The title page shifts every number, yet the plan is still compared with the plan.
+    const QString redline = tmp.filePath(QStringLiteral("redline.pdf"));
+    const QJsonObject diff = AiCadOfficeEngine::inspectPdfBooklet(QJsonObject{
+        {"file_path", v2.volumePdfPath}, {"compare_with_path", v1.volumePdfPath}, {"output_diff_pdf", redline}}).value("result").toObject();
+    QVERIFY(QFileInfo::exists(redline) && !diff.value("_vision_images").toArray().isEmpty());
+    bool dimensionFound = false, nodeFound = false;
+    for (const QJsonValue &v : diff.value("changed_regions").toArray()) {
+        const QJsonObject o = v.toObject();
+        if (o.value("new_page").toInt() != 3) continue;
+        QCOMPARE(o.value("old_page").toInt(), 2);
+        const QJsonArray mm = o.value("rect_mm").toArray();
+        const QRectF r(mm.at(0).toDouble(), mm.at(1).toDouble(), mm.at(2).toDouble(), mm.at(3).toDouble());
+        dimensionFound = dimensionFound || r.intersects(QRectF(130, 31, 18, 6));
+        nodeFound = nodeFound || r.intersects(QRectF(92, 192, 46, 16));
+        QVERIFY2(r.width() < 80 && r.height() < 40, qPrintable(compact(o)));
+    }
+    QVERIFY2(dimensionFound && nodeFound, qPrintable(compact(diff.value("changed_regions"))));
+
+    // 2. The numbered drawing page of the volume is still a vector drawing in real size.
+    const QString dxf = tmp.filePath(QStringLiteral("plan.dxf"));
+    const QJsonObject exported = AiCadOfficeEngine::inspectPdfBooklet(QJsonObject{
+        {"file_path", v2.volumePdfPath}, {"export_dxf_path", dxf}, {"export_page", 3}, {"drawing_scale", "1:50"}});
+    QVERIFY2(exported.value("ok").toBool(), qPrintable(compact(exported)));
+    const QJsonObject cad = inspectDxf(dxf);
+    const double thin = layerLength(cad, "PDF_LINES");
+    QVERIFY2(qAbs(thin - (7 * 120 + 5 * 180) * 50) < 5.0, qPrintable(QString::number(thin)));
+    QVERIFY(compact(cad.value("texts")).contains("31500"));
+
+    // 3. Only the specification inside the volume is reconciled, not its table of contents.
+    const auto audit = [&](const QString &volume) {
+        return AiDeliverableEngine::auditCrossDocumentConsistency(QJsonObject{
+            {"files", QJsonArray{dwg, volume, xlsx}}, {"check_norms", false}}).value("result").toObject();
+    };
+    const QJsonObject good = audit(v2.volumePdfPath), stale = audit(v1.volumePdfPath);
+    const QJsonObject goodPair = good.value("cross_check_pdf_excel").toObject(), stalePair = stale.value("cross_check_pdf_excel").toObject();
+    QCOMPARE(goodPair.value("pdf_spec_tables").toInt(), 1);
+    QCOMPARE(goodPair.value("counts").toObject().value("matched").toInt(), 2);
+    QCOMPARE(stalePair.value("counts").toObject().value("quantity_mismatch").toInt(), 1);
+    QCOMPARE(good.value("critical_count").toInt(), stale.value("critical_count").toInt() - 1);
+    QVERIFY(compact(stale.value("findings")).contains("стр.3:T1:R3"));
 }
 
 QTEST_MAIN(tst_AiPdfExcelPro)
