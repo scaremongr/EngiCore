@@ -170,6 +170,7 @@ private slots:
     void testW307McpServerAutonomousWorkspaceToolsVisionAndBoundary();
     void testW307McpServerPromptsListAndGetDomainGuide();
     void testW307McpServerReadonlyPlanAndLocalPilotModes();
+    void testW308CoordinateAnchorsBuildModifyAndInvalidError();
 };
 
 void tst_AiWave3Aci::testW301BuildParityAndRepoListsValid()
@@ -2792,6 +2793,99 @@ void tst_AiWave3Aci::testW307McpServerReadonlyPlanAndLocalPilotModes()
         QVERIFY(proc.waitForFinished(5000));
         QCOMPARE(proc.exitCode(), 2);
     }
+}
+
+void tst_AiWave3Aci::testW308CoordinateAnchorsBuildModifyAndInvalidError()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ws = tmp.filePath(QStringLiteral("ws"));
+    const QString sb = tmp.filePath(QStringLiteral("sb"));
+    QVERIFY(QDir().mkpath(ws));
+    QVERIFY(QDir().mkpath(sb));
+
+    AiWorkspaceOverlay overlay;
+    overlay.configure(AiWorkspaceOverlayMode::Autonomous, {ws}, sb);
+    AiAgentService svc;
+    const AiToolExecutionContext ctx = AiToolExecutionContext::makeInteractiveChat(2, {ws}, false);
+
+    // 1. Build drawing with spds_grid + symbolic @axis anchors
+    const QJsonObject buildRes = overlay.executeTool(
+        svc, QStringLiteral("build_dwg_drawing"),
+        QJsonObject{
+            {QStringLiteral("output_path"), QStringLiteral("grid_anchors.dwg")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("strict_anchors"), true},
+            {QStringLiteral("spds_grid"), QJsonObject{
+                {QStringLiteral("x_axes"), QJsonArray{
+                    QJsonObject{{QStringLiteral("label"), QStringLiteral("1")}, {QStringLiteral("pos"), 0}},
+                    QJsonObject{{QStringLiteral("label"), QStringLiteral("2")}, {QStringLiteral("pos"), 6000}}
+                }},
+                {QStringLiteral("y_axes"), QJsonArray{
+                    QJsonObject{{QStringLiteral("label"), QStringLiteral("A")}, {QStringLiteral("pos"), 0}},
+                    QJsonObject{{QStringLiteral("label"), QStringLiteral("B")}, {QStringLiteral("pos"), 4500}}
+                }}
+            }},
+            {QStringLiteral("entities"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("type"), QStringLiteral("circle")},
+                    {QStringLiteral("layer"), QStringLiteral("0")},
+                    {QStringLiteral("center"), QJsonArray{QStringLiteral("@axis:2+125"), QStringLiteral("@axis:B-200")}},
+                    {QStringLiteral("radius"), 250}
+                }
+            }}
+        },
+        ctx);
+    QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(buildRes).toJson(QJsonDocument::Compact))));
+    QVERIFY(buildRes.value(QStringLiteral("result")).toObject().contains(QStringLiteral("anchor_summary")));
+
+    // 2. Modify drawing referencing auto-indexed @axis anchors
+    const QJsonObject modRes = overlay.executeTool(
+        svc, QStringLiteral("modify_dwg_geometry"),
+        QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("grid_anchors.dwg")},
+            {QStringLiteral("output_path"), QStringLiteral("grid_anchors.dwg")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("strict_anchors"), true},
+            {QStringLiteral("operations"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("op"), QStringLiteral("add")},
+                    {QStringLiteral("entities"), QJsonArray{
+                        QJsonObject{
+                            {QStringLiteral("type"), QStringLiteral("circle")},
+                            {QStringLiteral("layer"), QStringLiteral("0")},
+                            {QStringLiteral("center"), QJsonArray{QStringLiteral("@axis:2"), QStringLiteral("@axis:A+300")}},
+                            {QStringLiteral("radius"), 120}
+                        }
+                    }}
+                }
+            }}
+        },
+        ctx);
+    QVERIFY2(modRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(modRes).toJson(QJsonDocument::Compact))));
+
+    // 3. Invalid anchor with strict_anchors=true returns clear error
+    const QJsonObject badRes = overlay.executeTool(
+        svc, QStringLiteral("build_dwg_drawing"),
+        QJsonObject{
+            {QStringLiteral("output_path"), QStringLiteral("bad_anchor.dwg")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("strict_anchors"), true},
+            {QStringLiteral("entities"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("type"), QStringLiteral("circle")},
+                    {QStringLiteral("layer"), QStringLiteral("0")},
+                    {QStringLiteral("center"), QJsonArray{QStringLiteral("@axis:MISSING"), 0}},
+                    {QStringLiteral("radius"), 100}
+                }
+            }}
+        },
+        ctx);
+    QVERIFY2(!badRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(badRes).toJson(QJsonDocument::Compact))));
+    QVERIFY(!QFileInfo::exists(QDir(ws).filePath(QStringLiteral("bad_anchor.dwg"))));
 }
 
 QTEST_MAIN(tst_AiWave3Aci)

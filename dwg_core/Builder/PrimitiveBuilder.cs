@@ -25,6 +25,16 @@ namespace AiDwgCore.Builder
             if (tok == null || tok.Type == JTokenType.Null)
                 return fallback;
 
+            var resolver = CoordinateAnchorResolver.Current;
+            if (resolver != null && CoordinateAnchorResolver.TokenContainsSymbolicAnchor(tok))
+            {
+                XYZ resolved;
+                string err;
+                if (resolver.TryResolvePoint(tok, out resolved, out err))
+                    return new XY(resolved.X, resolved.Y);
+                return fallback;
+            }
+
             if (tok is JArray arr && arr.Count >= 2)
                 return new XY(ToDouble(arr[0]), ToDouble(arr[1]));
 
@@ -42,6 +52,16 @@ namespace AiDwgCore.Builder
         {
             if (tok == null || tok.Type == JTokenType.Null)
                 return fallback;
+
+            var resolver = CoordinateAnchorResolver.Current;
+            if (resolver != null && CoordinateAnchorResolver.TokenContainsSymbolicAnchor(tok))
+            {
+                XYZ resolved;
+                string err;
+                if (resolver.TryResolvePoint(tok, out resolved, out err))
+                    return resolved;
+                return fallback;
+            }
 
             if (tok is JArray arr && arr.Count >= 2)
             {
@@ -76,7 +96,21 @@ namespace AiDwgCore.Builder
             if (tok == null || tok.Type == JTokenType.Null) return fallback;
             if (tok.Type == JTokenType.Float || tok.Type == JTokenType.Integer)
                 return tok.Value<double>();
-            string s = tok.ToString().Trim().Replace(',', '.');
+            string raw = tok.ToString().Trim();
+            if (CoordinateAnchorResolver.IsSymbolicString(raw))
+            {
+                var resolver = CoordinateAnchorResolver.Current;
+                if (resolver != null)
+                {
+                    double resolved;
+                    string err;
+                    if (resolver.TryResolveScalar(raw, '\0', out resolved, out err))
+                        return resolved;
+                    resolver.RecordUnresolved(raw, err);
+                }
+                return fallback;
+            }
+            string s = raw.Replace(',', '.');
             return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v : fallback;
         }
 
@@ -196,6 +230,7 @@ namespace AiDwgCore.Builder
                 else
                     ApplyCommonTraits(doc, e, spec, e.Layer.Name);
                 targetBlock.Entities.Add(e);
+                CoordinateAnchorResolver.Current?.IndexEntity(e);
                 created.Add(e);
             }
 
@@ -741,9 +776,13 @@ namespace AiDwgCore.Builder
                 }
                 else if (tok is JArray va && va.Count >= 2)
                 {
-                    var v = new LwPolyline.Vertex(new XY(ToDouble(va[0]), ToDouble(va[1])));
+                    var v = new LwPolyline.Vertex(ParseXY(new JArray(va[0], va[1])));
                     if (va.Count >= 3) v.Bulge = ToDouble(va[2]);
                     pl.Vertices.Add(v);
+                }
+                else if (tok != null && tok.Type == JTokenType.String && CoordinateAnchorResolver.IsSymbolicString(tok.Value<string>()))
+                {
+                    pl.Vertices.Add(new LwPolyline.Vertex(ParseXY(tok)));
                 }
             }
 

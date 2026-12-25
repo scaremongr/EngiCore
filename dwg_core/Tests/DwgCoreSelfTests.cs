@@ -5010,6 +5010,9 @@ cad.dim(1500, 3500, 5500, 3500, 150);
                 passed.Add("w302_parse_scale_denominator_jtoken");
             }
 
+            RunW308CoordinateAnchorResolverTests(dir, Assert);
+            passed.Add("w308_coordinate_anchor_resolver");
+
             swTotal.Stop();
             return new JObject
             {
@@ -9875,6 +9878,207 @@ DATA;
 ENDSEC;
 END-ISO-10303-21;
 ";
+        }
+
+        private static void RunW308CoordinateAnchorResolverTests(string dir, Action<bool, string> Assert)
+        {
+            string wdir = Path.Combine(dir, "w308_anchors");
+            Directory.CreateDirectory(wdir);
+            bool Near(double a, double b) => Math.Abs(a - b) < 1e-3;
+            CadDocument Load(string p) { var w = new List<string>(); return DwgHelpers.LoadDocument(p, w); }
+
+            // 1. AEC spds_grid + entities[] with symbolic axis expressions ["@axis:2+125", "@axis:Б-200"]
+            string aecPath = Path.Combine(wdir, "aec_grid_anchors.dwg");
+            var aecRes = DwgBuilder.BuildDrawing(new JObject
+            {
+                ["output_path"] = aecPath,
+                ["units"] = "mm",
+                ["scale"] = "1:100",
+                ["also_render_preview"] = false,
+                ["strict_anchors"] = true,
+                ["spds_grid"] = new JObject
+                {
+                    ["x_axes"] = new JArray(
+                        new JObject { ["label"] = "1", ["pos"] = 0 },
+                        new JObject { ["label"] = "2", ["pos"] = 6000 }),
+                    ["y_axes"] = new JArray(
+                        new JObject { ["label"] = "А", ["pos"] = 0 },
+                        new JObject { ["label"] = "Б", ["pos"] = 4500 })
+                },
+                ["entities"] = new JArray
+                {
+                    new JObject
+                    {
+                        ["type"] = "circle",
+                        ["layer"] = "0",
+                        ["center"] = new JArray("@axis:2+125", "@axis:Б-200"),
+                        ["radius"] = 250
+                    },
+                    new JObject
+                    {
+                        ["type"] = "line",
+                        ["layer"] = "0",
+                        ["p1"] = "@axis:1,А",
+                        ["p2"] = new JObject { ["ref"] = "@axis:2,Б", ["dx"] = 125, ["dy"] = -200 }
+                    }
+                }
+            });
+            Assert(aecRes.Value<bool>("created") && File.Exists(aecPath), "W3-08 AEC build failed: " + aecRes);
+            Assert(aecRes["anchor_summary"] != null && aecRes["anchor_summary"].Value<int>("x_axes") >= 2,
+                "W3-08 anchor_summary missing or incomplete: " + aecRes["anchor_summary"]);
+            var aecDoc = Load(aecPath);
+            var colCircle = aecDoc.ModelSpace.Entities.OfType<Circle>().FirstOrDefault(c => Near(c.Radius, 250));
+            Assert(colCircle != null && Near(colCircle.Center.X, 6125.0) && Near(colCircle.Center.Y, 4300.0),
+                "W3-08 expected circle at (6125,4300), got " + (colCircle == null ? "null" : colCircle.Center.ToString()));
+            var diagLine = aecDoc.ModelSpace.Entities.OfType<Line>().FirstOrDefault(l =>
+                Near(l.StartPoint.X, 0.0) && Near(l.StartPoint.Y, 0.0) && Near(l.EndPoint.X, 6125.0) && Near(l.EndPoint.Y, 4300.0));
+            Assert(diagLine != null, "W3-08 expected line (0,0)->(6125,4300) using @axis:1,А and ref offset");
+
+            // 2. Mechanical part with user datums + cad_script (cad.pt, cad.axisX, cad.axisY) + modify_dwg_geometry chaining handles
+            string mechPath = Path.Combine(wdir, "mech_datums.dwg");
+            var mechRes = DwgBuilder.BuildDrawing(new JObject
+            {
+                ["output_path"] = mechPath,
+                ["units"] = "mm",
+                ["scale"] = "1:1",
+                ["also_render_preview"] = false,
+                ["strict_anchors"] = true,
+                ["datums"] = new JObject
+                {
+                    ["x"] = new JObject { ["L"] = 0, ["CL"] = 80, ["R"] = 160 },
+                    ["y"] = new JObject { ["BASE"] = 0, ["TOP"] = 60 }
+                },
+                ["cad_script"] =
+                    "let p0 = cad.pt([cad.axisX('L'), cad.axisY('BASE')]);\n" +
+                    "let p1 = cad.pt('@axis:CL,TOP');\n" +
+                    "cad.line(p0, p1, { layer: '0' });\n" +
+                    "cad.circle(cad.pt({ ref: '@axis:CL,TOP', dx: 20, dy: -15 }), 8, { layer: '0' });\n"
+            });
+            Assert(mechRes.Value<bool>("created") && File.Exists(mechPath), "W3-08 mech script build failed: " + mechRes);
+            var mechDoc = Load(mechPath);
+            var baseLine = mechDoc.ModelSpace.Entities.OfType<Line>().FirstOrDefault(l =>
+                Near(l.StartPoint.X, 0) && Near(l.StartPoint.Y, 0) && Near(l.EndPoint.X, 80) && Near(l.EndPoint.Y, 60));
+            Assert(baseLine != null, "W3-08 cad_script expected datum line (0,0)->(80,60)");
+            var bore = mechDoc.ModelSpace.Entities.OfType<Circle>().FirstOrDefault(c => Near(c.Radius, 8));
+            Assert(bore != null && Near(bore.Center.X, 100) && Near(bore.Center.Y, 45),
+                "W3-08 cad_script expected circle at (100,45), got " + (bore == null ? "null" : bore.Center.ToString()));
+
+            string hLine = DwgHelpers.FormatHandle(baseLine.Handle);
+            string mechModPath = Path.Combine(wdir, "mech_mod.dwg");
+            var modRes = DwgGeometryModifier.ModifyGeometry(new JObject
+            {
+                ["file_path"] = mechPath,
+                ["output_path"] = mechModPath,
+                ["also_render_preview"] = false,
+                ["strict_anchors"] = true,
+                ["operations"] = new JArray
+                {
+                    new JObject
+                    {
+                        ["op"] = "add",
+                        ["entities"] = new JArray
+                        {
+                            new JObject
+                            {
+                                ["type"] = "line",
+                                ["layer"] = "0",
+                                ["p1"] = "@handle:" + hLine + ".end",
+                                ["p2"] = new JObject { ["ref"] = "@handle:" + hLine + ".end", ["dx"] = 40, ["dy"] = -10 }
+                            },
+                            new JObject
+                            {
+                                ["type"] = "circle",
+                                ["layer"] = "0",
+                                ["center"] = "@handle:" + hLine + ".mid",
+                                ["radius"] = 5
+                            },
+                            new JObject
+                            {
+                                ["type"] = "circle",
+                                ["layer"] = "0",
+                                ["center"] = "@bbox:" + hLine + ".ne",
+                                ["radius"] = 3
+                            }
+                        }
+                    }
+                }
+            });
+            Assert(modRes.Value<bool>("saved") && File.Exists(mechModPath), "W3-08 modify failed: " + modRes);
+            var modDoc = Load(mechModPath);
+            Assert(modDoc.ModelSpace.Entities.OfType<Line>().Any(l =>
+                Near(l.StartPoint.X, 80) && Near(l.StartPoint.Y, 60) && Near(l.EndPoint.X, 120) && Near(l.EndPoint.Y, 50)),
+                "W3-08 modify expected ref-offset line (80,60)->(120,50)");
+            Assert(modDoc.ModelSpace.Entities.OfType<Circle>().Any(c => Near(c.Radius, 5) && Near(c.Center.X, 40) && Near(c.Center.Y, 30)),
+                "W3-08 modify expected @handle.mid circle at (40,30)");
+            Assert(modDoc.ModelSpace.Entities.OfType<Circle>().Any(c => Near(c.Radius, 3) && Near(c.Center.X, 80) && Near(c.Center.Y, 60)),
+                "W3-08 modify expected @bbox.ne circle at (80,60)");
+
+            // 3. Auto-indexing axes from an existing DWG + invalid anchor rejection (strict_anchors=true) and warning (non-strict)
+            string autoModPath = Path.Combine(wdir, "aec_auto_indexed.dwg");
+            var autoRes = DwgGeometryModifier.ModifyGeometry(new JObject
+            {
+                ["file_path"] = aecPath,
+                ["output_path"] = autoModPath,
+                ["also_render_preview"] = false,
+                ["strict_anchors"] = true,
+                ["operations"] = new JArray
+                {
+                    new JObject
+                    {
+                        ["op"] = "add",
+                        ["entities"] = new JArray
+                        {
+                            new JObject
+                            {
+                                ["type"] = "circle",
+                                ["layer"] = "0",
+                                ["center"] = new JArray("@axis:2", "@axis:А+300"),
+                                ["radius"] = 180
+                            }
+                        }
+                    }
+                }
+            });
+            Assert(autoRes.Value<bool>("saved") && File.Exists(autoModPath), "W3-08 auto-indexed modify failed: " + autoRes);
+            var autoDoc = Load(autoModPath);
+            Assert(autoDoc.ModelSpace.Entities.OfType<Circle>().Any(c => Near(c.Radius, 180) && Near(c.Center.X, 6000) && Near(c.Center.Y, 300)),
+                "W3-08 expected auto-indexed axis circle at (6000,300)");
+
+            bool strictThrew = false;
+            try
+            {
+                DwgBuilder.BuildDrawing(new JObject
+                {
+                    ["output_path"] = Path.Combine(wdir, "bad_strict.dwg"),
+                    ["units"] = "mm",
+                    ["scale"] = "1:100",
+                    ["also_render_preview"] = false,
+                    ["strict_anchors"] = true,
+                    ["entities"] = new JArray
+                    {
+                        new JObject { ["type"] = "circle", ["center"] = new JArray("@axis:NO_SUCH", 0), ["radius"] = 100 }
+                    }
+                });
+            }
+            catch (ArgumentException)
+            {
+                strictThrew = true;
+            }
+            Assert(strictThrew, "W3-08 strict_anchors=true must throw ArgumentException on unresolved @axis:NO_SUCH");
+
+            var warnRes = DwgBuilder.BuildDrawing(new JObject
+            {
+                ["output_path"] = Path.Combine(wdir, "bad_warn.dwg"),
+                ["units"] = "mm",
+                ["scale"] = "1:100",
+                ["also_render_preview"] = false,
+                ["entities"] = new JArray
+                {
+                    new JObject { ["type"] = "circle", ["center"] = "@handle:DEAD.end", ["radius"] = 100 }
+                }
+            });
+            var bw = warnRes["builder_warnings"] as JArray;
+            Assert(bw != null && bw.Count > 0, "W3-08 non-strict unresolved anchor must populate builder_warnings: " + warnRes);
         }
     }
 }

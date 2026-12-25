@@ -194,6 +194,15 @@ namespace AiDwgCore.Builder
             var xAxesMap = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
             var yAxesMap = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
             var attachedXrefMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var anchorResolver = new CoordinateAnchorResolver();
+            if (req["datums"] != null)
+                anchorResolver.RegisterFromDatumsSpec(req["datums"]);
+            anchorResolver.IndexDocument(doc, doc.ModelSpace);
+            CadScriptResult scriptRes = null;
+            int overlapsResolved = 0;
+            var createdSheets = new JArray();
+            using (CoordinateAnchorResolver.PushScope(anchorResolver))
+            {
 
             // 2b. External references (geodetic topobases / AR/KR XRef underlays)
             if (req["xrefs"] is JArray xrefsArr)
@@ -239,6 +248,7 @@ namespace AiDwgCore.Builder
             if (req["spds_grid"] is JObject gridObj || (req["grid"] is JObject g2 && (gridObj = g2) != null))
             {
                 createdModelEntities += SpdsGridGenerator.Generate(doc, doc.ModelSpace, gridObj, modelScale, xAxesMap, yAxesMap).Count;
+                anchorResolver.RegisterAxes(xAxesMap, yAxesMap);
             }
 
             if (req["plan_elements"] is JObject planObj || (req["plan"] is JObject p2 && (planObj = p2) != null))
@@ -369,7 +379,7 @@ namespace AiDwgCore.Builder
             }
 
             // 3b. Sandboxed Procedural CAD Script Engine (cad_script / script)
-            CadScriptResult scriptRes = null;
+            scriptRes = null;
             JToken scriptTok = req["cad_script"] ?? req["script"];
             if (scriptTok != null && scriptTok.Type != JTokenType.Null)
             {
@@ -511,14 +521,14 @@ namespace AiDwgCore.Builder
                 AutoDimensionEngine.ApplyToDocument(doc, adReq);
             }
 
-            int overlapsResolved = 0;
+            overlapsResolved = 0;
             if (autoResolveOverlaps)
             {
                 overlapsResolved += AnnotationLayoutSolver.ResolveOverlaps(doc.ModelSpace);
             }
 
             // 7. Paper Space GOST Sheets (general_data / paginated GOST 21.110 spec / gost_sheet / sheets / auto_sheet)
-            var createdSheets = new JArray();
+            createdSheets = new JArray();
 
             if (req["general_data"] is JObject gdObj)
             {
@@ -689,6 +699,16 @@ namespace AiDwgCore.Builder
                 }
             }
 
+            } // using CoordinateAnchorResolver.PushScope
+
+            if (anchorResolver.UnresolvedErrors.Count > 0)
+            {
+                foreach (var ue in anchorResolver.UnresolvedErrors)
+                    builderWarnings.Add(ue);
+                if (req.Value<bool?>("strict_anchors") ?? false)
+                    throw new ArgumentException("Ошибка координатных привязок: " + string.Join("; ", anchorResolver.UnresolvedErrors));
+            }
+
             // 7d. Deterministic Auto-Heal Pass before Quality Gate & Save:
             // (1) Scale dashed/centerline LineTypeScale in ModelSpace to modelScale so AutoCAD/PNG/PDF show clean dashes;
             // (2) Prune unused auto-created standard SPDS layers (on fresh docs) to eliminate unused_layers noise.
@@ -714,6 +734,8 @@ namespace AiDwgCore.Builder
                 ["quality_report"] = qualityReport,
                 ["parser_warnings"] = new JArray(warnings)
             };
+            if (anchorResolver.XAxisCount > 0 || anchorResolver.YAxisCount > 0 || anchorResolver.DatumPointCount > 0)
+                result["anchor_summary"] = anchorResolver.BuildSummaryJson();
 
             if (replaceIrLayersOnly)
             {
@@ -825,7 +847,13 @@ namespace AiDwgCore.Builder
             {
                 case "spds_grid":
                 case "grid":
-                    return SpdsGridGenerator.Generate(doc, targetBlk, mSpec, modelScale).Count;
+                {
+                    var xMap = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                    var yMap = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                    int cnt = SpdsGridGenerator.Generate(doc, targetBlk, mSpec, modelScale, xMap, yMap).Count;
+                    CoordinateAnchorResolver.Current?.RegisterAxes(xMap, yMap);
+                    return cnt;
+                }
                 case "plan_elements":
                 case "plan":
                     return PlanElementsGenerator.Generate(doc, targetBlk, mSpec, modelScale, roomsSummary).Count;
