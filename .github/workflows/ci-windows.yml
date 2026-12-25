@@ -198,6 +198,63 @@ jobs:
           $qtRoot = Split-Path -Parent (Split-Path -Parent (Get-Command qmake.exe).Source)
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode $verifyMode -QtRoot $qtRoot
 
+      - name: Package Release SDK & verify out-of-tree SdkDmsHostSample (CMake + qmake)
+        if: github.event_name != 'workflow_dispatch' || inputs.mode != 'Headless'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $qtRoot = Split-Path -Parent (Split-Path -Parent (Get-Command qmake.exe).Source)
+          $msbuild = (Get-Command msbuild.exe).Source
+          & $msbuild dwg_core\AiDwgCore.csproj /restore /t:Build /p:Configuration=Release /p:Platform=x64 /p:TargetFrameworks=net48 /p:AiDwgCoreDeployDir= /verbosity:minimal
+          if ($LASTEXITCODE -ne 0) { throw "net48 AiDwgCore Release build failed ($LASTEXITCODE)" }
+
+          $sdkDir = Join-Path (Resolve-Path '.').Path 'artifacts\sdk_ci'
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\package_sdk.ps1 `
+            -Version '1.0.0-ci' -Configs Release -QtRoot $qtRoot -DwgFramework 'net48' `
+            -BuildDir 'build_cmake' -SkipBuild -SkipTests -OutDir $sdkDir
+          if ($LASTEXITCODE -ne 0) { throw "package_sdk.ps1 failed ($LASTEXITCODE)" }
+
+          $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("AiSdkSampleCi_" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+          $cmakeBuild = Join-Path $tmpRoot 'cmake_build'
+          $qmakeBuild = Join-Path $tmpRoot 'qmake_build'
+          New-Item -Path $cmakeBuild, $qmakeBuild -ItemType Directory -Force | Out-Null
+
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $env:AICORE_SDK_DIR = $sdkDir
+          $sdkBin = Join-Path $sdkDir 'bin\release'
+          $qtBin = Join-Path $qtRoot 'bin'
+          $env:PATH = "$sdkBin;$qtBin;$env:PATH"
+          $env:QT_PLUGIN_PATH = Join-Path $qtRoot 'plugins'
+
+          try {
+            $sampleSrc = (Resolve-Path 'examples\sdk_dms_host_sample').Path
+            Write-Host '==> Building SdkDmsHostSample via CMake against prebuilt SDK...'
+            cmake -S $sampleSrc -B $cmakeBuild -G 'Visual Studio 17 2022' -A x64 -T host=x64 "-DCMAKE_PREFIX_PATH=$qtRoot;$sdkDir"
+            if ($LASTEXITCODE -ne 0) { throw "Sample CMake configure failed ($LASTEXITCODE)" }
+            cmake --build $cmakeBuild --config Release
+            if ($LASTEXITCODE -ne 0) { throw "Sample CMake build failed ($LASTEXITCODE)" }
+            & (Join-Path $cmakeBuild 'Release\SdkDmsHostSample.exe') --sdk-root $sdkDir
+            if ($LASTEXITCODE -ne 0) { throw "Sample CMake run failed ($LASTEXITCODE)" }
+
+            Write-Host '==> Building SdkDmsHostSample via qmake (aicore_sdk.pri)...'
+            $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+            $vcVars = & $vswhere -latest -version '[17.0,)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Auxiliary\Build\vcvars64.bat' | Select-Object -First 1
+            if (-not $vcVars -or !(Test-Path -LiteralPath $vcVars)) { throw 'vcvars64.bat not found' }
+            $proPath = Join-Path $sampleSrc 'SdkDmsHostSample.pro'
+            $qmakeExe = Join-Path $qtRoot 'bin\qmake.exe'
+            $cmdLine = "call `"$vcVars`" && cd /d `"$qmakeBuild`" && `"$qmakeExe`" `"$proPath`" `"CONFIG+=release`" `"AICORE_SDK_DIR=$sdkDir`" && nmake"
+            cmd.exe /c $cmdLine
+            if ($LASTEXITCODE -ne 0) { throw "Sample qmake build failed ($LASTEXITCODE)" }
+            $qExe = Join-Path $qmakeBuild 'release\SdkDmsHostSample.exe'
+            if (!(Test-Path -LiteralPath $qExe)) { $qExe = Join-Path $qmakeBuild 'SdkDmsHostSample.exe' }
+            & $qExe --sdk-root $sdkDir
+            if ($LASTEXITCODE -ne 0) { throw "Sample qmake run failed ($LASTEXITCODE)" }
+          } finally {
+            if (Test-Path -LiteralPath $tmpRoot) {
+              Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
       - name: Upload full verify summary & logs
         if: always()
         uses: actions/upload-artifact@v4

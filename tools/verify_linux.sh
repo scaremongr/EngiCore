@@ -10,6 +10,7 @@ NO_CAD=0
 NO_CTEST=0
 CLEAN=0
 RUN_HEADLESS=0
+RUN_SDK_SAMPLE=0
 TARGETS=()
 TESTS=()
 
@@ -22,6 +23,7 @@ Options:
   --cad                  Parity check + dwg_core (net8.0) build & self-test only
   --all                  Parity + CAD self-test + full CMake build + all QTest + smoke + ctest
   --headless             Also configure, build, and test AiCore headless (AICORE_BUILD_UI=OFF)
+  --sdk-sample           Install SDK to temp prefix and build+run examples/sdk_dms_host_sample out-of-tree
   --target <name>        CMake target to build in --fast mode (repeatable)
   --test <Bin[:Slot]>    QTest binary (and optional slot) to run in --fast mode (repeatable)
   --no-cad               Skip dwg_core build/self-test in --fast mode
@@ -37,6 +39,7 @@ while [[ $# -gt 0 ]]; do
         --cad) MODE="cad"; shift ;;
         --all) MODE="all"; shift ;;
         --headless) RUN_HEADLESS=1; shift ;;
+        --sdk-sample) RUN_SDK_SAMPLE=1; shift ;;
         --target) TARGETS+=("$2"); shift 2 ;;
         --test) TESTS+=("$2"); shift 2 ;;
         --no-cad) NO_CAD=1; shift ;;
@@ -245,6 +248,35 @@ fi
 
 JOBS="$(nproc 2>/dev/null || echo 4)"
 
+verify_sdk_sample() {
+    local bdir="$1"
+    local tmp_root
+    tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/aicore_sdk_sample_XXXXXX")"
+    trap "rm -rf '$tmp_root'" RETURN
+    local sdk_prefix="$tmp_root/sdk"
+    local sample_build="$tmp_root/sample_build"
+    local gen_args=()
+    if command -v ninja >/dev/null 2>&1; then
+        gen_args=(-G Ninja)
+    fi
+
+    echo "==> Installing AiCore SDK to $sdk_prefix..."
+    cmake --install "$bdir" --prefix "$sdk_prefix" >/dev/null
+
+    echo "==> Configuring out-of-tree examples/sdk_dms_host_sample..."
+    cmake -S "$ROOT/examples/sdk_dms_host_sample" -B "$sample_build" "${gen_args[@]}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_PREFIX_PATH="$sdk_prefix"
+    cmake --build "$sample_build" --parallel "$JOBS"
+
+    echo "==> Running out-of-tree SdkDmsHostSample..."
+    local dwg_bin="$ROOT/dwg_core/bin/Release/net8.0/AiDwgCore"
+    env QT_QPA_PLATFORM=offscreen \
+        LD_LIBRARY_PATH="$sdk_prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$sample_build/SdkDmsHostSample" --sdk-root "$sdk_prefix" --dwg-core "$dwg_bin"
+    echo "    OK: Out-of-tree SdkDmsHostSample passed."
+}
+
 if [[ "$MODE" == "fast" ]]; then
     configure_cmake "$BUILD_DIR" ON
     if [[ ${#TARGETS[@]} -eq 0 ]]; then
@@ -259,6 +291,9 @@ if [[ "$MODE" == "fast" ]]; then
     for t in "${TESTS[@]}"; do
         run_qtest_binary "$BUILD_DIR" "$t"
     done
+    if [[ "$RUN_SDK_SAMPLE" -eq 1 ]]; then
+        verify_sdk_sample "$BUILD_DIR"
+    fi
     echo "==> Linux fast verification PASSED."
     exit 0
 fi
@@ -292,6 +327,8 @@ done
 
 echo "==> Running AiEngineer --local-pilot --smoke-test..."
 "$BUILD_DIR/bin/AiEngineer" --local-pilot --smoke-test
+
+verify_sdk_sample "$BUILD_DIR"
 
 if [[ "$NO_CTEST" -eq 0 ]]; then
     echo "==> Running ctest ($BUILD_DIR)..."
