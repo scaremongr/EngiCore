@@ -219,6 +219,8 @@ namespace AiDwgCore.Tests
             passed.Add("hardening_04_pdf_underlay_real_content_and_ole2_frame");
             RunHardening05MLeaderFieldsAndTableFormulasTests(dir, Assert);
             passed.Add("hardening_05_mleader_block_rich_spline_and_table_formulas");
+            RunS301AutoZoomTopIssuesTests(dir, Assert);
+            passed.Add("s3_01_top_issues_bbox_space_handles_and_audit_deep");
 
             // 1. Exact Bulge Circle Area & Length + OBB + RTree2D
             {
@@ -10738,6 +10740,86 @@ END-ISO-10303-21;
                 var off = unres[0]["suggested_offset"] as JArray;
                 Assert(off != null && off.Count == 2 && (Math.Abs((double)off[0]) > 0.1 || Math.Abs((double)off[1]) > 0.1),
                     "W3-11 expected non-zero suggested_offset, got: " + unres[0]);
+            }
+        }
+
+        private static void RunS301AutoZoomTopIssuesTests(string dir, Action<bool, string> Assert)
+        {
+            // S3-01: A1 sheet with deliberate text-on-line & text-on-text collisions -> top_issues[] MUST guarantee
+            // exact bbox:[minX,minY,maxX,maxY], layout, space, handles in both quality_report and audit_deep.
+            string s301Dwg = Path.Combine(dir, "s301_a1_collisions.dwg");
+            var buildRes = DwgBuilder.BuildDrawing(new JObject
+            {
+                ["op"] = "build_drawing",
+                ["output_path"] = s301Dwg,
+                ["scale"] = "1:100",
+                ["auto_resolve_overlaps"] = false,
+                ["gost_sheet"] = new JObject
+                {
+                    ["format"] = "A1",
+                    ["orientation"] = "landscape",
+                    ["layout_name"] = "Лист_А1",
+                    ["scale"] = "1:100"
+                },
+                ["layers"] = new JArray
+                {
+                    new JObject { ["name"] = "АР_Стены", ["color"] = 7, ["lineweight"] = 0.35 },
+                    new JObject { ["name"] = "АР_Тексты", ["color"] = 7, ["lineweight"] = 0.18 }
+                },
+                ["entities"] = new JArray
+                {
+                    new JObject { ["type"] = "rect", ["layer"] = "АР_Стены", ["p1"] = new JArray(0, 0), ["p2"] = new JArray(24000, 14000) },
+                    new JObject { ["type"] = "line", ["layer"] = "АР_Стены", ["p1"] = new JArray(0, 7000), ["p2"] = new JArray(24000, 7000) },
+                    // Text crossed directly by wall line y=7000
+                    new JObject { ["type"] = "text", ["layer"] = "АР_Тексты", ["pos"] = new JArray(4000, 6900), ["height"] = 250, ["text"] = "НАЕЗД_НА_СТЕНУ" },
+                    // Two overlapping texts far from the first collision
+                    new JObject { ["type"] = "text", ["layer"] = "АР_Тексты", ["pos"] = new JArray(16000, 3000), ["height"] = 250, ["text"] = "ПОДПИСЬ_ОДИН" },
+                    new JObject { ["type"] = "text", ["layer"] = "АР_Тексты", ["pos"] = new JArray(16050, 3020), ["height"] = 250, ["text"] = "ПОДПИСЬ_ДВА" }
+                }
+            });
+
+            var qr = buildRes["quality_report"] as JObject;
+            Assert(qr != null, "S3-01 build_drawing missing quality_report");
+            var topIssues = qr["top_issues"] as JArray;
+            Assert(topIssues != null && topIssues.Count >= 2, $"S3-01 expected >= 2 top_issues, got: {qr}");
+
+            bool sawCrossing = false, sawOverlap = false;
+            foreach (JObject iss in topIssues)
+            {
+                string kind = iss.Value<string>("kind") ?? "";
+                string lay = iss.Value<string>("layout") ?? "";
+                string space = iss.Value<string>("space") ?? "";
+                var bb = iss["bbox"] as JArray;
+                var hdls = iss["handles"] as JArray;
+                Assert(!string.IsNullOrEmpty(lay), $"S3-01 top_issue missing layout: {iss}");
+                Assert(space == "model" || space == "paper", $"S3-01 top_issue invalid space '{space}': {iss}");
+                Assert(bb != null && bb.Count == 4 &&
+                       !double.IsNaN(bb[0].Value<double>()) && !double.IsInfinity(bb[0].Value<double>()) &&
+                       bb[2].Value<double>() >= bb[0].Value<double>() && bb[3].Value<double>() >= bb[1].Value<double>(),
+                    $"S3-01 top_issue missing valid bbox: {iss}");
+                Assert(hdls != null && hdls.Count >= 1, $"S3-01 top_issue missing handles: {iss}");
+                if (kind == "geometry_text_crossing")
+                {
+                    sawCrossing = true;
+                    Assert(hdls.Count >= 2, $"S3-01 geometry_text_crossing should report text + crossing line handles: {iss}");
+                }
+                if (kind == "text_overlap") sawOverlap = true;
+            }
+            Assert(sawCrossing && sawOverlap, $"S3-01 expected both geometry_text_crossing and text_overlap in top_issues: {topIssues}");
+
+            // audit_deep must also emit quality_report and top_issues with bbox/layout/space/handles
+            var deepRes = Audit.DwgDeepAuditor.AuditDeep(new JObject { ["file_path"] = s301Dwg });
+            var deepTop = deepRes["top_issues"] as JArray;
+            Assert(deepRes["quality_report"] is JObject && deepTop != null && deepTop.Count >= 2,
+                $"S3-01 audit_deep missing quality_report/top_issues: {deepRes}");
+            foreach (JObject iss in deepTop)
+            {
+                var bb = iss["bbox"] as JArray;
+                Assert(bb != null && bb.Count == 4 &&
+                       !string.IsNullOrEmpty(iss.Value<string>("layout")) &&
+                       !string.IsNullOrEmpty(iss.Value<string>("space")) &&
+                       iss["handles"] is JArray,
+                    $"S3-01 audit_deep top_issue missing required fields: {iss}");
             }
         }
     }
