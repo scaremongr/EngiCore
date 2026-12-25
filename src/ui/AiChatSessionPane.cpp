@@ -12161,7 +12161,9 @@ void AiChatSessionPane::sendChatCompletionRequest()
 
         AiAgentRunnerDeps rDeps;
         rDeps.toolService = mService;
-        rDeps.workspaceOverlay = &mWorkspaceOverlay;
+        if (!mAttachedLocalFolders.isEmpty()) {
+            rDeps.workspaceOverlay = &mWorkspaceOverlay;
+        }
         rDeps.transport = mCustomCoreTransport
             ? mCustomCoreTransport
             : std::make_shared<AiProtectedChatTransport>(this);
