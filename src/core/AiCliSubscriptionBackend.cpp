@@ -2221,6 +2221,9 @@ AiCliSubscriptionBackend::StreamAccumulator::feedStdoutLine(const QByteArray &ra
         if (msg.contains(QStringLiteral("usage")) && msg.value(QStringLiteral("usage")).isObject()) {
             mergeUsageObject(msg.value(QStringLiteral("usage")).toObject());
         }
+        if (msg.value(QStringLiteral("stop_reason")).isString()) {
+            stopReason = msg.value(QStringLiteral("stop_reason")).toString();
+        }
         const QJsonArray content = msg.value(QStringLiteral("content")).toArray();
         QString msgText;
         QString msgReasoning;
@@ -2411,6 +2414,7 @@ AiLlmResponse AiCliSubscriptionBackend::StreamAccumulator::finalizeResponse(int 
 
     resp.ok = true;
     resp.content = cleanContent;
+    AiLlmClient::applyFinishReason(resp, stopReason, accumulatedText);
 
     QJsonObject rawMsg{
         {QStringLiteral("role"), QStringLiteral("assistant")},

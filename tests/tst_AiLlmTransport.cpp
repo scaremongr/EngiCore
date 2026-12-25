@@ -3,6 +3,7 @@
 
 #include "AiCliSubscriptionBackend.h"
 #include "AiLlmClient.h"
+#include "runtime/AiModelTransport.h"
 
 #include <QBuffer>
 #include <QCoreApplication>
@@ -478,6 +479,14 @@ private slots:
     void testS404TruncatedToolCallGetsRecoveryHint();
     void testS404TruncatedTextIsContinued();
     void testS404FailedContinuationKeepsFirstPart();
+
+    void testS405CachedTokensInEveryDialect();
+    void testS405SeveralImagesInOneToolTurn();
+    void testS405IdleStreamIsClosed();
+    void testS405LongThinkingIsNotCut();
+    void testS405BrokenConnectionIsNotAnAnswer();
+    void testS405CompletedAnswerSurvivesOpenSocket();
+    void testS405TransportMetadataAndReplay();
 };
 
 void tst_AiLlmTransport::initTestCase()
@@ -1332,6 +1341,246 @@ void tst_AiLlmTransport::testS404FailedContinuationKeepsFirstPart()
     QVERIFY(r.truncatedByMaxTokens);
     QCOMPARE(r.usage.completionTokens, 7);
     QCOMPARE(r.rawAssistantMessage["role"].toString(), QStringLiteral("assistant"));
+}
+
+// ============================================================================
+// S4-05 · Usage, images, stream watchdog, telemetry
+// ============================================================================
+
+void tst_AiLlmTransport::testS405CachedTokensInEveryDialect()
+{
+    const QJsonObject message{{"role", "assistant"}, {"content", "ok"}};
+    const QJsonArray choices{QJsonObject{{"finish_reason", "stop"}, {"message", message}}};
+    for (const QJsonObject &usage : {
+             QJsonObject{{"prompt_tokens", 900}, {"completion_tokens", 30}, {"prompt_tokens_details", QJsonObject{{"cached_tokens", 700}}}},
+             QJsonObject{{"prompt_tokens", 900}, {"completion_tokens", 30}, {"cached_content_token_count", 700}},
+             QJsonObject{{"prompt_tokens", 900}, {"completion_tokens", 30}, {"prompt_cache_hit_tokens", 700}}}) {
+        const AiLlmResponse json = AiLlmClient::parseOpenAiResponse(compact({{"choices", choices}, {"usage", usage}}));
+        const AiLlmResponse sse = AiLlmClient::parseOpenAiSseStream(
+            openAiChunk({{"content", "ok"}}, "stop") + sseData({{"choices", QJsonArray()}, {"usage", usage}}) + kDone);
+        for (const AiLlmResponse &r : {json, sse}) {
+            QCOMPARE(r.usage.cachedTokens, 700);
+            QCOMPARE(r.usage.promptTokens, 900);
+            QCOMPARE(r.usage.totalTokens, 930);
+        }
+    }
+    const AiLlmResponse native = AiLlmClient::parseOpenAiResponse(compact({{"choices", choices}, {"usageMetadata", QJsonObject{
+        {"promptTokenCount", 900}, {"candidatesTokenCount", 20}, {"thoughtsTokenCount", 10}, {"cachedContentTokenCount", 700}}}}));
+    QCOMPARE(native.usage.completionTokens, 30);
+    QCOMPARE(native.usage.cachedTokens, 700);
+    // Broken usage does not spoil the answer.
+    const AiLlmResponse odd = AiLlmClient::parseOpenAiResponse(compact({{"choices", choices}, {"usage", "n/a"}}));
+    QVERIFY(odd.ok);
+    QCOMPARE(odd.usage.totalTokens, 0);
+    // Gemini reports usage in a stream only on request.
+    QVERIFY(AiLlmClient::buildOpenAiChatBody(staticProfile(AiProviderType::GoogleGemini, "gemini-2.5-pro"), {userMsg("q")}, {}, false,
+                                             withEffort(AiReasoningEffort::Auto, true)).contains("stream_options"));
+}
+
+void tst_AiLlmTransport::testS405SeveralImagesInOneToolTurn()
+{
+    const QString sheet = imageDataUrl(8, 6);
+    const QString zoom = imageDataUrl(4, 3);
+    const QString legend = imageDataUrl(2, 2);
+    // The sheet is attached between two parallel results, the zoom comes inside a tool message.
+    const QJsonArray history{
+        userMsg("q"),
+        QJsonObject{{"role", "assistant"}, {"content", ""},
+                    {"tool_calls", QJsonArray{toolCall("a", "render_dwg_preview", "{}"), toolCall("b", "render_dwg_region", "{}")}}},
+        toolMsg("a", "{\"n\":1}"),
+        userMsg(QJsonArray{QJsonObject{{"type", "text"}, {"text", "Лист"}}, imagePart(sheet), imagePart(legend)}),
+        QJsonObject{{"role", "tool"}, {"tool_call_id", "b"},
+                    {"content", QJsonArray{QJsonObject{{"type", "text"}, {"text", "{\"n\":2}"}}, imagePart(zoom)}}}};
+
+    const QJsonArray openAi = AiLlmClient::buildOpenAiChatBody(staticProfile(AiProviderType::OpenRouter, "google/gemini-3-pro"),
+                                                               history, sampleTools())["messages"].toArray();
+    QStringList roles;
+    QStringList urls;
+    for (const QJsonValue &v : openAi) {
+        roles << v.toObject()["role"].toString();
+        for (const QJsonValue &p : v.toObject()["content"].toArray()) {
+            if (p.toObject().contains("image_url")) urls << p.toObject()["image_url"].toObject()["url"].toString();
+        }
+    }
+    QCOMPARE(roles, (QStringList{"user", "assistant", "tool", "tool", "user", "user"}));
+    QCOMPARE(urls, (QStringList{sheet, legend, zoom}));
+    QCOMPARE(openAi.at(3).toObject()["content"].toString(), QStringLiteral("{\"n\":2}"));
+
+    const QJsonArray claude = AiLlmClient::convertOpenAiToAnthropicBody(staticProfile(AiProviderType::AnthropicClaude, "claude-sonnet-4-5"),
+                                                                        history, sampleTools())["messages"].toArray();
+    QCOMPARE(claude.size(), 3);
+    QStringList types = blockTypes(claude.at(2).toObject()["content"].toArray());
+    QCOMPARE(types.mid(0, 2), (QStringList{"tool_result", "tool_result"}));
+    QCOMPARE(types.count("image"), 3);
+    // An ordinary history is sent as is.
+    QCOMPARE(AiLlmClient::buildOpenAiChatBody(staticProfile(AiProviderType::OpenAI, "gpt-5"), {userMsg("q"), userMsg(QJsonArray{imagePart(zoom)})}, {})
+                 ["messages"].toArray().size(), 2);
+}
+
+void tst_AiLlmTransport::testS405IdleStreamIsClosed()
+{
+    Reply hung = sseReply({openAiChunk({{"content", "Начал отвечать"}})});
+    hung.holdOpen = true;
+    LoopbackProvider provider({hung, openAiText("second")});
+    AiLlmClient client;
+    AiChatOptions opts = withEffort(AiReasoningEffort::Auto, true);
+    opts.streamIdleTimeoutMs = 250;
+    opts.firstTokenTimeoutMs = 20000;
+    const AiProviderProfile prof = makeProfile(AiProviderType::OpenAI, provider.url(), "gpt-5");
+    QSignalSpy finished(&client, &AiLlmClient::chatFinished);
+    QElapsedTimer t;
+    t.start();
+    const AiLlmResponse r = runChat(client, prof, {userMsg("q")}, {}, opts);
+    QVERIFY(!r.ok);
+    QVERIFY2(r.error.contains(QStringLiteral("таймауту простоя")), qPrintable(r.error));
+    QVERIFY(r.transport.idleTimeout);
+    QVERIFY(t.elapsed() >= 240);
+    QVERIFY(t.elapsed() < 5000);
+    QVERIFY(!client.isBusy());
+    QTRY_COMPARE(provider.disconnects, 1); // the socket is released
+    // The client stays usable and the closed request does not answer twice.
+    opts.enableStreaming = false;
+    QCOMPARE(runChat(client, prof, {userMsg("q")}, {}, opts).content, QStringLiteral("second"));
+    QTest::qWait(100);
+    QCOMPARE(finished.count(), 2);
+
+    // A server that accepts the request and never answers.
+    Reply silent;
+    silent.holdOpen = true;
+    LoopbackProvider mute({silent});
+    opts.firstTokenTimeoutMs = 200;
+    const AiLlmResponse none = runChat(client, makeProfile(AiProviderType::AnthropicClaude, mute.url(), "claude-sonnet-4-5"), {userMsg("q")}, {}, opts);
+    QVERIFY(!none.ok);
+    QVERIFY(none.transport.idleTimeout);
+}
+
+void tst_AiLlmTransport::testS405LongThinkingIsNotCut()
+{
+    AiChatOptions opts = withEffort(AiReasoningEffort::High, true);
+    opts.streamIdleTimeoutMs = 120;
+    opts.firstTokenTimeoutMs = 20000;
+    AiLlmClient client;
+    // Pauses of 400 ms after reasoning and after a finished thinking block are three times the idle limit.
+    Reply r1 = sseReply({openAiChunk({{"reasoning_content", "думаю"}}), openAiChunk({{"reasoning_content", " ещё"}}),
+                         openAiChunk({{"content", "ответ"}}, "stop") + kDone});
+    r1.chunkDelayMs = 400;
+    LoopbackProvider p1({r1});
+    const AiLlmResponse openAi = runChat(client, makeProfile(AiProviderType::DeepSeek, p1.url(), "deepseek-reasoner"), {userMsg("q")}, {}, opts);
+    QVERIFY2(openAi.ok, qPrintable(openAi.error));
+    QCOMPARE(openAi.content, QStringLiteral("ответ"));
+
+    const QByteArray all = anthropicToolTurnSse().join();
+    const int cut = all.indexOf("event: content_block_start", all.indexOf("redacted_thinking"));
+    Reply r2 = sseReply({all.left(cut), all.mid(cut)});
+    r2.chunkDelayMs = 400;
+    LoopbackProvider p2({r2});
+    const AiLlmResponse claude = runChat(client, makeProfile(AiProviderType::AnthropicClaude, p2.url(), "claude-opus-4-8"), {userMsg("q")}, sampleTools(), opts);
+    QVERIFY2(claude.ok, qPrintable(claude.error));
+    QCOMPARE(claude.toolCalls.size(), 1);
+}
+
+void tst_AiLlmTransport::testS405BrokenConnectionIsNotAnAnswer()
+{
+    AiLlmClient client;
+    const AiChatOptions opts = withEffort(AiReasoningEffort::Auto, true);
+    QJsonObject call = toolCall("c", "delete_file", "{\"path\":\"a.dwg\"}");
+    call.insert("index", 0);
+    Reply cut = sseReply({openAiChunk({{"content", "Половина"}}), openAiChunk({{"tool_calls", QJsonArray{call}}})});
+    cut.dropAfter = true;
+    LoopbackProvider p1({cut});
+    const AiLlmResponse half = runChat(client, makeProfile(AiProviderType::OpenAI, p1.url(), "gpt-5"), {userMsg("q")}, sampleTools(), opts);
+    QVERIFY(!half.ok);
+    QVERIFY(half.toolCalls.isEmpty());
+    QVERIFY2(half.error.contains(QStringLiteral("оборвалось")), qPrintable(half.error));
+
+    // The same break after the end marker has lost nothing.
+    Reply done = sseReply({openAiChunk({{"content", "Целый ответ"}}, "stop"), kDone});
+    done.dropAfter = true;
+    LoopbackProvider p2({done});
+    const AiLlmResponse whole = runChat(client, makeProfile(AiProviderType::OpenAI, p2.url(), "gpt-5"), {userMsg("q")}, {}, opts);
+    QVERIFY2(whole.ok, qPrintable(whole.error));
+    QCOMPARE(whole.content, QStringLiteral("Целый ответ"));
+
+    Reply json = openAiText("x");
+    json.chunks = {json.chunks.first().left(40)};
+    json.dropAfter = true;
+    LoopbackProvider p3({json});
+    QVERIFY(!runChat(client, makeProfile(AiProviderType::OpenAI, p3.url(), "gpt-5"), {userMsg("q")}, {}, {}).ok);
+}
+
+void tst_AiLlmTransport::testS405CompletedAnswerSurvivesOpenSocket()
+{
+    AiLlmClient client;
+    AiChatOptions opts = withEffort(AiReasoningEffort::Auto, true);
+    opts.streamIdleTimeoutMs = 200;
+    QList<QByteArray> claude = anthropicToolTurnSse();
+    for (const bool anthropic : {false, true}) {
+        Reply r = sseReply(anthropic ? claude : QList<QByteArray>{openAiChunk({{"content", "Готово"}}, "stop"), kDone});
+        r.holdOpen = true;
+        LoopbackProvider provider({r});
+        const AiLlmResponse resp = runChat(client, makeProfile(anthropic ? AiProviderType::AnthropicClaude : AiProviderType::OpenAI,
+                                                               provider.url(), anthropic ? "claude-opus-4-8" : "gpt-5"),
+                                           {userMsg("q")}, sampleTools(), opts);
+        QVERIFY2(resp.ok, qPrintable(resp.error));
+        QCOMPARE(resp.content, anthropic ? QStringLiteral("Смотрю чертёж.") : QStringLiteral("Готово"));
+        QCOMPARE(resp.toolCalls.size(), anthropic ? 1 : 0);
+        QVERIFY(!resp.transport.idleTimeout);
+    }
+}
+
+void tst_AiLlmTransport::testS405TransportMetadataAndReplay()
+{
+    Reply slow = sseReply({": keep-alive\n\n", openAiChunk({{"content", "a"}}),
+                           openAiChunk({}, "stop") + sseData({{"choices", QJsonArray()}, {"usage", QJsonObject{
+                               {"prompt_tokens", 50}, {"completion_tokens", 1}, {"prompt_tokens_details", QJsonObject{{"cached_tokens", 40}}}}}}) + kDone});
+    slow.chunkDelayMs = 60;
+    LoopbackProvider provider({badRequest("Unsupported parameter: 'reasoning_effort'"), slow});
+    AiLlmClient client;
+    AiLiveLlmTransport live(&client);
+    AiModelRequest req;
+    req.profile = makeProfile(AiProviderType::OpenAI, provider.url(), "corp-model");
+    req.messages = {userMsg("q")};
+    req.options = withEffort(AiReasoningEffort::Low, true);
+    AiLlmResponse got;
+    bool done = false;
+    live.sendRequest(req, nullptr, [&](const QString &, const AiLlmResponse &r) { got = r; done = true; });
+    QTRY_VERIFY(done);
+    QVERIFY2(got.ok, qPrintable(got.error));
+    const AiTransportMetadata meta = live.lastTransportMetadata();
+    QVERIFY(meta.capabilityFallbackUsed);
+    QCOMPARE(meta.httpAttempts, 2);
+    QCOMPARE(meta.cachedTokens, 40);
+    QCOMPARE(meta.finishReason, QStringLiteral("stop"));
+    QVERIFY(meta.timeToFirstTokenMs >= 50); // the keep-alive comment is not a token
+    QVERIFY(meta.totalMs >= meta.timeToFirstTokenMs + 50);
+
+    // Replay keeps the metadata, the truncation mark and the signatures.
+    AiRecordedTurn turn;
+    turn.responseId = QStringLiteral("r1");
+    turn.response = AiLlmClient::parseAnthropicResponse(compact(anthropicToolTurn()));
+    turn.response.transport = meta;
+    turn.response.toolCalls[0].truncatedByMaxTokens = true;
+    turn.response.toolCalls[0].recoveryHint = QStringLiteral("hint");
+    AiRecordedTurn loaded;
+    QVERIFY(AiRecordedTurn::fromJson(QJsonDocument::fromJson(compact(turn.toJson())).object(), loaded));
+    QCOMPARE(loaded.response.rawAssistantMessage, turn.response.rawAssistantMessage);
+    QCOMPARE(loaded.response.transport.toJson(), meta.toJson());
+    QVERIFY(loaded.response.toolCalls.first().truncatedByMaxTokens);
+    AiRecordedLlmTransport replay({loaded});
+    replay.sendRequest(req, nullptr, nullptr);
+    QCOMPARE(replay.lastTransportMetadata().cachedTokens, 40);
+    // Old recordings gain no new keys.
+    AiRecordedTurn plain;
+    plain.response.ok = true;
+    plain.response.content = QStringLiteral("x");
+    for (const char *key : {"transport", "raw_assistant_message", "cached_tokens", "truncated_by_max_tokens"}) {
+        QVERIFY2(!plain.toJson().contains(QLatin1String(key)), key);
+    }
+
+    MockCli cli("vision");
+    const AiLlmResponse viaCli = runChat(client, MockCli::profile(AiProviderType::ClaudeCli), visionHistory(), {}, {});
+    QCOMPARE(viaCli.transport.cliVisionFilesCount, 2);
+    QVERIFY(viaCli.transport.timeToFirstTokenMs >= 0);
 }
 
 int main(int argc, char **argv)

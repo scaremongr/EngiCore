@@ -8,6 +8,46 @@
 #include <QUuid>
 
 // ============================================================================
+// AiTransportMetadata
+// ============================================================================
+
+QJsonObject AiTransportMetadata::toJson() const
+{
+    return QJsonObject{
+        {QStringLiteral("http_attempts"), httpAttempts},
+        {QStringLiteral("capability_fallback_used"), capabilityFallbackUsed},
+        {QStringLiteral("adapted_parameters"), QJsonArray::fromStringList(adaptedParameters)},
+        {QStringLiteral("continuation_count"), continuationCount},
+        {QStringLiteral("truncated_by_max_tokens"), truncatedByMaxTokens},
+        {QStringLiteral("finish_reason"), finishReason},
+        {QStringLiteral("cached_tokens"), cachedTokens},
+        {QStringLiteral("cli_vision_files_count"), cliVisionFilesCount},
+        {QStringLiteral("ttft_ms"), timeToFirstTokenMs},
+        {QStringLiteral("total_ms"), totalMs},
+        {QStringLiteral("idle_timeout"), idleTimeout}
+    };
+}
+
+AiTransportMetadata AiTransportMetadata::fromJson(const QJsonObject &obj)
+{
+    AiTransportMetadata m;
+    m.httpAttempts = obj.value(QStringLiteral("http_attempts")).toInt(0);
+    m.capabilityFallbackUsed = obj.value(QStringLiteral("capability_fallback_used")).toBool(false);
+    for (const QJsonValue &v : obj.value(QStringLiteral("adapted_parameters")).toArray()) {
+        m.adaptedParameters << v.toString();
+    }
+    m.continuationCount = obj.value(QStringLiteral("continuation_count")).toInt(0);
+    m.truncatedByMaxTokens = obj.value(QStringLiteral("truncated_by_max_tokens")).toBool(false);
+    m.finishReason = obj.value(QStringLiteral("finish_reason")).toString();
+    m.cachedTokens = obj.value(QStringLiteral("cached_tokens")).toInt(0);
+    m.cliVisionFilesCount = obj.value(QStringLiteral("cli_vision_files_count")).toInt(0);
+    m.timeToFirstTokenMs = obj.value(QStringLiteral("ttft_ms")).toInteger(-1);
+    m.totalMs = obj.value(QStringLiteral("total_ms")).toInteger(-1);
+    m.idleTimeout = obj.value(QStringLiteral("idle_timeout")).toBool(false);
+    return m;
+}
+
+// ============================================================================
 // AiModelRequest
 // ============================================================================
 
@@ -67,10 +107,12 @@ void AiLiveLlmTransport::sendRequest(const AiModelRequest &req,
                                          });
     }
 
+    *mLast = AiTransportMetadata();
     auto finishConn = std::make_shared<QMetaObject::Connection>();
     *finishConn = QObject::connect(
         mClient, &AiLlmClient::chatFinished, ctx,
-        [finishConn, deltaConn, reasonConn, toolStartConn, onFinished, reqId = req.requestId](const AiLlmResponse &resp) {
+        [finishConn, deltaConn, reasonConn, toolStartConn, onFinished, last = mLast, reqId = req.requestId](const AiLlmResponse &resp) {
+            *last = resp.transport;
             QObject::disconnect(deltaConn);
             QObject::disconnect(reasonConn);
             QObject::disconnect(toolStartConn);
@@ -95,17 +137,48 @@ void AiLiveLlmTransport::cancel()
 // AiRecordedTurn
 // ============================================================================
 
+namespace {
+
+/// History message built from the parsed fields alone, without provider extensions.
+QJsonObject plainAssistantMessage(const AiLlmResponse &response)
+{
+    QJsonObject msg{
+        {QStringLiteral("role"), QStringLiteral("assistant")},
+        {QStringLiteral("content"), response.content}
+    };
+    QJsonArray calls;
+    for (const AiToolCall &tc : response.toolCalls) {
+        calls.append(QJsonObject{
+            {QStringLiteral("id"), tc.id},
+            {QStringLiteral("type"), QStringLiteral("function")},
+            {QStringLiteral("function"), QJsonObject{
+                {QStringLiteral("name"), tc.name},
+                {QStringLiteral("arguments"), QString::fromUtf8(QJsonDocument(tc.arguments).toJson(QJsonDocument::Compact))}
+            }}
+        });
+    }
+    if (!calls.isEmpty()) msg.insert(QStringLiteral("tool_calls"), calls);
+    return msg;
+}
+
+} // namespace
+
 QJsonObject AiRecordedTurn::toJson() const
 {
     QJsonArray tcArr;
     for (const AiToolCall &tc : response.toolCalls) {
-        tcArr.append(QJsonObject{
+        QJsonObject to{
             {QStringLiteral("id"), tc.id},
             {QStringLiteral("name"), tc.name},
             {QStringLiteral("arguments"), tc.arguments},
             {QStringLiteral("arguments_parse_failed"), tc.argumentsParseFailed},
             {QStringLiteral("raw_arguments_snippet"), tc.rawArgumentsSnippet}
-        });
+        };
+        if (tc.truncatedByMaxTokens) {
+            to.insert(QStringLiteral("truncated_by_max_tokens"), true);
+            to.insert(QStringLiteral("recovery_hint"), tc.recoveryHint);
+        }
+        tcArr.append(to);
     }
     QJsonObject o{
         {QStringLiteral("response_id"), responseId},
@@ -125,6 +198,21 @@ QJsonObject AiRecordedTurn::toJson() const
     }
     if (!response.reasoning.isEmpty()) {
         o.insert(QStringLiteral("reasoning"), response.reasoning);
+    }
+    if (response.usage.cachedTokens > 0) {
+        o.insert(QStringLiteral("cached_tokens"), response.usage.cachedTokens);
+    }
+    if (response.truncatedByMaxTokens) {
+        o.insert(QStringLiteral("truncated_by_max_tokens"), true);
+    }
+    // Optional parts appear only when they carry information, so older recordings stay byte-identical.
+    const QJsonObject transport = response.transport.toJson();
+    if (transport != AiTransportMetadata().toJson()) {
+        o.insert(QStringLiteral("transport"), transport);
+    }
+    // Signatures and other extensions are required to continue the dialogue with the same provider.
+    if (!response.rawAssistantMessage.isEmpty() && response.rawAssistantMessage != plainAssistantMessage(response)) {
+        o.insert(QStringLiteral("raw_assistant_message"), response.rawAssistantMessage);
     }
     return o;
 }
@@ -152,7 +240,10 @@ bool AiRecordedTurn::fromJson(const QJsonObject &obj, AiRecordedTurn &out, QStri
         t.reasoningChunks << rv.toString();
     }
 
-    QJsonArray msgToolCalls;
+    t.response.usage.cachedTokens = obj.value(QStringLiteral("cached_tokens")).toInt(0);
+    t.response.truncatedByMaxTokens = obj.value(QStringLiteral("truncated_by_max_tokens")).toBool(false);
+    t.response.transport = AiTransportMetadata::fromJson(obj.value(QStringLiteral("transport")).toObject());
+
     for (const QJsonValue &tv : obj.value(QStringLiteral("tool_calls")).toArray()) {
         if (!tv.isObject()) {
             if (errOut) *errOut = QStringLiteral("Элемент tool_calls в AiRecordedTurn должен быть объектом.");
@@ -165,25 +256,13 @@ bool AiRecordedTurn::fromJson(const QJsonObject &obj, AiRecordedTurn &out, QStri
         tc.arguments = to.value(QStringLiteral("arguments")).toObject();
         tc.argumentsParseFailed = to.value(QStringLiteral("arguments_parse_failed")).toBool(false);
         tc.rawArgumentsSnippet = to.value(QStringLiteral("raw_arguments_snippet")).toString();
+        tc.truncatedByMaxTokens = to.value(QStringLiteral("truncated_by_max_tokens")).toBool(false);
+        tc.recoveryHint = to.value(QStringLiteral("recovery_hint")).toString();
         t.response.toolCalls.append(tc);
-
-        msgToolCalls.append(QJsonObject{
-            {QStringLiteral("id"), tc.id},
-            {QStringLiteral("type"), QStringLiteral("function")},
-            {QStringLiteral("function"), QJsonObject{
-                {QStringLiteral("name"), tc.name},
-                {QStringLiteral("arguments"), QString::fromUtf8(QJsonDocument(tc.arguments).toJson(QJsonDocument::Compact))}
-            }}
-        });
     }
 
-    t.response.rawAssistantMessage = QJsonObject{
-        {QStringLiteral("role"), QStringLiteral("assistant")},
-        {QStringLiteral("content"), t.response.content}
-    };
-    if (!msgToolCalls.isEmpty()) {
-        t.response.rawAssistantMessage.insert(QStringLiteral("tool_calls"), msgToolCalls);
-    }
+    const QJsonObject raw = obj.value(QStringLiteral("raw_assistant_message")).toObject();
+    t.response.rawAssistantMessage = raw.isEmpty() ? plainAssistantMessage(t.response) : raw;
 
     out = t;
     return true;
@@ -307,6 +386,7 @@ void AiRecordedLlmTransport::reset()
 {
     mCursor = 0;
     mCancelled = false;
+    mLast = AiTransportMetadata();
     mRecordedRequests.clear();
     mEmittedStreamChunks.clear();
 }
@@ -358,6 +438,7 @@ void AiRecordedLlmTransport::sendRequest(const AiModelRequest &req,
     }
 
     AiLlmResponse outResp = turn.response;
+    mLast = outResp.transport;
     if (turn.interruptedMidArgument) {
         // Streaming fragments are display-only; interrupted mid-argument MUST never execute any tool call
         outResp.ok = false;
