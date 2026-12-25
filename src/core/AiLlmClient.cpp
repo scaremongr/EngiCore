@@ -108,6 +108,30 @@ struct AiLlmClient::PendingHttpRequest {
     HttpCallback callback;
     ChunkCallback onChunk;
     StreamFlushCallback onStreamEnd;
+    std::shared_ptr<ParameterAdaptation> adaptation;
+};
+
+/// Parameter adjustments of one request. Written by the thread that builds the body before the request starts
+/// and by the client thread afterwards, never at the same time.
+struct AiLlmClient::ParameterAdaptation {
+    QString cacheKey;
+    QMap<QString, int> tried;         // adjustments made after a refusal of this request
+    QSet<QByteArray> signatures;      // hashes of thinking blocks the server refused
+    QStringList applied;              // everything that changed the body, for telemetry
+    int httpAttempts = 0;
+};
+
+/// One logical chat request; may take several HTTP requests when the answer is continued.
+struct AiLlmClient::ChatRun {
+    AiProviderProfile profile;
+    QJsonArray messages;
+    QJsonArray tools;
+    AiChatOptions options;
+    QString bearerToken;
+    QString text;      // text collected from truncated answers
+    QString reasoning;
+    AiTokenUsage usage;
+    AiTransportMetadata meta;
 };
 
 namespace {
@@ -302,9 +326,11 @@ struct AnthropicBlock {
     QJsonValue input;  // object (JSON) or accumulated string (SSE)
 };
 
+void applyFinishReason(AiLlmResponse &res, const QString &reason, const QString &verbatimText, bool lastCallIncomplete = false);
+
 /// Builds the response and the normalized history message from ordered blocks. Returns false in `ok`
 /// (with an empty error) when there is neither text nor a tool call.
-AiLlmResponse assembleAnthropicResponse(const QList<AnthropicBlock> &blocks)
+AiLlmResponse assembleAnthropicResponse(const QList<AnthropicBlock> &blocks, const QString &stopReason)
 {
     AiLlmResponse res;
     res.ok = true;
@@ -356,6 +382,10 @@ AiLlmResponse assembleAnthropicResponse(const QList<AnthropicBlock> &blocks)
         res.content = res.reasoning;
         res.reasoning.clear();
     }
+
+    // A non-streamed tool call cut by the limit comes as a valid object with missing fields.
+    const bool lastBlockIsCall = !blocks.isEmpty() && blocks.last().type == QLatin1String("tool_use");
+    applyFinishReason(res, stopReason, textParts.join("\n"), lastBlockIsCall && blocks.last().input.isObject());
 
     QJsonObject msg{{"role", "assistant"}, {"content", res.content}};
     if (!toolCalls.isEmpty()) msg.insert("tool_calls", toolCalls);
@@ -637,6 +667,358 @@ QString reasoningOffEffort(AiProviderType provider, const QString &modelLow)
         return m.captured(1).toInt() == 5 && m.captured(2).toInt() == 0 ? QStringLiteral("minimal") : QStringLiteral("none");
     }
     return QStringLiteral("none");
+}
+
+// ---------------------------------------------------------------------------
+// Rejected request parameters
+// ---------------------------------------------------------------------------
+
+/// Everything that was learned about the servers during the life of the process.
+struct LearnedLimits {
+    QMutex mutex;
+    QHash<QString, QMap<QString, int>> byModel; // base URL + model -> adjustment id -> value
+    QSet<QByteArray> rejectedThinking;          // hashes of signatures that no longer match their history
+};
+
+LearnedLimits &learnedLimits()
+{
+    static LearnedLimits limits;
+    return limits;
+}
+
+QString learnedLimitsKey(const AiProviderProfile &profile)
+{
+    QString url = profile.baseUrl.trimmed().toLower();
+    while (url.endsWith(QLatin1Char('/'))) url.chop(1);
+    return url + QLatin1Char('\n') + profile.model.trimmed();
+}
+
+const QStringList &reasoningParameterNames()
+{
+    static const QStringList names{
+        QStringLiteral("reasoning_effort"), QStringLiteral("reasoning"), QStringLiteral("thinking"),
+        QStringLiteral("enable_thinking"), QStringLiteral("thinking_budget"), QStringLiteral("think"),
+        QStringLiteral("chat_template_kwargs"), QStringLiteral("output_config")};
+    return names;
+}
+
+bool asksToDisableReasoning(const QJsonObject &body)
+{
+    const QString effort = body.value("reasoning_effort").toString();
+    return effort == QLatin1String("none") || effort == QLatin1String("minimal") ||
+           body.value("thinking").toObject().value("type").toString() == QLatin1String("disabled") ||
+           body.value("reasoning").toObject().value("enabled") == QJsonValue(false) ||
+           body.value("enable_thinking") == QJsonValue(false) || body.value("think") == QJsonValue(false) ||
+           body.value("chat_template_kwargs").toObject().value("enable_thinking") == QJsonValue(false);
+}
+
+QByteArray thinkingBlockHash(const QJsonObject &block)
+{
+    const QString key = block.value("signature").toString() + block.value("data").toString();
+    return QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Sha256);
+}
+
+QJsonValue withoutCacheControl(const QJsonValue &v)
+{
+    if (v.isArray()) {
+        QJsonArray out;
+        for (const QJsonValue &item : v.toArray()) out.append(withoutCacheControl(item));
+        return out;
+    }
+    if (!v.isObject()) return v;
+    QJsonObject o = v.toObject();
+    o.remove("cache_control");
+    // Tool schemas and arguments may use the same word as a property name, so only containers are entered.
+    for (const char *key : {"content", "system", "messages", "tools"}) {
+        const auto it = o.constFind(QLatin1String(key));
+        if (it != o.constEnd() && !it->isString()) o.insert(QLatin1String(key), withoutCacheControl(*it));
+    }
+    return o;
+}
+
+/// Puts the validator bypass into the first tool call of every assistant message. With `replaceAll` existing
+/// signatures are considered corrupted and replaced as well.
+QJsonArray withGeminiSignatures(QJsonArray messages, bool replaceAll)
+{
+    for (int i = 0; i < messages.size(); ++i) {
+        QJsonObject msg = messages.at(i).toObject();
+        QJsonArray calls = msg.value("tool_calls").toArray();
+        for (int k = 0; k < calls.size(); ++k) {
+            QJsonObject tc = calls.at(k).toObject();
+            QJsonObject extra = tc.value("extra_content").toObject();
+            QJsonObject google = extra.value("google").toObject();
+            const bool present = !google.value("thought_signature").toString().isEmpty();
+            if (present ? !replaceAll : k > 0) continue;
+            google.insert("thought_signature", QLatin1String(kGeminiSkipSignature));
+            extra.insert("google", google);
+            tc.insert("extra_content", extra);
+            calls[k] = tc;
+        }
+        if (calls.isEmpty()) continue;
+        msg.insert("tool_calls", calls);
+        messages[i] = msg;
+    }
+    return messages;
+}
+
+/// Applies one adjustment to a finished request body. Unknown ids and absent parameters change nothing.
+void applyParameterFix(QJsonObject &body, const QString &id, int value)
+{
+    auto dropThinkingBlocks = [&body]() {
+        QJsonArray messages = body.value("messages").toArray();
+        stripAnthropicThinkingBlocks(messages);
+        body.insert("messages", messages);
+    };
+    auto dropReasoning = [&]() {
+        const bool hadThinking = body.contains("thinking") && body.contains("max_tokens");
+        for (const QString &name : reasoningParameterNames()) body.remove(name);
+        if (hadThinking) dropThinkingBlocks();
+    };
+    if (id == QLatin1String("reasoning")) {
+        dropReasoning();
+    } else if (id == QLatin1String("reasoning_off")) {
+        if (asksToDisableReasoning(body)) dropReasoning();
+    } else if (id == QLatin1String("adaptive_thinking")) {
+        const QJsonObject thinking = body.value("thinking").toObject();
+        if (thinking.value("type").toString() != QLatin1String("enabled")) return;
+        const int budget = thinking.value("budget_tokens").toInt();
+        body.insert("thinking", QJsonObject{{"type", "adaptive"}, {"display", "summarized"}});
+        body.insert("output_config", QJsonObject{{"effort", budget <= 1024 ? "low" : budget <= 4096 ? "medium" : "high"}});
+    } else if (id == QLatin1String("budget_thinking")) {
+        const QString effort = body.value("output_config").toObject().value("effort").toString();
+        body.remove("output_config");
+        if (body.value("thinking").toObject().value("type").toString() != QLatin1String("adaptive")) return;
+        if (openToolTurnLacksThinking(body.value("messages").toArray())) {
+            body.remove("thinking");
+            dropThinkingBlocks();
+            return;
+        }
+        const int budget = effort == QLatin1String("low") ? 1024 : effort == QLatin1String("medium") ? 4096 : 10000;
+        body.insert("thinking", QJsonObject{{"type", "enabled"}, {"budget_tokens", budget}});
+        body.insert("max_tokens", qMax(body.value("max_tokens").toInt(), budget + 1024));
+    } else if (id == QLatin1String("output_config") || id == QLatin1String("stream_options")) {
+        body.remove(id);
+    } else if (id == QLatin1String("temperature")) {
+        body.remove("temperature");
+        body.remove("top_p");
+    } else if (id == QLatin1String("cache_control")) {
+        body = withoutCacheControl(body).toObject();
+    } else if (id == QLatin1String("max_completion_tokens") || id == QLatin1String("max_tokens")) {
+        const QString other = id == QLatin1String("max_tokens") ? QStringLiteral("max_completion_tokens") : QStringLiteral("max_tokens");
+        if (body.contains(other)) body.insert(id, body.take(other));
+    } else if (id == QLatin1String("output_limit")) {
+        for (const char *key : {"max_tokens", "max_completion_tokens"}) {
+            if (body.value(QLatin1String(key)).toInt() > value) body.insert(QLatin1String(key), value);
+        }
+        QJsonObject thinking = body.value("thinking").toObject();
+        if (thinking.value("budget_tokens").toInt() >= value) {
+            if (value / 2 >= 1024) {
+                thinking.insert("budget_tokens", value / 2);
+                body.insert("thinking", thinking);
+            } else {
+                dropReasoning();
+            }
+        }
+    } else if (id == QLatin1String("thinking_blocks")) {
+        QJsonArray messages = body.value("messages").toArray();
+        stripAnthropicThinkingBlocks(messages);
+        for (int i = 0; i < messages.size(); ++i) {
+            QJsonObject m = messages.at(i).toObject();
+            if (!m.contains("reasoning_details")) continue;
+            m.remove("reasoning_details");
+            messages[i] = m;
+        }
+        body.insert("messages", messages);
+        if (body.value("thinking").toObject().value("type").toString() == QLatin1String("enabled") &&
+            openToolTurnLacksThinking(messages)) {
+            body.remove("thinking");
+        }
+    } else if (id == QLatin1String("gemini_signature") || id == QLatin1String("gemini_signature_reset")) {
+        body.insert("messages", withGeminiSignatures(body.value("messages").toArray(),
+                                                     id == QLatin1String("gemini_signature_reset")));
+    }
+}
+
+/// Conversation-specific repairs are not a property of the model and must not be remembered for it.
+bool isModelLimit(const QString &id)
+{
+    return id != QLatin1String("thinking_blocks") && id != QLatin1String("gemini_signature_reset");
+}
+
+/// Finds which parameter of `body` an HTTP 400/422 answer complains about. Returns an empty id when the error
+/// is about something else, so that the user sees the original message.
+QPair<QString, int> diagnoseRejectedParameter(const QJsonObject &body, const QByteArray &errorBody)
+{
+    const QString low = QString::fromUtf8(errorBody.left(8000)).toLower();
+    auto mentions = [&low](const QString &word) {
+        const QRegularExpression re(QStringLiteral("(?<![a-z0-9_])%1(?![a-z0-9_])").arg(QRegularExpression::escape(word)));
+        return low.contains(re);
+    };
+    auto fix = [](const char *id, int value = 0) { return qMakePair(QString::fromLatin1(id), value); };
+    const QPair<QString, int> none;
+
+    // An overflowing context is handled by compaction, not by dropping parameters.
+    if (low.contains(QLatin1String("context length")) || low.contains(QLatin1String("context_length")) ||
+        low.contains(QLatin1String("context window")) || low.contains(QLatin1String("prompt is too long"))) {
+        return none;
+    }
+
+    bool hasBlocks = false;
+    bool hasCalls = false;
+    for (const QJsonValue &v : body.value("messages").toArray()) {
+        const QJsonObject m = v.toObject();
+        hasCalls = hasCalls || m.contains("tool_calls");
+        hasBlocks = hasBlocks || m.contains("reasoning_details");
+        if (m.value("role").toString() != QLatin1String("assistant")) continue;
+        for (const QJsonValue &b : m.value("content").toArray()) {
+            hasBlocks = hasBlocks || isThinkingBlockType(b.toObject().value("type").toString());
+        }
+    }
+    if (hasCalls && (low.contains(QLatin1String("thought_signature")) || low.contains(QLatin1String("thought signature")))) {
+        return low.contains(QLatin1String("missing")) ? fix("gemini_signature") : fix("gemini_signature_reset");
+    }
+    if (hasBlocks && low.contains(QLatin1String("signature"))) return fix("thinking_blocks");
+
+    const QString thinkingType = body.value("thinking").toObject().value("type").toString();
+    if (thinkingType == QLatin1String("enabled")) {
+        if (low.contains(QLatin1String("adaptive"))) return fix("adaptive_thinking");
+        // "Expected `thinking` or `redacted_thinking`, but found `tool_use`"
+        if (low.contains(QLatin1String("expected")) && low.contains(QLatin1String("redacted_thinking"))) return fix("thinking_blocks");
+    }
+    if (thinkingType == QLatin1String("adaptive") && low.contains(QLatin1String("adaptive"))) return fix("budget_thinking");
+    if (body.contains("output_config") && thinkingType.isEmpty() &&
+        (mentions(QStringLiteral("output_config")) || mentions(QStringLiteral("effort")))) {
+        return fix("output_config");
+    }
+
+    // Output limit: "max_tokens: 32000 > 8192, which is the maximum allowed number of output tokens".
+    const bool newName = body.contains("max_completion_tokens");
+    const int requested = body.value(newName ? "max_completion_tokens" : "max_tokens").toInt();
+    if (requested > 0 && (mentions(QStringLiteral("max_tokens")) || mentions(QStringLiteral("max_completion_tokens")) ||
+                          low.contains(QLatin1String("output tokens")) || low.contains(QLatin1String("completion tokens")))) {
+        if (!newName && mentions(QStringLiteral("max_completion_tokens")) && low.contains(QLatin1String("instead"))) {
+            return fix("max_completion_tokens");
+        }
+        if (newName && mentions(QStringLiteral("max_completion_tokens")) &&
+            (low.contains(QLatin1String("unsupported")) || low.contains(QLatin1String("unrecognized")) ||
+             low.contains(QLatin1String("unknown")) || low.contains(QLatin1String("extra")) ||
+             low.contains(QLatin1String("unexpected")))) {
+            return fix("max_tokens");
+        }
+        int limit = 0;
+        static const QRegularExpression numberRe(QStringLiteral("(?<![\\w.-])(\\d{3,7})(?![\\w-])"));
+        for (auto it = numberRe.globalMatch(low); it.hasNext();) {
+            const int n = it.next().captured(1).toInt();
+            if (n >= 256 && n < requested) limit = qMax(limit, n);
+        }
+        if (limit > 0) return fix("output_limit", limit);
+    }
+
+    if ((body.contains("temperature") && mentions(QStringLiteral("temperature"))) ||
+        (body.contains("top_p") && mentions(QStringLiteral("top_p")))) {
+        return fix("temperature");
+    }
+    if (body.contains("stream_options") && (mentions(QStringLiteral("stream_options")) || mentions(QStringLiteral("include_usage")))) {
+        return fix("stream_options");
+    }
+    if (low.contains(QLatin1String("cache_control")) && QJsonDocument(body).toJson(QJsonDocument::Compact).contains("\"cache_control\":")) {
+        return fix("cache_control");
+    }
+    for (const QString &name : reasoningParameterNames()) {
+        if (!body.contains(name)) continue;
+        if (mentions(name) || mentions(QStringLiteral("reasoning")) || mentions(QStringLiteral("thinking")) ||
+            mentions(QStringLiteral("effort"))) {
+            return asksToDisableReasoning(body) ? fix("reasoning_off") : fix("reasoning");
+        }
+    }
+    return none;
+}
+
+/// Drops thinking blocks up to the last one the server has refused before: a gap in the middle of the history
+/// would invalidate the rest.
+void dropRejectedThinking(QJsonObject &body, const QSet<QByteArray> &rejected)
+{
+    if (rejected.isEmpty()) return;
+    QJsonArray messages = body.value("messages").toArray();
+    int last = -1;
+    for (int i = 0; i < messages.size(); ++i) {
+        for (const QJsonValue &b : messages.at(i).toObject().value("content").toArray()) {
+            const QJsonObject block = b.toObject();
+            if (isThinkingBlockType(block.value("type").toString()) && rejected.contains(thinkingBlockHash(block))) last = i;
+        }
+    }
+    if (last < 0) return;
+    QJsonArray head;
+    for (int i = 0; i <= last; ++i) head.append(messages.at(i));
+    stripAnthropicThinkingBlocks(head);
+    for (int i = 0; i <= last; ++i) messages[i] = head.at(i);
+    body.insert("messages", messages);
+    if (body.value("thinking").toObject().value("type").toString() == QLatin1String("enabled") &&
+        openToolTurnLacksThinking(messages)) {
+        body.remove("thinking");
+    }
+}
+
+/// Brings a new body in line with everything already known about this server and model.
+void applyLearnedLimits(QJsonObject &body, const QString &cacheKey, QStringList &appliedOut)
+{
+    QMap<QString, int> known;
+    QSet<QByteArray> rejected;
+    {
+        LearnedLimits &limits = learnedLimits();
+        QMutexLocker lock(&limits.mutex);
+        known = limits.byModel.value(cacheKey);
+        rejected = limits.rejectedThinking;
+    }
+    for (auto it = known.cbegin(); it != known.cend(); ++it) {
+        const QJsonObject before = body;
+        applyParameterFix(body, it.key(), it.value());
+        if (body != before) appliedOut.append(it.key());
+    }
+    dropRejectedThinking(body, rejected);
+}
+
+// ---------------------------------------------------------------------------
+// Answers cut by the output limit
+// ---------------------------------------------------------------------------
+
+/// Marks an answer that hit the output limit. `lastCallIncomplete` - the provider returned a valid but partial
+/// arguments object. Consumers show the model only the beginning of rawArgumentsSnippet, so the advice goes first.
+void applyFinishReason(AiLlmResponse &res, const QString &reason, const QString &verbatimText, bool lastCallIncomplete)
+{
+    res.transport.finishReason = reason;
+    const QString low = reason.toLower();
+    if (low != QLatin1String("length") && low != QLatin1String("max_tokens")) return;
+    res.truncatedByMaxTokens = true;
+    res.transport.truncatedByMaxTokens = true;
+    if (res.toolCalls.isEmpty()) {
+        if (!verbatimText.trimmed().isEmpty()) res.verbatimContent = verbatimText;
+        return;
+    }
+    AiToolCall &call = res.toolCalls.last();
+    if (!call.argumentsParseFailed && !lastCallIncomplete && !call.arguments.isEmpty()) return;
+    if (!call.argumentsParseFailed) {
+        call.rawArgumentsSnippet = QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Compact)).left(240);
+    }
+    call.argumentsParseFailed = true;
+    call.arguments = {};
+    call.truncatedByMaxTokens = true;
+    call.recoveryHint = QStringLiteral(
+        "Ответ упёрся в лимит max_tokens, аргументы вызова %1 пришли не полностью. Раздели операцию на 2 вызова, "
+        "сожми повторы циклом в cad_script или передай часть работы через delegate_engineering_task.").arg(call.name);
+    call.rawArgumentsSnippet = QStringLiteral(
+        "ОБРЕЗАНО max_tokens: раздели на 2 вызова, сожми cad_script циклом или вызови delegate_engineering_task. Начало: ")
+        + call.rawArgumentsSnippet;
+}
+
+/// Joins a cut text with its continuation. Models often repeat the last words, such a repetition is dropped.
+QString joinContinuation(const QString &head, const QString &tail)
+{
+    const int maxOverlap = qMin(400, qMin(head.size(), tail.size()));
+    for (int n = maxOverlap; n >= 20; --n) {
+        if (QStringView(head).right(n) == QStringView(tail).left(n)) return head + tail.mid(n);
+    }
+    return head + tail;
 }
 
 QString extractShortProviderErrorReason(const QByteArray &body)
@@ -1171,7 +1553,12 @@ void AiLlmClient::saveProxyToSettings(const AiProxyConfig &cfg)
 bool AiLlmClient::isUnsupportedReasoningError(const QString &errorText)
 {
     const QString low = errorText.toLower();
+    // "Invalid `signature` in `thinking` block" is about the history, not about the effort setting.
+    if (low.contains("signature")) return false;
     const bool mentionsParam =
+        low.contains("output_config") ||
+        low.contains("`thinking`") ||
+        low.contains("thinking.type") ||
         low.contains("reasoning_effort") ||
         low.contains("enable_thinking") ||
         low.contains("thinking_budget") ||
@@ -1200,6 +1587,21 @@ bool AiLlmClient::isUnsupportedReasoningError(const QString &errorText)
            low.contains("http 400") ||
            low.contains("http 422") ||
            low.contains("ошибка api");
+}
+
+QStringList AiLlmClient::learnedParameterLimits(const AiProviderProfile &profile)
+{
+    LearnedLimits &limits = learnedLimits();
+    QMutexLocker lock(&limits.mutex);
+    return limits.byModel.value(learnedLimitsKey(profile)).keys();
+}
+
+void AiLlmClient::resetLearnedParameterLimits()
+{
+    LearnedLimits &limits = learnedLimits();
+    QMutexLocker lock(&limits.mutex);
+    limits.byModel.clear();
+    limits.rejectedThinking.clear();
 }
 
 bool AiLlmClient::looksLikePrematureToolDrop(const QString &assistantText)
@@ -1640,7 +2042,8 @@ void AiLlmClient::sendHttpAsync(const QString &method,
                                 ChunkCallback onChunk,
                                 int maxRetries,
                                 BodyBuilder bodyBuilder,
-                                StreamFlushCallback onStreamEnd)
+                                StreamFlushCallback onStreamEnd,
+                                std::shared_ptr<ParameterAdaptation> adaptation)
 {
     ++mRequestGen;
     setProperty("_aiReqGen", QVariant::fromValue(mRequestGen));
@@ -1665,6 +2068,7 @@ void AiLlmClient::sendHttpAsync(const QString &method,
     req->callback = std::move(callback);
     req->onChunk = std::move(onChunk);
     req->onStreamEnd = std::move(onStreamEnd);
+    req->adaptation = std::move(adaptation);
 
     dispatchHttpAttempt(req, 0);
 }
@@ -1678,6 +2082,9 @@ void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
     auto cancel = std::make_shared<CancelHandle>();
     mCancelHandle = cancel;
     mBusy = true;
+    if (req->adaptation) {
+        ++req->adaptation->httpAttempts;
+    }
 
 #ifdef Q_OS_WIN
     QPointer<AiLlmClient> self(this);
@@ -1704,25 +2111,7 @@ void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
                 self->mCancelHandle.reset();
             }
 
-            if (attempt < req->maxRetries &&
-                out.transportOk &&
-                AiLlmClient::isTransientHttpError(out.statusCode, out.body)) {
-                const int delayMs = AiLlmClient::computeRetryDelayMs(attempt, out.statusCode, out.retryAfterSec, out.body);
-                const QString reason = extractShortProviderErrorReason(out.body);
-                self->mBusy = true;
-                self->mPendingRetryReq = req;
-                self->mPendingRetryAttempt = attempt + 1;
-                emit self->retryScheduled(attempt + 1, req->maxRetries, delayMs, out.statusCode, reason);
-                if (self->mRetryTimer && self->mRequestGen == req->gen) {
-                    self->mRetryTimer->start(delayMs);
-                }
-                return;
-            }
-
-            self->mBusy = false;
-            if (req->callback) {
-                req->callback(out);
-            }
+            self->completeHttpAttempt(req, attempt, out);
         }, Qt::QueuedConnection);
     });
     connect(worker, &QThread::finished, worker, &QObject::deleteLater);
@@ -1776,24 +2165,25 @@ void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
         const QByteArray chunk = reply->readAll();
         if (chunk.isEmpty()) return;
         bodyBuf->append(chunk);
-        if (req->onChunk) {
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (req->onChunk && status >= 200 && status < 300) {
             req->onChunk(chunk);
         }
     });
 
     QPointer<AiLlmClient> self(this);
     QObject::connect(reply, &QNetworkReply::finished, this, [self, nam, reply, req, attempt, cancel, bodyBuf]() {
+        const int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QByteArray tail = reply->readAll();
         if (!tail.isEmpty()) {
             bodyBuf->append(tail);
-            if (req->onChunk && !cancel->cancelled.load()) {
+            if (req->onChunk && !cancel->cancelled.load() && statusCode >= 200 && statusCode < 300) {
                 req->onChunk(tail);
             }
         }
         if (req->onStreamEnd && !cancel->cancelled.load()) {
             req->onStreamEnd();
         }
-        const int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QNetworkReply::NetworkError netErr = reply->error();
         const bool transportOk = (statusCode > 0) || (netErr == QNetworkReply::NoError);
         const QString errStr = (netErr != QNetworkReply::NoError && !transportOk)
@@ -1820,26 +2210,127 @@ void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
             self->mCancelHandle.reset();
         }
         HttpResult out{transportOk, statusCode, *bodyBuf, errStr, retryAfterSec};
-        if (attempt < req->maxRetries &&
-            out.transportOk &&
-            AiLlmClient::isTransientHttpError(out.statusCode, out.body)) {
-            const int delayMs = AiLlmClient::computeRetryDelayMs(attempt, out.statusCode, out.retryAfterSec, out.body);
-            const QString reason = extractShortProviderErrorReason(out.body);
-            self->mBusy = true;
-            self->mPendingRetryReq = req;
-            self->mPendingRetryAttempt = attempt + 1;
-            emit self->retryScheduled(attempt + 1, req->maxRetries, delayMs, out.statusCode, reason);
-            if (self->mRetryTimer && self->mRequestGen == req->gen) {
-                self->mRetryTimer->start(delayMs);
-            }
-            return;
-        }
-        self->mBusy = false;
-        if (req->callback) {
-            req->callback(out);
-        }
+        self->completeHttpAttempt(req, attempt, out);
     });
 #endif
+}
+
+void AiLlmClient::completeHttpAttempt(const std::shared_ptr<PendingHttpRequest> &req, int attempt, const HttpResult &result)
+{
+    const bool success = result.transportOk && result.statusCode >= 200 && result.statusCode < 300;
+    if (ParameterAdaptation *a = req->adaptation.get()) {
+        if (success && !a->tried.isEmpty()) {
+            // Only a request that got through proves that the diagnosis was right.
+            LearnedLimits &limits = learnedLimits();
+            QMutexLocker lock(&limits.mutex);
+            for (auto it = a->tried.cbegin(); it != a->tried.cend(); ++it) {
+                if (isModelLimit(it.key())) limits.byModel[a->cacheKey].insert(it.key(), it.value());
+            }
+            limits.rejectedThinking.unite(a->signatures);
+        }
+        constexpr int kMaxFixesPerRequest = 4;
+        if (result.transportOk && (result.statusCode == 400 || result.statusCode == 422) && a->tried.size() < kMaxFixesPerRequest) {
+            QJsonObject body = QJsonDocument::fromJson(req->body).object();
+            const QPair<QString, int> fix = diagnoseRejectedParameter(body, result.body);
+            if (!fix.first.isEmpty() && !a->tried.contains(fix.first)) {
+                if (fix.first == QLatin1String("thinking_blocks")) {
+                    for (const QJsonValue &m : body.value("messages").toArray()) {
+                        for (const QJsonValue &b : m.toObject().value("content").toArray()) {
+                            const QJsonObject block = b.toObject();
+                            if (isReplayableThinkingBlock(block)) a->signatures.insert(thinkingBlockHash(block));
+                        }
+                    }
+                }
+                const QJsonObject before = body;
+                applyParameterFix(body, fix.first, fix.second);
+                if (body != before) {
+                    a->tried.insert(fix.first, fix.second);
+                    a->applied.append(fix.first);
+                    req->body = QJsonDocument(body).toJson(QJsonDocument::Compact);
+                    dispatchHttpAttempt(req, attempt);
+                    return;
+                }
+            }
+        }
+    }
+
+    if (attempt < req->maxRetries && result.transportOk && isTransientHttpError(result.statusCode, result.body)) {
+        const int delayMs = computeRetryDelayMs(attempt, result.statusCode, result.retryAfterSec, result.body);
+        mBusy = true;
+        mPendingRetryReq = req;
+        mPendingRetryAttempt = attempt + 1;
+        emit retryScheduled(attempt + 1, req->maxRetries, delayMs, result.statusCode, extractShortProviderErrorReason(result.body));
+        if (mRetryTimer && mRequestGen == req->gen) {
+            mRetryTimer->start(delayMs);
+        }
+        return;
+    }
+
+    mBusy = false;
+    if (req->callback) {
+        req->callback(result);
+    }
+}
+
+void AiLlmClient::finishChatRun(const std::shared_ptr<ChatRun> &run, AiLlmResponse response)
+{
+    constexpr int kMaxContinuations = 2;
+    const bool continuing = run->meta.continuationCount > 0;
+    if (response.ok && continuing) {
+        // The context size is that of the last request; generated tokens and money add up.
+        response.usage.completionTokens += run->usage.completionTokens;
+        response.usage.totalTokens = response.usage.promptTokens + response.usage.completionTokens;
+        if (run->usage.costUsd >= 0.0) response.usage.costUsd = qMax(0.0, response.usage.costUsd) + run->usage.costUsd;
+        if (!run->reasoning.isEmpty()) response.reasoning = (run->reasoning + QLatin1Char('\n') + response.reasoning).trimmed();
+    }
+
+    const bool userLimit = run->options.maxOutputTokens > 0 || run->profile.maxOutputTokens > 0;
+    if (response.ok && response.truncatedByMaxTokens && response.toolCalls.isEmpty() && !response.verbatimContent.isEmpty() &&
+        run->options.autoContinueTruncated && !userLimit && run->meta.continuationCount < kMaxContinuations) {
+        run->text = joinContinuation(run->text, response.verbatimContent);
+        run->usage = response.usage;
+        run->reasoning = response.reasoning;
+        ++run->meta.continuationCount;
+        QJsonArray messages = run->messages;
+        messages.append(QJsonObject{{"role", "assistant"}, {"content", run->text}});
+        messages.append(QJsonObject{{"role", "user"}, {"content", QStringLiteral(
+            "Ответ оборвался на лимите длины. Продолжи точно с места обрыва: без вступления, повторов и пояснений.")}});
+        if (run->profile.provider == AiProviderType::AnthropicClaude) {
+            sendAnthropic(run->profile, messages, run->tools, false, run->options, run);
+        } else {
+            sendOpenAiCompatible(run->profile, messages, run->tools, run->bearerToken, false, run->options, run);
+        }
+        return;
+    }
+
+    if (continuing) {
+        if (!response.ok) {
+            // The first part is a usable answer; report it as truncated instead of losing it.
+            response = AiLlmResponse();
+            response.ok = true;
+            response.usage = run->usage;
+            response.reasoning = run->reasoning;
+            response.truncatedByMaxTokens = true;
+            response.transport.truncatedByMaxTokens = true;
+            response.transport.finishReason = QStringLiteral("length");
+            response.rawAssistantMessage = QJsonObject{{"role", "assistant"}};
+        } else {
+            run->text = joinContinuation(run->text, response.toolCalls.isEmpty() && !response.verbatimContent.isEmpty()
+                                                        ? response.verbatimContent : response.content);
+        }
+        response.content = run->text.trimmed();
+        response.rawAssistantMessage.insert("content", response.content);
+        // Signatures cover the auxiliary "continue" request, which is not a part of the visible history.
+        for (const char *key : {kAnthropicBlocksKey, kAnthropicLayoutKey, kReasoningDetailsKey}) {
+            response.rawAssistantMessage.remove(QLatin1String(key));
+        }
+    }
+
+    response.transport.httpAttempts = run->meta.httpAttempts;
+    response.transport.capabilityFallbackUsed = run->meta.capabilityFallbackUsed;
+    response.transport.adaptedParameters = run->meta.adaptedParameters;
+    response.transport.continuationCount = run->meta.continuationCount;
+    emit chatFinished(response);
 }
 
 void AiLlmClient::sendChat(const AiProviderProfile &profile,
@@ -2497,7 +2988,8 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
                                        const QJsonArray &tools,
                                        const QString &overrideBearerToken,
                                        bool isTest,
-                                       const AiChatOptions &options)
+                                       const AiChatOptions &options,
+                                       std::shared_ptr<ChatRun> run)
 {
     QString endpoint = profile.baseUrl.trimmed();
     while (endpoint.endsWith('/')) endpoint.chop(1);
@@ -2543,8 +3035,28 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
         headers.emplaceBack(QStringLiteral("X-Title"), id.httpTitle);
     }
 
-    BodyBuilder bodyBuilder = [profile, messages, tools, isTest, options]() -> QByteArray {
-        const QJsonObject body = AiLlmClient::buildOpenAiChatBody(profile, messages, tools, isTest, options);
+    if (!run) {
+        run = std::make_shared<ChatRun>();
+        run->profile = profile;
+        run->messages = messages;
+        run->tools = tools;
+        run->options = options;
+        run->bearerToken = overrideBearerToken;
+    }
+    auto adaptation = std::make_shared<ParameterAdaptation>();
+    adaptation->cacheKey = learnedLimitsKey(profile);
+    auto finish = [this, run, adaptation](const AiLlmResponse &response) {
+        run->meta.httpAttempts += adaptation->httpAttempts;
+        run->meta.capabilityFallbackUsed = run->meta.capabilityFallbackUsed || !adaptation->tried.isEmpty();
+        for (const QString &id : adaptation->applied) {
+            if (!run->meta.adaptedParameters.contains(id)) run->meta.adaptedParameters.append(id);
+        }
+        finishChatRun(run, response);
+    };
+
+    BodyBuilder bodyBuilder = [profile, messages, tools, isTest, options, adaptation]() -> QByteArray {
+        QJsonObject body = AiLlmClient::buildOpenAiChatBody(profile, messages, tools, isTest, options);
+        applyLearnedLimits(body, adaptation->cacheKey, adaptation->applied);
         return QJsonDocument(body).toJson(QJsonDocument::Compact);
     };
 
@@ -2615,17 +3127,17 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
         headers,
         QByteArray(),
         profile.ignoreSslErrors,
-        [this, isTest, useStream](const HttpResult &r) {
+        [this, isTest, useStream, finish](const HttpResult &r) {
             if (!r.transportOk) {
                 const QString msg = QStringLiteral("Сетевая ошибка: %1").arg(r.error);
                 if (isTest) emit testFinished(false, msg);
-                else emit chatFinished(AiLlmResponse{false, msg, {}, {}, {}, {}});
+                else finish(AiLlmResponse{false, msg, {}, {}, {}, {}});
                 return;
             }
             if (r.statusCode < 200 || r.statusCode >= 300) {
                 const QString msg = formatHttpErrorForUser(r.statusCode, r.body);
                 if (isTest) emit testFinished(false, msg);
-                else emit chatFinished(AiLlmResponse{false, msg, {}, {}, {}, {}});
+                else finish(AiLlmResponse{false, msg, {}, {}, {}, {}});
                 return;
             }
             const QByteArray trimmed = r.body.trimmed();
@@ -2639,13 +3151,14 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
                     ? QStringLiteral("Подключение успешно! Ответ модели: %1").arg(parsed.content.left(120))
                     : parsed.error);
             } else {
-                emit chatFinished(parsed);
+                finish(parsed);
             }
         },
         std::move(chunkCb),
         isTest ? 0 : 3,
         std::move(bodyBuilder),
-        std::move(onStreamEnd));
+        std::move(onStreamEnd),
+        adaptation);
 }
 
 namespace {
@@ -2770,7 +3283,8 @@ AiLlmResponse interpretOpenAiCompletion(const QJsonObject &root, const QByteArra
     }
 
     // Extract inline <think>...</think> blocks (GigaChat Reasoning, Ollama Qwen3/DeepSeek-R1, vLLM)
-    if (res.content.contains(QStringLiteral("<think>"), Qt::CaseInsensitive)) {
+    const bool hadInlineThinking = res.content.contains(QStringLiteral("<think>"), Qt::CaseInsensitive);
+    if (hadInlineThinking) {
         static const QRegularExpression thinkRe(
             QStringLiteral("<think>([\\s\\S]*?)</think>"),
             QRegularExpression::CaseInsensitiveOption);
@@ -2795,6 +3309,8 @@ AiLlmResponse interpretOpenAiCompletion(const QJsonObject &root, const QByteArra
         message.insert("content", res.content);
     }
 
+    applyFinishReason(res, finishReason, res.content.isEmpty() || hadInlineThinking ? res.content
+                                                                                    : message.value("content").toString());
     if (res.content.isEmpty() && res.toolCalls.isEmpty()) {
         if (!res.reasoning.isEmpty()) {
             res.content = res.reasoning;
@@ -3032,7 +3548,8 @@ QJsonObject AiLlmClient::convertOpenAiToAnthropicBody(const AiProviderProfile &p
         (eff == AiReasoningEffort::Low || eff == AiReasoningEffort::Medium || eff == AiReasoningEffort::High);
     bool thinkingActive = false;
     bool replayThinking = true;
-    int defaultMaxTokens = 4096;
+    // Claude 3 (Opus, Sonnet, Haiku) cannot produce more than 4096 tokens, everything later handles 8192.
+    int defaultMaxTokens = gen.known() && gen.version < 305 ? 4096 : 8192;
 
     if (gen.adaptiveThinking()) {
         // Adaptive models accept a history without thinking blocks, so an effort change in the middle of a
@@ -3067,7 +3584,7 @@ QJsonObject AiLlmClient::convertOpenAiToAnthropicBody(const AiProviderProfile &p
                                : (eff == AiReasoningEffort::Medium) ? 4096 : 10000;
             body.insert("thinking", QJsonObject{{"type", "enabled"}, {"budget_tokens", budget}});
             // Anthropic requires max_tokens > budget_tokens
-            defaultMaxTokens = (userMaxOut > budget + 512) ? userMaxOut : budget + 4096;
+            defaultMaxTokens = (userMaxOut > budget + 512) ? userMaxOut : budget + 8192;
         } else if (userMaxOut > 0) {
             defaultMaxTokens = userMaxOut;
         }
@@ -3138,7 +3655,8 @@ void AiLlmClient::sendAnthropic(const AiProviderProfile &profile,
                                 const QJsonArray &messages,
                                 const QJsonArray &tools,
                                 bool isTest,
-                                const AiChatOptions &options)
+                                const AiChatOptions &options,
+                                std::shared_ptr<ChatRun> run)
 {
     QString endpoint = profile.baseUrl.trimmed();
     while (endpoint.endsWith('/')) endpoint.chop(1);
@@ -3155,12 +3673,31 @@ void AiLlmClient::sendAnthropic(const AiProviderProfile &profile,
         {"anthropic-version", "2023-06-01"}
     };
 
-    BodyBuilder bodyBuilder = [profile, messages, tools, isTest, useStream, options]() -> QByteArray {
+    if (!run) {
+        run = std::make_shared<ChatRun>();
+        run->profile = profile;
+        run->messages = messages;
+        run->tools = tools;
+        run->options = options;
+    }
+    auto adaptation = std::make_shared<ParameterAdaptation>();
+    adaptation->cacheKey = learnedLimitsKey(profile);
+    auto finish = [this, run, adaptation](const AiLlmResponse &response) {
+        run->meta.httpAttempts += adaptation->httpAttempts;
+        run->meta.capabilityFallbackUsed = run->meta.capabilityFallbackUsed || !adaptation->tried.isEmpty();
+        for (const QString &id : adaptation->applied) {
+            if (!run->meta.adaptedParameters.contains(id)) run->meta.adaptedParameters.append(id);
+        }
+        finishChatRun(run, response);
+    };
+
+    BodyBuilder bodyBuilder = [profile, messages, tools, isTest, useStream, options, adaptation]() -> QByteArray {
         QJsonObject body = AiLlmClient::convertOpenAiToAnthropicBody(
             profile, messages, tools, !isTest && options.enablePromptCaching, options);
         if (useStream) {
             body.insert("stream", true);
         }
+        applyLearnedLimits(body, adaptation->cacheKey, adaptation->applied);
         return QJsonDocument(body).toJson(QJsonDocument::Compact);
     };
 
@@ -3221,17 +3758,17 @@ void AiLlmClient::sendAnthropic(const AiProviderProfile &profile,
         headers,
         QByteArray(),
         profile.ignoreSslErrors,
-        [this, isTest, useStream](const HttpResult &r) {
+        [this, isTest, useStream, finish](const HttpResult &r) {
             if (!r.transportOk) {
                 const QString msg = QStringLiteral("Сетевая ошибка Anthropic: %1").arg(r.error);
                 if (isTest) emit testFinished(false, msg);
-                else emit chatFinished(AiLlmResponse{false, msg, {}, {}, {}, {}});
+                else finish(AiLlmResponse{false, msg, {}, {}, {}, {}});
                 return;
             }
             if (r.statusCode < 200 || r.statusCode >= 300) {
                 const QString msg = formatHttpErrorForUser(r.statusCode, r.body, QStringLiteral("Anthropic"));
                 if (isTest) emit testFinished(false, msg);
-                else emit chatFinished(AiLlmResponse{false, msg, {}, {}, {}, {}});
+                else finish(AiLlmResponse{false, msg, {}, {}, {}, {}});
                 return;
             }
             const QByteArray trimmed = r.body.trimmed();
@@ -3245,13 +3782,14 @@ void AiLlmClient::sendAnthropic(const AiProviderProfile &profile,
                     ? QStringLiteral("Подключение к Claude успешно! Ответ: %1").arg(parsed.content.left(120))
                     : parsed.error);
             } else {
-                emit chatFinished(parsed);
+                finish(parsed);
             }
         },
         std::move(chunkCb),
         isTest ? 0 : 3,
         std::move(bodyBuilder),
-        std::move(onStreamEnd));
+        std::move(onStreamEnd),
+        adaptation);
 }
 
 AiLlmResponse AiLlmClient::parseAnthropicResponse(const QByteArray &raw)
@@ -3278,7 +3816,7 @@ AiLlmResponse AiLlmClient::parseAnthropicResponse(const QByteArray &raw)
         blocks.append(b);
     }
 
-    AiLlmResponse res = assembleAnthropicResponse(blocks);
+    AiLlmResponse res = assembleAnthropicResponse(blocks, root.value("stop_reason").toString());
     if (!res.ok) {
         const QString stopReason = root.value("stop_reason").toString();
         return AiLlmResponse{
@@ -3378,7 +3916,7 @@ AiLlmResponse AiLlmClient::parseAnthropicSseStream(const QByteArray &rawSse)
         if (!it->inputJson.isEmpty()) b.input = it->inputJson;
         ordered.append(b);
     }
-    AiLlmResponse res = assembleAnthropicResponse(ordered);
+    AiLlmResponse res = assembleAnthropicResponse(ordered, stopReason);
     if (!res.ok) {
         return AiLlmResponse{
             false,
