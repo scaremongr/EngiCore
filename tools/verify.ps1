@@ -503,7 +503,8 @@ function Test-AiCoreConfiguration {
         'testS202OverlayConsolidatedStagedChangesAndNoOpFilter',
         'testS203OrthogonalShowcaseSavingsAliasesAndLint',
         'testS203ExternalEdmsToolProviderAutoGroupNormalizationTypoAndGuide',
-        'testS204NativeOfficeRendererDocxAndXlsxWithoutExternalEditors'
+        'testS204NativeOfficeRendererDocxAndXlsxWithoutExternalEditors',
+        'testS205WordIndustrialTableColumnsMergeImageAndOmml'
     )
     if ($Ui -eq 'ON') {
         $wave4Slots += 'testS201LiveChatDefaultCoreRunnerDelegateQuotaAndHonesty'

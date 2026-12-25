@@ -6,7 +6,10 @@
 #include "AiWordProEngine.h"
 #include "documents/AiNativeOfficeRenderer.h"
 #include "documents/AiOfficeConversionAdapter.h"
+#include "documents/AiOoxmlPackage.h"
+#include "documents/AiWordEditEngine.h"
 #include "documents/AiWordReviewEngine.h"
+#include "documents/AiWordStructureEditor.h"
 #include "documents/AiWordVisualPreviewEngine.h"
 #include "AiLlmClient.h"
 #include "AiTestFixtures.h"
@@ -27,12 +30,15 @@
 #include <QBuffer>
 #include <QCoreApplication>
 #include <QDir>
+#include <QDomDocument>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPainter>
+#include <QPen>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -158,6 +164,7 @@ private slots:
     void testS203OrthogonalShowcaseSavingsAliasesAndLint();
     void testS203ExternalEdmsToolProviderAutoGroupNormalizationTypoAndGuide();
     void testS204NativeOfficeRendererDocxAndXlsxWithoutExternalEditors();
+    void testS205WordIndustrialTableColumnsMergeImageAndOmml();
 #ifdef AICORE_HAS_UI
     void testS201LiveChatDefaultCoreRunnerDelegateQuotaAndHonesty();
     void testS202PlanStagingConsolidationLocalAndEdmsHostProvider();
@@ -878,6 +885,204 @@ void tst_AiWave4Product::testS204NativeOfficeRendererDocxAndXlsxWithoutExternalE
     QVERIFY2(xlsPrevRes.pages.first().pixelDiffRatio > 0.00005,
              qPrintable(QStringLiteral("Expected visible pixel diff for changed XLSX cell, got %1")
                             .arg(xlsPrevRes.pages.first().pixelDiffRatio)));
+}
+
+void tst_AiWave4Product::testS205WordIndustrialTableColumnsMergeImageAndOmml()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString baseDocx = tmp.filePath(QStringLiteral("pz_s205_base.docx"));
+    const QString editedDocx = tmp.filePath(QStringLiteral("pz_s205_edited.docx"));
+    const QString replacedImgDocx = tmp.filePath(QStringLiteral("pz_s205_replaced_img.docx"));
+    const QString diagPng1 = tmp.filePath(QStringLiteral("scheme_vru.png"));
+    const QString diagPng2 = tmp.filePath(QStringLiteral("scheme_vru_v2.png"));
+
+    // Create two synthetic technical PNG diagrams
+    {
+        QImage img1(320, 180, QImage::Format_RGB32);
+        img1.fill(Qt::white);
+        QPainter p(&img1);
+        p.setPen(QPen(QColor(20, 60, 140), 3));
+        p.drawRect(20, 20, 280, 140);
+        p.drawLine(20, 90, 300, 90);
+        p.end();
+        QVERIFY(img1.save(diagPng1, "PNG"));
+
+        QImage img2(320, 180, QImage::Format_RGB32);
+        img2.fill(QColor(248, 250, 255));
+        QPainter p2(&img2);
+        p2.setPen(QPen(QColor(180, 30, 30), 4));
+        p2.drawEllipse(60, 30, 200, 120);
+        p2.end();
+        QVERIFY(img2.save(diagPng2, "PNG"));
+    }
+
+    AiAgentService svc;
+    const AiToolExecutionContext trusted = AiToolExecutionContext::makeTrustedProgrammatic();
+
+    // 1. Build base .docx with a 3-column engineering table and a paragraph containing "1000"
+    const QJsonObject buildRes = svc.executeTool(QStringLiteral("build_gost_docx"), QJsonObject{
+        {QStringLiteral("output_path"), baseDocx},
+        {QStringLiteral("title"), QStringLiteral("Пояснительная записка ЭОМ")},
+        {QStringLiteral("blocks"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("heading")}, {QStringLiteral("level"), 1},
+                        {QStringLiteral("text"), QStringLiteral("1. Расчёт токов нагрузок")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                        {QStringLiteral("text"), QStringLiteral("Базовая мощность 1000 Вт используется для проверки защиты формул.")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("table")},
+                        {QStringLiteral("headers"), QJsonArray{QStringLiteral("Поз."), QStringLiteral("Оборудование"), QStringLiteral("Р, кВт")}},
+                        {QStringLiteral("rows"), QJsonArray{
+                            QJsonArray{QStringLiteral("1"), QStringLiteral("ВРУ-1"), QStringLiteral("45")},
+                            QJsonArray{QStringLiteral("2"), QStringLiteral("ВРУ-2"), QStringLiteral("45")}
+                        }}}
+        }}
+    }, trusted);
+    QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(buildRes).toJson(QJsonDocument::Compact))));
+
+    // 2. Edit existing .docx: insert column, resize columns, merge cells, insert PNG diagram, insert OMML formula
+    const QJsonObject editRes = svc.executeTool(QStringLiteral("edit_word_document"), QJsonObject{
+        {QStringLiteral("file_path"), baseDocx},
+        {QStringLiteral("output_path"), editedDocx},
+        {QStringLiteral("insert_table_column"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("table_index"), 0},
+                {QStringLiteral("before_col"), 3},
+                {QStringLiteral("width_mm"), 40},
+                {QStringLiteral("cells"), QJsonArray{QStringLiteral("Примечание"), QStringLiteral("Осн."), QStringLiteral("Рез.")}}
+            }
+        }},
+        {QStringLiteral("resize_table_columns"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("table_index"), 0},
+                {QStringLiteral("widths_mm"), QJsonArray{18, 65, 30, 42}}
+            }
+        }},
+        {QStringLiteral("merge_table_cells"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("table_index"), 0},
+                {QStringLiteral("start_row"), 1}, {QStringLiteral("start_col"), 2},
+                {QStringLiteral("end_row"), 2},   {QStringLiteral("end_col"), 2}
+            }
+        }},
+        {QStringLiteral("insert_image"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("image_path"), diagPng1},
+                {QStringLiteral("width_mm"), 110},
+                {QStringLiteral("caption"), QStringLiteral("Рис. 1 — Принципиальная схема ВРУ")},
+                {QStringLiteral("position"), QStringLiteral("end")}
+            }
+        }},
+        {QStringLiteral("insert_formulas"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("latex"), QStringLiteral("I_{p} = \\frac{P \\cdot 1000}{\\sqrt{3} \\cdot U_{n} \\cdot \\cos\\varphi} \\le I_{dop}")},
+                {QStringLiteral("display"), true},
+                {QStringLiteral("number"), QStringLiteral("1.1")},
+                {QStringLiteral("position"), QStringLiteral("end")}
+            }
+        }}
+    }, trusted);
+    QVERIFY2(editRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(editRes).toJson(QJsonDocument::Compact))));
+    QVERIFY(QFileInfo::exists(editedDocx));
+
+    // 3. Validate OOXML package integrity, table grid validity, embedded media, and native OMML nodes!
+    AiOoxmlPackage pkg;
+    QString err;
+    QVERIFY2(pkg.open(editedDocx, AiOoxmlArchive::effectiveDefaultLimits(), &err), qPrintable(err));
+    const AiOoxmlPackageAudit audit = pkg.audit();
+    QVERIFY2(audit.ok && audit.errors.isEmpty(), qPrintable(audit.errors.join(QStringLiteral("; "))));
+
+    QDomDocument docDom;
+    QVERIFY(AiOoxmlPackage::setDomContentPreserveSpaces(docDom, pkg.partBytes(QStringLiteral("word/document.xml")), &err));
+    const QString xmlStr = QString::fromUtf8(pkg.partBytes(QStringLiteral("word/document.xml")));
+
+    // Table has 4 columns, passes validateTableGrid, and has vertical merge
+    const QList<QDomElement> tbls = AiWordProEngine::collectIndexedTables(docDom.documentElement().firstChildElement(QStringLiteral("w:body")));
+    QCOMPARE(tbls.size(), 1);
+    QVERIFY2(AiWordStructureEditor::validateTableGrid(tbls.first(), &err), qPrintable(err));
+    const QDomElement tblGrid = tbls.first().firstChildElement(QStringLiteral("w:tblGrid"));
+    QCOMPARE(tblGrid.elementsByTagName(QStringLiteral("w:gridCol")).count(), 4);
+    QVERIFY(xmlStr.contains(QStringLiteral("vMerge")));
+
+    // Embedded PNG image exists in package & document.xml
+    QVERIFY(xmlStr.contains(QStringLiteral("a:blip")));
+    bool foundMediaPng = false;
+    for (const QString &p : pkg.partPaths()) {
+        if (p.startsWith(QLatin1String("word/media/image_ai_")) && p.endsWith(QLatin1String(".png"))) {
+            foundMediaPng = true;
+            break;
+        }
+    }
+    QVERIFY2(foundMediaPng, "Inserted PNG must exist under word/media/");
+
+    // Native editable OMML equation (<m:oMathPara>, <m:oMath>, <m:f>, <m:rad>, <m:sSub>, Greek phi, <=)
+    QVERIFY(xmlStr.contains(QStringLiteral("m:oMathPara")));
+    QVERIFY(xmlStr.contains(QStringLiteral("m:oMath")));
+    QVERIFY(xmlStr.contains(QStringLiteral("m:f")));
+    QVERIFY(xmlStr.contains(QStringLiteral("m:rad")));
+    QVERIFY(xmlStr.contains(QStringLiteral("m:sSub")));
+    QVERIFY(xmlStr.contains(QString::fromUtf8("\xCF\x86"))); // phi
+    QVERIFY(xmlStr.contains(QString::fromUtf8("\xE2\x89\xA4"))); // <=
+
+    // 4. Verify OMML protection during text replacements via AiWordEditEngine
+    const QString ommlProtectedOut = tmp.filePath(QStringLiteral("pz_s205_omml_protected.docx"));
+    AiWordBatchReplaceRequest editBatchReq;
+    editBatchReq.sourcePath = editedDocx;
+    editBatchReq.outputPath = ommlProtectedOut;
+    editBatchReq.overwriteDest = true;
+    AiWordReplaceOp repOp;
+    repOp.opId = QStringLiteral("rep_1000");
+    repOp.findText = QStringLiteral("1000");
+    repOp.replaceText = QStringLiteral("2500");
+    repOp.scope = QStringLiteral("all");
+    editBatchReq.ops.append(repOp);
+    AiWordBatchReplaceResult editBatchRes;
+    QVERIFY2(AiWordEditEngine::applyBatchReplacements(editBatchReq, editBatchRes), qPrintable(editBatchRes.error));
+    QVERIFY(editBatchRes.totalReplacements >= 1);
+
+    AiOoxmlPackage pkgAfterRep;
+    QVERIFY(pkgAfterRep.open(ommlProtectedOut, AiOoxmlArchive::effectiveDefaultLimits()));
+    const QString xmlAfterRep = QString::fromUtf8(pkgAfterRep.partBytes(QStringLiteral("word/document.xml")));
+    QVERIFY2(xmlAfterRep.contains(QStringLiteral("Базовая мощность 2500 Вт")),
+             "Normal paragraph text must be replaced");
+    QVERIFY2(xmlAfterRep.contains(QStringLiteral("<m:t>1000</m:t>")),
+             "Existing <m:oMath> formula content must be strictly protected from plain text replacements!");
+
+    // 5. Verify replace_image, split_table_cell, delete_table_column keep grid valid
+    const QJsonObject edit2Res = svc.executeTool(QStringLiteral("edit_word_document"), QJsonObject{
+        {QStringLiteral("file_path"), editedDocx},
+        {QStringLiteral("output_path"), replacedImgDocx},
+        {QStringLiteral("replace_image"), QJsonArray{
+            QJsonObject{{QStringLiteral("image_index"), 0}, {QStringLiteral("image_path"), diagPng2}, {QStringLiteral("width_mm"), 95}}
+        }},
+        {QStringLiteral("split_table_cell"), QJsonArray{
+            QJsonObject{{QStringLiteral("table_index"), 0}, {QStringLiteral("row"), 1}, {QStringLiteral("col"), 2}}
+        }},
+        {QStringLiteral("delete_table_column"), QJsonArray{
+            QJsonObject{{QStringLiteral("table_index"), 0}, {QStringLiteral("col_index"), 3}}
+        }}
+    }, trusted);
+    QVERIFY2(edit2Res.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(edit2Res).toJson(QJsonDocument::Compact))));
+    AiOoxmlPackage pkg2;
+    QVERIFY(pkg2.open(replacedImgDocx, AiOoxmlArchive::effectiveDefaultLimits()));
+    QDomDocument docDom2;
+    QVERIFY(AiOoxmlPackage::setDomContentPreserveSpaces(docDom2, pkg2.partBytes(QStringLiteral("word/document.xml"))));
+    const QList<QDomElement> tbls2 = AiWordProEngine::collectIndexedTables(docDom2.documentElement().firstChildElement(QStringLiteral("w:body")));
+    QCOMPARE(tbls2.size(), 1);
+    QVERIFY2(AiWordStructureEditor::validateTableGrid(tbls2.first(), &err), qPrintable(err));
+    QCOMPARE(tbls2.first().firstChildElement(QStringLiteral("w:tblGrid")).elementsByTagName(QStringLiteral("w:gridCol")).count(), 3);
+
+    // 6. Visual render of the industrial edited .docx via AiNativeOfficeRenderer (no MS Office/LibreOffice)
+    QList<QImage> pages;
+    AiNativeOfficeRenderResult renderRes;
+    QVERIFY2(AiNativeOfficeRenderer::renderToImages(editedDocx, pages, renderRes), qPrintable(renderRes.error));
+    QVERIFY(!pages.isEmpty());
+    QVERIFY(renderRes.tablesRendered >= 1);
+    QVERIFY(renderRes.imagesRendered >= 1);
+    QVERIFY(renderRes.formulasRendered >= 1);
 }
 
 #ifdef AICORE_HAS_UI
