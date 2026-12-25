@@ -7,6 +7,7 @@
 #include "AiToolCancellation.h"
 #include "AiWordProEngine.h"
 #include "artifacts/AiDraftTransaction.h"
+#include "documents/AiExcelWorkbookModel.h"
 #include "runtime/AiContextBudgetManager.h"
 #include "runtime/AiRunContext.h"
 
@@ -2015,47 +2016,88 @@ AiCascadeExecutionReport AiProjectTwinSync::propagateProjectChanges(
                     repl.insert(QStringLiteral("{{%1}}").arg(pit.key()), QString::number(pit.value(), 'g', 10));
                 }
                 QJsonArray cellEdits;
-                const QJsonObject insp = AiExcelProEngine::inspectExcelStructure(QJsonObject{{QStringLiteral("file_path"), ex.resolvedPath}});
-                if (insp.value(QStringLiteral("ok")).toBool()) {
-                    const QJsonArray sheets = insp.value(QStringLiteral("result")).toObject().value(QStringLiteral("sheets")).toArray();
+                AiExcelWorkbookModel wb;
+                if (AiExcelWorkbookModel::loadFromFile(ex.resolvedPath, wb, nullptr)) {
                     QHash<QString, double> roomAreaByNumOrName;
                     for (const AiBuildingRoom &r : ir.rooms) {
                         const double aVal = (r.areaM2 > 0.0) ? r.areaM2 : (r.hasPolygonMm() ? r.polygonAreaM2() : 0.0);
                         if (!r.number.trimmed().isEmpty()) roomAreaByNumOrName.insert(r.number.trimmed().toLower(), aVal);
                         if (!r.name.trimmed().isEmpty()) roomAreaByNumOrName.insert(r.name.trimmed().toLower(), aVal);
                     }
-                    for (const QJsonValue &sv : sheets) {
-                        const QJsonObject so = sv.toObject();
-                        const QString shName = so.value(QStringLiteral("name")).toString();
-                        const QJsonArray sample = so.value(QStringLiteral("sample_rows")).toArray();
-                        for (int ri = 0; ri < sample.size(); ++ri) {
-                            const QJsonArray row = sample.at(ri).toArray();
-                            if (row.size() < 2) continue;
-                            const QString firstCell = row.at(0).toString().trimmed().toLower();
-                            const QString secondCell = row.at(1).toString().trimmed().toLower();
-                            double targetArea = -1.0;
-                            if (roomAreaByNumOrName.contains(firstCell)) targetArea = roomAreaByNumOrName.value(firstCell);
-                            else if (roomAreaByNumOrName.contains(secondCell)) targetArea = roomAreaByNumOrName.value(secondCell);
-                            if (targetArea >= 0.0 && row.size() >= 3 && shName.contains(QStringLiteral("Эксплик"), Qt::CaseInsensitive)) {
-                                cellEdits.append(QJsonObject{
-                                    {QStringLiteral("sheet"), shName},
-                                    {QStringLiteral("row"), ri + 1},
-                                    {QStringLiteral("col"), 3},
-                                    {QStringLiteral("value"), targetArea}
-                                });
+                    QHash<QString, double> axisCoordByKey;
+                    for (const AiGridAxis &ax : ir.grid.x) {
+                        axisCoordByKey.insert(QStringLiteral("x|") + ax.id.trimmed().toLower(), ax.coordMm);
+                    }
+                    for (const AiGridAxis &ay : ir.grid.y) {
+                        axisCoordByKey.insert(QStringLiteral("y|") + ay.id.trimmed().toLower(), ay.coordMm);
+                    }
+                    auto cellText = [](const AiExcelSheetSnapshot &sh, int r, int c) -> QString {
+                        const auto it = sh.cells.constFind((qint64(r) << 20) | c);
+                        if (it == sh.cells.constEnd()) return {};
+                        return it.value().cachedValue.trimmed();
+                    };
+                    for (const AiExcelSheetSnapshot &sh : wb.sheets) {
+                        const bool isExplication = sh.name.contains(QStringLiteral("Эксплик"), Qt::CaseInsensitive) ||
+                                                   sh.name.contains(QStringLiteral("Room"), Qt::CaseInsensitive);
+                        const bool isGridSheet = sh.name.contains(QStringLiteral("Сетка"), Qt::CaseInsensitive) ||
+                                                 sh.name.contains(QStringLiteral("Оси"), Qt::CaseInsensitive) ||
+                                                 sh.name.contains(QStringLiteral("Grid"), Qt::CaseInsensitive);
+                        int areaCol = -1;
+                        int coordCol = -1;
+                        for (int c = 1; c <= sh.maxCol; ++c) {
+                            const QString hdr = cellText(sh, 1, c).toLower();
+                            if (hdr.contains(QStringLiteral("площ")) || hdr.contains(QStringLiteral("area"))) {
+                                areaCol = c;
                             }
-                            if (firstCell.contains(QStringLiteral("общая площадь")) || firstCell.contains(QStringLiteral("total_area"))) {
+                            if (hdr.contains(QStringLiteral("координ")) || hdr.contains(QStringLiteral("coord"))) {
+                                coordCol = c;
+                            }
+                        }
+                        if (areaCol < 0 && isExplication) {
+                            areaCol = (sh.maxCol >= 4) ? 4 : 3;
+                        }
+                        if (coordCol < 0 && isGridSheet && sh.maxCol >= 3) {
+                            coordCol = 3;
+                        }
+                        for (int r = 1; r <= sh.maxRow; ++r) {
+                            const QString c1 = cellText(sh, r, 1).toLower();
+                            const QString c2 = cellText(sh, r, 2).toLower();
+                            if (isExplication && areaCol >= 1 && r > 1) {
+                                double targetArea = -1.0;
+                                if (roomAreaByNumOrName.contains(c1)) targetArea = roomAreaByNumOrName.value(c1);
+                                else if (roomAreaByNumOrName.contains(c2)) targetArea = roomAreaByNumOrName.value(c2);
+                                if (targetArea >= 0.0) {
+                                    cellEdits.append(QJsonObject{
+                                        {QStringLiteral("sheet"), sh.name},
+                                        {QStringLiteral("row"), r},
+                                        {QStringLiteral("col"), areaCol},
+                                        {QStringLiteral("value"), targetArea}
+                                    });
+                                }
+                            }
+                            if (isGridSheet && coordCol >= 1 && r > 1) {
+                                const QString axisKey = c1 + QLatin1Char('|') + c2;
+                                if (axisCoordByKey.contains(axisKey)) {
+                                    cellEdits.append(QJsonObject{
+                                        {QStringLiteral("sheet"), sh.name},
+                                        {QStringLiteral("row"), r},
+                                        {QStringLiteral("col"), coordCol},
+                                        {QStringLiteral("value"), axisCoordByKey.value(axisKey)}
+                                    });
+                                }
+                            }
+                            if (c1.contains(QStringLiteral("общая площадь")) || c1.contains(QStringLiteral("total_area"))) {
                                 cellEdits.append(QJsonObject{
-                                    {QStringLiteral("sheet"), shName},
-                                    {QStringLiteral("row"), ri + 1},
+                                    {QStringLiteral("sheet"), sh.name},
+                                    {QStringLiteral("row"), r},
                                     {QStringLiteral("col"), 2},
                                     {QStringLiteral("value"), ir.totalDeclaredRoomAreaM2()}
                                 });
                             }
-                            if (firstCell.contains(QStringLiteral("суммарная мощность")) || firstCell.contains(QStringLiteral("total_power"))) {
+                            if (c1.contains(QStringLiteral("суммарная мощность")) || c1.contains(QStringLiteral("total_power"))) {
                                 cellEdits.append(QJsonObject{
-                                    {QStringLiteral("sheet"), shName},
-                                    {QStringLiteral("row"), ri + 1},
+                                    {QStringLiteral("sheet"), sh.name},
+                                    {QStringLiteral("row"), r},
                                     {QStringLiteral("col"), 2},
                                     {QStringLiteral("value"), ir.totalElectricalPowerKw()}
                                 });
