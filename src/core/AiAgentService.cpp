@@ -2543,7 +2543,7 @@ QJsonArray AiAgentService::openAiToolDefinitionsForProfile(bool compact,
     for (const QJsonValue &val : defs) {
         const QJsonObject def = val.toObject();
         const QString name = def.value("name").toString();
-        if (name == QLatin1String("enable_tool_group")) continue;
+        if (name == QLatin1String("enable_tool_group") || name == QLatin1String("request_tool_group")) continue;
         if (hiddenTools.contains(name)) continue;
 
         QJsonObject fn;
@@ -2706,10 +2706,34 @@ QSet<QString> AiAgentService::detectToolGroupsForContext(const QString &userMess
     return groups;
 }
 
+QSet<QString> AiAgentService::progressiveCoreToolNames(const QList<IAiToolProvider *> &extraProviders)
+{
+    QList<IAiToolProvider *> all = AiHostRegistry::globalToolProviders();
+    for (IAiToolProvider *p : extraProviders) {
+        if (p && !all.contains(p)) all.append(p);
+    }
+    return mergedProgressiveCoreTools(all);
+}
+
+QHash<QString, QSet<QString>> AiAgentService::toolGroupsMap(const QList<IAiToolProvider *> &extraProviders)
+{
+    QList<IAiToolProvider *> all = AiHostRegistry::globalToolProviders();
+    for (IAiToolProvider *p : extraProviders) {
+        if (p && !all.contains(p)) all.append(p);
+    }
+    return mergedToolGroupsMap(all);
+}
+
 QSet<QString> AiAgentService::groupsContainingTool(const QString &toolName)
 {
+    return groupsContainingTool(toolName, {});
+}
+
+QSet<QString> AiAgentService::groupsContainingTool(const QString &toolName,
+                                                   const QList<IAiToolProvider *> &extraProviders)
+{
     QSet<QString> out;
-    const QHash<QString, QSet<QString>> gmap = mergedToolGroupsMap(AiHostRegistry::globalToolProviders());
+    const QHash<QString, QSet<QString>> gmap = toolGroupsMap(extraProviders);
     for (auto it = gmap.constBegin(); it != gmap.constEnd(); ++it) {
         if (it.value().contains(toolName)) out.insert(it.key());
     }
@@ -2771,12 +2795,14 @@ QJsonArray AiAgentService::openAiToolDefinitionsForGroups(bool compact, const QS
         const QJsonObject def = val.toObject();
         const QString name = def.value("name").toString();
         if (!allowed.contains(name)) continue;
-        if (name != QLatin1String("enable_tool_group") && hiddenTools.contains(name)) continue;
+        const bool isGroupLoader = (name == QLatin1String("enable_tool_group")
+                                    || name == QLatin1String("request_tool_group"));
+        if (!isGroupLoader && hiddenTools.contains(name)) continue;
 
         QJsonObject fn;
         fn.insert("name", name);
         const QString desc = def.value("description").toString();
-        const bool keepFull = (name == QLatin1String("enable_tool_group"));
+        const bool keepFull = isGroupLoader;
         fn.insert("description", (compact && !keepFull) ? shortenCompactDesc(desc, 96) : desc);
         const QJsonObject schema = filterHostDbSchemaFields(def.value("inputSchema").toObject(), hasCustomHost);
         fn.insert("parameters", (compact && !keepFull) ? compactToolSchema(schema, 0) : schema);
@@ -3685,17 +3711,65 @@ QString AiToolLoopGuard::canonicalJsonCompact(const QJsonValue &val)
     }
 }
 
+static QString normalizeGuardFileKey(const QJsonObject &normalizedArgs)
+{
+    for (const QLatin1String key : {
+             QLatin1String("file_path"),
+             QLatin1String("dwg_path"),
+             QLatin1String("path"),
+             QLatin1String("input_path"),
+             QLatin1String("output_path")}) {
+        const QString v = normalizedArgs.value(key).toString().trimmed();
+        if (!v.isEmpty()) {
+            return QDir::cleanPath(v).toLower();
+        }
+    }
+    return QStringLiteral("__global__");
+}
+
+static QString computeLoopGuardErrorSignature(const QString &toolName,
+                                              const QJsonObject &toolResult)
+{
+    QString code = toolResult.value(QStringLiteral("denial_code")).toString().trimmed().toLower();
+    if (code.isEmpty()) {
+        code = toolResult.value(QStringLiteral("error_code")).toString().trimmed().toLower();
+    }
+    QString err = toolResult.value(QStringLiteral("error")).toString().trimmed().toLower();
+    if (err.isEmpty()) {
+        err = toolResult.value(QStringLiteral("result")).toObject().value(QStringLiteral("error")).toString().trimmed().toLower();
+    }
+    // Strip volatile hex handles, numbers, and whitespace noise so truly identical error classes match
+    err.replace(QRegularExpression(QStringLiteral("\\b0x[0-9a-f]+\\b")), QStringLiteral("<hex>"));
+    err.replace(QRegularExpression(QStringLiteral("\\b\\d+(\\.\\d+)?\\b")), QStringLiteral("<num>"));
+    err.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral(" "));
+    if (err.size() > 120) err = err.left(120);
+    return toolName + QLatin1Char('|') + code + QLatin1Char('|') + err;
+}
+
+static bool isDwgMutatingGuardTool(const QString &toolName)
+{
+    return toolName == QLatin1String("modify_dwg_geometry")
+        || toolName == QLatin1String("replace_dwg_text")
+        || toolName == QLatin1String("edit_dwg_attributes")
+        || toolName == QLatin1String("fix_dwg_layers")
+        || toolName == QLatin1String("audit_purge_dwg")
+        || toolName == QLatin1String("manage_dwg_layer_state")
+        || toolName == QLatin1String("run_autocad_script");
+}
+
 void AiToolLoopGuard::reset()
 {
     mExactCallCounts.clear();
     mLastToolName.clear();
     mConsecutiveErrorsOnTool = 0;
+    mConsecutiveAnyErrorsOnTool = 0;
+    mLastErrorSignature.clear();
     mConsecutiveNoOpsOnTool = 0;
     mHighScoreBuiltDwgs.clear();
     mBuildDwgLogicalCounts.clear();
     mHighScoreRebuildsAfterPass.clear();
     mTotalBuildDwgCalls = 0;
-    mSpatialQueriesSinceLastEdit = 0;
+    mSpatialQueriesByFile.clear();
 }
 
 AiLoopGuardDecision AiToolLoopGuard::checkBeforeExecute(const QString &toolName, const QJsonObject &normalizedArgs)
@@ -3710,11 +3784,12 @@ AiLoopGuardDecision AiToolLoopGuard::checkBeforeExecute(const QString &toolName,
     const QString argsPreview = canonicalArgs.size() <= 300
         ? canonicalArgs
         : (canonicalArgs.left(300) + QStringLiteral("… (+%1 симв.)").arg(canonicalArgs.size() - 300));
-    const int count = mExactCallCounts.value(sig, 0) + 1;
-    mExactCallCounts.insert(sig, count);
+    const int prevCount = mExactCallCounts.value(sig, 0);
+    const int count = prevCount + 1;
     dec.repeatCount = count;
 
     if (count >= 3) {
+        mExactCallCounts.insert(sig, count);
         dec.action = AiLoopGuardAction::BlockLoop;
         dec.hint = QStringLiteral(
             "⛔ LOOP BREAKER: инструмент «%1» вызван %2 раза с одинаковыми параметрами (%3). "
@@ -3723,12 +3798,13 @@ AiLoopGuardDecision AiToolLoopGuard::checkBeforeExecute(const QString &toolName,
         return dec;
     }
 
-    if (toolName == mLastToolName && mConsecutiveErrorsOnTool >= 3) {
+    if (toolName == mLastToolName && (mConsecutiveErrorsOnTool >= 3 || mConsecutiveAnyErrorsOnTool >= 6)) {
         dec.action = AiLoopGuardAction::BlockLoop;
+        dec.repeatCount = qMax(mConsecutiveErrorsOnTool, mConsecutiveAnyErrorsOnTool);
         dec.hint = QStringLiteral(
-            "⛔ LOOP BREAKER: инструмент «%1» вернул ошибку %2 раза подряд. "
+            "⛔ LOOP BREAKER: инструмент «%1» вернул ошибку %2 раза подряд без прогресса. "
             "Повторный вызов заблокирован — проверь схему/имена параметров, выбери другой инструмент или сообщи пользователю о проблеме.")
-            .arg(toolName).arg(mConsecutiveErrorsOnTool);
+            .arg(toolName).arg(dec.repeatCount);
         return dec;
     }
 
@@ -3742,6 +3818,7 @@ AiLoopGuardDecision AiToolLoopGuard::checkBeforeExecute(const QString &toolName,
     }
 
     if (count == 2) {
+        mExactCallCounts.insert(sig, count);
         dec.action = AiLoopGuardAction::WarnRepeat;
         dec.hint = QStringLiteral(
             "⚠️ LOOP BREAKER: инструмент «%1» уже вызывался в этом ходе с точно такими же параметрами (%2). "
@@ -3750,9 +3827,21 @@ AiLoopGuardDecision AiToolLoopGuard::checkBeforeExecute(const QString &toolName,
         return dec;
     }
 
+    const QString fileKey = normalizeGuardFileKey(normalizedArgs);
+
     if (toolName == QLatin1String("build_dwg_drawing")) {
         ++mTotalBuildDwgCalls;
-        mSpatialQueriesSinceLastEdit = 0;
+        if (fileKey == QLatin1String("__global__")) {
+            mSpatialQueriesByFile.clear();
+        } else {
+            for (auto it = mSpatialQueriesByFile.begin(); it != mSpatialQueriesByFile.end(); ) {
+                if (it.key() == fileKey || it.key().startsWith(fileKey + QLatin1Char('|'))) {
+                    it = mSpatialQueriesByFile.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
         const QString outPath = QDir::cleanPath(normalizedArgs.value(QStringLiteral("output_path")).toString().trimmed()).toLower();
         const QString logicalKey = buildDwgLogicalKey(normalizedArgs);
         const QString semanticKey = buildDwgSemanticKey(normalizedArgs);
@@ -3775,6 +3864,7 @@ AiLoopGuardDecision AiToolLoopGuard::checkBeforeExecute(const QString &toolName,
                     .arg(buildCount);
                 return dec;
             }
+            mExactCallCounts.insert(sig, count);
             dec.action = AiLoopGuardAction::WarnRepeat;
             dec.hint = QStringLiteral(
                 "⚠️ Чертёж «%1» уже успешно построен с высокой оценкой (≥85/100, 0 коллизий на листе). "
@@ -3792,6 +3882,7 @@ AiLoopGuardDecision AiToolLoopGuard::checkBeforeExecute(const QString &toolName,
             return dec;
         }
         if (mTotalBuildDwgCalls == 12) {
+            mExactCallCounts.insert(sig, count);
             dec.action = AiLoopGuardAction::WarnRepeat;
             dec.repeatCount = mTotalBuildDwgCalls;
             dec.hint = QStringLiteral(
@@ -3800,29 +3891,48 @@ AiLoopGuardDecision AiToolLoopGuard::checkBeforeExecute(const QString &toolName,
                 .arg(mTotalBuildDwgCalls).arg(buildCount);
             return dec;
         }
-    } else if (toolName == QLatin1String("modify_dwg_geometry")) {
-        mSpatialQueriesSinceLastEdit = 0;
+    } else if (isDwgMutatingGuardTool(toolName)) {
+        if (fileKey == QLatin1String("__global__")) {
+            mSpatialQueriesByFile.clear();
+        } else {
+            for (auto it = mSpatialQueriesByFile.begin(); it != mSpatialQueriesByFile.end(); ) {
+                if (it.key() == fileKey || it.key().startsWith(fileKey + QLatin1Char('|'))) {
+                    it = mSpatialQueriesByFile.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
     } else if (toolName == QLatin1String("query_dwg_spatial") || toolName == QLatin1String("audit_dwg")) {
-        ++mSpatialQueriesSinceLastEdit;
-        if (mSpatialQueriesSinceLastEdit >= 7) {
+        QString spatialKey = fileKey;
+        if (toolName == QLatin1String("audit_dwg")) {
+            const QString mode = normalizedArgs.value(QStringLiteral("mode")).toString().trimmed().toLower();
+            spatialKey = fileKey + QLatin1Char('|') + mode;
+        }
+        const int sqCount = mSpatialQueriesByFile.value(spatialKey, 0) + 1;
+        mSpatialQueriesByFile.insert(spatialKey, sqCount);
+        if (sqCount >= 7) {
             dec.action = AiLoopGuardAction::BlockLoop;
-            dec.repeatCount = mSpatialQueriesSinceLastEdit;
+            dec.repeatCount = sqCount;
             dec.hint = QStringLiteral(
-                "⛔ LOOP BREAKER: выполнено %1 проверок query_dwg_spatial/audit_dwg подряд без правки геометрии. "
+                "⛔ LOOP BREAKER: выполнено %1 проверок %2 подряд по одному файлу без правки геометрии. "
                 "Останови поиск пересечений: используй точные handles и bbox из quality_report.top_issues[] либо переходи к итоговому ответу.")
-                .arg(mSpatialQueriesSinceLastEdit);
+                .arg(sqCount).arg(toolName);
             return dec;
         }
-        if (mSpatialQueriesSinceLastEdit == 5) {
+        if (sqCount == 5) {
+            mExactCallCounts.insert(sig, count);
             dec.action = AiLoopGuardAction::WarnRepeat;
-            dec.repeatCount = mSpatialQueriesSinceLastEdit;
+            dec.repeatCount = sqCount;
             dec.hint = QStringLiteral(
-                "⚠️ Уже 5 проверок query_dwg_spatial/audit_dwg без единой правки. "
-                "Не сканируй модель вслепую — бери готовые handles и bbox из quality_report.top_issues[] и сразу правь через modify_dwg_geometry.");
+                "⚠️ Уже 5 проверок %1 по этому файлу без единой правки. "
+                "Не сканируй модель вслепую — бери готовые handles и bbox из quality_report.top_issues[] и сразу правь через modify_dwg_geometry.")
+                .arg(toolName);
             return dec;
         }
     }
 
+    mExactCallCounts.insert(sig, count);
     return dec;
 }
 
@@ -3838,25 +3948,40 @@ QString AiToolLoopGuard::recordResult(const QString &toolName, const QJsonObject
     const bool isDiagnosticScript = (toolName == QLatin1String("modify_dwg_geometry") && hasScriptLog);
     const bool noOp = ok && resObj.value("no_effective_changes").toBool(false) && !isDiagnosticScript;
 
-    if (toolName != mLastToolName) {
-        mLastToolName = toolName;
-        mConsecutiveErrorsOnTool = 0;
-        mConsecutiveNoOpsOnTool = 0;
-    }
-
     if (!ok) {
-        ++mConsecutiveErrorsOnTool;
+        const QString errSig = computeLoopGuardErrorSignature(toolName, toolResult);
         mConsecutiveNoOpsOnTool = 0;
+        if (toolName != mLastToolName) {
+            mLastToolName = toolName;
+            mLastErrorSignature = errSig;
+            mConsecutiveErrorsOnTool = 1;
+            mConsecutiveAnyErrorsOnTool = 1;
+        } else {
+            ++mConsecutiveAnyErrorsOnTool;
+            if (errSig == mLastErrorSignature) {
+                ++mConsecutiveErrorsOnTool;
+            } else {
+                // Distinct validation/runtime error means the agent adjusted its call.
+                mLastErrorSignature = errSig;
+                mConsecutiveErrorsOnTool = 1;
+            }
+        }
         if (mConsecutiveErrorsOnTool == 2) {
             return QStringLiteral(
-                "⚠️ LOOP BREAKER: инструмент «%1» вернул ошибку 2 раза подряд. "
+                "⚠️ LOOP BREAKER: инструмент «%1» вернул ту же самую ошибку 2 раза подряд. "
                 "Внимательно прочитай текст ошибки и исправь имена/формат параметров перед следующей попыткой, иначе 3-й повтор будет заблокирован!")
                 .arg(toolName);
         }
         return {};
     }
 
+    if (toolName != mLastToolName) {
+        mLastToolName = toolName;
+        mConsecutiveNoOpsOnTool = 0;
+    }
     mConsecutiveErrorsOnTool = 0;
+    mConsecutiveAnyErrorsOnTool = 0;
+    mLastErrorSignature.clear();
     if (noOp) {
         ++mConsecutiveNoOpsOnTool;
         if (mConsecutiveNoOpsOnTool == 2) {

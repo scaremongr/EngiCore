@@ -52,7 +52,9 @@ private:
     QHash<QString, int> mBuildDwgLogicalCounts;
     QHash<QString, int> mHighScoreRebuildsAfterPass;
     int mTotalBuildDwgCalls = 0;
-    int mSpatialQueriesSinceLastEdit = 0;
+    QHash<QString, int> mSpatialQueriesByFile;
+    QString mLastErrorSignature;
+    int mConsecutiveAnyErrorsOnTool = 0;
 };
 
 enum class AiToolScope {
@@ -120,9 +122,13 @@ public:
 
     static QStringList allToolGroupIds();
     static QString toolGroupDescription(const QString &groupId);
+    static QSet<QString> progressiveCoreToolNames(const QList<IAiToolProvider *> &extraProviders = {});
+    static QHash<QString, QSet<QString>> toolGroupsMap(const QList<IAiToolProvider *> &extraProviders = {});
     static QSet<QString> detectToolGroupsForContext(const QString &userMessage,
                                                     const QStringList &attachedExtensions = QStringList());
     static QSet<QString> groupsContainingTool(const QString &toolName);
+    static QSet<QString> groupsContainingTool(const QString &toolName,
+                                              const QList<IAiToolProvider *> &extraProviders);
 
     /// Result of validating top-level argument keys against a tool's schema properties.
     struct AiUnknownArgsValidation {

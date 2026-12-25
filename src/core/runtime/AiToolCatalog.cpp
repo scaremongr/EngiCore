@@ -48,50 +48,19 @@ void AiToolCatalog::refreshFromService()
     if (mService) {
         mProviders = mService->activeToolProviders();
         mDefinitions = mService->toolDefinitions();
-        mCoreTools = QSet<QString>{
-            QStringLiteral("enable_tool_group"),
-            QStringLiteral("get_context"),
-            QStringLiteral("get_domain_guide"),
-            QStringLiteral("read_document_content"),
-            QStringLiteral("inspect_document_images"),
-            QStringLiteral("inspect_word_structure"),
-            QStringLiteral("inspect_excel_structure"),
-            QStringLiteral("inspect_dwg"),
-            QStringLiteral("engineering_calc"),
-            QStringLiteral("run_engineering_calc"),
-            QStringLiteral("ask_user_options"),
-            QStringLiteral("web_search"),
-            QStringLiteral("search_web_images"),
-            QStringLiteral("fetch_web_page")
-        };
-        for (IAiToolProvider *p : mProviders) {
-            if (!p) continue;
-            for (const QString &t : p->coreToolNames()) {
-                mCoreTools.insert(t);
-            }
-        }
-        const QStringList gIds = AiAgentService::allToolGroupIds();
-        for (const QString &gid : gIds) {
-            Q_UNUSED(gid);
-        }
     } else {
         mDefinitions = AiAgentService::coreToolDefinitions();
     }
+    mCoreTools = AiAgentService::progressiveCoreToolNames(mProviders);
+    mGroups = AiAgentService::toolGroupsMap(mProviders);
 
     for (const QJsonValue &v : mDefinitions) {
         const QJsonObject def = v.toObject();
         const QString name = def.value(QStringLiteral("name")).toString();
         if (name.isEmpty()) continue;
         mDefByName.insert(name, def);
-        for (const QString &gid : AiAgentService::groupsContainingTool(name)) {
+        for (const QString &gid : AiAgentService::groupsContainingTool(name, mProviders)) {
             mGroups[gid].insert(name);
-        }
-    }
-    for (IAiToolProvider *p : mProviders) {
-        if (!p) continue;
-        const QHash<QString, QSet<QString>> pg = p->toolGroups();
-        for (auto it = pg.constBegin(); it != pg.constEnd(); ++it) {
-            mGroups[it.key()].unite(it.value());
         }
     }
 }
@@ -104,6 +73,22 @@ bool AiToolCatalog::hasTool(const QString &toolName) const
 QJsonObject AiToolCatalog::definitionFor(const QString &toolName) const
 {
     return mDefByName.value(toolName);
+}
+
+QStringList AiToolCatalog::groupsForTool(const QString &toolName) const
+{
+    QStringList out;
+    for (auto it = mGroups.constBegin(); it != mGroups.constEnd(); ++it) {
+        if (it.key() == QLatin1String("dwg_editing")) continue; // alias of dwg_edit
+        if (it.value().contains(toolName)) {
+            out.append(it.key());
+        }
+    }
+    if (out.isEmpty() && mGroups.value(QStringLiteral("dwg_editing")).contains(toolName)) {
+        out.append(QStringLiteral("dwg_edit"));
+    }
+    out.sort();
+    return out;
 }
 
 QSet<QString> AiToolCatalog::detectGroups(const QString &userMessage,
@@ -192,9 +177,14 @@ AiToolCatalogValidation AiToolCatalog::validateInvocation(const QString &toolNam
     if (!isToolActive(toolName, scope, activeGroups)) {
         res.ok = false;
         res.denialCode = QStringLiteral("tool_not_active_in_run");
+        res.suggestedGroups = groupsForTool(toolName);
+        const QString groupsHint = res.suggestedGroups.isEmpty()
+            ? QStringLiteral("вызовите enable_tool_group / request_tool_group")
+            : QStringLiteral("вызовите enable_tool_group / request_tool_group с groups=[\"%1\"]")
+                  .arg(res.suggestedGroups.join(QStringLiteral("\", \"")));
         res.error = QStringLiteral(
-            "Инструмент '%1' не активирован в текущем наборе групп запуска (сначала вызовите enable_tool_group).")
-            .arg(toolName);
+            "Инструмент '%1' не активирован в текущем наборе групп запуска (%2).")
+            .arg(toolName, groupsHint);
         return res;
     }
 

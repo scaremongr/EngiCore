@@ -20,6 +20,7 @@
 #include <memory>
 
 class QTimer;
+class AiAgentRunner;
 
 struct AiEvalCheckResult {
     QString name;
@@ -293,9 +294,13 @@ signals:
 private:
     void schedulePacedAction(int delayMs, const std::function<void()> &action);
     void startNextCase();
+    void startNextCaseWithCoreRunner(const AiEvalCaseSpec &spec, const QString &sysPrompt);
     void sendCurrentTurnToLlm();
     void onLlmFinished(const AiLlmResponse &resp);
     void executeSandboxToolCalls(const QList<AiToolCall> &calls, const QString &assistantText);
+    void captureEvalArtifactsFromResult(const QString &toolName,
+                                        const QJsonObject &effectiveArgs,
+                                        const QJsonObject &ro);
     void finishCurrentCase(const QString &fatalError = QString());
     void finishEntireSuite();
     QJsonArray currentCaseTools() const;
@@ -341,8 +346,11 @@ private:
     bool mForceLowReasoningNextStep = false;
     QHash<QString, AiEvalCustomCaseSpec> mCustomCasesById;
     QList<int> mQueueRepeatIndices;
-    bool mUseCoreAgentRunner = false;
+    bool mUseCoreAgentRunner = true;
+    bool mCoreRunnerOwnsLlmClient = false;
     std::shared_ptr<IAiModelTransport> mCustomTransport;
+    std::shared_ptr<AiAgentRunner> mActiveCaseRunner;
+    std::shared_ptr<int> mRunnerObserverLifetime;
 };
 
 Q_DECLARE_METATYPE(AiEvalToolTrace)

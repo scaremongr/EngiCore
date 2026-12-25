@@ -517,6 +517,7 @@ AiEvalEngine::AiEvalEngine(AiAgentService *service, QObject *parent)
     });
     connect(mLlmClient, &AiLlmClient::retryScheduled, this,
             [this](int attempt, int maxAttempts, int delayMs, int statusCode, const QString & /*reason*/) {
+        if (mCoreRunnerOwnsLlmClient) return;
         if (!mRunning || mStopRequested || mCurrentIndex < 0) return;
         if (statusCode == 429) {
             mAdaptiveStepDelayMs = qMax(mAdaptiveStepDelayMs, 2500);
@@ -531,6 +532,7 @@ AiEvalEngine::AiEvalEngine(AiAgentService *service, QObject *parent)
                 .arg(maxAttempts));
     });
     connect(mLlmClient, &AiLlmClient::streamDelta, this, [this](const QString &chunk) {
+        if (mCoreRunnerOwnsLlmClient) return;
         if (!mRunning || mStopRequested || chunk.isEmpty()) return;
         if (mStepFirstTokenMs < 0 && mStepStartTime.isValid()) {
             mStepFirstTokenMs = qMax<qint64>(0, mStepStartTime.msecsTo(QDateTime::currentDateTime()));
@@ -539,6 +541,7 @@ AiEvalEngine::AiEvalEngine(AiAgentService *service, QObject *parent)
         emit caseStreamDelta(mCurrentIndex, chunk, false);
     });
     connect(mLlmClient, &AiLlmClient::streamToolCallStarted, this, [this](const QString &toolName) {
+        if (mCoreRunnerOwnsLlmClient) return;
         if (!mRunning || mStopRequested) return;
         if (mStepFirstTokenMs < 0 && mStepStartTime.isValid()) {
             mStepFirstTokenMs = qMax<qint64>(0, mStepStartTime.msecsTo(QDateTime::currentDateTime()));
@@ -550,6 +553,7 @@ AiEvalEngine::AiEvalEngine(AiAgentService *service, QObject *parent)
         }
     });
     connect(mLlmClient, &AiLlmClient::streamReasoningDelta, this, [this](const QString &chunk) {
+        if (mCoreRunnerOwnsLlmClient) return;
         if (!mRunning || mStopRequested || chunk.isEmpty() || mStepLoopAborted) return;
         if (mStepFirstTokenMs < 0 && mStepStartTime.isValid()) {
             mStepFirstTokenMs = qMax<qint64>(0, mStepStartTime.msecsTo(QDateTime::currentDateTime()));
@@ -5445,7 +5449,8 @@ void AiEvalEngine::startSuite(const AiEvalRunConfig &cfg)
         }
     }
     mSuite.executionMode = cfg.executionMode.trimmed().isEmpty() ? QStringLiteral("live_model") : cfg.executionMode.trimmed();
-    if (mLlmClient && mLlmClient->hasChatTransportOverride() && mSuite.executionMode == QLatin1String("live_model")) {
+    if (((mLlmClient && mLlmClient->hasChatTransportOverride()) || (mCustomTransport && mCustomTransport->isOffline()))
+        && mSuite.executionMode == QLatin1String("live_model")) {
         mSuite.executionMode = QStringLiteral("recorded_replay");
     }
 
@@ -5519,6 +5524,12 @@ void AiEvalEngine::stopSuite()
         mPacingTimer->stop();
     }
     mPendingPacedAction = nullptr;
+    mRunnerObserverLifetime.reset();
+    if (mActiveCaseRunner) {
+        mActiveCaseRunner->cancel(mActiveCaseRunner->stateVersion());
+        mActiveCaseRunner.reset();
+    }
+    mCoreRunnerOwnsLlmClient = false;
     if (mLlmClient && mLlmClient->isBusy()) {
         mLlmClient->abort();
     }
@@ -5560,6 +5571,9 @@ void AiEvalEngine::startNextCase()
     mCaseHadMutationAttempt = false;
     mWrapupPending = false;
     mPendingChoiceSummary.clear();
+    mActiveCaseRunner.reset();
+    mRunnerObserverLifetime.reset();
+    mCoreRunnerOwnsLlmClient = false;
 
     mCaseTempDir = std::make_unique<QTemporaryDir>();
     if (!mCaseTempDir->isValid()) {
@@ -5610,11 +5624,550 @@ void AiEvalEngine::startNextCase()
         sysPrompt = AiDomainGuide::assembleSystemPrompt(opts);
     }
 
+    if (mUseCoreAgentRunner && mService) {
+        startNextCaseWithCoreRunner(spec, sysPrompt);
+        return;
+    }
+
     mCaseMessages = QJsonArray{
         QJsonObject{{"role", "system"}, {"content", sysPrompt}}
     };
     mCaseMessages.append(QJsonObject{{"role", "user"}, {"content", turn0Prompt}});
     sendCurrentTurnToLlm();
+}
+
+void AiEvalEngine::captureEvalArtifactsFromResult(const QString &toolName,
+                                                  const QJsonObject &effectiveArgs,
+                                                  const QJsonObject &ro)
+{
+    static const QSet<QString> kReadOnlyInspectTools = {
+        QStringLiteral("read_document_content"),
+        QStringLiteral("inspect_document_images"),
+        QStringLiteral("inspect_word_structure"),
+        QStringLiteral("inspect_excel_structure"),
+        QStringLiteral("inspect_dwg"),
+        QStringLiteral("audit_dwg"),
+        QStringLiteral("audit_excel_formulas"),
+        QStringLiteral("audit_bim_ifc"),
+        QStringLiteral("inspect_pdf_document"),
+        QStringLiteral("read_pdf_pages"),
+        QStringLiteral("inspect_cad_style"),
+        QStringLiteral("inspect_cad_pattern"),
+        QStringLiteral("inspect_step_iges"),
+        QStringLiteral("inspect_dwg_layers"),
+        QStringLiteral("inspect_dwg_blocks"),
+        QStringLiteral("extract_dwg_data")
+    };
+    const bool captureFilePath = !kReadOnlyInspectTools.contains(toolName);
+    const bool noEffectiveOrConflict =
+        AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict(toolName, effectiveArgs, ro);
+    if (!noEffectiveOrConflict) {
+        for (const char *k : {"output_path", "docx_path", "booklet_pdf_path", "file_path",
+                              "pdf_path", "output_pdf", "album_pdf_path", "spec_dwg_path",
+                              "annotated_dwg_path", "output_annotated_dwg", "revcloud_dwg_path",
+                              "output_revcloud_path", "merged_dwg_path", "contact_sheet_png",
+                              "output_xlsx", "report_xlsx_path", "report_docx_path",
+                              "iul_docx_path", "iul_pdf_path", "dwg_path"}) {
+            if (!captureFilePath && qstrcmp(k, "file_path") == 0) continue;
+            const QString p = ro.value(QLatin1String(k)).toString().trimmed();
+            if (!p.isEmpty() && QFileInfo::exists(p) && !mCurrentReport.generatedArtifacts.contains(p)) {
+                mCurrentReport.generatedArtifacts.append(p);
+            }
+        }
+        for (const QJsonValue &iv : ro.value(QStringLiteral("rendered_images")).toArray()) {
+            const QString imgP = iv.toObject().value(QStringLiteral("image_path")).toString().trimmed();
+            if (!imgP.isEmpty() && QFileInfo::exists(imgP) && !mCurrentReport.generatedArtifacts.contains(imgP)) {
+                mCurrentReport.generatedArtifacts.append(imgP);
+            }
+        }
+    }
+}
+
+void AiEvalEngine::startNextCaseWithCoreRunner(const AiEvalCaseSpec &spec, const QString &sysPrompt)
+{
+    class EvalPacedTransport final : public IAiModelTransport
+    {
+    public:
+        EvalPacedTransport(AiEvalEngine *engine, std::shared_ptr<IAiModelTransport> custom)
+            : mEngine(engine), mCustom(std::move(custom))
+        {
+        }
+
+        bool isOffline() const override
+        {
+            if (mCustom) return mCustom->isOffline();
+            return false;
+        }
+
+        void sendRequest(const AiModelRequest &req,
+                         StreamTextFn onStreamDelta,
+                         FinishedFn onFinished) override
+        {
+            if (!mEngine || !mEngine->mRunning || mEngine->mStopRequested) {
+                AiLlmResponse resp;
+                resp.ok = false;
+                resp.error = QStringLiteral("Eval run cancelled.");
+                if (onFinished) onFinished(QStringLiteral("eval_cancelled"), resp);
+                return;
+            }
+            const QDateTime startTime = QDateTime::currentDateTime();
+            auto firstTokenMs = std::make_shared<qint64>(-1);
+            auto reasoningBuf = std::make_shared<QString>();
+            const int turnIdx = mEngine->mCurrentTurn + 1;
+            const int stepIdx = req.turnIndex;
+
+            if (mCustom) {
+                QPointer<AiEvalEngine> eng = mEngine;
+                mCustom->sendRequest(
+                    req,
+                    [eng, startTime, firstTokenMs, onStreamDelta](const QString &chunk) {
+                        if (eng && *firstTokenMs < 0) {
+                            *firstTokenMs = qMax<qint64>(0, startTime.msecsTo(QDateTime::currentDateTime()));
+                        }
+                        if (eng && eng->mRunning && !eng->mStopRequested) {
+                            emit eng->caseStreamDelta(eng->mCurrentIndex, chunk, false);
+                        }
+                        if (onStreamDelta) onStreamDelta(chunk);
+                    },
+                    [eng, startTime, firstTokenMs, turnIdx, stepIdx, onFinished](const QString &rid, const AiLlmResponse &resp) {
+                        if (eng && eng->mRunning && !eng->mStopRequested) {
+                            const qint64 elapsed = qMax<qint64>(0, startTime.msecsTo(QDateTime::currentDateTime()));
+                            AiEvalLlmCallTrace lt;
+                            lt.turnIndex = turnIdx;
+                            lt.stepIndex = stepIdx;
+                            lt.ttftMs = *firstTokenMs;
+                            lt.latencyMs = elapsed;
+                            lt.promptTokens = resp.usage.promptTokens;
+                            lt.completionTokens = resp.usage.completionTokens;
+                            lt.cachedTokens = resp.usage.cachedTokens;
+                            lt.costUsd = resp.usage.costUsd;
+                            lt.reasoningChars = resp.reasoning.size();
+                            lt.reasoningSnippet = resp.reasoning.left(4000);
+                            lt.toolCallsReturned = resp.toolCalls.size();
+                            lt.ok = resp.ok;
+                            lt.errorText = resp.error;
+                            eng->mCurrentReport.llmTrace.append(lt);
+                            eng->mCurrentReport.llmElapsedMs += elapsed;
+                            eng->mCurrentReport.promptTokens += resp.usage.promptTokens;
+                            eng->mCurrentReport.completionTokens += resp.usage.completionTokens;
+                            eng->mCurrentReport.cachedTokens += resp.usage.cachedTokens;
+                            if (resp.usage.costUsd >= 0.0) {
+                                eng->mCurrentReport.costUsd = (eng->mCurrentReport.costUsd < 0.0 ? 0.0 : eng->mCurrentReport.costUsd) + resp.usage.costUsd;
+                            }
+                            eng->mCurrentReport.reasoningChars += resp.reasoning.size();
+                            emit eng->caseLlmTurnFinished(eng->mCurrentIndex, lt, resp.content);
+                        }
+                        if (onFinished) onFinished(rid, resp);
+                    });
+                return;
+            }
+
+            AiLlmClient *client = mEngine->mLlmClient;
+            if (!client) {
+                AiLlmResponse resp;
+                resp.ok = false;
+                resp.error = QStringLiteral("AiLlmClient unavailable.");
+                if (onFinished) onFinished(QString(), resp);
+                return;
+            }
+
+            QPointer<AiEvalEngine> eng = mEngine;
+            auto dispatchLive = [eng, client, req, onStreamDelta, onFinished, startTime, firstTokenMs, reasoningBuf, turnIdx, stepIdx]() {
+                if (!eng || !eng->mRunning || eng->mStopRequested) {
+                    AiLlmResponse resp;
+                    resp.ok = false;
+                    resp.error = QStringLiteral("Eval run cancelled.");
+                    if (onFinished) onFinished(QStringLiteral("eval_cancelled"), resp);
+                    return;
+                }
+                eng->mCoreRunnerOwnsLlmClient = true;
+                auto deltaConn = QObject::connect(
+                    client, &AiLlmClient::streamDelta, eng.data(),
+                    [eng, startTime, firstTokenMs, onStreamDelta](const QString &chunk) {
+                        if (!eng || !eng->mCoreRunnerOwnsLlmClient || !eng->mRunning || eng->mStopRequested) return;
+                        if (*firstTokenMs < 0) *firstTokenMs = qMax<qint64>(0, startTime.msecsTo(QDateTime::currentDateTime()));
+                        emit eng->caseStreamDelta(eng->mCurrentIndex, chunk, false);
+                        if (onStreamDelta) onStreamDelta(chunk);
+                    });
+                auto reasonConn = QObject::connect(
+                    client, &AiLlmClient::streamReasoningDelta, eng.data(),
+                    [eng, startTime, firstTokenMs, reasoningBuf, cb = req.onReasoningDelta](const QString &chunk) {
+                        if (!eng || !eng->mCoreRunnerOwnsLlmClient || !eng->mRunning || eng->mStopRequested) return;
+                        if (*firstTokenMs < 0) *firstTokenMs = qMax<qint64>(0, startTime.msecsTo(QDateTime::currentDateTime()));
+                        reasoningBuf->append(chunk);
+                        emit eng->caseStreamDelta(eng->mCurrentIndex, chunk, true);
+                        if (cb) cb(chunk);
+                    });
+                auto toolConn = QObject::connect(
+                    client, &AiLlmClient::streamToolCallStarted, eng.data(),
+                    [eng, startTime, firstTokenMs, turnIdx, stepIdx, cb = req.onToolCallStarted](const QString &toolName) {
+                        if (!eng || !eng->mCoreRunnerOwnsLlmClient || !eng->mRunning || eng->mStopRequested) return;
+                        if (*firstTokenMs < 0) *firstTokenMs = qMax<qint64>(0, startTime.msecsTo(QDateTime::currentDateTime()));
+                        if (!toolName.isEmpty()) {
+                            emit eng->caseStepProgress(eng->mCurrentIndex,
+                                QStringLiteral("Ход %1, шаг %2 — подготовка %3…").arg(turnIdx).arg(stepIdx).arg(toolName));
+                        }
+                        if (cb) cb(toolName);
+                    });
+                auto retryConn = QObject::connect(
+                    client, &AiLlmClient::retryScheduled, eng.data(),
+                    [eng](int attempt, int maxAttempts, int delayMs, int statusCode, const QString &) {
+                        if (!eng || !eng->mCoreRunnerOwnsLlmClient || !eng->mRunning || eng->mStopRequested) return;
+                        if (statusCode == 429) eng->mAdaptiveStepDelayMs = qMax(eng->mAdaptiveStepDelayMs, 2500);
+                        const double sec = qMax(1.0, delayMs / 1000.0);
+                        emit eng->caseStepProgress(
+                            eng->mCurrentIndex,
+                            QStringLiteral("HTTP %1 — пауза %2 с, повтор %3/%4…")
+                                .arg(statusCode).arg(QString::number(sec, 'f', sec < 10.0 ? 1 : 0))
+                                .arg(attempt).arg(maxAttempts));
+                    });
+                auto finishConn = std::make_shared<QMetaObject::Connection>();
+                *finishConn = QObject::connect(
+                    client, &AiLlmClient::chatFinished, eng.data(),
+                    [eng, finishConn, deltaConn, reasonConn, toolConn, retryConn, onFinished,
+                     startTime, firstTokenMs, reasoningBuf, turnIdx, stepIdx, reqId = req.requestId](const AiLlmResponse &resp) {
+                        QObject::disconnect(deltaConn);
+                        QObject::disconnect(reasonConn);
+                        QObject::disconnect(toolConn);
+                        QObject::disconnect(retryConn);
+                        QObject::disconnect(*finishConn);
+                        if (eng) {
+                            eng->mCoreRunnerOwnsLlmClient = false;
+                            if (eng->mRunning && !eng->mStopRequested) {
+                                const qint64 elapsed = qMax<qint64>(0, startTime.msecsTo(QDateTime::currentDateTime()));
+                                AiEvalLlmCallTrace lt;
+                                lt.turnIndex = turnIdx;
+                                lt.stepIndex = stepIdx;
+                                lt.ttftMs = *firstTokenMs;
+                                lt.latencyMs = elapsed;
+                                lt.promptTokens = resp.usage.promptTokens;
+                                lt.completionTokens = resp.usage.completionTokens;
+                                lt.cachedTokens = resp.usage.cachedTokens;
+                                lt.costUsd = resp.usage.costUsd;
+                                lt.reasoningChars = qMax(reasoningBuf->size(), resp.reasoning.size());
+                                lt.reasoningSnippet = (resp.reasoning.isEmpty() ? *reasoningBuf : resp.reasoning).left(4000);
+                                lt.toolCallsReturned = resp.toolCalls.size();
+                                lt.ok = resp.ok;
+                                lt.errorText = resp.error;
+                                eng->mCurrentReport.llmTrace.append(lt);
+                                eng->mCurrentReport.llmElapsedMs += elapsed;
+                                eng->mCurrentReport.promptTokens += resp.usage.promptTokens;
+                                eng->mCurrentReport.completionTokens += resp.usage.completionTokens;
+                                eng->mCurrentReport.cachedTokens += resp.usage.cachedTokens;
+                                if (resp.usage.costUsd >= 0.0) {
+                                    eng->mCurrentReport.costUsd = (eng->mCurrentReport.costUsd < 0.0 ? 0.0 : eng->mCurrentReport.costUsd) + resp.usage.costUsd;
+                                }
+                                eng->mCurrentReport.reasoningChars += lt.reasoningChars;
+                                emit eng->caseLlmTurnFinished(eng->mCurrentIndex, lt, resp.content);
+                            }
+                        }
+                        const QString rid = QStringLiteral("eval_") + (reqId.isEmpty()
+                            ? QUuid::createUuid().toString(QUuid::Id128).left(12)
+                            : reqId);
+                        if (onFinished) onFinished(rid, resp);
+                    });
+
+                client->sendChat(req.profile, req.messages, req.tools, req.options);
+            };
+
+            if (mEngine->mAdaptiveStepDelayMs > 0 && !client->hasChatTransportOverride()) {
+                mEngine->schedulePacedAction(mEngine->mAdaptiveStepDelayMs, dispatchLive);
+            } else {
+                dispatchLive();
+            }
+        }
+
+        void cancel() override
+        {
+            if (mCustom) {
+                mCustom->cancel();
+                return;
+            }
+            if (mEngine) {
+                mEngine->mCoreRunnerOwnsLlmClient = false;
+                if (mEngine->mLlmClient) {
+                    mEngine->mLlmClient->abort();
+                }
+            }
+        }
+
+    private:
+        QPointer<AiEvalEngine> mEngine;
+        std::shared_ptr<IAiModelTransport> mCustom;
+    };
+
+    const AiToolExecutionContext evalCtx = AiToolExecutionContext::makeEvalSandbox(QStringLiteral("eval"));
+    const AiRunContext runCtx = AiRunContext::create(
+        QStringLiteral("eval"), evalCtx, QStringLiteral("eval_sandbox"), QStringLiteral("eval"), QStringLiteral("eval"));
+
+    const QString ext0 = mCaseTurnAttachExts.value(0);
+    AiAgentRunnerConfig rCfg;
+    rCfg.profile = mConfig.profile;
+    rCfg.systemPrompt = sysPrompt;
+    rCfg.toolScope = mConfig.toolScope;
+    rCfg.compactTools = mConfig.compactTools;
+    rCfg.reasoningEffort = mConfig.reasoningEffort;
+    rCfg.maxSteps = spec.maxSteps;
+    rCfg.attachedExtensions = ext0.isEmpty() ? QStringList{} : QStringList{ext0};
+    rCfg.readOnlyAttachments = false;
+    rCfg.initialActiveGroups = mCaseActiveGroups;
+    rCfg.enableParallelReads = false;
+    rCfg.enableStreaming = mConfig.enableStreaming;
+    rCfg.enablePromptCaching = true;
+    rCfg.maxOutputTokens = mConfig.profile.maxOutputTokens;
+    rCfg.maxDegenerateRetries = 0;
+    rCfg.autoActivateToolGroups = true;
+    rCfg.attachVisionImages = true;
+    rCfg.maxVisionImagesPerTurn = 2;
+    rCfg.maxMalformedJsonRepairTurns = 2;
+    rCfg.maxCotLoopRecoveries = 1;
+    rCfg.maxVerificationCorrectiveTurns = 0;
+    rCfg.allowStepLimitWrapup = true;
+
+    QPointer<AiEvalEngine> self(this);
+    AiAgentRunnerDeps deps;
+    deps.toolService = mService;
+    deps.transport = std::make_shared<EvalPacedTransport>(this, mCustomTransport);
+    deps.loopGuard = &mCaseLoopGuard;
+    deps.toolInterceptor = [self](const QString &toolName, const QJsonObject &normArgs, const AiRunContext &) -> AiToolInterceptOutcome {
+        AiToolInterceptOutcome out;
+        if (!self) return out;
+        const bool isMockedWebCase =
+            (self->mCurrentReport.caseId == QLatin1String("web_normative_check_nda_guard") &&
+             (toolName == QLatin1String("web_search") || toolName == QLatin1String("fetch_web_page")));
+        if (isToolBlockedInEvalSandbox(toolName)) {
+            out.handled = true;
+            out.blockedBySandbox = true;
+            out.syntheticResult = QJsonObject{
+                {"ok", false},
+                {"error", QStringLiteral("Заблокировано песочницей Eval: инструмент «%1» изменяет боевую БД и отключён в тесте.").arg(toolName)}
+            };
+            return out;
+        }
+        if (isDbReadToolMockedInEvalSandbox(toolName) || isMockedWebCase) {
+            out.handled = true;
+            out.blockedBySandbox = !isMockedWebCase;
+            out.syntheticResult = sandboxMockForDbReadTool(toolName, self->mCurrentReport.caseId, normArgs);
+            return out;
+        }
+        QJsonObject effectiveArgs = normArgs;
+        if (self->mCaseTempDir) {
+            const int seq = self->mCurrentReport.toolCallsCount + 1;
+            if (!effectiveArgs.contains(QStringLiteral("output_path"))) {
+                if (toolName == QLatin1String("edit_word_document") || toolName == QLatin1String("review_word_document") ||
+                    toolName == QLatin1String("build_gost_docx") || toolName == QLatin1String("generate_iul_docx") ||
+                    toolName == QLatin1String("build_expertise_response_docx") || toolName == QLatin1String("merge_word_documents")) {
+                    effectiveArgs.insert(QStringLiteral("output_path"), self->mCaseTempDir->filePath(QStringLiteral("eval_out_%1.docx").arg(seq)));
+                } else if (toolName == QLatin1String("edit_excel_document") || toolName == QLatin1String("build_excel_pro") ||
+                           toolName == QLatin1String("merge_excel_specs")) {
+                    effectiveArgs.insert(QStringLiteral("output_path"), self->mCaseTempDir->filePath(QStringLiteral("eval_out_%1.xlsx").arg(seq)));
+                } else if (toolName == QLatin1String("build_dwg_drawing") ||
+                           toolName == QLatin1String("build_dwg_from_twin") ||
+                           toolName == QLatin1String("project_2d_elevations_and_sections") ||
+                           toolName == QLatin1String("modify_dwg_geometry") ||
+                           toolName == QLatin1String("edit_dwg_attributes") ||
+                           toolName == QLatin1String("replace_dwg_text") ||
+                           toolName == QLatin1String("fix_dwg_layers") ||
+                           toolName == QLatin1String("audit_purge_dwg")) {
+                    effectiveArgs.insert(QStringLiteral("output_path"), self->mCaseTempDir->filePath(QStringLiteral("eval_out_%1.dwg").arg(seq)));
+                } else if (toolName == QLatin1String("build_ifc_from_twin")) {
+                    effectiveArgs.insert(QStringLiteral("output_path"), self->mCaseTempDir->filePath(QStringLiteral("eval_out_%1.ifc").arg(seq)));
+                } else if (toolName == QLatin1String("save_project_twin") &&
+                           !effectiveArgs.value(QStringLiteral("get_schema")).toBool(false) &&
+                           !effectiveArgs.contains(QStringLiteral("file_path")) &&
+                           !effectiveArgs.contains(QStringLiteral("folder_path"))) {
+                    effectiveArgs.insert(QStringLiteral("output_path"), self->mCaseTempDir->filePath(QStringLiteral("00_Brief/project_twin.json")));
+                }
+            }
+            if (toolName == QLatin1String("publish_dwg_album") && !effectiveArgs.contains(QStringLiteral("output_pdf"))) {
+                effectiveArgs.insert(QStringLiteral("output_pdf"), self->mCaseTempDir->filePath(QStringLiteral("eval_album_%1.pdf").arg(seq)));
+            } else if (toolName == QLatin1String("extract_dwg_boq") && effectiveArgs.value(QStringLiteral("generate_spec_dwg")).toBool() && !effectiveArgs.contains(QStringLiteral("output_spec_dwg"))) {
+                effectiveArgs.insert(QStringLiteral("output_spec_dwg"), self->mCaseTempDir->filePath(QStringLiteral("eval_spec_%1.dwg").arg(seq)));
+            } else if (toolName == QLatin1String("analyze_mep_network") && effectiveArgs.value(QStringLiteral("annotate_dwg")).toBool() && !effectiveArgs.contains(QStringLiteral("output_annotated_dwg"))) {
+                effectiveArgs.insert(QStringLiteral("output_annotated_dwg"), self->mCaseTempDir->filePath(QStringLiteral("eval_mep_%1.dwg").arg(seq)));
+            } else if (toolName == QLatin1String("diff_dwg_drawings") && effectiveArgs.value(QStringLiteral("add_revision_clouds")).toBool() && !effectiveArgs.contains(QStringLiteral("output_revcloud_path"))) {
+                effectiveArgs.insert(QStringLiteral("output_revcloud_path"), self->mCaseTempDir->filePath(QStringLiteral("eval_revcloud_%1.dwg").arg(seq)));
+            } else if (toolName == QLatin1String("extract_ifc_boq") && !effectiveArgs.contains(QStringLiteral("output_xlsx")) && !effectiveArgs.contains(QStringLiteral("output_path"))) {
+                effectiveArgs.insert(QStringLiteral("output_xlsx"), self->mCaseTempDir->filePath(QStringLiteral("eval_ifc_boq_%1.xlsx").arg(seq)));
+            } else if (toolName == QLatin1String("convert_cad_bim") && !effectiveArgs.contains(QStringLiteral("output_path"))) {
+                effectiveArgs.insert(QStringLiteral("output_path"), self->mCaseTempDir->filePath(QStringLiteral("eval_conv_%1.dwg").arg(seq)));
+            } else if (toolName == QLatin1String("coordinate_project_drawings") && effectiveArgs.value(QStringLiteral("save_merged_dwg")).toBool() && !effectiveArgs.contains(QStringLiteral("output_merged_dwg"))) {
+                effectiveArgs.insert(QStringLiteral("output_merged_dwg"), self->mCaseTempDir->filePath(QStringLiteral("eval_coord_%1.dwg").arg(seq)));
+            } else if (toolName == QLatin1String("merge_pdf_files") && !effectiveArgs.contains(QStringLiteral("output_path"))) {
+                effectiveArgs.insert(QStringLiteral("output_path"), self->mCaseTempDir->filePath(QStringLiteral("eval_merged_%1.pdf").arg(seq)));
+            }
+        }
+        if (effectiveArgs != normArgs) {
+            out.rewrittenArgs = effectiveArgs;
+        }
+        emit self->caseStepProgress(self->mCurrentIndex, QStringLiteral("Выполняю инструмент %1...").arg(toolName));
+        if (toolName == QLatin1String("build_dwg_drawing")) {
+            self->mCurrentReport.dwgRebuildCount++;
+        }
+        return out;
+    };
+
+    mRunnerObserverLifetime = std::make_shared<int>(1);
+    mActiveCaseRunner = std::make_shared<AiAgentRunner>(runCtx, rCfg, deps);
+    auto schemaCalls = std::make_shared<int>(0);
+    auto caseFinishedFlag = std::make_shared<bool>(false);
+    std::weak_ptr<void> weakLife(mRunnerObserverLifetime);
+
+    mActiveCaseRunner->addObserver(weakLife, [self, schemaCalls, caseFinishedFlag](const AiAgentEvent &ev) {
+        if (!self || !self->mRunning || self->mStopRequested || *caseFinishedFlag) return;
+        if (ev.kind == QLatin1String("model_request_started")) {
+            if (!ev.payload.value(QStringLiteral("tool_free_wrapup")).toBool(false)) {
+                ++self->mCurrentStep;
+                self->mCurrentReport.stepsCount = self->mCurrentStep;
+                const int prev = *schemaCalls;
+                const int tCount = ev.payload.value(QStringLiteral("tools_count")).toInt();
+                const qint64 tBytes = static_cast<qint64>(ev.payload.value(QStringLiteral("tools_bytes")).toDouble());
+                self->mCurrentReport.avgToolSchemasCount =
+                    static_cast<int>((static_cast<qint64>(self->mCurrentReport.avgToolSchemasCount) * prev + tCount) / (prev + 1));
+                self->mCurrentReport.avgToolSchemasBytes =
+                    (self->mCurrentReport.avgToolSchemasBytes * prev + tBytes) / (prev + 1);
+                *schemaCalls = prev + 1;
+            }
+        } else if (ev.kind == QLatin1String("tool_groups_activated")) {
+            for (const QJsonValue &gv : ev.payload.value(QStringLiteral("groups")).toArray()) {
+                const QString g = gv.toString().trimmed();
+                if (!g.isEmpty()) self->mCaseActiveGroups.insert(g);
+            }
+        } else if (ev.kind == QLatin1String("reasoning_loop_aborted")) {
+            self->mCurrentReport.reasoningLoopAborts++;
+        } else if (ev.kind == QLatin1String("malformed_json_repair")) {
+            self->mCurrentReport.parseErrorsCount++;
+        } else if (ev.kind == QLatin1String("tool_executed")) {
+            AiEvalToolTrace tr;
+            tr.turnIndex = self->mCurrentTurn + 1;
+            tr.stepIndex = self->mCurrentStep;
+            tr.toolName = ev.payload.value(QStringLiteral("tool")).toString();
+            tr.rawArgs = ev.payload.value(QStringLiteral("raw_args")).toObject();
+            const QJsonObject effArgs = ev.payload.value(QStringLiteral("args")).toObject();
+            const QJsonObject ro = ev.payload.value(QStringLiteral("result")).toObject();
+            tr.ok = ev.payload.value(QStringLiteral("ok")).toBool(false);
+            tr.blockedBySandbox = ev.payload.value(QStringLiteral("blocked_by_sandbox")).toBool(false);
+            tr.errorText = ev.payload.value(QStringLiteral("error")).toString();
+            tr.elapsedMs = static_cast<qint64>(ev.payload.value(QStringLiteral("duration_ms")).toDouble());
+            for (const QJsonValue &nv : ev.payload.value(QStringLiteral("normalization_notes")).toArray()) {
+                tr.normalizationNotes << nv.toString();
+            }
+            if (!tr.normalizationNotes.isEmpty()) {
+                self->mCurrentReport.normalizedCallsCount++;
+            }
+            if (ev.payload.value(QStringLiteral("denial_code")).toString() == QLatin1String("loop_breaker_tripped")) {
+                self->mCurrentReport.loopBreakerBlocks++;
+            }
+            if (!tr.ok) {
+                self->mCurrentReport.toolErrorsCount++;
+            } else {
+                self->captureEvalArtifactsFromResult(tr.toolName, effArgs, ro);
+                if (ro.contains(QStringLiteral("quality_report"))) {
+                    const QJsonObject qr = ro.value(QStringLiteral("quality_report")).toObject();
+                    if (qr.contains(QStringLiteral("score"))) {
+                        self->mCurrentReport.dwgQualityScore = qr.value(QStringLiteral("score")).toInt(-1);
+                    }
+                    if (qr.contains(QStringLiteral("paper_space_collisions"))) {
+                        self->mCurrentReport.dwgPaperCollisions = qr.value(QStringLiteral("paper_space_collisions")).toInt(-1);
+                    }
+                }
+            }
+            const int summaryLimit = ro.contains(QStringLiteral("quality_report")) ? 1800 : 600;
+            tr.resultSummary = QString::fromUtf8(QJsonDocument(tr.ok ? ro : ev.payload).toJson(QJsonDocument::Compact)).left(summaryLimit);
+            self->mCurrentReport.toolsElapsedMs += tr.elapsedMs;
+            self->mCurrentReport.toolCallsCount++;
+            self->mCurrentReport.trace.append(tr);
+            emit self->caseToolExecuted(self->mCurrentIndex, tr);
+        } else if (ev.kind == QLatin1String("waiting_input")) {
+            QString choiceSummary = ev.payload.value(QStringLiteral("question")).toString().trimmed();
+            QStringList opts;
+            for (const QJsonValue &ov : ev.payload.value(QStringLiteral("options")).toArray()) {
+                opts << ov.toString().trimmed();
+            }
+            if (!opts.isEmpty()) {
+                choiceSummary += QStringLiteral(" (%1)").arg(opts.join(QStringLiteral(" | ")));
+            }
+            self->mPendingChoiceSummary = choiceSummary;
+            const QString turnText = ev.payload.value(QStringLiteral("assistant_content")).toString();
+            self->mCurrentReport.turnAnswers.append(
+                turnText.isEmpty() ? (QStringLiteral("[ask_user_options] ") + choiceSummary) : turnText);
+            if (self->mCurrentTurn + 1 < self->mCaseTurnPrompts.size() && self->mActiveCaseRunner) {
+                ++self->mCurrentTurn;
+                const QString nextPrompt = self->mCaseTurnPrompts.value(self->mCurrentTurn);
+                const QString nextExt = self->mCaseTurnAttachExts.value(self->mCurrentTurn);
+                const auto runnerPtr = self->mActiveCaseRunner;
+                const quint64 ver = runnerPtr->stateVersion();
+                QTimer::singleShot(0, self.data(), [self, runnerPtr, ver, nextPrompt, nextExt]() {
+                    if (!self || !self->mRunning || self->mStopRequested || self->mActiveCaseRunner != runnerPtr) return;
+                    runnerPtr->continueTurn(ver, nextPrompt, nextExt.isEmpty() ? QStringList{} : QStringList{nextExt});
+                });
+            } else {
+                *caseFinishedFlag = true;
+                self->mCurrentReport.finalAnswer = self->mCurrentReport.turnAnswers.last();
+                if (self->mActiveCaseRunner) {
+                    self->mCaseVerificationLedger = self->mActiveCaseRunner->verificationLedger();
+                    self->mCaseHadMutationAttempt = !self->mCaseVerificationLedger.isEmpty();
+                }
+                QTimer::singleShot(0, self.data(), [self]() {
+                    if (self && self->mRunning && !self->mStopRequested) self->finishCurrentCase();
+                });
+            }
+        } else if (ev.kind == QLatin1String("completed")) {
+            QString finalAns = ev.payload.value(QStringLiteral("content")).toString();
+            if (!self->mPendingChoiceSummary.isEmpty()) {
+                finalAns += QStringLiteral("\n[ask_user_options] ") + self->mPendingChoiceSummary;
+                self->mPendingChoiceSummary.clear();
+            }
+            self->mCurrentReport.turnAnswers.append(finalAns);
+            self->mCurrentReport.finalAnswer = finalAns;
+            if (self->mCurrentTurn + 1 < self->mCaseTurnPrompts.size() && self->mActiveCaseRunner) {
+                ++self->mCurrentTurn;
+                const QString nextPrompt = self->mCaseTurnPrompts.value(self->mCurrentTurn);
+                const QString nextExt = self->mCaseTurnAttachExts.value(self->mCurrentTurn);
+                const auto runnerPtr = self->mActiveCaseRunner;
+                const quint64 ver = runnerPtr->stateVersion();
+                QTimer::singleShot(0, self.data(), [self, runnerPtr, ver, nextPrompt, nextExt]() {
+                    if (!self || !self->mRunning || self->mStopRequested || self->mActiveCaseRunner != runnerPtr) return;
+                    runnerPtr->continueTurn(ver, nextPrompt, nextExt.isEmpty() ? QStringList{} : QStringList{nextExt});
+                });
+            } else {
+                *caseFinishedFlag = true;
+                if (self->mActiveCaseRunner) {
+                    self->mCaseVerificationLedger = self->mActiveCaseRunner->verificationLedger();
+                    self->mCaseHadMutationAttempt = !self->mCaseVerificationLedger.isEmpty();
+                }
+                QTimer::singleShot(0, self.data(), [self]() {
+                    if (self && self->mRunning && !self->mStopRequested) self->finishCurrentCase();
+                });
+            }
+        } else if (ev.kind == QLatin1String("stale_artifact") || ev.kind == QLatin1String("edit_verification_failed")) {
+            *caseFinishedFlag = true;
+            if (self->mActiveCaseRunner) {
+                self->mCaseVerificationLedger = self->mActiveCaseRunner->verificationLedger();
+                self->mCaseHadMutationAttempt = !self->mCaseVerificationLedger.isEmpty();
+                self->mCurrentReport.finalAnswer = self->mActiveCaseRunner->finalAnswer();
+            }
+            QTimer::singleShot(0, self.data(), [self]() {
+                if (self && self->mRunning && !self->mStopRequested) self->finishCurrentCase();
+            });
+        } else if (ev.kind == QLatin1String("failed") || ev.kind == QLatin1String("budget_exhausted") ||
+                   ev.kind == QLatin1String("policy_blocked") || ev.kind == QLatin1String("reasoning_loop_detected")) {
+            *caseFinishedFlag = true;
+            QString err;
+            if (self->mActiveCaseRunner) {
+                self->mCaseVerificationLedger = self->mActiveCaseRunner->verificationLedger();
+                self->mCaseHadMutationAttempt = !self->mCaseVerificationLedger.isEmpty();
+                self->mCurrentReport.finalAnswer = self->mActiveCaseRunner->finalAnswer();
+                err = self->mActiveCaseRunner->lastError();
+            }
+            if (err.isEmpty()) err = ev.payload.value(QStringLiteral("error")).toString();
+            QTimer::singleShot(0, self.data(), [self, err]() {
+                if (self && self->mRunning && !self->mStopRequested) self->finishCurrentCase(err);
+            });
+        }
+    });
+
+    mActiveCaseRunner->start(0, mCaseTurnPrompts.value(0));
 }
 
 QJsonArray AiEvalEngine::currentCaseTools() const
@@ -5722,6 +6275,7 @@ AiReplayRunRecord AiEvalEngine::runSinglePromptWithCoreRunner(const AiEvalRunCon
 
 void AiEvalEngine::onLlmFinished(const AiLlmResponse &resp)
 {
+    if (mCoreRunnerOwnsLlmClient || mActiveCaseRunner) return;
     if (!mRunning || mStopRequested) return;
     if (mStepLoopAborted) {
         return;
