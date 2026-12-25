@@ -402,6 +402,9 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("recalculate_excel_formulas", "excel", E::ReadInput, false, true, "Evaluate Excel formulas locally and optionally apply targeted cell edits");
         list << makeDesc("read_pdf_pages", "expertise", E::ReadInput, false, true, "Read PDF pages with rotation normalization, cropped regions, and optional OCR");
         list << makeDesc("assemble_volume_release", "deliverables", E::ReadInput | E::ExportFile | E::CreateTempFile, false, false, "Assemble volume PDF package, sheet index, bookmarks, and SHA-256 manifest");
+        list << makeDesc("search_workspace_files", "local_folders", E::ReadInput | E::CreateTempFile, false, true, "Index and FTS5-search workspace files via AiArchiveIndex");
+        list << makeDesc("manage_project_knowledge", "local_folders", E::ReadInput | E::CreateTempFile, false, false, "Upsert/query/history/revert versioned project knowledge via AiProjectKnowledgeIndex");
+        list << makeDesc("build_revision_change_register", "deliverables", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Build two-revision change register via AiChangeRegisterService (optional JSON/XLSX export)");
 
         // ── Hidden / Legacy tools (not exposed in core schema) ──────────────
         list << makeDesc("create_dwg_drawing", "cad_office",
@@ -691,6 +694,16 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
             hasNonEmptyStr(normalizedArgs, "report_xlsx_path") ||
             hasNonEmptyStr(normalizedArgs, "export_report_docx") ||
             hasNonEmptyStr(normalizedArgs, "export_report_xlsx") ||
+            hasNonEmptyStr(normalizedArgs, "output_path")) {
+            eff |= AiToolEffect::ExportFile;
+        }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("build_revision_change_register")) {
+        if (hasNonEmptyStr(normalizedArgs, "output_json_path") ||
+            hasNonEmptyStr(normalizedArgs, "output_xlsx_path") ||
+            hasNonEmptyStr(normalizedArgs, "output_xlsx") ||
             hasNonEmptyStr(normalizedArgs, "output_path")) {
             eff |= AiToolEffect::ExportFile;
         }

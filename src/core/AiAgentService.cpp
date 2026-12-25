@@ -1,8 +1,11 @@
 #include "AiAgentService.h"
+#include "runtime/AiProjectKnowledgeIndex.h"
 #include "runtime/AiRunContext.h"
 #include "runtime/AiSpecialistDelegator.h"
+#include "AiArchiveIndex.h"
 #include "AiBimEngine.h"
 #include "AiCadOfficeEngine.h"
+#include "AiChangeRegisterService.h"
 #include "AiDeliverableEngine.h"
 #include "AiDomainGuide.h"
 #include "AiDwgEngine.h"
@@ -26,6 +29,7 @@
 
 #include <QDateTime>
 #include <QDir>
+#include <QDirIterator>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -359,7 +363,7 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("merge_pdf_files"),
             QStringLiteral("convert_to_pdf"), QStringLiteral("generate_iul_docx"),
             QStringLiteral("assemble_expertise_booklet"), QStringLiteral("assemble_volume_release"),
-            QStringLiteral("audit_project_consistency"),
+            QStringLiteral("audit_project_consistency"), QStringLiteral("build_revision_change_register"),
             QStringLiteral("parse_expertise_remarks"), QStringLiteral("build_expertise_response_docx"),
             QStringLiteral("audit_normative_references"), QStringLiteral("compare_document_versions")
         }},
@@ -368,6 +372,8 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
         }},
         {QStringLiteral("local_folders"), {
             QStringLiteral("list_attached_folder"),
+            QStringLiteral("search_workspace_files"),
+            QStringLiteral("manage_project_knowledge"),
             QStringLiteral("write_workspace_file"),
             QStringLiteral("run_autocad_script"),
             QStringLiteral("manage_dwg_layer_state"),
@@ -510,6 +516,7 @@ const QSet<QString> &universalHeavyBackgroundTools()
         QStringLiteral("assemble_expertise_booklet"),
         QStringLiteral("assemble_volume_release"),
         QStringLiteral("audit_project_consistency"),
+        QStringLiteral("build_revision_change_register"),
         QStringLiteral("inspect_project_twin"),
         QStringLiteral("validate_project_twin"),
         QStringLiteral("diff_project_twin"),
@@ -525,6 +532,467 @@ const QSet<QString> &universalHeavyBackgroundTools()
         QStringLiteral("build_cad_3d")
     };
     return kHeavyTools;
+}
+
+QString defaultScopedSqlitePath(const QString &prefix, const QString &scopeKey)
+{
+    const QByteArray hash = QCryptographicHash::hash(scopeKey.toUtf8(), QCryptographicHash::Sha256).toHex().left(16);
+    const QString dir = QDir::temp().filePath(QStringLiteral("aicore_w315_db"));
+    QDir().mkpath(dir);
+    return QDir(dir).filePath(QStringLiteral("%1_%2.sqlite").arg(prefix, QString::fromLatin1(hash)));
+}
+
+bool isDirInsideAllowedRoots(const QString &candidatePath, const QStringList &allowedRoots)
+{
+    if (allowedRoots.isEmpty()) return true;
+    const QString canonCand = QFileInfo(candidatePath).canonicalFilePath();
+    const QString normCand = QDir::cleanPath(canonCand.isEmpty() ? QFileInfo(candidatePath).absoluteFilePath() : canonCand);
+    for (const QString &root : allowedRoots) {
+        if (root.trimmed().isEmpty()) continue;
+        const QString canonRoot = QFileInfo(root).canonicalFilePath();
+        const QString normRoot = QDir::cleanPath(canonRoot.isEmpty() ? QFileInfo(root).absoluteFilePath() : canonRoot);
+        if (normCand == normRoot || normCand.startsWith(normRoot + QLatin1Char('/'))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QJsonObject execSearchWorkspaceFilesTool(const QJsonObject &arguments, const AiToolExecutionContext &ctx)
+{
+    const QString action = arguments.value(QStringLiteral("action")).toString(QStringLiteral("search")).trimmed().toLower();
+    const QString query = arguments.value(QStringLiteral("query")).toString().trimmed();
+    const bool reindex = arguments.value(QStringLiteral("reindex")).toBool(false);
+    const int limit = qBound(1, arguments.value(QStringLiteral("limit")).toInt(15), 100);
+    const QString extFilter = arguments.value(QStringLiteral("extension")).toString().trimmed().toLower().remove(QLatin1Char('.'));
+
+    QStringList dirs;
+    const QString singleDir = arguments.value(QStringLiteral("dir_path")).toString().trimmed();
+    if (!singleDir.isEmpty()) dirs.append(singleDir);
+    for (const QJsonValue &dv : arguments.value(QStringLiteral("directories")).toArray()) {
+        const QString d = dv.toString().trimmed();
+        if (!d.isEmpty() && !dirs.contains(d)) dirs.append(d);
+    }
+    if (dirs.isEmpty()) dirs = ctx.trustedAllowedFolders;
+
+    const QStringList allowedRoots = ctx.trustedAllowedFolders;
+    for (const QString &d : dirs) {
+        if (!allowedRoots.isEmpty() && !isDirInsideAllowedRoots(d, allowedRoots)) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), QStringLiteral("Directory '%1' is outside attached workspace folders.").arg(d)}
+            };
+        }
+    }
+
+    QString dbPath = arguments.value(QStringLiteral("db_path")).toString().trimmed();
+    if (!dbPath.isEmpty()) {
+        QStringList dbAllowed = allowedRoots;
+        if (!dbAllowed.isEmpty()) dbAllowed.append(QDir::tempPath());
+        if (!dbAllowed.isEmpty() && !isDirInsideAllowedRoots(QFileInfo(dbPath).absolutePath(), dbAllowed)) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), QStringLiteral("db_path '%1' is outside allowed workspace/temp directories.").arg(dbPath)}
+            };
+        }
+    } else {
+        QStringList keyParts = dirs;
+        keyParts.sort();
+        dbPath = defaultScopedSqlitePath(QStringLiteral("archive"), keyParts.join(QLatin1Char('|')));
+    }
+
+    bool fts5Avail = false;
+    QString err;
+    if (!AiArchiveIndex::ensureInitialized(dbPath, &fts5Avail, &err)) {
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
+    }
+
+    auto buildExtensionSet = [&]() -> QSet<QString> {
+        QSet<QString> set;
+        for (const QJsonValue &ev : arguments.value(QStringLiteral("extensions")).toArray()) {
+            const QString e = ev.toString().trimmed().toLower().remove(QLatin1Char('.'));
+            if (!e.isEmpty()) set.insert(e);
+        }
+        if (set.isEmpty()) {
+            set = {
+                QStringLiteral("txt"), QStringLiteral("md"), QStringLiteral("json"),
+                QStringLiteral("csv"), QStringLiteral("xml"), QStringLiteral("ifc"),
+                QStringLiteral("docx"), QStringLiteral("xlsx"), QStringLiteral("pdf"),
+                QStringLiteral("dwg"), QStringLiteral("dxf")
+            };
+        }
+        return set;
+    };
+
+    int indexedCount = 0;
+    const AiArchiveStats beforeStats = AiArchiveIndex::stats(0, dbPath);
+    const bool shouldIndex = (action == QLatin1String("index")) || reindex ||
+                             (action == QLatin1String("search") && (!dirs.isEmpty()) && (beforeStats.totalDocs == 0 || !singleDir.isEmpty() || arguments.contains(QStringLiteral("directories"))));
+    if (shouldIndex) {
+        const QSet<QString> allowedExts = buildExtensionSet();
+        const QHash<QString, QString> existingVers = reindex ? QHash<QString, QString>{} : AiArchiveIndex::loadIndexedVersions(0, dbPath);
+        QList<AiArchiveDocRecord> batch;
+        for (const QString &d : dirs) {
+            QDir dir(d);
+            if (!dir.exists()) continue;
+            QDirIterator it(dir.absolutePath(), QDir::Files, QDirIterator::Subdirectories);
+            while (it.hasNext()) {
+                const QString fp = it.next();
+                const QFileInfo fi(fp);
+                const QString ext = fi.suffix().toLower();
+                if (!allowedExts.contains(ext)) continue;
+                const QString docKey = QStringLiteral("ws:%1").arg(fi.absoluteFilePath());
+                const QString verTag = QStringLiteral("%1:%2").arg(fi.size()).arg(fi.lastModified().toMSecsSinceEpoch());
+                if (!reindex && existingVers.value(docKey) == verTag) continue;
+
+                QString text;
+                if (ext == QLatin1String("txt") || ext == QLatin1String("md") || ext == QLatin1String("json") ||
+                    ext == QLatin1String("csv") || ext == QLatin1String("xml") || ext == QLatin1String("ifc")) {
+                    QFile f(fp);
+                    if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                        text = QString::fromUtf8(f.read(512 * 1024));
+                    }
+                } else {
+                    const QJsonObject rc = AiCadOfficeEngine::readDocumentContent(QJsonObject{
+                        {QStringLiteral("file_path"), fp},
+                        {QStringLiteral("full_read"), true}
+                    });
+                    if (rc.value(QStringLiteral("ok")).toBool()) {
+                        text = AiArchiveIndex::flattenReadResultToText(rc);
+                    }
+                }
+                if (text.trimmed().isEmpty()) continue;
+
+                AiArchiveDocRecord rec;
+                rec.docKey = docKey;
+                rec.sourceType = QStringLiteral("workspace_file");
+                rec.sourceId = 0;
+                rec.projectId = 0;
+                rec.projectName = dir.dirName();
+                rec.versionTag = verTag;
+                rec.title = fi.fileName();
+                rec.section = dir.relativeFilePath(fi.absolutePath());
+                rec.extension = ext;
+                rec.content = fi.absoluteFilePath() + QLatin1Char('\n') + text;
+                batch.append(rec);
+            }
+        }
+        if (!batch.isEmpty()) {
+            if (!AiArchiveIndex::upsertDocuments(batch, dbPath, &err)) {
+                return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
+            }
+            indexedCount = batch.size();
+        }
+    }
+
+    const AiArchiveStats st = AiArchiveIndex::stats(0, dbPath);
+    if (action == QLatin1String("stats") || action == QLatin1String("index")) {
+        return QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("result"), QJsonObject{
+                {QStringLiteral("action"), action},
+                {QStringLiteral("indexed_files"), indexedCount},
+                {QStringLiteral("total_docs"), st.totalDocs},
+                {QStringLiteral("total_chars"), st.totalChars},
+                {QStringLiteral("fts5_available"), st.fts5Available},
+                {QStringLiteral("db_path"), st.dbPath}
+            }}
+        };
+    }
+
+    if (query.isEmpty()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("Parameter 'query' is required for action='search'.")}
+        };
+    }
+    bool usedFts5 = false;
+    const QList<AiArchiveSearchHit> hits = AiArchiveIndex::search(query, 0, extFilter, QString(), limit, dbPath, &usedFts5, &err);
+    if (!err.isEmpty()) {
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
+    }
+    QJsonArray hitsArr;
+    for (const AiArchiveSearchHit &h : hits) {
+        QString filePath = h.docKey;
+        if (filePath.startsWith(QStringLiteral("ws:"))) filePath = filePath.mid(3);
+        hitsArr.append(QJsonObject{
+            {QStringLiteral("file_path"), filePath},
+            {QStringLiteral("title"), h.title},
+            {QStringLiteral("extension"), h.extension},
+            {QStringLiteral("snippet"), h.snippet},
+            {QStringLiteral("score"), h.score}
+        });
+    }
+    return QJsonObject{
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("result"), QJsonObject{
+            {QStringLiteral("query"), query},
+            {QStringLiteral("indexed_files"), indexedCount},
+            {QStringLiteral("total_docs"), st.totalDocs},
+            {QStringLiteral("used_fts5"), usedFts5},
+            {QStringLiteral("hits"), hitsArr}
+        }}
+    };
+}
+
+QJsonObject execManageProjectKnowledgeTool(const QJsonObject &arguments, const AiToolExecutionContext &ctx)
+{
+    const QString action = arguments.value(QStringLiteral("action")).toString().trimmed().toLower();
+    const QString projectId = arguments.value(QStringLiteral("project_id")).toString(QStringLiteral("default")).trimmed();
+    QString dbPath = arguments.value(QStringLiteral("db_path")).toString().trimmed();
+    if (!dbPath.isEmpty()) {
+        QStringList dbAllowed = ctx.trustedAllowedFolders;
+        if (!dbAllowed.isEmpty()) dbAllowed.append(QDir::tempPath());
+        if (!dbAllowed.isEmpty() && !isDirInsideAllowedRoots(QFileInfo(dbPath).absolutePath(), dbAllowed)) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), QStringLiteral("db_path '%1' is outside allowed workspace/temp directories.").arg(dbPath)}
+            };
+        }
+    } else {
+        QStringList keyParts = ctx.trustedAllowedFolders;
+        keyParts.sort();
+        dbPath = defaultScopedSqlitePath(QStringLiteral("knowledge"), keyParts.join(QLatin1Char('|')) + QLatin1Char('#') + projectId);
+    }
+
+    AiProjectKnowledgeIndex idx(dbPath);
+    QString err;
+    if (!idx.ensureInitialized(&err)) {
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
+    }
+
+    if (action == QLatin1String("upsert")) {
+        const QString entryId = arguments.value(QStringLiteral("entry_id")).toString().trimmed();
+        const QString content = arguments.value(QStringLiteral("content")).toString().trimmed();
+        if (entryId.isEmpty() || content.isEmpty()) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), QStringLiteral("Parameters 'entry_id' and 'content' are required for upsert.")}
+            };
+        }
+        AiVersionedKnowledgeEntry entry;
+        entry.entryId = entryId;
+        entry.projectId = projectId;
+        entry.title = arguments.value(QStringLiteral("title")).toString(entryId).trimmed();
+        entry.marks = arguments.value(QStringLiteral("marks")).toString().trimmed();
+        entry.content = content;
+        entry.confirmed = true;
+        const QString srcRef = arguments.value(QStringLiteral("source_ref")).toString().trimmed();
+        if (!srcRef.isEmpty()) {
+            entry.sourceRef.logicalId = QFileInfo(srcRef).fileName();
+            entry.sourceRef.displayPath = srcRef;
+            entry.sourceRef.sha256 = QStringLiteral("ref");
+        }
+        int assignedVer = 0;
+        if (!idx.upsertEntry(entry, &assignedVer, &err)) {
+            return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
+        }
+        return QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("result"), QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("upsert")},
+                {QStringLiteral("project_id"), projectId},
+                {QStringLiteral("entry_id"), entryId},
+                {QStringLiteral("version"), assignedVer},
+                {QStringLiteral("db_path"), dbPath}
+            }}
+        };
+    }
+
+    if (action == QLatin1String("query")) {
+        const QString query = arguments.value(QStringLiteral("query")).toString().trimmed();
+        if (query.isEmpty()) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), QStringLiteral("Parameter 'query' is required for query.")}
+            };
+        }
+        const int maxResults = qBound(1, arguments.value(QStringLiteral("max_results")).toInt(5), 50);
+        AiKnowledgeQueryStats stats;
+        const QList<AiKnowledgeQueryHit> hits = idx.query(projectId, query, {}, 0, maxResults, 50, &stats);
+        QJsonArray arr;
+        for (const AiKnowledgeQueryHit &h : hits) {
+            arr.append(QJsonObject{
+                {QStringLiteral("entry"), h.entry.toJson()},
+                {QStringLiteral("score"), h.score},
+                {QStringLiteral("matched_via_fts5"), h.matchedViaFts5},
+                {QStringLiteral("snippet"), h.snippet}
+            });
+        }
+        return QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("result"), QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("query")},
+                {QStringLiteral("project_id"), projectId},
+                {QStringLiteral("used_fts5"), stats.usedFts5},
+                {QStringLiteral("hits"), arr}
+            }}
+        };
+    }
+
+    if (action == QLatin1String("history")) {
+        const QString entryId = arguments.value(QStringLiteral("entry_id")).toString().trimmed();
+        if (entryId.isEmpty()) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), QStringLiteral("Parameter 'entry_id' is required for history.")}
+            };
+        }
+        const QList<AiVersionedKnowledgeEntry> hist = idx.historyForEntry(projectId, entryId);
+        QJsonArray arr;
+        for (const AiVersionedKnowledgeEntry &e : hist) arr.append(e.toJson());
+        return QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("result"), QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("history")},
+                {QStringLiteral("project_id"), projectId},
+                {QStringLiteral("entry_id"), entryId},
+                {QStringLiteral("versions"), arr}
+            }}
+        };
+    }
+
+    if (action == QLatin1String("revert")) {
+        const QString entryId = arguments.value(QStringLiteral("entry_id")).toString().trimmed();
+        const int targetVer = arguments.value(QStringLiteral("target_version")).toInt(0);
+        if (entryId.isEmpty() || targetVer <= 0) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), QStringLiteral("Parameters 'entry_id' and 'target_version' (>0) are required for revert.")}
+            };
+        }
+        if (!idx.revertKnowledgeVersion(projectId, entryId, targetVer, &err)) {
+            return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
+        }
+        return QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("result"), QJsonObject{
+                {QStringLiteral("action"), QStringLiteral("revert")},
+                {QStringLiteral("project_id"), projectId},
+                {QStringLiteral("entry_id"), entryId},
+                {QStringLiteral("reverted_to_version"), targetVer}
+            }}
+        };
+    }
+
+    return QJsonObject{
+        {QStringLiteral("ok"), false},
+        {QStringLiteral("error"), QStringLiteral("Unknown action '%1' (expected upsert|query|history|revert).").arg(action)}
+    };
+}
+
+QJsonArray scanRevisionDirEntries(const QString &dirPath)
+{
+    QJsonArray out;
+    QDir root(dirPath);
+    if (!root.exists()) return out;
+    static const QSet<QString> kAuditExts = {
+        QStringLiteral("dwg"), QStringLiteral("dxf"), QStringLiteral("xlsx"),
+        QStringLiteral("xls"), QStringLiteral("docx"), QStringLiteral("doc"),
+        QStringLiteral("rtf"), QStringLiteral("pdf")
+    };
+    QDirIterator it(root.absolutePath(), QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString fp = it.next();
+        const QFileInfo fi(fp);
+        if (!kAuditExts.contains(fi.suffix().toLower())) continue;
+        const QString rel = root.relativeFilePath(fp);
+        out.append(QJsonObject{
+            {QStringLiteral("file_path"), fp},
+            {QStringLiteral("relative_path"), rel},
+            {QStringLiteral("logical_id"), rel}
+        });
+    }
+    return out;
+}
+
+QJsonObject execBuildRevisionChangeRegisterTool(const QJsonObject &arguments)
+{
+    AiChangeRegisterRequest req;
+    req.previousRootDir = arguments.value(QStringLiteral("previous_dir")).toString().trimmed();
+    req.currentRootDir = arguments.value(QStringLiteral("current_dir")).toString().trimmed();
+    if (!arguments.value(QStringLiteral("previous_label")).toString().trimmed().isEmpty()) {
+        req.previousLabel = arguments.value(QStringLiteral("previous_label")).toString().trimmed();
+    }
+    if (!arguments.value(QStringLiteral("current_label")).toString().trimmed().isEmpty()) {
+        req.currentLabel = arguments.value(QStringLiteral("current_label")).toString().trimmed();
+    }
+    req.previousEntries = arguments.value(QStringLiteral("previous_entries")).toArray();
+    req.currentEntries = arguments.value(QStringLiteral("current_entries")).toArray();
+    if (req.previousEntries.isEmpty() && !req.previousRootDir.isEmpty()) {
+        if (!QDir(req.previousRootDir).exists()) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), QStringLiteral("previous_dir does not exist: %1").arg(req.previousRootDir)}
+            };
+        }
+        req.previousEntries = scanRevisionDirEntries(req.previousRootDir);
+    }
+    if (req.currentEntries.isEmpty() && !req.currentRootDir.isEmpty()) {
+        if (!QDir(req.currentRootDir).exists()) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), QStringLiteral("current_dir does not exist: %1").arg(req.currentRootDir)}
+            };
+        }
+        req.currentEntries = scanRevisionDirEntries(req.currentRootDir);
+    }
+    if (!arguments.value(QStringLiteral("counting_scope")).toString().trimmed().isEmpty()) {
+        req.countingScope = arguments.value(QStringLiteral("counting_scope")).toString().trimmed();
+    }
+    req.dedupPaperRepeats = arguments.value(QStringLiteral("dedup_paper_repeats")).toBool(false);
+    req.projectDictionary = arguments.value(QStringLiteral("project_dictionary")).toObject();
+    req.allowedUnits = arguments.value(QStringLiteral("allowed_units")).toArray();
+    req.checkNorms = arguments.value(QStringLiteral("check_norms")).toBool(true);
+    req.checkDwgClashes = arguments.value(QStringLiteral("check_dwg_clashes")).toBool(false);
+    req.previousRegisterJson = arguments.value(QStringLiteral("previous_register_json")).toObject();
+
+    if (req.currentEntries.isEmpty()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("No files found in current_dir / current_entries for change register.")}
+        };
+    }
+
+    const AiChangeRegisterResult res = AiChangeRegisterService::run(req);
+    if (!res.ok) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), res.error.isEmpty() ? QStringLiteral("Failed to build revision change register.") : res.error},
+            {QStringLiteral("result"), res.registerJson}
+        };
+    }
+
+    QString outJson = arguments.value(QStringLiteral("output_json_path")).toString().trimmed();
+    QString outXlsx = arguments.value(QStringLiteral("output_xlsx_path")).toString().trimmed();
+    const QString genericOut = arguments.value(QStringLiteral("output_path")).toString().trimmed();
+    if (!genericOut.isEmpty()) {
+        if (genericOut.endsWith(QStringLiteral(".xlsx"), Qt::CaseInsensitive) && outXlsx.isEmpty()) outXlsx = genericOut;
+        else if (outJson.isEmpty()) outJson = genericOut;
+    }
+
+    QJsonObject resultObj = res.registerJson;
+    resultObj.insert(QStringLiteral("verification_status"), res.verificationStatus);
+    resultObj.insert(QStringLiteral("open_remarks_count"), res.openRemarksCount);
+    resultObj.insert(QStringLiteral("new_remarks_count"), res.newRemarksCount);
+    resultObj.insert(QStringLiteral("recurring_remarks_count"), res.recurringRemarksCount);
+    resultObj.insert(QStringLiteral("closed_remarks_count"), res.closedRemarksCount);
+
+    QString exportErr;
+    if (!outJson.isEmpty()) {
+        if (!AiChangeRegisterService::exportJson(res.registerJson, outJson, &exportErr)) {
+            return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), exportErr}};
+        }
+        resultObj.insert(QStringLiteral("output_json_path"), outJson);
+    }
+    if (!outXlsx.isEmpty()) {
+        if (!AiChangeRegisterService::exportXlsx(res.registerJson, outXlsx, &exportErr)) {
+            return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), exportErr}};
+        }
+        resultObj.insert(QStringLiteral("output_xlsx_path"), outXlsx);
+    }
+
+    return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), resultObj}};
 }
 
 QJsonObject execGenerateWordRedlineTool(const QJsonObject &arguments)
@@ -3038,7 +3506,8 @@ QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
             QStringLiteral("output_xlsx"), QStringLiteral("export_report_xlsx"),
             QStringLiteral("output_spec_dwg"), QStringLiteral("output_zip_path"),
             QStringLiteral("output_csv_path"), QStringLiteral("output_json_path"),
-            QStringLiteral("output_bcf_path")
+            QStringLiteral("output_bcf_path"),
+            QStringLiteral("output_xlsx_path")
         };
         QStringList allOutSources = kCanonicalOutputKeys;
         for (const QString &g : kGenericOutputAliases) {
@@ -4374,6 +4843,7 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
             toolName == QLatin1String("generate_iul_docx") ||
             toolName == QLatin1String("assemble_expertise_booklet") ||
             toolName == QLatin1String("audit_project_consistency") ||
+            toolName == QLatin1String("build_revision_change_register") ||
             toolName == QLatin1String("build_dwg_drawing") ||
             toolName == QLatin1String("build_dwg_from_twin") ||
             toolName == QLatin1String("build_project_package_from_twin") ||
@@ -4454,6 +4924,8 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         if (toolName == QLatin1String("ask_user_options")) return toolAskUserOptions(arguments);
         if (toolName == QLatin1String("manage_schedule")) return toolManageSchedule(arguments);
         if (toolName == QLatin1String("list_attached_folder")) return toolListAttachedFolder(arguments);
+        if (toolName == QLatin1String("search_workspace_files")) return execSearchWorkspaceFilesTool(arguments, ctx);
+        if (toolName == QLatin1String("manage_project_knowledge")) return execManageProjectKnowledgeTool(arguments, ctx);
         if (toolName == QLatin1String("write_workspace_file")) return toolWriteWorkspaceFile(arguments, ctx);
 
         return AiToolAccessPolicy::makeDeniedResponse(dec);
@@ -4674,6 +5146,7 @@ QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const
     if (toolName == QStringLiteral("assemble_expertise_booklet")) return AiDeliverableEngine::assembleExpertiseBooklet(workerArgs);
     if (toolName == QStringLiteral("assemble_volume_release")) return execAssembleVolumeReleaseTool(workerArgs);
     if (toolName == QStringLiteral("audit_project_consistency")) return AiDeliverableEngine::auditCrossDocumentConsistency(workerArgs);
+    if (toolName == QStringLiteral("build_revision_change_register")) return execBuildRevisionChangeRegisterTool(workerArgs);
     if (toolName == QStringLiteral("inspect_project_twin")) return execInspectProjectTwinTool(workerArgs);
     if (toolName == QStringLiteral("validate_project_twin")) return execValidateProjectTwinTool(workerArgs);
     if (toolName == QStringLiteral("diff_project_twin")) return execDiffProjectTwinTool(workerArgs);

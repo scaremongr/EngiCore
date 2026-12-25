@@ -28,6 +28,99 @@ bool isIgnoredTechnicalBlock(const QString &name, const QStringList &extraPatter
     return false;
 }
 
+QString foldHomoglyphsUpper(QString s)
+{
+    s = s.toUpper();
+    s.replace(QChar(0x0401), QChar(0x0415)); // Ё -> Е
+    s.replace(QChar(0x0410), QLatin1Char('A')); // А
+    s.replace(QChar(0x0412), QLatin1Char('B')); // В
+    s.replace(QChar(0x0421), QLatin1Char('C')); // С
+    s.replace(QChar(0x0415), QLatin1Char('E')); // Е
+    s.replace(QChar(0x041D), QLatin1Char('H')); // Н
+    s.replace(QChar(0x041A), QLatin1Char('K')); // К
+    s.replace(QChar(0x041C), QLatin1Char('M')); // М
+    s.replace(QChar(0x041E), QLatin1Char('O')); // О
+    s.replace(QChar(0x0420), QLatin1Char('P')); // Р
+    s.replace(QChar(0x0422), QLatin1Char('T')); // Т
+    s.replace(QChar(0x0425), QLatin1Char('X')); // Х
+    return s;
+}
+
+bool matchGroupRangeExpression(const QString &val, int *spanOut = nullptr)
+{
+    static const QRegularExpression rangeRe(QStringLiteral("^([A-Za-zА-Яа-яЁё_-]*)(\\d+)\\s*(?:\\.\\.|\\-|—)\\s*\\1(\\d+)$"));
+    const auto m = rangeRe.match(val.trimmed());
+    if (!m.hasMatch()) return false;
+    const int startIdx = m.captured(2).toInt();
+    const int endIdx = m.captured(3).toInt();
+    const int span = qAbs(endIdx - startIdx) + 1;
+    if (span < 2 || span > 1000) return false;
+    if (spanOut) *spanOut = span;
+    return true;
+}
+
+QString resolveInsertSemanticKey(const AiReconcileDwgInsert &ins,
+                                 const QSet<QString> &specKeys,
+                                 const QHash<QString, QString> &dictMap,
+                                 QString *rawAttrKeyUsedOut = nullptr)
+{
+    const QString fallback = ins.name.trimmed().isEmpty() ? ins.blockName.trimmed() : ins.name.trimmed();
+    // Measured quantities (length/area/volume) carry their explicit semantic name in ins.name / MARK
+    static const QStringList kHighPriorityAttrs = {
+        QStringLiteral("MARK"), QStringLiteral("МАРКА"),
+        QStringLiteral("TYPE"), QStringLiteral("ТИП"),
+        QStringLiteral("MODEL"), QStringLiteral("МОДЕЛЬ"),
+        QStringLiteral("CODE"), QStringLiteral("КОД"),
+        QStringLiteral("НАИМЕНОВАНИЕ"), QStringLiteral("NAME"),
+        QStringLiteral("DN")
+    };
+    static const QStringList kLowPriorityAttrs = {
+        QStringLiteral("POS"), QStringLiteral("ПОЗ"), QStringLiteral("TAG")
+    };
+
+    auto lookupAttr = [&](const QStringList &keys, QString *matchedKeyOut) -> QString {
+        QHash<QString, QString> upperAttrs;
+        for (auto it = ins.attributes.constBegin(); it != ins.attributes.constEnd(); ++it) {
+            const QString val = it.value().toVariant().toString().trimmed();
+            if (!val.isEmpty()) {
+                upperAttrs.insert(it.key().trimmed().toUpper(), val);
+            }
+        }
+        for (const QString &k : keys) {
+            const auto it = upperAttrs.constFind(k);
+            if (it == upperAttrs.constEnd()) continue;
+            const QString &val = it.value();
+            if (matchGroupRangeExpression(val)) continue; // "QF1..QF4" is a multiplier, not item identity
+            if (matchedKeyOut) *matchedKeyOut = k;
+            return val;
+        }
+        return {};
+    };
+
+    QString matchedKey;
+    QString highVal = lookupAttr(kHighPriorityAttrs, &matchedKey);
+    if (!highVal.isEmpty()) {
+        // Combine MARK + DN if MARK doesn't already carry DN and DN is present? Keep pure MARK when present.
+        if (rawAttrKeyUsedOut) *rawAttrKeyUsedOut = matchedKey;
+        return highVal;
+    }
+
+    QString lowVal = lookupAttr(kLowPriorityAttrs, &matchedKey);
+    if (!lowVal.isEmpty()) {
+        const QString normLow = AiReconciliationEngine::normalizeKey(lowVal);
+        const QString normFb = AiReconciliationEngine::normalizeKey(fallback);
+        const bool lowKnown = specKeys.contains(normLow) || dictMap.contains(normLow);
+        const bool fbKnown = specKeys.contains(normFb) || dictMap.contains(normFb);
+        if (!lowKnown && fbKnown) {
+            return fallback;
+        }
+        if (rawAttrKeyUsedOut) *rawAttrKeyUsedOut = matchedKey;
+        return lowVal;
+    }
+
+    return fallback;
+}
+
 double resolveInsertMultiplier(const AiReconcileDwgInsert &ins, QString *noteOut)
 {
     if (ins.groupMultiplier > 0.0) {
@@ -54,20 +147,14 @@ double resolveInsertMultiplier(const AiReconcileDwgInsert &ins, QString *noteOut
     static const QStringList kRangeAttrKeys = {
         QStringLiteral("TAG"), QStringLiteral("MARK"), QStringLiteral("ПОЗ"), QStringLiteral("POS")
     };
-    static const QRegularExpression rangeRe(QStringLiteral("^([A-Za-zА-Яа-яЁё_-]*)(\\d+)\\s*(?:\\.\\.|\\-|—)\\s*\\1(\\d+)$"));
     for (auto it = ins.attributes.constBegin(); it != ins.attributes.constEnd(); ++it) {
         const QString upKey = it.key().trimmed().toUpper();
         if (!kRangeAttrKeys.contains(upKey)) continue;
         const QString val = it.value().toString().trimmed();
-        const auto m = rangeRe.match(val);
-        if (m.hasMatch()) {
-            const int startIdx = m.captured(2).toInt();
-            const int endIdx = m.captured(3).toInt();
-            const int span = qAbs(endIdx - startIdx) + 1;
-            if (span >= 2 && span <= 1000) {
-                if (noteOut) *noteOut = QStringLiteral("групповое обозначение %1='%2' (x%3)").arg(upKey, val).arg(span);
-                return static_cast<double>(span);
-            }
+        int span = 0;
+        if (matchGroupRangeExpression(val, &span)) {
+            if (noteOut) *noteOut = QStringLiteral("групповое обозначение %1='%2' (x%3)").arg(upKey, val).arg(span);
+            return static_cast<double>(span);
         }
     }
     return 1.0;
@@ -81,7 +168,7 @@ QStringList splitNormalizedTokens(const QString &raw)
         QStringLiteral("NAME"), QStringLiteral("DWG"),  QStringLiteral("XLSX")
     };
     static const QRegularExpression sepRe(QStringLiteral("[^A-ZА-ЯЁ0-9]+"));
-    const QString up = raw.toUpper().replace(QChar(0x0401), QChar(0x0415)); // Ё -> Е
+    const QString up = foldHomoglyphsUpper(raw);
     QStringList parts = up.split(sepRe, Qt::SkipEmptyParts);
     QStringList filtered;
     for (const QString &p : parts) {
@@ -120,6 +207,7 @@ struct AggregatedDwgGroup {
     QString canonicalKey;
     QString rawKey;
     QString displayName;
+    QString dwgUnit;
     bool viaDictionary = false;
     double totalQty = 0.0;
     QList<AiReconcileDwgInsert> inserts;
@@ -273,12 +361,9 @@ QJsonObject AiReconciliationResult::toJson() const
 
 QString AiReconciliationEngine::normalizeKey(const QString &raw)
 {
-    QString k = raw.trimmed().toUpper();
-    // Map Cyrillic lookalikes A,B,C,E,H,K,M,O,P,T,X -> Latin for CAD/Excel compatibility?
-    // Keep normal Russian words distinct while unifying dashes & separators cleanly.
+    QString k = foldHomoglyphsUpper(raw.trimmed());
     k.replace(QChar(0x2013), QLatin1Char('-'));
     k.replace(QChar(0x2014), QLatin1Char('-'));
-    k.replace(QChar(0x0401), QChar(0x0415)); // Ё -> Е
     static const QRegularExpression nonAlnum(QStringLiteral("[^A-ZА-Я0-9]"));
     k.remove(nonAlnum);
     return k;
@@ -287,8 +372,54 @@ QString AiReconciliationEngine::normalizeKey(const QString &raw)
 QString AiReconciliationEngine::normalizeUnit(const QString &unitRaw)
 {
     QString u = unitRaw.trimmed().toLower();
+    u.replace(QChar(0x00B2), QLatin1Char('2')); // ² -> 2
+    u.replace(QChar(0x00B3), QLatin1Char('3')); // ³ -> 3
     while (u.endsWith(QLatin1Char('.'))) u.chop(1);
     return u.trimmed();
+}
+
+QString AiReconciliationEngine::unitDimension(const QString &unitRaw)
+{
+    const QString u = normalizeUnit(unitRaw);
+    if (u.isEmpty() || defaultDiscreteUnits().contains(u)) {
+        return QStringLiteral("discrete");
+    }
+    static const QSet<QString> kLengthUnits = {
+        QStringLiteral("м"), QStringLiteral("m"), QStringLiteral("п.м"),
+        QStringLiteral("пог.м"), QStringLiteral("пог м"), QStringLiteral("пм"),
+        QStringLiteral("мп"), QStringLiteral("lm"), QStringLiteral("mm"),
+        QStringLiteral("мм"), QStringLiteral("cm"), QStringLiteral("см"),
+        QStringLiteral("km"), QStringLiteral("км")
+    };
+    static const QSet<QString> kAreaUnits = {
+        QStringLiteral("м2"), QStringLiteral("m2"), QStringLiteral("кв.м"),
+        QStringLiteral("кв м"), QStringLiteral("квм"), QStringLiteral("sqm"),
+        QStringLiteral("sq.m")
+    };
+    static const QSet<QString> kVolumeUnits = {
+        QStringLiteral("м3"), QStringLiteral("m3"), QStringLiteral("куб.м"),
+        QStringLiteral("куб м"), QStringLiteral("кубм"), QStringLiteral("cbm"),
+        QStringLiteral("cu.m")
+    };
+    if (kLengthUnits.contains(u)) return QStringLiteral("length");
+    if (kAreaUnits.contains(u)) return QStringLiteral("area");
+    if (kVolumeUnits.contains(u)) return QStringLiteral("volume");
+    return QStringLiteral("unknown");
+}
+
+bool AiReconciliationEngine::areUnitsDimensionCompatible(const QString &dwgUnit,
+                                                         const QString &specUnit,
+                                                         const QSet<QString> &allowedUnits)
+{
+    if (dwgUnit.trimmed().isEmpty()) {
+        return isUnitCompatible(specUnit, allowedUnits);
+    }
+    if (!allowedUnits.isEmpty() && allowedUnits.contains(normalizeUnit(specUnit))) {
+        return true;
+    }
+    const QString dDim = unitDimension(dwgUnit);
+    const QString sDim = unitDimension(specUnit);
+    return dDim != QStringLiteral("unknown") && dDim == sDim;
 }
 
 QSet<QString> AiReconciliationEngine::defaultDiscreteUnits()
@@ -374,11 +505,20 @@ AiReconciliationResult AiReconciliationEngine::reconcile(const QList<AiReconcile
         return a.qtyRef < b.qtyRef;
     });
 
+    // Build normalized spec keys upfront so low-priority TAG/POS fallback works cleanly
+    QSet<QString> specKnownKeys;
+    for (const AiReconcileSpecSource &src : sortedSpec) {
+        const QString keyText = !src.mark.trimmed().isEmpty() ? src.mark.trimmed() : src.name.trimmed();
+        const QString nk = normalizeKey(keyText);
+        if (!nk.isEmpty()) specKnownKeys.insert(nk);
+    }
+
     // Track model-space keys per file for optional paper duplicate detection
     QSet<QString> modelKeysPresent;
     for (const AiReconcileDwgInsert &ins : sortedInserts) {
         const QString bName = ins.name.trimmed().isEmpty() ? ins.blockName.trimmed() : ins.name.trimmed();
-        const QString rawKey = normalizeKey(bName);
+        const QString semName = resolveInsertSemanticKey(ins, specKnownKeys, dictMap);
+        const QString rawKey = normalizeKey(semName);
         if (!ins.isPaperSpace && !ins.isXref && !rawKey.isEmpty() && !isIgnoredTechnicalBlock(bName, options.excludeNamePatterns)) {
             modelKeysPresent.insert(ins.file + QLatin1Char('|') + rawKey);
         }
@@ -391,12 +531,13 @@ AiReconciliationResult AiReconciliationEngine::reconcile(const QList<AiReconcile
     QMap<QString, AggregatedDwgGroup> dwgGroups;
     for (const AiReconcileDwgInsert &origIns : sortedInserts) {
         const QString bName = origIns.name.trimmed().isEmpty() ? origIns.blockName.trimmed() : origIns.name.trimmed();
-        const QString rawKey = normalizeKey(bName);
+        const QString semName = resolveInsertSemanticKey(origIns, specKnownKeys, dictMap);
+        const QString rawKey = normalizeKey(semName);
 
         auto recordExcluded = [&](const QString &reason) {
             AiReconciliationExcludedEntry ex;
             ex.itemKey = rawKey;
-            ex.name = bName;
+            ex.name = semName;
             ex.insertId = origIns.insertId;
             ex.handle = origIns.handle;
             ex.space = origIns.space;
@@ -442,7 +583,10 @@ AiReconciliationResult AiReconciliationEngine::reconcile(const QList<AiReconcile
         auto &grp = dwgGroups[canonKey];
         grp.canonicalKey = canonKey;
         if (grp.rawKey.isEmpty()) grp.rawKey = rawKey;
-        if (grp.displayName.isEmpty()) grp.displayName = bName;
+        if (grp.displayName.isEmpty()) grp.displayName = semName;
+        if (!ins.unit.trimmed().isEmpty() && grp.dwgUnit.isEmpty()) {
+            grp.dwgUnit = ins.unit.trimmed();
+        }
         grp.viaDictionary = grp.viaDictionary || viaDict;
         grp.totalQty += mult;
         grp.inserts.append(ins);
@@ -491,7 +635,7 @@ AiReconciliationResult AiReconciliationEngine::reconcile(const QList<AiReconcile
         const bool usedDict = dGrp.viaDictionary || sGrp.viaDictionary;
         const QString ruleId = usedDict ? QStringLiteral("project_dictionary") : QStringLiteral("exact_key");
         const QString unitStr = collectCommonUnit(sGrp.sources);
-        const bool unitOk = isUnitCompatible(unitStr, options.allowedUnits);
+        const bool unitOk = areUnitsDimensionCompatible(dGrp.dwgUnit, unitStr, options.allowedUnits);
         const double delta = sGrp.totalQty - dGrp.totalQty;
         const double absDiff = qAbs(delta);
 
@@ -504,7 +648,7 @@ AiReconciliationResult AiReconciliationEngine::reconcile(const QList<AiReconcile
         entry.specQty = sGrp.totalQty;
         entry.delta = delta;
         entry.absDiff = absDiff;
-        entry.unit = unitStr;
+        entry.unit = unitStr.isEmpty() ? dGrp.dwgUnit : unitStr;
         entry.unitCompatible = unitOk;
         entry.dwgSources = buildDwgSourcesJson(dGrp.inserts);
         entry.specSources = buildSpecSourcesJson(sGrp.sources);
@@ -518,8 +662,11 @@ AiReconciliationResult AiReconciliationEngine::reconcile(const QList<AiReconcile
 
         if (!unitOk) {
             entry.resultType = QStringLiteral("unit_mismatch");
-            entry.explanation = QStringLiteral("Правило '%1': несовместимая единица измерения '%2' в спецификации для штучных вставок блоков (%3%4).")
-                                    .arg(ruleId, unitStr, scopeNote, multSuffix);
+            entry.explanation = dGrp.dwgUnit.isEmpty()
+                ? QStringLiteral("Правило '%1': несовместимая единица измерения '%2' в спецификации для штучных вставок блоков (%3%4).")
+                      .arg(ruleId, unitStr, scopeNote, multSuffix)
+                : QStringLiteral("Правило '%1': несовместимые единицы измерения DWG='%2' и Спецификация='%3' (%4%5).")
+                      .arg(ruleId, dGrp.dwgUnit, unitStr, scopeNote, multSuffix);
             ++res.unitMismatchCount;
         } else if (absDiff < 0.001) {
             entry.resultType = QStringLiteral("matched");
@@ -550,6 +697,7 @@ AiReconciliationResult AiReconciliationEngine::reconcile(const QList<AiReconcile
         const AggregatedDwgGroup &dGrp = dwgGroups.value(dk);
         QJsonArray candArr;
         QStringList candNames;
+        QStringList strongContainmentSpecKeys;
         for (const QString &sk : remSpecKeys) {
             const AggregatedSpecGroup &sGrp = specGroups.value(sk);
             if (keysAreSimilar(dk, dGrp.displayName, sk, sGrp.displayName)) {
@@ -566,6 +714,17 @@ AiReconciliationResult AiReconciliationEngine::reconcile(const QList<AiReconcile
                     {QStringLiteral("unit"), collectCommonUnit(sGrp.sources)},
                     {QStringLiteral("addresses"), QJsonArray::fromStringList(addrs)}
                 });
+                const bool strongContain = qMin(dk.size(), sk.size()) >= 4 &&
+                                           (dk.contains(sk) || sk.contains(dk));
+                if (strongContain) {
+                    strongContainmentSpecKeys.append(sk);
+                }
+            }
+        }
+        // Only suppress spec keys from only_in_spec when ambiguity is small (<= 2) AND strong whole-key containment holds;
+        // never let a generic unmatched block (e.g. VALVE) swallow 7 missing spec items!
+        if (candArr.size() <= 2 && strongContainmentSpecKeys.size() == candArr.size()) {
+            for (const QString &sk : strongContainmentSpecKeys) {
                 coveredSpecKeys.insert(sk);
             }
         }

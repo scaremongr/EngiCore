@@ -1296,7 +1296,10 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
     const int reportedPlotId = (plotId > 0) ? plotId : origPlotId;
     QString filePath = args.value("file_path").toString().trimmed();
     const int offsetChars = qMax(0, args.value("offset_chars").toInt(0));
-    const int maxChars = qBound(100, args.value("max_chars").toInt(24000), 50000);
+    const bool fullRead = args.value("full_read").toBool(false) || (args.contains("max_chars") && args.value("max_chars").toInt(24000) <= 0);
+    const int maxChars = fullRead
+        ? 2000000
+        : qBound(100, args.value("max_chars").toInt(24000), 50000);
 
     bool cleanupFile = false;
     QString ext;
