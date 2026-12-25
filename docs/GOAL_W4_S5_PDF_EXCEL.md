@@ -1,0 +1,71 @@
+# Goal Wave 4 · Stream 5: PDF Intelligence, Vector PDF→DXF, Excel & Volume Deliverables (`S5-01 .. S5-06`)
+
+Ветка: `goal/w4-pdf-excel-deliverables` от `origin/main` `5191d88`. Рабочее дерево: `C:\1_WORK\EngiCore-w4-s5` (основная папка занята Потоком 3, `EngiCore-w4-s4` — Потоком 4).
+
+## Границы файлов потока
+
+Разрешено:
+- `src/core/documents/`: `AiPdfDocumentReader.*`, `AiPdfVisualDiffEngine.*` (новые), `AiPdfVectorExtractor.*` (новые), `AiVolumeReleaseAssembler.*`, `AiExcelFormulaEvaluator.*`, `AiExcelWorkbookModel.*`
+- `src/core/`: `AiExcelProEngine.*`, `AiCadOfficePdfBooklet.cpp`, `AiDeliverableEngine.*`, `AiReconciliationEngine.*`
+- `tests/tst_AiPdfExcelPro.cpp`, `tests/AiCorePdfExcelTests.pro` (новые)
+- Регистрация: `CMakeLists.txt`, `src/core/AiCore.pri`, `AiCoreAll.pro`, `tools/verify.ps1`, `tools/verify_linux.sh`
+- Этот журнал
+
+Запрещено: `AiWord*`, `AiNativeOfficeRenderer*`, `AiAgentService.*`, `AiAgentToolSchemas.cpp`, `AiAgentRunner.*`, `src/ui/**`, `app/**`, `dwg_core/**`, `AiDwgEngine.*`, `AiLlmClient.*`, `AiCore_global.h`, `AiHostBridge.*`.
+
+`AiReconciliationEngine.*` одновременно входит в границы Потока 3 (`S3-02` там уже изменил имена блоков). Правки Потока 5 в нём только добавляющие и лежат отдельными функциями, чтобы слияние было механическим.
+
+## Очередь карточек
+
+| Порядок | ID | Статус | Коммит | Зависимости | Задача |
+|---:|---|---|---|---|---|
+| 1 | `S5-01` | `[ ]` | — | — | Доступность QtPdf без `QLibrary("Qt6Pdf")` и `VProject.exe`; 2D-реконструкция таблиц и штампа |
+| 2 | `S5-02` | `[ ]` | — | `S5-01` | `AiPdfVisualDiffEngine`: сопоставление листов, `changed_regions`, Redline PNG/PDF |
+| 3 | `S5-03` | `[ ]` | — | — | `AiPdfVectorExtractor`: вектор PDF → DXF R2000 + **ворота CI #1** |
+| 4 | `S5-04` | `[ ]` | — | — | Именованные диапазоны, `Table1[Col]`, новые функции; сдвиг диапазонов при вставке/удалении строк |
+| 5 | `S5-05` | `[ ]` | — | `S5-01` | Титул, ведомость содержания, сквозная нумерация; сверка с PDF-спецификациями |
+| 6 | `S5-06` | `[ ]` | — | все | Сквозной пакет `AiCorePdfExcelTests` + **финальные ворота CI** |
+
+## Спецификации
+
+### S5-01
+- Единый хелпер `AiPdfDocumentReader::ensurePdfRuntime(QString *err)`. Не-Windows: `Qt6::Pdf` связан на этапе сборки, проверка всегда успешна. Windows: проверяется delay-load библиотека; текст ошибки называет приложение хоста из `appIdentity().appName`.
+- Текст страницы делится на ячейки по индивидуальным прямоугольникам символов. Новая ячейка: зазор `dx > 1.3 * charWidth` или вертикальный скачок.
+- `structuredTables`: колонки по X-кластерам, пустая ячейка сохраняется как `""` на своём месте. `titleBlockFields`: шифр, наименование, лист, листов, масштаб, стадия, организация (ГОСТ / ISO 7200 / ASME).
+- `table_rows` сохраняется для старых потребителей.
+
+### S5-02
+- Листы сопоставляются по шифру листа, затем по сходству содержимого, затем по порядку. Вставка листа не сдвигает остальные пары.
+- `changed_regions`: нормализованные координаты, мм, доля изменённых пикселей. Цвета: общее `#94A3B8`, удалено `#DC2626`, добавлено `#16A34A`.
+- Вызов: `inspectPdfBooklet` с `compare_with_path`, `output_diff_pdf`, `include_diff_images`.
+
+### S5-03
+- Чистый C++20: `xref` табличный и потоковый, `ObjStm`, `FlateDecode` с предикторами, Form XObject, `q/Q/cm`, пути, цвета, толщина, штрих, текст.
+- Выход: DXF `AC1015`; единицы мм; `drawing_scale` умножает координаты модели. Скан без векторов: `is_raster_only_scan=true`, DXF не создаётся.
+- Вызов: `inspectPdfBooklet` с `export_dxf_path`, `export_page`, `drawing_scale`.
+
+### S5-04
+- `definedNames` (глобальные и `localSheetId`), `xl/tables/table*.xml`, структурированные ссылки, функции из карточки, двумерный `INDEX` со срезами.
+- Вставка/удаление строк сдвигает `autoFilter`, `conditionalFormatting`, `dataValidations`, `table/@ref`. Диаграммы, рисунки и стили сохраняются.
+
+### S5-05
+- Титул и ведомость содержания (`RU_GOST`, `ISO_5457`, `ASME_Y14`, `UNIVERSAL`), сквозной номер страницы без растеризации; при недоступности векторного пути Qt-вариант с явным предупреждением.
+- Позиции спецификаций из `structuredTables` участвуют в сверке `DWG ↔ PDF` и `PDF ↔ Excel`.
+
+### S5-06
+- Синтетические сквозные тесты без внешних файлов и MS Office, полный `verify_linux.sh --all`, зелёный Windows CI.
+
+## Запросы на интеграцию (для владельцев запрещённых Потоку 5 файлов)
+
+`AiAgentService::validateTopLevelArguments` отклоняет параметры, которых нет в схеме инструмента (`denial_code=unknown_argument`). Поэтому новые параметры доступны из C++, но **не доступны модели**, пока их не объявят. Менять нужно одним изменением, иначе появится запись файлов мимо политики:
+
+1. `AiAgentToolSchemas.cpp`: объявить новые параметры `inspect_pdf_booklet` и `assemble_volume_release`.
+2. `AiFileBoundaryPolicy.cpp`: `compare_with_path` — чтение; `output_diff_pdf`, `export_dxf_path` — запись.
+3. `AiToolAccessPolicy.cpp`: `inspect_pdf_booklet` объявлен `ReadInput`; при заданных выходных путях добавлять `ExportFile | CreateTempFile`.
+4. `AiAgentService.cpp` (`execAssembleVolumeReleaseTool`): передать новые поля в `AiVolumeReleaseRequest`.
+
+До этого движок сам проверяет `_allowed_read_roots`, `_allowed_write_roots`, `_block_network_paths` и не перезаписывает исходные файлы.
+
+## Журнал
+
+- Ветка и рабочее дерево созданы от `origin/main` `5191d88`.
