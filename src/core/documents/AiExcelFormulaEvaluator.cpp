@@ -179,6 +179,8 @@ struct ExprValue
     bool isRange = false;
     AiExcelEvalValue scalar;
     QList<RangeItem> rangeItems;
+    int rangeRows = 0;
+    int rangeCols = 0;
 };
 
 struct Token
@@ -852,16 +854,72 @@ private:
                 return ExprValue{false, evalFunction(ident.toUpper(), args), {}};
             }
 
-            // Sheet!Cell or Sheet!A1:B2
+            // Sheet!Cell, Sheet!A1:B2, or 3D ref Sheet1:Sheet3!D10 / 'Sheet 1:Sheet 3'!A1:B2
             QString targetSheet = currentSheet;
+            QString targetSheetEnd;
             QString refIdent = ident;
-            if (peek().kind == Token::Bang) {
-                consume();
+            if (peek().kind == Token::Colon && m_pos + 2 < m_tokens.size() &&
+                m_tokens.at(m_pos + 1).kind == Token::Ident &&
+                m_tokens.at(m_pos + 2).kind == Token::Bang) {
+                consume(); // ':'
                 targetSheet = normalizeSheetNameToken(ident);
+                targetSheetEnd = normalizeSheetNameToken(consume().text);
+                consume(); // '!'
                 if (peek().kind != Token::Ident) {
-                    return ExprValue{false, makeErrVal(QStringLiteral("#REF!")), {}};
+                    return ExprValue{false, makeErrVal(QStringLiteral("#REF!")), {}, 0, 0};
                 }
                 refIdent = consume().text;
+            } else if (peek().kind == Token::Bang) {
+                consume();
+                const QString normSheet = normalizeSheetNameToken(ident);
+                const int colonPos = normSheet.indexOf(QLatin1Char(':'));
+                if (colonPos > 0 && !m_model.findSheet(normSheet)) {
+                    targetSheet = normSheet.left(colonPos).trimmed();
+                    targetSheetEnd = normSheet.mid(colonPos + 1).trimmed();
+                } else {
+                    targetSheet = normSheet;
+                }
+                if (peek().kind != Token::Ident) {
+                    return ExprValue{false, makeErrVal(QStringLiteral("#REF!")), {}, 0, 0};
+                }
+                refIdent = consume().text;
+            }
+
+            if (!targetSheetEnd.isEmpty()) {
+                int sIdx1 = -1, sIdx2 = -1;
+                for (int si = 0; si < m_model.sheets.size(); ++si) {
+                    const QString &sn = m_model.sheets.at(si).name;
+                    if (sn.compare(targetSheet, Qt::CaseInsensitive) == 0) sIdx1 = si;
+                    if (sn.compare(targetSheetEnd, Qt::CaseInsensitive) == 0) sIdx2 = si;
+                }
+                if (sIdx1 < 0 || sIdx2 < 0) {
+                    return ExprValue{false, makeErrVal(QStringLiteral("#REF!")), {}, 0, 0};
+                }
+                int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+                if (peek().kind == Token::Colon) {
+                    consume();
+                    if (peek().kind != Token::Ident) {
+                        return ExprValue{false, makeErrVal(QStringLiteral("#REF!")), {}, 0, 0};
+                    }
+                    const QString endIdent = consume().text;
+                    if (!parseEvCellCoord(refIdent, r1, c1) || !parseEvCellCoord(endIdent, r2, c2)) {
+                        return ExprValue{false, makeErrVal(QStringLiteral("#REF!")), {}, 0, 0};
+                    }
+                } else {
+                    if (!parseEvCellCoord(refIdent, r1, c1)) {
+                        return ExprValue{false, makeErrVal(QStringLiteral("#REF!")), {}, 0, 0};
+                    }
+                    r2 = r1; c2 = c1;
+                }
+                ExprValue rv;
+                rv.isRange = true;
+                for (int si = qMin(sIdx1, sIdx2); si <= qMax(sIdx1, sIdx2); ++si) {
+                    const QList<RangeItem> items = buildRangeItems(&m_model.sheets.at(si), r1, c1, r2, c2);
+                    rv.rangeItems.append(items);
+                }
+                rv.rangeRows = qAbs(r2 - r1) + 1;
+                rv.rangeCols = qAbs(c2 - c1) + 1;
+                return rv;
             }
 
             const AiExcelSheetSnapshot *sh = m_model.findSheet(targetSheet);
@@ -869,23 +927,25 @@ private:
             if (peek().kind == Token::Colon) {
                 consume();
                 if (peek().kind != Token::Ident) {
-                    return ExprValue{false, makeErrVal(QStringLiteral("#REF!")), {}};
+                    return ExprValue{false, makeErrVal(QStringLiteral("#REF!")), {}, 0, 0};
                 }
                 const QString endIdent = consume().text;
                 int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
                 if (!parseEvCellCoord(refIdent, r1, c1) || !parseEvCellCoord(endIdent, r2, c2)) {
-                    return ExprValue{false, makeErrVal(QStringLiteral("#REF!")), {}};
+                    return ExprValue{false, makeErrVal(QStringLiteral("#REF!")), {}, 0, 0};
                 }
-                if (!sh) return ExprValue{false, makeErrVal(QStringLiteral("#REF!")), {}};
+                if (!sh) return ExprValue{false, makeErrVal(QStringLiteral("#REF!")), {}, 0, 0};
                 ExprValue rv;
                 rv.isRange = true;
                 rv.rangeItems = buildRangeItems(sh, r1, c1, r2, c2);
+                rv.rangeRows = qAbs(r2 - r1) + 1;
+                rv.rangeCols = qAbs(c2 - c1) + 1;
                 return rv;
             }
 
             int r = 0, c = 0;
             if (parseEvCellCoord(refIdent, r, c)) {
-                return ExprValue{false, readCellValue(sh, r, c), {}};
+                return ExprValue{false, readCellValue(sh, r, c), {}, 0, 0};
             }
 
             // Otherwise defined name
@@ -1559,6 +1619,433 @@ private:
             return makeNumVal(total);
         }
 
+        if (fn == QLatin1String("AVERAGEIF")) {
+            if (args.size() < 2 || args.size() > 3 || !args.at(0).isRange) {
+                return makeErrVal(QStringLiteral("#VALUE!"));
+            }
+            const AiExcelEvalValue crit = toScalar(args.at(1));
+            if (crit.kind == AiExcelEvalValue::Kind::Unknown ||
+                crit.kind == AiExcelEvalValue::Kind::Error) return crit;
+            const QList<RangeItem> &critItems = args.at(0).rangeItems;
+            const QList<RangeItem> &avgItems = (args.size() == 3 && args.at(2).isRange)
+                                                   ? args.at(2).rangeItems
+                                                   : critItems;
+            const int lim = qMin(critItems.size(), avgItems.size());
+            double total = 0.0;
+            int cnt = 0;
+            for (int k = 0; k < lim; ++k) {
+                if (critItems.at(k).value.kind == AiExcelEvalValue::Kind::Unknown) return critItems.at(k).value;
+                const CriteriaMatchResult mr = matchesCriteria(critItems.at(k).value, crit);
+                if (mr == CriteriaMatchResult::TooComplex) return makeUnknownVal(QStringLiteral("wildcard_too_complex"));
+                if (mr == CriteriaMatchResult::Match) {
+                    const AiExcelEvalValue &sv = avgItems.at(k).value;
+                    if (sv.kind == AiExcelEvalValue::Kind::Unknown ||
+                        sv.kind == AiExcelEvalValue::Kind::Error) return sv;
+                    if (sv.kind == AiExcelEvalValue::Kind::Number) { total += sv.numberValue; ++cnt; }
+                }
+            }
+            return cnt > 0 ? makeNumVal(total / cnt) : makeErrVal(QStringLiteral("#DIV/0!"));
+        }
+
+        if (fn == QLatin1String("SUMIFS") || fn == QLatin1String("AVERAGEIFS")) {
+            if (args.size() < 3 || ((args.size() - 1) % 2) != 0 || !args.at(0).isRange) {
+                return makeErrVal(QStringLiteral("#VALUE!"));
+            }
+            const QList<RangeItem> &valItems = args.at(0).rangeItems;
+            const int n = valItems.size();
+            const int pairCount = (args.size() - 1) / 2;
+            QList<AiExcelEvalValue> crits;
+            for (int p = 0; p < pairCount; ++p) {
+                if (!args.at(1 + p * 2).isRange || args.at(1 + p * 2).rangeItems.size() != n) {
+                    return makeErrVal(QStringLiteral("#VALUE!"));
+                }
+                const AiExcelEvalValue c = toScalar(args.at(2 + p * 2));
+                if (c.kind == AiExcelEvalValue::Kind::Unknown || c.kind == AiExcelEvalValue::Kind::Error) return c;
+                crits.append(c);
+            }
+            double total = 0.0;
+            int cnt = 0;
+            for (int k = 0; k < n; ++k) {
+                bool allOk = true;
+                for (int p = 0; p < pairCount; ++p) {
+                    const AiExcelEvalValue &cv = args.at(1 + p * 2).rangeItems.at(k).value;
+                    if (cv.kind == AiExcelEvalValue::Kind::Unknown) return cv;
+                    const CriteriaMatchResult mr = matchesCriteria(cv, crits.at(p));
+                    if (mr == CriteriaMatchResult::TooComplex) return makeUnknownVal(QStringLiteral("wildcard_too_complex"));
+                    if (mr != CriteriaMatchResult::Match) { allOk = false; break; }
+                }
+                if (allOk) {
+                    const AiExcelEvalValue &sv = valItems.at(k).value;
+                    if (sv.kind == AiExcelEvalValue::Kind::Unknown || sv.kind == AiExcelEvalValue::Kind::Error) return sv;
+                    if (sv.kind == AiExcelEvalValue::Kind::Number) { total += sv.numberValue; ++cnt; }
+                }
+            }
+            if (fn == QLatin1String("AVERAGEIFS")) {
+                return cnt > 0 ? makeNumVal(total / cnt) : makeErrVal(QStringLiteral("#DIV/0!"));
+            }
+            return makeNumVal(total);
+        }
+
+        if (fn == QLatin1String("COUNTIFS")) {
+            if (args.size() < 2 || (args.size() % 2) != 0 || !args.at(0).isRange) {
+                return makeErrVal(QStringLiteral("#VALUE!"));
+            }
+            const int n = args.at(0).rangeItems.size();
+            const int pairCount = args.size() / 2;
+            QList<AiExcelEvalValue> crits;
+            for (int p = 0; p < pairCount; ++p) {
+                if (!args.at(p * 2).isRange || args.at(p * 2).rangeItems.size() != n) {
+                    return makeErrVal(QStringLiteral("#VALUE!"));
+                }
+                const AiExcelEvalValue c = toScalar(args.at(1 + p * 2));
+                if (c.kind == AiExcelEvalValue::Kind::Unknown || c.kind == AiExcelEvalValue::Kind::Error) return c;
+                crits.append(c);
+            }
+            int cnt = 0;
+            for (int k = 0; k < n; ++k) {
+                bool allOk = true;
+                for (int p = 0; p < pairCount; ++p) {
+                    const AiExcelEvalValue &cv = args.at(p * 2).rangeItems.at(k).value;
+                    if (cv.kind == AiExcelEvalValue::Kind::Unknown) return cv;
+                    const CriteriaMatchResult mr = matchesCriteria(cv, crits.at(p));
+                    if (mr == CriteriaMatchResult::TooComplex) return makeUnknownVal(QStringLiteral("wildcard_too_complex"));
+                    if (mr != CriteriaMatchResult::Match) { allOk = false; break; }
+                }
+                if (allOk) ++cnt;
+            }
+            return makeNumVal(static_cast<double>(cnt));
+        }
+
+        auto valuesEqualCI = [](const AiExcelEvalValue &a, const AiExcelEvalValue &b) -> bool {
+            if (a.kind == AiExcelEvalValue::Kind::Number && b.kind == AiExcelEvalValue::Kind::Number) {
+                return qAbs(a.numberValue - b.numberValue) <= 1e-12;
+            }
+            if (a.kind == AiExcelEvalValue::Kind::Bool && b.kind == AiExcelEvalValue::Kind::Bool) {
+                return a.boolValue == b.boolValue;
+            }
+            return a.toDisplayString().compare(b.toDisplayString(), Qt::CaseInsensitive) == 0;
+        };
+        auto compareLookupVals = [](const AiExcelEvalValue &a, const AiExcelEvalValue &b, int &cmpOut) -> bool {
+            if (a.kind == AiExcelEvalValue::Kind::Number && b.kind == AiExcelEvalValue::Kind::Number) {
+                cmpOut = (a.numberValue < b.numberValue) ? -1 : ((a.numberValue > b.numberValue) ? 1 : 0);
+                return true;
+            }
+            if (a.kind == AiExcelEvalValue::Kind::String && b.kind == AiExcelEvalValue::Kind::String) {
+                const int c = a.stringValue.compare(b.stringValue, Qt::CaseInsensitive);
+                cmpOut = (c < 0) ? -1 : ((c > 0) ? 1 : 0);
+                return true;
+            }
+            return false;
+        };
+
+        if (fn == QLatin1String("VLOOKUP") || fn == QLatin1String("HLOOKUP")) {
+            if (args.size() < 3 || args.size() > 4 || !args.at(1).isRange) {
+                return makeErrVal(QStringLiteral("#VALUE!"));
+            }
+            const AiExcelEvalValue key = toScalar(args.at(0));
+            if (key.kind == AiExcelEvalValue::Kind::Unknown || key.kind == AiExcelEvalValue::Kind::Error) return key;
+            double idxD = 0.0;
+            AiExcelEvalValue err;
+            if (!toNumber(toScalar(args.at(2)), idxD, err)) return err;
+            const int idx1 = qRound(idxD);
+            bool approxMatch = true;
+            if (args.size() == 4 && !toBool(toScalar(args.at(3)), approxMatch, err)) return err;
+
+            const ExprValue &tbl = args.at(1);
+            const int nRows = tbl.rangeRows > 0 ? tbl.rangeRows : tbl.rangeItems.size();
+            const int nCols = tbl.rangeCols > 0 ? tbl.rangeCols : 1;
+            const bool isVert = (fn == QLatin1String("VLOOKUP"));
+            if (idx1 < 1 || idx1 > (isVert ? nCols : nRows)) return makeErrVal(QStringLiteral("#REF!"));
+
+            const int count = isVert ? nRows : nCols;
+            int foundPos = -1;
+            for (int k = 0; k < count; ++k) {
+                const int cellIdx = isVert ? (k * nCols) : k;
+                if (cellIdx >= tbl.rangeItems.size()) break;
+                const AiExcelEvalValue &cand = tbl.rangeItems.at(cellIdx).value;
+                if (cand.kind == AiExcelEvalValue::Kind::Unknown) return cand;
+                if (!approxMatch) {
+                    if (valuesEqualCI(cand, key) ||
+                        (key.kind == AiExcelEvalValue::Kind::String && matchesCriteria(cand, key) == CriteriaMatchResult::Match)) {
+                        foundPos = k;
+                        break;
+                    }
+                } else {
+                    int cmp = 0;
+                    if (compareLookupVals(cand, key, cmp) && cmp <= 0) {
+                        foundPos = k;
+                    } else if (cmp > 0) {
+                        break;
+                    }
+                }
+            }
+            if (foundPos < 0) return makeErrVal(QStringLiteral("#N/A"));
+            const int retIdx = isVert ? (foundPos * nCols + (idx1 - 1)) : ((idx1 - 1) * nCols + foundPos);
+            if (retIdx < 0 || retIdx >= tbl.rangeItems.size()) return makeErrVal(QStringLiteral("#REF!"));
+            return tbl.rangeItems.at(retIdx).value;
+        }
+
+        if (fn == QLatin1String("XLOOKUP")) {
+            if (args.size() < 3 || args.size() > 5 || !args.at(1).isRange || !args.at(2).isRange) {
+                return makeErrVal(QStringLiteral("#VALUE!"));
+            }
+            const AiExcelEvalValue key = toScalar(args.at(0));
+            if (key.kind == AiExcelEvalValue::Kind::Unknown || key.kind == AiExcelEvalValue::Kind::Error) return key;
+            const QList<RangeItem> &lookupArr = args.at(1).rangeItems;
+            const QList<RangeItem> &retArr = args.at(2).rangeItems;
+            if (lookupArr.size() != retArr.size()) return makeErrVal(QStringLiteral("#VALUE!"));
+            int matchMode = 0;
+            if (args.size() >= 5) {
+                double mm = 0.0;
+                AiExcelEvalValue err;
+                if (!toNumber(toScalar(args.at(4)), mm, err)) return err;
+                matchMode = qRound(mm);
+            }
+            for (int k = 0; k < lookupArr.size(); ++k) {
+                const AiExcelEvalValue &cand = lookupArr.at(k).value;
+                if (cand.kind == AiExcelEvalValue::Kind::Unknown) return cand;
+                if (matchMode == 0 && valuesEqualCI(cand, key)) return retArr.at(k).value;
+                if (matchMode == 2 && matchesCriteria(cand, key) == CriteriaMatchResult::Match) return retArr.at(k).value;
+            }
+            if (matchMode == -1 || matchMode == 1) {
+                int bestIdx = -1;
+                AiExcelEvalValue bestVal;
+                for (int k = 0; k < lookupArr.size(); ++k) {
+                    int cmp = 0;
+                    if (!compareLookupVals(lookupArr.at(k).value, key, cmp)) continue;
+                    if (cmp == 0) return retArr.at(k).value;
+                    if ((matchMode == -1 && cmp < 0) || (matchMode == 1 && cmp > 0)) {
+                        if (bestIdx < 0) {
+                            bestIdx = k;
+                            bestVal = lookupArr.at(k).value;
+                        } else {
+                            int cmpBest = 0;
+                            if (compareLookupVals(lookupArr.at(k).value, bestVal, cmpBest) &&
+                                ((matchMode == -1 && cmpBest > 0) || (matchMode == 1 && cmpBest < 0))) {
+                                bestIdx = k;
+                                bestVal = lookupArr.at(k).value;
+                            }
+                        }
+                    }
+                }
+                if (bestIdx >= 0) return retArr.at(bestIdx).value;
+            }
+            return args.size() >= 4 ? toScalar(args.at(3)) : makeErrVal(QStringLiteral("#N/A"));
+        }
+
+        if (fn == QLatin1String("MATCH")) {
+            if (args.size() < 2 || args.size() > 3 || !args.at(1).isRange) {
+                return makeErrVal(QStringLiteral("#VALUE!"));
+            }
+            const AiExcelEvalValue key = toScalar(args.at(0));
+            if (key.kind == AiExcelEvalValue::Kind::Unknown || key.kind == AiExcelEvalValue::Kind::Error) return key;
+            int matchType = 1;
+            if (args.size() == 3) {
+                double mt = 1.0;
+                AiExcelEvalValue err;
+                if (!toNumber(toScalar(args.at(2)), mt, err)) return err;
+                matchType = qRound(mt);
+            }
+            const QList<RangeItem> &arr = args.at(1).rangeItems;
+            if (matchType == 0) {
+                for (int k = 0; k < arr.size(); ++k) {
+                    const AiExcelEvalValue &cand = arr.at(k).value;
+                    if (cand.kind == AiExcelEvalValue::Kind::Unknown) return cand;
+                    if (valuesEqualCI(cand, key) ||
+                        (key.kind == AiExcelEvalValue::Kind::String && matchesCriteria(cand, key) == CriteriaMatchResult::Match)) {
+                        return makeNumVal(static_cast<double>(k + 1));
+                    }
+                }
+                return makeErrVal(QStringLiteral("#N/A"));
+            }
+            int foundPos = -1;
+            for (int k = 0; k < arr.size(); ++k) {
+                int cmp = 0;
+                if (!compareLookupVals(arr.at(k).value, key, cmp)) continue;
+                if (matchType > 0) {
+                    if (cmp <= 0) foundPos = k; else break;
+                } else {
+                    if (cmp >= 0) foundPos = k; else break;
+                }
+            }
+            return foundPos >= 0 ? makeNumVal(static_cast<double>(foundPos + 1)) : makeErrVal(QStringLiteral("#N/A"));
+        }
+
+        if (fn == QLatin1String("INDEX")) {
+            if (args.size() < 2 || args.size() > 3) return makeErrVal(QStringLiteral("#VALUE!"));
+            const ExprValue &arr = args.at(0);
+            if (!arr.isRange) return makeErrVal(QStringLiteral("#VALUE!"));
+            const int nRows = arr.rangeRows > 0 ? arr.rangeRows : arr.rangeItems.size();
+            const int nCols = arr.rangeCols > 0 ? arr.rangeCols : 1;
+            double rD = 1.0, cD = 1.0;
+            AiExcelEvalValue err;
+            if (!toNumber(toScalar(args.at(1)), rD, err)) return err;
+            int rIdx = qRound(rD);
+            int cIdx = 1;
+            if (args.size() == 3) {
+                if (!toNumber(toScalar(args.at(2)), cD, err)) return err;
+                cIdx = qRound(cD);
+            } else if (nRows == 1 && nCols > 1) {
+                cIdx = rIdx;
+                rIdx = 1;
+            }
+            if (rIdx < 1 || rIdx > nRows || cIdx < 1 || cIdx > nCols) return makeErrVal(QStringLiteral("#REF!"));
+            const int flatIdx = (rIdx - 1) * nCols + (cIdx - 1);
+            if (flatIdx < 0 || flatIdx >= arr.rangeItems.size()) return makeErrVal(QStringLiteral("#REF!"));
+            return arr.rangeItems.at(flatIdx).value;
+        }
+
+        if (fn == QLatin1String("CEILING") || fn == QLatin1String("CEILING.MATH") ||
+            fn == QLatin1String("FLOOR") || fn == QLatin1String("FLOOR.MATH") ||
+            fn == QLatin1String("MROUND")) {
+            if (args.size() < 1 || args.size() > 2) return makeErrVal(QStringLiteral("#VALUE!"));
+            double x = 0.0, sig = 1.0;
+            AiExcelEvalValue err;
+            if (!toNumber(toScalar(args.at(0)), x, err)) return err;
+            if (args.size() == 2) {
+                if (!toNumber(toScalar(args.at(1)), sig, err)) return err;
+            } else if (fn == QLatin1String("MROUND")) {
+                return makeErrVal(QStringLiteral("#VALUE!"));
+            }
+            if (qAbs(sig) <= 1e-15) return (fn == QLatin1String("MROUND")) ? makeNumVal(0.0) : makeErrVal(QStringLiteral("#DIV/0!"));
+            if (fn == QLatin1String("MROUND")) {
+                if ((x > 0.0 && sig < 0.0) || (x < 0.0 && sig > 0.0)) return makeErrVal(QStringLiteral("#NUM!"));
+                return makeNumVal(std::round(x / sig) * sig);
+            }
+            const bool isCeil = fn.startsWith(QLatin1String("CEILING"));
+            const double q = x / sig;
+            return makeNumVal((isCeil ? std::ceil(q - 1e-12) : std::floor(q + 1e-12)) * sig);
+        }
+
+        if (fn == QLatin1String("PI")) {
+            if (!args.isEmpty()) return makeErrVal(QStringLiteral("#VALUE!"));
+            return makeNumVal(3.14159265358979323846);
+        }
+
+        if (fn == QLatin1String("SIN") || fn == QLatin1String("COS") || fn == QLatin1String("TAN") ||
+            fn == QLatin1String("ATAN") || fn == QLatin1String("LN") || fn == QLatin1String("LOG10") ||
+            fn == QLatin1String("EXP")) {
+            if (args.size() != 1) return makeErrVal(QStringLiteral("#VALUE!"));
+            double x = 0.0;
+            AiExcelEvalValue err;
+            if (!toNumber(toScalar(args.at(0)), x, err)) return err;
+            if (fn == QLatin1String("SIN")) return makeNumVal(std::sin(x));
+            if (fn == QLatin1String("COS")) return makeNumVal(std::cos(x));
+            if (fn == QLatin1String("TAN")) return makeNumVal(std::tan(x));
+            if (fn == QLatin1String("ATAN")) return makeNumVal(std::atan(x));
+            if (fn == QLatin1String("EXP")) return makeNumVal(std::exp(x));
+            if (x <= 0.0) return makeErrVal(QStringLiteral("#NUM!"));
+            if (fn == QLatin1String("LN")) return makeNumVal(std::log(x));
+            return makeNumVal(std::log10(x));
+        }
+
+        if (fn == QLatin1String("LOG")) {
+            if (args.size() < 1 || args.size() > 2) return makeErrVal(QStringLiteral("#VALUE!"));
+            double x = 0.0, base = 10.0;
+            AiExcelEvalValue err;
+            if (!toNumber(toScalar(args.at(0)), x, err)) return err;
+            if (args.size() == 2 && !toNumber(toScalar(args.at(1)), base, err)) return err;
+            if (x <= 0.0 || base <= 0.0 || qAbs(base - 1.0) <= 1e-12) return makeErrVal(QStringLiteral("#NUM!"));
+            return makeNumVal(std::log(x) / std::log(base));
+        }
+
+        if (fn == QLatin1String("ATAN2")) {
+            if (args.size() != 2) return makeErrVal(QStringLiteral("#VALUE!"));
+            double x = 0.0, y = 0.0;
+            AiExcelEvalValue err;
+            if (!toNumber(toScalar(args.at(0)), x, err) || !toNumber(toScalar(args.at(1)), y, err)) return err;
+            if (qAbs(x) == 0.0 && qAbs(y) == 0.0) return makeErrVal(QStringLiteral("#DIV/0!"));
+            return makeNumVal(std::atan2(y, x));
+        }
+
+        if (fn == QLatin1String("CONCAT") || fn == QLatin1String("CONCATENATE")) {
+            QString out;
+            for (const ExprValue &a : args) {
+                if (a.isRange) {
+                    for (const RangeItem &it : a.rangeItems) {
+                        if (it.value.kind == AiExcelEvalValue::Kind::Unknown || it.value.kind == AiExcelEvalValue::Kind::Error) return it.value;
+                        out += it.value.toDisplayString();
+                    }
+                } else {
+                    if (a.scalar.kind == AiExcelEvalValue::Kind::Unknown || a.scalar.kind == AiExcelEvalValue::Kind::Error) return a.scalar;
+                    out += a.scalar.toDisplayString();
+                }
+            }
+            return makeStrVal(out);
+        }
+
+        if (fn == QLatin1String("TEXT")) {
+            if (args.size() != 2) return makeErrVal(QStringLiteral("#VALUE!"));
+            const AiExcelEvalValue v = toScalar(args.at(0));
+            if (v.kind == AiExcelEvalValue::Kind::Unknown || v.kind == AiExcelEvalValue::Kind::Error) return v;
+            const QString fmt = toScalar(args.at(1)).toDisplayString();
+            if (v.kind == AiExcelEvalValue::Kind::Number) {
+                const int dotPos = fmt.indexOf(QLatin1Char('.'));
+                if (dotPos >= 0) {
+                    int dec = 0;
+                    for (int i = dotPos + 1; i < fmt.size(); ++i) {
+                        if (fmt.at(i) == QLatin1Char('0') || fmt.at(i) == QLatin1Char('#')) ++dec;
+                        else break;
+                    }
+                    QString s = QString::number(v.numberValue, 'f', dec);
+                    if (fmt.contains(QLatin1Char('%'))) {
+                        s = QString::number(v.numberValue * 100.0, 'f', dec) + QLatin1Char('%');
+                    }
+                    return makeStrVal(s);
+                }
+                if (fmt.contains(QLatin1Char('%'))) {
+                    return makeStrVal(QString::number(v.numberValue * 100.0, 'f', 0) + QLatin1Char('%'));
+                }
+                return makeStrVal(QString::number(v.numberValue, 'f', 0));
+            }
+            return makeStrVal(v.toDisplayString());
+        }
+
+        if (fn == QLatin1String("LEFT") || fn == QLatin1String("RIGHT")) {
+            if (args.size() < 1 || args.size() > 2) return makeErrVal(QStringLiteral("#VALUE!"));
+            const QString s = toScalar(args.at(0)).toDisplayString();
+            int n = 1;
+            if (args.size() == 2) {
+                double nd = 1.0;
+                AiExcelEvalValue err;
+                if (!toNumber(toScalar(args.at(1)), nd, err)) return err;
+                n = qMax(0, qRound(nd));
+            }
+            return makeStrVal(fn == QLatin1String("LEFT") ? s.left(n) : s.right(n));
+        }
+
+        if (fn == QLatin1String("MID")) {
+            if (args.size() != 3) return makeErrVal(QStringLiteral("#VALUE!"));
+            const QString s = toScalar(args.at(0)).toDisplayString();
+            double startD = 1.0, lenD = 0.0;
+            AiExcelEvalValue err;
+            if (!toNumber(toScalar(args.at(1)), startD, err) || !toNumber(toScalar(args.at(2)), lenD, err)) return err;
+            const int start1 = qRound(startD);
+            const int len = qRound(lenD);
+            if (start1 < 1 || len < 0) return makeErrVal(QStringLiteral("#VALUE!"));
+            return makeStrVal(s.mid(start1 - 1, len));
+        }
+
+        if (fn == QLatin1String("LEN")) {
+            if (args.size() != 1) return makeErrVal(QStringLiteral("#VALUE!"));
+            return makeNumVal(static_cast<double>(toScalar(args.at(0)).toDisplayString().size()));
+        }
+
+        if (fn == QLatin1String("TRIM")) {
+            if (args.size() != 1) return makeErrVal(QStringLiteral("#VALUE!"));
+            return makeStrVal(toScalar(args.at(0)).toDisplayString().simplified());
+        }
+
+        if (fn == QLatin1String("UPPER")) {
+            if (args.size() != 1) return makeErrVal(QStringLiteral("#VALUE!"));
+            return makeStrVal(toScalar(args.at(0)).toDisplayString().toUpper());
+        }
+
+        if (fn == QLatin1String("LOWER")) {
+            if (args.size() != 1) return makeErrVal(QStringLiteral("#VALUE!"));
+            return makeStrVal(toScalar(args.at(0)).toDisplayString().toLower());
+        }
+
         return makeUnknownVal(QStringLiteral("unsupported_function:%1").arg(fn));
     }
 };
@@ -2218,6 +2705,13 @@ bool AiExcelFormulaEvaluator::applyTargetedEdits(const AiExcelTargetedEditReques
              it != resOut.afterEval.cellsByAddress.constEnd(); ++it) {
             if (it.value().staleCache) {
                 cacheTargets.insert(it.key());
+                continue;
+            }
+            if (req.edits.isEmpty() || it.value().status == QLatin1String("evaluated")) {
+                const AiExcelCellSnapshot *cs = afterModel.findCell(it.value().sheetName, it.value().cellRef);
+                if (cs && (!cs->hasCachedValue || cs->cachedValue.trimmed().isEmpty())) {
+                    cacheTargets.insert(it.key());
+                }
             }
         }
         for (const QString &addr : cacheTargets) {

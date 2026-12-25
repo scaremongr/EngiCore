@@ -1,11 +1,14 @@
 #include "AiAgentService.h"
+#include "AiCadOfficeEngine.h"
 #include "AiCliSubscriptionBackend.h"
 #include "AiContextCompactor.h"
 #include "AiDomainGuide.h"
 #include "AiDwgEngine.h"
 #include "AiEvalEngine.h"
+#include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
 #include "AiTestFixtures.h"
+#include "AiWordProEngine.h"
 #include "artifacts/AiDraftTransaction.h"
 #include "artifacts/AiWorkspaceOverlay.h"
 #include "runtime/AiAgentRunner.h"
@@ -18,9 +21,14 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QDomDocument>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QPageLayout>
+#include <QPageSize>
+#include <QPainter>
+#include <QPdfWriter>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
@@ -174,6 +182,7 @@ private slots:
     void testW309PersistentDaemonSessionAndInspector();
     void testW310ModernJsTrimRemapAndTableEdit();
     void testW311QualityTopologyMepAndSmallPartAutoDim();
+    void testW314WordOffEnginesExcelFormulaCacheAndPdfCropVision();
 };
 
 void tst_AiWave3Aci::testW301BuildParityAndRepoListsValid()
@@ -3205,6 +3214,391 @@ void tst_AiWave3Aci::testW311QualityTopologyMepAndSmallPartAutoDim()
         },
         ctx);
     QVERIFY2(!badTopo.value(QStringLiteral("ok")).toBool(), "Missing DWG must fail explicitly.");
+}
+
+void tst_AiWave3Aci::testW314WordOffEnginesExcelFormulaCacheAndPdfCropVision()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+    const QString root = tmpDir.filePath(QStringLiteral("ws"));
+    const QString sb = tmpDir.filePath(QStringLiteral("sb"));
+    QVERIFY(QDir().mkpath(root));
+    QVERIFY(QDir().mkpath(sb));
+
+    AiWorkspaceOverlay overlay;
+    overlay.configure(AiWorkspaceOverlayMode::Autonomous, {root}, sb);
+    AiAgentService svc;
+    const AiToolExecutionContext ctx = AiToolExecutionContext::makeInteractiveChat(2, {root}, false);
+
+    auto readZipEntry = [&](const QString &zipPath, const QString &entryName) -> QString {
+        QTemporaryDir ex;
+        if (!ex.isValid()) return {};
+        QString err;
+        if (!AiCadOfficeEngine::extractZipToDir(zipPath, ex.path(), &err)) return {};
+        return readTextFile(QDir(ex.path()).filePath(entryName));
+    };
+
+    // ------------------------------------------------------------------
+    // 1. Word: footer stamp table, <w:proofErr> split-run, bookmark,
+    //    OFF06/OFF07 review ops, mixed A4 portrait + A3 landscape merge
+    // ------------------------------------------------------------------
+    const QByteArray contentTypesA4 = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+  <Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>
+</Types>)";
+    const QByteArray rootRels = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>)";
+    const QByteArray docRelsA4 = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdS1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rIdF1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>
+</Relationships>)";
+    const QByteArray stylesXml = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
+</w:styles>)";
+    const QByteArray footer1Xml = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:tbl>
+    <w:tr>
+      <w:tc><w:p><w:r><w:t>DESIGNATION</w:t></w:r></w:p></w:tc>
+      <w:tc><w:p><w:r><w:t></w:t></w:r></w:p></w:tc>
+    </w:tr>
+  </w:tbl>
+</w:ftr>)";
+    const QByteArray docA4Xml = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p><w:r><w:t>First marker ALPHA_RUN in body.</w:t></w:r></w:p>
+    <w:p>
+      <w:r><w:t>SPLIT_</w:t></w:r>
+      <w:proofErr w:type="spellStart"/>
+      <w:r><w:t>PLACEHOLDER</w:t></w:r>
+      <w:proofErr w:type="spellEnd"/>
+    </w:p>
+    <w:p><w:r><w:t>Review target OLD_SPEC_VAL here.</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc>
+          <w:p>
+            <w:bookmarkStart w:id="7" w:name="bm_cell"/>
+            <w:r><w:t>OLD_CELL</w:t></w:r>
+            <w:bookmarkEnd w:id="7"/>
+          </w:p>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:sectPr>
+      <w:footerReference w:type="default" r:id="rIdF1"/>
+      <w:pgSz w:w="11906" w:h="16838"/>
+    </w:sectPr>
+  </w:body>
+</w:document>)";
+
+    const QString a4Path = QDir(root).filePath(QStringLiteral("w314_a4.docx"));
+    QVERIFY(AiCadOfficeEngine::writeStoreZip(a4Path, {
+        {QStringLiteral("[Content_Types].xml"), contentTypesA4},
+        {QStringLiteral("_rels/.rels"), rootRels},
+        {QStringLiteral("word/_rels/document.xml.rels"), docRelsA4},
+        {QStringLiteral("word/styles.xml"), stylesXml},
+        {QStringLiteral("word/footer1.xml"), footer1Xml},
+        {QStringLiteral("word/document.xml"), docA4Xml}
+    }));
+
+    const QByteArray contentTypesA3 = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+</Types>)";
+    const QByteArray docRelsA3 = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdS1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>)";
+    const QByteArray docA3Xml = R"(<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Appendix A3 landscape drawing sheet.</w:t></w:r></w:p>
+    <w:sectPr>
+      <w:pgSz w:w="23811" w:h="16838" w:orient="landscape"/>
+    </w:sectPr>
+  </w:body>
+</w:document>)";
+    const QString a3Path = QDir(root).filePath(QStringLiteral("w314_a3.docx"));
+    QVERIFY(AiCadOfficeEngine::writeStoreZip(a3Path, {
+        {QStringLiteral("[Content_Types].xml"), contentTypesA3},
+        {QStringLiteral("_rels/.rels"), rootRels},
+        {QStringLiteral("word/_rels/document.xml.rels"), docRelsA3},
+        {QStringLiteral("word/styles.xml"), stylesXml},
+        {QStringLiteral("word/document.xml"), docA3Xml}
+    }));
+
+    // 1a. inspect_word_structure exposes headers_footers_tables
+    const QJsonObject inspectRes = AiWordProEngine::inspectWordStructure(QJsonObject{
+        {QStringLiteral("file_path"), a4Path}
+    });
+    QVERIFY2(inspectRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(inspectRes).toJson(QJsonDocument::Compact))));
+    const QJsonArray hfTables = inspectRes.value(QStringLiteral("result")).toObject()
+                                    .value(QStringLiteral("headers_footers_tables")).toArray();
+    QVERIFY2(!hfTables.isEmpty(), "inspectWordStructure must expose headers_footers_tables for footer1.xml stamp.");
+
+    // 1b. edit_word_document: split-run replacement + body cell preserving bookmark + footer stamp cell
+    const QString editedDocx = QDir(root).filePath(QStringLiteral("w314_edited.docx"));
+    const QJsonObject editRes = AiCadOfficeEngine::editWordDocument(QJsonObject{
+        {QStringLiteral("file_path"), a4Path},
+        {QStringLiteral("output_path"), editedDocx},
+        {QStringLiteral("overwrite_dest"), true},
+        {QStringLiteral("replacements"), QJsonObject{
+            {QStringLiteral("ALPHA_RUN"), QStringLiteral("ALPHA_OK")},
+            {QStringLiteral("SPLIT_PLACEHOLDER"), QStringLiteral("SPLIT_OK")}
+        }},
+        {QStringLiteral("edit_table_cells"), QJsonArray{
+            QJsonObject{{QStringLiteral("table_index"), 0}, {QStringLiteral("row"), 0}, {QStringLiteral("col"), 0}, {QStringLiteral("text"), QStringLiteral("NEW_CELL")}},
+            QJsonObject{{QStringLiteral("scope"), QStringLiteral("headers_footers")}, {QStringLiteral("footer_table_index"), 0}, {QStringLiteral("row"), 0}, {QStringLiteral("col"), 1}, {QStringLiteral("text"), QStringLiteral("STAMP-2026-01")}}
+        }}
+    });
+    QVERIFY2(editRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(editRes).toJson(QJsonDocument::Compact))));
+    const QString editedBodyXml = readZipEntry(editedDocx, QStringLiteral("word/document.xml"));
+    const QString editedFooterXml = readZipEntry(editedDocx, QStringLiteral("word/footer1.xml"));
+    QVERIFY2(editedBodyXml.contains(QStringLiteral("ALPHA_OK")), "Pass-1 replacement missing.");
+    QVERIFY2(editedBodyXml.contains(QStringLiteral("SPLIT_OK")), "Pass-2 split-run <w:proofErr> replacement missing.");
+    QVERIFY2(editedBodyXml.contains(QStringLiteral("NEW_CELL")), "Body cell replacement missing.");
+    QVERIFY2(editedBodyXml.contains(QStringLiteral("bm_cell")), "Bookmark inside <w:tc> must be preserved.");
+    QVERIFY2(editedFooterXml.contains(QStringLiteral("STAMP-2026-01")), "Footer stamp cell was not populated.");
+
+    // 1c. review_word_document via OFF06/OFF07 AiWordReviewEngine
+    const QString reviewedDocx = QDir(root).filePath(QStringLiteral("w314_reviewed.docx"));
+    const QJsonObject addRev = AiWordProEngine::reviewWordDocument(QJsonObject{
+        {QStringLiteral("file_path"), editedDocx},
+        {QStringLiteral("output_path"), reviewedDocx},
+        {QStringLiteral("overwrite_dest"), true},
+        {QStringLiteral("author"), QStringLiteral("Wave3Reviewer")},
+        {QStringLiteral("review_ops"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("kind"), QStringLiteral("add_tracked_replacement")},
+                {QStringLiteral("target_substring"), QStringLiteral("OLD_SPEC_VAL")},
+                {QStringLiteral("replacement_text"), QStringLiteral("NEW_SPEC_VAL")}
+            }
+        }}
+    });
+    QVERIFY2(addRev.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(addRev).toJson(QJsonDocument::Compact))));
+    const QJsonObject revInv = AiWordProEngine::reviewWordDocument(QJsonObject{
+        {QStringLiteral("file_path"), reviewedDocx},
+        {QStringLiteral("action"), QStringLiteral("inspect_review")}
+    });
+    QVERIFY2(revInv.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(revInv).toJson(QJsonDocument::Compact))));
+    const QJsonArray revisions = revInv.value(QStringLiteral("result")).toObject()
+                                     .value(QStringLiteral("revisions")).toArray();
+    QVERIFY2(!revisions.isEmpty(), "inspect_review must list tracked revisions.");
+    const QString acceptedDocx = QDir(root).filePath(QStringLiteral("w314_accepted.docx"));
+    QJsonArray acceptOps;
+    for (const QJsonValue &rv : revisions) {
+        acceptOps.append(QJsonObject{
+            {QStringLiteral("kind"), QStringLiteral("accept_revision")},
+            {QStringLiteral("revision_id"), rv.toObject().value(QStringLiteral("id")).toString()}
+        });
+    }
+    const QJsonObject acceptRes = AiWordProEngine::reviewWordDocument(QJsonObject{
+        {QStringLiteral("file_path"), reviewedDocx},
+        {QStringLiteral("output_path"), acceptedDocx},
+        {QStringLiteral("overwrite_dest"), true},
+        {QStringLiteral("review_ops"), acceptOps}
+    });
+    QVERIFY2(acceptRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(acceptRes).toJson(QJsonDocument::Compact))));
+    QVERIFY(readZipEntry(acceptedDocx, QStringLiteral("word/document.xml")).contains(QStringLiteral("NEW_SPEC_VAL")));
+
+    // 1d. merge_word_documents preserves mixed A4 portrait + A3 landscape orientations
+    const QString mergedDocx = QDir(root).filePath(QStringLiteral("w314_merged.docx"));
+    const QJsonObject mergeRes = AiWordProEngine::mergeWordDocuments(QJsonObject{
+        {QStringLiteral("sources"), QJsonArray{editedDocx, a3Path}},
+        {QStringLiteral("output_path"), mergedDocx},
+        {QStringLiteral("overwrite_dest"), true}
+    });
+    QVERIFY2(mergeRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(mergeRes).toJson(QJsonDocument::Compact))));
+    const QString mergedXml = readZipEntry(mergedDocx, QStringLiteral("word/document.xml"));
+    QVERIFY2(mergedXml.contains(QStringLiteral("11906")), "Merged DOCX lost A4 portrait width.");
+    QVERIFY2(mergedXml.contains(QStringLiteral("23811")), "Merged DOCX lost A3 landscape width.");
+    QVERIFY2(mergedXml.contains(QStringLiteral("landscape")), "Merged DOCX lost landscape orientation.");
+
+    // ------------------------------------------------------------------
+    // 2. Excel: auto <v> cache in build_excel_pro, edit_excel_document,
+    //    recalculate_excel_formulas (empty edits[]), new funcs & 3D refs
+    // ------------------------------------------------------------------
+    auto readSheetFormulaCaches = [&](const QString &xlsxPath, const QString &sheetXmlPath) -> QMap<QString, QString> {
+        QMap<QString, QString> out;
+        const QString xml = readZipEntry(xlsxPath, sheetXmlPath);
+        QDomDocument dom;
+        if (!dom.setContent(xml)) return out;
+        const QDomNodeList cells = dom.elementsByTagName(QStringLiteral("c"));
+        for (int i = 0; i < cells.count(); ++i) {
+            const QDomElement c = cells.at(i).toElement();
+            if (c.firstChildElement(QStringLiteral("f")).isNull()) continue;
+            const QString ref = c.attribute(QStringLiteral("r"));
+            const QDomElement v = c.firstChildElement(QStringLiteral("v"));
+            out.insert(ref, v.isNull() ? QString() : v.text());
+        }
+        return out;
+    };
+
+    const QString xlsxPath = QDir(root).filePath(QStringLiteral("w314_calc.xlsx"));
+    const QJsonObject buildXlsx = AiExcelProEngine::buildExcelPro(QJsonObject{
+        {QStringLiteral("output_path"), xlsxPath},
+        {QStringLiteral("overwrite_dest"), true},
+        {QStringLiteral("sheets"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Sheet1")},
+                {QStringLiteral("rows"), QJsonArray{
+                    QJsonArray{QStringLiteral("A"), 10, 100, 5},
+                    QJsonArray{QStringLiteral("B"), 20, 200, 0},
+                    QJsonArray{QStringLiteral("A"), 30, 300, 0},
+                    QJsonArray{QStringLiteral("C"), 40, 400, 0},
+                    QJsonArray{
+                        QStringLiteral("=VLOOKUP(\"B\",A1:B4,2,FALSE)"),
+                        QStringLiteral("=SUMIFS(C1:C4,A1:A4,\"A\")"),
+                        QStringLiteral("=COUNTIFS(A1:A4,\"A\")"),
+                        QStringLiteral("=AVERAGEIF(A1:A4,\"A\",C1:C4)")
+                    },
+                    QJsonArray{
+                        QStringLiteral("=INDEX(B1:B4,MATCH(\"C\",A1:A4,0))"),
+                        QStringLiteral("=XLOOKUP(\"B\",A1:A4,B1:B4,-1)"),
+                        QStringLiteral("=MROUND(17,5)"),
+                        QStringLiteral("=LEFT(\"ENGICORE\",4)")
+                    },
+                    QJsonArray{
+                        QStringLiteral("=CEILING(12.2,1)"),
+                        QStringLiteral("=SUM(Sheet1:Sheet2!D1)"),
+                        QStringLiteral(""),
+                        QStringLiteral("")
+                    }
+                }}
+            },
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Sheet2")},
+                {QStringLiteral("rows"), QJsonArray{
+                    QJsonArray{QStringLiteral("X"), 1, 2, 7}
+                }}
+            }
+        }}
+    });
+    QVERIFY2(buildXlsx.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(buildXlsx).toJson(QJsonDocument::Compact))));
+    const QMap<QString, QString> caches1 = readSheetFormulaCaches(xlsxPath, QStringLiteral("xl/worksheets/sheet1.xml"));
+    QCOMPARE(caches1.value(QStringLiteral("A5")).toDouble(), 20.0);
+    QCOMPARE(caches1.value(QStringLiteral("B5")).toDouble(), 400.0);
+    QCOMPARE(caches1.value(QStringLiteral("C5")).toDouble(), 2.0);
+    QCOMPARE(caches1.value(QStringLiteral("D5")).toDouble(), 200.0);
+    QCOMPARE(caches1.value(QStringLiteral("A6")).toDouble(), 40.0);
+    QCOMPARE(caches1.value(QStringLiteral("B6")).toDouble(), 20.0);
+    QCOMPARE(caches1.value(QStringLiteral("C6")).toDouble(), 15.0);
+    QCOMPARE(caches1.value(QStringLiteral("D6")), QStringLiteral("ENGI"));
+    QCOMPARE(caches1.value(QStringLiteral("A7")).toDouble(), 13.0);
+    QCOMPARE(caches1.value(QStringLiteral("B7")).toDouble(), 12.0);
+
+    // Edit input C1 -> 150 via editExcelDocument and verify auto <v> recomputation
+    const QString xlsxEdited = QDir(root).filePath(QStringLiteral("w314_calc_edited.xlsx"));
+    const QJsonObject editXlsx = AiCadOfficeEngine::editExcelDocument(QJsonObject{
+        {QStringLiteral("file_path"), xlsxPath},
+        {QStringLiteral("output_path"), xlsxEdited},
+        {QStringLiteral("overwrite_dest"), true},
+        {QStringLiteral("edit_cells"), QJsonArray{
+            QJsonObject{{QStringLiteral("sheet"), QStringLiteral("Sheet1")}, {QStringLiteral("cell"), QStringLiteral("C1")}, {QStringLiteral("value"), 150}}
+        }}
+    });
+    QVERIFY2(editXlsx.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(editXlsx).toJson(QJsonDocument::Compact))));
+    const QMap<QString, QString> caches2 = readSheetFormulaCaches(xlsxEdited, QStringLiteral("xl/worksheets/sheet1.xml"));
+    QCOMPARE(caches2.value(QStringLiteral("B5")).toDouble(), 450.0);
+    QCOMPARE(caches2.value(QStringLiteral("D5")).toDouble(), 225.0);
+
+    // recalculate_excel_formulas with EMPTY edits[] still writes computed <v> to output_path
+    const QString xlsxRecalc = QDir(root).filePath(QStringLiteral("w314_calc_recalc.xlsx"));
+    const QJsonObject recalcRes = overlay.executeTool(
+        svc, QStringLiteral("recalculate_excel_formulas"),
+        QJsonObject{
+            {QStringLiteral("file_path"), xlsxEdited},
+            {QStringLiteral("output_path"), xlsxRecalc},
+            {QStringLiteral("edits"), QJsonArray{}}
+        },
+        ctx);
+    QVERIFY2(recalcRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(recalcRes).toJson(QJsonDocument::Compact))));
+    const QMap<QString, QString> caches3 = readSheetFormulaCaches(xlsxRecalc, QStringLiteral("xl/worksheets/sheet1.xml"));
+    QCOMPARE(caches3.value(QStringLiteral("B5")).toDouble(), 450.0);
+
+    // Negative test: missing XLSX fails explicitly
+    const QJsonObject badXlsx = overlay.executeTool(
+        svc, QStringLiteral("recalculate_excel_formulas"),
+        QJsonObject{{QStringLiteral("file_path"), QDir(root).filePath(QStringLiteral("missing.xlsx"))}},
+        ctx);
+    QVERIFY(!badXlsx.value(QStringLiteral("ok")).toBool());
+
+    // ------------------------------------------------------------------
+    // 3. PDF: crop_rect isolates stamp text, table_rows present,
+    //    include_vision_images attaches PNG _vision_images
+    // ------------------------------------------------------------------
+    const QString pdfPath = QDir(root).filePath(QStringLiteral("w314_sheet.pdf"));
+    {
+        QPdfWriter writer(pdfPath);
+        writer.setPageSize(QPageSize(QPageSize::A4));
+        writer.setPageOrientation(QPageLayout::Portrait);
+        writer.setResolution(150);
+        QPainter painter(&writer);
+        const int pw = writer.width();
+        const int ph = writer.height();
+        painter.setFont(QFont(QStringLiteral("DejaVu Sans"), 18));
+        painter.drawText(QRect(pw * 0.08, ph * 0.08, pw * 0.55, ph * 0.08),
+                         QStringLiteral("BODY_MAIN_TEXT_991"));
+        painter.drawText(QRect(pw * 0.60, ph * 0.84, pw * 0.35, ph * 0.08),
+                         QStringLiteral("STAMP_CODE_AB12"));
+        painter.end();
+    }
+    QVERIFY(QFileInfo::exists(pdfPath));
+
+    const QJsonObject pdfRes = overlay.executeTool(
+        svc, QStringLiteral("read_pdf_pages"),
+        QJsonObject{
+            {QStringLiteral("file_path"), pdfPath},
+            {QStringLiteral("page_range"), QStringLiteral("1")},
+            {QStringLiteral("crop_rect"), QJsonArray{0.5, 0.75, 0.5, 0.25}},
+            {QStringLiteral("include_vision_images"), true},
+            {QStringLiteral("enable_ocr"), false}
+        },
+        ctx);
+    QVERIFY2(pdfRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(pdfRes).toJson(QJsonDocument::Compact))));
+    const QJsonObject pdfObj = pdfRes.value(QStringLiteral("result")).toObject();
+    const QJsonArray pages = pdfObj.value(QStringLiteral("pages")).toArray();
+    QCOMPARE(pages.size(), 1);
+    const QJsonObject p0 = pages.at(0).toObject();
+    const QString croppedText = p0.value(QStringLiteral("combined_text")).toString();
+    QVERIFY2(croppedText.contains(QStringLiteral("STAMP_CODE_AB12")),
+             qPrintable(QStringLiteral("Expected stamp text in crop, got: %1").arg(croppedText)));
+    QVERIFY2(!croppedText.contains(QStringLiteral("BODY_MAIN_TEXT_991")),
+             qPrintable(QStringLiteral("Body text should be excluded from crop, got: %1").arg(croppedText)));
+    QVERIFY(p0.contains(QStringLiteral("table_rows")));
+    const QJsonArray visionImgs = pdfObj.value(QStringLiteral("_vision_images")).toArray();
+    QVERIFY2(!visionImgs.isEmpty(), "Expected _vision_images PNG entry when include_vision_images=true.");
+
+    // Negative test: missing PDF fails explicitly
+    const QJsonObject badPdf = overlay.executeTool(
+        svc, QStringLiteral("read_pdf_pages"),
+        QJsonObject{{QStringLiteral("file_path"), QDir(root).filePath(QStringLiteral("missing.pdf"))}},
+        ctx);
+    QVERIFY(!badPdf.value(QStringLiteral("ok")).toBool());
 }
 
 QTEST_MAIN(tst_AiWave3Aci)

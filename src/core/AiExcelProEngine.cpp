@@ -3,6 +3,7 @@
 #include "AiCadOfficeEngine.h"
 #include "AiOoxmlArchive.h"
 #include "AiToolCancellation.h"
+#include "documents/AiExcelFormulaEvaluator.h"
 #include "documents/AiExcelWorkbookModel.h"
 
 #include <QDir>
@@ -1810,6 +1811,23 @@ QJsonObject AiExcelProEngine::buildExcelPro(const QJsonObject &rawArgs)
 
     if (!AiCadOfficeEngine::writeStoreZip(outputPath, zipEntries)) {
         return makeError(QStringLiteral("Не удалось записать файл Excel: %1").arg(outputPath));
+    }
+
+    // W3-14: Automatically compute and embed cached <v> values for all supported formulas without Excel
+    if (totalFormulasWritten > 0) {
+        const QString tmpRefreshed = outputPath + QStringLiteral(".recalc_tmp");
+        AiExcelTargetedEditRequest rReq;
+        rReq.sourcePath = outputPath;
+        rReq.outputPath = tmpRefreshed;
+        rReq.overwriteDest = true;
+        rReq.updateComputedCaches = true;
+        AiExcelTargetedEditResult rRes;
+        if (AiExcelFormulaEvaluator::applyTargetedEdits(rReq, rRes) && rRes.ok && QFileInfo::exists(tmpRefreshed)) {
+            QFile::remove(outputPath);
+            QFile::rename(tmpRefreshed, outputPath);
+        } else if (QFileInfo::exists(tmpRefreshed)) {
+            QFile::remove(tmpRefreshed);
+        }
     }
 
     QJsonObject res{

@@ -5,7 +5,11 @@
 #include "AiOoxmlArchive.h"
 #include "AiToolCancellation.h"
 #include "documents/AiWordDocumentModel.h"
+#include "documents/AiWordEditEngine.h"
+#include "documents/AiWordPackageMerger.h"
+#include "documents/AiWordReviewEngine.h"
 #include "documents/AiWordSchemaAndIds.h"
+#include "documents/AiWordStructureEditor.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -301,26 +305,32 @@ QList<QDomNode> parseFragmentNodes(QDomDocument &targetDom, const QString &fragm
 void setCellTextPreservingStyle(QDomDocument &dom, QDomElement &tc, const QString &newText)
 {
     const QStringList lines = newText.split('\n');
-    QDomElement firstP = tc.firstChildElement(QStringLiteral("w:p"));
+    QList<QDomElement> existingPs;
+    for (QDomElement p = tc.firstChildElement(QStringLiteral("w:p")); !p.isNull(); p = p.nextSiblingElement(QStringLiteral("w:p"))) {
+        existingPs.append(p);
+    }
     QDomElement templatePPr;
     QDomElement templateRPr;
-    if (!firstP.isNull()) {
-        templatePPr = firstP.firstChildElement(QStringLiteral("w:pPr"));
-        const QDomElement firstR = firstP.firstChildElement(QStringLiteral("w:r"));
-        if (!firstR.isNull()) templateRPr = firstR.firstChildElement(QStringLiteral("w:rPr"));
+    if (!existingPs.isEmpty()) {
+        templatePPr = existingPs.first().firstChildElement(QStringLiteral("w:pPr")).cloneNode(true).toElement();
+        const QDomElement firstR = existingPs.first().firstChildElement(QStringLiteral("w:r"));
+        if (!firstR.isNull()) templateRPr = firstR.firstChildElement(QStringLiteral("w:rPr")).cloneNode(true).toElement();
     }
 
-    // Remove existing paragraphs from cell while keeping <w:tcPr>
-    QList<QDomNode> toRem;
-    for (QDomNode n = tc.firstChild(); !n.isNull(); n = n.nextSibling()) {
-        if (n.isElement() && n.toElement().tagName() == QStringLiteral("w:tcPr")) continue;
-        toRem.append(n);
-    }
-    for (const QDomNode &n : toRem) tc.removeChild(n);
-
-    for (const QString &ln : lines) {
-        QDomElement p = dom.createElement(QStringLiteral("w:p"));
-        if (!templatePPr.isNull()) p.appendChild(templatePPr.cloneNode(true));
+    auto setSingleParaText = [&](QDomElement &p, const QString &ln) {
+        // Keep <w:pPr>, <w:bookmarkStart>, <w:bookmarkEnd>, <w:fldSimple>, etc. intact; update existing text runs in place.
+        const QDomNodeList tNodes = p.elementsByTagName(QStringLiteral("w:t"));
+        if (tNodes.count() > 0) {
+            QDomElement t0 = tNodes.at(0).toElement();
+            t0.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
+            while (t0.hasChildNodes()) t0.removeChild(t0.firstChild());
+            t0.appendChild(dom.createTextNode(ln));
+            for (int k = 1; k < tNodes.count(); ++k) {
+                QDomElement ex = tNodes.at(k).toElement();
+                while (ex.hasChildNodes()) ex.removeChild(ex.firstChild());
+            }
+            return;
+        }
         QDomElement r = dom.createElement(QStringLiteral("w:r"));
         if (!templateRPr.isNull()) r.appendChild(templateRPr.cloneNode(true));
         QDomElement t = dom.createElement(QStringLiteral("w:t"));
@@ -328,7 +338,30 @@ void setCellTextPreservingStyle(QDomDocument &dom, QDomElement &tc, const QStrin
         t.appendChild(dom.createTextNode(ln));
         r.appendChild(t);
         p.appendChild(r);
-        tc.appendChild(p);
+    };
+
+    for (int i = 0; i < lines.size(); ++i) {
+        if (i < existingPs.size()) {
+            setSingleParaText(existingPs[i], lines[i]);
+        } else {
+            QDomElement p = dom.createElement(QStringLiteral("w:p"));
+            if (!templatePPr.isNull()) p.appendChild(templatePPr.cloneNode(true));
+            setSingleParaText(p, lines[i]);
+            tc.appendChild(p);
+        }
+    }
+    // Only remove surplus trailing paragraphs if they carry no bookmarks/fields
+    for (int i = lines.size(); i < existingPs.size(); ++i) {
+        QDomElement p = existingPs[i];
+        const bool hasKeepNodes = !p.elementsByTagName(QStringLiteral("w:bookmarkStart")).isEmpty()
+                               || !p.elementsByTagName(QStringLiteral("w:bookmarkEnd")).isEmpty()
+                               || !p.elementsByTagName(QStringLiteral("w:fldChar")).isEmpty()
+                               || !p.elementsByTagName(QStringLiteral("w:fldSimple")).isEmpty();
+        if (hasKeepNodes) {
+            setSingleParaText(p, QString());
+        } else {
+            tc.removeChild(p);
+        }
     }
 }
 
@@ -1928,12 +1961,25 @@ QJsonObject AiWordProEngine::inspectWordStructure(const QJsonObject &args)
     }
 
     QJsonArray headersFootersFiles;
-    for (const AiWordPartModel &hp : model.headers) {
-        headersFootersFiles.append(hp.partPath.mid(QStringLiteral("word/").size()));
-    }
-    for (const AiWordPartModel &fp : model.footers) {
-        headersFootersFiles.append(fp.partPath.mid(QStringLiteral("word/").size()));
-    }
+    QJsonArray headersFootersTables;
+    auto collectPartTables = [&](const QList<AiWordPartModel> &parts, bool isHdrPart) {
+        for (const AiWordPartModel &part : parts) {
+            const QString basePart = part.partPath.mid(QStringLiteral("word/").size());
+            headersFootersFiles.append(basePart);
+            int ptIdx = 0;
+            for (const AiWordBlock &blk : part.blocks) {
+                if (blk.kind != AiWordBlock::Kind::Table) continue;
+                QJsonObject tj = inspectTableModel(blk.table, -1);
+                tj.insert(QStringLiteral("scope"), isHdrPart ? QStringLiteral("header") : QStringLiteral("footer"));
+                tj.insert(QStringLiteral("part_path"), part.partPath);
+                tj.insert(QStringLiteral("part"), basePart);
+                tj.insert(isHdrPart ? QStringLiteral("header_table_index") : QStringLiteral("footer_table_index"), ptIdx++);
+                headersFootersTables.append(tj);
+            }
+        }
+    };
+    collectPartTables(model.headers, true);
+    collectPartTables(model.footers, false);
 
     const bool hasTrackChanges = !model.trackedChanges.isEmpty();
     const int sectionsCount = model.sectionsCount;
@@ -1948,6 +1994,7 @@ QJsonObject AiWordProEngine::inspectWordStructure(const QJsonObject &args)
         {"sections_count", sectionsCount},
         {"has_track_changes", hasTrackChanges},
         {"headers_footers_files", headersFootersFiles},
+        {"headers_footers_tables", headersFootersTables},
         {"outline", outlineJson},
         {"tables", tablesJson},
         {"elements", elementsJson},
@@ -2583,6 +2630,18 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
         };
         for (const QJsonValue &cv : editCells) {
             const QJsonObject co = cv.toObject();
+            const QString scope = co.value(QStringLiteral("scope")).toString().trimmed().toLower();
+            const QString partTarget = co.value(QStringLiteral("part_path")).toString(
+                co.value(QStringLiteral("part")).toString()).trimmed().toLower();
+            if (scope == QLatin1String("headers_footers") ||
+                scope == QLatin1String("header") ||
+                scope == QLatin1String("footer") ||
+                co.contains(QStringLiteral("footer_table_index")) ||
+                co.contains(QStringLiteral("header_table_index")) ||
+                partTarget.contains(QStringLiteral("header")) ||
+                partTarget.contains(QStringLiteral("footer"))) {
+                continue;
+            }
             const int tIdx = co.value("table_index").toInt(0);
             const int row = co.value("row").toInt(-1);
             const int col = co.value("col").toInt(-1);
@@ -3338,6 +3397,74 @@ QJsonObject AiWordProEngine::reviewWordDocument(const QJsonObject &args)
         }
         editArgs.remove(QStringLiteral("spec_json"));
     }
+
+    // W3-14: Route inspection & accept/reject/comment thread ops through OFF06/OFF07 AiWordReviewEngine
+    const QString action = editArgs.value(QStringLiteral("action")).toString().trimmed().toLower();
+    const QString filePath = editArgs.value(QStringLiteral("file_path")).toString().trimmed();
+    const QJsonArray reviewOps = editArgs.value(QStringLiteral("review_ops")).toArray();
+    if (action == QLatin1String("inspect_review") || action == QLatin1String("inspect")) {
+        if (filePath.isEmpty() || !QFileInfo::exists(filePath)) {
+            return makeError(QStringLiteral("Укажите существующий file_path для inspect_review."));
+        }
+        AiWordReviewInventory inv;
+        QString err;
+        if (!AiWordReviewEngine::inspectReviewItems(filePath, inv, &err) || !inv.ok) {
+            return makeError(err.isEmpty() ? inv.error : err);
+        }
+        return makeOk(inv.toJson());
+    }
+    if (!reviewOps.isEmpty() && !filePath.isEmpty()) {
+        AiWordReviewRequest req;
+        req.sourcePath = filePath;
+        req.outputPath = editArgs.value(QStringLiteral("output_path")).toString().trimmed();
+        if (req.outputPath.isEmpty()) {
+            const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+            req.outputPath = AiCadOfficeEngine::defaultTempDir() + QStringLiteral("reviewed_%1.docx").arg(uid);
+        }
+        req.overwriteDest = editArgs.value(QStringLiteral("overwrite_dest")).toBool(false);
+        req.allowDropSignatures = editArgs.value(QStringLiteral("allow_drop_signatures")).toBool(false);
+        req.expectedRevisionSha256 = editArgs.value(QStringLiteral("expected_revision_sha256")).toString().trimmed();
+        const QString defaultAuthor = editArgs.value(QStringLiteral("author")).toString(QStringLiteral("AiCore")).trimmed();
+        for (const QJsonValue &ov : reviewOps) {
+            if (!ov.isObject()) continue;
+            const QJsonObject o = ov.toObject();
+            AiWordReviewOp op;
+            const QString k = o.value(QStringLiteral("kind")).toString(
+                o.value(QStringLiteral("action")).toString()).trimmed().toLower();
+            if (k == QLatin1String("accept_revision") || k == QLatin1String("accept")) op.kind = AiWordReviewOp::Kind::AcceptRevision;
+            else if (k == QLatin1String("reject_revision") || k == QLatin1String("reject")) op.kind = AiWordReviewOp::Kind::RejectRevision;
+            else if (k == QLatin1String("add_tracked_replacement") || k == QLatin1String("replace")) op.kind = AiWordReviewOp::Kind::AddTrackedReplacement;
+            else if (k == QLatin1String("add_comment") || k == QLatin1String("comment")) op.kind = AiWordReviewOp::Kind::AddComment;
+            else if (k == QLatin1String("reply_comment") || k == QLatin1String("reply")) op.kind = AiWordReviewOp::Kind::ReplyComment;
+            else if (k == QLatin1String("set_thread_resolved") || k == QLatin1String("resolve")) op.kind = AiWordReviewOp::Kind::SetThreadResolved;
+            else if (k == QLatin1String("delete_comment") || k == QLatin1String("delete")) op.kind = AiWordReviewOp::Kind::DeleteComment;
+            else continue;
+            op.opId = o.value(QStringLiteral("op_id")).toString();
+            op.revisionId = o.value(QStringLiteral("revision_id")).toString();
+            op.partPath = o.value(QStringLiteral("part_path")).toString(QStringLiteral("word/document.xml"));
+            op.targetSubstring = o.value(QStringLiteral("target_substring")).toString(o.value(QStringLiteral("find")).toString());
+            op.replacementText = o.value(QStringLiteral("replacement_text")).toString(o.value(QStringLiteral("replace")).toString());
+            op.commentId = o.value(QStringLiteral("comment_id")).toString();
+            op.author = o.value(QStringLiteral("author")).toString(defaultAuthor);
+            op.initials = o.value(QStringLiteral("initials")).toString();
+            op.dateIso = o.value(QStringLiteral("date_iso")).toString();
+            op.commentText = o.value(QStringLiteral("comment_text")).toString(o.value(QStringLiteral("text")).toString());
+            op.resolved = o.value(QStringLiteral("resolved")).toBool(true);
+            op.deleteThread = o.value(QStringLiteral("delete_thread")).toBool(false);
+            op.allowAlreadyResolved = o.value(QStringLiteral("allow_already_resolved")).toBool(true);
+            if (o.contains(QStringLiteral("block_path"))) {
+                op.targetLocator.partPath = op.partPath;
+                op.targetLocator.blockPath = o.value(QStringLiteral("block_path")).toString();
+            }
+            req.ops.append(op);
+        }
+        AiWordReviewResult res;
+        if (!AiWordReviewEngine::applyReviewOps(req, res) || !res.ok) {
+            return makeError(res.error.isEmpty() ? QStringLiteral("Ошибка выполнения операций рецензирования Word.") : res.error);
+        }
+        return makeOk(res.toJson());
+    }
+
     if (editArgs.value("replacements").isObject() && !editArgs.value("replacements").toObject().isEmpty() &&
         !editArgs.contains("tracked_replacements")) {
         editArgs.insert("tracked_replacements", editArgs.value("replacements").toObject());
@@ -3408,6 +3535,65 @@ QJsonObject AiWordProEngine::mergeWordDocuments(const QJsonObject &args)
         }
         if (!convTmp.isEmpty()) tempsToRemove.append(convTmp);
         resolved.append({docxPath, pageBreak});
+    }
+
+    // W3-14: Route through OFF09 AiWordPackageMerger to preserve mixed <w:sectPr> orientations (e.g. A4 portrait + A3 landscape),
+    // remap styles/numbering/footnotes/comments/media/drawings safely, and audit resulting OOXML package.
+    {
+        QString outPath = args.value(QStringLiteral("output_path")).toString().trimmed();
+        if (outPath.isEmpty()) {
+            QString slug = args.value(QStringLiteral("code")).toString().trimmed();
+            if (slug.isEmpty()) slug = QStringLiteral("merged_word");
+            slug.replace(QRegularExpression(QStringLiteral("[^\\p{L}\\p{N}_.-]")), QStringLiteral("_"));
+            outPath = AiCadOfficeEngine::defaultTempDir() + QStringLiteral("%1_%2.docx").arg(slug, uid);
+        }
+        QDir().mkpath(QFileInfo(outPath).absolutePath());
+
+        AiWordMergeRequest mReq;
+        for (const ResolvedDoc &rd : resolved) mReq.inputPaths.append(rd.docxPath);
+        mReq.outputPath = outPath;
+        mReq.overwriteDest = args.value(QStringLiteral("overwrite_dest")).toBool(true);
+        mReq.allowDropSignatures = args.value(QStringLiteral("allow_drop_signatures")).toBool(false);
+        mReq.insertSectionBreakBetweenDocs = args.value(QStringLiteral("insert_section_breaks")).toBool(true);
+
+        AiWordMergeResult mRes;
+        if (AiWordPackageMerger::mergePackages(mReq, mRes) && mRes.ok) {
+            cleanup();
+            QJsonObject res = mRes.toJson();
+            res.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(mRes.outputPath));
+            res.insert(QStringLiteral("documents_merged"), resolved.size());
+            res.insert(QStringLiteral("media_remapped"), mRes.remappedMediaCount);
+            res.insert(QStringLiteral("merged"), true);
+            res.insert(QStringLiteral("engine"), QStringLiteral("AiWordPackageMerger"));
+
+            if (args.value(QStringLiteral("also_export_pdf")).toBool(false)) {
+                QJsonObject pdfArgs{
+                    {QStringLiteral("file_path"), mRes.outputPath},
+                    {QStringLiteral("preview_pages"), args.value(QStringLiteral("preview_pages")).toInt(0)}
+                };
+                const QJsonObject pdfRes = AiCadOfficeEngine::convertToPdf(pdfArgs);
+                if (pdfRes.value(QStringLiteral("ok")).toBool()) {
+                    const QJsonObject pr = pdfRes.value(QStringLiteral("result")).toObject();
+                    res.insert(QStringLiteral("pdf_output_path"), pr.value(QStringLiteral("output_path")));
+                    res.insert(QStringLiteral("pdf_page_count"), pr.value(QStringLiteral("page_count")));
+                    if (pr.contains(QStringLiteral("_vision_images"))) {
+                        res.insert(QStringLiteral("_vision_images"), pr.value(QStringLiteral("_vision_images")));
+                    }
+                } else {
+                    res.insert(QStringLiteral("pdf_export_warning"), pdfRes.value(QStringLiteral("error")).toString());
+                }
+            }
+            if (args.value(QStringLiteral("project_id")).toInt(0) > 0) {
+                const QJsonObject up = AiCadOfficeEngine::uploadAndApplyMetadata(mRes.outputPath, args);
+                for (auto it = up.constBegin(); it != up.constEnd(); ++it) res.insert(it.key(), it.value());
+            }
+            return makeOk(res);
+        }
+        // Fallback to legacy merger only if AiWordPackageMerger returned error
+        if (mRes.error.contains(QStringLiteral("подпис"), Qt::CaseInsensitive)) {
+            cleanup();
+            return makeError(mRes.error);
+        }
     }
 
     AiOoxmlWorkDir baseWorkTempDir(QStringLiteral("mrg_wbase"));
