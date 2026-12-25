@@ -28,6 +28,7 @@ struct AICORE_EXPORT AiParametric3dPartMesh
     double bboxMax[3] = {0.0, 0.0, 0.0};
     double volumeMm3 = 0.0;
     double surfaceAreaMm2 = 0.0;
+    bool isManifold = false;
 };
 
 struct AICORE_EXPORT AiParametric3dModel
@@ -48,13 +49,25 @@ struct AICORE_EXPORT AiParametric3dModel
 /// Supports box (with chamfer), cylinder (with bevel), cone/frustum, sphere,
 /// extrude (with fillet/taper/bevel & concave ear-clipping), loft (variable
 /// cross-sections with arc-length resampling & sharp-edge/apex handling),
-/// revolve (partial or full), and raw indexed mesh.
+/// revolve (partial or full), raw indexed mesh, watertight BSP CSG booleans
+/// (union, subtract, intersect), hole (through/blind/chamfer/counterbore),
+/// shell, and linear/circular 3D arrays.
 class AICORE_EXPORT AiParametric3dEngine
 {
 public:
     static bool buildFromJson(const QJsonObject &spec,
                               AiParametric3dModel &outModel,
                               QString *errOut = nullptr);
+
+    /// Pure C++20 BSP-tree CSG boolean ("union" | "subtract" | "intersect").
+    static bool csgBoolean(const AiParametric3dPartMesh &a,
+                           const AiParametric3dPartMesh &b,
+                           const QString &op,
+                           AiParametric3dPartMesh &outMesh,
+                           QString *errOut = nullptr);
+
+    /// Checks closed two-manifold topology (every directed edge has exact opposite twin, positive volume).
+    static bool isWatertightManifold(const AiParametric3dPartMesh &mesh);
 
     static bool exportIfc4(const AiParametric3dModel &model,
                            const QString &outputIfcPath,
