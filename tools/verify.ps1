@@ -679,20 +679,20 @@ try {
         function Get-CmakeSourceSet([string]$Text, [string]$VarName) {
             $m = [regex]::Match($Text, "(?s)set\s*\(\s*$([regex]::Escape($VarName))\b([^)]*)\)")
             if (-not $m.Success) { throw "Could not find CMake variable '$VarName' in CMakeLists.txt" }
-            $set = New-Object 'System.Collections.Generic.HashSet[string]'
+            $items = New-Object 'System.Collections.Generic.List[string]'
             foreach ($im in [regex]::Matches($m.Groups[1].Value, '\bsrc/[^\s#)]+')) {
-                [void]$set.Add($im.Value.Trim())
+                $items.Add($im.Value.Trim()) | Out-Null
             }
-            return $set
+            return @($items | Sort-Object -Unique)
         }
         function Get-PriSourceSet([string]$Text, [string]$VarName, [string]$Prefix) {
             $m = [regex]::Match($Text, "(?s)\b$([regex]::Escape($VarName))\s*\+=\s*(.*?)(?:\r?\n\r?\n|\r?\n[A-Z_]+\s*\+=|\r?\nwin32|\z)")
             if (-not $m.Success) { throw "Could not find qmake variable '$VarName'" }
-            $set = New-Object 'System.Collections.Generic.HashSet[string]'
+            $items = New-Object 'System.Collections.Generic.List[string]'
             foreach ($im in [regex]::Matches($m.Groups[1].Value, '\$\$PWD/([^\s\\]+)')) {
-                [void]$set.Add($Prefix + $im.Groups[1].Value.Trim())
+                $items.Add($Prefix + $im.Groups[1].Value.Trim()) | Out-Null
             }
-            return $set
+            return @($items | Sort-Object -Unique)
         }
 
         $pairs = @(
@@ -703,14 +703,16 @@ try {
         )
         $issues = New-Object 'System.Collections.Generic.List[string]'
         foreach ($p in $pairs) {
-            $cmSet = Get-CmakeSourceSet -Text $cmakeText -VarName $p.Cm
-            $prSet = Get-PriSourceSet -Text $p.PriText -VarName $p.Pri -Prefix $p.Prefix
-            $missingInCm = @($prSet | Where-Object { -not $cmSet.Contains($_) } | Sort-Object)
-            $missingInPr = @($cmSet | Where-Object { -not $prSet.Contains($_) } | Sort-Object)
-            $all = New-Object 'System.Collections.Generic.HashSet[string]'
-            $all.UnionWith($cmSet)
-            $all.UnionWith($prSet)
-            $missingDisk = @($all | Where-Object { -not (Test-Path -LiteralPath (Join-Path $root ($_ -replace '/', '\'))) } | Sort-Object)
+            $cmArr = @(Get-CmakeSourceSet -Text $cmakeText -VarName $p.Cm)
+            $prArr = @(Get-PriSourceSet -Text $p.PriText -VarName $p.Pri -Prefix $p.Prefix)
+            if ($cmArr.Count -eq 0 -or $prArr.Count -eq 0) {
+                $issues.Add("$($p.Cm) empty parse (cmake=$($cmArr.Count), pri=$($prArr.Count))")
+                continue
+            }
+            $missingInCm = @($prArr | Where-Object { $cmArr -notcontains $_ })
+            $missingInPr = @($cmArr | Where-Object { $prArr -notcontains $_ })
+            $all = @($cmArr + $prArr | Sort-Object -Unique)
+            $missingDisk = @($all | Where-Object { -not (Test-Path -LiteralPath (Join-Path $root ($_ -replace '/', '\'))) })
             if ($missingInCm.Count -gt 0) { $issues.Add("$($p.Cm) missing from CMake: $($missingInCm -join ', ')") }
             if ($missingInPr.Count -gt 0) { $issues.Add("$($p.Cm) missing from .pri: $($missingInPr -join ', ')") }
             if ($missingDisk.Count -gt 0) { $issues.Add("$($p.Cm) missing on disk: $($missingDisk -join ', ')") }
