@@ -3,14 +3,19 @@
 #include "engineering/AiIfc2dSlicer.h"
 
 #include <QCheckBox>
+#include <QDateTime>
 #include <QComboBox>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGroupBox>
 #include <QHBoxLayout>
+#include <QHeaderView>
+#include <QKeyEvent>
 #include <QLabel>
+#include <QListWidget>
 #include <QMessageBox>
+#include <QMetaMethod>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPlainTextEdit>
@@ -20,6 +25,9 @@
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QSplitter>
+#include <QTabBar>
+#include <QTreeWidget>
+#include <QTreeWidgetItemIterator>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
@@ -48,6 +56,7 @@ public:
     std::function<void(double)> onZoomFactor;
     std::function<void(const QPoint &)> onClickPick;
     std::function<void()> onDoubleClickReset;
+    std::function<void()> onEscape;
 
 protected:
     void paintEvent(QPaintEvent *) override
@@ -120,6 +129,16 @@ protected:
         e->accept();
     }
 
+    void keyPressEvent(QKeyEvent *e) override
+    {
+        if (e->key() == Qt::Key_Escape && onEscape) {
+            onEscape();
+            e->accept();
+            return;
+        }
+        QWidget::keyPressEvent(e);
+    }
+
     void wheelEvent(QWheelEvent *e) override
     {
         const int dy = e->angleDelta().y();
@@ -162,7 +181,7 @@ AiIfc3dViewerWidget::AiIfc3dViewerWidget(QWidget *parent)
         return btn;
     };
 
-    m_openBtn = makeBtn(QStringLiteral("aiIfcViewerOpenBtn"), tr("Открыть .ifc…"));
+    m_openBtn = makeBtn(QStringLiteral("aiIfcViewerOpenBtn"), tr("Открыть модель…"));
     m_presetIsoBtn = makeBtn(QStringLiteral("aiIfcPresetIsoBtn"), tr("Изометрия"));
     m_isoPresetCombo = new QComboBox(this);
     m_isoPresetCombo->setObjectName(QStringLiteral("aiIfcIsoPresetCombo"));
@@ -202,8 +221,34 @@ AiIfc3dViewerWidget::AiIfc3dViewerWidget(QWidget *parent)
     topBar->addWidget(m_sliceDwgBtn);
     rootLayout->addLayout(topBar);
 
+    auto *toolBar = new QHBoxLayout();
+    toolBar->setSpacing(4);
+    m_measureBtn = makeBtn(QStringLiteral("aiIfcMeasureBtn"), tr("📏 Измерить 3D"));
+    m_measureBtn->setCheckable(true);
+    m_measureBtn->setToolTip(tr("Кликните две точки на поверхности модели. Рядом с вершиной точка притягивается к ней.\n"
+                                "Esc сбрасывает начатый размер."));
+    m_measureClearBtn = makeBtn(QStringLiteral("aiIfcMeasureClearBtn"), tr("Стереть размеры"));
+    m_measureClearBtn->setEnabled(false);
+    m_clashBtn = makeBtn(QStringLiteral("aiIfcClashBtn"), tr("⚡ Проверить 3D-коллизии"));
+    m_unitCombo = new QComboBox(this);
+    m_unitCombo->setObjectName(QStringLiteral("aiIfcMeshUnitCombo"));
+    m_unitCombo->setToolTip(tr("Единицы файла. OBJ и STL их не хранят: «Авто» берёт единицы из комментария OBJ, иначе миллиметры."));
+    m_unitCombo->addItem(tr("Единицы: авто"), QString());
+    m_unitCombo->addItem(tr("мм"), QStringLiteral("mm"));
+    m_unitCombo->addItem(tr("см"), QStringLiteral("cm"));
+    m_unitCombo->addItem(tr("м"), QStringLiteral("m"));
+    m_unitCombo->addItem(tr("дюймы"), QStringLiteral("in"));
+    m_unitCombo->hide();
+    toolBar->addWidget(m_measureBtn);
+    toolBar->addWidget(m_measureClearBtn);
+    toolBar->addWidget(m_clashBtn);
+    toolBar->addWidget(m_unitCombo);
+    toolBar->addStretch(1);
+    rootLayout->addLayout(toolBar);
+
     // Main Splitter: 3D Canvas | Right Inspector Panel
     auto *splitter = new QSplitter(Qt::Horizontal, this);
+    m_splitter = splitter;
 
     auto *canvas = new Ifc3dViewportCanvas(splitter);
     canvas->setObjectName(QStringLiteral("aiIfc3dCanvas"));
@@ -235,9 +280,17 @@ AiIfc3dViewerWidget::AiIfc3dViewerWidget(QWidget *parent)
         refreshRender();
     };
     canvas->onClickPick = [this](const QPoint &pt) {
-        pickAtViewportPoint(pt);
+        if (m_measureBtn->isChecked()) addMeasurePoint(pt);
+        else pickAtViewportPoint(pt);
+    };
+    canvas->onEscape = [this]() {
+        m_hasMeasureStart = false;
+        m_opts.markers.clear();
+        refreshRender();
+        updateStatusLine();
     };
     canvas->onDoubleClickReset = [this]() {
+        if (m_measureBtn->isChecked()) return; // two quick picks are not a camera reset
         setCameraPreset(QStringLiteral("iso_sw"));
     };
     m_canvas = canvas;
@@ -245,11 +298,24 @@ AiIfc3dViewerWidget::AiIfc3dViewerWidget(QWidget *parent)
 
     // Right sidebar
     auto *sidePanel = new QWidget(splitter);
+    m_sidePanel = sidePanel;
     sidePanel->setMinimumWidth(260);
     sidePanel->setMaximumWidth(360);
     auto *sideLayout = new QVBoxLayout(sidePanel);
     sideLayout->setContentsMargins(6, 0, 0, 0);
     sideLayout->setSpacing(6);
+
+    m_sideTabs = new QTabBar(sidePanel);
+    m_sideTabs->setObjectName(QStringLiteral("aiIfcSideTabs"));
+    m_sideTabs->setExpanding(false);
+    m_sideTabs->setDrawBase(false);
+    m_sideTabs->setUsesScrollButtons(true);
+    m_sideTabs->addTab(tr("Состав"));
+    m_sideTabs->addTab(tr("Сечение"));
+    m_sideTabs->addTab(tr("Коллизии"));
+    m_sideTabs->addTab(tr("Свойства"));
+    m_sideTabs->hide();
+    sideLayout->addWidget(m_sideTabs);
 
     m_storeysBox = new QGroupBox(tr("Этажи и слои"), sidePanel);
     m_storeysBox->setObjectName(QStringLiteral("aiIfcStoreysBox"));
@@ -264,10 +330,35 @@ AiIfc3dViewerWidget::AiIfc3dViewerWidget(QWidget *parent)
     m_storeysLayout->addWidget(m_showRoofCheck);
     sideLayout->addWidget(m_storeysBox);
 
-    auto *secBox = new QGroupBox(tr("Горизонтальное сечение (Z-Cut)"), sidePanel);
+    m_componentsBox = new QGroupBox(tr("Дерево компонентов / тел"), sidePanel);
+    m_componentsBox->setObjectName(QStringLiteral("aiIfcComponentsBox"));
+    auto *compLayout = new QVBoxLayout(m_componentsBox);
+    compLayout->setSpacing(4);
+    m_componentTree = new QTreeWidget(m_componentsBox);
+    m_componentTree->setObjectName(QStringLiteral("aiIfcComponentTree"));
+    m_componentTree->setHeaderLabels({tr("Компонент"), tr("ΔX × ΔY × ΔZ")});
+    m_componentTree->setUniformRowHeights(true);
+    m_componentTree->setIndentation(14);
+    m_componentTree->header()->setMinimumSectionSize(90);
+    m_componentTree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    m_componentTree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    m_componentTree->header()->setStretchLastSection(false);
+    compLayout->addWidget(m_componentTree, 1);
+    auto *compBtns = new QHBoxLayout();
+    m_componentSoloBtn = makeBtn(QStringLiteral("aiIfcComponentSoloBtn"), tr("Solo"));
+    m_componentSoloBtn->setToolTip(tr("Показать только выбранный компонент"));
+    m_componentShowAllBtn = makeBtn(QStringLiteral("aiIfcComponentShowAllBtn"), tr("Показать все"));
+    compBtns->addWidget(m_componentSoloBtn);
+    compBtns->addWidget(m_componentShowAllBtn);
+    compBtns->addStretch(1);
+    compLayout->addLayout(compBtns);
+    sideLayout->addWidget(m_componentsBox, 1);
+
+    auto *secBox = new QGroupBox(tr("Плоскость сечения"), sidePanel);
+    m_sectionBox = secBox;
     auto *secLayout = new QVBoxLayout(secBox);
     secLayout->setSpacing(4);
-    m_clipZCheck = new QCheckBox(tr("Включить сечение по высоте"), secBox);
+    m_clipZCheck = new QCheckBox(tr("Включить сечение"), secBox);
     m_clipZCheck->setObjectName(QStringLiteral("aiIfcClipZCheck"));
     m_clipZSlider = new QSlider(Qt::Horizontal, secBox);
     m_clipZSlider->setObjectName(QStringLiteral("aiIfcClipZSlider"));
@@ -276,17 +367,47 @@ AiIfc3dViewerWidget::AiIfc3dViewerWidget(QWidget *parent)
     m_clipZSlider->setEnabled(false);
     m_clipZLabel = new QLabel(tr("Отметка Z: —"), secBox);
     m_clipZLabel->setObjectName(QStringLiteral("aiIfcClipZLabel"));
+    m_clipAxisCombo = new QComboBox(secBox);
+    m_clipAxisCombo->setObjectName(QStringLiteral("aiIfcClipAxisCombo"));
+    m_clipAxisCombo->addItem(tr("Ось X"), QStringLiteral("x"));
+    m_clipAxisCombo->addItem(tr("Ось Y"), QStringLiteral("y"));
+    m_clipAxisCombo->addItem(tr("Ось Z"), QStringLiteral("z"));
+    m_clipAxisCombo->setCurrentIndex(2);
+    m_clipInvertBtn = makeBtn(QStringLiteral("aiIfcClipInvertBtn"), tr("⇄ Другая сторона"));
+    m_clipInvertBtn->setCheckable(true);
+    m_clipInvertBtn->setToolTip(tr("Показать часть модели по другую сторону плоскости"));
+    auto *clipRow = new QHBoxLayout();
+    clipRow->addWidget(m_clipAxisCombo);
+    clipRow->addWidget(m_clipInvertBtn);
+    clipRow->addStretch(1);
     secLayout->addWidget(m_clipZCheck);
+    secLayout->addLayout(clipRow);
     secLayout->addWidget(m_clipZSlider);
     secLayout->addWidget(m_clipZLabel);
     sideLayout->addWidget(secBox);
 
+    m_clashBox = new QGroupBox(tr("Коллизии"), sidePanel);
+    m_clashBox->setObjectName(QStringLiteral("aiIfcClashBox"));
+    auto *clashLayout = new QVBoxLayout(m_clashBox);
+    clashLayout->setSpacing(4);
+    m_clashSummaryLabel = new QLabel(m_clashBox);
+    m_clashSummaryLabel->setObjectName(QStringLiteral("aiIfcClashSummaryLabel"));
+    m_clashSummaryLabel->setWordWrap(true);
+    m_clashList = new QListWidget(m_clashBox);
+    m_clashList->setObjectName(QStringLiteral("aiIfcClashList"));
+    m_clashSendBtn = makeBtn(QStringLiteral("aiIfcClashSendBtn"), tr("💬 Отправить коллизию ИИ"));
+    clashLayout->addWidget(m_clashSummaryLabel);
+    clashLayout->addWidget(m_clashList, 1);
+    clashLayout->addWidget(m_clashSendBtn);
+    sideLayout->addWidget(m_clashBox, 1);
+
     auto *inspBox = new QGroupBox(tr("Свойства элемента"), sidePanel);
+    m_inspectorBox = inspBox;
     auto *inspLayout = new QVBoxLayout(inspBox);
     m_inspectorText = new QPlainTextEdit(inspBox);
     m_inspectorText->setObjectName(QStringLiteral("aiIfcInspectorText"));
     m_inspectorText->setReadOnly(true);
-    m_inspectorText->setPlainText(tr("Откройте .ifc модель и кликните на элемент в 3D-виде для инспекции свойств."));
+    m_inspectorText->setPlainText(tr("Откройте 3D-модель и кликните на элемент в 3D-виде для инспекции свойств."));
     inspLayout->addWidget(m_inspectorText);
     sideLayout->addWidget(inspBox, 1);
 
@@ -321,9 +442,54 @@ AiIfc3dViewerWidget::AiIfc3dViewerWidget(QWidget *parent)
 
     connect(m_showSpacesCheck, &QCheckBox::toggled, this, &AiIfc3dViewerWidget::setShowSpaces);
     connect(m_showRoofCheck, &QCheckBox::toggled, this, &AiIfc3dViewerWidget::setShowRoof);
-    connect(m_clipZCheck, &QCheckBox::toggled, this, &AiIfc3dViewerWidget::setClipZEnabled);
+    connect(m_clipZCheck, &QCheckBox::toggled, this, &AiIfc3dViewerWidget::setClipEnabled);
+    connect(m_clipAxisCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        setClipAxis(m_clipAxisCombo->currentData().toString());
+    });
+    connect(m_clipInvertBtn, &QPushButton::toggled, this, &AiIfc3dViewerWidget::setClipInverted);
+    connect(m_measureBtn, &QPushButton::toggled, this, &AiIfc3dViewerWidget::setMeasureMode);
+    connect(m_measureClearBtn, &QPushButton::clicked, this, &AiIfc3dViewerWidget::clearMeasurements);
+    connect(m_clashBtn, &QPushButton::clicked, this, &AiIfc3dViewerWidget::runClashCheck);
+    connect(m_clashList, &QListWidget::currentRowChanged, this, &AiIfc3dViewerWidget::focusClash);
+    connect(m_clashList, &QListWidget::itemClicked, this, [this]() { focusClash(m_clashList->currentRow()); });
+    connect(m_clashSendBtn, &QPushButton::clicked, this, [this]() { sendClashToAgent(m_clashList->currentRow()); });
+    connect(m_componentTree, &QTreeWidget::itemChanged, this, &AiIfc3dViewerWidget::onComponentItemChanged);
+    connect(m_componentTree, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *item) {
+        const QString id = item ? item->data(0, Qt::UserRole).toString() : QString();
+        const int idx = id.isEmpty() ? -1 : m_scene.indexOfGlobalId(id);
+        m_componentSoloBtn->setEnabled(idx >= 0);
+        if (idx < 0 || id == m_opts.selectedGlobalId) return;
+        const AiIfc3dElementSummary &el = m_scene.elements().at(idx);
+        AiIfc3dHitResult hit;
+        hit.hit = true;
+        hit.elementIndex = idx;
+        hit.globalId = el.globalId;
+        hit.ifcClass = el.ifcClass;
+        hit.name = el.name;
+        hit.worldBounds = el.worldBounds;
+        hit.properties = el.properties;
+        m_opts.selectedGlobalId = id;
+        refreshRender();
+        updateInspectorFromHit(hit);
+        emit elementSelected(hit);
+    });
+    connect(m_componentSoloBtn, &QPushButton::clicked, this, [this]() {
+        if (QTreeWidgetItem *item = m_componentTree->currentItem()) {
+            selectComponentSolo(item->data(0, Qt::UserRole).toString());
+        }
+    });
+    connect(m_componentShowAllBtn, &QPushButton::clicked, this, &AiIfc3dViewerWidget::showAllComponents);
+    connect(m_unitCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        QString err;
+        if (!setMeshUnit(m_unitCombo->currentData().toString(), &err) && !err.isEmpty()) {
+            m_statusLabel->setText(tr("Ошибка загрузки модели: %1").arg(err));
+        }
+    });
     connect(m_clipZSlider, &QSlider::valueChanged, this, &AiIfc3dViewerWidget::onClipZChanged);
 
+    connect(m_sideTabs, &QTabBar::currentChanged, this, &AiIfc3dViewerWidget::updateSidePanel);
+
+    updateSidePanel();
     refreshRender();
 }
 
@@ -331,28 +497,96 @@ AiIfc3dViewerWidget::~AiIfc3dViewerWidget() = default;
 
 bool AiIfc3dViewerWidget::loadIfcFile(const QString &ifcPath, QString *errOut)
 {
+    // Callers that only know this entry point may hand over any supported 3D file.
+    const QString ext = QFileInfo(ifcPath).suffix().toLower();
+    if (ext == QLatin1String("obj") || ext == QLatin1String("stl") || ext == QLatin1String("json")) {
+        return loadModelFile(ifcPath, errOut);
+    }
     QString err;
     if (!m_scene.loadFromIfcFile(ifcPath, &err)) {
         if (errOut) *errOut = err;
         m_statusLabel->setText(tr("Ошибка загрузки IFC: %1").arg(err));
         return false;
     }
+    applyLoadedScene();
+    return true;
+}
 
+bool AiIfc3dViewerWidget::loadModelFile(const QString &filePath, QString *errOut)
+{
+    QString err;
+    if (!m_scene.loadModelFile(filePath, &err)) {
+        if (errOut) *errOut = err;
+        m_statusLabel->setText(tr("Ошибка загрузки модели: %1").arg(err));
+        return false;
+    }
+    applyLoadedScene();
+    return true;
+}
+
+bool AiIfc3dViewerWidget::reloadModelFile(QString *errOut)
+{
+    const AiIfc3dRenderOptions before = m_opts;
+    const int axis = m_clipAxis;
+    if (!loadModelFile(m_scene.filePath(), errOut)) return false;
+
+    // Measurements and clashes describe the old geometry and are not carried over.
+    m_opts.camera = before.camera;
+    m_opts.hiddenStoreys = before.hiddenStoreys;
+    m_opts.hiddenElementIds = before.hiddenElementIds;
+    m_opts.clipXEnabled = before.clipXEnabled;
+    m_opts.clipYEnabled = before.clipYEnabled;
+    m_opts.clipZEnabled = before.clipZEnabled;
+    m_opts.clipXMaxMeters = before.clipXMaxMeters;
+    m_opts.clipYMaxMeters = before.clipYMaxMeters;
+    m_opts.clipZMaxMeters = before.clipZMaxMeters;
+    m_opts.clipXInverted = before.clipXInverted;
+    m_opts.clipYInverted = before.clipYInverted;
+    m_opts.clipZInverted = before.clipZInverted;
+    m_clipAxis = axis;
+    for (QCheckBox *cb : m_storeyChecks) {
+        const QSignalBlocker b(cb);
+        cb->setChecked(!m_opts.hiddenStoreys.contains(cb->property("storeyName").toString()));
+    }
+    syncStoreySelectorCombo();
+    syncComponentTree();
+    syncClipUi();
+    refreshRender();
+    return true;
+}
+
+bool AiIfc3dViewerWidget::isMeshModel() const
+{
+    return m_scene.isMeshModel();
+}
+
+void AiIfc3dViewerWidget::applyLoadedScene()
+{
+    const bool mesh = m_scene.isMeshModel();
     m_opts.hiddenStoreys.clear();
+    m_opts.hiddenElementIds.clear();
+    m_opts.highlightElementIds.clear();
     m_opts.selectedGlobalId.clear();
-    m_opts.clipZEnabled = false;
-    if (m_clipZCheck) {
-        const QSignalBlocker b(m_clipZCheck);
-        m_clipZCheck->setChecked(false);
-    }
-    if (m_clipZSlider) {
-        m_clipZSlider->setEnabled(false);
-        const QSignalBlocker b(m_clipZSlider);
-        m_clipZSlider->setValue(500);
-    }
+    m_opts.measurements.clear();
+    m_opts.markers.clear();
+    m_opts.measurementsInMillimetres = mesh;
+    m_hasMeasureStart = false;
+    m_measureClearBtn->setEnabled(false);
+    m_clashReport = AiIfc3dClashReport{};
+    m_focusedClash = -1;
+    m_clashChecked = false;
+
+    m_opts.clipXEnabled = m_opts.clipYEnabled = m_opts.clipZEnabled = false;
+    m_opts.clipXInverted = m_opts.clipYInverted = m_opts.clipZInverted = false;
+    m_clipAxis = 2;
     if (m_scene.bounds().valid) {
-        m_opts.clipZMaxMeters = 0.5 * (m_scene.bounds().min.z + m_scene.bounds().max.z);
+        const AiAabb3d &b = m_scene.bounds();
+        m_opts.clipXMaxMeters = 0.5 * (b.min.x + b.max.x);
+        m_opts.clipYMaxMeters = 0.5 * (b.min.y + b.max.y);
+        m_opts.clipZMaxMeters = 0.5 * (b.min.z + b.max.z);
     }
+    syncClipUi();
+
     m_opts.camera = AiIfc3dCamera::fromPreset(QStringLiteral("iso_sw"));
     if (m_isoPresetCombo) {
         const int idx = m_isoPresetCombo->findData(QStringLiteral("iso_sw"));
@@ -362,17 +596,40 @@ bool AiIfc3dViewerWidget::loadIfcFile(const QString &ifcPath, QString *errOut)
         }
     }
 
+    updateSidePanel();
+    m_unitCombo->setVisible(mesh);
+    m_storeySelectorCombo->setVisible(!mesh);
+    m_sliceDwgBtn->setVisible(!mesh && !m_compact);
     rebuildStoreyCheckboxes();
+    rebuildComponentTree();
     updateInspectorSummary();
     refreshRender();
-
-    m_statusLabel->setText(tr("IFC (%1) · %2 · Элементов: %3 · Этажей: %4")
-                               .arg(m_scene.schema(),
-                                    QFileInfo(m_scene.filePath()).fileName())
-                               .arg(m_scene.elementCount())
-                               .arg(m_scene.storeys().size()));
+    updateStatusLine();
     emit fileLoaded(m_scene.filePath());
-    return true;
+}
+
+void AiIfc3dViewerWidget::updateStatusLine()
+{
+    if (!m_scene.isValid()) {
+        m_statusLabel->setText(tr("Модель не загружена"));
+        return;
+    }
+    const QString file = QFileInfo(m_scene.filePath()).fileName();
+    QString text;
+    if (m_scene.isMeshModel()) {
+        text = tr("%1 · %2 · Компонентов: %3 · %4 · единицы файла: %5%6")
+                   .arg(m_scene.schema(), file)
+                   .arg(m_scene.elementCount())
+                   .arg(formatDimensions(m_scene.bounds()), m_scene.meshUnit(),
+                        m_scene.meshUnitAssumed() ? tr(" (по умолчанию)") : QString());
+    } else {
+        text = tr("IFC (%1) · %2 · Элементов: %3 · Этажей: %4")
+                   .arg(m_scene.schema(), file)
+                   .arg(m_scene.elementCount())
+                   .arg(m_scene.storeys().size());
+    }
+    if (!m_scene.warnings().isEmpty()) text += QStringLiteral(" · ⚠ ") + m_scene.warnings().join(QLatin1Char(' '));
+    m_statusLabel->setText(text);
 }
 
 bool AiIfc3dViewerWidget::isLoaded() const
@@ -526,23 +783,15 @@ void AiIfc3dViewerWidget::setShowRoof(bool show)
 
 void AiIfc3dViewerWidget::setClipZEnabled(bool enabled)
 {
-    m_opts.clipZEnabled = enabled;
-    if (m_clipZCheck) {
-        const QSignalBlocker b(m_clipZCheck);
-        m_clipZCheck->setChecked(enabled);
+    if (enabled) {
+        setClipAxis(QStringLiteral("z"));
+        if (m_scene.bounds().valid && m_opts.clipZMaxMeters > m_scene.bounds().max.z) {
+            m_opts.clipZMaxMeters = 0.5 * (m_scene.bounds().min.z + m_scene.bounds().max.z);
+        }
+    } else if (m_clipAxis != 2) {
+        return;
     }
-    if (m_clipZSlider) {
-        m_clipZSlider->setEnabled(enabled && m_scene.isValid());
-    }
-    if (enabled && m_scene.bounds().valid && m_opts.clipZMaxMeters > m_scene.bounds().max.z) {
-        m_opts.clipZMaxMeters = 0.5 * (m_scene.bounds().min.z + m_scene.bounds().max.z);
-    }
-    if (m_clipZLabel) {
-        m_clipZLabel->setText(enabled
-            ? tr("Отметка Z: ≤ %1 м").arg(m_opts.clipZMaxMeters, 0, 'f', 2)
-            : tr("Отметка Z: выкл."));
-    }
-    refreshRender();
+    setClipEnabled(enabled);
 }
 
 bool AiIfc3dViewerWidget::isClipZEnabled() const
@@ -553,21 +802,99 @@ bool AiIfc3dViewerWidget::isClipZEnabled() const
 void AiIfc3dViewerWidget::setClipZMaxMeters(double zMeters)
 {
     m_opts.clipZMaxMeters = zMeters;
-    if (m_clipZSlider) {
-        const QSignalBlocker b(m_clipZSlider);
-        m_clipZSlider->setValue(clipZToSliderValue(zMeters));
-    }
-    if (m_clipZLabel) {
-        m_clipZLabel->setText(m_opts.clipZEnabled
-            ? tr("Отметка Z: ≤ %1 м").arg(zMeters, 0, 'f', 2)
-            : tr("Отметка Z: выкл."));
-    }
+    syncClipUi();
     refreshRender();
 }
 
 double AiIfc3dViewerWidget::clipZMaxMeters() const
 {
     return m_opts.clipZMaxMeters;
+}
+
+void AiIfc3dViewerWidget::setClipAxis(const QString &axis)
+{
+    const QString key = axis.trimmed().toLower();
+    const int next = key == QLatin1String("x") ? 0 : key == QLatin1String("y") ? 1 : key == QLatin1String("z") ? 2 : -1;
+    if (next < 0 || next == m_clipAxis) return;
+    const bool enabled = isClipEnabled();
+    const bool inverted = isClipInverted();
+    m_clipAxis = next;
+    m_opts.clipXEnabled = enabled && next == 0;
+    m_opts.clipYEnabled = enabled && next == 1;
+    m_opts.clipZEnabled = enabled && next == 2;
+    m_opts.clipXInverted = inverted && next == 0;
+    m_opts.clipYInverted = inverted && next == 1;
+    m_opts.clipZInverted = inverted && next == 2;
+    syncClipUi();
+    refreshRender();
+}
+
+QString AiIfc3dViewerWidget::clipAxis() const
+{
+    return m_clipAxis == 0 ? QStringLiteral("x") : m_clipAxis == 1 ? QStringLiteral("y") : QStringLiteral("z");
+}
+
+void AiIfc3dViewerWidget::setClipEnabled(bool enabled)
+{
+    m_opts.clipXEnabled = enabled && m_clipAxis == 0;
+    m_opts.clipYEnabled = enabled && m_clipAxis == 1;
+    m_opts.clipZEnabled = enabled && m_clipAxis == 2;
+    syncClipUi();
+    refreshRender();
+}
+
+bool AiIfc3dViewerWidget::isClipEnabled() const
+{
+    return m_opts.clipXEnabled || m_opts.clipYEnabled || m_opts.clipZEnabled;
+}
+
+void AiIfc3dViewerWidget::setClipPositionMeters(double meters)
+{
+    (m_clipAxis == 0 ? m_opts.clipXMaxMeters : m_clipAxis == 1 ? m_opts.clipYMaxMeters : m_opts.clipZMaxMeters) = meters;
+    syncClipUi();
+    refreshRender();
+}
+
+double AiIfc3dViewerWidget::clipPositionMeters() const
+{
+    return m_clipAxis == 0 ? m_opts.clipXMaxMeters : m_clipAxis == 1 ? m_opts.clipYMaxMeters : m_opts.clipZMaxMeters;
+}
+
+void AiIfc3dViewerWidget::setClipInverted(bool inverted)
+{
+    m_opts.clipXInverted = inverted && m_clipAxis == 0;
+    m_opts.clipYInverted = inverted && m_clipAxis == 1;
+    m_opts.clipZInverted = inverted && m_clipAxis == 2;
+    syncClipUi();
+    refreshRender();
+}
+
+bool AiIfc3dViewerWidget::isClipInverted() const
+{
+    return m_opts.clipXInverted || m_opts.clipYInverted || m_opts.clipZInverted;
+}
+
+void AiIfc3dViewerWidget::syncClipUi()
+{
+    const bool enabled = isClipEnabled();
+    const QSignalBlocker b1(m_clipZCheck);
+    const QSignalBlocker b2(m_clipAxisCombo);
+    const QSignalBlocker b3(m_clipInvertBtn);
+    const QSignalBlocker b4(m_clipZSlider);
+    m_clipZCheck->setChecked(enabled);
+    m_clipAxisCombo->setCurrentIndex(m_clipAxis);
+    m_clipInvertBtn->setChecked(isClipInverted());
+    m_clipZSlider->setEnabled(enabled && m_scene.isValid());
+    m_clipZSlider->setValue(clipZToSliderValue(clipPositionMeters()));
+    const QString axis = clipAxis().toUpper();
+    if (!enabled) {
+        m_clipZLabel->setText(tr("Отметка %1: выкл.").arg(axis));
+        return;
+    }
+    const QString sign = isClipInverted() ? QStringLiteral("≥") : QStringLiteral("≤");
+    m_clipZLabel->setText(m_scene.isMeshModel()
+        ? tr("Отметка %1: %2 %3 мм").arg(axis, sign).arg(clipPositionMeters() * 1000.0, 0, 'f', 1)
+        : tr("Отметка %1: %2 %3 м").arg(axis, sign).arg(clipPositionMeters(), 0, 'f', 2));
 }
 
 AiIfc3dHitResult AiIfc3dViewerWidget::pickAtViewportPoint(const QPoint &viewportPos)
@@ -577,6 +904,14 @@ AiIfc3dHitResult AiIfc3dViewerWidget::pickAtViewportPoint(const QPoint &viewport
     refreshRender();
     if (hit.hit) {
         updateInspectorFromHit(hit);
+        if (m_scene.isMeshModel()) {
+            for (QTreeWidgetItemIterator it(m_componentTree); *it; ++it) {
+                if ((*it)->data(0, Qt::UserRole).toString() == hit.globalId) {
+                    m_componentTree->setCurrentItem(*it); // already selected: no second elementSelected()
+                    break;
+                }
+            }
+        }
         emit elementSelected(hit);
     } else {
         updateInspectorSummary();
@@ -612,6 +947,10 @@ bool AiIfc3dViewerWidget::exportSlicedDwg(const QString &dwgPath, QString *errOu
 {
     if (!m_scene.isValid()) {
         if (errOut) *errOut = tr("Модель не загружена для нарезки в DWG.");
+        return false;
+    }
+    if (m_scene.isMeshModel()) {
+        if (errOut) *errOut = tr("2D-нарезка в DWG доступна только для IFC-моделей.");
         return false;
     }
     AiIfcSliceOptions sliceOpts;
@@ -655,13 +994,13 @@ void AiIfc3dViewerWidget::onOpenIfcClicked()
 {
     const QString f = QFileDialog::getOpenFileName(
         this,
-        tr("Открыть информационную модель OpenBIM (.ifc)"),
+        tr("Открыть 3D-модель"),
         m_scene.filePath().isEmpty() ? QDir::homePath() : QFileInfo(m_scene.filePath()).absolutePath(),
-        tr("IFC Models (*.ifc);;All files (*.*)"));
+        tr("3D-модели (*.ifc *.obj *.stl *.json);;IFC (*.ifc);;Все файлы (*.*)"));
     if (f.isEmpty()) return;
     QString err;
-    if (!loadIfcFile(f, &err)) {
-        QMessageBox::warning(this, tr("3D-просмотрщик IFC"), err);
+    if (!loadModelFile(f, &err)) {
+        QMessageBox::warning(this, tr("3D-просмотрщик"), err);
     }
 }
 
@@ -702,7 +1041,7 @@ void AiIfc3dViewerWidget::onSliceDwgClicked()
 void AiIfc3dViewerWidget::onClipZChanged()
 {
     if (!m_clipZSlider) return;
-    setClipZMaxMeters(sliderValueToClipZ(m_clipZSlider->value()));
+    setClipPositionMeters(sliderValueToClipZ(m_clipZSlider->value()));
 }
 
 void AiIfc3dViewerWidget::rebuildStoreyCheckboxes()
@@ -765,11 +1104,18 @@ void AiIfc3dViewerWidget::updateInspectorFromHit(const AiIfc3dHitResult &hit)
 {
     if (!m_inspectorText) return;
     QStringList lines;
-    lines << QStringLiteral("Класс IFC: %1").arg(hit.ifcClass);
-    lines << QStringLiteral("Имя: %1").arg(hit.name);
-    lines << QStringLiteral("GlobalId: %1").arg(hit.globalId);
-    lines << QStringLiteral("Этаж: %1").arg(hit.storey.isEmpty() ? QStringLiteral("—") : hit.storey);
-    if (hit.worldBounds.valid) {
+    const bool mesh = m_scene.isMeshModel();
+    if (mesh) {
+        lines << QStringLiteral("Компонент: %1").arg(hit.name);
+        lines << QStringLiteral("Идентификатор: %1").arg(hit.globalId);
+        lines << QStringLiteral("ΔX × ΔY × ΔZ: %1").arg(formatDimensions(hit.worldBounds));
+    } else {
+        lines << QStringLiteral("Класс IFC: %1").arg(hit.ifcClass);
+        lines << QStringLiteral("Имя: %1").arg(hit.name);
+        lines << QStringLiteral("GlobalId: %1").arg(hit.globalId);
+        lines << QStringLiteral("Этаж: %1").arg(hit.storey.isEmpty() ? QStringLiteral("—") : hit.storey);
+    }
+    if (hit.worldBounds.valid && !mesh) {
         lines << QStringLiteral("Габариты (м): %1 × %2 × %3")
                      .arg(hit.worldBounds.max.x - hit.worldBounds.min.x, 0, 'f', 2)
                      .arg(hit.worldBounds.max.y - hit.worldBounds.min.y, 0, 'f', 2)
@@ -779,7 +1125,7 @@ void AiIfc3dViewerWidget::updateInspectorFromHit(const AiIfc3dHitResult &hit)
                      .arg(hit.worldBounds.max.z, 0, 'f', 2);
     }
     if (!hit.properties.isEmpty()) {
-        lines << QStringLiteral("\nСвойства (PropertySets):");
+        lines << (mesh ? QStringLiteral("\nСвойства:") : QStringLiteral("\nСвойства (PropertySets):"));
         for (auto it = hit.properties.cbegin(); it != hit.properties.cend(); ++it) {
             lines << QStringLiteral("  • %1: %2").arg(it.key(), it.value());
         }
@@ -795,6 +1141,14 @@ void AiIfc3dViewerWidget::updateInspectorSummary()
         return;
     }
     const AiAabb3d b = m_scene.bounds();
+    if (m_scene.isMeshModel()) {
+        m_inspectorText->setPlainText(
+            tr("Модель: %1 (%2)\nКомпонентов: %3\nГабариты: %4\n\nКликните компонент в 3D-окне или в дереве.")
+                .arg(m_scene.projectName(), m_scene.schema())
+                .arg(m_scene.elementCount())
+                .arg(formatDimensions(b)));
+        return;
+    }
     m_inspectorText->setPlainText(
         QStringLiteral("Модель: %1 (%2)\nЭлементов: %3\nЭтажей: %4\nГабариты (м): %5 × %6 × %7\n\nКликните элемент в 3D-окне.")
             .arg(m_scene.projectName(), m_scene.schema())
@@ -805,19 +1159,400 @@ void AiIfc3dViewerWidget::updateInspectorSummary()
             .arg(b.max.z - b.min.z, 0, 'f', 2));
 }
 
+void AiIfc3dViewerWidget::clipRange(double &lo, double &hi) const
+{
+    const AiAabb3d &b = m_scene.bounds();
+    lo = m_clipAxis == 0 ? b.min.x : m_clipAxis == 1 ? b.min.y : b.min.z;
+    hi = m_clipAxis == 0 ? b.max.x : m_clipAxis == 1 ? b.max.y : b.max.z;
+    if (!m_scene.isMeshModel() && m_clipAxis == 2) {
+        lo += 0.05;
+        hi = std::max(lo + 0.5, hi + 0.2);
+    }
+    if (hi - lo < 1e-6) hi = lo + 1e-6;
+}
+
 double AiIfc3dViewerWidget::sliderValueToClipZ(int val) const
 {
     if (!m_scene.bounds().valid) return 1.5;
-    const double zMin = m_scene.bounds().min.z + 0.05;
-    const double zMax = std::max(zMin + 0.5, m_scene.bounds().max.z + 0.2);
-    return zMin + (zMax - zMin) * (qBound(0, val, 1000) / 1000.0);
+    double lo = 0.0, hi = 0.0;
+    clipRange(lo, hi);
+    return lo + (hi - lo) * (qBound(0, val, 1000) / 1000.0);
 }
 
 int AiIfc3dViewerWidget::clipZToSliderValue(double zMeters) const
 {
     if (!m_scene.bounds().valid) return 500;
-    const double zMin = m_scene.bounds().min.z + 0.05;
-    const double zMax = std::max(zMin + 0.5, m_scene.bounds().max.z + 0.2);
-    const double t = (zMeters - zMin) / std::max(1e-3, zMax - zMin);
-    return qBound(0, static_cast<int>(std::round(t * 1000.0)), 1000);
+    double lo = 0.0, hi = 0.0;
+    clipRange(lo, hi);
+    return static_cast<int>(std::round(qBound(0.0, (zMeters - lo) / (hi - lo), 1.0) * 1000.0));
+}
+
+QString AiIfc3dViewerWidget::formatDimensions(const AiAabb3d &b) const
+{
+    if (!b.valid) return QStringLiteral("—");
+    const double dx = b.max.x - b.min.x, dy = b.max.y - b.min.y, dz = b.max.z - b.min.z;
+    if (std::max({dx, dy, dz}) >= 10.0) {
+        return tr("%1 × %2 × %3 м").arg(dx, 0, 'f', 3).arg(dy, 0, 'f', 3).arg(dz, 0, 'f', 3);
+    }
+    return tr("%1 × %2 × %3 мм").arg(dx * 1000.0, 0, 'f', 1).arg(dy * 1000.0, 0, 'f', 1).arg(dz * 1000.0, 0, 'f', 1);
+}
+
+// ── Components of mesh models ────────────────────────────────────────────────
+
+void AiIfc3dViewerWidget::rebuildComponentTree()
+{
+    const QSignalBlocker block(m_componentTree);
+    m_componentTree->clear();
+    m_componentSoloBtn->setEnabled(false);
+    if (!m_scene.isMeshModel()) return;
+    QHash<QString, QTreeWidgetItem *> parents;
+    for (const AiIfc3dElementSummary &el : m_scene.elements()) {
+        QTreeWidgetItem *parent = nullptr;
+        if (!el.parentName.isEmpty()) {
+            parent = parents.value(el.parentName);
+            if (!parent) {
+                parent = new QTreeWidgetItem(m_componentTree, {el.parentName});
+                parent->setFlags(parent->flags() | Qt::ItemIsUserCheckable);
+                parents.insert(el.parentName, parent);
+            }
+        }
+        auto *item = parent ? new QTreeWidgetItem(parent) : new QTreeWidgetItem(m_componentTree);
+        item->setText(0, el.name);
+        item->setText(1, formatDimensions(el.worldBounds));
+        item->setData(0, Qt::UserRole, el.globalId);
+        item->setToolTip(0, QStringLiteral("%1 (%2)").arg(el.name, el.globalId));
+        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+    }
+    m_componentTree->expandAll();
+    syncComponentTree();
+}
+
+void AiIfc3dViewerWidget::syncComponentTree()
+{
+    const QSignalBlocker block(m_componentTree);
+    for (int i = 0; i < m_componentTree->topLevelItemCount(); ++i) {
+        QTreeWidgetItem *top = m_componentTree->topLevelItem(i);
+        const QString id = top->data(0, Qt::UserRole).toString();
+        if (!id.isEmpty()) {
+            top->setCheckState(0, m_opts.hiddenElementIds.contains(id) ? Qt::Unchecked : Qt::Checked);
+            continue;
+        }
+        int shown = 0;
+        for (int k = 0; k < top->childCount(); ++k) {
+            const bool hidden = m_opts.hiddenElementIds.contains(top->child(k)->data(0, Qt::UserRole).toString());
+            top->child(k)->setCheckState(0, hidden ? Qt::Unchecked : Qt::Checked);
+            if (!hidden) ++shown;
+        }
+        top->setCheckState(0, shown == 0 ? Qt::Unchecked
+                                         : shown == top->childCount() ? Qt::Checked : Qt::PartiallyChecked);
+    }
+}
+
+void AiIfc3dViewerWidget::onComponentItemChanged(QTreeWidgetItem *item)
+{
+    const bool visible = item->checkState(0) != Qt::Unchecked;
+    const QString id = item->data(0, Qt::UserRole).toString();
+    if (!id.isEmpty()) {
+        setComponentVisible(id, visible);
+        return;
+    }
+    for (int k = 0; k < item->childCount(); ++k) {
+        const QString child = item->child(k)->data(0, Qt::UserRole).toString();
+        if (visible) m_opts.hiddenElementIds.remove(child);
+        else m_opts.hiddenElementIds.insert(child);
+    }
+    syncComponentTree();
+    refreshRender();
+}
+
+QStringList AiIfc3dViewerWidget::visibleComponents() const
+{
+    QStringList ids;
+    if (!m_scene.isMeshModel()) return ids;
+    for (const AiIfc3dElementSummary &el : m_scene.elements()) {
+        if (!m_opts.hiddenElementIds.contains(el.globalId)) ids << el.globalId;
+    }
+    return ids;
+}
+
+void AiIfc3dViewerWidget::setComponentVisible(const QString &globalId, bool visible)
+{
+    if (m_scene.indexOfGlobalId(globalId) < 0) return;
+    if (visible) m_opts.hiddenElementIds.remove(globalId);
+    else m_opts.hiddenElementIds.insert(globalId);
+    syncComponentTree();
+    refreshRender();
+}
+
+bool AiIfc3dViewerWidget::selectComponentSolo(const QString &globalId)
+{
+    const int idx = m_scene.indexOfGlobalId(globalId);
+    if (idx < 0) return false;
+    m_opts.hiddenElementIds.clear();
+    for (const AiIfc3dElementSummary &el : m_scene.elements()) {
+        if (el.globalId != globalId) m_opts.hiddenElementIds.insert(el.globalId);
+    }
+    m_opts.camera = m_scene.cameraFocusedOn(m_scene.elements().at(idx).worldBounds, m_opts.camera);
+    syncComponentTree();
+    refreshRender();
+    return true;
+}
+
+void AiIfc3dViewerWidget::showAllComponents()
+{
+    m_opts.hiddenElementIds.clear();
+    if (m_opts.camera.hasTarget) { // back from the solo close-up, same view direction
+        m_opts.camera.hasTarget = false;
+        m_opts.camera.zoom = 1.0;
+        m_opts.camera.panX = m_opts.camera.panY = 0.0;
+    }
+    syncComponentTree();
+    refreshRender();
+}
+
+bool AiIfc3dViewerWidget::setMeshUnit(const QString &unit, QString *errOut)
+{
+    m_scene.setMeshUnitOverride(unit);
+    const int idx = m_unitCombo->findData(unit.trimmed().toLower());
+    if (idx >= 0) {
+        const QSignalBlocker b(m_unitCombo);
+        m_unitCombo->setCurrentIndex(idx);
+    }
+    return m_scene.isMeshModel() ? loadModelFile(m_scene.filePath(), errOut) : false;
+}
+
+// ── Measure 3D ───────────────────────────────────────────────────────────────
+
+void AiIfc3dViewerWidget::setMeasureMode(bool on)
+{
+    {
+        const QSignalBlocker b(m_measureBtn);
+        m_measureBtn->setChecked(on);
+    }
+    m_hasMeasureStart = false;
+    m_opts.markers.clear();
+    m_canvas->setCursor(on ? Qt::CrossCursor : Qt::ArrowCursor);
+    refreshRender();
+    if (on) m_statusLabel->setText(tr("Измерение: укажите первую точку на поверхности."));
+    else updateStatusLine();
+}
+
+bool AiIfc3dViewerWidget::isMeasureMode() const
+{
+    return m_measureBtn->isChecked();
+}
+
+bool AiIfc3dViewerWidget::addMeasurePoint(const QPoint &viewportPos)
+{
+    const AiIfc3dSurfacePick pick = m_scene.pickSurfacePoint(QPointF(viewportPos), m_opts, 8.0);
+    if (!pick.hit) {
+        m_statusLabel->setText(tr("Под курсором нет поверхности: укажите точку на модели."));
+        return false;
+    }
+    if (!m_hasMeasureStart) {
+        m_hasMeasureStart = true;
+        m_measureStart = pick.point;
+        m_opts.markers = {pick.point};
+        refreshRender();
+        m_statusLabel->setText(tr("Измерение: укажите вторую точку."));
+        return true;
+    }
+    AiIfc3dMeasurement m;
+    m.a = m_measureStart;
+    m.b = pick.point;
+    m_hasMeasureStart = false;
+    m_opts.markers.clear();
+    m_opts.measurements.append(m);
+    m_measureClearBtn->setEnabled(true);
+    refreshRender();
+    m_statusLabel->setText(m.toText(m_opts.measurementsInMillimetres));
+    emit measurementAdded(m);
+    return true;
+}
+
+QList<AiIfc3dMeasurement> AiIfc3dViewerWidget::measurements() const
+{
+    return m_opts.measurements;
+}
+
+void AiIfc3dViewerWidget::clearMeasurements()
+{
+    m_opts.measurements.clear();
+    m_opts.markers.clear();
+    m_hasMeasureStart = false;
+    m_measureClearBtn->setEnabled(false);
+    refreshRender();
+    updateStatusLine();
+}
+
+// ── Clashes ──────────────────────────────────────────────────────────────────
+
+int AiIfc3dViewerWidget::runClashCheck()
+{
+    setCursor(Qt::WaitCursor);
+    m_clashReport = m_scene.findClashes();
+    unsetCursor();
+    m_focusedClash = -1;
+    m_opts.highlightElementIds.clear();
+    for (const AiIfc3dClash &c : std::as_const(m_clashReport.clashes)) {
+        m_opts.highlightElementIds << c.globalIdA << c.globalIdB;
+    }
+    rebuildClashList();
+    refreshRender();
+    const int n = m_clashReport.ok ? int(m_clashReport.clashes.size()) : -1;
+    emit clashCheckFinished(n);
+    return n;
+}
+
+void AiIfc3dViewerWidget::rebuildClashList()
+{
+    const QSignalBlocker block(m_clashList);
+    m_clashList->clear();
+    QString text;
+    if (!m_clashReport.ok) {
+        text = m_clashReport.message;
+    } else {
+        text = m_clashReport.clashes.isEmpty()
+            ? tr("Пересечений не найдено.")
+            : tr("Найдено пересечений: %1.").arg(m_clashReport.clashes.size());
+        text += tr("\nПроверено: %1.").arg(m_clashReport.scope);
+        if (m_clashReport.rejectedByMesh > 0) {
+            text += tr("\nПересекаются только габаритами: %1.").arg(m_clashReport.rejectedByMesh);
+        }
+    }
+    m_clashSummaryLabel->setText(text);
+    const bool mesh = m_scene.isMeshModel();
+    for (const AiIfc3dClash &c : std::as_const(m_clashReport.clashes)) {
+        const QString depth = mesh ? tr("%1 мм").arg(c.penetrationDepthMeters * 1000.0, 0, 'f', 1)
+                                   : tr("%1 м").arg(c.penetrationDepthMeters, 0, 'f', 3);
+        auto *item = new QListWidgetItem(QStringLiteral("%1 ✕ %2 · %3%4")
+                                             .arg(c.nameA, c.nameB, depth,
+                                                  c.meshVerified ? QString() : tr(" · только по габаритам")),
+                                         m_clashList);
+        item->setToolTip(clashSummary(c));
+    }
+    m_clashList->setVisible(!m_clashReport.clashes.isEmpty());
+    m_clashChecked = true;
+    m_sideTabs->setCurrentIndex(2);
+    updateSidePanel();
+    updateSendClashButton();
+}
+
+bool AiIfc3dViewerWidget::focusClash(int index)
+{
+    if (index < 0 || index >= m_clashReport.clashes.size()) return false;
+    const AiIfc3dClash c = m_clashReport.clashes.at(index);
+    m_focusedClash = index;
+    m_opts.highlightElementIds = {c.globalIdA, c.globalIdB};
+    m_opts.selectedGlobalId.clear();
+    // Hidden parts of the pair would leave the outline hanging in the air.
+    m_opts.hiddenElementIds.remove(c.globalIdA);
+    m_opts.hiddenElementIds.remove(c.globalIdB);
+    syncComponentTree();
+
+    // Frame the overlap with some of its surroundings.
+    AiAabb3d frame;
+    const AiVec3d mid = c.center();
+    const AiAabb3d &all = m_scene.bounds();
+    const double sceneSize = std::max({all.max.x - all.min.x, all.max.y - all.min.y, all.max.z - all.min.z});
+    const double half = std::max({0.75 * (c.region.max.x - c.region.min.x), 0.75 * (c.region.max.y - c.region.min.y),
+                                  0.75 * (c.region.max.z - c.region.min.z), 0.06 * sceneSize});
+    frame.includePoint({mid.x - half, mid.y - half, mid.z - half});
+    frame.includePoint({mid.x + half, mid.y + half, mid.z + half});
+    m_opts.camera = m_scene.cameraFocusedOn(frame, m_opts.camera);
+    if (m_clashList->currentRow() != index) {
+        const QSignalBlocker b(m_clashList);
+        m_clashList->setCurrentRow(index);
+    }
+    refreshRender();
+    updateSendClashButton();
+    m_statusLabel->setText(clashSummary(c).section(QLatin1Char('\n'), 0, 0));
+    return true;
+}
+
+QString AiIfc3dViewerWidget::clashSummary(const AiIfc3dClash &c) const
+{
+    const AiVec3d p = c.center();
+    const QString file = QFileInfo(m_scene.filePath()).fileName();
+    QStringList lines;
+    lines << tr("Коллизия в модели %1: «%2» ✕ «%3».").arg(file, c.nameA, c.nameB);
+    lines << tr("Элемент A: %1, %2, GlobalId %3").arg(c.nameA, c.classA, c.globalIdA);
+    lines << tr("Элемент B: %1, %2, GlobalId %3").arg(c.nameB, c.classB, c.globalIdB);
+    lines << tr("Центр пересечения (м): X=%1, Y=%2, Z=%3").arg(p.x, 0, 'f', 3).arg(p.y, 0, 'f', 3).arg(p.z, 0, 'f', 3);
+    lines << tr("Перекрытие габаритов (м): %1 × %2 × %3")
+                 .arg(c.region.max.x - c.region.min.x, 0, 'f', 3)
+                 .arg(c.region.max.y - c.region.min.y, 0, 'f', 3)
+                 .arg(c.region.max.z - c.region.min.z, 0, 'f', 3);
+    lines << (c.meshVerified ? tr("Пересечение подтверждено по сеткам тел.")
+                             : tr("Проверено только по габаритам: сетка слишком плотная."));
+    return lines.join(QLatin1Char('\n'));
+}
+
+bool AiIfc3dViewerWidget::sendClashToAgent(int index)
+{
+    if (!focusClash(index)) return false;
+    const QString dirPath = QDir(QDir::tempPath()).filePath(QStringLiteral("aicore_ai/clash_shots"));
+    const QString png = QDir(dirPath).filePath(QStringLiteral("clash_%1_%2.png")
+                                                   .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss_zzz")))
+                                                   .arg(index + 1));
+    QString err;
+    if (!exportCurrentViewPng(png, &err)) {
+        m_statusLabel->setText(err);
+        return false;
+    }
+    emit sendClashToAgentRequested(clashSummary(m_clashReport.clashes.at(index)), png);
+    return true;
+}
+
+void AiIfc3dViewerWidget::updateSendClashButton()
+{
+    // Hosts that do not listen for the signal must not show a button that does nothing.
+    const bool connected = isSignalConnected(QMetaMethod::fromSignal(&AiIfc3dViewerWidget::sendClashToAgentRequested));
+    m_clashSendBtn->setVisible(connected && !m_clashReport.clashes.isEmpty());
+    m_clashSendBtn->setEnabled(m_focusedClash >= 0);
+}
+
+void AiIfc3dViewerWidget::setCompactMode(bool compact)
+{
+    m_compact = compact;
+    for (QPushButton *b : {m_openBtn, m_presetIsoBtn, m_presetSouthBtn, m_presetNorthBtn, m_presetWestBtn,
+                           m_presetEastBtn, m_exportPngBtn}) {
+        b->setVisible(!compact);
+    }
+    m_sliceDwgBtn->setVisible(!compact && !m_scene.isMeshModel());
+    m_splitter->setOrientation(compact ? Qt::Vertical : Qt::Horizontal);
+    updateSidePanel();
+    if (compact) m_splitter->setSizes({700, 300}); // the picture matters more than the lists
+    m_statusLabel->setWordWrap(compact);
+    m_measureBtn->setText(compact ? tr("📏 Размер") : tr("📏 Измерить 3D"));
+    m_measureClearBtn->setText(compact ? tr("Стереть") : tr("Стереть размеры"));
+    m_clashBtn->setText(compact ? tr("⚡ Коллизии") : tr("⚡ Проверить 3D-коллизии"));
+    m_unitCombo->setItemText(0, compact ? tr("авто") : tr("Единицы: авто"));
+}
+
+void AiIfc3dViewerWidget::updateSidePanel()
+{
+    const bool mesh = m_scene.isMeshModel();
+    const int tab = m_sideTabs->currentIndex();
+    auto onTab = [&](int i) { return !m_compact || tab == i; };
+    m_sideTabs->setVisible(m_compact);
+    m_storeysBox->setVisible(!mesh && onTab(0));
+    m_componentsBox->setVisible(mesh && onTab(0));
+    m_sectionBox->setVisible(onTab(1));
+    m_clashBox->setVisible(m_compact ? tab == 2 : m_clashChecked);
+    m_inspectorBox->setVisible(onTab(3));
+    if (!m_clashChecked) {
+        m_clashSummaryLabel->setText(tr("Проверка ещё не запускалась."));
+        m_clashList->hide();
+        m_clashSendBtn->hide();
+    }
+    // Component names need room next to their dimensions.
+    m_sidePanel->setMinimumWidth(m_compact ? 0 : mesh ? 330 : 260);
+    m_sidePanel->setMaximumWidth(m_compact ? QWIDGETSIZE_MAX : mesh ? 460 : 360);
+}
+
+void AiIfc3dViewerWidget::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    updateSendClashButton();
 }

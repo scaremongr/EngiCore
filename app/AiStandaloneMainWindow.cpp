@@ -395,9 +395,15 @@ AiIfc3dViewerWidget *AiStandaloneMainWindow::openIfc3dViewerTool(const QString &
             tr("🧊 3D-просмотрщик IFC (OpenBIM)"),
             mIfc3dViewerWidget,
             QSize(1120, 740));
+        connect(mIfc3dViewerWidget, &AiIfc3dViewerWidget::sendClashToAgentRequested,
+                this, [this](const QString &summary, const QString &pngPath) {
+            if (!mChatDock) return;
+            mChatDock->sendPromptWithAttachments({mIfc3dViewerWidget->currentFilePath(), pngPath},
+                                                 summary + tr("\n\nПредложи, как устранить коллизию."), true);
+        });
     }
     if (mIfc3dViewerWidget && !ifcPath.trimmed().isEmpty()) {
-        if (mIfc3dViewerWidget->loadIfcFile(ifcPath.trimmed())) {
+        if (mIfc3dViewerWidget->loadModelFile(ifcPath.trimmed())) {
             mIfc3dViewerDialog->setWindowTitle(
                 tr("🧊 3D-просмотрщик IFC — %1").arg(QFileInfo(ifcPath.trimmed()).fileName()));
         }
@@ -830,7 +836,7 @@ void AiStandaloneMainWindow::onAttachFilesFromDisk()
         this,
         tr("Выберите файлы для передачи ИИ-инженеру"),
         startDir,
-        tr("Инженерные файлы (*.dwg *.dxf *.docx *.doc *.rtf *.xlsx *.xls *.pdf *.ifc *.png *.jpg *.jpeg *.tif *.tiff *.bmp *.txt *.csv *.json *.md);;Все файлы (*.*)"));
+        tr("Инженерные файлы (*.dwg *.dxf *.docx *.doc *.rtf *.xlsx *.xls *.pdf *.ifc *.obj *.stl *.png *.jpg *.jpeg *.tif *.tiff *.bmp *.txt *.csv *.json *.md);;Все файлы (*.*)"));
     if (!files.isEmpty() && mChatDock) {
         mChatDock->attachLocalFiles(files);
     }
