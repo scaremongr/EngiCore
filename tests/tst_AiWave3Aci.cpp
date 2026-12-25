@@ -171,6 +171,7 @@ private slots:
     void testW307McpServerPromptsListAndGetDomainGuide();
     void testW307McpServerReadonlyPlanAndLocalPilotModes();
     void testW308CoordinateAnchorsBuildModifyAndInvalidError();
+    void testW309PersistentDaemonSessionAndInspector();
 };
 
 void tst_AiWave3Aci::testW301BuildParityAndRepoListsValid()
@@ -2886,6 +2887,150 @@ void tst_AiWave3Aci::testW308CoordinateAnchorsBuildModifyAndInvalidError()
     QVERIFY2(!badRes.value(QStringLiteral("ok")).toBool(),
              qPrintable(QString::fromUtf8(QJsonDocument(badRes).toJson(QJsonDocument::Compact))));
     QVERIFY(!QFileInfo::exists(QDir(ws).filePath(QStringLiteral("bad_anchor.dwg"))));
+}
+
+void tst_AiWave3Aci::testW309PersistentDaemonSessionAndInspector()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString ws = tmp.filePath(QStringLiteral("ws"));
+    const QString sb = tmp.filePath(QStringLiteral("sb"));
+    QVERIFY(QDir().mkpath(ws));
+    QVERIFY(QDir().mkpath(sb));
+
+    AiWorkspaceOverlay overlay;
+    overlay.configure(AiWorkspaceOverlayMode::Autonomous, {ws}, sb);
+    AiAgentService svc;
+    const AiToolExecutionContext ctx = AiToolExecutionContext::makeInteractiveChat(2, {ws}, false);
+
+    // 2. Build base drawing with a line and text
+    const QJsonObject buildRes = overlay.executeTool(
+        svc, QStringLiteral("build_dwg_drawing"),
+        QJsonObject{
+            {QStringLiteral("output_path"), QStringLiteral("sess_base.dwg")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("entities"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                            {QStringLiteral("layer"), QStringLiteral("0")},
+                            {QStringLiteral("p1"), QJsonArray{0, 0}},
+                            {QStringLiteral("p2"), QJsonArray{1000, 0}}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
+                            {QStringLiteral("layer"), QStringLiteral("0")},
+                            {QStringLiteral("pos"), QJsonArray{200, 300}},
+                            {QStringLiteral("height"), 50},
+                            {QStringLiteral("text"), QStringLiteral("W309_NOTE")}}
+            }}
+        },
+        ctx);
+    QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(buildRes).toJson(QJsonDocument::Compact))));
+
+    // 3. inspect_dwg emits model_extents and text pos coordinates
+    const QJsonObject insp = overlay.executeTool(
+        svc, QStringLiteral("inspect_dwg"),
+        QJsonObject{{QStringLiteral("file_path"), QStringLiteral("sess_base.dwg")},
+                    {QStringLiteral("view"), QStringLiteral("chat")}},
+        ctx);
+    QVERIFY2(insp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(insp).toJson(QJsonDocument::Compact))));
+    const QJsonObject inspObj = insp.value(QStringLiteral("result")).toObject();
+    QCOMPARE(inspObj.value(QStringLiteral("model_extents")).toArray().size(), 4);
+    bool foundTextPos = false;
+    for (const QJsonValue &tv : inspObj.value(QStringLiteral("texts")).toArray()) {
+        const QJsonObject to = tv.toObject();
+        if (to.value(QStringLiteral("text")).toString().contains(QLatin1String("W309_NOTE"))) {
+            const QJsonArray pos = to.value(QStringLiteral("pos")).toArray();
+            foundTextPos = (pos.size() == 2 && qAbs(pos[0].toDouble() - 200.0) < 1.0 && qAbs(pos[1].toDouble() - 300.0) < 1.0);
+        }
+    }
+    QVERIFY2(foundTextPos, qPrintable(QString::fromUtf8(QJsonDocument(inspObj).toJson(QJsonDocument::Compact))));
+
+    // 4. Stateful session through persistent daemon: checkpoint -> add -> undo -> redo -> session_history -> error on extra undo -> close
+    const QString sid = QStringLiteral("w309_cpp_session");
+    const QString basePath = QDir(ws).filePath(QStringLiteral("sess_base.dwg"));
+    const QJsonObject cp = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+        {QStringLiteral("file_path"), basePath},
+        {QStringLiteral("session_id"), sid},
+        {QStringLiteral("session_action"), QStringLiteral("checkpoint")},
+        {QStringLiteral("checkpoint_label"), QStringLiteral("initial")}
+    }, ctx);
+    QVERIFY2(cp.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(cp).toJson(QJsonDocument::Compact))));
+
+    const QString outStep = QDir(ws).filePath(QStringLiteral("sess_step1.dwg"));
+    const QJsonObject add1 = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+        {QStringLiteral("file_path"), basePath},
+        {QStringLiteral("output_path"), outStep},
+        {QStringLiteral("session_id"), sid},
+        {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("operations"), QJsonArray{
+            QJsonObject{{QStringLiteral("op"), QStringLiteral("add")},
+                        {QStringLiteral("entities"), QJsonArray{
+                            QJsonObject{{QStringLiteral("type"), QStringLiteral("circle")},
+                                        {QStringLiteral("layer"), QStringLiteral("0")},
+                                        {QStringLiteral("center"), QJsonArray{500, 500}},
+                                        {QStringLiteral("radius"), 150}}
+                        }}}
+        }}
+    }, ctx);
+    QVERIFY2(add1.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(add1).toJson(QJsonDocument::Compact))));
+    QCOMPARE(add1.value(QStringLiteral("result")).toObject().value(QStringLiteral("undo_count")).toInt(), 1);
+
+    const QString outUndo = QDir(ws).filePath(QStringLiteral("sess_undo.dwg"));
+    const QJsonObject undo1 = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+        {QStringLiteral("file_path"), basePath},
+        {QStringLiteral("output_path"), outUndo},
+        {QStringLiteral("session_id"), sid},
+        {QStringLiteral("session_action"), QStringLiteral("undo")},
+        {QStringLiteral("also_render_preview"), false}
+    }, ctx);
+    QVERIFY2(undo1.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(undo1).toJson(QJsonDocument::Compact))));
+    QCOMPARE(undo1.value(QStringLiteral("result")).toObject().value(QStringLiteral("redo_count")).toInt(), 1);
+
+    const QString outRedo = QDir(ws).filePath(QStringLiteral("sess_redo.dwg"));
+    const QJsonObject redo1 = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+        {QStringLiteral("file_path"), basePath},
+        {QStringLiteral("output_path"), outRedo},
+        {QStringLiteral("session_id"), sid},
+        {QStringLiteral("session_action"), QStringLiteral("redo")},
+        {QStringLiteral("also_render_preview"), false}
+    }, ctx);
+    QVERIFY2(redo1.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(redo1).toJson(QJsonDocument::Compact))));
+
+    const QJsonObject hist = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+        {QStringLiteral("file_path"), basePath},
+        {QStringLiteral("session_id"), sid},
+        {QStringLiteral("session_action"), QStringLiteral("session_history")}
+    }, ctx);
+    QVERIFY2(hist.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(hist).toJson(QJsonDocument::Compact))));
+    QVERIFY(hist.value(QStringLiteral("result")).toObject().value(QStringLiteral("checkpoints")).toArray().size() == 1);
+
+    // Undo back to base, then extra undo fails cleanly
+    const QJsonObject undoBase = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+        {QStringLiteral("file_path"), basePath},
+        {QStringLiteral("output_path"), QDir(ws).filePath(QStringLiteral("sess_undo2.dwg"))},
+        {QStringLiteral("session_id"), sid},
+        {QStringLiteral("session_action"), QStringLiteral("undo")},
+        {QStringLiteral("also_render_preview"), false}
+    }, ctx);
+    QVERIFY(undoBase.value(QStringLiteral("ok")).toBool());
+    const QJsonObject undoErr = svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+        {QStringLiteral("file_path"), basePath},
+        {QStringLiteral("output_path"), QDir(ws).filePath(QStringLiteral("sess_undo3.dwg"))},
+        {QStringLiteral("session_id"), sid},
+        {QStringLiteral("session_action"), QStringLiteral("undo")},
+        {QStringLiteral("also_render_preview"), false}
+    }, ctx);
+    QVERIFY(!undoErr.value(QStringLiteral("ok")).toBool());
+
+    svc.executeTool(QStringLiteral("modify_dwg_geometry"), QJsonObject{
+        {QStringLiteral("session_id"), sid},
+        {QStringLiteral("session_action"), QStringLiteral("close")}
+    }, ctx);
 }
 
 QTEST_MAIN(tst_AiWave3Aci)

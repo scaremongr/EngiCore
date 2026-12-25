@@ -661,6 +661,9 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"auto_sheet", propBool("When action='auto_dimension', also frame onto optimal GOST Paper Space sheet.")},
             {"datums", propObject("Optional named coordinate axes/datums for symbolic anchors (existing drawing axes and handles are auto-indexed).")},
             {"strict_anchors", propBool("If true, fail immediately when any symbolic coordinate anchor cannot be resolved instead of falling back with a warning (default false).")},
+            {"session_id", propString("Optional stateful edit session ID held in persistent AiDwgCore --server daemon. Supports iterative batches with checkpoint/undo/redo/session_history/close.")},
+            {"session_action", propString("Optional stateful session command when session_id is set: 'checkpoint', 'undo', 'redo', 'session_history', or 'close'.")},
+            {"checkpoint_label", propString("Optional human-readable label when session_action='checkpoint'.")},
             {"cleanup_operations", propArray("When action='cleanup_geometry', subset of ['flatten_2d','remove_zero_length','overkill_duplicates','snap_gaps','resolve_text_overlaps'] (default all).", QJsonObject{{"type", "string"}})},
             {"snap_tolerance", propNumber("Optional gap snap tolerance in mm for cleanup_geometry (default 15.0).")}
         }));

@@ -112,6 +112,79 @@ namespace AiDwgCore.Spatial
     /// </summary>
     internal static class SpatialIndexer
     {
+        private sealed class CachedIndexEntry
+        {
+            public string Key;
+            public RTree2D<SpatialItem> Tree;
+            public List<SpatialItem> Items;
+            public List<string> Warnings;
+        }
+
+        private const int MaxCacheEntries = 8;
+        private static readonly object CacheGate = new object();
+        private static readonly Dictionary<string, CachedIndexEntry> IndexCache =
+            new Dictionary<string, CachedIndexEntry>(StringComparer.Ordinal);
+        private static readonly LinkedList<string> CacheLru = new LinkedList<string>();
+
+        public static void ClearCache()
+        {
+            lock (CacheGate)
+            {
+                IndexCache.Clear();
+                CacheLru.Clear();
+            }
+        }
+
+        private static bool TryGetCachedIndex(
+            string key,
+            out RTree2D<SpatialItem> tree,
+            out List<SpatialItem> items,
+            out List<string> cachedWarnings)
+        {
+            tree = null;
+            items = null;
+            cachedWarnings = null;
+            if (string.IsNullOrEmpty(key)) return false;
+            lock (CacheGate)
+            {
+                CachedIndexEntry entry;
+                if (!IndexCache.TryGetValue(key, out entry)) return false;
+                CacheLru.Remove(key);
+                CacheLru.AddFirst(key);
+                tree = entry.Tree;
+                items = entry.Items;
+                cachedWarnings = entry.Warnings;
+                return true;
+            }
+        }
+
+        private static void PutCachedIndex(
+            string key,
+            RTree2D<SpatialItem> tree,
+            List<SpatialItem> items,
+            List<string> warnings)
+        {
+            if (string.IsNullOrEmpty(key) || tree == null || items == null) return;
+            lock (CacheGate)
+            {
+                CacheLru.Remove(key);
+                while (IndexCache.Count >= MaxCacheEntries && CacheLru.Last != null)
+                {
+                    string evict = CacheLru.Last.Value;
+                    CacheLru.RemoveLast();
+                    IndexCache.Remove(evict);
+                }
+                IndexCache[key] = new CachedIndexEntry
+                {
+                    Key = key,
+                    Tree = tree,
+                    Items = items,
+                    Warnings = warnings != null ? new List<string>(warnings) : new List<string>()
+                };
+                CacheLru.AddFirst(key);
+            }
+        }
+
         private sealed class Traversal
         {
             internal Box2D Window;
@@ -119,6 +192,7 @@ namespace AiDwgCore.Spatial
             internal bool Windowed;
             internal bool Sampled;
             internal ViewportFrame View;
+            internal int PrunedBlocks;
         }
 
         public static RTree2D<SpatialItem> BuildIndex(
@@ -227,23 +301,34 @@ namespace AiDwgCore.Spatial
                         string prefix = insertPath + "/" + DwgHelpers.FormatHandle(ins.Handle);
                         var local = Box2D.Empty;
                         bool array = grid.Rows > 1 || grid.Columns > 1;
-                        if (array && traversal.Window.IsValid)
+                        if (traversal.Window.IsValid)
                             local = GeometryMath2D.GetCachedBlockLocalBounds(block, depth + 1);
+                        if (!array && traversal.Window.IsValid && local.IsValid)
+                        {
+                            var singleChild = Xform2D.Multiply(xf, grid.First);
+                            if (!singleChild.TransformBox(local).Intersects(traversal.Window, 1e-9))
+                            {
+                                traversal.Windowed = true;
+                                traversal.PrunedBlocks++;
+                                return;
+                            }
+                        }
                         var range = grid.VisibleRange(xf, traversal.Window, local, int.MaxValue);
                         if (range.firstRow > 0 || range.firstColumn > 0 || range.endRow < grid.Rows ||
                             range.endColumn < grid.Columns) traversal.Windowed = true;
                         for (int row = range.firstRow; row < range.endRow; row++)
                         for (int column = range.firstColumn; column < range.endColumn; column++)
                         {
-                            if (++traversal.Cells > 180000)
-                                throw new InvalidOperationException("MINSERT: превышен лимит обхода 180000 вхождений. Уточните область поиска.");
                             var parent = grid.CellParent(xf, row, column);
                             var child = Xform2D.Multiply(parent, grid.First);
-                            if (local.IsValid && !child.TransformBox(local).Intersects(traversal.Window, 1e-9))
+                            if (traversal.Window.IsValid && local.IsValid && !child.TransformBox(local).Intersects(traversal.Window, 1e-9))
                             {
                                 traversal.Windowed = true;
+                                traversal.PrunedBlocks++;
                                 continue;
                             }
+                            if (++traversal.Cells > 180000)
+                                throw new InvalidOperationException("MINSERT: превышен лимит обхода 180000 вхождений. Уточните область поиска.");
                             var clip = ins.SpatialFilter == null ? activeClip : new SpatialClip(activeClip, ins, parent);
                             string occurrence = array ? FormattableString.Invariant($"{prefix}[{row},{column}]") : prefix;
                             CollectRecursive(block.Entities, layoutName, child, effLayer, curRoot, childPath,
@@ -275,6 +360,12 @@ namespace AiDwgCore.Spatial
 
                     var insBounds = GeometryMath2D.ComputeEntityBounds(ins, xf, 0);
                     if (activeClip != null && insBounds.IsValid && !activeClip.Intersects(insBounds)) continue;
+                    if (traversal.Window.IsValid && insBounds.IsValid && !insBounds.Intersects(traversal.Window, 1e-9))
+                    {
+                        traversal.Windowed = true;
+                        traversal.PrunedBlocks++;
+                        continue;
+                    }
 
                     string attrSummary = (ins.Attributes != null && ins.Attributes.Count > 0)
                         ? string.Join("; ", ins.Attributes
@@ -317,6 +408,11 @@ namespace AiDwgCore.Spatial
 
                 var bounds = GeometryMath2D.ComputeEntityBounds(ent, xf, 0);
                 if (!bounds.IsValid) continue;
+                if (traversal.Window.IsValid && !bounds.Intersects(traversal.Window, 1e-9))
+                {
+                    traversal.Windowed = true;
+                    continue;
+                }
 
                 var item = new SpatialItem
                 {
@@ -462,8 +558,31 @@ namespace AiDwgCore.Spatial
                 searchRadius = r;
                 window = new Box2D(c.X - r, c.Y - r, c.X + r, c.Y + r);
             }
-            var tree = BuildIndex(lay, expandBlocks, extractSegments: false, out var allItems,
-                arrayWindow: window, warnings: warnings);
+            bool cacheHit = false;
+            string docSha = SnapQueryService.ComputeFileSha256Hex(path);
+            bool canCache = !window.IsValid && req["xref_map"] == null && req["xref_search_dirs"] == null && !string.IsNullOrEmpty(docSha);
+            string cacheKey = canCache
+                ? (docSha + "|" + lay.Name + "|" + (expandBlocks ? "1" : "0") + "|1|0")
+                : "";
+            RTree2D<SpatialItem> tree = null;
+            List<SpatialItem> allItems = null;
+            if (canCache)
+            {
+                List<string> cachedWarnings;
+                if (TryGetCachedIndex(cacheKey, out tree, out allItems, out cachedWarnings))
+                {
+                    cacheHit = true;
+                    if (cachedWarnings != null && cachedWarnings.Count > 0)
+                        warnings.AddRange(cachedWarnings);
+                }
+            }
+            if (tree == null)
+            {
+                tree = BuildIndex(lay, expandBlocks, extractSegments: false, out allItems,
+                    arrayWindow: window, warnings: warnings);
+                if (canCache)
+                    PutCachedIndex(cacheKey, tree, allItems, warnings);
+            }
             if (refCenter.HasValue)
             {
                 rawHits = tree.QueryRadius(refCenter.Value.X, refCenter.Value.Y, searchRadius);
@@ -694,7 +813,8 @@ namespace AiDwgCore.Spatial
             var resultObj = new JObject
             {
                 ["engine"] = "AiDwgCore RTree2D Spatial Engine",
-                ["document_sha256"] = SnapQueryService.ComputeFileSha256Hex(path),
+                ["document_sha256"] = docSha,
+                ["spatial_cache_hit"] = cacheHit,
                 ["layout"] = lay.Name,
                 ["query_mode"] = queryMode,
                 ["indexed_total"] = allItems.Count,

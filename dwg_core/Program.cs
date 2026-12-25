@@ -228,6 +228,8 @@ namespace AiDwgCore
                     return DwgBuilder.BuildDrawing(req);
                 case "modify_geometry":
                     DwgProtocolInfo.ValidateModifyGeometryActions(req);
+                    if (!string.IsNullOrWhiteSpace(req.Value<string>("session_id")))
+                        return DwgEditSessionStore.HandleModifyRequest(req);
                     return DwgGeometryModifier.ModifyGeometry(req);
                 case "capabilities":
                     return DwgProtocolInfo.BuildCapabilitiesPayload();

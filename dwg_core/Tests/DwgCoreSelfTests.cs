@@ -5013,6 +5013,9 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             RunW308CoordinateAnchorResolverTests(dir, Assert);
             passed.Add("w308_coordinate_anchor_resolver");
 
+            RunW309StatefulSessionAndScaleTests(dir, Assert);
+            passed.Add("w309_stateful_session_and_scale");
+
             swTotal.Stop();
             return new JObject
             {
@@ -10079,6 +10082,200 @@ END-ISO-10303-21;
             });
             var bw = warnRes["builder_warnings"] as JArray;
             Assert(bw != null && bw.Count > 0, "W3-08 non-strict unresolved anchor must populate builder_warnings: " + warnRes);
+        }
+
+        private static void RunW309StatefulSessionAndScaleTests(string dir, Action<bool, string> Assert)
+        {
+            string wdir = Path.Combine(dir, "w309_session_scale");
+            Directory.CreateDirectory(wdir);
+            bool Near(double a, double b) => Math.Abs(a - b) < 1e-2;
+            CadDocument Load(string p) { var w = new List<string>(); return DwgHelpers.LoadDocument(p, w); }
+
+            // 1. Heavy synthetic DWG with nested block array (>200,000 virtual primitives: 20 lines x 105 x 105 = 220,500)
+            string heavyPath = Path.Combine(wdir, "heavy_220k.dwg");
+            {
+                var doc = new CadDocument(ACadVersion.AC1032);
+                var cellBlk = new BlockRecord("HEAVY_CELL");
+                for (int i = 0; i < 20; i++)
+                {
+                    cellBlk.Entities.Add(new Line(new XYZ(0, i * 10, 0), new XYZ(200, i * 10, 0)) { Layer = doc.Layers["0"] });
+                }
+                doc.BlockRecords.Add(cellBlk);
+                var gridIns = new Insert(cellBlk)
+                {
+                    InsertPoint = new XYZ(0, 0, 0),
+                    RowCount = 105,
+                    ColumnCount = 105,
+                    RowSpacing = 1000,
+                    ColumnSpacing = 1000,
+                    Layer = doc.Layers["0"]
+                };
+                doc.ModelSpace.Entities.Add(gridIns);
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(500, 500, 0), new XYZ(900, 500, 0)) { Layer = doc.Layers["0"] });
+                DwgWriter.Write(heavyPath, doc);
+            }
+            var swHeavy = Stopwatch.StartNew();
+            var spLocal = SpatialIndexer.QuerySpatial(new JObject
+            {
+                ["file_path"] = heavyPath,
+                ["bbox"] = new JArray(0, 0, 1200, 1200),
+                ["expand_blocks"] = true
+            });
+            swHeavy.Stop();
+            Assert(spLocal.Value<int>("matched_count") >= 1 && spLocal.Value<int>("indexed_total") < 180000,
+                "W3-09 heavy windowed query failed: " + spLocal);
+            Assert(swHeavy.ElapsedMilliseconds < 10000,
+                "W3-09 heavy windowed query too slow (" + swHeavy.ElapsedMilliseconds + "ms)");
+
+            // 2. R-tree SHA-256 cache hit on repeated full-layout query
+            string simplePath = Path.Combine(wdir, "session_src.dwg");
+            {
+                var doc = new CadDocument(ACadVersion.AC1032);
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(1000, 0, 0)) { Layer = doc.Layers["0"] });
+                doc.ModelSpace.Entities.Add(new TextEntity { Value = "NOTE-1", InsertPoint = new XYZ(150, 250, 0), Height = 50, Layer = doc.Layers["0"] });
+                doc.ModelSpace.Entities.Add(new MText { Value = "MNOTE-2", InsertPoint = new XYZ(400, 600, 0), Height = 50, Layer = doc.Layers["0"] });
+
+                var symBlk = new BlockRecord("SYM_BOX");
+                symBlk.Entities.Add(new Line(new XYZ(-10, -10, 0), new XYZ(10, 10, 0)) { Layer = doc.Layers["0"] });
+                var attDef = new AttributeDefinition { Tag = "TAG", Value = "V0", InsertPoint = new XYZ(0, 0, 0), Height = 20, Layer = doc.Layers["0"] };
+                symBlk.Entities.Add(attDef);
+                doc.BlockRecords.Add(symBlk);
+                for (int i = 0; i < 30; i++)
+                {
+                    var ins = new Insert(symBlk) { InsertPoint = new XYZ(i * 100, 100, 0), Layer = doc.Layers["0"] };
+                    ins.Attributes.Add(new AttributeEntity(attDef) { Value = "TAG-" + i, InsertPoint = new XYZ(i * 100, 100, 0), Layer = doc.Layers["0"] });
+                    doc.ModelSpace.Entities.Add(ins);
+                }
+
+                // Add >25 XRef-style layers to test chat-view grouping
+                for (int i = 0; i < 30; i++)
+                {
+                    doc.Layers.Add(new Layer("XREF_A|L_" + i.ToString("00")));
+                }
+                DwgWriter.Write(simplePath, doc);
+            }
+            SpatialIndexer.ClearCache();
+            var q1 = SpatialIndexer.QuerySpatial(new JObject { ["file_path"] = simplePath });
+            var q2 = SpatialIndexer.QuerySpatial(new JObject { ["file_path"] = simplePath });
+            Assert(!q1.Value<bool>("spatial_cache_hit") && q2.Value<bool>("spatial_cache_hit"),
+                "W3-09 R-tree cache miss->hit failed: q1=" + q1["spatial_cache_hit"] + " q2=" + q2["spatial_cache_hit"]);
+
+            // 3. Stateful DwgEditSessionStore: checkpoint -> add -> undo -> redo -> session_history -> invalid undo -> close
+            string sessId = "w309_test_sess";
+            string out1 = Path.Combine(wdir, "sess_out1.dwg");
+            string outUndo = Path.Combine(wdir, "sess_undo.dwg");
+            string outRedo = Path.Combine(wdir, "sess_redo.dwg");
+            try
+            {
+                var cpRes = DwgEditSessionStore.HandleModifyRequest(new JObject
+                {
+                    ["session_id"] = sessId,
+                    ["session_action"] = "checkpoint",
+                    ["checkpoint_label"] = "base",
+                    ["file_path"] = simplePath
+                });
+                Assert(cpRes["checkpoint"] != null && cpRes["checkpoint"].Value<string>("label") == "base",
+                    "W3-09 checkpoint failed: " + cpRes);
+                string baseSha = cpRes.Value<string>("base_sha256");
+
+                var addRes = DwgEditSessionStore.HandleModifyRequest(new JObject
+                {
+                    ["session_id"] = sessId,
+                    ["output_path"] = out1,
+                    ["operations"] = new JArray
+                    {
+                        new JObject
+                        {
+                            ["op"] = "add",
+                            ["entities"] = new JArray
+                            {
+                                new JObject { ["type"] = "circle", ["layer"] = "0", ["center"] = new JArray(2000, 1000), ["radius"] = 333 }
+                            }
+                        }
+                    }
+                });
+                Assert(addRes.Value<bool>("saved") && addRes.Value<int>("undo_count") == 1,
+                    "W3-09 session add failed: " + addRes);
+                Assert(Load(out1).ModelSpace.Entities.OfType<Circle>().Any(c => Near(c.Radius, 333)),
+                    "W3-09 session add did not write circle radius 333");
+
+                var undoRes = DwgEditSessionStore.HandleModifyRequest(new JObject
+                {
+                    ["session_id"] = sessId,
+                    ["session_action"] = "undo",
+                    ["output_path"] = outUndo
+                });
+                Assert(undoRes.Value<bool>("saved") && undoRes.Value<int>("redo_count") == 1,
+                    "W3-09 session undo failed: " + undoRes);
+                Assert(!Load(outUndo).ModelSpace.Entities.OfType<Circle>().Any(c => Near(c.Radius, 333)),
+                    "W3-09 session undo did not revert circle");
+
+                var redoRes = DwgEditSessionStore.HandleModifyRequest(new JObject
+                {
+                    ["session_id"] = sessId,
+                    ["session_action"] = "redo",
+                    ["output_path"] = outRedo
+                });
+                Assert(redoRes.Value<bool>("saved") && redoRes.Value<int>("undo_count") == 1,
+                    "W3-09 session redo failed: " + redoRes);
+                Assert(Load(outRedo).ModelSpace.Entities.OfType<Circle>().Any(c => Near(c.Radius, 333)),
+                    "W3-09 session redo did not restore circle");
+
+                var histRes = DwgEditSessionStore.HandleModifyRequest(new JObject
+                {
+                    ["session_id"] = sessId,
+                    ["session_action"] = "session_history"
+                });
+                Assert(histRes.Value<string>("base_sha256") == baseSha &&
+                       (histRes["history"] as JArray)?.Count >= 4 &&
+                       (histRes["checkpoints"] as JArray)?.Count == 1,
+                    "W3-09 session_history incomplete: " + histRes);
+
+                // Undo back to base, then second undo must throw InvalidOperationException
+                DwgEditSessionStore.HandleModifyRequest(new JObject { ["session_id"] = sessId, ["session_action"] = "undo" });
+                bool emptyUndoThrew = false;
+                try
+                {
+                    DwgEditSessionStore.HandleModifyRequest(new JObject { ["session_id"] = sessId, ["session_action"] = "undo" });
+                }
+                catch (InvalidOperationException)
+                {
+                    emptyUndoThrew = true;
+                }
+                Assert(emptyUndoThrew, "W3-09 undo at base must throw InvalidOperationException");
+            }
+            finally
+            {
+                DwgEditSessionStore.HandleModifyRequest(new JObject { ["session_id"] = sessId, ["session_action"] = "close" });
+            }
+
+            // 4. DwgInspector: model_extents, text coords, chat view handle truncation (25) + XRef layer grouping + attr dedupe
+            var inspChat = DwgInspector.Inspect(new JObject { ["file_path"] = simplePath, ["view"] = "chat" });
+            var extArr = inspChat["model_extents"] as JArray;
+            Assert(extArr != null && extArr.Count == 4 && extArr[2].Value<double>() >= 2900.0,
+                "W3-09 model_extents missing or invalid: " + inspChat["model_extents"]);
+            var txt0 = (inspChat["texts"] as JArray)?.OfType<JObject>().FirstOrDefault(t => t.Value<string>("text") == "NOTE-1");
+            Assert(txt0 != null && txt0["pos"] is JArray tp && Near(tp[0].Value<double>(), 150) && Near(tp[1].Value<double>(), 250),
+                "W3-09 text pos missing: " + txt0);
+            var blkGrp = (inspChat["blocks"] as JArray)?.OfType<JObject>().FirstOrDefault(b => b.Value<string>("name") == "SYM_BOX");
+            Assert(blkGrp != null &&
+                   (blkGrp["insert_handles"] as JArray)?.Count == 25 &&
+                   blkGrp.Value<bool>("handles_truncated") &&
+                   blkGrp.Value<int>("total_count") == 30,
+                "W3-09 chat view insert_handles cap failed: " + blkGrp);
+            Assert(inspChat.Value<bool>("xref_layers_grouped") && (inspChat["xref_layers_summary"] as JArray)?.Count == 1,
+                "W3-09 chat view xref_layers_summary failed: " + inspChat["xref_layers_summary"]);
+            Assert(inspChat.Value<bool>("attributed_blocks_deduped_in_chat"),
+                "W3-09 chat view must deduplicate attributed_blocks against block_inserts");
+
+            var inspFull = DwgInspector.Inspect(new JObject { ["file_path"] = simplePath, ["view"] = "full" });
+            var fullGrp = (inspFull["blocks"] as JArray)?.OfType<JObject>().FirstOrDefault(b => b.Value<string>("name") == "SYM_BOX");
+            Assert(fullGrp != null &&
+                   (fullGrp["insert_handles"] as JArray)?.Count == 30 &&
+                   !fullGrp.Value<bool>("handles_truncated"),
+                "W3-09 full view must keep all 30 insert_handles: " + fullGrp);
+            Assert(!inspFull.Value<bool>("xref_layers_grouped") && (inspFull["layers"] as JArray)?.Count >= 30,
+                "W3-09 full view must keep all XRef layers in layers[]");
         }
     }
 }
