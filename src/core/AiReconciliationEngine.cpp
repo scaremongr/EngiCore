@@ -1,4 +1,5 @@
 #include "AiReconciliationEngine.h"
+#include "AiExcelProEngine.h"
 
 #include <QMap>
 #include <QRegularExpression>
@@ -288,6 +289,170 @@ QString collectCommonUnit(const QList<AiReconcileSpecSource> &sources)
         }
     }
     return firstUnit;
+}
+
+// ── Specifications in PDF tables ────────────────────────────────────────────
+struct PdfSpecColumns {
+    int name = -1, mark = -1, code = -1, unit = -1, qty = -1, pos = -1;
+    int count = 0;
+    bool englishNumbers = false; // "1,250" is one thousand two hundred and fifty
+    bool valid() const { return qty >= 0 && (name >= 0 || mark >= 0); }
+};
+
+QString pdfHeaderRole(const QString &text)
+{
+    const QString h = text.toLower().simplified();
+    if (h == QStringLiteral("обозначение") || h == QLatin1String("part number") || h == QLatin1String("part no.") ||
+        h == QLatin1String("part no") || h == QLatin1String("designation")) {
+        return QStringLiteral("code");
+    }
+    if (h == QLatin1String("item no.") || h == QLatin1String("item no")) return QStringLiteral("pos");
+    if (h == QLatin1String("qty.") || h == QLatin1String("quant.")) return QStringLiteral("qty");
+    if (h == QLatin1String("uom") || h == QLatin1String("units") || h == QLatin1String("unit of measure")) return QStringLiteral("unit");
+    if (h == QLatin1String("type") || h == QLatin1String("mark") || h == QLatin1String("model")) return QStringLiteral("mark");
+    const QString role = AiExcelProEngine::classifySpecHeader(h);
+    // Page counts of a table of contents and "Кол.уч" of a title block are not item quantities.
+    if (role == QLatin1String("qty") &&
+        (h.contains(QStringLiteral("стр")) || h.contains(QStringLiteral("лист")) || h.contains(QStringLiteral("уч")) ||
+         h.contains(QStringLiteral("page")) || h.contains(QStringLiteral("sheet")))) {
+        return {};
+    }
+    return role;
+}
+
+/// Header of up to three text lines starting at `from`; `endOut` is the first data row.
+PdfSpecColumns pdfSpecHeader(const QJsonArray &rows, int from, int &endOut)
+{
+    QStringList joined;
+    for (int r = from; r < qMin(from + 3, int(rows.size())); ++r) {
+        const QJsonArray cells = rows.at(r).toArray();
+        while (joined.size() < cells.size()) joined.append(QString());
+        for (int c = 0; c < cells.size(); ++c) {
+            joined[c] = (joined.at(c) + QLatin1Char(' ') + cells.at(c).toString()).simplified();
+        }
+        PdfSpecColumns cols;
+        cols.count = int(joined.size());
+        for (int c = 0; c < joined.size(); ++c) {
+            const QString role = pdfHeaderRole(joined.at(c));
+            const bool item = role == QLatin1String("name") && joined.at(c).compare(QLatin1String("item"), Qt::CaseInsensitive) == 0;
+            if (role == QLatin1String("name")) {
+                const bool overItem = cols.name >= 0 && joined.at(cols.name).compare(QLatin1String("item"), Qt::CaseInsensitive) == 0;
+                if (cols.name < 0 || (overItem && !item)) {
+                    if (overItem) cols.pos = cols.name;
+                    cols.name = c;
+                }
+            } else if (role == QLatin1String("mark") && cols.mark < 0) cols.mark = c;
+            else if (role == QLatin1String("code") && cols.code < 0) cols.code = c;
+            else if (role == QLatin1String("unit") && cols.unit < 0) cols.unit = c;
+            else if (role == QLatin1String("qty") && cols.qty < 0) cols.qty = c;
+            else if (role == QLatin1String("pos") && cols.pos < 0) cols.pos = c;
+        }
+        if (cols.valid()) {
+            static const QRegularExpression cyrillic(QStringLiteral("[А-Яа-яЁё]"));
+            cols.englishNumbers = !joined.join(QLatin1Char(' ')).contains(cyrillic);
+            endOut = r + 1;
+            return cols;
+        }
+    }
+    return {};
+}
+
+/// "4", "12,5", "1 250", "4 шт."; the unit printed in the quantity cell goes to `unitOut`.
+bool parsePdfQuantity(const QString &raw, bool englishNumbers, double &qtyOut, QString &unitOut)
+{
+    static const QRegularExpression re(QStringLiteral(
+        "^(\\d{1,3}(?:[ \\x{00A0}\\x{202F}]\\d{3})+|\\d+(?:,\\d{3})*)([.,]\\d+)?\\s*([\\p{L}][\\p{L}0-9²³./ ]{0,11})?$"));
+    const QRegularExpressionMatch m = re.match(raw.trimmed());
+    if (!m.hasMatch()) return false;
+    QString whole = m.captured(1), fraction = m.captured(2);
+    const int comma = int(whole.indexOf(QLatin1Char(',')));
+    if (comma >= 0) {
+        if (englishNumbers) {
+            whole.remove(QLatin1Char(','));
+        } else {
+            if (whole.count(QLatin1Char(',')) > 1 || !fraction.isEmpty()) return false;
+            fraction = whole.mid(comma);
+            whole = whole.left(comma);
+        }
+    } else if (englishNumbers && fraction.startsWith(QLatin1Char(','))) {
+        return false;
+    }
+    whole.remove(QLatin1Char(' ')).remove(QChar(0x00A0)).remove(QChar(0x202F));
+    fraction.replace(QLatin1Char(','), QLatin1Char('.'));
+    bool ok = false;
+    qtyOut = (whole + fraction).toDouble(&ok);
+    if (ok && !m.captured(3).isEmpty()) unitOut = m.captured(3).trimmed();
+    return ok;
+}
+
+/// Factor to the base unit of its kind ("m", "m2", "m3", "kg"); 0 when the unit is not metric.
+double metricFactor(const QString &unitRaw, QString &baseOut)
+{
+    static const QHash<QString, QPair<QString, double>> map = {
+        {QStringLiteral("мм"), {QStringLiteral("m"), 0.001}}, {QStringLiteral("mm"), {QStringLiteral("m"), 0.001}},
+        {QStringLiteral("см"), {QStringLiteral("m"), 0.01}}, {QStringLiteral("cm"), {QStringLiteral("m"), 0.01}},
+        {QStringLiteral("км"), {QStringLiteral("m"), 1000.0}}, {QStringLiteral("km"), {QStringLiteral("m"), 1000.0}},
+        {QStringLiteral("кг"), {QStringLiteral("kg"), 1.0}}, {QStringLiteral("kg"), {QStringLiteral("kg"), 1.0}},
+        {QStringLiteral("г"), {QStringLiteral("kg"), 0.001}}, {QStringLiteral("g"), {QStringLiteral("kg"), 0.001}},
+        {QStringLiteral("т"), {QStringLiteral("kg"), 1000.0}}, {QStringLiteral("t"), {QStringLiteral("kg"), 1000.0}}};
+    const auto it = map.constFind(AiReconciliationEngine::normalizeUnit(unitRaw));
+    if (it != map.constEnd()) {
+        baseOut = it->first;
+        return it->second;
+    }
+    const QString dim = AiReconciliationEngine::unitDimension(unitRaw);
+    if (dim == QLatin1String("length")) baseOut = QStringLiteral("m");
+    else if (dim == QLatin1String("area")) baseOut = QStringLiteral("m2");
+    else if (dim == QLatin1String("volume")) baseOut = QStringLiteral("m3");
+    else return 0.0;
+    return 1.0;
+}
+
+struct SpecSide {
+    QString displayName;
+    QString unit;        // As printed; "a / b" when rows of one item cannot be added up
+    QString base;        // Common unit of `qty`
+    double qty = 0.0;
+    bool mixed = false;
+    bool viaDictionary = false;
+    QList<AiReconcileSpecSource> sources;
+};
+
+QMap<QString, SpecSide> groupSpecification(QList<AiReconcileSpecSource> rows, const QHash<QString, QString> &dict)
+{
+    std::sort(rows.begin(), rows.end(), [](const AiReconcileSpecSource &a, const AiReconcileSpecSource &b) {
+        if (a.file != b.file) return a.file < b.file;
+        if (a.sheet != b.sheet) return a.sheet < b.sheet;
+        if (a.row != b.row) return a.row < b.row;
+        return a.address < b.address;
+    });
+    QMap<QString, SpecSide> out;
+    for (const AiReconcileSpecSource &src : rows) {
+        const QString text = src.mark.trimmed().isEmpty() ? src.name.trimmed() : src.mark.trimmed();
+        QString key = AiReconciliationEngine::normalizeKey(text);
+        if (key.isEmpty()) continue;
+        const bool alias = dict.contains(key);
+        if (alias) key = dict.value(key);
+        QString base;
+        const double factor = metricFactor(src.unit, base);
+        if (factor <= 0.0) {
+            base = AiReconciliationEngine::unitDimension(src.unit) == QLatin1String("discrete")
+                       ? QStringLiteral("discrete") : AiReconciliationEngine::normalizeUnit(src.unit);
+        }
+        SpecSide &g = out[key];
+        if (g.sources.isEmpty()) {
+            g.displayName = text;
+            g.unit = src.unit.trimmed();
+            g.base = base;
+        } else if (g.base != base) {
+            g.mixed = true;
+            g.unit += QStringLiteral(" / ") + src.unit.trimmed();
+        }
+        g.viaDictionary = g.viaDictionary || alias;
+        g.qty += src.qty * (factor > 0.0 ? factor : 1.0);
+        g.sources.append(src);
+    }
+    return out;
 }
 
 } // namespace
@@ -794,4 +959,213 @@ AiReconciliationResult AiReconciliationEngine::reconcile(const QList<AiReconcile
     });
 
     return res;
+}
+
+AiPdfSpecExtraction AiReconciliationEngine::specSourcesFromPdfTables(const QString &file,
+                                                                    const QString &fileSha256,
+                                                                    const QJsonArray &pages)
+{
+    AiPdfSpecExtraction out;
+    static const QRegularExpression totalRow(QStringLiteral("^(?:итого|всего|total|subtotal|grand total)(?![\\p{L}])"),
+                                             QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression digits(QStringLiteral("^\\d{1,2}$"));
+    static const QRegularExpression anyDigit(QStringLiteral("\\d"));
+    static const QRegularExpression startsLetterLower(QStringLiteral("^\\p{Ll}"));
+    static const QRegularExpression startsLower(QStringLiteral("^[\\p{Ll}0-9(]"));
+
+    PdfSpecColumns previous; // Specification still open at the end of the previous page
+    int previousPage = 0;
+    for (const QJsonValue &pv : pages) {
+        const QJsonObject page = pv.toObject();
+        const int pageNo = page.value(QStringLiteral("page_number")).toInt();
+        const QJsonArray tables = page.value(QStringLiteral("structured_tables")).toArray();
+        PdfSpecColumns lastOnPage;
+        for (int t = 0; t < tables.size(); ++t) {
+            const QJsonArray rows = tables.at(t).toObject().value(QStringLiteral("rows")).toArray();
+            PdfSpecColumns cols;
+            int first = 0;
+            bool ownHeader = true;
+            for (int r = 0; r < qMin(4, int(rows.size())) && !cols.valid(); ++r) cols = pdfSpecHeader(rows, r, first);
+            if (!cols.valid()) {
+                const int width = rows.isEmpty() ? 0 : int(rows.first().toArray().size());
+                if (t != 0 || !previous.valid() || previousPage != pageNo - 1 || width != previous.count) continue;
+                cols = previous;
+                first = 0;
+                ownHeader = false;
+            }
+            ++out.specTables;
+            lastOnPage = cols;
+
+            // A cell printed on several lines gives several rows: the quantity stands on one of them
+            // and the other lines hold only a piece of the name or of the mark.
+            struct Pending { QString name, mark; bool set = false; } heading;
+            AiReconcileSpecSource item;
+            QString reason;
+            bool open = false, nameFromAbove = false;
+            const auto flush = [&]() {
+                if (!open) return;
+                open = false;
+                if (totalRow.match(item.name.isEmpty() ? item.mark : item.name).hasMatch()) return;
+                if (item.name.isEmpty()) item.name = item.mark;
+                if (item.name.isEmpty()) reason = QStringLiteral("В строке с количеством не распознано наименование.");
+                if (reason.isEmpty()) {
+                    out.items.append(item);
+                } else {
+                    out.uncertainItems.append(QJsonObject{{QStringLiteral("address"), item.address},
+                                                          {QStringLiteral("name"), item.name},
+                                                          {QStringLiteral("reason"), reason}});
+                }
+            };
+            for (int r = first; r < rows.size(); ++r) {
+                const QJsonArray cells = rows.at(r).toArray();
+                const auto cell = [&cells](int c) { return c >= 0 ? cells.at(c).toString().simplified() : QString(); };
+                int filled = 0, numbered = 0;
+                for (int c = 0; c < cells.size(); ++c) {
+                    const QString v = cell(c);
+                    filled += !v.isEmpty();
+                    numbered += digits.match(v).hasMatch() && v.toInt() == c + 1;
+                }
+                if (filled == 0 || (filled >= 3 && numbered == filled)) continue; // "1 2 3 4" under the header
+                const QString name = cell(cols.name), mark = cell(cols.mark), qty = cell(cols.qty);
+                const QString pos = cell(cols.pos), unit = cell(cols.unit), code = cell(cols.code);
+                if (qty.isEmpty() && pos.isEmpty() && unit.isEmpty() && code.isEmpty()) {
+                    if (name.isEmpty() && mark.isEmpty()) continue;
+                    const QString tail = item.name.right(1);
+                    const bool continues = open && (nameFromAbove || startsLower.match(name.isEmpty() ? mark : name).hasMatch() ||
+                                                    tail == QLatin1String(",") || tail == QLatin1String("-"));
+                    if (continues) {
+                        item.name = (item.name + QLatin1Char(' ') + name).simplified();
+                        item.mark = (item.mark + QLatin1Char(' ') + mark).simplified();
+                    } else {
+                        flush();
+                        heading = Pending{name, mark, true};
+                    }
+                    continue;
+                }
+                // The second line of a header ("изм." under "Ед.") is not an item without a quantity.
+                if (ownHeader && r <= first + 1 && !open && qty.isEmpty() && pos.isEmpty() &&
+                    (unit.isEmpty() || unitDimension(unit) == QLatin1String("unknown")) &&
+                    !(name + mark + unit + code).contains(anyDigit)) {
+                    continue;
+                }
+                flush();
+                item = AiReconcileSpecSource{};
+                reason.clear();
+                nameFromAbove = false;
+                item.file = file;
+                item.fileSha256 = fileSha256;
+                item.sheet = QStringLiteral("PDF_P%1_T%2").arg(pageNo).arg(t + 1);
+                item.row = r + 1;
+                item.name = name;
+                item.mark = mark;
+                item.code = code;
+                item.unit = unit;
+                item.address = QStringLiteral("стр.%1:T%2:R%3").arg(pageNo).arg(t + 1).arg(r + 1);
+                item.qtyRef = item.nameRef = item.address;
+                item.valueType = QStringLiteral("pdf_text");
+                item.templateKind = QStringLiteral("pdf_spec_table");
+                if (name.isEmpty() && mark.isEmpty() && heading.set) {
+                    item.name = heading.name;
+                    item.mark = heading.mark;
+                    nameFromAbove = true;
+                }
+                else if (heading.set && startsLetterLower.match(name).hasMatch()) {
+                    item.name = heading.name + QLatin1Char(' ') + name; // Quantity on the middle line of the cell
+                    nameFromAbove = true;
+                }
+                heading = Pending{};
+                QString inlineUnit;
+                if (qty.isEmpty()) {
+                    reason = QStringLiteral("Количество не указано.");
+                } else if (!parsePdfQuantity(qty, cols.englishNumbers, item.qty, inlineUnit)) {
+                    reason = QStringLiteral("Количество «%1» не является числом.").arg(qty);
+                } else if (item.unit.isEmpty()) {
+                    item.unit = inlineUnit;
+                }
+                open = true;
+            }
+            flush();
+        }
+        previous = lastOnPage;
+        previousPage = pageNo;
+    }
+    return out;
+}
+
+QJsonObject AiReconciliationEngine::reconcileSpecifications(const QList<AiReconcileSpecSource> &left,
+                                                            const QList<AiReconcileSpecSource> &right,
+                                                            const AiReconciliationOptions &options)
+{
+    QHash<QString, QString> dict;
+    for (auto it = options.projectDictionary.constBegin(); it != options.projectDictionary.constEnd(); ++it) {
+        const QString alias = normalizeKey(it.key()), target = normalizeKey(it.value());
+        if (!alias.isEmpty() && !target.isEmpty()) dict.insert(alias, target);
+    }
+    const QMap<QString, SpecSide> l = groupSpecification(left, dict), r = groupSpecification(right, dict);
+
+    QMap<QString, int> counts{{QStringLiteral("matched"), 0}, {QStringLiteral("quantity_mismatch"), 0},
+                              {QStringLiteral("unit_mismatch"), 0}, {QStringLiteral("ambiguous"), 0},
+                              {QStringLiteral("only_in_left"), 0}, {QStringLiteral("only_in_right"), 0}};
+    QJsonArray items;
+    const auto side = [](const SpecSide &s) {
+        double printed = 0.0;
+        for (const AiReconcileSpecSource &src : s.sources) printed += src.qty;
+        return QJsonObject{{QStringLiteral("item"), s.displayName}, {QStringLiteral("unit"), s.unit},
+                           {QStringLiteral("qty"), printed}, {QStringLiteral("sources"), buildSpecSourcesJson(s.sources)}};
+    };
+    const auto add = [&](const QString &key, const QString &type, const SpecSide *a, const SpecSide *b,
+                         const QString &explanation, const QJsonArray &candidates = {}) {
+        ++counts[type];
+        QJsonObject o{{QStringLiteral("item_key"), key}, {QStringLiteral("result_type"), type},
+                      {QStringLiteral("explanation"), explanation}};
+        if (a) o.insert(QStringLiteral("left"), side(*a));
+        if (b) o.insert(QStringLiteral("right"), side(*b));
+        if (a && b) {
+            o.insert(QStringLiteral("rule_id"), a->viaDictionary || b->viaDictionary ? QStringLiteral("project_dictionary")
+                                                                                     : QStringLiteral("exact_key"));
+            if (type == QLatin1String("matched") || type == QLatin1String("quantity_mismatch")) {
+                o.insert(QStringLiteral("delta"), b->qty - a->qty);
+                o.insert(QStringLiteral("delta_unit"), a->base == QLatin1String("discrete") ? a->unit : a->base);
+            }
+        }
+        if (!candidates.isEmpty()) o.insert(QStringLiteral("candidates"), candidates);
+        items.append(o);
+    };
+
+    for (auto it = l.constBegin(); it != l.constEnd(); ++it) {
+        const SpecSide &a = it.value();
+        const auto rit = r.constFind(it.key());
+        if (rit != r.constEnd()) {
+            const SpecSide &b = rit.value();
+            if (a.mixed || b.mixed || a.base != b.base) {
+                add(it.key(), QStringLiteral("unit_mismatch"), &a, &b,
+                    QStringLiteral("Единицы измерения не сопоставимы: «%1» и «%2».").arg(a.unit, b.unit));
+            } else if (qAbs(a.qty - b.qty) <= 1e-6 * qMax(1.0, qMax(qAbs(a.qty), qAbs(b.qty)))) {
+                add(it.key(), QStringLiteral("matched"), &a, &b, QStringLiteral("Количество совпадает."));
+            } else {
+                add(it.key(), QStringLiteral("quantity_mismatch"), &a, &b, QStringLiteral("Количество различается."));
+            }
+            continue;
+        }
+        QJsonArray candidates;
+        for (auto cit = r.constBegin(); cit != r.constEnd(); ++cit) {
+            if (!l.contains(cit.key()) && keysAreSimilar(it.key(), a.displayName, cit.key(), cit->displayName)) {
+                candidates.append(cit->displayName);
+            }
+        }
+        if (candidates.isEmpty()) {
+            add(it.key(), QStringLiteral("only_in_left"), &a, nullptr, QStringLiteral("Позиции нет во второй спецификации."));
+        } else {
+            add(it.key(), QStringLiteral("ambiguous"), &a, nullptr,
+                QStringLiteral("Точного совпадения нет, есть похожие позиции: требуется правило словаря проекта."), candidates);
+        }
+    }
+    for (auto it = r.constBegin(); it != r.constEnd(); ++it) {
+        if (!l.contains(it.key())) {
+            add(it.key(), QStringLiteral("only_in_right"), nullptr, &it.value(), QStringLiteral("Позиции нет в первой спецификации."));
+        }
+    }
+    QJsonObject summary;
+    for (auto it = counts.constBegin(); it != counts.constEnd(); ++it) summary.insert(it.key(), it.value());
+    return QJsonObject{{QStringLiteral("counts"), summary}, {QStringLiteral("items"), items}};
 }

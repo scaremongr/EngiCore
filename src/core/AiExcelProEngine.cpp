@@ -683,6 +683,52 @@ bool AiExcelProEngine::readWorkbookForCompare(const QString &filePath,
     return true;
 }
 
+QString AiExcelProEngine::classifySpecHeader(const QString &headerLower)
+{
+    const QString &hLow = headerLower;
+    if (hLow.isEmpty()) return {};
+    if (hLow.contains(QStringLiteral("тип, марка")) ||
+        hLow.contains(QStringLiteral("обозначение документа"))) {
+        return QStringLiteral("mark");
+    }
+    if (hLow.contains(QStringLiteral("наименован")) ||
+        hLow.contains(QStringLiteral("оборудован")) ||
+        hLow == QLatin1String("item") ||
+        hLow.contains(QStringLiteral("description")) ||
+        hLow == QLatin1String("name")) {
+        return QStringLiteral("name");
+    }
+    if (hLow.contains(QStringLiteral("марка")) || hLow == QStringLiteral("тип")) {
+        return QStringLiteral("mark");
+    }
+    if (hLow.contains(QStringLiteral("кол-во")) ||
+        hLow.contains(QStringLiteral("количеств")) ||
+        hLow == QStringLiteral("кол") ||
+        hLow.startsWith(QStringLiteral("кол.")) ||
+        hLow == QLatin1String("qty") ||
+        hLow.contains(QStringLiteral("quantity"))) {
+        return QStringLiteral("qty");
+    }
+    if (hLow.contains(QStringLiteral("ед. изм")) ||
+        hLow.contains(QStringLiteral("единиц")) ||
+        hLow == QStringLiteral("ед") ||
+        hLow == QStringLiteral("ед.") ||
+        hLow == QLatin1String("unit")) {
+        return QStringLiteral("unit");
+    }
+    if (hLow.contains(QStringLiteral("код продук")) ||
+        hLow == QStringLiteral("код") ||
+        hLow.contains(QStringLiteral("артикул")) ||
+        hLow == QLatin1String("code")) {
+        return QStringLiteral("code");
+    }
+    if (hLow.startsWith(QStringLiteral("поз")) || hLow == QStringLiteral("№") ||
+        hLow == QLatin1String("pos")) {
+        return QStringLiteral("pos");
+    }
+    return {};
+}
+
 bool AiExcelProEngine::extractSpecificationItems(const QString &filePath,
                                                  const QJsonObject &options,
                                                  AiExcelSpecExtractResult &out,
@@ -734,57 +780,14 @@ bool AiExcelProEngine::extractSpecificationItems(const QString &filePath,
         int unitCol = -1;
         int qtyCol = -1;
         int posCol = -1;
-
-        auto classifyHeaderCell = [](const QString &hLow) -> QString {
-            if (hLow.isEmpty()) return {};
-            if (hLow.contains(QStringLiteral("тип, марка")) ||
-                hLow.contains(QStringLiteral("обозначение документа"))) {
-                return QStringLiteral("mark");
-            }
-            if (hLow.contains(QStringLiteral("наименован")) ||
-                hLow.contains(QStringLiteral("оборудован")) ||
-                hLow == QLatin1String("item") ||
-                hLow.contains(QStringLiteral("description")) ||
-                hLow == QLatin1String("name")) {
-                return QStringLiteral("name");
-            }
-            if (hLow.contains(QStringLiteral("марка")) || hLow == QLatin1String("тип")) {
-                return QStringLiteral("mark");
-            }
-            if (hLow.contains(QStringLiteral("кол-во")) ||
-                hLow.contains(QStringLiteral("количеств")) ||
-                hLow == QLatin1String("кол") ||
-                hLow.startsWith(QStringLiteral("кол.")) ||
-                hLow == QLatin1String("qty") ||
-                hLow.contains(QStringLiteral("quantity"))) {
-                return QStringLiteral("qty");
-            }
-            if (hLow.contains(QStringLiteral("ед. изм")) ||
-                hLow.contains(QStringLiteral("единиц")) ||
-                hLow == QLatin1String("ед") ||
-                hLow == QLatin1String("ед.") ||
-                hLow == QLatin1String("unit")) {
-                return QStringLiteral("unit");
-            }
-            if (hLow.contains(QStringLiteral("код продук")) ||
-                hLow == QLatin1String("код") ||
-                hLow.contains(QStringLiteral("артикул")) ||
-                hLow == QLatin1String("code")) {
-                return QStringLiteral("code");
-            }
-            if (hLow.startsWith(QStringLiteral("поз")) || hLow == QLatin1String("№") ||
-                hLow == QLatin1String("pos")) {
-                return QStringLiteral("pos");
-            }
-            return {};
-        };
+        int itemCol = -1; // Name column taken from a bare "Item" header
 
         // Locate header band (single row or multi-row merged GOST 21.110 header)
         for (int r = 1; r <= scanHeaderLimit; ++r) {
             if (!includeHidden && ps.hiddenRows.contains(r)) continue;
             QSet<QString> rolesHit;
             for (int c = 1; c <= colLimit; ++c) {
-                const QString role = classifyHeaderCell(resolvedCellText(ps, mergeBoxes, r, c).toLower());
+                const QString role = classifySpecHeader(resolvedCellText(ps, mergeBoxes, r, c).toLower());
                 if (!role.isEmpty()) rolesHit.insert(role);
             }
             if (rolesHit.size() >= 2 && (rolesHit.contains(QStringLiteral("name")) || rolesHit.contains(QStringLiteral("mark")) || rolesHit.contains(QStringLiteral("qty")))) {
@@ -802,7 +805,7 @@ bool AiExcelProEngine::extractSpecificationItems(const QString &filePath,
                 if (!extended && r + 1 <= ps.maxRow) {
                     int subHits = 0;
                     for (int c = 1; c <= colLimit; ++c) {
-                        if (!classifyHeaderCell(resolvedCellText(ps, mergeBoxes, r + 1, c).toLower()).isEmpty()) {
+                        if (!classifySpecHeader(resolvedCellText(ps, mergeBoxes, r + 1, c).toLower()).isEmpty()) {
                             ++subHits;
                         }
                     }
@@ -823,8 +826,13 @@ bool AiExcelProEngine::extractSpecificationItems(const QString &filePath,
                         }
                     }
                     const QString joinedLow = parts.join(QStringLiteral(" ")).toLower();
-                    const QString role = classifyHeaderCell(joinedLow);
-                    if (role == QLatin1String("name") && nameCol < 0) nameCol = c;
+                    const QString role = classifySpecHeader(joinedLow);
+                    // "Item | Description | Qty": Item is the position number when a description follows.
+                    if (role == QLatin1String("name") && itemCol == nameCol) {
+                        if (nameCol >= 0 && posCol < 0) posCol = nameCol;
+                        nameCol = c;
+                        itemCol = joinedLow == QLatin1String("item") ? c : -2;
+                    }
                     else if (role == QLatin1String("mark") && markCol < 0) markCol = c;
                     else if (role == QLatin1String("qty") && qtyCol < 0) qtyCol = c;
                     else if (role == QLatin1String("unit") && unitCol < 0) unitCol = c;
@@ -1937,7 +1945,7 @@ QJsonObject AiExcelProEngine::mergeExcelSpecs(const QJsonObject &args)
         if (unitCol < 0) {
             for (int hi = 0; hi < hdrs.size(); ++hi) {
                 const QString hl = hdrs[hi].trimmed().toLower();
-                if (hl == QLatin1String("ед") || hl == QLatin1String("ед.") || hl.startsWith(QLatin1String("ед "))) {
+                if (hl == QStringLiteral("ед") || hl == QStringLiteral("ед.") || hl.startsWith(QStringLiteral("ед "))) {
                     unitCol = hi;
                     break;
                 }

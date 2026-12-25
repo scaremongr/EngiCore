@@ -35,7 +35,7 @@ struct PdfObj
     enum Type { Null, Bool, Num, Str, Name, Array, Dict, Stream, Ref, Op };
     Type type = Null;
     double num = 0.0;            // Num, Bool, Ref (object number)
-    QByteArray bytes;            // Str, Name, Op, raw Stream data
+    QByteArray bytes;            // Str, Name, Op, raw Stream data; generation of a Ref
     QList<PdfObj> array;
     QHash<QByteArray, PdfObj> dict;
 
@@ -127,10 +127,12 @@ public:
                 const qsizetype g = p;
                 while (p < d.size() && d.at(p) >= '0' && d.at(p) <= '9') ++p;
                 if (p > g) {
+                    const QByteArray generation = d.mid(g, p - g);
                     skipSpace();
                     if (p < d.size() && d.at(p) == 'R' && (p + 1 >= d.size() || isSpace(d.at(p + 1)) || isDelim(d.at(p + 1)))) {
                         ++p;
                         o.type = PdfObj::Ref;
+                        o.bytes = generation;
                         return o;
                     }
                 }
@@ -365,6 +367,7 @@ struct PageNode
 {
     PdfObj dict;
     PdfObj resources;
+    PdfObj ref;                  // The page object itself
     AiPdfPageGeometry geometry;
 };
 
@@ -392,7 +395,10 @@ public:
         if (sx >= 0) {
             PdfLexer lx(mData, sx + 9);
             const PdfObj off = lx.next(false);
-            if (off.isNum()) readXrefChain(qsizetype(off.num));
+            if (off.isNum()) {
+                mStartXref = qsizetype(off.num);
+                readXrefChain(mStartXref);
+            }
         }
         if (mTrailer.contains("Encrypt")) {
             err = QStringLiteral("PDF зашифрован: снимите защиту, чтобы извлечь векторную геометрию.");
@@ -418,6 +424,21 @@ public:
     const QList<PageNode> &pages() const { return mPages; }
     /// The object table was rebuilt, or an object it lists could not be read.
     bool damaged() const { return mDamaged; }
+
+    const QByteArray &data() const { return mData; }
+    const QHash<QByteArray, PdfObj> &trailer() const { return mTrailer; }
+    qsizetype startXref() const { return mStartXref; }
+    bool hasClassicXref() const
+    {
+        PdfLexer lx(mData, qBound<qsizetype>(0, mStartXref, mData.size()));
+        lx.skipSpace();
+        return mData.mid(lx.pos(), 4) == "xref";
+    }
+    int nextFreeId() const
+    {
+        const int size = int(mTrailer.value("Size").num);
+        return qMax(size, mXref.isEmpty() ? 1 : mXref.lastKey() + 1);
+    }
 
     PdfObj resolve(const PdfObj &o, int depth = 0)
     {
@@ -695,6 +716,7 @@ private:
                     if (seen.contains(int(k.num))) continue;
                     seen.insert(int(k.num));
                 }
+                inherited.ref = k;
                 walk(resolve(k), inherited, media, seen, depth + 1);
             }
             return;
@@ -711,8 +733,64 @@ private:
     QHash<int, QByteArray> mObjStmData;
     QSet<int> mLoading;
     QList<PageNode> mPages;
+    qsizetype mStartXref = 0;
     bool mDamaged = false;
 };
+
+QByteArray pdfNumber(double v)
+{
+    if (v == std::floor(v) && std::fabs(v) < 1e15) return QByteArray::number(qint64(v));
+    QByteArray s = QByteArray::number(v, 'f', 6);
+    while (s.endsWith('0')) s.chop(1);
+    if (s.endsWith('.')) s.chop(1);
+    return s;
+}
+
+/// Everything except streams, which are only ever written by reference.
+QByteArray serialize(const PdfObj &o)
+{
+    switch (o.type) {
+    case PdfObj::Bool: return o.num != 0.0 ? "true" : "false";
+    case PdfObj::Num: return pdfNumber(o.num);
+    case PdfObj::Str: return '<' + o.bytes.toHex() + '>';
+    case PdfObj::Ref: return QByteArray::number(int(o.num)) + ' ' + (o.bytes.isEmpty() ? QByteArray("0") : o.bytes) + " R";
+    case PdfObj::Name: {
+        QByteArray s("/");
+        for (char c : o.bytes) {
+            if (uchar(c) <= 32 || uchar(c) >= 127 || c == '#' || PdfLexer::isDelim(c)) s += '#' + QByteArray(1, c).toHex();
+            else s += c;
+        }
+        return s;
+    }
+    case PdfObj::Array: {
+        QByteArray s("[");
+        for (const PdfObj &a : o.array) s += serialize(a) + ' ';
+        return s + ']';
+    }
+    case PdfObj::Dict:
+    case PdfObj::Stream: {
+        QByteArray s("<< ");
+        QList<QByteArray> keys = o.dict.keys();
+        std::sort(keys.begin(), keys.end());
+        for (const QByteArray &k : keys) {
+            PdfObj name;
+            name.type = PdfObj::Name;
+            name.bytes = k;
+            s += serialize(name) + ' ' + serialize(o.dict.value(k)) + ' ';
+        }
+        return s + ">>";
+    }
+    default: return "null";
+    }
+}
+
+PdfObj refTo(int id)
+{
+    PdfObj r;
+    r.type = PdfObj::Ref;
+    r.num = id;
+    return r;
+}
 
 // ── Fonts ───────────────────────────────────────────────────────────────────
 struct PdfFont
@@ -1652,6 +1730,123 @@ QList<AiPdfPageGeometry> AiPdfVectorExtractor::readPageGeometry(const QByteArray
     if (!file.openData(pdfData, QString(), err)) return out;
     for (const PageNode &p : file.pages()) out.append(p.geometry);
     return out;
+}
+
+bool AiPdfVectorExtractor::isPageNumberCorner(const QString &corner)
+{
+    return corner == QLatin1String("top_left") || corner == QLatin1String("top_right") ||
+           corner == QLatin1String("bottom_left") || corner == QLatin1String("bottom_right");
+}
+
+bool AiPdfVectorExtractor::stampPageNumbers(const QString &inPdf, const QString &outPdf,
+                                            const AiPdfPageNumberOptions &options, QString *errOut)
+{
+    const auto fail = [errOut](const QString &msg) {
+        if (errOut) *errOut = msg;
+        return false;
+    };
+    if (!isPageNumberCorner(options.corner)) {
+        return fail(QStringLiteral("Неизвестный угол нумерации «%1»: допустимы top_left, top_right, bottom_left, bottom_right.")
+                        .arg(options.corner));
+    }
+    PdfFile file;
+    QString err;
+    if (!file.open(inPdf, err)) return fail(err);
+    if (file.damaged()) return fail(QStringLiteral("PDF повреждён: нумерация страниц не наносилась."));
+    if (!file.hasClassicXref()) {
+        return fail(QStringLiteral("PDF хранит таблицу объектов в потоке (PDF 1.5+): нумерация таких файлов не поддерживается."));
+    }
+
+    QByteArray out = file.data();
+    if (!out.endsWith('\n')) out += '\n';
+    QMap<int, QPair<qsizetype, QByteArray>> written; // object number -> offset, generation
+    int nextId = file.nextFreeId();
+    const auto put = [&](int id, const QByteArray &generation, const QByteArray &body) {
+        written.insert(id, {out.size(), generation});
+        out += QByteArray::number(id) + ' ' + generation + " obj\n" + body + "\nendobj\n";
+    };
+    const auto putStream = [&](const QByteArray &body) {
+        const int id = nextId++;
+        put(id, "0", "<< /Length " + QByteArray::number(body.size()) + " >>\nstream\n" + body + "\nendstream");
+        return id;
+    };
+    const int fontId = nextId++;
+    put(fontId, "0", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+    const int openId = putStream("q");
+
+    const bool right = options.corner.endsWith(QLatin1String("right"));
+    const bool top = options.corner.startsWith(QLatin1String("top"));
+    for (int i = qMax(0, options.firstNumberedPage - 1); i < file.pages().size(); ++i) {
+        const PageNode &page = file.pages().at(i);
+        if (page.ref.type != PdfObj::Ref || written.contains(int(page.ref.num))) {
+            return fail(QStringLiteral("Страница %1 не имеет собственного объекта PDF: нумерация не наносилась.").arg(i + 1));
+        }
+        const QByteArray digits = QByteArray::number(i + 1);
+        const double unit = 1.0 / (kMmPerPt * page.geometry.userUnit); // user space units in 1 mm
+        const double size = options.digitHeightMm * unit / 0.718;      // Helvetica digit height
+        const double width = digits.size() * 0.556 * size;
+        const int rot = page.geometry.rotationDegrees;
+        const QRectF box = page.geometry.box;
+        const bool turned = rot == 90 || rot == 270;
+        const double w = turned ? box.height() : box.width(), h = turned ? box.width() : box.height();
+        // Baseline start on the displayed sheet, origin in its lower left corner.
+        const double x = right ? w - options.insetXmm * unit - width : options.insetXmm * unit;
+        const double y = top ? h - (options.insetYmm + options.digitHeightMm) * unit : options.insetYmm * unit;
+        QList<double> m;
+        if (rot == 90) m = {0, 1, -1, 0, box.right() - y, box.top() + x};
+        else if (rot == 180) m = {-1, 0, 0, -1, box.right() - x, box.bottom() - y};
+        else if (rot == 270) m = {0, -1, 1, 0, box.left() + y, box.bottom() - x};
+        else m = {1, 0, 0, 1, box.left() + x, box.top() + y};
+        QByteArray tm;
+        for (double v : m) tm += pdfNumber(v) + ' ';
+        const int textId = putStream("Q\nq /Artifact BMC BT 0 g 0 Tr /AiPageNo " + pdfNumber(size) + " Tf " + tm +
+                                     "Tm (" + digits + ") Tj ET EMC Q");
+
+        PdfObj dict = page.dict;
+        PdfObj contents;
+        contents.type = PdfObj::Array;
+        contents.array.append(refTo(openId));
+        const PdfObj original = dict.dict.value("Contents");
+        const PdfObj resolved = file.resolve(original);
+        if (resolved.type == PdfObj::Array) contents.array.append(resolved.array);
+        else if (resolved.type == PdfObj::Stream) contents.array.append(original);
+        contents.array.append(refTo(textId));
+        dict.dict.insert("Contents", contents);
+
+        PdfObj resources = page.resources;
+        resources.type = PdfObj::Dict;
+        PdfObj fonts = file.get(resources, "Font");
+        fonts.type = PdfObj::Dict;
+        fonts.dict.insert("AiPageNo", refTo(fontId));
+        resources.dict.insert("Font", fonts);
+        dict.dict.insert("Resources", resources);
+        put(int(page.ref.num), page.ref.bytes.isEmpty() ? QByteArray("0") : page.ref.bytes, serialize(dict));
+    }
+
+    const qsizetype xref = out.size();
+    out += "xref\n";
+    for (auto it = written.constBegin(); it != written.constEnd(); ++it) {
+        out += QByteArray::number(it.key()) + " 1\n" + QByteArray::number(it.value().first).rightJustified(10, '0') + ' ' +
+               it.value().second.rightJustified(5, '0') + " n \n";
+    }
+    PdfObj trailer;
+    trailer.type = PdfObj::Dict;
+    for (const char *key : {"Root", "Info", "ID"}) {
+        if (file.trailer().contains(key)) trailer.dict.insert(key, file.trailer().value(key));
+    }
+    PdfObj n;
+    n.type = PdfObj::Num;
+    n.num = nextId;
+    trailer.dict.insert("Size", n);
+    n.num = double(file.startXref());
+    trailer.dict.insert("Prev", n);
+    out += "trailer\n" + serialize(trailer) + "\nstartxref\n" + QByteArray::number(xref) + "\n%%EOF\n";
+
+    QFile f(outPdf);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate) || f.write(out) != out.size()) {
+        return fail(QStringLiteral("Не удалось записать PDF: %1").arg(outPdf));
+    }
+    return true;
 }
 
 bool AiPdfVectorExtractor::extractPage(const AiPdfVectorRequest &req, AiPdfVectorPage &out)

@@ -70,6 +70,15 @@ struct AICORE_EXPORT AiPdfPageGeometry
     double userUnit = 1.0;
 };
 
+struct AICORE_EXPORT AiPdfPageNumberOptions
+{
+    QString corner = QStringLiteral("top_right"); // top_left | top_right | bottom_left | bottom_right
+    int firstNumberedPage = 1;       // Earlier pages (a title page) are counted but not marked
+    double insetXmm = 8.0;           // From the sheet edge to the number
+    double insetYmm = 7.0;
+    double digitHeightMm = 3.0;
+};
+
 /// Reads vector geometry from a PDF page without external libraries and writes it as an
 /// AutoCAD R2000 ASCII DXF in real millimetres.
 class AICORE_EXPORT AiPdfVectorExtractor
@@ -82,6 +91,12 @@ public:
     /// Page boxes and /Rotate for every page; empty when the file cannot be parsed.
     static QList<AiPdfPageGeometry> readPageGeometry(const QString &pdfPath);
     static QList<AiPdfPageGeometry> readPageGeometry(const QByteArray &pdfData);
+
+    /// Writes the running page number on every page as an extra text object appended to the file:
+    /// the original page content is not re-encoded. Files with a cross-reference stream are refused.
+    static bool stampPageNumbers(const QString &inPdf, const QString &outPdf,
+                                 const AiPdfPageNumberOptions &options, QString *errOut = nullptr);
+    static bool isPageNumberCorner(const QString &corner);
 
     /// Accepts "1:100", "1/50", "2:1", "100" or a number; false for anything else.
     static bool parseDrawingScale(const QString &text, double &scaleOut);

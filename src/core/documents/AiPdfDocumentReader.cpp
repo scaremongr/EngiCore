@@ -1,6 +1,7 @@
 #include "AiPdfDocumentReader.h"
 #include "AiPdfVectorExtractor.h"
 
+#include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
 #include "AiToolCancellation.h"
 
@@ -20,6 +21,7 @@
 #include <QPdfSelection>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QSet>
 #include <QStandardPaths>
 #include <QTemporaryFile>
 #include <QtMath>
@@ -558,6 +560,183 @@ QJsonObject normRectJson(const QRectF &ptRect, double w, double h)
         {QStringLiteral("width"), ptRect.width() / w},
         {QStringLiteral("height"), ptRect.height() / h}
     };
+}
+
+// ── Ruled specifications ────────────────────────────────────────────────────
+/// Horizontal and vertical ruling lines of a page in displayed millimetres, Y down.
+struct Rulings
+{
+    QList<QLineF> h, v; // dx >= 0, dy >= 0
+
+    explicit Rulings(const AiPdfVectorPage &page)
+    {
+        const auto add = [&](QPointF a, QPointF b) {
+            a.setY(page.pageMm.height() - a.y());
+            b.setY(page.pageMm.height() - b.y());
+            if (qAbs(a.y() - b.y()) < 0.15 && qAbs(a.x() - b.x()) >= 2.0) h.append(QLineF(qMin(a.x(), b.x()), a.y(), qMax(a.x(), b.x()), a.y()));
+            else if (qAbs(a.x() - b.x()) < 0.15 && qAbs(a.y() - b.y()) >= 2.0) v.append(QLineF(a.x(), qMin(a.y(), b.y()), a.x(), qMax(a.y(), b.y())));
+        };
+        for (const AiPdfVectorEntity &e : page.entities) {
+            if (e.kind == AiPdfVectorEntity::Kind::Text || e.points.size() < 2) continue;
+            for (int i = 1; i < e.points.size(); ++i) add(e.points.at(i - 1), e.points.at(i));
+            if (e.closed) add(e.points.last(), e.points.first());
+        }
+    }
+
+    /// The cell around a point; empty when it is not closed on all four sides.
+    QRectF cellAt(const QPointF &p) const
+    {
+        constexpr double tol = 0.4;
+        double l = -1e9, r = 1e9, t = -1e9, b = 1e9;
+        for (const QLineF &s : v) {
+            if (p.y() < s.y1() - tol || p.y() > s.y2() + tol) continue;
+            if (s.x1() <= p.x()) l = qMax(l, s.x1());
+            else r = qMin(r, s.x1());
+        }
+        for (const QLineF &s : h) {
+            if (p.x() < s.x1() - tol || p.x() > s.x2() + tol) continue;
+            if (s.y1() <= p.y()) t = qMax(t, s.y1());
+            else b = qMin(b, s.y1());
+        }
+        if (l < -1e8 || r > 1e8 || t < -1e8 || b > 1e8) return {};
+        return QRectF(QPointF(l, t), QPointF(r, b));
+    }
+};
+
+/// Specification tables with ruling lines, read cell by cell: a value wrapped inside its cell stays
+/// one value. Fragments that went into a table are removed from `body`.
+QJsonArray readRuledSpecTables(const QString &path, int pageNumber, QList<AiPdfTextFragment> &body)
+{
+    QJsonArray out;
+    const auto maybeQuantity = [](const QString &t) {
+        const QString s = t.toLower();
+        return s.startsWith(QStringLiteral("кол")) || s.startsWith(QLatin1String("qty")) || s.startsWith(QLatin1String("quant"));
+    };
+    if (!std::any_of(body.begin(), body.end(), [&](const AiPdfTextFragment &f) { return maybeQuantity(f.text); })) return out;
+    AiPdfVectorRequest req;
+    req.pdfPath = path;
+    req.pageNumber = pageNumber;
+    req.includeText = false;
+    AiPdfVectorPage page;
+    if (!AiPdfVectorExtractor::extractPage(req, page) || page.pageMm.isEmpty()) return out;
+    const Rulings lines(page);
+    if (lines.h.size() < 3 || lines.v.size() < 2) return out;
+
+    struct Piece { QString text; QRectF mm; int source; };
+    QList<Piece> pieces;
+    for (int i = 0; i < body.size(); ++i) {
+        const QRectF n = body.at(i).region.normalizedRect;
+        pieces.append(Piece{body.at(i).text.simplified(), QRectF(n.x() * page.pageMm.width(), n.y() * page.pageMm.height(),
+                                                                n.width() * page.pageMm.width(), n.height() * page.pageMm.height()), i});
+    }
+    QSet<int> used;
+    const auto cellText = [&](const QRectF &cell, const QList<int> &among) {
+        QList<LayoutCell> in;
+        for (int i : among) {
+            if (cell.contains(pieces.at(i).mm.center())) in.append(LayoutCell{pieces.at(i).text, pieces.at(i).mm, 1});
+        }
+        QStringList t;
+        for (const LayoutRow &row : groupRows(in)) for (const LayoutCell &c : row) t.append(c.text);
+        return t.join(QLatin1Char(' '));
+    };
+    QList<int> all;
+    for (int i = 0; i < pieces.size(); ++i) all.append(i);
+
+    for (int i = 0; i < all.size(); ++i) {
+        if (used.contains(pieces.at(i).source) || !maybeQuantity(pieces.at(i).text)) continue;
+        const QRectF qty = lines.cellAt(pieces.at(i).mm.center());
+        if (qty.isEmpty()) continue;
+        const auto role = [&](const QRectF &cell) { return AiExcelProEngine::classifySpecHeader(cellText(cell, all).toLower()); };
+        if (role(qty) != QLatin1String("qty")) continue;
+        // Header cells to both sides of the quantity cell.
+        QList<QRectF> head{qty};
+        for (int side : {-1, 1}) {
+            for (int guard = 0; guard < 64; ++guard) {
+                const QRectF edge = side < 0 ? head.first() : head.last();
+                const QRectF next = lines.cellAt(QPointF(side < 0 ? edge.left() - 0.6 : edge.right() + 0.6, qty.center().y()));
+                if (next.width() < 2.0 || qAbs(next.bottom() - qty.bottom()) > 1.0) break;
+                if (side < 0) head.prepend(next); else head.append(next);
+            }
+        }
+        QRectF name;
+        for (const QRectF &c : head) {
+            const QString r = role(c);
+            if (r == QLatin1String("name") || (r == QLatin1String("mark") && name.isEmpty())) name = c;
+        }
+        if (name.isEmpty()) continue;
+
+        // Rows go down while the name and quantity cells keep their sides.
+        QList<QRectF> bands{QRectF(head.first().left(), qty.top(), head.last().right() - head.first().left(), qty.height())};
+        while (bands.size() < 5000) {
+            const double y = bands.last().bottom() + 0.6;
+            const QRectF n = lines.cellAt(QPointF(name.center().x(), y)), q = lines.cellAt(QPointF(qty.center().x(), y));
+            if (n.isEmpty() || q.isEmpty() || qAbs(n.bottom() - q.bottom()) > 0.6 || qAbs(q.left() - qty.left()) > 0.6 ||
+                qAbs(q.right() - qty.right()) > 0.6 || qAbs(n.left() - name.left()) > 0.6 || qAbs(n.right() - name.right()) > 0.6 ||
+                n.bottom() <= y) {
+                break;
+            }
+            bands.append(QRectF(bands.first().left(), bands.last().bottom(), bands.first().width(), n.bottom() - bands.last().bottom()));
+        }
+        if (bands.size() < 2) continue;
+
+        const QRectF box(bands.first().topLeft(), bands.last().bottomRight());
+        QList<int> inside;
+        const int before = int(pieces.size());
+        for (int k = 0; k < before; ++k) {
+            if (!box.contains(pieces.at(k).mm.center())) continue;
+            used.insert(pieces.at(k).source);
+            // Neighbouring short values can come as one fragment ("шт. 4"): cut it at the ruling line.
+            Piece rest = pieces.at(k);
+            for (const QRectF &c : head) {
+                const double cut = c.right() - rest.mm.left();
+                if (cut < 1.0 || rest.mm.right() - c.right() < 1.0) continue;
+                const double at = cut / rest.mm.width() * rest.text.size();
+                int space = -1;
+                for (int s = int(rest.text.indexOf(QLatin1Char(' '))); s >= 0; s = int(rest.text.indexOf(QLatin1Char(' '), s + 1))) {
+                    if (space < 0 || qAbs(s - at) < qAbs(space - at)) space = s;
+                }
+                if (space < 0) break;
+                pieces.append(Piece{rest.text.left(space), QRectF(rest.mm.topLeft(), QPointF(c.right() - 0.01, rest.mm.bottom())), rest.source});
+                inside.append(int(pieces.size()) - 1);
+                rest.text = rest.text.mid(space + 1);
+                rest.mm.setLeft(c.right() + 0.01);
+            }
+            pieces.append(rest);
+            inside.append(int(pieces.size()) - 1);
+        }
+        QJsonArray rows;
+        for (const QRectF &band : bands) {
+            QList<int> mine;
+            for (int k : inside) {
+                const double cy = pieces.at(k).mm.center().y();
+                if (cy >= band.top() && cy < band.bottom()) mine.append(k);
+            }
+            if (mine.isEmpty()) continue;
+            QJsonArray row;
+            for (const QRectF &c : head) row.append(cellText(QRectF(c.left(), band.top(), c.width(), band.height()), mine));
+            rows.append(row);
+        }
+        QJsonArray cols;
+        for (int c = 0; c < head.size(); ++c) {
+            cols.append(QJsonObject{{QStringLiteral("index"), c},
+                                    {QStringLiteral("x0"), head.at(c).left() / page.pageMm.width()},
+                                    {QStringLiteral("x1"), head.at(c).right() / page.pageMm.width()},
+                                    {QStringLiteral("header"), rows.first().toArray().at(c)}});
+        }
+        out.append(QJsonObject{{QStringLiteral("bbox"), normRectJson(box, page.pageMm.width(), page.pageMm.height())},
+                               {QStringLiteral("column_count"), int(head.size())},
+                               {QStringLiteral("row_count"), int(rows.size())},
+                               {QStringLiteral("header_row_index"), 0},
+                               {QStringLiteral("ruled"), true},
+                               {QStringLiteral("columns"), cols},
+                               {QStringLiteral("rows"), rows}});
+    }
+    if (!used.isEmpty()) {
+        QList<AiPdfTextFragment> rest;
+        for (int i = 0; i < body.size(); ++i) if (!used.contains(i)) rest.append(body.at(i));
+        body = rest;
+    }
+    return out;
 }
 
 // ── Title block ─────────────────────────────────────────────────────────────
@@ -1583,7 +1762,19 @@ bool AiPdfDocumentReader::readPdf(const AiPdfReadRequest &req, AiPdfReadResult &
                                  c.x() * ptSize.width() >= ptSize.width() - 205.0 * 72.0 / 25.4;
             if (!inBlock) body.append(f);
         }
-        pc.structuredTables = reconstructTables(body);
+        const QJsonArray ruled = pc.hasTextLayer ? readRuledSpecTables(req.filePath, pc.pageNumber, body) : QJsonArray();
+        QList<QJsonObject> tables;
+        for (const QJsonArray &group : {ruled, reconstructTables(body)}) {
+            for (const QJsonValue &t : group) tables.append(t.toObject());
+        }
+        std::stable_sort(tables.begin(), tables.end(), [](const QJsonObject &a, const QJsonObject &b) {
+            return a.value(QStringLiteral("bbox")).toObject().value(QStringLiteral("y")).toDouble() <
+                   b.value(QStringLiteral("bbox")).toObject().value(QStringLiteral("y")).toDouble();
+        });
+        for (QJsonObject t : tables) {
+            t.insert(QStringLiteral("index"), pc.structuredTables.size());
+            pc.structuredTables.append(t);
+        }
         QList<bool> emitted(pc.structuredTables.size(), false);
         for (const LayoutRow &row : layoutRows(pc.fragments)) {
             const double cy = rowBand(row).center().y() / qMax(1.0, ptSize.height());
