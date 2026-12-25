@@ -18,6 +18,8 @@ struct AICORE_EXPORT AiTwinDwgExtractionOptions
     QString outputPath;
     QString projectRoot;
     QString discipline;
+    /// Пусто: определить по чертежу. Иначе "aec_building_v1" или "mech_assembly_v1".
+    QString domain;
     double datumDedupeMm = 25.0;
     bool writeOutput = false;
 };
@@ -38,6 +40,10 @@ struct AICORE_EXPORT AiTwinDwgExtractionResult
 /// SYNC06 reverse DWG -> IR extractor: extracts datums, closed contours/rooms,
 /// block inserts, tables, and Paper Space title metadata from one or more existing DWGs
 /// into a canonical partial/full project_twin.json with linked artifact SHA-256 hashes.
+///
+/// S6-04: walls come from pairs of parallel face lines (80..650 mm apart, exact thickness,
+/// axes joined at corners), doors and windows from face gaps and INSERT blocks. A sheet with a
+/// parts list and position leaders and without walls becomes a mech_assembly_v1 model.
 class AICORE_EXPORT AiTwinDwgExtractor
 {
 public:
