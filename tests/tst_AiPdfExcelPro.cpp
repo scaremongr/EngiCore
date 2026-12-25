@@ -753,7 +753,9 @@ void tst_AiPdfExcelPro::testS502InsertedSheetDoesNotShiftThePairs()
     QVERIFY2(dim && node, qPrintable(compact(o.value("changed_regions"))));
 
     QPdfDocument check;
-    QCOMPARE(check.load(out), QPdfDocument::Error::None);
+    // Not QCOMPARE: it prints the enum through QPdfDocument::staticMetaObject, and importing data from a
+    // delay-loaded Qt6Pdf.dll is a link error in MSVC (LNK1194).
+    QVERIFY(check.load(out) == QPdfDocument::Error::None);
     QCOMPARE(check.pageCount(), 2);
     QVERIFY(qAbs(check.pagePointSize(1).width() - 420 * 72 / 25.4) < 3.0);
 
