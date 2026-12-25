@@ -566,6 +566,9 @@ if(AICORE_BUILD_TESTS)
         target_compile_options(AiCoreWave3Tests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
     add_test(NAME AiCoreWave3Tests COMMAND AiCoreWave3Tests -v1 -o -,txt)
+    if(TARGET AiCoreCheck)
+        add_dependencies(AiCoreWave3Tests AiCoreCheck)
+    endif()
 
     if(AICORE_BUILD_UI)
         add_executable(AiCoreUiTests

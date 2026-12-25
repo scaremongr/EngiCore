@@ -21,6 +21,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSet>
@@ -165,6 +167,9 @@ private slots:
     void testW306EngineeringFactsLedgerCompactionAndJsonLocators();
     void testW306SpilledToolOutputSessionConfinementAndPaging();
     void testW306DelegateEngineeringTaskWriteIsolationBudgetAndRecursion();
+    void testW307McpServerAutonomousWorkspaceToolsVisionAndBoundary();
+    void testW307McpServerPromptsListAndGetDomainGuide();
+    void testW307McpServerReadonlyPlanAndLocalPilotModes();
 };
 
 void tst_AiWave3Aci::testW301BuildParityAndRepoListsValid()
@@ -2421,6 +2426,371 @@ void tst_AiWave3Aci::testW306DelegateEngineeringTaskWriteIsolationBudgetAndRecur
         const AiSpecialistProposal recProp = AiSpecialistDelegator().runSpecialist(recReq, budget, &svc, escChildTr);
         QVERIFY(recProp.denied);
         QCOMPARE(recProp.denialCode, QStringLiteral("recursive_delegation_forbidden"));
+    }
+}
+
+namespace {
+
+QString findAiCoreCheckExe()
+{
+#ifdef Q_OS_WIN
+    const QString exeName = QStringLiteral("AiCoreCheck.exe");
+#else
+    const QString exeName = QStringLiteral("AiCoreCheck");
+#endif
+    const QString sameDir = QDir(QCoreApplication::applicationDirPath()).filePath(exeName);
+    if (QFileInfo::exists(sameDir)) {
+        return sameDir;
+    }
+    return QString();
+}
+
+QJsonObject mcpRoundTrip(QProcess &proc, const QJsonObject &req, int timeoutMs = 30000)
+{
+    const QByteArray payload = QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n';
+    proc.write(payload);
+    proc.waitForBytesWritten(5000);
+
+    static QHash<QProcess *, QByteArray> sBuffers;
+    QByteArray &buf = sBuffers[&proc];
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < timeoutMs) {
+        const int nl = buf.indexOf('\n');
+        if (nl >= 0) {
+            const QByteArray line = buf.left(nl).trimmed();
+            buf.remove(0, nl + 1);
+            if (line.isEmpty()) continue;
+            return QJsonDocument::fromJson(line).object();
+        }
+        if (proc.waitForReadyRead(250)) {
+            buf.append(proc.readAllStandardOutput());
+        } else if (proc.state() == QProcess::NotRunning) {
+            buf.append(proc.readAllStandardOutput());
+            const int nlAfter = buf.indexOf('\n');
+            if (nlAfter >= 0) {
+                const QByteArray line = buf.left(nlAfter).trimmed();
+                buf.remove(0, nlAfter + 1);
+                if (!line.isEmpty()) return QJsonDocument::fromJson(line).object();
+            }
+            break;
+        }
+    }
+    return QJsonObject{};
+}
+
+} // namespace
+
+void tst_AiWave3Aci::testW307McpServerAutonomousWorkspaceToolsVisionAndBoundary()
+{
+    const QString cliExe = findAiCoreCheckExe();
+    QVERIFY2(!cliExe.isEmpty(), "AiCoreCheck executable not found next to AiCoreWave3Tests.");
+
+    QTemporaryDir wsTmp;
+    QTemporaryDir outsideTmp;
+    QVERIFY(wsTmp.isValid() && outsideTmp.isValid());
+
+    QProcess proc;
+    proc.setProcessEnvironment(QProcessEnvironment::systemEnvironment());
+    proc.start(cliExe, {
+        QStringLiteral("--mcp"),
+        QStringLiteral("--workspace"), wsTmp.path(),
+        QStringLiteral("--mode"), QStringLiteral("autonomous"),
+        QStringLiteral("--standards-profile"), QStringLiteral("ISO_5457"),
+        QStringLiteral("--compact-tools")
+    });
+    QVERIFY2(proc.waitForStarted(5000), qPrintable(proc.errorString()));
+    auto cleanup = qScopeGuard([&]() {
+        if (proc.state() != QProcess::NotRunning) {
+            proc.closeWriteChannel();
+            if (!proc.waitForFinished(3000)) {
+                proc.kill();
+                proc.waitForFinished(2000);
+            }
+        }
+    });
+
+    // 1. initialize
+    const QJsonObject initResp = mcpRoundTrip(proc, QJsonObject{
+        {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+        {QStringLiteral("id"), 1},
+        {QStringLiteral("method"), QStringLiteral("initialize")},
+        {QStringLiteral("params"), QJsonObject{{QStringLiteral("protocolVersion"), QStringLiteral("2024-11-05")}}}
+    });
+    const QJsonObject caps = initResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("capabilities")).toObject();
+    QVERIFY(caps.contains(QStringLiteral("tools")));
+    QVERIFY(caps.contains(QStringLiteral("prompts")));
+
+    // 2. tools/list strips standalone host-DB fields
+    const QJsonObject listResp = mcpRoundTrip(proc, QJsonObject{
+        {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+        {QStringLiteral("id"), 2},
+        {QStringLiteral("method"), QStringLiteral("tools/list")}
+    });
+    const QJsonArray tools = listResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("tools")).toArray();
+    QVERIFY(tools.size() >= 10);
+    bool foundBuildDwg = false;
+    for (const QJsonValue &tv : tools) {
+        const QJsonObject to = tv.toObject();
+        if (to.value(QStringLiteral("name")).toString() == QLatin1String("build_dwg_drawing")) {
+            foundBuildDwg = true;
+            const QJsonObject props = to.value(QStringLiteral("inputSchema")).toObject().value(QStringLiteral("properties")).toObject();
+            QVERIFY2(!props.contains(QStringLiteral("save_as_new_version")),
+                     "Standalone MCP tools/list must strip host-DB field save_as_new_version.");
+        }
+    }
+    QVERIFY(foundBuildDwg);
+
+    // 3. tools/call build_dwg_drawing inside workspace
+    const QString dwgPath = wsTmp.filePath(QStringLiteral("mcp_part.dwg"));
+    const QJsonObject buildResp = mcpRoundTrip(proc, QJsonObject{
+        {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+        {QStringLiteral("id"), 3},
+        {QStringLiteral("method"), QStringLiteral("tools/call")},
+        {QStringLiteral("params"), QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("build_dwg_drawing")},
+            {QStringLiteral("arguments"), QJsonObject{
+                {QStringLiteral("output_path"), dwgPath},
+                {QStringLiteral("name"), QStringLiteral("MCP Bracket")},
+                {QStringLiteral("entities"), QJsonArray{
+                    QJsonObject{{QStringLiteral("type"), QStringLiteral("line")},
+                                {QStringLiteral("start"), QJsonArray{0, 0}},
+                                {QStringLiteral("end"), QJsonArray{100, 0}}},
+                    QJsonObject{{QStringLiteral("type"), QStringLiteral("circle")},
+                                {QStringLiteral("center"), QJsonArray{50, 25}},
+                                {QStringLiteral("radius"), 12}}
+                }}
+            }}
+        }}
+    });
+    const QJsonObject buildResult = buildResp.value(QStringLiteral("result")).toObject();
+    QVERIFY2(!buildResult.value(QStringLiteral("isError")).toBool(true),
+             qPrintable(QString::fromUtf8(QJsonDocument(buildResp).toJson(QJsonDocument::Compact))));
+    QVERIFY2(QFileInfo::exists(dwgPath), qPrintable(dwgPath));
+
+    // 4. tools/call render_dwg_preview returns text + MCP image block (no raw _vision_images in text)
+    const QJsonObject renderResp = mcpRoundTrip(proc, QJsonObject{
+        {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+        {QStringLiteral("id"), 4},
+        {QStringLiteral("method"), QStringLiteral("tools/call")},
+        {QStringLiteral("params"), QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("render_dwg_preview")},
+            {QStringLiteral("arguments"), QJsonObject{
+                {QStringLiteral("file_path"), dwgPath}
+            }}
+        }}
+    });
+    const QJsonObject renderResult = renderResp.value(QStringLiteral("result")).toObject();
+    QVERIFY2(!renderResult.value(QStringLiteral("isError")).toBool(true),
+             qPrintable(QString::fromUtf8(QJsonDocument(renderResp).toJson(QJsonDocument::Compact))));
+    const QJsonArray content = renderResult.value(QStringLiteral("content")).toArray();
+    bool hasText = false;
+    bool hasImage = false;
+    for (const QJsonValue &cv : content) {
+        const QJsonObject co = cv.toObject();
+        const QString type = co.value(QStringLiteral("type")).toString();
+        if (type == QLatin1String("text")) {
+            hasText = true;
+            QVERIFY(!co.value(QStringLiteral("text")).toString().contains(QLatin1String("_vision_images")));
+        } else if (type == QLatin1String("image")) {
+            const QString mime = co.value(QStringLiteral("mimeType")).toString();
+            const QByteArray rawImg = QByteArray::fromBase64(co.value(QStringLiteral("data")).toString().toLatin1());
+            if ((mime == QLatin1String("image/png") || mime == QLatin1String("image/jpeg"))
+                && rawImg.size() > 100) {
+                hasImage = true;
+            }
+        }
+    }
+    QVERIFY(hasText);
+    QVERIFY2(hasImage, qPrintable(QString::fromUtf8(QJsonDocument(content).toJson(QJsonDocument::Compact)).left(800)));
+
+    // 5. Boundary enforcement: write outside --workspace MUST fail
+    const QString escapeDoc = outsideTmp.filePath(QStringLiteral("escape.docx"));
+    const QJsonObject escResp = mcpRoundTrip(proc, QJsonObject{
+        {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+        {QStringLiteral("id"), 5},
+        {QStringLiteral("method"), QStringLiteral("tools/call")},
+        {QStringLiteral("params"), QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("build_gost_docx")},
+            {QStringLiteral("arguments"), QJsonObject{
+                {QStringLiteral("title"), QStringLiteral("Escape")},
+                {QStringLiteral("output_path"), escapeDoc}
+            }}
+        }}
+    });
+    QVERIFY(escResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("isError")).toBool(false));
+    QVERIFY(!QFileInfo::exists(escapeDoc));
+}
+
+void tst_AiWave3Aci::testW307McpServerPromptsListAndGetDomainGuide()
+{
+    const QString cliExe = findAiCoreCheckExe();
+    QVERIFY2(!cliExe.isEmpty(), "AiCoreCheck executable not found next to AiCoreWave3Tests.");
+    QTemporaryDir wsTmp;
+    QVERIFY(wsTmp.isValid());
+
+    QProcess proc;
+    proc.start(cliExe, {
+        QStringLiteral("--mcp"),
+        QStringLiteral("--workspace"), wsTmp.path(),
+        QStringLiteral("--mode"), QStringLiteral("readonly")
+    });
+    QVERIFY2(proc.waitForStarted(5000), qPrintable(proc.errorString()));
+    auto cleanup = qScopeGuard([&]() {
+        if (proc.state() != QProcess::NotRunning) {
+            proc.closeWriteChannel();
+            if (!proc.waitForFinished(3000)) {
+                proc.kill();
+                proc.waitForFinished(2000);
+            }
+        }
+    });
+
+    const QJsonObject plist = mcpRoundTrip(proc, QJsonObject{
+        {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+        {QStringLiteral("id"), 1},
+        {QStringLiteral("method"), QStringLiteral("prompts/list")}
+    });
+    QSet<QString> names;
+    for (const QJsonValue &pv : plist.value(QStringLiteral("result")).toObject().value(QStringLiteral("prompts")).toArray()) {
+        names.insert(pv.toObject().value(QStringLiteral("name")).toString());
+    }
+    for (const QString &expected : {QStringLiteral("overview"), QStringLiteral("cad_script"),
+                                    QStringLiteral("dwg_edit"), QStringLiteral("twin_3d"),
+                                    QStringLiteral("office_docs"), QStringLiteral("engineering_calcs"),
+                                    QStringLiteral("mcp_workspace")}) {
+        QVERIFY2(names.contains(expected), qPrintable(QStringLiteral("Missing prompt: %1").arg(expected)));
+    }
+
+    const QJsonObject pget = mcpRoundTrip(proc, QJsonObject{
+        {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+        {QStringLiteral("id"), 2},
+        {QStringLiteral("method"), QStringLiteral("prompts/get")},
+        {QStringLiteral("params"), QJsonObject{{QStringLiteral("name"), QStringLiteral("cad_script")}}}
+    });
+    const QJsonArray pmsgs = pget.value(QStringLiteral("result")).toObject().value(QStringLiteral("messages")).toArray();
+    QVERIFY(!pmsgs.isEmpty());
+    const QString cadText = pmsgs.first().toObject().value(QStringLiteral("content")).toObject().value(QStringLiteral("text")).toString();
+    QVERIFY(cadText.contains(QStringLiteral("cad.")));
+
+    const QJsonObject badGet = mcpRoundTrip(proc, QJsonObject{
+        {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+        {QStringLiteral("id"), 3},
+        {QStringLiteral("method"), QStringLiteral("prompts/get")},
+        {QStringLiteral("params"), QJsonObject{{QStringLiteral("name"), QStringLiteral("nonexistent_topic")}}}
+    });
+    QCOMPARE(badGet.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt(), -32602);
+}
+
+void tst_AiWave3Aci::testW307McpServerReadonlyPlanAndLocalPilotModes()
+{
+    const QString cliExe = findAiCoreCheckExe();
+    QVERIFY2(!cliExe.isEmpty(), "AiCoreCheck executable not found next to AiCoreWave3Tests.");
+    QTemporaryDir wsTmp;
+    QVERIFY(wsTmp.isValid());
+
+    // 1. readonly mode denies build_gost_docx inside workspace
+    {
+        const QString roDoc = wsTmp.filePath(QStringLiteral("ro_blocked.docx"));
+        QProcess proc;
+        proc.start(cliExe, {
+            QStringLiteral("--mcp"),
+            QStringLiteral("--workspace"), wsTmp.path(),
+            QStringLiteral("--mode"), QStringLiteral("readonly")
+        });
+        QVERIFY(proc.waitForStarted(5000));
+        const QJsonObject resp = mcpRoundTrip(proc, QJsonObject{
+            {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+            {QStringLiteral("id"), 1},
+            {QStringLiteral("method"), QStringLiteral("tools/call")},
+            {QStringLiteral("params"), QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("build_gost_docx")},
+                {QStringLiteral("arguments"), QJsonObject{
+                    {QStringLiteral("title"), QStringLiteral("Blocked")},
+                    {QStringLiteral("output_path"), roDoc}
+                }}
+            }}
+        });
+        proc.closeWriteChannel();
+        proc.waitForFinished(3000);
+        const QJsonObject res = resp.value(QStringLiteral("result")).toObject();
+        QVERIFY(res.value(QStringLiteral("isError")).toBool(false));
+        const QString text = res.value(QStringLiteral("content")).toArray().first().toObject().value(QStringLiteral("text")).toString();
+        QVERIFY(text.contains(QLatin1String("local_export_forbidden")));
+        QVERIFY(!QFileInfo::exists(roDoc));
+    }
+
+    // 2. plan mode stages build_gost_docx without creating target file on disk
+    {
+        const QString planDoc = wsTmp.filePath(QStringLiteral("plan_staged.docx"));
+        QProcess proc;
+        proc.start(cliExe, {
+            QStringLiteral("--mcp"),
+            QStringLiteral("--workspace"), wsTmp.path(),
+            QStringLiteral("--mode"), QStringLiteral("plan")
+        });
+        QVERIFY(proc.waitForStarted(5000));
+        const QJsonObject resp = mcpRoundTrip(proc, QJsonObject{
+            {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+            {QStringLiteral("id"), 1},
+            {QStringLiteral("method"), QStringLiteral("tools/call")},
+            {QStringLiteral("params"), QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("build_gost_docx")},
+                {QStringLiteral("arguments"), QJsonObject{
+                    {QStringLiteral("title"), QStringLiteral("Staged")},
+                    {QStringLiteral("intro_text"), QStringLiteral("Staged content")},
+                    {QStringLiteral("output_path"), planDoc}
+                }}
+            }}
+        });
+        proc.closeWriteChannel();
+        proc.waitForFinished(3000);
+        const QJsonObject res = resp.value(QStringLiteral("result")).toObject();
+        QVERIFY2(!res.value(QStringLiteral("isError")).toBool(true),
+                 qPrintable(QString::fromUtf8(QJsonDocument(resp).toJson(QJsonDocument::Compact))));
+        const QString text = res.value(QStringLiteral("content")).toArray().first().toObject().value(QStringLiteral("text")).toString();
+        QVERIFY(text.contains(QLatin1String("staged_for_review")));
+        QVERIFY(!QFileInfo::exists(planDoc));
+    }
+
+    // 2b. --local-pilot explicitly restricts exports in non-autonomous plan mode
+    {
+        const QString lpDoc = wsTmp.filePath(QStringLiteral("lp_blocked.docx"));
+        QProcess proc;
+        proc.start(cliExe, {
+            QStringLiteral("--mcp"),
+            QStringLiteral("--workspace"), wsTmp.path(),
+            QStringLiteral("--mode"), QStringLiteral("plan"),
+            QStringLiteral("--local-pilot")
+        });
+        QVERIFY(proc.waitForStarted(5000));
+        const QJsonObject resp = mcpRoundTrip(proc, QJsonObject{
+            {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+            {QStringLiteral("id"), 1},
+            {QStringLiteral("method"), QStringLiteral("tools/call")},
+            {QStringLiteral("params"), QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("build_gost_docx")},
+                {QStringLiteral("arguments"), QJsonObject{
+                    {QStringLiteral("title"), QStringLiteral("BlockedLP")},
+                    {QStringLiteral("output_path"), lpDoc}
+                }}
+            }}
+        });
+        proc.closeWriteChannel();
+        proc.waitForFinished(3000);
+        const QJsonObject res = resp.value(QStringLiteral("result")).toObject();
+        QVERIFY(res.value(QStringLiteral("isError")).toBool(false));
+        const QString text = res.value(QStringLiteral("content")).toArray().first().toObject().value(QStringLiteral("text")).toString();
+        QVERIFY(text.contains(QLatin1String("local_export_forbidden")));
+        QVERIFY(!QFileInfo::exists(lpDoc));
+    }
+
+    // 3. invalid --mode exits with code 2
+    {
+        QProcess proc;
+        proc.start(cliExe, {QStringLiteral("--mcp"), QStringLiteral("--mode"), QStringLiteral("bogus")});
+        QVERIFY(proc.waitForFinished(5000));
+        QCOMPARE(proc.exitCode(), 2);
     }
 }
 

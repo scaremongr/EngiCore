@@ -1,7 +1,9 @@
 #include "AiAgentService.h"
 #include "AiChangeRegisterService.h"
+#include "AiDomainGuide.h"
 #include "AiEvalEngine.h"
 #include "AiEvalStore.h"
+#include "artifacts/AiWorkspaceOverlay.h"
 #include "contracts/AiCoreContracts.h"
 #include "runtime/AiRunContext.h"
 #include "security/AiChannelAuthzGuard.h"
@@ -15,14 +17,17 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QScopeGuard>
+#include <QSet>
 #include <QUuid>
 
 #include <atomic>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <thread>
 
@@ -68,13 +73,157 @@ int failWithError(const QString &msg, int code = 2)
     return code;
 }
 
-int runMcpStdioServer()
+struct McpServerConfig {
+    QStringList workspaces;
+    QString mode = QStringLiteral("readonly"); // "readonly" | "plan" | "autonomous"
+    QString standardsProfile;
+    bool compactTools = false;
+    bool localPilot = false;
+};
+
+int runMcpStdioServer(const McpServerConfig &cfg)
 {
 #ifdef Q_OS_WIN
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
+    std::unique_ptr<AiScopedRuntimeProfile> localPilotGuard;
+    if (cfg.localPilot) {
+        localPilotGuard = std::make_unique<AiScopedRuntimeProfile>(AiRuntimeProfile::LocalPilot);
+    }
+
+    QStringList workspaces;
+    for (const QString &w : cfg.workspaces) {
+        const QString trimmed = w.trimmed();
+        if (trimmed.isEmpty()) continue;
+        const QFileInfo fi(trimmed);
+        const QString norm = fi.exists()
+            ? QDir::cleanPath(fi.canonicalFilePath())
+            : QDir::cleanPath(fi.absoluteFilePath());
+        if (!norm.isEmpty() && !workspaces.contains(norm)) {
+            workspaces.append(norm);
+        }
+    }
+
+    AiToolExecutionContext ctx;
+    if (cfg.mode == QLatin1String("readonly")) {
+        ctx = AiToolExecutionContext::makeReadOnly(QStringLiteral("bridge"), false);
+        if (!workspaces.isEmpty()) {
+            ctx.fileBoundary.enforceBoundaries = true;
+            ctx.fileBoundary.allowedReadRoots = workspaces;
+            ctx.fileBoundary.allowedWriteRoots.clear();
+            ctx.trustedAllowedFolders = workspaces;
+        }
+    } else {
+        const int execMode = (cfg.mode == QLatin1String("plan")) ? 0 : 2;
+        ctx = AiToolExecutionContext::makeInteractiveChat(execMode, workspaces, false);
+        ctx.channel = QStringLiteral("bridge");
+        ctx.forceNoDbUpload = true;
+        ctx.allowProjectMutate = false;
+        ctx.allowScheduleMutate = false;
+        ctx.allowExternalProcesses = false;
+        ctx.allowNetwork = false;
+        ctx.fileBoundary.enforceBoundaries = true;
+        ctx.fileBoundary.allowedReadRoots = workspaces;
+        ctx.fileBoundary.allowedWriteRoots = workspaces;
+        if (!workspaces.isEmpty()) {
+            ctx.fileBoundary.workspaceOutputRoot = workspaces.first();
+        }
+        ctx.fileBoundary.allowTransactionalInPlaceUpdate =
+            (cfg.mode == QLatin1String("autonomous") && !workspaces.isEmpty());
+    }
+    if (cfg.localPilot) {
+        ctx = ctx.intersectWith(AiToolExecutionContext::makeLocalPilot(
+            QStringLiteral("local_pilot"),
+            cfg.mode == QLatin1String("autonomous"),
+            true));
+    }
+    ctx.sessionSpillDir = QDir(QDir::tempPath()).filePath(
+        QStringLiteral("aicore_spills/mcp_%1").arg(QCoreApplication::applicationPid()));
+
+    AiWorkspaceOverlay overlay;
+    overlay.configure(cfg.mode == QLatin1String("plan")
+                          ? AiWorkspaceOverlayMode::PlanStaging
+                          : AiWorkspaceOverlayMode::Autonomous,
+                      workspaces);
+
     AiAgentService service;
+    QHash<QString, QSet<QString>> toolSchemaProps;
+    auto buildMcpTools = [&]() -> QJsonArray {
+        toolSchemaProps.clear();
+        QJsonArray mcpTools;
+        const QJsonArray defs = service.openAiToolDefinitionsForProfile(
+            cfg.compactTools, cfg.standardsProfile, AiToolScope::All);
+        for (const QJsonValue &v : defs) {
+            const QJsonObject d = v.toObject();
+            const QJsonObject fn = d.value(QStringLiteral("function")).isObject()
+                ? d.value(QStringLiteral("function")).toObject()
+                : d;
+            const QString name = fn.value(QStringLiteral("name")).toString();
+            if (name.isEmpty()) continue;
+            QJsonObject schema = fn.value(QStringLiteral("parameters")).isObject()
+                ? fn.value(QStringLiteral("parameters")).toObject()
+                : d.value(QStringLiteral("inputSchema")).toObject();
+            if (!schema.contains(QStringLiteral("type"))) {
+                schema.insert(QStringLiteral("type"), QStringLiteral("object"));
+            }
+            const QJsonObject props = schema.value(QStringLiteral("properties")).toObject();
+            QSet<QString> propKeys;
+            for (auto it = props.constBegin(); it != props.constEnd(); ++it) {
+                propKeys.insert(it.key());
+            }
+            toolSchemaProps.insert(name, propKeys);
+            mcpTools.append(QJsonObject{
+                {QStringLiteral("name"), name},
+                {QStringLiteral("description"), fn.value(QStringLiteral("description")).toString()},
+                {QStringLiteral("inputSchema"), schema}
+            });
+        }
+        return mcpTools;
+    };
+    buildMcpTools();
+
+    auto promptDescription = [](const QString &topic) -> QString {
+        if (topic == QLatin1String("overview")) return QStringLiteral("Layered engineering overview and safety rules for AiCore.");
+        if (topic == QLatin1String("cad_script")) return QStringLiteral("Cookbook for cad.* scripting API and parametric geometry.");
+        if (topic == QLatin1String("dwg_edit")) return QStringLiteral("Cookbook for inspecting and modifying existing DWG/DXF drawings.");
+        if (topic == QLatin1String("twin_3d")) return QStringLiteral("Cookbook for Building IR / Project Twin and 3D IFC workflows.");
+        if (topic == QLatin1String("office_docs")) return QStringLiteral("Cookbook for Word (DOCX), Excel (XLSX), and PDF operations.");
+        if (topic == QLatin1String("engineering_calcs")) return QStringLiteral("Cookbook for deterministic engineering calculations and units.");
+        if (topic == QLatin1String("mcp_workspace")) return QStringLiteral("Cookbook for MCP workspace boundaries, staging, and previews.");
+        return QStringLiteral("Engineering guide topic: %1").arg(topic);
+    };
+
+    auto decodeVisionImage = [](const QJsonValue &iv, QString &base64Out, QString &mimeOut) -> bool {
+        mimeOut = QStringLiteral("image/png");
+        QString raw;
+        if (iv.isObject()) {
+            const QJsonObject io = iv.toObject();
+            const QString explicitMime = io.value(QStringLiteral("mime_type")).toString(
+                io.value(QStringLiteral("mimeType")).toString()).trimmed();
+            if (!explicitMime.isEmpty()) mimeOut = explicitMime;
+            raw = io.value(QStringLiteral("data_url")).toString().trimmed();
+            if (raw.isEmpty()) raw = io.value(QStringLiteral("url")).toString().trimmed();
+            if (raw.isEmpty()) raw = io.value(QStringLiteral("base64")).toString().trimmed();
+            if (raw.isEmpty()) raw = io.value(QStringLiteral("data")).toString().trimmed();
+        } else if (iv.isString()) {
+            raw = iv.toString().trimmed();
+        }
+        if (raw.isEmpty()) return false;
+        if (raw.startsWith(QLatin1String("data:"), Qt::CaseInsensitive)) {
+            const int commaPos = raw.indexOf(QLatin1Char(','));
+            if (commaPos < 0) return false;
+            const QString meta = raw.mid(5, commaPos - 5);
+            const int semiPos = meta.indexOf(QLatin1Char(';'));
+            const QString parsedMime = (semiPos >= 0 ? meta.left(semiPos) : meta).trimmed();
+            if (!parsedMime.isEmpty()) mimeOut = parsedMime;
+            base64Out = raw.mid(commaPos + 1).trimmed();
+        } else {
+            base64Out = raw;
+        }
+        return !base64Out.isEmpty();
+    };
+
     bool useContentLengthFraming = false;
 
     auto writeResponse = [&](const QJsonObject &respObj) {
@@ -174,7 +323,8 @@ int runMcpStdioServer()
                 {QStringLiteral("result"), QJsonObject{
                     {QStringLiteral("protocolVersion"), QStringLiteral("2024-11-05")},
                     {QStringLiteral("capabilities"), QJsonObject{
-                        {QStringLiteral("tools"), QJsonObject{}}
+                        {QStringLiteral("tools"), QJsonObject{}},
+                        {QStringLiteral("prompts"), QJsonObject{{QStringLiteral("listChanged"), false}}}
                     }},
                     {QStringLiteral("serverInfo"), QJsonObject{
                         {QStringLiteral("name"), QStringLiteral("aicore")},
@@ -195,25 +345,11 @@ int runMcpStdioServer()
         }
 
         if (method == QLatin1String("tools/list")) {
-            QJsonArray mcpTools;
-            const QJsonArray defs = service.toolDefinitions();
-            for (const QJsonValue &v : defs) {
-                const QJsonObject d = v.toObject();
-                QJsonObject schema = d.value(QStringLiteral("inputSchema")).toObject();
-                if (!schema.contains(QStringLiteral("type"))) {
-                    schema.insert(QStringLiteral("type"), QStringLiteral("object"));
-                }
-                mcpTools.append(QJsonObject{
-                    {QStringLiteral("name"), d.value(QStringLiteral("name")).toString()},
-                    {QStringLiteral("description"), d.value(QStringLiteral("description")).toString()},
-                    {QStringLiteral("inputSchema"), schema}
-                });
-            }
             writeResponse(QJsonObject{
                 {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
                 {QStringLiteral("id"), idVal},
                 {QStringLiteral("result"), QJsonObject{
-                    {QStringLiteral("tools"), mcpTools}
+                    {QStringLiteral("tools"), buildMcpTools()}
                 }}
             });
             continue;
@@ -222,21 +358,126 @@ int runMcpStdioServer()
         if (method == QLatin1String("tools/call")) {
             const QString toolName = params.value(QStringLiteral("name")).toString().trimmed();
             const QJsonObject rawArgs = params.value(QStringLiteral("arguments")).toObject();
-            const QJsonObject safeArgs = AiChannelAuthzGuard::stripUntrustedClientEscalationFields(rawArgs);
-            const QJsonObject resObj = service.executeTool(toolName, safeArgs);
+            QJsonObject callArgs = AiChannelAuthzGuard::stripUntrustedClientEscalationFields(rawArgs);
+            if (!cfg.standardsProfile.isEmpty()
+                && !callArgs.contains(QStringLiteral("standards_profile"))
+                && !callArgs.contains(QStringLiteral("standard_profile"))) {
+                const QSet<QString> props = toolSchemaProps.value(toolName);
+                if (props.contains(QStringLiteral("standards_profile"))) {
+                    callArgs.insert(QStringLiteral("standards_profile"), cfg.standardsProfile);
+                } else if (props.contains(QStringLiteral("standard_profile"))) {
+                    callArgs.insert(QStringLiteral("standard_profile"), cfg.standardsProfile);
+                }
+            }
+
+            QJsonObject resObj = (cfg.mode == QLatin1String("readonly"))
+                ? service.executeTool(toolName, callArgs, ctx)
+                : overlay.executeTool(service, toolName, callArgs, ctx);
             const bool ok = resObj.value(QStringLiteral("ok")).toBool(false);
+
+            QJsonArray imageBlocks;
+            if (resObj.value(QStringLiteral("result")).isObject()) {
+                QJsonObject inner = resObj.value(QStringLiteral("result")).toObject();
+                if (inner.contains(QStringLiteral("_vision_images"))) {
+                    const QJsonArray vis = inner.take(QStringLiteral("_vision_images")).toArray();
+                    for (const QJsonValue &iv : vis) {
+                        QString b64, mime;
+                        if (decodeVisionImage(iv, b64, mime)) {
+                            imageBlocks.append(QJsonObject{
+                                {QStringLiteral("type"), QStringLiteral("image")},
+                                {QStringLiteral("data"), b64},
+                                {QStringLiteral("mimeType"), mime}
+                            });
+                        }
+                    }
+                    inner.insert(QStringLiteral("vision_images_attached"), imageBlocks.size());
+                    resObj.insert(QStringLiteral("result"), inner);
+                }
+            }
+
             const QString txt = QString::fromUtf8(QJsonDocument(resObj).toJson(QJsonDocument::Compact));
+            QJsonArray contentBlocks;
+            contentBlocks.append(QJsonObject{
+                {QStringLiteral("type"), QStringLiteral("text")},
+                {QStringLiteral("text"), txt}
+            });
+            for (const QJsonValue &ib : imageBlocks) {
+                contentBlocks.append(ib);
+            }
             writeResponse(QJsonObject{
                 {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
                 {QStringLiteral("id"), idVal},
                 {QStringLiteral("result"), QJsonObject{
-                    {QStringLiteral("content"), QJsonArray{
-                        QJsonObject{
-                            {QStringLiteral("type"), QStringLiteral("text")},
-                            {QStringLiteral("text"), txt}
-                        }
-                    }},
+                    {QStringLiteral("content"), contentBlocks},
                     {QStringLiteral("isError"), !ok}
+                }}
+            });
+            continue;
+        }
+
+        if (method == QLatin1String("prompts/list")) {
+            QJsonArray promptsArr;
+            QStringList topics;
+            topics << QStringLiteral("overview") << AiDomainGuide::availableCookbookTopics();
+            for (const QString &t : topics) {
+                promptsArr.append(QJsonObject{
+                    {QStringLiteral("name"), t},
+                    {QStringLiteral("description"), promptDescription(t)},
+                    {QStringLiteral("arguments"), QJsonArray{
+                        QJsonObject{
+                            {QStringLiteral("name"), QStringLiteral("standards_profile")},
+                            {QStringLiteral("description"), QStringLiteral("Optional standards profile ID (RU_GOST, ISO_5457, ASME_Y14, UNIVERSAL).")},
+                            {QStringLiteral("required"), false}
+                        }
+                    }}
+                });
+            }
+            writeResponse(QJsonObject{
+                {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                {QStringLiteral("id"), idVal},
+                {QStringLiteral("result"), QJsonObject{
+                    {QStringLiteral("prompts"), promptsArr}
+                }}
+            });
+            continue;
+        }
+
+        if (method == QLatin1String("prompts/get")) {
+            const QString pName = params.value(QStringLiteral("name")).toString().trimmed().toLower();
+            QString effProfile = params.value(QStringLiteral("arguments")).toObject()
+                .value(QStringLiteral("standards_profile")).toString().trimmed();
+            if (effProfile.isEmpty()) effProfile = cfg.standardsProfile;
+            QString promptText;
+            if (pName == QLatin1String("overview")) {
+                promptText = AiDomainGuide::assembleLayeredSystemPrompt(cfg.compactTools, effProfile);
+            } else {
+                promptText = AiDomainGuide::cookbookByTopic(pName);
+            }
+            if (promptText.isEmpty()) {
+                writeResponse(QJsonObject{
+                    {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                    {QStringLiteral("id"), idVal},
+                    {QStringLiteral("error"), QJsonObject{
+                        {QStringLiteral("code"), -32602},
+                        {QStringLiteral("message"), QStringLiteral("Unknown prompt: %1").arg(pName)}
+                    }}
+                });
+                continue;
+            }
+            writeResponse(QJsonObject{
+                {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                {QStringLiteral("id"), idVal},
+                {QStringLiteral("result"), QJsonObject{
+                    {QStringLiteral("description"), promptDescription(pName)},
+                    {QStringLiteral("messages"), QJsonArray{
+                        QJsonObject{
+                            {QStringLiteral("role"), QStringLiteral("user")},
+                            {QStringLiteral("content"), QJsonObject{
+                                {QStringLiteral("type"), QStringLiteral("text")},
+                                {QStringLiteral("text"), promptText}
+                            }}
+                        }
+                    }}
                 }}
             });
             continue;
@@ -263,9 +504,6 @@ int main(int argc, char *argv[])
     QCoreApplication app(argc, argv);
     QCoreApplication::setApplicationName(QStringLiteral("AiCoreCheck"));
     QCoreApplication::setApplicationVersion(QStringLiteral("1.0"));
-
-    // Enforce zero external cloud/LLM/bridge/scheduler calls for headless pilot verification
-    const AiScopedRuntimeProfile localPilotGuard(AiRuntimeProfile::LocalPilot);
 
 #ifdef Q_OS_WIN
     SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
@@ -328,6 +566,18 @@ int main(int argc, char *argv[])
                                       QStringLiteral("Optional Markdown output file for --eval-compare."), QStringLiteral("file"));
     const QCommandLineOption mcpOpt(QStringLiteral("mcp"),
                                     QStringLiteral("Run stdio Model Context Protocol (MCP) server exposing AiCore tools."));
+    const QCommandLineOption workspaceOpt(QStringLiteral("workspace"),
+                                          QStringLiteral("Allowed workspace root directory for --mcp (repeatable)."), QStringLiteral("dir"));
+    const QCommandLineOption modeOpt(QStringLiteral("mode"),
+                                     QStringLiteral("Execution mode for --mcp: readonly | plan | autonomous (default readonly)."),
+                                     QStringLiteral("mode"), QStringLiteral("readonly"));
+    const QCommandLineOption standardsProfileOpt(QStringLiteral("standards-profile"),
+                                                 QStringLiteral("Standards profile ID for --mcp (RU_GOST, ISO_5457, ASME_Y14, UNIVERSAL)."),
+                                                 QStringLiteral("id"));
+    const QCommandLineOption compactToolsOpt(QStringLiteral("compact-tools"),
+                                             QStringLiteral("Expose compact tool schemas in --mcp tools/list."));
+    const QCommandLineOption localPilotOpt(QStringLiteral("local-pilot"),
+                                           QStringLiteral("Enforce AiRuntimeProfile::LocalPilot inside --mcp."));
 
     parser.addOption(inputOpt);
     parser.addOption(outOpt);
@@ -352,6 +602,11 @@ int main(int argc, char *argv[])
     parser.addOption(baselineOpt);
     parser.addOption(outMdOpt);
     parser.addOption(mcpOpt);
+    parser.addOption(workspaceOpt);
+    parser.addOption(modeOpt);
+    parser.addOption(standardsProfileOpt);
+    parser.addOption(compactToolsOpt);
+    parser.addOption(localPilotOpt);
 
     if (!parser.parse(app.arguments())) {
         return failWithError(parser.errorText(), 2);
@@ -363,8 +618,24 @@ int main(int argc, char *argv[])
         parser.showVersion();
     }
     if (parser.isSet(mcpOpt)) {
-        return runMcpStdioServer();
+        McpServerConfig mcpCfg;
+        mcpCfg.workspaces = parser.values(workspaceOpt);
+        mcpCfg.mode = parser.value(modeOpt).trimmed().toLower();
+        if (mcpCfg.mode.isEmpty()) mcpCfg.mode = QStringLiteral("readonly");
+        if (mcpCfg.mode != QLatin1String("readonly")
+            && mcpCfg.mode != QLatin1String("plan")
+            && mcpCfg.mode != QLatin1String("autonomous")) {
+            return failWithError(
+                QStringLiteral("Invalid --mode '%1'. Expected: readonly, plan, or autonomous.").arg(mcpCfg.mode), 2);
+        }
+        mcpCfg.standardsProfile = parser.value(standardsProfileOpt).trimmed();
+        mcpCfg.compactTools = parser.isSet(compactToolsOpt);
+        mcpCfg.localPilot = parser.isSet(localPilotOpt);
+        return runMcpStdioServer(mcpCfg);
     }
+
+    // Enforce zero external cloud/LLM/bridge/scheduler calls for non-MCP headless verification
+    const AiScopedRuntimeProfile localPilotGuard(AiRuntimeProfile::LocalPilot);
 
     // -------------------------------------------------------------------------
     // Eval CLI bridge subcommands (EVAL01)
