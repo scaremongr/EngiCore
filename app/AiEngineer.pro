@@ -3,7 +3,7 @@
 # Completely independent of VProject: links ONLY AiCore + AiCoreUi + Qt6.
 # =============================================================================
 
-QT += core gui widgets
+QT += core gui widgets network pdf
 
 TARGET = AiEngineer
 TEMPLATE = app
@@ -16,12 +16,25 @@ INCLUDEPATH += $$PWD/../src/core $$PWD/../src/ui
 HEADERS += \
     AiStandaloneHostBridge.h \
     AiWorkspaceExplorer.h \
+    AiFirstRunWizard.h \
+    AiArtifactPreviewPane.h \
     AiStandaloneMainWindow.h
 
 SOURCES += \
     AiStandaloneHostBridge.cpp \
     AiWorkspaceExplorer.cpp \
+    AiFirstRunWizard.cpp \
+    AiArtifactPreviewPane.cpp \
     AiStandaloneMainWindow.cpp \
     main.cpp
 
 LIBS += -lAiCore -lAiCoreUi
+
+msvc {
+    LIBS += -ldelayimp
+    CONFIG(debug, debug|release) {
+        QMAKE_LFLAGS += /DELAYLOAD:Qt6Pdfd.dll
+    } else {
+        QMAKE_LFLAGS += /DELAYLOAD:Qt6Pdf.dll
+    }
+}

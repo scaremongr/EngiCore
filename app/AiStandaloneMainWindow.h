@@ -16,9 +16,11 @@ class QPushButton;
 class QSplitter;
 class QTimer;
 class AiAgentService;
+class AiArtifactPreviewPane;
 class AiBridgeServer;
 class AiChangeRegisterWidget;
 class AiChatDockWidget;
+class AiFirstRunWizard;
 class AiIfc3dViewerWidget;
 class AiKnowledgeBrowserWidget;
 class AiOfficeStudioWidget;
@@ -56,6 +58,12 @@ public:
     QDialog *ifc3dViewerDialog() const { return mIfc3dViewerDialog; }
     QPushButton *twinStatusButton() const { return mTwinStatusBtn; }
 
+    /// Live preview is the third splitter pane, created on the first artifact or explicit request.
+    AiArtifactPreviewPane *previewPane() const { return mPreviewPane; }
+    void setPreviewVisible(bool visible);
+    void previewFile(const QString &filePath);
+    AiFirstRunWizard *openFirstRunWizard();
+
 protected:
     void closeEvent(QCloseEvent *event) override;
     void dragEnterEvent(QDragEnterEvent *event) override;
@@ -79,6 +87,7 @@ private:
     void setupStatusBar();
     void restoreWindowState();
     void saveWindowState();
+    AiArtifactPreviewPane *ensurePreviewPane();
     QDialog *createToolDialog(const QString &objectName,
                               const QString &title,
                               QWidget *content,
@@ -91,6 +100,9 @@ private:
     QSplitter *mSplitter = nullptr;
     AiWorkspaceExplorer *mExplorer = nullptr;
     AiChatDockWidget *mChatDock = nullptr;
+    AiArtifactPreviewPane *mPreviewPane = nullptr;
+    QPointer<AiFirstRunWizard> mFirstRunWizard;
+    bool mPreviewDismissed = false; // the user hid the pane: do not reopen it on every edit
 
     AiChangeRegisterWidget *mChangeRegisterWidget = nullptr;
     AiSecurityAuditWidget *mSecurityAuditWidget = nullptr;
@@ -105,6 +117,8 @@ private:
     QPointer<QDialog> mIfc3dViewerDialog;
 
     QAction *mToggleExplorerAct = nullptr;
+    QAction *mTogglePreviewAct = nullptr;
+    QPushButton *mPreviewStatusBtn = nullptr;
     QActionGroup *mThemeGroup = nullptr;
 
     QPushButton *mTwinStatusBtn = nullptr;

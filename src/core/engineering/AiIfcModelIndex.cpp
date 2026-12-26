@@ -191,12 +191,37 @@ AiVec3d parseVec3Arg(const QHash<int, RawStepEntity>& ents, int refId, double sc
     return v;
 }
 
+/// Множитель «значение IfcQuantityLength -> метры».
+double quantityLengthScale(const QHash<int, RawStepEntity>& ents, int unitId, double rawValue, double projectScale)
+{
+    const auto uIt = ents.constFind(unitId);
+    if (uIt != ents.constEnd() && uIt->type == QLatin1String("IFCSIUNIT") && uIt->args.size() >= 4) {
+        const QString prefix = uIt->args.at(2).trimmed().toUpper().remove(QLatin1Char('.')).remove(QLatin1Char('$'));
+        const AiUnitResolution ur = AiUnitCatalog::resolveIfcUnit(QStringLiteral("METRE"), prefix, AiUnitProfile::MetricIso);
+        if (ur.ok) return ur.toBaseScale;
+    }
+    if (uIt != ents.constEnd() && uIt->type == QLatin1String("IFCCONVERSIONBASEDUNIT") && uIt->args.size() >= 4) {
+        const auto mIt = ents.constFind(parseRefId(uIt->args.at(3)));
+        if (mIt != ents.constEnd() && mIt->args.size() >= 2) {
+            const int baseId = parseRefId(mIt->args.at(1));
+            if (baseId > 0 && baseId != unitId && ents.value(baseId).type == QLatin1String("IFCSIUNIT")) {
+                return parseStepFloat(mIt->args.at(0), 1.0) * quantityLengthScale(ents, baseId, rawValue, projectScale);
+            }
+        }
+    }
+    if (projectScale >= 0.01) return projectScale;
+    // Проект в миллиметрах без явной единицы: многие программы пишут количества в метрах.
+    return rawValue > 50.0 ? projectScale : 1.0;
+}
+
 QMap<QString, QString> extractPsetKeyValues(const QHash<int, RawStepEntity>& ents,
                                             int propSetId,
                                             double* lenM = nullptr,
                                             double* areaM2 = nullptr,
                                             double* volM3 = nullptr,
-                                            double* weightKg = nullptr)
+                                            double* weightKg = nullptr,
+                                            double projectScale = 1.0,
+                                            QMap<QString, QMap<QString, double>>* quantitySets = nullptr)
 {
     QMap<QString, QString> kv;
     const auto defIt = ents.constFind(propSetId);
@@ -229,11 +254,24 @@ QMap<QString, QString> extractPsetKeyValues(const QHash<int, RawStepEntity>& ent
         for (int qid : parseRefListIds(defIt->args.at(5))) {
             const auto qIt = ents.constFind(qid);
             if (qIt == ents.constEnd() || qIt->args.size() < 4) continue;
-            const QString qName = unquoteArg(qIt->args.at(0)).toLower();
-            const double val = parseStepFloat(qIt->args.at(3));
+            const QString qLabel = unquoteArg(qIt->args.at(0));
+            const QString qName = qLabel.toLower();
+            double val = parseStepFloat(qIt->args.at(3));
+            const bool isLength = qIt->type == QLatin1String("IFCQUANTITYLENGTH");
+            if (isLength) {
+                val *= quantityLengthScale(ents, parseRefId(qIt->args.at(2)), val, projectScale);
+            }
+            if (quantitySets && val >= 0.0) {
+                (*quantitySets)[unquoteArg(defIt->args.at(2))].insert(qLabel, val);
+            }
             if (val <= 0.0) continue;
-            if (lenM && qIt->type == QLatin1String("IFCQUANTITYLENGTH") && (qName.contains(QLatin1String("length")) || *lenM <= 0.0)) {
-                *lenM = val;
+            if (isLength) {
+                // Толщина и периметр - не длина элемента.
+                const bool isOtherSize = qName == QLatin1String("width") || qName == QLatin1String("perimeter") ||
+                                         qName == QLatin1String("thickness");
+                if (lenM && (qName.contains(QLatin1String("length")) || (*lenM <= 0.0 && !isOtherSize))) {
+                    *lenM = val;
+                }
             } else if (areaM2 && qIt->type == QLatin1String("IFCQUANTITYAREA")) {
                 if (qName.contains(QLatin1String("netfloor")) || qName.contains(QLatin1String("netside"))
                     || qName.contains(QLatin1String("netarea")) || *areaM2 <= 0.0) {
@@ -268,6 +306,10 @@ const QSet<QString>& knownProductClasses()
         QStringLiteral("IFCPIPESEGMENT"), QStringLiteral("IFCPIPEFITTING"),
         QStringLiteral("IFCFLOWTERMINAL"), QStringLiteral("IFCFLOWSEGMENT"), QStringLiteral("IFCFLOWFITTING"),
         QStringLiteral("IFCFLOWCONTROLLER"), QStringLiteral("IFCFLOWMOVINGDEVICE"), QStringLiteral("IFCFLOWSTORAGEDEVICE"),
+        QStringLiteral("IFCENERGYCONVERSIONDEVICE"), QStringLiteral("IFCFLOWTREATMENTDEVICE"),
+        QStringLiteral("IFCDISTRIBUTIONFLOWELEMENT"), QStringLiteral("IFCDISTRIBUTIONCONTROLELEMENT"),
+        QStringLiteral("IFCAIRTERMINAL"), QStringLiteral("IFCSANITARYTERMINAL"), QStringLiteral("IFCSPACEHEATER"),
+        QStringLiteral("IFCCABLECARRIERSEGMENT"), QStringLiteral("IFCCABLESEGMENT"),
         QStringLiteral("IFCDISTRIBUTIONELEMENT"), QStringLiteral("IFCSPACE")
     };
     return k;
@@ -302,6 +344,11 @@ bool isKnownNonProductIfcClass(const QString& cls)
         || cls == QLatin1String("IFCPERSONANDORGANIZATION")
         || cls == QLatin1String("IFCAPPLICATION")
         || cls == QLatin1String("IFCELEMENTQUANTITY")
+        || cls == QLatin1String("IFCGROUP")
+        || cls == QLatin1String("IFCSYSTEM")
+        || cls == QLatin1String("IFCDISTRIBUTIONSYSTEM")
+        || cls == QLatin1String("IFCDISTRIBUTIONCIRCUIT")
+        || cls == QLatin1String("IFCBUILDINGSYSTEM")
         || cls == QLatin1String("IFCCLASSIFICATION")
         || cls == QLatin1String("IFCCLASSIFICATIONREFERENCE");
 }
@@ -981,6 +1028,7 @@ AiIfcModelIndex AiIfcModelIndex::loadFromFile(const QString& filePath, const AiI
     QHash<int, QList<int>> elemTypePsets;
     QHash<int, QList<int>> elemVoids;
     QHash<int, QList<int>> elemFills;
+    QHash<int, QList<int>> groupMembers;
 
     for (const RawStepEntity& ent : ents) {
         if (ent.type == QLatin1String("IFCRELAGGREGATES") && ent.args.size() >= 6) {
@@ -1037,6 +1085,39 @@ AiIfcModelIndex AiIfcModelIndex::loadFromFile(const QString& filePath, const AiI
             checkRef(openingId);
             checkRef(fillElemId);
             if (openingId > 0 && fillElemId > 0) elemFills[fillElemId].append(openingId);
+        } else if (ent.type == QLatin1String("IFCRELASSIGNSTOGROUP") && ent.args.size() >= 7) {
+            const int groupId = parseRefId(ent.args.at(6));
+            checkRef(groupId);
+            for (int eId : parseRefListIds(ent.args.at(4))) {
+                checkRef(eId);
+                groupMembers[groupId].append(eId);
+            }
+        }
+    }
+
+    QHash<int, QStringList> elemSystems;
+    for (const RawStepEntity& ent : ents) {
+        if (ent.type != QLatin1String("IFCSYSTEM") && ent.type != QLatin1String("IFCDISTRIBUTIONSYSTEM") &&
+            ent.type != QLatin1String("IFCDISTRIBUTIONCIRCUIT")) {
+            continue;
+        }
+        AiIfcIndexedSystem sys;
+        sys.stepId = ent.id;
+        sys.ifcClass = ent.type;
+        if (ent.args.size() > 0) sys.globalId = unquoteArg(ent.args.at(0));
+        if (ent.args.size() > 2) sys.name = unquoteArg(ent.args.at(2));
+        if (ent.args.size() > 4) sys.objectType = unquoteArg(ent.args.at(4));
+        if (sys.name.isEmpty()) sys.name = QStringLiteral("%1 #%2").arg(ent.type).arg(ent.id);
+        sys.memberStepIds = groupMembers.value(ent.id);
+        std::sort(sys.memberStepIds.begin(), sys.memberStepIds.end());
+        idx.m_systems.append(sys);
+    }
+    std::sort(idx.m_systems.begin(), idx.m_systems.end(), [](const auto& a, const auto& b) {
+        return a.stepId < b.stepId;
+    });
+    for (const AiIfcIndexedSystem& sys : idx.m_systems) {
+        for (int eId : sys.memberStepIds) {
+            if (!elemSystems[eId].contains(sys.name)) elemSystems[eId].append(sys.name);
         }
     }
 
@@ -1189,7 +1270,8 @@ AiIfcModelIndex AiIfcModelIndex::loadFromFile(const QString& filePath, const AiI
         }
         for (int ip : elemPsets.value(ent.id)) {
             const QMap<QString, QString> ipKv = extractPsetKeyValues(
-                ents, ip, &item.lengthM, &item.areaM2, &item.volumeM3, &item.weightKg);
+                ents, ip, &item.lengthM, &item.areaM2, &item.volumeM3, &item.weightKg,
+                idx.m_lengthToMeters, &item.quantitySets);
             for (auto it = ipKv.constBegin(); it != ipKv.constEnd(); ++it) {
                 item.instanceProperties.insert(it.key(), it.value());
             }
@@ -1197,6 +1279,7 @@ AiIfcModelIndex AiIfcModelIndex::loadFromFile(const QString& filePath, const AiI
 
         item.voidOpeningIds = elemVoids.value(ent.id);
         item.filledByIds = elemFills.value(ent.id);
+        item.systemNames = elemSystems.value(ent.id);
 
         const int outIdx = idx.m_elements.size();
         idx.m_stepIdToIndex.insert(item.address.stepId, outIdx);

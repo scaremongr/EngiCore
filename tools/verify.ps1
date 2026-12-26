@@ -587,6 +587,28 @@ function Test-AiCoreConfiguration {
         $uiProgram = Join-Path $build 'bin\Release\AiCoreUiTests.exe'
         Run-MandatoryQTest -StepName "${prefix}_qtest_ui" -Executable $uiProgram -LogPath $uiLog -RequiredSlots $uiSlots
 
+        $workbenchSlots = @(
+            'testS601WizardNeverBlocksAutomation',
+            'testS601WizardFindsOllamaAndTestsConnection',
+            'testS601WizardPersistsProfileStandardAndFolder',
+            'testS601DemoProjectCopyKeepsExistingWork',
+            'testS602PaneIsLazyAndKeepsSplitterOrder',
+            'testS602PdfLiveReloadPagesAndRegion',
+            'testS602DwgLiveReloadLayoutsAndRegion',
+            'testS602OfficeAndMarkdownPreview',
+            'testS602FollowsSessionArtifacts',
+            'testS603MeshImportObjStlJson',
+            'testS603MeshImportRejectsDamagedFiles',
+            'testS603ComponentTreeSoloAndDimensions',
+            'testS603SectionPlaneAxesAndInversion',
+            'testS603MeasureThreeD',
+            'testS603ClashPipeThroughBeam',
+            'testS603PreviewPaneStlLiveReload'
+        )
+        $workbenchLog = Join-Path $logs "${BuildDir}_workbench.txt"
+        $workbenchProgram = Join-Path $build 'bin\Release\AiCoreWorkbenchTests.exe'
+        Run-MandatoryQTest -StepName "${prefix}_qtest_workbench" -Executable $workbenchProgram -LogPath $workbenchLog -RequiredSlots $workbenchSlots
+
         $appExe = Join-Path $build 'bin\Release\AiEngineer.exe'
         Invoke-TimedStep -StepName "${prefix}_local_pilot_smoke" -LogPath '' -Action {
             $totals.mandatory_checked += 1

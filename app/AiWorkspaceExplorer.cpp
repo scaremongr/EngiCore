@@ -1,4 +1,5 @@
 #include "AiWorkspaceExplorer.h"
+#include "AiArtifactPreviewPane.h"
 
 #include <QButtonGroup>
 #include <QDesktopServices>
@@ -46,6 +47,7 @@ bool isWordExt(const QString &ext) { return ext == QLatin1String("docx") || ext 
 bool isExcelExt(const QString &ext) { return ext == QLatin1String("xlsx") || ext == QLatin1String("xls") || ext == QLatin1String("csv"); }
 bool isPdfExt(const QString &ext) { return ext == QLatin1String("pdf"); }
 bool isIfcExt(const QString &ext) { return ext == QLatin1String("ifc"); }
+bool isMeshExt(const QString &ext) { return ext == QLatin1String("obj") || ext == QLatin1String("stl"); }
 bool isMdExt(const QString &ext) { return ext == QLatin1String("md") || ext == QLatin1String("markdown"); }
 
 QString iconForExt(const QString &ext)
@@ -55,6 +57,7 @@ QString iconForExt(const QString &ext)
     if (isExcelExt(ext)) return QStringLiteral("📊");
     if (isPdfExt(ext)) return QStringLiteral("📕");
     if (isIfcExt(ext)) return QStringLiteral("🏗");
+    if (isMeshExt(ext)) return QStringLiteral("🧊");
     if (isMdExt(ext)) return QStringLiteral("📝");
     return QStringLiteral("📎");
 }
@@ -372,7 +375,8 @@ void AiWorkspaceExplorer::applyModelFilters()
         patterns << wrapNeedle(QStringLiteral("*.pdf"));
         break;
     case CatIfc:
-        patterns << wrapNeedle(QStringLiteral("*.ifc"));
+        patterns << wrapNeedle(QStringLiteral("*.ifc")) << wrapNeedle(QStringLiteral("*.obj"))
+                 << wrapNeedle(QStringLiteral("*.stl"));
         break;
     case CatAll:
     default:
@@ -423,6 +427,11 @@ void AiWorkspaceExplorer::updateActionBar()
         if (isExcelExt(ext)) {
             mPrimaryActionBtn->setText(tr("📊 Аудит формул"));
             mPrimaryActionBtn->setToolTip(tr("Проверить формулы, итоги и структуру таблицы Excel"));
+            return;
+        }
+        if (isMeshExt(ext)) {
+            mPrimaryActionBtn->setText(tr("🧊 3D-вид"));
+            mPrimaryActionBtn->setToolTip(tr("Открыть модель во встроенном 3D-просмотрщике (компоненты, сечения, размеры, коллизии)"));
             return;
         }
         if (isIfcExt(ext)) {
@@ -493,7 +502,7 @@ void AiWorkspaceExplorer::onPrimaryActionClicked()
             emit openDrawingMarkupRequested(f);
             return;
         }
-        if (isIfcExt(ext)) {
+        if (isIfcExt(ext) || isMeshExt(ext)) {
             emit openIfc3dViewerRequested(f);
             return;
         }
@@ -573,7 +582,7 @@ void AiWorkspaceExplorer::onTreeDoubleClicked(const QModelIndex &index)
     const QString ext = fi.suffix().trimmed().toLower();
     if (isMdExt(ext)) {
         emit openMarkdownRequested(QDir::toNativeSeparators(fi.absoluteFilePath()));
-    } else if (isIfcExt(ext)) {
+    } else if (isIfcExt(ext) || isMeshExt(ext)) {
         emit openIfc3dViewerRequested(QDir::toNativeSeparators(fi.absoluteFilePath()));
     } else {
         emit attachFilesRequested(QStringList{QDir::toNativeSeparators(fi.absoluteFilePath())});
@@ -619,6 +628,11 @@ void AiWorkspaceExplorer::onTreeContextMenu(const QPoint &pos)
         const QString f = files.first();
         const QString ext = extLowerOf(f);
         menu.addSeparator();
+        if (AiArtifactPreviewPane::canPreview(f)) {
+            menu.addAction(tr("👁 Показать в панели предпросмотра"), this, [this, f]() {
+                emit previewFileRequested(f);
+            });
+        }
 
         if (isCadExt(ext)) {
             menu.addAction(tr("✏️ Открыть в CAD-студии разметки…"), this, [this, f]() {
@@ -650,6 +664,10 @@ void AiWorkspaceExplorer::onTreeContextMenu(const QPoint &pos)
                 emit runPromptWithFilesRequested(
                     files,
                     tr("Проведи аудит формул и итогов в прикреплённом Excel-файле (audit_excel_formulas)."));
+            });
+        } else if (isMeshExt(ext)) {
+            menu.addAction(tr("🧊 Открыть в 3D-просмотрщике…"), this, [this, f]() {
+                emit openIfc3dViewerRequested(f);
             });
         } else if (isIfcExt(ext)) {
             menu.addAction(tr("🧊 Открыть в 3D-просмотрщике IFC…"), this, [this, f]() {
@@ -812,12 +830,17 @@ void AiWorkspaceExplorer::onSessionListContextMenu(const QPoint &pos)
     menu.addAction(tr("Открыть"), this, [this, path]() {
         emit openSessionArtifactRequested(path);
     });
+    if (AiArtifactPreviewPane::canPreview(path)) {
+        menu.addAction(tr("👁 Показать в панели предпросмотра"), this, [this, path]() {
+            emit previewFileRequested(path);
+        });
+    }
     if (isCadExt(ext)) {
         menu.addAction(tr("✏️ Открыть в CAD-студии разметки…"), this, [this, path]() {
             emit openDrawingMarkupRequested(path);
         });
-    } else if (isIfcExt(ext)) {
-        menu.addAction(tr("🧊 Открыть в 3D-просмотрщике IFC…"), this, [this, path]() {
+    } else if (isIfcExt(ext) || isMeshExt(ext)) {
+        menu.addAction(tr("🧊 Открыть в 3D-просмотрщике…"), this, [this, path]() {
             emit openIfc3dViewerRequested(path);
         });
     }

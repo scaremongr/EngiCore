@@ -6,6 +6,7 @@
 
 #include <QJsonObject>
 #include <QString>
+#include <QStringList>
 
 struct AICORE_EXPORT AiIfcBuildOptions
 {
@@ -41,6 +42,10 @@ struct AICORE_EXPORT AiIfcBuildResult
     int mepCount = 0;
     int proxyCount = 0;
     int totalElementCount = 0;
+    int systemCount = 0;
+    int flowSegmentCount = 0;
+    int flowTerminalCount = 0;
+    QStringList warnings; // отступления от исходных данных, о которых нужно сказать пользователю
 
     QJsonObject toJson() const;
 };
@@ -48,7 +53,8 @@ struct AICORE_EXPORT AiIfcBuildResult
 /// Pure-C++20 ISO 10303-21 STEP / OpenBIM IFC4 & IFC2X3 generator from validated AiBuildingIr.
 /// Emits complete spatial hierarchy (IfcProject -> IfcSite -> IfcBuilding -> IfcBuildingStorey),
 /// explicit SI millimeter units, 3D IfcExtrudedAreaSolid representations, opening voids + fills,
-/// PropertySets with LoadBearing/IsExternal/FireRating, BaseQuantities, KSI classification,
+/// PropertySets with LoadBearing/IsExternal/FireRating, material and mark, Qto_*BaseQuantities net of
+/// openings, IfcFlowSegment / IfcFlowTerminal runs grouped into IfcSystem, KSI classification,
 /// and UTF-16BE \X2\...\X0\ Cyrillic text encoding.
 class AICORE_EXPORT AiIfcBuilder
 {

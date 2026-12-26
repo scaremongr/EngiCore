@@ -318,6 +318,7 @@ ALL_BINS=(
     AiCoreSdkTests
     AiCoreWave4Tests
     AiCoreUiTests
+    AiCoreWorkbenchTests
 )
 if [[ -f "$ROOT/tests/tst_W1Office.cpp" ]]; then
     ALL_BINS+=(AiCoreW1OfficeTests)
