@@ -72,6 +72,21 @@ public:
     static bool validateTableGrid(const QDomElement &tblEl, QString *errOut = nullptr);
     static bool applyStructuralEdits(const AiWordStructureEditRequest &req,
                                      AiWordStructureEditResult &resOut);
+
+    /// S2-05: Direct DOM-level table structural edit (InsertTableColumn / DeleteTableColumn /
+    /// SetColumnWidths / MergeCells / SplitCell) with strict validateTableGrid post-check.
+    static bool applyTableOpToDom(QDomDocument &dom,
+                                  QDomElement &tblEl,
+                                  const AiWordStructureOp &op,
+                                  QString *errOut = nullptr);
+
+    /// S2-05: Compiles an engineering/LaTeX formula (\frac, ^, _, \sqrt, \sum, Greek, \le, \ge, \cdot)
+    /// into a native editable Word OMML element (<m:oMathPara> if displayBlock else <m:oMath>).
+    static QDomElement buildOmmlMathFromLatex(QDomDocument &dom,
+                                              const QString &latexOrExpr,
+                                              bool displayBlock = true);
+
+    static QString buildOmmlXmlString(const QString &latexOrExpr, bool displayBlock = true);
 };
 
 #endif // AIWORDSTRUCTUREEDITOR_H

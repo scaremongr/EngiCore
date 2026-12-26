@@ -129,11 +129,13 @@ bool AiToolCatalog::isToolActive(const QString &toolName,
     if (scope == AiToolScope::All) {
         return true;
     }
-    if (mCoreTools.contains(toolName)) {
+    const QString canonical = mDefByName.value(toolName).value(QStringLiteral("hiddenAliasOf")).toString().trimmed();
+    if (mCoreTools.contains(toolName) || (!canonical.isEmpty() && mCoreTools.contains(canonical))) {
         return true;
     }
     for (const QString &gid : activeGroups) {
-        if (mGroups.value(gid).contains(toolName)) {
+        const QSet<QString> &grpTools = mGroups.value(gid);
+        if (grpTools.contains(toolName) || (!canonical.isEmpty() && grpTools.contains(canonical))) {
             return true;
         }
     }
@@ -188,9 +190,10 @@ AiToolCatalogValidation AiToolCatalog::validateInvocation(const QString &toolNam
         return res;
     }
 
-    res.normalizedArgs = AiAgentService::normalizeToolArguments(toolName, rawArgs);
     const QJsonObject def = mDefByName.value(toolName);
     const QJsonObject schema = def.value(QStringLiteral("inputSchema")).toObject();
+    res.normalizedArgs = AiAgentService::normalizeToolArguments(
+        toolName, rawArgs, nullptr, schema.value(QStringLiteral("properties")).toObject());
 
     // 0. Unknown top-level argument diagnostics with Levenshtein suggestions
     const AiAgentService::AiUnknownArgsValidation uCheck =
@@ -307,7 +310,9 @@ QList<AiProviderSchemaIssue> AiToolCatalog::lintProviderSchemas(const QJsonArray
 {
     QList<AiProviderSchemaIssue> issues;
     for (const QJsonValue &v : toolDefs) {
-        const QJsonObject def = v.toObject();
+        const QJsonObject raw = v.toObject();
+        const bool wrapped = raw.value(QStringLiteral("function")).isObject();
+        const QJsonObject def = wrapped ? raw.value(QStringLiteral("function")).toObject() : raw;
         const QString name = def.value(QStringLiteral("name")).toString().trimmed();
         if (name.isEmpty()) {
             issues.append({QStringLiteral("common"), QString(), QStringLiteral("Отсутствует имя инструмента name.")});
@@ -318,7 +323,7 @@ QList<AiProviderSchemaIssue> AiToolCatalog::lintProviderSchemas(const QJsonArray
         }
         const QJsonObject inputSchema = def.contains(QStringLiteral("inputSchema"))
             ? def.value(QStringLiteral("inputSchema")).toObject()
-            : def.value(QStringLiteral("function")).toObject().value(QStringLiteral("parameters")).toObject();
+            : def.value(QStringLiteral("parameters")).toObject();
         if (inputSchema.value(QStringLiteral("type")).toString() != QLatin1String("object")) {
             issues.append({QStringLiteral("openai"), name, QStringLiteral("Корневой тип схемы параметров должен быть 'object'.")});
         }
@@ -328,14 +333,27 @@ QList<AiProviderSchemaIssue> AiToolCatalog::lintProviderSchemas(const QJsonArray
         const QJsonObject props = inputSchema.value(QStringLiteral("properties")).toObject();
         for (auto it = props.constBegin(); it != props.constEnd(); ++it) {
             const QJsonObject po = it.value().toObject();
-            if (po.value(QStringLiteral("type")).toString() == QLatin1String("array") &&
-                !po.contains(QStringLiteral("items"))) {
+            const QString pType = po.value(QStringLiteral("type")).toString();
+            if (pType == QLatin1String("array") && !po.contains(QStringLiteral("items"))) {
                 issues.append({QStringLiteral("openai"), name,
                                QStringLiteral("Для массива '%1' отсутствует описание items.").arg(it.key())});
+            }
+            if (pType == QLatin1String("array") && po.value(QStringLiteral("items")).isObject()) {
+                const QJsonObject itemsObj = po.value(QStringLiteral("items")).toObject();
+                if (itemsObj.value(QStringLiteral("type")).toString().isEmpty() &&
+                    !itemsObj.contains(QStringLiteral("anyOf")) &&
+                    !itemsObj.contains(QStringLiteral("oneOf"))) {
+                    issues.append({QStringLiteral("gemini"), name,
+                                   QStringLiteral("Элемент массива '%1.items' должен указывать type или anyOf.").arg(it.key())});
+                }
             }
             if (po.contains(QStringLiteral("enum")) && po.value(QStringLiteral("enum")).toArray().isEmpty()) {
                 issues.append({QStringLiteral("anthropic"), name,
                                QStringLiteral("Пустой список enum у параметра '%1'.").arg(it.key())});
+            }
+            if (po.contains(QStringLiteral("anyOf")) && po.value(QStringLiteral("anyOf")).toArray().isEmpty()) {
+                issues.append({QStringLiteral("gemini"), name,
+                               QStringLiteral("Пустой список anyOf у параметра '%1'.").arg(it.key())});
             }
         }
     }

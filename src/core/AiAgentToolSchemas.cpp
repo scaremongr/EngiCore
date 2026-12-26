@@ -280,6 +280,22 @@ QJsonArray AiAgentService::coreToolDefinitions()
                                             propObjectItems(QJsonObject{{"table_index", itemInt()}, {"before_row", itemInt()}, {"rows", itemArr2DStr()}}))},
             {"delete_table_rows", propArray("Delete rows by 0-based indices: [{table_index, rows: [2, 4]}].",
                                             propObjectItems(QJsonObject{{"table_index", itemInt()}, {"rows", itemArrInt()}}))},
+            {"insert_table_column", propArray("Insert a column into an existing table with grid validation: [{table_index, before_col?, width_mm?, cells?: [\"Header\", ...]}].",
+                                              itemObj())},
+            {"delete_table_column", propArray("Delete a column by 0-based index with grid validation: [{table_index, col_index}].",
+                                              itemObj())},
+            {"resize_table_columns", propArray("Resize table columns: [{table_index, widths_mm?: [20, 80, 40], widths_dxa?: [...]}].",
+                                               itemObj())},
+            {"merge_table_cells", propArray("Merge a rectangular cell range (gridSpan + vMerge): [{table_index, start_row, start_col, end_row, end_col}].",
+                                            itemObj())},
+            {"split_table_cell", propArray("Split a previously merged table cell: [{table_index, row, col}].",
+                                           itemObj())},
+            {"insert_image", propArray("Insert PNG/JPEG diagrams or drawings into an existing .docx: [{image_path, width_mm?, height_mm?, caption?, align?, position?: 'end'|'after_heading'|'before_heading'|'after_index'|'before_index', heading_match?, element_index?}].",
+                                       itemObj())},
+            {"replace_image", propArray("Replace an embedded image in an existing .docx: [{image_index?, rel_id?, image_path, width_mm?, height_mm?}].",
+                                        itemObj())},
+            {"insert_formulas", propArray("Insert native editable Word OMML equations (<m:oMath>) compiled from LaTeX/engineering expressions (\\frac, ^, _, \\sqrt, \\sum, Greek, \\le, \\ge, \\cdot): [{latex, display?: true, number?, prefix?, position?, heading_match?, element_index?}].",
+                                          itemObj())},
             {"replace_table", propArray("Replace an existing table in-place: [{table_index, caption?, headers?, header_rows?, rows, col_widths_pct?}].",
                                         propObjectItems(QJsonObject{{"table_index", itemInt()}, {"headers", itemArrStr()}, {"rows", itemArr2DStr()}}))},
             {"replace_section", propArray("Replace content under a heading up to the next heading of same/higher level (preserves mid-doc landscape section breaks and host heading styles): [{heading_match, keep_heading?:true, new_heading?, blocks:[...]}].",
@@ -2106,6 +2122,144 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"output_xlsx_path", propString("Optional output path for the change register Excel (.xlsx) report.")},
             {"output_path", propString("Optional output path (.xlsx or .json inferred from extension).")}
         }));
+
+    // S2-03: Orthogonal canonical tool showcase (<=50 visible tools in openAiToolDefinitions / MCP tools/list)
+    // while keeping 100% backward compatibility in toolDefinitions(), AiToolAccessPolicy, and executeTool().
+    static const QHash<QString, QString> kHiddenAliasOf = {
+        {QStringLiteral("enable_tool_group"),                  QStringLiteral("request_tool_group")},
+        {QStringLiteral("run_engineering_calc"),               QStringLiteral("engineering_calc")},
+        {QStringLiteral("solve_engineering_notebook"),         QStringLiteral("engineering_calc")},
+        {QStringLiteral("read_pdf_pages"),                     QStringLiteral("read_document_content")},
+        {QStringLiteral("inspect_document_images"),            QStringLiteral("read_document_content")},
+        {QStringLiteral("inspect_pdf_booklet"),                QStringLiteral("read_document_content")},
+        {QStringLiteral("recalculate_excel_formulas"),         QStringLiteral("edit_excel_document")},
+        {QStringLiteral("merge_excel_specs"),                  QStringLiteral("build_excel_pro")},
+        {QStringLiteral("plan_project_team"),                  QStringLiteral("delegate_engineering_task")},
+        {QStringLiteral("diff_dwg_drawings"),                  QStringLiteral("compare_document_versions")},
+        {QStringLiteral("diff_ifc_models"),                    QStringLiteral("compare_document_versions")},
+        {QStringLiteral("diff_project_twin"),                  QStringLiteral("compare_document_versions")},
+        {QStringLiteral("generate_word_redline"),              QStringLiteral("compare_document_versions")},
+        {QStringLiteral("search_web_images"),                  QStringLiteral("web_search")},
+        {QStringLiteral("render_dwg_preview"),                 QStringLiteral("inspect_dwg")},
+        {QStringLiteral("render_dwg_region"),                  QStringLiteral("inspect_dwg")},
+        {QStringLiteral("replace_dwg_text"),                   QStringLiteral("modify_dwg_geometry")},
+        {QStringLiteral("fix_dwg_layers"),                     QStringLiteral("modify_dwg_geometry")},
+        {QStringLiteral("audit_purge_dwg"),                    QStringLiteral("manage_dwg_tables")},
+        {QStringLiteral("convert_cad_bim"),                    QStringLiteral("build_dwg_drawing")},
+        {QStringLiteral("analyze_mep_network"),                QStringLiteral("audit_dwg")},
+        {QStringLiteral("verify_mep_graph"),                   QStringLiteral("audit_dwg")},
+        {QStringLiteral("extract_dwg_boq"),                    QStringLiteral("extract_dwg_data")},
+        {QStringLiteral("link_cross_source_revisions"),        QStringLiteral("audit_project_consistency")},
+        {QStringLiteral("audit_normative_references"),         QStringLiteral("audit_project_consistency")},
+        {QStringLiteral("build_revision_change_register"),     QStringLiteral("audit_project_consistency")},
+        {QStringLiteral("assemble_volume_release"),            QStringLiteral("publish_dwg_album")},
+        {QStringLiteral("extract_ifc_boq"),                    QStringLiteral("audit_ifc_model")},
+        {QStringLiteral("detect_ifc_clashes"),                 QStringLiteral("audit_ifc_model")},
+        {QStringLiteral("build_ifc_from_twin"),                QStringLiteral("build_dwg_from_twin")},
+        {QStringLiteral("slice_ifc_to_dwg"),                   QStringLiteral("build_dwg_from_twin")},
+        {QStringLiteral("render_ifc_views"),                   QStringLiteral("audit_ifc_model")},
+        {QStringLiteral("inspect_step_iges"),                  QStringLiteral("build_cad_3d")},
+        {QStringLiteral("inspect_project_twin"),               QStringLiteral("save_project_twin")},
+        {QStringLiteral("validate_project_twin"),              QStringLiteral("save_project_twin")},
+        {QStringLiteral("check_project_sync"),                 QStringLiteral("propagate_project_changes")},
+        {QStringLiteral("project_2d_elevations_and_sections"), QStringLiteral("build_dwg_from_twin")},
+        {QStringLiteral("manage_schedule"),                    QStringLiteral("get_context")},
+        {QStringLiteral("merge_word_documents"),               QStringLiteral("edit_word_document")},
+        {QStringLiteral("review_word_document"),               QStringLiteral("edit_word_document")},
+        {QStringLiteral("merge_pdf_files"),                    QStringLiteral("convert_to_pdf")},
+        {QStringLiteral("fetch_web_page"),                     QStringLiteral("web_search")}
+    };
+
+    static const QHash<QString, QString> kCompactExamples = {
+        {QStringLiteral("build_dwg_drawing"),
+         QStringLiteral(" Example: {\"output_path\":\"plan.dwg\",\"units\":\"mm\",\"scale\":\"1:100\",\"cad_script\":\"cad.rect(0,0,6000,4000,'WALLS');\"}")},
+        {QStringLiteral("modify_dwg_geometry"),
+         QStringLiteral(" Example: {\"file_path\":\"plan.dwg\",\"operations\":[{\"op\":\"move\",\"handles\":[\"A1\"],\"dx\":500,\"dy\":0}]}")},
+        {QStringLiteral("edit_word_document"),
+         QStringLiteral(" Example: {\"file_path\":\"pz.docx\",\"replacements\":{\"Старый шифр\":\"2026-АР-01\"},\"edit_table_cells\":[{\"table_index\":0,\"row\":1,\"col\":2,\"text\":\"120 м²\"}]}")},
+        {QStringLiteral("build_gost_docx"),
+         QStringLiteral(" Example: {\"output_path\":\"pz.docx\",\"title\":\"Пояснительная записка\",\"blocks\":[{\"type\":\"heading\",\"level\":1,\"text\":\"1. Общие данные\"}]}")},
+        {QStringLiteral("edit_excel_document"),
+         QStringLiteral(" Example: {\"file_path\":\"spec.xlsx\",\"edit_cells\":[{\"sheet\":\"ВОР\",\"cell\":\"C5\",\"value\":12}]}")},
+        {QStringLiteral("build_excel_pro"),
+         QStringLiteral(" Example: {\"output_path\":\"spec.xlsx\",\"sheets\":[{\"name\":\"ВОР\",\"headers\":[\"Поз.\",\"Кол-во\"],\"rows\":[[\"1\",10]]}]}")},
+        {QStringLiteral("engineering_calc"),
+         QStringLiteral(" Example: {\"mode\":\"notebook\",\"script\":\"I = P*1000/(sqrt(3)*U*cos_phi);\",\"inputs\":{\"P\":15,\"U\":400,\"cos_phi\":0.9}}")},
+        {QStringLiteral("build_cad_3d"),
+         QStringLiteral(" Example: {\"output_path\":\"part.ifc\",\"operations\":[{\"op\":\"box\",\"id\":\"base\",\"dx\":200,\"dy\":100,\"dz\":20}]}")},
+        {QStringLiteral("save_project_twin"),
+         QStringLiteral(" Example: {\"output_path\":\"00_Brief/project_twin.json\",\"twin_json\":{\"schema_version\":1,\"domain\":\"aec_building_v1\"}}")},
+        {QStringLiteral("delegate_engineering_task"),
+         QStringLiteral(" Example: {\"title\":\"Расчёт нагрузок\",\"task\":\"Рассчитай группы ЭОМ\",\"allow_writes\":true,\"tool_groups\":[\"excel\"]}")}
+    };
+
+    // Ensure canonical document/CAD/BIM write tools uniformly expose optional EDMS host-upload fields
+    // when a custom IAiHostBridge is attached (stripped to 0 bytes in standalone by filterHostDbSchemaFields).
+    static const QSet<QString> kCanonicalEdmsCapableWriteTools = {
+        QStringLiteral("build_gost_docx"),
+        QStringLiteral("build_excel_pro"),
+        QStringLiteral("build_dwg_drawing"),
+        QStringLiteral("build_dwg_from_twin"),
+        QStringLiteral("build_project_package_from_twin"),
+        QStringLiteral("build_cad_3d"),
+        QStringLiteral("build_expertise_response_docx"),
+        QStringLiteral("generate_iul_docx"),
+        QStringLiteral("assemble_expertise_booklet"),
+        QStringLiteral("convert_to_pdf"),
+        QStringLiteral("publish_dwg_album"),
+        QStringLiteral("package_dwg_etransmit"),
+        QStringLiteral("extract_dwg_data"),
+        QStringLiteral("manage_dwg_tables"),
+        QStringLiteral("manage_dwg_layer_state"),
+        QStringLiteral("wblock_export_dwg"),
+        QStringLiteral("propagate_project_changes")
+    };
+    const QJsonObject kStandardEdmsUploadProps{
+        {QStringLiteral("plot_id"), propInt(QStringLiteral("Host/EDMS document ID to update an existing record or read as the source document when a custom host bridge is attached."))},
+        {QStringLiteral("save_as_new_version"), propBool(QStringLiteral("Save the generated or modified artifact as a new version of plot_id in the connected host/EDMS database."))},
+        {QStringLiteral("target_project_id"), propInt(QStringLiteral("Target host/EDMS project ID for uploading the output as a newly registered document."))},
+        {QStringLiteral("type_id"), propInt(QStringLiteral("Target host/EDMS project tree leaf/section ID where the document should be placed."))},
+        {QStringLiteral("tree_leaf_name"), propString(QStringLiteral("Target host/EDMS project tree section name or path used to resolve type_id automatically."))},
+        {QStringLiteral("version_comment"), propString(QStringLiteral("Version or revision note recorded when uploading the output to the connected host/EDMS."))}
+    };
+
+    for (int i = 0; i < tools.size(); ++i) {
+        QJsonObject def = tools.at(i).toObject();
+        const QString name = def.value(QStringLiteral("name")).toString();
+        bool changed = false;
+        const auto aliasIt = kHiddenAliasOf.constFind(name);
+        if (aliasIt != kHiddenAliasOf.constEnd()) {
+            def.insert(QStringLiteral("hiddenAliasOf"), aliasIt.value());
+            changed = true;
+        }
+        const auto exIt = kCompactExamples.constFind(name);
+        if (exIt != kCompactExamples.constEnd()) {
+            const QString curDesc = def.value(QStringLiteral("description")).toString();
+            if (!curDesc.contains(QStringLiteral("Example:"))) {
+                def.insert(QStringLiteral("description"), curDesc + exIt.value());
+                changed = true;
+            }
+        }
+        if (kCanonicalEdmsCapableWriteTools.contains(name)) {
+            QJsonObject schema = def.value(QStringLiteral("inputSchema")).toObject();
+            QJsonObject props = schema.value(QStringLiteral("properties")).toObject();
+            bool propsChanged = false;
+            for (auto it = kStandardEdmsUploadProps.constBegin(); it != kStandardEdmsUploadProps.constEnd(); ++it) {
+                if (!props.contains(it.key())) {
+                    props.insert(it.key(), it.value());
+                    propsChanged = true;
+                }
+            }
+            if (propsChanged) {
+                schema.insert(QStringLiteral("properties"), props);
+                def.insert(QStringLiteral("inputSchema"), schema);
+                changed = true;
+            }
+        }
+        if (changed) {
+            tools[i] = def;
+        }
+    }
 
         return tools;
     }();

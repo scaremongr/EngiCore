@@ -151,7 +151,8 @@ public:
     /// and safe parameter name aliases like path->file_path, output_path->output_*, sheet_name->sheet, doc_id->plot_id).
     static QJsonObject normalizeToolArguments(const QString &toolName,
                                               const QJsonObject &rawArgs,
-                                              QStringList *notesOut = nullptr);
+                                              QStringList *notesOut = nullptr,
+                                              const QJsonObject &explicitSchemaProps = QJsonObject());
 
     /// Validates top-level argument keys against the tool's schema properties (ignoring internal '_' keys and run_id).
     /// Unknown keys produce an actionable self-correction error with Levenshtein suggestions.

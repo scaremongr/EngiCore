@@ -38,6 +38,7 @@ HEADERS += \
     $$PWD/AiLlmClient.h \
     $$PWD/contracts/AiContractValidator.h \
     $$PWD/contracts/AiCoreContracts.h \
+    $$PWD/documents/AiNativeOfficeRenderer.h \
     $$PWD/documents/AiOoxmlPackage.h \
     $$PWD/documents/AiOfficeConversionAdapter.h \
     $$PWD/documents/AiVolumeReleaseAssembler.h \
@@ -154,6 +155,7 @@ SOURCES += \
     $$PWD/AiLlmClient.cpp \
     $$PWD/contracts/AiContractValidator.cpp \
     $$PWD/contracts/AiCoreContracts.cpp \
+    $$PWD/documents/AiNativeOfficeRenderer.cpp \
     $$PWD/documents/AiOoxmlPackage.cpp \
     $$PWD/documents/AiOfficeConversionAdapter.cpp \
     $$PWD/documents/AiVolumeReleaseAssembler.cpp \
