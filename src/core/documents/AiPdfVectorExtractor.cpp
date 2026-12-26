@@ -1660,20 +1660,37 @@ QString layerFor(const AiPdfVectorEntity &e, const QString &mode)
 
 QJsonObject AiPdfVectorPage::statsJson() const
 {
-    int lines = 0, polylines = 0, texts = 0;
+    int lines = 0, polylines = 0, texts = 0, circles = 0, arcs = 0;
     qint64 segments = 0;
     QMap<QString, int> layers;
-    for (const AiPdfVectorEntity &e : entities) {
-        ++layers[e.layer];
-        switch (e.kind) {
-        case AiPdfVectorEntity::Kind::Line: ++lines; ++segments; break;
-        case AiPdfVectorEntity::Kind::Polyline: ++polylines; segments += e.points.size() - (e.closed ? 0 : 1); break;
-        case AiPdfVectorEntity::Kind::Text: ++texts; break;
+    if (rasterVectorized) {
+        lines = rasterVectorization.lines.size();
+        polylines = rasterVectorization.polylines.size();
+        circles = rasterVectorization.circles.size();
+        arcs = rasterVectorization.arcs.size();
+        texts = rasterVectorization.texts.size();
+        segments = lines;
+        for (const auto &l : rasterVectorization.lines) ++layers[l.layer];
+        for (const auto &pl : rasterVectorization.polylines) {
+            ++layers[pl.layer];
+            segments += qMax<qsizetype>(0, pl.points.size() - (pl.closed ? 0 : 1));
+        }
+        for (const auto &c : rasterVectorization.circles) ++layers[c.layer];
+        for (const auto &a : rasterVectorization.arcs) ++layers[a.layer];
+        for (const auto &t : rasterVectorization.texts) ++layers[t.layer];
+    } else {
+        for (const AiPdfVectorEntity &e : entities) {
+            ++layers[e.layer];
+            switch (e.kind) {
+            case AiPdfVectorEntity::Kind::Line: ++lines; ++segments; break;
+            case AiPdfVectorEntity::Kind::Polyline: ++polylines; segments += e.points.size() - (e.closed ? 0 : 1); break;
+            case AiPdfVectorEntity::Kind::Text: ++texts; break;
+            }
         }
     }
     QJsonObject layerObj;
     for (auto it = layers.constBegin(); it != layers.constEnd(); ++it) layerObj.insert(it.key(), it.value());
-    return QJsonObject{
+    QJsonObject obj{
         {QStringLiteral("page"), pageNumber},
         {QStringLiteral("page_size_mm"), QJsonArray{pageMm.width(), pageMm.height()}},
         {QStringLiteral("rotation_degrees"), rotationDegrees},
@@ -1682,9 +1699,12 @@ QJsonObject AiPdfVectorPage::statsJson() const
         {QStringLiteral("vector_paths_count"), vectorPathsCount},
         {QStringLiteral("raster_images_count"), rasterImagesCount},
         {QStringLiteral("is_raster_only_scan"), isRasterOnlyScan},
+        {QStringLiteral("raster_vectorized"), rasterVectorized},
         {QStringLiteral("segments_count"), segments},
         {QStringLiteral("lines_count"), lines},
         {QStringLiteral("polylines_count"), polylines},
+        {QStringLiteral("circles_count"), circles},
+        {QStringLiteral("arcs_count"), arcs},
         {QStringLiteral("texts_count"), texts},
         {QStringLiteral("curves_flattened"), curvesFlattened},
         {QStringLiteral("white_fills_skipped"), whiteFillsSkipped},
@@ -1693,6 +1713,10 @@ QJsonObject AiPdfVectorPage::statsJson() const
         {QStringLiteral("model_extents_mm"), QJsonArray{modelExtents.left(), modelExtents.top(), modelExtents.right(), modelExtents.bottom()}},
         {QStringLiteral("limitations"), QJsonArray::fromStringList(limitations)}
     };
+    if (rasterVectorized) {
+        obj.insert(QStringLiteral("raster_vectorization"), rasterVectorization.statsJson());
+    }
+    return obj;
 }
 
 bool AiPdfVectorExtractor::parseDrawingScale(const QString &text, double &scaleOut)
@@ -1933,7 +1957,71 @@ bool AiPdfVectorExtractor::extractPage(const AiPdfVectorRequest &req, AiPdfVecto
     if (x1 >= x0) out.modelExtents = QRectF(x0, y0, x1 - x0, y1 - y0);
 
     out.isRasterOnlyScan = out.vectorPathsCount == 0 && out.rasterImagesCount > 0;
-    if (out.isRasterOnlyScan) {
+    if (out.isRasterOnlyScan && req.vectorizeRasterScans) {
+        QString pdfErr;
+        if (!AiPdfDocumentReader::ensurePdfRuntime(&pdfErr)) {
+            out.limitations.append(QStringLiteral("Не удалось векторизовать растровый скан: %1").arg(pdfErr));
+        } else {
+            QImage rendered;
+            double effectiveDpi = static_cast<double>(qBound(150, req.rasterVectorizeDpi, 600));
+            {
+                QPdfDocument pdf;
+                if (pdf.load(req.pdfPath) != QPdfDocument::Error::None) {
+                    pdfErr = QStringLiteral("Не удалось открыть PDF через QtPdf для рендера скана.");
+                } else {
+                    const int pgIdx = req.pageNumber - 1;
+                    const QSizeF ptSize = pdf.pagePointSize(pgIdx);
+                    const double wPt = ptSize.width() > 1.0 ? ptSize.width() : (out.pageMm.width() / kMmPerPt);
+                    const double hPt = ptSize.height() > 1.0 ? ptSize.height() : (out.pageMm.height() / kMmPerPt);
+                    int pxW = qMax(64, qRound(wPt * effectiveDpi / 72.0));
+                    int pxH = qMax(64, qRound(hPt * effectiveDpi / 72.0));
+                    const int maxDim = qBound(512, req.rasterOptions.maxDimensionPx, 10000);
+                    if (pxW > maxDim || pxH > maxDim) {
+                        const double scale = static_cast<double>(maxDim) / static_cast<double>(qMax(pxW, pxH));
+                        pxW = qMax(64, qRound(pxW * scale));
+                        pxH = qMax(64, qRound(pxH * scale));
+                    }
+                    if (out.pageMm.width() > 1.0) {
+                        effectiveDpi = static_cast<double>(pxW) * 25.4 / out.pageMm.width();
+                    }
+                    rendered = pdf.render(pgIdx, QSize(pxW, pxH));
+                }
+            }
+            if (AiToolCancellation::isCancelled()) {
+                out.error = QStringLiteral("Векторизация растрового скана PDF остановлена пользователем.");
+                return false;
+            }
+            if (!rendered.isNull()) {
+                AiRasterVectorizeOptions ropts = req.rasterOptions;
+                ropts.dpi = effectiveDpi;
+                ropts.drawingScale = req.drawingScale;
+                ropts.enableOcr = req.includeText && req.rasterOptions.enableOcr;
+                if (!AiRasterToCadVectorizer::vectorizeImage(rendered, ropts, out.rasterVectorization)) {
+                    if (AiToolCancellation::isCancelled()) {
+                        out.error = out.rasterVectorization.error;
+                        return false;
+                    }
+                    out.limitations.append(QStringLiteral("Авто-векторизация скана завершилась с ошибкой: %1")
+                                               .arg(out.rasterVectorization.error));
+                } else if (out.rasterVectorization.hasGeometry()) {
+                    out.rasterVectorized = true;
+                    out.modelExtents = out.rasterVectorization.modelExtentsMm;
+                    if (out.textSource == QLatin1String("none") && !out.rasterVectorization.texts.isEmpty()) {
+                        out.textSource = QStringLiteral("raster_ocr");
+                    }
+                    for (const QString &lim : std::as_const(out.rasterVectorization.limitations)) {
+                        out.limitations.append(lim);
+                    }
+                } else {
+                    out.limitations.append(QStringLiteral("Авто-векторизация скана не обнаружила векторных примитивов на странице."));
+                }
+            } else {
+                out.limitations.append(pdfErr.isEmpty()
+                                           ? QStringLiteral("Не удалось отрендерить страницу скана PDF для векторизации.")
+                                           : pdfErr);
+            }
+        }
+    } else if (out.isRasterOnlyScan) {
         out.limitations.append(QStringLiteral("Страница является растровым сканом: векторных линий нет, для работы в CAD нужна векторизация или исходный чертёж."));
     }
     out.ok = true;
@@ -1942,6 +2030,9 @@ bool AiPdfVectorExtractor::extractPage(const AiPdfVectorRequest &req, AiPdfVecto
 
 bool AiPdfVectorExtractor::writeDxf(const AiPdfVectorPage &page, const QString &dxfPath, bool allowOverwrite, QString *errOut)
 {
+    if (page.ok && page.rasterVectorized) {
+        return AiRasterToCadVectorizer::writeDxf(page.rasterVectorization, dxfPath, allowOverwrite, errOut);
+    }
     auto fail = [&](const QString &m) {
         if (errOut) *errOut = m;
         return false;

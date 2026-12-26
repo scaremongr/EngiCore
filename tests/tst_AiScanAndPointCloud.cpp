@@ -6,15 +6,20 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPageLayout>
+#include <QPageSize>
 #include <QPainter>
+#include <QPdfWriter>
 #include <QPen>
 #include <QTemporaryDir>
 #include <QtMath>
 #include <QtTest/QtTest>
 #include <atomic>
 
+#include "AiCadOfficeEngine.h"
 #include "AiDwgEngine.h"
 #include "AiToolCancellation.h"
+#include "documents/AiPdfVectorExtractor.h"
 #include "documents/AiRasterToCadVectorizer.h"
 
 namespace {
@@ -66,6 +71,21 @@ bool hasLayerName(const QJsonObject &inspection, const char *layerName)
     return layerEntityCount(inspection, layerName) >= 0;
 }
 
+void writeRasterScanPdf(const QString &pdfPath, const QImage &scanImage, const QSizeF &sheetMm)
+{
+    QPdfWriter writer(pdfPath);
+    writer.setResolution(300);
+    const bool land = sheetMm.width() > sheetMm.height();
+    const QSizeF portrait = land ? sheetMm.transposed() : sheetMm;
+    writer.setPageLayout(QPageLayout(
+        QPageSize(portrait, QPageSize::Millimeter, QString(), QPageSize::ExactMatch),
+        land ? QPageLayout::Landscape : QPageLayout::Portrait,
+        QMarginsF(0, 0, 0, 0)));
+    QPainter p(&writer);
+    p.drawImage(QRectF(0, 0, writer.width(), writer.height()), scanImage);
+    p.end();
+}
+
 } // namespace
 
 class tst_AiScanAndPointCloud : public QObject
@@ -77,6 +97,7 @@ private slots:
     void testW5201InvalidInputOomGuardAndCancellation();
     void testW5202VectorizeSkewedFlangeWallsDashedArcsAndDwgCoreRoundtrip();
     void testW5202ReferenceSpanCalibrationAndOverwriteGuard();
+    void testW5203PdfRasterScanFallbackAndInspectPdfBooklet();
 };
 
 void tst_AiScanAndPointCloud::testW5201SauvolaUnevenLightingSpecklesDeskewOcrMaskAndSkeleton()
@@ -454,6 +475,165 @@ void tst_AiScanAndPointCloud::testW5202ReferenceSpanCalibrationAndOverwriteGuard
     QVERIFY(AiRasterToCadVectorizer::vectorizeImage(blank, opts, emptyVec));
     QVERIFY(!emptyVec.hasGeometry());
     QVERIFY(!AiRasterToCadVectorizer::writeDxf(emptyVec, tmpDir.filePath(QStringLiteral("empty.dxf")), true, &err));
+}
+
+void tst_AiScanAndPointCloud::testW5203PdfRasterScanFallbackAndInspectPdfBooklet()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+
+    // Build a 100x70 mm scanned PDF page containing a skewed 2.3 deg noisy raster engineering drawing:
+    // At 300 DPI, 100x70 mm is 1181x827 px (11.811 px/mm on paper). With 1:10 scale, 50mm on paper = 500mm in model.
+    const int w = 1181;
+    const int h = 827;
+    QImage scan(w, h, QImage::Format_Grayscale8);
+    scan.fill(248);
+    {
+        QPainter p(&scan);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.translate(w * 0.5, h * 0.5);
+        p.rotate(2.3);
+        p.translate(-w * 0.5, -h * 0.5);
+
+        // 50mm x 30mm on paper -> 590.5 x 354.3 px -> at 1:10 scale = 500 x 300 mm in model!
+        p.setPen(QPen(QColor(15, 15, 15), 7.0));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(QRectF(100.0, 120.0, 591.0, 354.0));
+
+        // Flange circles on the right: R = 10mm paper (118 px -> 100 mm model), inner R = 4.5mm (53 px -> 45 mm model)
+        p.setPen(QPen(QColor(15, 15, 15), 5.0));
+        p.drawEllipse(QPointF(920.0, 320.0), 118.0, 118.0);
+        p.setPen(QPen(QColor(15, 15, 15), 4.0));
+        p.drawEllipse(QPointF(920.0, 320.0), 53.0, 53.0);
+    }
+    for (int i = 0; i < 16; ++i) {
+        scan.setPixelColor(20 + (i * 17) % 40, 620 + (i * 19) % 100, QColor(0, 0, 0));
+    }
+
+    const QString scanPdfPath = tmpDir.filePath(QStringLiteral("scanned_sheet.pdf"));
+    writeRasterScanPdf(scanPdfPath, scan, QSizeF(100.0, 70.0));
+    QVERIFY(QFileInfo::exists(scanPdfPath));
+
+    // 1) Default strict mode (vectorizeRasterScans = false): detects scan, does NOT invent DXF
+    {
+        AiPdfVectorRequest req;
+        req.pdfPath = scanPdfPath;
+        req.pageNumber = 1;
+        req.drawingScale = 10.0;
+        req.vectorizeRasterScans = false;
+        AiPdfVectorPage page;
+        QVERIFY2(AiPdfVectorExtractor::extractPage(req, page), qPrintable(page.error));
+        QVERIFY(page.ok);
+        QVERIFY(page.isRasterOnlyScan);
+        QVERIFY(!page.rasterVectorized);
+        QVERIFY(page.entities.isEmpty());
+        QString writeErr;
+        QVERIFY(!AiPdfVectorExtractor::writeDxf(page, tmpDir.filePath(QStringLiteral("strict.dxf")), true, &writeErr));
+    }
+
+    // 2) Raster fallback enabled (vectorizeRasterScans = true) on AiPdfVectorExtractor
+    const QString fallbackDxf = tmpDir.filePath(QStringLiteral("scanned_fallback.dxf"));
+    {
+        AiPdfVectorRequest req;
+        req.pdfPath = scanPdfPath;
+        req.pageNumber = 1;
+        req.drawingScale = 10.0;
+        req.vectorizeRasterScans = true;
+        req.rasterVectorizeDpi = 300;
+        req.rasterOptions.customOcrCallback = [](const QImage &deskewed,
+                                                 QList<AiOcrTextBox> &boxesOut,
+                                                 QString &langOut,
+                                                 QString &errOut) -> bool {
+            Q_UNUSED(errOut)
+            langOut = QStringLiteral("rus");
+            AiOcrTextBox tb;
+            tb.text = QStringLiteral("Скан лист 1");
+            tb.pixelRect = QRectF(deskewed.width() * 0.1, deskewed.height() * 0.85, 180.0, 28.0);
+            boxesOut.append(tb);
+            return true;
+        };
+
+        AiPdfVectorPage page;
+        QVERIFY2(AiPdfVectorExtractor::extractPage(req, page), qPrintable(page.error));
+        QVERIFY(page.ok);
+        QVERIFY(page.isRasterOnlyScan);
+        QVERIFY(page.rasterVectorized);
+        QCOMPARE(page.textSource, QStringLiteral("raster_ocr"));
+
+        const QJsonObject stats = page.statsJson();
+        QVERIFY(stats.value(QStringLiteral("raster_vectorized")).toBool());
+        const QJsonObject rv = stats.value(QStringLiteral("raster_vectorization")).toObject();
+        QVERIFY2(std::fabs(rv.value(QStringLiteral("deskew_deg")).toDouble() - 2.3) <= 0.35,
+                 qPrintable(QString::fromUtf8(QJsonDocument(rv).toJson(QJsonDocument::Compact))));
+        QVERIFY(rv.value(QStringLiteral("lines")).toInt() >= 4);
+        QVERIFY(rv.value(QStringLiteral("circles")).toInt() >= 2);
+        QCOMPARE(rv.value(QStringLiteral("ocr_texts")).toInt(), 1);
+
+        QString writeErr;
+        QVERIFY2(AiPdfVectorExtractor::writeDxf(page, fallbackDxf, true, &writeErr), qPrintable(writeErr));
+        QVERIFY(QFileInfo::exists(fallbackDxf));
+
+        // Verify outer circle radius ~100 mm and thick rectangle perimeter ~1600 mm via AiDwgCore
+        bool foundR100 = false;
+        for (const AiRasterCadCircle &c : page.rasterVectorization.circles) {
+            if (std::fabs(c.radius - 100.0) <= 4.5) foundR100 = true;
+        }
+        QVERIFY2(foundR100, "Expected ~100 mm outer flange circle from 300 DPI PDF scan");
+
+        if (!AiDwgEngine::findDwgCoreExe().isEmpty()) {
+            const QJsonObject insp = inspectDxf(fallbackDxf);
+            QVERIFY2(insp.value(QStringLiteral("total_entities")).toInt() >= 6,
+                     qPrintable(QString::fromUtf8(QJsonDocument(insp).toJson(QJsonDocument::Compact))));
+            QVERIFY(extractEntityTypeCount(fallbackDxf, "Line") >= 4);
+            QVERIFY(extractEntityTypeCount(fallbackDxf, "Circle") >= 2);
+            const double thickLen = layerTotalLength(insp, "SCAN_THICK");
+            QVERIFY2(std::fabs(thickLen - 1600.0) <= 90.0,
+                     qPrintable(QStringLiteral("Expected SCAN_THICK ~1600 mm, got %1").arg(thickLen)));
+        }
+    }
+
+    // 3) End-to-end AiCadOfficeEngine::inspectPdfBooklet with vectorize_raster_scan=true
+    const QString bookletDxf = tmpDir.filePath(QStringLiteral("booklet_scan.dxf"));
+    {
+        const QJsonObject res = AiCadOfficeEngine::inspectPdfBooklet(QJsonObject{
+            {QStringLiteral("file_path"), scanPdfPath},
+            {QStringLiteral("export_dxf_path"), bookletDxf},
+            {QStringLiteral("export_page"), 1},
+            {QStringLiteral("drawing_scale"), QStringLiteral("1:10")},
+            {QStringLiteral("vectorize_raster_scan"), true},
+            {QStringLiteral("overwrite_dest"), true}
+        });
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(res).toJson(QJsonDocument::Compact))));
+        const QJsonObject body = res.value(QStringLiteral("result")).toObject();
+        const QJsonObject ve = body.value(QStringLiteral("vector_export")).toObject();
+        QVERIFY(ve.value(QStringLiteral("dxf_created")).toBool());
+        QVERIFY(ve.value(QStringLiteral("raster_vectorized")).toBool());
+        QVERIFY(ve.contains(QStringLiteral("raster_vectorization")));
+        QVERIFY(QFileInfo::exists(bookletDxf));
+    }
+
+    // 4) Direct JPG file vectorizeImageFile + missing file error handling
+    {
+        const QString jpgPath = tmpDir.filePath(QStringLiteral("direct_scan.jpg"));
+        QVERIFY(scan.save(jpgPath, "JPEG", 92));
+        const QString jpgDxf = tmpDir.filePath(QStringLiteral("direct_scan.dxf"));
+        AiRasterVectorizeOptions opts;
+        opts.dpi = 300.0;
+        opts.drawingScale = 10.0;
+        opts.enableOcr = false;
+        AiRasterVectorizeResult res;
+        QVERIFY2(AiRasterToCadVectorizer::vectorizeImageFile(jpgPath, jpgDxf, opts, res), qPrintable(res.error));
+        QVERIFY(QFileInfo::exists(jpgDxf));
+        QVERIFY(res.lines.size() >= 4);
+        QVERIFY(res.circles.size() >= 2);
+
+        // Missing file returns false with clear error
+        AiRasterVectorizeResult badRes;
+        QVERIFY(!AiRasterToCadVectorizer::vectorizeImageFile(tmpDir.filePath(QStringLiteral("nope.png")), jpgDxf, opts, badRes));
+        QVERIFY(!badRes.ok);
+        QVERIFY(!badRes.error.isEmpty());
+    }
 }
 
 QTEST_MAIN(tst_AiScanAndPointCloud)

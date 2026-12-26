@@ -2,6 +2,7 @@
 #define AIPDFVECTOREXTRACTOR_H
 
 #include "AiCore_global.h"
+#include "AiRasterToCadVectorizer.h"
 
 #include <QByteArray>
 #include <QJsonObject>
@@ -21,6 +22,9 @@ struct AICORE_EXPORT AiPdfVectorRequest
     double chordToleranceMm = 0.02;  // Largest curve deviation, measured on paper
     QString layerMode = QStringLiteral("kind"); // "kind" | "color" | "source" (PDF optional content)
     bool includeText = true;
+    bool vectorizeRasterScans = false; // Optional fallback: vectorize raster-only scan pages via AiRasterToCadVectorizer
+    int rasterVectorizeDpi = 300;    // Render DPI used when vectorizeRasterScans is true
+    AiRasterVectorizeOptions rasterOptions; // Optional tuning / OCR callback for raster fallback
 };
 
 struct AICORE_EXPORT AiPdfVectorEntity
@@ -54,7 +58,9 @@ struct AICORE_EXPORT AiPdfVectorPage
     int curvesFlattened = 0;
     int whiteFillsSkipped = 0;
     bool isRasterOnlyScan = false;
-    QString textSource;              // "content_stream" | "qpdf_text_layer" | "none"
+    bool rasterVectorized = false;
+    AiRasterVectorizeResult rasterVectorization;
+    QString textSource;              // "content_stream" | "qpdf_text_layer" | "raster_ocr" | "none"
     QList<AiPdfVectorEntity> entities;
     QRectF modelExtents;             // left/top are the minimum X/Y in model mm
     QStringList limitations;

@@ -413,6 +413,10 @@ QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
         vreq.pdfPath = filePath;
         vreq.pageNumber = args.value(QStringLiteral("export_page")).toInt(1);
         vreq.layerMode = args.value(QStringLiteral("dxf_layer_mode")).toString(QStringLiteral("kind"));
+        vreq.vectorizeRasterScans = args.value(QStringLiteral("vectorize_raster_scan")).toBool(false);
+        if (args.contains(QStringLiteral("raster_dpi"))) {
+            vreq.rasterVectorizeDpi = qBound(150, args.value(QStringLiteral("raster_dpi")).toInt(300), 600);
+        }
         const QJsonValue scale = args.value(QStringLiteral("drawing_scale"));
         const QString scaleText = scale.isDouble() ? QString::number(scale.toDouble()) : scale.toString();
         if (!scaleText.trimmed().isEmpty() && !AiPdfVectorExtractor::parseDrawingScale(scaleText, vreq.drawingScale)) {
@@ -425,7 +429,7 @@ QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
         AiPdfVectorPage vec;
         if (err.isEmpty() && !AiPdfVectorExtractor::extractPage(vreq, vec)) err = vec.error;
         bool written = false;
-        if (err.isEmpty() && !vec.entities.isEmpty()) {
+        if (err.isEmpty() && (!vec.entities.isEmpty() || vec.rasterVectorized)) {
             written = AiPdfVectorExtractor::writeDxf(vec, dxfPath, overwriteAllowed(args), &err);
         }
         if (!err.isEmpty()) {
