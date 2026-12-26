@@ -3,6 +3,9 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QPainter>
 #include <QPen>
 #include <QTemporaryDir>
@@ -10,8 +13,60 @@
 #include <QtTest/QtTest>
 #include <atomic>
 
+#include "AiDwgEngine.h"
 #include "AiToolCancellation.h"
 #include "documents/AiRasterToCadVectorizer.h"
+
+namespace {
+
+QJsonObject inspectDxf(const QString &dxfPath)
+{
+    const QJsonObject res = AiDwgEngine::inspectDwg(QJsonObject{
+        {QStringLiteral("file_path"), dxfPath},
+        {QStringLiteral("include_quantities"), true}
+    });
+    return res.value(QStringLiteral("ok")).toBool() ? res.value(QStringLiteral("result")).toObject() : res;
+}
+
+int extractEntityTypeCount(const QString &dxfPath, const char *typeName)
+{
+    const QJsonObject res = AiDwgEngine::extractDwgData(QJsonObject{
+        {QStringLiteral("file_path"), dxfPath},
+        {QStringLiteral("entity_types"), QJsonArray{QLatin1String(typeName)}},
+        {QStringLiteral("max_rows"), 500}
+    });
+    if (!res.value(QStringLiteral("ok")).toBool()) return -1;
+    return res.value(QStringLiteral("result")).toObject().value(QStringLiteral("row_count")).toInt();
+}
+
+int layerEntityCount(const QJsonObject &inspection, const char *layerName)
+{
+    for (const QJsonValue &v : inspection.value(QStringLiteral("layers")).toArray()) {
+        const QJsonObject obj = v.toObject();
+        if (obj.value(QStringLiteral("name")).toString() == QLatin1String(layerName)) {
+            return obj.value(QStringLiteral("entity_count")).toInt();
+        }
+    }
+    return -1;
+}
+
+double layerTotalLength(const QJsonObject &inspection, const char *layerName)
+{
+    for (const QJsonValue &v : inspection.value(QStringLiteral("layers")).toArray()) {
+        const QJsonObject obj = v.toObject();
+        if (obj.value(QStringLiteral("name")).toString() == QLatin1String(layerName)) {
+            return obj.value(QStringLiteral("total_length")).toDouble();
+        }
+    }
+    return -1.0;
+}
+
+bool hasLayerName(const QJsonObject &inspection, const char *layerName)
+{
+    return layerEntityCount(inspection, layerName) >= 0;
+}
+
+} // namespace
 
 class tst_AiScanAndPointCloud : public QObject
 {
@@ -20,16 +75,15 @@ class tst_AiScanAndPointCloud : public QObject
 private slots:
     void testW5201SauvolaUnevenLightingSpecklesDeskewOcrMaskAndSkeleton();
     void testW5201InvalidInputOomGuardAndCancellation();
+    void testW5202VectorizeSkewedFlangeWallsDashedArcsAndDwgCoreRoundtrip();
+    void testW5202ReferenceSpanCalibrationAndOverwriteGuard();
 };
 
 void tst_AiScanAndPointCloud::testW5201SauvolaUnevenLightingSpecklesDeskewOcrMaskAndSkeleton()
 {
-    // 1) Synthesize an unevenly lit, skewed (2.3 deg) drawing with thick/thin lines,
-    //    salt speckles, and a text region to be masked by OCR.
     const int w = 640;
     const int h = 480;
     QImage base(w, h, QImage::Format_Grayscale8);
-    // Uneven illumination gradient from bright top-left (248) to shadowed bottom-right (150)
     for (int y = 0; y < h; ++y) {
         uchar *row = base.scanLine(y);
         for (int x = 0; x < w; ++x) {
@@ -39,12 +93,11 @@ void tst_AiScanAndPointCloud::testW5201SauvolaUnevenLightingSpecklesDeskewOcrMas
         }
     }
 
-    // Draw rotated rectangle (thick 6px wall) + inner thin 2px line + text placeholder block
     {
         QPainter p(&base);
         p.setRenderHint(QPainter::Antialiasing, true);
         p.translate(w * 0.5, h * 0.5);
-        p.rotate(2.3); // clockwise 2.3 deg skew
+        p.rotate(2.3);
         p.translate(-w * 0.5, -h * 0.5);
 
         p.setPen(QPen(QColor(20, 20, 20), 6.0));
@@ -54,7 +107,6 @@ void tst_AiScanAndPointCloud::testW5201SauvolaUnevenLightingSpecklesDeskewOcrMas
         p.setPen(QPen(QColor(25, 25, 25), 2.0));
         p.drawLine(QPointF(100, 240), QPointF(540, 240));
 
-        // Synthetic glyph-like strokes inside an OCR area (160..280, 120..160)
         p.setPen(QPen(QColor(20, 20, 20), 2.0));
         for (int gx = 170; gx <= 260; gx += 15) {
             p.drawLine(QPointF(gx, 125), QPointF(gx, 152));
@@ -62,7 +114,6 @@ void tst_AiScanAndPointCloud::testW5201SauvolaUnevenLightingSpecklesDeskewOcrMas
         }
     }
 
-    // Inject 18 isolated 1..2 px salt-noise speckles
     for (int i = 0; i < 18; ++i) {
         const int sx = 20 + (i * 31) % 60;
         const int sy = 20 + (i * 23) % 60;
@@ -79,14 +130,12 @@ void tst_AiScanAndPointCloud::testW5201SauvolaUnevenLightingSpecklesDeskewOcrMas
     opts.maxDeskewDeg = 7.0;
     opts.deskewPrecisionDeg = 0.05;
     opts.enableOcr = true;
-    // Provide deterministic OCR callback locating the text box on the deskewed image
     opts.customOcrCallback = [](const QImage &deskewed,
                                 QList<AiOcrTextBox> &boxesOut,
                                 QString &langOut,
                                 QString &errOut) -> bool {
         Q_UNUSED(errOut)
         langOut = QStringLiteral("rus+eng");
-        // Since image expanded slightly on rotation, place box relative to image center
         const double ox = (deskewed.width() - 640.0) * 0.5;
         const double oy = (deskewed.height() - 480.0) * 0.5;
         AiOcrTextBox tb;
@@ -101,7 +150,6 @@ void tst_AiScanAndPointCloud::testW5201SauvolaUnevenLightingSpecklesDeskewOcrMas
     QVERIFY2(AiRasterToCadVectorizer::preprocessImage(base, opts, prep), qPrintable(prep.error));
     QVERIFY(prep.ok);
 
-    // Deskew accuracy within 0.25 deg of 2.3 deg
     QVERIFY2(std::fabs(prep.detectedDeskewDeg - 2.3) <= 0.25,
              qPrintable(QStringLiteral("Expected deskew ~2.3 deg, got %1").arg(prep.detectedDeskewDeg)));
     QVERIFY2(prep.specklesRemoved >= 10,
@@ -110,7 +158,6 @@ void tst_AiScanAndPointCloud::testW5201SauvolaUnevenLightingSpecklesDeskewOcrMas
     QCOMPARE(prep.ocrBoxes.size(), 1);
     QCOMPARE(prep.ocrLanguage, QStringLiteral("rus+eng"));
 
-    // Verify OCR box region is cleared in binaryMask & skeletonMask
     const QRectF ocrRect = prep.ocrBoxes.first().pixelRect;
     int inkInsideOcr = 0;
     for (int y = static_cast<int>(ocrRect.top()) + 2; y <= static_cast<int>(ocrRect.bottom()) - 2; ++y) {
@@ -122,7 +169,6 @@ void tst_AiScanAndPointCloud::testW5201SauvolaUnevenLightingSpecklesDeskewOcrMas
     }
     QCOMPARE(inkInsideOcr, 0);
 
-    // Verify skeleton thinned significantly compared to raw thick walls and preserves thickness distinction
     int maskFg = 0;
     float maxThick = 0.0f;
     for (std::size_t i = 0; i < prep.binaryMask.size(); ++i) {
@@ -141,12 +187,10 @@ void tst_AiScanAndPointCloud::testW5201InvalidInputOomGuardAndCancellation()
     AiRasterVectorizeOptions opts;
     AiRasterPreprocessResult prep;
 
-    // 1) Null image must fail cleanly
     QVERIFY(!AiRasterToCadVectorizer::preprocessImage(QImage(), opts, prep));
     QVERIFY(!prep.ok);
     QVERIFY(!prep.error.isEmpty());
 
-    // 2) Invalid dpi/scale
     QImage small(64, 64, QImage::Format_Grayscale8);
     small.fill(255);
     AiRasterVectorizeOptions badOpts = opts;
@@ -154,7 +198,6 @@ void tst_AiScanAndPointCloud::testW5201InvalidInputOomGuardAndCancellation()
     QVERIFY(!AiRasterToCadVectorizer::preprocessImage(small, badOpts, prep));
     QVERIFY(!prep.error.isEmpty());
 
-    // 3) OOM guard downscale adjusts effectiveDpi proportionally
     QImage big(800, 400, QImage::Format_Grayscale8);
     big.fill(255);
     {
@@ -172,12 +215,245 @@ void tst_AiScanAndPointCloud::testW5201InvalidInputOomGuardAndCancellation()
     QVERIFY(std::fabs(prep.effectiveDpi - 150.0) < 1.0);
     QVERIFY(!prep.limitations.isEmpty());
 
-    // 4) Cancellation via AiToolCancellation
     std::atomic_bool cancelled{true};
     AiToolCancelScope scope(&cancelled);
     QVERIFY(!AiRasterToCadVectorizer::preprocessImage(big, opts, prep));
     QVERIFY(!prep.ok);
     QVERIFY(prep.error.contains(QStringLiteral("остановлена")));
+}
+
+void tst_AiScanAndPointCloud::testW5202VectorizeSkewedFlangeWallsDashedArcsAndDwgCoreRoundtrip()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+
+    // 1000 x 700 px at 254 DPI (10 px = 1 mm on paper), drawingScale = 10 -> 1 px = 1 mm in model!
+    const int w = 1000;
+    const int h = 700;
+    QImage scan(w, h, QImage::Format_Grayscale8);
+    scan.fill(246);
+
+    {
+        QPainter p(&scan);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.translate(w * 0.5, h * 0.5);
+        p.rotate(2.3);
+        p.translate(-w * 0.5, -h * 0.5);
+
+        // Thick outer wall rectangle: 500 x 300 px -> 500 x 300 mm
+        p.setPen(QPen(QColor(15, 15, 15), 6.0));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(QRectF(80, 80, 500, 300));
+
+        // Thin inner horizontal dimension/partition line
+        p.setPen(QPen(QColor(20, 20, 20), 2.0));
+        p.drawLine(QPointF(80, 230), QPointF(580, 230));
+
+        // Regular dashed axis line below the rectangle (6 dashes of 28 px with 16 px gaps)
+        p.setPen(QPen(QColor(20, 20, 20), 2.0));
+        for (int i = 0; i < 6; ++i) {
+            const double x0 = 100.0 + i * 44.0;
+            p.drawLine(QPointF(x0, 440.0), QPointF(x0 + 28.0, 440.0));
+        }
+
+        // Flange assembly on the right: outer circle R=90 px, inner bore R=38 px, plus 4 bolt holes R=12 px
+        p.setPen(QPen(QColor(15, 15, 15), 4.0));
+        p.drawEllipse(QPointF(770.0, 260.0), 90.0, 90.0);
+        p.setPen(QPen(QColor(15, 15, 15), 3.0));
+        p.drawEllipse(QPointF(770.0, 260.0), 38.0, 38.0);
+        p.setPen(QPen(QColor(20, 20, 20), 2.0));
+        p.drawEllipse(QPointF(770.0 + 64.0, 260.0), 12.0, 12.0);
+        p.drawEllipse(QPointF(770.0 - 64.0, 260.0), 12.0, 12.0);
+
+        // Partial 120-degree arc at bottom-right (R=70 px)
+        p.setPen(QPen(QColor(20, 20, 20), 3.0));
+        p.drawArc(QRectF(700.0, 440.0, 140.0, 140.0), 20 * 16, 120 * 16);
+    }
+
+    // Add salt noise
+    for (int i = 0; i < 20; ++i) {
+        scan.setPixelColor(15 + (i * 19) % 45, 500 + (i * 17) % 120, QColor(0, 0, 0));
+    }
+
+    const QString pngPath = tmpDir.filePath(QStringLiteral("flange_scan.png"));
+    QVERIFY(scan.save(pngPath, "PNG"));
+    const QString dxfPath = tmpDir.filePath(QStringLiteral("flange_scan.dxf"));
+
+    AiRasterVectorizeOptions opts;
+    opts.dpi = 254.0;
+    opts.drawingScale = 10.0; // 25.4 / 254 * 10 = 1.0 mm/px
+    opts.enableDeskew = true;
+    opts.enableSpeckleRemoval = true;
+    opts.enableOcr = true;
+    opts.customOcrCallback = [](const QImage &deskewed,
+                                QList<AiOcrTextBox> &boxesOut,
+                                QString &langOut,
+                                QString &errOut) -> bool {
+        Q_UNUSED(errOut)
+        langOut = QStringLiteral("rus+eng");
+        AiOcrTextBox tb;
+        tb.text = QStringLiteral("Фланец Ду100");
+        tb.pixelRect = QRectF(deskewed.width() * 0.1, deskewed.height() * 0.85, 160.0, 26.0);
+        boxesOut.append(tb);
+        return true;
+    };
+
+    AiRasterVectorizeResult vec;
+    QVERIFY2(AiRasterToCadVectorizer::vectorizeImageFile(pngPath, dxfPath, opts, vec), qPrintable(vec.error));
+    QVERIFY(vec.ok);
+    QVERIFY(QFileInfo::exists(dxfPath));
+
+    QVERIFY2(std::fabs(vec.detectedDeskewDeg - 2.3) <= 0.3,
+             qPrintable(QStringLiteral("deskew_deg=%1").arg(vec.detectedDeskewDeg)));
+    QVERIFY2(vec.lines.size() >= 5,
+             qPrintable(QStringLiteral("Expected >=5 lines, got %1").arg(vec.lines.size())));
+    QVERIFY2(vec.circles.size() >= 3,
+             qPrintable(QStringLiteral("Expected >=3 circles (outer+inner+bolts), got %1").arg(vec.circles.size())));
+    QVERIFY2(vec.arcs.size() >= 1,
+             qPrintable(QStringLiteral("Expected >=1 arc, got %1").arg(vec.arcs.size())));
+    QVERIFY2(vec.dashedChainsDetected >= 1,
+             qPrintable(QStringLiteral("Expected >=1 dashed chain, got %1").arg(vec.dashedChainsDetected)));
+    QCOMPARE(vec.texts.size(), 1);
+
+    // Check outer flange circle radius (~90 mm) and inner bore radius (~38 mm)
+    bool foundOuterFlange = false;
+    bool foundInnerBore = false;
+    for (const AiRasterCadCircle &c : vec.circles) {
+        if (std::fabs(c.radius - 90.0) <= 3.5) foundOuterFlange = true;
+        if (std::fabs(c.radius - 38.0) <= 3.0) foundInnerBore = true;
+    }
+    QVERIFY2(foundOuterFlange, "Outer flange circle R=90mm not found within 3.5mm tolerance");
+    QVERIFY2(foundInnerBore, "Inner bore circle R=38mm not found within 3.0mm tolerance");
+
+    // Check thick outer wall horizontal ~500 mm and vertical ~300 mm on SCAN_THICK
+    bool foundThick500 = false;
+    bool foundThick300 = false;
+    bool foundThin = false;
+    bool foundDashed = false;
+    for (const AiRasterCadLine &l : vec.lines) {
+        const double len = std::hypot(l.p2.x() - l.p1.x(), l.p2.y() - l.p1.y());
+        if (l.layer == QLatin1String("SCAN_THICK")) {
+            if (std::fabs(len - 500.0) <= 12.0) foundThick500 = true;
+            if (std::fabs(len - 300.0) <= 12.0) foundThick300 = true;
+        } else if (l.layer == QLatin1String("SCAN_THIN")) {
+            foundThin = true;
+        } else if (l.layer == QLatin1String("SCAN_DASHED")) {
+            foundDashed = true;
+        }
+    }
+    QVERIFY2(foundThick500, "Expected ~500mm thick wall line on SCAN_THICK");
+    QVERIFY2(foundThick300, "Expected ~300mm thick wall line on SCAN_THICK");
+    QVERIFY2(foundThin, "Expected thin line on SCAN_THIN");
+    QVERIFY2(foundDashed, "Expected dashed line on SCAN_DASHED");
+
+    // Verify DXF opens cleanly in AiDwgCore and preserves CIRCLE, ARC, LINE, UTF-8 TEXT, layers, and editability!
+    if (!AiDwgEngine::findDwgCoreExe().isEmpty()) {
+        const QJsonObject insp = inspectDxf(dxfPath);
+        QVERIFY2(!insp.contains(QStringLiteral("error")) && insp.value(QStringLiteral("total_entities")).toInt() > 0,
+                 qPrintable(QString::fromUtf8(QJsonDocument(insp).toJson(QJsonDocument::Compact))));
+        QCOMPARE(insp.value(QStringLiteral("dwg_version")).toString(), QStringLiteral("AC1021"));
+        QVERIFY2(extractEntityTypeCount(dxfPath, "Line") >= 5,
+                 qPrintable(QStringLiteral("AiDwgCore Line count=%1").arg(extractEntityTypeCount(dxfPath, "Line"))));
+        QVERIFY2(extractEntityTypeCount(dxfPath, "Circle") >= 3,
+                 qPrintable(QStringLiteral("AiDwgCore Circle count=%1").arg(extractEntityTypeCount(dxfPath, "Circle"))));
+        QVERIFY2(extractEntityTypeCount(dxfPath, "Arc") >= 1,
+                 qPrintable(QStringLiteral("AiDwgCore Arc count=%1").arg(extractEntityTypeCount(dxfPath, "Arc"))));
+        QVERIFY(layerEntityCount(insp, "SCAN_THICK") >= 4);
+        QVERIFY(layerEntityCount(insp, "SCAN_CIRCLES") >= 4);
+        QVERIFY(layerEntityCount(insp, "SCAN_DASHED") >= 1);
+        QVERIFY(layerEntityCount(insp, "SCAN_TEXT") == 1);
+        // Perimeter of 500x300 thick wall = 1600 mm
+        const double thickLen = layerTotalLength(insp, "SCAN_THICK");
+        QStringList lineDbg;
+        for (const auto &l : vec.lines) {
+            lineDbg << QStringLiteral("%1:(%2,%3)->(%4,%5)len=%6:th=%7")
+                           .arg(l.layer)
+                           .arg(l.p1.x(), 0, 'f', 0).arg(l.p1.y(), 0, 'f', 0)
+                           .arg(l.p2.x(), 0, 'f', 0).arg(l.p2.y(), 0, 'f', 0)
+                           .arg(std::hypot(l.p2.x()-l.p1.x(), l.p2.y()-l.p1.y()), 0, 'f', 1)
+                           .arg(l.thicknessPx, 0, 'f', 2);
+        }
+        QVERIFY2(std::fabs(thickLen - 1600.0) <= 60.0,
+                 qPrintable(QStringLiteral("Expected SCAN_THICK total_length ~1600 mm, got %1; lines=[%2]").arg(thickLen).arg(lineDbg.join(QStringLiteral(", ")))));
+        // Verify UTF-8 Cyrillic OCR text survived roundtrip
+        bool foundCyrillic = false;
+        for (const QJsonValue &tv : insp.value(QStringLiteral("texts")).toArray()) {
+            if (tv.toObject().value(QStringLiteral("text")).toString().contains(QStringLiteral("Фланец Ду100"))) {
+                foundCyrillic = true;
+            }
+        }
+        QVERIFY2(foundCyrillic, "Cyrillic OCR text 'Фланец Ду100' missing in AiDwgCore inspection");
+
+        // Verify editability via modifyDwgGeometry (add entity to our AC1021 DXF)
+        const QString editedDxf = tmpDir.filePath(QStringLiteral("flange_edited.dxf"));
+        const QJsonObject modRes = AiDwgEngine::modifyDwgGeometry(QJsonObject{
+            {QStringLiteral("file_path"), dxfPath},
+            {QStringLiteral("output_path"), editedDxf},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("operations"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("action"), QStringLiteral("add")},
+                    {QStringLiteral("entities"), QJsonArray{
+                        QJsonObject{
+                            {QStringLiteral("type"), QStringLiteral("line")},
+                            {QStringLiteral("layer"), QStringLiteral("SCAN_THIN")},
+                            {QStringLiteral("x1"), 0.0}, {QStringLiteral("y1"), 0.0},
+                            {QStringLiteral("x2"), 100.0}, {QStringLiteral("y2"), 0.0}
+                        }
+                    }}
+                }
+            }}
+        });
+        QVERIFY2(modRes.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(modRes).toJson(QJsonDocument::Compact))));
+        QVERIFY(QFileInfo::exists(editedDxf));
+    }
+}
+
+void tst_AiScanAndPointCloud::testW5202ReferenceSpanCalibrationAndOverwriteGuard()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+
+    QImage img(400, 260, QImage::Format_Grayscale8);
+    img.fill(255);
+    {
+        QPainter p(&img);
+        p.setPen(QPen(Qt::black, 4));
+        p.drawRect(50, 50, 200, 100); // 200 x 100 px
+    }
+
+    // Calibrate: 200 px == 6000 mm -> expect 6000 x 3000 mm rectangle!
+    AiRasterVectorizeOptions opts;
+    opts.enableOcr = false;
+    opts.enableDeskew = false;
+    opts.referenceSpanPx = 200.0;
+    opts.referenceLengthMm = 6000.0;
+
+    AiRasterVectorizeResult vec;
+    QVERIFY2(AiRasterToCadVectorizer::vectorizeImage(img, opts, vec), qPrintable(vec.error));
+    QVERIFY(std::fabs(vec.mmPerPixel - 30.0) < 0.01);
+    QVERIFY2(std::fabs(vec.modelExtentsMm.width() - 6000.0) <= 180.0,
+             qPrintable(QStringLiteral("width=%1").arg(vec.modelExtentsMm.width())));
+    QVERIFY2(std::fabs(vec.modelExtentsMm.height() - 3000.0) <= 180.0,
+             qPrintable(QStringLiteral("height=%1").arg(vec.modelExtentsMm.height())));
+
+    const QString outDxf = tmpDir.filePath(QStringLiteral("cal.dxf"));
+    QString err;
+    QVERIFY2(AiRasterToCadVectorizer::writeDxf(vec, outDxf, false, &err), qPrintable(err));
+    QVERIFY(QFileInfo::exists(outDxf));
+
+    // Second write with allowOverwrite=false must refuse without clobbering
+    QVERIFY(!AiRasterToCadVectorizer::writeDxf(vec, outDxf, false, &err));
+    QVERIFY(!err.isEmpty());
+
+    // Blank image fails cleanly when writing DXF
+    QImage blank(128, 128, QImage::Format_Grayscale8);
+    blank.fill(255);
+    AiRasterVectorizeResult emptyVec;
+    QVERIFY(AiRasterToCadVectorizer::vectorizeImage(blank, opts, emptyVec));
+    QVERIFY(!emptyVec.hasGeometry());
+    QVERIFY(!AiRasterToCadVectorizer::writeDxf(emptyVec, tmpDir.filePath(QStringLiteral("empty.dxf")), true, &err));
 }
 
 QTEST_MAIN(tst_AiScanAndPointCloud)

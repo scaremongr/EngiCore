@@ -54,7 +54,7 @@ struct AICORE_EXPORT AiRasterVectorizeOptions
     double angleSnapTolDeg = 2.5;
     bool snapJunctions = true;
     double junctionSnapDistPx = 6.0;
-    double thickLineThresholdPx = 3.2; // >= threshold -> SCAN_THICK, else SCAN_THIN
+    double thickLineThresholdPx = 4.2; // >= threshold -> SCAN_THICK, else SCAN_THIN
 
     // Scale calibration to model millimetres
     double dpi = 300.0;               // Used if referenceSpanPx <= 0
