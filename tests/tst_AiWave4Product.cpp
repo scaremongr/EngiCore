@@ -11,6 +11,7 @@
 #include "documents/AiWordReviewEngine.h"
 #include "documents/AiWordStructureEditor.h"
 #include "documents/AiWordVisualPreviewEngine.h"
+#include "AiDwgEngine.h"
 #include "AiLlmClient.h"
 #include "AiTestFixtures.h"
 #include "artifacts/AiDraftTransaction.h"
@@ -39,7 +40,10 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPageLayout>
+#include <QPageSize>
 #include <QPainter>
+#include <QPdfWriter>
 #include <QPen>
 #include <QScopeGuard>
 #include <QTemporaryDir>
@@ -167,6 +171,7 @@ private slots:
     void testS203ExternalEdmsToolProviderAutoGroupNormalizationTypoAndGuide();
     void testS204NativeOfficeRendererDocxAndXlsxWithoutExternalEditors();
     void testS205WordIndustrialTableColumnsMergeImageAndOmml();
+    void testW501To03Wave4EnginesExecuteToolAutonomousPlanStagingAndBoundary();
 #ifdef AICORE_HAS_UI
     void testS201LiveChatDefaultCoreRunnerDelegateQuotaAndHonesty();
     void testS202PlanStagingConsolidationLocalAndEdmsHostProvider();
@@ -1087,6 +1092,440 @@ void tst_AiWave4Product::testS205WordIndustrialTableColumnsMergeImageAndOmml()
     QVERIFY(renderRes.tablesRendered >= 1);
     QVERIFY(renderRes.imagesRendered >= 1);
     QVERIFY(renderRes.formulasRendered >= 1);
+}
+
+void tst_AiWave4Product::testW501To03Wave4EnginesExecuteToolAutonomousPlanStagingAndBoundary()
+{
+    AiHostRegistry::setHost(nullptr);
+    AiAgentService svc;
+
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString wsDir = tmp.filePath(QStringLiteral("ws_w5"));
+    const QString outsideDir = tmp.filePath(QStringLiteral("outside_w5"));
+    const QString sbDir = tmp.filePath(QStringLiteral("sb_w5"));
+    QVERIFY(QDir().mkpath(wsDir));
+    QVERIFY(QDir().mkpath(outsideDir));
+    QVERIFY(QDir().mkpath(sbDir));
+
+    // Helper: create a clean vector PDF with crisp geometric lines & text
+    auto writeVectorPdf = [](const QString &path, const QString &sheetCode, const QString &label, bool shiftedExtraBox) -> bool {
+        QPdfWriter writer(path);
+        writer.setResolution(150);
+        writer.setPageLayout(QPageLayout(QPageSize(QPageSize::A4), QPageLayout::Landscape, QMarginsF(0, 0, 0, 0)));
+        QPainter p(&writer);
+        if (!p.isActive()) return false;
+        p.setPen(QPen(Qt::black, 4));
+        p.drawRect(120, 120, 1200, 750);
+        p.drawLine(120, 480, 1320, 480);
+        p.drawLine(720, 120, 720, 870);
+        if (shiftedExtraBox) {
+            p.setPen(QPen(Qt::darkRed, 6));
+            p.drawRect(820, 220, 320, 200);
+        }
+        QFont f(QStringLiteral("DejaVu Sans"), 14);
+        p.setFont(f);
+        p.setPen(Qt::black);
+        p.drawText(160, 200, label);
+        p.drawText(1020, 820, sheetCode);
+        p.end();
+        return QFileInfo::exists(path) && QFileInfo(path).size() > 500;
+    };
+
+    const QString rev1Pdf = QDir(wsDir).filePath(QStringLiteral("drawing_rev1.pdf"));
+    const QString rev2Pdf = QDir(wsDir).filePath(QStringLiteral("drawing_rev2.pdf"));
+    const QString outsidePdf = QDir(outsideDir).filePath(QStringLiteral("outside.pdf"));
+    QVERIFY(writeVectorPdf(rev1Pdf, QStringLiteral("AR-01"), QStringLiteral("Floor Plan Rev 1 — Corridor 3000 mm"), false));
+    QVERIFY(writeVectorPdf(rev2Pdf, QStringLiteral("AR-01"), QStringLiteral("Floor Plan Rev 2 — Corridor 3400 mm"), true));
+    QVERIFY(writeVectorPdf(outsidePdf, QStringLiteral("OUT-01"), QStringLiteral("Outside PDF"), false));
+
+    // Build Autonomous execution context with strict AiFileBoundaryPolicy
+    AiToolExecutionContext autoCtx = AiToolExecutionContext::makeInteractiveChat(2 /*Autonomous*/, {wsDir}, false);
+    autoCtx.fileBoundary.enforceBoundaries = true;
+    autoCtx.fileBoundary.blockNetworkPaths = true;
+    autoCtx.fileBoundary.allowedReadRoots = {wsDir};
+    autoCtx.fileBoundary.allowedWriteRoots = {wsDir};
+    autoCtx.fileBoundary.workspaceOutputRoot = wsDir;
+    autoCtx.fileBoundary.tempWorkingRoot = sbDir;
+    autoCtx.fileBoundary.allowTempReads = true;
+    autoCtx.fileBoundary.allowTempWrites = true;
+
+    AiWorkspaceOverlay stagingOverlay;
+    stagingOverlay.configure(AiWorkspaceOverlayMode::PlanStaging, {wsDir}, sbDir);
+    AiToolExecutionContext planBaseCtx = AiToolExecutionContext::makeInteractiveChat(0 /*PlanStaging*/, {wsDir}, false);
+
+    // ------------------------------------------------------------------
+    // 1. Canonical showcase & readOnly / unknown-args / boundary checks
+    // ------------------------------------------------------------------
+    {
+        bool inspectPdfVisible = false;
+        for (const QJsonValue &v : svc.openAiToolDefinitionsForProfile(false, QStringLiteral("UNIVERSAL"), AiToolScope::All)) {
+            if (v.toObject().value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString() == QLatin1String("inspect_pdf_booklet")) {
+                inspectPdfVisible = true;
+                break;
+            }
+        }
+        QVERIFY2(inspectPdfVisible, "inspect_pdf_booklet must be a canonical visible tool in UNIVERSAL & RU_GOST");
+
+        // isReadOnlyToolCall must distinguish read vs write invocations of inspect_pdf_booklet
+        QVERIFY(svc.isReadOnlyToolCall(QStringLiteral("inspect_pdf_booklet"),
+                                       QJsonObject{{QStringLiteral("file_path"), rev2Pdf}}));
+        QVERIFY(svc.isReadOnlyToolCall(QStringLiteral("inspect_pdf_booklet"),
+                                       QJsonObject{{QStringLiteral("file_path"), rev2Pdf},
+                                                   {QStringLiteral("compare_with_path"), rev1Pdf}}));
+        QVERIFY(!svc.isReadOnlyToolCall(QStringLiteral("inspect_pdf_booklet"),
+                                        QJsonObject{{QStringLiteral("file_path"), rev2Pdf},
+                                                    {QStringLiteral("export_dxf_path"), QDir(wsDir).filePath(QStringLiteral("x.dxf"))}}));
+        QVERIFY(!svc.isReadOnlyToolCall(QStringLiteral("inspect_pdf_booklet"),
+                                        QJsonObject{{QStringLiteral("file_path"), rev2Pdf},
+                                                    {QStringLiteral("compare_with_path"), rev1Pdf},
+                                                    {QStringLiteral("output_diff_pdf"), QDir(wsDir).filePath(QStringLiteral("d.pdf"))}}));
+
+        // Alias normalization + unknown-args validation
+        const QJsonObject normDxf = AiAgentService::normalizeToolArguments(
+            QStringLiteral("inspect_pdf_booklet"),
+            QJsonObject{
+                {QStringLiteral("file_path"), rev2Pdf},
+                {QStringLiteral("output_path"), QDir(wsDir).filePath(QStringLiteral("alias_out.dxf"))},
+                {QStringLiteral("scale"), QStringLiteral("1:100")},
+                {QStringLiteral("page"), 1}
+            });
+        QCOMPARE(normDxf.value(QStringLiteral("export_dxf_path")).toString(), QDir(wsDir).filePath(QStringLiteral("alias_out.dxf")));
+        QCOMPARE(normDxf.value(QStringLiteral("drawing_scale")).toString(), QStringLiteral("1:100"));
+        QCOMPARE(normDxf.value(QStringLiteral("export_page")).toInt(), 1);
+        QVERIFY2(AiAgentService::validateTopLevelArguments(QStringLiteral("inspect_pdf_booklet"), normDxf).ok,
+                 qPrintable(AiAgentService::validateTopLevelArguments(QStringLiteral("inspect_pdf_booklet"), normDxf).error));
+
+        const QJsonObject normDiff = AiAgentService::normalizeToolArguments(
+            QStringLiteral("inspect_pdf_booklet"),
+            QJsonObject{
+                {QStringLiteral("file_path_old"), rev1Pdf},
+                {QStringLiteral("file_path_new"), rev2Pdf},
+                {QStringLiteral("output_path"), QDir(wsDir).filePath(QStringLiteral("alias_diff.pdf"))}
+            });
+        QCOMPARE(normDiff.value(QStringLiteral("compare_with_path")).toString(), rev1Pdf);
+        QCOMPARE(normDiff.value(QStringLiteral("file_path")).toString(), rev2Pdf);
+        QCOMPARE(normDiff.value(QStringLiteral("output_diff_pdf")).toString(), QDir(wsDir).filePath(QStringLiteral("alias_diff.pdf")));
+        QVERIFY2(AiAgentService::validateTopLevelArguments(QStringLiteral("inspect_pdf_booklet"), normDiff).ok,
+                 qPrintable(AiAgentService::validateTopLevelArguments(QStringLiteral("inspect_pdf_booklet"), normDiff).error));
+
+        // Unknown-args validation for Wave-4 front-matter, slicer, twin & DWG auto_zoom_issues
+        QVERIFY(AiAgentService::validateTopLevelArguments(QStringLiteral("assemble_expertise_booklet"), QJsonObject{
+            {QStringLiteral("title_page"), true}, {QStringLiteral("table_of_contents"), true},
+            {QStringLiteral("stamp_page_numbers"), true}, {QStringLiteral("page_number_corner"), QStringLiteral("top_right")},
+            {QStringLiteral("standards_profile"), QStringLiteral("RU_GOST")}, {QStringLiteral("organization"), QStringLiteral("EngiCore")}
+        }).ok);
+        QVERIFY(AiAgentService::validateTopLevelArguments(QStringLiteral("audit_dwg"), QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("a.dwg")}, {QStringLiteral("deep"), true},
+            {QStringLiteral("auto_zoom_issues"), true}
+        }).ok);
+        QVERIFY(AiAgentService::validateTopLevelArguments(QStringLiteral("slice_ifc_to_dwg"), QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("a.ifc")},
+            {QStringLiteral("title_block_mass_text"), QStringLiteral("4,25 кг")},
+            {QStringLiteral("title_block_material"), QStringLiteral("Сталь 45")},
+            {QStringLiteral("title_block_form"), 1}
+        }).ok);
+        QVERIFY(AiAgentService::validateTopLevelArguments(QStringLiteral("build_ifc_from_twin"), QJsonObject{
+            {QStringLiteral("file_path"), QStringLiteral("twin.json")},
+            {QStringLiteral("author"), QStringLiteral("Engineer")},
+            {QStringLiteral("organization"), QStringLiteral("EngiCore")}
+        }).ok);
+
+        // File-boundary policy denies out-of-workspace compare_with_path, export_dxf_path, output_diff_pdf
+        const QJsonObject denyCompare = svc.executeTool(
+            QStringLiteral("inspect_pdf_booklet"),
+            QJsonObject{{QStringLiteral("file_path"), rev2Pdf}, {QStringLiteral("compare_with_path"), outsidePdf}},
+            autoCtx);
+        QVERIFY2(!denyCompare.value(QStringLiteral("ok")).toBool(true) && denyCompare.value(QStringLiteral("denied")).toBool(false),
+                 "compare_with_path outside workspace must be denied by AiFileBoundaryPolicy");
+
+        const QJsonObject denyDxf = svc.executeTool(
+            QStringLiteral("inspect_pdf_booklet"),
+            QJsonObject{{QStringLiteral("file_path"), rev2Pdf},
+                        {QStringLiteral("export_dxf_path"), QDir(outsideDir).filePath(QStringLiteral("escape.dxf"))}},
+            autoCtx);
+        QVERIFY2(!denyDxf.value(QStringLiteral("ok")).toBool(true) && denyDxf.value(QStringLiteral("denied")).toBool(false),
+                 "export_dxf_path outside workspace must be denied by AiFileBoundaryPolicy");
+
+        const QJsonObject denyDiff = svc.executeTool(
+            QStringLiteral("inspect_pdf_booklet"),
+            QJsonObject{{QStringLiteral("file_path"), rev2Pdf},
+                        {QStringLiteral("compare_with_path"), rev1Pdf},
+                        {QStringLiteral("output_diff_pdf"), QDir(outsideDir).filePath(QStringLiteral("escape_diff.pdf"))}},
+            autoCtx);
+        QVERIFY2(!denyDiff.value(QStringLiteral("ok")).toBool(true) && denyDiff.value(QStringLiteral("denied")).toBool(false),
+                 "output_diff_pdf outside workspace must be denied by AiFileBoundaryPolicy");
+    }
+
+    // ------------------------------------------------------------------
+    // 2. inspect_pdf_booklet PDF -> DXF (PlanStaging & Autonomous)
+    // ------------------------------------------------------------------
+    {
+        const QString stagedDxfTarget = QDir(wsDir).filePath(QStringLiteral("staged_plan.dxf"));
+        const QJsonObject dxfArgs{
+            {QStringLiteral("file_path"), rev2Pdf},
+            {QStringLiteral("export_dxf_path"), stagedDxfTarget},
+            {QStringLiteral("export_page"), 1},
+            {QStringLiteral("drawing_scale"), QStringLiteral("1:100")},
+            {QStringLiteral("dxf_layer_mode"), QStringLiteral("kind")}
+        };
+        QVERIFY2(AiAgentService::validateTopLevelArguments(QStringLiteral("inspect_pdf_booklet"), dxfArgs).ok,
+                 qPrintable(AiAgentService::validateTopLevelArguments(QStringLiteral("inspect_pdf_booklet"), dxfArgs).error));
+
+        const QJsonObject stageRes = stagingOverlay.executeTool(svc, QStringLiteral("inspect_pdf_booklet"), dxfArgs, planBaseCtx);
+        QVERIFY2(stageRes.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(stageRes).toJson(QJsonDocument::Compact))));
+        QVERIFY2(!QFileInfo::exists(stagedDxfTarget), "PlanStaging must not write DXF directly into workspace before apply");
+        QVERIFY2(stagingOverlay.hasDraft(stagedDxfTarget), "PlanStaging must register staged DXF draft");
+        QString applyErr;
+        QVERIFY2(stagingOverlay.applyTargetToDisk(stagedDxfTarget, &applyErr), qPrintable(applyErr));
+        QVERIFY2(QFileInfo::exists(stagedDxfTarget) && QFileInfo(stagedDxfTarget).size() > 200,
+                 "Applied DXF must exist on disk");
+
+        const QString autoDxfTarget = QDir(wsDir).filePath(QStringLiteral("auto_plan.dxf"));
+        const QJsonObject autoDxfArgs{
+            {QStringLiteral("file_path"), rev2Pdf},
+            {QStringLiteral("export_dxf_path"), autoDxfTarget},
+            {QStringLiteral("drawing_scale"), QStringLiteral("1:50")}
+        };
+        const QJsonObject autoRes = svc.executeTool(QStringLiteral("inspect_pdf_booklet"), autoDxfArgs, autoCtx);
+        QVERIFY2(autoRes.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(autoRes).toJson(QJsonDocument::Compact))));
+        QVERIFY2(QFileInfo::exists(autoDxfTarget) && QFileInfo(autoDxfTarget).size() > 200,
+                 "Autonomous inspect_pdf_booklet must write DXF directly inside workspace");
+    }
+
+    // ------------------------------------------------------------------
+    // 3. inspect_pdf_booklet Redline-Diff (PlanStaging & Autonomous)
+    // ------------------------------------------------------------------
+    {
+        const QString stagedDiffTarget = QDir(wsDir).filePath(QStringLiteral("staged_redline.pdf"));
+        const QJsonObject diffArgs{
+            {QStringLiteral("file_path"), rev2Pdf},
+            {QStringLiteral("compare_with_path"), rev1Pdf},
+            {QStringLiteral("output_diff_pdf"), stagedDiffTarget},
+            {QStringLiteral("include_diff_images"), true},
+            {QStringLiteral("max_diff_images"), 2}
+        };
+        QVERIFY2(AiAgentService::validateTopLevelArguments(QStringLiteral("inspect_pdf_booklet"), diffArgs).ok,
+                 qPrintable(AiAgentService::validateTopLevelArguments(QStringLiteral("inspect_pdf_booklet"), diffArgs).error));
+
+        const QJsonObject stageRes = stagingOverlay.executeTool(svc, QStringLiteral("inspect_pdf_booklet"), diffArgs, planBaseCtx);
+        QVERIFY2(stageRes.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(stageRes).toJson(QJsonDocument::Compact))));
+        QVERIFY2(!QFileInfo::exists(stagedDiffTarget), "PlanStaging must not write diff PDF directly into workspace");
+        QVERIFY2(stagingOverlay.hasDraft(stagedDiffTarget), "PlanStaging must register staged diff PDF draft");
+        QVERIFY(!stageRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("changed_pages")).toArray().isEmpty());
+
+        const QString autoDiffTarget = QDir(wsDir).filePath(QStringLiteral("auto_redline.pdf"));
+        const QJsonObject autoDiffArgs{
+            {QStringLiteral("file_path"), rev2Pdf},
+            {QStringLiteral("compare_with_path"), rev1Pdf},
+            {QStringLiteral("output_diff_pdf"), autoDiffTarget},
+            {QStringLiteral("include_diff_images"), true}
+        };
+        const QJsonObject autoRes = svc.executeTool(QStringLiteral("inspect_pdf_booklet"), autoDiffArgs, autoCtx);
+        QVERIFY2(autoRes.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(autoRes).toJson(QJsonDocument::Compact))));
+        QVERIFY2(QFileInfo::exists(autoDiffTarget) && QFileInfo(autoDiffTarget).size() > 500,
+                 "Autonomous Redline-Diff PDF must be created in workspace");
+    }
+
+    // ------------------------------------------------------------------
+    // 4. build_cad_3d (build_parametric, 2 parts, mates[], Steel_45, STEP + DWG)
+    //    & native inspect_step_iges (skip_system_discovery=true, NO FreeCAD!)
+    // ------------------------------------------------------------------
+    const bool hasDwgCore = !AiDwgEngine::findDwgCoreExe().isEmpty();
+    QString generatedStepPath;
+    {
+        const QString cadOutDir = QDir(wsDir).filePath(QStringLiteral("cad3d_flange"));
+        const QJsonObject rawCadArgs{
+            {QStringLiteral("mode"), QStringLiteral("build_parametric")},
+            {QStringLiteral("name"), QStringLiteral("flange_assembly")},
+            {QStringLiteral("material"), QStringLiteral("Steel_45")},
+            {QStringLiteral("output_dir"), cadOutDir},
+            {QStringLiteral("export_step"), true},
+            {QStringLiteral("export_stl"), true},
+            {QStringLiteral("export_dwg"), hasDwgCore},
+            {QStringLiteral("dwg_views"), QJsonArray{QStringLiteral("front"), QStringLiteral("section"), QStringLiteral("top")}},
+            {QStringLiteral("section_axis"), QStringLiteral("y")},
+            {QStringLiteral("section_name"), QStringLiteral("А-А")},
+            {QStringLiteral("render_views"), QJsonArray{}},
+            {QStringLiteral("parts"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("flange_base")},
+                    {QStringLiteral("type"), QStringLiteral("cylinder")},
+                    {QStringLiteral("radius"), 60.0},
+                    {QStringLiteral("height"), 20.0},
+                    {QStringLiteral("holes"), QJsonArray{
+                        QJsonObject{{QStringLiteral("center"), QJsonArray{0.0, 0.0}}, {QStringLiteral("diameter"), 30.0}}
+                    }}
+                },
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("hub_collar")},
+                    {QStringLiteral("type"), QStringLiteral("cylinder")},
+                    {QStringLiteral("radius"), 35.0},
+                    {QStringLiteral("height"), 30.0},
+                    {QStringLiteral("translate"), QJsonArray{120.0, 50.0, 0.0}},
+                    {QStringLiteral("holes"), QJsonArray{
+                        QJsonObject{{QStringLiteral("center"), QJsonArray{0.0, 0.0}}, {QStringLiteral("diameter"), 30.0}}
+                    }}
+                }
+            }},
+            {QStringLiteral("mates"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("type"), QStringLiteral("concentric")}, // alias -> coaxial
+                    {QStringLiteral("target"), QStringLiteral("flange_base")},
+                    {QStringLiteral("part"), QStringLiteral("hub_collar")},
+                    {QStringLiteral("axis"), QStringLiteral("axis_z")}
+                },
+                QJsonObject{
+                    {QStringLiteral("type"), QStringLiteral("coincident")},
+                    {QStringLiteral("target"), QStringLiteral("flange_base")},
+                    {QStringLiteral("part"), QStringLiteral("hub_collar")},
+                    {QStringLiteral("target_face"), QStringLiteral("top")},
+                    {QStringLiteral("part_face"), QStringLiteral("bottom")}
+                }
+            }}
+        };
+        const QJsonObject normCadArgs = AiAgentService::normalizeToolArguments(QStringLiteral("build_cad_3d"), rawCadArgs);
+        QVERIFY2(AiAgentService::validateTopLevelArguments(QStringLiteral("build_cad_3d"), normCadArgs).ok,
+                 qPrintable(AiAgentService::validateTopLevelArguments(QStringLiteral("build_cad_3d"), normCadArgs).error));
+        QCOMPARE(normCadArgs.value(QStringLiteral("mates")).toArray().at(0).toObject().value(QStringLiteral("type")).toString(),
+                 QStringLiteral("coaxial"));
+
+        const QJsonObject cadRes = svc.executeTool(QStringLiteral("build_cad_3d"), rawCadArgs, autoCtx);
+        QVERIFY2(cadRes.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(cadRes).toJson(QJsonDocument::Compact))));
+        const QJsonObject cr = cadRes.value(QStringLiteral("result")).toObject();
+        generatedStepPath = cr.value(QStringLiteral("step_path")).toString();
+        QVERIFY2(!generatedStepPath.isEmpty() && QFileInfo::exists(generatedStepPath),
+                 "build_cad_3d(build_parametric) must export native STEP AP214 file");
+        QVERIFY(cr.value(QStringLiteral("mass_kg")).toDouble() > 0.5);
+        QVERIFY(!cr.value(QStringLiteral("mass_properties")).toObject().value(QStringLiteral("mass_title_block_gost")).toString().isEmpty());
+        QVERIFY(!cr.value(QStringLiteral("mates_applied")).toArray().isEmpty());
+        if (hasDwgCore) {
+            const QString dwgPath = cr.value(QStringLiteral("dwg_path")).toString();
+            QVERIFY2(!dwgPath.isEmpty() && QFileInfo::exists(dwgPath), "build_cad_3d must produce synchronized 2D DWG");
+        }
+
+        // Pure native C++20 inspect_step_iges (skip_system_discovery=true, NO FreeCAD!)
+        const QJsonObject stepInspectArgs{
+            {QStringLiteral("mode"), QStringLiteral("inspect")},
+            {QStringLiteral("file_path"), generatedStepPath},
+            {QStringLiteral("skip_system_discovery"), true}
+        };
+        QVERIFY2(AiAgentService::validateTopLevelArguments(QStringLiteral("inspect_step_iges"), stepInspectArgs).ok,
+                 qPrintable(AiAgentService::validateTopLevelArguments(QStringLiteral("inspect_step_iges"), stepInspectArgs).error));
+
+        const QJsonObject stepRes = svc.executeTool(QStringLiteral("inspect_step_iges"), stepInspectArgs, autoCtx);
+        QVERIFY2(stepRes.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(stepRes).toJson(QJsonDocument::Compact))));
+        const QJsonObject sr = stepRes.value(QStringLiteral("result")).toObject();
+        QVERIFY2(sr.value(QStringLiteral("native_step_engine")).toBool(false),
+                 "inspect_step_iges must use native AiStepExchange without FreeCAD");
+        QVERIFY(sr.value(QStringLiteral("parts_count")).toInt() >= 2);
+
+        // Native STEP inspect also allowed in ReadOnly context when skip_system_discovery=true!
+        AiToolExecutionContext roCtx = AiToolExecutionContext::makeReadOnly(QStringLiteral("readonly"), false);
+        const QJsonObject roStepRes = svc.executeTool(QStringLiteral("inspect_step_iges"), stepInspectArgs, roCtx);
+        QVERIFY2(roStepRes.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(roStepRes).toJson(QJsonDocument::Compact))));
+
+        // Native STEP -> STL conversion in PlanStaging overlay
+        const QString stagedStl = QDir(wsDir).filePath(QStringLiteral("from_step.stl"));
+        const QJsonObject stepConvArgs{
+            {QStringLiteral("mode"), QStringLiteral("convert_to_stl")},
+            {QStringLiteral("file_path"), generatedStepPath},
+            {QStringLiteral("output_path"), stagedStl},
+            {QStringLiteral("skip_system_discovery"), true}
+        };
+        const QJsonObject stageConvRes = stagingOverlay.executeTool(svc, QStringLiteral("inspect_step_iges"), stepConvArgs, planBaseCtx);
+        QVERIFY2(stageConvRes.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(stageConvRes).toJson(QJsonDocument::Compact))));
+        QVERIFY2(!QFileInfo::exists(stagedStl), "PlanStaging must stage STEP conversion output in sandbox");
+        QVERIFY2(stagingOverlay.hasDraft(stagedStl), "PlanStaging must register staged STL draft");
+    }
+
+    // ------------------------------------------------------------------
+    // 5. extract_twin_from_dwg on architectural double-line DWG & mech_assembly_v1 DWG
+    // ------------------------------------------------------------------
+    if (hasDwgCore) {
+        // 5a. Architectural double-line wall room (200 mm thick)
+        const QString archDwg = QDir(wsDir).filePath(QStringLiteral("arch_doubleline.dwg"));
+        const QJsonObject buildArchRes = svc.executeTool(QStringLiteral("build_dwg_drawing"), QJsonObject{
+            {QStringLiteral("output_path"), archDwg},
+            {QStringLiteral("units"), QStringLiteral("Millimeters")},
+            {QStringLiteral("scale"), QStringLiteral("1:100")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("entities"), QJsonArray{
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("A-WALL")}, {QStringLiteral("p1"), QJsonArray{0, 0}}, {QStringLiteral("p2"), QJsonArray{6000, 0}}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("A-WALL")}, {QStringLiteral("p1"), QJsonArray{0, 200}}, {QStringLiteral("p2"), QJsonArray{6000, 200}}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("A-WALL")}, {QStringLiteral("p1"), QJsonArray{0, 4000}}, {QStringLiteral("p2"), QJsonArray{6000, 4000}}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("A-WALL")}, {QStringLiteral("p1"), QJsonArray{0, 4200}}, {QStringLiteral("p2"), QJsonArray{6000, 4200}}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("A-WALL")}, {QStringLiteral("p1"), QJsonArray{0, 0}}, {QStringLiteral("p2"), QJsonArray{0, 4200}}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("A-WALL")}, {QStringLiteral("p1"), QJsonArray{200, 0}}, {QStringLiteral("p2"), QJsonArray{200, 4200}}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("A-WALL")}, {QStringLiteral("p1"), QJsonArray{5800, 0}}, {QStringLiteral("p2"), QJsonArray{5800, 4200}}},
+                QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("A-WALL")}, {QStringLiteral("p1"), QJsonArray{6000, 0}}, {QStringLiteral("p2"), QJsonArray{6000, 4200}}}
+            }}
+        }, autoCtx);
+        QVERIFY2(buildArchRes.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(buildArchRes).toJson(QJsonDocument::Compact))));
+
+        const QString archTwinOut = QDir(wsDir).filePath(QStringLiteral("arch_twin.json"));
+        const QJsonObject extArchArgs{
+            {QStringLiteral("file_path"), archDwg},
+            {QStringLiteral("output_path"), archTwinOut},
+            {QStringLiteral("domain"), QStringLiteral("aec_building_v1")},
+            {QStringLiteral("stage"), QStringLiteral("Р")},
+            {QStringLiteral("datum_dedupe_mm"), 25.0}
+        };
+        QVERIFY2(AiAgentService::validateTopLevelArguments(QStringLiteral("extract_twin_from_dwg"), extArchArgs).ok,
+                 qPrintable(AiAgentService::validateTopLevelArguments(QStringLiteral("extract_twin_from_dwg"), extArchArgs).error));
+
+        const QJsonObject extArchRes = svc.executeTool(QStringLiteral("extract_twin_from_dwg"), extArchArgs, autoCtx);
+        QVERIFY2(extArchRes.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(extArchRes).toJson(QJsonDocument::Compact))));
+        QVERIFY(QFileInfo::exists(archTwinOut));
+        const QJsonObject archTwin = extArchRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("twin_json")).toObject();
+        QCOMPARE(archTwin.value(QStringLiteral("domain")).toString(), QStringLiteral("aec_building_v1"));
+        QVERIFY2(archTwin.value(QStringLiteral("domain_data")).toObject().value(QStringLiteral("walls")).toArray().size() >= 4,
+                 "Double-line architectural DWG must reconstruct >= 4 walls");
+
+        // 5b. Mechanical assembly DWG -> auto-detected mech_assembly_v1
+        const QString mechDwg = QDir(wsDir).filePath(QStringLiteral("mech_assembly.dwg"));
+        const QJsonArray mechEnts = QJsonDocument::fromJson(QByteArrayLiteral(R"([
+          {"type":"rect","layer":"Контур","p1":[0,0],"p2":[200,120]},
+          {"type":"rect","layer":"Контур","p1":[-60,45],"p2":[260,75]},
+          {"type":"leader","text":"1","target":[60,20],"landing":[40,-40]},
+          {"type":"leader","text":"2","target":[-40,60],"landing":[-60,150],"shelf_dir":"left"},
+          {"type":"gost_table","title":"Спецификация","pos":[400,200],
+           "headers":["Поз.","Обозначение","Наименование","Кол.","Масса, кг","Примечание"],
+           "rows":[["1","ФЛ-01","Фланец","1","4,2","Сталь 45"],
+                   ["2","ФЛ-02","Втулка","1","1,1","Сталь 45"]]}
+        ])")).array();
+        const QJsonObject buildMechRes = svc.executeTool(QStringLiteral("build_dwg_drawing"), QJsonObject{
+            {QStringLiteral("output_path"), mechDwg},
+            {QStringLiteral("scale"), QStringLiteral("1:1")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("entities"), mechEnts}
+        }, autoCtx);
+        QVERIFY2(buildMechRes.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(buildMechRes).toJson(QJsonDocument::Compact))));
+
+        const QString stagedMechTwin = QDir(wsDir).filePath(QStringLiteral("mech_twin.json"));
+        const QJsonObject extMechArgs{
+            {QStringLiteral("file_path"), mechDwg},
+            {QStringLiteral("output_path"), stagedMechTwin}
+        };
+        const QJsonObject extMechRes = stagingOverlay.executeTool(svc, QStringLiteral("extract_twin_from_dwg"), extMechArgs, planBaseCtx);
+        QVERIFY2(extMechRes.value(QStringLiteral("ok")).toBool(false),
+                 qPrintable(QString::fromUtf8(QJsonDocument(extMechRes).toJson(QJsonDocument::Compact))));
+        QVERIFY2(!QFileInfo::exists(stagedMechTwin), "PlanStaging must stage extracted mech twin JSON in sandbox");
+        QVERIFY2(stagingOverlay.hasDraft(stagedMechTwin), "PlanStaging must register staged mech twin draft");
+        const QJsonObject mechTwin = extMechRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("twin_json")).toObject();
+        QCOMPARE(mechTwin.value(QStringLiteral("domain")).toString(), QStringLiteral("mech_assembly_v1"));
+    }
 }
 
 #ifdef AICORE_HAS_UI

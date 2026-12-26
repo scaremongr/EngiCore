@@ -1388,6 +1388,9 @@ QJsonObject buildProjectTwinSchemaJson()
             QStringLiteral("5. Through-floor stair and wet_mep shafts align consistently across levels."),
             QStringLiteral("6. Room areas and MEP loads are consistent; no door_swing_conflict warnings.")
         }},
+        {QStringLiteral("supported_domains"), QJsonArray{QStringLiteral("aec_building_v1"), QStringLiteral("mech_assembly_v1")}},
+        {QStringLiteral("roof_types"), QJsonArray{QStringLiteral("flat"), QStringLiteral("gable"), QStringLiteral("hip")}},
+        {QStringLiteral("mep_flow_schema"), QStringLiteral("domain_data.mep supports systems[{id,name,kind}], segments[{id,system,level?,kind:'pipe'|'duct'|'cable_tray',diameter_mm?|(width_mm,height_mm),start_mm:[x,y,z],end_mm:[x,y,z],material?,mark?}] -> IFC4 IfcFlowSegment, and terminals[{id,system,level?,kind,name,position_mm:[x,y,z],size_mm:[w,d,h],material?,mark?}] -> IfcFlowTerminal grouped into IfcSystem with Qto_*BaseQuantities.")},
         {QStringLiteral("notes"), QStringLiteral("For incremental updates/stamping of existing project_twin.json, pass file_path (or folder_path) + register_artifacts and/or stamp_synced_logical_ids=['*'].")},
         {QStringLiteral("universal_geometry_3d"), QStringLiteral("ANY node in nodes[] may attach geometry_3d (object or array): kind='extrude_polygon' (polygon [[u,v],...], depth_mm, origin_mm, axis_z, optional axis_x), 'box' (min_mm+max_mm or origin_mm+size_mm), 'cylinder' (radius_mm, depth_mm, origin_mm, axis_z), or 'mesh' (vertices_mm [[x,y,z],...], faces [[i0,i1,i2,...],...]); plus optional material, ifc_class, level, name, props. Use this for any arbitrary 3D form (multi-slope/arched roofs, trusses, brackets, enclosures, vehicles) without hardcoded domain templates.")},
         {QStringLiteral("minimal_example"), minimalExample}
@@ -2839,9 +2842,14 @@ QJsonObject execExtractTwinFromDwgTool(const QJsonObject &arguments)
     opts.projectId = arguments.value(QStringLiteral("project_id")).toString().trimmed();
     opts.projectName = arguments.value(QStringLiteral("project_name")).toString().trimmed();
     opts.projectCode = arguments.value(QStringLiteral("project_code")).toString().trimmed();
+    opts.stage = arguments.value(QStringLiteral("stage")).toString().trimmed();
     opts.levelId = arguments.value(QStringLiteral("level_id")).toString().trimmed();
     opts.projectRoot = arguments.value(QStringLiteral("project_root")).toString().trimmed();
     opts.discipline = arguments.value(QStringLiteral("discipline")).toString().trimmed();
+    opts.domain = arguments.value(QStringLiteral("domain")).toString().trimmed();
+    if (arguments.contains(QStringLiteral("datum_dedupe_mm")) && !arguments.value(QStringLiteral("datum_dedupe_mm")).isNull()) {
+        opts.datumDedupeMm = qMax(0.1, arguments.value(QStringLiteral("datum_dedupe_mm")).toDouble(25.0));
+    }
     opts.outputPath = arguments.value(QStringLiteral("output_path")).toString().trimmed();
     if (!opts.outputPath.isEmpty() && QFileInfo(opts.outputPath).isRelative() && !opts.projectRoot.isEmpty()) {
         opts.outputPath = QDir(opts.projectRoot).filePath(opts.outputPath);

@@ -1477,6 +1477,10 @@ QJsonObject AiBimEngine::buildIfcFromTwin(const QJsonObject &args)
     opts.outputPath = outPath;
     const QString schemaArg = args.value(QStringLiteral("schema")).toString().trimmed();
     if (!schemaArg.isEmpty()) opts.schema = schemaArg;
+    const QString authorArg = args.value(QStringLiteral("author")).toString().trimmed();
+    if (!authorArg.isEmpty()) opts.author = authorArg;
+    const QString orgArg = args.value(QStringLiteral("organization")).toString().trimmed();
+    if (!orgArg.isEmpty()) opts.organization = orgArg;
     opts.failOnValidationErrors = args.value(QStringLiteral("fail_on_validation_errors")).toBool(true);
     opts.includeSpaces = args.value(QStringLiteral("include_spaces")).toBool(true);
     opts.includeSlabsAndRoof = args.value(QStringLiteral("include_slabs_and_roof")).toBool(true);

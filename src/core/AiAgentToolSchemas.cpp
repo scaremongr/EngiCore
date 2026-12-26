@@ -1273,7 +1273,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "build_ifc_from_twin",
-        "Pure-C++20 OpenBIM IFC4/IFC2X3 exporter: compiles a validated Building IR v1 project_twin.json (file_path, folder_path, or inline twin_json) into a compliant ISO 10303-21 STEP .ifc file with spatial hierarchy (Project->Site->Building->Storeys), SI units, 3D extruded solids, window/door opening voids & fills, IfcSpace rooms with NetFloorArea, PropertySets (LoadBearing/IsExternal/FireRating), KSI classification, and optional MGE entrance audit.",
+        "Pure-C++20 OpenBIM IFC4/IFC2X3 exporter: compiles a validated Building IR v1 project_twin.json (file_path, folder_path, or inline twin_json) into a compliant ISO 10303-21 STEP .ifc file with spatial hierarchy (Project->Site->Building->Storeys), SI units, 3D extruded solids, hip/gable/flat roofs, window/door opening voids & fills, IfcSpace rooms with NetFloorArea, PropertySets (LoadBearing/IsExternal/FireRating), Qto_*BaseQuantities net of openings, MEP IfcFlowSegment/IfcFlowTerminal runs grouped into IfcSystem, KSI classification, and optional MGE entrance audit.",
         false, "bim",
         QJsonObject{
             {"file_path", propString("Local path to project_twin.json (optional if folder_path or twin_json provided).")},
@@ -1281,11 +1281,13 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"twin_json", propObject("Inline Building IR v1 JSON object.")},
             {"output_path", propString("Output .ifc path (auto-generated in temp dir if omitted).")},
             {"schema", propEnum("OpenBIM STEP schema version (default 'IFC4').", {"IFC4", "IFC2X3"})},
+            {"author", propString("Optional author name written to STEP FILE_NAME / IfcOwnerHistory.")},
+            {"organization", propString("Optional organization name written to STEP FILE_NAME / IfcOwnerHistory.")},
             {"fail_on_validation_errors", propBool("Abort export if Building IR validation reports errors (default true).")},
             {"run_audit", propBool("Run MGE audit_ifc_model immediately on generated .ifc (default true).")},
             {"include_spaces", propBool("Include IfcSpace room solids & BaseQuantities (default true).")},
-            {"include_slabs_and_roof", propBool("Include floor slabs and roof solids (default true).")},
-            {"include_mep", propBool("Include MEP panels/shafts (default true).")},
+            {"include_slabs_and_roof", propBool("Include floor slabs and flat/gable/hip roof solids (default true).")},
+            {"include_mep", propBool("Include MEP panels, shafts, IfcFlowSegment runs & IfcFlowTerminal devices grouped in IfcSystem (default true).")},
             {"include_openings", propBool("Include opening voids and window/door fills (default true).")}
         }));
 
@@ -1721,11 +1723,11 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "save_project_twin",
-        "Author, validate, update, or stamp a Building IR v1 project_twin.json from natural-language design decisions. Call with get_schema=true first if you need the compact schema and a minimal valid example. Refuses saving on validation errors or door_swing_conflict warnings (unless fail_on_door_conflict=false) and returns exact offending IDs so you can fix them.",
+        "Author, validate, update, or stamp a Building IR v1 (`aec_building_v1` with walls, openings, flat/gable/hip roofs, MEP `systems[]`/`segments[]` -> `IfcFlowSegment`, `terminals[]` -> `IfcFlowTerminal`) or mechanical assembly (`mech_assembly_v1`) `project_twin.json`. Call with get_schema=true first if you need the compact schema and a minimal valid example. Refuses saving on validation errors or door_swing_conflict warnings (unless fail_on_door_conflict=false) and returns exact offending IDs so you can fix them.",
         false, "bim",
         QJsonObject{
-            {"get_schema", propBool("If true, return the compact Building IR v1 schema and a minimal valid example JSON without writing any file.")},
-            {"twin_json", propObject("Full Building IR v1 JSON object (supports both 2-layer datums/domain_data and flat grid/levels/walls/openings/rooms).")},
+            {"get_schema", propBool("If true, return the compact Building IR v1 schema (including hip roofs, MEP flow schema & mech_assembly_v1) and a minimal valid example JSON without writing any file.")},
+            {"twin_json", propObject("Full project_twin.json object (supports 2-layer datums/domain_data or flat grid/levels/walls/openings/rooms/roof/mep for aec_building_v1, or mech_assembly_v1 parts/BOM).")},
             {"output_path", propString("Target path for project_twin.json (relative paths resolve against folder_path or project_root).")},
             {"file_path", propString("Path to existing project_twin.json for incremental artifact registration/stamping (or alias for output_path).")},
             {"folder_path", propString("Optional project folder; defaults output_path to <folder_path>/00_Brief/project_twin.json or locates an existing twin for incremental updates.")},
@@ -1854,18 +1856,21 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "extract_twin_from_dwg",
-        "Reverse-extract datums (grid axes), closed room/zone contours, room tags, block inserts, tables, and Paper Space title metadata from one or more existing DWG files into a validated partial/full project_twin.json for multi-sheet check_project_sync.",
+        "Reverse-engineer one or more existing DWG/DXF files into a validated `project_twin.json` (auto-detecting `aec_building_v1` vs `mech_assembly_v1`): reconstructs double-line architectural walls (80..650 mm parallel face pairs with exact thickness & joined corner axes), doors/windows from face gaps and INSERT blocks, datums (grid axes), closed room contours & tags, tables, and Paper Space title metadata; or extracts a mechanical assembly (`mech_assembly_v1`) from parts lists and position leaders.",
         false, "bim",
         QJsonObject{
-            {"file_path", propString("Single DWG file path to extract.")},
-            {"file_paths", QJsonObject{{"type", "array"}, {"items", itemStr()}, {"description", "Array of DWG file paths to extract and merge across sheets into one project_twin.json."}}},
+            {"file_path", propString("Single DWG/DXF file path to extract.")},
+            {"file_paths", QJsonObject{{"type", "array"}, {"items", itemStr()}, {"description", "Array of DWG/DXF file paths to extract and merge across sheets into one project_twin.json."}}},
             {"output_path", propString("Optional destination path to save merged project_twin.json (requires export permission).")},
+            {"domain", propEnum("Optional target domain override: 'aec_building_v1' or 'mech_assembly_v1' (omit to auto-detect from drawing walls vs parts list/leaders).", {"aec_building_v1", "mech_assembly_v1"})},
             {"project_id", propString("Optional project identifier stored in parameters.project_id.")},
             {"project_name", propString("Optional project display name overriding title-block metadata.")},
             {"project_code", propString("Optional project code/cipher overriding title-block metadata.")},
+            {"stage", propString("Optional design stage overriding title-block metadata (e.g. 'П', 'Р').")},
             {"level_id", propString("Optional level ID for single-sheet extraction (default L1; auto-inferred per sheet if omitted).")},
             {"project_root", propString("Optional project root folder for storing relative artifact paths in project_twin.json.")},
-            {"discipline", propString("Optional discipline hint (AR, KR, EOM, OV, VK, MEP).")}
+            {"discipline", propString("Optional discipline hint (AR, KR, EOM, OV, VK, MEP).")},
+            {"datum_dedupe_mm", propNumber("Optional tolerance in mm for deduplicating grid/datum coordinates across sheets (default 25.0).")}
         }));
 
     tools.append(makeToolDef(

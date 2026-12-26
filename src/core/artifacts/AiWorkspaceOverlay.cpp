@@ -113,6 +113,7 @@ QStringList knownReadFields()
         QStringLiteral("compare_with_path"),
         QStringLiteral("file_path_a"),
         QStringLiteral("file_path_b"),
+        QStringLiteral("overrides_path"),
         QStringLiteral("file_old"),
         QStringLiteral("file_new"),
         QStringLiteral("template_path"),
