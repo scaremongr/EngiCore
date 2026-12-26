@@ -1,0 +1,38 @@
+# Goal Wave 5 · Stream 2: Raster Scan/Image-to-CAD Vectorizer & 3D Point-Cloud Floorplan/Profile Slicer (`W5-2-01 .. W5-2-06`)
+
+Ветка: `goal/w5-raster-scan-to-cad-and-pointcloud` от `origin/main` `8d292a3`.
+
+## Границы файлов потока
+
+Разрешено:
+- `src/core/documents/AiRasterToCadVectorizer.h`, `src/core/documents/AiRasterToCadVectorizer.cpp` (новые)
+- `src/core/documents/AiPdfVectorExtractor.h`, `src/core/documents/AiPdfVectorExtractor.cpp` (опциональный фоллбэк `vectorizeRasterScans`)
+- `src/core/AiCadOfficePdfBooklet.cpp` (проброс `vectorize_raster_scan` в `inspectPdfBooklet`)
+- `src/core/engineering/AiPointCloudSlicer.h`, `src/core/engineering/AiPointCloudSlicer.cpp` (новые)
+- `tests/tst_AiScanAndPointCloud.cpp`, `tests/AiCoreScanCadTests.pro` (новые)
+- Регистрация: `CMakeLists.txt`, `src/core/AiCore.pri`, `AiCoreAll.pro`, `tools/verify.ps1`, `tools/verify_linux.sh`
+- Этот бортовой журнал: `docs/GOAL_W5_S2_SCAN_POINTCLOUD.md`
+
+Запрещено:
+- `AiAgentToolSchemas.cpp`, `AiAgentService.*`, `AiDomainGuide.*`, `AiEvalEngine.*` (Поток W5-1)
+- `src/ui/**` (Поток W5-3)
+- `app/**`, `dwg_core/**`, `README*`, `.github/workflows/**` (Поток W5-4)
+
+## Очередь карточек
+
+| Порядок | ID | Статус | Коммит | Зависимости | Задача |
+|---:|---|---|---|---|---|
+| 1 | `W5-2-01` | `[ ]` | — | — | Предобработка сканов: бинаризация Sauvola (интегральные изображения `O(W·H)`), speckle removal, `deskew` (`-7°..+7°`, шаг `0.05°`), OCR-маски (`SCAN_TEXT`), карта толщины и скелетизация Zhang-Suen |
+| 2 | `W5-2-02` | `[ ]` | — | `W5-2-01` | Примитивизация скелета: граф ветвлений, Douglas-Peucker, аппроксимация дуг/окружностей (Каса/Пратт -> `CIRCLE`/`ARC`), слияние коллинеарных и штриховых (`SCAN_DASHED`), орто-регуляризация и Т-стыки, слои по толщине, калибровка масштаба, экспорт UTF-8 DXF (`AC1021`) |
+| 3 | `W5-2-03` | `[ ]` | — | `W5-2-02` | Интеграция с `AiPdfVectorExtractor` (`vectorizeRasterScans`), `inspectPdfBooklet` (`vectorize_raster_scan`), `vectorizeImageFile` + **Ворота CI #1** |
+| 4 | `W5-2-04` | `[ ]` | — | — | `AiPointCloudSlicer`: потоковый чистый C++20 парсер `ASPRS LAS 1.2–1.4` (PDRF 0..3, 6..8, `originShift`), `.xyz`, `.pts`, `.ply` (ASCII/binary LE), 3D Voxel-Grid Downsampling, статистический фильтр выбросов, авто-поиск плоскостей пола/потолка (`detectedHorizontalPlanesZ`) |
+| 5 | `W5-2-05` | `[ ]` | — | `W5-2-04` | Горизонтальный срез плана и вертикальный срез профиля, итеративный 2D RANSAC + сшивка стен/контуров, экспорт DXF `AC1021` (`PC_WALL_CONTOURS`, `PC_SLICE_SAMPLES`, `PC_SECTION_PROFILE`, `PC_ELEVATION_GRID`), рендер карты плотности Vision PNG (`renderSlicePreviewPng`) |
+| 6 | `W5-2-06` | `[ ]` | — | все | Полный регрессионный стенд `AiCoreScanCadTests` (LAS 1.2/1.4, PLY/XYZ, битые файлы, отмена, PDF-скан -> DXF -> `AiDwgCore`) + **Финальные ворота CI #2** |
+
+## Запросы на интеграцию (для владельцев соседних потоков)
+
+- `AiAgentToolSchemas.cpp` (Поток W5-1): при интеграции добавить параметр `vectorize_raster_scan` (boolean, default `false`) в схему `inspect_pdf_booklet`, а также схемы инструментов для прямой векторизации растров и нарезки облаков точек при необходимости.
+
+## Бортовой журнал
+
+- Создана ветка `goal/w5-raster-scan-to-cad-and-pointcloud` от `origin/main` (`8d292a3`).
