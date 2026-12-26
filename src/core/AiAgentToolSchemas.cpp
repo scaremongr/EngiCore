@@ -211,7 +211,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "read_document_content",
-        "Download (if plot_id is given) and read text and tables of a Word (.docx, .doc, .rtf), Excel (.xlsx, .xls), PDF (both text PDFs and scanned PDFs via built-in offline Windows OCR + Vision page rendering), raster image scans (.png, .jpg, .tif), DWG, or text document. `truncated` indicates the input was capped at max_chars/max_pages; paginate via `next_offset` (`offset_chars`) or `next_page` (`start_page`).",
+        "Download (if plot_id is given) and read text and tables of a Word (.docx, .doc, .rtf), Excel (.xlsx, .xls), PDF (text layer, 2D structured tables & title blocks when extract_tables=true or page_range/crop_rect is set, plus scanned PDFs via offline OCR + Vision), raster image scans (.png, .jpg, .tif), DWG, or text document. `truncated` indicates the input was capped at max_chars/max_pages; paginate via `next_offset` (`offset_chars`) or `next_page` (`start_page`). For PDF Redline-Diff or vector PDF->DXF export use `inspect_pdf_booklet`.",
         true, "cad_office",
         QJsonObject{
             {"plot_id", propInt("Host document/plot ID to download and read.")},
@@ -220,7 +220,11 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"max_chars", propInt("Maximum characters to extract in one call (default 24000, max 50000; requests above 50000 are capped at 50000 and set truncated=true).")},
             {"start_page", propInt("Optional 1-based starting page for multi-page PDF/TIFF documents (default 1).")},
             {"max_pages", propInt("Optional maximum pages to process in one call for PDF/TIFF documents (default 10 for scans).")},
-            {"include_vision_for_scans", propBool("For scanned PDFs, also attach rendered JPEG images of up to 3 pages for direct visual inspection (default true).")}
+            {"page_range", propString("Optional 1-based PDF page range, e.g. '1-3,5' (activates 2D structured PDF table & title-block extraction).")},
+            {"extract_tables", propBool("For PDF files, extract 2D structured tables (`structured_tables`) and GOST/ISO/ASME title block fields (`title_block_fields`) via AiPdfDocumentReader (default false).")},
+            {"crop_rect", propArray("Optional normalized PDF crop rectangle [x, y, width, height] in 0..1 (top-left origin), e.g. [0.55, 0.80, 0.45, 0.20] for a title block.")},
+            {"rotation_degrees", propInt("Optional explicit PDF page rotation override: -1 (auto, default), 0, 90, 180, or 270.")},
+            {"include_vision_for_scans", propBool("For scanned PDFs (or cropped PDF reads), also attach rendered images for direct visual inspection (default true).")}
         }));
 
     tools.append(makeToolDef(
@@ -1159,12 +1163,21 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "inspect_pdf_booklet",
-        "Inspect a PDF booklet/volume for MGE/GGE submission readiness: classifies every page against GOST 2.301 paper formats (A4/A3/A2/A1/A0 + extended formats), detects portrait/landscape orientation anomalies, identifies truly blank pages, distinguishes vector text pages from image-only scans, and returns a structured audit report.",
+        "Inspect a PDF booklet/drawing set (GOST 2.301 paper formats, orientation anomalies, blank/scan/text-layer audit), optionally build a visual Redline-Diff against a baseline PDF (`compare_with_path` + optional `output_diff_pdf` & Vision PNGs with sheet-code/content matching and shift compensation), or convert a vector PDF drawing page directly into AutoCAD R2000 DXF in real mm (`export_dxf_path`, `export_page`, `drawing_scale`, `dxf_layer_mode`) with zero external dependencies.",
         true, "documents",
         QJsonObject{
             {"plot_id", propInt("Host PDF document ID to inspect.")},
-            {"file_path", propString("Local PDF file path to inspect (alternative to plot_id).")},
-            {"max_pages_detail", propInt("Max per-page records to include in output (default 200).")}
+            {"file_path", propString("Local PDF file path to inspect (newer revision when compare_with_path is given).")},
+            {"max_pages_detail", propInt("Max per-page records to include in output (default 200).")},
+            {"compare_with_path", propString("Optional baseline/older local PDF path for visual Redline-Diff (AiPdfVisualDiffEngine: title-block/content sheet pairing, shift compensation, table diff, and changed regions).")},
+            {"output_diff_pdf", propString("Optional output .pdf path to write a multi-page Redline-Diff PDF containing changed sheets.")},
+            {"include_diff_images", propBool("Attach Redline PNG vision images of the most changed sheets when compare_with_path is set (default true).")},
+            {"max_diff_images", propInt("Maximum Redline vision PNG images to attach (default 4, range 1..12).")},
+            {"export_dxf_path", propString("Optional output .dxf path to extract vector geometry and text from the PDF page into an AutoCAD R2000 DXF in real mm (AiPdfVectorExtractor).")},
+            {"export_page", propInt("1-based PDF page number to extract to DXF when export_dxf_path is set (default 1).")},
+            {"drawing_scale", propString("Drawing scale for PDF->DXF real mm conversion, e.g. '1:100', '1:50', '2:1', or '100' (default '1:1').")},
+            {"dxf_layer_mode", propEnum("DXF layer grouping mode for vector export: 'kind' (default), 'color', or 'source' (PDF optional-content layers).", {"kind", "color", "source"})},
+            {"overwrite_dest", propBool("Allow overwriting an existing output_diff_pdf or export_dxf_path file (default false).")}
         }));
 
     tools.append(makeToolDef(
@@ -1444,7 +1457,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "assemble_expertise_booklet",
-        "Turnkey MGE/GGE expertise volume assembly (Order 783/pr): takes a project_id + section/plot_ids or local sources, converts all Word/Excel/DWG/scans to PDF, checks 80 MB limit & GOST formats/blank pages/text layer, merges PDF booklet, generates ИУЛ with real MD5/CRC32, and outputs a Green/Yellow/Red readiness traffic light.",
+        "Turnkey MGE/GGE expertise volume assembly (Order 783/pr): takes a project_id + section/plot_ids or local sources, converts all Word/Excel/DWG/scans to PDF, checks 80 MB limit & GOST formats/blank pages/text layer, optionally renders a title page (`title_page`), auto-generated table of contents (`table_of_contents`), and running vector page numbers (`stamp_page_numbers`), merges the PDF booklet, generates ИУЛ with real MD5/CRC32, and outputs a Green/Yellow/Red readiness traffic light.",
         false, "deliverables",
         QJsonObject{
             {"project_id", propInt("host project ID (auto-collects project metadata and documents if sources omitted).")},
@@ -1453,10 +1466,29 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"sources", propArray("Explicit array of {plot_id or file_path, label?, designation?}.",
                                   propObjectItems(QJsonObject{{"plot_id", itemInt()}, {"file_path", itemStr()}, {"label", itemStr()}, {"designation", itemStr()}}))},
             {"title", propString("Volume title.")},
-            {"cipher", propString("Volume cipher.")},
+            {"cipher", propString("Volume cipher (alias: code).")},
+            {"code", propString("Volume code/cipher (alias of cipher).")},
             {"object_name", propString("Object name (auto-filled from project if omitted).")},
-            {"gip", propString("GIP name.")},
+            {"organization", propString("Design organization printed on the title page and ИУЛ.")},
+            {"stage", propString("Design stage printed on the title page and ИУЛ (e.g. 'ПД', 'РД').")},
+            {"gip", propString("Chief project engineer (GIP) name.")},
+            {"chief_engineer", propString("Chief engineer name for the title page (defaults to gip).")},
+            {"developer", propString("Developer name for ИУЛ sign-off table.")},
+            {"checker", propString("Checker name for ИУЛ sign-off table.")},
+            {"norm_control", propString("Norm-control reviewer name for ИУЛ sign-off table.")},
+            {"release_year", propString("Release year printed on the title page, e.g. '2026'.")},
+            {"version", propString("Volume version label recorded in ИУЛ (default '1').")},
+            {"hash_algorithm", propEnum("Checksum algorithm for ИУЛ: 'MD5' (default), 'CRC32', or 'SHA256'.", {"MD5", "CRC32", "SHA256"})},
+            {"organization_logo_path", propString("Optional organization logo image path for ИУЛ.")},
+            {"title_page", propBool("Prepend an auto-generated volume title page (requires merge_pdf=true, default false).")},
+            {"table_of_contents", propBool("Prepend an auto-generated table of contents with exact page ranges (requires merge_pdf=true, default false).")},
+            {"stamp_page_numbers", propBool("Stamp running vector page numbers on assembled volume pages (title page counted without printed number; requires merge_pdf=true, default false).")},
+            {"page_number_corner", propEnum("Corner for running page numbers: 'top_left', 'top_right', 'bottom_left', or 'bottom_right' (default depends on standards_profile).", {"top_left", "top_right", "bottom_left", "bottom_right"})},
+            {"standards_profile", propEnum("Front-matter standards profile: 'RU_GOST' (default), 'ISO_5457', 'ASME_Y14', or 'UNIVERSAL'.", {"RU_GOST", "ISO_5457", "ASME_Y14", "UNIVERSAL"})},
             {"merge_pdf", propBool("Merge all converted PDFs into a single booklet PDF (default true).")},
+            {"output_dir", propString("Optional local output directory for assembled booklet and ИУЛ.")},
+            {"output_pdf", propString("Optional explicit local output .pdf path for the merged booklet.")},
+            {"dpi", propInt("Render DPI for raster/fallback sources (96..250, default 150).")},
             {"generate_iul", propBool("Automatically generate GOST ИУЛ (.docx) with MD5 & CRC32 (default true).")},
             {"iul_to_pdf", propBool("Also convert generated ИУЛ to PDF (default false).")},
             {"upload_project_id", propInt("Optional project ID to upload resulting PDF booklet into.")}
@@ -1464,22 +1496,27 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "audit_project_consistency",
-        "GIP cross-document norm-control across a project package (DWG <-> Excel specs <-> Word notes <-> Project Card & Consist & TU): detects cipher/stage/GIP mismatches, equipment count discrepancies between DWG blocks and Excel specs, Excel formula errors, outdated GOST/SP, DWG audit issues, empty consist volumes, and expired TU. Returns explicit `files_summary`, `files_status`, `rules_summary`, `cross_check`, and `complete`/`incomplete` flags (when `incomplete=true`, the package MUST NOT be reported as fully verified). Optionally builds a consolidated GIP remarks sheet (.docx / .xlsx) including skipped checks.",
+        "GIP cross-document norm-control across a project package (DWG <-> Excel specs <-> 2D PDF specification tables <-> Word notes <-> Project Card & Consist & TU): detects cipher/stage/GIP mismatches, 3-way quantity discrepancies (DWG <-> Excel, DWG <-> PDF spec, and PDF spec <-> Excel in `cross_check_pdf_excel`), Excel formula errors, outdated GOST/SP, DWG audit issues, inter-discipline clashes, empty consist volumes, and expired TU. Returns explicit `files_summary`, `files_status`, `rules_summary`, `cross_check`, `cross_check_pdf_excel`, and `complete`/`incomplete` flags (when `incomplete=true`, the package MUST NOT be reported as fully verified). Optionally builds a consolidated GIP remarks sheet (.docx / .xlsx).",
         true, "deliverables",
         QJsonObject{
             {"project_id", propInt("host project ID to audit (loads project card, consist, TU, and downloads active files).")},
             {"section", propString("Optional section filter (e.g. 'ОВ', 'ЭОМ', 'АР').")},
             {"plot_ids", propArray("Specific plot IDs to cross-check (optional).", QJsonObject{{"type", "integer"}})},
-            {"files", propArray("Explicit local file paths or objects [{file_path, label?}] for standalone audit.",
-                                propStringOrObjectItems(QJsonObject{{"file_path", itemStr()}, {"plot_id", itemInt()}, {"label", itemStr()}}))},
+            {"files", propArray("Explicit local file paths or objects [{file_path, label?, level?}] for standalone audit (supports .dwg, .dxf, .xlsx, .xls, .docx, .doc, .rtf, .pdf).",
+                                propStringOrObjectItems(QJsonObject{{"file_path", itemStr()}, {"plot_id", itemInt()}, {"label", itemStr()}, {"level", itemStr()}}))},
             {"expected_meta", propObject("Expected {code, stage, object_name, gip} (auto-populated from project_id when given).")},
             {"max_files", propInt("Maximum project files to inspect in one run (default 15, max 40).")},
             {"check_norms", propBool("Also run outdated GOST/SP check on Word docs (default true).")},
             {"check_dwg_clashes", propBool("When 2+ DWG drawings are audited, also run inter-discipline clash coordination (coordinate_project_drawings) and include clashes + composite PNG (default true).")},
             {"counting_scope", propString("DWG block counting scope: 'model_only' (default), 'model_and_paper', 'model_and_xref', or 'all'.")},
+            {"dedup_paper_repeats", propBool("Deduplicate PaperSpace repeats of ModelSpace blocks during reconciliation (default false).")},
+            {"allowed_units", propArray("Optional list of allowed specification units for reconciliation unit-compatibility checks.", itemStr())},
+            {"space", propString("Optional DWG space filter forwarded to inspect_dwg ('model_only', 'paper_only', 'all').")},
+            {"xref_map", propObject("Optional XRef name -> local file path map for resolving external DWG references.")},
             {"project_dictionary", propObject("Optional alias map {dwg_or_spec_alias: canonical_key} for deterministic matching without substring guessing.")},
             {"generate_report_docx", propBool("Generate consolidated GIP remarks Word report (default false).")},
             {"generate_report_xlsx", propBool("Generate consolidated GIP remarks Excel report (default false).")},
+            {"report_docx_path", propString("Optional output path for generated Word remarks report.")},
             {"report_xlsx_path", propString("Optional output path for generated Excel remarks report.")}
         }));
 
@@ -1607,14 +1644,24 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "assemble_volume_release",
-        "Assemble PDF/DOCX/XLSX deliverables into a single release volume PDF with sheet index, bookmarks, mapped review remarks, untouched parts SHA-256 protocol, and JSON manifest.",
+        "Assemble PDF/DOCX/XLSX deliverables into a single release volume PDF with optional title page, auto-generated table of contents, running vector page numbers, sheet index, bookmarks, mapped review remarks, untouched parts SHA-256 protocol, and JSON manifest.",
         false, "deliverables",
         QJsonObject{
             {"volume_code", propString("Volume designation/code, e.g. 'ТОМ 1 · ЭОМ'.")},
-            {"project_name", propString("Project name written to the release manifest.")},
+            {"project_name", propString("Project name written to the release manifest and title page.")},
             {"output_dir", propString("Output directory for assembled PDF and manifest JSON.")},
             {"volume_base_name", propString("Base filename (without extension) for output artifacts.")},
             {"overwrite_dest", propBool("Allow overwriting existing release output (default false).")},
+            {"title_page", propBool("Prepend an auto-generated volume title page (default false).")},
+            {"table_of_contents", propBool("Prepend an auto-generated table of contents with page ranges (default false).")},
+            {"stamp_page_numbers", propBool("Stamp running vector page numbers on assembled volume pages (default false).")},
+            {"page_number_corner", propEnum("Corner for running page numbers: 'top_left', 'top_right', 'bottom_left', or 'bottom_right'.", {"top_left", "top_right", "bottom_left", "bottom_right"})},
+            {"standards_profile", propEnum("Front-matter standards profile: 'RU_GOST' (default), 'ISO_5457', 'ASME_Y14', or 'UNIVERSAL'.", {"RU_GOST", "ISO_5457", "ASME_Y14", "UNIVERSAL"})},
+            {"volume_title", propString("Optional title printed on the volume title page.")},
+            {"organization", propString("Optional design organization printed on the title page.")},
+            {"stage", propString("Optional design stage printed on the title page.")},
+            {"chief_engineer", propString("Optional chief engineer (GIP) name printed on the title page.")},
+            {"release_year", propString("Optional release year printed on the title page, e.g. '2026'.")},
             {"entries", propArray("Ordered list of deliverable artifacts.",
                                   QJsonObject{
                                       {"type", "object"},
@@ -2131,7 +2178,6 @@ QJsonArray AiAgentService::coreToolDefinitions()
         {QStringLiteral("solve_engineering_notebook"),         QStringLiteral("engineering_calc")},
         {QStringLiteral("read_pdf_pages"),                     QStringLiteral("read_document_content")},
         {QStringLiteral("inspect_document_images"),            QStringLiteral("read_document_content")},
-        {QStringLiteral("inspect_pdf_booklet"),                QStringLiteral("read_document_content")},
         {QStringLiteral("recalculate_excel_formulas"),         QStringLiteral("edit_excel_document")},
         {QStringLiteral("merge_excel_specs"),                  QStringLiteral("build_excel_pro")},
         {QStringLiteral("plan_project_team"),                  QStringLiteral("delegate_engineering_task")},
@@ -2166,7 +2212,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
         {QStringLiteral("manage_schedule"),                    QStringLiteral("get_context")},
         {QStringLiteral("merge_word_documents"),               QStringLiteral("edit_word_document")},
         {QStringLiteral("review_word_document"),               QStringLiteral("edit_word_document")},
-        {QStringLiteral("merge_pdf_files"),                    QStringLiteral("convert_to_pdf")},
+        {QStringLiteral("convert_to_pdf"),                     QStringLiteral("publish_dwg_album")},
+        {QStringLiteral("merge_pdf_files"),                    QStringLiteral("publish_dwg_album")},
         {QStringLiteral("fetch_web_page"),                     QStringLiteral("web_search")}
     };
 
@@ -2183,6 +2230,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
          QStringLiteral(" Example: {\"file_path\":\"spec.xlsx\",\"edit_cells\":[{\"sheet\":\"ВОР\",\"cell\":\"C5\",\"value\":12}]}")},
         {QStringLiteral("build_excel_pro"),
          QStringLiteral(" Example: {\"output_path\":\"spec.xlsx\",\"sheets\":[{\"name\":\"ВОР\",\"headers\":[\"Поз.\",\"Кол-во\"],\"rows\":[[\"1\",10]]}]}")},
+        {QStringLiteral("inspect_pdf_booklet"),
+         QStringLiteral(" Example: {\"file_path\":\"rev2.pdf\",\"compare_with_path\":\"rev1.pdf\",\"output_diff_pdf\":\"redline.pdf\"}")},
         {QStringLiteral("engineering_calc"),
          QStringLiteral(" Example: {\"mode\":\"notebook\",\"script\":\"I = P*1000/(sqrt(3)*U*cos_phi);\",\"inputs\":{\"P\":15,\"U\":400,\"cos_phi\":0.9}}")},
         {QStringLiteral("build_cad_3d"),

@@ -687,6 +687,18 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
         return AiToolEffect::ReadInput;
     }
 
+    if (toolName == QLatin1String("inspect_pdf_booklet")) {
+        if (hasNonEmptyStr(normalizedArgs, "export_dxf_path") ||
+            hasNonEmptyStr(normalizedArgs, "output_diff_pdf") ||
+            hasNonEmptyStr(normalizedArgs, "output_path")) {
+            eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
+        }
+        if (hasNonEmptyStr(normalizedArgs, "compare_with_path")) {
+            eff |= AiToolEffect::CreateTempFile;
+        }
+        return eff;
+    }
+
     if (toolName == QLatin1String("audit_project_consistency")) {
         if (normalizedArgs.value(QStringLiteral("generate_report_docx")).toBool(false) ||
             normalizedArgs.value(QStringLiteral("generate_report_xlsx")).toBool(false) ||

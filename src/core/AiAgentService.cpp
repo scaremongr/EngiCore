@@ -1110,6 +1110,39 @@ QJsonObject execReadPdfPagesTool(const QJsonObject &arguments)
     return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), resJson}};
 }
 
+QJsonObject execReadDocumentContentRouting(const QJsonObject &arguments)
+{
+    const QString filePath = arguments.value(QStringLiteral("file_path")).toString().trimmed();
+    const bool isPdf = filePath.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive);
+    const bool wantsPdfTables =
+        arguments.value(QStringLiteral("extract_tables")).toBool(false) ||
+        !arguments.value(QStringLiteral("page_range")).toString().trimmed().isEmpty() ||
+        arguments.contains(QStringLiteral("crop_rect")) ||
+        arguments.value(QStringLiteral("rotation_degrees")).toInt(-1) >= 0;
+
+    if (isPdf && wantsPdfTables) {
+        QJsonObject pdfArgs = arguments;
+        if (pdfArgs.value(QStringLiteral("page_range")).toString().trimmed().isEmpty() &&
+            (arguments.contains(QStringLiteral("start_page")) || arguments.contains(QStringLiteral("max_pages")))) {
+            const int sp = qMax(1, arguments.value(QStringLiteral("start_page")).toInt(1));
+            const int mp = arguments.value(QStringLiteral("max_pages")).toInt(0);
+            if (mp > 0) {
+                pdfArgs.insert(QStringLiteral("page_range"),
+                               mp == 1 ? QString::number(sp) : QStringLiteral("%1-%2").arg(sp).arg(sp + mp - 1));
+            } else if (sp > 1) {
+                pdfArgs.insert(QStringLiteral("page_range"), QString::number(sp));
+            }
+        }
+        if (!pdfArgs.contains(QStringLiteral("include_vision_images")) &&
+            arguments.contains(QStringLiteral("crop_rect"))) {
+            pdfArgs.insert(QStringLiteral("include_vision_images"),
+                           arguments.value(QStringLiteral("include_vision_for_scans")).toBool(true));
+        }
+        return execReadPdfPagesTool(pdfArgs);
+    }
+    return AiCadOfficeEngine::readDocumentContent(arguments);
+}
+
 QJsonObject execAssembleVolumeReleaseTool(const QJsonObject &arguments)
 {
     AiVolumeReleaseRequest req;
@@ -1118,6 +1151,17 @@ QJsonObject execAssembleVolumeReleaseTool(const QJsonObject &arguments)
     req.outputDir = arguments.value(QStringLiteral("output_dir")).toString().trimmed();
     req.volumeBaseName = arguments.value(QStringLiteral("volume_base_name")).toString().trimmed();
     req.overwriteDest = arguments.value(QStringLiteral("overwrite_dest")).toBool(false);
+    req.frontMatter.titlePage = arguments.value(QStringLiteral("title_page")).toBool(false);
+    req.frontMatter.tableOfContents = arguments.value(QStringLiteral("table_of_contents")).toBool(false);
+    req.frontMatter.stampPageNumbers = arguments.value(QStringLiteral("stamp_page_numbers")).toBool(false);
+    req.frontMatter.pageNumberCorner = arguments.value(QStringLiteral("page_number_corner")).toString().trimmed();
+    const QString prof = arguments.value(QStringLiteral("standards_profile")).toString().trimmed();
+    if (!prof.isEmpty()) req.frontMatter.standardsProfile = prof;
+    req.frontMatter.volumeTitle = arguments.value(QStringLiteral("volume_title")).toString().trimmed();
+    req.frontMatter.organization = arguments.value(QStringLiteral("organization")).toString().trimmed();
+    req.frontMatter.stage = arguments.value(QStringLiteral("stage")).toString().trimmed();
+    req.frontMatter.chiefEngineer = arguments.value(QStringLiteral("chief_engineer")).toString().trimmed();
+    req.frontMatter.releaseYear = arguments.value(QStringLiteral("release_year")).toVariant().toString().trimmed();
 
     int seq = 1;
     for (const QJsonValue &v : arguments.value(QStringLiteral("entries")).toArray()) {
@@ -3185,13 +3229,14 @@ QSet<QString> AiAgentService::detectToolGroupsForContext(const QString &userMess
     }
     if (hasAny({"bim", "тим", "цим", "ifc", "revit", "renga", "globalid", "входной контроль", "справка тим", "реестр тим", "project_twin", "twin", "двойник", "синхрониз", "step", "stp", "iges", "igs", "stl", "obj", "freecad", "opencascade", "cadquery", "build123d", "твердотельн", "brep",
                 "жилой дом", "жилого дома", "жилом доме", "двухэтаж", "одноэтаж", "многоэтаж", "этаж", "коттедж", "здани", "фасад", "разрез", "планировк", "архитектур", "3d", "3д",
-                "house", "building", "floor plan", "storey", "elevation", "facade", "digital twin"})) {
+                "house", "building", "floor plan", "storey", "elevation", "facade", "digital twin",
+                "фланец", "flange", "сборк", "assembly", "сопряжен", "mates", "материал", "material"})) {
         groups.insert(QStringLiteral("bim"));
     }
     if (hasAny({"начерт", "нарису", "постро", "спроектир", "сделай черт", "выпусти черт", "поправь черт", "измени черт", "исправь черт", "атрибут", "слои", "слой", "альбом", "конверт", "ifc", "geojson", "размер", "оси спдс", "аксонометр", "однолинейн", "шкаф", "щит", "профил", "пирог", "гребёнк", "гребенк", "армирован", "врс", "общие данные", "лестниц", "сварн", "план этажа", "облак", "очист", "overkill"})) {
         groups.insert(QStringLiteral("dwg_edit"));
     }
-    if (hasAny({"pdf", "иул", "md5", "crc32", "783", "экспертиз", "мгэ", "ггэ", "замечан", "буклет", "том ", "гост", "снип", "нормоконтрол", "сверь", "сравни", "расхожден", "актуальн"})) {
+    if (hasAny({"pdf", "иул", "md5", "crc32", "783", "экспертиз", "мгэ", "ггэ", "замечан", "буклет", "том ", "гост", "снип", "нормоконтрол", "сверь", "сравни", "расхожден", "актуальн", "redline", "ревиз", "вектор", "compare", "revision", "reconcil"})) {
         groups.insert(QStringLiteral("expertise_pdf"));
     }
     if (hasAny({"расписан", "cron", "крон", "каждый день", "ежедневн", "еженедельн", "ежечасн",
@@ -3877,6 +3922,45 @@ QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
         if (args.value("mode").toString().trimmed().compare(QStringLiteral("expressions"), Qt::CaseInsensitive) == 0) {
             args.insert("mode", QStringLiteral("expression"));
             if (notesOut) notesOut->append(QStringLiteral("mode:expressions→expression"));
+        }
+    } else if (toolName == QLatin1String("inspect_pdf_booklet")) {
+        if (args.contains(QStringLiteral("file_path_new")) &&
+            args.value(QStringLiteral("file_path")).toString().trimmed().isEmpty()) {
+            args.insert(QStringLiteral("file_path"), args.take(QStringLiteral("file_path_new")));
+            if (notesOut) notesOut->append(QStringLiteral("file_path_new→file_path"));
+        } else {
+            args.remove(QStringLiteral("file_path_new"));
+        }
+        if (args.contains(QStringLiteral("file_path_old")) &&
+            args.value(QStringLiteral("compare_with_path")).toString().trimmed().isEmpty()) {
+            args.insert(QStringLiteral("compare_with_path"), args.take(QStringLiteral("file_path_old")));
+            if (notesOut) notesOut->append(QStringLiteral("file_path_old→compare_with_path"));
+        } else {
+            args.remove(QStringLiteral("file_path_old"));
+        }
+        if (args.contains(QStringLiteral("output_path"))) {
+            const QString outPath = args.value(QStringLiteral("output_path")).toString().trimmed();
+            if (outPath.endsWith(QStringLiteral(".dxf"), Qt::CaseInsensitive) &&
+                args.value(QStringLiteral("export_dxf_path")).toString().trimmed().isEmpty()) {
+                args.insert(QStringLiteral("export_dxf_path"), args.take(QStringLiteral("output_path")));
+                if (notesOut) notesOut->append(QStringLiteral("output_path→export_dxf_path"));
+            } else if (outPath.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive) &&
+                       args.value(QStringLiteral("output_diff_pdf")).toString().trimmed().isEmpty()) {
+                args.insert(QStringLiteral("output_diff_pdf"), args.take(QStringLiteral("output_path")));
+                if (notesOut) notesOut->append(QStringLiteral("output_path→output_diff_pdf"));
+            }
+        }
+        if (args.contains(QStringLiteral("scale")) && !args.contains(QStringLiteral("drawing_scale"))) {
+            args.insert(QStringLiteral("drawing_scale"), args.take(QStringLiteral("scale")));
+            if (notesOut) notesOut->append(QStringLiteral("scale→drawing_scale"));
+        }
+        if (args.value(QStringLiteral("drawing_scale")).isDouble()) {
+            args.insert(QStringLiteral("drawing_scale"), QString::number(args.value(QStringLiteral("drawing_scale")).toDouble()));
+            if (notesOut) notesOut->append(QStringLiteral("drawing_scale:num→str"));
+        }
+        if (args.contains(QStringLiteral("page")) && !args.contains(QStringLiteral("export_page"))) {
+            args.insert(QStringLiteral("export_page"), args.take(QStringLiteral("page")));
+            if (notesOut) notesOut->append(QStringLiteral("page→export_page"));
         }
     } else if (toolName == QLatin1String("manage_schedule")) {
         bool validAction = false;
@@ -4901,7 +4985,7 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
             return finalizeBackgroundTool(task, executeBackgroundTool(toolName, task.workerArgs));
         }
         if (toolName == QLatin1String("inspect_pdf_booklet")) return AiCadOfficeEngine::inspectPdfBooklet(arguments);
-        if (toolName == QLatin1String("read_document_content")) return AiCadOfficeEngine::readDocumentContent(arguments);
+        if (toolName == QLatin1String("read_document_content")) return execReadDocumentContentRouting(arguments);
         if (toolName == QLatin1String("inspect_document_images")) return AiCadOfficeEngine::inspectDocumentImages(arguments);
         if (toolName == QLatin1String("inspect_word_structure")) return AiWordProEngine::inspectWordStructure(arguments);
         if (toolName == QLatin1String("generate_word_redline")) return execGenerateWordRedlineTool(arguments);
@@ -5090,7 +5174,7 @@ QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const
         }
     }
 
-    if (toolName == QStringLiteral("read_document_content")) return AiCadOfficeEngine::readDocumentContent(workerArgs);
+    if (toolName == QStringLiteral("read_document_content")) return execReadDocumentContentRouting(workerArgs);
     if (toolName == QStringLiteral("inspect_document_images")) return AiCadOfficeEngine::inspectDocumentImages(workerArgs);
     if (toolName == QStringLiteral("edit_word_document")) return AiCadOfficeEngine::editWordDocument(workerArgs);
     if (toolName == QStringLiteral("edit_excel_document")) return AiCadOfficeEngine::editExcelDocument(workerArgs);

@@ -96,7 +96,9 @@ QStringList knownWriteFields()
         QStringLiteral("output_csv_path"),
         QStringLiteral("output_json_path"),
         QStringLiteral("output_bcf_path"),
-        QStringLiteral("output_xlsx_path")
+        QStringLiteral("output_xlsx_path"),
+        QStringLiteral("export_dxf_path"),
+        QStringLiteral("output_diff_pdf")
     };
 }
 
@@ -108,6 +110,9 @@ QStringList knownReadFields()
         QStringLiteral("input_path"),
         QStringLiteral("file_path_old"),
         QStringLiteral("file_path_new"),
+        QStringLiteral("compare_with_path"),
+        QStringLiteral("file_path_a"),
+        QStringLiteral("file_path_b"),
         QStringLiteral("file_old"),
         QStringLiteral("file_new"),
         QStringLiteral("template_path"),
@@ -794,6 +799,14 @@ bool AiWorkspaceOverlay::isWriteToolByPolicy(const QString &toolName, const QJso
         return !args.value(QStringLiteral("output_csv_path")).toString().trimmed().isEmpty() ||
                !args.value(QStringLiteral("output_json_path")).toString().trimmed().isEmpty() ||
                !args.value(QStringLiteral("output_path")).toString().trimmed().isEmpty();
+    }
+    if (toolName == QLatin1String("inspect_pdf_booklet")) {
+        return !args.value(QStringLiteral("export_dxf_path")).toString().trimmed().isEmpty() ||
+               !args.value(QStringLiteral("output_diff_pdf")).toString().trimmed().isEmpty() ||
+               !args.value(QStringLiteral("output_path")).toString().trimmed().isEmpty();
+    }
+    if (toolName == QLatin1String("extract_twin_from_dwg")) {
+        return !args.value(QStringLiteral("output_path")).toString().trimmed().isEmpty();
     }
     return false;
 }
