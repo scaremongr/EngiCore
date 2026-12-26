@@ -169,6 +169,21 @@ qint64 estimateMessagesJsonBytes(const QJsonArray &messages)
     }
     return total;
 }
+
+bool isReadOnlyDiagnosticRenderTool(const QString &toolName)
+{
+    static const QSet<QString> kReadOnlyInspectRenderTools = {
+        QStringLiteral("inspect_dwg"),
+        QStringLiteral("render_dwg"),
+        QStringLiteral("render_dwg_region"),
+        QStringLiteral("inspect_dwg_region"),
+        QStringLiteral("check_drawing_quality"),
+        QStringLiteral("analyze_dwg_layout"),
+        QStringLiteral("audit_dwg_drawing"),
+        QStringLiteral("verify_dwg_drawing")
+    };
+    return kReadOnlyInspectRenderTools.contains(toolName);
+}
 } // namespace
 
 /// Live IAiModelTransport bridge for Core AiAgentRunner preserving APP01 egress gate,
@@ -213,65 +228,12 @@ public:
             return;
         }
 
-        const bool useStatefulCli =
-            mAllowStatefulCliResume &&
-            !req.requestId.startsWith(QLatin1String("spec_")) &&
-            AiCliSubscriptionBackend::isCliProvider(req.profile.provider);
-        bool localPendingStateful = false;
-        bool localPendingResume = false;
-        int localPendingMsgCount = 0;
-        QString localPendingProfileFp;
-        QHash<QString, QString> localPendingToolHashes;
-        QString localPendingPrefixHash;
-
-        // QUOTA01: resume only when provider+model+baseUrl+extraParam, the tool catalog, and the
-        // already-synced message prefix all match. Otherwise cold-start and capture a fresh session id.
-        if (useStatefulCli) {
-            const QString profileFp = quotaCliProfileFingerprint(req.profile);
-            const int total = outboundMsgs.size();
-            const bool sameProfile = profileFp == mPane->mCliSessionProfileFingerprint;
-            QJsonArray addedTools;
-            QHash<QString, QString> currentToolHashes;
-            const bool toolsCompatible = AiCliSubscriptionBackend::computeAddedToolsForResume(
-                mPane->mCliSessionSyncedToolHashes, req.tools, &addedTools, &currentToolHashes);
-            const bool prefixOk =
-                !mPane->mCliSessionId.isEmpty() &&
-                mPane->mCliSessionLastSyncedMessageCount >= 0 &&
-                mPane->mCliSessionLastSyncedMessageCount < total &&
-                mPane->mCliSessionHashPrefixCount >= 0 &&
-                mPane->mCliSessionHashPrefixCount <= mPane->mCliSessionLastSyncedMessageCount &&
-                quotaCliMessagesPrefixHash(outboundMsgs, mPane->mCliSessionHashPrefixCount) == mPane->mCliSessionPrefixHash;
-            const bool stateUsable = !mPane->mCliSessionId.isEmpty() && sameProfile && toolsCompatible && prefixOk;
-            if (!stateUsable) {
-                mPane->resetCliSessionState();
-                addedTools = QJsonArray();
-            }
-            opts.cliStatefulSession = true;
-            if (stateUsable) {
-                opts.cliResumeSessionId = mPane->mCliSessionId;
-                opts.cliSentMessageCount = mPane->mCliSessionLastSyncedMessageCount;
-                QJsonArray delta;
-                for (int i = mPane->mCliSessionLastSyncedMessageCount; i < total; ++i) {
-                    delta.append(outboundMsgs.at(i));
-                }
-                opts.cliDeltaMessages = delta;
-                opts.cliAddedTools = addedTools;
-            }
-            localPendingStateful = true;
-            localPendingResume = stateUsable;
-            localPendingMsgCount = total;
-            localPendingProfileFp = profileFp;
-            localPendingToolHashes = currentToolHashes;
-            localPendingPrefixHash = quotaCliMessagesPrefixHash(outboundMsgs, total);
-            mPane->mCliPendingStateful = true;
-            mPane->mCliPendingResume = stateUsable;
-            mPane->mCliPendingMessageCount = total;
-            mPane->mCliPendingProfileFingerprint = profileFp;
-            mPane->mCliPendingSyncedToolHashes = currentToolHashes;
-            mPane->mCliPendingPrefixHash = localPendingPrefixHash;
-        } else if (mAllowStatefulCliResume && !req.requestId.startsWith(QLatin1String("spec_"))) {
-            mPane->resetCliSessionState();
+        const bool allowCliSession =
+            mAllowStatefulCliResume && !req.requestId.startsWith(QLatin1String("spec_"));
+        if (allowCliSession) {
+            mPane->prepareCliStatefulResume(req.profile, outboundMsgs, req.tools, opts);
         }
+        const int outboundCount = outboundMsgs.size();
 
         mPane->mCoreRunnerOwnsLiveClient = true;
         mPane->mCurrentRequestMasked = usedMask;
@@ -306,7 +268,6 @@ public:
         }
 
         const AiProviderProfile profCopy = req.profile;
-        const bool allowCliCommit = mAllowStatefulCliResume && !req.requestId.startsWith(QLatin1String("spec_"));
         auto finishConn = std::make_shared<QMetaObject::Connection>();
         auto activeState = std::make_shared<ActiveRequest>();
         activeState->requestId = req.requestId;
@@ -319,9 +280,7 @@ public:
         *finishConn = QObject::connect(
             mPane->mLlmClient, &AiLlmClient::chatFinished, mPane.data(),
             [this, activeState, paneGuard, finishConn, deltaConn, reasonConn, toolStartConn, onFinished, usedMask,
-             reqId = req.requestId, profCopy, allowCliCommit,
-             localPendingStateful, localPendingResume, localPendingMsgCount,
-             localPendingProfileFp, localPendingToolHashes, localPendingPrefixHash](const AiLlmResponse &resp) {
+             reqId = req.requestId, profCopy, allowCliSession, outboundCount](const AiLlmResponse &resp) {
                 QObject::disconnect(deltaConn);
                 QObject::disconnect(reasonConn);
                 QObject::disconnect(toolStartConn);
@@ -337,74 +296,14 @@ public:
                 if (paneGuard) {
                     paneGuard->mCoreRunnerOwnsLiveClient = false;
                     const bool isResumedCliTurn =
-                        localPendingStateful && localPendingResume && !resp.cliUsedResumeFallback;
-                    const AiTokenUsage effectiveUsage = AiCliSubscriptionBackend::normalizeTurnUsage(
-                        profCopy.provider,
-                        isResumedCliTurn,
-                        resp.usage,
-                        paneGuard->mCliSessionCumulativePromptTokens,
-                        paneGuard->mCliSessionCumulativeCachedTokens,
-                        paneGuard->mLastPromptTokens);
-                    effective.usage = effectiveUsage;
-                    if (effectiveUsage.promptTokens > 0 || effectiveUsage.completionTokens > 0) {
-                        if (effectiveUsage.promptTokens > 0) {
-                            paneGuard->mLastPromptTokens = effectiveUsage.promptTokens;
-                            paneGuard->mMsgCountAtLastPrompt = qMax(paneGuard->mMessages.size(), localPendingMsgCount);
-                        }
-                        paneGuard->mSessionPromptTokens += effectiveUsage.promptTokens;
-                        paneGuard->mSessionCompletionTokens += effectiveUsage.completionTokens;
-                        paneGuard->mSessionCachedTokens += effectiveUsage.cachedTokens;
-                        if (effectiveUsage.costUsd >= 0.0) {
-                            paneGuard->mSessionCostUsd += effectiveUsage.costUsd;
-                            paneGuard->mHasCostInfo = true;
-                        }
-                        QJsonArray pidArr;
-                        for (int pid : paneGuard->collectInvolvedProjectIds()) {
-                            if (pid > 0) pidArr.append(pid);
-                        }
-                        AiHostRegistry::host()->recordRemoteSecurityAuditEvent(QJsonObject{
-                            {QStringLiteral("event_type"), QStringLiteral("llm_usage")},
-                            {QStringLiteral("purpose"), QStringLiteral("chat_usage")},
-                            {QStringLiteral("decision_code"), QStringLiteral("response_completed")},
-                            {QStringLiteral("tier"), AiPrivacyShield::tierCode(AiPrivacyShield::classifyProviderTier(profCopy))},
-                            {QStringLiteral("provider"), profCopy.id},
-                            {QStringLiteral("host"), QUrl::fromUserInput(profCopy.baseUrl.trimmed()).host()},
-                            {QStringLiteral("model"), profCopy.model},
-                            {QStringLiteral("project_ids"), pidArr},
-                            {QStringLiteral("prompt_tokens"), effectiveUsage.promptTokens},
-                            {QStringLiteral("completion_tokens"), effectiveUsage.completionTokens},
-                            {QStringLiteral("blocked"), false}
-                        });
-                    }
+                        allowCliSession && paneGuard->mCliPendingStateful &&
+                        paneGuard->mCliPendingResume && !resp.cliUsedResumeFallback;
+                    effective.usage = paneGuard->recordTurnUsageAndSecurityAudit(
+                        profCopy, resp, isResumedCliTurn, qMax(paneGuard->mMessages.size(), outboundCount));
 
                     // QUOTA01: commit or invalidate stateful CLI session mirror
-                    if (allowCliCommit && localPendingStateful) {
-                        if (!resp.ok) {
-                            paneGuard->resetCliSessionState();
-                        } else {
-                            if (!resp.cliSessionId.trimmed().isEmpty()) {
-                                paneGuard->mCliSessionId = resp.cliSessionId.trimmed();
-                            } else if (localPendingResume && !resp.cliUsedResumeFallback) {
-                                // Remote CLI did not echo the id: keep the known session id for the next resume.
-                            } else {
-                                paneGuard->mCliSessionId.clear();
-                            }
-                            if (paneGuard->mCliSessionId.isEmpty()) {
-                                paneGuard->resetCliSessionState();
-                            } else {
-                                paneGuard->mCliSessionProfileFingerprint = localPendingProfileFp;
-                                paneGuard->mCliSessionSyncedToolHashes = localPendingToolHashes;
-                                paneGuard->mCliSessionLastSyncedMessageCount = localPendingMsgCount + 1;
-                                paneGuard->mCliSessionHashPrefixCount = localPendingMsgCount;
-                                paneGuard->mCliSessionPrefixHash = localPendingPrefixHash;
-                                paneGuard->mCliPendingStateful = false;
-                                paneGuard->mCliPendingResume = false;
-                                paneGuard->mCliPendingMessageCount = 0;
-                                paneGuard->mCliPendingProfileFingerprint.clear();
-                                paneGuard->mCliPendingSyncedToolHashes.clear();
-                                paneGuard->mCliPendingPrefixHash.clear();
-                            }
-                        }
+                    if (allowCliSession && paneGuard->mCliPendingStateful) {
+                        paneGuard->commitCliStatefulResume(resp, outboundCount + 1);
                     }
 
                     effective = paneGuard->unmaskResponseIfNeeded(effective, usedMask);
@@ -1186,6 +1085,230 @@ void AiChatSessionPane::resetCliSessionState()
     mCliPendingPrefixHash.clear();
 }
 
+void AiChatSessionPane::clearActiveStreamingUiState()
+{
+    if (mStreamRenderTimer) mStreamRenderTimer->stop();
+    removeStreamingPreviewTail();
+    mStreamingBuffer.clear();
+    mStreamingReasoningBuffer.clear();
+    mStreamThinkingCommitted = false;
+    mStreamThinkingEntryIdx = -1;
+}
+
+void AiChatSessionPane::prepareCliStatefulResume(const AiProviderProfile &profile,
+                                                 const QJsonArray &outboundMsgs,
+                                                 const QJsonArray &tools,
+                                                 AiChatOptions &opts)
+{
+    if (!AiCliSubscriptionBackend::isCliProvider(profile.provider)) {
+        resetCliSessionState();
+        return;
+    }
+    const QString profileFp = quotaCliProfileFingerprint(profile);
+    const int total = outboundMsgs.size();
+    const bool sameProfile = (profileFp == mCliSessionProfileFingerprint);
+    QJsonArray addedTools;
+    QHash<QString, QString> currentToolHashes;
+    const bool toolsCompatible = AiCliSubscriptionBackend::computeAddedToolsForResume(
+        mCliSessionSyncedToolHashes, tools, &addedTools, &currentToolHashes);
+    const bool prefixOk =
+        !mCliSessionId.isEmpty() &&
+        mCliSessionLastSyncedMessageCount >= 0 &&
+        mCliSessionLastSyncedMessageCount < total &&
+        mCliSessionHashPrefixCount >= 0 &&
+        mCliSessionHashPrefixCount <= mCliSessionLastSyncedMessageCount &&
+        quotaCliMessagesPrefixHash(outboundMsgs, mCliSessionHashPrefixCount) == mCliSessionPrefixHash;
+    const bool stateUsable = !mCliSessionId.isEmpty() && sameProfile && toolsCompatible && prefixOk;
+    if (!stateUsable) {
+        resetCliSessionState();
+        addedTools = QJsonArray();
+    }
+    opts.cliStatefulSession = true;
+    if (stateUsable) {
+        opts.cliResumeSessionId = mCliSessionId;
+        opts.cliSentMessageCount = mCliSessionLastSyncedMessageCount;
+        QJsonArray delta;
+        for (int i = mCliSessionLastSyncedMessageCount; i < total; ++i) {
+            delta.append(outboundMsgs.at(i));
+        }
+        opts.cliDeltaMessages = delta;
+        opts.cliAddedTools = addedTools;
+    }
+    mCliPendingStateful = true;
+    mCliPendingResume = stateUsable;
+    mCliPendingMessageCount = total;
+    mCliPendingProfileFingerprint = profileFp;
+    mCliPendingSyncedToolHashes = currentToolHashes;
+    mCliPendingPrefixHash = quotaCliMessagesPrefixHash(outboundMsgs, total);
+}
+
+void AiChatSessionPane::commitCliStatefulResume(const AiLlmResponse &resp, int messageCountUpperBound)
+{
+    if (!mCliPendingStateful) {
+        return;
+    }
+    if (!resp.ok) {
+        resetCliSessionState();
+        return;
+    }
+    if (!resp.cliSessionId.trimmed().isEmpty()) {
+        mCliSessionId = resp.cliSessionId.trimmed();
+    } else if (mCliPendingResume && !resp.cliUsedResumeFallback) {
+        // Remote CLI did not echo the id: keep the known session id for the next resume.
+    } else {
+        mCliSessionId.clear();
+    }
+    if (mCliSessionId.isEmpty()) {
+        resetCliSessionState();
+        return;
+    }
+    const int bound = qMax(0, messageCountUpperBound);
+    mCliSessionProfileFingerprint = mCliPendingProfileFingerprint;
+    mCliSessionSyncedToolHashes = mCliPendingSyncedToolHashes;
+    mCliSessionLastSyncedMessageCount = qMin(mCliPendingMessageCount + 1, bound);
+    mCliSessionHashPrefixCount = qMin(mCliPendingMessageCount, bound);
+    mCliSessionPrefixHash = mCliPendingPrefixHash;
+    mCliPendingStateful = false;
+    mCliPendingResume = false;
+    mCliPendingMessageCount = 0;
+    mCliPendingProfileFingerprint.clear();
+    mCliPendingSyncedToolHashes.clear();
+    mCliPendingPrefixHash.clear();
+}
+
+AiTokenUsage AiChatSessionPane::recordTurnUsageAndSecurityAudit(const AiProviderProfile &profile,
+                                                                const AiLlmResponse &resp,
+                                                                bool isResumedCliTurn,
+                                                                int msgCountSnapshot)
+{
+    const AiTokenUsage effectiveUsage = AiCliSubscriptionBackend::normalizeTurnUsage(
+        profile.provider,
+        isResumedCliTurn,
+        resp.usage,
+        mCliSessionCumulativePromptTokens,
+        mCliSessionCumulativeCachedTokens,
+        mLastPromptTokens);
+    if (effectiveUsage.promptTokens > 0 || effectiveUsage.completionTokens > 0) {
+        if (effectiveUsage.promptTokens > 0) {
+            mLastPromptTokens = effectiveUsage.promptTokens;
+            mMsgCountAtLastPrompt = msgCountSnapshot;
+        }
+        mSessionPromptTokens += effectiveUsage.promptTokens;
+        mSessionCompletionTokens += effectiveUsage.completionTokens;
+        mSessionCachedTokens += effectiveUsage.cachedTokens;
+        if (effectiveUsage.costUsd >= 0.0) {
+            mSessionCostUsd += effectiveUsage.costUsd;
+            mHasCostInfo = true;
+        }
+        QJsonArray pidArr;
+        for (int pid : collectInvolvedProjectIds()) {
+            if (pid > 0) pidArr.append(pid);
+        }
+        AiHostRegistry::host()->recordRemoteSecurityAuditEvent(QJsonObject{
+            {QStringLiteral("event_type"), QStringLiteral("llm_usage")},
+            {QStringLiteral("purpose"), QStringLiteral("chat_usage")},
+            {QStringLiteral("decision_code"), QStringLiteral("response_completed")},
+            {QStringLiteral("tier"), AiPrivacyShield::tierCode(AiPrivacyShield::classifyProviderTier(profile))},
+            {QStringLiteral("provider"), profile.id},
+            {QStringLiteral("host"), QUrl::fromUserInput(profile.baseUrl.trimmed()).host()},
+            {QStringLiteral("model"), profile.model},
+            {QStringLiteral("project_ids"), pidArr},
+            {QStringLiteral("prompt_tokens"), effectiveUsage.promptTokens},
+            {QStringLiteral("completion_tokens"), effectiveUsage.completionTokens},
+            {QStringLiteral("blocked"), false}
+        });
+    }
+    return effectiveUsage;
+}
+
+void AiChatSessionPane::beginAutonomousTurnFileRollbackJournal()
+{
+    if (mExecutionMode == AiExecutionMode::PlanStaging) {
+        return;
+    }
+    mLastTurnFileJournal.beginTurn(QDir::tempPath() + QStringLiteral("/aicore_turn_rollback"));
+    updateUndoTurnBarUi();
+}
+
+void AiChatSessionPane::snapshotLocalToolPathsBeforeWrite(const QString &toolName, const QJsonObject &args)
+{
+    if (mExecutionMode == AiExecutionMode::PlanStaging || !mService ||
+        mService->isReadOnlyToolCall(toolName, args)) {
+        return;
+    }
+    for (const char *k : {"output_path", "file_path", "path", "target_path", "dest_path"}) {
+        const QString raw = args.value(QLatin1String(k)).toString().trimmed();
+        if (raw.isEmpty()) continue;
+        const QString resolved = resolveLocalToolFilePath(raw);
+        if (!resolved.isEmpty()) {
+            mLastTurnFileJournal.snapshotBeforeWrite(resolved, toolName);
+        }
+    }
+}
+
+void AiChatSessionPane::recordTouchedLocalToolPathsAfterWrite(const QString &toolName,
+                                                              const QJsonObject &args,
+                                                              const QJsonObject &result)
+{
+    if (mExecutionMode == AiExecutionMode::PlanStaging || !mService ||
+        mService->isReadOnlyToolCall(toolName, args)) {
+        return;
+    }
+    const QJsonObject rSub = result.value(QStringLiteral("result")).isObject()
+        ? result.value(QStringLiteral("result")).toObject()
+        : result;
+    for (const char *k : {"output_path", "file_path", "path", "written_path"}) {
+        const QString p1 = resolveLocalToolFilePath(rSub.value(QLatin1String(k)).toString());
+        if (!p1.isEmpty()) mLastTurnFileJournal.recordTouchedPath(p1, toolName);
+        const QString p2 = resolveLocalToolFilePath(args.value(QLatin1String(k)).toString());
+        if (!p2.isEmpty()) mLastTurnFileJournal.recordTouchedPath(p2, toolName);
+    }
+}
+
+void AiChatSessionPane::finalizeTurnDeliveryFeedback(bool emptyAnswerWithoutLedger, bool runnerActive)
+{
+    if (mLastDeliveryStatus == AiRunDeliveryStatus::Error) {
+        QStringList details;
+        for (const auto &fr : mTurnVerificationLedger.failedRecords()) {
+            details << QStringLiteral("%1 (%2)").arg(QFileInfo(fr.targetKey).fileName(), fr.outcome.status);
+        }
+        for (const auto &sr : mTurnVerificationLedger.staleRecords()) {
+            details << QStringLiteral("%1 (устарел: %2)").arg(QFileInfo(sr.targetKey).fileName(), sr.staleReason);
+        }
+        if (details.isEmpty() && emptyAnswerWithoutLedger) {
+            appendSystemNote(tr("⚠ Пустая выдача: модель завершила ход без текста и без подтверждённых результатов."), true);
+        } else if (!details.isEmpty()) {
+            appendSystemNote(tr("⚠ Итог помечен как ошибка (%1): %2")
+                                 .arg(aiRunDeliveryStatusToString(mLastDeliveryStatus),
+                                      details.join(QStringLiteral("; ")).toHtmlEscaped()), true);
+        }
+    } else if (mLastDeliveryStatus == AiRunDeliveryStatus::PartialResult) {
+        QStringList details;
+        for (const auto &fr : mTurnVerificationLedger.failedRecords()) {
+            details << QStringLiteral("%1 (%2)").arg(QFileInfo(fr.targetKey).fileName(), fr.outcome.status);
+        }
+        for (const auto &sr : mTurnVerificationLedger.staleRecords()) {
+            details << QStringLiteral("%1 (устарел)").arg(QFileInfo(sr.targetKey).fileName());
+        }
+        if (!details.isEmpty()) {
+            appendSystemNote(tr("⚠ Частичный результат: часть файлов подтверждена, но есть непроверенные или устаревшие цели: %1")
+                                 .arg(details.join(QStringLiteral("; ")).toHtmlEscaped()), false);
+        }
+    }
+    if (mAgentTelemetryBar) {
+        QString runnerLabel = tr("Готов");
+        if (mLastDeliveryStatus == AiRunDeliveryStatus::Error) runnerLabel = tr("Ошибка проверки");
+        else if (mLastDeliveryStatus == AiRunDeliveryStatus::PartialResult) runnerLabel = tr("Частичный результат");
+        else if (mLastDeliveryStatus == AiRunDeliveryStatus::Draft) {
+            runnerLabel = mTurnVerificationLedger.hasAnyUnverifiedDiskOutput()
+                ? tr("Черновик (без доменной проверки)")
+                : tr("Черновик");
+        } else if (mLastDeliveryStatus == AiRunDeliveryStatus::Waiting) runnerLabel = tr("Ожидание");
+        else if (mLastDeliveryStatus == AiRunDeliveryStatus::VerifiedDelivery) runnerLabel = tr("Подтверждено");
+        mAgentTelemetryBar->updateRunnerState(runnerLabel, runnerActive);
+    }
+}
+
 void AiChatSessionPane::sendChatCompletionRequest()
 {
     const auto profile = currentProfile();
@@ -1389,22 +1512,14 @@ void AiChatSessionPane::sendChatCompletionRequest()
         } else {
             // S2-06: In Autonomous mode, snapshot any target local files BEFORE write tools execute
             // so the engineer can roll back all file mutations of the last turn in 1 click!
-            mLastTurnFileJournal.beginTurn(QDir::tempPath() + QStringLiteral("/aicore_turn_rollback"));
-            updateUndoTurnBarUi();
+            beginAutonomousTurnFileRollbackJournal();
             rDeps.toolInterceptorOnlyForWrites = true;
             rDeps.toolInterceptor = [selfGuard](const QString &toolName,
                                                 const QJsonObject &normArgs,
                                                 const AiRunContext &) -> AiToolInterceptOutcome {
                 AiToolInterceptOutcome out; // pass-through (handled=false)
-                if (!selfGuard || !selfGuard->mService) return out;
-                if (selfGuard->mService->isReadOnlyToolCall(toolName, normArgs)) return out;
-                for (const char *k : {"output_path", "file_path", "path", "target_path", "dest_path"}) {
-                    const QString raw = normArgs.value(QLatin1String(k)).toString().trimmed();
-                    if (raw.isEmpty()) continue;
-                    const QString resolved = selfGuard->resolveLocalToolFilePath(raw);
-                    if (!resolved.isEmpty()) {
-                        selfGuard->mLastTurnFileJournal.snapshotBeforeWrite(resolved, toolName);
-                    }
+                if (selfGuard) {
+                    selfGuard->snapshotLocalToolPathsBeforeWrite(toolName, normArgs);
                 }
                 return out;
             };
@@ -1614,18 +1729,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     logEntry.ok = tOk;
                     logEntry.shortError = shortErr;
                     if (tOk) {
-                        if (selfGuard->mExecutionMode != AiExecutionMode::PlanStaging &&
-                            selfGuard->mService && !selfGuard->mService->isReadOnlyToolCall(tName, tArgs)) {
-                            const QJsonObject rSub = tRes.value(QStringLiteral("result")).isObject()
-                                ? tRes.value(QStringLiteral("result")).toObject()
-                                : tRes;
-                            for (const char *k : {"output_path", "file_path", "path", "written_path"}) {
-                                const QString p1 = selfGuard->resolveLocalToolFilePath(rSub.value(QLatin1String(k)).toString());
-                                if (!p1.isEmpty()) selfGuard->mLastTurnFileJournal.recordTouchedPath(p1, tName);
-                                const QString p2 = selfGuard->resolveLocalToolFilePath(tArgs.value(QLatin1String(k)).toString());
-                                if (!p2.isEmpty()) selfGuard->mLastTurnFileJournal.recordTouchedPath(p2, tName);
-                            }
-                        }
+                        selfGuard->recordTouchedLocalToolPathsAfterWrite(tName, tArgs, tRes);
                         extractToolVisualsAndFiles(tName, tRes, tVisionImages, selfGuard->sessionMediaDir(),
                                                    logEntry.images, logEntry.files);
                     }
@@ -1633,21 +1737,24 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     selfGuard->mToolLogs.append(logEntry);
                     selfGuard->appendToolLogNote(logIdx);
                     if (!logEntry.images.isEmpty() || !logEntry.files.isEmpty()) {
-                        QString srcInPath = tArgs.value(QStringLiteral("file_path")).toString();
-                        if (srcInPath.isEmpty()) {
-                            srcInPath = tArgs.value(QStringLiteral("output_path")).toString();
+                        const QJsonObject rSub = tRes.value(QStringLiteral("result")).isObject()
+                            ? tRes.value(QStringLiteral("result")).toObject()
+                            : tRes;
+                        const bool skipDiag = isReadOnlyDiagnosticRenderTool(tName) &&
+                                              rSub.value(QStringLiteral("output_path")).toString().trimmed().isEmpty() &&
+                                              rSub.value(QStringLiteral("staged_path")).toString().trimmed().isEmpty();
+                        if (!skipDiag) {
+                            QString srcInPath = tArgs.value(QStringLiteral("file_path")).toString();
+                            if (srcInPath.isEmpty()) {
+                                srcInPath = tArgs.value(QStringLiteral("output_path")).toString();
+                            }
+                            selfGuard->recordTurnFinalVisualsAndFiles(tName, logEntry.images, logEntry.files, srcInPath);
+                            selfGuard->notifySessionFilesChanged();
                         }
-                        selfGuard->recordTurnFinalVisualsAndFiles(tName, logEntry.images, logEntry.files, srcInPath);
-                        selfGuard->notifySessionFilesChanged();
                     }
                 }
             } else if (ev.kind == QLatin1String("waiting_input")) {
-                if (selfGuard->mStreamRenderTimer) selfGuard->mStreamRenderTimer->stop();
-                selfGuard->removeStreamingPreviewTail();
-                selfGuard->mStreamingBuffer.clear();
-                selfGuard->mStreamingReasoningBuffer.clear();
-                selfGuard->mStreamThinkingCommitted = false;
-                selfGuard->mStreamThinkingEntryIdx = -1;
+                selfGuard->clearActiveStreamingUiState();
                 if (selfGuard->mActiveCoreRunner) {
                     if (!selfGuard->mActiveCoreRunner->messages().isEmpty()) {
                         selfGuard->mMessages = selfGuard->mActiveCoreRunner->messages();
@@ -1683,12 +1790,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 }
                 selfGuard->saveCurrentSession();
             } else if (ev.kind == QLatin1String("completed")) {
-                if (selfGuard->mStreamRenderTimer) selfGuard->mStreamRenderTimer->stop();
-                selfGuard->removeStreamingPreviewTail();
-                selfGuard->mStreamingBuffer.clear();
-                selfGuard->mStreamingReasoningBuffer.clear();
-                selfGuard->mStreamThinkingCommitted = false;
-                selfGuard->mStreamThinkingEntryIdx = -1;
+                selfGuard->clearActiveStreamingUiState();
                 if (selfGuard->mActiveCoreRunner) {
                     if (!selfGuard->mActiveCoreRunner->messages().isEmpty()) {
                         selfGuard->mMessages = selfGuard->mActiveCoreRunner->messages();
@@ -1739,46 +1841,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
                         selfGuard->notifySessionFilesChanged();
                     }
                 }
-                if (selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::Error) {
-                    QStringList details;
-                    for (const auto &fr : selfGuard->mTurnVerificationLedger.failedRecords()) {
-                        details << QStringLiteral("%1 (%2)").arg(QFileInfo(fr.targetKey).fileName(), fr.outcome.status);
-                    }
-                    for (const auto &sr : selfGuard->mTurnVerificationLedger.staleRecords()) {
-                        details << QStringLiteral("%1 (устарел: %2)").arg(QFileInfo(sr.targetKey).fileName(), sr.staleReason);
-                    }
-                    if (!details.isEmpty()) {
-                        selfGuard->appendSystemNote(
-                            tr("⚠ Итог помечен как ошибка (%1): %2")
-                                .arg(aiRunDeliveryStatusToString(selfGuard->mLastDeliveryStatus),
-                                     details.join(QStringLiteral("; ")).toHtmlEscaped()), true);
-                    }
-                } else if (selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::PartialResult) {
-                    QStringList details;
-                    for (const auto &fr : selfGuard->mTurnVerificationLedger.failedRecords()) {
-                        details << QStringLiteral("%1 (%2)").arg(QFileInfo(fr.targetKey).fileName(), fr.outcome.status);
-                    }
-                    for (const auto &sr : selfGuard->mTurnVerificationLedger.staleRecords()) {
-                        details << QStringLiteral("%1 (устарел)").arg(QFileInfo(sr.targetKey).fileName());
-                    }
-                    if (!details.isEmpty()) {
-                        selfGuard->appendSystemNote(
-                            tr("⚠ Частичный результат: часть файлов подтверждена, но есть непроверенные или устаревшие цели: %1")
-                                .arg(details.join(QStringLiteral("; ")).toHtmlEscaped()), false);
-                    }
-                }
-                if (selfGuard->mAgentTelemetryBar) {
-                    QString runnerLabel = tr("Готов");
-                    if (selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::Error) runnerLabel = tr("Ошибка проверки");
-                    else if (selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::PartialResult) runnerLabel = tr("Частичный результат");
-                    else if (selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::Draft)
-                        runnerLabel = selfGuard->mTurnVerificationLedger.hasAnyUnverifiedDiskOutput()
-                            ? tr("Черновик (без доменной проверки)")
-                            : tr("Черновик");
-                    else if (selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::Waiting) runnerLabel = tr("Ожидание");
-                    else if (selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::VerifiedDelivery) runnerLabel = tr("Подтверждено");
-                    selfGuard->mAgentTelemetryBar->updateRunnerState(runnerLabel, true);
-                }
+                selfGuard->finalizeTurnDeliveryFeedback(/*emptyAnswerWithoutLedger=*/false, /*runnerActive=*/true);
                 selfGuard->setBusy(false);
                 selfGuard->updateUndoTurnBarUi();
                 selfGuard->refreshContextBudgetIndicator();
@@ -1792,12 +1855,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
                        ev.kind == QLatin1String("edit_verification_failed") ||
                        ev.kind == QLatin1String("reasoning_loop_detected") ||
                        (AiAgentRunner::isTerminalState(ev.state) && ev.state != AiAgentRunState::Completed)) {
-                if (selfGuard->mStreamRenderTimer) selfGuard->mStreamRenderTimer->stop();
-                selfGuard->removeStreamingPreviewTail();
-                selfGuard->mStreamingBuffer.clear();
-                selfGuard->mStreamingReasoningBuffer.clear();
-                selfGuard->mStreamThinkingCommitted = false;
-                selfGuard->mStreamThinkingEntryIdx = -1;
+                selfGuard->clearActiveStreamingUiState();
                 selfGuard->mTurnFinalImages.clear();
                 selfGuard->mTurnFinalFiles.clear();
                 const QString errMsg = ev.payload.value(QStringLiteral("error")).toString().trimmed();
@@ -1843,6 +1901,10 @@ void AiChatSessionPane::sendChatCompletionRequest()
         return;
     }
 
+    // Legacy non-AiAgentRunner loop (kept for explicit test hooks when setForceCoreRunnerOnLiveChat(false))
+    if (mAgentStepCount == 0) {
+        beginAutonomousTurnFileRollbackJournal();
+    }
     refreshContextBudgetIndicator();
     if (mAgentTelemetryBar) {
         mAgentTelemetryBar->updateRunnerState(tr("Запрос к модели"), false);
@@ -1871,48 +1933,8 @@ void AiChatSessionPane::sendChatCompletionRequest()
     }
     mCurrentRequestMasked = usedMask;
 
-    // QUOTA01: resume only when provider+model+baseUrl+extraParam, the tool catalog, and the
-    // already-synced message prefix all match. Otherwise cold-start and capture a fresh session id.
-    if (AiCliSubscriptionBackend::isCliProvider(profile.provider)) {
-        const QString profileFp = quotaCliProfileFingerprint(profile);
-        const int total = outboundMsgs.size();
-        const bool sameProfile = profileFp == mCliSessionProfileFingerprint;
-        QJsonArray addedTools;
-        QHash<QString, QString> currentToolHashes;
-        const bool toolsCompatible = AiCliSubscriptionBackend::computeAddedToolsForResume(
-            mCliSessionSyncedToolHashes, tools, &addedTools, &currentToolHashes);
-        const bool prefixOk =
-            !mCliSessionId.isEmpty() &&
-            mCliSessionLastSyncedMessageCount >= 0 &&
-            mCliSessionLastSyncedMessageCount < total &&
-            mCliSessionHashPrefixCount >= 0 &&
-            mCliSessionHashPrefixCount <= mCliSessionLastSyncedMessageCount &&
-            quotaCliMessagesPrefixHash(outboundMsgs, mCliSessionHashPrefixCount) == mCliSessionPrefixHash;
-        const bool stateUsable = !mCliSessionId.isEmpty() && sameProfile && toolsCompatible && prefixOk;
-        if (!stateUsable) {
-            resetCliSessionState();
-            addedTools = QJsonArray();
-        }
-        opts.cliStatefulSession = true;
-        if (stateUsable) {
-            opts.cliResumeSessionId = mCliSessionId;
-            opts.cliSentMessageCount = mCliSessionLastSyncedMessageCount;
-            QJsonArray delta;
-            for (int i = mCliSessionLastSyncedMessageCount; i < total; ++i) {
-                delta.append(outboundMsgs.at(i));
-            }
-            opts.cliDeltaMessages = delta;
-            opts.cliAddedTools = addedTools;
-        }
-        mCliPendingStateful = true;
-        mCliPendingResume = stateUsable;
-        mCliPendingMessageCount = total;
-        mCliPendingProfileFingerprint = profileFp;
-        mCliPendingSyncedToolHashes = currentToolHashes;
-        mCliPendingPrefixHash = quotaCliMessagesPrefixHash(outboundMsgs, total);
-    } else {
-        resetCliSessionState();
-    }
+    // QUOTA01: unified stateful CLI session resume
+    prepareCliStatefulResume(profile, outboundMsgs, tools, opts);
     mLlmClient->sendChat(profile, outboundMsgs, tools, opts);
 }
 
@@ -2160,60 +2182,17 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
     if (!mBusy) {
         return;
     }
-    if (mStreamRenderTimer) mStreamRenderTimer->stop();
     QScrollBar *sb = mChatView ? mChatView->verticalScrollBar() : nullptr;
     const bool stickToBottom = !sb || (sb->maximum() - sb->value()) <= 48;
     const int savedScrollVal = sb ? sb->value() : 0;
 
     const bool hadCommittedThinking = mStreamThinkingCommitted;
     const int committedThinkingIdx = mStreamThinkingEntryIdx;
-    mStreamThinkingCommitted = false;
-    mStreamThinkingEntryIdx = -1;
-
-    mStreamingBuffer.clear();
-    mStreamingReasoningBuffer.clear();
-    removeStreamingPreviewTail();
+    clearActiveStreamingUiState();
 
     // Accumulate token / cache / cost telemetry (normalizing cumulative Codex CLI thread usage)
     const bool isResumedCliTurn = mCliPendingStateful && mCliPendingResume && !response.cliUsedResumeFallback;
-    const AiTokenUsage effectiveUsage = AiCliSubscriptionBackend::normalizeTurnUsage(
-        currentProfile().provider,
-        isResumedCliTurn,
-        response.usage,
-        mCliSessionCumulativePromptTokens,
-        mCliSessionCumulativeCachedTokens,
-        mLastPromptTokens);
-    if (effectiveUsage.promptTokens > 0 || effectiveUsage.completionTokens > 0) {
-        if (effectiveUsage.promptTokens > 0) {
-            mLastPromptTokens = effectiveUsage.promptTokens;
-            mMsgCountAtLastPrompt = mMessages.size();
-        }
-        mSessionPromptTokens += effectiveUsage.promptTokens;
-        mSessionCompletionTokens += effectiveUsage.completionTokens;
-        mSessionCachedTokens += effectiveUsage.cachedTokens;
-        if (effectiveUsage.costUsd >= 0.0) {
-            mSessionCostUsd += effectiveUsage.costUsd;
-            mHasCostInfo = true;
-        }
-        const AiProviderProfile curProf = currentProfile();
-        QJsonArray pidArr;
-        for (int pid : collectInvolvedProjectIds()) {
-            if (pid > 0) pidArr.append(pid);
-        }
-        AiHostRegistry::host()->recordRemoteSecurityAuditEvent(QJsonObject{
-            {QStringLiteral("event_type"), QStringLiteral("llm_usage")},
-            {QStringLiteral("purpose"), QStringLiteral("chat_usage")},
-            {QStringLiteral("decision_code"), QStringLiteral("response_completed")},
-            {QStringLiteral("tier"), AiPrivacyShield::tierCode(AiPrivacyShield::classifyProviderTier(curProf))},
-            {QStringLiteral("provider"), curProf.id},
-            {QStringLiteral("host"), QUrl::fromUserInput(curProf.baseUrl.trimmed()).host()},
-            {QStringLiteral("model"), curProf.model},
-            {QStringLiteral("project_ids"), pidArr},
-            {QStringLiteral("prompt_tokens"), effectiveUsage.promptTokens},
-            {QStringLiteral("completion_tokens"), effectiveUsage.completionTokens},
-            {QStringLiteral("blocked"), false}
-        });
-    }
+    recordTurnUsageAndSecurityAudit(currentProfile(), response, isResumedCliTurn, mMessages.size());
 
     if (!response.ok) {
         // QUOTA01: a failed turn invalidates the remote CLI session; the next request cold-starts.
@@ -2254,6 +2233,7 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
         }
         mPausedOnError = true;
         setBusy(false);
+        updateUndoTurnBarUi();
         if (mAgentTelemetryBar) {
             mAgentTelemetryBar->updateRunnerState(tr("Ошибка"), false);
         }
@@ -2301,38 +2281,8 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
     }
     mMessages.append(assistantMsgForHistory);
 
-    // QUOTA01: commit the stateful CLI session mirror. The assistant reply is already part of the
-    // remote session (and skipped in the next delta), so "last synced" points just past it.
-    if (mCliPendingStateful) {
-        if (!response.cliSessionId.trimmed().isEmpty()) {
-            mCliSessionId = response.cliSessionId.trimmed();
-        } else if (mCliPendingResume && !response.cliUsedResumeFallback) {
-            // Remote CLI did not echo the id: keep the known session id for the next resume.
-        } else {
-            mCliSessionId.clear();
-        }
-        if (mCliSessionId.isEmpty()) {
-            mCliSessionProfileFingerprint.clear();
-            mCliSessionSyncedToolHashes.clear();
-            mCliSessionLastSyncedMessageCount = 0;
-            mCliSessionHashPrefixCount = 0;
-            mCliSessionPrefixHash.clear();
-            mCliSessionCumulativePromptTokens = 0;
-            mCliSessionCumulativeCachedTokens = 0;
-        } else {
-            mCliSessionProfileFingerprint = mCliPendingProfileFingerprint;
-            mCliSessionSyncedToolHashes = mCliPendingSyncedToolHashes;
-            mCliSessionLastSyncedMessageCount = qMin(mCliPendingMessageCount + 1, mMessages.size());
-            mCliSessionHashPrefixCount = qMin(mCliPendingMessageCount, mMessages.size());
-            mCliSessionPrefixHash = mCliPendingPrefixHash;
-        }
-        mCliPendingStateful = false;
-        mCliPendingResume = false;
-        mCliPendingMessageCount = 0;
-        mCliPendingProfileFingerprint.clear();
-        mCliPendingSyncedToolHashes.clear();
-        mCliPendingPrefixHash.clear();
-    }
+    // QUOTA01: unified stateful CLI session mirror commit
+    commitCliStatefulResume(response, mMessages.size());
 
     // Show model chain-of-thought / reasoning block (if already committed live at start of answer stream,
     // keep it seamlessly in place and only refresh its full text without flickering or duplicating!)
@@ -2367,36 +2317,20 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
         extractQuickChoices(cleanResp.content, &dummySuggestMulti).isEmpty() &&
         AiLlmClient::looksLikePrematureToolDrop(cleanResp.content);
 
-        const bool isFinalAnswer = (cleanResp.toolCalls.isEmpty() && !shouldAutoNudgePrematureDrop) || !mService;
+    const bool isFinalAnswer = (cleanResp.toolCalls.isEmpty() && !shouldAutoNudgePrematureDrop) || !mService;
     if (!cleanResp.content.isEmpty() || (isFinalAnswer && (!mTurnFinalImages.isEmpty() || !mTurnFinalFiles.isEmpty()))) {
-        AiTranscriptEntry e;
-        e.kind = AiTranscriptEntry::Kind::Message;
-        e.roleTitle = tr("ИИ-Инженер");
-        e.rawText = cleanResp.content;
-        e.isUser = false;
-        bool needsRerender = false;
-        bool addedFiles = false;
+        QList<AiChatImageItem> finalImgs;
+        QList<AiChatFileCard> finalFiles;
         if (isFinalAnswer) {
-            e.images = mTurnFinalImages;
-            e.files = mTurnFinalFiles;
+            finalImgs = mTurnFinalImages;
+            finalFiles = mTurnFinalFiles;
             mTurnFinalImages.clear();
             mTurnFinalFiles.clear();
-            if (!e.files.isEmpty()) {
-                addedFiles = true;
-                needsRerender = applyDeliverableVersioningAcrossTurns(e.files);
-                notifySessionFilesChanged();
-            }
         }
-        const int entryIdx = mTranscript.size();
-        mTranscript.append(e);
+        appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, cleanResp.content, finalImgs, finalFiles);
         appendedAnyEntry = true;
-        if (needsRerender) {
-            rerenderTranscript();
-        } else {
-            appendCleanHtmlBlock(AiTranscriptRenderer::renderEntryHtml(e, mToolLogs, dark, &mCapturedTables, &mCapturedCodeBlocks, entryIdx));
-        }
-        if (addedFiles) {
-            updateDeliverablesBar();
+        if (!finalFiles.isEmpty()) {
+            notifySessionFilesChanged();
         }
     }
     if (appendedAnyEntry && sb) {
@@ -2417,6 +2351,9 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
             sendChatCompletionRequest();
             return;
         }
+        if (mExecutionMode == AiExecutionMode::PlanStaging) {
+            syncOverlayDraftsToStagedActions();
+        }
         QString deliveryReason;
         mTurnVerificationLedger.refreshStaleness();
         mLastDeliveryStatus = AiTargetVerificationLedger::classifyDeliveryStatus(
@@ -2428,45 +2365,10 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
             false,
             &deliveryReason);
         mLastDeliveryReason = deliveryReason;
-        if (mLastDeliveryStatus == AiRunDeliveryStatus::Error) {
-            QStringList details;
-            for (const auto &fr : mTurnVerificationLedger.failedRecords()) {
-                details << QStringLiteral("%1 (%2)").arg(QFileInfo(fr.targetKey).fileName(), fr.outcome.status);
-            }
-            for (const auto &sr : mTurnVerificationLedger.staleRecords()) {
-                details << QStringLiteral("%1 (устарел: %2)").arg(QFileInfo(sr.targetKey).fileName(), sr.staleReason);
-            }
-            if (details.isEmpty() && cleanResp.content.trimmed().isEmpty()) {
-                appendSystemNote(tr("⚠ Пустая выдача: модель завершила ход без текста и без подтверждённых результатов."), true);
-            } else {
-                appendSystemNote(tr("⚠ Итог помечен как ошибка (%1): %2")
-                                     .arg(aiRunDeliveryStatusToString(mLastDeliveryStatus),
-                                          details.join(QStringLiteral("; ")).toHtmlEscaped()), true);
-            }
-        } else if (mLastDeliveryStatus == AiRunDeliveryStatus::PartialResult) {
-            QStringList details;
-            for (const auto &fr : mTurnVerificationLedger.failedRecords()) {
-                details << QStringLiteral("%1 (%2)").arg(QFileInfo(fr.targetKey).fileName(), fr.outcome.status);
-            }
-            for (const auto &sr : mTurnVerificationLedger.staleRecords()) {
-                details << QStringLiteral("%1 (устарел)").arg(QFileInfo(sr.targetKey).fileName());
-            }
-            appendSystemNote(tr("⚠ Частичный результат: часть файлов подтверждена, но есть непроверенные или устаревшие цели: %1")
-                                 .arg(details.join(QStringLiteral("; ")).toHtmlEscaped()), false);
-        }
+        finalizeTurnDeliveryFeedback(/*emptyAnswerWithoutLedger=*/cleanResp.content.trimmed().isEmpty(),
+                                     /*runnerActive=*/false);
         setBusy(false);
-        if (mAgentTelemetryBar) {
-            QString runnerLabel = tr("Готов");
-            if (mLastDeliveryStatus == AiRunDeliveryStatus::Error) runnerLabel = tr("Ошибка проверки");
-            else if (mLastDeliveryStatus == AiRunDeliveryStatus::PartialResult) runnerLabel = tr("Частичный результат");
-            else if (mLastDeliveryStatus == AiRunDeliveryStatus::Draft)
-                runnerLabel = mTurnVerificationLedger.hasAnyUnverifiedDiskOutput()
-                    ? tr("Черновик (без доменной проверки)")
-                    : tr("Черновик");
-            else if (mLastDeliveryStatus == AiRunDeliveryStatus::Waiting) runnerLabel = tr("Ожидание");
-            else if (mLastDeliveryStatus == AiRunDeliveryStatus::VerifiedDelivery) runnerLabel = tr("Подтверждено");
-            mAgentTelemetryBar->updateRunnerState(runnerLabel, false);
-        }
+        updateUndoTurnBarUi();
         refreshContextBudgetIndicator();
         bool suggestMulti = false;
         const auto choices = extractQuickChoices(cleanResp.content, &suggestMulti);
@@ -3755,18 +3657,14 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
             }
         }
 
-        static const QSet<QString> kReadOnlyInspectRenderTools = {
-            QStringLiteral("inspect_dwg"),
-            QStringLiteral("render_dwg"),
-            QStringLiteral("render_dwg_region"),
-            QStringLiteral("inspect_dwg_region"),
-            QStringLiteral("check_drawing_quality"),
-            QStringLiteral("analyze_dwg_layout"),
-            QStringLiteral("audit_dwg_drawing"),
-            QStringLiteral("verify_dwg_drawing")
-        };
+        if (!wasStaged) {
+            recordTouchedLocalToolPathsAfterWrite(tc.name, tc.arguments, toolResult);
+        } else if (mExecutionMode == AiExecutionMode::PlanStaging) {
+            syncOverlayDraftsToStagedActions();
+        }
+
         const bool skipDiagnosticRenderForFinal =
-            kReadOnlyInspectRenderTools.contains(tc.name) &&
+            isReadOnlyDiagnosticRenderTool(tc.name) &&
             rawOutPath.isEmpty() &&
             stagedPath.isEmpty();
 
