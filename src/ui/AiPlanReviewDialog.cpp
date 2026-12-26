@@ -4192,8 +4192,9 @@ void AiPlanReviewDialog::loadAsyncWordVisualCompare(const AiWordVisualPreviewReq
 
             QStringList diagLines = res.environmentDiagnostics;
             if (!res.ok && !res.error.isEmpty()) diagLines.prepend(res.error);
+            const QString diagText = diagLines.join(QStringLiteral(" | "));
+            self->mCurrentVisuals.visualDiagnostics = diagText;
             if (self->mVisualDiagLabel) {
-                const QString diagText = diagLines.join(QStringLiteral(" | "));
                 self->mVisualDiagLabel->setText(diagText);
                 self->mVisualDiagLabel->setVisible(!diagText.isEmpty());
             }
