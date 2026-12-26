@@ -14,6 +14,8 @@
 #include <QStringList>
 #include <functional>
 
+class QPdfDocument;
+
 struct AICORE_EXPORT AiPdfRegionRef
 {
     QString documentSha256;
@@ -54,7 +56,11 @@ struct AICORE_EXPORT AiPdfPageContent
     QString ocrLanguage;
     int duplicateOcrFragmentsDropped = 0;
     QList<AiPdfTextFragment> fragments;
-    QJsonArray tableRows;
+    QJsonArray tableRows;        // Legacy flat rows; rows of a structured table keep "" for empty cells
+    QJsonArray structuredTables; // [{bbox, column_count, header_row_index, columns[], rows[][]}]
+    QJsonObject titleBlockFields; // code, title, sheet, sheets_total, scale, stage, organization, revision
+    QRectF titleBlockRect;       // Normalized bounds of the detected title block (empty when none)
+    QStringList titleBlockInferredFields; // Fields found by pattern rather than by their printed label
     QString combinedText;
     QStringList limitations;
 
@@ -94,9 +100,35 @@ struct AICORE_EXPORT AiPdfReadResult
     QJsonObject toJson() const;
 };
 
+struct AiPdfPageGeometry;
+
 class AICORE_EXPORT AiPdfDocumentReader
 {
 public:
+    /// Checks that QPdfDocument can be used. QtPdf is linked at build time, so only the
+    /// Windows build (delay-loaded DLL) can fail; the message names the actual host app.
+    static bool ensurePdfRuntime(QString *errOut = nullptr);
+
+    /// Text layer of one page as positioned cells in reading order (no rendering, no OCR).
+    /// `geometry` (AiPdfVectorExtractor::readPageGeometry) is needed for pages with /Rotate or a
+    /// shifted page box: some QtPdf versions report text there in unrotated user space.
+    static QList<AiPdfTextFragment> extractTextLayer(QPdfDocument &pdf,
+                                                     int pageIndex0,
+                                                     const QString &documentSha256 = QString(),
+                                                     int rotationDegrees = 0,
+                                                     bool *approximateOut = nullptr,
+                                                     const AiPdfPageGeometry *geometry = nullptr);
+
+    /// Rebuilds tables from positioned fragments: columns come from the fullest row, and a
+    /// cell missing in the source stays "" in its own column.
+    static QJsonArray reconstructTables(const QList<AiPdfTextFragment> &fragments);
+
+    /// Finds a GOST / ISO 7200 / ASME title block in the lower right corner of the sheet.
+    static QJsonObject detectTitleBlock(const QList<AiPdfTextFragment> &fragments,
+                                        const QSizeF &pagePtSize,
+                                        QRectF *normRectOut = nullptr,
+                                        QStringList *inferredFieldsOut = nullptr);
+
     static int normalizeRotationDegrees(int deg);
     static int detectPdfPageRotation(const QByteArray &rawPdfBytes, int pageIndex0);
 

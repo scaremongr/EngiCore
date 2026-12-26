@@ -321,6 +321,7 @@ ALL_BINS=(
 if [[ -f "$ROOT/tests/tst_W1Office.cpp" ]]; then
     ALL_BINS+=(AiCoreW1OfficeTests)
 fi
+ALL_BINS+=(AiCorePdfExcelTests)
 
 for bin in "${ALL_BINS[@]}"; do
     run_qtest_binary "$BUILD_DIR" "$bin"
@@ -341,7 +342,7 @@ if [[ "$RUN_HEADLESS" -eq 1 ]]; then
     echo "==> Building headless configuration ($HEADLESS_BUILD_DIR)..."
     cmake --build "$HEADLESS_BUILD_DIR" --parallel "$JOBS"
     setup_test_env "$HEADLESS_BUILD_DIR"
-    for bin in AiCoreWave3Tests AiCoreSdkTests AiCoreAgentTests AiCoreLlmTransportTests AiCoreEngTests AiCoreTwinTests; do
+    for bin in AiCoreWave3Tests AiCoreSdkTests AiCoreAgentTests AiCoreLlmTransportTests AiCorePdfExcelTests AiCoreEngTests AiCoreTwinTests; do
         run_qtest_binary "$HEADLESS_BUILD_DIR" "$bin"
     done
     if [[ "$NO_CTEST" -eq 0 ]]; then

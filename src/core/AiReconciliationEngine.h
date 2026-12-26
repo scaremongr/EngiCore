@@ -58,6 +58,13 @@ struct AICORE_EXPORT AiReconcileSpecSource {
     QString templateKind;
 };
 
+/// Specification positions found in the tables of a PDF document.
+struct AICORE_EXPORT AiPdfSpecExtraction {
+    QList<AiReconcileSpecSource> items;
+    QJsonArray uncertainItems; // [{address, name, reason}]: rows whose quantity could not be read
+    int specTables = 0;
+};
+
 struct AICORE_EXPORT AiReconciliationOptions {
     AiCountingScope countingScope = AiCountingScope::ModelOnly;
     bool dedupPaperSpaceDuplicates = false;
@@ -139,6 +146,19 @@ public:
     static AiReconciliationResult reconcile(const QList<AiReconcileDwgInsert> &dwgInserts,
                                             const QList<AiReconcileSpecSource> &specSources,
                                             const AiReconciliationOptions &options = AiReconciliationOptions{});
+
+    /// `pages` is [{page_number, structured_tables}] as AiPdfDocumentReader returns it. Tables without
+    /// both a name (or mark) column and a quantity column are ignored; a table without a header
+    /// continues the specification of the previous page when it has the same columns.
+    static AiPdfSpecExtraction specSourcesFromPdfTables(const QString &file,
+                                                        const QString &fileSha256,
+                                                        const QJsonArray &pages);
+
+    /// Compares two specifications (PDF <-> Excel BOQ) by the same item keys, dictionary and unit
+    /// dimensions as reconcile(); quantities in m/mm/km, kg/t and so on are brought to one unit.
+    static QJsonObject reconcileSpecifications(const QList<AiReconcileSpecSource> &left,
+                                               const QList<AiReconcileSpecSource> &right,
+                                               const AiReconciliationOptions &options = AiReconciliationOptions{});
 };
 
 #endif // AIRECONCILIATIONENGINE_H
