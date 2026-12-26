@@ -47,6 +47,7 @@ HEADERS += \
     $$PWD/documents/AiPdfDocumentReader.h \
     $$PWD/documents/AiPdfVectorExtractor.h \
     $$PWD/documents/AiPdfVisualDiffEngine.h \
+    $$PWD/documents/AiRasterToCadVectorizer.h \
     $$PWD/documents/AiWordDocumentModel.h \
     $$PWD/documents/AiWordDiffRedlineEngine.h \
     $$PWD/documents/AiWordEditEngine.h \
@@ -72,6 +73,7 @@ HEADERS += \
     $$PWD/engineering/AiIncrementalDisciplineRegister.h \
     $$PWD/engineering/AiMepGraphCalcVerifier.h \
     $$PWD/engineering/AiMepGraphExtractor.h \
+    $$PWD/engineering/AiPointCloudSlicer.h \
     $$PWD/engineering/AiSpatialClashEngine.h \
     $$PWD/intl/AiComplexScriptEngine.h \
     $$PWD/intl/AiDrawingProfile.h \
@@ -164,6 +166,7 @@ SOURCES += \
     $$PWD/documents/AiPdfDocumentReader.cpp \
     $$PWD/documents/AiPdfVectorExtractor.cpp \
     $$PWD/documents/AiPdfVisualDiffEngine.cpp \
+    $$PWD/documents/AiRasterToCadVectorizer.cpp \
     $$PWD/documents/AiWordDocumentModel.cpp \
     $$PWD/documents/AiWordDiffRedlineEngine.cpp \
     $$PWD/documents/AiWordEditEngine.cpp \
@@ -189,6 +192,7 @@ SOURCES += \
     $$PWD/engineering/AiIncrementalDisciplineRegister.cpp \
     $$PWD/engineering/AiMepGraphCalcVerifier.cpp \
     $$PWD/engineering/AiMepGraphExtractor.cpp \
+    $$PWD/engineering/AiPointCloudSlicer.cpp \
     $$PWD/engineering/AiSpatialClashEngine.cpp \
     $$PWD/intl/AiComplexScriptEngine.cpp \
     $$PWD/intl/AiDrawingProfile.cpp \

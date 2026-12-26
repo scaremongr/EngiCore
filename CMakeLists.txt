@@ -79,6 +79,7 @@ set(AICORE_CORE_HEADERS
     src/core/documents/AiPdfDocumentReader.h
     src/core/documents/AiPdfVectorExtractor.h
     src/core/documents/AiPdfVisualDiffEngine.h
+    src/core/documents/AiRasterToCadVectorizer.h
     src/core/documents/AiWordDocumentModel.h
     src/core/documents/AiWordDiffRedlineEngine.h
     src/core/documents/AiWordEditEngine.h
@@ -104,6 +105,7 @@ set(AICORE_CORE_HEADERS
     src/core/engineering/AiIncrementalDisciplineRegister.h
     src/core/engineering/AiMepGraphCalcVerifier.h
     src/core/engineering/AiMepGraphExtractor.h
+    src/core/engineering/AiPointCloudSlicer.h
     src/core/engineering/AiSpatialClashEngine.h
     src/core/intl/AiComplexScriptEngine.h
     src/core/intl/AiDrawingProfile.h
@@ -197,6 +199,7 @@ set(AICORE_CORE_SOURCES
     src/core/documents/AiPdfDocumentReader.cpp
     src/core/documents/AiPdfVectorExtractor.cpp
     src/core/documents/AiPdfVisualDiffEngine.cpp
+    src/core/documents/AiRasterToCadVectorizer.cpp
     src/core/documents/AiWordDocumentModel.cpp
     src/core/documents/AiWordDiffRedlineEngine.cpp
     src/core/documents/AiWordEditEngine.cpp
@@ -222,6 +225,7 @@ set(AICORE_CORE_SOURCES
     src/core/engineering/AiIncrementalDisciplineRegister.cpp
     src/core/engineering/AiMepGraphCalcVerifier.cpp
     src/core/engineering/AiMepGraphExtractor.cpp
+    src/core/engineering/AiPointCloudSlicer.cpp
     src/core/engineering/AiSpatialClashEngine.cpp
     src/core/intl/AiComplexScriptEngine.cpp
     src/core/intl/AiDrawingProfile.cpp
@@ -601,6 +605,22 @@ if(AICORE_BUILD_TESTS)
         )
     endif()
     add_test(NAME AiCorePdfExcelTests COMMAND AiCorePdfExcelTests -v1 -o -,txt)
+
+    add_executable(AiCoreScanCadTests
+        tests/tst_AiScanAndPointCloud.cpp
+    )
+    target_link_libraries(AiCoreScanCadTests PRIVATE AiCore::Core Qt6::Test Qt6::Xml Qt6::Gui Qt6::Pdf)
+    if(MSVC)
+        target_compile_options(AiCoreScanCadTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
+    endif()
+    if(WIN32 AND MSVC AND AICORE_BUILD_SHARED)
+        target_link_libraries(AiCoreScanCadTests PRIVATE delayimp)
+        target_link_options(AiCoreScanCadTests PRIVATE
+            $<$<CONFIG:Debug>:/DELAYLOAD:Qt6Pdfd.dll>
+            $<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:Qt6Pdf.dll>
+        )
+    endif()
+    add_test(NAME AiCoreScanCadTests COMMAND AiCoreScanCadTests -v1 -o -,txt)
 
     add_executable(AiCoreWave3Tests
         tests/tst_AiWave3Aci.cpp
