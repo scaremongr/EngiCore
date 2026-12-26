@@ -168,11 +168,11 @@ struct AICORE_EXPORT AiIfc3dClashReport
 class AICORE_EXPORT AiIfc3dScene
 {
 public:
-    enum class SourceKind { None, Ifc, Obj, Stl, MeshJson };
+    enum class SourceKind { None, Ifc, Obj, Stl, MeshJson, Step };
 
     bool loadFromIfcFile(const QString &ifcPath, QString *errOut = nullptr);
 
-    /// Loads .ifc, Wavefront .obj, ASCII / binary .stl or a JSON assembly (.json) by extension.
+    /// Loads .ifc, ISO-10303-21 .step/.stp, Wavefront .obj, ASCII / binary .stl or a JSON assembly (.json) by extension.
     /// A failed load leaves the previously loaded scene untouched.
     bool loadModelFile(const QString &filePath, QString *errOut = nullptr);
 

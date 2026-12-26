@@ -12935,12 +12935,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 selfGuard->mTurnFinalImages.clear();
                 selfGuard->mTurnFinalFiles.clear();
                 if (!answerText.isEmpty() || !finalImgs.isEmpty() || !finalFiles.isEmpty()) {
-                    const bool needsRerender = !finalFiles.isEmpty()
-                        && selfGuard->applyDeliverableVersioningAcrossTurns(finalFiles);
                     selfGuard->appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, answerText, finalImgs, finalFiles);
-                    if (needsRerender) {
-                        selfGuard->rerenderTranscript();
-                    }
                     if (!answerText.isEmpty()) {
                         bool suggestMulti = false;
                         const QList<AiQuickChoice> choices = selfGuard->extractQuickChoices(answerText, &suggestMulti);
@@ -12950,7 +12945,6 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     }
                     if (!finalFiles.isEmpty()) {
                         selfGuard->notifySessionFilesChanged();
-                        selfGuard->updateDeliverablesBar();
                     }
                 }
                 if (selfGuard->mLastDeliveryStatus == AiRunDeliveryStatus::Error) {

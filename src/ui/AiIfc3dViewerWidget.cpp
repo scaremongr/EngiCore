@@ -499,7 +499,8 @@ bool AiIfc3dViewerWidget::loadIfcFile(const QString &ifcPath, QString *errOut)
 {
     // Callers that only know this entry point may hand over any supported 3D file.
     const QString ext = QFileInfo(ifcPath).suffix().toLower();
-    if (ext == QLatin1String("obj") || ext == QLatin1String("stl") || ext == QLatin1String("json")) {
+    if (ext == QLatin1String("obj") || ext == QLatin1String("stl") || ext == QLatin1String("json") ||
+        ext == QLatin1String("step") || ext == QLatin1String("stp")) {
         return loadModelFile(ifcPath, errOut);
     }
     QString err;
@@ -996,7 +997,7 @@ void AiIfc3dViewerWidget::onOpenIfcClicked()
         this,
         tr("Открыть 3D-модель"),
         m_scene.filePath().isEmpty() ? QDir::homePath() : QFileInfo(m_scene.filePath()).absolutePath(),
-        tr("3D-модели (*.ifc *.obj *.stl *.json);;IFC (*.ifc);;Все файлы (*.*)"));
+        tr("3D-модели (*.ifc *.step *.stp *.obj *.stl *.json);;IFC (*.ifc);;STEP (*.step *.stp);;Все файлы (*.*)"));
     if (f.isEmpty()) return;
     QString err;
     if (!loadModelFile(f, &err)) {

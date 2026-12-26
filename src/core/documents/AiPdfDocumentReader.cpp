@@ -447,6 +447,7 @@ QList<int> assignColumns(const LayoutRow &row, const QList<QPair<double, double>
             dp[i][j] = qMin(dp[i][j - 1], dp[i - 1][j - 1] + cost(i - 1, j - 1));
         }
     }
+    if (n <= 0) return {};
     QList<int> res(n, 0);
     int j = m;
     for (int i = n; i >= 1; --i) {

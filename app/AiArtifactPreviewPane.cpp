@@ -532,7 +532,8 @@ AiArtifactPreviewPane::Kind AiArtifactPreviewPane::kindForFile(const QString &fi
         {QStringLiteral("png"), Kind::Image}, {QStringLiteral("jpg"), Kind::Image},
         {QStringLiteral("jpeg"), Kind::Image}, {QStringLiteral("bmp"), Kind::Image},
         {QStringLiteral("ifc"), Kind::Model3d}, {QStringLiteral("obj"), Kind::Model3d},
-        {QStringLiteral("stl"), Kind::Model3d}};
+        {QStringLiteral("stl"), Kind::Model3d}, {QStringLiteral("step"), Kind::Model3d},
+        {QStringLiteral("stp"), Kind::Model3d}};
     if (filePath.trimmed().isEmpty()) return Kind::None;
     if (AiIfc3dScene::isMeshJsonFile(filePath)) return Kind::Model3d; // other JSON is project data
     return kKinds.value(QFileInfo(filePath).suffix().toLower(), Kind::Unsupported);
