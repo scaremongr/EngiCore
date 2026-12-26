@@ -47,6 +47,7 @@ HEADERS += \
     $$PWD/documents/AiPdfDocumentReader.h \
     $$PWD/documents/AiPdfVectorExtractor.h \
     $$PWD/documents/AiPdfVisualDiffEngine.h \
+    $$PWD/documents/AiRasterToCadVectorizer.h \
     $$PWD/documents/AiWordDocumentModel.h \
     $$PWD/documents/AiWordDiffRedlineEngine.h \
     $$PWD/documents/AiWordEditEngine.h \
@@ -164,6 +165,7 @@ SOURCES += \
     $$PWD/documents/AiPdfDocumentReader.cpp \
     $$PWD/documents/AiPdfVectorExtractor.cpp \
     $$PWD/documents/AiPdfVisualDiffEngine.cpp \
+    $$PWD/documents/AiRasterToCadVectorizer.cpp \
     $$PWD/documents/AiWordDocumentModel.cpp \
     $$PWD/documents/AiWordDiffRedlineEngine.cpp \
     $$PWD/documents/AiWordEditEngine.cpp \

@@ -509,6 +509,16 @@ function Test-AiCoreConfiguration {
     $pdfExcelProgram = Join-Path $build 'bin\Release\AiCorePdfExcelTests.exe'
     Run-MandatoryQTest -StepName "${prefix}_qtest_pdf_excel" -Executable $pdfExcelProgram -LogPath $pdfExcelLog -RequiredSlots $pdfExcelSlots
 
+    $scanCadSrc = Join-Path $root 'tests\tst_AiScanAndPointCloud.cpp'
+    $scanCadMatches = [regex]::Matches((Get-Content -LiteralPath $scanCadSrc -Raw -Encoding UTF8), '\bvoid\s+(test[A-Za-z0-9_]+)\s*\(\s*\)\s*;')
+    $scanCadSlots = @($scanCadMatches | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    if ($scanCadSlots.Count -eq 0) {
+        throw "No QTest slots found in $scanCadSrc"
+    }
+    $scanCadLog = Join-Path $logs "${BuildDir}_scan_cad.txt"
+    $scanCadProgram = Join-Path $build 'bin\Release\AiCoreScanCadTests.exe'
+    Run-MandatoryQTest -StepName "${prefix}_qtest_scan_cad" -Executable $scanCadProgram -LogPath $scanCadLog -RequiredSlots $scanCadSlots
+
     $wave3Slots = @(
         'testW301BuildParityAndRepoListsValid',
         'testW301BuildParityDetectsMissingEntry',
