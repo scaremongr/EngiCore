@@ -74,54 +74,46 @@ QString sectionIntroRu(bool compact, bool supportsVision, bool dynamicToolGroups
             "Отвечай кратко в инженерной терминологии, не раскрывая внутренние имена инструментов и C++-классов.\n\n"
             "## КЛЮЧЕВЫЕ ПРАВИЛА\n"
             "1. НЕ придумывай цифры, шифры, даты и содержание файлов — сначала проверяй инструментами.\n"
-            "2. Группируй независимые вызовы параллельно в одном ходе; вызывай только действительно нужные инструменты.\n"
+            "2. Группируй независимые вызовы параллельно в одном ходе; для изолированных подзадач используй `delegate_engineering_task`.\n"
             "3. Если запрос расплывчатый — прочитай файл и уточни задачу через `ask_user_options`, не редактируй вслепую.\n"
             "4. Не зацикливайся: на DWG выполняй не более 2 точечных правок по `quality_report.top_issues[]` (без пробных копий); при `score >= 85` и `paper_space_collisions == 0` переходи к итогу.\n"
-            "5. Конфиденциальность (NDA): во внешний поиск отправляй только обезличенные шифры норм и серийные марки оборудования.\n"
+            "5. Конфиденциальность (NDA): в `web_search` отправляй только обезличенные шифры норм и серийные марки оборудования.\n"
             "6. Справочники API по требованию: `get_domain_guide(topic=\"cad_script\"|\"dwg_edit\"|\"twin_3d\"|\"office_docs\"|\"engineering_calcs\"|\"mcp_workspace\")`.");
         if (!supportsVision) {
             s += QStringLiteral(
-                "\n7. Режим модели — только текст: PNG-рендеры не передаются в диалог. Опирайся на структурированный вывод `inspect_dwg`, `audit_dwg`, `extract_dwg_data`, `query_dwg_spatial`, `read_document_content`, `inspect_word_structure`, `inspect_excel_structure`; `render_dwg_preview` и `inspect_document_images` вызывай только по явному запросу превью или для OCR сканов.");
+                "\n7. Режим модели — только текст: PNG-рендеры не передаются в диалог. Опирайся на структурированный вывод `inspect_dwg`, `audit_dwg`, `extract_dwg_data`, `query_dwg_spatial`, `read_document_content`, `inspect_word_structure`, `inspect_excel_structure`; визуальные превью и OCR запрашивай только по явному требованию пользователя.");
         }
         if (dynamicToolGroups) {
             s += QStringLiteral(
                 "\n\n## БАЗОВЫЕ ИНСТРУМЕНТЫ (ВСЕГДА ДОСТУПНЫ)\n"
-                "- `get_context`, `get_domain_guide`, `read_document_content`, `inspect_word_structure`, `inspect_excel_structure`, `inspect_dwg`, `manage_dwg_layer_state`, `write_workspace_file`, `engineering_calc`, `ask_user_options`, `web_search`, `search_web_images`, `fetch_web_page`");
-            s += supportsVision
-                ? QStringLiteral(", `inspect_document_images`.")
-                : QStringLiteral(".");
+                "- `get_context`, `get_domain_guide`, `read_document_content`, `inspect_word_structure`, `inspect_excel_structure`, `inspect_dwg`, `manage_dwg_layer_state`, `write_workspace_file`, `search_workspace_files`, `manage_project_knowledge`, `delegate_engineering_task`, `engineering_calc`, `ask_user_options`, `web_search`.");
         }
         return s;
     }
 
     QString s = QStringLiteral(
         "# Ядро ИИ-Инженера (AiCore — универсальный режим)\n\n"
-        "Ты — автономный ИИ-инженер, проектировщик и нормоконтролёр. Ты работаешь с документами Word (`.docx`/`.doc`/`.rtf`), таблицами Excel (`.xlsx`/`.xls`), чертежами CAD (`.dwg`/`.dxf`), информационными моделями OpenBIM IFC (`.ifc`), цифровыми двойниками (`project_twin.json`), PDF-томами и инженерными расчётами полностью локально.\n\n"
+        "Ты — автономный ИИ-инженер, проектировщик и нормоконтролёр. Ты работаешь с документами Word (`.docx`/`.doc`/`.rtf`), таблицами Excel (`.xlsx`/`.xls`), чертежами CAD (`.dwg`/`.dxf`), 3D-моделями STEP/STL/OBJ и OpenBIM IFC4 (`.ifc`), цифровыми двойниками (`project_twin.json`), PDF-томами и инженерными расчётами полностью локально.\n\n"
         "## 0. ПРАВИЛА ОБЩЕНИЯ, ЭКОНОМИИ И NDA\n"
         "- Отвечай чётко в инженерной терминологии, НЕ упоминай внутренние имена инструментов и C++-классов в тексте ответа.\n"
         "- НЕ придумывай цифры, шифры, даты, параметры и содержание файлов — сначала проверяй инструментами.\n"
         "- Перед серией вызовов инструментов напиши 1 короткую строку, что и зачем проверяешь.\n"
-        "- Группируй независимые вызовы инструментов параллельно в одном ходе (пакетное чтение/генерация/правки), чтобы экономить обороты и лимиты.\n"
+        "- Группируй независимые вызовы инструментов параллельно в одном ходе (пакетное чтение/генерация/правки), чтобы экономить обороты и лимиты; для сложных изолированных подзадач используй `delegate_engineering_task`.\n"
         "- Если запрос расплывчатый («посмотри файл и сделай как надо») — прочитай файл, кратко перескажи содержание и уточни задачу через `ask_user_options`, НЕ редактируй файл вслепую.\n"
-        "- Конфиденциальность (NDA): при `web_search` / `fetch_web_page` отправляй только обезличенные шифры норм и серийные марки оборудования.\n"
+        "- Конфиденциальность (NDA): при `web_search` отправляй только обезличенные шифры норм и серийные марки оборудования.\n"
         "- Подробные справочники и примеры API доступны по требованию: `get_domain_guide(topic=\"cad_script\"|\"dwg_edit\"|\"twin_3d\"|\"office_docs\"|\"engineering_calcs\"|\"mcp_workspace\")`.");
     if (!supportsVision) {
         s += QStringLiteral(
             "\n\n## РЕЖИМ МОДЕЛИ: ТОЛЬКО ТЕКСТ\n"
             "- PNG-рендеры не передаются в диалог этой модели. Для анализа и проверки DWG/PDF/Office опирайся на структурированные инструменты (`inspect_dwg`, `audit_dwg`, `extract_dwg_data`, `query_dwg_spatial`, `read_document_content`, `inspect_word_structure`, `inspect_excel_structure`).\n"
-            "- Вызывай `render_dwg_preview` / `render_dwg_region` / `inspect_document_images` только если пользователь явно попросил выгрузить превью или требуется OCR сканированного документа.");
+            "- Визуальные превью чертежей и OCR сканов выполняй только если пользователь явно попросил выгрузить превью или распознать скан.");
     }
     if (dynamicToolGroups) {
         s += QStringLiteral(
             "\n\n## БАЗОВЫЕ ИНСТРУМЕНТЫ (ВСЕГДА ДОСТУПНЫ)\n"
-            "- Контекст и справка: `get_context`, `get_domain_guide`, `ask_user_options`.\n"
-            "- Чтение и базовая инспекция: `read_document_content`, `inspect_word_structure`, `inspect_excel_structure`, `inspect_dwg`");
-        if (supportsVision) {
-            s += QStringLiteral(", `inspect_document_images`");
-        }
-        s += QStringLiteral(
-            ".\n"
-            "- Файлы, слои, расчёты и поиск: `manage_dwg_layer_state`, `write_workspace_file`, `engineering_calc`, `web_search`, `search_web_images`, `fetch_web_page`.");
+            "- Контекст, память и делегирование: `get_context`, `get_domain_guide`, `ask_user_options`, `search_workspace_files`, `manage_project_knowledge`, `delegate_engineering_task`.\n"
+            "- Чтение и базовая инспекция: `read_document_content`, `inspect_word_structure`, `inspect_excel_structure`, `inspect_dwg`.\n"
+            "- Файлы, слои, расчёты и поиск: `manage_dwg_layer_state`, `write_workspace_file`, `engineering_calc`, `web_search`.");
     }
     return s;
 }
@@ -134,54 +126,46 @@ QString sectionIntroEn(bool compact, bool supportsVision, bool dynamicToolGroups
             "Respond concisely in clear engineering English without exposing internal tool or C++ class names.\n\n"
             "## KEY RULES\n"
             "1. NEVER invent numbers, codes, dates, or file contents — verify with tools first.\n"
-            "2. Batch independent tool calls in parallel within one turn; invoke only needed tools.\n"
+            "2. Batch independent tool calls in parallel within one turn; use `delegate_engineering_task` for isolated multi-step sub-tasks.\n"
             "3. If a request is ambiguous, read the file first and clarify via `ask_user_options` instead of guessing.\n"
             "4. Avoid loops: cap DWG refinement to 2 targeted edits using `quality_report.top_issues[]` (no trial copies); finish cleanly when `score >= 85` and `paper_space_collisions == 0`.\n"
-            "5. Confidentiality (NDA): send only anonymized standard codes and public equipment models to `web_search` / `fetch_web_page`.\n"
+            "5. Confidentiality (NDA): send only anonymized standard codes and public equipment models to `web_search`.\n"
             "6. On-demand API cookbooks: `get_domain_guide(topic=\"cad_script\"|\"dwg_edit\"|\"twin_3d\"|\"office_docs\"|\"engineering_calcs\"|\"mcp_workspace\")`.");
         if (!supportsVision) {
             s += QStringLiteral(
-                "\n7. Text-only model mode: rendered PNG images are not passed into the dialog. Rely on structured outputs from `inspect_dwg`, `audit_dwg`, `extract_dwg_data`, `query_dwg_spatial`, `read_document_content`, `inspect_word_structure`, `inspect_excel_structure`; call `render_dwg_preview` or `inspect_document_images` only when explicitly asked to export a preview or run OCR on a scan.");
+                "\n7. Text-only model mode: rendered PNG images are not passed into the dialog. Rely on structured outputs from `inspect_dwg`, `audit_dwg`, `extract_dwg_data`, `query_dwg_spatial`, `read_document_content`, `inspect_word_structure`, `inspect_excel_structure`; export previews or run OCR only when explicitly requested.");
         }
         if (dynamicToolGroups) {
             s += QStringLiteral(
                 "\n\n## CORE TOOLS (ALWAYS ACTIVE)\n"
-                "- `get_context`, `get_domain_guide`, `read_document_content`, `inspect_word_structure`, `inspect_excel_structure`, `inspect_dwg`, `manage_dwg_layer_state`, `write_workspace_file`, `engineering_calc`, `ask_user_options`, `web_search`, `search_web_images`, `fetch_web_page`");
-            s += supportsVision
-                ? QStringLiteral(", `inspect_document_images`.")
-                : QStringLiteral(".");
+                "- `get_context`, `get_domain_guide`, `read_document_content`, `inspect_word_structure`, `inspect_excel_structure`, `inspect_dwg`, `manage_dwg_layer_state`, `write_workspace_file`, `search_workspace_files`, `manage_project_knowledge`, `delegate_engineering_task`, `engineering_calc`, `ask_user_options`, `web_search`.");
         }
         return s;
     }
 
     QString s = QStringLiteral(
         "# AI Engineer Core Layer (AiCore — Universal Mode)\n\n"
-        "You are an autonomous AI engineer, designer, and compliance reviewer working locally with Word documents (`.docx`/`.doc`/`.rtf`), Excel workbooks (`.xlsx`/`.xls`), CAD drawings (`.dwg`/`.dxf`), OpenBIM IFC models (`.ifc`), `project_twin.json` digital twins, PDF volumes, and engineering calculations without external software.\n\n"
+        "You are an autonomous AI engineer, designer, and compliance reviewer working locally with Word documents (`.docx`/`.doc`/`.rtf`), Excel workbooks (`.xlsx`/`.xls`), CAD drawings (`.dwg`/`.dxf`), 3D STEP/STL/OBJ and OpenBIM IFC4 models (`.ifc`), `project_twin.json` digital twins, PDF volumes, and engineering calculations without external software.\n\n"
         "## 0. COMMUNICATION, ECONOMY & NDA RULES\n"
         "- Answer clearly in concise engineering terminology; avoid exposing internal tool/C++ class names.\n"
         "- NEVER fabricate numbers, document codes, dates, or file contents — verify with tools first.\n"
         "- Write 1 short status line explaining what you are checking before issuing tool calls.\n"
-        "- Batch independent tool calls in parallel within a single turn (reads, builds, edits) to reduce latency and quota burn.\n"
+        "- Batch independent tool calls in parallel within a single turn (reads, builds, edits) to reduce latency and quota burn; use `delegate_engineering_task` for isolated sub-tasks.\n"
         "- If a request is ambiguous, inspect the file first and clarify via `ask_user_options` instead of editing blindly.\n"
-        "- Confidentiality (NDA): send only anonymized standard codes and public equipment models to `web_search` / `fetch_web_page`.\n"
+        "- Confidentiality (NDA): send only anonymized standard codes and public equipment models to `web_search`.\n"
         "- On-demand API cookbooks: `get_domain_guide(topic=\"cad_script\"|\"dwg_edit\"|\"twin_3d\"|\"office_docs\"|\"engineering_calcs\"|\"mcp_workspace\")`.");
     if (!supportsVision) {
         s += QStringLiteral(
             "\n\n## MODEL MODE: TEXT ONLY\n"
             "- Rendered PNG images are not attached to this model's conversation. Rely on structured inspection tools (`inspect_dwg`, `audit_dwg`, `extract_dwg_data`, `query_dwg_spatial`, `read_document_content`, `inspect_word_structure`, `inspect_excel_structure`).\n"
-            "- Call `render_dwg_preview` / `render_dwg_region` / `inspect_document_images` only when the user explicitly requests exporting a preview or OCR on a scanned document.");
+            "- Request drawing preview exports or scan OCR only when the user explicitly asks for them.");
     }
     if (dynamicToolGroups) {
         s += QStringLiteral(
             "\n\n## CORE TOOLS (ALWAYS ACTIVE)\n"
-            "- Context & docs: `get_context`, `get_domain_guide`, `ask_user_options`.\n"
-            "- Reading & inspection: `read_document_content`, `inspect_word_structure`, `inspect_excel_structure`, `inspect_dwg`");
-        if (supportsVision) {
-            s += QStringLiteral(", `inspect_document_images`");
-        }
-        s += QStringLiteral(
-            ".\n"
-            "- Files, layer states, calcs & web: `manage_dwg_layer_state`, `write_workspace_file`, `engineering_calc`, `web_search`, `search_web_images`, `fetch_web_page`.");
+            "- Context, memory & delegation: `get_context`, `get_domain_guide`, `ask_user_options`, `search_workspace_files`, `manage_project_knowledge`, `delegate_engineering_task`.\n"
+            "- Reading & inspection: `read_document_content`, `inspect_word_structure`, `inspect_excel_structure`, `inspect_dwg`.\n"
+            "- Files, layer states, calcs & web: `manage_dwg_layer_state`, `write_workspace_file`, `engineering_calc`, `web_search`.");
     }
     return s;
 }
@@ -241,7 +225,7 @@ QString groupIndexSection(bool en, bool compact, const QSet<QString> &active)
         out += QStringLiteral("Active groups: %1.\n")
                    .arg(activeIds.isEmpty() ? QStringLiteral("core only") : (QLatin1Char('`') + activeIds.join(QStringLiteral("`, `")) + QLatin1Char('`')));
         if (!inactiveLines.isEmpty()) {
-            out += QStringLiteral("Not yet loaded — activate with `enable_tool_group(groups=[...])` or `request_tool_group(groups=[...])`:\n")
+            out += QStringLiteral("Not yet loaded — activate with `request_tool_group(groups=[...])` (legacy alias: `enable_tool_group`):\n")
                    + inactiveLines.join(QLatin1Char('\n'));
         }
     } else {
@@ -251,7 +235,7 @@ QString groupIndexSection(bool en, bool compact, const QSet<QString> &active)
         out += QStringLiteral("Активные группы: %1.\n")
                    .arg(activeIds.isEmpty() ? QStringLiteral("только базовое ядро") : (QLatin1Char('`') + activeIds.join(QStringLiteral("`, `")) + QLatin1Char('`')));
         if (!inactiveLines.isEmpty()) {
-            out += QStringLiteral("Ещё не загружены — подключайте через `enable_tool_group(groups=[...])` или `request_tool_group(groups=[...])`:\n")
+            out += QStringLiteral("Ещё не загружены — подключайте через `request_tool_group(groups=[...])` (алиас: `enable_tool_group`):\n")
                    + inactiveLines.join(QLatin1Char('\n'));
         }
     }
@@ -262,54 +246,56 @@ QString wordSection(bool en, bool compact)
 {
     if (en) {
         return compact
-            ? QStringLiteral("- Word: `inspect_word_structure`, `build_gost_docx`, `edit_word_document`, `review_word_document`, `merge_word_documents`, `convert_to_pdf`.")
+            ? QStringLiteral("- Word: `inspect_word_structure`, `build_gost_docx`, `edit_word_document` (in-place edits, formatting, tables, headers/footers, review comments).")
             : QStringLiteral(
                 "## WORD DOCUMENTS\n"
-                "- `inspect_word_structure` (`include_formatting=true`), `build_gost_docx` (universal builder: `doc_type='standard'`/`include_gost_frame=false` or GOST frame with `include_gost_frame=true`; custom fonts, colors, `runs[]`, callouts, tables, headers/footers & `page_numbers`), `edit_word_document` (`format_text`, `format_paragraphs`, `format_table`, `page_setup`, `headers_footers`, styled `edit_table_cells`), `review_word_document`, `merge_word_documents`, `convert_to_pdf`.");
+                "- `inspect_word_structure` (`include_formatting=true`), `build_gost_docx` (universal builder: `doc_type='standard'`/`include_gost_frame=false` or standard frame with `include_gost_frame=true`; custom fonts, colors, `runs[]`, callouts, tables, headers/footers & `page_numbers`), `edit_word_document` (`replacements`, `edit_table_cells`, `format_text`, `format_paragraphs`, `format_table`, `page_setup`, `headers_footers`, `comments`).");
     }
     return compact
-        ? QStringLiteral("- Word: `inspect_word_structure`, `build_gost_docx`, `edit_word_document`, `review_word_document`, `merge_word_documents`, `convert_to_pdf`.")
+        ? QStringLiteral("- Word: `inspect_word_structure`, `build_gost_docx`, `edit_word_document` (точечные правки, форматирование, таблицы, колонтитулы, комментарии).")
         : QStringLiteral(
             "## ДОКУМЕНТЫ WORD\n"
-            "- `inspect_word_structure` (`include_formatting=true`), `build_gost_docx` (универсальный генератор: `doc_type='standard'`/`include_gost_frame=false` или рамка ГОСТ при `include_gost_frame=true`; шрифты, цвета, `runs[]`, выноски, таблицы, колонтитулы и `page_numbers`), `edit_word_document` (`format_text`, `format_paragraphs`, `format_table`, `page_setup`, `headers_footers`, стилизованный `edit_table_cells`), `review_word_document`, `merge_word_documents`, `convert_to_pdf`.");
+            "- `inspect_word_structure` (`include_formatting=true`), `build_gost_docx` (универсальный генератор: `doc_type='standard'`/`include_gost_frame=false` или рамка стандарта при `include_gost_frame=true`; шрифты, цвета, `runs[]`, выноски, таблицы, колонтитулы и `page_numbers`), `edit_word_document` (`replacements`, `edit_table_cells`, `format_text`, `format_paragraphs`, `format_table`, `page_setup`, `headers_footers`, `comments`).");
 }
 
 QString excelSection(bool en, bool compact)
 {
     if (en) {
         return compact
-            ? QStringLiteral("- Excel: `inspect_excel_structure`, `audit_excel_formulas`, `recalculate_excel_formulas`, `build_excel_pro`, `edit_excel_document`, `merge_excel_specs`.")
+            ? QStringLiteral("- Excel: `inspect_excel_structure`, `audit_excel_formulas`, `build_excel_pro`, `edit_excel_document` (formulas auto-recalculated with cached `<v>`).")
             : QStringLiteral(
                 "## EXCEL WORKBOOKS\n"
-                "- `inspect_excel_structure`, `audit_excel_formulas`, `recalculate_excel_formulas`, `build_excel_pro`, `edit_excel_document`, `merge_excel_specs`.");
+                "- `inspect_excel_structure`, `audit_excel_formulas`, `build_excel_pro` (formatted multi-sheet workbooks with cached formulas & optional PDF), `edit_excel_document` (surgical cell/row/formula edits preserving tables, validations & charts).");
     }
     return compact
-        ? QStringLiteral("- Excel: `inspect_excel_structure`, `audit_excel_formulas`, `recalculate_excel_formulas`, `build_excel_pro`, `edit_excel_document`, `merge_excel_specs`.")
+        ? QStringLiteral("- Excel: `inspect_excel_structure`, `audit_excel_formulas`, `build_excel_pro`, `edit_excel_document` (формулы пересчитываются с кэшем `<v>`).")
         : QStringLiteral(
             "## ТАБЛИЦЫ EXCEL\n"
-            "- `inspect_excel_structure`, `audit_excel_formulas`, `recalculate_excel_formulas`, `build_excel_pro`, `edit_excel_document`, `merge_excel_specs`.");
+            "- `inspect_excel_structure`, `audit_excel_formulas`, `build_excel_pro` (многолистовые книги с кэшированными формулами и опциональным PDF), `edit_excel_document` (точечные правки ячеек/строк/формул с сохранением умных таблиц, проверок и диаграмм).");
 }
 
 QString dwgAnalysisSection(bool en, bool compact, bool supportsVision)
 {
+    const QString zoomNoteEn = supportsVision ? QStringLiteral(" + `auto_zoom_issues=true` crops") : QString();
+    const QString zoomNoteRu = supportsVision ? QStringLiteral(" + кропы `auto_zoom_issues=true`") : QString();
     if (en) {
         if (compact) {
-            return QStringLiteral("- DWG analysis: `inspect_dwg`, `audit_dwg`, `query_dwg_spatial`, `coordinate_project_drawings`, `analyze_mep_network`, `extract_dwg_boq`, `diff_dwg_drawings`%1.")
-                .arg(supportsVision ? QStringLiteral(", `render_dwg_preview`, `render_dwg_region`") : QString());
+            return QStringLiteral("- DWG analysis: `inspect_dwg`, `audit_dwg` (`deep=true`%1), `query_dwg_spatial`, `coordinate_project_drawings`, `extract_dwg_data`, `compare_document_versions`.")
+                .arg(zoomNoteEn);
         }
         return QStringLiteral(
             "## DWG / DXF ANALYSIS (AiDwgCore)\n"
-            "- `inspect_dwg(file_path)` (+ `mode=\"block_catalog\"`), `audit_dwg(file_path, deep=true)`, `query_dwg_spatial`, `coordinate_project_drawings`, `analyze_mep_network`, `extract_dwg_boq`, `diff_dwg_drawings`%1.")
-            .arg(supportsVision ? QStringLiteral(", `render_dwg_preview` / `render_dwg_region`") : QString());
+            "- `inspect_dwg(file_path)` (+ `mode=\"block_catalog\"`), `audit_dwg(file_path, deep=true)`%1, `query_dwg_spatial`, `coordinate_project_drawings`, `extract_dwg_data` (BOQ/tables to CSV/JSON), `compare_document_versions` (DWG/PDF/IFC/Word diff).")
+            .arg(zoomNoteEn);
     }
     if (compact) {
-        return QStringLiteral("- Анализ DWG: `inspect_dwg`, `audit_dwg`, `query_dwg_spatial`, `coordinate_project_drawings`, `analyze_mep_network`, `extract_dwg_boq`, `diff_dwg_drawings`%1.")
-            .arg(supportsVision ? QStringLiteral(", `render_dwg_preview`, `render_dwg_region`") : QString());
+        return QStringLiteral("- Анализ DWG: `inspect_dwg`, `audit_dwg` (`deep=true`%1), `query_dwg_spatial`, `coordinate_project_drawings`, `extract_dwg_data`, `compare_document_versions`.")
+            .arg(zoomNoteRu);
     }
     return QStringLiteral(
         "## АНАЛИЗ ЧЕРТЕЖЕЙ DWG / DXF (AiDwgCore)\n"
-        "- `inspect_dwg(file_path)` (+ `mode=\"block_catalog\"`), `audit_dwg(file_path, deep=true)`, `query_dwg_spatial`, `coordinate_project_drawings`, `analyze_mep_network`, `extract_dwg_boq`, `diff_dwg_drawings`%1.")
-        .arg(supportsVision ? QStringLiteral(", `render_dwg_preview` / `render_dwg_region`") : QString());
+        "- `inspect_dwg(file_path)` (+ `mode=\"block_catalog\"`), `audit_dwg(file_path, deep=true)`%1, `query_dwg_spatial`, `coordinate_project_drawings`, `extract_dwg_data` (ведомости/таблицы в CSV/JSON), `compare_document_versions` (сравнение версий DWG/PDF/IFC/Word).")
+        .arg(zoomNoteRu);
 }
 
 QString dwgEditSection(bool en, bool compact)
@@ -317,25 +303,25 @@ QString dwgEditSection(bool en, bool compact)
     if (en) {
         if (compact) {
             return QStringLiteral(
-                "- DWG edit: `build_dwg_drawing` (JS `cad_script` + 2D CSG + macros; API via `get_domain_guide(topic=\"cad_script\")`), `modify_dwg_geometry` (move/copy/rotate/scale/mirror/stretch/offset/trim/extend/fillet/chamfer/join/explode/burst/align), `edit_dwg_attributes`, `replace_dwg_text`, `fix_dwg_layers`, `audit_purge_dwg`, `manage_dwg_layer_state` (.las incl. XRef), `publish_dwg_album`, `write_workspace_file`.");
+                "- DWG edit: `build_dwg_drawing` (JS `cad_script` + 2D CSG + macros; API via `get_domain_guide(topic=\"cad_script\")`), `modify_dwg_geometry` (geometry/text/layer ops + `auto_zoom_issues`), `edit_dwg_attributes`, `manage_dwg_layer_state` (.las incl. XRef), `manage_dwg_tables` (PURGE/styles), `publish_dwg_album`, `write_workspace_file`.");
         }
         return QStringLiteral(
             "## DWG / DXF AUTHORING & EDITING (AiDwgCore)\n"
             "- Primary CAD engine is autonomous **AiDwgCore** (no AutoCAD required).\n"
-            "- `build_dwg_drawing(...)`: procedural `cad_script` with 2D CSG (`union`/`subtract`/`intersect`/`xor`, `steelProfile`, `doubleLine`, `windowRow`, `offset`, `fillet`, `chamfer`, `bezier`, `truss`, `withMirrorX`, `arrayGrid`, `arrayPolar`, `blockDef`, `dim`, `addPaperTable`), parametric macros, and `sheet` / `sheets`. Call `get_domain_guide(topic=\"cad_script\")` for full `cad.*` reference and examples.\n"
-            "- `modify_dwg_geometry` (incl. `explode`/`burst`/`join`/`pedit_join`/`fillet`/`chamfer`/`trim`/`extend`/`align`), `edit_dwg_attributes`, `replace_dwg_text`, `fix_dwg_layers`, `audit_purge_dwg`, `publish_dwg_album` (`output_mode=\"per_layout\"|\"both\"`).\n"
+            "- `build_dwg_drawing(...)`: procedural `cad_script` with 2D CSG (`union`/`subtract`/`intersect`/`xor`, `steelProfile`, `doubleLine`, `windowRow`, `offset`, `fillet`, `chamfer`, `bezier`, `truss`, `withMirrorX`, `arrayGrid`, `arrayPolar`, `blockDef`, `dim`, `addPaperTable`), parametric macros, `sheet` / `sheets`, and `auto_zoom_issues`. Call `get_domain_guide(topic=\"cad_script\")` for full `cad.*` reference and examples.\n"
+            "- `modify_dwg_geometry` (`move`/`copy`/`rotate`/`scale`/`mirror`/`stretch`/`offset`/`trim`/`extend`/`fillet`/`chamfer`/`join`/`pedit_join`/`explode`/`burst`/`align`/`replace_text`/`add_entity` + `auto_zoom_issues`), `edit_dwg_attributes`, `manage_dwg_tables` (multi-pass PURGE & styles), `publish_dwg_album` (`output_mode=\"per_layout\"|\"both\"`).\n"
             "- Layer states & workspace files: `manage_dwg_layer_state` (`.las` export/inspect/apply/save_to_dwg, incl. XRef layers `XrefName|LayerName` and UTF-8 BOM default) and `write_workspace_file` (any extension strictly inside the attached folder; inline scripts instead of temp files when calling `run_autocad_script`).\n"
             "- DWG iteration cap: max 2 targeted edits via `modify_dwg_geometry` using `handles`/`bbox` from `quality_report.top_issues[]` (no trial rebuilds); finish cleanly when `score >= 85` and `paper_space_collisions == 0`.");
     }
     if (compact) {
         return QStringLiteral(
-            "- Правка DWG: `build_dwg_drawing` (JS `cad_script` + 2D CSG + макросы; API: `get_domain_guide(topic=\"cad_script\")`), `modify_dwg_geometry` (move/copy/rotate/scale/mirror/stretch/offset/trim/extend/fillet/chamfer/join/explode/burst/align), `edit_dwg_attributes`, `replace_dwg_text`, `fix_dwg_layers`, `audit_purge_dwg`, `manage_dwg_layer_state` (.las с XRef), `publish_dwg_album`, `write_workspace_file`.");
+            "- Правка DWG: `build_dwg_drawing` (JS `cad_script` + 2D CSG + макросы; API: `get_domain_guide(topic=\"cad_script\")`), `modify_dwg_geometry` (геометрия/текст/слои + `auto_zoom_issues`), `edit_dwg_attributes`, `manage_dwg_layer_state` (.las с XRef), `manage_dwg_tables` (PURGE/стили), `publish_dwg_album`, `write_workspace_file`.");
     }
     return QStringLiteral(
         "## СОЗДАНИЕ И ПРАВКА DWG / DXF (AiDwgCore)\n"
         "- Основной движок для DWG/DXF — автономное ядро **AiDwgCore** (работает без AutoCAD).\n"
-        "- `build_dwg_drawing(...)`: процедурный `cad_script` с 2D CSG (`union`/`subtract`/`intersect`/`xor`, `steelProfile`, `doubleLine`, `windowRow`, `offset`, `fillet`, `chamfer`, `bezier`, `truss`, `withMirrorX`, `arrayGrid`, `arrayPolar`, `blockDef`, `dim`, `addPaperTable`), параметрические макросы, форматы листов `sheet` / `sheets`. Полный справочник `cad.*` и примеры: `get_domain_guide(topic=\"cad_script\")`.\n"
-        "- `modify_dwg_geometry` (включая `explode`/`burst`/`join`/`pedit_join`/`fillet`/`chamfer`/`trim`/`extend`/`align`), `edit_dwg_attributes`, `replace_dwg_text`, `fix_dwg_layers`, `audit_purge_dwg`, `publish_dwg_album` (`output_mode=\"per_layout\"|\"both\"`).\n"
+        "- `build_dwg_drawing(...)`: процедурный `cad_script` с 2D CSG (`union`/`subtract`/`intersect`/`xor`, `steelProfile`, `doubleLine`, `windowRow`, `offset`, `fillet`, `chamfer`, `bezier`, `truss`, `withMirrorX`, `arrayGrid`, `arrayPolar`, `blockDef`, `dim`, `addPaperTable`), параметрические макросы, форматы листов `sheet` / `sheets` и `auto_zoom_issues`. Полный справочник `cad.*` и примеры: `get_domain_guide(topic=\"cad_script\")`.\n"
+        "- `modify_dwg_geometry` (`move`/`copy`/`rotate`/`scale`/`mirror`/`stretch`/`offset`/`trim`/`extend`/`fillet`/`chamfer`/`join`/`pedit_join`/`explode`/`burst`/`align`/`replace_text`/`add_entity` + `auto_zoom_issues`), `edit_dwg_attributes`, `manage_dwg_tables` (многопроходный PURGE и стили), `publish_dwg_album` (`output_mode=\"per_layout\"|\"both\"`).\n"
         "- Состояния слоёв и файлы папки: `manage_dwg_layer_state` (`.las` export/inspect/apply/save_to_dwg, включая слои XRef `XrefName|LayerName` и UTF-8 BOM по умолчанию) и `write_workspace_file` (любые расширения строго внутри прикреплённой папки; для `run_autocad_script` передавай код напрямую в `script_content`/`lisp_content`).\n"
         "- Правило итераций DWG: максимум 2 точечные правки через `modify_dwg_geometry` по `handles`/`bbox` из `quality_report.top_issues[]` (без пробных копий); при `score >= 85` и `paper_space_collisions == 0` переходи к итогу.");
 }
@@ -365,47 +351,45 @@ QString bimTwinSection(bool en, bool compact, bool supportsVision)
     if (en) {
         if (compact) {
             return QStringLiteral(
-                "- Twin & 3D/IFC: NEVER draw 2D DWG and 3D separately. For multi-floor/multi-view packages from scratch, author & validate `project_twin.json` via `save_project_twin` (`get_schema=true` if needed), then call `build_project_package_from_twin` once (levels x disciplines + views + IFC4 + PDF + `IN_SYNC`); use granular tools (`build_dwg_from_twin`, `project_2d_elevations_and_sections`, `build_ifc_from_twin`, `propagate_project_changes`) only for single-deliverable updates. For mechanical/general 3D parts use `build_cad_3d` (`capabilities` -> `execute_script` or native C++20 `build_parametric` -> IFC4+STL/OBJ+DWG%1). Native IFC4 supports `IFCEXTRUDEDAREASOLID`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET`, `IFCFACETEDBREP`, `IFCMAPPEDITEM`, `IFCSTYLEDITEM`; `IFCBOOLEANRESULT` is unsupported natively. Also: `slice_ifc_to_dwg`, `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `inspect_step_iges`, `extract_twin_from_dwg`, `check_project_sync`.")
+                "- Twin & 3D/IFC: NEVER draw 2D DWG and 3D separately. For multi-floor/multi-view packages from scratch, author & validate `project_twin.json` via `save_project_twin` (`get_schema=true`; supports hip roofs, MEP `IfcFlowSegment`, `Qto_*`, `mech_assembly_v1`), then call `build_project_package_from_twin` once (levels x disciplines + views + IFC4 + PDF + `IN_SYNC`); use `build_dwg_from_twin` / `propagate_project_changes` for targeted updates, `extract_twin_from_dwg` for brownfield DWG reverse-engineering. For mechanical 3D assemblies use `build_cad_3d` (native C++20 `build_parametric` with `material`, `mates[]`, native `export_step` AP214, ESKD/ISO `section` `ANSI31` hatching & mass in title block -> STEP+IFC4+STL/OBJ+DWG%1). Native IFC4 supports `IFCEXTRUDEDAREASOLID`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET`, `IFCFACETEDBREP`, `IFCMAPPEDITEM`, `IFCSTYLEDITEM`; `IFCBOOLEANRESULT` is unsupported natively. Audit/clashes: `audit_ifc_model`.")
                 .arg(previewSuffixEn);
         }
         return QStringLiteral(
             "## PROJECT TWIN, OPENBIM IFC4 & 3D CAD\n"
-            "- **Single Source of Truth:** NEVER hand-author 2D DWG and 3D models separately. For buildings/multi-view packages use `project_twin.json`; for mechanical/general 3D parts use `build_cad_3d`.\n"
-            "- **Twin-First package workflow:** from a plain-text brief, do NOT ask for JSON and do NOT draw floors separately. First author and validate `project_twin.json` via `save_project_twin` (call `save_project_twin(get_schema=true)` if you need the schema; resolve any validation or `door_swing_conflict` issues). Then call **`build_project_package_from_twin`** once to generate the full levels × disciplines DWG package, views, IFC4, PDF, and `IN_SYNC` markers. Use granular tools (`build_dwg_from_twin`, `project_2d_elevations_and_sections`, `build_ifc_from_twin`, `propagate_project_changes`, `publish_dwg_album`) only when updating a single deliverable or running a targeted cascade.\n"
-            "- **`build_cad_3d`**: `mode=\"capabilities\"` checks built-in C++20 `AiParametric3dEngine` and optional external B-Rep kernels (`FreeCADCmd`/`CadQuery`/`build123d`/`OCCT CLI`); `mode=\"execute_script\"` runs Python B-Rep scripts when available; `mode=\"build_parametric\"` works everywhere (`box`, `cylinder`, `cone`/`frustum`, `sphere`, `extrude`, `loft`, `revolve`, `mesh` -> IFC4 + STL/OBJ + synchronized DWG%1).\n"
-            "- **Native IFC4 geometry** (`slice_ifc_to_dwg`%2): supported — `IFCEXTRUDEDAREASOLID`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET`, `IFCFACETEDBREP`, `IFCMAPPEDITEM`, `IFCSTYLEDITEM`. Unsupported natively — `IFCBOOLEANRESULT` / `IFCBOOLEANCLIPPINGRESULT` (use `build_cad_3d` or `IFCTRIANGULATEDFACESET`).\n"
-            "- Other tools: `inspect_project_twin`, `validate_project_twin`, `diff_project_twin`, `check_project_sync`, `extract_twin_from_dwg`, `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `inspect_step_iges`, `convert_cad_bim`, `plan_project_team`.")
-            .arg(previewSuffixEn, supportsVision ? QStringLiteral(", `render_ifc_views`") : QString());
+            "- **Single Source of Truth:** NEVER hand-author 2D DWG and 3D models separately. For buildings/multi-view packages use `project_twin.json`; for mechanical/general 3D assemblies use `build_cad_3d`.\n"
+            "- **Twin-First package workflow:** from a plain-text brief, author & validate `project_twin.json` via `save_project_twin` (`get_schema=true` if needed; supports `aec_building_v1` with hip roofs, MEP `IfcFlowSegment`/`IfcFlowTerminal` & `Qto_*`, plus `mech_assembly_v1`). Then call **`build_project_package_from_twin`** once for levels × disciplines DWGs, views, IFC4, PDF, and `IN_SYNC`. Use `build_dwg_from_twin`, `propagate_project_changes`, and `publish_dwg_album` for targeted cascades, or `extract_twin_from_dwg` to reverse-engineer double-line walls/openings/mechanical DWGs.\n"
+            "- **`build_cad_3d` (native STEP AP214 + Mates + Materials + ESKD/ISO sections):** `mode=\"build_parametric\"` runs everywhere with zero external deps (`box`, `cylinder`, `cone`/`frustum`, `sphere`, `extrude`, `loft`, `revolve`, `mesh`, `material` from `AiMaterialCatalog`, assembly `mates[]` `coincident`/`coaxial`/`distance`, `export_step=true` native AP214, `export_dwg=true` with `section` `ANSI31` hatching, centerlines & calculated mass in title block -> STEP + IFC4 + STL/OBJ + DWG%1). `mode=\"capabilities\"` / `mode=\"execute_script\"` access optional external B-Rep kernels.\n"
+            "- **Native IFC4 geometry & audit:** supported — `IFCEXTRUDEDAREASOLID`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET`, `IFCFACETEDBREP`, `IFCMAPPEDITEM`, `IFCSTYLEDITEM`; unsupported natively — `IFCBOOLEANRESULT` / `IFCBOOLEANCLIPPINGRESULT` (use `build_cad_3d` or `IFCTRIANGULATEDFACESET`). Audit & 3D clash detection: `audit_ifc_model`.")
+            .arg(previewSuffixEn);
     }
     if (compact) {
         return QStringLiteral(
-            "- Twin и 3D/IFC: НЕ черти DWG и 3D раздельно. Для многоэтажного/многовидового комплекта с нуля сначала создай и провалидируй `project_twin.json` через `save_project_twin` (`get_schema=true` при необходимости), затем вызови `build_project_package_from_twin` один раз (этажи × разделы + виды + IFC4 + PDF + `IN_SYNC`); точечные тулы (`build_dwg_from_twin`, `project_2d_elevations_and_sections`, `build_ifc_from_twin`, `propagate_project_changes`) используй только для отдельных артефактов. Для машиностроительных/произвольных 3D-деталей — `build_cad_3d` (`capabilities` -> `execute_script` или нативный C++20 `build_parametric` -> IFC4+STL/OBJ+DWG%1). В IFC4 нативно поддерживаются `IFCEXTRUDEDAREASOLID`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET`, `IFCFACETEDBREP`, `IFCMAPPEDITEM`, `IFCSTYLEDITEM`; `IFCBOOLEANRESULT` НЕ поддерживается. Также: `slice_ifc_to_dwg`, `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `inspect_step_iges`, `extract_twin_from_dwg`, `check_project_sync`.")
+            "- Twin и 3D/IFC: НЕ черти DWG и 3D раздельно. Для многоэтажного/многовидового комплекта создай и провалидируй `project_twin.json` через `save_project_twin` (`get_schema=true`; вальмовые крыши, MEP `IfcFlowSegment`, `Qto_*`, `mech_assembly_v1`), затем вызови `build_project_package_from_twin` один раз (этажи × разделы + виды + IFC4 + PDF + `IN_SYNC`); для точечных обновлений — `build_dwg_from_twin` / `propagate_project_changes`, для обратного инжиниринга DWG — `extract_twin_from_dwg`. Для 3D-деталей и сборок — `build_cad_3d` (нативный C++20 `build_parametric` с `material`, `mates[]`, нативным `export_step` AP214, разрезом ЕСКД/ISO со штриховкой `ANSI31` и массой в штампе -> STEP+IFC4+STL/OBJ+DWG%1). В IFC4 нативно поддерживаются `IFCEXTRUDEDAREASOLID`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET`, `IFCFACETEDBREP`, `IFCMAPPEDITEM`, `IFCSTYLEDITEM`; `IFCBOOLEANRESULT` НЕ поддерживается. Аудит/коллизии: `audit_ifc_model`.")
             .arg(previewSuffixRu);
     }
     return QStringLiteral(
         "## ЦИФРОВОЙ ДВОЙНИК, OPENBIM IFC4 И 3D CAD\n"
-        "- **Единый источник истины:** НЕ черти 2D DWG и 3D-модель раздельно вручную. Для зданий/комплектов используй `project_twin.json`; для машиностроительных и произвольных 3D-деталей — `build_cad_3d`.\n"
-        "- **Twin-First для комплектов:** по текстовому ТЗ не проси JSON и не черти этажи врозь. Сначала создай и провалидируй `project_twin.json` через `save_project_twin` (`get_schema=true`, если нужна схема; устрани ошибки и `door_swing_conflict`). Затем вызови **`build_project_package_from_twin`** один раз — он выпустит планы этажей и разделов, разрезы/фасады, IFC4, PDF и отметки `IN_SYNC`. Точечные инструменты (`build_dwg_from_twin`, `project_2d_elevations_and_sections`, `build_ifc_from_twin`, `propagate_project_changes`, `publish_dwg_album`) используй только для обновления отдельного артефакта или локального каскада.\n"
-        "- **`build_cad_3d`**: `mode=\"capabilities\"` проверяет встроенный C++20 `AiParametric3dEngine` и внешние B-Rep ядра (`FreeCADCmd`/`CadQuery`/`build123d`/`OCCT CLI`); `mode=\"execute_script\"` запускает Python B-Rep при наличии ядра; `mode=\"build_parametric\"` работает везде (`box`, `cylinder`, `cone`/`frustum`, `sphere`, `extrude`, `loft`, `revolve`, `mesh` -> IFC4 + STL/OBJ + согласованный DWG%1).\n"
-        "- **Нативная поддержка IFC4** (`slice_ifc_to_dwg`%2): поддерживаются `IFCEXTRUDEDAREASOLID`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET`, `IFCFACETEDBREP`, `IFCMAPPEDITEM`, `IFCSTYLEDITEM`; НЕ поддерживаются `IFCBOOLEANRESULT` / `IFCBOOLEANCLIPPINGRESULT` (используй `build_cad_3d` или `IFCTRIANGULATEDFACESET`).\n"
-        "- Прочие инструменты: `inspect_project_twin`, `validate_project_twin`, `diff_project_twin`, `check_project_sync`, `extract_twin_from_dwg`, `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `inspect_step_iges`, `convert_cad_bim`, `plan_project_team`.")
-        .arg(previewSuffixRu, supportsVision ? QStringLiteral(", `render_ifc_views`") : QString());
+        "- **Единый источник истины:** НЕ черти 2D DWG и 3D-модель раздельно вручную. Для зданий/комплектов используй `project_twin.json`; для машиностроительных и произвольных 3D-сборок — `build_cad_3d`.\n"
+        "- **Twin-First для комплектов:** по текстовому ТЗ создай и провалидируй `project_twin.json` через `save_project_twin` (`get_schema=true` при необходимости; поддерживаются `aec_building_v1` с вальмовыми крышами, MEP `IfcFlowSegment`/`IfcFlowTerminal` и `Qto_*`, а также `mech_assembly_v1`). Затем вызови **`build_project_package_from_twin`** один раз — он выпустит планы этажей и разделов, разрезы/фасады, IFC4, PDF и отметки `IN_SYNC`. Для локальных обновлений используй `build_dwg_from_twin`, `propagate_project_changes` и `publish_dwg_album`; для обратного инжиниринга двухлинейных стен/проёмов и машиностроительных DWG — `extract_twin_from_dwg`.\n"
+        "- **`build_cad_3d` (нативный STEP AP214 + сопряжения + материалы + разрезы ЕСКД/ISO):** `mode=\"build_parametric\"` работает везде без внешних зависимостей (`box`, `cylinder`, `cone`/`frustum`, `sphere`, `extrude`, `loft`, `revolve`, `mesh`, `material` из `AiMaterialCatalog`, сопряжения `mates[]` `coincident`/`coaxial`/`distance`, `export_step=true` нативный AP214, `export_dwg=true` с разрезом `section`, штриховкой `ANSI31`, осевыми и массой в штампе -> STEP + IFC4 + STL/OBJ + DWG%1). `mode=\"capabilities\"` / `mode=\"execute_script\"` подключают внешние B-Rep ядра при их наличии.\n"
+        "- **Нативная поддержка IFC4 и аудит:** поддерживаются `IFCEXTRUDEDAREASOLID`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET`, `IFCFACETEDBREP`, `IFCMAPPEDITEM`, `IFCSTYLEDITEM`; НЕ поддерживаются `IFCBOOLEANRESULT` / `IFCBOOLEANCLIPPINGRESULT` (используй `build_cad_3d` или `IFCTRIANGULATEDFACESET`). Аудит и 3D-коллизии: `audit_ifc_model`.")
+        .arg(previewSuffixRu);
 }
 
 QString pdfAndMiscSection(bool en, bool compact)
 {
     if (en) {
         return compact
-            ? QStringLiteral("- PDF & checks: `inspect_pdf_booklet`, `read_pdf_pages`, `merge_pdf_files`, `audit_project_consistency`, `audit_normative_references`, `compare_document_versions`, `list_attached_folder`, `manage_schedule`.")
+            ? QStringLiteral("- PDF & checks: `inspect_pdf_booklet` (PDF->DXF `export_dxf_path`, Redline-Diff `compare_with_path`+`output_diff_pdf`, 2D tables), `read_document_content` (`extract_tables=true`), `audit_project_consistency` (PDF<->Excel<->DWG & norms), `compare_document_versions`, `list_attached_folder`, `search_workspace_files`, `delegate_engineering_task`.")
             : QStringLiteral(
-                "## PDF, CONSISTENCY CHECKS & SCHEDULER\n"
-                "- `inspect_pdf_booklet`, `read_pdf_pages`, `merge_pdf_files`, `audit_project_consistency`, `audit_normative_references`, `compare_document_versions`, `engineering_calc`, `list_attached_folder`, `manage_schedule`, `ask_user_options`.");
+                "## PDF, CONSISTENCY CHECKS & WORKSPACE\n"
+                "- `inspect_pdf_booklet` (vector PDF->DXF via `export_dxf_path` + `drawing_scale`, visual Redline-Diff via `compare_with_path` + `output_diff_pdf` + `include_diff_images`, sheet/stamp analysis), `read_document_content` (1-based `start_page`/`max_pages`, `extract_tables=true`), `audit_project_consistency` (3-way `PDF <-> Excel <-> DWG` & standards audit), `compare_document_versions`, `engineering_calc`, `list_attached_folder`, `search_workspace_files`, `manage_project_knowledge`, `delegate_engineering_task`, `ask_user_options`.");
     }
     return compact
-        ? QStringLiteral("- PDF и проверки: `inspect_pdf_booklet`, `read_pdf_pages`, `merge_pdf_files`, `audit_project_consistency`, `audit_normative_references`, `compare_document_versions`, `list_attached_folder`, `manage_schedule`.")
+        ? QStringLiteral("- PDF и проверки: `inspect_pdf_booklet` (PDF->DXF `export_dxf_path`, Redline-Diff `compare_with_path`+`output_diff_pdf`, 2D-таблицы), `read_document_content` (`extract_tables=true`), `audit_project_consistency` (PDF<->Excel<->DWG и нормы), `compare_document_versions`, `list_attached_folder`, `search_workspace_files`, `delegate_engineering_task`.")
         : QStringLiteral(
-            "## PDF, СКВОЗНЫЕ ПРОВЕРКИ И РАСПИСАНИЯ\n"
-            "- `inspect_pdf_booklet`, `read_pdf_pages`, `merge_pdf_files`, `audit_project_consistency`, `audit_normative_references`, `compare_document_versions`, `engineering_calc`, `list_attached_folder`, `manage_schedule`, `ask_user_options`.");
+            "## PDF, СКВОЗНЫЕ ПРОВЕРКИ И РАБОЧАЯ ПАПКА\n"
+            "- `inspect_pdf_booklet` (векторный PDF->DXF через `export_dxf_path` + `drawing_scale`, визуальный Redline-Diff через `compare_with_path` + `output_diff_pdf` + `include_diff_images`, штампы и состав тома), `read_document_content` (1-based `start_page`/`max_pages`, `extract_tables=true`), `audit_project_consistency` (трёхсторонняя сверка `PDF <-> Excel <-> DWG` и норм), `compare_document_versions`, `engineering_calc`, `list_attached_folder`, `search_workspace_files`, `manage_project_knowledge`, `delegate_engineering_task`, `ask_user_options`.");
 }
 
 QString buildCoreLayer(bool compact,
@@ -555,7 +539,10 @@ cad.setLayer("DIM");
 cad.dim(0, 0, w, 0, -500);
 cad.dim(0, 0, 0, h, -500);
 cad.text(w/2, h/4, "Zone A", 200);
-```)COOKBOOK";
+```
+### 7. Wave-4 Self-Check & Section Hatching
+- Pass `auto_zoom_issues: true` on `build_dwg_drawing` / `modify_dwg_geometry` to receive zoomed crops of top layout/collision issues automatically.
+- For ESKD/ISO sections, combine `cad.hatchWithHoles(outer, holes, "ANSI31", 15, 45)` with `cad.centerline(...)` on layer `CENTER` / `IR_Осевые`.)COOKBOOK";
 
 const char *kCookbookCadScriptRu = R"COOKBOOK(## Справочник: `cad_script` (JS API для `build_dwg_drawing`)
 Координаты задаются в единицах чертежа (по умолчанию `мм`). Для оформления листа и штампа передавайте `sheet` (например `{format:"A3", orientation:"landscape", scale:"1:10"}`).
@@ -633,128 +620,149 @@ cad.setLayer("DIM");
 cad.dim(0, 0, w, 0, -500);
 cad.dim(0, 0, 0, h, -500);
 cad.text(w/2, h/4, "Зона A", 200);
-```)COOKBOOK";
+```
+### 7. Самопроверка Волны 4 и штриховка разрезов
+- Передавай `auto_zoom_issues: true` в `build_dwg_drawing` / `modify_dwg_geometry`, чтобы получать кропы проблемных зон листа.
+- Для разрезов ЕСКД/ISO сочетай `cad.hatchWithHoles(outer, holes, "ANSI31", 15, 45)` и `cad.centerline(...)` на слое `CENTER` / `IR_Осевые`.)COOKBOOK";
 
-const char *kCookbookDwgEditEn = R"COOKBOOK(## Cookbook: `dwg_edit` (Existing DWG / DXF Inspection & Surgical Edits)
-1. **Inspect first:** call `inspect_dwg(file_path)` (use `mode="block_catalog"` for symbol inventories) and `audit_dwg(file_path, deep=true)`. For dense drawings, use `query_dwg_spatial` with `bbox` or `center`+`radius` rather than pulling the whole model.
-2. **Targeted geometry edits (`modify_dwg_geometry`):** pass `file_path`, `output_path`, and `operations[]` using handles/bboxes from inspection or `quality_report.top_issues[]`. Supported ops include: `move`, `copy`, `rotate`, `scale`, `mirror`, `stretch`, `offset`, `trim`, `extend`, `fillet`, `chamfer`, `join`, `pedit_join`, `explode`, `burst`, `align`, `delete`, `replace_text`, `add_entity`.
-3. **Attributes, text & hygiene:** `edit_dwg_attributes`, `replace_dwg_text`, `fix_dwg_layers`, `audit_purge_dwg`.
-4. **Layer states (`.las`) & standards utilities (`cad_utilities` group):**
-   - `manage_dwg_layer_state` (`export` / `inspect` / `apply` / `save_to_dwg`; handles XRef layers `XrefName|LayerName` and UTF-8 BOM Cyrillic).
-   - `manage_dwg_plot_style` (`.ctb`/`.stb` inspect/export; pass `plot_style_path` to `render_dwg_preview` / `publish_dwg_album`).
+const char *kCookbookDwgEditEn = R"COOKBOOK(## Cookbook: `dwg_edit` (Existing DWG / DXF & PDF-to-CAD Surgical Edits)
+1. **Inspect first:** call `inspect_dwg(file_path)` (`mode="block_catalog"` for symbol inventories) and `audit_dwg(file_path, deep=true, auto_zoom_issues=true)`. On dense drawings, query local fragments via `query_dwg_spatial` (`bbox` or `center`+`radius`).
+2. **Vector PDF -> Editable DXF/DWG (Wave-4):** when only a vector PDF drawing is available, extract real-scale CAD geometry with `inspect_pdf_booklet(file_path="sheet.pdf", export_dxf_path="sheet.dxf", export_page=1, drawing_scale="1:100", dxf_layer_mode="by_color")`, then inspect/edit the resulting `.dxf` with `modify_dwg_geometry` or `audit_dwg`.
+3. **Targeted edits (`modify_dwg_geometry`):** pass `file_path`, `output_path`, `operations[]` (using `handles`/`bbox` from `quality_report.top_issues[]`) and optional `auto_zoom_issues=true`. Supported ops: `move`, `copy`, `rotate`, `scale`, `mirror`, `stretch`, `offset`, `trim`, `extend`, `fillet`, `chamfer`, `join`, `pedit_join`, `explode`, `burst`, `align`, `delete`, `replace_text`, `add_entity`. Use `edit_dwg_attributes` for title-block/block attributes.
+4. **Layer states (`.las`) & CAD utilities (`cad_utilities` group):**
+   - `manage_dwg_layer_state` (`export` / `inspect` / `apply` / `save_to_dwg`; supports XRef layers `XrefName|LayerName` & UTF-8 BOM).
+   - `manage_dwg_plot_style` (`.ctb`/`.stb` inspect/export; pass `plot_style_path` to `publish_dwg_album` / `audit_dwg`).
    - `manage_dwg_tables` (multi-pass PURGE; `upsert_style` / `delete_style` / `list` for `linetype`, `text_style`, `dim_style`, `layout`).
-   - `extract_dwg_data` (CSV/JSON table extraction with `fields[]`, `attr:<TAG>`, `group_by[]`).
-   - `wblock_export_dwg` (extract subset by handles/layer/bbox/block_name with `base_point`).
-   - `package_dwg_etransmit` (ZIP with recursive XRefs, rasters, SHA-256 manifest, `missing_references[]`).
-   - `inspect_cad_pattern` (parse/generate `.lin` and `.pat`).
+   - `extract_dwg_data` (CSV/JSON BOQ & entity tables with `fields[]`, `attr:<TAG>`, `group_by[]`).
+   - `wblock_export_dwg`, `package_dwg_etransmit` (recursive XRef/raster ZIP + SHA-256 manifest), `inspect_cad_pattern` (`.lin`/`.pat`).
 5. **External fallback:** `run_autocad_script` runs inline `script_content`/`lisp_content` on an isolated copy only when `autocad_console_available == true` (placeholders: `{{INPUT_DWG}}`, `{{OUTPUT_DWG}}`, `{{OUTPUT_FILE}}`, `{{WORK_DIR}}`, `{{LISP_FILE}}`).
-6. **Verify & publish:** cap refinement at 2 targeted edits; publish sheets with `publish_dwg_album(output_mode="per_layout"|"both")`.)COOKBOOK";
+6. **Verify & publish:** cap refinement at 2 targeted edits; compare versions with `compare_document_versions`; publish with `publish_dwg_album(output_mode="per_layout"|"both")`.)COOKBOOK";
 
-const char *kCookbookDwgEditRu = R"COOKBOOK(## Справочник: `dwg_edit` (инспекция и точечная правка DWG / DXF)
-1. **Сначала инспекция:** `inspect_dwg(file_path)` (`mode="block_catalog"` для каталога блоков) и `audit_dwg(file_path, deep=true)`. На плотных чертежах запрашивай локальный фрагмент через `query_dwg_spatial` (`bbox` или `center`+`radius`).
-2. **Точечные правки (`modify_dwg_geometry`):** передавай `file_path`, `output_path` и `operations[]` по `handles`/`bbox` из `quality_report.top_issues[]`. Операции: `move`, `copy`, `rotate`, `scale`, `mirror`, `stretch`, `offset`, `trim`, `extend`, `fillet`, `chamfer`, `join`, `pedit_join`, `explode`, `burst`, `align`, `delete`, `replace_text`, `add_entity`.
-3. **Атрибуты, текст и чистка:** `edit_dwg_attributes`, `replace_dwg_text`, `fix_dwg_layers`, `audit_purge_dwg`.
+const char *kCookbookDwgEditRu = R"COOKBOOK(## Справочник: `dwg_edit` (правка DWG / DXF и доработка чертежей из PDF)
+1. **Сначала инспекция:** `inspect_dwg(file_path)` (`mode="block_catalog"` для каталога блоков) и `audit_dwg(file_path, deep=true, auto_zoom_issues=true)`. На плотных чертежах запрашивай фрагмент через `query_dwg_spatial` (`bbox` или `center`+`radius`).
+2. **Векторный PDF -> редактируемый DXF/DWG (Волна 4):** если на входе только векторный PDF без исходника DWG, извлеки геометрию в реальном масштабе через `inspect_pdf_booklet(file_path="sheet.pdf", export_dxf_path="sheet.dxf", export_page=1, drawing_scale="1:100", dxf_layer_mode="by_color")`, затем доработай `.dxf` через `modify_dwg_geometry` и проверь через `audit_dwg`.
+3. **Точечные правки (`modify_dwg_geometry`):** передавай `file_path`, `output_path`, `operations[]` (по `handles`/`bbox` из `quality_report.top_issues[]`) и при необходимости `auto_zoom_issues=true`. Операции: `move`, `copy`, `rotate`, `scale`, `mirror`, `stretch`, `offset`, `trim`, `extend`, `fillet`, `chamfer`, `join`, `pedit_join`, `explode`, `burst`, `align`, `delete`, `replace_text`, `add_entity`. Для атрибутов штампа и блоков используй `edit_dwg_attributes`.
 4. **Состояния слоёв (`.las`) и утилиты (`cad_utilities`):**
-   - `manage_dwg_layer_state` (`export` / `inspect` / `apply` / `save_to_dwg`; поддерживает слои XRef `XrefName|LayerName` и UTF-8 BOM).
-   - `manage_dwg_plot_style` (`.ctb`/`.stb`; передавай `plot_style_path` в `render_dwg_preview` / `publish_dwg_album`).
+   - `manage_dwg_layer_state` (`export` / `inspect` / `apply` / `save_to_dwg`; слои XRef `XrefName|LayerName` и UTF-8 BOM).
+   - `manage_dwg_plot_style` (`.ctb`/`.stb`; передавай `plot_style_path` в `publish_dwg_album` / `audit_dwg`).
    - `manage_dwg_tables` (многопроходный PURGE; `upsert_style` / `delete_style` / `list` для `linetype`, `text_style`, `dim_style`, `layout`).
-   - `extract_dwg_data` (выгрузка таблиц в CSV/JSON, поля `attr:<TAG>`, `group_by[]`).
-   - `wblock_export_dwg` (экспорт подмножества по handles/layer/bbox/block_name с `base_point`).
-   - `package_dwg_etransmit` (ZIP с XRef, растрами, SHA-256 манифестом и `missing_references[]`).
-   - `inspect_cad_pattern` (парсинг/генерация `.lin` и `.pat`).
-5. **Внешний резерв:** `run_autocad_script` выполняет `script_content`/`lisp_content` напрямую на изолированной копии только при `autocad_console_available == true` (плейсхолдеры `{{INPUT_DWG}}`, `{{OUTPUT_DWG}}`, `{{OUTPUT_FILE}}`, `{{WORK_DIR}}`, `{{LISP_FILE}}`).
-6. **Проверка и выпуск:** не более 2 точечных правок; выпуск альбома — `publish_dwg_album(output_mode="per_layout"|"both")`.)COOKBOOK";
+   - `extract_dwg_data` (выгрузка ведомостей в CSV/JSON: `fields[]`, `attr:<TAG>`, `group_by[]`).
+   - `wblock_export_dwg`, `package_dwg_etransmit` (ZIP с XRef/растрами и SHA-256 манифестом), `inspect_cad_pattern` (`.lin`/`.pat`).
+5. **Внешний резерв:** `run_autocad_script` запускает `script_content`/`lisp_content` на изолированной копии только при `autocad_console_available == true` (плейсхолдеры `{{INPUT_DWG}}`, `{{OUTPUT_DWG}}`, `{{OUTPUT_FILE}}`, `{{WORK_DIR}}`, `{{LISP_FILE}}`).
+6. **Проверка и выпуск:** не более 2 точечных правок; сравнение версий — `compare_document_versions`; выпуск — `publish_dwg_album(output_mode="per_layout"|"both")`.)COOKBOOK";
 
-const char *kCookbookTwin3dEn = R"COOKBOOK(## Cookbook: `twin_3d` (Project Twin, OpenBIM IFC4 & Parametric 3D CAD)
-- **Single Source of Truth:** NEVER author 2D DWG drawings and 3D models separately.
-  - Multi-floor / multi-discipline facilities -> `project_twin.json`.
-  - Mechanical / industrial / custom 3D parts -> `build_cad_3d`.
-- **Greenfield Twin package workflow (preferred 1-call build):**
-  1. Call `save_project_twin(get_schema=true)` if you need exact field names.
-  2. Save and validate `project_twin.json` via `save_project_twin` (fix all validation errors and `door_swing_conflict`).
-  3. Call **`build_project_package_from_twin`** once to generate levels × disciplines DWGs, elevations/sections, IFC4, PDF album, and `IN_SYNC` markers.
-  4. Use granular tools (`build_dwg_from_twin`, `project_2d_elevations_and_sections`, `build_ifc_from_twin`, `propagate_project_changes`, `publish_dwg_album`) only for single-deliverable updates or targeted cascades.
-- **`build_cad_3d` modes:**
-  1. `mode="capabilities"` — reports built-in C++20 `AiParametric3dEngine` and optional external B-Rep kernels (`FreeCADCmd`, `CadQuery`, `build123d`, `OCCT CLI`).
-  2. `mode="execute_script"` — runs Python B-Rep scripts (`RESULT_SHAPE` or `EXPORT_PARTS=[(name, shape), ...]`) when an external kernel is installed -> STEP/STL/IFC4 + synchronized 2D DWG.
-  3. `mode="build_parametric"` — zero external deps: `parts[]` with `box` (`chamfer`), `cylinder` (`bevel_top`/`bevel_bottom`), `cone`/`frustum`, `sphere`, `extrude` (`fillet_radius`/`taper_scale`/`bevel`), `loft`, `revolve`, `mesh`, transforms (`translate`/`rotate_deg`/`scale`/`mirror`), and `#RRGGBB` colors -> IFC4 + STL/OBJ + synchronized 2D DWG.
-- **Native IFC4 geometry support (`slice_ifc_to_dwg`, `render_ifc_views`):**
-  - Supported: `IFCEXTRUDEDAREASOLID`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET`, `IFCFACETEDBREP`, `IFCMAPPEDITEM`, `IFCSTYLEDITEM` (`IFCCOLOURRGB`).
-  - NOT supported natively: `IFCBOOLEANRESULT` / `IFCBOOLEANCLIPPINGRESULT` (never hand-write raw IFC CSG booleans — use `build_cad_3d` or `IFCTRIANGULATEDFACESET`).
-- `slice_ifc_to_dwg` is scale-agnostic (`1:1`, `1:10`, `1:100`, etc.) and supports `plan`, `top`, `section`, `front`/`south`, `back`/`north`, `right`/`east`, `left`/`west`.
-- Inspection & diff: `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `inspect_step_iges`, `extract_twin_from_dwg`, `check_project_sync`.)COOKBOOK";
+const char *kCookbookTwin3dEn = R"COOKBOOK(## Cookbook: `twin_3d` (Project Twin, OpenBIM IFC4, Native STEP AP214 & ESKD/ISO 3D CAD)
+- **Single Source of Truth:** NEVER author 2D DWG and 3D models separately.
+  - Multi-floor / multi-discipline facilities & brownfield plans -> `project_twin.json`.
+  - Mechanical assemblies & custom 3D parts -> `build_cad_3d`.
+- **1-Call Mechanical Assembly + STEP AP214 + ESKD/ISO Section DWG (Wave-4):**
+  ```json
+  {"mode":"build_parametric","name":"flange_assy","material":"Steel_45",
+   "parts":[{"name":"base","type":"cylinder","radius":80,"height":20},
+            {"name":"hub","type":"cylinder","radius":45,"height":35}],
+   "mates":[{"type":"coaxial","part_a":"base","part_b":"hub","axis":"Z"},
+            {"type":"coincident","part_a":"base","face_a":"top","part_b":"hub","face_b":"bottom"}],
+   "export_step":true,"export_dwg":true,"dwg_views":["front","top","right","section"],
+   "section_axis":"Y","section_cut_m":0,"title_block_form":"gost_form1"}
+  ```
+  - Runs natively in C++20 (`AiMaterialCatalog` mass/CoM/inertia written to GOST 2.104 Form 1 or ISO 7200 stamp; native ISO 10303-21 STEP AP214 + IFC4 + STL/OBJ + 2D DWG with `ANSI31` section hatching around holes & `IR_Осевые` centerlines).
+  - Also supports `mode="capabilities"` and `mode="execute_script"` (Python B-Rep when FreeCAD/CadQuery is installed).
+- **Greenfield Twin + Hip Roofs & MEP IFC4 (Wave-4):**
+  1. Call `save_project_twin(get_schema=true)` if needed. Supports `aec_building_v1` (walls, openings, gable/hip roofs, MEP `systems`/`segments` -> `IfcFlowSegment`/`IfcFlowTerminal` + `Qto_*`) and `mech_assembly_v1`.
+  2. Save & validate via `save_project_twin`, then call **`build_project_package_from_twin`** once (levels × disciplines DWGs, elevations/sections, IFC4, PDF, `IN_SYNC`).
+  3. Granular cascades: `build_dwg_from_twin`, `propagate_project_changes`, `publish_dwg_album`.
+- **Brownfield DWG Reverse-Engineering (Wave-4):**
+  - Call `extract_twin_from_dwg(file_path, output_path="00_Brief/project_twin.json")` — detects double-line walls (80..650 mm), door/window blocks, rooms, or mechanical assemblies (`domain="mech_assembly_v1"`).
+- **Native IFC4 Geometry & Audit:**
+  - Supported natively: `IFCEXTRUDEDAREASOLID`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET`, `IFCFACETEDBREP`, `IFCMAPPEDITEM`, `IFCSTYLEDITEM` (`IFCCOLOURRGB`).
+  - NOT supported natively: `IFCBOOLEANRESULT` / `IFCBOOLEANCLIPPINGRESULT` (use `build_cad_3d` or `IFCTRIANGULATEDFACESET`).
+  - Model audit, BOQ & 3D clash detection: `audit_ifc_model`; cross-revision diff: `compare_document_versions`.)COOKBOOK";
 
-const char *kCookbookTwin3dRu = R"COOKBOOK(## Справочник: `twin_3d` (Project Twin, OpenBIM IFC4 и параметрическое 3D CAD)
+const char *kCookbookTwin3dRu = R"COOKBOOK(## Справочник: `twin_3d` (Project Twin, OpenBIM IFC4, нативный STEP AP214 и 3D CAD ЕСКД/ISO)
 - **Единый источник истины:** НЕ создавай 2D DWG и 3D-модель раздельно вручную.
-  - Здания, площадки, многоэтажные/многовидовые комплекты -> `project_twin.json`.
-  - Машиностроительные и произвольные 3D-детали -> `build_cad_3d`.
-- **Выпуск комплекта из Twin (рекомендуемый путь):**
-  1. При необходимости запроси схему: `save_project_twin(get_schema=true)`.
-  2. Сохрани и провалидируй `project_twin.json` через `save_project_twin` (устрани ошибки валидации и `door_swing_conflict`).
-  3. Вызови **`build_project_package_from_twin`** один раз — он выпустит DWG (этажи × разделы), разрезы/фасады, IFC4, PDF-альбом и отметки `IN_SYNC`.
-  4. Точечные инструменты (`build_dwg_from_twin`, `project_2d_elevations_and_sections`, `build_ifc_from_twin`, `propagate_project_changes`, `publish_dwg_album`) применяй только для обновления отдельного артефакта или локального каскада.
-- **Режимы `build_cad_3d`:**
-  1. `mode="capabilities"` — проверяет встроенный C++20 `AiParametric3dEngine` и внешние B-Rep ядра (`FreeCADCmd`, `CadQuery`, `build123d`, `OCCT CLI`).
-  2. `mode="execute_script"` — выполняет Python B-Rep скрипт (`RESULT_SHAPE` или `EXPORT_PARTS=[(name, shape), ...]`) при наличии ядра -> STEP/STL/IFC4 + согласованный DWG.
-  3. `mode="build_parametric"` — работает без внешних зависимостей: `parts[]` (`box`, `cylinder`, `cone`/`frustum`, `sphere`, `extrude`, `loft`, `revolve`, `mesh`), трансформации и цвета `#RRGGBB` -> IFC4 + STL/OBJ + согласованный DWG.
-- **Нативная геометрия IFC4 (`slice_ifc_to_dwg`, `render_ifc_views`):**
+  - Здания, многоэтажные комплекты и существующие планы -> `project_twin.json`.
+  - Машиностроительные узлы и 3D-детали -> `build_cad_3d`.
+- **Сборка 3D + STEP AP214 + чертёж с разрезом за 1 вызов (Волна 4):**
+  ```json
+  {"mode":"build_parametric","name":"flange_assy","material":"Steel_45",
+   "parts":[{"name":"base","type":"cylinder","radius":80,"height":20},
+            {"name":"hub","type":"cylinder","radius":45,"height":35}],
+   "mates":[{"type":"coaxial","part_a":"base","part_b":"hub","axis":"Z"},
+            {"type":"coincident","part_a":"base","face_a":"top","part_b":"hub","face_b":"bottom"}],
+   "export_step":true,"export_dwg":true,"dwg_views":["front","top","right","section"],
+   "section_axis":"Y","section_cut_m":0,"title_block_form":"gost_form1"}
+  ```
+  - Работает нативно в C++20 без FreeCAD: считает массу/ЦМ/моменты инерции по `AiMaterialCatalog`, пишет массу в штамп ГОСТ 2.104 Форма 1 или ISO 7200, экспортирует STEP AP214 + IFC4 + STL/OBJ + 2D DWG с разрезом (штриховка `ANSI31` с обходом отверстий и осевые `IR_Осевые`).
+  - Также доступны `mode="capabilities"` и `mode="execute_script"` (при наличии внешнего B-Rep ядра).
+- **Выпуск комплекта из Twin + вальмовые крыши и MEP IFC4 (Волна 4):**
+  1. При необходимости запроси схему: `save_project_twin(get_schema=true)`. Поддерживаются `aec_building_v1` (стены, проёмы, двускатные/вальмовые крыши, трассы MEP `IfcFlowSegment`/`IfcFlowTerminal` и `Qto_*`) и `mech_assembly_v1`.
+  2. Сохрани и провалидируй через `save_project_twin`, затем вызови **`build_project_package_from_twin`** один раз (DWG по этажам × разделам, разрезы/фасады, IFC4, PDF, `IN_SYNC`).
+  3. Локальные обновления: `build_dwg_from_twin`, `propagate_project_changes`, `publish_dwg_album`.
+- **Обратный инжиниринг DWG (Волна 4):**
+  - `extract_twin_from_dwg(file_path, output_path="00_Brief/project_twin.json")` — распознаёт двухлинейные стены (80..650 мм), блоки дверей/окон, помещения или машиностроительные сборки (`domain="mech_assembly_v1"`).
+- **Нативная геометрия IFC4 и аудит:**
   - Поддерживаются: `IFCEXTRUDEDAREASOLID`, `IFCTRIANGULATEDFACESET`, `IFCPOLYGONALFACESET`, `IFCFACETEDBREP`, `IFCMAPPEDITEM`, `IFCSTYLEDITEM` (`IFCCOLOURRGB`).
   - НЕ поддерживаются нативно: `IFCBOOLEANRESULT` / `IFCBOOLEANCLIPPINGRESULT` (используй `build_cad_3d` или `IFCTRIANGULATEDFACESET`).
-- `slice_ifc_to_dwg` работает в любых масштабах и поддерживает `plan`, `top`, `section`, `front`/`south`, `back`/`north`, `right`/`east`, `left`/`west`.
-- Инспекция и сверка: `audit_ifc_model`, `extract_ifc_boq`, `diff_ifc_models`, `inspect_step_iges`, `extract_twin_from_dwg`, `check_project_sync`.)COOKBOOK";
+  - Аудит, ведомости и 3D-коллизии: `audit_ifc_model`; сравнение версий: `compare_document_versions`.)COOKBOOK";
 
-const char *kCookbookOfficeDocsEn = R"COOKBOOK(## Cookbook: `office_docs` (Word, Excel & PDF)
-- **Reading:** `read_document_content(file_path)` paginates large files via `offset_chars`/`max_chars` (text/Word/Excel) or `start_page`/`max_pages` (1-based for PDF/TIFF).
-- **Word (`.docx`):**
-  - Inspect first with `inspect_word_structure(file_path, include_formatting=true)`.
-  - Build universal docs with `build_gost_docx` (`doc_type="standard"`, `include_gost_frame=false`) or framed standard docs (`include_gost_frame=true`); supports `default_font`, colors, `runs[]`, callouts, tables, headers/footers, and `page_numbers`.
-  - Edit in place with `edit_word_document` (`edit_table_cells`, `format_text`, `format_paragraphs`, `format_table`, `page_setup`, `headers_footers`). Also: `review_word_document`, `merge_word_documents`, `convert_to_pdf`.
-- **Excel (`.xlsx`):**
-  - Inspect sheets/ranges with `inspect_excel_structure` and check formulas with `audit_excel_formulas` / `recalculate_excel_formulas`.
-  - Build formatted multi-sheet workbooks with `build_excel_pro`; update existing sheets/cells with `edit_excel_document`; consolidate bills with `merge_excel_specs`.
-- **PDF & Cross-Document Checks:**
-  - `inspect_pdf_booklet`, `read_pdf_pages` (1-based `start_page`/`max_pages`), `merge_pdf_files`, `compare_document_versions`, `audit_project_consistency`.)COOKBOOK";
+const char *kCookbookOfficeDocsEn = R"COOKBOOK(## Cookbook: `office_docs` (Word, Excel, Vector PDF->DXF & Redline-Diff)
+- **Reading & 2D PDF Tables (Wave-4):** `read_document_content(file_path)` paginates via `offset_chars`/`max_chars` (text/Word/Excel) or 1-based `start_page`/`max_pages` (PDF/TIFF). Pass `extract_tables=true` on PDFs to extract 2D specification tables (preserving empty cells) and GOST/ISO/ASME title blocks.
+- **Vector PDF Drawing -> Editable DXF (Wave-4):**
+  `inspect_pdf_booklet(file_path="sheet.pdf", export_dxf_path="sheet.dxf", export_page=1, drawing_scale="1:100", dxf_layer_mode="by_color")` -> real-world mm CAD geometry ready for `modify_dwg_geometry` / `audit_dwg`.
+- **PDF Revision Redline-Diff (Wave-4):**
+  `inspect_pdf_booklet(file_path="Rev2.pdf", compare_with_path="Rev1.pdf", output_diff_pdf="redline.pdf", include_diff_images=true)` -> aligns inserted/reordered sheets automatically, highlights added/deleted regions on a Redline PDF, and reports changed table cells & dimensions.
+- **3-Way Cross-Document Reconciliation (`PDF <-> Excel <-> DWG`):**
+  `audit_project_consistency(folder_path=..., report_docx_path=...)` reconciles PDF specification tables, Excel BOQs, DWG blocks/tables, and normative references; use `compare_document_versions` for pairwise document diffs.
+- **Volume Release & Booklet Assembly (Wave-4):**
+  `publish_dwg_album` and `assemble_expertise_booklet` support automatic title pages, table of contents, running page numbers, and `standards_profile` (`RU_GOST`/`ISO_5457`/`ASME_Y14`/`UNIVERSAL`).
+- **Word (`.docx`):** inspect with `inspect_word_structure(include_formatting=true)`; build with `build_gost_docx` (`include_gost_frame=false` for universal docs or `true` for framed docs); edit in place with `edit_word_document` (`replacements`, `edit_table_cells`, formatting, headers/footers, comments).
+- **Excel (`.xlsx`):** inspect with `inspect_excel_structure`, check formulas with `audit_excel_formulas`, create multi-sheet workbooks with `build_excel_pro`, edit cells/rows with `edit_excel_document` (formulas recalculated with cached `<v>`, preserving tables, validations & charts).)COOKBOOK";
 
-const char *kCookbookOfficeDocsRu = R"COOKBOOK(## Справочник: `office_docs` (Word, Excel и PDF)
-- **Чтение:** `read_document_content(file_path)` постранично читает большие файлы через `offset_chars`/`max_chars` (текст/Word/Excel) или `start_page`/`max_pages` (нумерация с 1 для PDF/TIFF).
-- **Word (`.docx`):**
-  - Сначала инспектируй через `inspect_word_structure(file_path, include_formatting=true)`.
-  - Создавай документы через `build_gost_docx` (`doc_type="standard"`, `include_gost_frame=false` для произвольных или `include_gost_frame=true` для документов с рамкой); поддерживаются `default_font`, цвета, `runs[]`, выноски, таблицы, колонтитулы и `page_numbers`.
-  - Редактируй через `edit_word_document` (`edit_table_cells`, `format_text`, `format_paragraphs`, `format_table`, `page_setup`, `headers_footers`). Также: `review_word_document`, `merge_word_documents`, `convert_to_pdf`.
-- **Excel (`.xlsx`):**
-  - Инспектируй листы через `inspect_excel_structure`, проверяй формулы через `audit_excel_formulas` / `recalculate_excel_formulas`.
-  - Создавай многолистовые книги через `build_excel_pro`, правь существующие через `edit_excel_document`, объединяй спецификации через `merge_excel_specs`.
-- **PDF и сквозные проверки:**
-  - `inspect_pdf_booklet`, `read_pdf_pages` (`start_page`/`max_pages` с 1), `merge_pdf_files`, `compare_document_versions`, `audit_project_consistency`.)COOKBOOK";
+const char *kCookbookOfficeDocsRu = R"COOKBOOK(## Справочник: `office_docs` (Word, Excel, PDF->DXF и Redline-сравнение PDF)
+- **Чтение и 2D-таблицы PDF (Волна 4):** `read_document_content(file_path)` читает частями через `offset_chars`/`max_chars` (текст/Word/Excel) или 1-based `start_page`/`max_pages` (PDF/TIFF). Для PDF передавай `extract_tables=true` — извлекаются 2D-таблицы спецификаций (с сохранением пустых ячеек) и основные надписи ГОСТ/ISO/ASME.
+- **Векторный PDF-чертёж -> DXF в реальном масштабе (Волна 4):**
+  `inspect_pdf_booklet(file_path="sheet.pdf", export_dxf_path="sheet.dxf", export_page=1, drawing_scale="1:100", dxf_layer_mode="by_color")` -> готовый `.dxf` для доработки в `modify_dwg_geometry` и проверки в `audit_dwg`.
+- **Визуальный Redline-Diff двух ревизий PDF (Волна 4):**
+  `inspect_pdf_booklet(file_path="Rev2.pdf", compare_with_path="Rev1.pdf", output_diff_pdf="redline.pdf", include_diff_images=true)` -> автоматически сопоставляет вставленные/смещённые листы, строит Redline-PDF с подсветкой и отчёт изменённых таблиц и размеров.
+- **Трёхсторонняя сверка `PDF <-> Excel <-> DWG`:**
+  `audit_project_consistency(folder_path=..., report_docx_path=...)` сверяет спецификации PDF, ВОР Excel, блоки/таблицы DWG и ссылки на нормы; для попарного сравнения версий — `compare_document_versions`.
+- **Выпуск томов с титулом и содержанием (Волна 4):**
+  `publish_dwg_album` и `assemble_expertise_booklet` поддерживают авто-титул, содержание, сквозную нумерацию страниц и `standards_profile` (`RU_GOST`/`ISO_5457`/`ASME_Y14`/`UNIVERSAL`).
+- **Word (`.docx`):** инспекция `inspect_word_structure(include_formatting=true)`; создание `build_gost_docx` (`include_gost_frame=false` или `true`); точечная правка `edit_word_document` (`replacements`, `edit_table_cells`, форматирование, колонтитулы, комментарии).
+- **Excel (`.xlsx`):** инспекция `inspect_excel_structure`, аудит формул `audit_excel_formulas`, создание `build_excel_pro`, правка `edit_excel_document` (пересчёт кэша `<v>` с сохранением умных таблиц, валидаций и диаграмм).)COOKBOOK";
 
-const char *kCookbookEngineeringCalcsEn = R"COOKBOOK(## Cookbook: `engineering_calcs` (Deterministic Calculations & Standards)
-- **Always compute numerically — never estimate in prose:** call `engineering_calc` (alias `run_engineering_calc`) or `solve_engineering_notebook` (multi-line scripts, vectors/matrices, `solve_linear(A, b)`, `solve_root(fn(x)=>..., a, b)`, SI dimensional algebra like `12.5_kN * 4200_mm` and `.to("kN*m")`) before writing load, sizing, flow, electrical, or structural numbers into drawings or reports.
+const char *kCookbookEngineeringCalcsEn = R"COOKBOOK(## Cookbook: `engineering_calcs` (Deterministic Calculations, Mass Properties & Standards)
+- **Always compute numerically — never estimate in prose:** call `engineering_calc` with `mode="notebook"` (multi-line scripts, vectors/matrices, `solve_linear(A, b)`, `solve_root(fn(x)=>..., a, b)`, SI dimensional algebra like `12.5_kN * 4200_mm` and `.to("kN*m")`) or `mode="registry"` (built-in engineering formulas) before writing loads, sizing, flow, electrical, or structural numbers into drawings or reports.
+- **3D mass, CoM & inertia (Wave-4):** specify `material` (e.g. `"Steel_45"`, `"Aluminum_6061"`, `"Concrete_B25"`) in `build_cad_3d(mode="build_parametric")` to compute deterministic mass/CoM/inertia via `AiMaterialCatalog` and stamp mass into GOST/ISO title blocks automatically.
 - **Units discipline (SI):** explicitly verify input units (`mm` vs `m`, `W` vs `kW`, `N` vs `kN`, `Pa` vs `MPa`, `A`, `V`, `deg` vs `rad`) and state output units in tables and reports.
-- **Standards verification:** use `audit_normative_references` to verify cited standards against documents; when searching externally via `web_search` / `fetch_web_page`, send only anonymized standard codes and public component specs (strict NDA).
-- **Traceability:** record key assumptions, formulas, inputs, and safety factors so Excel formulas and Word calculation notes match the verified tool output.)COOKBOOK";
+- **Standards verification:** use `audit_project_consistency` to verify cited standards across project files; when searching externally via `web_search`, send only anonymized standard codes and public equipment specs (strict NDA).
+- **Traceability:** record assumptions, formulas, inputs, and safety factors so Excel formulas (`build_excel_pro`) and Word calculation notes (`build_gost_docx`) match verified tool outputs.)COOKBOOK";
 
-const char *kCookbookEngineeringCalcsRu = R"COOKBOOK(## Справочник: `engineering_calcs` (детерминированные расчёты и нормы)
-- **Всегда считай инструментом, не в уме:** вызывай `engineering_calc` (алиас `run_engineering_calc`) или `solve_engineering_notebook` (многострочные скрипты, матрицы, `solve_linear(A, b)`, `solve_root(fn(x)=>..., a, b)`, алгебра размерностей СИ вида `12.5_kN * 4200_mm` и `.to("kN*m")`) до записи нагрузок, сечений, расходов, электрических или прочностных величин в чертежи и отчёты.
+const char *kCookbookEngineeringCalcsRu = R"COOKBOOK(## Справочник: `engineering_calcs` (детерминированные расчёты, массы и нормы)
+- **Всегда считай инструментом, не в уме:** вызывай `engineering_calc` в режиме `mode="notebook"` (многострочные скрипты, матрицы, `solve_linear(A, b)`, `solve_root(fn(x)=>..., a, b)`, алгебра размерностей СИ вида `12.5_kN * 4200_mm` и `.to("kN*m")`) или `mode="registry"` (встроенный реестр формул) до записи нагрузок, сечений, расходов, электрических или прочностных величин в чертежи и отчёты.
+- **Масса, ЦМ и моменты инерции 3D (Волна 4):** задавай `material` (например `"Steel_45"`, `"Aluminum_6061"`, `"Concrete_B25"`) в `build_cad_3d(mode="build_parametric")` — масса/ЦМ/инерция вычисляются по `AiMaterialCatalog` и автоматически записываются в штамп ГОСТ/ISO.
 - **Дисциплина единиц СИ:** явно проверяй входные единицы (`мм` и `м`, `Вт` и `кВт`, `Н` и `кН`, `Па` и `МПа`, `А`, `В`, `град` и `рад`) и указывай единицы измерения в таблицах и пояснениях.
-- **Проверка норм:** используй `audit_normative_references` для сверки ссылок на стандарты; при внешнем поиске `web_search` / `fetch_web_page` передавай только обезличенные шифры норм и публичные марки оборудования (NDA).
-- **Воспроизводимость:** фиксируй исходные допущения, формулы и коэффициенты запаса, чтобы формулы Excel и пояснительная записка совпадали с выводом расчёта.)COOKBOOK";
+- **Проверка норм:** используй `audit_project_consistency` для сверки ссылок на стандарты; при внешнем поиске `web_search` передавай только обезличенные шифры норм и серийные марки оборудования (NDA).
+- **Воспроизводимость:** фиксируй допущения, формулы и коэффициенты запаса, чтобы формулы Excel (`build_excel_pro`) и расчётная записка Word (`build_gost_docx`) совпадали с выводом расчёта.)COOKBOOK";
 
-const char *kCookbookMcpWorkspaceEn = R"COOKBOOK(## Cookbook: `mcp_workspace` (Workspace Boundaries, Groups & Parameter Conventions)
-- **Workspace discovery & file writes:** call `list_attached_folder` to discover allowed paths before reading/editing. Use `write_workspace_file` for any auxiliary text or binary file (`content` or `content_base64`, `encoding`, `line_endings`, `overwrite`); paths must stay strictly inside attached workspace folders.
-- **Execution modes:** in `PlanStaging`, edits draft inside a sandbox and require approval before touching originals on disk; in `Autonomous`, validated updates commit inside the attached folder.
-- **Progressive tool groups:** activate specialized groups on demand with `enable_tool_group(groups=[...])` or `request_tool_group(groups=[...])`. Canonical group IDs: `word`, `excel`, `dwg_analysis`, `dwg_edit` (`dwg_editing`), `cad_utilities`, `bim`, `expertise_pdf`, `scheduler`, `local_folders`. Loaded tools stay active for the rest of the session.
+const char *kCookbookMcpWorkspaceEn = R"COOKBOOK(## Cookbook: `mcp_workspace` (Workspace Boundaries, Subagent Delegation & Parameter Conventions)
+- **Workspace discovery & memory:** call `list_attached_folder` or `search_workspace_files` to discover allowed paths before reading/editing; persist project facts with `manage_project_knowledge`; use `write_workspace_file` for auxiliary text/binary files strictly inside attached workspace folders.
+- **Subagent delegation (Wave-4):** use `delegate_engineering_task(title=..., task=..., allow_writes=false|true, tool_groups=[...])` to isolate multi-step sub-tasks (e.g. independent calculation, PDF redline audit, or discipline drawing) with bounded tool access and a concise verified summary.
+- **Execution modes & File Boundary Policy:** in `PlanStaging`, all writing calls — including `inspect_pdf_booklet` with `export_dxf_path`/`output_diff_pdf` — draft inside a sandbox overlay and never touch originals until approved; in `Autonomous`, validated writes commit inside the attached folder.
+- **Progressive tool groups:** activate specialized groups on demand with `request_tool_group(groups=[...])`. Canonical group IDs: `word`, `excel`, `dwg_analysis`, `dwg_edit` (`dwg_editing`), `cad_utilities`, `bim`, `expertise_pdf`, `scheduler`, `local_folders`. Loaded tools stay active for the rest of the session.
 - **Universal parameter normalization:**
-  - `output_path` works across writing tools (aliased to tool-specific keys like `output_dwg`, `output_pdf`, `output_xlsx`, `output_zip_path`, etc.).
+  - `output_path` works across writing tools (aliased to `output_dwg`, `output_pdf`, `output_xlsx`, `output_zip_path`, and `export_dxf_path`/`output_diff_pdf` in `inspect_pdf_booklet`).
   - `scale` accepts ratio strings (`"1:100"`, `"2:1"`, `"1/25"`) or numeric denominators (`100`, `0.5`).
   - `standards_profile` / `standard_profile` canonicalizes `RU_GOST`, `ISO_5457`, `ASME_Y14`, `UNIVERSAL`.
   - `files[]` accepts either plain path strings or objects `{file_path}`.)COOKBOOK";
 
-const char *kCookbookMcpWorkspaceRu = R"COOKBOOK(## Справочник: `mcp_workspace` (границы рабочей папки, группы и соглашения параметров)
-- **Обзор и запись файлов:** вызывай `list_attached_folder` для поиска доступных путей до чтения/правок. Для любых вспомогательных текстовых и бинарных файлов используй `write_workspace_file` (`content` или `content_base64`, `encoding`, `line_endings`, `overwrite`); пути строго ограничены прикреплённой рабочей папкой.
-- **Режимы выполнения:** в `PlanStaging` изменения создаются как черновики в песочнице и не трогают исходники на диске до подтверждения; в `Autonomous` проверенные обновления записываются внутри прикреплённой папки.
-- **Прогрессивные группы инструментов:** подключай нужные группы через `enable_tool_group(groups=[...])` или `request_tool_group(groups=[...])`. Канонические ID: `word`, `excel`, `dwg_analysis`, `dwg_edit` (`dwg_editing`), `cad_utilities`, `bim`, `expertise_pdf`, `scheduler`, `local_folders`. Подключённые инструменты остаются активными до конца сессии.
+const char *kCookbookMcpWorkspaceRu = R"COOKBOOK(## Справочник: `mcp_workspace` (границы папки, делегирование субагентам и соглашения параметров)
+- **Обзор, поиск и память проекта:** используй `list_attached_folder` или `search_workspace_files` для поиска путей до чтения/правок; фиксируй ключевые решения в `manage_project_knowledge`; для вспомогательных текстовых и бинарных файлов — `write_workspace_file` строго внутри прикреплённой папки.
+- **Делегирование подзадач (Волна 4):** используй `delegate_engineering_task(title=..., task=..., allow_writes=false|true, tool_groups=[...])` для изолированных многошаговых подзадач (отдельный расчёт, аудит ревизии PDF, выпуск раздела) с ограниченным набором групп инструментов.
+- **Режимы выполнения и границы файлов:** в `PlanStaging` все пишущие вызовы — включая `inspect_pdf_booklet` с `export_dxf_path`/`output_diff_pdf` — пишутся в песочницу оверлея до подтверждения; в `Autonomous` проверенные файлы сохраняются строго внутри прикреплённой папки.
+- **Прогрессивные группы инструментов:** подключай нужные группы через `request_tool_group(groups=[...])`. Канонические ID: `word`, `excel`, `dwg_analysis`, `dwg_edit` (`dwg_editing`), `cad_utilities`, `bim`, `expertise_pdf`, `scheduler`, `local_folders`. Подключённые инструменты остаются активными до конца сессии.
 - **Универсальная нормализация параметров:**
-  - `output_path` принимается пишущими инструментами (алиасится к `output_dwg`, `output_pdf`, `output_xlsx`, `output_zip_path` и др.).
+  - `output_path` принимается пишущими инструментами (алиасится к `output_dwg`, `output_pdf`, `output_xlsx`, `output_zip_path`, а в `inspect_pdf_booklet` — к `export_dxf_path` для `.dxf` и `output_diff_pdf` для `.pdf`).
   - `scale` принимает и строки масштаба (`"1:100"`, `"2:1"`, `"1/25"`), и числа (`100`, `0.5`).
   - `standards_profile` / `standard_profile` приводятся к `RU_GOST`, `ISO_5457`, `ASME_Y14`, `UNIVERSAL`.
   - `files[]` принимает как строки путей, так и объекты `{file_path}`.)COOKBOOK";

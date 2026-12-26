@@ -172,6 +172,7 @@ private slots:
     void testS204NativeOfficeRendererDocxAndXlsxWithoutExternalEditors();
     void testS205WordIndustrialTableColumnsMergeImageAndOmml();
     void testW501To03Wave4EnginesExecuteToolAutonomousPlanStagingAndBoundary();
+    void testW504DomainGuideZeroHiddenAliasesAndWave4Cookbooks();
 #ifdef AICORE_HAS_UI
     void testS201LiveChatDefaultCoreRunnerDelegateQuotaAndHonesty();
     void testS202PlanStagingConsolidationLocalAndEdmsHostProvider();
@@ -1525,6 +1526,115 @@ void tst_AiWave4Product::testW501To03Wave4EnginesExecuteToolAutonomousPlanStagin
         QVERIFY2(stagingOverlay.hasDraft(stagedMechTwin), "PlanStaging must register staged mech twin draft");
         const QJsonObject mechTwin = extMechRes.value(QStringLiteral("result")).toObject().value(QStringLiteral("twin_json")).toObject();
         QCOMPARE(mechTwin.value(QStringLiteral("domain")).toString(), QStringLiteral("mech_assembly_v1"));
+    }
+}
+
+void tst_AiWave4Product::testW504DomainGuideZeroHiddenAliasesAndWave4Cookbooks()
+{
+    AiHostRegistry::setHost(nullptr);
+    AiAgentService svc;
+
+    // 1. Collect every hidden alias from toolDefinitions()
+    QStringList hiddenAliases;
+    for (const QJsonValue &v : svc.toolDefinitions()) {
+        const QJsonObject def = v.toObject();
+        if (!def.value(QStringLiteral("hiddenAliasOf")).toString().trimmed().isEmpty()) {
+            hiddenAliases.append(def.value(QStringLiteral("name")).toString().trimmed());
+        }
+    }
+    QVERIFY2(hiddenAliases.size() >= 40,
+             qPrintable(QStringLiteral("Expected >=40 hidden aliases, got %1").arg(hiddenAliases.size())));
+
+    auto assertNoHiddenAliases = [&](const QString &label, const QString &text) {
+        QStringList leaked;
+        for (const QString &alias : hiddenAliases) {
+            const QRegularExpression re(QStringLiteral("\\b%1\\b").arg(QRegularExpression::escape(alias)));
+            if (re.match(text).hasMatch()) {
+                leaked.append(alias);
+            }
+        }
+        QVERIFY2(leaked.isEmpty(),
+                 qPrintable(QStringLiteral("%1 advertises hidden alias(es): %2")
+                                .arg(label, leaked.join(QStringLiteral(", ")))));
+    };
+
+    // 2. Base system prompts (compact & full, RU & EN, vision & text-only, all 4 standards profiles)
+    //    must advertise ZERO hidden aliases from kHiddenAliasOf.
+    for (const QString &lang : {QStringLiteral("ru"), QStringLiteral("en")}) {
+        for (bool compact : {false, true}) {
+            for (bool vision : {false, true}) {
+                const QString core = AiDomainGuide::coreSystemPromptLayer(
+                    compact, lang, vision, /*dynamicToolGroups=*/false, {});
+                assertNoHiddenAliases(
+                    QStringLiteral("coreSystemPromptLayer(lang=%1,compact=%2,vision=%3)")
+                        .arg(lang).arg(compact).arg(vision),
+                    core);
+            }
+            for (const QString &prof : {QStringLiteral("RU_GOST"), QStringLiteral("ISO_5457"),
+                                        QStringLiteral("ASME_Y14"), QStringLiteral("UNIVERSAL")}) {
+                AiSystemPromptOptions opts;
+                opts.compact = compact;
+                opts.language = lang;
+                opts.standardsProfileId = prof;
+                opts.supportsVision = true;
+                opts.dynamicToolGroups = false;
+                const QString assembled = AiDomainGuide::assembleSystemPrompt(opts);
+                assertNoHiddenAliases(
+                    QStringLiteral("assembleSystemPrompt(lang=%1,compact=%2,profile=%3)")
+                        .arg(lang).arg(compact).arg(prof),
+                    assembled);
+            }
+        }
+    }
+
+    // 3. All 6 cookbooks (RU & EN) must be free of hidden aliases and teach key Wave-4 workflows
+    const QStringList topics = AiDomainGuide::availableCookbookTopics();
+    QCOMPARE(topics.size(), 6);
+    for (const QString &lang : {QStringLiteral("ru"), QStringLiteral("en")}) {
+        for (const QString &topic : topics) {
+            const QString cb = AiDomainGuide::cookbookByTopic(topic, lang);
+            QVERIFY2(!cb.isEmpty(), qPrintable(QStringLiteral("Empty cookbook %1/%2").arg(topic, lang)));
+            assertNoHiddenAliases(QStringLiteral("cookbook(%1,%2)").arg(topic, lang), cb);
+        }
+
+        const QString office = AiDomainGuide::cookbookByTopic(QStringLiteral("office_docs"), lang);
+        for (const char *kw : {"inspect_pdf_booklet", "export_dxf_path", "compare_with_path",
+                               "output_diff_pdf", "extract_tables", "audit_project_consistency"}) {
+            QVERIFY2(office.contains(QLatin1String(kw)),
+                     qPrintable(QStringLiteral("office_docs(%1) missing %2").arg(lang, QLatin1String(kw))));
+        }
+
+        const QString twin3d = AiDomainGuide::cookbookByTopic(QStringLiteral("twin_3d"), lang);
+        for (const char *kw : {"build_cad_3d", "mates", "Steel_45", "export_step",
+                               "ANSI31", "extract_twin_from_dwg", "IfcFlowSegment", "mech_assembly_v1"}) {
+            QVERIFY2(twin3d.contains(QLatin1String(kw)),
+                     qPrintable(QStringLiteral("twin_3d(%1) missing %2").arg(lang, QLatin1String(kw))));
+        }
+
+        const QString dwgEdit = AiDomainGuide::cookbookByTopic(QStringLiteral("dwg_edit"), lang);
+        for (const char *kw : {"inspect_pdf_booklet", "export_dxf_path", "auto_zoom_issues", "modify_dwg_geometry"}) {
+            QVERIFY2(dwgEdit.contains(QLatin1String(kw)),
+                     qPrintable(QStringLiteral("dwg_edit(%1) missing %2").arg(lang, QLatin1String(kw))));
+        }
+
+        const QString cadScript = AiDomainGuide::cookbookByTopic(QStringLiteral("cad_script"), lang);
+        for (const char *kw : {"auto_zoom_issues", "ANSI31", "cad.hatchWithHoles", "cad.centerline"}) {
+            QVERIFY2(cadScript.contains(QLatin1String(kw)),
+                     qPrintable(QStringLiteral("cad_script(%1) missing %2").arg(lang, QLatin1String(kw))));
+        }
+
+        const QString calcs = AiDomainGuide::cookbookByTopic(QStringLiteral("engineering_calcs"), lang);
+        for (const char *kw : {"engineering_calc", "AiMaterialCatalog", "build_cad_3d"}) {
+            QVERIFY2(calcs.contains(QLatin1String(kw)),
+                     qPrintable(QStringLiteral("engineering_calcs(%1) missing %2").arg(lang, QLatin1String(kw))));
+        }
+
+        const QString ws = AiDomainGuide::cookbookByTopic(QStringLiteral("mcp_workspace"), lang);
+        for (const char *kw : {"delegate_engineering_task", "search_workspace_files",
+                               "manage_project_knowledge", "request_tool_group", "export_dxf_path"}) {
+            QVERIFY2(ws.contains(QLatin1String(kw)),
+                     qPrintable(QStringLiteral("mcp_workspace(%1) missing %2").arg(lang, QLatin1String(kw))));
+        }
     }
 }
 
