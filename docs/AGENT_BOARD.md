@@ -2,6 +2,8 @@
 
 [Границы модулей](MODULE_OWNERSHIP.md) · [Рабочие деревья и интеграция](INTEGRATION.md) · [Промт для CAD](CAD_PROMPT.md) · [Регламент автономного `/goal`](AUTONOMOUS_GOAL_PLAYBOOK.md)
 
+### Волны 1 и 2: закрыты
+
 | Поток | Ветка и папка | Назначение | Статус |
 | --- | --- | --- | --- |
 | Основной (координатор) | `main` | Приёмка PR, интеграция общих контрактов (`CMakeLists.txt`, `*.pri`, `tst_AiCore.cpp`), общий план ([NEXT_GENERATION.md](roadmap/NEXT_GENERATION.md), [FUTURE_3D_BIM_SYNC.md](roadmap/FUTURE_3D_BIM_SYNC.md)). | Активен |
@@ -16,13 +18,44 @@
 | P9 & Wave 2 `/goal` | `main` (слито `ef9fc1e`) | Волна 2 полностью закрыта: `PORT01` (.NET 8/net48 + SkiaSharp + Linux CI), `UI04-3D-TWIN`, `PILOT-E2E`, `SYNC05-MECH`, `ORCH01`, `ORCH02`, `BENCH01–03`, `ORCH03`, `BIM3D04` (см. [AUTONOMOUS_GOAL_PLAYBOOK.md](AUTONOMOUS_GOAL_PLAYBOOK.md)). | **Готово (`main`)** |
 | *Архив:* CAD / Planning | `feature/cad`, `docs/platform-roadmap` | Завершены и влиты в `main`. | Завершён |
 
-## Рекомендуемая параллельность для `EngiCore` (2–3 агента на волну)
+### Волна 3 · Universal ACI: закрыта
 
-Оптимальный баланс по лимитам и минимальным конфликтам — запускать **по 2–3 параллельных агента** в изолированных ветках / PR:
-- **Волна 1A (2–3 агента без пересечения файлов):** `P1 · Agent UI` (`app/*`, `src/ui/*`) + `P6 · Building IR` (`src/core/twin/*`, `tests/tst_AiTwin.cpp`) + при необходимости `P3 · Global Core` (`AiDomainGuide.*`, `src/core/intl/*`, `dwg_core/Builder|Audit`).
-- **Волна 1B / Волна 2 (после влития `P6`):** `P7 · Arch CAD Macros` + `P8 · 3D OpenBIM` + `P4 · CAD Benchmarks`.
+Все карточки `W3-01–W3-18` выполнены и находятся в `main` (`5191d88`). Журнал: [GOAL_WAVE3_UNIVERSAL_ACI.md](GOAL_WAVE3_UNIVERSAL_ACI.md).
 
-> **Важно для облачных Linux-агентов GitHub:** сборка и тесты стека (`Qt 6.10.1 MSVC 2022` + `.NET Framework 4.8`) выполняются на **Windows**. Облачный Linux-агент готовит код и PR в своей ветке, а финальная проверка запускается через [Windows CI](.github/workflows/ci-windows.yml) или локальным Windows-интегратором (`verify.ps1 -Mode All`) перед влитием в `main`.
+Итог: единый `AiAgentRunner`, MCP-сервер `AiCoreCheck --mcp`, сессии `DwgEditSession`, привязки по осям и `#HANDLE`, `AiEngineeringSolver`, универсальная сверка и Project Twin, булевы операции 3D, проверка на Linux.
+
+### Волна 4: закрыта
+
+Все шесть потоков влиты в `main`, интеграционные правки в `8d292a3`.
+
+| Поток | Ветка | Результат | Журнал |
+| --- | --- | --- | --- |
+| W4-1 · SDK и релизы | `goal/w4-sdk-and-releases` | Архивы `AiCore SDK`, `AiHostScopeGuard`, эмулятор СЭД, `release.yml` | [S1](GOAL_W4_S1_SDK_RELEASE.md) |
+| W4-2 · Агент и UX | `goal/w4-agent-core-and-ux` | `AiAgentRunner` в живом чате, единый `PlanStaging`, рендер DOCX и XLSX, «Было → Стало» | [S2](GOAL_W4_S2_AGENT_UX.md) |
+| W4-3 · CAD и 3D | `goal/w4-cad-3d-industrial` | Авто-лупа, динамические блоки, материалы, STEP AP214, разрезы из 3D | [S3](GOAL_W4_S3_CAD_3D.md) |
+| W4-4 · Транспорт моделей | `goal/w4-llm-transport-and-cli-vision` | Подписи размышлений, изображения в CLI-подписках, устойчивость к ошибкам API | [S4](GOAL_W4_S4_LLM_TRANSPORT.md) |
+| W4-5 · PDF и Excel | `goal/w4-pdf-excel-deliverables` | Таблицы PDF, Redline-Diff, PDF → DXF, формулы Excel, сборка томов | [S5](GOAL_W4_S5_PDF_EXCEL.md) |
+| W4-6 · Приложение и BIM | `goal/w4-standalone-workbench-and-3d-bim` | Мастер первого запуска, живой предпросмотр, 3D-инспектор, DWG → Twin, IFC4 | [S6](GOAL_W4_S6_WORKBENCH_BIM.md) |
+
+### Волна 5: ожидает слияния
+
+Состояние на 2026-12-26. Статусы потоков 1–3 взяты из журналов в их ветках.
+
+| Поток | Ветка | Назначение | Статус |
+| --- | --- | --- | --- |
+| W5-1 · Схемы инструментов | `goal/w5-aci-unification-and-eval` | Возможности Волны 4 в схемах чата и MCP, пресет `wave4_industrial` | Карточки закрыты, не слито |
+| W5-2 · Сканы и облака точек | `goal/w5-raster-scan-to-cad-and-pointcloud` | Скан → DXF, планы и профили из LAS, PLY, XYZ | Карточки закрыты, не слито |
+| W5-3 · Чат и студии | `goal/w5-ui-refactor-and-studios` | Разделение `AiChatSessionPane`, сравнение PDF и 3D | Карточки закрыты, не слито |
+| W5-4 · Документация и релиз | `goal/w5-docs-demos-and-v1-release` | README, руководство по SDK, демо-проекты, архивы 1.0.0 | См. [журнал](GOAL_W5_S4_RELEASE_DOCS.md) |
+
+После слияния W5-1 убрать из `README.md`, `README.en.md` и `docs/RELEASE_NOTES_1.0.0.md` ограничения про PDF и `mates[]`.
+
+## Параллельная работа
+
+- Запускайте 2–4 потока с непересекающимися файлами. Границы записывайте в журнал потока до первой правки.
+- Общие файлы (`CMakeLists.txt`, `*.pri`, `*.pro`, `tools/verify*`) меняйте точечно, только для регистрации новых единиц.
+- Сборка и тесты работают на Windows и Linux. На Linux запускайте `tools/verify_linux.sh`. Конфигурацию MSVC и .NET Framework 4.8 проверяет [Windows CI](../.github/workflows/ci-windows.yml).
+- Команды и ворота CI описаны в [VERIFICATION_AND_CI.md](VERIFICATION_AND_CI.md).
 
 ## Как узнать, кто чем занят
 
