@@ -27,8 +27,11 @@
 #include "AiTestFixtures.h"
 #include "AiTranscriptRenderer.h"
 #include "AiWorkspaceExplorer.h"
+#include "AiExcelProEngine.h"
 #include "artifacts/AiDraftTransaction.h"
 #include "engineering/AiIfcBuilder.h"
+#include "engineering/AiParametric3dEngine.h"
+#include "engineering/AiStepExchange.h"
 #include "runtime/AiAgentRunner.h"
 #include "runtime/AiContextBudgetManager.h"
 #include "runtime/AiModelTransport.h"
@@ -39,6 +42,8 @@
 #include "twin/AiProjectTwinSync.h"
 
 #include <QAction>
+#include <QPainter>
+#include <QPdfWriter>
 #include <QComboBox>
 #include <QDialog>
 #include <QDir>
@@ -134,6 +139,8 @@ private slots:
     void testReasoningLoopAbortResumableLinksAndRetryState();
     void testChatViewLinkClickDoesNotLeakSelectionOrAnchor();
     void testStandaloneUiZeroThirdPartyBrandingAndVisionStrip();
+    void testW503OfficeStudioPdfRedlineVectorDxfAndTableExcelUi();
+    void testW504PlanReviewPdfRedlineAnd3dModelBeforeAfterUi();
 };
 
 void tst_AiDrawingUi::testCad03MergeTileSnapPointsViewportAndSpaceCoincidence()
@@ -3807,6 +3814,315 @@ void tst_AiDrawingUi::testNatPlanStagingNativeCadTools()
         AiSettingsData defSettings;
         QCOMPARE(defSettings.maxAgentSteps, 80);
     }
+}
+
+namespace {
+
+bool writeSyntheticVectorTablePdf(const QString &path, bool revisedVariant)
+{
+    QPdfWriter writer(path);
+    writer.setPageSize(QPageSize(QPageSize::A4));
+    writer.setResolution(150);
+    QPainter p(&writer);
+    if (!p.isActive()) return false;
+
+    const int W = writer.width();
+    const int H = writer.height();
+
+    auto drawHeaderAndFrame = [&](const QString &sheetCode, const QString &sheetTitle) {
+        p.fillRect(0, 0, W, H, Qt::white);
+        p.setPen(QPen(Qt::black, 4));
+        p.drawRect(60, 60, W - 120, H - 120);
+        p.setFont(QFont(QStringLiteral("DejaVu Sans"), 12, QFont::Bold));
+        p.drawText(QRect(90, 80, W - 180, 60), Qt::AlignLeft | Qt::AlignVCenter, sheetTitle);
+        // Bottom-right title block box
+        const QRect tb(W - 560, H - 240, 480, 160);
+        p.setPen(QPen(Qt::black, 3));
+        p.drawRect(tb);
+        p.drawLine(tb.left(), tb.top() + 55, tb.right(), tb.top() + 55);
+        p.drawLine(tb.left(), tb.top() + 110, tb.right(), tb.top() + 110);
+        p.setFont(QFont(QStringLiteral("DejaVu Sans"), 9));
+        p.drawText(tb.adjusted(10, 6, -10, -108), Qt::AlignLeft | Qt::AlignVCenter,
+                   QStringLiteral("Code: %1").arg(sheetCode));
+        p.drawText(tb.adjusted(10, 60, -10, -54), Qt::AlignLeft | Qt::AlignVCenter,
+                   QStringLiteral("Scale: 1:100   Sheet: 1"));
+        p.drawText(tb.adjusted(10, 114, -10, -6), Qt::AlignLeft | Qt::AlignVCenter,
+                   revisedVariant ? QStringLiteral("Rev: 2") : QStringLiteral("Rev: 1"));
+    };
+
+    // Page 1: Vector geometry + ruled 2D specification table
+    drawHeaderAndFrame(QStringLiteral("PRJ-01-AR-01"),
+                       revisedVariant ? QStringLiteral("Plan Revision 2 (Updated)") : QStringLiteral("Plan Revision 1 (Baseline)"));
+
+    // Vector architectural outline
+    p.setPen(QPen(Qt::black, 5));
+    p.drawRect(120, 200, 680, 360);
+    p.drawLine(120, 380, 800, 380);
+    p.drawLine(460, 200, 460, 560);
+    if (revisedVariant) {
+        // Added partition wall + callout diagonal in rev 2
+        p.setPen(QPen(QColor(QStringLiteral("#1d4ed8")), 6));
+        p.drawLine(280, 200, 280, 560);
+        p.drawRect(540, 240, 210, 110);
+    }
+
+    // Ruled 2D specification table
+    const int tx = 120;
+    const int ty = 640;
+    const int colW[3] = {120, 420, 180};
+    const int rowH = 54;
+    const QList<QStringList> rows = {
+        {QStringLiteral("Pos"), QStringLiteral("Equipment"), QStringLiteral("Qty")},
+        {QStringLiteral("1"), QStringLiteral("Valve DN50"), revisedVariant ? QStringLiteral("6") : QStringLiteral("4")},
+        {QStringLiteral("2"), QStringLiteral("Pipe DN50"), QStringLiteral("25")},
+        {QStringLiteral("3"), QStringLiteral("Pump P1"), QStringLiteral("1")}
+    };
+    p.setPen(QPen(Qt::black, 2));
+    p.setFont(QFont(QStringLiteral("DejaVu Sans"), 10));
+    for (int r = 0; r < rows.size(); ++r) {
+        int cx = tx;
+        for (int c = 0; c < 3; ++c) {
+            const QRect cell(cx, ty + r * rowH, colW[c], rowH);
+            p.drawRect(cell);
+            p.drawText(cell.adjusted(10, 0, -10, 0), Qt::AlignLeft | Qt::AlignVCenter, rows.at(r).at(c));
+            cx += colW[c];
+        }
+    }
+
+    // Page 2: Secondary detail sheet (changed in rev 2 as well so multi-page switching is exercised)
+    writer.newPage();
+    drawHeaderAndFrame(QStringLiteral("PRJ-01-AR-02"), QStringLiteral("Section A-A"));
+    p.setPen(QPen(Qt::black, 5));
+    p.drawRect(150, 240, 620, 320);
+    if (revisedVariant) {
+        p.setPen(QPen(Qt::black, 6));
+        p.drawLine(150, 240, 770, 560);
+        p.drawLine(770, 240, 150, 560);
+    }
+
+    p.end();
+    return QFileInfo::exists(path) && QFileInfo(path).size() > 200;
+}
+
+bool writeAsciiBoxStl(const QString &path, const QString &solidName, double x1, double y1, double z1)
+{
+    auto tri = [](double ax, double ay, double az, double bx, double by, double bz, double cx, double cy, double cz) {
+        return QStringLiteral("  facet normal 0 0 0\n    outer loop\n"
+                              "      vertex %1 %2 %3\n      vertex %4 %5 %6\n      vertex %7 %8 %9\n"
+                              "    endloop\n  endfacet\n")
+            .arg(ax).arg(ay).arg(az).arg(bx).arg(by).arg(bz).arg(cx).arg(cy).arg(cz);
+    };
+    QString s = QStringLiteral("solid %1\n").arg(solidName);
+    // 6 faces * 2 triangles of box [0..x1] x [0..y1] x [0..z1]
+    s += tri(0, 0, 0, x1, y1, 0, x1, 0, 0) + tri(0, 0, 0, 0, y1, 0, x1, y1, 0);
+    s += tri(0, 0, z1, x1, 0, z1, x1, y1, z1) + tri(0, 0, z1, x1, y1, z1, 0, y1, z1);
+    s += tri(0, 0, 0, x1, 0, 0, x1, 0, z1) + tri(0, 0, 0, x1, 0, z1, 0, 0, z1);
+    s += tri(0, y1, 0, x1, y1, z1, x1, y1, 0) + tri(0, y1, 0, 0, y1, z1, x1, y1, z1);
+    s += tri(0, 0, 0, 0, 0, z1, 0, y1, z1) + tri(0, 0, 0, 0, y1, z1, 0, y1, 0);
+    s += tri(x1, 0, 0, x1, y1, z1, x1, 0, z1) + tri(x1, 0, 0, x1, y1, 0, x1, y1, z1);
+    s += QStringLiteral("endsolid %1\n").arg(solidName);
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    f.write(s.toUtf8());
+    return true;
+}
+
+} // namespace
+
+void tst_AiDrawingUi::testW503OfficeStudioPdfRedlineVectorDxfAndTableExcelUi()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    const QString pdfV1 = tmp.filePath(QStringLiteral("vector_plan_v1.pdf"));
+    const QString pdfV2 = tmp.filePath(QStringLiteral("vector_plan_v2.pdf"));
+    QVERIFY(writeSyntheticVectorTablePdf(pdfV1, false));
+    QVERIFY(writeSyntheticVectorTablePdf(pdfV2, true));
+
+    AiOfficeStudioWidget studio;
+    studio.setActiveTab(2);
+
+    // 1. Load vector PDF -> rendered preview image + recognized 2D structured table
+    QVERIFY2(studio.loadPdfFile(pdfV1, QString(), false, &err), qPrintable(err));
+    QCOMPARE(studio.pdfPageCount(), 2);
+    QCOMPARE(studio.currentPdfPageIndex(), 0);
+    QVERIFY2(!studio.currentPdfPagePreviewImage().isNull(), "PDF page preview image must be rendered");
+    QVERIFY(studio.currentPdfPagePreviewImage().width() >= 100);
+    QVERIFY2(studio.currentPdfStructuredTableCount() >= 1,
+             qPrintable(QStringLiteral("Expected >=1 structured table on page 1, got %1").arg(studio.currentPdfStructuredTableCount())));
+
+    // 2. Export recognized PDF tables -> .xlsx via AiExcelProEngine::buildExcelPro
+    const QString outXlsx = tmp.filePath(QStringLiteral("pdf_tables.xlsx"));
+    QVERIFY2(studio.exportPdfTablesToExcel(outXlsx, &err), qPrintable(err));
+    QVERIFY(QFileInfo::exists(outXlsx));
+    QVERIFY(QFileInfo(outXlsx).size() > 500);
+    QList<AiExcelSheetSnapshot> sheets;
+    QVERIFY2(AiExcelProEngine::readWorkbookForCompare(outXlsx, sheets, &err), qPrintable(err));
+    QVERIFY(!sheets.isEmpty());
+    // Invalid input guard: empty output path must fail cleanly
+    QString emptyErr;
+    QVERIFY(!studio.exportPdfTablesToExcel(QString(), &emptyErr));
+    QVERIFY(!emptyErr.isEmpty());
+
+    // 3. Vector PDF -> DXF via AiPdfVectorExtractor
+    const QString outDxf = tmp.filePath(QStringLiteral("vector_plan_p1.dxf"));
+    AiPdfVectorPage vecPage;
+    QVERIFY2(studio.convertPdfPageToDxf(pdfV1, 1, 100.0, outDxf, &vecPage, &err), qPrintable(err));
+    QVERIFY(vecPage.ok);
+    QVERIFY2(!vecPage.entities.isEmpty(), "Expected extracted vector entities from synthetic PDF");
+    QVERIFY(QFileInfo::exists(outDxf));
+    QFile dxfFile(outDxf);
+    QVERIFY(dxfFile.open(QIODevice::ReadOnly));
+    const QString dxfText = QString::fromUtf8(dxfFile.readAll());
+    QVERIFY(dxfText.contains(QStringLiteral("ENTITIES")));
+    QVERIFY(dxfText.contains(QStringLiteral("LINE")) || dxfText.contains(QStringLiteral("LWPOLYLINE")));
+    // Invalid input guard: page 0 / negative scale must fail cleanly
+    QString badDxfErr;
+    QVERIFY(!studio.convertPdfPageToDxf(pdfV1, 0, -10.0, outDxf, nullptr, &badDxfErr));
+    QVERIFY(!badDxfErr.isEmpty());
+
+    // 4. Redline-Diff of two PDF revisions via AiPdfVisualDiffEngine
+    const QString outDiffPdf = tmp.filePath(QStringLiteral("vector_plan_redline.pdf"));
+    AiPdfDiffResult diffRes;
+    QVERIFY2(studio.comparePdfRevisions(pdfV1, pdfV2, outDiffPdf, &diffRes, &err), qPrintable(err));
+    QVERIFY(diffRes.ok);
+    QVERIFY(!diffRes.identical);
+    QVERIFY(QFileInfo::exists(outDiffPdf));
+    QVERIFY2(studio.pdfDiffChangedSheetCount() >= 1, "Expected at least 1 changed sheet in Redline-Diff");
+    QVERIFY2(!studio.currentPdfRedlineImage().isNull(), "Expected non-null Redline preview image in studio");
+    QVERIFY(!studio.pdfDiffSummaryText().isEmpty());
+    QVERIFY(studio.pdfDiffSummaryText().contains(QStringLiteral("Redline")) ||
+            studio.pdfDiffSummaryText().contains(QStringLiteral("changed")));
+}
+
+void tst_AiDrawingUi::testW504PlanReviewPdfRedlineAnd3dModelBeforeAfterUi()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QString err;
+
+    // ── Part A: PDF Revision Before -> After (Redline overlay + Side-by-Side + changedRegions) ──
+    const QString oldPdf = tmp.filePath(QStringLiteral("album_old.pdf"));
+    const QString newPdf = tmp.filePath(QStringLiteral("album_new.pdf"));
+    QVERIFY(writeSyntheticVectorTablePdf(oldPdf, false));
+    QVERIFY(writeSyntheticVectorTablePdf(newPdf, true));
+
+    AiStagedAction pdfAct;
+    pdfAct.id = QStringLiteral("w5_pdf_diff");
+    pdfAct.toolName = QStringLiteral("assemble_volume_release");
+    pdfAct.summary = QStringLiteral("Обновление тома PDF (рев. 2)");
+    pdfAct.previewFilePath = newPdf;
+    pdfAct.arguments = QJsonObject{
+        {QStringLiteral("_overlay_target_path"), oldPdf},
+        {QStringLiteral("output_path"), oldPdf}
+    };
+
+    QList<AiStagedAction> pdfActions{pdfAct};
+    AiPlanReviewDialog pdfDlg(&pdfActions, false);
+    QVERIFY2(pdfDlg.displayedVisualPageCount() >= 2,
+             qPrintable(QStringLiteral("Expected 2 changed PDF sheets, got %1").arg(pdfDlg.displayedVisualPageCount())));
+    QVERIFY(pdfDlg.displayedBeforeVisualPageCount() >= 2);
+    QVERIFY(pdfDlg.displayedOverlayVisualPageCount() >= 2);
+    QVERIFY(pdfDlg.hasDisplayedBeforeVisual());
+    QVERIFY(!pdfDlg.currentDisplayedBeforeImage().isNull());
+    QVERIFY(!pdfDlg.currentDisplayedAfterImage().isNull());
+    QVERIFY(!pdfDlg.currentDisplayedOverlayImage().isNull());
+    QCOMPARE(pdfDlg.currentCompareMode(), 1); // Mode::OverlayDiff for PDF Redline
+    QVERIFY2(pdfDlg.displayedVisualDiagnostics().contains(QStringLiteral("changedRegions")),
+             qPrintable(pdfDlg.displayedVisualDiagnostics()));
+    QVERIFY(pdfDlg.diffRowCount() >= 3);
+    QVERIFY2(pdfDlg.diffTableSummaryText().contains(QStringLiteral("changedRegions")),
+             qPrintable(pdfDlg.diffTableSummaryText()));
+    // Switch to second changed page and verify diagnostics & images stay valid
+    QVERIFY(pdfDlg.selectDisplayedSheetIndex(1));
+    QCOMPARE(pdfDlg.currentDisplayedSheetIndex(), 1);
+    QVERIFY(!pdfDlg.currentDisplayedAfterImage().isNull());
+    QVERIFY(!pdfDlg.currentDisplayedOverlayImage().isNull());
+
+    // ── Part B1: Native STEP AP214 3D Model Before -> After (Isometric Side-by-Side + Component Delta) ──
+    AiParametric3dModel asmV1, asmV2;
+    QVERIFY2(AiParametric3dEngine::buildFromJson(
+        QJsonObject{{QStringLiteral("parts"), QJsonArray{
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("BasePlate")},
+                        {QStringLiteral("type"), QStringLiteral("box")},
+                        {QStringLiteral("size"), QJsonArray{100.0, 80.0, 15.0}}},
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("OldBoss")},
+                        {QStringLiteral("type"), QStringLiteral("cylinder")},
+                        {QStringLiteral("radius"), 20.0}, {QStringLiteral("height"), 25.0},
+                        {QStringLiteral("pos"), QJsonArray{0.0, 0.0, 15.0}}}}}},
+        asmV1, &err), qPrintable(err));
+    QVERIFY2(AiParametric3dEngine::buildFromJson(
+        QJsonObject{{QStringLiteral("parts"), QJsonArray{
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("BasePlate")},
+                        {QStringLiteral("type"), QStringLiteral("box")},
+                        {QStringLiteral("size"), QJsonArray{140.0, 80.0, 15.0}}},
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("NewFlange")},
+                        {QStringLiteral("type"), QStringLiteral("cylinder")},
+                        {QStringLiteral("radius"), 30.0}, {QStringLiteral("height"), 45.0},
+                        {QStringLiteral("pos"), QJsonArray{0.0, 0.0, 15.0}}},
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("ReinforcingRib")},
+                        {QStringLiteral("type"), QStringLiteral("box")},
+                        {QStringLiteral("size"), QJsonArray{20.0, 60.0, 35.0}},
+                        {QStringLiteral("pos"), QJsonArray{50.0, 0.0, 15.0}}}}}},
+        asmV2, &err), qPrintable(err));
+
+    const QString stepV1 = tmp.filePath(QStringLiteral("assembly_v1.step"));
+    const QString stepV2 = tmp.filePath(QStringLiteral("assembly_v2.step"));
+    QVERIFY2(AiStepExchange::exportStepAp214(asmV1, stepV1, &err), qPrintable(err));
+    QVERIFY2(AiStepExchange::exportStepAp214(asmV2, stepV2, &err), qPrintable(err));
+
+    AiStagedAction stepAct;
+    stepAct.id = QStringLiteral("w5_step_diff");
+    stepAct.toolName = QStringLiteral("build_cad_3d");
+    stepAct.summary = QStringLiteral("Обновление 3D-сборки STEP");
+    stepAct.previewFilePath = stepV2;
+    stepAct.arguments = QJsonObject{{QStringLiteral("_overlay_target_path"), stepV1}};
+
+    QList<AiStagedAction> stepActions{stepAct};
+    AiPlanReviewDialog stepDlg(&stepActions, false);
+    QVERIFY(stepDlg.displayedVisualPageCount() >= 1);
+    QVERIFY(stepDlg.displayedBeforeVisualPageCount() >= 1);
+    QVERIFY(stepDlg.hasDisplayedBeforeVisual());
+    QCOMPARE(stepDlg.currentCompareMode(), 2); // Mode::SideBySide for 3D Before -> After
+    QVERIFY(!stepDlg.currentDisplayedBeforeImage().isNull());
+    QVERIFY(!stepDlg.currentDisplayedAfterImage().isNull());
+    QVERIFY(stepDlg.currentDisplayedBeforeImage() != stepDlg.currentDisplayedAfterImage());
+    const QString stepDiag = stepDlg.displayedVisualDiagnostics();
+    QVERIFY2(stepDiag.contains(QStringLiteral("2 → 3")) && stepDiag.contains(QStringLiteral("ΔX")),
+             qPrintable(stepDiag));
+    const QString stepTable = stepDlg.diffTableSummaryText();
+    QVERIFY2(stepTable.contains(QStringLiteral("NewFlange")) &&
+             stepTable.contains(QStringLiteral("ReinforcingRib")) &&
+             stepTable.contains(QStringLiteral("OldBoss")),
+             qPrintable(stepTable));
+
+    // ── Part B2: STL Mesh Before -> After (Software Isometric Side-by-Side + Bounds Delta) ──
+    const QString stlV1 = tmp.filePath(QStringLiteral("housing_v1.stl"));
+    const QString stlV2 = tmp.filePath(QStringLiteral("housing_v2.stl"));
+    QVERIFY(writeAsciiBoxStl(stlV1, QStringLiteral("Housing_V1"), 100.0, 80.0, 50.0));
+    QVERIFY(writeAsciiBoxStl(stlV2, QStringLiteral("Housing_V2"), 160.0, 90.0, 75.0));
+
+    AiStagedAction stlAct;
+    stlAct.id = QStringLiteral("w5_stl_diff");
+    stlAct.toolName = QStringLiteral("build_cad_3d");
+    stlAct.summary = QStringLiteral("Обновление STL-корпуса");
+    stlAct.previewFilePath = stlV2;
+    stlAct.arguments = QJsonObject{{QStringLiteral("_overlay_target_path"), stlV1}};
+
+    QList<AiStagedAction> stlActions{stlAct};
+    AiPlanReviewDialog stlDlg(&stlActions, true);
+    QVERIFY(stlDlg.displayedVisualPageCount() >= 1);
+    QVERIFY(stlDlg.displayedBeforeVisualPageCount() >= 1);
+    QVERIFY(stlDlg.hasDisplayedBeforeVisual());
+    QCOMPARE(stlDlg.currentCompareMode(), 2); // Mode::SideBySide
+    QVERIFY(!stlDlg.currentDisplayedBeforeImage().isNull());
+    QVERIFY(!stlDlg.currentDisplayedAfterImage().isNull());
+    QVERIFY2(stlDlg.displayedVisualDiagnostics().contains(QStringLiteral("ΔX")),
+             qPrintable(stlDlg.displayedVisualDiagnostics()));
+    QVERIFY2(stlDlg.diffTableSummaryText().contains(QStringLiteral("ΔX")) &&
+             stlDlg.diffTableSummaryText().contains(QStringLiteral("ΔZ")),
+             qPrintable(stlDlg.diffTableSummaryText()));
 }
 
 QTEST_MAIN(tst_AiDrawingUi)
