@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "domain": "mech_assembly_v1",
+  "project": {
+    "code": "ФПУ-01",
+    "name": "Фланцевый приводной узел",
+    "stage": "РКД",
+    "standards_profile": "RU_GOST"
+  },
+  "parameters": {
+    "P_kw": 5.5,
+    "n_motor_rpm": 1445,
+    "gear_ratio": 4,
+    "efficiency": 0.97,
+    "radial_load_n": 2400,
+    "bearing_span_mm": 222,
+    "bolt_circle_diameter_mm": 110,
+    "bolt_count_per_joint": 6
+  },
+  "nodes": [
+    {
+      "id": "HSG-1",
+      "kind": "housing",
+      "pos": 1,
+      "name": "Корпус",
+      "designation": "ФПУ-01.01.001",
+      "material": "СЧ20",
+      "qty": 1,
+      "mass_kg": 30.02,
+      "dx_mm": 240,
+      "dy_mm": 160,
+      "dz_mm": 140,
+      "props": {
+        "bore_diameter_mm": 80
+      }
+    },
+    {
+      "id": "FLG-1",
+      "kind": "flange",
+      "pos": 2,
+      "name": "Фланец",
+      "designation": "ФПУ-01.01.002",
+      "material": "Сталь 45",
+      "qty": 1,
+      "mass_kg": 2.57,
+      "dx_mm": 24,
+      "diameter_mm": 140,
+      "props": {
+        "mount_side": "left",
+        "bore_diameter_mm": 42,
+        "bolt_circle_diameter_mm": 110,
+        "bolt_count": 6,
+        "bolt_hole_diameter_mm": 9
+      }
+    },
+    {
+      "id": "SHAFT-1",
+      "kind": "shaft",
+      "pos": 3,
+      "name": "Вал выходной",
+      "designation": "ФПУ-01.01.003",
+      "material": "40Х",
+      "qty": 1,
+      "mass_kg": 4.14,
+      "diameter_mm": 40,
+      "props": {
+        "length_mm": 420
+      }
+    },
+    {
+      "id": "COV-1",
+      "kind": "cover",
+      "pos": 4,
+      "name": "Крышка сквозная",
+      "designation": "ФПУ-01.01.004",
+      "material": "Сталь 45",
+      "qty": 1,
+      "mass_kg": 2.14,
+      "dx_mm": 20,
+      "diameter_mm": 140,
+      "props": {
+        "mount_side": "right",
+        "bore_diameter_mm": 42,
+        "bolt_circle_diameter_mm": 110,
+        "bolt_count": 6,
+        "bolt_hole_diameter_mm": 9,
+        "service_clearance_mm": 80,
+        "clearance_side": "right"
+      }
+    }
+  ]
+}
