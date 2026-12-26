@@ -808,6 +808,11 @@ bool AiWorkspaceOverlay::isWriteToolByPolicy(const QString &toolName, const QJso
     if (toolName == QLatin1String("extract_twin_from_dwg")) {
         return !args.value(QStringLiteral("output_path")).toString().trimmed().isEmpty();
     }
+    if (toolName == QLatin1String("inspect_step_iges")) {
+        const QString mode = args.value(QStringLiteral("mode")).toString(QStringLiteral("inspect")).trimmed().toLower();
+        return (!mode.isEmpty() && mode != QLatin1String("inspect") && mode != QLatin1String("capabilities")) ||
+               !args.value(QStringLiteral("output_path")).toString().trimmed().isEmpty();
+    }
     return false;
 }
 

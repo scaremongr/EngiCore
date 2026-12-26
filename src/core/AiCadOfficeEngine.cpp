@@ -9625,7 +9625,8 @@ QJsonObject AiCadOfficeEngine::inspectOrConvertStepIges(const QJsonObject &args)
         caps.insert(QStringLiteral("native_step_engine"), true);
         caps.insert(QStringLiteral("native_step_modes"), QJsonArray{
             QStringLiteral("inspect"), QStringLiteral("convert_to_stl"), QStringLiteral("convert_to_obj"),
-            QStringLiteral("convert_to_ifc"), QStringLiteral("convert_to_dwg"), QStringLiteral("render_preview")
+            QStringLiteral("convert_to_ifc"), QStringLiteral("convert_to_dwg"), QStringLiteral("convert_to_dxf"),
+            QStringLiteral("render_preview")
         });
         return makeOk(caps);
     }
@@ -9693,6 +9694,7 @@ QJsonObject AiCadOfficeEngine::inspectOrConvertStepIges(const QJsonObject &args)
                                        mode == QLatin1String("convert_to_obj") ||
                                        mode == QLatin1String("convert_to_ifc") ||
                                        mode == QLatin1String("convert_to_dwg") ||
+                                       mode == QLatin1String("convert_to_dxf") ||
                                        mode == QLatin1String("render_preview"));
         if (canUseNativeStep) {
             QElapsedTimer natTimer;
@@ -9716,6 +9718,7 @@ QJsonObject AiCadOfficeEngine::inspectOrConvertStepIges(const QJsonObject &args)
                     if (mode == QLatin1String("convert_to_ifc")) outExt = QStringLiteral("ifc");
                     else if (mode == QLatin1String("convert_to_obj")) outExt = QStringLiteral("obj");
                     else if (mode == QLatin1String("convert_to_dwg")) outExt = QStringLiteral("dwg");
+                    else if (mode == QLatin1String("convert_to_dxf")) outExt = QStringLiteral("dxf");
                     else if (mode == QLatin1String("render_preview")) outExt = QStringLiteral("png");
                     const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
                     natOutPath = defaultTempDir() + QStringLiteral("step_native_%1.%2").arg(uid, outExt);
@@ -9740,7 +9743,7 @@ QJsonObject AiCadOfficeEngine::inspectOrConvertStepIges(const QJsonObject &args)
                     convOk = AiParametric3dEngine::exportObj(stepModel, natOutPath, &natErr);
                 } else if (mode == QLatin1String("convert_to_ifc")) {
                     convOk = AiParametric3dEngine::exportIfc4(stepModel, natOutPath, &natErr);
-                } else if (mode == QLatin1String("convert_to_dwg")) {
+                } else if (mode == QLatin1String("convert_to_dwg") || mode == QLatin1String("convert_to_dxf")) {
                     const QString tmpIfc = QDir(outFi.absolutePath()).filePath(outFi.completeBaseName() + QStringLiteral("_tmp.ifc"));
                     if (AiParametric3dEngine::exportIfc4(stepModel, tmpIfc, &natErr)) {
                         AiIfcSliceOptions slOpts;
@@ -10193,6 +10196,14 @@ QJsonObject AiCadOfficeEngine::buildCad3d(const QJsonObject &args)
             slOpts.requestedScaleDenom = scaleDenom;
             slOpts.projectName = rawName;
             slOpts.projectCode = args.value(QStringLiteral("project_code")).toString().trimmed();
+            const QString secAxis = args.value(QStringLiteral("section_axis")).toString().trimmed();
+            if (!secAxis.isEmpty()) slOpts.sectionAxis = secAxis;
+            if (args.contains(QStringLiteral("section_cut_m")) && !args.value(QStringLiteral("section_cut_m")).isNull()) {
+                slOpts.hasSectionCutCoordM = true;
+                slOpts.sectionCutCoordM = args.value(QStringLiteral("section_cut_m")).toDouble(0.0);
+            }
+            const QString secName = args.value(QStringLiteral("section_name")).toString().trimmed();
+            if (!secName.isEmpty()) slOpts.sectionName = secName;
             if (computedMassKg > 0.0) {
                 const bool isRuGost = slOpts.standardsProfile.startsWith(QLatin1String("RU_"), Qt::CaseInsensitive) ||
                                       slOpts.standardsProfile.contains(QLatin1String("GOST"), Qt::CaseInsensitive);
@@ -10200,6 +10211,9 @@ QJsonObject AiCadOfficeEngine::buildCad3d(const QJsonObject &args)
                 if (isRuGost) {
                     slOpts.titleBlockForm = 1; // GOST 2.104 Form 1 (ESKD with Mass & Material cells)
                 }
+            }
+            if (args.contains(QStringLiteral("title_block_form")) && !args.value(QStringLiteral("title_block_form")).isNull()) {
+                slOpts.titleBlockForm = args.value(QStringLiteral("title_block_form")).toInt(slOpts.titleBlockForm);
             }
             if (!computedMaterial.trimmed().isEmpty()) {
                 slOpts.titleBlockMaterial = computedMaterial.trimmed();

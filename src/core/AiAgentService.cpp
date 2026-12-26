@@ -3962,6 +3962,28 @@ QJsonObject AiAgentService::normalizeToolArguments(const QString &toolName,
             args.insert(QStringLiteral("export_page"), args.take(QStringLiteral("page")));
             if (notesOut) notesOut->append(QStringLiteral("page→export_page"));
         }
+    } else if (toolName == QLatin1String("build_cad_3d")) {
+        if (args.value(QStringLiteral("mates")).isArray()) {
+            QJsonArray mates = args.value(QStringLiteral("mates")).toArray();
+            bool changed = false;
+            for (int i = 0; i < mates.size(); ++i) {
+                if (!mates.at(i).isObject()) continue;
+                QJsonObject mo = mates.at(i).toObject();
+                const QString mt = mo.value(QStringLiteral("type")).toString().trimmed().toLower();
+                if (mt == QLatin1String("concentric")) {
+                    mo.insert(QStringLiteral("type"), QStringLiteral("coaxial"));
+                    mates[i] = mo;
+                    changed = true;
+                    if (notesOut) notesOut->append(QStringLiteral("mates[%1].type:concentric→coaxial").arg(i));
+                } else if (mt == QLatin1String("parallel")) {
+                    mo.insert(QStringLiteral("type"), QStringLiteral("align_axes"));
+                    mates[i] = mo;
+                    changed = true;
+                    if (notesOut) notesOut->append(QStringLiteral("mates[%1].type:parallel→align_axes").arg(i));
+                }
+            }
+            if (changed) args.insert(QStringLiteral("mates"), mates);
+        }
     } else if (toolName == QLatin1String("manage_schedule")) {
         bool validAction = false;
         bool implicitEnableSet = false;

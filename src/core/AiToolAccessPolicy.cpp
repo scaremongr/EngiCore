@@ -752,9 +752,22 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
         if (mode == QLatin1String("capabilities")) {
             return AiToolEffect::None;
         }
+        const QString fp = normalizedArgs.value(QStringLiteral("file_path")).toString().trimmed();
+        const bool isStepFile = fp.endsWith(QStringLiteral(".step"), Qt::CaseInsensitive) ||
+                                fp.endsWith(QStringLiteral(".stp"), Qt::CaseInsensitive);
+        const QString cli = normalizedArgs.value(QStringLiteral("adapter_cli_path")).toString().trimmed();
+        const bool explicitNative = cli.compare(QLatin1String("__none__"), Qt::CaseInsensitive) == 0 ||
+                                    cli.compare(QLatin1String("native"), Qt::CaseInsensitive) == 0 ||
+                                    (cli.isEmpty() && normalizedArgs.value(QStringLiteral("skip_system_discovery")).toBool(false));
+        if (isStepFile && explicitNative) {
+            eff &= ~AiToolEffects(AiToolEffect::ExternalProcess);
+        }
         if ((!mode.isEmpty() && mode != QLatin1String("inspect")) ||
             hasNonEmptyStr(normalizedArgs, "output_path")) {
             eff |= AiToolEffect::ExportFile;
+            if (mode == QLatin1String("convert_to_dwg") || mode == QLatin1String("convert_to_dxf")) {
+                eff |= AiToolEffect::ManagedLocalCad;
+            }
         }
         return eff;
     }
