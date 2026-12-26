@@ -1,13 +1,18 @@
 #include "AiCliSubscriptionBackend.h"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QTimer>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -148,7 +153,144 @@ QString compactToolSchemaLine(const QJsonObject &toolObj)
     return QStringLiteral("- %1: %2\n  params: %3").arg(name, desc, QString::fromUtf8(paramsJson));
 }
 
-QString extractMessageTextSanitized(const QJsonValue &contentVal)
+const QString kVisionDirPrefix = QStringLiteral("aicore_cli_vision_");
+
+/// Removes a vision directory without recursion: only files this module writes are touched.
+bool removeVisionDir(const QString &path)
+{
+    QDir dir(path);
+    if (!dir.exists()) return true;
+    const QStringList files = dir.entryList({QStringLiteral("vision_turn_*")}, QDir::Files | QDir::NoSymLinks);
+    for (const QString &name : files) dir.remove(name);
+    return QDir().rmdir(path);
+}
+
+/// Drops the directory now; on Windows a dying CLI may still hold a file, so retry a few times later.
+void releaseVisionDir(QTemporaryDir *dir)
+{
+    const QString path = dir->path();
+    dir->setAutoRemove(false);
+    delete dir;
+    if (removeVisionDir(path) || !QCoreApplication::instance()) return;
+    for (const int delayMs : {300, 2000, 10000}) {
+        QTimer::singleShot(delayMs, QCoreApplication::instance(), [path]() { removeVisionDir(path); });
+    }
+}
+
+/// Directories left by a crashed process are at least a day old by the time they are collected.
+void purgeStaleVisionDirs()
+{
+    const QDateTime limit = QDateTime::currentDateTime().addDays(-1);
+    const QFileInfoList stale = QDir(QDir::tempPath()).entryInfoList(
+        {kVisionDirPrefix + QLatin1Char('*')}, QDir::Dirs | QDir::NoSymLinks | QDir::NoDotAndDotDot);
+    for (const QFileInfo &fi : stale) {
+        if (fi.lastModified() < limit) removeVisionDir(fi.absoluteFilePath());
+    }
+}
+
+/// Writes one data URL as PNG. Formats Qt cannot decode keep their own extension, the CLI reads them natively.
+QString writeVisionImage(const QString &url, const QString &basePath)
+{
+    static const QRegularExpression headRe(
+        QStringLiteral("^data:image/(png|jpeg|jpg|webp|gif)(?:;[^,;]+)*;base64,"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch m = headRe.match(url.left(200));
+    if (!m.hasMatch()) return QString();
+    const auto decoded = QByteArray::fromBase64Encoding(url.mid(m.capturedEnd()).simplified().remove(QLatin1Char(' ')).toLatin1(),
+                                                        QByteArray::AbortOnBase64DecodingErrors);
+    if (!decoded || (*decoded).isEmpty()) return QString();
+    const QByteArray &bytes = *decoded;
+
+    QString path = basePath + QStringLiteral(".png");
+    if (!bytes.startsWith("\x89PNG\r\n\x1a\n")) {
+        const QImage img = QImage::fromData(bytes);
+        if (!img.isNull()) {
+            if (!img.save(path, "PNG")) return QString();
+            QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+            return path;
+        }
+        if (bytes.startsWith("\xFF\xD8\xFF")) path = basePath + QStringLiteral(".jpg");
+        else if (bytes.startsWith("RIFF") && bytes.mid(8, 4) == "WEBP") path = basePath + QStringLiteral(".webp");
+        else return QString();
+    }
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return QString();
+    f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    if (f.write(bytes) != bytes.size()) return QString();
+    return path;
+}
+
+/// End (exclusive) of the JSON object that starts at `pos`, or -1 when it is not closed.
+int jsonObjectEnd(const QString &text, int pos, int *openDepthOut = nullptr, bool *inStringOut = nullptr)
+{
+    int depth = 0;
+    bool inString = false;
+    bool escape = false;
+    for (int i = pos; i < text.size(); ++i) {
+        const QChar c = text.at(i);
+        if (inString) {
+            if (escape) escape = false;
+            else if (c == QLatin1Char('\\')) escape = true;
+            else if (c == QLatin1Char('"')) inString = false;
+            continue;
+        }
+        if (c == QLatin1Char('"')) inString = true;
+        else if (c == QLatin1Char('{')) ++depth;
+        else if (c == QLatin1Char('}') && --depth == 0) return i + 1;
+    }
+    if (openDepthOut) *openDepthOut = depth;
+    if (inStringOut) *inStringOut = inString;
+    return -1;
+}
+
+/// Fixes the typical defects of JSON written by a model by hand.
+QString repairJsonText(const QString &text)
+{
+    QString out;
+    out.reserve(text.size() + 32);
+    bool inString = false;
+    for (int i = 0; i < text.size(); ++i) {
+        const QChar c = text.at(i);
+        if (!inString) {
+            if (c == QLatin1Char(',')) {
+                int j = i + 1;
+                while (j < text.size() && text.at(j).isSpace()) ++j;
+                if (j < text.size() && (text.at(j) == QLatin1Char('}') || text.at(j) == QLatin1Char(']'))) continue;
+            }
+            inString = c == QLatin1Char('"');
+            out.append(c);
+            continue;
+        }
+        if (c == QLatin1Char('\\')) {
+            const QChar next = i + 1 < text.size() ? text.at(i + 1) : QChar();
+            bool valid = !next.isNull() && QStringLiteral("\"\\/bfnrt").contains(next);
+            if (next == QLatin1Char('u')) {
+                static const QRegularExpression hexRe(QStringLiteral("^[0-9A-Fa-f]{4}$"));
+                valid = hexRe.match(text.mid(i + 2, 4)).hasMatch();
+            }
+            out.append(c);
+            if (valid) {
+                out.append(next);
+                ++i;
+            } else {
+                out.append(QLatin1Char('\\')); // "D:\Docs" written with a single backslash
+            }
+            continue;
+        }
+        if (c == QLatin1Char('\n')) out.append(QStringLiteral("\\n"));
+        else if (c == QLatin1Char('\r')) out.append(QStringLiteral("\\r"));
+        else if (c == QLatin1Char('\t')) out.append(QStringLiteral("\\t"));
+        else if (c.unicode() < 0x20) out.append(QStringLiteral("\\u%1").arg(int(c.unicode()), 4, 16, QLatin1Char('0')));
+        else {
+            if (c == QLatin1Char('"')) inString = false;
+            out.append(c);
+        }
+    }
+    return out;
+}
+
+/// Text of a message; every image part becomes a marker. `imagePaths` holds one entry per image part.
+QString extractMessageTextSanitized(const QJsonValue &contentVal, const QStringList &imagePaths = {})
 {
     if (contentVal.isString()) {
         return contentVal.toString();
@@ -157,6 +299,7 @@ QString extractMessageTextSanitized(const QJsonValue &contentVal)
         return QString();
     }
     QStringList parts;
+    int imageIdx = 0;
     for (const QJsonValue &v : contentVal.toArray()) {
         const QJsonObject part = v.toObject();
         const QString ptype = part.value(QStringLiteral("type")).toString();
@@ -164,10 +307,43 @@ QString extractMessageTextSanitized(const QJsonValue &contentVal)
             const QString t = part.value(QStringLiteral("text")).toString();
             if (!t.isEmpty()) parts.append(t);
         } else if (ptype == QLatin1String("image_url")) {
-            parts.append(QStringLiteral("[Изображение опущено при передаче через текстовый CLI-мост]"));
+            const QString path = imagePaths.value(imageIdx++);
+            parts.append(path.isEmpty()
+                ? QStringLiteral("[Изображение опущено при передаче через текстовый CLI-мост]")
+                : QStringLiteral("[Изображение: %1]").arg(QFileInfo(path).fileName()));
         }
     }
     return parts.join(QLatin1Char('\n'));
+}
+
+/// Tells the model where the images are. Codex receives them through --image, Claude opens them with its Read
+/// tool, Gemini expands @path references.
+QString visionPromptSection(const AiCliSubscriptionBackend::VisionFiles &vision)
+{
+    if (vision.isEmpty()) return QString();
+    QStringList lines;
+    QString intro;
+    switch (vision.provider) {
+    case AiProviderType::CodexCli:
+        intro = QStringLiteral("К запросу приложены изображения в таком порядке. Рассмотри их перед ответом:");
+        for (const QString &p : vision.paths) lines << QStringLiteral("- %1").arg(QFileInfo(p).fileName());
+        break;
+    case AiProviderType::GeminiCli:
+        intro = QStringLiteral("Рассмотри приложенные изображения перед ответом:");
+        for (const QString &p : vision.paths) {
+            QString escaped = QDir::fromNativeSeparators(p);
+            escaped.replace(QLatin1Char(' '), QStringLiteral("\\ "));
+            lines << QStringLiteral("- %1: @%2").arg(QFileInfo(p).fileName(), escaped);
+        }
+        break;
+    default:
+        intro = QStringLiteral(
+            "Перед ответом открой каждый файл встроенным инструментом Read. Это единственное исключение из запрета "
+            "на встроенные инструменты, другие файлы через Read не читай:");
+        for (const QString &p : vision.paths) lines << QStringLiteral("- %1").arg(QDir::toNativeSeparators(p));
+        break;
+    }
+    return QStringLiteral("### ИЗОБРАЖЕНИЯ ТЕКУЩЕГО ХОДА ###\n%1\n%2").arg(intro, lines.join(QLatin1Char('\n')));
 }
 
 QString stripCodeFencesIfAny(QString s)
@@ -281,7 +457,7 @@ bool appendUniqueCliModel(QList<AiModelInfo> &list,
         return false;
     }
     seenLower.insert(key);
-    list.append(AiModelInfo{id, false, defaultContextForCliModel(type, id, explicitCtx)});
+    list.append(AiModelInfo{id, AiLlmClient::guessModelSupportsVision(id, type), defaultContextForCliModel(type, id, explicitCtx)});
     return true;
 }
 
@@ -659,7 +835,7 @@ QList<AiModelInfo> AiCliSubscriptionBackend::loadCodexModelsCache(const QString 
         seen.insert(slug);
         int ctx = m.value(QStringLiteral("context_window")).toInt(0);
         if (ctx < 4096) ctx = 272000;
-        const AiModelInfo info{slug, false, ctx};
+        const AiModelInfo info{slug, AiLlmClient::guessModelSupportsVision(slug, AiProviderType::CodexCli), ctx};
         allModels.append(info);
         const QString vis = m.value(QStringLiteral("visibility")).toString().trimmed().toLower();
         if (vis != QLatin1String("hide")) {
@@ -799,7 +975,7 @@ AiCliSubscriptionBackend::CliModelDiscoveryResult AiCliSubscriptionBackend::disc
 
     switch (type) {
     case AiProviderType::ClaudeCli: {
-        res.models.append(AiModelInfo{QStringLiteral("auto"), false, 200000});
+        res.models.append(AiModelInfo{QStringLiteral("auto"), true, 200000});
         const QList<AiModelInfo> live = loadClaudeModelsCache(overrideConfigPath, &res.sourcePaths);
         for (const auto &mi : live) {
             const QString key = mi.id.trimmed().toLower();
@@ -826,7 +1002,7 @@ AiCliSubscriptionBackend::CliModelDiscoveryResult AiCliSubscriptionBackend::disc
         break;
     }
     case AiProviderType::CodexCli: {
-        res.models.append(AiModelInfo{QStringLiteral("auto"), false, 272000});
+        res.models.append(AiModelInfo{QStringLiteral("auto"), true, 272000});
         const QList<AiModelInfo> cached = loadCodexModelsCache(overrideConfigPath, &res.sourcePaths);
         for (const auto &mi : cached) {
             const QString key = mi.id.trimmed().toLower();
@@ -879,7 +1055,7 @@ AiCliSubscriptionBackend::CliModelDiscoveryResult AiCliSubscriptionBackend::disc
         break;
     }
     case AiProviderType::GeminiCli: {
-        res.models.append(AiModelInfo{QStringLiteral("auto"), false, 1000000});
+        res.models.append(AiModelInfo{QStringLiteral("auto"), true, 1000000});
         const QList<AiModelInfo> live = loadGeminiModelsCache(overrideConfigPath, &res.sourcePaths);
         for (const auto &mi : live) {
             const QString key = mi.id.trimmed().toLower();
@@ -1035,13 +1211,77 @@ bool AiCliSubscriptionBackend::launchTerminalLogin(AiProviderType type,
     return true;
 }
 
+QString AiCliVisionFiles::directory() const
+{
+    return dir ? dir->path() : QString();
+}
+
+AiCliSubscriptionBackend::VisionFiles AiCliSubscriptionBackend::materializeVisionImages(AiProviderType provider,
+                                                                                        const QJsonArray &messages,
+                                                                                        bool currentTurnOnly)
+{
+    struct Item {
+        int message;
+        int part; // ordinal of the image inside the message
+        QString url;
+    };
+    VisionFiles out;
+    out.provider = provider;
+    QList<Item> items;
+    const int first = currentTurnOnly ? qMax(0, AiLlmClient::turnStartIndex(messages)) : 0;
+    for (int i = first; i < messages.size(); ++i) {
+        int part = 0;
+        for (const QJsonValue &v : messages.at(i).toObject().value(QStringLiteral("content")).toArray()) {
+            const QJsonObject o = v.toObject();
+            if (o.value(QStringLiteral("type")).toString() != QLatin1String("image_url")) continue;
+            const QJsonValue img = o.value(QStringLiteral("image_url"));
+            items.append(Item{i, part++, img.isString() ? img.toString()
+                                                        : img.toObject().value(QStringLiteral("url")).toString()});
+        }
+        if (part > 0) out.pathsByMessage.insert(i, QStringList(part, QString()));
+    }
+    if (items.isEmpty()) return out;
+    if (items.size() > kMaxVisionFiles) items.remove(0, items.size() - kMaxVisionFiles);
+
+    purgeStaleVisionDirs();
+    auto dir = std::shared_ptr<QTemporaryDir>(
+        new QTemporaryDir(QDir(QDir::tempPath()).filePath(kVisionDirPrefix + QStringLiteral("XXXXXX"))), releaseVisionDir);
+    if (!dir->isValid()) return out;
+    QFile::setPermissions(dir->path(), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+
+    int turn = 0;
+    int previousMessage = -1;
+    for (const Item &item : items) {
+        if (item.message != previousMessage) ++turn;
+        previousMessage = item.message;
+        const QString path = writeVisionImage(
+            item.url, QDir(dir->path()).filePath(QStringLiteral("vision_turn_%1_%2").arg(turn).arg(item.part + 1)));
+        if (path.isEmpty()) continue;
+        out.pathsByMessage[item.message][item.part] = path;
+        out.paths.append(path);
+    }
+    if (!out.paths.isEmpty()) out.dir = dir;
+    return out;
+}
+
+bool AiCliSubscriptionBackend::parseLenientJsonObject(const QString &text, QJsonObject *out)
+{
+    QJsonDocument doc = QJsonDocument::fromJson(text.toUtf8());
+    if (!doc.isObject()) doc = QJsonDocument::fromJson(repairJsonText(text).toUtf8());
+    if (!doc.isObject()) return false;
+    if (out) *out = doc.object();
+    return true;
+}
+
 QStringList AiCliSubscriptionBackend::buildArguments(const AiProviderProfile &profile,
                                                      bool isTest,
                                                      AiReasoningEffort reasoningEffort,
                                                      const QString &resumeSessionId,
-                                                     bool persistentSession)
+                                                     bool persistentSession,
+                                                     const VisionFiles &vision)
 {
     QStringList args;
+    QStringList imageArgs;
     const QString resumeId = resumeSessionId.trimmed();
     // Test pings are always isolated: never persist or resume a session for them.
     const bool resume = !isTest && !resumeId.isEmpty();
@@ -1065,16 +1305,26 @@ QStringList AiCliSubscriptionBackend::buildArguments(const AiProviderProfile &pr
         } else if (!persist) {
             args << QStringLiteral("--no-session-persistence");
         }
-        args << QStringLiteral("--tools") << QString();
+        if (vision.isEmpty()) {
+            args << QStringLiteral("--tools") << QString();
+        } else {
+            // --add-dir takes a list, so another option has to follow it.
+            args << QStringLiteral("--add-dir") << QDir::toNativeSeparators(vision.directory())
+                 << QStringLiteral("--tools") << QStringLiteral("Read");
+        }
         if (!model.isEmpty()) {
             args << QStringLiteral("--model") << model;
         }
         args.append(extra);
         break;
     case AiProviderType::CodexCli:
+        // `exec --image` takes a list, so it must precede another option: otherwise it swallows the "-" prompt.
+        for (const QString &p : vision.paths) {
+            imageArgs << QStringLiteral("--image") << QDir::toNativeSeparators(p);
+        }
         if (resume) {
             // `codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]` does not accept --color or --sandbox.
-            args << QStringLiteral("exec") << QStringLiteral("resume")
+            args << QStringLiteral("exec") << QStringLiteral("resume") << imageArgs
                  << QStringLiteral("--json")
                  << QStringLiteral("--skip-git-repo-check")
                  << QStringLiteral("--disable") << QStringLiteral("shell_tool")
@@ -1082,7 +1332,7 @@ QStringList AiCliSubscriptionBackend::buildArguments(const AiProviderProfile &pr
                  << QStringLiteral("--disable") << QStringLiteral("browser_use")
                  << QStringLiteral("-c") << QStringLiteral("approval_policy=never");
         } else {
-            args << QStringLiteral("exec")
+            args << QStringLiteral("exec") << imageArgs
                  << QStringLiteral("--json");
             if (!persist) {
                 args << QStringLiteral("--ephemeral");
@@ -1118,6 +1368,9 @@ QStringList AiCliSubscriptionBackend::buildArguments(const AiProviderProfile &pr
         args << QStringLiteral("-");
         break;
     case AiProviderType::GeminiCli:
+        if (!vision.isEmpty()) {
+            args << QStringLiteral("--include-directories") << QDir::toNativeSeparators(vision.directory());
+        }
         args << QStringLiteral("--output-format") << QStringLiteral("stream-json");
         if (!model.isEmpty()) {
             args << QStringLiteral("-m") << model;
@@ -1184,17 +1437,19 @@ bool AiCliSubscriptionBackend::computeAddedToolsForResume(const QHash<QString, Q
 
 QString AiCliSubscriptionBackend::buildDeltaPromptForCli(const QJsonArray &deltaMessages,
                                                          bool isTest,
-                                                         const QJsonArray &addedTools)
+                                                         const QJsonArray &addedTools,
+                                                         const VisionFiles &vision)
 {
     if (isTest) {
         return QStringLiteral("Ответь одним словом: OK");
     }
 
     QStringList historyParts;
-    for (const QJsonValue &v : deltaMessages) {
-        const QJsonObject msg = v.toObject();
+    for (int i = 0; i < deltaMessages.size(); ++i) {
+        const QJsonObject msg = deltaMessages.at(i).toObject();
         const QString role = msg.value(QStringLiteral("role")).toString().trimmed().toLower();
-        const QString text = extractMessageTextSanitized(msg.value(QStringLiteral("content")));
+        const QString text = extractMessageTextSanitized(msg.value(QStringLiteral("content")),
+                                                         vision.pathsByMessage.value(i));
         if (role == QLatin1String("system")) {
             // The resumed CLI session already owns the system instructions; never resend them.
             continue;
@@ -1254,6 +1509,7 @@ QString AiCliSubscriptionBackend::buildDeltaPromptForCli(const QJsonArray &delta
     if (!historyParts.isEmpty()) {
         prompt += QStringLiteral("\n\n### НОВЫЕ СООБЩЕНИЯ ###\n") + historyParts.join(QStringLiteral("\n\n"));
     }
+    if (!vision.isEmpty()) prompt += QStringLiteral("\n\n") + visionPromptSection(vision);
     prompt += QStringLiteral("\n\nПродолжи выполнение с учётом состояния сессии.");
     return prompt;
 }
@@ -1300,7 +1556,8 @@ AiTokenUsage AiCliSubscriptionBackend::normalizeTurnUsage(AiProviderType provide
 
 QString AiCliSubscriptionBackend::buildPromptForCli(const QJsonArray &openAiMessages,
                                                     const QJsonArray &openAiTools,
-                                                    bool isTest)
+                                                    bool isTest,
+                                                    const VisionFiles &vision)
 {
     if (isTest) {
         return QStringLiteral("Ответь одним словом: OK");
@@ -1310,10 +1567,11 @@ QString AiCliSubscriptionBackend::buildPromptForCli(const QJsonArray &openAiMess
     QStringList systemParts;
     QStringList historyParts;
 
-    for (const QJsonValue &v : openAiMessages) {
-        const QJsonObject msg = v.toObject();
+    for (int i = 0; i < openAiMessages.size(); ++i) {
+        const QJsonObject msg = openAiMessages.at(i).toObject();
         const QString role = msg.value(QStringLiteral("role")).toString().trimmed().toLower();
-        const QString text = extractMessageTextSanitized(msg.value(QStringLiteral("content")));
+        const QString text = extractMessageTextSanitized(msg.value(QStringLiteral("content")),
+                                                         vision.pathsByMessage.value(i));
         if (role == QLatin1String("system")) {
             if (!text.trimmed().isEmpty()) {
                 systemParts.append(text.trimmed());
@@ -1378,6 +1636,8 @@ QString AiCliSubscriptionBackend::buildPromptForCli(const QJsonArray &openAiMess
         sections.append(QStringLiteral("### ДИАЛОГ ###\n%1").arg(historyParts.join(QStringLiteral("\n\n"))));
     }
 
+    if (!vision.isEmpty()) sections.append(visionPromptSection(vision));
+
     sections.append(openAiTools.isEmpty()
         ? QStringLiteral("Сформируй следующий ответ ассистента.")
         : QStringLiteral(
@@ -1389,73 +1649,165 @@ QString AiCliSubscriptionBackend::buildPromptForCli(const QJsonArray &openAiMess
 
 QList<AiToolCall> AiCliSubscriptionBackend::extractToolCallsFromText(const QString &text, QString *cleanTextOut)
 {
-    static const QRegularExpression toolCallRe(
-        QStringLiteral("<tool_call>\\s*([\\s\\S]*?)\\s*</tool_call>"),
-        QRegularExpression::CaseInsensitiveOption);
+    static const QString kOpen = QStringLiteral("<tool_call>");
+    static const QString kClose = QStringLiteral("</tool_call>");
 
     QList<AiToolCall> calls;
-    QString clean;
-    clean.reserve(text.size());
-
-    int lastPos = 0;
-    int callIdx = 0;
-    auto it = toolCallRe.globalMatch(text);
-    while (it.hasNext()) {
-        const QRegularExpressionMatch m = it.next();
-        clean.append(text.mid(lastPos, m.capturedStart() - lastPos));
-        lastPos = m.capturedEnd();
-
-        const QString inner = stripCodeFencesIfAny(m.captured(1));
-        QJsonParseError perr{};
-        const QJsonDocument doc = QJsonDocument::fromJson(inner.toUtf8(), &perr);
-        if (perr.error == QJsonParseError::NoError && doc.isObject()) {
-            const QJsonObject obj = doc.object();
-            const QString name = obj.value(QStringLiteral("name")).toString().trimmed();
-            if (!name.isEmpty()) {
-                ++callIdx;
-                AiToolCall tc;
-                tc.id = QStringLiteral("cli_call_%1").arg(callIdx);
-                tc.name = name;
-                const QJsonValue argsVal = obj.value(QStringLiteral("arguments"));
-                if (argsVal.isObject()) {
-                    tc.arguments = argsVal.toObject();
-                } else if (argsVal.isString()) {
-                    QJsonParseError aerr{};
-                    const QJsonDocument adoc = QJsonDocument::fromJson(argsVal.toString().toUtf8(), &aerr);
-                    if (aerr.error == QJsonParseError::NoError && adoc.isObject()) {
-                        tc.arguments = adoc.object();
-                    } else if (!argsVal.toString().trimmed().isEmpty()) {
-                        tc.argumentsParseFailed = true;
-                        tc.rawArgumentsSnippet = argsVal.toString().left(400);
-                    }
-                } else if (!argsVal.isUndefined() && !argsVal.isNull()) {
-                    tc.argumentsParseFailed = true;
-                    tc.rawArgumentsSnippet = inner.left(400);
-                }
-                calls.append(tc);
-                continue;
-            }
+    auto nextId = [&calls]() { return QStringLiteral("cli_call_%1").arg(calls.size() + 1); };
+    auto appendCall = [&](const QJsonObject &obj) {
+        AiToolCall tc;
+        tc.id = nextId();
+        tc.name = obj.value(QStringLiteral("name")).toString().trimmed();
+        if (tc.name.isEmpty()) return false;
+        QJsonValue args;
+        for (const char *key : {"arguments", "parameters", "input"}) {
+            args = obj.value(QLatin1String(key));
+            if (!args.isUndefined()) break;
         }
-        // Fallback malformed tool_call payload — still surface failed call so runner reports cleanly if name found
-        const int nameKeyIdx = inner.indexOf(QStringLiteral("\"name\""));
-        Q_UNUSED(nameKeyIdx);
-        ++callIdx;
-        AiToolCall bad;
-        bad.id = QStringLiteral("cli_call_%1").arg(callIdx);
-        bad.name = QStringLiteral("invalid_tool_call");
-        bad.argumentsParseFailed = true;
-        bad.rawArgumentsSnippet = inner.left(400);
+        if (args.isObject()) {
+            tc.arguments = args.toObject();
+        } else if (args.isString()) {
+            if (!parseLenientJsonObject(args.toString(), &tc.arguments) && !args.toString().trimmed().isEmpty()) {
+                tc.argumentsParseFailed = true;
+                tc.rawArgumentsSnippet = args.toString().left(400);
+            }
+        } else if (!args.isUndefined() && !args.isNull()) {
+            tc.argumentsParseFailed = true;
+            tc.rawArgumentsSnippet = QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact)).left(400);
+        }
+        calls.append(tc);
+        return true;
+    };
+    // A payload that cannot be read is still reported as a failed call, so that the runner asks for a correction.
+    auto appendBroken = [&](const QString &inner) {
         static const QRegularExpression nameRe(QStringLiteral("\"name\"\\s*:\\s*\"([^\"]+)\""));
         const QRegularExpressionMatch nm = nameRe.match(inner);
-        if (nm.hasMatch()) {
-            bad.name = nm.captured(1).trimmed();
-        }
+        AiToolCall bad;
+        bad.id = nextId();
+        bad.name = nm.hasMatch() ? nm.captured(1).trimmed() : QStringLiteral("invalid_tool_call");
+        bad.argumentsParseFailed = true;
+        bad.rawArgumentsSnippet = inner.left(400);
         calls.append(bad);
-    }
+    };
+    auto parseCall = [](const QString &inner, QJsonObject *obj) {
+        return parseLenientJsonObject(inner, obj) && !obj->value(QStringLiteral("name")).toString().trimmed().isEmpty();
+    };
+    // The model may forget the last brace; a string or a nested object cut in the middle is not completed.
+    auto parseUnclosed = [&](QString inner, QJsonObject *obj) {
+        inner = inner.trimmed();
+        int depth = 0;
+        bool inString = false;
+        if (jsonObjectEnd(inner, 0, &depth, &inString) >= 0 || depth != 1 || inString || !inner.endsWith(QLatin1Char('}'))) {
+            return false;
+        }
+        return parseCall(inner + QLatin1Char('}'), obj);
+    };
 
-    clean.append(text.mid(lastPos));
+    // 1. <tool_call> tags.
+    QString clean;
+    int pos = 0;
+    while (pos < text.size()) {
+        const int open = text.indexOf(kOpen, pos, Qt::CaseInsensitive);
+        if (open < 0) break;
+        static const QRegularExpression leadRe(QStringLiteral("\\G\\s*(?:```[A-Za-z_]*\\s*)?"));
+        const int body = open + kOpen.size();
+        const int brace = leadRe.match(text, body, QRegularExpression::NormalMatch,
+                                       QRegularExpression::AnchorAtOffsetMatchOption).capturedEnd();
+        const int close = text.indexOf(kClose, body, Qt::CaseInsensitive);
+        const int nextOpen = text.indexOf(kOpen, body, Qt::CaseInsensitive);
+        const bool startsObject = brace >= 0 && brace < text.size() && text.at(brace) == QLatin1Char('{');
+
+        if (!startsObject && (close < 0 || (nextOpen >= 0 && nextOpen < close))) {
+            // The tag is only mentioned in prose.
+            clean.append(text.mid(pos, body - pos));
+            pos = body;
+            continue;
+        }
+        clean.append(text.mid(pos, open - pos));
+        pos = body;
+
+        // The end of the JSON object decides, not the first closing tag: the tag may be a part of an argument.
+        const int end = startsObject ? jsonObjectEnd(text, brace) : -1;
+        QJsonObject obj;
+        if (end > 0 && parseCall(text.mid(brace, end - brace), &obj)) {
+            static const QRegularExpression tailRe(QStringLiteral("[\\s`}]*</tool_call>"),
+                                                   QRegularExpression::CaseInsensitiveOption);
+            const QRegularExpressionMatch tail = tailRe.match(text, end, QRegularExpression::NormalMatch,
+                                                              QRegularExpression::AnchorAtOffsetMatchOption);
+            const int closeAfter = text.indexOf(kClose, end, Qt::CaseInsensitive);
+            const int openAfter = text.indexOf(kOpen, end, Qt::CaseInsensitive);
+            if (tail.hasMatch()) {
+                appendCall(obj);
+                pos = tail.capturedEnd();
+                continue;
+            }
+            if (closeAfter < 0 || (openAfter >= 0 && openAfter < closeAfter)) {
+                appendCall(obj); // the closing tag is missing
+                pos = end;
+                continue;
+            }
+            // Extra text before the closing tag means the object was closed too early and lost its arguments.
+        }
+
+        // Unbalanced quotes: try every closing tag in turn.
+        bool done = false;
+        for (int c = close; startsObject && c >= 0 && !done; c = text.indexOf(kClose, c + 1, Qt::CaseInsensitive)) {
+            const QString inner = stripCodeFencesIfAny(text.mid(body, c - body));
+            if (parseCall(inner, &obj) || parseUnclosed(inner, &obj)) {
+                appendCall(obj);
+                pos = c + kClose.size();
+                done = true;
+            }
+        }
+        if (done) continue;
+        if (close >= 0) {
+            appendBroken(stripCodeFencesIfAny(text.mid(body, close - body)));
+            pos = close + kClose.size();
+            continue;
+        }
+        const int stop = nextOpen >= 0 ? nextOpen : text.size();
+        const QString inner = stripCodeFencesIfAny(text.mid(body, stop - body));
+        if (parseUnclosed(inner, &obj)) appendCall(obj);
+        else appendBroken(inner);
+        pos = stop;
+    }
+    clean.append(text.mid(pos));
+
+    // 2. Fenced blocks in the remaining text. A json fence may be an ordinary example, so it counts only when
+    //    there are no explicit calls and it has exactly the shape of a call.
+    const bool acceptJsonFences = calls.isEmpty();
+    static const QRegularExpression fenceRe(QStringLiteral("```(tool_call|json)[ \\t]*\\r?\\n\\s*(?=\\{)"),
+                                            QRegularExpression::CaseInsensitiveOption);
+    static const QSet<QString> callKeys{QStringLiteral("name"), QStringLiteral("arguments"), QStringLiteral("parameters"),
+                                        QStringLiteral("input"), QStringLiteral("id"), QStringLiteral("type")};
+    QString rest;
+    pos = 0;
+    for (QRegularExpressionMatch m = fenceRe.match(clean, pos); m.hasMatch(); m = fenceRe.match(clean, pos)) {
+        const bool explicitCall = m.captured(1).compare(QLatin1String("tool_call"), Qt::CaseInsensitive) == 0;
+        const int start = m.capturedEnd();
+        int end = jsonObjectEnd(clean, start);
+        const int fenceEnd = clean.indexOf(QStringLiteral("```"), end > 0 ? end : start);
+        QJsonObject obj;
+        bool ok = end > 0 && parseCall(clean.mid(start, end - start), &obj);
+        if (!explicitCall) {
+            ok = ok && acceptJsonFences && (obj.value(QStringLiteral("arguments")).isObject() ||
+                                            obj.value(QStringLiteral("parameters")).isObject());
+            for (const QString &key : obj.keys()) ok = ok && callKeys.contains(key);
+        }
+        const int blockEnd = fenceEnd >= 0 ? fenceEnd + 3 : clean.size();
+        if (ok || explicitCall) {
+            rest.append(clean.mid(pos, m.capturedStart() - pos));
+            if (ok) appendCall(obj);
+            else appendBroken(clean.mid(start, (fenceEnd >= 0 ? fenceEnd : clean.size()) - start).trimmed());
+        } else {
+            rest.append(clean.mid(pos, blockEnd - pos));
+        }
+        pos = blockEnd;
+    }
+    rest.append(clean.mid(pos));
+
     if (cleanTextOut) {
-        *cleanTextOut = clean.trimmed();
+        *cleanTextOut = rest.trimmed();
     }
     return calls;
 }
@@ -1642,46 +1994,87 @@ QString AiCliSubscriptionBackend::StreamAccumulator::filterStreamingToolTags(con
         return chunk;
     }
 
-    QString input = streamTagHoldback + chunk;
+    static const QStringList openers{QStringLiteral("<tool_call>"), QStringLiteral("```tool_call")};
+    static const QStringList closers{QStringLiteral("</tool_call>"), QStringLiteral("```")};
+
+    const QString input = streamTagHoldback + chunk;
     streamTagHoldback.clear();
     QString out;
     int pos = 0;
 
     while (pos < input.size()) {
         if (insideToolCallTag) {
-            const int endIdx = input.indexOf(QStringLiteral("</tool_call>"), pos, Qt::CaseInsensitive);
-            if (endIdx < 0) {
-                // Keep only tail that could match partial closing tag
-                const int keepTail = qMin(input.size() - pos, 16);
-                streamTagHoldback = input.mid(input.size() - keepTail);
-                break;
+            const QChar c = input.at(pos);
+            if (streamInString) {
+                if (streamEscape) streamEscape = false;
+                else if (c == QLatin1Char('\\')) streamEscape = true;
+                else if (c == QLatin1Char('"')) streamInString = false;
+                ++pos;
+                continue;
             }
-            pos = endIdx + QStringLiteral("</tool_call>").size();
-            insideToolCallTag = false;
-            continue;
-        }
-
-        const int startIdx = input.indexOf(QStringLiteral("<tool_call>"), pos, Qt::CaseInsensitive);
-        if (startIdx < 0) {
-            // Check if trailing chars form a prefix of "<tool_call>"
-            const QString target = QStringLiteral("<tool_call>");
-            int partial = 0;
-            for (int k = qMin(target.size() - 1, input.size() - pos); k >= 1; --k) {
-                if (input.endsWith(target.left(k), Qt::CaseInsensitive)) {
-                    partial = k;
+            if (c == streamCloser.at(0)) {
+                const QString tail = input.mid(pos, streamCloser.size());
+                if (tail.compare(streamCloser, Qt::CaseInsensitive) == 0) {
+                    pos += streamCloser.size();
+                    insideToolCallTag = false;
+                    continue;
+                }
+                if (streamCloser.startsWith(tail, Qt::CaseInsensitive)) {
+                    streamTagHoldback = tail;
                     break;
                 }
             }
-            out.append(input.mid(pos, input.size() - pos - partial));
-            if (partial > 0) {
-                streamTagHoldback = input.right(partial);
+            if (c == QLatin1Char('"') && streamJsonDepth > 0) streamInString = true;
+            else if (c == QLatin1Char('{')) ++streamJsonDepth;
+            else if (c == QLatin1Char('}') && streamJsonDepth > 0) --streamJsonDepth;
+            ++pos;
+            continue;
+        }
+
+        int start = -1;
+        int kind = 0;
+        for (int k = 0; k < openers.size(); ++k) {
+            const int at = input.indexOf(openers.at(k), pos, Qt::CaseInsensitive);
+            if (at >= 0 && (start < 0 || at < start)) {
+                start = at;
+                kind = k;
             }
+        }
+        if (start < 0) {
+            // Hold back a tail that may turn out to be the beginning of an opening tag.
+            int partial = 0;
+            for (const QString &opener : openers) {
+                for (int k = qMin(opener.size() - 1, input.size() - pos); k > partial; --k) {
+                    if (input.endsWith(opener.left(k), Qt::CaseInsensitive)) {
+                        partial = k;
+                        break;
+                    }
+                }
+            }
+            out.append(input.mid(pos, input.size() - pos - partial));
+            streamTagHoldback = input.right(partial);
             break;
         }
 
-        out.append(input.mid(pos, startIdx - pos));
-        pos = startIdx + QStringLiteral("<tool_call>").size();
+        out.append(input.mid(pos, start - pos));
+        int after = start + openers.at(kind).size();
+        while (after < input.size() && input.at(after).isSpace()) ++after;
+        if (after == input.size()) {
+            streamTagHoldback = input.mid(start); // not clear yet whether a call follows
+            break;
+        }
+        const QChar next = input.at(after);
+        if (next != QLatin1Char('{') && next != QLatin1Char('`')) {
+            out.append(input.mid(start, after - start)); // the tag is only mentioned in prose
+            pos = after;
+            continue;
+        }
+        pos = after;
         insideToolCallTag = true;
+        streamCloser = closers.at(kind);
+        streamJsonDepth = 0;
+        streamInString = false;
+        streamEscape = false;
     }
     return out;
 }
@@ -1827,6 +2220,9 @@ AiCliSubscriptionBackend::StreamAccumulator::feedStdoutLine(const QByteArray &ra
         const QJsonObject msg = obj.value(QStringLiteral("message")).toObject();
         if (msg.contains(QStringLiteral("usage")) && msg.value(QStringLiteral("usage")).isObject()) {
             mergeUsageObject(msg.value(QStringLiteral("usage")).toObject());
+        }
+        if (msg.value(QStringLiteral("stop_reason")).isString()) {
+            stopReason = msg.value(QStringLiteral("stop_reason")).toString();
         }
         const QJsonArray content = msg.value(QStringLiteral("content")).toArray();
         QString msgText;
@@ -2018,6 +2414,7 @@ AiLlmResponse AiCliSubscriptionBackend::StreamAccumulator::finalizeResponse(int 
 
     resp.ok = true;
     resp.content = cleanContent;
+    AiLlmClient::applyFinishReason(resp, stopReason, accumulatedText);
 
     QJsonObject rawMsg{
         {QStringLiteral("role"), QStringLiteral("assistant")},

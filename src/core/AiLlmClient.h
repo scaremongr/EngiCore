@@ -15,6 +15,7 @@
 #include <memory>
 
 class QProcess;
+class QTemporaryDir;
 class QTimer;
 
 /// Supported LLM provider backends (Russian on-prem/cloud + international + local + CLI subscriptions).
@@ -71,7 +72,9 @@ struct AiToolCall {
     QString name;
     QJsonObject arguments;
     bool argumentsParseFailed = false;
-    QString rawArgumentsSnippet;
+    QString rawArgumentsSnippet;       // starts with a short correction hint when the call was cut by max_tokens
+    bool truncatedByMaxTokens = false; // the output limit was reached inside the arguments
+    QString recoveryHint;              // full advice for the model, set together with truncatedByMaxTokens
 };
 
 struct AiTokenUsage {
@@ -80,6 +83,24 @@ struct AiTokenUsage {
     int cachedTokens = 0;
     int totalTokens = 0;
     double costUsd = -1.0; // >= 0 if reported by provider (e.g. OpenRouter)
+};
+
+/// What the transport did to get an answer. Contains no prompts, keys or addresses.
+struct AICORE_EXPORT AiTransportMetadata {
+    int httpAttempts = 0;
+    bool capabilityFallbackUsed = false; // this request was repeated without a parameter the server rejected
+    QStringList adaptedParameters;       // adjustments applied, including those learned earlier
+    int continuationCount = 0;           // extra requests that finished an answer cut by the output limit
+    bool truncatedByMaxTokens = false;
+    QString finishReason;                // as reported by the provider
+    int cachedTokens = 0;                // prompt tokens served from the provider cache
+    int cliVisionFilesCount = 0;         // images handed over to a subscription CLI
+    qint64 timeToFirstTokenMs = -1;      // text, reasoning or tool call, whichever came first; -1 without streaming
+    qint64 totalMs = -1;
+    bool idleTimeout = false;            // the provider went silent and the request was closed
+
+    QJsonObject toJson() const;
+    static AiTransportMetadata fromJson(const QJsonObject &obj);
 };
 
 struct AiProxyConfig {
@@ -100,6 +121,11 @@ struct AiChatOptions {
     bool enablePromptCaching = true;
     AiReasoningEffort reasoningEffort = AiReasoningEffort::Auto;
     int maxOutputTokens = 0; // 0 = use profile.maxOutputTokens / provider default
+    bool autoContinueTruncated = true; // finish a text answer cut by the output limit, unless the user set that limit
+    // Silence limits of the HTTP stream, any received byte counts as activity. 0 = environment variable
+    // AICORE_LLM_FIRST_TOKEN_TIMEOUT_MS / AICORE_LLM_STREAM_IDLE_TIMEOUT_MS or the default.
+    int firstTokenTimeoutMs = 0; // while the model has not started to answer or is thinking (300 s, 600 s without streaming)
+    int streamIdleTimeoutMs = 0; // between chunks of the answer itself (120 s)
     bool openRouterDenyDataCollection = false; // OpenRouter provider.data_collection = "deny" (opt-in)
     bool openRouterStrictZdr = false;          // OpenRouter provider.zdr = true (Zero Data Retention endpoints only)
     QString requestPurpose = QStringLiteral("chat");
@@ -128,6 +154,9 @@ struct AiLlmResponse {
     QString reasoning;               // Optional model chain-of-thought / thinking text (UI-only, not fed back into history)
     QString cliSessionId;            // QUOTA01: remote CLI session id (Codex thread_id / Claude session_id)
     bool cliUsedResumeFallback = false; // QUOTA01 telemetry: resume failed and cold-start fallback was used
+    bool truncatedByMaxTokens = false; // the answer (text or the last tool call) hit the output limit
+    QString verbatimContent;           // untrimmed text of a truncated answer, needed to continue it seamlessly
+    AiTransportMetadata transport;
 };
 
 /// Unified async LLM client supporting OpenAI-compatible APIs, OpenRouter, native GigaChat OAuth2,
@@ -150,6 +179,10 @@ public:
     static QString reasoningEffortLabel(AiReasoningEffort effort);
     static AiReasoningEffort reasoningEffortFromInt(int value);
     static bool isUnsupportedReasoningError(const QString &errorText);
+    /// Request parameters this process has learned not to send to `baseUrl` + `model` (after an HTTP 400 that
+    /// went away without them).
+    static QStringList learnedParameterLimits(const AiProviderProfile &profile);
+    static void resetLearnedParameterLimits();
     static bool looksLikePrematureToolDrop(const QString &assistantText);
     static bool looksLikeSuccessClaim(const QString &assistantText);
     static bool isTransientHttpError(int statusCode, const QByteArray &body);
@@ -204,6 +237,13 @@ public:
                                                     const QJsonArray &tools,
                                                     bool enablePromptCaching = true,
                                                     const AiChatOptions &options = AiChatOptions{});
+    /// Index of the last user message that starts a turn, or -1. A rendered sheet attached after a tool result
+    /// has the "user" role too, but it continues the open turn.
+    static int turnStartIndex(const QJsonArray &openAiMessages);
+    /// Marks an answer that hit the output limit. `lastCallIncomplete` means that the provider returned a valid
+    /// but partial arguments object. `verbatimText` is the untrimmed answer text.
+    static void applyFinishReason(AiLlmResponse &response, const QString &reason, const QString &verbatimText,
+                                  bool lastCallIncomplete = false);
     static AiLlmResponse parseOpenAiResponse(const QByteArray &raw);
     static AiLlmResponse parseAnthropicResponse(const QByteArray &raw);
     static AiLlmResponse parseOpenAiSseStream(const QByteArray &rawSse);
@@ -227,6 +267,7 @@ private:
         QByteArray body;
         QString error;
         int retryAfterSec = -1;
+        bool interrupted = false; // headers arrived, but the connection broke before the end of the body
     };
 
     using HttpCallback = std::function<void(const HttpResult &)>;
@@ -235,6 +276,9 @@ private:
     using StreamFlushCallback = std::function<void()>;
 
     struct PendingHttpRequest;
+    struct ParameterAdaptation;
+    struct ChatRun;
+    struct StreamProgress;
 
     void sendHttpAsync(const QString &method,
                        const QString &url,
@@ -245,20 +289,32 @@ private:
                        ChunkCallback onChunk = nullptr,
                        int maxRetries = 0,
                        BodyBuilder bodyBuilder = nullptr,
-                       StreamFlushCallback onStreamEnd = nullptr);
+                       StreamFlushCallback onStreamEnd = nullptr,
+                       std::shared_ptr<ParameterAdaptation> adaptation = nullptr,
+                       std::shared_ptr<StreamProgress> progress = nullptr);
     void dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> &req, int attempt);
+    /// Decides what follows a finished attempt: parameter adaptation, a delayed retry or the callback.
+    void completeHttpAttempt(const std::shared_ptr<PendingHttpRequest> &req, int attempt, const HttpResult &result);
+    /// Closes a request whose connection has been silent for longer than allowed.
+    void checkStreamActivity();
+    /// Empty when the body is complete enough to be parsed, otherwise the error to show.
+    static QString interruptedBodyError(const HttpResult &result, bool streamed);
+    /// Emits chatFinished, or first asks the model to finish a text cut by the output limit.
+    void finishChatRun(const std::shared_ptr<ChatRun> &run, AiLlmResponse response);
 
     void sendOpenAiCompatible(const AiProviderProfile &profile,
                               const QJsonArray &messages,
                               const QJsonArray &tools,
                               const QString &overrideBearerToken = QString(),
                               bool isTest = false,
-                              const AiChatOptions &options = AiChatOptions{});
+                              const AiChatOptions &options = AiChatOptions{},
+                              std::shared_ptr<ChatRun> run = nullptr);
     void sendAnthropic(const AiProviderProfile &profile,
                        const QJsonArray &messages,
                        const QJsonArray &tools,
                        bool isTest = false,
-                       const AiChatOptions &options = AiChatOptions{});
+                       const AiChatOptions &options = AiChatOptions{},
+                       std::shared_ptr<ChatRun> run = nullptr);
     void sendCliSubscription(const AiProviderProfile &profile,
                              const QJsonArray &messages,
                              const QJsonArray &tools,
@@ -272,9 +328,12 @@ private:
 
     std::shared_ptr<CancelHandle> mCancelHandle;
     QPointer<QProcess> mActiveCliProcess;
+    std::shared_ptr<QTemporaryDir> mCliVisionDir; // images of the running CLI request
     QTimer *mRetryTimer = nullptr;
     std::shared_ptr<PendingHttpRequest> mPendingRetryReq;
     int mPendingRetryAttempt = 0;
+    QTimer *mActivityTimer = nullptr;
+    std::shared_ptr<PendingHttpRequest> mActiveReq;
     quint64 mRequestGen = 0;
     bool mBusy = false;
     ChatTransportOverrideFn mChatTransportOverride;
