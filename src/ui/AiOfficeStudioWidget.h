@@ -4,25 +4,33 @@
 #include "AiCoreUi_global.h"
 #include "documents/AiExcelFormulaEvaluator.h"
 #include "documents/AiPdfDocumentReader.h"
+#include "documents/AiPdfVectorExtractor.h"
+#include "documents/AiPdfVisualDiffEngine.h"
 #include "documents/AiVolumeReleaseAssembler.h"
 #include "documents/AiWordDiffRedlineEngine.h"
 
+#include <QImage>
+#include <QJsonObject>
+#include <QList>
 #include <QString>
 #include <QWidget>
 
 class QCheckBox;
+class QComboBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
 class QPlainTextEdit;
 class QPushButton;
+class QScrollArea;
 class QTabWidget;
 class QTableWidget;
 
-/// Interactive GUI studio wiring APP05 Core Office engines into AiEngineer (OFF02-OFF15):
+/// Interactive GUI studio wiring APP05 Core Office engines into AiEngineer (OFF02-OFF15, W5-3-03):
 /// - Tab 0: Word model (`AiWordDocumentModel`) & Track-Changes Redline (`AiWordDiffRedlineEngine`)
 /// - Tab 1: Excel local formula evaluation & targeted cell edit recalc (`AiExcelFormulaEvaluator`)
-/// - Tab 2: PDF page-by-page navigation with rotation/provenance (`AiPdfDocumentReader`)
+/// - Tab 2: PDF page preview, title block & 2D tables (`AiPdfDocumentReader`), Excel export,
+///          Redline-Diff (`AiPdfVisualDiffEngine`), and vector PDF → DXF (`AiPdfVectorExtractor`)
 /// - Tab 3: Volume PDF + manifest assembly (`AiVolumeReleaseAssembler`)
 class AICOREUI_EXPORT AiOfficeStudioWidget : public QWidget
 {
@@ -52,7 +60,7 @@ public:
                             AiExcelTargetedEditResult *resOut = nullptr);
     int excelRowCount() const;
 
-    // PDF Pages
+    // PDF Pages, 2D Tables, Redline-Diff & Vector DXF (W5-3-03)
     bool loadPdfFile(const QString &pdfPath,
                      const QString &pageRange = QString(),
                      bool enableOcr = false,
@@ -61,6 +69,26 @@ public:
     int pdfPageCount() const { return mPdfResult.pages.size(); }
     int currentPdfPageIndex() const;
     QString pdfPageText() const;
+
+    QImage currentPdfPagePreviewImage() const { return mPdfCurrentPageImage; }
+    QJsonObject currentPdfTitleBlockFields() const;
+    int currentPdfStructuredTableCount() const;
+    bool exportPdfTablesToExcel(const QString &outXlsxPath, QString *errOut = nullptr);
+    bool comparePdfRevisions(const QString &oldPdf,
+                             const QString &newPdf,
+                             const QString &outDiffPdf = QString(),
+                             AiPdfDiffResult *resOut = nullptr,
+                             QString *errOut = nullptr);
+    bool convertPdfPageToDxf(const QString &pdfPath,
+                             int pageNum,
+                             double scaleDenom,
+                             const QString &outDxfPath,
+                             AiPdfVectorPage *pageOut = nullptr,
+                             QString *errOut = nullptr);
+    const AiPdfDiffResult &lastPdfDiffResult() const { return mPdfDiffResult; }
+    QImage currentPdfRedlineImage() const { return mPdfCurrentRedlineImage; }
+    int pdfDiffChangedSheetCount() const;
+    QString pdfDiffSummaryText() const;
 
     // Volume Release
     void addVolumeFile(const QString &filePath,
@@ -82,6 +110,11 @@ private slots:
     void onPdfPrevPageClicked();
     void onPdfNextPageClicked();
     void onPdfPageRowChanged(int row);
+    void onPdfTableSelectionChanged(int index);
+    void onPdfExportTablesClicked();
+    void onPdfConvertToDxfClicked();
+    void onPdfCompareRevisionsClicked();
+    void onPdfDiffRowChanged(int row);
     void onVolumeAddFilesClicked();
     void onVolumeRemoveSelectedClicked();
     void onVolumeAssembleClicked();
@@ -92,6 +125,8 @@ private:
     QWidget *buildExcelTab(QWidget *parent);
     QWidget *buildPdfTab(QWidget *parent);
     QWidget *buildVolumeTab(QWidget *parent);
+    void renderCurrentPdfPagePreview(int pageNumber1Based);
+    void populatePdfTitleBlockAndTables(const AiPdfPageContent &pg);
 
     QTabWidget *mTabs = nullptr;
 
@@ -114,12 +149,31 @@ private:
     QLineEdit *mPdfPathEdit = nullptr;
     QLineEdit *mPdfRangeEdit = nullptr;
     QCheckBox *mPdfOcrCheck = nullptr;
+    QLineEdit *mPdfDxfScaleEdit = nullptr;
+    QLabel *mPdfToolsStatusLabel = nullptr;
     QLabel *mPdfPageLabel = nullptr;
     QPushButton *mPdfPrevBtn = nullptr;
     QPushButton *mPdfNextBtn = nullptr;
     QListWidget *mPdfPageList = nullptr;
+    QTabWidget *mPdfDetailTabs = nullptr;
+    QScrollArea *mPdfPreviewScroll = nullptr;
+    QLabel *mPdfPreviewImageLabel = nullptr;
+    QTableWidget *mPdfTitleBlockTable = nullptr;
     QPlainTextEdit *mPdfPageTextView = nullptr;
+    QComboBox *mPdfTableSelector = nullptr;
+    QTableWidget *mPdfTablesWidget = nullptr;
+    QLineEdit *mPdfDiffOldEdit = nullptr;
+    QLineEdit *mPdfDiffNewEdit = nullptr;
+    QLineEdit *mPdfDiffOutEdit = nullptr;
+    QListWidget *mPdfDiffList = nullptr;
+    QLabel *mPdfRedlinePreviewLabel = nullptr;
+    QPlainTextEdit *mPdfDiffDetailsView = nullptr;
     AiPdfReadResult mPdfResult;
+    QImage mPdfCurrentPageImage;
+    AiPdfDiffResult mPdfDiffResult;
+    QList<int> mPdfDiffPageIndices;
+    QList<QImage> mPdfDiffImages;
+    QImage mPdfCurrentRedlineImage;
 
     // Tab 3: Volume Release
     QLineEdit *mVolCodeEdit = nullptr;

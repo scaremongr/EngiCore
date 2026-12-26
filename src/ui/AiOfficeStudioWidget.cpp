@@ -1,24 +1,34 @@
 #include "AiOfficeStudioWidget.h"
+#include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
 #include "documents/AiWordDocumentModel.h"
 
 #include <QAbstractItemView>
+#include <QByteArray>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QJsonArray>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QPainter>
+#include <QPdfDocument>
+#include <QPixmap>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSplitter>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QVBoxLayout>
+
+#include <algorithm>
 
 AiOfficeStudioWidget::AiOfficeStudioWidget(QWidget *parent)
     : QWidget(parent)
@@ -414,11 +424,90 @@ void AiOfficeStudioWidget::onExcelApplyEditClicked()
 }
 
 // ============================================================================
-// Tab 2: PDF Page-by-Page Navigator
+// Tab 2: PDF Studio (Preview, Title Block, 2D Tables -> XLSX, Redline-Diff, Vector -> DXF)
 // ============================================================================
+
+namespace {
+
+QImage decodePngDataUrl(const QString &dataUrl)
+{
+    const int comma = dataUrl.indexOf(QLatin1Char(','));
+    if (comma < 0) return {};
+    const QByteArray raw = QByteArray::fromBase64(dataUrl.mid(comma + 1).toLatin1());
+    if (raw.isEmpty()) return {};
+    QImage img;
+    img.loadFromData(raw, "PNG");
+    return img;
+}
+
+QImage renderPdfPageImage(const QString &pdfPath, int pageIndex0, int maxDimPx = 1100)
+{
+    if (pdfPath.isEmpty() || pageIndex0 < 0 || !QFileInfo::exists(pdfPath)) return {};
+    if (!AiPdfDocumentReader::ensurePdfRuntime()) return {};
+    QPdfDocument doc;
+    if (doc.load(pdfPath) != QPdfDocument::Error::None || pageIndex0 >= doc.pageCount()) {
+        return {};
+    }
+    QSizeF pt = doc.pagePointSize(pageIndex0);
+    if (!pt.isValid() || pt.width() <= 0.0 || pt.height() <= 0.0) {
+        pt = QSizeF(595.0, 842.0);
+    }
+    const double sc = double(qMax(240, maxDimPx)) / qMax(pt.width(), pt.height());
+    const QSize targetPx(qMax(120, qRound(pt.width() * sc)),
+                         qMax(120, qRound(pt.height() * sc)));
+    const QImage raw = doc.render(pageIndex0, targetPx);
+    doc.close();
+    if (raw.isNull()) return {};
+    QImage white(raw.size(), QImage::Format_RGB32);
+    white.fill(Qt::white);
+    QPainter p(&white);
+    p.drawImage(0, 0, raw);
+    p.end();
+    return white;
+}
+
+QString titleBlockFieldLabel(const QString &key)
+{
+    static const QHash<QString, QString> kLabels = {
+        {QStringLiteral("code"), QStringLiteral("Шифр документа")},
+        {QStringLiteral("title"), QStringLiteral("Наименование")},
+        {QStringLiteral("sheet"), QStringLiteral("Лист")},
+        {QStringLiteral("sheets_total"), QStringLiteral("Листов")},
+        {QStringLiteral("scale"), QStringLiteral("Масштаб")},
+        {QStringLiteral("stage"), QStringLiteral("Стадия")},
+        {QStringLiteral("organization"), QStringLiteral("Организация")},
+        {QStringLiteral("revision"), QStringLiteral("Изменение")}
+    };
+    return kLabels.value(key, key);
+}
+
+QString sanitizeExcelSheetName(const QString &raw, QSet<QString> &usedLower)
+{
+    QString s = raw.trimmed();
+    for (const QChar c : QStringLiteral("\\/?*[]:")) {
+        s.replace(c, QLatin1Char('_'));
+    }
+    if (s.isEmpty()) s = QStringLiteral("Таблица");
+    if (s.size() > 31) s = s.left(31);
+    QString candidate = s;
+    int suffix = 2;
+    while (usedLower.contains(candidate.toLower())) {
+        const QString tag = QStringLiteral("_%1").arg(suffix++);
+        candidate = s.left(31 - tag.size()) + tag;
+    }
+    usedLower.insert(candidate.toLower());
+    return candidate;
+}
+
+} // namespace
 
 QWidget *AiOfficeStudioWidget::buildPdfTab(QWidget *parent)
 {
+    const bool dark = (AiHostRegistry::host() && AiHostRegistry::host()->themeOverride() == 2) ||
+                      ((!AiHostRegistry::host() || AiHostRegistry::host()->themeOverride() == 0) &&
+                       palette().color(QPalette::Window).lightness() < 128);
+    const QString mutedColor = dark ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b");
+
     auto *page = new QWidget(parent);
     auto *lay = new QVBoxLayout(page);
     lay->setContentsMargins(8, 8, 8, 8);
@@ -435,7 +524,7 @@ QWidget *AiOfficeStudioWidget::buildPdfTab(QWidget *parent)
     });
     mPdfRangeEdit = new QLineEdit(page);
     mPdfRangeEdit->setPlaceholderText(tr("Страницы (напр. 1-3,5)"));
-    mPdfRangeEdit->setMaximumWidth(160);
+    mPdfRangeEdit->setMaximumWidth(150);
     mPdfOcrCheck = new QCheckBox(tr("Windows OCR"), page);
     mPdfOcrCheck->setChecked(true);
     auto *readBtn = new QPushButton(tr("📄 Прочитать постранично"), page);
@@ -448,6 +537,27 @@ QWidget *AiOfficeStudioWidget::buildPdfTab(QWidget *parent)
     topRow->addWidget(mPdfOcrCheck);
     topRow->addWidget(readBtn);
     lay->addLayout(topRow);
+
+    auto *toolsRow = new QHBoxLayout();
+    toolsRow->addWidget(new QLabel(tr("Масштаб DXF:"), page));
+    mPdfDxfScaleEdit = new QLineEdit(QStringLiteral("1:100"), page);
+    mPdfDxfScaleEdit->setMaximumWidth(82);
+    mPdfDxfScaleEdit->setToolTip(tr("Масштаб чертежа при конвертации векторного PDF в DXF (например 1:100, 1:50 или 100)"));
+    auto *dxfBtn = new QPushButton(tr("📐 Вектор PDF → DXF"), page);
+    dxfBtn->setCursor(Qt::PointingHandCursor);
+    connect(dxfBtn, &QPushButton::clicked, this, &AiOfficeStudioWidget::onPdfConvertToDxfClicked);
+    auto *xlsxBtn = new QPushButton(tr("📊 Таблицы PDF → XLSX"), page);
+    xlsxBtn->setCursor(Qt::PointingHandCursor);
+    connect(xlsxBtn, &QPushButton::clicked, this, &AiOfficeStudioWidget::onPdfExportTablesClicked);
+    mPdfToolsStatusLabel = new QLabel(tr("Откройте PDF для превью, распознавания штампа, 2D-таблиц, Redline-Diff и векторного DXF."), page);
+    mPdfToolsStatusLabel->setStyleSheet(QStringLiteral("font-size: 8.5pt; color: %1;").arg(mutedColor));
+    mPdfToolsStatusLabel->setWordWrap(true);
+
+    toolsRow->addWidget(mPdfDxfScaleEdit);
+    toolsRow->addWidget(dxfBtn);
+    toolsRow->addWidget(xlsxBtn);
+    toolsRow->addWidget(mPdfToolsStatusLabel, 1);
+    lay->addLayout(toolsRow);
 
     auto *navRow = new QHBoxLayout();
     mPdfPrevBtn = new QPushButton(tr("◀ Пред."), page);
@@ -463,15 +573,192 @@ QWidget *AiOfficeStudioWidget::buildPdfTab(QWidget *parent)
     auto *split = new QSplitter(Qt::Horizontal, page);
     mPdfPageList = new QListWidget(split);
     connect(mPdfPageList, &QListWidget::currentRowChanged, this, &AiOfficeStudioWidget::onPdfPageRowChanged);
-    mPdfPageTextView = new QPlainTextEdit(split);
+
+    mPdfDetailTabs = new QTabWidget(split);
+
+    // Sub-tab 0: Visual Preview + Title Block Fields
+    auto *previewTab = new QWidget(mPdfDetailTabs);
+    auto *previewSplit = new QSplitter(Qt::Vertical, previewTab);
+    auto *previewLay = new QVBoxLayout(previewTab);
+    previewLay->setContentsMargins(4, 4, 4, 4);
+
+    mPdfPreviewScroll = new QScrollArea(previewSplit);
+    mPdfPreviewScroll->setWidgetResizable(true);
+    mPdfPreviewScroll->setAlignment(Qt::AlignCenter);
+    mPdfPreviewImageLabel = new QLabel(tr("Превью страницы PDF"), mPdfPreviewScroll);
+    mPdfPreviewImageLabel->setAlignment(Qt::AlignCenter);
+    mPdfPreviewImageLabel->setMinimumSize(180, 140);
+    mPdfPreviewScroll->setWidget(mPdfPreviewImageLabel);
+
+    auto *tbBox = new QWidget(previewSplit);
+    auto *tbLay = new QVBoxLayout(tbBox);
+    tbLay->setContentsMargins(0, 4, 0, 0);
+    tbLay->setSpacing(3);
+    auto *tbTitle = new QLabel(tr("🏷 Распознанный штамп (titleBlockFields):"), tbBox);
+    tbTitle->setStyleSheet(QStringLiteral("font-weight: bold; font-size: 8.5pt;"));
+    mPdfTitleBlockTable = new QTableWidget(0, 2, tbBox);
+    mPdfTitleBlockTable->setHorizontalHeaderLabels({tr("Поле штампа"), tr("Значение")});
+    mPdfTitleBlockTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    mPdfTitleBlockTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    mPdfTitleBlockTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    tbLay->addWidget(tbTitle);
+    tbLay->addWidget(mPdfTitleBlockTable, 1);
+
+    previewSplit->addWidget(mPdfPreviewScroll);
+    previewSplit->addWidget(tbBox);
+    previewSplit->setStretchFactor(0, 72);
+    previewSplit->setStretchFactor(1, 28);
+    previewLay->addWidget(previewSplit, 1);
+    mPdfDetailTabs->addTab(previewTab, tr("🖼 Превью и штамп"));
+
+    // Sub-tab 1: Raw Page Text
+    mPdfPageTextView = new QPlainTextEdit(mPdfDetailTabs);
     mPdfPageTextView->setReadOnly(true);
+    mPdfDetailTabs->addTab(mPdfPageTextView, tr("📝 Текст страницы"));
+
+    // Sub-tab 2: Structured 2D Tables
+    auto *tablesTab = new QWidget(mPdfDetailTabs);
+    auto *tablesLay = new QVBoxLayout(tablesTab);
+    tablesLay->setContentsMargins(4, 4, 4, 4);
+    tablesLay->setSpacing(4);
+    auto *tblHdrRow = new QHBoxLayout();
+    tblHdrRow->addWidget(new QLabel(tr("Таблица на странице:"), tablesTab));
+    mPdfTableSelector = new QComboBox(tablesTab);
+    connect(mPdfTableSelector, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &AiOfficeStudioWidget::onPdfTableSelectionChanged);
+    auto *tblExportBtn = new QPushButton(tr("📊 Экспорт таблиц → .xlsx"), tablesTab);
+    tblExportBtn->setCursor(Qt::PointingHandCursor);
+    connect(tblExportBtn, &QPushButton::clicked, this, &AiOfficeStudioWidget::onPdfExportTablesClicked);
+    tblHdrRow->addWidget(mPdfTableSelector, 1);
+    tblHdrRow->addWidget(tblExportBtn);
+    tablesLay->addLayout(tblHdrRow);
+
+    mPdfTablesWidget = new QTableWidget(0, 0, tablesTab);
+    mPdfTablesWidget->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    tablesLay->addWidget(mPdfTablesWidget, 1);
+    mPdfDetailTabs->addTab(tablesTab, tr("📋 Таблицы (2D)"));
+
+    // Sub-tab 3: Redline-Diff of PDF Revisions
+    auto *diffTab = new QWidget(mPdfDetailTabs);
+    auto *diffLay = new QVBoxLayout(diffTab);
+    diffLay->setContentsMargins(4, 4, 4, 4);
+    diffLay->setSpacing(4);
+
+    auto makePdfPickRow = [&](const QString &lbl, QLineEdit *&edit, bool saveDlg) {
+        auto *r = new QHBoxLayout();
+        r->addWidget(new QLabel(lbl, diffTab));
+        edit = new QLineEdit(diffTab);
+        auto *b = new QPushButton(tr("…"), diffTab);
+        b->setFixedWidth(26);
+        connect(b, &QPushButton::clicked, this, [this, edit, saveDlg]() {
+            const QString p = saveDlg
+                ? QFileDialog::getSaveFileName(this, tr("Сохранить Redline PDF"), edit->text(), tr("PDF (*.pdf)"))
+                : QFileDialog::getOpenFileName(this, tr("Выбрать PDF"), edit->text(), tr("PDF (*.pdf)"));
+            if (!p.isEmpty()) edit->setText(p);
+        });
+        r->addWidget(edit, 1);
+        r->addWidget(b);
+        diffLay->addLayout(r);
+    };
+    makePdfPickRow(tr("Было (PDF рев. 1):"), mPdfDiffOldEdit, false);
+    makePdfPickRow(tr("Стало (PDF рев. 2):"), mPdfDiffNewEdit, false);
+    makePdfPickRow(tr("Redline PDF (опц.):"), mPdfDiffOutEdit, true);
+
+    auto *diffBtnRow = new QHBoxLayout();
+    auto *cmpBtn = new QPushButton(tr("⇄ Сравнить ревизии (Redline-Diff)"), diffTab);
+    cmpBtn->setCursor(Qt::PointingHandCursor);
+    connect(cmpBtn, &QPushButton::clicked, this, &AiOfficeStudioWidget::onPdfCompareRevisionsClicked);
+    diffBtnRow->addWidget(cmpBtn);
+    diffBtnRow->addStretch(1);
+    diffLay->addLayout(diffBtnRow);
+
+    auto *diffSplit = new QSplitter(Qt::Horizontal, diffTab);
+    mPdfDiffList = new QListWidget(diffSplit);
+    connect(mPdfDiffList, &QListWidget::currentRowChanged, this, &AiOfficeStudioWidget::onPdfDiffRowChanged);
+
+    auto *diffRightSplit = new QSplitter(Qt::Vertical, diffSplit);
+    auto *redlineScroll = new QScrollArea(diffRightSplit);
+    redlineScroll->setWidgetResizable(true);
+    redlineScroll->setAlignment(Qt::AlignCenter);
+    mPdfRedlinePreviewLabel = new QLabel(tr("Красно-зелёный Redline-оверлей появится после сравнения ревизий PDF."), redlineScroll);
+    mPdfRedlinePreviewLabel->setAlignment(Qt::AlignCenter);
+    mPdfRedlinePreviewLabel->setMinimumSize(180, 140);
+    redlineScroll->setWidget(mPdfRedlinePreviewLabel);
+
+    mPdfDiffDetailsView = new QPlainTextEdit(diffRightSplit);
+    mPdfDiffDetailsView->setReadOnly(true);
+    diffRightSplit->addWidget(redlineScroll);
+    diffRightSplit->addWidget(mPdfDiffDetailsView);
+    diffRightSplit->setStretchFactor(0, 68);
+    diffRightSplit->setStretchFactor(1, 32);
+
+    diffSplit->addWidget(mPdfDiffList);
+    diffSplit->addWidget(diffRightSplit);
+    diffSplit->setStretchFactor(0, 32);
+    diffSplit->setStretchFactor(1, 68);
+    diffLay->addWidget(diffSplit, 1);
+
+    mPdfDetailTabs->addTab(diffTab, tr("⇄ Redline-Diff PDF"));
+
     split->addWidget(mPdfPageList);
-    split->addWidget(mPdfPageTextView);
-    split->setStretchFactor(0, 28);
-    split->setStretchFactor(1, 72);
+    split->addWidget(mPdfDetailTabs);
+    split->setStretchFactor(0, 24);
+    split->setStretchFactor(1, 76);
     lay->addWidget(split, 1);
 
     return page;
+}
+
+void AiOfficeStudioWidget::renderCurrentPdfPagePreview(int pageNumber1Based)
+{
+    mPdfCurrentPageImage = renderPdfPageImage(mPdfResult.filePath, pageNumber1Based - 1, 1000);
+    if (!mPdfPreviewImageLabel) return;
+    if (mPdfCurrentPageImage.isNull()) {
+        mPdfPreviewImageLabel->setPixmap(QPixmap());
+        mPdfPreviewImageLabel->setText(tr("Не удалось отрендерить превью страницы %1.").arg(pageNumber1Based));
+        return;
+    }
+    const QSize box = mPdfPreviewScroll ? mPdfPreviewScroll->viewport()->size() : QSize(640, 480);
+    const int targetW = qBound(240, box.width() - 16, 920);
+    const int targetH = qBound(180, box.height() - 16, 920);
+    mPdfPreviewImageLabel->setText(QString());
+    mPdfPreviewImageLabel->setPixmap(
+        QPixmap::fromImage(mPdfCurrentPageImage).scaled(targetW, targetH, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+}
+
+void AiOfficeStudioWidget::populatePdfTitleBlockAndTables(const AiPdfPageContent &pg)
+{
+    if (mPdfTitleBlockTable) {
+        mPdfTitleBlockTable->clearContents();
+        const QStringList keys = pg.titleBlockFields.keys();
+        mPdfTitleBlockTable->setRowCount(keys.size());
+        for (int r = 0; r < keys.size(); ++r) {
+            const QString k = keys.at(r);
+            const QString v = pg.titleBlockFields.value(k).toVariant().toString();
+            mPdfTitleBlockTable->setItem(r, 0, new QTableWidgetItem(titleBlockFieldLabel(k)));
+            mPdfTitleBlockTable->setItem(r, 1, new QTableWidgetItem(v));
+        }
+    }
+
+    if (mPdfTableSelector) {
+        mPdfTableSelector->blockSignals(true);
+        mPdfTableSelector->clear();
+        const int tblCount = pg.structuredTables.size();
+        if (tblCount > 0) {
+            for (int i = 0; i < tblCount; ++i) {
+                const QJsonObject t = pg.structuredTables.at(i).toObject();
+                mPdfTableSelector->addItem(
+                    tr("Таблица #%1 (%2×%3)")
+                        .arg(i + 1)
+                        .arg(t.value(QStringLiteral("row_count")).toInt(t.value(QStringLiteral("rows")).toArray().size()))
+                        .arg(t.value(QStringLiteral("column_count")).toInt(t.value(QStringLiteral("columns")).toArray().size())));
+            }
+        } else if (!pg.tableRows.isEmpty()) {
+            mPdfTableSelector->addItem(tr("Таблица (строк: %1)").arg(pg.tableRows.size()));
+        }
+        mPdfTableSelector->blockSignals(false);
+        onPdfTableSelectionChanged(mPdfTableSelector->count() > 0 ? 0 : -1);
+    }
 }
 
 bool AiOfficeStudioWidget::loadPdfFile(const QString &pdfPath,
@@ -488,24 +775,45 @@ bool AiOfficeStudioWidget::loadPdfFile(const QString &pdfPath,
     if (!AiPdfDocumentReader::readPdf(req, out) || !out.ok) {
         if (errOut) *errOut = out.error;
         if (mPdfPageTextView) mPdfPageTextView->setPlainText(tr("Ошибка чтения PDF: %1").arg(out.error));
+        if (mPdfToolsStatusLabel) mPdfToolsStatusLabel->setText(tr("Ошибка чтения PDF: %1").arg(out.error));
         return false;
     }
 
     mPdfResult = out;
     if (mPdfPathEdit) mPdfPathEdit->setText(pdfPath);
+    if (mPdfDiffOldEdit && mPdfDiffOldEdit->text().trimmed().isEmpty()) {
+        mPdfDiffOldEdit->setText(pdfPath);
+    }
+    int totalTables = 0;
     if (mPdfPageList) {
         mPdfPageList->clear();
         for (const AiPdfPageContent &pg : mPdfResult.pages) {
-            mPdfPageList->addItem(
-                tr("Стр. %1 (%2 · %3°)")
-                    .arg(pg.pageNumber)
-                    .arg(pg.contentKind)
-                    .arg(pg.rotationDegrees));
+            const int pgTbls = pg.structuredTables.size();
+            totalTables += pgTbls;
+            QString itemLabel = tr("Стр. %1 (%2 · %3°)")
+                                    .arg(pg.pageNumber)
+                                    .arg(pg.contentKind)
+                                    .arg(pg.rotationDegrees);
+            if (pgTbls > 0) {
+                itemLabel += tr(" · %1 табл.").arg(pgTbls);
+            }
+            if (!pg.titleBlockFields.isEmpty()) {
+                const QString code = pg.titleBlockFields.value(QStringLiteral("code")).toString().trimmed();
+                if (!code.isEmpty()) itemLabel += QStringLiteral(" · ") + code;
+            }
+            mPdfPageList->addItem(itemLabel);
         }
         if (!mPdfResult.pages.isEmpty()) {
             mPdfPageList->setCurrentRow(0);
             onPdfPageRowChanged(0);
         }
+    }
+    if (mPdfToolsStatusLabel) {
+        mPdfToolsStatusLabel->setText(
+            tr("Загружено стр.: %1 из %2 · распознано 2D-таблиц: %3")
+                .arg(mPdfResult.pages.size())
+                .arg(mPdfResult.totalPages)
+                .arg(totalTables));
     }
     return true;
 }
@@ -527,6 +835,306 @@ int AiOfficeStudioWidget::currentPdfPageIndex() const
 QString AiOfficeStudioWidget::pdfPageText() const
 {
     return mPdfPageTextView ? mPdfPageTextView->toPlainText() : QString();
+}
+
+QJsonObject AiOfficeStudioWidget::currentPdfTitleBlockFields() const
+{
+    const int idx = currentPdfPageIndex();
+    if (idx < 0 || idx >= mPdfResult.pages.size()) return {};
+    return mPdfResult.pages.at(idx).titleBlockFields;
+}
+
+int AiOfficeStudioWidget::currentPdfStructuredTableCount() const
+{
+    const int idx = currentPdfPageIndex();
+    if (idx < 0 || idx >= mPdfResult.pages.size()) return 0;
+    return mPdfResult.pages.at(idx).structuredTables.size();
+}
+
+bool AiOfficeStudioWidget::exportPdfTablesToExcel(const QString &outXlsxPath, QString *errOut)
+{
+    const QString outPath = outXlsxPath.trimmed();
+    if (outPath.isEmpty()) {
+        const QString err = tr("Не указан путь выходного файла .xlsx.");
+        if (errOut) *errOut = err;
+        return false;
+    }
+    if (mPdfResult.pages.isEmpty()) {
+        const QString err = tr("Сначала загрузите PDF-документ.");
+        if (errOut) *errOut = err;
+        return false;
+    }
+
+    QJsonArray sheetsSpec;
+    QSet<QString> usedSheetNames;
+    for (const AiPdfPageContent &pg : mPdfResult.pages) {
+        const QString sheetTitleBase = pg.titleBlockFields.value(QStringLiteral("title")).toString().trimmed();
+        if (!pg.structuredTables.isEmpty()) {
+            for (int ti = 0; ti < pg.structuredTables.size(); ++ti) {
+                const QJsonObject tbl = pg.structuredTables.at(ti).toObject();
+                const QJsonArray rawRows = tbl.value(QStringLiteral("rows")).toArray();
+                const QJsonArray cols = tbl.value(QStringLiteral("columns")).toArray();
+                const int headerIdx = tbl.value(QStringLiteral("header_row_index")).toInt(-1);
+
+                QJsonArray headers;
+                for (const QJsonValue &cv : cols) {
+                    if (cv.isObject()) {
+                        headers.append(cv.toObject().value(QStringLiteral("header")).toString());
+                    } else {
+                        headers.append(cv.toString());
+                    }
+                }
+                int dataStart = 0;
+                if (headers.isEmpty() && !rawRows.isEmpty()) {
+                    const QJsonArray firstRow = rawRows.at(0).toArray();
+                    for (const QJsonValue &cell : firstRow) headers.append(cell.toString());
+                    dataStart = 1;
+                }
+
+                QJsonArray dataRows;
+                for (int ri = dataStart; ri < rawRows.size(); ++ri) {
+                    if (ri == headerIdx) continue;
+                    dataRows.append(rawRows.at(ri).toArray());
+                }
+                if (headers.isEmpty() && dataRows.isEmpty()) continue;
+
+                QJsonObject sh;
+                sh.insert(QStringLiteral("name"),
+                          sanitizeExcelSheetName(QStringLiteral("Стр%1_Т%2").arg(pg.pageNumber).arg(ti + 1), usedSheetNames));
+                sh.insert(QStringLiteral("title"),
+                          sheetTitleBase.isEmpty()
+                              ? tr("Страница %1 — Таблица %2").arg(pg.pageNumber).arg(ti + 1)
+                              : QStringLiteral("%1 (стр. %2, табл. %3)").arg(sheetTitleBase).arg(pg.pageNumber).arg(ti + 1));
+                sh.insert(QStringLiteral("headers"), headers);
+                sh.insert(QStringLiteral("rows"), dataRows);
+                sheetsSpec.append(sh);
+            }
+        } else if (!pg.tableRows.isEmpty()) {
+            QJsonArray headers;
+            QJsonArray dataRows;
+            for (int ri = 0; ri < pg.tableRows.size(); ++ri) {
+                const QJsonArray row = pg.tableRows.at(ri).toArray();
+                if (ri == 0) headers = row;
+                else dataRows.append(row);
+            }
+            if (!headers.isEmpty() || !dataRows.isEmpty()) {
+                QJsonObject sh;
+                sh.insert(QStringLiteral("name"),
+                          sanitizeExcelSheetName(QStringLiteral("Стр%1").arg(pg.pageNumber), usedSheetNames));
+                sh.insert(QStringLiteral("title"), tr("Страница %1 — Таблица").arg(pg.pageNumber));
+                sh.insert(QStringLiteral("headers"), headers);
+                sh.insert(QStringLiteral("rows"), dataRows);
+                sheetsSpec.append(sh);
+            }
+        }
+    }
+
+    if (sheetsSpec.isEmpty()) {
+        const QString err = tr("В загруженном PDF не найдено структурированных таблиц для экспорта в Excel.");
+        if (errOut) *errOut = err;
+        if (mPdfToolsStatusLabel) mPdfToolsStatusLabel->setText(err);
+        return false;
+    }
+
+    const QJsonObject res = AiExcelProEngine::buildExcelPro(QJsonObject{
+        {QStringLiteral("output_path"), outPath},
+        {QStringLiteral("sheets"), sheetsSpec}
+    });
+    if (!res.value(QStringLiteral("ok")).toBool()) {
+        const QString err = res.value(QStringLiteral("error")).toString(tr("Не удалось создать .xlsx"));
+        if (errOut) *errOut = err;
+        if (mPdfToolsStatusLabel) mPdfToolsStatusLabel->setText(tr("Ошибка экспорта XLSX: %1").arg(err));
+        return false;
+    }
+    const QString writtenPath = res.value(QStringLiteral("result")).toObject().value(QStringLiteral("output_path")).toString(outPath);
+    if (mPdfToolsStatusLabel) {
+        mPdfToolsStatusLabel->setText(
+            tr("✓ Экспортировано таблиц (%1 лист.) → %2").arg(sheetsSpec.size()).arg(QFileInfo(writtenPath).fileName()));
+    }
+    return QFileInfo::exists(writtenPath);
+}
+
+bool AiOfficeStudioWidget::comparePdfRevisions(const QString &oldPdf,
+                                               const QString &newPdf,
+                                               const QString &outDiffPdf,
+                                               AiPdfDiffResult *resOut,
+                                               QString *errOut)
+{
+    AiPdfDiffRequest req;
+    req.oldPdfPath = oldPdf.trimmed();
+    req.newPdfPath = newPdf.trimmed();
+    req.outputDiffPdf = outDiffPdf.trimmed();
+    req.includeImages = true;
+    req.maxImages = 12;
+    req.overwriteOutput = true;
+
+    AiPdfDiffResult res;
+    const bool ok = AiPdfVisualDiffEngine::comparePdf(req, res) && res.ok;
+    if (resOut) *resOut = res;
+    if (!ok) {
+        const QString err = res.error.isEmpty() ? tr("Не удалось сравнить ревизии PDF.") : res.error;
+        if (errOut) *errOut = err;
+        if (mPdfDiffDetailsView) mPdfDiffDetailsView->setPlainText(tr("Ошибка Redline-Diff: %1").arg(err));
+        if (mPdfToolsStatusLabel) mPdfToolsStatusLabel->setText(tr("Ошибка Redline-Diff: %1").arg(err));
+        return false;
+    }
+
+    mPdfDiffResult = res;
+    mPdfDiffPageIndices.clear();
+    mPdfDiffImages.clear();
+    mPdfCurrentRedlineImage = QImage();
+
+    if (mPdfDiffOldEdit) mPdfDiffOldEdit->setText(req.oldPdfPath);
+    if (mPdfDiffNewEdit) mPdfDiffNewEdit->setText(req.newPdfPath);
+    if (mPdfDiffOutEdit && !req.outputDiffPdf.isEmpty()) mPdfDiffOutEdit->setText(req.outputDiffPdf);
+
+    // Pair changed pages with Redline images (prefer outputDiffPdf 1-to-1 pages; else rank-matched visionImages)
+    QList<int> changedIndices;
+    for (int i = 0; i < res.pages.size(); ++i) {
+        if (res.pages.at(i).status != QLatin1String("unchanged")) {
+            changedIndices.append(i);
+        }
+    }
+
+    QHash<int, QImage> imageByPageIdx;
+    if (!res.outputDiffPdf.isEmpty() && QFileInfo::exists(res.outputDiffPdf)) {
+        for (int k = 0; k < changedIndices.size(); ++k) {
+            const QImage rendered = renderPdfPageImage(res.outputDiffPdf, k, 1100);
+            if (!rendered.isNull()) {
+                imageByPageIdx.insert(changedIndices.at(k), rendered);
+            }
+        }
+    }
+    if (imageByPageIdx.isEmpty() && !res.visionImages.isEmpty()) {
+        // Reproduce AiPdfVisualDiffEngine ranking order to map visionImages back to changed pages
+        QList<int> rankedOrder = changedIndices;
+        std::stable_sort(rankedOrder.begin(), rankedOrder.end(), [&](int ia, int ib) {
+            const auto &a = res.pages.at(ia);
+            const auto &b = res.pages.at(ib);
+            const double wa = (a.status == QLatin1String("changed")) ? (1.0 + a.changedPixelRatio) : 0.5;
+            const double wb = (b.status == QLatin1String("changed")) ? (1.0 + b.changedPixelRatio) : 0.5;
+            return wa > wb;
+        });
+        for (int k = 0; k < res.visionImages.size() && k < rankedOrder.size(); ++k) {
+            const QImage decoded = decodePngDataUrl(res.visionImages.at(k).toString());
+            if (!decoded.isNull()) {
+                imageByPageIdx.insert(rankedOrder.at(k), decoded);
+            }
+        }
+    }
+
+    if (mPdfDiffList) {
+        mPdfDiffList->blockSignals(true);
+        mPdfDiffList->clear();
+        for (int idx : changedIndices) {
+            const AiPdfPageDiff &pd = res.pages.at(idx);
+            mPdfDiffPageIndices.append(idx);
+            mPdfDiffImages.append(imageByPageIdx.value(idx));
+            const QString pairLabel = QStringLiteral("%1 → %2")
+                                          .arg(pd.oldPage > 0 ? QString::number(pd.oldPage) : QStringLiteral("—"),
+                                               pd.newPage > 0 ? QString::number(pd.newPage) : QStringLiteral("—"));
+            QString itemText = tr("Лист %1 [%2] · обл.: %3 · Δ %4%")
+                                   .arg(pairLabel, pd.status)
+                                   .arg(pd.regions.size())
+                                   .arg(QString::number(pd.changedPixelRatio * 100.0, 'f', 2));
+            if (!pd.sheetCode.isEmpty()) {
+                itemText += QStringLiteral(" · ") + pd.sheetCode;
+            }
+            mPdfDiffList->addItem(itemText);
+        }
+        mPdfDiffList->blockSignals(false);
+    }
+
+    if (!mPdfDiffPageIndices.isEmpty()) {
+        if (mPdfDiffList) mPdfDiffList->setCurrentRow(0);
+        onPdfDiffRowChanged(0);
+    } else {
+        if (mPdfRedlinePreviewLabel) {
+            mPdfRedlinePreviewLabel->setPixmap(QPixmap());
+            mPdfRedlinePreviewLabel->setText(tr("✓ Ревизии PDF идентичны — визуальных отличий не обнаружено."));
+        }
+        if (mPdfDiffDetailsView) {
+            mPdfDiffDetailsView->setPlainText(
+                tr("Сравнение ревизий PDF завершено: листов %1 → %2, изменений не обнаружено (identical=true).")
+                    .arg(res.oldPageCount)
+                    .arg(res.newPageCount));
+        }
+    }
+
+    if (mPdfDetailTabs) {
+        mPdfDetailTabs->setCurrentIndex(3);
+    }
+    if (mPdfToolsStatusLabel) {
+        mPdfToolsStatusLabel->setText(
+            res.identical
+                ? tr("✓ Redline-Diff: ревизии PDF идентичны (%1 стр.).").arg(res.newPageCount)
+                : tr("⇄ Redline-Diff: изменено листов — %1 из %2%3")
+                      .arg(changedIndices.size())
+                      .arg(qMax(res.oldPageCount, res.newPageCount))
+                      .arg(res.outputDiffPdf.isEmpty() ? QString() : QStringLiteral(" · ") + QFileInfo(res.outputDiffPdf).fileName()));
+    }
+    return true;
+}
+
+bool AiOfficeStudioWidget::convertPdfPageToDxf(const QString &pdfPath,
+                                               int pageNum,
+                                               double scaleDenom,
+                                               const QString &outDxfPath,
+                                               AiPdfVectorPage *pageOut,
+                                               QString *errOut)
+{
+    const QString src = pdfPath.trimmed();
+    const QString dst = outDxfPath.trimmed();
+    if (src.isEmpty() || dst.isEmpty() || pageNum < 1 || scaleDenom <= 0.0) {
+        const QString err = tr("Некорректные параметры конвертации PDF → DXF (путь, номер страницы >= 1 и масштаб > 0).");
+        if (errOut) *errOut = err;
+        if (mPdfToolsStatusLabel) mPdfToolsStatusLabel->setText(err);
+        return false;
+    }
+
+    AiPdfVectorRequest req;
+    req.pdfPath = src;
+    req.pageNumber = pageNum;
+    req.drawingScale = scaleDenom;
+    req.includeText = true;
+
+    AiPdfVectorPage vecPage;
+    if (!AiPdfVectorExtractor::extractPage(req, vecPage) || !vecPage.ok) {
+        const QString err = vecPage.error.isEmpty() ? tr("Не удалось извлечь векторную геометрию из PDF.") : vecPage.error;
+        if (pageOut) *pageOut = vecPage;
+        if (errOut) *errOut = err;
+        if (mPdfToolsStatusLabel) mPdfToolsStatusLabel->setText(tr("Ошибка PDF → DXF: %1").arg(err));
+        return false;
+    }
+
+    QString writeErr;
+    if (!AiPdfVectorExtractor::writeDxf(vecPage, dst, /*allowOverwrite=*/true, &writeErr)) {
+        if (pageOut) *pageOut = vecPage;
+        if (errOut) *errOut = writeErr;
+        if (mPdfToolsStatusLabel) mPdfToolsStatusLabel->setText(tr("Ошибка записи DXF: %1").arg(writeErr));
+        return false;
+    }
+
+    if (pageOut) *pageOut = vecPage;
+    if (mPdfToolsStatusLabel) {
+        mPdfToolsStatusLabel->setText(
+            tr("✓ Стр. %1 → %2 (примитивов: %3, масштаб 1:%4)")
+                .arg(pageNum)
+                .arg(QFileInfo(dst).fileName())
+                .arg(vecPage.entities.size())
+                .arg(QString::number(scaleDenom, 'g', 6)));
+    }
+    return QFileInfo::exists(dst);
+}
+
+int AiOfficeStudioWidget::pdfDiffChangedSheetCount() const
+{
+    return mPdfDiffPageIndices.size();
+}
+
+QString AiOfficeStudioWidget::pdfDiffSummaryText() const
+{
+    return mPdfDiffDetailsView ? mPdfDiffDetailsView->toPlainText() : QString();
 }
 
 void AiOfficeStudioWidget::onPdfReadClicked()
@@ -557,22 +1165,213 @@ void AiOfficeStudioWidget::onPdfPageRowChanged(int row)
     if (row < 0 || row >= mPdfResult.pages.size()) {
         if (mPdfPageLabel) mPdfPageLabel->setText(tr("Страница: —"));
         if (mPdfPageTextView) mPdfPageTextView->clear();
+        if (mPdfPreviewImageLabel) mPdfPreviewImageLabel->setPixmap(QPixmap());
+        if (mPdfTitleBlockTable) mPdfTitleBlockTable->setRowCount(0);
+        if (mPdfTableSelector) mPdfTableSelector->clear();
+        if (mPdfTablesWidget) {
+            mPdfTablesWidget->setRowCount(0);
+            mPdfTablesWidget->setColumnCount(0);
+        }
+        mPdfCurrentPageImage = QImage();
         return;
     }
     const AiPdfPageContent &pg = mPdfResult.pages.at(row);
     if (mPdfPageLabel) {
         mPdfPageLabel->setText(
-            tr("Страница %1 из %2 (поворот: %3°, тип: %4, фрагментов: %5)")
+            tr("Страница %1 из %2 (поворот: %3°, тип: %4, фрагментов: %5, таблиц: %6)")
                 .arg(pg.pageNumber)
                 .arg(mPdfResult.totalPages)
                 .arg(pg.rotationDegrees)
                 .arg(pg.contentKind)
-                .arg(pg.fragments.size()));
+                .arg(pg.fragments.size())
+                .arg(pg.structuredTables.size()));
     }
     if (mPdfPrevBtn) mPdfPrevBtn->setEnabled(row > 0);
     if (mPdfNextBtn) mPdfNextBtn->setEnabled(row + 1 < mPdfResult.pages.size());
     if (mPdfPageTextView) {
         mPdfPageTextView->setPlainText(pg.combinedText);
+    }
+    renderCurrentPdfPagePreview(pg.pageNumber);
+    populatePdfTitleBlockAndTables(pg);
+}
+
+void AiOfficeStudioWidget::onPdfTableSelectionChanged(int index)
+{
+    if (!mPdfTablesWidget) return;
+    mPdfTablesWidget->clear();
+    const int pageIdx = currentPdfPageIndex();
+    if (pageIdx < 0 || pageIdx >= mPdfResult.pages.size() || index < 0) {
+        mPdfTablesWidget->setRowCount(0);
+        mPdfTablesWidget->setColumnCount(0);
+        return;
+    }
+    const AiPdfPageContent &pg = mPdfResult.pages.at(pageIdx);
+    QStringList headers;
+    QList<QStringList> rows;
+
+    if (index < pg.structuredTables.size()) {
+        const QJsonObject tbl = pg.structuredTables.at(index).toObject();
+        const int headerIdx = tbl.value(QStringLiteral("header_row_index")).toInt(-1);
+        for (const QJsonValue &cv : tbl.value(QStringLiteral("columns")).toArray()) {
+            headers << (cv.isObject() ? cv.toObject().value(QStringLiteral("header")).toString() : cv.toString());
+        }
+        const QJsonArray rawRows = tbl.value(QStringLiteral("rows")).toArray();
+        for (int ri = 0; ri < rawRows.size(); ++ri) {
+            if (ri == headerIdx) continue;
+            QStringList rList;
+            for (const QJsonValue &cell : rawRows.at(ri).toArray()) rList << cell.toString();
+            rows.append(rList);
+        }
+    } else if (index == 0 && !pg.tableRows.isEmpty()) {
+        for (int ri = 0; ri < pg.tableRows.size(); ++ri) {
+            QStringList rList;
+            for (const QJsonValue &cell : pg.tableRows.at(ri).toArray()) rList << cell.toString();
+            if (ri == 0) headers = rList;
+            else rows.append(rList);
+        }
+    }
+
+    int colCount = headers.size();
+    for (const QStringList &r : rows) colCount = qMax(colCount, r.size());
+    if (colCount == 0) {
+        mPdfTablesWidget->setRowCount(0);
+        mPdfTablesWidget->setColumnCount(0);
+        return;
+    }
+    while (headers.size() < colCount) {
+        headers << tr("Кол. %1").arg(headers.size() + 1);
+    }
+
+    mPdfTablesWidget->setColumnCount(colCount);
+    mPdfTablesWidget->setHorizontalHeaderLabels(headers);
+    mPdfTablesWidget->setRowCount(rows.size());
+    for (int r = 0; r < rows.size(); ++r) {
+        const QStringList &vals = rows.at(r);
+        for (int c = 0; c < vals.size(); ++c) {
+            mPdfTablesWidget->setItem(r, c, new QTableWidgetItem(vals.at(c)));
+        }
+    }
+    mPdfTablesWidget->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+    mPdfTablesWidget->resizeColumnsToContents();
+}
+
+void AiOfficeStudioWidget::onPdfExportTablesClicked()
+{
+    const QString suggested = mPdfResult.filePath.isEmpty()
+        ? QStringLiteral("pdf_tables.xlsx")
+        : QFileInfo(mPdfResult.filePath).completeBaseName() + QStringLiteral("_tables.xlsx");
+    const QString outPath = QFileDialog::getSaveFileName(this, tr("Экспорт таблиц PDF в Excel"), suggested, tr("Excel (*.xlsx)"));
+    if (outPath.isEmpty()) return;
+    QString err;
+    if (!exportPdfTablesToExcel(outPath, &err)) {
+        QMessageBox::warning(this, tr("Экспорт таблиц PDF"), err);
+    }
+}
+
+void AiOfficeStudioWidget::onPdfConvertToDxfClicked()
+{
+    const QString pdfPath = mPdfPathEdit ? mPdfPathEdit->text().trimmed() : mPdfResult.filePath;
+    if (pdfPath.isEmpty()) {
+        QMessageBox::warning(this, tr("Вектор PDF → DXF"), tr("Сначала выберите файл PDF."));
+        return;
+    }
+    const int idx = currentPdfPageIndex();
+    const int pageNum = (idx >= 0 && idx < mPdfResult.pages.size()) ? mPdfResult.pages.at(idx).pageNumber : 1;
+    double scale = 100.0;
+    const QString scaleText = mPdfDxfScaleEdit ? mPdfDxfScaleEdit->text().trimmed() : QStringLiteral("1:100");
+    if (!AiPdfVectorExtractor::parseDrawingScale(scaleText, scale) || scale <= 0.0) {
+        QMessageBox::warning(this, tr("Вектор PDF → DXF"), tr("Некорректный масштаб: «%1» (укажите, например, 1:100).").arg(scaleText));
+        return;
+    }
+    const QString suggested = QFileInfo(pdfPath).completeBaseName() + QStringLiteral("_p%1.dxf").arg(pageNum);
+    const QString outDxf = QFileDialog::getSaveFileName(this, tr("Сохранить DXF"), suggested, tr("AutoCAD DXF (*.dxf)"));
+    if (outDxf.isEmpty()) return;
+    QString err;
+    if (!convertPdfPageToDxf(pdfPath, pageNum, scale, outDxf, nullptr, &err)) {
+        QMessageBox::warning(this, tr("Вектор PDF → DXF"), err);
+    }
+}
+
+void AiOfficeStudioWidget::onPdfCompareRevisionsClicked()
+{
+    const QString oldP = mPdfDiffOldEdit ? mPdfDiffOldEdit->text().trimmed() : QString();
+    const QString newP = mPdfDiffNewEdit ? mPdfDiffNewEdit->text().trimmed() : QString();
+    const QString outP = mPdfDiffOutEdit ? mPdfDiffOutEdit->text().trimmed() : QString();
+    QString err;
+    if (!comparePdfRevisions(oldP, newP, outP, nullptr, &err)) {
+        QMessageBox::warning(this, tr("Redline-Diff PDF"), err);
+    }
+}
+
+void AiOfficeStudioWidget::onPdfDiffRowChanged(int row)
+{
+    if (row < 0 || row >= mPdfDiffPageIndices.size()) {
+        mPdfCurrentRedlineImage = QImage();
+        if (mPdfRedlinePreviewLabel) mPdfRedlinePreviewLabel->setPixmap(QPixmap());
+        if (mPdfDiffDetailsView) mPdfDiffDetailsView->clear();
+        return;
+    }
+    const int pageIdx = mPdfDiffPageIndices.at(row);
+    const AiPdfPageDiff &pd = mPdfDiffResult.pages.at(pageIdx);
+    mPdfCurrentRedlineImage = (row < mPdfDiffImages.size()) ? mPdfDiffImages.at(row) : QImage();
+
+    if (mPdfRedlinePreviewLabel) {
+        if (!mPdfCurrentRedlineImage.isNull()) {
+            mPdfRedlinePreviewLabel->setText(QString());
+            mPdfRedlinePreviewLabel->setPixmap(
+                QPixmap::fromImage(mPdfCurrentRedlineImage).scaled(680, 420, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        } else {
+            mPdfRedlinePreviewLabel->setPixmap(QPixmap());
+            mPdfRedlinePreviewLabel->setText(tr("Redline-изображение недоступно для данного листа."));
+        }
+    }
+
+    if (mPdfDiffDetailsView) {
+        QStringList lines;
+        lines << tr("Лист: %1 → %2 | Статус: %3 | Шифр: %4 | Сопоставление: %5")
+                     .arg(pd.oldPage > 0 ? QString::number(pd.oldPage) : QStringLiteral("—"),
+                          pd.newPage > 0 ? QString::number(pd.newPage) : QStringLiteral("—"),
+                          pd.status,
+                          pd.sheetCode.isEmpty() ? QStringLiteral("—") : pd.sheetCode,
+                          pd.matchedBy.isEmpty() ? QStringLiteral("—") : pd.matchedBy);
+        lines << tr("Сходство: %1% | Изменённых пикселей: %2% | Областей: %3 (всего %4)")
+                     .arg(QString::number(pd.similarity * 100.0, 'f', 2),
+                          QString::number(pd.changedPixelRatio * 100.0, 'f', 2))
+                     .arg(pd.regions.size())
+                     .arg(pd.regionsTotal);
+        if (!pd.regions.isEmpty()) {
+            lines << QString();
+            lines << tr("--- Изменённые области (Redline #N) ---");
+            for (const AiPdfDiffRegion &r : pd.regions) {
+                lines << tr("  #%1 [%2] x=%3 мм, y=%4 мм, %5×%6 мм (Δ %7%)")
+                             .arg(r.number)
+                             .arg(r.kind)
+                             .arg(QString::number(r.rectMm.x(), 'f', 1),
+                                  QString::number(r.rectMm.y(), 'f', 1),
+                                  QString::number(r.rectMm.width(), 'f', 1),
+                                  QString::number(r.rectMm.height(), 'f', 1),
+                                  QString::number(r.changedPixelRatio * 100.0, 'f', 2));
+            }
+        }
+        if (!pd.removedText.isEmpty() || !pd.addedText.isEmpty()) {
+            lines << QString();
+            lines << tr("--- Текстовые изменения ---");
+            for (const QString &t : pd.removedText) lines << QStringLiteral("  − ") + t;
+            for (const QString &t : pd.addedText) lines << QStringLiteral("  + ") + t;
+        }
+        if (!pd.tableChanges.isEmpty()) {
+            lines << QString();
+            lines << tr("--- Изменения в таблицах (%1) ---").arg(pd.tableChanges.size());
+            for (const QJsonValue &tv : pd.tableChanges) {
+                const QJsonObject o = tv.toObject();
+                lines << QStringLiteral("  • [%1 / %2]: «%3» → «%4»")
+                             .arg(o.value(QStringLiteral("row_key")).toString(),
+                                  o.value(QStringLiteral("column")).toString(),
+                                  o.value(QStringLiteral("old")).toString(),
+                                  o.value(QStringLiteral("new")).toString());
+            }
+        }
+        mPdfDiffDetailsView->setPlainText(lines.join(QLatin1Char('\n')));
     }
 }
 
