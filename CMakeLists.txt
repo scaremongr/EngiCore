@@ -330,6 +330,7 @@ if(AICORE_BUILD_UI)
         src/ui/AiChangeRegisterWidget.h
         src/ui/AiChatDockWidget.h
         src/ui/AiChatSessionPane.h
+        src/ui/AiChatSessionPaneInternal.h
         src/ui/AiDialogTheme.h
         src/ui/AiDrawingMarkupCanvas.h
         src/ui/AiDrawingMarkupDialog.h
@@ -354,6 +355,9 @@ if(AICORE_BUILD_UI)
         src/ui/AiChangeRegisterWidget.cpp
         src/ui/AiChatDockWidget.cpp
         src/ui/AiChatSessionPane.cpp
+        src/ui/AiChatSessionPaneArtifacts.cpp
+        src/ui/AiChatSessionPaneRunner.cpp
+        src/ui/AiChatSessionPaneStaging.cpp
         src/ui/AiDialogTheme.cpp
         src/ui/AiDrawingMarkupCanvas.cpp
         src/ui/AiDrawingMarkupDialog.cpp
