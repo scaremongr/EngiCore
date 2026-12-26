@@ -11,6 +11,7 @@ using ACadSharp.Entities.ProxyGraphics;
 using ACadSharp.IO;
 using ACadSharp.Objects;
 using ACadSharp.Tables;
+using ACadSharp.Types.Units;
 using UglyToad.PdfPig;
 using AiDwgCore.Audit;
 using AiDwgCore.Builder;
@@ -219,6 +220,12 @@ namespace AiDwgCore.Tests
             passed.Add("hardening_04_pdf_underlay_real_content_and_ole2_frame");
             RunHardening05MLeaderFieldsAndTableFormulasTests(dir, Assert);
             passed.Add("hardening_05_mleader_block_rich_spline_and_table_formulas");
+            RunS301AutoZoomTopIssuesTests(dir, Assert);
+            passed.Add("s3_01_top_issues_bbox_space_handles_and_audit_deep");
+            RunS302DynamicBlocksAndGeodeticPrecisionTests(dir, Assert);
+            passed.Add("s3_02_dynamic_blocks_and_geodetic_double_precision");
+            RunS303InsUnitsReconciliationAndProxyDiagnosticsTests(dir, Assert);
+            passed.Add("s3_03_insunits_auto_scale_and_proxy_diagnostics");
 
             // 1. Exact Bulge Circle Area & Length + OBB + RTree2D
             {
@@ -10738,6 +10745,434 @@ END-ISO-10303-21;
                 var off = unres[0]["suggested_offset"] as JArray;
                 Assert(off != null && off.Count == 2 && (Math.Abs((double)off[0]) > 0.1 || Math.Abs((double)off[1]) > 0.1),
                     "W3-11 expected non-zero suggested_offset, got: " + unres[0]);
+            }
+        }
+
+        private static void RunS301AutoZoomTopIssuesTests(string dir, Action<bool, string> Assert)
+        {
+            // S3-01: A1 sheet with deliberate text-on-line & text-on-text collisions -> top_issues[] MUST guarantee
+            // exact bbox:[minX,minY,maxX,maxY], layout, space, handles in both quality_report and audit_deep.
+            string s301Dwg = Path.Combine(dir, "s301_a1_collisions.dwg");
+            var buildRes = DwgBuilder.BuildDrawing(new JObject
+            {
+                ["op"] = "build_drawing",
+                ["output_path"] = s301Dwg,
+                ["scale"] = "1:100",
+                ["auto_resolve_overlaps"] = false,
+                ["gost_sheet"] = new JObject
+                {
+                    ["format"] = "A1",
+                    ["orientation"] = "landscape",
+                    ["layout_name"] = "Лист_А1",
+                    ["scale"] = "1:100"
+                },
+                ["layers"] = new JArray
+                {
+                    new JObject { ["name"] = "АР_Стены", ["color"] = 7, ["lineweight"] = 0.35 },
+                    new JObject { ["name"] = "АР_Тексты", ["color"] = 7, ["lineweight"] = 0.18 }
+                },
+                ["entities"] = new JArray
+                {
+                    new JObject { ["type"] = "rect", ["layer"] = "АР_Стены", ["p1"] = new JArray(0, 0), ["p2"] = new JArray(24000, 14000) },
+                    new JObject { ["type"] = "line", ["layer"] = "АР_Стены", ["p1"] = new JArray(0, 7000), ["p2"] = new JArray(24000, 7000) },
+                    // Text crossed directly by wall line y=7000
+                    new JObject { ["type"] = "text", ["layer"] = "АР_Тексты", ["pos"] = new JArray(4000, 6900), ["height"] = 250, ["text"] = "НАЕЗД_НА_СТЕНУ" },
+                    // Two overlapping texts far from the first collision
+                    new JObject { ["type"] = "text", ["layer"] = "АР_Тексты", ["pos"] = new JArray(16000, 3000), ["height"] = 250, ["text"] = "ПОДПИСЬ_ОДИН" },
+                    new JObject { ["type"] = "text", ["layer"] = "АР_Тексты", ["pos"] = new JArray(16050, 3020), ["height"] = 250, ["text"] = "ПОДПИСЬ_ДВА" }
+                }
+            });
+
+            var qr = buildRes["quality_report"] as JObject;
+            Assert(qr != null, "S3-01 build_drawing missing quality_report");
+            var topIssues = qr["top_issues"] as JArray;
+            Assert(topIssues != null && topIssues.Count >= 2, $"S3-01 expected >= 2 top_issues, got: {qr}");
+
+            bool sawCrossing = false, sawOverlap = false;
+            foreach (JObject iss in topIssues)
+            {
+                string kind = iss.Value<string>("kind") ?? "";
+                string lay = iss.Value<string>("layout") ?? "";
+                string space = iss.Value<string>("space") ?? "";
+                var bb = iss["bbox"] as JArray;
+                var hdls = iss["handles"] as JArray;
+                Assert(!string.IsNullOrEmpty(lay), $"S3-01 top_issue missing layout: {iss}");
+                Assert(space == "model" || space == "paper", $"S3-01 top_issue invalid space '{space}': {iss}");
+                Assert(bb != null && bb.Count == 4 &&
+                       !double.IsNaN(bb[0].Value<double>()) && !double.IsInfinity(bb[0].Value<double>()) &&
+                       bb[2].Value<double>() >= bb[0].Value<double>() && bb[3].Value<double>() >= bb[1].Value<double>(),
+                    $"S3-01 top_issue missing valid bbox: {iss}");
+                Assert(hdls != null && hdls.Count >= 1, $"S3-01 top_issue missing handles: {iss}");
+                if (kind == "geometry_text_crossing")
+                {
+                    sawCrossing = true;
+                    Assert(hdls.Count >= 2, $"S3-01 geometry_text_crossing should report text + crossing line handles: {iss}");
+                }
+                if (kind == "text_overlap") sawOverlap = true;
+            }
+            Assert(sawCrossing && sawOverlap, $"S3-01 expected both geometry_text_crossing and text_overlap in top_issues: {topIssues}");
+
+            // audit_deep must also emit quality_report and top_issues with bbox/layout/space/handles
+            var deepRes = Audit.DwgDeepAuditor.AuditDeep(new JObject { ["file_path"] = s301Dwg });
+            var deepTop = deepRes["top_issues"] as JArray;
+            Assert(deepRes["quality_report"] is JObject && deepTop != null && deepTop.Count >= 2,
+                $"S3-01 audit_deep missing quality_report/top_issues: {deepRes}");
+            foreach (JObject iss in deepTop)
+            {
+                var bb = iss["bbox"] as JArray;
+                Assert(bb != null && bb.Count == 4 &&
+                       !string.IsNullOrEmpty(iss.Value<string>("layout")) &&
+                       !string.IsNullOrEmpty(iss.Value<string>("space")) &&
+                       iss["handles"] is JArray,
+                    $"S3-01 audit_deep top_issue missing required fields: {iss}");
+            }
+        }
+
+        private static void RunS302DynamicBlocksAndGeodeticPrecisionTests(string dir, Action<bool, string> Assert)
+        {
+            // (A) AutoCAD Dynamic Blocks (*U...) resolution via XData AcDbBlockRepBTag (1005) & ExtensionDictionary AcDbBlockRepresentation
+            {
+                string dynDwg = Path.Combine(dir, "s302_dynamic_blocks.dwg");
+                var doc = new CadDocument(ACadVersion.AC1032);
+                var archLyr = GostStandards.EnsureLayer(doc, "АР_Двери", 7, 0.25);
+                var elecLyr = GostStandards.EnsureLayer(doc, "ЭОМ_Щиты", 3, 0.25);
+
+                // Master dynamic block definitions
+                var masterDoor = new BlockRecord("Дверь_ДГ");
+                masterDoor.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(900, 0, 0)) { Layer = archLyr });
+                doc.BlockRecords.Add(masterDoor);
+
+                var masterBreaker = new BlockRecord("QF_Breaker");
+                masterBreaker.Entities.Add(new Circle(new XYZ(0, 0, 0), 120) { Layer = elecLyr });
+                doc.BlockRecords.Add(masterBreaker);
+
+                // Anonymous *U101 linked to masterDoor via XData "AcDbBlockRepBTag" (handle 1005)
+                var anonDoor = new BlockRecord("*U101");
+                anonDoor.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(1000, 0, 0)) { Layer = archLyr });
+                doc.BlockRecords.Add(anonDoor);
+                var repApp = new AppId("AcDbBlockRepBTag");
+                if (!doc.AppIds.Contains("AcDbBlockRepBTag")) doc.AppIds.Add(repApp);
+                else repApp = doc.AppIds["AcDbBlockRepBTag"];
+                var xdDoor = new ACadSharp.XData.ExtendedData();
+                xdDoor.Records.Add(new ACadSharp.XData.ExtendedDataHandle(masterDoor.Handle));
+                anonDoor.ExtendedData.Add(repApp, xdDoor);
+
+                // Anonymous *U202 linked to masterBreaker via ExtensionDictionary "AcDbBlockRepresentation" XRecord
+                var anonBreaker = new BlockRecord("*U202");
+                anonBreaker.Entities.Add(new Circle(new XYZ(0, 0, 0), 150) { Layer = elecLyr });
+                doc.BlockRecords.Add(anonBreaker);
+                var xdict = anonBreaker.CreateExtendedDictionary();
+                var xr = new XRecord("AcDbBlockRepresentation");
+                xr.CreateEntry(340, masterBreaker);
+                xdict.Add("AcDbBlockRepresentation", xr);
+
+                // Unlinked anonymous *U999 -> must safely fall back to "*U999"
+                var anonPlain = new BlockRecord("*U999");
+                anonPlain.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(100, 0, 0)));
+                doc.BlockRecords.Add(anonPlain);
+
+                var insDoor1 = new Insert(anonDoor) { InsertPoint = new XYZ(1000, 1000, 0), Layer = archLyr };
+                var insDoor2 = new Insert(anonDoor) { InsertPoint = new XYZ(3000, 1000, 0), Layer = archLyr };
+                var insBreaker = new Insert(anonBreaker) { InsertPoint = new XYZ(5000, 2000, 0), Layer = elecLyr };
+                var insPlain = new Insert(anonPlain) { InsertPoint = new XYZ(7000, 2000, 0) };
+                doc.ModelSpace.Entities.Add(insDoor1);
+                doc.ModelSpace.Entities.Add(insDoor2);
+                doc.ModelSpace.Entities.Add(insBreaker);
+                doc.ModelSpace.Entities.Add(insPlain);
+
+                // Direct in-memory checks
+                Assert(DwgHelpers.ResolveEffectiveBlockName(insDoor1) == "Дверь_ДГ",
+                    $"S3-02 XData AcDbBlockRepBTag resolve failed: '{DwgHelpers.ResolveEffectiveBlockName(insDoor1)}'");
+                Assert(DwgHelpers.ResolveEffectiveBlockName(insBreaker) == "QF_Breaker",
+                    $"S3-02 ExtensionDictionary AcDbBlockRepresentation resolve failed: '{DwgHelpers.ResolveEffectiveBlockName(insBreaker)}'");
+                Assert(DwgHelpers.ResolveEffectiveBlockName(insPlain) == "*U999",
+                    $"S3-02 unlinked *U999 must fallback safely: '{DwgHelpers.ResolveEffectiveBlockName(insPlain)}'");
+
+                // Roundtrip through DWG on disk and verify DwgInspector, BoqTakeoffEngine, DwgDataExtractor
+                DwgWriter.Write(dynDwg, doc);
+
+                var inspBlocks = DwgInspector.InspectBlockInserts(new JObject { ["file_path"] = dynDwg, ["view"] = "full" });
+                var bArr = inspBlocks["blocks"] as JArray;
+                var biArr = inspBlocks["block_inserts"] as JArray;
+                Assert(bArr != null && bArr.Count >= 2, $"S3-02 InspectBlocks missing resolved dynamic blocks: {inspBlocks}");
+                var doorGrp = bArr.OfType<JObject>().FirstOrDefault(b => b.Value<string>("effective_block_name") == "Дверь_ДГ");
+                var brkGrp = bArr.OfType<JObject>().FirstOrDefault(b => b.Value<string>("effective_block_name") == "QF_Breaker");
+                Assert(doorGrp != null && doorGrp.Value<int>("count") == 2,
+                    $"S3-02 expected Дверь_ДГ count=2 in blocks[]: {bArr}");
+                Assert(brkGrp != null && brkGrp.Value<int>("count") == 1,
+                    $"S3-02 expected QF_Breaker count=1 in blocks[]: {bArr}");
+                Assert(biArr != null && biArr.OfType<JObject>().Any(i => i.Value<string>("effective_block_name") == "Дверь_ДГ" && i.Value<string>("raw_block_name") == "*U101"),
+                    $"S3-02 expected raw_block_name=*U101 & effective_block_name=Дверь_ДГ in block_inserts[]: {biArr}");
+
+                var boq = BoqTakeoffEngine.ExtractBoqTakeoff(new JObject { ["file_path"] = dynDwg });
+                var boqItems = boq["equipment"] as JArray ?? boq["items"] as JArray ?? new JArray();
+                bool boqHasDoor = boqItems.OfType<JObject>().Any(x => (x.Value<string>("block_name") ?? "").Contains("Дверь_ДГ") && x.Value<int>("quantity") == 2);
+                bool boqHasBrk = boqItems.OfType<JObject>().Any(x => (x.Value<string>("block_name") ?? "").Contains("QF_Breaker") && x.Value<int>("quantity") == 1);
+                Assert(boqHasDoor && boqHasBrk, $"S3-02 BOQ takeoff failed to resolve dynamic blocks: {boq}");
+
+                var ext = DwgDataExtractor.Extract(new JObject
+                {
+                    ["file_path"] = dynDwg,
+                    ["block_names"] = new JArray("Дверь_ДГ", "QF_*"),
+                    ["fields"] = new JArray("handle", "block_name", "effective_block_name", "raw_block_name")
+                });
+                var extRows = ext["rows"] as JArray;
+                Assert(extRows != null && extRows.Count == 3, $"S3-02 DwgDataExtractor expected 3 dynamic block rows: {ext}");
+            }
+
+            // (B) Geodetic coordinates (> 10^9): circle R=300mm + polyline + text at (2.5e9, 5.4e9) vs (0, 0)
+            {
+                string BuildGeodeticDwg(string fileName, double ox, double oy)
+                {
+                    string p = Path.Combine(dir, fileName);
+                    var d = new CadDocument(ACadVersion.AC1032);
+                    var lyr = GostStandards.EnsureLayer(d, "ГП_Сеть", 7, 0.35);
+                    d.ModelSpace.Entities.Add(new Circle(new XYZ(ox, oy, 0), 300.0) { Layer = lyr });
+                    var poly = new LwPolyline { Layer = lyr, IsClosed = true };
+                    for (int k = 0; k < 8; k++)
+                    {
+                        double ang = k * Math.PI / 4.0;
+                        poly.Vertices.Add(new LwPolyline.Vertex(new XY(ox + 220.0 * Math.Cos(ang), oy + 220.0 * Math.Sin(ang))));
+                    }
+                    d.ModelSpace.Entities.Add(poly);
+                    d.ModelSpace.Entities.Add(new TextEntity("ГЕОДЕЗИЯ_300")
+                    {
+                        InsertPoint = new XYZ(ox - 120.0, oy - 35.0, 0),
+                        Height = 40.0,
+                        Layer = lyr
+                    });
+                    DwgWriter.Write(p, d);
+                    return p;
+                }
+
+                double gx = 2_500_000_000.0, gy = 5_400_000_000.0;
+                string originDwg = BuildGeodeticDwg("s302_origin.dwg", 0.0, 0.0);
+                string geoDwg = BuildGeodeticDwg("s302_geodetic.dwg", gx, gy);
+
+                // 1. PNG comparison (SkiaCanvas with double camera origin shift)
+                string originPng = Path.Combine(dir, "s302_origin.png");
+                string geoPng = Path.Combine(dir, "s302_geodetic.png");
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = originDwg, ["layout"] = "Model", ["output_path"] = originPng,
+                    ["bbox"] = new JArray(-400.0, -400.0, 400.0, 400.0),
+                    ["show_grid"] = false, ["show_handles"] = false, ["max_px"] = 800
+                });
+                DwgRenderer.RenderRegion(new JObject
+                {
+                    ["file_path"] = geoDwg, ["layout"] = "Model", ["output_path"] = geoPng,
+                    ["bbox"] = new JArray(gx - 400.0, gy - 400.0, gx + 400.0, gy + 400.0),
+                    ["show_grid"] = false, ["show_handles"] = false, ["max_px"] = 800
+                });
+                Assert(File.Exists(originPng) && File.Exists(geoPng), "S3-02 PNG renders missing");
+
+                using (var bmpA = SkiaSharp.SKBitmap.Decode(originPng))
+                using (var bmpB = SkiaSharp.SKBitmap.Decode(geoPng))
+                {
+                    Assert(bmpA != null && bmpB != null && bmpA.Width == bmpB.Width && bmpA.Height == bmpB.Height,
+                        "S3-02 PNG bitmap dimensions mismatch");
+                    long diffPixels = 0;
+                    long nonWhitePixels = 0;
+                    int total = 0;
+                    // Skip top 40px header watermark bar which prints the world coordinate range
+                    for (int y = 40; y < bmpA.Height; y++)
+                    {
+                        for (int x = 0; x < bmpA.Width; x++)
+                        {
+                            total++;
+                            var ca = bmpA.GetPixel(x, y);
+                            var cb = bmpB.GetPixel(x, y);
+                            if (ca.Red < 245 || ca.Green < 245 || ca.Blue < 245) nonWhitePixels++;
+                            if (Math.Abs(ca.Red - cb.Red) > 2 || Math.Abs(ca.Green - cb.Green) > 2 || Math.Abs(ca.Blue - cb.Blue) > 2)
+                                diffPixels++;
+                        }
+                    }
+                    double matchRatio = 1.0 - (double)diffPixels / Math.Max(1, total);
+                    Assert(nonWhitePixels > 500, $"S3-02 origin PNG unexpectedly blank ({nonWhitePixels} ink px)");
+                    Assert(matchRatio >= 0.9999, $"S3-02 geodetic PNG drifted from origin PNG! matchRatio={matchRatio:0.00000}, diffPixels={diffPixels}/{total}");
+                }
+
+                // 2. PDF vector export comparison (PdfVectorCanvas with double camera origin shift)
+                string originPdf = Path.Combine(dir, "s302_origin.pdf");
+                string geoPdf = Path.Combine(dir, "s302_geodetic.pdf");
+                DwgRenderer.ExportVector(new JObject { ["file_path"] = originDwg, ["output_path"] = originPdf, ["format"] = "pdf", ["layout"] = "Model" });
+                DwgRenderer.ExportVector(new JObject { ["file_path"] = geoDwg, ["output_path"] = geoPdf, ["format"] = "pdf", ["layout"] = "Model" });
+                Assert(File.Exists(originPdf) && File.Exists(geoPdf), "S3-02 PDF exports missing");
+
+                var pdfCmp = Diff.PdfVisualComparer.Compare(new JObject
+                {
+                    ["reference_pdf"] = originPdf,
+                    ["actual_pdf"] = geoPdf,
+                    ["page"] = 1,
+                    ["render_width_px"] = 800
+                });
+                double pdfSsim = pdfCmp["summary"]?.Value<double>("min_ssim") ?? 0.0;
+                double pdfDriftMm = pdfCmp["summary"]?.Value<double>("max_bbox_drift_mm") ?? 999.0;
+                Assert(pdfSsim >= 0.999 && pdfDriftMm <= 0.05, $"S3-02 geodetic PDF SSIM/drift failed vs origin PDF: {pdfCmp}");
+
+                // 3. SVG vector export comparison (SvgVectorCanvas with double camera origin shift)
+                string originSvg = Path.Combine(dir, "s302_origin.svg");
+                string geoSvg = Path.Combine(dir, "s302_geodetic.svg");
+                DwgRenderer.ExportVector(new JObject { ["file_path"] = originDwg, ["output_path"] = originSvg, ["format"] = "svg", ["layout"] = "Model" });
+                DwgRenderer.ExportVector(new JObject { ["file_path"] = geoDwg, ["output_path"] = geoSvg, ["format"] = "svg", ["layout"] = "Model" });
+                Assert(File.Exists(originSvg) && File.Exists(geoSvg), "S3-02 SVG exports missing");
+                Assert(File.ReadAllText(originSvg) == File.ReadAllText(geoSvg),
+                    "S3-02 geodetic SVG coordinates should match origin SVG identically");
+            }
+        }
+
+        private static void RunS303InsUnitsReconciliationAndProxyDiagnosticsTests(string dir, Action<bool, string> Assert)
+        {
+            // 1. INSUNITS conversion factor matrix (mm <-> m <-> cm <-> in <-> ft, plus Unitless warning)
+            Assert(Math.Abs(XrefContext.GetInsUnitsConversionFactor(UnitsType.Millimeters, UnitsType.Meters) - 0.001) < 1e-9, "S3-03 mm->m");
+            Assert(Math.Abs(XrefContext.GetInsUnitsConversionFactor(UnitsType.Meters, UnitsType.Millimeters) - 1000.0) < 1e-6, "S3-03 m->mm");
+            Assert(Math.Abs(XrefContext.GetInsUnitsConversionFactor(UnitsType.Centimeters, UnitsType.Meters) - 0.01) < 1e-9, "S3-03 cm->m");
+            Assert(Math.Abs(XrefContext.GetInsUnitsConversionFactor(UnitsType.Inches, UnitsType.Millimeters) - 25.4) < 1e-9, "S3-03 in->mm");
+            Assert(Math.Abs(XrefContext.GetInsUnitsConversionFactor(UnitsType.Feet, UnitsType.Millimeters) - 304.8) < 1e-9, "S3-03 ft->mm");
+            double uFac = XrefContext.GetInsUnitsConversionFactor(UnitsType.Unitless, UnitsType.Meters, out string uWarn);
+            Assert(Math.Abs(uFac - 1.0) < 1e-9 && !string.IsNullOrEmpty(uWarn), $"S3-03 Unitless->Meters should keep 1.0 with warning, got {uFac}, warn='{uWarn}'");
+
+            // 2. Building in Millimeters (10200 x 9000) overlaid on Site Plan in Meters (10.2 x 9.0) via XRef & ProjectCoordinator
+            string bldgMmPath = Path.Combine(dir, "s303_building_mm.dwg");
+            {
+                var docMm = new CadDocument(ACadVersion.AC1032);
+                docMm.Header.InsUnits = UnitsType.Millimeters;
+                var wallLyr = GostStandards.EnsureLayer(docMm, "АР_Стены", 7, 0.35);
+                var perim = new LwPolyline { Layer = wallLyr, IsClosed = true };
+                perim.Vertices.Add(new LwPolyline.Vertex(new XY(0, 0)));
+                perim.Vertices.Add(new LwPolyline.Vertex(new XY(10200, 0)));
+                perim.Vertices.Add(new LwPolyline.Vertex(new XY(10200, 9000)));
+                perim.Vertices.Add(new LwPolyline.Vertex(new XY(0, 9000)));
+                docMm.ModelSpace.Entities.Add(perim);
+                // Interior shear wall at X=5100 mm (= 5.1 m)
+                docMm.ModelSpace.Entities.Add(new Line(new XYZ(5100, 0, 0), new XYZ(5100, 9000, 0)) { Layer = wallLyr });
+                DwgWriter.Write(bldgMmPath, docMm);
+            }
+
+            string siteMPath = Path.Combine(dir, "s303_site_m.dwg");
+            {
+                var docM = new CadDocument(ACadVersion.AC1032);
+                docM.Header.InsUnits = UnitsType.Meters;
+                var gpLyr = GostStandards.EnsureLayer(docM, "ГП_Сети", 1, 0.35);
+                var siteRect = new LwPolyline { Layer = gpLyr, IsClosed = true };
+                siteRect.Vertices.Add(new LwPolyline.Vertex(new XY(0, 0)));
+                siteRect.Vertices.Add(new LwPolyline.Vertex(new XY(10.2, 0)));
+                siteRect.Vertices.Add(new LwPolyline.Vertex(new XY(10.2, 9.0)));
+                siteRect.Vertices.Add(new LwPolyline.Vertex(new XY(0, 9.0)));
+                docM.ModelSpace.Entities.Add(siteRect);
+                // Utility pipe crossing at Y=4.5 m -> must intersect building wall at (5.1, 4.5)!
+                docM.ModelSpace.Entities.Add(new Line(new XYZ(0, 4.5, 0), new XYZ(10.2, 4.5, 0)) { Layer = gpLyr });
+
+                // Attach building DWG as XRef with 1:1 insert scale (relying on INSUNITS auto-scale = 0.001!)
+                var xBr = new BlockRecord("BLDG_MM");
+                xBr.Flags = BlockTypeFlags.XRef;
+                xBr.BlockEntity.XRefPath = "s303_building_mm.dwg";
+                docM.BlockRecords.Add(xBr);
+                docM.ModelSpace.Entities.Add(new Insert(xBr) { InsertPoint = XYZ.Zero, XScale = 1.0, YScale = 1.0, ZScale = 1.0, Layer = gpLyr });
+                DwgWriter.Write(siteMPath, docM);
+            }
+
+            // 2a. DwgInspector reports applied_unit_scale = 0.001 on XRef
+            var inspRes = DwgInspector.Inspect(new JObject { ["file_path"] = siteMPath });
+            var xrefsArr = inspRes["xrefs"] as JArray;
+            Assert(xrefsArr != null && xrefsArr.Count == 1, $"S3-03 inspect xrefs missing: {inspRes}");
+            var x0 = xrefsArr[0] as JObject;
+            Assert(x0 != null && Math.Abs(x0.Value<double>("applied_unit_scale") - 0.001) < 1e-6 &&
+                   x0.Value<string>("xref_units") == "Millimeters" && x0.Value<string>("host_units") == "Meters",
+                $"S3-03 expected applied_unit_scale=0.001 (Millimeters->Meters), got: {x0}");
+
+            // 2b. SpatialIndexer with expandXrefs transforms XRef building bounds into exact [0..10.2, 0..9.0]
+            using (var xctx = XrefResolver.BeginScope(siteMPath, new JObject { ["auto_unit_scale"] = true }))
+            {
+                var siteLoaded = DwgHelpers.LoadDocumentFromDisk(siteMPath, null);
+                var modelSlice = DwgHelpers.GetLayouts(siteLoaded).First(l => !l.IsPaperSpace);
+                SpatialIndexer.BuildIndex(modelSlice, expandBlocks: true, extractSegments: true, out var items, expandXrefs: true);
+                var xrefItems = items.Where(it => !string.IsNullOrEmpty(it.XrefName)).ToList();
+                Assert(xrefItems.Count >= 2, $"S3-03 expected >= 2 expanded XRef items, got {xrefItems.Count}");
+                var xBounds = Box2D.Empty;
+                foreach (var xi in xrefItems) xBounds.Include(xi.WorldBounds);
+                Assert(Math.Abs(xBounds.MinX) < 1e-3 && Math.Abs(xBounds.MinY) < 1e-3 &&
+                       Math.Abs(xBounds.MaxX - 10.2) < 1e-3 && Math.Abs(xBounds.MaxY - 9.0) < 1e-3,
+                    $"S3-03 XRef building bounds should match site [0..10.2, 0..9.0], got [{xBounds.MinX:F3},{xBounds.MinY:F3}..{xBounds.MaxX:F3},{xBounds.MaxY:F3}]");
+            }
+
+            // 2c. ProjectCoordinator overlays Meters site plan + Millimeters building & detects exact clash at (5.1, 4.5)
+            var coordRes = ProjectCoordinator.CoordinateDrawings(new JObject
+            {
+                ["drawings"] = new JArray
+                {
+                    new JObject { ["discipline"] = "ГП_Метры", ["file_path"] = siteMPath, ["is_underlay"] = false },
+                    new JObject { ["discipline"] = "КР_Миллиметры", ["file_path"] = bldgMmPath, ["is_underlay"] = false }
+                },
+                ["auto_unit_scale"] = true,
+                ["render_composite_png"] = false,
+                ["render_top_clashes"] = 0
+            });
+            Assert(coordRes.Value<string>("base_units") == "Meters" && coordRes.Value<bool>("auto_unit_scale"),
+                $"S3-03 ProjectCoordinator base_units/auto_unit_scale mismatch: {coordRes}");
+            var discs = coordRes["disciplines"] as JArray;
+            Assert(discs != null && discs.Count == 2, $"S3-03 expected 2 disciplines: {coordRes}");
+            var dMm = discs[1] as JObject;
+            Assert(dMm != null && Math.Abs(dMm.Value<double>("applied_unit_scale") - 0.001) < 1e-6,
+                $"S3-03 expected applied_unit_scale=0.001 on mm discipline: {dMm}");
+            var dMmBounds = dMm["bounds"] as JArray;
+            Assert(dMmBounds != null && dMmBounds.Count == 4 &&
+                   Math.Abs(dMmBounds[2].Value<double>() - 10.2) < 1e-3 &&
+                   Math.Abs(dMmBounds[3].Value<double>() - 9.0) < 1e-3,
+                $"S3-03 mm discipline bounds not aligned to site [0..10.2, 0..9.0]: {dMm}");
+            var clashes = coordRes["clashes"] as JArray;
+            Assert(clashes != null && clashes.Count >= 1, $"S3-03 expected clash between site pipe (y=4.5m) & building wall (x=5100mm=5.1m): {coordRes}");
+            bool hitExact = clashes.OfType<JObject>().Any(c =>
+            {
+                var pt = c["point"] as JArray;
+                return pt != null && pt.Count >= 2 &&
+                       Math.Abs(pt[0].Value<double>() - 5.1) < 0.15 &&
+                       Math.Abs(pt[1].Value<double>() - 4.5) < 0.15;
+            });
+            Assert(hitExact, $"S3-03 expected clash near (5.1, 4.5), got: {clashes}");
+
+            // Opt-out auto_unit_scale=false leaves scale at 1.0
+            var coordNoScale = ProjectCoordinator.CoordinateDrawings(new JObject
+            {
+                ["drawings"] = new JArray
+                {
+                    new JObject { ["discipline"] = "ГП_Метры", ["file_path"] = siteMPath, ["is_underlay"] = false },
+                    new JObject { ["discipline"] = "КР_Миллиметры", ["file_path"] = bldgMmPath, ["is_underlay"] = false }
+                },
+                ["auto_unit_scale"] = false,
+                ["render_composite_png"] = false,
+                ["render_top_clashes"] = 0
+            });
+            Assert(Math.Abs(((JObject)coordNoScale["disciplines"][1]).Value<double>("applied_unit_scale") - 1.0) < 1e-6,
+                $"S3-03 auto_unit_scale=false should keep 1.0: {coordNoScale}");
+
+            // 3. Proxy diagnostics: PROXYGRAPHICS vs empty proxies breakdown in DetectProxies / inspect_dwg / audit_dwg
+            {
+                var proxyDoc = new CadDocument(ACadVersion.AC1032);
+                var peWithGfx = new ProxyEntity();
+                peWithGfx.ProxyGeometries.Add(new ProxyCircle { Center = new XYZ(50, 50, 0), Radius = 25.0 });
+                var peEmpty = new ProxyEntity();
+                proxyDoc.ModelSpace.Entities.Add(peWithGfx);
+                proxyDoc.ModelSpace.Entities.Add(peEmpty);
+
+                var pRep = DwgHelpers.DetectProxies(proxyDoc);
+                Assert(pRep.HasProxies && pRep.ProxyEntityCount == 2 &&
+                       pRep.ProxiesWithGraphicsCount == 1 && pRep.EmptyProxiesCount == 1 &&
+                       Math.Abs(pRep.ProxyGraphicsRatio - 0.5) < 1e-6,
+                    $"S3-03 proxy graphics ratio expected 1/2=0.5, got withGfx={pRep.ProxiesWithGraphicsCount}, empty={pRep.EmptyProxiesCount}, ratio={pRep.ProxyGraphicsRatio}");
+                var pJson = pRep.ToSummaryJson();
+                Assert(pJson["proxy_classes"] is JArray pc && pc.Count >= 1 &&
+                       pJson["proxy_class_details"] is JArray pcd && pcd.Count >= 1 &&
+                       Math.Abs(pJson.Value<double>("proxy_graphics_ratio") - 0.5) < 1e-3,
+                    $"S3-03 proxy summary JSON invalid: {pJson}");
+
+                // Verify inspect_dwg & audit_dwg expose proxy_summary on a real file (clean site DWG has 0 proxies, ratio=1.0)
+                Assert(inspRes["proxy_summary"] is JObject && !inspRes.Value<bool>("has_proxies"),
+                    $"S3-03 inspect_dwg missing proxy_summary: {inspRes}");
+                var audRes = DwgAuditor.Audit(new JObject { ["file_path"] = siteMPath });
+                Assert(audRes["proxy_summary"] is JObject && audRes["proxy_classes"] is JArray &&
+                       audRes.Value<int>("proxies_with_graphics_count") == 0 && audRes.Value<int>("empty_proxies_count") == 0,
+                    $"S3-03 audit_dwg missing proxy_summary fields: {audRes}");
             }
         }
     }

@@ -91,15 +91,19 @@ namespace AiDwgCore.Audit
             var oversizedTextSamples = new List<string>();
             var orphanRoomSamples = new List<string>();
             var dimStyleScales = new List<double>();
-            var issues = new List<(int rank, string kind, string severity, string layout, List<string> handles, Box2D bbox, string summary, string fixHint)>();
+            var issues = new List<(int rank, string kind, string severity, string layout, string space, List<string> handles, Box2D bbox, string summary, string fixHint)>();
 
-            void AddIssue(string kind, string severity, string layout, IEnumerable<string> handles, Box2D bbox, string summary, string fixHint)
+            void AddIssue(string kind, string severity, string layout, IEnumerable<string> handles, Box2D bbox, string summary, string fixHint, string spaceOverride = null)
             {
                 int rank = severity == "critical" ? 0 : (severity == "high" ? 1 : (severity == "medium" ? 2 : 3));
                 var hList = handles != null
                     ? handles.Where(h => !string.IsNullOrWhiteSpace(h) && h != "0").Distinct(StringComparer.OrdinalIgnoreCase).Take(4).ToList()
                     : new List<string>();
-                issues.Add((rank, kind, severity, layout ?? "", hList, bbox, summary ?? "", fixHint ?? ""));
+                string effLayout = string.IsNullOrWhiteSpace(layout) ? "Model" : layout.Trim();
+                string effSpace = !string.IsNullOrWhiteSpace(spaceOverride)
+                    ? spaceOverride.Trim().ToLowerInvariant()
+                    : (effLayout.Equals("Model", StringComparison.OrdinalIgnoreCase) ? "model" : "paper");
+                issues.Add((rank, kind, severity, effLayout, effSpace, hList, bbox, summary ?? "", fixHint ?? ""));
             }
 
             Box2D UnionBoxes(Box2D a, Box2D b)
@@ -439,6 +443,7 @@ namespace AiDwgCore.Audit
                     if (!core.IsValid || core.Width <= 1e-3 * unitsPerMm || core.Height <= 1e-3 * unitsPerMm) continue;
 
                     bool crossed = false;
+                    string crossedByHandle = "";
                     foreach (var hit in segTree.Query(core))
                     {
                         var seg = modelLineSegs[hit.Value];
@@ -448,6 +453,7 @@ namespace AiDwgCore.Audit
                         if (SegmentCrossesBoxInterior(seg.a, seg.b, core, mt.height * 0.20))
                         {
                             crossed = true;
+                            crossedByHandle = seg.handle;
                             break;
                         }
                     }
@@ -460,7 +466,7 @@ namespace AiDwgCore.Audit
                         if (geometryTextCrossings <= 12)
                         {
                             AddIssue("geometry_text_crossing", "medium", "Model",
-                                new[] { mt.handle },
+                                new[] { mt.handle, crossedByHandle },
                                 mt.aabb,
                                 $"Подпись «{snippet}» (#{mt.handle}, слой {mt.layer}) перечеркнута геометрией",
                                 "Сместите подпись (modify_dwg_geometry move) или включите background_mask.");
@@ -912,9 +918,10 @@ namespace AiDwgCore.Audit
                                     tinyTextSamples.Add($"#{mt.handle} ({paperMm:0.0} мм)");
                                 if (tinyPaperTexts <= 4)
                                 {
-                                    AddIssue("tiny_paper_text", "low", lay.Name, new[] { mt.handle }, mt.aabb,
+                                    AddIssue("tiny_paper_text", "low", "Model", new[] { mt.handle }, mt.aabb,
                                         $"Мелкий текст #{mt.handle} ({paperMm:0.0} мм на листе «{lay.Name}»)",
-                                        "Увеличьте высоту текста (height) или укрупните масштаб видового экрана.");
+                                        "Увеличьте высоту текста (height) или укрупните масштаб видового экрана.",
+                                        "model");
                                 }
                             }
                             else if (paperMm > 14.5)
@@ -925,9 +932,10 @@ namespace AiDwgCore.Audit
                                     oversizedTextSamples.Add($"«{sn}» (#{mt.handle}, {paperMm:0.0} мм на листе)");
                                 if (oversizedPaperTexts <= 4)
                                 {
-                                    AddIssue("oversized_paper_text", "medium", lay.Name, new[] { mt.handle }, mt.aabb,
+                                    AddIssue("oversized_paper_text", "medium", "Model", new[] { mt.handle }, mt.aabb,
                                         $"Слишком крупный текст «{sn}» (#{mt.handle}, {paperMm:0.0} мм на листе «{lay.Name}»)",
-                                        "Уменьшите высоту текста или согласуйте scale.");
+                                        "Уменьшите высоту текста или согласуйте scale.",
+                                        "model");
                                 }
                             }
                         }
@@ -1110,23 +1118,41 @@ namespace AiDwgCore.Audit
             var topIssuesArr = new JArray();
             foreach (var iss in issues.OrderBy(i => i.rank).Take(8))
             {
+                var effBox = iss.bbox;
+                bool validBox = effBox.IsValid &&
+                                !double.IsInfinity(effBox.MinX) && !double.IsNaN(effBox.MinX) &&
+                                !double.IsInfinity(effBox.MinY) && !double.IsNaN(effBox.MinY) &&
+                                !double.IsInfinity(effBox.MaxX) && !double.IsNaN(effBox.MaxX) &&
+                                !double.IsInfinity(effBox.MaxY) && !double.IsNaN(effBox.MaxY);
+                if (!validBox && modelBounds.IsValid)
+                {
+                    effBox = modelBounds;
+                    validBox = true;
+                }
+                if (!validBox)
+                {
+                    effBox = new Box2D(0.0, 0.0, 1.0, 1.0);
+                }
+                if (Math.Abs(effBox.MaxX - effBox.MinX) < 1e-6 && Math.Abs(effBox.MaxY - effBox.MinY) < 1e-6)
+                {
+                    effBox = effBox.Inflate(1.0);
+                }
+
                 var io = new JObject
                 {
                     ["kind"] = iss.kind,
                     ["severity"] = iss.severity,
                     ["layout"] = iss.layout,
+                    ["space"] = iss.space,
                     ["handles"] = new JArray(iss.handles),
+                    ["bbox"] = new JArray(
+                        Math.Round(effBox.MinX, 2),
+                        Math.Round(effBox.MinY, 2),
+                        Math.Round(effBox.MaxX, 2),
+                        Math.Round(effBox.MaxY, 2)),
                     ["summary"] = iss.summary,
                     ["fix_hint"] = iss.fixHint
                 };
-                if (iss.bbox.IsValid && !double.IsInfinity(iss.bbox.MinX) && !double.IsNaN(iss.bbox.MinX))
-                {
-                    io["bbox"] = new JArray(
-                        Math.Round(iss.bbox.MinX, 2),
-                        Math.Round(iss.bbox.MinY, 2),
-                        Math.Round(iss.bbox.MaxX, 2),
-                        Math.Round(iss.bbox.MaxY, 2));
-                }
                 topIssuesArr.Add(io);
             }
 

@@ -59,12 +59,37 @@ bool matchGroupRangeExpression(const QString &val, int *spanOut = nullptr)
     return true;
 }
 
+QString resolveEffectiveInsertBlockName(const AiReconcileDwgInsert &ins)
+{
+    const QString eff = ins.effectiveBlockName.trimmed();
+    if (!eff.isEmpty() && !eff.startsWith(QLatin1Char('*'))) {
+        return eff;
+    }
+    const QString attrEff = ins.attributes.value(QStringLiteral("effective_block_name")).toString().trimmed();
+    if (!attrEff.isEmpty() && !attrEff.startsWith(QLatin1Char('*'))) {
+        return attrEff;
+    }
+    const QString attrEffUp = ins.attributes.value(QStringLiteral("EFFECTIVE_BLOCK_NAME")).toString().trimmed();
+    if (!attrEffUp.isEmpty() && !attrEffUp.startsWith(QLatin1Char('*'))) {
+        return attrEffUp;
+    }
+    const QString nm = ins.name.trimmed();
+    if (!nm.isEmpty() && !nm.startsWith(QLatin1Char('*'))) {
+        return nm;
+    }
+    const QString bn = ins.blockName.trimmed();
+    if (!bn.isEmpty() && !bn.startsWith(QLatin1Char('*'))) {
+        return bn;
+    }
+    return !nm.isEmpty() ? nm : bn;
+}
+
 QString resolveInsertSemanticKey(const AiReconcileDwgInsert &ins,
                                  const QSet<QString> &specKeys,
                                  const QHash<QString, QString> &dictMap,
                                  QString *rawAttrKeyUsedOut = nullptr)
 {
-    const QString fallback = ins.name.trimmed().isEmpty() ? ins.blockName.trimmed() : ins.name.trimmed();
+    const QString fallback = resolveEffectiveInsertBlockName(ins);
     // Measured quantities (length/area/volume) carry their explicit semantic name in ins.name / MARK
     static const QStringList kHighPriorityAttrs = {
         QStringLiteral("MARK"), QStringLiteral("МАРКА"),
@@ -227,12 +252,14 @@ QJsonArray buildDwgSourcesJson(const QList<AiReconcileDwgInsert> &inserts)
 {
     QJsonArray arr;
     for (const AiReconcileDwgInsert &ins : inserts) {
+        const QString effName = resolveEffectiveInsertBlockName(ins);
         QJsonObject obj{
             {QStringLiteral("file"), ins.file},
             {QStringLiteral("insert_id"), ins.insertId},
             {QStringLiteral("handle"), ins.handle},
-            {QStringLiteral("name"), ins.name},
-            {QStringLiteral("block_name"), ins.blockName},
+            {QStringLiteral("name"), effName.isEmpty() ? ins.name : effName},
+            {QStringLiteral("block_name"), effName.isEmpty() ? ins.blockName : effName},
+            {QStringLiteral("effective_block_name"), effName},
             {QStringLiteral("layer"), ins.layer},
             {QStringLiteral("layout"), ins.layout},
             {QStringLiteral("space"), ins.space},
@@ -241,6 +268,9 @@ QJsonArray buildDwgSourcesJson(const QList<AiReconcileDwgInsert> &inserts)
             {QStringLiteral("source_kind"), ins.sourceKind},
             {QStringLiteral("multiplier"), ins.groupMultiplier > 0.0 ? ins.groupMultiplier : 1.0}
         };
+        if (!ins.blockName.trimmed().isEmpty() && ins.blockName.trimmed() != effName) {
+            obj.insert(QStringLiteral("raw_block_name"), ins.blockName.trimmed());
+        }
         if (!ins.xrefName.isEmpty()) obj.insert(QStringLiteral("xref_name"), ins.xrefName);
         if (!ins.fileSha256.isEmpty()) obj.insert(QStringLiteral("file_sha256"), ins.fileSha256);
         arr.append(obj);
@@ -516,7 +546,7 @@ AiReconciliationResult AiReconciliationEngine::reconcile(const QList<AiReconcile
     // Track model-space keys per file for optional paper duplicate detection
     QSet<QString> modelKeysPresent;
     for (const AiReconcileDwgInsert &ins : sortedInserts) {
-        const QString bName = ins.name.trimmed().isEmpty() ? ins.blockName.trimmed() : ins.name.trimmed();
+        const QString bName = resolveEffectiveInsertBlockName(ins);
         const QString semName = resolveInsertSemanticKey(ins, specKnownKeys, dictMap);
         const QString rawKey = normalizeKey(semName);
         if (!ins.isPaperSpace && !ins.isXref && !rawKey.isEmpty() && !isIgnoredTechnicalBlock(bName, options.excludeNamePatterns)) {
@@ -530,7 +560,7 @@ AiReconciliationResult AiReconciliationEngine::reconcile(const QList<AiReconcile
     // 2. Filter & aggregate DWG inserts
     QMap<QString, AggregatedDwgGroup> dwgGroups;
     for (const AiReconcileDwgInsert &origIns : sortedInserts) {
-        const QString bName = origIns.name.trimmed().isEmpty() ? origIns.blockName.trimmed() : origIns.name.trimmed();
+        const QString bName = resolveEffectiveInsertBlockName(origIns);
         const QString semName = resolveInsertSemanticKey(origIns, specKnownKeys, dictMap);
         const QString rawKey = normalizeKey(semName);
 

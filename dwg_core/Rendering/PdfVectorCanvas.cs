@@ -1562,6 +1562,10 @@ namespace AiDwgCore.Rendering
         private readonly double _widthPt;
         private readonly double _heightPt;
         private readonly double _scaleToPt;
+        private readonly double _cameraOriginX;
+        private readonly double _cameraOriginY;
+        private readonly double _centerPtX;
+        private readonly double _centerPtY;
         private readonly double _unitsPerMm;
         private readonly StringBuilder _stream = new StringBuilder(32768);
 
@@ -1594,9 +1598,16 @@ namespace AiDwgCore.Rendering
             _heightPt = swapCanvas ? finalW : finalH;
             _unitsPerMm = unitsPerMm > 1e-6 ? unitsPerMm : 1.0;
 
-            double sx = _widthPt / Math.Max(1e-6, viewBounds.Width);
-            double sy = _heightPt / Math.Max(1e-6, viewBounds.Height);
+            double worldW = Math.Max(1e-6, viewBounds.Width);
+            double worldH = Math.Max(1e-6, viewBounds.Height);
+            double sx = _widthPt / worldW;
+            double sy = _heightPt / worldH;
             _scaleToPt = Math.Min(sx, sy);
+            // Double-precision camera origin shift at view center preserves sub-mm accuracy at geodetic coords (> 10^9).
+            _cameraOriginX = viewBounds.MinX + worldW * 0.5;
+            _cameraOriginY = viewBounds.MinY + worldH * 0.5;
+            _centerPtX = _widthPt * 0.5;
+            _centerPtY = _heightPt * 0.5;
 
             if (rot == 90)
             {
@@ -1620,11 +1631,9 @@ namespace AiDwgCore.Rendering
 
         private XY ToPdfPt(XY world)
         {
-            double ox = (_widthPt - _viewBounds.Width * _scaleToPt) * 0.5;
-            double oy = (_heightPt - _viewBounds.Height * _scaleToPt) * 0.5;
-            // PDF coordinate system is Y-up, matching CAD!
-            double x = ox + (world.X - _viewBounds.MinX) * _scaleToPt;
-            double y = oy + (world.Y - _viewBounds.MinY) * _scaleToPt;
+            // PDF coordinate system is Y-up, matching CAD; subtract double camera origin before scaling!
+            double x = _centerPtX + (world.X - _cameraOriginX) * _scaleToPt;
+            double y = _centerPtY + (world.Y - _cameraOriginY) * _scaleToPt;
             return new XY(x, y);
         }
 

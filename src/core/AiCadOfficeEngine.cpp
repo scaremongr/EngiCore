@@ -9591,6 +9591,8 @@ AiMechanical3dAdapterInfo AiCadOfficeEngine::detectMechanical3dCliAdapter(const 
     return info;
 }
 
+#include "engineering/AiStepExchange.h"
+
 QJsonObject AiCadOfficeEngine::inspectOrConvertStepIges(const QJsonObject &args)
 {
     QString mode = args.value(QStringLiteral("mode")).toString(QStringLiteral("inspect")).trimmed().toLower();
@@ -9603,6 +9605,7 @@ QJsonObject AiCadOfficeEngine::inspectOrConvertStepIges(const QJsonObject &args)
         QStringLiteral("convert_to_stl"),
         QStringLiteral("convert_to_obj"),
         QStringLiteral("convert_to_dxf"),
+        QStringLiteral("convert_to_dwg"),
         QStringLiteral("render_preview")
     };
     if (!kSupportedModes.contains(mode)) {
@@ -9618,7 +9621,13 @@ QJsonObject AiCadOfficeEngine::inspectOrConvertStepIges(const QJsonObject &args)
     const AiMechanical3dAdapterInfo adapter = detectMechanical3dCliAdapter(overrideCli, skipDiscovery);
 
     if (mode == QLatin1String("capabilities")) {
-        return makeOk(adapter.toJson());
+        QJsonObject caps = adapter.toJson();
+        caps.insert(QStringLiteral("native_step_engine"), true);
+        caps.insert(QStringLiteral("native_step_modes"), QJsonArray{
+            QStringLiteral("inspect"), QStringLiteral("convert_to_stl"), QStringLiteral("convert_to_obj"),
+            QStringLiteral("convert_to_ifc"), QStringLiteral("convert_to_dwg"), QStringLiteral("render_preview")
+        });
+        return makeOk(caps);
     }
 
     if (AiToolCancellation::isCancelled()) {
@@ -9674,6 +9683,141 @@ QJsonObject AiCadOfficeEngine::inspectOrConvertStepIges(const QJsonObject &args)
     }
 
     if (!adapter.available) {
+        const bool explicitBrokenCli = !overrideCli.isEmpty() &&
+                                       overrideCli.compare(QLatin1String("__none__"), Qt::CaseInsensitive) != 0 &&
+                                       overrideCli.compare(QLatin1String("native"), Qt::CaseInsensitive) != 0;
+        const bool canUseNativeStep = !explicitBrokenCli &&
+                                      (extLow == QLatin1String("step") || extLow == QLatin1String("stp")) &&
+                                      (mode == QLatin1String("inspect") ||
+                                       mode == QLatin1String("convert_to_stl") ||
+                                       mode == QLatin1String("convert_to_obj") ||
+                                       mode == QLatin1String("convert_to_ifc") ||
+                                       mode == QLatin1String("convert_to_dwg") ||
+                                       mode == QLatin1String("render_preview"));
+        if (canUseNativeStep) {
+            QElapsedTimer natTimer;
+            natTimer.start();
+            QJsonObject natObj;
+            QString natErr;
+            if (!AiStepExchange::inspectStepFile(absInputPath, natObj, &natErr)) {
+                return QJsonObject{
+                    {QStringLiteral("ok"), false},
+                    {QStringLiteral("error_code"), QStringLiteral("native_step_parse_failed")},
+                    {QStringLiteral("detected_header_format"), headerFormat},
+                    {QStringLiteral("error"), natErr}
+                };
+            }
+
+            QString natOutPath;
+            if (mode != QLatin1String("inspect")) {
+                natOutPath = args.value(QStringLiteral("output_path")).toString().trimmed();
+                if (natOutPath.isEmpty()) {
+                    QString outExt = QStringLiteral("stl");
+                    if (mode == QLatin1String("convert_to_ifc")) outExt = QStringLiteral("ifc");
+                    else if (mode == QLatin1String("convert_to_obj")) outExt = QStringLiteral("obj");
+                    else if (mode == QLatin1String("convert_to_dwg")) outExt = QStringLiteral("dwg");
+                    else if (mode == QLatin1String("render_preview")) outExt = QStringLiteral("png");
+                    const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
+                    natOutPath = defaultTempDir() + QStringLiteral("step_native_%1.%2").arg(uid, outExt);
+                }
+                const QFileInfo outFi(natOutPath);
+                QDir().mkpath(outFi.absolutePath());
+                natOutPath = outFi.absoluteFilePath();
+
+                AiParametric3dModel stepModel;
+                if (!AiStepExchange::importStep(absInputPath, stepModel, nullptr, &natErr) || stepModel.parts.isEmpty()) {
+                    return QJsonObject{
+                        {QStringLiteral("ok"), false},
+                        {QStringLiteral("error_code"), QStringLiteral("native_step_no_mesh")},
+                        {QStringLiteral("error"), natErr.isEmpty() ? QStringLiteral("STEP файл не содержит фасетной/полигональной геометрии для нативной конвертации.") : natErr}
+                    };
+                }
+
+                bool convOk = false;
+                if (mode == QLatin1String("convert_to_stl")) {
+                    convOk = AiParametric3dEngine::exportAsciiStl(stepModel, natOutPath, &natErr);
+                } else if (mode == QLatin1String("convert_to_obj")) {
+                    convOk = AiParametric3dEngine::exportObj(stepModel, natOutPath, &natErr);
+                } else if (mode == QLatin1String("convert_to_ifc")) {
+                    convOk = AiParametric3dEngine::exportIfc4(stepModel, natOutPath, &natErr);
+                } else if (mode == QLatin1String("convert_to_dwg")) {
+                    const QString tmpIfc = QDir(outFi.absolutePath()).filePath(outFi.completeBaseName() + QStringLiteral("_tmp.ifc"));
+                    if (AiParametric3dEngine::exportIfc4(stepModel, tmpIfc, &natErr)) {
+                        AiIfcSliceOptions slOpts;
+                        slOpts.views = {QStringLiteral("front"), QStringLiteral("top"), QStringLiteral("right")};
+                        slOpts.layoutMode = QStringLiteral("single_sheet");
+                        slOpts.standardsProfile = args.value(QStringLiteral("standards_profile")).toString(QStringLiteral("RU_GOST"));
+                        slOpts.projectName = stepModel.modelName;
+                        if (stepModel.totalMassKg > 0.0) {
+                            const bool isRu = slOpts.standardsProfile.startsWith(QLatin1String("RU_"), Qt::CaseInsensitive);
+                            slOpts.titleBlockMassText = AiMaterialCatalog::formatMassForTitleBlock(stepModel.totalMassKg, isRu);
+                            slOpts.titleBlockMaterial = stepModel.primaryMaterialLabel;
+                            if (isRu) slOpts.titleBlockForm = 1;
+                        }
+                        AiIfcSliceResult slRes;
+                        convOk = AiIfc2dSlicer::sliceIfcToDwg(tmpIfc, natOutPath, slOpts, slRes, false) && slRes.ok;
+                        if (!convOk) natErr = slRes.error;
+                        QFile::remove(tmpIfc);
+                    }
+                } else if (mode == QLatin1String("render_preview")) {
+                    const QString tmpIfc = QDir(outFi.absolutePath()).filePath(outFi.completeBaseName() + QStringLiteral("_tmp.ifc"));
+                    if (AiParametric3dEngine::exportIfc4(stepModel, tmpIfc, &natErr)) {
+                        AiIfc3dRenderOptions rOpts;
+                        const QJsonObject rRes = AiIfc3dScene::renderMultiViewPngs(tmpIfc, outFi.absolutePath(), {QStringLiteral("iso_sw")}, 1024, 768, rOpts);
+                        if (rRes.value(QStringLiteral("ok")).toBool()) {
+                            const QJsonObject rp = rRes.contains(QStringLiteral("result")) ? rRes.value(QStringLiteral("result")).toObject() : rRes;
+                            const QJsonArray vs = rp.value(QStringLiteral("views")).toArray();
+                            if (!vs.isEmpty()) {
+                                const QString produced = vs.first().toObject().value(QStringLiteral("png_path")).toString();
+                                if (!produced.isEmpty() && QFileInfo::exists(produced)) {
+                                    if (produced != natOutPath) {
+                                        QFile::remove(natOutPath);
+                                        QFile::copy(produced, natOutPath);
+                                    }
+                                    convOk = true;
+                                }
+                            }
+                        } else {
+                            natErr = rRes.value(QStringLiteral("error")).toString();
+                        }
+                        QFile::remove(tmpIfc);
+                    }
+                }
+                if (!convOk) {
+                    return QJsonObject{
+                        {QStringLiteral("ok"), false},
+                        {QStringLiteral("error_code"), QStringLiteral("native_step_convert_failed")},
+                        {QStringLiteral("error"), natErr}
+                    };
+                }
+            }
+
+            QJsonObject resOut{
+                {QStringLiteral("mode"), mode},
+                {QStringLiteral("file_path"), absInputPath},
+                {QStringLiteral("detected_header_format"), headerFormat},
+                {QStringLiteral("native_step_engine"), true},
+                {QStringLiteral("elapsed_ms"), natTimer.elapsed()},
+                {QStringLiteral("adapter"), adapter.toJson()},
+                {QStringLiteral("model"), natObj}
+            };
+            if (!natOutPath.isEmpty()) resOut.insert(QStringLiteral("output_path"), natOutPath);
+            for (const QString &k : {QStringLiteral("schema"),
+                                     QStringLiteral("solids_count"),
+                                     QStringLiteral("shells_count"),
+                                     QStringLiteral("parts_count"),
+                                     QStringLiteral("faces_count"),
+                                     QStringLiteral("assembly_relations_count"),
+                                     QStringLiteral("bbox_mm"),
+                                     QStringLiteral("volume_mm3"),
+                                     QStringLiteral("surface_area_mm2"),
+                                     QStringLiteral("mass_properties"),
+                                     QStringLiteral("parts")}) {
+                if (natObj.contains(k)) resOut.insert(k, natObj.value(k));
+            }
+            return makeOk(resOut);
+        }
+
         return QJsonObject{
             {QStringLiteral("ok"), false},
             {QStringLiteral("error_code"), QStringLiteral("adapter_unavailable")},
@@ -9963,7 +10107,7 @@ QJsonObject AiCadOfficeEngine::buildCad3d(const QJsonObject &args)
                     QStringLiteral("loft"), QStringLiteral("revolve"), QStringLiteral("mesh")
                 }},
                 {QStringLiteral("exports"), QJsonArray{
-                    QStringLiteral("ifc"), QStringLiteral("stl"), QStringLiteral("obj"),
+                    QStringLiteral("step"), QStringLiteral("ifc"), QStringLiteral("stl"), QStringLiteral("obj"),
                     QStringLiteral("dwg"), QStringLiteral("png_views")
                 }}
             }},
@@ -10032,7 +10176,11 @@ QJsonObject AiCadOfficeEngine::buildCad3d(const QJsonObject &args)
         renderViews = {QStringLiteral("iso_sw"), QStringLiteral("front"), QStringLiteral("top"), QStringLiteral("right")};
     }
 
-    auto attachSync2dAndRenders = [&](const QString &ifcPath, QStringList &genFiles, QJsonObject &resObj) {
+    auto attachSync2dAndRenders = [&](const QString &ifcPath,
+                                      QStringList &genFiles,
+                                      QJsonObject &resObj,
+                                      double computedMassKg = 0.0,
+                                      const QString &computedMaterial = QString()) {
         if (ifcPath.isEmpty() || !QFileInfo::exists(ifcPath)) return;
 
         if (exportDwg && !dwgViews.isEmpty()) {
@@ -10045,6 +10193,17 @@ QJsonObject AiCadOfficeEngine::buildCad3d(const QJsonObject &args)
             slOpts.requestedScaleDenom = scaleDenom;
             slOpts.projectName = rawName;
             slOpts.projectCode = args.value(QStringLiteral("project_code")).toString().trimmed();
+            if (computedMassKg > 0.0) {
+                const bool isRuGost = slOpts.standardsProfile.startsWith(QLatin1String("RU_"), Qt::CaseInsensitive) ||
+                                      slOpts.standardsProfile.contains(QLatin1String("GOST"), Qt::CaseInsensitive);
+                slOpts.titleBlockMassText = AiMaterialCatalog::formatMassForTitleBlock(computedMassKg, isRuGost);
+                if (isRuGost) {
+                    slOpts.titleBlockForm = 1; // GOST 2.104 Form 1 (ESKD with Mass & Material cells)
+                }
+            }
+            if (!computedMaterial.trimmed().isEmpty()) {
+                slOpts.titleBlockMaterial = computedMaterial.trimmed();
+            }
             if (args.contains(QStringLiteral("include_hidden_lines")) && !args.value(QStringLiteral("include_hidden_lines")).isNull()) {
                 slOpts.hasIncludeHiddenLines = true;
                 slOpts.includeHiddenLines = args.value(QStringLiteral("include_hidden_lines")).toBool(true);
@@ -10126,16 +10285,26 @@ QJsonObject AiCadOfficeEngine::buildCad3d(const QJsonObject &args)
             genFiles.append(objPath);
         }
 
+        QString stepPath;
+        if (exportStep) {
+            stepPath = QDir(outDir).filePath(stem + QStringLiteral(".step"));
+            if (!AiStepExchange::exportStepAp214(model, stepPath, &err)) {
+                return makeError(err);
+            }
+            genFiles.append(stepPath);
+        }
+
         QJsonObject resOut = model.toSummaryJson();
         resOut.insert(QStringLiteral("mode"), mode);
         resOut.insert(QStringLiteral("engine"), QStringLiteral("AiParametric3dEngine (Pure C++20)"));
         resOut.insert(QStringLiteral("output_dir"), QDir::toNativeSeparators(outDir));
         resOut.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(ifcPath));
         resOut.insert(QStringLiteral("ifc_path"), QDir::toNativeSeparators(ifcPath));
+        if (!stepPath.isEmpty()) resOut.insert(QStringLiteral("step_path"), QDir::toNativeSeparators(stepPath));
         if (!stlPath.isEmpty()) resOut.insert(QStringLiteral("stl_path"), QDir::toNativeSeparators(stlPath));
         if (!objPath.isEmpty()) resOut.insert(QStringLiteral("obj_path"), QDir::toNativeSeparators(objPath));
 
-        attachSync2dAndRenders(ifcPath, genFiles, resOut);
+        attachSync2dAndRenders(ifcPath, genFiles, resOut, model.totalMassKg, model.primaryMaterialLabel);
 
         QJsonArray gfArr;
         for (const QString &f : genFiles) gfArr.append(QDir::toNativeSeparators(f));

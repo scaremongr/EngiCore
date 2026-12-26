@@ -27,6 +27,10 @@ namespace AiDwgCore.Core
         public CadDocument Document;
         public int ModelEntitiesCount;
         public double UnitFactorToHost = 1.0;
+        public double AppliedUnitScale = 1.0;
+        public UnitsType XrefUnits = UnitsType.Unitless;
+        public UnitsType HostUnits = UnitsType.Unitless;
+        public string UnitWarning;
     }
 
     /// <summary>
@@ -47,6 +51,7 @@ namespace AiDwgCore.Core
         public string HostFilePath { get; }
         public double DefaultFade { get; }
         public bool ResolveXrefs { get; }
+        public bool AutoUnitScale { get; }
         public FileBoundaryGuard BoundaryGuard { get; }
         public List<ResolvedXrefRecord> AllRecords { get; } = new List<ResolvedXrefRecord>();
 
@@ -57,6 +62,7 @@ namespace AiDwgCore.Core
         {
             HostFilePath = string.IsNullOrWhiteSpace(hostFilePath) ? "" : Path.GetFullPath(hostFilePath);
             ResolveXrefs = resolveOverride ?? (req?.Value<bool?>("resolve_xrefs") ?? true);
+            AutoUnitScale = req?.Value<bool?>("auto_unit_scale") ?? true;
             DefaultFade = Math.Max(0.0, Math.Min(0.88, req?.Value<double?>("xref_fade") ?? 0.55));
             BoundaryGuard = FileBoundaryGuard.FromRequest(req);
 
@@ -186,8 +192,12 @@ namespace AiDwgCore.Core
                 var xdoc = DwgHelpers.LoadDocument(fullPath, warnings);
                 rec.Document = xdoc;
                 rec.ModelEntitiesCount = xdoc?.ModelSpace?.Entities?.Count ?? 0;
-                rec.UnitFactorToHost = ComputeUnitConversionFactor(xdoc?.Header?.InsUnits ?? UnitsType.Unitless,
-                                                                   hostDoc?.Header?.InsUnits ?? UnitsType.Unitless);
+                rec.XrefUnits = xdoc?.Header?.InsUnits ?? UnitsType.Unitless;
+                rec.HostUnits = hostDoc?.Header?.InsUnits ?? UnitsType.Unitless;
+                double computedFactor = GetInsUnitsConversionFactor(rec.XrefUnits, rec.HostUnits, out string unitWarn);
+                rec.UnitWarning = unitWarn;
+                rec.UnitFactorToHost = AutoUnitScale ? computedFactor : 1.0;
+                rec.AppliedUnitScale = rec.UnitFactorToHost;
                 rec.Status = "resolved";
             }
             catch (Exception ex)
@@ -333,7 +343,7 @@ namespace AiDwgCore.Core
             var arr = new JArray();
             foreach (var r in AllRecords)
             {
-                arr.Add(new JObject
+                var item = new JObject
                 {
                     ["block_name"] = r.BlockName,
                     ["raw_path"] = r.RawPath,
@@ -342,17 +352,34 @@ namespace AiDwgCore.Core
                     ["is_overlay"] = r.IsOverlay,
                     ["is_unloaded"] = r.IsUnloaded,
                     ["entities_count"] = r.ModelEntitiesCount,
+                    ["xref_units"] = r.XrefUnits.ToString(),
+                    ["host_units"] = r.HostUnits.ToString(),
                     ["unit_factor"] = Math.Round(r.UnitFactorToHost, 6),
+                    ["applied_unit_scale"] = Math.Round(r.AppliedUnitScale, 6),
                     ["error"] = r.Error ?? ""
-                });
+                };
+                if (!string.IsNullOrEmpty(r.UnitWarning))
+                    item["unit_warning"] = r.UnitWarning;
+                arr.Add(item);
             }
             return arr;
         }
 
-        internal static double ComputeUnitConversionFactor(UnitsType xrefUnits, UnitsType hostUnits)
+        internal static double GetInsUnitsConversionFactor(UnitsType childUnits, UnitsType hostUnits)
         {
-            if (xrefUnits == UnitsType.Unitless || hostUnits == UnitsType.Unitless || xrefUnits == hostUnits)
+            return GetInsUnitsConversionFactor(childUnits, hostUnits, out _);
+        }
+
+        internal static double GetInsUnitsConversionFactor(UnitsType childUnits, UnitsType hostUnits, out string warning)
+        {
+            warning = null;
+            if (childUnits == hostUnits)
                 return 1.0;
+            if (childUnits == UnitsType.Unitless || hostUnits == UnitsType.Unitless)
+            {
+                warning = $"INSUNITS mismatch with Unitless (child={childUnits}, host={hostUnits}): kept applied_unit_scale=1.0 without distortion — verify drawing units or specify explicit scale.";
+                return 1.0;
+            }
 
             double ToMeters(UnitsType u)
             {
@@ -365,14 +392,25 @@ namespace AiDwgCore.Core
                     case UnitsType.Kilometers: return 1000.0;
                     case UnitsType.Inches: return 0.0254;
                     case UnitsType.Feet: return 0.3048;
+                    case UnitsType.Yards: return 0.9144;
+                    case UnitsType.Miles: return 1609.344;
                     default: return 0.0;
                 }
             }
 
-            double xm = ToMeters(xrefUnits);
+            double xm = ToMeters(childUnits);
             double hm = ToMeters(hostUnits);
-            if (xm <= 0 || hm <= 0) return 1.0;
+            if (xm <= 0 || hm <= 0)
+            {
+                warning = $"Unsupported INSUNITS pair (child={childUnits}, host={hostUnits}): kept applied_unit_scale=1.0.";
+                return 1.0;
+            }
             return xm / hm;
+        }
+
+        internal static double ComputeUnitConversionFactor(UnitsType xrefUnits, UnitsType hostUnits)
+        {
+            return GetInsUnitsConversionFactor(xrefUnits, hostUnits, out _);
         }
     }
 
@@ -392,6 +430,14 @@ namespace AiDwgCore.Core
             return br.Flags.HasFlag(BlockTypeFlags.XRef) ||
                    br.Flags.HasFlag(BlockTypeFlags.XRefOverlay) ||
                    !string.IsNullOrWhiteSpace(br.BlockEntity?.XRefPath);
+        }
+
+        public static Xform2D ApplyUnitScale(Xform2D baseXf, double unitScale)
+        {
+            if (double.IsNaN(unitScale) || double.IsInfinity(unitScale) || unitScale <= 0.0 ||
+                Math.Abs(unitScale - 1.0) <= 1e-9)
+                return baseXf;
+            return Xform2D.Multiply(baseXf, new Xform2D { M11 = unitScale, M22 = unitScale });
         }
 
         private sealed class HostXrefLayerOverrideCache

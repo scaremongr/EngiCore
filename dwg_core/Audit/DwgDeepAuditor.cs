@@ -68,8 +68,9 @@ namespace AiDwgCore.Audit
             int infoCount = baseResult.Value<int>("info_count");
 
             var perRuleEmitted = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var deepTopIssues = new List<(int rank, JObject issueObj)>();
 
-            void AddDeepIssue(string severity, string rule, string layout, string layer, string handle, string detail, Box2D? zoomBox = null)
+            void AddDeepIssue(string severity, string rule, string layout, string layer, string handle, string detail, Box2D? zoomBox = null, IEnumerable<string> extraHandles = null)
             {
                 if (severity == "error") errorCount++;
                 else if (severity == "warning") warningCount++;
@@ -94,6 +95,43 @@ namespace AiDwgCore.Audit
                     obj["zoom_bbox"] = new JArray(
                         Math.Round(zb.MinX, 2), Math.Round(zb.MinY, 2),
                         Math.Round(zb.MaxX, 2), Math.Round(zb.MaxY, 2));
+
+                    if (deepTopIssues.Count < 16 &&
+                        (rule == "text_overlap" || rule == "dangling_endpoints" || rule == "duplicate_overlapping_lines"))
+                    {
+                        var hList = new List<string>();
+                        if (!string.IsNullOrWhiteSpace(handle) && handle != "0") hList.Add(handle);
+                        if (extraHandles != null)
+                        {
+                            foreach (var eh in extraHandles)
+                            {
+                                if (!string.IsNullOrWhiteSpace(eh) && eh != "0" &&
+                                    !hList.Contains(eh, StringComparer.OrdinalIgnoreCase))
+                                    hList.Add(eh);
+                            }
+                        }
+                        string effLay = string.IsNullOrWhiteSpace(layout) ? "Model" : layout.Trim();
+                        string effSpace = effLay.Equals("Model", StringComparison.OrdinalIgnoreCase) ? "model" : "paper";
+                        string mappedSev = severity == "error" ? "high" : (severity == "warning" ? "medium" : "low");
+                        int rank = mappedSev == "high" ? 1 : (mappedSev == "medium" ? 2 : 3);
+                        deepTopIssues.Add((rank, new JObject
+                        {
+                            ["kind"] = rule,
+                            ["severity"] = mappedSev,
+                            ["layout"] = effLay,
+                            ["space"] = effSpace,
+                            ["handles"] = new JArray(hList.Take(4)),
+                            ["bbox"] = new JArray(
+                                Math.Round(zb.MinX, 2), Math.Round(zb.MinY, 2),
+                                Math.Round(zb.MaxX, 2), Math.Round(zb.MaxY, 2)),
+                            ["summary"] = detail,
+                            ["fix_hint"] = rule == "dangling_endpoints"
+                                ? "Замкните микро-разрыв контура (join / extend / pedit_join)."
+                                : (rule == "duplicate_overlapping_lines"
+                                    ? "Удалите дублирующиеся отрезки через cleanup_geometry(overkill)."
+                                    : "Сместите одну из пересекающихся подписей через modify_dwg_geometry(move).")
+                        }));
+                    }
                 }
                 issues.Add(obj);
             }
@@ -268,7 +306,7 @@ namespace AiDwgCore.Audit
                                 zb = zb.Inflate(Math.Max(a.Height, b.Height) * 2.5);
                                 AddDeepIssue("error", "text_overlap", lay.Name, a.Layer, a.Handle,
                                     $"Наложение текстов: «{Trunc(a.Text, 32)}» (#{a.Handle}) перекрывается с «{Trunc(b.Text, 32)}» (#{b.Handle}).",
-                                    zb);
+                                    zb, new[] { b.Handle });
                             }
                         }
                     }
@@ -302,7 +340,7 @@ namespace AiDwgCore.Audit
                                 var zb = Box2D.Union(s1.Bounds, s2.Bounds).Inflate(Math.Max(100, overlapLen * 0.25));
                                 AddDeepIssue("warning", "duplicate_overlapping_lines", lay.Name, s1.Layer, s1.Handle,
                                     $"Дублирование/наложение отрезков на слое «{s1.Layer}»: #{s1.Handle} и #{s2.Handle} перекрываются на {Math.Round(overlapLen, 1)} мм (требуется OVERKILL).",
-                                    zb);
+                                    zb, new[] { s2.Handle });
                             }
                         }
                     }
@@ -346,7 +384,7 @@ namespace AiDwgCore.Audit
                                     Math.Max(ep1.pt.Y, ep2.pt.Y) + gapTolerance * 5);
                                 AddDeepIssue("info", "dangling_endpoints", lay.Name, ep1.layer, ep1.handle,
                                     $"Микро-разрыв (незамкнутый стык) {Math.Round(d, 2)} мм между #{ep1.handle} и #{ep2.handle} на слое «{ep1.layer}» в точке ({Math.Round(ep1.pt.X, 1)}, {Math.Round(ep1.pt.Y, 1)}).",
-                                    zb);
+                                    zb, new[] { ep2.handle });
                             }
                         }
                     }
@@ -441,11 +479,43 @@ namespace AiDwgCore.Audit
                 }
             }
 
+            DrawingStandardProfile profile = null;
+            if (req["standard_profile"] != null && req["standard_profile"].Type != JTokenType.Null)
+                profile = DrawingStandardProfile.ResolveFromToken(req["standard_profile"], strictString: true);
+            var qualityReport = DrawingQualityScorer.EvaluateDocument(doc, profile);
+
+            var mergedTopIssues = new JArray();
+            var seenTopKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (qualityReport["top_issues"] is JArray qrTop)
+            {
+                foreach (var tok in qrTop)
+                {
+                    if (tok is JObject jo)
+                    {
+                        string k = (jo.Value<string>("kind") ?? "") + "|" + (jo.Value<string>("layout") ?? "") + "|" +
+                                   string.Join(",", (jo["handles"] as JArray ?? new JArray()).Select(h => h?.ToString() ?? ""));
+                        if (seenTopKeys.Add(k))
+                            mergedTopIssues.Add(jo.DeepClone());
+                    }
+                }
+            }
+            foreach (var item in deepTopIssues.OrderBy(d => d.rank))
+            {
+                if (mergedTopIssues.Count >= 10) break;
+                var jo = item.issueObj;
+                string k = (jo.Value<string>("kind") ?? "") + "|" + (jo.Value<string>("layout") ?? "") + "|" +
+                           string.Join(",", (jo["handles"] as JArray ?? new JArray()).Select(h => h?.ToString() ?? ""));
+                if (seenTopKeys.Add(k))
+                    mergedTopIssues.Add(jo);
+            }
+
             baseResult["deep_audit"] = true;
             baseResult["error_count"] = errorCount;
             baseResult["warning_count"] = warningCount;
             baseResult["info_count"] = infoCount;
             baseResult["issues"] = issues;
+            baseResult["quality_report"] = qualityReport;
+            baseResult["top_issues"] = mergedTopIssues;
             baseResult["deep_metrics"] = new JObject
             {
                 ["text_overlaps"] = textOverlapsCount,

@@ -2057,6 +2057,243 @@ QJsonObject AiDwgEngine::extractAllBlockInserts(const QJsonObject &args)
     return makeOk(merged);
 }
 
+namespace {
+
+bool isAutoZoomGeometricIssueKind(const QString &kind)
+{
+    static const QSet<QString> kKinds{
+        QStringLiteral("text_overlap"),
+        QStringLiteral("geometry_text_crossing"),
+        QStringLiteral("paper_space_collision"),
+        QStringLiteral("overlapping_dimensions"),
+        QStringLiteral("interior_dimension_chain"),
+        QStringLiteral("unclosed_hatch"),
+        QStringLiteral("clearance_arc_conflict"),
+        QStringLiteral("dangling_endpoints"),
+        QStringLiteral("duplicate_overlapping_lines"),
+        QStringLiteral("orphan_room_tag"),
+        QStringLiteral("table_overflow")
+    };
+    return kKinds.contains(kind.trimmed().toLower());
+}
+
+int autoZoomSeverityRank(const QString &severity)
+{
+    const QString s = severity.trimmed().toLower();
+    if (s == QLatin1String("critical")) return 0;
+    if (s == QLatin1String("high") || s == QLatin1String("error")) return 1;
+    if (s == QLatin1String("medium") || s == QLatin1String("warning")) return 2;
+    return 3;
+}
+
+} // namespace
+
+void AiDwgEngine::appendAutoZoomIssueCrops(const QString &dwgPath,
+                                           const QJsonObject &args,
+                                           const QJsonArray &topIssues,
+                                           const QString &outputDir,
+                                           const QString &filePrefix,
+                                           QJsonArray &visionImages,
+                                           QJsonArray &autoZoomMetaOut)
+{
+    if (args.contains(QStringLiteral("auto_zoom_issues")) &&
+        !args.value(QStringLiteral("auto_zoom_issues")).toBool(true)) {
+        return;
+    }
+    if (dwgPath.isEmpty() || !QFileInfo::exists(dwgPath) || topIssues.isEmpty()) {
+        return;
+    }
+
+    struct Candidate {
+        int rank = 3;
+        int origIdx = 0;
+        QString kind;
+        QString severity;
+        QString layout;
+        QString space;
+        QString summary;
+        QJsonArray handles;
+        double minX = 0.0, minY = 0.0, maxX = 0.0, maxY = 0.0;
+    };
+
+    QVector<Candidate> candidates;
+    for (int i = 0; i < topIssues.size(); ++i) {
+        const QJsonObject iss = topIssues.at(i).toObject();
+        const QString kind = iss.value(QStringLiteral("kind")).toString().trimmed();
+        if (!isAutoZoomGeometricIssueKind(kind)) continue;
+
+        const QJsonArray bb = iss.value(QStringLiteral("bbox")).toArray();
+        if (bb.size() < 4) continue;
+        const double x1 = bb.at(0).toDouble(std::numeric_limits<double>::quiet_NaN());
+        const double y1 = bb.at(1).toDouble(std::numeric_limits<double>::quiet_NaN());
+        const double x2 = bb.at(2).toDouble(std::numeric_limits<double>::quiet_NaN());
+        const double y2 = bb.at(3).toDouble(std::numeric_limits<double>::quiet_NaN());
+        if (!std::isfinite(x1) || !std::isfinite(y1) || !std::isfinite(x2) || !std::isfinite(y2)) {
+            continue;
+        }
+
+        Candidate c;
+        c.severity = iss.value(QStringLiteral("severity")).toString(QStringLiteral("medium"));
+        c.rank = autoZoomSeverityRank(c.severity);
+        c.origIdx = i;
+        c.kind = kind;
+        c.layout = iss.value(QStringLiteral("layout")).toString().trimmed();
+        if (c.layout.isEmpty()) c.layout = QStringLiteral("Model");
+        c.space = iss.value(QStringLiteral("space")).toString().trimmed().toLower();
+        if (c.space.isEmpty()) {
+            c.space = (c.layout.compare(QStringLiteral("Model"), Qt::CaseInsensitive) == 0)
+                ? QStringLiteral("model")
+                : QStringLiteral("paper");
+        }
+        c.summary = iss.value(QStringLiteral("summary")).toString().trimmed();
+        c.handles = iss.value(QStringLiteral("handles")).toArray();
+        c.minX = qMin(x1, x2);
+        c.minY = qMin(y1, y2);
+        c.maxX = qMax(x1, x2);
+        c.maxY = qMax(y1, y2);
+        candidates.push_back(c);
+    }
+
+    if (candidates.isEmpty()) {
+        return;
+    }
+
+    std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
+        if (a.rank != b.rank) return a.rank < b.rank;
+        return a.origIdx < b.origIdx;
+    });
+
+    QDir().mkpath(outputDir);
+    const int cropMaxPx = qBound(1000, args.value(QStringLiteral("auto_zoom_max_px")).toInt(1200), 1200);
+    const int maxCrops = qBound(1, args.value(QStringLiteral("auto_zoom_max_crops")).toInt(2), 2);
+
+    struct SelectedZone {
+        QString layout;
+        double minX, minY, maxX, maxY;
+    };
+    QVector<SelectedZone> selectedZones;
+
+    int renderedCount = 0;
+    for (const Candidate &c : candidates) {
+        if (renderedCount >= maxCrops || AiToolCancellation::isCancelled()) break;
+
+        const double bw = c.maxX - c.minX;
+        const double bh = c.maxY - c.minY;
+        const double span = qMax(bw, bh);
+        const bool isPaper = (c.space == QLatin1String("paper"));
+        double pad = 0.0;
+        if (span > 1e-6) {
+            const double floorPad = isPaper ? 10.0 : (span < 10.0 ? 0.5 : 80.0);
+            pad = qMax(span * 0.65, floorPad);
+        } else {
+            pad = isPaper ? 20.0 : 200.0;
+        }
+
+        double zMinX = c.minX - pad;
+        double zMaxX = c.maxX + pad;
+        double zMinY = c.minY - pad;
+        double zMaxY = c.maxY + pad;
+
+        // Keep readable crop aspect ratio so wide text collisions still show surrounding geometry
+        const double zw = zMaxX - zMinX;
+        const double zh = zMaxY - zMinY;
+        if (zw > zh * 2.2) {
+            const double extra = (zw * 0.5 - zh) * 0.5;
+            zMinY -= extra;
+            zMaxY += extra;
+        } else if (zh > zw * 2.2) {
+            const double extra = (zh * 0.5 - zw) * 0.5;
+            zMinX -= extra;
+            zMaxX += extra;
+        }
+
+        const double cx = (c.minX + c.maxX) * 0.5;
+        const double cy = (c.minY + c.maxY) * 0.5;
+        bool overlapsSelected = false;
+        for (const SelectedZone &sz : selectedZones) {
+            if (sz.layout.compare(c.layout, Qt::CaseInsensitive) != 0) continue;
+            if (cx >= sz.minX && cx <= sz.maxX && cy >= sz.minY && cy <= sz.maxY) {
+                overlapsSelected = true;
+                break;
+            }
+        }
+        if (overlapsSelected) continue;
+
+        const QString cropPng = QDir(outputDir).filePath(
+            QStringLiteral("%1_issue_zoom_%2.png").arg(filePrefix).arg(renderedCount + 1));
+        QJsonObject zReq{
+            {QStringLiteral("op"), QStringLiteral("render_region")},
+            {QStringLiteral("file_path"), QDir::toNativeSeparators(dwgPath)},
+            {QStringLiteral("layout"), c.layout},
+            {QStringLiteral("output_path"), QDir::toNativeSeparators(cropPng)},
+            {QStringLiteral("bbox"), QJsonArray{zMinX, zMinY, zMaxX, zMaxY}},
+            {QStringLiteral("show_grid"), true},
+            {QStringLiteral("show_handles"), true},
+            {QStringLiteral("max_px"), cropMaxPx}
+        };
+        if (!c.handles.isEmpty()) {
+            zReq.insert(QStringLiteral("highlight_handles"), c.handles);
+        }
+        if (args.contains(QStringLiteral("xref_map"))) zReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
+        if (args.contains(QStringLiteral("xref_fade"))) zReq.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
+        if (args.contains(QStringLiteral("plot_style"))) zReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+        if (args.contains(QStringLiteral("plot_style_path"))) {
+            zReq.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
+        }
+        forwardBoundaryArgsToDwgCore(args, zReq);
+
+        const QJsonObject zResp = AiDwgEngine::runDwgCore(zReq, 30000);
+        if (!zResp.value(QStringLiteral("ok")).toBool()) continue;
+        const QJsonObject zRes = zResp.value(QStringLiteral("result")).toObject();
+        const QString imgPath = zRes.value(QStringLiteral("image_path")).toString();
+        if (imgPath.isEmpty() || !QFileInfo::exists(imgPath)) continue;
+
+        const QString dataUrl = AiDwgEngine::encodeFileToJpegDataUrl(imgPath, cropMaxPx, 88);
+        if (dataUrl.isEmpty()) continue;
+
+        selectedZones.push_back(SelectedZone{c.layout, zMinX, zMinY, zMaxX, zMaxY});
+        ++renderedCount;
+
+        QStringList handleTags;
+        for (const QJsonValue &hv : c.handles) {
+            const QString hs = hv.toString().trimmed();
+            if (!hs.isEmpty()) handleTags << QStringLiteral("#%1").arg(hs);
+        }
+        const QString handleSuffix = handleTags.isEmpty()
+            ? QString()
+            : QStringLiteral(" [%1]").arg(handleTags.join(QStringLiteral(", ")));
+        const QString label = QStringLiteral("Авто-лупа проблемы #%1 (%2, %3%4 — сетка + #HANDLE)")
+            .arg(renderedCount)
+            .arg(c.kind, c.layout, handleSuffix);
+
+        visionImages.append(QJsonObject{
+            {QStringLiteral("label"), label},
+            {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+            {QStringLiteral("data_url"), dataUrl},
+            {QStringLiteral("auto_zoom_issue"), true},
+            {QStringLiteral("issue_kind"), c.kind},
+            {QStringLiteral("layout"), c.layout},
+            {QStringLiteral("handles"), c.handles}
+        });
+
+        autoZoomMetaOut.append(QJsonObject{
+            {QStringLiteral("kind"), c.kind},
+            {QStringLiteral("severity"), c.severity},
+            {QStringLiteral("layout"), c.layout},
+            {QStringLiteral("space"), c.space},
+            {QStringLiteral("handles"), c.handles},
+            {QStringLiteral("bbox"), QJsonArray{c.minX, c.minY, c.maxX, c.maxY}},
+            {QStringLiteral("zoom_bbox"), QJsonArray{zMinX, zMinY, zMaxX, zMaxY}},
+            {QStringLiteral("image_path"), imgPath},
+            {QStringLiteral("width"), zRes.value(QStringLiteral("width")).toInt()},
+            {QStringLiteral("height"), zRes.value(QStringLiteral("height")).toInt()},
+            {QStringLiteral("show_grid"), true},
+            {QStringLiteral("show_handles"), true},
+            {QStringLiteral("summary"), c.summary}
+        });
+    }
+}
+
 QJsonObject AiDwgEngine::auditDwg(const QJsonObject &args)
 {
     const QString tempDir = defaultTempDir();
@@ -2105,8 +2342,8 @@ QJsonObject AiDwgEngine::auditDwg(const QJsonObject &args)
     forwardBoundaryArgsToDwgCore(args, req);
 
     QJsonObject resp = runDwgCore(req, 60000);
-    if (cleanup) QFile::remove(srcPath);
     if (!resp.value("ok").toBool()) {
+        if (cleanup) QFile::remove(srcPath);
         return resp;
     }
 
@@ -2115,6 +2352,76 @@ QJsonObject AiDwgEngine::auditDwg(const QJsonObject &args)
     resObj.insert("title", title);
     resObj.insert("format", ext);
     resObj.insert("autocad_console_available", !findAcCoreConsole().isEmpty());
+
+    const bool renderPreview = args.value(QStringLiteral("also_render_preview")).toBool(
+        args.value(QStringLiteral("also_render_png")).toBool(
+            args.value(QStringLiteral("render_preview")).toBool(
+                args.value(QStringLiteral("auto_zoom_issues")).toBool(false))));
+    if (deepAudit && renderPreview && !AiToolCancellation::isCancelled()) {
+        const QString auditVisDir = tempDir + QStringLiteral("dwg_audit_vis_%1").arg(uid);
+        QDir().mkpath(auditVisDir);
+
+        QJsonArray visionImages;
+        QJsonObject renReq{
+            {QStringLiteral("op"), QStringLiteral("render")},
+            {QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath)},
+            {QStringLiteral("output_dir"), QDir::toNativeSeparators(auditVisDir)},
+            {QStringLiteral("max_px"), qBound(1000, args.value(QStringLiteral("max_px")).toInt(1600), 2400)},
+            {QStringLiteral("max_layouts"), 4}
+        };
+        if (args.contains(QStringLiteral("xref_map"))) renReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
+        if (args.contains(QStringLiteral("xref_fade"))) renReq.insert(QStringLiteral("xref_fade"), args.value(QStringLiteral("xref_fade")));
+        if (args.contains(QStringLiteral("plot_style"))) renReq.insert(QStringLiteral("plot_style"), args.value(QStringLiteral("plot_style")));
+        if (args.contains(QStringLiteral("plot_style_path"))) {
+            renReq.insert(QStringLiteral("plot_style_path"), resolvedAuxiliaryInputPath(args, QStringLiteral("plot_style_path")));
+        }
+        forwardBoundaryArgsToDwgCore(args, renReq);
+
+        const QJsonObject renResp = runDwgCore(renReq, 45000);
+        if (renResp.value(QStringLiteral("ok")).toBool()) {
+            const QJsonArray renImages = renResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("images")).toArray();
+            if (!renImages.isEmpty()) {
+                resObj.insert(QStringLiteral("rendered_images"), renImages);
+            }
+            bool hasPaper = false;
+            for (const QJsonValue &iv : renImages) {
+                const QString lay = iv.toObject().value(QStringLiteral("layout")).toString().trimmed();
+                if (!lay.isEmpty() && lay.compare(QStringLiteral("Model"), Qt::CaseInsensitive) != 0) {
+                    hasPaper = true;
+                    break;
+                }
+            }
+            for (const QJsonValue &iv : renImages) {
+                if (visionImages.size() >= 3) break;
+                const QJsonObject im = iv.toObject();
+                const QString lay = im.value(QStringLiteral("layout")).toString().trimmed();
+                if (hasPaper && lay.compare(QStringLiteral("Model"), Qt::CaseInsensitive) == 0) continue;
+                const QString imgPath = im.value(QStringLiteral("image_path")).toString();
+                const QString dataUrl = encodeFileToJpegDataUrl(imgPath, 1400, 82);
+                if (!dataUrl.isEmpty()) {
+                    visionImages.append(QJsonObject{
+                        {QStringLiteral("label"), QStringLiteral("Аудит чертежа — лист %1").arg(lay)},
+                        {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+                        {QStringLiteral("data_url"), dataUrl}
+                    });
+                }
+            }
+        }
+
+        const QJsonArray topIssues = resObj.value(QStringLiteral("top_issues")).isArray()
+            ? resObj.value(QStringLiteral("top_issues")).toArray()
+            : resObj.value(QStringLiteral("quality_report")).toObject().value(QStringLiteral("top_issues")).toArray();
+        QJsonArray autoZoomMeta;
+        appendAutoZoomIssueCrops(srcPath, args, topIssues, auditVisDir, QStringLiteral("audit"), visionImages, autoZoomMeta);
+        if (!autoZoomMeta.isEmpty()) {
+            resObj.insert(QStringLiteral("auto_zoom_issues"), autoZoomMeta);
+        }
+        if (!visionImages.isEmpty()) {
+            resObj.insert(QStringLiteral("_vision_images"), visionImages);
+        }
+    }
+
+    if (cleanup) QFile::remove(srcPath);
     return makeOk(resObj);
 }
 
@@ -3678,6 +3985,13 @@ QJsonObject AiDwgEngine::buildDwgDrawing(const QJsonObject &rawArgs)
                 });
             }
         }
+        const QJsonArray buildTopIssues = resObj.value(QStringLiteral("quality_report")).toObject()
+            .value(QStringLiteral("top_issues")).toArray();
+        QJsonArray autoZoomMeta;
+        appendAutoZoomIssueCrops(outPath, args, buildTopIssues, previewDir, QStringLiteral("build"), visionImages, autoZoomMeta);
+        if (!autoZoomMeta.isEmpty()) {
+            resObj.insert(QStringLiteral("auto_zoom_issues"), autoZoomMeta);
+        }
         if (!visionImages.isEmpty()) {
             resObj.insert(QStringLiteral("_vision_images"), visionImages);
         }
@@ -3990,14 +4304,23 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
                     finalResult.insert(QStringLiteral("preview_region_image_path"), imgPath);
                     finalResult.insert(QStringLiteral("rendered_images"), QJsonArray{rr});
                     const QString dataUrl = encodeFileToJpegDataUrl(imgPath, visionMaxPx, 88);
+                    QJsonArray regVisionImages;
                     if (!dataUrl.isEmpty()) {
-                        finalResult.insert(QStringLiteral("_vision_images"), QJsonArray{
-                            QJsonObject{
-                                {QStringLiteral("label"), QStringLiteral("После правки (фрагмент, новые объекты подсвечены) — %1").arg(rr.value(QStringLiteral("layout")).toString())},
-                                {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
-                                {QStringLiteral("data_url"), dataUrl}
-                            }
+                        regVisionImages.append(QJsonObject{
+                            {QStringLiteral("label"), QStringLiteral("После правки (фрагмент, новые объекты подсвечены) — %1").arg(rr.value(QStringLiteral("layout")).toString())},
+                            {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+                            {QStringLiteral("data_url"), dataUrl}
                         });
+                    }
+                    const QJsonArray modTopIssues = finalResult.value(QStringLiteral("quality_report")).toObject()
+                        .value(QStringLiteral("top_issues")).toArray();
+                    QJsonArray autoZoomMeta;
+                    appendAutoZoomIssueCrops(stagePath, args, modTopIssues, visDir, QStringLiteral("mod"), regVisionImages, autoZoomMeta);
+                    if (!autoZoomMeta.isEmpty()) {
+                        finalResult.insert(QStringLiteral("auto_zoom_issues"), autoZoomMeta);
+                    }
+                    if (!regVisionImages.isEmpty()) {
+                        finalResult.insert(QStringLiteral("_vision_images"), regVisionImages);
                     }
                 }
             }
@@ -4083,6 +4406,13 @@ QJsonObject AiDwgEngine::modifyDwgGeometry(const QJsonObject &args)
                         }
                     }
                 }
+            }
+            const QJsonArray modTopIssues = finalResult.value(QStringLiteral("quality_report")).toObject()
+                .value(QStringLiteral("top_issues")).toArray();
+            QJsonArray autoZoomMeta;
+            appendAutoZoomIssueCrops(stagePath, args, modTopIssues, visDir, QStringLiteral("mod"), visionImages, autoZoomMeta);
+            if (!autoZoomMeta.isEmpty()) {
+                finalResult.insert(QStringLiteral("auto_zoom_issues"), autoZoomMeta);
             }
             if (!visionImages.isEmpty()) {
                 finalResult.insert(QStringLiteral("_vision_images"), visionImages);
