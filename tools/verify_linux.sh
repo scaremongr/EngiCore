@@ -309,6 +309,7 @@ ALL_BINS=(
     AiCoreTests
     AiCoreContractTests
     AiCoreAgentTests
+    AiCoreLlmTransportTests
     AiCoreSecurityTests
     AiCoreIntlTests
     AiCoreEngTests
@@ -340,7 +341,7 @@ if [[ "$RUN_HEADLESS" -eq 1 ]]; then
     echo "==> Building headless configuration ($HEADLESS_BUILD_DIR)..."
     cmake --build "$HEADLESS_BUILD_DIR" --parallel "$JOBS"
     setup_test_env "$HEADLESS_BUILD_DIR"
-    for bin in AiCoreWave3Tests AiCoreSdkTests AiCoreAgentTests AiCoreEngTests AiCoreTwinTests; do
+    for bin in AiCoreWave3Tests AiCoreSdkTests AiCoreAgentTests AiCoreLlmTransportTests AiCoreEngTests AiCoreTwinTests; do
         run_qtest_binary "$HEADLESS_BUILD_DIR" "$bin"
     done
     if [[ "$NO_CTEST" -eq 0 ]]; then

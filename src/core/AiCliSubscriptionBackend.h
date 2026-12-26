@@ -11,6 +11,21 @@
 #include <QSet>
 #include <QString>
 #include <QStringList>
+#include <memory>
+
+class QTemporaryDir;
+
+/// Images of the current turn written to a private temporary directory, because a CLI accepts files only.
+/// The directory is deleted together with the last copy of `dir`.
+struct AICORE_EXPORT AiCliVisionFiles {
+    AiProviderType provider = AiProviderType::ClaudeCli;
+    std::shared_ptr<QTemporaryDir> dir;
+    QHash<int, QStringList> pathsByMessage; // message index -> one entry per image part, "" if unusable
+    QStringList paths;                      // usable absolute paths in prompt order
+
+    QString directory() const;
+    bool isEmpty() const { return paths.isEmpty(); }
+};
 
 /// Adapter and protocol helpers for official subscription CLI tools
 /// (Claude Code CLI, OpenAI Codex CLI, Gemini CLI).
@@ -31,6 +46,19 @@ public:
         QString error;
         bool cliFound = false;
     };
+
+    using VisionFiles = AiCliVisionFiles;
+    static constexpr int kMaxVisionFiles = 8;
+
+    /// Writes data:image/(png|jpeg|webp|gif);base64 parts as vision_turn_<N>_<K>.png (N - message with images,
+    /// K - image in it). With `currentTurnOnly` images before the last genuine user question are skipped.
+    /// When there are more than kMaxVisionFiles images, the newest are kept.
+    static VisionFiles materializeVisionImages(AiProviderType provider,
+                                               const QJsonArray &messages,
+                                               bool currentTurnOnly);
+    /// Tolerant JSON object parser for model output: accepts raw line breaks and tabs inside strings, invalid
+    /// escapes such as "D:\Docs" and trailing commas. Never completes a truncated object.
+    static bool parseLenientJsonObject(const QString &text, QJsonObject *out);
 
     static bool isCliProvider(AiProviderType type);
     static QString executableBaseName(AiProviderType type);
@@ -57,16 +85,19 @@ public:
                                       bool isTest,
                                       AiReasoningEffort reasoningEffort = AiReasoningEffort::Auto,
                                       const QString &resumeSessionId = QString(),
-                                      bool persistentSession = false);
+                                      bool persistentSession = false,
+                                      const VisionFiles &vision = VisionFiles());
     static QString buildPromptForCli(const QJsonArray &openAiMessages,
                                      const QJsonArray &openAiTools,
-                                     bool isTest = false);
+                                     bool isTest = false,
+                                     const VisionFiles &vision = VisionFiles());
     /// QUOTA01: compact incremental prompt for a resumed CLI session. Sends ONLY the new
     /// user/assistant/tool messages and any newly unlocked tools, never repeating system instructions
     /// or the already-synced tool catalog.
     static QString buildDeltaPromptForCli(const QJsonArray &deltaMessages,
                                           bool isTest = false,
-                                          const QJsonArray &addedTools = QJsonArray());
+                                          const QJsonArray &addedTools = QJsonArray(),
+                                          const VisionFiles &vision = VisionFiles());
     /// Build a per-tool SHA-256 fingerprint map (tool_name -> compact JSON SHA-256) for stateful CLI resume checks.
     static QHash<QString, QString> computeToolCatalogHashes(const QJsonArray &openAiTools);
     /// Check if `currentTools` is a compatible superset of `syncedToolHashes` (every previously synced tool
@@ -86,6 +117,8 @@ public:
                                            int &cumulativePromptTokensInOut,
                                            int &cumulativeCachedTokensInOut,
                                            int prevTurnPromptTokens);
+    /// Finds <tool_call>{...}</tool_call> (also without the closing tag at the end of the text), ```tool_call
+    /// fences and, when there is nothing else, ```json fences holding {"name", "arguments"}.
     static QList<AiToolCall> extractToolCallsFromText(const QString &text, QString *cleanTextOut = nullptr);
     static QString formatCliError(AiProviderType type,
                                   const QString &exePath,
@@ -116,6 +149,7 @@ public:
         bool suppressToolCallStream = false;
         bool insideToolCallTag = false;
         QString streamTagHoldback;
+        QString stopReason;   // of the last assistant message, when the CLI reports it
         QString cliSessionId; // Codex thread_id / Claude session_id extracted from stream-json
 
         struct LineDelta {
@@ -128,6 +162,11 @@ public:
 
     private:
         QString filterStreamingToolTags(const QString &chunk);
+        // JSON state inside a hidden call: a closing tag within a string is an argument, not the end.
+        QString streamCloser;
+        int streamJsonDepth = 0;
+        bool streamInString = false;
+        bool streamEscape = false;
         void mergeUsageObject(const QJsonObject &u);
     };
 

@@ -489,6 +489,16 @@ function Test-AiCoreConfiguration {
         Run-MandatoryQTest -StepName "${prefix}_qtest_w1_office" -Executable $w1OfficeProgram -LogPath $w1OfficeLog -RequiredSlots $w1OfficeSlots
     }
 
+    $llmTransportSrc = Join-Path $root 'tests\tst_AiLlmTransport.cpp'
+    $llmTransportMatches = [regex]::Matches((Get-Content -LiteralPath $llmTransportSrc -Raw -Encoding UTF8), '\bvoid\s+(testS4[A-Za-z0-9_]+)\s*\(\s*\)')
+    $llmTransportSlots = @($llmTransportMatches | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    if ($llmTransportSlots.Count -eq 0) {
+        throw "No QTest slots found in $llmTransportSrc"
+    }
+    $llmTransportLog = Join-Path $logs "${BuildDir}_llm_transport.txt"
+    $llmTransportProgram = Join-Path $build 'bin\Release\AiCoreLlmTransportTests.exe'
+    Run-MandatoryQTest -StepName "${prefix}_qtest_llm_transport" -Executable $llmTransportProgram -LogPath $llmTransportLog -RequiredSlots $llmTransportSlots
+
     $wave3Slots = @(
         'testW301BuildParityAndRepoListsValid',
         'testW301BuildParityDetectsMissingEntry',
