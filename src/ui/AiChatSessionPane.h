@@ -431,6 +431,22 @@ private:
     void cancelActiveToolWorker();
     void startSemanticCompaction(bool resumeChatAfter, bool userInitiated);
     void onSemanticCompactionFinished(const AiLlmResponse &response);
+    void clearActiveStreamingUiState();
+    void prepareCliStatefulResume(const AiProviderProfile &profile,
+                                  const QJsonArray &outboundMsgs,
+                                  const QJsonArray &tools,
+                                  AiChatOptions &opts);
+    void commitCliStatefulResume(const AiLlmResponse &resp, int messageCountUpperBound);
+    AiTokenUsage recordTurnUsageAndSecurityAudit(const AiProviderProfile &profile,
+                                                 const AiLlmResponse &resp,
+                                                 bool isResumedCliTurn,
+                                                 int msgCountSnapshot);
+    void beginAutonomousTurnFileRollbackJournal();
+    void snapshotLocalToolPathsBeforeWrite(const QString &toolName, const QJsonObject &args);
+    void recordTouchedLocalToolPathsAfterWrite(const QString &toolName,
+                                               const QJsonObject &args,
+                                               const QJsonObject &result);
+    void finalizeTurnDeliveryFeedback(bool emptyAnswerWithoutLedger, bool runnerActive);
 
     AiAgentService *mService;
     AiBridgeServer *mBridge;

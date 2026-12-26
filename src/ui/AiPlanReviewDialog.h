@@ -81,8 +81,17 @@ public:
     quint64 activeVisualGeneration() const { return mAsyncPreviewGen; }
     int displayedVisualPageCount() const { return mCurrentVisuals.afterPages.size(); }
     int displayedBeforeVisualPageCount() const { return mCurrentVisuals.beforePages.size(); }
+    int displayedOverlayVisualPageCount() const { return mCurrentVisuals.overlayPages.size(); }
     int currentDisplayedSheetIndex() const { return mCurrentSheetIdx; }
+    bool selectDisplayedSheetIndex(int index);
     QString displayedVisualDiagnostics() const;
+    int diffRowCount() const;
+    QString diffTableSummaryText() const;
+    bool hasDisplayedBeforeVisual() const;
+    QImage currentDisplayedBeforeImage() const;
+    QImage currentDisplayedAfterImage() const;
+    QImage currentDisplayedOverlayImage() const;
+    int currentCompareMode() const;
     bool isAsyncPreviewBusy() const { return mAsyncPreviewBusy; }
 
     /// APP03 Core PlanStaging + DraftTransaction + EditSelfVerificationGate accessors
@@ -105,8 +114,12 @@ private:
     struct CachedActionVisuals {
         bool loaded = false;
         QList<QPair<QString, QString>> afterPages;  // (imagePath, sheetLabel)
-        QList<QPair<QString, QString>> beforePages; // (imagePath, sheetLabel) from DB when plot_id > 0
+        QList<QPair<QString, QString>> beforePages; // (imagePath, sheetLabel) from DB or local target
+        QList<QString> overlayPages;                // Optional custom Redline overlay PNG per sheet (W5-3-04 PDF diff)
+        QList<QString> sheetDiagnostics;            // Optional per-sheet diagnostics banner (e.g. PDF changedRegions)
+        QString visualDiagnostics;                  // Action-level summary banner (PDF changedRegions / 3D delta)
         QString richHtml;                           // for Word / Excel / Markdown / metadata fallback
+        int preferredCompareMode = -1;              // -1=default, 1=OverlayDiff, 2=SideBySide
         bool preferCanvas = false;
     };
 

@@ -591,7 +591,9 @@ function Test-AiCoreConfiguration {
             'testBim3d03EmbeddedIfc3dViewerWidgetCameraStoreysSectionAndPickUi',
             'testUi04Ifc3dViewerTwinSyncUiAndEvalVisualAbComparison',
             'testOrch02ChatSessionPaneProjectTeamButtonAndScenarioUi',
-            'testBench03EvalDialogCadHardPresetAndAbUi'
+            'testBench03EvalDialogCadHardPresetAndAbUi',
+            'testW503OfficeStudioPdfRedlineVectorDxfAndTableExcelUi',
+            'testW504PlanReviewPdfRedlineAnd3dModelBeforeAfterUi'
         )
         $uiLog = Join-Path $logs "${BuildDir}_ui.txt"
         $uiProgram = Join-Path $build 'bin\Release\AiCoreUiTests.exe'

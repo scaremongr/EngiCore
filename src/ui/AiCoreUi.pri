@@ -15,6 +15,7 @@ HEADERS += \
     $$PWD/AiChangeRegisterWidget.h \
     $$PWD/AiChatDockWidget.h \
     $$PWD/AiChatSessionPane.h \
+    $$PWD/AiChatSessionPaneInternal.h \
     $$PWD/AiDialogTheme.h \
     $$PWD/AiDrawingMarkupCanvas.h \
     $$PWD/AiDrawingMarkupDialog.h \
@@ -38,6 +39,9 @@ SOURCES += \
     $$PWD/AiChangeRegisterWidget.cpp \
     $$PWD/AiChatDockWidget.cpp \
     $$PWD/AiChatSessionPane.cpp \
+    $$PWD/AiChatSessionPaneArtifacts.cpp \
+    $$PWD/AiChatSessionPaneRunner.cpp \
+    $$PWD/AiChatSessionPaneStaging.cpp \
     $$PWD/AiDialogTheme.cpp \
     $$PWD/AiDrawingMarkupCanvas.cpp \
     $$PWD/AiDrawingMarkupDialog.cpp \
