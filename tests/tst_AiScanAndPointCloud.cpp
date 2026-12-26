@@ -268,6 +268,7 @@ private slots:
     void testW5204PlyAsciiBinaryXyzPtsErrorsAndCancellation();
     void testW5205FloorplanSliceRansacDoorwayDxfAndVisionPng();
     void testW5205VerticalProfileSliceDxfAndVisionPng();
+    void testW5206DoubleSidedWallPairingLas12AndPlyXyzEndToEnd();
 };
 
 void tst_AiScanAndPointCloud::testW5201SauvolaUnevenLightingSpecklesDeskewOcrMaskAndSkeleton()
@@ -1174,6 +1175,94 @@ void tst_AiScanAndPointCloud::testW5205VerticalProfileSliceDxfAndVisionPng()
     AiToolCancelScope scope(&cancelled);
     QVERIFY(!AiPointCloudSlicer::extractSlice(cloud, profOpts, badRes));
     QVERIFY(!badRes.ok && badRes.error.contains(QStringLiteral("остановлено")));
+}
+
+void tst_AiScanAndPointCloud::testW5206DoubleSidedWallPairingLas12AndPlyXyzEndToEnd()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+
+    // 1) Synthetic LAS 1.2 (PDRF 3: GPS time + RGB + Classification) with a 0.25 m thick double-sided wall
+    //    (inner face y=0.0, outer face y=-0.25, length 5.0 m) + return wall + floor Z=0 + ceiling Z=2.8
+    std::vector<SynthPt3D> pts;
+    pts.reserve(8000);
+    for (double x = 0.0; x <= 5.001; x += 0.15) {
+        for (double y = -0.25; y <= 3.001; y += 0.15) {
+            pts.push_back(SynthPt3D{x, y, 0.0, 2, 180, 180, 180});
+            pts.push_back(SynthPt3D{x, y, 2.8, 6, 210, 210, 210});
+        }
+    }
+    for (double z = 0.2; z <= 2.61; z += 0.12) {
+        for (double x = 0.0; x <= 5.001; x += 0.06) {
+            pts.push_back(SynthPt3D{x, 0.0, z, 6, 190, 190, 190});
+            pts.push_back(SynthPt3D{x, -0.25, z, 6, 190, 190, 190});
+        }
+        for (double y = 0.0; y <= 3.001; y += 0.06) {
+            pts.push_back(SynthPt3D{0.0, y, z, 6, 190, 190, 190});
+        }
+    }
+
+    const QString las12Path = tmpDir.filePath(QStringLiteral("double_wall_v12_pdrf3.las"));
+    QVERIFY(writeSyntheticLas(las12Path, pts, 2, 3));
+
+    AiPointCloudLoadOptions lopts;
+    lopts.voxelSizeM = 0.03;
+    lopts.enableOutlierRemoval = false;
+    AiPointCloudData cloud;
+    QVERIFY2(AiPointCloudSlicer::loadPointCloud(las12Path, lopts, cloud), qPrintable(cloud.error));
+    QCOMPARE(cloud.lasVersionMinor, 2);
+    QCOMPARE(cloud.lasPointFormat, 3);
+    QVERIFY(cloud.hasFloorPlane && std::fabs(cloud.floorZ - 0.0) <= 0.05);
+    QVERIFY(cloud.hasCeilingPlane && std::fabs(cloud.ceilingZ - 2.8) <= 0.05);
+    QVERIFY(!cloud.statsJson().value(QStringLiteral("detected_horizontal_planes_z")).toArray().isEmpty());
+
+    AiPointCloudSliceOptions sopts;
+    sopts.mode = AiPointCloudSliceOptions::Mode::HorizontalPlan;
+    sopts.detectPairedWalls = true;
+    sopts.minWallThicknessM = 0.12;
+    sopts.maxWallThicknessM = 0.50;
+
+    AiPointCloudSliceResult slice;
+    QVERIFY2(AiPointCloudSlicer::extractSlice(cloud, sopts, slice), qPrintable(slice.error));
+    QVERIFY2(!slice.wallCenterlines.isEmpty(), "Expected double-sided 0.25 m wall centerline to be detected");
+    bool found025Wall = false;
+    for (const AiPointCloudSegment2D &cl : slice.wallCenterlines) {
+        if (std::fabs(cl.wallThicknessM - 0.25) <= 0.04) found025Wall = true;
+    }
+    QVERIFY2(found025Wall, "Expected paired wall with thickness ~0.25 m");
+    QCOMPARE(slice.statsJson().value(QStringLiteral("wall_centerlines_count")).toInt(), slice.wallCenterlines.size());
+
+    const QString dxf12 = tmpDir.filePath(QStringLiteral("double_wall.dxf"));
+    const QString png12 = tmpDir.filePath(QStringLiteral("double_wall.png"));
+    QString err;
+    QVERIFY2(AiPointCloudSlicer::writeSliceDxf(slice, dxf12, true, 1000, true, &err), qPrintable(err));
+    QVERIFY2(AiPointCloudSlicer::renderSlicePreviewPng(slice, png12, 960, 720, true, &err), qPrintable(err));
+    QVERIFY(QFileInfo::exists(dxf12));
+    QVERIFY(QFileInfo(png12).size() > 3000);
+
+    if (!AiDwgEngine::findDwgCoreExe().isEmpty()) {
+        const QJsonObject insp = inspectDxf(dxf12);
+        QVERIFY(layerEntityCount(insp, "PC_WALL_CONTOURS") >= 3);
+    }
+
+    // 2) End-to-end XYZ cloud -> slice -> DXF -> AiDwgCore
+    const QString xyzPath = tmpDir.filePath(QStringLiteral("e2e_room.xyz"));
+    {
+        QFile f(xyzPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        for (const auto &p : pts) {
+            f.write(QByteArray::number(p.x, 'f', 4) + ' ' +
+                    QByteArray::number(p.y, 'f', 4) + ' ' +
+                    QByteArray::number(p.z, 'f', 4) + '\n');
+        }
+    }
+    AiPointCloudData xyzCloud;
+    QVERIFY2(AiPointCloudSlicer::loadPointCloud(xyzPath, lopts, xyzCloud), qPrintable(xyzCloud.error));
+    AiPointCloudSliceResult xyzSlice;
+    QVERIFY2(AiPointCloudSlicer::extractSlice(xyzCloud, sopts, xyzSlice), qPrintable(xyzSlice.error));
+    const QString xyzDxf = tmpDir.filePath(QStringLiteral("e2e_xyz.dxf"));
+    QVERIFY2(AiPointCloudSlicer::writeSliceDxf(xyzSlice, xyzDxf, true, 500, true, &err), qPrintable(err));
+    QVERIFY(QFileInfo::exists(xyzDxf));
 }
 
 QTEST_MAIN(tst_AiScanAndPointCloud)
