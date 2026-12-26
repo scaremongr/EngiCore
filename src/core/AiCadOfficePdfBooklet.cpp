@@ -6,6 +6,7 @@
 #include "documents/AiPdfDocumentReader.h"
 #include "documents/AiPdfVectorExtractor.h"
 #include "documents/AiPdfVisualDiffEngine.h"
+#include "documents/AiRasterToCadVectorizer.h"
 
 #include <QDir>
 #include <QFile>
@@ -279,6 +280,52 @@ QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
     if (filePath.isEmpty() || !QFileInfo::exists(filePath)) {
         cleanup();
         return makeError(QStringLiteral("PDF-файл не найден: %1").arg(filePath));
+    }
+
+    const QString inExt = QFileInfo(filePath).suffix().trimmed().toLower();
+    const bool isRasterImageInput = (inExt == QLatin1String("png") || inExt == QLatin1String("jpg") ||
+                                     inExt == QLatin1String("jpeg") || inExt == QLatin1String("tif") ||
+                                     inExt == QLatin1String("tiff") || inExt == QLatin1String("bmp"));
+    if (isRasterImageInput) {
+        const QString dxfPath = resolveOutputArg(args, "export_dxf_path", defaultTempDir());
+        if (dxfPath.isEmpty()) {
+            cleanup();
+            return makeError(QStringLiteral("Для растрового чертежа (%1) укажите export_dxf_path (.dxf) для векторизации.").arg(QFileInfo(filePath).fileName()));
+        }
+        QString err;
+        AiRasterVectorizeOptions rOpts;
+        rOpts.dpi = qBound(150, args.value(QStringLiteral("raster_dpi")).toInt(300), 600);
+        rOpts.allowOverwrite = overwriteAllowed(args);
+        const QJsonValue scale = args.value(QStringLiteral("drawing_scale"));
+        const QString scaleText = scale.isDouble() ? QString::number(scale.toDouble()) : scale.toString();
+        if (!scaleText.trimmed().isEmpty() && !AiPdfVectorExtractor::parseDrawingScale(scaleText, rOpts.drawingScale)) {
+            cleanup();
+            return makeError(QStringLiteral("Некорректный drawing_scale «%1»: ожидается, например, 1:100.").arg(scaleText));
+        }
+        if (QFileInfo(dxfPath).suffix().compare(QLatin1String("dxf"), Qt::CaseInsensitive) != 0) {
+            cleanup();
+            return makeError(QStringLiteral("export_dxf_path должен указывать на файл .dxf: %1").arg(dxfPath));
+        }
+        if (!boundaryAllows(args, "export_dxf_path", dxfPath, true, &err)) {
+            cleanup();
+            return makeError(err);
+        }
+        AiRasterVectorizeResult rRes;
+        if (!AiRasterToCadVectorizer::vectorizeImageFile(filePath, dxfPath, rOpts, rRes) || !rRes.ok) {
+            cleanup();
+            return makeError(rRes.error.isEmpty() ? QStringLiteral("Ошибка векторизации растрового чертежа.") : rRes.error);
+        }
+        cleanup();
+        QJsonObject stats = rRes.statsJson();
+        stats.insert(QStringLiteral("dxf_created"), true);
+        stats.insert(QStringLiteral("raster_vectorized"), true);
+        stats.insert(QStringLiteral("dxf_path"), QDir::toNativeSeparators(dxfPath));
+        return makeOk(QJsonObject{
+            {QStringLiteral("title"), docTitle.isEmpty() ? QFileInfo(filePath).fileName() : docTitle},
+            {QStringLiteral("total_pages"), 1},
+            {QStringLiteral("scanned_pages_count"), 1},
+            {QStringLiteral("vector_export"), stats}
+        });
     }
 
     QString runtimeErr;

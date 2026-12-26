@@ -289,13 +289,48 @@ QWidget *AiFirstRunWizard::buildWorkspacePage()
     row->addWidget(browseBtn);
     lay->addLayout(row);
 
-    auto *demoBtn = new QPushButton(tr("Открыть демо-проект «Двухэтажный дом»"), page);
+    struct DemoSpec { const char *dirName; QString label; };
+    const QList<DemoSpec> demoSpecs = {
+        {"house_2f_pilot",        tr("🏗 Двухэтажный дом (АР / КР / ИОС · BIM)")},
+        {"mech_reducer_eskd_iso", tr("⚙️ Приводной узел (ЕСКД / ISO · STEP 3D)")},
+        {"mep_power_and_hvac",    tr("⚡ Электроснабжение и вентиляция (ЭОМ / ОВ)")}
+    };
+    auto findNamedDemo = [](const QString &folderName) -> QString {
+        QDir dir(QCoreApplication::applicationDirPath());
+        for (int up = 0; up < 5; ++up) {
+            const QString path = dir.filePath(QStringLiteral("examples/") + folderName);
+            if (QFileInfo(path).isDir()) return QDir::cleanPath(path);
+            if (!dir.cdUp()) break;
+        }
+        return {};
+    };
+
+    auto *demoRow = new QHBoxLayout();
+    auto *demoCombo = new QComboBox(page);
+    demoCombo->setObjectName(QStringLiteral("aiWizardDemoCombo"));
+    for (const DemoSpec &ds : demoSpecs) {
+        const QString p = findNamedDemo(QLatin1String(ds.dirName));
+        if (!p.isEmpty()) {
+            demoCombo->addItem(ds.label, p);
+        }
+    }
+    const QString demo = findDemoProject();
+    if (demoCombo->count() == 0 && !demo.isEmpty()) {
+        demoCombo->addItem(tr("Двухэтажный дом"), demo);
+    }
+    demoCombo->setVisible(demoCombo->count() > 1);
+
+    auto *demoBtn = new QPushButton(demoCombo->count() > 1
+                                        ? tr("Открыть выбранный демо-проект")
+                                        : tr("Открыть демо-проект «Двухэтажный дом»"),
+                                    page);
     demoBtn->setObjectName(QStringLiteral("aiWizardDemoBtn"));
     demoBtn->setAutoDefault(false);
-    const QString demo = findDemoProject();
-    demoBtn->setEnabled(!demo.isEmpty());
-    if (demo.isEmpty()) demoBtn->setToolTip(tr("Папка examples не входит в эту сборку."));
-    lay->addWidget(demoBtn);
+    demoBtn->setEnabled(demoCombo->count() > 0);
+    if (demoCombo->count() == 0) demoBtn->setToolTip(tr("Папка examples не входит в эту сборку."));
+    if (demoCombo->count() > 1) demoRow->addWidget(demoCombo, 1);
+    demoRow->addWidget(demoBtn);
+    lay->addLayout(demoRow);
 
     mFolderStatus = new QLabel(page);
     mFolderStatus->setObjectName(QStringLiteral("aiWizardFolderStatus"));
@@ -309,10 +344,13 @@ QWidget *AiFirstRunWizard::buildWorkspacePage()
         const QString dir = QFileDialog::getExistingDirectory(this, tr("Рабочая папка проекта"), start);
         if (!dir.isEmpty()) setWorkspaceFolder(dir);
     });
-    connect(demoBtn, &QPushButton::clicked, this, [this, demo]() {
+    connect(demoBtn, &QPushButton::clicked, this, [this, demoCombo, demo]() {
+        const QString chosenDemo = (demoCombo && demoCombo->count() > 0)
+            ? demoCombo->currentData().toString()
+            : demo;
         const QString docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
         QString err;
-        const QString created = copyDemoProject(demo, QDir(docs).filePath(QStringLiteral("AiEngineer")), &err);
+        const QString created = copyDemoProject(chosenDemo, QDir(docs).filePath(QStringLiteral("AiEngineer")), &err);
         if (created.isEmpty()) {
             mFolderStatus->setText(err);
             return;
@@ -344,9 +382,11 @@ QString AiFirstRunWizard::copyDemoProject(const QString &sourceDir, const QStrin
 
     // Always create a fresh sibling folder: an earlier copy may already contain user work.
     const QDir parent(destParent);
-    QString target = parent.filePath(QLatin1String(kDemoFolder));
+    QString folderBase = QFileInfo(QDir::cleanPath(sourceDir)).fileName().trimmed();
+    if (folderBase.isEmpty()) folderBase = QLatin1String(kDemoFolder);
+    QString target = parent.filePath(folderBase);
     for (int n = 2; QFileInfo::exists(target); ++n) {
-        target = parent.filePath(QStringLiteral("%1_%2").arg(QLatin1String(kDemoFolder)).arg(n));
+        target = parent.filePath(QStringLiteral("%1_%2").arg(folderBase).arg(n));
     }
     if (!QDir().mkpath(target)) {
         return fail(tr("Не удалось создать папку %1").arg(QDir::toNativeSeparators(target)));

@@ -19,6 +19,7 @@
 #include <random>
 #include <vector>
 
+#include "AiAgentService.h"
 #include "AiCadOfficeEngine.h"
 #include "AiDwgEngine.h"
 #include "AiToolCancellation.h"
@@ -269,6 +270,7 @@ private slots:
     void testW5205FloorplanSliceRansacDoorwayDxfAndVisionPng();
     void testW5205VerticalProfileSliceDxfAndVisionPng();
     void testW5206DoubleSidedWallPairingLas12AndPlyXyzEndToEnd();
+    void testW5CrossStreamAgentServiceRasterAndPointCloudTools();
 };
 
 void tst_AiScanAndPointCloud::testW5201SauvolaUnevenLightingSpecklesDeskewOcrMaskAndSkeleton()
@@ -1263,6 +1265,97 @@ void tst_AiScanAndPointCloud::testW5206DoubleSidedWallPairingLas12AndPlyXyzEndTo
     const QString xyzDxf = tmpDir.filePath(QStringLiteral("e2e_xyz.dxf"));
     QVERIFY2(AiPointCloudSlicer::writeSliceDxf(xyzSlice, xyzDxf, true, 500, true, &err), qPrintable(err));
     QVERIFY(QFileInfo::exists(xyzDxf));
+}
+
+void tst_AiScanAndPointCloud::testW5CrossStreamAgentServiceRasterAndPointCloudTools()
+{
+    QTemporaryDir rootTmp;
+    QVERIFY(rootTmp.isValid());
+    const QString wsDir = rootTmp.filePath(QStringLiteral("workspace"));
+    const QString tempDir = rootTmp.filePath(QStringLiteral("temp"));
+    const QString outsideDir = rootTmp.filePath(QStringLiteral("outside"));
+    QVERIFY(QDir().mkpath(wsDir));
+    QVERIFY(QDir().mkpath(tempDir));
+    QVERIFY(QDir().mkpath(outsideDir));
+
+    AiAgentService svc;
+    AiToolExecutionContext ctx = AiToolExecutionContext::makeApprovedPlanAction({wsDir}, false);
+    ctx.fileBoundary.enforceBoundaries = true;
+    ctx.fileBoundary.allowedReadRoots = {wsDir};
+    ctx.fileBoundary.allowedWriteRoots = {wsDir};
+    ctx.fileBoundary.workspaceOutputRoot = wsDir;
+    ctx.fileBoundary.tempWorkingRoot = tempDir;
+
+    // 1) Direct PNG raster scan -> DXF via AiAgentService::executeTool("inspect_pdf_booklet")
+    QImage scanImg(640, 480, QImage::Format_Grayscale8);
+    scanImg.fill(252);
+    {
+        QPainter p(&scanImg);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(QPen(QColor(15, 15, 15), 5.0));
+        p.drawRect(QRectF(80.0, 80.0, 320.0, 200.0));
+        p.drawEllipse(QPointF(500.0, 220.0), 60.0, 60.0);
+    }
+    const QString pngIn = QDir(wsDir).filePath(QStringLiteral("flange_sheet.png"));
+    const QString dxfOut = QDir(wsDir).filePath(QStringLiteral("flange_sheet.dxf"));
+    QVERIFY(scanImg.save(pngIn, "PNG"));
+
+    const QJsonObject rasterRes = svc.executeTool(
+        QStringLiteral("inspect_pdf_booklet"),
+        QJsonObject{
+            {QStringLiteral("file_path"), pngIn},
+            {QStringLiteral("export_dxf_path"), dxfOut},
+            {QStringLiteral("vectorize_raster_scan"), true},
+            {QStringLiteral("raster_dpi"), 254},
+            {QStringLiteral("drawing_scale"), QStringLiteral("1:10")}
+        },
+        ctx);
+    QVERIFY2(rasterRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(rasterRes).toJson(QJsonDocument::Compact))));
+    const QJsonObject vecExport = rasterRes.value(QStringLiteral("result")).toObject()
+                                      .value(QStringLiteral("vector_export")).toObject();
+    QVERIFY(vecExport.value(QStringLiteral("dxf_created")).toBool());
+    QVERIFY(vecExport.value(QStringLiteral("raster_vectorized")).toBool());
+    QVERIFY(QFileInfo::exists(dxfOut));
+
+    // Boundary check: out-of-workspace export_dxf_path must be rejected before creating any file
+    const QString blockedDxf = QDir(outsideDir).filePath(QStringLiteral("escape.dxf"));
+    const QJsonObject deniedRes = svc.executeTool(
+        QStringLiteral("inspect_pdf_booklet"),
+        QJsonObject{
+            {QStringLiteral("file_path"), pngIn},
+            {QStringLiteral("export_dxf_path"), blockedDxf},
+            {QStringLiteral("vectorize_raster_scan"), true}
+        },
+        ctx);
+    QVERIFY(!deniedRes.value(QStringLiteral("ok")).toBool());
+    QVERIFY(!QFileInfo::exists(blockedDxf));
+
+    // 2) Point cloud LAS 1.4 -> 2D floor-plan DXF + Vision PNG via AiAgentService::executeTool("slice_ifc_to_dwg")
+    const auto roomPts = generateSyntheticRoomCloud(0.0, 0.0, 0.0, false);
+    const QString lasIn = QDir(wsDir).filePath(QStringLiteral("scan_room.las"));
+    const QString sliceDxfOut = QDir(wsDir).filePath(QStringLiteral("scan_room_plan.dxf"));
+    QVERIFY(writeSyntheticLas(lasIn, roomPts, 4, 7));
+
+    const QJsonObject pcRes = svc.executeTool(
+        QStringLiteral("slice_ifc_to_dwg"),
+        QJsonObject{
+            {QStringLiteral("file_path"), lasIn},
+            {QStringLiteral("output_path"), sliceDxfOut},
+            {QStringLiteral("plan_cut_height_m"), 1.2},
+            {QStringLiteral("slice_thickness_m"), 0.30},
+            {QStringLiteral("also_render_preview"), true}
+        },
+        ctx);
+    QVERIFY2(pcRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(pcRes).toJson(QJsonDocument::Compact))));
+    const QJsonObject pcBody = pcRes.value(QStringLiteral("result")).toObject();
+    QVERIFY(QFileInfo::exists(sliceDxfOut));
+    QVERIFY(pcBody.contains(QStringLiteral("point_cloud")));
+    QVERIFY(pcBody.value(QStringLiteral("extracted_segments_count")).toInt() >= 4);
+    const QJsonArray visionImgs = pcBody.value(QStringLiteral("_vision_images")).toArray();
+    QCOMPARE(visionImgs.size(), 1);
+    QVERIFY(visionImgs.first().toString().startsWith(QStringLiteral("data:image/png;base64,")));
 }
 
 QTEST_MAIN(tst_AiScanAndPointCloud)

@@ -12,6 +12,7 @@
 #include "engineering/AiIncrementalDisciplineRegister.h"
 #include "engineering/AiMepGraphCalcVerifier.h"
 #include "engineering/AiMepGraphExtractor.h"
+#include "engineering/AiPointCloudSlicer.h"
 #include "engineering/AiSpatialClashEngine.h"
 #include "twin/AiBuildingIr.h"
 #include "twin/AiProjectTwinSync.h"
@@ -1509,7 +1510,76 @@ QJsonObject AiBimEngine::sliceIfcToDwg(const QJsonObject &args)
 {
     const QString ifcPath = args.value(QStringLiteral("file_path")).toString().trimmed();
     if (ifcPath.isEmpty()) {
-        return makeError(QStringLiteral("Укажите file_path к .ifc файлу для 2D-нарезки планов/разрезов/фасадов."));
+        return makeError(QStringLiteral("Укажите file_path к .ifc модели или облаку точек (.las, .ply, .xyz, .pts) для 2D-нарезки."));
+    }
+
+    const QString inExt = QFileInfo(ifcPath).suffix().trimmed().toLower();
+    if (inExt == QLatin1String("las") || inExt == QLatin1String("ply") ||
+        inExt == QLatin1String("xyz") || inExt == QLatin1String("pts")) {
+        AiPointCloudLoadOptions loadOpts;
+        AiPointCloudData cloud;
+        if (!AiPointCloudSlicer::loadPointCloud(ifcPath, loadOpts, cloud) || !cloud.ok) {
+            return makeError(cloud.error.isEmpty() ? QStringLiteral("Ошибка загрузки облака точек.") : cloud.error);
+        }
+        AiPointCloudSliceOptions sOpts;
+        for (const QJsonValue &vv : args.value(QStringLiteral("views")).toArray()) {
+            const QString v = vv.toString().trimmed().toLower();
+            if (v == QLatin1String("section") || v == QLatin1String("profile")) {
+                sOpts.mode = AiPointCloudSliceOptions::Mode::VerticalProfile;
+                if (args.value(QStringLiteral("section_axis")).toString().trimmed().toLower() == QLatin1String("x")) {
+                    const double xCut = args.contains(QStringLiteral("section_cut_m"))
+                        ? args.value(QStringLiteral("section_cut_m")).toDouble(0.5 * (cloud.minX + cloud.maxX))
+                        : 0.5 * (cloud.minX + cloud.maxX);
+                    sOpts.profileStart = QPointF(xCut, cloud.minY);
+                    sOpts.profileEnd = QPointF(xCut, cloud.maxY);
+                } else {
+                    const double yCut = args.contains(QStringLiteral("section_cut_m"))
+                        ? args.value(QStringLiteral("section_cut_m")).toDouble(0.5 * (cloud.minY + cloud.maxY))
+                        : 0.5 * (cloud.minY + cloud.maxY);
+                    sOpts.profileStart = QPointF(cloud.minX, yCut);
+                    sOpts.profileEnd = QPointF(cloud.maxX, yCut);
+                }
+            }
+        }
+        if (args.contains(QStringLiteral("plan_cut_height_m")) && !args.value(QStringLiteral("plan_cut_height_m")).isNull()) {
+            const double rel = args.value(QStringLiteral("plan_cut_height_m")).toDouble(1.2);
+            sOpts.sliceHeightM = (cloud.hasFloorPlane ? cloud.floorZ : cloud.minZ) + rel;
+        }
+        if (args.contains(QStringLiteral("slice_thickness_m")) && !args.value(QStringLiteral("slice_thickness_m")).isNull()) {
+            sOpts.sliceThicknessM = qBound(0.02, args.value(QStringLiteral("slice_thickness_m")).toDouble(0.25), 5.0);
+        }
+        AiPointCloudSliceResult sliceRes;
+        if (!AiPointCloudSlicer::extractSlice(cloud, sOpts, sliceRes) || !sliceRes.ok) {
+            return makeError(sliceRes.error.isEmpty() ? QStringLiteral("Ошибка 2D-нарезки облака точек.") : sliceRes.error);
+        }
+        QString dxfOut = args.value(QStringLiteral("output_path")).toString().trimmed();
+        if (dxfOut.isEmpty()) {
+            const QString stem = QFileInfo(ifcPath).completeBaseName().isEmpty()
+                ? QStringLiteral("pointcloud")
+                : QFileInfo(ifcPath).completeBaseName();
+            dxfOut = QDir(QDir::tempPath()).filePath(QStringLiteral("%1_slice.dxf").arg(stem));
+        }
+        QString dxfErr;
+        if (!AiPointCloudSlicer::writeSliceDxf(sliceRes, dxfOut, true, sOpts.maxDxfSamplePoints, true, &dxfErr)) {
+            return makeError(dxfErr.isEmpty() ? QStringLiteral("Не удалось сохранить DXF среза облака точек.") : dxfErr);
+        }
+        QJsonObject outJson = sliceRes.statsJson();
+        outJson.insert(QStringLiteral("point_cloud"), cloud.statsJson());
+        outJson.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(dxfOut));
+        if (args.value(QStringLiteral("also_render_preview")).toBool(true)) {
+            const QString pngPath = dxfOut + QStringLiteral(".preview.png");
+            QString pngErr;
+            if (AiPointCloudSlicer::renderSlicePreviewPng(sliceRes, pngPath, 1200, 900, true, &pngErr)) {
+                outJson.insert(QStringLiteral("preview_png_path"), QDir::toNativeSeparators(pngPath));
+                QFile pf(pngPath);
+                if (pf.open(QIODevice::ReadOnly)) {
+                    const QString dataUri = QStringLiteral("data:image/png;base64,") +
+                                            QString::fromLatin1(pf.readAll().toBase64());
+                    outJson.insert(QStringLiteral("_vision_images"), QJsonArray{dataUri});
+                }
+            }
+        }
+        return makeOk(outJson);
     }
 
     QString outPath = args.value(QStringLiteral("output_path")).toString().trimmed();

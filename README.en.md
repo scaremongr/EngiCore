@@ -39,10 +39,11 @@ Checksums are in `SHA256SUMS.txt`.
 - `DwgEditSession` editing sessions with checkpoints, undo and redo, designed for drawings with 50,000 objects or more.
 - Sheet checks for overlaps, tiny text and clipped views, with close-ups of problem areas.
 
-### 3D and OpenBIM
+### 3D, OpenBIM and point clouds
 
-- Parts and assemblies from primitives, boolean operations, holes and arrays.
+- Parts and assemblies from primitives, boolean operations, holes, arrays and assembly `mates[]`.
 - Export to IFC4 and STEP AP214; IFC and STEP import with the built-in engine.
+- Floor-plan and vertical section DXF extraction from laser point clouds (`.las` 1.2–1.4, `.ply`, `.xyz`, `.pts`) with density preview PNGs.
 - Materials, mass and centre of gravity. The mass goes into the title block.
 - Views and sections from 3D with hidden lines and hatching to ESKD and ISO.
 - Project Twin: one model of the facility that produces plans, sections and IFC, and tracks outdated files.
@@ -52,11 +53,11 @@ Checksums are in `SHA256SUMS.txt`.
 - `AiEngineeringSolver`: expressions with SI units, matrices, linear systems, root finding, `assert` checks.
 - Ready-made procedures: loads and cables (I_B ≤ I_n ≤ I_z), short-circuit currents, ducts, pipes, heat loss, preliminary structural sizing.
 
-### Documents and PDF
+### Documents, PDF and scans
 
 - DOCX and XLSX without MS Office: creation, editing, version comparison, live formulas.
 - Tables and title blocks extracted from PDF with rows and columns preserved.
-- Redline-Diff between two PDF revisions, and vector PDF to DXF conversion.
+- Redline-Diff between two PDF revisions, and conversion of vector PDFs, scanned PDFs and raster images (PNG/JPG/TIFF) to DXF.
 - Volume assembly with a title page, contents and continuous page numbering.
 - Specification reconciliation across DWG, Excel, Word and PDF.
 
@@ -184,9 +185,8 @@ CMake options: `AICORE_BUILD_UI`, `AICORE_BUILD_APP`, `AICORE_BUILD_CLI`, `AICOR
 
 ## Limitations of version 1.0
 
-- PDF Redline-Diff and PDF to DXF conversion are available from the chat only if `inspect_pdf_booklet` is in the tool list. In other builds they are called from C++.
-- Not every build accepts the `mates[]` parameter of `build_cad_3d`. Without it, part positions are given as coordinates.
 - Drawings and calculations are generated automatically. An engineer must review them before issue.
+- The `AiEngineer` desktop application is packaged for 64-bit Windows; prebuilt Linux packages ship the `AiCoreCheck` CLI, MCP server and headless `AiCore` library.
 
 ## Documentation
 

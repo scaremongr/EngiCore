@@ -1172,20 +1172,22 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "inspect_pdf_booklet",
-        "Inspect a PDF booklet/drawing set (GOST 2.301 paper formats, orientation anomalies, blank/scan/text-layer audit), optionally build a visual Redline-Diff against a baseline PDF (`compare_with_path` + optional `output_diff_pdf` & Vision PNGs with sheet-code/content matching and shift compensation), or convert a vector PDF drawing page directly into AutoCAD R2000 DXF in real mm (`export_dxf_path`, `export_page`, `drawing_scale`, `dxf_layer_mode`) with zero external dependencies.",
+        "Inspect a PDF booklet/drawing set (GOST 2.301 paper formats, orientation anomalies, blank/scan/text-layer audit), optionally build a visual Redline-Diff against a baseline PDF (`compare_with_path` + optional `output_diff_pdf` & Vision PNGs with sheet-code/content matching and shift compensation), or convert a vector PDF drawing page — OR a raster scan PDF / PNG / JPG / TIFF drawing image (`vectorize_raster_scan=true`) — directly into editable UTF-8 DXF in real mm (`export_dxf_path`, `export_page`, `drawing_scale`) with zero external dependencies.",
         true, "documents",
         QJsonObject{
             {"plot_id", propInt("Host PDF document ID to inspect.")},
-            {"file_path", propString("Local PDF file path to inspect (newer revision when compare_with_path is given).")},
+            {"file_path", propString("Local PDF file path to inspect (newer revision when compare_with_path is given; may also be a raster drawing .png/.jpg/.tif/.bmp when export_dxf_path is set).")},
             {"max_pages_detail", propInt("Max per-page records to include in output (default 200).")},
             {"compare_with_path", propString("Optional baseline/older local PDF path for visual Redline-Diff (AiPdfVisualDiffEngine: title-block/content sheet pairing, shift compensation, table diff, and changed regions).")},
             {"output_diff_pdf", propString("Optional output .pdf path to write a multi-page Redline-Diff PDF containing changed sheets.")},
             {"include_diff_images", propBool("Attach Redline PNG vision images of the most changed sheets when compare_with_path is set (default true).")},
             {"max_diff_images", propInt("Maximum Redline vision PNG images to attach (default 4, range 1..12).")},
-            {"export_dxf_path", propString("Optional output .dxf path to extract vector geometry and text from the PDF page into an AutoCAD R2000 DXF in real mm (AiPdfVectorExtractor).")},
+            {"export_dxf_path", propString("Optional output .dxf path to extract vector geometry and text (or vectorize a raster scan) into an AutoCAD DXF in real mm.")},
             {"export_page", propInt("1-based PDF page number to extract to DXF when export_dxf_path is set (default 1).")},
-            {"drawing_scale", propString("Drawing scale for PDF->DXF real mm conversion, e.g. '1:100', '1:50', '2:1', or '100' (default '1:1').")},
+            {"drawing_scale", propString("Drawing scale for PDF/Scan->DXF real mm conversion, e.g. '1:100', '1:50', '2:1', or '100' (default '1:1').")},
             {"dxf_layer_mode", propEnum("DXF layer grouping mode for vector export: 'kind' (default), 'color', or 'source' (PDF optional-content layers).", {"kind", "color", "source"})},
+            {"vectorize_raster_scan", propBool("When true, automatically vectorizes raster-only PDF scan pages (Sauvola binarization, deskew, Zhang-Suen skeletonization, Kasa/Pratt circles & arcs, OCR text layer) into DXF (default false; always enabled for .png/.jpg/.tif/.bmp inputs).")},
+            {"raster_dpi", propInt("Render/input DPI for raster scan vectorization (default 300, range 150..600).")},
             {"overwrite_dest", propBool("Allow overwriting an existing output_diff_pdf or export_dxf_path file (default false).")}
         }));
 
@@ -1293,14 +1295,15 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "slice_ifc_to_dwg",
-        "Pure-C++20 IFC slicer: slices/projects any valid OpenBIM .ifc model (buildings AND compact mechanical/general 3D parts) into deterministic 2D views (plan, top, section, front/south/facade_south, back/north/facade_north, right/east/facade_east, left/west/facade_west) with true 3D face silhouette/crease projection, plane cross-sections with ESKD/ISO `ANSI31` hatching (hole island exclusion & alternating 45/135 deg angles), automatic dash-dot centerlines (`IR_Осевые`) for holes/shafts, and GOST 2.104 Form 1 / ISO 7200 title-block mass & material, producing a multi-sheet or single-sheet DWG via AiDwgEngine.",
+        "Pure-C++20 3D-to-2D slicer: slices/projects any OpenBIM `.ifc` model OR 3D laser-scan point cloud (`.las` 1.2-1.4, `.ply`, `.xyz`, `.pts` via AiPointCloudSlicer with floor/ceiling auto-detection, 2D RANSAC wall extraction & Vision density heatmap PNG) into deterministic 2D CAD views (plan, top, section, facades). For IFC models produces DWG views with 3D HLR, ESKD/ISO `ANSI31` section hatching, dash-dot centerlines, and GOST 2.104 Form 1 / ISO 7200 title-block mass & material; for point clouds exports UTF-8 DXF (`AC1021`) wall contours & density preview.",
         false, "bim",
         QJsonObject{
-            {"file_path", propString("Local path to .ifc model.")},
-            {"output_path", propString("Output .dwg path (auto-generated if omitted).")},
-            {"views", propStringArray("Views to slice/project ('plan', 'top', 'section', 'front'/'facade_south', 'back'/'facade_north', 'right'/'facade_east', 'left'/'facade_west'; defaults to all 6 architectural views).")},
+            {"file_path", propString("Local path to `.ifc` model OR 3D point cloud (`.las`, `.ply`, `.xyz`, `.pts`).")},
+            {"output_path", propString("Output `.dwg` (for IFC) or `.dxf` (for point clouds) path (auto-generated if omitted).")},
+            {"views", propStringArray("Views to slice/project ('plan', 'top', 'section', 'front'/'facade_south', 'back'/'facade_north', 'right'/'facade_east', 'left'/'facade_west'; defaults to all 6 architectural views for IFC, 'plan' for point clouds).")},
             {"storey", propString("Storey name for plan slicing (or 'ALL' to slice every storey).")},
-            {"plan_cut_height_m", propNumber("Horizontal cut height above storey/base elevation in meters (scale-agnostic; default 1.2 m for buildings, mid-height for compact parts).")},
+            {"plan_cut_height_m", propNumber("Horizontal cut height above storey/floor elevation in meters (default 1.2 m for buildings/point clouds, mid-height for compact parts).")},
+            {"slice_thickness_m", propNumber("Point-cloud slice slab thickness in meters (default 0.25 m).")},
             {"section_axis", propEnum("Section cut plane axis ('y' or 'x'; default 'y').", {"y", "x"})},
             {"section_cut_m", propNumber("Optional explicit section cut coordinate in meters.")},
             {"section_name", propString("Section designation label (default '1-1').")},
@@ -1315,7 +1318,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"title_block_material", propString("Optional material designation written into the title block (e.g. 'Сталь 45 ГОСТ 1050-2013').")},
             {"title_block_form", propInt("Optional RU_GOST title block form override (1 = ESKD GOST 2.104 Form 1 with Mass & Material, 3 = SPDS; 0 = auto).")},
             {"include_hidden_lines", propBool("Enable dashed hidden edges via geometric 3D HLR on layer IR_Невидимые (default: auto — true for compact mechanical parts/details, false for architectural facades).")},
-            {"also_render_preview", propBool("Render sheet PNG preview via AiDwgCore (default true).")}
+            {"also_render_preview", propBool("Render sheet/slice PNG preview (default true).")}
         },
         {"file_path"}));
 
