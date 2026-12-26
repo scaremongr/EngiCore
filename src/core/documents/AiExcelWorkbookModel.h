@@ -19,7 +19,25 @@ struct AICORE_EXPORT AiExcelDefinedName
     QString name;
     QString localSheetName;
     QString formulaRef;
+    QString resolvedRef;       // formulaRef with structured references replaced with A1 ranges
     bool isExternal = false;
+
+    QJsonObject toJson() const;
+};
+
+/// A structured table (ListObject) from xl/tables/table*.xml.
+struct AICORE_EXPORT AiExcelTable
+{
+    QString name;
+    QString sheetName;
+    QString partPath;
+    int row1 = 0;
+    int col1 = 0;
+    int row2 = 0;
+    int col2 = 0;
+    int headerRows = 1;
+    int totalsRows = 0;
+    QStringList columns;
 
     QJsonObject toJson() const;
 };
@@ -76,6 +94,7 @@ public:
     AiOoxmlPackageAudit packageAudit;
     QList<AiExcelSheetSnapshot> sheets;
     QList<AiExcelDefinedName> definedNames;
+    QList<AiExcelTable> tables;
     AiExcelDependencyGraph graph;
     bool complete = false;
     QStringList limitations;
@@ -83,6 +102,16 @@ public:
 
     const AiExcelSheetSnapshot *findSheet(const QString &sheetName) const;
     const AiExcelCellSnapshot *findCell(const QString &sheetName, const QString &cellRef) const;
+    /// Sheet-scoped names win over workbook-scoped ones, as in Excel.
+    const AiExcelDefinedName *findDefinedName(const QString &name, const QString &sheetName) const;
+
+    /// Replaces Table1[Col], Table1[[#Totals],[Col]], [@Col] and bare table names with absolute
+    /// A1 references for the formula stored in the given cell. External books stay untouched.
+    static QString resolveStructuredRefs(const QString &formula,
+                                         const QString &sheetName,
+                                         int row1,
+                                         int col1,
+                                         const QList<AiExcelTable> &tables);
     QList<AiExcelFormulaDiffItem> diffFormulasAgainst(const AiExcelWorkbookModel &newer) const;
     QJsonObject toSummaryJson() const;
 };
@@ -110,6 +139,7 @@ struct AICORE_EXPORT AiExcelStructuralRefStats
     int sharedFormulasExpanded = 0;
     int autoFiltersUpdated = 0;
     int chartCachesInvalidated = 0;
+    int tablesUpdated = 0;
     QStringList touchedSheets;
     QStringList touchedCharts;
     bool workbookXmlModified = false;
@@ -124,6 +154,7 @@ public:
     QStringList sheetOrder;
     QHash<QString, QString> sheetPartByName; // exact sheet name -> "xl/worksheets/sheetN.xml"
     QStringList chartPartPaths;              // discovered via relationships + xl/charts/*.xml
+    QHash<QString, QString> tableSheetByPart; // "xl/tables/tableN.xml" -> exact sheet name
     QSet<QString> sheetsNeedingSharedExpand;
     QString error;
 
@@ -158,6 +189,28 @@ public:
                                         const AiExcelStructuralRefPlan &plan,
                                         AiExcelStructuralRefStats &statsOut,
                                         QString *errOut = nullptr);
+
+    /// Move conditional formatting, data validation, sort and other sqref-based metadata of one
+    /// worksheet (including its x14 extensions) for a single row operation. With
+    /// currentSheetName != targetSheetName only the formulas inside the rules are rewritten.
+    static bool shiftWorksheetMetadata(QDomDocument &wsDom,
+                                       const QString &currentSheetName,
+                                       const QString &targetSheetName,
+                                       const QStringList &sheetOrder,
+                                       int thresholdRow1,
+                                       int delta,
+                                       bool *changedOut = nullptr,
+                                       QString *errOut = nullptr);
+
+    /// The same for xl/tables/tableN.xml: ref, autoFilter, sortState and stored formulas.
+    static bool shiftTablePart(QDomDocument &tableDom,
+                               const QString &tableSheetName,
+                               const QString &targetSheetName,
+                               const QStringList &sheetOrder,
+                               int thresholdRow1,
+                               int delta,
+                               bool *changedOut = nullptr,
+                               QString *errOut = nullptr);
 
     /// Expand all shared formulas (t="shared") in a worksheet DOM into standalone <f> formulas.
     /// Returns false if a slave shared formula references a missing master si.
