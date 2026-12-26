@@ -25,10 +25,11 @@ struct AICORE_EXPORT AiOfficeConversionRequest
     QString sourcePath;
     QString outputPath;
     QString targetFormat = QStringLiteral("pdf");     // "pdf" | "docx"
-    QString preferredBackend = QStringLiteral("auto"); // "auto" | "word_com" | "libreoffice"
+    QString preferredBackend = QStringLiteral("auto"); // "auto" | "word_com" | "libreoffice" | "native_qt"
     int timeoutMs = 45000;
     bool overwriteDest = false;
     bool simulateEditorsUnavailable = false;
+    bool allowNativeFallback = true;
     std::function<bool(const QString &isolatedProfileDir,
                        const QString &srcPath,
                        const QString &dstPath,

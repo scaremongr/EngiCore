@@ -11,6 +11,7 @@
 #include <QSet>
 #include <QStandardPaths>
 #include <QUuid>
+#include <algorithm>
 
 namespace {
 
@@ -290,7 +291,37 @@ AiWorkspaceDraftEntry AiWorkspaceOverlay::draftFor(const QString &logicalPath) c
 
 QList<AiWorkspaceDraftEntry> AiWorkspaceOverlay::allDrafts() const
 {
-    return mDrafts.values();
+    QList<AiWorkspaceDraftEntry> list = mDrafts.values();
+    std::sort(list.begin(), list.end(), [](const AiWorkspaceDraftEntry &a, const AiWorkspaceDraftEntry &b) {
+        if (a.sequenceOrder != b.sequenceOrder) return a.sequenceOrder < b.sequenceOrder;
+        return a.logicalTargetPath < b.logicalTargetPath;
+    });
+    return list;
+}
+
+QList<AiWorkspaceDraftEntry> AiWorkspaceOverlay::consolidatedStagedChanges(bool includeNoOpUnchanged) const
+{
+    QList<AiWorkspaceDraftEntry> out;
+    const QList<AiWorkspaceDraftEntry> sorted = allDrafts();
+    for (const AiWorkspaceDraftEntry &e : sorted) {
+        if (e.sandboxDraftPath.isEmpty() || !QFileInfo::exists(e.sandboxDraftPath)) {
+            continue;
+        }
+        if (!includeNoOpUnchanged &&
+            e.existedOnDiskBefore &&
+            !e.originalDiskSha256.isEmpty() &&
+            !e.sha256.isEmpty() &&
+            e.sha256 == e.originalDiskSha256) {
+            continue;
+        }
+        out.append(e);
+    }
+    return out;
+}
+
+bool AiWorkspaceOverlay::isLocalFileWriteTool(const QString &toolName, const QJsonObject &args) const
+{
+    return isWriteToolByPolicy(toolName, args);
 }
 
 void AiWorkspaceOverlay::registerDraft(const QString &logicalTargetPath,
@@ -310,13 +341,20 @@ void AiWorkspaceOverlay::registerDraft(const QString &logicalTargetPath,
     AiWorkspaceDraftEntry entry = mDrafts.value(key);
     if (entry.revision == 0) {
         entry.logicalTargetPath = logicalCanon;
+        entry.initialSourceToolName = sourceToolName;
+        entry.sequenceOrder = mNextDraftSeq++;
         entry.existedOnDiskBefore = QFileInfo::exists(logicalCanon) && QFileInfo(logicalCanon).isFile();
         if (entry.existedOnDiskBefore) {
-            entry.originalDiskSha256 = computeFileSha256Hex(logicalCanon);
+            qint64 origSz = 0;
+            entry.originalDiskSha256 = computeFileSha256Hex(logicalCanon, &origSz);
+            entry.originalDiskSizeBytes = origSz;
         }
     }
     entry.sandboxDraftPath = draftClean;
     entry.sourceToolName = sourceToolName;
+    if (!sourceToolName.trimmed().isEmpty()) {
+        entry.toolHistory.append(sourceToolName.trimmed());
+    }
     entry.revision += 1;
     qint64 sz = 0;
     entry.sha256 = computeFileSha256Hex(draftClean, &sz);
@@ -331,11 +369,29 @@ void AiWorkspaceOverlay::discardTarget(const QString &logicalTargetPath)
         logicalCanon = AiFileBoundaryPolicy::resolveCanonicalPath(logicalTargetPath, false);
     }
     const QString key = normalizeKey(logicalCanon);
-    mDrafts.remove(key);
+    const auto it = mDrafts.constFind(key);
+    if (it != mDrafts.constEnd()) {
+        const QString draftPath = it.value().sandboxDraftPath;
+        if (!draftPath.isEmpty() && !mSandboxRoot.isEmpty() &&
+            AiFileBoundaryPolicy::isCanonicalPathInsideRoots(
+                AiFileBoundaryPolicy::resolveCanonicalPath(draftPath, false), {mSandboxRoot})) {
+            QFile::remove(draftPath);
+        }
+        mDrafts.remove(key);
+    }
 }
 
 void AiWorkspaceOverlay::discardAll()
 {
+    if (!mSandboxRoot.isEmpty()) {
+        for (const AiWorkspaceDraftEntry &e : mDrafts) {
+            if (!e.sandboxDraftPath.isEmpty() &&
+                AiFileBoundaryPolicy::isCanonicalPathInsideRoots(
+                    AiFileBoundaryPolicy::resolveCanonicalPath(e.sandboxDraftPath, false), {mSandboxRoot})) {
+                QFile::remove(e.sandboxDraftPath);
+            }
+        }
+    }
     mDrafts.clear();
 }
 
@@ -702,6 +758,11 @@ bool AiWorkspaceOverlay::isWriteToolByPolicy(const QString &toolName, const QJso
     if (toolName == QLatin1String("write_workspace_file") ||
         toolName == QLatin1String("save_project_twin") ||
         toolName == QLatin1String("build_dwg_drawing") ||
+        toolName == QLatin1String("build_dwg_from_twin") ||
+        toolName == QLatin1String("project_2d_elevations_and_sections") ||
+        toolName == QLatin1String("build_ifc_from_twin") ||
+        toolName == QLatin1String("slice_ifc_to_dwg") ||
+        toolName == QLatin1String("build_cad_3d") ||
         toolName == QLatin1String("modify_dwg_geometry") ||
         toolName == QLatin1String("edit_dwg_attributes") ||
         toolName == QLatin1String("replace_dwg_text") ||
@@ -710,8 +771,13 @@ bool AiWorkspaceOverlay::isWriteToolByPolicy(const QString &toolName, const QJso
         toolName == QLatin1String("publish_dwg_album") ||
         toolName == QLatin1String("build_gost_docx") ||
         toolName == QLatin1String("edit_word_document") ||
+        toolName == QLatin1String("merge_word_documents") ||
+        toolName == QLatin1String("generate_iul_docx") ||
+        toolName == QLatin1String("build_expertise_response_docx") ||
         toolName == QLatin1String("build_excel_pro") ||
         toolName == QLatin1String("edit_excel_document") ||
+        toolName == QLatin1String("merge_excel_specs") ||
+        toolName == QLatin1String("merge_pdf_files") ||
         toolName == QLatin1String("convert_to_pdf") ||
         toolName == QLatin1String("package_dwg_etransmit") ||
         toolName == QLatin1String("wblock_export_dwg")) {

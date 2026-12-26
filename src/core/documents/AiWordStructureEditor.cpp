@@ -965,3 +965,575 @@ bool AiWordStructureEditor::applyStructuralEdits(const AiWordStructureEditReques
     resOut.ok = true;
     return true;
 }
+
+// ============================================================================
+// S2-05: Direct DOM-level table structure operations & OMML formula compiler
+// ============================================================================
+
+namespace {
+
+void ensureTblGridPresent(QDomDocument &dom, QDomElement &tblEl)
+{
+    if (!sFirstChildByLocal(tblEl, QStringLiteral("tblGrid")).isNull()) return;
+    const QList<QDomElement> rows = sDirectChildrenByLocal(tblEl, QStringLiteral("tr"));
+    int maxCols = 0;
+    for (const QDomElement &r : rows) {
+        int cols = 0;
+        for (const QDomElement &tc : sDirectChildrenByLocal(r, QStringLiteral("tc"))) {
+            cols += qMax(1, readCellGridSpan(tc));
+        }
+        maxCols = qMax(maxCols, cols);
+    }
+    if (maxCols <= 0) return;
+    QDomElement grid = dom.createElement(QStringLiteral("w:tblGrid"));
+    const int eachW = qMax(1200, 9600 / maxCols);
+    for (int i = 0; i < maxCols; ++i) {
+        QDomElement gc = dom.createElement(QStringLiteral("w:gridCol"));
+        gc.setAttribute(QStringLiteral("w:w"), QString::number(eachW));
+        grid.appendChild(gc);
+    }
+    const QDomElement tblPr = sFirstChildByLocal(tblEl, QStringLiteral("tblPr"));
+    if (!tblPr.isNull()) tblEl.insertAfter(grid, tblPr);
+    else if (!tblEl.firstChild().isNull()) tblEl.insertBefore(grid, tblEl.firstChild());
+    else tblEl.appendChild(grid);
+}
+
+class OmmlLatexParser
+{
+public:
+    OmmlLatexParser(QDomDocument &dom, const QString &src)
+        : mDom(dom), mSrc(src), mPos(0)
+    {}
+
+    void parseSequence(QDomElement &container, QChar stopChar = QChar())
+    {
+        while (mPos < mSrc.size()) {
+            skipSpaces();
+            if (mPos >= mSrc.size()) break;
+            if (!stopChar.isNull() && mSrc.at(mPos) == stopChar) {
+                ++mPos;
+                break;
+            }
+            if (mSrc.at(mPos) == QLatin1Char('}')) {
+                break;
+            }
+            QDomElement atom = parseAtom();
+            if (atom.isNull()) continue;
+
+            // Check for postfix _ and ^ scripts (supporting both a_i^2 and a^2_i)
+            skipSpaces();
+            QDomElement subNode;
+            QDomElement supNode;
+            while (mPos < mSrc.size() && (mSrc.at(mPos) == QLatin1Char('_') || mSrc.at(mPos) == QLatin1Char('^'))) {
+                const QChar scriptOp = mSrc.at(mPos++);
+                skipSpaces();
+                QDomElement scriptArg = mDom.createElement(scriptOp == QLatin1Char('_') ? QStringLiteral("m:sub") : QStringLiteral("m:sup"));
+                parseGroupOrSingle(scriptArg);
+                if (scriptOp == QLatin1Char('_')) subNode = scriptArg;
+                else supNode = scriptArg;
+                skipSpaces();
+            }
+
+            if (!subNode.isNull() && !supNode.isNull()) {
+                QDomElement sss = mDom.createElement(QStringLiteral("m:sSubSup"));
+                QDomElement base = mDom.createElement(QStringLiteral("m:e"));
+                base.appendChild(atom);
+                sss.appendChild(base);
+                sss.appendChild(subNode);
+                sss.appendChild(supNode);
+                container.appendChild(sss);
+            } else if (!supNode.isNull()) {
+                QDomElement ss = mDom.createElement(QStringLiteral("m:sSup"));
+                QDomElement base = mDom.createElement(QStringLiteral("m:e"));
+                base.appendChild(atom);
+                ss.appendChild(base);
+                ss.appendChild(supNode);
+                container.appendChild(ss);
+            } else if (!subNode.isNull()) {
+                QDomElement sb = mDom.createElement(QStringLiteral("m:sSub"));
+                QDomElement base = mDom.createElement(QStringLiteral("m:e"));
+                base.appendChild(atom);
+                sb.appendChild(base);
+                sb.appendChild(subNode);
+                container.appendChild(sb);
+            } else {
+                container.appendChild(atom);
+            }
+        }
+    }
+
+private:
+    void skipSpaces()
+    {
+        while (mPos < mSrc.size() && mSrc.at(mPos).isSpace()) ++mPos;
+    }
+
+    QDomElement makeMathRun(const QString &text, bool normalStyle = false)
+    {
+        QDomElement r = mDom.createElement(QStringLiteral("m:r"));
+        if (normalStyle) {
+            QDomElement rPr = mDom.createElement(QStringLiteral("m:rPr"));
+            QDomElement sty = mDom.createElement(QStringLiteral("m:sty"));
+            sty.setAttribute(QStringLiteral("m:val"), QStringLiteral("p"));
+            rPr.appendChild(sty);
+            r.appendChild(rPr);
+        }
+        QDomElement t = mDom.createElement(QStringLiteral("m:t"));
+        if (text.startsWith(QLatin1Char(' ')) || text.endsWith(QLatin1Char(' '))) {
+            t.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
+        }
+        t.appendChild(mDom.createTextNode(text));
+        r.appendChild(t);
+        return r;
+    }
+
+    void parseGroupOrSingle(QDomElement &target)
+    {
+        skipSpaces();
+        if (mPos >= mSrc.size()) return;
+        if (mSrc.at(mPos) == QLatin1Char('{')) {
+            ++mPos;
+            parseSequence(target, QLatin1Char('}'));
+        } else {
+            QDomElement a = parseAtom();
+            if (!a.isNull()) target.appendChild(a);
+        }
+    }
+
+    QDomElement parseAtom()
+    {
+        skipSpaces();
+        if (mPos >= mSrc.size()) return {};
+        const QChar c = mSrc.at(mPos);
+
+        if (c == QLatin1Char('{')) {
+            ++mPos;
+            // Parse braced group as a parentless fragment wrapped in m:d if needed, or single m:e
+            QDomElement box = mDom.createElement(QStringLiteral("m:box"));
+            QDomElement e = mDom.createElement(QStringLiteral("m:e"));
+            parseSequence(e, QLatin1Char('}'));
+            box.appendChild(e);
+            return box;
+        }
+
+        if (c == QLatin1Char('(')) {
+            ++mPos;
+            QDomElement d = mDom.createElement(QStringLiteral("m:d"));
+            QDomElement dPr = mDom.createElement(QStringLiteral("m:dPr"));
+            QDomElement beg = mDom.createElement(QStringLiteral("m:begChr"));
+            beg.setAttribute(QStringLiteral("m:val"), QStringLiteral("("));
+            QDomElement end = mDom.createElement(QStringLiteral("m:endChr"));
+            end.setAttribute(QStringLiteral("m:val"), QStringLiteral(")"));
+            dPr.appendChild(beg);
+            dPr.appendChild(end);
+            d.appendChild(dPr);
+            QDomElement e = mDom.createElement(QStringLiteral("m:e"));
+            parseSequence(e, QLatin1Char(')'));
+            d.appendChild(e);
+            return d;
+        }
+
+        if (c == QLatin1Char('\\')) {
+            ++mPos;
+            QString cmd;
+            while (mPos < mSrc.size() && mSrc.at(mPos).isLetter()) {
+                cmd += mSrc.at(mPos++);
+            }
+            if (cmd.isEmpty() && mPos < mSrc.size()) {
+                return makeMathRun(QString(mSrc.at(mPos++)));
+            }
+            if (cmd == QLatin1String("frac") || cmd == QLatin1String("dfrac") || cmd == QLatin1String("tfrac")) {
+                QDomElement f = mDom.createElement(QStringLiteral("m:f"));
+                QDomElement num = mDom.createElement(QStringLiteral("m:num"));
+                QDomElement den = mDom.createElement(QStringLiteral("m:den"));
+                parseGroupOrSingle(num);
+                parseGroupOrSingle(den);
+                f.appendChild(num);
+                f.appendChild(den);
+                return f;
+            }
+            if (cmd == QLatin1String("sqrt")) {
+                QDomElement rad = mDom.createElement(QStringLiteral("m:rad"));
+                QDomElement radPr = mDom.createElement(QStringLiteral("m:radPr"));
+                QDomElement deg = mDom.createElement(QStringLiteral("m:deg"));
+                skipSpaces();
+                if (mPos < mSrc.size() && mSrc.at(mPos) == QLatin1Char('[')) {
+                    ++mPos;
+                    parseSequence(deg, QLatin1Char(']'));
+                } else {
+                    QDomElement degHide = mDom.createElement(QStringLiteral("m:degHide"));
+                    degHide.setAttribute(QStringLiteral("m:val"), QStringLiteral("1"));
+                    radPr.appendChild(degHide);
+                }
+                QDomElement e = mDom.createElement(QStringLiteral("m:e"));
+                parseGroupOrSingle(e);
+                rad.appendChild(radPr);
+                rad.appendChild(deg);
+                rad.appendChild(e);
+                return rad;
+            }
+            if (cmd == QLatin1String("sum") || cmd == QLatin1String("int") || cmd == QLatin1String("prod")) {
+                const QString glyph = (cmd == QLatin1String("sum"))
+                    ? QString::fromUtf8("\xE2\x88\x91")
+                    : (cmd == QLatin1String("int") ? QString::fromUtf8("\xE2\x88\xAB")
+                                                   : QString::fromUtf8("\xE2\x88\x8F"));
+                QDomElement nary = mDom.createElement(QStringLiteral("m:nary"));
+                QDomElement nPr = mDom.createElement(QStringLiteral("m:naryPr"));
+                QDomElement chr = mDom.createElement(QStringLiteral("m:chr"));
+                chr.setAttribute(QStringLiteral("m:val"), glyph);
+                nPr.appendChild(chr);
+                QDomElement sub = mDom.createElement(QStringLiteral("m:sub"));
+                QDomElement sup = mDom.createElement(QStringLiteral("m:sup"));
+                skipSpaces();
+                while (mPos < mSrc.size() && (mSrc.at(mPos) == QLatin1Char('_') || mSrc.at(mPos) == QLatin1Char('^'))) {
+                    const QChar op = mSrc.at(mPos++);
+                    if (op == QLatin1Char('_')) parseGroupOrSingle(sub);
+                    else parseGroupOrSingle(sup);
+                    skipSpaces();
+                }
+                if (!sub.hasChildNodes()) {
+                    QDomElement h = mDom.createElement(QStringLiteral("m:subHide"));
+                    h.setAttribute(QStringLiteral("m:val"), QStringLiteral("1"));
+                    nPr.appendChild(h);
+                }
+                if (!sup.hasChildNodes()) {
+                    QDomElement h = mDom.createElement(QStringLiteral("m:supHide"));
+                    h.setAttribute(QStringLiteral("m:val"), QStringLiteral("1"));
+                    nPr.appendChild(h);
+                }
+                QDomElement e = mDom.createElement(QStringLiteral("m:e"));
+                parseGroupOrSingle(e);
+                nary.appendChild(nPr);
+                nary.appendChild(sub);
+                nary.appendChild(sup);
+                nary.appendChild(e);
+                return nary;
+            }
+            if (cmd == QLatin1String("text") || cmd == QLatin1String("mathrm")) {
+                skipSpaces();
+                QString txt;
+                if (mPos < mSrc.size() && mSrc.at(mPos) == QLatin1Char('{')) {
+                    ++mPos;
+                    int depth = 1;
+                    while (mPos < mSrc.size() && depth > 0) {
+                        const QChar ch = mSrc.at(mPos++);
+                        if (ch == QLatin1Char('{')) ++depth;
+                        else if (ch == QLatin1Char('}')) --depth;
+                        if (depth > 0) txt += ch;
+                    }
+                }
+                return makeMathRun(txt, true);
+            }
+            if (cmd == QLatin1String("left") || cmd == QLatin1String("right")) {
+                skipSpaces();
+                if (mPos < mSrc.size()) {
+                    const QChar delim = mSrc.at(mPos++);
+                    if (delim == QLatin1Char('.')) return {};
+                    return makeMathRun(QString(delim), true);
+                }
+                return {};
+            }
+
+            static const QHash<QString, QString> kSymbols = {
+                {QStringLiteral("alpha"), QString::fromUtf8("\xCE\xB1")},
+                {QStringLiteral("beta"), QString::fromUtf8("\xCE\xB2")},
+                {QStringLiteral("gamma"), QString::fromUtf8("\xCE\xB3")},
+                {QStringLiteral("delta"), QString::fromUtf8("\xCE\xB4")},
+                {QStringLiteral("epsilon"), QString::fromUtf8("\xCE\xB5")},
+                {QStringLiteral("varepsilon"), QString::fromUtf8("\xCE\xB5")},
+                {QStringLiteral("zeta"), QString::fromUtf8("\xCE\xB6")},
+                {QStringLiteral("eta"), QString::fromUtf8("\xCE\xB7")},
+                {QStringLiteral("theta"), QString::fromUtf8("\xCE\xB8")},
+                {QStringLiteral("lambda"), QString::fromUtf8("\xCE\xBB")},
+                {QStringLiteral("mu"), QString::fromUtf8("\xCE\xBC")},
+                {QStringLiteral("nu"), QString::fromUtf8("\xCE\xBD")},
+                {QStringLiteral("pi"), QString::fromUtf8("\xCF\x80")},
+                {QStringLiteral("rho"), QString::fromUtf8("\xCF\x81")},
+                {QStringLiteral("sigma"), QString::fromUtf8("\xCF\x83")},
+                {QStringLiteral("tau"), QString::fromUtf8("\xCF\x84")},
+                {QStringLiteral("phi"), QString::fromUtf8("\xCF\x86")},
+                {QStringLiteral("varphi"), QString::fromUtf8("\xCF\x86")},
+                {QStringLiteral("psi"), QString::fromUtf8("\xCF\x88")},
+                {QStringLiteral("omega"), QString::fromUtf8("\xCF\x89")},
+                {QStringLiteral("Delta"), QString::fromUtf8("\xCE\x94")},
+                {QStringLiteral("Sigma"), QString::fromUtf8("\xCE\xA3")},
+                {QStringLiteral("Phi"), QString::fromUtf8("\xCE\xA6")},
+                {QStringLiteral("Omega"), QString::fromUtf8("\xCE\xA9")},
+                {QStringLiteral("Gamma"), QString::fromUtf8("\xCE\x93")},
+                {QStringLiteral("Lambda"), QString::fromUtf8("\xCE\x9B")},
+                {QStringLiteral("cdot"), QString::fromUtf8("\xC2\xB7")},
+                {QStringLiteral("times"), QString::fromUtf8("\xC3\x97")},
+                {QStringLiteral("pm"), QString::fromUtf8("\xC2\xB1")},
+                {QStringLiteral("mp"), QString::fromUtf8("\xE2\x88\x93")},
+                {QStringLiteral("le"), QString::fromUtf8("\xE2\x89\xA4")},
+                {QStringLiteral("leq"), QString::fromUtf8("\xE2\x89\xA4")},
+                {QStringLiteral("ge"), QString::fromUtf8("\xE2\x89\xA5")},
+                {QStringLiteral("geq"), QString::fromUtf8("\xE2\x89\xA5")},
+                {QStringLiteral("ne"), QString::fromUtf8("\xE2\x89\xA0")},
+                {QStringLiteral("neq"), QString::fromUtf8("\xE2\x89\xA0")},
+                {QStringLiteral("approx"), QString::fromUtf8("\xE2\x89\x88")},
+                {QStringLiteral("infty"), QString::fromUtf8("\xE2\x88\x9E")},
+                {QStringLiteral("circ"), QString::fromUtf8("\xC2\xB0")},
+                {QStringLiteral("deg"), QString::fromUtf8("\xC2\xB0")},
+                {QStringLiteral("rightarrow"), QString::fromUtf8("\xE2\x86\x92")},
+                {QStringLiteral("to"), QString::fromUtf8("\xE2\x86\x92")},
+                {QStringLiteral("cos"), QStringLiteral("cos")},
+                {QStringLiteral("sin"), QStringLiteral("sin")},
+                {QStringLiteral("tan"), QStringLiteral("tan")},
+                {QStringLiteral("tg"), QStringLiteral("tg")},
+                {QStringLiteral("log"), QStringLiteral("log")},
+                {QStringLiteral("ln"), QStringLiteral("ln")}
+            };
+            const auto it = kSymbols.constFind(cmd);
+            if (it != kSymbols.constEnd()) {
+                return makeMathRun(it.value(), cmd.size() >= 2 && cmd == it.value());
+            }
+            return makeMathRun(cmd, true);
+        }
+
+        // Numbers or multi-digit literals
+        if (c.isDigit()) {
+            QString num;
+            while (mPos < mSrc.size() && (mSrc.at(mPos).isDigit() || mSrc.at(mPos) == QLatin1Char('.') || mSrc.at(mPos) == QLatin1Char(','))) {
+                num += mSrc.at(mPos++);
+            }
+            return makeMathRun(num, true);
+        }
+
+        // Single identifier or operator token
+        ++mPos;
+        if (c == QLatin1Char('*')) return makeMathRun(QString::fromUtf8("\xC2\xB7"));
+        if (c == QLatin1Char('-')) return makeMathRun(QString::fromUtf8("\xE2\x88\x92"));
+        return makeMathRun(QString(c), !c.isLetter());
+    }
+
+    QDomDocument &mDom;
+    QString mSrc;
+    int mPos = 0;
+};
+
+} // namespace
+
+bool AiWordStructureEditor::applyTableOpToDom(QDomDocument &dom,
+                                              QDomElement &tblEl,
+                                              const AiWordStructureOp &op,
+                                              QString *errOut)
+{
+    if (sLocalTag(tblEl) != QLatin1String("tbl")) {
+        if (errOut) *errOut = QStringLiteral("Целевой элемент не является таблицей (<w:tbl>).");
+        return false;
+    }
+    ensureTblGridPresent(dom, tblEl);
+
+    switch (op.kind) {
+    case AiWordStructureOp::Kind::InsertTableColumn: {
+        QDomElement grid = sFirstChildByLocal(tblEl, QStringLiteral("tblGrid"));
+        const QList<QDomElement> gridCols = sDirectChildrenByLocal(grid, QStringLiteral("gridCol"));
+        if (gridCols.isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("В таблице отсутствует <w:tblGrid>.");
+            return false;
+        }
+        const int insCol = (op.colIndex < 0)
+                               ? gridCols.size()
+                               : qBound(0, op.insertBefore ? op.colIndex : (op.colIndex + 1), gridCols.size());
+        const int w = qMax(240, op.newColWidthDxa);
+        QDomElement newGc = dom.createElement(QStringLiteral("w:gridCol"));
+        newGc.setAttribute(QStringLiteral("w:w"), QString::number(w));
+        if (insCol < gridCols.size()) grid.insertBefore(newGc, gridCols.at(insCol));
+        else grid.appendChild(newGc);
+
+        const QList<QDomElement> rows = sDirectChildrenByLocal(tblEl, QStringLiteral("tr"));
+        for (int r = 0; r < rows.size(); ++r) {
+            QDomElement rowEl = rows.at(r);
+            const QList<QDomElement> cells = sDirectChildrenByLocal(rowEl, QStringLiteral("tc"));
+            int curCol = 0;
+            QDomElement beforeTc;
+            for (const QDomElement &tc : cells) {
+                const int span = qMax(1, readCellGridSpan(tc));
+                if (insCol > curCol && insCol < curCol + span) {
+                    QDomElement modTc = tc;
+                    setTcGridSpan(dom, modTc, span + 1);
+                    beforeTc = QDomElement();
+                    curCol = -1;
+                    break;
+                }
+                if (insCol == curCol) {
+                    beforeTc = tc;
+                    break;
+                }
+                curCol += span;
+            }
+            if (curCol != -1) {
+                QDomElement newTc = buildSimpleTc(dom, w, op.rowTexts.value(r));
+                if (!beforeTc.isNull()) rowEl.insertBefore(newTc, beforeTc);
+                else rowEl.appendChild(newTc);
+            }
+        }
+        break;
+    }
+    case AiWordStructureOp::Kind::DeleteTableColumn: {
+        QDomElement grid = sFirstChildByLocal(tblEl, QStringLiteral("tblGrid"));
+        const QList<QDomElement> gridCols = sDirectChildrenByLocal(grid, QStringLiteral("gridCol"));
+        if (gridCols.size() <= 1 || op.colIndex < 0 || op.colIndex >= gridCols.size()) {
+            if (errOut) *errOut = QStringLiteral("Некорректный индекс удаляемого столбца %1 (всего %2).").arg(op.colIndex).arg(gridCols.size());
+            return false;
+        }
+        grid.removeChild(gridCols.at(op.colIndex));
+        for (QDomElement rowEl : sDirectChildrenByLocal(tblEl, QStringLiteral("tr"))) {
+            QDomElement tc;
+            int startCol = 0, span = 1;
+            if (findCellAtVisualCol(rowEl, op.colIndex, tc, startCol, span)) {
+                if (span > 1) setTcGridSpan(dom, tc, span - 1);
+                else rowEl.removeChild(tc);
+            }
+        }
+        break;
+    }
+    case AiWordStructureOp::Kind::SetColumnWidths: {
+        QDomElement grid = sFirstChildByLocal(tblEl, QStringLiteral("tblGrid"));
+        const QList<QDomElement> gridCols = sDirectChildrenByLocal(grid, QStringLiteral("gridCol"));
+        if (op.colWidthsDxa.size() != gridCols.size()) {
+            if (errOut) *errOut = QStringLiteral("Передано %1 ширин, но в таблице %2 столбцов.").arg(op.colWidthsDxa.size()).arg(gridCols.size());
+            return false;
+        }
+        for (int c = 0; c < gridCols.size(); ++c) {
+            if (op.colWidthsDxa.at(c) <= 0) {
+                if (errOut) *errOut = QStringLiteral("Ширина столбца #%1 должна быть > 0.").arg(c);
+                return false;
+            }
+            QDomElement gc = gridCols.at(c);
+            gc.setAttribute(QStringLiteral("w:w"), QString::number(op.colWidthsDxa.at(c)));
+        }
+        for (QDomElement rowEl : sDirectChildrenByLocal(tblEl, QStringLiteral("tr"))) {
+            int col = 0;
+            for (QDomElement tc : sDirectChildrenByLocal(rowEl, QStringLiteral("tc"))) {
+                const int span = qMax(1, readCellGridSpan(tc));
+                int wSum = 0;
+                for (int k = 0; k < span && col + k < op.colWidthsDxa.size(); ++k) wSum += op.colWidthsDxa.at(col + k);
+                setTcWidth(dom, tc, wSum);
+                col += span;
+            }
+        }
+        break;
+    }
+    case AiWordStructureOp::Kind::MergeCells: {
+        const QList<int> colWidths = readTblGridWidths(tblEl);
+        const QList<QDomElement> rows = sDirectChildrenByLocal(tblEl, QStringLiteral("tr"));
+        if (op.rowIndex < 0 || op.endRowIndex >= rows.size() || op.rowIndex > op.endRowIndex ||
+            op.colIndex < 0 || op.endColIndex >= colWidths.size() || op.colIndex > op.endColIndex ||
+            (op.rowIndex == op.endRowIndex && op.colIndex == op.endColIndex)) {
+            if (errOut) *errOut = QStringLiteral("Недопустимый диапазон объединения (%1,%2)..(%3,%4).")
+                                      .arg(op.rowIndex).arg(op.colIndex).arg(op.endRowIndex).arg(op.endColIndex);
+            return false;
+        }
+        const int hSpan = op.endColIndex - op.colIndex + 1;
+        int mergedWidthSum = 0;
+        for (int c = op.colIndex; c <= op.endColIndex; ++c) mergedWidthSum += colWidths.at(c);
+        for (int r = op.rowIndex; r <= op.endRowIndex; ++r) {
+            QDomElement rowEl = rows.at(r);
+            QList<QDomElement> cellsToAbsorb;
+            QDomElement anchorTc;
+            int curCol = 0;
+            for (const QDomElement &tc : sDirectChildrenByLocal(rowEl, QStringLiteral("tc"))) {
+                const int span = qMax(1, readCellGridSpan(tc));
+                if (curCol == op.colIndex && span == 1) {
+                    anchorTc = tc;
+                } else if (curCol > op.colIndex && curCol + span - 1 <= op.endColIndex && span == 1) {
+                    cellsToAbsorb.append(tc);
+                } else if (!(curCol + span <= op.colIndex || curCol > op.endColIndex)) {
+                    if (errOut) *errOut = QStringLiteral("Конфликт с существующим объединением в строке %1.").arg(r);
+                    return false;
+                }
+                curCol += span;
+            }
+            if (anchorTc.isNull() || cellsToAbsorb.size() != (hSpan - 1)) {
+                if (errOut) *errOut = QStringLiteral("Некорректные ячейки для объединения в строке %1.").arg(r);
+                return false;
+            }
+            for (const QDomElement &absTc : cellsToAbsorb) rowEl.removeChild(absTc);
+            setTcWidth(dom, anchorTc, mergedWidthSum);
+            if (hSpan > 1) setTcGridSpan(dom, anchorTc, hSpan);
+            if (op.endRowIndex > op.rowIndex) {
+                setTcVMerge(dom, anchorTc, (r == op.rowIndex) ? QStringLiteral("restart") : QStringLiteral("continue"));
+            }
+        }
+        break;
+    }
+    case AiWordStructureOp::Kind::SplitCell: {
+        const QList<int> colWidths = readTblGridWidths(tblEl);
+        const QList<QDomElement> rows = sDirectChildrenByLocal(tblEl, QStringLiteral("tr"));
+        if (op.rowIndex < 0 || op.rowIndex >= rows.size() || op.colIndex < 0 || op.colIndex >= colWidths.size()) {
+            if (errOut) *errOut = QStringLiteral("Координаты ячейки (%1,%2) вне таблицы.").arg(op.rowIndex).arg(op.colIndex);
+            return false;
+        }
+        QDomElement startTc;
+        int sc = 0, span = 1;
+        if (!findCellAtVisualCol(rows.at(op.rowIndex), op.colIndex, startTc, sc, span)) {
+            if (errOut) *errOut = QStringLiteral("Ячейка (%1,%2) не найдена.").arg(op.rowIndex).arg(op.colIndex);
+            return false;
+        }
+        bool hasVm = false;
+        const QString vm = readCellVMerge(startTc, &hasVm);
+        int endR = op.rowIndex;
+        if (hasVm && vm == QLatin1String("restart")) {
+            for (int r = op.rowIndex + 1; r < rows.size(); ++r) {
+                QDomElement nextTc;
+                int nsc = 0, nsp = 1;
+                if (!findCellAtVisualCol(rows.at(r), sc, nextTc, nsc, nsp)) break;
+                bool nvm = false;
+                if (readCellVMerge(nextTc, &nvm) == QLatin1String("continue")) endR = r;
+                else break;
+            }
+        }
+        for (int r = op.rowIndex; r <= endR; ++r) {
+            QDomElement rowEl = rows.at(r);
+            QDomElement rowTc;
+            int rsc = 0, rspan = 1;
+            if (!findCellAtVisualCol(rowEl, sc, rowTc, rsc, rspan)) continue;
+            setTcVMerge(dom, rowTc, QString());
+            if (rspan > 1) {
+                setTcGridSpan(dom, rowTc, 1);
+                setTcWidth(dom, rowTc, colWidths.value(sc, 2000));
+                QDomElement after = rowTc;
+                for (int k = 1; k < rspan; ++k) {
+                    QDomElement splitTc = buildSimpleTc(dom, colWidths.value(sc + k, 2000), QString());
+                    rowEl.insertAfter(splitTc, after);
+                    after = splitTc;
+                }
+            }
+        }
+        break;
+    }
+    default:
+        if (errOut) *errOut = QStringLiteral("Неподдерживаемая операция таблицы в applyTableOpToDom.");
+        return false;
+    }
+
+    return validateTableGrid(tblEl, errOut);
+}
+
+QDomElement AiWordStructureEditor::buildOmmlMathFromLatex(QDomDocument &dom,
+                                                          const QString &latexOrExpr,
+                                                          bool displayBlock)
+{
+    QDomElement oMath = dom.createElement(QStringLiteral("m:oMath"));
+    OmmlLatexParser parser(dom, latexOrExpr.trimmed());
+    parser.parseSequence(oMath);
+
+    if (displayBlock) {
+        QDomElement para = dom.createElement(QStringLiteral("m:oMathPara"));
+        para.setAttribute(QStringLiteral("xmlns:m"), QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/math"));
+        para.appendChild(oMath);
+        return para;
+    }
+    oMath.setAttribute(QStringLiteral("xmlns:m"), QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/math"));
+    return oMath;
+}
+
+QString AiWordStructureEditor::buildOmmlXmlString(const QString &latexOrExpr, bool displayBlock)
+{
+    QDomDocument tmp;
+    const QDomElement el = buildOmmlMathFromLatex(tmp, latexOrExpr, displayBlock);
+    tmp.appendChild(el);
+    return tmp.toString(-1);
+}

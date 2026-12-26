@@ -531,6 +531,24 @@ function Test-AiCoreConfiguration {
     $sdkProgram = Join-Path $build 'bin\Release\AiCoreSdkTests.exe'
     Run-MandatoryQTest -StepName "${prefix}_qtest_sdk" -Executable $sdkProgram -LogPath $sdkLog -RequiredSlots $sdkSlots
 
+    $wave4Slots = @(
+        'testS201RunnerVisionImagesCotRecoveryAndDeliveryReason',
+        'testS202OverlayConsolidatedStagedChangesAndNoOpFilter',
+        'testS203OrthogonalShowcaseSavingsAliasesAndLint',
+        'testS203ExternalEdmsToolProviderAutoGroupNormalizationTypoAndGuide',
+        'testS204NativeOfficeRendererDocxAndXlsxWithoutExternalEditors',
+        'testS205WordIndustrialTableColumnsMergeImageAndOmml'
+    )
+    if ($Ui -eq 'ON') {
+        $wave4Slots += 'testS201LiveChatDefaultCoreRunnerDelegateQuotaAndHonesty'
+        $wave4Slots += 'testS202PlanStagingConsolidationLocalAndEdmsHostProvider'
+        $wave4Slots += 'testS206PlanReviewVisualBeforeAfterTwinEdmsAndSchemaLint'
+        $wave4Slots += 'testS206AutonomousTurnFileRollbackByteForByteAndModelContext'
+    }
+    $wave4Log = Join-Path $logs "${BuildDir}_wave4.txt"
+    $wave4Program = Join-Path $build 'bin\Release\AiCoreWave4Tests.exe'
+    Run-MandatoryQTest -StepName "${prefix}_qtest_wave4" -Executable $wave4Program -LogPath $wave4Log -RequiredSlots $wave4Slots
+
     $cliExe = Join-Path $build 'bin\Release\AiCoreCheck.exe'
     Invoke-TimedStep -StepName "${prefix}_cli_binary_check" -LogPath '' -Action {
         $totals.mandatory_checked += 1

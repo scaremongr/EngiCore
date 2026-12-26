@@ -280,13 +280,13 @@ verify_sdk_sample() {
 if [[ "$MODE" == "fast" ]]; then
     configure_cmake "$BUILD_DIR" ON
     if [[ ${#TARGETS[@]} -eq 0 ]]; then
-        TARGETS=(AiCore AiCoreWave3Tests)
+        TARGETS=(AiCore AiCoreUi AiCoreWave4Tests)
     fi
     echo "==> Building target(s): ${TARGETS[*]}..."
     cmake --build "$BUILD_DIR" --target "${TARGETS[@]}" --parallel "$JOBS"
     setup_test_env "$BUILD_DIR"
     if [[ ${#TESTS[@]} -eq 0 ]]; then
-        TESTS=(AiCoreWave3Tests)
+        TESTS=(AiCoreWave4Tests)
     fi
     for t in "${TESTS[@]}"; do
         run_qtest_binary "$BUILD_DIR" "$t"
@@ -316,6 +316,7 @@ ALL_BINS=(
     AiCoreTwinTests
     AiCoreWave3Tests
     AiCoreSdkTests
+    AiCoreWave4Tests
     AiCoreUiTests
 )
 if [[ -f "$ROOT/tests/tst_W1Office.cpp" ]]; then
@@ -342,7 +343,7 @@ if [[ "$RUN_HEADLESS" -eq 1 ]]; then
     echo "==> Building headless configuration ($HEADLESS_BUILD_DIR)..."
     cmake --build "$HEADLESS_BUILD_DIR" --parallel "$JOBS"
     setup_test_env "$HEADLESS_BUILD_DIR"
-    for bin in AiCoreWave3Tests AiCoreSdkTests AiCoreAgentTests AiCoreLlmTransportTests AiCorePdfExcelTests AiCoreEngTests AiCoreTwinTests; do
+    for bin in AiCoreWave3Tests AiCoreWave4Tests AiCoreSdkTests AiCoreAgentTests AiCoreLlmTransportTests AiCorePdfExcelTests AiCoreEngTests AiCoreTwinTests; do
         run_qtest_binary "$HEADLESS_BUILD_DIR" "$bin"
     done
     if [[ "$NO_CTEST" -eq 0 ]]; then

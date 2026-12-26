@@ -1,5 +1,6 @@
 #include "AiWordVisualPreviewEngine.h"
 
+#include "AiNativeOfficeRenderer.h"
 #include "AiOfficeConversionAdapter.h"
 #include "AiPdfDocumentReader.h"
 #include "AiToolCancellation.h"
@@ -56,13 +57,20 @@ bool ensurePdfForPath(const QString &srcPath,
     creq.outputPath = stagedPdfPath;
     creq.targetFormat = QStringLiteral("pdf");
     creq.overwriteDest = true;
+    creq.allowNativeFallback = true;
+    creq.simulateEditorsUnavailable = req.simulateEditorsUnavailable;
+    if (req.forceNativeRenderer) {
+        creq.preferredBackend = QStringLiteral("native_qt");
+    }
     AiOfficeConversionResult cres;
     if (!AiOfficeConversionAdapter::convertDocument(creq, cres)) {
         errOut = cres.error;
         return false;
     }
     rendererOut = cres.backendUsed;
-    fontOut = QStringLiteral("host_system_fonts");
+    fontOut = (cres.backendUsed == QLatin1String("native_qt"))
+        ? QStringLiteral("native_qt_fonts")
+        : QStringLiteral("host_system_fonts");
     pdfPathOut = stagedPdfPath;
     return true;
 }
@@ -262,14 +270,64 @@ bool AiWordVisualPreviewEngine::renderCompare(const AiWordVisualPreviewRequest &
                 .arg(fontBefore, fontAfter));
     }
 
+    bool hasQtPdf = true;
+#ifdef Q_OS_WIN
 #ifdef _DEBUG
     const QString pdfDllName = QStringLiteral("Qt6Pdfd");
 #else
     const QString pdfDllName = QStringLiteral("Qt6Pdf");
 #endif
     QLibrary pdfLib(pdfDllName);
-    if (!pdfLib.load()) {
-        resOut.error = QStringLiteral("Для визуального сравнения требуется %1.dll.").arg(pdfDllName);
+    hasQtPdf = pdfLib.load();
+#endif
+
+    if (!hasQtPdf) {
+        if (AiNativeOfficeRenderer::supportsExtension(req.afterPath) &&
+            (!hasBefore || AiNativeOfficeRenderer::supportsExtension(req.beforePath))) {
+            AiNativeOfficeRenderOptions nOpts;
+            nOpts.dpi = qBound(72, qRound(96.0 * qBound(0.5, req.zoomScale, 3.0)), 300);
+            nOpts.maxPages = qBound(1, req.startPage + req.maxPages, 60);
+            QList<QImage> afterPages, beforePages;
+            AiNativeOfficeRenderResult afterRes, beforeRes;
+            if (!AiNativeOfficeRenderer::renderToImages(req.afterPath, afterPages, afterRes, nOpts)) {
+                resOut.error = afterRes.error;
+                return false;
+            }
+            if (hasBefore && !AiNativeOfficeRenderer::renderToImages(req.beforePath, beforePages, beforeRes, nOpts)) {
+                resOut.error = beforeRes.error;
+                return false;
+            }
+            resOut.rendererUsed = QStringLiteral("native_qt");
+            resOut.fontProfileObserved = QStringLiteral("native_qt_fonts");
+            resOut.afterTotalPages = afterPages.size();
+            resOut.beforeTotalPages = beforePages.size();
+            if (hasBefore && resOut.beforeTotalPages != resOut.afterTotalPages) {
+                resOut.paginationShiftDetected = true;
+            }
+            const int maxTotal = qMax(resOut.afterTotalPages, resOut.beforeTotalPages);
+            const int start1 = qBound(1, req.startPage, qMax(1, maxTotal));
+            const int end1 = qMin(maxTotal, start1 + qBound(1, req.maxPages, 50) - 1);
+            for (int page1 = start1; page1 <= end1; ++page1) {
+                const int idx0 = page1 - 1;
+                AiWordVisualPageDiff pd;
+                pd.pageNumber = page1;
+                if (idx0 < afterPages.size()) {
+                    pd.afterImage = cropImageByNormRect(afterPages.at(idx0), req.cropNormalizedRect);
+                    pd.afterPageSizePt = QSizeF(afterPages.at(idx0).width() * 72.0 / nOpts.dpi,
+                                                afterPages.at(idx0).height() * 72.0 / nOpts.dpi);
+                }
+                if (idx0 < beforePages.size()) {
+                    pd.beforeImage = cropImageByNormRect(beforePages.at(idx0), req.cropNormalizedRect);
+                    pd.beforePageSizePt = QSizeF(beforePages.at(idx0).width() * 72.0 / nOpts.dpi,
+                                                 beforePages.at(idx0).height() * 72.0 / nOpts.dpi);
+                }
+                pd.overlayImage = computeOverlayDiffImage(pd.beforeImage, pd.afterImage, pd.pixelDiffRatio);
+                resOut.pages.append(pd);
+            }
+            resOut.ok = true;
+            return true;
+        }
+        resOut.error = QStringLiteral("Для визуального сравнения требуется Qt6Pdf.");
         return false;
     }
 
