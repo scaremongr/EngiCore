@@ -22,9 +22,9 @@
 |---:|---|---|---|---|---|
 | 1 | `W5-3-01` | `[x]` | `6edf539` | — | Модульная декомпозиция `AiChatSessionPane.cpp` (16 325 строк → 4 единицы компиляции < 5 000 строк каждая) |
 | 2 | `W5-3-02` | `[x]` | `46fd70c` | `W5-3-01` | Очистка и унификация legacy-ветки цикла чата в `AiChatSessionPaneRunner.cpp` *(Ворота CI #1)* |
-| 3 | `W5-3-03` | `[ ]` | — | `W5-3-01` | Апгрейд вкладки PDF в `AiOfficeStudioWidget` (Redline-Diff PDF, экспорт таблиц PDF → `.xlsx`, векторный PDF → `.dxf`) |
-| 4 | `W5-3-04` | `[ ]` | — | `W5-3-01` | Визуальное сравнение `Было → Стало` для `.pdf` и 3D-моделей (`.ifc`/`.step`/`.stl`/`.obj`) в `AiPlanReviewDialog` |
-| 5 | `W5-3-05` | `[ ]` | — | `W5-3-03`, `W5-3-04` | Регрессионные UI-тесты в `AiCoreUiTests` (`tests/tst_AiDrawingUi.cpp`) и финальная сдача *(Финальные ворота CI)* |
+| 3 | `W5-3-03` | `[x]` | `747487c` | `W5-3-01` | Апгрейд вкладки PDF в `AiOfficeStudioWidget` (Redline-Diff PDF, экспорт таблиц PDF → `.xlsx`, векторный PDF → `.dxf`) |
+| 4 | `W5-3-04` | `[x]` | `1f960f5` | `W5-3-01` | Визуальное сравнение `Было → Стало` для `.pdf` и 3D-моделей (`.ifc`/`.step`/`.stl`/`.obj`) в `AiPlanReviewDialog` |
+| 5 | `W5-3-05` | `[x]` | `1d9301a` | `W5-3-03`, `W5-3-04` | Регрессионные UI-тесты в `AiCoreUiTests` (`tests/tst_AiDrawingUi.cpp`) и финальная сдача *(Финальные ворота CI)* |
 
 ---
 
@@ -65,3 +65,8 @@
 ## Журнал выполнения
 
 - **Старт:** ветка `goal/w5-ui-refactor-and-studios` создана от `origin/main` (`8d292a3`).
+- **`W5-3-01` (`6edf539`):** `AiChatSessionPane.cpp` (16 325 строк) разбит на 4 чистые единицы компиляции `< 5 000` строк (`AiChatSessionPane.cpp` 4 475, `AiChatSessionPaneRunner.cpp` 4 726, `AiChatSessionPaneStaging.cpp` 3 938, `AiChatSessionPaneArtifacts.cpp` 3 339) + приватный `AiChatSessionPaneInternal.h` (220 строк, не включается в `AiChatDockWidget.h`). Паритет `CMakeLists.txt` ↔ `src/ui/AiCoreUi.pri` подтверждён.
+- **`W5-3-02` (`46fd70c`):** унифицированы `QUOTA01` CLI resume, учёт токенов/аудита, `TurnFileRollbackJournal`, диагностический фильтр рендеров, `deliverables`/`PlanStaging` и очистка стриминга между `AiProtectedChatTransport` и legacy-веткой в `AiChatSessionPaneRunner.cpp` (сохранены все тестовые хуки `AiCoreTests`/`AiCoreUiTests`). Пройден полный `verify_linux.sh --all` (15/15 CTest + `SdkDmsHostSample`).
+- **`W5-3-03` (`747487c`):** вкладка PDF в `AiOfficeStudioWidget` расширена превью отрендеренной страницы, таблицей полей штампа (`titleBlockFields`), просмотром 2D-таблиц (`structuredTables`) + `exportPdfTablesToExcel` через `AiExcelProEngine::buildExcelPro`, сравнением ревизий `comparePdfRevisions` (Redline-Diff через `AiPdfVisualDiffEngine`) и конвертацией `convertPdfPageToDxf` (через `AiPdfVectorExtractor`).
+- **`W5-3-04` (`1f960f5`):** в `AiPlanReviewDialog` добавлено визуальное сравнение `Было → Стало` для `.pdf` (Redline-оверлей + бок-о-бок + переключение изменённых страниц + сводка `changedRegions`) и 3D-моделей `.ifc`/`.step`/`.stp`/`.stl`/`.obj` (программные изометрические виды `Было`/`Стало` без OpenGL + таблица дельт тел, `ΔX × ΔY × ΔZ` и добавленных/удалённых компонентов).
+- **`W5-3-05` (`1d9301a`):** добавлены offscreen-тесты `testW503OfficeStudioPdfRedlineVectorDxfAndTableExcelUi` и `testW504PlanReviewPdfRedlineAnd3dModelBeforeAfterUi` в `tests/tst_AiDrawingUi.cpp` и зарегистрированы в `$uiSlots` (`tools/verify.ps1`).
