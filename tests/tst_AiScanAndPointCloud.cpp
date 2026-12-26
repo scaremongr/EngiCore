@@ -266,6 +266,8 @@ private slots:
     void testW5203PdfRasterScanFallbackAndInspectPdfBooklet();
     void testW5204Las12And14GeodeticVoxelOutlierAndPlaneDetection();
     void testW5204PlyAsciiBinaryXyzPtsErrorsAndCancellation();
+    void testW5205FloorplanSliceRansacDoorwayDxfAndVisionPng();
+    void testW5205VerticalProfileSliceDxfAndVisionPng();
 };
 
 void tst_AiScanAndPointCloud::testW5201SauvolaUnevenLightingSpecklesDeskewOcrMaskAndSkeleton()
@@ -983,6 +985,195 @@ void tst_AiScanAndPointCloud::testW5204PlyAsciiBinaryXyzPtsErrorsAndCancellation
     AiToolCancelScope scope(&cancelled);
     QVERIFY(!AiPointCloudSlicer::loadPointCloud(xyzPath, opts, errCloud));
     QVERIFY(!errCloud.ok && errCloud.error.contains(QStringLiteral("остановлена")));
+}
+
+void tst_AiScanAndPointCloud::testW5205FloorplanSliceRansacDoorwayDxfAndVisionPng()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+
+    // Synthetic LAS 1.4 room 6.0 x 4.2 x 3.0 m with 0.9 m doorway on south wall, column, 5% outliers, geodetic X=500000
+    const auto roomPts = generateSyntheticRoomCloud(500000.0, 6100000.0, 0.0, true);
+    const QString lasPath = tmpDir.filePath(QStringLiteral("floorplan_room_v14.las"));
+    QVERIFY(writeSyntheticLas(lasPath, roomPts, 4, 7));
+
+    AiPointCloudLoadOptions loadOpts;
+    loadOpts.voxelSizeM = 0.03;
+    loadOpts.enableOutlierRemoval = true;
+    loadOpts.outlierRadiusM = 0.25;
+    loadOpts.outlierMinNeighbors = 3;
+    loadOpts.detectHorizontalPlanes = true;
+
+    AiPointCloudData cloud;
+    QVERIFY2(AiPointCloudSlicer::loadPointCloud(lasPath, loadOpts, cloud), qPrintable(cloud.error));
+    QVERIFY(cloud.hasFloorPlane && std::fabs(cloud.floorZ - 0.0) <= 0.05);
+    QVERIFY(cloud.hasCeilingPlane && std::fabs(cloud.ceilingZ - 3.0) <= 0.05);
+
+    // Horizontal plan slice at automatic height (floorZ + 1.2 m)
+    AiPointCloudSliceOptions sliceOpts;
+    sliceOpts.mode = AiPointCloudSliceOptions::Mode::HorizontalPlan;
+    sliceOpts.sliceThicknessM = 0.30;
+    sliceOpts.ransacInlierDistM = 0.04;
+    sliceOpts.maxContiguousGapM = 0.35; // Preserves 0.9 m doorway!
+
+    AiPointCloudSliceResult slice;
+    QVERIFY2(AiPointCloudSlicer::extractSlice(cloud, sliceOpts, slice), qPrintable(slice.error));
+    QVERIFY(slice.ok);
+    QVERIFY2(std::fabs(slice.sliceHeightM - 1.2) <= 0.08,
+             qPrintable(QStringLiteral("sliceHeightM=%1").arg(slice.sliceHeightM)));
+    QVERIFY2(slice.extractedSegments.size() >= 5,
+             qPrintable(QStringLiteral("Expected >=5 wall segments (4 walls + doorway split + column), got %1")
+                            .arg(slice.extractedSegments.size())));
+
+    // Inspect extracted walls: north ~6.0 m, west ~4.2 m, east ~4.2 m, and doorway preserved on south wall!
+    bool foundNorth6m = false;
+    bool foundWest42m = false;
+    bool foundEast42m = false;
+    bool doorwayBridged = false;
+    int southParts = 0;
+
+    // Account for floor(minX) origin shift: room sits near (dx0..dx0+6.0, dy0..dy0+4.2)
+    const double roomX0 = 500000.0 - cloud.originShiftX;
+    const double roomY0 = 6100000.0 - cloud.originShiftY;
+
+    for (const AiPointCloudSegment2D &s : slice.extractedSegments) {
+        const double len = std::hypot(s.p2.x() - s.p1.x(), s.p2.y() - s.p1.y());
+        const double midX = 0.5 * (s.p1.x() + s.p2.x());
+        const double midY = 0.5 * (s.p1.y() + s.p2.y());
+        const double loX = qMin(s.p1.x(), s.p2.x());
+        const double hiX = qMax(s.p1.x(), s.p2.x());
+
+        if (std::fabs(midY - (roomY0 + 4.2)) <= 0.15 && std::fabs(len - 6.0) <= 0.35) foundNorth6m = true;
+        if (std::fabs(midX - (roomX0 + 0.0)) <= 0.15 && std::fabs(len - 4.2) <= 0.35) foundWest42m = true;
+        if (std::fabs(midX - (roomX0 + 6.0)) <= 0.15 && std::fabs(len - 4.2) <= 0.35) foundEast42m = true;
+        if (std::fabs(midY - (roomY0 + 0.0)) <= 0.15 && len >= 1.8) {
+            ++southParts;
+            if (loX < (roomX0 + 2.65) && hiX > (roomX0 + 3.25)) {
+                doorwayBridged = true;
+            }
+        }
+    }
+    QVERIFY2(foundNorth6m, "North 6.0 m wall not extracted");
+    QVERIFY2(foundWest42m, "West 4.2 m wall not extracted");
+    QVERIFY2(foundEast42m, "East 4.2 m wall not extracted");
+    QVERIFY2(southParts >= 2, qPrintable(QStringLiteral("Expected >=2 south wall parts around doorway, got %1").arg(southParts)));
+    QVERIFY2(!doorwayBridged, "0.9 m doorway on south wall must NOT be bridged by a single wall line");
+
+    // Export AC1021 DXF and verify via AiDwgCore!
+    const QString planDxf = tmpDir.filePath(QStringLiteral("room_floorplan.dxf"));
+    QString err;
+    QVERIFY2(AiPointCloudSlicer::writeSliceDxf(slice, planDxf, true, 2000, true, &err), qPrintable(err));
+    QVERIFY(QFileInfo::exists(planDxf));
+
+    if (!AiDwgEngine::findDwgCoreExe().isEmpty()) {
+        const QJsonObject insp = inspectDxf(planDxf);
+        QVERIFY2(!insp.contains(QStringLiteral("error")) && insp.value(QStringLiteral("total_entities")).toInt() > 10,
+                 qPrintable(QString::fromUtf8(QJsonDocument(insp).toJson(QJsonDocument::Compact))));
+        QCOMPARE(insp.value(QStringLiteral("dwg_version")).toString(), QStringLiteral("AC1021"));
+        QVERIFY(layerEntityCount(insp, "PC_WALL_CONTOURS") >= 5);
+        QVERIFY(layerEntityCount(insp, "PC_SLICE_SAMPLES") > 50);
+        QVERIFY(layerEntityCount(insp, "PC_ELEVATION_GRID") >= 1);
+        QVERIFY(extractEntityTypeCount(planDxf, "Line") >= 5);
+        // Perimeter minus 0.9m door = 2*(6+4.2)-0.9 = 19.5 m = 19500 mm (+ optional column 1600 mm = ~21100 mm)
+        const double wallLenMm = layerTotalLength(insp, "PC_WALL_CONTOURS");
+        QVERIFY2(wallLenMm >= 18500.0 && wallLenMm <= 23000.0,
+                 qPrintable(QStringLiteral("PC_WALL_CONTOURS total_length=%1 mm").arg(wallLenMm)));
+    }
+
+    // Render 2D Vision density heatmap PNG with overlaid RANSAC walls
+    const QString planPng = tmpDir.filePath(QStringLiteral("room_floorplan_density.png"));
+    QVERIFY2(AiPointCloudSlicer::renderSlicePreviewPng(slice, planPng, 1200, 900, true, &err), qPrintable(err));
+    QVERIFY(QFileInfo(planPng).size() > 5000);
+    QImage loadedPng(planPng);
+    QVERIFY(!loadedPng.isNull());
+    QCOMPARE(loadedPng.width(), 1200);
+    QCOMPARE(loadedPng.height(), 900);
+
+    // Verify orange RANSAC wall overlay pixels and cyan/amber density pixels are present
+    int orangePx = 0, cyanPx = 0;
+    for (int y = 60; y < loadedPng.height() - 60; ++y) {
+        const QRgb *row = reinterpret_cast<const QRgb *>(loadedPng.constScanLine(y));
+        for (int x = 60; x < loadedPng.width() - 40; ++x) {
+            const int r = qRed(row[x]), g = qGreen(row[x]), b = qBlue(row[x]);
+            if (r > 210 && g > 80 && g < 160 && b < 80) ++orangePx;
+            if (b > 140 && g > 110 && r < 140) ++cyanPx;
+        }
+    }
+    QVERIFY2(orangePx > 500, qPrintable(QStringLiteral("Expected orange RANSAC wall overlay pixels, got %1").arg(orangePx)));
+    QVERIFY2(cyanPx > 200, qPrintable(QStringLiteral("Expected cyan density heatmap pixels, got %1").arg(cyanPx)));
+
+    // Overwrite guard when allowOverwrite=false
+    QVERIFY(!AiPointCloudSlicer::writeSliceDxf(slice, planDxf, false, 1000, true, &err));
+    QVERIFY(!AiPointCloudSlicer::renderSlicePreviewPng(slice, planPng, 800, 600, false, &err));
+}
+
+void tst_AiScanAndPointCloud::testW5205VerticalProfileSliceDxfAndVisionPng()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+
+    const auto roomPts = generateSyntheticRoomCloud(0.0, 0.0, 0.0, false);
+    const QString lasPath = tmpDir.filePath(QStringLiteral("profile_room.las"));
+    QVERIFY(writeSyntheticLas(lasPath, roomPts, 2, 0));
+
+    AiPointCloudLoadOptions loadOpts;
+    loadOpts.voxelSizeM = 0.03;
+    loadOpts.enableOutlierRemoval = false;
+    loadOpts.detectHorizontalPlanes = true;
+
+    AiPointCloudData cloud;
+    QVERIFY2(AiPointCloudSlicer::loadPointCloud(lasPath, loadOpts, cloud), qPrintable(cloud.error));
+
+    // Vertical profile along Y=2.2 m from X=0 to X=6.0 m (cuts floor Z=0, ceiling Z=3, west/east walls, column)
+    AiPointCloudSliceOptions profOpts;
+    profOpts.mode = AiPointCloudSliceOptions::Mode::VerticalProfile;
+    profOpts.profileStart = QPointF(0.0, 2.2);
+    profOpts.profileEnd = QPointF(6.0, 2.2);
+    profOpts.profileCorridorHalfWidthM = 0.35;
+    profOpts.ransacInlierDistM = 0.04;
+
+    AiPointCloudSliceResult prof;
+    QVERIFY2(AiPointCloudSlicer::extractSlice(cloud, profOpts, prof), qPrintable(prof.error));
+    QVERIFY(prof.ok);
+    QVERIFY(prof.extractedSegments.size() >= 4);
+
+    bool foundFloorSeg = false;
+    bool foundCeilingSeg = false;
+    for (const AiPointCloudSegment2D &s : prof.extractedSegments) {
+        const double len = std::hypot(s.p2.x() - s.p1.x(), s.p2.y() - s.p1.y());
+        const double midZ = 0.5 * (s.p1.y() + s.p2.y());
+        if (std::fabs(midZ - 0.0) <= 0.12 && len >= 4.5) foundFloorSeg = true;
+        if (std::fabs(midZ - 3.0) <= 0.12 && len >= 4.5) foundCeilingSeg = true;
+    }
+    QVERIFY2(foundFloorSeg, "Expected floor line Z=0.0 in vertical section profile");
+    QVERIFY2(foundCeilingSeg, "Expected ceiling line Z=3.0 in vertical section profile");
+
+    const QString profDxf = tmpDir.filePath(QStringLiteral("room_section.dxf"));
+    const QString profPng = tmpDir.filePath(QStringLiteral("room_section.png"));
+    QString err;
+    QVERIFY2(AiPointCloudSlicer::writeSliceDxf(prof, profDxf, true, 1500, true, &err), qPrintable(err));
+    QVERIFY2(AiPointCloudSlicer::renderSlicePreviewPng(prof, profPng, 1000, 700, true, &err), qPrintable(err));
+    QVERIFY(QFileInfo::exists(profDxf));
+    QVERIFY(QFileInfo(profPng).size() > 3000);
+
+    if (!AiDwgEngine::findDwgCoreExe().isEmpty()) {
+        const QJsonObject insp = inspectDxf(profDxf);
+        QVERIFY(layerEntityCount(insp, "PC_SECTION_PROFILE") >= 4);
+        QVERIFY(layerEntityCount(insp, "PC_ELEVATION_GRID") >= 2);
+    }
+
+    // Zero-length profile axis fails cleanly
+    AiPointCloudSliceOptions badProf = profOpts;
+    badProf.profileEnd = badProf.profileStart;
+    AiPointCloudSliceResult badRes;
+    QVERIFY(!AiPointCloudSlicer::extractSlice(cloud, badProf, badRes));
+    QVERIFY(!badRes.ok && !badRes.error.isEmpty());
+
+    // Cancellation during extractSlice
+    std::atomic_bool cancelled{true};
+    AiToolCancelScope scope(&cancelled);
+    QVERIFY(!AiPointCloudSlicer::extractSlice(cloud, profOpts, badRes));
+    QVERIFY(!badRes.ok && badRes.error.contains(QStringLiteral("остановлено")));
 }
 
 QTEST_MAIN(tst_AiScanAndPointCloud)

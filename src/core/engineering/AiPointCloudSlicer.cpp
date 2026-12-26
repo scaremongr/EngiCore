@@ -6,11 +6,17 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
 #include <QJsonArray>
+#include <QPainter>
+#include <QPen>
+#include <QSet>
+#include <QUuid>
 #include <QtMath>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <random>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -1063,15 +1069,805 @@ bool AiPointCloudSlicer::loadPointCloud(const QString &filePath,
     return true;
 }
 
+namespace {
+
+double pcAngleDeg180(const QPointF &a, const QPointF &b)
+{
+    double deg = qRadiansToDegrees(std::atan2(b.y() - a.y(), b.x() - a.x()));
+    if (deg < 0.0) deg += 180.0;
+    if (deg >= 180.0 - 1e-9) deg = 0.0;
+    return deg;
+}
+
+double pcAngleDiff180(double a, double b)
+{
+    double d = std::fabs(a - b);
+    if (d > 90.0) d = 180.0 - d;
+    return d;
+}
+
+/// Fits a 2D line via exact PCA / total least squares on the given points.
+/// Returns unit direction (dirX, dirY), centroid (mx, my), and RMS orthogonal error.
+bool fitLine2DPca(const QList<QPointF> &pts,
+                  const std::vector<int> &indices,
+                  QPointF &centroidOut,
+                  QPointF &dirOut,
+                  double &rmsOut)
+{
+    if (indices.size() < 2) return false;
+    double mx = 0.0, my = 0.0;
+    for (int idx : indices) {
+        mx += pts.at(idx).x();
+        my += pts.at(idx).y();
+    }
+    const double inv = 1.0 / static_cast<double>(indices.size());
+    mx *= inv;
+    my *= inv;
+
+    double sxx = 0.0, sxy = 0.0, syy = 0.0;
+    for (int idx : indices) {
+        const double dx = pts.at(idx).x() - mx;
+        const double dy = pts.at(idx).y() - my;
+        sxx += dx * dx;
+        sxy += dx * dy;
+        syy += dy * dy;
+    }
+    // Principal eigenvector of 2x2 symmetric covariance matrix
+    const double theta = 0.5 * std::atan2(2.0 * sxy, sxx - syy);
+    const QPointF dir(std::cos(theta), std::sin(theta));
+    const QPointF nrm(-dir.y(), dir.x());
+
+    double errSq = 0.0;
+    for (int idx : indices) {
+        const double d = (pts.at(idx).x() - mx) * nrm.x() + (pts.at(idx).y() - my) * nrm.y();
+        errSq += d * d;
+    }
+    centroidOut = QPointF(mx, my);
+    dirOut = dir;
+    rmsOut = std::sqrt(errSq * inv);
+    return true;
+}
+
+void regularizeAndStitchSliceSegments(QList<AiPointCloudSegment2D> &segs,
+                                      const AiPointCloudSliceOptions &opts)
+{
+    if (segs.isEmpty()) return;
+
+    // 1. Orthogonal angle snapping (0 deg / 90 deg within orthoSnapTolDeg)
+    if (opts.regularizeOrthogonal && opts.orthoSnapTolDeg > 0.0) {
+        for (AiPointCloudSegment2D &s : segs) {
+            const double len = std::hypot(s.p2.x() - s.p1.x(), s.p2.y() - s.p1.y());
+            if (len < 1e-6) continue;
+            const double ang = pcAngleDeg180(s.p1, s.p2);
+            double snapTarget = -1.0;
+            if (pcAngleDiff180(ang, 0.0) <= opts.orthoSnapTolDeg) snapTarget = 0.0;
+            else if (pcAngleDiff180(ang, 90.0) <= opts.orthoSnapTolDeg) snapTarget = 90.0;
+            if (snapTarget >= 0.0) {
+                const QPointF mid = 0.5 * (s.p1 + s.p2);
+                const double rad = qDegreesToRadians(snapTarget);
+                const QPointF dir(std::cos(rad), std::sin(rad));
+                const double proj = (s.p2.x() - s.p1.x()) * dir.x() + (s.p2.y() - s.p1.y()) * dir.y();
+                const double sign = (proj >= 0.0) ? 1.0 : -1.0;
+                const QPointF half = dir * (0.5 * len * sign);
+                s.p1 = mid - half;
+                s.p2 = mid + half;
+            }
+        }
+    }
+
+    // 2. Collinear stitching across micro-gaps <= collinearMergeGapM (strictly preserves wider doorways!)
+    if (opts.collinearMergeGapM > 0.0 && segs.size() > 1) {
+        std::sort(segs.begin(), segs.end(), [](const AiPointCloudSegment2D &a, const AiPointCloudSegment2D &b) {
+            return std::hypot(a.p2.x() - a.p1.x(), a.p2.y() - a.p1.y())
+                 > std::hypot(b.p2.x() - b.p1.x(), b.p2.y() - b.p1.y());
+        });
+        std::vector<bool> used(static_cast<std::size_t>(segs.size()), false);
+        QList<AiPointCloudSegment2D> merged;
+        const double perpTol = qMax(0.05, opts.ransacInlierDistM * 1.8);
+
+        for (int i = 0; i < segs.size(); ++i) {
+            if (used[static_cast<std::size_t>(i)]) continue;
+            used[static_cast<std::size_t>(i)] = true;
+
+            const double refAng = pcAngleDeg180(segs[i].p1, segs[i].p2);
+            const double rad = qDegreesToRadians(refAng);
+            const QPointF dir(std::cos(rad), std::sin(rad));
+            const QPointF nrm(-dir.y(), dir.x());
+            const QPointF orig = 0.5 * (segs[i].p1 + segs[i].p2);
+
+            struct Span { int idx; double t0; double t1; double po; };
+            QList<Span> spans;
+            auto addSpan = [&](int k) {
+                const auto &s = segs.at(k);
+                const double ta = (s.p1.x() - orig.x()) * dir.x() + (s.p1.y() - orig.y()) * dir.y();
+                const double tb = (s.p2.x() - orig.x()) * dir.x() + (s.p2.y() - orig.y()) * dir.y();
+                const QPointF mid = 0.5 * (s.p1 + s.p2);
+                const double po = (mid.x() - orig.x()) * nrm.x() + (mid.y() - orig.y()) * nrm.y();
+                spans.append(Span{k, qMin(ta, tb), qMax(ta, tb), po});
+            };
+            addSpan(i);
+
+            for (int j = i + 1; j < segs.size(); ++j) {
+                if (used[static_cast<std::size_t>(j)]) continue;
+                if (pcAngleDiff180(pcAngleDeg180(segs[j].p1, segs[j].p2), refAng) > qMax(3.0, opts.orthoSnapTolDeg)) continue;
+                const double d1 = std::fabs((segs[j].p1.x() - orig.x()) * nrm.x() + (segs[j].p1.y() - orig.y()) * nrm.y());
+                const double d2 = std::fabs((segs[j].p2.x() - orig.x()) * nrm.x() + (segs[j].p2.y() - orig.y()) * nrm.y());
+                if (d1 <= perpTol && d2 <= perpTol) {
+                    addSpan(j);
+                }
+            }
+            std::sort(spans.begin(), spans.end(), [](const Span &a, const Span &b) { return a.t0 < b.t0; });
+
+            int s0 = 0;
+            while (s0 < spans.size()) {
+                int s1 = s0;
+                double maxT = spans[s0].t1;
+                while (s1 + 1 < spans.size() && (spans[s1 + 1].t0 - maxT) <= opts.collinearMergeGapM) {
+                    ++s1;
+                    maxT = qMax(maxT, spans[s1].t1);
+                }
+                double wSum = 0.0, poSum = 0.0, rmsSum = 0.0;
+                int inliers = 0;
+                double tMin = spans[s0].t0;
+                double tMax = spans[s0].t1;
+                for (int k = s0; k <= s1; ++k) {
+                    used[static_cast<std::size_t>(spans[k].idx)] = true;
+                    const auto &src = segs.at(spans[k].idx);
+                    const double w = qMax(0.05, spans[k].t1 - spans[k].t0);
+                    wSum += w;
+                    poSum += spans[k].po * w;
+                    rmsSum += src.rmsErrorM * w;
+                    inliers += src.inlierCount;
+                    tMin = qMin(tMin, spans[k].t0);
+                    tMax = qMax(tMax, spans[k].t1);
+                }
+                AiPointCloudSegment2D m;
+                const double avgPo = poSum / wSum;
+                m.p1 = orig + dir * tMin + nrm * avgPo;
+                m.p2 = orig + dir * tMax + nrm * avgPo;
+                m.inlierCount = inliers;
+                m.rmsErrorM = rmsSum / wSum;
+                m.layer = segs[spans[s0].idx].layer;
+                merged.append(m);
+                s0 = s1 + 1;
+            }
+        }
+        segs = merged;
+    }
+
+    // 3. Corner & T-junction snapping within cornerSnapDistM
+    if (opts.cornerSnapDistM > 0.0 && segs.size() > 1) {
+        auto intersectLines = [](const QPointF &a1, const QPointF &a2,
+                                 const QPointF &b1, const QPointF &b2,
+                                 QPointF &outPt) -> bool {
+            const double x1 = a1.x(), y1 = a1.y(), x2 = a2.x(), y2 = a2.y();
+            const double x3 = b1.x(), y3 = b1.y(), x4 = b2.x(), y4 = b2.y();
+            const double den = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
+            if (std::fabs(den) < 1e-8) return false;
+            const double px = ((x1 * y2 - y1 * x2) * (x3 - x4) - (x1 - x2) * (x3 * y4 - y3 * x4)) / den;
+            const double py = ((x1 * y2 - y1 * x2) * (y3 - y4) - (y1 - y2) * (x3 * y4 - y3 * x4)) / den;
+            outPt = QPointF(px, py);
+            return std::isfinite(px) && std::isfinite(py);
+        };
+        for (int i = 0; i < segs.size(); ++i) {
+            for (int j = i + 1; j < segs.size(); ++j) {
+                if (pcAngleDiff180(pcAngleDeg180(segs[i].p1, segs[i].p2),
+                                   pcAngleDeg180(segs[j].p1, segs[j].p2)) < 20.0) continue;
+                QPointF inter;
+                if (!intersectLines(segs[i].p1, segs[i].p2, segs[j].p1, segs[j].p2, inter)) continue;
+                const double di1 = std::hypot(segs[i].p1.x() - inter.x(), segs[i].p1.y() - inter.y());
+                const double di2 = std::hypot(segs[i].p2.x() - inter.x(), segs[i].p2.y() - inter.y());
+                const double dj1 = std::hypot(segs[j].p1.x() - inter.x(), segs[j].p1.y() - inter.y());
+                const double dj2 = std::hypot(segs[j].p2.x() - inter.x(), segs[j].p2.y() - inter.y());
+                if (qMin(di1, di2) <= opts.cornerSnapDistM && qMin(dj1, dj2) <= opts.cornerSnapDistM) {
+                    if (di1 <= di2) segs[i].p1 = inter;
+                    else segs[i].p2 = inter;
+                    if (dj1 <= dj2) segs[j].p1 = inter;
+                    else segs[j].p2 = inter;
+                }
+            }
+        }
+    }
+}
+
+void detectPairedWallCenterlines(QList<AiPointCloudSegment2D> &segs,
+                                 const AiPointCloudSliceOptions &opts,
+                                 QList<AiPointCloudSegment2D> &centerlinesOut)
+{
+    centerlinesOut.clear();
+    if (!opts.detectPairedWalls || segs.size() < 2) return;
+
+    std::vector<bool> matched(static_cast<std::size_t>(segs.size()), false);
+    for (int i = 0; i < segs.size(); ++i) {
+        if (matched[static_cast<std::size_t>(i)]) continue;
+        const double angI = pcAngleDeg180(segs[i].p1, segs[i].p2);
+        const double rad = qDegreesToRadians(angI);
+        const QPointF dir(std::cos(rad), std::sin(rad));
+        const QPointF nrm(-dir.y(), dir.x());
+        const QPointF orig = segs[i].p1;
+        const double lenI = std::hypot(segs[i].p2.x() - segs[i].p1.x(), segs[i].p2.y() - segs[i].p1.y());
+        const double ti0 = 0.0;
+        const double ti1 = (segs[i].p2.x() - orig.x()) * dir.x() + (segs[i].p2.y() - orig.y()) * dir.y();
+        const double loI = qMin(ti0, ti1), hiI = qMax(ti0, ti1);
+
+        int bestJ = -1;
+        double bestSep = 1e9;
+        double bestOvlLo = 0.0, bestOvlHi = 0.0, bestSignedSep = 0.0;
+
+        for (int j = i + 1; j < segs.size(); ++j) {
+            if (matched[static_cast<std::size_t>(j)]) continue;
+            if (pcAngleDiff180(pcAngleDeg180(segs[j].p1, segs[j].p2), angI) > 3.5) continue;
+            const double tjA = (segs[j].p1.x() - orig.x()) * dir.x() + (segs[j].p1.y() - orig.y()) * dir.y();
+            const double tjB = (segs[j].p2.x() - orig.x()) * dir.x() + (segs[j].p2.y() - orig.y()) * dir.y();
+            const double loJ = qMin(tjA, tjB), hiJ = qMax(tjA, tjB);
+            const double ovlLo = qMax(loI, loJ);
+            const double ovlHi = qMin(hiI, hiJ);
+            const double ovl = ovlHi - ovlLo;
+            if (ovl < qMin(0.30, 0.6 * lenI)) continue;
+
+            const QPointF midJ = 0.5 * (segs[j].p1 + segs[j].p2);
+            const double signedSep = (midJ.x() - orig.x()) * nrm.x() + (midJ.y() - orig.y()) * nrm.y();
+            const double sep = std::fabs(signedSep);
+            if (sep >= opts.minWallThicknessM && sep <= opts.maxWallThicknessM && sep < bestSep) {
+                bestSep = sep;
+                bestJ = j;
+                bestOvlLo = ovlLo;
+                bestOvlHi = ovlHi;
+                bestSignedSep = signedSep;
+            }
+        }
+
+        if (bestJ >= 0) {
+            matched[static_cast<std::size_t>(i)] = true;
+            matched[static_cast<std::size_t>(bestJ)] = true;
+            segs[i].pairedWall = true;
+            segs[i].wallThicknessM = bestSep;
+            segs[bestJ].pairedWall = true;
+            segs[bestJ].wallThicknessM = bestSep;
+
+            AiPointCloudSegment2D cl;
+            cl.p1 = orig + dir * bestOvlLo + nrm * (0.5 * bestSignedSep);
+            cl.p2 = orig + dir * bestOvlHi + nrm * (0.5 * bestSignedSep);
+            cl.inlierCount = segs[i].inlierCount + segs[bestJ].inlierCount;
+            cl.rmsErrorM = 0.5 * (segs[i].rmsErrorM + segs[bestJ].rmsErrorM);
+            cl.pairedWall = true;
+            cl.wallThicknessM = bestSep;
+            cl.layer = QStringLiteral("PC_WALL_CONTOURS");
+            centerlinesOut.append(cl);
+        }
+    }
+}
+
+// ── Point Cloud DXF AC1021 (UTF-8) Writer ───────────────────────────────────
+
+QByteArray pcDxfNum(double v)
+{
+    if (std::fabs(v) < 5e-9) v = 0.0;
+    return QByteArray::number(v, 'f', 4);
+}
+
+QByteArray pcDxfText(const QString &s)
+{
+    QString clean;
+    clean.reserve(s.size());
+    for (const QChar ch : s) {
+        if (ch == QLatin1Char('\n') || ch == QLatin1Char('\r')) clean += QLatin1Char(' ');
+        else if (ch.unicode() >= 32 && ch.unicode() != 127) clean += ch;
+    }
+    return clean.toUtf8();
+}
+
+int pcLayerAci(const QString &layer)
+{
+    if (layer == QLatin1String("PC_WALL_CONTOURS")) return 7;
+    if (layer == QLatin1String("PC_SECTION_PROFILE")) return 5;
+    if (layer == QLatin1String("PC_SLICE_SAMPLES")) return 8;
+    if (layer == QLatin1String("PC_ELEVATION_GRID")) return 3;
+    return 7;
+}
+
+class PointCloudDxfWriter
+{
+public:
+    QByteArray write(const AiPointCloudSliceResult &slice,
+                     int maxSamplePoints,
+                     bool includeElevationGrid)
+    {
+        const QStringList layers{
+            QStringLiteral("0"),
+            QStringLiteral("PC_WALL_CONTOURS"),
+            QStringLiteral("PC_SLICE_SAMPLES"),
+            QStringLiteral("PC_SECTION_PROFILE"),
+            QStringLiteral("PC_ELEVATION_GRID")
+        };
+
+        // Coordinates in DXF are in millimetres (metres * 1000.0)
+        const QRectF bM = slice.bounds2DM.isValid() ? slice.bounds2DM : QRectF(0.0, 0.0, 1.0, 1.0);
+        const QRectF extMm(bM.left() * 1000.0, bM.top() * 1000.0,
+                           qMax(100.0, bM.width() * 1000.0), qMax(100.0, bM.height() * 1000.0));
+
+        g(0, "SECTION"); g(2, "HEADER");
+        g(9, "$ACADVER"); g(1, "AC1021");
+        g(9, "$DWGCODEPAGE"); g(3, "ANSI_1252");
+        g(9, "$INSBASE"); pt(10, QPointF(0.0, 0.0));
+        g(9, "$EXTMIN"); pt(10, QPointF(extMm.left(), extMm.top()));
+        g(9, "$EXTMAX"); pt(10, QPointF(extMm.right(), extMm.bottom()));
+        g(9, "$INSUNITS"); g(70, "4");    // Millimetres
+        g(9, "$MEASUREMENT"); g(70, "1"); // Metric
+        g(9, "$LTSCALE"); g(40, "100.0");
+        g(9, "$HANDSEED"); g(5, "FFFFFFF");
+        g(0, "ENDSEC");
+
+        g(0, "SECTION"); g(2, "CLASSES"); g(0, "ENDSEC");
+
+        g(0, "SECTION"); g(2, "TABLES");
+        table("VPORT", "8", 1);
+        record("VPORT", "8", "AcDbViewportTableRecord", "*Active");
+        g(70, "0"); g(10, "0.0"); g(20, "0.0"); g(11, "1.0"); g(21, "1.0");
+        g(12, pcDxfNum(extMm.center().x())); g(22, pcDxfNum(extMm.center().y()));
+        g(13, "0.0"); g(23, "0.0"); g(14, "10.0"); g(24, "10.0"); g(15, "10.0"); g(25, "10.0");
+        g(16, "0.0"); g(26, "0.0"); g(36, "1.0"); g(17, "0.0"); g(27, "0.0"); g(37, "0.0");
+        g(40, pcDxfNum(qMax(100.0, extMm.height() * 1.15))); g(41, "1.5"); g(42, "50.0");
+        g(43, "0.0"); g(44, "0.0"); g(50, "0.0"); g(51, "0.0");
+        g(71, "0"); g(72, "100"); g(73, "1"); g(74, "3"); g(75, "0"); g(76, "0"); g(77, "0"); g(78, "0");
+        g(0, "ENDTAB");
+
+        table("LTYPE", "5", 4);
+        for (const char *n : {"ByBlock", "ByLayer", "Continuous"}) {
+            record("LTYPE", "5", "AcDbLinetypeTableRecord", n);
+            g(70, "0"); g(3, ""); g(72, "65"); g(73, "0"); g(40, "0.0");
+        }
+        record("LTYPE", "5", "AcDbLinetypeTableRecord", "DASHED");
+        g(70, "0"); g(3, "Dashed __ __ __"); g(72, "65"); g(73, "2"); g(40, "4.5");
+        g(49, "3.0"); g(74, "0"); g(49, "-1.5"); g(74, "0");
+        g(0, "ENDTAB");
+
+        table("LAYER", "2", layers.size());
+        for (const QString &l : layers) {
+            record("LAYER", "2", "AcDbLayerTableRecord", pcDxfText(l));
+            g(70, "0");
+            g(62, QByteArray::number(pcLayerAci(l)));
+            g(6, l == QLatin1String("PC_ELEVATION_GRID") ? "DASHED" : "Continuous");
+            g(370, "-3");
+            g(390, "F");
+        }
+        g(0, "ENDTAB");
+
+        table("STYLE", "3", 1);
+        record("STYLE", "3", "AcDbTextStyleTableRecord", "Standard");
+        g(70, "0"); g(40, "0.0"); g(41, "1.0"); g(50, "0.0"); g(71, "0"); g(42, "150.0"); g(3, "arial.ttf"); g(4, "");
+        g(0, "ENDTAB");
+
+        table("VIEW", "6", 0); g(0, "ENDTAB");
+        table("UCS", "7", 0); g(0, "ENDTAB");
+
+        table("APPID", "9", 1);
+        record("APPID", "9", "AcDbRegAppTableRecord", "ACAD");
+        g(70, "0");
+        g(0, "ENDTAB");
+
+        g(0, "TABLE"); g(2, "DIMSTYLE"); g(5, "A"); g(330, "0"); g(100, "AcDbSymbolTable"); g(70, "0"); g(100, "AcDbDimStyleTable");
+        g(0, "ENDTAB");
+
+        table("BLOCK_RECORD", "1", 2);
+        blockRecord("1F", "*Model_Space");
+        blockRecord("1B", "*Paper_Space");
+        g(0, "ENDTAB");
+        g(0, "ENDSEC");
+
+        g(0, "SECTION"); g(2, "BLOCKS");
+        block("1F", "*Model_Space", false);
+        block("1B", "*Paper_Space", true);
+        g(0, "ENDSEC");
+
+        g(0, "SECTION"); g(2, "ENTITIES");
+
+        // 1. Extracted wall / profile segments
+        const QString defaultLayer = (slice.mode == AiPointCloudSliceOptions::Mode::HorizontalPlan)
+            ? QStringLiteral("PC_WALL_CONTOURS")
+            : QStringLiteral("PC_SECTION_PROFILE");
+        for (const AiPointCloudSegment2D &s : slice.extractedSegments) {
+            const QString lyr = s.layer.isEmpty() ? defaultLayer : s.layer;
+            writeLine(s.p1 * 1000.0, s.p2 * 1000.0, lyr, false, 50);
+        }
+
+        // 2. Decimated slice sample points on PC_SLICE_SAMPLES
+        if (maxSamplePoints > 0 && !slice.slicePoints2D.isEmpty()) {
+            const int total = slice.slicePoints2D.size();
+            const int stride = qMax(1, total / maxSamplePoints);
+            for (int i = 0; i < total; i += stride) {
+                writePoint(slice.slicePoints2D.at(i) * 1000.0, QStringLiteral("PC_SLICE_SAMPLES"));
+            }
+        }
+
+        // 3. Elevation / coordinate reference grid on PC_ELEVATION_GRID
+        if (includeElevationGrid) {
+            const double textH = qBound(80.0, extMm.height() * 0.032, 300.0);
+            if (slice.mode == AiPointCloudSliceOptions::Mode::VerticalProfile) {
+                const double x0 = extMm.left() - 300.0;
+                const double x1 = extMm.right() + 300.0;
+                for (double z : slice.detectedHorizontalPlanesZ) {
+                    const double yMm = z * 1000.0;
+                    writeLine(QPointF(x0, yMm), QPointF(x1, yMm), QStringLiteral("PC_ELEVATION_GRID"), true, 18);
+                    writeText(QPointF(x0, yMm + textH * 0.25),
+                              QStringLiteral("Отм. %1%2 м").arg(z >= 0.0 ? QStringLiteral("+") : QString()).arg(z, 0, 'f', 3),
+                              textH, QStringLiteral("PC_ELEVATION_GRID"));
+                }
+            } else {
+                const double labelY = extMm.bottom() + textH * 1.2;
+                const QString title = QStringLiteral("Срез плана Z=%1 м (сегментов: %2, сдвиг X=%3 Y=%4)")
+                                          .arg(slice.sliceHeightM, 0, 'f', 2)
+                                          .arg(slice.extractedSegments.size())
+                                          .arg(slice.originShiftX, 0, 'f', 1)
+                                          .arg(slice.originShiftY, 0, 'f', 1);
+                writeText(QPointF(extMm.left(), labelY), title, textH, QStringLiteral("PC_ELEVATION_GRID"));
+            }
+        }
+
+        g(0, "ENDSEC");
+
+        g(0, "SECTION"); g(2, "OBJECTS");
+        g(0, "DICTIONARY"); g(5, "C"); g(330, "0"); g(100, "AcDbDictionary"); g(281, "1");
+        g(3, "ACAD_GROUP"); g(350, "D"); g(3, "ACAD_PLOTSTYLENAME"); g(350, "E");
+        g(0, "DICTIONARY"); g(5, "D"); g(330, "C"); g(100, "AcDbDictionary"); g(281, "1");
+        g(0, "ACDBDICTIONARYWDFLT"); g(5, "E"); g(330, "C"); g(100, "AcDbDictionary"); g(281, "1");
+        g(3, "Normal"); g(350, "F"); g(100, "AcDbDictionaryWithDefault"); g(340, "F");
+        g(0, "ACDBPLACEHOLDER"); g(5, "F"); g(330, "E");
+        g(0, "ENDSEC");
+        g(0, "EOF");
+        return out;
+    }
+
+private:
+    void g(int code, const QByteArray &v)
+    {
+        out += QByteArray::number(code).rightJustified(3, ' ') + "\r\n" + v + "\r\n";
+    }
+    void pt(int code, const QPointF &p)
+    {
+        g(code, pcDxfNum(p.x()));
+        g(code + 10, pcDxfNum(p.y()));
+        g(code + 20, "0.0");
+    }
+    QByteArray handle() { return QByteArray::number(nextHandle++, 16).toUpper(); }
+    void table(const char *name, const char *h, qsizetype count)
+    {
+        g(0, "TABLE"); g(2, name); g(5, h); g(330, "0"); g(100, "AcDbSymbolTable"); g(70, QByteArray::number(count));
+    }
+    void record(const char *type, const char *owner, const char *sub, const QByteArray &name)
+    {
+        g(0, type); g(5, handle()); g(330, owner); g(100, "AcDbSymbolTableRecord"); g(100, sub); g(2, name);
+    }
+    void blockRecord(const char *h, const char *name)
+    {
+        g(0, "BLOCK_RECORD"); g(5, h); g(330, "1"); g(100, "AcDbSymbolTableRecord"); g(100, "AcDbBlockTableRecord"); g(2, name); g(340, "0");
+    }
+    void block(const char *owner, const char *name, bool paper)
+    {
+        g(0, "BLOCK"); g(5, handle()); g(330, owner); g(100, "AcDbEntity");
+        if (paper) g(67, "1");
+        g(8, "0"); g(100, "AcDbBlockBegin"); g(2, name); g(70, "0"); g(10, "0.0"); g(20, "0.0"); g(30, "0.0"); g(3, name); g(1, "");
+        g(0, "ENDBLK"); g(5, handle()); g(330, owner); g(100, "AcDbEntity");
+        if (paper) g(67, "1");
+        g(8, "0"); g(100, "AcDbBlockEnd");
+    }
+    void writeLine(const QPointF &a, const QPointF &b, const QString &layer, bool dashed, int lwCode)
+    {
+        g(0, "LINE"); g(5, handle()); g(330, "1F"); g(100, "AcDbEntity");
+        g(8, pcDxfText(layer));
+        if (dashed) g(6, "DASHED");
+        g(62, QByteArray::number(pcLayerAci(layer)));
+        g(370, QByteArray::number(lwCode));
+        g(100, "AcDbLine");
+        pt(10, a);
+        pt(11, b);
+    }
+    void writePoint(const QPointF &p, const QString &layer)
+    {
+        g(0, "POINT"); g(5, handle()); g(330, "1F"); g(100, "AcDbEntity");
+        g(8, pcDxfText(layer));
+        g(62, QByteArray::number(pcLayerAci(layer)));
+        g(100, "AcDbPoint");
+        pt(10, p);
+    }
+    void writeText(const QPointF &p, const QString &text, double heightMm, const QString &layer)
+    {
+        g(0, "TEXT"); g(5, handle()); g(330, "1F"); g(100, "AcDbEntity");
+        g(8, pcDxfText(layer));
+        g(62, QByteArray::number(pcLayerAci(layer)));
+        g(100, "AcDbText");
+        pt(10, p);
+        g(40, pcDxfNum(qMax(1.0, heightMm)));
+        g(1, pcDxfText(text));
+        g(50, "0.0");
+        g(7, "Standard");
+        g(100, "AcDbText");
+    }
+
+    QByteArray out;
+    quint32 nextHandle = 0x100;
+};
+
+} // namespace
+
 bool AiPointCloudSlicer::extractSlice(const AiPointCloudData &cloud,
                                       const AiPointCloudSliceOptions &options,
                                       AiPointCloudSliceResult &out)
 {
-    Q_UNUSED(cloud)
-    Q_UNUSED(options)
     out = AiPointCloudSliceResult{};
-    out.error = QStringLiteral("Нарезка облака точек будет реализована в W5-2-05.");
-    return false;
+    if (AiToolCancellation::isCancelled()) {
+        out.error = QStringLiteral("Построение среза облака точек остановлено пользователем.");
+        return false;
+    }
+    if (!cloud.ok || cloud.points.empty()) {
+        out.error = QStringLiteral("Облако точек пустое или не загружено.");
+        return false;
+    }
+    if (!(options.sliceThicknessM > 0.0) || !(options.ransacInlierDistM > 0.0)) {
+        out.error = QStringLiteral("Толщина среза и порог RANSAC должны быть больше нуля.");
+        return false;
+    }
+
+    out.mode = options.mode;
+    out.sliceThicknessM = options.sliceThicknessM;
+    out.originShiftX = cloud.originShiftX;
+    out.originShiftY = cloud.originShiftY;
+    out.originShiftZ = cloud.originShiftZ;
+    out.detectedHorizontalPlanesZ = cloud.detectedHorizontalPlanesZ;
+
+    // 1. Collect 2D projected slice points
+    if (options.mode == AiPointCloudSliceOptions::Mode::HorizontalPlan) {
+        double hM = options.sliceHeightM;
+        if (!std::isfinite(hM)) {
+            if (cloud.hasFloorPlane) {
+                hM = cloud.floorZ + 1.2;
+                if (cloud.hasCeilingPlane && hM > cloud.ceilingZ - 0.15) {
+                    hM = 0.5 * (cloud.floorZ + cloud.ceilingZ);
+                } else if (hM > cloud.maxZ - 0.05) {
+                    hM = 0.5 * (cloud.minZ + cloud.maxZ);
+                }
+            } else {
+                hM = 0.5 * (cloud.minZ + cloud.maxZ);
+            }
+        }
+        out.sliceHeightM = hM;
+        const double halfThick = 0.5 * options.sliceThicknessM;
+        for (const auto &p : cloud.points) {
+            if (std::fabs(p.z - hM) <= halfThick) {
+                out.slicePoints2D.append(QPointF(p.x, p.y));
+            }
+        }
+    } else {
+        const double dx = options.profileEnd.x() - options.profileStart.x();
+        const double dy = options.profileEnd.y() - options.profileStart.y();
+        const double axisLen = std::hypot(dx, dy);
+        if (axisLen < 1e-4) {
+            out.error = QStringLiteral("Ось вертикального профиля имеет нулевую длину.");
+            return false;
+        }
+        const QPointF dir(dx / axisLen, dy / axisLen);
+        const QPointF nrm(-dir.y(), dir.x());
+        const double halfW = qMax(0.02, options.profileCorridorHalfWidthM);
+        out.sliceHeightM = 0.0;
+        for (const auto &p : cloud.points) {
+            const double rx = p.x - options.profileStart.x();
+            const double ry = p.y - options.profileStart.y();
+            const double perp = std::fabs(rx * nrm.x() + ry * nrm.y());
+            if (perp > halfW) continue;
+            const double along = rx * dir.x() + ry * dir.y();
+            if (along < -0.25 || along > axisLen + 0.25) continue;
+            out.slicePoints2D.append(QPointF(along, p.z));
+        }
+    }
+
+    if (out.slicePoints2D.size() < 4) {
+        out.error = QStringLiteral("В заданном срезе слишком мало точек (%1).").arg(out.slicePoints2D.size());
+        return false;
+    }
+
+    // Compute 2D bounds
+    double minU = std::numeric_limits<double>::infinity();
+    double minV = std::numeric_limits<double>::infinity();
+    double maxU = -std::numeric_limits<double>::infinity();
+    double maxV = -std::numeric_limits<double>::infinity();
+    for (const QPointF &p : std::as_const(out.slicePoints2D)) {
+        minU = qMin(minU, p.x()); maxU = qMax(maxU, p.x());
+        minV = qMin(minV, p.y()); maxV = qMax(maxV, p.y());
+    }
+    out.bounds2DM = QRectF(minU, minV, maxU - minU, maxV - minV);
+
+    // 2. Deduplicate 2D slice points on a 1.5 cm grid for uniform, fast RANSAC line extraction
+    QList<QPointF> ransacPts;
+    {
+        constexpr double kCell = 0.015;
+        constexpr double kInvCell = 1.0 / kCell;
+        struct Acc2 { double sx = 0.0; double sy = 0.0; int n = 0; };
+        std::unordered_map<std::uint64_t, Acc2> grid2;
+        grid2.reserve(static_cast<std::size_t>(out.slicePoints2D.size()));
+        for (const QPointF &p : std::as_const(out.slicePoints2D)) {
+            const std::uint32_t ix = static_cast<std::uint32_t>(static_cast<std::int32_t>(std::floor(p.x() * kInvCell)));
+            const std::uint32_t iy = static_cast<std::uint32_t>(static_cast<std::int32_t>(std::floor(p.y() * kInvCell)));
+            const std::uint64_t k = (static_cast<std::uint64_t>(ix) << 32) | static_cast<std::uint64_t>(iy);
+            Acc2 &a = grid2[k];
+            a.sx += p.x();
+            a.sy += p.y();
+            ++a.n;
+        }
+        ransacPts.reserve(static_cast<qsizetype>(grid2.size()));
+        for (const auto &kv : grid2) {
+            const double inv = 1.0 / static_cast<double>(kv.second.n);
+            ransacPts.append(QPointF(kv.second.sx * inv, kv.second.sy * inv));
+        }
+        // Sort deterministically so iterative RANSAC is 100% reproducible across platforms/unordered_map seeds
+        std::sort(ransacPts.begin(), ransacPts.end(), [](const QPointF &a, const QPointF &b) {
+            if (a.x() != b.x()) return a.x() < b.x();
+            return a.y() < b.y();
+        });
+    }
+
+    // 3. Iterative 2D RANSAC line extraction with doorway-preserving gap splitting
+    std::vector<int> active;
+    active.reserve(static_cast<std::size_t>(ransacPts.size()));
+    for (int i = 0; i < ransacPts.size(); ++i) active.push_back(i);
+
+    std::mt19937_64 rng(0x5A1C3E2DULL);
+    const int minInliers = qMax(4, options.ransacMinInliers);
+    const double distTol = options.ransacInlierDistM;
+    const QString segLayer = (options.mode == AiPointCloudSliceOptions::Mode::HorizontalPlan)
+        ? QStringLiteral("PC_WALL_CONTOURS")
+        : QStringLiteral("PC_SECTION_PROFILE");
+
+    int emptyRounds = 0;
+    while (static_cast<int>(active.size()) >= minInliers &&
+           out.extractedSegments.size() < options.ransacMaxSegments &&
+           emptyRounds < 6) {
+        if (AiToolCancellation::isCancelled()) {
+            out.error = QStringLiteral("Построение среза облака точек остановлено пользователем.");
+            return false;
+        }
+
+        const int actN = static_cast<int>(active.size());
+        std::uniform_int_distribution<int> pick(0, actN - 1);
+
+        int bestCount = 0;
+        double bestA = 0.0, bestB = 0.0, bestC = 0.0;
+
+        for (int iter = 0; iter < options.ransacIterations; ++iter) {
+            const int i1 = active[static_cast<std::size_t>(pick(rng))];
+            const int i2 = active[static_cast<std::size_t>(pick(rng))];
+            if (i1 == i2) continue;
+            const QPointF &p1 = ransacPts.at(i1);
+            const QPointF &p2 = ransacPts.at(i2);
+            const double dx = p2.x() - p1.x();
+            const double dy = p2.y() - p1.y();
+            const double d = std::hypot(dx, dy);
+            if (d < 0.08 || d > 80.0) continue;
+
+            const double a = -dy / d;
+            const double b = dx / d;
+            const double c = -(a * p1.x() + b * p1.y());
+
+            int cnt = 0;
+            for (int idx : active) {
+                const QPointF &q = ransacPts.at(idx);
+                if (std::fabs(a * q.x() + b * q.y() + c) <= distTol) {
+                    ++cnt;
+                }
+            }
+            if (cnt > bestCount) {
+                bestCount = cnt;
+                bestA = a;
+                bestB = b;
+                bestC = c;
+            }
+        }
+
+        if (bestCount < minInliers) {
+            break;
+        }
+
+        // Gather inliers and refine with exact PCA total least squares
+        std::vector<int> inliers;
+        inliers.reserve(static_cast<std::size_t>(bestCount));
+        for (int idx : active) {
+            const QPointF &q = ransacPts.at(idx);
+            if (std::fabs(bestA * q.x() + bestB * q.y() + bestC) <= distTol) {
+                inliers.push_back(idx);
+            }
+        }
+        QPointF centroid, dir;
+        double rms = 0.0;
+        if (!fitLine2DPca(ransacPts, inliers, centroid, dir, rms)) {
+            break;
+        }
+        const QPointF nrm(-dir.y(), dir.x());
+
+        // Re-collect inliers around the PCA-refined line and project onto parameter t
+        struct ProjPt { int idx; double t; };
+        std::vector<ProjPt> proj;
+        proj.reserve(inliers.size() + 32);
+        const double refTol = distTol * 1.15;
+        for (int idx : active) {
+            const QPointF &q = ransacPts.at(idx);
+            const double perp = std::fabs((q.x() - centroid.x()) * nrm.x() + (q.y() - centroid.y()) * nrm.y());
+            if (perp <= refTol) {
+                const double t = (q.x() - centroid.x()) * dir.x() + (q.y() - centroid.y()) * dir.y();
+                proj.push_back(ProjPt{idx, t});
+            }
+        }
+        if (static_cast<int>(proj.size()) < minInliers) {
+            ++emptyRounds;
+            continue;
+        }
+        std::sort(proj.begin(), proj.end(), [](const ProjPt &a, const ProjPt &b) { return a.t < b.t; });
+
+        // Split along t at gaps > maxContiguousGapM (preserves 0.9 m doorways cleanly!)
+        std::unordered_set<int> consumed;
+        bool acceptedAny = false;
+        std::size_t r0 = 0;
+        while (r0 < proj.size()) {
+            std::size_t r1 = r0;
+            while (r1 + 1 < proj.size() && (proj[r1 + 1].t - proj[r1].t) <= options.maxContiguousGapM) {
+                ++r1;
+            }
+            const int runCnt = static_cast<int>(r1 - r0 + 1);
+            const double runLen = proj[r1].t - proj[r0].t;
+            if (runCnt >= minInliers && runLen >= options.minSegmentLengthM) {
+                // Refit PCA strictly on this contiguous run for maximum endpoint & angle accuracy
+                std::vector<int> runIdx;
+                runIdx.reserve(static_cast<std::size_t>(runCnt));
+                for (std::size_t k = r0; k <= r1; ++k) {
+                    runIdx.push_back(proj[k].idx);
+                    consumed.insert(proj[k].idx);
+                }
+                QPointF rc, rd;
+                double rRms = 0.0;
+                if (fitLine2DPca(ransacPts, runIdx, rc, rd, rRms)) {
+                    double tMin = std::numeric_limits<double>::infinity();
+                    double tMax = -std::numeric_limits<double>::infinity();
+                    for (int idx : runIdx) {
+                        const double t = (ransacPts.at(idx).x() - rc.x()) * rd.x()
+                                       + (ransacPts.at(idx).y() - rc.y()) * rd.y();
+                        tMin = qMin(tMin, t);
+                        tMax = qMax(tMax, t);
+                    }
+                    AiPointCloudSegment2D seg;
+                    seg.p1 = rc + rd * tMin;
+                    seg.p2 = rc + rd * tMax;
+                    seg.inlierCount = runCnt;
+                    seg.rmsErrorM = rRms;
+                    seg.layer = segLayer;
+                    out.extractedSegments.append(seg);
+                    acceptedAny = true;
+                }
+            }
+            r0 = r1 + 1;
+        }
+
+        if (!acceptedAny) {
+            // Consume the tested inliers so RANSAC doesn't stall on short noisy blobs
+            for (const ProjPt &pp : proj) consumed.insert(pp.idx);
+            ++emptyRounds;
+        } else {
+            emptyRounds = 0;
+        }
+
+        std::vector<int> nextActive;
+        nextActive.reserve(active.size());
+        for (int idx : active) {
+            if (consumed.find(idx) == consumed.end()) nextActive.push_back(idx);
+        }
+        active.swap(nextActive);
+    }
+
+    // 4. Orthogonal regularization, collinear stitching, corner snapping, and double-sided wall pairing
+    regularizeAndStitchSliceSegments(out.extractedSegments, options);
+    if (options.mode == AiPointCloudSliceOptions::Mode::HorizontalPlan) {
+        detectPairedWallCenterlines(out.extractedSegments, options, out.wallCenterlines);
+    }
+
+    out.ok = true;
+    return true;
 }
 
 bool AiPointCloudSlicer::writeSliceDxf(const AiPointCloudSliceResult &slice,
@@ -1081,13 +1877,40 @@ bool AiPointCloudSlicer::writeSliceDxf(const AiPointCloudSliceResult &slice,
                                        bool includeElevationGrid,
                                        QString *errOut)
 {
-    Q_UNUSED(slice)
-    Q_UNUSED(dxfPath)
-    Q_UNUSED(allowOverwrite)
-    Q_UNUSED(maxSamplePoints)
-    Q_UNUSED(includeElevationGrid)
-    if (errOut) *errOut = QStringLiteral("Экспорт DXF облака точек будет реализован в W5-2-05.");
-    return false;
+    auto fail = [&](const QString &msg) {
+        if (errOut) *errOut = msg;
+        return false;
+    };
+    if (!slice.ok || (slice.extractedSegments.isEmpty() && slice.slicePoints2D.isEmpty())) {
+        return fail(QStringLiteral("Срез облака точек не содержит данных для записи в DXF."));
+    }
+    if (dxfPath.trimmed().isEmpty()) {
+        return fail(QStringLiteral("Не указан путь выходного DXF-файла."));
+    }
+    if (!allowOverwrite && QFileInfo::exists(dxfPath)) {
+        return fail(QStringLiteral("Файл DXF уже существует: %1").arg(dxfPath));
+    }
+    const QString dir = QFileInfo(dxfPath).absolutePath();
+    if (!QDir().mkpath(dir)) {
+        return fail(QStringLiteral("Не удалось создать каталог для DXF: %1").arg(dir));
+    }
+
+    const QString staged = dir + QStringLiteral("/.aipc_%1.dxf").arg(QUuid::createUuid().toString(QUuid::Id128).left(10));
+    AiOwnedTempFile guard(staged);
+    const QByteArray bytes = PointCloudDxfWriter().write(slice, maxSamplePoints, includeElevationGrid);
+    QFile f(staged);
+    if (!f.open(QIODevice::WriteOnly) || f.write(bytes) != bytes.size() || !f.flush()) {
+        f.close();
+        return fail(QStringLiteral("Не удалось записать DXF облака точек: %1").arg(dxfPath));
+    }
+    f.close();
+
+    QString repErr;
+    if (!AiFileBoundaryPolicy::atomicReplaceFile(staged, dxfPath, allowOverwrite, &repErr)) {
+        return fail(repErr);
+    }
+    guard.release();
+    return true;
 }
 
 bool AiPointCloudSlicer::renderSlicePreviewPng(const AiPointCloudSliceResult &slice,
@@ -1097,11 +1920,200 @@ bool AiPointCloudSlicer::renderSlicePreviewPng(const AiPointCloudSliceResult &sl
                                                bool allowOverwrite,
                                                QString *errOut)
 {
-    Q_UNUSED(slice)
-    Q_UNUSED(pngPath)
-    Q_UNUSED(widthPx)
-    Q_UNUSED(heightPx)
-    Q_UNUSED(allowOverwrite)
-    if (errOut) *errOut = QStringLiteral("Рендер PNG облака точек будет реализован в W5-2-05.");
-    return false;
+    auto fail = [&](const QString &msg) {
+        if (errOut) *errOut = msg;
+        return false;
+    };
+    if (!slice.ok || slice.slicePoints2D.isEmpty()) {
+        return fail(QStringLiteral("Нет точек среза для рендера карты плотности PNG."));
+    }
+    if (pngPath.trimmed().isEmpty()) {
+        return fail(QStringLiteral("Не указан путь выходного PNG-файла."));
+    }
+    if (!allowOverwrite && QFileInfo::exists(pngPath)) {
+        return fail(QStringLiteral("Файл PNG уже существует: %1").arg(pngPath));
+    }
+
+    const int W = qBound(320, widthPx, 4096);
+    const int H = qBound(240, heightPx, 4096);
+    const int padLeft = 64, padRight = 36, padTop = 58, padBottom = 60;
+    const int plotW = qMax(64, W - padLeft - padRight);
+    const int plotH = qMax(64, H - padTop - padBottom);
+
+    QRectF b = slice.bounds2DM;
+    if (!b.isValid() || b.width() < 1e-4) b = QRectF(b.left() - 0.5, b.top() - 0.5, 1.0, 1.0);
+    const double margin = qMax(0.25, 0.08 * qMax(b.width(), b.height()));
+    const double minU = b.left() - margin;
+    const double maxU = b.right() + margin;
+    const double minV = b.top() - margin;
+    const double maxV = b.bottom() + margin;
+
+    const double scale = qMin(static_cast<double>(plotW) / qMax(1e-6, maxU - minU),
+                              static_cast<double>(plotH) / qMax(1e-6, maxV - minV));
+    const double drawW = (maxU - minU) * scale;
+    const double drawH = (maxV - minV) * scale;
+    const double offX = padLeft + 0.5 * (plotW - drawW);
+    const double offY = padTop + 0.5 * (plotH - drawH);
+
+    auto worldToPx = [&](const QPointF &wPt) -> QPointF {
+        const double px = offX + (wPt.x() - minU) * scale;
+        const double py = offY + (maxV - wPt.y()) * scale; // Y up -> screen Y down
+        return QPointF(px, py);
+    };
+
+    // Build 2D density accumulation buffer (4x4 px bins for smooth visibility)
+    constexpr int kBin = 4;
+    const int gW = qMax(1, (W + kBin - 1) / kBin);
+    const int gH = qMax(1, (H + kBin - 1) / kBin);
+    std::vector<int> density(static_cast<std::size_t>(gW) * static_cast<std::size_t>(gH), 0);
+    int maxDensity = 1;
+    for (const QPointF &pt : std::as_const(slice.slicePoints2D)) {
+        const QPointF sp = worldToPx(pt);
+        const int gx = static_cast<int>(sp.x()) / kBin;
+        const int gy = static_cast<int>(sp.y()) / kBin;
+        if (gx >= 0 && gx < gW && gy >= 0 && gy < gH) {
+            const int v = ++density[static_cast<std::size_t>(gy) * static_cast<std::size_t>(gW) + static_cast<std::size_t>(gx)];
+            if (v > maxDensity) maxDensity = v;
+        }
+    }
+
+    QImage img(W, H, QImage::Format_RGB32);
+    img.fill(QColor(15, 23, 42)); // Deep engineering slate background
+
+    QPainter p(&img);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    // 1. Metric background grid
+    const double span = qMax(maxU - minU, maxV - minV);
+    double gridStep = 1.0;
+    if (span > 40.0) gridStep = 5.0;
+    else if (span > 16.0) gridStep = 2.0;
+    else if (span < 3.0) gridStep = 0.5;
+
+    p.setPen(QPen(QColor(30, 41, 59), 1.0));
+    const double uStart = std::ceil(minU / gridStep) * gridStep;
+    for (double u = uStart; u <= maxU + 1e-6; u += gridStep) {
+        const double px = worldToPx(QPointF(u, minV)).x();
+        p.drawLine(QPointF(px, padTop), QPointF(px, H - padBottom));
+    }
+    const double vStart = std::ceil(minV / gridStep) * gridStep;
+    for (double v = vStart; v <= maxV + 1e-6; v += gridStep) {
+        const double py = worldToPx(QPointF(minU, v)).y();
+        p.drawLine(QPointF(padLeft, py), QPointF(W - padRight, py));
+    }
+
+    // 2. Point-cloud density heatmap (log-normalized cyan -> teal -> amber)
+    const double logMax = std::log1p(static_cast<double>(maxDensity));
+    for (int gy = 0; gy < gH; ++gy) {
+        for (int gx = 0; gx < gW; ++gx) {
+            const int c = density[static_cast<std::size_t>(gy) * static_cast<std::size_t>(gW) + static_cast<std::size_t>(gx)];
+            if (c <= 0) continue;
+            const double norm = qBound(0.0, std::log1p(static_cast<double>(c)) / qMax(1e-6, logMax), 1.0);
+            QColor col;
+            if (norm < 0.5) {
+                const double t = norm * 2.0;
+                col = QColor(static_cast<int>(14 + 42 * t),
+                             static_cast<int>(116 + 73 * t),
+                             static_cast<int>(144 + 104 * t));
+            } else {
+                const double t = (norm - 0.5) * 2.0;
+                col = QColor(static_cast<int>(56 + 194 * t),
+                             static_cast<int>(189 + 15 * t),
+                             static_cast<int>(248 - 227 * t));
+            }
+            p.fillRect(gx * kBin, gy * kBin, kBin, kBin, col);
+        }
+    }
+
+    // 3. Elevation reference lines in vertical profile mode
+    if (slice.mode == AiPointCloudSliceOptions::Mode::VerticalProfile) {
+        QPen elevPen(QColor(74, 222, 128), 1.5, Qt::DashLine);
+        p.setPen(elevPen);
+        for (double z : slice.detectedHorizontalPlanesZ) {
+            const double py = worldToPx(QPointF(minU, z)).y();
+            p.drawLine(QPointF(padLeft, py), QPointF(W - padRight, py));
+            p.drawText(QPointF(padLeft + 6, py - 5),
+                       QStringLiteral("Z=%1%2 м").arg(z >= 0.0 ? QStringLiteral("+") : QString()).arg(z, 0, 'f', 2));
+        }
+    }
+
+    // 4. Extracted RANSAC wall / profile segments overlaid in vivid orange-red
+    QPen wallPen(QColor(249, 115, 22), 3.0, Qt::SolidLine, Qt::RoundCap);
+    p.setPen(wallPen);
+    for (const AiPointCloudSegment2D &seg : slice.extractedSegments) {
+        const QPointF a = worldToPx(seg.p1);
+        const QPointF bb = worldToPx(seg.p2);
+        p.drawLine(a, bb);
+        p.setBrush(QColor(254, 215, 170));
+        p.drawEllipse(a, 3.0, 3.0);
+        p.drawEllipse(bb, 3.0, 3.0);
+    }
+
+    // Paired wall centerlines in emerald dashed
+    if (!slice.wallCenterlines.isEmpty()) {
+        p.setPen(QPen(QColor(52, 211, 153), 1.8, Qt::DashDotLine));
+        for (const AiPointCloudSegment2D &cl : slice.wallCenterlines) {
+            p.drawLine(worldToPx(cl.p1), worldToPx(cl.p2));
+        }
+    }
+
+    // 5. Header bar & metric scale bar
+    p.fillRect(0, 0, W, padTop - 8, QColor(15, 23, 42, 235));
+    QFont titleFont(QStringLiteral("DejaVu Sans"));
+    titleFont.setPixelSize(16);
+    titleFont.setBold(true);
+    p.setFont(titleFont);
+    p.setPen(QColor(241, 245, 249));
+    const QString header = (slice.mode == AiPointCloudSliceOptions::Mode::HorizontalPlan)
+        ? QStringLiteral("Облако точек: срез плана Z=%1 м (±%2 м) · точек: %3 · контуров стен: %4")
+              .arg(slice.sliceHeightM, 0, 'f', 2)
+              .arg(slice.sliceThicknessM * 0.5, 0, 'f', 2)
+              .arg(slice.slicePoints2D.size())
+              .arg(slice.extractedSegments.size())
+        : QStringLiteral("Облако точек: вертикальный профиль · точек: %1 · сегментов: %2")
+              .arg(slice.slicePoints2D.size())
+              .arg(slice.extractedSegments.size());
+    p.drawText(QRectF(16, 8, W - 32, 32), Qt::AlignVCenter | Qt::AlignLeft, header);
+
+    // Metric scale bar at bottom-right
+    double barMeters = 1.0;
+    const double targetBarPx = 140.0;
+    const double rawBarM = targetBarPx / qMax(1e-6, scale);
+    if (rawBarM >= 5.0) barMeters = 5.0;
+    else if (rawBarM >= 2.0) barMeters = 2.0;
+    else if (rawBarM >= 1.0) barMeters = 1.0;
+    else if (rawBarM >= 0.5) barMeters = 0.5;
+    else barMeters = 0.2;
+
+    const double barPx = barMeters * scale;
+    const double bx1 = W - padRight - 10.0;
+    const double bx0 = bx1 - barPx;
+    const double by = H - 24.0;
+    p.setPen(QPen(QColor(241, 245, 249), 2.5));
+    p.drawLine(QPointF(bx0, by), QPointF(bx1, by));
+    p.drawLine(QPointF(bx0, by - 6), QPointF(bx0, by + 6));
+    p.drawLine(QPointF(bx1, by - 6), QPointF(bx1, by + 6));
+    QFont barFont(QStringLiteral("DejaVu Sans"));
+    barFont.setPixelSize(13);
+    p.setFont(barFont);
+    p.drawText(QRectF(bx0, by - 26, barPx, 20), Qt::AlignCenter,
+               QStringLiteral("%1 м").arg(barMeters, 0, 'f', barMeters < 1.0 ? 1 : 0));
+
+    p.end();
+
+    const QString dir = QFileInfo(pngPath).absolutePath();
+    if (!QDir().mkpath(dir)) {
+        return fail(QStringLiteral("Не удалось создать каталог для PNG: %1").arg(dir));
+    }
+    const QString staged = dir + QStringLiteral("/.aipc_%1.png").arg(QUuid::createUuid().toString(QUuid::Id128).left(10));
+    AiOwnedTempFile guard(staged);
+    if (!img.save(staged, "PNG")) {
+        return fail(QStringLiteral("Не удалось сохранить карту плотности PNG: %1").arg(pngPath));
+    }
+    QString repErr;
+    if (!AiFileBoundaryPolicy::atomicReplaceFile(staged, pngPath, allowOverwrite, &repErr)) {
+        return fail(repErr);
+    }
+    guard.release();
+    return true;
 }
