@@ -105,6 +105,7 @@ set(AICORE_CORE_HEADERS
     src/core/engineering/AiIncrementalDisciplineRegister.h
     src/core/engineering/AiMepGraphCalcVerifier.h
     src/core/engineering/AiMepGraphExtractor.h
+    src/core/engineering/AiPointCloudSlicer.h
     src/core/engineering/AiSpatialClashEngine.h
     src/core/intl/AiComplexScriptEngine.h
     src/core/intl/AiDrawingProfile.h
@@ -224,6 +225,7 @@ set(AICORE_CORE_SOURCES
     src/core/engineering/AiIncrementalDisciplineRegister.cpp
     src/core/engineering/AiMepGraphCalcVerifier.cpp
     src/core/engineering/AiMepGraphExtractor.cpp
+    src/core/engineering/AiPointCloudSlicer.cpp
     src/core/engineering/AiSpatialClashEngine.cpp
     src/core/intl/AiComplexScriptEngine.cpp
     src/core/intl/AiDrawingProfile.cpp

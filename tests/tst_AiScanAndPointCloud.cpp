@@ -15,12 +15,16 @@
 #include <QtMath>
 #include <QtTest/QtTest>
 #include <atomic>
+#include <cstring>
+#include <random>
+#include <vector>
 
 #include "AiCadOfficeEngine.h"
 #include "AiDwgEngine.h"
 #include "AiToolCancellation.h"
 #include "documents/AiPdfVectorExtractor.h"
 #include "documents/AiRasterToCadVectorizer.h"
+#include "engineering/AiPointCloudSlicer.h"
 
 namespace {
 
@@ -86,6 +90,168 @@ void writeRasterScanPdf(const QString &pdfPath, const QImage &scanImage, const Q
     p.end();
 }
 
+struct SynthPt3D
+{
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+    std::uint8_t cls = 0;
+    std::uint8_t r = 120;
+    std::uint8_t g = 140;
+    std::uint8_t b = 160;
+};
+
+/// Generates a synthetic 6.0 x 4.2 x 3.0 m room with a 0.9 m doorway on the south wall (y=0, x in [2.5, 3.4]),
+/// an interior square column (0.4 x 0.4 m centered at (3.0, 2.2)), floor at Z=0.0, ceiling at Z=3.0,
+/// optional geodetic offset, and ~5% random floating outlier noise points.
+std::vector<SynthPt3D> generateSyntheticRoomCloud(double offsetX, double offsetY, double offsetZ, bool addOutliers)
+{
+    std::vector<SynthPt3D> pts;
+    pts.reserve(25000);
+    std::mt19937 rng(20260502u);
+    std::normal_distribution<double> jitter(0.0, 0.004);
+
+    // Floor (Z = 0.0) and Ceiling (Z = 3.0), step 0.15 m
+    for (double x = 0.0; x <= 6.001; x += 0.15) {
+        for (double y = 0.0; y <= 4.201; y += 0.15) {
+            pts.push_back(SynthPt3D{offsetX + x, offsetY + y, offsetZ + 0.0 + jitter(rng), 2, 180, 180, 175});
+            pts.push_back(SynthPt3D{offsetX + x, offsetY + y, offsetZ + 3.0 + jitter(rng), 6, 220, 220, 225});
+        }
+    }
+
+    // Perimeter walls: Z from 0.1 to 2.9 (step 0.12 m), horizontal step 0.06 m
+    for (double z = 0.10; z <= 2.91; z += 0.12) {
+        // South wall y = 0.0 with 0.9 m doorway at x in [2.5, 3.4], height 2.1 m
+        for (double x = 0.0; x <= 6.001; x += 0.06) {
+            if (x > 2.5 && x < 3.4 && z < 2.1) continue;
+            pts.push_back(SynthPt3D{offsetX + x, offsetY + 0.0 + jitter(rng), offsetZ + z, 6, 200, 195, 190});
+        }
+        // North wall y = 4.2
+        for (double x = 0.0; x <= 6.001; x += 0.06) {
+            pts.push_back(SynthPt3D{offsetX + x, offsetY + 4.2 + jitter(rng), offsetZ + z, 6, 200, 195, 190});
+        }
+        // West wall x = 0.0
+        for (double y = 0.0; y <= 4.201; y += 0.06) {
+            pts.push_back(SynthPt3D{offsetX + 0.0 + jitter(rng), offsetY + y, offsetZ + z, 6, 200, 195, 190});
+        }
+        // East wall x = 6.0
+        for (double y = 0.0; y <= 4.201; y += 0.06) {
+            pts.push_back(SynthPt3D{offsetX + 6.0 + jitter(rng), offsetY + y, offsetZ + z, 6, 200, 195, 190});
+        }
+        // Interior column 0.4 x 0.4 m: x in [2.8, 3.2], y in [2.0, 2.4]
+        for (double s = 0.0; s <= 0.401; s += 0.04) {
+            pts.push_back(SynthPt3D{offsetX + 2.8 + s, offsetY + 2.0 + jitter(rng), offsetZ + z, 6, 150, 150, 160});
+            pts.push_back(SynthPt3D{offsetX + 2.8 + s, offsetY + 2.4 + jitter(rng), offsetZ + z, 6, 150, 150, 160});
+            pts.push_back(SynthPt3D{offsetX + 2.8 + jitter(rng), offsetY + 2.0 + s, offsetZ + z, 6, 150, 150, 160});
+            pts.push_back(SynthPt3D{offsetX + 3.2 + jitter(rng), offsetY + 2.0 + s, offsetZ + z, 6, 150, 150, 160});
+        }
+    }
+
+    if (addOutliers) {
+        const std::size_t nOutliers = pts.size() / 20; // 5% isolated noise points
+        std::uniform_real_distribution<double> ux(-3.0, 9.0);
+        std::uniform_real_distribution<double> uy(-3.0, 7.5);
+        std::uniform_real_distribution<double> uz(-1.5, 4.5);
+        for (std::size_t i = 0; i < nOutliers; ++i) {
+            double rx = ux(rng), ry = uy(rng), rz = uz(rng);
+            // Keep outliers well away from walls/floor/ceiling so they are true isolated noise
+            if (rx > -0.3 && rx < 6.3 && ry > -0.3 && ry < 4.5 && rz > -0.3 && rz < 3.3) {
+                rz = (i % 2 == 0) ? (3.6 + (i % 9) * 0.12) : (-0.6 - (i % 9) * 0.12);
+            }
+            pts.push_back(SynthPt3D{offsetX + rx, offsetY + ry, offsetZ + rz, 7, 255, 0, 0});
+        }
+    }
+    return pts;
+}
+
+template <typename T>
+void writeLe(QByteArray &buf, int offset, T value)
+{
+    std::memcpy(buf.data() + offset, &value, sizeof(T));
+}
+
+bool writeSyntheticLas(const QString &path,
+                       const std::vector<SynthPt3D> &pts,
+                       int versionMinor,
+                       int pdrf)
+{
+    const std::uint16_t headerSize = (versionMinor >= 4) ? 375 : ((versionMinor == 3) ? 235 : 227);
+    const std::uint32_t offsetToPoints = headerSize;
+    std::uint16_t recLen = 20;
+    int classOff = 15;
+    int rgbOff = -1;
+    switch (pdrf) {
+    case 0: recLen = 20; classOff = 15; rgbOff = -1; break;
+    case 1: recLen = 28; classOff = 15; rgbOff = -1; break;
+    case 2: recLen = 26; classOff = 15; rgbOff = 20; break;
+    case 3: recLen = 34; classOff = 15; rgbOff = 28; break;
+    case 6: recLen = 30; classOff = 16; rgbOff = -1; break;
+    case 7: recLen = 36; classOff = 16; rgbOff = 30; break;
+    case 8: recLen = 38; classOff = 16; rgbOff = 30; break;
+    default: return false;
+    }
+
+    double minX = 1e18, maxX = -1e18, minY = 1e18, maxY = -1e18, minZ = 1e18, maxZ = -1e18;
+    for (const auto &p : pts) {
+        minX = qMin(minX, p.x); maxX = qMax(maxX, p.x);
+        minY = qMin(minY, p.y); maxY = qMax(maxY, p.y);
+        minZ = qMin(minZ, p.z); maxZ = qMax(maxZ, p.z);
+    }
+    const double scale = 0.0001; // 0.1 mm resolution
+    const double offX = std::floor(minX);
+    const double offY = std::floor(minY);
+    const double offZ = std::floor(minZ);
+
+    QByteArray hdr(headerSize, '\0');
+    std::memcpy(hdr.data(), "LASF", 4);
+    hdr[24] = static_cast<char>(1);
+    hdr[25] = static_cast<char>(versionMinor);
+    writeLe<std::uint16_t>(hdr, 94, headerSize);
+    writeLe<std::uint32_t>(hdr, 96, offsetToPoints);
+    writeLe<std::uint32_t>(hdr, 100, 0u);
+    hdr[104] = static_cast<char>(pdrf);
+    writeLe<std::uint16_t>(hdr, 105, recLen);
+    writeLe<std::uint32_t>(hdr, 107, (versionMinor < 4) ? static_cast<std::uint32_t>(pts.size()) : 0u);
+    writeLe<double>(hdr, 131, scale);
+    writeLe<double>(hdr, 139, scale);
+    writeLe<double>(hdr, 147, scale);
+    writeLe<double>(hdr, 155, offX);
+    writeLe<double>(hdr, 163, offY);
+    writeLe<double>(hdr, 171, offZ);
+    writeLe<double>(hdr, 179, maxX);
+    writeLe<double>(hdr, 187, minX);
+    writeLe<double>(hdr, 195, maxY);
+    writeLe<double>(hdr, 203, minY);
+    writeLe<double>(hdr, 211, maxZ);
+    writeLe<double>(hdr, 219, minZ);
+    if (versionMinor >= 4) {
+        writeLe<std::uint64_t>(hdr, 247, static_cast<std::uint64_t>(pts.size()));
+    }
+
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    if (f.write(hdr) != hdr.size()) return false;
+
+    QByteArray rec(recLen, '\0');
+    for (const auto &p : pts) {
+        rec.fill('\0');
+        const auto ix = static_cast<std::int32_t>(std::llround((p.x - offX) / scale));
+        const auto iy = static_cast<std::int32_t>(std::llround((p.y - offY) / scale));
+        const auto iz = static_cast<std::int32_t>(std::llround((p.z - offZ) / scale));
+        writeLe<std::int32_t>(rec, 0, ix);
+        writeLe<std::int32_t>(rec, 4, iy);
+        writeLe<std::int32_t>(rec, 8, iz);
+        rec[classOff] = static_cast<char>(p.cls);
+        if (rgbOff >= 0) {
+            writeLe<std::uint16_t>(rec, rgbOff, static_cast<std::uint16_t>(p.r) << 8);
+            writeLe<std::uint16_t>(rec, rgbOff + 2, static_cast<std::uint16_t>(p.g) << 8);
+            writeLe<std::uint16_t>(rec, rgbOff + 4, static_cast<std::uint16_t>(p.b) << 8);
+        }
+        if (f.write(rec) != rec.size()) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 class tst_AiScanAndPointCloud : public QObject
@@ -98,6 +264,8 @@ private slots:
     void testW5202VectorizeSkewedFlangeWallsDashedArcsAndDwgCoreRoundtrip();
     void testW5202ReferenceSpanCalibrationAndOverwriteGuard();
     void testW5203PdfRasterScanFallbackAndInspectPdfBooklet();
+    void testW5204Las12And14GeodeticVoxelOutlierAndPlaneDetection();
+    void testW5204PlyAsciiBinaryXyzPtsErrorsAndCancellation();
 };
 
 void tst_AiScanAndPointCloud::testW5201SauvolaUnevenLightingSpecklesDeskewOcrMaskAndSkeleton()
@@ -634,6 +802,187 @@ void tst_AiScanAndPointCloud::testW5203PdfRasterScanFallbackAndInspectPdfBooklet
         QVERIFY(!badRes.ok);
         QVERIFY(!badRes.error.isEmpty());
     }
+}
+
+void tst_AiScanAndPointCloud::testW5204Las12And14GeodeticVoxelOutlierAndPlaneDetection()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+
+    const auto roomPts = generateSyntheticRoomCloud(500000.0, 6100000.0, 0.0, true);
+    QVERIFY(roomPts.size() > 10000);
+
+    // 1) ASPRS LAS 1.2 (PDRF 2 with RGB + Classification + geodetic offset X=500000, Y=6100000)
+    const QString las12Path = tmpDir.filePath(QStringLiteral("room_v12.las"));
+    QVERIFY(writeSyntheticLas(las12Path, roomPts, 2, 2));
+
+    AiPointCloudLoadOptions opts;
+    opts.voxelSizeM = 0.04;
+    opts.enableOutlierRemoval = true;
+    opts.outlierRadiusM = 0.25;
+    opts.outlierMinNeighbors = 3;
+    opts.detectHorizontalPlanes = true;
+
+    AiPointCloudData cloud12;
+    QVERIFY2(AiPointCloudSlicer::loadPointCloud(las12Path, opts, cloud12), qPrintable(cloud12.error));
+    QVERIFY(cloud12.ok);
+    QCOMPARE(cloud12.format, QStringLiteral("las"));
+    QCOMPARE(cloud12.lasVersionMajor, 1);
+    QCOMPARE(cloud12.lasVersionMinor, 2);
+    QCOMPARE(cloud12.lasPointFormat, 2);
+    QCOMPARE(cloud12.rawPointCount, static_cast<std::uint64_t>(roomPts.size()));
+    QVERIFY(cloud12.hasRgb);
+    QVERIFY(cloud12.hasClassification);
+    QVERIFY2(std::fabs(cloud12.originShiftX - 500000.0) <= 5.0,
+             qPrintable(QStringLiteral("originShiftX=%1").arg(cloud12.originShiftX)));
+    QVERIFY2(std::fabs(cloud12.originShiftY - 6100000.0) <= 5.0,
+             qPrintable(QStringLiteral("originShiftY=%1").arg(cloud12.originShiftY)));
+    QVERIFY2(cloud12.outliersRemoved >= static_cast<int>(roomPts.size() / 40),
+             qPrintable(QStringLiteral("Expected many outliers removed, got %1").arg(cloud12.outliersRemoved)));
+    QVERIFY(cloud12.hasFloorPlane);
+    QVERIFY(cloud12.hasCeilingPlane);
+    QVERIFY2(std::fabs(cloud12.floorZ - 0.0) <= 0.05,
+             qPrintable(QStringLiteral("floorZ=%1").arg(cloud12.floorZ)));
+    QVERIFY2(std::fabs(cloud12.ceilingZ - 3.0) <= 0.05,
+             qPrintable(QStringLiteral("ceilingZ=%1").arg(cloud12.ceilingZ)));
+
+    // 2) ASPRS LAS 1.4 (PDRF 7 with 64-bit extended point count, RGB, full 8-bit Classification)
+    const QString las14Path = tmpDir.filePath(QStringLiteral("room_v14.las"));
+    QVERIFY(writeSyntheticLas(las14Path, roomPts, 4, 7));
+
+    AiPointCloudData cloud14;
+    QVERIFY2(AiPointCloudSlicer::loadPointCloud(las14Path, opts, cloud14), qPrintable(cloud14.error));
+    QVERIFY(cloud14.ok);
+    QCOMPARE(cloud14.lasVersionMajor, 1);
+    QCOMPARE(cloud14.lasVersionMinor, 4);
+    QCOMPARE(cloud14.lasPointFormat, 7);
+    QCOMPARE(cloud14.rawPointCount, static_cast<std::uint64_t>(roomPts.size()));
+    QVERIFY(cloud14.hasRgb);
+    QVERIFY(cloud14.hasFloorPlane && std::fabs(cloud14.floorZ - 0.0) <= 0.05);
+    QVERIFY(cloud14.hasCeilingPlane && std::fabs(cloud14.ceilingZ - 3.0) <= 0.05);
+    // Double precision preserved: room span after outlier removal is ~6.0 x 4.2 x 3.0 m
+    QVERIFY2(std::fabs((cloud14.maxX - cloud14.minX) - 6.0) <= 0.6,
+             qPrintable(QStringLiteral("spanX=%1").arg(cloud14.maxX - cloud14.minX)));
+    QVERIFY2(std::fabs((cloud14.maxY - cloud14.minY) - 4.2) <= 0.6,
+             qPrintable(QStringLiteral("spanY=%1").arg(cloud14.maxY - cloud14.minY)));
+}
+
+void tst_AiScanAndPointCloud::testW5204PlyAsciiBinaryXyzPtsErrorsAndCancellation()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+
+    const auto pts = generateSyntheticRoomCloud(0.0, 0.0, 0.0, false);
+
+    // 1) ASCII PLY
+    const QString asciiPly = tmpDir.filePath(QStringLiteral("room_ascii.ply"));
+    {
+        QFile f(asciiPly);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QByteArray out;
+        out += "ply\nformat ascii 1.0\n";
+        out += "element vertex " + QByteArray::number(static_cast<qint64>(pts.size())) + "\n";
+        out += "property float x\nproperty float y\nproperty float z\n";
+        out += "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n";
+        for (const auto &p : pts) {
+            out += QByteArray::number(p.x, 'f', 4) + ' ' + QByteArray::number(p.y, 'f', 4) + ' ' +
+                   QByteArray::number(p.z, 'f', 4) + ' ' + QByteArray::number(p.r) + ' ' +
+                   QByteArray::number(p.g) + ' ' + QByteArray::number(p.b) + '\n';
+        }
+        QCOMPARE(f.write(out), out.size());
+    }
+
+    AiPointCloudLoadOptions opts;
+    opts.voxelSizeM = 0.04;
+    opts.enableOutlierRemoval = false;
+
+    AiPointCloudData plyAsciiCloud;
+    QVERIFY2(AiPointCloudSlicer::loadPointCloud(asciiPly, opts, plyAsciiCloud), qPrintable(plyAsciiCloud.error));
+    QCOMPARE(plyAsciiCloud.format, QStringLiteral("ply"));
+    QCOMPARE(plyAsciiCloud.rawPointCount, static_cast<std::uint64_t>(pts.size()));
+    QVERIFY(plyAsciiCloud.hasRgb);
+    QVERIFY(plyAsciiCloud.hasFloorPlane && std::fabs(plyAsciiCloud.floorZ - 0.0) <= 0.05);
+    QVERIFY(plyAsciiCloud.hasCeilingPlane && std::fabs(plyAsciiCloud.ceilingZ - 3.0) <= 0.05);
+
+    // 2) Binary little-endian PLY
+    const QString binPly = tmpDir.filePath(QStringLiteral("room_bin.ply"));
+    {
+        QFile f(binPly);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QByteArray hdr;
+        hdr += "ply\nformat binary_little_endian 1.0\n";
+        hdr += "element vertex " + QByteArray::number(static_cast<qint64>(pts.size())) + "\n";
+        hdr += "property double x\nproperty double y\nproperty double z\n";
+        hdr += "property uchar r\nproperty uchar g\nproperty uchar b\nend_header\n";
+        QCOMPARE(f.write(hdr), hdr.size());
+        QByteArray rec(27, '\0');
+        for (const auto &p : pts) {
+            writeLe<double>(rec, 0, p.x);
+            writeLe<double>(rec, 8, p.y);
+            writeLe<double>(rec, 16, p.z);
+            rec[24] = static_cast<char>(p.r);
+            rec[25] = static_cast<char>(p.g);
+            rec[26] = static_cast<char>(p.b);
+            QCOMPARE(f.write(rec), rec.size());
+        }
+    }
+    AiPointCloudData plyBinCloud;
+    QVERIFY2(AiPointCloudSlicer::loadPointCloud(binPly, opts, plyBinCloud), qPrintable(plyBinCloud.error));
+    QCOMPARE(plyBinCloud.rawPointCount, static_cast<std::uint64_t>(pts.size()));
+    QVERIFY(plyBinCloud.hasCeilingPlane && std::fabs(plyBinCloud.ceilingZ - 3.0) <= 0.05);
+
+    // 3) XYZ and PTS
+    const QString xyzPath = tmpDir.filePath(QStringLiteral("room.xyz"));
+    const QString ptsPath = tmpDir.filePath(QStringLiteral("room.pts"));
+    {
+        QFile fx(xyzPath), fp(ptsPath);
+        QVERIFY(fx.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QVERIFY(fp.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        fp.write(QByteArray::number(static_cast<qint64>(pts.size())) + "\n");
+        for (const auto &p : pts) {
+            const QByteArray xyzLine = QByteArray::number(p.x, 'f', 4) + ' ' +
+                                       QByteArray::number(p.y, 'f', 4) + ' ' +
+                                       QByteArray::number(p.z, 'f', 4);
+            fx.write(xyzLine + " 120 140 160\n");
+            fp.write(xyzLine + " 0.8 120 140 160\n");
+        }
+    }
+    AiPointCloudData xyzCloud, ptsCloud;
+    QVERIFY2(AiPointCloudSlicer::loadPointCloud(xyzPath, opts, xyzCloud), qPrintable(xyzCloud.error));
+    QVERIFY2(AiPointCloudSlicer::loadPointCloud(ptsPath, opts, ptsCloud), qPrintable(ptsCloud.error));
+    QCOMPARE(xyzCloud.rawPointCount, static_cast<std::uint64_t>(pts.size()));
+    QCOMPARE(ptsCloud.rawPointCount, static_cast<std::uint64_t>(pts.size()));
+    QVERIFY(xyzCloud.hasRgb && ptsCloud.hasRgb);
+
+    // 4) Damaged LAS header, truncated LAS file, truncated PLY, and AiToolCancellation
+    const QString badMagicLas = tmpDir.filePath(QStringLiteral("bad_magic.las"));
+    {
+        QFile f(badMagicLas);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(QByteArray(300, 'X'));
+    }
+    AiPointCloudData errCloud;
+    QVERIFY(!AiPointCloudSlicer::loadPointCloud(badMagicLas, opts, errCloud));
+    QVERIFY(!errCloud.ok && !errCloud.error.isEmpty());
+
+    const QString truncLas = tmpDir.filePath(QStringLiteral("truncated.las"));
+    QVERIFY(writeSyntheticLas(truncLas, pts, 2, 0));
+    QVERIFY(QFile::resize(truncLas, 227 + 40)); // Header claims thousands of points, file has only 2
+    QVERIFY(!AiPointCloudSlicer::loadPointCloud(truncLas, opts, errCloud));
+    QVERIFY(!errCloud.ok && errCloud.error.contains(QStringLiteral("усечён")));
+
+    // Truncated binary PLY
+    const QString truncPly = tmpDir.filePath(QStringLiteral("trunc.ply"));
+    QVERIFY(QFile::copy(binPly, truncPly));
+    QVERIFY(QFile::resize(truncPly, 260));
+    QVERIFY(!AiPointCloudSlicer::loadPointCloud(truncPly, opts, errCloud));
+    QVERIFY(!errCloud.ok && errCloud.error.contains(QStringLiteral("усечён")));
+
+    // Cancellation
+    std::atomic_bool cancelled{true};
+    AiToolCancelScope scope(&cancelled);
+    QVERIFY(!AiPointCloudSlicer::loadPointCloud(xyzPath, opts, errCloud));
+    QVERIFY(!errCloud.ok && errCloud.error.contains(QStringLiteral("остановлена")));
 }
 
 QTEST_MAIN(tst_AiScanAndPointCloud)

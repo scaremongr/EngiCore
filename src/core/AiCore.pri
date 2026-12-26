@@ -73,6 +73,7 @@ HEADERS += \
     $$PWD/engineering/AiIncrementalDisciplineRegister.h \
     $$PWD/engineering/AiMepGraphCalcVerifier.h \
     $$PWD/engineering/AiMepGraphExtractor.h \
+    $$PWD/engineering/AiPointCloudSlicer.h \
     $$PWD/engineering/AiSpatialClashEngine.h \
     $$PWD/intl/AiComplexScriptEngine.h \
     $$PWD/intl/AiDrawingProfile.h \
@@ -191,6 +192,7 @@ SOURCES += \
     $$PWD/engineering/AiIncrementalDisciplineRegister.cpp \
     $$PWD/engineering/AiMepGraphCalcVerifier.cpp \
     $$PWD/engineering/AiMepGraphExtractor.cpp \
+    $$PWD/engineering/AiPointCloudSlicer.cpp \
     $$PWD/engineering/AiSpatialClashEngine.cpp \
     $$PWD/intl/AiComplexScriptEngine.cpp \
     $$PWD/intl/AiDrawingProfile.cpp \
