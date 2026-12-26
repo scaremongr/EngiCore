@@ -40,6 +40,51 @@ bool readFiniteDouble(const QJsonValue &v, double &out)
     return true;
 }
 
+bool readVec3(const QJsonValue &v, std::array<double, 3> &out)
+{
+    const QJsonArray arr = v.toArray();
+    std::array<double, 3> tmp{0.0, 0.0, 0.0};
+    if (arr.size() != 3) {
+        return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!readFiniteDouble(arr.at(i), tmp[static_cast<size_t>(i)])) {
+            return false;
+        }
+    }
+    out = tmp;
+    return true;
+}
+
+QJsonArray vec3ToJson(const std::array<double, 3> &v)
+{
+    return QJsonArray{v[0], v[1], v[2]};
+}
+
+/// Читает необязательный список объектов раздела 'mep'.
+template <typename T>
+bool readObjectList(const QJsonObject &obj, const QString &key, QList<T> &out, QString *errOut)
+{
+    if (!obj.contains(key)) {
+        return true;
+    }
+    if (!obj.value(key).isArray()) {
+        if (errOut) *errOut = QStringLiteral("Поле 'mep.%1' должно быть массивом.").arg(key);
+        return false;
+    }
+    const QJsonArray arr = obj.value(key).toArray();
+    for (int i = 0; i < arr.size(); ++i) {
+        if (!arr.at(i).isObject()) {
+            if (errOut) *errOut = QStringLiteral("Элемент mep.%1[%2] должен быть объектом.").arg(key).arg(i);
+            return false;
+        }
+        T item;
+        if (!T::fromJson(arr.at(i).toObject(), item, errOut)) return false;
+        out.append(item);
+    }
+    return true;
+}
+
 QStringList readStringList(const QJsonArray &arr)
 {
     QStringList out;
@@ -903,6 +948,7 @@ bool AiBuildingRoof::fromJson(const QJsonObject &obj, AiBuildingRoof &out, QStri
     AiBuildingRoof r;
     r.present = true;
     r.type = obj.value(QStringLiteral("type")).toString().trimmed().toLower();
+    if (r.type.isEmpty()) r.type = obj.value(QStringLiteral("roof_type")).toString().trimmed().toLower();
     r.baseLevel = obj.value(QStringLiteral("base_level")).toString().trimmed();
     r.ridgeAxis = obj.value(QStringLiteral("ridge_axis")).toString().trimmed().toLower();
     if (obj.contains(QStringLiteral("ridge_elevation_mm")) &&
@@ -1068,6 +1114,137 @@ bool AiHeatingSpec::fromJson(const QJsonObject &obj, AiHeatingSpec &out, QString
     return true;
 }
 
+QJsonObject AiMepSystem::toJson() const
+{
+    QJsonObject obj{{QStringLiteral("id"), id}};
+    if (!name.isEmpty()) obj.insert(QStringLiteral("name"), name);
+    if (!kind.isEmpty()) obj.insert(QStringLiteral("kind"), kind);
+    return obj;
+}
+
+bool AiMepSystem::fromJson(const QJsonObject &obj, AiMepSystem &out, QString *errOut)
+{
+    AiMepSystem s;
+    s.id = obj.value(QStringLiteral("id")).toString().trimmed();
+    if (s.id.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Система в 'mep.systems' не содержит 'id'.");
+        return false;
+    }
+    s.name = obj.value(QStringLiteral("name")).toString().trimmed();
+    s.kind = normKey(obj.value(QStringLiteral("kind")).toString());
+    out = s;
+    return true;
+}
+
+double AiMepSegment::lengthMm() const
+{
+    return std::hypot(endMm[0] - startMm[0], endMm[1] - startMm[1], endMm[2] - startMm[2]);
+}
+
+QJsonObject AiMepSegment::toJson() const
+{
+    QJsonObject obj{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("kind"), kind},
+        {QStringLiteral("start_mm"), vec3ToJson(startMm)},
+        {QStringLiteral("end_mm"), vec3ToJson(endMm)}
+    };
+    if (isRound()) {
+        obj.insert(QStringLiteral("diameter_mm"), diameterMm);
+    } else {
+        obj.insert(QStringLiteral("width_mm"), widthMm);
+        obj.insert(QStringLiteral("height_mm"), heightMm);
+    }
+    if (!system.isEmpty()) obj.insert(QStringLiteral("system"), system);
+    if (!level.isEmpty()) obj.insert(QStringLiteral("level"), level);
+    if (!material.isEmpty()) obj.insert(QStringLiteral("material"), material);
+    if (!mark.isEmpty()) obj.insert(QStringLiteral("mark"), mark);
+    return obj;
+}
+
+bool AiMepSegment::fromJson(const QJsonObject &obj, AiMepSegment &out, QString *errOut)
+{
+    AiMepSegment s;
+    s.id = obj.value(QStringLiteral("id")).toString().trimmed();
+    if (s.id.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Участок в 'mep.segments' не содержит 'id'.");
+        return false;
+    }
+    s.system = obj.value(QStringLiteral("system")).toString().trimmed();
+    s.level = obj.value(QStringLiteral("level")).toString().trimmed();
+    s.material = obj.value(QStringLiteral("material")).toString().trimmed();
+    s.mark = obj.value(QStringLiteral("mark")).toString().trimmed();
+    if (!readVec3(obj.value(QStringLiteral("start_mm")), s.startMm) ||
+        !readVec3(obj.value(QStringLiteral("end_mm")), s.endMm)) {
+        if (errOut) *errOut = QStringLiteral("Участок '%1': 'start_mm' и 'end_mm' должны быть массивами из трёх чисел [x, y, z].").arg(s.id);
+        return false;
+    }
+    const std::array<std::pair<QString, double *>, 3> sizes{{
+        {QStringLiteral("diameter_mm"), &s.diameterMm},
+        {QStringLiteral("width_mm"), &s.widthMm},
+        {QStringLiteral("height_mm"), &s.heightMm}
+    }};
+    for (const auto &[key, target] : sizes) {
+        if (obj.contains(key) && !readFiniteDouble(obj.value(key), *target)) {
+            if (errOut) *errOut = QStringLiteral("Участок '%1' содержит некорректное '%2'.").arg(s.id, key);
+            return false;
+        }
+    }
+    if (s.diameterMm > 0.0 && (s.widthMm > 0.0 || s.heightMm > 0.0)) {
+        if (errOut) *errOut = QStringLiteral("Участок '%1': задайте либо 'diameter_mm', либо 'width_mm' и 'height_mm', но не оба варианта.").arg(s.id);
+        return false;
+    }
+    s.kind = normKey(obj.value(QStringLiteral("kind")).toString());
+    if (s.kind.isEmpty()) {
+        s.kind = s.isRound() ? QStringLiteral("pipe") : QStringLiteral("duct");
+    }
+    if (s.kind != QLatin1String("pipe") && s.kind != QLatin1String("duct") && s.kind != QLatin1String("cable_tray")) {
+        if (errOut) *errOut = QStringLiteral("Участок '%1': неизвестный вид '%2' (допустимы pipe, duct, cable_tray).").arg(s.id, s.kind);
+        return false;
+    }
+    out = s;
+    return true;
+}
+
+QJsonObject AiMepTerminal::toJson() const
+{
+    QJsonObject obj{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("position_mm"), vec3ToJson(positionMm)},
+        {QStringLiteral("size_mm"), vec3ToJson(sizeMm)}
+    };
+    if (!system.isEmpty()) obj.insert(QStringLiteral("system"), system);
+    if (!level.isEmpty()) obj.insert(QStringLiteral("level"), level);
+    if (!kind.isEmpty()) obj.insert(QStringLiteral("kind"), kind);
+    if (!name.isEmpty()) obj.insert(QStringLiteral("name"), name);
+    if (!material.isEmpty()) obj.insert(QStringLiteral("material"), material);
+    if (!mark.isEmpty()) obj.insert(QStringLiteral("mark"), mark);
+    return obj;
+}
+
+bool AiMepTerminal::fromJson(const QJsonObject &obj, AiMepTerminal &out, QString *errOut)
+{
+    AiMepTerminal t;
+    t.id = obj.value(QStringLiteral("id")).toString().trimmed();
+    if (t.id.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Устройство в 'mep.terminals' не содержит 'id'.");
+        return false;
+    }
+    if (!readVec3(obj.value(QStringLiteral("position_mm")), t.positionMm) ||
+        !readVec3(obj.value(QStringLiteral("size_mm")), t.sizeMm)) {
+        if (errOut) *errOut = QStringLiteral("Устройство '%1': 'position_mm' и 'size_mm' должны быть массивами из трёх чисел [x, y, z].").arg(t.id);
+        return false;
+    }
+    t.system = obj.value(QStringLiteral("system")).toString().trimmed();
+    t.level = obj.value(QStringLiteral("level")).toString().trimmed();
+    t.kind = normKey(obj.value(QStringLiteral("kind")).toString());
+    t.name = obj.value(QStringLiteral("name")).toString().trimmed();
+    t.material = obj.value(QStringLiteral("material")).toString().trimmed();
+    t.mark = obj.value(QStringLiteral("mark")).toString().trimmed();
+    out = t;
+    return true;
+}
+
 double AiBuildingMep::totalElectricalPowerKw() const
 {
     double sum = 0.0;
@@ -1090,6 +1267,16 @@ QJsonObject AiBuildingMep::toJson() const
     if (heating.present) {
         obj.insert(QStringLiteral("heating"), heating.toJson());
     }
+    // Пустые списки не пишутся: хеш моделей без трасс остаётся прежним.
+    const auto insertList = [&obj](const QString &key, const auto &list) {
+        if (list.isEmpty()) return;
+        QJsonArray arr;
+        for (const auto &item : list) arr.append(item.toJson());
+        obj.insert(key, arr);
+    };
+    insertList(QStringLiteral("systems"), systems);
+    insertList(QStringLiteral("segments"), segments);
+    insertList(QStringLiteral("terminals"), terminals);
     return obj;
 }
 
@@ -1119,6 +1306,11 @@ bool AiBuildingMep::fromJson(const QJsonObject &obj, AiBuildingMep &out, QString
         if (!AiHeatingSpec::fromJson(obj.value(QStringLiteral("heating")).toObject(), m.heating, errOut)) {
             return false;
         }
+    }
+    if (!readObjectList(obj, QStringLiteral("systems"), m.systems, errOut) ||
+        !readObjectList(obj, QStringLiteral("segments"), m.segments, errOut) ||
+        !readObjectList(obj, QStringLiteral("terminals"), m.terminals, errOut)) {
+        return false;
     }
     out = m;
     return true;
@@ -2104,6 +2296,8 @@ QJsonObject AiBuildingIr::buildInspectSummary(bool includeResolvedGeometry) cons
             {QStringLiteral("shafts"), shafts.size()},
             {QStringLiteral("rooms"), rooms.size()},
             {QStringLiteral("electrical_panels"), mep.electricalPanels.size()},
+            {QStringLiteral("mep_segments"), mep.segments.size()},
+            {QStringLiteral("mep_terminals"), mep.terminals.size()},
             {QStringLiteral("artifacts"), artifacts.size()}
         }},
         {QStringLiteral("footprint_axes_mm"), QJsonObject{
@@ -2556,6 +2750,9 @@ void AiBuildingIr::runAecDomainValidation(AiIrValidationReport &report) const
     for (const AiBuildingOpening &o : openings) registerId(QStringLiteral("openings"), o.id);
     for (const AiBuildingShaft &s : shafts) registerId(QStringLiteral("shafts"), s.id);
     for (const AiBuildingRoom &r : rooms) registerId(QStringLiteral("rooms"), r.id);
+    for (const AiMepSystem &m : mep.systems) registerId(QStringLiteral("mep.systems"), m.id);
+    for (const AiMepSegment &m : mep.segments) registerId(QStringLiteral("mep.segments"), m.id);
+    for (const AiMepTerminal &m : mep.terminals) registerId(QStringLiteral("mep.terminals"), m.id);
     for (const AiElectricalPanel &p : mep.electricalPanels) {
         registerId(QStringLiteral("mep.electrical_panels"), p.id);
         QSet<QString> panelGroupIds;
@@ -2758,6 +2955,40 @@ void AiBuildingIr::runAecDomainValidation(AiIrValidationReport &report) const
                                  .arg(p.id).arg(p.offsetMm).arg(rw.id).arg(rw.lengthMm));
                 }
             }
+        }
+    }
+
+    QSet<QString> mepSystemKeys;
+    for (const AiMepSystem &m : mep.systems) mepSystemKeys.insert(normKey(m.id));
+    const auto checkMepRefs = [&](const QString &id, const QString &system, const QString &level) {
+        if (!level.isEmpty() && !findLevel(level)) {
+            addError(3, QStringLiteral("invalid_level_ref"), id,
+                     QStringLiteral("Элемент сети '%1' ссылается на несуществующий уровень '%2'.").arg(id, level));
+        }
+        if (system.isEmpty()) {
+            addWarning(3, QStringLiteral("mep_without_system"), id,
+                       QStringLiteral("Элемент сети '%1' не отнесён ни к одной системе.").arg(id));
+        } else if (!mepSystemKeys.contains(normKey(system))) {
+            addError(3, QStringLiteral("invalid_system_ref"), id,
+                     QStringLiteral("Элемент сети '%1' ссылается на несуществующую систему '%2'.").arg(id, system));
+        }
+    };
+    for (const AiMepSegment &m : mep.segments) {
+        checkMepRefs(m.id, m.system, m.level);
+        if (!m.isRound() && !(m.widthMm > 0.0 && m.heightMm > 0.0)) {
+            addError(3, QStringLiteral("invalid_mep_section"), m.id,
+                     QStringLiteral("Участок '%1' не имеет сечения: нужен 'diameter_mm' или 'width_mm' и 'height_mm' больше нуля.").arg(m.id));
+        }
+        if (m.lengthMm() < 1.0) {
+            addError(3, QStringLiteral("zero_length_segment"), m.id,
+                     QStringLiteral("Участок '%1' имеет нулевую длину.").arg(m.id));
+        }
+    }
+    for (const AiMepTerminal &m : mep.terminals) {
+        checkMepRefs(m.id, m.system, m.level);
+        if (!(m.sizeMm[0] > 0.0 && m.sizeMm[1] > 0.0 && m.sizeMm[2] > 0.0)) {
+            addError(3, QStringLiteral("invalid_mep_section"), m.id,
+                     QStringLiteral("Устройство '%1': все размеры 'size_mm' должны быть больше нуля.").arg(m.id));
         }
     }
 

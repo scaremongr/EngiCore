@@ -126,10 +126,24 @@ struct AICORE_EXPORT AiIfcIndexedElement
     double areaM2 = 0.0;
     double volumeM3 = 0.0;
     double weightKg = 0.0;
+    /// Наборы IfcElementQuantity как в файле: имя набора -> имя количества -> значение (м, м2, м3, кг).
+    QMap<QString, QMap<QString, double>> quantitySets;
+    QStringList systemNames; // инженерные системы (IfcSystem), в которые входит элемент
     QList<int> voidOpeningIds;
     QList<int> filledByIds;
 
     QMap<QString, QString> effectiveProperties() const;
+};
+
+/// IfcSystem / IfcDistributionSystem с составом из IfcRelAssignsToGroup.
+struct AICORE_EXPORT AiIfcIndexedSystem
+{
+    int stepId = 0;
+    QString globalId;
+    QString ifcClass;
+    QString name;
+    QString objectType;
+    QList<int> memberStepIds;
 };
 
 struct AICORE_EXPORT AiIfcLoadOptions
@@ -188,6 +202,8 @@ public:
     QList<QPair<QString, double>> storeys() const { return m_storeys; }
     const QVector<AiIfcIndexedElement>& elements() const { return m_elements; }
 
+    const QList<AiIfcIndexedSystem>& systems() const { return m_systems; }
+
     const AiIfcIndexedElement* findByStepId(int stepId) const;
     QList<const AiIfcIndexedElement*> findAllByGlobalId(const QString& globalId) const;
 
@@ -201,6 +217,7 @@ private:
     AiIfcLoadDiagnostics m_diagnostics;
     QList<QPair<QString, double>> m_storeys;
     QVector<AiIfcIndexedElement> m_elements;
+    QList<AiIfcIndexedSystem> m_systems;
     QHash<int, int> m_stepIdToIndex;
     QHash<QString, QList<int>> m_globalIdToIndices;
 };

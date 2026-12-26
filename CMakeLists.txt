@@ -425,6 +425,10 @@ if(AICORE_BUILD_UI AND AICORE_BUILD_APP)
         app/AiStandaloneHostBridge.cpp
         app/AiWorkspaceExplorer.h
         app/AiWorkspaceExplorer.cpp
+        app/AiFirstRunWizard.h
+        app/AiFirstRunWizard.cpp
+        app/AiArtifactPreviewPane.h
+        app/AiArtifactPreviewPane.cpp
         app/AiStandaloneMainWindow.h
         app/AiStandaloneMainWindow.cpp
         app/main.cpp
@@ -433,9 +437,16 @@ if(AICORE_BUILD_UI AND AICORE_BUILD_APP)
         AiCore::Core
         AiCore::Ui
         Qt6::Widgets
+        Qt6::Pdf
     )
     if(MSVC)
         target_compile_options(AiEngineer PRIVATE /Zc:__cplusplus /MP /utf-8)
+        # Same policy as AiCore/AiCoreUi: the app must start without the optional Qt6Pdf.dll.
+        target_link_libraries(AiEngineer PRIVATE delayimp)
+        target_link_options(AiEngineer PRIVATE
+            $<$<CONFIG:Debug>:/DELAYLOAD:Qt6Pdfd.dll>
+            $<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:Qt6Pdf.dll>
+        )
     endif()
 endif()
 
@@ -636,16 +647,43 @@ if(AICORE_BUILD_TESTS)
             app/AiStandaloneHostBridge.cpp
             app/AiWorkspaceExplorer.h
             app/AiWorkspaceExplorer.cpp
+            app/AiFirstRunWizard.h
+            app/AiFirstRunWizard.cpp
+            app/AiArtifactPreviewPane.h
+            app/AiArtifactPreviewPane.cpp
             app/AiStandaloneMainWindow.h
             app/AiStandaloneMainWindow.cpp
         )
         target_include_directories(AiCoreUiTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app")
-        target_link_libraries(AiCoreUiTests PRIVATE AiCore::Core AiCore::Ui Qt6::Test Qt6::Widgets Qt6::Xml Qt6::Sql Qt6::Network)
+        target_link_libraries(AiCoreUiTests PRIVATE AiCore::Core AiCore::Ui Qt6::Test Qt6::Widgets Qt6::Xml Qt6::Sql Qt6::Network Qt6::Pdf)
         target_compile_definitions(AiCoreUiTests PRIVATE AICORE_HAS_UI=1)
         if(MSVC)
             target_compile_options(AiCoreUiTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
         endif()
         add_test(NAME AiCoreUiTests COMMAND AiCoreUiTests -v1 -o -,txt)
+
+        add_executable(AiCoreWorkbenchTests
+            tests/tst_AiWorkbenchUi.cpp
+            tests/AiTestFixtures.h
+            tests/AiTestFixtures.cpp
+            app/AiStandaloneHostBridge.h
+            app/AiStandaloneHostBridge.cpp
+            app/AiWorkspaceExplorer.h
+            app/AiWorkspaceExplorer.cpp
+            app/AiFirstRunWizard.h
+            app/AiFirstRunWizard.cpp
+            app/AiArtifactPreviewPane.h
+            app/AiArtifactPreviewPane.cpp
+            app/AiStandaloneMainWindow.h
+            app/AiStandaloneMainWindow.cpp
+        )
+        target_include_directories(AiCoreWorkbenchTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app")
+        target_link_libraries(AiCoreWorkbenchTests PRIVATE AiCore::Core AiCore::Ui Qt6::Test Qt6::Widgets Qt6::Xml Qt6::Sql Qt6::Network Qt6::Pdf)
+        target_compile_definitions(AiCoreWorkbenchTests PRIVATE AICORE_HAS_UI=1)
+        if(MSVC)
+            target_compile_options(AiCoreWorkbenchTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
+        endif()
+        add_test(NAME AiCoreWorkbenchTests COMMAND AiCoreWorkbenchTests -v1 -o -,txt)
     endif()
 
     add_executable(AiCoreSdkTests

@@ -7,6 +7,10 @@
 #include "AiTestFixtures.h"
 #include "AiToolAccessPolicy.h"
 #include "runtime/AiRunContext.h"
+#include "engineering/AiIfc3dSceneRenderer.h"
+#include "engineering/AiIfcBuilder.h"
+#include "engineering/AiIfcGeometryProvider.h"
+#include "engineering/AiIfcModelIndex.h"
 #include "twin/AiBuildingIr.h"
 #include "twin/AiLayout2dEngine.h"
 #include "twin/AiProjectTwinSync.h"
@@ -56,6 +60,14 @@ private slots:
     void testStrictConfinementKeepsRoomTagInsideTightRoom();
     void testTwinPackageMatchesLegacyFloorArtifactNames();
     void testW316ParametricPolygonWallsOpeningsAndNonDestructiveSync();
+    void testS604DoubleLineWallsAndOpeningBlocks();
+    void testS604WallDetectorEdgeCases();
+    void testS604MechAssemblyFromDwg();
+    void testS604PilotPlanRoundTripThroughDwg();
+    void testS605HipRoofFourSlopesAndElevations();
+    void testS605NetQuantitiesMinusOpenings();
+    void testS605MepRunsSystemsAndClashes();
+    void testS605MepInputErrorsAndForeignIfc();
 };
 
 namespace {
@@ -3477,6 +3489,860 @@ void tst_AiTwin::testW316ParametricPolygonWallsOpeningsAndNonDestructiveSync()
     const QString dxFlat = QString::fromUtf8(QJsonDocument(dxRead).toJson(QJsonDocument::Compact));
     QVERIFY2(dxFlat.contains(QStringLiteral("USER_SECTION_KEEP_99")), "propagateProjectChanges destroyed custom DOCX section!");
     QVERIFY2(dxFlat.contains(QStringLiteral("30.00")), "propagateProjectChanges did not update {{total_area_m2}} in DOCX!");
+}
+
+namespace {
+
+QJsonArray s604Entities(const char *json)
+{
+    QJsonParseError e;
+    const QJsonDocument d = QJsonDocument::fromJson(QByteArray(json), &e);
+    if (e.error != QJsonParseError::NoError) qWarning("s604Entities: %s", qPrintable(e.errorString()));
+    return d.array();
+}
+
+/// Стена модели, ось которой проходит через точку (x, y).
+const AiBuildingWall *s604WallAt(const AiBuildingIr &ir, double x, double y, AiResolvedWall &rw)
+{
+    for (const AiBuildingWall &w : ir.walls) {
+        if (!ir.resolveWall(w, rw)) continue;
+        const double ux = (rw.endMm.xMm - rw.startMm.xMm) / rw.lengthMm;
+        const double uy = (rw.endMm.yMm - rw.startMm.yMm) / rw.lengthMm;
+        const double t = (x - rw.startMm.xMm) * ux + (y - rw.startMm.yMm) * uy;
+        const double o = std::abs((y - rw.startMm.yMm) * ux - (x - rw.startMm.xMm) * uy);
+        if (t >= 0.0 && t <= rw.lengthMm && o < 1.0) return &w;
+    }
+    return nullptr;
+}
+
+QJsonObject s604Segment(double x1, double y1, double x2, double y2)
+{
+    return QJsonObject{{QStringLiteral("layer"), QStringLiteral("A-WALL")},
+                       {QStringLiteral("p1"), QJsonArray{x1, y1}}, {QStringLiteral("p2"), QJsonArray{x2, y2}}};
+}
+
+AiTwinDwgExtractionResult s604Merge(const QJsonArray &wallsRaw)
+{
+    return AiTwinDwgExtractor::mergeExtractedPayloads({QJsonObject{{QStringLiteral("walls_raw"), wallsRaw}}},
+                                                      {QStringLiteral("AR_1F.dwg")});
+}
+
+} // namespace
+
+void tst_AiTwin::testS604DoubleLineWallsAndOpeningBlocks()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dwg = QDir(tmp.path()).filePath(QStringLiteral("s604_house.dwg"));
+    // Дом 10,0 x 8,0 м: наружные стены 380 мм, перегородка 120 мм по x = 5000.
+    const QJsonArray ents = s604Entities(R"([
+      {"type":"line","layer":"Оси","p1":[190,-1500],"p2":[190,9500]},
+      {"type":"line","layer":"Оси","p1":[9810,-1500],"p2":[9810,9500]},
+      {"type":"line","layer":"Оси","p1":[-1500,190],"p2":[11500,190]},
+      {"type":"line","layer":"Оси","p1":[-1500,7810],"p2":[11500,7810]},
+      {"type":"block_def","name":"ОКНО_1500","entities":[
+        {"type":"rect","layer":"0","p1":[0,0],"p2":[1500,380]},{"type":"line","layer":"0","p1":[0,190],"p2":[1500,190]}],
+        "attributes":[{"tag":"МАРКА","pos":[100,500],"height":100},{"tag":"ВЫСОТА","pos":[100,700],"height":100}]},
+      {"type":"block_def","name":"ДВЕРЬ_ДГ21-9","entities":[
+        {"type":"line","layer":"0","p1":[0,0],"p2":[0,900]},
+        {"type":"arc","layer":"0","center":[0,0],"radius":900,"start_angle":0,"end_angle":90}]},
+      {"type":"block_def","name":"DOOR_ENTRY","entities":[{"type":"rect","layer":"0","p1":[0,0],"p2":[1000,380]}],
+        "attributes":[{"tag":"WIDTH","pos":[100,500],"height":100}]},
+
+      {"type":"line","layer":"AR_WALL","p1":[0,0],"p2":[1500,0]},
+      {"type":"line","layer":"AR_WALL","p1":[10000,0],"p2":[3000,0]},
+      {"type":"line","layer":"AR_WALL","p1":[380,380],"p2":[1500,380]},
+      {"type":"line","layer":"AR_WALL","p1":[3000,380],"p2":[4940,380]},
+      {"type":"line","layer":"AR_WALL","p1":[5060,380],"p2":[9620,380]},
+      {"type":"line","layer":"AR_WALL","p1":[1500,0],"p2":[1500,380]},
+      {"type":"line","layer":"AR_WALL","p1":[3000,0],"p2":[3000,380]},
+      {"type":"line","layer":"AR_WALL","p1":[10000,8000],"p2":[0,8000]},
+      {"type":"line","layer":"AR_WALL","p1":[380,7620],"p2":[4940,7620]},
+      {"type":"line","layer":"AR_WALL","p1":[5060,7620],"p2":[9620,7620]},
+      {"type":"line","layer":"AR_WALL","p1":[0,0],"p2":[0,8000]},
+      {"type":"line","layer":"AR_WALL","p1":[0,0],"p2":[0,8000]},
+      {"type":"line","layer":"AR_WALL","p1":[380,7620],"p2":[380,380]},
+      {"type":"line","layer":"AR_WALL","p1":[10000,0],"p2":[10000,8000]},
+      {"type":"line","layer":"AR_WALL","p1":[9620,380],"p2":[9620,7620]},
+      {"type":"line","layer":"AR_WALL","p1":[4940,380],"p2":[4940,3000]},
+      {"type":"line","layer":"AR_WALL","p1":[4940,3900],"p2":[4940,7620]},
+      {"type":"line","layer":"AR_WALL","p1":[5060,3000],"p2":[5060,380]},
+      {"type":"line","layer":"AR_WALL","p1":[5060,7620],"p2":[5060,3900]},
+      {"type":"line","layer":"AR_WALL","p1":[4940,3000],"p2":[5060,3000]},
+      {"type":"line","layer":"AR_WALL","p1":[4940,3900],"p2":[5060,3900]},
+
+      {"type":"insert","layer":"AR_WINDOW","block":"ОКНО_1500","pos":[1500,0],"attributes":{"МАРКА":"ОК-7","ВЫСОТА":"1600"}},
+      {"type":"insert","layer":"AR_DOOR","block":"ДВЕРЬ_ДГ21-9","pos":[5060,3000],"rotation":90},
+      {"type":"insert","layer":"AR_DOOR","block":"DOOR_ENTRY","pos":[7000,7620],"attributes":{"WIDTH":"1010"}},
+      {"type":"insert","layer":"AR_DOOR","block":"DOOR_ENTRY","pos":[20000,20000],"attributes":{"WIDTH":"1010"}}
+    ])");
+    QVERIFY(!ents.isEmpty());
+    const QJsonObject built = AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {QStringLiteral("output_path"), dwg}, {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("scale"), 1}, {QStringLiteral("entities"), ents}});
+    QVERIFY2(built.value(QStringLiteral("ok")).toBool(), QJsonDocument(built).toJson(QJsonDocument::Compact).constData());
+
+    AiTwinDwgExtractionOptions opts;
+    opts.outputPath = QDir(tmp.path()).filePath(QStringLiteral("00_Brief/project_twin.json"));
+    opts.writeOutput = true;
+    const AiTwinDwgExtractionResult res = AiTwinDwgExtractor::extractFromFiles({dwg}, opts);
+    QVERIFY2(res.ok, qPrintable(res.error));
+    const QByteArray dump = QJsonDocument(res.twinJson.value(QStringLiteral("domain_data")).toObject()).toJson(QJsonDocument::Compact) +
+                            res.warnings.join(QLatin1Char('\n')).toUtf8();
+    QCOMPARE(res.ir.effectiveDomain(), QStringLiteral("aec_building_v1"));
+    QVERIFY2(res.ir.walls.size() == 5, dump.constData());
+    QCOMPARE(res.ir.wallTypes.size(), 2);
+
+    struct Expect { double x, y, thick, len; };
+    for (const Expect &e : {Expect{700, 190, 380, 9620}, Expect{700, 7810, 380, 9620}, Expect{190, 4000, 380, 7620},
+                            Expect{9810, 4000, 380, 7620}, Expect{5000, 1000, 120, 7620}}) {
+        AiResolvedWall rw;
+        const AiBuildingWall *w = s604WallAt(res.ir, e.x, e.y, rw);
+        QVERIFY2(w, dump.constData());
+        QCOMPARE(rw.thicknessMm, e.thick);
+        QVERIFY2(std::abs(rw.lengthMm - e.len) < 0.2, dump.constData()); // углы сведены на пересечение осей
+        QCOMPARE(rw.loadBearing, e.thick > 200.0);
+    }
+
+    QVERIFY2(res.ir.openings.size() == 3, dump.constData());
+    struct Op { double x, y; const char *kind; double from, to; double h; const char *mark; };
+    for (const Op &e : {Op{700, 190, "window", 1500, 3000, 1600, "ОК-7"}, Op{5000, 1000, "door", 3000, 3900, 2100, ""},
+                        Op{700, 7810, "door", 6995, 8005, 2100, ""}}) {
+        AiResolvedWall rw;
+        const AiBuildingWall *w = s604WallAt(res.ir, e.x, e.y, rw);
+        const AiBuildingOpening *op = nullptr;
+        for (const AiBuildingOpening &o : res.ir.openings) {
+            if (o.hostWallId == w->id) op = &o;
+        }
+        QVERIFY2(op, dump.constData());
+        QCOMPARE(op->kind, QString::fromLatin1(e.kind));
+        const bool vert = std::abs(rw.endMm.yMm - rw.startMm.yMm) > 1.0;
+        const double s = vert ? rw.startMm.yMm : rw.startMm.xMm;
+        const double sign = (vert ? rw.endMm.yMm : rw.endMm.xMm) > s ? 1.0 : -1.0;
+        const double a = s + sign * op->offsetMm;
+        const double b = a + sign * op->widthMm;
+        QVERIFY2(std::abs(std::min(a, b) - e.from) < 0.2 && std::abs(std::max(a, b) - e.to) < 0.2, dump.constData());
+        QCOMPARE(op->heightMm, e.h);
+        if (*e.mark) QCOMPARE(op->mark, QString::fromUtf8(e.mark));
+    }
+    // Блок вдали от стен не превращается в проём молча.
+    QVERIFY(res.warnings.join(QLatin1Char(' ')).contains(QStringLiteral("без стены-основы: 1")));
+
+    AiBuildingIr saved;
+    QString err;
+    QVERIFY2(AiBuildingIr::loadFromFile(opts.outputPath, saved, &err), qPrintable(err));
+    QVERIFY(saved.validate().ok);
+    QCOMPARE(saved.walls.size(), 5);
+}
+
+void tst_AiTwin::testS604WallDetectorEdgeCases()
+{
+    AiResolvedWall rw;
+    // 1. Коридор 600 мм между перегородками 120 мм не принимается за стену.
+    {
+        const auto r = s604Merge({s604Segment(0, 0, 6000, 0), s604Segment(0, 120, 6000, 120),
+                                  s604Segment(6000, 720, 0, 720), s604Segment(0, 840, 6000, 840)});
+        QVERIFY2(r.ok, qPrintable(r.error));
+        QCOMPARE(r.ir.walls.size(), 2);
+        QVERIFY(s604WallAt(r.ir, 3000, 60, rw));
+        QVERIFY(s604WallAt(r.ir, 3000, 780, rw));
+        QCOMPARE(rw.thicknessMm, 120.0);
+        QVERIFY(r.warnings.join(QLatin1Char(' ')).contains(QStringLiteral("WX"))); // базы по стенам: осей на листе нет
+    }
+    // 2. Границы зазора: 80 и 650 мм входят, 700 мм нет.
+    QCOMPARE(s604Merge({s604Segment(0, 0, 6000, 0), s604Segment(0, 80, 6000, 80)}).ir.wallTypes.value(0).thicknessMm, 80.0);
+    QCOMPARE(s604Merge({s604Segment(0, 0, 6000, 0), s604Segment(0, 650, 6000, 650)}).ir.wallTypes.value(0).thicknessMm, 650.0);
+    {
+        const auto r = s604Merge({s604Segment(0, 0, 6000, 0), s604Segment(0, 700, 6000, 700)});
+        QVERIFY2(r.ok, qPrintable(r.error));
+        for (const AiBuildingWall &w : r.ir.walls) {
+            QVERIFY(r.ir.resolveWall(w, rw));
+            QCOMPARE(rw.thicknessMm, 200.0); // две осевые линии с принятой толщиной, о чём есть предупреждение
+        }
+        QVERIFY(r.warnings.join(QLatin1Char(' ')).contains(QStringLiteral("толщина на чертеже не задана")));
+    }
+    // 3. Стена под углом 30° на геодезических координатах, толщина с дробной частью.
+    {
+        const double c = std::cos(0.5235987755982988), s = std::sin(0.5235987755982988), ox = 2.4e9, oy = 6.1e9, t = 250.5;
+        const auto r = s604Merge({s604Segment(ox, oy, ox + 5000 * c, oy + 5000 * s),
+                                  s604Segment(ox + 5000 * c - t * s, oy + 5000 * s + t * c, ox - t * s, oy + t * c)});
+        QVERIFY2(r.ok, qPrintable(r.error));
+        QCOMPARE(r.ir.walls.size(), 1);
+        QVERIFY(r.ir.resolveWall(r.ir.walls.first(), rw));
+        QVERIFY2(std::abs(rw.thicknessMm - 250.5) < 0.11, qPrintable(QString::number(rw.thicknessMm)));
+        QVERIFY(std::abs(rw.lengthMm - 5000.0) < 0.5);
+    }
+    // 4. Крестовой узел: разрывы граней от поперечной стены не становятся дверями; дверь без блока сохраняется.
+    {
+        const auto r = s604Merge({s604Segment(0, 0, 2800, 0), s604Segment(3200, 0, 4000, 0), s604Segment(5000, 0, 8000, 0),
+                                  s604Segment(0, 400, 2800, 400), s604Segment(3200, 400, 4000, 400), s604Segment(5000, 400, 8000, 400),
+                                  s604Segment(2800, -4000, 2800, 0), s604Segment(3200, -4000, 3200, 0),
+                                  s604Segment(2800, 400, 2800, 5000), s604Segment(3200, 400, 3200, 5000)});
+        QVERIFY2(r.ok, qPrintable(r.error));
+        QCOMPARE(r.ir.walls.size(), 2);
+        QCOMPARE(r.ir.openings.size(), 1);
+        QCOMPARE(r.ir.openings.first().offsetMm, 4000.0);
+        QCOMPARE(r.ir.openings.first().widthMm, 1000.0);
+        QVERIFY(r.warnings.join(QLatin1Char(' ')).contains(QStringLiteral("без блока")));
+    }
+    // 5. Перегородка прерывается коридором со своими стенами: две стены, а не проём шириной с коридор.
+    {
+        const auto r = s604Merge({s604Segment(0, 0, 3000, 0), s604Segment(0, 120, 3000, 120),
+                                  s604Segment(4740, 0, 8000, 0), s604Segment(4740, 120, 8000, 120),
+                                  s604Segment(3000, -3000, 3000, 3000), s604Segment(3120, -3000, 3120, 3000),
+                                  s604Segment(4620, -3000, 4620, 3000), s604Segment(4740, -3000, 4740, 3000)});
+        QVERIFY2(r.ok, qPrintable(r.error));
+        QCOMPARE(r.ir.walls.size(), 4);
+        QCOMPARE(r.ir.openings.size(), 0);
+        QVERIFY(s604WallAt(r.ir, 1000, 60, rw));
+        QCOMPARE(std::max(rw.startMm.xMm, rw.endMm.xMm), 3060.0); // конец на оси стены коридора
+    }
+    // 6. Дверь задана только дугой: проём лежит между петлями и концом дуги.
+    {
+        const QJsonObject payload{
+            {QStringLiteral("walls_raw"), QJsonArray{s604Segment(0, 0, 6000, 0), s604Segment(0, 200, 6000, 200)}},
+            {QStringLiteral("walls"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("W_EX_1")},
+                {QStringLiteral("p1"), QJsonArray{0, 100}}, {QStringLiteral("p2"), QJsonArray{6000, 100}}, {QStringLiteral("thickness_mm"), 200}}}},
+            {QStringLiteral("openings"), QJsonArray{QJsonObject{{QStringLiteral("kind"), QStringLiteral("door")},
+                {QStringLiteral("host_wall_id"), QStringLiteral("W_EX_1")}, {QStringLiteral("offset_mm"), 2050},
+                {QStringLiteral("width_mm"), 900}, {QStringLiteral("source_handle"), QStringLiteral("AB")}}}},
+            {QStringLiteral("opening_marks"), QJsonArray{QJsonObject{{QStringLiteral("handle"), QStringLiteral("AB")},
+                {QStringLiteral("layer"), QStringLiteral("AR_DOOR")}, {QStringLiteral("bbox"), QJsonArray{2500, 100, 3400, 1000}}}}}};
+        const auto r = AiTwinDwgExtractor::mergeExtractedPayloads({payload}, {QStringLiteral("AR_1F.dwg")});
+        QVERIFY2(r.ok, qPrintable(r.error));
+        QCOMPARE(r.ir.walls.size(), 1);
+        QCOMPARE(r.ir.openings.size(), 1);
+        QCOMPARE(r.ir.openings.first().offsetMm, 2500.0);
+        QCOMPARE(r.ir.openings.first().widthMm, 900.0);
+    }
+    // 7. Битые данные не роняют разбор.
+    {
+        const auto r = s604Merge({QJsonObject{{QStringLiteral("layer"), QStringLiteral("A-WALL")}},
+                                  s604Segment(5, 5, 5, 5), QJsonValue(QStringLiteral("x"))});
+        QVERIFY2(r.ok, qPrintable(r.error));
+        QVERIFY(r.ir.walls.isEmpty());
+        QCOMPARE(r.ir.effectiveDomain(), QStringLiteral("generic"));
+    }
+}
+
+void tst_AiTwin::testS604MechAssemblyFromDwg()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dwg = QDir(tmp.path()).filePath(QStringLiteral("s604_reducer.dwg"));
+    const QJsonArray ents = s604Entities(R"([
+      {"type":"rect","layer":"Контур","p1":[0,0],"p2":[200,120]},
+      {"type":"rect","layer":"Контур","p1":[-60,45],"p2":[260,75]},
+      {"type":"rect","layer":"Контур","p1":[200,20],"p2":[216,100]},
+      {"type":"circle","layer":"Контур","center":[20,105],"radius":5},
+      {"type":"circle","layer":"Контур","center":[180,105],"radius":5},
+      {"type":"centerline","p1":[-80,60],"p2":[280,60]},
+      {"type":"centerline","p1":[20,90],"p2":[20,118]},
+      {"type":"centerline","p1":[180,90],"p2":[180,118]},
+      {"type":"centerline","p1":[10,105],"p2":[190,105]},
+      {"type":"leader","text":"1","target":[60,20],"landing":[40,-40]},
+      {"type":"leader","text":"2","target":[-40,60],"landing":[-60,150],"shelf_dir":"left"},
+      {"type":"leader","text":"3","target":[208,30],"landing":[240,-30]},
+      {"type":"leader","text":"9","target":[100,110],"landing":[120,160]},
+      {"type":"dimension","kind":"linear","p1":[0,0],"p2":[200,0],"dim_point":[100,-80]},
+      {"type":"gost_table","title":"Спецификация","pos":[400,200],
+       "headers":["Поз.","Обозначение","Наименование","Кол.","Масса, кг","Примечание"],
+       "rows":[["","","Детали","","",""],
+               ["1","РЦ-250.01","Корпус","1","12,4","СЧ20"],
+               ["2","РЦ-250.02","Вал ведущий Ø30","1","1,8","Сталь 45"],
+               ["3","РЦ-250.03","Крышка сквозная","2","0,6",""],
+               ["","","Стандартные изделия","","",""],
+               ["4","","Болт М10x35 ГОСТ 7798-70","8","",""]]}
+    ])");
+    QVERIFY(!ents.isEmpty());
+    const QJsonObject built = AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {QStringLiteral("output_path"), dwg}, {QStringLiteral("also_render_preview"), false},
+        {QStringLiteral("scale"), 1}, {QStringLiteral("entities"), ents}});
+    QVERIFY2(built.value(QStringLiteral("ok")).toBool(), QJsonDocument(built).toJson(QJsonDocument::Compact).constData());
+
+    // Домен определяется по чертежу, без подсказки.
+    const AiTwinDwgExtractionResult res = AiTwinDwgExtractor::extractFromFiles({dwg});
+    QVERIFY2(res.ok, qPrintable(res.error));
+    const QByteArray dump = QJsonDocument(res.twinJson).toJson(QJsonDocument::Compact) + res.warnings.join(QLatin1Char('\n')).toUtf8();
+    QVERIFY2(res.ir.effectiveDomain() == QLatin1String("mech_assembly_v1"), dump.constData());
+    QVERIFY(res.ir.validate().ok);
+    QVERIFY2(res.ir.nodes.size() == 5, dump.constData());
+
+    QHash<QString, QJsonObject> byId;
+    for (const QJsonValue &v : res.ir.nodes) byId.insert(v.toObject().value(QStringLiteral("id")).toString(), v.toObject());
+    const QJsonObject body = byId.value(QStringLiteral("PART_1"));
+    QCOMPARE(body.value(QStringLiteral("kind")).toString(), QStringLiteral("housing"));
+    QCOMPARE(body.value(QStringLiteral("designation")).toString(), QStringLiteral("РЦ-250.01"));
+    QCOMPARE(body.value(QStringLiteral("mass_kg")).toDouble(), 12.4);
+    QCOMPARE(body.value(QStringLiteral("dx_mm")).toDouble(), 200.0);
+    QCOMPARE(body.value(QStringLiteral("dy_mm")).toDouble(), 120.0);
+    QCOMPARE(body.value(QStringLiteral("x_mm")).toDouble(), 100.0);
+    const QJsonObject shaft = byId.value(QStringLiteral("PART_2"));
+    QCOMPARE(shaft.value(QStringLiteral("kind")).toString(), QStringLiteral("shaft"));
+    QCOMPARE(shaft.value(QStringLiteral("diameter_mm")).toDouble(), 30.0);
+    QCOMPARE(shaft.value(QStringLiteral("length_mm")).toDouble(), 320.0);
+    const QJsonObject cover = byId.value(QStringLiteral("PART_3"));
+    QCOMPARE(cover.value(QStringLiteral("qty")).toDouble(), 2.0);
+    QCOMPARE(cover.value(QStringLiteral("dx_mm")).toDouble(), 16.0);
+    // Позиция 4 есть в спецификации, но выноски нет: координаты не выдуманы.
+    QCOMPARE(byId.value(QStringLiteral("PART_4")).value(QStringLiteral("kind")).toString(), QStringLiteral("bolt"));
+    QVERIFY(!byId.value(QStringLiteral("PART_4")).contains(QStringLiteral("x_mm")));
+    QVERIFY2(res.warnings.join(QLatin1Char(' ')).contains(QStringLiteral("отсутствуют в спецификации: 9")), dump.constData());
+
+    // Ось вала: база Y и соосность вала с крышкой.
+    QVERIFY2(res.ir.constraints.size() == 1, dump.constData());
+    const QJsonArray targets = res.ir.constraints.first().toObject().value(QStringLiteral("targets")).toArray();
+    QVERIFY(targets.contains(QStringLiteral("PART_2")) && targets.contains(QStringLiteral("PART_3")));
+    QCOMPARE(res.ir.domainDataExtra.value(QStringLiteral("holes")).toArray().size(), 2);
+    QCOMPARE(res.ir.domainDataExtra.value(QStringLiteral("holes")).toArray().first().toObject()
+                 .value(QStringLiteral("diameter_mm")).toDouble(), 10.0);
+    bool dim200 = false;
+    for (const QJsonValue &d : res.ir.domainDataExtra.value(QStringLiteral("dimensions")).toArray()) {
+        dim200 = dim200 || d.toObject().value(QStringLiteral("value_mm")).toDouble() == 200.0;
+    }
+    QVERIFY2(dim200, dump.constData());
+
+    // Модель годится проектору сборочного чертежа.
+    AiLayout2dScene scene;
+    QString err;
+    QVERIFY2(AiTwinDwgProjector::projectPlan(res.ir, AiTwinProjectionOptions(), scene, nullptr, &err), qPrintable(err));
+
+    // Явный выбор домена и ошибки ввода.
+    AiTwinDwgExtractionOptions opts;
+    opts.domain = QStringLiteral("aec_building_v1");
+    const AiTwinDwgExtractionResult asAec = AiTwinDwgExtractor::extractFromFiles({dwg}, opts);
+    QVERIFY2(asAec.ok, qPrintable(asAec.error));
+    QVERIFY(asAec.ir.effectiveDomain() != QLatin1String("mech_assembly_v1"));
+    opts.domain = QStringLiteral("mech_assembly_v1");
+    const AiTwinDwgExtractionResult none = AiTwinDwgExtractor::mergeExtractedPayloads({QJsonObject{}}, {QStringLiteral("empty.dwg")}, opts);
+    QVERIFY(!none.ok);
+    QVERIFY(none.error.contains(QStringLiteral("позиции")));
+    opts.domain = QStringLiteral("ship_v1");
+    QVERIFY(!AiTwinDwgExtractor::extractFromFiles({dwg}, opts).ok);
+}
+
+void tst_AiTwin::testS604PilotPlanRoundTripThroughDwg()
+{
+    // Модель -> DWG -> модель: каждая стена и проём первого этажа пилотного дома должны вернуться.
+    const QString pilot = findPilotTwinExamplePath();
+    QVERIFY(!pilot.isEmpty());
+    AiBuildingIr src;
+    QString err;
+    QVERIFY2(AiBuildingIr::loadFromFile(pilot, src, &err), qPrintable(err));
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dwg = QDir(tmp.path()).filePath(QStringLiteral("AR_1F.dwg"));
+    AiAgentService svc;
+    const QJsonObject built = svc.executeTool(QStringLiteral("build_dwg_from_twin"), QJsonObject{
+        {QStringLiteral("file_path"), pilot}, {QStringLiteral("output_path"), dwg},
+        {QStringLiteral("level"), QStringLiteral("L1")}, {QStringLiteral("also_render_preview"), false}},
+        AiToolExecutionContext::makeLocalPilot(QStringLiteral("local_pilot"), true));
+    QVERIFY2(built.value(QStringLiteral("ok")).toBool(), QJsonDocument(built).toJson(QJsonDocument::Compact).left(1500).constData());
+    const AiTwinDwgExtractionResult res = AiTwinDwgExtractor::extractFromFiles({dwg});
+    QVERIFY2(res.ok, qPrintable(res.error));
+    int walls = 0;
+    int openings = 0;
+    for (const AiBuildingWall &w : src.walls) {
+        AiResolvedWall a;
+        if (w.level != QLatin1String("L1")) continue;
+        QVERIFY(src.resolveWall(w, a));
+        ++walls;
+        const AiBuildingWall *hit = nullptr;
+        AiResolvedWall b;
+        for (const AiBuildingWall &g : res.ir.walls) {
+            QVERIFY(res.ir.resolveWall(g, b));
+            if (std::hypot(b.startMm.xMm - a.startMm.xMm, b.startMm.yMm - a.startMm.yMm) < 1.0 &&
+                std::hypot(b.endMm.xMm - a.endMm.xMm, b.endMm.yMm - a.endMm.yMm) < 1.0) {
+                hit = &g;
+                break;
+            }
+        }
+        QVERIFY2(hit, qPrintable(QStringLiteral("стена %1 не восстановлена").arg(w.id)));
+        QCOMPARE(b.thicknessMm, a.thicknessMm);
+        for (const AiBuildingOpening &o : src.openings) {
+            if (o.hostWallId != w.id) continue;
+            ++openings;
+            const bool found = std::any_of(res.ir.openings.begin(), res.ir.openings.end(), [&](const AiBuildingOpening &g) {
+                return g.hostWallId == hit->id && g.kind == o.kind && std::abs(g.offsetMm - o.offsetMm) < 1.0 &&
+                       std::abs(g.widthMm - o.widthMm) < 1.0;
+            });
+            QVERIFY2(found, qPrintable(QStringLiteral("проём %1 не восстановлен").arg(o.id)));
+        }
+    }
+    QVERIFY(walls >= 8 && openings >= 10);
+    QCOMPARE(res.ir.walls.size(), walls); // лишних стен и проёмов нет
+    QCOMPARE(res.ir.openings.size(), openings);
+}
+
+namespace {
+
+/// Двухэтажная коробка (оси sizeX x sizeY мм) с проёмами, лестницей, шахтой и вальмовой крышей.
+QJsonObject s605Twin(double sizeX = 12000.0, double sizeY = 8000.0, const QString &ridgeAxis = QStringLiteral("x"))
+{
+    const auto anchor = [](const char *x, const char *y, double dx = 0.0, double dy = 0.0) {
+        return QJsonObject{{QStringLiteral("axis_x"), QLatin1String(x)}, {QStringLiteral("axis_y"), QLatin1String(y)},
+                           {QStringLiteral("dx_mm"), dx}, {QStringLiteral("dy_mm"), dy}};
+    };
+    const auto axis = [](const char *id, double c) {
+        return QJsonObject{{QStringLiteral("id"), QLatin1String(id)}, {QStringLiteral("coord_mm"), c}};
+    };
+    QJsonArray walls;
+    for (const QString &lv : {QStringLiteral("L1"), QStringLiteral("L2")}) {
+        const auto wall = [&](const QString &side, const QJsonObject &from, const QJsonObject &to) {
+            walls.append(QJsonObject{{QStringLiteral("id"), lv + QLatin1Char('_') + side}, {QStringLiteral("level"), lv},
+                                     {QStringLiteral("type"), QStringLiteral("W400")},
+                                     {QStringLiteral("from"), from}, {QStringLiteral("to"), to}});
+        };
+        wall(QStringLiteral("S"), anchor("1", "A"), anchor("2", "A"));
+        wall(QStringLiteral("E"), anchor("2", "A"), anchor("2", "B"));
+        wall(QStringLiteral("N"), anchor("2", "B"), anchor("1", "B"));
+        wall(QStringLiteral("W"), anchor("1", "B"), anchor("1", "A"));
+    }
+    const auto level = [](const char *id, double z) {
+        return QJsonObject{{QStringLiteral("id"), QLatin1String(id)}, {QStringLiteral("name"), QLatin1String(id)},
+                           {QStringLiteral("elevation_mm"), z}, {QStringLiteral("slab_thickness_mm"), 200},
+                           {QStringLiteral("clear_height_mm"), 3000}};
+    };
+    const auto opening = [](const char *id, const char *kind, double offset, double w, double h, double sill) {
+        return QJsonObject{{QStringLiteral("id"), QLatin1String(id)}, {QStringLiteral("mark"), QLatin1String(id)},
+                           {QStringLiteral("kind"), QLatin1String(kind)}, {QStringLiteral("host_wall_id"), QStringLiteral("L1_S")},
+                           {QStringLiteral("offset_mm"), offset}, {QStringLiteral("width_mm"), w},
+                           {QStringLiteral("height_mm"), h}, {QStringLiteral("sill_mm"), sill}};
+    };
+    return QJsonObject{
+        {QStringLiteral("schema_version"), 1},
+        {QStringLiteral("project"), QJsonObject{{QStringLiteral("code"), QStringLiteral("S605")}, {QStringLiteral("name"), QStringLiteral("S605")}}},
+        {QStringLiteral("grid"), QJsonObject{{QStringLiteral("x"), QJsonArray{axis("1", 0), axis("2", sizeX)}},
+                                             {QStringLiteral("y"), QJsonArray{axis("A", 0), axis("B", sizeY)}}}},
+        {QStringLiteral("levels"), QJsonArray{level("L1", 0), level("L2", 3300)}},
+        {QStringLiteral("wall_types"), QJsonArray{QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("W400")}, {QStringLiteral("thickness_mm"), 400},
+            {QStringLiteral("load_bearing"), true}, {QStringLiteral("material"), QStringLiteral("Газобетон D500")}}}},
+        {QStringLiteral("walls"), walls},
+        {QStringLiteral("rooms"), QJsonArray()},
+        {QStringLiteral("openings"), QJsonArray{opening("OK-1", "window", 1500, 1500, 1400, 900), opening("D-1", "door", 5000, 1000, 2100, 0)}},
+        {QStringLiteral("shafts"), QJsonArray{QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("ST1")}, {QStringLiteral("kind"), QStringLiteral("stair")},
+            {QStringLiteral("levels"), QJsonArray{QStringLiteral("L1"), QStringLiteral("L2")}},
+            {QStringLiteral("anchor"), anchor("1", "A", 4000, 3000)},
+            {QStringLiteral("width_mm"), 2000}, {QStringLiteral("depth_mm"), 4000}}}},
+        {QStringLiteral("roof"), QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("hip")}, {QStringLiteral("base_level"), QStringLiteral("L2")},
+            {QStringLiteral("ridge_elevation_mm"), 9000}, {QStringLiteral("overhang_mm"), 500},
+            {QStringLiteral("ridge_axis"), ridgeAxis}}}};
+}
+
+QJsonObject s605Segment(const QString &id, const QString &system, const QJsonArray &a, const QJsonArray &b, double d, double w = 0, double h = 0)
+{
+    QJsonObject o{{QStringLiteral("id"), id}, {QStringLiteral("system"), system}, {QStringLiteral("start_mm"), a}, {QStringLiteral("end_mm"), b}};
+    if (d > 0) o.insert(QStringLiteral("diameter_mm"), d);
+    if (w > 0) o.insert(QStringLiteral("width_mm"), w);
+    if (h > 0) o.insert(QStringLiteral("height_mm"), h);
+    return o;
+}
+
+QJsonObject s605Mep()
+{
+    return QJsonObject{
+        {QStringLiteral("systems"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("K1")}, {QStringLiteral("name"), QStringLiteral("К1 Канализация")}, {QStringLiteral("kind"), QStringLiteral("sewerage")}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("P1")}, {QStringLiteral("name"), QStringLiteral("П1 Приток")}, {QStringLiteral("kind"), QStringLiteral("ventilation")}}}},
+        {QStringLiteral("segments"), QJsonArray{
+            [] { QJsonObject o = s605Segment(QStringLiteral("K1-1"), QStringLiteral("K1"), {2000, 1000, 500}, {2000, 7000, 380}, 110);
+                 o.insert(QStringLiteral("material"), QStringLiteral("ПВХ")); o.insert(QStringLiteral("mark"), QStringLiteral("K110")); return o; }(),
+            s605Segment(QStringLiteral("K1-2"), QStringLiteral("K1"), {3000, 2000, -100}, {3000, 2000, 6000}, 50),
+            s605Segment(QStringLiteral("P1-1"), QStringLiteral("P1"), {1000, 1500, 2800}, {13000, 1500, 2800}, 0, 400, 200),
+            s605Segment(QStringLiteral("P1-2"), QStringLiteral("P1"), {7000, 2000, 4000}, {10000, 6000, 5200}, 0, 300, 250)}},
+        {QStringLiteral("terminals"), QJsonArray{QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("GR-1")}, {QStringLiteral("system"), QStringLiteral("P1")},
+            {QStringLiteral("name"), QStringLiteral("Решётка АМН")}, {QStringLiteral("kind"), QStringLiteral("air_terminal")},
+            {QStringLiteral("position_mm"), QJsonArray{8000, 4000, 5900}}, {QStringLiteral("size_mm"), QJsonArray{600, 400, 100}}}}}};
+}
+
+struct S605Model
+{
+    AiIfcBuildResult build;
+    AiIfcModelIndex index;
+    AiIfcGeometryProviderReport geometry;
+    QString path;
+
+    const AiIfcIndexedElement *byTag(const QString &tag) const
+    {
+        for (const AiIfcIndexedElement &e : index.elements()) {
+            if (e.tag == tag) return &e;
+        }
+        return nullptr;
+    }
+    const AiIfcIndexedElement *byClass(const char *cls) const
+    {
+        for (const AiIfcIndexedElement &e : index.elements()) {
+            if (e.ifcClass == QLatin1String(cls)) return &e;
+        }
+        return nullptr;
+    }
+};
+
+QString s605Build(const QJsonObject &twin, const QString &path, const QString &schema, S605Model &out)
+{
+    AiBuildingIr ir;
+    QString err;
+    if (!AiBuildingIr::fromJson(twin, ir, &err)) return QStringLiteral("fromJson: ") + err;
+    AiIfcBuildOptions opts;
+    opts.schema = schema;
+    opts.outputPath = path;
+    if (!AiIfcBuilder::buildFromBuildingIr(ir, opts, out.build)) return QStringLiteral("build: ") + out.build.error;
+    out.index = AiIfcModelIndex::loadFromFile(path);
+    if (!out.index.isOk()) return QStringLiteral("index: ") + out.index.diagnostics().errorMessage;
+    if (!out.index.diagnostics().missingReferenceIds.isEmpty()) return QStringLiteral("битые ссылки");
+    if (!out.index.diagnostics().unknownClasses.isEmpty()) return out.index.diagnostics().unknownClasses.join(QLatin1Char(','));
+    out.geometry = AiIfcGeometryProvider::extractFromIfcFile(path, out.index);
+    out.path = path;
+    return out.geometry.ok ? QString() : QStringLiteral("geometry: ") + out.geometry.errorMessage;
+}
+
+/// Наклонные грани, сгруппированные по нормали: нормаль -> число граней.
+QList<AiVec3d> s605SlopeNormals(const AiIfcElementGeometry &g)
+{
+    QList<AiVec3d> normals;
+    for (const AiFace3d &f : g.surfaceFaces) {
+        if (f.normal.z < 0.01) continue;
+        const bool known = std::any_of(normals.begin(), normals.end(), [&](const AiVec3d &n) {
+            return std::abs(n.x - f.normal.x) + std::abs(n.y - f.normal.y) + std::abs(n.z - f.normal.z) < 1e-4;
+        });
+        if (!known) normals.append(f.normal);
+    }
+    return normals;
+}
+
+} // namespace
+
+void tst_AiTwin::testS605HipRoofFourSlopesAndElevations()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    struct Case { double x, y; const char *asked; const char *schema; double ridgeX, ridgeY; bool warns; };
+    // Кровля в плане: оси + полстены 200 + свес 500 с каждой стороны.
+    const Case cases[] = {
+        {12000, 8000, "x", "IFC4", 4.0, 0.0, false},
+        {8000, 12000, "y", "IFC4", 0.0, 4.0, false},
+        {8000, 12000, "x", "IFC4", 0.0, 4.0, true}, // конёк поперёк длинной стороны дал бы разные уклоны
+        {12000, 8000, "x", "IFC2X3", 4.0, 0.0, false},
+        {8000, 8100, "x", "IFC4", 0.0, 0.0, false}, // почти квадрат - шатёр
+    };
+    int n = 0;
+    for (const Case &c : cases) {
+        S605Model m;
+        const QString err = s605Build(s605Twin(c.x, c.y, QLatin1String(c.asked)),
+                                      tmp.filePath(QStringLiteral("hip_%1.ifc").arg(++n)), QLatin1String(c.schema), m);
+        QVERIFY2(err.isEmpty(), qPrintable(err));
+        QCOMPARE(m.build.warnings.size(), c.warns ? 1 : 0);
+        const AiIfcIndexedElement *roof = m.byClass("IFCROOF");
+        QVERIFY(roof);
+        const AiIfcElementGeometry *g = m.geometry.findByStepId(roof->address.stepId);
+        QVERIFY(g);
+        QVERIFY(g->accuracy != AiIfcGeometryAccuracy::MissingRepresentation);
+
+        const QList<AiVec3d> slopes = s605SlopeNormals(*g);
+        QCOMPARE(slopes.size(), 4); // четыре ската, а не двускатная призма
+        const bool pyramid = c.ridgeX + c.ridgeY == 0.0;
+        for (const AiVec3d &nrm : slopes) {
+            QVERIFY(nrm.z < 0.999);
+            if (!pyramid) QVERIFY(std::abs(nrm.z - slopes.first().z) < 1e-4); // одинаковый уклон
+        }
+        // Карниз на верху стен второго этажа (3.3 + 3.0), конёк на заданной отметке.
+        QVERIFY(std::abs(g->worldBounds.min.z - 6.3) < 1e-6);
+        QVERIFY(std::abs(g->worldBounds.max.z - 9.0) < 1e-6);
+        AiAabb3d ridge;
+        for (const AiFace3d &f : g->surfaceFaces) {
+            for (const AiVec3d &v : f.vertices) {
+                if (v.z < 9.0 - 1e-6) continue;
+                ridge.min = ridge.valid ? AiVec3d{std::min(ridge.min.x, v.x), std::min(ridge.min.y, v.y), v.z} : v;
+                ridge.max = ridge.valid ? AiVec3d{std::max(ridge.max.x, v.x), std::max(ridge.max.y, v.y), v.z} : v;
+                ridge.valid = true;
+            }
+        }
+        QVERIFY(std::abs(ridge.max.x - ridge.min.x - c.ridgeX) < 1e-6);
+        QVERIFY(std::abs(ridge.max.y - ridge.min.y - c.ridgeY) < 1e-6);
+        // Конёк по центру плана.
+        QVERIFY(std::abs(0.5 * (ridge.min.x + ridge.max.x) - c.x * 0.0005) < 1e-6);
+        QVERIFY(std::abs(0.5 * (ridge.min.y + ridge.max.y) - c.y * 0.0005) < 1e-6);
+        // Объём и площадь скатов в количествах совпадают с построенным телом.
+        const QMap<QString, double> q = roof->quantitySets.value(QStringLiteral("Qto_RoofBaseQuantities"));
+        QVERIFY2(std::abs(q.value(QStringLiteral("NetVolume")) - g->grossVolumeM3) < 1e-3,
+                 qPrintable(QStringLiteral("%1 vs %2").arg(q.value(QStringLiteral("NetVolume"))).arg(g->grossVolumeM3)));
+        double slopeArea = 0.0;
+        for (const AiFace3d &f : g->surfaceFaces) {
+            if (f.normal.z < 0.01) continue;
+            for (int k = 1; k + 1 < f.vertices.size(); ++k) {
+                const AiVec3d &o = f.vertices.first(), &a = f.vertices.at(k), &b = f.vertices.at(k + 1);
+                const double ux = a.x - o.x, uy = a.y - o.y, uz = a.z - o.z, vx = b.x - o.x, vy = b.y - o.y, vz = b.z - o.z;
+                slopeArea += 0.5 * std::hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+            }
+        }
+        QVERIFY(std::abs(q.value(QStringLiteral("NetArea")) - slopeArea) < 1e-3);
+        QFile f(m.path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QByteArray text = f.readAll();
+        // В IFC2X3 нет IfcTriangulatedFaceSet: там должна быть IfcFacetedBrep.
+        QCOMPARE(text.contains("IFCTRIANGULATEDFACESET"), QLatin1String(c.schema) == QLatin1String("IFC4"));
+        QCOMPARE(text.contains("IFCFACETEDBREP"), QLatin1String(c.schema) == QLatin1String("IFC2X3"));
+    }
+
+    // Отметка конька не задана: высота берётся из уклона, 0.5 * 9.4 м * tg 30.
+    QJsonObject twin = s605Twin();
+    twin.insert(QStringLiteral("roof"), QJsonObject{{QStringLiteral("roof_type"), QStringLiteral("hip")},
+        {QStringLiteral("base_level"), QStringLiteral("L2")}, {QStringLiteral("slope_deg"), 30}, {QStringLiteral("overhang_mm"), 500}});
+    S605Model m;
+    const QString err = s605Build(twin, tmp.filePath(QStringLiteral("slope.ifc")), QStringLiteral("IFC4"), m);
+    QVERIFY2(err.isEmpty(), qPrintable(err));
+    const AiIfcElementGeometry *g = m.geometry.findByStepId(m.byClass("IFCROOF")->address.stepId);
+    QVERIFY(std::abs(g->worldBounds.max.z - (6.3 + 4.7 * std::tan(3.14159265358979 / 6.0))) < 1e-5);
+}
+
+void tst_AiTwin::testS605NetQuantitiesMinusOpenings()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    for (const QString &schema : {QStringLiteral("IFC4"), QStringLiteral("IFC2X3")}) {
+        S605Model m;
+        const QString err = s605Build(s605Twin(), tmp.filePath(schema + QStringLiteral(".ifc")), schema, m);
+        QVERIFY2(err.isEmpty(), qPrintable(err));
+
+        // Стена 12.0 x 3.1 x 0.4 м, окно 1.5 x 1.4 и дверь 1.0 x 2.1.
+        const AiIfcIndexedElement *wall = m.byTag(QStringLiteral("L1_S"));
+        QVERIFY(wall);
+        const QMap<QString, double> w = wall->quantitySets.value(QStringLiteral("Qto_WallBaseQuantities"));
+        const auto isNear = [](double a, double b) { return std::abs(a - b) < 1e-5; };
+        QVERIFY(isNear(w.value(QStringLiteral("Length")), 12.0));
+        QVERIFY(isNear(w.value(QStringLiteral("Height")), 3.1));
+        QVERIFY(isNear(w.value(QStringLiteral("Width")), 0.4));
+        QVERIFY(isNear(w.value(QStringLiteral("GrossSideArea")), 37.2));
+        QVERIFY(isNear(w.value(QStringLiteral("NetSideArea")), 33.0));
+        QVERIFY(isNear(w.value(QStringLiteral("GrossVolume")), 14.88));
+        QVERIFY(isNear(w.value(QStringLiteral("NetVolume")), 13.2));
+        QVERIFY(isNear(wall->lengthM, 12.0) && isNear(wall->areaM2, 33.0) && isNear(wall->volumeM3, 13.2));
+        // Независимая проверка: объём тела за вычетом проёмов, посчитанный по геометрии файла.
+        const AiIfcElementGeometry *wg = m.geometry.findByStepId(wall->address.stepId);
+        QVERIFY(wg);
+        QVERIFY2(std::abs(wg->netVolumeM3 - 13.2) < 1e-3, qPrintable(QString::number(wg->netVolumeM3)));
+        QCOMPARE(wall->effectiveProperties().value(QStringLiteral("Material")), QStringLiteral("Газобетон D500"));
+        QCOMPARE(wall->effectiveProperties().value(QStringLiteral("Mark")), QStringLiteral("L1_S"));
+
+        // Плита L2: 12.6 x 8.6 x 0.2 м минус лестница 2 x 4 м. В плите L1 вырезов нет.
+        const AiIfcIndexedElement *slab = m.byTag(QStringLiteral("SLAB-L2"));
+        QVERIFY(slab);
+        const QMap<QString, double> s = slab->quantitySets.value(QStringLiteral("Qto_SlabBaseQuantities"));
+        QVERIFY(isNear(s.value(QStringLiteral("GrossArea")), 108.36));
+        QVERIFY(isNear(s.value(QStringLiteral("NetArea")), 100.36));
+        QVERIFY(isNear(s.value(QStringLiteral("NetVolume")), 20.072));
+        QVERIFY(isNear(s.value(QStringLiteral("Width")), 0.2));
+        QVERIFY(isNear(slab->lengthM, 12.6)); // не толщина и не периметр
+        const AiIfcElementGeometry *sg = m.geometry.findByStepId(slab->address.stepId);
+        QVERIFY(sg && std::abs(sg->netVolumeM3 - 20.072) < 1e-3);
+        const QMap<QString, double> s1 = m.byTag(QStringLiteral("SLAB-L1"))->quantitySets.value(QStringLiteral("Qto_SlabBaseQuantities"));
+        QVERIFY(isNear(s1.value(QStringLiteral("NetArea")), s1.value(QStringLiteral("GrossArea"))));
+
+        QFile f(m.path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QByteArray text = f.readAll();
+        QVERIFY(text.contains("IFCRELASSOCIATESMATERIAL"));
+        QVERIFY(!text.contains("IFCQUANTITYLENGTH('Length',$,$,")); // единица количеств указана явно
+    }
+
+    // Перекрывающиеся проёмы (модель с ошибками, выгрузка разрешена) вычитаются один раз.
+    QJsonObject twin = s605Twin();
+    QJsonArray ops = twin.value(QStringLiteral("openings")).toArray();
+    QJsonObject dup = ops.first().toObject();
+    dup.insert(QStringLiteral("id"), QStringLiteral("OK-2"));
+    dup.insert(QStringLiteral("offset_mm"), 2500);
+    ops.append(dup);
+    twin.insert(QStringLiteral("openings"), ops);
+    AiBuildingIr ir;
+    QString err;
+    QVERIFY2(AiBuildingIr::fromJson(twin, ir, &err), qPrintable(err));
+    AiIfcBuildOptions opts;
+    opts.outputPath = tmp.filePath(QStringLiteral("overlap.ifc"));
+    opts.failOnValidationErrors = false;
+    AiIfcBuildResult built;
+    QVERIFY2(AiIfcBuilder::buildFromBuildingIr(ir, opts, built), qPrintable(built.error));
+    const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(opts.outputPath);
+    for (const AiIfcIndexedElement &e : idx.elements()) {
+        if (e.tag == QLatin1String("L1_S")) QVERIFY(std::abs(e.areaM2 - (33.0 - 1.4)) < 1e-5);
+    }
+}
+
+void tst_AiTwin::testS605MepRunsSystemsAndClashes()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QJsonObject twin = s605Twin();
+    twin.insert(QStringLiteral("mep"), s605Mep());
+
+    // Раздел сетей переживает запись и чтение модели.
+    AiBuildingIr ir, again;
+    QString err;
+    QVERIFY2(AiBuildingIr::fromJson(twin, ir, &err), qPrintable(err));
+    QVERIFY2(AiBuildingIr::fromJson(ir.toJson(), again, &err), qPrintable(err));
+    QCOMPARE(again.mep.segments.size(), 4);
+    QCOMPARE(again.computeModelSha256(), ir.computeModelSha256());
+
+    for (const QString &schema : {QStringLiteral("IFC4"), QStringLiteral("IFC2X3")}) {
+        S605Model m;
+        err = s605Build(twin, tmp.filePath(schema + QStringLiteral(".ifc")), schema, m);
+        QVERIFY2(err.isEmpty(), qPrintable(err));
+        QCOMPARE(m.build.flowSegmentCount, 4);
+        QCOMPARE(m.build.flowTerminalCount, 1);
+        QCOMPARE(m.build.systemCount, 2);
+
+        for (const AiMepSegment &seg : ir.mep.segments) {
+            const AiIfcIndexedElement *e = m.byTag(seg.id);
+            QVERIFY(e);
+            QCOMPARE(e->ifcClass, QStringLiteral("IFCFLOWSEGMENT"));
+            const double len = seg.lengthMm() * 0.001;
+            QVERIFY(std::abs(e->lengthM - len) < 1e-5);
+            // Начало и конец оси по размещению элемента.
+            const AiVec3d a = e->worldMatrix.transformPoint({0, 0, 0});
+            const AiVec3d b = e->worldMatrix.transformPoint({0, 0, len});
+            QVERIFY(std::hypot(a.x - seg.startMm[0] * 0.001, a.y - seg.startMm[1] * 0.001, a.z - seg.startMm[2] * 0.001) < 1e-5);
+            QVERIFY(std::hypot(b.x - seg.endMm[0] * 0.001, b.y - seg.endMm[1] * 0.001, b.z - seg.endMm[2] * 0.001) < 1e-5);
+            // Тело: вершины лежат между торцами и не дальше габарита сечения от оси.
+            const AiIfcElementGeometry *g = m.geometry.findByStepId(e->address.stepId);
+            QVERIFY(g && !g->surfaceFaces.isEmpty());
+            const AiVec3d d{(b.x - a.x) / len, (b.y - a.y) / len, (b.z - a.z) / len};
+            double tMin = 1e9, tMax = -1e9, rMax = 0.0, halfWidth = 0.0;
+            for (const AiFace3d &f : g->surfaceFaces) {
+                for (const AiVec3d &v : f.vertices) {
+                    const double px = v.x - a.x, py = v.y - a.y, pz = v.z - a.z;
+                    const double t = px * d.x + py * d.y + pz * d.z;
+                    tMin = std::min(tMin, t);
+                    tMax = std::max(tMax, t);
+                    rMax = std::max(rMax, std::hypot(px - t * d.x, py - t * d.y, pz - t * d.z));
+                    const double horiz = std::hypot(d.x, d.y);
+                    if (horiz > 1e-6) halfWidth = std::max(halfWidth, std::abs(-px * d.y + py * d.x) / horiz);
+                }
+            }
+            QVERIFY(std::abs(tMin) < 1e-5 && std::abs(tMax - len) < 1e-5);
+            const double expected = seg.isRound() ? 0.0005 * seg.diameterMm : 0.0005 * std::hypot(seg.widthMm, seg.heightMm);
+            QVERIFY2(std::abs(rMax - expected) < 1e-5, qPrintable(QStringLiteral("%1: %2 vs %3").arg(seg.id).arg(rMax).arg(expected)));
+            if (!seg.isRound()) QVERIFY(std::abs(halfWidth - 0.0005 * seg.widthMm) < 1e-5); // ширина горизонтальна
+        }
+
+        const AiIfcIndexedElement *pipe = m.byTag(QStringLiteral("K1-1"));
+        QCOMPARE(pipe->systemNames, QStringList{QStringLiteral("К1 Канализация")});
+        QCOMPARE(pipe->effectiveProperties().value(QStringLiteral("Material")), QStringLiteral("ПВХ"));
+        QCOMPARE(pipe->effectiveProperties().value(QStringLiteral("Mark")), QStringLiteral("K110"));
+        QVERIFY(std::abs(pipe->quantitySets.value(QStringLiteral("Qto_PipeSegmentBaseQuantities"))
+                             .value(QStringLiteral("GrossCrossSectionArea")) - 0.009503) < 1e-6);
+        QCOMPARE(m.byTag(QStringLiteral("P1-2"))->storeyName, QStringLiteral("L2")); // этаж по отметке
+        const AiIfcIndexedElement *grille = m.byTag(QStringLiteral("GR-1"));
+        QVERIFY(grille);
+        QCOMPARE(grille->ifcClass, QStringLiteral("IFCFLOWTERMINAL"));
+        const AiAabb3d gb = m.geometry.findByStepId(grille->address.stepId)->worldBounds;
+        QVERIFY(std::abs(gb.min.x - 7.7) < 1e-6 && std::abs(gb.max.z - 5.95) < 1e-6);
+        QCOMPARE(m.index.systems().size(), 2);
+        for (const AiIfcIndexedSystem &sys : m.index.systems()) {
+            QCOMPARE(sys.memberStepIds.size(), sys.name.startsWith(QStringLiteral("К1")) ? 2 : 3);
+        }
+
+        // Стояк пробивает плиту L2, воздуховод - восточную стену; уклонная труба чистая.
+        AiIfc3dScene scene;
+        QVERIFY2(scene.loadFromIfcFile(m.path, &err), qPrintable(err));
+        const AiIfc3dClashReport rep = scene.findClashes();
+        QVERIFY2(rep.ok, qPrintable(rep.message));
+        const auto clash = [&](const QString &mepTag, const QString &otherTag) {
+            const QString ga = m.byTag(mepTag)->address.globalId;
+            const QString gb2 = m.byTag(otherTag)->address.globalId;
+            return std::any_of(rep.clashes.begin(), rep.clashes.end(), [&](const AiIfc3dClash &c) {
+                return (c.globalIdA == ga && c.globalIdB == gb2) || (c.globalIdA == gb2 && c.globalIdB == ga);
+            });
+        };
+        QVERIFY(clash(QStringLiteral("K1-2"), QStringLiteral("SLAB-L2")));
+        QVERIFY(clash(QStringLiteral("P1-1"), QStringLiteral("L1_E")));
+        QVERIFY(!clash(QStringLiteral("P1-1"), QStringLiteral("L1_W")));
+        const QString cleanId = pipe->address.globalId;
+        QVERIFY(std::none_of(rep.clashes.begin(), rep.clashes.end(), [&](const AiIfc3dClash &c) {
+            return c.globalIdA == cleanId || c.globalIdB == cleanId;
+        }));
+        QCOMPARE(scene.elements().at(scene.indexOfGlobalId(cleanId)).properties.value(QStringLiteral("IfcSystem")),
+                 QStringLiteral("К1 Канализация"));
+
+        // Диагонали триангуляции скатов не рисуются: на каждый скат с коньком приходится одно скрытое ребро.
+        const AiIfc3dElementSummary &roof = scene.elements().at(scene.indexOfGlobalId(m.byClass("IFCROOF")->address.globalId));
+        if (schema == QLatin1String("IFC4")) {
+            QCOMPARE(roof.faceEdgeMasks.size(), roof.surfaceFaces.size());
+            int hidden = 0;
+            for (int i = 0; i < roof.surfaceFaces.size(); ++i) {
+                for (int k = 0; k < roof.surfaceFaces.at(i).vertices.size(); ++k) hidden += (roof.faceEdgeMasks.at(i) >> k) & 1u ? 0 : 1;
+            }
+            QCOMPARE(hidden, 6); // две трапеции и низ, по диагонали с двух сторон
+        }
+
+        const AiIfcParityReport parity = AiIfcModelIndex::compareCppAndCSharpInspect(m.path);
+        QVERIFY2(parity.ok, qPrintable(parity.errorMessage + parity.discrepancies.join(QLatin1Char(';'))));
+    }
+
+    // Без сетей по запросу.
+    AiIfcBuildOptions opts;
+    opts.outputPath = tmp.filePath(QStringLiteral("nomep.ifc"));
+    opts.includeMep = false;
+    AiIfcBuildResult res;
+    QVERIFY(AiIfcBuilder::buildFromBuildingIr(ir, opts, res));
+    QCOMPARE(res.flowSegmentCount + res.flowTerminalCount + res.systemCount, 0);
+}
+
+void tst_AiTwin::testS605MepInputErrorsAndForeignIfc()
+{
+    const auto parse = [](const QJsonObject &segment, AiBuildingIr &ir) {
+        QJsonObject twin = s605Twin();
+        QJsonObject mep = s605Mep();
+        mep.insert(QStringLiteral("segments"), QJsonArray{segment});
+        twin.insert(QStringLiteral("mep"), mep);
+        QString err;
+        return AiBuildingIr::fromJson(twin, ir, &err) ? QString() : err;
+    };
+    const QString id = QStringLiteral("X1"), sys = QStringLiteral("K1");
+    AiBuildingIr ir;
+    QVERIFY(parse(s605Segment(id, sys, {0, 0}, {1000, 0, 0}, 50), ir).contains(QStringLiteral("start_mm")));
+    QVERIFY(parse(s605Segment(id, sys, {0, 0, 0}, {1000, 0, 0}, 50, 100, 100), ir).contains(QStringLiteral("оба варианта")));
+    QJsonObject bad = s605Segment(id, sys, {0, 0, 0}, {1000, 0, 0}, 50);
+    bad.insert(QStringLiteral("kind"), QStringLiteral("rope"));
+    QVERIFY(parse(bad, ir).contains(QStringLiteral("rope")));
+
+    const auto codes = [&](const QJsonObject &segment) {
+        AiBuildingIr model;
+        QStringList out;
+        if (!parse(segment, model).isEmpty()) return QStringList{QStringLiteral("parse")};
+        for (const AiIrValidationIssue &i : model.validate().errors) out << i.code;
+        return out;
+    };
+    QCOMPARE(codes(s605Segment(id, sys, {0, 0, 0}, {1000, 0, 0}, 50)), QStringList());
+    QVERIFY(codes(s605Segment(id, QStringLiteral("Z9"), {0, 0, 0}, {1000, 0, 0}, 50)).contains(QStringLiteral("invalid_system_ref")));
+    QVERIFY(codes(s605Segment(id, sys, {0, 0, 0}, {0, 0, 0}, 50)).contains(QStringLiteral("zero_length_segment")));
+    QVERIFY(codes(s605Segment(id, sys, {0, 0, 0}, {1000, 0, 0}, 0, 200, 0)).contains(QStringLiteral("invalid_mep_section")));
+    QVERIFY(codes(s605Segment(QStringLiteral("L1_S"), sys, {0, 0, 0}, {1000, 0, 0}, 50)).contains(QStringLiteral("duplicate_id")));
+
+    // Чужой IFC: IfcDistributionSystem, количества в единицах проекта (см) и без явной единицы.
+    QTemporaryDir tmp;
+    const QString path = tmp.filePath(QStringLiteral("foreign.ifc"));
+    QFile f(path);
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','',(''),(''),'','','');\n"
+            "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
+            "#1=IFCSIUNIT(*,.LENGTHUNIT.,.CENTI.,.METRE.);\n"
+            "#10=IFCPIPESEGMENT('0000000000000000000001',$,'Pipe',$,$,$,$,'T1',$);\n"
+            "#11=IFCDISTRIBUTIONSYSTEM('0000000000000000000002',$,'T1 Heating',$,$,$,.HEATING.);\n"
+            "#12=IFCRELASSIGNSTOGROUP('0000000000000000000003',$,$,$,(#10),$,#11);\n"
+            "#13=IFCQUANTITYLENGTH('Length',$,$,450.,$);\n"
+            "#14=IFCELEMENTQUANTITY('0000000000000000000004',$,'Qto_PipeSegmentBaseQuantities',$,$,(#13));\n"
+            "#15=IFCRELDEFINESBYPROPERTIES('0000000000000000000005',$,$,$,(#10),#14);\n"
+            "ENDSEC;\nEND-ISO-10303-21;\n");
+    f.close();
+    const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(path);
+    QVERIFY(idx.isOk());
+    QCOMPARE(idx.elements().size(), 1);
+    QVERIFY(idx.diagnostics().unknownClasses.isEmpty());
+    QCOMPARE(idx.elements().first().systemNames, QStringList{QStringLiteral("T1 Heating")});
+    QVERIFY(std::abs(idx.elements().first().lengthM - 4.5) < 1e-9);
 }
 
 QTEST_MAIN(tst_AiTwin)
