@@ -47,7 +47,10 @@ bool isWordExt(const QString &ext) { return ext == QLatin1String("docx") || ext 
 bool isExcelExt(const QString &ext) { return ext == QLatin1String("xlsx") || ext == QLatin1String("xls") || ext == QLatin1String("csv"); }
 bool isPdfExt(const QString &ext) { return ext == QLatin1String("pdf"); }
 bool isIfcExt(const QString &ext) { return ext == QLatin1String("ifc"); }
-bool isMeshExt(const QString &ext) { return ext == QLatin1String("obj") || ext == QLatin1String("stl"); }
+bool isMeshExt(const QString &ext) {
+    return ext == QLatin1String("obj") || ext == QLatin1String("stl") ||
+           ext == QLatin1String("step") || ext == QLatin1String("stp");
+}
 bool isMdExt(const QString &ext) { return ext == QLatin1String("md") || ext == QLatin1String("markdown"); }
 
 QString iconForExt(const QString &ext)
@@ -375,7 +378,8 @@ void AiWorkspaceExplorer::applyModelFilters()
         patterns << wrapNeedle(QStringLiteral("*.pdf"));
         break;
     case CatIfc:
-        patterns << wrapNeedle(QStringLiteral("*.ifc")) << wrapNeedle(QStringLiteral("*.obj"))
+        patterns << wrapNeedle(QStringLiteral("*.ifc")) << wrapNeedle(QStringLiteral("*.step"))
+                 << wrapNeedle(QStringLiteral("*.stp")) << wrapNeedle(QStringLiteral("*.obj"))
                  << wrapNeedle(QStringLiteral("*.stl"));
         break;
     case CatAll:

@@ -8,6 +8,7 @@
 #include "AiStandaloneMainWindow.h"
 #include "AiTestFixtures.h"
 #include "AiWorkspaceExplorer.h"
+#include "engineering/AiStepExchange.h"
 
 #include <QAction>
 #include <QComboBox>
@@ -719,6 +720,25 @@ void tst_AiWorkbenchUi::testS603MeshImportObjStlJson()
     const AiAabb3d boss = scene.elements().at(1).worldBounds;
     QVERIFY(qAbs(boss.max.z - boss.min.z - 0.04) < 1e-6);
 
+    // Native ISO-10303-21 STEP AP214 assembly (Stream 3 AiStepExchange -> Stream 6 3D Viewer & Preview Pane)
+    AiParametric3dModel stepAsm;
+    QVERIFY2(AiParametric3dEngine::buildFromJson(
+        QJsonObject{{QStringLiteral("parts"), QJsonArray{
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("Flange")},
+                        {QStringLiteral("type"), QStringLiteral("cylinder")},
+                        {QStringLiteral("radius"), 40.0},
+                        {QStringLiteral("height"), 12.0},
+                        {QStringLiteral("color"), QStringLiteral("#2563eb")}}}}},
+        stepAsm, &err), qPrintable(err));
+    const QString stepPath = dir.filePath(QStringLiteral("flange_ap214.step"));
+    QVERIFY2(AiStepExchange::exportStepAp214(stepAsm, stepPath, &err), qPrintable(err));
+    QCOMPARE(AiArtifactPreviewPane::kindForFile(stepPath), AiArtifactPreviewPane::Kind::Model3d);
+    QVERIFY2(scene.loadModelFile(stepPath, &err), qPrintable(err));
+    QCOMPARE(scene.sourceKind(), AiIfc3dScene::SourceKind::Step);
+    QVERIFY(!scene.meshUnitAssumed());
+    QCOMPARE(scene.elementCount(), 1);
+    QVERIFY(qAbs(scene.bounds().max.z - scene.bounds().min.z - 0.012) < 1e-5);
+
     const QString twin = dir.filePath(QStringLiteral("project_twin.json"));
     QVERIFY(writeFile(twin, R"({"schema_version":"1.0","levels":[],"walls":[]})"));
     QVERIFY(!AiIfc3dScene::isMeshJsonFile(twin));
@@ -744,7 +764,8 @@ void tst_AiWorkbenchUi::testS603MeshImportRejectsDamagedFiles()
         {QStringLiteral("nan.obj"), "v 0 0 nan\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"},
         {QStringLiteral("empty.obj"), "# nothing\n"},
         {QStringLiteral("data.json"), "{\"a\":1}"},
-        {QStringLiteral("model.step"), "ISO-10303-21;"}};
+        {QStringLiteral("model.step"), "ISO-10303-21;"},
+        {QStringLiteral("unsupported.brep"), "BREP"}};
     for (const auto &c : bad) {
         const QString path = dir.filePath(c.first);
         QVERIFY(writeFile(path, c.second));

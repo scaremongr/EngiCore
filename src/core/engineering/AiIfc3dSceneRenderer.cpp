@@ -3,6 +3,7 @@
 #include "engineering/AiIfcModelIndex.h"
 #include "engineering/AiParametric3dEngine.h"
 #include "engineering/AiSpatialClashEngine.h"
+#include "engineering/AiStepExchange.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -1708,6 +1709,33 @@ bool AiIfc3dScene::loadModelFile(const QString &filePath, QString *errOut)
         next.m_sourceKind = SourceKind::Stl;
         next.m_schema = QStringLiteral("STL");
         ok = readStl(filePath, raw, next.m_warnings, err);
+    } else if (ext == QLatin1String("step") || ext == QLatin1String("stp")) {
+        next.m_sourceKind = SourceKind::Step;
+        AiParametric3dModel stepModel;
+        AiStepInspectSummary stepSum;
+        ok = AiStepExchange::importStep(filePath, stepModel, &stepSum, &err);
+        if (ok) {
+            next.m_schema = stepSum.schema.trimmed().isEmpty() ? QStringLiteral("STEP") : stepSum.schema.trimmed();
+            next.m_warnings.append(stepSum.warnings);
+            unit = QStringLiteral("mm");
+            for (int i = 0; i < stepModel.parts.size(); ++i) {
+                const AiParametric3dPartMesh &pm = stepModel.parts.at(i);
+                RawMesh m;
+                m.name = pm.name.trimmed().isEmpty() ? QStringLiteral("Solid_%1").arg(i + 1) : pm.name.trimmed();
+                m.material = pm.material.trimmed();
+                const QColor col(pm.colorHex.trimmed());
+                for (const auto &tri : pm.triangles) {
+                    AiFace3d face;
+                    for (int k = 0; k < 3; ++k) {
+                        const AiParametric3dVec3 &v = pm.vertices.at(tri[size_t(k)]);
+                        face.vertices.append({v.x, v.y, v.z});
+                    }
+                    m.faces.append(face);
+                    m.colors.append(col);
+                }
+                raw.append(std::move(m));
+            }
+        }
     } else if (ext == QLatin1String("json")) {
         if (!isMeshJsonFile(filePath)) {
             return fail(QStringLiteral("JSON не содержит 3D-сборки: нужен массив parts с сетками или параметрическими телами."));
@@ -1716,7 +1744,7 @@ bool AiIfc3dScene::loadModelFile(const QString &filePath, QString *errOut)
         next.m_schema = QStringLiteral("JSON");
         ok = readMeshJson(filePath, raw, unit, err);
     } else {
-        return fail(QStringLiteral("Формат .%1 не поддерживается. Доступны IFC, OBJ, STL и JSON-сборки.").arg(ext));
+        return fail(QStringLiteral("Формат .%1 не поддерживается. Доступны IFC, STEP, OBJ, STL и JSON-сборки.").arg(ext));
     }
     if (!ok) return fail(err);
 
@@ -1724,7 +1752,8 @@ bool AiIfc3dScene::loadModelFile(const QString &filePath, QString *errOut)
         unit = m_unitOverride;
     } else if (unit.isEmpty()) {
         unit = QStringLiteral("mm");
-        next.m_meshUnitAssumed = next.m_sourceKind != SourceKind::MeshJson; // the JSON format is in mm by design
+        next.m_meshUnitAssumed = (next.m_sourceKind != SourceKind::MeshJson &&
+                                  next.m_sourceKind != SourceKind::Step);
     }
     next.m_meshUnit = unit;
     next.m_filePath = QDir::cleanPath(fi.absoluteFilePath());
