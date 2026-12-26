@@ -33,7 +33,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Compute release version
         id: ver
@@ -54,12 +54,12 @@ jobs:
           Write-Host "Computed version: $v"
 
       - name: Setup .NET 8 SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '8.0.x'
 
       - name: Setup MSBuild (.NET Framework 4.8)
-        uses: microsoft/setup-msbuild@v2
+        uses: microsoft/setup-msbuild@v3
 
       - name: Setup Qt 6.10.1 (MSVC 2022 x64 + qtpdf)
         uses: jurplel/install-qt-action@v4
@@ -238,28 +238,28 @@ jobs:
           }
 
       - name: Upload AiEngineer portable ZIP artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: AiEngineer-win64-portable
           path: dist/AiEngineer-*-win64-portable.zip
           if-no-files-found: error
 
       - name: Upload AiCoreCheck CLI/MCP ZIP artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: AiCoreCheck-win64-cli-mcp
           path: dist/AiCoreCheck-*-win64-cli-mcp.zip
           if-no-files-found: error
 
       - name: Upload AiCoreSDK Release ZIP artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: AiCoreSDK-win64-release
           path: dist/AiCoreSDK-*-release.zip
           if-no-files-found: error
 
       - name: Upload AiCoreSDK Debug ZIP artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: AiCoreSDK-win64-debug
           path: dist/AiCoreSDK-*-debug.zip
@@ -270,7 +270,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Compute release version
         id: ver
@@ -290,7 +290,7 @@ jobs:
           echo "Computed version: $VER"
 
       - name: Setup .NET 8 SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '8.0.x'
 
@@ -355,7 +355,7 @@ jobs:
             "$TMP_BUILD/SdkDmsHostSample" --sdk-root "$STAGE" --dwg-core "$STAGE/bin/AiDwgCore/AiDwgCore"
 
       - name: Upload AiCoreCheck Linux tarball artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: AiCoreCheck-linux-x64
           path: dist/AiCoreCheck-*-linux-x64.tar.gz
@@ -367,10 +367,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Download all built package artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: release_assets
           merge-multiple: true
@@ -384,25 +384,21 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Upload SHA256SUMS artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: SHA256SUMS
           path: release_assets/SHA256SUMS.txt
           if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_github_release == true)
+      - name: Prepare release notes
         env:
-          GH_TOKEN: ${{ github.token }}
+          INP_VER: ${{ inputs.version }}
         run: |
           set -euo pipefail
           SHORT_SHA="$(git rev-parse --short=7 HEAD)"
-          REF="${{ github.ref }}"
-          INP_VER="${{ inputs.version }}"
-          if [[ "$REF" == refs/tags/v* ]]; then
-            VER="${REF#refs/tags/v}"
-            TAG="$REF"
-            TAG="${TAG#refs/tags/}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            VER="${TAG#v}"
           elif [[ -n "$INP_VER" ]]; then
             VER="$INP_VER"
             TAG="v$VER"
@@ -410,30 +406,42 @@ jobs:
             VER="1.0.0-build.$SHORT_SHA"
             TAG="v$VER"
           fi
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
 
-          cat > /tmp/release_notes.md <<EOF
-          ## EngiCore / AiCore \`$VER\`
+          # Version-specific notes win; 1.0.0 notes are the base for its pre-release and patch builds.
+          NOTES_SRC="docs/RELEASE_NOTES_1.0.0.md"
+          if [[ -s "docs/RELEASE_NOTES_$VER.md" ]]; then
+            NOTES_SRC="docs/RELEASE_NOTES_$VER.md"
+          fi
+          test -s "$NOTES_SRC"
+          echo "NOTES_SRC=$NOTES_SRC" >> "$GITHUB_ENV"
 
-          ### Portable Windows Packages (zero Qt / VS / Python / .NET 8 SDK required)
-          - **\`AiEngineer-$VER-win64-portable.zip\`** — Full desktop GUI + demo pilot (\`examples/house_2f_pilot\`) + bundled \`AiDwgCore (net48)\`. Double-click \`AiEngineer.cmd\` or run \`AiEngineer.cmd --local-pilot\`.
-          - **\`AiCoreCheck-$VER-win64-cli-mcp.zip\`** — Lightweight headless CLI & MCP server (\`AiCoreCheck.cmd --mcp --workspace <dir>\`).
+          {
+            cat "$NOTES_SRC"
+            printf '\n---\n\n`%s` · commit `%s`\n\n```text\n' "$VER" "$SHORT_SHA"
+            cat release_assets/SHA256SUMS.txt
+            printf '```\n'
+          } > "$RUNNER_TEMP/release_notes.md"
+          echo "Release notes source: $NOTES_SRC"
+          cat "$RUNNER_TEMP/release_notes.md" >> "$GITHUB_STEP_SUMMARY"
 
-          ### Prebuilt Binary SDKs for Host DMS / VProject
-          - **\`AiCoreSDK-$VER-win64-msvc2022-qt6.10.1-release.zip\`** & **\`-debug.zip\`** — Headers, \`.lib\`, \`.pdb\`, \`.dll\`, \`AiDwgCore (net48)\`, \`aicore_sdk.pri\`, \`cmake/AiCoreConfig.cmake\`, and \`sdk_manifest.json\`.
-          - Consume via \`tools/fetch_aicore_sdk.ps1\` (\`aicore-sdk.json\`) or set \`AICORE_SDK_DIR=<unpacked-dir>\`.
-
-          ### Linux Headless Package
-          - **\`AiCoreCheck-$VER-linux-x64.tar.gz\`** — Headless CLI/MCP + \`AiDwgCore (net8.0)\` + installed \`libAiCore.so\`/headers/CMake config.
-
-          ### Verification
-          All archives are verified with \`SHA256SUMS.txt\` and passed isolated smoke tests + out-of-tree \`examples/sdk_dms_host_sample\`.
-          EOF
-
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_github_release == true)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ASSETS=(release_assets/*.zip release_assets/*.tar.gz release_assets/SHA256SUMS.txt "$NOTES_SRC")
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release_assets/*.zip release_assets/*.tar.gz release_assets/SHA256SUMS.txt --clobber
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            # Keep notes written by hand; fill them in only when the release has none.
+            if [[ -z "$(gh release view "$TAG" --json body --jq .body)" ]]; then
+              gh release edit "$TAG" --notes-file "$RUNNER_TEMP/release_notes.md"
+            fi
           else
-            gh release create "$TAG" release_assets/*.zip release_assets/*.tar.gz release_assets/SHA256SUMS.txt \
+            gh release create "$TAG" "${ASSETS[@]}" \
               --title "EngiCore $VER" \
-              --notes-file /tmp/release_notes.md \
-              --target "${{ github.sha }}"
+              --notes-file "$RUNNER_TEMP/release_notes.md" \
+              --target "$GITHUB_SHA"
           fi

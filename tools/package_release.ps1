@@ -200,19 +200,23 @@ foreach ($reqCrt in @('vcruntime140.dll', 'msvcp140.dll')) {
     }
 }
 
-# 4. Copy demo pilot project (GUI bundle), release docs, root launchers, START_HERE_RU.txt & VERSION.txt
+# 4. Copy demo projects (GUI bundle), release docs, QUICKSTART.md, root launchers, START_HERE_RU.txt & VERSION.txt
+$demoProjects = @('house_2f_pilot', 'mech_reducer_eskd_iso', 'mep_power_and_hvac')
 if ($IncludeGui) {
-    $pilotSrc = Join-Path $root 'examples\house_2f_pilot'
-    if (Test-Path -LiteralPath $pilotSrc) {
-        $pilotDst = Join-Path $OutDir 'examples\house_2f_pilot'
-        New-Item -Path $pilotDst -ItemType Directory -Force | Out-Null
-        $pilotRootNorm = $pilotSrc.TrimEnd('\', '/')
-        Get-ChildItem -LiteralPath $pilotSrc -Recurse -File | ForEach-Object {
-            $rel = $_.FullName.Substring($pilotRootNorm.Length + 1)
+    foreach ($demo in $demoProjects) {
+        $demoSrc = Join-Path (Join-Path $root 'examples') $demo
+        if (!(Test-Path -LiteralPath $demoSrc)) {
+            throw "Required demo project missing from repository: $demoSrc"
+        }
+        $demoDst = Join-Path (Join-Path $OutDir 'examples') $demo
+        New-Item -Path $demoDst -ItemType Directory -Force | Out-Null
+        $demoRootNorm = $demoSrc.TrimEnd('\', '/')
+        Get-ChildItem -LiteralPath $demoSrc -Recurse -File | ForEach-Object {
+            $rel = $_.FullName.Substring($demoRootNorm.Length + 1)
             if ($rel -match '(^|[\\/])(\.git|build[^\\/]*|artifacts)([\\/]|$)' -or $rel -match '\.(tmp|bak)$') {
                 return
             }
-            $dstFile = Join-Path $pilotDst $rel
+            $dstFile = Join-Path $demoDst $rel
             $dstDir = Split-Path -Parent $dstFile
             if (!(Test-Path -LiteralPath $dstDir)) { New-Item -Path $dstDir -ItemType Directory -Force | Out-Null }
             Copy-Item -LiteralPath $_.FullName -Destination $dstFile -Force
@@ -221,6 +225,7 @@ if ($IncludeGui) {
 }
 
 $docList = @(
+    'RELEASE_NOTES_1.0.0.md',
     'RELEASE_NOTES_1.0.0_PILOT.md',
     'THIRD_PARTY_LICENSES.md',
     'USER_QUICKSTART.md',
@@ -233,6 +238,9 @@ foreach ($d in $docList) {
         Copy-Item -LiteralPath $dPath -Destination (Join-Path $docsOut $d) -Force
     }
 }
+
+# Quickstart in the bundle root: first file a user opens after unpacking
+Copy-Item -LiteralPath (Join-Path $root 'docs\USER_QUICKSTART.md') -Destination (Join-Path $OutDir 'QUICKSTART.md') -Force
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
@@ -252,27 +260,44 @@ $cliLauncher = @(
 ) -join "`r`n"
 [System.IO.File]::WriteAllText((Join-Path $OutDir 'AiCoreCheck.cmd'), $cliLauncher, $utf8NoBom)
 
-$startHereLines = @(
+$startHereList = @(
     "AiEngineer / AiCoreCheck - Portable Release $Version (Windows x64)",
     "================================================================",
     "",
     "1. Автономная работа:",
     "   Этот архив НЕ требует установки Qt, Visual Studio, Python или .NET 8 SDK.",
     "   Для работы DWG-движка используется встроенный AiDwgCore ($resolvedDwgTfm).",
-    "",
-    "2. Быстрый старт (GUI):",
-    "   - Запустите AiEngineer.cmd двойным кликом.",
-    "   - Для офлайн-пилота (без сетевых отправок): AiEngineer.cmd --local-pilot",
-    "   - Демо-проект двухэтажного дома лежит в папке: examples\house_2f_pilot\",
-    "",
+    ""
+)
+if ($IncludeGui) {
+    $startHereList += @(
+        "2. Быстрый старт (GUI):",
+        "   - Запустите AiEngineer.cmd двойным кликом.",
+        "   - Для работы без сети:  AiEngineer.cmd --local-pilot",
+        "   - Демо-проекты с готовыми запросами (README.md в каждой папке):",
+        "       examples\house_2f_pilot\          двухэтажный дом",
+        "       examples\mech_reducer_eskd_iso\   привод с редуктором, ЕСКД и ISO",
+        "       examples\mep_power_and_hvac\      электроснабжение и вентиляция",
+        ""
+    )
+} else {
+    $startHereList += @(
+        "2. Приложение с окном:",
+        "   В этом архиве только консольная программа. Приложение AiEngineer",
+        "   и демо-проекты входят в архив AiEngineer-*-win64-portable.zip.",
+        ""
+    )
+}
+$startHereList += @(
     "3. Быстрый старт (CLI и MCP-сервер для агентов):",
     "   - Проверка версии:      AiCoreCheck.cmd --version",
     "   - Сверка комплекта:     AiCoreCheck.cmd --input manifest.json --out out_dir",
     "   - Запуск MCP (stdio):   AiCoreCheck.cmd --mcp --workspace <папка>",
     "",
     "4. Подробная инструкция:",
-    "   docs\USER_QUICKSTART.md"
-) -join "`r`n"
+    "   QUICKSTART.md"
+)
+$startHereLines = $startHereList -join "`r`n"
 [System.IO.File]::WriteAllText((Join-Path $OutDir 'START_HERE_RU.txt'), $startHereLines, $utf8NoBom)
 
 $gitRev = ''
@@ -358,10 +383,25 @@ if ($SmokeTestBundle) {
                 throw "SHA-256 mismatch for $($mEntry.path): expected $($mEntry.sha256), got $actualHash"
             }
         }
-        foreach ($reqRel in @('bin/AiCoreCheck.exe', 'bin/AiDwgCore/AiDwgCore.exe', 'bin/tls/qschannelbackend.dll', 'bin/sqldrivers/qsqlite.dll', 'bin/imageformats/qjpeg.dll', 'START_HERE_RU.txt', 'VERSION.txt')) {
+        $requiredEntries = @('bin/AiCoreCheck.exe', 'bin/AiDwgCore/AiDwgCore.exe', 'bin/tls/qschannelbackend.dll', 'bin/sqldrivers/qsqlite.dll', 'bin/imageformats/qjpeg.dll', 'START_HERE_RU.txt', 'VERSION.txt', 'QUICKSTART.md', 'docs/RELEASE_NOTES_1.0.0.md')
+        if ($IncludeGui) {
+            $requiredEntries += @(
+                'examples/house_2f_pilot/README.md',
+                'examples/house_2f_pilot/00_Brief/project_twin.example.json',
+                'examples/mech_reducer_eskd_iso/README.md',
+                'examples/mech_reducer_eskd_iso/project_twin.json',
+                'examples/mech_reducer_eskd_iso/01_Model/drive_unit_reference.step',
+                'examples/mep_power_and_hvac/README.md',
+                'examples/mep_power_and_hvac/01_Data/electrical_loads.json'
+            )
+        }
+        foreach ($reqRel in $requiredEntries) {
             if ($null -eq ($manifestData.files | Where-Object { $_.path -eq $reqRel } | Select-Object -First 1)) {
                 throw "Missing required payload entry in manifest_sha256.json: $reqRel"
             }
+        }
+        if ($null -ne ($manifestData.files | Where-Object { $_.path -like 'examples/sdk_dms_host_sample/*' } | Select-Object -First 1)) {
+            throw 'SDK developer sample examples/sdk_dms_host_sample must not ship in the end-user bundle.'
         }
 
         # Check 2: In-process runtime capabilities probe (TLS/Schannel, QSQLITE+FTS5, JPEG encode) under stripped PATH

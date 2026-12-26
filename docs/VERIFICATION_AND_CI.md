@@ -1,6 +1,72 @@
-# Проверка границ, CI-контроль и критерии завершения этапа A (`A09`)
+# Проверки, CI и выпуск
 
-Документ описывает воспроизводимую команду проверки для чистой Windows-машины и Windows CI, формат машинно-читаемого отчёта `summary.json`, а также границы готовности на выходе из этапа A (**A01–A09**).
+Какую проверку запускать локально, что делает CI и как выпускаются архивы.
+
+## Что запускать
+
+| Ситуация | Команда |
+|---|---|
+| Правка в `dwg_core`, Linux | `bash ./tools/verify_linux.sh --cad` |
+| Правка в C++, Linux | `bash ./tools/verify_linux.sh --target AiCoreTests --test AiCoreTests:<слот>` |
+| Правка в `dwg_core`, Windows | `verify.ps1 -Mode Cad` |
+| Правка в C++, Windows | `cmake --build build_cmake --config Release --target <цель>`, затем нужный тест |
+| Перед слиянием, Linux | `bash ./tools/verify_linux.sh --all` |
+| Перед релизом, Windows | `verify.ps1 -Mode All` |
+
+После каждой правки достаточно точечной проверки. Полный прогон нужен перед слиянием и релизом.
+
+## Linux: `tools/verify_linux.sh`
+
+Нужны Qt 6 с модулем Qt PDF, .NET 8 SDK, CMake и Ninja. Список пакетов есть в [release.yml](../.github/workflows/release.yml).
+
+| Параметр | Что делает |
+|---|---|
+| `--fast` | Сборка изменений, self-test CAD и выбранные тесты. Режим по умолчанию |
+| `--cad` | Только `dwg_core` на .NET 8 |
+| `--all` | Полная сборка, все наборы QTest, дымовой запуск и ctest |
+| `--headless` | Дополнительно проверяет ядро без UI |
+| `--sdk-sample` | Устанавливает SDK во временную папку и собирает с ним `examples/sdk_dms_host_sample` |
+| `--target <имя>`, `--test <набор[:слот]>` | Что собрать и запустить в `--fast`. Можно повторять |
+| `--no-cad` | Пропускает `dwg_core` в `--fast` |
+| `--no-ctest` | Не повторяет через ctest уже пройденные наборы |
+| `--clean` | Удаляет папку сборки перед началом |
+
+Сборка лежит в `build_linux`, журналы в `artifacts/verify`.
+
+## GitHub Actions
+
+**[EngiCore Windows CI](../.github/workflows/ci-windows.yml)** запускается при push в `main`, `feat/**`, `goal/**` и для PR в `main`:
+
+| Задача | Что проверяет |
+|---|---|
+| Linux .NET 8 CAD Self-Test | Самопроверка `AiDwgCore` на Linux |
+| Linux C++ / Qt6 & CAD Verification | `verify_linux.sh --all --no-ctest` |
+| Hygiene & C# CAD Self-Test | Секреты и большие файлы в репозитории, `AiDwgCore` на .NET 8 и .NET Framework 4.8 |
+| Full C++ / Qt 6.10 & CAD Verification | `verify.ps1 -Mode All`, архив SDK и сборка эмулятора СЭД по нему |
+
+**[EngiCore Release & Artifacts](../.github/workflows/release.yml)** запускается при push в `main`, по тегу `v*.*.*` и вручную:
+
+| Задача | Результат |
+|---|---|
+| Windows Portable, CLI/MCP & Split SDK Packages | Архивы приложения, CLI и SDK. Каждый проходит проверку в изолированном окружении |
+| Linux Headless CLI/MCP & SDK Package | Архив для Linux |
+| Checksums & Optional GitHub Release | `SHA256SUMS.txt`, текст выпуска и, если нужно, GitHub Release |
+
+Проверка архива приложения убеждается, что в нём есть `QUICKSTART.md`, описание выпуска и три демо-проекта, а примера для разработчиков SDK нет.
+
+## Как выпустить версию
+
+1. Дождитесь зелёных прогонов обоих workflow на `main`.
+2. Подготовьте `docs/RELEASE_NOTES_<версия>.md`. Если файла нет, возьмётся `docs/RELEASE_NOTES_1.0.0.md`.
+3. Отправьте тег `v<версия>` или запустите workflow вручную с `publish_github_release: true`.
+
+Описание выпуска станет текстом релиза и приложится к нему файлом. Если релиз с этим тегом уже есть, workflow обновит вложения, а написанный вручную текст не тронет.
+
+---
+
+# Подробности Windows-проверки и критерии этапа A (`A09`)
+
+Раздел описывает `verify.ps1`, формат `summary.json` и границы готовности этапа A (**A01–A09**). Матрица R01–R18 ниже отражает состояние на выходе из этапа A.
 
 ## 1. Единая команда сборки и проверки
 

@@ -1,0 +1,33 @@
+{
+  "project": "МСТ-24",
+  "system": "П1",
+  "shape": "round",
+  "max_velocity_ms": 6,
+  "roughness_mm": 0.1,
+  "air_temp_c": 20,
+  "ahu_internal_loss_pa": 250,
+  "pressure_reserve_pct": 10,
+  "critical_path": [
+    {
+      "id": "У1",
+      "name": "Магистраль от П1",
+      "Q_m3h": 2400,
+      "L_m": 8,
+      "zeta_local": 1.2
+    },
+    {
+      "id": "У2",
+      "name": "Магистраль, мастерская",
+      "Q_m3h": 1600,
+      "L_m": 6,
+      "zeta_local": 0.8
+    },
+    {
+      "id": "У3",
+      "name": "Ветвь к дальнему диффузору",
+      "Q_m3h": 800,
+      "L_m": 10,
+      "zeta_local": 2.5
+    }
+  ]
+}

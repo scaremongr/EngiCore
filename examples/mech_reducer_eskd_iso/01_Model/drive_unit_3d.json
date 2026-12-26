@@ -1,0 +1,132 @@
+{
+  "mode": "build_parametric",
+  "name": "drive_unit_reference",
+  "project_code": "ФПУ-01.00.000",
+  "standards_profile": "RU_GOST",
+  "export_step": true,
+  "export_stl": false,
+  "export_dwg": false,
+  "render_views": [],
+  "parts": [
+    {
+      "name": "Корпус",
+      "material": "СЧ20",
+      "color": "#6C7A86",
+      "type": "subtract",
+      "base": {
+        "type": "box",
+        "size": [
+          240,
+          160,
+          140
+        ],
+        "translate": [
+          0,
+          -80,
+          -70
+        ]
+      },
+      "tool": {
+        "type": "cylinder",
+        "radius": 40,
+        "height": 260,
+        "segments": 24,
+        "rotate_deg": [
+          0,
+          90,
+          0
+        ],
+        "translate": [
+          -10,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "name": "Фланец",
+      "material": "Сталь 45",
+      "color": "#5C7694",
+      "type": "subtract",
+      "base": {
+        "type": "cylinder",
+        "radius": 70,
+        "height": 24,
+        "segments": 24
+      },
+      "tool": {
+        "type": "cylinder",
+        "radius": 21,
+        "height": 44,
+        "segments": 24,
+        "translate": [
+          0,
+          0,
+          -10
+        ]
+      },
+      "rotate_deg": [
+        0,
+        90,
+        0
+      ],
+      "translate": [
+        -24,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "Вал выходной",
+      "material": "40Х",
+      "color": "#C5D2DE",
+      "type": "cylinder",
+      "radius": 20,
+      "height": 420,
+      "segments": 24,
+      "rotate_deg": [
+        0,
+        90,
+        0
+      ],
+      "translate": [
+        -90,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "Крышка сквозная",
+      "material": "Сталь 45",
+      "color": "#7A8FA6",
+      "type": "subtract",
+      "base": {
+        "type": "cylinder",
+        "radius": 70,
+        "height": 20,
+        "segments": 24
+      },
+      "tool": {
+        "type": "cylinder",
+        "radius": 21,
+        "height": 40,
+        "segments": 24,
+        "translate": [
+          0,
+          0,
+          -10
+        ]
+      },
+      "rotate_deg": [
+        0,
+        90,
+        0
+      ],
+      "translate": [
+        240,
+        0,
+        0
+      ]
+    }
+  ]
+}

@@ -1,0 +1,81 @@
+{
+  "project": "МСТ-24",
+  "panel": "ЩС-1",
+  "system": "TN-S, 400/230 В, 50 Гц",
+  "source": {
+    "transformer_kva": 400,
+    "uk_pct": 4.5
+  },
+  "feeder": {
+    "from": "ВРУ",
+    "to": "ЩС-1",
+    "length_m": 60,
+    "section_mm2": 16,
+    "material": "cu"
+  },
+  "panel_simultaneity": 0.75,
+  "max_voltage_drop_pct": 5,
+  "mcb_curve": "C",
+  "groups": [
+    {
+      "name": "Гр.1",
+      "consumer": "Приточная установка П1",
+      "P_kw": 5.5,
+      "cos_phi": 0.83,
+      "phases": 3,
+      "L_m": 30,
+      "S_mm2": 2.5,
+      "material": "cu"
+    },
+    {
+      "name": "Гр.2",
+      "consumer": "Токарный станок",
+      "P_kw": 11,
+      "cos_phi": 0.85,
+      "phases": 3,
+      "L_m": 25,
+      "S_mm2": 4,
+      "material": "cu"
+    },
+    {
+      "name": "Гр.3",
+      "consumer": "Компрессор",
+      "P_kw": 7.5,
+      "cos_phi": 0.85,
+      "phases": 3,
+      "L_m": 35,
+      "S_mm2": 2.5,
+      "material": "cu"
+    },
+    {
+      "name": "Гр.4",
+      "consumer": "Освещение мастерской",
+      "P_kw": 1.8,
+      "cos_phi": 0.95,
+      "phases": 1,
+      "L_m": 45,
+      "S_mm2": 1.5,
+      "material": "cu"
+    },
+    {
+      "name": "Гр.5",
+      "consumer": "Розетки офиса",
+      "P_kw": 3.5,
+      "cos_phi": 0.95,
+      "phases": 1,
+      "L_m": 30,
+      "S_mm2": 2.5,
+      "material": "cu"
+    },
+    {
+      "name": "Гр.6",
+      "consumer": "Тепловая завеса",
+      "P_kw": 9,
+      "cos_phi": 1.0,
+      "phases": 3,
+      "L_m": 20,
+      "S_mm2": 1.5,
+      "material": "cu"
+    }
+  ]
+}
