@@ -10,6 +10,9 @@
 #include "AiToolAccessPolicy.h"
 #include "AiToolCancellation.h"
 #include "documents/AiNativeOfficeRenderer.h"
+#include "documents/AiPdfDocumentReader.h"
+#include "documents/AiPdfVisualDiffEngine.h"
+#include "engineering/AiIfc3dSceneRenderer.h"
 
 #include <QApplication>
 #include <QBuffer>
@@ -103,6 +106,162 @@ QString techSpecStatusText(int s)
         QStringLiteral("Направлено повторно")
     };
     return (s >= 0 && s < kSt.size()) ? kSt.at(s) : QString::number(s);
+}
+
+bool is3dModelExtension(const QString &extLower)
+{
+    return extLower == QLatin1String("ifc") ||
+           extLower == QLatin1String("step") ||
+           extLower == QLatin1String("stp") ||
+           extLower == QLatin1String("stl") ||
+           extLower == QLatin1String("obj");
+}
+
+QImage decodeRedlineDataUrl(const QString &dataUrl)
+{
+    const int comma = dataUrl.indexOf(QLatin1Char(','));
+    if (comma < 0) return {};
+    const QByteArray raw = QByteArray::fromBase64(dataUrl.mid(comma + 1).toLatin1());
+    if (raw.isEmpty()) return {};
+    QImage img;
+    img.loadFromData(raw, "PNG");
+    return img;
+}
+
+QString resolveBeforeLocalFileForAction(const AiStagedAction &action)
+{
+    const QString afterFp = action.previewFilePath.trimmed();
+    const QString cleanAfter = afterFp.isEmpty() ? QString() : QDir::cleanPath(QFileInfo(afterFp).absoluteFilePath());
+    for (const char *k : {"_overlay_target_path", "target_path", "file_path", "output_path", "old_file_path", "before_file_path"}) {
+        const QString cand = action.arguments.value(QLatin1String(k)).toString().trimmed();
+        if (cand.isEmpty() || !QFileInfo::exists(cand) || !QFileInfo(cand).isFile()) continue;
+        const QString cleanCand = QDir::cleanPath(QFileInfo(cand).absoluteFilePath());
+        if (cleanAfter.isEmpty() || cleanCand.compare(cleanAfter, Qt::CaseInsensitive) != 0) {
+            return cleanCand;
+        }
+    }
+    return {};
+}
+
+struct Plan3dDeltaInfo {
+    bool valid = false;
+    bool hasBefore = false;
+    int oldBodies = 0;
+    int newBodies = 0;
+    double oldDx = 0.0, oldDy = 0.0, oldDz = 0.0; // metres
+    double newDx = 0.0, newDy = 0.0, newDz = 0.0; // metres
+    bool displayInMm = true;
+    QStringList addedNames;
+    QStringList removedNames;
+    QString compactSummary;
+};
+
+QString format3dSizeTriplet(double dxM, double dyM, double dzM, bool inMm)
+{
+    const double mult = inMm ? 1000.0 : 1.0;
+    const int prec = inMm ? 1 : 3;
+    const QString unit = inMm ? QStringLiteral("мм") : QStringLiteral("м");
+    return QStringLiteral("%1 × %2 × %3 %4")
+        .arg(QString::number(dxM * mult, 'f', prec),
+             QString::number(dyM * mult, 'f', prec),
+             QString::number(dzM * mult, 'f', prec),
+             unit);
+}
+
+QString format3dDeltaTriplet(double ddxM, double ddyM, double ddzM, bool inMm)
+{
+    const double mult = inMm ? 1000.0 : 1.0;
+    const int prec = inMm ? 1 : 3;
+    const QString unit = inMm ? QStringLiteral("мм") : QStringLiteral("м");
+    auto fmtSigned = [mult, prec](double v) {
+        const double s = v * mult;
+        const QString sign = (s > 1e-6) ? QStringLiteral("+") : QString();
+        return sign + QString::number(s, 'f', prec);
+    };
+    return QStringLiteral("ΔX %1 × ΔY %2 × ΔZ %3 %4")
+        .arg(fmtSigned(ddxM), fmtSigned(ddyM), fmtSigned(ddzM), unit);
+}
+
+Plan3dDeltaInfo computePlan3dDelta(const AiIfc3dScene &beforeScene,
+                                   bool hasBefore,
+                                   const AiIfc3dScene &afterScene)
+{
+    Plan3dDeltaInfo info;
+    if (!afterScene.isValid()) return info;
+    info.valid = true;
+    info.hasBefore = hasBefore && beforeScene.isValid();
+    info.oldBodies = info.hasBefore ? beforeScene.elementCount() : 0;
+    info.newBodies = afterScene.elementCount();
+
+    const AiAabb3d nb = afterScene.bounds();
+    if (nb.valid) {
+        info.newDx = qMax(0.0, nb.max.x - nb.min.x);
+        info.newDy = qMax(0.0, nb.max.y - nb.min.y);
+        info.newDz = qMax(0.0, nb.max.z - nb.min.z);
+    }
+    if (info.hasBefore) {
+        const AiAabb3d ob = beforeScene.bounds();
+        if (ob.valid) {
+            info.oldDx = qMax(0.0, ob.max.x - ob.min.x);
+            info.oldDy = qMax(0.0, ob.max.y - ob.min.y);
+            info.oldDz = qMax(0.0, ob.max.z - ob.min.z);
+        }
+    }
+    const double maxDimM = qMax(qMax(info.newDx, info.newDy),
+                                qMax(info.newDz, qMax(info.oldDx, qMax(info.oldDy, info.oldDz))));
+    info.displayInMm = (afterScene.isMeshModel() || maxDimM < 10.0);
+
+    auto elementDisplayName = [](const AiIfc3dElementSummary &el, int idx) -> QString {
+        QString n = el.name.trimmed();
+        if (n.isEmpty()) n = el.ifcClass.trimmed();
+        if (n.isEmpty()) n = el.globalId.trimmed();
+        if (n.isEmpty()) n = QStringLiteral("Тело #%1").arg(idx + 1);
+        return n;
+    };
+
+    QMap<QString, int> oldCounts;
+    QMap<QString, int> newCounts;
+    if (info.hasBefore) {
+        const auto &bEls = beforeScene.elements();
+        for (int i = 0; i < bEls.size(); ++i) {
+            oldCounts[elementDisplayName(bEls.at(i), i)] += 1;
+        }
+    }
+    const auto &aEls = afterScene.elements();
+    for (int i = 0; i < aEls.size(); ++i) {
+        newCounts[elementDisplayName(aEls.at(i), i)] += 1;
+    }
+
+    for (auto it = newCounts.cbegin(); it != newCounts.cend(); ++it) {
+        const int diff = it.value() - oldCounts.value(it.key(), 0);
+        if (diff > 0) {
+            info.addedNames.append(diff > 1 ? QStringLiteral("%1 (×%2)").arg(it.key()).arg(diff) : it.key());
+        }
+    }
+    for (auto it = oldCounts.cbegin(); it != oldCounts.cend(); ++it) {
+        const int diff = it.value() - newCounts.value(it.key(), 0);
+        if (diff > 0) {
+            info.removedNames.append(diff > 1 ? QStringLiteral("%1 (×%2)").arg(it.key()).arg(diff) : it.key());
+        }
+    }
+
+    QStringList parts;
+    if (info.hasBefore) {
+        parts << QStringLiteral("3D Было → Стало: тел %1 → %2").arg(info.oldBodies).arg(info.newBodies);
+        parts << format3dDeltaTriplet(info.newDx - info.oldDx, info.newDy - info.oldDy, info.newDz - info.oldDz, info.displayInMm);
+        if (!info.addedNames.isEmpty()) {
+            parts << QStringLiteral("+добавлено: %1").arg(info.addedNames.mid(0, 6).join(QStringLiteral(", ")));
+        }
+        if (!info.removedNames.isEmpty()) {
+            parts << QStringLiteral("−удалено: %1").arg(info.removedNames.mid(0, 6).join(QStringLiteral(", ")));
+        }
+    } else {
+        parts << QStringLiteral("3D модель: тел %1 · габариты %2")
+                     .arg(info.newBodies)
+                     .arg(format3dSizeTriplet(info.newDx, info.newDy, info.newDz, info.displayInMm));
+    }
+    info.compactSummary = parts.join(QStringLiteral(" | "));
+    return info;
 }
 
 } // namespace
@@ -240,6 +399,121 @@ QList<AiDiffRow> AiPlanReviewDialog::buildDiffRows(const AiStagedAction &action)
                 compareField(QStringLiteral("Twin · %1").arg(k), summarizeVal(ov), summarizeVal(nv));
             }
             if (!rows.isEmpty()) return rows;
+        }
+    }
+
+    // 0c. W5-3-04: Structured "Before -> After" summary for staged PDF documents (changed pages & changedRegions)
+    {
+        const QString afterFp = action.previewFilePath.trimmed();
+        const QString ext = QFileInfo(afterFp).suffix().toLower();
+        if (!afterFp.isEmpty() && QFileInfo::exists(afterFp) && ext == QLatin1String("pdf")) {
+            const QString beforePdf = resolveBeforeLocalFileForAction(action);
+            if (!beforePdf.isEmpty()) {
+                AiPdfDiffRequest dReq;
+                dReq.oldPdfPath = beforePdf;
+                dReq.newPdfPath = afterFp;
+                dReq.includeImages = false;
+                dReq.renderDpi = 85;
+                AiPdfDiffResult dRes;
+                if (AiPdfVisualDiffEngine::comparePdf(dReq, dRes) && dRes.ok) {
+                    addRow(QStringLiteral("PDF · Страниц"),
+                           QString::number(dRes.oldPageCount),
+                           QString::number(dRes.newPageCount),
+                           dRes.oldPageCount == dRes.newPageCount ? AiDiffRow::Kind::Info : AiDiffRow::Kind::Changed);
+                    int changedPages = 0;
+                    int totalRegions = 0;
+                    for (const AiPdfPageDiff &pd : dRes.pages) {
+                        if (pd.status != QLatin1String("unchanged")) {
+                            ++changedPages;
+                            totalRegions += pd.regionsTotal > 0 ? pd.regionsTotal : pd.regions.size();
+                        }
+                    }
+                    addRow(QStringLiteral("PDF · Изменённых листов"),
+                           QStringLiteral("—"),
+                           dRes.identical ? QStringLiteral("0 (идентично)") : QString::number(changedPages),
+                           dRes.identical ? AiDiffRow::Kind::Info : AiDiffRow::Kind::Changed);
+                    addRow(QStringLiteral("PDF · Изменённых областей (changedRegions)"),
+                           QStringLiteral("0"),
+                           QString::number(totalRegions),
+                           totalRegions > 0 ? AiDiffRow::Kind::Changed : AiDiffRow::Kind::Info);
+                    int shown = 0;
+                    for (const AiPdfPageDiff &pd : dRes.pages) {
+                        if (pd.status == QLatin1String("unchanged") || shown++ >= 12) continue;
+                        const QString sheetTag = QStringLiteral("PDF · Лист %1 → %2")
+                                                     .arg(pd.oldPage > 0 ? QString::number(pd.oldPage) : QStringLiteral("—"),
+                                                          pd.newPage > 0 ? QString::number(pd.newPage) : QStringLiteral("—"));
+                        const QString newDesc = QStringLiteral("%1 · обл.: %2 · Δ %3%%4")
+                                                    .arg(pd.status)
+                                                    .arg(pd.regions.size())
+                                                    .arg(QString::number(pd.changedPixelRatio * 100.0, 'f', 2),
+                                                         pd.sheetCode.isEmpty() ? QString() : QStringLiteral(" · ") + pd.sheetCode);
+                        const AiDiffRow::Kind rk = (pd.status == QLatin1String("added"))
+                            ? AiDiffRow::Kind::Added
+                            : ((pd.status == QLatin1String("removed")) ? AiDiffRow::Kind::Removed : AiDiffRow::Kind::Changed);
+                        addRow(sheetTag,
+                               pd.oldPage > 0 ? QStringLiteral("Стр. %1").arg(pd.oldPage) : QStringLiteral("(отсутствовал)"),
+                               newDesc, rk);
+                    }
+                    if (!rows.isEmpty()) return rows;
+                }
+            }
+        }
+    }
+
+    // 0d. W5-3-04: Structured "Before -> After" component & bounds delta table for 3D models (.ifc/.step/.stp/.stl/.obj)
+    {
+        const QString afterFp = action.previewFilePath.trimmed();
+        const QString ext = QFileInfo(afterFp).suffix().toLower();
+        if (!afterFp.isEmpty() && QFileInfo::exists(afterFp) && is3dModelExtension(ext)) {
+            AiIfc3dScene afterScene;
+            if (afterScene.loadModelFile(afterFp)) {
+                const QString beforeFp = resolveBeforeLocalFileForAction(action);
+                AiIfc3dScene beforeScene;
+                const bool hasBefore = !beforeFp.isEmpty() && beforeScene.loadModelFile(beforeFp);
+                const Plan3dDeltaInfo delta = computePlan3dDelta(beforeScene, hasBefore, afterScene);
+                if (delta.valid) {
+                    addRow(QStringLiteral("3D · Тел / компонентов"),
+                           delta.hasBefore ? QString::number(delta.oldBodies) : QStringLiteral("—"),
+                           QString::number(delta.newBodies),
+                           !delta.hasBefore ? AiDiffRow::Kind::Added
+                                            : (delta.oldBodies == delta.newBodies ? AiDiffRow::Kind::Info : AiDiffRow::Kind::Changed));
+                    const QString oldSizeStr = delta.hasBefore
+                        ? format3dSizeTriplet(delta.oldDx, delta.oldDy, delta.oldDz, delta.displayInMm)
+                        : QStringLiteral("—");
+                    const QString newSizeStr = format3dSizeTriplet(delta.newDx, delta.newDy, delta.newDz, delta.displayInMm);
+                    const bool dimsChanged = delta.hasBefore &&
+                        (qAbs(delta.newDx - delta.oldDx) > 1e-5 ||
+                         qAbs(delta.newDy - delta.oldDy) > 1e-5 ||
+                         qAbs(delta.newDz - delta.oldDz) > 1e-5);
+                    addRow(QStringLiteral("3D · Габариты (X × Y × Z)"),
+                           oldSizeStr,
+                           newSizeStr,
+                           !delta.hasBefore ? AiDiffRow::Kind::Added
+                                            : (dimsChanged ? AiDiffRow::Kind::Changed : AiDiffRow::Kind::Info));
+                    if (delta.hasBefore) {
+                        addRow(QStringLiteral("3D · Дельта габаритов (ΔX × ΔY × ΔZ)"),
+                               QStringLiteral("0"),
+                               format3dDeltaTriplet(delta.newDx - delta.oldDx,
+                                                    delta.newDy - delta.oldDy,
+                                                    delta.newDz - delta.oldDz,
+                                                    delta.displayInMm),
+                               dimsChanged ? AiDiffRow::Kind::Changed : AiDiffRow::Kind::Info);
+                    }
+                    if (!delta.addedNames.isEmpty()) {
+                        addRow(QStringLiteral("3D · Добавленные компоненты"),
+                               QStringLiteral("—"),
+                               delta.addedNames.join(QStringLiteral(", ")),
+                               AiDiffRow::Kind::Added);
+                    }
+                    if (!delta.removedNames.isEmpty()) {
+                        addRow(QStringLiteral("3D · Удалённые компоненты"),
+                               delta.removedNames.join(QStringLiteral(", ")),
+                               QStringLiteral("(удалено)"),
+                               AiDiffRow::Kind::Removed);
+                    }
+                    if (!rows.isEmpty()) return rows;
+                }
+            }
         }
     }
 
@@ -978,20 +1252,32 @@ public:
         setMinimumSize(320, 220);
     }
 
-    void setSheets(const QString &beforePath, const QString &afterPath)
+    void setSheets(const QString &beforePath,
+                   const QString &afterPath,
+                   const QString &customOverlayPath = QString())
     {
-        const bool sameFiles = (mBeforePath == beforePath && mAfterPath == afterPath && !mAfterPix.isNull());
+        const bool sameFiles = (mBeforePath == beforePath &&
+                                mAfterPath == afterPath &&
+                                mCustomOverlayPath == customOverlayPath &&
+                                !mAfterPix.isNull());
         mBeforePath = beforePath;
         mAfterPath = afterPath;
+        mCustomOverlayPath = customOverlayPath;
         mShowingBeforeBlink = false;
 
         if (!sameFiles) {
             mAfterImg = afterPath.isEmpty() ? QImage() : QImage(afterPath);
             mBeforeImg = beforePath.isEmpty() ? QImage() : QImage(beforePath);
+            mCustomOverlayImg = customOverlayPath.isEmpty() ? QImage() : QImage(customOverlayPath);
             mAfterPix = mAfterImg.isNull() ? QPixmap() : QPixmap::fromImage(mAfterImg);
             mBeforePix = mBeforeImg.isNull() ? QPixmap() : QPixmap::fromImage(mBeforeImg);
-            mDiffPix = QPixmap();
-            mDiffComputed = false;
+            if (!mCustomOverlayImg.isNull()) {
+                mDiffPix = QPixmap::fromImage(mCustomOverlayImg);
+                mDiffComputed = true;
+            } else {
+                mDiffPix = QPixmap();
+                mDiffComputed = false;
+            }
 
             if (mBeforePix.isNull() && mMode != Mode::SingleAfter) {
                 mMode = Mode::SingleAfter;
@@ -1006,6 +1292,13 @@ public:
 
     bool hasBeforeSheet() const { return !mBeforePix.isNull(); }
     bool hasAfterSheet() const { return !mAfterPix.isNull(); }
+    QImage beforeImage() const { return mBeforeImg; }
+    QImage afterImage() const { return mAfterImg; }
+    QImage overlayImage() const
+    {
+        if (!mCustomOverlayImg.isNull()) return mCustomOverlayImg;
+        return mDiffPix.isNull() ? QImage() : mDiffPix.toImage();
+    }
     Mode mode() const { return mMode; }
     double scale() const { return mScale; }
 
@@ -1382,8 +1675,10 @@ private:
     Mode mMode = Mode::SingleAfter;
     QString mBeforePath;
     QString mAfterPath;
+    QString mCustomOverlayPath;
     QImage mBeforeImg;
     QImage mAfterImg;
+    QImage mCustomOverlayImg;
     QPixmap mBeforePix;
     QPixmap mAfterPix;
     QPixmap mDiffPix;
@@ -2888,13 +3183,7 @@ AiPlanReviewDialog::CachedActionVisuals AiPlanReviewDialog::loadVisualsForAction
     auto renderPdfToPages = [this](const QString &pdfPath, const QString &tag) -> QList<QPair<QString, QString>> {
         QList<QPair<QString, QString>> out;
         if (!mTempDir || !mTempDir->isValid()) return out;
-#ifdef _DEBUG
-        const QString pdfDll = QStringLiteral("Qt6Pdfd");
-#else
-        const QString pdfDll = QStringLiteral("Qt6Pdf");
-#endif
-        QLibrary pdfLib(pdfDll);
-        if (!pdfLib.load()) return out;
+        if (!AiPdfDocumentReader::ensurePdfRuntime()) return out;
         QPdfDocument pdf;
         if (pdf.load(pdfPath) == QPdfDocument::Error::None && pdf.pageCount() > 0) {
             const int cnt = qMin(pdf.pageCount(), 16);
@@ -2903,7 +3192,7 @@ AiPlanReviewDialog::CachedActionVisuals AiPlanReviewDialog::loadVisualsForAction
             for (int i = 0; i < cnt; ++i) {
                 QSizeF pt = pdf.pagePointSize(i);
                 if (!pt.isValid() || pt.width() <= 0) pt = QSizeF(842.0, 595.0);
-                const double sc = 1800.0 / qMax(pt.width(), pt.height());
+                const double sc = 1500.0 / qMax(pt.width(), pt.height());
                 QImage raw = pdf.render(i, QSize(qMax(120, int(pt.width() * sc)),
                                                  qMax(120, int(pt.height() * sc))));
                 if (!raw.isNull()) {
@@ -2944,16 +3233,7 @@ AiPlanReviewDialog::CachedActionVisuals AiPlanReviewDialog::loadVisualsForAction
             const QString dbOrig = downloadDbOriginalFile(existingPlotId, fallbackExt);
             if (!dbOrig.isEmpty()) return dbOrig;
         }
-        const QString cleanAfter = QDir::cleanPath(QFileInfo(fp).absoluteFilePath());
-        for (const char *k : {"_overlay_target_path", "target_path", "file_path", "output_path"}) {
-            const QString cand = a.arguments.value(QLatin1String(k)).toString().trimmed();
-            if (cand.isEmpty() || !QFileInfo::exists(cand) || !QFileInfo(cand).isFile()) continue;
-            const QString cleanCand = QDir::cleanPath(QFileInfo(cand).absoluteFilePath());
-            if (cleanCand.compare(cleanAfter, Qt::CaseInsensitive) != 0) {
-                return cleanCand;
-            }
-        }
-        return {};
+        return resolveBeforeLocalFileForAction(a);
     };
 
     auto renderNativeOfficeToPages = [this](const QString &officePath, const QString &tag) -> QList<QPair<QString, QString>> {
@@ -2994,15 +3274,128 @@ AiPlanReviewDialog::CachedActionVisuals AiPlanReviewDialog::loadVisualsForAction
         QApplication::restoreOverrideCursor();
         vis.preferCanvas = !vis.afterPages.isEmpty();
     }
-    // ── Case B: PDF Documents / Booklets ──
+    // ── Case B: PDF Documents / Booklets (W5-3-04: Redline-Overlay + Side-by-Side Before → After) ──
     else if (hasLocalFile && ext == QLatin1String("pdf")) {
         QApplication::setOverrideCursor(Qt::WaitCursor);
-        vis.afterPages = renderPdfToPages(fp, QStringLiteral("after_") + cacheKey.left(12));
-        if (existingPlotId > 0) {
-            const QString origPdf = downloadDbOriginalFile(existingPlotId, ext);
-            if (!origPdf.isEmpty()) {
-                vis.beforePages = renderPdfToPages(origPdf, QStringLiteral("before_%1").arg(existingPlotId));
+        const QString tag = QString::number(qHash(cacheKey), 16);
+        const QString origPdf = resolveBeforeOriginalPath(ext);
+        const QList<QPair<QString, QString>> rawAfterPages = renderPdfToPages(fp, QStringLiteral("after_") + tag);
+        const QList<QPair<QString, QString>> rawBeforePages = !origPdf.isEmpty()
+            ? renderPdfToPages(origPdf, QStringLiteral("before_") + tag)
+            : QList<QPair<QString, QString>>{};
+
+        if (!origPdf.isEmpty() && mTempDir && mTempDir->isValid()) {
+            AiPdfDiffRequest dReq;
+            dReq.oldPdfPath = origPdf;
+            dReq.newPdfPath = fp;
+            dReq.outputDiffPdf = mTempDir->filePath(QStringLiteral("pdf_redline_%1.pdf").arg(tag));
+            dReq.includeImages = true;
+            dReq.maxImages = 12;
+            dReq.renderDpi = 110;
+            dReq.overwriteOutput = true;
+
+            AiPdfDiffResult dRes;
+            if (AiPdfVisualDiffEngine::comparePdf(dReq, dRes) && dRes.ok) {
+                QList<int> changedIndices;
+                int totalRegions = 0;
+                for (int i = 0; i < dRes.pages.size(); ++i) {
+                    const AiPdfPageDiff &pd = dRes.pages.at(i);
+                    if (pd.status != QLatin1String("unchanged")) {
+                        changedIndices.append(i);
+                        totalRegions += pd.regionsTotal > 0 ? pd.regionsTotal : pd.regions.size();
+                    }
+                }
+
+                // Render per-changed-sheet Redline PNGs from outputDiffPdf (1-to-1) or fallback to visionImages
+                const QString overlayDir = mTempDir->filePath(QStringLiteral("pdf_overlay_%1").arg(tag));
+                QDir().mkpath(overlayDir);
+                QHash<int, QString> overlayPathByDiffIdx;
+                if (!dRes.outputDiffPdf.isEmpty() && QFileInfo::exists(dRes.outputDiffPdf)) {
+                    const QList<QPair<QString, QString>> redlinePages =
+                        renderPdfToPages(dRes.outputDiffPdf, QStringLiteral("redline_") + tag);
+                    for (int k = 0; k < changedIndices.size() && k < redlinePages.size(); ++k) {
+                        overlayPathByDiffIdx.insert(changedIndices.at(k), redlinePages.at(k).first);
+                    }
+                }
+                if (overlayPathByDiffIdx.isEmpty() && !dRes.visionImages.isEmpty()) {
+                    QList<int> rankedOrder = changedIndices;
+                    std::stable_sort(rankedOrder.begin(), rankedOrder.end(), [&](int ia, int ib) {
+                        const auto &pa = dRes.pages.at(ia);
+                        const auto &pb = dRes.pages.at(ib);
+                        const double wa = (pa.status == QLatin1String("changed")) ? (1.0 + pa.changedPixelRatio) : 0.5;
+                        const double wb = (pb.status == QLatin1String("changed")) ? (1.0 + pb.changedPixelRatio) : 0.5;
+                        return wa > wb;
+                    });
+                    for (int k = 0; k < dRes.visionImages.size() && k < rankedOrder.size(); ++k) {
+                        const QImage img = decodeRedlineDataUrl(dRes.visionImages.at(k).toString());
+                        if (!img.isNull()) {
+                            const QString p = QDir(overlayDir).filePath(QStringLiteral("ov_%1.png").arg(k + 1));
+                            if (img.save(p, "PNG")) overlayPathByDiffIdx.insert(rankedOrder.at(k), p);
+                        }
+                    }
+                }
+
+                // Present changed sheets first (or all sheets if identical) with paired Before/After/Redline
+                const QList<int> displayOrder = !changedIndices.isEmpty() ? changedIndices : [&]() {
+                    QList<int> all;
+                    for (int i = 0; i < dRes.pages.size(); ++i) all.append(i);
+                    return all;
+                }();
+
+                for (int idx : displayOrder) {
+                    const AiPdfPageDiff &pd = dRes.pages.at(idx);
+                    const QString aPath = (pd.newPage > 0 && pd.newPage <= rawAfterPages.size())
+                        ? rawAfterPages.at(pd.newPage - 1).first
+                        : overlayPathByDiffIdx.value(idx);
+                    const QString bPath = (pd.oldPage > 0 && pd.oldPage <= rawBeforePages.size())
+                        ? rawBeforePages.at(pd.oldPage - 1).first
+                        : QString();
+                    if (aPath.isEmpty()) continue;
+
+                    const QString sheetLbl = tr("Стр. %1→%2 [%3 · обл.: %4]")
+                                                 .arg(pd.oldPage > 0 ? QString::number(pd.oldPage) : QStringLiteral("—"),
+                                                      pd.newPage > 0 ? QString::number(pd.newPage) : QStringLiteral("—"),
+                                                      pd.status)
+                                                 .arg(pd.regions.size());
+                    vis.afterPages.append({aPath, sheetLbl});
+                    vis.beforePages.append({bPath, sheetLbl});
+                    vis.overlayPages.append(overlayPathByDiffIdx.value(idx));
+
+                    QStringList regNotes;
+                    for (int rIdx = 0; rIdx < pd.regions.size() && rIdx < 6; ++rIdx) {
+                        const AiPdfDiffRegion &rg = pd.regions.at(rIdx);
+                        regNotes << QStringLiteral("#%1 [%2 %3×%4 мм]")
+                                        .arg(rg.number)
+                                        .arg(rg.kind,
+                                             QString::number(rg.rectMm.width(), 'f', 0),
+                                             QString::number(rg.rectMm.height(), 'f', 0));
+                    }
+                    const QString perSheetDiag =
+                        tr("PDF Redline · Лист %1→%2 (%3): изменённых областей (changedRegions) %4 · Δ %5%%6")
+                            .arg(pd.oldPage > 0 ? QString::number(pd.oldPage) : QStringLiteral("—"),
+                                 pd.newPage > 0 ? QString::number(pd.newPage) : QStringLiteral("—"),
+                                 pd.status)
+                            .arg(pd.regionsTotal > 0 ? pd.regionsTotal : pd.regions.size())
+                            .arg(QString::number(pd.changedPixelRatio * 100.0, 'f', 2),
+                                 regNotes.isEmpty() ? QString() : QStringLiteral(" · ") + regNotes.join(QStringLiteral(", ")));
+                    vis.sheetDiagnostics.append(perSheetDiag);
+                }
+
+                vis.visualDiagnostics = dRes.identical
+                    ? tr("PDF Было → Стало: ревизии идентичны (%1 стр.).").arg(dRes.newPageCount)
+                    : tr("PDF Redline-Diff: изменено листов %1 из %2 · всего областей (changedRegions): %3")
+                          .arg(changedIndices.size())
+                          .arg(qMax(dRes.oldPageCount, dRes.newPageCount))
+                          .arg(totalRegions);
+                if (!changedIndices.isEmpty() && !vis.overlayPages.isEmpty()) {
+                    vis.preferredCompareMode = static_cast<int>(AiPlanVisualCompareCanvas::Mode::OverlayDiff);
+                }
             }
+        }
+
+        if (vis.afterPages.isEmpty()) {
+            vis.afterPages = rawAfterPages;
+            vis.beforePages = rawBeforePages;
         }
         QApplication::restoreOverrideCursor();
         vis.preferCanvas = !vis.afterPages.isEmpty();
@@ -3015,6 +3408,68 @@ AiPlanReviewDialog::CachedActionVisuals AiPlanReviewDialog::loadVisualsForAction
                                    .arg(r.value("text_pages_count").toInt(0))
                                    .arg(r.value("scan_only_pages_count").toInt(0));
             }
+        }
+    }
+    // ── Case B2: 3D Models (.ifc / .step / .stp / .stl / .obj) — W5-3-04 Software Isometric Before → After ──
+    else if (hasLocalFile && is3dModelExtension(ext)) {
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        const QString tag = QString::number(qHash(cacheKey), 16);
+        const QString outDir = (mTempDir && mTempDir->isValid())
+            ? mTempDir->filePath(QStringLiteral("model3d_%1").arg(tag))
+            : QString();
+        if (!outDir.isEmpty()) QDir().mkpath(outDir);
+
+        AiIfc3dScene afterScene;
+        const bool afterOk = afterScene.loadModelFile(fp);
+        const QString orig3d = resolveBeforeOriginalPath(ext);
+        AiIfc3dScene beforeScene;
+        const bool beforeOk = !orig3d.isEmpty() && beforeScene.loadModelFile(orig3d);
+
+        if (afterOk && !outDir.isEmpty()) {
+            const QList<QPair<QString, QString>> views = {
+                {QStringLiteral("iso_sw"), tr("Изометрия ЮЗ (Было → Стало)")},
+                {QStringLiteral("iso_ne"), tr("Изометрия СВ (Было → Стало)")}
+            };
+            for (int vi = 0; vi < views.size(); ++vi) {
+                AiIfc3dRenderOptions ro;
+                ro.widthPx = 800;
+                ro.heightPx = 600;
+                ro.camera = AiIfc3dCamera::fromPreset(views.at(vi).first);
+                ro.darkBackground = mDarkTheme;
+                ro.showWireframeEdges = true;
+                ro.showAxesAndLegend = true;
+                ro.overlayTitle = QStringLiteral("Стало: %1").arg(fi.fileName());
+                const QImage afterImg = afterScene.render(ro);
+                if (!afterImg.isNull()) {
+                    const QString aPng = QDir(outDir).filePath(QStringLiteral("after_%1.png").arg(views.at(vi).first));
+                    if (afterImg.save(aPng, "PNG")) {
+                        vis.afterPages.append({aPng, views.at(vi).second});
+                        if (beforeOk) {
+                            AiIfc3dRenderOptions bro = ro;
+                            bro.overlayTitle = QStringLiteral("Было: %1").arg(QFileInfo(orig3d).fileName());
+                            const QImage beforeImg = beforeScene.render(bro);
+                            const QString bPng = QDir(outDir).filePath(QStringLiteral("before_%1.png").arg(views.at(vi).first));
+                            if (!beforeImg.isNull() && beforeImg.save(bPng, "PNG")) {
+                                vis.beforePages.append({bPng, views.at(vi).second});
+                            }
+                        }
+                    }
+                }
+            }
+
+            const Plan3dDeltaInfo delta = computePlan3dDelta(beforeScene, beforeOk, afterScene);
+            if (delta.valid) {
+                vis.visualDiagnostics = delta.compactSummary;
+            }
+            if (!vis.beforePages.isEmpty()) {
+                vis.preferredCompareMode = static_cast<int>(AiPlanVisualCompareCanvas::Mode::SideBySide);
+            }
+        }
+        QApplication::restoreOverrideCursor();
+        vis.preferCanvas = !vis.afterPages.isEmpty();
+        if (!vis.preferCanvas) {
+            vis.richHtml = QStringLiteral("<div><b>3D-модель:</b> <code>%1</code> — не удалось загрузить геометрию для рендера.</div>")
+                               .arg(fi.fileName().toHtmlEscaped());
         }
     }
     // ── Case C: Direct Raster Images / Companion Visuals without Office File ──
@@ -3268,7 +3723,13 @@ void AiPlanReviewDialog::syncCompareSheetAt(int pageIndex)
         if (QFileInfo::exists(cand)) beforePath = cand;
     }
 
-    mCompareCanvas->setSheets(beforePath, afterPair.first);
+    QString overlayPath;
+    if (mCurrentSheetIdx < mCurrentVisuals.overlayPages.size()) {
+        const QString cand = mCurrentVisuals.overlayPages.at(mCurrentSheetIdx);
+        if (!cand.isEmpty() && QFileInfo::exists(cand)) overlayPath = cand;
+    }
+
+    mCompareCanvas->setSheets(beforePath, afterPair.first, overlayPath);
 
     const bool hasBefore = mCompareCanvas->hasBeforeSheet();
     mCompareModeGroup->setVisible(hasBefore);
@@ -3279,6 +3740,18 @@ void AiPlanReviewDialog::syncCompareSheetAt(int pageIndex)
         mModeSideBySideBtn->setChecked(m == AiPlanVisualCompareCanvas::Mode::SideBySide);
         mModeAfterOnlyBtn->setChecked(m == AiPlanVisualCompareCanvas::Mode::SingleAfter);
         mBlinkBeforeBtn->setVisible(m == AiPlanVisualCompareCanvas::Mode::SingleAfter);
+    }
+
+    if (mVisualDiagLabel) {
+        QString diag;
+        if (mCurrentSheetIdx < mCurrentVisuals.sheetDiagnostics.size()) {
+            diag = mCurrentVisuals.sheetDiagnostics.at(mCurrentSheetIdx).trimmed();
+        }
+        if (diag.isEmpty()) {
+            diag = mCurrentVisuals.visualDiagnostics.trimmed();
+        }
+        mVisualDiagLabel->setText(diag);
+        mVisualDiagLabel->setVisible(!diag.isEmpty());
     }
 
     const int sheetCnt = mCurrentVisuals.afterPages.size();
@@ -3377,13 +3850,13 @@ void AiPlanReviewDialog::showActionDetails(int row)
     txt += tr("Параметры:\n%1").arg(QString::fromUtf8(QJsonDocument(a.arguments).toJson(QJsonDocument::Indented)));
     mJsonView->setPlainText(txt);
 
-    // 3. Populate Visual Preview & Interactive Compare Studio (async for heavy DWG/PDF renders)
+    // 3. Populate Visual Preview & Interactive Compare Studio (async for heavy external DWG/DXF renders)
     const QString visCacheKey = a.id.isEmpty() ? (a.toolName + QLatin1Char('|') + a.previewFilePath + QLatin1Char('|') + a.summary) : a.id;
     const QString visFp = a.previewFilePath.trimmed();
     const bool visHasFile = !visFp.isEmpty() && QFileInfo::exists(visFp);
     const QString visExt = visHasFile ? QFileInfo(visFp).suffix().toLower() : QString();
     const bool needsAsyncVisual = !mVisualCache.contains(visCacheKey) && visHasFile &&
-        (visExt == QLatin1String("dwg") || visExt == QLatin1String("dxf") || visExt == QLatin1String("pdf"));
+        (visExt == QLatin1String("dwg") || visExt == QLatin1String("dxf"));
 
     if (needsAsyncVisual) {
         const quint64 gen = ++mVisualLoadGen;
@@ -3391,7 +3864,7 @@ void AiPlanReviewDialog::showActionDetails(int row)
         mFullscreenBtn->setVisible(false);
         mPreviewStack->setCurrentWidget(mFilePreviewView);
         mFilePreviewView->document()->setDefaultStyleSheet(AiTranscriptRenderer::documentStyleSheet(mDarkTheme, 9));
-        mFilePreviewView->setHtml(tr("<div style='padding:12px; color:%1;'>⏳ Подготовка превью чертежа / PDF…</div>")
+        mFilePreviewView->setHtml(tr("<div style='padding:12px; color:%1;'>⏳ Подготовка превью чертежа…</div>")
                                       .arg(mDarkTheme ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b")));
         mDetailsTabs->setTabText(0, tr("Подготовка превью…"));
         mDetailsTabs->setTabText(1, tr("⇄ Карточка: Было → Станет (%1)").arg(diffRows.size()));
@@ -3419,6 +3892,9 @@ void AiPlanReviewDialog::showActionDetails(int row)
                 host->resolveDrawingCompanionFiles(existingPlotId, supDir, compMeta);
                 if (!supDir.isEmpty()) supportDirs.append(supDir);
             }
+        }
+        if (origPath.isEmpty()) {
+            origPath = resolveBeforeLocalFileForAction(a);
         }
         const QString tempRoot = (mTempDir && mTempDir->isValid()) ? mTempDir->path() : QString();
         const auto companionImgs = a.companionImages;
@@ -3587,8 +4063,17 @@ void AiPlanReviewDialog::showActionDetails(int row)
         mSheetCombo->blockSignals(false);
 
         syncCompareSheetAt(0);
+        if (mCompareCanvas->hasBeforeSheet() && mCurrentVisuals.preferredCompareMode >= 0) {
+            const auto prefMode = static_cast<AiPlanVisualCompareCanvas::Mode>(mCurrentVisuals.preferredCompareMode);
+            mCompareCanvas->setMode(prefMode);
+            mModeCurtainBtn->setChecked(prefMode == AiPlanVisualCompareCanvas::Mode::Curtain);
+            mModeOverlayBtn->setChecked(prefMode == AiPlanVisualCompareCanvas::Mode::OverlayDiff);
+            mModeSideBySideBtn->setChecked(prefMode == AiPlanVisualCompareCanvas::Mode::SideBySide);
+            mModeAfterOnlyBtn->setChecked(prefMode == AiPlanVisualCompareCanvas::Mode::SingleAfter);
+            mBlinkBeforeBtn->setVisible(prefMode == AiPlanVisualCompareCanvas::Mode::SingleAfter);
+        }
         mDetailsTabs->setTabText(0, !mCurrentVisuals.beforePages.isEmpty()
-            ? tr("Сравнение чертежа / PDF (Было ↔ Станет)")
+            ? tr("Сравнение (Было ↔ Станет)")
             : tr("Интерактивный просмотр (%1)").arg(mCurrentVisuals.afterPages.size()));
     } else {
         mPreviewStack->setCurrentWidget(mFilePreviewView);
@@ -3763,6 +4248,63 @@ bool AiPlanReviewDialog::jumpToVisualRemark(const QString &remarkId)
 QString AiPlanReviewDialog::displayedVisualDiagnostics() const
 {
     return mVisualDiagLabel ? mVisualDiagLabel->text() : QString();
+}
+
+bool AiPlanReviewDialog::selectDisplayedSheetIndex(int index)
+{
+    if (index < 0 || index >= mCurrentVisuals.afterPages.size()) {
+        return false;
+    }
+    if (mSheetCombo && index < mSheetCombo->count()) {
+        mSheetCombo->blockSignals(true);
+        mSheetCombo->setCurrentIndex(index);
+        mSheetCombo->blockSignals(false);
+    }
+    syncCompareSheetAt(index);
+    return true;
+}
+
+int AiPlanReviewDialog::diffRowCount() const
+{
+    return mDiffTable ? mDiffTable->rowCount() : 0;
+}
+
+QString AiPlanReviewDialog::diffTableSummaryText() const
+{
+    if (!mDiffTable) return {};
+    QStringList lines;
+    for (int r = 0; r < mDiffTable->rowCount(); ++r) {
+        const QString f = mDiffTable->item(r, 0) ? mDiffTable->item(r, 0)->text() : QString();
+        const QString o = mDiffTable->item(r, 1) ? mDiffTable->item(r, 1)->text() : QString();
+        const QString n = mDiffTable->item(r, 2) ? mDiffTable->item(r, 2)->text() : QString();
+        lines << QStringLiteral("%1 | %2 -> %3").arg(f, o, n);
+    }
+    return lines.join(QLatin1Char('\n'));
+}
+
+bool AiPlanReviewDialog::hasDisplayedBeforeVisual() const
+{
+    return mCompareCanvas && mCompareCanvas->hasBeforeSheet();
+}
+
+QImage AiPlanReviewDialog::currentDisplayedBeforeImage() const
+{
+    return mCompareCanvas ? mCompareCanvas->beforeImage() : QImage();
+}
+
+QImage AiPlanReviewDialog::currentDisplayedAfterImage() const
+{
+    return mCompareCanvas ? mCompareCanvas->afterImage() : QImage();
+}
+
+QImage AiPlanReviewDialog::currentDisplayedOverlayImage() const
+{
+    return mCompareCanvas ? mCompareCanvas->overlayImage() : QImage();
+}
+
+int AiPlanReviewDialog::currentCompareMode() const
+{
+    return mCompareCanvas ? static_cast<int>(mCompareCanvas->mode()) : -1;
 }
 
 QString AiPlanReviewDialog::actionKeyForRow(int row) const
