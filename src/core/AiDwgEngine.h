@@ -98,6 +98,13 @@ private:
                                 const QString &supportDir = QString());
     static QString lispEscape(const QString &s);
     static QString encodeFileToJpegDataUrl(const QString &imagePath, int maxDimPx = 1536, int quality = 82);
+    static void appendAutoZoomIssueCrops(const QString &dwgPath,
+                                         const QJsonObject &args,
+                                         const QJsonArray &topIssues,
+                                         const QString &outputDir,
+                                         const QString &filePrefix,
+                                         QJsonArray &visionImages,
+                                         QJsonArray &autoZoomMetaOut);
 };
 
 #endif // AIDWGENGINE_H

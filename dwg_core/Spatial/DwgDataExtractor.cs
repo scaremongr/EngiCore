@@ -192,7 +192,10 @@ namespace AiDwgCore.Spatial
             }
             row["text"] = ExtractText(ent);
             var ins = ent as Insert;
-            row["block_name"] = ins?.Block?.Name ?? "";
+            string effBlockName = ins != null ? DwgHelpers.ResolveEffectiveBlockName(ins) : "";
+            row["block_name"] = effBlockName;
+            row["effective_block_name"] = effBlockName;
+            row["raw_block_name"] = ins?.Block?.Name ?? "";
             var rot = RotationDeg(ent);
             row["rotation_deg"] = rot.HasValue ? (JToken)Math.Round(rot.Value, 6) : JValue.CreateNull();
             row["scale_x"] = ins != null ? ins.XScale : 1.0;
@@ -280,7 +283,10 @@ namespace AiDwgCore.Spatial
                     if (blockFilters.Count > 0)
                     {
                         var ins = ent as Insert;
-                        if (ins == null || !blockFilters.Any(f => Wildcard(ins.Block?.Name ?? "", f))) continue;
+                        if (ins == null) continue;
+                        string effB = DwgHelpers.ResolveEffectiveBlockName(ins);
+                        string rawB = ins.Block?.Name ?? "";
+                        if (!blockFilters.Any(f => Wildcard(effB, f) || Wildcard(rawB, f))) continue;
                     }
                     if (bbox.IsValid)
                     {

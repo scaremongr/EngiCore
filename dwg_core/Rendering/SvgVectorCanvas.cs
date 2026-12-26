@@ -20,6 +20,10 @@ namespace AiDwgCore.Rendering
         private readonly double _widthMm;
         private readonly double _heightMm;
         private readonly double _scaleToMm;
+        private readonly double _cameraOriginX;
+        private readonly double _cameraOriginY;
+        private readonly double _centerMmX;
+        private readonly double _centerMmY;
         private readonly double _unitsPerMm;
 
         private readonly StringBuilder _defs = new StringBuilder();
@@ -38,17 +42,21 @@ namespace AiDwgCore.Rendering
             _heightMm = Math.Max(10.0, pageHeightMm);
             _unitsPerMm = unitsPerMm > 1e-6 ? unitsPerMm : 1.0;
 
-            double sx = _widthMm / Math.Max(1e-6, viewBounds.Width);
-            double sy = _heightMm / Math.Max(1e-6, viewBounds.Height);
+            double worldW = Math.Max(1e-6, viewBounds.Width);
+            double worldH = Math.Max(1e-6, viewBounds.Height);
+            double sx = _widthMm / worldW;
+            double sy = _heightMm / worldH;
             _scaleToMm = Math.Min(sx, sy);
+            _cameraOriginX = viewBounds.MinX + worldW * 0.5;
+            _cameraOriginY = viewBounds.MinY + worldH * 0.5;
+            _centerMmX = _widthMm * 0.5;
+            _centerMmY = _heightMm * 0.5;
         }
 
         private XY ToSvgMm(XY world)
         {
-            double ox = (_widthMm - _viewBounds.Width * _scaleToMm) * 0.5;
-            double oy = (_heightMm - _viewBounds.Height * _scaleToMm) * 0.5;
-            double x = ox + (world.X - _viewBounds.MinX) * _scaleToMm;
-            double y = oy + (_viewBounds.MaxY - world.Y) * _scaleToMm;
+            double x = _centerMmX + (world.X - _cameraOriginX) * _scaleToMm;
+            double y = _centerMmY - (world.Y - _cameraOriginY) * _scaleToMm;
             return new XY(x, y);
         }
 

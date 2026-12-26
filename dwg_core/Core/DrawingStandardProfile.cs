@@ -100,6 +100,9 @@ namespace AiDwgCore.Core
             p.AddStampField("chief_engineer", "ГИП", "gip", "chief_engineer", "гип");
             p.AddStampField("norm_control", "НКОНТР", "norm_control", "n_kontr", "нконтр");
             p.AddStampField("issue_date", "ДАТА", "issue_date", "date", "дата");
+            p.AddStampField("mass", "МАССА", "mass", "mass_text", "mass_kg", "масса", "weight");
+            p.AddStampField("material", "МАТЕРИАЛ", "material", "материал");
+            p.AddStampField("scale", "МАСШТАБ", "scale", "масштаб");
 
             return p;
         }
@@ -146,6 +149,8 @@ namespace AiDwgCore.Core
             p.AddStampField("issue_date", "DATE", "issue_date", "date");
             p.AddStampField("scale", "SCALE", "scale");
             p.AddStampField("revision", "REV", "rev", "revision", "stage");
+            p.AddStampField("mass", "MASS", "mass", "mass_text", "mass_kg", "weight", "масса");
+            p.AddStampField("material", "MATERIAL", "material", "материал");
             return p;
         }
 
@@ -195,6 +200,8 @@ namespace AiDwgCore.Core
             p.AddStampField("issue_date", "DATE", "issue_date", "date");
             p.AddStampField("scale", "SCALE", "scale");
             p.AddStampField("revision", "REV", "rev", "revision", "stage");
+            p.AddStampField("mass", "MASS", "mass", "mass_text", "mass_kg", "weight", "масса");
+            p.AddStampField("material", "MATERIAL", "material", "материал");
             return p;
         }
 

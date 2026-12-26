@@ -36,6 +36,7 @@ struct AICORE_EXPORT AiReconcileDwgInsert {
     double groupMultiplier = 1.0; // <= 0 triggers auto-detection from attributes
     QString unit;                 // empty = discrete block insert; "м"/"м²"/"м³" for measured polylines/hatches/IFC
     QString measurementKind = QStringLiteral("discrete"); // "discrete" | "length" | "area" | "volume"
+    QString effectiveBlockName;   // resolved dynamic block name for anonymous *U... inserts
 };
 
 struct AICORE_EXPORT AiReconcileSpecSource {

@@ -31,6 +31,9 @@ namespace AiDwgCore.Spatial
             public string LevelKey;
             public CadDocument Doc;
             public LayoutSlice Layout;
+            public UnitsType Units;
+            public double AppliedUnitScale = 1.0;
+            public string UnitWarning;
             public Xform2D Transform;
             public RgbColor Color;
             public bool IsUnderlay;
@@ -77,6 +80,7 @@ namespace AiDwgCore.Spatial
             string outputDwg = (req.Value<string>("output_dwg") ?? "").Trim();
             double clusterTol = Math.Max(50.0, req.Value<double?>("dedupe_radius_mm") ?? 250.0);
             bool ignoreRefToRef = req.Value<bool?>("ignore_reference_to_reference") ?? true;
+            bool autoUnitScale = req.Value<bool?>("auto_unit_scale") ?? true;
 
             if (string.IsNullOrEmpty(outputDir))
                 outputDir = !string.IsNullOrEmpty(outputPng)
@@ -105,22 +109,26 @@ namespace AiDwgCore.Spatial
                 string layName = (dt.Value<string>("layout") ?? "Model").Trim();
                 var doc = DwgHelpers.LoadDocument(fPath, warnings);
                 var lay = SpatialIndexer.ResolveLayout(doc, layName);
-                if (dIdx == 1 && doc.Header.InsUnits != UnitsType.Unitless)
-                    baseUnits = doc.Header.InsUnits;
+                UnitsType docUnits = doc.Header.InsUnits;
+                if (dIdx == 1 && docUnits != UnitsType.Unitless)
+                    baseUnits = docUnits;
 
                 double scale = 1.0;
+                string unitWarn = null;
                 var scTok = dt["scale"];
                 if (scTok != null && scTok.Type != JTokenType.Null)
                 {
                     if (scTok.Type == JTokenType.String && scTok.ToString().Trim().Equals("auto", StringComparison.OrdinalIgnoreCase))
-                        scale = XrefContext.ComputeUnitConversionFactor(doc.Header.InsUnits, baseUnits);
+                        scale = XrefContext.GetInsUnitsConversionFactor(docUnits, baseUnits, out unitWarn);
                     else
                         scale = Math.Max(1e-6, PrimitiveBuilder.ToDouble(scTok, 1.0));
                 }
-                else
+                else if (autoUnitScale)
                 {
-                    scale = XrefContext.ComputeUnitConversionFactor(doc.Header.InsUnits, baseUnits);
+                    scale = XrefContext.GetInsUnitsConversionFactor(docUnits, baseUnits, out unitWarn);
                 }
+                if (!string.IsNullOrEmpty(unitWarn))
+                    warnings.Add($"{discName}: {unitWarn}");
 
                 var off = dt["offset"] != null
                     ? PrimitiveBuilder.ParseXY(dt["offset"])
@@ -226,6 +234,9 @@ namespace AiDwgCore.Spatial
                     LevelKey = ExtractLevelKey(dt, discName, fPath),
                     Doc = doc,
                     Layout = lay,
+                    Units = docUnits,
+                    AppliedUnitScale = scale,
+                    UnitWarning = unitWarn,
                     Transform = xf,
                     Color = TryParseCustomColor(dt.Value<string>("color")) ?? ResolveDisciplineColor(discName, dIdx - 1),
                     IsUnderlay = isUnderlay,
@@ -267,6 +278,16 @@ namespace AiDwgCore.Spatial
             int pairsChecked = 0;
             int perPairLimit = pairs.Count > 0 ? Math.Max(5, (int)Math.Ceiling((double)maxClashes / pairs.Count)) : maxClashes;
 
+            double mmToBase = baseUnits == UnitsType.Unitless
+                ? 1.0
+                : XrefContext.GetInsUnitsConversionFactor(UnitsType.Millimeters, baseUnits);
+            if (mmToBase <= 1e-9 || double.IsNaN(mmToBase) || double.IsInfinity(mmToBase))
+                mmToBase = 1.0;
+            double clearanceBase = clearanceMm * mmToBase;
+            double clusterTolBase = clusterTol * mmToBase;
+            double minInflateBase = 1.0 * mmToBase;
+            double minZoomPadBase = 900.0 * mmToBase;
+
             foreach (var (da, db) in pairs)
             {
                 string pairKey = $"{da.Name} vs {db.Name}";
@@ -293,20 +314,20 @@ namespace AiDwgCore.Spatial
                 foreach (var itemA in da.Items)
                 {
                     if (allClashes.Count >= maxClashes || pairClashes >= perPairLimit) break;
-                    var qBox = itemA.WorldBounds.Inflate(clearanceMm + 1.0);
+                    var qBox = itemA.WorldBounds.Inflate(clearanceBase + minInflateBase);
                     foreach (var hit in db.Tree.Query(qBox))
                     {
                         if (allClashes.Count >= maxClashes || pairClashes >= perPairLimit) break;
                         var itemB = hit.Value;
-                        if (CurveIntersections2D.TryClash(itemA, itemB, clearanceMm, out XY pt, out double minDist, out bool isHard, warnings))
+                        if (CurveIntersections2D.TryClash(itemA, itemB, clearanceBase, out XY pt, out double minDist, out bool isHard, warnings))
                         {
                             // Cluster near-duplicate clash points within same pair (e.g. duct entering & exiting 2 sides of same column)
-                            if (localPoints.Any(p => GeometryMath2D.Distance(p, pt) < clusterTol))
+                            if (localPoints.Any(p => GeometryMath2D.Distance(p, pt) < clusterTolBase))
                                 continue;
                             localPoints.Add(pt);
                             pairClashes++;
 
-                            double pad = Math.Max(900.0, Math.Max(itemA.WorldBounds.Width, itemB.WorldBounds.Width) * 0.35);
+                            double pad = Math.Max(minZoomPadBase, Math.Max(itemA.WorldBounds.Width, itemB.WorldBounds.Width) * 0.35);
                             allClashes.Add(new CoordClash
                             {
                                 Id = allClashes.Count + 1,
@@ -314,7 +335,7 @@ namespace AiDwgCore.Spatial
                                 DiscB = db.Name,
                                 PairKey = pairKey,
                                 IsHard = isHard,
-                                DistanceMm = minDist,
+                                DistanceMm = minDist / mmToBase,
                                 Point = pt,
                                 ZoomBox = new Box2D(pt.X - pad, pt.Y - pad, pt.X + pad, pt.Y + pad),
                                 ItemA = itemA,
@@ -394,21 +415,34 @@ namespace AiDwgCore.Spatial
             var discsJson = new JArray();
             foreach (var d in loaded)
             {
-                discsJson.Add(new JObject
+                var dj = new JObject
                 {
                     ["discipline"] = d.Name,
                     ["file_path"] = d.FilePath,
                     ["level"] = d.LevelKey,
                     ["layout"] = d.Layout.Name,
+                    ["units"] = d.Units.ToString(),
+                    ["applied_unit_scale"] = Math.Round(d.AppliedUnitScale, 6),
                     ["is_underlay"] = d.IsUnderlay,
                     ["indexed_clash_items"] = d.Items.Count,
                     ["color_hex"] = $"#{d.Color.R:X2}{d.Color.G:X2}{d.Color.B:X2}"
-                });
+                };
+                if (d.Bounds.IsValid)
+                {
+                    dj["bounds"] = new JArray(
+                        Math.Round(d.Bounds.MinX, 4), Math.Round(d.Bounds.MinY, 4),
+                        Math.Round(d.Bounds.MaxX, 4), Math.Round(d.Bounds.MaxY, 4));
+                }
+                if (!string.IsNullOrEmpty(d.UnitWarning))
+                    dj["unit_warning"] = d.UnitWarning;
+                discsJson.Add(dj);
             }
 
             return new JObject
             {
                 ["engine"] = "AiDwgCore Multi-Discipline BIM/CAD Coordinator",
+                ["base_units"] = baseUnits.ToString(),
+                ["auto_unit_scale"] = autoUnitScale,
                 ["disciplines_count"] = loaded.Count,
                 ["disciplines"] = discsJson,
                 ["clearance_mm"] = clearanceMm,

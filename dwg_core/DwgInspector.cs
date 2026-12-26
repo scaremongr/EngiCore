@@ -19,6 +19,7 @@ namespace AiDwgCore
             public string InsertId;
             public string Handle;
             public string Name;
+            public string RawBlockName;
             public string Layer;
             public string Layout;
             public string Space;
@@ -182,7 +183,8 @@ namespace AiDwgCore
                             continue;
                         }
 
-                        string bName = ins.Block?.Name ?? "";
+                        string rawBlockName = ins.Block?.Name ?? "";
+                        string bName = DwgHelpers.ResolveEffectiveBlockName(ins);
                         if (string.IsNullOrWhiteSpace(bName) || bName.StartsWith("*"))
                             continue;
 
@@ -223,6 +225,7 @@ namespace AiDwgCore
                             InsertId = $"{prefix}:{lay.Name}:{hHex}",
                             Handle = hHex,
                             Name = bName,
+                            RawBlockName = rawBlockName,
                             Layer = layerName,
                             Layout = lay.Name,
                             Space = laySpace,
@@ -341,6 +344,7 @@ namespace AiDwgCore
                 {
                     ["name"] = g.Name,
                     ["block_name"] = g.Name,
+                    ["effective_block_name"] = g.Name,
                     ["layer"] = g.Layer,
                     ["layout"] = g.Layout,
                     ["space"] = g.Space,
@@ -369,12 +373,13 @@ namespace AiDwgCore
             var insertsArr = new JArray();
             foreach (var r in pageSlice)
             {
-                insertsArr.Add(new JObject
+                var insObj = new JObject
                 {
                     ["insert_id"] = r.InsertId,
                     ["handle"] = r.Handle,
                     ["name"] = r.Name,
                     ["block_name"] = r.Name,
+                    ["effective_block_name"] = r.Name,
                     ["layer"] = r.Layer,
                     ["layout"] = r.Layout,
                     ["space"] = r.Space,
@@ -388,7 +393,13 @@ namespace AiDwgCore
                     ["source_file"] = r.SourceFile,
                     ["xref_name"] = r.XrefName,
                     ["xref_chain"] = new JArray(r.XrefChain)
-                });
+                };
+                if (!string.IsNullOrEmpty(r.RawBlockName) &&
+                    !string.Equals(r.RawBlockName, r.Name, StringComparison.Ordinal))
+                {
+                    insObj["raw_block_name"] = r.RawBlockName;
+                }
+                insertsArr.Add(insObj);
             }
 
             bool hasMore = (offset + pageSlice.Count) < totalInsertsMatched;
@@ -583,8 +594,10 @@ namespace AiDwgCore
                     {
                         totalInserts++;
                         layBlocks++;
-                        string bName = ins.Block?.Name ?? "<unnamed>";
-                        if (bName.StartsWith("*")) continue; // skip anonymous internal blocks like *D1, *U1 unless attributed
+                        string rawBlockName = ins.Block?.Name ?? "<unnamed>";
+                        string bName = DwgHelpers.ResolveEffectiveBlockName(ins);
+                        if (string.IsNullOrWhiteSpace(bName)) bName = rawBlockName;
+                        if (bName.StartsWith("*")) continue; // skip anonymous internal blocks like *D1, *U1 unless resolved
 
                         string key = $"{bName} | {layerName}";
                         blockCounts[key] = blockCounts.TryGetValue(key, out var bc) ? bc + 1 : 1;
@@ -614,17 +627,21 @@ namespace AiDwgCore
 
                             if (queryHit && attributedBlocks.Count < maxBlocks)
                             {
-                                attributedBlocks.Add(new JObject
+                                var abObj = new JObject
                                 {
                                     ["handle"] = DwgHelpers.FormatHandle(ins.Handle),
                                     ["block_name"] = bName,
+                                    ["effective_block_name"] = bName,
                                     ["layout"] = lay.Name,
                                     ["layer"] = layerName,
                                     ["x"] = Math.Round(ins.InsertPoint.X, 2),
                                     ["y"] = Math.Round(ins.InsertPoint.Y, 2),
                                     ["attributes"] = attrMap,
                                     ["attribute_handles"] = attrHandles
-                                });
+                                };
+                                if (!string.Equals(rawBlockName, bName, StringComparison.Ordinal))
+                                    abObj["raw_block_name"] = rawBlockName;
+                                attributedBlocks.Add(abObj);
                             }
                         }
                     }
@@ -887,28 +904,40 @@ namespace AiDwgCore
                 }
             }
 
-            // External references (XRefs)
+            // External references (XRefs) with INSUNITS auto-reconciliation metadata
             var xrefsArr = new JArray();
-            foreach (var br in doc.BlockRecords)
+            using (var inspXrefCtx = XrefResolver.BeginScope(path, req))
             {
-                if (br == null) continue;
-                bool isXref = br.Flags.HasFlag(BlockTypeFlags.XRef) || br.Flags.HasFlag(BlockTypeFlags.XRefOverlay);
-                var xrefPath = br.BlockEntity?.XRefPath ?? "";
-                if (!isXref && string.IsNullOrWhiteSpace(xrefPath)) continue;
-
-                bool isAbs = !string.IsNullOrWhiteSpace(xrefPath) &&
-                             (Path.IsPathRooted(xrefPath) || xrefPath.StartsWith("\\\\"));
-                bool hasXClip = layouts.Any(l => l.Block.Entities.OfType<Insert>()
-                    .Any(i => i.Block != null && i.Block.Name.Equals(br.Name, StringComparison.OrdinalIgnoreCase) && i.SpatialFilter != null));
-                xrefsArr.Add(new JObject
+                string hostDir = string.IsNullOrEmpty(path) ? "" : (Path.GetDirectoryName(Path.GetFullPath(path)) ?? "");
+                foreach (var br in doc.BlockRecords)
                 {
-                    ["name"] = br.Name,
-                    ["path"] = xrefPath,
-                    ["is_overlay"] = br.Flags.HasFlag(BlockTypeFlags.XRefOverlay),
-                    ["is_unloaded"] = br.IsUnloaded,
-                    ["is_absolute_path"] = isAbs,
-                    ["has_xclip"] = hasXClip
-                });
+                    if (br == null) continue;
+                    bool isXref = br.Flags.HasFlag(BlockTypeFlags.XRef) || br.Flags.HasFlag(BlockTypeFlags.XRefOverlay);
+                    var xrefPath = br.BlockEntity?.XRefPath ?? "";
+                    if (!isXref && string.IsNullOrWhiteSpace(xrefPath)) continue;
+
+                    bool isAbs = !string.IsNullOrWhiteSpace(xrefPath) &&
+                                 (Path.IsPathRooted(xrefPath) || xrefPath.StartsWith("\\\\"));
+                    bool hasXClip = layouts.Any(l => l.Block.Entities.OfType<Insert>()
+                        .Any(i => i.Block != null && i.Block.Name.Equals(br.Name, StringComparison.OrdinalIgnoreCase) && i.SpatialFilter != null));
+                    var xRec = inspXrefCtx.Resolve(br, doc, hostDir, 0);
+                    var xObj = new JObject
+                    {
+                        ["name"] = br.Name,
+                        ["path"] = xrefPath,
+                        ["is_overlay"] = br.Flags.HasFlag(BlockTypeFlags.XRefOverlay),
+                        ["is_unloaded"] = br.IsUnloaded,
+                        ["is_absolute_path"] = isAbs,
+                        ["has_xclip"] = hasXClip,
+                        ["status"] = xRec?.Status ?? "",
+                        ["applied_unit_scale"] = Math.Round(xRec?.AppliedUnitScale ?? 1.0, 6),
+                        ["xref_units"] = (xRec?.XrefUnits ?? ACadSharp.Types.Units.UnitsType.Unitless).ToString(),
+                        ["host_units"] = doc.Header.InsUnits.ToString()
+                    };
+                    if (!string.IsNullOrEmpty(xRec?.UnitWarning))
+                        xObj["unit_warning"] = xRec.UnitWarning;
+                    xrefsArr.Add(xObj);
+                }
             }
 
             // Block counts summary (legacy display field preserved for backward compatibility)
@@ -1008,7 +1037,11 @@ namespace AiDwgCore
                 ["proxy_entity_count"] = proxies.ProxyEntityCount,
                 ["unknown_entity_count"] = proxies.UnknownEntityCount,
                 ["complex_table_count"] = proxies.ComplexTableCount,
+                ["proxies_with_graphics_count"] = proxies.ProxiesWithGraphicsCount,
+                ["empty_proxies_count"] = proxies.EmptyProxiesCount,
+                ["proxy_graphics_ratio"] = Math.Round(proxies.ProxyGraphicsRatio, 3),
                 ["proxy_classes"] = new JArray(proxies.ProxyClasses),
+                ["proxy_summary"] = proxies.ToSummaryJson(),
                 ["total_entities"] = totalEntities,
                 ["total_inserts"] = totalInserts,
                 ["total_texts"] = totalTexts,

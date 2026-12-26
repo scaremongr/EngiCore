@@ -52,8 +52,11 @@ namespace AiDwgCore.Builder.Macros
                 PrimitiveBuilder.ToDouble(spec["width_mm"]),
                 PrimitiveBuilder.ToDouble(spec["height_mm"]));
 
-            int formNum = spec.Value<int?>("form") ?? 3; // Form 3 (185x55) is standard for working drawings
-            if (formNum < 3 || formNum > 6) formNum = 3;
+            int? explicitForm = spec.Value<int?>("stamp_form") ?? spec.Value<int?>("form");
+            bool hasMassSpec = !string.IsNullOrWhiteSpace(spec.Value<string>("mass")) ||
+                               !string.IsNullOrWhiteSpace((spec["title_block"] as JObject)?.Value<string>("mass"));
+            int formNum = explicitForm ?? (hasMassSpec ? 1 : 3); // Form 1 (ESKD 185x55 with Mass/Material), Form 3 (SPDS 185x55)
+            if (formNum != 1 && (formNum < 3 || formNum > 6)) formNum = 3;
 
             bool overwriteLayout = spec.Value<bool?>("overwrite_layout") ?? false;
             Layout layout = AcquireOrCreatePaperLayout(doc, layoutName, sheetSequenceIndex, overwriteLayout);
@@ -145,15 +148,21 @@ namespace AiDwgCore.Builder.Macros
             double stampX = W - RightM - stampW;
             double stampY = BotM;
             var stampValues = profile.ResolveStampValues(spec, sheetSequenceIndex, out _);
-            if (!stampValues.ContainsKey("SCALE") || string.IsNullOrWhiteSpace(stampValues["SCALE"]))
+            if ((!stampValues.ContainsKey("SCALE") || string.IsNullOrWhiteSpace(stampValues["SCALE"])) ||
+                (!stampValues.ContainsKey("МАСШТАБ") || string.IsNullOrWhiteSpace(stampValues["МАСШТАБ"])))
             {
                 string vpScaleSpec = (spec["viewports"] as JArray)?.OfType<JObject>().FirstOrDefault()?.Value<string>("scale")
                                      ?? spec.Value<string>("scale");
                 double resolvedSc = !string.IsNullOrWhiteSpace(vpScaleSpec)
                     ? GostStandards.ParseScaleDenominator(vpScaleSpec, defaultModelScale)
                     : defaultModelScale;
-                if (stampBlock.Entities.OfType<AttributeDefinition>().Any(ad => ad.Tag.Equals("SCALE", StringComparison.OrdinalIgnoreCase)))
-                    stampValues["SCALE"] = GostStandards.FormatScaleLabel(resolvedSc);
+                string scLabel = GostStandards.FormatScaleLabel(resolvedSc);
+                if (stampBlock.Entities.OfType<AttributeDefinition>().Any(ad => ad.Tag.Equals("SCALE", StringComparison.OrdinalIgnoreCase)) &&
+                    (!stampValues.ContainsKey("SCALE") || string.IsNullOrWhiteSpace(stampValues["SCALE"])))
+                    stampValues["SCALE"] = scLabel;
+                if (stampBlock.Entities.OfType<AttributeDefinition>().Any(ad => ad.Tag.Equals("МАСШТАБ", StringComparison.OrdinalIgnoreCase)) &&
+                    (!stampValues.ContainsKey("МАСШТАБ") || string.IsNullOrWhiteSpace(stampValues["МАСШТАБ"])))
+                    stampValues["МАСШТАБ"] = scLabel;
             }
             if (tbStyle == "asme_y14_1" && (!stampValues.ContainsKey("SIZE") || string.IsNullOrWhiteSpace(stampValues["SIZE"])))
             {
@@ -452,7 +461,7 @@ namespace AiDwgCore.Builder.Macros
                         }
 
                         string vpTitle = (vs.Value<string>("title") ?? "").Trim();
-                        double titleReserve = string.IsNullOrEmpty(vpTitle) ? 0.0 : 8.0;
+                        double titleReserve = string.IsNullOrEmpty(vpTitle) ? 0.0 : 9.0;
                         double vpW = Math.Max(30.0, pRect.Width);
                         double vpH = Math.Max(30.0, pRect.Height - titleReserve);
                         double vpCy = pRect.MinY + vpH * 0.5;
@@ -787,7 +796,7 @@ namespace AiDwgCore.Builder.Macros
             var res = new List<Box2D>();
             double w = Math.Max(40.0, right - left);
             double h = Math.Max(40.0, top - bot);
-            const double gap = 6.0;
+            const double gap = 10.0;
 
             if (count <= 1)
             {
@@ -1023,7 +1032,65 @@ namespace AiDwgCore.Builder.Macros
                 });
             }
 
-            if (formNum == 6)
+            if (formNum == 1)
+            {
+                // GOST 2.104-2006 Form 1 (185 x 55 mm — ESKD mechanical/assembly drawing title block with Mass & Material)
+                blk.Entities.Add(MakeRect(0, 0, 185, 55, lyrThick, 0.60));
+                VLine(65, 0, 55, true);
+                // Left 65 mm column: top 4 rows revision (7, 10, 23, 15, 10) + bottom 6 rows signatures
+                double[] revCols = { 7, 17, 40, 55 };
+                foreach (double x in revCols) VLine(x, 30, 55, false);
+                VLine(17, 0, 30, false);
+                VLine(40, 0, 30, false);
+                VLine(55, 0, 30, false);
+                for (int r = 1; r < 11; r++)
+                    HLine(0, 65, r * 5.0, r == 6 || r == 7);
+
+                // Right 120 mm area (x = 65..185):
+                HLine(65, 185, 40, true);  // Top: Designation (ШИФР) y=40..55
+                HLine(65, 185, 15, true);  // Bottom: Material (65..135) & Organization (135..185) y=0..15
+                VLine(135, 0, 40, true);   // Divider between Name/Material (65..135) and Lit/Mass/Scale/Sheet/Org (135..185)
+                HLine(135, 185, 35, true); // Header row for Лит. / Масса / Масштаб (y=35..40)
+                HLine(135, 185, 20, true); // Divider above Лист / Листов (y=15..20)
+                VLine(150, 20, 40, true);  // Лит. (135..150) | Масса (150..167)
+                VLine(167, 20, 40, true);  // Масса (150..167) | Масштаб (167..185)
+                VLine(155, 15, 20, true);  // Лист (135..155) | Листов (155..185)
+
+                StaticTxt("Изм.", 3.5, 32.5, 1.7, true, 6.4);
+                StaticTxt("Лист", 12.0, 32.5, 1.7, true, 9.0);
+                StaticTxt("№ докум.", 28.5, 32.5, 1.7, true, 21.0);
+                StaticTxt("Подп.", 47.5, 32.5, 1.7, true, 13.0);
+                StaticTxt("Дата", 60.0, 32.5, 1.7, true, 8.6);
+
+                StaticTxt("Разраб.", 1.2, 27.5, 1.85, false, 15.0);
+                StaticTxt("Пров.", 1.2, 22.5, 1.85, false, 15.0);
+                StaticTxt("Т.контр.", 1.2, 17.5, 1.85, false, 15.0);
+                StaticTxt("Н.контр.", 1.2, 7.5, 1.85, false, 15.0);
+                StaticTxt("Утв.", 1.2, 2.5, 1.85, false, 15.0);
+
+                StaticTxt("Лит.", 142.5, 37.5, 1.85, true, 13.4);
+                StaticTxt("Масса", 158.5, 37.5, 1.85, true, 15.4);
+                StaticTxt("Масштаб", 176.0, 37.5, 1.85, true, 16.4);
+                StaticTxt("Лист", 141.0, 17.5, 1.75, true, 10.0);
+                StaticTxt("Листов", 163.0, 17.5, 1.75, true, 14.0);
+
+                Attr("ШИФР", "", 125.0, 47.5, 3.8, true);
+                Attr("НАИМ", "", 100.0, 27.5, 3.2, true);
+                Attr("МАТЕРИАЛ", "", 100.0, 7.5, 2.8, true);
+                Attr("СТАДИЯ", "", 142.5, 27.5, 2.8, true);
+                Attr("МАССА", "", 158.5, 27.5, 2.8, true);
+                Attr("МАСШТАБ", "", 176.0, 27.5, 2.8, true);
+                Attr("ЛИСТ", "1", 150.5, 17.5, 2.3, true);
+                Attr("ЛИСТОВ", "1", 178.0, 17.5, 2.3, true);
+                Attr("ОРГАНИЗАЦИЯ", "", 160.0, 7.5, 2.8, true);
+
+                Attr("РАЗРАБ", "", 18.2, 27.5, 2.1, false);
+                Attr("ПРОВ", "", 18.2, 22.5, 2.1, false);
+                Attr("НКОНТР", "", 18.2, 7.5, 2.1, false);
+                Attr("ГИП", "", 18.2, 2.5, 2.1, false);
+                Attr("ДАТА", "", 60.0, 27.5, 1.9, true);
+            }
+            else if (formNum == 6)
             {
                 // GOST R 21.101-2020 Form 6 (185 x 15 mm subsequent sheet title block)
                 blk.Entities.Add(MakeRect(0, 0, 185, 15, lyrThick, 0.60));
@@ -1269,7 +1336,9 @@ namespace AiDwgCore.Builder.Macros
             HLine(0, 180, 18, true);
             HLine(132, 180, 27, false);
             HLine(36, 180, 9, false);
+            VLine(104, 9, 18, false);
             VLine(84, 0, 9, false);
+            VLine(108, 0, 9, false);
             VLine(156, 9, 27, false);
             VLine(148, 0, 9, false);
             VLine(162, 0, 9, false);
@@ -1278,8 +1347,10 @@ namespace AiDwgCore.Builder.Macros
             Label("LEGAL OWNER", 1.5, 34.0);
             Label("TITLE", 37.5, 34.0);
             Label("PROJECT", 37.5, 16.2);
+            Label("MASS", 105.5, 16.2);
             Label("BUILDING", 37.5, 7.3);
             Label("STAGE", 85.5, 7.3);
+            Label("MATERIAL", 109.2, 7.3);
             Label("DOC. NO.", 133.5, 34.0);
             Label("DRAWN", 133.5, 25.0);
             Label("CHECKED", 157.5, 25.0);
@@ -1305,9 +1376,11 @@ namespace AiDwgCore.Builder.Macros
 
             Attr("LEGAL_OWNER", "", 18.0, 25.0, 2.4, true);
             Attr("TITLE", "", 84.0, 25.5, 2.8, true);
-            Attr("PROJECT", "", 84.0, 11.8, 2.3, true);
+            Attr("PROJECT", "", 70.0, 11.8, 2.3, true);
+            Attr("MASS", "", 118.0, 11.8, 2.2, true);
             Attr("BUILDING", "", 60.0, 3.2, 2.1, true);
-            Attr("STAGE", "", 108.0, 3.2, 2.1, true);
+            Attr("STAGE", "", 96.0, 3.2, 2.0, true);
+            Attr("MATERIAL", "", 120.0, 3.2, 2.0, true);
             Attr("DOC_NO", "", 156.0, 30.0, 2.5, true);
             Attr("DRAWN_BY", "", 144.0, 20.8, 2.0, true);
             Attr("CHECKED_BY", "", 168.0, 20.8, 2.0, true);
@@ -1575,8 +1648,10 @@ namespace AiDwgCore.Builder.Macros
                 {
                     if (tag == "LEGAL_OWNER") { cellW = 36.0; cellH = 14.0; allowMultiline = true; }
                     else if (tag == "TITLE") { cellW = 96.0; cellH = 14.0; allowMultiline = true; }
-                    else if (tag == "PROJECT") { cellW = 96.0; cellH = 6.5; }
-                    else if (tag == "BUILDING" || tag == "STAGE") { cellW = 48.0; cellH = 6.5; }
+                    else if (tag == "PROJECT") { cellW = 68.0; cellH = 6.5; }
+                    else if (tag == "MASS") { cellW = 28.0; cellH = 6.5; }
+                    else if (tag == "BUILDING") { cellW = 48.0; cellH = 6.5; }
+                    else if (tag == "STAGE" || tag == "MATERIAL") { cellW = 24.0; cellH = 6.5; }
                     else if (tag == "DOC_NO") { cellW = 48.0; cellH = 6.5; }
                     else if (tag == "DRAWN_BY" || tag == "CHECKED_BY" || tag == "APPROVED_BY" || tag == "DATE") { cellW = 24.0; cellH = 6.5; }
                     else if (tag == "SCALE") { cellW = 16.0; cellH = 6.5; }
@@ -1592,7 +1667,21 @@ namespace AiDwgCore.Builder.Macros
                     else if (tag == "REV" || tag == "SCALE") { cellW = 14.0; cellH = 8.5; }
                     else if (tag == "SHEET" || tag == "SHEETS") { cellW = 6.0; cellH = 7.5; }
                     else if (tag == "DRAWN_BY" || tag == "CHECKED_BY" || tag == "APPROVED_BY" || tag == "DATE") { cellW = 33.0; cellH = 8.0; }
-                    else if (tag == "STAGE" || tag == "BUILDING") { cellW = 26.0; cellH = 8.0; }
+                    else if (tag == "STAGE" || tag == "BUILDING" || tag == "MASS" || tag == "MATERIAL") { cellW = 26.0; cellH = 8.0; }
+                }
+                else if (formNum == 1)
+                {
+                    if (tag == "ШИФР") { cellW = 120.0; cellH = 15.0; }
+                    else if (tag == "НАИМ") { cellW = 70.0; cellH = 25.0; allowMultiline = true; }
+                    else if (tag == "МАТЕРИАЛ") { cellW = 70.0; cellH = 15.0; allowMultiline = true; }
+                    else if (tag == "СТАДИЯ") { cellW = 15.0; cellH = 15.0; }
+                    else if (tag == "МАССА") { cellW = 17.0; cellH = 15.0; }
+                    else if (tag == "МАСШТАБ") { cellW = 18.0; cellH = 15.0; }
+                    else if (tag == "ЛИСТ") { cellW = 8.0; cellH = 5.0; }
+                    else if (tag == "ЛИСТОВ") { cellW = 10.0; cellH = 5.0; }
+                    else if (tag == "ОРГАНИЗАЦИЯ") { cellW = 50.0; cellH = 15.0; allowMultiline = true; }
+                    else if (tag == "РАЗРАБ" || tag == "ПРОВ" || tag == "ГИП" || tag == "НКОНТР") { cellW = 23.0; cellH = 5.0; }
+                    else if (tag == "ДАТА") { cellW = 10.0; cellH = 5.0; }
                 }
                 else if (formNum == 6)
                 {
