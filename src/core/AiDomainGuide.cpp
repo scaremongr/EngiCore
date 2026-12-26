@@ -627,7 +627,7 @@ cad.text(w/2, h/4, "Зона A", 200);
 
 const char *kCookbookDwgEditEn = R"COOKBOOK(## Cookbook: `dwg_edit` (Existing DWG / DXF & PDF-to-CAD Surgical Edits)
 1. **Inspect first:** call `inspect_dwg(file_path)` (`mode="block_catalog"` for symbol inventories) and `audit_dwg(file_path, deep=true, auto_zoom_issues=true)`. On dense drawings, query local fragments via `query_dwg_spatial` (`bbox` or `center`+`radius`).
-2. **Vector PDF -> Editable DXF/DWG (Wave-4):** when only a vector PDF drawing is available, extract real-scale CAD geometry with `inspect_pdf_booklet(file_path="sheet.pdf", export_dxf_path="sheet.dxf", export_page=1, drawing_scale="1:100", dxf_layer_mode="by_color")`, then inspect/edit the resulting `.dxf` with `modify_dwg_geometry` or `audit_dwg`.
+2. **Vector PDF -> Editable DXF/DWG (Wave-4):** when only a vector PDF drawing is available, extract real-scale CAD geometry with `inspect_pdf_booklet(file_path="sheet.pdf", export_dxf_path="sheet.dxf", export_page=1, drawing_scale="1:100", dxf_layer_mode="color")`, then inspect/edit the resulting `.dxf` with `modify_dwg_geometry` or `audit_dwg`.
 3. **Targeted edits (`modify_dwg_geometry`):** pass `file_path`, `output_path`, `operations[]` (using `handles`/`bbox` from `quality_report.top_issues[]`) and optional `auto_zoom_issues=true`. Supported ops: `move`, `copy`, `rotate`, `scale`, `mirror`, `stretch`, `offset`, `trim`, `extend`, `fillet`, `chamfer`, `join`, `pedit_join`, `explode`, `burst`, `align`, `delete`, `replace_text`, `add_entity`. Use `edit_dwg_attributes` for title-block/block attributes.
 4. **Layer states (`.las`) & CAD utilities (`cad_utilities` group):**
    - `manage_dwg_layer_state` (`export` / `inspect` / `apply` / `save_to_dwg`; supports XRef layers `XrefName|LayerName` & UTF-8 BOM).
@@ -640,7 +640,7 @@ const char *kCookbookDwgEditEn = R"COOKBOOK(## Cookbook: `dwg_edit` (Existing DW
 
 const char *kCookbookDwgEditRu = R"COOKBOOK(## Справочник: `dwg_edit` (правка DWG / DXF и доработка чертежей из PDF)
 1. **Сначала инспекция:** `inspect_dwg(file_path)` (`mode="block_catalog"` для каталога блоков) и `audit_dwg(file_path, deep=true, auto_zoom_issues=true)`. На плотных чертежах запрашивай фрагмент через `query_dwg_spatial` (`bbox` или `center`+`radius`).
-2. **Векторный PDF -> редактируемый DXF/DWG (Волна 4):** если на входе только векторный PDF без исходника DWG, извлеки геометрию в реальном масштабе через `inspect_pdf_booklet(file_path="sheet.pdf", export_dxf_path="sheet.dxf", export_page=1, drawing_scale="1:100", dxf_layer_mode="by_color")`, затем доработай `.dxf` через `modify_dwg_geometry` и проверь через `audit_dwg`.
+2. **Векторный PDF -> редактируемый DXF/DWG (Волна 4):** если на входе только векторный PDF без исходника DWG, извлеки геометрию в реальном масштабе через `inspect_pdf_booklet(file_path="sheet.pdf", export_dxf_path="sheet.dxf", export_page=1, drawing_scale="1:100", dxf_layer_mode="color")`, затем доработай `.dxf` через `modify_dwg_geometry` и проверь через `audit_dwg`.
 3. **Точечные правки (`modify_dwg_geometry`):** передавай `file_path`, `output_path`, `operations[]` (по `handles`/`bbox` из `quality_report.top_issues[]`) и при необходимости `auto_zoom_issues=true`. Операции: `move`, `copy`, `rotate`, `scale`, `mirror`, `stretch`, `offset`, `trim`, `extend`, `fillet`, `chamfer`, `join`, `pedit_join`, `explode`, `burst`, `align`, `delete`, `replace_text`, `add_entity`. Для атрибутов штампа и блоков используй `edit_dwg_attributes`.
 4. **Состояния слоёв (`.las`) и утилиты (`cad_utilities`):**
    - `manage_dwg_layer_state` (`export` / `inspect` / `apply` / `save_to_dwg`; слои XRef `XrefName|LayerName` и UTF-8 BOM).
@@ -660,10 +660,10 @@ const char *kCookbookTwin3dEn = R"COOKBOOK(## Cookbook: `twin_3d` (Project Twin,
   {"mode":"build_parametric","name":"flange_assy","material":"Steel_45",
    "parts":[{"name":"base","type":"cylinder","radius":80,"height":20},
             {"name":"hub","type":"cylinder","radius":45,"height":35}],
-   "mates":[{"type":"coaxial","part_a":"base","part_b":"hub","axis":"Z"},
-            {"type":"coincident","part_a":"base","face_a":"top","part_b":"hub","face_b":"bottom"}],
+   "mates":[{"type":"coaxial","target":"base","part":"hub","axis":"axis_z"},
+            {"type":"coincident","target":"base","target_face":"top","part":"hub","part_face":"bottom"}],
    "export_step":true,"export_dwg":true,"dwg_views":["front","top","right","section"],
-   "section_axis":"Y","section_cut_m":0,"title_block_form":"gost_form1"}
+   "section_axis":"y","section_cut_m":0,"title_block_form":1}
   ```
   - Runs natively in C++20 (`AiMaterialCatalog` mass/CoM/inertia written to GOST 2.104 Form 1 or ISO 7200 stamp; native ISO 10303-21 STEP AP214 + IFC4 + STL/OBJ + 2D DWG with `ANSI31` section hatching around holes & `IR_Осевые` centerlines).
   - Also supports `mode="capabilities"` and `mode="execute_script"` (Python B-Rep when FreeCAD/CadQuery is installed).
@@ -687,10 +687,10 @@ const char *kCookbookTwin3dRu = R"COOKBOOK(## Справочник: `twin_3d` (P
   {"mode":"build_parametric","name":"flange_assy","material":"Steel_45",
    "parts":[{"name":"base","type":"cylinder","radius":80,"height":20},
             {"name":"hub","type":"cylinder","radius":45,"height":35}],
-   "mates":[{"type":"coaxial","part_a":"base","part_b":"hub","axis":"Z"},
-            {"type":"coincident","part_a":"base","face_a":"top","part_b":"hub","face_b":"bottom"}],
+   "mates":[{"type":"coaxial","target":"base","part":"hub","axis":"axis_z"},
+            {"type":"coincident","target":"base","target_face":"top","part":"hub","part_face":"bottom"}],
    "export_step":true,"export_dwg":true,"dwg_views":["front","top","right","section"],
-   "section_axis":"Y","section_cut_m":0,"title_block_form":"gost_form1"}
+   "section_axis":"y","section_cut_m":0,"title_block_form":1}
   ```
   - Работает нативно в C++20 без FreeCAD: считает массу/ЦМ/моменты инерции по `AiMaterialCatalog`, пишет массу в штамп ГОСТ 2.104 Форма 1 или ISO 7200, экспортирует STEP AP214 + IFC4 + STL/OBJ + 2D DWG с разрезом (штриховка `ANSI31` с обходом отверстий и осевые `IR_Осевые`).
   - Также доступны `mode="capabilities"` и `mode="execute_script"` (при наличии внешнего B-Rep ядра).
@@ -708,11 +708,11 @@ const char *kCookbookTwin3dRu = R"COOKBOOK(## Справочник: `twin_3d` (P
 const char *kCookbookOfficeDocsEn = R"COOKBOOK(## Cookbook: `office_docs` (Word, Excel, Vector PDF->DXF & Redline-Diff)
 - **Reading & 2D PDF Tables (Wave-4):** `read_document_content(file_path)` paginates via `offset_chars`/`max_chars` (text/Word/Excel) or 1-based `start_page`/`max_pages` (PDF/TIFF). Pass `extract_tables=true` on PDFs to extract 2D specification tables (preserving empty cells) and GOST/ISO/ASME title blocks.
 - **Vector PDF Drawing -> Editable DXF (Wave-4):**
-  `inspect_pdf_booklet(file_path="sheet.pdf", export_dxf_path="sheet.dxf", export_page=1, drawing_scale="1:100", dxf_layer_mode="by_color")` -> real-world mm CAD geometry ready for `modify_dwg_geometry` / `audit_dwg`.
+  `inspect_pdf_booklet(file_path="sheet.pdf", export_dxf_path="sheet.dxf", export_page=1, drawing_scale="1:100", dxf_layer_mode="color")` -> real-world mm CAD geometry ready for `modify_dwg_geometry` / `audit_dwg`.
 - **PDF Revision Redline-Diff (Wave-4):**
   `inspect_pdf_booklet(file_path="Rev2.pdf", compare_with_path="Rev1.pdf", output_diff_pdf="redline.pdf", include_diff_images=true)` -> aligns inserted/reordered sheets automatically, highlights added/deleted regions on a Redline PDF, and reports changed table cells & dimensions.
 - **3-Way Cross-Document Reconciliation (`PDF <-> Excel <-> DWG`):**
-  `audit_project_consistency(folder_path=..., report_docx_path=...)` reconciles PDF specification tables, Excel BOQs, DWG blocks/tables, and normative references; use `compare_document_versions` for pairwise document diffs.
+  `audit_project_consistency(files=[...], report_docx_path=...)` reconciles PDF specification tables, Excel BOQs, DWG blocks/tables, and normative references; use `compare_document_versions` for pairwise document diffs.
 - **Volume Release & Booklet Assembly (Wave-4):**
   `publish_dwg_album` and `assemble_expertise_booklet` support automatic title pages, table of contents, running page numbers, and `standards_profile` (`RU_GOST`/`ISO_5457`/`ASME_Y14`/`UNIVERSAL`).
 - **Word (`.docx`):** inspect with `inspect_word_structure(include_formatting=true)`; build with `build_gost_docx` (`include_gost_frame=false` for universal docs or `true` for framed docs); edit in place with `edit_word_document` (`replacements`, `edit_table_cells`, formatting, headers/footers, comments).
@@ -721,11 +721,11 @@ const char *kCookbookOfficeDocsEn = R"COOKBOOK(## Cookbook: `office_docs` (Word,
 const char *kCookbookOfficeDocsRu = R"COOKBOOK(## Справочник: `office_docs` (Word, Excel, PDF->DXF и Redline-сравнение PDF)
 - **Чтение и 2D-таблицы PDF (Волна 4):** `read_document_content(file_path)` читает частями через `offset_chars`/`max_chars` (текст/Word/Excel) или 1-based `start_page`/`max_pages` (PDF/TIFF). Для PDF передавай `extract_tables=true` — извлекаются 2D-таблицы спецификаций (с сохранением пустых ячеек) и основные надписи ГОСТ/ISO/ASME.
 - **Векторный PDF-чертёж -> DXF в реальном масштабе (Волна 4):**
-  `inspect_pdf_booklet(file_path="sheet.pdf", export_dxf_path="sheet.dxf", export_page=1, drawing_scale="1:100", dxf_layer_mode="by_color")` -> готовый `.dxf` для доработки в `modify_dwg_geometry` и проверки в `audit_dwg`.
+  `inspect_pdf_booklet(file_path="sheet.pdf", export_dxf_path="sheet.dxf", export_page=1, drawing_scale="1:100", dxf_layer_mode="color")` -> готовый `.dxf` для доработки в `modify_dwg_geometry` и проверки в `audit_dwg`.
 - **Визуальный Redline-Diff двух ревизий PDF (Волна 4):**
   `inspect_pdf_booklet(file_path="Rev2.pdf", compare_with_path="Rev1.pdf", output_diff_pdf="redline.pdf", include_diff_images=true)` -> автоматически сопоставляет вставленные/смещённые листы, строит Redline-PDF с подсветкой и отчёт изменённых таблиц и размеров.
 - **Трёхсторонняя сверка `PDF <-> Excel <-> DWG`:**
-  `audit_project_consistency(folder_path=..., report_docx_path=...)` сверяет спецификации PDF, ВОР Excel, блоки/таблицы DWG и ссылки на нормы; для попарного сравнения версий — `compare_document_versions`.
+  `audit_project_consistency(files=[...], report_docx_path=...)` сверяет спецификации PDF, ВОР Excel, блоки/таблицы DWG и ссылки на нормы; для попарного сравнения версий — `compare_document_versions`.
 - **Выпуск томов с титулом и содержанием (Волна 4):**
   `publish_dwg_album` и `assemble_expertise_booklet` поддерживают авто-титул, содержание, сквозную нумерацию страниц и `standards_profile` (`RU_GOST`/`ISO_5457`/`ASME_Y14`/`UNIVERSAL`).
 - **Word (`.docx`):** инспекция `inspect_word_structure(include_formatting=true)`; создание `build_gost_docx` (`include_gost_frame=false` или `true`); точечная правка `edit_word_document` (`replacements`, `edit_table_cells`, форматирование, колонтитулы, комментарии).

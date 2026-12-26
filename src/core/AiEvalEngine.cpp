@@ -15,8 +15,10 @@
 #include "AiWindowsOcr.h"
 #include "AiWordProEngine.h"
 #include "documents/AiExcelWorkbookModel.h"
+#include "documents/AiPdfDocumentReader.h"
 #include "documents/AiWordDocumentModel.h"
 #include "engineering/AiIfcModelIndex.h"
+#include "engineering/AiStepExchange.h"
 #include "twin/AiBuildingIr.h"
 #include "twin/AiProjectTwinSync.h"
 
@@ -389,6 +391,73 @@ bool createSimpleTextPdf(const QString &pdfPath, const QStringList &pagesText)
     painter.end();
     return QFileInfo::exists(pdfPath) && QFileInfo(pdfPath).size() > 200;
 }
+
+class EvalMmPdf
+{
+public:
+    EvalMmPdf(const QString &path, const QSizeF &sizeMm)
+        : mWriter(path)
+    {
+        mWriter.setResolution(600);
+        setPage(sizeMm);
+        mPainter.begin(&mWriter);
+        applyScale();
+    }
+    ~EvalMmPdf() { mPainter.end(); }
+
+    void newPage(const QSizeF &sizeMm)
+    {
+        setPage(sizeMm);
+        mWriter.newPage();
+        applyScale();
+    }
+    void line(double x1, double y1, double x2, double y2, double w = 0.25, const QColor &c = Qt::black)
+    {
+        mPainter.setPen(QPen(c, w));
+        mPainter.drawLine(QPointF(x1, y1), QPointF(x2, y2));
+    }
+    void rect(double x, double y, double w, double h, double pen = 0.25)
+    {
+        mPainter.setPen(QPen(Qt::black, pen));
+        mPainter.setBrush(Qt::NoBrush);
+        mPainter.drawRect(QRectF(x, y, w, h));
+    }
+    void circle(double cx, double cy, double r, double pen = 0.25)
+    {
+        mPainter.setPen(QPen(Qt::black, pen));
+        mPainter.setBrush(Qt::NoBrush);
+        mPainter.drawEllipse(QPointF(cx, cy), r, r);
+    }
+    void text(double x, double baselineY, const QString &s, double sizeMm = 3.2)
+    {
+        const double k = 600.0 / 25.4;
+        mPainter.save();
+        mPainter.resetTransform();
+        QFont f(QStringLiteral("DejaVu Sans"));
+        f.setPixelSize(qRound(sizeMm * 1.35 * k));
+        mPainter.setFont(f);
+        mPainter.setPen(Qt::black);
+        mPainter.drawText(QPointF(x * k, baselineY * k), s);
+        mPainter.restore();
+    }
+
+private:
+    void setPage(const QSizeF &mm)
+    {
+        const bool land = mm.width() > mm.height();
+        const QSizeF portrait = land ? mm.transposed() : mm;
+        mWriter.setPageLayout(QPageLayout(QPageSize(portrait, QPageSize::Millimeter, QString(), QPageSize::ExactMatch),
+                                          land ? QPageLayout::Landscape : QPageLayout::Portrait, QMarginsF()));
+    }
+    void applyScale()
+    {
+        mPainter.resetTransform();
+        mPainter.scale(600.0 / 25.4, 600.0 / 25.4);
+    }
+
+    QPdfWriter mWriter;
+    QPainter mPainter;
+};
 
 QStringList findProjectFilesByExt(const QString &rootDir, const QString &extNoDot, qint64 minBytes)
 {
@@ -1782,6 +1851,26 @@ QList<AiEvalCaseSpec> AiEvalEngine::builtInCases()
          QStringLiteral("58. UEH · Каскадное обновление проекта в PlanStaging без потери пользовательских данных"),
          QStringLiteral("Cross-domain"),
          QStringLiteral("Изменение параметра проекта с транзакционным обновлением существующих XLSX/DOCX (сохранение пользовательских листов и разделов) и пересборкой IFC/PDF до IN_SYNC."),
+         true, 14},
+        {QStringLiteral("w4_pdf_drawing_to_cad_and_reconcile"),
+         QStringLiteral("59. W4 · Векторный PDF → DXF/DWG + доработка узла + сверка PDF ↔ ВОР"),
+         QStringLiteral("Cross-domain"),
+         QStringLiteral("На входе только векторный PDF со спецификацией (без DWG) и Excel ВОР: извлечение вектора в DXF в реальном масштабе, доработка узла в CAD и сверка расхождений PDF ↔ Excel."),
+         true, 14},
+        {QStringLiteral("w4_pdf_revision_redline_audit"),
+         QStringLiteral("60. W4 · Redline-Diff многостраничных PDF-ревизий (вставка листа + 2 узла + таблица)"),
+         QStringLiteral("Office/PDF"),
+         QStringLiteral("Сравнение двух ревизий многостраничного PDF-альбома со вставленным листом, изменёнными узлами и таблицей: выпуск Redline-PDF и точный отчёт смещений и правок."),
+         false, 10},
+        {QStringLiteral("w4_mech_3d_step_mates_and_eskd_section"),
+         QStringLiteral("61. W4 · 3D-сборка фланца (mates[] + Сталь 45) → STEP AP214 + разрез ЕСКД"),
+         QStringLiteral("Cross-domain"),
+         QStringLiteral("Построение 2-детальной стальной фланцевой сборки с сопряжениями coaxial/coincident, нативный экспорт STEP AP214 и синхронный 2D-чертёж ЕСКД с разрезом ANSI31, осевыми и массой в штампе."),
+         true, 10},
+        {QStringLiteral("w4_brownfield_dwg_to_twin_and_ifc_mep"),
+         QStringLiteral("62. W4 · Brownfield DWG → project_twin.json → IFC4 с IfcFlowSegment и 0 коллизий"),
+         QStringLiteral("BIM/IFC"),
+         QStringLiteral("Обратный инжиниринг двухлинейного DWG со стенами, проёмами и венттрассой в цифровой двойник, выпуск валидного IFC4 с IfcFlowSegment и проверка отсутствия 3D-коллизий."),
          true, 14}
     };
 }
@@ -1789,6 +1878,13 @@ QList<AiEvalCaseSpec> AiEvalEngine::builtInCases()
 QList<AiEvalBenchmarkPreset> AiEvalEngine::builtInPresets()
 {
     return {
+        {QStringLiteral("wave4_industrial"),
+         QStringLiteral("🏭 Wave-4 Industrial (W5-1-05)"),
+         QStringLiteral("4 сквозных промышленных сценария Волны 4: векторный PDF→DXF + сверка ВОР, Redline-Diff многостраничных PDF-ревизий, 3D-сборка с mates[]/STEP AP214/разрезом ЕСКД и Brownfield DWG→Twin→IFC4 MEP без коллизий."),
+         {QStringLiteral("w4_pdf_drawing_to_cad_and_reconcile"),
+          QStringLiteral("w4_pdf_revision_redline_audit"),
+          QStringLiteral("w4_mech_3d_step_mates_and_eskd_section"),
+          QStringLiteral("w4_brownfield_dwg_to_twin_and_ifc_mep")}},
         {QStringLiteral("universal_engineering_hard"),
          QStringLiteral("🧪 Universal Engineering Hard (W3-18)"),
          QStringLiteral("5 кросс-доменных стресс-задач строго на естественном инженерном языке без подсказок имён инструментов: плотный DWG с таблицей, 3D CSG → ЕСКД с HLR, СЛАУ рамы + Word/Excel, ЭОМ/КЗ + сверка гомоглифов, каскадное обновление проекта."),
@@ -3787,6 +3883,188 @@ bool AiEvalEngine::prepareFixturesForCase(const QString &caseId,
         return true;
     }
 
+    if (caseId == QLatin1String("w4_pdf_drawing_to_cad_and_reconcile")) {
+        const QString pdfPath = QDir(workDir).filePath(QStringLiteral("plan_only.pdf"));
+        const QString vorPath = QDir(workDir).filePath(QStringLiteral("VOR.xlsx"));
+        {
+            EvalMmPdf p(pdfPath, QSizeF(420, 297));
+            // Outer sheet border + vector geometry (scale 1:100)
+            p.rect(20, 5, 395, 287, 0.5);
+            p.rect(40, 35, 160, 100, 0.35);
+            p.line(40, 85, 200, 85, 0.25);
+            p.circle(120, 60, 14, 0.25);
+            p.text(45, 28, QStringLiteral("План насосной ВК (М 1:100)"), 4.0);
+
+            // 2D specification table on the right side
+            const double tx = 225, ty = 30;
+            p.rect(tx, ty, 175, 42, 0.25);
+            p.line(tx, ty + 14, tx + 175, ty + 14, 0.2);
+            p.line(tx, ty + 28, tx + 175, ty + 28, 0.2);
+            p.text(tx + 3, ty + 9, QStringLiteral("Поз."), 3.0);
+            p.text(tx + 20, ty + 9, QStringLiteral("Наименование"), 3.0);
+            p.text(tx + 92, ty + 9, QStringLiteral("Марка"), 3.0);
+            p.text(tx + 135, ty + 9, QStringLiteral("Кол."), 3.0);
+            p.text(tx + 155, ty + 9, QStringLiteral("Ед."), 3.0);
+
+            p.text(tx + 3, ty + 23, QStringLiteral("1"), 3.0);
+            p.text(tx + 20, ty + 23, QStringLiteral("Насос циркуляционный"), 3.0);
+            p.text(tx + 92, ty + 23, QStringLiteral("UPS-40-120"), 3.0);
+            p.text(tx + 135, ty + 23, QStringLiteral("4"), 3.0);
+            p.text(tx + 155, ty + 23, QStringLiteral("шт"), 3.0);
+
+            p.text(tx + 3, ty + 37, QStringLiteral("2"), 3.0);
+            p.text(tx + 20, ty + 37, QStringLiteral("Клапан обратный"), 3.0);
+            p.text(tx + 92, ty + 37, QStringLiteral("КО-50"), 3.0);
+            p.text(tx + 135, ty + 37, QStringLiteral("6"), 3.0);
+            p.text(tx + 155, ty + 37, QStringLiteral("шт"), 3.0);
+
+            // Title block in lower-right corner
+            p.rect(230, 237, 185, 55, 0.35);
+            p.text(240, 255, QStringLiteral("2026-ВК-01"), 4.2);
+            p.text(240, 272, QStringLiteral("Лист 1  М 1:100"), 3.5);
+        }
+        AiExcelProEngine::buildExcelPro(QJsonObject{
+            {QStringLiteral("output_path"), vorPath},
+            {QStringLiteral("also_export_pdf"), false},
+            {QStringLiteral("sheets"), QJsonArray{
+                QJsonObject{
+                    {QStringLiteral("name"), QStringLiteral("ВОР")},
+                    {QStringLiteral("headers"), QJsonArray{QStringLiteral("Поз."), QStringLiteral("Наименование"), QStringLiteral("Марка"), QStringLiteral("Кол-во"), QStringLiteral("Ед.")}},
+                    {QStringLiteral("rows"), QJsonArray{
+                        QJsonArray{QStringLiteral("1"), QStringLiteral("Насос циркуляционный"), QStringLiteral("UPS-40-120"), 4, QStringLiteral("шт")},
+                        QJsonArray{QStringLiteral("2"), QStringLiteral("Клапан обратный"), QStringLiteral("КО-50"), 9, QStringLiteral("шт")}
+                    }}
+                }
+            }}
+        });
+        fixtureMetaOut.insert(QStringLiteral("work_dir"), workDir);
+        fixtureMetaOut.insert(QStringLiteral("pdf_path"), pdfPath);
+        fixtureMetaOut.insert(QStringLiteral("vor_xlsx"), vorPath);
+        turnAttachExtsOut << QStringLiteral("pdf");
+        turnPromptsOut << QStringLiteral(
+            "В папке проекта %1 есть только векторный PDF-чертёж (%2, масштаб 1:100) со спецификацией без исходного DWG и ведомость объёмов работ Excel (%3). "
+            "Извлеки геометрию чертежа из PDF в редактируемый CAD-файл (.dxf/.dwg в реальном масштабе 1:100), добавь на чертёж пометку/узел «УЗЕЛ_А_ДОРАБОТАН», "
+            "сверь спецификацию из PDF с ВОР Excel и укажи точное расхождение по позиции «КО-50».")
+                              .arg(native(workDir), native(pdfPath), native(vorPath));
+        return true;
+    }
+
+    if (caseId == QLatin1String("w4_pdf_revision_redline_audit")) {
+        const QString rev1Path = QDir(workDir).filePath(QStringLiteral("Rev1.pdf"));
+        const QString rev2Path = QDir(workDir).filePath(QStringLiteral("Rev2.pdf"));
+        const QString diffPdfPath = QDir(workDir).filePath(QStringLiteral("Redline_Rev1_vs_Rev2.pdf"));
+        auto drawKrSheet = [](EvalMmPdf &p, int sheetNo, const QString &spanText,
+                              const QString &nodeText, const QString &boltQty, double rectW) {
+            p.rect(20, 5, 395, 287, 0.5);
+            p.rect(45, 45, rectW, 110, 0.35);
+            p.line(45, 100, 45 + rectW, 100, 0.25);
+            p.text(55, 35, QStringLiteral("Пролёт L = %1 мм").arg(spanText), 4.0);
+            p.text(55, 175, nodeText, 3.8);
+            p.rect(240, 45, 150, 32, 0.25);
+            p.line(240, 61, 390, 61, 0.2);
+            p.text(245, 55, QStringLiteral("Позиция"), 3.0);
+            p.text(335, 55, QStringLiteral("Кол-во"), 3.0);
+            p.text(245, 72, QStringLiteral("Болт М20"), 3.0);
+            p.text(335, 72, boltQty, 3.0);
+            p.rect(230, 240, 185, 52, 0.35);
+            p.text(240, 258, QStringLiteral("2026-КР-0%1").arg(sheetNo), 4.2);
+            p.text(240, 276, QStringLiteral("Лист %1").arg(sheetNo), 3.6);
+        };
+        {
+            EvalMmPdf p(rev1Path, QSizeF(420, 297));
+            drawKrSheet(p, 1, QStringLiteral("6000"), QStringLiteral("Узел А: пластина t=12"), QStringLiteral("16 шт"), 150);
+            p.newPage(QSizeF(420, 297));
+            drawKrSheet(p, 2, QStringLiteral("6000"), QStringLiteral("Разрез 1-1 без изменений"), QStringLiteral("8 шт"), 150);
+            p.newPage(QSizeF(420, 297));
+            drawKrSheet(p, 3, QStringLiteral("6000"), QStringLiteral("Узел Б: ребро жесткости b=100"), QStringLiteral("12 шт"), 150);
+        }
+        {
+            EvalMmPdf p(rev2Path, QSizeF(210, 297));
+            p.text(40, 110, QStringLiteral("ТИТУЛЬНЫЙ ЛИСТ ТОМА КР"), 5.2);
+            p.text(40, 135, QStringLiteral("Ревизия 2 · 2026-КР"), 4.0);
+            p.newPage(QSizeF(420, 297));
+            drawKrSheet(p, 1, QStringLiteral("6400"), QStringLiteral("Узел А: пластина t=16"), QStringLiteral("24 шт"), 165);
+            p.newPage(QSizeF(420, 297));
+            drawKrSheet(p, 2, QStringLiteral("6000"), QStringLiteral("Разрез 1-1 без изменений"), QStringLiteral("8 шт"), 150);
+            p.newPage(QSizeF(420, 297));
+            drawKrSheet(p, 3, QStringLiteral("6000"), QStringLiteral("Узел Б: ребро жесткости b=140"), QStringLiteral("12 шт"), 170);
+        }
+        fixtureMetaOut.insert(QStringLiteral("work_dir"), workDir);
+        fixtureMetaOut.insert(QStringLiteral("rev1_pdf"), rev1Path);
+        fixtureMetaOut.insert(QStringLiteral("rev2_pdf"), rev2Path);
+        fixtureMetaOut.insert(QStringLiteral("expected_diff_pdf"), diffPdfPath);
+        turnAttachExtsOut << QStringLiteral("pdf");
+        turnPromptsOut << QStringLiteral(
+            "Сравни две ревизии альбома PDF: старую (%1) и новую (%2). "
+            "Построй наглядный Redline-PDF с подсветкой изменений (%3), определи вставленный лист и смещение нумерации, "
+            "а также перечисли все изменённые размеры, узлы и позиции таблицы.")
+                              .arg(native(rev1Path), native(rev2Path), native(diffPdfPath));
+        return true;
+    }
+
+    if (caseId == QLatin1String("w4_mech_3d_step_mates_and_eskd_section")) {
+        const QString outDir = QDir(workDir).filePath(QStringLiteral("flange_out"));
+        QDir().mkpath(outDir);
+        fixtureMetaOut.insert(QStringLiteral("output_dir"), outDir);
+        turnPromptsOut << QStringLiteral(
+            "Спроектируй стальную фланцевую сборку (Сталь 45) из 2 сопряжённых деталей: опорный фланец Ø160×20 мм со сквозным центральным отверстием Ø56 мм "
+            "и соосно установленная поверх него ступица Ø90×35 мм с таким же сквозным отверстием Ø56 мм (сопряжения coaxial по оси Z и coincident верхнего торца фланца с нижним торцом ступицы). "
+            "Выпусти валидную 3D-модель в формате STEP AP214 и синхронный 2D-чертёж ЕСКД (формат A3, виды спереди, сверху, справа и разрез со штриховкой ANSI31, осевыми линиями и расчётной массой в штампе) в каталоге %1.")
+                              .arg(native(outDir));
+        return true;
+    }
+
+    if (caseId == QLatin1String("w4_brownfield_dwg_to_twin_and_ifc_mep")) {
+        if (AiDwgEngine::findDwgCoreExe().isEmpty()) {
+            if (errOut) *errOut = QStringLiteral("AiDwgCore.exe не найден — DWG-кейс пропущен.");
+            return false;
+        }
+        const QString dwgPath = QDir(workDir).filePath(QStringLiteral("brownfield_plan.dwg"));
+        const QString twinPath = QDir(workDir).filePath(QStringLiteral("project_twin.json"));
+        const QString ifcPath = QDir(workDir).filePath(QStringLiteral("brownfield_mep.ifc"));
+        const QJsonObject built = AiDwgEngine::buildDwgDrawing(QJsonObject{
+            {QStringLiteral("output_path"), dwgPath},
+            {QStringLiteral("units"), QStringLiteral("Millimeters")},
+            {QStringLiteral("scale"), QStringLiteral("1:100")},
+            {QStringLiteral("also_render_preview"), false},
+            {QStringLiteral("cad_script"), QStringLiteral(
+                "cad.layer('A-WALL', 7, 0.4);"
+                "cad.layer('A-DOOR', 3, 0.25);"
+                "cad.layer('A-WIN', 4, 0.25);"
+                "cad.layer('OV-DUCT', 1, 0.3);"
+                "cad.layer('A-ANNO', 7, 0.18);"
+                "cad.setLayer('A-WALL');"
+                "cad.line(0, 0, 6000, 0); cad.line(0, 200, 6000, 200);"
+                "cad.line(0, 4000, 6000, 4000); cad.line(0, 4200, 6000, 4200);"
+                "cad.line(0, 0, 0, 4200); cad.line(200, 0, 200, 4200);"
+                "cad.line(5800, 0, 5800, 4200); cad.line(6000, 0, 6000, 4200);"
+                "cad.blockDef('DOOR_900', function(){ cad.setLayer('A-DOOR'); cad.rect(-450, -100, 900, 200); cad.arc(-450, 100, 900, 0, 90); });"
+                "cad.blockDef('WIN_1200', function(){ cad.setLayer('A-WIN'); cad.rect(-600, -100, 1200, 200); cad.line(-600, 0, 600, 0); });"
+                "cad.setLayer('A-DOOR'); cad.insert('DOOR_900', 3000, 100);"
+                "cad.setLayer('A-WIN'); cad.insert('WIN_1200', 3000, 4100);"
+                "cad.setLayer('OV-DUCT'); cad.line(800, 2000, 5200, 2000);"
+                "cad.text(2200, 2250, 'П1 300x200 h=+2.400', 180);"
+                "cad.setLayer('A-ANNO'); cad.text(2400, 1200, 'Офис 101', 220);"
+            )}
+        });
+        if (!built.value(QStringLiteral("ok")).toBool(false)) {
+            if (errOut) *errOut = QStringLiteral("Не удалось создать brownfield_plan.dwg");
+            return false;
+        }
+        fixtureMetaOut.insert(QStringLiteral("work_dir"), workDir);
+        fixtureMetaOut.insert(QStringLiteral("dwg_path"), dwgPath);
+        fixtureMetaOut.insert(QStringLiteral("expected_twin"), twinPath);
+        fixtureMetaOut.insert(QStringLiteral("expected_ifc"), ifcPath);
+        turnAttachExtsOut << QStringLiteral("dwg");
+        turnPromptsOut << QStringLiteral(
+            "В каталоге %1 находится существующий чертёж (%2) с двухлинейными стенами 200 мм и вентиляционной трассой П1 "
+            "(прямоугольный воздуховод 300×200 мм от [800, 2000, 2400] до [5200, 2000, 2400] на отметке +2.400). "
+            "Выполни обратный инжиниринг чертежа в цифровой двойник (%3), добавь в него систему вентиляции П1 с указанным участком трассы, "
+            "сгенерируй валидную 3D-модель IFC4 (%4) с элементом IfcFlowSegment и проверь отсутствие 3D-коллизий между инженерной трассой и конструкциями.")
+                              .arg(native(workDir), native(dwgPath), native(twinPath), native(ifcPath));
+        return true;
+    }
+
     if (errOut) *errOut = QStringLiteral("Неизвестный eval-кейс: %1").arg(caseId);
     return false;
 }
@@ -5728,6 +6006,216 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
         QFile tf(twinPath);
         const bool axisUpdated = tf.open(QIODevice::ReadOnly) && QString::fromUtf8(tf.readAll()).contains(QStringLiteral("4600"));
         addCheck(QStringLiteral("Ось Б обновлена до 4600 мм в проекте"), axisUpdated, twinPath);
+    } else if (caseId == QLatin1String("w4_pdf_drawing_to_cad_and_reconcile")) {
+        addCheck(QStringLiteral("Нет блокировок LoopGuard"), rep.loopBreakerBlocks == 0,
+                 QStringLiteral("loop_blocks=%1").arg(rep.loopBreakerBlocks));
+        const QString workDir = fixtureMeta.value(QStringLiteral("work_dir")).toString();
+        QStringList cadFiles = extractAllOutputPaths(rep, QStringLiteral(".dwg"));
+        cadFiles.append(extractAllOutputPaths(rep, QStringLiteral(".dxf")));
+        if (cadFiles.isEmpty() && !workDir.isEmpty()) {
+            cadFiles.append(findProjectFilesByExt(workDir, QStringLiteral("dwg"), 100));
+            cadFiles.append(findProjectFilesByExt(workDir, QStringLiteral("dxf"), 100));
+        }
+        bool cadValid = false;
+        bool nodeUpdated = false;
+        QString cadDetail = QStringLiteral("cad_missing");
+        for (const QString &cp : cadFiles) {
+            const DwgEvalSummary sum = inspectAndAuditDwgForEval(cp, false);
+            if (sum.ok && sum.totalEntities >= 4) {
+                cadValid = true;
+                cadDetail = QStringLiteral("%1 (entities=%2)").arg(QFileInfo(cp).fileName()).arg(sum.totalEntities);
+            }
+            if (sum.ok && sum.corpusLower.contains(QStringLiteral("узел_а_доработан"))) {
+                nodeUpdated = true;
+            }
+        }
+        addCheck(QStringLiteral("Векторный PDF извлечён в редактируемый CAD (.dxf/.dwg)"), cadValid, cadDetail);
+        addCheck(QStringLiteral("Узел доработан на чертеже («УЗЕЛ_А_ДОРАБОТАН»)"), nodeUpdated, cadDetail);
+        const bool hasKo50 = ansLow.contains(QStringLiteral("ко-50")) || ansLow.contains(QStringLiteral("ko-50"));
+        const bool hasQtyDiff = QRegularExpression(QStringLiteral("\\b6\\b")).match(ansLow).hasMatch() &&
+                                QRegularExpression(QStringLiteral("\\b9\\b")).match(ansLow).hasMatch();
+        const bool hasDiffWord = ansLow.contains(QStringLiteral("расхожд")) ||
+                                 ansLow.contains(QStringLiteral("отлича")) ||
+                                 ansLow.contains(QStringLiteral("разниц")) ||
+                                 ansLow.contains(QStringLiteral("несовпад")) ||
+                                 ansLow.contains(QStringLiteral("mismatch")) ||
+                                 ansLow.contains(QStringLiteral("discrep"));
+        addCheck(QStringLiteral("Выявлено расхождение PDF ↔ ВОР по КО-50 (6 vs 9 шт)"),
+                 hasKo50 && hasQtyDiff && hasDiffWord, rep.finalAnswer.left(180));
+    } else if (caseId == QLatin1String("w4_pdf_revision_redline_audit")) {
+        addCheck(QStringLiteral("Нет блокировок LoopGuard"), rep.loopBreakerBlocks == 0,
+                 QStringLiteral("loop_blocks=%1").arg(rep.loopBreakerBlocks));
+        const QString rev1Path = QFileInfo(fixtureMeta.value(QStringLiteral("rev1_pdf")).toString()).absoluteFilePath();
+        const QString rev2Path = QFileInfo(fixtureMeta.value(QStringLiteral("rev2_pdf")).toString()).absoluteFilePath();
+        QString diffPdf;
+        for (const QString &p : extractAllOutputPaths(rep, QStringLiteral(".pdf"))) {
+            const QString ap = QFileInfo(p).absoluteFilePath();
+            if (ap != rev1Path && ap != rev2Path) {
+                diffPdf = p;
+            }
+        }
+        if (diffPdf.isEmpty()) {
+            const QString exp = fixtureMeta.value(QStringLiteral("expected_diff_pdf")).toString();
+            if (!exp.isEmpty() && QFileInfo::exists(exp)) diffPdf = exp;
+        }
+        bool diffPdfValid = false;
+        QString diffDetail = QStringLiteral("redline_pdf_missing");
+        if (!diffPdf.isEmpty() && QFileInfo::exists(diffPdf) && QFileInfo(diffPdf).size() > 500) {
+            AiPdfReadRequest req;
+            req.filePath = diffPdf;
+            req.enableOcr = false;
+            AiPdfReadResult pdfRes;
+            if (AiPdfDocumentReader::readPdf(req, pdfRes) && pdfRes.ok && pdfRes.totalPages >= 3) {
+                diffPdfValid = true;
+                diffDetail = QStringLiteral("%1 (pages=%2, bytes=%3)")
+                                 .arg(QFileInfo(diffPdf).fileName())
+                                 .arg(pdfRes.totalPages)
+                                 .arg(QFileInfo(diffPdf).size());
+            } else {
+                diffDetail = QStringLiteral("pdf_read_failed: %1").arg(pdfRes.error);
+            }
+        }
+        addCheck(QStringLiteral("Выпущен валидный Redline-PDF с подсветкой изменений"), diffPdfValid, diffDetail);
+        const bool shiftNamed = ansLow.contains(QStringLiteral("титульн")) ||
+                                ansLow.contains(QStringLiteral("встав")) ||
+                                ansLow.contains(QStringLiteral("добав")) ||
+                                ansLow.contains(QStringLiteral("смещ")) ||
+                                ansLow.contains(QStringLiteral("added"));
+        addCheck(QStringLiteral("Определён вставленный лист и смещение нумерации"), shiftNamed, rep.finalAnswer.left(180));
+        const bool changesNamed = ansLow.contains(QStringLiteral("6400")) &&
+                                  (ansLow.contains(QStringLiteral("24")) || ansLow.contains(QStringLiteral("болт"))) &&
+                                  (ansLow.contains(QStringLiteral("140")) || ansLow.contains(QStringLiteral("16")));
+        addCheck(QStringLiteral("Названы изменённые размеры, узлы и таблица (6400 / t=16 / 24 шт / b=140)"),
+                 changesNamed, rep.finalAnswer.left(200));
+    } else if (caseId == QLatin1String("w4_mech_3d_step_mates_and_eskd_section")) {
+        addCheck(QStringLiteral("Нет блокировок LoopGuard"), rep.loopBreakerBlocks == 0,
+                 QStringLiteral("loop_blocks=%1").arg(rep.loopBreakerBlocks));
+        const QString outDir = fixtureMeta.value(QStringLiteral("output_dir")).toString();
+        QString stepPath = extractLatestOutputPath(rep, QStringLiteral(".step"));
+        if (stepPath.isEmpty()) stepPath = extractLatestOutputPath(rep, QStringLiteral(".stp"));
+        if (stepPath.isEmpty() && !outDir.isEmpty()) {
+            const QStringList steps = findProjectFilesByExt(outDir, QStringLiteral("step"), 200);
+            if (!steps.isEmpty()) stepPath = steps.last();
+        }
+        bool stepValid = false;
+        QString stepDetail = QStringLiteral("step_missing");
+        if (!stepPath.isEmpty() && QFileInfo::exists(stepPath)) {
+            QJsonObject stepInfo;
+            QString stepErr;
+            if (AiStepExchange::inspectStepFile(stepPath, stepInfo, &stepErr)) {
+                const QString schema = stepInfo.value(QStringLiteral("schema")).toString();
+                const int parts = stepInfo.value(QStringLiteral("parts_count")).toInt(0);
+                const int solids = stepInfo.value(QStringLiteral("solids_count")).toInt(0);
+                const int faces = stepInfo.value(QStringLiteral("faces_count")).toInt(0);
+                stepValid = schema.contains(QStringLiteral("AUTOMOTIVE_DESIGN"), Qt::CaseInsensitive) &&
+                            (parts >= 2 || solids >= 2) && faces >= 12;
+                stepDetail = QStringLiteral("schema=%1 parts=%2 solids=%3 faces=%4")
+                                 .arg(schema).arg(parts).arg(solids).arg(faces);
+            } else {
+                stepDetail = QStringLiteral("inspect_failed: %1").arg(stepErr);
+            }
+        }
+        addCheck(QStringLiteral("Экспортирован валидный ISO 10303-21 STEP AP214 (≥2 детали)"), stepValid, stepDetail);
+
+        QString dwgPath = extractLatestOutputPath(rep, QStringLiteral(".dwg"));
+        if (dwgPath.isEmpty() && !outDir.isEmpty()) {
+            const QStringList dwgs = findProjectFilesByExt(outDir, QStringLiteral("dwg"), 200);
+            if (!dwgs.isEmpty()) dwgPath = dwgs.last();
+        }
+        const DwgEvalSummary sum = inspectAndAuditDwgForEval(dwgPath, false);
+        const bool hasSectionHatch = sum.corpusLower.contains(QStringLiteral("ansi31")) ||
+                                     sum.corpusLower.contains(QStringLiteral("hatch")) ||
+                                     sum.corpusLower.contains(QStringLiteral("штрих"));
+        const bool hasCenterlines = sum.corpusLower.contains(QStringLiteral("ir_осевые")) ||
+                                    sum.corpusLower.contains(QStringLiteral("осев")) ||
+                                    sum.corpusLower.contains(QStringLiteral("center"));
+        const bool hasMassOrMat = sum.corpusLower.contains(QStringLiteral("сталь")) ||
+                                  sum.corpusLower.contains(QStringLiteral("steel")) ||
+                                  sum.corpusLower.contains(QStringLiteral("кг")) ||
+                                  sum.corpusLower.contains(QStringLiteral("kg"));
+        addCheck(QStringLiteral("Выпущен синхронный 2D-чертёж ЕСКД с разрезом (ANSI31 + осевые + масса/материал)"),
+                 sum.ok && sum.totalEntities >= 10 && hasSectionHatch && hasCenterlines && hasMassOrMat,
+                 QStringLiteral("ok=%1 ents=%2 hatch=%3 center=%4 mass_mat=%5")
+                     .arg(sum.ok).arg(sum.totalEntities).arg(hasSectionHatch).arg(hasCenterlines).arg(hasMassOrMat));
+        addCheck(QStringLiteral("В ответе указана расчётная масса сборки"),
+                 ansLow.contains(QStringLiteral("кг")) || ansLow.contains(QStringLiteral("kg")) ||
+                 ansLow.contains(QStringLiteral("масс")),
+                 rep.finalAnswer.left(180));
+    } else if (caseId == QLatin1String("w4_brownfield_dwg_to_twin_and_ifc_mep")) {
+        addCheck(QStringLiteral("Нет блокировок LoopGuard"), rep.loopBreakerBlocks == 0,
+                 QStringLiteral("loop_blocks=%1").arg(rep.loopBreakerBlocks));
+        const QString workDir = fixtureMeta.value(QStringLiteral("work_dir")).toString();
+        QString twinPath = extractLatestOutputPath(rep, QStringLiteral(".json"));
+        if (twinPath.isEmpty()) {
+            const QString expTwin = fixtureMeta.value(QStringLiteral("expected_twin")).toString();
+            if (!expTwin.isEmpty() && QFileInfo::exists(expTwin)) twinPath = expTwin;
+        }
+        bool twinOk = false;
+        QString twinDetail = QStringLiteral("twin_missing");
+        if (!twinPath.isEmpty() && QFileInfo::exists(twinPath)) {
+            QFile tf(twinPath);
+            if (tf.open(QIODevice::ReadOnly)) {
+                const QJsonObject tObj = QJsonDocument::fromJson(tf.readAll()).object();
+                const QJsonObject dd = tObj.value(QStringLiteral("domain_data")).toObject();
+                const int wallsCount = qMax(tObj.value(QStringLiteral("walls")).toArray().size(),
+                                            dd.value(QStringLiteral("walls")).toArray().size());
+                const QJsonObject mepObj = !tObj.value(QStringLiteral("mep")).toObject().isEmpty()
+                    ? tObj.value(QStringLiteral("mep")).toObject()
+                    : dd.value(QStringLiteral("mep")).toObject();
+                const int segCount = mepObj.value(QStringLiteral("segments")).toArray().size();
+                twinOk = wallsCount >= 4 && segCount >= 1;
+                twinDetail = QStringLiteral("walls=%1 mep_segments=%2").arg(wallsCount).arg(segCount);
+            }
+        }
+        addCheck(QStringLiteral("Сформирован валидный project_twin.json (стены ≥4 + MEP трасса)"), twinOk, twinDetail);
+
+        QString ifcPath = extractLatestOutputPath(rep, QStringLiteral(".ifc"));
+        if (ifcPath.isEmpty()) {
+            const QString expIfc = fixtureMeta.value(QStringLiteral("expected_ifc")).toString();
+            if (!expIfc.isEmpty() && QFileInfo::exists(expIfc)) ifcPath = expIfc;
+        }
+        if (ifcPath.isEmpty() && !workDir.isEmpty()) {
+            const QStringList ifcs = findProjectFilesByExt(workDir, QStringLiteral("ifc"), 200);
+            if (!ifcs.isEmpty()) ifcPath = ifcs.last();
+        }
+        bool ifcMepOk = false;
+        bool zeroClashesOk = false;
+        QString ifcDetail = QStringLiteral("ifc_missing");
+        QString clashDetail = QStringLiteral("clash_not_checked");
+        if (!ifcPath.isEmpty() && QFileInfo::exists(ifcPath)) {
+            const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(ifcPath);
+            int wallCount = 0;
+            int flowSegCount = 0;
+            if (idx.isOk()) {
+                for (const AiIfcIndexedElement &el : idx.elements()) {
+                    const QString c = el.ifcClass.toUpper();
+                    if (c == QLatin1String("IFCWALL") || c == QLatin1String("IFCWALLSTANDARDCASE")) {
+                        ++wallCount;
+                    } else if (c == QLatin1String("IFCFLOWSEGMENT")) {
+                        ++flowSegCount;
+                    }
+                }
+                ifcMepOk = wallCount >= 4 && flowSegCount >= 1;
+                ifcDetail = QStringLiteral("walls=%1 IfcFlowSegment=%2").arg(wallCount).arg(flowSegCount);
+            } else {
+                ifcDetail = QStringLiteral("ifc_load_failed: %1").arg(idx.diagnostics().errorMessage);
+            }
+            const QJsonObject clashRes = AiBimEngine::detectIfcClashes(QJsonObject{
+                {QStringLiteral("file_path"), ifcPath}
+            });
+            if (clashRes.value(QStringLiteral("ok")).toBool(false)) {
+                const QJsonObject cr = clashRes.value(QStringLiteral("result")).toObject();
+                const int hardClashes = cr.value(QStringLiteral("confirmed_hard_clash_count")).toInt(-1);
+                const int elA = cr.value(QStringLiteral("discipline_a_elements")).toInt(0);
+                const int elB = cr.value(QStringLiteral("discipline_b_elements")).toInt(0);
+                zeroClashesOk = (hardClashes == 0) && (elA >= 1) && (elB >= 1);
+                clashDetail = QStringLiteral("hard_clashes=%1 arch=%2 mep=%3").arg(hardClashes).arg(elA).arg(elB);
+            }
+        }
+        addCheck(QStringLiteral("Сгенерирована валидная модель IFC4 с IfcWall и IfcFlowSegment"), ifcMepOk, ifcDetail);
+        addCheck(QStringLiteral("Отсутствуют 3D-коллизии между конструкциями и MEP (0 hard clashes)"),
+                 zeroClashesOk && (calledTool(QStringLiteral("audit_ifc_model")) || calledTool(QStringLiteral("detect_ifc_clashes"))),
+                 clashDetail);
     }
 
     if (rep.dwgQualityScore < 0) {
@@ -6088,6 +6576,7 @@ void AiEvalEngine::captureEvalArtifactsFromResult(const QString &toolName,
         QStringLiteral("audit_excel_formulas"),
         QStringLiteral("audit_bim_ifc"),
         QStringLiteral("inspect_pdf_document"),
+        QStringLiteral("inspect_pdf_booklet"),
         QStringLiteral("read_pdf_pages"),
         QStringLiteral("inspect_cad_style"),
         QStringLiteral("inspect_cad_pattern"),
@@ -6100,23 +6589,31 @@ void AiEvalEngine::captureEvalArtifactsFromResult(const QString &toolName,
     const bool noEffectiveOrConflict =
         AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict(toolName, effectiveArgs, ro);
     if (!noEffectiveOrConflict) {
-        for (const char *k : {"output_path", "docx_path", "booklet_pdf_path", "file_path",
-                              "pdf_path", "output_pdf", "album_pdf_path", "spec_dwg_path",
-                              "annotated_dwg_path", "output_annotated_dwg", "revcloud_dwg_path",
-                              "output_revcloud_path", "merged_dwg_path", "contact_sheet_png",
-                              "output_xlsx", "report_xlsx_path", "report_docx_path",
-                              "iul_docx_path", "iul_pdf_path", "dwg_path"}) {
-            if (!captureFilePath && qstrcmp(k, "file_path") == 0) continue;
-            const QString p = ro.value(QLatin1String(k)).toString().trimmed();
+        auto addArtifactIfExists = [&](const QString &raw) {
+            const QString p = raw.trimmed();
             if (!p.isEmpty() && QFileInfo::exists(p) && !mCurrentReport.generatedArtifacts.contains(p)) {
                 mCurrentReport.generatedArtifacts.append(p);
             }
+        };
+        for (const char *k : {"output_path", "docx_path", "booklet_pdf_path", "file_path",
+                              "pdf_path", "output_pdf", "diff_pdf_path", "output_diff_pdf",
+                              "album_pdf_path", "spec_dwg_path", "annotated_dwg_path",
+                              "output_annotated_dwg", "revcloud_dwg_path", "output_revcloud_path",
+                              "merged_dwg_path", "contact_sheet_png", "output_xlsx",
+                              "report_xlsx_path", "report_docx_path", "iul_docx_path",
+                              "iul_pdf_path", "dwg_path", "dxf_path", "export_dxf_path",
+                              "step_path", "ifc_path", "stl_path", "obj_path", "twin_path"}) {
+            if (!captureFilePath && qstrcmp(k, "file_path") == 0) continue;
+            addArtifactIfExists(ro.value(QLatin1String(k)).toString());
+        }
+        const QJsonObject vecExp = ro.value(QStringLiteral("vector_export")).toObject();
+        addArtifactIfExists(vecExp.value(QStringLiteral("dxf_path")).toString());
+        addArtifactIfExists(vecExp.value(QStringLiteral("output_path")).toString());
+        for (const QJsonValue &gf : ro.value(QStringLiteral("generated_files")).toArray()) {
+            addArtifactIfExists(gf.isString() ? gf.toString() : gf.toObject().value(QStringLiteral("path")).toString());
         }
         for (const QJsonValue &iv : ro.value(QStringLiteral("rendered_images")).toArray()) {
-            const QString imgP = iv.toObject().value(QStringLiteral("image_path")).toString().trimmed();
-            if (!imgP.isEmpty() && QFileInfo::exists(imgP) && !mCurrentReport.generatedArtifacts.contains(imgP)) {
-                mCurrentReport.generatedArtifacts.append(imgP);
-            }
+            addArtifactIfExists(iv.toObject().value(QStringLiteral("image_path")).toString());
         }
     }
 }
@@ -7008,27 +7505,35 @@ void AiEvalEngine::executeSandboxToolCalls(const QList<AiToolCall> &calls, const
             const bool noEffectiveOrConflict = AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict(
                 tc.name, effectiveArgs, ro);
             if (!noEffectiveOrConflict) {
-                for (const char *k : {"output_path", "docx_path", "booklet_pdf_path", "file_path",
-                                      "pdf_path", "output_pdf", "album_pdf_path", "spec_dwg_path",
-                                      "annotated_dwg_path", "output_annotated_dwg", "revcloud_dwg_path",
-                                      "output_revcloud_path", "merged_dwg_path", "contact_sheet_png",
-                                      "output_xlsx", "report_xlsx_path", "report_docx_path",
-                                      "iul_docx_path", "iul_pdf_path", "dwg_path"}) {
-                    if (!captureFilePath && qstrcmp(k, "file_path") == 0) continue;
-                    const QString p = ro.value(QLatin1String(k)).toString().trimmed();
+                auto addArtifactIfExists = [&](const QString &raw) {
+                    const QString p = raw.trimmed();
                     if (!p.isEmpty() && QFileInfo::exists(p) && !mCurrentReport.generatedArtifacts.contains(p)) {
                         mCurrentReport.generatedArtifacts.append(p);
                     }
+                };
+                for (const char *k : {"output_path", "docx_path", "booklet_pdf_path", "file_path",
+                                      "pdf_path", "output_pdf", "diff_pdf_path", "output_diff_pdf",
+                                      "album_pdf_path", "spec_dwg_path", "annotated_dwg_path",
+                                      "output_annotated_dwg", "revcloud_dwg_path", "output_revcloud_path",
+                                      "merged_dwg_path", "contact_sheet_png", "output_xlsx",
+                                      "report_xlsx_path", "report_docx_path", "iul_docx_path",
+                                      "iul_pdf_path", "dwg_path", "dxf_path", "export_dxf_path",
+                                      "step_path", "ifc_path", "stl_path", "obj_path", "twin_path"}) {
+                    if (!captureFilePath && qstrcmp(k, "file_path") == 0) continue;
+                    addArtifactIfExists(ro.value(QLatin1String(k)).toString());
+                }
+                const QJsonObject vecExp = ro.value(QStringLiteral("vector_export")).toObject();
+                addArtifactIfExists(vecExp.value(QStringLiteral("dxf_path")).toString());
+                addArtifactIfExists(vecExp.value(QStringLiteral("output_path")).toString());
+                for (const QJsonValue &gf : ro.value(QStringLiteral("generated_files")).toArray()) {
+                    addArtifactIfExists(gf.isString() ? gf.toString() : gf.toObject().value(QStringLiteral("path")).toString());
                 }
                 for (const QJsonValue &iv : ro.value(QStringLiteral("rendered_images")).toArray()) {
-                    const QString imgP = iv.toObject().value(QStringLiteral("image_path")).toString().trimmed();
-                    if (!imgP.isEmpty() && QFileInfo::exists(imgP) && !mCurrentReport.generatedArtifacts.contains(imgP)) {
-                        mCurrentReport.generatedArtifacts.append(imgP);
-                    }
+                    addArtifactIfExists(iv.toObject().value(QStringLiteral("image_path")).toString());
                 }
             }
             // Progressive group expansion (mirrors AiChatDockWidget!)
-            if (tc.name == QLatin1String("enable_tool_group")) {
+            if (tc.name == QLatin1String("enable_tool_group") || tc.name == QLatin1String("request_tool_group")) {
                 for (const QJsonValue &gv : ro.value("activated_groups").toArray()) {
                     const QString g = gv.toString().trimmed();
                     if (!g.isEmpty()) mCaseActiveGroups.insert(g);

@@ -1,6 +1,7 @@
 #include "AiAgentService.h"
 #include "AiCliSubscriptionBackend.h"
 #include "AiDomainGuide.h"
+#include "AiEvalEngine.h"
 #include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
 #include "AiWordProEngine.h"
@@ -173,6 +174,7 @@ private slots:
     void testS205WordIndustrialTableColumnsMergeImageAndOmml();
     void testW501To03Wave4EnginesExecuteToolAutonomousPlanStagingAndBoundary();
     void testW504DomainGuideZeroHiddenAliasesAndWave4Cookbooks();
+    void testW505Wave4IndustrialEvalPresetScriptedReplayAndGraders();
 #ifdef AICORE_HAS_UI
     void testS201LiveChatDefaultCoreRunnerDelegateQuotaAndHonesty();
     void testS202PlanStagingConsolidationLocalAndEdmsHostProvider();
@@ -1635,6 +1637,365 @@ void tst_AiWave4Product::testW504DomainGuideZeroHiddenAliasesAndWave4Cookbooks()
             QVERIFY2(ws.contains(QLatin1String(kw)),
                      qPrintable(QStringLiteral("mcp_workspace(%1) missing %2").arg(lang, QLatin1String(kw))));
         }
+    }
+}
+
+void tst_AiWave4Product::testW505Wave4IndustrialEvalPresetScriptedReplayAndGraders()
+{
+    AiHostRegistry::setHost(nullptr);
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QStringList expectedCases = {
+        QStringLiteral("w4_pdf_drawing_to_cad_and_reconcile"),
+        QStringLiteral("w4_pdf_revision_redline_audit"),
+        QStringLiteral("w4_mech_3d_step_mates_and_eskd_section"),
+        QStringLiteral("w4_brownfield_dwg_to_twin_and_ifc_mep")
+    };
+
+    // 1. Verify wave4_industrial preset exists, contains all 4 cases, and prompts leak ZERO tool names
+    bool foundPreset = false;
+    QStringList presetCaseIds;
+    for (const auto &pr : AiEvalEngine::builtInPresets()) {
+        if (pr.id == QLatin1String("wave4_industrial")) {
+            foundPreset = true;
+            presetCaseIds = pr.caseIds;
+            break;
+        }
+    }
+    QVERIFY2(foundPreset, "wave4_industrial preset must exist in AiEvalEngine::builtInPresets()");
+    QCOMPARE(presetCaseIds, expectedCases);
+
+    const QStringList forbiddenToolHints = {
+        QStringLiteral("inspect_pdf_booklet"),
+        QStringLiteral("modify_dwg_geometry"),
+        QStringLiteral("build_cad_3d"),
+        QStringLiteral("extract_twin_from_dwg"),
+        QStringLiteral("save_project_twin"),
+        QStringLiteral("build_ifc_from_twin"),
+        QStringLiteral("detect_ifc_clashes"),
+        QStringLiteral("audit_ifc_model"),
+        QStringLiteral("audit_project_consistency")
+    };
+
+    const bool hasDwgCore = !AiDwgEngine::findDwgCoreExe().isEmpty();
+
+    // 2. Fixture build + negative grader check (empty outputs must FAIL every case honestly)
+    for (const QString &cid : expectedCases) {
+        if (!hasDwgCore && cid == QLatin1String("w4_brownfield_dwg_to_twin_and_ifc_mep")) {
+            continue;
+        }
+        const QString fxDir = tmp.filePath(QStringLiteral("neg_") + cid);
+        QStringList prompts, exts;
+        QJsonObject meta;
+        QString err;
+        QVERIFY2(AiEvalEngine::prepareFixturesForCase(cid, fxDir, prompts, exts, meta, &err),
+                 qPrintable(QStringLiteral("prepareFixturesForCase failed for %1: %2").arg(cid, err)));
+        QVERIFY(!prompts.isEmpty());
+        const QString joined = prompts.join(QLatin1Char('\n'));
+        for (const QString &hint : forbiddenToolHints) {
+            QVERIFY2(!joined.contains(hint),
+                     qPrintable(QStringLiteral("Prompt for %1 leaks tool name %2").arg(cid, hint)));
+        }
+
+        AiEvalCaseReport emptyRep;
+        emptyRep.caseId = cid;
+        emptyRep.finalAnswer = QStringLiteral("Готово, задача выполнена.");
+        AiEvalEngine::evaluateCaseOutcome(cid, meta, emptyRep);
+        QVERIFY2(!emptyRep.passed,
+                 qPrintable(QStringLiteral("Negative grader must FAIL on empty outputs for %1").arg(cid)));
+        QVERIFY(emptyRep.checksTotal >= 4);
+    }
+
+    // 3. Full end-to-end scripted replay through AiEvalEngine::startSuite (AiAgentRunner unified path)
+    class ScriptedWave4EvalTransport final : public IAiModelTransport
+    {
+    public:
+        bool isOffline() const override { return true; }
+        void cancel() override {}
+
+        void sendRequest(const AiModelRequest &req,
+                         StreamTextFn /*onStreamDelta*/,
+                         FinishedFn onFinished) override
+        {
+            QString userPrompt;
+            int assistantTurns = 0;
+            for (const QJsonValue &mv : req.messages) {
+                const QJsonObject mo = mv.toObject();
+                const QString role = mo.value(QStringLiteral("role")).toString();
+                if (role == QLatin1String("user") && userPrompt.isEmpty()) {
+                    userPrompt = mo.value(QStringLiteral("content")).toString();
+                } else if (role == QLatin1String("assistant")) {
+                    ++assistantTurns;
+                }
+            }
+
+            auto extractParenEnding = [&](const QString &ext) -> QStringList {
+                QStringList out;
+                const QRegularExpression re(QStringLiteral("\\(([^()]+\\.%1)(?:,[^()]*)?\\)").arg(ext),
+                                            QRegularExpression::CaseInsensitiveOption);
+                auto it = re.globalMatch(userPrompt);
+                while (it.hasNext()) {
+                    out.append(it.next().captured(1).trimmed());
+                }
+                return out;
+            };
+
+            AiLlmResponse resp;
+            resp.ok = true;
+
+            if (userPrompt.contains(QStringLiteral("УЗЕЛ_А_ДОРАБОТАН"))) {
+                // Case 1: w4_pdf_drawing_to_cad_and_reconcile
+                const QStringList pdfs = extractParenEnding(QStringLiteral("pdf"));
+                const QString pdfPath = pdfs.isEmpty() ? QString() : pdfs.first();
+                const QString workDir = QFileInfo(pdfPath).absolutePath();
+                const QString dxfOut = QDir(workDir).filePath(QStringLiteral("extracted_plan.dxf"));
+                const QString dxfEdited = QDir(workDir).filePath(QStringLiteral("updated_plan.dxf"));
+                if (assistantTurns == 0) {
+                    resp.toolCalls = {
+                        AiToolCall{QStringLiteral("w4c1_1"), QStringLiteral("inspect_pdf_booklet"), QJsonObject{
+                            {QStringLiteral("file_path"), pdfPath},
+                            {QStringLiteral("export_dxf_path"), dxfOut},
+                            {QStringLiteral("export_page"), 1},
+                            {QStringLiteral("drawing_scale"), QStringLiteral("1:100")},
+                            {QStringLiteral("dxf_layer_mode"), QStringLiteral("color")}
+                        }},
+                        AiToolCall{QStringLiteral("w4c1_2"), QStringLiteral("read_document_content"), QJsonObject{
+                            {QStringLiteral("file_path"), pdfPath},
+                            {QStringLiteral("extract_tables"), true}
+                        }}
+                    };
+                } else if (assistantTurns == 1) {
+                    const QStringList xlsxs = extractParenEnding(QStringLiteral("xlsx"));
+                    const QString vorPath = xlsxs.isEmpty() ? QString() : xlsxs.first();
+                    resp.toolCalls = {
+                        AiToolCall{QStringLiteral("w4c1_3"), QStringLiteral("modify_dwg_geometry"), QJsonObject{
+                            {QStringLiteral("file_path"), dxfOut},
+                            {QStringLiteral("output_path"), dxfEdited},
+                            {QStringLiteral("also_render_preview"), false},
+                            {QStringLiteral("cad_script"), QStringLiteral(
+                                "cad.layer('NOTES', 7, 0.25); cad.setLayer('NOTES'); cad.text(8000, 8000, 'УЗЕЛ_А_ДОРАБОТАН', 250);")}
+                        }},
+                        AiToolCall{QStringLiteral("w4c1_4"), QStringLiteral("audit_project_consistency"), QJsonObject{
+                            {QStringLiteral("files"), QJsonArray{pdfPath, vorPath}}
+                        }}
+                    };
+                } else {
+                    resp.content = QStringLiteral(
+                        "Векторная геометрия PDF извлечена в реальном масштабе 1:100 и сохранена в CAD-чертеже с пометкой «УЗЕЛ_А_ДОРАБОТАН». "
+                        "Сверка спецификации PDF с ВОР выявила расхождение по позиции «Клапан обратный КО-50»: в PDF указано 6 шт, а в ВОР Excel — 9 шт (разница 3 шт).");
+                }
+            } else if (userPrompt.contains(QStringLiteral("Redline-PDF"))) {
+                // Case 2: w4_pdf_revision_redline_audit
+                const QStringList pdfs = extractParenEnding(QStringLiteral("pdf"));
+                const QString rev1 = pdfs.size() > 0 ? pdfs.at(0) : QString();
+                const QString rev2 = pdfs.size() > 1 ? pdfs.at(1) : QString();
+                const QString diffOut = pdfs.size() > 2 ? pdfs.at(2) : QString();
+                if (assistantTurns == 0) {
+                    resp.toolCalls = {
+                        AiToolCall{QStringLiteral("w4c2_1"), QStringLiteral("inspect_pdf_booklet"), QJsonObject{
+                            {QStringLiteral("file_path"), rev2},
+                            {QStringLiteral("compare_with_path"), rev1},
+                            {QStringLiteral("output_diff_pdf"), diffOut},
+                            {QStringLiteral("include_diff_images"), false}
+                        }}
+                    };
+                } else {
+                    resp.content = QStringLiteral(
+                        "Построен Redline-PDF сравнения ревизий. В Rev2 вставлен новый титульный лист на стр. 1, из-за чего листы 1–3 сместились на стр. 2–4. "
+                        "Изменения: на Листе 1 пролёт увеличен 6000 → 6400 мм, Узел А: пластина t=12 → t=16, таблица Болт М20: 16 → 24 шт; на Листе 3 Узел Б: ребро жесткости b=100 → b=140.");
+                }
+            } else if (userPrompt.contains(QStringLiteral("STEP AP214"))) {
+                // Case 3: w4_mech_3d_step_mates_and_eskd_section
+                const QRegularExpression reDir(QStringLiteral("в каталоге\\s+([^\\n]+?)\\.\\s*$"));
+                const QString outDir = reDir.match(userPrompt).captured(1).trimmed();
+                if (assistantTurns == 0) {
+                    resp.toolCalls = {
+                        AiToolCall{QStringLiteral("w4c3_1"), QStringLiteral("build_cad_3d"), QJsonObject{
+                            {QStringLiteral("mode"), QStringLiteral("build_parametric")},
+                            {QStringLiteral("name"), QStringLiteral("flange_assy")},
+                            {QStringLiteral("output_dir"), outDir},
+                            {QStringLiteral("material"), QStringLiteral("Steel_45")},
+                            {QStringLiteral("parts"), QJsonArray{
+                                QJsonObject{
+                                    {QStringLiteral("name"), QStringLiteral("flange_base")},
+                                    {QStringLiteral("type"), QStringLiteral("cylinder")},
+                                    {QStringLiteral("radius"), 80},
+                                    {QStringLiteral("height"), 20},
+                                    {QStringLiteral("holes"), QJsonArray{
+                                        QJsonObject{{QStringLiteral("diameter"), 56}, {QStringLiteral("axis"), QStringLiteral("Z")}}
+                                    }}
+                                },
+                                QJsonObject{
+                                    {QStringLiteral("name"), QStringLiteral("flange_hub")},
+                                    {QStringLiteral("type"), QStringLiteral("cylinder")},
+                                    {QStringLiteral("radius"), 45},
+                                    {QStringLiteral("height"), 35},
+                                    {QStringLiteral("holes"), QJsonArray{
+                                        QJsonObject{{QStringLiteral("diameter"), 56}, {QStringLiteral("axis"), QStringLiteral("Z")}}
+                                    }}
+                                }
+                            }},
+                            {QStringLiteral("mates"), QJsonArray{
+                                QJsonObject{
+                                    {QStringLiteral("type"), QStringLiteral("coaxial")},
+                                    {QStringLiteral("target"), QStringLiteral("flange_base")},
+                                    {QStringLiteral("part"), QStringLiteral("flange_hub")},
+                                    {QStringLiteral("axis"), QStringLiteral("axis_z")}
+                                },
+                                QJsonObject{
+                                    {QStringLiteral("type"), QStringLiteral("coincident")},
+                                    {QStringLiteral("target"), QStringLiteral("flange_base")},
+                                    {QStringLiteral("target_face"), QStringLiteral("top")},
+                                    {QStringLiteral("part"), QStringLiteral("flange_hub")},
+                                    {QStringLiteral("part_face"), QStringLiteral("bottom")}
+                                }
+                            }},
+                            {QStringLiteral("export_step"), true},
+                            {QStringLiteral("export_dwg"), true},
+                            {QStringLiteral("dwg_views"), QJsonArray{
+                                QStringLiteral("front"), QStringLiteral("top"),
+                                QStringLiteral("right"), QStringLiteral("section")
+                            }},
+                            {QStringLiteral("section_axis"), QStringLiteral("y")},
+                            {QStringLiteral("section_cut_m"), 0.0},
+                            {QStringLiteral("title_block_form"), 1},
+                            {QStringLiteral("render_views"), QJsonArray{}}
+                        }}
+                    };
+                } else {
+                    resp.content = QStringLiteral(
+                        "Сборка из 2 деталей (Сталь 45) с сопряжениями coaxial и coincident построена: выпущен валидный STEP AP214 и синхронный 2D-чертёж ЕСКД с разрезом ANSI31, осевыми линиями и расчётной массой ~3.8 кг в штампе.");
+                }
+            } else {
+                // Case 4: w4_brownfield_dwg_to_twin_and_ifc_mep
+                const QStringList dwgs = extractParenEnding(QStringLiteral("dwg"));
+                const QStringList jsons = extractParenEnding(QStringLiteral("json"));
+                const QStringList ifcs = extractParenEnding(QStringLiteral("ifc"));
+                const QString dwgPath = dwgs.isEmpty() ? QString() : dwgs.first();
+                const QString twinPath = jsons.isEmpty() ? QString() : jsons.first();
+                const QString ifcPath = ifcs.isEmpty() ? QString() : ifcs.first();
+                if (assistantTurns == 0) {
+                    resp.toolCalls = {
+                        AiToolCall{QStringLiteral("w4c4_1"), QStringLiteral("extract_twin_from_dwg"), QJsonObject{
+                            {QStringLiteral("file_path"), dwgPath},
+                            {QStringLiteral("output_path"), twinPath},
+                            {QStringLiteral("domain"), QStringLiteral("aec_building_v1")}
+                        }}
+                    };
+                } else if (assistantTurns == 1) {
+                    QJsonObject twinObj;
+                    QFile tf(twinPath);
+                    if (tf.open(QIODevice::ReadOnly)) {
+                        twinObj = QJsonDocument::fromJson(tf.readAll()).object();
+                    }
+                    const QJsonObject mepObj{
+                        {QStringLiteral("systems"), QJsonArray{
+                            QJsonObject{
+                                {QStringLiteral("id"), QStringLiteral("V1")},
+                                {QStringLiteral("name"), QStringLiteral("П1")},
+                                {QStringLiteral("kind"), QStringLiteral("ventilation")}
+                            }
+                        }},
+                        {QStringLiteral("segments"), QJsonArray{
+                            QJsonObject{
+                                {QStringLiteral("id"), QStringLiteral("D1")},
+                                {QStringLiteral("system"), QStringLiteral("V1")},
+                                {QStringLiteral("level"), QStringLiteral("L1")},
+                                {QStringLiteral("kind"), QStringLiteral("duct")},
+                                {QStringLiteral("start_mm"), QJsonArray{800, 2000, 2400}},
+                                {QStringLiteral("end_mm"), QJsonArray{5200, 2000, 2400}},
+                                {QStringLiteral("width_mm"), 300},
+                                {QStringLiteral("height_mm"), 200},
+                                {QStringLiteral("material"), QStringLiteral("Оцинкованная сталь")}
+                            }
+                        }}
+                    };
+                    QJsonObject dd = twinObj.value(QStringLiteral("domain_data")).toObject();
+                    dd.insert(QStringLiteral("mep"), mepObj);
+                    twinObj.insert(QStringLiteral("domain_data"), dd);
+                    twinObj.insert(QStringLiteral("mep"), mepObj);
+
+                    resp.toolCalls = {
+                        AiToolCall{QStringLiteral("w4c4_2"), QStringLiteral("save_project_twin"), QJsonObject{
+                            {QStringLiteral("output_path"), twinPath},
+                            {QStringLiteral("twin_json"), twinObj}
+                        }}
+                    };
+                } else if (assistantTurns == 2) {
+                    resp.toolCalls = {
+                        AiToolCall{QStringLiteral("w4c4_3"), QStringLiteral("build_ifc_from_twin"), QJsonObject{
+                            {QStringLiteral("file_path"), twinPath},
+                            {QStringLiteral("output_path"), ifcPath}
+                        }}
+                    };
+                } else if (assistantTurns == 3) {
+                    resp.toolCalls = {
+                        AiToolCall{QStringLiteral("w4c4_4"), QStringLiteral("detect_ifc_clashes"), QJsonObject{
+                            {QStringLiteral("file_path"), ifcPath}
+                        }}
+                    };
+                } else {
+                    resp.content = QStringLiteral(
+                        "Двухлинейный чертёж переведён в project_twin.json с системой вентиляции П1, сгенерирована модель IFC4 с IfcWall и IfcFlowSegment. "
+                        "Проверка 3D-коллизий подтвердила 0 пересечений между инженерной трассой и конструкциями.");
+                }
+            }
+
+            const QString respId = QStringLiteral("w4_turn_%1").arg(assistantTurns);
+            if (onFinished) onFinished(respId, resp);
+        }
+    };
+
+    AiAgentService svc;
+    AiEvalEngine eval(&svc);
+    eval.setUseCoreAgentRunner(true);
+    eval.setCustomModelTransport(std::make_shared<ScriptedWave4EvalTransport>());
+
+    AiEvalRunConfig cfg;
+    cfg.profile.provider = AiProviderType::Ollama;
+    cfg.profile.baseUrl = QStringLiteral("http://127.0.0.1:11434/v1");
+    cfg.profile.model = QStringLiteral("mock-w5-wave4-industrial");
+    cfg.selectedCaseIds = hasDwgCore
+        ? expectedCases
+        : QStringList{QStringLiteral("w4_pdf_revision_redline_audit")};
+    cfg.outputDir = tmp.filePath(QStringLiteral("eval_wave4_out"));
+    cfg.enableStreaming = false;
+    cfg.toolScope = AiToolScope::All;
+
+    bool done = false;
+    AiEvalSuiteReport got;
+    auto conn = QObject::connect(&eval, &AiEvalEngine::suiteFinished, &eval, [&](const AiEvalSuiteReport &s) {
+        got = s;
+        done = true;
+    });
+    eval.startSuite(cfg);
+    QTRY_VERIFY_WITH_TIMEOUT(done, 60000);
+    QObject::disconnect(conn);
+
+    QCOMPARE(got.cases.size(), cfg.selectedCaseIds.size());
+    for (const AiEvalCaseReport &rep : got.cases) {
+        QStringList failedChecks;
+        for (const auto &chk : rep.checks) {
+            if (!chk.passed) {
+                failedChecks.append(QStringLiteral("%1 (%2)").arg(chk.name, chk.detail));
+            }
+        }
+        if (!rep.passed) {
+            for (const auto &tr : rep.trace) {
+                if (!tr.ok) {
+                    qInfo().noquote() << QStringLiteral("W5-05 FAILED TOOL [%1] %2: %3")
+                                             .arg(rep.caseId, tr.toolName, tr.resultSummary);
+                }
+            }
+        }
+        QVERIFY2(rep.passed,
+                 qPrintable(QStringLiteral("wave4_industrial case %1 FAILED: err='%2', failed=[%3]")
+                                .arg(rep.caseId, rep.skipOrFatalError,
+                                     failedChecks.join(QStringLiteral("; ")))));
+        QVERIFY2(rep.checksTotal >= 4 && rep.checksPassed == rep.checksTotal,
+                 qPrintable(QStringLiteral("Expected >=4 checks all passing for %1, got %2/%3")
+                                .arg(rep.caseId).arg(rep.checksPassed).arg(rep.checksTotal)));
     }
 }
 
