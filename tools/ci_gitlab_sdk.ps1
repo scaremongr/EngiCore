@@ -189,7 +189,7 @@ function Resolve-VcVarsForSdk {
 
 function Publish-ToFtpIfEnabled {
     param([string]$FilePath)
-    if ($env:AICORE_PUBLISH_FTP -eq '0') { return }
+    if ($env:AICORE_PUBLISH_FTP -ne '1') { return }
     $ftpRoot = if ($env:VP_DEPS_FTP) { $env:VP_DEPS_FTP.TrimEnd('/') } else { 'ftp://autobuild.dmt.msk' }
     if ($ftpRoot -match '/installer$') {
         $ftpRoot = $ftpRoot.Substring(0, $ftpRoot.Length - '/installer'.Length)
@@ -342,9 +342,23 @@ switch ($Mode) {
         Copy-Item -LiteralPath $srcZip -Destination $distVerZip -Force
         Copy-Item -LiteralPath $srcZip -Destination $distLatestZip -Force
         Copy-Item -LiteralPath $srcZip -Destination $distStableZip -Force
-        $null = Write-Sha256Sidecar -FilePath $distVerZip
+        $sha = Write-Sha256Sidecar -FilePath $distVerZip
         $null = Write-Sha256Sidecar -FilePath $distLatestZip
         $null = Write-Sha256Sidecar -FilePath $distStableZip
+
+        $meta = [PSCustomObject]@{
+            version = $ver
+            commit = $fullSha
+            short_commit = $shortSha
+            ref = $refName
+            qt_version = $qtVer
+            dwg_framework = $DwgFramework
+            sha256 = $sha
+            archive = $verZipName
+            latest_archive = $stableLatestName
+            built_at_utc = [DateTime]::UtcNow.ToString('o')
+        }
+        Write-Utf8NoBom -Path (Join-Path $distDir 'aicore-sdk-debug.json') -Content (ConvertTo-Json -InputObject $meta -Depth 4)
 
         Publish-ToSharedStore -ArchivePath $distVerZip -ConfigLower 'debug' -Version $ver -QtVer $qtVer -FullSha $fullSha -RefName $refName -IsTag $commitTag
         Publish-ToFtpIfEnabled -FilePath $distVerZip
