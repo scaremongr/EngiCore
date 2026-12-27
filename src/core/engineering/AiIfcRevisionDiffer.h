@@ -7,6 +7,7 @@
 #include <QJsonObject>
 #include <QList>
 #include <QString>
+#include <QStringList>
 
 enum class AiIfcDiffChangeKind
 {
@@ -16,7 +17,9 @@ enum class AiIfcDiffChangeKind
     StoreyChanged,
     TypeChanged,
     PropertyChanged,
-    QuantityChanged
+    QuantityChanged,
+    Rotated,        // turned, with the same or another origin
+    GeometryChanged // the body itself: size, shape or openings
 };
 
 AICORE_EXPORT QString aiIfcDiffChangeKindToString(AiIfcDiffChangeKind kind);
@@ -26,6 +29,7 @@ struct AICORE_EXPORT AiIfcPropertyDelta
     QString key;
     QString oldValue;
     QString newValue;
+    QString propertySet;
 
     QJsonObject toJson() const;
 };
@@ -66,6 +70,8 @@ struct AICORE_EXPORT AiIfcDiffEntry
     AiVec3d oldOriginMeters;
     AiVec3d newOriginMeters;
     double moveDistanceMeters = 0.0;
+    double rotationDegrees = 0.0;
+    QString geometryChange; // what differs in the body, for people
     QString oldStorey;
     QString newStorey;
     QString oldType;
@@ -83,6 +89,7 @@ struct AICORE_EXPORT AiIfcDiffOptions
     double quantityTol = 1e-4;
     bool trackPropertyChanges = true;
     bool trackQuantityChanges = true;
+    bool trackGeometryChanges = true;
 };
 
 struct AICORE_EXPORT AiIfcDiffReport
@@ -103,6 +110,10 @@ struct AICORE_EXPORT AiIfcDiffReport
     int typeChangedCount = 0;
     int propertyChangedCount = 0;
     int quantityChangedCount = 0;
+    int rotatedCount = 0;
+    int geometryChangedCount = 0;
+    int geometryNotComparedCount = 0; // the body is not readable in at least one revision
+    QStringList warnings;
     QList<AiIfcDiffEntry> entries;
     QList<AiIfcIdentityWarning> identityWarnings;
 

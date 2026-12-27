@@ -15,6 +15,7 @@
 #include "engineering/AiMepGraphCalcVerifier.h"
 #include "engineering/AiMepGraphExtractor.h"
 #include "engineering/AiPointCloudSlicer.h"
+#include "engineering/AiSolidMesh.h"
 #include "engineering/AiSpatialClashEngine.h"
 #include "twin/AiBuildingIr.h"
 #include "twin/AiProjectTwinSync.h"
@@ -65,6 +66,7 @@ struct IfcElementInfo {
     double areaM2 = 0.0;
     double volumeM3 = 0.0;
     double weightKg = 0.0;
+    bool hasQuantities = false; // at least one IfcElementQuantity
 };
 
 struct ParsedIfcModel {
@@ -148,7 +150,8 @@ bool isRootObject(const AiStepRecord &r)
 }
 
 /// allowDefects: the entrance audit describes a wrong schema or unit itself, every other tool must refuse such a file.
-bool parseIfcFile(const QString &filePath, ParsedIfcModel &out, QString *errOut, bool allowDefects = false)
+bool parseIfcFile(const QString &filePath, ParsedIfcModel &out, QString *errOut, bool allowDefects = false,
+                  const QString &revisionId = {})
 {
     const QFileInfo fi(filePath);
     if (!fi.exists() || !fi.isFile()) {
@@ -182,6 +185,8 @@ bool parseIfcFile(const QString &filePath, ParsedIfcModel &out, QString *errOut,
 
     AiIfcLoadOptions opts;
     opts.diagnosticMode = allowDefects;
+    opts.fileId = fi.fileName();
+    opts.revisionId = revisionId;
     out.index = AiIfcModelIndex::loadFromFile(filePath, opts);
     if (!out.index.isOk()) {
         if (errOut) *errOut = QStringLiteral("Не удалось прочитать IFC-файл: %1").arg(out.index.diagnostics().errorMessage);
@@ -283,6 +288,7 @@ bool parseIfcFile(const QString &filePath, ParsedIfcModel &out, QString *errOut,
         info.areaM2 = e.areaM2;
         info.volumeM3 = e.volumeM3;
         info.weightKg = e.weightKg;
+        info.hasQuantities = !e.quantitySets.isEmpty();
         info.classificationCode = classCode.value(e.address.stepId, classCode.value(e.typeStepId));
         info.hasClassification = !info.classificationCode.isEmpty();
         (isSpace ? out.spaces : out.elements).append(info);
@@ -699,11 +705,43 @@ QJsonObject AiBimEngine::extractIfcBoq(const QJsonObject &args)
 
     const bool groupByStorey = args.value("group_by_storey").toBool(true);
 
+    // Quantities of the exporter come first. Where a file has none, the volume of the body is used and marked as such.
+    const AiIfcGeometryProviderReport geom = AiIfcGeometryProvider::extractFromIfcFile(filePath, m.index);
+    QSet<int> wholes;
+    for (const AiIfcIndexedElement &e : m.index.elements()) if (e.parentStepId > 0) wholes.insert(e.parentStepId);
+    int volumeFromBody = 0, roomsFromBody = 0;
+    QMap<QString, int> noVolume, noAreaLength;
+    auto body = [&](const IfcElementInfo &e) -> const AiIfcElementGeometry * {
+        const AiIfcElementGeometry *g = geom.findByStepId(e.stepId);
+        return g && g->hasSolid && g->accuracy == AiIfcGeometryAccuracy::ExactSubset ? g : nullptr;
+    };
+    auto countsText = [](const QMap<QString, int> &counts) {
+        QStringList l;
+        for (auto it = counts.cbegin(); it != counts.cend(); ++it) l << QStringLiteral("%1 x %2").arg(it.key()).arg(it.value());
+        return l.join(QStringLiteral(", "));
+    };
+
     // 1. Rooms explication (IfcSpace)
     QJsonArray roomsArr;
     double totalRoomArea = 0.0;
     double totalRoomVol = 0.0;
-    for (const auto &sp : m.spaces) {
+    int roomsWithoutArea = 0;
+    for (auto &sp : m.spaces) {
+        QString source = QStringLiteral("quantities");
+        if (sp.areaM2 <= 0.0 || sp.volumeM3 <= 0.0) {
+            if (const AiIfcElementGeometry *g = body(sp)) {
+                double floor = 0.0;
+                for (const AiFace3d &f : g->solidFaces) if (f.normal.z < -0.9999) floor += AiSolid::faceArea(f);
+                if (sp.areaM2 <= 0.0) sp.areaM2 = floor;
+                if (sp.volumeM3 <= 0.0) sp.volumeM3 = g->netVolumeM3;
+                source = sp.hasQuantities ? QStringLiteral("quantities_and_geometry") : QStringLiteral("geometry");
+                ++roomsFromBody;
+            }
+            if (sp.areaM2 <= 0.0) {
+                source = QStringLiteral("none");
+                ++roomsWithoutArea;
+            }
+        }
         totalRoomArea += sp.areaM2;
         totalRoomVol += sp.volumeM3;
         roomsArr.append(QJsonObject{
@@ -712,6 +750,7 @@ QJsonObject AiBimEngine::extractIfcBoq(const QJsonObject &args)
             {"name", sp.longName.isEmpty() ? sp.name : sp.longName},
             {"area_m2", qRound(sp.areaM2 * 100.0) / 100.0},
             {"volume_m3", qRound(sp.volumeM3 * 100.0) / 100.0},
+            {"quantity_source", source},
             {"global_id", sp.globalId}
         });
     }
@@ -726,6 +765,8 @@ QJsonObject AiBimEngine::extractIfcBoq(const QJsonObject &args)
         double lengthM = 0.0;
         double areaM2 = 0.0;
         double volumeM3 = 0.0;
+        int volumeFromBody = 0;
+        int withoutVolume = 0;
     };
     QMap<QString, BoqRow> grouped;
     QMap<QString, int> byCategoryCounts;
@@ -747,7 +788,17 @@ QJsonObject AiBimEngine::extractIfcBoq(const QJsonObject &args)
         r.count++;
         r.lengthM += el.lengthM;
         r.areaM2 += el.areaM2;
-        r.volumeM3 += el.volumeM3;
+        if (el.volumeM3 > 0.0) {
+            r.volumeM3 += el.volumeM3;
+        } else if (const AiIfcElementGeometry *g = body(el)) {
+            r.volumeM3 += g->netVolumeM3;
+            r.volumeFromBody++;
+            ++volumeFromBody;
+        } else if (!wholes.contains(el.stepId)) { // the parts of an assembly carry its volume
+            r.withoutVolume++;
+            noVolume[el.ifcClass]++;
+        }
+        if (!el.hasQuantities && !wholes.contains(el.stepId)) noAreaLength[el.ifcClass]++;
     }
 
     QJsonArray boqArr;
@@ -762,8 +813,28 @@ QJsonObject AiBimEngine::extractIfcBoq(const QJsonObject &args)
             {"count", r.count},
             {"length_m", qRound(r.lengthM * 100.0) / 100.0},
             {"area_m2", qRound(r.areaM2 * 100.0) / 100.0},
-            {"volume_m3", qRound(r.volumeM3 * 1000.0) / 1000.0}
+            {"volume_m3", qRound(r.volumeM3 * 1000.0) / 1000.0},
+            {"volume_from_geometry_count", r.volumeFromBody},
+            {"without_volume_count", r.withoutVolume}
         });
+    }
+
+    QStringList warnings = m.warnings;
+    if (volumeFromBody > 0) {
+        warnings << QStringLiteral("В файле нет объёма для %1 элементов: он рассчитан по их телу.").arg(volumeFromBody);
+    }
+    if (roomsFromBody > 0) {
+        warnings << QStringLiteral("В файле нет площади или объёма для %1 помещений: они рассчитаны по телу помещения.").arg(roomsFromBody);
+    }
+    if (roomsWithoutArea > 0) warnings << QStringLiteral("Площадь не определена для %1 помещений, в итог они не вошли.").arg(roomsWithoutArea);
+    if (!noVolume.isEmpty()) {
+        warnings << QStringLiteral("Объём не определён (нет количеств и точного тела), в итог не вошли: %1.").arg(countsText(noVolume));
+    }
+    if (!noAreaLength.isEmpty()) {
+        warnings << QStringLiteral("Элементы без количеств в файле, длина и площадь для них не заполнены: %1.").arg(countsText(noAreaLength));
+    }
+    if (!m.notCountedClasses.isEmpty()) {
+        warnings << QStringLiteral("Объекты, которые не относятся к элементам и помещениям, не учтены в ВОР: %1.").arg(countsText(m.notCountedClasses));
     }
 
     QJsonObject byCatObj;
@@ -783,7 +854,9 @@ QJsonObject AiBimEngine::extractIfcBoq(const QJsonObject &args)
         {"total_elements", totalElements},
         {"boq_rows_count", boqArr.size()},
         {"by_category", byCatObj},
-        {"elements_boq", boqArr}
+        {"elements_boq", boqArr},
+        {"not_counted_products", notCountedJson(m)},
+        {"warnings", QJsonArray::fromStringList(warnings)}
     };
 
     const QString outXlsx = args.value("output_xlsx").toString(args.value("output_path").toString()).trimmed();
@@ -838,10 +911,26 @@ QJsonObject AiBimEngine::extractIfcBoq(const QJsonObject &args)
                 {"rows", eRows}
             });
         }
+        if (!warnings.isEmpty()) {
+            QJsonArray notes;
+            for (const QString &w : std::as_const(warnings)) notes.append(QJsonArray{notes.size() + 1, w});
+            sheets.append(QJsonObject{
+                {"name", QStringLiteral("Примечания")},
+                {"headers", QJsonArray{QStringLiteral("№"), QStringLiteral("Примечание")}},
+                {"rows", notes}
+            });
+        }
         const QJsonObject xlRes = AiExcelProEngine::buildExcelPro(QJsonObject{
             {"output_path", outXlsx},
             {"sheets", sheets}
         });
+        if (!xlRes.value("ok").toBool()) {
+            return QJsonObject{
+                {"ok", false},
+                {"error", QStringLiteral("ВОР рассчитана, но файл Excel не записан: %1").arg(xlRes.value("error").toString())},
+                {"result", res}
+            };
+        }
         if (xlRes.value("ok").toBool()) {
             const QString saved = xlRes.value("result").toObject().value("output_path").toString(outXlsx);
             res.insert("output_path", saved);
@@ -862,24 +951,59 @@ QJsonObject AiBimEngine::diffIfcModels(const QJsonObject &args)
 
     ParsedIfcModel mOld, mNew;
     QString err;
-    if (!parseIfcFile(oldPath, mOld, &err)) return makeError(QStringLiteral("Старая версия IFC: %1").arg(err));
-    if (!parseIfcFile(newPath, mNew, &err)) return makeError(QStringLiteral("Новая версия IFC: %1").arg(err));
+    if (!parseIfcFile(oldPath, mOld, &err, false, QStringLiteral("old"))) return makeError(QStringLiteral("Старая версия IFC: %1").arg(err));
+    if (!parseIfcFile(newPath, mNew, &err, false, QStringLiteral("new"))) return makeError(QStringLiteral("Новая версия IFC: %1").arg(err));
 
     const int maxChanges = qBound(10, args.value("max_changes").toInt(80), 500);
 
-    auto indexAll = [](const ParsedIfcModel &m) {
-        QHash<QString, IfcElementInfo> map;
-        for (const auto &e : m.elements) {
-            if (!e.globalId.isEmpty()) map.insert(e.globalId, e);
-        }
-        for (const auto &s : m.spaces) {
-            if (!s.globalId.isEmpty()) map.insert(s.globalId, s);
+    AiIfcDiffOptions diffOpts;
+    diffOpts.positionTolMeters = qMax(1e-6, args.value(QStringLiteral("position_tol_m")).toDouble(1e-3));
+    diffOpts.quantityTol = qMax(1e-6, args.value(QStringLiteral("quantity_tol")).toDouble(1e-4));
+    diffOpts.trackPropertyChanges = args.value(QStringLiteral("track_property_changes")).toBool(true);
+    diffOpts.trackQuantityChanges = args.value(QStringLiteral("track_quantity_changes")).toBool(true);
+    const AiIfcDiffReport revDiff = AiIfcRevisionDiffer::compare(mOld.index, mNew.index, diffOpts);
+    if (!revDiff.ok) return makeError(revDiff.errorMessage);
+
+    // A GlobalId used twice in either file cannot be matched: such elements are listed in the warnings.
+    QSet<QString> ambiguous;
+    for (const AiIfcIdentityWarning &w : revDiff.identityWarnings) if (!w.globalId.isEmpty()) ambiguous.insert(w.globalId);
+    auto indexAll = [&ambiguous](const ParsedIfcModel &m) {
+        QMap<QString, IfcElementInfo> map; // sorted: the lists cut by max_changes are the same in every run
+        for (const auto *list : {&m.elements, &m.spaces}) {
+            for (const auto &e : *list) if (!e.globalId.isEmpty() && !ambiguous.contains(e.globalId)) map.insert(e.globalId, e);
         }
         return map;
     };
+    const QMap<QString, IfcElementInfo> oldMap = indexAll(mOld);
+    const QMap<QString, IfcElementInfo> newMap = indexAll(mNew);
 
-    const QHash<QString, IfcElementInfo> oldMap = indexAll(mOld);
-    const QHash<QString, IfcElementInfo> newMap = indexAll(mNew);
+    // Changes of placement, body and properties, from the detailed comparison.
+    QHash<QString, QStringList> detailed;
+    QJsonArray movedArr;
+    for (const AiIfcDiffEntry &e : revDiff.entries) {
+        QStringList d;
+        if (e.changeKinds.contains(AiIfcDiffChangeKind::Moved)) {
+            if (movedArr.size() < maxChanges) movedArr.append(e.toJson());
+            auto at = [](const AiVec3d &p) {
+                return QStringLiteral("[%1,%2,%3]").arg(p.x, 0, 'f', 2).arg(p.y, 0, 'f', 2).arg(p.z, 0, 'f', 2);
+            };
+            d << QStringLiteral("перемещение: %1 м (%2 → %3)").arg(QString::number(e.moveDistanceMeters, 'f', 3), at(e.oldOriginMeters), at(e.newOriginMeters));
+        }
+        if (e.changeKinds.contains(AiIfcDiffChangeKind::Rotated)) d << QStringLiteral("поворот: %1°").arg(e.rotationDegrees, 0, 'f', 2);
+        if (e.changeKinds.contains(AiIfcDiffChangeKind::GeometryChanged)) d << e.geometryChange;
+        for (const AiIfcPropertyDelta &p : e.propertyDeltas) {
+            d << QStringLiteral("свойство %1.%2: «%3» → «%4»").arg(p.propertySet, p.key, p.oldValue, p.newValue);
+        }
+        if (e.oldType != e.newType) d << QStringLiteral("типоразмер: «%1» → «%2»").arg(e.oldType, e.newType);
+        for (const AiIfcQuantityDelta &q : e.quantityDeltas) {
+            const bool len = q.quantityName == QLatin1String("length_m"), area = q.quantityName == QLatin1String("area_m2"), vol = q.quantityName == QLatin1String("volume_m3");
+            d << QStringLiteral("%1: %2 → %3 %4")
+                     .arg(len ? QStringLiteral("длина") : area ? QStringLiteral("площадь") : vol ? QStringLiteral("объём") : QStringLiteral("масса"),
+                          QString::number(q.oldValue, 'f', 3), QString::number(q.newValue, 'f', 3),
+                          len ? QStringLiteral("м") : area ? QStringLiteral("м²") : vol ? QStringLiteral("м³") : QStringLiteral("кг"));
+        }
+        if (!d.isEmpty()) detailed.insert(e.globalId, d);
+    }
 
     QJsonArray addedArr, deletedArr, modifiedArr;
     int addedCount = 0, deletedCount = 0, modifiedCount = 0, unchangedCount = 0;
@@ -912,10 +1036,8 @@ QJsonObject AiBimEngine::diffIfcModels(const QJsonObject &args)
         if (oe.name != ne.name) deltas << QStringLiteral("имя: «%1» → «%2»").arg(oe.name, ne.name);
         if (oe.objectType != ne.objectType) deltas << QStringLiteral("тип: «%1» → «%2»").arg(oe.objectType, ne.objectType);
         if (oe.storey != ne.storey) deltas << QStringLiteral("этаж: «%1» → «%2»").arg(oe.storey, ne.storey);
-        if (qAbs(oe.areaM2 - ne.areaM2) > 0.01) deltas << QStringLiteral("площадь: %1 → %2 м²").arg(oe.areaM2, 0, 'f', 2).arg(ne.areaM2, 0, 'f', 2);
-        if (qAbs(oe.volumeM3 - ne.volumeM3) > 0.005) deltas << QStringLiteral("объём: %1 → %2 м³").arg(oe.volumeM3, 0, 'f', 3).arg(ne.volumeM3, 0, 'f', 3);
-        if (qAbs(oe.lengthM - ne.lengthM) > 0.01) deltas << QStringLiteral("длина: %1 → %2 м").arg(oe.lengthM, 0, 'f', 2).arg(ne.lengthM, 0, 'f', 2);
         if (oe.psetCount != ne.psetCount) deltas << QStringLiteral("PropertySets: %1 → %2").arg(oe.psetCount).arg(ne.psetCount);
+        deltas << detailed.take(gid);
 
         if (!deltas.isEmpty()) {
             ++modifiedCount;
@@ -951,96 +1073,63 @@ QJsonObject AiBimEngine::diffIfcModels(const QJsonObject &args)
     QJsonObject byClassObj;
     for (auto it = byClass.cbegin(); it != byClass.cend(); ++it) byClassObj.insert(it.key(), it.value());
 
-    // W3-13: Run geometric & address-aware revision diff via AiIfcRevisionDiffer
-    AiIfcLoadOptions loadOldOpts;
-    loadOldOpts.fileId = QFileInfo(oldPath).fileName();
-    loadOldOpts.revisionId = QStringLiteral("old");
-    AiIfcLoadOptions loadNewOpts;
-    loadNewOpts.fileId = QFileInfo(newPath).fileName();
-    loadNewOpts.revisionId = QStringLiteral("new");
-    const AiIfcModelIndex oldIdx = AiIfcModelIndex::loadFromFile(oldPath, loadOldOpts);
-    const AiIfcModelIndex newIdx = AiIfcModelIndex::loadFromFile(newPath, loadNewOpts);
-
-    AiIfcDiffOptions diffOpts;
-    diffOpts.positionTolMeters = qMax(1e-6, args.value(QStringLiteral("position_tol_m")).toDouble(1e-3));
-    diffOpts.quantityTol = qMax(1e-6, args.value(QStringLiteral("quantity_tol")).toDouble(1e-4));
-    diffOpts.trackPropertyChanges = args.value(QStringLiteral("track_property_changes")).toBool(true);
-    diffOpts.trackQuantityChanges = args.value(QStringLiteral("track_quantity_changes")).toBool(true);
-
-    QJsonArray movedArr;
-    int movedCount = 0;
-    int stepRenumberedCount = 0;
-    QJsonObject revisionDiffJson;
-    if (oldIdx.isOk() && newIdx.isOk()) {
-        const AiIfcDiffReport revDiff = AiIfcRevisionDiffer::compare(oldIdx, newIdx, diffOpts);
-        if (revDiff.ok) {
-            movedCount = revDiff.movedCount;
-            stepRenumberedCount = revDiff.stepRenumberedCount;
-            revisionDiffJson = revDiff.toJson();
-
-            QSet<QString> alreadyModifiedGids;
-            for (const QJsonValue &mv : modifiedArr) {
-                alreadyModifiedGids.insert(mv.toObject().value(QStringLiteral("global_id")).toString());
-            }
-
-            for (const AiIfcDiffEntry &entry : revDiff.entries) {
-                const bool isMoved = entry.changeKinds.contains(AiIfcDiffChangeKind::Moved);
-                if (!isMoved) continue;
-                if (movedArr.size() < maxChanges) {
-                    movedArr.append(entry.toJson());
-                }
-                if (!alreadyModifiedGids.contains(entry.globalId)) {
-                    ++modifiedCount;
-                    --unchangedCount;
-                    if (unchangedCount < 0) unchangedCount = 0;
-                    bumpClass(entry.ifcClass.toUpper(), "modified");
-                    alreadyModifiedGids.insert(entry.globalId);
-                    if (modifiedArr.size() < maxChanges) {
-                        const QString moveDesc = QStringLiteral("перемещение: %1 м ([%2,%3,%4] → [%5,%6,%7])")
-                            .arg(entry.moveDistanceMeters, 0, 'f', 3)
-                            .arg(entry.oldOriginMeters.x, 0, 'f', 2)
-                            .arg(entry.oldOriginMeters.y, 0, 'f', 2)
-                            .arg(entry.oldOriginMeters.z, 0, 'f', 2)
-                            .arg(entry.newOriginMeters.x, 0, 'f', 2)
-                            .arg(entry.newOriginMeters.y, 0, 'f', 2)
-                            .arg(entry.newOriginMeters.z, 0, 'f', 2);
-                        modifiedArr.append(QJsonObject{
-                            {"global_id", entry.globalId},
-                            {"ifc_class", entry.ifcClass.toUpper()},
-                            {"category", russianCategoryForIfcClass(entry.ifcClass.toUpper())},
-                            {"name", entry.name},
-                            {"storey", entry.newStorey},
-                            {"move_distance_m", entry.moveDistanceMeters},
-                            {"changes", QJsonArray{moveDesc}}
-                        });
-                    }
-                }
-            }
+    // Openings, storeys and other products outside the bill of quantities changed as well.
+    int otherModified = 0;
+    for (const AiIfcDiffEntry &e : revDiff.entries) {
+        if (!detailed.contains(e.globalId)) continue;
+        ++otherModified;
+        bumpClass(e.ifcClass.toUpper(), "modified");
+        if (modifiedArr.size() < maxChanges) {
+            modifiedArr.append(QJsonObject{
+                {"global_id", e.globalId}, {"ifc_class", e.ifcClass.toUpper()},
+                {"category", russianCategoryForIfcClass(e.ifcClass.toUpper())},
+                {"name", e.name}, {"storey", e.newStorey},
+                {"changes", QJsonArray::fromStringList(detailed.value(e.globalId))}
+            });
         }
+    }
+    modifiedCount += otherModified;
+    auto countOther = [&](AiIfcDiffChangeKind kind, const QMap<QString, IfcElementInfo> &known) {
+        int n = 0;
+        for (const AiIfcDiffEntry &e : revDiff.entries) if (e.primaryKind == kind && !known.contains(e.globalId)) ++n;
+        return n;
+    };
+    const int otherAdded = countOther(AiIfcDiffChangeKind::Added, newMap), otherDeleted = countOther(AiIfcDiffChangeKind::Removed, oldMap);
+
+    QStringList warnings;
+    for (const QString &w : mOld.warnings) warnings << QStringLiteral("Старая версия: ") + w;
+    for (const QString &w : mNew.warnings) warnings << QStringLiteral("Новая версия: ") + w;
+    warnings += revDiff.warnings;
+    if (addedCount > maxChanges || deletedCount > maxChanges || modifiedCount > maxChanges || revDiff.movedCount > maxChanges) {
+        warnings << QStringLiteral("В списках показаны первые %1 изменений каждого вида, счётчики полные.").arg(maxChanges);
     }
 
     QJsonObject resObj{
         {"engine", QStringLiteral("AiBimEngine C++ IFC GlobalId + Geometric Revision Diff")},
         {"old_file", mOld.fileName},
         {"new_file", mNew.fileName},
-        {"old_elements_total", oldMap.size()},
-        {"new_elements_total", newMap.size()},
+        {"old_elements_total", mOld.elements.size() + mOld.spaces.size()},
+        {"new_elements_total", mNew.elements.size() + mNew.spaces.size()},
         {"added_count", addedCount},
         {"deleted_count", deletedCount},
         {"modified_count", modifiedCount},
-        {"moved_count", movedCount},
-        {"step_renumbered_count", stepRenumberedCount},
+        {"moved_count", revDiff.movedCount},
+        {"rotated_count", revDiff.rotatedCount},
+        {"geometry_changed_count", revDiff.geometryChangedCount},
+        {"property_changed_count", revDiff.propertyChangedCount},
+        {"other_objects_added_count", otherAdded},
+        {"other_objects_deleted_count", otherDeleted},
+        {"step_renumbered_count", revDiff.stepRenumberedCount},
         {"unchanged_count", unchangedCount},
-        {"has_changes", (addedCount + deletedCount + modifiedCount + movedCount) > 0},
+        {"has_changes", (addedCount + deletedCount + modifiedCount + otherAdded + otherDeleted) > 0},
         {"summary_by_class", byClassObj},
         {"added", addedArr},
         {"deleted", deletedArr},
         {"modified", modifiedArr},
-        {"moved", movedArr}
+        {"moved", movedArr},
+        {"warnings", QJsonArray::fromStringList(warnings)},
+        {"revision_diff", revDiff.toJson()}
     };
-    if (!revisionDiffJson.isEmpty()) {
-        resObj.insert(QStringLiteral("revision_diff"), revisionDiffJson);
-    }
     return makeOk(resObj);
 }
 
