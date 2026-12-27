@@ -14,3 +14,4 @@
 /ai_core_audit.md -text diff
 /ai_core_strategy.md -text diff
 /ai_core_review_results.json -text diff
+*.sh text eol=lf

@@ -10,7 +10,7 @@
 | Правка в C++, Linux | `bash ./tools/verify_linux.sh --target AiCoreTests --test AiCoreTests:<слот>` |
 | Правка в `dwg_core`, Windows | `verify.ps1 -Mode Cad` |
 | Правка в C++, Windows | `cmake --build build_cmake --config Release --target <цель>`, затем нужный тест |
-| Перед слиянием, Linux | `bash ./tools/verify_linux.sh --all` |
+| Перед слиянием, Linux | `bash ./tools/verify_linux.sh --all`, затем `bash ./tools/verify_linux.sh --audit` |
 | Перед релизом, Windows | `verify.ps1 -Mode All` |
 
 После каждой правки достаточно точечной проверки. Полный прогон нужен перед слиянием и релизом.
@@ -24,6 +24,7 @@
 | `--fast` | Сборка изменений, self-test CAD и выбранные тесты. Режим по умолчанию |
 | `--cad` | Только `dwg_core` на .NET 8 |
 | `--all` | Полная сборка, все наборы QTest, дымовой запуск и ctest |
+| `--audit [имя]` | Независимые проверки движков на готовой сборке `build_linux`: все или одна, можно повторять. Описание в [docs/audit](audit/README.md) |
 | `--headless` | Дополнительно проверяет ядро без UI |
 | `--sdk-sample` | Устанавливает SDK во временную папку и собирает с ним `examples/sdk_dms_host_sample` |
 | `--target <имя>`, `--test <набор[:слот]>` | Что собрать и запустить в `--fast`. Можно повторять |
