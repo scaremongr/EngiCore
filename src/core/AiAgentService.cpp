@@ -3200,6 +3200,9 @@ QSet<QString> AiAgentService::detectToolGroupsForContext(const QString &userMess
         } else if (e == QLatin1String("ctb") || e == QLatin1String("stb") || e == QLatin1String("lin") ||
                    e == QLatin1String("pat") || e == QLatin1String("las") || e == QLatin1String("scr")) {
             groups.insert(QStringLiteral("cad_utilities"));
+            if (e == QLatin1String("las")) groups.insert(QStringLiteral("bim")); // layer states or a laser scan
+        } else if (e == QLatin1String("ply") || e == QLatin1String("xyz") || e == QLatin1String("pts")) {
+            groups.insert(QStringLiteral("bim"));
         } else if (e == QLatin1String("ifc") || e == QLatin1String("rvt") || e == QLatin1String("nwd") || e == QLatin1String("nwc") ||
                    e == QLatin1String("step") || e == QLatin1String("stp") || e == QLatin1String("iges") || e == QLatin1String("igs") ||
                    e == QLatin1String("stl") || e == QLatin1String("obj")) {
@@ -3238,6 +3241,8 @@ QSet<QString> AiAgentService::detectToolGroupsForContext(const QString &userMess
     if (hasAny({"bim", "тим", "цим", "ifc", "revit", "renga", "globalid", "входной контроль", "справка тим", "реестр тим", "project_twin", "twin", "двойник", "синхрониз", "step", "stp", "iges", "igs", "stl", "obj", "freecad", "opencascade", "cadquery", "build123d", "твердотельн", "brep",
                 "жилой дом", "жилого дома", "жилом доме", "двухэтаж", "одноэтаж", "многоэтаж", "этаж", "коттедж", "здани", "фасад", "разрез", "планировк", "архитектур", "3d", "3д",
                 "house", "building", "floor plan", "storey", "elevation", "facade", "digital twin",
+                "облако точек", "облака точек", "облаку точек", "облаком точек", "лазерн", "сканирован", "point cloud", "laser scan",
+                ".las", ".ply", ".xyz", ".pts", "коллиз", "clash",
                 "фланец", "flange", "сборк", "assembly", "сопряжен", "mates", "материал", "material"})) {
         groups.insert(QStringLiteral("bim"));
     }

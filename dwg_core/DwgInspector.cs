@@ -27,6 +27,7 @@ namespace AiDwgCore
             public double X;
             public double Y;
             public double Z;
+            public int Instances; // cells of a MINSERT array, 1 for a plain insert
             public JObject Attributes;
             public JObject AttributeHandles;
             public string SourceKind;
@@ -48,6 +49,8 @@ namespace AiDwgCore
             public int Count;
             public readonly List<string> Handles = new List<string>();
         }
+
+        private static int InstanceCount(Insert ins) => Math.Max(1, (int)ins.RowCount) * Math.Max(1, (int)ins.ColumnCount);
 
         private static string ComputeSha256Hex(string filePath)
         {
@@ -233,6 +236,7 @@ namespace AiDwgCore
                             X = Math.Round(ins.InsertPoint.X, 3),
                             Y = Math.Round(ins.InsertPoint.Y, 3),
                             Z = Math.Round(ins.InsertPoint.Z, 3),
+                            Instances = InstanceCount(ins),
                             Attributes = attrMap,
                             AttributeHandles = attrHandles,
                             SourceKind = isXrefDoc ? "xref" : "host",
@@ -322,7 +326,7 @@ namespace AiDwgCore
                     };
                     groupsMap[groupKey] = acc;
                 }
-                acc.Count += 1;
+                acc.Count += r.Instances;
                 if (!string.IsNullOrEmpty(r.Handle))
                     acc.Handles.Add(r.Handle);
             }
@@ -600,7 +604,7 @@ namespace AiDwgCore
                         if (bName.StartsWith("*")) continue; // skip anonymous internal blocks like *D1, *U1 unless resolved
 
                         string key = $"{bName} | {layerName}";
-                        blockCounts[key] = blockCounts.TryGetValue(key, out var bc) ? bc + 1 : 1;
+                        blockCounts[key] = (blockCounts.TryGetValue(key, out var bc) ? bc : 0) + InstanceCount(ins);
 
                         if (ins.Attributes != null && ins.Attributes.Count > 0)
                         {

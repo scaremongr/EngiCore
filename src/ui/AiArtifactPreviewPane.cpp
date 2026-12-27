@@ -6,6 +6,7 @@
 #include "AiIfc3dViewerWidget.h"
 #include "AiMarkdownViewer.h"
 #include "documents/AiPdfDocumentReader.h"
+#include "documents/AiRasterToCadVectorizer.h"
 #include "documents/AiWordDocumentModel.h"
 
 #include <QBuffer>
@@ -753,6 +754,8 @@ AiArtifactPreviewPane::LoadResult AiArtifactPreviewPane::loadFile(const QString 
     } else if (kind == Kind::Image) {
         QImageReader reader(path);
         reader.setAutoTransform(true);
+        r.ok = AiRasterToCadVectorizer::prepareSheetReader(reader, &r.error);
+        if (!r.ok) return r;
         r.ok = reader.read(&r.image);
         if (!r.ok) r.error = reader.errorString();
     } else if (ext == QLatin1String("xlsx") || ext == QLatin1String("xlsm")) {

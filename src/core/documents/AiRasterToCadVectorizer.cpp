@@ -661,6 +661,8 @@ struct PixelChain
     QList<QPointF> pts;     // pixel coordinates (X right, Y down)
     bool closed = false;
     double thicknessPx = 1.0;
+    int startNode = -1;     // junction/endpoint cluster at each end, -1 = none
+    int endNode = -1;
 };
 
 int crossingNumber8(const std::vector<std::uint8_t> &skel, int w, int h, int x, int y)
@@ -686,7 +688,8 @@ void traceSkeletonChains(const std::vector<std::uint8_t> &skel,
                          const std::vector<float> &thicknessMap,
                          int w,
                          int h,
-                         QList<PixelChain> &chainsOut)
+                         QList<PixelChain> &chainsOut,
+                         QList<QPointF> &clusterCentroids)
 {
     chainsOut.clear();
     if (w <= 0 || h <= 0) return;
@@ -703,10 +706,26 @@ void traceSkeletonChains(const std::vector<std::uint8_t> &skel,
             nodeType[idx] = (cn == 2) ? 1 : 2;
         }
     }
+    // Two diagonal strokes can cross in a full 2x2 block where every pixel alone looks like a plain chain.
+    for (int y = 1; y + 2 < h; ++y) {
+        for (int x = 1; x + 2 < w; ++x) {
+            const std::size_t i = static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x);
+            const std::size_t below = i + static_cast<std::size_t>(w);
+            if (!skel[i] || !skel[i + 1] || !skel[below] || !skel[below + 1]) continue;
+            static const int kRing[12][2] = {{-1, -1}, {0, -1}, {1, -1}, {2, -1}, {2, 0}, {2, 1},
+                                             {2, 2}, {1, 2}, {0, 2}, {-1, 2}, {-1, 1}, {-1, 0}};
+            int branches = 0;
+            for (int k = 0; k < 12; ++k) {
+                auto set = [&](const int *o) { return skel[static_cast<std::size_t>(y + o[1]) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x + o[0])] != 0; };
+                if (!set(kRing[k]) && set(kRing[(k + 1) % 12])) ++branches;
+            }
+            if (branches >= 3) nodeType[i] = nodeType[i + 1] = nodeType[below] = nodeType[below + 1] = 2;
+        }
+    }
 
     // Group 8-connected node pixels (nodeType == 2) into node clusters with centroid coordinates
     std::vector<int> nodeCluster(total, -1);
-    QList<QPointF> clusterCentroids;
+    clusterCentroids.clear();
     static const int kDx[8] = {0, 1, 1, 1, 0, -1, -1, -1};
     static const int kDy[8] = {-1, -1, 0, 1, 1, 1, 0, -1};
 
@@ -773,6 +792,7 @@ void traceSkeletonChains(const std::vector<std::uint8_t> &skel,
                 PixelChain ch;
                 std::vector<float> thickSamples;
                 ch.pts.append(clusterCentroids.at(startCid));
+                ch.startNode = startCid;
                 int prevIdx = startNodeIdx;
                 int curIdx = firstReg;
 
@@ -785,14 +805,30 @@ void traceSkeletonChains(const std::vector<std::uint8_t> &skel,
                         thickSamples.push_back(thicknessMap[static_cast<std::size_t>(curIdx)]);
                     }
 
-                    // Prefer unvisited regular neighbor (4-connected first, then diagonal)
+                    // A chain ends at the first junction it touches: pixels of the crossing line lie right next to
+                    // it, and stepping onto them would glue a circle to its centre line.
                     int nextReg = -1;
                     int nextNodeCid = -1;
                     static const int kOrder[8] = {0, 2, 4, 6, 1, 3, 5, 7};
+                    for (int k = 0; k < 8 && nextNodeCid < 0; ++k) {
+                        const int tx = cx + kDx[kOrder[k]];
+                        const int ty = cy + kDy[kOrder[k]];
+                        if (tx < 0 || tx >= w || ty < 0 || ty >= h) continue;
+                        const std::size_t tIdx = static_cast<std::size_t>(ty * w + tx);
+                        if (nodeType[tIdx] == 2 && (nodeCluster[tIdx] != startCid || ch.pts.size() >= 6)) {
+                            nextNodeCid = nodeCluster[tIdx];
+                        }
+                    }
+                    if (nextNodeCid >= 0) {
+                        ch.pts.append(clusterCentroids.at(nextNodeCid));
+                        ch.endNode = nextNodeCid;
+                        ch.closed = nextNodeCid == startCid && ch.pts.size() >= 8;
+                        break;
+                    }
+                    // Unvisited regular neighbour, 4-connected first, then diagonal
                     for (int k = 0; k < 8; ++k) {
-                        const int dir = kOrder[k];
-                        const int tx = cx + kDx[dir];
-                        const int ty = cy + kDy[dir];
+                        const int tx = cx + kDx[kOrder[k]];
+                        const int ty = cy + kDy[kOrder[k]];
                         if (tx < 0 || tx >= w || ty < 0 || ty >= h) continue;
                         const int tIdx = ty * w + tx;
                         if (tIdx == prevIdx) continue;
@@ -801,33 +837,9 @@ void traceSkeletonChains(const std::vector<std::uint8_t> &skel,
                             break;
                         }
                     }
-                    if (nextReg >= 0) {
-                        prevIdx = curIdx;
-                        curIdx = nextReg;
-                        continue;
-                    }
-                    // Otherwise look for a terminating node cluster (avoid immediately bouncing back to start on length 1)
-                    for (int k = 0; k < 8; ++k) {
-                        const int dir = kOrder[k];
-                        const int tx = cx + kDx[dir];
-                        const int ty = cy + kDy[dir];
-                        if (tx < 0 || tx >= w || ty < 0 || ty >= h) continue;
-                        const int tIdx = ty * w + tx;
-                        if (nodeType[static_cast<std::size_t>(tIdx)] == 2) {
-                            const int cid = nodeCluster[static_cast<std::size_t>(tIdx)];
-                            if (cid != startCid || ch.pts.size() >= 6) {
-                                nextNodeCid = cid;
-                                break;
-                            }
-                        }
-                    }
-                    if (nextNodeCid >= 0) {
-                        ch.pts.append(clusterCentroids.at(nextNodeCid));
-                        if (nextNodeCid == startCid && ch.pts.size() >= 8) {
-                            ch.closed = true;
-                        }
-                    }
-                    break;
+                    if (nextReg < 0) break;
+                    prevIdx = curIdx;
+                    curIdx = nextReg;
                 }
 
                 if (ch.pts.size() >= 2) {
@@ -1113,6 +1125,201 @@ double rmsToTwoSegments(const QList<QPointF> &pts)
     return std::sqrt(sumSq / pts.size());
 }
 
+/// Largest distance of the points from their common straight line (total least squares).
+double maxLineDeviation(const QList<QPointF> &pts)
+{
+    QPointF mean;
+    for (const QPointF &p : pts) mean += p;
+    mean /= qMax<qsizetype>(1, pts.size());
+    double xx = 0.0, xy = 0.0, yy = 0.0;
+    for (const QPointF &p : pts) {
+        const QPointF d = p - mean;
+        xx += d.x() * d.x();
+        xy += d.x() * d.y();
+        yy += d.y() * d.y();
+    }
+    const double a = 0.5 * std::atan2(2.0 * xy, xx - yy);
+    const QPointF n(-std::sin(a), std::cos(a));
+    double worst = 0.0;
+    for (const QPointF &p : pts) worst = qMax(worst, std::fabs(QPointF::dotProduct(p - mean, n)));
+    return worst;
+}
+
+/// True if a polygon with few corners explains the chain clearly better than the fitted circle does.
+/// A nut, a column or a chamfered plate must not turn into a circle.
+bool looksLikePolygon(const QList<QPointF> &pts, bool closed, const FittedCirclePx &fit)
+{
+    if (fit.rmsErr <= 0.55) return false; // already within the noise of a skeleton
+    const double eps = qMax(1.2, fit.radius * 0.02);
+    const QList<QPointF> v = closed ? simplifyClosedChain(pts, eps) : simplifyOpenChain(pts, eps);
+    if (v.size() < 3 || v.size() > 12) return false;
+    double sumSq = 0.0;
+    for (const QPointF &p : pts) {
+        double best = std::numeric_limits<double>::infinity();
+        for (int i = 0; i + (closed ? 0 : 1) < v.size(); ++i) {
+            best = qMin(best, pointToSegmentDist(p, v.at(i), v.at((i + 1) % v.size())));
+        }
+        sumSq += best * best;
+    }
+    return std::sqrt(sumSq / pts.size()) < 0.6 * fit.rmsErr;
+}
+
+/// Skeleton tracing stops at every junction. Puts back together what one stroke of the pen drew: pieces that lie
+/// on one straight line or on one circle across a junction. Everything else stays split there.
+void joinChainsThroughJunctions(QList<PixelChain> &chains, const QList<QPointF> &nodes, double minCircleRadius, double maxCircleRadius)
+{
+    std::vector<int> degree(static_cast<std::size_t>(nodes.size()), 0);
+    for (const PixelChain &c : std::as_const(chains)) {
+        if (c.startNode >= 0) ++degree[static_cast<std::size_t>(c.startNode)];
+        if (c.endNode >= 0) ++degree[static_cast<std::size_t>(c.endNode)];
+    }
+    // Two strokes often cross in a pair of junctions a few pixels apart: treat them as one.
+    std::vector<int> parent(static_cast<std::size_t>(nodes.size()));
+    for (std::size_t i = 0; i < parent.size(); ++i) parent[i] = static_cast<int>(i);
+    auto root = [&](int n) {
+        while (parent[static_cast<std::size_t>(n)] != n) {
+            n = parent[static_cast<std::size_t>(n)] = parent[static_cast<std::size_t>(parent[static_cast<std::size_t>(n)])];
+        }
+        return n;
+    };
+    std::vector<std::uint8_t> dead(static_cast<std::size_t>(chains.size()), 0);
+    for (int i = 0; i < chains.size(); ++i) {
+        const PixelChain &c = chains.at(i);
+        if (c.startNode < 0 || c.endNode < 0) continue;
+        const int ds = degree[static_cast<std::size_t>(c.startNode)], de = degree[static_cast<std::size_t>(c.endNode)];
+        const double span = std::hypot(c.pts.last().x() - c.pts.first().x(), c.pts.last().y() - c.pts.first().y());
+        if (c.startNode != c.endNode && ds >= 3 && de >= 3 && c.pts.size() <= 12 && span <= 2.0 + c.thicknessPx) {
+            parent[static_cast<std::size_t>(root(c.startNode))] = root(c.endNode);
+            dead[static_cast<std::size_t>(i)] = 1;
+        } else if (qMin(ds, de) == 1 && qMax(ds, de) >= 3 && c.pts.size() <= 4) {
+            dead[static_cast<std::size_t>(i)] = 1; // whisker left by thinning
+        }
+    }
+
+    QMap<int, QList<int>> at; // junction -> chains that end there
+    for (int i = 0; i < chains.size(); ++i) {
+        if (dead[static_cast<std::size_t>(i)]) continue;
+        PixelChain &c = chains[i];
+        if (c.startNode >= 0) c.startNode = root(c.startNode);
+        if (c.endNode >= 0) c.endNode = root(c.endNode);
+        if (c.closed) continue;
+        if (c.startNode >= 0) at[c.startNode].append(i);
+        if (c.endNode >= 0 && c.endNode != c.startNode) at[c.endNode].append(i);
+    }
+
+    // Points of a chain without the distorted ones next to the junction, at most 48 of them.
+    auto sample = [&](const PixelChain &c, int node, QList<QPointF> &out) {
+        const double skip = 1.5 + 0.5 * c.thicknessPx;
+        const qsizetype step = qMax<qsizetype>(1, c.pts.size() / 48);
+        const qsizetype before = out.size();
+        for (qsizetype i = 0; i < c.pts.size(); i += step) {
+            const QPointF d = c.pts.at(i) - nodes.at(node);
+            if (std::hypot(d.x(), d.y()) > skip) out.append(c.pts.at(i));
+        }
+        return out.size() - before;
+    };
+    // 0 = perfect, 1 = the limit; anything above means "two different strokes".
+    auto mismatch = [&](const PixelChain &a, const PixelChain *b, int node) {
+        QList<QPointF> pts;
+        const qsizetype na = sample(a, node, pts);
+        if (na < 3 || (b && sample(*b, node, pts) < 3)) return 2.0;
+        if (b && qMin(a.pts.size(), b->pts.size()) >= 10) {
+            const double hi = qMax(a.thicknessPx, b->thicknessPx);
+            if (std::fabs(a.thicknessPx - b->thicknessPx) > qMax(1.5, 0.35 * hi)) return 2.0;
+        }
+        double best = 2.0;
+        const double bend = maxLineDeviation(pts);
+        if (b) {
+            // Both pieces must leave the junction in opposite directions.
+            QPointF da, db;
+            for (qsizetype i = 0; i < pts.size(); ++i) {
+                const QPointF d = pts.at(i) - nodes.at(node);
+                (i < na ? da : db) += d / qMax(1e-6, std::hypot(d.x(), d.y()));
+            }
+            if (QPointF::dotProduct(da, db) < 0.0) best = bend / 1.2;
+        }
+        if (bend >= 2.0) {
+            const FittedCirclePx fit = fitCircleKasaPratt(pts);
+            if (fit.valid && fit.radius >= minCircleRadius && fit.radius <= maxCircleRadius) {
+                best = qMin(best, qMax(fit.maxErr / qMax(1.3, fit.radius * 0.02), fit.rmsErr / qMax(0.7, fit.radius * 0.01)));
+            }
+        }
+        return best;
+    };
+    auto turn = [](PixelChain &c) {
+        std::reverse(c.pts.begin(), c.pts.end());
+        std::swap(c.startNode, c.endNode);
+    };
+    // Appends chain j to chain i across the node.
+    auto join = [&](int i, int j, int node) {
+        PixelChain &a = chains[i];
+        PixelChain &b = chains[j];
+        if (a.endNode != node) turn(a);
+        if (b.startNode != node) turn(b);
+        const double na = a.pts.size(), nb = b.pts.size();
+        a.thicknessPx = (a.thicknessPx * na + b.thicknessPx * nb) / (na + nb);
+        a.pts.append(b.pts);
+        a.endNode = b.endNode;
+        dead[static_cast<std::size_t>(j)] = 1;
+        at[node].removeAll(j);
+        if (a.startNode != node) at[node].removeAll(i);
+        if (a.endNode >= 0 && a.endNode != node) {
+            QList<int> &far = at[a.endNode];
+            far.removeAll(j);
+            if (!far.contains(i)) far.append(i);
+        }
+    };
+
+    const QList<int> order = at.keys();
+    for (const int node : order) {
+        const bool corner = at.value(node).size() == 2;
+        while (!AiToolCancellation::isCancelled()) {
+            const QList<int> ends = at.value(node);
+            if (ends.size() > 12) break; // a blot, not a crossing
+            int bi = -1, bj = -1;
+            double best = 1.0;
+            for (int x = 0; x < ends.size(); ++x) {
+                const PixelChain &a = chains.at(ends.at(x));
+                if (a.startNode == a.endNode) {
+                    const double m = a.pts.size() >= 14 ? mismatch(a, nullptr, node) : 2.0;
+                    if (m < best) { best = m; bi = bj = ends.at(x); }
+                    continue;
+                }
+                for (int y = x + 1; y < ends.size(); ++y) {
+                    const PixelChain &b = chains.at(ends.at(y));
+                    if (b.startNode == b.endNode) continue;
+                    const double m = mismatch(a, &b, node);
+                    if (m < best) { best = m; bi = ends.at(x); bj = ends.at(y); }
+                }
+            }
+            if (bi < 0) break;
+            if (bi == bj) {
+                chains[bi].closed = true;
+                at[node].removeAll(bi);
+            } else {
+                join(bi, bj, node);
+            }
+        }
+        const QList<int> rest = at.value(node);
+        for (const int i : rest) {
+            if (chains.at(i).startNode == chains.at(i).endNode) chains[i].closed = chains.at(i).pts.size() >= 8;
+        }
+        // Only two strokes meet here: a corner, not a junction.
+        if (corner && rest.size() == 2 && !chains.at(rest.at(0)).closed && !chains.at(rest.at(1)).closed) {
+            join(rest.at(0), rest.at(1), node);
+            PixelChain &c = chains[rest.at(0)];
+            if (c.startNode == c.endNode) c.closed = c.pts.size() >= 8;
+        }
+    }
+
+    QList<PixelChain> out;
+    out.reserve(chains.size());
+    for (int i = 0; i < chains.size(); ++i) {
+        if (!dead[static_cast<std::size_t>(i)]) out.append(std::move(chains[i]));
+    }
+    chains = std::move(out);
+}
+
 double normAngleDeg360(double deg)
 {
     double a = std::fmod(deg, 360.0);
@@ -1146,11 +1353,28 @@ double angleDiff180(double a, double b)
     return d;
 }
 
-void regularizeSegmentAngles(QList<SegPx> &segs, bool include30_45_60, double tolDeg)
+/// Squares up lines that are off an axis only by scanning noise: an end may move by `maxShiftPx` at most.
+/// A drain laid at 1-3 % keeps its slope.
+void regularizeSegmentAngles(QList<SegPx> &segs, bool include30_45_60, double tolDeg, double maxShiftPx)
 {
     QList<double> targets{0.0, 90.0};
     if (include30_45_60) {
         targets << 30.0 << 45.0 << 60.0 << 120.0 << 135.0 << 150.0;
+    }
+    // What deskewing left over, common to the whole sheet (length-weighted median of small deviations from the axes).
+    QList<QPair<double, double>> small;
+    double weight = 0.0;
+    for (const SegPx &s : std::as_const(segs)) {
+        const double a = std::remainder(s.angleDeg180(), 90.0);
+        if (std::fabs(a) > 0.3) continue;
+        small.append({a, s.length()});
+        weight += s.length();
+    }
+    std::sort(small.begin(), small.end());
+    double residual = 0.0, seen = 0.0;
+    for (const auto &e : std::as_const(small)) {
+        seen += e.second;
+        if (seen >= 0.5 * weight) { residual = qBound(-0.15, e.first, 0.15); break; }
     }
     for (SegPx &s : segs) {
         const double len = s.length();
@@ -1160,7 +1384,9 @@ void regularizeSegmentAngles(QList<SegPx> &segs, bool include30_45_60, double to
         double bestDiff = tolDeg + 1.0;
         for (double t : targets) {
             const double d = angleDiff180(ang, t);
-            if (d <= tolDeg && d < bestDiff) {
+            const double shift = 0.5 * len * std::sin(qDegreesToRadians(d));
+            const bool sheetSkew = std::fabs(std::remainder(ang - t - residual, 180.0)) <= 0.08;
+            if (d <= tolDeg && d < bestDiff && (shift <= maxShiftPx || sheetSkew)) {
                 bestDiff = d;
                 bestTarget = t;
             }
@@ -1200,23 +1426,72 @@ QList<SegPx> mergeCollinearAndDetectDashed(QList<SegPx> segs,
         if (segs[i].consumed) continue;
         segs[i].consumed = true;
 
-        // Collect all segments collinear with segs[i]
-        QList<int> group{i};
+        // Collect all segments collinear with segs[i]. One dash gives its angle only to a degree or so, which
+        // misses the far dashes of a long sloping line: the direction is refined on the run found so far.
+        QPointF origin = 0.5 * (segs[i].p1 + segs[i].p2);
         const double refAngle = segs[i].angleDeg180();
-        const double rad = qDegreesToRadians(refAngle);
-        const QPointF dir(std::cos(rad), std::sin(rad));
-        const QPointF nrm(-dir.y(), dir.x());
-        const QPointF origin = 0.5 * (segs[i].p1 + segs[i].p2);
+        QPointF dir(std::cos(qDegreesToRadians(refAngle)), std::sin(qDegreesToRadians(refAngle)));
+        QPointF nrm(-dir.y(), dir.x());
+        auto off = [&](const QPointF &p) { return QPointF::dotProduct(p - origin, nrm); };
+        auto along = [&](const QPointF &p) { return QPointF::dotProduct(p - origin, dir); };
 
+        QList<int> candidates;
         for (int j = i + 1; j < segs.size(); ++j) {
             if (segs[j].consumed) continue;
-            if (angleDiff180(segs[j].angleDeg180(), refAngle) > angleTolDeg) continue;
-            const double maxPerp = qMax(2.5, 0.7 * qMax(segs[i].thicknessPx, segs[j].thicknessPx));
-            const double d1 = std::fabs((segs[j].p1.x() - origin.x()) * nrm.x() + (segs[j].p1.y() - origin.y()) * nrm.y());
-            const double d2 = std::fabs((segs[j].p2.x() - origin.x()) * nrm.x() + (segs[j].p2.y() - origin.y()) * nrm.y());
-            if (d1 <= maxPerp && d2 <= maxPerp) {
-                group.append(j);
+            const double noiseDeg = qRadiansToDegrees(1.5 / qMax(8.0, segs[j].length()));
+            if (angleDiff180(segs[j].angleDeg180(), refAngle) > qMax(angleTolDeg, noiseDeg)) continue;
+            const double mid = QPointF::dotProduct(0.5 * (segs[j].p1 + segs[j].p2) - origin, dir);
+            if (std::fabs(off(segs[j].p1)) <= 6.0 + 0.05 * std::fabs(mid) + segs[j].thicknessPx) candidates.append(j);
+        }
+        QList<int> group{i};
+        for (int round = 0; round < 12; ++round) {
+            QList<int> next{i};
+            for (const int j : std::as_const(candidates)) {
+                const double maxPerp = qMax(2.5, 0.7 * qMax(segs[i].thicknessPx, segs[j].thicknessPx));
+                if (std::fabs(off(segs[j].p1)) <= maxPerp && std::fabs(off(segs[j].p2)) <= maxPerp) next.append(j);
             }
+            if (round > 0 && next == group) break;
+            group = next;
+            // The unbroken run around the seed
+            double t0 = -0.5 * segs[i].length(), t1 = -t0;
+            QList<int> run{i};
+            for (bool grown = true; grown;) {
+                grown = false;
+                for (const int j : std::as_const(group)) {
+                    if (run.contains(j)) continue;
+                    const double a = qMin(along(segs[j].p1), along(segs[j].p2)), b = qMax(along(segs[j].p1), along(segs[j].p2));
+                    if (a > t1 + dashedSearchGap || b < t0 - dashedSearchGap) continue;
+                    t0 = qMin(t0, a);
+                    t1 = qMax(t1, b);
+                    run.append(j);
+                    grown = true;
+                }
+            }
+            if (run.size() == 1) break;
+            QPointF mean;
+            double w = 0.0;
+            for (const int j : std::as_const(run)) {
+                const double l = segs[j].length();
+                mean += 0.5 * l * (segs[j].p1 + segs[j].p2);
+                w += l;
+            }
+            mean /= qMax(1e-9, w);
+            double xx = 0.0, xy = 0.0, yy = 0.0;
+            for (const int j : std::as_const(run)) {
+                for (const QPointF &p : {segs[j].p1, segs[j].p2}) {
+                    const QPointF d = p - mean;
+                    const double l = segs[j].length();
+                    xx += l * d.x() * d.x();
+                    xy += l * d.x() * d.y();
+                    yy += l * d.y() * d.y();
+                }
+            }
+            const double a = 0.5 * std::atan2(2.0 * xy, xx - yy);
+            QPointF fitted(std::cos(a), std::sin(a));
+            if (QPointF::dotProduct(fitted, dir) < 0.0) fitted = -fitted;
+            dir = fitted;
+            nrm = QPointF(-dir.y(), dir.x());
+            origin = mean;
         }
 
         if (group.size() == 1) {
@@ -1924,8 +2199,11 @@ bool AiRasterToCadVectorizer::vectorizeImage(const QImage &input,
     };
 
     // 1. Trace 1-px skeleton into open chains and closed loops
+    const double maxCircleR = qMax(prep.width, prep.height) * 1.25;
     QList<PixelChain> chains;
-    traceSkeletonChains(prep.skeletonMask, prep.thicknessMapPx, prep.width, prep.height, chains);
+    QList<QPointF> junctions;
+    traceSkeletonChains(prep.skeletonMask, prep.thicknessMapPx, prep.width, prep.height, chains, junctions);
+    joinChainsThroughJunctions(chains, junctions, options.minCircleRadiusPx, maxCircleR);
 
     if (AiToolCancellation::isCancelled()) {
         out.error = QStringLiteral("Векторизация растрового скана остановлена пользователем.");
@@ -1942,8 +2220,6 @@ bool AiRasterToCadVectorizer::vectorizeImage(const QImage &input,
         double thicknessPx;
     };
     QList<CirclePx> circleCandidates;
-
-    const double maxCircleR = qMax(prep.width, prep.height) * 1.25;
 
     // 2. Classify each chain: CIRCLE, ARC, LINE segments, or freeform LWPOLYLINE
     for (const PixelChain &ch : chains) {
@@ -1969,12 +2245,8 @@ bool AiRasterToCadVectorizer::vectorizeImage(const QImage &input,
                     int covered = 0;
                     for (bool s : sectors) if (s) ++covered;
 
-                    // Reject rectangles/squares: their corners have maxRatio ~0.25 and simplify to 4 vertices cleanly
-                    const QList<QPointF> quadTest = simplifyClosedChain(ch.pts, qMax(2.0, fit.radius * 0.08));
-                    const bool looksLikePolygon4 = (quadTest.size() <= 5 && maxRatio > 0.14);
-
                     if (covered >= 10 && rmsRatio <= qMin(0.068, options.circleMaxRmsErrorRatio)
-                        && maxRatio <= 0.16 && !looksLikePolygon4) {
+                        && maxRatio <= 0.16 && !looksLikePolygon(ch.pts, true, fit)) {
                         circleCandidates.append(CirclePx{fit.center, fit.radius, fit.rmsErr, ch.thicknessPx});
                         matchedCurve = true;
                     }
@@ -1995,7 +2267,8 @@ bool AiRasterToCadVectorizer::vectorizeImage(const QImage &input,
                         if (rmsRatio <= qMin(0.06, options.circleMaxRmsErrorRatio)
                             && maxRatio <= 0.14
                             && fit.rmsErr <= 2.0
-                            && fit.rmsErr < 0.65 * twoSegRms) {
+                            && fit.rmsErr < 0.65 * twoSegRms
+                            && !looksLikePolygon(ch.pts, false, fit)) {
                             // Verify monotonic angular progression and sweep >= 35 deg
                             double totalSweep = 0.0;
                             double prevAng = std::atan2(-(ch.pts.first().y() - fit.center.y()),
@@ -2049,9 +2322,13 @@ bool AiRasterToCadVectorizer::vectorizeImage(const QImage &input,
         if (matchedCurve) continue;
 
         // Douglas-Peucker polyline simplification
-        const QList<QPointF> simp = ch.closed
+        QList<QPointF> simp = ch.closed
             ? simplifyClosedChain(ch.pts, options.douglasPeuckerEpsPx)
             : simplifyOpenChain(ch.pts, options.douglasPeuckerEpsPx);
+        // Bumps where other strokes cross do not make a straight line crooked.
+        if (!ch.closed && simp.size() > 2 && maxLineDeviation(ch.pts) <= qMin(2.5, 0.02 * ch.pts.size())) {
+            simp = {ch.pts.first(), ch.pts.last()};
+        }
 
         if (simp.size() < 2) continue;
 
@@ -2162,18 +2439,18 @@ bool AiRasterToCadVectorizer::vectorizeImage(const QImage &input,
         }
     }
 
-    // 4. Orthogonal / angular regularization
-    if (options.regularizeAngles && !rawSegments.isEmpty()) {
-        regularizeSegmentAngles(rawSegments, options.regularize30_45_60, options.angleSnapTolDeg);
-    }
-
-    // 5. Collinear merging across micro-breaks + dashed/centerline recognition
+    // 4. Collinear merging across micro-breaks + dashed/centerline recognition
     QList<SegPx> finalSegments = rawSegments;
     if (options.mergeCollinearAndDashed && finalSegments.size() > 1) {
         finalSegments = mergeCollinearAndDetectDashed(finalSegments,
                                                       options.collinearMaxGapPx,
                                                       options.collinearAngleTolDeg,
                                                       out.dashedChainsDetected);
+    }
+
+    // 5. Orthogonal / angular regularization of whole lines: a short piece says little about the real angle
+    if (options.regularizeAngles) {
+        regularizeSegmentAngles(finalSegments, options.regularize30_45_60, options.angleSnapTolDeg, options.angleSnapMaxShiftPx);
     }
 
     // 6. Corner & T-junction snapping
@@ -2324,6 +2601,33 @@ bool AiRasterToCadVectorizer::writeDxf(const AiRasterVectorizeResult &result,
     return true;
 }
 
+bool AiRasterToCadVectorizer::prepareSheetReader(QImageReader &reader, QString *errOut)
+{
+    auto fail = [&](const QString &e) {
+        if (errOut) *errOut = e;
+        return false;
+    };
+    if (!reader.canRead()) {
+        const QString suffix = QFileInfo(reader.fileName()).suffix().toLower();
+        const QByteArray format = suffix == QLatin1String("tif") ? QByteArrayLiteral("tiff") : suffix.toLatin1();
+        if (!format.isEmpty() && !QImageReader::supportedImageFormats().contains(format)) {
+            return fail(QStringLiteral("Формат .%1 недоступен: рядом с программой нет плагина Qt imageformats (для TIFF это qtiff). "
+                                       "Сохраните скан в PNG или переустановите программу.").arg(suffix));
+        }
+        return true; // read() explains what is wrong with the file itself
+    }
+    const QSize size = reader.size();
+    if (!size.isValid()) return true;
+    const qint64 pixels = qint64(size.width()) * size.height();
+    if (pixels > 400000000LL) {
+        return fail(QStringLiteral("Изображение слишком велико (%1×%2 px) для безопасного декодирования.").arg(size.width()).arg(size.height()));
+    }
+    const int needMb = static_cast<int>(pixels * 8 / (1024 * 1024)) + 1; // up to 16 bits per channel
+    const int limitMb = QImageReader::allocationLimit();
+    if (limitMb > 0 && limitMb < needMb) QImageReader::setAllocationLimit(needMb);
+    return true;
+}
+
 bool AiRasterToCadVectorizer::vectorizeImageFile(const QString &imagePath,
                                                  const QString &outDxfPath,
                                                  const AiRasterVectorizeOptions &options,
@@ -2349,25 +2653,40 @@ bool AiRasterToCadVectorizer::vectorizeImageFile(const QString &imagePath,
 
     QImageReader reader(imagePath);
     reader.setAutoTransform(true);
-    const QSize declaredSize = reader.size();
-    if (declaredSize.isValid()) {
-        const qint64 px = static_cast<qint64>(declaredSize.width()) * static_cast<qint64>(declaredSize.height());
-        if (px > 400000000LL) { // Hard pre-decode OOM guard (>400 MP)
-            resultOut.error = QStringLiteral("Изображение слишком велико (%1×%2 px) для безопасного декодирования.")
-                                  .arg(declaredSize.width()).arg(declaredSize.height());
-            return false;
-        }
-    }
-    const QImage img = reader.read();
+    if (!prepareSheetReader(reader, &resultOut.error)) return false;
+    const int pages = reader.imageCount();
+    QImage img = reader.read();
     if (img.isNull()) {
         resultOut.error = QStringLiteral("Не удалось прочитать изображение '%1': %2")
                               .arg(QFileInfo(imagePath).fileName(), reader.errorString());
         return false;
     }
 
-    if (!vectorizeImage(img, options, resultOut)) {
+    AiRasterVectorizeOptions opts = options;
+    QStringList notes;
+    if (pages > 1) notes << QStringLiteral("В файле %1 страниц, обработана только первая.").arg(pages);
+    const bool calibrated = options.referenceSpanPx > 0.0 && options.referenceLengthMm > 0.0;
+    if (!(options.dpi > 0.0)) {
+        // Screen values such as 72 and 96 dpi are not a scan resolution.
+        const double dx = img.dotsPerMeterX() * 0.0254, dy = img.dotsPerMeterY() * 0.0254;
+        const bool trusted = qMax(dx, dy) >= 99.5 && qMax(dx, dy) <= 2400.5 && qMin(dx, dy) >= 48.0;
+        opts.dpi = trusted ? qMax(dx, dy) : 0.0;
+        if (trusted && std::fabs(dx - dy) > 0.01 * opts.dpi) {
+            // Fax machines store non-square pixels (204 x 98)
+            img = img.scaled(qRound(img.width() * opts.dpi / dx), qRound(img.height() * opts.dpi / dy),
+                             Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        }
+        if (!(opts.dpi > 0.0)) {
+            opts.dpi = 300.0;
+            if (!calibrated) {
+                notes << QStringLiteral("В файле не указано разрешение, принято 300 dpi: сверьте любой размер с чертежом или задайте raster_dpi.");
+            }
+        }
+    }
+    if (!vectorizeImage(img, opts, resultOut)) {
         return false;
     }
+    resultOut.limitations = notes + resultOut.limitations;
     if (!resultOut.hasGeometry()) {
         resultOut.ok = false;
         resultOut.error = QStringLiteral("На изображении не обнаружено векторной геометрии для экспорта в DXF.");

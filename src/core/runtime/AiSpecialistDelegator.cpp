@@ -494,9 +494,21 @@ AiSpecialistProposal AiSpecialistDelegator::runSpecialist(const AiSpecialistTask
     deps.toolService = toolService;
     deps.transport = transport;
     deps.workspaceOverlay = request.workspaceOverlay;
+    deps.toolInterceptor = request.toolInterceptor;
+    deps.toolInterceptorOnlyForWrites = request.toolInterceptorOnlyForWrites;
+    deps.delegatedToolObserver = request.toolObserver;
 
     AiAgentRunner runner(runCtx, cfg, deps);
     runner.setWorkingDigest(minimalDigest);
+    const auto toolObserverGuard = std::make_shared<int>(1);
+    if (request.toolObserver) {
+        runner.addObserver(toolObserverGuard, [&request](const AiAgentEvent &ev) {
+            if (ev.kind != QLatin1String("tool_executed")) return;
+            request.toolObserver(ev.payload.value(QStringLiteral("tool")).toString(),
+                                 ev.payload.value(QStringLiteral("args")).toObject(),
+                                 ev.payload.value(QStringLiteral("result")).toObject());
+        });
+    }
 
     QEventLoop asyncLoop;
     auto observerGuard = std::make_shared<int>(1);

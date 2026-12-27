@@ -77,6 +77,8 @@ namespace AiDwgCore.Diff
         public List<JObject> ModifiedTexts = new List<JObject>();
         public List<string> Warnings = new List<string>();
         public int RenumberedHandlesCount;
+        public double MmPerUnit = 1.0; // drawing unit of the compared layout, in millimetres
+        public SortedDictionary<string, int> Uncompared = new SortedDictionary<string, int>(StringComparer.Ordinal);
     }
 
     /// <summary>
@@ -87,12 +89,16 @@ namespace AiDwgCore.Diff
     /// </summary>
     internal static class DwgDiffer
     {
+        private const double ModelToleranceMm = 2.0;
+        // A sheet is measured in paper millimetres, where a 1.5 mm shift is plainly visible.
+        private const double SheetToleranceMm = 0.5;
+
         public static JObject DiffDrawings(JObject req)
         {
             string oldPath = (req.Value<string>("file_old") ?? req.Value<string>("file_path_old") ?? req.Value<string>("old_path") ?? "").Trim();
             string newPath = (req.Value<string>("file_new") ?? req.Value<string>("file_path_new") ?? req.Value<string>("new_path") ?? "").Trim();
             string layoutName = (req.Value<string>("layout") ?? "").Trim();
-            double tol = Math.Max(0.1, req.Value<double?>("tolerance") ?? 2.0);
+            double? tolMm = req.Value<double?>("tolerance");
             double clusterMargin = req.Value<double?>("cluster_margin") ?? -1.0;
             bool renderPng = req.Value<bool?>("render_diff_png") ?? true;
             string outputPng = (req.Value<string>("output_png") ?? "").Trim();
@@ -103,7 +109,7 @@ namespace AiDwgCore.Diff
             if (string.IsNullOrEmpty(oldPath) || string.IsNullOrEmpty(newPath))
                 throw new ArgumentException("Параметры file_old и file_new обязательны для diff_drawings.");
 
-            var comp = ComputeDiff(oldPath, newPath, layoutName, tol, clusterMargin);
+            var comp = ComputeDiff(oldPath, newPath, layoutName, tolMm, clusterMargin);
 
             int addedCnt = comp.Changes.Count(c => c.Kind == DiffChangeKind.Added);
             int deletedCnt = comp.Changes.Count(c => c.Kind == DiffChangeKind.Deleted);
@@ -137,7 +143,7 @@ namespace AiDwgCore.Diff
                 int a = cl.Changes.Count(c => c.Kind == DiffChangeKind.Added);
                 int d = cl.Changes.Count(c => c.Kind == DiffChangeKind.Deleted);
                 int m = cl.Changes.Count - a - d;
-                var zb = cl.Bounds.Inflate(Math.Max(200.0, Math.Max(cl.Bounds.Width, cl.Bounds.Height) * 0.25));
+                var zb = cl.Bounds.Inflate(Math.Max(200.0 / comp.MmPerUnit, Math.Max(cl.Bounds.Width, cl.Bounds.Height) * 0.25));
                 clustersArr.Add(new JObject
                 {
                     ["zone_id"] = cl.Index,
@@ -167,77 +173,26 @@ namespace AiDwgCore.Diff
                 });
             }
 
-            // Multi-layout visibility: when comparing Model (default empty layout), also scan Paper Space sheets
-            // (title block attributes & notes) so the agent gets ALL changes in 1 call without looping per layout!
-            var paperSpaceChanges = new JArray();
+            // When Model is compared, every sheet and every block definition is compared too:
+            // "identical" is a statement about the whole file.
+            var paperSpaceChanges = new List<JObject>();
+            var blockDefinitionChanges = new List<JObject>();
             if (string.IsNullOrEmpty(layoutName) && comp.LayoutOld != null && !comp.LayoutOld.IsPaperSpace)
             {
-                var oldPaperLays = DwgHelpers.GetLayouts(comp.DocOld).Where(l => l.IsPaperSpace).ToList();
-                var newPaperLays = DwgHelpers.GetLayouts(comp.DocNew).Where(l => l.IsPaperSpace).ToList();
-                foreach (var nLay in newPaperLays)
-                {
-                    var oLay = oldPaperLays.FirstOrDefault(l => l.Name.Equals(nLay.Name, StringComparison.OrdinalIgnoreCase));
-                    if (oLay == null) continue;
-                    var pOld = ExtractDiffEntities(oLay);
-                    var pNew = ExtractDiffEntities(nLay);
-                    foreach (var ni in pNew)
-                    {
-                        var oi = pOld.FirstOrDefault(o =>
-                            (o.Handle > 0 && o.Handle == ni.Handle) ||
-                            (o.Type == ni.Type && o.BlockName == ni.BlockName && GeometryMath2D.Distance(o.Center, ni.Center) <= tol));
-                        if (oi == null) continue;
-
-                        if (oi.Attributes != null && ni.Attributes != null && !AttrsEqual(oi.Attributes, ni.Attributes))
-                        {
-                            var allTags = oi.Attributes.Keys.Union(ni.Attributes.Keys, StringComparer.OrdinalIgnoreCase);
-                            foreach (var tg in allTags)
-                            {
-                                oi.Attributes.TryGetValue(tg, out string ov);
-                                ni.Attributes.TryGetValue(tg, out string nv);
-                                if (!string.Equals(ov ?? "", nv ?? "", StringComparison.Ordinal))
-                                {
-                                    paperSpaceChanges.Add(new JObject
-                                    {
-                                        ["layout"] = nLay.Name,
-                                        ["kind"] = "modified_attribute",
-                                        ["block_name"] = ni.BlockName,
-                                        ["handle"] = DwgHelpers.FormatHandle(ni.Handle),
-                                        ["tag"] = tg,
-                                        ["old_value"] = ov ?? "",
-                                        ["new_value"] = nv ?? ""
-                                    });
-                                    comp.ModifiedTexts.Add(new JObject
-                                    {
-                                        ["layout"] = nLay.Name,
-                                        ["tag"] = tg,
-                                        ["old"] = ov ?? "",
-                                        ["new"] = nv ?? ""
-                                    });
-                                }
-                            }
-                        }
-                        else if (!string.Equals(oi.TextValue ?? "", ni.TextValue ?? "", StringComparison.Ordinal))
-                        {
-                            paperSpaceChanges.Add(new JObject
-                            {
-                                ["layout"] = nLay.Name,
-                                ["kind"] = "modified_text",
-                                ["entity_type"] = ni.Type,
-                                ["handle"] = DwgHelpers.FormatHandle(ni.Handle),
-                                ["old_value"] = oi.TextValue ?? "",
-                                ["new_value"] = ni.TextValue ?? ""
-                            });
-                            comp.ModifiedTexts.Add(new JObject
-                            {
-                                ["layout"] = nLay.Name,
-                                ["entity_type"] = ni.Type,
-                                ["old"] = oi.TextValue ?? "",
-                                ["new"] = ni.TextValue ?? ""
-                            });
-                        }
-                    }
-                }
+                paperSpaceChanges = CompareSheets(comp, ResolveToleranceMm(tolMm, true));
+                blockDefinitionChanges = CompareBlockDefinitions(comp, ResolveToleranceMm(tolMm, false));
             }
+
+            double unitOld = DwgHelpers.GetUnitToMetersFromHeader(comp.DocOld, double.NaN);
+            double unitNew = DwgHelpers.GetUnitToMetersFromHeader(comp.DocNew, double.NaN);
+            bool unitsChanged = !double.IsNaN(unitOld) && !double.IsNaN(unitNew) && Math.Abs(unitOld - unitNew) > 1e-12;
+            if (unitsChanged)
+                comp.Warnings.Add($"Единицы чертежа изменены: {comp.DocOld.Header.InsUnits} → {comp.DocNew.Header.InsUnits}. Реальные размеры отличаются.");
+
+            var incompleteReasons = new JArray();
+            if (comp.Uncompared.Count > 0)
+                incompleteReasons.Add("Содержимое объектов не сравнивается: " +
+                    string.Join(", ", comp.Uncompared.Select(kv => $"{kv.Key} ({kv.Value})")));
 
             return new JObject
             {
@@ -246,13 +201,22 @@ namespace AiDwgCore.Diff
                 ["file_new"] = newPath,
                 ["layout_old"] = comp.LayoutOld?.Name ?? "",
                 ["layout_new"] = comp.LayoutNew?.Name ?? "",
-                ["identical"] = comp.Changes.Count == 0 && paperSpaceChanges.Count == 0,
+                ["identical"] = comp.Changes.Count == 0 && paperSpaceChanges.Count == 0 &&
+                                blockDefinitionChanges.Count == 0 && !unitsChanged && incompleteReasons.Count == 0,
+                ["complete"] = incompleteReasons.Count == 0,
+                ["incomplete_reasons"] = incompleteReasons,
+                ["units_old"] = comp.DocOld.Header.InsUnits.ToString(),
+                ["units_new"] = comp.DocNew.Header.InsUnits.ToString(),
+                ["units_changed"] = unitsChanged,
+                ["tolerance_mm"] = ResolveToleranceMm(tolMm, comp.LayoutNew?.IsPaperSpace == true),
                 ["unchanged_count"] = comp.UnchangedNew.Count,
                 ["renumbered_handles_count"] = comp.RenumberedHandlesCount,
                 ["geometric_changes_count"] = addedCnt + deletedCnt + movedCnt + modGeomCnt,
                 ["total_changes"] = comp.Changes.Count,
                 ["paper_space_changes_count"] = paperSpaceChanges.Count,
-                ["paper_space_changes"] = paperSpaceChanges,
+                ["paper_space_changes"] = new JArray(paperSpaceChanges.Take(maxChanges)),
+                ["block_definition_changes_count"] = blockDefinitionChanges.Count,
+                ["block_definition_changes"] = new JArray(blockDefinitionChanges.Take(maxChanges)),
                 ["added_count"] = addedCnt,
                 ["deleted_count"] = deletedCnt,
                 ["moved_count"] = movedCnt,
@@ -270,22 +234,228 @@ namespace AiDwgCore.Diff
             };
         }
 
+        private static double ResolveToleranceMm(double? requested, bool sheet) =>
+            Math.Max(0.1, requested ?? (sheet ? SheetToleranceMm : ModelToleranceMm));
+
+        /// <summary>Compares all sheets by name: entities, viewports, title block attributes, added and removed sheets.</summary>
+        private static List<JObject> CompareSheets(DiffComputationResult comp, double tolMm)
+        {
+            var result = new List<JObject>();
+            var oldSheets = DwgHelpers.GetLayouts(comp.DocOld).Where(l => l.IsPaperSpace).ToList();
+            var newSheets = DwgHelpers.GetLayouts(comp.DocNew).Where(l => l.IsPaperSpace).ToList();
+
+            foreach (var name in oldSheets.Concat(newSheets).Select(l => l.Name).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                var before = oldSheets.FirstOrDefault(l => l.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+                var after = newSheets.FirstOrDefault(l => l.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+                var part = new DiffComputationResult();
+                var oldItems = ExtractDiffEntities(before, part);
+                var newItems = ExtractDiffEntities(after, part);
+
+                if (before == null || after == null)
+                {
+                    int count = oldItems.Count + newItems.Count;
+                    // CAD applications add empty default sheets on save; they carry nothing to compare.
+                    if (count == 0) continue;
+                    result.Add(new JObject
+                    {
+                        ["layout"] = name,
+                        ["kind"] = before == null ? "layout_added" : "layout_removed",
+                        ["entities_count"] = count,
+                        ["summary"] = before == null ? $"Добавлен лист «{name}»" : $"Удалён лист «{name}»"
+                    });
+                    continue;
+                }
+
+                MatchEntities(oldItems, newItems, tolMm, 1.0, part);
+                foreach (var ch in part.Changes) AddSheetChange(name, ch, comp, result);
+                result.AddRange(CompareViewports(before, after, tolMm));
+                foreach (var kv in part.Uncompared) CountUncompared(comp, kv.Key, kv.Value);
+            }
+            return result;
+        }
+
+        private static void AddSheetChange(string layout, DiffChangeRecord ch, DiffComputationResult comp, List<JObject> result)
+        {
+            var o = ch.OldInfo;
+            var n = ch.NewInfo;
+            if (o != null && n != null && !AttrsEqual(o.Attributes, n.Attributes))
+            {
+                var oldAttrs = o.Attributes ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var newAttrs = n.Attributes ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var tag in oldAttrs.Keys.Union(newAttrs.Keys, StringComparer.OrdinalIgnoreCase))
+                {
+                    oldAttrs.TryGetValue(tag, out string ov);
+                    newAttrs.TryGetValue(tag, out string nv);
+                    if (string.Equals(ov ?? "", nv ?? "", StringComparison.Ordinal)) continue;
+                    result.Add(new JObject
+                    {
+                        ["layout"] = layout,
+                        ["kind"] = "modified_attribute",
+                        ["block_name"] = n.BlockName,
+                        ["handle"] = DwgHelpers.FormatHandle(n.Handle),
+                        ["tag"] = tag,
+                        ["old_value"] = ov ?? "",
+                        ["new_value"] = nv ?? ""
+                    });
+                    comp.ModifiedTexts.Add(new JObject { ["layout"] = layout, ["tag"] = tag, ["old"] = ov ?? "", ["new"] = nv ?? "" });
+                }
+                return;
+            }
+            if (o != null && n != null && !string.Equals(o.TextValue ?? "", n.TextValue ?? "", StringComparison.Ordinal))
+            {
+                result.Add(new JObject
+                {
+                    ["layout"] = layout,
+                    ["kind"] = "modified_text",
+                    ["entity_type"] = n.Type,
+                    ["handle"] = DwgHelpers.FormatHandle(n.Handle),
+                    ["old_value"] = o.TextValue ?? "",
+                    ["new_value"] = n.TextValue ?? ""
+                });
+                comp.ModifiedTexts.Add(new JObject
+                {
+                    ["layout"] = layout, ["entity_type"] = n.Type, ["old"] = o.TextValue ?? "", ["new"] = n.TextValue ?? ""
+                });
+                return;
+            }
+
+            var info = n ?? o;
+            result.Add(new JObject
+            {
+                ["layout"] = layout,
+                ["kind"] = KindToString(ch.Kind),
+                ["entity_type"] = info.Type,
+                ["layer"] = info.Layer,
+                ["handle"] = DwgHelpers.FormatHandle(info.Handle),
+                ["summary"] = ch.Summary,
+                ["bbox"] = BoxToArr(ch.Box)
+            });
+            if (ch.Kind == DiffChangeKind.Added && !string.IsNullOrWhiteSpace(n.TextValue)) comp.AddedTexts.Add(n.TextValue);
+            if (ch.Kind == DiffChangeKind.Deleted && !string.IsNullOrWhiteSpace(o.TextValue)) comp.RemovedTexts.Add(o.TextValue);
+        }
+
+        /// <summary>A moved, resized or re-scaled viewport changes the sheet even when no entity on it changed.</summary>
+        private static IEnumerable<JObject> CompareViewports(LayoutSlice before, LayoutSlice after, double tolMm)
+        {
+            List<Viewport> Views(LayoutSlice lay) => lay.Block?.Entities?.OfType<Viewport>()
+                .Where(v => !v.RepresentsPaper && v.Id != 1 && v.Width > 1e-3 && v.Height > 1e-3).ToList() ?? new List<Viewport>();
+            bool Same(Viewport a, Viewport b)
+            {
+                double view = Math.Max(1e-9, Math.Max(Math.Abs(a.ViewHeight), Math.Abs(b.ViewHeight)));
+                double viewTol = view * Math.Max(1e-6, tolMm / Math.Max(a.Height, 1.0));
+                return Math.Abs(a.Center.X - b.Center.X) <= tolMm && Math.Abs(a.Center.Y - b.Center.Y) <= tolMm &&
+                       Math.Abs(a.Width - b.Width) <= tolMm && Math.Abs(a.Height - b.Height) <= tolMm &&
+                       Math.Abs(a.ViewHeight - b.ViewHeight) <= viewTol &&
+                       Math.Abs(a.ViewCenter.X - b.ViewCenter.X) <= viewTol && Math.Abs(a.ViewCenter.Y - b.ViewCenter.Y) <= viewTol &&
+                       AnglesEqual(a.TwistAngle, b.TwistAngle, 1e-4);
+            }
+            JObject Row(string kind, Viewport v, string text) => new JObject
+            {
+                ["layout"] = after.Name,
+                ["kind"] = kind,
+                ["entity_type"] = "VIEWPORT",
+                ["handle"] = DwgHelpers.FormatHandle(v.Handle),
+                ["summary"] = text
+            };
+
+            var rest = Views(after);
+            var unmatched = new List<Viewport>();
+            foreach (var v in Views(before))
+            {
+                var same = rest.FirstOrDefault(n => Same(v, n));
+                if (same != null) rest.Remove(same);
+                else unmatched.Add(v);
+            }
+            foreach (var v in unmatched)
+            {
+                var changed = rest.FirstOrDefault(n => n.Handle != 0 && n.Handle == v.Handle);
+                if (changed == null)
+                {
+                    yield return Row("deleted", v, "Удалён видовой экран");
+                    continue;
+                }
+                rest.Remove(changed);
+                yield return Row("modified_viewport", changed, "Изменён видовой экран: положение, размер, масштаб или показанная область");
+            }
+            foreach (var v in rest) yield return Row("added", v, "Добавлен видовой экран");
+        }
+
+        /// <summary>Editing a block definition changes every insert of it, while the inserts themselves stay equal.</summary>
+        private static List<JObject> CompareBlockDefinitions(DiffComputationResult comp, double tolMm)
+        {
+            var result = new List<JObject>();
+            bool Comparable(ACadSharp.Tables.BlockRecord b) =>
+                !string.IsNullOrEmpty(b?.Name) && !b.Name.StartsWith("*") && !Core.XrefResolver.IsXrefBlock(b);
+            var oldBlocks = comp.DocOld.BlockRecords.Where(Comparable)
+                .GroupBy(b => b.Name, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+            foreach (var block in comp.DocNew.BlockRecords.Where(Comparable))
+            {
+                if (!oldBlocks.TryGetValue(block.Name, out var before)) continue; // new blocks show up as inserts
+                var part = new DiffComputationResult();
+                MatchEntities(
+                    ExtractDiffEntities(new LayoutSlice { Name = block.Name, Block = before }, part),
+                    ExtractDiffEntities(new LayoutSlice { Name = block.Name, Block = block }, part),
+                    tolMm / comp.MmPerUnit, comp.MmPerUnit, part);
+                if (part.Changes.Count == 0) continue;
+                result.Add(new JObject
+                {
+                    ["kind"] = "modified_block_definition",
+                    ["block_name"] = block.Name,
+                    ["changes_count"] = part.Changes.Count,
+                    ["sample_details"] = new JArray(part.Changes.Take(4).Select(c => c.Summary))
+                });
+            }
+            return result;
+        }
+
+        private static void CountUncompared(DiffComputationResult res, string type, int count)
+        {
+            res.Uncompared.TryGetValue(type, out int n);
+            res.Uncompared[type] = n + count;
+        }
+
+        /// <param name="toleranceMm">Real-size tolerance in millimetres; null picks the default for model or sheet.</param>
         internal static DiffComputationResult ComputeDiff(
             string oldPath,
             string newPath,
             string layoutName,
-            double tol,
+            double? toleranceMm,
             double clusterMargin)
         {
             var res = new DiffComputationResult();
             res.DocOld = DwgHelpers.LoadDocument(oldPath, res.Warnings);
             res.DocNew = DwgHelpers.LoadDocument(newPath, res.Warnings);
+            foreach (var (doc, path) in new[] { (res.DocOld, oldPath), (res.DocNew, newPath) })
+            {
+                if (string.IsNullOrWhiteSpace(layoutName)) break;
+                var names = DwgHelpers.GetLayouts(doc).Select(l => l.Name).ToList();
+                if (!names.Contains(layoutName.Trim(), StringComparer.OrdinalIgnoreCase))
+                    throw new ArgumentException($"Лист «{layoutName}» не найден в файле {System.IO.Path.GetFileName(path)}. Есть: {string.Join(", ", names)}.");
+            }
             res.LayoutOld = SpatialIndexer.ResolveLayout(res.DocOld, layoutName);
             res.LayoutNew = SpatialIndexer.ResolveLayout(res.DocNew, layoutName);
 
-            var oldItems = ExtractDiffEntities(res.LayoutOld);
-            var newItems = ExtractDiffEntities(res.LayoutNew);
+            // Coordinates are in drawing units, all thresholds are in real millimetres.
+            bool sheet = res.LayoutNew?.IsPaperSpace == true;
+            res.MmPerUnit = sheet ? 1.0 : DwgHelpers.GetUnitToMetersFromHeader(res.DocNew) * 1000.0;
+            double diag = MatchEntities(ExtractDiffEntities(res.LayoutOld, res), ExtractDiffEntities(res.LayoutNew, res),
+                ResolveToleranceMm(toleranceMm, sheet) / res.MmPerUnit, res.MmPerUnit, res);
 
+            // Cluster spatially nearby changes into numbered revision zones
+            double margin = clusterMargin > 0 ? clusterMargin : Math.Max(150.0 / res.MmPerUnit, diag * 0.035);
+            res.Clusters = ClusterChanges(res.Changes, margin);
+            return res;
+        }
+
+        /// <summary>Pairs entities of two revisions and appends the differences to <paramref name="res"/>. Returns the overall diagonal.</summary>
+        private static double MatchEntities(
+            List<DiffEntityInfo> oldItems,
+            List<DiffEntityInfo> newItems,
+            double tol,
+            double mmPerUnit,
+            DiffComputationResult res)
+        {
             var matchedOld = new HashSet<int>();
             var matchedNew = new HashSet<int>();
 
@@ -380,9 +550,9 @@ namespace AiDwgCore.Diff
             foreach (var it in oldItems) overallBounds.Include(it.Bounds);
             double diag = overallBounds.IsValid
                 ? Math.Sqrt(overallBounds.Width * overallBounds.Width + overallBounds.Height * overallBounds.Height)
-                : 10000.0;
-            double maxHandleMoveDist = Math.Max(2000.0, diag * 0.40);
-            double localMoveRadius = Math.Max(tol * 25.0, Math.Min(diag * 0.08, 3000.0));
+                : 10000.0 / mmPerUnit;
+            double maxHandleMoveDist = Math.Max(2000.0 / mmPerUnit, diag * 0.40);
+            double localMoveRadius = Math.Max(tol * 25.0, Math.Min(diag * 0.08, 3000.0 / mmPerUnit));
 
             // Phase 2a: Handle match for moved / resized / edited geometry (guarded against reassigned handles after DXF round-trip!)
             var newByHandle = new Dictionary<ulong, int>();
@@ -407,8 +577,8 @@ namespace AiDwgCore.Diff
 
                 if (sameShapeSize && shift > tol)
                 {
-                    double dx = Math.Round(n.Center.X - o.Center.X, 1);
-                    double dy = Math.Round(n.Center.Y - o.Center.Y, 1);
+                    double dx = Math.Round((n.Center.X - o.Center.X) * mmPerUnit, 1);
+                    double dy = Math.Round((n.Center.Y - o.Center.Y) * mmPerUnit, 1);
                     res.Changes.Add(new DiffChangeRecord
                     {
                         Kind = DiffChangeKind.Moved,
@@ -530,14 +700,10 @@ namespace AiDwgCore.Diff
                     res.AddedTexts.Add(n.TextValue);
             }
 
-            // Phase 4: Cluster spatially nearby changes into numbered revision zones
-            double margin = clusterMargin > 0 ? clusterMargin : Math.Max(150.0, diag * 0.035);
-
-            res.Clusters = ClusterChanges(res.Changes, margin);
-            return res;
+            return diag;
         }
 
-        private static List<DiffEntityInfo> ExtractDiffEntities(LayoutSlice lay)
+        private static List<DiffEntityInfo> ExtractDiffEntities(LayoutSlice lay, DiffComputationResult res)
         {
             var list = new List<DiffEntityInfo>();
             if (lay?.Block?.Entities == null) return list;
@@ -546,7 +712,18 @@ namespace AiDwgCore.Diff
             {
                 if (ent == null || ent.IsInvisible || ent is Viewport) continue;
                 var b = GeometryMath2D.ComputeEntityBounds(ent, Xform2D.Identity);
-                if (!b.IsValid) continue;
+                if (!b.IsValid)
+                {
+                    if (ent is Insert empty)
+                        b = new Box2D(empty.InsertPoint.X, empty.InsertPoint.Y, empty.InsertPoint.X, empty.InsertPoint.Y);
+                    else
+                    {
+                        // Blank texts are invisible; anything else without 2D geometry cannot be judged equal.
+                        bool blank = ent is TextEntity || ent is MText;
+                        if (!blank) CountUncompared(res, ent.ObjectType.ToString().ToUpperInvariant(), 1);
+                        continue;
+                    }
+                }
 
                 var info = new DiffEntityInfo
                 {

@@ -87,9 +87,7 @@ namespace AiDwgCore.Spatial
                 throw new ArgumentException("Укажите file_path или files[] для extract_boq_takeoff.");
 
             string layoutName = (req.Value<string>("layout") ?? "Model").Trim();
-            string unitsStr = (req.Value<string>("units") ?? "mm").Trim().ToLowerInvariant();
-            double unitToM = req.Value<double?>("unit_to_meters") ?? ((unitsStr == "m" || unitsStr == "meters") ? 1.0 : 0.001);
-            double unitToM2 = unitToM * unitToM;
+            double? requestedUnitToM = req.Value<double?>("unit_to_meters") ?? ParseUnitToMeters(req.Value<string>("units"));
             double ceilingHeightM = Math.Max(2.0, Math.Min(15.0, req.Value<double?>("ceiling_height_m") ?? 3.0));
             double resCable = Math.Max(1.0, req.Value<double?>("reserve_cable") ?? 1.10);
             double resPipe = Math.Max(1.0, req.Value<double?>("reserve_pipe") ?? 1.05);
@@ -102,6 +100,7 @@ namespace AiDwgCore.Spatial
             var areaMap = new Dictionary<string, AreaBucket>(StringComparer.OrdinalIgnoreCase);
             var roomsJson = new JArray();
             var warnings = new List<string>();
+            var unitsJson = new JArray();
             int drawingsProcessed = 0;
 
             foreach (var fPath in paths)
@@ -119,6 +118,21 @@ namespace AiDwgCore.Spatial
                     var doc = DwgHelpers.LoadDocument(fPath, warnings);
                     var lay = SpatialIndexer.ResolveLayout(doc, layoutName);
 
+                    // Each drawing is measured in its own $INSUNITS unless the caller overrides them.
+                    double headerUnitToM = DwgHelpers.GetUnitToMetersFromHeader(doc, double.NaN);
+                    double unitToM = requestedUnitToM ?? (double.IsNaN(headerUnitToM) ? 0.001 : headerUnitToM);
+                    double unitToM2 = unitToM * unitToM;
+                    unitsJson.Add(new JObject
+                    {
+                        ["source"] = srcLabel,
+                        ["unit_to_meters"] = unitToM,
+                        ["units_source"] = requestedUnitToM.HasValue ? "request" : double.IsNaN(headerUnitToM) ? "assumed_mm" : "drawing"
+                    });
+                    if (requestedUnitToM.HasValue && !double.IsNaN(headerUnitToM) && Math.Abs(unitToM / headerUnitToM - 1) > 1e-6)
+                        warnings.Add($"{srcLabel}: заданные единицы (1 ед. = {unitToM} м) не совпадают с единицами чертежа {doc.Header.InsUnits}.");
+                    else if (!requestedUnitToM.HasValue && double.IsNaN(headerUnitToM))
+                        warnings.Add($"{srcLabel}: единицы чертежа не заданы, приняты миллиметры. При необходимости укажите units.");
+
                     // 1. Extract rooms via TopologyEngine (including AR XRef walls!) for spatial classification
                     var roomBoxes = new List<(string label, double areaM2, double perimM, Box2D bbox)>();
                     try
@@ -127,7 +141,8 @@ namespace AiDwgCore.Spatial
                         {
                             ["file_path"] = fPath,
                             ["layout"] = lay.Name,
-                            ["trace_networks"] = false
+                            ["trace_networks"] = false,
+                            ["unit_to_meters"] = unitToM
                         };
                         if (req["xref_map"] != null) topoReq["xref_map"] = req["xref_map"];
                         if (req["wall_layers"] != null) topoReq["wall_layers"] = req["wall_layers"];
@@ -228,20 +243,27 @@ namespace AiDwgCore.Spatial
                             }
                             if (!string.IsNullOrEmpty(mark))
                                 eb.InstanceMarks.Add(mark);
-                            eb.Count++;
+                            var grid = new InsertGrid(ins);
+                            eb.Count += grid.Rows * grid.Columns;
                             eb.Sources.Add(srcLabel);
 
-                            // Locate which room contains this block insertion point
+                            // Locate which rooms contain the block, cell by cell for arrays
                             var pt = it.WorldBounds.IsValid ? it.WorldBounds.Center : new XY(ins.InsertPoint.X, ins.InsertPoint.Y);
-                            foreach (var rb in roomBoxes)
-                            {
-                                if (rb.bbox.IsValid && pt.X >= rb.bbox.MinX && pt.X <= rb.bbox.MaxX &&
-                                    pt.Y >= rb.bbox.MinY && pt.Y <= rb.bbox.MaxY)
+                            var last = grid.CellParent(Xform2D.Identity, grid.Rows - 1, grid.Columns - 1);
+                            if (roomBoxes.Count > 0)
+                                for (int row = 0; row < grid.Rows; row++)
+                                for (int col = 0; col < grid.Columns; col++)
                                 {
-                                    eb.Rooms.Add(rb.label);
-                                    break;
+                                    var cell = grid.CellParent(Xform2D.Identity, row, col);
+                                    double x = pt.X + cell.Dx - last.Dx / 2, y = pt.Y + cell.Dy - last.Dy / 2;
+                                    foreach (var rb in roomBoxes)
+                                    {
+                                        if (!rb.bbox.IsValid || x < rb.bbox.MinX || x > rb.bbox.MaxX || y < rb.bbox.MinY || y > rb.bbox.MaxY)
+                                            continue;
+                                        eb.Rooms.Add(rb.label);
+                                        break;
+                                    }
                                 }
-                            }
                         }
                         else if (it.Entity is Hatch hatch)
                         {
@@ -419,6 +441,7 @@ namespace AiDwgCore.Spatial
             {
                 ["engine"] = "AiDwgCore GOST 21.110-2013 BOQ & Takeoff Engine",
                 ["drawings_processed"] = drawingsProcessed,
+                ["units"] = unitsJson,
                 ["total_spec_positions"] = gostRows.Count,
                 ["equipment_types_count"] = equipJson.Count,
                 ["equipment_total_units"] = equipMap.Values.Sum(e => e.Count),
@@ -619,27 +642,29 @@ namespace AiDwgCore.Spatial
             }
         }
 
-        private static double ComputeHatchArea(Hatch h)
+        internal static double? ParseUnitToMeters(string units)
+        {
+            switch ((units ?? "").Trim().ToLowerInvariant())
+            {
+                case "": case "auto": case "drawing": return null;
+                case "mm": case "millimeters": case "millimetres": case "мм": return 0.001;
+                case "cm": case "centimeters": case "centimetres": case "см": return 0.01;
+                case "m": case "meters": case "metres": case "м": return 1.0;
+                case "in": case "inch": case "inches": return 0.0254;
+                case "ft": case "feet": case "foot": return 0.3048;
+                default: throw new ArgumentException($"Неизвестные единицы units: «{units}». Допустимо: mm, cm, m, in, ft.");
+            }
+        }
+
+        /// <summary>Net area of a hatch in drawing units: curved boundaries are sampled, islands are subtracted.</summary>
+        internal static double ComputeHatchArea(Hatch h)
         {
             if (h?.Paths == null || h.Paths.Count == 0) return 0.0;
             var loopPolys = new List<(List<XY> pts, double area, Box2D box)>();
             foreach (var p in h.Paths)
             {
-                var pts = new List<XY>();
-                if (p.Edges != null)
-                {
-                    foreach (var edge in p.Edges)
-                    {
-                        if (edge is Hatch.BoundaryPath.Polyline pl && pl.Vertices != null)
-                        {
-                            foreach (var v in pl.Vertices) pts.Add(new XY(v.X, v.Y));
-                        }
-                        else if (edge is Hatch.BoundaryPath.Line ln)
-                        {
-                            pts.Add(new XY(ln.Start.X, ln.Start.Y));
-                        }
-                    }
-                }
+                if (p == null) continue;
+                var pts = DwgRenderer.ExtractHatchPathPoints(p, 96);
                 if (pts.Count >= 3)
                 {
                     double s = 0.0;

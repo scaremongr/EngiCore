@@ -1952,7 +1952,10 @@ void sanitizeDraftOutputPathsForSandbox(QJsonObject &args)
     static const char *const kOutKeys[] = {
         "output_path", "output_pdf", "output_svg", "output_dwg",
         "output_annotated_dwg", "annotate_output_path", "output_dir", "target_path",
-        "output_zip_path", "output_csv_path", "output_json_path"
+        "output_zip_path", "output_csv_path", "output_json_path",
+        "output_revcloud_path", "output_spec_dwg", "output_merged_dwg", "output_xlsx", "output_docx",
+        "output_xlsx_path", "output_bcf_path", "output_diff_pdf", "export_dxf_path",
+        "export_report_xlsx", "export_report_docx", "report_xlsx_path", "report_docx_path"
     };
     const QString srcClean = args.value(QStringLiteral("file_path")).toString().trimmed().isEmpty()
         ? QString()
@@ -2409,6 +2412,12 @@ bool AiChatSessionPane::tryStageLocalFolderPackageAction(const QString &sourceTo
                     : tr("Пакет сформирован, но готовые файлы не найдены для постановки в План."));
     resultEnvelope.insert(QStringLiteral("result"), rObj);
     return wasStaged;
+}
+
+QString AiChatSessionPane::autocadScriptWarning()
+{
+    return tr("Сценарий выполнит AutoCAD с правами вашей учётной записи: он может читать и менять любые доступные вам "
+              "файлы, а не только копию чертежа. Запускайте, только если понимаете текст сценария.");
 }
 
 bool AiChatSessionPane::prepareAutocadScriptPlanArgs(const QJsonObject &origArgs,
@@ -2887,6 +2896,10 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
         QJsonObject prepErrEnv;
         if (!prepareAutocadScriptPlanArgs(tc.arguments, sandboxArgs, resolvedOut, prepErrEnv)) {
             return prepErrEnv;
+        }
+        // The temp copy protects the drawing, not the computer: a script can reach any file or program.
+        if (!confirmToolCall(tc.name, tc.arguments, autocadScriptWarning())) {
+            return declinedToolResult();
         }
         AiToolExecutionContext draftCtx = accessCtx;
         draftCtx.forceNoDbUpload = true;

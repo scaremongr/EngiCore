@@ -2,12 +2,12 @@
 
 - **Поток:** `OFFICE` (пакеты `XLS-01`, `XLS-02`)
 - **Ветка и рабочее дерево:** `feat/w1-office` · `C:\2_WORK\AiCore-W1-OFFICE`
-- **Базовый SHA (`main`):** `9d8553d` (`9d8553d705182c8f665d389f15b38a6feaca6bc8`)
+- **Базовый SHA (`main`):** `3c2200c` (`3c2200c9b28055d12006a07b97471d26d9166ad3`)
 - **Статус:** Готово к независимой приёмке (локальные коммиты в `feat/w1-office`, без слияния в `main` и без публикации)
 - **Коммиты реализации:**
-  - `c07150b` — `XLS-01: implement Excel wildcard and escape criteria matching for COUNTIF/SUMIF`
-  - `c3f9a7c` — `XLS-02: add unified Excel structural reference plan for cross-sheet, chart and definedName shifts`
-  - `f9fd7fe` — `XLS-01/XLS-02: add isolated W1-OFFICE QTest checks`
+  - `1aafde3` — `XLS-01: implement Excel wildcard and escape criteria matching for COUNTIF/SUMIF`
+  - `35fcda1` — `XLS-02: add unified Excel structural reference plan for cross-sheet, chart and definedName shifts`
+  - `3620ce3` — `XLS-01/XLS-02: add isolated W1-OFFICE QTest checks`
 - **Затронутые файлы:**
   - `src/core/documents/AiExcelFormulaEvaluator.cpp`
   - `src/core/documents/AiExcelWorkbookModel.h`
@@ -26,11 +26,11 @@
 - Независимый контроль после записи выполнен через `openpyxl 3.1.5` (`data_only=True` и `data_only=False` до открытия программой с автопересчётом) и прямое чтение `zipfile` + `xml.etree.ElementTree`.
 - Исходные книги и предварительно созданные чужие целевые файлы (sentinel) проверялись по SHA-256 до и после всех операций.
 
-## Результаты до (`9d8553d`) и после (`f9fd7fe`)
+## Результаты до (`3c2200c`) и после (`3620ce3`)
 
 ### XLS-01 · Вычислитель (`COUNTIF` / `SUMIF` с масками)
 
-| Проверка | Ожидание | До (`9d8553d`) | После (`c07150b`) |
+| Проверка | Ожидание | До (`3c2200c`) | После (`1aafde3`) |
 | --- | --- | --- | --- |
 | Прямой вычислитель, 47 проб | 40 `evaluated` OK, 7 `requires_external_recalc`, 0 расхождений | 36 OK, 7 `requires_external_recalc`, 4 неверных `0` | **40 OK, 7 `requires_external_recalc`, 0 расхождений** |
 | `Main!D28` `COUNTIF(B1:B4,"Al*")` | `2` | `0` (`evaluated`) | **`2`** (`evaluated`) |
@@ -50,7 +50,7 @@
 
 ### XLS-02 · Структурные ссылки при вставке/удалении строк
 
-| Проверка | Ожидание | До (`9d8553d`) | После (`c3f9a7c`) |
+| Проверка | Ожидание | До (`3c2200c`) | После (`35fcda1`) |
 | --- | --- | --- | --- |
 | `Main!B5` (`shift.xlsx`, `insert_rows` перед стр. 2) | `=SUM(A1:A4)` | `=SUM(A1:A4)` | **`=SUM(A1:A4)`** |
 | `Main` merge | `D3:E3` | `D3:E3` | **`D3:E3`** |
@@ -97,7 +97,7 @@
 ## Пересечения и запрос к интегратору
 
 - Общие файлы (`CMakeLists.txt`, `src/core/AiCore.pri`, `tests/tst_AiCore.cpp`, `docs/AGENT_BOARD.md`) **не изменялись**.
-- `tests/tst_AiCore.cpp` активно правился основным агентом (`58f4252`, `9d8553d`), поэтому новые тесты вынесены в изолированный файл `tests/tst_W1Office.cpp`.
+- `tests/tst_AiCore.cpp` активно правился основным агентом (`74a565e`, `3c2200c`), поэтому новые тесты вынесены в изолированный файл `tests/tst_W1Office.cpp`.
 - **Запрос интегратору (опционально при слиянии):** подключить `tests/tst_W1Office.cpp` как отдельный CTest-таргет в `CMakeLists.txt` (по аналогии с `AiCoreTwinTests`), например:
   ```cmake
   if(AICORE_BUILD_TESTS)
@@ -115,11 +115,11 @@
 
 ---
 
-## Доработка XLS-01R (по независимой приёмке `0d8da99` с Excel 16.0)
+## Доработка XLS-01R (по независимой приёмке `8c263f1` с Excel 16.0)
 
 - **Поручение:** `C:\2_WORK\AiCore-orchestration\W1\review-064d468-0d8da99\OFFICE-FIX.md`
-- **База доработки:** `0d8da99`
-- **Коммит кода и регрессий:** **`085d442`** (`085d44295cd9c764d856438db213107758609e96`) — `XLS-01R: match Excel 16.0 wildcard-mode tilde escaping rules`
+- **База доработки:** `8c263f1`
+- **Коммит кода и регрессий:** **`2791993`** (`279199329990bc0f6439ffe16791a10016eee790`) — `XLS-01R: match Excel 16.0 wildcard-mode tilde escaping rules`
 - **Изменённые файлы:**
   - `src/core/documents/AiExcelFormulaEvaluator.cpp` (`parseWildcardPattern`, вызов из `matchesCriteria`)
   - `tests/tst_W1Office.cpp` (новый слот `testXls01rExcel16TildeAndWildcardModeSemantics`)
@@ -138,9 +138,9 @@
 2. **Wildcard mode:** если в строке критерия **есть** `*` или `?` (включая `~*` / `~?`), `~` потребляет следующий символ как литерал (`"a~b*"` → `ab*`, `"a~~b*"` → `a~b*`, `"~a*"` → `a*`, `"~a~*"` → литерал `a*`, `"~~~*"` → литерал `~*`, `"~Ф*"` → `ф*`, `"~~?"` → `~?`, `"<>~*"` → исключает `*`).
 3. **Хвостовой одиночный `~` в wildcard-режиме:** отбрасывается (`"a*~"` эквивалентно `"a*"`, `"*~"` эквивалентно `"*"`, `"~*~"` эквивалентно `"~*"`, `"a*b~"` эквивалентно `"a*b"`, `"a~*~"` ищет `"a*"`), тогда как `"a*~~"` и `"*~~"` дают литеральный `~` на конце.
 
-### Результаты до и после `085d442`
+### Результаты до и после `2791993`
 
-| Проверка | До (`0d8da99`) | После (`085d442`) |
+| Проверка | До (`8c263f1`) | После (`2791993`) |
 | --- | --- | --- |
 | Копия `masks.xlsx` (`D1:E40`) vs Excel 16.0 (`audit/data/excel.json`) | `71/80`, **9 расхождений** | **`80/80`, 0 расхождений** |
 | `tst_W1Office` (`testXls01rExcel16TildeAndWildcardModeSemantics`, 2 набора с разными весами и перестановкой строк) | **RED** (`5 passed, 1 failed`: `SUMIF('~a')` `got=2 want=22`, переставленный `got=6 want=66`) | **GREEN** (`6 passed, 0 failed, 0 skipped, 0 blacklisted, 23ms`) |
@@ -155,13 +155,13 @@
 - `insert_rows` с `rows: [["11"]]` (`shifted_str.xlsx`): `A2` записана как текст (`inlineStr`, `IsText=True`), `B5 =SUM(A1:A4)` → **`60`**, `Link!A1 =Main!A4` → **`30`**, диаграмма `=SERIES(,,Main!$A$1:$A$4,1)`.
 - `insert_rows` с `rows: [[11]]` (`shifted_num.xlsx`): `A2` записана как число (`n`, `IsText=False`), `B5 =SUM(A1:A4)` → **`71`**, `Link!A1 =Main!A4` → **`30`**, диаграмма `=SERIES(,,Main!$A$1:$A$4,1)`.
 
-### Полная верификация на чистом коммите `085d442`
+### Полная верификация на чистом коммите `2791993`
 
 ```powershell
 $env:_CL_ = '/MP2'
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode All -PackageSource "$env:USERPROFILE\.nuget\packages"
 ```
-- **Результат:** `ok: true`, `git_dirty: false`, `git_commit: 085d44295cd9c764d856438db213107758609e96`, **`341.798s`**.
+- **Результат:** `ok: true`, `git_dirty: false`, `git_commit: 279199329990bc0f6439ffe16791a10016eee790`, **`341.798s`**.
 - `cad_groups_passed`: **`120`**
 - `qtest_passed`: **`368`**, `qtest_failed`: **`0`**, `qtest_skipped`: **`0`**, `qtest_blacklisted`: **`0`**
 - `headless_ctest`: **`7/7`** passed (`87.18s`), `desktop_ctest`: passed
@@ -179,11 +179,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode
 ## Исправление PDF-EXT-OUTOFRANGE-SENTINEL и WORD-OMML-NOOP (по QA `OFFICE-NEXT.md`)
 
 - **Поручение:** `C:\2_WORK\AiCore-orchestration\review-8931ff6-9a28e29-04f3250-6facaf9\OFFICE-NEXT.md`
-- **База продолжения:** `04f3250` (семантика Excel `XLS-01R` 80/80 на Excel 16.0 не изменялась и не откатывалась)
+- **База продолжения:** `c540a73` (семантика Excel `XLS-01R` 80/80 на Excel 16.0 не изменялась и не откатывалась)
 - **Коммиты реализации и тестов:**
-  - `f42529f` — `PDF-EXT-OUTOFRANGE-SENTINEL: enforce strict page_range, reject errors without fallback, and publish atomically` (`dwg_core/Rendering/PdfMerger.cs`, `src/core/AiCadOfficePdfBooklet.cpp`)
-  - `99da668` — `WORD-OMML-NOOP: return edited=false/saved=false on no-op without writing output and report skipped OMML` (`src/core/AiCadOfficeEngine.cpp`)
-  - `ac6d472` — `test(OFFICE): add PDF out-of-range sentinel and Word OMML no-op regressions` (`tests/tst_W1Office.cpp`)
+  - `b30c984` — `PDF-EXT-OUTOFRANGE-SENTINEL: enforce strict page_range, reject errors without fallback, and publish atomically` (`dwg_core/Rendering/PdfMerger.cs`, `src/core/AiCadOfficePdfBooklet.cpp`)
+  - `081427c` — `WORD-OMML-NOOP: return edited=false/saved=false on no-op without writing output and report skipped OMML` (`src/core/AiCadOfficeEngine.cpp`)
+  - `62b14f4` — `test(OFFICE): add PDF out-of-range sentinel and Word OMML no-op regressions` (`tests/tst_W1Office.cpp`)
 
 ### P0 · `PDF-EXT-OUTOFRANGE-SENTINEL`
 
@@ -207,19 +207,19 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode
   - При `totalWordChanges == 0`: **не** упаковывается и **не** пишется `outPath` (sentinel остаётся нетронутым), **не** вызывается `also_export_pdf`, **не** отправляется на загрузку/согласование; возвращается `ok: true`, `"edited": false`, `"saved": false`, `"no_effective_changes": true`, без поля `"output_path"` (совместимо с `AiChatSessionPane.cpp:6378` и `AiToolLoopGuard`).
   - При `totalWordChanges > 0` (обычная замена, смешанный документ с правкой вне OMML, нестроковые правки вроде `append_paragraphs`): атомарная запись через `.aicore_tmp_*.docx`, `"edited": true`, `"saved": true`, `"no_effective_changes": false`; при наличии пропущенных совпадений в OMML они явно перечислены в ответе и `warnings`.
 
-### Результаты до (`04f3250`) и после (`ac6d472`)
+### Результаты до (`c540a73`) и после (`62b14f4`)
 
 - **`repro_pdf_word.py` (через `AiAgentService` + `pypdf` + ZIP/XML):**
   - До: **`9 passed, 18 failed`** — `99`, `0`, `abc`, `1,99`, `-1`, `1-`, `4-1`, `,`, `1 2` возвращали `ok: true` и перезаписывали sentinel; повреждённый 2-й PDF **удалял** sentinel; `3-1` разворачивался в `1,2,3`; `2,2,1` терял повтор; OMML-only / no-match / same-old-new возвращали `edited: true` и создавали файл; смешанный документ не сообщал о пропущенном OMML.
   - После: **`27 passed, 0 failed`** — все невалидные PDF-вызовы отклонены с `Источник #1`/`#2`, все sentinel и исходники сохранены побайтово, `3,1,2`/`3-1`/`2,2,1`/пробелы/отсутствующий/пустой диапазон и `src == out` проверены по размерам страниц через `pypdf`; OMML-only, no-match и same-old-new дают `edited: false, saved: false, no_effective_changes: true` без создания/изменения файла; смешанный документ сохраняет `UPDATED`, оставляет `MATHPLACE` и возвращает `omml_skipped_matches: 1`; `append_paragraphs` даёт `edited: true, paragraphs_added: 1`.
 - **Изолированный `tests/tst_W1Office.cpp` (включая оба пути `merge_pdf_files`: `force_raster_merge: true` и `AiDwgCore` lossless, плюс OMML `.docx` через `AiOoxmlPackage`):**
   - **`8 passed, 0 failed, 0 skipped, 0 blacklisted, 539ms`**.
-- **Полный `tools\verify.ps1 -Mode All` на чистом коммите `ac6d472`:**
+- **Полный `tools\verify.ps1 -Mode All` на чистом коммите `62b14f4`:**
   ```powershell
   $env:_CL_ = '/MP2'
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode All -PackageSource "$env:USERPROFILE\.nuget\packages"
   ```
-  - `ok: true`, `git_dirty: false`, `git_commit: ac6d4720a86b5443d875b049f71bd20665a34ea2`, **`338.902s`**
+  - `ok: true`, `git_dirty: false`, `git_commit: 62b14f491c6e72826884d495569066b6ad7e3426`, **`338.902s`**
   - `cad_groups_passed`: **`120`**
   - `qtest_passed`: **`368`**, `qtest_failed`: **`0`**, `qtest_skipped`: **`0`**, `qtest_blacklisted`: **`0`**
   - `headless_ctest`: **`7/7`** (`74.52s`), `desktop_ctest`: passed

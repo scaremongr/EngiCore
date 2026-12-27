@@ -100,7 +100,7 @@ namespace AiDwgCore.Spatial
 
             string unitsStr = (req.Value<string>("units") ?? "").Trim().ToLowerInvariant();
             bool hasExplicitUnits = !string.IsNullOrEmpty(unitsStr) || req["unit_to_meters"] != null;
-            double defaultUnitToM = (unitsStr == "m" || unitsStr == "meters") ? 1.0 : 0.001;
+            double defaultUnitToM = BoqTakeoffEngine.ParseUnitToMeters(unitsStr) ?? 0.001;
             double reserveFactor = Math.Max(1.0, req.Value<double?>("reserve_factor") ?? (mode == "electrical" ? 1.10 : 1.05));
             string annotateOutPath = (req.Value<string>("annotate_output_path") ?? req.Value<string>("output_annotated_dwg") ?? req.Value<string>("output_path") ?? "").Trim();
             bool allowProxySave = req.Value<bool?>("allow_proxy_save") ?? false;

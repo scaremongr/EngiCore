@@ -468,6 +468,7 @@ if(AICORE_BUILD_CLI)
     target_link_libraries(AiCoreCheck PRIVATE
         AiCore::Core
         Qt6::Core
+        Qt6::Gui
     )
     if(MSVC)
         target_compile_options(AiCoreCheck PRIVATE /Zc:__cplusplus /MP /utf-8)
@@ -660,6 +661,24 @@ if(AICORE_BUILD_TESTS)
     add_test(NAME AiCoreWave4Tests COMMAND AiCoreWave4Tests -v1 -o -,txt)
     if(TARGET AiCoreCheck)
         add_dependencies(AiCoreWave4Tests AiCoreCheck)
+    endif()
+
+    add_executable(AiCoreV101Tests
+        tests/tst_AiStabilization101.cpp
+        tests/AiTestFixtures.h
+        tests/AiTestFixtures.cpp
+    )
+    target_link_libraries(AiCoreV101Tests PRIVATE AiCore::Core Qt6::Test Qt6::Xml Qt6::Sql Qt6::Network Qt6::Pdf)
+    if(AICORE_BUILD_UI)
+        target_link_libraries(AiCoreV101Tests PRIVATE AiCore::Ui Qt6::Widgets)
+        target_compile_definitions(AiCoreV101Tests PRIVATE AICORE_HAS_UI=1)
+    endif()
+    if(MSVC)
+        target_compile_options(AiCoreV101Tests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
+    endif()
+    add_test(NAME AiCoreV101Tests COMMAND AiCoreV101Tests -v1 -o -,txt)
+    if(TARGET AiCoreCheck)
+        add_dependencies(AiCoreV101Tests AiCoreCheck)
     endif()
 
     if(AICORE_BUILD_UI)

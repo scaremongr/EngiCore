@@ -2,15 +2,15 @@
 
 ## База, ветка и границы владения
 
-- **Базовый коммит (`main`):** `53ef9a8` (`53ef9a8c788976a3ad7b8c3afb2f986655162827`)
+- **Базовый коммит (`main`):** `ac6dc66` (`ac6dc6671bf7722c5118ad97778e5b375e77b4d1`)
 - **Ветка:** `feat/w1-delivery-check`
 - **Рабочее дерево:** `C:\2_WORK\AiCore-W1-Delivery`
-- **Коммит реализации:** `3ac0187` (`feat(runtime,ui,eval,policy): unify delivery evidence checks, enforce nested dir boundary policy, conditionally wire tst_W1Office`)
+- **Коммит реализации:** `3ffc6b5` (`feat(runtime,ui,eval,policy): unify delivery evidence checks, enforce nested dir boundary policy, conditionally wire tst_W1Office`)
 - **Соблюдение границ:** `main` (`C:\2_WORK\AiCore`) и чужие рабочие деревья (`AiCore-W1-CAD`, `AiCore-W2-PLOT`, `AiCore-W1-OFFICE`, `AiCore-W1-QA`, `AiCore-CAD`) не изменялись; публикация и слияние в `main` не выполнялись. Специализированные движки (`dwg_core/*`, `AiDwgEngine.cpp`, `AiCadOfficeEngine.cpp`, `AiCadOfficePdfBooklet.cpp`, `AiWordProEngine.cpp`, `AiExcelProEngine.cpp`), схемы инструментов (`AiAgentToolSchemas.cpp`) и эталоны QA не менялись.
 
-## Что было до правки (`53ef9a8`) и что изменено
+## Что было до правки (`ac6dc66`) и что изменено
 
-| Дефект / пробел | До (`53ef9a8`) | После (`3ac0187`) |
+| Дефект / пробел | До (`ac6dc66`) | После (`3ffc6b5`) |
 | --- | --- | --- |
 | Единая модель доказательности по цели и ревизии | В `AiTargetVerificationRecord` не различались наличие/хеш, фактическая правка, доменный валидатор и публикация | Добавлены поля `beforeRevision`, `fileExistsAndHashed`, `effectiveEditConfirmed`, `domainValidatorPassed`, `published` (с обратной совместимостью `toJson`/`fromJson`) и `recordAssessment()` в `AiEditSelfVerificationGate.h/.cpp` |
 | Интерпретация `no_effective_changes` и противоречивых флагов | UI/Core засчитывали `ok: true` + ненулевой файл как `VerifiedDelivery`; `noEffective` в staging не проверял `edited=true && no_effective_changes=true` и `replacements_applied=0` | `AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict()` ловит `edited=true && no_effective_changes=true`, `edited=true && saved=false`, `saved=true && no_effective_changes=true`, `edited=true && replacements_applied=0`, `edited=true && entities_modified=0`, явные `no_effective_changes=true`, `saved=false`, `edited=false` и нулевые замены/правки; такие результаты **не ставятся в staging** и не считаются проверенной правкой |
@@ -32,7 +32,7 @@
    - Юнит-проверки: противоречивые флаги (`edited=true && no_effective_changes=true && replacements_applied=0`) → `rejected_conflicting_flags`; чистый no-op → `rejected_zero_effect`.
 2. **Отказ при выпуске PDF** (`publish_dwg_album` с отсутствующим DWG и существующим `sentinel.pdf`):
    - UI и Core: `deliveryStatus() == Error`, SHA-256 `sentinel.pdf` не изменён.
-   - *Примечание по базе `53ef9a8`:* в базовом `src/core/AiCadOfficePdfBooklet.cpp:431` (без ветки `feat/w1-office` `718f8ab`) `merge_pdf_files` удалял существующий `outPath` при ошибке источника — этот дефект не правился здесь (чужая зона Office) и подтверждённо устранён в `718f8ab` (`testPdfOutOfRangeAndSentinelProtection`).
+   - *Примечание по базе `ac6dc66`:* в базовом `src/core/AiCadOfficePdfBooklet.cpp:431` (без ветки `feat/w1-office` `ddf0bd0`) `merge_pdf_files` удалял существующий `outPath` при ошибке источника — этот дефект не правился здесь (чужая зона Office) и подтверждённо устранён в `ddf0bd0` (`testPdfOutOfRangeAndSentinelProtection`).
 3. **Ошибка A и последующий успех B** (`edit_word_document` на отсутствующем A + `build_gost_docx` на B):
    - UI и Core: `deliveryStatus() == PartialResult` (ошибка A не затирается), у записи B `fileExistsAndHashed == true`, `effectiveEditConfirmed == true`, `domainValidatorPassed == true`, `revision == sha256(B)`.
 4. **Устаревшая ревизия и отсутствие/удаление файла**:
@@ -52,7 +52,7 @@
 
 ## Результаты проверок
 
-### 1. Ветка `feat/w1-delivery-check` (`3ac0187`, без `tests/tst_W1Office.cpp`)
+### 1. Ветка `feat/w1-delivery-check` (`3ffc6b5`, без `tests/tst_W1Office.cpp`)
 
 Команда: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode All` (сводка `artifacts/verify/summary.json`, `duration_sec: 376.833`):
 
@@ -64,9 +64,9 @@
 - **CTest:** Desktop (`67.94 s`) и Headless (`55.04 s`) — 100% passed.
 - **Unavailable (ожидаемо для хоста):** живая БД VProject, полевой замер C03, проверка развёртывания C04, LibreOffice `soffice.exe`, внешние облачные LLM в `LocalPilot`.
 
-### 2. Временная интеграционная проверка с завершённой веткой Office (`718f8ab`)
+### 2. Временная интеграционная проверка с завершённой веткой Office (`ddf0bd0`)
 
-В отдельном чистом detached-дереве `C:\Temp\AiCore-W1-Delivery-IntOffice` (`3ac0187` + `git merge --no-edit 718f8ab` → `40bd0ae`, **0 конфликтов**; дерево удалено после проверки):
+В отдельном чистом detached-дереве `C:\Temp\AiCore-W1-Delivery-IntOffice` (`3ffc6b5` + `git merge --no-edit ddf0bd0` → `40bd0ae`, **0 конфликтов**; дерево удалено после проверки):
 
 - `AiDwgCore` (`net8.0`): 0 warnings, 0 errors; CAD self-test: `120` групп passed.
 - `AiCoreStandaloneTests` (`build_headless.txt`): **`67 passed, 0 failed, 0 skipped`** (49.3 s) — включает `testW1DeliveryCoreAndEvalTruthfulness` поверх исправлений `WORD-OMML-NOOP` и `PDF-EXT-OUTOFRANGE-SENTINEL`.
@@ -80,7 +80,7 @@
 
 ## Предложения координатору по интеграции
 
-1. **Порядок слияния:** `feat/w1-cad` → `feat/w2-plot` → `feat/w1-office` (`718f8ab`) → `feat/w1-delivery-check` → обновлённый `feat/w1-qa` (после фикса эталона `XLS-EXT-WILDCARD-ESCAPE` и выноса артефактов сборки).
+1. **Порядок слияния:** `feat/w1-cad` → `feat/w2-plot` → `feat/w1-office` (`ddf0bd0`) → `feat/w1-delivery-check` → обновлённый `feat/w1-qa` (после фикса эталона `XLS-EXT-WILDCARD-ESCAPE` и выноса артефактов сборки).
 2. **Включить проверку из `feat/w1-delivery-check` + `feat/w1-office`:** при объединённой сборке `CMakeLists.txt` и `tools/verify.ps1` автоматически подхватят `AiCoreW1OfficeTests` (8 результатов QTest / CTest #8). Прогнать полный **Desktop + Headless** в каталоге **вне `C:\Temp`** (например, `C:\2_WORK\AiCore-integration`).
 3. **Запрос от владельца `W2-PLOT` (`AiAgentService.cpp:2427`):** в этой ветке не правился; при желании координатор может отдельным коммитом добавить ключевые слова `"напечатай"`, `"печат"`, `"распечат"`, `"plot"`, `"publish"` в группу `dwg_edit` для `Auto`-маршрутизации `publish_dwg_album` без расширения файла.
-4. **Ограничения:** внешняя пара реального AutoCAD DWG/PDF, LibreOffice и живая модель (5×3) в рамках этой задачи не запускались. Проверка `PDF-EXT-OUTOFRANGE-SENTINEL` для `merge_pdf_files` полностью опирается на фикс в `feat/w1-office` (`718f8ab`).
+4. **Ограничения:** внешняя пара реального AutoCAD DWG/PDF, LibreOffice и живая модель (5×3) в рамках этой задачи не запускались. Проверка `PDF-EXT-OUTOFRANGE-SENTINEL` для `merge_pdf_files` полностью опирается на фикс в `feat/w1-office` (`ddf0bd0`).

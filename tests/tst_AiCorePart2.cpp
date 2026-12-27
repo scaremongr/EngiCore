@@ -5592,7 +5592,7 @@ void tst_AiCore::testEco01To04CadEcoTools()
             {QStringLiteral("file_path"), samplePath},
             {QStringLiteral("script_content"), QStringLiteral("; no console\n")},
             {QStringLiteral("output_path"), QStringLiteral("eco_script_out/noacad.dwg")},
-            {QStringLiteral("autocad_console_path"), tmp.filePath(QStringLiteral("no_such_accoreconsole.exe"))}
+            {QStringLiteral("autocad_console_path"), tmp.filePath(QStringLiteral("missing/accoreconsole.exe"))}
         },
         chatCtx);
     QVERIFY(!noAcad.value(QStringLiteral("ok")).toBool());
@@ -5968,6 +5968,13 @@ exit 0
                                   "(princ \"ECO_MOCK_SCRIPT\")\n").arg(mode);
         };
         const QString mockNative = QDir::toNativeSeparators(mockCmd);
+        // A model may only name accoreconsole.exe; a stand-in is configured by the administrator variable.
+        const bool hadConsoleEnv = qEnvironmentVariableIsSet("AUTOCAD_CORE_CONSOLE");
+        const QByteArray prevConsoleEnv = qgetenv("AUTOCAD_CORE_CONSOLE");
+        qputenv("AUTOCAD_CORE_CONSOLE", mockNative.toLocal8Bit());
+        const auto restoreConsoleEnv = qScopeGuard([&]() {
+            if (hadConsoleEnv) qputenv("AUTOCAD_CORE_CONSOLE", prevConsoleEnv); else qunsetenv("AUTOCAD_CORE_CONSOLE");
+        });
 
         // 1. Success: placeholders substituted, isolated copy used, output + collected files saved.
         const QJsonObject runOk = svc.executeTool(
@@ -5978,8 +5985,7 @@ exit 0
                 {QStringLiteral("lisp_content"), QStringLiteral("(defun c:ECO_MOCK () (princ \"ECO_LISP\"))")},
                 {QStringLiteral("output_path"), QStringLiteral("eco_script_out/result.dwg")},
                 {QStringLiteral("collect_files"), QJsonArray{QStringLiteral("*.las"), QStringLiteral("*.csv")}},
-                {QStringLiteral("timeout_sec"), 30},
-                {QStringLiteral("autocad_console_path"), mockNative}
+                {QStringLiteral("timeout_sec"), 30}
             },
             chatCtx);
         QVERIFY2(runOk.value(QStringLiteral("ok")).toBool(),
@@ -6009,8 +6015,7 @@ exit 0
         const QJsonObject polArgs{
             {QStringLiteral("file_path"), QDir::toNativeSeparators(samplePath)},
             {QStringLiteral("script_content"), QStringLiteral("; nope\n")},
-            {QStringLiteral("output_path"), QStringLiteral("eco_script_out/denied.dwg")},
-            {QStringLiteral("autocad_console_path"), mockNative}
+            {QStringLiteral("output_path"), QStringLiteral("eco_script_out/denied.dwg")}
         };
         QVERIFY(svc.evaluateToolAccess(QStringLiteral("run_autocad_script"), polArgs, chatCtx).allowed);
         QVERIFY(svc.evaluateToolAccess(QStringLiteral("run_autocad_script"), polArgs,
@@ -6044,8 +6049,7 @@ exit 0
                     {QStringLiteral("file_path"), QDir::toNativeSeparators(samplePath)},
                     {QStringLiteral("script_content"), QStringLiteral("; MOCK_MODE=timeout\n(princ \"slow\")\n")},
                     {QStringLiteral("output_path"), QStringLiteral("eco_script_out/timeout.dwg")},
-                    {QStringLiteral("timeout_sec"), 1},
-                    {QStringLiteral("autocad_console_path"), mockNative}
+                    {QStringLiteral("timeout_sec"), 1}
                 },
                 chatCtx);
             QVERIFY(!runTimeout.value(QStringLiteral("ok")).toBool());
@@ -6084,8 +6088,7 @@ exit 0
                         {QStringLiteral("file_path"), QDir::toNativeSeparators(samplePath)},
                         {QStringLiteral("script_content"), QStringLiteral("; MOCK_MODE=cancel\n(princ \"hang\")\n")},
                         {QStringLiteral("output_path"), QStringLiteral("eco_script_out/cancel.dwg")},
-                        {QStringLiteral("timeout_sec"), 30},
-                        {QStringLiteral("autocad_console_path"), mockNative}
+                        {QStringLiteral("timeout_sec"), 30}
                     },
                     chatCtx);
             }
@@ -6113,7 +6116,7 @@ exit 0
                     {QStringLiteral("file_path"), QDir::toNativeSeparators(samplePath)},
                     {QStringLiteral("script_content"), QStringLiteral("; no console\n")},
                     {QStringLiteral("output_path"), QStringLiteral("eco_script_out/noacad.dwg")},
-                    {QStringLiteral("autocad_console_path"), tmp.filePath(QStringLiteral("no_such_accoreconsole.exe"))}
+                    {QStringLiteral("autocad_console_path"), tmp.filePath(QStringLiteral("missing/accoreconsole.exe"))}
                 },
                 chatCtx);
             QVERIFY(!noAcad.value(QStringLiteral("ok")).toBool());

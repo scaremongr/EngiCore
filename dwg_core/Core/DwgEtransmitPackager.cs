@@ -115,6 +115,19 @@ namespace AiDwgCore.Core
             return roots.ToArray();
         }
 
+        /// <summary>Resolves a path inside the package folder; absolute paths, drive letters and ".." are rejected.</summary>
+        internal static string StagedPath(string stageDir, string relative)
+        {
+            string rel = (relative ?? "").Replace('\\', '/').Trim();
+            bool escapes = rel.Length == 0 || rel[0] == '/' || rel.IndexOf(':') >= 0 ||
+                           rel.Split('/').Any(part => part.Trim() == "..");
+            string root = Path.GetFullPath(stageDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            string full = escapes ? "" : Path.GetFullPath(Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar)));
+            if (escapes || !full.StartsWith(root, StringComparison.OrdinalIgnoreCase) || full.Length == root.Length)
+                throw new ArgumentException($"target_path «{relative}» должен быть относительным путём внутри пакета.");
+            return full;
+        }
+
         public static JObject Package(JObject req)
         {
             var warnings = new List<string>();
@@ -351,8 +364,9 @@ namespace AiDwgCore.Core
                             continue;
                         }
                         if (packed.ContainsKey(Norm(full))) continue;
-                        string rel = preferred;
-                        if (string.IsNullOrEmpty(rel))
+                        string rel = (preferred ?? "").Trim();
+                        if (rel.Length > 0) StagedPath(stageDir, rel); // reject before anything is copied
+                        else
                         {
                             string baseDir = Path.GetDirectoryName(rootFull[0]) ?? "";
                             string fromRoot = MakeRelativePath(baseDir, full);
@@ -377,7 +391,7 @@ namespace AiDwgCore.Core
                 // Copy all packaged files to staging.
                 foreach (var pf in packed.Values)
                 {
-                    string dst = Path.Combine(stageDir, pf.StagedRel);
+                    string dst = StagedPath(stageDir, pf.StagedRel);
                     Directory.CreateDirectory(Path.GetDirectoryName(dst) ?? stageDir);
                     File.Copy(pf.SourcePath, dst, true);
                     pf.Sha256 = Sha256(dst);

@@ -1,4 +1,5 @@
 #include "AiBimEngine.h"
+#include "AiFileBoundaryPolicy.h"
 #include "AiAgentService.h"
 #include "AiExcelProEngine.h"
 #include "engineering/AiBcfIssueExporter.h"
@@ -750,6 +751,15 @@ QString AiBimEngine::decodeStepString(const QString &raw)
 QJsonObject AiBimEngine::auditIfcModel(const QJsonObject &args)
 {
     const QString filePath = args.value("file_path").toString().trimmed();
+    const QString secondModel = args.value(QStringLiteral("file_path_b")).toString().trimmed();
+    if (args.value(QStringLiteral("clash_check")).toBool(false) || !secondModel.isEmpty()) {
+        QJsonObject clashArgs = args;
+        if (!secondModel.isEmpty() && !filePath.isEmpty()) {
+            clashArgs.insert(QStringLiteral("file_path_a"), filePath);
+            clashArgs.remove(QStringLiteral("file_path"));
+        }
+        return detectIfcClashes(clashArgs);
+    }
     if (filePath.isEmpty()) {
         return makeError(QStringLiteral("Укажите file_path (или plot_id) к .ifc файлу для входного контроля МГЭ."));
     }
@@ -1516,29 +1526,65 @@ QJsonObject AiBimEngine::sliceIfcToDwg(const QJsonObject &args)
     const QString inExt = QFileInfo(ifcPath).suffix().trimmed().toLower();
     if (inExt == QLatin1String("las") || inExt == QLatin1String("ply") ||
         inExt == QLatin1String("xyz") || inExt == QLatin1String("pts")) {
+        QString dxfOut = args.value(QStringLiteral("output_path")).toString().trimmed();
+        if (dxfOut.isEmpty()) {
+            const QString stem = QFileInfo(ifcPath).completeBaseName().isEmpty()
+                ? QStringLiteral("pointcloud")
+                : QFileInfo(ifcPath).completeBaseName();
+            dxfOut = QDir(QDir::tempPath()).filePath(QStringLiteral("%1_slice.dxf").arg(stem));
+        }
+        // The scan is irreplaceable: refuse any output that is not a drawing, before reading anything.
+        if (QFileInfo(dxfOut).suffix().compare(QLatin1String("dxf"), Qt::CaseInsensitive) != 0 ||
+            AiFileBoundaryPolicy::areSameCanonicalPath(dxfOut, ifcPath)) {
+            return makeError(QStringLiteral("Срез облака точек сохраняется только в DXF: укажите output_path с расширением .dxf (сейчас «%1»).")
+                                 .arg(QDir::toNativeSeparators(dxfOut)));
+        }
+
         AiPointCloudLoadOptions loadOpts;
+        const QString units = args.value(QStringLiteral("point_units")).toString().trimmed().toLower();
+        if (units == QLatin1String("mm")) loadOpts.coordScaleToMeters = 0.001;
+        else if (units == QLatin1String("cm")) loadOpts.coordScaleToMeters = 0.01;
+        else if (units == QLatin1String("ft")) loadOpts.coordScaleToMeters = 0.3048;
+        else if (!units.isEmpty() && units != QLatin1String("m")) {
+            return makeError(QStringLiteral("Неизвестные единицы point_units: «%1». Допустимо: m, cm, mm, ft.").arg(units));
+        }
+        QStringList views;
+        for (const QJsonValue &vv : args.value(QStringLiteral("views")).toArray()) {
+            QString v = vv.toString().trimmed().toLower();
+            if (v == QLatin1String("profile")) v = QStringLiteral("section");
+            if (v != QLatin1String("plan") && v != QLatin1String("section")) {
+                return makeError(QStringLiteral("Вид «%1» по облаку точек не строится. Доступны plan и section.").arg(vv.toString()));
+            }
+            if (!views.contains(v)) views.append(v);
+        }
+        if (views.size() > 1) {
+            return makeError(QStringLiteral("Облако точек режется по одному виду за вызов: укажите plan или section."));
+        }
         AiPointCloudData cloud;
         if (!AiPointCloudSlicer::loadPointCloud(ifcPath, loadOpts, cloud) || !cloud.ok) {
             return makeError(cloud.error.isEmpty() ? QStringLiteral("Ошибка загрузки облака точек.") : cloud.error);
         }
         AiPointCloudSliceOptions sOpts;
-        for (const QJsonValue &vv : args.value(QStringLiteral("views")).toArray()) {
-            const QString v = vv.toString().trimmed().toLower();
-            if (v == QLatin1String("section") || v == QLatin1String("profile")) {
-                sOpts.mode = AiPointCloudSliceOptions::Mode::VerticalProfile;
-                if (args.value(QStringLiteral("section_axis")).toString().trimmed().toLower() == QLatin1String("x")) {
-                    const double xCut = args.contains(QStringLiteral("section_cut_m"))
-                        ? args.value(QStringLiteral("section_cut_m")).toDouble(0.5 * (cloud.minX + cloud.maxX))
-                        : 0.5 * (cloud.minX + cloud.maxX);
-                    sOpts.profileStart = QPointF(xCut, cloud.minY);
-                    sOpts.profileEnd = QPointF(xCut, cloud.maxY);
-                } else {
-                    const double yCut = args.contains(QStringLiteral("section_cut_m"))
-                        ? args.value(QStringLiteral("section_cut_m")).toDouble(0.5 * (cloud.minY + cloud.maxY))
-                        : 0.5 * (cloud.minY + cloud.maxY);
-                    sOpts.profileStart = QPointF(cloud.minX, yCut);
-                    sOpts.profileEnd = QPointF(cloud.maxX, yCut);
-                }
+        if (views.contains(QStringLiteral("section"))) {
+            sOpts.mode = AiPointCloudSliceOptions::Mode::VerticalProfile;
+            // The user knows the scan's own coordinates; the engine works around a shifted origin.
+            auto cutAt = [&](double lo, double hi, double shift) {
+                const double mid = 0.5 * (lo + hi);
+                const QJsonValue raw = args.value(QStringLiteral("section_cut_m"));
+                if (!raw.isDouble()) return mid;
+                const double cut = raw.toDouble(mid);
+                const bool insideLocal = cut >= lo && cut <= hi;
+                const bool insideWorld = cut - shift >= lo && cut - shift <= hi;
+                return !insideLocal && insideWorld ? cut - shift : cut;
+            };
+            if (args.value(QStringLiteral("section_axis")).toString().trimmed().toLower() == QLatin1String("x")) {
+                const double xCut = cutAt(cloud.minX, cloud.maxX, cloud.originShiftX);
+                sOpts.profileStart = QPointF(xCut, cloud.minY);
+                sOpts.profileEnd = QPointF(xCut, cloud.maxY);
+            } else {
+                const double yCut = cutAt(cloud.minY, cloud.maxY, cloud.originShiftY);
+                sOpts.profileStart = QPointF(cloud.minX, yCut);
+                sOpts.profileEnd = QPointF(cloud.maxX, yCut);
             }
         }
         if (args.contains(QStringLiteral("plan_cut_height_m")) && !args.value(QStringLiteral("plan_cut_height_m")).isNull()) {
@@ -1551,13 +1597,6 @@ QJsonObject AiBimEngine::sliceIfcToDwg(const QJsonObject &args)
         AiPointCloudSliceResult sliceRes;
         if (!AiPointCloudSlicer::extractSlice(cloud, sOpts, sliceRes) || !sliceRes.ok) {
             return makeError(sliceRes.error.isEmpty() ? QStringLiteral("Ошибка 2D-нарезки облака точек.") : sliceRes.error);
-        }
-        QString dxfOut = args.value(QStringLiteral("output_path")).toString().trimmed();
-        if (dxfOut.isEmpty()) {
-            const QString stem = QFileInfo(ifcPath).completeBaseName().isEmpty()
-                ? QStringLiteral("pointcloud")
-                : QFileInfo(ifcPath).completeBaseName();
-            dxfOut = QDir(QDir::tempPath()).filePath(QStringLiteral("%1_slice.dxf").arg(stem));
         }
         QString dxfErr;
         if (!AiPointCloudSlicer::writeSliceDxf(sliceRes, dxfOut, true, sOpts.maxDxfSamplePoints, true, &dxfErr)) {

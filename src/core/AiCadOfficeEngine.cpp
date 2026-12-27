@@ -1,4 +1,5 @@
 #include "AiCadOfficeEngine.h"
+#include "documents/AiRasterToCadVectorizer.h"
 #include "AiAgentService.h"
 #include "AiDwgEngine.h"
 #include "AiExcelProEngine.h"
@@ -2339,6 +2340,11 @@ QJsonObject AiCadOfficeEngine::inspectDocumentImages(const QJsonObject &args)
     if (isRasterImageExt(ext)) {
         QImageReader reader(filePath);
         reader.setAutoTransform(true);
+        QString readerErr;
+        if (!AiRasterToCadVectorizer::prepareSheetReader(reader, &readerErr)) {
+            cleanup();
+            return makeError(readerErr);
+        }
         const int imgCount = qMax(1, reader.imageCount());
         totalPages = imgCount;
         const int startIdx = qBound(0, startPage1 - 1, imgCount - 1);

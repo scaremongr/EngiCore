@@ -770,7 +770,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"file_old", propString("Optional local path to older .dwg / .dxf.")},
             {"file_new", propString("Optional local path to newer .dwg / .dxf.")},
             {"layout", propString("Optional layout name (default 'Model').")},
-            {"tolerance", propNumber("Geometric matching tolerance in mm (default 2.0).")},
+            {"tolerance", propNumber("Geometric matching tolerance in real millimetres, converted by the drawing units (default 2.0 in model space, 0.5 on sheets).")},
             {"render_diff_png", propBool("Render color-coded Visual Diff PNG for Vision inspection (default true).")},
             {"add_revision_clouds", propBool("If true, automatically draw GOST revision clouds + SPDS revision triangles around every changed cluster into a new DWG.")},
             {"rev_number", propString("Revision number for triangles & stamp (default '1').")},
@@ -835,7 +835,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"file_path", propString("Optional local .dwg / .dxf path.")},
             {"discipline", propString("Calculation mode: 'electrical'/'eom' (default), 'hvac'/'ov', or 'plumbing'/'vk'.")},
             {"layers", propArray("Layer names containing the MEP traces (e.g. ['ЭОМ_Кабели'] or ['ОВ_Воздуховоды']). Auto-detected by discipline if omitted.", QJsonObject{{"type", "string"}})},
-            {"units", propString("Drawing coordinate units: 'mm' (default) or 'm'.")},
+            {"units", propString("Drawing units: mm, cm, m, in or ft. Default: read from the drawing ($INSUNITS).")},
             {"reserve_factor", propNumber("Routing/vertical drop reserve multiplier (default 1.15).")},
             {"phases", propInt("Electrical: 1 (230V, default) or 3 (400V).")},
             {"voltage_v", propNumber("Electrical: nominal voltage in V (default 230 or 400).")},
@@ -861,6 +861,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
         QJsonObject{
             {"drawings", propArray("Array of sheets: [{plot_id?, file_path?, sheet?, code?, name?, layout?, paper_format?, scale?, rotation_deg?, plot_style?, plot_style_path?}]. Leave paper_format/scale omitted to preserve each layout's saved AutoCAD PlotSettings.",
                                    propObjectItems(QJsonObject{{"plot_id", itemInt()}, {"file_path", itemStr()}, {"sheet", itemStr()}, {"name", itemStr()}, {"layout", itemStr()}, {"paper_format", itemStr()}, {"scale", itemStr()}, {"rotation_deg", QJsonObject{{"type", "integer"}}}, {"plot_style", itemStr()}, {"plot_style_path", itemStr()}}))},
+            {"sources", propArray("Alternative: stitch ready PDFs and scans (PNG/JPG/TIF/BMP) into output_pdf keeping vectors and page sizes: [{file_path, page_range?, label?}].",
+                                  propStringOrObjectItems(QJsonObject{{"file_path", itemStr()}, {"page_range", itemStr()}, {"label", itemStr()}}))},
             {"input_dir", propString("Alternative: local directory of DWG/DXF drawings to publish (all paths validated against allowed read roots).")},
             {"folder_path", propString("Alias for input_dir (must match if both are supplied).")},
             {"recursive", propBool("Scan subdirectories when using input_dir/folder_path (default false; each discovered file is checked against allowed read roots).")},
@@ -903,7 +905,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"file_path", propString("Optional local .dwg/.dxf path.")},
             {"files", propArray("Optional local .dwg/.dxf paths (string paths or {file_path, plot_id?} objects).",
                                 propStringOrObjectItems(QJsonObject{{"file_path", itemStr()}, {"plot_id", itemInt()}}))},
-            {"units", propString("Drawing units: 'mm' (default) or 'm'.")},
+            {"units", propString("Drawing units: mm, cm, m, in or ft. Default: read from every drawing ($INSUNITS).")},
             {"ceiling_height_m", propNumber("Ceiling height in m for wall finishing area calculation (default 3.0).")},
             {"generate_spec_dwg", propBool("Also generate native GOST 21.110-2013 Form 1 Specification Sheet DWG + Vision preview (default false).")},
             {"output_spec_dwg", propString("Optional local output path for Spec Sheet DWG.")},
@@ -1028,6 +1030,9 @@ QJsonArray AiAgentService::coreToolDefinitions()
         "OPTIONAL on-demand tool: call ONLY when the user asks to verify current RF building norms (ГОСТ, СП, СНиП, ПП РФ, ФЗ) online, check equipment datasheets/catalogs, look up public technical facts, or search public web resources. Prefer passing `queries` (1–5 parallel queries merged without duplicates) when checking a norm or topic from multiple angles. Set search_type='images' (or use search_web_images directly) to find reference photos/diagrams/silhouettes! STRICT PRIVACY RULE: NEVER include confidential project names, addresses, customer names, contract numbers, or personal data in queries.",
         true, "web",
         QJsonObject{
+            {"url", propString("Open this known public http(s) address instead of searching: returns the text of a web page or of a PDF/DOCX/XLSX document, or attaches an image. Do not combine with query.")},
+            {"offset_chars", propInt("With url: character offset of the next chunk (default 0).")},
+            {"max_chars", propInt("With url: max characters to return (default 18000, max 40000).")},
             {"query", propString("Single public search query, e.g. '\"СП 60.13330.2020\" действующий изменения' or 'Wilo CronoLine IL 50/160 характеристики'.")},
             {"queries", propArray("Optional batch of 1–5 public search queries to run in parallel and merge (preferred when checking a norm/topic from multiple angles).", itemStr())},
             {"search_type", propEnum("Optional search mode: 'web' (default text/normative search) or 'images' (reference images/diagrams).", {"web", "images"})},
@@ -1187,7 +1192,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"drawing_scale", propString("Drawing scale for PDF/Scan->DXF real mm conversion, e.g. '1:100', '1:50', '2:1', or '100' (default '1:1').")},
             {"dxf_layer_mode", propEnum("DXF layer grouping mode for vector export: 'kind' (default), 'color', or 'source' (PDF optional-content layers).", {"kind", "color", "source"})},
             {"vectorize_raster_scan", propBool("When true, automatically vectorizes raster-only PDF scan pages (Sauvola binarization, deskew, Zhang-Suen skeletonization, Kasa/Pratt circles & arcs, OCR text layer) into DXF (default false; always enabled for .png/.jpg/.tif/.bmp inputs).")},
-            {"raster_dpi", propInt("Render/input DPI for raster scan vectorization (default 300, range 150..600).")},
+            {"raster_dpi", propInt("Scan resolution. Image files: defaults to the resolution stored in the file (300 if absent), 50..2400. PDF scan pages: rendering DPI, default 300, 150..600; the scale does not depend on it.")},
             {"overwrite_dest", propBool("Allow overwriting an existing output_diff_pdf or export_dxf_path file (default false).")}
         }));
 
@@ -1224,6 +1229,13 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"plot_id", propInt("Host document ID of an .ifc file (optional if file_path provided).")},
             {"expected_code", propString("Optional expected project/volume cipher to verify against IFC filename/project/building.")},
             {"export_report_xlsx", propString("Optional local .xlsx path to save a 2-sheet MGE entrance-control audit report.")},
+            {"clash_check", propBool("true: find 3D clashes between disciplines instead of the audit (one federated model in file_path, or file_path + file_path_b).")},
+            {"file_path_b", propString("Clash check: second discipline .ifc model.")},
+            {"classes_a", propStringArray("Clash check: IFC classes of the first discipline (default architecture and structure).")},
+            {"classes_b", propStringArray("Clash check: IFC classes of the second discipline (default MEP).")},
+            {"clearance_m", propNumber("Clash check: required clearance in metres (default 0).")},
+            {"contact_tolerance_m", propNumber("Clash check: surface touch tolerance in metres (default 0.001).")},
+            {"output_bcf_path", propString("Clash check: optional .bcfzip issue archive.")},
             {"max_issues", propInt("Max issue groups to return (default 50, max 300).")}
         }));
 
@@ -1300,7 +1312,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
         QJsonObject{
             {"file_path", propString("Local path to `.ifc` model OR 3D point cloud (`.las`, `.ply`, `.xyz`, `.pts`).")},
             {"output_path", propString("Output `.dwg` (for IFC) or `.dxf` (for point clouds) path (auto-generated if omitted).")},
-            {"views", propStringArray("Views to slice/project ('plan', 'top', 'section', 'front'/'facade_south', 'back'/'facade_north', 'right'/'facade_east', 'left'/'facade_west'; defaults to all 6 architectural views for IFC, 'plan' for point clouds).")},
+            {"point_units", propEnum("Point clouds only: units of the coordinates in the file (default 'm').", {"m", "cm", "mm", "ft"})},
+            {"views", propStringArray("Views to slice/project ('plan', 'top', 'section', 'front'/'facade_south', 'back'/'facade_north', 'right'/'facade_east', 'left'/'facade_west'; defaults to all 6 architectural views for IFC; point clouds take one of 'plan' (default) or 'section').")},
             {"storey", propString("Storey name for plan slicing (or 'ALL' to slice every storey).")},
             {"plan_cut_height_m", propNumber("Horizontal cut height above storey/floor elevation in meters (default 1.2 m for buildings/point clouds, mid-height for compact parts).")},
             {"slice_thickness_m", propNumber("Point-cloud slice slab thickness in meters (default 0.25 m).")},
@@ -2230,7 +2243,6 @@ QJsonArray AiAgentService::coreToolDefinitions()
         {QStringLiteral("extract_ifc_boq"),                    QStringLiteral("audit_ifc_model")},
         {QStringLiteral("detect_ifc_clashes"),                 QStringLiteral("audit_ifc_model")},
         {QStringLiteral("build_ifc_from_twin"),                QStringLiteral("build_dwg_from_twin")},
-        {QStringLiteral("slice_ifc_to_dwg"),                   QStringLiteral("build_dwg_from_twin")},
         {QStringLiteral("render_ifc_views"),                   QStringLiteral("audit_ifc_model")},
         {QStringLiteral("inspect_step_iges"),                  QStringLiteral("build_cad_3d")},
         {QStringLiteral("inspect_project_twin"),               QStringLiteral("save_project_twin")},

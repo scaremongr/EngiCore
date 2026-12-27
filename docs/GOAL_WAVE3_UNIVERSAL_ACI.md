@@ -35,24 +35,24 @@
 
 | Порядок | ID | Статус | Коммит | Зависимости | Краткое название |
 |---:|---|---|---|---|---|
-| 1 | `W3-01` | `[x]` | `a87ea81` | — | Починка красного Windows CI + паритет CMake/qmake + `tools/verify_linux.sh` + `AiCoreWave3Tests` |
-| 2 | `W3-02` | `[x]` | `e59c9a2` | `W3-01` | Универсальная нормализация параметров, масштабов, профилей и очистка схем от мёртвых полей хоста |
-| 3 | `W3-03` | `[x]` | `dddbd55` | `W3-02` | Динамический системный промпт, живой cookbook `get_domain_guide(topic=...)`, семантика Economy/CLI |
-| 4 | `W3-04` | `[x]` | `1289e15` | `W3-02` | Устранение Catch-22 итеративной правки + `AiWorkspaceOverlay` для `Autonomous` и `PlanStaging` |
-| 5 | `W3-05` | `[x]` | `8f20fed` | `W3-03`, `W3-04` | Единый `AiAgentRunner`, авто-активация групп, честный `LoopGuard` и `VerificationLedger` |
-| 6 | `W3-06` | `[x]` | `21395df` | `W3-05` | `EngineeringFactsLedger` при сжатии и пишущие субагенты (`delegate_engineering_task`) |
-| 7 | `W3-07` | `[x]` | `02f37bb` | `W3-05` | Полноценный универсальный MCP-сервер (`AiCoreCheck --mcp`) *(CI Gate после W3-07)* |
-| 8 | `W3-08` | `[x]` | `b009f44` | `W3-01` | Универсальные координатные привязки и выражения (`CoordinateAnchorResolver`) в `dwg_core` |
-| 9 | `W3-09` | `[x]` | `bef10b8` | `W3-08` | Stateful-сессии `DwgEditSession`, кроссплатформенный демон и масштаб 50 000+ объектов |
-| 10 | `W3-10` | `[x]` | `babd4d4` | `W3-09` | Современный JS в `CadScriptInterpreter`, макросы, честный `TRIM`, `handle_remap`, `TableEntity` |
-| 11 | `W3-11` | `[x]` | `71c5f19`, `f603a97` | `W3-10` | Самоконтроль и авто-ремонт геометрии (`DrawingQualityScorer`, `TopologyEngine`, `MepNetworkAnalyzer`) *(CI Gate после W3-11)* |
-| 12 | `W3-12` | `[x]` | `8096862` | `W3-01` | Встроенная песочница инженерных расчётов `AiEngineeringSolver` (СЛАУ, корни, единицы СИ) |
-| 13 | `W3-13` | `[x]` | `f8eb2ff` | `W3-12` | Исправление `AiCalcRegistry` ($I_n \le I_z$, КЗ, воздуховоды, балки) и подключение 6 модулей `engineering/*` |
-| 14 | `W3-14` | `[x]` | `c991d3b` | `W3-01` | Транзакционные движки Word (`OFF04–OFF09`), авто-пересчёт `<v>` Excel и `crop_rect`/Vision/OCR PDF |
-| 15 | `W3-15` | `[x]` | `54c3853` | `W3-13`, `W3-14` | Универсальная сверка (`AiReconciliationEngine`) + инструменты памяти и поиска по папке *(CI Gate после W3-15)* |
-| 16 | `W3-16` | `[x]` | `2608294`, `f85f881`, `2fa2b37` | `W3-12`, `W3-14` | Предметно-независимый Project Twin и недеструктивный `propagate_project_changes` |
-| 17 | `W3-17` | `[x]` | `5a4ee81` | `W3-01` | Нативные 3D CSG булевы операции (`AiParametric3dEngine`), честный 3D→2D HLR и проёмы плит в `AiIfcBuilder` |
-| 18 | `W3-18` | `[x]` | `3215862` | `W3-05`, `W3-11`, `W3-15`, `W3-17` | Headless CLI-матрица оценки моделей, честный грейдинг, `universal_engineering_hard`, анализатор трейсов *(Финальный CI Gate)* |
+| 1 | `W3-01` | `[x]` | `0345791` | — | Починка красного Windows CI + паритет CMake/qmake + `tools/verify_linux.sh` + `AiCoreWave3Tests` |
+| 2 | `W3-02` | `[x]` | `6099cea` | `W3-01` | Универсальная нормализация параметров, масштабов, профилей и очистка схем от мёртвых полей хоста |
+| 3 | `W3-03` | `[x]` | `976bddf` | `W3-02` | Динамический системный промпт, живой cookbook `get_domain_guide(topic=...)`, семантика Economy/CLI |
+| 4 | `W3-04` | `[x]` | `cbfe755` | `W3-02` | Устранение Catch-22 итеративной правки + `AiWorkspaceOverlay` для `Autonomous` и `PlanStaging` |
+| 5 | `W3-05` | `[x]` | `f1bb8fc` | `W3-03`, `W3-04` | Единый `AiAgentRunner`, авто-активация групп, честный `LoopGuard` и `VerificationLedger` |
+| 6 | `W3-06` | `[x]` | `a3c7eb6` | `W3-05` | `EngineeringFactsLedger` при сжатии и пишущие субагенты (`delegate_engineering_task`) |
+| 7 | `W3-07` | `[x]` | `273998f` | `W3-05` | Полноценный универсальный MCP-сервер (`AiCoreCheck --mcp`) *(CI Gate после W3-07)* |
+| 8 | `W3-08` | `[x]` | `cd4c37b` | `W3-01` | Универсальные координатные привязки и выражения (`CoordinateAnchorResolver`) в `dwg_core` |
+| 9 | `W3-09` | `[x]` | `88bc9c2` | `W3-08` | Stateful-сессии `DwgEditSession`, кроссплатформенный демон и масштаб 50 000+ объектов |
+| 10 | `W3-10` | `[x]` | `45bdf27` | `W3-09` | Современный JS в `CadScriptInterpreter`, макросы, честный `TRIM`, `handle_remap`, `TableEntity` |
+| 11 | `W3-11` | `[x]` | `b11cb47`, `7175fbc` | `W3-10` | Самоконтроль и авто-ремонт геометрии (`DrawingQualityScorer`, `TopologyEngine`, `MepNetworkAnalyzer`) *(CI Gate после W3-11)* |
+| 12 | `W3-12` | `[x]` | `8a3fb8e` | `W3-01` | Встроенная песочница инженерных расчётов `AiEngineeringSolver` (СЛАУ, корни, единицы СИ) |
+| 13 | `W3-13` | `[x]` | `edcb948` | `W3-12` | Исправление `AiCalcRegistry` ($I_n \le I_z$, КЗ, воздуховоды, балки) и подключение 6 модулей `engineering/*` |
+| 14 | `W3-14` | `[x]` | `0b694a5` | `W3-01` | Транзакционные движки Word (`OFF04–OFF09`), авто-пересчёт `<v>` Excel и `crop_rect`/Vision/OCR PDF |
+| 15 | `W3-15` | `[x]` | `e27607d` | `W3-13`, `W3-14` | Универсальная сверка (`AiReconciliationEngine`) + инструменты памяти и поиска по папке *(CI Gate после W3-15)* |
+| 16 | `W3-16` | `[x]` | `5edf1d2`, `157561d`, `1074685` | `W3-12`, `W3-14` | Предметно-независимый Project Twin и недеструктивный `propagate_project_changes` |
+| 17 | `W3-17` | `[x]` | `43dce0e` | `W3-01` | Нативные 3D CSG булевы операции (`AiParametric3dEngine`), честный 3D→2D HLR и проёмы плит в `AiIfcBuilder` |
+| 18 | `W3-18` | `[x]` | `0736dee` | `W3-05`, `W3-11`, `W3-15`, `W3-17` | Headless CLI-матрица оценки моделей, честный грейдинг, `universal_engineering_hard`, анализатор трейсов *(Финальный CI Gate)* |
 
 ---
 

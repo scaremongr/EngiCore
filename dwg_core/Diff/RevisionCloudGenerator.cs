@@ -26,7 +26,7 @@ namespace AiDwgCore.Diff
             string revNumber = (req.Value<string>("rev_number") ?? req.Value<string>("rev") ?? "1").Trim();
             string layerName = (req.Value<string>("layer") ?? "СПДС_Изменения").Trim();
             bool force = req.Value<bool?>("force") ?? false;
-            double tol = Math.Max(0.1, req.Value<double?>("tolerance") ?? 2.0);
+            double? tol = req.Value<double?>("tolerance"); // mm, null = default
             double clusterMargin = req.Value<double?>("cluster_margin") ?? -1.0;
 
             if (string.IsNullOrEmpty(targetPath))

@@ -11,6 +11,7 @@
 #include <QFont>
 #include <QFontDatabase>
 #include <QFontMetricsF>
+#include <QGuiApplication>
 #include <QHash>
 #include <QJsonArray>
 #include <QPageLayout>
@@ -1824,12 +1825,21 @@ bool AiNativeOfficeRenderer::supportsExtension(const QString &pathOrExt)
            ext == QLatin1String("xlsx") || ext == QLatin1String("xlsm");
 }
 
+/// Qt aborts the whole process when fonts are used without a GUI application.
+static bool canRenderText(QString &errOut)
+{
+    if (qobject_cast<QGuiApplication *>(QCoreApplication::instance())) return true;
+    errOut = QStringLiteral("Для вывода текста нужно графическое приложение Qt (QGuiApplication). В консоли проверьте, что рядом с программой есть platforms/qoffscreen.");
+    return false;
+}
+
 bool AiNativeOfficeRenderer::renderToPdf(const QString &sourcePath,
                                          const QString &outputPdfPath,
                                          AiNativeOfficeRenderResult &resOut,
                                          const AiNativeOfficeRenderOptions &opts)
 {
     resOut = AiNativeOfficeRenderResult{};
+    if (!canRenderText(resOut.error)) return false;
     if (sourcePath.trimmed().isEmpty() || !QFileInfo::exists(sourcePath)) {
         resOut.error = QStringLiteral("Исходный файл для нативного рендера не найден: %1").arg(sourcePath);
         return false;
@@ -1854,6 +1864,7 @@ bool AiNativeOfficeRenderer::renderToImages(const QString &sourcePath,
 {
     pagesOut.clear();
     resOut = AiNativeOfficeRenderResult{};
+    if (!canRenderText(resOut.error)) return false;
     if (sourcePath.trimmed().isEmpty() || !QFileInfo::exists(sourcePath)) {
         resOut.error = QStringLiteral("Исходный файл для нативного рендера не найден: %1").arg(sourcePath);
         return false;

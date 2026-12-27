@@ -65,7 +65,7 @@ namespace AiDwgCore.Core
                 }
             }
             if (doc.ModelSpace?.Name != null) u.Blocks.Add(doc.ModelSpace.Name);
-            if (doc.PaperSpace?.Name != null) u.Blocks.Add(doc.PaperSpace.Name);
+            u.Blocks.Add(DwgHelpers.FindPaperSpace(doc)?.Name ?? BlockRecord.PaperSpaceName);
             foreach (var lyr in doc.Layers)
             {
                 if (lyr == null) continue;

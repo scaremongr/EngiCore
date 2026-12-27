@@ -13,6 +13,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFont>
+#include <QGuiApplication>
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -279,6 +280,10 @@ bool AiVolumeReleaseAssembler::renderFrontMatter(const AiVolumeFrontMatterOption
                                                  QString *errOut)
 {
     titlePagesOut = tocPagesOut = 0;
+    if (!qobject_cast<QGuiApplication *>(QCoreApplication::instance())) { // Qt aborts when fonts are used without it
+        if (errOut) *errOut = QStringLiteral("Для вывода текста нужно графическое приложение Qt (QGuiApplication). В консоли проверьте, что рядом с программой есть platforms/qoffscreen.");
+        return false;
+    }
     const FrontMatterStyle st = frontMatterStyle(options.standardsProfile);
     const QRectF area(st.marginsMm.left(), st.marginsMm.top(),
                       st.pageMm.width() - st.marginsMm.left() - st.marginsMm.right(),

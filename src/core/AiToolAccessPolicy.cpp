@@ -725,9 +725,15 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
     if (toolName == QLatin1String("audit_ifc_model")) {
         if (hasNonEmptyStr(normalizedArgs, "export_report_xlsx") ||
             hasNonEmptyStr(normalizedArgs, "output_xlsx") ||
+            hasNonEmptyStr(normalizedArgs, "output_bcf_path") ||
             hasNonEmptyStr(normalizedArgs, "output_path")) {
             eff |= AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
         }
+        return eff;
+    }
+
+    if (toolName == QLatin1String("web_search")) {
+        if (hasNonEmptyStr(normalizedArgs, "url")) eff |= AiToolEffect::CreateTempFile; // downloaded document
         return eff;
     }
 

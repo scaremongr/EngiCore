@@ -5283,6 +5283,27 @@ QJsonObject AiDwgEngine::extractDwgBlockCatalog(const QJsonObject &args)
 
 QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
 {
+    // Ready PDFs and scans are stitched as they are, without a drawing engine.
+    if (!args.value(QStringLiteral("sources")).toArray().isEmpty()) {
+        for (const char *k : {"drawings", "input_dir", "folder_path"}) {
+            const QJsonValue v = args.value(QLatin1String(k));
+            if (!v.toArray().isEmpty() || !v.toString().trimmed().isEmpty()) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"),
+                                    QStringLiteral("Укажите либо sources (готовые PDF и сканы), либо чертежи (%1), но не вместе: "
+                                                   "сначала выпустите альбом из DWG, затем сшейте его с остальными PDF.")
+                                        .arg(QLatin1String(k))}};
+            }
+        }
+        QJsonObject merge = args;
+        if (!merge.contains(QStringLiteral("output_path"))) {
+            merge.insert(QStringLiteral("output_path"), merge.value(QStringLiteral("output_pdf")));
+        }
+        if (!merge.contains(QStringLiteral("title"))) {
+            merge.insert(QStringLiteral("title"), merge.value(QStringLiteral("album_title")));
+        }
+        return AiCadOfficeEngine::mergePdfFiles(merge);
+    }
     const QString tempDir = defaultTempDir();
     const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
 
@@ -5965,6 +5986,12 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
     }
 
     const QString overridePath = args.value(QStringLiteral("autocad_console_path")).toString().trimmed();
+    if (interactive && !overridePath.isEmpty() &&
+        QFileInfo(overridePath).fileName().compare(QLatin1String("accoreconsole.exe"), Qt::CaseInsensitive) != 0) {
+        return fail(QStringLiteral("autocad_console_not_allowed"),
+                    QStringLiteral("autocad_console_path может указывать только на accoreconsole.exe. Другую программу "
+                                   "задаёт администратор переменной среды AUTOCAD_CORE_CONSOLE."));
+    }
     const QString acExe = findAcCoreConsole(overridePath);
     if (acExe.isEmpty()) {
         return failWithHint(QStringLiteral("autocad_console_unavailable: accoreconsole.exe не найден на этом ПК (или путь autocad_console_path не существует)."), QJsonObject{});

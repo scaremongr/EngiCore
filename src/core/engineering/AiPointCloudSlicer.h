@@ -117,6 +117,8 @@ struct AICORE_EXPORT AiPointCloudSliceOptions
     double minSegmentLengthM = 0.25;
     bool regularizeOrthogonal = true;
     double orthoSnapTolDeg = 3.0;
+    /// Walls are aligned to the building's own axes, and only when no end moves further than this.
+    double orthoSnapMaxShiftM = 0.05;
     double collinearMergeGapM = 0.14;
     double cornerSnapDistM = 0.16;
     bool detectPairedWalls = true;
@@ -143,6 +145,7 @@ struct AICORE_EXPORT AiPointCloudSliceResult
     QList<AiPointCloudSegment2D> extractedSegments;
     QList<AiPointCloudSegment2D> wallCenterlines;
     QRectF bounds2DM;
+    double dominantAxisDeg = 0.0;            // Rotation of the building axes, (-45, 45] deg; 0 for profiles
     QStringList limitations;
     QString error;
 

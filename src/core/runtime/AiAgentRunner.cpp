@@ -688,8 +688,14 @@ AiSpecialistProposal AiAgentRunner::delegateToSpecialist(const AiSpecialistTaskR
     });
 
     const std::shared_ptr<IAiModelTransport> tx = specialistTransport ? specialistTransport : mDeps.transport;
+    AiSpecialistTaskRequest scoped = request;
+    if (!scoped.toolInterceptor) {
+        scoped.toolInterceptor = mDeps.toolInterceptor;
+        scoped.toolInterceptorOnlyForWrites = mDeps.toolInterceptorOnlyForWrites;
+    }
+    if (!scoped.toolObserver) scoped.toolObserver = mDeps.delegatedToolObserver;
     const AiSpecialistProposal prop = AiSpecialistDelegator().runSpecialist(
-        request, mExecutionBudget, mDeps.toolService, tx);
+        scoped, mExecutionBudget, mDeps.toolService, tx);
     mSpecialistProposalRecords.append(prop.toJson());
     mDecisions.append(prop.denied
         ? QStringLiteral("specialist_denied:%1:%2").arg(roleStr, prop.denialCode)

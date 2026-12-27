@@ -116,6 +116,8 @@ struct AICORE_EXPORT AiAgentRunnerDeps {
     AiWorkspaceOverlay *workspaceOverlay = nullptr;
     ToolInterceptFn toolInterceptor;
     bool toolInterceptorOnlyForWrites = false;
+    /// Reports every tool executed inside a delegated task (tool, args, result).
+    std::function<void(const QString &, const QJsonObject &, const QJsonObject &)> delegatedToolObserver;
     AiToolLoopGuard *loopGuard = nullptr;
     std::shared_ptr<IAiModelTransport> subagentTransport;
 };

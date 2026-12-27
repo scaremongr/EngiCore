@@ -4,16 +4,16 @@
 
 | Файл | Направление | Карточки | Диапазон коммитов (main) | Текущее состояние |
 |---|---|---|---|---|
-| [01_QUEUE_A_C.md](01_QUEUE_A_C.md) | Базовая стабилизация, верификация, CLI и хост | A01–A09, B01–B07, C01–C04 | `cea1775` .. `0f599e3` | Завершено |
-| [02_OFFICE_OFF01_OFF15.md](02_OFFICE_OFF01_OFF15.md) | Office: Word, Excel, PDF | OFF01–OFF15 | `3fc11c4` .. `7771222` | Завершено |
-| [03_FOUNDATION_F01_F05.md](03_FOUNDATION_F01_F05.md) | Общая архитектура и контракты | F01–F05 | `d8281d4` .. `c806e87` | Завершено |
-| [04_AGENT_AG01_AG12.md](04_AGENT_AG01_AG12.md) | 1. Агентный цикл | AG01–AG12 | `131c58d` .. `55aab66` | Завершено |
-| [05_SECURITY_SEC01_SEC11.md](05_SECURITY_SEC01_SEC11.md) | 4. Защита данных и корпоративная эксплуатация | SEC01–SEC11 | `399981b` .. `3832c68` | Завершено |
-| [06_APP_INTEGRATION_APP01_APP05.md](06_APP_INTEGRATION_APP01_APP05.md) | 8. Интеграция ядра и безопасности в `AiEngineer` | APP01–APP05 | `91e1cf8` .. `222dff1` | Завершено |
-| [07_CAD_AND_APP06_INTEGRATION.md](07_CAD_AND_APP06_INTEGRATION.md) | 7/8. Слияние `feature/cad`, граница `CAD01` и завершение `APP06` | APP06 (+ `CAD01`/`CAD03`/`CAD06`) | `37ffc5d` .. `35e574b` | Завершено |
-| [08_CAD_CAD01_CAD16.md](08_CAD_CAD01_CAD16.md) | 2. Ядро CAD (полная приёмка `feature/cad`) | CAD01–CAD16 (`dwg_core`) | `6e15099` .. `c0b5388` | Завершено в `dwg_core` |
-| [09_INT_INT01_INT10.md](09_INT_INT01_INT10.md) | 5. Международная платформа | INT01–INT10 | `7200be7` .. `9204205` | Завершено |
-| [10_ENG_ENG01_ENG11.md](10_ENG_ENG01_ENG11.md) | 6. BIM, пространственная координация и инженерные расчёты | ENG01–ENG11 | `f0823e1` .. `7cc6bcd` | Завершено |
+| [01_QUEUE_A_C.md](01_QUEUE_A_C.md) | Базовая стабилизация, верификация, CLI и хост | A01–A09, B01–B07, C01–C04 | `c3e8755` .. `d506cb8` | Завершено |
+| [02_OFFICE_OFF01_OFF15.md](02_OFFICE_OFF01_OFF15.md) | Office: Word, Excel, PDF | OFF01–OFF15 | `5415762` .. `702ba96` | Завершено |
+| [03_FOUNDATION_F01_F05.md](03_FOUNDATION_F01_F05.md) | Общая архитектура и контракты | F01–F05 | `cc1e2ae` .. `81d0e79` | Завершено |
+| [04_AGENT_AG01_AG12.md](04_AGENT_AG01_AG12.md) | 1. Агентный цикл | AG01–AG12 | `a0d7e9e` .. `aaa921a` | Завершено |
+| [05_SECURITY_SEC01_SEC11.md](05_SECURITY_SEC01_SEC11.md) | 4. Защита данных и корпоративная эксплуатация | SEC01–SEC11 | `053ae5a` .. `4912964` | Завершено |
+| [06_APP_INTEGRATION_APP01_APP05.md](06_APP_INTEGRATION_APP01_APP05.md) | 8. Интеграция ядра и безопасности в `AiEngineer` | APP01–APP05 | `dbd2338` .. `9ca4246` | Завершено |
+| [07_CAD_AND_APP06_INTEGRATION.md](07_CAD_AND_APP06_INTEGRATION.md) | 7/8. Слияние `feature/cad`, граница `CAD01` и завершение `APP06` | APP06 (+ `CAD01`/`CAD03`/`CAD06`) | `a86e6ec` .. `42a9011` | Завершено |
+| [08_CAD_CAD01_CAD16.md](08_CAD_CAD01_CAD16.md) | 2. Ядро CAD (полная приёмка `feature/cad`) | CAD01–CAD16 (`dwg_core`) | `1d06cef` .. `4b98d27` | Завершено в `dwg_core` |
+| [09_INT_INT01_INT10.md](09_INT_INT01_INT10.md) | 5. Международная платформа | INT01–INT10 | `89c3702` .. `27f94c3` | Завершено |
+| [10_ENG_ENG01_ENG11.md](10_ENG_ENG01_ENG11.md) | 6. BIM, пространственная координация и инженерные расчёты | ENG01–ENG11 | `f6e1593` .. `10d5236` | Завершено |
 
 Правила ведения:
 - В сводки включаются только подтверждённые в репозитории пути файлов, символы, хеши коммитов и результаты `tools/verify.ps1`.

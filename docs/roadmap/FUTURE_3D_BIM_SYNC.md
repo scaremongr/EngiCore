@@ -29,12 +29,12 @@
 
 | ID | Карточка | Зависимости | Статус | Затрагиваемые модули |
 |---|---|---|---|---|
-| `SYNC01` | Формат `project_twin.json` (2-слойное ядро + `IAiTwinDomainPack`, `aec_building_v1`, `door_swing_conflict`) | — | **Готово (`main`, `c99cade`)** | `src/core/twin/AiBuildingIr.*`, `AiTwinDomainPack.*`, `AiAgentToolSchemas.cpp`, `AiToolAccessPolicy.cpp`, `AiAgentService.cpp`, `tests/tst_AiTwin.cpp` |
-| `SYNC02` | Граф зависимостей артефактов, семантический diff (включая `parameters`/`nodes`/`constraints`) и контроль устаревания (SHA-256) | `SYNC01` | **Готово (`main`, `c99cade`)** | `src/core/twin/AiProjectTwinSync.*`, `AiTwinDomainPack.*`, `AiAgentToolSchemas.cpp`, `AiAgentService.cpp`, `tests/tst_AiTwin.cpp` |
-| `SYNC03` | Каскадное распространение правок через `AiDraftTransaction` / Plan Review (`propagate_project_changes`) | `SYNC02`, `F04` | **Готово (`main`, `d61bd6f`)** | `src/core/twin/AiProjectTwinSync.*`, `src/core/AiAgentService.cpp`, `src/ui/AiChatSessionPane.cpp` |
-| `SYNC04` | Авто-инжект компактного дайджеста проекта в новые чаты прикреплённой папки | `SYNC01` | **Готово (`main`, `f2b3b6a`)** | `src/core/twin/AiProjectTwinSync.*`, `src/ui/AiChatSessionPane.cpp`, `tests/tst_AiDrawingUi.cpp` |
-| `SYNC05` | Универсальный движок 2D-компоновки + доменные проекторы (`Layer 1`, `aec_building_v1` и `mech_assembly_v1`) | `SYNC01–SYNC02` | **Готово (`main`, `4e1d7c5`)** | `src/core/twin/AiLayout2dEngine.*`, `AiTwinDwgProjector.*`, `dwg_core/Builder/UniversalLayout2dRenderer.cs` |
-| `SYNC06` | Обратный мост `extract_twin_from_dwg` для существующих DWG | `SYNC02` | **Готово (`main`, `35b10ec`)** | `dwg_core/Spatial/TwinDwgExtractor.cs`, `src/core/twin/AiTwinDwgExtractor.*`, `tests/tst_AiTwin.cpp` |
+| `SYNC01` | Формат `project_twin.json` (2-слойное ядро + `IAiTwinDomainPack`, `aec_building_v1`, `door_swing_conflict`) | — | **Готово (`main`, `1c03e92`)** | `src/core/twin/AiBuildingIr.*`, `AiTwinDomainPack.*`, `AiAgentToolSchemas.cpp`, `AiToolAccessPolicy.cpp`, `AiAgentService.cpp`, `tests/tst_AiTwin.cpp` |
+| `SYNC02` | Граф зависимостей артефактов, семантический diff (включая `parameters`/`nodes`/`constraints`) и контроль устаревания (SHA-256) | `SYNC01` | **Готово (`main`, `1c03e92`)** | `src/core/twin/AiProjectTwinSync.*`, `AiTwinDomainPack.*`, `AiAgentToolSchemas.cpp`, `AiAgentService.cpp`, `tests/tst_AiTwin.cpp` |
+| `SYNC03` | Каскадное распространение правок через `AiDraftTransaction` / Plan Review (`propagate_project_changes`) | `SYNC02`, `F04` | **Готово (`main`, `062342c`)** | `src/core/twin/AiProjectTwinSync.*`, `src/core/AiAgentService.cpp`, `src/ui/AiChatSessionPane.cpp` |
+| `SYNC04` | Авто-инжект компактного дайджеста проекта в новые чаты прикреплённой папки | `SYNC01` | **Готово (`main`, `9640c9c`)** | `src/core/twin/AiProjectTwinSync.*`, `src/ui/AiChatSessionPane.cpp`, `tests/tst_AiDrawingUi.cpp` |
+| `SYNC05` | Универсальный движок 2D-компоновки + доменные проекторы (`Layer 1`, `aec_building_v1` и `mech_assembly_v1`) | `SYNC01–SYNC02` | **Готово (`main`, `0a68e5c`)** | `src/core/twin/AiLayout2dEngine.*`, `AiTwinDwgProjector.*`, `dwg_core/Builder/UniversalLayout2dRenderer.cs` |
+| `SYNC06` | Обратный мост `extract_twin_from_dwg` для существующих DWG | `SYNC02` | **Готово (`main`, `ffeaf00`)** | `dwg_core/Spatial/TwinDwgExtractor.cs`, `src/core/twin/AiTwinDwgExtractor.*`, `tests/tst_AiTwin.cpp` |
 
 ### Детализация `P6`
 *(Двухслойный технический контракт — универсальное ядро `AiProjectTwin` + подключаемые доменные пакеты `IAiTwinDomainPack`, первым из которых идёт `aec_building_v1` с заделом под `mech_assembly_v1`/`aero_v1` — зафиксирован в [BUILDING_IR_V1.md](../specs/BUILDING_IR_V1.md) и примере [`project_twin.example.json`](../../examples/house_2f_pilot/00_Brief/project_twin.example.json).)*
@@ -53,10 +53,10 @@
 
 | ID | Карточка | Зависимости | Статус | Затрагиваемые модули |
 |---|---|---|---|---|
-| `CADX01` | Универсальные 2D-инварианты в `DrawingQualityScorer` и предметные макросы CAD | — | **Готово (`main`, `1d3f899`)** | `dwg_core/Audit/DrawingQualityScorer.cs`, `src/core/AiDwgEngine.cpp`, `dwg_core/Builder/Macros/` |
-| `CADX02` | Генерация 2D-разрезов и фасадов по `project_twin.json` | `SYNC01`, `CADX01` | **Готово (`main`, `19f7f8f`)** | `dwg_core/Builder/Macros/`, `src/core/twin/AiTwinDwgProjector.*`, `src/core/AiDwgEngine.cpp` |
-| `CADX03` | Параметрическая библиотека типовых CAD-блоков (ГОСТ / ISO / ASME) | `GLOB03` | **Готово (`main`, `1be4988`)** | `dwg_core/Builder/ParametricSymbolEngine.cs`, `src/core/intl/AiSymbolTemplateCatalog.*` |
-| `CADX04` | Интерактивный редактор/аннотатор чертежей в GUI (`AiDrawingMarkupDialog`) | `UI01–UI02` | **Готово (`main`, `19f7f8f`)** | `src/ui/AiDrawingMarkupCanvas.*`, `src/ui/AiDrawingMarkupDialog.*`, `src/ui/AiDrawingMarkupModel.*` |
+| `CADX01` | Универсальные 2D-инварианты в `DrawingQualityScorer` и предметные макросы CAD | — | **Готово (`main`, `57907ab`)** | `dwg_core/Audit/DrawingQualityScorer.cs`, `src/core/AiDwgEngine.cpp`, `dwg_core/Builder/Macros/` |
+| `CADX02` | Генерация 2D-разрезов и фасадов по `project_twin.json` | `SYNC01`, `CADX01` | **Готово (`main`, `6bb8cd0`)** | `dwg_core/Builder/Macros/`, `src/core/twin/AiTwinDwgProjector.*`, `src/core/AiDwgEngine.cpp` |
+| `CADX03` | Параметрическая библиотека типовых CAD-блоков (ГОСТ / ISO / ASME) | `GLOB03` | **Готово (`main`, `2fe4880`)** | `dwg_core/Builder/ParametricSymbolEngine.cs`, `src/core/intl/AiSymbolTemplateCatalog.*` |
+| `CADX04` | Интерактивный редактор/аннотатор чертежей в GUI (`AiDrawingMarkupDialog`) | `UI01–UI02` | **Готово (`main`, `6bb8cd0`)** | `src/ui/AiDrawingMarkupCanvas.*`, `src/ui/AiDrawingMarkupDialog.*`, `src/ui/AiDrawingMarkupModel.*` |
 
 ### Детализация `P7`
 - **`CADX01`:** добавить в JS API `cad_script` предметные примитивы уровня BIM-в-2D:
@@ -73,10 +73,10 @@
 
 | ID | Карточка | Зависимости | Статус | Затрагиваемые модули |
 |---|---|---|---|---|
-| `BIM3D01` | Нативный генератор 3D IFC4 (`IfcBuilder`) из `project_twin.json` | `SYNC01`, `ENG01–04` | **Готово (`main`, `8853cc0`)** | `src/core/AiBimEngine.*`, `src/core/engineering/AiIfcBuilder.*` |
-| `BIM3D02` | Авто-нарезка 2D DWG-планов, разрезов и фасадов из 3D IFC | `BIM3D01`, `CADX01` | **Готово (`main`, `8853cc0`)** | `src/core/engineering/AiIfc2dSlicer.*`, `src/core/AiBimEngine.*` |
-| `BIM3D03` | Встроенный 3D-просмотрщик IFC и мульти-ракурсный Vision-рендер для агента | `BIM3D01` | **Готово (`main`, `15cd1ae`)** | `src/ui/AiIfc3dViewerWidget.*`, `src/core/engineering/AiIfc3dSceneRenderer.*` |
-| `BIM3D04` | Мост машиностроительного 3D (STEP/IGES через OpenCASCADE / FreeCAD headless CLI) | `GLOB03`, `SYNC05-MECH` | **Готово (`main`, `ba1afeb`)** | `src/core/AiCadOfficeEngine.*`, `tests/tst_AiEng.cpp` |
+| `BIM3D01` | Нативный генератор 3D IFC4 (`IfcBuilder`) из `project_twin.json` | `SYNC01`, `ENG01–04` | **Готово (`main`, `33bfadb`)** | `src/core/AiBimEngine.*`, `src/core/engineering/AiIfcBuilder.*` |
+| `BIM3D02` | Авто-нарезка 2D DWG-планов, разрезов и фасадов из 3D IFC | `BIM3D01`, `CADX01` | **Готово (`main`, `33bfadb`)** | `src/core/engineering/AiIfc2dSlicer.*`, `src/core/AiBimEngine.*` |
+| `BIM3D03` | Встроенный 3D-просмотрщик IFC и мульти-ракурсный Vision-рендер для агента | `BIM3D01` | **Готово (`main`, `917bf06`)** | `src/ui/AiIfc3dViewerWidget.*`, `src/core/engineering/AiIfc3dSceneRenderer.*` |
+| `BIM3D04` | Мост машиностроительного 3D (STEP/IGES через OpenCASCADE / FreeCAD headless CLI) | `GLOB03`, `SYNC05-MECH` | **Готово (`main`, `7c95187`)** | `src/core/AiCadOfficeEngine.*`, `tests/tst_AiEng.cpp` |
 
 ### Детализация `P8`
 - **`BIM3D01` (`IfcBuilder`):** расширить существующий read-only парсер `AiBimEngine` модулем генерации валидного STEP Physical File (`IFC4`) **на чистом C++20 без тяжёлых внешних 3D-библиотек** (см. ограничение в [BUILDING_IR_V1.md](../specs/BUILDING_IR_V1.md)): `IfcProject → IfcSite → IfcBuilding → IfcBuildingStorey`, стены (`IfcWallStandardCase`/`IfcWall`), перекрытия (`IfcSlab`), проёмы с вырезами (`IfcOpeningElement` + `IfcRelVoidsElement`), окна/двери (`IfcWindow`/`IfcDoor`), лестницы (`IfcStair`), крыша (`IfcRoof`), зоны (`IfcSpace`) и базовые инженерные трассы (`IfcFlowSegment`). Результат сразу проходит встроенную входную проверку `audit_ifc_model` и 3D-коллизии `AiSpatialClashEngine`!
@@ -90,9 +90,9 @@
 
 | ID | Карточка | Зависимости | Статус | Затрагиваемые модули |
 |---|---|---|---|---|
-| `ORCH01` | Расширение детерминированных расчётчиков (теплотехника, КР-прикидки, гидравлика ОВ/ВК) | `ENG05`, `ENG09` | **Готово (`main`, `081b6c4`)** | `src/core/engineering/AiCalcRegistry.*`, `AiAgentToolSchemas.cpp`, `tests/tst_AiEng.cpp` |
-| `ORCH02` | Режим «Проектная команда»: оркестратор ГИП + изолированные агенты дисциплин | `SYNC01–04`, `AG11` | **Готово (`main`, `918a0fd`)** | `src/core/runtime/AiSpecialistDelegator.*`, `src/ui/AiChatSessionPane.*`, `tests/tst_AiAgentRuntime.cpp` |
-| `ORCH03` | Сквозной эталонный бенчмарк `BENCH_HOUSE` («Вертикальный срез двухэтажного дома») | `ORCH02`, `BENCH03` | **Готово (`main`, `03450f5`)** | `src/core/AiEvalEngine.cpp`, `examples/house_2f_pilot/`, `tests/tst_AiCore.cpp` |
+| `ORCH01` | Расширение детерминированных расчётчиков (теплотехника, КР-прикидки, гидравлика ОВ/ВК) | `ENG05`, `ENG09` | **Готово (`main`, `2ffd7d2`)** | `src/core/engineering/AiCalcRegistry.*`, `AiAgentToolSchemas.cpp`, `tests/tst_AiEng.cpp` |
+| `ORCH02` | Режим «Проектная команда»: оркестратор ГИП + изолированные агенты дисциплин | `SYNC01–04`, `AG11` | **Готово (`main`, `323d81b`)** | `src/core/runtime/AiSpecialistDelegator.*`, `src/ui/AiChatSessionPane.*`, `tests/tst_AiAgentRuntime.cpp` |
+| `ORCH03` | Сквозной эталонный бенчмарк `BENCH_HOUSE` («Вертикальный срез двухэтажного дома») | `ORCH02`, `BENCH03` | **Готово (`main`, `148ca63`)** | `src/core/AiEvalEngine.cpp`, `examples/house_2f_pilot/`, `tests/tst_AiCore.cpp` |
 
 ### Детализация `P9`
 - **`ORCH01`:** детерминированные расчёты в `AiCalcRegistry`: расчёт теплопотерь ограждений и мощности радиаторов, расчёт нагрузок и падения напряжения ЭОМ по группам, гидравлический подбор диаметров трубопроводов и **предварительный** инженерный подбор балок/стропил/фундамента с явной маркировкой границ применимости *(«предварительный подбор; требует проверки сертифицированным конструктором/МКЭ»)* и ссылкой на использованный норматив.

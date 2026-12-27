@@ -6,7 +6,7 @@
 
 TEMPLATE = subdirs
 
-SUBDIRS += core cli ui app tests wave3_tests sdk_tests llm_transport_tests pdf_excel_tests scan_cad_tests wave4_tests workbench_tests
+SUBDIRS += core cli ui app tests wave3_tests sdk_tests llm_transport_tests pdf_excel_tests scan_cad_tests wave4_tests v101_tests workbench_tests
 
 core.file        = src/core/AiCore.pro
 cli.file         = cli/AiCoreCheck.pro
@@ -19,6 +19,7 @@ llm_transport_tests.file = tests/AiCoreLlmTransportTests.pro
 pdf_excel_tests.file = tests/AiCorePdfExcelTests.pro
 scan_cad_tests.file = tests/AiCoreScanCadTests.pro
 wave4_tests.file = tests/AiCoreWave4Tests.pro
+v101_tests.file = tests/AiCoreV101Tests.pro
 workbench_tests.file = tests/AiCoreWorkbenchTests.pro
 
 cli.depends         = core
@@ -31,4 +32,5 @@ llm_transport_tests.depends = core
 pdf_excel_tests.depends = core
 scan_cad_tests.depends = core
 wave4_tests.depends = core ui cli
+v101_tests.depends = core ui cli
 workbench_tests.depends = core ui

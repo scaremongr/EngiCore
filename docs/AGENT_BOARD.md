@@ -7,26 +7,26 @@
 | Поток | Ветка и папка | Назначение | Статус |
 | --- | --- | --- | --- |
 | Основной (координатор) | `main` | Приёмка PR, интеграция общих контрактов (`CMakeLists.txt`, `*.pri`, `tst_AiCore.cpp`), общий план ([NEXT_GENERATION.md](roadmap/NEXT_GENERATION.md), [FUTURE_3D_BIM_SYNC.md](roadmap/FUTURE_3D_BIM_SYNC.md)). | Активен |
-| P1 · Agent UI | `main` (слито `origin/feat/p1-agent-ui`, `c8f0fb7`) | Карточки `UI01–UI03` (`AiStandaloneMainWindow`, `AiWorkspaceExplorer`, `AiCliSubscriptionBackend`, `AiChatSessionPane`, `tst_AiDrawingUi`). | **Готово (`main`)** *(проверено `-Mode All`)* |
-| P2 · Plot-PDF | `main` (`43b64bd`) | Карточки `PLOT01–PLOT04`: чтение `PlotSettings` в `dwg_core`, постраничный экспорт PDF и сшивка альбомов с закладками. | **Готово (`main`)** |
-| P3 · Global Core | `main` (`9f70259`) | Карточки `GLOB01–GLOB05`: слоёный системный промпт, фильтрация инструментов под стандарт/хост, ISO 5457 / ASME Y14 в `dwg_core`, интеграция `VProject`. | **Готово (`main`)** |
-| P4 · CAD Benchmarks | `main` (`ef9fc1e`) | Карточки `BENCH01–BENCH04`: сложные многовидовые/многолистовые CAD-тесты, пресет `cad_hard`, трейс-оптимизация. | **Готово (`main`)** |
-| P5 · GitHub Ops | `main` (`27c70dd`) | Карточки `OPS01–OPS02`: Windows + Linux CI (`verify.ps1`, push на `main`/`feat/**`/`goal/**`), PR-шаблон, регламент агентов и `/goal`. | **Готово (`main`)** |
-| P6 · Building IR & Sync | `main` (`ef9fc1e`) | Карточки `SYNC01–SYNC06`: 2-слойный Twin, `AiLayout2dEngine`, проекторы `aec_building_v1` и `mech_assembly_v1`, `extract_twin_from_dwg`, `propagate_project_changes`, дайджест в чате. | **Готово (`main`)** |
-| P7 · Next-Gen 2D CAD | `main` (`84e301d`) | Карточки `CADX01–CADX04`: 2D-инварианты `DrawingQualityScorer`, проектор разрезов/фасадов, каталог блоков ГОСТ/ISO/ASME, полировка GUI-редактора. | **Готово (`main`)** |
-| P8 · 3D OpenBIM | `main` (`ef9fc1e`) | Карточки `BIM3D01–BIM3D04`: чистый C++20 `IfcBuilder` (IFC4), 2D-слайсер (`IFC → DWG`), Vision-рендер, `AiIfc3dViewerWidget` и опциональный STEP/IGES CLI-адаптер. | **Готово (`main`)** |
-| P9 & Wave 2 `/goal` | `main` (слито `ef9fc1e`) | Волна 2 полностью закрыта: `PORT01` (.NET 8/net48 + SkiaSharp + Linux CI), `UI04-3D-TWIN`, `PILOT-E2E`, `SYNC05-MECH`, `ORCH01`, `ORCH02`, `BENCH01–03`, `ORCH03`, `BIM3D04` (см. [AUTONOMOUS_GOAL_PLAYBOOK.md](AUTONOMOUS_GOAL_PLAYBOOK.md)). | **Готово (`main`)** |
+| P1 · Agent UI | `main` (слито `origin/feat/p1-agent-ui`, `a2dfaf0`) | Карточки `UI01–UI03` (`AiStandaloneMainWindow`, `AiWorkspaceExplorer`, `AiCliSubscriptionBackend`, `AiChatSessionPane`, `tst_AiDrawingUi`). | **Готово (`main`)** *(проверено `-Mode All`)* |
+| P2 · Plot-PDF | `main` (`3f58583`) | Карточки `PLOT01–PLOT04`: чтение `PlotSettings` в `dwg_core`, постраничный экспорт PDF и сшивка альбомов с закладками. | **Готово (`main`)** |
+| P3 · Global Core | `main` (`75ab535`) | Карточки `GLOB01–GLOB05`: слоёный системный промпт, фильтрация инструментов под стандарт/хост, ISO 5457 / ASME Y14 в `dwg_core`, интеграция `VProject`. | **Готово (`main`)** |
+| P4 · CAD Benchmarks | `main` (`1c0cee4`) | Карточки `BENCH01–BENCH04`: сложные многовидовые/многолистовые CAD-тесты, пресет `cad_hard`, трейс-оптимизация. | **Готово (`main`)** |
+| P5 · GitHub Ops | `main` (`f36ee6a`) | Карточки `OPS01–OPS02`: Windows + Linux CI (`verify.ps1`, push на `main`/`feat/**`/`goal/**`), PR-шаблон, регламент агентов и `/goal`. | **Готово (`main`)** |
+| P6 · Building IR & Sync | `main` (`1c0cee4`) | Карточки `SYNC01–SYNC06`: 2-слойный Twin, `AiLayout2dEngine`, проекторы `aec_building_v1` и `mech_assembly_v1`, `extract_twin_from_dwg`, `propagate_project_changes`, дайджест в чате. | **Готово (`main`)** |
+| P7 · Next-Gen 2D CAD | `main` (`5645d7d`) | Карточки `CADX01–CADX04`: 2D-инварианты `DrawingQualityScorer`, проектор разрезов/фасадов, каталог блоков ГОСТ/ISO/ASME, полировка GUI-редактора. | **Готово (`main`)** |
+| P8 · 3D OpenBIM | `main` (`1c0cee4`) | Карточки `BIM3D01–BIM3D04`: чистый C++20 `IfcBuilder` (IFC4), 2D-слайсер (`IFC → DWG`), Vision-рендер, `AiIfc3dViewerWidget` и опциональный STEP/IGES CLI-адаптер. | **Готово (`main`)** |
+| P9 & Wave 2 `/goal` | `main` (слито `1c0cee4`) | Волна 2 полностью закрыта: `PORT01` (.NET 8/net48 + SkiaSharp + Linux CI), `UI04-3D-TWIN`, `PILOT-E2E`, `SYNC05-MECH`, `ORCH01`, `ORCH02`, `BENCH01–03`, `ORCH03`, `BIM3D04` (см. [AUTONOMOUS_GOAL_PLAYBOOK.md](AUTONOMOUS_GOAL_PLAYBOOK.md)). | **Готово (`main`)** |
 | *Архив:* CAD / Planning | `feature/cad`, `docs/platform-roadmap` | Завершены и влиты в `main`. | Завершён |
 
 ### Волна 3 · Universal ACI: закрыта
 
-Все карточки `W3-01–W3-18` выполнены и находятся в `main` (`5191d88`). Журнал: [GOAL_WAVE3_UNIVERSAL_ACI.md](GOAL_WAVE3_UNIVERSAL_ACI.md).
+Все карточки `W3-01–W3-18` выполнены и находятся в `main` (`1418a72`). Журнал: [GOAL_WAVE3_UNIVERSAL_ACI.md](GOAL_WAVE3_UNIVERSAL_ACI.md).
 
 Итог: единый `AiAgentRunner`, MCP-сервер `AiCoreCheck --mcp`, сессии `DwgEditSession`, привязки по осям и `#HANDLE`, `AiEngineeringSolver`, универсальная сверка и Project Twin, булевы операции 3D, проверка на Linux.
 
 ### Волна 4: закрыта
 
-Все шесть потоков влиты в `main`, интеграционные правки в `8d292a3`.
+Все шесть потоков влиты в `main`, интеграционные правки в `14640e8`.
 
 | Поток | Ветка | Результат | Журнал |
 | --- | --- | --- | --- |

@@ -2,8 +2,8 @@
 # AiCoreCheck - Standalone Headless CLI Verification Tool (ZERO QtWidgets)
 # =============================================================================
 
-QT += core network sql xml pdf
-QT -= gui widgets
+QT += core gui network sql xml pdf
+QT -= widgets
 
 TARGET = AiCoreCheck
 TEMPLATE = app

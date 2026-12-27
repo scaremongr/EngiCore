@@ -882,7 +882,9 @@ AiDrawingDiffOverlay AiDrawingDiffOverlay::fromDiffJson(const QJsonObject &diffR
     ov.layoutName = diffResultObj.value(QStringLiteral("layout_new")).toString();
     if (ov.layoutName.isEmpty()) ov.layoutName = scene.layoutName;
     ov.diffImagePath = diffResultObj.value(QStringLiteral("diff_image_path")).toString();
-    ov.identical = diffResultObj.value(QStringLiteral("identical")).toBool(true);
+    ov.identical = diffResultObj.contains(QStringLiteral("identical"))
+        ? diffResultObj.value(QStringLiteral("identical")).toBool(false)
+        : diffResultObj.value(QStringLiteral("total_changes")).toInt(1) == 0;
     ov.addedCount = diffResultObj.value(QStringLiteral("added_count")).toInt(0);
     ov.deletedCount = diffResultObj.value(QStringLiteral("deleted_count")).toInt(0);
     ov.movedCount = diffResultObj.value(QStringLiteral("moved_count")).toInt(0);

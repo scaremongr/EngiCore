@@ -14,6 +14,7 @@
 #include "AiDomainGuide.h"
 #include "AiDrawingMarkupDialog.h"
 #include "AiDwgEngine.h"
+#include "AiFileBoundaryPolicy.h"
 #include "AiEvalDialog.h"
 #include "AiHostBridge.h"
 #include "AiIfc3dViewerWidget.h"
@@ -1236,13 +1237,96 @@ void AiChatSessionPane::snapshotLocalToolPathsBeforeWrite(const QString &toolNam
         mService->isReadOnlyToolCall(toolName, args)) {
         return;
     }
-    for (const char *k : {"output_path", "file_path", "path", "target_path", "dest_path"}) {
+    QList<AiFileBoundaryPathEntry> reads, writes;
+    AiFileBoundaryPolicy::extractToolPaths(toolName, args, reads, writes);
+    // Files that tools may edit in place.
+    for (const char *k : {"file_path", "path", "dest_path", "twin_path"}) {
         const QString raw = args.value(QLatin1String(k)).toString().trimmed();
-        if (raw.isEmpty()) continue;
-        const QString resolved = resolveLocalToolFilePath(raw);
+        if (!raw.isEmpty()) writes.append(AiFileBoundaryPathEntry{QLatin1String(k), raw, false});
+    }
+    // Engines put files without an explicit path next to the source or into the shared temp folder.
+    mLastTurnFileJournal.rememberExistingEntries(AiCadOfficeEngine::defaultTempDir());
+    for (const AiFileBoundaryPathEntry &e : std::as_const(reads)) {
+        const QString resolved = resolveLocalToolFilePath(e.rawPath);
         if (!resolved.isEmpty()) {
+            mLastTurnFileJournal.rememberExistingEntries(QFileInfo(resolved).absolutePath());
+        }
+    }
+    constexpr qint64 kMaxInPlaceBackupBytes = 256LL * 1024 * 1024; // a point cloud is an input, not a document
+    for (const AiFileBoundaryPathEntry &e : std::as_const(writes)) {
+        const QString resolved = resolveLocalToolFilePath(e.rawPath);
+        if (resolved.isEmpty()) continue;
+        const QFileInfo fi(resolved);
+        if (fi.isDir() || e.fieldPath.endsWith(QLatin1String("output_dir"))) {
+            if (e.isWrite) mLastTurnFileJournal.snapshotDirectoryBeforeWrite(resolved, toolName);
+            continue;
+        }
+        mLastTurnFileJournal.rememberExistingEntries(fi.absolutePath());
+        if (e.isWrite || fi.size() <= kMaxInPlaceBackupBytes) {
             mLastTurnFileJournal.snapshotBeforeWrite(resolved, toolName);
         }
+    }
+}
+
+QJsonObject AiChatSessionPane::declinedToolResult()
+{
+    return QJsonObject{
+        {QStringLiteral("ok"), false},
+        {QStringLiteral("denied"), true},
+        {QStringLiteral("denial_code"), QStringLiteral("user_declined")},
+        {QStringLiteral("error"), QStringLiteral("User declined this action. Nothing was changed. Do not repeat it; "
+                                                 "ask what to do instead.")}};
+}
+
+bool AiChatSessionPane::confirmToolCall(const QString &toolName, const QJsonObject &args, const QString &why)
+{
+    if (!mActiveScheduleRunId.isEmpty()) return false; // nobody is there to answer
+    // Long texts are shortened in the question and shown in full under "details".
+    QStringList lines;
+    for (auto it = args.constBegin(); it != args.constEnd(); ++it) {
+        QString v = it.value().isString()
+            ? it.value().toString()
+            : QString::fromUtf8(QJsonDocument(QJsonArray{it.value()}).toJson(QJsonDocument::Compact)).mid(1).chopped(1);
+        if (v.size() > 600) v = v.left(600) + QStringLiteral(" …");
+        lines << QStringLiteral("%1: %2").arg(it.key(), v);
+    }
+    const QString target = formatToolTarget(toolName, args, QJsonObject());
+    const QPointer<AiChatSessionPane> alive(this);
+    QPointer<QMessageBox> box = new QMessageBox(
+        QMessageBox::Question, tr("Подтверждение действия ИИ"),
+        tr("ИИ-инженер запрашивает выполнение действия:\n\nОперация: %1\nОбъект: %2\n\nВыполнить?")
+            .arg(friendlyToolName(toolName), target.isEmpty() ? tr("—") : target),
+        QMessageBox::Yes | QMessageBox::No, this);
+    box->setTextFormat(Qt::PlainText);
+    box->setDefaultButton(QMessageBox::No);
+    box->setInformativeText((why.isEmpty() ? QString() : why + QStringLiteral("\n\n")) +
+                            lines.join(QLatin1Char('\n')).left(2400));
+    box->setDetailedText(QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Indented)));
+    const bool yes = box->exec() == QMessageBox::Yes;
+    if (box) delete box.data();
+    return yes && alive;
+}
+
+void AiChatSessionPane::trackPrivacyContext(const QString &toolName, const QJsonObject &args, const QJsonObject &result)
+{
+    QList<int> pids = AiPrivacyShield::extractProjectIdsFromJson(args);
+    pids += AiPrivacyShield::extractProjectIdsFromJson(result);
+    const QList<int> plots = AiPrivacyShield::extractPlotIdsFromJson(args) + AiPrivacyShield::extractPlotIdsFromJson(result);
+    if (!plots.isEmpty()) pids += AiHostRegistry::host()->resolveProjectIdsFromDocuments(plots);
+    // Catch run_readonly_sql queries directly targeting v_project rows of confidential projects
+    if (toolName == QLatin1String("run_readonly_sql") && !mPrivacyConfig.confidentialProjectIds.isEmpty() &&
+        args.value(QLatin1String("sql")).toString().contains(QLatin1String("v_project"), Qt::CaseInsensitive)) {
+        const QJsonArray rows = result.value(QLatin1String("result")).toObject().value(QLatin1String("rows")).toArray();
+        for (const QJsonValue &rv : rows) {
+            const int rid = rv.toObject().value(QLatin1String("id")).toInt(0);
+            if (mPrivacyConfig.confidentialProjectIds.contains(rid)) pids.append(rid);
+        }
+    }
+    for (int pid : std::as_const(pids)) {
+        if (pid > 0) mSessionInvolvedProjectIds.insert(pid);
+    }
+    if (AiPrivacyShield::containsConfidentialFlag(result)) {
+        mSessionHasConfidentialRecord = true;
     }
 }
 
@@ -1257,11 +1341,19 @@ void AiChatSessionPane::recordTouchedLocalToolPathsAfterWrite(const QString &too
     const QJsonObject rSub = result.value(QStringLiteral("result")).isObject()
         ? result.value(QStringLiteral("result")).toObject()
         : result;
-    for (const char *k : {"output_path", "file_path", "path", "written_path"}) {
-        const QString p1 = resolveLocalToolFilePath(rSub.value(QLatin1String(k)).toString());
-        if (!p1.isEmpty()) mLastTurnFileJournal.recordTouchedPath(p1, toolName);
-        const QString p2 = resolveLocalToolFilePath(args.value(QLatin1String(k)).toString());
-        if (!p2.isEmpty()) mLastTurnFileJournal.recordTouchedPath(p2, toolName);
+    QList<AiFileBoundaryPathEntry> writes;
+    for (const QJsonObject &o : {rSub, args}) {
+        QList<AiFileBoundaryPathEntry> readsHere, writesHere;
+        AiFileBoundaryPolicy::extractToolPaths(toolName, o, readsHere, writesHere);
+        writes += writesHere;
+        for (const char *k : {"file_path", "path", "written_path"}) {
+            const QString raw = o.value(QLatin1String(k)).toString();
+            if (!raw.isEmpty()) writes.append(AiFileBoundaryPathEntry{QLatin1String(k), raw, true});
+        }
+    }
+    for (const AiFileBoundaryPathEntry &e : std::as_const(writes)) {
+        const QString resolved = resolveLocalToolFilePath(e.rawPath);
+        if (!resolved.isEmpty()) mLastTurnFileJournal.recordTouchedPath(resolved, toolName);
     }
 }
 
@@ -1516,14 +1608,30 @@ void AiChatSessionPane::sendChatCompletionRequest()
             rDeps.toolInterceptorOnlyForWrites = true;
             rDeps.toolInterceptor = [selfGuard](const QString &toolName,
                                                 const QJsonObject &normArgs,
-                                                const AiRunContext &) -> AiToolInterceptOutcome {
+                                                const AiRunContext &rc) -> AiToolInterceptOutcome {
                 AiToolInterceptOutcome out; // pass-through (handled=false)
-                if (selfGuard) {
-                    selfGuard->snapshotLocalToolPathsBeforeWrite(toolName, normArgs);
+                if (!selfGuard) return out;
+                if (selfGuard->mExecutionMode == AiExecutionMode::AskBeforeWrite &&
+                    !selfGuard->mService->isReadOnlyToolCall(toolName, normArgs) &&
+                    selfGuard->mService->evaluateToolAccess(toolName, normArgs, rc.accessContext).allowed) {
+                    const bool approved = selfGuard->confirmToolCall(toolName, normArgs);
+                    if (!approved) {
+                        out.handled = true;
+                        out.syntheticResult = declinedToolResult();
+                        return out;
+                    }
                 }
+                selfGuard->snapshotLocalToolPathsBeforeWrite(toolName, normArgs);
                 return out;
             };
         }
+        rDeps.delegatedToolObserver = [selfGuard](const QString &toolName, const QJsonObject &args, const QJsonObject &res) {
+            if (!selfGuard) return;
+            selfGuard->trackPrivacyContext(toolName, args, res);
+            if (res.value(QStringLiteral("ok")).toBool(false)) {
+                selfGuard->recordTouchedLocalToolPathsAfterWrite(toolName, args, res);
+            }
+        };
 
         mActiveCoreRunner = std::make_shared<AiAgentRunner>(runCtx, rCfg, rDeps);
         std::weak_ptr<void> weakLife(mRunnerObserverLifetime);
@@ -1698,6 +1806,8 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 }
             } else if (ev.kind == QLatin1String("tool_executed")) {
                 const QString tName = ev.payload.value(QStringLiteral("tool")).toString();
+                selfGuard->trackPrivacyContext(tName, ev.payload.value(QStringLiteral("args")).toObject(),
+                                               ev.payload.value(QStringLiteral("result")).toObject());
                 selfGuard->setBusyPhase(tr("Инструмент: %1…").arg(friendlyToolName(tName)));
                 if (selfGuard->mActiveCoreRunner) {
                     selfGuard->mTurnVerificationLedger = selfGuard->mActiveCoreRunner->verificationLedger();
@@ -2717,6 +2827,10 @@ void AiChatSessionPane::runNextPendingToolCall()
                 finishSingleToolCall(tc, prepErrEnv, false, false);
                 return;
             }
+            if (!confirmToolCall(tc.name, accessDec.normalizedArgs, autocadScriptWarning())) {
+                finishSingleToolCall(tc, declinedToolResult(), false, false);
+                return;
+            }
             if (!mAttachedLocalFolders.isEmpty()) {
                 mWorkspaceOverlay.rewriteReadArgs(tc.name, localArgs);
             }
@@ -2803,16 +2917,8 @@ void AiChatSessionPane::runNextPendingToolCall()
     }
 
     if (mExecutionMode == AiExecutionMode::AskBeforeWrite) {
-        const QString prettyArgs = QString::fromUtf8(QJsonDocument(accessDec.normalizedArgs).toJson(QJsonDocument::Indented));
-        const auto ans = QMessageBox::question(
-            this,
-            tr("Подтверждение действия ИИ"),
-            tr("ИИ-инженер запрашивает выполнение действия:\n\nОперация: %1\nОбъект: %2\nПараметры:\n%3\n\nВыполнить?")
-                .arg(friendlyToolName(tc.name), preTarget.isEmpty() ? tr("—") : preTarget, prettyArgs),
-            QMessageBox::Yes | QMessageBox::No,
-            QMessageBox::No);
-        if (ans != QMessageBox::Yes) {
-            finishSingleToolCall(tc, QJsonObject{{"ok", false}, {"error", "User declined this action."}}, false, false);
+        if (!confirmToolCall(tc.name, accessDec.normalizedArgs)) {
+            finishSingleToolCall(tc, declinedToolResult(), false, false);
             return;
         }
         if (heavy) {

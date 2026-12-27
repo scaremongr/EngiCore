@@ -195,6 +195,15 @@ void extractPathsFromObjectRecursive(const QString &toolName,
                                           itemObj.value(pKey).toString(), false);
                     }
                 }
+                // Names inside a package are relative; an absolute path or ".." would be a write elsewhere.
+                for (const char *tk : {"target_path", "relative_path"}) {
+                    const QString tKey = QLatin1String(tk);
+                    const QString target = QDir::fromNativeSeparators(itemObj.value(tKey).toString().trimmed());
+                    if (QDir::isAbsolutePath(target) || target.contains(QLatin1Char(':')) ||
+                        target.split(QLatin1Char('/')).contains(QStringLiteral(".."))) {
+                        addPathIfNonEmpty(writesOut, itemPrefix + QLatin1Char('.') + tKey, target, true);
+                    }
+                }
             }
         }
     }

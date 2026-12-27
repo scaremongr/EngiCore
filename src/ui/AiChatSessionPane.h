@@ -67,6 +67,7 @@ class AICOREUI_EXPORT AiChatSessionPane : public QWidget
 {
     Q_OBJECT
     friend class tst_AiDrawingUi;
+    friend class tst_AiStabilization101;
 public:
     explicit AiChatSessionPane(AiAgentService *service,
                                AiBridgeServer *bridge,
@@ -443,6 +444,12 @@ private:
                                                  int msgCountSnapshot);
     void beginAutonomousTurnFileRollbackJournal();
     void snapshotLocalToolPathsBeforeWrite(const QString &toolName, const QJsonObject &args);
+    /// Asks the user to approve one tool call. Unattended (scheduled) runs are never approved.
+    bool confirmToolCall(const QString &toolName, const QJsonObject &args, const QString &why = QString());
+    static QJsonObject declinedToolResult();
+    static QString autocadScriptWarning();
+    /// Remembers projects and confidentiality marks met in a tool call for the outbound data policy.
+    void trackPrivacyContext(const QString &toolName, const QJsonObject &args, const QJsonObject &result);
     void recordTouchedLocalToolPathsAfterWrite(const QString &toolName,
                                                const QJsonObject &args,
                                                const QJsonObject &result);

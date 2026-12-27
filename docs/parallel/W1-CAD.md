@@ -4,16 +4,16 @@
 
 - Ветка: `feat/w1-cad`
 - Рабочее дерево: `C:\2_WORK\AiCore-W1-CAD`
-- Базовый коммит `main`: `9d8553d705182c8f665d389f15b38a6feaca6bc8` (`9d8553d`)
+- Базовый коммит `main`: `3c2200c9b28055d12006a07b97471d26d9166ad3` (`3c2200c`)
 - Основной репозиторий `C:\2_WORK\AiCore`, `AiCore-CAD`, `AiCore-audit-58f4252` (только чтение) и `VProject` не изменялись.
 - Пакеты: `CAD-01`, `CAD-02`, `CAD-03`.
 - Статус: **готово к независимой приёмке**.
 
 ## Коммиты реализации
 
-- `4846479` — `CAD-01: verify saved DWG readback, reject critical writer warnings, atomic replace`
-- `bb72373` — `CAD-02: exact 2D and OCS rotation for Ellipse, Arc, Circle, LwPolyline, and MText`
-- `55a418d` — `CAD-03: exact Arc/Circle clip_to_polygon and explicit clip_mode center separation`
+- `689c48c` — `CAD-01: verify saved DWG readback, reject critical writer warnings, atomic replace`
+- `be9d3d8` — `CAD-02: exact 2D and OCS rotation for Ellipse, Arc, Circle, LwPolyline, and MText`
+- `3b3992f` — `CAD-03: exact Arc/Circle clip_to_polygon and explicit clip_mode center separation`
 
 ## Изменённые файлы
 
@@ -36,8 +36,8 @@
 
 ### CAD-02 · Повороты (5 типов × 13 углов + OCS)
 
-- **До (`9d8553d`):** `41/65 OK` (`Ellipse: 1/13` — 9 `GEOMETRY`, 3 `LOST`; `Arc: 1/13` — 12 `ARC_ANGLES`, т.к. ACadSharp `Arc.ApplyTransform` вычитает угол вместо прибавления; `Circle: 13/13`, `Line: 13/13`, `Bulge: 13/13`). Также на наклонной нормали `(0.6,0,0.8)` ACadSharp искажал `Circle.Radius` (`12 → 4.32`), вершины `LwPolyline` и не поворачивал `MText.AlignmentPoint`.
-- **После (`bb72373` / `55a418d`):**
+- **До (`3c2200c`):** `41/65 OK` (`Ellipse: 1/13` — 9 `GEOMETRY`, 3 `LOST`; `Arc: 1/13` — 12 `ARC_ANGLES`, т.к. ACadSharp `Arc.ApplyTransform` вычитает угол вместо прибавления; `Circle: 13/13`, `Line: 13/13`, `Bulge: 13/13`). Также на наклонной нормали `(0.6,0,0.8)` ACadSharp искажал `Circle.Radius` (`12 → 4.32`), вершины `LwPolyline` и не поворачивал `MText.AlignmentPoint`.
+- **После (`be9d3d8` / `3b3992f`):**
   - Прямой прогон `AiDwgCore.exe`: **`65/65 OK`**.
   - Публичный `AiAgentService::executeTool("modify_dwg_geometry")` через `AiCore.dll`: **`65/65 OK`** (`save_verified=true`).
   - Копия эталона `audit/samples/Ellipse.dwg` (+90°): `ok=true, save_verified=true, src_unchanged=true`, `C=(-20,30,0), axis=(7.35e-16,12,0), ratio=0.4, normal=(0,0,1)`.
@@ -46,8 +46,8 @@
 
 ### CAD-03 · Отсечение `clip_to_polygon`
 
-- **До (`9d8553d`):** из 112 вызовов `file=90, noop=18, rejected=4, src_unchanged=112/112`. Для `Arc` и `Circle` `(30,20), R=12` с границей `x≤27` оба объекта молча удалялись (`after_cnt=0`), для `Ellipse` и `Poly3D` возвращался тихий `noop=true`.
-- **После (`55a418d`):**
+- **До (`3c2200c`):** из 112 вызовов `file=90, noop=18, rejected=4, src_unchanged=112/112`. Для `Arc` и `Circle` `(30,20), R=12` с границей `x≤27` оба объекта молча удалялись (`after_cnt=0`), для `Ellipse` и `Poly3D` возвращался тихий `noop=true`.
+- **После (`3b3992f`):**
   - Прямой прогон и публичный `modify_dwg_geometry` (`AiCore.dll`): **`total=112, file=90, noop=16, rejected=6, src_unchanged=112/112`**, **`0` дефектов**.
   - `Circle` `(30,20), R=12`, `x≤27`, `inside` → 1 `Arc`: `104.477512°…255.522488°` (`1.823477…4.459709 рад`), `R=12`, `N=+Z`.
   - `Arc` `(30,20), R=12, 0…180°`, `x≤27`, `inside` → 1 `Arc`: `104.477512°…180°` (`1.823477…3.141593 рад`), `R=12`, `N=+Z`.
@@ -58,7 +58,7 @@
 
 ## Команды и итоги проверок
 
-1. Полный прогон `verify.ps1 -Mode All` на `55a418d` (с `$env:_CL_='/MP2'` и `-PackageSource "$env:USERPROFILE\.nuget\packages"`):
+1. Полный прогон `verify.ps1 -Mode All` на `3b3992f` (с `$env:_CL_='/MP2'` и `-PackageSource "$env:USERPROFILE\.nuget\packages"`):
    - `ok: true`, длительность `893.396s`, логи: `artifacts/verify/`, сводка: `artifacts/verify/summary.json`.
    - `cad_groups_passed: 123` (`net8.0`, 0 предупреждений/ошибок; включая `w1_cad01_safe_write_verification`, `w1_cad02_rotation_matrix_and_ocs`, `w1_cad03_clip_arc_circle_and_modes`).
    - `qtest_passed: 368`, `qtest_failed: 0`, `qtest_skipped: 0`, `qtest_blacklisted: 0`.

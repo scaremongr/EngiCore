@@ -294,7 +294,11 @@ QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
         }
         QString err;
         AiRasterVectorizeOptions rOpts;
-        rOpts.dpi = qBound(150, args.value(QStringLiteral("raster_dpi")).toInt(300), 600);
+        rOpts.dpi = args.value(QStringLiteral("raster_dpi")).toDouble(0.0); // 0 = as stored in the file
+        if (args.contains(QStringLiteral("raster_dpi")) && !(rOpts.dpi >= 50.0 && rOpts.dpi <= 2400.0)) {
+            cleanup();
+            return makeError(QStringLiteral("Некорректный raster_dpi: ожидается разрешение скана от 50 до 2400."));
+        }
         rOpts.allowOverwrite = overwriteAllowed(args);
         const QJsonValue scale = args.value(QStringLiteral("drawing_scale"));
         const QString scaleText = scale.isDouble() ? QString::number(scale.toDouble()) : scale.toString();
@@ -751,6 +755,12 @@ QJsonObject AiCadOfficeEngine::mergePdfFiles(const QJsonObject &args)
         } else {
             QImageReader reader(ps.srcPath);
             reader.setAutoTransform(true);
+            QString readerErr;
+            if (!AiRasterToCadVectorizer::prepareSheetReader(reader, &readerErr)) {
+                if (painterStarted) painter.end();
+                removeTmpOut();
+                return makeError(QStringLiteral("Источник #%1 (%2): %3").arg(sIdx + 1).arg(ps.label, readerErr));
+            }
             const QImage img = reader.read();
             if (img.isNull()) {
                 if (painterStarted) painter.end();
