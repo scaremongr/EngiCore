@@ -323,6 +323,8 @@ private:
     AiDlpMaskOptions mMaskOptions;
     AiDlpEntityCatalog mEntityCatalog;
     QStringList mLearnedOrgAliases; // Core org names dynamically learned from seen "ООО «...»" / customer fields
+    bool mTableChecked = false;       ///< inside maskJsonValue()
+    bool mTableHasRequisites = false; ///< the JSON being masked mentions INN or KPP
     QStringList mCompiledCustomTerms;
     bool mCatalogDirty = true;
     quint64 mCatalogGeneration = 0;
