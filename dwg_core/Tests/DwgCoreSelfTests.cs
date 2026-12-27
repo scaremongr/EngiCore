@@ -70,6 +70,12 @@ namespace AiDwgCore.Tests
             passed.Add("w1_cad03_clip_arc_circle_and_modes");
             W2PlotTests.Run(dir, Assert);
             passed.Add("w2_plot01_settings_scale_rot_ctb_strict_folder");
+            DrawingBuilderTests.CheckScript(dir, Assert);
+            passed.Add("draw_script_arguments");
+            DrawingBuilderTests.CheckSheets(dir, Assert);
+            passed.Add("draw_sheets_and_slab");
+            DrawingBuilderTests.CheckTakeoffAndScore(dir, Assert);
+            passed.Add("draw_takeoff_and_score");
             CorpusPlotTests.CheckPaper(dir, Assert);
             passed.Add("corpus_paper_units_margins_window");
             CorpusPlotTests.CheckExtrusionAndViews(dir, Assert);
