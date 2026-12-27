@@ -863,7 +863,7 @@ AiToolSpillResult AiContextCompactor::spillOversizedToolResult(const QString &to
         {QStringLiteral("note"),
          savedPath.isEmpty()
              ? QStringLiteral("Результат инструмента усечён (сохранены начало и конец). Используйте offset_chars/start_page для постраничного чтения.")
-             : QStringLiteral("Результат инструмента велик и полностью сохранён для текущей сессии. Используйте read_spilled_tool_output(spill_id=\"%1\", offset_chars=..., max_chars=...) для точного чтения любого фрагмента.").arg(res.spillId)},
+             : QStringLiteral("Результат инструмента велик и полностью сохранён для текущей сессии. Используйте read_document_content(spill_id=\"%1\", offset_chars=..., max_chars=...) для точного чтения любого фрагмента.").arg(res.spillId)},
         {QStringLiteral("preview"), preview}
     };
     if (!savedPath.isEmpty()) {
@@ -1516,7 +1516,7 @@ QJsonArray AiContextCompactor::buildSemanticCompactionRequest(const QJsonArray &
         "3. **Инженерные факты, расчёты и замечания** — все конкретные числа (координаты, габариты, мощности, диаметры, суммы, сроки ТУ, даты), "
         "выявленные ошибки/нестыковки/устаревшие ГОСТ и СП с привязкой к документам/разделам/листам.\n"
         "4. **Прочитанные документы** — перечень `plot_id`/файлов (и смещений/страниц) для ориентира; точечное повторное чтение или "
-        "`read_spilled_tool_output` допустимо, когда нужно проверить точные координаты, `handles`, ячейки или формулы.\n"
+        "`read_document_content(spill_id=...)` допустимо, когда нужно проверить точные координаты, `handles`, ячейки или формулы.\n"
         "5. **Решения и ограничения инженера** — выбранные варианты, предпочтения, согласованные или отложенные правки.\n\n"
         "Будь максимально конкретным и компактным (до 6000 символов). Не пиши вводных фраз — сразу давай структурированную сводку.").arg(AiHostRegistry::identity().productName);
 
@@ -1566,7 +1566,7 @@ const QString kPinnedBriefHeader = QStringLiteral(
 const QString kSummarySeparator = QStringLiteral("\n\n---\n\n");
 const QString kSummaryHeader = QStringLiteral(
     "[Сжатая инженерная сводка предыдущей части диалога — все ID, цифры, замечания и решения сохранены. "
-    "Для проверки точных координат, handles, таблиц или формул разрешено точечное чтение файлов и вызов read_spilled_tool_output:]\n\n");
+    "Для проверки точных координат, handles, таблиц или формул разрешено точечное чтение файлов и вызов read_document_content(spill_id=...):]\n\n");
 
 QString extractMessageTextForPin(const QJsonObject &msg)
 {

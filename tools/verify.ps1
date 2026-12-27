@@ -543,6 +543,20 @@ function Test-AiCoreConfiguration {
     $sysSolversProgram = Join-Path $build 'bin\Release\AiCoreSystemSolversTests.exe'
     Run-MandatoryQTest -StepName "${prefix}_qtest_system_solvers" -Executable $sysSolversProgram -LogPath $sysSolversLog -RequiredSlots $sysSolversSlots
 
+    $projGraphSrc = Join-Path $root 'tests\tst_AiProjectGraphAndCi.cpp'
+    $projGraphText = Get-Content -LiteralPath $projGraphSrc -Raw -Encoding UTF8
+    if ($Ui -ne 'ON') {
+        $projGraphText = [regex]::Replace($projGraphText, '(?s)#ifdef AICORE_HAS_UI.*?#endif', '')
+    }
+    $projGraphMatches = [regex]::Matches($projGraphText, '\bvoid\s+(test[A-Za-z0-9_]+)\s*\(\s*\)\s*;')
+    $projGraphSlots = @($projGraphMatches | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    if ($projGraphSlots.Count -eq 0) {
+        throw "No QTest slots found in $projGraphSrc"
+    }
+    $projGraphLog = Join-Path $logs "${BuildDir}_project_graph.txt"
+    $projGraphProgram = Join-Path $build 'bin\Release\AiCoreProjectGraphTests.exe'
+    Run-MandatoryQTest -StepName "${prefix}_qtest_project_graph" -Executable $projGraphProgram -LogPath $projGraphLog -RequiredSlots $projGraphSlots
+
     $wave3Slots = @(
         'testW301BuildParityAndRepoListsValid',
         'testW301BuildParityDetectsMissingEntry',

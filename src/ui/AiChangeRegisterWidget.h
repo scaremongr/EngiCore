@@ -3,6 +3,7 @@
 
 #include "AiCoreUi_global.h"
 #include "AiPackageSnapshot.h"
+#include "runtime/AiIncrementalCheckRunner.h"
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -14,7 +15,9 @@
 
 class QComboBox;
 class QLabel;
+class QLineEdit;
 class QListWidget;
+class QPlainTextEdit;
 class QProgressBar;
 class QPushButton;
 class QTabWidget;
@@ -72,9 +75,16 @@ public:
     bool exportCurrentXlsx(const QString &xlsxPath, QString *errOut = nullptr) const;
     bool exportCurrentJson(const QString &jsonPath, QString *errOut = nullptr) const;
 
+    // ── Fast incremental check mode (W6-1-05) ──────────────────────────────
+    void setIncrementalProjectRoot(const QString &projectDir, const QString &graphDbPath = QString());
+    AiIncrementalCheckResult runIncrementalCheckNow(const QStringList &changedFiles = {});
+    int incrementalFindingsRowCount() const;
+    AiIncrementalCheckResult lastIncrementalResult() const { return mLastIncrementalResult; }
+
 signals:
     void checkStarted();
     void checkFinished(bool ok, bool cancelled);
+    void incrementalCheckFinished(bool ok, int blockingCount);
     void openDwgSourceRequested(const QString &dwgFilePath, const QString &layout, const QString &handle);
 
 private slots:
@@ -87,6 +97,9 @@ private slots:
     void onOpenDwgSourceClicked();
     void onExportXlsxClicked();
     void onExportJsonClicked();
+    void onBrowseIncrementalRootClicked();
+    void onRunIncrementalClicked();
+    void onExportJunitXmlClicked();
 
 private:
     void buildUi();
@@ -134,6 +147,17 @@ private:
 
     QTextBrowser *mSourcePreview = nullptr;
     QPushButton *mOpenDwgBtn = nullptr;
+
+    // Fast Incremental CI check tab & state (W6-1-05)
+    QString mIncrementalRootDir;
+    QString mIncrementalGraphDbPath;
+    AiIncrementalCheckResult mLastIncrementalResult;
+    QPushButton *mIncrementalBtn = nullptr;
+    QLineEdit *mIncRootEdit = nullptr;
+    QLabel *mIncSummaryLabel = nullptr;
+    QTableWidget *mIncFindingsTable = nullptr;
+    QPlainTextEdit *mIncMarkdownPreview = nullptr;
+    QPushButton *mExportJunitBtn = nullptr;
 };
 
 #endif // AICHANGEREGISTERWIDGET_H

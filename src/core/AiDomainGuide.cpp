@@ -330,17 +330,17 @@ QString cadUtilitiesSection(bool en, bool compact)
 {
     if (en) {
         return compact
-            ? QStringLiteral("- CAD utilities (`cad_utilities`): `manage_dwg_plot_style` (.ctb/.stb), `package_dwg_etransmit` (ZIP+XRef), `manage_dwg_tables` (PURGE/styles/layouts), `extract_dwg_data` (CSV/JSON), `wblock_export_dwg`, `inspect_cad_pattern` (.lin/.pat), `run_autocad_script` (only when `autocad_console_available == true`).")
+            ? QStringLiteral("- CAD utilities (`cad_utilities`): `manage_dwg_plot_style` (.ctb/.stb), `package_dwg_etransmit` (ZIP+XRef), `manage_dwg_tables` (PURGE/styles/layouts), `extract_dwg_data` (CSV/JSON), `wblock_export_dwg`, `inspect_dwg` (.lin/.pat), `run_autocad_script` (only when `autocad_console_available == true`).")
             : QStringLiteral(
                 "## CAD UTILITIES (`cad_utilities`)\n"
-                "- Native utilities (no AutoCAD needed): `manage_dwg_plot_style` (`.ctb`/`.stb` inspect/export; `plot_style_path` applies in render/export), `package_dwg_etransmit` (recursive XRef/raster ZIP with SHA-256 manifest & `missing_references[]`), `manage_dwg_tables` (multi-pass PURGE, linetype/text_style/dim_style/layout CRUD), `extract_dwg_data` (entity extraction to CSV/JSON with `attr:<TAG>` and `group_by`), `wblock_export_dwg`, `inspect_cad_pattern` (`.lin`/`.pat`).\n"
+                "- Native utilities (no AutoCAD needed): `manage_dwg_plot_style` (`.ctb`/`.stb` inspect/export; `plot_style_path` applies in render/export), `package_dwg_etransmit` (recursive XRef/raster ZIP with SHA-256 manifest & `missing_references[]`), `manage_dwg_tables` (multi-pass PURGE, linetype/text_style/dim_style/layout CRUD), `extract_dwg_data` (entity extraction to CSV/JSON with `attr:<TAG>` and `group_by`), `wblock_export_dwg`, `inspect_dwg` (`.lin`/`.pat`).\n"
                 "- External fallback: `run_autocad_script` runs `.scr`/`.lsp` inline on an isolated DWG copy only when `autocad_console_available == true`; if unavailable, fall back to native tools.");
     }
     return compact
-        ? QStringLiteral("- Утилиты CAD (`cad_utilities`): `manage_dwg_plot_style` (.ctb/.stb), `package_dwg_etransmit` (ZIP+XRef), `manage_dwg_tables` (PURGE/стили/листы), `extract_dwg_data` (CSV/JSON), `wblock_export_dwg`, `inspect_cad_pattern` (.lin/.pat), `run_autocad_script` (только при `autocad_console_available == true`).")
+        ? QStringLiteral("- Утилиты CAD (`cad_utilities`): `manage_dwg_plot_style` (.ctb/.stb), `package_dwg_etransmit` (ZIP+XRef), `manage_dwg_tables` (PURGE/стили/листы), `extract_dwg_data` (CSV/JSON), `wblock_export_dwg`, `inspect_dwg` (.lin/.pat), `run_autocad_script` (только при `autocad_console_available == true`).")
         : QStringLiteral(
             "## УТИЛИТЫ CAD (`cad_utilities`)\n"
-            "- Нативные утилиты (без AutoCAD): `manage_dwg_plot_style` (`.ctb`/`.stb` inspect/export; `plot_style_path` применяется при рендере и экспорте), `package_dwg_etransmit` (ZIP с рекурсивными XRef/растрами, SHA-256 манифестом и `missing_references[]`), `manage_dwg_tables` (многопроходный PURGE, стили linetype/text_style/dim_style и листы layout), `extract_dwg_data` (табличное извлечение в CSV/JSON с `attr:<TAG>` и `group_by`), `wblock_export_dwg`, `inspect_cad_pattern` (`.lin`/`.pat`).\n"
+            "- Нативные утилиты (без AutoCAD): `manage_dwg_plot_style` (`.ctb`/`.stb` inspect/export; `plot_style_path` применяется при рендере и экспорте), `package_dwg_etransmit` (ZIP с рекурсивными XRef/растрами, SHA-256 манифестом и `missing_references[]`), `manage_dwg_tables` (многопроходный PURGE, стили linetype/text_style/dim_style и листы layout), `extract_dwg_data` (табличное извлечение в CSV/JSON с `attr:<TAG>` и `group_by`), `wblock_export_dwg`, `inspect_dwg` (`.lin`/`.pat`).\n"
             "- Внешний резерв: `run_autocad_script` запускает `.scr`/`.lsp` на изолированной копии DWG только при `autocad_console_available == true`; иначе используй нативные инструменты.");
 }
 
@@ -380,16 +380,16 @@ QString pdfAndMiscSection(bool en, bool compact)
 {
     if (en) {
         return compact
-            ? QStringLiteral("- PDF & checks: `inspect_pdf_booklet` (PDF->DXF `export_dxf_path`, Redline-Diff `compare_with_path`+`output_diff_pdf`, 2D tables), `read_document_content` (`extract_tables=true`), `audit_project_consistency` (PDF<->Excel<->DWG & norms), `compare_document_versions`, `list_attached_folder`, `search_workspace_files`, `delegate_engineering_task`.")
+            ? QStringLiteral("- PDF & checks: `query_project_graph` (cross-project search/impact/revisions in 1 call), `inspect_pdf_booklet` (PDF->DXF `export_dxf_path`, Redline-Diff `compare_with_path`+`output_diff_pdf`, 2D tables), `read_document_content` (`extract_tables=true`), `audit_project_consistency` (PDF<->Excel<->DWG & norms), `compare_document_versions`, `list_attached_folder`, `search_workspace_files`, `delegate_engineering_task`.")
             : QStringLiteral(
                 "## PDF, CONSISTENCY CHECKS & WORKSPACE\n"
-                "- `inspect_pdf_booklet` (vector PDF->DXF via `export_dxf_path` + `drawing_scale`, visual Redline-Diff via `compare_with_path` + `output_diff_pdf` + `include_diff_images`, sheet/stamp analysis), `read_document_content` (1-based `start_page`/`max_pages`, `extract_tables=true`), `audit_project_consistency` (3-way `PDF <-> Excel <-> DWG` & standards audit), `compare_document_versions`, `engineering_calc`, `list_attached_folder`, `search_workspace_files`, `manage_project_knowledge`, `delegate_engineering_task`, `ask_user_options`.");
+                "- `query_project_graph` (incremental SQLite/FTS5 project graph across DWG/DXF, XLSX, DOCX, PDF, IFC/STEP: `mode=\"search\"|\"impact\"|\"health_and_revisions\"` in 1 call), `inspect_pdf_booklet` (vector PDF->DXF via `export_dxf_path` + `drawing_scale`, visual Redline-Diff via `compare_with_path` + `output_diff_pdf` + `include_diff_images`, sheet/stamp analysis), `read_document_content` (1-based `start_page`/`max_pages`, `extract_tables=true`), `audit_project_consistency` (3-way `PDF <-> Excel <-> DWG` & standards audit), `compare_document_versions`, `engineering_calc`, `list_attached_folder`, `search_workspace_files`, `manage_project_knowledge`, `write_workspace_file`, `delegate_engineering_task` (isolated parallel engineering sub-agent).");
     }
     return compact
-        ? QStringLiteral("- PDF и проверки: `inspect_pdf_booklet` (PDF->DXF `export_dxf_path`, Redline-Diff `compare_with_path`+`output_diff_pdf`, 2D-таблицы), `read_document_content` (`extract_tables=true`), `audit_project_consistency` (PDF<->Excel<->DWG и нормы), `compare_document_versions`, `list_attached_folder`, `search_workspace_files`, `delegate_engineering_task`.")
+        ? QStringLiteral("- PDF и проверки: `query_project_graph` (поиск/влияние/ревизии по всему комплекту за 1 вызов), `inspect_pdf_booklet` (PDF->DXF `export_dxf_path`, Redline-Diff `compare_with_path`+`output_diff_pdf`, 2D-таблицы), `read_document_content` (`extract_tables=true`), `audit_project_consistency` (PDF<->Excel<->DWG и нормы), `compare_document_versions`, `list_attached_folder`, `search_workspace_files`, `delegate_engineering_task`.")
         : QStringLiteral(
             "## PDF, СКВОЗНЫЕ ПРОВЕРКИ И РАБОЧАЯ ПАПКА\n"
-            "- `inspect_pdf_booklet` (векторный PDF->DXF через `export_dxf_path` + `drawing_scale`, визуальный Redline-Diff через `compare_with_path` + `output_diff_pdf` + `include_diff_images`, штампы и состав тома), `read_document_content` (1-based `start_page`/`max_pages`, `extract_tables=true`), `audit_project_consistency` (трёхсторонняя сверка `PDF <-> Excel <-> DWG` и норм), `compare_document_versions`, `engineering_calc`, `list_attached_folder`, `search_workspace_files`, `manage_project_knowledge`, `delegate_engineering_task`, `ask_user_options`.");
+            "- `query_project_graph` (инкрементальный граф проекта SQLite/FTS5 по DWG/DXF, XLSX, DOCX, PDF, IFC/STEP: `mode=\"search\"|\"impact\"|\"health_and_revisions\"` за 1 вызов), `inspect_pdf_booklet` (векторный PDF->DXF через `export_dxf_path` + `drawing_scale`, визуальный Redline-Diff через `compare_with_path` + `output_diff_pdf` + `include_diff_images`, штампы и состав тома), `read_document_content` (1-based `start_page`/`max_pages`, `extract_tables=true`), `audit_project_consistency` (трёхсторонняя сверка `PDF <-> Excel <-> DWG` и норм), `compare_document_versions`, `engineering_calc`, `list_attached_folder`, `search_workspace_files`, `manage_project_knowledge`, `write_workspace_file`, `delegate_engineering_task` (изолированный субагент для параллельных инженерных подзадач).");
 }
 
 QString buildCoreLayer(bool compact,
@@ -1004,7 +1004,7 @@ QString AiDomainGuide::standardsSystemPromptLayer(const QString &standardsProfil
             "- Documents & Expertise: GOST DOCX frames (`build_gost_docx`), `generate_iul_docx` (GOST 2.051), `assemble_expertise_booklet` (Order 783/pr, 80 MB split, traffic-light readiness), `parse_expertise_remarks`, `build_expertise_response_docx`, and MGE / SP 333 OpenBIM control.")
         : QStringLiteral(
             "## ПРОФИЛЬ СТАНДАРТОВ: RU_GOST (ГОСТ Р 21.101-2020 / СПДС / ЕСКД / 783/пр)\n"
-            "- Чертежи и оформление: листы ГОСТ 2.301 (`A4–A0` и кратные), поля 20/5/5/5 мм, основные надписи Форм 3/4/5/6, масштабы ГОСТ 2.302, засечки/оси СПДС, ГОСТ-макросы (`spds_grid`, `plan_elements`, `equipment_view`, `schematic`, `profile`, `road_corridor`, `steel_truss`, `axonometric`, `reinforcement`, `detail_assembly`, `general_data`, `tables`) и проверка актуальности ГОСТ/СП/СНиП/ПУЭ.\n"
+            "- Чертежи и оформление: листы ГОСТ 2.301 (`A4–A0` и кратные), поля 20/5/5/5 мм, основные надписи Форм 3/4/5/6, масштабы ГОСТ 2.302, засечки/оси СПДС, ГОСТ-макросы (`spds_grid`, `plan_elements`, `equipment_view`, `schematic`, `schematic_graph`, `profile`, `road_corridor`, `steel_truss`, `axonometric`, `reinforcement`, `detail_assembly`, `general_data`, `tables`) и проверка актуальности ГОСТ/СП/СНиП/ПУЭ.\n"
             "- Тексты, ИУЛ и экспертиза РФ: рамки ГОСТ Р 21.101 в Word (`build_gost_docx`), `generate_iul_docx` (ГОСТ 2.051 с MD5/CRC32), `assemble_expertise_booklet` (Приказ 783/пр, 80 МБ, светофор), `parse_expertise_remarks`, `build_expertise_response_docx`, входной контроль ЦИМ МГЭ / СП 333.");
 }
 

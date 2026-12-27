@@ -5,6 +5,8 @@
 #include "AiEvalStore.h"
 #include "artifacts/AiWorkspaceOverlay.h"
 #include "contracts/AiCoreContracts.h"
+#include "runtime/AiIncrementalCheckRunner.h"
+#include "runtime/AiProjectSemanticGraph.h"
 #include "runtime/AiRunContext.h"
 #include "security/AiChannelAuthzGuard.h"
 #include "AiPrivacyShield.h"
@@ -634,6 +636,20 @@ int main(int argc, char *argv[])
                                              QStringLiteral("Expose compact tool schemas in --mcp tools/list or --eval-run."));
     const QCommandLineOption localPilotOpt(QStringLiteral("local-pilot"),
                                            QStringLiteral("Enforce AiRuntimeProfile::LocalPilot inside --mcp or --eval-run."));
+    const QCommandLineOption incrementalOpt(QStringLiteral("incremental"),
+                                            QStringLiteral("Run fast incremental subgraph CI check over changed files using AiProjectSemanticGraph."));
+    const QCommandLineOption changedFileOpt(QStringLiteral("changed-file"),
+                                            QStringLiteral("Changed file path for --incremental (repeatable; omit for auto-delta)."),
+                                            QStringLiteral("file"));
+    const QCommandLineOption graphDbOpt(QStringLiteral("graph-db"),
+                                        QStringLiteral("SQLite project semantic graph cache path for --incremental / --impact."),
+                                        QStringLiteral("file"));
+    const QCommandLineOption junitXmlOpt(QStringLiteral("junit-xml"),
+                                         QStringLiteral("Output JUnit XML report path for --incremental (GitLab CI / GitHub Actions)."),
+                                         QStringLiteral("file"));
+    const QCommandLineOption impactOpt(QStringLiteral("impact"),
+                                       QStringLiteral("Run 1..N-hop impact analysis for an entity mark, code, axis, or file path."),
+                                       QStringLiteral("entity_or_file"));
 
     parser.addOption(inputOpt);
     parser.addOption(outOpt);
@@ -670,6 +686,11 @@ int main(int argc, char *argv[])
     parser.addOption(standardsProfileOpt);
     parser.addOption(compactToolsOpt);
     parser.addOption(localPilotOpt);
+    parser.addOption(incrementalOpt);
+    parser.addOption(changedFileOpt);
+    parser.addOption(graphDbOpt);
+    parser.addOption(junitXmlOpt);
+    parser.addOption(impactOpt);
 
     if (!parser.parse(app.arguments())) {
         return failWithError(parser.errorText(), 2);
@@ -679,6 +700,95 @@ int main(int argc, char *argv[])
     }
     if (parser.isSet(QStringLiteral("version"))) {
         parser.showVersion();
+    }
+    if (parser.isSet(incrementalOpt)) {
+        const QString cancelFilePath = parser.value(cancelFileOpt).trimmed();
+        if (!cancelFilePath.isEmpty() && QFileInfo::exists(cancelFilePath)) {
+            gCancelFlag.store(true, std::memory_order_release);
+            return failWithError(QStringLiteral("Операция отменена по сигнальному файлу: %1").arg(cancelFilePath), 30);
+        }
+        QString projRoot = parser.value(inputOpt).trimmed();
+        if (projRoot.isEmpty()) projRoot = parser.value(workDirOpt).trimmed();
+        if (projRoot.isEmpty()) {
+            return failWithError(QStringLiteral("Для --incremental укажите --input <project_dir> (или --work-dir <project_dir>)."), 2);
+        }
+
+        AiIncrementalCheckRequest incReq;
+        incReq.projectRoot = projRoot;
+        incReq.graphDbPath = parser.value(graphDbOpt).trimmed();
+        incReq.changedFiles = parser.values(changedFileOpt);
+        incReq.junitXmlPath = parser.value(junitXmlOpt).trimmed();
+        const QString mdPath = parser.value(outMdOpt).trimmed();
+        if (!mdPath.isEmpty()) incReq.markdownReportPath = mdPath;
+
+        AiToolCancelScope cancelScope(&gCancelFlag);
+        const AiIncrementalCheckResult incRes = AiIncrementalCheckRunner::run(incReq);
+        if (incRes.cancelled || gCancelFlag.load(std::memory_order_acquire)) {
+            return failWithError(incRes.error.isEmpty() ? QStringLiteral("Инкрементальная проверка отменена.") : incRes.error, 30);
+        }
+        if (!incRes.ok) {
+            return failWithError(incRes.error.isEmpty() ? QStringLiteral("Ошибка инкрементальной проверки.") : incRes.error, 2);
+        }
+
+        const QString outDir = parser.value(outOpt).trimmed();
+        QString reportJsonPath;
+        if (!outDir.isEmpty()) {
+            QDir().mkpath(outDir);
+            const QString fname = parser.value(jsonNameOpt).trimmed().isEmpty()
+                ? QStringLiteral("incremental_report.json")
+                : QFileInfo(parser.value(jsonNameOpt).trimmed()).fileName();
+            reportJsonPath = QDir(outDir).filePath(fname);
+            QFile rf(reportJsonPath);
+            if (!rf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                return failWithError(QStringLiteral("Не удалось записать отчёт: %1").arg(reportJsonPath), 2);
+            }
+            rf.write(QJsonDocument(incRes.toJson()).toJson(QJsonDocument::Indented));
+        }
+
+        int exitCode = 0;
+        QString statusStr = QStringLiteral("passed");
+        if (!incRes.complete) {
+            exitCode = 20;
+            statusStr = QStringLiteral("incomplete");
+        } else if (incRes.blockingCount > 0) {
+            exitCode = 10;
+            statusStr = QStringLiteral("remarks_open");
+        }
+        QJsonObject outObj = incRes.toJson();
+        outObj.insert(QStringLiteral("exit_code"), exitCode);
+        outObj.insert(QStringLiteral("status"), statusStr);
+        if (!reportJsonPath.isEmpty()) outObj.insert(QStringLiteral("json_path"), reportJsonPath);
+        if (!incReq.junitXmlPath.isEmpty()) outObj.insert(QStringLiteral("junit_xml_path"), incReq.junitXmlPath);
+        printJsonStdout(outObj);
+        return exitCode;
+    }
+
+    if (parser.isSet(impactOpt)) {
+        const QString target = parser.value(impactOpt).trimmed();
+        QString projRoot = parser.value(inputOpt).trimmed();
+        if (projRoot.isEmpty()) projRoot = parser.value(workDirOpt).trimmed();
+        if (target.isEmpty() || projRoot.isEmpty()) {
+            return failWithError(QStringLiteral("Для --impact укажите --impact <entity_or_file> --input <project_dir>."), 2);
+        }
+        const QString dbPath = parser.value(graphDbOpt).trimmed().isEmpty()
+            ? AiProjectSemanticGraph::defaultDbPathForProjectRoot(projRoot)
+            : parser.value(graphDbOpt).trimmed();
+        AiProjectSemanticGraph graph(dbPath);
+        const auto idxStats = graph.indexDirectory(projRoot);
+        if (!idxStats.ok) {
+            return failWithError(idxStats.error, idxStats.cancelled ? 30 : 2);
+        }
+        AiGraphImpactRequest iReq;
+        iReq.target = target;
+        const AiGraphImpactResult iRes = graph.analyzeImpact(iReq);
+        if (!iRes.ok) {
+            return failWithError(iRes.error, 2);
+        }
+        QJsonObject outObj = iRes.toJson();
+        outObj.insert(QStringLiteral("exit_code"), 0);
+        outObj.insert(QStringLiteral("index_stats"), idxStats.toJson());
+        printJsonStdout(outObj);
+        return 0;
     }
     if (parser.isSet(mcpOpt)) {
         McpServerConfig mcpCfg;

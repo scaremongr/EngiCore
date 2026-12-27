@@ -211,12 +211,13 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "read_document_content",
-        "Download (if plot_id is given) and read text and tables of a Word (.docx, .doc, .rtf), Excel (.xlsx, .xls), PDF (text layer, 2D structured tables & title blocks when extract_tables=true or page_range/crop_rect is set, plus scanned PDFs via offline OCR + Vision), raster image scans (.png, .jpg, .tif), DWG, or text document. `truncated` indicates the input was capped at max_chars/max_pages; paginate via `next_offset` (`offset_chars`) or `next_page` (`start_page`). For PDF Redline-Diff or vector PDF->DXF export use `inspect_pdf_booklet`.",
+        "Download (if plot_id is given) and read text and tables of a Word (.docx, .doc, .rtf), Excel (.xlsx, .xls), PDF (text layer, 2D structured tables & title blocks when extract_tables=true or page_range/crop_rect is set, plus scanned PDFs via offline OCR + Vision), raster image scans (.png, .jpg, .tif), DWG, text document, or paged session spill (`spill_id`). `truncated` indicates the input was capped at max_chars/max_pages; paginate via `next_offset` (`offset_chars`) or `next_page` (`start_page`). For PDF Redline-Diff or vector PDF->DXF export use `inspect_pdf_booklet`.",
         true, "cad_office",
         QJsonObject{
             {"plot_id", propInt("Host document/plot ID to download and read.")},
             {"file_path", propString("Optional local file path (if not using plot_id).")},
-            {"offset_chars", propInt("Optional character offset for reading subsequent chunks when a large text/Word/Excel document was truncated (default 0).")},
+            {"spill_id", propString("Optional spill_id from a truncated session tool output to read a paged UTF-8 chunk (`offset_chars`, `max_chars`).")},
+            {"offset_chars", propInt("Optional character offset for reading subsequent chunks when a large document or spilled output was truncated (default 0).")},
             {"max_chars", propInt("Maximum characters to extract in one call (default 24000, max 50000; requests above 50000 are capped at 50000 and set truncated=true).")},
             {"start_page", propInt("Optional 1-based starting page for multi-page PDF/TIFF documents (default 1).")},
             {"max_pages", propInt("Optional maximum pages to process in one call for PDF/TIFF documents (default 10 for scans).")},
@@ -224,7 +225,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"extract_tables", propBool("For PDF files, extract 2D structured tables (`structured_tables`) and GOST/ISO/ASME title block fields (`title_block_fields`) via AiPdfDocumentReader (default false).")},
             {"crop_rect", propArray("Optional normalized PDF crop rectangle [x, y, width, height] in 0..1 (top-left origin), e.g. [0.55, 0.80, 0.45, 0.20] for a title block.")},
             {"rotation_degrees", propInt("Optional explicit PDF page rotation override: -1 (auto, default), 0, 90, 180, or 270.")},
-            {"include_vision_for_scans", propBool("For scanned PDFs (or cropped PDF reads), also attach rendered images for direct visual inspection (default true).")}
+            {"include_vision_for_scans", propBool("For scanned PDFs (or cropped PDF reads), also attach rendered images for direct visual inspection (default true).")},
+            {"parse_remarks", propBool("Extract structured numbered expertise/customer remarks from a remarks PDF/DOCX/XLSX/TXT file (default false).")}
         }));
 
     tools.append(makeToolDef(
@@ -597,6 +599,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"equipment_view", propObject("ESKD cabinet/equipment view (front/side/top, plinth, DIN, dims, spec): {name, width, depth, height, plinth_height?, ip_rating?, include_side_view?, include_top_view?, compartments?:[{label,type,qty}], build_spec_table?}.")},
             {"plan_elements", propObject("Floor plan: {walls:[{from,to,thickness,material}], openings:[{type,wall,offset,width,swing?,mark?}], columns:[{pos,size}], stairs:[{origin,width,treads,flights,mark?}], rooms:[{num,name,rect,category?}], build_explication?:true}.")},
             {"schematic", propObject("GOST 2.702/21.613 schematic: {title?, nodes:[{id,symbol,label,params?,pos?}], buses:[{id,start,end,label?}], connections:[{from,to,label?}], groups?:[{node_id,group,cable,length_m,power_kw,cos_phi?,consumer}], build_cable_journal?}.")},
+            {"schematic_graph", propObject("Port-based UGO schematic with auto-layout & Manhattan A* routing: {domain?:'electrical'|'pid'|'pneumatic', auto_layout?:'bus_tree'|'top_down'|'left_right', title?, nodes:[{id,symbol,label?,params?,x?,y?}], connections:[{from,from_port?,to,to_port?,label?,cable?}]} (also accepts electrical_distribution_tree output).")},
+            {"cad_diagrams", propObject("Pre-built structural/FEA diagram payload from frame_beam_2d_3d_fea (`cad_diagrams`) to draw beam/frame/shaft geometry and N/Q/M diagrams.")},
             {"profile", propObject("Longitudinal profile: {network_name, pipe_diameter_mm, h_scale, v_scale, groundwater_elev?, stations:[{well,chainage_m,ground_elev,pipe_elev,soil}], crossings?:[{chainage_m,elev,label,casing_diameter_mm?}]}.")},
             {"road_corridor", propObject("GOST 21.508 road plan: {name?, centerline:[[x,y],...], curve_radius?:15000, lanes?:2, lane_width?:3500, shoulder_width?:1500, sidewalk_width?:1500, slope_width?:2500, build_boq_table?:true}.")},
             {"steel_truss", propObject("GOST 21.502 steel truss: {mark?, span_mm, height_mm?, height_edge_mm?, height_ridge_mm?, arch_rise_mm?, panels?:12, bracing?:'warren_v'|'pratt'|'howe'|'x_brace', steel_grade?:'С255', build_spec_table?:true}.")},
@@ -1086,8 +1090,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"vat_included", propBool("True if prices in items already include VAT (default false).")},
             {"expected_total", propNumber("Claimed grand total to verify against computed total.")},
             {"expected_weight", propNumber("Claimed total weight to verify against computed weight.")},
-            {"formula", propString("Formula/procedure name: three_phase_current | single_phase_current | voltage_drop | pipe_flow | heat_loss_radiators | electrical_groups_load_drop | hydraulic_pipe_sizing | preliminary_structural_sizing | pipe_volume | heat_power | steel_pipe_weight | concrete_volume.")},
-            {"procedure", propString("Registry procedure ID for mode='registry' (or run_engineering_calc alias).")},
+            {"formula", propString("Formula/procedure name: three_phase_current | single_phase_current | voltage_drop | pipe_flow | heat_loss_radiators | electrical_groups_load_drop | short_circuit_phase_zero | hydraulic_pipe_sizing | duct_aerodynamics_sizing | preliminary_structural_sizing | frame_beam_2d_3d_fea | hydraulic_duct_network_solver | electrical_distribution_tree | mechanical_tolerance_chain | pipe_volume | heat_power | steel_pipe_weight | concrete_volume.")},
+            {"procedure", propString("Registry procedure ID for mode='registry': frame_beam_2d_3d_fea (2D/3D FEA frame/beam/truss/shaft + N/Q/M cad_diagrams), hydraulic_duct_network_solver (Hardy-Cross pipe/duct network + pump/fan point), electrical_distribution_tree (radial tree dU%, Ik3/Ik1, selectivity + schematic_graph), mechanical_tolerance_chain (min-max/3sigma + ISO 286 fits), heat_loss_radiators, electrical_groups_load_drop, short_circuit_phase_zero, hydraulic_pipe_sizing, duct_aerodynamics_sizing, preliminary_structural_sizing.")},
             {"inputs", propObject("Structured inputs object for registry procedures or notebook scripts (alternative to flat params).")},
             {"params", propObject("Named numeric parameters for mode='formula', e.g. {P_kw: 45, U_v: 380, cos_phi: 0.85}.")},
             {"calc_profile", propString("Normative calculation profile: gost_32144_2013 | pue_legacy_380 | nec_us_480.")},
@@ -2155,6 +2159,21 @@ QJsonArray AiAgentService::coreToolDefinitions()
         {"task"}));
 
     tools.append(makeToolDef(
+        "query_project_graph",
+        "Incremental SQLite/FTS5 project graph across DWG/DXF, XLSX, DOCX, PDF, IFC/STEP. Modes: search (cross-format entities+locators with Cyrillic/Latin homoglyphs), impact (1..N-hop blast radius & checks), health_and_revisions (broken refs, qty/power/rev conflicts), reindex.",
+        true, "context",
+        QJsonObject{
+            {"mode", propEnum("Query mode: search|impact|health_and_revisions|reindex.", {"search", "impact", "health_and_revisions", "reindex"})},
+            {"project_dir", propString("Project folder path (defaults to attached folder).")},
+            {"project_id", propInt("Optional DMS project ID via host bridge.")},
+            {"query", propString("Entity mark, ESKD/doc code, axis, or file path (for search/impact).")},
+            {"max_hops", propInt("Impact traversal depth 1..4 (default 2).")},
+            {"limit", propInt("Max search hits (default 25).")},
+            {"entity_kinds", propArray("Optional entity kind filter.", itemStr())},
+            {"graph_db_path", propString("Optional explicit SQLite graph DB path.")}
+        }));
+
+    tools.append(makeToolDef(
         "search_workspace_files",
         "Index attached/workspace folders into a local SQLite FTS5 search index (AiArchiveIndex) and search file contents by keywords with BM25 ranking and contextual snippets.",
         false, "local_folders",
@@ -2219,6 +2238,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
         {QStringLiteral("solve_engineering_notebook"),         QStringLiteral("engineering_calc")},
         {QStringLiteral("read_pdf_pages"),                     QStringLiteral("read_document_content")},
         {QStringLiteral("inspect_document_images"),            QStringLiteral("read_document_content")},
+        {QStringLiteral("read_spilled_tool_output"),           QStringLiteral("read_document_content")},
         {QStringLiteral("recalculate_excel_formulas"),         QStringLiteral("edit_excel_document")},
         {QStringLiteral("merge_excel_specs"),                  QStringLiteral("build_excel_pro")},
         {QStringLiteral("plan_project_team"),                  QStringLiteral("delegate_engineering_task")},
@@ -2279,7 +2299,9 @@ QJsonArray AiAgentService::coreToolDefinitions()
         {QStringLiteral("save_project_twin"),
          QStringLiteral(" Example: {\"output_path\":\"00_Brief/project_twin.json\",\"twin_json\":{\"schema_version\":1,\"domain\":\"aec_building_v1\"}}")},
         {QStringLiteral("delegate_engineering_task"),
-         QStringLiteral(" Example: {\"title\":\"Расчёт нагрузок\",\"task\":\"Рассчитай группы ЭОМ\",\"allow_writes\":true,\"tool_groups\":[\"excel\"]}")}
+         QStringLiteral(" Example: {\"title\":\"Расчёт нагрузок\",\"task\":\"Рассчитай группы ЭОМ\",\"allow_writes\":true,\"tool_groups\":[\"excel\"]}")},
+        {QStringLiteral("query_project_graph"),
+         QStringLiteral(" Example: {\"mode\":\"impact\",\"project_dir\":\"proj\",\"query\":\"ЩО-2\",\"max_hops\":2}")}
     };
 
     // Ensure canonical document/CAD/BIM write tools uniformly expose optional EDMS host-upload fields

@@ -87,15 +87,18 @@ HEADERS += \
     $$PWD/intl/AiStandardsPackManager.h \
     $$PWD/intl/AiSymbolTemplateCatalog.h \
     $$PWD/intl/AiUnitCatalog.h \
+    $$PWD/runtime/AiAciRecoveryAdvisor.h \
     $$PWD/runtime/AiAgentRunner.h \
     $$PWD/runtime/AiContextBudgetManager.h \
     $$PWD/runtime/AiDependencyPlan.h \
     $$PWD/runtime/AiEditSelfVerificationGate.h \
+    $$PWD/runtime/AiIncrementalCheckRunner.h \
     $$PWD/runtime/AiModelTransport.h \
     $$PWD/runtime/AiMultiTurnEvalBank.h \
     $$PWD/runtime/AiParallelReadScheduler.h \
     $$PWD/runtime/AiPlanStagingService.h \
     $$PWD/runtime/AiProjectKnowledgeIndex.h \
+    $$PWD/runtime/AiProjectSemanticGraph.h \
     $$PWD/runtime/AiRunCheckpointStore.h \
     $$PWD/runtime/AiRunContext.h \
     $$PWD/runtime/AiSpecialistDelegator.h \
@@ -208,15 +211,18 @@ SOURCES += \
     $$PWD/intl/AiStandardsPackManager.cpp \
     $$PWD/intl/AiSymbolTemplateCatalog.cpp \
     $$PWD/intl/AiUnitCatalog.cpp \
+    $$PWD/runtime/AiAciRecoveryAdvisor.cpp \
     $$PWD/runtime/AiAgentRunner.cpp \
     $$PWD/runtime/AiContextBudgetManager.cpp \
     $$PWD/runtime/AiDependencyPlan.cpp \
     $$PWD/runtime/AiEditSelfVerificationGate.cpp \
+    $$PWD/runtime/AiIncrementalCheckRunner.cpp \
     $$PWD/runtime/AiModelTransport.cpp \
     $$PWD/runtime/AiMultiTurnEvalBank.cpp \
     $$PWD/runtime/AiParallelReadScheduler.cpp \
     $$PWD/runtime/AiPlanStagingService.cpp \
     $$PWD/runtime/AiProjectKnowledgeIndex.cpp \
+    $$PWD/runtime/AiProjectSemanticGraph.cpp \
     $$PWD/runtime/AiRunCheckpointStore.cpp \
     $$PWD/runtime/AiRunContext.cpp \
     $$PWD/runtime/AiSpecialistDelegator.cpp \

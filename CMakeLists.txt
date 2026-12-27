@@ -119,15 +119,18 @@ set(AICORE_CORE_HEADERS
     src/core/intl/AiStandardsPackManager.h
     src/core/intl/AiSymbolTemplateCatalog.h
     src/core/intl/AiUnitCatalog.h
+    src/core/runtime/AiAciRecoveryAdvisor.h
     src/core/runtime/AiAgentRunner.h
     src/core/runtime/AiContextBudgetManager.h
     src/core/runtime/AiDependencyPlan.h
     src/core/runtime/AiEditSelfVerificationGate.h
+    src/core/runtime/AiIncrementalCheckRunner.h
     src/core/runtime/AiModelTransport.h
     src/core/runtime/AiMultiTurnEvalBank.h
     src/core/runtime/AiParallelReadScheduler.h
     src/core/runtime/AiPlanStagingService.h
     src/core/runtime/AiProjectKnowledgeIndex.h
+    src/core/runtime/AiProjectSemanticGraph.h
     src/core/runtime/AiRunCheckpointStore.h
     src/core/runtime/AiRunContext.h
     src/core/runtime/AiSpecialistDelegator.h
@@ -241,15 +244,18 @@ set(AICORE_CORE_SOURCES
     src/core/intl/AiStandardsPackManager.cpp
     src/core/intl/AiSymbolTemplateCatalog.cpp
     src/core/intl/AiUnitCatalog.cpp
+    src/core/runtime/AiAciRecoveryAdvisor.cpp
     src/core/runtime/AiAgentRunner.cpp
     src/core/runtime/AiContextBudgetManager.cpp
     src/core/runtime/AiDependencyPlan.cpp
     src/core/runtime/AiEditSelfVerificationGate.cpp
+    src/core/runtime/AiIncrementalCheckRunner.cpp
     src/core/runtime/AiModelTransport.cpp
     src/core/runtime/AiMultiTurnEvalBank.cpp
     src/core/runtime/AiParallelReadScheduler.cpp
     src/core/runtime/AiPlanStagingService.cpp
     src/core/runtime/AiProjectKnowledgeIndex.cpp
+    src/core/runtime/AiProjectSemanticGraph.cpp
     src/core/runtime/AiRunCheckpointStore.cpp
     src/core/runtime/AiRunContext.cpp
     src/core/runtime/AiSpecialistDelegator.cpp
@@ -699,6 +705,24 @@ if(AICORE_BUILD_TESTS)
     add_test(NAME AiCoreV101Tests COMMAND AiCoreV101Tests -v1 -o -,txt)
     if(TARGET AiCoreCheck)
         add_dependencies(AiCoreV101Tests AiCoreCheck)
+    endif()
+
+    add_executable(AiCoreProjectGraphTests
+        tests/tst_AiProjectGraphAndCi.cpp
+        tests/AiTestFixtures.h
+        tests/AiTestFixtures.cpp
+    )
+    target_link_libraries(AiCoreProjectGraphTests PRIVATE AiCore::Core Qt6::Test Qt6::Xml Qt6::Sql Qt6::Network Qt6::Pdf)
+    if(AICORE_BUILD_UI)
+        target_link_libraries(AiCoreProjectGraphTests PRIVATE AiCore::Ui Qt6::Widgets)
+        target_compile_definitions(AiCoreProjectGraphTests PRIVATE AICORE_HAS_UI=1)
+    endif()
+    if(MSVC)
+        target_compile_options(AiCoreProjectGraphTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
+    endif()
+    add_test(NAME AiCoreProjectGraphTests COMMAND AiCoreProjectGraphTests -v1 -o -,txt)
+    if(TARGET AiCoreCheck)
+        add_dependencies(AiCoreProjectGraphTests AiCoreCheck)
     endif()
 
     if(AICORE_BUILD_UI)

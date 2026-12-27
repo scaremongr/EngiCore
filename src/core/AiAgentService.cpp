@@ -1,5 +1,7 @@
 #include "AiAgentService.h"
+#include "runtime/AiAciRecoveryAdvisor.h"
 #include "runtime/AiProjectKnowledgeIndex.h"
+#include "runtime/AiProjectSemanticGraph.h"
 #include "runtime/AiRunContext.h"
 #include "runtime/AiSpecialistDelegator.h"
 #include "AiArchiveIndex.h"
@@ -11,6 +13,7 @@
 #include "AiDwgEngine.h"
 #include "AiEngineeringTools.h"
 #include "engineering/AiCalcRegistry.h"
+#include "engineering/AiSystemSolvers.h"
 #include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
 #include "AiPrivacyShield.h"
@@ -365,13 +368,15 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("assemble_expertise_booklet"), QStringLiteral("assemble_volume_release"),
             QStringLiteral("audit_project_consistency"), QStringLiteral("build_revision_change_register"),
             QStringLiteral("parse_expertise_remarks"), QStringLiteral("build_expertise_response_docx"),
-            QStringLiteral("audit_normative_references"), QStringLiteral("compare_document_versions")
+            QStringLiteral("audit_normative_references"), QStringLiteral("compare_document_versions"),
+            QStringLiteral("query_project_graph")
         }},
         {QStringLiteral("scheduler"), {
             QStringLiteral("manage_schedule")
         }},
         {QStringLiteral("local_folders"), {
             QStringLiteral("list_attached_folder"),
+            QStringLiteral("query_project_graph"),
             QStringLiteral("search_workspace_files"),
             QStringLiteral("manage_project_knowledge"),
             QStringLiteral("write_workspace_file"),
@@ -408,6 +413,7 @@ QSet<QString> mergedProgressiveCoreTools(const QList<IAiToolProvider *> &provide
         QStringLiteral("delegate_engineering_task"),
         QStringLiteral("get_context"),
         QStringLiteral("get_domain_guide"),
+        QStringLiteral("query_project_graph"),
         QStringLiteral("read_document_content"),
         QStringLiteral("inspect_document_images"),
         QStringLiteral("inspect_word_structure"),
@@ -556,6 +562,129 @@ bool isDirInsideAllowedRoots(const QString &candidatePath, const QStringList &al
         }
     }
     return false;
+}
+
+QJsonObject execQueryProjectGraphTool(const QJsonObject &arguments, const AiToolExecutionContext &ctx)
+{
+    const QString mode = arguments.value(QStringLiteral("mode")).toString(QStringLiteral("search")).trimmed().toLower();
+    const int projectId = arguments.value(QStringLiteral("project_id")).toInt(0);
+    QString projectDir = arguments.value(QStringLiteral("project_dir")).toString().trimmed();
+    if (projectDir.isEmpty()) projectDir = arguments.value(QStringLiteral("folder_path")).toString().trimmed();
+    if (projectDir.isEmpty()) projectDir = arguments.value(QStringLiteral("dir_path")).toString().trimmed();
+    if (projectDir.isEmpty() && projectId <= 0 && !ctx.trustedAllowedFolders.isEmpty()) {
+        projectDir = ctx.trustedAllowedFolders.first();
+    }
+
+    if (projectDir.isEmpty() && projectId <= 0) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("Specify project_dir (or attach a project folder) or project_id for query_project_graph.")}
+        };
+    }
+
+    // Verify projectDir against trustedAllowedFolders if present
+    if (!projectDir.isEmpty() && !ctx.trustedAllowedFolders.isEmpty() &&
+        !isDirInsideAllowedRoots(projectDir, ctx.trustedAllowedFolders)) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("Access denied: project_dir is outside allowed workspace folders.")}
+        };
+    }
+
+    QString dbPath = arguments.value(QStringLiteral("graph_db_path")).toString().trimmed();
+    if (dbPath.isEmpty()) {
+        const QString keySrc = projectId > 0
+            ? QStringLiteral("host_project:%1").arg(projectId)
+            : AiProjectSemanticGraph::canonicalDocKeyForFile(projectDir);
+        const QString hash = QString::fromLatin1(
+            QCryptographicHash::hash(keySrc.toUtf8(), QCryptographicHash::Sha1).toHex().left(16));
+        QString baseTmp = AiHostRegistry::host() ? AiHostRegistry::host()->tempDataDir().trimmed() : QString();
+        if (baseTmp.isEmpty()) baseTmp = QDir::tempPath();
+        const QString cacheDir = QDir(baseTmp).filePath(QStringLiteral("aicore_project_graph_cache"));
+        QDir().mkpath(cacheDir);
+        dbPath = QDir(cacheDir).filePath(QStringLiteral("graph_%1.sqlite").arg(hash));
+    }
+
+    AiProjectSemanticGraph graph(dbPath);
+    AiProjectGraphIndexOptions idxOpts;
+    AiProjectGraphIndexStats idxStats;
+    if (projectId > 0) {
+        idxStats = graph.indexHostProject(AiHostRegistry::host(), projectId, QString(), idxOpts);
+    } else {
+        idxStats = graph.indexDirectory(projectDir, idxOpts);
+    }
+    if (!idxStats.ok) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("cancelled"), idxStats.cancelled},
+            {QStringLiteral("error"), idxStats.error.isEmpty() ? QStringLiteral("Project graph indexing failed.") : idxStats.error}
+        };
+    }
+
+    if (mode == QLatin1String("reindex")) {
+        return QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("result"), idxStats.toJson()}
+        };
+    }
+
+    if (mode == QLatin1String("health_and_revisions") || mode == QLatin1String("health")) {
+        const AiGraphHealthReport rep = graph.checkHealthAndRevisions();
+        QJsonObject payload = rep.toJson();
+        payload.insert(QStringLiteral("index_stats"), idxStats.toJson());
+        return QJsonObject{
+            {QStringLiteral("ok"), rep.ok},
+            {QStringLiteral("result"), payload},
+            {QStringLiteral("error"), rep.error}
+        };
+    }
+
+    const QString query = arguments.value(QStringLiteral("query")).toString(
+        arguments.value(QStringLiteral("target")).toString(
+            arguments.value(QStringLiteral("target_file")).toString())).trimmed();
+
+    if (mode == QLatin1String("impact")) {
+        if (query.isEmpty()) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), QStringLiteral("query (entity mark, code, axis, or file path) is required for mode='impact'.")}
+            };
+        }
+        AiGraphImpactRequest iReq;
+        iReq.target = query;
+        iReq.maxHops = arguments.value(QStringLiteral("max_hops")).toInt(2);
+        const AiGraphImpactResult iRes = graph.analyzeImpact(iReq);
+        QJsonObject payload = iRes.toJson();
+        payload.insert(QStringLiteral("index_stats"), idxStats.toJson());
+        return QJsonObject{
+            {QStringLiteral("ok"), iRes.ok},
+            {QStringLiteral("result"), payload},
+            {QStringLiteral("error"), iRes.error}
+        };
+    }
+
+    // Default: "search"
+    if (query.isEmpty()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("query is required for mode='search'.")}
+        };
+    }
+    AiGraphSearchRequest sReq;
+    sReq.query = query;
+    sReq.limit = arguments.value(QStringLiteral("limit")).toInt(25);
+    for (const QJsonValue &kv : arguments.value(QStringLiteral("entity_kinds")).toArray()) {
+        const QString ks = kv.toString().trimmed();
+        if (!ks.isEmpty()) sReq.entityKinds.append(ks);
+    }
+    const AiGraphSearchResult sRes = graph.search(sReq);
+    QJsonObject payload = sRes.toJson();
+    payload.insert(QStringLiteral("index_stats"), idxStats.toJson());
+    return QJsonObject{
+        {QStringLiteral("ok"), sRes.ok},
+        {QStringLiteral("result"), payload},
+        {QStringLiteral("error"), sRes.error}
+    };
 }
 
 QJsonObject execSearchWorkspaceFilesTool(const QJsonObject &arguments, const AiToolExecutionContext &ctx)
@@ -1110,8 +1239,118 @@ QJsonObject execReadPdfPagesTool(const QJsonObject &arguments)
     return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), resJson}};
 }
 
+QJsonObject execReadSpilledToolOutput(const QJsonObject &arguments)
+{
+    const QString spillId = arguments.value(QStringLiteral("spill_id")).toString().trimmed();
+    static const QRegularExpression validSpillIdRe(QStringLiteral("^[A-Za-z0-9_-]{1,100}$"));
+    if (!validSpillIdRe.match(spillId).hasMatch()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"),
+             QStringLiteral("Некорректный spill_id '%1'. Разрешены только символы [A-Za-z0-9_-], длина 1..100.").arg(spillId)}
+        };
+    }
+    const QString spillDirRaw = arguments.value(QStringLiteral("_spill_dir")).toString().trimmed();
+    if (spillDirRaw.isEmpty()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"),
+             QStringLiteral("Каталог spill-файлов текущей сессии не настроен (sessionSpillDir пуст).")}
+        };
+    }
+    const QFileInfo dirFi(spillDirRaw);
+    if (!dirFi.exists() || !dirFi.isDir()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"),
+             QStringLiteral("Каталог spill-файлов текущей сессии не существует.")}
+        };
+    }
+    const QString canonDir = dirFi.canonicalFilePath();
+    if (canonDir.isEmpty()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"),
+             QStringLiteral("Не удалось определить канонический путь каталога spill-файлов.")}
+        };
+    }
+    const QString candidate = QDir(canonDir).filePath(spillId + QStringLiteral(".txt"));
+    const QFileInfo fileFi(candidate);
+    if (!fileFi.exists()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"),
+             QStringLiteral("Spill-файл с идентификатором '%1' не найден в текущей сессии.").arg(spillId)}
+        };
+    }
+    if (fileFi.isSymLink()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"),
+             QStringLiteral("Доступ к символической ссылке в каталоге spill-файлов запрещён.")}
+        };
+    }
+    const QString canonFile = fileFi.canonicalFilePath();
+    const QString canonPrefix = canonDir.endsWith(QLatin1Char('/')) ? canonDir : (canonDir + QLatin1Char('/'));
+    if (canonFile.isEmpty() || !canonFile.startsWith(canonPrefix,
+#ifdef Q_OS_WIN
+                                                      Qt::CaseInsensitive
+#else
+                                                      Qt::CaseSensitive
+#endif
+                                                      )) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"),
+             QStringLiteral("Доступ за пределы каталога spill-файлов текущей сессии запрещён.")}
+        };
+    }
+    QFile f(canonFile);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"),
+             QStringLiteral("Не удалось открыть spill-файл '%1': %2").arg(spillId, f.errorString())}
+        };
+    }
+    const QString fullText = QString::fromUtf8(f.readAll());
+    f.close();
+
+    const int totalChars = fullText.size();
+    int offset = qMax(0, arguments.value(QStringLiteral("offset_chars")).toInt(0));
+    const int maxChars = qBound(256, arguments.value(QStringLiteral("max_chars")).toInt(12000), 40000);
+    if (offset > totalChars) offset = totalChars;
+    if (offset > 0 && offset < totalChars && fullText.at(offset).isLowSurrogate()) {
+        --offset;
+    }
+    int end = qMin(totalChars, offset + maxChars);
+    if (end > offset && end < totalChars && fullText.at(end - 1).isHighSurrogate()) {
+        --end;
+    }
+    const QString chunk = fullText.mid(offset, end - offset);
+    const bool hasMore = end < totalChars;
+    return QJsonObject{
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("result"), QJsonObject{
+            {QStringLiteral("spill_id"), spillId},
+            {QStringLiteral("total_chars"), totalChars},
+            {QStringLiteral("offset_chars"), offset},
+            {QStringLiteral("returned_chars"), chunk.size()},
+            {QStringLiteral("has_more"), hasMore},
+            {QStringLiteral("next_offset_chars"), hasMore ? end : totalChars},
+            {QStringLiteral("content"), chunk}
+        }}
+    };
+}
+
 QJsonObject execReadDocumentContentRouting(const QJsonObject &arguments)
 {
+    if (arguments.contains(QStringLiteral("spill_id"))) {
+        return execReadSpilledToolOutput(arguments);
+    }
+    if (arguments.value(QStringLiteral("parse_remarks")).toBool(false)) {
+        return AiCadOfficeEngine::parseExpertiseRemarks(arguments);
+    }
     const QString filePath = arguments.value(QStringLiteral("file_path")).toString().trimmed();
     const bool isPdf = filePath.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive);
     const bool wantsPdfTables =
@@ -2742,7 +2981,8 @@ bool isOrch01RegistryProcedureName(const QString &nameLower)
         || nameLower == QLatin1String("structural_sizing")
         || nameLower == QLatin1String("beam_sizing")
         || nameLower == QLatin1String("rafter_sizing")
-        || nameLower == QLatin1String("foundation_sizing");
+        || nameLower == QLatin1String("foundation_sizing")
+        || AiSystemSolvers::handlesProcedure(AiSystemSolvers::resolveProcedureAlias(nameLower));
 }
 
 QJsonObject execRunEngineeringCalcTool(const QJsonObject &arguments)
@@ -4843,75 +5083,10 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         // Built-in universal AiCore tools
         if (toolName == QLatin1String("get_context")) return toolGetContext(arguments);
         if (toolName == QLatin1String("get_domain_guide")) return toolGetDomainGuide(arguments);
-        if (toolName == QLatin1String("read_spilled_tool_output")) {
-            const QString spillId = arguments.value(QStringLiteral("spill_id")).toString().trimmed();
-            static const QRegularExpression validSpillIdRe(QStringLiteral("^[A-Za-z0-9_-]{1,100}$"));
-            if (!validSpillIdRe.match(spillId).hasMatch()) {
-                return makeError(QStringLiteral(
-                    "Некорректный spill_id '%1'. Разрешены только символы [A-Za-z0-9_-], длина 1..100.").arg(spillId));
-            }
-            const QString spillDirRaw = arguments.value(QStringLiteral("_spill_dir")).toString().trimmed();
-            if (spillDirRaw.isEmpty()) {
-                return makeError(QStringLiteral(
-                    "Каталог spill-файлов текущей сессии не настроен (sessionSpillDir пуст)."));
-            }
-            const QFileInfo dirFi(spillDirRaw);
-            if (!dirFi.exists() || !dirFi.isDir()) {
-                return makeError(QStringLiteral(
-                    "Каталог spill-файлов текущей сессии не существует."));
-            }
-            const QString canonDir = dirFi.canonicalFilePath();
-            if (canonDir.isEmpty()) {
-                return makeError(QStringLiteral("Не удалось определить канонический путь каталога spill-файлов."));
-            }
-            const QString candidate = QDir(canonDir).filePath(spillId + QStringLiteral(".txt"));
-            const QFileInfo fileFi(candidate);
-            if (!fileFi.exists()) {
-                return makeError(QStringLiteral("Spill-файл с идентификатором '%1' не найден в текущей сессии.").arg(spillId));
-            }
-            if (fileFi.isSymLink()) {
-                return makeError(QStringLiteral("Доступ к символической ссылке в каталоге spill-файлов запрещён."));
-            }
-            const QString canonFile = fileFi.canonicalFilePath();
-            const QString canonPrefix = canonDir.endsWith(QLatin1Char('/')) ? canonDir : (canonDir + QLatin1Char('/'));
-            if (canonFile.isEmpty() || !canonFile.startsWith(canonPrefix,
-#ifdef Q_OS_WIN
-                                                              Qt::CaseInsensitive
-#else
-                                                              Qt::CaseSensitive
-#endif
-                                                              )) {
-                return makeError(QStringLiteral("Доступ за пределы каталога spill-файлов текущей сессии запрещён."));
-            }
-            QFile f(canonFile);
-            if (!f.open(QIODevice::ReadOnly)) {
-                return makeError(QStringLiteral("Не удалось открыть spill-файл '%1': %2").arg(spillId, f.errorString()));
-            }
-            const QString fullText = QString::fromUtf8(f.readAll());
-            f.close();
-
-            const int totalChars = fullText.size();
-            int offset = qMax(0, arguments.value(QStringLiteral("offset_chars")).toInt(0));
-            const int maxChars = qBound(256, arguments.value(QStringLiteral("max_chars")).toInt(12000), 40000);
-            if (offset > totalChars) offset = totalChars;
-            if (offset > 0 && offset < totalChars && fullText.at(offset).isLowSurrogate()) {
-                --offset;
-            }
-            int end = qMin(totalChars, offset + maxChars);
-            if (end > offset && end < totalChars && fullText.at(end - 1).isHighSurrogate()) {
-                --end;
-            }
-            const QString chunk = fullText.mid(offset, end - offset);
-            const bool hasMore = end < totalChars;
-            return makeOk(QJsonObject{
-                {QStringLiteral("spill_id"), spillId},
-                {QStringLiteral("total_chars"), totalChars},
-                {QStringLiteral("offset_chars"), offset},
-                {QStringLiteral("returned_chars"), chunk.size()},
-                {QStringLiteral("has_more"), hasMore},
-                {QStringLiteral("next_offset_chars"), hasMore ? end : totalChars},
-                {QStringLiteral("content"), chunk}
-            });
+        if (toolName == QLatin1String("read_spilled_tool_output")
+            || (toolName == QLatin1String("read_document_content")
+                && arguments.contains(QStringLiteral("spill_id")))) {
+            return execReadSpilledToolOutput(arguments);
         }
         if (toolName == QLatin1String("delegate_engineering_task")) {
             return makeError(QStringLiteral(
@@ -5046,6 +5221,7 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         if (toolName == QLatin1String("ask_user_options")) return toolAskUserOptions(arguments);
         if (toolName == QLatin1String("manage_schedule")) return toolManageSchedule(arguments);
         if (toolName == QLatin1String("list_attached_folder")) return toolListAttachedFolder(arguments);
+        if (toolName == QLatin1String("query_project_graph")) return execQueryProjectGraphTool(arguments, ctx);
         if (toolName == QLatin1String("search_workspace_files")) return execSearchWorkspaceFilesTool(arguments, ctx);
         if (toolName == QLatin1String("manage_project_knowledge")) return execManageProjectKnowledgeTool(arguments, ctx);
         if (toolName == QLatin1String("write_workspace_file")) return toolWriteWorkspaceFile(arguments, ctx);
@@ -5056,6 +5232,33 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
     QJsonObject res = dispatch();
     if (!res.value("ok").toBool() && silentGuard && silentGuard->hasErrors()) {
         res.insert("error", silentGuard->appendToError(res.value("error").toString()));
+    }
+    {
+        QString wsDir = arguments.value(QStringLiteral("project_dir")).toString().trimmed();
+        if (wsDir.isEmpty()) {
+            const QString fp = arguments.value(QStringLiteral("file_path")).toString().trimmed();
+            if (!fp.isEmpty()) wsDir = QFileInfo(fp).absolutePath();
+        }
+        if (wsDir.isEmpty() && !ctx.trustedAllowedFolders.isEmpty()) {
+            wsDir = ctx.trustedAllowedFolders.first();
+        }
+        QString graphDb = arguments.value(QStringLiteral("graph_db_path")).toString().trimmed();
+        if (graphDb.isEmpty() && !wsDir.isEmpty()) {
+            const QString localDb = AiProjectSemanticGraph::defaultDbPathForProjectRoot(wsDir);
+            if (QFileInfo::exists(localDb)) {
+                graphDb = localDb;
+            } else {
+                const QString hash = QString::fromLatin1(
+                    QCryptographicHash::hash(AiProjectSemanticGraph::canonicalDocKeyForFile(wsDir).toUtf8(),
+                                             QCryptographicHash::Sha1).toHex().left(16));
+                QString baseTmp = AiHostRegistry::host() ? AiHostRegistry::host()->tempDataDir().trimmed() : QString();
+                if (baseTmp.isEmpty()) baseTmp = QDir::tempPath();
+                const QString cachedDb = QDir(QDir(baseTmp).filePath(QStringLiteral("aicore_project_graph_cache")))
+                                             .filePath(QStringLiteral("graph_%1.sqlite").arg(hash));
+                if (QFileInfo::exists(cachedDb)) graphDb = cachedDb;
+            }
+        }
+        res = AiAciRecoveryAdvisor::enrichToolResultIfNeeded(toolName, arguments, res, wsDir, graphDb);
     }
     return res;
 }
@@ -5323,6 +5526,9 @@ QJsonObject AiAgentService::finalizeBackgroundTool(const AiBackgroundToolTask &t
         if (silentGuard && silentGuard->hasErrors()) {
             finalRes.insert("error", silentGuard->appendToError(finalRes.value("error").toString()));
         }
+        const QString fp = task.originalArgs.value(QStringLiteral("file_path")).toString().trimmed();
+        const QString wsDir = fp.isEmpty() ? QString() : QFileInfo(fp).absolutePath();
+        finalRes = AiAciRecoveryAdvisor::enrichToolResultIfNeeded(task.toolName, task.originalArgs, finalRes, wsDir);
         return finalRes;
     }
 

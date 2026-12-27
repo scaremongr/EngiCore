@@ -1847,6 +1847,12 @@ QJsonObject AiDwgEngine::applyOptionalUpload(const QString &outPath, int srcPlot
 
 QJsonObject AiDwgEngine::inspectDwg(const QJsonObject &args)
 {
+    const QString rawPath = args.value(QStringLiteral("file_path")).toString().trimmed();
+    const QString rawExt = QFileInfo(rawPath).suffix().toLower();
+    if (rawExt == QLatin1String("lin") || rawExt == QLatin1String("pat") ||
+        args.value(QStringLiteral("mode")).toString().trimmed().toLower() == QLatin1String("pattern")) {
+        return inspectCadPattern(args);
+    }
     const QString tempDir = defaultTempDir();
     const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
     int plotId = 0;
