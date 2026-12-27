@@ -84,6 +84,9 @@ public:
     /// Cleans cloned <w:tr> before insertion (strips <w:tblHeader/> and <w:vMerge/>).
     static void prepareClonedTableRow(QDomElement &tr);
 
+    /// Writes the text into the cell at a visual column; false when the table has no such cell.
+    static bool setTableCellText(QDomDocument &dom, const QDomElement &tbl, int row, int col, const QString &text);
+
 private:
     static QJsonObject makeOk(const QJsonValue &result);
     static QJsonObject makeError(const QString &message);

@@ -7,6 +7,7 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QList>
+#include <QPair>
 #include <QString>
 #include <QStringList>
 
@@ -98,6 +99,11 @@ struct AICORE_EXPORT AiWordParagraph
     QStringList endnoteIds;
     QList<AiWordTextSpan> spans;
     QList<AiWordTextSpan> deletedSpans;
+    /// What a reader sees: powers, formulas, symbols, note marks, text boxes and hidden text written out. "text" stays the raw run text for locators.
+    QString readable;
+    QString numberText; ///< automatic number as Word shows it
+    QStringList hiddenTexts;
+    QList<QPair<QString, QString>> links; ///< text and external address
 
     QJsonObject toJson(bool includeSpans = false) const;
 };
@@ -106,10 +112,12 @@ struct AICORE_EXPORT AiWordTableCell
 {
     int rowIndex = 0;
     int colIndex = 0;
+    int gridCol = 0; ///< first column on the table grid
     int gridSpan = 1;
     QString vMerge;
     QList<AiWordBlock> blocks;
 
+    QString readableText() const;
     QString plainText() const;
     int nestedTableCount() const;
     QJsonObject toJson() const;
@@ -160,6 +168,7 @@ struct AICORE_EXPORT AiWordBlock
     AiWordTable table;
     QList<AiWordBlock> sdtBlocks;
 
+    QString readableText() const;
     QString plainText() const;
     QJsonObject toJson() const;
 };
@@ -179,6 +188,7 @@ struct AICORE_EXPORT AiWordNote
     QString id;
     QString noteKind;
     QString noteType;
+    int number = 0; ///< place among the notes of the text, from 1
     QString text;
     QList<AiWordBlock> blocks;
 

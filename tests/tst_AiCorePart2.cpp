@@ -173,10 +173,10 @@ void tst_AiCore::testOff06WordTrackChangesAndComments()
         "<w:ins w:id=\"10\" w:author=\"AuthorA\" w:date=\"2026-01-10T10:00:00Z\"><w:r><w:t>принятый</w:t></w:r></w:ins>"
         "<w:del w:id=\"11\" w:author=\"AuthorA\" w:date=\"2026-01-10T10:01:00Z\"><w:r><w:delText xml:space=\"preserve\"> удалённый</w:delText></w:r></w:del>"
         "<w:ins w:id=\"12\" w:author=\"AuthorB\" w:date=\"2026-01-10T10:02:00Z\"><w:r><w:t xml:space=\"preserve\"> чужой</w:t></w:r></w:ins>"
-        "<w:r><w:rPr><w:b/><w:rPrChange w:id=\"13\" w:author=\"AuthorB\" w:date=\"2026-01-10T10:03:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t xml:space=\"preserve\"> фрагмент</w:t></w:r>"
+        "<w:r><w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\"> фрагмент</w:t></w:r>"
         "<w:r><w:footnoteReference w:id=\"2\"/></w:r>"
         "</w:p>"
-        "<w:tbl><w:tr><w:tc><w:p w14:paraId=\"10000002\">"
+        "<w:tbl><w:tblGrid><w:gridCol w:w=\"5000\"/><w:tblGridChange w:id=\"13\"><w:tblGrid><w:gridCol w:w=\"4000\"/></w:tblGrid></w:tblGridChange></w:tblGrid><w:tr><w:tc><w:p w14:paraId=\"10000002\">"
         "<w:r><w:t>Норма </w:t></w:r><w:r><w:t>СП 484.</w:t></w:r><w:r><w:t>1311500</w:t></w:r>"
         "<w:ins w:id=\"14\" w:author=\"AuthorA\" w:date=\"2026-01-10T10:04:00Z\"><w:r><w:t xml:space=\"preserve\"> ред.1</w:t></w:r></w:ins>"
         "</w:p></w:tc></w:tr></w:tbl>"
@@ -219,16 +219,16 @@ void tst_AiCore::testOff06WordTrackChangesAndComments()
     QCOMPARE(inv0.comments.size(), 1);
     QCOMPARE(inv0.comments.first().anchoredText, QStringLiteral("Раздел "));
 
-    bool sawHeaderRev = false, sawFootnoteRev = false, sawTableRev = false, sawUnsupportedRPr = false;
+    bool sawHeaderRev = false, sawFootnoteRev = false, sawTableRev = false, sawUnsupportedGrid = false;
     for (const AiWordRevisionItem &r : inv0.revisions) {
         if (r.id == QLatin1String("15") && r.partPath == QLatin1String("word/header1.xml")) sawHeaderRev = true;
         if (r.id == QLatin1String("16") && r.partPath == QLatin1String("word/footnotes.xml")) sawFootnoteRev = true;
         if (r.id == QLatin1String("14") && r.inTable) sawTableRev = true;
         if (r.id == QLatin1String("13") && !r.supported && r.preservationPolicy == QLatin1String("preserved_unchanged")) {
-            sawUnsupportedRPr = true;
+            sawUnsupportedGrid = true;
         }
     }
-    QVERIFY(sawHeaderRev && sawFootnoteRev && sawTableRev && sawUnsupportedRPr);
+    QVERIFY(sawHeaderRev && sawFootnoteRev && sawTableRev && sawUnsupportedGrid);
 
     // 2. Reject explicit attempt to act on unsupported revision 13
     {
@@ -274,7 +274,7 @@ void tst_AiCore::testOff06WordTrackChangesAndComments()
 
     QVERIFY2(AiTestFixtures::verifyDocxXmlContains(step1Docx, {
         QStringLiteral("w:id=\"12\""),
-        QStringLiteral("w:rPrChange"),
+        QStringLiteral("w:tblGridChange"),
         QStringLiteral("принятый"),
         QStringLiteral("удалённый")
     }, &err), qPrintable(err));

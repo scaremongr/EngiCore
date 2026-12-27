@@ -2,6 +2,7 @@
 #include "AiCadOfficeEngine.h"
 #include "AiDwgEngine.h"
 #include "AiExcelProEngine.h"
+#include "documents/AiOoxmlPackage.h"
 #include "AiToolCancellation.h"
 #include "AiWebTools.h"
 #include "engineering/AiCalcInputReader.h"
@@ -9,6 +10,7 @@
 #include "engineering/AiEngineeringSolver.h"
 #include "intl/AiUnitCatalog.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
 #include <QHash>
@@ -866,6 +868,12 @@ QString flattenReadDocumentText(const QJsonObject &r)
         const QString t = hf.toObject().value("text").toString().trimmed();
         if (!t.isEmpty()) lines << (QStringLiteral("[Колонтитул] ") + t);
     }
+    for (const char *kind : {"footnotes", "endnotes"}) {
+        for (const QJsonValue &nv : r.value(QLatin1String(kind)).toArray()) {
+            const QString t = nv.toObject().value(QStringLiteral("text")).toString().trimmed();
+            if (!t.isEmpty()) lines << QStringLiteral("[Сноска %1] %2").arg(nv.toObject().value(QStringLiteral("number")).toInt()).arg(t);
+        }
+    }
     const QJsonArray orderedBlocks = r.value("ordered_blocks").toArray();
     if (!orderedBlocks.isEmpty()) {
         for (const QJsonValue &bv : orderedBlocks) {
@@ -1343,7 +1351,7 @@ bool readFullDocumentForCompare(const QString &filePath,
     bool usePagePagination = false;
     int totalReturned = 0;
 
-    QJsonArray allHeadersFooters;
+    QJsonArray allHeadersFooters, allFootnotes, allEndnotes;
     QJsonArray allParagraphs;
     QJsonArray allTables;
     QJsonArray allOrderedBlocks;
@@ -1387,6 +1395,8 @@ bool readFullDocumentForCompare(const QString &filePath,
             format = r.value(QStringLiteral("format")).toString();
             engine = r.value(QStringLiteral("engine")).toString();
             allHeadersFooters = r.value(QStringLiteral("headers_footers")).toArray();
+            allFootnotes = r.value(QStringLiteral("footnotes")).toArray();
+            allEndnotes = r.value(QStringLiteral("endnotes")).toArray();
         }
         for (const QJsonValue &uv : r.value(QStringLiteral("unsupported_parts")).toArray()) {
             unsupportedSet.insert(uv.toString());
@@ -1460,6 +1470,8 @@ bool readFullDocumentForCompare(const QString &filePath,
     combinedOut.insert(QStringLiteral("format"), format);
     combinedOut.insert(QStringLiteral("engine"), engine);
     combinedOut.insert(QStringLiteral("headers_footers"), allHeadersFooters);
+    combinedOut.insert(QStringLiteral("footnotes"), allFootnotes);
+    combinedOut.insert(QStringLiteral("endnotes"), allEndnotes);
     combinedOut.insert(QStringLiteral("paragraphs"), allParagraphs);
     combinedOut.insert(QStringLiteral("tables"), allTables);
     combinedOut.insert(QStringLiteral("ordered_blocks"), allOrderedBlocks);
@@ -2692,6 +2704,30 @@ QJsonObject AiEngineeringTools::compareDocumentVersions(const QJsonObject &args)
         };
     }
 
-    outObj.insert(QStringLiteral("identical"), addedCount == 0 && removedCount == 0);
+    bool sameContent = addedCount == 0 && removedCount == 0;
+    if (extOld == QStringLiteral("docx") && extNew == QStringLiteral("docx")) {
+        // the text says nothing about pictures and look: pictures are compared by content, the look is named as not compared
+        AiOoxmlPackage a, b;
+        const AiOoxmlLimits limits = AiOoxmlArchive::effectiveDefaultLimits();
+        if (a.open(oldPath, limits) && b.open(newPath, limits)) {
+            auto pictures = [](const AiOoxmlPackage &p) {
+                QStringList v;
+                for (const QString &n : p.partPaths()) if (n.startsWith(QStringLiteral("word/media/"), Qt::CaseInsensitive)) v.append(QString::fromLatin1(QCryptographicHash::hash(p.partBytes(n), QCryptographicHash::Sha256).toHex()));
+                v.sort();
+                return v;
+            };
+            if (pictures(a) != pictures(b)) {
+                sameContent = false;
+                QJsonArray list = outObj.value(QStringLiteral("changes")).toArray();
+                list.append(QJsonObject{{"type", QStringLiteral("pictures_changed")}, {"text", QStringLiteral("Набор рисунков в документах различается.")}});
+                outObj.insert(QStringLiteral("changes"), list);
+            }
+            if (sameContent && a.partBytes(a.mainDocumentPartPath()) != b.partBytes(b.mainDocumentPartPath())) {
+                outObj.insert(QStringLiteral("note"), QStringLiteral("Текст, сноски, колонтитулы и рисунки совпадают, но разметка файлов различается: оформление, автоматические номера и исправления здесь не сравниваются. Для них есть redline."));
+            }
+        }
+        outObj.insert(QStringLiteral("not_compared"), QJsonArray{QStringLiteral("formatting"), QStringLiteral("automatic_numbers"), QStringLiteral("tracked_changes")});
+    }
+    outObj.insert(QStringLiteral("identical"), sameContent);
     return makeOk(outObj);
 }
