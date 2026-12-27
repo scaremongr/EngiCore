@@ -2637,6 +2637,12 @@ SingleWebQueryOutcome executeSingleWebQuery(const QString &rawQuery,
 
 QJsonObject AiWebTools::webSearch(const QJsonObject &args)
 {
+    // A known address is opened, not searched for.
+    if (!args.value(QStringLiteral("url")).toString().trimmed().isEmpty() &&
+        args.value(QStringLiteral("query")).toString().trimmed().isEmpty() &&
+        args.value(QStringLiteral("queries")).toArray().isEmpty()) {
+        return fetchWebPage(args);
+    }
     return webSearchWithConfig(args, config(), nullptr);
 }
 

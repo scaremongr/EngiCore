@@ -5283,6 +5283,27 @@ QJsonObject AiDwgEngine::extractDwgBlockCatalog(const QJsonObject &args)
 
 QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
 {
+    // Ready PDFs and scans are stitched as they are, without a drawing engine.
+    if (!args.value(QStringLiteral("sources")).toArray().isEmpty()) {
+        for (const char *k : {"drawings", "input_dir", "folder_path"}) {
+            const QJsonValue v = args.value(QLatin1String(k));
+            if (!v.toArray().isEmpty() || !v.toString().trimmed().isEmpty()) {
+                return QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("error"),
+                                    QStringLiteral("Укажите либо sources (готовые PDF и сканы), либо чертежи (%1), но не вместе: "
+                                                   "сначала выпустите альбом из DWG, затем сшейте его с остальными PDF.")
+                                        .arg(QLatin1String(k))}};
+            }
+        }
+        QJsonObject merge = args;
+        if (!merge.contains(QStringLiteral("output_path"))) {
+            merge.insert(QStringLiteral("output_path"), merge.value(QStringLiteral("output_pdf")));
+        }
+        if (!merge.contains(QStringLiteral("title"))) {
+            merge.insert(QStringLiteral("title"), merge.value(QStringLiteral("album_title")));
+        }
+        return AiCadOfficeEngine::mergePdfFiles(merge);
+    }
     const QString tempDir = defaultTempDir();
     const QString uid = QUuid::createUuid().toString(QUuid::Id128).left(8);
 

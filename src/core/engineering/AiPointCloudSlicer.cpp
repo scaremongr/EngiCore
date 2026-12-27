@@ -3,11 +3,14 @@
 #include "AiFileBoundaryPolicy.h"
 #include "AiToolCancellation.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QFont>
+#include <QGuiApplication>
 #include <QJsonArray>
+#include <QLineF>
 #include <QPainter>
 #include <QPen>
 #include <QSet>
@@ -983,6 +986,7 @@ QJsonObject AiPointCloudSliceResult::statsJson() const
         {QStringLiteral("slice_points_count"), slicePoints2D.size()},
         {QStringLiteral("extracted_segments_count"), extractedSegments.size()},
         {QStringLiteral("wall_centerlines_count"), wallCenterlines.size()},
+        {QStringLiteral("building_rotation_deg"), dominantAxisDeg},
         {QStringLiteral("detected_horizontal_planes_z"), planesArr},
         {QStringLiteral("bounds_2d_m"), QJsonArray{
              bounds2DM.left(), bounds2DM.top(), bounds2DM.right(), bounds2DM.bottom()}},
@@ -1128,21 +1132,59 @@ bool fitLine2DPca(const QList<QPointF> &pts,
     return true;
 }
 
+/// Rotation of the building in (-45, 45] deg: length-weighted mean direction of the walls modulo 90 deg.
+/// Walls that run across the leading direction (bays, ramps) do not pull it.
+double dominantAxisDeg(const QList<AiPointCloudSegment2D> &segs)
+{
+    double longest = 0.0;
+    for (const AiPointCloudSegment2D &s : segs) longest = qMax(longest, QLineF(s.p1, s.p2).length());
+    if (longest <= 0.0) return 0.0;
+
+    auto fold = [](double deg) { // to (-45, 45]
+        deg = std::fmod(deg, 90.0);
+        if (deg > 45.0) deg -= 90.0;
+        if (deg <= -45.0) deg += 90.0;
+        return deg;
+    };
+    double best = 0.0, bestWeight = -1.0;
+    for (const AiPointCloudSegment2D &ref : segs) {
+        const double refAng = fold(pcAngleDeg180(ref.p1, ref.p2));
+        double w = 0.0, sum = 0.0;
+        for (const AiPointCloudSegment2D &s : segs) {
+            const double len = QLineF(s.p1, s.p2).length();
+            const double off = fold(pcAngleDeg180(s.p1, s.p2) - refAng);
+            if (std::fabs(off) > 1.5) continue;
+            // The angular error of a fitted wall falls with its length, hence the squared weight.
+            w += len * len;
+            sum += len * len * off;
+        }
+        if (w > bestWeight) {
+            bestWeight = w;
+            best = fold(refAng + sum / w);
+        }
+    }
+    // A turn that moves the ends of the longest wall by less than a centimetre is scan noise.
+    return 0.5 * longest * std::sin(qDegreesToRadians(std::fabs(best))) <= 0.01 ? 0.0 : best;
+}
+
 void regularizeAndStitchSliceSegments(QList<AiPointCloudSegment2D> &segs,
-                                      const AiPointCloudSliceOptions &opts)
+                                      const AiPointCloudSliceOptions &opts,
+                                      double axisDeg)
 {
     if (segs.isEmpty()) return;
 
-    // 1. Orthogonal angle snapping (0 deg / 90 deg within orthoSnapTolDeg)
+    // 1. Orthogonal angle snapping to the building axes (within orthoSnapTolDeg and orthoSnapMaxShiftM)
     if (opts.regularizeOrthogonal && opts.orthoSnapTolDeg > 0.0) {
         for (AiPointCloudSegment2D &s : segs) {
             const double len = std::hypot(s.p2.x() - s.p1.x(), s.p2.y() - s.p1.y());
             if (len < 1e-6) continue;
             const double ang = pcAngleDeg180(s.p1, s.p2);
-            double snapTarget = -1.0;
-            if (pcAngleDiff180(ang, 0.0) <= opts.orthoSnapTolDeg) snapTarget = 0.0;
-            else if (pcAngleDiff180(ang, 90.0) <= opts.orthoSnapTolDeg) snapTarget = 90.0;
-            if (snapTarget >= 0.0) {
+            const double axisA = std::fmod(axisDeg + 180.0, 180.0);
+            const double axisB = std::fmod(axisDeg + 90.0, 180.0);
+            const double snapTarget = pcAngleDiff180(ang, axisA) <= pcAngleDiff180(ang, axisB) ? axisA : axisB;
+            const double turn = pcAngleDiff180(ang, snapTarget);
+            if (turn <= opts.orthoSnapTolDeg &&
+                0.5 * len * std::sin(qDegreesToRadians(turn)) <= opts.orthoSnapMaxShiftM) {
                 const QPointF mid = 0.5 * (s.p1 + s.p2);
                 const double rad = qDegreesToRadians(snapTarget);
                 const QPointF dir(std::cos(rad), std::sin(rad));
@@ -1861,7 +1903,14 @@ bool AiPointCloudSlicer::extractSlice(const AiPointCloudData &cloud,
     }
 
     // 4. Orthogonal regularization, collinear stitching, corner snapping, and double-sided wall pairing
-    regularizeAndStitchSliceSegments(out.extractedSegments, options);
+    if (options.mode == AiPointCloudSliceOptions::Mode::HorizontalPlan) {
+        out.dominantAxisDeg = dominantAxisDeg(out.extractedSegments);
+    }
+    regularizeAndStitchSliceSegments(out.extractedSegments, options, out.dominantAxisDeg);
+    if (out.extractedSegments.size() >= options.ransacMaxSegments) {
+        out.limitations << QStringLiteral("Достигнут предел %1 линий на срез: часть контуров могла не попасть в чертёж.")
+                               .arg(options.ransacMaxSegments);
+    }
     if (options.mode == AiPointCloudSliceOptions::Mode::HorizontalPlan) {
         detectPairedWallCenterlines(out.extractedSegments, options, out.wallCenterlines);
     }
@@ -1980,6 +2029,8 @@ bool AiPointCloudSlicer::renderSlicePreviewPng(const AiPointCloudSliceResult &sl
     QImage img(W, H, QImage::Format_RGB32);
     img.fill(QColor(15, 23, 42)); // Deep engineering slate background
 
+    // Fonts exist only in a GUI application; a console host gets the picture without captions.
+    const bool canDrawText = qobject_cast<QGuiApplication *>(QCoreApplication::instance()) != nullptr;
     QPainter p(&img);
     p.setRenderHint(QPainter::Antialiasing, true);
 
@@ -2032,7 +2083,7 @@ bool AiPointCloudSlicer::renderSlicePreviewPng(const AiPointCloudSliceResult &sl
         for (double z : slice.detectedHorizontalPlanesZ) {
             const double py = worldToPx(QPointF(minU, z)).y();
             p.drawLine(QPointF(padLeft, py), QPointF(W - padRight, py));
-            p.drawText(QPointF(padLeft + 6, py - 5),
+            if (canDrawText) p.drawText(QPointF(padLeft + 6, py - 5),
                        QStringLiteral("Z=%1%2 м").arg(z >= 0.0 ? QStringLiteral("+") : QString()).arg(z, 0, 'f', 2));
         }
     }
@@ -2059,10 +2110,12 @@ bool AiPointCloudSlicer::renderSlicePreviewPng(const AiPointCloudSliceResult &sl
 
     // 5. Header bar & metric scale bar
     p.fillRect(0, 0, W, padTop - 8, QColor(15, 23, 42, 235));
-    QFont titleFont(QStringLiteral("DejaVu Sans"));
-    titleFont.setPixelSize(16);
-    titleFont.setBold(true);
-    p.setFont(titleFont);
+    if (canDrawText) {
+        QFont titleFont(QStringLiteral("DejaVu Sans"));
+        titleFont.setPixelSize(16);
+        titleFont.setBold(true);
+        p.setFont(titleFont);
+    }
     p.setPen(QColor(241, 245, 249));
     const QString header = (slice.mode == AiPointCloudSliceOptions::Mode::HorizontalPlan)
         ? QStringLiteral("Облако точек: срез плана Z=%1 м (±%2 м) · точек: %3 · контуров стен: %4")
@@ -2073,7 +2126,7 @@ bool AiPointCloudSlicer::renderSlicePreviewPng(const AiPointCloudSliceResult &sl
         : QStringLiteral("Облако точек: вертикальный профиль · точек: %1 · сегментов: %2")
               .arg(slice.slicePoints2D.size())
               .arg(slice.extractedSegments.size());
-    p.drawText(QRectF(16, 8, W - 32, 32), Qt::AlignVCenter | Qt::AlignLeft, header);
+    if (canDrawText) p.drawText(QRectF(16, 8, W - 32, 32), Qt::AlignVCenter | Qt::AlignLeft, header);
 
     // Metric scale bar at bottom-right
     double barMeters = 1.0;
@@ -2093,11 +2146,13 @@ bool AiPointCloudSlicer::renderSlicePreviewPng(const AiPointCloudSliceResult &sl
     p.drawLine(QPointF(bx0, by), QPointF(bx1, by));
     p.drawLine(QPointF(bx0, by - 6), QPointF(bx0, by + 6));
     p.drawLine(QPointF(bx1, by - 6), QPointF(bx1, by + 6));
-    QFont barFont(QStringLiteral("DejaVu Sans"));
-    barFont.setPixelSize(13);
-    p.setFont(barFont);
-    p.drawText(QRectF(bx0, by - 26, barPx, 20), Qt::AlignCenter,
-               QStringLiteral("%1 м").arg(barMeters, 0, 'f', barMeters < 1.0 ? 1 : 0));
+    if (canDrawText) {
+        QFont barFont(QStringLiteral("DejaVu Sans"));
+        barFont.setPixelSize(13);
+        p.setFont(barFont);
+        p.drawText(QRectF(bx0, by - 26, barPx, 20), Qt::AlignCenter,
+                   QStringLiteral("%1 м").arg(barMeters, 0, 'f', barMeters < 1.0 ? 1 : 0));
+    }
 
     p.end();
 

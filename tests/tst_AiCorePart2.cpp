@@ -5592,7 +5592,7 @@ void tst_AiCore::testEco01To04CadEcoTools()
             {QStringLiteral("file_path"), samplePath},
             {QStringLiteral("script_content"), QStringLiteral("; no console\n")},
             {QStringLiteral("output_path"), QStringLiteral("eco_script_out/noacad.dwg")},
-            {QStringLiteral("autocad_console_path"), tmp.filePath(QStringLiteral("no_such_accoreconsole.exe"))}
+            {QStringLiteral("autocad_console_path"), tmp.filePath(QStringLiteral("missing/accoreconsole.exe"))}
         },
         chatCtx);
     QVERIFY(!noAcad.value(QStringLiteral("ok")).toBool());
@@ -6116,7 +6116,7 @@ exit 0
                     {QStringLiteral("file_path"), QDir::toNativeSeparators(samplePath)},
                     {QStringLiteral("script_content"), QStringLiteral("; no console\n")},
                     {QStringLiteral("output_path"), QStringLiteral("eco_script_out/noacad.dwg")},
-                    {QStringLiteral("autocad_console_path"), tmp.filePath(QStringLiteral("no_such_accoreconsole.exe"))}
+                    {QStringLiteral("autocad_console_path"), tmp.filePath(QStringLiteral("missing/accoreconsole.exe"))}
                 },
                 chatCtx);
             QVERIFY(!noAcad.value(QStringLiteral("ok")).toBool());

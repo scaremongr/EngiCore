@@ -7,6 +7,8 @@
 #include "AiPrivacyShield.h"
 #include "AiTestFixtures.h"
 #include "artifacts/AiDraftTransaction.h"
+#include "documents/AiRasterToCadVectorizer.h"
+#include "engineering/AiPointCloudSlicer.h"
 #include "runtime/AiAgentRunner.h"
 #include "runtime/AiModelTransport.h"
 
@@ -20,15 +22,79 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLineF>
+#include <QPainter>
+#include <QPdfWriter>
+#include <QProcess>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QtMath>
 #include <QtTest/QtTest>
+#include <functional>
+#include <random>
 
 namespace {
+
+/// Interior faces of a rectangular building, `w` x `h` metres, turned by `deg`: 5 mm of scan noise.
+QByteArray syntheticRoomXyz(double w, double h, double deg, double shiftX = 0.0, double unitsPerMetre = 1.0)
+{
+    std::mt19937 rng(7);
+    std::normal_distribution<double> noise(0.0, 0.005);
+    const double c = std::cos(qDegreesToRadians(deg)), s = std::sin(qDegreesToRadians(deg));
+    QByteArray out;
+    auto put = [&](double x, double y, double z) {
+        x += noise(rng); y += noise(rng); z += noise(rng);
+        const double px = (x * c - y * s + shiftX) * unitsPerMetre, py = (x * s + y * c) * unitsPerMetre;
+        out += QByteArray::number(px, 'f', 4) + ' ' + QByteArray::number(py, 'f', 4) + ' ' +
+               QByteArray::number(z * unitsPerMetre, 'f', 4) + '\n';
+    };
+    for (double z = 0.0; z <= 2.8; z += 0.1) {
+        for (double x = 0.0; x <= w; x += 0.04) { put(x, 0.0, z); put(x, h, z); }
+        for (double y = 0.0; y <= h; y += 0.04) { put(0.0, y, z); put(w, y, z); }
+    }
+    for (double x = 0.0; x <= w; x += 0.1) {
+        for (double y = 0.0; y <= h; y += 0.1) { put(x, y, 0.0); put(x, y, 2.8); }
+    }
+    return out;
+}
+
+/// Minimal DXF with one line, in the given $INSUNITS (4 = mm, 6 = m).
+QByteArray lineDxf(int insUnits, double x2)
+{
+    return QStringLiteral("0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$INSUNITS\n70\n%1\n0\nENDSEC\n"
+                          "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0.0\n20\n0.0\n30\n0.0\n11\n%2\n21\n0.0\n31\n0.0\n"
+                          "0\nENDSEC\n0\nEOF\n").arg(insUnits).arg(x2, 0, 'f', 3).toLatin1();
+}
+
+/// A scanned sheet 1800 x 1400 px: frame, `draw`, grey-level noise.
+QImage scanPage(const std::function<void(QPainter &)> &draw)
+{
+    QImage img(1800, 1400, QImage::Format_Grayscale8);
+    img.fill(255);
+    QPainter p(&img);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(QPen(Qt::black, 3));
+    p.drawRect(60, 60, 1680, 1280);
+    draw(p);
+    p.end();
+    std::mt19937 rng(3);
+    std::uniform_int_distribution<int> noise(-12, 12);
+    for (int y = 0; y < img.height(); ++y) {
+        uchar *line = img.scanLine(y);
+        for (int x = 0; x < img.width(); ++x) line[x] = uchar(qBound(0, line[x] + noise(rng), 255));
+    }
+    return img;
+}
+
+QString oneLine(const QJsonObject &o)
+{
+    return QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)).left(1500);
+}
 
 [[maybe_unused]] AiRecordedTurn textTurn(const QString &id, const QString &text)
 {
@@ -208,6 +274,16 @@ private slots:
     void initTestCase();
 
     void testJournalNeverDeletesFilesItDidNotSeeCreated();
+    void testVersionComparisonUsesRealUnits();
+    void testPackageTargetsAreCheckedAgainstTheBoundary();
+    void testRotatedBuildingKeepsItsAngle();
+    void testPointCloudToolProtectsTheScanAndChecksArguments();
+    void testPointCloudUnitsAndWorldCoordinates();
+    void testVisibleToolsCoverHiddenFeatures();
+    void testConsoleRendersPointCloudPreview();
+    void testScanUsesTheResolutionStoredInTheFile();
+    void testScanKeepsSlopesPolygonsAndCrossedCircles();
+    void testTiffAndFullSizeSheetsOpen();
 #ifdef AICORE_HAS_UI
     void testAskModeConfirmsWritesAndHonoursRefusal();
     void testAskModeCoversDelegatedWrites();
@@ -242,6 +318,352 @@ void tst_AiStabilization101::testJournalNeverDeletesFilesItDidNotSeeCreated()
     QVERIFY2(QFileInfo::exists(old), "undo deleted a file that may have existed before the turn");
     QVERIFY(deleted.isEmpty());
     QVERIFY2(err.contains(QStringLiteral("album.pdf")), qPrintable(err));
+}
+
+void tst_AiStabilization101::testVersionComparisonUsesRealUnits()
+{
+    if (AiDwgEngine::findDwgCoreExe().isEmpty()) QSKIP("AiDwgCore is not available");
+    QTemporaryDir tmp;
+    AiAgentService svc;
+    auto compare = [&](int units, double oldX, double newX) {
+        const QString a = tmp.filePath(QStringLiteral("a.dxf")), b = tmp.filePath(QStringLiteral("b.dxf"));
+        writeBytes(a, lineDxf(units, oldX));
+        writeBytes(b, lineDxf(units, newX));
+        return svc.executeTool(QStringLiteral("compare_document_versions"),
+                               QJsonObject{{QStringLiteral("file_path_old"), a}, {QStringLiteral("file_path_new"), b}},
+                               AiToolExecutionContext::makeTrustedProgrammatic());
+    };
+    // A wall in a drawing in metres became half a metre longer.
+    const QJsonObject metres = compare(6, 6.0, 6.5);
+    QVERIFY2(metres.value(QStringLiteral("ok")).toBool(), qPrintable(oneLine(metres)));
+    const QJsonObject r = metres.value(QStringLiteral("result")).toObject();
+    QVERIFY2(r.value(QStringLiteral("identical")).isBool() && !r.value(QStringLiteral("identical")).toBool(), qPrintable(oneLine(metres)));
+    const QJsonObject geom = r.value(QStringLiteral("geometric_diff")).toObject();
+    QCOMPARE(geom.value(QStringLiteral("tolerance_mm")).toDouble(), 2.0);
+    QCOMPARE(geom.value(QStringLiteral("units_new")).toString(), QStringLiteral("Meters"));
+    // The same file twice is identical.
+    QVERIFY(compare(6, 6.0, 6.0).value(QStringLiteral("result")).toObject().value(QStringLiteral("identical")).toBool());
+}
+
+void tst_AiStabilization101::testPackageTargetsAreCheckedAgainstTheBoundary()
+{
+    QTemporaryDir tmp;
+    QTemporaryDir outside;
+    writeBytes(tmp.filePath(QStringLiteral("style.ctb")), "ctb");
+    AiFileBoundaryContext b;
+    b.enforceBoundaries = true;
+    b.allowedReadRoots = {tmp.path()};
+    b.allowedWriteRoots = {tmp.path()};
+    b.workspaceOutputRoot = tmp.path();
+    b.allowTempReads = b.allowTempWrites = false; // the test folders are inside the system one
+    auto check = [&](const QString &target) {
+        return AiFileBoundaryPolicy::validate(QStringLiteral("package_dwg_etransmit"), QJsonObject{
+            {QStringLiteral("output_zip_path"), tmp.filePath(QStringLiteral("p.zip"))},
+            {QStringLiteral("include_files"), QJsonArray{QJsonObject{
+                {QStringLiteral("file_path"), tmp.filePath(QStringLiteral("style.ctb"))},
+                {QStringLiteral("target_path"), target}}}}}, b).allowed;
+    };
+    QVERIFY(check(QStringLiteral("styles/style.ctb")));
+    QVERIFY2(!check(outside.filePath(QStringLiteral("style.ctb"))), "an absolute target outside the workspace was accepted");
+    QVERIFY2(!check(QStringLiteral("../../style.ctb")), "a target above the workspace was accepted");
+}
+
+void tst_AiStabilization101::testRotatedBuildingKeepsItsAngle()
+{
+    QTemporaryDir tmp;
+    for (const double deg : {0.0, 2.5, -2.0, 30.0}) {
+        const QString xyz = tmp.filePath(QStringLiteral("room.xyz"));
+        QVERIFY(writeBytes(xyz, syntheticRoomXyz(12.0, 8.0, deg)));
+        AiPointCloudData cloud;
+        QVERIFY2(AiPointCloudSlicer::loadPointCloud(xyz, AiPointCloudLoadOptions{}, cloud), qPrintable(cloud.error));
+        AiPointCloudSliceResult slice;
+        QVERIFY2(AiPointCloudSlicer::extractSlice(cloud, AiPointCloudSliceOptions{}, slice), qPrintable(slice.error));
+        const double c = std::cos(qDegreesToRadians(deg)), s = std::sin(qDegreesToRadians(deg));
+        for (const QPointF &corner : {QPointF(0, 0), QPointF(12, 0), QPointF(12, 8), QPointF(0, 8)}) {
+            const QPointF world(corner.x() * c - corner.y() * s, corner.x() * s + corner.y() * c);
+            double best = 1e9;
+            for (const AiPointCloudSegment2D &seg : std::as_const(slice.extractedSegments)) {
+                best = qMin(best, qMin(QLineF(seg.p1, world).length(), QLineF(seg.p2, world).length()));
+            }
+            QVERIFY2(best <= 0.03, qPrintable(QStringLiteral("turn %1 deg: corner (%2, %3) is off by %4 m")
+                                                  .arg(deg).arg(corner.x()).arg(corner.y()).arg(best, 0, 'f', 3)));
+        }
+    }
+}
+
+void tst_AiStabilization101::testPointCloudToolProtectsTheScanAndChecksArguments()
+{
+    QTemporaryDir tmp;
+    const QString scan = tmp.filePath(QStringLiteral("scan.xyz"));
+    const QByteArray original = syntheticRoomXyz(6.0, 4.0, 0.0);
+    QVERIFY(writeBytes(scan, original));
+    AiAgentService svc;
+    auto run = [&](QJsonObject extra) {
+        extra.insert(QStringLiteral("file_path"), scan);
+        return svc.executeTool(QStringLiteral("slice_ifc_to_dwg"), extra, AiToolExecutionContext::makeTrustedProgrammatic());
+    };
+    QVERIFY(!run({{QStringLiteral("output_path"), scan}}).value(QStringLiteral("ok")).toBool());
+    QVERIFY2(readBytes(scan) == original, "the source scan was overwritten");
+    QVERIFY(!run({{QStringLiteral("output_path"), tmp.filePath(QStringLiteral("plan.dwg"))}}).value(QStringLiteral("ok")).toBool());
+    QVERIFY(!QFileInfo::exists(tmp.filePath(QStringLiteral("plan.dwg"))));
+    QVERIFY(!run({{QStringLiteral("views"), QJsonArray{QStringLiteral("facade_south")}}}).value(QStringLiteral("ok")).toBool());
+    const QString dxf = tmp.filePath(QStringLiteral("plan.dxf"));
+    const QJsonObject ok = run({{QStringLiteral("output_path"), dxf}});
+    QVERIFY2(ok.value(QStringLiteral("ok")).toBool(), qPrintable(oneLine(ok)));
+    QVERIFY(QFileInfo(dxf).size() > 0);
+}
+
+void tst_AiStabilization101::testPointCloudUnitsAndWorldCoordinates()
+{
+    QTemporaryDir tmp;
+    AiAgentService svc;
+    const QString mm = tmp.filePath(QStringLiteral("mm.xyz"));
+    QVERIFY(writeBytes(mm, syntheticRoomXyz(6.0, 4.0, 0.0, 0.0, 1000.0)));
+    const QJsonObject rm = svc.executeTool(QStringLiteral("slice_ifc_to_dwg"), QJsonObject{
+        {QStringLiteral("file_path"), mm}, {QStringLiteral("point_units"), QStringLiteral("mm")},
+        {QStringLiteral("output_path"), tmp.filePath(QStringLiteral("mm.dxf"))}}, AiToolExecutionContext::makeTrustedProgrammatic());
+    QVERIFY2(rm.value(QStringLiteral("ok")).toBool(), qPrintable(oneLine(rm)));
+    const QJsonArray box = rm.value(QStringLiteral("result")).toObject().value(QStringLiteral("bounds_2d_m")).toArray();
+    QVERIFY2(qAbs(box.at(2).toDouble() - box.at(0).toDouble() - 6.0) < 0.1, qPrintable(oneLine(rm)));
+
+    // A section at X = 500003 of a scan in city coordinates.
+    const QString geo = tmp.filePath(QStringLiteral("geo.xyz"));
+    QVERIFY(writeBytes(geo, syntheticRoomXyz(6.0, 4.0, 0.0, 500000.0)));
+    const QJsonObject rs = svc.executeTool(QStringLiteral("slice_ifc_to_dwg"), QJsonObject{
+        {QStringLiteral("file_path"), geo}, {QStringLiteral("views"), QJsonArray{QStringLiteral("section")}},
+        {QStringLiteral("section_axis"), QStringLiteral("x")}, {QStringLiteral("section_cut_m"), 500003.0},
+        {QStringLiteral("output_path"), tmp.filePath(QStringLiteral("geo.dxf"))}}, AiToolExecutionContext::makeTrustedProgrammatic());
+    QVERIFY2(rs.value(QStringLiteral("ok")).toBool(), qPrintable(oneLine(rs)));
+}
+
+void tst_AiStabilization101::testVisibleToolsCoverHiddenFeatures()
+{
+    AiAgentService svc;
+    QSet<QString> visible;
+    for (const QJsonValue &v : svc.openAiToolDefinitionsForProfile(false, QStringLiteral("RU_GOST"), AiToolScope::All)) {
+        visible.insert(v.toObject().value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString());
+    }
+    QVERIFY2(visible.contains(QStringLiteral("slice_ifc_to_dwg")), "point clouds are out of reach for the model");
+    QVERIFY(visible.size() <= 50);
+    QVERIFY(AiAgentService::detectToolGroupsForContext(QStringLiteral("Сделай план по облаку точек"), {}).contains(QStringLiteral("bim")));
+    QVERIFY(AiAgentService::detectToolGroupsForContext(QString(), {QStringLiteral("las")}).contains(QStringLiteral("bim")));
+
+    // Stitching ready PDFs through the visible album tool.
+    if (!AiDwgEngine::findDwgCoreExe().isEmpty()) {
+        QTemporaryDir tmp;
+        const QString p1 = tmp.filePath(QStringLiteral("1.pdf")), p2 = tmp.filePath(QStringLiteral("2.pdf"));
+        for (const QString &p : {p1, p2}) {
+            QPdfWriter pdf(p);
+            QPainter painter(&pdf);
+            painter.drawRect(100, 100, 2000, 1000);
+        }
+        const QString out = tmp.filePath(QStringLiteral("all.pdf"));
+        const QJsonObject merged = svc.executeTool(QStringLiteral("publish_dwg_album"), QJsonObject{
+            {QStringLiteral("sources"), QJsonArray{QJsonObject{{QStringLiteral("file_path"), p1}}, p2}},
+            {QStringLiteral("output_pdf"), out}}, AiToolExecutionContext::makeTrustedProgrammatic());
+        QVERIFY2(merged.value(QStringLiteral("ok")).toBool(), qPrintable(oneLine(merged)));
+        QVERIFY(QFileInfo(out).size() > 0);
+    }
+    // Clashes and page reading are reachable; a bad input proves which engine answered.
+    const QJsonObject clash = svc.executeTool(QStringLiteral("audit_ifc_model"), QJsonObject{
+        {QStringLiteral("file_path"), QStringLiteral("C:/nope/a.ifc")}, {QStringLiteral("file_path_b"), QStringLiteral("C:/nope/b.ifc")}},
+        AiToolExecutionContext::makeTrustedProgrammatic());
+    QVERIFY2(clash.value(QStringLiteral("error")).toString().contains(QStringLiteral("IFC A")), qPrintable(oneLine(clash)));
+    const QJsonObject page = svc.executeTool(QStringLiteral("web_search"),
+        QJsonObject{{QStringLiteral("url"), QStringLiteral("file:///C:/secret.txt")}}, AiToolExecutionContext::makeTrustedProgrammatic());
+    QVERIFY(!page.value(QStringLiteral("ok")).toBool());
+    QVERIFY2(page.value(QStringLiteral("error")).toString().contains(QStringLiteral("http")), qPrintable(oneLine(page)));
+    // Writing an issue archive is a write, not a read.
+    QVERIFY(!svc.isReadOnlyToolCall(QStringLiteral("audit_ifc_model"), QJsonObject{
+        {QStringLiteral("file_path"), QStringLiteral("a.ifc")}, {QStringLiteral("clash_check"), true},
+        {QStringLiteral("output_bcf_path"), QStringLiteral("x.bcfzip")}}));
+}
+
+void tst_AiStabilization101::testConsoleRendersPointCloudPreview()
+{
+#ifdef Q_OS_WIN
+    const QString exe = QCoreApplication::applicationDirPath() + QStringLiteral("/AiCoreCheck.exe");
+#else
+    const QString exe = QCoreApplication::applicationDirPath() + QStringLiteral("/AiCoreCheck");
+#endif
+    if (!QFileInfo::exists(exe)) QSKIP("AiCoreCheck is not built");
+    QTemporaryDir tmp;
+    QVERIFY(writeBytes(tmp.filePath(QStringLiteral("scan.xyz")), syntheticRoomXyz(6.0, 4.0, 0.0)));
+    auto line = [](int id, const QString &method, const QJsonObject &params) {
+        return QJsonDocument(QJsonObject{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")}, {QStringLiteral("id"), id},
+                                         {QStringLiteral("method"), method}, {QStringLiteral("params"), params}})
+                   .toJson(QJsonDocument::Compact) + '\n';
+    };
+    QProcess p;
+    p.setWorkingDirectory(tmp.path());
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.remove(QStringLiteral("QT_QPA_PLATFORM")); // as a user starts it
+    env.remove(QStringLiteral("QT_QPA_FONTDIR"));
+    p.setProcessEnvironment(env);
+    p.start(exe, {QStringLiteral("--mcp"), QStringLiteral("--workspace"), tmp.path(), QStringLiteral("--mode"), QStringLiteral("autonomous")});
+    QVERIFY(p.waitForStarted(10000));
+    p.write(line(1, QStringLiteral("initialize"), QJsonObject{{QStringLiteral("protocolVersion"), QStringLiteral("2024-11-05")}}));
+    p.write(line(2, QStringLiteral("tools/call"), QJsonObject{
+        {QStringLiteral("name"), QStringLiteral("slice_ifc_to_dwg")},
+        {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("file_path"), tmp.filePath(QStringLiteral("scan.xyz"))},
+                                                  {QStringLiteral("output_path"), tmp.filePath(QStringLiteral("plan.dxf"))}}}}));
+    p.closeWriteChannel();
+    QVERIFY2(p.waitForFinished(60000), "the console server hangs");
+    const QByteArray err = p.readAllStandardError();
+    QVERIFY2(p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0,
+             qPrintable(QStringLiteral("exit %1: %2").arg(p.exitCode()).arg(QString::fromLocal8Bit(err.left(600)))));
+    QVERIFY2(QFileInfo::exists(tmp.filePath(QStringLiteral("plan.dxf.preview.png"))), p.readAllStandardOutput().left(800).constData());
+}
+
+void tst_AiStabilization101::testScanUsesTheResolutionStoredInTheFile()
+{
+    QTemporaryDir tmp;
+    AiAgentService svc;
+    const QString png = tmp.filePath(QStringLiteral("scan.png"));
+    const QImage page = scanPage([](QPainter &) {});
+    // Width of the frame (1680 px) in millimetres; -1 = refused.
+    auto frameMm = [&](double dpiX, double dpiY, QJsonObject extra, QString *notes = nullptr, QJsonArray *boxOut = nullptr) {
+        QImage img = page;
+        img.setDotsPerMeterX(qRound(dpiX / 0.0254));
+        img.setDotsPerMeterY(qRound(dpiY / 0.0254));
+        img.save(png);
+        extra.insert(QStringLiteral("file_path"), png);
+        extra.insert(QStringLiteral("export_dxf_path"), tmp.filePath(QStringLiteral("scan.dxf")));
+        extra.insert(QStringLiteral("overwrite_dest"), true);
+        const QJsonObject r = svc.executeTool(QStringLiteral("inspect_pdf_booklet"), extra, AiToolExecutionContext::makeTrustedProgrammatic());
+        if (!r.value(QStringLiteral("ok")).toBool()) return -1.0;
+        const QJsonObject v = r.value(QStringLiteral("result")).toObject().value(QStringLiteral("vector_export")).toObject();
+        if (notes) *notes = QString::fromUtf8(QJsonDocument(v.value(QStringLiteral("limitations")).toArray()).toJson());
+        const QJsonArray box = v.value(QStringLiteral("extents_mm")).toArray();
+        if (boxOut) *boxOut = box;
+        return box.at(2).toDouble() - box.at(0).toDouble();
+    };
+    auto expected = [](double dpi) { return 1680.0 * 25.4 / dpi; };
+    const QString dpiArg = QStringLiteral("raster_dpi");
+    QString notes;
+    for (const double dpi : {150.0, 200.0, 400.0, 600.0, 1200.0}) {
+        const double got = frameMm(dpi, dpi, {}, &notes);
+        QVERIFY2(qAbs(got - expected(dpi)) < 0.005 * expected(dpi), qPrintable(QStringLiteral("%1 dpi: %2 mm").arg(dpi).arg(got)));
+        QVERIFY(!notes.contains(QStringLiteral("300 dpi")));
+    }
+    // An explicit value wins, and is no longer silently limited to 600.
+    QVERIFY(qAbs(frameMm(200, 200, {{dpiArg, 1200}}) - expected(1200)) < 0.3);
+    QCOMPARE(frameMm(200, 200, {{dpiArg, 5}}), -1.0);
+    // A screen resolution is no resolution: 300 dpi is assumed, and said so.
+    QVERIFY(qAbs(frameMm(96, 96, {}, &notes) - expected(300)) < 0.8);
+    QVERIFY2(notes.contains(QStringLiteral("300 dpi")), qPrintable(notes));
+    // Fax pixels are not square: the frame, 1680 x 1280 px, is 209 x 332 mm at 204 x 98 dpi.
+    QJsonArray box;
+    QVERIFY(qAbs(frameMm(204, 98, {}, nullptr, &box) - expected(204)) < 1.2);
+    QVERIFY(qAbs(box.at(3).toDouble() - box.at(1).toDouble() - 1280.0 * 25.4 / 98.0) < 2.0);
+}
+
+void tst_AiStabilization101::testScanKeepsSlopesPolygonsAndCrossedCircles()
+{
+    AiRasterVectorizeOptions opts;
+    opts.enableOcr = false;
+    opts.dpi = 254.0; // 0.1 mm per pixel
+    AiRasterVectorizeResult r;
+    // Lines other than the frame
+    auto inner = [&]() {
+        QList<QLineF> out;
+        for (const AiRasterCadLine &l : std::as_const(r.lines)) {
+            if (qMin(l.p1.x(), l.p2.x()) > 8.0 && qMax(l.p1.x(), l.p2.x()) < 172.0) out.append(QLineF(l.p1, l.p2));
+        }
+        return out;
+    };
+    auto slope = [](const QLineF &l) { return qAbs(l.dy() / l.dx()); };
+
+    for (const double percent : {0.0, 0.5, 1.0, 3.0}) {
+        for (const bool dashed : {false, true}) {
+            const QImage img = scanPage([&](QPainter &p) {
+                if (dashed) {
+                    QPen pen(Qt::black, 3);
+                    pen.setDashPattern({10, 5});
+                    pen.setCapStyle(Qt::FlatCap);
+                    p.setPen(pen);
+                }
+                p.drawLine(QPointF(300, 700), QPointF(1300, 700 - 10 * percent));
+            });
+            QVERIFY(AiRasterToCadVectorizer::vectorizeImage(img, opts, r));
+            const QList<QLineF> pipe = inner();
+            const QString what = QStringLiteral("%1 % %2").arg(percent).arg(dashed ? QStringLiteral("dashed") : QStringLiteral("solid"));
+            QVERIFY2(pipe.size() == 1, qPrintable(what + QStringLiteral(": %1 lines").arg(pipe.size())));
+            QVERIFY2(qAbs(slope(pipe.first()) - percent / 100.0) < 0.0015, qPrintable(what + QStringLiteral(" became %1").arg(slope(pipe.first()))));
+        }
+    }
+
+    for (const int corners : {5, 6, 8}) {
+        for (const double radius : {40.0, 100.0, 300.0}) {
+            QPolygonF shape;
+            for (int i = 0; i < corners; ++i) {
+                shape << QPointF(900 + radius * std::cos(2 * M_PI * i / corners + 0.2), 700 + radius * std::sin(2 * M_PI * i / corners + 0.2));
+            }
+            QVERIFY(AiRasterToCadVectorizer::vectorizeImage(scanPage([&](QPainter &p) { p.drawPolygon(shape); }), opts, r));
+            QVERIFY2(r.circles.isEmpty() && r.arcs.isEmpty() && inner().size() >= corners,
+                     qPrintable(QStringLiteral("%1 corners, r %2 px: %3 circles, %4 lines").arg(corners).arg(radius).arg(r.circles.size()).arg(inner().size())));
+        }
+    }
+
+    for (const double radius : {20.0, 40.0, 100.0, 300.0}) {
+        for (const double turn : {0.0, 45.0}) {
+            const QImage img = scanPage([&](QPainter &p) {
+                p.drawEllipse(QPointF(900, 700), radius, radius);
+                p.setPen(QPen(Qt::black, 1.6));
+                for (const double a : {turn, turn + 90.0}) {
+                    const QPointF d(1.25 * radius * std::cos(qDegreesToRadians(a)), 1.25 * radius * std::sin(qDegreesToRadians(a)));
+                    p.drawLine(QPointF(900, 700) - d, QPointF(900, 700) + d);
+                }
+            });
+            QVERIFY(AiRasterToCadVectorizer::vectorizeImage(img, opts, r));
+            const QString what = QStringLiteral("circle r %1 px, axes at %2 deg: ").arg(radius).arg(turn);
+            QVERIFY2(r.circles.size() == 1 && r.arcs.isEmpty() && r.polylines.isEmpty() && inner().size() == 2,
+                     qPrintable(what + QStringLiteral("%1 circles, %2 arcs, %3 polylines, %4 lines")
+                                           .arg(r.circles.size()).arg(r.arcs.size()).arg(r.polylines.size()).arg(inner().size())));
+            QVERIFY2(qAbs(r.circles.first().radius - radius * 0.1) < 0.1, qPrintable(what + QString::number(r.circles.first().radius)));
+        }
+    }
+}
+
+void tst_AiStabilization101::testTiffAndFullSizeSheetsOpen()
+{
+    QTemporaryDir tmp;
+    AiRasterVectorizeOptions opts;
+    opts.enableOcr = false;
+    opts.dpi = 0.0;
+    AiRasterVectorizeResult r;
+    const QString tif = tmp.filePath(QStringLiteral("scan.tif"));
+    QImage page = scanPage([](QPainter &p) { p.drawLine(300, 700, 1300, 700); });
+    page.setDotsPerMeterX(qRound(200 / 0.0254));
+    page.setDotsPerMeterY(qRound(200 / 0.0254));
+    if (QImageReader::supportedImageFormats().contains("tiff")) {
+        QVERIFY(page.save(tif, "TIFF"));
+        QVERIFY2(AiRasterToCadVectorizer::vectorizeImageFile(tif, tmp.filePath(QStringLiteral("t.dxf")), opts, r), qPrintable(r.error));
+        QCOMPARE(qRound(r.effectiveDpi), 200);
+    } else {
+        // Without the plugin the reason must be clear.
+        QVERIFY(writeBytes(tif, QByteArray("II*\0", 4)));
+        QVERIFY(!AiRasterToCadVectorizer::vectorizeImageFile(tif, tmp.filePath(QStringLiteral("t.dxf")), opts, r));
+        QVERIFY2(r.error.contains(QStringLiteral("qtiff")), qPrintable(r.error));
+    }
+
+    // A1 in colour at 300 dpi takes 279 MB decoded, more than Qt allows by default.
+    const QString big = tmp.filePath(QStringLiteral("a1.png"));
+    {
+        QImage a1(9933, 7016, QImage::Format_RGB32);
+        a1.fill(Qt::white);
+        QVERIFY(a1.save(big, "PNG", 100));
+    }
+    const int before = QImageReader::allocationLimit();
+    const auto restore = qScopeGuard([before]() { QImageReader::setAllocationLimit(before); });
+    QImageReader::setAllocationLimit(256);
+    QImageReader reader(big);
+    QString err;
+    QVERIFY2(AiRasterToCadVectorizer::prepareSheetReader(reader, &err), qPrintable(err));
+    QVERIFY2(!reader.read().isNull(), qPrintable(reader.errorString()));
+    // Damaged files are still refused.
+    QVERIFY(writeBytes(tmp.filePath(QStringLiteral("bad.png")), "not an image"));
+    QVERIFY(!AiRasterToCadVectorizer::vectorizeImageFile(tmp.filePath(QStringLiteral("bad.png")), tmp.filePath(QStringLiteral("b.dxf")), opts, r));
 }
 
 #ifdef AICORE_HAS_UI

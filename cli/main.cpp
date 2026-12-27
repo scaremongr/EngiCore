@@ -18,16 +18,19 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLibraryInfo>
 #include <QScopeGuard>
 #include <QSet>
 #include <QUuid>
 
 #include <atomic>
 #include <cstdio>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <thread>
@@ -61,6 +64,42 @@ void printJsonStdout(const QJsonObject &obj)
     const QByteArray bytes = QJsonDocument(obj).toJson(QJsonDocument::Compact) + '\n';
     std::fwrite(bytes.constData(), 1, static_cast<size_t>(bytes.size()), stdout);
     std::fflush(stdout);
+}
+
+/// Captions in previews and PDF need fonts, which Qt provides only to a GUI application. The "offscreen"
+/// platform opens no windows. Qt aborts when the plugin is missing, so in that case stay with the plain one.
+std::unique_ptr<QCoreApplication> createApplication(int &argc, char **argv)
+{
+    QString exeDir;
+#ifdef Q_OS_WIN
+    wchar_t exe[4096];
+    const DWORD n = GetModuleFileNameW(nullptr, exe, DWORD(std::size(exe)));
+    if (n > 0 && n < std::size(exe)) exeDir = QFileInfo(QString::fromWCharArray(exe, int(n))).absolutePath();
+#else
+    exeDir = QFileInfo(QFile::symLinkTarget(QStringLiteral("/proc/self/exe"))).absolutePath();
+#endif
+    if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORM")) qputenv("QT_QPA_PLATFORM", "offscreen");
+    const QString platform = qEnvironmentVariable("QT_QPA_PLATFORM").section(QLatin1Char(':'), 0, 0);
+
+    QStringList dirs = qEnvironmentVariable("QT_QPA_PLATFORM_PLUGIN_PATH").split(QDir::listSeparator(), Qt::SkipEmptyParts);
+    QStringList roots = qEnvironmentVariable("QT_PLUGIN_PATH").split(QDir::listSeparator(), Qt::SkipEmptyParts);
+    roots << exeDir << exeDir + QStringLiteral("/plugins") << QLibraryInfo::path(QLibraryInfo::PluginsPath);
+    for (const QString &r : std::as_const(roots)) dirs << r + QStringLiteral("/platforms");
+    for (const QString &d : std::as_const(dirs)) {
+        if (!QFileInfo::exists(QStringLiteral("%1/q%2.dll").arg(d, platform)) &&
+            !QFileInfo::exists(QStringLiteral("%1/libq%2.so").arg(d, platform))) continue;
+#ifdef Q_OS_WIN
+        if (platform == QLatin1String("offscreen") && !qEnvironmentVariableIsSet("QT_QPA_FONTDIR")) {
+            wchar_t win[MAX_PATH];
+            const UINT w = GetWindowsDirectoryW(win, MAX_PATH);
+            if (w > 0 && w < MAX_PATH) {
+                qputenv("QT_QPA_FONTDIR", QDir(QString::fromWCharArray(win, int(w))).filePath(QStringLiteral("Fonts")).toLocal8Bit());
+            }
+        }
+#endif
+        return std::make_unique<QGuiApplication>(argc, argv);
+    }
+    return std::make_unique<QCoreApplication>(argc, argv);
 }
 
 int failWithError(const QString &msg, int code = 2)
@@ -502,7 +541,8 @@ int runMcpStdioServer(const McpServerConfig &cfg)
 
 int main(int argc, char *argv[])
 {
-    QCoreApplication app(argc, argv);
+    const std::unique_ptr<QCoreApplication> appOwner = createApplication(argc, argv);
+    QCoreApplication &app = *appOwner;
     QCoreApplication::setApplicationName(QStringLiteral("AiCoreCheck"));
     QCoreApplication::setApplicationVersion(QStringLiteral("1.0"));
 

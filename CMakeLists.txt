@@ -468,6 +468,7 @@ if(AICORE_BUILD_CLI)
     target_link_libraries(AiCoreCheck PRIVATE
         AiCore::Core
         Qt6::Core
+        Qt6::Gui
     )
     if(MSVC)
         target_compile_options(AiCoreCheck PRIVATE /Zc:__cplusplus /MP /utf-8)

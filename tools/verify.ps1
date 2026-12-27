@@ -519,6 +519,20 @@ function Test-AiCoreConfiguration {
     $scanCadProgram = Join-Path $build 'bin\Release\AiCoreScanCadTests.exe'
     Run-MandatoryQTest -StepName "${prefix}_qtest_scan_cad" -Executable $scanCadProgram -LogPath $scanCadLog -RequiredSlots $scanCadSlots
 
+    $v101Src = Join-Path $root 'tests\tst_AiStabilization101.cpp'
+    $v101Text = Get-Content -LiteralPath $v101Src -Raw -Encoding UTF8
+    if ($Ui -ne 'ON') {
+        $v101Text = [regex]::Replace($v101Text, '(?s)#ifdef AICORE_HAS_UI.*?#endif', '')
+    }
+    $v101Matches = [regex]::Matches($v101Text, '\bvoid\s+(test[A-Za-z0-9_]+)\s*\(\s*\)\s*;')
+    $v101Slots = @($v101Matches | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    if ($v101Slots.Count -eq 0) {
+        throw "No QTest slots found in $v101Src"
+    }
+    $v101Log = Join-Path $logs "${BuildDir}_v101.txt"
+    $v101Program = Join-Path $build 'bin\Release\AiCoreV101Tests.exe'
+    Run-MandatoryQTest -StepName "${prefix}_qtest_v101" -Executable $v101Program -LogPath $v101Log -RequiredSlots $v101Slots
+
     $wave3Slots = @(
         'testW301BuildParityAndRepoListsValid',
         'testW301BuildParityDetectsMissingEntry',
