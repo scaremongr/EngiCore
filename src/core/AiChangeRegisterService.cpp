@@ -13,7 +13,9 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QHash>
 #include <QMap>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
 #include <QtMath>
@@ -113,6 +115,9 @@ PackageQuantities extractPackageQuantities(const QJsonObject &auditResult)
     }
     return pq;
 }
+
+const QString kAuditFindingRule = QStringLiteral("audit_finding");
+const QString kDrawingQuality = QStringLiteral("Чертёж DWG");
 
 struct RemarkRecord {
     QString remarkKey;
@@ -236,6 +241,15 @@ QString outputError(const QJsonObject &registerJson, const QString &path)
     return AiFileBoundaryPolicy::outputOverInputError({path}, inputs);
 }
 
+/// Quantities do not count, so that a contradiction stays the same remark when only they change. Names in «» are kept.
+QString withoutQuantities(const QString &text)
+{
+    static const QRegularExpression part(QStringLiteral("«[^»]*»|[^\\d.,\\s«]+"));
+    QString out;
+    for (auto it = part.globalMatch(text); it.hasNext();) out += it.next().captured();
+    return out;
+}
+
 QMap<QString, RemarkRecord> extractOpenRemarksFromAudit(const QJsonObject &auditResult)
 {
     QMap<QString, RemarkRecord> map;
@@ -266,7 +280,71 @@ QMap<QString, RemarkRecord> extractOpenRemarksFromAudit(const QJsonObject &audit
         r.explanation = io.value(QStringLiteral("explanation")).toString();
         map.insert(r.remarkKey, r);
     }
+
+    // Contradictions and errors outside the drawing check above. What could not be read or counted is listed among the
+    // unchecked items. Drawing quality has its own note: the audit shows only the first issues of a drawing, so nobody
+    // could tell a corrected one from one that is no longer shown.
+    static const QSet<QString> tracked{
+        QStringLiteral("Сверка спецификаций"), QStringLiteral("Сверка PDF-спецификация ↔ Excel"), QStringLiteral("Excel / формулы"),
+        QStringLiteral("Реквизиты комплекта"), QStringLiteral("Устаревшие ГОСТ / СП"), QStringLiteral("PDF-том")};
+    for (const QJsonValue &fv : auditResult.value(QStringLiteral("findings")).toArray()) {
+        const QJsonObject f = fv.toObject();
+        const QString category = f.value(QStringLiteral("category")).toString();
+        if (f.value(QStringLiteral("severity")).toString() == QLatin1String("info") || !tracked.contains(category)) {
+            continue;
+        }
+        RemarkRecord r;
+        r.ruleId = kAuditFindingRule;
+        r.itemLabel = f.value(QStringLiteral("document")).toString();
+        r.itemKey = category + QLatin1Char('|') + r.itemLabel;
+        r.resultType = f.value(QStringLiteral("severity")).toString();
+        r.explanation = QStringLiteral("%1: %2").arg(category, f.value(QStringLiteral("problem")).toString());
+        const QString problem = f.value(QStringLiteral("problem")).toString();
+        const QString base = r.ruleId + QStringLiteral("::") + r.itemKey + QLatin1Char('|') +
+                             (category.startsWith(QStringLiteral("Сверка")) ? withoutQuantities(problem) : problem);
+        r.remarkKey = base;
+        for (int n = 2; map.contains(r.remarkKey); ++n) r.remarkKey = base + QStringLiteral("#%1").arg(n);
+        map.insert(r.remarkKey, r);
+    }
     return map;
+}
+
+/// Gives the earlier remarks the present file names. False if a document behind them left the package:
+/// its remarks are then gone together with it, not corrected.
+bool followRenamedDocuments(const QJsonObject &before, const QJsonObject &now, const AiRevisionPairingResult &pairing,
+                            QMap<QString, RemarkRecord> &remarks)
+{
+    QHash<QString, QString> nameById, renamed;
+    QSet<QString> names;
+    for (const QJsonValue &v : now.value(QStringLiteral("documents")).toArray()) {
+        const QJsonObject d = v.toObject();
+        nameById.insert(d.value(QStringLiteral("logical_id")).toString(), d.value(QStringLiteral("file_name")).toString());
+        names.insert(d.value(QStringLiteral("file_name")).toString());
+    }
+    for (const AiRevisionPair &p : pairing.pairs) renamed.insert(p.previous.fileName, p.current.fileName);
+    bool allKept = true;
+    for (const QJsonValue &v : before.value(QStringLiteral("documents")).toArray()) {
+        const QJsonObject d = v.toObject();
+        const QString name = d.value(QStringLiteral("file_name")).toString();
+        if (renamed.contains(name)) continue;
+        const QString byId = nameById.value(d.value(QStringLiteral("logical_id")).toString());
+        if (names.contains(name)) continue;
+        if (byId.isEmpty()) allKept = false;
+        else renamed.insert(name, byId);
+    }
+    const QStringList keys = remarks.keys();
+    for (const QString &key : keys) {
+        RemarkRecord r = remarks.value(key);
+        if (r.ruleId != kAuditFindingRule) continue;
+        for (auto it = renamed.constBegin(); it != renamed.constEnd(); ++it) {
+            if (it.key().isEmpty() || it.key() == it.value()) continue;
+            for (QString *t : {&r.itemKey, &r.itemLabel, &r.remarkKey}) t->replace(it.key(), it.value());
+        }
+        if (r.remarkKey == key || remarks.contains(r.remarkKey)) continue;
+        remarks.remove(key);
+        remarks.insert(r.remarkKey, r);
+    }
+    return allKept;
 }
 
 QMap<QString, RemarkRecord> extractOpenRemarksFromPriorRegister(const QJsonObject &priorReg)
@@ -617,10 +695,30 @@ AiChangeRegisterResult AiChangeRegisterService::run(const AiChangeRegisterReques
     }
 
     // 5. Recheck remarks lifecycle (new / recurring / closed / unknown_unconfirmed)
-    const QMap<QString, RemarkRecord> prevRemarks = !request.previousRegisterJson.isEmpty()
+    QMap<QString, RemarkRecord> prevRemarks = !request.previousRegisterJson.isEmpty()
         ? extractOpenRemarksFromPriorRegister(request.previousRegisterJson)
         : extractOpenRemarksFromAudit(prevAuditResult);
     const QMap<QString, RemarkRecord> currRemarks = extractOpenRemarksFromAudit(currAuditResult);
+
+    // Registers of earlier versions kept neither the audit findings nor the dots in item keys (К1.1 was К11).
+    const bool priorIsOld = !request.previousRegisterJson.isEmpty() && !request.previousRegisterJson.value(QStringLiteral("tracks_audit_findings")).toBool();
+    if (priorIsOld) {
+        const QStringList oldKeys = prevRemarks.keys();
+        for (const QString &old : oldKeys) {
+            RemarkRecord r = prevRemarks.value(old);
+            const QString key = AiReconciliationEngine::normalizeKey(r.itemLabel);
+            if (key.isEmpty() || key == r.itemKey || currRemarks.contains(old)) continue;
+            const QString renamed = QStringLiteral("%1::%2").arg(r.ruleId, key);
+            if (prevRemarks.contains(renamed) || !(currRemarks.contains(renamed) || currQty.matchedKeys.contains(key))) continue;
+            r.itemKey = key;
+            r.remarkKey = renamed;
+            prevRemarks.remove(old);
+            prevRemarks.insert(renamed, r);
+        }
+    }
+    const bool documentsKept = followRenamedDocuments(
+        request.previousRegisterJson.isEmpty() ? prevSnap.toJson() : request.previousRegisterJson.value(QStringLiteral("current_snapshot")).toObject(),
+        currSnap.toJson(), request.previousRegisterJson.isEmpty() ? pairing : AiRevisionPairingResult(), prevRemarks);
 
     QSet<QString> allRemarkKeys;
     for (auto it = prevRemarks.constBegin(); it != prevRemarks.constEnd(); ++it) allRemarkKeys.insert(it.key());
@@ -683,6 +781,7 @@ AiChangeRegisterResult AiChangeRegisterService::run(const AiChangeRegisterReques
             verStatus = currComplete ? QStringLiteral("verified") : QStringLiteral("partial");
             currentState = base.resultType;
             justification = base.explanation;
+            if (priorIsOld && base.ruleId == kAuditFindingRule) justification += QStringLiteral(" (В прошлом реестре такие замечания не велись, поэтому оно могло быть и раньше.)");
             ++res.newRemarksCount;
             ++res.openRemarksCount;
         } else if (inCurr && inPrev) {
@@ -694,8 +793,16 @@ AiChangeRegisterResult AiChangeRegisterService::run(const AiChangeRegisterReques
             ++res.openRemarksCount;
         } else {
             // Was open previously, absent from current open remarks -> verify whether closure is provably confirmed!
+            const bool goneFinding = base.ruleId == kAuditFindingRule && documentsKept && !currFilesHadFailureOrMissing && currComplete;
             const bool matchedNow = currCrossExecuted && currQty.matchedKeys.contains(base.itemKey) && !currFilesHadFailureOrMissing && currComplete;
-            if (matchedNow) {
+            if (goneFinding) {
+                lifecycleState = QStringLiteral("closed");
+                verStatus = QStringLiteral("verified");
+                closedConfirmed = true;
+                currentState = QStringLiteral("not_found");
+                justification = QStringLiteral("Полная проверка тех же документов больше не находит это замечание. Было: %1").arg(base.explanation);
+                ++res.closedRemarksCount;
+            } else if (matchedNow) {
                 lifecycleState = QStringLiteral("closed");
                 verStatus = QStringLiteral("verified");
                 closedConfirmed = true;
@@ -732,8 +839,8 @@ AiChangeRegisterResult AiChangeRegisterService::run(const AiChangeRegisterReques
             {QStringLiteral("closed_confirmed"), closedConfirmed},
             {QStringLiteral("previous_state"), inPrev ? prevRec.resultType : QStringLiteral("none")},
             {QStringLiteral("current_state"), currentState},
-            {QStringLiteral("previous_dwg_qty"), inPrev ? QJsonValue(prevRec.dwgQty) : QJsonValue::Null},
-            {QStringLiteral("previous_spec_qty"), inPrev ? QJsonValue(prevRec.specQty) : QJsonValue::Null},
+            {QStringLiteral("previous_dwg_qty"), inPrev && prevRec.ruleId != kAuditFindingRule ? QJsonValue(prevRec.dwgQty) : QJsonValue::Null},
+            {QStringLiteral("previous_spec_qty"), inPrev && prevRec.ruleId != kAuditFindingRule ? QJsonValue(prevRec.specQty) : QJsonValue::Null},
             {QStringLiteral("current_dwg_qty"), currQty.dwg.contains(base.itemKey) ? QJsonValue(curD) : QJsonValue::Null},
             {QStringLiteral("current_spec_qty"), currQty.spec.contains(base.itemKey) ? QJsonValue(curS) : QJsonValue::Null},
             {QStringLiteral("current_abs_diff"), inCurr ? base.absDiff : (currQty.dwg.contains(base.itemKey) && currQty.spec.contains(base.itemKey) ? qAbs(curS - curD) : 0.0)},
@@ -785,6 +892,7 @@ AiChangeRegisterResult AiChangeRegisterService::run(const AiChangeRegisterReques
         {QStringLiteral("stale"), res.stale},
         {QStringLiteral("verification_status"), res.verificationStatus},
         {QStringLiteral("counting_scope"), request.countingScope},
+        {QStringLiteral("tracks_audit_findings"), true},
         {QStringLiteral("summary"), QJsonObject{
             {QStringLiteral("period_changes_count"), periodChangedCount},
             {QStringLiteral("document_changes_count"), docChangesArr.size()},
@@ -816,6 +924,17 @@ AiChangeRegisterResult AiChangeRegisterService::run(const AiChangeRegisterReques
             {QStringLiteral("cross_check"), currAuditResult.value(QStringLiteral("cross_check")).toObject()}
         }}
     };
+
+    QStringList qualityFiles;
+    for (const QJsonValue &v : currAuditResult.value(QStringLiteral("findings")).toArray()) {
+        const QJsonObject f = v.toObject();
+        const QString name = f.value(QStringLiteral("document")).toString();
+        if (f.value(QStringLiteral("category")).toString() == kDrawingQuality && !qualityFiles.contains(name)) qualityFiles << name;
+    }
+    if (!qualityFiles.isEmpty()) {
+        regObj.insert(QStringLiteral("drawing_quality_note"),
+                      QStringLiteral("Замечания к качеству чертежей в реестр не входят. Они есть в файлах: %1. Полный список даёт audit_dwg.").arg(qualityFiles.join(QStringLiteral(", "))));
+    }
 
     regObj.insert(QStringLiteral("period_compared"), periodKnown);
     if (!periodKnown) {
