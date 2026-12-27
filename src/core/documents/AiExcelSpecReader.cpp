@@ -116,7 +116,8 @@ public:
     }
 
     /// "1 2 3 4 ..." under a header.
-    bool isColumnNumbers(int r, int c1, int c2) const
+    /// A row "1 | 2 | 3" under the header.
+    bool isColumnNumbers(int r, int c1, int c2, int least = 3) const
     {
         int next = 1;
         for (int c : columnsByRow.value(r)) {
@@ -124,7 +125,7 @@ public:
             if (text(r, c) != QString::number(next)) return false;
             ++next;
         }
-        return next > 3;
+        return next > least;
     }
 
     QString role(const QString &t)
@@ -184,7 +185,7 @@ public:
         out.tables = tablesFrom(out.first, out.last);
         if (out.tables.isEmpty()) return false;
         // Below an existing table a row of words is a new header only when that is evident.
-        if (!firstOnSheet && found.size() < 3 && withRole < cols.size()) return false;
+        if (!firstOnSheet && found.size() < 3 && withRole < cols.size() && !(named && found.contains(QStringLiteral("qty")))) return false;
         if (out.last < sh.maxRow && isColumnNumbers(out.last + 1, 1, sh.maxCol)) ++out.last;
         return true;
     }
@@ -341,7 +342,7 @@ QString AiExcelSpecReader::headerRole(const QString &headerText)
     if (h.contains(cost)) return h.contains(overall) || !h.contains(perUnit) ? QStringLiteral("cost_total") : QStringLiteral("cost_unit");
     if (has(QStringLiteral("\\bмасс[аы]|\\bвес\\b|\\bweight\\b|\\bmass\\b"))) return QStringLiteral("mass");
     if (has(QStringLiteral("поставщик|изготовит|производител|supplier|manufacturer|vendor|\\bзавод"))) return QStringLiteral("supplier");
-    if (has(QStringLiteral("^(?:примечан|remark|note|comment|комментар)"))) return QStringLiteral("note");
+    if (has(QStringLiteral("^(?:примечан|прим\\.?$|remark|note|comment|комментар)"))) return QStringLiteral("note");
     if (h.contains(QStringLiteral("обозначение документа"))) return QStringLiteral("mark");
     if (has(QStringLiteral("\\bпоз(?:иция|\\b)")) && h.contains(QStringLiteral("марка"))) return QStringLiteral("pos"); // ГОСТ 21.501: "Марка, поз."
     if (h.contains(QStringLiteral("тип, марка"))) return QStringLiteral("mark");
@@ -523,7 +524,7 @@ bool AiExcelProEngine::extractSpecificationItems(const QString &filePath,
                 const QString here = rd.rowText(r, t.col1, t.col2);
                 const bool any = std::any_of(cols.begin(), cols.end(), [&](int c) { return c >= t.col1 && c <= t.col2; });
                 if (!any) continue;
-                if (rd.isColumnNumbers(r, t.col1, t.col2) && SheetReader::isNumberText(rd.text(r, t.name))) {
+                if (rd.isColumnNumbers(r, t.col1, t.col2, r == headers.at(current).last + 1 ? 2 : 3) && SheetReader::isNumberText(rd.text(r, t.name))) {
                     skip(r, "column_numbers", here);
                     continue;
                 }
@@ -542,11 +543,13 @@ bool AiExcelProEngine::extractSpecificationItems(const QString &filePath,
                 QString firstWords;
                 for (int c : cols) {
                     if (c < t.col1 || c > t.col2 || rd.text(r, c).isEmpty() || SheetReader::isNumberText(rd.text(r, c))) continue;
-                    firstWords = rd.text(r, c);
+                    // The label of a total stands before the numbers; "всего по проекту 5" in a remark is not one.
+                    if (name.isEmpty() && mark.isEmpty() && code.isEmpty() && c < t.qty.first()) firstWords = rd.text(r, c);
                     break;
                 }
                 const bool english = normalized(name + firstWords).contains(QLatin1String("total"));
-                bool total = AiExcelSpecReader::isTotalLabel(name) || AiExcelSpecReader::isTotalLabel(pos) || AiExcelSpecReader::isTotalLabel(firstWords);
+                bool total = AiExcelSpecReader::isTotalLabel(name) || AiExcelSpecReader::isTotalLabel(pos) || AiExcelSpecReader::isTotalLabel(firstWords) ||
+                    (name.isEmpty() && (AiExcelSpecReader::isTotalLabel(mark) || AiExcelSpecReader::isTotalLabel(code)));
                 if (total && english && !(unit.isEmpty() && mark.isEmpty()) ) total = false;
 
                 // The quantity: one column, or several that agree
@@ -585,9 +588,10 @@ bool AiExcelProEngine::extractSpecificationItems(const QString &filePath,
                 const bool sharedQty = !hasQty && qtyArea != rd.merged.constEnd() && qtyArea.value().r1 < r && !rd.text(qtyArea.value().r1, qtyArea.value().c1).isEmpty();
                 const AiExcelCellSnapshot unitCostCell = rd.cell(r, t.costUnit), totalCostCell = rd.cell(r, t.costTotal);
                 const bool hasCost = !SheetReader::shown(unitCostCell).isEmpty() || !SheetReader::shown(totalCostCell).isEmpty();
+                static const QRegularExpression digit(QStringLiteral("[0-9.,+-]"));
                 const bool described = !unit.isEmpty() || !mark.isEmpty() || !code.isEmpty() || hasCost;
                 if ((!hasQty && !sharedQty && (banner || !described)) || (name.isEmpty() && mark.isEmpty() && code.isEmpty() && !q.reliable && !sharedQty &&
-                     q.type != QLatin1String("error") && q.type != QLatin1String("formula_uncertain") && !SheetReader::isNumberText(rd.text(r, q.col)))) {
+                     q.type != QLatin1String("error") && q.type != QLatin1String("formula_uncertain") && !rd.text(r, q.col).left(1).contains(digit))) {
                     ++sum.skippedSectionRows;
                     skip(r, "section", here);
                     continue;

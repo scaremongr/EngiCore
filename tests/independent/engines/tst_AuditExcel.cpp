@@ -9,8 +9,11 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
+#include <QRandomGenerator>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QThread>
+#include <algorithm>
 #include <functional>
 #ifdef Q_OS_UNIX
 #include <sys/wait.h>
@@ -746,6 +749,138 @@ private slots:
         }
         QVERIFY(checked >= 600);
         QVERIFY2(bad.isEmpty(), qPrintable(QString("%1 of %2 differ\n").arg(bad.size()).arg(checked) + bad.mid(0, 60).join('\n')));
+    }
+    // No row of a specification may disappear silently: every non-empty row is an item, an uncertain item or a
+    // reported skipped row, ordinary quantities are read exactly, and `complete` is false when data was not read.
+    void ok_noRowIsLostInRandomLayouts()
+    {
+        const int layouts = qEnvironmentVariableIntValue("AICORE_EXCEL_LAYOUTS") > 0 ? qEnvironmentVariableIntValue("AICORE_EXCEL_LAYOUTS") : 300;
+        QStringList bad;
+        const int only = qEnvironmentVariableIntValue("AICORE_EXCEL_LAYOUT"); // prints one layout
+        for (int seed = only ? only : 1; seed <= (only ? only : layouts); ++seed) {
+            QRandomGenerator rnd(seed);
+            const auto any = [&](const QStringList &l) { return l.at(rnd.bounded(int(l.size()))); };
+            const auto chance = [&](int percent) { return rnd.bounded(100) < percent; };
+            QMap<int, QMap<int, QString>> xml;
+            QMap<int, QString> expected; // row -> "item:qty", "uncertain", "total", "other"
+            QStringList merges;
+            QSet<int> hidden;
+            const auto put = [&](int r, int c, const QVariant &v) {
+                const QString ref = QChar('A' + c) + QString::number(r);
+                const auto cell = v.typeId() == QMetaType::QString ? str(ref, v.toString()) : num(ref, v.toDouble());
+                xml[r].insert(c, cell.second);
+            };
+            int row = 1;
+            for (int k = rnd.bounded(4); k > 0; --k) {
+                if (chance(70)) { put(row, rnd.bounded(3), any({"Объект: школа на 550 мест", "Ведомость материалов", "Стадия Р", "Составил: Иванов И.И.", "Количество листов в комплекте см. содержание"})); expected[row] = "other"; }
+                ++row;
+            }
+            int serial = 0;
+            for (int table = 1 + rnd.bounded(3); table > 0; --table) {
+                // Header: any column order, one or two rows, units in the header, a row of column numbers.
+                QStringList roles{"name", "qty"};
+                for (const char *extra : {"pos", "mark", "unit", "mass", "note"}) if (chance(60)) roles.append(extra);
+                std::shuffle(roles.begin(), roles.end(), rnd);
+                if (roles.removeOne("note")) roles.append("note"); // remarks stand last
+                const int shift = rnd.bounded(2);
+                const bool twoRows = chance(30), unitInHeader = !roles.contains("unit") && chance(50);
+                const QHash<QString, QStringList> words{
+                    {"name", {"Наименование", "Наименование и техническая характеристика", "Наименование работ", "Name"}},
+                    {"qty", unitInHeader ? QStringList{"Кол-во, шт", "Количество, м"} : QStringList{"Кол-во", "Количество", "Кол.", "Qty"}},
+                    {"pos", {"Поз.", "№ п/п", "№"}}, {"mark", {"Тип, марка", "Марка", "Обозначение"}}, {"unit", {"Ед. изм.", "Единица измерения", "Ед."}},
+                    {"mass", {"Масса 1 ед., кг", "Масса, кг"}}, {"note", {"Примечание", "Прим."}}};
+                for (int c = 0; c < roles.size(); ++c) {
+                    put(row, c + shift, any(words.value(roles.at(c))));
+                    if (twoRows) merges << QString("%1%2:%1%3").arg(QChar('A' + c + shift)).arg(row).arg(row + 1);
+                }
+                expected[row] = "other";
+                row += twoRows ? 2 : 1;
+                if (chance(25)) {
+                    for (int c = 0; c < roles.size(); ++c) put(row, c + shift, c + 1);
+                    expected[row++] = "other";
+                }
+                const auto at = [&](const QString &role) { return int(roles.indexOf(role)) + shift; };
+                const bool commas = chance(50);
+                for (int k = 2 + rnd.bounded(9); k > 0; --k) {
+                    const int what = rnd.bounded(100);
+                    if (what < 8) { put(row, at("name"), any({"Раздел: вентиляция", "Электрооборудование", "Крепёж"})); expected[row++] = "other"; continue; }
+                    if (what < 13 && serial > 0) { ++row; continue; }
+                    ++serial;
+                    const double value = chance(50) ? 1 + rnd.bounded(500) : (1 + rnd.bounded(99999)) / 10.0;
+                    if (what < 22) {
+                        put(row, at("name"), any({"Итого", "Итого по разделу", "Всего:", "ИТОГО"}));
+                        put(row, at("qty"), value);
+                        expected[row++] = "total";
+                        continue;
+                    }
+                    if (what > 25) put(row, at("name"), QString("Изделие %1").arg(serial));
+                    if (roles.contains("pos")) put(row, at("pos"), chance(50) ? QVariant(serial) : QVariant(QString("1.%1").arg(serial)));
+                    const bool marked = roles.contains("mark") && chance(70);
+                    if (marked) put(row, at("mark"), any({"М-1", "М-1", "ВВГ 3х1,5", "ГОСТ 10704-91"}));
+                    if (roles.contains("unit") && chance(85)) put(row, at("unit"), any({"шт", "м", "кг", "м2", "компл."}));
+                    if (roles.contains("mass")) put(row, at("mass"), value / 7);
+                    if (roles.contains("note") && chance(30)) put(row, at("note"), any({"в том числе запас", "всего по проекту 5", "учтено в разделе ОВ, итого см. лист 3"}));
+                    const bool named = what > 25 || marked; // a mark names an item as well
+                    const QString ref = QChar('A' + at("qty")) + QString::number(row);
+                    const QString exact = QString::number(value, 'g', 15);
+                    QString text = exact;
+                    if (commas) text.replace('.', ',');
+                    const int form = rnd.bounded(100);
+                    QString kind = named ? "item:" + exact : QString("uncertain");
+                    if (form < 45) put(row, at("qty"), value);
+                    else if (form < 60) put(row, at("qty"), text);
+                    else if (form < 68) { put(row, at("qty"), QString("%1%2%3").arg(1 + rnd.bounded(9)).arg(chance(50) ? QChar(' ') : QChar(0x00A0)).arg(100 + rnd.bounded(900))); if (named) kind = "spaced"; }
+                    else if (form < 78) xml[row].insert(at("qty"), fml(ref, exact + "*1", exact).second);
+                    else if (form < 84) { xml[row].insert(at("qty"), fml(ref, exact + "*1").second); kind = "uncertain"; }
+                    else if (form < 90) { const QString words = any({"по проекту", "см. прим.", "2 шт + 3 м"}); put(row, at("qty"), words); kind = named || words.startsWith('2') ? "uncertain" : "reported"; }
+                    else if (form < 94) { put(row, at("qty"), "#REF!"); xml[row][at("qty")] = QString("<c r=\"%1\" t=\"e\"><v>#REF!</v></c>").arg(ref); kind = "uncertain"; }
+                    else kind = "reported"; // no quantity at all
+                    if (chance(5)) { hidden.insert(row); kind = "hidden"; }
+                    if (xml.contains(row)) expected[row] = kind; // a row can end up without cells
+                    ++row;
+                }
+                if (chance(60)) ++row;
+                if (chance(20)) { put(row, 1, "Примечание: размеры уточнить по месту"); expected[row++] = "other"; }
+            }
+            QString body = "<sheetData>";
+            for (auto it = xml.cbegin(); it != xml.cend(); ++it) body += QString("<row r=\"%1\"%2>").arg(it.key()).arg(hidden.contains(it.key()) ? " hidden=\"1\"" : "") + it.value().values().join(QString()) + "</row>";
+            QString tail;
+            for (const QString &m : merges) tail += QString("<mergeCell ref=\"%1\"/>").arg(m);
+            if (!tail.isEmpty()) tail = "<mergeCells>" + tail + "</mergeCells>";
+            const QString file = book({{"ОВ", body + "</sheetData>", tail, {}}});
+            AiExcelSpecExtractResult x;
+            QString err;
+            if (!AiExcelProEngine::extractSpecificationItems(file, {}, x, &err)) { bad << QString("%1: %2").arg(seed).arg(err); continue; }
+            QMap<int, QStringList> got;
+            for (const AiExcelSpecItem &i : x.items) got[i.row] << "item:" + QString::number(i.qty, 'g', 15);
+            for (const AiExcelSpecItem &i : x.uncertainItems) got[i.row] << "uncertain";
+            for (const AiExcelSpecSkippedRow &s : x.skippedRows) got[s.row] << s.reason;
+            if (only) {
+                for (auto it = xml.cbegin(); it != xml.cend(); ++it) {
+                    QString line = QString::number(it.key()) + ": ";
+                    for (auto c = it.value().cbegin(); c != it.value().cend(); ++c) line += QChar('A' + c.key()) + QString("=") + QString(c.value()).remove(QRegularExpression("<[^>]*>")) + " | ";
+                    qInfo().noquote() << line << got.value(it.key());
+                }
+                qInfo().noquote() << merges.join(' ') << x.warnings;
+            }
+            bool unread = false;
+            for (auto it = expected.cbegin(); it != expected.cend(); ++it) {
+                const QStringList g = got.value(it.key());
+                const QString want = it.value();
+                bool ok = g.size() == 1;
+                if (ok && want.startsWith("item:")) ok = g.first() == want;
+                if (ok && want == "spaced") ok = g.first().startsWith("item:");
+                if (ok && (want == "uncertain" || want == "hidden" || want == "total")) ok = g.first() == want;
+                if (ok && want == "other") ok = !g.first().startsWith("item:");
+                if (ok && want == "reported") ok = !g.first().startsWith("item:");
+                unread = unread || g.contains("no_table");
+                if (!ok) bad << QString("layout %1 row %2: %3, expected %4 | %5").arg(seed).arg(it.key()).arg(g.join('+'), want, QString(xml.value(it.key()).values().join(' ')).remove(QRegularExpression("<[^>]*>")).simplified());
+            }
+            for (int r : got.keys()) if (!expected.contains(r)) bad << QString("layout %1: blank row %2 is %3").arg(seed).arg(r).arg(got.value(r).join('+'));
+            if (unread && x.complete) bad << QString("layout %1: unread table, but complete").arg(seed);
+            if (bad.size() > 60) break;
+        }
+        QVERIFY2(bad.isEmpty(), qPrintable(QString("%1 problems\n").arg(bad.size()) + bad.mid(0, 40).join('\n')));
     }
     // Used by excel_edit_safety.py: runs the listed engine calls and writes their results. Does nothing otherwise.
     void ok_jobsOfExternalScript()
