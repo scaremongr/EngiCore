@@ -344,6 +344,70 @@ namespace AiDwgCore.Tests
             }
         }
 
+        internal static void CheckHatchPatterns(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_hatch")).FullName;
+            Hatch Make(HatchPattern.Line line, HatchStyleType style, params double[][] boxes)
+            {
+                var pat = new HatchPattern("P");
+                pat.Lines.Add(line);
+                var h = new Hatch { Pattern = pat, PatternType = HatchPatternType.Custom, PatternScale = 1, Style = style, LineWeight = LineWeightType.W50 };
+                foreach (var b in boxes)
+                {
+                    var path = new Hatch.BoundaryPath { Flags = BoundaryPathFlags.External | BoundaryPathFlags.Polyline };
+                    path.Edges.Add(new Hatch.BoundaryPath.Polyline(new[]
+                    {
+                        new XYZ(b[0], b[1], 0), new XYZ(b[2], b[1], 0), new XYZ(b[2], b[3], 0), new XYZ(b[0], b[3], 0)
+                    }, true));
+                    h.Paths.Add(path);
+                }
+                return h;
+            }
+
+            List<Seg> Draw(Hatch h)
+            {
+                var doc = new CadDocument(ACadVersion.AC1032);
+                doc.ModelSpace.Entities.Add(h);
+                var view = Box2D.Empty;
+                view.Include(new XY(0, 0));
+                view.Include(new XY(100, 400));
+                var segs = DrawModel(doc, dir, view, out var undrawn);
+                check(undrawn.Count == 0, "Corpus hatch: " + undrawn);
+                return segs;
+            }
+
+            // Rows at y = 0.5 + 2k, every next row starts 3 further: 200 rows, 10 or 11 dashes of 4 with gaps of 2.
+            var dashed = new HatchPattern.Line { Angle = 0, BasePoint = new XY(0, 0.5), Offset = new XY(3, 2) };
+            dashed.DashLengths.AddRange(new[] { 4.0, -2.0 });
+            var s = Draw(Make(dashed, HatchStyleType.Normal, new[] { 0.0, 0, 60, 400 }));
+            check(s.Count == 100 * 10 + 100 * 11, "Corpus hatch: expected 2100 dashes, got " + s.Count);
+            check(HasSeg(s, 0, 0.5, 4, 0.5) && HasSeg(s, 6, 0.5, 10, 0.5) && HasSeg(s, 0, 2.5, 1, 2.5) && HasSeg(s, 3, 2.5, 7, 2.5) &&
+                  HasSeg(s, 57, 398.5, 60, 398.5), "Corpus hatch: stagger or dash length lost: " + Show(s));
+
+            // Nested outlines 0..90, 20..70, 40..50 on the row y = 45.
+            foreach (var (style, expected) in new[]
+                     {
+                         (HatchStyleType.Normal, new[] { 0.0, 20, 40, 50, 70, 90 }),
+                         (HatchStyleType.Outer, new[] { 0.0, 20, 70, 90 }),
+                         (HatchStyleType.Ignore, new[] { 0.0, 90 })
+                     })
+            {
+                var plain = new HatchPattern.Line { Angle = 0, BasePoint = new XY(0, 0), Offset = new XY(0, 5) };
+                var row = Draw(Make(plain, style, new[] { 0.0, 0, 90, 90 }, new[] { 20.0, 20, 70, 70 }, new[] { 40.0, 40, 50, 50 }))
+                    .Where(x => Math.Abs(x.Y0 - 45) < 0.01).ToList();
+                bool ok = row.Count == expected.Length / 2;
+                for (int i = 0; i + 1 < expected.Length; i += 2) ok &= HasSeg(row, expected[i], 45, expected[i + 1], 45);
+                check(ok, $"Corpus hatch: islands with style {style}: {Show(row)}");
+            }
+
+            // The builder must not apply scale and angle twice: 45 + 45 degrees, rows 2.8 * 10 apart.
+            var built = Builder.PrimitiveBuilder.BuildHatchFromRings(
+                new List<XY> { new XY(0, 0), new XY(500, 0), new XY(500, 500), new XY(0, 500) }, null, "ANSI31", 10.0, 45.0).Pattern.Lines[0];
+            double pitch = Math.Abs(built.Offset.Y * Math.Cos(built.Angle) - built.Offset.X * Math.Sin(built.Angle));
+            check(Math.Abs(built.Angle - Math.PI / 2) < 1e-9 && Math.Abs(pitch - 28) < 1e-6,
+                FormattableString.Invariant($"Corpus hatch: built ANSI31 x10 +45 has angle {built.Angle * 180 / Math.PI} and pitch {pitch}"));
+        }
+
         internal static void CheckAttributesAndLayouts(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_attr")).FullName;

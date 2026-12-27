@@ -2911,7 +2911,7 @@ namespace AiDwgCore
             }
             else if (ent is Hatch hatch)
             {
-                DrawHatchEntity(hatch, canvas, xf, col, viewFilter, ref drawn);
+                DrawHatchEntity(hatch, canvas, xf, col, lwMm, viewFilter, ref drawn);
             }
             else if (ent is TextEntity te)
             {
@@ -3433,20 +3433,11 @@ namespace AiDwgCore
             }
         }
 
-        private sealed class CachedHatchSegment
-        {
-            public XY A;
-            public XY B;
-            public double[] LocalDash;
-        }
-
         private sealed class CachedHatchGeom
         {
             public List<List<XY>> Rings;
             public Box2D LocalBox;
-            public bool PatternResolved;
-            public bool IsDotStipple;
-            public List<CachedHatchSegment> PatternSegments;
+            public List<HatchPatternGenerator.Stroke> Pattern;
         }
 
         private sealed class CachedSplineSamples
@@ -3517,68 +3508,7 @@ namespace AiDwgCore
             return geom;
         }
 
-        /// <summary>
-        /// Mathematical pre-check BEFORE calling ACadSharp's Hatch.ExplodePattern().
-        /// Real Civil 3D / topography DWGs routinely contain AR-SAND / DOTS / GRAVEL hatches with tiny
-        /// PatternScale (e.g. 0.01 over a 450x150 region -> >1e9 theoretical micro-segments!), which
-        /// makes ExplodePattern() burn 1-10 seconds per hatch and time out multi-viewport layouts.
-        /// </summary>
-        private static bool IsSafeToExplodePattern(Hatch hatch, Box2D localBox, List<List<XY>> rings)
-        {
-            var patLines = hatch.Pattern?.Lines;
-            if (patLines == null || patLines.Count == 0 || patLines.Count > 8)
-                return false;
-            if (rings == null || rings.Count == 0 || rings.Count > 8)
-                return false;
-
-            int totalVerts = 0;
-            foreach (var r in rings) totalVerts += r.Count;
-            if (totalVerts > 200)
-                return false;
-
-            double patScale = hatch.PatternScale > 1e-6 ? hatch.PatternScale : 1.0;
-            double w = localBox.Width;
-            double h = localBox.Height;
-            double diag = Math.Sqrt(w * w + h * h);
-            double area = w * h;
-            if (diag < 1e-4 || double.IsNaN(diag) || double.IsInfinity(diag))
-                return false;
-
-            double totalScanlines = 0.0;
-            double estSegments = 0.0;
-            foreach (var pl in patLines)
-            {
-                if (pl == null) continue;
-                double off = Math.Sqrt(pl.Offset.X * pl.Offset.X + pl.Offset.Y * pl.Offset.Y) * patScale;
-                if (off < 1e-6)
-                    return false;
-
-                double lines = diag / off;
-                totalScanlines += lines;
-
-                if (pl.DashLengths != null && pl.DashLengths.Count > 0)
-                {
-                    double dashCycle = 0.0;
-                    foreach (var d in pl.DashLengths) dashCycle += Math.Abs(d);
-                    dashCycle *= patScale;
-                    if (dashCycle < 1e-6)
-                        return false;
-                    int strokesPerCycle = Math.Max(1, (pl.DashLengths.Count + 1) / 2);
-                    estSegments += (area / (off * dashCycle)) * strokesPerCycle;
-                }
-                else
-                {
-                    estSegments += lines;
-                }
-
-                if (totalScanlines > 250.0 || estSegments > 2000.0)
-                    return false;
-            }
-
-            return totalScanlines <= 250.0 && estSegments <= 2000.0;
-        }
-
-        private static void DrawHatchEntity(Hatch hatch, ICanvas2D canvas, Xform2D xf, RgbColor col, Box2D viewFilter, ref int drawn)
+        private static void DrawHatchEntity(Hatch hatch, ICanvas2D canvas, Xform2D xf, RgbColor col, double lwMm, Box2D viewFilter, ref int drawn)
         {
             if (hatch?.Paths == null || hatch.Paths.Count == 0) return;
 
@@ -3642,152 +3572,170 @@ namespace AiDwgCore
                     }
                 }
 
-                // Build exact containment tree across all rings sorted by descending area
-                // (handles arbitrary ring order, disjoint outer contours, and multi-level islands!)
-                var validRings = rings.Where(r => r != null && r.Count >= 3).ToList();
-                var ringInfo = validRings
-                    .Select(r => new
-                    {
-                        Ring = r,
-                        Area = Math.Abs(GeometryMath2D.ComputePolygonSignedArea(r)),
-                        Box = ComputeRingBox(r)
-                    })
-                    .Where(x => x.Area > 1e-8)
-                    .OrderByDescending(x => x.Area)
-                    .ToList();
-
-                int nRings = ringInfo.Count;
-                if (nRings > 0)
-                {
-                    var parent = new int[nRings];
-                    var depth = new int[nRings];
-                    for (int i = 0; i < nRings; i++)
-                    {
-                        parent[i] = -1;
-                        depth[i] = 0;
-                        var probe = FindRingProbePoint(ringInfo[i].Ring, ringInfo[i].Box);
-                        for (int j = i - 1; j >= 0; j--)
-                        {
-                            var pb = ringInfo[j].Box;
-                            if (probe.X < pb.MinX - 1e-5 || probe.X > pb.MaxX + 1e-5 ||
-                                probe.Y < pb.MinY - 1e-5 || probe.Y > pb.MaxY + 1e-5)
-                                continue;
-                            if (GeometryMath2D.PointInPolygon(probe, ringInfo[j].Ring))
-                            {
-                                parent[i] = j;
-                                depth[i] = depth[j] + 1;
-                                break;
-                            }
-                        }
-                    }
-
-                    var hStyle = hatch.Style;
-                    for (int i = 0; i < nRings; i++)
-                    {
-                        bool shouldFill;
-                        bool includeChildHoles;
-                        if (hStyle == HatchStyleType.Ignore)
-                        {
-                            shouldFill = (depth[i] == 0);
-                            includeChildHoles = false;
-                        }
-                        else if (hStyle == HatchStyleType.Outer)
-                        {
-                            shouldFill = (depth[i] == 0);
-                            includeChildHoles = true;
-                        }
-                        else
-                        {
-                            // Normal: even depth = filled outer/island, odd depth = hole cutout
-                            shouldFill = (depth[i] % 2 == 0);
-                            includeChildHoles = true;
-                        }
-
-                        if (!shouldFill) continue;
-
-                        var worldOuter = ringInfo[i].Ring.Select(p => xf.Apply(p)).ToList();
-                        List<IList<XY>> worldHoles = null;
-                        if (includeChildHoles)
-                        {
-                            for (int c = i + 1; c < nRings; c++)
-                            {
-                                if (parent[c] == i)
-                                {
-                                    if (worldHoles == null) worldHoles = new List<IList<XY>>();
-                                    worldHoles.Add(ringInfo[c].Ring.Select(p => xf.Apply(p)).ToList());
-                                }
-                            }
-                        }
-                        canvas.FillPolygon(worldOuter, worldHoles, fillCol);
-                    }
-                    drawn++;
-                }
+                if (FillHatchRegions(rings, hatch.Style, canvas, xf, fillCol)) drawn++;
                 return;
             }
 
-            // Patterned GOST 2.306 / Civil hatch: compute & cache local pattern segments ONCE per Hatch
-            // so multi-viewport sheets and deep-zoom tiles render in microseconds instead of re-exploding.
-            if (!geom.PatternResolved)
+            if (geom.Pattern == null)
             {
-                List<CachedHatchSegment> segs = null;
-                if (IsSafeToExplodePattern(hatch, geom.LocalBox, rings))
+                var lines = hatch.Pattern?.Lines;
+                if (lines == null || lines.Count == 0)
                 {
-                    try
+                    // Only the name is stored: a similar standard pattern with the scale and angle of the hatch.
+                    lines = new Hatch
                     {
-                        var exploded = hatch.ExplodePattern();
-                        if (exploded != null)
+                        Pattern = GostStandards.CreateGostHatchPattern(hatch.Pattern?.Name ?? "ANSI31", 3.0),
+                        PatternScale = hatch.PatternScale > 1e-6 ? hatch.PatternScale : 1.0,
+                        PatternAngle = hatch.PatternAngle
+                    }.Pattern.Lines;
+                }
+
+                List<HatchPatternGenerator.Stroke> strokes = null;
+                var box = geom.LocalBox;
+                double count = HatchPatternGenerator.Estimate(lines, box);
+                if (count <= MaxCachedHatchStrokes)
+                    geom.Pattern = strokes = HatchPatternGenerator.Generate(lines, hatch.Style, rings, box);
+                else
+                {
+                    // Rows closer than the pen width merge into a tone on paper as well.
+                    double penLocal = Math.Max(lwMm, 0.05) * canvas.UnitsPerMm / Math.Max(1e-12, xf.ScaleApprox);
+                    double tone = HatchPatternGenerator.Coverage(lines, penLocal);
+                    if (tone < 1 && viewFilter.IsValid) box = VisiblePart(box, xf, viewFilter);
+                    if (!box.IsValid) return;
+                    if (tone < 1 && HatchPatternGenerator.Estimate(lines, box) <= MaxHatchStrokes)
+                        strokes = HatchPatternGenerator.Generate(lines, hatch.Style, rings, box);
+                    else
+                    {
+                        if (tone < 1) DrawReport.Add(hatch, "слишком частая штриховка показана тоном");
+                        byte alpha = (byte)Math.Round(col.A * Math.Min(1.0, tone));
+                        if (FillHatchRegions(rings, hatch.Style, canvas, xf, new RgbColor(col.R, col.G, col.B, alpha))) drawn++;
+                        return;
+                    }
+                }
+                DrawHatchStrokes(strokes, canvas, xf, col, lwMm, ref drawn);
+                return;
+            }
+            DrawHatchStrokes(geom.Pattern, canvas, xf, col, lwMm, ref drawn);
+        }
+
+        private const int MaxCachedHatchStrokes = 20000;
+        private const int MaxHatchStrokes = 200000;
+
+        private static void DrawHatchStrokes(List<HatchPatternGenerator.Stroke> strokes, ICanvas2D canvas, Xform2D xf, RgbColor col, double lwMm, ref int drawn)
+        {
+            if (strokes.Count == 0) return;
+            double dot = 0.01 * canvas.UnitsPerMm;
+            foreach (var st in strokes)
+            {
+                XY a = xf.Apply(st.A), b = xf.Apply(st.B);
+                // Round caps turn a very short line into a dot of the pen width.
+                if (st.A.X == st.B.X && st.A.Y == st.B.Y) b = new XY(a.X + dot, a.Y);
+                canvas.DrawPolyline(new[] { a, b }, false, col, lwMm);
+            }
+            drawn++;
+        }
+
+        /// <summary>The part of a local box that can fall into the view.</summary>
+        private static Box2D VisiblePart(Box2D box, Xform2D xf, Box2D view)
+        {
+            double det = xf.M11 * xf.M22 - xf.M12 * xf.M21;
+            if (Math.Abs(det) < 1e-12) return box;
+            var o = xf.Apply(0, 0);
+            var v = Box2D.Empty;
+            foreach (double x in new[] { view.MinX, view.MaxX })
+                foreach (double y in new[] { view.MinY, view.MaxY })
+                    v.Include(new XY((xf.M22 * (x - o.X) - xf.M12 * (y - o.Y)) / det, (xf.M11 * (y - o.Y) - xf.M21 * (x - o.X)) / det));
+            var res = Box2D.Empty;
+            double x0 = Math.Max(box.MinX, v.MinX), x1 = Math.Min(box.MaxX, v.MaxX);
+            double y0 = Math.Max(box.MinY, v.MinY), y1 = Math.Min(box.MaxY, v.MaxY);
+            if (x0 > x1 || y0 > y1) return res;
+            res.Include(new XY(x0, y0));
+            res.Include(new XY(x1, y1));
+            return res;
+        }
+
+        private static bool FillHatchRegions(List<List<XY>> rings, HatchStyleType style, ICanvas2D canvas, Xform2D xf, RgbColor fillCol)
+        {
+            // Build exact containment tree across all rings sorted by descending area
+            // (handles arbitrary ring order, disjoint outer contours, and multi-level islands!)
+            var validRings = rings.Where(r => r != null && r.Count >= 3).ToList();
+            var ringInfo = validRings
+                .Select(r => new
+                {
+                    Ring = r,
+                    Area = Math.Abs(GeometryMath2D.ComputePolygonSignedArea(r)),
+                    Box = ComputeRingBox(r)
+                })
+                .Where(x => x.Area > 1e-8)
+                .OrderByDescending(x => x.Area)
+                .ToList();
+
+            int nRings = ringInfo.Count;
+            if (nRings > 0)
+            {
+                var parent = new int[nRings];
+                var depth = new int[nRings];
+                for (int i = 0; i < nRings; i++)
+                {
+                    parent[i] = -1;
+                    depth[i] = 0;
+                    var probe = FindRingProbePoint(ringInfo[i].Ring, ringInfo[i].Box);
+                    for (int j = i - 1; j >= 0; j--)
+                    {
+                        var pb = ringInfo[j].Box;
+                        if (probe.X < pb.MinX - 1e-5 || probe.X > pb.MaxX + 1e-5 ||
+                            probe.Y < pb.MinY - 1e-5 || probe.Y > pb.MaxY + 1e-5)
+                            continue;
+                        if (GeometryMath2D.PointInPolygon(probe, ringInfo[j].Ring))
                         {
-                            var hatchLines = exploded.OfType<Line>().ToList();
-                            int totalLines = hatchLines.Count;
-                            if (totalLines > 0)
+                            parent[i] = j;
+                            depth[i] = depth[j] + 1;
+                            break;
+                        }
+                    }
+                }
+
+                    for (int i = 0; i < nRings; i++)
+                {
+                    bool shouldFill;
+                    bool includeChildHoles;
+                    if (style == HatchStyleType.Ignore)
+                    {
+                        shouldFill = (depth[i] == 0);
+                        includeChildHoles = false;
+                    }
+                    else if (style == HatchStyleType.Outer)
+                    {
+                        shouldFill = (depth[i] == 0);
+                        includeChildHoles = true;
+                    }
+                    else
+                    {
+                        // Normal: even depth = filled outer/island, odd depth = hole cutout
+                        shouldFill = (depth[i] % 2 == 0);
+                        includeChildHoles = true;
+                    }
+
+                    if (!shouldFill) continue;
+
+                    var worldOuter = ringInfo[i].Ring.Select(p => xf.Apply(p)).ToList();
+                    List<IList<XY>> worldHoles = null;
+                    if (includeChildHoles)
+                    {
+                        for (int c = i + 1; c < nRings; c++)
+                        {
+                            if (parent[c] == i)
                             {
-                                int stride = totalLines > 600 ? Math.Max(1, totalLines / 450) : 1;
-                                segs = new List<CachedHatchSegment>(Math.Min(totalLines, 600));
-                                for (int hi = 0; hi < totalLines && segs.Count < 1200; hi += stride)
-                                {
-                                    var hl = hatchLines[hi];
-                                    segs.Add(new CachedHatchSegment
-                                    {
-                                        A = new XY(hl.StartPoint.X, hl.StartPoint.Y),
-                                        B = new XY(hl.EndPoint.X, hl.EndPoint.Y),
-                                        LocalDash = null
-                                    });
-                                }
+                                if (worldHoles == null) worldHoles = new List<IList<XY>>();
+                                worldHoles.Add(ringInfo[c].Ring.Select(p => xf.Apply(p)).ToList());
                             }
                         }
                     }
-                    catch { }
+                    canvas.FillPolygon(worldOuter, worldHoles, fillCol);
                 }
-
-                if (segs == null || segs.Count == 0)
-                {
-                    segs = BuildFastScanlineHatchSegments(hatch, rings, geom.LocalBox, out bool isDotStipple);
-                    geom.IsDotStipple = isDotStipple;
-                }
-
-                geom.PatternSegments = segs;
-                geom.PatternResolved = true;
+                return true;
             }
-
-            if (geom.PatternSegments != null && geom.PatternSegments.Count > 0)
-            {
-                double xfScale = Math.Max(1e-6, xf.ScaleApprox);
-                double lw = geom.IsDotStipple ? 0.09 : 0.13;
-                foreach (var seg in geom.PatternSegments)
-                {
-                    double[] worldDash = null;
-                    if (seg.LocalDash != null && seg.LocalDash.Length >= 2)
-                    {
-                        worldDash = new double[seg.LocalDash.Length];
-                        for (int di = 0; di < seg.LocalDash.Length; di++)
-                            worldDash[di] = Math.Max(0.18, seg.LocalDash[di] * xfScale);
-                    }
-                    canvas.DrawPolyline(
-                        new[] { xf.Apply(seg.A), xf.Apply(seg.B) },
-                        false, col, lw, worldDash);
-                }
-                drawn++;
-            }
+            return false;
         }
 
         private static Box2D ComputeRingBox(IList<XY> ring)
@@ -3970,167 +3918,6 @@ namespace AiDwgCore
             if (res.Count >= 3 && GeometryMath2D.Distance(res[0], res[res.Count - 1]) < 1e-6)
                 res.RemoveAt(res.Count - 1);
             return res;
-        }
-
-        private static List<CachedHatchSegment> BuildFastScanlineHatchSegments(
-            Hatch hatch, List<List<XY>> rings, Box2D box, out bool isDotStippleOut)
-        {
-            isDotStippleOut = false;
-            var result = new List<CachedHatchSegment>();
-            if (!box.IsValid || rings == null || rings.Count == 0) return result;
-
-            double diag = Math.Sqrt(box.Width * box.Width + box.Height * box.Height);
-            if (diag < 1e-4) return result;
-
-            bool hasPatternLines = hatch.Pattern?.Lines != null && hatch.Pattern.Lines.Count > 0;
-            string patName = hatch.Pattern?.Name ?? "ANSI31";
-            bool isGostSynthetic = patName.StartsWith("GOST_", StringComparison.OrdinalIgnoreCase) &&
-                                   hatch.PatternType == HatchPatternType.Custom;
-            // In real DXF/DWG files, group 53 (Line.Angle) and groups 45/46 (Line.Offset) and 49 (DashLengths)
-            // are already stored pre-rotated and pre-scaled! Only apply PatternAngle/PatternScale for synthetic fallbacks.
-            bool applyHeaderTransform = !hasPatternLines || isGostSynthetic;
-            double patScale = applyHeaderTransform ? (hatch.PatternScale > 1e-6 ? hatch.PatternScale : 1.0) : 1.0;
-            double patAngleAdd = applyHeaderTransform ? hatch.PatternAngle : 0.0;
-            var patLines = hasPatternLines
-                ? hatch.Pattern.Lines
-                : GostStandards.CreateGostHatchPattern(patName, 3.0).Lines;
-
-            // Detect CAD dot/stipple patterns (e.g. AR-SAND, DOTS) where all drawn strokes have length 0
-            bool hasAnyDashes = false;
-            bool allPositiveStrokesAreDots = true;
-            foreach (var pl in patLines)
-            {
-                if (pl?.DashLengths == null || pl.DashLengths.Count == 0) { allPositiveStrokesAreDots = false; continue; }
-                hasAnyDashes = true;
-                foreach (var d in pl.DashLengths)
-                {
-                    if (d > 1e-6) { allPositiveStrokesAreDots = false; break; }
-                }
-            }
-            isDotStippleOut = hasAnyDashes && allPositiveStrokesAreDots;
-
-            int lineFamilyCount = Math.Max(1, patLines.Count);
-            int maxScanlinesPerFamily = isDotStippleOut
-                ? Math.Max(12, Math.Min(36, 90 / lineFamilyCount))
-                : Math.Max(18, Math.Min(90, 140 / lineFamilyCount));
-            const int MaxTotalSegs = 900;
-
-            var hits = new List<double>(32);
-
-            foreach (var pl in patLines)
-            {
-                if (pl == null || result.Count >= MaxTotalSegs) continue;
-
-                double angle = pl.Angle + patAngleAdd;
-                double cos = Math.Cos(angle), sin = Math.Sin(angle);
-                double dirX = cos, dirY = sin;
-                double normX = -sin, normY = cos;
-
-                // Pre-project all ring vertices onto (normal, dir) once per pattern family: O(V) instead of O(K*V)
-                var ringNProj = new double[rings.Count][];
-                var ringDProj = new double[rings.Count][];
-                double minN = double.PositiveInfinity, maxN = double.NegativeInfinity;
-                for (int ri = 0; ri < rings.Count; ri++)
-                {
-                    var ring = rings[ri];
-                    int rn = ring.Count;
-                    var np = new double[rn];
-                    var dp = new double[rn];
-                    for (int i = 0; i < rn; i++)
-                    {
-                        double nVal = ring[i].X * normX + ring[i].Y * normY;
-                        double dVal = ring[i].X * dirX + ring[i].Y * dirY;
-                        np[i] = nVal;
-                        dp[i] = dVal;
-                        if (nVal < minN) minN = nVal;
-                        if (nVal > maxN) maxN = nVal;
-                    }
-                    ringNProj[ri] = np;
-                    ringDProj[ri] = dp;
-                }
-                double spanN = maxN - minN;
-                if (spanN < 1e-6) continue;
-
-                // Perpendicular spacing between pattern lines
-                double rawStep = Math.Abs(pl.Offset.X * normX + pl.Offset.Y * normY) * patScale;
-                if (rawStep < 1e-6) rawStep = Math.Sqrt(pl.Offset.X * pl.Offset.X + pl.Offset.Y * pl.Offset.Y) * patScale;
-                double minStep = Math.Max(spanN / maxScanlinesPerFamily, diag / (isDotStippleOut ? 70.0 : 140.0));
-                double step = Math.Max(minStep, rawStep > 1e-6 ? rawStep : diag / 35.0);
-
-                // Proportional local dash pattern: CAD dots (DashLength == 0) stay crisp tiny dots (never boosted!)
-                double[] localDash = null;
-                if (pl.DashLengths != null && pl.DashLengths.Count >= 2)
-                {
-                    double dashBoost = rawStep > 1e-6 ? Math.Max(1.0, step / rawStep) : 1.0;
-                    localDash = new double[pl.DashLengths.Count];
-                    for (int di = 0; di < pl.DashLengths.Count; di++)
-                    {
-                        double orig = Math.Abs(pl.DashLengths[di]);
-                        if (orig < 1e-6)
-                        {
-                            // True CAD dot: render as fine crisp dot proportional to step
-                            localDash[di] = step * 0.08;
-                        }
-                        else
-                        {
-                            double boosted = orig * patScale * dashBoost;
-                            localDash[di] = Math.Max(step * 0.20, Math.Min(step * 2.5, boosted));
-                        }
-                    }
-                }
-
-                double baseProj = pl.BasePoint.X * normX + pl.BasePoint.Y * normY;
-                double startK = Math.Floor((minN - baseProj) / step) + 1.0;
-                double endK = Math.Ceiling((maxN - baseProj) / step) - 1.0;
-                if (endK < startK)
-                {
-                    // Tiny polygon narrower than 1 step: place a single centered scanline
-                    startK = endK = Math.Round(((minN + maxN) * 0.5 - baseProj) / step);
-                }
-
-                for (double k = startK; k <= endK && result.Count < MaxTotalSegs; k += 1.0)
-                {
-                    double dist = baseProj + k * step;
-                    hits.Clear();
-
-                    for (int ri = 0; ri < rings.Count; ri++)
-                    {
-                        var np = ringNProj[ri];
-                        var dp = ringDProj[ri];
-                        int rn = np.Length;
-                        for (int i = 0; i < rn; i++)
-                        {
-                            int j = (i + 1 == rn) ? 0 : i + 1;
-                            double p0 = np[i];
-                            double p1 = np[j];
-                            // Half-open scanline crossing avoids vertex double-counting and handles holes exactly
-                            if ((p0 <= dist && p1 > dist) || (p1 <= dist && p0 > dist))
-                            {
-                                double alpha = (dist - p0) / (p1 - p0);
-                                hits.Add(dp[i] + alpha * (dp[j] - dp[i]));
-                            }
-                        }
-                    }
-
-                    if (hits.Count < 2) continue;
-                    hits.Sort();
-
-                    for (int i = 0; i + 1 < hits.Count && result.Count < MaxTotalSegs; i += 2)
-                    {
-                        double t0 = hits[i];
-                        double t1 = hits[i + 1];
-                        if (t1 - t0 < 1e-5) continue;
-                        result.Add(new CachedHatchSegment
-                        {
-                            A = new XY(normX * dist + dirX * t0, normY * dist + dirY * t0),
-                            B = new XY(normX * dist + dirX * t1, normY * dist + dirY * t1),
-                            LocalDash = localDash
-                        });
-                    }
-                }
-            }
-
-            return result;
         }
 
         private static void DrawMultiLeaderEntity(

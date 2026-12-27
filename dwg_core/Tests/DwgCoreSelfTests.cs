@@ -80,6 +80,8 @@ namespace AiDwgCore.Tests
             passed.Add("corpus_mtext_indents_heights_fractions");
             CorpusPlotTests.CheckLinetypeAndSvg(dir, Assert);
             passed.Add("corpus_psltscale_svg_rotation");
+            CorpusPlotTests.CheckHatchPatterns(dir, Assert);
+            passed.Add("corpus_hatch_patterns");
             CorpusPlotTests.CheckAttributesAndLayouts(dir, Assert);
             passed.Add("corpus_hidden_attributes_empty_layouts");
             CurveEditingTests.CheckTrimAndExtend(Assert);
