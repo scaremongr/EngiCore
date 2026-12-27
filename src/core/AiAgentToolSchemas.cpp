@@ -1090,7 +1090,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"procedure", propString("Registry procedure ID for mode='registry' (or run_engineering_calc alias).")},
             {"inputs", propObject("Structured inputs object for registry procedures or notebook scripts (alternative to flat params).")},
             {"params", propObject("Named numeric parameters for mode='formula', e.g. {P_kw: 45, U_v: 380, cos_phi: 0.85}.")},
-            {"calc_profile", propString("Normative calculation profile: gost_32144_2013 | pue_legacy_380 | nec_us_480.")},
+            {"calc_profile", propString("Voltage profile: gost_29322_2014 (400/230 V) | gost_32144_2013 (380/220 V) | pue_legacy_380 (380/220 V, default of mode=formula) | nec_us_480.")},
             {"precision", propInt("Rounding decimals (default 6).")}
         }));
 
@@ -1113,7 +1113,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
         QJsonObject{
             {"action", propString("Action: 'execute' (default) or 'list_procedures'.")},
             {"procedure", propString("Procedure ID or alias: heat_loss_radiators (heat_loss, radiator_sizing), electrical_groups_load_drop (eom_groups), short_circuit_phase_zero (short_circuit, ik1), hydraulic_pipe_sizing (pipe_sizing, hvac_pipe_sizing), duct_aerodynamics_sizing (duct_sizing, hvac_duct_sizing), preliminary_structural_sizing (beam_sizing, rafter_sizing, foundation_sizing), three_phase_current, single_phase_current, voltage_drop, pipe_flow.")},
-            {"calc_profile", propString("Normative profile: 'gost_32144_2013' (default) | 'pue_legacy_380' | 'nec_us_480'.")},
+            {"calc_profile", propString("Voltage profile: 'gost_29322_2014' (400/230 V, default) | 'gost_32144_2013' (380/220 V) | 'pue_legacy_380' (380/220 V) | 'nec_us_480'.")},
             {"inputs", propObject("Procedure input parameters matching procedure meta (required_inputs / optional_inputs).")},
             {"input_sources", propObject("Optional source provenance map per input key, e.g. {L_m: 'model_extracted'}.") }
         }));

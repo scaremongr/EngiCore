@@ -18,7 +18,8 @@ enum class AiMepVerificationVerdict
     FailDeviation,
     UnverifiableMissingInputs,
     UnverifiableOutOfDomain,
-    UnverifiableStaleNorm
+    UnverifiableStaleNorm,
+    FailLimit // the value matches the reference, but the calculation itself breaks a limit
 };
 
 AICORE_EXPORT QString aiMepVerificationVerdictToString(AiMepVerificationVerdict verdict);
@@ -28,13 +29,13 @@ struct AICORE_EXPORT AiMepBranchCalcInput
     int componentId = 0;
     QString branchLabel;
     QString procedureId = QStringLiteral("voltage_drop");
-    QString calcProfileId = QStringLiteral("gost_32144_2013");
+    QString calcProfileId; // empty: the registry default
     QJsonObject parameters;
     QMap<QString, QString> inputSources;
     double referenceValue = 0.0;
     bool hasReferenceValue = false;
     QString referenceOutputKey = QStringLiteral("dU_percent");
-    QString referenceUnit = QStringLiteral("%");
+    QString referenceUnit; // empty: the unit of the calculated output
     double allowedAbsTolerance = 0.05;
     QString referenceSource;
 };

@@ -1,5 +1,8 @@
 #include "engineering/AiMepGraphCalcVerifier.h"
 
+#include "engineering/AiCalcInputReader.h"
+#include "intl/AiUnitCatalog.h"
+
 #include <QDateTime>
 #include <QJsonArray>
 
@@ -18,6 +21,8 @@ QString aiMepVerificationVerdictToString(AiMepVerificationVerdict verdict)
         return QStringLiteral("unverifiable_out_of_domain");
     case AiMepVerificationVerdict::UnverifiableStaleNorm:
         return QStringLiteral("unverifiable_stale_norm");
+    case AiMepVerificationVerdict::FailLimit:
+        return QStringLiteral("fail_limit");
     }
     return QStringLiteral("unknown");
 }
@@ -88,8 +93,37 @@ QString AiMepVerificationProtocol::toMarkdownReport() const
                        e.referenceSource.isEmpty() ? QStringLiteral("—") : e.referenceSource,
                        e.highlightHandles.join(QStringLiteral(",")));
     }
+    for (const AiMepBranchProtocolEntry& e : entries) {
+        for (const QString& reason : e.reasons) {
+            md += QStringLiteral("\n- **%1**: %2").arg(e.branchLabel, reason);
+        }
+    }
     return md;
 }
+
+namespace
+{
+
+// Brings a reference value and its tolerance into the unit of the calculated output.
+bool convertReference(const QString& fromUnit, const QString& toUnit, double* value, double* tolerance)
+{
+    if (fromUnit.trimmed().isEmpty() || fromUnit.trimmed().compare(toUnit.trimmed(), Qt::CaseInsensitive) == 0) {
+        return true;
+    }
+    if (AiCalcInput::convertUnitSuffix(*value, fromUnit, toUnit, value)) {
+        return AiCalcInput::convertUnitSuffix(*tolerance, fromUnit, toUnit, tolerance);
+    }
+    const AiUnitConversionResult v = AiUnitCatalog::convert(*value, fromUnit, toUnit, AiUnitProfile::MetricIso);
+    const AiUnitConversionResult upper = AiUnitCatalog::convert(*value + *tolerance, fromUnit, toUnit, AiUnitProfile::MetricIso);
+    if (!v.ok || !upper.ok) {
+        return false;
+    }
+    *value = v.value;
+    *tolerance = std::fabs(upper.value - v.value);
+    return true;
+}
+
+} // namespace
 
 AiMepVerificationProtocol AiMepGraphCalcVerifier::verifyGraph(const AiMepGraphResult& graph,
                                                               const QList<AiMepBranchCalcInput>& branchInputs,
@@ -178,12 +212,23 @@ AiMepVerificationProtocol AiMepGraphCalcVerifier::verifyGraph(const AiMepGraphRe
 
         entry.computedValue = entry.calcResult.outputs.value(in.referenceOutputKey);
         entry.referenceValue = in.referenceValue;
-        entry.absDeviation = std::fabs(entry.computedValue - entry.referenceValue);
-        if (entry.unit.isEmpty()) {
-            entry.unit = entry.calcResult.outputUnits.value(in.referenceOutputKey);
+        const QString computedUnit = entry.calcResult.outputUnits.value(in.referenceOutputKey);
+        if (!convertReference(in.referenceUnit, computedUnit, &entry.referenceValue, &entry.allowedAbsTolerance)) {
+            entry.verdict = AiMepVerificationVerdict::UnverifiableMissingInputs;
+            entry.reasons.append(QStringLiteral("Reference is given in '%1' but %2 is calculated in '%3': the values cannot be compared.")
+                                     .arg(in.referenceUnit, in.referenceOutputKey, computedUnit));
+            protocol.unverifiableCount++;
+            protocol.entries.append(entry);
+            continue;
         }
+        entry.unit = computedUnit;
+        entry.absDeviation = std::fabs(entry.computedValue - entry.referenceValue);
+        entry.reasons = entry.calcResult.warnings;
 
-        if (entry.absDeviation <= in.allowedAbsTolerance) {
+        if (entry.absDeviation <= entry.allowedAbsTolerance && !entry.calcResult.limitViolations.isEmpty()) {
+            entry.verdict = AiMepVerificationVerdict::FailLimit;
+            protocol.failCount++;
+        } else if (entry.absDeviation <= entry.allowedAbsTolerance) {
             entry.verdict = AiMepVerificationVerdict::Pass;
             entry.passed = true;
             protocol.passCount++;
@@ -193,7 +238,7 @@ AiMepVerificationProtocol AiMepGraphCalcVerifier::verifyGraph(const AiMepGraphRe
             entry.reasons.append(QStringLiteral("Deviation %1 %2 exceeds tolerance ±%3 %2 (source: %4).")
                                      .arg(entry.absDeviation, 0, 'f', 3)
                                      .arg(entry.unit)
-                                     .arg(in.allowedAbsTolerance, 0, 'f', 3)
+                                     .arg(entry.allowedAbsTolerance, 0, 'f', 3)
                                      .arg(in.referenceSource));
             protocol.failCount++;
         }

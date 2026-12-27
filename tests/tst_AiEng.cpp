@@ -470,8 +470,15 @@ void tst_AiEng::testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInput
     QVERIFY(AiCalcRegistry::resolveProfile(QStringLiteral("gost_32144_2013"), &profGost));
     QVERIFY(AiCalcRegistry::resolveProfile(QStringLiteral("pue_legacy_380"), &profPue));
     QVERIFY(AiCalcRegistry::resolveProfile(QStringLiteral("nec_us_480"), &profNec));
-    QCOMPARE(profGost.threePhaseVoltageV, 400.0);
-    QCOMPARE(profGost.singlePhaseVoltageV, 230.0);
+    // ГОСТ 32144-2013, п. 4.2.2: стандартное номинальное напряжение низковольтных сетей 220/380 В.
+    QCOMPARE(profGost.threePhaseVoltageV, 380.0);
+    QCOMPARE(profGost.singlePhaseVoltageV, 220.0);
+    // 230/400 В задаёт ГОСТ 29322-2014 (IEC 60038); это профиль по умолчанию.
+    AiCalcProfile profIec;
+    QVERIFY(AiCalcRegistry::resolveProfile(QString(), &profIec));
+    QCOMPARE(profIec.id, QStringLiteral("gost_29322_2014"));
+    QCOMPARE(profIec.threePhaseVoltageV, 400.0);
+    QCOMPARE(profIec.singlePhaseVoltageV, 230.0);
     QCOMPARE(profPue.threePhaseVoltageV, 380.0);
     QCOMPARE(profPue.singlePhaseVoltageV, 220.0);
     QCOMPARE(profNec.threePhaseVoltageV, 480.0);
@@ -506,7 +513,7 @@ void tst_AiEng::testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInput
         if (iv.name == QStringLiteral("L_m") && iv.source == QStringLiteral("model_extracted") && std::abs(iv.value - 50.0) < 1e-6) {
             foundExtractedL = true;
         }
-        if (iv.name == QStringLiteral("U_v") && iv.source == QStringLiteral("profile_default") && std::abs(iv.value - 400.0) < 1e-6) {
+        if (iv.name == QStringLiteral("U_v") && iv.source == QStringLiteral("profile_default") && std::abs(iv.value - 380.0) < 1e-6) {
             foundDefaultU = true;
         }
     }
@@ -587,7 +594,7 @@ void tst_AiEng::testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInput
     });
     QVERIFY(gostTool.value(QStringLiteral("ok")).toBool());
     const QJsonObject gostRes = gostTool.value(QStringLiteral("result")).toObject();
-    QCOMPARE(gostRes.value(QStringLiteral("U_v")).toDouble(), 400.0);
+    QCOMPARE(gostRes.value(QStringLiteral("U_v")).toDouble(), 380.0); // ГОСТ 32144-2013, п. 4.2.2
     QCOMPARE(gostRes.value(QStringLiteral("calc_profile")).toString(), QStringLiteral("gost_32144_2013"));
 
     // 5. Cross-engine C++ AiCalcRegistry vs C# MepNetworkAnalyzer parity on identical electrical line
@@ -613,7 +620,7 @@ void tst_AiEng::testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInput
     });
     QVERIFY2(built.value(QStringLiteral("ok")).toBool(), qPrintable(built.value(QStringLiteral("error")).toString()));
 
-    for (const QString& profId : {QStringLiteral("gost_32144_2013"), QStringLiteral("pue_legacy_380")}) {
+    for (const QString& profId : {QStringLiteral("gost_29322_2014"), QStringLiteral("gost_32144_2013"), QStringLiteral("pue_legacy_380")}) {
         const QJsonObject mepCall = AiDwgEngine::analyzeMepNetwork(QJsonObject{
             {QStringLiteral("file_path"), dwgPath},
             {QStringLiteral("mode"), QStringLiteral("electrical")},

@@ -22,7 +22,7 @@ struct AICORE_EXPORT AiDisciplineRowInput
     double tolerance = 1e-3;
     QString calcProcedureId;
     QJsonObject calcInputs;
-    QString calcProfileId = QStringLiteral("gost_32144_2013");
+    QString calcProfileId; // empty: the registry default
     QString revisionId;
 };
 

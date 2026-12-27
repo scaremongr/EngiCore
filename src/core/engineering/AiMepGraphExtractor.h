@@ -94,6 +94,7 @@ struct AICORE_EXPORT AiMepGraphResult
     QList<AiMepGraphComponent> components;
     int unlinkedCrossingCount = 0;
     int collapsedDoubleLinePairs = 0;
+    QStringList warnings;
 
     const AiMepGraphComponent* findComponent(int componentId) const;
     QJsonObject toJson() const;

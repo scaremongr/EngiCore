@@ -3,6 +3,7 @@
 #include "AiAgentService.h"
 #include "AiExcelProEngine.h"
 #include "engineering/AiBcfIssueExporter.h"
+#include "engineering/AiCalcInputReader.h"
 #include "engineering/AiCrossSourceLinker.h"
 #include "engineering/AiIfc2dSlicer.h"
 #include "engineering/AiIfc3dSceneRenderer.h"
@@ -1893,25 +1894,32 @@ QJsonObject AiBimEngine::verifyMepGraph(const QJsonObject &args)
         return makeError(QStringLiteral("Укажите непустой массив segments для извлечения графа инженерной сети."));
     }
 
-    auto readVec3 = [](const QJsonValue &v) -> AiVec3d {
+    // [x, y] or [x, y, z] in metres; anything else must not turn into the origin.
+    auto readVec3 = [](const QJsonValue &v, AiVec3d *out) -> bool {
         const QJsonArray a = v.toArray();
-        return AiVec3d{
-            a.size() > 0 ? a.at(0).toDouble() : 0.0,
-            a.size() > 1 ? a.at(1).toDouble() : 0.0,
-            a.size() > 2 ? a.at(2).toDouble() : 0.0
-        };
+        if (a.size() < 2 || a.size() > 3) return false;
+        double c[3] = {0.0, 0.0, 0.0};
+        for (int k = 0; k < a.size(); ++k) {
+            const AiCalcInput::ParsedNumber p = AiCalcInput::parseNumber(a.at(k));
+            if (p.status != AiCalcInput::ParsedNumber::Ok || !AiCalcInput::convertUnitSuffix(p.value, p.suffix, QStringLiteral("m"), &c[k])) return false;
+        }
+        *out = AiVec3d{c[0], c[1], c[2]};
+        return true;
     };
 
     QList<AiMepSourceSegment> segments;
     for (int i = 0; i < segsArr.size(); ++i) {
-        if (!segsArr.at(i).isObject()) continue;
+        if (!segsArr.at(i).isObject()) {
+            return makeError(QStringLiteral("segments[%1] должен быть объектом.").arg(i));
+        }
         const QJsonObject o = segsArr.at(i).toObject();
         AiMepSourceSegment seg;
         seg.segmentId = o.value(QStringLiteral("segment_id")).toString(o.value(QStringLiteral("id")).toString(QStringLiteral("S%1").arg(i + 1)));
         seg.sheetHandle = o.value(QStringLiteral("sheet_handle")).toString(o.value(QStringLiteral("handle")).toString());
         seg.layer = o.value(QStringLiteral("layer")).toString(QStringLiteral("MEP"));
-        seg.startM = readVec3(o.value(QStringLiteral("start_m")));
-        seg.endM = readVec3(o.value(QStringLiteral("end_m")));
+        if (!readVec3(o.value(QStringLiteral("start_m")), &seg.startM) || !readVec3(o.value(QStringLiteral("end_m")), &seg.endM)) {
+            return makeError(QStringLiteral("segments[%1] (%2): start_m и end_m должны быть массивами [x, y] или [x, y, z] в метрах.").arg(i).arg(seg.segmentId));
+        }
         seg.diameterOrSection = o.value(QStringLiteral("diameter_or_section")).toDouble(0.0);
         seg.isDoubleLinePair = o.value(QStringLiteral("is_double_line_pair")).toBool(false);
         seg.doubleLinePairId = o.value(QStringLiteral("double_line_pair_id")).toString();
@@ -1921,12 +1929,16 @@ QJsonObject AiBimEngine::verifyMepGraph(const QJsonObject &args)
     QList<AiMepExplicitConnector> connectors;
     const QJsonArray connArr = args.value(QStringLiteral("connectors")).toArray();
     for (int i = 0; i < connArr.size(); ++i) {
-        if (!connArr.at(i).isObject()) continue;
+        if (!connArr.at(i).isObject()) {
+            return makeError(QStringLiteral("connectors[%1] должен быть объектом.").arg(i));
+        }
         const QJsonObject o = connArr.at(i).toObject();
         AiMepExplicitConnector c;
         c.connectorId = o.value(QStringLiteral("connector_id")).toString(QStringLiteral("C%1").arg(i + 1));
         c.sheetHandle = o.value(QStringLiteral("sheet_handle")).toString();
-        c.positionM = readVec3(o.value(QStringLiteral("position_m")));
+        if (!readVec3(o.value(QStringLiteral("position_m")), &c.positionM)) {
+            return makeError(QStringLiteral("connectors[%1] (%2): position_m должен быть массивом [x, y] или [x, y, z] в метрах.").arg(i).arg(c.connectorId));
+        }
         c.layer = o.value(QStringLiteral("layer")).toString();
         const QString k = o.value(QStringLiteral("kind")).toString().trimmed().toLower();
         if (k == QLatin1String("cross") || k == QLatin1String("cross_fitting")) c.kind = AiMepConnectorKind::CrossFitting;
@@ -1951,24 +1963,29 @@ QJsonObject AiBimEngine::verifyMepGraph(const QJsonObject &args)
     QList<AiMepBranchCalcInput> branchInputs;
     const QJsonArray branchesArr = args.value(QStringLiteral("branch_inputs")).toArray();
     for (const QJsonValue &bv : branchesArr) {
-        if (!bv.isObject()) continue;
+        if (!bv.isObject()) {
+            return makeError(QStringLiteral("Каждый элемент branch_inputs должен быть объектом."));
+        }
         const QJsonObject o = bv.toObject();
         AiMepBranchCalcInput bi;
         bi.componentId = o.value(QStringLiteral("component_id")).toInt(1);
         bi.branchLabel = o.value(QStringLiteral("branch_label")).toString();
         bi.procedureId = o.value(QStringLiteral("procedure_id")).toString(QStringLiteral("voltage_drop"));
-        bi.calcProfileId = o.value(QStringLiteral("calc_profile_id")).toString(QStringLiteral("gost_32144_2013"));
+        bi.calcProfileId = o.value(QStringLiteral("calc_profile_id")).toString();
         bi.parameters = o.value(QStringLiteral("parameters")).toObject();
         const QJsonObject srcObj = o.value(QStringLiteral("input_sources")).toObject();
         for (auto it = srcObj.constBegin(); it != srcObj.constEnd(); ++it) {
             bi.inputSources.insert(it.key(), it.value().toString());
         }
-        if (o.contains(QStringLiteral("reference_value")) && o.value(QStringLiteral("reference_value")).isDouble()) {
-            bi.hasReferenceValue = true;
-            bi.referenceValue = o.value(QStringLiteral("reference_value")).toDouble();
+        const AiCalcInput::ParsedNumber reference = AiCalcInput::parseNumber(o.value(QStringLiteral("reference_value")));
+        if (reference.status == AiCalcInput::ParsedNumber::Unreadable || reference.status == AiCalcInput::ParsedNumber::Ambiguous) {
+            return makeError(QStringLiteral("reference_value ветки %1 не читается как число.").arg(bi.componentId));
         }
+        bi.hasReferenceValue = reference.status == AiCalcInput::ParsedNumber::Ok;
+        bi.referenceValue = reference.value;
+        const QString referenceSuffix = reference.suffix;
         bi.referenceOutputKey = o.value(QStringLiteral("reference_output_key")).toString(QStringLiteral("dU_percent"));
-        bi.referenceUnit = o.value(QStringLiteral("reference_unit")).toString(QStringLiteral("%"));
+        bi.referenceUnit = o.value(QStringLiteral("reference_unit")).toString(referenceSuffix);
         bi.allowedAbsTolerance = qMax(0.0, o.value(QStringLiteral("allowed_abs_tolerance")).toDouble(0.05));
         bi.referenceSource = o.value(QStringLiteral("reference_source")).toString();
         branchInputs.append(bi);
@@ -2087,7 +2104,7 @@ QJsonObject AiBimEngine::linkCrossSourceRevisions(const QJsonObject &args)
             ri.tolerance = qMax(0.0, o.value(QStringLiteral("tolerance")).toDouble(1e-3));
             ri.calcProcedureId = o.value(QStringLiteral("calc_procedure_id")).toString();
             ri.calcInputs = o.value(QStringLiteral("calc_inputs")).toObject();
-            ri.calcProfileId = o.value(QStringLiteral("calc_profile_id")).toString(QStringLiteral("gost_32144_2013"));
+            ri.calcProfileId = o.value(QStringLiteral("calc_profile_id")).toString();
             ri.revisionId = o.value(QStringLiteral("revision_id")).toString();
             inputs.append(ri);
         }

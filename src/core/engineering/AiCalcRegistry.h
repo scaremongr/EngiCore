@@ -79,6 +79,7 @@ struct AICORE_EXPORT AiCalcResult
     QString applicabilityDisclaimer;
     QStringList missingInputs;
     QStringList warnings;
+    QStringList limitViolations; // the subset of warnings that says a checked limit is exceeded
     QString errorMessage;
 
     QJsonObject toJson() const;
@@ -92,7 +93,7 @@ public:
     static QList<AiCalcProcedureMeta> listProcedures();
     static AiCalcResult execute(const QString& procedureId,
                                 const QJsonObject& inputs,
-                                const QString& profileId = QStringLiteral("gost_32144_2013"),
+                                const QString& profileId = QString(), // empty: gost_29322_2014 (400/230 V)
                                 const QMap<QString, QString>& inputSources = {});
 };
 
