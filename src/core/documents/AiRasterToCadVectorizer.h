@@ -15,6 +15,8 @@
 #include <functional>
 #include <vector>
 
+class QImageReader;
+
 struct AICORE_EXPORT AiRasterVectorizeOptions
 {
     // Guard against OOM on huge scans while allowing up to 10000x10000 px.
@@ -52,12 +54,13 @@ struct AICORE_EXPORT AiRasterVectorizeOptions
     bool regularizeAngles = true;
     bool regularize30_45_60 = false;
     double angleSnapTolDeg = 2.5;
+    double angleSnapMaxShiftPx = 1.25; // Snapping may move an end by this much; real slopes stay as drawn
     bool snapJunctions = true;
     double junctionSnapDistPx = 6.0;
     double thickLineThresholdPx = 4.2; // >= threshold -> SCAN_THICK, else SCAN_THIN
 
     // Scale calibration to model millimetres
-    double dpi = 300.0;               // Used if referenceSpanPx <= 0
+    double dpi = 300.0;               // Used if referenceSpanPx <= 0; for files <= 0 = as stored in the file
     double drawingScale = 1.0;        // e.g. 100.0 for 1:100
     double referenceSpanPx = 0.0;     // Optional explicit calibration span in pixels
     double referenceLengthMm = 0.0;   // Known real-world length of referenceSpanPx in mm
@@ -193,7 +196,12 @@ public:
                          bool allowOverwrite = true,
                          QString *errOut = nullptr);
 
+    /// Lets Qt decode a full-size sheet: its default limit (256 MB per image) refuses an A1 colour scan at 300 dpi.
+    /// Fails for images over 400 megapixels and names the missing plugin when the format itself is not supported.
+    static bool prepareSheetReader(QImageReader &reader, QString *errOut = nullptr);
+
     /// Direct file entry point: loads PNG/JPG/TIF/BMP, vectorizes, and writes DXF.
+    /// options.dpi <= 0 means "take the resolution from the file"; without one 300 dpi is assumed and reported.
     static bool vectorizeImageFile(const QString &imagePath,
                                    const QString &outDxfPath,
                                    const AiRasterVectorizeOptions &options,

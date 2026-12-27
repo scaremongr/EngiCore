@@ -127,6 +127,7 @@ $requiredPlugins = @(
     'tls\qschannelbackend.dll',
     'sqldrivers\qsqlite.dll',
     'imageformats\qjpeg.dll',
+    'imageformats\qtiff.dll',
     'imageformats\qico.dll'
 )
 $optionalPlugins = @(

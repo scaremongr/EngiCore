@@ -70,7 +70,7 @@
 
 ## 1. Единая команда сборки и проверки
 
-Запуск из корня репозитория (Windows PowerShell 5.1+, Visual Studio 2022 x64, Qt 6.10.1 MSVC x64 с модулями `Pdf` и `Test`, .NET Framework 4.8 Developer Pack):
+Запуск из корня репозитория (Windows PowerShell 5.1+, Visual Studio 2022 x64, Qt 6.10.1 MSVC x64 с модулями `Pdf`, `Test` и `Image Formats` (чтение TIFF), .NET Framework 4.8 Developer Pack):
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\verify.ps1 -Mode All -PackageSource "$env:USERPROFILE\.nuget\packages"

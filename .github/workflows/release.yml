@@ -61,14 +61,14 @@ jobs:
       - name: Setup MSBuild (.NET Framework 4.8)
         uses: microsoft/setup-msbuild@v3
 
-      - name: Setup Qt 6.10.1 (MSVC 2022 x64 + qtpdf)
+      - name: Setup Qt 6.10.1 (MSVC 2022 x64 + qtpdf, qtimageformats)
         uses: jurplel/install-qt-action@v4
         with:
           version: '6.10.1'
           host: 'windows'
           target: 'desktop'
           arch: 'win64_msvc2022_64'
-          modules: 'qtpdf'
+          modules: 'qtpdf qtimageformats'
           install-deps: 'false'
 
       - name: Build AiDwgCore (net48 Release + Debug) & run self-test
