@@ -4,7 +4,9 @@
 #include <QtTest>
 #include <QDomDocument>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
 #include <QTemporaryDir>
@@ -699,6 +701,51 @@ private slots:
             {"VLOOKUP(3,E1:F3,2,FALSE)", "three"}, {"VLOOKUP(4,E1:F3,2,TRUE)", "three"}, {"VLOOKUP(0,E1:F3,2)", "#N/A"}, {"MATCH(4,E1:E3)", "2"}, {"INDEX(E1:F3,3,2)", "five"}, {"_xlfn.XLOOKUP(4,E1:E3,F1:F3,\"none\",-1)", "three"}, {"TEXT(0.285,\"0.0%\")", "28.5%"}, {"TRIM(\"  a   b \")", "a b"}, {"MID(\"abcdef\",2,3)", "bcd"}, {"SUBTOTAL(9,A1:A3)", "6"}};
         for (const auto &x : t) { const QString g = calc(x.first, c); if (g != x.second) bad << x.first + "=" + g + " expected " + x.second; }
         QVERIFY2(bad.isEmpty(), qPrintable(bad.join("; ")));
+    }
+    // 600 random formulas; expected values are written by excel_formula_reference.py, which follows Microsoft's
+    // function pages. AICORE_EXCEL_CASES names a larger file made by the same script.
+    void ok_randomFormulasMatchReference()
+    {
+        const QString other = qEnvironmentVariable("AICORE_EXCEL_CASES");
+        QFile file(other.isEmpty() ? QFINDTESTDATA("excel_formula_cases.json") : other);
+        QVERIFY2(file.open(QIODevice::ReadOnly), "excel_formula_cases.json is missing");
+        QStringList bad;
+        int checked = 0;
+        for (const QJsonValue &b : QJsonDocument::fromJson(file.readAll()).array()) {
+            Cells cells;
+            const QJsonObject grid = b.toObject().value("cells").toObject();
+            for (auto it = grid.begin(); it != grid.end(); ++it) {
+                const QJsonValue v = it.value();
+                if (v.isDouble()) cells << num(it.key(), v.toDouble());
+                else if (v.isBool()) cells << QPair<QString, QString>{it.key(), QStringLiteral("<c r=\"%1\" t=\"b\"><v>%2</v></c>").arg(it.key()).arg(int(v.toBool()))};
+                else if (v.isObject()) cells << QPair<QString, QString>{it.key(), QStringLiteral("<c r=\"%1\" t=\"e\"><v>%2</v></c>").arg(it.key(), v.toObject().value("error").toString())};
+                else if (v.toString().isEmpty()) cells << fml(it.key(), "\"\"");
+                else cells << str(it.key(), v.toString());
+            }
+            const QJsonArray cases = b.toObject().value("cases").toArray();
+            for (int i = 0; i < cases.size(); ++i) cells << fml(QString("Z%1").arg(100 + i), cases.at(i).toArray().at(0).toString());
+            const auto results = evalFile(oneSheet(cells)).cellsByAddress;
+            for (int i = 0; i < cases.size(); ++i) {
+                const QJsonValue want = cases.at(i).toArray().at(1);
+                const AiExcelEvalCellResult got = results.value(QString("S!Z%1").arg(100 + i));
+                ++checked;
+                bool same = false;
+                if (want.isDouble()) {
+                    const double a = want.toDouble(), x = got.computed.numberValue;
+                    same = got.computed.kind == AiExcelEvalValue::Kind::Number && qAbs(a - x) <= 1e-9 * qMax(1.0, qMax(qAbs(a), qAbs(x)));
+                } else if (want.isBool()) {
+                    same = got.computed.kind == AiExcelEvalValue::Kind::Bool && got.computed.boolValue == want.toBool();
+                } else if (want.isObject()) {
+                    same = got.computed.kind == AiExcelEvalValue::Kind::Error && got.computed.errorCode == want.toObject().value("error").toString();
+                } else {
+                    same = want.toString() == "?" ? got.computed.kind == AiExcelEvalValue::Kind::Unknown
+                                                  : got.computed.kind == AiExcelEvalValue::Kind::String && got.computed.stringValue == want.toString();
+                }
+                if (!same) bad << QString("%1 = %2 %3, expected %4").arg(cases.at(i).toArray().at(0).toString(), shown(got), got.reason, QString::fromUtf8(QJsonDocument(QJsonArray{want}).toJson(QJsonDocument::Compact)));
+            }
+        }
+        QVERIFY(checked >= 600);
+        QVERIFY2(bad.isEmpty(), qPrintable(QString("%1 of %2 differ\n").arg(bad.size()).arg(checked) + bad.mid(0, 60).join('\n')));
     }
     void ok_namesSheetsAndCycles()
     {
