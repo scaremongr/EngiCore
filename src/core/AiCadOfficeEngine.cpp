@@ -2097,7 +2097,9 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                                 if (AiWindowsOcr::recognizeImage(pageImg, ocrText, &lang, &err)) {
                                     if (!lang.isEmpty()) ocrLanguageUsed = lang;
                                     if (!ocrText.trimmed().isEmpty()) {
-                                        txt = ocrText.trimmed();
+                                        // The text, notes and form fields of the file are exact, a recognised text is a guess.
+                                        txt = txt.isEmpty() ? ocrText.trimmed()
+                                                            : txt + QStringLiteral("\n[Распознано по изображению страницы] ") + ocrText.trimmed();
                                         ocrSucceededPages++;
                                     }
                                 } else if (!err.isEmpty()) {
@@ -2482,6 +2484,7 @@ QJsonObject AiCadOfficeEngine::inspectDocumentImages(const QJsonObject &args)
                     if (AiWindowsOcr::recognizeImage(img, ocrTxt, &lang, &err)) {
                         if (!lang.isEmpty()) ocrLangUsed = lang;
                         pm.insert("source", QStringLiteral("windows_ocr"));
+                        if (!txt.isEmpty()) pm.insert("text", txt); // exact, unlike the recognised text
                         pm.insert("ocr_text", ocrTxt.left(6000));
                     } else if (!err.isEmpty()) {
                         ocrErrLast = err;
