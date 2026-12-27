@@ -84,6 +84,10 @@ namespace AiDwgCore.Tests
             passed.Add("corpus_hatch_patterns");
             CorpusPlotTests.CheckWidePolylines(dir, Assert);
             passed.Add("corpus_wide_polylines");
+            CorpusPlotTests.CheckMultiLeaderLanding(dir, Assert);
+            passed.Add("corpus_multileader_landing");
+            CorpusPlotTests.CheckByBlockInDimension(dir, Assert);
+            passed.Add("corpus_byblock_in_dimension");
             CorpusPlotTests.CheckPdfComparer(dir, Assert);
             passed.Add("corpus_pdf_comparer");
             CorpusPlotTests.CheckAttributesAndLayouts(dir, Assert);

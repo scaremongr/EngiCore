@@ -441,6 +441,63 @@ namespace AiDwgCore.Tests
             check(HasSeg(s, 50, 61.5, 80, 61.5) && s.All(q => q.Y0 < 65 && q.Y1 < 65), "Corpus wide polyline: old polyline: " + Show(s));
         }
 
+        internal static void CheckMultiLeaderLanding(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_mleader")).FullName;
+            foreach (int attachment in new[] { 1, 6 })
+            {
+                var doc = new CadDocument(ACadVersion.AC1032);
+                var ml = new MultiLeader { ContentType = LeaderContentType.MText, EnableLanding = true, EnableDogleg = true };
+                var c = ml.ContextData;
+                c.HasTextContents = true;
+                c.TextLabel = "NOTE";
+                c.TextHeight = 5;
+                c.TextLocation = new XYZ(20, 60, 0);
+                c.TextAttachmentPoint = TextAttachmentPointType.Left;
+                c.TextRightAttachment = c.TextLeftAttachment = (TextAttachmentType)attachment;
+                var leader = new ACadSharp.Objects.MultiLeaderObjectContextData.LeaderRoot
+                {
+                    ConnectionPoint = new XYZ(60, 54, 0), Direction = new XYZ(-1, 0, 0), LandingDistance = 2
+                };
+                leader.Lines.Add(new ACadSharp.Objects.MultiLeaderObjectContextData.LeaderLine { Points = { new XYZ(80, 20, 0) } });
+                c.LeaderRoots.Add(leader);
+                doc.ModelSpace.Entities.Add(ml);
+                var view = Box2D.Empty;
+                view.Include(new XY(0, 0));
+                view.Include(new XY(100, 100));
+                var s = DrawModel(doc, dir, view, out _);
+                bool under = s.Any(q => Math.Abs(q.Y0 - 54) < 0.05 && Math.Abs(q.Y1 - 54) < 0.05 &&
+                                        Math.Abs(Math.Max(q.X0, q.X1) - 58) < 0.05 && Math.Abs(Math.Min(q.X0, q.X1) - 20) < 1);
+                check(under == (attachment == 6), $"Corpus multileader: attachment {attachment}, line under the text: {under}: {Show(s)}");
+            }
+        }
+
+        /// <summary>Objects "ByBlock" in the picture of a dimension take the linetype and width of the dimension, not of its layer.</summary>
+        internal static void CheckByBlockInDimension(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_byblock")).FullName;
+            var doc = new CadDocument(ACadVersion.AC1032);
+            var dashed = new LineType("DASHX");
+            dashed.AddSegment(new LineType.Segment { Length = 3 });
+            dashed.AddSegment(new LineType.Segment { Length = -3 });
+            doc.LineTypes.Add(dashed);
+            var layer = new Layer("DASHED") { LineType = dashed, LineWeight = LineWeightType.W18 };
+            doc.Layers.Add(layer);
+            var picture = new BlockRecord("*D77");
+            picture.Entities.Add(new Line(new XYZ(10, 50, 0), new XYZ(90, 50, 0)) { Layer = layer, LineType = doc.LineTypes["ByBlock"], LineWeight = LineWeightType.ByBlock });
+            doc.ModelSpace.Entities.Add(new DimensionAligned(new XYZ(10, 40, 0), new XYZ(90, 40, 0))
+            {
+                DefinitionPoint = new XYZ(90, 50, 0), Block = picture, Layer = layer, LineType = doc.LineTypes["Continuous"], LineWeight = LineWeightType.W100
+            });
+            Export(doc, dir, "dim", "Model", out string pdf);
+            using (var rd = PdfDocument.Open(pdf))
+            {
+                var paths = rd.GetPage(1).ExperimentalAccess.Paths.Where(p => p.IsStroked).ToList();
+                check(paths.Count == 1 && !(paths[0].LineDashPattern?.Array.Count > 0) && Math.Abs((double)paths[0].LineWidth * 25.4 / 72 - 1.0) < 0.02,
+                    "Corpus ByBlock: " + string.Join("; ", paths.Select(p => $"dash {p.LineDashPattern?.Array.Count} width {p.LineWidth}")));
+            }
+        }
+
         internal static void CheckPdfComparer(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_compare")).FullName;

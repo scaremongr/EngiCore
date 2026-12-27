@@ -3030,15 +3030,15 @@ namespace AiDwgCore
             {
                 DrawMultiLeaderEntity(
                     ml, canvas, xf, effLayer, vpFrozenLayers, viewFilter, globalLtScale,
-                    col, lwMm, depth, forcedColor, colorFade, hostDocForXref, currentXrefName, currentHostDir, ref drawn);
+                    col, lwMm, depth, forcedColor, colorFade, hostDocForXref, currentXrefName, currentHostDir, ref drawn, stroke);
             }
             else if (ent is Dimension dim)
             {
-                DrawDimensionEntity(dim, canvas, xf, effLayer, vpFrozenLayers, viewFilter, globalLtScale, highlightHandles, badgesOut, col, lwMm, depth, ref drawn, forcedColor);
+                DrawDimensionEntity(dim, canvas, xf, effLayer, vpFrozenLayers, viewFilter, globalLtScale, highlightHandles, badgesOut, col, lwMm, depth, ref drawn, forcedColor, stroke);
             }
             else if (ent is TableEntity tbl)
             {
-                DrawTableEntity(tbl, canvas, xf, effLayer, vpFrozenLayers, viewFilter, globalLtScale, highlightHandles, badgesOut, col, depth, ref drawn, forcedColor);
+                DrawTableEntity(tbl, canvas, xf, effLayer, vpFrozenLayers, viewFilter, globalLtScale, highlightHandles, badgesOut, col, depth, ref drawn, forcedColor, stroke);
             }
             else if (ent is Insert ins)
             {
@@ -4002,7 +4002,8 @@ namespace AiDwgCore
             CadDocument hostDocForXref,
             string currentXrefName,
             string currentHostDir,
-            ref int drawn)
+            ref int drawn,
+            BlockStroke? stroke = null)
         {
             double scaleApprox = Math.Max(1e-6, xf.ScaleApprox);
             var ctx = ml.ContextData;
@@ -4052,7 +4053,7 @@ namespace AiDwgCore
             }
 
             // 1. Leader roots, dogleg landings, straight/spline leader lines & arrowheads
-            double leaderLw = Math.Max(0.13, Math.Min(0.35, lwMm));
+            double leaderLw = lwMm;
             if (ctx.LeaderRoots != null)
             {
                 foreach (var root in ctx.LeaderRoots)
@@ -4136,7 +4137,7 @@ namespace AiDwgCore
                 DrawEntitySequence(
                     filteredEnts, canvas, blkWorldXf, effLayer, vpFrozenLayers,
                     viewFilter, globalLtScale, null, null, depth + 1, ref drawn, forcedColor,
-                    colorFade, hostDocForXref, currentXrefName, currentHostDir);
+                    colorFade, hostDocForXref, currentXrefName, currentHostDir, parentStroke: stroke);
 
                 if (ctx.BlockContent.Entities != null && (attrVals.Count > 0 || attrByTag.Count > 0))
                 {
@@ -4238,7 +4239,14 @@ namespace AiDwgCore
                     }
                 }
 
-                if (ml.TextFrame)
+                // Attachment 5, 6 and 8 (ObjectARX: bottom line, top line, all lines) run the landing on under the text.
+                bool Underlines(ACadSharp.Objects.MultiLeaderObjectContextData.LeaderRoot r)
+                {
+                    int t = (int)(r.Direction.X < 0 ? ctx.TextRightAttachment : ctx.TextLeftAttachment);
+                    return Math.Abs(r.Direction.X) > Math.Abs(r.Direction.Y) && (t == 5 || t == 6 || t == 8);
+                }
+                var underlined = ctx.LeaderRoots?.Where(r => r != null && Underlines(r)).ToList() ?? new List<ACadSharp.Objects.MultiLeaderObjectContextData.LeaderRoot>();
+                if (ml.TextFrame || underlined.Count > 0)
                 {
                     string plainForBox = DwgHelpers.CleanMText(evaluated);
                     var ts = TextMetrics.ResolveCadTextStyle(effStyle, evaluated, 0.0);
@@ -4256,6 +4264,23 @@ namespace AiDwgCore
                         ctx.BoundaryWidth > 1e-4 ? ctx.BoundaryWidth * scaleApprox : 0.0,
                         font,
                         ts.LineSpacingFactor > 0.25 ? ts.LineSpacingFactor : TextMetrics.DefaultLineSpacing);
+                    foreach (var r in underlined)
+                    {
+                        XY from = xf.Apply(r.ConnectionPoint.X + r.Direction.X * r.LandingDistance, r.ConnectionPoint.Y + r.Direction.Y * r.LandingDistance);
+                        double ux = Math.Cos(obb.AngleRad), uy = Math.Sin(obb.AngleRad);
+                        // Reach the far edge of the text along its baseline.
+                        double mid = (obb.Center.X - from.X) * ux + (obb.Center.Y - from.Y) * uy;
+                        double run = mid + Math.Sign(mid) * obb.HalfWidth;
+                        bool all = (int)(r.Direction.X < 0 ? ctx.TextRightAttachment : ctx.TextLeftAttachment) == 8;
+                        double pitch = th * scaleApprox * TextMetrics.DefaultLineSpacing * fakeMt.LineSpacing;
+                        int lines = all ? Math.Max(1, (int)Math.Round((obb.HalfHeight * 2 - th * scaleApprox) / pitch) + 1) : 1;
+                        for (int k = 0; k < lines; k++)
+                        {
+                            var p = new XY(from.X - uy * pitch * k, from.Y + ux * pitch * k);
+                            canvas.DrawPolyline(new[] { p, new XY(p.X + ux * run, p.Y + uy * run) }, false, col, leaderLw);
+                        }
+                    }
+                    if (!ml.TextFrame) return;
                     double pad = Math.Max(0.4 * scaleApprox, th * scaleApprox * 0.25);
                     double hw = obb.HalfWidth + pad, hh = obb.HalfHeight + pad;
                     double cr = Math.Cos(obb.AngleRad), sr = Math.Sin(obb.AngleRad);
@@ -4279,13 +4304,14 @@ namespace AiDwgCore
             double lwMm,
             int depth,
             ref int drawn,
-            RgbColor? forcedColor)
+            RgbColor? forcedColor,
+            BlockStroke? stroke = null)
         {
             if (dim.Block?.Entities != null && dim.Block.Entities.Count > 0)
             {
                 DrawEntitySequence(
                     dim.Block.Entities, canvas, xf, effLayer, vpFrozenLayers,
-                    viewFilter, globalLtScale, highlightHandles, null, depth + 1, ref drawn, forcedColor);
+                    viewFilter, globalLtScale, highlightHandles, null, depth + 1, ref drawn, forcedColor, parentStroke: stroke);
                 return;
             }
 
@@ -4546,14 +4572,15 @@ namespace AiDwgCore
             RgbColor col,
             int depth,
             ref int drawn,
-            RgbColor? forcedColor)
+            RgbColor? forcedColor,
+            BlockStroke? stroke = null)
         {
             if (tbl.Block?.Entities != null && tbl.Block.Entities.Count > 0)
             {
                 var childXf = Xform2D.Multiply(xf, Xform2D.FromInsert(tbl));
                 DrawEntitySequence(
                     tbl.Block.Entities, canvas, childXf, effLayer, vpFrozenLayers,
-                    viewFilter, globalLtScale, highlightHandles, null, depth + 1, ref drawn, forcedColor);
+                    viewFilter, globalLtScale, highlightHandles, null, depth + 1, ref drawn, forcedColor, parentStroke: stroke);
                 return;
             }
 
