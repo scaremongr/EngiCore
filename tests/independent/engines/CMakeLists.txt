@@ -1,0 +1,26 @@
+# Independent engine audit: each tst_Audit*.cpp is one QTest binary linked to an already built AiCore.
+# Expected values come from hand calculation, published standards or third-party software, never from AiCore itself.
+#   cmake -S tests/independent/engines -B <dir> -G Ninja -DAICORE_SRC=<repo> -DAICORE_LIB=<libAiCore.so> [-DAUDIT_ONLY=Calc]
+cmake_minimum_required(VERSION 3.21)
+project(AiCoreEngineAudit LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_AUTOMOC ON)
+set(AICORE_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../../.." CACHE PATH "Repository root with src/core")
+set(AICORE_LIB "" CACHE FILEPATH "Built AiCore library")
+set(AUDIT_ONLY "" CACHE STRING "Build only tst_Audit<name>.cpp")
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Sql Xml Pdf Test)
+file(GLOB _tests CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tst_Audit*.cpp")
+enable_testing()
+foreach(_t IN LISTS _tests)
+    get_filename_component(_n "${_t}" NAME_WE)
+    if(AUDIT_ONLY AND NOT _n STREQUAL "tst_Audit${AUDIT_ONLY}")
+        continue()
+    endif()
+    add_executable(${_n} "${_t}")
+    target_include_directories(${_n} PRIVATE "${AICORE_SRC}/src/core" "${AICORE_SRC}/src/core/engineering"
+        "${AICORE_SRC}/src/core/documents" "${AICORE_SRC}/src/core/twin" "${AICORE_SRC}/src/core/runtime"
+        "${AICORE_SRC}/src/core/contracts" "${AICORE_SRC}/src/core/artifacts")
+    target_link_libraries(${_n} PRIVATE "${AICORE_LIB}" Qt6::Core Qt6::Gui Qt6::Network Qt6::Sql Qt6::Xml Qt6::Pdf Qt6::Test)
+    add_test(NAME ${_n} COMMAND ${_n} -o -,txt)
+endforeach()
