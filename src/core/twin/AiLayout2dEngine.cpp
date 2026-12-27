@@ -316,7 +316,7 @@ void computeSheetZones(double paperW,
     const double botM = 5.0;
 
     stampW = 185.0;
-    stampH = (titleForm == 4) ? 130.0 : ((titleForm == 5) ? 40.0 : ((titleForm == 6) ? 15.0 : 55.0));
+    stampH = (titleForm == 5) ? 40.0 : ((titleForm == 6) ? 15.0 : 55.0); // GOST R 21.101, forms 3 to 6
     stampX = paperW - rightM - stampW;
     stampY = botM;
 

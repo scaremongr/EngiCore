@@ -471,8 +471,6 @@ namespace AiDwgCore.Core
                         val = sheetSeq.ToString(CultureInfo.InvariantCulture);
                     else if (canonical.Equals("organization", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(OrganizationName))
                         val = OrganizationName;
-                    else if (canonical.Equals("issue_date", StringComparison.OrdinalIgnoreCase))
-                        val = DateTime.Now.ToString("MM.yy", CultureInfo.InvariantCulture);
                 }
 
                 dwgTags[dwgTag] = val;

@@ -38,9 +38,9 @@ namespace AiDwgCore.Core
             if (zeroBasedIndex < 0) zeroBasedIndex = 0;
             if (zeroBasedIndex < SpdsAlphabet.Length)
                 return SpdsAlphabet[zeroBasedIndex];
-            int prefix = (zeroBasedIndex / SpdsAlphabet.Length) - 1;
-            int rem = zeroBasedIndex % SpdsAlphabet.Length;
-            return SpdsAlphabet[prefix % SpdsAlphabet.Length] + SpdsAlphabet[rem];
+            // GOST R 21.101: after the letters of the alphabet come АА, ББ, ВВ.
+            string letter = SpdsAlphabet[zeroBasedIndex % SpdsAlphabet.Length];
+            return string.Concat(Enumerable.Repeat(letter, zeroBasedIndex / SpdsAlphabet.Length + 1));
         }
 
         public static PaperSizeMm ResolvePaperSize(string formatSpec, bool? landscapeOverride = null, double customW = 0, double customH = 0)
@@ -56,7 +56,7 @@ namespace AiDwgCore.Core
                 };
             }
 
-            string raw = (formatSpec ?? "A3").Trim().ToUpperInvariant().Replace("А", "A").Replace("Х", "X").Replace("*", "X");
+            string raw = (formatSpec ?? "A3").Trim().ToUpperInvariant().Replace("А", "A").Replace("Х", "X").Replace("*", "X").Replace("×", "X");
             int mult = 1;
             string baseFmt = raw;
             int xIdx = raw.IndexOf('X');
@@ -123,9 +123,14 @@ namespace AiDwgCore.Core
 
             if (mult > 1)
             {
-                // GOST 2.301-68 derived formats: short side multiplied by N (e.g., A4x3 = 297 x 630, A3x3 = 420 x 891)
                 double h = longSide;
                 double w = shortSide * mult;
+                // GOST 2.301-68, table 2: the sizes are not exact multiples of the rounded short side.
+                if (baseFmt.Length == 2 && baseFmt[0] == 'A')
+                {
+                    if (DerivedFormats.TryGetValue($"{baseFmt}x{mult}", out double exact)) w = exact;
+                    else BuildNotes.Warn($"Формата «{baseFmt}x{mult}» нет в ГОСТ 2.301-68, лист {w:0}×{h:0} мм нестандартный.");
+                }
                 bool land = landscapeOverride ?? true;
                 return new PaperSizeMm
                 {
@@ -145,6 +150,18 @@ namespace AiDwgCore.Core
                 IsLandscape = isLand
             };
         }
+
+        private static readonly Dictionary<string, double> DerivedFormats = new Dictionary<string, double>
+        {
+            ["A0x2"] = 1682, ["A0x3"] = 2523,
+            ["A1x3"] = 1783, ["A1x4"] = 2378,
+            ["A2x3"] = 1261, ["A2x4"] = 1682, ["A2x5"] = 2102,
+            ["A3x3"] = 891, ["A3x4"] = 1189, ["A3x5"] = 1486, ["A3x6"] = 1783, ["A3x7"] = 2080,
+            ["A4x3"] = 630, ["A4x4"] = 841, ["A4x5"] = 1051, ["A4x6"] = 1261, ["A4x7"] = 1471, ["A4x8"] = 1682, ["A4x9"] = 1892
+        };
+
+        /// <summary>Scales of GOST 2.302-68 that the program chooses itself, as denominators (0.5 is 2:1).</summary>
+        public static readonly double[] PreferredScales = { 0.1, 0.2, 0.25, 0.4, 0.5, 1, 2, 5, 10, 20, 25, 50, 100, 200, 400, 500, 1000, 2000, 5000, 10000, 20000, 25000, 50000 };
 
         /// <summary>
         /// Parses drafting scale specification ("1:100", "1/100", "M 1:50", "100", "2:1", "0.01")
@@ -193,10 +210,14 @@ namespace AiDwgCore.Core
 
         public static string FormatScaleLabel(double denom)
         {
-            if (denom >= 1.0)
-                return $"1:{Math.Round(denom):0}";
-            double inv = Math.Round(1.0 / Math.Max(1e-6, denom));
-            return $"{inv:0}:1";
+            // Rows of GOST 2.302 have fractional terms (1:2,5 and 2,5:1); a measured 99.9 is still 100.
+            string Term(double v)
+            {
+                double whole = Math.Round(v);
+                return (v >= 100.0 || Math.Abs(v - whole) < 0.005 * v ? whole.ToString("0", CultureInfo.InvariantCulture)
+                    : v.ToString("0.##", CultureInfo.InvariantCulture)).Replace('.', ',');
+            }
+            return denom >= 0.995 ? "1:" + Term(Math.Max(1.0, denom)) : Term(1.0 / Math.Max(1e-6, denom)) + ":1";
         }
 
         public static void EnsureGostLineTypes(CadDocument doc)

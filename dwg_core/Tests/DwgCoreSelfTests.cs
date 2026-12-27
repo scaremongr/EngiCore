@@ -5377,16 +5377,16 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             }
             else if (formNum == 5)
             {
-                attrRects["ШИФР"] = new Box2D(65, 30, 185, 40);
-                attrRects["НАИМ"] = new Box2D(65, 0, 135, 30);
-                attrRects["СТАДИЯ"] = new Box2D(135, 15, 150, 22);
-                attrRects["ЛИСТ"] = new Box2D(150, 15, 165, 22);
-                attrRects["ЛИСТОВ"] = new Box2D(165, 15, 185, 22);
+                attrRects["ШИФР"] = new Box2D(65, 25, 185, 40); // GOST R 21.101 form 5: rows 15, 5, 5, 15
+                attrRects["НАИМ"] = new Box2D(65, 0, 135, 25);
+                attrRects["СТАДИЯ"] = new Box2D(135, 15, 150, 20);
+                attrRects["ЛИСТ"] = new Box2D(150, 15, 165, 20);
+                attrRects["ЛИСТОВ"] = new Box2D(165, 15, 185, 20);
                 attrRects["ОРГАНИЗАЦИЯ"] = new Box2D(135, 0, 185, 15);
-                attrRects["РАЗРАБ"] = new Box2D(15, 15, 40, 20);
-                attrRects["ПРОВ"] = new Box2D(15, 10, 40, 15);
-                attrRects["НКОНТР"] = new Box2D(15, 5, 40, 10);
-                attrRects["ГИП"] = new Box2D(15, 0, 40, 5);
+                attrRects["РАЗРАБ"] = new Box2D(20, 15, 40, 20);
+                attrRects["ПРОВ"] = new Box2D(20, 10, 40, 15);
+                attrRects["НКОНТР"] = new Box2D(20, 5, 40, 10);
+                attrRects["ГИП"] = new Box2D(20, 0, 40, 5);
                 attrRects["ДАТА"] = new Box2D(55, 15, 65, 20);
             }
             else
@@ -5399,10 +5399,10 @@ cad.dim(1500, 3500, 5500, 3500, 150);
                 attrRects["ЛИСТ"] = new Box2D(150, 15, 165, 25);
                 attrRects["ЛИСТОВ"] = new Box2D(165, 15, 185, 25);
                 attrRects["ОРГАНИЗАЦИЯ"] = new Box2D(135, 0, 185, 15);
-                attrRects["РАЗРАБ"] = new Box2D(15, 25, 40, 30);
-                attrRects["ПРОВ"] = new Box2D(15, 20, 40, 25);
-                attrRects["ГИП"] = new Box2D(15, 10, 40, 15);
-                attrRects["НКОНТР"] = new Box2D(15, 0, 40, 5);
+                attrRects["РАЗРАБ"] = new Box2D(20, 25, 40, 30);
+                attrRects["ПРОВ"] = new Box2D(20, 20, 40, 25);
+                attrRects["ГИП"] = new Box2D(20, 10, 40, 15);
+                attrRects["НКОНТР"] = new Box2D(20, 0, 40, 5);
                 attrRects["ДАТА"] = new Box2D(55, 25, 65, 30);
             }
 
