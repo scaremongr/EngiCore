@@ -116,7 +116,9 @@ namespace AiDwgCore.Core
                 case "ARCHE":
                     shortSide = 914.4; longSide = 1219.2; baseFmt = "ARCH_E"; break;
 
-                default: shortSide = 297.0; longSide = 420.0; baseFmt = "A3"; break;
+                default:
+                    if (normKey.Length > 0) BuildNotes.Warn($"Формат листа «{formatSpec}» неизвестен, взят A3. Для своего размера задайте width_mm и height_mm.");
+                    shortSide = 297.0; longSide = 420.0; baseFmt = "A3"; break;
             }
 
             if (mult > 1)

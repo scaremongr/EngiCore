@@ -55,6 +55,11 @@ namespace AiDwgCore.Builder.Macros
             int? explicitForm = spec.Value<int?>("stamp_form") ?? spec.Value<int?>("form");
             bool hasMassSpec = !string.IsNullOrWhiteSpace(spec.Value<string>("mass")) ||
                                !string.IsNullOrWhiteSpace((spec["title_block"] as JObject)?.Value<string>("mass"));
+            if (explicitForm.HasValue && (explicitForm < 1 || explicitForm > 6))
+            {
+                BuildNotes.Warn($"Форма основной надписи {explicitForm} не поддерживается (есть 1–6), взята форма 3.");
+                explicitForm = 3;
+            }
             int formNum = explicitForm ?? (hasMassSpec ? 1 : 3); // Form 1 (ESKD 185x55 with Mass/Material), Form 3 (SPDS 185x55)
             if (formNum != 1 && (formNum < 3 || formNum > 6)) formNum = 3;
 
@@ -98,6 +103,22 @@ namespace AiDwgCore.Builder.Macros
             double W = paper.WidthMm;
             double H = paper.HeightMm;
             double mmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
+
+            // Texts and dimensions are sized for the scale of the drawing: the view keeps it while the drawing fits.
+            double SheetScale(Box2D box, double margin, double vpW, double vpH)
+            {
+                double fit = PickAutoGostScale(box.Width * mmPerUnit * margin, box.Height * mmPerUnit * margin, vpW, vpH, defaultModelScale);
+                if (!(spec.Value<bool?>("_drawing_scale_given") ?? false)) return fit;
+                if (box.Width * mmPerUnit <= vpW * defaultModelScale && box.Height * mmPerUnit <= vpH * defaultModelScale) return defaultModelScale;
+                BuildNotes.Warn($"Лист «{layoutName}»: чертёж не помещается в масштабе {GostStandards.FormatScaleLabel(defaultModelScale)}, вид сделан {GostStandards.FormatScaleLabel(fit)}, тексты и размеры на бумаге будут мельче.");
+                return fit;
+            }
+            void WarnIfCut(Box2D box, double scale, double vpW, double vpH)
+            {
+                double w = box.Width * mmPerUnit / scale, h = box.Height * mmPerUnit / scale;
+                if (w > vpW * 1.005 || h > vpH * 1.005)
+                    BuildNotes.Warn(FormattableString.Invariant($"Лист «{layoutName}»: в масштабе {GostStandards.FormatScaleLabel(scale)} чертёж занимает {w:0}×{h:0} мм, а вид {vpW:0}×{vpH:0} мм. Чертёж обрезан: возьмите другой масштаб или формат."));
+            }
 
             // 1. Outer paper cut boundary (thin 0.2 mm)
             pBlock.Entities.Add(MakeRect(0, 0, W, H, lyrThin, 0.18));
@@ -468,7 +489,8 @@ namespace AiDwgCore.Builder.Macros
 
                         double scDenom = vs["scale"] != null
                             ? GostStandards.ParseScaleDenominator(vs["scale"].ToString(), defaultModelScale)
-                            : PickAutoGostScale(mBox.Width * mmPerUnit * 1.08, mBox.Height * mmPerUnit * 1.08, vpW, vpH, defaultModelScale);
+                            : SheetScale(mBox, 1.08, vpW, vpH);
+                        WarnIfCut(mBox, scDenom, vpW, vpH);
 
                         layout.AddViewport(CreateConfiguredViewport(lyrVp, pRect.Center.X, vpCy, vpW, vpH, mBox.Center, scDenom, mmPerUnit));
 
@@ -531,7 +553,7 @@ namespace AiDwgCore.Builder.Macros
 
                         double scaleDenom = spec["scale"] != null
                             ? GostStandards.ParseScaleDenominator(spec["scale"].ToString(), defaultModelScale)
-                            : PickAutoGostScale(modelBox.Width * mmPerUnit * 1.06, modelBox.Height * mmPerUnit * 1.06, vpW, vpH, defaultModelScale);
+                            : SheetScale(modelBox, 1.06, vpW, vpH);
 
                         // Tall-zone L-shaped sheet optimization: if a tall drawing (e.g. riser axonometric on A3)
                         // overflows vertically above the title block, check if it fits cleanly to the LEFT of the title block
@@ -552,6 +574,7 @@ namespace AiDwgCore.Builder.Macros
                             }
                         }
 
+                        WarnIfCut(modelBox, scaleDenom, vpW, vpH);
                         layout.AddViewport(CreateConfiguredViewport(
                             lyrVp, (vpLeft + vpRight) * 0.5, (vpBot + vpTop) * 0.5, vpW, vpH, modelBox.Center, scaleDenom, mmPerUnit));
                         if (spec["scale"] == null && stampIns?.Attributes != null)

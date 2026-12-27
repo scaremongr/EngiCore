@@ -55,7 +55,8 @@ namespace AiDwgCore.Builder.Macros
             double upm = inMeters ? 1.0 : 1000.0; // units per meter
             double unitScale = inMeters ? 0.001 : 1.0;
 
-            double curveRadius = PrimitiveBuilder.ToDouble(spec["curve_radius"] ?? spec["radius"], 15000.0 * unitScale);
+            double curveRadius = spec["radii"] is JArray || rawPts.Count < 3 ? PrimitiveBuilder.ToDouble(spec["curve_radius"] ?? spec["radius"], 15000.0 * unitScale)
+                : BuildNotes.Size(spec, 15000.0 * unitScale, "Радиус кривых, ед. чертежа", "curve_radius", "radius");
             List<double> perVertexRadii = null;
             if (spec["radii"] is JArray rArr)
                 perVertexRadii = rArr.Select(t => PrimitiveBuilder.ToDouble(t)).ToList();
@@ -65,6 +66,10 @@ namespace AiDwgCore.Builder.Macros
             double carriageW = spec["carriageway_width"] != null
                 ? PrimitiveBuilder.ToDouble(spec["carriageway_width"])
                 : lanes * laneWidth;
+            if (spec["carriageway_width"] == null && (spec["lanes"] == null || spec["lane_width"] == null))
+                BuildNotes.Assume($"Проезжая часть: полос {lanes}, ширина полосы {laneWidth.ToString("0.###", CultureInfo.InvariantCulture)} ед. чертежа, в запросе задано не всё");
+            string missing = string.Join(", ", new[] { "shoulder_width", "sidewalk_width", "curb_width", "slope_width" }.Where(k => spec[k] == null));
+            if (missing.Length > 0) BuildNotes.Assume("Поперечный профиль дороги, приняты типовые размеры, в запросе не заданы: " + missing);
             double halfRoad = carriageW * 0.5;
 
             double shoulderW = PrimitiveBuilder.ToDouble(spec["shoulder_width"], 1500.0 * unitScale);
@@ -406,8 +411,8 @@ namespace AiDwgCore.Builder.Macros
 
             double effScale = Math.Max(1.0, GostStandards.ParseScaleDenominator(spec["scale"], modelScale));
             string mark = (spec.Value<string>("mark") ?? spec.Value<string>("name") ?? "ФМ-1").Trim();
-            double span = PrimitiveBuilder.ToDouble(spec["span_mm"] ?? spec["span"], 18000.0);
-            double hBase = PrimitiveBuilder.ToDouble(spec["height_mm"] ?? spec["height"], 2200.0);
+            double span = BuildNotes.Size(spec, 18000.0, "Пролёт фермы, мм", "span_mm", "span");
+            double hBase = spec["height_edge_mm"] != null && spec["height_ridge_mm"] != null ? 2200.0 : BuildNotes.Size(spec, 2200.0, "Высота фермы, мм", "height_mm", "height");
             double hEdge = spec["height_edge_mm"] != null ? PrimitiveBuilder.ToDouble(spec["height_edge_mm"]) : hBase;
             double hRidge = spec["height_ridge_mm"] != null ? PrimitiveBuilder.ToDouble(spec["height_ridge_mm"]) : hBase;
             double archRise = PrimitiveBuilder.ToDouble(spec["arch_rise_mm"], 0.0);
@@ -416,10 +421,11 @@ namespace AiDwgCore.Builder.Macros
             if (panels % 2 != 0 && Math.Abs(hRidge - hEdge) > 10.0) panels++; // even panels for symmetric ridge!
 
             string bracing = (spec.Value<string>("bracing") ?? spec.Value<string>("style") ?? "warren_v").Trim().ToLowerInvariant();
-            string topProfile = (spec.Value<string>("top_chord_profile") ?? spec.Value<string>("chord_profile") ?? "Гнз 140х140х5").Trim();
-            string botProfile = (spec.Value<string>("bottom_chord_profile") ?? spec.Value<string>("chord_profile") ?? "Гнз 120х120х5").Trim();
-            string webProfile = (spec.Value<string>("web_profile") ?? "Гнз 100х100х4").Trim();
-            string steelGrade = (spec.Value<string>("steel_grade") ?? "С255").Trim();
+            string topProfile = BuildNotes.Text(spec, "Гнз 140х140х5", "Сечение верхнего пояса", "top_chord_profile", "chord_profile");
+            string botProfile = BuildNotes.Text(spec, "Гнз 120х120х5", "Сечение нижнего пояса", "bottom_chord_profile", "chord_profile");
+            string webProfile = BuildNotes.Text(spec, "Гнз 100х100х4", "Сечение решётки", "web_profile");
+            string steelGrade = BuildNotes.Text(spec, "С255", "Марка стали", "steel_grade");
+            if (spec["panels"] == null) BuildNotes.Assume($"Число панелей фермы: {panels}, в запросе не задано");
             bool drawGussets = spec.Value<bool?>("gusset_plates") ?? true;
             XY origin = spec["origin"] != null ? PrimitiveBuilder.ParseXY(spec["origin"]) : new XY(0, 0);
 

@@ -535,7 +535,7 @@ namespace AiDwgCore.Builder.Macros
                 foreach (var kv in specLengthTotals.OrderBy(k => k.Key))
                 {
                     var parts = kv.Key.Split('|');
-                    double designM = Math.Ceiling(kv.Value * 1.05 * 10.0) / 10.0;
+                    double designM = Math.Round(kv.Value, 1, MidpointRounding.AwayFromZero);
                     rows.Add(new JArray(
                         (pos++).ToString(inv),
                         ResolvePipeSpecTitle(parts[0]),

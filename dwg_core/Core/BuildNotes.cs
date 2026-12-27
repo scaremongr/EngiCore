@@ -1,4 +1,5 @@
 using System;
+using Newtonsoft.Json.Linq;
 using System.Collections.Generic;
 
 namespace AiDwgCore.Core
@@ -50,6 +51,35 @@ namespace AiDwgCore.Core
 
         /// <summary>Only objects described field by field require a point; generators have their own defaults.</summary>
         internal static void Missing(string what) => AddOnce(_badInput, what);
+
+        /// <summary>A positive size from the first given key, or the default, which is then listed as an assumption.</summary>
+        internal static double Size(JObject o, double fallback, string what, params string[] keys)
+        {
+            foreach (var key in keys)
+            {
+                var t = o?[key];
+                if (t == null || t.Type == JTokenType.Null) continue;
+                double v = Builder.PrimitiveBuilder.ToDouble(t, double.NaN);
+                if (v > 0) return v;
+                Warn($"{what}: «{t}» не положительное число, взято {Show(fallback)}.");
+                return fallback;
+            }
+            Assume($"{what}: {Show(fallback)}, в запросе не задано");
+            return fallback;
+        }
+
+        internal static string Text(JObject o, string fallback, string what, params string[] keys)
+        {
+            foreach (var key in keys)
+            {
+                string s = o?.Value<string>(key);
+                if (!string.IsNullOrWhiteSpace(s)) return s.Trim();
+            }
+            Assume($"{what}: {fallback}, в запросе не задано");
+            return fallback;
+        }
+
+        private static string Show(double v) => v.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
 
         private static void AddOnce(List<string> list, string text)
         {

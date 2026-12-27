@@ -69,7 +69,7 @@ namespace AiDwgCore.Builder.Macros
             foreach (var lt in layersArr.OfType<JObject>())
             {
                 string nm = (lt.Value<string>("name") ?? lt.Value<string>("material") ?? "Слой").Trim();
-                double thk = Math.Max(5.0, PrimitiveBuilder.ToDouble(lt["thickness_mm"] ?? lt["thickness"], 100.0));
+                double thk = BuildNotes.Size(lt, 100.0, $"Толщина слоя «{nm}», мм", "thickness_mm", "thickness");
                 string h = (lt.Value<string>("hatch") ?? GuessGostHatch(nm)).Trim();
                 layers.Add((nm, thk, h));
             }
@@ -319,7 +319,7 @@ namespace AiDwgCore.Builder.Macros
             var created = new List<Entity>();
             double scale = Math.Max(1.0, GostStandards.ParseScaleDenominator(spec["scale"], modelScale));
             var origin = PrimitiveBuilder.ParseXY(spec["origin"]);
-            double widthMm = Math.Max(3000.0, PrimitiveBuilder.ToDouble(spec["width_mm"] ?? spec["width"], 18000.0));
+            double widthMm = BuildNotes.Size(spec, 18000.0, "Ширина фасада, мм", "width_mm", "width");
             double roofParapetMm = PrimitiveBuilder.ToDouble(spec["parapet_mm"], 900.0);
 
             var floorElevsMm = new List<double>();
@@ -329,6 +329,7 @@ namespace AiDwgCore.Builder.Macros
                 floorElevsMm.AddRange(new[] { 0.0, 3300.0, 6600.0, 9900.0 });
             floorElevsMm.Sort();
 
+            if (!(spec["floors"] is JArray given && given.Count >= 2)) BuildNotes.Assume("Отметки этажей фасада: 0,000, +3,300, +6,600, +9,900, в запросе не заданы (floors)");
             double topSlabY = floorElevsMm.Last();
             double roofTopY = topSlabY + roofParapetMm;
             double groundY = PrimitiveBuilder.ToDouble(spec["ground_elev_mm"], -450.0);
@@ -368,6 +369,9 @@ namespace AiDwgCore.Builder.Macros
                     scale, scale, 0.0, new Dictionary<string, string> { ["LEVEL"] = txt }));
             }
 
+            if (spec["ground_elev_mm"] == null) BuildNotes.Assume("Отметка земли фасада: −0,450, в запросе не задана (ground_elev_mm)");
+            if (spec["parapet_mm"] == null) BuildNotes.Assume("Высота парапета фасада: 0,900 м, в запросе не задана (parapet_mm)");
+            if (spec["windows_per_floor"] == null) BuildNotes.Assume("Окна фасада: число и размеры приняты, в запросе не заданы (windows_per_floor)");
             PlaceLevel(groundY);
             int winPerFloor = Math.Max(1, spec.Value<int?>("windows_per_floor") ?? (int)Math.Max(2, Math.Round(widthMm / 3000.0)));
             double winW = Math.Min(1800.0, (widthMm / winPerFloor) * 0.55);
@@ -463,11 +467,12 @@ namespace AiDwgCore.Builder.Macros
 
             double scale = Math.Max(1.0, GostStandards.ParseScaleDenominator(spec["scale"], modelScale));
             var origin = PrimitiveBuilder.ParseXY(spec["origin"]);
-            double widthMm = Math.Max(150.0, PrimitiveBuilder.ToDouble(spec["width_mm"] ?? spec["b_mm"], 400.0));
-            double heightMm = Math.Max(150.0, PrimitiveBuilder.ToDouble(spec["height_mm"] ?? spec["h_mm"], 600.0));
-            double lengthMm = Math.Max(500.0, PrimitiveBuilder.ToDouble(spec["length_mm"] ?? spec["span_mm"], 6000.0));
-            double coverMm = Math.Max(15.0, PrimitiveBuilder.ToDouble(spec["cover_mm"], 35.0));
-            string concreteClass = (spec.Value<string>("concrete") ?? "B25").Trim();
+            double widthMm = BuildNotes.Size(spec, 400.0, "Ширина сечения, мм", "width_mm", "b_mm");
+            double heightMm = BuildNotes.Size(spec, 600.0, "Высота сечения, мм", "height_mm", "h_mm");
+            double lengthMm = BuildNotes.Size(spec, 6000.0, "Длина элемента, мм", "length_mm", "span_mm");
+            double coverMm = BuildNotes.Size(spec, 35.0, "Защитный слой, мм", "cover_mm");
+            if (2 * coverMm >= Math.Min(widthMm, heightMm)) throw new ArgumentException("reinforcement: защитный слой не меньше половины сечения.");
+            string concreteClass = BuildNotes.Text(spec, "B25", "Класс бетона", "concrete");
             string elemName = (spec.Value<string>("name") ?? spec.Value<string>("mark") ?? spec.Value<string>("element_name") ??
                                (mode == "column" ? "Колонна К1" : (mode == "slab" ? "Плита Пм1" : "Балка Б1"))).Trim();
             // Compute exact cut length of longitudinal rebar once so callouts AND specification table ALWAYS match!
@@ -477,17 +482,26 @@ namespace AiDwgCore.Builder.Macros
             var botObj = spec["bottom_bars"] as JObject;
             var stObj = spec["stirrups"] as JObject;
 
-            int topCount = Math.Max(2, topObj?.Value<int?>("count") ?? 3);
-            double topDiam = Math.Max(8.0, PrimitiveBuilder.ToDouble(topObj?["diameter_mm"] ?? topObj?["diameter"], 16.0));
-            string topCls = (topObj?.Value<string>("class") ?? "A500C").Trim();
+            // Bars across the width: the number given, or as many as the step needs.
+            int BarCount(JObject bars, int fallback, string what)
+            {
+                double step = PrimitiveBuilder.ToDouble(bars?["step_mm"] ?? bars?["step"] ?? bars?["spacing_mm"] ?? bars?["spacing"], 0.0);
+                if (bars?["count"] == null && step > 0)
+                    return (int)Math.Ceiling((widthMm - 2.0 * coverMm) / step - 1e-9) + 1;
+                return Math.Max(1, (int)Math.Round(BuildNotes.Size(bars, fallback, what, "count")));
+            }
 
-            int botCount = Math.Max(2, botObj?.Value<int?>("count") ?? 4);
-            double botDiam = Math.Max(8.0, PrimitiveBuilder.ToDouble(botObj?["diameter_mm"] ?? botObj?["diameter"], 20.0));
-            string botCls = (botObj?.Value<string>("class") ?? "A500C").Trim();
+            int topCount = BarCount(topObj, 3, "Число верхних стержней");
+            double topDiam = BuildNotes.Size(topObj, 16.0, "Диаметр верхних стержней, мм", "diameter_mm", "diameter");
+            string topCls = BuildNotes.Text(topObj, "A500C", "Класс верхней арматуры", "class");
 
-            double stDiam = Math.Max(6.0, PrimitiveBuilder.ToDouble(stObj?["diameter_mm"] ?? stObj?["diameter"], 8.0));
-            double stStep = Math.Max(50.0, PrimitiveBuilder.ToDouble(stObj?["step_mm"] ?? stObj?["step"], 200.0));
-            string stCls = (stObj?.Value<string>("class") ?? "A240").Trim();
+            int botCount = BarCount(botObj, 4, "Число нижних стержней");
+            double botDiam = BuildNotes.Size(botObj, 20.0, "Диаметр нижних стержней, мм", "diameter_mm", "diameter");
+            string botCls = BuildNotes.Text(botObj, "A500C", "Класс нижней арматуры", "class");
+
+            double stDiam = BuildNotes.Size(stObj, 8.0, "Диаметр хомутов, мм", "diameter_mm", "diameter");
+            double stStep = BuildNotes.Size(stObj, 200.0, "Шаг хомутов, мм", "step_mm", "step");
+            string stCls = BuildNotes.Text(stObj, "A240", "Класс хомутов", "class");
 
             var lyrConc = GostStandards.EnsureLayer(doc, "КЖ_Бетон", 7, 0.35);
             var lyrRebar = GostStandards.EnsureLayer(doc, "КЖ_Арматура", 1, 0.60);
@@ -830,15 +844,15 @@ namespace AiDwgCore.Builder.Macros
 
             void Emit(Entity e) { if (e != null) { targetBlock.Entities.Add(e); created.Add(e); } }
 
-            double colW = PrimitiveBuilder.ToDouble(spec["column_width_mm"], 250.0);
-            double colH = PrimitiveBuilder.ToDouble(spec["column_height_mm"], 900.0);
-            double beamH = PrimitiveBuilder.ToDouble(spec["beam_height_mm"], 300.0);
-            double beamLen = PrimitiveBuilder.ToDouble(spec["beam_length_mm"], 650.0);
-            double flangeT = PrimitiveBuilder.ToDouble(spec["flange_mm"], 14.0);
-            double gussetW = PrimitiveBuilder.ToDouble(spec["gusset_width_mm"], 220.0);
-            double gussetH = PrimitiveBuilder.ToDouble(spec["gusset_height_mm"], 340.0);
-            double gussetT = PrimitiveBuilder.ToDouble(spec["gusset_thickness_mm"], 12.0);
-            string steelGrade = (spec.Value<string>("steel_grade") ?? "С255").Trim();
+            double colW = BuildNotes.Size(spec, 250.0, "Ширина колонны, мм", "column_width_mm");
+            double colH = BuildNotes.Size(spec, 900.0, "Высота участка колонны, мм", "column_height_mm");
+            double beamH = BuildNotes.Size(spec, 300.0, "Высота балки, мм", "beam_height_mm");
+            double beamLen = BuildNotes.Size(spec, 650.0, "Длина участка балки, мм", "beam_length_mm");
+            double flangeT = BuildNotes.Size(spec, 14.0, "Толщина полки, мм", "flange_mm");
+            double gussetW = BuildNotes.Size(spec, 220.0, "Ширина фасонки, мм", "gusset_width_mm");
+            double gussetH = BuildNotes.Size(spec, 340.0, "Высота фасонки, мм", "gusset_height_mm");
+            double gussetT = BuildNotes.Size(spec, 12.0, "Толщина фасонки, мм", "gusset_thickness_mm");
+            string steelGrade = BuildNotes.Text(spec, "С255", "Марка стали", "steel_grade");
 
             // 1. Vertical Steel Column (I-beam elevation: outer flanges + inner flange lines + axis)
             Emit(MakeRectPoly(origin.X, origin.Y, colW, colH, lyrSteel));
@@ -862,12 +876,12 @@ namespace AiDwgCore.Builder.Macros
 
             // 4. Bolt Group (Болтовое соединение M20 кл. 8.8)
             var boltObj = spec["bolts"] as JObject;
-            int bRows = Math.Max(1, boltObj?.Value<int?>("rows") ?? 3);
-            int bCols = Math.Max(1, boltObj?.Value<int?>("cols") ?? 2);
-            double pitchX = PrimitiveBuilder.ToDouble(boltObj?["pitch_x"], 70.0);
-            double pitchY = PrimitiveBuilder.ToDouble(boltObj?["pitch_y"], 80.0);
-            double boltD = PrimitiveBuilder.ToDouble(boltObj?["diameter_mm"], 20.0);
-            string boltGrade = (boltObj?.Value<string>("grade") ?? "8.8").Trim();
+            int bRows = Math.Max(1, (int)BuildNotes.Size(boltObj, 3, "Рядов болтов", "rows"));
+            int bCols = Math.Max(1, (int)BuildNotes.Size(boltObj, 2, "Болтов в ряду", "cols"));
+            double pitchX = BuildNotes.Size(boltObj, 70.0, "Шаг болтов по X, мм", "pitch_x");
+            double pitchY = BuildNotes.Size(boltObj, 80.0, "Шаг болтов по Y, мм", "pitch_y");
+            double boltD = BuildNotes.Size(boltObj, 20.0, "Диаметр болтов, мм", "diameter_mm");
+            string boltGrade = BuildNotes.Text(boltObj, "8.8", "Класс прочности болтов", "grade");
 
             double bStartX = gx0 + (gussetW - (bCols - 1) * pitchX) * 0.5 + 8.0;
             double bStartY = midY - (bRows - 1) * pitchY * 0.5;

@@ -659,6 +659,7 @@ namespace AiDwgCore.Builder
                     sheetSpecEff["overwrite_layout"] = true;
                     sheetSpecEff["preserve_user_layers"] = true;
                 }
+                sheetSpecEff["_drawing_scale_given"] = req["scale"] != null;
                 var lay = GostSheetGenerator.GenerateSheet(doc, sheetSpecEff, seqNum, modelScale, matchingTables);
                 if (lay != null)
                 {

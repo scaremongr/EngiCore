@@ -683,7 +683,7 @@ private slots:
     {
         // Two pipes of 3 m and 4 m are 7.0 m; the table said 7.4.
         QJsonObject r;
-        build({{"scale", "1:100"}, {"axonometric", QJsonObject{{"system", QStringLiteral("В1")},
+        build({{"scale", "1:100"}, {"gost_sheet", QJsonObject{{"name", "S"}, {"format", "A3"}}}, {"axonometric", QJsonObject{{"system", QStringLiteral("В1")},
             {"nodes", QJsonArray{QJsonObject{{"id", "a"}, {"x", 0}, {"y", 0}, {"z", 0}}, QJsonObject{{"id", "b"}, {"x", 3000}, {"y", 0}, {"z", 0}}, QJsonObject{{"id", "c"}, {"x", 3000}, {"y", 4000}, {"z", 0}}}},
             {"pipes", QJsonArray{QJsonObject{{"from", "a"}, {"to", "b"}, {"diameter", 20}}, QJsonObject{{"from", "b"}, {"to", "c"}, {"diameter", 20}}}}}}}, &r);
         QFile f(m_dir.filePath("b.dxf"));
