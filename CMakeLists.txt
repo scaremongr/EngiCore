@@ -768,6 +768,16 @@ if(AICORE_BUILD_TESTS)
         target_compile_options(AiCoreSdkTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
     add_test(NAME AiCoreSdkTests COMMAND AiCoreSdkTests -v1 -o -,txt)
+
+    # Tests never read or change the settings of the person who runs them.
+    get_property(_test_tgts DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    list(FILTER _test_tgts INCLUDE REGEX "^AiCore.*Tests$")
+    foreach(_test_tgt IN LISTS _test_tgts)
+        target_sources(${_test_tgt} PRIVATE tests/AiTestIsolation.cpp)
+        if(WIN32)
+            target_link_libraries(${_test_tgt} PRIVATE advapi32)
+        endif()
+    endforeach()
 endif()
 
 # =============================================================================
