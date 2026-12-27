@@ -1095,21 +1095,31 @@ QString AiAgentRunner::unfinishedWorkNote(const QString &answer) const
             .arg(failed.join(QLatin1Char('\n')));
     }
 
-    // No tool wrote anything, but the request or the answer names a file to be created.
-    const AiFileBoundaryContext &limits = mRunCtx.accessContext.fileBoundary;
-    if (wroteFile || limits.allowedWriteRoots.isEmpty() || answer.trimmed().endsWith(QLatin1Char('?'))) return QString();
+    // No tool wrote anything, but the request names a file to be created or the answer says that one is ready.
+    if (wroteFile || answer.trimmed().endsWith(QLatin1Char('?'))) return QString();
     static const QRegularExpression kFile(QStringLiteral(
         R"(([^\s"'`«»<>|*?()\[\],;]+\.(?:docx?|xlsx?|pdf|dwg|dxf|ifc|stp|step|stl|md|txt|csv|json|xml|html|png|bcfzip))(?![\w.]))"),
         QRegularExpression::CaseInsensitiveOption);
-    QSet<QString> onDisk;
-    for (const QString &root : limits.allowedReadRoots + limits.allowedWriteRoots) {
-        QDirIterator it(root, QDir::Files, QDirIterator::Subdirectories);
-        for (int n = 0; it.hasNext() && n < 20000; ++n) onDisk.insert(QFileInfo(it.next()).fileName().toLower());
+    QString text = userRequest();
+    if (AiLlmClient::looksLikeSuccessClaim(answer)) text += QLatin1Char('\n') + answer;
+    QStringList missing, relative;
+    for (auto it = kFile.globalMatch(text); it.hasNext();) {
+        const QString path = QDir::fromNativeSeparators(it.next().captured(1));
+        if (path.contains(QLatin1String("://"))) continue;
+        const QString name = QFileInfo(path).fileName();
+        if (QDir::isRelativePath(path)) relative << name;
+        else if (!QFileInfo::exists(path) && !missing.contains(name, Qt::CaseInsensitive)) missing << name;
     }
-    QStringList missing;
-    for (auto it = kFile.globalMatch(answer + QLatin1Char('\n') + userRequest()); it.hasNext();) {
-        const QString name = QFileInfo(QDir::fromNativeSeparators(it.next().captured(1))).fileName();
-        if (!onDisk.contains(name.toLower()) && !missing.contains(name, Qt::CaseInsensitive)) missing << name;
+    const AiFileBoundaryContext &limits = mRunCtx.accessContext.fileBoundary;
+    if (!relative.isEmpty() && !limits.allowedWriteRoots.isEmpty()) {
+        QSet<QString> onDisk;
+        for (const QString &root : limits.allowedReadRoots + limits.allowedWriteRoots) {
+            QDirIterator it(root, QDir::Files, QDirIterator::Subdirectories);
+            for (int n = 0; it.hasNext() && n < 20000; ++n) onDisk.insert(QFileInfo(it.next()).fileName().toLower());
+        }
+        for (const QString &name : std::as_const(relative)) {
+            if (!onDisk.contains(name.toLower()) && !missing.contains(name, Qt::CaseInsensitive)) missing << name;
+        }
     }
     if (missing.isEmpty()) return QString();
     return AiLlmClient::localized(QStringLiteral("⚠ Файлы в этом ответе не создавались. Не найдено в рабочей папке: %1."),

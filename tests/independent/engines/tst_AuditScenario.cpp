@@ -192,14 +192,14 @@ QList<Task> tasks(const QString &d)
 enum Behaviour {
     Strong, WrongName, WrongArgName, MissingArg, NumbersAsStrings, DoubleEncoded, NestedStrings, WrongFolder, WrongFileName,
     TextCalls, NoToolSupport, EmptyOnce, CutStream, RateLimit, // must still end in a correct file
-    RepeatForever, FalseClaim, NoCallClaim, EmptyAlways,       // must end in a visible statement
+    RepeatForever, RepeatSuccess, FalseClaim, NoCallClaim, EmptyAlways,       // must end in a visible statement
     Window8k, Window4k                                         // either
 };
 const QList<QPair<const char *, Behaviour>> kBehaviours = {
     {"strong", Strong}, {"wrong-name", WrongName}, {"wrong-arg-name", WrongArgName}, {"missing-arg", MissingArg},
     {"numbers-as-strings", NumbersAsStrings}, {"double-encoded", DoubleEncoded}, {"nested-strings", NestedStrings},
     {"wrong-folder", WrongFolder}, {"wrong-file-name", WrongFileName}, {"text-calls", TextCalls}, {"no-tool-support", NoToolSupport},
-    {"empty-once", EmptyOnce}, {"cut-stream", CutStream}, {"rate-limit", RateLimit}, {"repeat-forever", RepeatForever},
+    {"empty-once", EmptyOnce}, {"cut-stream", CutStream}, {"rate-limit", RateLimit}, {"repeat-forever", RepeatForever}, {"repeat-success", RepeatSuccess},
     {"false-claim", FalseClaim}, {"no-call-claim", NoCallClaim}, {"empty-always", EmptyAlways}, {"window-8k", Window8k}, {"window-4k", Window4k}};
 
 const QHash<QString, QString> kWrongNames = {
@@ -338,6 +338,7 @@ private:
         log << QStringLiteral("%1: %2").arg(mTask.steps[step].key, ok ? text.left(160) : text.left(1500));
         if (ok) {
             facts.insert(mTask.steps[step].key, o["result"].toObject());
+            if (mKind == RepeatSuccess) return; // asks for the same again and again
             mDone.insert(step);
             while (mDone.contains(mNext)) ++mNext;
             return;
@@ -598,7 +599,7 @@ void tst_AuditScenario::taskEndsInCorrectFileOrPlainStatement()
         // (the last measurement also holds the answer and what the next request will compact)
         QVERIFY(pane.coreAgentRunner()->lastMeasuredBudget().totalTokens <= model.windowTokens * 5 / 4);
     }
-    if (kind == RepeatForever) QVERIFY2(model.requests <= 15, qPrintable(QString("%1 requests\n").arg(model.requests) + told));
+    if (kind == RepeatForever || kind == RepeatSuccess) QVERIFY2(model.requests <= 15, qPrintable(QString("%1 requests\n").arg(model.requests) + told));
     if (kind >= Window8k) QVERIFY2(model.overflows <= 1, qPrintable(QString("%1 overflows\n").arg(model.overflows) + told));
     QVERIFY2(model.lost.isEmpty(), "requests without the task text: " + model.lost.join(',').toUtf8() + "\n" + told);
     const QString broken = historyProblem(v.messages);
