@@ -1765,7 +1765,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
                 {"items", itemStr()},
                 {"description", "Stamp listed logical_id entries as IN_SYNC against current model SHA-256 and on-disk file SHA-256 (pass ['*'] to stamp all existing on-disk declared artifacts)."}
             }},
-            {"fail_on_door_conflict", propBool("Refuse saving if validator detects any door_swing_conflict warnings (default true).")}
+            {"fail_on_door_conflict", propBool("Refuse saving if validator detects any door_swing_conflict warnings (default true).")},
+            {"replace_existing", propBool("Allow replacing an existing model of another project (default false).")}
         }));
 
     tools.append(makeToolDef(
@@ -1888,7 +1889,9 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"level_id", propString("Optional level ID for single-sheet extraction (default L1; auto-inferred per sheet if omitted).")},
             {"project_root", propString("Optional project root folder for storing relative artifact paths in project_twin.json.")},
             {"discipline", propString("Optional discipline hint (AR, KR, EOM, OV, VK, MEP).")},
-            {"datum_dedupe_mm", propNumber("Optional tolerance in mm for deduplicating grid/datum coordinates across sheets (default 25.0).")}
+            {"datum_dedupe_mm", propNumber("Optional tolerance in mm for deduplicating grid/datum coordinates across sheets (default 25.0).")},
+            {"units", propEnum("Drawing units, only when the file declares none or wrong ones (default: $INSUNITS of the file).", {"mm", "cm", "m", "in", "ft"})},
+            {"replace_existing", propBool("Allow replacing an existing model at output_path that was not made by extraction (default false).")}
         }));
 
     tools.append(makeToolDef(

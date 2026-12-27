@@ -9,6 +9,7 @@ using System.Text.RegularExpressions;
 using ACadSharp;
 using ACadSharp.Entities;
 using Newtonsoft.Json.Linq;
+using AiDwgCore.Builder;
 
 namespace AiDwgCore.Spatial
 {
@@ -44,6 +45,7 @@ namespace AiDwgCore.Spatial
             public string Layer;
             public string Handle;
             public string BlockName;
+            public double TextHeight; // > 0: a plain text, a name only next to the end of an axis line
         }
 
         private sealed class ClosedContourItem
@@ -112,6 +114,7 @@ namespace AiDwgCore.Spatial
         {
             return ContainsCI(layer, "ПОМЕЩ") ||
                    ContainsCI(layer, "ROOM") ||
+                   ContainsCI(layer, "A-AREA") ||
                    ContainsCI(layer, "SPACE") ||
                    ContainsCI(layer, "ZONE");
         }
@@ -317,6 +320,82 @@ namespace AiDwgCore.Spatial
             return Regex.IsMatch(t, @"^\d+(?:[./-]\d+)?$");
         }
 
+        private static readonly Dictionary<string, double> MillimetresPerUnit = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["mm"] = 1.0, ["cm"] = 10.0, ["m"] = 1000.0, ["in"] = 25.4, ["ft"] = 304.8
+        };
+
+        /// <summary>
+        /// Brings the model space to millimetres. Units come from the request, otherwise from $INSUNITS.
+        /// The scaled drawing is saved to scaled_copy_path, so that the following queries see the same coordinates.
+        /// </summary>
+        private static JObject NormalizeUnits(CadDocument doc, JObject req, List<string> warnings)
+        {
+            string asked = (req.Value<string>("units") ?? "").Trim();
+            string declared = doc.Header == null ? "Unitless" : doc.Header.InsUnits.ToString();
+            double headerMetres = DwgHelpers.GetUnitToMetersFromHeader(doc, 0.0);
+            double factor = headerMetres > 0.0 ? headerMetres * 1000.0 : 1.0;
+            if (asked.Length > 0 && !MillimetresPerUnit.TryGetValue(asked, out factor))
+                throw new ArgumentException($"Неизвестные единицы units='{asked}'. Допустимо: mm, cm, m, in, ft.");
+            var info = new JObject
+            {
+                ["declared"] = declared,
+                ["source"] = asked.Length > 0 ? "units" : headerMetres > 0.0 ? "INSUNITS" : "assumed",
+                ["mm_per_unit"] = factor
+            };
+            if (asked.Length == 0 && headerMetres <= 0.0)
+                warnings.Add($"единицы чертежа не указаны (INSUNITS = {declared}): размеры приняты в миллиметрах. Если это не так, передайте units (mm, cm, m, in, ft).");
+            if (Math.Abs(factor - 1.0) < 1e-9 || doc.ModelSpace == null) return info;
+
+            int lost = 0;
+            foreach (var ent in doc.ModelSpace.Entities.ToList())
+            {
+                try
+                {
+                    var text = ent as TextEntity;
+                    var align = text == null ? new CSMath.XYZ() : text.AlignmentPoint;
+                    ProceduralGeometry.ScaleEntity2D(ent, 0.0, 0.0, factor);
+                    if (text != null) text.AlignmentPoint = new CSMath.XYZ(align.X * factor, align.Y * factor, align.Z);
+                }
+                catch (Exception)
+                {
+                    // An object left in the old scale would be a false wall, so it is taken out.
+                    doc.ModelSpace.Entities.Remove(ent);
+                    ++lost;
+                }
+            }
+            if (lost > 0) warnings.Add($"не пересчитаны в миллиметры и пропущены объекты: {lost}.");
+            warnings.Add($"чертёж пересчитан в миллиметры: 1 единица = {factor.ToString(CultureInfo.InvariantCulture)} мм ({(asked.Length > 0 ? "параметр units" : "INSUNITS = " + declared)}). Если размеры неверны, передайте units.");
+            string copy = req.Value<string>("scaled_copy_path") ?? "";
+            if (copy.Length > 0)
+            {
+                try
+                {
+                    doc.Header.InsUnits = ACadSharp.Types.Units.UnitsType.Millimeters;
+                    if (!doc.DimensionStyles.Any(d => d != null && EqualsCI(d.Name, doc.Header.CurrentDimensionStyleName)))
+                        doc.Header.CurrentDimensionStyleName = "Standard";
+                    DwgHelpers.SaveDocument(doc, copy);
+                    info["scaled_copy"] = true;
+                }
+                catch (Exception ex)
+                {
+                    warnings.Add("уточнение геометрии после пересчёта единиц не выполнено: " + ex.Message);
+                }
+            }
+            return info;
+        }
+
+        private static readonly Regex AxisNameRegex = new Regex(@"^(?:\d{1,3}|\p{L}{1,2})(?:[/.'-]?\w{1,2})?$");
+        private static readonly Regex AreaOnlyRegex = new Regex(@"^\D{0,4}\d+(?:[.,]\d+)?\s*(?:м2|м²|m2)\.?$", RegexOptions.IgnoreCase);
+        private static readonly Regex OpeningMarkRegex = new Regex(@"^(?:ОК|OK|О|O|В|W|WN|WD|Д|D|ДВ|ДН|ДГ|ДО|ДУ|DR|БД|БК|ПР)[-–. ]?\d{1,3}(?:[-.]?[\p{L}\d]{1,3})?$", RegexOptions.IgnoreCase);
+
+        private static double[] TextCenter(Entity ent)
+        {
+            var box = GeometryMath2D.ComputeEntityBounds(ent, Xform2D.Identity);
+            if (box.IsValid) return new[] { (box.MinX + box.MaxX) * 0.5, (box.MinY + box.MaxY) * 0.5 };
+            return ent is MText mt ? new[] { mt.InsertPoint.X, mt.InsertPoint.Y } : new[] { ((TextEntity)ent).InsertPoint.X, ((TextEntity)ent).InsertPoint.Y };
+        }
+
         public static JObject ExtractFromFile(JObject req)
         {
             var filePath = req.Value<string>("file_path")?.Trim();
@@ -329,6 +408,16 @@ namespace AiDwgCore.Spatial
             long fileSize = 0;
             string fileSha256 = ComputeSha256Hex(filePath, out fileSize);
             CadDocument doc = DwgHelpers.LoadDocument(filePath, warnings);
+            if (warnings.Count > 3)
+            {
+                // Notes of the file parser: a hundred of them would hide what matters.
+                int more = warnings.Count - 2;
+                warnings.RemoveRange(2, more);
+                warnings.Add($"ещё сообщений при чтении файла: {more}.");
+            }
+            JObject unitsInfo = NormalizeUnits(doc, req, warnings);
+            var markTexts = new JArray();
+            int skippedContours = 0;
 
             var projectMeta = new JObject
             {
@@ -454,6 +543,24 @@ namespace AiDwgCore.Spatial
                     }
 
                     // ModelSpace only below
+                    if (ent is TextEntity || ent is MText)
+                    {
+                        string shortText = CleanText(ent is MText smt ? DwgHelpers.GetMTextPlain(smt) : ((TextEntity)ent).Value);
+                        if (IsAxisLayer(lyr) && AxisNameRegex.IsMatch(shortText))
+                        {
+                            var at = TextCenter(ent);
+                            bubbleCandidates.Add(new BubbleCandidate
+                            {
+                                Label = shortText, X = at[0], Y = at[1], Layer = lyr, Handle = hStr, BlockName = "",
+                                TextHeight = Math.Max(1.0, ent is MText hmt ? hmt.Height : ((TextEntity)ent).Height)
+                            });
+                        }
+                        else if (markTexts.Count < 2000 && OpeningMarkRegex.IsMatch(shortText))
+                        {
+                            var at = TextCenter(ent);
+                            markTexts.Add(new JObject { ["text"] = shortText, ["x"] = Math.Round(at[0], 1), ["y"] = Math.Round(at[1], 1) });
+                        }
+                    }
                     if (ent is Line ln)
                     {
                         double dx = Math.Abs(ln.EndPoint.X - ln.StartPoint.X);
@@ -548,6 +655,7 @@ namespace AiDwgCore.Spatial
                             }
                         }
 
+                        if (closed && pts.Count >= 3 && IsContourCandidateLayer(lyr) && closedContours.Count >= MaxClosedContours) ++skippedContours;
                         if (closed && pts.Count >= 3 && IsContourCandidateLayer(lyr) && closedContours.Count < MaxClosedContours)
                         {
                             double minX = double.MaxValue, minY = double.MaxValue;
@@ -563,7 +671,6 @@ namespace AiDwgCore.Spatial
                             bool roomLike = IsRoomLayer(lyr);
                             if (roomLike || (areaM2 >= 0.5 && !IsWallLayer(lyr)))
                             {
-                                var cappedPts = pts.Count <= 64 ? pts : pts.Take(64).ToList();
                                 closedContours.Add(new ClosedContourItem
                                 {
                                     Handle = hStr,
@@ -573,7 +680,7 @@ namespace AiDwgCore.Spatial
                                     MaxX = maxX,
                                     MaxY = maxY,
                                     AreaM2 = Math.Round(areaM2, 3),
-                                    Vertices = cappedPts,
+                                    Vertices = pts,
                                     IsRoomLikeLayer = roomLike
                                 });
                             }
@@ -651,7 +758,7 @@ namespace AiDwgCore.Spatial
                                     MaxX = maxX,
                                     MaxY = maxY,
                                     AreaM2 = Math.Round(areaM2, 3),
-                                    Vertices = pts.Count <= 64 ? pts : pts.Take(64).ToList(),
+                                    Vertices = pts,
                                     IsRoomLikeLayer = roomLike
                                 });
                             }
@@ -816,12 +923,19 @@ namespace AiDwgCore.Spatial
                 AxisLineCandidate bestHoriz = null;
                 double bestHorizScore = double.MaxValue;
 
+                double nameTol = Math.Max(120.0, b.TextHeight);
                 foreach (var al in axisLines)
                 {
+                    if (b.TextHeight > 0.0)
+                    {
+                        double p = al.IsVertical ? b.Y : b.X;
+                        double toEnd = Math.Min(Math.Abs(p - al.SpanMin), Math.Abs(p - al.SpanMax));
+                        if (toEnd > Math.Max(1000.0, 6.0 * b.TextHeight)) continue;
+                    }
                     if (al.IsVertical)
                     {
                         double dx = Math.Abs(al.Coord - b.X);
-                        if (dx <= 120.0)
+                        if (dx <= nameTol)
                         {
                             double distToSpan = (b.Y < al.SpanMin) ? (al.SpanMin - b.Y) : (b.Y > al.SpanMax ? b.Y - al.SpanMax : 0.0);
                             double sc = dx * 5.0 + distToSpan;
@@ -835,7 +949,7 @@ namespace AiDwgCore.Spatial
                     else
                     {
                         double dy = Math.Abs(al.Coord - b.Y);
-                        if (dy <= 120.0)
+                        if (dy <= nameTol)
                         {
                             double distToSpan = (b.X < al.SpanMin) ? (al.SpanMin - b.X) : (b.X > al.SpanMax ? b.X - al.SpanMax : 0.0);
                             double sc = dy * 5.0 + distToSpan;
@@ -862,7 +976,7 @@ namespace AiDwgCore.Spatial
                     if (seenBubblePairs.Add(dk))
                         rawY.Add((b.Label, bestHoriz.Coord, "axis_bubble+line", b.Layer, false));
                 }
-                else
+                else if (b.TextHeight <= 0.0)
                 {
                     // Bubble without matching axis line: use SPDS convention (numeric => X, alpha => Y)
                     bool isX = LooksLikeNumericAxisLabel(b.Label);
@@ -892,6 +1006,12 @@ namespace AiDwgCore.Spatial
 
             var normX = NormalizeDatums(rawX, true);
             var normY = NormalizeDatums(rawY, false);
+
+            var autoNames = normX.Concat(normY).Where(d => d.source == "axis_line").Select(d => d.label).ToList();
+            if (autoNames.Count > 0)
+                warnings.Add("имена осей на чертеже не найдены, присвоены по порядку: " + string.Join(", ", autoNames.Take(30)) + ".");
+            if (skippedContours > 0) warnings.Add($"учтены первые {MaxClosedContours} замкнутых контуров, пропущено: {skippedContours}.");
+            if (wallsRaw.Count >= MaxWallSegments) warnings.Add($"учтены первые {MaxWallSegments} отрезков стен, остальные пропущены.");
 
             var xArr = new JArray();
             foreach (var d in normX)
@@ -926,6 +1046,20 @@ namespace AiDwgCore.Spatial
                 .ThenBy(r => r.Number, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
+            // An area written apart from the room name belongs to the nearest name (within 1.5 m), it is not a room of its own.
+            bool IsAreaText(RoomLabelItem r) => r.AreaM2 > 0.0 && r.Source.StartsWith("text:", StringComparison.Ordinal) && AreaOnlyRegex.IsMatch(r.Name);
+            foreach (var area in orderedLabels.Where(IsAreaText).ToList())
+            {
+                var owner = orderedLabels
+                    .Where(r => r.AreaM2 <= 0.0 && r.Source.StartsWith("text:", StringComparison.Ordinal))
+                    .Select(r => (r, d: Math.Sqrt((r.X - area.X) * (r.X - area.X) + (r.Y - area.Y) * (r.Y - area.Y))))
+                    .Where(p => p.d <= 1500.0).OrderBy(p => p.d).Select(p => p.r).FirstOrDefault();
+                if (owner == null) continue;
+                owner.AreaM2 = area.AreaM2;
+                orderedLabels.Remove(area);
+            }
+
+            var textRooms = new Dictionary<string, JObject>(StringComparer.OrdinalIgnoreCase);
             foreach (var rl in orderedLabels)
             {
                 // Skip plain text if an insert room tag already exists within 600mm
@@ -951,6 +1085,22 @@ namespace AiDwgCore.Spatial
                         bestContour = c;
                     }
                 }
+
+                bool fromText = rl.Source.StartsWith("text:", StringComparison.Ordinal);
+                if (fromText && Regex.IsMatch(rl.Name, @"^\d{1,4}[\p{L}.\-\d]{0,5}$"))
+                {
+                    rl.Number = rl.Name;
+                    rl.Name = "";
+                }
+                if (fromText && bestContour != null && textRooms.TryGetValue(bestContour.Handle, out var sameRoom))
+                {
+                    // Number, name and area written as separate texts inside one contour are one room.
+                    if (rl.Number.Length > 0 && string.IsNullOrEmpty(sameRoom.Value<string>("number"))) sameRoom["number"] = rl.Number;
+                    if (rl.AreaM2 > 0.0) sameRoom["area_m2"] = Math.Round(rl.AreaM2, 2);
+                    else if (rl.Name.Length > 0) sameRoom["name"] = (sameRoom.Value<string>("name") + " " + rl.Name).Trim();
+                    continue;
+                }
+                if (fromText && rl.AreaM2 > 0.0 && bestContour != null && AreaOnlyRegex.IsMatch(rl.Name)) rl.Name = "";
 
                 double finalArea = rl.AreaM2 > 0.0 ? rl.AreaM2 : (bestContour != null ? bestContour.AreaM2 : 0.0);
                 var rObj = new JObject
@@ -986,6 +1136,7 @@ namespace AiDwgCore.Spatial
                 {
                     rObj["has_bounds_mm"] = false;
                 }
+                if (fromText && bestContour != null) textRooms[bestContour.Handle] = rObj;
                 roomsArr.Add(rObj);
             }
 
@@ -1023,7 +1174,7 @@ namespace AiDwgCore.Spatial
             foreach (var c in closedContours)
             {
                 var vArr = new JArray();
-                foreach (var pt in c.Vertices)
+                foreach (var pt in c.Vertices.Take(64))
                     vArr.Add(new JArray(Math.Round(pt[0], 2), Math.Round(pt[1], 2)));
                 contoursArr.Add(new JObject
                 {
@@ -1239,6 +1390,8 @@ namespace AiDwgCore.Spatial
                 ["file_path"] = Path.GetFullPath(filePath),
                 ["file_name"] = Path.GetFileName(filePath),
                 ["file_sha256"] = fileSha256,
+                ["units"] = unitsInfo,
+                ["mark_texts"] = markTexts,
                 ["file_size_bytes"] = fileSize,
                 ["project_meta"] = projectMeta,
                 ["layouts"] = layoutsArr,

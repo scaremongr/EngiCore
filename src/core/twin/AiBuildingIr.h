@@ -45,6 +45,7 @@ struct AICORE_EXPORT AiProjectMeta
     bool hasTotalAreaM2 = false;
     double totalAreaM2 = 0.0;
     QJsonObject rawMetrics;
+    QJsonObject extra; ///< fields this version does not know; written back unchanged
 
     QJsonObject toJson(bool twoLayerMetrics = false) const;
     static bool fromJson(const QJsonObject &obj, AiProjectMeta &out, QString *errOut = nullptr);
@@ -54,6 +55,7 @@ struct AICORE_EXPORT AiGridAxis
 {
     QString id;
     double coordMm = 0.0;
+    QJsonObject extra; ///< fields this version does not know; written back unchanged
 
     QJsonObject toJson() const;
     static bool fromJson(const QJsonObject &obj, AiGridAxis &out, QString *errOut = nullptr);
@@ -78,6 +80,7 @@ struct AICORE_EXPORT AiAxisAnchor
     double dyMm = 0.0;
     bool hasDx = false;
     bool hasDy = false;
+    QJsonObject extra; ///< fields this version does not know; written back unchanged
 
     QJsonObject toJson() const;
     static bool fromJson(const QJsonObject &obj, AiAxisAnchor &out, QString *errOut = nullptr);
@@ -90,6 +93,7 @@ struct AICORE_EXPORT AiBuildingLevel
     double elevationMm = 0.0;
     double slabThicknessMm = 0.0;
     double clearHeightMm = 0.0;
+    QJsonObject extra; ///< fields this version does not know; written back unchanged
 
     QJsonObject toJson() const;
     static bool fromJson(const QJsonObject &obj, AiBuildingLevel &out, QString *errOut = nullptr);
@@ -102,6 +106,7 @@ struct AICORE_EXPORT AiWallType
     bool loadBearing = false;
     QString material;
     QString layer;
+    QJsonObject extra; ///< fields this version does not know; written back unchanged
 
     QJsonObject toJson() const;
     static bool fromJson(const QJsonObject &obj, AiWallType &out, QString *errOut = nullptr);
@@ -115,6 +120,7 @@ struct AICORE_EXPORT AiBuildingWall
     AiAxisAnchor from;
     AiAxisAnchor to;
     QString heightToLevel;
+    QJsonObject extra; ///< fields this version does not know; written back unchanged
 
     QJsonObject toJson() const;
     static bool fromJson(const QJsonObject &obj, AiBuildingWall &out, QString *errOut = nullptr);
@@ -131,6 +137,7 @@ struct AICORE_EXPORT AiBuildingOpening
     double heightMm = 0.0;
     double sillMm = 0.0;
     QString swing;
+    QJsonObject extra; ///< fields this version does not know; written back unchanged
 
     QJsonObject toJson() const;
     static bool fromJson(const QJsonObject &obj, AiBuildingOpening &out, QString *errOut = nullptr);
@@ -145,6 +152,7 @@ struct AICORE_EXPORT AiBuildingShaft
     double widthMm = 0.0;
     double depthMm = 0.0;
     QJsonObject meta;
+    QJsonObject extra; ///< fields this version does not know; written back unchanged
 
     QJsonObject toJson() const;
     static bool fromJson(const QJsonObject &obj, AiBuildingShaft &out, QString *errOut = nullptr);
@@ -172,6 +180,7 @@ struct AICORE_EXPORT AiBuildingRoom
     QList<AiPoint2dMm> polygonMm;
     QStringList wallIds;
     double areaM2 = 0.0;
+    QJsonObject extra; ///< fields this version does not know; written back unchanged
 
     bool hasPolygonMm() const { return polygonMm.size() >= 3; }
     double polygonAreaM2() const;
@@ -189,6 +198,7 @@ struct AICORE_EXPORT AiBuildingRoof
     double slopeDeg = 0.0;
     double overhangMm = 0.0;
     QString ridgeAxis;
+    QJsonObject extra; ///< fields this version does not know; written back unchanged
 
     QJsonObject toJson() const;
     static bool fromJson(const QJsonObject &obj, AiBuildingRoof &out, QString *errOut = nullptr);
@@ -202,6 +212,7 @@ struct AICORE_EXPORT AiElectricalGroup
     double voltageV = 230.0;
     QString breaker;
     QString cable;
+    QJsonObject extra; ///< fields this version does not know; written back unchanged
 
     QJsonObject toJson() const;
     static bool fromJson(const QJsonObject &obj, AiElectricalGroup &out, QString *errOut = nullptr);
@@ -221,6 +232,7 @@ struct AICORE_EXPORT AiElectricalPanel
     QString mainBreaker;
     QString inputCable;
     QList<AiElectricalGroup> groups;
+    QJsonObject extra; ///< fields this version does not know; written back unchanged
 
     double totalInstalledPowerKw() const;
     QJsonObject toJson() const;
@@ -234,6 +246,7 @@ struct AICORE_EXPORT AiHeatingSpec
     double boilerKw = 0.0;
     QString boilerRoomId;
     int radiatorsCount = 0;
+    QJsonObject extra; ///< fields this version does not know; written back unchanged
 
     QJsonObject toJson() const;
     static bool fromJson(const QJsonObject &obj, AiHeatingSpec &out, QString *errOut = nullptr);
@@ -245,6 +258,7 @@ struct AICORE_EXPORT AiMepSystem
     QString id;
     QString name;
     QString kind; // свободная метка: water_supply, sewerage, heating, ventilation, electrical...
+    QJsonObject extra; ///< fields this version does not know; written back unchanged
 
     QJsonObject toJson() const;
     static bool fromJson(const QJsonObject &obj, AiMepSystem &out, QString *errOut = nullptr);
@@ -265,6 +279,7 @@ struct AICORE_EXPORT AiMepSegment
     std::array<double, 3> endMm{0.0, 0.0, 0.0};
     QString material;
     QString mark;
+    QJsonObject extra; ///< fields this version does not know; written back unchanged
 
     bool isRound() const { return diameterMm > 0.0; }
     double lengthMm() const;
@@ -284,6 +299,7 @@ struct AICORE_EXPORT AiMepTerminal
     std::array<double, 3> sizeMm{0.0, 0.0, 0.0};
     QString material;
     QString mark;
+    QJsonObject extra; ///< fields this version does not know; written back unchanged
 
     QJsonObject toJson() const;
     static bool fromJson(const QJsonObject &obj, AiMepTerminal &out, QString *errOut = nullptr);
@@ -297,6 +313,7 @@ struct AICORE_EXPORT AiBuildingMep
     QList<AiMepSystem> systems;
     QList<AiMepSegment> segments;
     QList<AiMepTerminal> terminals;
+    QJsonObject extra; ///< fields this version does not know; written back unchanged
 
     double totalElectricalPowerKw() const;
     QJsonObject toJson() const;
@@ -312,6 +329,7 @@ struct AICORE_EXPORT AiTwinArtifact
     QString sourceIrSha256;
     QString fileSha256;
     QString status;
+    QJsonObject extra; ///< fields this version does not know; written back unchanged
 
     QJsonObject toJson() const;
     static bool fromJson(const QJsonObject &obj, AiTwinArtifact &out, QString *errOut = nullptr);
@@ -376,6 +394,8 @@ public:
     AiBuildingRoof roof;
     AiBuildingMep mep;
     QJsonObject domainDataExtra;
+    QJsonObject datumsExtra; ///< unknown keys of "datums"
+    QJsonObject rootExtra;   ///< unknown top-level keys
     QList<AiTwinArtifact> artifacts;
 
     QJsonObject toJson(bool includeArtifacts = true) const;

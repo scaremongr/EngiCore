@@ -2463,6 +2463,10 @@ QJsonObject AiDwgEngine::extractTwinFromDwg(const QString &dwgPath, const QJsonO
         {QStringLiteral("op"), QStringLiteral("extract_twin_from_dwg")},
         {QStringLiteral("file_path"), QDir::toNativeSeparators(fi.absoluteFilePath())}
     };
+    for (const char *key : {"units", "scaled_copy_path"}) {
+        const QString value = extraArgs.value(QLatin1String(key)).toString();
+        if (!value.isEmpty()) req.insert(QLatin1String(key), value);
+    }
     forwardBoundaryArgsToDwgCore(extraArgs, req);
     return runDwgCore(req, 60000);
 }

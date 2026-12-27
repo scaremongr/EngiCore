@@ -1215,6 +1215,15 @@ QJsonObject execAssembleVolumeReleaseTool(const QJsonObject &arguments)
     return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), res.toJson()}};
 }
 
+// Texts, not only a count: the caller has to know what is wrong with the model and what the sheet leaves out.
+void appendDrawingWarnings(QJsonObject &result, const AiIrValidationReport &validation, const QStringList &sceneWarnings)
+{
+    QJsonArray all = result.value(QStringLiteral("warnings")).toArray();
+    for (const AiIrValidationIssue &w : validation.warnings) all.append(QStringLiteral("%1: %2").arg(w.code, w.message));
+    for (const QString &w : sceneWarnings) all.append(w);
+    result.insert(QStringLiteral("warnings"), all);
+}
+
 bool loadTwinFromSourceArgs(const QJsonObject &arguments,
                             const char *fileKey,
                             const char *folderKey,
@@ -1447,9 +1456,12 @@ QJsonObject execSaveProjectTwinTool(const QJsonObject &arguments)
     }
 
     QString targetPath = !outputPath.isEmpty() ? outputPath : filePath;
+    // Without twin_json the model comes from the existing file: file_path when a separate output_path is given.
+    QString sourcePath = !filePath.isEmpty() ? filePath : targetPath;
     if (targetPath.isEmpty() && !folderPath.isEmpty()) {
         if (!hasInlineTwin) {
-            targetPath = AiProjectTwinSync::findProjectTwinInFolder(folderPath, true);
+            sourcePath = AiProjectTwinSync::findProjectTwinInFolder(folderPath, true);
+            targetPath = AiProjectTwinSync::findProjectTwinInFolder(folderPath, false); // the example is only a source
         }
         if (targetPath.isEmpty()) {
             targetPath = QDir(folderPath).filePath(QStringLiteral("00_Brief/project_twin.json"));
@@ -1465,8 +1477,8 @@ QJsonObject execSaveProjectTwinTool(const QJsonObject &arguments)
                 {QStringLiteral("error"), err.isEmpty() ? QStringLiteral("Не удалось разобрать twin_json.") : err}
             };
         }
-    } else if (!targetPath.isEmpty() && QFileInfo::exists(targetPath)) {
-        if (!AiBuildingIr::loadFromFile(targetPath, ir, &err)) {
+    } else if (!sourcePath.isEmpty() && QFileInfo::exists(sourcePath)) {
+        if (!AiBuildingIr::loadFromFile(sourcePath, ir, &err)) {
             return QJsonObject{
                 {QStringLiteral("ok"), false},
                 {QStringLiteral("error"), err.isEmpty() ? QStringLiteral("Не удалось загрузить существующий project_twin.json.") : err}
@@ -1534,6 +1546,10 @@ QJsonObject execSaveProjectTwinTool(const QJsonObject &arguments)
             {QStringLiteral("ok"), false},
             {QStringLiteral("error"), QStringLiteral("Укажите output_path, file_path или folder_path для сохранения project_twin.json.")}
         };
+    }
+
+    if (!AiProjectTwinSync::mayWriteTwinTo(targetPath, ir, arguments.value(QStringLiteral("replace_existing")).toBool(false), &err)) {
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
     }
 
     QString effectiveRoot = !projectRoot.isEmpty() ? projectRoot : folderPath;
@@ -1834,6 +1850,7 @@ QJsonObject execBuildDwgFromTwinTool(const QJsonObject &arguments)
         {QStringLiteral("overrides_applied"), hasOverrides},
         {QStringLiteral("scene_summary"), scene.buildSummaryJson()}
     });
+    appendDrawingWarnings(resObj, val, scene.warnings);
     if (!resolvedPath.isEmpty()) {
         resObj.insert(QStringLiteral("twin_file_path"), QDir::toNativeSeparators(resolvedPath));
     }
@@ -1964,6 +1981,10 @@ QJsonObject execProjectElevationsAndSectionsTool(const QJsonObject &arguments)
     tp.insert(QStringLiteral("validation_warnings_count"), val.warnings.size());
     tp.insert(QStringLiteral("overrides_applied"), hasOverrides);
     resObj.insert(QStringLiteral("twin_projection"), tp);
+    QStringList viewWarnings;
+    for (const AiTwinProjectedView &v : bundle.views) viewWarnings += v.scene.warnings;
+    viewWarnings.removeDuplicates();
+    appendDrawingWarnings(resObj, val, viewWarnings);
     if (!resolvedPath.isEmpty()) {
         resObj.insert(QStringLiteral("twin_file_path"), QDir::toNativeSeparators(resolvedPath));
     }
@@ -2286,9 +2307,19 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
         QString stagingPath;
         QString finalPath;
         QString logicalId;
+        QString sheetNumber;
     };
     QList<PkgOut> outputs;
     QStringList warnings;
+    auto appendResultWarnings = [&warnings](const QJsonObject &response) {
+        const QJsonObject r = response.value(QStringLiteral("result")).toObject();
+        for (const char *key : {"warnings", "assumptions"}) {
+            for (const QJsonValue &v : r.value(QLatin1String(key)).toArray()) {
+                const QString text = v.isObject() ? v.toObject().value(QStringLiteral("message")).toString() : v.toString();
+                if (!text.trimmed().isEmpty()) warnings << text;
+            }
+        }
+    };
     for (const AiIrValidationIssue &w : val.warnings) {
         warnings.append(QStringLiteral("%1: %2").arg(w.code.isEmpty() ? w.elementId : w.code, w.message));
     }
@@ -2442,7 +2473,7 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
             popts.includeRoomExplication = includeRoomExplication;
             popts.includeOpeningMarks = includeOpeningMarks;
             popts.includeMepPanels = includeMepPanels;
-            popts.sheetCode = projectCode.isEmpty() ? disc : QStringLiteral("%1-%2").arg(projectCode, disc);
+            // The code of the sheet comes from the projector, the same as in build_dwg_from_twin.
             popts.sheetNumber = QString::number(++sheetSeq);
             if (!titlePrefix.isEmpty()) {
                 popts.drawingTitle = QStringLiteral("%1 (%2)").arg(titlePrefix, lv.isEmpty() ? disc : lv);
@@ -2463,6 +2494,7 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
             out.kind = QStringLiteral("dwg");
             out.level = lv;
             out.discipline = disc;
+            out.sheetNumber = popts.sheetNumber;
             out.stagingPath = QDir(stagingDir).filePath(fileName);
             out.finalPath = QDir(outputDirCanon).filePath(fileName);
             if (const AiTwinArtifact *decl = pickExistingDwgArtifact(disc, lv, false)) {
@@ -2479,6 +2511,8 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
             }
             if (AiToolCancellation::isCancelled()) return cancelledFail();
             outputs.append(out);
+            warnings += scene.warnings;
+            appendResultWarnings(dwgResp);
             ++sheetsCount;
             movedAnnotations += scene.movedAnnotationsCount;
             unresolvedAnnotations += scene.unresolvedAnnotationsCount;
@@ -2494,7 +2528,7 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
         vopts.sheetFormat = sheetFormat;
         vopts.landscape = landscape;
         vopts.requestedScaleDenom = requestedScale;
-        vopts.sheetCode = projectCode.isEmpty() ? baseDisc : QStringLiteral("%1-%2").arg(projectCode, baseDisc);
+        vopts.sheetNumber = QString::number(sheetSeq + 1); // one numbering for the whole album
         AiTwinMultiViewBundle bundle;
         QString viewErr;
         if (AiTwinDwgProjector::projectElevationsAndSections(ir, vopts, bundle, hasOverrides ? &overrides : nullptr, &viewErr) &&
@@ -2503,6 +2537,7 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
             PkgOut out;
             out.kind = QStringLiteral("dwg");
             out.discipline = baseDisc;
+            out.sheetNumber = vopts.sheetNumber;
             out.stagingPath = QDir(stagingDir).filePath(fileName);
             out.finalPath = QDir(outputDirCanon).filePath(fileName);
             if (const AiTwinArtifact *decl = pickExistingDwgArtifact(baseDisc, QString(), true)) {
@@ -2519,6 +2554,8 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
             if (AiToolCancellation::isCancelled()) return cancelledFail();
             outputs.append(out);
             sheetsCount += bundle.views.size();
+            appendResultWarnings(dwgResp);
+            for (const AiTwinProjectedView &v : bundle.views) warnings += v.scene.warnings;
             for (const AiTwinProjectedView &v : bundle.views) {
                 movedAnnotations += v.scene.movedAnnotationsCount;
                 unresolvedAnnotations += v.scene.unresolvedAnnotationsCount;
@@ -2556,6 +2593,7 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
         if (AiToolCancellation::isCancelled()) return cancelledFail();
         ifcFinalPath = out.finalPath;
         outputs.append(out);
+        appendResultWarnings(ifcResp);
     }
 
     // Merged PDF album via AiDwgEngine::publishDwgAlbum over the generated DWG files.
@@ -2683,6 +2721,9 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
             ir.artifacts.append(art);
         }
         o.logicalId = logicalId;
+        if (AiTwinArtifact *stored = o.sheetNumber.isEmpty() ? nullptr : ir.findArtifactMutable(logicalId)) {
+            stored->extra.insert(QStringLiteral("sheet_number"), o.sheetNumber); // a later rebuild keeps the number
+        }
         QString stampErr;
         if (AiProjectTwinSync::stampArtifactSynced(ir, logicalId, projectRoot, &stampErr)) {
             ++stampedCount;
@@ -2726,6 +2767,7 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
     result.insert(QStringLiteral("artifacts_stamped"), stampedCount);
     result.insert(QStringLiteral("sync_errors"), syncErrors);
     result.insert(QStringLiteral("validation_errors"), validationErrors);
+    warnings.removeDuplicates();
     result.insert(QStringLiteral("warnings"), QJsonArray::fromStringList(warnings));
     result.insert(QStringLiteral("collision_counts"), QJsonObject{
         {QStringLiteral("clearance_clashes"), clearanceClashes},
@@ -2881,6 +2923,8 @@ QJsonObject execExtractTwinFromDwgTool(const QJsonObject &arguments)
         opts.outputPath = QDir(opts.projectRoot).filePath(opts.outputPath);
     }
     opts.writeOutput = !opts.outputPath.isEmpty();
+    opts.replaceExisting = arguments.value(QStringLiteral("replace_existing")).toBool(false);
+    opts.units = arguments.value(QStringLiteral("units")).toString().trimmed();
 
     const AiTwinDwgExtractionResult res = AiTwinDwgExtractor::extractFromFiles(paths, opts);
     if (!res.ok) {

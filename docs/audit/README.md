@@ -15,8 +15,9 @@
 | Безопасность | [SAFETY.md](SAFETY.md) | `tst_AuditSafety.cpp` | 60 |
 | Публичные DWG/DXF | [DWG_CORPUS.md](DWG_CORPUS.md) | `tests/independent/corpus/run_corpus.py` | 16 дефектов без QTest |
 | PDF | [PDF.md](PDF.md) | `tst_AuditPdf.cpp` | 31 |
+| Модель проекта (двойник) | [TWIN.md](TWIN.md) | `tst_AuditTwin.cpp` | 64 |
 
-Тесты лежат в `tests/independent/engines`, запуск в Linux или WSL: `run_audit.sh <Calc|Excel|Ifc|Step|Models|Word|Pdf|Draw|Safety>`. Нужна готовая
+Тесты лежат в `tests/independent/engines`, запуск в Linux или WSL: `run_audit.sh <Calc|Excel|Ifc|Step|Models|Word|Pdf|Draw|Safety|Twin>`. Нужна готовая
 сборка AiCore, её каталог задаёт `AUDIT_HOME` (внутри `src` и `build`). Тесты падают намеренно и не включены в общий
 `CMakeLists.txt`. При исправлении дефекта соответствующий тест переносится в основной набор.
 

@@ -214,6 +214,7 @@ struct AICORE_EXPORT AiLayout2dScene
     QList<AiClearanceClash2d> clearanceClashes;
     int movedAnnotationsCount = 0;
     int unresolvedAnnotationsCount = 0;
+    QStringList warnings; ///< what the sheet does not show and what was assumed for it
 
     QJsonObject toLayoutSceneJson() const;
     QJsonObject toDwgBuilderRequestJson(const QString &outputPath = QString(),
