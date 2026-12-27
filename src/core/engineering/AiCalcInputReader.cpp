@@ -400,6 +400,9 @@ bool readBool(const QJsonValue& v, bool* out)
     return false;
 }
 
+// Not a local type of readObject(): MSVC 14.44 stops with an internal error (C1001) on that.
+struct Target { const Field* field; QString unit; };
+
 struct Reader
 {
     AiCalcInput::NormalizedInputs result;
@@ -415,7 +418,6 @@ struct Reader
     bool readObject(const QJsonObject& in, const std::vector<Field>& fields, const QString& path,
                     const QMap<QString, QString>& sources, QJsonObject* out)
     {
-        struct Target { const Field* field; QString unit; };
         QMap<QString, Target> exact;
         QMap<QString, Target> loose;
         for (const Field& f : fields) {
