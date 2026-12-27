@@ -32,6 +32,10 @@ struct AICORE_EXPORT AiExcelCellSnapshot {
     QString expandedFormula;
     QString resolvedFormula;   // Structured references replaced with A1 ranges; empty = same as above
     bool isArrayFormula = false;
+    QString arrayRef;          // range of the {=...} formula or data table the cell belongs to
+    int arrayRow = 0;          // position inside arrayRef
+    int arrayCol = 0;
+    bool hasSubtotal = false;  // the formula calls SUBTOTAL or AGGREGATE
     QStringList directDependencies;
     QStringList valueHistory;
 };
@@ -43,6 +47,7 @@ struct AICORE_EXPORT AiExcelSheetSnapshot {
     int maxCol = 0;
     QStringList merges;
     QSet<int> hiddenRows;
+    QSet<int> filteredRows; // hidden rows that a filter has removed
     QHash<qint64, AiExcelCellSnapshot> cells; // key = (qint64(row) << 20) | col
     // OFF13 additive sheet metadata
     QString sheetId;

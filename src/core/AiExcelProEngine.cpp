@@ -164,56 +164,59 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
         return false;
     }
 
-    // 1. Load sharedStrings.xml (optional)
+    // 1. The workbook part and what it refers to
+    auto targetsOf = [&](const QString &part, QHash<QString, QString> &byId, QHash<QString, QString> &byType) -> bool {
+        const QString dir = part.section(QLatin1Char('/'), 0, -2);
+        const QString rels = (dir.isEmpty() ? QString() : dir + QLatin1Char('/')) + QStringLiteral("_rels/")
+            + part.section(QLatin1Char('/'), -1) + QStringLiteral(".rels");
+        if (!archive.hasPart(rels)) return true;
+        QByteArray bytes;
+        if (!archive.readPart(rels, bytes, &zipErr)) return false;
+        QDomDocument dom;
+        if (!dom.setContent(bytes)) return true;
+        for (QDomElement el = dom.documentElement().firstChildElement(); !el.isNull(); el = el.nextSiblingElement()) {
+            const QString resolved = AiOoxmlArchive::resolveRelativePartPath(dir, el.attribute(QStringLiteral("Target")));
+            if (resolved.isEmpty()) continue;
+            byId.insert(el.attribute(QStringLiteral("Id")), resolved);
+            byType.insert(el.attribute(QStringLiteral("Type")).section(QLatin1Char('/'), -1), resolved);
+        }
+        return true;
+    };
+    QHash<QString, QString> ridToTarget, partByType, packageRids, packageTypes;
+    if (!targetsOf(QString(), packageRids, packageTypes)) {
+        if (errOut) *errOut = zipErr;
+        return false;
+    }
+    QString wbPart = packageTypes.value(QStringLiteral("officeDocument"));
+    if (!archive.hasPart(wbPart)) wbPart = QStringLiteral("xl/workbook.xml");
+    if (!targetsOf(wbPart, ridToTarget, partByType)) {
+        if (errOut) *errOut = zipErr;
+        return false;
+    }
+
+    // 2. Shared strings (optional)
     QStringList sharedStrings;
-    if (archive.hasPart(QStringLiteral("xl/sharedStrings.xml"))) {
+    const QString ssPart = partByType.value(QStringLiteral("sharedStrings"), QStringLiteral("xl/sharedStrings.xml"));
+    if (archive.hasPart(ssPart)) {
         QByteArray ssBytes;
-        if (!archive.readPart(QStringLiteral("xl/sharedStrings.xml"), ssBytes, &zipErr)) {
+        if (!archive.readPart(ssPart, ssBytes, &zipErr)) {
             if (errOut) *errOut = zipErr;
             return false;
         }
         QDomDocument dom;
-        if (AiOoxmlPackage::setDomContentPreserveSpaces(dom, ssBytes)) {
-            const QDomNodeList sis = dom.elementsByTagName(QStringLiteral("si"));
-            sharedStrings.reserve(sis.size());
-            for (int i = 0; i < sis.size(); ++i) {
-                const QDomElement si = sis.at(i).toElement();
-                QString txt;
-                const QDomNodeList ts = si.elementsByTagName(QStringLiteral("t"));
-                for (int j = 0; j < ts.size(); ++j) {
-                    txt += ts.at(j).toElement().text();
-                }
-                sharedStrings.append(txt);
-            }
-        }
-    }
-
-    // 2. Load xl/_rels/workbook.xml.rels
-    QHash<QString, QString> ridToTarget;
-    if (archive.hasPart(QStringLiteral("xl/_rels/workbook.xml.rels"))) {
-        QByteArray relsBytes;
-        if (!archive.readPart(QStringLiteral("xl/_rels/workbook.xml.rels"), relsBytes, &zipErr)) {
-            if (errOut) *errOut = zipErr;
+        if (!AiExcelWorkbookModel::parseSpreadsheetXml(ssBytes, dom, &zipErr)) {
+            if (errOut) *errOut = QStringLiteral("Не удалось прочитать тексты книги (%1): %2").arg(ssPart, zipErr);
             return false;
         }
-        QDomDocument dom;
-        if (dom.setContent(relsBytes)) {
-            const QDomNodeList rels = dom.elementsByTagName(QStringLiteral("Relationship"));
-            for (int i = 0; i < rels.size(); ++i) {
-                const QDomElement el = rels.at(i).toElement();
-                const QString resolved = AiOoxmlArchive::resolveRelativePartPath(
-                    QStringLiteral("xl"), el.attribute(QStringLiteral("Target")));
-                if (!resolved.isEmpty()) {
-                    ridToTarget.insert(el.attribute(QStringLiteral("Id")), resolved);
-                }
-            }
+        for (QDomElement si = dom.documentElement().firstChildElement(QStringLiteral("si")); !si.isNull(); si = si.nextSiblingElement(QStringLiteral("si"))) {
+            sharedStrings.append(AiExcelWorkbookModel::richText(si));
         }
     }
 
-    // 3. Load xl/workbook.xml (sheets + definedNames for Print_Area / Print_Titles)
+    // 3. Load the workbook part (sheets + definedNames for Print_Area / Print_Titles)
     QByteArray wbBytes;
-    if (!archive.readPart(QStringLiteral("xl/workbook.xml"), wbBytes, &zipErr)) {
-        if (archive.hasPart(QStringLiteral("xl/workbook.xml"))) {
+    if (!archive.readPart(wbPart, wbBytes, &zipErr)) {
+        if (archive.hasPart(wbPart)) {
             if (errOut) *errOut = zipErr;
         } else {
             if (errOut) *errOut = QStringLiteral("В архиве отсутствует xl/workbook.xml — файл не является корректным .xlsx.");
@@ -221,10 +224,12 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
         return false;
     }
     QDomDocument wbDom;
-    if (!wbDom.setContent(wbBytes)) {
+    if (!AiExcelWorkbookModel::parseSpreadsheetXml(wbBytes, wbDom)) {
         if (errOut) *errOut = QStringLiteral("Ошибка разбора xl/workbook.xml.");
         return false;
     }
+    const QString date1904Attr = wbDom.documentElement().firstChildElement(QStringLiteral("workbookPr")).attribute(QStringLiteral("date1904"));
+    const bool date1904 = date1904Attr == QLatin1String("1") || date1904Attr == QLatin1String("true");
 
     const QDomNodeList sheetNodes = wbDom.elementsByTagName(QStringLiteral("sheet"));
     for (int i = 0; i < sheetNodes.size(); ++i) {
@@ -232,7 +237,8 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
         ParsedSheet ps;
         ps.sheetIndex = i;
         ps.name = el.attribute(QStringLiteral("name"));
-        ps.state = el.attribute(QStringLiteral("state"));
+        const QString state = el.attribute(QStringLiteral("state")).trimmed();
+        if (state == QLatin1String("hidden") || state == QLatin1String("veryHidden")) ps.state = state;
         QString rid = el.attribute(QStringLiteral("r:id"));
         if (rid.isEmpty()) rid = el.attribute(QStringLiteral("id"));
         QString target = ridToTarget.value(rid);
@@ -273,7 +279,7 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
             return false;
         }
         QDomDocument sDom;
-        if (!AiOoxmlPackage::setDomContentPreserveSpaces(sDom, wsBytes)) {
+        if (!AiExcelWorkbookModel::parseSpreadsheetXml(wsBytes, sDom)) {
             if (errOut) *errOut = QStringLiteral("Ошибка разбора XML листа %1.").arg(ps.relTarget);
             return false;
         }
@@ -296,6 +302,9 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
         }
 
         // Rows and cells
+        struct SharedMaster { QString formula; int row; int col; };
+        QHash<QString, SharedMaster> sharedMasters;
+        QList<QPair<qint64, QString>> sharedPending;
         const QDomNodeList rowNodes = sDom.elementsByTagName(QStringLiteral("row"));
         for (int rIdx = 0; rIdx < rowNodes.size(); ++rIdx) {
             const QDomElement rowEl = rowNodes.at(rIdx).toElement();
@@ -329,10 +338,18 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
                 const QDomElement fEl = cEl.firstChildElement(QStringLiteral("f"));
                 if (!fEl.isNull()) {
                     pc.formula = fEl.text().trimmed();
-                    // Child cells of Excel shared formulas have an empty <f t="shared" si="N"/> tag:
-                    // preserve a non-empty marker so auditExcelFormulas does NOT falsely flag them as hardcoded!
-                    if (pc.formula.isEmpty() && fEl.attribute(QStringLiteral("t")) == QLatin1String("shared")) {
-                        pc.formula = QStringLiteral("SHARED_FORMULA_%1").arg(fEl.attribute(QStringLiteral("si")));
+                    // Cells of a shared formula carry only its index: give each its own formula.
+                    if (fEl.attribute(QStringLiteral("t")) == QLatin1String("shared")) {
+                        const QString si = fEl.attribute(QStringLiteral("si"));
+                        if (!pc.formula.isEmpty()) {
+                            sharedMasters.insert(si, {pc.formula, pc.row, pc.col});
+                        } else if (sharedMasters.contains(si)) {
+                            const SharedMaster m = sharedMasters.value(si);
+                            pc.formula = AiExcelWorkbookModel::shiftFormula(m.formula, pc.row - m.row, pc.col - m.col);
+                        } else {
+                            pc.formula = QStringLiteral("SHARED_FORMULA_%1").arg(si);
+                            sharedPending.append({cellKey(pc.row, pc.col), si});
+                        }
                     }
                 }
                 const QDomElement vEl = cEl.firstChildElement(QStringLiteral("v"));
@@ -349,15 +366,17 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
                         : pc.rawValue;
                 } else if (pc.type == QLatin1String("inlineStr")) {
                     const QDomElement isEl = cEl.firstChildElement(QStringLiteral("is"));
-                    QString txt;
-                    const QDomNodeList ts = isEl.elementsByTagName(QStringLiteral("t"));
-                    for (int j = 0; j < ts.size(); ++j) txt += ts.at(j).toElement().text();
-                    pc.displayText = txt;
+                    pc.displayText = AiExcelWorkbookModel::richText(isEl);
                 } else if (pc.type == QLatin1String("b")) {
                     pc.displayText = (pc.rawValue == QLatin1String("1")) ? QStringLiteral("TRUE") : QStringLiteral("FALSE");
                 } else if (pc.type == QLatin1String("e")) {
                     pc.displayText = pc.rawValue;
                     pc.isError = true;
+                } else if (pc.type == QLatin1String("d")) {
+                    pc.displayText = pc.rawValue;
+                    pc.hasNumeric = AiExcelWorkbookModel::isoDateToSerial(pc.rawValue, date1904, pc.numericValue);
+                } else if (pc.type == QLatin1String("str")) {
+                    pc.displayText = pc.rawValue; // text, even when it reads like a number
                 } else {
                     pc.displayText = pc.rawValue;
                     bool okNum = false;
@@ -375,6 +394,12 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
                     ps.cells.insert(cellKey(pc.row, pc.col), pc);
                 }
             }
+        }
+        for (const auto &child : sharedPending) {
+            if (!sharedMasters.contains(child.second)) continue;
+            const SharedMaster m = sharedMasters.value(child.second);
+            ParsedCell &pc = ps.cells[child.first];
+            pc.formula = AiExcelWorkbookModel::shiftFormula(m.formula, pc.row - m.row, pc.col - m.col);
         }
     }
     return true;
