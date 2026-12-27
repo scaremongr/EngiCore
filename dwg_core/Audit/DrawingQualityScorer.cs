@@ -1418,7 +1418,8 @@ namespace AiDwgCore.Audit
                 }
                 if (bp.Edges.Count == 1 && bp.Edges[0] is Hatch.BoundaryPath.Polyline plEdge)
                 {
-                    if (plEdge.Vertices == null || plEdge.Vertices.Count < 3)
+                    // Two vertices with arcs are a full circle.
+                    if (plEdge.Vertices == null || plEdge.Vertices.Count < (plEdge.HasBulge ? 2 : 3))
                     {
                         reason = "менее 3 вершин полилинии";
                         return false;

@@ -83,9 +83,9 @@ namespace AiDwgCore.Builder
         }
 
         public static int ResolveOverlaps(BlockRecord block, double paddingFactor = 0.22) =>
-            ResolveOverlapsDetailed(block, paddingFactor).MovedCount;
+            ResolveOverlapsDetailed(block, null, paddingFactor).MovedCount;
 
-        public static AnnotationLayoutReport ResolveOverlapsDetailed(BlockRecord block, double paddingFactor = 0.22)
+        public static AnnotationLayoutReport ResolveOverlapsDetailed(BlockRecord block, ISet<Entity> keep = null, double paddingFactor = 0.22)
         {
             var report = new AnnotationLayoutReport();
             if (block?.Entities == null || block.Entities.Count < 2)
@@ -148,7 +148,7 @@ namespace AiDwgCore.Builder
                         Attachment = att,
                         PlainText = txt,
                         CurrentObb = TextMetrics.ComputeTextObb(txt, anchor, h, wf, rot, att),
-                        IsFixed = isStampOrTable
+                        IsFixed = isStampOrTable || keep?.Contains(ent) == true
                     });
                 }
                 else if (ent is MText mt)
@@ -170,7 +170,7 @@ namespace AiDwgCore.Builder
                         Attachment = mt.AttachmentPoint,
                         PlainText = txt,
                         CurrentObb = TextMetrics.ComputeTextObb(txt, anchor, mt.Height, wf, mt.Rotation, mt.AttachmentPoint, mt.RectangleWidth),
-                        IsFixed = isStampOrTable
+                        IsFixed = isStampOrTable || keep?.Contains(ent) == true
                     };
 
                     // Detect if this MText sits on a BuildGostLeader horizontal shelf — couple shelf, leg(s), and subtext!
@@ -231,7 +231,7 @@ namespace AiDwgCore.Builder
                         Attachment = AttachmentPointType.BottomLeft,
                         PlainText = txt,
                         CurrentObb = TextMetrics.ComputeTextObb(txt, anchor, th, 0.85, ml.ContextData.TextRotation, AttachmentPointType.BottomLeft),
-                        IsFixed = false
+                        IsFixed = keep?.Contains(ent) == true
                     });
                 }
                 else if (ent is TableEntity || ent is Dimension || (ent is Viewport vp && !vp.RepresentsPaper))

@@ -57,6 +57,8 @@
     <Compile Update="Diff\GoldenCorpusRunner.cs" />
     <Compile Update="Rendering\PdfUnderlayRenderer.cs" />
     <Compile Update="Core\CoordinateAnchorResolver.cs" />
+    <Compile Update="Core\BuildNotes.cs" />
+    <Compile Update="Builder\PlanarTransform.cs" />
   </ItemGroup>
 
   <Target Name="DeployAiDwgCore" AfterTargets="Build" Condition="'$(AiDwgCoreDeployDir)' != ''">

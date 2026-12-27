@@ -362,8 +362,10 @@ private slots:
     {
         const QJsonArray line{QJsonObject{{"type", "line"}, {"p1", arr({0, 0})}, {"p2", arr({100, 0})}}};
         QJsonObject r;
-        draw(line, "1:1", "dm", &r);
-        QVERIFY2(failed() || warningCount(r) > 0, "decimetres silently became millimetres");
+        const Dxf dm = draw(line, "1:1", "dm", &r);
+        QVERIFY2(failed() || dm.header.value("$INSUNITS").toInt() == 14, "decimetres silently became millimetres");   // DXF: 14 = dm
+        draw(line, "1:1", "parsec", &r);
+        QVERIFY(failed());
         draw(line, "abc", "Millimeters", &r);
         QVERIFY2(failed() || warningCount(r) > 0, "an unreadable scale silently became 1:100");
     }

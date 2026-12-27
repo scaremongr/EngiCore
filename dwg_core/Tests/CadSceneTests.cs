@@ -373,11 +373,11 @@ namespace AiDwgCore.Tests
                     $"{units}: wrong script label height {script.Error}");
                 doc.ModelSpace.Entities.Add(new Line(XYZ.Zero, new XYZ(6000 / mm, 0, 0)));
                 PrimitiveBuilder.BuildAndAddPrimitive(doc, doc.ModelSpace, new JObject
-                    { ["type"] = "text", ["text"] = "A", ["height"] = 250 / mm }, scale);
+                    { ["type"] = "text", ["pos"] = new JArray(0, 0), ["text"] = "A", ["height"] = 250 / mm }, scale);
                 PrimitiveBuilder.BuildAndAddPrimitive(doc, doc.ModelSpace, new JObject
-                    { ["type"] = "mtext", ["text"] = "B", ["paper_height_mm"] = 2.5 }, scale);
+                    { ["type"] = "mtext", ["pos"] = new JArray(0, 0), ["text"] = "B", ["paper_height_mm"] = 2.5 }, scale);
                 PrimitiveBuilder.BuildAndAddPrimitive(doc, doc.PaperSpace, new JObject
-                    { ["type"] = "text", ["text"] = "C", ["paper_height_mm"] = 2.5 }, scale);
+                    { ["type"] = "text", ["pos"] = new JArray(0, 0), ["text"] = "C", ["paper_height_mm"] = 2.5 }, scale);
                 string path = Path.Combine(dir, units + ".dwg");
                 DwgHelpers.SaveDocument(doc, path, overwriteExisting: false);
                 var reopened = DwgHelpers.LoadDocumentFromDisk(path, null);
