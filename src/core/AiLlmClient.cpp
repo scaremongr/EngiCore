@@ -19,6 +19,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
+#include <QUrlQuery>
 #include <QSettings>
 #include <QThread>
 #include <QTimer>
@@ -107,6 +108,8 @@ struct AiLlmClient::PendingHttpRequest {
     BodyBuilder bodyBuilder;
     bool ignoreSslErrors = false;
     int maxRetries = 0;
+    int redirects = 0;
+    int internalErrors = 0; // answers with HTTP 500
     HttpCallback callback;
     ChunkCallback onChunk;
     StreamFlushCallback onStreamEnd;
@@ -191,6 +194,18 @@ struct AiLlmClient::ChatRun {
     AiTransportMetadata meta;
     QElapsedTimer clock;
 };
+
+namespace {
+/// The model gave nothing that could be used; asking once more is safe.
+AiLlmResponse noAnswer(const QString &error, const AiTokenUsage &usage = {}, bool retryable = true)
+{
+    AiLlmResponse res;
+    res.error = error;
+    res.usage = usage;
+    res.retryable = retryable;
+    return res;
+}
+} // namespace
 
 namespace {
 
@@ -1311,6 +1326,7 @@ struct WinHttpSyncResult {
     QString error;
     int retryAfterSec = -1;
     bool interrupted = false;
+    QString location;
 };
 
 WinHttpSyncResult performWinHttpRequest(const QString &method,
@@ -1408,6 +1424,10 @@ WinHttpSyncResult performWinHttpRequest(const QString &method,
         secureProtocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
         WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &secureProtocols, sizeof(secureProtocols));
     }
+
+    // A redirect would carry the key and the documents to another host; completeHttpAttempt decides about it.
+    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
 
     const std::wstring wHost = url.host().toStdWString();
     HINTERNET hConnect = WinHttpConnect(hSession, wHost.c_str(), port, 0);
@@ -1538,19 +1558,22 @@ WinHttpSyncResult performWinHttpRequest(const QString &method,
     res.statusCode = static_cast<int>(statusCode);
     activity.touch();
 
+    auto queryHeaderStr = [&](DWORD infoLevel, LPCWSTR customName) -> QString {
+        DWORD sz = 0;
+        WinHttpQueryHeaders(hRequest, infoLevel, customName, WINHTTP_NO_OUTPUT_BUFFER, &sz, WINHTTP_NO_HEADER_INDEX);
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || sz == 0 || sz > 4096) {
+            return {};
+        }
+        std::wstring buf((sz / sizeof(wchar_t)) + 1, L'\0');
+        if (!WinHttpQueryHeaders(hRequest, infoLevel, customName, buf.data(), &sz, WINHTTP_NO_HEADER_INDEX)) {
+            return {};
+        }
+        return QString::fromWCharArray(buf.c_str()).trimmed();
+    };
+    if (res.statusCode >= 300 && res.statusCode < 400) {
+        res.location = queryHeaderStr(WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX);
+    }
     if (res.statusCode == 429 || res.statusCode == 503) {
-        auto queryHeaderStr = [&](DWORD infoLevel, LPCWSTR customName) -> QString {
-            DWORD sz = 0;
-            WinHttpQueryHeaders(hRequest, infoLevel, customName, WINHTTP_NO_OUTPUT_BUFFER, &sz, WINHTTP_NO_HEADER_INDEX);
-            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || sz == 0 || sz > 4096) {
-                return {};
-            }
-            std::wstring buf((sz / sizeof(wchar_t)) + 1, L'\0');
-            if (!WinHttpQueryHeaders(hRequest, infoLevel, customName, buf.data(), &sz, WINHTTP_NO_HEADER_INDEX)) {
-                return {};
-            }
-            return QString::fromWCharArray(buf.c_str()).trimmed();
-        };
         const QString retryAfterHdr = queryHeaderStr(WINHTTP_QUERY_RETRY_AFTER, WINHTTP_HEADER_NAME_BY_INDEX);
         const QString resetHdr = queryHeaderStr(WINHTTP_QUERY_CUSTOM, L"X-RateLimit-Reset");
         res.retryAfterSec = AiLlmClient::parseRetryAfterSeconds(retryAfterHdr, resetHdr);
@@ -2088,7 +2111,7 @@ void AiLlmClient::setChatTransportOverride(ChatTransportOverrideFn overrideFn)
 
 bool AiLlmClient::isTransientHttpError(int statusCode, const QByteArray &body)
 {
-    if (statusCode == 408 || statusCode == 502 || statusCode == 503 || statusCode == 504 || statusCode == 529) {
+    if (statusCode == 408 || statusCode == 500 || statusCode == 502 || statusCode == 503 || statusCode == 504 || statusCode == 529) {
         return true;
     }
     if (statusCode != 429) {
@@ -2517,7 +2540,7 @@ void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
         if (req->onStreamEnd && !cancel->cancelled.load()) {
             req->onStreamEnd();
         }
-        HttpResult out{r.transportOk, r.statusCode, r.body, r.error, r.retryAfterSec, r.interrupted};
+        HttpResult out{r.transportOk, r.statusCode, r.body, r.error, r.retryAfterSec, r.interrupted, r.location};
         if (!self) {
             return;
         }
@@ -2541,6 +2564,7 @@ void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
     }
     const QUrl url(req->url);
     QNetworkRequest netReq(url);
+    netReq.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     for (const auto &hdr : req->headers) {
         netReq.setRawHeader(hdr.first.toUtf8(), hdr.second.toUtf8());
     }
@@ -2624,7 +2648,8 @@ void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
         nam->deleteLater();
 
         if (!self) return;
-        const HttpResult out{transportOk, statusCode, *bodyBuf, errStr, retryAfterSec, interrupted};
+        const QString location = QString::fromUtf8(reply->rawHeader("Location")).trimmed();
+        const HttpResult out{transportOk, statusCode, *bodyBuf, errStr, retryAfterSec, interrupted, location};
         // Queued like the deltas flushed above, so the last piece of text is delivered before chatFinished.
         QMetaObject::invokeMethod(self, [self, req, attempt, cancel, out]() {
             if (!self || cancel->cancelled.load() || req->gen != self->mRequestGen) {
@@ -2639,10 +2664,63 @@ void AiLlmClient::dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
 #endif
 }
 
-void AiLlmClient::completeHttpAttempt(const std::shared_ptr<PendingHttpRequest> &req, int attempt, const HttpResult &result)
+namespace {
+/// Some gateways quote the request in their errors. The text goes to the chat, the session file and the log.
+void removeCredentials(QByteArray &body, QString &error, const QList<QPair<QString, QString>> &headers, const QString &requestUrl)
+{
+    static const QSet<QString> kSecretHeaders = {
+        QStringLiteral("authorization"), QStringLiteral("x-api-key"), QStringLiteral("api-key"),
+        QStringLiteral("x-goog-api-key"), QStringLiteral("proxy-authorization")};
+    QStringList secrets;
+    for (const auto &h : headers) {
+        if (kSecretHeaders.contains(h.first.trimmed().toLower())) secrets << h.second.section(QLatin1Char(' '), -1).trimmed();
+    }
+    secrets << QUrlQuery(QUrl(requestUrl)).queryItemValue(QStringLiteral("key"), QUrl::FullyDecoded);
+    for (const QString &secret : std::as_const(secrets)) {
+        if (secret.size() < 6) continue; // "none", "ollama" and similar fillers of local servers
+        body.replace(secret.toUtf8(), QByteArrayLiteral("[ключ скрыт]"));
+        error.replace(secret, QStringLiteral("[ключ скрыт]"));
+    }
+}
+
+bool isSameServer(const QUrl &from, const QUrl &to)
+{
+    if (from.host().compare(to.host(), Qt::CaseInsensitive) != 0) return false;
+    if (from.scheme() == to.scheme()) return from.port(-1) == to.port(-1);
+    return from.scheme() == QLatin1String("http") && to.scheme() == QLatin1String("https") &&
+           from.port(80) == 80 && to.port(443) == 443;
+}
+} // namespace
+
+void AiLlmClient::completeHttpAttempt(const std::shared_ptr<PendingHttpRequest> &req, int attempt, const HttpResult &received)
 {
     mActivityTimer->stop();
     mActiveReq.reset();
+    HttpResult result = received;
+    removeCredentials(result.body, result.error, req->headers, req->url);
+    if (result.transportOk && result.statusCode >= 300 && result.statusCode < 400) {
+        const QUrl from(req->url);
+        const QUrl target = from.resolved(QUrl(result.location));
+        constexpr int kMaxRedirects = 3;
+        if (!result.location.isEmpty() && isSameServer(from, target) && req->redirects < kMaxRedirects) {
+            ++req->redirects;
+            req->url = target.toString(QUrl::FullyEncoded);
+            dispatchHttpAttempt(req, attempt);
+            return;
+        }
+        result.transportOk = false;
+        result.error = result.location.isEmpty()
+            ? localized(QStringLiteral("сервер ответил перенаправлением HTTP %1 без адреса. Проверьте адрес API в настройках профиля."),
+                        QStringLiteral("the server answered with redirect HTTP %1 without an address. Check the API address in the profile settings."))
+                  .arg(result.statusCode)
+            : localized(QStringLiteral("сервер перенаправляет запрос (HTTP %1) на другой адрес: %2. Ключ и данные туда не отправлены. "
+                                       "Если это ваш провайдер, укажите этот адрес в настройках профиля."),
+                        QStringLiteral("the server redirects the request (HTTP %1) to another address: %2. The key and the data were not "
+                                       "sent there. If this is your provider, set this address in the profile settings."))
+                  .arg(QString::number(result.statusCode),
+                       target.toString(QUrl::RemoveUserInfo | QUrl::RemoveQuery | QUrl::RemoveFragment | QUrl::RemovePath));
+    }
+    bool overflow = false;
     const bool success = result.transportOk && result.statusCode >= 200 && result.statusCode < 300;
     if (ParameterAdaptation *a = req->adaptation.get()) {
         if (success && !a->tried.isEmpty()) {
@@ -2655,7 +2733,7 @@ void AiLlmClient::completeHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
             limits.rejectedThinking.unite(a->signatures);
         }
         const QString errorText = success ? QString() : QString::fromUtf8(result.body.left(8000));
-        const bool overflow = result.transportOk && !success && result.statusCode < 503 && result.statusCode != 429 &&
+        overflow = result.transportOk && !success && result.statusCode < 503 && result.statusCode != 429 &&
                               AiContextCompactor::isContextOverflowError(errorText) &&
                               diagnoseRejectedParameter(QJsonDocument::fromJson(req->body).object(), result.body).first.isEmpty();
         if (overflow) learnContextWindow(a->cacheKey, contextLimitFromError(errorText));
@@ -2693,7 +2771,9 @@ void AiLlmClient::completeHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
         }
     }
 
-    if (attempt < req->maxRetries && result.transportOk && isTransientHttpError(result.statusCode, result.body)) {
+    // A server error 500 is often permanent (a broken template, a missing model file), one more try is enough.
+    const bool mayRetry = result.statusCode != 500 || ++req->internalErrors <= 1;
+    if (attempt < req->maxRetries && mayRetry && result.transportOk && !overflow && isTransientHttpError(result.statusCode, result.body)) {
         const int delayMs = computeRetryDelayMs(attempt, result.statusCode, result.retryAfterSec, result.body);
         mBusy = true;
         mPendingRetryReq = req;
@@ -3797,7 +3877,7 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
             const QString cut = interruptedBodyError(r, useStream);
             if (!cut.isEmpty()) {
                 if (isTest) emit testFinished(false, cut);
-                else finish(AiLlmResponse{false, cut, {}, {}, {}, {}});
+                else finish(noAnswer(cut));
                 return;
             }
             const QByteArray trimmed = r.body.trimmed();
@@ -4036,13 +4116,12 @@ AiLlmResponse interpretOpenAiCompletion(const QJsonObject &root, const QByteArra
             res.content = res.reasoning;
             res.reasoning.clear();
         } else {
-            return AiLlmResponse{
-                false,
+            const bool again = finishReason.isEmpty() || finishReason == QLatin1String("stop");
+            return noAnswer(
                 (streamed ? QStringLiteral("Модель вернула пустой поток (finish_reason=%1). Попробуйте повторить запрос.")
                           : QStringLiteral("Модель вернула пустой ответ (finish_reason=%1). Попробуйте повторить запрос или очистить чат."))
                     .arg(finishReason.isEmpty() ? QStringLiteral("unknown") : finishReason),
-                {}, {}, {}, parseOpenAiUsage(usageObject(root))
-            };
+                parseOpenAiUsage(usageObject(root)), again);
         }
     }
 
@@ -4177,7 +4256,7 @@ AiLlmResponse AiLlmClient::parseOpenAiSseStream(const QByteArray &rawSse)
         for (const QJsonValue &v : toolCalls) {
             const QString args = v.toObject().value("function").toObject().value("arguments").toString();
             if (!QJsonDocument::fromJson(args.toUtf8()).isObject()) {
-                return AiLlmResponse{false, cutToolCallError(), {}, {}, {}, parseOpenAiUsage(usage)};
+                return noAnswer(cutToolCallError(), parseOpenAiUsage(usage));
             }
         }
         finishReason = QStringLiteral("stream_interrupted");
@@ -4545,7 +4624,7 @@ void AiLlmClient::sendAnthropic(const AiProviderProfile &profile,
             const QString cut = interruptedBodyError(r, useStream);
             if (!cut.isEmpty()) {
                 if (isTest) emit testFinished(false, cut);
-                else finish(AiLlmResponse{false, cut, {}, {}, {}, {}});
+                else finish(noAnswer(cut));
                 return;
             }
             const QByteArray trimmed = r.body.trimmed();
@@ -4598,12 +4677,10 @@ AiLlmResponse AiLlmClient::parseAnthropicResponse(const QByteArray &raw)
     if (!res.ok && !res.error.isEmpty()) return res;
     if (!res.ok) {
         const QString stopReason = root.value("stop_reason").toString();
-        return AiLlmResponse{
-            false,
+        return noAnswer(
             QStringLiteral("Anthropic вернул пустой ответ (stop_reason=%1). Попробуйте повторить запрос или очистить чат.")
                 .arg(stopReason.isEmpty() ? QStringLiteral("unknown") : stopReason),
-            {}, {}, {}
-        };
+            {}, stopReason.isEmpty() || stopReason == QLatin1String("end_turn"));
     }
     if (root.contains("usage") && root.value("usage").isObject()) {
         const QJsonObject u = root.value("usage").toObject();
@@ -4702,7 +4779,7 @@ AiLlmResponse AiLlmClient::parseAnthropicSseStream(const QByteArray &rawSse)
     for (const AnthropicBlock &b : ordered) {
         if (unfinished && b.type == QLatin1String("tool_use") &&
             !(b.input.isObject() || QJsonDocument::fromJson(b.input.toString().toUtf8()).isObject())) {
-            return AiLlmResponse{false, cutToolCallError(), {}, {}, {}, usage};
+            return noAnswer(cutToolCallError(), usage);
         }
     }
     AiLlmResponse res = assembleAnthropicResponse(ordered, unfinished ? QStringLiteral("stream_interrupted") : stopReason);
@@ -4711,12 +4788,10 @@ AiLlmResponse AiLlmClient::parseAnthropicSseStream(const QByteArray &rawSse)
         return res;
     }
     if (!res.ok) {
-        return AiLlmResponse{
-            false,
+        return noAnswer(
             QStringLiteral("Anthropic вернул пустой поток (stop_reason=%1).")
                 .arg(stopReason.isEmpty() ? QStringLiteral("unknown") : stopReason),
-            {}, {}, {}, usage
-        };
+            usage, stopReason.isEmpty() || stopReason == QLatin1String("end_turn"));
     }
     res.usage = usage;
     return res;
