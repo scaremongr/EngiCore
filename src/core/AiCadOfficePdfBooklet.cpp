@@ -19,6 +19,8 @@
 #include <QPageLayout>
 #include <QPageSize>
 #include <QPainter>
+#include "documents/AiPdfPreflight.h"
+
 #include <QPdfDocument>
 #include <QPdfWriter>
 #include <QRectF>
@@ -214,10 +216,18 @@ QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
         return makeError(runtimeErr);
     }
 
-    QPdfDocument pdf;
-    if (pdf.load(filePath) != QPdfDocument::Error::None) {
+    const AiPdfPreflight preflight = AiPdfPreflight::check(filePath);
+    if (!preflight.fatal.isEmpty()) {
         cleanup();
-        return makeError(QStringLiteral("Не удалось открыть PDF-документ: %1").arg(QFileInfo(filePath).fileName()));
+        return makeError(preflight.fatal);
+    }
+    QPdfDocument pdf;
+    const auto pdfStatus = pdf.load(filePath);
+    if (pdfStatus != QPdfDocument::Error::None) {
+        cleanup();
+        const bool locked = pdfStatus == QPdfDocument::Error::IncorrectPassword || pdfStatus == QPdfDocument::Error::UnsupportedSecurityScheme;
+        return makeError((locked ? QStringLiteral("PDF «%1» защищён паролем и не прочитан. Снимите защиту и повторите.")
+                                 : QStringLiteral("PDF «%1» не открывается: файл повреждён или это не PDF.")).arg(QFileInfo(filePath).fileName()));
     }
 
     const int totalPages = pdf.pageCount();
@@ -232,7 +242,7 @@ QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
     QJsonArray drawingPages;
     QSet<int> withImages;
     bool imagesRead = false;
-    QJsonArray warnings;
+    QJsonArray warnings = QJsonArray::fromStringList(preflight.warnings);
 
     int textPagesCount = 0;
     int scannedPagesCount = 0;

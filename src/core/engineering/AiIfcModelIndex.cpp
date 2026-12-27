@@ -477,7 +477,7 @@ AiStepSchemaInfo AiIfcModelIndex::inspectStepSchema(const QString& filePath)
         info.kind = AiStepSchemaKind::UnknownSchema;
         info.isSupportedIfc = false;
         info.errorCode = QStringLiteral("file_not_found");
-        info.diagnosticMessage = QStringLiteral("Cannot open STEP/IFC file '%1'").arg(filePath);
+        info.diagnosticMessage = QStringLiteral("Не удалось открыть файл IFC/STEP: %1").arg(filePath);
         return info;
     }
 
@@ -490,7 +490,7 @@ AiStepSchemaInfo AiIfcModelIndex::inspectStepSchema(const QString& filePath)
         info.kind = AiStepSchemaKind::UnknownSchema;
         info.isSupportedIfc = false;
         info.errorCode = QStringLiteral("missing_step_schema");
-        info.diagnosticMessage = QStringLiteral("FILE_SCHEMA header missing in '%1'").arg(filePath);
+        info.diagnosticMessage = QStringLiteral("Файл повреждён или это не IFC: в начале нет строки FILE_SCHEMA (%1).").arg(filePath);
         return info;
     }
 
@@ -506,7 +506,7 @@ AiStepSchemaInfo AiIfcModelIndex::inspectStepSchema(const QString& filePath)
         info.isSupportedIfc = false;
         info.errorCode = QStringLiteral("mechanical_step_not_supported");
         info.diagnosticMessage = QStringLiteral(
-            "Schema '%1' is a mechanical CAD STEP schema, not supported OpenBIM IFC").arg(info.rawSchema);
+            "Это машиностроительный файл STEP (схема %1), а не модель IFC").arg(info.rawSchema);
         return info;
     }
 
@@ -523,7 +523,7 @@ AiStepSchemaInfo AiIfcModelIndex::inspectStepSchema(const QString& filePath)
         info.kind = AiStepSchemaKind::UnknownSchema;
         info.isSupportedIfc = false;
         info.errorCode = QStringLiteral("unsupported_step_schema");
-        info.diagnosticMessage = QStringLiteral("Unrecognized STEP/IFC schema '%1'").arg(info.rawSchema);
+        info.diagnosticMessage = QStringLiteral("Неизвестная схема «%1» в FILE_SCHEMA: файл повреждён или это не IFC").arg(info.rawSchema);
     }
     return info;
 }
@@ -595,15 +595,15 @@ AiIfcModelIndex AiIfcModelIndex::loadFromFile(const QString& filePath, const AiI
 
     if (!fi.exists() || !fi.isFile()) {
         idx.m_diagnostics.errorCode = QStringLiteral("file_not_found");
-        idx.m_diagnostics.errorMessage = QStringLiteral("IFC file not found: '%1'").arg(filePath);
+        idx.m_diagnostics.errorMessage = QStringLiteral("Файл IFC не найден: %1").arg(filePath);
         idx.m_diagnostics.elapsedMs = timer.elapsed();
         return idx;
     }
     if (options.maxFileBytes > 0 && fi.size() > options.maxFileBytes) {
         idx.m_diagnostics.errorCode = QStringLiteral("file_too_large");
-        idx.m_diagnostics.errorMessage = QStringLiteral("File exceeds maxFileBytes (%1 > %2)")
-                                             .arg(fi.size())
-                                             .arg(options.maxFileBytes);
+        idx.m_diagnostics.errorMessage = QStringLiteral("Файл IFC слишком большой: %1 МБ при пределе %2 МБ. Разделите модель на части (по этажам или разделам).")
+                                             .arg(fi.size() / (1024 * 1024))
+                                             .arg(options.maxFileBytes / (1024 * 1024));
         idx.m_diagnostics.elapsedMs = timer.elapsed();
         return idx;
     }
@@ -631,7 +631,7 @@ AiIfcModelIndex AiIfcModelIndex::loadFromFile(const QString& filePath, const AiI
     auto cancelled = [&]() {
         idx.m_diagnostics.cancelled = true;
         idx.m_diagnostics.errorCode = QStringLiteral("cancelled");
-        idx.m_diagnostics.errorMessage = QStringLiteral("IFC parsing cancelled");
+        idx.m_diagnostics.errorMessage = QStringLiteral("Чтение IFC остановлено пользователем.");
         idx.m_diagnostics.elapsedMs = timer.elapsed();
         return idx;
     };
@@ -644,7 +644,7 @@ AiIfcModelIndex AiIfcModelIndex::loadFromFile(const QString& filePath, const AiI
     if (parsed->cancelled || isCancelled()) return cancelled();
     if (!parsed->hasDataSection) {
         idx.m_diagnostics.errorCode = QStringLiteral("missing_data_section");
-        idx.m_diagnostics.errorMessage = QStringLiteral("Missing STEP DATA; section");
+        idx.m_diagnostics.errorMessage = QStringLiteral("Файл IFC повреждён: нет раздела DATA с элементами модели.");
         idx.m_diagnostics.elapsedMs = timer.elapsed();
         return idx;
     }

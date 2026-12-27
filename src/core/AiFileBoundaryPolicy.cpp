@@ -1,10 +1,13 @@
 #include "AiFileBoundaryPolicy.h"
+#include "documents/AiPdfPreflight.h"
 #include "AiToolCancellation.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSet>
@@ -1121,6 +1124,38 @@ AiFileBoundaryCheckResult AiFileBoundaryPolicy::validate(const QString &toolName
     return res;
 }
 
+QString AiFileBoundaryPolicy::inputFileError(const QString &path)
+{
+    const QFileInfo fi(path);
+    if (!fi.exists()) return QString();
+    if (fi.isDir()) return QStringLiteral("«%1» — это папка, а нужен файл.").arg(path);
+
+    // Megabytes. These kinds are read into memory whole; point clouds are read in parts and have no limit here.
+    static const QHash<QString, int> limits = [] {
+        QHash<QString, int> h;
+        for (const char *e : {"txt", "csv", "tsv", "json", "xml", "md", "log", "ini", "cfg", "lsp", "scr", "sql", "html", "htm", "yaml",
+                              "yml", "rtf", "doc", "xls", "bcf", "svg"}) h.insert(QLatin1String(e), 256);
+        for (const char *e : {"docx", "docm", "dotx", "xlsx", "xlsm", "xltx", "ifc", "step", "stp", "iges", "igs", "dwg",
+                              "png", "jpg", "jpeg", "bmp", "tif", "tiff", "webp", "gif"}) h.insert(QLatin1String(e), 512);
+        for (const char *e : {"dxf", "obj", "stl"}) h.insert(QLatin1String(e), 1024);
+        h.insert(QStringLiteral("pdf"), 2048);
+        return h;
+    }();
+    const int limit = limits.value(fi.suffix().toLower());
+    const qint64 megabytes = fi.size() / (1024 * 1024);
+    if (limit > 0 && megabytes >= limit) {
+        return QStringLiteral("Файл «%1» слишком большой: %2 МБ при пределе %3 МБ для .%4. Он не прочитан. Разделите файл на части или удалите из него лишнее.")
+            .arg(fi.fileName()).arg(megabytes).arg(limit).arg(fi.suffix().toLower());
+    }
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return QStringLiteral("Файл «%1» не открывается для чтения: нет прав или он занят другой программой (%2).").arg(fi.fileName(), f.errorString());
+    }
+    f.close();
+    if (fi.suffix().compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0) return AiPdfPreflight::check(path).fatal;
+    return QString();
+}
+
 void AiFileBoundaryPolicy::injectBoundaryContextArgs(QJsonObject &effectiveArgs,
                                                      const AiFileBoundaryContext &boundary,
                                                      const QStringList &extraAllowedReadRoots)
@@ -1243,4 +1278,45 @@ QString AiFileBoundaryPolicy::createBackupCopy(const QString &existingPath,
         return {};
     }
     return QDir::toNativeSeparators(bkPath);
+}
+
+QString AiFileBoundaryPolicy::keepDamagedCopy(const QString &path)
+{
+    QFile src(path);
+    if (!src.exists() || src.size() == 0) return {};
+    const QFileInfo fi(path);
+    const QFileInfoList earlier = fi.dir().entryInfoList({fi.fileName() + QStringLiteral(".damaged-*")}, QDir::Files);
+    if (!src.open(QIODevice::ReadOnly)) return {};
+    const QByteArray bytes = src.readAll();
+    src.close();
+    for (const QFileInfo &e : earlier) { // the same damaged file is read many times before the next save
+        QFile old(e.filePath());
+        if (e.size() == bytes.size() && old.open(QIODevice::ReadOnly) && old.readAll() == bytes) return e.filePath();
+    }
+    const QString base = path + QStringLiteral(".damaged-") + QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
+    QString copy = base;
+    for (int i = 2; QFile::exists(copy); ++i) copy = base + QLatin1Char('-') + QString::number(i);
+    return src.copy(copy) ? copy : QString();
+}
+
+bool AiFileBoundaryPolicy::readStateJson(const QString &path, QJsonDocument &out, QString *errOut)
+{
+    out = QJsonDocument();
+    QFile f(path);
+    if (!f.exists() || f.size() == 0) return true;
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (errOut) *errOut = QStringLiteral("Не удалось прочитать файл «%1»: %2").arg(path, f.errorString());
+        return false;
+    }
+    QJsonParseError pe;
+    out = QJsonDocument::fromJson(f.readAll(), &pe);
+    f.close();
+    if (pe.error == QJsonParseError::NoError) return true;
+    const QString copy = keepDamagedCopy(path);
+    if (errOut) {
+        *errOut = QStringLiteral("Файл программы «%1» повреждён (JSON, позиция %2) и не прочитан. %3")
+                      .arg(path).arg(pe.offset)
+                      .arg(copy.isEmpty() ? QStringLiteral("Копию сохранить не удалось.") : QStringLiteral("Копия сохранена: «%1».").arg(copy));
+    }
+    return false;
 }

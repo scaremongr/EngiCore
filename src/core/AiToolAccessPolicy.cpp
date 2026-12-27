@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QHash>
+#include <QRegularExpression>
 
 #include <algorithm>
 
@@ -1331,6 +1332,25 @@ AiToolAccessDecision AiToolAccessPolicy::evaluate(const QString &toolName,
         if (!fb.allowed) {
             dec.denialCode = fb.denialCode;
             dec.denialReason = fb.denialReason;
+            return dec;
+        }
+    }
+
+    {
+        QList<AiFileBoundaryPathEntry> reads, writes;
+        AiFileBoundaryPolicy::extractToolPaths(toolName, dec.normalizedArgs, reads, writes);
+        // Fields that always name a file. The others may name a folder and are only checked for size and access.
+        static const QRegularExpression fileField(QStringLiteral("(?:file|dwg|las|image|template)_path(?:\\[\\d+\\])?$"));
+        const QStringList roots = ctx.fileBoundary.allowedReadRoots + ctx.trustedAllowedFolders;
+        for (const AiFileBoundaryPathEntry &r : std::as_const(reads)) {
+            if (AiFileBoundaryPolicy::isNetworkOrUncPath(r.rawPath)) continue;
+            const bool relative = !QFileInfo(r.rawPath).isAbsolute() && roots.size() == 1;
+            const QString path = relative ? QDir(roots.first()).filePath(r.rawPath) : r.rawPath;
+            if (QFileInfo(path).isDir() && !fileField.match(r.fieldPath).hasMatch()) continue;
+            const QString why = AiFileBoundaryPolicy::inputFileError(path);
+            if (why.isEmpty()) continue;
+            dec.denialCode = QStringLiteral("input_file_unreadable");
+            dec.denialReason = why;
             return dec;
         }
     }

@@ -837,6 +837,14 @@ AiSchedulesDialog::AiSchedulesDialog(AiSchedulerManager *scheduler,
     lay->setContentsMargins(0, 0, 0, 0);
     lay->setSpacing(0);
 
+    if (mScheduler && !mScheduler->loadError().isEmpty()) {
+        auto *damaged = new QLabel(tr("Сохранённые задачи не загружены. %1").arg(mScheduler->loadError()), this);
+        damaged->setTextFormat(Qt::PlainText);
+        damaged->setWordWrap(true);
+        damaged->setMargin(10);
+        lay->addWidget(damaged);
+    }
+
     mPanel = new AiSchedulesPanel(this);
     mPanel->setCompactHeaderCloseVisible(false);
     mPanel->setDarkTheme(darkTheme);

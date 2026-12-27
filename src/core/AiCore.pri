@@ -49,6 +49,7 @@ HEADERS += \
     $$PWD/documents/AiExcelWorkbookModel.h \
     $$PWD/documents/AiPdfDocumentReader.h \
     $$PWD/documents/AiPdfMerger.h \
+    $$PWD/documents/AiPdfPreflight.h \
     $$PWD/documents/AiPdfObjects.h \
     $$PWD/documents/AiPdfVectorExtractor.h \
     $$PWD/documents/AiPdfVisualDiffEngine.h \
@@ -183,6 +184,7 @@ SOURCES += \
     $$PWD/documents/AiExcelWorkbookModel.cpp \
     $$PWD/documents/AiPdfDocumentReader.cpp \
     $$PWD/documents/AiPdfMerger.cpp \
+    $$PWD/documents/AiPdfPreflight.cpp \
     $$PWD/documents/AiPdfVectorExtractor.cpp \
     $$PWD/documents/AiPdfVisualDiffEngine.cpp \
     $$PWD/documents/AiRasterToCadVectorizer.cpp \

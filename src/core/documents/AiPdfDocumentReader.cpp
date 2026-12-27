@@ -1,4 +1,5 @@
 #include "AiPdfDocumentReader.h"
+#include "AiPdfPreflight.h"
 #include "AiPdfVectorExtractor.h"
 
 #include "AiExcelProEngine.h"
@@ -1954,6 +1955,14 @@ bool AiPdfDocumentReader::readPdf(const AiPdfReadRequest &req, AiPdfReadResult &
         out.complete = false;
         return false;
     }
+
+    const AiPdfPreflight preflight = AiPdfPreflight::check(req.filePath);
+    if (!preflight.fatal.isEmpty()) {
+        out.error = preflight.fatal;
+        out.complete = false;
+        return false;
+    }
+    out.limitations += preflight.warnings;
 
     QPdfDocument pdf;
     if (pdf.load(req.filePath) != QPdfDocument::Error::None) {

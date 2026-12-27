@@ -251,7 +251,9 @@ bool AiRunCheckpointStore::saveCheckpointAtomic(const AiRunCheckpoint &checkpoin
     if (QFile::exists(path)) {
         AiRunCheckpoint existing;
         bool unknown = false;
-        if (loadCheckpoint(checkpoint.runId, existing, &unknown) && unknown) {
+        if (!loadCheckpoint(checkpoint.runId, existing, &unknown)) {
+            AiFileBoundaryPolicy::keepDamagedCopy(path);
+        } else if (unknown) {
             if (errOut) {
                 *errOut = QStringLiteral("Файл на диске имеет более новую версию v%1 (только чтение).")
                               .arg(existing.checkpointVersion);
@@ -292,7 +294,7 @@ bool AiRunCheckpointStore::loadCheckpoint(const QString &runId,
     QJsonParseError pe;
     const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &pe);
     if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
-        if (errOut) *errOut = QStringLiteral("Повреждённый JSON контрольной точки: %1").arg(pe.errorString());
+        if (errOut) *errOut = QStringLiteral("Контрольная точка «%1» повреждена и не прочитана (JSON, позиция %2).").arg(path).arg(pe.offset);
         return false;
     }
     return AiRunCheckpoint::fromJson(doc.object(), out, readOnlyUnknownVersionOut, errOut);

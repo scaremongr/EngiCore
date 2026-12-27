@@ -130,7 +130,26 @@ namespace AiDwgCore
 
         public static CadDocument LoadDocumentFromDisk(string path, List<string> warnings)
         {
-            var doc = ReadDocument(path, warnings);
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                throw new FileNotFoundException("Файл чертежа не найден.", path);
+            string name = Path.GetFileName(path);
+            CadDocument doc;
+            try
+            {
+                doc = ReadDocument(path, warnings);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException || (ex is IOException && !(ex is EndOfStreamException)))
+            {
+                throw new IOException($"Чертёж «{name}» не открывается: нет прав или файл занят другой программой ({ex.Message}).", ex);
+            }
+            catch (Exception ex)
+            {
+                var version = Regex.Match(ex.Message, @"version not supported: (AC\d+)");
+                throw new InvalidDataException(version.Success
+                    ? $"Чертёж «{name}» не прочитан: версия {version.Groups[1].Value} не поддерживается. Пересохраните его в формате DWG 2000 или новее."
+                    : $"Чертёж «{name}» не прочитан: файл повреждён, обрезан, это не DWG/DXF или его версия не поддерживается.", ex);
+            }
+            EngineGuard.RemoveImpossibleNumbers(doc, warnings);
             AttachLooseAttributes(doc);
             return doc;
         }
@@ -241,6 +260,7 @@ namespace AiDwgCore
         /// </summary>
         private static CadDocument ReadDxfWithMinimalFallback(string path, NotificationEventHandler onNotify, List<string> warnings)
         {
+            EngineGuard.WarnIfDxfIsCut(path, warnings);
             byte[] asR12 = LacksClassMarkers(path) ? DeclareAsR12(path) : null;
             try
             {

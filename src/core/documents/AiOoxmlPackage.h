@@ -113,6 +113,10 @@ public:
     static QString partStatusToString(AiOoxmlPartStatus status);
     static QString normalizePartPath(const QString &rawPath);
 
+    /// Every XML part of an Office file becomes a tree through these functions: no DTD, limited depth and number of elements.
+    static bool setDomContent(QDomDocument &dom, const QByteArray &xmlBytes, QString *errorMsgOut = nullptr);
+    static bool setDomContent(QDomDocument &dom, QIODevice *device, QString *errorMsgOut = nullptr);
+
     /// Parses XML into QDomDocument while preserving whitespace-only text nodes
     /// (such as <w:t xml:space="preserve"> </w:t>) on both Qt 6.4 and Qt 6.5+.
     static bool setDomContentPreserveSpaces(QDomDocument &dom,

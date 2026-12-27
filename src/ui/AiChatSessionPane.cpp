@@ -1,5 +1,6 @@
 #include "AiChatSessionPane.h"
 #include "AiChatSessionPaneInternal.h"
+#include "AiFileBoundaryPolicy.h"
 #include "AiDialogTheme.h"
 #include "runtime/AiAgentRunner.h"
 #include "runtime/AiContextBudgetManager.h"
@@ -2112,9 +2113,12 @@ QList<CustomWorkflowItem> loadCustomWorkflows()
 {
     QList<CustomWorkflowItem> out;
     auto loadFile = [&](const QString &path, bool company) {
-        QFile f(path);
-        if (!f.open(QIODevice::ReadOnly)) return;
-        const QJsonDocument d = QJsonDocument::fromJson(f.readAll());
+        QJsonDocument d;
+        QString err;
+        if (!AiFileBoundaryPolicy::readStateJson(path, d, &err)) {
+            qWarning("%s", qPrintable(err));
+            return;
+        }
         const QJsonArray arr = d.isArray() ? d.array() : d.object().value("workflows").toArray();
         for (const QJsonValue &v : arr) {
             const QJsonObject o = v.toObject();
@@ -2138,10 +2142,7 @@ void saveUserCustomWorkflows(const QList<CustomWorkflowItem> &items)
         if (it.isCompanyWide) continue;
         arr.append(QJsonObject{{"title", it.title}, {"prompt", it.prompt}});
     }
-    QFile f(userCustomWorkflowsPath());
-    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        f.write(QJsonDocument(QJsonObject{{"workflows", arr}}).toJson(QJsonDocument::Indented));
-    }
+    AiFileBoundaryPolicy::writeFileAtomic(userCustomWorkflowsPath(), QJsonDocument(QJsonObject{{"workflows", arr}}).toJson(QJsonDocument::Indented));
 }
 } // namespace
 
@@ -2886,7 +2887,7 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
 
     QJsonObject payload;
     if (!AiSessionStore::loadSession(sessionId, payload)) {
-        appendSystemNote(tr("Не удалось загрузить сессию."), true);
+        appendSystemNote(tr("Не удалось загрузить сессию: её файл повреждён или недоступен. Остальные сессии не затронуты."), true);
         return;
     }
     payload = AiPrivacyShield::sanitizeSessionPayloadForProfile(payload);

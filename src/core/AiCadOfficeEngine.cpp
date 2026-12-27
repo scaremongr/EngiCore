@@ -15,6 +15,7 @@
 #include "AiWordProEngine.h"
 #include "documents/AiExcelFormulaEvaluator.h"
 #include "documents/AiExcelWorkbookModel.h"
+#include "documents/AiPdfPreflight.h"
 #include "documents/AiOoxmlPackage.h"
 #include "documents/AiWordDocumentModel.h"
 #include "documents/AiWordReviewEngine.h"
@@ -57,6 +58,8 @@
 #include <QStandardPaths>
 #include <QThread>
 #include <QUuid>
+#include <QStringDecoder>
+#include <QtEndian>
 #include <QXmlStreamReader>
 
 #include <algorithm>
@@ -246,7 +249,7 @@ bool looksLikeBinaryData(const QByteArray &data)
     return badCtrl * 100 > n * 12;
 }
 
-QString extractRtfText(const QByteArray &raw)
+QString extractRtfText(const QByteArray &raw, bool *cutOff = nullptr)
 {
     static const QSet<QByteArray> kSkipDests{
         "fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "datafield",
@@ -345,7 +348,7 @@ QString extractRtfText(const QByteArray &raw)
             }
             const int numStart = i;
             while (i < len && raw[i] >= '0' && raw[i] <= '9') {
-                num = num * 10 + (raw[i] - '0');
+                num = qMin(100000000, num) * 10 + (raw[i] - '0');
                 ++i;
                 hasNum = true;
             }
@@ -354,6 +357,10 @@ QString extractRtfText(const QByteArray &raw)
 
             if (i < len && raw[i] == ' ') ++i;
 
+            if (word == "bin" && num > 0) {
+                i += qMin(num, len - i);
+                continue;
+            }
             if (kSkipDests.contains(word)) {
                 stack.last().skip = true;
                 continue;
@@ -393,9 +400,30 @@ QString extractRtfText(const QByteArray &raw)
         ++i;
     }
 
+    // A whole document closes every group it opened.
+    if (cutOff) *cutOff = stack.size() > 1;
     static const QRegularExpression multiNl(R"(\n{3,})");
     out.replace(multiNl, "\n\n");
     return out.trimmed();
+}
+
+/// What is missing at the end of a picture that Qt shows anyway; empty when it is whole.
+QString pictureCutOffWarning(const QString &path)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly) || f.size() > 512LL * 1024 * 1024) return QString();
+    const QByteArray head = f.read(54);
+    bool cut = false;
+    if (head.startsWith("\xFF\xD8")) {
+        f.seek(0);
+        cut = f.readAll().lastIndexOf("\xFF\xD9") < 0;
+    } else if (head.startsWith("BM") && head.size() == 54) {
+        auto le32 = [&head](int at) { return qint32(qFromLittleEndian<quint32>(head.constData() + at)); };
+        const qint64 bits = qFromLittleEndian<quint16>(head.constData() + 28);
+        const qint64 row = (qint64(le32(18)) * bits + 31) / 32 * 4;
+        if (le32(30) == 0 && le32(14) >= 40) cut = qint64(quint32(le32(10))) + row * qAbs(qint64(le32(22))) > f.size();
+    }
+    return cut ? QStringLiteral("Файл изображения обрывается: часть картинки (обычно нижняя) не прочитана и показана пустой.") : QString();
 }
 
 // Pure C++ OLE2 / CFBF (MS-DOC 97-2003) text extractor via FIB + Piece Table (PlcPcd).
@@ -1373,7 +1401,13 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
             cleanup();
             return makeError("Не удалось открыть RTF-документ.");
         }
-        const QString fullText = extractRtfText(rf.readAll());
+        const QByteArray rtf = rf.readAll();
+        if (!rtf.trimmed().startsWith("{\\rtf")) {
+            cleanup();
+            return makeError(QStringLiteral("Файл не является документом RTF или повреждено его начало. Текст не прочитан."));
+        }
+        bool cutOff = false;
+        const QString fullText = extractRtfText(rtf, &cutOff);
         rf.close();
         cleanup();
         const QString slice = fullText.mid(offsetChars, maxChars);
@@ -1390,6 +1424,7 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
             {"truncated", truncated},
             {"text", slice}
         };
+        if (cutOff) out.insert("warnings", QJsonArray{QStringLiteral("Файл RTF обрывается: конец документа отсутствует, прочитан только текст до обрыва.")});
         if (truncated) out.insert("next_offset", offsetChars + slice.size());
         return makeOk(out);
     }
@@ -1726,18 +1761,15 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                 return makeError(err);
             }
             QDomDocument ssDom;
-            if (AiOoxmlPackage::setDomContentPreserveSpaces(ssDom, ssBytes)) {
-                const QDomNodeList siList = ssDom.elementsByTagName("si");
-                for (int i = 0; i < siList.count(); ++i) {
-                    QString txt;
-                    const QDomNodeList tNodes = siList.at(i).toElement().elementsByTagName("t");
-                    for (int k = 0; k < tNodes.count(); ++k) {
-                        txt += tNodes.at(k).toElement().text();
-                    }
-                    sharedStrings.append(txt);
-                }
+            if (!AiExcelWorkbookModel::parseSpreadsheetXml(ssBytes, ssDom, &err)) {
+                cleanup();
+                return makeError(QStringLiteral("Таблица текстов книги (xl/sharedStrings.xml) повреждена, содержимое не прочитано. %1").arg(err));
+            }
+            for (QDomElement si = ssDom.documentElement().firstChildElement("si"); !si.isNull(); si = si.nextSiblingElement("si")) {
+                sharedStrings.append(AiExcelWorkbookModel::richText(si));
             }
         }
+        QStringList damaged;
 
         QMap<QString, QString> relTargetMap;
         if (archive.hasPart(QStringLiteral("xl/_rels/workbook.xml.rels"))) {
@@ -1747,7 +1779,7 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                 return makeError(err);
             }
             QDomDocument rDom;
-            if (rDom.setContent(relsBytes)) {
+            if (AiOoxmlPackage::setDomContent(rDom, relsBytes)) {
                 const QDomNodeList rels = rDom.elementsByTagName("Relationship");
                 for (int i = 0; i < rels.count(); ++i) {
                     const QDomElement re = rels.at(i).toElement();
@@ -1772,9 +1804,9 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                 return makeError(err);
             }
             QDomDocument wbDom;
-            if (!wbDom.setContent(wbBytes)) {
+            if (!AiExcelWorkbookModel::parseSpreadsheetXml(wbBytes, wbDom, &err)) {
                 cleanup();
-                return makeError(QStringLiteral("Ошибка разбора XML в xl/workbook.xml."));
+                return makeError(QStringLiteral("Ошибка разбора XML в xl/workbook.xml. %1").arg(err));
             }
             workbookXmlParsed = true;
             const QDomNodeList shList = wbDom.elementsByTagName("sheet");
@@ -1786,10 +1818,15 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                 const QString partPath = relTargetMap.value(rId);
                 if (!partPath.isEmpty() && archive.hasPart(partPath)) {
                     orderedSheets.append({nm.isEmpty() ? partPath : nm, partPath});
+                } else {
+                    damaged << QStringLiteral("Лист «%1» не прочитан: в файле нет его данных.").arg(nm);
                 }
             }
         }
         if (orderedSheets.isEmpty()) {
+            damaged << (workbookXmlParsed
+                ? QStringLiteral("В xl/workbook.xml нет ни одного читаемого листа, поэтому показаны найденные части без имён листов.")
+                : QStringLiteral("В файле нет xl/workbook.xml: имена, порядок и скрытость листов неизвестны."));
             QStringList wsParts = archive.matchingParts(QStringLiteral("xl/worksheets/sheet"), QStringLiteral(".xml"));
             std::sort(wsParts.begin(), wsParts.end(), [](const QString &a, const QString &b) {
                 static const QRegularExpression numRe(QStringLiteral(R"((\d+))"));
@@ -1802,9 +1839,11 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                 orderedSheets.append({shortNm, sp});
             }
         }
-        if (!workbookXmlParsed && orderedSheets.isEmpty()) {
+        if (orderedSheets.isEmpty()) {
             cleanup();
-            return makeError(QStringLiteral("В архиве отсутствует xl/workbook.xml — файл не является корректным .xlsx."));
+            return makeError(workbookXmlParsed
+                ? QStringLiteral("В файле нет ни одного читаемого листа Excel: он повреждён.")
+                : QStringLiteral("В архиве отсутствует xl/workbook.xml — файл не является корректным .xlsx."));
         }
 
         QJsonArray sheetsOut;
@@ -1824,10 +1863,11 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                 return makeError(err);
             }
             QDomDocument wsDom;
-            if (!AiOoxmlPackage::setDomContentPreserveSpaces(wsDom, wsBytes)) {
+            if (!AiExcelWorkbookModel::parseSpreadsheetXml(wsBytes, wsDom, &err)) {
                 cleanup();
-                return makeError(QStringLiteral("Не удалось разобрать XML листа Excel (%1).").arg(orderedSheets[sIdx].second));
+                return makeError(QStringLiteral("Лист «%1» (%2) повреждён и не прочитан. %3").arg(orderedSheets[sIdx].first, orderedSheets[sIdx].second, err));
             }
+            int lostTexts = 0;
 
             QJsonArray rowsArr;
             const QDomNodeList rowNodes = wsDom.elementsByTagName("row");
@@ -1843,8 +1883,11 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                     const QString ctype = c.attribute("t");
                     QString val;
                     if (ctype == "s") {
-                        const int idx = c.firstChildElement("v").text().toInt();
-                        if (idx >= 0 && idx < sharedStrings.size()) val = sharedStrings.at(idx);
+                        const QString ref = c.firstChildElement("v").text();
+                        bool isNumber = false;
+                        const int idx = ref.toInt(&isNumber);
+                        if (isNumber && idx >= 0 && idx < sharedStrings.size()) val = sharedStrings.at(idx);
+                        else if (!ref.isEmpty()) ++lostTexts;
                     } else if (ctype == "inlineStr") {
                         const QDomNodeList tNodes = c.elementsByTagName("t");
                         for (int k = 0; k < tNodes.count(); ++k) val += tNodes.at(k).toElement().text();
@@ -1865,6 +1908,10 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                     }
                 }
                 seenChars += effRowLen;
+            }
+            if (lostTexts > 0) {
+                damaged << QStringLiteral("Лист «%1»: текст %2 ячеек не прочитан, в файле повреждена или отсутствует таблица текстов (xl/sharedStrings.xml).")
+                               .arg(orderedSheets[sIdx].first).arg(lostTexts);
             }
             if (!rowsArr.isEmpty()) {
                 sheetsOut.append(QJsonObject{
@@ -1916,6 +1963,7 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
             {"sheets", sheetsOut}
         };
         if (!unsupportedParts.isEmpty()) out.insert("unsupported_parts", unsupportedParts);
+        if (!damaged.isEmpty()) out.insert("warnings", QJsonArray::fromStringList(damaged));
         if (truncated) out.insert("next_offset", nextOffsetChars);
         return makeOk(out);
     }
@@ -1930,6 +1978,12 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
         const int startPage1 = qMax(1, args.value("start_page").toInt(1));
         const int maxPagesArg = args.value("max_pages").toInt(0);
         const bool includeVisionForScans = args.value("include_vision_for_scans").toBool(true);
+
+        const AiPdfPreflight preflight = AiPdfPreflight::check(activePath);
+        if (!preflight.fatal.isEmpty()) {
+            cleanup();
+            return makeError(preflight.fatal);
+        }
 
         QLibrary pdfLib(pdfDllName);
         if (pdfLib.load()) {
@@ -1946,7 +2000,7 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                     for (int i = from; i < to; ++i) wanted.append(i);
                     if (raw.open(QIODevice::ReadOnly)) notes = AiPdfVectorExtractor::readPageNotes(raw.readAll(), wanted);
                 }
-                QStringList textLimits;
+                QStringList textLimits = preflight.warnings;
                 const int startIdx = qBound(0, startPage1 - 1, qMax(0, totalPages - 1));
                 const int maxScanPages = maxPagesArg > 0 ? qBound(1, maxPagesArg, 20) : 10;
                 const int endIdx = (maxPagesArg > 0)
@@ -2219,13 +2273,17 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
     tf.close();
     cleanup();
 
-    if (looksLikeBinaryData(rawBytes)) {
+    const bool utf16 = rawBytes.startsWith("\xFF\xFE") || rawBytes.startsWith("\xFE\xFF");
+    if (!utf16 && looksLikeBinaryData(rawBytes)) {
         return makeError(QString("Файл .%1 содержит бинарные данные и не может быть прочитан как текст.").arg(origExt));
     }
 
     // Auto-detect UTF-8 vs Windows-1251 (CP1251 is very common for Russian .csv, .lsp, .scr, .bat files)
     QString text;
-    if (rawBytes.startsWith("\xEF\xBB\xBF")) {
+    if (utf16) {
+        QStringDecoder decoder(QStringDecoder::Utf16); // the byte order mark gives the order
+        text = decoder.decode(rawBytes);
+    } else if (rawBytes.startsWith("\xEF\xBB\xBF")) {
         text = QString::fromUtf8(rawBytes.mid(3));
     } else {
         const QString utf8Candidate = QString::fromUtf8(rawBytes);
@@ -2260,6 +2318,11 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
         {"truncated", truncated},
         {"text", slice}
     };
+    static const QSet<QString> kStepText{"ifc", "step", "stp"};
+    if (rawBytes.isEmpty()) return makeError(QStringLiteral("Файл «%1» пуст (0 байт).").arg(docTitle));
+    if (kStepText.contains(effectiveExt) && !rawBytes.right(4096).contains("END-ISO-10303-21")) {
+        out.insert("warnings", QJsonArray{QStringLiteral("Файл обрывается: в конце нет отметки END-ISO-10303-21, часть модели отсутствует.")});
+    }
     if (truncated) out.insert("next_offset", offsetChars + slice.size());
     return makeOk(out);
 }
@@ -2341,15 +2404,24 @@ QJsonObject AiCadOfficeEngine::inspectDocumentImages(const QJsonObject &args)
             return makeError(QString("Не удалось загрузить %1.dll для рендера страниц PDF.").arg(pdfDllName));
         }
 
-        QPdfDocument pdf;
-        if (pdf.load(filePath) != QPdfDocument::Error::None) {
+        const AiPdfPreflight preflight = AiPdfPreflight::check(filePath);
+        if (!preflight.fatal.isEmpty()) {
             cleanup();
-            return makeError("Не удалось открыть PDF-документ для рендера страниц.");
+            return makeError(preflight.fatal);
+        }
+        QPdfDocument pdf;
+        const auto pdfStatus = pdf.load(filePath);
+        if (pdfStatus != QPdfDocument::Error::None) {
+            cleanup();
+            return makeError(pdfStatus == QPdfDocument::Error::IncorrectPassword || pdfStatus == QPdfDocument::Error::UnsupportedSecurityScheme
+                ? QStringLiteral("PDF защищён паролем: страницы не показаны. Снимите защиту и повторите.")
+                : QStringLiteral("PDF не открывается: файл повреждён или это не PDF. Страницы не показаны."));
         }
 
         totalPages = pdf.pageCount();
         const int startIdx = qBound(0, startPage1 - 1, qMax(0, totalPages - 1));
         const int endIdx = qMin(totalPages - 1, startIdx + maxPages - 1);
+        QStringList unreadPages;
 
         for (int i = startIdx; i <= endIdx; ++i) {
             if (AiToolCancellation::isCancelled()) {
@@ -2358,7 +2430,10 @@ QJsonObject AiCadOfficeEngine::inspectDocumentImages(const QJsonObject &args)
                 return makeError(QStringLiteral("Рендер / OCR страниц PDF остановлен пользователем."));
             }
             const QImage img = renderPdfPageImage(pdf, i, qMax(maxPx, runOcr ? 1900 : maxPx));
-            if (img.isNull()) continue;
+            if (img.isNull()) {
+                unreadPages << QString::number(i + 1);
+                continue;
+            }
 
             const QString dataUrl = encodeImageToJpegDataUrl(img, maxPx, 82);
             if (!dataUrl.isEmpty()) {
@@ -2409,6 +2484,9 @@ QJsonObject AiCadOfficeEngine::inspectDocumentImages(const QJsonObject &args)
             {"pages", pagesMeta}
         };
         if (hasMore) out.insert("next_page", endIdx + 2);
+        QStringList damaged = preflight.warnings;
+        if (!unreadPages.isEmpty()) damaged << QStringLiteral("Страницы PDF повреждены и не показаны: %1.").arg(unreadPages.join(QStringLiteral(", ")));
+        if (!damaged.isEmpty()) out.insert("warnings", QJsonArray::fromStringList(damaged));
         if (!ocrLangUsed.isEmpty()) out.insert("ocr_language", ocrLangUsed);
         if (!ocrErrLast.isEmpty()) out.insert("ocr_warning", ocrErrLast);
         if (!visionImages.isEmpty()) out.insert("_vision_images", visionImages);
@@ -2423,6 +2501,7 @@ QJsonObject AiCadOfficeEngine::inspectDocumentImages(const QJsonObject &args)
             cleanup();
             return makeError(readerErr);
         }
+        const QString cutOff = pictureCutOffWarning(filePath);
         const int imgCount = qMax(1, reader.imageCount());
         totalPages = imgCount;
         const int startIdx = qBound(0, startPage1 - 1, imgCount - 1);
@@ -2485,6 +2564,7 @@ QJsonObject AiCadOfficeEngine::inspectDocumentImages(const QJsonObject &args)
             {"pages", pagesMeta}
         };
         if (hasMore) out.insert("next_page", endIdx + 2);
+        if (!cutOff.isEmpty()) out.insert("warnings", QJsonArray{cutOff});
         if (!ocrLangUsed.isEmpty()) out.insert("ocr_language", ocrLangUsed);
         if (!ocrErrLast.isEmpty()) out.insert("ocr_warning", ocrErrLast);
         if (!visionImages.isEmpty()) out.insert("_vision_images", visionImages);
@@ -5594,7 +5674,7 @@ static void injectMediaAndRelsIntoWorkDir(const QString &workDir, const QList<Em
     if (QFileInfo::exists(relsPath)) {
         QFile rf(relsPath);
         if (rf.open(QIODevice::ReadOnly)) {
-            relsDom.setContent(&rf);
+            AiOoxmlPackage::setDomContent(relsDom, &rf);
             rf.close();
         }
     }
@@ -5625,7 +5705,7 @@ static void injectMediaAndRelsIntoWorkDir(const QString &workDir, const QList<Em
     {
         QFile cf(ctPath);
         if (cf.open(QIODevice::ReadOnly)) {
-            ctDom.setContent(&cf);
+            AiOoxmlPackage::setDomContent(ctDom, &cf);
             cf.close();
         }
     }
@@ -5670,7 +5750,7 @@ static void injectHyperlinksIntoWorkDir(const QString &workDir, const QList<Embe
     if (QFileInfo::exists(relsPath)) {
         QFile rf(relsPath);
         if (rf.open(QIODevice::ReadOnly)) {
-            relsDom.setContent(&rf);
+            AiOoxmlPackage::setDomContent(relsDom, &rf);
             rf.close();
         }
     }
@@ -5704,7 +5784,7 @@ QString wordMainPart(const QString &workDir)
 {
     QFile f(workDir + QStringLiteral("/_rels/.rels"));
     QDomDocument d;
-    if (f.open(QIODevice::ReadOnly) && d.setContent(&f)) {
+    if (f.open(QIODevice::ReadOnly) && AiOoxmlPackage::setDomContent(d, &f)) {
         for (QDomElement r = d.documentElement().firstChildElement(); !r.isNull(); r = r.nextSiblingElement()) {
             if (r.attribute(QStringLiteral("Type")).endsWith(QLatin1String("/officeDocument"))) return QDir::cleanPath(QStringLiteral("/") + r.attribute(QStringLiteral("Target"))).mid(1);
         }
@@ -5723,7 +5803,7 @@ bool renameWordMainPart(const QString &workDir, const QString &from, const QStri
     auto patch = [&](const QString &file, const char *attr) {
         QFile f(workDir + file);
         QDomDocument d;
-        if (!f.open(QIODevice::ReadOnly) || !d.setContent(&f)) return;
+        if (!f.open(QIODevice::ReadOnly) || !AiOoxmlPackage::setDomContent(d, &f)) return;
         f.close();
         for (QDomElement e = d.documentElement().firstChildElement(); !e.isNull(); e = e.nextSiblingElement()) {
             const QString v = e.attribute(QString::fromLatin1(attr));
@@ -5742,7 +5822,7 @@ QStringList wordTextParts(const QString &workDir)
     QStringList out;
     QFile f(workDir + QStringLiteral("/word/_rels/document.xml.rels"));
     QDomDocument d;
-    if (f.open(QIODevice::ReadOnly) && d.setContent(&f)) {
+    if (f.open(QIODevice::ReadOnly) && AiOoxmlPackage::setDomContent(d, &f)) {
         for (QDomElement r = d.documentElement().firstChildElement(); !r.isNull(); r = r.nextSiblingElement()) {
             const QString type = r.attribute(QStringLiteral("Type")).section(QLatin1Char('/'), -1);
             if (type != QLatin1String("header") && type != QLatin1String("footer") && type != QLatin1String("footnotes") && type != QLatin1String("endnotes")) continue;
@@ -6052,9 +6132,10 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
         if (!f.open(QIODevice::ReadOnly)) continue;
         QDomDocument dom;
         // CRITICAL: PreserveSpacingOnlyNodes keeps <w:t xml:space="preserve"> </w:t> single-space runs intact!
-        if (!AiOoxmlPackage::setDomContentPreserveSpaces(dom, &f)) {
-            f.close();
-            continue;
+        QString why;
+        if (!AiOoxmlPackage::setDomContentPreserveSpaces(dom, &f, &why)) {
+            cleanupTemps();
+            return makeError(QStringLiteral("Файл не изменён: часть документа Word (%1) повреждена и не читается: %2.").arg(relXml, why));
         }
         f.close();
         const QByteArray before = dom.toByteArray(-1);

@@ -741,7 +741,7 @@ AiWordTable parseTableElement(const QDomElement &tblEl,
                 bool ok = false;
                 const int spanVal = attrByLocal(gs, QStringLiteral("val")).toInt(&ok);
                 if (ok && spanVal > 1) {
-                    cell.gridSpan = spanVal;
+                    cell.gridSpan = qMin(spanVal, 1024); // Word itself allows 63
                     tbl.hasMergedCells = true;
                 }
             }
@@ -1377,8 +1377,9 @@ bool AiWordDocumentModel::loadFromPackage(const AiOoxmlPackage &pkg,
     // 2. Parse main document part
     {
         QDomDocument dom;
-        if (!AiOoxmlPackage::setDomContentPreserveSpaces(dom, pkg.partBytes(mainPart))) {
-            const QString msg = QStringLiteral("Не удалось разобрать XML-структуру '%1'.").arg(mainPart);
+        QString why;
+        if (!AiOoxmlPackage::setDomContentPreserveSpaces(dom, pkg.partBytes(mainPart), &why)) {
+            const QString msg = QStringLiteral("Не удалось разобрать XML-структуру '%1': %2.").arg(mainPart, why);
             outModel.parseErrors.append(msg);
             if (errOut) *errOut = msg;
             return false;
@@ -1507,7 +1508,7 @@ bool AiWordDocumentModel::loadFromPackage(const AiOoxmlPackage &pkg,
     // 6. Parse docProps/custom.xml
     if (pkg.hasPart(QStringLiteral("docProps/custom.xml"))) {
         QDomDocument pdom;
-        if (pdom.setContent(pkg.partBytes(QStringLiteral("docProps/custom.xml")))) {
+        if (AiOoxmlPackage::setDomContent(pdom, pkg.partBytes(QStringLiteral("docProps/custom.xml")))) {
             for (const QDomElement &pe : directChildrenByLocal(pdom.documentElement(), QStringLiteral("property"))) {
                 const QString name = attrByLocal(pe, QStringLiteral("name")).trimmed();
                 if (!name.isEmpty()) {

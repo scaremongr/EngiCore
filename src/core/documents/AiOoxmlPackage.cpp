@@ -857,12 +857,62 @@ bool buildDomPreservingSpacesQt64(QXmlStreamReader &reader,
 } // namespace
 #endif
 
+namespace {
+
+// A document tree takes about 0.5 KB per element, and code that walks it calls itself once per level.
+constexpr qint64 kMaxXmlElements = 5'000'000;
+constexpr int kMaxXmlDepth = 512;
+
+/// Reads the part once without building a tree and refuses what must not become one. The DTD is forbidden in Office packages
+/// (ECMA-376, part 2, 8.1.4), and its entities would vanish from the text without a trace.
+bool xmlIsSafe(const QByteArray &xml, QString *errorMsgOut, int *errorLineOut, int *errorColOut)
+{
+    QXmlStreamReader r(xml);
+    r.setNamespaceProcessing(false);
+    qint64 elements = 0;
+    int depth = 0;
+    QString why;
+    while (!r.atEnd() && why.isEmpty()) {
+        switch (r.readNext()) {
+        case QXmlStreamReader::StartElement:
+            if (++depth > kMaxXmlDepth) why = QStringLiteral("вложенность элементов больше %1 уровней").arg(kMaxXmlDepth);
+            if (++elements > kMaxXmlElements) why = QStringLiteral("в части документа больше %1 элементов, это сверх предела программы").arg(kMaxXmlElements);
+            if ((elements & 0xffff) == 0 && AiToolCancellation::isCancelled()) why = QStringLiteral("чтение остановлено пользователем");
+            break;
+        case QXmlStreamReader::EndElement: --depth; break;
+        case QXmlStreamReader::DTD: why = QStringLiteral("часть содержит объявление DTD, в файлах Office оно запрещено"); break;
+        default: break;
+        }
+    }
+    if (why.isEmpty()) return true; // syntax errors are reported by the tree builder
+    if (errorMsgOut) *errorMsgOut = why;
+    if (errorLineOut) *errorLineOut = int(r.lineNumber());
+    if (errorColOut) *errorColOut = int(r.columnNumber());
+    return false;
+}
+
+} // namespace
+
+bool AiOoxmlPackage::setDomContent(QDomDocument &dom, const QByteArray &xmlBytes, QString *errorMsgOut)
+{
+    if (!xmlIsSafe(xmlBytes, errorMsgOut, nullptr, nullptr)) return false;
+    const bool ok = static_cast<bool>(dom.setContent(xmlBytes));
+    if (!ok && errorMsgOut) *errorMsgOut = QStringLiteral("ошибка в тексте XML");
+    return ok;
+}
+
+bool AiOoxmlPackage::setDomContent(QDomDocument &dom, QIODevice *device, QString *errorMsgOut)
+{
+    return device && setDomContent(dom, device->readAll(), errorMsgOut);
+}
+
 bool AiOoxmlPackage::setDomContentPreserveSpaces(QDomDocument &dom,
                                                  const QByteArray &xmlBytes,
                                                  QString *errorMsgOut,
                                                  int *errorLineOut,
                                                  int *errorColOut)
 {
+    if (!xmlIsSafe(xmlBytes, errorMsgOut, errorLineOut, errorColOut)) return false;
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
     const auto res = dom.setContent(xmlBytes, QDomDocument::ParseOption::PreserveSpacingOnlyNodes);
     if (!res) {
@@ -898,18 +948,5 @@ bool AiOoxmlPackage::setDomContentPreserveSpaces(QDomDocument &dom,
         if (errorMsgOut) *errorMsgOut = QStringLiteral("Null XML device.");
         return false;
     }
-#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
-    const auto res = dom.setContent(device, QDomDocument::ParseOption::PreserveSpacingOnlyNodes);
-    if (!res) {
-        if (errorMsgOut) *errorMsgOut = res.errorMessage;
-        if (errorLineOut) *errorLineOut = res.errorLine;
-        if (errorColOut) *errorColOut = res.errorColumn;
-        return false;
-    }
-    return true;
-#else
-    QXmlStreamReader reader(device);
-    reader.setNamespaceProcessing(false);
-    return buildDomPreservingSpacesQt64(reader, dom, errorMsgOut, errorLineOut, errorColOut);
-#endif
+    return setDomContentPreserveSpaces(dom, device->readAll(), errorMsgOut, errorLineOut, errorColOut);
 }

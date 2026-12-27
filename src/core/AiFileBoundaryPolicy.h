@@ -3,6 +3,7 @@
 
 #include "AiCore_global.h"
 
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QList>
 #include <QString>
@@ -161,6 +162,10 @@ public:
                                             const AiFileBoundaryContext &boundary,
                                             const QStringList &extraAllowedReadRoots = QStringList());
 
+    /// Error text when an input file cannot be read at all: a folder in place of a file, no permission, taken by another
+    /// program, or larger than any real file of its kind. Empty when the file is readable or does not exist.
+    static QString inputFileError(const QString &path);
+
     /// Injects caller-owned boundary metadata into `effectiveArgs` for downstream engines and child processes.
     static void injectBoundaryContextArgs(QJsonObject &effectiveArgs,
                                           const AiFileBoundaryContext &boundary,
@@ -187,6 +192,14 @@ public:
     static QString createBackupCopy(const QString &existingPath,
                                     const QString &backupDir,
                                     QString *errOut = nullptr);
+
+    /// Copies a file of the program that cannot be read to `<name>.damaged-<time>` next to it, so that the next save does not
+    /// destroy the only copy of the user's data. Returns the path of the copy, or an empty string.
+    static QString keepDamagedCopy(const QString &path);
+
+    /// Reads a JSON file of the program. False when it exists but is not readable: a copy is kept and `errOut` names it.
+    /// A missing or empty file gives true and a null document.
+    static bool readStateJson(const QString &path, QJsonDocument &out, QString *errOut = nullptr);
 };
 
 #endif // AIFILEBOUNDARYPOLICY_H
