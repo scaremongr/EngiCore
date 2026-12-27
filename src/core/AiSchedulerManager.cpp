@@ -127,17 +127,14 @@ bool AiSchedulerManager::load()
     mTasks.clear();
     mRunningTaskIds.clear();
 
-    QFile f(mStoragePath);
-    if (!f.exists()) {
+    mLoadError.clear();
+    QJsonDocument doc;
+    if (!AiFileBoundaryPolicy::readStateJson(mStoragePath, doc, &mLoadError)) {
+        qWarning("%s", qPrintable(mLoadError));
+        return false;
+    }
+    if (doc.isNull()) {
         return true;
-    }
-    if (!f.open(QIODevice::ReadOnly)) {
-        return false;
-    }
-    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
-    f.close();
-    if (!doc.isObject()) {
-        return false;
     }
 
     const QJsonArray arr = doc.object().value(QStringLiteral("schedules")).toArray();

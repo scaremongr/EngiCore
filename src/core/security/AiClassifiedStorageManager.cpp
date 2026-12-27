@@ -1,4 +1,5 @@
 #include "security/AiClassifiedStorageManager.h"
+#include "AiFileBoundaryPolicy.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -393,15 +394,8 @@ bool AiClassifiedStorageManager::createOrUpdateSession(const AiClassifiedSession
 
     const QString sDir = mRootDir + QStringLiteral("/sessions/") + sanitizeToken(normalized.sessionId);
     QDir().mkpath(sDir);
-    QFile f(sDir + QStringLiteral("/meta.json"));
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (errOut) {
-            *errOut = QStringLiteral("Failed to persist session metadata.");
-        }
-        return false;
-    }
-    f.write(QJsonDocument(normalized.toJson()).toJson(QJsonDocument::Compact));
-    return true;
+    return AiFileBoundaryPolicy::writeFileAtomic(sDir + QStringLiteral("/meta.json"),
+                                                 QJsonDocument(normalized.toJson()).toJson(QJsonDocument::Compact), errOut);
 }
 
 bool AiClassifiedStorageManager::loadSessionMetadata(const QString &sessionId, AiClassifiedSessionMetadata &metaOut) const
@@ -496,13 +490,17 @@ AiStorageOpResult AiClassifiedStorageManager::storeArtifact(const QString &sessi
 
     const QString outPath = artifactPath(sessionId, artifactClass, artifactId);
     QDir().mkpath(QFileInfo(outPath).absolutePath());
-    QFile f(outPath);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    if (QFileInfo::exists(outPath)) {
+        QByteArray old;
+        const QString state = readArtifact(sessionId, artifactClass, artifactId, old).decisionCode;
+        if (state == QLatin1String("corrupted_artifact_envelope") || state == QLatin1String("integrity_check_failed")) {
+            AiFileBoundaryPolicy::keepDamagedCopy(outPath);
+        }
+    }
+    if (!AiFileBoundaryPolicy::writeFileAtomic(outPath, diskBytes, &res.reason)) {
         res.decisionCode = QStringLiteral("storage_write_failed");
-        res.reason = QStringLiteral("Failed to write classified artifact.");
         return res;
     }
-    f.write(diskBytes);
     res.ok = true;
     res.storagePath = outPath;
     res.decisionCode = needEnc ? QStringLiteral("stored_encrypted") : QStringLiteral("stored_classified");

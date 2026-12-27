@@ -1,4 +1,5 @@
 #include "AiHostBridge.h"
+#include "AiFileBoundaryPolicy.h"
 #include "AiCoreSdk.h"
 #include "AiPrivacyShield.h"
 #include "AiSessionStore.h"
@@ -569,12 +570,8 @@ bool readLocalPromptsFile(QList<AiSharedPromptItem> &out, QString *errOut)
         }
         return true;
     }
-    if (!f.open(QIODevice::ReadOnly)) {
-        if (errOut) *errOut = f.errorString();
-        return false;
-    }
-    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
-    f.close();
+    QJsonDocument doc;
+    if (!AiFileBoundaryPolicy::readStateJson(path, doc, errOut)) return false;
     const QJsonArray arr = doc.isArray() ? doc.array() : doc.object().value(QStringLiteral("prompts")).toArray();
     for (const QJsonValue &v : arr) {
         const QJsonObject o = v.toObject();
@@ -620,14 +617,8 @@ bool writeLocalPromptsFile(const QList<AiSharedPromptItem> &items, QString *errO
             {QStringLiteral("updated_at"), it.updatedAt}
         });
     }
-    QFile f(localSharedPromptsJsonPath());
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (errOut) *errOut = f.errorString();
-        return false;
-    }
-    f.write(QJsonDocument(QJsonObject{{QStringLiteral("prompts"), arr}}).toJson(QJsonDocument::Indented));
-    f.close();
-    return true;
+    return AiFileBoundaryPolicy::writeFileAtomic(localSharedPromptsJsonPath(),
+                                                 QJsonDocument(QJsonObject{{QStringLiteral("prompts"), arr}}).toJson(QJsonDocument::Indented), errOut);
 }
 
 } // namespace

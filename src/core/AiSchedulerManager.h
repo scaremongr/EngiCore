@@ -29,6 +29,8 @@ public:
 
     static QString defaultStoragePath();
     QString storagePath() const { return mStoragePath; }
+    /// Why the saved tasks were not loaded, or an empty string. The damaged file is kept as a copy.
+    QString loadError() const { return mLoadError; }
 
     void start(int pollIntervalMs = 5000);
     void stop();
@@ -107,6 +109,7 @@ private:
     void fireTaskInternal(int idx, const QDateTime &fireTime, bool manualTrigger);
 
     QString mStoragePath;
+    QString mLoadError;
     QString mCheckpointDir;
     QList<AiScheduledTask> mTasks;
     QSet<QString> mRunningTaskIds;
