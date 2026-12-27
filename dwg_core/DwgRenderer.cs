@@ -3851,7 +3851,8 @@ namespace AiDwgCore
             return ring[0];
         }
 
-        private static List<XY> ExtractHatchPathPoints(Hatch.BoundaryPath bp)
+        /// <param name="arcSegments">Samples per curved edge; area measurement asks for more than drawing does.</param>
+        internal static List<XY> ExtractHatchPathPoints(Hatch.BoundaryPath bp, int arcSegments = 24)
         {
             var res = new List<XY>();
             bool hasComplexEdge = bp.Edges != null && bp.Edges.Any(e =>
@@ -3862,7 +3863,7 @@ namespace AiDwgCore
             {
                 try
                 {
-                    foreach (var p in bp.GetPoints(24))
+                    foreach (var p in bp.GetPoints(arcSegments))
                         res.Add(new XY(p.X, p.Y));
                     if (res.Count >= 3) return res;
                 }
@@ -3903,7 +3904,7 @@ namespace AiDwgCore
                             var v2 = plEdge.Vertices[(i + 1) % n];
                             if (Math.Abs(v1.Z) > 1e-6 && (plEdge.IsClosed || i < n - 1))
                             {
-                                var sub = GeometryMath2D.SampleBulgeSegment(new XY(v1.X, v1.Y), new XY(v2.X, v2.Y), v1.Z, 12);
+                                var sub = GeometryMath2D.SampleBulgeSegment(new XY(v1.X, v1.Y), new XY(v2.X, v2.Y), v1.Z, arcSegments / 2);
                                 for (int k = 0; k < sub.Count - 1; k++) AppendPt(sub[k]);
                             }
                             else
@@ -3923,7 +3924,7 @@ namespace AiDwgCore
                         double a0 = arcEdge.CounterClockWise ? arcEdge.StartAngle : (2.0 * Math.PI - arcEdge.StartAngle);
                         double a1 = arcEdge.CounterClockWise ? arcEdge.EndAngle : (2.0 * Math.PI - arcEdge.EndAngle);
                         var arcPts = GeometryMath2D.SampleArc(
-                            arcEdge.Center, arcEdge.Radius, a0, a1, arcEdge.CounterClockWise, 24);
+                            arcEdge.Center, arcEdge.Radius, a0, a1, arcEdge.CounterClockWise, arcSegments);
                         AppendChain(arcPts);
                     }
                     else if (edge is Hatch.BoundaryPath.Ellipse ellEdge)
@@ -3940,7 +3941,7 @@ namespace AiDwgCore
                             double sweep = ellEdge.CounterClockWise ? (a1 - a0) : (a0 - a1);
                             while (sweep <= 1e-6) sweep += 2.0 * Math.PI;
                             if (sweep > 2.0 * Math.PI + 1e-5) sweep = 2.0 * Math.PI;
-                            int segs = Math.Max(16, (int)Math.Ceiling(36.0 * sweep / (2.0 * Math.PI)));
+                            int segs = Math.Max(16, (int)Math.Ceiling(1.5 * arcSegments * sweep / (2.0 * Math.PI)));
                             var ellPts = new List<XY>(segs + 1);
                             for (int si = 0; si <= segs; si++)
                             {
@@ -3986,7 +3987,7 @@ namespace AiDwgCore
                             foreach (var fp in splEdge.FitPoints)
                                 tmpSpl.FitPoints.Add(new XYZ(fp.X, fp.Y, 0));
                         }
-                        var sampled = GeometryMath2D.SampleSpline(tmpSpl, 28);
+                        var sampled = GeometryMath2D.SampleSpline(tmpSpl, Math.Max(28, arcSegments));
                         if (sampled != null && sampled.Count >= 2)
                             AppendChain(sampled);
                     }

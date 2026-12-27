@@ -112,12 +112,7 @@ namespace AiDwgCore.Spatial
                     double a = Math.Sqrt(el.MajorAxisEndPoint.X * el.MajorAxisEndPoint.X + el.MajorAxisEndPoint.Y * el.MajorAxisEndPoint.Y);
                     return Math.PI * a * (a * el.RadiusRatio);
                 }
-                if (e is Hatch hatch && hatch.Paths != null)
-                {
-                    // Conservatively sum path bounds area when exact hatch boundary math isn't available.
-                    var bb = GeometryMath2D.ComputeEntityBounds(hatch, Xform2D.Identity);
-                    if (bb.IsValid) return bb.Width * bb.Height;
-                }
+                if (e is Hatch hatch) return BoqTakeoffEngine.ComputeHatchArea(hatch);
             }
             catch { }
             return 0;

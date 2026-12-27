@@ -52,6 +52,8 @@ namespace AiDwgCore.Tests
                     throw new InvalidOperationException("SELF-TEST FAILED: " + message);
             }
 
+            Stabilization101Tests.Run(dir, Assert);
+            passed.Add("v101_diff_takeoff_package_regressions");
             GeometryBatchTests.Run(dir, Assert);
             passed.Add("cad01_geometry_batch_preflight");
             GeometryEditTests.CheckContourSafety(dir, Assert);
