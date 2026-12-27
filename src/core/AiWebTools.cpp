@@ -49,7 +49,8 @@ bool gHasActiveLlmProfile = false;
 QMutex gHttpOverrideMutex;
 AiWebTools::WebHttpTransportOverrideFn gHttpOverride;
 
-bool isPrivateOrReservedIp(const QHostAddress &addr)
+/// `resolvedName`: the address came from DNS. Some VPN clients answer every public name from 198.18.0.0/15.
+bool isPrivateOrReservedIp(const QHostAddress &addr, bool resolvedName = false)
 {
     if (addr.isNull()) return true;
     if (addr.isLoopback() || addr.isLinkLocal() || addr.isMulticast() || addr.isBroadcast() || addr.isNull()) {
@@ -68,6 +69,9 @@ bool isPrivateOrReservedIp(const QHostAddress &addr)
         if (b0 == 192 && b1 == 168) return true;                // 192.168.0.0/16 (RFC1918)
         if (b0 == 100 && (b1 >= 64 && b1 <= 127)) return true;  // 100.64.0.0/10 (CGNAT)
         if (b0 >= 224) return true;                             // multicast / reserved
+        const quint32 net24 = ip >> 8;
+        if (net24 == 0xC00000 || net24 == 0xC00002 || net24 == 0xC63364 || net24 == 0xCB0071) return true; // RFC 6890
+        if (!resolvedName && b0 == 198 && (b1 & 0xFE) == 18) return true; // 198.18.0.0/15
         return false;
     }
 
@@ -84,6 +88,21 @@ bool isPrivateOrReservedIp(const QHostAddress &addr)
         const quint32 mapped = addr.toIPv4Address(&okV4);
         if (okV4) return isPrivateOrReservedIp(QHostAddress(mapped));
         // Unique local fc00::/7 or link-local fe80::/10
+        const auto v4At = [&ip6](int i) {
+            return QHostAddress((quint32(ip6[i]) << 24) | (quint32(ip6[i + 1]) << 16) | (quint32(ip6[i + 2]) << 8) | ip6[i + 3]);
+        };
+        const auto zeros = [&ip6](int from, int to) {
+            for (int i = from; i < to; ++i) if (ip6[i] != 0) return false;
+            return true;
+        };
+        if (zeros(0, 12)) return true;                                                     // ::a.b.c.d (deprecated)
+        if (ip6[0] == 0 && ip6[1] == 0x64 && ip6[2] == 0xFF && ip6[3] == 0x9B) {           // NAT64
+            return !zeros(4, 12) || isPrivateOrReservedIp(v4At(12));
+        }
+        if (ip6[0] == 0x20 && ip6[1] == 0x02) return isPrivateOrReservedIp(v4At(2));       // 6to4
+        if (ip6[0] == 0x20 && ip6[1] == 0x01 && ip6[2] == 0x0D && ip6[3] == 0xB8) return true; // documentation
+        if (ip6[0] == 0x20 && ip6[1] == 0x01 && ip6[2] == 0 && ip6[3] == 0) return true;   // Teredo
+        if (ip6[0] == 0xFE && (ip6[1] & 0xC0) == 0xC0) return true;                        // site-local
         if ((ip6[0] & 0xFE) == 0xFC) return true;
         if (ip6[0] == 0xFE && (ip6[1] & 0xC0) == 0x80) return true;
         return false;
@@ -661,7 +680,8 @@ bool AiWebTools::validatePublicUrl(const QString &rawUrl,
         if (errOut) *errOut = QStringLiteral("Разрешены только протоколы http:// и https:// (получено: %1).").arg(scheme);
         return false;
     }
-    const QString host = u.host().trimmed().toLower();
+    QString host = u.host().trimmed().toLower();
+    while (host.endsWith(QLatin1Char('.'))) host.chop(1); // "localhost." is the same host
     if (host.isEmpty()) {
         if (errOut) *errOut = QStringLiteral("URL не содержит имени хоста.");
         return false;
@@ -679,6 +699,7 @@ bool AiWebTools::validatePublicUrl(const QString &rawUrl,
         host.endsWith(QStringLiteral(".corp")) ||
         host.endsWith(QStringLiteral(".lan")) ||
         host.endsWith(QStringLiteral(".home")) ||
+        host.endsWith(QStringLiteral(".home.arpa")) ||
         host == QStringLiteral("metadata.google.internal") ||
         (!isIp && !host.contains(QLatin1Char('.')))) {
         if (errOut) *errOut = QStringLiteral("Доступ к локальным/внутренним хостам запрещён (%1).").arg(host);
@@ -695,7 +716,7 @@ bool AiWebTools::validatePublicUrl(const QString &rawUrl,
         const QHostInfo hi = QHostInfo::fromName(host);
         if (hi.error() == QHostInfo::NoError && !hi.addresses().isEmpty()) {
             for (const QHostAddress &addr : hi.addresses()) {
-                if (isPrivateOrReservedIp(addr)) {
+                if (isPrivateOrReservedIp(addr, true)) {
                     if (errOut) {
                         *errOut = QStringLiteral("Домен «%1» разрешается во внутренний IP (%2) — заблокировано защитой SSRF.")
                                       .arg(host, addr.toString());

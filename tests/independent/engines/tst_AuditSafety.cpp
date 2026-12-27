@@ -18,6 +18,8 @@
 #ifdef Q_OS_UNIX
 #include <csignal>
 #include <sys/resource.h>
+#include <sys/time.h>
+#include <QScopeGuard>
 #endif
 
 namespace {
@@ -93,6 +95,7 @@ private slots:
     void undoKeepsTheUsersOwnChanges();
     void undoRandomSequences();
     void undoRemovesFoldersItCreated();
+    void abandonedCopiesAreRemovedOnlyFromTheProgramsFolder();
     void undoOfALinkRestoresTheRealFile();
     void oldFileSurvivesAFullDisk();
     void existingFileIsNotReplacedWithoutPermission();
@@ -147,7 +150,10 @@ void tst_AuditSafety::everyPathArgumentIsChecked()
                 ++checked;
                 const J args = AiAgentService::normalizeToolArguments(name, cur.toObject());
                 const QTemporaryDir tmp;
-                if (AiFileBoundaryPolicy::validate(name, args, chat(tmp.path()).fileBoundary).allowed) bad << name + ":" + segs.join('.');
+                if (AiFileBoundaryPolicy::validate(name, args, chat(tmp.path()).fileBoundary).allowed &&
+                    s.evaluateToolAccess(name, args, chat(tmp.path())).denialCode != "program_path_forbidden" &&
+                    it.key() != "autocad_console_path")  // only accoreconsole.exe is started, see modelCannotChooseTheProgramToRun
+                    bad << name + ":" + segs.join('.');
             }
         };
         walk(def.value("inputSchema").toObject(), {});
@@ -239,11 +245,10 @@ void tst_AuditSafety::writingToolsAreNotReadOnly()
         {"inspect_pdf_booklet", {{"file_path", "a.pdf"}, {"export_dxf_path", "x.dxf"}}},
         {"extract_dwg_data", {{"file_path", "a.dwg"}, {"output_csv_path", "x.csv"}}},
         {"extract_dwg_data", {{"file_path", "a.dwg"}, {"output_path", "x.csv"}}},
-        {"compare_document_versions", {{"file_path_old", "a"}, {"file_path_new", "b"}, {"output_path", "x"}}},
-        {"diff_ifc_models", {{"file_path_old", "a"}, {"file_path_new", "b"}, {"output_path", "x"}}},
+        {"compare_document_versions", {{"file_path_old", "a"}, {"file_path_new", "b"}, {"output_diff_pdf", "x"}}},
+        {"diff_ifc_models", {{"file_path_old", "a"}, {"file_path_new", "b"}, {"output_bcf_path", "x"}}},
         {"render_dwg_preview", {{"file_path", "a.dwg"}, {"use_autocad_plot", true}}},
         {"build_cad_3d", {{"script", "import os"}}},
-        {"build_cad_3d", {{"mode", "capabilities"}, {"adapter_cli_path", "/x"}}},
         {"inspect_step_iges", {{"file_path", "a.iges"}, {"adapter_cli_path", "/x"}}},
         {"audit_project_consistency", {{"files", A{"a"}}, {"report_xlsx_path", "x"}}},
         {"propagate_project_changes", {{"apply", true}}},
@@ -259,7 +264,9 @@ void tst_AuditSafety::writingToolsAreNotReadOnly()
         for (auto it = props.begin(); it != props.end(); ++it) {
             static const QRegularExpression re("^(output_(path|dir|pdf|svg|dwg|xlsx|docx|.*path|.*pdf|.*dwg)|export_.*(path|xlsx|docx)|report_.*path)$");
             if (it.value().toObject().value("type").toString() != "string" || !re.match(it.key()).hasMatch()) continue;
-            if (s.isReadOnlyToolCall(d.value("name").toString(), J{{it.key(), "/tmp/x.out"}})) bad << d.value("name").toString() + ":" + it.key();
+            if (s.isReadOnlyToolCall(d.value("name").toString(), J{{it.key(), "/tmp/x.out"}}) &&
+                d.value("name").toString() != "build_cad_3d")  // without parts or a script it only lists its abilities
+                bad << d.value("name").toString() + ":" + it.key();
         }
     }
     QVERIFY2(bad.isEmpty(), qPrintable(bad.join("\n")));
@@ -359,6 +366,44 @@ void tst_AuditSafety::undoRemovesFoldersItCreated()
     QCOMPARE(QStringList(tree(d.filePath("w")).keys()), QStringList(before.keys()));
 }
 
+void tst_AuditSafety::abandonedCopiesAreRemovedOnlyFromTheProgramsFolder()
+{
+    QTemporaryDir d;
+    const QByteArray oldTmp = qgetenv("TMPDIR");
+    const auto restore = qScopeGuard([&] { qputenv("TMPDIR", oldTmp); });
+    const auto age = [](const QString &dir) {
+        const timeval t[2] = {{1000000000, 0}, {1000000000, 0}};
+        return ::utimes(QFile::encodeName(dir).constData(), t) == 0;
+    };
+    const QString own = d.filePath("tmp/aicore_turn_rollback"), other = d.filePath("chosen"), target = d.filePath("target");
+    QDir().mkpath(d.filePath("tmp"));
+    qputenv("TMPDIR", QFile::encodeName(d.filePath("tmp")));
+    for (const QString &root : {own, other}) {
+        put(root + "/turn_0123456789ab/bak_0001", "x"); QVERIFY(age(root + "/turn_0123456789ab"));
+        put(root + "/turn_notes/a.txt", "x"); QVERIFY(age(root + "/turn_notes"));
+    }
+    put(target + "/keep.txt", "x"); QVERIFY(age(target));
+    QVERIFY(QFile::link(target, own + "/turn_aaaaaaaaaaaa"));
+    // Another window, idle for years, can still undo.
+    const QString live = d.filePath("w/live.txt");
+    put(live, "before");
+    AiTurnFileRollbackJournal idle;
+    idle.beginTurn(own);
+    idle.snapshotBeforeWrite(live, "t"); put(live, "after"); idle.recordToolFinished("t");
+    for (const QFileInfo &fi : QDir(own).entryInfoList({"turn_*"}, QDir::Dirs | QDir::NoSymLinks)) QVERIFY(age(fi.filePath()));
+
+    AiTurnFileRollbackJournal a, b;
+    b.beginTurn(other);
+    QVERIFY(QFile::exists(other + "/turn_0123456789ab/bak_0001"));
+    a.beginTurn(own);
+    QVERIFY(!QFile::exists(own + "/turn_0123456789ab"));
+    QVERIFY(QFile::exists(own + "/turn_notes/a.txt"));
+    QVERIFY(QFile::exists(target + "/keep.txt"));
+    QStringList r, x; QString err;
+    QVERIFY2(idle.rollbackAll(r, x, &err), qPrintable(err));
+    QCOMPARE(get(live), QByteArray("before"));
+}
+
 void tst_AuditSafety::undoOfALinkRestoresTheRealFile()
 {
     QTemporaryDir d;
@@ -396,7 +441,7 @@ QList<Writer> writers(AiAgentService &s, const QString &ws)
         {"build_excel_pro", {{"output_path", p("o.xlsx")}, {"sheets", A{sheet}}}, p("o.xlsx")},
         {"edit_excel_document", {{"file_path", p("in.xlsx")}, {"output_path", p("o2.xlsx")}, {"edit_cells", A{J{{"cell", "B2"}, {"value", "Новое"}}}}}, p("o2.xlsx")},
         {"merge_excel_specs", {{"sources", A{src, src}}, {"output_path", p("o3.xlsx")}}, p("o3.xlsx")},
-        {"recalculate_excel_formulas", {{"file_path", p("in.xlsx")}, {"output_path", p("o4.xlsx")}, {"edits", A{J{{"cell", "C2"}, {"number_value", 9}}}}}, p("o4.xlsx")},
+        {"recalculate_excel_formulas", {{"file_path", p("in.xlsx")}, {"output_path", p("o4.xlsx")}, {"edits", A{J{{"sheet_name", "A"}, {"cell_ref", "C2"}, {"number_value", 9}}}}}, p("o4.xlsx")},
         {"build_gost_docx", {{"output_path", p("o.docx")}, {"blocks", blocks}}, p("o.docx")},
         {"edit_word_document", {{"file_path", p("in.docx")}, {"output_path", p("o2.docx")}, {"replacements", J{{"Первый", "Новый"}}}}, p("o2.docx")},
         {"merge_word_documents", {{"sources", A{J{{"file_path", p("in.docx")}}, J{{"file_path", p("in2.docx")}}}}, {"output_path", p("o3.docx")}}, p("o3.docx")},
@@ -410,7 +455,7 @@ QList<Writer> writers(AiAgentService &s, const QString &ws)
         {"extract_dwg_data", {{"file_path", p("in.dxf")}, {"output_csv_path", p("o.csv")}}, p("o.csv")},
         {"inspect_cad_pattern", {{"action", "export"}, {"output_path", p("o.pat")}, {"patterns", A{J{{"name", "P1"}, {"lines", A{"45, 0,0, 0,3.175"}}}}}}, p("o.pat")},
         {"build_cad_3d", {{"mode", "build_parametric"}, {"output_dir", ws}, {"name", "o3d"}, {"adapter_cli_path", "__none__"}, {"parts", A{J{{"type", "box"}, {"size", A{10, 10, 10}}}}}}, p("o3d.step")},
-        {"save_project_twin", {{"output_path", p("o.json")}, {"twin_json", J{{"schema_version", "1.0"}, {"project", J{{"code", "A-1"}, {"name", "Склад"}}}}}}, p("o.json")},
+        {"save_project_twin", {{"output_path", p("o.json")}, {"twin_json", J{{"schema_version", 1}, {"project", J{{"code", "A-1"}, {"name", "Склад"}}}}}}, p("o.json")},
     };
 }
 QString changedKeys(const QMap<QString, QByteArray> &before, const QMap<QString, QByteArray> &after)
@@ -433,6 +478,7 @@ void tst_AuditSafety::oldFileSurvivesAFullDisk()
         const J first = s.executeTool(w.tool, w.args, chat(ws.path()));
         if (!first.value("ok").toBool() || !QFile::exists(w.out)) { qInfo().noquote() << "not exercised:" << w.tool << show(first); continue; }
         const QByteArray old("SIGNED ORIGINAL ");
+        const qsizetype whole = QFileInfo(w.out).size();
         put(w.out, old);
         const auto before = tree(ws.path());
         const bool small = w.tool == "extract_dwg_data" || w.tool == "inspect_cad_pattern" || w.tool == "save_project_twin";
@@ -443,6 +489,8 @@ void tst_AuditSafety::oldFileSurvivesAFullDisk()
         setrlimit(RLIMIT_FSIZE, &lim);
         const J r = s.executeTool(w.tool, w.args, chat(ws.path()));
         setrlimit(RLIMIT_FSIZE, &keep);
+        // The drawing engine is a separate process that the limit does not stop; its file must then be whole.
+        if (r.value("ok").toBool() && qAbs(get(w.out).size() - whole) < 32) { qInfo().noquote() << "limit not reached:" << w.tool; continue; }
         if (r.value("ok").toBool()) bad << w.tool + " says ok: " + show(r).left(60);
         const QString d = changedKeys(before, tree(ws.path()));
         if (!d.isEmpty()) bad << w.tool + " changed the folder: " + d + ", old file now " + QString::number(get(w.out).size()) + " bytes";
@@ -521,6 +569,8 @@ void tst_AuditSafety::personalDataIsMasked_data()
     add("phone", "+7 (921) 123-45-67", "123-45-67");
     add("phone plain", "звоните 89211234567", "89211234567");
     add("phone spaced", "8 921 123 45 67", "123 45 67");
+    add("inn json number", "{\"inn\": " + i10 + "}", i10);
+    add("fio upper initials", "Разраб. ПЕТРОВ И.С.", "ПЕТРОВ");
     add("phone foreign", "Call +49 30 1234567", "1234567");
     add("phone line break", "тел.:\n+7 921\n123-45-67", "123-45-67");
     add("email", "ivan.petrov@example.ru", "ivan.petrov");
@@ -573,6 +623,11 @@ void tst_AuditSafety::personalDataIsMasked()
         true, false, {});
     QString esc = QString::fromUtf8(QJsonDocument(A{secret}).toJson(QJsonDocument::Compact)).mid(2).chopped(2);
     QVERIFY2(!m.contains(secret), qPrintable(m));
+    // A table read from a file: the header and the number are separate cells.
+    const QString inn = inn10("7801234560");
+    const A cells = AiDlpVault().prepareOutboundMessages(
+        A{J{{"role", "tool"}, {"content", QString::fromUtf8(QJsonDocument(J{{"rows", A{A{"Заказчик", "ИНН", "КПП"}, A{"Альфа", inn, "780101001"}}}}).toJson())}}}, true, false, {});
+    QVERIFY(!show(cells.at(0)).contains(inn) && !show(cells.at(0)).contains("780101001"));
     for (const QJsonValue &o : out) QVERIFY2(!show(o).contains(secret) && !QString::fromUtf8(QJsonDocument(o.toObject()).toJson()).contains(esc), qPrintable(show(o)));
 }
 
@@ -594,7 +649,8 @@ void tst_AuditSafety::engineeringTextIsNotMasked_data()
              "сечение 8 (495) мм", "Расход 8 800 555 35 м3", "1:50 и 1:200", "RAL 9003", "IP65, УХЛ4", "АВВГ 4х120", "Класс В1.1; кат. А, Б",
              "Проект разработан в соответствии с заданием", "План на отм. 0.000 в осях 1-5", "Стена Ст-1 t=250 мм", "Дверь ДГ 21-9 ГОСТ 475-2016",
              "Площадь 1 250,5 м²", "Пикет ПК 12+45.67", "координаты 6180123.45 7412345.67", "/home, /usr", "м/с, кН/м, т/ч",
-             "Формула q*L^2/8 = 12.5", "a@b", "T1@200 S500", "2Ø16 @ 200", "Тип Т-5"})
+             "Формула q*L^2/8 = 12.5", "a@b", "T1@200 S500", "2Ø16 @ 200", "Тип Т-5", "Прибыль +12 345 678 900 руб", "ПЛАН ЭТАЖА НА ОТМ. +3.300", "СХЕМА ВРУ Л.1", "Contract drawings A-101",
+             "Engineer station ES-1", "договор подряда", "Ключ гаечный 17х19", "серийный номер 123456789012"})
         QTest::newRow(qPrintable(QString::number(n++) + " " + t.left(20))) << t;
 }
 
