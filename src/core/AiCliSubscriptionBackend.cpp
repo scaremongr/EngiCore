@@ -13,6 +13,7 @@
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QUuid>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -1616,20 +1617,8 @@ QString AiCliSubscriptionBackend::buildPromptForCli(const QJsonArray &openAiMess
     }
 
     if (!openAiTools.isEmpty()) {
-        QStringList toolLines;
-        for (const QJsonValue &tv : openAiTools) {
-            const QString line = compactToolSchemaLine(tv.toObject());
-            if (!line.isEmpty()) toolLines.append(line);
-        }
         sections.append(QStringLiteral(
-            "### ДОСТУПНЫЕ ИНСТРУМЕНТЫ AICORE ###\n"
-            "НЕ используй встроенные shell/file-инструменты самого CLI (если они доступны). "
-            "Для работы с проектом, файлами, чертежами, Word/Excel/PDF используй ТОЛЬКО перечисленные ниже инструменты AiCore.\n"
-            "Чтобы вызвать инструмент, выведи строго блок вида:\n"
-            "<tool_call>{\"name\":\"tool_name\",\"arguments\":{\"param\":\"value\"}}</tool_call>\n"
-            "Можно вывести несколько блоков <tool_call>...</tool_call> подряд. "
-            "После вывода <tool_call> НЕ придумывай результат и немедленно завершай ответ — система передаст результат на следующем шаге.\n\n%1")
-                            .arg(toolLines.join(QLatin1Char('\n'))));
+            "НЕ используй встроенные shell/file-инструменты самого CLI (если они доступны).\n") + textToolProtocol(openAiTools));
     }
 
     if (!historyParts.isEmpty()) {
@@ -1647,13 +1636,36 @@ QString AiCliSubscriptionBackend::buildPromptForCli(const QJsonArray &openAiMess
     return sections.join(QStringLiteral("\n\n"));
 }
 
+QString AiCliSubscriptionBackend::textToolProtocol(const QJsonArray &openAiTools)
+{
+    QStringList toolLines;
+    for (const QJsonValue &tv : openAiTools) {
+        const QString line = compactToolSchemaLine(tv.toObject());
+        if (!line.isEmpty()) toolLines.append(line);
+    }
+    return QStringLiteral(
+        "### ДОСТУПНЫЕ ИНСТРУМЕНТЫ AICORE ###\n"
+        "Для работы с проектом, файлами, чертежами, Word/Excel/PDF используй ТОЛЬКО перечисленные ниже инструменты AiCore.\n"
+        "Чтобы вызвать инструмент, выведи строго блок вида:\n"
+        "<tool_call>{\"name\":\"tool_name\",\"arguments\":{\"param\":\"value\"}}</tool_call>\n"
+        "Можно вывести несколько блоков <tool_call>...</tool_call> подряд. "
+        "После вывода <tool_call> НЕ придумывай результат и немедленно завершай ответ — система передаст результат на следующем шаге.\n\n")
+        + toolLines.join(QLatin1Char('\n'));
+}
+
+int AiCliSubscriptionBackend::jsonObjectEnd(const QString &text, int pos)
+{
+    return ::jsonObjectEnd(text, pos);
+}
+
 QList<AiToolCall> AiCliSubscriptionBackend::extractToolCallsFromText(const QString &text, QString *cleanTextOut)
 {
     static const QString kOpen = QStringLiteral("<tool_call>");
     static const QString kClose = QStringLiteral("</tool_call>");
 
     QList<AiToolCall> calls;
-    auto nextId = [&calls]() { return QStringLiteral("cli_call_%1").arg(calls.size() + 1); };
+    // Unique in the whole conversation: a repeated id would pair a call with the result of an older one.
+    auto nextId = []() { return QStringLiteral("cli_call_") + QUuid::createUuid().toString(QUuid::Id128).left(12); };
     auto appendCall = [&](const QJsonObject &obj) {
         AiToolCall tc;
         tc.id = nextId();
@@ -1697,7 +1709,7 @@ QList<AiToolCall> AiCliSubscriptionBackend::extractToolCallsFromText(const QStri
         inner = inner.trimmed();
         int depth = 0;
         bool inString = false;
-        if (jsonObjectEnd(inner, 0, &depth, &inString) >= 0 || depth != 1 || inString || !inner.endsWith(QLatin1Char('}'))) {
+        if (::jsonObjectEnd(inner, 0, &depth, &inString) >= 0 || depth != 1 || inString || !inner.endsWith(QLatin1Char('}'))) {
             return false;
         }
         return parseCall(inner + QLatin1Char('}'), obj);

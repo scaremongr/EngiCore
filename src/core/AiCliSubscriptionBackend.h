@@ -119,6 +119,10 @@ public:
                                            int prevTurnPromptTokens);
     /// Finds <tool_call>{...}</tool_call> (also without the closing tag at the end of the text), ```tool_call
     /// fences and, when there is nothing else, ```json fences holding {"name", "arguments"}.
+    /// Text that lists the tools and explains how to call them with a <tool_call> block.
+    static QString textToolProtocol(const QJsonArray &openAiTools);
+    /// Position after the JSON object that starts at `pos`, or -1 when it is not closed.
+    static int jsonObjectEnd(const QString &text, int pos);
     static QList<AiToolCall> extractToolCallsFromText(const QString &text, QString *cleanTextOut = nullptr);
     static QString formatCliError(AiProviderType type,
                                   const QString &exePath,

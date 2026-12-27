@@ -1754,6 +1754,8 @@ bool AiContextCompactor::isContextOverflowError(const QString &errorText)
            low.contains(QStringLiteral("maximum context length")) ||
            low.contains(QStringLiteral("context length")) ||
            low.contains(QStringLiteral("context window")) ||
+           low.contains(QStringLiteral("context size")) ||      // llama.cpp
+           low.contains(QStringLiteral("input token count")) || // Gemini
            low.contains(QStringLiteral("prompt is too long")) ||
            low.contains(QStringLiteral("too many tokens")) ||
            low.contains(QStringLiteral("tokens exceed")) ||

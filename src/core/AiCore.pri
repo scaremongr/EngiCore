@@ -36,6 +36,7 @@ HEADERS += \
     $$PWD/artifacts/AiDraftTransaction.h \
     $$PWD/artifacts/AiWorkspaceOverlay.h \
     $$PWD/AiLlmClient.h \
+    $$PWD/AiMessageDialect.h \
     $$PWD/contracts/AiContractValidator.h \
     $$PWD/contracts/AiCoreContracts.h \
     $$PWD/documents/AiNativeOfficeRenderer.h \
@@ -156,6 +157,7 @@ SOURCES += \
     $$PWD/artifacts/AiDraftTransaction.cpp \
     $$PWD/artifacts/AiWorkspaceOverlay.cpp \
     $$PWD/AiLlmClient.cpp \
+    $$PWD/AiMessageDialect.cpp \
     $$PWD/contracts/AiContractValidator.cpp \
     $$PWD/contracts/AiCoreContracts.cpp \
     $$PWD/documents/AiNativeOfficeRenderer.cpp \

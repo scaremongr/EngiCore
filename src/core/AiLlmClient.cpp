@@ -1,6 +1,8 @@
 #include "AiLlmClient.h"
 #include "AiCliSubscriptionBackend.h"
+#include "AiContextCompactor.h"
 #include "AiHostBridge.h"
+#include "AiMessageDialect.h"
 #include "AiPrivacyShield.h"
 #include "AiWebTools.h"
 
@@ -172,6 +174,8 @@ struct AiLlmClient::ParameterAdaptation {
     QSet<QByteArray> signatures;      // hashes of thinking blocks the server refused
     QStringList applied;              // everything that changed the body, for telemetry
     int httpAttempts = 0;
+    bool chatDialect = false;         // chat completions: message format can be adapted too
+    std::function<QJsonObject()> bodyWithReasoning; // the same request with the reasoning of all earlier turns
 };
 
 /// One logical chat request; may take several HTTP requests when the answer is continued.
@@ -683,7 +687,12 @@ private:
         // Gemini and Ollama put index 0 on every parallel call: a named chunk with another id is a new call.
         const bool otherCall = found >= 0 && !name.isEmpty() && !id.isEmpty() &&
                                !mSlots.at(found).id.isEmpty() && mSlots.at(found).id != id;
-        if (found < 0 || otherCall) {
+        // Some servers send neither ids nor different indexes: arguments that are already complete end a call.
+        const QJsonValue newArgs = delta.value("function").toObject().value("arguments");
+        const bool nextCall = found >= 0 && !name.isEmpty() && id.isEmpty() && mSlots.at(found).id.isEmpty() &&
+                              QJsonDocument::fromJson(mSlots.at(found).args.toUtf8()).isObject() &&
+                              (name != mSlots.at(found).name || newArgs.isObject() || !newArgs.toString().isEmpty());
+        if (found < 0 || otherCall || nextCall) {
             mSlots.append(Slot());
             found = mSlots.size() - 1;
         }
@@ -746,6 +755,19 @@ QString reasoningOffEffort(AiProviderType provider, const QString &modelLow)
 // ---------------------------------------------------------------------------
 // Rejected request parameters
 // ---------------------------------------------------------------------------
+
+/// Defined next to the response parser.
+void readTextToolCalls(AiLlmResponse &res, const QJsonArray &tools);
+
+QString retiredModelHint(const AiProviderProfile &profile, int statusCode)
+{
+    if (statusCode != 400 && statusCode != 404 && statusCode != 410) return QString();
+    const QString replacement = AiLlmClient::replacementForRetiredModel(profile);
+    if (replacement.isEmpty()) return QString();
+    const bool en = AiHostRegistry::host()->activeLocaleLanguage().startsWith(QLatin1String("en"), Qt::CaseInsensitive);
+    return (en ? QStringLiteral("\nThe provider has retired the model %1. Choose %2 in the model settings.")
+               : QStringLiteral("\nПровайдер снял модель %1 с обслуживания. Выберите в настройках %2.")).arg(profile.model, replacement);
+}
 
 /// Everything that was learned about the servers during the life of the process.
 struct LearnedLimits {
@@ -907,6 +929,18 @@ void applyParameterFix(QJsonObject &body, const QString &id, int value)
             openToolTurnLacksThinking(messages)) {
             body.remove("thinking");
         }
+    } else if (id == QLatin1String("tool_choice")) {
+        body.remove("tool_choice");
+    } else if (id == QLatin1String("images")) {
+        body.insert("messages", AiMessageDialect::withoutImages(body.value("messages").toArray()));
+    } else if (id == QLatin1String("native_tools")) {
+        AiMessageDialect::toTextTools(body);
+    } else if (id == QLatin1String("system_role")) {
+        body.insert("messages", AiMessageDialect::systemInUser(body.value("messages").toArray()));
+    } else if (id == QLatin1String("turn_alternation")) {
+        body.insert("messages", AiMessageDialect::alternatingRoles(body.value("messages").toArray()));
+    } else if (id == QLatin1String("tool_call_ids")) {
+        body.insert("messages", AiMessageDialect::acceptableCallIds(body.value("messages").toArray(), true));
     } else if (id == QLatin1String("gemini_signature") || id == QLatin1String("gemini_signature_reset")) {
         body.insert("messages", withGeminiSignatures(body.value("messages").toArray(),
                                                      id == QLatin1String("gemini_signature_reset")));
@@ -914,9 +948,62 @@ void applyParameterFix(QJsonObject &body, const QString &id, int value)
 }
 
 /// Conversation-specific repairs are not a property of the model and must not be remembered for it.
+/// Largest context the server names in an overflow error, or 0.
+int contextLimitFromError(const QString &errorText)
+{
+    static const QRegularExpression res[] = {
+        QRegularExpression(QStringLiteral("maximum context length (?:is|of) (\\d+)")),
+        QRegularExpression(QStringLiteral("(\\d+) maximum context length")),
+        QRegularExpression(QStringLiteral("available context size \\((\\d+)")),
+        QRegularExpression(QStringLiteral("> (\\d+) maximum")),
+        QRegularExpression(QStringLiteral("tokens allowed \\((\\d+)\\)")),
+        QRegularExpression(QStringLiteral("context (?:length|window|size)(?: of| is|:|=)+ ?(?:only )?(\\d+)")),
+        QRegularExpression(QStringLiteral("n_ctx[ :=]+(\\d+)"))};
+    const QString low = errorText.toLower();
+    for (const QRegularExpression &re : res) {
+        const int n = re.match(low).captured(1).toInt();
+        if (n >= 512) return n;
+    }
+    return 0;
+}
+
 bool isModelLimit(const QString &id)
 {
     return id != QLatin1String("thinking_blocks") && id != QLatin1String("gemini_signature_reset");
+}
+
+/// Finds which part of the chat format the server or its chat template refuses. The wordings come from the sources of
+/// Ollama, vLLM, llama.cpp and chat templates and from OpenRouter. An empty id means that the error is something else.
+QString diagnoseRejectedFeature(const QJsonObject &body, const QByteArray &errorBody)
+{
+    const QString low = QString::fromUtf8(errorBody.left(8000)).toLower().replace(QLatin1String("\\\""), QLatin1String("\""));
+    auto says = [&low](const char *pattern) { return low.contains(QRegularExpression(QString::fromLatin1(pattern))); };
+    if (says("reasoning_content[^.]*(missing|must be passed|must be provided|required)|(missing|pass back)[^.]*reasoning_content")) {
+        return QStringLiteral("reasoning_history");
+    }
+    if (body.contains("tools")) {
+        if (says("(does not|doesn't|do not|not) support (the )?(tool|function)|support tool use|enable-auto-tool-choice|tool-call-parser"
+                 "|requires --jinja|(tools|tool use|tool calling|tool calls|function calling|functions) (is|are) (not|un) ?(supported|enabled|available)"
+                 "|unsupported parameter:? .?tools|unknown (field|parameter|argument):? .?tools")) {
+            return QStringLiteral("native_tools");
+        }
+        if (body.contains("tool_choice") && says("tool_choice") && says("not supported|unsupported|unknown|unrecognized|not permitted")) {
+            return QStringLiteral("tool_choice");
+        }
+    }
+    const QJsonArray messages = body.value("messages").toArray();
+    if (AiMessageDialect::hasImages(messages) &&
+        says("not a multimodal|support(s)? (the )?(image|vision|multimodal)|(image|vision|image_url|multimodal)[^.]*(not supported|unsupported|not allowed)"
+             "|unknown variant .?image_url|content must be a string|expected a string|only .?text.? (content )?(type )?is supported")) {
+        return QStringLiteral("images");
+    }
+    if (says("system role (is )?not supported|only user and assistant roles|(not|n't) support (the )?.?system.? (role|message|prompt|instruction)"
+             "|developer instruction is not enabled")) {
+        return QStringLiteral("system_role");
+    }
+    if (says("roles must alternate|must alternate")) return QStringLiteral("turn_alternation");
+    if (says("tool call id[^.]*length of 9")) return QStringLiteral("tool_call_ids");
+    return QString();
 }
 
 /// Finds which parameter of `body` an HTTP 400/422 answer complains about. Returns an empty id when the error
@@ -933,7 +1020,8 @@ QPair<QString, int> diagnoseRejectedParameter(const QJsonObject &body, const QBy
 
     // An overflowing context is handled by compaction, not by dropping parameters.
     if (low.contains(QLatin1String("context length")) || low.contains(QLatin1String("context_length")) ||
-        low.contains(QLatin1String("context window")) || low.contains(QLatin1String("prompt is too long"))) {
+        low.contains(QLatin1String("context window")) || low.contains(QLatin1String("context size")) ||
+        low.contains(QLatin1String("input token count")) || low.contains(QLatin1String("prompt is too long"))) {
         return none;
     }
 
@@ -951,7 +1039,7 @@ QPair<QString, int> diagnoseRejectedParameter(const QJsonObject &body, const QBy
     if (hasCalls && (low.contains(QLatin1String("thought_signature")) || low.contains(QLatin1String("thought signature")))) {
         return low.contains(QLatin1String("missing")) ? fix("gemini_signature") : fix("gemini_signature_reset");
     }
-    if (hasBlocks && low.contains(QLatin1String("signature"))) return fix("thinking_blocks");
+    if (hasBlocks && (low.contains(QLatin1String("signature")) || low.contains(QLatin1String("different conversation")))) return fix("thinking_blocks");
 
     const QString thinkingType = body.value("thinking").toObject().value("type").toString();
     if (thinkingType == QLatin1String("enabled")) {
@@ -1031,6 +1119,21 @@ void dropRejectedThinking(QJsonObject &body, const QSet<QByteArray> &rejected)
         openToolTurnLacksThinking(messages)) {
         body.remove("thinking");
     }
+}
+
+void learnContextWindow(const QString &cacheKey, int tokens)
+{
+    if (tokens <= 0) return;
+    LearnedLimits &limits = learnedLimits();
+    QMutexLocker lock(&limits.mutex);
+    limits.byModel[cacheKey].insert(QStringLiteral("context_window"), tokens);
+}
+
+bool hasLearned(const QString &cacheKey, const char *id)
+{
+    LearnedLimits &limits = learnedLimits();
+    QMutexLocker lock(&limits.mutex);
+    return limits.byModel.value(cacheKey).contains(QLatin1String(id));
 }
 
 /// Brings a new body in line with everything already known about this server and model.
@@ -1803,6 +1906,39 @@ void AiLlmClient::applyFinishReason(AiLlmResponse &res, const QString &reason, c
         + call.rawArgumentsSnippet;
 }
 
+AiModelCapabilities AiLlmClient::capabilities(const AiProviderProfile &profile)
+{
+    QMap<QString, int> known;
+    {
+        LearnedLimits &limits = learnedLimits();
+        QMutexLocker lock(&limits.mutex);
+        known = limits.byModel.value(learnedLimitsKey(profile));
+    }
+    AiModelCapabilities c;
+    c.nativeTools = !known.contains(QStringLiteral("native_tools"));
+    c.systemRole = !known.contains(QStringLiteral("system_role"));
+    c.images = profile.supportsVision && profile.provider != AiProviderType::GigaChat && !known.contains(QStringLiteral("images"));
+    if (profile.contextWindowTokens > 0) {
+        c.contextWindowTokens = profile.contextWindowTokens;
+        c.contextWindowSource = QStringLiteral("user");
+    } else if (profile.discoveredContextWindowTokens > 0) {
+        c.contextWindowTokens = profile.discoveredContextWindowTokens;
+        c.contextWindowSource = QStringLiteral("server");
+    } else {
+        c.contextWindowTokens = guessModelContextWindow(profile.model, profile.provider);
+        c.contextWindowSource = QStringLiteral("guess");
+    }
+    // The server has refused a longer request, whatever the settings say.
+    const int learned = known.value(QStringLiteral("context_window"));
+    if (learned > 0 && (learned < c.contextWindowTokens || c.contextWindowSource == QLatin1String("guess"))) {
+        c.contextWindowTokens = learned;
+        c.contextWindowSource = QStringLiteral("learned");
+    }
+    known.remove(QStringLiteral("context_window"));
+    c.adjustments = known.keys();
+    return c;
+}
+
 QStringList AiLlmClient::learnedParameterLimits(const AiProviderProfile &profile)
 {
     LearnedLimits &limits = learnedLimits();
@@ -1922,6 +2058,9 @@ bool AiLlmClient::isTransientHttpError(int statusCode, const QByteArray &body)
         return false;
     }
     const QString low = QString::fromUtf8(body).toLower();
+    // Gemini uses one sentence for all quotas; the kind is in quotaId ("...PerMinutePerProject...", "...PerDay...").
+    if (low.contains(QStringLiteral("perday"))) return false;
+    if (low.contains(QStringLiteral("perminute"))) return true;
     // Do NOT waste time retrying permanent billing / daily-cap exhaustion
     if (low.contains(QStringLiteral("insufficient_quota")) ||
         low.contains(QStringLiteral("insufficient balance")) ||
@@ -2070,6 +2209,10 @@ bool AiLlmClient::guessModelSupportsVision(const QString &modelId, AiProviderTyp
                provider == AiProviderType::OpenAI ||
                provider == AiProviderType::OpenRouter;
     }
+    static const QRegularExpression visionRe(QStringLiteral(
+        "deepseek-flash|(?:^|/)o[34](?:$|-(?!mini$|mini-))|(?:^|/)o4-mini|qwen3\\.[5-9](?!.*coder)|kimi-k(?:2\\.[5-9]|3)|gpt-[56]|gemma-?[34]|claude-[^i2]"));
+    static const QRegularExpression smallGemma3(QStringLiteral("gemma-?3[:-](?:270m|1b)"));
+    if (m.contains(visionRe)) return !m.contains(smallGemma3);
     // Explicit text-only families
     if (m.contains("deepseek-chat") || m.contains("deepseek-reasoner") ||
         m.contains("deepseek-r1") || m.contains("deepseek-v3") || m.contains("deepseek/deepseek-v3") ||
@@ -2102,44 +2245,35 @@ bool AiLlmClient::guessModelSupportsVision(const QString &modelId, AiProviderTyp
 int AiLlmClient::guessModelContextWindow(const QString &modelId, AiProviderType provider)
 {
     const QString m = modelId.trimmed().toLower();
+    auto has = [&m](const char *pattern) {
+        return m.contains(QRegularExpression(QStringLiteral("(?:^|[^a-z0-9.])(?:%1)").arg(QString::fromLatin1(pattern))));
+    };
 
-    // Large Codex / 500K-1M+ context families
-    if (m.contains("gemini-2") || m.contains("gemini-1.5") || m.contains("gemini-3") ||
-        m.contains("gpt-4.1") || m.contains("llama-4-scout") || m.contains("qwen-plus") || m.contains("qwen3.5")) {
-        return 1000000;
+    // Ollama ignores the size of the model: without its own setting it opens 4096 tokens (docs.ollama.com/context-length)
+    // and silently drops the beginning of a longer request.
+    if (provider == AiProviderType::Ollama && !m.endsWith(QLatin1String("cloud"))) return 4096;
+
+    // The name often states the window: phi-3-mini-4k-instruct, moonshot-v1-128k, claude-sonnet-4-6-1m.
+    static const QRegularExpression sizeRe(QStringLiteral("[-_:.](\\d{1,4})(k|m)(?:$|[-_:.\\[\\]])"));
+    const QRegularExpressionMatch size = sizeRe.match(m);
+    if (size.hasMatch()) {
+        const int n = size.captured(1).toInt();
+        if (size.captured(2) == QLatin1String("k") && n >= 4) return n * 1000;
+        if (size.captured(2) == QLatin1String("m") && n >= 1 && n <= 10) return n * 1000000;
     }
-    if (m.contains("deepseek-v4") || m.contains("deepseek-v3.2") || m.contains("deepseek-v3.1") ||
-        (m.contains("deepseek") && m.contains("flash"))) {
-        return (provider == AiProviderType::Ollama) ? 128000 : 1000000;
-    }
-    if (m.contains("claude") && (m.contains("1m") || m.contains("1000k"))) {
-        return 1000000;
-    }
-    if (m.contains("sol") || m.contains("terra")) {
-        return 500000;
-    }
-    // 400K family (GPT-5 / GPT-6 / Astra)
-    if (m.contains("gpt-5") || m.contains("gpt-6") || m.contains("astra")) {
-        return 400000;
-    }
-    // 200K-256K family (Claude 3/4, OpenAI o3/o4, Grok-4, Kimi K2/K2.5, Qwen3-Max, GLM-4.7/5)
-    if (m.contains("claude") || m.contains("openai/o3") || m.contains("openai/o4") ||
-        m == "o3" || m == "o4-mini" || m.contains("grok-4") || m.contains("kimi-k2") ||
-        m.contains("qwen3-max") || m.contains("glm-4.7") || m.contains("glm-5")) {
-        return 200000;
-    }
-    // 128K family (DeepSeek V3/R1, Qwen 2.5/3 cloud, GPT-4o, GigaChat-2/3/4, GLM-4.5, Mistral Large)
-    if (m.contains("deepseek") || m.contains("gpt-4o") || m.contains("mistral-large") ||
-        m.contains("gigachat-2") || m.contains("gigachat-3") || m.contains("gigachat-4") ||
-        m.contains("glm-4") || m.contains("llama-3.3") || m.contains("llama-3.1")) {
-        return (provider == AiProviderType::Ollama) ? 65536 : 128000;
-    }
-    if (m.contains("qwen3") || m.contains("qwen2.5") || m.contains("qwen/")) {
-        return (provider == AiProviderType::Ollama) ? 65536 : 128000;
-    }
-    if (m.contains("yandexgpt") || m.contains("gigachat")) {
-        return 32768;
-    }
+
+    // Older open models with a small window; vendors kept the family name for larger successors.
+    if (has("solar-(?!pro)|llama-?2(?![.\\d])|vicuna")) return 4096;
+    if (has("gemma-?2(?![.\\d])|llama-?3(?![.\\d])(?!-[1-9]-)|gpt-4(?:-0\\d{3})?$|openchat")) return 8192;
+    if (has("gpt-3\\.5|phi-?4|deepseek-coder-(?!v2)")) return 16000;
+    if (has("mistral-7b|mixtral|qwen-?2(?!\\.5)|qwen1\\.5|codestral|yandexgpt|gigachat(?!-?[234])")) return 32000;
+
+    if (has("gemini-|gpt-4\\.1|llama-4-scout|qwen-plus|qwen3\\.[5-9]|kimi-k3")) return 1000000;
+    if (has("deepseek-(?:v4|v3\\.[12])") || (m.contains("deepseek") && m.contains("flash"))) return 1000000;
+    if (has("(?:sol|terra)(?:$|[^a-z0-9])")) return 500000;
+    if (has("gpt-[5-9]|astra")) return 400000;
+    if (has("claude|o[34](?:$|-)|grok-4|kimi-k2|qwen3-max|glm-(?:4\\.[67]|5)")) return 200000;
+    if (has("deepseek|gpt-4o|gpt-4-turbo|mistral-(?:large|small|medium)|gigachat-|glm-4|llama-3\\.[13]|qwen3|qwen2\\.5")) return 128000;
 
     switch (provider) {
     case AiProviderType::GoogleGemini:
@@ -2150,14 +2284,7 @@ int AiLlmClient::guessModelContextWindow(const QString &modelId, AiProviderType 
         return 200000;
     case AiProviderType::CodexCli:
         return 400000;
-    case AiProviderType::OpenAI:
-    case AiProviderType::OpenRouter:
-    case AiProviderType::DeepSeek:
-        return 128000;
-    case AiProviderType::GigaChat:
-        return 128000;
     case AiProviderType::YandexGpt:
-        return 32768;
     case AiProviderType::Ollama:
     case AiProviderType::LmStudioOrVllm:
         return 32768;
@@ -2166,15 +2293,39 @@ int AiLlmClient::guessModelContextWindow(const QString &modelId, AiProviderType 
     }
 }
 
+QString AiLlmClient::replacementForRetiredModel(const AiProviderProfile &profile)
+{
+    const QString url = profile.baseUrl.toLower();
+    const QString m = profile.model.trimmed().toLower();
+    auto starts = [&m](std::initializer_list<const char *> prefixes) {
+        for (const char *p : prefixes) {
+            if (m.startsWith(QLatin1String(p))) return true;
+        }
+        return false;
+    };
+    if (profile.provider == AiProviderType::DeepSeek || url.contains("deepseek.com")) {
+        return starts({"deepseek-chat", "deepseek-reasoner"}) ? QStringLiteral("deepseek-flash") : QString();
+    }
+    if (profile.provider == AiProviderType::AnthropicClaude) {
+        if (starts({"claude-sonnet-4-5", "claude-sonnet-4-2", "claude-3-7-sonnet", "claude-3-5-sonnet"})) return QStringLiteral("claude-sonnet-5-6");
+        if (starts({"claude-opus-4-1", "claude-opus-4-2", "claude-3-opus"})) return QStringLiteral("claude-opus-5-6");
+        if (starts({"claude-3-5-haiku", "claude-3-haiku"})) return QStringLiteral("claude-haiku-4-5-20251001");
+        return QString();
+    }
+    if (profile.provider == AiProviderType::OpenAI) {
+        return m == QLatin1String("gpt-5") || starts({"gpt-5-2025", "o3-2025"}) || m == QLatin1String("o3")
+            ? QStringLiteral("gpt-6.2-sol") : QString();
+    }
+    if (url.contains("moonshot.") || url.contains("kimi.")) {
+        return starts({"kimi-k2.5", "kimi-k2-", "moonshot-v1", "kimi-latest"}) ? QStringLiteral("kimi-k3") : QString();
+    }
+    if (profile.provider == AiProviderType::GoogleGemini && starts({"gemini-2.0-flash"})) return QStringLiteral("gemini-3.6-flash");
+    return QString();
+}
+
 int AiLlmClient::effectiveContextWindow(const AiProviderProfile &profile)
 {
-    if (profile.contextWindowTokens >= 4096) {
-        return profile.contextWindowTokens;
-    }
-    if (profile.discoveredContextWindowTokens >= 4096) {
-        return profile.discoveredContextWindowTokens;
-    }
-    return guessModelContextWindow(profile.model, profile.provider);
+    return capabilities(profile).contextWindowTokens;
 }
 
 QList<AiProviderProfile> AiLlmClient::builtInPresets()
@@ -2182,7 +2333,7 @@ QList<AiProviderProfile> AiLlmClient::builtInPresets()
     return {
         AiProviderProfile{
             "openrouter", "OpenRouter (Claude / GPT / Gemini / DeepSeek)", AiProviderType::OpenRouter,
-            "https://openrouter.ai/api/v1", "", "anthropic/claude-sonnet-4.5", "", false, -1.0, true
+            "https://openrouter.ai/api/v1", "", "anthropic/claude-sonnet-5.6", "", false, -1.0, true
         },
         AiProviderProfile{
             "ollama_local", "Ollama (локально · Qwen 3)", AiProviderType::Ollama,
@@ -2194,7 +2345,7 @@ QList<AiProviderProfile> AiLlmClient::builtInPresets()
         },
         AiProviderProfile{
             "gigachat", "GigaChat 2 Max (Сбер, РФ)", AiProviderType::GigaChat,
-            "https://gigachat.devices.sberbank.ru/api/v1", "", "GigaChat-2-Max", "GIGACHAT_API_PERS", true, -1.0, true
+            "https://gigachat.devices.sberbank.ru/api/v1", "", "GigaChat-2-Max", "GIGACHAT_API_PERS", true, -1.0, false
         },
         AiProviderProfile{
             "yandexgpt", "YandexGPT / AI Studio (Яндекс, РФ)", AiProviderType::YandexGpt,
@@ -2202,19 +2353,19 @@ QList<AiProviderProfile> AiLlmClient::builtInPresets()
         },
         AiProviderProfile{
             "deepseek", "DeepSeek API", AiProviderType::DeepSeek,
-            "https://api.deepseek.com/v1", "", "deepseek-chat", "", false, -1.0, false
+            "https://api.deepseek.com/v1", "", "deepseek-flash", "", false, -1.0, true
         },
         AiProviderProfile{
-            "openai", "OpenAI (GPT-5)", AiProviderType::OpenAI,
-            "https://api.openai.com/v1", "", "gpt-5", "", false, -1.0, true
+            "openai", "OpenAI (GPT-6)", AiProviderType::OpenAI,
+            "https://api.openai.com/v1", "", "gpt-6.2-sol", "", false, -1.0, true
         },
         AiProviderProfile{
             "claude", "Anthropic Claude", AiProviderType::AnthropicClaude,
-            "https://api.anthropic.com/v1", "", "claude-sonnet-4-5", "", false, -1.0, true
+            "https://api.anthropic.com/v1", "", "claude-sonnet-5-6", "", false, -1.0, true
         },
         AiProviderProfile{
             "gemini", "Google Gemini", AiProviderType::GoogleGemini,
-            "https://generativelanguage.googleapis.com/v1beta/openai", "", "gemini-2.5-pro", "", false, -1.0, true
+            "https://generativelanguage.googleapis.com/v1beta/openai", "", "gemini-3.8-flash", "", false, -1.0, true
         },
         AiProviderProfile{
             "custom", "Свой OpenAI-совместимый шлюз", AiProviderType::CustomOpenAi,
@@ -2230,7 +2381,7 @@ QList<AiProviderProfile> AiLlmClient::builtInPresets()
         },
         AiProviderProfile{
             "moonshot_kimi", "Moonshot Kimi (Китай, прямой)", AiProviderType::CustomOpenAi,
-            "https://api.moonshot.cn/v1", "", "kimi-k2.5", "", false, -1.0, true
+            "https://api.moonshot.cn/v1", "", "kimi-k3", "", false, -1.0, true
         },
         AiProviderProfile{
             "claude_cli", "Claude Code CLI (подписка Pro/Max)", AiProviderType::ClaudeCli,
@@ -2460,10 +2611,19 @@ void AiLlmClient::completeHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
             }
             limits.rejectedThinking.unite(a->signatures);
         }
-        constexpr int kMaxFixesPerRequest = 4;
-        if (result.transportOk && (result.statusCode == 400 || result.statusCode == 422) && a->tried.size() < kMaxFixesPerRequest) {
+        const QString errorText = success ? QString() : QString::fromUtf8(result.body.left(8000));
+        const bool overflow = result.transportOk && !success && result.statusCode < 503 && result.statusCode != 429 &&
+                              AiContextCompactor::isContextOverflowError(errorText) &&
+                              diagnoseRejectedParameter(QJsonDocument::fromJson(req->body).object(), result.body).first.isEmpty();
+        if (overflow) learnContextWindow(a->cacheKey, contextLimitFromError(errorText));
+        constexpr int kMaxFixesPerRequest = 8;
+        const bool badRequest = result.statusCode == 400 || result.statusCode == 422;
+        // Ollama and llama.cpp report an unsupported feature with 5xx, OpenRouter with 404.
+        const bool mayBeFeature = a->chatDialect && (badRequest || result.statusCode == 404 || result.statusCode == 500 || result.statusCode == 501);
+        if (result.transportOk && !overflow && (badRequest || mayBeFeature) && a->tried.size() < kMaxFixesPerRequest) {
             QJsonObject body = QJsonDocument::fromJson(req->body).object();
-            const QPair<QString, int> fix = diagnoseRejectedParameter(body, result.body);
+            QPair<QString, int> fix(mayBeFeature ? diagnoseRejectedFeature(body, result.body) : QString(), 0);
+            if (fix.first.isEmpty() && badRequest) fix = diagnoseRejectedParameter(body, result.body);
             if (!fix.first.isEmpty() && !a->tried.contains(fix.first)) {
                 if (fix.first == QLatin1String("thinking_blocks")) {
                     for (const QJsonValue &m : body.value("messages").toArray()) {
@@ -2474,6 +2634,10 @@ void AiLlmClient::completeHttpAttempt(const std::shared_ptr<PendingHttpRequest> 
                     }
                 }
                 const QJsonObject before = body;
+                if (fix.first == QLatin1String("reasoning_history") && a->bodyWithReasoning) {
+                    body = a->bodyWithReasoning();
+                    for (auto it = a->tried.cbegin(); it != a->tried.cend(); ++it) applyParameterFix(body, it.key(), it.value());
+                }
                 applyParameterFix(body, fix.first, fix.second);
                 if (body != before) {
                     a->tried.insert(fix.first, fix.second);
@@ -2846,6 +3010,11 @@ QList<AiModelInfo> AiLlmClient::parseModelsInfo(const QByteArray &raw, AiProvide
 
         int ctxLen = obj.value("context_length").toInt(0);
         if (ctxLen <= 0) ctxLen = obj.value("max_context_length").toInt(0);
+        if (ctxLen <= 0) ctxLen = obj.value("max_model_len").toInt(0);                       // vLLM
+        if (ctxLen <= 0) ctxLen = obj.value("context_window").toInt(0);                      // Groq
+        if (ctxLen <= 0) ctxLen = obj.value("meta").toObject().value("n_ctx").toInt(0);       // llama.cpp, as started
+        if (ctxLen <= 0) ctxLen = obj.value("meta").toObject().value("n_ctx_train").toInt(0); // llama.cpp, the model's own
+        if (obj.value("loaded_context_length").toInt(0) > 0) ctxLen = obj.value("loaded_context_length").toInt(0); // LM Studio
         if (ctxLen <= 0 && obj.value("top_provider").isObject()) {
             ctxLen = obj.value("top_provider").toObject().value("context_length").toInt(0);
         }
@@ -2957,7 +3126,10 @@ QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
                                              bool isTest,
                                              const AiChatOptions &options)
 {
-    const QJsonArray messages = groupToolResults(sourceMessages);
+    QJsonArray messages = AiMessageDialect::singleSystem(groupToolResults(sourceMessages));
+    if (!profile.supportsVision || profile.provider == AiProviderType::GigaChat) {
+        messages = AiMessageDialect::withoutImages(messages);
+    }
     QString modelName = profile.model.trimmed();
     if (profile.provider == AiProviderType::YandexGpt &&
         !modelName.startsWith("gpt://") &&
@@ -2971,6 +3143,10 @@ QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
     const bool isZhipu = urlLow.contains("bigmodel.cn") || urlLow.contains("api.z.ai") || mLow.startsWith("glm-");
     const bool isMoonshot = urlLow.contains("moonshot.") || mLow.contains("kimi");
     const bool isDeepSeekDirect = (profile.provider == AiProviderType::DeepSeek) || urlLow.contains("deepseek.com");
+    if (urlLow.contains("mistral.ai")) messages = AiMessageDialect::acceptableCallIds(messages, true);
+    // DeepSeek and Kimi answer HTTP 400 when the reasoning of an earlier turn is missing from a request with tools.
+    const bool wantsAllReasoning = isDeepSeekDirect || isMoonshot || options.echoAllReasoning ||
+                                   hasLearned(learnedLimitsKey(profile), "reasoning_history");
     const bool keepToolTurnReasoning =
         profile.provider != AiProviderType::OpenAI &&
         profile.provider != AiProviderType::GigaChat &&
@@ -2980,7 +3156,7 @@ QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
     // 1. Clean messages: echo `reasoning_content` back during active tool-call turns (i > lastUserIdx
     //    with non-empty tool_calls and non-empty _turn_reasoning/reasoning_content) on all OpenAI-compatible
     //    gateways/local servers (OpenRouter, DeepSeek, Ollama, vLLM/LM Studio, DashScope, Zhipu, Moonshot,
-    //    CustomOpenAi), and strip it from older turns to save tokens.
+    //    CustomOpenAi), and strip it from older turns to save tokens. DeepSeek and Kimi need all turns.
     const int lastUserIdx = turnStartIndex(messages);
     const bool isOpenRouter = profile.provider == AiProviderType::OpenRouter || urlLow.contains("openrouter.ai");
     const bool isGeminiDirect = profile.provider == AiProviderType::GoogleGemini ||
@@ -3013,8 +3189,13 @@ QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
             // Carries signatures and encrypted reasoning that plain text cannot represent.
             msg.insert("reasoning_details", turnDetails);
         } else if (isActiveToolTurn && keepToolTurnReasoning && !turnReasoning.isEmpty()) {
-            msg.insert("reasoning_content", turnReasoning);
+            msg.insert(profile.provider == AiProviderType::Ollama ? "reasoning" : "reasoning_content", turnReasoning);
+        } else if (wantsAllReasoning && msg.value("role").toString() == QLatin1String("assistant") &&
+                   (!turnReasoning.isEmpty() || !tools.isEmpty())) {
+            // Steps made by another model have no reasoning, but the field is still required.
+            msg.insert("reasoning_content", turnReasoning.isEmpty() ? QStringLiteral("(нет записи рассуждений)") : turnReasoning);
         }
+        if (profile.provider != AiProviderType::GigaChat) msg.remove("functions_state_id");
         if (dropForeignExtensions) {
             msg.remove("extra_content");
             msg.remove("provider_specific_fields");
@@ -3073,6 +3254,8 @@ QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
         }
         preparedMessages.append(msg);
     }
+
+    if (profile.provider == AiProviderType::GigaChat) preparedMessages = AiMessageDialect::toGigaChat(preparedMessages);
 
     // 2. Apply OpenRouter 3-breakpoint Prompt Caching (system + penultimate history message + last tool)
     //    for Anthropic Claude and Google Gemini models (~90% input cost reduction on multi-step agent turns).
@@ -3151,7 +3334,7 @@ QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
     const int maxOut = (options.maxOutputTokens > 0) ? options.maxOutputTokens : profile.maxOutputTokens;
     if (!isTest && maxOut > 0) {
         if (profile.provider == AiProviderType::OpenAI &&
-            (isOpenAiReasoningNoTemp || mLow.contains("gpt-5"))) {
+            (isOpenAiReasoningNoTemp || mLow.contains(QRegularExpression(QStringLiteral("gpt-[5-9]"))))) {
             body.insert("max_completion_tokens", maxOut);
         } else {
             body.insert("max_tokens", maxOut);
@@ -3183,6 +3366,9 @@ QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
                 body.insert("enable_thinking", true);
                 body.insert("thinking_budget", budget);
             }
+        } else if (isMoonshot && !mLow.contains(QLatin1String("k2"))) {
+            // Kimi K3: thinking is always on, the depth has the levels low, high and max.
+            body.insert("reasoning_effort", eff == AiReasoningEffort::Off || eff == AiReasoningEffort::Low ? "low" : "high");
         } else if (isDeepSeekDirect || isZhipu || isMoonshot) {
             // Direct Chinese APIs: DeepSeek (api.deepseek.com), Zhipu GLM (open.bigmodel.cn), Moonshot Kimi (api.moonshot.cn)
             if (eff == AiReasoningEffort::Off) {
@@ -3192,11 +3378,7 @@ QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
                 body.insert("reasoning_effort", effortStr);
             }
         } else if (profile.provider == AiProviderType::Ollama) {
-            if (eff == AiReasoningEffort::Off) {
-                body.insert("think", false);
-            } else {
-                body.insert("reasoning_effort", effortStr);
-            }
+            body.insert("reasoning_effort", effortStr); // /v1 ignores the native "think" field
         } else if (profile.provider == AiProviderType::LmStudioOrVllm) {
             if (eff == AiReasoningEffort::Off &&
                 (mLow.contains("qwen") || mLow.contains("deepseek") || mLow.contains("glm"))) {
@@ -3231,12 +3413,8 @@ QJsonObject AiLlmClient::buildOpenAiChatBody(const AiProviderProfile &profile,
 
     if (useStream) {
         body.insert("stream", true);
-        if (profile.provider == AiProviderType::OpenAI ||
-            profile.provider == AiProviderType::OpenRouter ||
-            profile.provider == AiProviderType::DeepSeek ||
-            isGeminiDirect || isDashScope || isZhipu || isMoonshot) {
-            body.insert("stream_options", QJsonObject{{"include_usage", true}});
-        }
+        // A server that does not know it answers 400 and is then asked without it.
+        body.insert("stream_options", QJsonObject{{"include_usage", true}});
     }
 
     if (!tools.isEmpty()) {
@@ -3346,6 +3524,12 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
         applyLearnedLimits(body, adaptation->cacheKey, adaptation->applied);
         return QJsonDocument(body).toJson(QJsonDocument::Compact);
     };
+    adaptation->chatDialect = true;
+    AiChatOptions withReasoning = options;
+    withReasoning.echoAllReasoning = true;
+    adaptation->bodyWithReasoning = [profile, messages, tools, isTest, withReasoning]() {
+        return AiLlmClient::buildOpenAiChatBody(profile, messages, tools, isTest, withReasoning);
+    };
 
     ChunkCallback chunkCb;
     StreamFlushCallback onStreamEnd;
@@ -3377,7 +3561,7 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
                 const QJsonArray choices = d.object().value("choices").toArray();
                 if (choices.isEmpty()) continue;
                 const QJsonObject delta = choices.first().toObject().value("delta").toObject();
-                const QString txt = delta.value("content").toString();
+                const QString txt = AiMessageDialect::contentText(delta.value("content"));
                 if (!txt.isEmpty()) {
                     progress->token(true);
                     coalescer->pushContent(txt);
@@ -3427,7 +3611,7 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
         headers,
         QByteArray(),
         profile.ignoreSslErrors,
-        [this, isTest, useStream, finish](const HttpResult &r) {
+        [this, isTest, useStream, finish, tools, profile](const HttpResult &r) {
             if (!r.transportOk) {
                 const QString msg = QStringLiteral("Сетевая ошибка: %1").arg(r.error);
                 if (isTest) emit testFinished(false, msg);
@@ -3435,7 +3619,7 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
                 return;
             }
             if (r.statusCode < 200 || r.statusCode >= 300) {
-                const QString msg = formatHttpErrorForUser(r.statusCode, r.body);
+                const QString msg = formatHttpErrorForUser(r.statusCode, r.body) + retiredModelHint(profile, r.statusCode);
                 if (isTest) emit testFinished(false, msg);
                 else finish(AiLlmResponse{false, msg, {}, {}, {}, {}});
                 return;
@@ -3449,9 +3633,10 @@ void AiLlmClient::sendOpenAiCompatible(const AiProviderProfile &profile,
             const QByteArray trimmed = r.body.trimmed();
             const bool isSsePayload = useStream &&
                 (trimmed.startsWith("data:") || trimmed.startsWith(":") || trimmed.contains("\ndata:"));
-            const AiLlmResponse parsed = isSsePayload
+            AiLlmResponse parsed = isSsePayload
                 ? parseOpenAiSseStream(r.body)
                 : parseOpenAiResponse(r.body);
+            if (!isTest) readTextToolCalls(parsed, tools);
             if (isTest) {
                 emit testFinished(parsed.ok, parsed.ok
                     ? QStringLiteral("Подключение успешно! Ответ модели: %1").arg(parsed.content.left(120))
@@ -3550,6 +3735,17 @@ AiLlmResponse interpretOpenAiCompletion(const QJsonObject &root, const QByteArra
     QJsonObject message = firstChoice.value("message").toObject();
     AiLlmResponse res;
     res.ok = true;
+    QString thinkingParts;
+    if (message.value("content").isArray()) {
+        message.insert("content", AiMessageDialect::contentText(message.value("content"), &thinkingParts));
+    }
+    // Templates that put "<think>" into the prompt leave only the closing tag in the answer.
+    const QString rawContent = message.value("content").toString();
+    const int thinkEnd = rawContent.indexOf(QLatin1String("</think>"), 0, Qt::CaseInsensitive);
+    const int thinkStart = rawContent.indexOf(QLatin1String("<think>"), 0, Qt::CaseInsensitive);
+    if (thinkEnd >= 0 && (thinkStart < 0 || thinkStart > thinkEnd) && !rawContent.left(thinkEnd).contains(QLatin1Char('`'))) {
+        message.insert("content", QStringLiteral("<think>") + rawContent);
+    }
     res.content = message.value("content").toString().trimmed();
     if (res.content.isEmpty()) {
         const QString refusal = message.value("refusal").toString().trimmed();
@@ -3630,6 +3826,7 @@ AiLlmResponse interpretOpenAiCompletion(const QJsonObject &root, const QByteArra
             }
             rTxt = rParts.join(QStringLiteral("\n")).trimmed();
         }
+        if (rTxt.isEmpty()) rTxt = thinkingParts.trimmed();
         res.reasoning = rTxt;
     }
 
@@ -3679,13 +3876,13 @@ AiLlmResponse interpretOpenAiCompletion(const QJsonObject &root, const QByteArra
         }
     }
 
-    // Reasoning is echoed only while a tool turn is open (see buildOpenAiChatBody), so a plain answer drops it.
+    // Kept privately; buildOpenAiChatBody decides whether the provider gets it back.
     const QJsonArray details = message.value("reasoning_details").toArray();
     message.remove("reasoning");
     message.remove("reasoning_content");
     message.remove("reasoning_details");
+    if (!res.reasoning.isEmpty()) message.insert("_turn_reasoning", res.reasoning);
     if (!res.toolCalls.isEmpty()) {
-        if (!res.reasoning.isEmpty()) message.insert("_turn_reasoning", res.reasoning);
         if (!details.isEmpty()) message.insert(QLatin1String(kReasoningDetailsKey), details);
     }
     message.insert("role", "assistant");
@@ -3693,6 +3890,27 @@ AiLlmResponse interpretOpenAiCompletion(const QJsonObject &root, const QByteArra
     res.rawAssistantMessage = message;
     res.usage = parseOpenAiUsage(usageObject(root));
     return res;
+}
+
+/// Turns calls written as text into ordinary tool calls, so that they pass the same access checks and confirmations.
+void readTextToolCalls(AiLlmResponse &res, const QJsonArray &tools)
+{
+    if (!res.ok || !res.toolCalls.isEmpty()) return;
+    QString clean;
+    res.toolCalls = AiMessageDialect::textToolCalls(res.verbatimContent.isEmpty() ? res.content : res.verbatimContent, tools,
+                                                    &clean, &res.unofferedToolCall);
+    if (res.toolCalls.isEmpty()) return;
+    res.content = clean;
+    QJsonArray calls;
+    for (const AiToolCall &call : res.toolCalls) {
+        calls.append(QJsonObject{
+            {"id", call.id},
+            {"type", "function"},
+            {"function", QJsonObject{{"name", call.name},
+                                     {"arguments", QString::fromUtf8(QJsonDocument(call.arguments).toJson(QJsonDocument::Compact))}}}});
+    }
+    res.rawAssistantMessage.insert("content", clean);
+    res.rawAssistantMessage.insert("tool_calls", calls);
 }
 
 } // namespace
@@ -3748,7 +3966,9 @@ AiLlmResponse AiLlmClient::parseOpenAiSseStream(const QByteArray &rawSse)
             finishReason = c0.value("finish_reason").toString();
         }
         const QJsonObject delta = c0.value("delta").toObject();
-        content += delta.value("content").toString();
+        QString thinkingPart;
+        content += AiMessageDialect::contentText(delta.value("content"), &thinkingPart);
+        reasoning += thinkingPart;
         refusal += delta.value("refusal").toString();
         const QJsonArray detailFragments = delta.value("reasoning_details").toArray();
         if (delta.value("reasoning").isString()) {
@@ -3807,13 +4027,13 @@ QJsonObject AiLlmClient::convertOpenAiToAnthropicBody(const AiProviderProfile &p
     QString systemText;
     QJsonArray anthropicMessages;
 
-    for (const QJsonValue &v : groupToolResults(messages)) {
+    for (const QJsonValue &v : AiMessageDialect::acceptableCallIds(groupToolResults(messages), false)) {
         const QJsonObject m = v.toObject();
         const QString role = m.value("role").toString();
 
         if (role == "system") {
             if (!systemText.isEmpty()) systemText += "\n\n";
-            systemText += m.value("content").toString();
+            systemText += AiMessageDialect::contentText(m.value("content"));
             continue;
         }
         if (role == "user") {
@@ -4138,7 +4358,7 @@ void AiLlmClient::sendAnthropic(const AiProviderProfile &profile,
         headers,
         QByteArray(),
         profile.ignoreSslErrors,
-        [this, isTest, useStream, finish](const HttpResult &r) {
+        [this, isTest, useStream, finish, profile](const HttpResult &r) {
             if (!r.transportOk) {
                 const QString msg = QStringLiteral("Сетевая ошибка Anthropic: %1").arg(r.error);
                 if (isTest) emit testFinished(false, msg);
@@ -4146,7 +4366,8 @@ void AiLlmClient::sendAnthropic(const AiProviderProfile &profile,
                 return;
             }
             if (r.statusCode < 200 || r.statusCode >= 300) {
-                const QString msg = formatHttpErrorForUser(r.statusCode, r.body, QStringLiteral("Anthropic"));
+                const QString msg = formatHttpErrorForUser(r.statusCode, r.body, QStringLiteral("Anthropic")) +
+                                    retiredModelHint(profile, r.statusCode);
                 if (isTest) emit testFinished(false, msg);
                 else finish(AiLlmResponse{false, msg, {}, {}, {}, {}});
                 return;

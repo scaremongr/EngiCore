@@ -142,6 +142,18 @@ struct AiChatOptions {
     bool cliStatefulSession = false;
     // Internal marker set for the single cold fallback attempt after a failed resume.
     bool cliFallbackColdStart = false;
+    // Internal: the server demands the reasoning of all earlier turns.
+    bool echoAllReasoning = false;
+};
+
+/// What is known about one server and model: the user's settings, server metadata and refused requests.
+struct AiModelCapabilities {
+    bool nativeTools = true; // otherwise tools are described in the prompt and calls are read from the text
+    bool systemRole = true;
+    bool images = false;
+    int contextWindowTokens = 0;
+    QString contextWindowSource; // user, server, learned (from an error of the server) or guess (by the name)
+    QStringList adjustments;     // everything the server refused, see learnedParameterLimits()
 };
 
 struct AiLlmResponse {
@@ -158,6 +170,7 @@ struct AiLlmResponse {
     /// Empty when the model finished by itself. Otherwise the answer is only a part: max_tokens, context_window,
     /// content_filter, refusal, interrupted (the provider stopped), stream_interrupted, or the provider's own word.
     QString incompleteReason;
+    QString unofferedToolCall; // the text contains an explicit call to a tool that was not offered
     QString verbatimContent;           // untrimmed text of a truncated answer, needed to continue it seamlessly
     AiTransportMetadata transport;
 };
@@ -182,6 +195,7 @@ public:
     static QString reasoningEffortLabel(AiReasoningEffort effort);
     static AiReasoningEffort reasoningEffortFromInt(int value);
     static bool isUnsupportedReasoningError(const QString &errorText);
+    static AiModelCapabilities capabilities(const AiProviderProfile &profile);
     /// Request parameters this process has learned not to send to `baseUrl` + `model` (after an HTTP 400 that
     /// went away without them).
     static QStringList learnedParameterLimits(const AiProviderProfile &profile);
@@ -207,6 +221,8 @@ public:
     static bool guessModelSupportsVision(const QString &modelId, AiProviderType provider);
     static int guessModelContextWindow(const QString &modelId, AiProviderType provider);
     static int effectiveContextWindow(const AiProviderProfile &profile);
+    /// Successor of a model its provider has shut down, or an empty string.
+    static QString replacementForRetiredModel(const AiProviderProfile &profile);
 
     using ChatTransportOverrideFn = std::function<void(
         const AiProviderProfile &profile,
