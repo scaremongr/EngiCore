@@ -88,6 +88,8 @@ namespace AiDwgCore.Tests
             passed.Add("corpus_multileader_landing");
             CorpusPlotTests.CheckByBlockInDimension(dir, Assert);
             passed.Add("corpus_byblock_in_dimension");
+            CorpusPlotTests.CheckMissingPaper(dir, Assert);
+            passed.Add("corpus_missing_paper");
             CorpusPlotTests.CheckPdfComparer(dir, Assert);
             passed.Add("corpus_pdf_comparer");
             CorpusPlotTests.CheckAttributesAndLayouts(dir, Assert);

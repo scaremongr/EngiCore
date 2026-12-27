@@ -513,6 +513,41 @@ namespace AiDwgCore.Tests
             }
         }
 
+        /// <summary>A model without paper settings: the sheet is chosen by the units and named, a sheet that is too small is reported.</summary>
+        internal static void CheckMissingPaper(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_nopaper")).FullName;
+            JObject Plot(bool imperial, double width, JObject more, out double w, out double h)
+            {
+                var doc = new CadDocument(ACadVersion.AC1032);
+                if (imperial)
+                {
+                    doc.Header.MeasurementUnits = ACadSharp.Header.MeasurementUnits.English;
+                    doc.Header.InsUnits = ACadSharp.Types.Units.UnitsType.Feet;
+                }
+                var lay = DwgHelpers.GetLayouts(doc).First(l => !l.IsPaperSpace).LayoutObj;
+                lay.PaperWidth = lay.PaperHeight = 0;
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(width, 100, 0)));
+                string dwg = Path.Combine(dir, "np.dwg"), pdf = Path.Combine(dir, "np.pdf");
+                DwgHelpers.SaveDocumentVerified(doc, dwg, overwriteExisting: true, validateGeometry: false);
+                var req = new JObject { ["file_path"] = dwg, ["layout"] = "Model", ["format"] = "pdf", ["output_path"] = pdf };
+                req.Merge(more);
+                var res = DwgRenderer.ExportVector(req);
+                Strokes(pdf, out w, out h);
+                return res;
+            }
+            string Text(JObject r) => r.ToString(Newtonsoft.Json.Formatting.None);
+
+            var res1 = Plot(true, 200, new JObject(), out double w1, out double h1);
+            check(Math.Abs(w1 - 431.8) < 0.1 && Math.Abs(h1 - 279.4) < 0.1 && Text(res1).Contains("нет настроек бумаги"), $"Corpus paper: imperial fallback {w1}x{h1}");
+            Plot(false, 200, new JObject(), out double w2, out double h2);
+            check(Math.Abs(w2 - 420) < 0.1 && Math.Abs(h2 - 297) < 0.1, $"Corpus paper: metric fallback {w2}x{h2}");
+            Plot(false, 5000, new JObject { ["scale"] = "1:1" }, out double w3, out _);
+            check(w3 >= 5000, $"Corpus paper: a drawing larger than any standard sheet is cut to {w3} mm");
+            var res4 = Plot(false, 5000, new JObject { ["scale"] = "1:1", ["paper_format"] = "A1" }, out _, out _);
+            check(Text(res4).Contains("не помещается"), "Corpus paper: no warning about a cut drawing: " + Text(res4));
+        }
+
         internal static void CheckPdfComparer(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_compare")).FullName;

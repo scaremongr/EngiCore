@@ -1716,6 +1716,16 @@ namespace AiDwgCore
             {
                 ResolveExportPageSizeAndBounds(lay, rawBounds, paperFormatSpec, scaleDenom,
                     out plan.ExportView, out plan.PageMm, out plan.UnitsPerMm, out plan.PlotSource);
+                if (rawBounds.IsValid && lay?.IsPaperSpace != true)
+                {
+                    string size = string.Format(CultureInfo.InvariantCulture, "{0:0.#}x{1:0.#} мм", plan.PageMm.WidthMm, plan.PageMm.HeightMm);
+                    if (scaleDenom <= 1e-6 && string.IsNullOrEmpty(paperFormatSpec))
+                        plan.Warnings.Add($"Лист '{lay?.Name}': в файле нет настроек бумаги; чертёж вписан в лист {size}. Формат и масштаб можно задать параметрами paper_format и scale.");
+                    double needW = rawBounds.Width / plan.UnitsPerMm, needH = rawBounds.Height / plan.UnitsPerMm;
+                    if (needW > plan.PageMm.WidthMm + 0.5 || needH > plan.PageMm.HeightMm + 0.5)
+                        plan.Warnings.Add(string.Format(CultureInfo.InvariantCulture,
+                            "Лист '{0}': чертёж в заданном масштабе занимает {1:0.#}x{2:0.#} мм и не помещается на лист {3}; края обрезаны.", lay?.Name, needW, needH, size));
+                }
                 plan.PlotArea = rawBounds.IsValid ? rawBounds : plan.ExportView;
                 plan.IsFit = scaleDenom <= 1e-6 && !(lay?.IsPaperSpace ?? false);
                 plan.ScaleSource = scaleDenom > 1e-6 ? "explicit_scale" : ((lay?.IsPaperSpace ?? false) ? "paper_space_1to1" : "fallback_fit");
@@ -1843,7 +1853,7 @@ namespace AiDwgCore
                 double reqH = exportView.Height / scaleDenom;
                 pageMm = !string.IsNullOrEmpty(paperFormatSpec)
                     ? GostStandards.ResolvePaperSize(paperFormatSpec, land)
-                    : MatchSmallestFittingGostPaper(reqW, reqH, land);
+                    : MatchSmallestFittingPaper(reqW, reqH, land, IsImperial(lay));
 
                 // Center ModelSpace at exact requested GOST scale on the sheet!
                 exportView = new Box2D(
@@ -1854,7 +1864,7 @@ namespace AiDwgCore
                 return;
             }
 
-            pageMm = GostStandards.ResolvePaperSize(string.IsNullOrEmpty(paperFormatSpec) ? "A3" : paperFormatSpec, land);
+            pageMm = GostStandards.ResolvePaperSize(!string.IsNullOrEmpty(paperFormatSpec) ? paperFormatSpec : IsImperial(lay) ? "ANSI_B" : "A3", land);
             unitsPerMm = Math.Max(1e-6, Math.Max(exportView.Width / pageMm.WidthMm, exportView.Height / pageMm.HeightMm));
         }
 
@@ -1889,16 +1899,28 @@ namespace AiDwgCore
             return best;
         }
 
-        private static PaperSizeMm MatchSmallestFittingGostPaper(double reqW, double reqH, bool land)
+        private static bool IsImperial(LayoutSlice lay)
         {
-            string[] formats = { "A4", "A3", "A2", "A1", "A0", "A3x3", "A2x3", "A1x3" };
+            var h = lay?.LayoutObj?.Document?.Header;
+            return h != null && h.MeasurementUnits == ACadSharp.Header.MeasurementUnits.English &&
+                   h.InsUnits != ACadSharp.Types.Units.UnitsType.Millimeters &&
+                   h.InsUnits != ACadSharp.Types.Units.UnitsType.Centimeters &&
+                   h.InsUnits != ACadSharp.Types.Units.UnitsType.Meters;
+        }
+
+        private static PaperSizeMm MatchSmallestFittingPaper(double reqW, double reqH, bool land, bool imperial)
+        {
+            string[] formats = imperial
+                ? new[] { "ANSI_A", "ANSI_B", "ANSI_C", "ANSI_D", "ANSI_E" }
+                : new[] { "A4", "A3", "A2", "A1", "A0", "A3x3", "A2x3", "A1x3" };
             foreach (var f in formats)
             {
                 var cand = GostStandards.ResolvePaperSize(f, land);
                 if (cand.WidthMm >= reqW && cand.HeightMm >= reqH)
                     return cand;
             }
-            return GostStandards.ResolvePaperSize("A0", land);
+            // Larger than every standard sheet: keep the whole drawing instead of cutting it.
+            return GostStandards.ResolvePaperSize("Custom", land, Math.Ceiling(reqW), Math.Ceiling(reqH));
         }
 
         internal static void ComputeImageDimensions(Box2D bounds, int maxPx, out int imgW, out int imgH)
