@@ -383,6 +383,23 @@ private slots:
         QCOMPARE(got, (QStringList{"added", "removed"}));
     }
 
+    void differentScansAreNotIdentical()
+    {
+        // The same text layer (none), another picture. The same bytes stay identical.
+        const J same = call("compare_document_versions", J{{"file_path_old", fx("scan.pdf")}, {"file_path_new", fx("scan.pdf")}});
+        QVERIFY(same["ok"].toBool() && same["result"].toObject()["identical"].toBool());
+        const J r = call("compare_document_versions", J{{"file_path_old", fx("scan.pdf")}, {"file_path_new", fx("scan_b.pdf")}})["result"].toObject();
+        QVERIFY2(!r["identical"].toBool(), qPrintable(text(r)));
+        QVERIFY2(!r["changes"].toArray().isEmpty() || r["incomplete"].toBool(), qPrintable(text(r)));
+    }
+
+    void drawingsAloneAreComparedByBlockAndMark()
+    {
+        // No specification in either revision: ten valves of one mark became one.
+        const J r = changes({"valve10.dxf"}, {"marks.dxf"});
+        QVERIFY(changedItems(r).contains(QString::fromUtf8("КЛОП-1")));
+    }
+
     // --- remark register ---
     void remarksAreAllFound_data()
     {
@@ -398,6 +415,7 @@ private slots:
         QTest::newRow("Word automatic numbers") << "remarks_auto.docx" << upTo(2);
         QTest::newRow("220 remarks") << "remarks_220.docx" << upTo(220);
         QTest::newRow("PDF table over two pages") << "remarks_table.pdf" << upTo(30);
+        QTest::newRow("PDF, a sparse row at the top of a page") << "remarks_sparse.pdf" << upTo(7);
         QTest::newRow("PDF of 25 pages") << "remarks_25_pages.pdf" << upTo(25);
     }
     void remarksAreAllFound()

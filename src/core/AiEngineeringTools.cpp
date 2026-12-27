@@ -1,5 +1,6 @@
 #include "AiEngineeringTools.h"
 #include "AiCadOfficeEngine.h"
+#include "documents/AiPdfDocumentReader.h"
 #include "AiDwgEngine.h"
 #include "AiExcelProEngine.h"
 #include "documents/AiOoxmlPackage.h"
@@ -19,6 +20,8 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QStringList>
+#include <QImage>
+#include <QPdfDocument>
 
 #include <algorithm>
 #include <cmath>
@@ -1349,6 +1352,51 @@ QJsonObject compareDwgFiles(const QString &oldPath,
         {"ok", true},
         {"result", dwgCmpResult}
     };
+}
+
+/// Pages whose text layer is the same but whose image differs (scans, drawings, pictures). False when something differs.
+bool comparePdfAppearance(const QString &oldPath, const QString &newPath, int maxDiffs, QJsonArray &changes, QString &notComparedOut)
+{
+    constexpr int kMaxPages = 200;
+    if (!AiPdfDocumentReader::ensurePdfRuntime()) {
+        notComparedOut = QStringLiteral("Изображения страниц PDF не сравнивались: модуль Qt PDF недоступен.");
+        return true;
+    }
+    QPdfDocument a, b;
+    if (a.load(oldPath) != QPdfDocument::Error::None || b.load(newPath) != QPdfDocument::Error::None) {
+        notComparedOut = QStringLiteral("Изображения страниц PDF не сравнивались: файл не открывается.");
+        return true;
+    }
+    bool same = true;
+    if (a.pageCount() != b.pageCount()) {
+        same = false;
+        changes.append(QJsonObject{{"type", QStringLiteral("page_count_changed")}, {"text", QStringLiteral("Страниц было %1, стало %2.").arg(a.pageCount()).arg(b.pageCount())}});
+    }
+    const int pages = qMin(a.pageCount(), b.pageCount());
+    for (int i = 0; i < qMin(pages, kMaxPages); ++i) {
+        if (AiToolCancellation::isCancelled()) {
+            notComparedOut = QStringLiteral("Сравнение версий остановлено пользователем.");
+            return same;
+        }
+        if (AiPdfDocumentReader::pageText(a, i) != AiPdfDocumentReader::pageText(b, i)) continue; // reported by the comparison of lines
+        const QSize pxA = AiPdfDocumentReader::computeRenderPixelSize(a.pagePointSize(i), 100, 0);
+        const QSize pxB = AiPdfDocumentReader::computeRenderPixelSize(b.pagePointSize(i), 100, 0);
+        const QImage imageA = AiPdfDocumentReader::renderPage(a, i, pxA), imageB = AiPdfDocumentReader::renderPage(b, i, pxB);
+        if (imageA.isNull() || imageB.isNull()) {
+            notComparedOut = QStringLiteral("Страница %1 не отрисована: её изображение не сравнено.").arg(i + 1);
+            return same;
+        }
+        if (imageA == imageB) continue;
+        same = false;
+        if (changes.size() < maxDiffs) {
+            changes.append(QJsonObject{{"type", QStringLiteral("page_image_changed")}, {"page", i + 1},
+                                       {"text", QStringLiteral("Страница %1: текстовый слой совпадает или отсутствует, изображение различается. Что именно изменилось, сравните глазами.").arg(i + 1)}});
+        }
+    }
+    if (pages > kMaxPages) {
+        notComparedOut = QStringLiteral("Изображения сравнены только на первых %1 страницах из %2.").arg(kMaxPages).arg(pages);
+    }
+    return same;
 }
 
 bool readFullDocumentForCompare(const QString &filePath,
@@ -2787,6 +2835,31 @@ QJsonObject AiEngineeringTools::compareDocumentVersions(const QJsonObject &args)
     }
 
     bool sameContent = addedCount == 0 && removedCount == 0;
+    const bool bothPdf = extOld == QStringLiteral("pdf") && extNew == QStringLiteral("pdf");
+    if (bothPdf || (sameContent && oldLines.isEmpty())) {
+        // Scans, drawings and pictures of a PDF have no text: such pages are compared by their image.
+        const auto bytesOf = [](const QString &p) {
+            QFile file(p);
+            QCryptographicHash h(QCryptographicHash::Sha256);
+            return file.open(QIODevice::ReadOnly) && h.addData(&file) ? h.result() : QByteArray();
+        };
+        const QByteArray hashOld = bytesOf(oldPath);
+        if (hashOld.isEmpty() || hashOld != bytesOf(newPath)) {
+            QString notCompared = bothPdf ? QString() : QStringLiteral("В документах нет читаемого текста, а файлы различаются: содержание не сравнено.");
+            QJsonArray list = outObj.value(QStringLiteral("changes")).toArray();
+            if (bothPdf) sameContent = comparePdfAppearance(oldPath, newPath, maxDiffs, list, notCompared) && sameContent;
+            outObj.insert(QStringLiteral("changes"), list);
+            if (!notCompared.isEmpty()) {
+                reasons << notCompared;
+                outObj.insert(QStringLiteral("incomplete_reasons"), QJsonArray::fromStringList(reasons));
+                outObj.insert(QStringLiteral("complete"), false);
+                outObj.insert(QStringLiteral("incomplete"), true);
+                outObj.insert(QStringLiteral("identical"), QJsonValue::Null);
+                return QJsonObject{{"ok", false}, {"error", notCompared}, {"result", outObj}};
+            }
+            if (bothPdf) outObj.insert(QStringLiteral("comparison_scope"), QStringLiteral("extracted_text_lines_and_page_images"));
+        }
+    }
     if (extOld == QStringLiteral("docx") && extNew == QStringLiteral("docx")) {
         // the text says nothing about pictures and look: pictures are compared by content, the look is named as not compared
         AiOoxmlPackage a, b;

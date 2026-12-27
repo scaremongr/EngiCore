@@ -8553,10 +8553,30 @@ QJsonObject AiCadOfficeEngine::parseExpertiseRemarks(const QJsonObject &args)
         }
         flushItem();
         if (!tableRemarks.isEmpty()) {
-            if (remarks.size() > (parseMode == QLatin1String("pdf_table") ? tableRemarks.size() : 0)) { // the text of a PDF repeats its tables
+            QJsonArray merged = tableRemarks;
+            if (parseMode == QLatin1String("pdf_table")) { // the page text repeats the tables and holds the rows that fell out of them
+                QStringList inTable, inText, added;
+                for (const QJsonValue &v : tableRemarks) inTable << v.toObject().value("remark_num").toString();
+                for (const QJsonValue &v : std::as_const(remarks)) inText << v.toObject().value("remark_num").toString();
+                const bool sameList = inText.size() > inTable.size() &&
+                    std::all_of(inTable.cbegin(), inTable.cend(), [&](const QString &n) { return inText.count(n) == 1; });
+                if (sameList) {
+                    merged = QJsonArray();
+                    for (int k = 0; k < inText.size(); ++k) {
+                        const int at = int(inTable.indexOf(inText.at(k)));
+                        QJsonObject o = at >= 0 ? tableRemarks.at(at).toObject() : remarks.at(k).toObject();
+                        o.insert("index", k + 1);
+                        if (at < 0) added << inText.at(k);
+                        merged.append(o);
+                    }
+                    warnings << QStringLiteral("Строки %1 не вошли в распознанную таблицу и взяты из текста страницы: раздел в них может стоять перед текстом замечания.").arg(added.join(QStringLiteral(", ")));
+                }
+                if (inText.size() <= inTable.size() || sameList) remarks = QJsonArray();
+            }
+            if (!remarks.isEmpty()) {
                 warnings << QStringLiteral("Замечания взяты из таблицы. Кроме неё в тексте есть нумерованные абзацы (%1): в список они не вошли, проверьте raw_text_preview.").arg(remarks.size());
             }
-            remarks = tableRemarks;
+            remarks = merged;
         } else if (!remarks.isEmpty()) {
             parseMode = QStringLiteral("numbered_text");
         }

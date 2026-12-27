@@ -1303,7 +1303,7 @@ QJsonObject AiReconciliationEngine::reconcileSpecifications(const QList<AiReconc
             o.insert(QStringLiteral("rule_id"), a->viaDictionary || b->viaDictionary ? QStringLiteral("project_dictionary")
                                                                                      : QStringLiteral("exact_key"));
             if (type == QLatin1String("matched") || type == QLatin1String("quantity_mismatch")) {
-                o.insert(QStringLiteral("delta"), b->qty - a->qty);
+                o.insert(QStringLiteral("delta"), QString::number(b->qty - a->qty, 'g', 12).toDouble()); // without the binary tail
                 o.insert(QStringLiteral("delta_unit"), a->base == QLatin1String("discrete") ? a->unit : a->base);
             }
         }

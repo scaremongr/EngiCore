@@ -49,6 +49,8 @@ def pdf(name, *pages, widths=(40, 190, 110, 60, 60), scan=False, above=""):
         if scan:
             pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 200, 300))
             pix.clear_with(200)
+            if name == "scan_b.pdf":  # the same sheet with one more mark on it
+                pix.set_rect(fitz.IRect(60, 80, 90, 84), (0, 0, 0))
             page.insert_image(page.rect, pixmap=pix)
             continue
         if above:
@@ -89,6 +91,7 @@ def docs():
     xlsx("spelling.xlsx", [(1, "Труба 25x2,5", "", "м", 10), (2, "Уголок", "25×25", "м", 5), (3, "Плита 200×100", "", "шт", 3),
                            (4, "Стержень ⌀16 A500C", "", "кг", 1250), (5, "Щетка B25", "", "м", 200)])
     pdf("scan.pdf", [], scan=True)
+    pdf("scan_b.pdf", [], scan=True)
     pdf("no_code.pdf", [HEAD, valve(10)], above="Шифр 2024-16-АР")
     docx("code150.docx", "Шифр 2024-150-АР")
     docx("code_latin.docx", "Шифр 2024-15-AP")
@@ -117,6 +120,9 @@ def docs():
     rw = (40, 60, 380)
     body = [(str(i), "АР", f"Замечание {i}: уточнить узел {i}.") for i in range(1, 31)]
     pdf("remarks_table.pdf", [rh[:3], *body[:18]], body[18:], widths=rw)
+    # The first row of the second page has an empty cell
+    sparse = [(str(i), "" if i == 4 else "АР", "Уточнить марку.") for i in range(1, 8)]
+    pdf("remarks_sparse.pdf", [rh[:3], *sparse[:3]], sparse[3:], widths=rw)
     pdf("remarks_25_pages.pdf", *[[rh[:3], (str(i), "АР", f"Замечание {i}: уточнить узел {i}.")] for i in range(1, 26)], widths=rw)
     ifc()
 
