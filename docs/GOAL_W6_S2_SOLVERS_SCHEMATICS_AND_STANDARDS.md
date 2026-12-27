@@ -8,7 +8,7 @@ Branch: `goal/w6-system-solvers-schematics-and-org-standards`
 |------|-------|--------|--------------|
 | `W6-2-01` | `AiSystemSolvers` Part 1 (`frame_beam_2d_3d_fea`, `mechanical_tolerance_chain`) + ISO 286-1/2 + `AiCalcRegistry` wiring | DONE | `AiCoreSystemSolversTests`: 12 passed, 0 failed, 0 skipped; CMake/qmake parity OK |
 | `W6-2-02` | `AiSystemSolvers` Part 2 (`hydraulic_duct_network_solver`, `electrical_distribution_tree`) | DONE | `AiCoreSystemSolversTests`: 17 passed, 0 failed, 0 skipped; Hardy-Cross + electrical tree + `schematic_graph` verified |
-| `W6-2-03` | `PortSchematicEngine` in `AiDwgCore` (`schematic_graph` in `DwgBuilder.cs`, UGO catalog, Manhattan/A* router, self-tests) | PENDING | — |
+| `W6-2-03` | `PortSchematicEngine` in `AiDwgCore` (`schematic_graph` in `DwgBuilder.cs`, UGO catalog, Manhattan/A* router, self-tests) | DONE | `AiDwgCore` builds cleanly on `net8.0` & `net48` (0 warnings); `--self-test`: 152/152 groups passed (`w6_2_03_port_schematic_engine`: EOM 12-group + P&ID 15-element + pneumatic/custom block, `score>=80`, 0 collisions/overlaps) |
 | `W6-2-04` | `DwgTemplateExtractor` (`--extract-template`) + `AiOrgTemplateExtractor` (DWG/DOCX/XLSX → `AiStandardsPackManager` + audit) | PENDING | — |
 | `W6-2-05` | End-to-end integration (Calc → DWG schematic → Org standard audit) + full verification & push | PENDING | — |
 

@@ -5029,6 +5029,9 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             RunW311QualityTopologyMepSelfHealTests(dir, Assert);
             passed.Add("w311_quality_topology_mep_selfheal");
 
+            PortSchematicAndTemplateTests.RunPortSchematicTests(dir, Assert);
+            passed.Add("w6_2_03_port_schematic_engine");
+
             swTotal.Stop();
             return new JObject
             {
