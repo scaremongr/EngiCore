@@ -364,6 +364,65 @@ private slots:
         QCOMPARE(r["result"].toObject()["summary"].toObject()["period_changes_count"].toInt(), int(items.size()));
     }
 
+    // valve10 and valve11 hold the same item with 10 and 11 pieces, valve10b repeats valve10.
+    void registerFollowsSpecificationContradiction_data()
+    {
+        QTest::addColumn<QString>("second"); // the second book of the current revision, empty = removed
+        QTest::addColumn<QString>("state");
+        QTest::newRow("still there") << "valve11.xlsx" << "recurring";
+        QTest::newRow("corrected") << "valve10b.xlsx" << "closed";
+        QTest::newRow("book removed") << "" << "unknown_unconfirmed";
+    }
+    void registerFollowsSpecificationContradiction()
+    {
+        QFETCH(QString, second);
+        QFETCH(QString, state);
+        QTemporaryDir d;
+        const QString a = d.filePath("prev"), b = d.filePath("curr");
+        QVERIFY(QDir().mkpath(a) && QDir().mkpath(b));
+        for (const QString &dir : {a, b}) QVERIFY(QFile::copy(fx("valve10.xlsx"), dir + "/one.xlsx"));
+        QVERIFY(QFile::copy(fx("valve11.xlsx"), a + "/two.xlsx"));
+        if (!second.isEmpty()) QVERIFY(QFile::copy(fx(second), b + "/two.xlsx"));
+        const J first = call("build_revision_change_register", {{"previous_dir", a}, {"current_dir", a}})["result"].toObject();
+        QCOMPARE(first["summary"].toObject()["open_remarks"].toInt(), 1);
+        const auto stateOf = [](const J &r) { const A l = r["remarks"].toArray(); return l.size() == 1 ? l[0].toObject()["lifecycle_state"].toString() : QString("count %1").arg(l.size()); };
+        QCOMPARE(stateOf(call("build_revision_change_register", {{"previous_dir", a}, {"current_dir", b}})["result"].toObject()), state);
+        QCOMPARE(stateOf(call("build_revision_change_register", {{"previous_register_json", first}, {"current_dir", b}})["result"].toObject()), state);
+    }
+
+    // Two outdated standards in one document; the first one is corrected. The register must close that one, not the other.
+    void registerClosesTheCorrectedRemark()
+    {
+        QTemporaryDir d;
+        const QString a = d.filePath("a"), b = d.filePath("b");
+        QVERIFY(QDir().mkpath(a) && QDir().mkpath(b));
+        QVERIFY(QFile::copy(fx("norms_a.docx"), a + "/n.docx") && QFile::copy(fx("norms_b.docx"), b + "/n.docx"));
+        const J r = call("build_revision_change_register", {{"previous_dir", a}, {"current_dir", b}})["result"].toObject();
+        QStringList closed, open;
+        for (const QJsonValue &v : r["remarks"].toArray()) {
+            const J o = v.toObject();
+            if (o["justification"].toString().contains("СНиП")) (o["lifecycle_state"].toString() == "closed" ? closed : open) << o["justification"].toString();
+        }
+        QVERIFY2(closed.size() == 1 && closed[0].contains("2.03.01"), qPrintable(closed.join(" / ") + " || " + text(r["summary"])));
+        QVERIFY2(open.size() == 1 && open[0].contains("2.01.07"), qPrintable(open.join(" / ")));
+    }
+
+    // The same two documents under new file names: the contradiction is neither new nor closed.
+    void registerFollowsRenamedFiles()
+    {
+        QTemporaryDir d;
+        const auto entry = [](const QString &path, const char *id) { return J{{"file_path", path}, {"logical_id", id}}; };
+        const auto file = [&](const char *source, const QString &name) { const QString p = d.filePath(name); QFile::copy(fx(source), p); return p; };
+        const A before{entry(file("valve10.xlsx", "spec_rev1.xlsx"), "spec"), entry(file("valve11.xlsx", "list_rev1.xlsx"), "list")};
+        const A after{entry(file("valve10.xlsx", "spec_new2.xlsx"), "spec"), entry(file("valve11.xlsx", "list_new2.xlsx"), "list")};
+        const J one = call("build_revision_change_register", {{"previous_entries", before}, {"current_entries", before}})["result"].toObject();
+        for (const J &args : {J{{"previous_entries", before}, {"current_entries", after}}, J{{"previous_register_json", one}, {"current_entries", after}}}) {
+            const A l = call("build_revision_change_register", args)["result"].toObject()["remarks"].toArray();
+            QCOMPARE(l.size(), 1);
+            QCOMPARE(l[0].toObject()["lifecycle_state"].toString(), QString("recurring"));
+        }
+    }
+
     void registerNamesUnreadablePreviousRevision()
     {
         const J r = changes({"broken.xlsx"}, {"rev_b.xlsx"})["result"].toObject();

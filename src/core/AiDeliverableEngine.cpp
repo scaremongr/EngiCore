@@ -1984,6 +1984,7 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
         const QJsonObject rec = AiReconciliationEngine::reconcileSpecifications(a, b, recOpts);
         const QString left = labelsOf(a).join(QStringLiteral(", ")), right = labelsOf(b).join(QStringLiteral(", "));
         QJsonArray differences;
+        QStringList onlyLeft, onlyRight;
         int common = 0;
         for (const QJsonValue &iv : rec.value(QStringLiteral("items")).toArray()) {
             const QJsonObject it = iv.toObject();
@@ -1991,8 +1992,12 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
             const QJsonObject l = it.value(QStringLiteral("left")).toObject(), r = it.value(QStringLiteral("right")).toObject();
             const bool both = !l.isEmpty() && !r.isEmpty();
             common += both;
-            if (type == QLatin1String("matched") || (sameKind && !both)) continue; // two books usually describe different parts
+            if (type == QLatin1String("matched")) continue;
             differences.append(it);
+            if (sameKind && !both) { // two books usually describe different parts: named once per pair, not one by one
+                (l.isEmpty() ? onlyRight : onlyLeft) << (l.isEmpty() ? r : l).value(QStringLiteral("item")).toString();
+                continue;
+            }
             const auto describe = [](const QJsonObject &side) {
                 QStringList at;
                 for (const QJsonValue &v : side.value(QStringLiteral("sources")).toArray()) at << v.toObject().value(QStringLiteral("address")).toString();
@@ -2013,6 +2018,15 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                                                                        : type == QLatin1String("ambiguous") ? why : QStringLiteral("Позиции нет в «%1».").arg(right)),
                            QStringLiteral("Проверьте полноту второго документа или добавьте правило в словарь проекта."));
             }
+        }
+        if (common > 0 && !(onlyLeft.isEmpty() && onlyRight.isEmpty())) {
+            const auto list = [](const QStringList &items) {
+                if (items.isEmpty()) return QStringLiteral("нет");
+                return items.mid(0, 20).join(QStringLiteral("; ")) + (items.size() > 20 ? QStringLiteral(" и ещё %1").arg(items.size() - 20) : QString());
+            };
+            addFinding(QStringLiteral("info"), QStringLiteral("Сверка спецификаций"), left + QStringLiteral(" ↔ ") + right, 0,
+                       QStringLiteral("Общих позиций: %1. Только в «%2»: %3. Только в «%4»: %5.").arg(QString::number(common), left, list(onlyLeft), right, list(onlyRight)),
+                       QStringLiteral("Если документы описывают разные части объекта, это ожидаемо. Если это редакции одной спецификации, проверьте добавленные и пропавшие позиции."));
         }
         specPairCompared = specPairCompared || common > 0 || !sameKind;
         specComparisons.append(QJsonObject{{QStringLiteral("left"), left}, {QStringLiteral("right"), right}, {QStringLiteral("common_items"), common},

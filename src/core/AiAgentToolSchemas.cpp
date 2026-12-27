@@ -2197,7 +2197,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "build_revision_change_register",
-        "Compare two project revisions (directories or explicit file manifests) via AiChangeRegisterService, tracking new, recurring, and closed remarks including DWG, Excel formula, reconciliation, and normative findings, with optional JSON/XLSX export.",
+        "Compare two project revisions (directories or explicit file manifests) via AiChangeRegisterService, tracking new, recurring, and closed remarks: quantity contradictions between DWG, Excel, Word and PDF, Excel formula errors, and outdated norms (drawing quality issues are only named, see drawing_quality_note), with optional JSON/XLSX export.",
         false, "expertise_pdf",
         QJsonObject{
             {"previous_dir", propString("Directory containing the previous revision files.")},
