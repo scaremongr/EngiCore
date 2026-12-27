@@ -4,9 +4,10 @@
 
 #include "AiWordXmlTools.h"
 
-#include <QDateTime>
+#include <QHash>
 #include <QSet>
 #include <algorithm>
+#include <functional>
 
 namespace AiWordXml {
 
@@ -356,6 +357,134 @@ inline QDomElement elementAtBlockPath(const QDomElement &partRoot, const QString
         at = hit;
     }
     return at;
+}
+
+/// Table rows and cells in reading order, those inside content controls included.
+inline void collectTableParts(const QDomElement &from, const QString &tag, QList<QDomElement> &out)
+{
+    static const QSet<QString> wrap{QStringLiteral("sdt"), QStringLiteral("sdtContent"), QStringLiteral("customXml"), QStringLiteral("smartTag")};
+    for (QDomElement ch = from.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+        const QString t = mpLocalTag(ch);
+        if (t == tag) out.append(ch);
+        else if (wrap.contains(t)) collectTableParts(ch, tag, out);
+    }
+}
+inline QList<QDomElement> tableRows(const QDomElement &tbl) { QList<QDomElement> v; collectTableParts(tbl, QStringLiteral("tr"), v); return v; }
+inline QList<QDomElement> rowCells(const QDomElement &tr) { QList<QDomElement> v; collectTableParts(tr, QStringLiteral("tc"), v); return v; }
+
+/// Gives the paragraph a new text. Pictures, note marks, fields and bookmarks stay; the look is that of the old first character.
+inline void setParagraphText(QDomDocument &dom, QDomElement p, const QString &raw, const QDomElement &rPr = QDomElement())
+{
+    const QString text = xmlSafeText(raw);
+    const ParagraphText pt = paragraphText(p);
+    bool placed = false;
+    for (const TextPiece &pc : pt.pieces) {
+        if (pc.barrier) continue;
+        QDomNode run = pc.node.parentNode();
+        if (!placed) for (const QDomElement &n : textNodes(dom, tagPrefix(pc.node), text)) run.insertBefore(n, pc.node);
+        run.removeChild(pc.node);
+        placed = true;
+    }
+    if (placed || text.isEmpty()) return;
+    const QString w = tagPrefix(p);
+    QDomElement r = dom.createElement(w + QStringLiteral("r"));
+    if (!rPr.isNull()) r.appendChild(rPr.cloneNode(true));
+    for (const QDomElement &n : textNodes(dom, w, text)) r.appendChild(n);
+    p.appendChild(r);
+}
+
+/// The part as bytes without characters that XML 1.0 forbids.
+inline QByteArray xmlBytes(const QDomDocument &dom)
+{
+    QByteArray b = dom.toByteArray(-1);
+    b.removeIf([](char c) { return static_cast<unsigned char>(c) < 0x20 && c != '\n' && c != '\r' && c != '\t'; });
+    return b;
+}
+
+/// Unlinks a copied fragment from what must be unique: bookmarks, comments, note marks, revisions, paragraph ids.
+inline void makeCopyUnique(QDomElement el)
+{
+    static const QSet<QString> gone{QStringLiteral("bookmarkStart"), QStringLiteral("bookmarkEnd"), QStringLiteral("commentRangeStart"), QStringLiteral("commentRangeEnd"),
+                                    QStringLiteral("commentReference"), QStringLiteral("footnoteReference"), QStringLiteral("endnoteReference"), QStringLiteral("del"),
+                                    QStringLiteral("moveFrom"), QStringLiteral("moveFromRangeStart"), QStringLiteral("moveFromRangeEnd"), QStringLiteral("moveToRangeStart"),
+                                    QStringLiteral("moveToRangeEnd"), QStringLiteral("rPrChange"), QStringLiteral("pPrChange"), QStringLiteral("trPrChange"), QStringLiteral("tcPrChange")};
+    for (const char *a : {"w14:paraId", "w14:textId"}) el.removeAttribute(QString::fromLatin1(a));
+    for (QDomElement ch = el.firstChildElement(); !ch.isNull();) {
+        QDomElement next = ch.nextSiblingElement();
+        const QString t = mpLocalTag(ch);
+        if (gone.contains(t)) {
+            el.removeChild(ch);
+        } else {
+            makeCopyUnique(ch);
+            if (t == QLatin1String("ins") || t == QLatin1String("moveTo")) {
+                while (ch.hasChildNodes()) el.insertBefore(ch.firstChild(), ch);
+                el.removeChild(ch);
+            } else if (t == QLatin1String("sdt")) {
+                const QDomElement pr = childByLocal(ch, QStringLiteral("sdtPr"));
+                const QDomElement id = childByLocal(pr, QStringLiteral("id"));
+                if (!id.isNull()) pr.toElement().removeChild(id);
+            }
+        }
+        ch = next;
+    }
+}
+
+/// Gives the results of the DOCPROPERTY fields that name one of the properties their new value. Returns the number of fields.
+inline int refreshPropertyFields(QDomDocument &dom, const QDomElement &root, const QHash<QString, QString> &valueByLowerName)
+{
+    auto valueFor = [&](const QString &instr) -> const QString * {
+        const QString s = instr.trimmed();
+        if (!s.startsWith(QLatin1String("DOCPROPERTY"), Qt::CaseInsensitive)) return nullptr;
+        QString name = s.mid(11).trimmed();
+        name = name.startsWith(QLatin1Char('"')) ? name.mid(1).section(QLatin1Char('"'), 0, 0) : name.section(QLatin1Char(' '), 0, 0).section(QLatin1Char('\\'), 0, 0);
+        const auto it = valueByLowerName.constFind(name.trimmed().toLower());
+        return it == valueByLowerName.constEnd() ? nullptr : &it.value();
+    };
+    int done = 0;
+    QList<QDomElement> simple;
+    collectByLocal(root, QStringLiteral("fldSimple"), simple);
+    for (const QDomElement &f : std::as_const(simple)) {
+        if (const QString *v = valueFor(mpAttrLocal(f, QStringLiteral("instr")))) { setParagraphText(dom, f, *v); ++done; }
+    }
+    struct Field { QString instr; bool result = false; QDomElement separate; QList<QDomElement> texts; };
+    QList<Field> open;
+    std::function<void(const QDomElement &)> walk = [&](const QDomElement &el) {
+        for (QDomElement ch = el.firstChildElement(); !ch.isNull();) {
+            const QDomElement next = ch.nextSiblingElement();
+            const QString t = mpLocalTag(ch);
+            if (t == QLatin1String("fldChar")) {
+                const QString kind = mpAttrLocal(ch, QStringLiteral("fldCharType"));
+                if (kind == QLatin1String("begin")) open.append(Field{});
+                else if (!open.isEmpty() && kind == QLatin1String("separate")) { open.last().result = true; open.last().separate = ch; }
+                else if (!open.isEmpty() && kind == QLatin1String("end")) {
+                    const Field f = open.takeLast();
+                    const QString *v = valueFor(f.instr);
+                    if (v && f.result) {
+                        if (f.texts.isEmpty()) {
+                            QDomElement run = f.separate.parentNode().toElement();
+                            QDomElement r = dom.createElement(tagPrefix(run) + QStringLiteral("r"));
+                            const QDomElement rPr = childByLocal(run, QStringLiteral("rPr"));
+                            if (!rPr.isNull()) r.appendChild(rPr.cloneNode(true));
+                            for (const QDomElement &n : textNodes(dom, tagPrefix(run), xmlSafeText(*v))) r.appendChild(n);
+                            run.parentNode().insertAfter(r, run);
+                        } else {
+                            for (int i = 0; i < f.texts.size(); ++i) setPlainText(dom, f.texts[i], i ? QString() : xmlSafeText(*v));
+                        }
+                        ++done;
+                    }
+                }
+            } else if (t == QLatin1String("instrText")) {
+                if (!open.isEmpty() && !open.last().result) open.last().instr += ch.text();
+            } else if (t == QLatin1String("t")) {
+                if (!open.isEmpty() && open.last().result) open.last().texts.append(ch);
+            } else {
+                walk(ch);
+            }
+            ch = next;
+        }
+    };
+    walk(root);
+    return done;
 }
 
 /// Switches on the recording of changes at the place the schema gives it.

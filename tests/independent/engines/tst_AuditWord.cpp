@@ -445,6 +445,10 @@ private slots:
     void addingCommentKeepsOldComments();
     void editLeavesOtherPartsUntouched();
     // redline
+    void editRandomDocuments_data();
+    void editRandomDocuments();
+    void editRandomTables_data();
+    void editRandomTables();
     void redlineAcceptIsNewRejectIsOld_data();
     void redlineAcceptIsNewRejectIsOld();
     void redlineRandomDocuments_data();
@@ -731,6 +735,106 @@ void TstAuditWord::editLeavesOtherPartsUntouched()
     QVERIFY(ok(o.r));
     SAME(joined(o.file), "B30¦a b[fn2]");
     for (const char *n : {"word/header1.xml", "word/footnotes.xml", "word/theme/theme1.xml"}) QCOMPARE(part(o.file, n), part(o.src, n));
+}
+
+void TstAuditWord::editRandomDocuments_data()
+{
+    QTest::addColumn<int>("seed");
+    for (int i = 0; i < 150; ++i) QTest::addRow("%d", i) << i;
+}
+void TstAuditWord::editRandomDocuments()
+{
+    // the reference is a regular expression over the visible text of each paragraph: leftmost, then longest, each place once
+    QFETCH(int, seed);
+    QRandomGenerator g{quint32(seed * 6151 + 11)};
+    const QStringList keys{"B2", "B25", "25 ", "а", "аб", "5\t1", "б\nа", "$1", "(", "1"}, values{"B30", "", "аа", "x\ny", "B25", "\t", "<&>"};
+    QJsonObject map;
+    for (int i = 0, n = g.bounded(1, 5); i < n; ++i) map.insert(keys.at(g.bounded(int(keys.size()))), values.at(g.bounded(int(values.size()))));
+    QStringList alt = map.keys();
+    std::sort(alt.begin(), alt.end(), [](const QString &a, const QString &b) { return a.size() > b.size(); });
+    for (QString &a : alt) a = QRegularExpression::escape(a);
+    const QRegularExpression re(alt.join('|'));
+    const QString alphabet = "B25 аб1$(2";
+    QString body;
+    for (int p = 0, n = g.bounded(1, 5); p < n; ++p) {
+        QString s;
+        for (int r = 0, m = g.bounded(1, 7); r < m; ++r) {
+            QString inner;
+            for (int k = 0, q = g.bounded(1, 4); k < q; ++k) {
+                QString t;
+                for (int c = 0, len = g.bounded(1, 5); c < len; ++c) t += alphabet.at(g.bounded(int(alphabet.size())));
+                const int kind = g.bounded(8);
+                inner += kind == 0 ? QString("<w:tab/>") : kind == 1 ? QString("<w:br/>") : kind == 2 ? QString("<w:footnoteReference w:id=\"2\"/>") : "<w:t xml:space=\"preserve\">" + t + "</w:t>";
+            }
+            const QString run = QString("<w:r>") + (g.bounded(3) ? "" : "<w:rPr><w:b/></w:rPr>") + inner + "</w:r>";
+            const int box = g.bounded(9);
+            s += box == 0 ? sdt(run) : box == 1 ? "<w:smartTag w:uri=\"x\" w:element=\"y\">" + run + "</w:smartTag>" : box == 2 ? run + "<w:proofErr w:type=\"spellStart\"/>" : run;
+        }
+        body += g.bounded(4) ? P(s) : T({TR({TC(P(s)), TC(PT("B25"))})});
+    }
+    Extra x;
+    x.parts << notes("N");
+    int count = 0;
+    auto replaced = [&](const QString &src) {
+        QString out;
+        qsizetype at = 0;
+        for (auto it = re.globalMatch(src); it.hasNext();) { const auto m = it.next(); out += src.mid(at, m.capturedStart() - at) + map.value(m.captured()).toString(); at = m.capturedEnd(); if (map.value(m.captured()).toString() != m.captured()) ++count; }
+        return out + src.mid(at);
+    };
+    const QString plain = joined(doc(body, x));
+    QString want; // table signs of the oracle stand between texts and are never part of a key
+    want = replaced(plain);
+    const int hits = count;
+    for (const bool track : {false, true}) {
+        const Out o = edit(body, {{"replacements", map}, {"track_changes", track}}, x);
+        QVERIFY2(ok(o.r), qPrintable(text(o.r)));
+        if (hits == 0) continue;
+        SAME(joined(o.file, Accepted), want);
+        if (track) SAME(lines(o.file, Rejected, true).join("¦"), lines(o.src, AsIs, true).join("¦"));
+        QCOMPARE(res(o.r).value(track ? "tracked_changes_applied" : "replacements_applied").toInt(), hits);
+        SOUND(o.file);
+    }
+}
+void TstAuditWord::editRandomTables_data()
+{
+    QTest::addColumn<int>("seed");
+    for (int i = 0; i < 100; ++i) QTest::addRow("%d", i) << i;
+}
+void TstAuditWord::editRandomTables()
+{
+    // every number in one call means the table as it was before the call
+    QFETCH(int, seed);
+    QRandomGenerator g{quint32(seed * 3571 + 5)};
+    const int n = g.bounded(3, 8);
+    QStringList rows;
+    QList<QStringList> model;
+    for (int r = 0; r < n; ++r) { const QStringList v{QString("a%1").arg(r), QString("b%1").arg(r)}; model << v; rows << (g.bounded(5) ? row({v[0], v[1]}) : sdt(row({v[0], v[1]}))); }
+    J ops;
+    A cells, inserts, dels;
+    QMap<int, QList<QStringList>> before;
+    for (int i = 0, k = g.bounded(1, 4); i < k; ++i) {
+        const int r = g.bounded(n), c = g.bounded(2);
+        const QString v = QString("c%1").arg(i);
+        cells << J{{"table_index", 1}, {"row", r}, {"col", c}, {"text", v}};
+        model[r][c] = v;
+    }
+    for (int i = 0, k = g.bounded(1, 3); i < k; ++i) {
+        const int r = g.bounded(n);
+        const QStringList v{QString("n%1").arg(i), "x\ny"};
+        inserts << J{{"table_index", 1}, {"before_row", r}, {"rows", A{A{v[0], v[1]}}}};
+        before[r] << QStringList{v[0], "x/y"};
+    }
+    QSet<int> gone;
+    for (int i = 0, k = g.bounded(1, 3); i < k; ++i) { const int r = g.bounded(n); if (!gone.contains(r) && gone.size() < n - 1) { gone << r; dels << r; } }
+    QStringList want;
+    for (int r = 0; r < n; ++r) {
+        for (const QStringList &v : before.value(r)) want << v.join('|');
+        if (!gone.contains(r)) want << model[r].join('|');
+    }
+    const Out o = edit(T({row({"0"})}) + PT("м") + T(rows), {{"edit_table_cells", cells}, {"insert_table_rows", inserts}, {"delete_table_rows", A{J{{"table_index", 1}, {"rows", dels}}}}});
+    QVERIFY2(ok(o.r), qPrintable(text(o.r)));
+    SAME(joined(o.file), "{0}¦м¦{" + want.join(";") + "}");
+    SOUND(o.file);
 }
 
 // ===================== redline =====================
