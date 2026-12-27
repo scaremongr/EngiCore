@@ -371,8 +371,13 @@ void AuditCalc::defect_defaultRoundingDestroysSmallValues()
 // Within one tool the same text must have one meaning.
 void AuditCalc::defect_logMeansDifferentThingsInTwoModes()
 {
-    const double e = body(calc(J{{"mode", "expression"}, {"expression", "log(100)"}})).value("value").toDouble();
-    const double n = val(nb("output('x',log(100))"));
+    // The meaning must be the same in both modes; refusing the ambiguous name in both is the same meaning too.
+    const J r = calc(J{{"mode", "expression"}, {"expression", "log(100)"}});
+    const J s = nb("output('x',log(100))");
+    QCOMPARE(okOf(r), okOf(s));
+    if (!okOf(r)) return;
+    const double e = body(r).value("value").toDouble();
+    const double n = val(s);
     QVERIFY2(near(e, n, 1e-6), qPrintable(QStringLiteral("log(100): expression %1, notebook %2").arg(e).arg(n)));
 }
 // 10*100 = 1000; 1234.50+10 = 1244.50; 100+20% = 120. A cell that cannot be read must be reported.

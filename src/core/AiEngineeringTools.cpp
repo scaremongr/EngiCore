@@ -4,6 +4,7 @@
 #include "AiExcelProEngine.h"
 #include "AiToolCancellation.h"
 #include "AiWebTools.h"
+#include "engineering/AiCalcInputReader.h"
 #include "engineering/AiCalcRegistry.h"
 #include "engineering/AiEngineeringSolver.h"
 #include "intl/AiUnitCatalog.h"
@@ -36,25 +37,155 @@ double roundToDecimals(double v, int decimals)
     return std::round(v * p) / p;
 }
 
-double jsonToNumber(const QJsonValue &v, bool *ok = nullptr)
+// Rounded value for display. A small value keeps significant digits: 2.5 mm2 = 2.5e-6 m2 must not become 3e-6 or 0.
+double displayValue(double v, int decimals, int significant)
 {
-    if (v.isDouble()) {
-        if (ok) *ok = true;
-        return v.toDouble();
-    }
-    if (v.isString()) {
-        QString s = v.toString().trimmed();
-        s.remove(QChar(' '));
-        s.remove(QChar(0x00A0)); // NBSP
-        s.replace(QChar(','), QChar('.'));
-        bool parsed = false;
-        const double d = s.toDouble(&parsed);
-        if (ok) *ok = parsed;
-        return parsed ? d : 0.0;
-    }
-    if (ok) *ok = false;
-    return 0.0;
+    if (!std::isfinite(v) || v == 0.0 || std::fabs(v) >= 1e15) return v;
+    const int magnitude = static_cast<int>(std::floor(std::log10(std::fabs(v))));
+    const int needed = significant - 1 - magnitude;
+    if (needed <= decimals) return roundToDecimals(v, decimals);
+    return QString::number(v, 'e', significant - 1).toDouble();
 }
+
+bool isIdentifierChar(QChar c) { return c.isLetterOrNumber() || c == QChar('_'); }
+
+// Replaces parameter names in an expression by their values. Names are matched exactly first; another letter case is
+// accepted only when it is unique, because D and d are usually two different sizes.
+bool substituteParams(const QString &expr, const QJsonObject &params, QString *out, QString *err, QStringList *warnings)
+{
+    static const QSet<QString> kConstants = {QStringLiteral("pi"), QStringLiteral("e"), QStringLiteral("g"),
+                                             QStringLiteral("sqrt2"), QStringLiteral("sqrt3")};
+    QHash<QString, QString> values;
+    for (auto it = params.constBegin(); it != params.constEnd(); ++it) {
+        const AiCalcInput::ParsedNumber number = AiCalcInput::parseNumber(it.value());
+        if (number.status != AiCalcInput::ParsedNumber::Ok || !number.suffix.isEmpty()) {
+            *err = QStringLiteral("Параметр '%1': ожидается число без единицы измерения.").arg(it.key());
+            return false;
+        }
+        values.insert(it.key(), QLatin1Char('(') + QString::number(number.value, 'g', 17) + QLatin1Char(')'));
+    }
+    QSet<QString> used;
+    QString result;
+    for (int i = 0; i < expr.size();) {
+        const QChar c = expr.at(i);
+        if (!isIdentifierChar(c) || c.isDigit()) {
+            // A number with its exponent is copied whole: the "e" in 1e5 is not a name.
+            const int start = i++;
+            if (c.isDigit()) {
+                while (i < expr.size() && (expr.at(i).isDigit() || expr.at(i) == QChar('.'))) ++i;
+                if (i < expr.size() && expr.at(i).toLower() == QChar('e')) {
+                    int k = i + 1;
+                    if (k < expr.size() && (expr.at(k) == QChar('+') || expr.at(k) == QChar('-'))) ++k;
+                    if (k < expr.size() && expr.at(k).isDigit()) {
+                        i = k;
+                        while (i < expr.size() && expr.at(i).isDigit()) ++i;
+                    }
+                }
+            }
+            result += expr.mid(start, i - start);
+            continue;
+        }
+        const int start = i;
+        while (i < expr.size() && isIdentifierChar(expr.at(i))) ++i;
+        const QString name = expr.mid(start, i - start);
+        int next = i;
+        while (next < expr.size() && expr.at(next).isSpace()) ++next;
+        const bool isCall = next < expr.size() && expr.at(next) == QChar('(');
+        if (isCall) {
+            result += name;
+            continue;
+        }
+        QString key = values.contains(name) ? name : QString();
+        if (key.isEmpty()) {
+            QStringList similar;
+            for (auto it = values.constBegin(); it != values.constEnd(); ++it)
+                if (it.key().compare(name, Qt::CaseInsensitive) == 0) similar.append(it.key());
+            if (similar.size() > 1 || (!similar.isEmpty() && kConstants.contains(name))) {
+                similar.sort();
+                *err = QStringLiteral("Имя '%1' в выражении не совпадает по регистру с параметрами: %2. Используйте одинаковое написание.")
+                           .arg(name, similar.join(QStringLiteral(", ")));
+                return false;
+            }
+            if (similar.size() == 1) key = similar.first();
+        }
+        if (key.isEmpty()) {
+            result += name;
+            continue;
+        }
+        used.insert(key);
+        result += values.value(key);
+    }
+    for (auto it = params.constBegin(); it != params.constEnd(); ++it)
+        if (!used.contains(it.key())) warnings->append(QStringLiteral("Параметр '%1' не используется в выражении.").arg(it.key()));
+    *out = result;
+    return true;
+}
+
+// Reads named numeric parameters of a formula. A value that is present but unreadable is an error, never a default.
+class FormulaParams
+{
+public:
+    explicit FormulaParams(const QJsonObject &params) : mParams(params) {}
+
+    bool has(const QStringList &names) const
+    {
+        for (const QString &name : names)
+            if (present(name)) return true;
+        return false;
+    }
+
+    double number(const QStringList &names, const char *unit, double defaultValue)
+    {
+        bool found = false;
+        double value = defaultValue;
+        for (const QString &name : names) {
+            mUsed.insert(name);
+            if (!present(name)) continue;
+            const AiCalcInput::ParsedNumber n = AiCalcInput::parseNumber(mParams.value(name));
+            double converted = 0.0;
+            if (n.status != AiCalcInput::ParsedNumber::Ok || !convert(n, QLatin1String(unit), &converted)) {
+                mErrors.append(QStringLiteral("параметр %1 не удалось прочитать как число%2").arg(name, *unit ? QStringLiteral(" в %1").arg(QLatin1String(unit)) : QString()));
+                continue;
+            }
+            if (found && std::fabs(value - converted) > 1e-9 * std::max(std::fabs(value), std::fabs(converted)))
+                mErrors.append(QStringLiteral("параметр %1 задан дважды с разными значениями").arg(names.first()));
+            value = converted;
+            found = true;
+        }
+        return value;
+    }
+
+    QString error() const { return mErrors.join(QStringLiteral("; ")); }
+
+    QStringList unknownNames() const
+    {
+        QStringList names;
+        for (auto it = mParams.constBegin(); it != mParams.constEnd(); ++it)
+            if (!mUsed.contains(it.key())) names.append(it.key());
+        return names;
+    }
+
+private:
+    QJsonObject mParams;
+    QSet<QString> mUsed;
+    QStringList mErrors;
+
+    bool present(const QString &name) const
+    {
+        const QJsonValue v = mParams.value(name);
+        return !v.isUndefined() && !v.isNull() && !(v.isString() && v.toString().trimmed().isEmpty());
+    }
+
+    static bool convert(const AiCalcInput::ParsedNumber &n, const QString &unit, double *out)
+    {
+        *out = n.value;
+        if (n.suffix.isEmpty()) return true;
+        if (AiCalcInput::convertUnitSuffix(n.value, n.suffix, unit, out)) return true;
+        const AiUnitConversionResult r = AiUnitCatalog::convert(n.value, n.suffix, unit, AiUnitProfile::StrictUnambiguous);
+        *out = r.value;
+        return r.ok;
+    }
+};
 
 // ============================================================================
 // Safe recursive-descent math expression parser (zero eval / zero script engine)
@@ -119,6 +250,14 @@ private:
         return false;
     }
 
+    // Checked after every step: 1/(1e200*1e200) would otherwise turn an overflow into a plausible 0.
+    double finite(double v)
+    {
+        if (mError.isEmpty() && !std::isfinite(v))
+            mError = QStringLiteral("Результат вычисления не является конечным числом (NaN/Inf).");
+        return v;
+    }
+
     QChar peek()
     {
         skipWs();
@@ -132,10 +271,10 @@ private:
             const QChar c = peek();
             if (c == QChar('+')) {
                 ++mPos;
-                lhs += parseMulDiv();
+                lhs = finite(lhs + parseMulDiv());
             } else if (c == QChar('-') || c == QChar(0x2212)) {
                 ++mPos;
-                lhs -= parseMulDiv();
+                lhs = finite(lhs - parseMulDiv());
             } else {
                 break;
             }
@@ -153,7 +292,7 @@ private:
                     break; // ** handled in parsePower
                 }
                 ++mPos;
-                lhs *= parseUnary();
+                lhs = finite(lhs * parseUnary());
             } else if (c == QChar('/') || c == QChar(0x00F7)) {
                 ++mPos;
                 const double rhs = parseUnary();
@@ -162,7 +301,7 @@ private:
                     mError = QStringLiteral("Деление на ноль.");
                     return 0.0;
                 }
-                lhs /= rhs;
+                lhs = finite(lhs / rhs);
             } else if (c == QChar('%')) {
                 ++mPos;
                 const double rhs = parseUnary();
@@ -309,15 +448,24 @@ private:
         while (mPos < mSrc.size() && (mSrc.at(mPos).isLetterOrNumber() || mSrc.at(mPos) == QChar('_'))) {
             ++mPos;
         }
-        const QString ident = mSrc.mid(start, mPos - start).toLower();
+        const QString written = mSrc.mid(start, mPos - start);
+        const QString ident = written.toLower();
 
         if (match(QStringLiteral("("))) {
             QVector<double> fnArgs;
+            QChar separator;
             if (!match(QStringLiteral(")"))) {
                 while (mError.isEmpty()) {
                     fnArgs.append(parseAddSub());
                     if (!mError.isEmpty()) return 0.0;
-                    if (match(QStringLiteral(",")) || match(QStringLiteral(";"))) {
+                    const QChar next = peek();
+                    if (next == QChar(',') || next == QChar(';')) {
+                        if (!separator.isNull() && separator != next) {
+                            mError = QStringLiteral("В вызове %1() смешаны ',' и ';'. Десятичный разделитель в выражении - точка.").arg(ident);
+                            return 0.0;
+                        }
+                        separator = next;
+                        ++mPos;
                         continue;
                     }
                     if (match(QStringLiteral(")"))) {
@@ -327,17 +475,18 @@ private:
                     return 0.0;
                 }
             }
-            return evalFunction(ident, fnArgs);
+            return finite(evalFunction(ident, fnArgs));
         }
 
         // Constants
         if (ident == QStringLiteral("pi")) return kPi;
-        if (ident == QStringLiteral("e")) return kEuler;
-        if (ident == QStringLiteral("g")) return kGravity;
+        // E and G usually mean elastic moduli, so only the lower-case letters are constants.
+        if (written == QStringLiteral("e")) return kEuler;
+        if (written == QStringLiteral("g")) return kGravity;
         if (ident == QStringLiteral("sqrt2")) return std::sqrt(2.0);
         if (ident == QStringLiteral("sqrt3")) return std::sqrt(3.0);
 
-        mError = QStringLiteral("Неизвестная константа или переменная '%1'.").arg(ident);
+        mError = QStringLiteral("Неизвестная константа или переменная '%1'.").arg(written);
         return 0.0;
     }
 
@@ -377,7 +526,15 @@ private:
             if (a[0] <= 0.0) { mError = QStringLiteral("ln() от неположительного числа."); return 0.0; }
             return std::log(a[0]);
         }
-        if (fn == QStringLiteral("log") || fn == QStringLiteral("log10")) {
+        if (fn == QStringLiteral("log")) {
+            if (a.size() != 2) {
+                mError = QStringLiteral("log(x) неоднозначен (десятичный или натуральный). Используйте ln(x), log10(x) или log(x, основание).");
+                return 0.0;
+            }
+            if (a[0] <= 0.0 || a[1] <= 0.0 || a[1] == 1.0) { mError = QStringLiteral("log(): аргумент и основание должны быть > 0, основание не равно 1."); return 0.0; }
+            return std::log(a[0]) / std::log(a[1]);
+        }
+        if (fn == QStringLiteral("log10") || fn == QStringLiteral("lg")) {
             if (!needArgs(1)) return 0.0;
             if (a[0] <= 0.0) { mError = QStringLiteral("log10() от неположительного числа."); return 0.0; }
             return std::log10(a[0]);
@@ -396,7 +553,14 @@ private:
         if (fn == QStringLiteral("pow")) { return needArgs(2) ? std::pow(a[0], a[1]) : 0.0; }
         if (fn == QStringLiteral("round")) {
             if (a.size() == 1) return std::round(a[0]);
-            if (a.size() == 2) return roundToDecimals(a[0], static_cast<int>(std::llround(a[1])));
+            if (a.size() == 2) {
+                if (a[1] != std::round(a[1]) || std::fabs(a[1]) > 12.0) {
+                    mError = QStringLiteral("round(x, n): n - целое число от -12 до 12.");
+                    return 0.0;
+                }
+                const double p = std::pow(10.0, std::fabs(a[1]));
+                return a[1] >= 0.0 ? std::round(a[0] * p) / p : std::round(a[0] / p) * p;
+            }
             mError = QStringLiteral("round() принимает 1 или 2 аргумента.");
             return 0.0;
         }
@@ -1373,64 +1537,55 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
         return AiEngineeringSolver::execute(args);
     }
 
-    // If mode="formula" was passed with empty `formula` but with `expression` + `params`, substitute params and evaluate expression!
-    if (mode == QStringLiteral("formula") && formulaName.isEmpty() && !args.value("expression").toString().trimmed().isEmpty()) {
-        QString substExpr = args.value("expression").toString().trimmed();
-        const QJsonObject p = args.contains("params") ? args.value("params").toObject() : QJsonObject{};
-        if (!p.isEmpty()) {
-            // Sort keys longest-first so e.g. cos_phi replaces before shorter substrings
-            QStringList keys = p.keys();
-            std::sort(keys.begin(), keys.end(), [](const QString &a, const QString &b) { return a.size() > b.size(); });
-            for (const QString &k : keys) {
-                bool okN = false;
-                const double nv = jsonToNumber(p.value(k), &okN);
-                if (!okN) continue;
-                const QRegularExpression varRe(QStringLiteral("\\b%1\\b").arg(QRegularExpression::escape(k)),
-                                               QRegularExpression::CaseInsensitiveOption);
-                substExpr.replace(varRe, QStringLiteral("(%1)").arg(QString::number(nv, 'g', 12)));
-            }
-        }
-        double val = 0.0;
-        QString evalErr;
-        if (evaluateExpression(substExpr, &val, &evalErr)) {
-            const int prec = qBound(0, args.value("precision").toInt(6), 12);
-            return makeOk(QJsonObject{
-                {"mode", QStringLiteral("expression")},
-                {"expression", args.value("expression").toString().trimmed()},
-                {"evaluated_expression", substExpr},
-                {"value", roundToDecimals(val, prec)},
-                {"raw_value", val}
-            });
-        }
+    int precision = 6;
+    bool precisionGiven = false;
+    if (args.contains("precision") && !args.value("precision").isNull()) {
+        const AiCalcInput::ParsedNumber n = AiCalcInput::parseNumber(args.value("precision"));
+        if (n.status != AiCalcInput::ParsedNumber::Ok || !n.suffix.isEmpty())
+            return makeError(QStringLiteral("precision: ожидается число знаков после запятой (0..12)."));
+        precision = static_cast<int>(std::lround(std::clamp(n.value, 0.0, 12.0)));
+        precisionGiven = true;
     }
+    const auto shown = [&](double v) { return displayValue(v, precision, precisionGiven ? 3 : 6); };
 
-    const int precision = qBound(0, args.value("precision").toInt(6), 12);
+    if (args.contains("params") && !args.value("params").isNull() && !args.value("params").isObject())
+        return makeError(QStringLiteral("params: ожидается объект {имя: значение}."));
+
+    // mode="formula" with an expression instead of a formula name is an expression with parameters.
+    if (mode == QStringLiteral("formula") && formulaName.isEmpty() && !args.value("expression").toString().trimmed().isEmpty())
+        mode = QStringLiteral("expression");
 
     // ── Mode 1: Expression(s) evaluation ──
     if (mode == QStringLiteral("expression") || mode == QStringLiteral("expressions") || mode == QStringLiteral("expr")) {
+        const QJsonObject params = args.value("params").toObject();
+        // Returns {expression, value, raw_value, ...} or {expression, error}.
+        const auto evaluate = [&](const QString &expr) {
+            QJsonObject r{{"expression", expr}};
+            QString evaluated = expr;
+            QString err;
+            QStringList warnings;
+            double val = 0.0;
+            if ((params.isEmpty() || substituteParams(expr, params, &evaluated, &err, &warnings)) && evaluateExpression(evaluated, &val, &err)) {
+                if (evaluated != expr) r.insert("evaluated_expression", evaluated);
+                r.insert("value", shown(val));
+                r.insert("raw_value", val);
+                if (!warnings.isEmpty()) r.insert("warnings", QJsonArray::fromStringList(warnings));
+            } else {
+                r.insert("error", err);
+            }
+            return r;
+        };
+
         const QJsonArray batch = args.value("expressions").toArray();
         if (!batch.isEmpty()) {
             QJsonArray results;
             int errCount = 0;
             for (const QJsonValue &ev : batch) {
-                const QString expr = ev.toString().trimmed();
-                double val = 0.0;
-                QString err;
-                if (evaluateExpression(expr, &val, &err)) {
-                    results.append(QJsonObject{
-                        {"expression", expr},
-                        {"ok", true},
-                        {"value", roundToDecimals(val, precision)},
-                        {"raw_value", val}
-                    });
-                } else {
-                    ++errCount;
-                    results.append(QJsonObject{
-                        {"expression", expr},
-                        {"ok", false},
-                        {"error", err}
-                    });
-                }
+                QJsonObject r = evaluate(ev.toString().trimmed());
+                const bool ok = !r.contains("error");
+                r.insert("ok", ok);
+                if (!ok) ++errCount;
+                results.append(r);
             }
             return makeOk(QJsonObject{
                 {"mode", QStringLiteral("expression")},
@@ -1444,21 +1599,20 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
         if (expr.isEmpty()) {
             return makeError(QStringLiteral("Передайте expression (или массив expressions) для вычисления."));
         }
-        double val = 0.0;
-        QString err;
-        if (!evaluateExpression(expr, &val, &err)) {
-            return makeError(err);
-        }
-        return makeOk(QJsonObject{
-            {"mode", QStringLiteral("expression")},
-            {"expression", expr},
-            {"value", roundToDecimals(val, precision)},
-            {"raw_value", val}
-        });
+        QJsonObject r = evaluate(expr);
+        if (r.contains("error")) return makeError(r.value("error").toString());
+        r.insert("mode", QStringLiteral("expression"));
+        return makeOk(r);
     }
 
     // ── Mode 2: Unit conversion (delegated to INT01 AiUnitCatalog) ──
     if (mode == QStringLiteral("convert") || mode == QStringLiteral("units")) {
+        bool profileOk = true;
+        if (args.contains("unit_profile")) AiUnitCatalog::parseProfile(args.value("unit_profile").toString(), &profileOk);
+        if (!profileOk) {
+            return makeError(QStringLiteral("Неизвестный unit_profile '%1'. Доступны: strict_unambiguous, metric_iso, imperial_us, imperial_uk.")
+                                 .arg(args.value("unit_profile").toString()));
+        }
         const AiUnitProfile profile = args.value("strict_units").toBool(false)
             ? AiUnitProfile::StrictUnambiguous
             : (args.contains("unit_profile")
@@ -1482,18 +1636,25 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
                 {"architectural_length", archLen},
                 {"meters", meters},
                 {"to_unit", conv.toCanonicalId},
-                {"value", roundToDecimals(conv.value, precision)},
+                {"value", shown(conv.value)},
                 {"raw_value", conv.value},
                 {"dimension", conv.dimensionId}
             });
         }
 
-        bool okVal = false;
-        const double inputVal = jsonToNumber(args.value("value"), &okVal);
-        if (!okVal) {
+        const AiCalcInput::ParsedNumber input = AiCalcInput::parseNumber(args.value("value"));
+        if (input.status == AiCalcInput::ParsedNumber::Ambiguous) {
+            return makeError(QStringLiteral("value '%1' неоднозначно: запятая может быть десятичной или разделять тысячи.").arg(args.value("value").toString()));
+        }
+        if (input.status != AiCalcInput::ParsedNumber::Ok) {
             return makeError(QStringLiteral("Не указано числовое значение value для конвертации."));
         }
-        const QString fromU = args.value("from_unit").toString().trimmed();
+        const double inputVal = input.value;
+        QString fromU = args.value("from_unit").toString().trimmed();
+        if (fromU.isEmpty()) fromU = input.suffix;
+        else if (!input.suffix.isEmpty() && input.suffix != fromU) {
+            return makeError(QStringLiteral("Единица в value ('%1') не совпадает с from_unit ('%2').").arg(input.suffix, fromU));
+        }
         const QString toU = args.value("to_unit").toString().trimmed();
         const AiUnitConversionResult res = AiUnitCatalog::convert(inputVal, fromU, toU, profile);
         if (!res.ok) {
@@ -1513,11 +1674,11 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
             {"from_canonical_id", res.fromCanonicalId},
             {"to_canonical_id", res.toCanonicalId},
             {"dimension", res.dimensionId},
-            {"value", roundToDecimals(res.value, precision)},
+            {"value", shown(res.value)},
             {"raw_value", res.value},
             {"formatted", QStringLiteral("%1 %2 = %3 %4")
                               .arg(QString::number(inputVal, 'g', 10), fromU,
-                                   QString::number(roundToDecimals(res.value, precision), 'g', 10), toU)}
+                                   QString::number(shown(res.value), 'g', 10), toU)}
         });
     }
 
@@ -1528,8 +1689,47 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
             return makeError(QStringLiteral("Передайте непустой массив items [{name, qty, unit_price?, unit_weight?, total?}]."));
         }
 
-        const double vatRate = args.contains("vat_rate") ? jsonToNumber(args.value("vat_rate")) : 0.0;
-        const bool vatIncluded = args.value("vat_included").toBool(false);
+        QStringList problems;
+        QStringList warnings;
+        // Reads the first filled cell among the aliases. Dashes and empty text mean "no value".
+        const auto readCell = [&](const QJsonObject &row, const QStringList &names, const QString &where, bool *present, QString *suffix) {
+            *present = false;
+            double value = 0.0;
+            for (const QString &name : names) {
+                const QJsonValue v = row.value(name);
+                const QString text = v.toString().trimmed();
+                if (v.isUndefined() || v.isNull()) continue;
+                if (v.isString() && (text.isEmpty() || text == QLatin1String("-") || text == QStringLiteral("–") || text == QStringLiteral("—"))) continue;
+                const AiCalcInput::ParsedNumber n = AiCalcInput::parseNumber(v);
+                const QString unit = n.suffix.toLower();
+                if (n.status != AiCalcInput::ParsedNumber::Ok || unit.startsWith(QStringLiteral("тыс")) || unit.startsWith(QStringLiteral("млн"))) {
+                    problems.append(QStringLiteral("%1, %2: '%3'").arg(where, name, v.isString() ? text : QStringLiteral("?")));
+                    continue;
+                }
+                if (*present && std::fabs(value - n.value) > 1e-9 * std::max(std::fabs(value), std::fabs(n.value)))
+                    problems.append(QStringLiteral("%1: %2 заданы разными значениями").arg(where, names.join(QLatin1Char('/'))));
+                if (!*present) {
+                    value = n.value;
+                    *suffix = n.suffix;
+                }
+                *present = true;
+            }
+            return value;
+        };
+        const QString inputData = QStringLiteral("исходные данные");
+
+        bool vatGiven = false;
+        QString vatSuffix;
+        const double vatRate = readCell(args, {QStringLiteral("vat_rate")}, inputData, &vatGiven, &vatSuffix);
+        if (vatGiven && (vatRate < 0.0 || vatRate > 100.0 || (vatRate > 0.0 && vatRate < 1.0) || (!vatSuffix.isEmpty() && vatSuffix != QLatin1String("%")))) {
+            return makeError(QStringLiteral("vat_rate задаётся в процентах от 1 до 100 (например 20), получено '%1'.").arg(args.value("vat_rate").toVariant().toString()));
+        }
+        const QJsonValue vatIncludedValue = args.value("vat_included");
+        const QString vatIncludedText = vatIncludedValue.toString().trimmed().toLower();
+        if (vatIncludedValue.isString() && vatIncludedText != QLatin1String("true") && vatIncludedText != QLatin1String("false")) {
+            return makeError(QStringLiteral("vat_included: ожидается true или false."));
+        }
+        const bool vatIncluded = vatIncludedValue.toBool(false) || vatIncludedText == QLatin1String("true");
 
         double totalQty = 0.0;
         double subtotalCost = 0.0;
@@ -1538,25 +1738,52 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
         bool hasWeight = false;
         QJsonArray rowsOut;
         QJsonArray rowDiscrepancies;
+        QStringList assumedQtyRows, emptyRows, pricelessRows, weightlessRows;
+        QSet<QString> unusedNumbers;
+        static const QSet<QString> kUsedKeys = {
+            QStringLiteral("qty"), QStringLiteral("quantity"), QStringLiteral("unit_price"), QStringLiteral("price"),
+            QStringLiteral("unit_weight"), QStringLiteral("weight"), QStringLiteral("total"), QStringLiteral("sum"), QStringLiteral("amount"),
+            QStringLiteral("pos"), QStringLiteral("position"), QStringLiteral("number"), QStringLiteral("no"), QStringLiteral("id"), QStringLiteral("name"), QStringLiteral("code")};
 
         for (int i = 0; i < items.size(); ++i) {
+            const QString where = QStringLiteral("строка %1").arg(i + 1);
+            if (!items.at(i).isObject()) {
+                problems.append(QStringLiteral("%1: не объект {name, qty, ...}").arg(where));
+                continue;
+            }
             const QJsonObject it = items.at(i).toObject();
             const QString name = it.value("name").toString(QStringLiteral("Поз. %1").arg(i + 1));
+            for (auto cell = it.constBegin(); cell != it.constEnd(); ++cell)
+                if (cell.value().isDouble() && !kUsedKeys.contains(cell.key())) unusedNumbers.insert(cell.key());
 
+            QString suffix;
             bool hasQty = false;
-            double qty = jsonToNumber(it.contains("qty") ? it.value("qty") : it.value("quantity"), &hasQty);
-            if (!hasQty) qty = 1.0;
+            double qty = readCell(it, {QStringLiteral("qty"), QStringLiteral("quantity")}, where, &hasQty, &suffix);
+            if (suffix == QLatin1String("%")) problems.append(QStringLiteral("%1: количество в процентах").arg(where));
 
             bool pOk = false;
-            double unitPrice = jsonToNumber(it.contains("unit_price") ? it.value("unit_price") : it.value("price"), &pOk);
+            const double unitPrice = readCell(it, {QStringLiteral("unit_price"), QStringLiteral("price")}, where, &pOk, &suffix);
             bool wOk = false;
-            double unitWeight = jsonToNumber(it.contains("unit_weight") ? it.value("unit_weight") : it.value("weight"), &wOk);
-
+            QString weightUnit;
+            double unitWeight = readCell(it, {QStringLiteral("unit_weight"), QStringLiteral("weight")}, where, &wOk, &weightUnit);
+            if (wOk && !weightUnit.isEmpty()) {
+                const AiUnitConversionResult kg = AiUnitCatalog::convert(unitWeight, weightUnit, QStringLiteral("kg"), AiUnitProfile::MetricIso);
+                if (kg.ok) unitWeight = kg.value;
+                else problems.append(QStringLiteral("%1: масса в неизвестной единице '%2'").arg(where, weightUnit));
+                if (kg.ok && kg.fromCanonicalId != QLatin1String("kg"))
+                    warnings.append(QStringLiteral("%1: масса переведена в кг из '%2'.").arg(where, weightUnit));
+            }
             bool claimedOk = false;
-            const QJsonValue claimedVal = it.contains("total") ? it.value("total")
-                                        : (it.contains("sum") ? it.value("sum") : it.value("amount"));
-            const double claimedTotal = jsonToNumber(claimedVal, &claimedOk);
+            const double claimedTotal = readCell(it, {QStringLiteral("total"), QStringLiteral("sum"), QStringLiteral("amount")}, where, &claimedOk, &suffix);
 
+            if (!hasQty) {
+                if (pOk || wOk) {
+                    qty = 1.0;
+                    assumedQtyRows.append(QString::number(i + 1));
+                } else if (!claimedOk) {
+                    emptyRows.append(QString::number(i + 1));
+                }
+            }
             totalQty += qty;
 
             double rowCost = 0.0;
@@ -1568,6 +1795,8 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
                 hasPrice = true;
                 rowCost = claimedTotal;
                 subtotalCost += rowCost;
+            } else if (hasQty) {
+                pricelessRows.append(QString::number(i + 1));
             }
 
             double rowWeight = 0.0;
@@ -1575,6 +1804,8 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
                 hasWeight = true;
                 rowWeight = qty * unitWeight;
                 totalWeight += rowWeight;
+            } else if (hasQty) {
+                weightlessRows.append(QString::number(i + 1));
             }
 
             if (pOk && claimedOk && std::fabs(rowCost - claimedTotal) > 0.015) {
@@ -1592,6 +1823,34 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
             if (wOk) rObj.insert("row_weight", roundToDecimals(rowWeight, 3));
             rowsOut.append(rObj);
         }
+
+        bool expectedTotalGiven = false, expectedWeightGiven = false;
+        QString ignoredSuffix;
+        const double expTot = readCell(args, {QStringLiteral("expected_total")}, inputData, &expectedTotalGiven, &ignoredSuffix);
+        const double expW = readCell(args, {QStringLiteral("expected_weight")}, inputData, &expectedWeightGiven, &ignoredSuffix);
+        if (!problems.isEmpty()) {
+            QJsonObject err = makeError(QStringLiteral("Итог не посчитан: не удалось прочитать ячейки (%1): %2.")
+                                            .arg(problems.size())
+                                            .arg(QStringList(problems.mid(0, 20)).join(QStringLiteral("; "))));
+            err.insert(QStringLiteral("unreadable_cells"), QJsonArray::fromStringList(problems));
+            return err;
+        }
+        const auto rowsWarning = [&](const QStringList &rows, const QString &text) {
+            if (rows.isEmpty()) return;
+            warnings.append(text.arg(QStringList(rows.mid(0, 20)).join(QStringLiteral(", ")) + (rows.size() > 20 ? QStringLiteral(" и ещё %1").arg(rows.size() - 20) : QString())));
+        };
+        rowsWarning(assumedQtyRows, QStringLiteral("Количество не указано и принято равным 1, строки: %1."));
+        rowsWarning(emptyRows, QStringLiteral("В строках нет чисел, в итог они не вошли: %1."));
+        if (hasPrice) rowsWarning(pricelessRows, QStringLiteral("Нет цены, в стоимость не вошли строки: %1."));
+        if (hasWeight) rowsWarning(weightlessRows, QStringLiteral("Нет массы, в общую массу не вошли строки: %1."));
+        if (!unusedNumbers.isEmpty()) {
+            QStringList names(unusedNumbers.cbegin(), unusedNumbers.cend());
+            names.sort();
+            warnings.append(QStringLiteral("Числовые поля не использованы: %1. Поддерживаются qty, unit_price, unit_weight, total.").arg(names.join(QStringLiteral(", "))));
+        }
+        if (vatIncluded && vatRate == 0.0) warnings.append(QStringLiteral("vat_included задан без ставки vat_rate: НДС не выделен."));
+        if (vatRate > 0.0 && !hasPrice) warnings.append(QStringLiteral("Цен в таблице нет: НДС не посчитан."));
+        if (expectedWeightGiven && !hasWeight) warnings.append(QStringLiteral("Масс в таблице нет: expected_weight не проверен."));
 
         double netCost = subtotalCost;
         double vatAmount = 0.0;
@@ -1625,245 +1884,185 @@ QJsonObject AiEngineeringTools::engineeringCalc(const QJsonObject &args)
         if (hasWeight) {
             res.insert("total_weight", roundToDecimals(totalWeight, 3));
         }
-        if (args.contains("expected_total")) {
-            const double expTot = jsonToNumber(args.value("expected_total"));
+        if (expectedTotalGiven) {
             const double cmpVal = hasPrice ? grossCost : totalQty;
             const double diff = cmpVal - expTot;
             res.insert("expected_total", roundToDecimals(expTot, 2));
             res.insert("total_matches", std::fabs(diff) <= 0.02);
             res.insert("total_diff", roundToDecimals(diff, 2));
         }
-        if (args.contains("expected_weight") && hasWeight) {
-            const double expW = jsonToNumber(args.value("expected_weight"));
+        if (expectedWeightGiven && hasWeight) {
             const double diff = totalWeight - expW;
             res.insert("expected_weight", roundToDecimals(expW, 3));
             res.insert("weight_matches", std::fabs(diff) <= 0.01);
             res.insert("weight_diff", roundToDecimals(diff, 3));
         }
+        if (!warnings.isEmpty()) res.insert("warnings", QJsonArray::fromStringList(warnings));
         return makeOk(res);
     }
 
     // ── Mode 4: Standard engineering formulas ──
     if (mode == QStringLiteral("formula")) {
         const QString f = formulaName;
-        const QJsonObject p = args.contains("params") ? args.value("params").toObject() : args;
-        auto num = [&](const char *k, double defVal) -> double {
-            return p.contains(QLatin1String(k)) ? jsonToNumber(p.value(QLatin1String(k))) : defVal;
-        };
+        QJsonObject p = args.contains("params") ? args.value("params").toObject() : args;
         QString requestedProfile = p.value(QStringLiteral("calc_profile")).toString().trimmed();
-        if (requestedProfile.isEmpty()) {
-            requestedProfile = args.value(QStringLiteral("calc_profile")).toString().trimmed();
-        }
+        if (requestedProfile.isEmpty()) requestedProfile = args.value(QStringLiteral("calc_profile")).toString().trimmed();
+        if (requestedProfile.isEmpty()) requestedProfile = QStringLiteral("pue_legacy_380");
         AiCalcProfile calcProfile;
-        QString effectiveProfileId = QStringLiteral("pue_legacy_380");
-        if (!requestedProfile.isEmpty()) {
-            if (!AiCalcRegistry::resolveProfile(requestedProfile, &calcProfile)) {
-                return makeError(QStringLiteral("Неизвестный расчётный профиль calc_profile: %1").arg(requestedProfile));
-            }
-            effectiveProfileId = calcProfile.id;
-        } else {
-            AiCalcRegistry::resolveProfile(QStringLiteral("pue_legacy_380"), &calcProfile);
+        if (!AiCalcRegistry::resolveProfile(requestedProfile, &calcProfile)) {
+            return makeError(QStringLiteral("Неизвестный расчётный профиль calc_profile: %1").arg(requestedProfile));
         }
+        for (const char *key : {"mode", "formula", "calc_profile", "precision", "params"}) p.remove(QLatin1String(key));
 
-        if (f == QStringLiteral("three_phase_current") || f == QStringLiteral("3phase_current")) {
-            const double pKw = num("P_kw", num("p_kw", 0.0));
-            const double uV = num("U_v", num("u_v", calcProfile.threePhaseVoltageV));
-            const double cosPhi = num("cos_phi", calcProfile.defaultCosPhi);
-            const double eta = num("eta", 1.0);
-            if (pKw <= 0.0 || uV <= 0.0 || cosPhi <= 0.0 || cosPhi > 1.0 || eta <= 0.0) {
-                return makeError(QStringLiteral("three_phase_current: укажите корректные P_kw > 0, U_v > 0, 0 < cos_phi <= 1, eta > 0."));
-            }
-            const double iA = (pKw * 1000.0) / (std::sqrt(3.0) * uV * cosPhi * eta);
-            const double sKva = pKw / (cosPhi * eta);
-            const double qKvar = sKva * std::sqrt(std::max(0.0, 1.0 - cosPhi * cosPhi));
-            return makeOk(QJsonObject{
-                {"mode", "formula"}, {"formula", "three_phase_current"},
-                {"calc_profile", effectiveProfileId}, {"U_v", uV},
-                {"expression", "I = (P_kw * 1000) / (sqrt(3) * U_v * cos_phi * eta)"},
-                {"I_a", roundToDecimals(iA, 2)},
-                {"S_kva", roundToDecimals(sKva, 2)},
-                {"Q_kvar", roundToDecimals(qKvar, 2)}
-            });
-        }
-
-        if (f == QStringLiteral("single_phase_current") || f == QStringLiteral("1phase_current")) {
-            const double pKw = num("P_kw", num("p_kw", 0.0));
-            const double uV = num("U_v", num("u_v", calcProfile.singlePhaseVoltageV));
-            const double cosPhi = num("cos_phi", 0.9);
-            const double eta = num("eta", 1.0);
-            if (pKw <= 0.0 || uV <= 0.0 || cosPhi <= 0.0 || cosPhi > 1.0 || eta <= 0.0) {
-                return makeError(QStringLiteral("single_phase_current: укажите корректные P_kw > 0, U_v > 0, 0 < cos_phi <= 1."));
-            }
-            const double iA = (pKw * 1000.0) / (uV * cosPhi * eta);
-            const double sKva = pKw / (cosPhi * eta);
-            return makeOk(QJsonObject{
-                {"mode", "formula"}, {"formula", "single_phase_current"},
-                {"calc_profile", effectiveProfileId}, {"U_v", uV},
-                {"expression", "I = (P_kw * 1000) / (U_v * cos_phi * eta)"},
-                {"I_a", roundToDecimals(iA, 2)},
-                {"S_kva", roundToDecimals(sKva, 2)}
-            });
-        }
-
-        if (f == QStringLiteral("voltage_drop")) {
-            const double lM = num("L_m", num("l_m", 0.0));
-            const double sMm2 = num("S_mm2", num("s_mm2", 0.0));
-            const int phases = static_cast<int>(num("phases", 3.0));
-            const double defaultUv = (phases == 3) ? calcProfile.threePhaseVoltageV : calcProfile.singlePhaseVoltageV;
-            const double uV = num("U_v", num("u_v", defaultUv));
-            const double cosPhi = num("cos_phi", calcProfile.defaultCosPhi);
-            const QString mat = p.value("material").toString("cu").trimmed().toLower();
-            const double rho = (mat == "al" || mat == "алюминий") ? calcProfile.rhoAlOhmMm2PerM : calcProfile.rhoCuOhmMm2PerM; // Ohm*mm2/m at 20C
-            double iA = num("I_a", num("i_a", 0.0));
-            if (iA <= 0.0) {
-                const double pKw = num("P_kw", num("p_kw", 0.0));
-                if (pKw > 0.0) {
-                    iA = (phases == 3)
-                        ? (pKw * 1000.0) / (std::sqrt(3.0) * uV * cosPhi)
-                        : (pKw * 1000.0) / (uV * cosPhi);
-                }
-            }
-            if (lM <= 0.0 || sMm2 <= 0.0 || uV <= 0.0 || iA <= 0.0) {
-                return makeError(QStringLiteral("voltage_drop: укажите L_m > 0, S_mm2 > 0, U_v > 0 и I_a (или P_kw)."));
-            }
-            const double factor = (phases == 3) ? std::sqrt(3.0) : 2.0;
-            const double dU = factor * iA * (rho * lM / sMm2) * cosPhi;
-            const double dUPct = (dU / uV) * 100.0;
-            return makeOk(QJsonObject{
-                {"mode", "formula"}, {"formula", "voltage_drop"},
-                {"calc_profile", effectiveProfileId}, {"U_v", uV},
-                {"material", mat}, {"rho_ohm_mm2_m", rho}, {"I_a", roundToDecimals(iA, 2)},
-                {"dU_v", roundToDecimals(dU, 3)},
-                {"dU_percent", roundToDecimals(dUPct, 2)}
-            });
-        }
-
-        if (f == QStringLiteral("pipe_flow")) {
-            const double dMm = num("D_mm", num("d_mm", 0.0));
-            if (dMm <= 0.0) return makeError(QStringLiteral("pipe_flow: укажите внутренний диаметр D_mm > 0."));
-            const double dM = dMm / 1000.0;
-            const double area = kPi * dM * dM / 4.0;
-            double vMs = num("V_ms", num("v_ms", -1.0));
-            double qM3h = num("Q_m3h", num("q_m3h", -1.0));
-            double qLs = num("Q_ls", num("q_ls", -1.0));
-            if (vMs >= 0.0) {
-                const double qM3s = area * vMs;
-                qM3h = qM3s * 3600.0;
-                qLs = qM3s * 1000.0;
-            } else if (qM3h >= 0.0) {
-                const double qM3s = qM3h / 3600.0;
-                vMs = qM3s / area;
-                qLs = qM3s * 1000.0;
-            } else if (qLs >= 0.0) {
-                const double qM3s = qLs / 1000.0;
-                vMs = qM3s / area;
-                qM3h = qM3s * 3600.0;
+        // These formulas belong to the calculation registry; this mode only keeps its own field names.
+        static const QHash<QString, QString> kRegistryFormulas = {
+            {QStringLiteral("three_phase_current"), QStringLiteral("three_phase_current")},
+            {QStringLiteral("3phase_current"), QStringLiteral("three_phase_current")},
+            {QStringLiteral("single_phase_current"), QStringLiteral("single_phase_current")},
+            {QStringLiteral("1phase_current"), QStringLiteral("single_phase_current")},
+            {QStringLiteral("voltage_drop"), QStringLiteral("voltage_drop")},
+            {QStringLiteral("pipe_flow"), QStringLiteral("pipe_flow")}};
+        if (kRegistryFormulas.contains(f)) {
+            const QString id = kRegistryFormulas.value(f);
+            const AiCalcResult r = AiCalcRegistry::execute(id, p, calcProfile.id);
+            if (!r.ok) return makeError(QStringLiteral("%1: %2").arg(id, r.errorMessage));
+            QJsonObject res{{"mode", "formula"}, {"formula", id}};
+            const auto input = [&](const char *name) {
+                for (const AiCalcInputValue &v : r.resolvedInputs)
+                    if (v.name == QLatin1String(name)) return v.value;
+                return 0.0;
+            };
+            if (id == QLatin1String("pipe_flow")) {
+                res.insert("D_mm", input("D_mm"));
+                res.insert("area_m2", r.outputs.value(QStringLiteral("area_m2")));
+                res.insert("velocity_ms", r.outputs.value(QStringLiteral("V_ms")));
+                res.insert("flow_m3h", r.outputs.value(QStringLiteral("Q_m3h")));
+                res.insert("flow_ls", r.outputs.value(QStringLiteral("Q_ls")));
+                res.insert("volume_per_m_l", displayValue(kPi * input("D_mm") * input("D_mm") / 4000.0, 3, 3));
             } else {
-                return makeError(QStringLiteral("pipe_flow: укажите скорость V_ms или расход Q_m3h / Q_ls."));
+                res.insert("calc_profile", r.calcProfileId);
+                res.insert("U_v", input("U_v"));
+                res.insert("cos_phi", input("cos_phi"));
+                if (id == QLatin1String("three_phase_current")) res.insert("expression", "I = (P_kw * 1000) / (sqrt(3) * U_v * cos_phi * eta)");
+                if (id == QLatin1String("single_phase_current")) res.insert("expression", "I = (P_kw * 1000) / (U_v * cos_phi * eta)");
+                if (id == QLatin1String("voltage_drop")) res.insert("material", r.details.value(QStringLiteral("material")));
+                for (auto it = r.outputs.constBegin(); it != r.outputs.constEnd(); ++it) res.insert(it.key(), it.value());
             }
-            return makeOk(QJsonObject{
-                {"mode", "formula"}, {"formula", "pipe_flow"},
-                {"D_mm", dMm},
-                {"area_m2", roundToDecimals(area, 6)},
-                {"velocity_ms", roundToDecimals(vMs, 3)},
-                {"flow_m3h", roundToDecimals(qM3h, 3)},
-                {"flow_ls", roundToDecimals(qLs, 3)},
-                {"volume_per_m_l", roundToDecimals(area * 1000.0, 3)}
-            });
+            if (!r.warnings.isEmpty()) res.insert("warnings", QJsonArray::fromStringList(r.warnings));
+            return makeOk(res);
         }
+
+        FormulaParams in(p);
+        QStringList warnings;
+        // Reports unreadable parameters first, then a failed domain check, then the result with its warnings.
+        const auto finish = [&](bool valid, const QString &requirement, QJsonObject res) {
+            if (!in.error().isEmpty()) return makeError(QStringLiteral("%1: %2.").arg(f, in.error()));
+            if (!valid) return makeError(QStringLiteral("%1: %2").arg(f, requirement));
+            if (!in.unknownNames().isEmpty())
+                warnings.append(QStringLiteral("Параметры не использованы: %1.").arg(in.unknownNames().join(QStringLiteral(", "))));
+            for (auto it = res.begin(); it != res.end(); ++it) {
+                if (it.value().isDouble() && !std::isfinite(it.value().toDouble()))
+                    return makeError(QStringLiteral("%1: результат не является конечным числом.").arg(f));
+            }
+            res.insert("mode", "formula");
+            res.insert("formula", f);
+            if (!warnings.isEmpty()) res.insert("warnings", QJsonArray::fromStringList(warnings));
+            return makeOk(res);
+        };
+        const auto differ = [](double a, double b) { return std::fabs(a - b) > 0.02 * std::max(std::fabs(a), std::fabs(b)); };
+        const QString densityRule = QStringLiteral("density задаётся в кг/м3 (от 100 до 25000).");
+        const auto densityOk = [](double d) { return d >= 100.0 && d <= 25000.0; };
 
         if (f == QStringLiteral("pipe_volume")) {
-            const double dMm = num("D_mm", num("d_mm", 0.0));
-            const double lM = num("L_m", num("l_m", 0.0));
-            const double dOuterMm = num("D_outer_mm", dMm);
-            if (dMm <= 0.0 || lM <= 0.0) return makeError(QStringLiteral("pipe_volume: укажите D_mm > 0 и L_m > 0."));
-            const double dM = dMm / 1000.0;
-            const double volM3 = (kPi * dM * dM / 4.0) * lM;
-            const double surfM2 = kPi * (dOuterMm / 1000.0) * lM;
-            return makeOk(QJsonObject{
-                {"mode", "formula"}, {"formula", "pipe_volume"},
-                {"volume_m3", roundToDecimals(volM3, 4)},
-                {"volume_l", roundToDecimals(volM3 * 1000.0, 2)},
-                {"outer_surface_m2", roundToDecimals(surfM2, 3)}
+            const double dMm = in.number({"D_mm", "d_mm"}, "mm", 0.0);
+            const double lM = in.number({"L_m", "l_m"}, "m", 0.0);
+            const double dOuterMm = in.number({"D_outer_mm", "d_outer_mm"}, "mm", dMm);
+            if (!in.has({"D_outer_mm", "d_outer_mm"}))
+                warnings.append(QStringLiteral("D_outer_mm не задан: площадь поверхности посчитана по внутреннему диаметру."));
+            const double volM3 = kPi * dMm * dMm / 4e6 * lM;
+            return finish(dMm > 0.0 && lM > 0.0 && dOuterMm >= dMm, QStringLiteral("укажите D_mm > 0, L_m > 0 и D_outer_mm не меньше D_mm."), QJsonObject{
+                {"volume_m3", displayValue(volM3, 4, 4)},
+                {"volume_l", displayValue(volM3 * 1000.0, 2, 4)},
+                {"outer_surface_m2", displayValue(kPi * dOuterMm / 1000.0 * lM, 3, 4)}
             });
         }
 
         if (f == QStringLiteral("heat_power")) {
-            double dT = num("dT_c", num("dt_c", 0.0));
-            if (dT <= 0.0 && p.contains("t1_c") && p.contains("t2_c")) {
-                dT = std::fabs(num("t1_c", 0.0) - num("t2_c", 0.0));
+            double dT = in.number({"dT_c", "dt_c"}, "K", 0.0);
+            const double t1 = in.number({"t1_c"}, "degC", 0.0);
+            const double t2 = in.number({"t2_c"}, "degC", 0.0);
+            const bool bothTemperatures = in.has({"t1_c"}) && in.has({"t2_c"});
+            if (bothTemperatures) {
+                if (in.has({"dT_c", "dt_c"}) && differ(dT, std::fabs(t1 - t2)))
+                    return makeError(QStringLiteral("heat_power: dT_c противоречит t1_c и t2_c."));
+                dT = std::fabs(t1 - t2);
             }
-            if (dT <= 0.0) return makeError(QStringLiteral("heat_power: укажите перепад температур dT_c > 0 (или t1_c и t2_c)."));
-            const double cp = num("cp_kj_kgk", 4.1868); // water specific heat
-            const double rho = num("rho_kg_m3", 1000.0);
+            const double cp = in.number({"cp_kj_kgk"}, "", 4.1868); // water
+            const double rho = in.number({"rho_kg_m3"}, "", 1000.0);
+            const bool hasMassFlow = in.has({"G_th", "g_th"}), hasVolumeFlow = in.has({"G_m3h", "g_m3h"});
+            const bool hasKw = in.has({"Q_kw", "q_kw"}), hasGcal = in.has({"Q_gcal_h", "q_gcal_h"});
+            const double gMass = in.number({"G_th", "g_th"}, "t/h", 0.0);
+            const double gVolume = in.number({"G_m3h", "g_m3h"}, "m3/h", 0.0);
+            const double qGiven = in.number({"Q_kw", "q_kw"}, "kW", 0.0);
+            const double qGcal = in.number({"Q_gcal_h", "q_gcal_h"}, "gcal/h", 0.0);
+            const bool valid = dT > 0.0 && cp > 0.0 && rho > 0.0;
+            const QString need = QStringLiteral("укажите перепад dT_c > 0 (или t1_c и t2_c) и расход (G_m3h / G_th) или мощность (Q_kw / Q_gcal_h) > 0.");
+            if (!valid || !in.error().isEmpty() || !(hasMassFlow || hasVolumeFlow || hasKw || hasGcal)) return finish(false, need, {});
+            if (hasMassFlow && hasVolumeFlow && differ(gMass, gVolume * rho / 1000.0)) return makeError(QStringLiteral("heat_power: G_th противоречит G_m3h."));
+            if (hasKw && hasGcal && differ(qGiven, qGcal * 1163.0)) return makeError(QStringLiteral("heat_power: Q_kw противоречит Q_gcal_h."));
 
-            if (p.contains("G_m3h") || p.contains("g_m3h") || p.contains("G_th") || p.contains("g_th")) {
-                const double gTh = p.contains("G_th") || p.contains("g_th")
-                    ? num("G_th", num("g_th", 0.0))
-                    : num("G_m3h", num("g_m3h", 0.0)) * (rho / 1000.0);
+            const double gTh = hasMassFlow ? gMass : gVolume * rho / 1000.0;
+            const double qInput = hasKw ? qGiven : qGcal * 1163.0;
+            if (hasMassFlow || hasVolumeFlow) {
                 const double qKw = gTh * 1000.0 * cp * dT / 3600.0;
-                const double qGcalH = qKw / 1163.0;
-                return makeOk(QJsonObject{
-                    {"mode", "formula"}, {"formula", "heat_power"},
-                    {"G_th", roundToDecimals(gTh, 3)}, {"dT_c", dT},
-                    {"Q_kw", roundToDecimals(qKw, 3)},
-                    {"Q_mw", roundToDecimals(qKw / 1000.0, 4)},
-                    {"Q_gcal_h", roundToDecimals(qGcalH, 5)}
+                if ((hasKw || hasGcal) && differ(qKw, qInput))
+                    return makeError(QStringLiteral("heat_power: расход и мощность противоречат друг другу (по расходу %1 кВт).").arg(qKw, 0, 'g', 6));
+                return finish(gTh > 0.0, need, QJsonObject{
+                    {"G_th", displayValue(gTh, 3, 4)}, {"dT_c", dT}, {"cp_kj_kgk", cp}, {"rho_kg_m3", rho},
+                    {"Q_kw", displayValue(qKw, 3, 4)},
+                    {"Q_mw", displayValue(qKw / 1000.0, 4, 4)},
+                    {"Q_gcal_h", displayValue(qKw / 1163.0, 5, 4)}
                 });
             }
-            if (p.contains("Q_kw") || p.contains("q_kw") || p.contains("Q_gcal_h") || p.contains("q_gcal_h")) {
-                const double qKw = (p.contains("Q_gcal_h") || p.contains("q_gcal_h"))
-                    ? num("Q_gcal_h", num("q_gcal_h", 0.0)) * 1163.0
-                    : num("Q_kw", num("q_kw", 0.0));
-                const double gKgS = qKw / (cp * dT);
-                const double gTh = gKgS * 3.6;
-                const double gM3h = gTh * (1000.0 / rho);
-                return makeOk(QJsonObject{
-                    {"mode", "formula"}, {"formula", "heat_power"},
-                    {"Q_kw", roundToDecimals(qKw, 3)}, {"dT_c", dT},
-                    {"G_th", roundToDecimals(gTh, 3)},
-                    {"G_m3h", roundToDecimals(gM3h, 3)},
-                    {"G_ls", roundToDecimals(gM3h / 3.6, 3)}
-                });
-            }
-            return makeError(QStringLiteral("heat_power: укажите расход (G_m3h / G_th) или тепловую мощность (Q_kw / Q_gcal_h)."));
+            const double flowTh = qInput / (cp * dT) * 3.6;
+            const double flowM3h = flowTh * 1000.0 / rho;
+            return finish(qInput > 0.0, need, QJsonObject{
+                {"Q_kw", displayValue(qInput, 3, 4)}, {"dT_c", dT}, {"cp_kj_kgk", cp}, {"rho_kg_m3", rho},
+                {"G_th", displayValue(flowTh, 3, 4)},
+                {"G_m3h", displayValue(flowM3h, 3, 4)},
+                {"G_ls", displayValue(flowM3h / 3.6, 3, 4)}
+            });
         }
 
         if (f == QStringLiteral("steel_pipe_weight")) {
-            const double dOut = num("D_outer_mm", num("d_outer_mm", 0.0));
-            const double wall = num("wall_mm", 0.0);
-            const double lM = num("L_m", num("l_m", 1.0));
-            const double density = num("density", 7850.0);
-            if (dOut <= 0.0 || wall <= 0.0 || wall * 2.0 >= dOut) {
-                return makeError(QStringLiteral("steel_pipe_weight: укажите корректные D_outer_mm > 2 * wall_mm > 0."));
-            }
-            // Standard formula: m = pi * (D - s) * s * rho
+            const double dOut = in.number({"D_outer_mm", "d_outer_mm"}, "mm", 0.0);
+            const double wall = in.number({"wall_mm"}, "mm", 0.0);
+            const double lM = in.number({"L_m", "l_m"}, "m", 1.0);
+            const double density = in.number({"density"}, "", 7850.0);
+            if (!in.has({"L_m", "l_m"})) warnings.append(QStringLiteral("L_m не задана: общая масса посчитана для 1 м."));
+            if (!densityOk(density)) return finish(false, densityRule, {});
+            // m = pi * (D - s) * s * rho
             const double perM = kPi * ((dOut - wall) / 1000.0) * (wall / 1000.0) * density;
-            const double totKg = perM * lM;
-            return makeOk(QJsonObject{
-                {"mode", "formula"}, {"formula", "steel_pipe_weight"},
+            return finish(dOut > 0.0 && wall > 0.0 && wall * 2.0 < dOut && lM > 0.0, QStringLiteral("укажите корректные D_outer_mm > 2 * wall_mm > 0 и L_m > 0."), QJsonObject{
                 {"inner_d_mm", roundToDecimals(dOut - 2.0 * wall, 2)},
-                {"weight_per_m_kg", roundToDecimals(perM, 3)},
-                {"total_weight_kg", roundToDecimals(totKg, 3)},
-                {"total_weight_t", roundToDecimals(totKg / 1000.0, 4)}
+                {"weight_per_m_kg", displayValue(perM, 3, 4)},
+                {"total_weight_kg", displayValue(perM * lM, 3, 4)},
+                {"total_weight_t", displayValue(perM * lM / 1000.0, 4, 4)}
             });
         }
 
         if (f == QStringLiteral("concrete_volume")) {
-            const double l = num("length_m", 0.0);
-            const double w = num("width_m", 0.0);
-            const double h = num("height_m", 0.0);
-            const double cnt = num("count", 1.0);
-            const double dens = num("density", 2400.0);
-            if (l <= 0.0 || w <= 0.0 || h <= 0.0 || cnt <= 0.0) {
-                return makeError(QStringLiteral("concrete_volume: укажите length_m, width_m, height_m > 0."));
-            }
+            const double l = in.number({"length_m"}, "m", 0.0);
+            const double w = in.number({"width_m"}, "m", 0.0);
+            const double h = in.number({"height_m"}, "m", 0.0);
+            const double cnt = in.number({"count"}, "", 1.0);
+            const double dens = in.number({"density"}, "", 2400.0);
+            if (!densityOk(dens)) return finish(false, densityRule, {});
             const double vol = l * w * h * cnt;
-            return makeOk(QJsonObject{
-                {"mode", "formula"}, {"formula", "concrete_volume"},
-                {"volume_m3", roundToDecimals(vol, 4)},
-                {"mass_kg", roundToDecimals(vol * dens, 1)},
-                {"mass_t", roundToDecimals(vol * dens / 1000.0, 3)}
+            return finish(l > 0.0 && w > 0.0 && h > 0.0 && cnt > 0.0, QStringLiteral("укажите length_m, width_m, height_m, count > 0."), QJsonObject{
+                {"volume_m3", displayValue(vol, 4, 4)},
+                {"mass_kg", displayValue(vol * dens, 1, 4)},
+                {"mass_t", displayValue(vol * dens / 1000.0, 3, 4)}
             });
         }
 

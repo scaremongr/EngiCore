@@ -68,6 +68,8 @@ private slots:
     void testIfcPolygonalFaceSetAndCompactMechanicalSlicing();
     void testBuildCad3dParametricAndScriptAdapters();
     void testW312EngineeringSolverLinearRootUnitsAndSandbox();
+    void testSimpleCalcModes_data();
+    void testSimpleCalcModes();
     void testNotebookStrictness_data();
     void testNotebookStrictness();
     void testNotebookRecursionAndLimits();
@@ -4910,6 +4912,87 @@ void tst_AiEng::testS306Mechanical2dSectionHatchCenterlinesAndZeroCollisions()
              qPrintable(QStringLiteral("S3-06 expected quality score >= 88, got %1 (quality=%2)")
                             .arg(score)
                             .arg(QString::fromUtf8(QJsonDocument(qScore).toJson(QJsonDocument::Compact)).left(1200))));
+}
+
+// key "" means that the call must be refused; a non-zero `warnings` asks for at least one warning.
+void tst_AiEng::testSimpleCalcModes_data()
+{
+    QTest::addColumn<QString>("json");
+    QTest::addColumn<QString>("key");
+    QTest::addColumn<double>("expected");
+    QTest::addColumn<bool>("warned");
+    const auto ok = [](const char *json, const char *key, double v, bool warned = false) { QTest::newRow(json) << QString::fromUtf8(json) << QString::fromLatin1(key) << v << warned; };
+    const auto refused = [](const char *json) { QTest::newRow(json) << QString::fromUtf8(json) << QString() << 0.0 << false; };
+
+    // Expressions: names are case-sensitive, constants do not hide missing values.
+    ok(R"~({"expression":"E*I/L^2","params":{"E":2.06e11,"I":1e-6,"L":2}})~", "value", 51500);
+    ok(R"~({"expression":"a*x + 1e5","params":{"a":2,"x":3}})~", "value", 100006);
+    ok(R"~({"expression":"сумма*2","params":{"сумма":4}})~", "value", 8);
+    ok(R"~({"expression":"p*2","params":{"P":"2,5"}})~", "value", 5);
+    ok(R"~({"expression":"a+1","params":{"a":1,"cosphi":0.5}})~", "value", 2, true);
+    ok(R"~({"expression":"log(8,2)+lg(100)"})~", "value", 5);
+    ok(R"~({"expression":"round(1234,-2)"})~", "value", 1200);
+    ok(R"~({"expression":"1/3e7"})~", "value", 3.33333e-8);
+    refused(R"~({"expression":"1e200*1e120"})~");
+    refused(R"~({"expression":"E*2"})~");
+    refused(R"~({"expression":"e*2","params":{"E":5}})~");
+    refused(R"~({"expression":"a*2","params":{"a":"5 мм"}})~");
+    refused(R"~({"expression":"1/(1e200*1e200)"})~");
+    refused(R"~({"expression":"sum(3,5;2)"})~");
+    refused(R"~({"expression":"max(1, acos(2))"})~");
+    refused(R"~({"expression":"1+1","precision":"два"})~");
+
+    // Units: 1 GPa = 1e9 Pa, 1 mbar = 100 Pa, Mt/m prefixes are read as written.
+    ok(R"~({"mode":"convert","value":206,"from_unit":"ГПа","to_unit":"МПа"})~", "value", 206000);
+    ok(R"~({"mode":"convert","value":"5 мВт","to_unit":"Вт"})~", "value", 0.005);
+    ok(R"~({"mode":"convert","value":5,"from_unit":"МВт","to_unit":"кВт"})~", "value", 5000);
+    refused(R"~({"mode":"convert","value":"5 мм","from_unit":"см","to_unit":"м"})~");
+    refused(R"~({"mode":"convert","value":"1,250","from_unit":"мм","to_unit":"м"})~");
+    refused(R"~({"mode":"convert","value":1,"from_unit":"gal","to_unit":"l","unit_profile":"metrc"})~");
+
+    // Tables.
+    ok(R"~({"mode":"table_sum","items":[{"qty":2,"unit_price":"1 234,50 руб."}]})~", "grand_total_with_vat", 2469);
+    ok(R"~({"mode":"table_sum","items":[{"qty":2,"unit_price":10},{"qty":1,"unit_price":"—"}]})~", "grand_total_with_vat", 20, true);
+    ok(R"~({"mode":"table_sum","items":[{"name":"Раздел 1"},{"qty":2,"unit_price":10}]})~", "total_qty", 2, true);
+    ok(R"~({"mode":"table_sum","items":[{"unit_price":10}]})~", "total_qty", 1, true);
+    ok(R"~({"mode":"table_sum","items":[{"qty":2,"unit_weight":"1,5 т"}]})~", "total_weight", 3000, true);
+    refused(R"~({"mode":"table_sum","items":[{"qty":2,"unit_price":"по запросу"}]})~");
+    refused(R"~({"mode":"table_sum","items":[{"qty":2,"unit_price":"5 тыс. руб"}]})~");
+    refused(R"~({"mode":"table_sum","items":[{"qty":1,"unit_price":10}],"expected_total":"нет"})~");
+    refused(R"~({"mode":"table_sum","vat_rate":0.2,"items":[{"qty":1,"unit_price":10}]})~");
+    refused(R"~({"mode":"table_sum","vat_included":"да","items":[{"qty":1,"unit_price":10}]})~");
+
+    // Formulas. I = 45000/(sqrt3*380*0.85) = 80.44 A; DN pipe area pi*0.05^2/4 at 1 m/s = 7.069 m3/h.
+    ok(R"~({"mode":"formula","formula":"three_phase_current","params":{"P_kw":45}})~", "I_a", 80.44);
+    ok(R"~({"mode":"formula","formula":"voltage_drop","params":{"I_a":20,"L_m":50,"S_mm2":4,"material":"алюминий"}})~", "dU_v", 10.379);
+    ok(R"~({"mode":"formula","formula":"pipe_flow","params":{"d_mm":50,"v_ms":1}})~", "flow_m3h", 7.069);
+    ok(R"~({"mode":"formula","formula":"steel_pipe_weight","params":{"D_outer_mm":108,"wall_mm":4,"L_m":"10 м"}})~", "total_weight_kg", 102.59);
+    ok(R"~({"mode":"formula","formula":"steel_pipe_weight","params":{"D_outer_mm":108,"wall_mm":4}})~", "total_weight_kg", 10.259, true);
+    ok(R"~({"mode":"formula","formula":"concrete_volume","params":{"length_m":2,"width_m":3,"height_m":0.5,"lenght":1}})~", "volume_m3", 3, true);
+    refused(R"~({"mode":"formula","formula":"concrete_volume","params":{"length_m":2,"width_m":3,"height_m":0.5,"density":2.4}})~");
+    refused(R"~({"mode":"formula","formula":"steel_pipe_weight","params":{"D_outer_mm":108,"wall_mm":4,"L_m":"много"}})~");
+    refused(R"~({"mode":"formula","formula":"heat_power","params":{"G_m3h":10,"dT_c":20,"Q_kw":100}})~");
+    refused(R"~({"mode":"formula","formula":"heat_power","params":{"G_m3h":10,"t1_c":95,"t2_c":70,"dT_c":20}})~");
+}
+void tst_AiEng::testSimpleCalcModes()
+{
+    QFETCH(QString, json);
+    QFETCH(QString, key);
+    QFETCH(double, expected);
+    QFETCH(bool, warned);
+    const QJsonObject args = QJsonDocument::fromJson(json.toUtf8()).object();
+    QVERIFY(!args.isEmpty());
+    const QJsonObject rep = AiEngineeringTools::engineeringCalc(args);
+    const QByteArray text = QJsonDocument(rep).toJson(QJsonDocument::Compact);
+    QVERIFY2(rep.value(QStringLiteral("ok")).toBool() == !key.isEmpty(), text.constData());
+    if (key.isEmpty()) {
+        QVERIFY(!rep.value(QStringLiteral("error")).toString().isEmpty());
+        return;
+    }
+    const QJsonObject r = rep.value(QStringLiteral("result")).toObject();
+    QVERIFY2(r.contains(key), text.constData());
+    QVERIFY2(std::abs(r.value(key).toDouble() - expected) <= 1e-4 * std::max(1e-9, std::abs(expected)), text.constData());
+    if (warned) QVERIFY2(!r.value(QStringLiteral("warnings")).toArray().isEmpty(), text.constData());
 }
 
 // Expected values are elementary algebra or definitions.
