@@ -633,9 +633,53 @@ private slots:
 
     void unsupportedGeometryIsReportedByTheProvider()
     {
-        // Wall clipped by a half space: honest "unsupported" at provider level (correct behaviour)
-        const QString f = clippedWallFile();
-        QCOMPARE(geometry(f).unsupportedCount, 1);
+        // A sphere bounded by one IfcSphericalSurface face: curved faces of advanced breps are not modelled.
+        Model m;
+        const int sph = m.add(QStringLiteral("IFCSPHERICALSURFACE(#%1,1.)").arg(m.axis3(0, 0, 0)));
+        const int v = m.add(QStringLiteral("IFCVERTEXPOINT(#%1)").arg(m.pt(0, 0, 1)));
+        const int loop = m.add(QStringLiteral("IFCVERTEXLOOP(#%1)").arg(v));
+        const int bound = m.add(QStringLiteral("IFCFACEOUTERBOUND(#%1,.T.)").arg(loop));
+        const int face = m.add(QStringLiteral("IFCADVANCEDFACE((#%1),#%2,.T.)").arg(bound).arg(sph));
+        const int shell = m.add(QStringLiteral("IFCCLOSEDSHELL((#%1))").arg(face));
+        const int brep = m.add(QStringLiteral("IFCADVANCEDBREP(#%1)").arg(shell));
+        const int p = m.element("IFCBUILDINGELEMENTPROXY", "Ball", m.place(m.storeyPl, m.axis3(0, 0, 0)), m.shape({brep}, "AdvancedBrep"));
+        m.contain({p});
+        const AiIfcGeometryProviderReport r = geometry(write("curved_brep.ifc", m));
+        QCOMPARE(r.unsupportedCount, 1);
+        QVERIFY(r.warnings().join(QLatin1Char(' ')).contains(QLatin1String("IFCBUILDINGELEMENTPROXY x 1")));
+    }
+
+    void wallClippedByHalfSpaceIsCut()
+    {
+        // 4 x 0.2 x 3 wall cut at z = 2.5: 2.0 m3
+        const AiIfcGeometryProviderReport r = geometry(clippedWallFile());
+        QCOMPARE(r.exactCount, 3);
+        CLOSE(r.geometries.first().netVolumeM3, 2.0, 1e-6);
+        CLOSE(r.geometries.first().worldBounds.max.z, 2.5, 1e-6);
+    }
+
+    void dumpSampleGeometry()
+    {
+        // Input of audit_ifc_samples.py: every element of the files in AUDIT_IFC_SAMPLES as one line of AUDIT_IFC_SAMPLES_OUT.
+        const QString dir = qEnvironmentVariable("AUDIT_IFC_SAMPLES");
+        if (dir.isEmpty()) QSKIP("AUDIT_IFC_SAMPLES is not set");
+        QFile out(qEnvironmentVariable("AUDIT_IFC_SAMPLES_OUT"));
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        for (const QString &name : QDir(dir).entryList({QStringLiteral("*.ifc")}, QDir::Files, QDir::Name)) {
+            QElapsedTimer t;
+            t.start();
+            const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(dir + QLatin1Char('/') + name);
+            const AiIfcGeometryProviderReport r = AiIfcGeometryProvider::extractFromIfcFile({}, idx);
+            out.write(QStringLiteral("F\t%1\t%2\t%3 ms\t%4\n").arg(name).arg(idx.isOk() ? "ok" : "error").arg(t.elapsed())
+                          .arg(idx.diagnostics().errorMessage + r.warnings().join(QLatin1Char(' '))).toUtf8());
+            for (const AiIfcElementGeometry &g : r.geometries) {
+                const AiAabb3d &b = g.worldBounds;
+                out.write(QStringLiteral("E\t%1\t%2\t%3\t%4\t%5\t%6").arg(name).arg(g.address.stepId).arg(g.ifcClass, aiIfcGeometryAccuracyToString(g.accuracy), g.approximationNote)
+                              .arg(g.netVolumeM3, 0, 'g', 12).toUtf8());
+                for (double x : {b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z}) out.write("\t" + QByteArray::number(x, 'g', 12));
+                out.write("\n");
+            }
+        }
     }
 
     // ------------------------------------------------------------------ index, quantities, text

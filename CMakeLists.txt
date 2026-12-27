@@ -99,6 +99,8 @@ set(AICORE_CORE_HEADERS
     src/core/engineering/AiIfcGeometryProvider.h
     src/core/engineering/AiIfcModelIndex.h
     src/core/engineering/AiIfcStepFile.h
+    src/core/engineering/AiIfcShapeReader.h
+    src/core/engineering/AiSolidMesh.h
     src/core/engineering/AiMaterialCatalog.h
     src/core/engineering/AiParametric3dEngine.h
     src/core/engineering/AiStepExchange.h
@@ -220,6 +222,8 @@ set(AICORE_CORE_SOURCES
     src/core/engineering/AiIfcGeometryProvider.cpp
     src/core/engineering/AiIfcModelIndex.cpp
     src/core/engineering/AiIfcStepFile.cpp
+    src/core/engineering/AiIfcShapeReader.cpp
+    src/core/engineering/AiSolidMesh.cpp
     src/core/engineering/AiMaterialCatalog.cpp
     src/core/engineering/AiParametric3dEngine.cpp
     src/core/engineering/AiStepExchange.cpp

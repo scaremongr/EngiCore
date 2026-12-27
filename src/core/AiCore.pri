@@ -67,6 +67,8 @@ HEADERS += \
     $$PWD/engineering/AiIfcGeometryProvider.h \
     $$PWD/engineering/AiIfcModelIndex.h \
     $$PWD/engineering/AiIfcStepFile.h \
+    $$PWD/engineering/AiIfcShapeReader.h \
+    $$PWD/engineering/AiSolidMesh.h \
     $$PWD/engineering/AiMaterialCatalog.h \
     $$PWD/engineering/AiParametric3dEngine.h \
     $$PWD/engineering/AiStepExchange.h \
@@ -187,6 +189,8 @@ SOURCES += \
     $$PWD/engineering/AiIfcGeometryProvider.cpp \
     $$PWD/engineering/AiIfcModelIndex.cpp \
     $$PWD/engineering/AiIfcStepFile.cpp \
+    $$PWD/engineering/AiIfcShapeReader.cpp \
+    $$PWD/engineering/AiSolidMesh.cpp \
     $$PWD/engineering/AiMaterialCatalog.cpp \
     $$PWD/engineering/AiParametric3dEngine.cpp \
     $$PWD/engineering/AiStepExchange.cpp \
