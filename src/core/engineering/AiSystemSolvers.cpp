@@ -104,6 +104,35 @@ AiCalcProcedureMeta metaMechanicalToleranceChain()
     };
 }
 
+AiCalcProcedureMeta metaHydraulicDuctNetwork()
+{
+    return AiCalcProcedureMeta{
+        QStringLiteral("hydraulic_duct_network_solver"),
+        QStringLiteral("1.0.0"),
+        QStringLiteral("Сетевой гидравлический/аэродинамический расчёт разветвлённых и кольцевых сетей (Дарси-Вейсбах, Харди-Кросс, балансировка, рабочая точка насоса/вентилятора)"),
+        QStringLiteral("СП 30.13330 / СП 60.13330 (Дарси-Вейсбах / Альтшуль / Харди-Кросс)"),
+        QStringLiteral("flow:3dp; velocity:3dp; dp_pa:1dp; power_kw:3dp"),
+        {QStringLiteral("nodes"), QStringLiteral("branches")},
+        {QStringLiteral("medium"), QStringLiteral("fluid_temp_c"), QStringLiteral("glycol_pct"), QStringLiteral("auto_size"),
+         QStringLiteral("max_velocity_ms"), QStringLiteral("max_unit_loss_pa_m"), QStringLiteral("pump_efficiency"), QStringLiteral("reserve_head_factor")},
+        QStringLiteral("Supports branched trees & looped rings (Hardy-Cross convergence), water/glycol/air, round/rectangular ducts, balancing valve Kv & orifice zeta, pump/fan operating point.")
+    };
+}
+
+AiCalcProcedureMeta metaElectricalDistributionTree()
+{
+    return AiCalcProcedureMeta{
+        QStringLiteral("electrical_distribution_tree"),
+        QStringLiteral("1.0.0"),
+        QStringLiteral("Многоуровневый расчёт дерева электроснабжения (ТП → ГРЩ → щиты → потребители: P/Q/S/Ib, ΔU%, Ik3/Ik1, селективность, schematic_graph)"),
+        QStringLiteral("СП 256.1325800 / ПУЭ-7 / ГОСТ Р 50571 / IEC 60909"),
+        QStringLiteral("power:2dp; current_a:2dp; ik_ka:3dp; dU_pct:2dp"),
+        {QStringLiteral("source"), QStringLiteral("nodes")},
+        {QStringLiteral("max_voltage_drop_pct"), QStringLiteral("temp_c"), QStringLiteral("standard_profile")},
+        QStringLiteral("Aggregates loads bottom-up with kd/ks, checks Ib<=In<=Iz, cumulative dU%, Ik3/Ik1 trip sensitivity, upstream-downstream selectivity, emits build_dwg schematic_graph.")
+    };
+}
+
 // ============================================================================
 // PART 1: 2D/3D DIRECT STIFFNESS FEA SOLVER (frame_beam_2d_3d_fea)
 // ============================================================================
@@ -1769,7 +1798,9 @@ QList<AiCalcProcedureMeta> AiSystemSolvers::procedureCatalog()
 {
     return {
         metaFrameBeamFea(),
-        metaMechanicalToleranceChain()
+        metaMechanicalToleranceChain(),
+        metaHydraulicDuctNetwork(),
+        metaElectricalDistributionTree()
     };
 }
 
@@ -1786,13 +1817,24 @@ QString AiSystemSolvers::resolveProcedureAlias(const QString& rawProcedureId)
         || s == QStringLiteral("gost_25346") || s == QStringLiteral("gost_25347")) {
         return QStringLiteral("mechanical_tolerance_chain");
     }
+    if (s == QStringLiteral("hydraulic_network") || s == QStringLiteral("duct_network")
+        || s == QStringLiteral("pipe_network") || s == QStringLiteral("hardy_cross")
+        || s == QStringLiteral("hvac_network_solver")) {
+        return QStringLiteral("hydraulic_duct_network_solver");
+    }
+    if (s == QStringLiteral("electrical_tree") || s == QStringLiteral("power_distribution_tree")
+        || s == QStringLiteral("eom_tree") || s == QStringLiteral("single_line_calc")) {
+        return QStringLiteral("electrical_distribution_tree");
+    }
     return s;
 }
 
 bool AiSystemSolvers::handlesProcedure(const QString& canonicalProcedureId)
 {
     return canonicalProcedureId == QStringLiteral("frame_beam_2d_3d_fea")
-        || canonicalProcedureId == QStringLiteral("mechanical_tolerance_chain");
+        || canonicalProcedureId == QStringLiteral("mechanical_tolerance_chain")
+        || canonicalProcedureId == QStringLiteral("hydraulic_duct_network_solver")
+        || canonicalProcedureId == QStringLiteral("electrical_distribution_tree");
 }
 
 AiCalcResult AiSystemSolvers::execute(const QString& canonicalProcedureId,
@@ -1805,6 +1847,12 @@ AiCalcResult AiSystemSolvers::execute(const QString& canonicalProcedureId,
     }
     if (canonicalProcedureId == QStringLiteral("mechanical_tolerance_chain")) {
         return solveMechanicalToleranceChain(inputs, profile, inputSources);
+    }
+    if (canonicalProcedureId == QStringLiteral("hydraulic_duct_network_solver")) {
+        return solveHydraulicDuctNetwork(inputs, profile, inputSources);
+    }
+    if (canonicalProcedureId == QStringLiteral("electrical_distribution_tree")) {
+        return solveElectricalDistributionTree(inputs, profile, inputSources);
     }
     AiCalcResult r;
     r.ok = false;
@@ -2676,32 +2724,1053 @@ AiCalcResult AiSystemSolvers::solveMechanicalToleranceChain(const QJsonObject& i
     return r;
 }
 
+// ============================================================================
+// PART 3: HYDRAULIC & VENTILATION NETWORK SOLVER (hydraulic_duct_network_solver)
+// ============================================================================
+
 AiCalcResult AiSystemSolvers::solveHydraulicDuctNetwork(const QJsonObject& inputs,
                                                         const AiCalcProfile& profile,
                                                         const QMap<QString, QString>& inputSources)
 {
-    Q_UNUSED(inputs);
     Q_UNUSED(inputSources);
+    const AiCalcProcedureMeta meta = metaHydraulicDuctNetwork();
+    if (AiToolCancellation::isCancelled()) {
+        return makeFail(AiCalcStatus::Cancelled, meta, profile.id, QStringLiteral("Calculation cancelled."));
+    }
+
+    const QJsonArray nodesArr = inputs.value(QStringLiteral("nodes")).toArray();
+    QJsonArray branchesArr = inputs.value(QStringLiteral("branches")).toArray();
+    if (branchesArr.isEmpty()) branchesArr = inputs.value(QStringLiteral("edges")).toArray();
+    if (branchesArr.isEmpty()) branchesArr = inputs.value(QStringLiteral("pipes")).toArray();
+    if (branchesArr.isEmpty()) branchesArr = inputs.value(QStringLiteral("ducts")).toArray();
+
+    QStringList missing;
+    if (nodesArr.size() < 2) missing.append(QStringLiteral("nodes (min 2)"));
+    if (branchesArr.isEmpty()) missing.append(QStringLiteral("branches (min 1)"));
+    if (!missing.isEmpty()) {
+        return makeFail(AiCalcStatus::IncompleteInputs, meta, profile.id,
+                        QStringLiteral("hydraulic_duct_network_solver requires at least 2 nodes and 1 branch."), missing);
+    }
+
+    const QString medium = inputs.value(QStringLiteral("medium")).toString(QStringLiteral("water")).trimmed().toLower();
+    const bool isAir = (medium == QStringLiteral("air") || medium == QStringLiteral("ventilation"));
+    const bool isGlycol = (medium == QStringLiteral("glycol") || medium == QStringLiteral("ethylene_glycol") || medium == QStringLiteral("propylene_glycol"));
+
+    double tempC = isAir ? 20.0 : 20.0;
+    readNum(inputs, {QStringLiteral("fluid_temp_c"), QStringLiteral("temp_c"), QStringLiteral("air_temp_c")}, &tempC);
+    double glycolPct = 35.0;
+    readNum(inputs, {QStringLiteral("glycol_pct")}, &glycolPct);
+
+    double rho = 998.0;
+    double nu = 1.004e-6;
+    if (isAir) {
+        rho = 1.293 * (273.15 / (273.15 + tempC));
+        nu = 1.328e-5 * std::pow((273.15 + tempC) / 273.15, 1.75);
+    } else if (isGlycol) {
+        const double f = std::clamp(glycolPct / 100.0, 0.1, 0.6);
+        rho = 1000.0 + 135.0 * f - 0.45 * std::max(0.0, tempC - 20.0);
+        nu = (1.0e-6 + 6.5e-6 * f) * std::exp(-0.025 * (tempC - 20.0));
+    } else {
+        rho = std::max(900.0, 1000.0 - 0.0178 * std::pow(std::fabs(tempC - 4.0), 1.7));
+        nu = 1.787e-6 / (1.0 + 0.03368 * tempC + 0.000221 * tempC * tempC);
+    }
+
+    const bool autoSizeGlobal = inputs.value(QStringLiteral("auto_size")).toBool(true);
+    double maxVel = isAir ? 6.0 : 1.5;
+    double maxUnitLoss = isAir ? 1.5 : 250.0;
+    double pumpEff = isAir ? 0.65 : 0.70;
+    double reserveFactor = 1.0;
+    readNum(inputs, {QStringLiteral("max_velocity_ms")}, &maxVel);
+    readNum(inputs, {QStringLiteral("max_unit_loss_pa_m"), QStringLiteral("max_unit_head_loss_pa_m")}, &maxUnitLoss);
+    readNum(inputs, {QStringLiteral("pump_efficiency"), QStringLiteral("fan_efficiency"), QStringLiteral("eta")}, &pumpEff);
+    readNum(inputs, {QStringLiteral("reserve_head_factor")}, &reserveFactor);
+    if (maxVel <= 0.0 || maxUnitLoss <= 0.0 || pumpEff <= 0.0 || pumpEff > 1.0 || reserveFactor <= 0.0) {
+        return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
+                        QStringLiteral("Invalid hydraulic constraints (require positive velocity, unit loss, reserve, and 0 < eta <= 1)."));
+    }
+
+    struct NetNode
+    {
+        QString id;
+        QString role; // source | junction | terminal
+        double demandM3s = 0.0;
+        double elevationM = 0.0;
+    };
+    std::vector<NetNode> nodes;
+    QMap<QString, int> nodeIdx;
+    int sourceIdx = -1;
+
+    for (int i = 0; i < nodesArr.size(); ++i) {
+        const QJsonObject no = nodesArr.at(i).toObject();
+        NetNode nd;
+        nd.id = no.value(QStringLiteral("id")).toString(QStringLiteral("N%1").arg(i + 1)).trimmed();
+        nd.role = no.value(QStringLiteral("role")).toString(QStringLiteral("junction")).trimmed().toLower();
+        double qv = 0.0;
+        if (readNum(no, {QStringLiteral("demand_m3s")}, &qv)) nd.demandM3s = qv;
+        else if (readNum(no, {QStringLiteral("demand_ls")}, &qv)) nd.demandM3s = qv / 1000.0;
+        else if (readNum(no, {QStringLiteral("demand_m3h")}, &qv)) nd.demandM3s = qv / 3600.0;
+        if (nd.demandM3s < -1e-12) {
+            return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
+                            QStringLiteral("Node '%1' has negative demand.").arg(nd.id));
+        }
+        readNum(no, {QStringLiteral("elevation_m"), QStringLiteral("z_m")}, &nd.elevationM);
+        if (nd.role == QStringLiteral("source") && sourceIdx < 0) sourceIdx = i;
+        nodeIdx.insert(nd.id, i);
+        nodes.push_back(nd);
+    }
+    if (sourceIdx < 0) sourceIdx = 0;
+
+    struct NetBranch
+    {
+        QString id;
+        int u = -1;
+        int v = -1;
+        double lengthM = 0.0;
+        QString shape = QStringLiteral("round"); // round | rectangular
+        double dMm = 0.0;
+        double wMm = 0.0;
+        double hMm = 0.0;
+        bool fixedSize = false;
+        double zeta = 0.0;
+        double roughnessMm = 0.1;
+        double equipDpPa = 0.0;
+        double flowM3s = 0.0; // signed: positive from u -> v
+
+        double areaM2() const
+        {
+            if (shape == QStringLiteral("rectangular")) return (wMm * 1e-3) * (hMm * 1e-3);
+            const double d = dMm * 1e-3;
+            return kPi * d * d / 4.0;
+        }
+        double dhM() const
+        {
+            if (shape == QStringLiteral("rectangular")) {
+                const double w = wMm * 1e-3, h = hMm * 1e-3;
+                return (w + h > 0.0) ? (2.0 * w * h / (w + h)) : 0.0;
+            }
+            return dMm * 1e-3;
+        }
+    };
+
+    std::vector<NetBranch> branches;
+    branches.reserve(branchesArr.size());
+    std::vector<std::vector<std::pair<int, int>>> adj(nodes.size()); // (neighborNode, branchIdx)
+
+    for (int i = 0; i < branchesArr.size(); ++i) {
+        const QJsonObject bo = branchesArr.at(i).toObject();
+        NetBranch b;
+        b.id = bo.value(QStringLiteral("id")).toString(QStringLiteral("B%1").arg(i + 1)).trimmed();
+        const QString fId = bo.value(QStringLiteral("from")).toString().trimmed();
+        const QString tId = bo.value(QStringLiteral("to")).toString().trimmed();
+        if (!nodeIdx.contains(fId) || !nodeIdx.contains(tId)) {
+            return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
+                            QStringLiteral("Branch '%1' references unknown node(s) '%2' -> '%3'.").arg(b.id, fId, tId));
+        }
+        b.u = nodeIdx.value(fId);
+        b.v = nodeIdx.value(tId);
+        if (b.u == b.v) {
+            return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
+                            QStringLiteral("Branch '%1' is a self-loop.").arg(b.id));
+        }
+        if (!readNum(bo, {QStringLiteral("length_m"), QStringLiteral("L_m")}, &b.lengthM) || b.lengthM <= 0.0) {
+            return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
+                            QStringLiteral("Branch '%1' requires length_m > 0.").arg(b.id));
+        }
+        b.shape = bo.value(QStringLiteral("shape")).toString(QStringLiteral("round")).trimmed().toLower();
+        b.roughnessMm = isAir ? 0.15 : 0.10;
+        readNum(bo, {QStringLiteral("roughness_mm")}, &b.roughnessMm);
+        readNum(bo, {QStringLiteral("zeta_local"), QStringLiteral("zeta")}, &b.zeta);
+        readNum(bo, {QStringLiteral("equipment_dp_pa")}, &b.equipDpPa);
+
+        if (b.shape == QStringLiteral("rectangular")) {
+            const bool hasW = readNum(bo, {QStringLiteral("width_mm"), QStringLiteral("W_mm")}, &b.wMm);
+            const bool hasH = readNum(bo, {QStringLiteral("height_mm"), QStringLiteral("H_mm")}, &b.hMm);
+            if (hasW && hasH && b.wMm > 0.0 && b.hMm > 0.0) b.fixedSize = true;
+        } else {
+            if (readNum(bo, {QStringLiteral("DN_mm"), QStringLiteral("diameter_mm"), QStringLiteral("D_mm")}, &b.dMm) && b.dMm > 0.0) {
+                b.fixedSize = true;
+            }
+        }
+        if (!b.fixedSize && !autoSizeGlobal) {
+            return makeFail(AiCalcStatus::IncompleteInputs, meta, profile.id,
+                            QStringLiteral("Branch '%1' has no diameter/size and auto_size is false.").arg(b.id));
+        }
+        adj[b.u].push_back({b.v, i});
+        adj[b.v].push_back({b.u, i});
+        branches.push_back(b);
+    }
+
+    // Check connectivity from source and build BFS spanning tree
+    const int nN = static_cast<int>(nodes.size());
+    const int nB = static_cast<int>(branches.size());
+    std::vector<int> parentNode(nN, -1);
+    std::vector<int> parentEdge(nN, -1);
+    std::vector<int> depth(nN, -1);
+    std::vector<int> bfsOrder;
+    std::vector<bool> isTreeEdge(nB, false);
+
+    depth[sourceIdx] = 0;
+    bfsOrder.push_back(sourceIdx);
+    for (size_t head = 0; head < bfsOrder.size(); ++head) {
+        const int cur = bfsOrder[head];
+        for (const auto& [nxt, ei] : adj[cur]) {
+            if (depth[nxt] < 0) {
+                depth[nxt] = depth[cur] + 1;
+                parentNode[nxt] = cur;
+                parentEdge[nxt] = ei;
+                isTreeEdge[ei] = true;
+                bfsOrder.push_back(nxt);
+            }
+        }
+    }
+    for (int i = 0; i < nN; ++i) {
+        if (depth[i] < 0) {
+            return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
+                            QStringLiteral("Disconnected hydraulic/duct network: node '%1' is unreachable from source '%2'.")
+                                .arg(nodes[i].id, nodes[sourceIdx].id));
+        }
+    }
+
+    double totalDemandM3s = 0.0;
+    for (int i = 0; i < nN; ++i) {
+        if (i != sourceIdx) totalDemandM3s += nodes[i].demandM3s;
+    }
+    if (totalDemandM3s <= 1e-12) {
+        return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
+                        QStringLiteral("Total network demand must be > 0."));
+    }
+
+    // Initialize spanning-tree flows (bottom-up exact continuity)
+    std::vector<double> subDemand(nN, 0.0);
+    for (int i = 0; i < nN; ++i) {
+        subDemand[i] = (i == sourceIdx) ? 0.0 : nodes[i].demandM3s;
+    }
+    for (int idx = static_cast<int>(bfsOrder.size()) - 1; idx >= 1; --idx) {
+        const int v = bfsOrder[idx];
+        const int p = parentNode[v];
+        const int ei = parentEdge[v];
+        const double q = subDemand[v];
+        // Branch orientation: positive u -> v
+        branches[ei].flowM3s = (branches[ei].u == p) ? q : -q;
+        subDemand[p] += q;
+    }
+
+    // Helper: Darcy-Weisbach + local head loss for branch at given flow Q (m3/s)
+    auto calcBranchDp = [&](const NetBranch& b, double qM3s, double* velOut = nullptr, double* lambdaOut = nullptr, double* unitLossOut = nullptr) -> double {
+        const double A = b.areaM2();
+        const double dh = b.dhM();
+        if (A <= 1e-12 || dh <= 1e-12) return 0.0;
+        const double v = std::fabs(qM3s) / A;
+        if (velOut) *velOut = v;
+        if (v < 1e-10) {
+            if (lambdaOut) *lambdaOut = 0.02;
+            if (unitLossOut) *unitLossOut = 0.0;
+            return 0.0;
+        }
+        const double re = v * dh / nu;
+        double lam = 0.02;
+        if (re < 2300.0) {
+            lam = std::max(0.01, 64.0 / std::max(re, 1.0));
+        } else {
+            const double ke = (b.roughnessMm * 1e-3) / dh;
+            lam = 0.11 * std::pow(ke + 68.0 / re, 0.25);
+        }
+        const double dyn = 0.5 * rho * v * v;
+        const double dpFric = lam * (b.lengthM / dh) * dyn;
+        const double dpLoc = b.zeta * dyn;
+        if (lambdaOut) *lambdaOut = lam;
+        if (unitLossOut) *unitLossOut = (b.lengthM > 0.0) ? (dpFric / b.lengthM) : 0.0;
+        const double mag = dpFric + dpLoc + (std::fabs(qM3s) > 1e-9 ? b.equipDpPa : 0.0);
+        return (qM3s >= 0.0) ? mag : -mag;
+    };
+
+    // Auto-size unsized branches from standard pipe / duct catalogs
+    static const std::vector<double> kPipeDn = {15, 20, 25, 32, 40, 50, 65, 80, 100, 125, 150, 200, 250, 300, 350, 400, 450, 500};
+    static const std::vector<double> kRoundDuct = {100, 125, 140, 160, 180, 200, 224, 250, 280, 315, 355, 400, 450, 500, 560, 630, 710, 800, 900, 1000, 1120, 1250};
+    static const std::vector<std::pair<double, double>> kRectDuct = {
+        {150, 100}, {200, 100}, {200, 150}, {250, 150}, {250, 200}, {300, 150}, {300, 200},
+        {350, 200}, {400, 200}, {400, 250}, {450, 250}, {500, 250}, {500, 300}, {600, 300},
+        {600, 400}, {700, 400}, {800, 400}, {800, 500}, {1000, 500}, {1000, 600}, {1200, 600}, {1400, 700}, {1600, 800}
+    };
+
+    auto autoSizeBranch = [&](NetBranch& b, double designQ) {
+        if (b.fixedSize) return;
+        const double qAbs = std::max(std::fabs(designQ), totalDemandM3s * 0.05);
+        if (b.shape == QStringLiteral("rectangular")) {
+            b.wMm = kRectDuct.back().first;
+            b.hMm = kRectDuct.back().second;
+            for (const auto& [w, h] : kRectDuct) {
+                b.wMm = w; b.hMm = h;
+                double vel = 0.0, ul = 0.0;
+                calcBranchDp(b, qAbs, &vel, nullptr, &ul);
+                if (vel <= maxVel && ul <= maxUnitLoss) break;
+            }
+        } else {
+            const auto& cat = isAir ? kRoundDuct : kPipeDn;
+            b.dMm = cat.back();
+            for (double d : cat) {
+                b.dMm = d;
+                double vel = 0.0, ul = 0.0;
+                calcBranchDp(b, qAbs, &vel, nullptr, &ul);
+                if (vel <= maxVel && ul <= maxUnitLoss) break;
+            }
+        }
+    };
+
+    for (NetBranch& b : branches) {
+        autoSizeBranch(b, b.flowM3s);
+    }
+
+    // Build fundamental cycles for non-tree edges (chords)
+    struct CycleEdge { int edgeIdx; int sign; }; // sign = +1 if cycle traverses u->v, -1 if v->u
+    std::vector<std::vector<CycleEdge>> loops;
+
+    for (int ei = 0; ei < nB; ++ei) {
+        if (isTreeEdge[ei]) continue;
+        // Cycle: chord u -> v, then tree path v -> LCA -> u
+        std::vector<CycleEdge> cyc;
+        cyc.push_back({ei, +1});
+        int a = branches[ei].v;
+        int bNode = branches[ei].u;
+        std::vector<CycleEdge> pathA, pathB;
+        while (depth[a] > depth[bNode]) {
+            const int pe = parentEdge[a];
+            const int pn = parentNode[a];
+            // Moving a -> pn: if branch is pn->a then reversed (-1), else +1
+            pathA.push_back({pe, (branches[pe].u == a) ? +1 : -1});
+            a = pn;
+        }
+        while (depth[bNode] > depth[a]) {
+            const int pe = parentEdge[bNode];
+            const int pn = parentNode[bNode];
+            // Later reversed (pn -> bNode): if branch is pn->bNode then +1, else -1
+            pathB.push_back({pe, (branches[pe].u == pn) ? +1 : -1});
+            bNode = pn;
+        }
+        while (a != bNode) {
+            const int pea = parentEdge[a], pna = parentNode[a];
+            pathA.push_back({pea, (branches[pea].u == a) ? +1 : -1});
+            a = pna;
+            const int peb = parentEdge[bNode], pnb = parentNode[bNode];
+            pathB.push_back({peb, (branches[peb].u == pnb) ? +1 : -1});
+            bNode = pnb;
+        }
+        for (const auto& ce : pathA) cyc.push_back(ce);
+        for (int k = static_cast<int>(pathB.size()) - 1; k >= 0; --k) cyc.push_back(pathB[k]);
+        loops.push_back(std::move(cyc));
+    }
+
+    bool hcConverged = true;
+    int hcIterations = 0;
+    double maxLoopResidPa = 0.0;
+
+    if (!loops.empty()) {
+        hcConverged = false;
+        for (int iter = 1; iter <= 250; ++iter) {
+            if (AiToolCancellation::isCancelled()) {
+                return makeFail(AiCalcStatus::Cancelled, meta, profile.id, QStringLiteral("Calculation cancelled."));
+            }
+            hcIterations = iter;
+            maxLoopResidPa = 0.0;
+            for (const auto& cyc : loops) {
+                double sumH = 0.0;
+                double sumD = 0.0;
+                for (const auto& ce : cyc) {
+                    const NetBranch& br = branches[ce.edgeIdx];
+                    const double q = br.flowM3s;
+                    const double h = calcBranchDp(br, q);
+                    sumH += ce.sign * h;
+                    const double dq = std::max(1e-7, std::fabs(q) * 1e-4);
+                    const double dhDq = (calcBranchDp(br, q + dq) - calcBranchDp(br, q - dq)) / (2.0 * dq);
+                    sumD += std::max(1e-3, std::fabs(dhDq));
+                }
+                maxLoopResidPa = std::max(maxLoopResidPa, std::fabs(sumH));
+                if (sumD > 1e-9) {
+                    const double deltaQ = -0.85 * (sumH / sumD);
+                    for (const auto& ce : cyc) {
+                        branches[ce.edgeIdx].flowM3s += ce.sign * deltaQ;
+                    }
+                }
+            }
+            if (maxLoopResidPa < 1e-2) {
+                hcConverged = true;
+                break;
+            }
+        }
+        // Final residual recomputation after last update
+        maxLoopResidPa = 0.0;
+        for (const auto& cyc : loops) {
+            double sumH = 0.0;
+            for (const auto& ce : cyc) sumH += ce.sign * calcBranchDp(branches[ce.edgeIdx], branches[ce.edgeIdx].flowM3s);
+            maxLoopResidPa = std::max(maxLoopResidPa, std::fabs(sumH));
+        }
+        if (maxLoopResidPa < 1.0) hcConverged = true;
+    }
+
+    // Compute cumulative pressure drop from source to every node along the spanning tree
+    // (In a converged looped network, all paths have identical dP within maxLoopResidPa!)
+    std::vector<double> nodeDpPa(nN, 0.0);
+    for (size_t idx = 1; idx < bfsOrder.size(); ++idx) {
+        const int v = bfsOrder[idx];
+        const int p = parentNode[v];
+        const int ei = parentEdge[v];
+        const double dpSigned = calcBranchDp(branches[ei], branches[ei].flowM3s);
+        // If branch is p->v, flow p->v loses dpSigned; if branch is v->p, moving p->v loses -dpSigned
+        const double stepDp = (branches[ei].u == p) ? dpSigned : -dpSigned;
+        const double hydroDp = isAir ? 0.0 : (rho * 9.80665 * (nodes[v].elevationM - nodes[p].elevationM));
+        nodeDpPa[v] = nodeDpPa[p] + stepDp + hydroDp;
+    }
+
+    // Identify terminals and governing path
+    int govNodeIdx = -1;
+    double govDpPa = -1.0;
+    std::vector<int> terminalIndices;
+    for (int i = 0; i < nN; ++i) {
+        if (i != sourceIdx && (nodes[i].role == QStringLiteral("terminal") || nodes[i].demandM3s > 1e-12)) {
+            terminalIndices.push_back(i);
+            if (nodeDpPa[i] > govDpPa) {
+                govDpPa = nodeDpPa[i];
+                govNodeIdx = i;
+            }
+        }
+    }
+    if (govDpPa < 0.0) govDpPa = 0.0;
+
+    // Build balancing report for all terminals
+    QJsonArray balArr;
+    for (int ti : terminalIndices) {
+        const double pathDp = std::max(0.0, nodeDpPa[ti]);
+        const double excessPa = std::max(0.0, govDpPa - pathDp);
+        const bool isGov = (ti == govNodeIdx);
+        const double qM3h = nodes[ti].demandM3s * 3600.0;
+        double kv = 0.0;
+        double reqZeta = 0.0;
+        double orificeMm = 0.0;
+        if (!isGov && excessPa > 1.0 && nodes[ti].demandM3s > 1e-12) {
+            const double dpBar = excessPa / 1e5;
+            const double sg = std::max(0.001, rho / 1000.0);
+            kv = qM3h / std::sqrt(dpBar / sg);
+            const int pe = parentEdge[ti];
+            if (pe >= 0) {
+                const double vel = std::fabs(branches[pe].flowM3s) / std::max(1e-9, branches[pe].areaM2());
+                const double dyn = 0.5 * rho * vel * vel;
+                if (dyn > 1e-6) {
+                    reqZeta = excessPa / dyn;
+                    const double dhMm = branches[pe].dhM() * 1000.0;
+                    orificeMm = std::clamp(dhMm / std::sqrt(1.0 + std::sqrt(reqZeta / 1.5)), dhMm * 0.25, dhMm * 0.95);
+                }
+            }
+        }
+        balArr.append(QJsonObject{
+            {QStringLiteral("terminal"), nodes[ti].id},
+            {QStringLiteral("demand_ls"), roundDec(nodes[ti].demandM3s * 1000.0, 3)},
+            {QStringLiteral("path_dp_pa"), roundDec(pathDp, 1)},
+            {QStringLiteral("excess_dp_pa"), roundDec(excessPa, 1)},
+            {QStringLiteral("is_governing"), isGov},
+            {QStringLiteral("required_kv_m3h_bar"), roundDec(kv, 3)},
+            {QStringLiteral("required_zeta"), roundDec(reqZeta, 2)},
+            {QStringLiteral("orifice_diameter_mm"), roundDec(orificeMm, 1)}
+        });
+    }
+
+    // Build branch results
+    QJsonArray branchesOut;
+    double maxVelObserved = 0.0;
+    for (const NetBranch& b : branches) {
+        double vel = 0.0, lam = 0.0, ul = 0.0;
+        const double dp = calcBranchDp(b, b.flowM3s, &vel, &lam, &ul);
+        maxVelObserved = std::max(maxVelObserved, vel);
+        QJsonObject bo{
+            {QStringLiteral("id"), b.id},
+            {QStringLiteral("from"), nodes[b.u].id},
+            {QStringLiteral("to"), nodes[b.v].id},
+            {QStringLiteral("length_m"), roundDec(b.lengthM, 2)},
+            {QStringLiteral("shape"), b.shape},
+            {QStringLiteral("flow_ls"), roundDec(b.flowM3s * 1000.0, 3)},
+            {QStringLiteral("flow_m3h"), roundDec(b.flowM3s * 3600.0, 3)},
+            {QStringLiteral("velocity_ms"), roundDec(vel, 3)},
+            {QStringLiteral("lambda"), roundDec(lam, 4)},
+            {QStringLiteral("unit_loss_pa_m"), roundDec(ul, 2)},
+            {QStringLiteral("dp_pa"), roundDec(std::fabs(dp), 1)}
+        };
+        if (b.shape == QStringLiteral("rectangular")) {
+            bo.insert(QStringLiteral("width_mm"), roundDec(b.wMm, 0));
+            bo.insert(QStringLiteral("height_mm"), roundDec(b.hMm, 0));
+        } else {
+            bo.insert(QStringLiteral("diameter_mm"), roundDec(b.dMm, 0));
+        }
+        branchesOut.append(bo);
+    }
+
+    const double hReqPa = govDpPa * reserveFactor;
+    const double hReqKpa = hReqPa / 1000.0;
+    const double hReqM = hReqPa / (rho * 9.80665);
+    const double pHydKw = (totalDemandM3s * hReqPa) / 1000.0;
+    const double pShaftKw = pHydKw / pumpEff;
+
     AiCalcResult r;
-    r.ok = false;
-    r.status = AiCalcStatus::UnknownProcedure;
-    r.procedureId = QStringLiteral("hydraulic_duct_network_solver");
+    r.ok = true;
+    r.status = AiCalcStatus::Ok;
+    r.procedureId = meta.id;
+    r.procedureVersion = meta.version;
     r.calcProfileId = profile.id;
-    r.errorMessage = QStringLiteral("Not implemented yet (Card W6-2-02).");
+    r.methodologySource = meta.methodologySource;
+    r.roundingRule = meta.roundingRule;
+
+    r.outputs.insert(QStringLiteral("Q_sum_ls"), roundDec(totalDemandM3s * 1000.0, 3));
+    r.outputUnits.insert(QStringLiteral("Q_sum_ls"), QStringLiteral("l/s"));
+    r.outputs.insert(QStringLiteral("Q_sum_m3h"), roundDec(totalDemandM3s * 3600.0, 3));
+    r.outputUnits.insert(QStringLiteral("Q_sum_m3h"), QStringLiteral("m3/h"));
+    r.outputs.insert(QStringLiteral("H_req_pa"), roundDec(hReqPa, 1));
+    r.outputUnits.insert(QStringLiteral("H_req_pa"), QStringLiteral("Pa"));
+    r.outputs.insert(QStringLiteral("H_req_kpa"), roundDec(hReqKpa, 3));
+    r.outputUnits.insert(QStringLiteral("H_req_kpa"), QStringLiteral("kPa"));
+    r.outputs.insert(QStringLiteral("H_req_m"), roundDec(hReqM, 3));
+    r.outputUnits.insert(QStringLiteral("H_req_m"), QStringLiteral("m"));
+    r.outputs.insert(QStringLiteral("P_hydraulic_kw"), roundDec(pHydKw, 4));
+    r.outputUnits.insert(QStringLiteral("P_hydraulic_kw"), QStringLiteral("kW"));
+    r.outputs.insert(QStringLiteral("P_shaft_kw"), roundDec(pShaftKw, 4));
+    r.outputUnits.insert(QStringLiteral("P_shaft_kw"), QStringLiteral("kW"));
+    r.outputs.insert(QStringLiteral("max_velocity_ms"), roundDec(maxVelObserved, 3));
+    r.outputUnits.insert(QStringLiteral("max_velocity_ms"), QStringLiteral("m/s"));
+
+    r.details = QJsonObject{
+        {QStringLiteral("medium"), medium},
+        {QStringLiteral("density_kg_m3"), roundDec(rho, 3)},
+        {QStringLiteral("loop_count"), static_cast<int>(loops.size())},
+        {QStringLiteral("hardy_cross_converged"), hcConverged},
+        {QStringLiteral("hardy_cross_iterations"), hcIterations},
+        {QStringLiteral("max_loop_residual_pa"), roundDec(maxLoopResidPa, 4)},
+        {QStringLiteral("governing_terminal"), govNodeIdx >= 0 ? nodes[govNodeIdx].id : QString()},
+        {QStringLiteral("branches"), branchesOut},
+        {QStringLiteral("balancing"), balArr},
+        {QStringLiteral("operating_point"), QJsonObject{
+            {QStringLiteral("machine"), isAir ? QStringLiteral("fan") : QStringLiteral("pump")},
+            {QStringLiteral("Q_m3h"), roundDec(totalDemandM3s * 3600.0, 2)},
+            {QStringLiteral("H_pa"), roundDec(hReqPa, 1)},
+            {QStringLiteral("H_m"), roundDec(hReqM, 2)},
+            {QStringLiteral("P_shaft_kw"), roundDec(pShaftKw, 3)},
+            {QStringLiteral("efficiency"), pumpEff}
+        }}
+    };
     return r;
 }
+
+// ============================================================================
+// PART 4: ELECTRICAL DISTRIBUTION TREE SOLVER (electrical_distribution_tree)
+// ============================================================================
 
 AiCalcResult AiSystemSolvers::solveElectricalDistributionTree(const QJsonObject& inputs,
                                                               const AiCalcProfile& profile,
                                                               const QMap<QString, QString>& inputSources)
 {
-    Q_UNUSED(inputs);
     Q_UNUSED(inputSources);
+    const AiCalcProcedureMeta meta = metaElectricalDistributionTree();
+    if (AiToolCancellation::isCancelled()) {
+        return makeFail(AiCalcStatus::Cancelled, meta, profile.id, QStringLiteral("Calculation cancelled."));
+    }
+
+    const QJsonObject srcObj = inputs.value(QStringLiteral("source")).toObject();
+    const QJsonArray nodesArr = inputs.value(QStringLiteral("nodes")).toArray();
+    if (srcObj.isEmpty() || nodesArr.isEmpty()) {
+        return makeFail(AiCalcStatus::IncompleteInputs, meta, profile.id,
+                        QStringLiteral("electrical_distribution_tree requires 'source' object and non-empty 'nodes' array."),
+                        {QStringLiteral("source"), QStringLiteral("nodes")});
+    }
+
+    double uLineV = profile.threePhaseVoltageV;
+    double uPhaseV = profile.singlePhaseVoltageV;
+    readNum(srcObj, {QStringLiteral("U_line_v"), QStringLiteral("U_v")}, &uLineV);
+    readNum(srcObj, {QStringLiteral("U_phase_v")}, &uPhaseV);
+    if (uLineV <= 0.0 || uPhaseV <= 0.0) {
+        return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id, QStringLiteral("Source voltages must be > 0."));
+    }
+
+    double trKva = 0.0, trUkPct = 0.0, rSysMohm = 0.0, xSysMohm = 0.0;
+    readNum(srcObj, {QStringLiteral("transformer_kva")}, &trKva);
+    readNum(srcObj, {QStringLiteral("uk_pct"), QStringLiteral("transformer_uk_pct")}, &trUkPct);
+    readNum(srcObj, {QStringLiteral("r_sys_mohm")}, &rSysMohm);
+    readNum(srcObj, {QStringLiteral("x_sys_mohm")}, &xSysMohm);
+
+    double rSrcOhm = rSysMohm / 1000.0;
+    double xSrcOhm = xSysMohm / 1000.0;
+    if (trKva > 0.0 && trUkPct > 0.0) {
+        const double zTr = (trUkPct / 100.0) * (uLineV * uLineV) / (trKva * 1000.0);
+        const double rTr = 0.25 * zTr;
+        const double xTr = std::sqrt(std::max(0.0, zTr * zTr - rTr * rTr));
+        rSrcOhm += rTr;
+        xSrcOhm += xTr;
+    }
+    const double zSrcOhm = std::hypot(rSrcOhm, xSrcOhm);
+    if (zSrcOhm <= 1e-9) {
+        return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
+                        QStringLiteral("Short-circuit calculation requires non-zero source/transformer impedance (transformer_kva + uk_pct or r_sys_mohm/x_sys_mohm)."));
+    }
+
+    double maxDropPct = profile.defaultMaxDropPct;
+    double tempC = 70.0;
+    readNum(inputs, {QStringLiteral("max_voltage_drop_pct")}, &maxDropPct);
+    readNum(inputs, {QStringLiteral("temp_c")}, &tempC);
+
+    struct ElecNode
+    {
+        QString id;
+        QString parentId;
+        int parentIdx = -1;
+        QString kind; // source | panel | load
+        QString name;
+        std::vector<int> children;
+
+        // Inputs
+        double pRatedKw = 0.0;
+        double cosPhi = 0.85;
+        double kd = 1.0;
+        double ks = 1.0;
+        int phases = 3;
+        double lengthM = 0.0;
+        QString material = QStringLiteral("cu");
+        double sMm2 = 0.0;
+        bool autoSize = true;
+        QString mcbCurve = QStringLiteral("C");
+        double inFixedA = 0.0;
+
+        // Computed
+        double pKw = 0.0;
+        double qKvar = 0.0;
+        double sKva = 0.0;
+        double effCosPhi = 0.85;
+        double ibA = 0.0;
+        double inA = 0.0;
+        double izA = 0.0;
+        double branchDuPct = 0.0;
+        double cumDuPct = 0.0;
+        double r1Ohm = 0.0;
+        double x1Ohm = 0.0;
+        double rLoopOhm = 0.0;
+        double xLoopOhm = 0.0;
+        double ik3Ka = 0.0;
+        double ik1Ka = 0.0;
+        bool coordOk = true;
+        bool dropOk = true;
+        bool tripOk = true;
+        bool selectivityOk = true;
+        double selectivityRatio = 0.0;
+        QString cableSpec;
+    };
+
+    std::vector<ElecNode> tree;
+    QMap<QString, int> idToIdx;
+
+    // Index 0 = source
+    ElecNode srcNode;
+    srcNode.id = srcObj.value(QStringLiteral("id")).toString(QStringLiteral("TP1")).trimmed();
+    srcNode.kind = QStringLiteral("source");
+    srcNode.name = srcObj.value(QStringLiteral("name")).toString(srcNode.id);
+    srcNode.r1Ohm = rSrcOhm;
+    srcNode.x1Ohm = xSrcOhm;
+    srcNode.rLoopOhm = rSrcOhm;
+    srcNode.xLoopOhm = xSrcOhm;
+    idToIdx.insert(srcNode.id, 0);
+    tree.push_back(srcNode);
+
+    for (int i = 0; i < nodesArr.size(); ++i) {
+        const QJsonObject no = nodesArr.at(i).toObject();
+        ElecNode en;
+        en.id = no.value(QStringLiteral("id")).toString(QStringLiteral("E%1").arg(i + 1)).trimmed();
+        if (idToIdx.contains(en.id)) {
+            return makeFail(AiCalcStatus::ContradictoryInputs, meta, profile.id,
+                            QStringLiteral("Duplicate electrical node id '%1'.").arg(en.id));
+        }
+        en.parentId = no.value(QStringLiteral("parent")).toString(srcNode.id).trimmed();
+        en.kind = no.value(QStringLiteral("kind")).toString(QStringLiteral("load")).trimmed().toLower();
+        en.name = no.value(QStringLiteral("name")).toString(en.id);
+        readNum(no, {QStringLiteral("P_kw"), QStringLiteral("p_kw")}, &en.pRatedKw);
+        readNum(no, {QStringLiteral("cos_phi")}, &en.cosPhi);
+        readNum(no, {QStringLiteral("kd")}, &en.kd);
+        readNum(no, {QStringLiteral("ks"), QStringLiteral("simultaneity")}, &en.ks);
+        en.phases = no.value(QStringLiteral("phases")).toInt(3);
+        if (en.phases != 1 && en.phases != 3) {
+            return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
+                            QStringLiteral("Node '%1' phases must be 1 or 3.").arg(en.id));
+        }
+        const QJsonObject fObj = no.contains(QStringLiteral("feeder")) ? no.value(QStringLiteral("feeder")).toObject() : no;
+        readNum(fObj, {QStringLiteral("length_m"), QStringLiteral("L_m")}, &en.lengthM);
+        en.material = fObj.value(QStringLiteral("material")).toString(QStringLiteral("cu")).trimmed().toLower();
+        const bool hasS = readNum(fObj, {QStringLiteral("S_mm2"), QStringLiteral("s_mm2")}, &en.sMm2);
+        en.autoSize = fObj.value(QStringLiteral("auto_size")).toBool(!hasS);
+        if (!en.autoSize && en.sMm2 <= 0.0) {
+            return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
+                            QStringLiteral("Node '%1' requires positive S_mm2 when auto_size is false.").arg(en.id));
+        }
+        en.mcbCurve = fObj.value(QStringLiteral("mcb_curve")).toString(QStringLiteral("C")).trimmed().toUpper();
+        readNum(fObj, {QStringLiteral("In_a"), QStringLiteral("mcb_a")}, &en.inFixedA);
+
+        if (en.cosPhi <= 0.0 || en.cosPhi > 1.0 || en.kd <= 0.0 || en.kd > 1.0 || en.ks <= 0.0 || en.ks > 1.0) {
+            return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
+                            QStringLiteral("Node '%1' has out-of-domain cos_phi/kd/ks.").arg(en.id));
+        }
+        if (en.kind == QStringLiteral("load") && en.pRatedKw <= 0.0) {
+            return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
+                            QStringLiteral("Load node '%1' requires P_kw > 0.").arg(en.id));
+        }
+        idToIdx.insert(en.id, static_cast<int>(tree.size()));
+        tree.push_back(en);
+    }
+
+    // Link parents & validate acyclic tree
+    for (size_t i = 1; i < tree.size(); ++i) {
+        if (!idToIdx.contains(tree[i].parentId)) {
+            return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
+                            QStringLiteral("Node '%1' references unknown parent '%2'.").arg(tree[i].id, tree[i].parentId));
+        }
+        const int pIdx = idToIdx.value(tree[i].parentId);
+        tree[i].parentIdx = pIdx;
+        tree[pIdx].children.push_back(static_cast<int>(i));
+    }
+
+    // BFS order from source (detects cycles / disconnected subgraphs)
+    std::vector<int> bfs;
+    std::vector<bool> vis(tree.size(), false);
+    bfs.push_back(0);
+    vis[0] = true;
+    for (size_t h = 0; h < bfs.size(); ++h) {
+        for (int ch : tree[bfs[h]].children) {
+            if (vis[ch]) {
+                return makeFail(AiCalcStatus::ContradictoryInputs, meta, profile.id,
+                                QStringLiteral("Electrical distribution graph contains a cycle."));
+            }
+            vis[ch] = true;
+            bfs.push_back(ch);
+        }
+    }
+    if (bfs.size() != tree.size()) {
+        return makeFail(AiCalcStatus::OutOfDomain, meta, profile.id,
+                        QStringLiteral("Electrical distribution tree has disconnected nodes."));
+    }
+
+    // Standard tables (ПУЭ-7 / IEC 60364)
+    static const std::array<double, 15> kSections = {1.5, 2.5, 4, 6, 10, 16, 25, 35, 50, 70, 95, 120, 150, 185, 240};
+    static const std::array<double, 15> kIzCu = {19, 27, 38, 46, 70, 85, 115, 135, 175, 215, 260, 300, 340, 385, 445};
+    static const std::array<double, 15> kIzAl = {14, 20, 28, 36, 50, 65, 85, 105, 135, 165, 200, 230, 265, 300, 350};
+    static const std::vector<double> kBreakers = {6, 10, 16, 20, 25, 32, 40, 50, 63, 80, 100, 125, 160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600};
+
+    auto ampacityFor = [&](double sMm2, const QString& mat) -> double {
+        const auto& tbl = (mat == QStringLiteral("al")) ? kIzAl : kIzCu;
+        double best = tbl.front();
+        for (size_t k = 0; k < kSections.size(); ++k) {
+            if (sMm2 >= kSections[k] - 1e-6) best = tbl[k];
+        }
+        return best;
+    };
+    auto pickBreaker = [&](double minRating) -> double {
+        for (double b : kBreakers) {
+            if (b >= minRating - 1e-6) return b;
+        }
+        return kBreakers.back();
+    };
+    auto tripFactor = [](const QString& curve) -> double {
+        if (curve == QStringLiteral("B")) return 5.0;
+        if (curve == QStringLiteral("D")) return 20.0;
+        return 10.0; // C or MCCB
+    };
+
+    // 1. Bottom-up load & preliminary breaker aggregation
+    for (int bi = static_cast<int>(bfs.size()) - 1; bi >= 0; --bi) {
+        ElecNode& en = tree[bfs[bi]];
+        if (en.kind == QStringLiteral("load") || en.children.empty()) {
+            en.pKw = en.pRatedKw * en.kd;
+            const double tanPhi = std::sqrt(std::max(0.0, 1.0 - en.cosPhi * en.cosPhi)) / en.cosPhi;
+            en.qKvar = en.pKw * tanPhi;
+            en.sKva = std::hypot(en.pKw, en.qKvar);
+            en.effCosPhi = (en.sKva > 1e-9) ? (en.pKw / en.sKva) : 1.0;
+        } else {
+            double sumP = 0.0, sumQ = 0.0;
+            for (int ch : en.children) {
+                sumP += tree[ch].pKw;
+                sumQ += tree[ch].qKvar;
+            }
+            en.pKw = sumP * en.ks;
+            en.qKvar = sumQ * en.ks;
+            en.sKva = std::hypot(en.pKw, en.qKvar);
+            en.effCosPhi = (en.sKva > 1e-9) ? (en.pKw / en.sKva) : 1.0;
+        }
+        en.ibA = (en.phases == 3)
+            ? (en.sKva * 1000.0) / (std::sqrt(3.0) * uLineV)
+            : (en.sKva * 1000.0) / uPhaseV;
+
+        if (bi > 0) {
+            double minIn = en.ibA;
+            if (en.autoSize && !en.children.empty()) {
+                double maxChildIn = 0.0;
+                for (int ch : en.children) maxChildIn = std::max(maxChildIn, tree[ch].inA);
+                minIn = std::max(minIn, maxChildIn * 1.6); // guarantee upstream-downstream selectivity
+            }
+            en.inA = (en.inFixedA > 0.0) ? en.inFixedA : pickBreaker(minIn);
+        }
+    }
+
+    // 2. Top-down impedance, cable sizing, voltage drop, short-circuit & selectivity checks
+    // Source SC currents
+    tree[0].ik3Ka = (1.05 * uLineV) / (std::sqrt(3.0) * zSrcOhm) / 1000.0;
+    tree[0].ik1Ka = (0.95 * uPhaseV) / zSrcOhm / 1000.0;
+
+    double maxCumDuPct = 0.0;
+    bool allCoordinated = true;
+    bool allSelective = true;
+
+    for (size_t bi = 1; bi < bfs.size(); ++bi) {
+        if (AiToolCancellation::isCancelled()) {
+            return makeFail(AiCalcStatus::Cancelled, meta, profile.id, QStringLiteral("Calculation cancelled."));
+        }
+        ElecNode& en = tree[bfs[bi]];
+        const ElecNode& par = tree[en.parentIdx];
+        const double rho20 = (en.material == QStringLiteral("al")) ? profile.rhoAlOhmMm2PerM : profile.rhoCuOhmMm2PerM;
+        const double alpha = (en.material == QStringLiteral("al")) ? 0.00403 : 0.00393;
+        const double rhoEff = rho20 * (1.0 + alpha * (tempC - 20.0));
+        const double x0PerM = 0.08 / 1000.0; // Ohm/m
+        const double sinPhi = std::sqrt(std::max(0.0, 1.0 - en.effCosPhi * en.effCosPhi));
+        const double kTrip = tripFactor(en.mcbCurve);
+
+        auto evalCable = [&](double sMm2) {
+            const double rBranch = (en.lengthM > 0.0) ? (rhoEff * en.lengthM / sMm2) : 0.0;
+            const double xBranch = x0PerM * en.lengthM;
+            const double duV = (en.phases == 3)
+                ? (std::sqrt(3.0) * en.ibA * (rBranch * en.effCosPhi + xBranch * sinPhi))
+                : (2.0 * en.ibA * (rBranch * en.effCosPhi + xBranch * sinPhi));
+            const double uRef = (en.phases == 3) ? uLineV : uPhaseV;
+            const double bDuPct = (duV / uRef) * 100.0;
+            const double cDuPct = par.cumDuPct + bDuPct;
+
+            const double r1 = par.r1Ohm + rBranch;
+            const double x1 = par.x1Ohm + xBranch;
+            const double rLoop = par.rLoopOhm + 2.0 * rBranch;
+            const double xLoop = par.xLoopOhm + 2.0 * xBranch;
+            const double ik3 = (1.05 * uLineV) / (std::sqrt(3.0) * std::hypot(r1, x1)) / 1000.0;
+            const double ik1 = (0.95 * uPhaseV) / std::hypot(rLoop, xLoop) / 1000.0;
+            const double iz = ampacityFor(sMm2, en.material);
+
+            en.sMm2 = sMm2;
+            en.izA = iz;
+            en.branchDuPct = bDuPct;
+            en.cumDuPct = cDuPct;
+            en.r1Ohm = r1;
+            en.x1Ohm = x1;
+            en.rLoopOhm = rLoop;
+            en.xLoopOhm = xLoop;
+            en.ik3Ka = ik3;
+            en.ik1Ka = ik1;
+            en.coordOk = (en.ibA <= en.inA + 1e-6) && (en.inA <= iz + 1e-6);
+            en.dropOk = (cDuPct <= maxDropPct + 1e-6);
+            en.tripOk = (ik1 * 1000.0 >= kTrip * en.inA);
+        };
+
+        if (en.autoSize) {
+            // Pick smallest standard section meeting Iz >= In, cumulative dU% <= limit, and Ik1 trip sensitivity
+            bool chosen = false;
+            const double minSec = (en.kind == QStringLiteral("panel")) ? 4.0 : 1.5;
+            for (double s : kSections) {
+                if (s < minSec) continue;
+                evalCable(s);
+                if (en.coordOk && en.dropOk && en.tripOk) {
+                    chosen = true;
+                    break;
+                }
+            }
+            if (!chosen) evalCable(kSections.back());
+        } else {
+            evalCable(en.sMm2);
+        }
+
+        if (par.kind != QStringLiteral("source") && par.inA > 0.0 && en.inA > 0.0) {
+            en.selectivityRatio = par.inA / en.inA;
+            en.selectivityOk = (en.selectivityRatio >= 1.6 - 1e-6);
+        } else {
+            en.selectivityRatio = 0.0;
+            en.selectivityOk = true;
+        }
+
+        const int cores = (en.phases == 3) ? 5 : 3;
+        const QString cabPrefix = (en.material == QStringLiteral("al")) ? QStringLiteral("АВВГнг(А)-LS") : QStringLiteral("ВВГнг(А)-LS");
+        en.cableSpec = QStringLiteral("%1 %2х%3").arg(cabPrefix).arg(cores).arg(roundDec(en.sMm2, 1));
+
+        maxCumDuPct = std::max(maxCumDuPct, en.cumDuPct);
+        if (!en.coordOk) allCoordinated = false;
+        if (!en.selectivityOk) allSelective = false;
+    }
+
+    // Build detailed node array and ready-to-build schematic_graph for PortSchematicEngine / build_dwg
+    QJsonArray nodesOut;
+    QJsonArray sgNodes;
+    QJsonArray sgConns;
+    QJsonArray sgTableRows;
+
+    // Source transformer node in schematic_graph
+    sgNodes.append(QJsonObject{
+        {QStringLiteral("id"), tree[0].id},
+        {QStringLiteral("symbol"), QStringLiteral("transformer")},
+        {QStringLiteral("tag"), tree[0].id},
+        {QStringLiteral("label"), tree[0].name},
+        {QStringLiteral("rating"), QStringLiteral("%1 кВА").arg(roundDec(trKva, 0))},
+        {QStringLiteral("level"), 0}
+    });
+
+    int posNum = 1;
+    for (size_t i = 0; i < tree.size(); ++i) {
+        const ElecNode& en = tree[i];
+        nodesOut.append(QJsonObject{
+            {QStringLiteral("id"), en.id},
+            {QStringLiteral("parent"), en.parentId},
+            {QStringLiteral("kind"), en.kind},
+            {QStringLiteral("name"), en.name},
+            {QStringLiteral("phases"), en.phases},
+            {QStringLiteral("P_kw"), roundDec(en.pKw, 2)},
+            {QStringLiteral("Q_kvar"), roundDec(en.qKvar, 2)},
+            {QStringLiteral("S_kva"), roundDec(en.sKva, 2)},
+            {QStringLiteral("cos_phi"), roundDec(en.effCosPhi, 3)},
+            {QStringLiteral("Ib_a"), roundDec(en.ibA, 2)},
+            {QStringLiteral("In_a"), roundDec(en.inA, 0)},
+            {QStringLiteral("mcb_curve"), en.mcbCurve},
+            {QStringLiteral("S_mm2"), roundDec(en.sMm2, 1)},
+            {QStringLiteral("Iz_a"), roundDec(en.izA, 1)},
+            {QStringLiteral("cable"), en.cableSpec},
+            {QStringLiteral("branch_dU_pct"), roundDec(en.branchDuPct, 2)},
+            {QStringLiteral("cumulative_dU_pct"), roundDec(en.cumDuPct, 2)},
+            {QStringLiteral("Ik3_ka"), roundDec(en.ik3Ka, 3)},
+            {QStringLiteral("Ik1_ka"), roundDec(en.ik1Ka, 3)},
+            {QStringLiteral("coordination_ok"), en.coordOk},
+            {QStringLiteral("voltage_drop_ok"), en.dropOk},
+            {QStringLiteral("short_circuit_trip_ok"), en.tripOk},
+            {QStringLiteral("selectivity_ok"), en.selectivityOk},
+            {QStringLiteral("selectivity_ratio"), roundDec(en.selectivityRatio, 2)}
+        });
+
+        if (i == 0) continue;
+
+        // Determine depth level for bus_tree auto-layout
+        int lvl = 0;
+        for (int p = en.parentIdx; p >= 0; p = tree[p].parentIdx) lvl++;
+
+        const QString qfId = QStringLiteral("QF_%1").arg(en.id);
+        sgNodes.append(QJsonObject{
+            {QStringLiteral("id"), qfId},
+            {QStringLiteral("symbol"), QStringLiteral("breaker_qf")},
+            {QStringLiteral("tag"), QStringLiteral("QF%1").arg(posNum)},
+            {QStringLiteral("label"), QStringLiteral("%1%2А").arg(en.mcbCurve).arg(static_cast<int>(en.inA))},
+            {QStringLiteral("level"), lvl * 2 - 1}
+        });
+
+        // Connect parent output port -> QF.in
+        const ElecNode& par = tree[en.parentIdx];
+        QString parentNodeRef = par.id;
+        QString parentPort = QStringLiteral("out");
+        if (par.kind == QStringLiteral("panel")) {
+            parentNodeRef = QStringLiteral("BUS_%1").arg(par.id);
+            int tapIdx = 1;
+            for (int ch : par.children) {
+                if (ch == static_cast<int>(i)) break;
+                tapIdx++;
+            }
+            parentPort = QStringLiteral("tap_%1").arg(tapIdx);
+        }
+
+        sgConns.append(QJsonObject{
+            {QStringLiteral("from"), QStringLiteral("%1.%2").arg(parentNodeRef, parentPort)},
+            {QStringLiteral("to"), QStringLiteral("%1.in").arg(qfId)},
+            {QStringLiteral("label"), QString()}
+        });
+
+        if (en.kind == QStringLiteral("panel")) {
+            const QString busId = QStringLiteral("BUS_%1").arg(en.id);
+            sgNodes.append(QJsonObject{
+                {QStringLiteral("id"), busId},
+                {QStringLiteral("symbol"), QStringLiteral("busbar")},
+                {QStringLiteral("tag"), en.id},
+                {QStringLiteral("label"), QStringLiteral("%1 (P=%2кВт, Iк3=%3кА)").arg(en.name).arg(roundDec(en.pKw, 1)).arg(roundDec(en.ik3Ka, 2))},
+                {QStringLiteral("taps"), std::max(1, static_cast<int>(en.children.size()))},
+                {QStringLiteral("level"), lvl * 2}
+            });
+            sgConns.append(QJsonObject{
+                {QStringLiteral("from"), QStringLiteral("%1.out").arg(qfId)},
+                {QStringLiteral("to"), QStringLiteral("%1.in").arg(busId)},
+                {QStringLiteral("label"), QStringLiteral("%1 L=%2м ΔU=%3%").arg(en.cableSpec).arg(roundDec(en.lengthM, 0)).arg(roundDec(en.cumDuPct, 2))}
+            });
+        } else {
+            const bool isMotor = en.name.contains(QStringLiteral("Насос"), Qt::CaseInsensitive)
+                || en.name.contains(QStringLiteral("Вентил"), Qt::CaseInsensitive)
+                || en.name.contains(QStringLiteral("Двигат"), Qt::CaseInsensitive)
+                || en.name.contains(QStringLiteral("Motor"), Qt::CaseInsensitive);
+            sgNodes.append(QJsonObject{
+                {QStringLiteral("id"), en.id},
+                {QStringLiteral("symbol"), isMotor ? QStringLiteral("motor") : QStringLiteral("load")},
+                {QStringLiteral("tag"), en.id},
+                {QStringLiteral("label"), QStringLiteral("%1 (%2кВт, %3А)").arg(en.name).arg(roundDec(en.pKw, 1)).arg(roundDec(en.ibA, 1))},
+                {QStringLiteral("level"), lvl * 2}
+            });
+            sgConns.append(QJsonObject{
+                {QStringLiteral("from"), QStringLiteral("%1.out").arg(qfId)},
+                {QStringLiteral("to"), QStringLiteral("%1.in").arg(en.id)},
+                {QStringLiteral("label"), QStringLiteral("%1 L=%2м ΔU=%3%").arg(en.cableSpec).arg(roundDec(en.lengthM, 0)).arg(roundDec(en.cumDuPct, 2))}
+            });
+        }
+
+        sgTableRows.append(QJsonArray{
+            QString::number(posNum),
+            QStringLiteral("QF%1 / %2").arg(posNum).arg(en.id),
+            en.name,
+            QStringLiteral("%1%2А, %3").arg(en.mcbCurve).arg(static_cast<int>(en.inA)).arg(en.cableSpec),
+            QStringLiteral("%1 кВт / %2 А").arg(roundDec(en.pKw, 1)).arg(roundDec(en.ibA, 1))
+        });
+        posNum++;
+    }
+
+    const QJsonObject schematicGraph{
+        {QStringLiteral("discipline"), QStringLiteral("electrical")},
+        {QStringLiteral("layout_mode"), QStringLiteral("bus_tree")},
+        {QStringLiteral("title"), QStringLiteral("Однолинейная расчётная схема электроснабжения (%1)").arg(tree[0].name)},
+        {QStringLiteral("standard_profile"), inputs.value(QStringLiteral("standard_profile")).toString(QStringLiteral("RU_GOST"))},
+        {QStringLiteral("nodes"), sgNodes},
+        {QStringLiteral("connections"), sgConns},
+        {QStringLiteral("equipment_table"), QJsonObject{
+            {QStringLiteral("title"), QStringLiteral("Перечень аппаратов защиты и кабельных линий")},
+            {QStringLiteral("headers"), QJsonArray{
+                QStringLiteral("Поз."), QStringLiteral("Обозн."), QStringLiteral("Наименование"),
+                QStringLiteral("Аппарат / Кабель"), QStringLiteral("P / Ib")
+            }},
+            {QStringLiteral("col_widths"), QJsonArray{12, 26, 46, 52, 28}},
+            {QStringLiteral("rows"), sgTableRows}
+        }}
+    };
+
     AiCalcResult r;
-    r.ok = false;
-    r.status = AiCalcStatus::UnknownProcedure;
-    r.procedureId = QStringLiteral("electrical_distribution_tree");
+    r.ok = true;
+    r.status = AiCalcStatus::Ok;
+    r.procedureId = meta.id;
+    r.procedureVersion = meta.version;
     r.calcProfileId = profile.id;
-    r.errorMessage = QStringLiteral("Not implemented yet (Card W6-2-02).");
+    r.methodologySource = meta.methodologySource;
+    r.roundingRule = meta.roundingRule;
+
+    r.outputs.insert(QStringLiteral("total_P_kw"), roundDec(tree[0].pKw, 2));
+    r.outputUnits.insert(QStringLiteral("total_P_kw"), QStringLiteral("kW"));
+    r.outputs.insert(QStringLiteral("total_Q_kvar"), roundDec(tree[0].qKvar, 2));
+    r.outputUnits.insert(QStringLiteral("total_Q_kvar"), QStringLiteral("kvar"));
+    r.outputs.insert(QStringLiteral("total_S_kva"), roundDec(tree[0].sKva, 2));
+    r.outputUnits.insert(QStringLiteral("total_S_kva"), QStringLiteral("kVA"));
+    r.outputs.insert(QStringLiteral("total_I_a"), roundDec(tree[0].ibA, 2));
+    r.outputUnits.insert(QStringLiteral("total_I_a"), QStringLiteral("A"));
+    r.outputs.insert(QStringLiteral("total_cos_phi"), roundDec(tree[0].effCosPhi, 3));
+    r.outputUnits.insert(QStringLiteral("total_cos_phi"), QStringLiteral("1"));
+    r.outputs.insert(QStringLiteral("source_Ik3_ka"), roundDec(tree[0].ik3Ka, 3));
+    r.outputUnits.insert(QStringLiteral("source_Ik3_ka"), QStringLiteral("kA"));
+    r.outputs.insert(QStringLiteral("max_cumulative_dU_pct"), roundDec(maxCumDuPct, 2));
+    r.outputUnits.insert(QStringLiteral("max_cumulative_dU_pct"), QStringLiteral("%"));
+
+    r.details = QJsonObject{
+        {QStringLiteral("all_coordinated"), allCoordinated},
+        {QStringLiteral("all_selective"), allSelective},
+        {QStringLiteral("max_voltage_drop_pct_limit"), maxDropPct},
+        {QStringLiteral("nodes"), nodesOut},
+        {QStringLiteral("schematic_graph"), schematicGraph}
+    };
     return r;
 }

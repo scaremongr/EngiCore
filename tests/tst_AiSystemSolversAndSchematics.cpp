@@ -24,6 +24,11 @@ private slots:
     void testFeaRejectsMechanismZeroSectionAndCancel();
     void testToleranceIso286FitsGost25347();
     void testToleranceChainDirectAndInverse();
+    void testHydraulicBranchedPipeNetworkBalancingAndPumpPoint();
+    void testHydraulicLoopedNetworkHardyCross();
+    void testVentilationDuctNetworkRoundAndRect();
+    void testElectricalDistributionTreeFullHierarchyAndSchematicGraph();
+    void testNetworkAndElectricalFailureCasesAndCancel();
 };
 
 void TestAiSystemSolversAndSchematics::testRegistryExposesSystemSolvers()
@@ -35,6 +40,8 @@ void TestAiSystemSolversAndSchematics::testRegistryExposesSystemSolvers()
     }
     QVERIFY2(ids.contains(QStringLiteral("frame_beam_2d_3d_fea")), qPrintable(ids.join(", ")));
     QVERIFY2(ids.contains(QStringLiteral("mechanical_tolerance_chain")), qPrintable(ids.join(", ")));
+    QVERIFY2(ids.contains(QStringLiteral("hydraulic_duct_network_solver")), qPrintable(ids.join(", ")));
+    QVERIFY2(ids.contains(QStringLiteral("electrical_distribution_tree")), qPrintable(ids.join(", ")));
 }
 
 void TestAiSystemSolversAndSchematics::testFeaSimplySupportedBeamExactBenchmark()
@@ -411,6 +418,246 @@ void TestAiSystemSolversAndSchematics::testToleranceChainDirectAndInverse()
         sumMaxMin += lv.toObject().value(QStringLiteral("max_min_tolerance_mm")).toDouble();
     }
     QVERIFY(std::fabs(sumMaxMin - 0.18) < 1e-3);
+}
+
+void TestAiSystemSolversAndSchematics::testHydraulicBranchedPipeNetworkBalancingAndPumpPoint()
+{
+    // Source S0 -> J1 (main 20 m) -> 3 parallel risers:
+    //   T1: 10 m, 0.5 l/s (short branch -> needs throttling/balancing)
+    //   T2: 60 m, 0.8 l/s, zeta=8 (governing longest branch)
+    //   T3: 15 m, 0.4 l/s (short branch -> needs throttling/balancing)
+    const QJsonObject inputs{
+        {QStringLiteral("medium"), QStringLiteral("water")},
+        {QStringLiteral("fluid_temp_c"), 70.0},
+        {QStringLiteral("auto_size"), true},
+        {QStringLiteral("max_velocity_ms"), 1.2},
+        {QStringLiteral("max_unit_loss_pa_m"), 250.0},
+        {QStringLiteral("pump_efficiency"), 0.70},
+        {QStringLiteral("nodes"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("S0")}, {QStringLiteral("role"), QStringLiteral("source")}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("J1")}, {QStringLiteral("role"), QStringLiteral("junction")}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("T1")}, {QStringLiteral("role"), QStringLiteral("terminal")}, {QStringLiteral("demand_ls"), 0.5}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("T2")}, {QStringLiteral("role"), QStringLiteral("terminal")}, {QStringLiteral("demand_ls"), 0.8}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("T3")}, {QStringLiteral("role"), QStringLiteral("terminal")}, {QStringLiteral("demand_ls"), 0.4}}
+        }},
+        {QStringLiteral("branches"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("MAIN")}, {QStringLiteral("from"), QStringLiteral("S0")}, {QStringLiteral("to"), QStringLiteral("J1")}, {QStringLiteral("length_m"), 20.0}, {QStringLiteral("zeta_local"), 3.0}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("B1")}, {QStringLiteral("from"), QStringLiteral("J1")}, {QStringLiteral("to"), QStringLiteral("T1")}, {QStringLiteral("length_m"), 10.0}, {QStringLiteral("zeta_local"), 2.0}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("B2")}, {QStringLiteral("from"), QStringLiteral("J1")}, {QStringLiteral("to"), QStringLiteral("T2")}, {QStringLiteral("length_m"), 60.0}, {QStringLiteral("zeta_local"), 8.0}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("B3")}, {QStringLiteral("from"), QStringLiteral("J1")}, {QStringLiteral("to"), QStringLiteral("T3")}, {QStringLiteral("length_m"), 15.0}, {QStringLiteral("zeta_local"), 2.0}}
+        }}
+    };
+
+    const AiCalcResult res = AiCalcRegistry::execute(QStringLiteral("hydraulic_duct_network_solver"), inputs);
+    QVERIFY2(res.ok, qPrintable(res.errorMessage));
+    // Total flow = 0.5 + 0.8 + 0.4 = 1.7 l/s = 6.12 m3/h
+    QVERIFY(std::fabs(res.outputs.value(QStringLiteral("Q_sum_ls")) - 1.7) < 0.01);
+    QVERIFY(std::fabs(res.outputs.value(QStringLiteral("Q_sum_m3h")) - 6.12) < 0.05);
+    QVERIFY(res.outputs.value(QStringLiteral("H_req_pa")) > 1000.0);
+    QVERIFY(res.outputs.value(QStringLiteral("P_shaft_kw")) > 0.0);
+
+    // Governing terminal must be T2
+    QCOMPARE(res.details.value(QStringLiteral("governing_terminal")).toString(), QStringLiteral("T2"));
+
+    // Balancing valves required on T1 and T3 with positive excess pressure & Kv
+    const QJsonArray bal = res.details.value(QStringLiteral("balancing")).toArray();
+    QCOMPARE(bal.size(), 3);
+    int balancedCount = 0;
+    for (const auto& bv : bal) {
+        const QJsonObject bo = bv.toObject();
+        if (bo.value(QStringLiteral("terminal")).toString() == QStringLiteral("T2")) {
+            QVERIFY(bo.value(QStringLiteral("is_governing")).toBool());
+            QVERIFY(std::fabs(bo.value(QStringLiteral("excess_dp_pa")).toDouble()) < 1.0);
+        } else {
+            QVERIFY(!bo.value(QStringLiteral("is_governing")).toBool());
+            QVERIFY(bo.value(QStringLiteral("excess_dp_pa")).toDouble() > 500.0);
+            QVERIFY(bo.value(QStringLiteral("required_kv_m3h_bar")).toDouble() > 0.0);
+            QVERIFY(bo.value(QStringLiteral("required_zeta")).toDouble() > 0.0);
+            balancedCount++;
+        }
+    }
+    QCOMPARE(balancedCount, 2);
+}
+
+void TestAiSystemSolversAndSchematics::testHydraulicLoopedNetworkHardyCross()
+{
+    // Closed ring loop: S0 -> J1 -> J2 -> J3 -> S0, with outflow 2.0 l/s at J2 (symmetric opposite corner)
+    // Top path S0->J1->J2 (DN50, 50m + 50m) vs Bottom path S0->J3->J2 (DN50, 50m + 50m)
+    // Symmetry guarantees equal split: 1.0 l/s each path, and loop head-loss closure == 0!
+    const QJsonObject inputs{
+        {QStringLiteral("medium"), QStringLiteral("water")},
+        {QStringLiteral("auto_size"), false},
+        {QStringLiteral("nodes"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("S0")}, {QStringLiteral("role"), QStringLiteral("source")}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("J1")}, {QStringLiteral("role"), QStringLiteral("junction")}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("J2")}, {QStringLiteral("role"), QStringLiteral("terminal")}, {QStringLiteral("demand_ls"), 2.0}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("J3")}, {QStringLiteral("role"), QStringLiteral("junction")}}
+        }},
+        {QStringLiteral("branches"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("P1")}, {QStringLiteral("from"), QStringLiteral("S0")}, {QStringLiteral("to"), QStringLiteral("J1")}, {QStringLiteral("length_m"), 50.0}, {QStringLiteral("DN_mm"), 50.0}, {QStringLiteral("zeta_local"), 2.0}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("P2")}, {QStringLiteral("from"), QStringLiteral("J1")}, {QStringLiteral("to"), QStringLiteral("J2")}, {QStringLiteral("length_m"), 50.0}, {QStringLiteral("DN_mm"), 50.0}, {QStringLiteral("zeta_local"), 2.0}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("P3")}, {QStringLiteral("from"), QStringLiteral("S0")}, {QStringLiteral("to"), QStringLiteral("J3")}, {QStringLiteral("length_m"), 50.0}, {QStringLiteral("DN_mm"), 50.0}, {QStringLiteral("zeta_local"), 2.0}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("P4")}, {QStringLiteral("from"), QStringLiteral("J3")}, {QStringLiteral("to"), QStringLiteral("J2")}, {QStringLiteral("length_m"), 50.0}, {QStringLiteral("DN_mm"), 50.0}, {QStringLiteral("zeta_local"), 2.0}}
+        }}
+    };
+
+    const AiCalcResult res = AiCalcRegistry::execute(QStringLiteral("hydraulic_duct_network_solver"), inputs);
+    QVERIFY2(res.ok, qPrintable(res.errorMessage));
+    QCOMPARE(res.details.value(QStringLiteral("loop_count")).toInt(), 1);
+    QVERIFY(res.details.value(QStringLiteral("hardy_cross_converged")).toBool());
+    QVERIFY(res.details.value(QStringLiteral("max_loop_residual_pa")).toDouble() < 1.0);
+
+    // Every branch in the symmetric loop must carry ~1.0 l/s
+    const QJsonArray brs = res.details.value(QStringLiteral("branches")).toArray();
+    QCOMPARE(brs.size(), 4);
+    for (const auto& bv : brs) {
+        const double q = std::fabs(bv.toObject().value(QStringLiteral("flow_ls")).toDouble());
+        QVERIFY2(std::fabs(q - 1.0) < 0.02, qPrintable(QString::number(q)));
+    }
+}
+
+void TestAiSystemSolversAndSchematics::testVentilationDuctNetworkRoundAndRect()
+{
+    const QJsonObject inputs{
+        {QStringLiteral("medium"), QStringLiteral("air")},
+        {QStringLiteral("fluid_temp_c"), 20.0},
+        {QStringLiteral("auto_size"), true},
+        {QStringLiteral("max_velocity_ms"), 6.0},
+        {QStringLiteral("max_unit_loss_pa_m"), 1.5},
+        {QStringLiteral("nodes"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("AHU")}, {QStringLiteral("role"), QStringLiteral("source")}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("D1")}, {QStringLiteral("role"), QStringLiteral("junction")}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("G1")}, {QStringLiteral("role"), QStringLiteral("terminal")}, {QStringLiteral("demand_m3h"), 1200.0}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("G2")}, {QStringLiteral("role"), QStringLiteral("terminal")}, {QStringLiteral("demand_m3h"), 800.0}}
+        }},
+        {QStringLiteral("branches"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("TRUNK")}, {QStringLiteral("from"), QStringLiteral("AHU")}, {QStringLiteral("to"), QStringLiteral("D1")}, {QStringLiteral("length_m"), 18.0}, {QStringLiteral("shape"), QStringLiteral("rectangular")}, {QStringLiteral("zeta_local"), 2.5}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("BR1")}, {QStringLiteral("from"), QStringLiteral("D1")}, {QStringLiteral("to"), QStringLiteral("G1")}, {QStringLiteral("length_m"), 12.0}, {QStringLiteral("shape"), QStringLiteral("round")}, {QStringLiteral("zeta_local"), 3.0}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("BR2")}, {QStringLiteral("from"), QStringLiteral("D1")}, {QStringLiteral("to"), QStringLiteral("G2")}, {QStringLiteral("length_m"), 25.0}, {QStringLiteral("shape"), QStringLiteral("round")}, {QStringLiteral("zeta_local"), 4.0}}
+        }}
+    };
+
+    const AiCalcResult res = AiCalcRegistry::execute(QStringLiteral("hydraulic_duct_network_solver"), inputs);
+    QVERIFY2(res.ok, qPrintable(res.errorMessage));
+    QVERIFY(std::fabs(res.outputs.value(QStringLiteral("Q_sum_m3h")) - 2000.0) < 1.0);
+    QVERIFY(res.outputs.value(QStringLiteral("H_req_pa")) > 10.0);
+    const QJsonArray brs = res.details.value(QStringLiteral("branches")).toArray();
+    QCOMPARE(brs.size(), 3);
+    QVERIFY(brs.at(0).toObject().value(QStringLiteral("width_mm")).toDouble() >= 200.0);
+    QVERIFY(brs.at(0).toObject().value(QStringLiteral("height_mm")).toDouble() >= 150.0);
+    QVERIFY(brs.at(1).toObject().value(QStringLiteral("diameter_mm")).toDouble() >= 160.0);
+}
+
+void TestAiSystemSolversAndSchematics::testElectricalDistributionTreeFullHierarchyAndSchematicGraph()
+{
+    // TP-1 (630 kVA, uk=5.5%) -> GRSH (20 m Cu) -> ShO-1 (35 m Cu) & ShS-1 (40 m Cu) -> 6 final circuits
+    const QJsonObject inputs{
+        {QStringLiteral("source"), QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("TP1")},
+            {QStringLiteral("name"), QStringLiteral("ТП-1 630 кВА")},
+            {QStringLiteral("transformer_kva"), 630.0},
+            {QStringLiteral("uk_pct"), 5.5},
+            {QStringLiteral("U_line_v"), 400.0},
+            {QStringLiteral("U_phase_v"), 230.0}
+        }},
+        {QStringLiteral("max_voltage_drop_pct"), 5.0},
+        {QStringLiteral("nodes"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("GRSH")}, {QStringLiteral("parent"), QStringLiteral("TP1")}, {QStringLiteral("kind"), QStringLiteral("panel")},
+                        {QStringLiteral("name"), QStringLiteral("ГРЩ-0.4кВ")}, {QStringLiteral("ks"), 0.85},
+                        {QStringLiteral("length_m"), 20.0}, {QStringLiteral("material"), QStringLiteral("cu")}, {QStringLiteral("phases"), 3}, {QStringLiteral("auto_size"), true}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("SHO1")}, {QStringLiteral("parent"), QStringLiteral("GRSH")}, {QStringLiteral("kind"), QStringLiteral("panel")},
+                        {QStringLiteral("name"), QStringLiteral("ЩО-1")}, {QStringLiteral("ks"), 0.90},
+                        {QStringLiteral("length_m"), 35.0}, {QStringLiteral("material"), QStringLiteral("cu")}, {QStringLiteral("phases"), 3}, {QStringLiteral("auto_size"), true}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("SHS1")}, {QStringLiteral("parent"), QStringLiteral("GRSH")}, {QStringLiteral("kind"), QStringLiteral("panel")},
+                        {QStringLiteral("name"), QStringLiteral("ЩС-1")}, {QStringLiteral("ks"), 0.80},
+                        {QStringLiteral("length_m"), 40.0}, {QStringLiteral("material"), QStringLiteral("cu")}, {QStringLiteral("phases"), 3}, {QStringLiteral("auto_size"), true}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("L1")}, {QStringLiteral("parent"), QStringLiteral("SHO1")}, {QStringLiteral("kind"), QStringLiteral("load")},
+                        {QStringLiteral("name"), QStringLiteral("Освещение 1 эт.")}, {QStringLiteral("P_kw"), 3.2}, {QStringLiteral("cos_phi"), 0.95}, {QStringLiteral("kd"), 0.9},
+                        {QStringLiteral("phases"), 1}, {QStringLiteral("length_m"), 30.0}, {QStringLiteral("material"), QStringLiteral("cu")}, {QStringLiteral("mcb_curve"), QStringLiteral("B")}, {QStringLiteral("auto_size"), true}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("L2")}, {QStringLiteral("parent"), QStringLiteral("SHO1")}, {QStringLiteral("kind"), QStringLiteral("load")},
+                        {QStringLiteral("name"), QStringLiteral("Розетки офис")}, {QStringLiteral("P_kw"), 4.5}, {QStringLiteral("cos_phi"), 0.90}, {QStringLiteral("kd"), 0.8},
+                        {QStringLiteral("phases"), 1}, {QStringLiteral("length_m"), 25.0}, {QStringLiteral("material"), QStringLiteral("cu")}, {QStringLiteral("mcb_curve"), QStringLiteral("C")}, {QStringLiteral("auto_size"), true}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("M1")}, {QStringLiteral("parent"), QStringLiteral("SHS1")}, {QStringLiteral("kind"), QStringLiteral("load")},
+                        {QStringLiteral("name"), QStringLiteral("Насос Н1")}, {QStringLiteral("P_kw"), 15.0}, {QStringLiteral("cos_phi"), 0.85}, {QStringLiteral("kd"), 0.85},
+                        {QStringLiteral("phases"), 3}, {QStringLiteral("length_m"), 45.0}, {QStringLiteral("material"), QStringLiteral("cu")}, {QStringLiteral("mcb_curve"), QStringLiteral("C")}, {QStringLiteral("auto_size"), true}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("M2")}, {QStringLiteral("parent"), QStringLiteral("SHS1")}, {QStringLiteral("kind"), QStringLiteral("load")},
+                        {QStringLiteral("name"), QStringLiteral("Вентилятор В1")}, {QStringLiteral("P_kw"), 11.0}, {QStringLiteral("cos_phi"), 0.85}, {QStringLiteral("kd"), 0.85},
+                        {QStringLiteral("phases"), 3}, {QStringLiteral("length_m"), 50.0}, {QStringLiteral("material"), QStringLiteral("cu")}, {QStringLiteral("mcb_curve"), QStringLiteral("C")}, {QStringLiteral("auto_size"), true}}
+        }}
+    };
+
+    const AiCalcResult res = AiCalcRegistry::execute(QStringLiteral("electrical_distribution_tree"), inputs);
+    QVERIFY2(res.ok, qPrintable(res.errorMessage));
+    // Exact bottom-up check:
+    // SHO1 = (3.2*0.9 + 4.5*0.8)*0.9 = 5.832 kW; SHS1 = (15*0.85 + 11*0.85)*0.8 = 17.68 kW
+    // GRSH = (5.832 + 17.68)*0.85 = 19.9852 kW
+    QVERIFY2(std::fabs(res.outputs.value(QStringLiteral("total_P_kw")) - 19.99) < 0.05,
+             qPrintable(QString::number(res.outputs.value(QStringLiteral("total_P_kw")))));
+    QVERIFY(res.outputs.value(QStringLiteral("total_S_kva")) >= res.outputs.value(QStringLiteral("total_P_kw")));
+    QVERIFY(res.outputs.value(QStringLiteral("source_Ik3_ka")) > 5.0);
+    QVERIFY(res.outputs.value(QStringLiteral("max_cumulative_dU_pct")) > 0.0);
+    QVERIFY(res.outputs.value(QStringLiteral("max_cumulative_dU_pct")) <= 5.0);
+
+    // Every node has Ik3, Ik1, Ib <= In <= Iz coordination, and selectivity check
+    const QJsonArray nodesOut = res.details.value(QStringLiteral("nodes")).toArray();
+    QVERIFY(nodesOut.size() >= 7);
+    for (const auto& nv : nodesOut) {
+        const QJsonObject no = nv.toObject();
+        QVERIFY(no.value(QStringLiteral("Ik3_ka")).toDouble() > 0.0);
+        QVERIFY(no.value(QStringLiteral("Ik1_ka")).toDouble() > 0.0);
+        if (no.value(QStringLiteral("kind")).toString() != QStringLiteral("source")) {
+            QVERIFY2(no.value(QStringLiteral("coordination_ok")).toBool(), qPrintable(no.value(QStringLiteral("id")).toString()));
+            QVERIFY2(no.value(QStringLiteral("short_circuit_trip_ok")).toBool(), qPrintable(no.value(QStringLiteral("id")).toString()));
+        }
+    }
+
+    // Ready-to-build schematic_graph for PortSchematicEngine / build_dwg
+    const QJsonObject sg = res.details.value(QStringLiteral("schematic_graph")).toObject();
+    QCOMPARE(sg.value(QStringLiteral("discipline")).toString(), QStringLiteral("electrical"));
+    QVERIFY(sg.value(QStringLiteral("nodes")).toArray().size() >= 8);
+    QVERIFY(sg.value(QStringLiteral("connections")).toArray().size() >= 7);
+}
+
+void TestAiSystemSolversAndSchematics::testNetworkAndElectricalFailureCasesAndCancel()
+{
+    // 1. Disconnected hydraulic network rejected
+    const QJsonObject disconn{
+        {QStringLiteral("medium"), QStringLiteral("water")},
+        {QStringLiteral("nodes"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("S0")}, {QStringLiteral("role"), QStringLiteral("source")}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("T1")}, {QStringLiteral("role"), QStringLiteral("terminal")}, {QStringLiteral("demand_ls"), 0.5}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("ORPHAN")}, {QStringLiteral("role"), QStringLiteral("terminal")}, {QStringLiteral("demand_ls"), 0.5}}
+        }},
+        {QStringLiteral("branches"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("B1")}, {QStringLiteral("from"), QStringLiteral("S0")}, {QStringLiteral("to"), QStringLiteral("T1")}, {QStringLiteral("length_m"), 10.0}}
+        }}
+    };
+    const AiCalcResult rDisc = AiCalcRegistry::execute(QStringLiteral("hydraulic_duct_network_solver"), disconn);
+    QVERIFY(!rDisc.ok);
+    QCOMPARE(rDisc.status, AiCalcStatus::OutOfDomain);
+
+    // 2. Electrical short circuit with zero source impedance rejected
+    const QJsonObject zeroImp{
+        {QStringLiteral("source"), QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("TP1")}, {QStringLiteral("transformer_kva"), 0.0},
+            {QStringLiteral("uk_pct"), 0.0}, {QStringLiteral("r_sys_mohm"), 0.0}, {QStringLiteral("x_sys_mohm"), 0.0}
+        }},
+        {QStringLiteral("nodes"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("L1")}, {QStringLiteral("parent"), QStringLiteral("TP1")}, {QStringLiteral("kind"), QStringLiteral("load")},
+                        {QStringLiteral("P_kw"), 5.0}, {QStringLiteral("length_m"), 10.0}, {QStringLiteral("S_mm2"), 4.0}}
+        }}
+    };
+    const AiCalcResult rZeroImp = AiCalcRegistry::execute(QStringLiteral("electrical_distribution_tree"), zeroImp);
+    QVERIFY(!rZeroImp.ok);
+    QCOMPARE(rZeroImp.status, AiCalcStatus::OutOfDomain);
+
+    // 3. Cancellation honored
+    std::atomic_bool cancelFlag{true};
+    AiToolCancelScope scope(&cancelFlag);
+    const AiCalcResult rCan1 = AiCalcRegistry::execute(QStringLiteral("hydraulic_duct_network_solver"), disconn);
+    QCOMPARE(rCan1.status, AiCalcStatus::Cancelled);
+    const AiCalcResult rCan2 = AiCalcRegistry::execute(QStringLiteral("electrical_distribution_tree"), zeroImp);
+    QCOMPARE(rCan2.status, AiCalcStatus::Cancelled);
 }
 
 QTEST_MAIN(TestAiSystemSolversAndSchematics)
