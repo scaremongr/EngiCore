@@ -770,14 +770,12 @@ QString AiSecurityAuditCenter::generateMarkdownReport(const QList<AiSecurityAudi
         }
         if (opts.includeOutboundPreviews && !ev.outboundMaskedPreview.trimmed().isEmpty()) {
             md << QString();
-            md << QStringLiteral("<details><summary>Обезличенное содержимое отправки (%1)</summary>")
+            md << QStringLiteral("**Обезличенное содержимое отправки (%1):**")
                       .arg(humanBytes(ev.payloadBytes));
             md << QString();
             md << QStringLiteral("```text");
             md << ev.outboundMaskedPreview.trimmed();
             md << QStringLiteral("```");
-            md << QString();
-            md << QStringLiteral("</details>");
         }
         md << QString();
     }

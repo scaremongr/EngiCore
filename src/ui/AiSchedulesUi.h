@@ -99,6 +99,7 @@ public:
 
     void setDarkTheme(bool dark);
     void setCompactHeaderCloseVisible(bool visible);
+    void setEmptyText(const QString &text);
     void setSchedules(const QList<AiScheduledTask> &tasks);
     void setWaitingCheckpoints(const QList<AiRunCheckpoint> &checkpoints);
 

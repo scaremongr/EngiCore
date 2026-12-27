@@ -44,6 +44,7 @@ void setupExpandingCombo(QComboBox *cb, int minChars = 10)
 void setupExpandingEdit(QLineEdit *le, int minW = 90)
 {
     le->setMinimumWidth(minW);
+    le->setMinimumHeight(24);
     le->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 }
 
@@ -275,7 +276,7 @@ void AiPromptLibraryDialog::buildUi()
 
     mPromptEdit = new QPlainTextEdit(editorBox);
     mPromptEdit->setPlaceholderText(tr("Введите текст инструкции (промпта) для ИИ-инженера…"));
-    mPromptEdit->setMinimumHeight(140);
+    mPromptEdit->setMinimumHeight(80);
     edLay->addWidget(mPromptEdit, 1);
 
     auto *edFoot = new QHBoxLayout();

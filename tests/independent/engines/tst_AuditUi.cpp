@@ -183,6 +183,7 @@ double contrast(const QColor &a, const QColor &b)
 }
 
 struct Seen {
+    bool hint = false;
     QString type, text;
     QRect rect;
     double contrast = 21;
@@ -245,6 +246,7 @@ QList<Seen> look(QWidget *w, QImage *out = nullptr)
             if (fm.horizontalAdvance(s.text) > b->width() - 2) s.problem = QStringLiteral("CUT %1>%2").arg(fm.horizontalAdvance(s.text)).arg(b->width());
         } else if (auto *e = qobject_cast<QLineEdit *>(c)) {
             s.text = e->text().isEmpty() ? e->placeholderText() : e->text();
+            s.hint = e->text().isEmpty();
             if (s.text.isEmpty()) continue;
             if (e->text().isEmpty() && fm.horizontalAdvance(s.text) > e->width() - 6) s.problem = QStringLiteral("CUT-PH %1>%2").arg(fm.horizontalAdvance(s.text)).arg(e->width());
         } else if (auto *cb = qobject_cast<QComboBox *>(c)) {
@@ -398,6 +400,8 @@ private slots:
     void previewPaneFollowsTheTheme();
     void fileListHeadersAreRussian();
     void scheduleShowsWhyTheLastRunFailed();
+    void damagedScheduleSaysWhatToDo();
+    void quotationIsNotRawText();
 
 private:
     std::unique_ptr<AiStandaloneMainWindow> window(Model &model, const QSize &size = QSize(1000, 650));
@@ -1042,6 +1046,18 @@ void tst_AuditUi::draftIsShownUnderItsRealName()
         QVERIFY2(!(s.text.contains("bom.xlsx") && s.text.contains(QStringLiteral("Итог"))), qPrintable(s.text)); // it is not saved yet
     }
     QVERIFY(named);
+    p->approveStagedActions({0});
+    QTRY_VERIFY(QFileInfo::exists(kit("bom.xlsx")));
+    QVERIFY(waitIdle(p));
+    QTest::qWait(500);
+    QString all;
+    for (const Seen &s : look(w.get())) all += s.type + '\t' + s.text + '\n';
+    QFile::remove(kit("bom.xlsx"));
+    if (qEnvironmentVariableIsSet("DBGUI")) fprintf(stderr, "%s", qPrintable(all));
+    QVERIFY2(!all.contains("bom_output_path"), qPrintable(all));
+    auto *bar = p->findChild<QWidget *>("aiDeliverablesBar");
+    QVERIFY(bar && bar->isVisible()); // now it is a result
+    QVERIFY2(all.contains(QStringLiteral("Итог")) && !all.contains(QStringLiteral("Черновик ·")) && !all.contains(QStringLiteral("(черновик)")), qPrintable(all));
 }
 
 void tst_AuditUi::failedStepIsNamedInPlainWords()
@@ -1191,6 +1207,9 @@ void tst_AuditUi::textIsReadable()
     for (QWidget *x : QList<QWidget *>{w.get(), &st, &se}) {
         for (const Seen &s : look(x)) {
             const double limit = s.type == "doc" ? 4.5 : 3.6;
+#if QT_VERSION < QT_VERSION_CHECK(6, 5, 0)
+            if (s.hint) continue; // Qt 6.4 draws hints of styled fields at half strength and knows no property to change it
+#endif
             if (s.enabled && s.text.size() > 1 && s.contrast < limit) bad << QStringLiteral("%1 %2/%3 %4: %5").arg(s.contrast, 0, 'f', 2).arg(s.fg.name(), s.bg.name(), s.type, s.text.left(50));
         }
     }
@@ -1368,6 +1387,30 @@ void tst_AuditUi::scheduleShowsWhyTheLastRunFailed()
     QString all;
     for (const Seen &s : look(&p)) all += s.text + '\n';
     QVERIFY2(all.contains(t.lastError), qPrintable(all));
+}
+
+void tst_AuditUi::damagedScheduleSaysWhatToDo()
+{
+    QTemporaryDir t;
+    QFile f(t.filePath("s.json"));
+    QVERIFY(f.open(QIODevice::WriteOnly) && f.write("{\"schedules\": [{") > 0);
+    f.close();
+    AiSchedulerManager m(nullptr, f.fileName());
+    m.load();
+    QVERIFY(!m.loadError().isEmpty());
+    AiSchedulesDialog d(&m, false);
+    d.show();
+    QString all;
+    for (const Seen &s : look(&d)) all += s.text + '\n';
+    QVERIFY2(all.contains(QStringLiteral("Перезапустите")) && !all.contains(QStringLiteral("Нет запланированных задач")), qPrintable(all));
+}
+
+void tst_AuditUi::quotationIsNotRawText()
+{
+    const auto plain = [](const char *md) { return QTextDocumentFragment::fromHtml(AiTranscriptRenderer::formatMarkdownToHtml(QString::fromUtf8(md), false)).toPlainText(); };
+    QVERIFY(!plain("> Толщина стены по СП").contains('>'));
+    QVERIFY(plain("> 100 мм").contains('>')); // a condition keeps its sign
+    QVERIFY(plain(">= 100 мм").contains(">="));
 }
 
 int main(int argc, char **argv)

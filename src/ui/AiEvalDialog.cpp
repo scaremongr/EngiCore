@@ -124,6 +124,15 @@ void appendHtmlAndScroll(QTextBrowser *view, const QString &html)
     }
 }
 
+/// Status colours of the light theme are hard to read on a dark page, so they are taken from the theme.
+QString themed(QString html, bool dark)
+{
+    const AiDialogPalette pal = AiDialogTheme::palette(dark);
+    return html.replace(QLatin1String("#dc2626"), pal.danger.name())
+        .replace(QLatin1String("#d97706"), pal.warn.name())
+        .replace(QLatin1String("#16a34a"), pal.success.name());
+}
+
 QString renderToolCardHtml(const AiEvalToolTrace &tr, bool dark, bool fullDetails)
 {
     const QString friendly = AiTranscriptRenderer::friendlyToolName(tr.toolName);
@@ -133,7 +142,7 @@ QString renderToolCardHtml(const AiEvalToolTrace &tr, bool dark, bool fullDetail
     const QString border = tr.ok
         ? (dark ? QStringLiteral("#1f6f43") : QStringLiteral("#86efac"))
         : (dark ? QStringLiteral("#8c2d38") : QStringLiteral("#fca5a5"));
-    const QString badgeBg = tr.ok ? QStringLiteral("#16a34a") : QStringLiteral("#dc2626");
+    const QString badgeBg = tr.ok ? QStringLiteral("#15803d") : QStringLiteral("#dc2626");
     const QString badgeText = tr.ok ? QStringLiteral("OK") : QStringLiteral("ERR");
     const QString muted = dark ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b");
     const QString codeBg = dark ? QStringLiteral("#0d1117") : QStringLiteral("#f8fafc");
@@ -162,8 +171,8 @@ QString renderToolCardHtml(const AiEvalToolTrace &tr, bool dark, bool fullDetail
         .arg(tr.turnIndex).arg(tr.stepIndex).arg(tr.elapsedMs);
 
     if (!tr.normalizationNotes.isEmpty()) {
-        html += QStringLiteral("<div style='color:#d97706; font-size:8pt; margin-bottom:2px;'>"
-                               "⚡ Автонормализация параметров: %1</div>")
+        html += themed(QStringLiteral("<div style='color:#d97706; font-size:8pt; margin-bottom:2px;'>"
+                               "⚡ Автонормализация параметров: %1</div>"), dark)
                     .arg(tr.normalizationNotes.join(QStringLiteral(", ")).toHtmlEscaped());
     }
     if (!tr.rawArgs.isEmpty()) {
@@ -525,11 +534,15 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     mSelectNoneBtn = new QPushButton(tr("Снять все"), tabRun);
     mNewCustomCaseBtn = new QPushButton(tr("➕ Новый кейс…"), tabRun);
     mDeleteCustomCaseBtn = new QPushButton(tr("🗑 Удалить"), tabRun);
-    filterRow->addWidget(mSelectAllBtn);
-    filterRow->addWidget(mSelectNoneBtn);
-    filterRow->addWidget(mNewCustomCaseBtn);
-    filterRow->addWidget(mDeleteCustomCaseBtn);
     runLay->addLayout(filterRow);
+    auto *caseRow = new QHBoxLayout();
+    caseRow->setSpacing(6);
+    caseRow->addWidget(mSelectAllBtn);
+    caseRow->addWidget(mSelectNoneBtn);
+    caseRow->addWidget(mNewCustomCaseBtn);
+    caseRow->addWidget(mDeleteCustomCaseBtn);
+    caseRow->addStretch(1);
+    runLay->addLayout(caseRow);
 
     auto *runSplit = new QSplitter(Qt::Vertical, tabRun);
 
@@ -648,14 +661,18 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     mDeleteRunBtn = new QPushButton(tr("🗑 Удалить"), tabHist);
     mDeleteRunBtn->setObjectName(QStringLiteral("aiEvalDeleteRunBtn"));
     mDeleteRunBtn->setToolTip(tr("Удалить выбранный прогон (или несколько прогонов с Ctrl/Shift) из истории и с диска (Del)"));
-    histBar->addWidget(mToggleBaselineBtn);
-    histBar->addWidget(mRefreshHistoryBtn);
-    histBar->addWidget(mImportBaselineBtn);
-    histBar->addWidget(mExportCsvBtn);
-    histBar->addWidget(mExportCmpMdBtn);
-    histBar->addWidget(mInspectRunBtn);
-    histBar->addWidget(mDeleteRunBtn);
     histLay->addLayout(histBar);
+    auto *histActions = new QHBoxLayout();
+    histActions->setSpacing(6);
+    histActions->addWidget(mToggleBaselineBtn);
+    histActions->addWidget(mRefreshHistoryBtn);
+    histActions->addWidget(mImportBaselineBtn);
+    histActions->addWidget(mExportCsvBtn);
+    histActions->addWidget(mExportCmpMdBtn);
+    histActions->addWidget(mInspectRunBtn);
+    histActions->addWidget(mDeleteRunBtn);
+    histActions->addStretch(1);
+    histLay->addLayout(histActions);
 
     auto *histSplit = new QSplitter(Qt::Vertical, tabHist);
 
@@ -1391,7 +1408,7 @@ void AiEvalDialog::refreshSelectedProfileUi()
     const bool ready = AiSettingsDialog::isProfileReadyForChat(p);
     const QString warnHtml = ready
         ? QString()
-        : tr(" <span style='color:#dc2626; font-weight:bold;'>⚠ Не задан API-ключ</span>");
+        : themed(tr(" <span style='color:#dc2626; font-weight:bold;'>⚠ Не задан API-ключ</span>"), isDarkTheme());
     mHeaderLabel->setText(
         tr("<b>Модель:</b> <code>%1</code> · %2 · %3 · reasoning: <b>%4</b>%5")
             .arg(p.model.trimmed().isEmpty() ? tr("(не указана)") : p.model.toHtmlEscaped(),
@@ -1844,7 +1861,7 @@ void AiEvalDialog::onCaseFinished(int index, const AiEvalCaseReport &rep)
                                           .arg(rep.promptTokens).arg(rep.completionTokens).arg(costPart));
     }
 
-    const QString badgeCol = rep.skipped ? QStringLiteral("#64748b") : (rep.passed ? QStringLiteral("#16a34a") : QStringLiteral("#dc2626"));
+    const QString badgeCol = rep.skipped ? QStringLiteral("#64748b") : (rep.passed ? QStringLiteral("#15803d") : QStringLiteral("#dc2626"));
     QString summaryHtml = QStringLiteral(
         "<div style='margin:4px 0 8px 0; padding:5px 10px; border-radius:5px; "
         "border:1px solid %1; font-size:9pt;'>"
@@ -1859,11 +1876,11 @@ void AiEvalDialog::onCaseFinished(int index, const AiEvalCaseReport &rep)
         summaryHtml += tr(" · CoT-абортов:%1 LoopBlock:%2").arg(rep.reasoningLoopAborts).arg(rep.loopBreakerBlocks);
     }
     if (!rep.skipOrFatalError.isEmpty()) {
-        summaryHtml += QStringLiteral(" · <span style='color:#dc2626;'>%1</span>").arg(rep.skipOrFatalError.toHtmlEscaped());
+        summaryHtml += themed(QStringLiteral(" · <span style='color:#dc2626;'>%1</span>"), isDarkTheme()).arg(rep.skipOrFatalError.toHtmlEscaped());
     }
     for (const auto &chk : rep.checks) {
         if (!chk.passed) {
-            summaryHtml += QStringLiteral("<br><span style='color:#dc2626; font-size:8.5pt;'>❌ %1 (%2)</span>")
+            summaryHtml += themed(QStringLiteral("<br><span style='color:#dc2626; font-size:8.5pt;'>❌ %1 (%2)</span>"), isDarkTheme())
                                .arg(chk.name.toHtmlEscaped(), chk.detail.toHtmlEscaped());
         }
     }
@@ -2333,8 +2350,8 @@ void AiEvalDialog::updateComparisonVisualPreview()
         const QFileInfo fi(path);
         const QString fname = fi.fileName().isEmpty() ? path : fi.fileName();
         if (!fi.exists() || !imgOut.load(path) || imgOut.isNull()) {
-            return QStringLiteral(
-                "<div style='color:#dc2626; padding:6px;'>⚠️ PNG недоступен/повреждён: <code>%1</code></div>")
+            return themed(QStringLiteral(
+                "<div style='color:#dc2626; padding:6px;'>⚠️ PNG недоступен/повреждён: <code>%1</code></div>"), dark)
                 .arg(fname.toHtmlEscaped());
         }
         validOut = true;
@@ -2372,12 +2389,12 @@ void AiEvalDialog::updateComparisonVisualPreview()
                 mLastCompareVisualDiffPct = diffPct;
             }
             if (diffPct <= 0.001) {
-                diffBadge = QStringLiteral(
-                    "<span style='color:#16a34a; font-weight:700;'>✅ Идентичны (0.0%)</span>");
+                diffBadge = themed(QStringLiteral(
+                    "<span style='color:#16a34a; font-weight:700;'>✅ Идентичны (0.0%)</span>"), dark);
             } else {
-                diffBadge = QStringLiteral(
+                diffBadge = themed(QStringLiteral(
                     "<span style='color:#d97706; font-weight:700;'>Δ отличий: %1% пикселей</span> · "
-                    "<span style='color:%2;'>%3×%4 vs %5×%6</span>")
+                    "<span style='color:%2;'>%3×%4 vs %5×%6</span>"), dark)
                     .arg(QString::number(diffPct, 'f', 1), mutedCol)
                     .arg(baseImg.width()).arg(baseImg.height())
                     .arg(candImg.width()).arg(candImg.height());
@@ -2725,7 +2742,7 @@ void AiEvalDialog::onInspectorCaseSelectionChanged()
     mInspectorDialogView->document()->setDefaultStyleSheet(AiTranscriptRenderer::documentStyleSheet(dark, 9));
     const QString cardBg = dark ? QStringLiteral("#161b26") : QStringLiteral("#f8fafc");
     const QString borderCol = dark ? QStringLiteral("#334155") : QStringLiteral("#cbd5e1");
-    const QString statusCol = c.skipped ? QStringLiteral("#64748b") : (c.passed ? QStringLiteral("#16a34a") : QStringLiteral("#dc2626"));
+    const QString statusCol = c.skipped ? QStringLiteral("#64748b") : (c.passed ? QStringLiteral("#15803d") : QStringLiteral("#dc2626"));
     const QString statusBadge = c.skipped ? QStringLiteral("⏭ SKIP") : (c.passed ? QStringLiteral("✅ PASS") : QStringLiteral("❌ FAIL"));
 
     QString html;
@@ -2750,7 +2767,7 @@ void AiEvalDialog::onInspectorCaseSelectionChanged()
         .arg(c.reasoningChars).arg(c.reasoningLoopAborts).arg(c.loopBreakerBlocks)
         .arg(c.dwgQualityScore).arg(c.dwgPaperCollisions).arg(c.dwgRebuildCount);
     if (!c.skipOrFatalError.isEmpty()) {
-        html += QStringLiteral("<div style='color:#dc2626; margin-top:4px;'><b>Причина/ошибка:</b> %1</div>")
+        html += themed(QStringLiteral("<div style='color:#dc2626; margin-top:4px;'><b>Причина/ошибка:</b> %1</div>"), dark)
                     .arg(c.skipOrFatalError.toHtmlEscaped());
     }
     html += QStringLiteral("</div>");
