@@ -5,6 +5,8 @@
 #include "AiRasterToCadVectorizer.h"
 
 #include <QByteArray>
+#include <QHash>
+#include <QSet>
 #include <QJsonObject>
 #include <QList>
 #include <QPointF>
@@ -83,6 +85,21 @@ struct AICORE_EXPORT AiPdfPageGeometry
     double userUnit = 1.0;
 };
 
+/// What a page says outside its text layer, and how far the text layer can be trusted.
+struct AICORE_EXPORT AiPdfPageNotes
+{
+    struct Note
+    {
+        QString kind;                // "form_field" or the annotation subtype: "Text", "FreeText", ...
+        QString title;               // Field name or author
+        QString text;
+        QRectF normalizedRect;       // On the displayed sheet, [0..1], top-left origin
+    };
+    QList<Note> notes;
+    int glyphs = 0;                  // Counted only when a font of the page has no character codes
+    int unmappedGlyphs = 0;          // Drawn with a font that does not say which characters they are
+};
+
 struct AICORE_EXPORT AiPdfPageNumberOptions
 {
     QString corner = QStringLiteral("top_right"); // top_left | top_right | bottom_left | bottom_right
@@ -104,6 +121,12 @@ public:
     /// Page boxes and /Rotate for every page; empty when the file cannot be parsed.
     static QList<AiPdfPageGeometry> readPageGeometry(const QString &pdfPath);
     static QList<AiPdfPageGeometry> readPageGeometry(const QByteArray &pdfData);
+
+    /// Form values, comments and unreadable fonts of the given pages; empty when the file cannot be parsed.
+    static QHash<int, AiPdfPageNotes> readPageNotes(const QByteArray &pdfData, const QList<int> &pages0);
+
+    /// Pages (from 0) that contain a raster image.
+    static QSet<int> pagesWithImages(const QString &pdfPath);
 
     /// Writes the running page number on every page as an extra text object appended to the file:
     /// the original page content is not re-encoded. Files with a cross-reference stream are refused.

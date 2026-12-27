@@ -521,6 +521,17 @@ private slots:
         QVERIFY2(t.indexOf(QStringLiteral("Left column line 8")) < t.indexOf(QStringLiteral("Right column line 1")), qPrintable(t.left(200)));
         QVERIFY(t.startsWith(QStringLiteral("HEADING")));
     }
+    void readStackedFractionIsNotJoined()
+    {
+        // "L8x8x" followed by 3 above 4 must never become 43. Beside it a plain 43.
+        const QByteArray c = textUp(30, 100, 16, "L8x8x") + textUp(27.5, 115.1, 11.2, "3") + textUp(31.25, 115.2, 11.2, "4") + textUp(30, 117.4, 16, "t") + text(120, 200, 10, "x43");
+        const QString f = onePage(c);
+        const QString doc = QString::fromUtf8(QJsonDocument(AiCadOfficeEngine::readDocumentContent(QJsonObject{{"file_path", f}})).toJson());
+        for (const QString &t : {read(f).pages.value(0).combinedText, doc}) {
+            QVERIFY2(t.contains(QStringLiteral("x43")), qPrintable(t.left(900)));
+            QVERIFY2(!t.contains(QStringLiteral("8x43")) && !t.contains(QStringLiteral("8x34")), qPrintable(t.left(900)));
+        }
+    }
     void readVerticalNoteStaysTogether()
     {
         const AiPdfReadResult r = read(onePage(textUp(10, 100, 9, "Inventory No 1234 signed") + text(20, 130, 10, "First line") + text(20, 120, 10, "Second line") + text(20, 110, 10, "Third line")));
@@ -562,6 +573,18 @@ private slots:
         }
         const AiPdfReadResult r = read(onePage(c));
         QCOMPARE(tableRows(r), rows);
+    }
+    void unruledTableKeepsWrappedCells()
+    {
+        // No lines at all; wrapped cells are centred, so their lines stand above and below the rest of the row.
+        const auto row = [](double y, const QByteArray &a, const QByteArray &flow, const QByteArray &len) {
+            return text(22, y, 8, a) + (flow.isEmpty() ? QByteArray() : text(62, y, 8, flow)) + text(102, y, 8, len);
+        };
+        QByteArray c = row(240, "Section", "", "Length, m") + text(62, 241.8, 8, "Flow,") + text(62, 238.2, 8, "m3/h");
+        c += row(233, "1-2", "1 250", "12,5") + row(226, "2-3", "980,5", "4,1") + row(217, "3-4", "duct along", "7,25");
+        c += text(62, 220.6, 8, "return air") + text(62, 213.4, 8, "axis B") + row(206, "4-5", "310", "2,75");
+        QCOMPARE(tableRows(read(onePage(c))), (QStringList{QStringLiteral("Section|Flow, m3/h|Length, m"), QStringLiteral("1-2|1 250|12,5"),
+            QStringLiteral("2-3|980,5|4,1"), QStringLiteral("3-4|return air duct along axis B|7,25"), QStringLiteral("4-5|310|2,75")}));
     }
     void ruledTableKeepsWrappedCells()
     {

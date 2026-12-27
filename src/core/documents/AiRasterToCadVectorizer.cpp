@@ -2091,7 +2091,9 @@ bool AiRasterToCadVectorizer::preprocessImage(const QImage &input,
         }
         out.detectedDeskewDeg = skewDeg;
         if (std::fabs(skewDeg) >= 0.05) {
+            const QSize sheet = workGray.size();
             workGray = rotateGrayscaleWhiteBg(workGray, -skewDeg);
+            out.deskewMarginPx = QPointF((workGray.width() - sheet.width()) / 2.0, (workGray.height() - sheet.height()) / 2.0);
             out.width = workGray.width();
             out.height = workGray.height();
             int rawAfter = 0;
@@ -2195,7 +2197,8 @@ bool AiRasterToCadVectorizer::vectorizeImage(const QImage &input,
     out.mmPerPixel = mmPerPx;
 
     auto pxToMm = [&](const QPointF &p) -> QPointF {
-        return QPointF(p.x() * mmPerPx, (static_cast<double>(prep.height) - p.y()) * mmPerPx);
+        // The origin is the corner of the sheet, not of the larger picture made by deskewing.
+        return QPointF((p.x() - prep.deskewMarginPx.x()) * mmPerPx, (prep.height - prep.deskewMarginPx.y() - p.y()) * mmPerPx);
     };
 
     // 1. Trace 1-px skeleton into open chains and closed loops
@@ -2470,11 +2473,46 @@ bool AiRasterToCadVectorizer::vectorizeImage(const QImage &input,
         maxY = qMax(maxY, p.y());
     };
 
+    // Thinning eats the free ends of a stroke: they are followed to the edge of the ink.
+    const double maxGrowPx = qMax(4.0, 0.8 * prep.effectiveDpi / kMmPerInch);
+    const auto inkAt = [&](const QPointF &p) {
+        const int x = static_cast<int>(std::floor(p.x())), y = static_cast<int>(std::floor(p.y()));
+        return x >= 0 && y >= 0 && x < prep.width && y < prep.height &&
+               prep.binaryMask[static_cast<size_t>(y) * static_cast<size_t>(prep.width) + static_cast<size_t>(x)] != 0;
+    };
+    const auto grownEnd = [&](const SegPx &s, const QPointF &end, const QPointF &dir) {
+        const double reach = 3.0 + s.thicknessPx;
+        for (const SegPx &t : finalSegments) {
+            if (&t == &s) continue;
+            const QPointF d = t.p2 - t.p1, e = end - t.p1;
+            const double len2 = d.x() * d.x() + d.y() * d.y();
+            const double u = len2 > 0.0 ? qBound(0.0, (e.x() * d.x() + e.y() * d.y()) / len2, 1.0) : 0.0;
+            if (std::hypot(e.x() - u * d.x(), e.y() - u * d.y()) < reach) return end; // meets another line
+        }
+        const QPointF normal(-dir.y(), dir.x());
+        const double side = 0.9 * s.thicknessPx + 1.5;
+        double grown = 0.0;
+        for (double t = 0.5; t <= maxGrowPx; t += 0.5) {
+            const QPointF at = end + dir * t;
+            if (!inkAt(at)) break;
+            if (inkAt(at + normal * side) || inkAt(at - normal * side)) return end; // runs into something wider
+            grown = t;
+        }
+        return end + dir * grown;
+    };
+    const bool growEnds = finalSegments.size() <= 6000;
+
     for (const SegPx &s : finalSegments) {
         if (s.length() < options.minSegmentLengthPx) continue;
         AiRasterCadLine l;
-        l.p1 = pxToMm(s.p1);
-        l.p2 = pxToMm(s.p2);
+        QPointF a = s.p1, b = s.p2;
+        if (growEnds && !s.dashed) {
+            const QPointF dir = (s.p2 - s.p1) / s.length();
+            a = grownEnd(s, s.p1, -dir);
+            b = grownEnd(s, s.p2, dir);
+        }
+        l.p1 = pxToMm(a);
+        l.p2 = pxToMm(b);
         l.thicknessPx = s.thicknessPx;
         l.dashed = s.dashed;
         if (s.dashed) {

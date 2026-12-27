@@ -38,6 +38,7 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <cmath>
+#include <QPdfDocument>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
@@ -1131,15 +1132,20 @@ QJsonObject execReadDocumentContentRouting(const QJsonObject &arguments)
 
     if (isPdf && wantsPdfTables) {
         QJsonObject pdfArgs = arguments;
+        int pageTotal = 0; // start_page and max_pages are a window, not an exact range
+        if (arguments.contains(QStringLiteral("start_page")) || arguments.contains(QStringLiteral("max_pages"))) {
+            QPdfDocument probe;
+            if (AiPdfDocumentReader::ensurePdfRuntime() && probe.load(filePath) == QPdfDocument::Error::None) pageTotal = probe.pageCount();
+        }
         if (pdfArgs.value(QStringLiteral("page_range")).toString().trimmed().isEmpty() &&
             (arguments.contains(QStringLiteral("start_page")) || arguments.contains(QStringLiteral("max_pages")))) {
             const int sp = qMax(1, arguments.value(QStringLiteral("start_page")).toInt(1));
             const int mp = arguments.value(QStringLiteral("max_pages")).toInt(0);
-            if (mp > 0) {
+            int last = mp > 0 ? sp + mp - 1 : pageTotal;
+            if (pageTotal > 0) last = qMin(last, pageTotal);
+            if (mp > 0 || sp > 1) {
                 pdfArgs.insert(QStringLiteral("page_range"),
-                               mp == 1 ? QString::number(sp) : QStringLiteral("%1-%2").arg(sp).arg(sp + mp - 1));
-            } else if (sp > 1) {
-                pdfArgs.insert(QStringLiteral("page_range"), QString::number(sp));
+                               last <= sp ? QString::number(sp) : QStringLiteral("%1-%2").arg(sp).arg(last));
             }
         }
         if (!pdfArgs.contains(QStringLiteral("include_vision_images")) &&

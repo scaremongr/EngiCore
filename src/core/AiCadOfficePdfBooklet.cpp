@@ -66,34 +66,6 @@ QString classifyGostPaperFormat(double widthMm, double heightMm, bool *isStandar
     return QStringLiteral("Нестандарт (%1×%2 мм)").arg(qRound(widthMm)).arg(qRound(heightMm));
 }
 
-bool isImageMostlyBlank(const QImage &img)
-{
-    if (img.isNull() || img.width() <= 0 || img.height() <= 0) return true;
-    QImage rgb;
-    if (img.hasAlphaChannel()) {
-        // Composite onto white paper first so transparent PDF backgrounds are never miscounted as black ink!
-        rgb = QImage(img.size(), QImage::Format_RGB32);
-        rgb.fill(Qt::white);
-        QPainter p(&rgb);
-        p.drawImage(0, 0, img);
-        p.end();
-    } else {
-        rgb = (img.format() == QImage::Format_RGB32) ? img : img.convertToFormat(QImage::Format_RGB32);
-    }
-    const int total = rgb.width() * rgb.height();
-    int darkPixels = 0;
-    for (int y = 0; y < rgb.height(); ++y) {
-        const QRgb *line = reinterpret_cast<const QRgb *>(rgb.constScanLine(y));
-        for (int x = 0; x < rgb.width(); ++x) {
-            const QRgb px = line[x];
-            if (qRed(px) < 240 || qGreen(px) < 240 || qBlue(px) < 240) {
-                ++darkPixels;
-            }
-        }
-    }
-    return (static_cast<double>(darkPixels) / static_cast<double>(qMax(1, total))) < 0.0025;
-}
-
 QPageLayout makeExactPointPageLayout(const QSizeF &ptSize)
 {
     const double w = qMax(36.0, ptSize.width());
@@ -257,6 +229,9 @@ QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
     QJsonArray blankPages;
     QJsonArray scannedPages;
     QJsonArray nonStandardPages;
+    QJsonArray drawingPages;
+    QSet<int> withImages;
+    bool imagesRead = false;
     QJsonArray warnings;
 
     int textPagesCount = 0;
@@ -301,8 +276,18 @@ QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
         if (nonWs >= 20) {
             ++textPagesCount;
         } else {
-            const QImage thumb = pdf.render(i, QSize(120, 120));
-            if (isImageMostlyBlank(thumb)) {
+            if (!imagesRead) {
+                imagesRead = true;
+                withImages = AiPdfVectorExtractor::pagesWithImages(filePath);
+            }
+            const QImage look = nonWs > 0 ? QImage()
+                                          : AiPdfDocumentReader::renderPage(pdf, i, AiPdfDocumentReader::computeRenderPixelSize(pt, 100, 0));
+            if (nonWs > 0 && !withImages.contains(i)) {
+                ++textPagesCount; // a short inscription is text, not a scan
+            } else if (nonWs == 0 && !withImages.contains(i) && AiPdfDocumentReader::hasInkMarks(look, 100.0 / 25.4)) {
+                contentType = QStringLiteral("drawing"); // lines without a text layer
+                drawingPages.append(i + 1);
+            } else if (nonWs == 0 && !AiPdfDocumentReader::hasInkMarks(look, 100.0 / 25.4)) {
                 contentType = QStringLiteral("blank");
                 ++blankPagesCount;
                 blankPages.append(i + 1);
@@ -431,6 +416,7 @@ QJsonObject AiCadOfficeEngine::inspectPdfBooklet(const QJsonObject &args)
         {"file_size_bytes", fileSizeBytes},
         {"total_pages", totalPages},
         {"text_pages_count", textPagesCount},
+        {"drawing_pages", drawingPages},
         {"scanned_pages_count", scannedPagesCount},
         {"blank_pages_count", blankPagesCount},
         {"blank_pages", blankPages},

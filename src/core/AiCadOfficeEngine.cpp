@@ -1,4 +1,6 @@
 #include "AiCadOfficeEngine.h"
+#include "documents/AiPdfDocumentReader.h"
+#include "documents/AiPdfVectorExtractor.h"
 #include "documents/AiRasterToCadVectorizer.h"
 #include "AiAgentService.h"
 #include "AiDwgEngine.h"
@@ -1895,6 +1897,16 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
             const auto status = pdf.load(activePath);
             if (status == QPdfDocument::Error::None) {
                 const int totalPages = pdf.pageCount();
+                QHash<int, AiPdfPageNotes> notes;
+                {
+                    QFile raw(activePath);
+                    QList<int> wanted;
+                    const int from = qBound(0, startPage1 - 1, qMax(0, totalPages - 1));
+                    const int to = maxPagesArg > 0 ? qMin(totalPages, from + maxPagesArg) : totalPages;
+                    for (int i = from; i < to; ++i) wanted.append(i);
+                    if (raw.open(QIODevice::ReadOnly)) notes = AiPdfVectorExtractor::readPageNotes(raw.readAll(), wanted);
+                }
+                QStringList textLimits;
                 const int startIdx = qBound(0, startPage1 - 1, qMax(0, totalPages - 1));
                 const int maxScanPages = maxPagesArg > 0 ? qBound(1, maxPagesArg, 20) : 10;
                 const int endIdx = (maxPagesArg > 0)
@@ -1920,7 +1932,26 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                         cleanup();
                         return makeError(QStringLiteral("Чтение / OCR PDF остановлено пользователем."));
                     }
-                    QString txt = pdf.getAllText(i).text().trimmed();
+                    bool fractionsLeft = false;
+                    QString txt = AiPdfDocumentReader::pageText(pdf, i, &fractionsLeft).trimmed();
+                    if (fractionsLeft) {
+                        textLimits.append(QStringLiteral("Страница %1: дроби, набранные в две строки, разобраны не все — размеры сверьте с изображением страницы.").arg(i + 1));
+                    }
+                    // PDFium marks a hyphen at the end of a line with U+FFFE: put the word together.
+                    static const QRegularExpression wrapped(QStringLiteral("\\x{FFFE}\\s*"));
+                    txt.replace(wrapped, QString());
+                    const AiPdfPageNotes extra = notes.value(i);
+                    for (const AiPdfPageNotes::Note &n : extra.notes) {
+                        const bool field = n.kind == QLatin1String("form_field");
+                        txt += (txt.isEmpty() ? QString() : QStringLiteral("\n")) +
+                               QStringLiteral("[%1%2] %3").arg(field ? QStringLiteral("Поле") : QStringLiteral("Примечание"),
+                                                               n.title.isEmpty() ? QString() : QStringLiteral(": ") + n.title, n.text);
+                    }
+                    if (extra.unmappedGlyphs > 0) {
+                        textLimits.append(QStringLiteral("Страница %1: %2 из %3 знаков набраны шрифтом без таблицы символов — текст может не совпадать "
+                                                         "с напечатанным, сверьте с изображением страницы.")
+                                              .arg(i + 1).arg(extra.unmappedGlyphs).arg(extra.glyphs));
+                    }
                     bool isScannedPage = countNonWhitespace(txt) < 25;
                     QString sourceKind = QStringLiteral("text_layer");
 
@@ -2023,6 +2054,7 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                     {"truncated", truncated},
                     {"pages", pagesArr}
                 };
+                if (!textLimits.isEmpty()) out.insert("limitations", QJsonArray::fromStringList(textLimits));
                 if (!ocrLanguageUsed.isEmpty()) out.insert("ocr_language", ocrLanguageUsed);
                 if (!lastOcrError.isEmpty()) out.insert("ocr_warning", lastOcrError);
                 if (isScannedDoc) {
@@ -2048,6 +2080,11 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                 }
                 return makeOk(out);
             }
+            cleanup();
+            if (status == QPdfDocument::Error::IncorrectPassword || status == QPdfDocument::Error::UnsupportedSecurityScheme) {
+                return makeError(QStringLiteral("PDF защищён паролем: текст не прочитан. Снимите защиту и повторите."));
+            }
+            return makeError(QStringLiteral("PDF не открывается: файл повреждён или это не PDF. Текст не прочитан."));
         }
 
         // Pure C++ fallback (when Qt6Pdf.dll is not deployed): decompress FlateDecode streams via Qt's built-in qUncompress

@@ -22,6 +22,7 @@
 #include <cmath>
 #include <climits>
 #include <cstring>
+#include <functional>
 #include <memory>
 
 using namespace AiPdfObjects;
@@ -86,6 +87,12 @@ QString utf16be(const QByteArray &s)
     QString out;
     for (int i = 0; i + 1 < s.size(); i += 2) out.append(QChar((quint8(s.at(i)) << 8) | quint8(s.at(i + 1))));
     return out;
+}
+
+QString pdfText(const QByteArray &b)
+{
+    if (b.startsWith("\xFE\xFF")) return utf16be(b.mid(2));
+    return b.startsWith("\xEF\xBB\xBF") ? QString::fromUtf8(b.mid(3)) : QString::fromLatin1(b);
 }
 
 void parseToUnicode(const QByteArray &cmap, QHash<int, QString> &map)
@@ -285,8 +292,6 @@ public:
     int annotationsWithoutLook = 0;
 
 private:
-    static QString pdfText(const QByteArray &b) { return b.startsWith("\xFE\xFF") ? utf16be(b.mid(2)) : QString::fromLatin1(b); }
-
     /// `oc` is the raw value of /OC: a layer or a membership dictionary (ISO 32000-1, 8.11.2).
     bool isHidden(const PdfObj &oc)
     {
@@ -1144,6 +1149,46 @@ private:
     quint32 next = 0x100;
 };
 
+/// A font used by the page whose codes do not say which characters they stand for.
+bool hasUnmappedFont(PdfFile &file, const PdfObj &res, QSet<int> &seen, int depth)
+{
+    if (depth > 6) return false;
+    const PdfObj fonts = file.get(res, "Font");
+    for (const PdfObj &ref : fonts.dict) {
+        if (ref.type == PdfObj::Ref) {
+            if (seen.contains(int(ref.num))) continue;
+            seen.insert(int(ref.num));
+        }
+        const PdfObj fd = file.resolve(ref);
+        if (file.get(fd, "ToUnicode").type == PdfObj::Stream) continue;
+        if (file.get(fd, "Subtype").isName("Type0")) {
+            const PdfObj desc = file.get(fd, "DescendantFonts");
+            const PdfObj info = file.get(desc.array.isEmpty() ? PdfObj() : file.resolve(desc.array.first()), "CIDSystemInfo");
+            const QByteArray order = file.get(info, "Ordering").bytes; // Asian collections have public tables
+            if (order.isEmpty() || order == "Identity" || order == "UCS") return true;
+            continue;
+        }
+        const PdfObj diff = file.get(file.get(fd, "Encoding"), "Differences");
+        int unknown = 0, named = 0;
+        for (const PdfObj &d : diff.array) {
+            if (d.type != PdfObj::Name) continue;
+            ++named;
+            // Real glyph names are letters; g12, C0034, a7 or glyph5 are numbers given by a subsetter.
+            static const QRegularExpression numbered(QStringLiteral("^(?:[a-zA-Z]{1,2}|glyph|cid|index)[_.]?\\d+$"));
+            unknown += glyphNameToUnicode(d.bytes).isEmpty() && numbered.match(QString::fromLatin1(d.bytes)).hasMatch();
+        }
+        if (unknown > 0 && unknown * 2 >= named) return true;
+    }
+    const PdfObj forms = file.get(res, "XObject");
+    for (const PdfObj &ref : forms.dict) {
+        if (ref.type != PdfObj::Ref || seen.contains(int(ref.num))) continue;
+        seen.insert(int(ref.num));
+        const PdfObj own = file.get(file.resolve(ref), "Resources");
+        if (own.hasDict() && hasUnmappedFont(file, own, seen, depth + 1)) return true;
+    }
+    return false;
+}
+
 QTransform pageToMm(const AiPdfPageGeometry &g, QSizeF &sizeOut)
 {
     const double k = kMmPerPt * g.userUnit;
@@ -1285,6 +1330,110 @@ QList<AiPdfPageGeometry> AiPdfVectorExtractor::readPageGeometry(const QByteArray
     QString err;
     if (!file.openData(pdfData, QString(), err)) return out;
     for (const PageNode &p : file.pages()) out.append(p.geometry);
+    return out;
+}
+
+QHash<int, AiPdfPageNotes> AiPdfVectorExtractor::readPageNotes(const QByteArray &pdfData, const QList<int> &pages0)
+{
+    QHash<int, AiPdfPageNotes> all;
+    PdfFile file;
+    QString err;
+    if (!file.openData(pdfData, QString(), err)) return all;
+    for (int index : pages0) {
+        if (index < 0 || index >= file.pages().size() || AiToolCancellation::isCancelled()) continue;
+        const PageNode &page = file.pages().at(index);
+        AiPdfPageNotes out;
+        QSizeF mm;
+        const QTransform toMm = pageToMm(page.geometry, mm);
+        const PdfObj annots = file.get(page.dict, "Annots");
+        for (const PdfObj &ref : annots.array) {
+            const PdfObj a = file.resolve(ref);
+            const QByteArray sub = file.get(a, "Subtype").bytes;
+            if (!a.hasDict() || (int(file.num(a, "F", 0)) & 2) || sub == "Popup" || sub == "Link") continue;
+            AiPdfPageNotes::Note n;
+            if (sub == "Widget") {
+                n.kind = QStringLiteral("form_field");
+                PdfObj node = a, value;
+                QByteArray type;
+                QStringList names;
+                for (int i = 0; i < 32 && node.hasDict(); ++i) {
+                    if (node.dict.contains("T")) names.prepend(pdfText(file.get(node, "T").bytes));
+                    if (value.type == PdfObj::Null) value = file.get(node, "V");
+                    if (type.isEmpty()) type = file.get(node, "FT").bytes;
+                    node = file.get(node, "Parent");
+                }
+                n.title = names.join(QLatin1Char('.'));
+                if (type == "Btn") {
+                    const QByteArray state = file.get(a, "AS").bytes;
+                    if (!state.isEmpty() && state != "Off") n.text = QStringLiteral("[x]");
+                } else if (value.type == PdfObj::Str) {
+                    n.text = pdfText(value.bytes);
+                } else if (value.type == PdfObj::Stream) {
+                    n.text = pdfText(file.decode(value));
+                } else if (value.type == PdfObj::Array) {
+                    QStringList picked;
+                    for (const PdfObj &v : value.array) picked.append(pdfText(file.resolve(v).bytes));
+                    n.text = picked.join(QStringLiteral(", "));
+                }
+            } else {
+                n.kind = QString::fromLatin1(sub);
+                n.title = pdfText(file.get(a, "T").bytes);
+                n.text = pdfText(file.get(a, "Contents").bytes);
+            }
+            n.text = n.text.trimmed();
+            if (n.text.isEmpty()) continue;
+            const QList<PdfObj> rc = file.get(a, "Rect").array;
+            if (rc.size() >= 4 && !mm.isEmpty()) {
+                double v[4];
+                for (int i = 0; i < 4; ++i) v[i] = file.resolve(rc.at(i)).num;
+                const QRectF r = toMm.mapRect(QRectF(QPointF(v[0], v[1]), QPointF(v[2], v[3])).normalized());
+                n.normalizedRect = QRectF(r.left() / mm.width(), 1.0 - r.bottom() / mm.height(), r.width() / mm.width(), r.height() / mm.height());
+            }
+            out.notes.append(n);
+        }
+        QSet<int> seen;
+        if (hasUnmappedFont(file, page.resources, seen, 0)) {
+            AiPdfVectorRequest req;
+            AiPdfVectorPage ignored;
+            ignored.pageMm = mm;
+            Interpreter in(file, req, ignored);
+            in.readHiddenLayers();
+            in.run(page, toMm);
+            out.unmappedGlyphs = in.undecodable;
+            out.glyphs = in.undecodable + in.visibleGlyphs;
+        }
+        all.insert(index, out);
+    }
+    return all;
+}
+
+QSet<int> AiPdfVectorExtractor::pagesWithImages(const QString &pdfPath)
+{
+    QSet<int> out;
+    PdfFile file;
+    QString err;
+    if (!file.open(pdfPath, err)) return out;
+    const std::function<bool(const PdfObj &, QSet<int> &, int)> has = [&](const PdfObj &res, QSet<int> &seen, int depth) {
+        const PdfObj forms = file.get(res, "XObject");
+        for (const PdfObj &ref : forms.dict) {
+            if (depth > 6 || ref.type != PdfObj::Ref || seen.contains(int(ref.num))) continue;
+            seen.insert(int(ref.num));
+            const PdfObj x = file.resolve(ref);
+            if (file.get(x, "Subtype").isName("Image") || has(file.get(x, "Resources"), seen, depth + 1)) return true;
+        }
+        return false;
+    };
+    for (int i = 0; i < file.pages().size(); ++i) {
+        const PageNode &page = file.pages().at(i);
+        QSet<int> seen;
+        bool image = has(page.resources, seen, 0);
+        const PdfObj c = file.get(page.dict, "Contents");
+        if (!image && c.type == PdfObj::Stream && c.bytes.size() > 0) {
+            const QByteArray body = file.decode(c);
+            image = body.contains("\nBI") && body.contains("ID"); // inline image
+        }
+        if (image) out.insert(i);
+    }
     return out;
 }
 
