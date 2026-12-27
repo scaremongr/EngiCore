@@ -478,8 +478,9 @@ int Cdt2d::addPoint(const Vec2 &world)
     return id < 0 ? -1 : id - 3;
 }
 
-int Cdt2d::addInteriorPoint(const Vec2 &world)
+int Cdt2d::addInteriorPoint(const Vec2 &world, int close)
 {
+    if (close >= 0) m_last = m_vt[size_t(close + 3)];
     const Vec2 p{(world.x - m_centre.x) * m_scale, (world.y - m_centre.y) * m_scale};
     const int t = locate(p);
     if (t < 0 || !m_t[size_t(t)].inside) return -1;

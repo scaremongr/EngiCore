@@ -5359,6 +5359,8 @@ void tst_AiEng::testStepReaderSaysWhatItCouldNotRead_data()
     QTest::newRow("curve of an unknown kind") << "cylinder" << "CIRCLE\\(" << "CLOTHOID(";
     QTest::newRow("references to nothing") << "cylinder" << "PLANE\\('',#\\d+" << "PLANE('',#999999";
     QTest::newRow("negative radius") << "sphere" << "(SPHERICAL_SURFACE\\('',#\\d+,)" << "\\1-";
+    QTest::newRow("sphere turned inside out") << "sphere_drilled" << "(ADVANCED_FACE\\('',\\(#\\d+\\),#\\d+,)\\.T\\." << "\\1.F.";
+    QTest::newRow("contour away from its cylinder") << "cylinder" << "(CYLINDRICAL_SURFACE\\('',#\\d+,)" << "\\1 1.";
     QTest::newRow("face missing from the shell") << "box" << "(CLOSED_SHELL\\('',\\(#\\d+),#\\d+" << "\\1";
     QTest::newRow("record without a bracket") << "box" << "(PLANE\\('',#\\d+)\\)" << "\\1";
     QTest::newRow("assembly that contains itself") << "assembly_nested" << "(NEXT_ASSEMBLY_USAGE_OCCURRENCE\\('\\d+','',''),(#\\d+),#\\d+" << "\\1,\\2,\\2";

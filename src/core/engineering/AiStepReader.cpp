@@ -691,8 +691,11 @@ public:
     bool locate(const Vec3 &p, const double *, double c[2]) const override
     {
         const Vec3 q = f.local(p);
-        c[0] = std::atan2(q.y, q.x);
-        c[1] = std::atan2(q.z, std::hypot(q.x, q.y) - major);
+        const double d = std::hypot(q.x, q.y);
+        // A torus that crosses its axis has a second, inner sheet.
+        const bool inner = major < minor && std::abs(std::hypot(-d - major, q.z) - minor) < std::abs(std::hypot(d - major, q.z) - minor);
+        c[0] = inner ? std::atan2(-q.y, -q.x) : std::atan2(q.y, q.x);
+        c[1] = std::atan2(q.z, (inner ? -d : d) - major);
         return true;
     }
 };
@@ -960,17 +963,27 @@ struct Body
     double facetingTolerance = 0.0, volumeTolerance = 0.0;
     QString name, colour;
     QStringList problems;          // reasons of unread faces
+    std::vector<Id> crossed;       // faces whose contours cross
 };
+
+QString crossingContours() { return QStringLiteral("контуры грани пересекаются"); }
 
 /// Turns one solid or surface model into triangles.
 class BodyBuilder
 {
 public:
-    BodyBuilder(const Part21File &file, double length, double angle, double step, Body &body)
-        : m_file(file), m_length(length), m_angle(angle), m_step(step), m_body(body) {}
+    /// Edges that need shorter chords: how many times the step is halved.
+    using Halvings = std::unordered_map<Id, int>;
+
+    BodyBuilder(const Part21File &file, double length, double angle, double step, const Halvings &halvings, Body &body)
+        : m_file(file), m_length(length), m_angle(angle), m_step(step), m_halvings(halvings), m_body(body) {}
 
     bool shellList(const Record &r, std::vector<std::pair<Id, bool>> &shells, std::vector<std::pair<Id, bool>> &voids) const;
     void build(const std::vector<std::pair<Id, bool>> &shells, const std::vector<std::pair<Id, bool>> &voids);
+    /// Faces whose contours still cross, of the given ones. size: extent of the whole body.
+    std::vector<Id> crossing(const std::vector<Id> &faces, double size);
+    std::vector<Id> edgesOf(Id face) const;
+    double size() const { return m_size; }
     bool tessellated(const Record &r);
 
     static bool isSolid(const Part21File &f, const Record *r)
@@ -1032,17 +1045,18 @@ private:
         return pointVertex(m_file.is(&r, "VERTEX_POINT") ? toRef(arg(m_file.args(r), 1)) : id);
     }
     const Loop &edge(Id id);
-    void sample(const Curve &c, double t0, const Vec3 &p0, double t1, const Vec3 &p1, int depth, Loop &out);
+    void sample(const Curve &c, double step, double t0, const Vec3 &p0, double t1, const Vec3 &p1, int depth, Loop &out);
     Loop loop(Id id, bool &single);
     const Vec3 &at(int v) const { return m_body.mesh.v[size_t(v)]; }
 
-    struct FaceJob { Id surface = 0; bool sameSense = true; bool turned = false; int shell = 0; std::vector<Loop> loops; };
+    struct FaceJob { Id face = 0, surface = 0; bool sameSense = true; bool turned = false; int shell = 0; std::vector<Loop> loops; };
     void readFace(Id id, bool turned, int shell);
     void fill(const FaceJob &f);
     void fillPlane(const Frame &f, const std::vector<Loop> &loops, bool turned);
     void fillSphere(const Frame &f, double radius, const std::vector<Loop> &loops, double sense, bool turned);
     void fillSurface(const Surface &s, const std::vector<Loop> &loops, bool sameSense, bool turned);
     void fillWholeSurface(const Surface &s, bool turned);
+    bool againstNeighbours(const std::vector<Loop> &loops);
     struct Chart
     {
         std::vector<std::vector<std::pair<Vec2, int>>> loops;                 // chart position and vertex
@@ -1050,7 +1064,8 @@ private:
         std::function<bool(const Vec2 &, Vec3 &, Vec3 &, bool &)> surface;    // position, normal, whether the normal exists
         bool turned = false;
     };
-    void triangulate(const Chart &chart);
+    void triangulate(Chart chart);
+    static double untangle(Chart &chart, double limit, double same);
     void triangle(int a, int b, int c, bool turned)
     {
         if (a == b || b == c || c == a) return;
@@ -1061,6 +1076,7 @@ private:
 
     const Part21File &m_file;
     const double m_length, m_angle, m_step;
+    const Halvings &m_halvings;
     Body &m_body;
     double m_size = 0.0;
     std::unordered_map<Id, int> m_points;
@@ -1068,6 +1084,8 @@ private:
     std::unordered_map<Id, std::shared_ptr<Curve>> m_curves;
     std::unordered_map<Id, std::shared_ptr<Surface>> m_surfaces;
     std::vector<FaceJob> m_faces;
+    bool m_directionMatters = false; // a face took the side of its contour that the direction tells
+    std::map<std::pair<int, int>, int> m_directed; // how often the contours run along each side
     std::vector<std::array<int, 3>> m_triangles;
 };
 
@@ -1333,15 +1351,15 @@ std::shared_ptr<Surface> BodyBuilder::surface(Id id, int depth)
 
 // ---------------------------------------------------------------------------------------------------------- edges, loops
 
-void BodyBuilder::sample(const Curve &c, double t0, const Vec3 &p0, double t1, const Vec3 &p1, int depth, Loop &out)
+void BodyBuilder::sample(const Curve &c, double step, double t0, const Vec3 &p0, double t1, const Vec3 &p1, int depth, Loop &out)
 {
     const double t = 0.5 * (t0 + t1);
     const Vec3 p = c.at(t), a = sub(p, p0), b = sub(p1, p);
     const double turn = std::atan2(length(cross(a, b)), dot(a, b));
-    if (depth <= 0 || turn <= 0.5 * m_step * 1.0001 || length(a) + length(b) <= 1e-9 * (length(p0) + length(p1)) + 1e-9) return;
-    sample(c, t0, p0, t, p, depth - 1, out);
+    if (depth <= 0 || turn <= 0.5 * step * 1.0001 || length(a) + length(b) <= 1e-9 * (length(p0) + length(p1)) + 1e-9) return;
+    sample(c, step, t0, p0, t, p, depth - 1, out);
     out.push_back(vertex(p));
-    sample(c, t, p, t1, p1, depth - 1, out);
+    sample(c, step, t, p, t1, p1, depth - 1, out);
 }
 
 const BodyBuilder::Loop &BodyBuilder::edge(Id id)
@@ -1355,6 +1373,8 @@ const BodyBuilder::Loop &BodyBuilder::edge(Id id)
     const std::shared_ptr<Curve> c = curve(toRef(arg(a, 3)));
     const bool forward = !isFalse(arg(a, 4));
     const Vec3 p0 = at(v0), p1 = at(v1);
+    const auto finer = m_halvings.find(id);
+    const double step = finer == m_halvings.end() ? m_step : std::ldexp(m_step, -finer->second);
     Loop out{v0};
     const bool closed = v0 == v1 || distance(p0, p1) <= 1e-9 * (1.0 + length(p0));
     if (c->kind != Curve::Line) {
@@ -1372,10 +1392,13 @@ const BodyBuilder::Loop &BodyBuilder::edge(Id id)
             t0 = forward ? c->lo : c->hi;
             t1 = forward ? c->hi : c->lo;
         }
-        if (distance(c->at(t0), p0) > 0.02 * (distance(p0, p1) + c->a) + 1e-3 && c->kind != Curve::Polyline) bad(QStringLiteral("конец ребра не лежит на его кривой"));
+        double extent = c->a;
+        for (const Vec3 &q : c->points) extent = std::max(extent, distance(q, c->points.front()));
+        const double gap = std::max(distance(c->at(t0), p0), distance(c->at(t1), p1));
+        if (gap > 0.06 * distance(p0, p1) + 0.005 * extent + 1e-3 && c->kind != Curve::Polyline) bad(QStringLiteral("конец ребра не лежит на его кривой"));
         if (c->kind == Curve::Conic) {
             const double turn = std::abs(t1 - t0);
-            const int n = std::max(closed ? 8 : 1, int(std::ceil(turn / m_step - 1e-6)));
+            const int n = std::max(closed ? 8 : 1, int(std::ceil(turn / step - 1e-6)));
             for (int i = 1; i < n; ++i) out.push_back(vertex(c->at(t0 + (t1 - t0) * i / n)));
         } else {
             // Split at the knots, then where the curve turns.
@@ -1413,16 +1436,21 @@ const BodyBuilder::Loop &BodyBuilder::edge(Id id)
             for (size_t i = 1; i < stops.size(); ++i) {
                 const bool end = i + 1 == stops.size();
                 const Vec3 p = end ? p1 : c->at(stops[i]);
-                sample(*c, stops[i - 1], before, stops[i], p, 12, out);
+                sample(*c, step, stops[i - 1], before, stops[i], p, 12, out);
                 if (!end && distance(p, at(out.back())) > 1e-9 * (1.0 + length(p))) out.push_back(vertex(p));
                 before = p;
             }
-            // Knots of a straight stretch are not needed: they would only make thin triangles.
+            // Points where the curve hardly turns are not needed: they would only make thin triangles.
+            const double enough = c->kind == Curve::Polyline ? 1e-7 : 0.75 * step;
             Loop thin{out.front()};
+            double turned = 0.0;
             for (size_t i = 1; i < out.size(); ++i) {
                 const Vec3 &next = i + 1 < out.size() ? at(out[i + 1]) : p1;
-                const Vec3 u = sub(at(out[i]), at(thin.back())), w = sub(next, at(out[i]));
-                if (std::atan2(length(cross(u, w)), dot(u, w)) > 1e-7) thin.push_back(out[i]);
+                const Vec3 u = sub(at(out[i]), at(out[i - 1])), w = sub(next, at(out[i]));
+                turned += std::atan2(length(cross(u, w)), dot(u, w));
+                if (turned <= enough) continue;
+                thin.push_back(out[i]);
+                turned = 0.0;
             }
             out = std::move(thin);
         }
@@ -1487,6 +1515,7 @@ void BodyBuilder::readFace(Id id, bool turned, int shell)
         return;
     }
     FaceJob f;
+    f.face = id;
     f.turned = turned;
     f.shell = shell;
     if (m_file.is(&r, "ADVANCED_FACE") || m_file.is(&r, "FACE_SURFACE")) {
@@ -1565,7 +1594,8 @@ void BodyBuilder::fillPlane(const Frame &f, const std::vector<Loop> &loops, bool
         }
         c.loops.push_back(std::move(flat));
     }
-    if (off > 1e-2 * extent) bad(QStringLiteral("контур плоской грани не лежит в её плоскости"));
+    if (off > 2e-3 * extent) bad(QStringLiteral("контур плоской грани не лежит в её плоскости"));
+    m_body.facetingTolerance = std::max(m_body.facetingTolerance, off);
     triangulate(c);
 }
 
@@ -1582,6 +1612,12 @@ void BodyBuilder::fillSphere(const Frame &f, double radius, const std::vector<Lo
             } else {
                 ++directed[{a, b}];
             }
+        }
+    for (const Loop &l : loops)
+        for (int v : l) {
+            const double off = std::abs(distance(at(v), f.o) - radius);
+            if (off > 1e-3 * m_size) bad(QStringLiteral("граница не лежит на поверхности"));
+            m_body.facetingTolerance = std::max(m_body.facetingTolerance, off);
         }
     const auto point = [&](const Vec3 &unit) { return add(f.o, mul(unit, radius)); };
     if (directed.empty()) {
@@ -1608,6 +1644,9 @@ void BodyBuilder::fillSphere(const Frame &f, double radius, const std::vector<Lo
         m_body.volumeTolerance += dev * 4.0 * kPi * radius * radius;
         return;
     }
+    // The direction of the contour is all that tells a cap from the rest of the sphere.
+    if (againstNeighbours(loops)) bad(QStringLiteral("направление контура противоречит соседним граням"));
+    m_directionMatters = true;
 
     const auto unit = [&](int v) { return normalized(sub(at(v), f.o)); };
     const auto chartOf = [&](const Vec3 &away) {
@@ -1716,11 +1755,29 @@ void BodyBuilder::fillWholeSurface(const Surface &s, bool turned)
     m_body.volumeTolerance += dev * area;
 }
 
+/// Neighbouring faces run along their common edge in opposite directions. Some files give the contour of a face the wrong way.
+bool BodyBuilder::againstNeighbours(const std::vector<Loop> &loops)
+{
+    if (m_directed.empty())
+        for (const FaceJob &f : m_faces)
+            for (const Loop &l : f.loops)
+                for (size_t i = 0; i < l.size(); ++i) ++m_directed[{l[i], l[(i + 1) % l.size()]}];
+    int same = 0, opposite = 0;
+    for (const Loop &l : loops)
+        for (size_t i = 0; i < l.size(); ++i) {
+            const int a = l[i], b = l[(i + 1) % l.size()];
+            same += m_directed[{a, b}] > 1;
+            opposite += m_directed[{b, a}] > 0;
+        }
+    return same > opposite;
+}
+
 void BodyBuilder::fillSurface(const Surface &s, const std::vector<Loop> &loops, bool sameSense, bool turned)
 {
     const bool reverse = !sameSense != (s.sense < 0.0); // face normal opposite to du x dv
     struct Path { std::vector<ChartPoint> p; int winding[2] = {0, 0}; };
     std::vector<Path> paths;
+    double misfit = 0.0; // of the contour and the surface
     double lowest[2] = {1e300, 1e300}, highest[2] = {-1e300, -1e300};
 
     // 1. Follow every contour in the parameters of the surface without jumps at its seams.
@@ -1744,7 +1801,9 @@ void BodyBuilder::fillSurface(const Surface &s, const std::vector<Loop> &loops, 
         const auto place = [&](int v, ChartPoint &out) {
             out.vertex = v;
             out.pole = -1;
-            if (!s.locate(at(v), hasHint ? hint : nullptr, out.c)) bad(QStringLiteral("граница не лежит на поверхности"));
+            const double off = s.locate(at(v), hasHint ? hint : nullptr, out.c) ? distance(s.at(out.c), at(v)) : 1e300;
+            if (off > 1e-3 * s.size) bad(QStringLiteral("граница не лежит на поверхности"));
+            misfit = std::max(misfit, off);
             const auto pole = poleOf(out.c);
             if (pole.first >= 0) {
                 out.pole = pole.first;
@@ -1826,6 +1885,8 @@ void BodyBuilder::fillSurface(const Surface &s, const std::vector<Loop> &loops, 
         paths.push_back(std::move(path));
     }
 
+    m_body.facetingTolerance = std::max(m_body.facetingTolerance, misfit);
+
     // Lengths of one unit of each parameter: the map keeps shapes roughly.
     double unit[2] = {0.0, 0.0};
     int samples = 0;
@@ -1838,6 +1899,21 @@ void BodyBuilder::fillSurface(const Surface &s, const std::vector<Loop> &loops, 
             ++samples;
         }
     for (double &u : unit) u = u > 0.0 ? u / samples : 1.0;
+    // A direction in which the surface hardly bends is shortened: long narrow fillets then need few points along them.
+    double bend[2] = {0.0, 0.0};
+    for (const Path &p : paths)
+        for (size_t i = 0; i < p.p.size(); i += 1 + p.p.size() / 16)
+            for (int k = 0; k < 2; ++k) {
+                const double h = 1e-3 * (highest[k] - lowest[k]);
+                double c[2] = {p.p[i].c[0], p.p[i].c[1]};
+                Vec3 a, b;
+                const bool known = s.normal(c, a);
+                c[k] += c[k] > 0.5 * (lowest[k] + highest[k]) ? -h : h;
+                if (known && h > 0.0 && s.normal(c, b)) bend[k] += std::acos(std::clamp(dot(a, b), -1.0, 1.0)) / (h * unit[k]);
+            }
+    const double most = std::max(bend[0], bend[1]);
+    if (most > 0.0)
+        for (int k = 0; k < 2; ++k) unit[k] *= std::max(0.05, bend[k] / most);
 
     Chart chart;
     const auto describe = [&s](const double c[2], Vec3 &p, Vec3 &n, bool &hasNormal) {
@@ -1879,7 +1955,9 @@ void BodyBuilder::fillSurface(const Surface &s, const std::vector<Loop> &loops, 
             }
             return false;
         };
-        if (areas[outer] < 0.0 && s.period[0] > 0.0 && s.period[1] > 0.0 && !hasSeam(paths[outer])) bad(QStringLiteral("грань охватывает весь тор, кроме отверстия"));
+        const bool backwards = areas[outer] < 0.0, against = backwards && againstNeighbours(loops);
+        const bool selfCrossing = s.poles[0].size() + s.poles[1].size() > 0;
+        if (backwards && !against && s.period[0] > 0.0 && s.period[1] > 0.0 && !selfCrossing && !hasSeam(paths[outer])) bad(QStringLiteral("грань охватывает весь тор, кроме отверстия"));
         const auto inOuter = [&](const Vec2 &q) {
             bool in = false;
             const std::vector<ChartPoint> &o = paths[outer].p;
@@ -1915,7 +1993,8 @@ void BodyBuilder::fillSurface(const Surface &s, const std::vector<Loop> &loops, 
             describe(c, p, n, hasNormal);
             return true;
         };
-        chart.turned = reverse != turned;
+        // A contour that fits its neighbours is right and the flag of the face is wrong; otherwise the other way round.
+        chart.turned = (reverse != turned) != (backwards && !against);
         triangulate(chart);
         return;
     }
@@ -1938,6 +2017,7 @@ void BodyBuilder::fillSurface(const Surface &s, const std::vector<Loop> &loops, 
     };
     double pole = std::numeric_limits<double>::quiet_NaN();
     if (count == 2 && low >= 0 && high >= 0) {
+        if (s.period[across] > 0.0 && againstNeighbours(loops)) bad(QStringLiteral("направление контура противоречит соседним граням"));
         if (s.period[across] > 0.0) {
             const double gap = mean(paths[size_t(high)]) - mean(paths[size_t(low)]);
             const double by = -s.period[across] * std::floor(gap / s.period[across]);
@@ -2004,7 +2084,73 @@ void BodyBuilder::fillSurface(const Surface &s, const std::vector<Loop> &loops, 
     triangulate(chart);
 }
 
-void BodyBuilder::triangulate(const Chart &chart)
+/// Contours of real files may cross by less than their own accuracy. Positions on the map only decide which points are
+/// joined, so the points in the way are moved there and stay where they are in space. Returns the largest move, -1 when
+/// more than the limit is needed. Points closer than "same" become one.
+double BodyBuilder::untangle(Chart &chart, double limit, double same)
+{
+    std::map<std::pair<double, double>, int> known;
+    std::vector<Vec2> p;
+    std::vector<std::array<int, 2>> sides;
+    std::vector<std::vector<int>> loops;
+    for (const auto &l : chart.loops) {
+        std::vector<int> ids;
+        for (const auto &q : l) {
+            int found = -1;
+            for (auto it = known.lower_bound({q.first.x - same, -1e300}); it != known.end() && it->first.first <= q.first.x + same && found < 0; ++it)
+                if (std::hypot(it->first.first - q.first.x, it->first.second - q.first.y) <= same) found = it->second;
+            if (found < 0) {
+                found = int(p.size());
+                known.emplace(std::make_pair(q.first.x, q.first.y), found);
+                p.push_back(q.first);
+            }
+            ids.push_back(found);
+        }
+        for (size_t i = 0; i < ids.size(); ++i)
+            if (ids[i] != ids[(i + 1) % ids.size()]) sides.push_back({{ids[i], ids[(i + 1) % ids.size()]}});
+        loops.push_back(std::move(ids));
+    }
+    if (sides.size() > 20000) return -1.0;
+    const std::vector<Vec2> start = p;
+    const auto side = [&](int a, int b, int c) { // distance of c from the line a-b, left is positive
+        const double x = p[size_t(b)].x - p[size_t(a)].x, y = p[size_t(b)].y - p[size_t(a)].y, l = std::hypot(x, y);
+        return l > 0.0 ? (x * (p[size_t(c)].y - p[size_t(a)].y) - y * (p[size_t(c)].x - p[size_t(a)].x)) / l : 0.0;
+    };
+    double moved = 0.0;
+    for (int round = 0; round < 60; ++round) {
+        std::sort(sides.begin(), sides.end(), [&](const auto &a, const auto &b) { return std::min(p[size_t(a[0])].x, p[size_t(a[1])].x) < std::min(p[size_t(b[0])].x, p[size_t(b[1])].x); });
+        bool any = false;
+        for (size_t i = 0; i < sides.size(); ++i)
+            for (size_t j = i + 1; j < sides.size(); ++j) {
+                const int a = sides[i][0], b = sides[i][1], c = sides[j][0], d = sides[j][1];
+                if (std::min(p[size_t(c)].x, p[size_t(d)].x) > std::max(p[size_t(a)].x, p[size_t(b)].x) + limit) break;
+                if (a == c || a == d || b == c || b == d) continue;
+                if (std::max(p[size_t(c)].y, p[size_t(d)].y) < std::min(p[size_t(a)].y, p[size_t(b)].y) || std::min(p[size_t(c)].y, p[size_t(d)].y) > std::max(p[size_t(a)].y, p[size_t(b)].y)) continue;
+                const double sc = side(a, b, c), sd = side(a, b, d), sa = side(c, d, a), sb = side(c, d, b);
+                if (sc * sd > 0.0 || sa * sb > 0.0) continue;
+                const double away[4] = {std::abs(sc), std::abs(sd), std::abs(sa), std::abs(sb)};
+                const int k = int(std::min_element(away, away + 4) - away);
+                const int point = k == 0 ? c : k == 1 ? d : k == 2 ? a : b, from = k < 2 ? a : c, to = k < 2 ? b : d;
+                const double s = k == 0 ? sc : k == 1 ? sd : k == 2 ? sa : sb, other = k == 0 ? sd : k == 1 ? sc : k == 2 ? sb : sa;
+                const double x = p[size_t(to)].x - p[size_t(from)].x, y = p[size_t(to)].y - p[size_t(from)].y, l = std::hypot(x, y);
+                if (!(l > 0.0)) return -1.0;
+                const double by = (other < 0.0 ? -1.0 : 1.0) * (0.2 * std::abs(s) + 1e-7 * limit) - s;
+                Vec2 &q = p[size_t(point)];
+                q = {q.x - y / l * by, q.y + x / l * by};
+                const double off = std::hypot(q.x - start[size_t(point)].x, q.y - start[size_t(point)].y);
+                if (off > limit) return -1.0;
+                moved = std::max(moved, off);
+                any = true;
+            }
+        if (any) continue;
+        for (size_t i = 0; i < loops.size(); ++i)
+            for (size_t k = 0; k < loops[i].size(); ++k) chart.loops[i][k].first = p[size_t(loops[i][k])];
+        return moved;
+    }
+    return -1.0;
+}
+
+void BodyBuilder::triangulate(Chart chart)
 {
     double lo[2] = {1e300, 1e300}, hi[2] = {-1e300, -1e300};
     for (const auto &l : chart.loops)
@@ -2016,27 +2162,36 @@ void BodyBuilder::triangulate(const Chart &chart)
         }
     Cdt2d cdt(lo[0], lo[1], hi[0], hi[1]);
     std::vector<int> vertices;
-    const auto put = [&](const Vec2 &q, int v) {
-        const int i = cdt.addPoint(q);
-        if (i < 0) bad(QStringLiteral("контур грани не читается"));
-        if (i >= int(vertices.size())) vertices.resize(size_t(i + 1), -1);
-        if (vertices[size_t(i)] < 0) vertices[size_t(i)] = v;
-        return i;
-    };
-    std::vector<std::pair<int, int>> edges;
-    for (const auto &l : chart.loops) {
-        int before = -1, first = -1;
-        for (const auto &q : l) {
-            const int i = put(q.first, q.second);
-            if (before >= 0) edges.push_back({before, i});
-            else first = i;
-            before = i;
+    const auto draw = [&] {
+        cdt = Cdt2d(lo[0], lo[1], hi[0], hi[1]);
+        vertices.clear();
+        const auto put = [&](const Vec2 &q, int v) {
+            const int i = cdt.addPoint(q);
+            if (i < 0) bad(QStringLiteral("контур грани не читается"));
+            if (i >= int(vertices.size())) vertices.resize(size_t(i + 1), -1);
+            if (vertices[size_t(i)] < 0) vertices[size_t(i)] = v;
+            return i;
+        };
+        std::vector<std::pair<int, int>> edges;
+        for (const auto &l : chart.loops) {
+            int before = -1, first = -1;
+            for (const auto &q : l) {
+                const int i = put(q.first, q.second);
+                if (before >= 0) edges.push_back({before, i});
+                else first = i;
+                before = i;
+            }
+            edges.push_back({before, first});
         }
-        edges.push_back({before, first});
+        for (const auto &q : chart.fixed) put(q.first, q.second);
+        return std::all_of(edges.begin(), edges.end(), [&](const auto &e) { return cdt.addEdge(e.first, e.second); });
+    };
+    if (!draw()) {
+        const double extent = std::max(hi[0] - lo[0], hi[1] - lo[1]);
+        const auto repaired = [&](double same) { return untangle(chart, std::max(1e-4 * extent, 1e-6 * m_size), same) >= 0.0 && draw(); };
+        if (!repaired(0.0) && !repaired(1e-7 * extent) && !repaired(1e-6 * extent) && !repaired(3e-5 * extent) && !repaired(1e-7 * m_size)) bad(crossingContours());
+        m_body.facetingTolerance = std::max(m_body.facetingTolerance, 1e-4 * m_size);
     }
-    for (const auto &q : chart.fixed) put(q.first, q.second);
-    for (const auto &e : edges)
-        if (!cdt.addEdge(e.first, e.second)) bad(QStringLiteral("контуры грани пересекаются"));
     if (!cdt.markInside()) bad(QStringLiteral("контур грани не замкнут"));
 
     if (chart.surface) {
@@ -2052,20 +2207,21 @@ void BodyBuilder::triangulate(const Chart &chart)
             }
             return normals[size_t(i)];
         };
-        const double bend = std::cos(1.6 * m_step), sag = 0.5 * std::tan(0.4 * m_step);
+        double coarser = 1.0, bend = std::cos(1.6 * m_step), sag = 0.5 * std::tan(0.4 * m_step);
         const double tiny = 1e-5 * m_size;
         size_t added = 0;
-        double worst = 0.0;
+        const auto key = [](int a, int b) { return (quint64(quint32(std::min(a, b))) << 32) | quint32(std::max(a, b)); };
+        std::unordered_map<quint64, double> known; // sides already measured: their distance from the surface
+        struct Wanted { Vec2 at; int vertex; };
         for (int pass = 0; pass < 40; ++pass) {
-            std::vector<Vec2> wanted;
-            std::set<std::pair<int, int>> seen;
-            worst = 0.0;
+            std::vector<Wanted> wanted;
             for (const Cdt2d::Tri &t : cdt.triangles()) {
                 if (!t.inside) continue;
                 for (int k = 0; k < 3; ++k) {
                     int a = t.v[size_t((k + 1) % 3)] - 3, b = t.v[size_t((k + 2) % 3)] - 3;
                     if (a > b) std::swap(a, b);
-                    if (!seen.insert({a, b}).second) continue;
+                    const auto entry = known.emplace(key(a, b), 0.0);
+                    if (!entry.second) continue;
                     const Vec3 &pa = at(vertices[size_t(a)]), &pb = at(vertices[size_t(b)]);
                     const Vec2 qa = cdt.point(a), qb = cdt.point(b), middle{0.5 * (qa.x + qb.x), 0.5 * (qa.y + qb.y)};
                     const double l = distance(pa, pb);
@@ -2075,17 +2231,17 @@ void BodyBuilder::triangulate(const Chart &chart)
                     // Along the surface the middle of the map may slide; only the distance across counts.
                     const Vec3 d = sub(p, mul(add(pa, pb), 0.5));
                     const double off = hasNormal ? std::abs(dot(d, n)) : length(d);
-                    worst = std::max(worst, off);
+                    entry.first->second = off;
                     if (t.c[size_t(k)] || l <= tiny) continue;
                     const Normal na = normalAt(a), nb = normalAt(b);
                     const bool bent = na.known && nb.known ? dot(na.n, nb.n) < bend : (hasNormal && ((na.known && dot(na.n, n) < bend) || (nb.known && dot(nb.n, n) < bend)));
-                    if (bent || off > sag * l) wanted.push_back(middle);
+                    if (bent || off > std::max(std::min(sag * l, 1.5e-3 * coarser * m_size), 3e-5 * m_size)) wanted.push_back({middle, a});
                 }
             }
             if (wanted.empty()) break;
             size_t now = 0;
-            for (const Vec2 &q : wanted) {
-                const int i = cdt.addInteriorPoint(q);
+            for (const Wanted &q : wanted) {
+                const int i = cdt.addInteriorPoint(q.at, q.vertex);
                 if (i < 0) continue;
                 Vec3 p, n;
                 bool hasNormal = false;
@@ -2096,22 +2252,22 @@ void BodyBuilder::triangulate(const Chart &chart)
             }
             added += now;
             if (now == 0) break;
-            if (added > 400000) bad(QStringLiteral("поверхность слишком сложна"));
+            if (added > 250000) bad(QStringLiteral("поверхность слишком сложна"));
+            // Long coiled surfaces (springs) are finished with coarser triangles, the tolerance tells how coarse.
+            coarser = added > 80000 ? 4.0 : added > 25000 ? 2.0 : 1.0;
+            bend = std::cos(1.6 * m_step * coarser);
+            sag = 0.5 * std::tan(0.4 * m_step * coarser);
         }
-        m_body.facetingTolerance = std::max(m_body.facetingTolerance, worst);
         // The volume between a triangle and the surface: its area times the largest distance at the middles of its sides.
         for (const Cdt2d::Tri &t : cdt.triangles()) {
             if (!t.inside) continue;
             const Vec3 c[3] = {at(vertices[size_t(t.v[0] - 3)]), at(vertices[size_t(t.v[1] - 3)]), at(vertices[size_t(t.v[2] - 3)])};
             double off = 0.0;
             for (size_t k = 0; k < 3; ++k) {
-                const Vec2 qa = cdt.point(t.v[k] - 3), qb = cdt.point(t.v[(k + 1) % 3] - 3);
-                Vec3 p, n;
-                bool hasNormal = false;
-                chart.surface({0.5 * (qa.x + qb.x), 0.5 * (qa.y + qb.y)}, p, n, hasNormal);
-                const Vec3 d = sub(p, mul(add(c[k], c[(k + 1) % 3]), 0.5));
-                off = std::max(off, hasNormal ? std::abs(dot(d, n)) : length(d));
+                const auto side = known.find(key(t.v[k] - 3, t.v[(k + 1) % 3] - 3));
+                if (side != known.end()) off = std::max(off, side->second);
             }
+            m_body.facetingTolerance = std::max(m_body.facetingTolerance, off);
             m_body.volumeTolerance += 0.5 * off * length(cross(sub(c[1], c[0]), sub(c[2], c[0])));
         }
     }
@@ -2187,7 +2343,14 @@ void BodyBuilder::build(const std::vector<std::pair<Id, bool>> &shells, const st
 
     std::vector<int> shellOf;
     for (const FaceJob &f : m_faces) {
-        attempt([&] { fill(f); });
+        attempt([&] {
+            try {
+                fill(f);
+            } catch (const Bad &b) {
+                if (b.reason == crossingContours()) m_body.crossed.push_back(f.face);
+                throw;
+            }
+        });
         shellOf.resize(m_triangles.size(), f.shell);
     }
 
@@ -2221,8 +2384,14 @@ void BodyBuilder::build(const std::vector<std::pair<Id, bool>> &shells, const st
                 if (closed) break;
             }
         }
-        if (closed && m_body.solid && (signedVolume(m) < 0.0) != (s >= int(shells.size())))
+        if (closed && m_body.solid && (signedVolume(m) < 0.0) != (s >= int(shells.size()))) {
             for (auto &t : m.t) std::swap(t[1], t[2]);
+            if (m_directionMatters && s < int(shells.size())) {
+                m_body.problems.append(QStringLiteral("грани направлены внутрь тела, поэтому неясно, какая часть сферы относится к телу"));
+                ++m_body.badFaces;
+                closed = false;
+            }
+        }
         m_body.closed = m_body.closed && closed;
         const int first = int(all.v.size());
         all.v.insert(all.v.end(), m.v.begin(), m.v.end());
@@ -2230,6 +2399,41 @@ void BodyBuilder::build(const std::vector<std::pair<Id, bool>> &shells, const st
     }
     m_body.mesh = std::move(all);
     if (index == 0) m_body.closed = false;
+}
+
+std::vector<Id> BodyBuilder::edgesOf(Id face) const
+{
+    std::vector<Id> out;
+    const Record *f = m_file.find(face);
+    const std::vector<View> fa = f ? m_file.args(*f) : std::vector<View>{};
+    for (Id b : fa.size() > 1 ? toRefs(fa[1]) : std::vector<Id>{}) {
+        const Record *bound = m_file.find(b);
+        const std::vector<View> ba = bound ? m_file.args(*bound) : std::vector<View>{};
+        const Record *l = ba.size() > 1 ? m_file.find(toRef(ba[1])) : nullptr;
+        if (!l || !m_file.is(l, "EDGE_LOOP")) continue;
+        const std::vector<View> la = m_file.args(*l);
+        for (Id e : la.size() > 1 ? toRefs(la[1]) : std::vector<Id>{}) {
+            const Record *o = m_file.find(e);
+            const std::vector<View> oa = o && m_file.is(o, "ORIENTED_EDGE") ? m_file.args(*o) : std::vector<View>{};
+            out.push_back(oa.size() > 3 ? toRef(oa[3]) : e);
+        }
+    }
+    return out;
+}
+
+std::vector<Id> BodyBuilder::crossing(const std::vector<Id> &faces, double size)
+{
+    std::vector<Id> out;
+    for (Id id : faces)
+        try {
+            m_faces.clear();
+            readFace(id, false, 0);
+            m_size = size;
+            fill(m_faces.back());
+        } catch (const Bad &b) {
+            if (b.reason == crossingContours()) out.push_back(id);
+        }
+    return out;
 }
 
 /// Triangles stored in the file itself (AP242).
@@ -2518,29 +2722,47 @@ std::shared_ptr<Body> ModelReader::body(Id id, const Units &u)
     std::shared_ptr<Body> best;
     double step = kStep;
     // A face whose contours meet too closely for the sampling is tried again with a finer one.
-    for (int attempt = 0; r && attempt < 3; ++attempt, step *= 0.5) {
+    BodyBuilder::Halvings halvings;
+    double size = 0.0;
+    const auto make = [&] {
         auto b = std::make_shared<Body>();
-        BodyBuilder builder(m_file, u.length, u.angle, step, *b);
+        BodyBuilder builder(m_file, u.length, u.angle, step, halvings, *b);
         std::vector<std::pair<Id, bool>> shells, voids;
         if (builder.shellList(*r, shells, voids)) {
             b->solid = BodyBuilder::isSolid(m_file, r);
-            try {
-                builder.build(shells, voids);
-            } catch (...) {
-                if (AiToolCancellation::isCancelled()) return nullptr;
-                throw;
-            }
+            builder.build(shells, voids);
+            size = builder.size();
         } else {
             if (!builder.tessellated(*r)) ++b->badFaces;
             weld(b->mesh, 1e-6);
             b->closed = b->badFaces == 0 && !b->mesh.t.empty() && isClosed(b->mesh);
             if (b->closed && signedVolume(b->mesh) < 0.0)
                 for (auto &t : b->mesh.t) std::swap(t[1], t[2]);
-            attempt = 3;
         }
         b->solids = b->solid ? 1 : 0;
-        if (!best || b->badFaces < best->badFaces || (b->closed && !best->closed)) best = b;
-        if (best->closed || (best->badFaces == 0 && !best->solid)) break;
+        return b;
+    };
+    try {
+        if (r) best = make();
+        // Coarse chords of neighbouring contours may cross: such contours get shorter ones.
+        for (int round = 0; r && round < 2 && !best->crossed.empty(); ++round) {
+            std::vector<Id> crossed = best->crossed;
+            for (int i = 0; i < 5 && !crossed.empty(); ++i) {
+                Body probe;
+                BodyBuilder builder(m_file, u.length, u.angle, step, halvings, probe);
+                std::set<Id> edges;
+                for (Id f : crossed)
+                    for (Id e : builder.edgesOf(f)) edges.insert(e);
+                for (Id e : edges) ++halvings[e];
+                crossed = builder.crossing(crossed, size);
+            }
+            const std::shared_ptr<Body> next = make();
+            if (next->badFaces >= best->badFaces) break;
+            best = next;
+        }
+    } catch (...) {
+        if (AiToolCancellation::isCancelled()) return nullptr;
+        throw;
     }
     if (r && best) {
         const std::vector<View> a = m_file.args(*r);

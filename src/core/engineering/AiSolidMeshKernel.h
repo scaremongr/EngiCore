@@ -56,7 +56,8 @@ public:
     /// Marks the triangles inside an odd number of boundary loops. Returns false when a loop is not closed.
     bool markInside();
     /// After markInside(): adds a point strictly inside the marked region. Returns -1 elsewhere or on a kept edge.
-    int addInteriorPoint(const Vec2 &p);
+    /// close: an existing point close to p, where the search starts.
+    int addInteriorPoint(const Vec2 &p, int close = -1);
 
     struct Tri
     {
