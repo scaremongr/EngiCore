@@ -2,6 +2,7 @@
 #include "AiFileBoundaryPolicy.h"
 #include "AiAgentService.h"
 #include "AiExcelProEngine.h"
+#include "AiReconciliationEngine.h"
 #include "engineering/AiBcfIssueExporter.h"
 #include "engineering/AiCalcInputReader.h"
 #include "engineering/AiCrossSourceLinker.h"
@@ -1442,6 +1443,9 @@ QJsonObject AiBimEngine::detectIfcClashes(const QJsonObject &args)
     if (pathA.isEmpty() || pathB.isEmpty()) {
         return makeError(QStringLiteral("Укажите file_path (для сводной IFC-модели) либо пару file_path_a и file_path_b."));
     }
+    const QString bcfOutPath = args.value(QStringLiteral("output_bcf_path")).toString(
+        args.value(QStringLiteral("output_path")).toString()).trimmed();
+    if (const QString clash = AiFileBoundaryPolicy::outputOverInputError({bcfOutPath}, {pathA, pathB}); !clash.isEmpty()) return makeError(clash);
     const bool sameModel = (QFileInfo(pathA).absoluteFilePath() == QFileInfo(pathB).absoluteFilePath());
 
     const AiIfcModelIndex idxA = AiIfcModelIndex::loadFromFile(pathA);
@@ -1656,8 +1660,6 @@ QJsonObject AiBimEngine::detectIfcClashes(const QJsonObject &args)
         bcfTopics.append(t);
     }
 
-    const QString bcfOutPath = args.value(QStringLiteral("output_bcf_path")).toString(
-        args.value(QStringLiteral("output_path")).toString()).trimmed();
     if (!bcfOutPath.isEmpty()) {
         const QString bcfVer = args.value(QStringLiteral("bcf_version")).toString(QStringLiteral("2.1")).trimmed();
         const AiBcfExportResult exp = AiBcfIssueExporter::exportBcfZip(bcfOutPath, bcfTopics, bcfVer);
@@ -1810,7 +1812,8 @@ QJsonObject AiBimEngine::linkCrossSourceRevisions(const QJsonObject &args)
         return makeError(QStringLiteral("Укажите непустой массив records (для AiCrossSourceLinker) или discipline_rows (для реестра дисциплин)."));
     }
 
-    auto parseSourceKind = [](const QString &s) {
+    bool kindKnown = true;
+    auto parseSourceKind = [&kindKnown](const QString &s) {
         const QString k = s.trimmed().toLower();
         if (k == QLatin1String("dwg") || k == QLatin1String("dwg_block_insert") || k == QLatin1String("dwgblockinsert")) {
             return AiSourceKind::DwgBlockInsert;
@@ -1821,15 +1824,17 @@ QJsonObject AiBimEngine::linkCrossSourceRevisions(const QJsonObject &args)
         if (k == QLatin1String("pdf") || k == QLatin1String("pdf_fragment") || k == QLatin1String("pdffragment")) {
             return AiSourceKind::PdfFragment;
         }
+        kindKnown = k.isEmpty() || k == QLatin1String("ifc") || k == QLatin1String("ifc_element") || k == QLatin1String("ifcelement");
         return AiSourceKind::IfcElement;
     };
 
     QJsonObject res;
     if (!recArr.isEmpty()) {
         QList<AiCrossSourceRecord> records;
-        for (const QJsonValue &rv : recArr) {
-            if (!rv.isObject()) continue;
-            const QJsonObject o = rv.toObject();
+        QStringList withoutQuantity;
+        for (qsizetype i = 0; i < recArr.size(); ++i) {
+            if (!recArr.at(i).isObject()) return makeError(QStringLiteral("records[%1]: ожидается объект.").arg(i));
+            const QJsonObject o = recArr.at(i).toObject();
             AiCrossSourceRecord rec;
             rec.sourceKind = parseSourceKind(o.value(QStringLiteral("source_kind")).toString());
             rec.sourceId = o.value(QStringLiteral("source_id")).toString();
@@ -1837,8 +1842,22 @@ QJsonObject AiBimEngine::linkCrossSourceRevisions(const QJsonObject &args)
             rec.instanceKey = o.value(QStringLiteral("instance_key")).toString();
             rec.canonicalKey = o.value(QStringLiteral("canonical_key")).toString();
             rec.displayName = o.value(QStringLiteral("display_name")).toString();
-            rec.quantity = o.value(QStringLiteral("quantity")).toDouble(1.0);
+            const QString who = QStringLiteral("records[%1] «%2»").arg(i).arg(rec.canonicalKey.isEmpty() ? rec.instanceKey : rec.canonicalKey);
+            if (!kindKnown) {
+                return makeError(QStringLiteral("%1: неизвестный source_kind «%2». Допустимо: ifc, dwg, xlsx, pdf.").arg(who, o.value(QStringLiteral("source_kind")).toString()));
+            }
             rec.unit = o.value(QStringLiteral("unit")).toString();
+            const AiCalcInput::ParsedNumber number = AiCalcInput::parseNumber(o.value(QStringLiteral("quantity")));
+            if (number.status == AiCalcInput::ParsedNumber::Empty) {
+                withoutQuantity << who; // one element of a model or one block: counted as a single piece
+            } else if (number.status != AiCalcInput::ParsedNumber::Ok || (!number.suffix.isEmpty() && !rec.unit.trimmed().isEmpty() &&
+                       AiReconciliationEngine::normalizeUnit(number.suffix) != AiReconciliationEngine::normalizeUnit(rec.unit))) {
+                return makeError(QStringLiteral("%1: количество «%2» не читается как число. Укажите число и единицу отдельно (quantity, unit).")
+                                     .arg(who, o.value(QStringLiteral("quantity")).toVariant().toString()));
+            } else {
+                rec.quantity = number.value;
+                if (rec.unit.trimmed().isEmpty()) rec.unit = number.suffix;
+            }
             rec.isXrefMirror = o.value(QStringLiteral("is_xref_mirror")).toBool(false);
             rec.xrefOriginSourceId = o.value(QStringLiteral("xref_origin_source_id")).toString();
             const QJsonObject attrs = o.value(QStringLiteral("attributes")).toObject();
@@ -1869,7 +1888,11 @@ QJsonObject AiBimEngine::linkCrossSourceRevisions(const QJsonObject &args)
             cfg.confirmedMappings.append(m);
         }
 
-        const AiCrossSourceReconcileReport rep = AiCrossSourceLinker::reconcile(records, cfg);
+        AiCrossSourceReconcileReport rep = AiCrossSourceLinker::reconcile(records, cfg);
+        if (!withoutQuantity.isEmpty()) {
+            rep.warnings << QStringLiteral("Количество не указано, принято 1: %1%2.").arg(withoutQuantity.mid(0, 10).join(QStringLiteral(", ")),
+                withoutQuantity.size() > 10 ? QStringLiteral(" и ещё %1").arg(withoutQuantity.size() - 10) : QString());
+        }
         if (!rep.ok) {
             return makeError(rep.errorMessage.isEmpty() ? QStringLiteral("Ошибка кросс-источниковой сверки.") : rep.errorMessage);
         }
@@ -1878,17 +1901,26 @@ QJsonObject AiBimEngine::linkCrossSourceRevisions(const QJsonObject &args)
 
     if (!rowsArr.isEmpty()) {
         QList<AiDisciplineRowInput> inputs;
-        for (const QJsonValue &rv : rowsArr) {
-            if (!rv.isObject()) continue;
-            const QJsonObject o = rv.toObject();
+        for (qsizetype i = 0; i < rowsArr.size(); ++i) {
+            if (!rowsArr.at(i).isObject()) return makeError(QStringLiteral("discipline_rows[%1]: ожидается объект.").arg(i));
+            const QJsonObject o = rowsArr.at(i).toObject();
+            double quantities[2] = {0.0, 0.0};
+            const QString fields[2] = {QStringLiteral("measured_quantity"), QStringLiteral("spec_quantity")};
+            for (int k = 0; k < 2; ++k) {
+                const AiCalcInput::ParsedNumber number = AiCalcInput::parseNumber(o.value(fields[k]));
+                if (number.status != AiCalcInput::ParsedNumber::Ok && !(k == 0 && number.status == AiCalcInput::ParsedNumber::Empty && o.contains(QStringLiteral("calc_procedure_id")))) {
+                    return makeError(QStringLiteral("discipline_rows[%1] «%2»: %3 не указано или не читается как число.").arg(i).arg(o.value(QStringLiteral("row_key")).toString(), fields[k]));
+                }
+                quantities[k] = number.value;
+            }
             AiDisciplineRowInput ri;
             ri.rowKey = o.value(QStringLiteral("row_key")).toString();
             ri.ifcGlobalId = o.value(QStringLiteral("ifc_global_id")).toString();
             ri.dwgRegionHandle = o.value(QStringLiteral("dwg_region_handle")).toString();
             ri.xlsxCellRef = o.value(QStringLiteral("xlsx_cell_ref")).toString();
             ri.discipline = o.value(QStringLiteral("discipline")).toString();
-            ri.measuredQuantity = o.value(QStringLiteral("measured_quantity")).toDouble(0.0);
-            ri.specQuantity = o.value(QStringLiteral("spec_quantity")).toDouble(0.0);
+            ri.measuredQuantity = quantities[0];
+            ri.specQuantity = quantities[1];
             ri.tolerance = qMax(0.0, o.value(QStringLiteral("tolerance")).toDouble(1e-3));
             ri.calcProcedureId = o.value(QStringLiteral("calc_procedure_id")).toString();
             ri.calcInputs = o.value(QStringLiteral("calc_inputs")).toObject();

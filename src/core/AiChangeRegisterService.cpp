@@ -129,6 +129,113 @@ struct RemarkRecord {
     QString explanation;
 };
 
+struct PeriodQty {
+    QString label;
+    QJsonValue qty = QJsonValue::Null; // as printed, in `unit`; null = the item is absent
+    QString unit;
+    double inBase = 0.0;
+    QString base;
+
+    static PeriodQty of(const QString &label, double qty, const QString &unit)
+    {
+        PeriodQty q;
+        q.label = label;
+        q.qty = qty;
+        q.unit = unit;
+        q.inBase = qty * AiReconciliationEngine::unitToBase(unit, q.base);
+        return q;
+    }
+    bool present() const { return !qty.isNull(); }
+    /// Revisions are compared exactly: a small change is a change, only the unit may be written differently.
+    bool differs(const PeriodQty &o) const
+    {
+        if (present() != o.present()) return true;
+        return present() && (base != o.base || qAbs(inBase - o.inBase) > 1e-9 * qMax(1.0, qAbs(inBase)));
+    }
+    QString text() const { return present() ? QStringLiteral("%1 %2").arg(QString::number(qty.toDouble(), 'g', 10), unit).trimmed() : QStringLiteral("нет"); }
+};
+
+struct PeriodItem {
+    PeriodQty previousDwg, currentDwg, previousSpec, currentSpec;
+};
+
+/// Quantities of both revisions under the same item keys: names, units and dictionary rules are applied to both alike.
+QMap<QString, PeriodItem> comparePeriod(const AiAuditedQuantities &prev, const AiAuditedQuantities &curr, const AiReconciliationOptions &options)
+{
+    QMap<QString, PeriodItem> items;
+    for (const QJsonValue &v : AiReconciliationEngine::reconcileSpecifications(prev.specification, curr.specification, options).value(QStringLiteral("items")).toArray()) {
+        const QJsonObject o = v.toObject();
+        PeriodItem &item = items[o.value(QStringLiteral("item_key")).toString()];
+        const auto side = [&o](const QString &key) {
+            const QJsonObject q = o.value(key).toObject();
+            if (q.isEmpty()) return PeriodQty{};
+            PeriodQty r = PeriodQty::of(q.value(QStringLiteral("item")).toString(), q.value(QStringLiteral("qty")).toDouble(), q.value(QStringLiteral("unit")).toString());
+            if (!q.contains(QStringLiteral("qty"))) { // rows in units of different kinds: no total, the set of totals is compared
+                QStringList parts;
+                const QJsonObject byUnit = q.value(QStringLiteral("qty_by_unit")).toObject();
+                for (auto it = byUnit.constBegin(); it != byUnit.constEnd(); ++it) parts << QStringLiteral("%1 %2").arg(QString::number(it.value().toDouble(), 'g', 10), it.key());
+                r.base = r.unit = parts.join(QStringLiteral(" + "));
+            }
+            return r;
+        };
+        item.previousSpec = side(QStringLiteral("left"));
+        item.currentSpec = side(QStringLiteral("right"));
+    }
+
+    AiReconciliationOptions opts = options;
+    const QList<AiReconcileSpecSource> spec = prev.specification + curr.specification;
+    QSet<QString> specKeys;
+    for (const AiReconcileSpecSource &r : spec) for (const QString &n : {r.mark, r.name}) specKeys.insert(AiReconciliationEngine::normalizeKey(n));
+    opts.knownItemKeys = specKeys;
+    for (const AiAuditedQuantities *rev : {&prev, &curr}) {
+        for (const AiReconcileDwgInsert &i : rev->inserts) opts.knownItemKeys.insert(AiReconciliationEngine::normalizeKey(i.name.isEmpty() ? i.blockName : i.name));
+    }
+    opts.knownItemKeys.remove(QString());
+    for (const AiAuditedQuantities *rev : {&prev, &curr}) {
+        QList<AiReconcileDwgInsert> inserts = rev->inserts;
+        for (const AiReconcileDwgInsert &m : rev->measuredLayers) {
+            if (specKeys.contains(AiReconciliationEngine::normalizeKey(m.name))) inserts << m;
+        }
+        for (const AiReconciliationEntry &e : AiReconciliationEngine::reconcile(inserts, spec, opts).items) {
+            if (e.dwgItem.isEmpty()) continue;
+            (rev == &prev ? items[e.itemKey].previousDwg : items[e.itemKey].currentDwg) = PeriodQty::of(e.dwgItem, e.dwgQty, e.unit);
+        }
+    }
+    return items;
+}
+
+/// Files whose quantities are missing or incomplete, by side: drawings and specifications.
+void unreadSides(const QJsonObject &audit, bool &dwg, bool &spec)
+{
+    for (const QJsonValue &v : audit.value(QStringLiteral("files_status")).toArray()) {
+        const QJsonObject f = v.toObject();
+        const QString status = f.value(QStringLiteral("status")).toString();
+        bool unread = status == QLatin1String("failed") || status == QLatin1String("missing");
+        for (const QJsonValue &sv : f.value(QStringLiteral("checks_skipped")).toArray()) {
+            const QString skipped = sv.toString();
+            unread = unread || skipped == QLatin1String("all") || skipped.startsWith(QLatin1String("uncertain_quantity")) ||
+                     skipped == QLatin1String("pages_without_text_layer") || skipped == QLatin1String("full_dwg_items") ||
+                     skipped == QLatin1String("inspect_dwg") || skipped == QLatin1String("extract_specification_items") ||
+                     skipped == QLatin1String("read_document_content") || skipped == QLatin1String("full_document_text");
+        }
+        if (!unread) continue;
+        const QString ext = QFileInfo(f.value(QStringLiteral("document")).toString()).suffix().toLower();
+        (ext == QLatin1String("dwg") || ext == QLatin1String("dxf") ? dwg : spec) = true;
+    }
+}
+
+/// A register must not replace one of the documents it was made from.
+QString outputError(const QJsonObject &registerJson, const QString &path)
+{
+    QStringList inputs;
+    for (const QString &side : {QStringLiteral("previous_snapshot"), QStringLiteral("current_snapshot")}) {
+        for (const QJsonValue &v : registerJson.value(side).toObject().value(QStringLiteral("documents")).toArray()) {
+            inputs << v.toObject().value(QStringLiteral("file_path")).toString();
+        }
+    }
+    return AiFileBoundaryPolicy::outputOverInputError({path}, inputs);
+}
+
 QMap<QString, RemarkRecord> extractOpenRemarksFromAudit(const QJsonObject &auditResult)
 {
     QMap<QString, RemarkRecord> map;
@@ -332,7 +439,8 @@ AiChangeRegisterResult AiChangeRegisterService::run(const AiChangeRegisterReques
         prevSnap, currSnap, request.manualBindings);
 
     // 2. Execute audits on previous & current packages cleanly
-    auto runPackageAudit = [&](const AiPackageSnapshot &snap) -> QJsonObject {
+    AiAuditedQuantities prevRows, currRows;
+    auto runPackageAudit = [&](const AiPackageSnapshot &snap, AiAuditedQuantities &rows) -> QJsonObject {
         if (snap.documents.isEmpty()) return QJsonObject{};
         return AiDeliverableEngine::auditCrossDocumentConsistency(QJsonObject{
             {QStringLiteral("files"), extractAuditFilesArg(snap)},
@@ -344,21 +452,24 @@ AiChangeRegisterResult AiChangeRegisterService::run(const AiChangeRegisterReques
             {QStringLiteral("check_dwg_clashes"), request.checkDwgClashes},
             {QStringLiteral("generate_report_docx"), false},
             {QStringLiteral("generate_report_xlsx"), false}
-        });
+        }, &rows);
     };
 
     QJsonObject prevAuditResult;
+    QString prevAuditError;
     if (!prevSnap.documents.isEmpty()) {
-        const QJsonObject prevWrap = runPackageAudit(prevSnap);
+        const QJsonObject prevWrap = runPackageAudit(prevSnap, prevRows);
         if (checkCancelled()) return res;
         if (prevWrap.value(QStringLiteral("ok")).toBool()) {
             prevAuditResult = prevWrap.value(QStringLiteral("result")).toObject();
+        } else {
+            prevAuditError = prevWrap.value(QStringLiteral("error")).toString(QStringLiteral("Ошибка аудита предыдущего комплекта."));
         }
     }
 
     QJsonObject currAuditResult;
     if (!currSnap.documents.isEmpty()) {
-        const QJsonObject currWrap = runPackageAudit(currSnap);
+        const QJsonObject currWrap = runPackageAudit(currSnap, currRows);
         if (checkCancelled()) return res;
         if (!currWrap.value(QStringLiteral("ok")).toBool()) {
             res.error = currWrap.value(QStringLiteral("error")).toString(QStringLiteral("Ошибка аудита текущего комплекта."));
@@ -411,8 +522,20 @@ AiChangeRegisterResult AiChangeRegisterService::run(const AiChangeRegisterReques
         docChangesArr.append(dc);
     }
 
+    for (const bool wasAdded : {true, false}) {
+        for (const AiPackageDocumentEntry &d : wasAdded ? pairing.added : pairing.removed) {
+            docChangesArr.append(QJsonObject{
+                {QStringLiteral("status"), wasAdded ? QStringLiteral("added") : QStringLiteral("removed")},
+                {QStringLiteral("role"), d.role},
+                {QStringLiteral("format"), d.format},
+                {QStringLiteral("previous_file"), wasAdded ? QString() : d.relativePath},
+                {QStringLiteral("current_file"), wasAdded ? d.relativePath : QString()},
+                {QStringLiteral("content_changed"), true}
+            });
+        }
+    }
+
     // 4. Period changes across DWG & Spec item quantities
-    const PackageQuantities prevQty = extractPackageQuantities(prevAuditResult);
     const PackageQuantities currQty = extractPackageQuantities(currAuditResult);
     const bool currFilesHadFailureOrMissing =
         currAuditResult.value(QStringLiteral("files_summary")).toObject().value(QStringLiteral("failed")).toInt(0) > 0 ||
@@ -420,65 +543,72 @@ AiChangeRegisterResult AiChangeRegisterService::run(const AiChangeRegisterReques
     const bool currCrossExecuted = currAuditResult.value(QStringLiteral("cross_check")).toObject().value(QStringLiteral("executed")).toBool(false);
     const bool currComplete = currAuditResult.value(QStringLiteral("complete")).toBool(false);
 
-    QSet<QString> allItemKeys;
-    for (auto it = prevQty.dwg.constBegin(); it != prevQty.dwg.constEnd(); ++it) allItemKeys.insert(it.key());
-    for (auto it = prevQty.spec.constBegin(); it != prevQty.spec.constEnd(); ++it) allItemKeys.insert(it.key());
-    for (auto it = currQty.dwg.constBegin(); it != currQty.dwg.constEnd(); ++it) allItemKeys.insert(it.key());
-    for (auto it = currQty.spec.constBegin(); it != currQty.spec.constEnd(); ++it) allItemKeys.insert(it.key());
+    bool prevDwgUnread = !prevAuditError.isEmpty(), prevSpecUnread = prevDwgUnread, currDwgUnread = false, currSpecUnread = false;
+    unreadSides(prevAuditResult, prevDwgUnread, prevSpecUnread);
+    unreadSides(currAuditResult, currDwgUnread, currSpecUnread);
 
-    QStringList sortedItemKeys = allItemKeys.values();
-    sortedItemKeys.sort();
+    AiReconciliationOptions periodOptions;
+    periodOptions.countingScope = AiReconciliationEngine::parseCountingScope(request.countingScope);
+    periodOptions.dedupPaperSpaceDuplicates = request.dedupPaperRepeats;
+    for (const QJsonValue &v : request.allowedUnits) periodOptions.allowedUnits.insert(AiReconciliationEngine::normalizeUnit(v.toString()));
+    for (auto it = request.projectDictionary.constBegin(); it != request.projectDictionary.constEnd(); ++it) {
+        periodOptions.projectDictionary.insert(it.key(), it.value().toString());
+    }
 
+    // Without the previous revision nothing is known about changes: every item would look like a new one.
+    const bool periodKnown = !prevSnap.documents.isEmpty();
+    const QMap<QString, PeriodItem> period = periodKnown ? comparePeriod(prevRows, currRows, periodOptions) : QMap<QString, PeriodItem>{};
     QJsonArray periodChangesArr;
     int periodChangedCount = 0;
-    for (const QString &ik : sortedItemKeys) {
-        const bool pHasD = prevQty.dwg.contains(ik);
-        const bool pHasS = prevQty.spec.contains(ik);
-        const bool cHasD = currQty.dwg.contains(ik);
-        const bool cHasS = currQty.spec.contains(ik);
-
-        const double pD = pHasD ? prevQty.dwg.value(ik).second : 0.0;
-        const double pS = pHasS ? prevQty.spec.value(ik).second : 0.0;
-        const double cD = cHasD ? currQty.dwg.value(ik).second : 0.0;
-        const double cS = cHasS ? currQty.spec.value(ik).second : 0.0;
-
-        const QString label = !currQty.dwg.value(ik).first.isEmpty() ? currQty.dwg.value(ik).first
-            : (!currQty.spec.value(ik).first.isEmpty() ? currQty.spec.value(ik).first
-            : (!prevQty.dwg.value(ik).first.isEmpty() ? prevQty.dwg.value(ik).first : prevQty.spec.value(ik).first));
-
-        const bool dwgChanged = (pHasD != cHasD) || (qAbs(cD - pD) >= 0.001);
-        const bool specChanged = (pHasS != cHasS) || (qAbs(cS - pS) >= 0.001);
-        const bool readUnknown = (!cHasS && currFilesHadFailureOrMissing) || (!cHasD && currFilesHadFailureOrMissing);
+    for (auto it = period.constBegin(); it != period.constEnd(); ++it) {
+        const PeriodItem &q = it.value();
+        const bool dwgChanged = q.previousDwg.differs(q.currentDwg);
+        const bool specChanged = q.previousSpec.differs(q.currentSpec);
+        const bool readUnknown = (dwgChanged && (prevDwgUnread || currDwgUnread)) || (specChanged && (prevSpecUnread || currSpecUnread));
+        const QString dwgText = QStringLiteral("%1 → %2").arg(q.previousDwg.text(), q.currentDwg.text());
+        const QString specText = QStringLiteral("%1 → %2").arg(q.previousSpec.text(), q.currentSpec.text());
 
         QString changeKind = QStringLiteral("unchanged");
         QString summaryText = QStringLiteral("Без изменений за период");
         if (readUnknown) {
             changeKind = QStringLiteral("read_error_unknown");
-            summaryText = QStringLiteral("Изменение DWG (%1 → %2); состояние спецификации не подтверждено из-за ошибки чтения").arg(pD).arg(cD);
-            ++periodChangedCount;
+            summaryText = QStringLiteral("Изменение не подтверждено: часть документов не прочитана полностью. Прочитано: чертежи %1, спецификация %2").arg(dwgText, specText);
         } else if (dwgChanged && specChanged) {
             changeKind = QStringLiteral("coordinated_change");
-            summaryText = QStringLiteral("Согласованное изменение DWG (%1 → %2) и Спецификации (%3 → %4)").arg(pD).arg(cD).arg(pS).arg(cS);
-            ++periodChangedCount;
+            const bool agree = !q.currentDwg.differs(q.currentSpec);
+            summaryText = (agree ? QStringLiteral("Согласованное изменение DWG (%1) и Спецификации (%2)")
+                                 : QStringLiteral("Изменены и DWG (%1), и Спецификация (%2); количества после изменения не равны")).arg(dwgText, specText);
         } else if (dwgChanged) {
             changeKind = QStringLiteral("dwg_only_change");
-            summaryText = QStringLiteral("Изменение схемы DWG (%1 → %2), спецификация осталась %3").arg(pD).arg(cD).arg(cS);
-            ++periodChangedCount;
+            summaryText = QStringLiteral("Изменение схемы DWG (%1), спецификация: %2").arg(dwgText, q.currentSpec.text());
         } else if (specChanged) {
             changeKind = QStringLiteral("spec_only_change");
-            summaryText = QStringLiteral("Изменение спецификации (%1 → %2), схема DWG осталась %3").arg(pS).arg(cS).arg(cD);
-            ++periodChangedCount;
+            summaryText = QStringLiteral("Изменение спецификации (%1), схема DWG: %2").arg(specText, q.currentDwg.text());
         }
+        if (dwgChanged || specChanged) ++periodChangedCount;
 
+        const auto delta = [](const PeriodQty &before, const PeriodQty &after) -> QJsonValue {
+            if (!before.present() && !after.present()) return 0.0;
+            if (before.present() && after.present() && before.base != after.base) return QJsonValue::Null;
+            QString base;
+            const double factor = AiReconciliationEngine::unitToBase(after.present() ? after.unit : before.unit, base);
+            const double d = ((after.present() ? after.inBase : 0.0) - (before.present() ? before.inBase : 0.0)) / factor;
+            return QString::number(d, 'g', 12).toDouble(); // without the tail of binary arithmetic
+        };
+        QString label;
+        for (const PeriodQty *x : {&q.currentDwg, &q.currentSpec, &q.previousDwg, &q.previousSpec}) if (label.isEmpty()) label = x->label;
         periodChangesArr.append(QJsonObject{
-            {QStringLiteral("item_key"), ik},
+            {QStringLiteral("item_key"), it.key()},
             {QStringLiteral("item_label"), label},
-            {QStringLiteral("previous_dwg_qty"), pHasD ? QJsonValue(pD) : QJsonValue::Null},
-            {QStringLiteral("previous_spec_qty"), pHasS ? QJsonValue(pS) : QJsonValue::Null},
-            {QStringLiteral("current_dwg_qty"), cHasD ? QJsonValue(cD) : QJsonValue::Null},
-            {QStringLiteral("current_spec_qty"), cHasS ? QJsonValue(cS) : QJsonValue::Null},
-            {QStringLiteral("dwg_delta"), cD - pD},
-            {QStringLiteral("spec_delta"), cS - pS},
+            {QStringLiteral("previous_dwg_qty"), q.previousDwg.qty},
+            {QStringLiteral("previous_spec_qty"), q.previousSpec.qty},
+            {QStringLiteral("current_dwg_qty"), q.currentDwg.qty},
+            {QStringLiteral("current_spec_qty"), q.currentSpec.qty},
+            {QStringLiteral("previous_spec_unit"), q.previousSpec.unit},
+            {QStringLiteral("current_spec_unit"), q.currentSpec.unit},
+            {QStringLiteral("dwg_unit"), q.currentDwg.present() ? q.currentDwg.unit : q.previousDwg.unit},
+            {QStringLiteral("dwg_delta"), delta(q.previousDwg, q.currentDwg)},
+            {QStringLiteral("spec_delta"), delta(q.previousSpec, q.currentSpec)},
             {QStringLiteral("dwg_changed"), dwgChanged},
             {QStringLiteral("spec_changed"), specChanged},
             {QStringLiteral("change_kind"), changeKind},
@@ -509,18 +639,21 @@ AiChangeRegisterResult AiChangeRegisterService::run(const AiChangeRegisterReques
         });
     };
 
-    for (const QJsonValue &fsv : currAuditResult.value(QStringLiteral("files_status")).toArray()) {
-        const QJsonObject fso = fsv.toObject();
-        const QString fst = fso.value(QStringLiteral("status")).toString();
-        if (fst != QLatin1String("checked")) {
+    for (const bool current : {true, false}) {
+        for (const QJsonValue &fsv : (current ? currAuditResult : prevAuditResult).value(QStringLiteral("files_status")).toArray()) {
+            const QJsonObject fso = fsv.toObject();
+            const QString fst = fso.value(QStringLiteral("status")).toString();
+            if (fst == QLatin1String("checked")) continue;
             QStringList errs;
             for (const QJsonValue &ev : fso.value(QStringLiteral("errors")).toArray()) errs << ev.toString();
             for (const QJsonValue &sv : fso.value(QStringLiteral("checks_skipped")).toArray()) errs << sv.toString();
-            addUnchecked(QStringLiteral("file_read"),
-                         fso.value(QStringLiteral("document")).toString(),
-                         fst,
-                         errs.isEmpty() ? QStringLiteral("Неполная проверка файла") : errs.join(QStringLiteral("; ")));
+            const QString why = errs.isEmpty() ? QStringLiteral("Неполная проверка файла") : errs.join(QStringLiteral("; "));
+            addUnchecked(QStringLiteral("file_read"), fso.value(QStringLiteral("document")).toString(), fst,
+                         current ? why : QStringLiteral("Предыдущая ревизия: %1").arg(why));
         }
+    }
+    if (!prevAuditError.isEmpty()) {
+        addUnchecked(QStringLiteral("incomplete_check"), QStringLiteral("Предыдущая ревизия"), QStringLiteral("incomplete"), prevAuditError);
     }
     for (const QJsonValue &ir : currAuditResult.value(QStringLiteral("incomplete_reasons")).toArray()) {
         addUnchecked(QStringLiteral("incomplete_check"), QStringLiteral("Текущая ревизия"), QStringLiteral("incomplete"), ir.toString());
@@ -628,7 +761,7 @@ AiChangeRegisterResult AiChangeRegisterService::run(const AiChangeRegisterReques
 
     res.stale = isStale;
     res.uncheckedCount = uncheckedArr.size();
-    const bool overallComplete = currComplete && !isStale && res.unknownRemarksCount == 0 && pairing.ambiguous.isEmpty();
+    const bool overallComplete = currComplete && !prevDwgUnread && !prevSpecUnread && !isStale && res.unknownRemarksCount == 0 && pairing.ambiguous.isEmpty();
     res.complete = overallComplete;
     res.verificationStatus = isStale
         ? QStringLiteral("stale")
@@ -684,6 +817,11 @@ AiChangeRegisterResult AiChangeRegisterService::run(const AiChangeRegisterReques
         }}
     };
 
+    regObj.insert(QStringLiteral("period_compared"), periodKnown);
+    if (!periodKnown) {
+        regObj.insert(QStringLiteral("period_note"), QStringLiteral("Файлы предыдущей ревизии не переданы: изменения за период не определялись, проверен только текущий комплект."));
+    }
+
     res.ok = true;
     res.registerJson = regObj;
     const AiOperationResult opResult = AiLegacyContractAdapter::fromChangeRegisterResult(res, registerId);
@@ -694,6 +832,10 @@ AiChangeRegisterResult AiChangeRegisterService::run(const AiChangeRegisterReques
 
 bool AiChangeRegisterService::exportJson(const QJsonObject &registerJson, const QString &jsonPath, QString *errOut)
 {
+    if (const QString clash = outputError(registerJson, jsonPath); !clash.isEmpty()) {
+        if (errOut) *errOut = clash;
+        return false;
+    }
     const QFileInfo fi(jsonPath);
     if (!fi.dir().exists() && !QDir().mkpath(fi.dir().absolutePath())) {
         if (errOut) *errOut = QStringLiteral("Не удалось создать каталог для JSON: %1").arg(fi.dir().absolutePath());
@@ -714,6 +856,10 @@ bool AiChangeRegisterService::exportJson(const QJsonObject &registerJson, const 
 
 bool AiChangeRegisterService::exportXlsx(const QJsonObject &registerJson, const QString &xlsxPath, QString *errOut)
 {
+    if (const QString clash = outputError(registerJson, xlsxPath); !clash.isEmpty()) {
+        if (errOut) *errOut = clash;
+        return false;
+    }
     const QFileInfo fi(xlsxPath);
     if (!fi.dir().exists() && !QDir().mkpath(fi.dir().absolutePath())) {
         if (errOut) *errOut = QStringLiteral("Не удалось создать каталог для XLSX: %1").arg(fi.dir().absolutePath());
@@ -748,6 +894,10 @@ bool AiChangeRegisterService::exportXlsx(const QJsonObject &registerJson, const 
         QJsonArray{QStringLiteral("Непроверенных элементов"), sum.value(QStringLiteral("unchecked_items_count")).toInt()}
     };
 
+    if (registerJson.contains(QStringLiteral("period_note"))) {
+        summaryRows.append(QJsonArray{QStringLiteral("Изменения за период"), registerJson.value(QStringLiteral("period_note")).toString()});
+    }
+
     // Sheet 2: Изменения_ревизий
     QJsonArray changeRows;
     for (const QJsonValue &pv : registerJson.value(QStringLiteral("period_changes")).toArray()) {
@@ -762,6 +912,17 @@ bool AiChangeRegisterService::exportXlsx(const QJsonObject &registerJson, const 
             p.value(QStringLiteral("change_kind")).toString(),
             p.value(QStringLiteral("summary")).toString()
         });
+    }
+
+    for (const QJsonValue &dv : registerJson.value(QStringLiteral("document_changes")).toArray()) {
+        const QJsonObject d = dv.toObject();
+        const QString status = d.value(QStringLiteral("status")).toString();
+        const QString file = d.value(QStringLiteral("current_file")).toString().isEmpty() ? d.value(QStringLiteral("previous_file")).toString()
+                                                                                         : d.value(QStringLiteral("current_file")).toString();
+        changeRows.append(QJsonArray{QString(), file, QString(), QString(), QString(), QString(), QStringLiteral("document_%1").arg(status),
+                                     status == QLatin1String("added") ? QStringLiteral("Документ добавлен в комплект")
+                                     : status == QLatin1String("removed") ? QStringLiteral("Документ исключён из комплекта")
+                                                                          : QStringLiteral("Документ изменён")});
     }
 
     // Sheet 3: Замечания

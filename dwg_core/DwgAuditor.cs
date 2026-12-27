@@ -264,7 +264,7 @@ namespace AiDwgCore
             {
                 string joinedAttrs = string.Join(" | ", allTitleAttrValues);
                 if (!string.IsNullOrEmpty(expectedCode) &&
-                    joinedAttrs.IndexOf(expectedCode, StringComparison.OrdinalIgnoreCase) < 0)
+                    !ContainsCode(joinedAttrs, expectedCode))
                 {
                     AddIssue("error", "code_mismatch_with_vproject", "", "", "",
                         $"Шифр из карточки Базы проектов («{expectedCode}») не найден в атрибутах штампов чертежа.");
@@ -360,6 +360,32 @@ namespace AiDwgCore
                 ["issues"] = issues,
                 ["parser_warnings"] = new JArray(warnings)
             };
+        }
+
+        /// <summary>The code as a whole word ("2024-15" is not in "2024-150"); Latin look-alike letters count as Cyrillic.</summary>
+        private static bool ContainsCode(string text, string code)
+        {
+            string t = FoldCode(text), c = FoldCode(code);
+            for (int at = t.IndexOf(c, StringComparison.Ordinal); at >= 0; at = t.IndexOf(c, at + 1, StringComparison.Ordinal))
+            {
+                int end = at + c.Length;
+                if ((at == 0 || !char.IsLetterOrDigit(t[at - 1])) && (end >= t.Length || !char.IsLetterOrDigit(t[end])))
+                    return true;
+            }
+            return false;
+        }
+
+        private static string FoldCode(string s)
+        {
+            const string latin = "ABCEHKMOPTXY", cyrillic = "АВСЕНКМОРТХУ";
+            var chars = DwgHelpers.DecodeAutoCadUnicodeEscapes(s).ToUpperInvariant().ToCharArray();
+            for (int i = 0; i < chars.Length; i++)
+            {
+                int k = latin.IndexOf(chars[i]);
+                if (k >= 0) chars[i] = cyrillic[k];
+                else if (chars[i] >= '\u2010' && chars[i] <= '\u2014') chars[i] = '-';
+            }
+            return new string(chars);
         }
 
         private static bool IsKeyTitleTag(string tag)
