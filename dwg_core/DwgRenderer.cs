@@ -4230,7 +4230,7 @@ namespace AiDwgCore
                     var blkColor = ResolveMlColor(ctx.BlockContentColor, col);
                     foreach (var ad in ctx.BlockContent.Entities.OfType<AttributeDefinition>())
                     {
-                        if (ad == null) continue;
+                        if (ad == null || IsAttributeHidden(ad, ml.Document)) continue;
                         string val = null;
                         if (ad.Handle != 0 && attrVals.TryGetValue(ad.Handle, out var vh)) val = vh;
                         else if (!string.IsNullOrEmpty(ad.Tag) && attrByTag.TryGetValue(ad.Tag, out var vt)) val = vt;
