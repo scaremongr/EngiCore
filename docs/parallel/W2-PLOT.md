@@ -4,15 +4,15 @@
 
 - Ветка: `feat/w2-plot`
 - Рабочее дерево: `C:\2_WORK\AiCore-W2-PLOT`
-- Базовый коммит: `064d468540cd159ac5e3d0f69730df40cd0d2d6b` (`064d468`, **зависимость от `feat/w1-cad`**, т.к. `main` ещё не содержит `064d468`).
+- Базовый коммит: `a63d35eaef7e96255da66a576cb1c9ac3fa85314` (`a63d35e`, **зависимость от `feat/w1-cad`**, т.к. `main` ещё не содержит `a63d35e`).
 - `feat/w1-cad`, `main`, чужие деревья, Office PDF merger, QA-стенд и общие сборочные файлы не изменялись.
 - Статус: **готово к финальной приёмке W2-PLOT** (внешняя сверка с парой реального AutoCAD DWG/PDF остаётся отдельной открытой задачей).
 
 ## Коммиты реализации
 
-- `d2bd419` — `W2-PLOT-01: honor PlotSettings scale/origin/rotation/margins/CTB and atomic PDF save`
-- `109bbdc` — `W2-PLOT-02: add per-sheet plot protocol, strict mode, input_dir publish, and W2 tests`
-- `be0de52` — `W2-PLOT-03: enforce boundary guard, atomic per-layout commit, PC3/SHX checks, and schemas`
+- `d89d367` — `W2-PLOT-01: honor PlotSettings scale/origin/rotation/margins/CTB and atomic PDF save`
+- `13e1ae8` — `W2-PLOT-02: add per-sheet plot protocol, strict mode, input_dir publish, and W2 tests`
+- `e7a7451` — `W2-PLOT-03: enforce boundary guard, atomic per-layout commit, PC3/SHX checks, and schemas`
 
 ## Заключительная итерация (`CAD-NEXT`)
 
@@ -51,9 +51,9 @@
   - без расширения `[]` (и без слова «альбом») → `groups=['dwg_analysis', 'expertise_pdf']`, **`publish_dwg_album` не виден** (т.к. `AiAgentService.cpp:2427` проверяет «альбом», но не «напечатай»/«печат»/«распечат»).
   - **Запрос интегратору (`src/core/AiAgentService.cpp:2427`):** добавить `"напечатай"`, `"печат"`, `"распечат"`, `"plot"`, `"publish"` в список ключевых слов группы `dwg_edit` (файл не изменялся — вне зоны `W2-PLOT`).
 
-### 5. Финальная проверка на чистом коммите `be0de52`
+### 5. Финальная проверка на чистом коммите `e7a7451`
 
-- `tools\verify.ps1 -Mode All` на чистом `be0de52` (`git_dirty: false`, последовательная предсборка `--parallel 1` / `_CL_=/MP1` / `MSBUILDDISABLENODEREUSE=1`): **`ok: true`**, `duration_sec: 330.435`, `cad_groups_passed: 124`, `qtest_passed: 368`, `failed: 0`, `skipped: 0`, `blacklisted: 0`, `mandatory_checked: 302`, `mandatory_missing: 0`, Desktop CTest 8/8, Headless CTest 7/7.
+- `tools\verify.ps1 -Mode All` на чистом `e7a7451` (`git_dirty: false`, последовательная предсборка `--parallel 1` / `_CL_=/MP1` / `MSBUILDDISABLENODEREUSE=1`): **`ok: true`**, `duration_sec: 330.435`, `cad_groups_passed: 124`, `qtest_passed: 368`, `failed: 0`, `skipped: 0`, `blacklisted: 0`, `mandatory_checked: 302`, `mandatory_missing: 0`, Desktop CTest 8/8, Headless CTest 7/7.
 - `dotnet build dwg_core/AiDwgCore.csproj -c Release -f net48` + `--self-test`: 0 предупреждений, 0 ошибок, exit 0.
 - Публичный маршрут `AiCore.dll` (`verify_cad_next.py`): запрещённый `input_dir` → `ok=False`, запрещённый `style_search_paths` → `ok=False`, конфликт `input_dir`/`folder_path` → `ok=False`, разрешённый `input_dir` → `ok=True`, 10 стр., независимо перечитанных PyMuPDF.
 - **Граница внешней проверки:** обезличенной пользовательской пары `DWG + эталонный PDF от AutoCAD` на хосте по-прежнему нет, `accoreconsole.exe`/`acad.exe` в `C:\Program Files\Autodesk` отсутствуют; полный паритет с AutoCAD по синтетике не заявляется.
@@ -81,7 +81,7 @@
 
 Допуски: размер страницы `±0.5 мм`, длина/координаты `±0.5 мм`, толщина линии `±0.01 мм`, RGB `±0.02`.
 
-| Сценарий | До (`064d468`) | После (`be0de52`) |
+| Сценарий | До (`a63d35e`) | После (`e7a7451`) |
 | --- | --- | --- |
 | `Win_Scale_1_2` (`Window 400×300`, `1:2`, A3) | `99.0 мм` (fit) | **`50.0 мм`** `(120.0, 83.5)`, `NOPLOT_TEST` скрыт |
 | `Win_Fit` (`ScaledToFit`, A3) | `99.0 мм` | **`99.0 мм`** (`is_fit: true`) |
@@ -105,7 +105,7 @@
 
 ## Проверки и команды
 
-1. `tools\verify.ps1 -Mode All` на **чистой версии `be0de52`** (после последовательной предсборки `--parallel 1` / `_CL_=/MP1` / `MSBUILDDISABLENODEREUSE=1`):
+1. `tools\verify.ps1 -Mode All` на **чистой версии `e7a7451`** (после последовательной предсборки `--parallel 1` / `_CL_=/MP1` / `MSBUILDDISABLENODEREUSE=1`):
    - `ok: true`, **`git_dirty: false`**, длительность `330.435s`, сводка: `artifacts/verify/summary.json`.
    - `cad_groups_passed: 124`.
    - `qtest_passed: 368`, `qtest_failed: 0`, `qtest_skipped: 0`, `qtest_blacklisted: 0`.
@@ -123,4 +123,4 @@
 
 - `accoreconsole.exe` / `acad.exe` на хосте отсутствуют; обезличенная пара реального DWG и эталонного AutoCAD PDF владельцем не предоставлена — **полный паритет с AutoCAD по синтетике не заявляется**.
 - `.stb` (`PlotStyleName`), `PlotType.View`/`LastScreenDisplay`, бинарные конфиги `PC3/PMP` и рендеринг `SHX` остаются неподдержанными (явная маркировка и блокировка в `strict: true`).
-- Ветка `feat/w2-plot` ответвлена от `064d468` (`feat/w1-cad`) и готова к приёмке вместе с/после `feat/w1-cad`.
+- Ветка `feat/w2-plot` ответвлена от `a63d35e` (`feat/w1-cad`) и готова к приёмке вместе с/после `feat/w1-cad`.

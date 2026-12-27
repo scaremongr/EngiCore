@@ -4,12 +4,12 @@
 
 - Ветка: `feat/w1-qa`
 - Рабочее дерево: `C:\2_WORK\AiCore-W1-QA`
-- Базовый коммит `main`: `9d8553d705182c8f665d389f15b38a6feaca6bc8` (`9d8553d`)
+- Базовый коммит `main`: `3c2200c9b28055d12006a07b97471d26d9166ad3` (`3c2200c`)
 - Карточки: `QA-01`, подготовка `QA-02`.
 - Производственный код, штатные тесты, `docs/AGENT_BOARD.md`, `CMakeLists.txt`, `*.pri`, общие схемы и CI **не изменялись**.
 - Чужие рабочие деревья (`AiCore-CAD`, `AiCore-W1-CAD`, `AiCore-W1-OFFICE`, `VProject`) **не изменялись и не запускались напрямую**.
 - Исходный аудит `C:\2_WORK\AiCore-audit-58f4252\audit` использован только для чтения (кроме read-only `PYTHONPATH` на `deps`).
-- Кандидаты `feat/w1-cad` (`064d468540cd159ac5e3d0f69730df40cd0d2d6b`) и `feat/w1-office` (`0d8da999e3a5c18702bd71c87064f110962b5b84`) проверялись в отдельных чистых клонах (`C:\Temp\AiCoreW1QACand\cad_064d468`, `C:\Temp\AiCoreW1QACand\office_0d8da99`).
+- Кандидаты `feat/w1-cad` (`a63d35eaef7e96255da66a576cb1c9ac3fa85314`) и `feat/w1-office` (`8c263f1c0c81d194485b7653e41b09bea66ed829`) проверялись в отдельных чистых клонах (`C:\Temp\AiCoreW1QACand\cad_064d468`, `C:\Temp\AiCoreW1QACand\office_0d8da99`).
 - Платные API и внешние LLM **не запускались**.
 
 ## Созданные файлы стенда
@@ -18,7 +18,7 @@
 - `tests/independent/w1/probe/CMakeLists.txt`, `probe.cpp` — автономный C++20-зонд (`env`, `list`, `auto`, `excel`, `tool`, `delivery`), проверяет фактический путь загруженной `AiCore.dll` через `GetModuleFileNameW`.
 - `tests/independent/w1/shape/shape.csproj`, `Program.cs` — генератор синтетических DWG и независимый ридер через `ACadSharp.dll` целевой сборки (включая расширенные сущности со смещёнными координатами, наклонными нормалями и многообъектный файл с соседом `NEIGHBOR`).
 - `tests/independent/w1/qa_suite.py` — детерминированный набор из 281 проверки (базовая линия, расширенные анти-подгоночные тесты, `delivery_ledger`, `negative_control`), различает `PASS`, `FAIL`, `REFUSAL`, `NO_OP`, `ERROR`, `INFRA_MISSING`, завершается с кодом `1` при любом провале обязательной проверки, ошибки или отсутствии инфраструктуры.
-- `tests/independent/w1/audit_baseline.json` — эталонные метрики аудита `58f4252` и 70 целевых запросов Auto **по точному имени инструмента** (без индексов).
+- `tests/independent/w1/audit_baseline.json` — эталонные метрики аудита `74a565e` и 70 целевых запросов Auto **по точному имени инструмента** (без индексов).
 - `tests/independent/w1/autonomy_tasks_12.json` — 12 самостоятельных заданий из раздела 5 `REPORT.md` с синтетическими входами, независимыми критериями и планом 3 повторов (статус: `PREPARED_NOT_EXECUTED_NO_PAID_RUNS`).
 
 ## Команда повторного прогона
@@ -40,18 +40,18 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\independent\w1\r
 
 | Ревизия | Состояние | PASS | FAIL | REFUSAL | NO_OP | ERROR | INFRA_MISSING | Обяз. FAIL | Код выхода |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `9d8553d` (база) | dirty (QA-файлы не в коде продукта) | 201 | 51 | 11 | 18 | 0 | 0 | 49 | 1 |
-| `064d468` (`feat/w1-cad`) | clean clone | **236** | 16 | 13 | 16 | 0 | 0 | 14 | 1 |
-| `0d8da99` (`feat/w1-office`) | clean clone | **212** | 39 | 12 | 18 | 0 | 0 | 37 | 1 |
+| `3c2200c` (база) | dirty (QA-файлы не в коде продукта) | 201 | 51 | 11 | 18 | 0 | 0 | 49 | 1 |
+| `a63d35e` (`feat/w1-cad`) | clean clone | **236** | 16 | 13 | 16 | 0 | 0 | 14 | 1 |
+| `8c263f1` (`feat/w1-office`) | clean clone | **212** | 39 | 12 | 18 | 0 | 0 | 37 | 1 |
 
 Реальные пути бинарников финального прогона:
-- `9d8553d`: `C:\2_WORK\AiCore-W1-QA\build_cmake\bin\Release\AiCore.dll` (`BCC26B20CAC05F12`), `C:\2_WORK\AiCore-W1-QA\dwg_core\bin\Release\net8.0\AiDwgCore.exe` (`7D532CDF1AB33345`). Отчёт: `C:\Temp\AiCoreW1QA_final_9d8553d\results.json`.
-- `064d468`: `C:\Temp\AiCoreW1QACand\cad_064d468\build_cmake\bin\Release\AiCore.dll` (`690ED456B5C06CFF`), `C:\Temp\AiCoreW1QACand\cad_064d468\dwg_core\bin\Release\net8.0\AiDwgCore.exe` (`F5BB47682ECB3950`). Отчёт: `C:\Temp\AiCoreW1QA_final_064d468\results.json`.
-- `0d8da99`: `C:\Temp\AiCoreW1QACand\office_0d8da99\build_cmake\bin\Release\AiCore.dll` (`5E3E6B371202611A`), `C:\Temp\AiCoreW1QACand\office_0d8da99\dwg_core\bin\Release\net8.0\AiDwgCore.exe` (`B40212B5047F9812`). Отчёт: `C:\Temp\AiCoreW1QA_final_0d8da99\results.json`.
+- `3c2200c`: `C:\2_WORK\AiCore-W1-QA\build_cmake\bin\Release\AiCore.dll` (`BCC26B20CAC05F12`), `C:\2_WORK\AiCore-W1-QA\dwg_core\bin\Release\net8.0\AiDwgCore.exe` (`7D532CDF1AB33345`). Отчёт: `C:\Temp\AiCoreW1QA_final_9d8553d\results.json`.
+- `a63d35e`: `C:\Temp\AiCoreW1QACand\cad_064d468\build_cmake\bin\Release\AiCore.dll` (`690ED456B5C06CFF`), `C:\Temp\AiCoreW1QACand\cad_064d468\dwg_core\bin\Release\net8.0\AiDwgCore.exe` (`F5BB47682ECB3950`). Отчёт: `C:\Temp\AiCoreW1QA_final_064d468\results.json`.
+- `8c263f1`: `C:\Temp\AiCoreW1QACand\office_0d8da99\build_cmake\bin\Release\AiCore.dll` (`5E3E6B371202611A`), `C:\Temp\AiCoreW1QACand\office_0d8da99\dwg_core\bin\Release\net8.0\AiDwgCore.exe` (`B40212B5047F9812`). Отчёт: `C:\Temp\AiCoreW1QA_final_0d8da99\results.json`.
 
-### Сравнение с аудитом `58f4252` (базовая линия)
+### Сравнение с аудитом `74a565e` (базовая линия)
 
-| Набор | Аудит `58f4252` | База `9d8553d` | `feat/w1-cad` (`064d468`) | `feat/w1-office` (`0d8da99`) |
+| Набор | Аудит `74a565e` | База `3c2200c` | `feat/w1-cad` (`a63d35e`) | `feat/w1-office` (`8c263f1`) |
 | --- | --- | --- | --- | --- |
 | 65 поворотов CAD | 41/65 OK (`Ellipse` 1/13, `Arc` 1/13) | 41/65 PASS, 24 FAIL, 24 ложных `complete=true` | **65/65 PASS, 0 FAIL, 0 ложных `complete`** | 41/65 PASS, 24 FAIL |
 | 112 вызовов CAD | 90 файлов, 18 no-op, 4 отказа | 90 файлов, 18 no-op, 4 отказа; 86 PASS, 4 FAIL; 11/11 исходников целы | **90 файлов, 16 no-op, 6 отказов; 90/90 файлов PASS, 0 FAIL; 11/11 исходников целы** | 90 файлов, 18 no-op, 4 отказа; 86 PASS, 4 FAIL |
@@ -64,11 +64,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\independent\w1\r
 | Повреждённые DOCX/XLSX/PDF | 3 отказа | `3/3 PASS` (отвергнуты) | `3/3 PASS` | `3/3 PASS` |
 | Auto 70 (по имени инструмента) | 42/70 без ext, 64/70 с ext | 42/70 без ext, 64/70 с ext (`defs=82`, `all=81`, `compact=81`, `empty=17`) | 42/70, 64/70 | 42/70, 64/70 |
 
-> **Примечание по Auto 70:** 6 пропусков с типом файла на `9d8553d` — `generate_iul_docx`, `save_project_twin`, `check_project_sync`, `build_project_package_from_twin`, `propagate_project_changes`, `plan_project_team`. Поиск цели выполнен строго по имени инструмента. (Это видимость схемы на первом запросе, а не доля неудач LLM.)
+> **Примечание по Auto 70:** 6 пропусков с типом файла на `3c2200c` — `generate_iul_docx`, `save_project_twin`, `check_project_sync`, `build_project_package_from_twin`, `propagate_project_changes`, `plan_project_team`. Поиск цели выполнен строго по имени инструмента. (Это видимость схемы на первом запросе, а не доля неудач LLM.)
 
 ### Расширенные анти-подгоночные тесты и отрицательные контроли
 
-| ID | `9d8553d` | `064d468` (CAD) | `0d8da99` (Office) | Комментарий |
+| ID | `3c2200c` | `a63d35e` (CAD) | `8c263f1` (Office) | Комментарий |
 | --- | --- | --- | --- | --- |
 | `CAD-EXT-PIVOT-LINE` | PASS | **PASS** | PASS | Смещённый pivot `(15,-7)`, `+37°` |
 | `CAD-EXT-PIVOT-ARC` | FAIL | **PASS** | FAIL | Концы, середина и углы дуги при `(15,-7)`, `+37°` |
@@ -100,7 +100,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\independent\w1\r
 - Без флага: `PASS=6 FAIL=0`, код выхода `0`.
 - С `-SelfTestFail`: `PASS=6 FAIL=1`, `mandatory_failures=1`, код выхода `1`.
 
-### Проверка правки `9d8553d` (статусы выдачи и ledger)
+### Проверка правки `3c2200c` (статусы выдачи и ledger)
 
 Уровни проверки (строго разделены):
 - **Уровень L1 (видимость схемы Auto):** проверен на 70 запросах (`42/70` без расширения, `64/70` с расширением).
@@ -108,7 +108,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\independent\w1\r
 - **Уровень L3 (правильность файла):** проверена независимо через `ACadSharp`, `openpyxl`, `lxml` (ZIP/XML), `python-docx`, `pypdf`.
 - **Уровень L4 (статус выдачи / реплика чата):**
   - `AiTargetVerificationLedger` и `AiEditSelfVerificationGate` напрямую проверены на 7 сценариях (`DELIV-*`): **7/7 PASS** (`error_a_success_b` → `partial_result`, `stale_derived_after_upstream_change` → `error`, `stale_with_other_verified` → `partial_result`, `noop_mutation_no_verified` → `draft`, `gate_no_actual_edit_docx` → `error`, `empty_output_no_text` → `error`, `clarification_required` → `waiting`).
-  - **Найденный пробел в UI-интеграции `9d8553d` (`src/ui/AiChatSessionPane.cpp:13492-13533`):** `finishSingleToolCall` вызывает `recordVerification(..., passed=true)` на основании одного лишь условия `ok && exists && size > 0` (`verifiedChecks << "output_file_exists_sha256"`), без доменной проверки содержимого. При скрытой потере сущности или ложном `edited=true` (как `WORD-OMML-NOOP` и `Ellipse90` на `9d8553d`) UI-ledger пометил бы файл как `verified`.
+  - **Найденный пробел в UI-интеграции `3c2200c` (`src/ui/AiChatSessionPane.cpp:13492-13533`):** `finishSingleToolCall` вызывает `recordVerification(..., passed=true)` на основании одного лишь условия `ok && exists && size > 0` (`verifiedChecks << "output_file_exists_sha256"`), без доменной проверки содержимого. При скрытой потере сущности или ложном `edited=true` (как `WORD-OMML-NOOP` и `Ellipse90` на `3c2200c`) UI-ledger пометил бы файл как `verified`.
   - **Автономность агента в живом чате с LLM НЕ подтверждена** офлайн-тестами. План 12 заданий × 3 повтора сохранён в `tests/independent/w1/autonomy_tasks_12.json`.
 
 ## Новые дефекты вне охвата W1-CAD / W1-OFFICE (передать координатору)
@@ -120,7 +120,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\independent\w1\r
 
 ## Ошибка в проверяющем коде QA, выявленная и исправленная в ходе работы
 
-- Первичный вариант `CAD-EXT-OBLIQUE-CIRCLE` сравнивал `Circle.Center` как мировые координаты WCS, тогда как по спецификации DXF/DWG/ACadSharp центр `Circle`/`Arc` хранится в **OCS** относительно `Normal` (в отличие от `Ellipse.Center`, который в WCS). После добавления `ocs_to_wcs()` (`Arbitrary Axis Algorithm`) проверка `064d468` показала расхождение `0.0` (а на `9d8553d` и `0d8da99` сохранилось реальное искажение радиуса `12 → 0.56`).
+- Первичный вариант `CAD-EXT-OBLIQUE-CIRCLE` сравнивал `Circle.Center` как мировые координаты WCS, тогда как по спецификации DXF/DWG/ACadSharp центр `Circle`/`Arc` хранится в **OCS** относительно `Normal` (в отличие от `Ellipse.Center`, который в WCS). После добавления `ocs_to_wcs()` (`Arbitrary Axis Algorithm`) проверка `a63d35e` показала расхождение `0.0` (а на `3c2200c` и `8c263f1` сохранилось реальное искажение радиуса `12 → 0.56`).
 - В `XLS-EXT-QUOTED-SHEET-INSERT` добавлена нормализация `$` при проверке серии диаграммы (`'Main Sheet'!$A$1:$A$4`).
 - В `XLS-EXT-WILD-CACHE-XML` добавлен `edits=[A1=15]`, чтобы `recalculate_excel_formulas` выполнял реальную запись файла, а не dry-run.
 - В `run_w1_qa.ps1` вычисление полного пути `$pythonFull` вынесено выше ветки `-Mode NegativeControl`.
@@ -143,7 +143,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\independent\w1\r
 
 ## Следующий шаг
 
-1. Интегратору: после приёмки `feat/w1-cad` (`064d468`) и `feat/w1-office` (`0d8da99`) выполнить слияние во временном дереве и повторно прогнать `tools\independent\w1\run_w1_qa.ps1 -Mode All` на объединённой сборке. Ожидается исчезновение всех CAD- и Excel-`FAIL` одновременно.
+1. Интегратору: после приёмки `feat/w1-cad` (`a63d35e`) и `feat/w1-office` (`8c263f1`) выполнить слияние во временном дереве и повторно прогнать `tools\independent\w1\run_w1_qa.ps1 -Mode All` на объединённой сборке. Ожидается исчезновение всех CAD- и Excel-`FAIL` одновременно.
 2. Отдельно завести карточки на `PDF-EXT-OUTOFRANGE-SENTINEL`, `WORD-OMML-NOOP`, доменную верификацию в `AiChatSessionPane.cpp` и добавление `clip_mode` в `AiAgentToolSchemas.cpp`.
 3. После стабилизации `main` — выполнить живой прогон `tests/independent/w1/autonomy_tasks_12.json` (12 задач × 3 повтора) на согласованном бюджете и модели (`QA-02`).
 
@@ -170,7 +170,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\independent\w1\r
 
 ### 2. Усиленные обязательные проверки `WORD-OMML-NOOP` и PDF
 
-- `WORD-OMML-NOOP` (mandatory): теперь фиксирует `file_exists`, `disk_changed`, `xml_changed`, `ok`, `edited`, `no_effective_changes`, `replacements_applied`. На обеих ревизиях (`9a28e29`, `04f3250`): OMML `['NORMAL','MATHPLACE']` не изменён, `file_exists=True`, `disk_changed=True` (файл перезаписан/создан), но `ok=True`, `edited=True` при `no_effective_changes=True, replacements_applied=0`.
+- `WORD-OMML-NOOP` (mandatory): теперь фиксирует `file_exists`, `disk_changed`, `xml_changed`, `ok`, `edited`, `no_effective_changes`, `replacements_applied`. На обеих ревизиях (`d743756`, `c540a73`): OMML `['NORMAL','MATHPLACE']` не изменён, `file_exists=True`, `disk_changed=True` (файл перезаписан/создан), но `ok=True`, `edited=True` при `no_effective_changes=True, replacements_applied=0`.
 - `PDF-EXT-OUTOFRANGE-SENTINEL` (`"99"`, mandatory): на обеих ревизиях `sentinel_intact=False, refused=False, page_count=3, sizes=[[200,300],[220,320],[240,340]]`.
 - **`PDF-EXT-MIXED-RANGE-1-99-SENTINEL` (`"1,99"`, mandatory, новый):** на обеих ревизиях `sentinel_intact=False, refused=False, page_count=1, sizes=[[200,300]]` (недопустимая страница `99` молча отброшена, sentinel перезаписан).
 - **`PDF-EXT-CORRUPT-SECOND-SENTINEL` (валидный + повреждённый PDF, mandatory, новый):** на обеих ревизиях **`sentinel_intact=False, refused=True, page_count=None`** — **даже при отказе (`ok=false`) заранее существующий sentinel-файл был удалён с диска (`exists=False`)**.
@@ -181,7 +181,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\independent\w1\r
 - В `tests/independent/w1/qa_suite.py` добавлены:
   - независимый генератор минимальных бинарных стилей `PIAFILEVERSION_2.0` `.ctb`/`.stb` (`zlib` + `cp1252`);
   - стек графического состояния PDF (`q`/`Q`), композиция матриц `cm`, учёт `MediaBox`/`CropBox`/`Rotate`, цвета `RG`/`G`, толщины `w`, проверка отсутствия линии с `NOPLOT_TEST`, направления поворота `Rot_180` (`dx < 0`);
-  - проверки `strict: true` для `PlotType.View`, отсутствующего `.ctb` и `.stb` с проверкой **причины отказа** (`reason_ok=True`) и сохранности sentinel. *(Уточнение по логу `9a28e29`: фактическая причина отказа `Строгий режим печати: лист 'Model' (w2_strict_*.dwg) дал пустой вывод (0 объектов)` — т.к. `ModelSpace` в синтетических `w2_strict_*.dwg` пуст, strict-проверка сработала раньше листа `StrictTest`; для следующего прогона рекомендуется добавить геометрию в `ModelSpace` или явно передать `layouts`.)*
+  - проверки `strict: true` для `PlotType.View`, отсутствующего `.ctb` и `.stb` с проверкой **причины отказа** (`reason_ok=True`) и сохранности sentinel. *(Уточнение по логу `d743756`: фактическая причина отказа `Строгий режим печати: лист 'Model' (w2_strict_*.dwg) дал пустой вывод (0 объектов)` — т.к. `ModelSpace` в синтетических `w2_strict_*.dwg` пуст, strict-проверка сработала раньше листа `StrictTest`; для следующего прогона рекомендуется добавить геометрию в `ModelSpace` или явно передать `layouts`.)*
 - Добавлены 5 новых отрицательных контролей (`NEG-EXCEL-TILDE-WRONG-D5`, `NEG-PLOT-WRONG-LENGTH`, `NEG-PLOT-NOPLOT-LEAK`, `NEG-PLOT-WRONG-CTB-WIDTH`, `NEG-PLOT-MISSING-ROT180`). Всего `11/11 PASS` (`exit=0`), с `-SelfTestFail` → `FAIL=1` (`exit=1`).
 
 ### 4. Изоляция `dotnet` и разделение чистоты QA-ветки и целевой сборки
@@ -193,8 +193,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\independent\w1\r
 
 | Ревизия (чистый временный клон) | PASS | FAIL | REFUSAL | NO_OP | ERROR | INFRA | `TargetStatusUnchanged` | `w2_plot` | `XLS-MASKS-80` | `XLS-EXT-TILDE-PAIRED` | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | --- | ---: |
-| `9a28e29` (`feat/w2-plot`, включает `064d468`) | **253** | 20 | 13 | 16 | 0 | 0 | `True` | **12/12 PASS** (8 листов + 3 strict + count) | FAIL (ожидаемо: ветка без W1-OFFICE) | FAIL | 1 |
-| `04f3250` (`feat/w1-office`) | **223** | 49 | 12 | 18 | 0 | 0 | `True` | 4/12 (ожидаемо: ветка без W2-PLOT) | **80/80 PASS** | **12/12 PASS** | 1 |
+| `d743756` (`feat/w2-plot`, включает `a63d35e`) | **253** | 20 | 13 | 16 | 0 | 0 | `True` | **12/12 PASS** (8 листов + 3 strict + count) | FAIL (ожидаемо: ветка без W1-OFFICE) | FAIL | 1 |
+| `c540a73` (`feat/w1-office`) | **223** | 49 | 12 | 18 | 0 | 0 | `True` | 4/12 (ожидаемо: ветка без W2-PLOT) | **80/80 PASS** | **12/12 PASS** | 1 |
 
 Логи прогонов:
 - `C:\Temp\AiCoreQANext_res_w2_plot_9a28e29_v2\results.json` (`AiCore.dll SHA256=132E72FFFA2845C7`, `AiDwgCore.exe SHA256=0D5CD20933B1CA22`)

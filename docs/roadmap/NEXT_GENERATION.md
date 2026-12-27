@@ -45,7 +45,7 @@
 | `UI01` | Главный экран `AiEngineer` только для работы с агентом | — | Готово | `app/AiStandaloneMainWindow.*`, `app/AiWorkspaceExplorer.*`, `src/ui/AiChatDockWidget.*` |
 | `UI02` | Контекстный просмотр артефактов из карточек чата | `UI01` | Готово | `src/ui/AiChatSessionPane.*`, `src/ui/AiTranscriptRenderer.*`, `src/ui/AiOfficeStudioWidget.cpp` |
 | `UI03` | Полировка UX подписок CLI (автопоиск, кэш моделей, вход) | — | Готово | `src/core/AiCliSubscriptionBackend.*`, `src/core/AiLlmClient.cpp`, `src/ui/AiSettingsDialog.cpp` |
-| `UI04` | Визуальное сравнение PNG-рендеров в Инспекторе + 3D/Twin интеграция в GUI (`UI04-3D-TWIN`) | `BENCH03` | **Готово (`main`, `15cd1ae`)** | `src/ui/AiEvalDialog.*`, `src/ui/AiIfc3dViewerWidget.*` |
+| `UI04` | Визуальное сравнение PNG-рендеров в Инспекторе + 3D/Twin интеграция в GUI (`UI04-3D-TWIN`) | `BENCH03` | **Готово (`main`, `917bf06`)** | `src/ui/AiEvalDialog.*`, `src/ui/AiIfc3dViewerWidget.*` |
 
 ### `UI01` · Очистка главного окна `AiEngineer` (Agent-First)
 - **Проблема:** сейчас в центре окна `AiStandaloneMainWindow` закреплены 5 вкладок (`Чат`, `Ведомость изменений`, `Аудит безопасности`, `База знаний`, `Office-студия`), из-за чего интерфейс перегружен ручными инструментами вместо агентного взаимодействия.
@@ -101,11 +101,11 @@
 
 | ID | Карточка | Зависимости | Статус | Модули |
 |---|---|---|---|---|
-| `GLOB01` | Слоёный системный промпт (`Core + Standard + Host`) | — | **Готово (`main`, `9f70259`)** | `src/core/AiDomainGuide.*`, `src/core/AiHostBridge.*`, `src/ui/AiChatSessionPane.cpp` |
-| `GLOB02` | Фильтрация инструментов по активному стандарту/хосту + де-VProjectизация | `GLOB01` | **Готово (`main`, `9f70259`)** | `src/core/AiAgentService.*`, `src/core/AiAgentToolSchemas.cpp`, `src/core/AiDwgEngine.cpp` |
-| `GLOB03` | Зарубежные рамки, штампы и размеры в `dwg_core` (**ISO / ASME / Imperial**) | `INT01`, `INT05` | **Готово (`main`, `9f70259`)** | `dwg_core/Core/DrawingStandardProfile.cs`, `GostStandards.cs`, `DwgBuilder.cs`, `DwgRenderer.cs` |
-| `GLOB04` | Нейтральный аудит и скоринг DWG под ISO / ASME / Universal | `GLOB03` | **Готово (`main`, `9f70259`)** | `dwg_core/Audit/DwgAuditor.cs`, `DwgDeepAuditor.cs`, `DrawingQualityScorer.cs` |
-| `GLOB05` | Чистая интеграция `VProject` поверх общего `AiCore` (промпт, ИБ, инструменты) | `GLOB01–GLOB02` | **Готово (`main`, `9f70259`)** | `docs/HOST_INTEGRATION_C01.md`, `AiHostBridge.h`, внешний адаптер `VProject` |
+| `GLOB01` | Слоёный системный промпт (`Core + Standard + Host`) | — | **Готово (`main`, `75ab535`)** | `src/core/AiDomainGuide.*`, `src/core/AiHostBridge.*`, `src/ui/AiChatSessionPane.cpp` |
+| `GLOB02` | Фильтрация инструментов по активному стандарту/хосту + де-VProjectизация | `GLOB01` | **Готово (`main`, `75ab535`)** | `src/core/AiAgentService.*`, `src/core/AiAgentToolSchemas.cpp`, `src/core/AiDwgEngine.cpp` |
+| `GLOB03` | Зарубежные рамки, штампы и размеры в `dwg_core` (**ISO / ASME / Imperial**) | `INT01`, `INT05` | **Готово (`main`, `75ab535`)** | `dwg_core/Core/DrawingStandardProfile.cs`, `GostStandards.cs`, `DwgBuilder.cs`, `DwgRenderer.cs` |
+| `GLOB04` | Нейтральный аудит и скоринг DWG под ISO / ASME / Universal | `GLOB03` | **Готово (`main`, `75ab535`)** | `dwg_core/Audit/DwgAuditor.cs`, `DwgDeepAuditor.cs`, `DrawingQualityScorer.cs` |
+| `GLOB05` | Чистая интеграция `VProject` поверх общего `AiCore` (промпт, ИБ, инструменты) | `GLOB01–GLOB02` | **Готово (`main`, `75ab535`)** | `docs/HOST_INTEGRATION_C01.md`, `AiHostBridge.h`, внешний адаптер `VProject` |
 
 ### `GLOB01` · Модульный системный промпт
 - Разделить системный промпт на 3 независимых слоя:
@@ -133,10 +133,10 @@
 
 | ID | Карточка | Зависимости | Статус | Модули |
 |---|---|---|---|---|
-| `BENCH01` | Сложный многовидовой машиностроительный / сборочный DWG-бенчмарк | — | **Готово (`main`, `3a13618`)** | `src/core/AiEvalEngine.cpp`, `tests/tst_AiCore.cpp` |
-| `BENCH02` | Сложный многолистовой бенчмарк хирургической правки DWG | — | **Готово (`main`, `3a13618`)** | `src/core/AiEvalEngine.cpp`, `tests/tst_AiCore.cpp` |
-| `BENCH03` | Пресет `cad_hard` в `AiEvalEngine` и UI Диагностики | `BENCH01–BENCH02` | **Готово (`main`, `3a13618`)** | `src/core/AiEvalEngine.cpp`, `src/ui/AiEvalDialog.cpp` |
-| `BENCH04` | Трейс-анализ моделей (Codex / Claude / Gemini) и оптимизация схем/движка | `BENCH03` | **Готово (`main`, `0ea3dad`)** | `AiAgentToolSchemas.cpp`, `AiDwgEngine.cpp`, `dwg_core/*` |
+| `BENCH01` | Сложный многовидовой машиностроительный / сборочный DWG-бенчмарк | — | **Готово (`main`, `185ad75`)** | `src/core/AiEvalEngine.cpp`, `tests/tst_AiCore.cpp` |
+| `BENCH02` | Сложный многолистовой бенчмарк хирургической правки DWG | — | **Готово (`main`, `185ad75`)** | `src/core/AiEvalEngine.cpp`, `tests/tst_AiCore.cpp` |
+| `BENCH03` | Пресет `cad_hard` в `AiEvalEngine` и UI Диагностики | `BENCH01–BENCH02` | **Готово (`main`, `185ad75`)** | `src/core/AiEvalEngine.cpp`, `src/ui/AiEvalDialog.cpp` |
+| `BENCH04` | Трейс-анализ моделей (Codex / Claude / Gemini) и оптимизация схем/движка | `BENCH03` | **Готово (`main`, `e16530a`)** | `AiAgentToolSchemas.cpp`, `AiDwgEngine.cpp`, `dwg_core/*` |
 
 ### `BENCH01` · Сложный кейс построения чертежа (`dwg_complex_assembly_multiview`)
 - **Задача:** вместо простого контура «ножа» — построение комплексного инженерного узла/детали (главный вид + вид сбоку/разрез + выносной узел с допуском посадки, резьбовыми отверстиями/фасками, цепочками параллельных размеров, техническими требованиями, таблицей спецификации и основной надписью).
