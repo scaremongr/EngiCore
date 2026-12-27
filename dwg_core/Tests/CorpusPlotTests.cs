@@ -409,6 +409,38 @@ namespace AiDwgCore.Tests
                 FormattableString.Invariant($"Corpus hatch: built ANSI31 x10 +45 has angle {built.Angle * 180 / Math.PI} and pitch {pitch}"));
         }
 
+        internal static void CheckWidePolylines(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_wide")).FullName;
+            var doc = new CadDocument(ACadVersion.AC1032);
+            // Small units in a block enlarged 100 times: an arrow head 10 x 4 and an angle 2 wide.
+            var blk = new BlockRecord("WIDE");
+            doc.BlockRecords.Add(blk);
+            var arrow = new LwPolyline();
+            arrow.Vertices.Add(new LwPolyline.Vertex(new XY(0.1, 0.1)) { StartWidth = 0.04, EndWidth = 0 });
+            arrow.Vertices.Add(new LwPolyline.Vertex(new XY(0.2, 0.1)));
+            var angle = new LwPolyline { ConstantWidth = 0.02 };
+            foreach (var p in new[] { new XY(0.2, 0.2), new XY(0.4, 0.2), new XY(0.4, 0.4) }) angle.Vertices.Add(new LwPolyline.Vertex(p));
+            blk.Entities.Add(arrow);
+            blk.Entities.Add(angle);
+            doc.ModelSpace.Entities.Add(new Insert(blk) { XScale = 100, YScale = 100, ZScale = 100 });
+
+            var old = new Polyline2D { StartWidth = 3, EndWidth = 3, Flags = PolylineFlags.SplineFit };
+            old.Vertices.Add(new Vertex2D { Location = new XYZ(50, 90, 0), Flags = VertexFlags.SplineFrameControlPoint });
+            old.Vertices.Add(new Vertex2D { Location = new XYZ(50, 60, 0), Flags = VertexFlags.SplineVertexFromSplineFitting });
+            old.Vertices.Add(new Vertex2D { Location = new XYZ(80, 60, 0), Flags = VertexFlags.SplineVertexFromSplineFitting });
+            doc.ModelSpace.Entities.Add(old);
+
+            var view = Box2D.Empty;
+            view.Include(new XY(0, 0));
+            view.Include(new XY(100, 100));
+            var s = DrawModel(doc, dir, view, out _);
+            check(HasSeg(s, 10, 12, 20, 10) && HasSeg(s, 20, 10, 10, 8), "Corpus wide polyline: arrow head is not a triangle: " + Show(s));
+            bool Corner(double x, double y) => s.Any(q => Math.Abs(q.X1 - x) < 0.05 && Math.Abs(q.Y1 - y) < 0.05);
+            check(HasSeg(s, 20, 21, 40, 21) && Corner(41, 19), "Corpus wide polyline: width or outer corner lost: " + Show(s));
+            check(HasSeg(s, 50, 61.5, 80, 61.5) && s.All(q => q.Y0 < 65 && q.Y1 < 65), "Corpus wide polyline: old polyline: " + Show(s));
+        }
+
         internal static void CheckPdfComparer(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_compare")).FullName;

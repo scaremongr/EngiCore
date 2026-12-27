@@ -2726,54 +2726,24 @@ namespace AiDwgCore
                 DrawStrokedCurve(pts, false, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
                 drawn++;
             }
-            else if (ent is LwPolyline lwp && lwp.Vertices != null && lwp.Vertices.Count >= 2)
+            else if (ent is LwPolyline || ent is Polyline2D)
             {
-                bool hasThickWidth = lwp.ConstantWidth * scaleApprox > 0.05 ||
-                                     lwp.Vertices.Any(v => (v.StartWidth > 0.05 || v.EndWidth > 0.05));
-
-                if (hasThickWidth && dashWorld == null && !ComplexLinetypeRenderer.IsComplex(stroke.LineType))
-                {
-                    DrawVariableWidthLwPolyline(lwp, canvas, xf, col, lwMm);
-                }
-                else
-                {
-                    var sampled = GeometryMath2D.SampleLwPolyline(lwp, 16);
-                    var worldPts = new List<XY>(sampled.Count);
-                    for (int i = 0; i < sampled.Count; i++)
-                        worldPts.Add(xf.Apply(sampled[i]));
-                    // Note: SampleLwPolyline already closes back to first vertex when IsClosed
-                    DrawStrokedCurve(worldPts, false, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
-                }
-                drawn++;
-            }
-            else if (ent is Polyline2D p2 && p2.Vertices != null)
-            {
-                var verts = p2.Vertices.ToList();
+                var verts = PolylineVertices(ent, out bool closed);
                 if (verts.Count >= 2)
                 {
-                    var worldPts = new List<XY>(verts.Count * 2);
-                    int n = verts.Count;
-                    int segs = p2.IsClosed ? n : n - 1;
-                    worldPts.Add(xf.Apply(verts[0].Location.X, verts[0].Location.Y));
-                    for (int i = 0; i < segs; i++)
+                    double widest = verts.Max(v => Math.Max(v.StartWidth, v.EndWidth)) * scaleApprox / canvas.UnitsPerMm;
+                    if (widest > Math.Max(lwMm, 0.05) && !ComplexLinetypeRenderer.IsComplex(stroke.LineType))
+                        DrawWidePolyline(verts, closed, canvas, xf, col, lwMm, dashWorld);
+                    else
                     {
-                        var v1 = verts[i];
-                        var v2 = verts[(i + 1) % n];
-                        if (Math.Abs(v1.Bulge) > 1e-6)
+                        var worldPts = new List<XY>(verts.Count * 2) { xf.Apply(verts[0].P) };
+                        for (int i = 0; i < (closed ? verts.Count : verts.Count - 1); i++)
                         {
-                            var sub = GeometryMath2D.SampleBulgeSegment(
-                                new XY(v1.Location.X, v1.Location.Y),
-                                new XY(v2.Location.X, v2.Location.Y),
-                                v1.Bulge, 14);
-                            for (int k = 1; k < sub.Count; k++)
-                                worldPts.Add(xf.Apply(sub[k]));
+                            var sub = BulgePoints(verts[i], verts[(i + 1) % verts.Count], 16);
+                            for (int k = 1; k < sub.Count; k++) worldPts.Add(xf.Apply(sub[k]));
                         }
-                        else
-                        {
-                            worldPts.Add(xf.Apply(v2.Location.X, v2.Location.Y));
-                        }
+                        DrawStrokedCurve(worldPts, false, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
                     }
-                    DrawStrokedCurve(worldPts, false, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
                     drawn++;
                 }
             }
@@ -3402,52 +3372,130 @@ namespace AiDwgCore
             }
         }
 
-        private static void DrawVariableWidthLwPolyline(LwPolyline lwp, ICanvas2D canvas, Xform2D xf, RgbColor col, double fallbackLwMm)
+        private struct WideVertex
         {
-            int n = lwp.Vertices.Count;
-            int segs = lwp.IsClosed ? n : n - 1;
-            for (int i = 0; i < segs; i++)
+            public XY P;
+            public double Bulge, StartWidth, EndWidth;
+        }
+
+        /// <summary>Vertices that form the curve, with their own widths or the common one when none is set.</summary>
+        private static List<WideVertex> PolylineVertices(Entity ent, out bool closed)
+        {
+            List<WideVertex> res;
+            double w0, w1;
+            if (ent is LwPolyline lwp)
             {
-                var v1 = lwp.Vertices[i];
-                var v2 = lwp.Vertices[(i + 1) % n];
-                double w1 = (v1.StartWidth > 1e-6 ? v1.StartWidth : lwp.ConstantWidth);
-                double w2 = (v1.EndWidth > 1e-6 ? v1.EndWidth : (v1.StartWidth > 1e-6 ? v1.StartWidth : lwp.ConstantWidth));
-
-                var subPts = Math.Abs(v1.Bulge) > 1e-7
-                    ? GeometryMath2D.SampleBulgeSegment(v1.Location, v2.Location, v1.Bulge, 12)
-                    : new List<XY> { v1.Location, v2.Location };
-
-                if (w1 <= 1e-6 && w2 <= 1e-6)
+                closed = lwp.IsClosed;
+                w0 = w1 = lwp.ConstantWidth;
+                res = lwp.Vertices.Select(v => new WideVertex { P = v.Location, Bulge = v.Bulge, StartWidth = v.StartWidth, EndWidth = v.EndWidth }).ToList();
+            }
+            else
+            {
+                var p2 = (Polyline2D)ent;
+                closed = p2.IsClosed;
+                w0 = p2.StartWidth;
+                w1 = p2.EndWidth;
+                // The control frame of a splined polyline is stored among the vertices but is not part of the curve.
+                res = p2.Vertices.Where(v => (v.Flags & VertexFlags.SplineFrameControlPoint) == 0)
+                    .Select(v => new WideVertex { P = new XY(v.Location.X, v.Location.Y), Bulge = v.Bulge, StartWidth = v.StartWidth, EndWidth = v.EndWidth }).ToList();
+            }
+            if (res.All(v => v.StartWidth <= 0 && v.EndWidth <= 0))
+                for (int i = 0; i < res.Count; i++)
                 {
-                    canvas.DrawPolyline(subPts.Select(p => xf.Apply(p)).ToList(), false, col, fallbackLwMm);
+                    var v = res[i];
+                    v.StartWidth = w0;
+                    v.EndWidth = w1;
+                    res[i] = v;
+                }
+            return res;
+        }
+
+        private static List<XY> BulgePoints(WideVertex a, WideVertex b, int segments) => Math.Abs(a.Bulge) > 1e-7
+            ? GeometryMath2D.SampleBulgeSegment(a.P, b.P, a.Bulge, segments)
+            : new List<XY> { a.P, b.P };
+
+        private static void DrawWidePolyline(List<WideVertex> verts, bool closed, ICanvas2D canvas, Xform2D xf, RgbColor col, double penMm, double[] dashWorld)
+        {
+            // Straight pieces with half widths at both ends; Joined marks a piece that continues the previous one.
+            var pieces = new List<(XY A, XY B, double Ha, double Hb, bool Joined)>();
+            double[] dash = dashWorld != null && dashWorld.Length >= 2 && dashWorld.Sum() > 1e-9
+                ? dashWorld.Select(d => d / Math.Max(1e-12, xf.ScaleApprox)).ToArray() : null;
+            int di = 0;
+            double left = dash != null ? dash[0] : 0;
+            bool joined = false;
+            for (int i = 0; i < (closed ? verts.Count : verts.Count - 1); i++)
+            {
+                var v = verts[i];
+                var pts = BulgePoints(v, verts[(i + 1) % verts.Count], 24);
+                for (int k = 0; k + 1 < pts.Count; k++)
+                {
+                    XY a = pts[k], b = pts[k + 1];
+                    double len = Math.Sqrt((b.X - a.X) * (b.X - a.X) + (b.Y - a.Y) * (b.Y - a.Y));
+                    if (len < 1e-12) continue;
+                    double Half(double t) => (v.StartWidth + (v.EndWidth - v.StartWidth) * (k + t) / (pts.Count - 1)) / 2;
+                    XY At(double t) => new XY(a.X + (b.X - a.X) * t, a.Y + (b.Y - a.Y) * t);
+                    if (dash == null || len / dash.Sum() > 20000)
+                    {
+                        pieces.Add((a, b, Half(0), Half(1), joined));
+                        joined = true;
+                        continue;
+                    }
+                    for (double at = 0; at < len;)
+                    {
+                        double step = Math.Min(left, len - at);
+                        if (di % 2 == 0 && step > 0)
+                        {
+                            pieces.Add((At(at / len), At((at + step) / len), Half(at / len), Half((at + step) / len), joined));
+                            joined = true;
+                        }
+                        at += step;
+                        left -= step;
+                        while (left <= 1e-12)
+                        {
+                            di = (di + 1) % dash.Length;
+                            left += dash[di];
+                            joined = false;
+                        }
+                    }
+                }
+            }
+
+            for (int i = 0; i < pieces.Count; i++)
+            {
+                var (a, b, ha, hb, isJoined) = pieces[i];
+                if (ha <= 0 && hb <= 0)
+                {
+                    canvas.DrawPolyline(new[] { xf.Apply(a), xf.Apply(b) }, false, col, penMm);
                     continue;
                 }
-
-                for (int k = 0; k < subPts.Count - 1; k++)
+                XY n = Normal(a, b);
+                canvas.FillPolygon(new List<XY>
                 {
-                    var pA = subPts[k];
-                    var pB = subPts[k + 1];
-                    double dx = pB.X - pA.X;
-                    double dy = pB.Y - pA.Y;
-                    double len = Math.Sqrt(dx * dx + dy * dy);
-                    if (len < 1e-8) continue;
+                    xf.Apply(a.X + n.X * ha, a.Y + n.Y * ha), xf.Apply(b.X + n.X * hb, b.Y + n.Y * hb),
+                    xf.Apply(b.X - n.X * hb, b.Y - n.Y * hb), xf.Apply(a.X - n.X * ha, a.Y - n.Y * ha)
+                }, null, col);
 
-                    double tA = (double)k / (subPts.Count - 1);
-                    double tB = (double)(k + 1) / (subPts.Count - 1);
-                    double hwA = (w1 + (w2 - w1) * tA) * 0.5;
-                    double hwB = (w1 + (w2 - w1) * tB) * 0.5;
-                    double nx = -dy / len;
-                    double ny = dx / len;
+                // Fill the notch on the outer side of the corner up to the mitre point.
+                bool wrap = i == 0 && closed && dash == null;
+                if (!isJoined && !wrap) continue;
+                var prev = pieces[wrap ? pieces.Count - 1 : i - 1];
+                double h = Math.Min(ha, prev.Hb);
+                if (h <= 0) continue;
+                XY m = Normal(prev.A, prev.B);
+                double cross = m.X * n.Y - m.Y * n.X, dot = m.X * n.X + m.Y * n.Y;
+                if (Math.Abs(cross) < 1e-6) continue;
+                double side = cross > 0 ? -h : h;
+                var fan = new List<XY> { xf.Apply(a), xf.Apply(a.X + m.X * side, a.Y + m.Y * side) };
+                if (dot > -0.87)
+                    fan.Add(xf.Apply(a.X + (m.X + n.X) / (1 + dot) * side, a.Y + (m.Y + n.Y) / (1 + dot) * side));
+                fan.Add(xf.Apply(a.X + n.X * side, a.Y + n.Y * side));
+                canvas.FillPolygon(fan, null, col);
+            }
 
-                    var quad = new List<XY>
-                    {
-                        xf.Apply(pA.X + nx * hwA, pA.Y + ny * hwA),
-                        xf.Apply(pB.X + nx * hwB, pB.Y + ny * hwB),
-                        xf.Apply(pB.X - nx * hwB, pB.Y - ny * hwB),
-                        xf.Apply(pA.X - nx * hwA, pA.Y - ny * hwA)
-                    };
-                    canvas.FillPolygon(quad, null, col);
-                }
+            XY Normal(XY a, XY b)
+            {
+                double dx = b.X - a.X, dy = b.Y - a.Y, len = Math.Max(1e-300, Math.Sqrt(dx * dx + dy * dy));
+                return new XY(-dy / len, dx / len);
             }
         }
 

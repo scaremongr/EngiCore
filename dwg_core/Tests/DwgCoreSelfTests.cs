@@ -82,6 +82,8 @@ namespace AiDwgCore.Tests
             passed.Add("corpus_psltscale_svg_rotation");
             CorpusPlotTests.CheckHatchPatterns(dir, Assert);
             passed.Add("corpus_hatch_patterns");
+            CorpusPlotTests.CheckWidePolylines(dir, Assert);
+            passed.Add("corpus_wide_polylines");
             CorpusPlotTests.CheckPdfComparer(dir, Assert);
             passed.Add("corpus_pdf_comparer");
             CorpusPlotTests.CheckAttributesAndLayouts(dir, Assert);
