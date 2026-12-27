@@ -1,5 +1,9 @@
 #include "engineering/AiMaterialCatalog.h"
 
+#include "engineering/AiCalcInputReader.h"
+#include "intl/AiUnitCatalog.h"
+
+#include <QJsonArray>
 #include <QJsonValue>
 #include <QRegularExpression>
 
@@ -14,14 +18,64 @@ struct MaterialEntry
     QStringList aliases;
 };
 
+// Lower case, ё -> е, and one code for letters that look the same: "Cт3" typed with a Latin C is Ст3.
+QString foldLetters(const QString &raw)
+{
+    QString s = raw.toLower();
+    s.replace(QChar(0x0451), QChar(0x0435));
+    static const QString cyrillic = QStringLiteral("авекмнорстух");
+    static const QString latin = QStringLiteral("abekmhopctyx");
+    for (QChar &c : s) {
+        const int i = cyrillic.indexOf(c);
+        if (i >= 0) c = latin.at(i);
+    }
+    return s;
+}
+
 QString normalizeKey(const QString &raw)
 {
-    QString s = raw.trimmed().toLower();
+    QString s = foldLetters(raw.trimmed());
     // Unify whitespace, hyphens, underscores, slashes
     s.replace(QRegularExpression(QStringLiteral("[\\s_\\-/.,]+")), QStringLiteral(""));
-    // Unify Cyrillic ё -> е
-    s.replace(QChar(0x0451), QChar(0x0435));
     return s;
+}
+
+QStringList normalizedWords(const QString &text)
+{
+    static const QRegularExpression separators(QStringLiteral("[\\s,;:()\\[\\]\"«»/\\-_]+"));
+    QStringList words;
+    for (const QString &word : text.split(separators, Qt::SkipEmptyParts)) {
+        const QString n = normalizeKey(word);
+        if (!n.isEmpty()) words.append(n);
+    }
+    return words;
+}
+
+// Inflected forms and adjectives of generic material names: "стальной", "бетона", "алюминиевый".
+// Whole words only: "керамзитобетон", "стекловата" and "оргстекло" are other materials.
+QString genericMaterialId(const QString &word)
+{
+    static const QList<QPair<QRegularExpression, QString>> stems = []() {
+        QList<QPair<QRegularExpression, QString>> list;
+        const auto add = [&](const char16_t *pattern, const char *id) {
+            list.append({QRegularExpression(QStringLiteral("^(?:%1)$").arg(foldLetters(QString::fromUtf16(pattern)))), QLatin1String(id)});
+        };
+        add(u"стал(?:ь|и|ью)|стальн.{2,3}|арматур(?:а|ы|ой)|арматурн.{2,3}", "steel_st3");
+        add(u"нержавеющ.{2,3}", "steel_12x18n10t");
+        add(u"алюмини(?:й|я|ем)|алюминиев.{2,3}", "al_6061_t6");
+        add(u"мед(?:ь|и|ью)|медн.{2,3}", "copper_m1");
+        add(u"латун(?:ь|и|ью)|латунн.{2,3}", "brass_l63");
+        add(u"титан(?:а|ом)?|титанов.{2,3}", "titanium_vt6");
+        add(u"чугун(?:а|ом)?|чугунн.{2,3}", "cast_iron_sch20");
+        add(u"(?:железо)?бетон(?:а|ом)?|(?:железо)?бетонн.{2,3}", "concrete_b25");
+        add(u"кирпич(?:а|ом|и|ей)?|кирпичн.{2,3}", "brick_ceramic");
+        add(u"древесин(?:а|ы|ой)|деревянн.{2,3}|сосн(?:а|ы|ой)|соснов.{2,3}", "wood_pine");
+        add(u"стекл(?:о|а|ом)|стеклянн.{2,3}", "glass_float");
+        return list;
+    }();
+    for (const auto &stem : stems)
+        if (stem.first.match(word).hasMatch()) return stem.second;
+    return {};
 }
 
 const QList<MaterialEntry> &catalogEntries()
@@ -85,7 +139,7 @@ const QList<MaterialEntry> &catalogEntries()
         add(QStringLiteral("steel_12x18n10t"), QStringLiteral("12Х18Н10Т"), QStringLiteral("stainless_steel"),
             QStringLiteral("ГОСТ 5632-2014"), 7920.0, 198.0, 205.0, 15.0, 0.30, QStringLiteral("#B9C6D4"),
             {QStringLiteral("12Х18Н10Т"), QStringLiteral("12X18H10T"), QStringLiteral("12Kh18N10T"),
-             QStringLiteral("AISI 321"), QStringLiteral("Нержавейка"), QStringLiteral("Нержавеющая сталь")});
+             QStringLiteral("AISI 321"), QStringLiteral("SS321"), QStringLiteral("Нержавейка"), QStringLiteral("Нержавеющая сталь")});
 
         add(QStringLiteral("aisi_304"), QStringLiteral("AISI 304"), QStringLiteral("stainless_steel"),
             QStringLiteral("ASTM A240 / 08Х18Н10"), 7900.0, 193.0, 215.0, 16.2, 0.29, QStringLiteral("#C2CFD9"),
@@ -169,7 +223,7 @@ const QList<MaterialEntry> &catalogEntries()
         add(QStringLiteral("aac_d500"), QStringLiteral("Газобетон D500"), QStringLiteral("masonry"),
             QStringLiteral("ГОСТ 31360-2007"), 500.0, 2.1, 2.5, 0.12, 0.20, QStringLiteral("#E2E0D8"),
             {QStringLiteral("Газобетон"), QStringLiteral("Газобетон D500"), QStringLiteral("D500"),
-             QStringLiteral("D400"), QStringLiteral("AAC"), QStringLiteral("Aerated Concrete"), QStringLiteral("Пенобетон")});
+             QStringLiteral("AAC"), QStringLiteral("Aerated Concrete"), QStringLiteral("Пенобетон")});
 
         add(QStringLiteral("brick_ceramic"), QStringLiteral("Кирпич керамический"), QStringLiteral("masonry"),
             QStringLiteral("ГОСТ 530-2012"), 1800.0, 4.0, 12.5, 0.56, 0.22, QStringLiteral("#B85D43"),
@@ -191,6 +245,11 @@ const QList<MaterialEntry> &catalogEntries()
              QStringLiteral("Утеплитель"), QStringLiteral("Mineral Wool"), QStringLiteral("Rockwool"), QStringLiteral("Insulation")});
 
         // --- Engineering Polymers / Plastics ---
+        add(QStringLiteral("polymer_pmma"), QStringLiteral("Оргстекло (ПММА)"), QStringLiteral("polymer"),
+            QStringLiteral("ГОСТ 17622-72"), 1190.0, 3.0, 70.0, 0.19, 0.37, QStringLiteral("#D6EAF2"),
+            {QStringLiteral("Оргстекло"), QStringLiteral("Органическое стекло"), QStringLiteral("ПММА"), QStringLiteral("PMMA"),
+             QStringLiteral("Акрил"), QStringLiteral("Acrylic"), QStringLiteral("Acrylic Glass"), QStringLiteral("Plexiglas")});
+
         add(QStringLiteral("polymer_abs"), QStringLiteral("ABS"), QStringLiteral("polymer"),
             QStringLiteral("ISO 2580"), 1050.0, 2.3, 42.0, 0.17, 0.35, QStringLiteral("#4A5568"),
             {QStringLiteral("ABS"), QStringLiteral("АБС"), QStringLiteral("ABS Plastic"), QStringLiteral("Пластик ABS")});
@@ -214,35 +273,80 @@ const QList<MaterialEntry> &catalogEntries()
     return entries;
 }
 
-double readPositiveNumber(const QJsonObject &obj, const QStringList &keys, bool *foundOut = nullptr)
+const MaterialEntry *entryById(const QString &id)
 {
-    if (foundOut) *foundOut = false;
-    for (const QString &k : keys) {
-        if (!obj.contains(k)) continue;
-        const QJsonValue v = obj.value(k);
-        if (v.isDouble()) {
-            const double d = v.toDouble(0.0);
-            if (std::isfinite(d) && d > 0.0) {
-                if (foundOut) *foundOut = true;
-                return d;
-            }
-        } else if (v.isString()) {
-            bool ok = false;
-            const double d = v.toString().trimmed().replace(QLatin1Char(','), QLatin1Char('.')).toDouble(&ok);
-            if (ok && std::isfinite(d) && d > 0.0) {
-                if (foundOut) *foundOut = true;
-                return d;
+    for (const MaterialEntry &e : catalogEntries())
+        if (e.spec.id == id) return &e;
+    return nullptr;
+}
+
+QString kgPerM3(double density) { return QString::number(density, 'g', 5) + QStringLiteral(" кг/м3"); }
+
+// Cellular and lightweight concretes are named by their density: D400 is 400 kg/m3 (GOST 31360, GOST 25820).
+double densityGrade(const QStringList &words)
+{
+    static const QRegularExpression grade(QStringLiteral("^[dд](\\d{3,4})$"));
+    static const QRegularExpression light(QStringLiteral("^(?:%1|aac)").arg(normalizeKey(QStringLiteral("газобетон|пенобетон|газосиликат|ячеист|керамзитобетон|полистиролбетон|газоблок|пеноблок"))));
+    double density = 0.0;
+    bool lightConcrete = words.size() == 1;
+    for (const QString &word : words) {
+        const QRegularExpressionMatch m = grade.match(word);
+        if (m.hasMatch()) density = m.captured(1).toDouble();
+        if (light.match(word).hasMatch()) lightConcrete = true;
+    }
+    return lightConcrete && density >= 100.0 && density <= 2000.0 ? density : 0.0;
+}
+
+struct WordMatch
+{
+    const MaterialEntry *entry = nullptr;
+    int first = 0;
+    int count = 0;
+    int length = 0;
+};
+
+// Longest alias made of whole consecutive words of the text. Aliases of digits only ("45", "304") and of one or two
+// characters are too weak inside a longer text, and "D16" there is usually a diameter.
+QList<WordMatch> matchWords(const QStringList &words)
+{
+    static const QRegularExpression digitsOnly(QStringLiteral("^\\d+$"));
+    QList<WordMatch> matches;
+    for (int first = 0; first < words.size(); ++first) {
+        QString joined;
+        for (int count = 1; count <= 4 && first + count <= words.size(); ++count) {
+            joined += words.at(first + count - 1);
+            if (joined.size() < 3 || joined == QLatin1String("d16") || digitsOnly.match(joined).hasMatch()) continue;
+            for (const MaterialEntry &e : catalogEntries()) {
+                for (const QString &alias : e.aliases)
+                    if (normalizeKey(alias) == joined) matches.append({&e, first, count, int(joined.size())});
             }
         }
+        const QString id = genericMaterialId(words.at(first));
+        if (!id.isEmpty()) matches.append({entryById(id), first, 1, 3});
     }
-    return 0.0;
+    std::stable_sort(matches.begin(), matches.end(), [](const WordMatch &a, const WordMatch &b) { return a.length > b.length; });
+    return matches;
+}
+
+// Digits in the words that the match did not use are a grade the catalogue does not know, unless they belong to a standard.
+QString unmatchedGrade(const QStringList &words, const WordMatch &match)
+{
+    static const QRegularExpression standard(QStringLiteral("^(?:%1|din|en|iso|astm|jis)").arg(normalizeKey(QStringLiteral("гост|ту|сто|ост"))));
+    static const QRegularExpression concreteClass(QStringLiteral("^[wf]\\d+$"));
+    static const QRegularExpression digit(QStringLiteral("\\d"));
+    for (int i = 0; i < words.size(); ++i) {
+        if (standard.match(words.at(i)).hasMatch()) break;
+        if (i >= match.first && i < match.first + match.count) continue;
+        if (digit.match(words.at(i)).hasMatch() && !concreteClass.match(words.at(i)).hasMatch()) return words.at(i);
+    }
+    return {};
 }
 
 } // namespace
 
 QJsonObject AiMaterialSpec::toJson() const
 {
-    return QJsonObject{
+    QJsonObject json{
         {QStringLiteral("id"), id},
         {QStringLiteral("name"), displayName},
         {QStringLiteral("category"), category},
@@ -255,6 +359,8 @@ QJsonObject AiMaterialSpec::toJson() const
         {QStringLiteral("is_custom"), isCustom},
         {QStringLiteral("resolved_from_catalog"), resolvedFromCatalog}
     };
+    if (!warnings.isEmpty()) json.insert(QStringLiteral("warnings"), QJsonArray::fromStringList(warnings));
+    return json;
 }
 
 QList<AiMaterialSpec> AiMaterialCatalog::allMaterials()
@@ -271,45 +377,60 @@ QList<AiMaterialSpec> AiMaterialCatalog::allMaterials()
 bool AiMaterialCatalog::lookup(const QString &nameOrAlias, AiMaterialSpec &out)
 {
     const QString needle = normalizeKey(nameOrAlias);
+    const QString asked = nameOrAlias.trimmed();
     const auto &entries = catalogEntries();
     if (!needle.isEmpty()) {
-        // 1. Exact ID or alias match
         for (const MaterialEntry &e : entries) {
             if (normalizeKey(e.spec.id) == needle || normalizeKey(e.spec.displayName) == needle) {
                 out = e.spec;
                 return true;
             }
             for (const QString &al : e.aliases) {
-                if (normalizeKey(al) == needle) {
-                    out = e.spec;
-                    return true;
-                }
+                if (normalizeKey(al) != needle) continue;
+                out = e.spec;
+                out.displayName = asked; // the drawing must name the ordered grade (S355), not its analogue in the table
+                return true;
             }
         }
-        // 2. Substring match on longer tokens (e.g., "Сталь 45 ГОСТ 1050" or "Бетон B25 W6 F150")
-        int bestLen = 0;
-        const MaterialEntry *best = nullptr;
-        for (const MaterialEntry &e : entries) {
-            for (const QString &al : e.aliases) {
-                const QString normAl = normalizeKey(al);
-                if (normAl.size() >= 3 && needle.contains(normAl) && normAl.size() > bestLen) {
-                    bestLen = normAl.size();
-                    best = &e;
-                }
-            }
+        const QStringList words = normalizedWords(nameOrAlias);
+        if (const double density = densityGrade(words); density > 0.0) {
+            out = entryById(QStringLiteral("aac_d500"))->spec;
+            out.id = QStringLiteral("light_concrete_d%1").arg(qRound(density));
+            out.displayName = asked;
+            out.densityKgM3 = density;
+            out.warnings.append(QStringLiteral("Материал '%1': плотность взята из марки, модуль упругости, прочность и теплопроводность - от газобетона D500.").arg(asked));
+            return true;
         }
-        if (best) {
-            out = best->spec;
+        const QList<WordMatch> matches = matchWords(words);
+        if (!matches.isEmpty()) {
+            // Longest match wins; when the text names different materials, the first one does.
+            WordMatch best = matches.first();
+            const auto isSteel = [](const WordMatch &m) { return m.entry->spec.category.endsWith(QLatin1String("steel")); };
+            bool several = false;
+            for (const WordMatch &other : matches) {
+                const bool overlaps = other.first < best.first + best.count && best.first < other.first + other.count;
+                if (overlaps || other.entry->spec.category == best.entry->spec.category || (isSteel(other) && isSteel(best))) continue;
+                several = true;
+                if (other.first < best.first) best = other;
+            }
+            out = best.entry->spec;
+            out.displayName = asked;
+            const QString accepted = QStringLiteral("'%1' (%2)").arg(best.entry->spec.displayName, kgPerM3(out.densityKgM3));
+            const QString grade = unmatchedGrade(words, best);
+            if (several)
+                out.warnings.append(QStringLiteral("Материал '%1': названо несколько материалов, приняты свойства %2.").arg(asked, accepted));
+            else if (!grade.isEmpty())
+                out.warnings.append(QStringLiteral("Материал '%1': марка '%2' не найдена в справочнике, приняты свойства %3.").arg(asked, grade, accepted));
             return true;
         }
     }
 
-    // Fallback: Structural Steel (7850 kg/m3), preserving user's display label if provided
     out = entries.first().spec;
     out.resolvedFromCatalog = false;
-    if (!nameOrAlias.trimmed().isEmpty()) {
-        out.displayName = nameOrAlias.trimmed();
-        out.id = QStringLiteral("custom_") + normalizeKey(nameOrAlias).left(32);
+    if (!asked.isEmpty()) {
+        out.displayName = asked;
+        out.id = QStringLiteral("custom_") + needle.left(32);
+        out.warnings.append(QStringLiteral("Материал '%1' не найден в справочнике: приняты плотность и свойства стали (7850 кг/м3). Задайте density_kg_m3.").arg(asked));
     }
     return false;
 }
@@ -325,10 +446,11 @@ AiMaterialSpec AiMaterialCatalog::resolveFromJson(const QJsonObject &obj,
             matName = mv.toString().trimmed();
         } else if (mv.isObject()) {
             matObj = mv.toObject();
-            matName = matObj.value(QStringLiteral("name")).toString().trimmed();
-            if (matName.isEmpty()) {
-                matName = matObj.value(QStringLiteral("grade")).toString().trimmed();
+            for (const char *key : {"name", "grade", "id"}) {
+                if (matName.isEmpty()) matName = matObj.value(QLatin1String(key)).toString().trimmed();
             }
+        } else if (mv.isDouble()) {
+            matName = QString::number(mv.toDouble()); // steel 45 written as a number
         }
     }
     if (matName.isEmpty()) {
@@ -338,37 +460,78 @@ AiMaterialSpec AiMaterialCatalog::resolveFromJson(const QJsonObject &obj,
     AiMaterialSpec spec;
     lookup(matName, spec);
 
+    // An override that cannot be read is reported and not applied.
+    const auto readOverride = [&](const QJsonObject &src, const QStringList &keys, const QString &unit, double *out) {
+        for (const QString &key : keys) {
+            const QJsonValue v = src.value(key);
+            if (v.isUndefined() || v.isNull() || (v.isString() && v.toString().trimmed().isEmpty())) continue;
+            const AiCalcInput::ParsedNumber n = AiCalcInput::parseNumber(v);
+            double value = n.value;
+            bool ok = n.status == AiCalcInput::ParsedNumber::Ok;
+            if (ok && !n.suffix.isEmpty()) {
+                const AiUnitConversionResult r = AiUnitCatalog::convert(n.value, n.suffix, unit, AiUnitProfile::MetricIso);
+                ok = r.ok;
+                value = r.value;
+            }
+            if (!ok || !(value > 0.0)) {
+                spec.warnings.append(QStringLiteral("Свойство материала %1 не прочитано и не учтено: '%2'.").arg(key, v.toVariant().toString()));
+                continue;
+            }
+            *out = value;
+            spec.isCustom = true;
+            return true;
+        }
+        return false;
+    };
+    const auto applyDensity = [&](const QJsonObject &src) {
+        static const QRegularExpression unitText(QStringLiteral("^\\s*([\\d\\s.,eE+-]+?)\\s*(г/см3|г/см³|g/cm3|g/cm³|т/м3|т/м³|t/m3|кг/м3|кг/м³|kg/m3|kg/m³)\\s*$"));
+        const double catalogDensity = spec.densityKgM3;
+        for (const char *name : {"density_kg_m3", "density_g_cm3", "density"}) {
+            const QString key = QLatin1String(name);
+            QJsonObject cell = src;
+            double scale = key == QLatin1String("density_g_cm3") ? 1000.0 : 1.0;
+            const QRegularExpressionMatch m = unitText.match(src.value(key).toString());
+            if (m.hasMatch()) {
+                cell.insert(key, m.captured(1));
+                const bool perCm3 = !m.captured(2).startsWith(QStringLiteral("кг")) && !m.captured(2).startsWith(QLatin1String("kg"));
+                scale = perCm3 ? 1000.0 : 1.0;
+            }
+            double value = 0.0;
+            if (!readOverride(cell, {key}, QString(), &value)) continue;
+            double density = value * scale;
+            // No unit was given, and "7.85" for steel can only be g/cm3. The lightest solid foams start at about 10 kg/m3.
+            if (key == QLatin1String("density") && !m.hasMatch() && density < 25.0) {
+                const bool grams = spec.resolvedFromCatalog
+                    ? std::fabs(std::log(density * 1000.0 / catalogDensity)) < std::fabs(std::log(density / catalogDensity))
+                    : density < 10.0;
+                if (grams) {
+                    spec.warnings.append(QStringLiteral("density = %1 прочитана в г/см3, то есть %2.").arg(QString::number(density, 'g', 6), kgPerM3(density * 1000.0)));
+                    density *= 1000.0;
+                }
+            }
+            const bool plausible = spec.resolvedFromCatalog ? density > catalogDensity / 3.0 && density < catalogDensity * 3.0
+                                                            : density >= 10.0 && density <= 23000.0;
+            if (!plausible) {
+                spec.warnings.append(QStringLiteral("Плотность %1 не похожа на материал '%2'%3: проверьте единицу (нужны кг/м3).")
+                                         .arg(kgPerM3(density), spec.displayName, spec.resolvedFromCatalog ? QStringLiteral(" (%1)").arg(kgPerM3(catalogDensity)) : QString()));
+            }
+            spec.densityKgM3 = density;
+            return true;
+        }
+        return false;
+    };
+    bool densityGiven = false;
     auto applyOverrides = [&](const QJsonObject &src) {
-        bool found = false;
-        const double dens = readPositiveNumber(
-            src, {QStringLiteral("density_kg_m3"), QStringLiteral("density")}, &found);
-        if (found) {
-            spec.densityKgM3 = dens;
-            spec.isCustom = true;
-        }
-        const double eGpa = readPositiveNumber(
-            src, {QStringLiteral("E_gpa"), QStringLiteral("e_gpa"), QStringLiteral("youngs_modulus_gpa")}, &found);
-        if (found) {
-            spec.youngsModulusGpa = eGpa;
-            spec.isCustom = true;
-        }
-        const double yMpa = readPositiveNumber(
-            src, {QStringLiteral("yield_mpa"), QStringLiteral("yield_strength_mpa")}, &found);
-        if (found) {
-            spec.yieldStrengthMpa = yMpa;
-            spec.isCustom = true;
-        }
-        const double lam = readPositiveNumber(
-            src, {QStringLiteral("lambda_w_mk"), QStringLiteral("thermal_conductivity_w_mk")}, &found);
-        if (found) {
-            spec.thermalConductivityWMk = lam;
-            spec.isCustom = true;
-        }
-        const double nu = readPositiveNumber(
-            src, {QStringLiteral("poisson_ratio")}, &found);
-        if (found && nu > 0.0 && nu < 0.5) {
-            spec.poissonRatio = nu;
-            spec.isCustom = true;
+        densityGiven = applyDensity(src) || densityGiven;
+        readOverride(src, {QStringLiteral("E_gpa"), QStringLiteral("e_gpa"), QStringLiteral("youngs_modulus_gpa")}, QStringLiteral("GPa"), &spec.youngsModulusGpa);
+        if (spec.youngsModulusGpa > 1500.0)
+            spec.warnings.append(QStringLiteral("Модуль упругости %1 ГПа недостижим: вероятно, задан в МПа.").arg(spec.youngsModulusGpa));
+        readOverride(src, {QStringLiteral("yield_mpa"), QStringLiteral("yield_strength_mpa")}, QStringLiteral("MPa"), &spec.yieldStrengthMpa);
+        readOverride(src, {QStringLiteral("lambda_w_mk"), QStringLiteral("thermal_conductivity_w_mk")}, QStringLiteral("W_mK"), &spec.thermalConductivityWMk);
+        double nu = 0.0;
+        if (readOverride(src, {QStringLiteral("poisson_ratio")}, QString(), &nu)) {
+            if (nu < 0.5) spec.poissonRatio = nu;
+            else spec.warnings.append(QStringLiteral("poisson_ratio = %1 вне диапазона (0; 0.5) и не учтён.").arg(nu));
         }
     };
 
@@ -377,6 +540,9 @@ AiMaterialSpec AiMaterialCatalog::resolveFromJson(const QJsonObject &obj,
         applyOverrides(matObj);
     }
 
+    if (densityGiven && !spec.resolvedFromCatalog && !matName.isEmpty()) {
+        spec.warnings.removeFirst(); // "unknown material, steel density assumed" no longer applies
+    }
     if (spec.isCustom && !spec.resolvedFromCatalog) {
         spec.category = QStringLiteral("custom");
         if (spec.displayName.isEmpty()) {
@@ -392,10 +558,10 @@ QString AiMaterialCatalog::formatMassForTitleBlock(double massKg, bool ruGost)
         return QString();
     }
     // GOST 2.109-73 / ISO mass rounding in title block (cell "Масса" in kg without unit for GOST, with "kg" for ISO):
-    // < 0.1 kg -> 3 decimals; [0.1, 10) kg -> 2 decimals; [10, 100) kg -> 1 decimal; >= 100 kg -> integer
+    // < 0.1 kg -> 3 decimals, more for a mass of a few grams so that two digits remain; [0.1, 10) kg -> 2 decimals; [10, 100) kg -> 1 decimal; >= 100 kg -> integer
     int decimals = 2;
     if (massKg < 0.1) {
-        decimals = 3;
+        decimals = std::max(3, 1 - static_cast<int>(std::floor(std::log10(massKg))));
     } else if (massKg < 10.0) {
         decimals = 2;
     } else if (massKg < 100.0) {

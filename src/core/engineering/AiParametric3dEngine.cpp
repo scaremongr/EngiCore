@@ -2208,6 +2208,15 @@ bool buildPartRecursive(const QJsonObject &po,
     return true;
 }
 
+QJsonArray materialWarnings(const AiParametric3dModel &model)
+{
+    QStringList warnings;
+    for (const AiParametric3dPartMesh &p : model.parts)
+        for (const QString &w : p.materialSpec.warnings)
+            if (!warnings.contains(w)) warnings.append(w);
+    return QJsonArray::fromStringList(warnings);
+}
+
 } // namespace
 
 QJsonObject AiParametric3dModel::massPropertiesJson() const
@@ -2314,7 +2323,7 @@ QJsonObject AiParametric3dModel::toSummaryJson() const
             {QStringLiteral("bbox_max_mm"), QJsonArray{p.bboxMax[0], p.bboxMax[1], p.bboxMax[2]}}
         });
     }
-    return QJsonObject{
+    QJsonObject summary{
         {QStringLiteral("model_name"), modelName},
         {QStringLiteral("primary_material"), primaryMaterialLabel},
         {QStringLiteral("parts_count"), parts.size()},
@@ -2333,6 +2342,9 @@ QJsonObject AiParametric3dModel::toSummaryJson() const
         {QStringLiteral("bbox_max_mm"), QJsonArray{bboxMax[0], bboxMax[1], bboxMax[2]}},
         {QStringLiteral("mates_applied"), appliedMates}
     };
+    const QJsonArray warnings = materialWarnings(*this);
+    if (!warnings.isEmpty()) summary.insert(QStringLiteral("warnings"), warnings);
+    return summary;
 }
 
 void AiParametric3dEngine::recomputePartMassProperties(AiParametric3dPartMesh &mesh)
@@ -2565,7 +2577,9 @@ bool AiParametric3dEngine::buildFromJson(const QJsonObject &spec,
         return false;
     }
 
-    const AiMaterialSpec defaultModelMat = AiMaterialCatalog::resolveFromJson(spec, QStringLiteral("Ст3"));
+    AiMaterialSpec defaultModelMat = AiMaterialCatalog::resolveFromJson(spec, QStringLiteral("Ст3"));
+    if (!spec.contains(QStringLiteral("material")) && !defaultModelMat.isCustom)
+        defaultModelMat.warnings.append(QStringLiteral("Материал не задан: масса посчитана для стали Ст3 (7850 кг/м3)."));
 
     for (int i = 0; i < partsArr.size(); ++i) {
         if (!partsArr.at(i).isObject()) {

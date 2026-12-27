@@ -22,6 +22,7 @@ struct AICORE_EXPORT AiMaterialSpec
     QString defaultColorHex = QStringLiteral("#8FA3B8");
     bool isCustom = false;
     bool resolvedFromCatalog = false;
+    QStringList warnings;          // unknown or partly matched material, unreadable or suspicious override
 
     QJsonObject toJson() const;
 };
@@ -36,13 +37,14 @@ public:
     static QList<AiMaterialSpec> allMaterials();
 
     /// Looks up a material by name or alias (case/whitespace/dash/Cyrillic-Latin tolerant).
-    /// Returns true if found in the built-in catalog; otherwise fills a sensible fallback (Structural Steel)
-    /// with resolvedFromCatalog = false.
+    /// A longer text ("Бетон B25 W6 F150") is matched by whole words; displayName keeps the text that was asked for.
+    /// Returns true if found in the built-in catalog; otherwise fills Structural Steel with resolvedFromCatalog = false
+    /// and a warning.
     static bool lookup(const QString &nameOrAlias, AiMaterialSpec &out);
 
     /// Resolves a material from a JSON object (part spec or model spec), honoring:
     ///   - "material" (string or object {name, density_kg_m3, E_gpa, yield_mpa, lambda_w_mk})
-    ///   - top-level overrides "density_kg_m3", "E_gpa"/"youngs_modulus_gpa",
+    ///   - top-level overrides "density_kg_m3", "density_g_cm3", "density", "E_gpa"/"youngs_modulus_gpa",
     ///     "yield_mpa"/"yield_strength_mpa", "lambda_w_mk"/"thermal_conductivity_w_mk"
     /// Falls back to fallbackMaterialName (or Structural Steel) if not specified.
     static AiMaterialSpec resolveFromJson(const QJsonObject &obj,

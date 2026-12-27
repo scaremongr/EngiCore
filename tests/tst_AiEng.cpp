@@ -68,6 +68,9 @@ private slots:
     void testIfcPolygonalFaceSetAndCompactMechanicalSlicing();
     void testBuildCad3dParametricAndScriptAdapters();
     void testW312EngineeringSolverLinearRootUnitsAndSandbox();
+    void testMaterialNames_data();
+    void testMaterialNames();
+    void testMaterialOverridesAndMass();
     void testSimpleCalcModes_data();
     void testSimpleCalcModes();
     void testNotebookStrictness_data();
@@ -4912,6 +4915,83 @@ void tst_AiEng::testS306Mechanical2dSectionHatchCenterlinesAndZeroCollisions()
              qPrintable(QStringLiteral("S3-06 expected quality score >= 88, got %1 (quality=%2)")
                             .arg(score)
                             .arg(QString::fromUtf8(QJsonDocument(qScore).toJson(QJsonDocument::Compact)).left(1200))));
+}
+
+// Densities from the standards named in the catalogue; 7850 with found = false is the reported steel assumption.
+void tst_AiEng::testMaterialNames_data()
+{
+    QTest::addColumn<QString>("name");
+    QTest::addColumn<double>("density");
+    QTest::addColumn<bool>("found");
+    QTest::addColumn<bool>("warned");
+    const auto row = [](const char *name, double density, bool found, bool warned) { QTest::newRow(name) << QString::fromUtf8(name) << density << found << warned; };
+    row("Cт3", 7850, true, false); // Latin C
+    row("Сталь 45 ГОСТ 1050-2013", 7850, true, false);
+    row("Бетон B25 W6 F150", 2450, true, false);
+    row("Лист алюминиевый", 2700, true, false);
+    row("труба медная М2", 8940, true, true);
+    row("Стальной лист", 7850, true, false);
+    row("Сталь 65Г", 7850, true, true);
+    row("Нержавеющая сталь 08Х13", 7920, true, true);
+    row("Бетон B25, утеплитель минвата", 2450, true, true);
+    row("Газобетон D400 ГОСТ 31360", 400, true, true);
+    row("D600", 600, true, true);
+    row("Керамзитобетон D1200", 1200, true, true);
+    row("Органическое стекло", 1190, true, false);
+    row("Керамзитобетон", 7850, false, true);
+    row("Стекловата", 7850, false, true);
+    row("Стеклопластик", 7850, false, true);
+    row("Труба D16", 7850, false, true);
+    row("Плита 45", 7850, false, true);
+    row("Дуб", 7850, false, true);
+}
+void tst_AiEng::testMaterialNames()
+{
+    QFETCH(QString, name);
+    QFETCH(double, density);
+    QFETCH(bool, found);
+    QFETCH(bool, warned);
+    AiMaterialSpec s;
+    QCOMPARE(AiMaterialCatalog::lookup(name, s), found);
+    QCOMPARE(s.densityKgM3, density);
+    QVERIFY2(s.warnings.isEmpty() != warned, qPrintable(s.warnings.join(QLatin1Char('|'))));
+    QCOMPARE(s.resolvedFromCatalog, found);
+}
+
+void tst_AiEng::testMaterialOverridesAndMass()
+{
+    const auto density = [](const QJsonObject &o) { return AiMaterialCatalog::resolveFromJson(o); };
+    const QString mat = QStringLiteral("material");
+    AiMaterialSpec s = density({{mat, QStringLiteral("Медь")}, {QStringLiteral("density"), QStringLiteral("8,9 г/см3")}});
+    QCOMPARE(s.densityKgM3, 8900.0);
+    QVERIFY(s.warnings.isEmpty());
+    s = density({{mat, QStringLiteral("Медь")}, {QStringLiteral("density_g_cm3"), 8.9}});
+    QCOMPARE(s.densityKgM3, 8900.0);
+    s = density({{mat, QStringLiteral("Дуб")}, {QStringLiteral("density"), 700}});
+    QCOMPARE(s.densityKgM3, 700.0);
+    QVERIFY(s.warnings.isEmpty());
+    s = density({{mat, QStringLiteral("Минвата")}, {QStringLiteral("density"), 24}}); // a light wool, not 24 g/cm3
+    QCOMPARE(s.densityKgM3, 24.0);
+    s = density({{mat, QStringLiteral("Сталь")}, {QStringLiteral("density_kg_m3"), QStringLiteral("тяжёлая")}});
+    QCOMPARE(s.densityKgM3, 7850.0);
+    QCOMPARE(s.warnings.size(), 1);
+    s = density({{mat, QStringLiteral("Сталь")}, {QStringLiteral("E_gpa"), QStringLiteral("206000 МПа")}});
+    QCOMPARE(s.youngsModulusGpa, 206.0);
+    s = density({{mat, 45}});
+    QCOMPARE(s.id, QStringLiteral("steel_45"));
+    s = density({{mat, QStringLiteral("S355JR")}});
+    QCOMPARE(s.displayName, QStringLiteral("S355JR"));
+
+    // GOST 2.109: comma, three decimals below 0.1 kg; a mass of grams keeps two digits.
+    QCOMPARE(AiMaterialCatalog::formatMassForTitleBlock(0.00042, true), QStringLiteral("0,00042"));
+    QCOMPARE(AiMaterialCatalog::formatMassForTitleBlock(0.0123, true), QStringLiteral("0,012"));
+    QCOMPARE(AiMaterialCatalog::formatMassForTitleBlock(61.68, true), QStringLiteral("61,7"));
+
+    AiParametric3dModel m;
+    QString err;
+    const QJsonObject box{{QStringLiteral("name"), QStringLiteral("b")}, {QStringLiteral("type"), QStringLiteral("box")}, {QStringLiteral("size"), QJsonArray{100, 100, 100}}};
+    QVERIFY(AiParametric3dEngine::buildFromJson({{QStringLiteral("name"), QStringLiteral("t")}, {QStringLiteral("parts"), QJsonArray{box}}}, m, &err));
+    QCOMPARE(m.toSummaryJson().value(QStringLiteral("warnings")).toArray().size(), 1); // steel was assumed
 }
 
 // key "" means that the call must be refused; a non-zero `warnings` asks for at least one warning.
