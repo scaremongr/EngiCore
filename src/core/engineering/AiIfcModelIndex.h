@@ -9,11 +9,15 @@
 #include <QList>
 #include <QMap>
 #include <QPair>
+#include <QSharedPointer>
 #include <QString>
 #include <QStringList>
 #include <QVector>
 
 #include <functional>
+
+class AiStepFile;
+struct AiIfcUnits;
 
 enum class AiStepSchemaKind
 {
@@ -116,12 +120,18 @@ struct AICORE_EXPORT AiIfcIndexedElement
     QString longName;
     QString storeyName;
     QString typeName;
+    int typeStepId = 0;
     int placementStepId = 0;
+    int parentStepId = 0;              // whole this element is a part of (IfcRelAggregates / IfcRelNests)
+    bool placementUnsupported = false; // grid or alignment placement: the position is not reliable
     AiMat4d worldMatrix;
     AiVec3d worldOriginMeters;
     AiVec3d localOriginOffsetMeters;
     QMap<QString, QString> instanceProperties;
     QMap<QString, QString> typeProperties;
+    /// Properties by set: the same name may occur in several sets. Set name -> property -> value.
+    QMap<QString, QMap<QString, QString>> propertySets;
+    QMap<QString, QMap<QString, QString>> typePropertySets;
     double lengthM = 0.0;
     double areaM2 = 0.0;
     double volumeM3 = 0.0;
@@ -146,6 +156,15 @@ struct AICORE_EXPORT AiIfcIndexedSystem
     QList<int> memberStepIds;
 };
 
+struct AICORE_EXPORT AiIfcIndexedStorey
+{
+    int stepId = 0;
+    QString globalId;
+    QString name;
+    double elevationM = 0.0; // IfcBuildingStorey.Elevation, or the placement when the attribute is empty
+    double worldZM = 0.0;    // where the storey is in the coordinates of the geometry
+};
+
 struct AICORE_EXPORT AiIfcLoadOptions
 {
     QString fileId;
@@ -153,6 +172,8 @@ struct AICORE_EXPORT AiIfcLoadOptions
     int maxEntities = 2000000;
     qint64 maxFileBytes = 512LL * 1024LL * 1024LL;
     std::function<bool()> shouldCancel;
+    /// Entrance audit: read what is readable even when the schema is unknown or the length unit cannot be resolved.
+    bool diagnosticMode = false;
 };
 
 struct AICORE_EXPORT AiIfcLoadDiagnostics
@@ -168,6 +189,7 @@ struct AICORE_EXPORT AiIfcLoadDiagnostics
     QStringList duplicateGlobalIds;
     QList<int> placementCycleIds;
     QStringList unknownClasses;
+    QMap<QString, int> notIndexedProducts; // products with a shape that no tool uses (terrain, bridge parts), by class
     QStringList warnings;
     QString errorCode;
     QString errorMessage;
@@ -200,12 +222,17 @@ public:
     AiVec3d siteOriginMeters() const { return m_siteOriginMeters; }
     AiIfcLoadDiagnostics diagnostics() const { return m_diagnostics; }
     QList<QPair<QString, double>> storeys() const { return m_storeys; }
+    const QList<AiIfcIndexedStorey>& indexedStoreys() const { return m_indexedStoreys; } // from the lowest up
     const QVector<AiIfcIndexedElement>& elements() const { return m_elements; }
 
     const QList<AiIfcIndexedSystem>& systems() const { return m_systems; }
 
     const AiIfcIndexedElement* findByStepId(int stepId) const;
     QList<const AiIfcIndexedElement*> findAllByGlobalId(const QString& globalId) const;
+
+    /// Parsed file and project units shared by all readers; null until a file is loaded.
+    const AiStepFile* stepFile() const { return m_stepFile.data(); }
+    const AiIfcUnits* units() const { return m_units.data(); }
 
 private:
     QString m_fileId;
@@ -218,6 +245,9 @@ private:
     QList<QPair<QString, double>> m_storeys;
     QVector<AiIfcIndexedElement> m_elements;
     QList<AiIfcIndexedSystem> m_systems;
+    QList<AiIfcIndexedStorey> m_indexedStoreys;
+    QSharedPointer<const AiStepFile> m_stepFile;
+    QSharedPointer<const AiIfcUnits> m_units;
     QHash<int, int> m_stepIdToIndex;
     QHash<QString, QList<int>> m_globalIdToIndices;
 };
