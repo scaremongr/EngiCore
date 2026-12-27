@@ -171,18 +171,37 @@ namespace AiDwgCore.Converters
             }
 
             // Collect building & MEP elements for BOQ
-            var elementTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            var usualElements = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
                 "IFCWALL", "IFCWALLSTANDARDCASE", "IFCSLAB", "IFCCOLUMN", "IFCBEAM",
                 "IFCDOOR", "IFCWINDOW", "IFCSTAIR", "IFCROOF", "IFCCURTAINWALL",
                 "IFCFLOWSEGMENT", "IFCFLOWTERMINAL", "IFCFLOWFITTING", "IFCDISTRIBUTIONELEMENT",
                 "IFCFURNISHINGELEMENT", "IFCBUILDINGELEMENTPROXY", "IFCPLATE", "IFCMEMBER", "IFCFOOTING"
             };
+            // By exclusion: every product with a GlobalId that is not a part of the project structure is counted.
+            var notElements = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "IFCPROJECT", "IFCPROJECTLIBRARY", "IFCSITE", "IFCBUILDING", "IFCBUILDINGSTOREY", "IFCSPACE", "IFCSPATIALZONE",
+                "IFCFACILITY", "IFCFACILITYPART", "IFCBRIDGE", "IFCBRIDGEPART", "IFCROAD", "IFCROADPART", "IFCRAILWAY", "IFCRAILWAYPART",
+                "IFCMARINEFACILITY", "IFCMARINEPART", "IFCEXTERNALSPATIALELEMENT", "IFCEXTERNALSPATIALSTRUCTUREELEMENT",
+                "IFCOPENINGELEMENT", "IFCOPENINGSTANDARDCASE", "IFCGRID", "IFCANNOTATION", "IFCPROXY", "IFCPORT", "IFCDISTRIBUTIONPORT",
+                "IFCPROPERTYSET", "IFCELEMENTQUANTITY", "IFCDOORLININGPROPERTIES", "IFCDOORPANELPROPERTIES", "IFCWINDOWLININGPROPERTIES", "IFCWINDOWPANELPROPERTIES",
+                "IFCDOORSTYLE", "IFCWINDOWSTYLE", "IFCGROUP", "IFCZONE", "IFCSYSTEM", "IFCDISTRIBUTIONSYSTEM", "IFCDISTRIBUTIONCIRCUIT", "IFCBUILDINGSYSTEM", "IFCBUILTSYSTEM",
+                "IFCASSET", "IFCINVENTORY", "IFCSTRUCTURALANALYSISMODEL", "IFCSTRUCTURALLOADGROUP", "IFCSTRUCTURALLOADCASE", "IFCSTRUCTURALRESULTGROUP",
+                "IFCACTOR", "IFCOCCUPANT", "IFCTASK", "IFCEVENT", "IFCPROCEDURE", "IFCWORKPLAN", "IFCWORKSCHEDULE", "IFCWORKCALENDAR",
+                "IFCCOSTITEM", "IFCCOSTSCHEDULE", "IFCPERMIT", "IFCPROJECTORDER", "IFCACTIONREQUEST"
+            };
+            bool IsElement(string type) => !notElements.Contains(type) &&
+                !type.StartsWith("IFCREL", StringComparison.OrdinalIgnoreCase) &&
+                !type.StartsWith("IFCSTRUCTURALC", StringComparison.OrdinalIgnoreCase) && !type.StartsWith("IFCSTRUCTURALS", StringComparison.OrdinalIgnoreCase) &&
+                !type.StartsWith("IFCSTRUCTURALP", StringComparison.OrdinalIgnoreCase) && !type.StartsWith("IFCSTRUCTURALLINEAR", StringComparison.OrdinalIgnoreCase) &&
+                !type.EndsWith("TYPE", StringComparison.OrdinalIgnoreCase) && !type.EndsWith("RESOURCE", StringComparison.OrdinalIgnoreCase) &&
+                !type.EndsWith("TEMPLATE", StringComparison.OrdinalIgnoreCase);
 
             int totalElements = 0;
             foreach (var ent in model.Entities.Values)
             {
-                if (!elementTypes.Contains(ent.Type)) continue;
+                if (!usualElements.Contains(ent.Type) && ((ent.Args?.Count ?? 0) < 8 || GetStrArg(ent, 0).Length != 22 || !IsElement(ent.Type))) continue;
                 totalElements++;
 
                 var qto = ExtractQuantities(model, ent.Id);

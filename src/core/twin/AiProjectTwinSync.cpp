@@ -2064,7 +2064,10 @@ AiCascadeExecutionReport AiProjectTwinSync::propagateProjectChanges(
             QJsonObject dwgArgs;
             if (isSecOrFac) {
                 AiTwinProjectionOptions projOpts;
-                projOpts.sheetCode = ir.project.code;
+                if (const AiTwinArtifact *known = ir.findArtifact(step.logicalId)) { // keep the number of the sheet in the album
+                    const QString number = known->extra.value(QStringLiteral("sheet_number")).toString();
+                    if (!number.isEmpty()) projOpts.sheetNumber = number;
+                }
                 AiTwinMultiViewBundle bundle;
                 QString projErr;
                 if (!AiTwinDwgProjector::projectElevationsAndSections(ir, projOpts, bundle, hasOverrides ? &overrides : nullptr, &projErr)) {
@@ -2082,7 +2085,10 @@ AiCascadeExecutionReport AiProjectTwinSync::propagateProjectChanges(
                 AiTwinProjectionOptions projOpts;
                 projOpts.levelId = inferCascadeLevelId(ir, step);
                 projOpts.discipline = inferCascadeDiscipline(step);
-                projOpts.sheetCode = ir.project.code;
+                if (const AiTwinArtifact *known = ir.findArtifact(step.logicalId)) { // keep the number of the sheet in the album
+                    const QString number = known->extra.value(QStringLiteral("sheet_number")).toString();
+                    if (!number.isEmpty()) projOpts.sheetNumber = number;
+                }
                 AiLayout2dScene scene;
                 QString projErr;
                 if (!AiTwinDwgProjector::projectPlan(ir, projOpts, scene, hasOverrides ? &overrides : nullptr, &projErr)) {

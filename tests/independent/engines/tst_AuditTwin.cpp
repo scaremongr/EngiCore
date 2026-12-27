@@ -544,7 +544,7 @@ private slots:
             if (!v.toString().endsWith(".dwg")) continue;
             const J x = AiDwgEngine::extractDwgData({{"file_path", v}, {"entity_types", A{"insert"}}, {"fields", A{"attributes"}}});
             for (const auto &row : x["result"].toObject()["rows"].toArray()) {
-                const QString n = row.toObject()["attributes"].toObject()["ЛИСТ"].toString();
+                const QString n = QJsonDocument::fromJson(row.toObject()["attributes"].toString().toUtf8()).object()["ЛИСТ"].toString(); // a JSON text
                 if (!n.isEmpty()) numbers << n;
             }
         }

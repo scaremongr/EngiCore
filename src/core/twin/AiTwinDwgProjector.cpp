@@ -487,6 +487,35 @@ QString resolveWallLayer(const AiWallType *wt, const AiResolvedWall &rw)
     return QStringLiteral("IR_Стены_Несущ");
 }
 
+QString firstIds(const QStringList &ids)
+{
+    return ids.mid(0, 15).join(QStringLiteral(", ")) + (ids.size() > 15 ? QStringLiteral(" и ещё %1").arg(ids.size() - 15) : QString());
+}
+
+void addPlanWarnings(const AiBuildingIr &ir, const QString &levelId, AiLayout2dScene &scene)
+{
+    QStringList segments, terminals, noSwing;
+    for (const AiMepSegment &g : ir.mep.segments) {
+        if (g.level.trimmed().isEmpty() || normKey(g.level) == normKey(levelId)) segments << g.id;
+    }
+    for (const AiMepTerminal &t : ir.mep.terminals) {
+        if (t.level.trimmed().isEmpty() || normKey(t.level) == normKey(levelId)) terminals << t.id;
+    }
+    if (!segments.isEmpty() || !terminals.isEmpty()) {
+        QStringList parts;
+        if (!segments.isEmpty()) parts << QStringLiteral("участки %1").arg(firstIds(segments));
+        if (!terminals.isEmpty()) parts << QStringLiteral("приборы %1").arg(firstIds(terminals));
+        scene.warnings << QStringLiteral("План уровня '%1': инженерные сети на плане не вычерчиваются, не показаны %2. В IFC они есть.").arg(levelId, parts.join(QStringLiteral("; ")));
+    }
+    for (const AiBuildingOpening &o : ir.openings) {
+        const AiBuildingWall *w = ir.findWall(o.hostWallId);
+        if (o.kind == QLatin1String("door") && o.swing.trimmed().isEmpty() && w && normKey(w->level) == normKey(levelId)) noSwing << o.id;
+    }
+    if (!noSwing.isEmpty()) {
+        scene.warnings << QStringLiteral("План уровня '%1': сторона открывания (swing) не задана, полотно не показано у дверей %2.").arg(levelId, firstIds(noSwing));
+    }
+}
+
 double doorSwingSideFactor(const QString &swingRaw)
 {
     return AiTwinGeometryChecks::parseDoorSwing(swingRaw).side;
@@ -613,6 +642,7 @@ bool AiTwinDwgProjector::projectPlan(const AiBuildingIr &ir,
     const QString effLevelKey = normKey(effLevelId);
 
     sceneOut = AiLayout2dScene{};
+    addPlanWarnings(ir, effLevelId, sceneOut);
 
     // 1. Datum grid (axes + level metadata)
     sceneOut.datumGrid.layer = QStringLiteral("IR_Оси");
@@ -1094,6 +1124,7 @@ struct BuildingVerticalEnvelope
     QString ridgeAxis = QStringLiteral("x");
     QList<AiBuildingLevel> sortedLevels;
     QHash<QString, double> levelTopZByLowerId;
+    QStringList warnings;
 };
 
 BuildingVerticalEnvelope computeVerticalEnvelope(const AiBuildingIr &ir)
@@ -1122,7 +1153,14 @@ BuildingVerticalEnvelope computeVerticalEnvelope(const AiBuildingIr &ir)
         }
     }
     if (std::abs(env.zGround - env.zFirstFloor) < 1.0) {
-        env.zGround = env.zFirstFloor - 300.0;
+        env.warnings << QStringLiteral("Разрезы и фасады: отметка земли в модели не задана, земля показана на уровне пола, цоколь и фундамент не показаны. Чтобы их показать, добавьте уровень земли ниже первого этажа.");
+    }
+    QStringList noSlab;
+    for (const AiBuildingLevel &lv : env.sortedLevels) {
+        if (lv.slabThicknessMm <= 10.0 && lv.elevationMm >= env.zFirstFloor - 10.0) noSlab << lv.id;
+    }
+    if (!noSlab.isEmpty()) {
+        env.warnings << QStringLiteral("Разрезы: толщина плиты (slab_thickness_mm) не задана у уровней %1, условно показано 200 мм.").arg(noSlab.join(QStringLiteral(", ")));
     }
 
     for (int i = 0; i < env.sortedLevels.size(); ++i) {
@@ -1135,6 +1173,9 @@ BuildingVerticalEnvelope computeVerticalEnvelope(const AiBuildingIr &ir)
             }
         }
         env.levelTopZByLowerId.insert(lv.id.trimmed().toLower(), topZ);
+        if (i + 1 == env.sortedLevels.size() && lv.clearHeightMm <= 0.0 && levelsWithWalls.contains(lv.id.trimmed().toLower())) {
+            env.warnings << QStringLiteral("Разрезы и фасады: высота верхнего этажа '%1' (clear_height_mm) не задана, верх стен показан на %2 мм от пола.").arg(lv.id).arg(topZ - lv.elevationMm, 0, 'f', 0);
+        }
     }
 
     double maxWallTop = env.zFirstFloor + 3000.0;
@@ -1731,7 +1772,7 @@ QJsonObject AiTwinMultiViewBundle::toDwgBuilderRequestJson(const QString &output
                 : (v.scene.sheet.resolvedFormat.isEmpty() ? QStringLiteral("A3") : v.scene.sheet.resolvedFormat);
             QJsonObject sh{
                 {QStringLiteral("name"), v.sheetName.isEmpty() ? v.title : v.sheetName},
-                {QStringLiteral("sheet"), QString::number(i + 1)},
+                {QStringLiteral("sheet"), v.scene.sheet.sheetNumber.isEmpty() ? QString::number(i + 1) : v.scene.sheet.sheetNumber},
                 {QStringLiteral("format"), fmt},
                 {QStringLiteral("landscape"), true},
                 {QStringLiteral("scale"), scaleLabel},
@@ -1739,7 +1780,10 @@ QJsonObject AiTwinMultiViewBundle::toDwgBuilderRequestJson(const QString &output
                 {QStringLiteral("standard_profile"), prof},
                 {QStringLiteral("model_bbox"), cadx02_detail::paddedBBoxJson(b)}
             };
-            if (!projectCode.trimmed().isEmpty()) sh.insert(QStringLiteral("code"), projectCode.trimmed());
+            const int first = views.first().scene.sheet.sheetNumber.toInt();
+            if (first > 1) sh.insert(QStringLiteral("total_sheets"), QString::number(first + views.size() - 1)); // views close the album
+            const QString code = hasMechViews ? projectCode.trimmed() : v.scene.sheet.sheetCode.trimmed();
+            if (!code.isEmpty()) sh.insert(QStringLiteral("code"), code);
             if (!projectName.trimmed().isEmpty()) sh.insert(QStringLiteral("project_name"), projectName.trimmed());
             if (!stage.trimmed().isEmpty()) sh.insert(QStringLiteral("stage"), stage.trimmed());
             sheetsArr.append(sh);
@@ -1848,6 +1892,7 @@ bool AiTwinDwgProjector::projectSection(const AiBuildingIr &ir,
     auto coordV = [&](const AiPoint2dMm &pt) { return alongX ? pt.yMm : pt.xMm; };
 
     sceneOut = AiLayout2dScene{};
+    sceneOut.warnings = vEnv.warnings;
     sceneOut.datumGrid.layer = QStringLiteral("IR_Оси");
     sceneOut.datumGrid.bubblesBothSides = false;
     const QList<AiGridAxis> &srcAxes = alongX ? ir.grid.x : ir.grid.y;
@@ -2118,6 +2163,7 @@ bool AiTwinDwgProjector::projectFacade(const AiBuildingIr &ir,
     const double uMax = alongX ? (invertedU ? (env2d.maxX - env2d.minX) : env2d.maxX) : (invertedU ? (env2d.maxY - env2d.minY) : env2d.maxY);
 
     sceneOut = AiLayout2dScene{};
+    sceneOut.warnings = vEnv.warnings;
     sceneOut.datumGrid.layer = QStringLiteral("IR_Оси");
     sceneOut.datumGrid.bubblesBothSides = false;
 
@@ -2299,6 +2345,8 @@ bool AiTwinDwgProjector::projectElevationsAndSections(const AiBuildingIr &ir,
         ? QStringLiteral("AUTO")
         : opts.sheetFormat.trimmed().toUpper();
 
+    const int firstSheet = std::max(1, opts.sheetNumber.trimmed().toInt());
+
     // Pass 1: Project each view to discover a consistent scale
     double maxScale = opts.requestedScaleDenom > 0.0 ? opts.requestedScaleDenom : 0.0;
     QList<AiTwinProjectedView> firstPass;
@@ -2307,7 +2355,7 @@ bool AiTwinDwgProjector::projectElevationsAndSections(const AiBuildingIr &ir,
         AiTwinProjectionOptions vOpts = opts;
         vOpts.failOnValidationErrors = false;
         vOpts.viewKind = vk;
-        vOpts.sheetNumber = QString::number(i + 1);
+        vOpts.sheetNumber = QString::number(firstSheet + i);
         vOpts.sheetName.clear();
         vOpts.drawingTitle.clear();
 
@@ -2336,7 +2384,7 @@ bool AiTwinDwgProjector::projectElevationsAndSections(const AiBuildingIr &ir,
             vOpts.failOnValidationErrors = false;
             vOpts.viewKind = pv.viewKind;
             vOpts.requestedScaleDenom = commonScale;
-            vOpts.sheetNumber = QString::number(i + 1);
+            vOpts.sheetNumber = QString::number(firstSheet + i);
             vOpts.sheetName.clear();
             vOpts.drawingTitle.clear();
             if (!AiTwinDwgProjector().project(ir, vOpts, pv.scene, overrides, errOut)) {
