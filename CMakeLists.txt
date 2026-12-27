@@ -111,6 +111,7 @@ set(AICORE_CORE_HEADERS
     src/core/intl/AiComplexScriptEngine.h
     src/core/intl/AiDrawingProfile.h
     src/core/intl/AiLocalizationCatalog.h
+    src/core/intl/AiOrgTemplateExtractor.h
     src/core/intl/AiPilotProfileKit.h
     src/core/intl/AiProfileSdkKit.h
     src/core/intl/AiProfileSeparationGuard.h
@@ -232,6 +233,7 @@ set(AICORE_CORE_SOURCES
     src/core/intl/AiComplexScriptEngine.cpp
     src/core/intl/AiDrawingProfile.cpp
     src/core/intl/AiLocalizationCatalog.cpp
+    src/core/intl/AiOrgTemplateExtractor.cpp
     src/core/intl/AiPilotProfileKit.cpp
     src/core/intl/AiProfileSdkKit.cpp
     src/core/intl/AiProfileSeparationGuard.cpp

@@ -229,5 +229,105 @@ namespace AiDwgCore.Tests
                     $"W6-2-03 Pneumatic custom template block not used: {pMeta}");
             }
         }
+
+        public static void RunTemplateExtractorTests(string outDir, Action<bool, string> assert)
+        {
+            string testDir = Path.Combine(outDir, "w6_template_extractor");
+            Directory.CreateDirectory(testDir);
+
+            // Build 2 sample corporate DWG drawings with custom layers, title block, and applied UGO blocks
+            string sample1 = Path.Combine(testDir, "corp_sample_1.dwg");
+            DwgBuilder.BuildDrawing(new JObject
+            {
+                ["output_path"] = sample1,
+                ["standard_profile"] = "RU_GOST",
+                ["layers"] = new JArray
+                {
+                    new JObject { ["name"] = "КБ_Стены", ["color"] = 7, ["lineweight_mm"] = 0.50, ["linetype"] = "Continuous" },
+                    new JObject { ["name"] = "КБ_Оборудование", ["color"] = 5, ["lineweight_mm"] = 0.35, ["linetype"] = "Continuous" },
+                    new JObject { ["name"] = "КБ_Текст", ["color"] = 2, ["lineweight_mm"] = 0.25, ["linetype"] = "Continuous" }
+                },
+                ["blocks"] = new JArray
+                {
+                    new JObject
+                    {
+                        ["name"] = "КБ_УГО_Насос",
+                        ["entities"] = new JArray
+                        {
+                            new JObject { ["type"] = "circle", ["center"] = new JArray(0, 0), ["radius"] = 5 },
+                            new JObject { ["type"] = "line", ["p1"] = new JArray(-8, 0), ["p2"] = new JArray(-5, 0) },
+                            new JObject { ["type"] = "line", ["p1"] = new JArray(5, 0), ["p2"] = new JArray(8, 0) }
+                        }
+                    }
+                },
+                ["entities"] = new JArray
+                {
+                    new JObject { ["type"] = "line", ["layer"] = "КБ_Стены", ["p1"] = new JArray(0, 0), ["p2"] = new JArray(100, 0) },
+                    new JObject { ["type"] = "text", ["layer"] = "КБ_Текст", ["pos"] = new JArray(50, 20), ["text"] = "Насосная", ["height"] = 3.5 },
+                    new JObject { ["type"] = "insert", ["layer"] = "КБ_Оборудование", ["name"] = "КБ_УГО_Насос", ["pos"] = new JArray(50, 0) }
+                },
+                ["gost_sheet"] = new JObject
+                {
+                    ["name"] = "Лист 1",
+                    ["format"] = "A3",
+                    ["orientation"] = "landscape",
+                    ["form"] = 3,
+                    ["organization"] = "АО «НИИ Проектинжиниринг»",
+                    ["code"] = "КБ-2026-ОВ-01",
+                    ["drawing_title"] = "Эталонный лист"
+                }
+            });
+
+            string sample2 = Path.Combine(testDir, "corp_sample_2.dwg");
+            DwgBuilder.BuildDrawing(new JObject
+            {
+                ["output_path"] = sample2,
+                ["standard_profile"] = "RU_GOST",
+                ["layers"] = new JArray
+                {
+                    new JObject { ["name"] = "КБ_Стены", ["color"] = 7, ["lineweight_mm"] = 0.50 },
+                    new JObject { ["name"] = "КБ_Оси", ["color"] = 1, ["lineweight_mm"] = 0.18, ["linetype"] = "CENTER" }
+                },
+                ["entities"] = new JArray
+                {
+                    new JObject { ["type"] = "line", ["layer"] = "КБ_Оси", ["p1"] = new JArray(0, -10), ["p2"] = new JArray(0, 100) }
+                }
+            });
+
+            var res = DwgTemplateExtractor.ExtractTemplate(new JObject
+            {
+                ["file_paths"] = new JArray(sample1, sample2)
+            });
+
+            assert(res.Value<int>("files_analyzed") == 2, $"W6-2-04 expected 2 files analyzed: {res}");
+            var layers = res["layers"] as JArray;
+            assert(layers != null && layers.OfType<JObject>().Any(l => l.Value<string>("name") == "КБ_Стены") &&
+                   layers.OfType<JObject>().Any(l => l.Value<string>("name") == "КБ_Оси"),
+                $"W6-2-04 missing corporate layers: {layers}");
+
+            var kbText = layers.OfType<JObject>().FirstOrDefault(l => l.Value<string>("name") == "КБ_Текст");
+            assert(kbText != null && kbText.Value<string>("inferred_role") == "text",
+                $"W6-2-04 expected inferred_role='text' on КБ_Текст: {kbText}");
+
+            var tStyles = res["text_styles"] as JArray;
+            var dStyles = res["dim_styles"] as JArray;
+            assert(tStyles != null && tStyles.Count >= 1 && dStyles != null && dStyles.Count >= 1,
+                $"W6-2-04 missing text/dim styles: {res}");
+
+            var titleBlocks = res["title_blocks"] as JArray;
+            assert(titleBlocks != null && titleBlocks.Count >= 1,
+                $"W6-2-04 expected detected title block with attribute map: {titleBlocks}");
+            var tb0 = titleBlocks[0] as JObject;
+            assert(tb0 != null && tb0["attribute_tags"] is JArray tbAttrs && tbAttrs.Count >= 3,
+                $"W6-2-04 title block missing attribute_tags: {tb0}");
+
+            var symBlocks = res["symbol_blocks"] as JArray;
+            var pumpBlk = symBlocks?.OfType<JObject>().FirstOrDefault(b => b.Value<string>("name") == "КБ_УГО_Насос");
+            assert(pumpBlk != null, $"W6-2-04 missing UGO symbol block КБ_УГО_Насос: {symBlocks}");
+            var ports = pumpBlk["port_candidates"] as JArray;
+            assert(ports != null && ports.Count >= 2 &&
+                   Math.Abs(pumpBlk.Value<double>("width") - 16.0) < 0.5,
+                $"W6-2-04 expected width~16 and >=2 port_candidates on КБ_УГО_Насос: {pumpBlk}");
+        }
     }
 }

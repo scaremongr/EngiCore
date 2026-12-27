@@ -79,6 +79,7 @@ HEADERS += \
     $$PWD/intl/AiComplexScriptEngine.h \
     $$PWD/intl/AiDrawingProfile.h \
     $$PWD/intl/AiLocalizationCatalog.h \
+    $$PWD/intl/AiOrgTemplateExtractor.h \
     $$PWD/intl/AiPilotProfileKit.h \
     $$PWD/intl/AiProfileSdkKit.h \
     $$PWD/intl/AiProfileSeparationGuard.h \
@@ -199,6 +200,7 @@ SOURCES += \
     $$PWD/intl/AiComplexScriptEngine.cpp \
     $$PWD/intl/AiDrawingProfile.cpp \
     $$PWD/intl/AiLocalizationCatalog.cpp \
+    $$PWD/intl/AiOrgTemplateExtractor.cpp \
     $$PWD/intl/AiPilotProfileKit.cpp \
     $$PWD/intl/AiProfileSdkKit.cpp \
     $$PWD/intl/AiProfileSeparationGuard.cpp \

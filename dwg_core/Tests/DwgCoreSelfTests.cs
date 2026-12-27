@@ -5032,6 +5032,9 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             PortSchematicAndTemplateTests.RunPortSchematicTests(dir, Assert);
             passed.Add("w6_2_03_port_schematic_engine");
 
+            PortSchematicAndTemplateTests.RunTemplateExtractorTests(dir, Assert);
+            passed.Add("w6_2_04_dwg_template_extractor");
+
             swTotal.Stop();
             return new JObject
             {

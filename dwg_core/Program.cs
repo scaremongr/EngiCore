@@ -102,6 +102,38 @@ namespace AiDwgCore
                 }
             }
 
+            // 2d. Extract corporate DWG/DXF template profile (AiDwgCore --extract-template <file1> [<file2> ...] [--out <json>])
+            if (args != null && args.Any(a => string.Equals(a, "--extract-template", StringComparison.OrdinalIgnoreCase)))
+            {
+                try
+                {
+                    var files = new JArray();
+                    string outJsonPath = null;
+                    for (int i = 0; i < args.Length; i++)
+                    {
+                        if (string.Equals(args[i], "--extract-template", StringComparison.OrdinalIgnoreCase)) continue;
+                        if ((args[i] == "--out" || args[i] == "--res") && i + 1 < args.Length) { outJsonPath = args[++i]; continue; }
+                        if (!args[i].StartsWith("-")) files.Add(args[i]);
+                    }
+                    var req = new JObject { ["file_paths"] = files };
+                    var res = DwgTemplateExtractor.ExtractTemplate(req);
+                    string json = new JObject { ["ok"] = true, ["result"] = res }.ToString(Formatting.Indented);
+                    if (!string.IsNullOrWhiteSpace(outJsonPath))
+                    {
+                        var dir = Path.GetDirectoryName(Path.GetFullPath(outJsonPath));
+                        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                        File.WriteAllText(outJsonPath, json, new UTF8Encoding(false));
+                    }
+                    Console.WriteLine(json);
+                    return 0;
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine(new JObject { ["ok"] = false, ["error"] = ex.Message }.ToString(Formatting.Indented));
+                    return 1;
+                }
+            }
+
             // 3. Single-shot CLI mode (--req <file> --res <file> or stdin/stdout) — 100% backward compatible
             string reqPath = null;
             string resPath = null;
@@ -275,6 +307,8 @@ namespace AiDwgCore
                     return MepNetworkAnalyzer.AnalyzeMepNetwork(req);
                 case "extract_block_catalog":
                     return BlockLibraryImporter.ExtractBlockCatalog(req);
+                case "extract_template":
+                    return DwgTemplateExtractor.ExtractTemplate(req);
 
                 // Milestones 11-13: Multi-Sheet Vector PDF Album Publisher, GOST 21.110 BOQ Takeoff, & SPDS Auto-Dimensioning
                 case "publish_dwg_album":

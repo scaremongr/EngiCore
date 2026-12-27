@@ -44,6 +44,7 @@ public:
     static QJsonObject coordinateDwgDrawings(const QJsonObject &args);
     static QJsonObject analyzeMepNetwork(const QJsonObject &args);
     static QJsonObject extractDwgBlockCatalog(const QJsonObject &args);
+    static QJsonObject extractDwgTemplate(const QJsonObject &args);
     static QJsonObject publishDwgAlbum(const QJsonObject &args);
     static QJsonObject extractDwgBoq(const QJsonObject &args);
     static QJsonObject autoDimensionDwg(const QJsonObject &args);

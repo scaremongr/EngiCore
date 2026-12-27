@@ -5281,6 +5281,41 @@ QJsonObject AiDwgEngine::extractDwgBlockCatalog(const QJsonObject &args)
     return makeOk(resObj);
 }
 
+QJsonObject AiDwgEngine::extractDwgTemplate(const QJsonObject &args)
+{
+    QJsonArray filesArr = args.value(QStringLiteral("file_paths")).toArray();
+    const QString singlePath = args.value(QStringLiteral("file_path")).toString().trimmed();
+    if (!singlePath.isEmpty()) {
+        bool exists = false;
+        for (const QJsonValue &v : filesArr) {
+            if (v.toString().compare(singlePath, Qt::CaseInsensitive) == 0) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) filesArr.append(singlePath);
+    }
+    if (filesArr.isEmpty()) {
+        return makeError(QStringLiteral("extractDwgTemplate requires at least one file_path or file_paths entry."));
+    }
+
+    QJsonArray nativeFiles;
+    for (const QJsonValue &v : filesArr) {
+        const QString p = v.toString().trimmed();
+        if (!p.isEmpty()) nativeFiles.append(QDir::toNativeSeparators(p));
+    }
+
+    QJsonObject req{
+        {QStringLiteral("op"), QStringLiteral("extract_template")},
+        {QStringLiteral("file_paths"), nativeFiles}
+    };
+    const QJsonObject resp = runDwgCore(req, 60000);
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        return resp;
+    }
+    return makeOk(resp.value(QStringLiteral("result")).toObject());
+}
+
 QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
 {
     const QString tempDir = defaultTempDir();

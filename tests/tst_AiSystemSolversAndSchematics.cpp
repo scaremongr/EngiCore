@@ -1,11 +1,19 @@
 #include <QtTest/QtTest>
 
+#include "AiCadOfficeEngine.h"
+#include "AiDwgEngine.h"
+#include "AiExcelProEngine.h"
 #include "AiToolCancellation.h"
 #include "engineering/AiCalcRegistry.h"
 #include "engineering/AiSystemSolvers.h"
+#include "intl/AiOrgTemplateExtractor.h"
+#include "intl/AiStandardsPackManager.h"
 
+#include <QDir>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QTemporaryDir>
 #include <atomic>
 #include <cmath>
 
@@ -29,6 +37,7 @@ private slots:
     void testVentilationDuctNetworkRoundAndRect();
     void testElectricalDistributionTreeFullHierarchyAndSchematicGraph();
     void testNetworkAndElectricalFailureCasesAndCancel();
+    void testOrgTemplateExtractorAndAuditCycle();
 };
 
 void TestAiSystemSolversAndSchematics::testRegistryExposesSystemSolvers()
@@ -658,6 +667,159 @@ void TestAiSystemSolversAndSchematics::testNetworkAndElectricalFailureCasesAndCa
     QCOMPARE(rCan1.status, AiCalcStatus::Cancelled);
     const AiCalcResult rCan2 = AiCalcRegistry::execute(QStringLiteral("electrical_distribution_tree"), zeroImp);
     QCOMPARE(rCan2.status, AiCalcStatus::Cancelled);
+}
+
+void TestAiSystemSolversAndSchematics::testOrgTemplateExtractorAndAuditCycle()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    // 1. Create reference DWG, DOCX, and XLSX corporate sample files
+    const QString refDwg = tmp.filePath(QStringLiteral("ref_org.dwg"));
+    const QJsonObject dwgBuild = AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {QStringLiteral("output_path"), refDwg},
+        {QStringLiteral("standard_profile"), QStringLiteral("RU_GOST")},
+        {QStringLiteral("render_preview"), false},
+        {QStringLiteral("layers"), QJsonArray{
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("КБ_Стены")}, {QStringLiteral("color"), 7}, {QStringLiteral("lineweight_mm"), 0.50}},
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("КБ_Текст")}, {QStringLiteral("color"), 2}, {QStringLiteral("lineweight_mm"), 0.25}}
+        }},
+        {QStringLiteral("entities"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("КБ_Стены")},
+                        {QStringLiteral("p1"), QJsonArray{0, 0}}, {QStringLiteral("p2"), QJsonArray{120, 0}}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("layer"), QStringLiteral("КБ_Текст")},
+                        {QStringLiteral("pos"), QJsonArray{40, 20}}, {QStringLiteral("text"), QStringLiteral("Эталон")}, {QStringLiteral("height"), 3.5}}
+        }},
+        {QStringLiteral("gost_sheet"), QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("Лист 1")},
+            {QStringLiteral("format"), QStringLiteral("A3")},
+            {QStringLiteral("orientation"), QStringLiteral("landscape")},
+            {QStringLiteral("form"), 3},
+            {QStringLiteral("organization"), QStringLiteral("АО «КБ Промстрой»")},
+            {QStringLiteral("code"), QStringLiteral("КБ-01-ОВ")},
+            {QStringLiteral("drawing_title"), QStringLiteral("Эталонная схема")}
+        }}
+    });
+    QVERIFY2(dwgBuild.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(dwgBuild).toJson()));
+    QVERIFY(QFileInfo::exists(refDwg));
+
+    const QString refDocx = tmp.filePath(QStringLiteral("ref_org.docx"));
+    const QJsonObject docxBuild = AiCadOfficeEngine::buildGostDocx(QJsonObject{
+        {QStringLiteral("output_path"), refDocx},
+        {QStringLiteral("title"), QStringLiteral("Пояснительная записка (Эталон)")},
+        {QStringLiteral("organization"), QStringLiteral("АО «КБ Промстрой»")},
+        {QStringLiteral("code"), QStringLiteral("КБ-01-ПЗ")},
+        {QStringLiteral("blocks"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("heading")}, {QStringLiteral("level"), 1}, {QStringLiteral("text"), QStringLiteral("1. Общие положения")}},
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), QStringLiteral("Эталонный текст пояснительной записки по ГОСТ 21.101.")}}
+        }}
+    });
+    QVERIFY2(docxBuild.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(docxBuild).toJson()));
+    QVERIFY(QFileInfo::exists(refDocx));
+
+    const QString refXlsx = tmp.filePath(QStringLiteral("ref_org.xlsx"));
+    const QJsonObject xlsxBuild = AiExcelProEngine::buildExcelPro(QJsonObject{
+        {QStringLiteral("output_path"), refXlsx},
+        {QStringLiteral("sheets"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Спецификация")},
+                {QStringLiteral("headers"), QJsonArray{
+                    QStringLiteral("Поз."), QStringLiteral("Наименование"), QStringLiteral("Тип, марка"),
+                    QStringLiteral("Ед. изм."), QStringLiteral("Кол.")
+                }},
+                {QStringLiteral("rows"), QJsonArray{
+                    QJsonArray{1, QStringLiteral("Насос циркуляционный"), QStringLiteral("UPS 32-80"), QStringLiteral("шт."), 2}
+                }}
+            }
+        }}
+    });
+    QVERIFY2(xlsxBuild.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(xlsxBuild).toJson()));
+    QVERIFY(QFileInfo::exists(refXlsx));
+
+    // 2. Extract corporate standard pack from all 3 reference files and activate snapshot
+    const QString repoRoot = tmp.filePath(QStringLiteral("standards_repo"));
+    AiOrgTemplateExtractRequest req;
+    req.packId = QStringLiteral("org.kb-promstroy");
+    req.version = QStringLiteral("1.0.0");
+    req.organizationName = QStringLiteral("АО «КБ Промстрой»");
+    req.region = QStringLiteral("RU");
+    req.dwgSamples = {refDwg};
+    req.docxSamples = {refDocx};
+    req.xlsxSamples = {refXlsx};
+    req.repositoryRoot = repoRoot;
+    req.activateSnapshot = true;
+
+    const AiOrgTemplateExtractResult extRes = AiOrgTemplateExtractor::extractAndBuildPack(req);
+    QVERIFY2(extRes.ok, qPrintable(extRes.errorMessage));
+    QVERIFY2(extRes.validation.ok, qPrintable(extRes.validation.errorMessage));
+    QVERIFY2(extRes.activation.ok, qPrintable(extRes.activation.errorMessage));
+
+    // Independently validate via AiStandardsPackManager
+    AiStandardsPackManager mgr(repoRoot);
+    const AiStandardsPackValidationResult vCheck = AiStandardsPackManager::validatePackDirectory(extRes.packDirectory);
+    QVERIFY2(vCheck.ok, qPrintable(vCheck.errorMessage));
+    const AiStandardsSnapshotLoadResult snap = mgr.openRuntimeSnapshot();
+    QVERIFY2(snap.ok && snap.snapshot.containsPack(QStringLiteral("org.kb-promstroy")), qPrintable(snap.errorMessage));
+
+    // 3. Audit conforming files -> compliant == true
+    const AiOrgAuditResult audDwgOk = AiOrgTemplateExtractor::auditAgainstOrgPack(refDwg, vCheck.descriptor);
+    QVERIFY2(audDwgOk.ok && audDwgOk.compliant, qPrintable(QJsonDocument(audDwgOk.toJson()).toJson()));
+
+    const AiOrgAuditResult audDocxOk = AiOrgTemplateExtractor::auditAgainstOrgPack(refDocx, vCheck.descriptor);
+    QVERIFY2(audDocxOk.ok && audDocxOk.compliant, qPrintable(QJsonDocument(audDocxOk.toJson()).toJson()));
+
+    const AiOrgAuditResult audXlsxOk = AiOrgTemplateExtractor::auditAgainstOrgPack(refXlsx, vCheck.descriptor);
+    QVERIFY2(audXlsxOk.ok && audXlsxOk.compliant, qPrintable(QJsonDocument(audXlsxOk.toJson()).toJson()));
+
+    // 4. Audit violating DWG (rogue layer + missing title block) -> compliant == false with specific violation codes
+    const QString badDwg = tmp.filePath(QStringLiteral("bad_org.dwg"));
+    const QJsonObject badDwgBuild = AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {QStringLiteral("output_path"), badDwg},
+        {QStringLiteral("render_preview"), false},
+        {QStringLiteral("layers"), QJsonArray{
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("ROGUE_UNAPPROVED_LAYER")}, {QStringLiteral("color"), 1}}
+        }},
+        {QStringLiteral("entities"), QJsonArray{
+            QJsonObject{{QStringLiteral("type"), QStringLiteral("line")}, {QStringLiteral("layer"), QStringLiteral("ROGUE_UNAPPROVED_LAYER")},
+                        {QStringLiteral("p1"), QJsonArray{0, 0}}, {QStringLiteral("p2"), QJsonArray{50, 0}}}
+        }}
+    });
+    QVERIFY(badDwgBuild.value(QStringLiteral("ok")).toBool());
+
+    const AiOrgAuditResult audDwgBad = AiOrgTemplateExtractor::auditAgainstOrgPack(badDwg, vCheck.descriptor);
+    QVERIFY(audDwgBad.ok);
+    QVERIFY(!audDwgBad.compliant);
+    bool foundLayerViol = false;
+    bool foundTbViol = false;
+    for (const auto& v : audDwgBad.violations) {
+        if (v.code == QStringLiteral("unauthorized_layer")) foundLayerViol = true;
+        if (v.code == QStringLiteral("missing_title_block")) foundTbViol = true;
+    }
+    QVERIFY2(foundLayerViol, qPrintable(QJsonDocument(audDwgBad.toJson()).toJson()));
+    QVERIFY2(foundTbViol, qPrintable(QJsonDocument(audDwgBad.toJson()).toJson()));
+
+    // 5. Audit violating XLSX (missing required corporate specification columns) -> compliant == false
+    const QString badXlsx = tmp.filePath(QStringLiteral("bad_org.xlsx"));
+    const QJsonObject badXlsxBuild = AiExcelProEngine::buildExcelPro(QJsonObject{
+        {QStringLiteral("output_path"), badXlsx},
+        {QStringLiteral("sheets"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("Черновик")},
+                {QStringLiteral("headers"), QJsonArray{QStringLiteral("Заметка"), QStringLiteral("Сумма")}},
+                {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("Тест"), 42}}}
+            }
+        }}
+    });
+    QVERIFY(badXlsxBuild.value(QStringLiteral("ok")).toBool());
+
+    const AiOrgAuditResult audXlsxBad = AiOrgTemplateExtractor::auditAgainstOrgPack(badXlsx, vCheck.descriptor);
+    QVERIFY(audXlsxBad.ok);
+    QVERIFY(!audXlsxBad.compliant);
+    bool foundColViol = false;
+    for (const auto& v : audXlsxBad.violations) {
+        if (v.code == QStringLiteral("missing_required_column")) foundColViol = true;
+    }
+    QVERIFY2(foundColViol, qPrintable(QJsonDocument(audXlsxBad.toJson()).toJson()));
 }
 
 QTEST_MAIN(TestAiSystemSolversAndSchematics)
