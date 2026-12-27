@@ -172,6 +172,7 @@ struct AiLlmResponse {
     /// Empty when the model finished by itself. Otherwise the answer is only a part: max_tokens, context_window,
     /// content_filter, refusal, interrupted (the provider stopped), stream_interrupted, or the provider's own word.
     QString incompleteReason;
+    bool retryable = false;    // ok=false without any answer: the connection broke or the model returned nothing
     QString unofferedToolCall; // the text contains an explicit call to a tool that was not offered
     QString verbatimContent;           // untrimmed text of a truncated answer, needed to continue it seamlessly
     AiTransportMetadata transport;
@@ -306,6 +307,7 @@ private:
         QString error;
         int retryAfterSec = -1;
         bool interrupted = false; // headers arrived, but the connection broke before the end of the body
+        QString location;         // target of a 3xx answer
     };
 
     using HttpCallback = std::function<void(const HttpResult &)>;
@@ -333,7 +335,7 @@ private:
                        std::shared_ptr<StreamProgress> progress = nullptr);
     void dispatchHttpAttempt(const std::shared_ptr<PendingHttpRequest> &req, int attempt);
     /// Decides what follows a finished attempt: parameter adaptation, a delayed retry or the callback.
-    void completeHttpAttempt(const std::shared_ptr<PendingHttpRequest> &req, int attempt, const HttpResult &result);
+    void completeHttpAttempt(const std::shared_ptr<PendingHttpRequest> &req, int attempt, const HttpResult &received);
     /// Closes a request whose connection has been silent for longer than allowed.
     void checkStreamActivity();
     /// Empty when the body is complete enough to be parsed, otherwise the error to show.

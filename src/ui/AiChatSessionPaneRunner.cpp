@@ -962,8 +962,11 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
     }
 
     const bool hasNewMasked = stats.uniqueMaskedItems > mLastReportedDlpUniqueCount;
+    // Pictures cannot be masked. The user who switched masking on has to know that they leave as they are.
+    const bool hasNewPictures = applyMasking && stats.imagesSent > mLastReportedUnmaskedImages;
     const bool shouldReport = showBlockInChat && purpose == QLatin1String("chat") &&
         ((mAgentStepCount == 0 && (stats.maskedOccurrences > 0 || stats.imagesStripped > 0)) ||
+         hasNewPictures ||
          (mAgentStepCount > 0 && (hasNewMasked || stats.imagesStripped > 0)));
     if (shouldReport) {
         mLastReportedDlpUniqueCount = qMax(mLastReportedDlpUniqueCount, stats.uniqueMaskedItems);
@@ -974,6 +977,11 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
         }
         if (stats.imagesStripped > 0) {
             notes << tr("скрыто изображений Vision: <b>%1</b>").arg(stats.imagesStripped);
+        }
+        if (hasNewPictures) {
+            mLastReportedUnmaskedImages = stats.imagesSent;
+            notes << tr("изображений отправлено без обезличивания: <b>%1</b> (текст на них не скрывается, "
+                        "запретить отправку можно в настройках конфиденциальности)").arg(stats.imagesSent);
         }
         appendSystemNote(tr("🛡️ Защита данных (%1 %2): %3.")
                              .arg(AiPrivacyShield::tierBadge(check.tier),
@@ -1541,6 +1549,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
 
         AiAgentRunnerConfig rCfg;
         rCfg.profile = profile;
+        rCfg.userRequestText = mLastTurnUserText;
         rCfg.systemPrompt = effectiveSystemPrompt();
         rCfg.toolScope = mToolScope;
         rCfg.compactTools = mEconomyMode;
@@ -1661,8 +1670,10 @@ void AiChatSessionPane::sendChatCompletionRequest()
 
         mActiveCoreRunner = std::make_shared<AiAgentRunner>(runCtx, rCfg, rDeps);
         std::weak_ptr<void> weakLife(mRunnerObserverLifetime);
-        mActiveCoreRunner->addObserver(weakLife, [selfGuard](const AiAgentEvent &ev) {
-            if (!selfGuard) return;
+        const AiAgentRunner *runner = mActiveCoreRunner.get();
+        mActiveCoreRunner->addObserver(weakLife, [selfGuard, runner](const AiAgentEvent &ev) {
+            // A stopped run can still finish its last tool after the next request or a new chat has begun.
+            if (!selfGuard || selfGuard->mActiveCoreRunner.get() != runner) return;
 
             if (ev.kind == QLatin1String("tool_groups_activated")) {
                 for (const QJsonValue &gv : ev.payload.value(QStringLiteral("groups")).toArray()) {
@@ -1681,6 +1692,13 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 if (selfGuard->mAgentTelemetryBar) {
                     selfGuard->mAgentTelemetryBar->updateRunnerState(label, true);
                 }
+                if (ev.state == AiAgentRunState::RequestingModel && !runner->messages().isEmpty()) {
+                    // Finished steps must survive a crash or a power cut in the middle of a long run.
+                    selfGuard->mMessages = runner->messages();
+                    selfGuard->scheduleSessionSave(60);
+                }
+            } else if (ev.kind == QLatin1String("degenerate_response_retry")) {
+                selfGuard->clearActiveStreamingUiState(); // the next attempt writes the text from the start
             } else if (ev.kind == QLatin1String("context_budget_updated")) {
                 if (selfGuard->mAgentTelemetryBar) {
                     AiMeasuredContextBudget b;
@@ -1839,6 +1857,10 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 selfGuard->setBusyPhase(tr("Инструмент: %1…").arg(friendlyToolName(tName)));
                 if (selfGuard->mActiveCoreRunner) {
                     selfGuard->mTurnVerificationLedger = selfGuard->mActiveCoreRunner->verificationLedger();
+                    if (AiAgentRunner::isTerminalState(ev.state)) { // stopped by the user while this tool worked
+                        selfGuard->mMessages = runner->messages();
+                        selfGuard->scheduleSessionSave(60);
+                    }
                 }
                 if (selfGuard->mExecutionMode == AiExecutionMode::PlanStaging) {
                     selfGuard->syncOverlayDraftsToStagedActions();
@@ -2021,12 +2043,17 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     else if (ev.kind == QLatin1String("edit_verification_failed")) stateLabel = tr("Ошибка проверки");
                     selfGuard->mAgentTelemetryBar->updateRunnerState(stateLabel, true);
                 }
+                const QString answerText = ev.payload.value(QStringLiteral("content")).toString().trimmed();
+                if (!answerText.isEmpty()) selfGuard->appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, answerText);
                 if (!(ev.kind == QLatin1String("cancelled") && selfGuard->mIgnoreNextRunnerCancelNote)) {
-                    const QString displayErr = errMsg.isEmpty()
+                    QString displayErr = errMsg.isEmpty()
                         ? (ev.kind == QLatin1String("cancelled")
                                ? tr("Выполнение агента отменено.")
                                : tr("Выполнение остановлено (%1).").arg(ev.kind))
                         : errMsg;
+                    QStringList saved;
+                    for (const QJsonValue &f : ev.payload.value(QStringLiteral("saved_files")).toArray()) saved << f.toString();
+                    if (!saved.isEmpty()) displayErr += QLatin1Char(' ') + tr("Уже сохранены: %1.").arg(saved.join(QStringLiteral(", ")));
                     selfGuard->appendSystemNote(displayErr.toHtmlEscaped(), ev.kind != QLatin1String("cancelled"));
                 }
                 selfGuard->setBusy(false);

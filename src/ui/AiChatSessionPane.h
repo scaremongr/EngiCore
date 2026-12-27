@@ -701,6 +701,7 @@ private:
     QSet<int> mSessionInvolvedProjectIds;
     bool mSessionHasConfidentialRecord = false;
     int mLastReportedDlpUniqueCount = 0;
+    int mLastReportedUnmaskedImages = 0;
     bool mCurrentRequestMasked = false;
     bool mCompactRequestMasked = false;
     bool mBgKbRequestMasked = false;

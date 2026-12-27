@@ -1,6 +1,7 @@
 #include "AiDependencyPlan.h"
 
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include <QSet>
 
 namespace {
@@ -314,6 +315,7 @@ bool AiCycleAndNoOpGuard::isZeroEffectResult(const QString &toolName, const QJso
 void AiCycleAndNoOpGuard::reset()
 {
     mTargetHistory.clear();
+    mSameSuccess.clear();
 }
 
 AiCycleGuardDecision AiCycleAndNoOpGuard::checkBeforeExecute(const QString &toolName,
@@ -360,6 +362,16 @@ AiCycleGuardDecision AiCycleAndNoOpGuard::checkBeforeExecute(const QString &tool
         return dec;
     }
 
+    // 3. The same successful call with the same result: the model does not see that it has the answer already.
+    const int same = mSameSuccess.value(sig).count;
+    if (same >= 3) {
+        dec.blocked = true;
+        dec.denialCode = QStringLiteral("repeat_same_call");
+        dec.reason = QStringLiteral("Вызов '%1' с теми же параметрами уже выполнен %2 раза с тем же результатом, он есть выше. "
+                                    "Используйте его и переходите к следующему шагу или дайте итоговый ответ.").arg(toolName).arg(same);
+        return dec;
+    }
+
     // If the last failure was on the same toolName, but the caller changed arguments (fixed input), allow retry cleanly!
     return dec;
 }
@@ -378,4 +390,15 @@ void AiCycleAndNoOpGuard::recordResult(const QString &toolName,
     entry.ok = toolResult.value(QStringLiteral("ok")).toBool(false);
     entry.zeroEffect = entry.ok && isZeroEffectResult(toolName, toolResult);
     mTargetHistory[tKey].append(entry);
+
+    if (!entry.ok) return;
+    static const QRegularExpression kWriter(QStringLiteral(
+        "(^|_)(run|execute|fix|replace|save|assemble|merge|apply|propagate|create|generate|convert|export|insert|delete)(_|$)"));
+    const bool writes = isMutatingToolName(toolName) || kWriter.match(toolName).hasMatch();
+    SameSuccess same = mSameSuccess.value(entry.signature);
+    if (writes) mSameSuccess.clear(); // after a write the same read can be useful again
+    const QByteArray result = writes ? QByteArray() : QJsonDocument(toolResult).toJson(QJsonDocument::Compact);
+    same.count = same.result == result ? same.count + 1 : 1;
+    same.result = result;
+    mSameSuccess.insert(entry.signature, same);
 }

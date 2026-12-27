@@ -225,6 +225,7 @@ WebHttpReply httpRequestSync(const QString &method,
     QString currentUrl = urlStr;
     QString currentMethod = method;
     QByteArray currentBody = reqBody;
+    QList<QPair<QString, QString>> currentHeaders = headers;
 
     for (int hop = 0; hop <= 5; ++hop) {
         rep = WebHttpReply{};
@@ -327,7 +328,7 @@ WebHttpReply httpRequestSync(const QString &method,
         WinHttpSetOption(hRequest, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
 
         QString hdrBlock;
-        for (const auto &h : headers) {
+        for (const auto &h : std::as_const(currentHeaders)) {
             hdrBlock += h.first + QStringLiteral(": ") + h.second + QStringLiteral("\r\n");
         }
         if (!hdrBlock.isEmpty()) {
@@ -393,6 +394,10 @@ WebHttpReply httpRequestSync(const QString &method,
             if (!AiWebTools::validatePublicUrl(nextUrl, ssrfCheckCfg, &redirErr, true)) {
                 rep.error = QStringLiteral("Редирект заблокирован защитой SSRF/политики доменов (%1): %2").arg(nextUrl, redirErr);
                 return rep;
+            }
+            if (resolved.host().compare(url.host(), Qt::CaseInsensitive) != 0 ||
+                (url.scheme() == QLatin1String("https") && resolved.scheme() != url.scheme())) {
+                currentHeaders.clear(); // they can hold the key of the search provider
             }
             currentUrl = nextUrl;
             if (status == 303 || ((status == 301 || status == 302) && currentMethod.compare(QStringLiteral("POST"), Qt::CaseInsensitive) == 0)) {

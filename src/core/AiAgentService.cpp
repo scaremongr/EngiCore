@@ -4195,34 +4195,66 @@ QStringList AiAgentService::suggestSimilarToolNames(const QString &unknownName, 
     static QMutex sNamesMutex;
     static quint64 sNamesGen = 0;
     static QStringList sAllNames;
+    static QHash<QString, QString> sAbout;
     const quint64 curGen = AiHostRegistry::toolProvidersGeneration();
 
     QStringList allNames;
+    QHash<QString, QString> about;
     {
         QMutexLocker lk(&sNamesMutex);
         if (sNamesGen != curGen || sAllNames.isEmpty()) {
             sAllNames.clear();
+            sAbout.clear();
             AiAgentService tmp;
             for (const QJsonValue &v : tmp.toolDefinitions()) {
                 const QString n = v.toObject().value("name").toString();
-                if (!n.isEmpty()) sAllNames.append(n);
+                if (n.isEmpty()) continue;
+                sAllNames.append(n);
+                sAbout.insert(n, v.toObject().value("description").toString().left(400).toLower());
             }
             sNamesGen = curGen;
         }
         allNames = sAllNames;
+        about = sAbout;
     }
 
     const QString low = unknownName.trimmed().toLower();
     if (low.isEmpty()) return {};
 
     QList<QPair<int, QString>> scored;
+    // A model that forgot the name usually keeps the action and the object: "merge_pdf", "create_word_document".
+    // The object says more than the action, and "document" says almost nothing.
+    static const QList<QStringList> kActions = {
+        {"create", "build", "make", "generate", "new", "write"}, {"read", "inspect", "open", "get", "parse", "load", "view", "audit", "extract"},
+        {"edit", "update", "modify", "change", "replace"}, {"merge", "combine", "join", "assemble"},
+        {"check", "audit", "verify", "validate", "review"}, {"compare", "diff"}, {"find", "search", "query"}, {"list"}};
+    static const QList<QStringList> kObjects = {
+        {"calc", "calculate", "compute", "calculator"}, {"word", "docx", "doc"}, {"excel", "xlsx", "xls", "spreadsheet"},
+        {"dwg", "dxf", "cad", "drawing", "autocad"}, {"folder", "directory", "files", "dir"}, {"ifc", "bim"}};
+    static const QStringList kVague = {"document", "documents", "file", "tool", "data"};
     const QStringList tokens = low.split(QRegularExpression(QStringLiteral("[^a-z0-9]+")), Qt::SkipEmptyParts);
     for (const QString &cand : allNames) {
         const QString cLow = cand.toLower();
-        int score = levenshteinDistance(low, cLow) * 10;
+        const QStringList words = cLow.split(QLatin1Char('_'), Qt::SkipEmptyParts);
+        int score = levenshteinDistance(low, cLow);
         if (cLow.contains(low) || low.contains(cLow)) score -= 40;
         for (const QString &tok : tokens) {
-            if (tok.size() >= 3 && cLow.contains(tok)) score -= 18;
+            if (tok.size() < 2) continue;
+            QStringList same{tok};
+            bool action = false;
+            for (const QStringList &group : kActions) {
+                if (group.contains(tok)) { same = group; action = true; break; }
+            }
+            for (const QStringList &group : kObjects) {
+                if (group.contains(tok)) same = group;
+            }
+            const int weight = kVague.contains(tok) ? 10 : action ? 25 : 40;
+            const auto isWord = [&](const QString &w) { return words.contains(w); };
+            const auto isMentioned = [&](const QString &w) { return about.value(cand).contains(w); };
+            if (isWord(tok)) score -= weight;
+            else if (std::any_of(same.cbegin(), same.cend(), isWord)) score -= weight - 5;
+            else if (tok.size() >= 4 && cLow.contains(tok)) score -= weight / 2;
+            else if (!action && std::any_of(same.cbegin(), same.cend(), isMentioned)) score -= weight / 2;
         }
         scored.append({score, cand});
     }
@@ -4834,6 +4866,70 @@ QJsonObject AiAgentService::executeTool(const QString &toolName,
     return executeToolInternal(toolName, rawArguments, ctx, /*bypassPolicyFloor=*/false);
 }
 
+namespace {
+
+/// Tells the model how to correct a wrong path: which file was probably meant, or where files may be written.
+void addArgumentHint(const QString &toolName, const QJsonObject &args, const AiFileBoundaryContext &limits, QJsonObject &res,
+                 const QJsonObject &schema = {})
+{
+    if (res.value(QStringLiteral("ok")).toBool() || res.contains(QStringLiteral("hint"))) return;
+    // The object with the inputs was forgotten, and the message of the tool knows nothing about its name.
+    const QJsonObject properties = schema.value(QStringLiteral("properties")).toObject();
+    const QString error = res.value(QStringLiteral("error")).toString();
+    if (properties.contains(QStringLiteral("params")) && args.value(QStringLiteral("params")).toObject().isEmpty() &&
+        error.contains(QStringLiteral("Missing required input"))) {
+        res.insert(QStringLiteral("hint"), QStringLiteral("Исходные данные передаются объектом в параметре params."));
+        return;
+    }
+    if (properties.contains(QStringLiteral("file_path")) && args.value(QStringLiteral("file_path")).toString().trimmed().isEmpty() &&
+        error.trimmed().endsWith(QLatin1Char(':'))) {
+        res.insert(QStringLiteral("hint"), QStringLiteral("Путь к файлу не передан. Укажите его в параметре file_path."));
+        return;
+    }
+    if (res.value(QStringLiteral("denial_code")).toString() == QLatin1String("write_path_outside_boundary")) {
+        const QString root = !limits.workspaceOutputRoot.isEmpty() ? limits.workspaceOutputRoot : limits.allowedWriteRoots.value(0);
+        if (!root.isEmpty()) {
+            res.insert(QStringLiteral("hint"), QStringLiteral("Файлы можно сохранять только в папку: %1").arg(QDir::toNativeSeparators(root)));
+        }
+        return;
+    }
+    QList<AiFileBoundaryPathEntry> reads, writes;
+    AiFileBoundaryPolicy::extractToolPaths(toolName, args, reads, writes);
+    for (const AiFileBoundaryPathEntry &r : std::as_const(reads)) {
+        const QString wanted = QDir::fromNativeSeparators(r.rawPath.trimmed());
+        const QFileInfo fi(wanted);
+        if (wanted.isEmpty() || AiFileBoundaryPolicy::isNetworkOrUncPath(wanted) || fi.exists()) continue;
+        QStringList roots = limits.allowedReadRoots;
+        if (roots.isEmpty() && !limits.enforceBoundaries && fi.isAbsolute() && fi.dir().exists()) roots << fi.path();
+        if (roots.isEmpty()) return;
+        // The same name in another folder first, then files of the same type with the closest name.
+        QStringList same;
+        QList<QPair<int, QString>> similar;
+        int seen = 0;
+        for (const QString &dir : std::as_const(roots)) {
+            QDirIterator it(dir, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
+            while (it.hasNext() && ++seen <= 5000) {
+                const QFileInfo f(it.next());
+                if (f.fileName().compare(fi.fileName(), Qt::CaseInsensitive) == 0) same << f.filePath();
+                else if (f.suffix().compare(fi.suffix(), Qt::CaseInsensitive) == 0) {
+                    similar.append({levenshteinDistance(f.completeBaseName().left(60).toLower(), fi.completeBaseName().left(60).toLower()), f.filePath()});
+                }
+            }
+        }
+        std::sort(same.begin(), same.end());
+        std::sort(similar.begin(), similar.end());
+        for (const auto &s : std::as_const(similar)) same << s.second;
+        QStringList names;
+        for (const QString &f : same.mid(0, 8)) names << QDir::toNativeSeparators(f);
+        res.insert(QStringLiteral("hint"),
+                   names.isEmpty() ? QStringLiteral("Файла «%1» нет, похожих в папке тоже нет. Список файлов даёт list_attached_folder.").arg(r.rawPath)
+                                   : QStringLiteral("Файла «%1» нет. Есть похожие: %2").arg(r.rawPath, names.join(QStringLiteral("; "))));
+        return;
+    }
+}
+
+} // namespace
+
 QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
                                                  const QJsonObject &rawArguments,
                                                  const AiToolExecutionContext &ctx,
@@ -4844,12 +4940,14 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         ? AiToolAccessPolicy::evaluate(toolName, rawArguments, ctx, toolDefinitions())
         : evaluateToolAccess(toolName, rawArguments, ctx);
     if (!dec.allowed) {
-        return AiToolAccessPolicy::makeDeniedResponse(dec);
+        QJsonObject denied = AiToolAccessPolicy::makeDeniedResponse(dec);
+        addArgumentHint(toolName, dec.normalizedArgs, ctx.fileBoundary, denied);
+        return denied;
     }
     const QJsonObject &arguments = dec.effectiveArgs;
     const AiDwgBoundaryScope drawingLimits(arguments);
+    QJsonObject effSchema;
     {
-        QJsonObject effSchema;
         for (const QJsonValue &dv : toolDefinitions()) {
             const QJsonObject dObj = dv.toObject();
             if (dObj.value(QStringLiteral("name")).toString() == toolName) {
@@ -5128,6 +5226,7 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
     if (!res.value("ok").toBool() && silentGuard && silentGuard->hasErrors()) {
         res.insert("error", silentGuard->appendToError(res.value("error").toString()));
     }
+    addArgumentHint(toolName, arguments, ctx.fileBoundary, res, effSchema);
     return res;
 }
 
