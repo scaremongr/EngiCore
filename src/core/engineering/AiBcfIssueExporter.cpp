@@ -7,10 +7,12 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QUuid>
 #include <QXmlStreamReader>
 #include <QXmlStreamWriter>
 
+#include <algorithm>
 #include <array>
 #include <vector>
 
@@ -118,21 +120,31 @@ bool writeStoreZipArchive(const QString& outputPath,
     appendLe32(archive, cdOffset);
     appendLe16(archive, 0u);
 
-    QFile outFile(outputPath);
-    if (!outFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QSaveFile outFile(outputPath);
+    if (!outFile.open(QIODevice::WriteOnly)) {
         if (errOut) {
             *errOut = QStringLiteral("Cannot open BCF output file '%1': %2").arg(outputPath, outFile.errorString());
         }
         return false;
     }
-    if (outFile.write(archive) != archive.size()) {
+    if (entries.size() > 0xFFFF) {
+        if (errOut) *errOut = QStringLiteral("Too many topics for one BCF archive (%1 parts, the limit is 65535).").arg(entries.size());
+        return false;
+    }
+    if (outFile.write(archive) != archive.size() || !outFile.commit()) {
         if (errOut) {
             *errOut = QStringLiteral("Short write on BCF output '%1'.").arg(outputPath);
         }
         return false;
     }
-    outFile.close();
     return true;
+}
+
+/// Text without the control characters that XML 1.0 does not allow.
+QString xmlText(QString s, const QString& fallback = {})
+{
+    s.removeIf([](QChar c) { return c.unicode() < 0x20 && c != QLatin1Char('\t') && c != QLatin1Char('\n') && c != QLatin1Char('\r'); });
+    return s.trimmed().isEmpty() ? fallback : s;
 }
 
 QByteArray buildVersionXml(const QString& version)
@@ -143,13 +155,14 @@ QByteArray buildVersionXml(const QString& version)
     w.writeStartDocument(QStringLiteral("1.0"));
     w.writeStartElement(QStringLiteral("Version"));
     w.writeAttribute(QStringLiteral("VersionId"), version);
-    w.writeTextElement(QStringLiteral("DetailedVersion"), version);
+    if (version == QLatin1String("2.1")) w.writeTextElement(QStringLiteral("DetailedVersion"), version); // removed in 3.0
     w.writeEndElement();
     w.writeEndDocument();
     return ba;
 }
 
-QByteArray buildMarkupXml(const AiBcfTopic& topic, const QString& viewpointFile)
+/// Element order follows markup.xsd of BCF 2.1 and 3.0.
+QByteArray buildMarkupXml(const AiBcfTopic& topic, const QString& viewpointFile, const QString& vpGuid, bool v3)
 {
     QByteArray ba;
     QXmlStreamWriter w(&ba);
@@ -157,23 +170,60 @@ QByteArray buildMarkupXml(const AiBcfTopic& topic, const QString& viewpointFile)
     w.writeStartDocument(QStringLiteral("1.0"));
     w.writeStartElement(QStringLiteral("Markup"));
 
+    auto viewpoint = [&](const QString& element) {
+        w.writeStartElement(element);
+        w.writeAttribute(QStringLiteral("Guid"), vpGuid);
+        w.writeTextElement(QStringLiteral("Viewpoint"), viewpointFile);
+        w.writeEndElement();
+    };
+
     w.writeStartElement(QStringLiteral("Topic"));
     w.writeAttribute(QStringLiteral("Guid"), topic.topicGuid);
     w.writeAttribute(QStringLiteral("TopicType"), QStringLiteral("Issue"));
     w.writeAttribute(QStringLiteral("TopicStatus"), topic.topicStatus);
     w.writeTextElement(QStringLiteral("Title"), topic.title);
     w.writeTextElement(QStringLiteral("Priority"), topic.priority);
-    w.writeTextElement(QStringLiteral("CreationAuthor"),
-                       topic.author.isEmpty() ? QStringLiteral("AiCore") : topic.author);
-    w.writeTextElement(QStringLiteral("Description"), topic.description);
+    w.writeTextElement(QStringLiteral("CreationDate"), topic.creationDate.toUTC().toString(Qt::ISODate));
+    w.writeTextElement(QStringLiteral("CreationAuthor"), topic.author);
+    if (!topic.description.isEmpty()) w.writeTextElement(QStringLiteral("Description"), topic.description);
+    if (v3) {
+        w.writeStartElement(QStringLiteral("Viewpoints"));
+        viewpoint(QStringLiteral("ViewPoint"));
+        w.writeEndElement();
+    }
     w.writeEndElement(); // Topic
-
-    w.writeStartElement(QStringLiteral("Viewpoints"));
-    w.writeAttribute(QStringLiteral("Guid"), QUuid::createUuid().toString(QUuid::WithoutBraces));
-    w.writeTextElement(QStringLiteral("Viewpoint"), viewpointFile);
-    w.writeEndElement();
+    if (!v3) viewpoint(QStringLiteral("Viewpoints"));
 
     w.writeEndElement(); // Markup
+    w.writeEndDocument();
+    return ba;
+}
+
+/// extensions.xml of BCF 3.0: the values the topics of this file use.
+QByteArray buildExtensionsXml(const QList<AiBcfTopic>& topics)
+{
+    QStringList statuses{QStringLiteral("Open")}, priorities{QStringLiteral("Normal")}, users;
+    for (const AiBcfTopic& t : topics) {
+        statuses << t.topicStatus;
+        priorities << t.priority;
+        users << t.author;
+    }
+    QByteArray ba;
+    QXmlStreamWriter w(&ba);
+    w.setAutoFormatting(true);
+    w.writeStartDocument(QStringLiteral("1.0"));
+    w.writeStartElement(QStringLiteral("Extensions"));
+    auto list = [&w](const QString& outer, const QString& inner, QStringList values) {
+        values.removeDuplicates();
+        w.writeStartElement(outer);
+        for (const QString& v : std::as_const(values)) w.writeTextElement(inner, v);
+        w.writeEndElement();
+    };
+    list(QStringLiteral("TopicTypes"), QStringLiteral("TopicType"), {QStringLiteral("Issue")});
+    list(QStringLiteral("TopicStatuses"), QStringLiteral("TopicStatus"), statuses);
+    list(QStringLiteral("Priorities"), QStringLiteral("Priority"), priorities);
+    list(QStringLiteral("Users"), QStringLiteral("User"), users);
+    w.writeEndElement();
     w.writeEndDocument();
     return ba;
 }
@@ -181,13 +231,13 @@ QByteArray buildMarkupXml(const AiBcfTopic& topic, const QString& viewpointFile)
 void writeVec3Xml(QXmlStreamWriter& w, const QString& elemName, const AiVec3d& v)
 {
     w.writeStartElement(elemName);
-    w.writeTextElement(QStringLiteral("X"), QString::number(v.x, 'g', 10));
-    w.writeTextElement(QStringLiteral("Y"), QString::number(v.y, 'g', 10));
-    w.writeTextElement(QStringLiteral("Z"), QString::number(v.z, 'g', 10));
+    w.writeTextElement(QStringLiteral("X"), QString::number(v.x, 'g', 12));
+    w.writeTextElement(QStringLiteral("Y"), QString::number(v.y, 'g', 12));
+    w.writeTextElement(QStringLiteral("Z"), QString::number(v.z, 'g', 12));
     w.writeEndElement();
 }
 
-QByteArray buildViewpointXml(const AiBcfTopic& topic, const QString& vpGuid)
+QByteArray buildViewpointXml(const AiBcfTopic& topic, const QString& vpGuid, bool v3)
 {
     QByteArray ba;
     QXmlStreamWriter w(&ba);
@@ -196,12 +246,22 @@ QByteArray buildViewpointXml(const AiBcfTopic& topic, const QString& vpGuid)
     w.writeStartElement(QStringLiteral("VisualizationInfo"));
     w.writeAttribute(QStringLiteral("Guid"), vpGuid);
 
-    if (!topic.ifcGlobalId.trimmed().isEmpty()) {
+    QStringList selected;
+    for (const QString& id : QStringList{topic.ifcGlobalId} + topic.otherIfcGlobalIds) {
+        const QString g = id.trimmed();
+        if (g.size() == 22 && !selected.contains(g)) selected << g; // both schemas demand 22 characters
+    }
+    if (!selected.isEmpty()) {
         w.writeStartElement(QStringLiteral("Components"));
         w.writeStartElement(QStringLiteral("Selection"));
-        w.writeStartElement(QStringLiteral("Component"));
-        w.writeAttribute(QStringLiteral("IfcGuid"), topic.ifcGlobalId.trimmed());
+        for (const QString& g : std::as_const(selected)) {
+            w.writeStartElement(QStringLiteral("Component"));
+            w.writeAttribute(QStringLiteral("IfcGuid"), g);
+            w.writeEndElement();
+        }
         w.writeEndElement();
+        w.writeStartElement(QStringLiteral("Visibility"));
+        w.writeAttribute(QStringLiteral("DefaultVisibility"), QStringLiteral("true"));
         w.writeEndElement();
         w.writeEndElement();
     }
@@ -211,6 +271,7 @@ QByteArray buildViewpointXml(const AiBcfTopic& topic, const QString& vpGuid)
     writeVec3Xml(w, QStringLiteral("CameraDirection"), topic.cameraDirection);
     writeVec3Xml(w, QStringLiteral("CameraUpVector"), topic.cameraUpVector);
     w.writeTextElement(QStringLiteral("FieldOfView"), QStringLiteral("60.0"));
+    if (v3) w.writeTextElement(QStringLiteral("AspectRatio"), QStringLiteral("1.5"));
     w.writeEndElement();
 
     w.writeEndElement(); // VisualizationInfo
@@ -249,6 +310,7 @@ QJsonObject AiInfoCheckReport::toJson() const
         {QStringLiteral("unhandled_rule_count"), unhandledRuleCount},
         {QStringLiteral("unhandled_rule_ids"), QJsonArray::fromStringList(unhandledRuleIds)},
         {QStringLiteral("unhandled_rule_reasons"), QJsonArray::fromStringList(unhandledRuleReasons)},
+        {QStringLiteral("rules_without_elements"), QJsonArray::fromStringList(rulesWithoutElements)},
         {QStringLiteral("findings"), fArr}
     };
 }
@@ -289,75 +351,101 @@ AiInfoCheckReport AiBcfIssueExporter::checkModelRequirements(const AiIfcModelInd
         return report;
     }
 
+    const auto matches = [](const QString& ifcClass, const QString& target) {
+        const QString c = ifcClass.toUpper();
+        return target.isEmpty() || c == target || c == target + QLatin1String("STANDARDCASE") || c == target + QLatin1String("ELEMENTEDCASE");
+    };
+    // "FireRating" or "Pset_WallCommon.FireRating"
+    const auto propertyOf = [](const AiIfcIndexedElement& el, const QString& name) {
+        const QMap<QString, QString> props = el.effectiveProperties();
+        const auto it = props.constFind(name);
+        if (it != props.cend()) return it.value().trimmed();
+        const int dot = name.indexOf(QLatin1Char('.'));
+        if (dot <= 0) return QString();
+        const QString set = name.left(dot), key = name.mid(dot + 1);
+        for (const auto* sets : {&el.propertySets, &el.typePropertySets}) {
+            const QString v = sets->value(set).value(key).trimmed();
+            if (!v.isEmpty()) return v;
+        }
+        return QString();
+    };
+    // Totals in SI units, or a quantity by its own name ("Height", "Qto_WallBaseQuantities.Height").
+    const auto quantityOf = [](const AiIfcIndexedElement& el, const QString& name, double& value) {
+        const QString q = name.toLower();
+        value = q == QLatin1String("length_m") ? el.lengthM : q == QLatin1String("area_m2") ? el.areaM2
+              : q == QLatin1String("volume_m3") ? el.volumeM3 : q == QLatin1String("weight_kg") ? el.weightKg : 0.0;
+        if (value > 0.0) return true;
+        for (auto set = el.quantitySets.cbegin(); set != el.quantitySets.cend(); ++set) {
+            for (auto it = set.value().cbegin(); it != set.value().cend(); ++it) {
+                if (it.key().compare(name, Qt::CaseInsensitive) == 0 ||
+                    (set.key() + QLatin1Char('.') + it.key()).compare(name, Qt::CaseInsensitive) == 0) {
+                    value = it.value();
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
     for (const AiInfoRequirementRule& rule : rules) {
         const QString kind = rule.ruleKind.trimmed().toLower();
-        if (!supportedRuleKinds().contains(kind)) {
+        const QString targetCls = rule.targetIfcClass.trimmed().toUpper();
+        const QString name = rule.propertyName.trimmed();
+        const auto unhandled = [&](const QString& reason) {
             report.unhandledRuleCount++;
             report.unhandledRuleIds.append(rule.ruleId);
-            report.unhandledRuleReasons.append(
-                QStringLiteral("Unsupported rule_kind '%1' for rule '%2'.").arg(rule.ruleKind, rule.ruleId));
+            report.unhandledRuleReasons.append(reason);
+        };
+        if (!supportedRuleKinds().contains(kind)) {
+            unhandled(QStringLiteral("Unsupported rule_kind '%1' for rule '%2'.").arg(rule.ruleKind, rule.ruleId));
+            continue;
+        }
+        if (name.isEmpty()) {
+            unhandled(QStringLiteral("Rule '%1' does not name a property.").arg(rule.ruleId));
+            continue;
+        }
+        const QRegularExpression rx(rule.expectedPattern);
+        if (kind == QLatin1String("property_regex") && !rx.isValid()) {
+            unhandled(QStringLiteral("Rule '%1' has an invalid regular expression '%2': %3.").arg(rule.ruleId, rule.expectedPattern, rx.errorString()));
             continue;
         }
 
-        report.evaluatedRuleCount++;
-        const QString targetCls = rule.targetIfcClass.trimmed().toUpper();
-
-        for (const AiIfcIndexedElement& el : index.elements()) {
-            if (!targetCls.isEmpty() && el.ifcClass.toUpper() != targetCls) {
+        QList<const AiIfcIndexedElement*> targets;
+        for (const AiIfcIndexedElement& el : index.elements()) if (matches(el.ifcClass, targetCls)) targets.append(&el);
+        if (kind == QLatin1String("min_quantity") && !targets.isEmpty()) {
+            double v = 0.0;
+            const bool known = std::any_of(targets.cbegin(), targets.cend(), [&](const AiIfcIndexedElement* el) { return quantityOf(*el, name, v); });
+            if (!known) {
+                unhandled(QStringLiteral("Quantity '%1' of rule '%2' is not given for any element of the class in the model.").arg(name, rule.ruleId));
                 continue;
             }
-            const QMap<QString, QString> props = el.effectiveProperties();
+        }
+        report.evaluatedRuleCount++;
+        if (targets.isEmpty()) report.rulesWithoutElements.append(rule.ruleId);
 
+        for (const AiIfcIndexedElement* el : std::as_const(targets)) {
+            QString message;
             if (kind == QLatin1String("required_property")) {
-                if (props.value(rule.propertyName).trimmed().isEmpty()) {
-                    report.findings.append(AiInfoRequirementFinding{
-                        rule.ruleId,
-                        el.address.globalId,
-                        el.name,
-                        el.ifcClass,
-                        rule.severity,
-                        QStringLiteral("Missing required property '%1' on %2 (%3).")
-                            .arg(rule.propertyName, el.ifcClass, el.address.globalId),
-                        el.worldOriginMeters
-                    });
+                if (propertyOf(*el, name).isEmpty()) {
+                    message = QStringLiteral("Missing required property '%1' on %2 (%3).").arg(name, el->ifcClass, el->address.globalId);
                 }
             } else if (kind == QLatin1String("property_regex")) {
-                const QString actual = props.value(rule.propertyName).trimmed();
-                const QRegularExpression rx(rule.expectedPattern);
+                const QString actual = propertyOf(*el, name);
                 if (actual.isEmpty() || !rx.match(actual).hasMatch()) {
-                    report.findings.append(AiInfoRequirementFinding{
-                        rule.ruleId,
-                        el.address.globalId,
-                        el.name,
-                        el.ifcClass,
-                        rule.severity,
-                        QStringLiteral("Property '%1'='%2' does not match '%3'.")
-                            .arg(rule.propertyName, actual, rule.expectedPattern),
-                        el.worldOriginMeters
-                    });
+                    message = QStringLiteral("Property '%1'='%2' does not match '%3'.").arg(name, actual, rule.expectedPattern);
                 }
-            } else if (kind == QLatin1String("min_quantity")) {
-                const QString qName = rule.propertyName.trimmed().toLower();
+            } else {
                 double actual = 0.0;
-                if (qName == QLatin1String("length_m")) actual = el.lengthM;
-                else if (qName == QLatin1String("area_m2")) actual = el.areaM2;
-                else if (qName == QLatin1String("volume_m3")) actual = el.volumeM3;
-                else if (qName == QLatin1String("weight_kg")) actual = el.weightKg;
-                if (actual < rule.minQuantity) {
-                    report.findings.append(AiInfoRequirementFinding{
-                        rule.ruleId,
-                        el.address.globalId,
-                        el.name,
-                        el.ifcClass,
-                        rule.severity,
-                        QStringLiteral("Quantity '%1' (%2) is below required minimum %3.")
-                            .arg(rule.propertyName)
-                            .arg(actual)
-                            .arg(rule.minQuantity),
-                        el.worldOriginMeters
-                    });
+                if (!quantityOf(*el, name, actual)) {
+                    message = QStringLiteral("Quantity '%1' is not given in the model.").arg(name);
+                } else if (actual < rule.minQuantity) {
+                    message = QStringLiteral("Quantity '%1' (%2) is below required minimum %3.")
+                                  .arg(name, QString::number(actual), QString::number(rule.minQuantity));
                 }
             }
+            if (message.isEmpty()) continue;
+            report.findings.append(AiInfoRequirementFinding{
+                rule.ruleId, el->address.globalId, el->name, el->ifcClass, rule.severity, message, el->worldOriginMeters});
         }
     }
 
@@ -378,25 +466,32 @@ AiBcfExportResult AiBcfIssueExporter::exportBcfZip(const QString& outputPath,
         res.errorMessage = QStringLiteral("Unsupported BCF version '%1' (supported: 2.1, 3.0).").arg(bcfVersion);
         return res;
     }
-    if (topics.isEmpty()) {
-        res.ok = false;
-        res.errorMessage = QStringLiteral("Cannot export empty BCF topic list.");
-        return res;
+    // No topics is a valid answer: nothing was found. The file is still written, so that an old one does not stay in place.
+    const bool v3 = res.bcfVersion == QLatin1String("3.0");
+    QList<AiBcfTopic> list = topics;
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    for (AiBcfTopic& t : list) {
+        t.topicGuid = t.topicGuid.trimmed().toLower();
+        if (t.topicGuid.isEmpty()) t.topicGuid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        if (!t.creationDate.isValid()) t.creationDate = now;
+        t.title = xmlText(t.title, QStringLiteral("Issue"));
+        t.description = xmlText(t.description);
+        t.author = xmlText(t.author, QStringLiteral("AiCore"));
+        t.priority = xmlText(t.priority, QStringLiteral("Normal"));
+        t.topicStatus = xmlText(t.topicStatus, QStringLiteral("Open"));
     }
 
     QList<QPair<QString, QByteArray>> entries;
     entries.append(qMakePair(QStringLiteral("bcf.version"), buildVersionXml(res.bcfVersion)));
+    if (v3) entries.append(qMakePair(QStringLiteral("extensions.xml"), buildExtensionsXml(list)));
 
-    for (AiBcfTopic t : topics) {
-        if (t.topicGuid.trimmed().isEmpty()) {
-            t.topicGuid = QUuid::createUuid().toString(QUuid::WithoutBraces);
-        }
+    for (const AiBcfTopic& t : std::as_const(list)) {
         const QString vpFile = QStringLiteral("viewpoint.bcfv");
         const QString vpGuid = QUuid::createUuid().toString(QUuid::WithoutBraces);
         const QString markupPart = t.topicGuid + QLatin1Char('/') + QStringLiteral("markup.bcf");
         const QString vpPart = t.topicGuid + QLatin1Char('/') + vpFile;
-        entries.append(qMakePair(markupPart, buildMarkupXml(t, vpFile)));
-        entries.append(qMakePair(vpPart, buildViewpointXml(t, vpGuid)));
+        entries.append(qMakePair(markupPart, buildMarkupXml(t, vpFile, vpGuid, v3)));
+        entries.append(qMakePair(vpPart, buildViewpointXml(t, vpGuid, v3)));
     }
 
     QString ioErr;

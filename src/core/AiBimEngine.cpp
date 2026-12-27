@@ -1622,6 +1622,7 @@ QJsonObject AiBimEngine::detectIfcClashes(const QJsonObject &args)
         t.author = QStringLiteral("EngiCore");
         t.priority = cf.isConfirmedClash ? QStringLiteral("High") : QStringLiteral("Normal");
         t.ifcGlobalId = cf.elementBId;
+        t.otherIfcGlobalIds << cf.elementAId;
         AiAabb3d at = cf.clashRegion;
         if (!at.valid) { // no common region: look at the second element
             for (const AiSpatialElement &e : elemsB) if (e.elementId == cf.elementBId) { at = e.worldBounds; break; }
