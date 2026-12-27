@@ -1081,11 +1081,15 @@ namespace cadx02_detail {
 
 QString formatScaleLabel(double denom)
 {
-    if (denom >= 1.0) {
-        return QStringLiteral("1:%1").arg(qRound(denom));
+    // 1:2,5 and 2,5:1 are scales of GOST 2.302 too.
+    const auto term = [](double v) {
+        const double whole = std::round(v);
+        return (v >= 100.0 || std::abs(v - whole) < 0.005 * v ? QString::number(whole, 'f', 0) : QString::number(v, 'g', 3)).replace(QLatin1Char('.'), QLatin1Char(','));
+    };
+    if (denom >= 0.995) {
+        return QStringLiteral("1:%1").arg(term(std::max(1.0, denom)));
     }
-    const double inv = std::max(1.0, std::round(1.0 / std::max(1e-6, denom)));
-    return QStringLiteral("%1:1").arg(qRound(inv));
+    return QStringLiteral("%1:1").arg(term(1.0 / std::max(1e-6, denom)));
 }
 
 QString formatElevationLabel(double elevationMm, const QString &profileId)

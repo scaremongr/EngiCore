@@ -363,7 +363,7 @@ private slots:
         const Dxf d = build({{"scale", "1:100"}, {"sheet", stamp()}, {"plan_elements", J{{"walls", A{J{{"from", A{0, 0}}, {"to", A{6000, 0}}, {"thickness", 120}}}},
             {"rooms", A{J{{"num", "1"}, {"name", QStringLiteral("Помещение хранения и обработки архивных документов")}, {"rect", A{0, 0, 5900, 4000}}}}}, {"build_explication", false}}}});
         int longest = 0;
-        for (const QString &s : d.texts(d.model)) for (const QString &l : s.split("\\P")) longest = std::max(longest, int(l.size()));
+        for (const QString &s : d.texts(d.model)) for (const QString &l : s.split(QRegularExpression("\\\\P|\\^J"))) longest = std::max(longest, int(l.size()));
         QVERIFY2(longest > 5 && longest <= 36, qPrintable(QString::number(longest)));
     }
 
@@ -398,6 +398,18 @@ private slots:
     {
         const Dxf d = build({{"sheet", stamp({{"form", 5}})}, {"tables", A{J{{"title", "T"}, {"headers", A{"A", "B"}}, {"rows", A{A{"1", "2"}}}, {"paginate", true}}}}});
         QVERIFY(!block(d, QStringLiteral("Штамп_ГОСТ_Форма_5")).isEmpty());
+    }
+
+    void lettersOfAnotherScaleAreReported()
+    {
+        // 2.5 mm letters made for 1:100 are 12.5 mm high in a view of 1:20.
+        const auto view = [this](const char *scale) {
+            build({{"scale", "1:100"}, {"cad_script", "cad.rect(0,0,3000,2000); cad.text(500,500,'N',250);"},
+                {"sheet", stamp({{"viewports", A{J{{"title", "V"}, {"model_bbox", A{0, 0, 3000, 2000}}, {"scale", scale}}}}})}});
+            return told().contains(QStringLiteral("12,5"));
+        };
+        QVERIFY(view("1:20"));
+        QVERIFY(!view("1:100"));
     }
 
     void outputFormatIsNotAPaperFormat()

@@ -930,7 +930,7 @@ namespace AiDwgCore.Spatial
                                 roomLabels.Add(new RoomLabelItem
                                 {
                                     Number = (rNum ?? "").Trim(),
-                                    Name = (rName ?? "").Trim(),
+                                    Name = (rName ?? "").Replace("\\P", " ").Replace("\r", "").Replace("\n", " ").Trim(), // a wrapped name
                                     AreaM2 = parsedArea,
                                     X = bx,
                                     Y = by,

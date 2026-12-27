@@ -541,6 +541,7 @@ namespace AiDwgCore.Builder.Macros
                             ? GostStandards.ParseScaleDenominator(vs["scale"].ToString(), defaultModelScale)
                             : SheetScale(mBox, 1.08, vpW, vpH);
                         WarnIfCut(mBox, scDenom, vpW, vpH);
+                        WarnIfTextsDoNotFit(doc, mBox, scDenom / mmPerUnit, layoutName, vpTitle.Length > 0 ? vpTitle : (vi + 1).ToString(CultureInfo.InvariantCulture), GostStandards.FormatScaleLabel(scDenom));
 
                         layout.AddViewport(CreateConfiguredViewport(lyrVp, pRect.Center.X, vpCy, vpW, vpH, mBox.Center, scDenom, mmPerUnit));
 
@@ -808,17 +809,16 @@ namespace AiDwgCore.Builder.Macros
                 while (wrappedAll.Count > 0 && string.IsNullOrEmpty(wrappedAll[wrappedAll.Count - 1]))
                     wrappedAll.RemoveAt(wrappedAll.Count - 1);
 
-                pBlock.Entities.Add(new TextEntity("Общие указания")
+                var notesTitle = new TextEntity("Общие указания")
                 {
-                    InsertPoint = new XYZ(colStartX + availW * 0.5, startTopY, 0),
-                    AlignmentPoint = new XYZ(colStartX + availW * 0.5, startTopY, 0),
                     Height = 3.8,
                     WidthFactor = 0.85,
                     HorizontalAlignment = TextHorizontalAlignment.Center,
                     VerticalAlignment = TextVerticalAlignmentType.Bottom,
                     Style = textStyle,
                     Layer = lyrThick
-                });
+                };
+                pBlock.Entities.Add(notesTitle);
 
                 double bodyTopY = startTopY - 4.0;
                 int maxLinesPerCol = Math.Max(8, (int)Math.Floor((bodyTopY - safeBottomY) / lineStep));
@@ -833,6 +833,11 @@ namespace AiDwgCore.Builder.Macros
                         wrappedAll.AddRange(TextMetrics.WrapTextToWidth(para, singleColW - 2.0, fontH, 0.85));
                     maxLinesPerCol = Math.Max(8, (int)Math.Floor((bodyTopY - safeBottomY) / lineStep));
                 }
+
+                // The title stands above the columns that have text.
+                int usedCols = Math.Max(1, Math.Min(textCols, (wrappedAll.Count + maxLinesPerCol - 1) / maxLinesPerCol));
+                double usedW = usedCols * singleColW + (usedCols - 1) * 10.0;
+                notesTitle.InsertPoint = notesTitle.AlignmentPoint = new XYZ(colStartX + usedW * 0.5, startTopY, 0);
 
                 for (int tc = 0; tc < textCols; tc++)
                 {
@@ -853,6 +858,27 @@ namespace AiDwgCore.Builder.Macros
             }
 
             return layout;
+        }
+
+        /// <summary>A view of another scale than the drawing shows its letters larger or smaller than they were meant.</summary>
+        private static void WarnIfTextsDoNotFit(CadDocument doc, Box2D box, double unitsPerPaperMm, string layoutName, string view, string scale)
+        {
+            var heights = new List<double>();
+            foreach (var e in doc.ModelSpace.Entities)
+            {
+                XYZ at; double h;
+                if (e is TextEntity t) { at = t.InsertPoint; h = t.Height; }
+                else if (e is MText m) { at = m.InsertPoint; h = m.Height; }
+                else if (e is Insert ins && ins.Attributes != null && ins.Attributes.Count > 0) { at = ins.InsertPoint; h = ins.Attributes.First().Height; }
+                else continue;
+                if (box.Contains(at.X, at.Y)) heights.Add(h / unitsPerPaperMm);
+            }
+            if (heights.Count == 0) return;
+            heights.Sort();
+            double usual = heights[heights.Count / 2];
+            if (usual > 6.0 || usual < 1.7)
+                BuildNotes.Warn($"Лист «{layoutName}», вид «{view}» ({scale}): надписи высотой {usual.ToString("0.#", CultureInfo.GetCultureInfo("ru-RU"))} мм на бумаге, они сделаны для другого масштаба" +
+                                (usual > 6.0 ? " и могут быть обрезаны краем вида." : ".") + " Для вида другого масштаба постройте отдельный чертёж.");
         }
 
         private static string StampText(JObject spec, params string[] keys)

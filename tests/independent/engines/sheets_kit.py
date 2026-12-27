@@ -244,7 +244,7 @@ def make(out, only):
             run('ifc_single', 'slice_ifc_to_dwg', {'file_path': ifc, 'output_path': P('ifc_single.dxf'), 'layout_mode': 'single_sheet', 'also_render_preview': False})
     for n in ('twin_plan', 'twin_elev', 'ifc', 'ifc_single'):
         if (not only or n in only) and os.path.exists(P(n + '.dxf')):
-            m.call('publish_dwg_album', {'file_path': P(n + '.dxf'), 'output_path': P(n + '.pdf'), 'render_contact_sheet': False})
+            run(n + '.pdf', 'publish_dwg_album', {'drawings': [{'file_path': P(n + '.dxf')}], 'output_path': P(n + '.pdf'), 'include_sheet_list': False, 'render_contact_sheet': False})
     json.dump(res, open(log, 'w'), ensure_ascii=False, indent=1)
 
 

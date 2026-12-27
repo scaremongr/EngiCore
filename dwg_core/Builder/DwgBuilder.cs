@@ -65,7 +65,7 @@ namespace AiDwgCore.Builder
                         if (asked > 0.0 && scale > 0.0 && Math.Abs(scale - asked) > 1e-6)
                             BuildNotes.Warn($"В масштабе {GostStandards.FormatScaleLabel(asked)} чертёж не помещается на листе и выполнен в масштабе {made}. Размеры и обозначения сделаны для {made}; тексты с высотой, заданной в запросе, не пересчитаны." +
                                             (fitFormat != null ? $" Для {GostStandards.FormatScaleLabel(asked)} подойдёт формат {fitFormat}." : ""));
-                        else if (asked <= 0.0 && scale > 0.0 && !IsPaperSized(current))
+                        else if (asked <= 0.0 && scale > 0.0 && !IsPaperSized(current) && (result.Value<int?>("model_entities_count") ?? 1) > 0)
                             BuildNotes.Assume($"Масштаб чертежа {made} подобран по листу, в запросе не задан");
                         if (assumptions.Count > 0) result["assumptions"] = new JArray(assumptions);
                         if (notes.Count > 0) result["builder_warnings"] = new JArray(notes);
@@ -386,10 +386,15 @@ namespace AiDwgCore.Builder
                 foreach (var lsObj in layoutScenesArr.OfType<JObject>())
                 {
                     string lsSheet = (lsObj.Value<string>("sheet_name") ?? firstSheetName).Trim();
+                    // Several views of one sheet: their tables belong to it, not to the model.
+                    bool ownSheet = firstSheetName.Length == 0 || SheetsOf(req).Any(s => lsSheet.Equals((s.Value<string>("name") ?? "").Trim(), StringComparison.OrdinalIgnoreCase));
+                    if (!ownSheet) lsSheet = firstSheetName;
+                    int tablesBefore = deferredPaperTables.Count;
                     createdModelEntities += UniversalLayout2dRenderer.Generate(
                         doc, doc.ModelSpace, lsObj, modelScale,
                         !string.IsNullOrEmpty(lsSheet) ? deferredPaperTables : null,
                         lsSheet, activeProfile).Count;
+                    if (!ownSheet) foreach (var t in deferredPaperTables.Skip(tablesBefore)) t["layout"] = firstSheetName;
                 }
             }
 
