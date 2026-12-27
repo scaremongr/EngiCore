@@ -432,29 +432,6 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
     return true;
 }
 
-QString normalizeFormulaPattern(QString f)
-{
-    f = f.trimmed().toUpper();
-    if (f.startsWith('=')) f.remove(0, 1);
-    static const QRegularExpression cellNumRe(QStringLiteral("([A-Z]+)\\$?\\d+"));
-    f.replace(cellNumRe, QStringLiteral("\\1#"));
-    return f;
-}
-
-bool isTotalsRowLabel(const QString &rowTextLow)
-{
-    static const QStringList kKeywords = {
-        QStringLiteral("итого"), QStringLiteral("всего"), QStringLiteral("total"),
-        QStringLiteral("в том числе ндс"), QStringLiteral("в т.ч. ндс"),
-        QStringLiteral("к оплате"), QStringLiteral("общая стоимость"),
-        QStringLiteral("сумма с ндс"), QStringLiteral("сумма без ндс")
-    };
-    for (const QString &kw : kKeywords) {
-        if (rowTextLow.contains(kw)) return true;
-    }
-    return false;
-}
-
 struct MergeBox {
     int r1 = 0;
     int c1 = 0;
@@ -805,14 +782,20 @@ QJsonObject AiExcelProEngine::auditExcelFormulas(const QJsonObject &args)
         }
 
         // Precompute row text labels for totals detection
-        QHash<int, QString> rowTextsLow;
         QHash<int, QList<ParsedCell>> rowCells;
+        QMap<int, QMap<int, QString>> rowTexts;
         for (auto it = ps.cells.constBegin(); it != ps.cells.constEnd(); ++it) {
             const ParsedCell &pc = it.value();
             rowCells[pc.row].append(pc);
             if (!pc.hasNumeric && !pc.displayText.trimmed().isEmpty()) {
-                rowTextsLow[pc.row] += QStringLiteral(" ") + pc.displayText.toLower();
+                rowTexts[pc.row].insert(pc.col, pc.displayText);
             }
+        }
+        // The label is one of the first two texts of the row; "Всего" in a remark is not a label.
+        QSet<int> totalsRows;
+        for (auto it = rowTexts.constBegin(); it != rowTexts.constEnd(); ++it) {
+            const QStringList texts = it.value().values().mid(0, 2);
+            for (const QString &t : texts) if (AiExcelSpecReader::isTotalLabel(t)) totalsRows.insert(it.key());
         }
 
         // Check 2: Formula errors + SUM() range & cached-value checks
@@ -864,7 +847,7 @@ QJsonObject AiExcelProEngine::auditExcelFormulas(const QJsonObject &args)
                         const int missedRow = maxR + 1;
                         const auto mit = ps.cells.constFind(cellKey(missedRow, minC));
                         if (mit != ps.cells.constEnd() && mit.value().hasNumeric &&
-                            !isTotalsRowLabel(rowTextsLow.value(missedRow))) {
+                            !totalsRows.contains(missedRow)) {
                             addIssue(QStringLiteral("warning"), QStringLiteral("sum_range_missed_row"), ps.name, pc.ref,
                                      QStringLiteral("Формула =%1 в %2 не захватывает строку %3 (ячейка %4 = %5) прямо перед итогом!")
                                          .arg(pc.formula, pc.ref).arg(missedRow).arg(mit.value().ref).arg(mit.value().displayText));
@@ -875,9 +858,8 @@ QJsonObject AiExcelProEngine::auditExcelFormulas(const QJsonObject &args)
         }
 
         // Check 3: Hardcoded numbers in ИТОГО / ВСЕГО / НДС rows (classic expertise rejection cause!)
-        for (auto rit = rowTextsLow.constBegin(); rit != rowTextsLow.constEnd(); ++rit) {
-            const int r = rit.key();
-            if (!isTotalsRowLabel(rit.value())) continue;
+        for (int r = 1; r <= ps.maxRow; ++r) {
+            if (!totalsRows.contains(r)) continue;
             for (const ParsedCell &pc : rowCells.value(r)) {
                 if (pc.hasNumeric && pc.formula.isEmpty()) {
                     // Check if there are >= 2 numeric values in this column above row r (meaning it really summarizes a column!)
@@ -895,39 +877,51 @@ QJsonObject AiExcelProEngine::auditExcelFormulas(const QJsonObject &args)
             }
         }
 
-        // Check 4: Inconsistent column formulas (a hardcoded number breaking a vertical formula run)
+        // Check 4: a formula or a number that breaks the pattern of its column
         for (int c = 1; c <= ps.maxCol; ++c) {
             QHash<QString, int> patternCounts;
-            QList<int> formulaRows;
+            QMap<int, QString> patterns; // row -> formula with relative addresses
             for (int r = 1; r <= ps.maxRow; ++r) {
                 const auto it = ps.cells.constFind(cellKey(r, c));
-                if (it != ps.cells.constEnd() && !it.value().formula.isEmpty() && !isTotalsRowLabel(rowTextsLow.value(r))) {
-                    const QString pat = normalizeFormulaPattern(it.value().formula);
-                    if (!pat.startsWith(QStringLiteral("SUM("))) {
-                        patternCounts[pat] += 1;
-                        formulaRows.append(r);
-                    }
-                }
+                if (it == ps.cells.constEnd() || it.value().formula.isEmpty() || totalsRows.contains(r)) continue;
+                const QString &formula = it.value().formula;
+                const auto sm = sumRangeRe.match(formula);
+                const bool subtotal = formula.startsWith(QLatin1String("SUBTOTAL("), Qt::CaseInsensitive) ||
+                    (sm.hasMatch() && lettersToCol(sm.captured(1)) == c && !formula.contains(QLatin1Char('$')));
+                if (subtotal) continue;
+                const QString pat = AiExcelWorkbookModel::relativeFormula(formula, r, c);
+                patternCounts[pat] += 1;
+                patterns.insert(r, pat);
             }
-            if (formulaRows.size() < 3) continue;
-            QString dominantPat;
+            if (patterns.size() < 3) continue;
+            const QList<int> formulaRows = patterns.keys();
             int dominantCnt = 0;
-            for (auto pit = patternCounts.constBegin(); pit != patternCounts.constEnd(); ++pit) {
-                if (pit.value() > dominantCnt) {
-                    dominantCnt = pit.value();
-                    dominantPat = pit.key();
-                }
-            }
+            for (int count : patternCounts) dominantCnt = qMax(dominantCnt, count);
             if (dominantCnt < 3) continue;
+            int sampleRow = 0;
+            for (int r : formulaRows) if (sampleRow == 0 && patternCounts.value(patterns.value(r)) == dominantCnt) sampleRow = r;
+            const QString dominant = patterns.value(sampleRow);
+            const ParsedCell sample = ps.cells.value(cellKey(sampleRow, c));
+            const QString sampleText = QStringLiteral("%1: =%2").arg(sample.ref, sample.formula);
+            // Three or more equal formulas are a block of their own, not a slip.
+            for (int r : formulaRows) {
+                const QString pat = patterns.value(r);
+                if (pat == dominant || patternCounts.value(pat) > 2 || dominantCnt * 10 < patterns.size() * 6) continue;
+                if (r == formulaRows.first() && dominant.contains(QLatin1String("R[-"))) continue; // the start of a running total
+                const ParsedCell pc = ps.cells.value(cellKey(r, c));
+                addIssue(QStringLiteral("warning"), QStringLiteral("inconsistent_formula"), ps.name, pc.ref,
+                         QStringLiteral("Формула =%1 в %2 отличается от остальных формул столбца (например, %3). Проверьте, не ошибка ли это.")
+                             .arg(pc.formula, pc.ref, sampleText));
+            }
             const int firstFR = formulaRows.first();
             const int lastFR = formulaRows.last();
             for (int r = firstFR; r <= lastFR; ++r) {
-                if (isTotalsRowLabel(rowTextsLow.value(r))) continue;
+                if (totalsRows.contains(r)) continue;
                 const auto it = ps.cells.constFind(cellKey(r, c));
                 if (it != ps.cells.constEnd() && it.value().hasNumeric && it.value().formula.isEmpty()) {
                     addIssue(QStringLiteral("warning"), QStringLiteral("hardcoded_in_formula_column"), ps.name, it.value().ref,
                              QStringLiteral("Ячейка %1 содержит число %2 вручную внутри столбца формул (шаблон: %3).")
-                                 .arg(it.value().ref, it.value().displayText, dominantPat));
+                                 .arg(it.value().ref, it.value().displayText, sampleText));
                 }
             }
         }
