@@ -7,6 +7,7 @@ using ACadSharp;
 using ACadSharp.Entities;
 using ACadSharp.Objects;
 using ACadSharp.Tables;
+using AiDwgCore.Diff;
 using AiDwgCore.Core;
 using AiDwgCore.Rendering;
 using AiDwgCore.Spatial;
@@ -406,6 +407,56 @@ namespace AiDwgCore.Tests
             double pitch = Math.Abs(built.Offset.Y * Math.Cos(built.Angle) - built.Offset.X * Math.Sin(built.Angle));
             check(Math.Abs(built.Angle - Math.PI / 2) < 1e-9 && Math.Abs(pitch - 28) < 1e-6,
                 FormattableString.Invariant($"Corpus hatch: built ANSI31 x10 +45 has angle {built.Angle * 180 / Math.PI} and pitch {pitch}"));
+        }
+
+        internal static void CheckPdfComparer(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_compare")).FullName;
+
+            // One page of 300 x 200 pt, or the same visible page stored turned by 90 degrees.
+            string Pdf(string name, string content, bool turned = false, string box = null)
+            {
+                if (turned) content = "0 1 -1 0 200 0 cm " + content;
+                var objects = new[]
+                {
+                    "<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+                    $"<</Type/Page/Parent 2 0 R/MediaBox[{box ?? (turned ? "0 0 200 300" : "0 0 300 200")}]/Rotate {(turned ? 90 : 0)}/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+                    $"<</Length {content.Length}>>stream\n{content}\nendstream", "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"
+                };
+                string s = "%PDF-1.4\n", xref = "";
+                for (int i = 0; i < objects.Length; i++)
+                {
+                    xref += $"{s.Length:D10} 00000 n \n";
+                    s += $"{i + 1} 0 obj{objects[i]}endobj\n";
+                }
+                int at = s.Length;
+                s += $"xref\n0 6\n0000000000 65535 f \n{xref}trailer<</Size 6/Root 1 0 R>>\nstartxref\n{at}\n%%EOF";
+                string path = Path.Combine(dir, name + ".pdf");
+                File.WriteAllText(path, s, System.Text.Encoding.ASCII);
+                return path;
+            }
+            string Word(string w, int x, int y) => $"BT /F1 10 Tf {x} {y} Td ({w}) Tj ET ";
+            JObject Cmp(string a, string r) => PdfVisualComparer.Compare(new JObject { ["actual_pdf"] = a, ["reference_pdf"] = r, ["rasterizer"] = "pdfpig" });
+            string Fails(JObject r) => string.Join(",", r["failures"].Select(x => x.ToString()));
+
+            const string box100 = "2 w 20 20 200 100 re S ";
+            string plain = Pdf("plain", box100 + Word("ALPHA", 30, 150));
+            var res = Cmp(plain, Pdf("turned", box100 + Word("ALPHA", 30, 150), turned: true));
+            var page = res["pages"][0];
+            check(page["ref_page_mm"].Values<double>().SequenceEqual(new[] { 105.83, 70.56 }) && page.Value<double>("content_bbox_delta_mm") < 0.1 &&
+                  !Fails(res).Contains("page_size") && !Fails(res).Contains("ssim"), "Corpus compare: a page with /Rotate is turned twice: " + page.ToString(Newtonsoft.Json.Formatting.None));
+
+            res = Cmp(plain, Pdf("notext", box100 + "30 150 40 7 re f"));
+            check(res["summary"]["min_text_recall"].Type == JTokenType.Null && !res["summary"].Value<bool>("text_comparable") &&
+                  res["warnings"].Any() && !Fails(res).Contains("text"), "Corpus compare: reference without text: " + Fails(res));
+
+            res = Cmp(plain, Pdf("wide", box100 + Word("ALPHA", 30, 150), box: "0 0 330 200"));
+            check(!res.Value<bool>("passed") && Fails(res).Contains("page_size") && Math.Abs(res["summary"].Value<double>("max_page_size_delta_mm") - 10.58) < 0.01,
+                "Corpus compare: page size mismatch is not named: " + Fails(res));
+
+            // In file order the first reference word would take the only close word (20 and 209 pt instead of 1 and 190).
+            res = Cmp(Pdf("a2", Word("N", 40, 50) + Word("N", 250, 50)), Pdf("r2", Word("N", 60, 50) + Word("N", 41, 50)));
+            check(Math.Abs(res["pages"][0].Value<double>("mean_bbox_drift_mm") - (1 + 190) / 2.0 * 25.4 / 72) < 0.01, "Corpus compare: pairing " + res["pages"][0]["mean_bbox_drift_mm"]);
         }
 
         internal static void CheckAttributesAndLayouts(string root, Action<bool, string> check)

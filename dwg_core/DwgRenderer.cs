@@ -1653,6 +1653,12 @@ namespace AiDwgCore
                         }
                         plan.PlotSource = "plot_settings_limits";
                     }
+                    else if (ps.PlotType == PlotType.View && NamedPlanView(doc, ps.PlotViewName) is Box2D namedView)
+                    {
+                        PlaceArea(namedView);
+                        plan.ClipBox = namedView;
+                        plan.PlotSource = "plot_settings_view";
+                    }
                     else if (ps.PlotType == PlotType.View || ps.PlotType == PlotType.LastScreenDisplay)
                     {
                         plan.UnsupportedPlotType = true;
@@ -1741,6 +1747,18 @@ namespace AiDwgCore
             ResolveSheetPlotStyle(lay, drawingPath, explicitPlotStyle, explicitPlotStylePath,
                 styleSearchPaths, respectPlotSettings, strict, plan, boundaryGuard);
             return plan;
+        }
+
+        /// <summary>Area of a saved view looked at from above and not turned, otherwise null.</summary>
+        private static Box2D? NamedPlanView(CadDocument doc, string name)
+        {
+            var v = string.IsNullOrEmpty(name) ? null
+                : doc.Views?.FirstOrDefault(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (v == null || v.Width <= 1e-9 || v.Height <= 1e-9 || Math.Abs(v.Angle) > 1e-9 ||
+                v.Direction.Z <= 0 || Math.Abs(v.Direction.X) > 1e-9 || Math.Abs(v.Direction.Y) > 1e-9)
+                return null;
+            double cx = v.Center.X + v.Target.X, cy = v.Center.Y + v.Target.Y;
+            return new Box2D(cx - v.Width / 2, cy - v.Height / 2, cx + v.Width / 2, cy + v.Height / 2);
         }
 
         /// <summary>
