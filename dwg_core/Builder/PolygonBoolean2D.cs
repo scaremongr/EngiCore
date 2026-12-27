@@ -503,9 +503,9 @@ namespace AiDwgCore.Builder
             return pts;
         }
 
-        public static List<XY> CirclePoly(double cx, double cy, double r, int segments = 36)
+        public static List<XY> CirclePoly(double cx, double cy, double r, int segments = 144)
         {
-            int n = Math.Max(8, Math.Min(180, segments));
+            int n = Math.Max(3, Math.Min(720, segments));
             var pts = new List<XY>(n);
             for (int i = 0; i < n; i++)
             {
@@ -515,9 +515,9 @@ namespace AiDwgCore.Builder
             return pts;
         }
 
-        public static List<XY> EllipsePoly(double cx, double cy, double rx, double ry, double rotDeg = 0.0, int segments = 36)
+        public static List<XY> EllipsePoly(double cx, double cy, double rx, double ry, double rotDeg = 0.0, int segments = 144)
         {
-            int n = Math.Max(8, Math.Min(180, segments));
+            int n = Math.Max(3, Math.Min(720, segments));
             double rr = GeometryMath2D.DegToRad(rotDeg);
             double c = Math.Cos(rr), s = Math.Sin(rr);
             var pts = new List<XY>(n);
@@ -534,7 +534,7 @@ namespace AiDwgCore.Builder
         /// <summary>
         /// Elongated bolt slot / stadium / capsule polygon between (x1,y1) and (x2,y2) of total width 'width'.
         /// </summary>
-        public static List<XY> SlotPoly(double x1, double y1, double x2, double y2, double width, int arcSegs = 12)
+        public static List<XY> SlotPoly(double x1, double y1, double x2, double y2, double width, int arcSegs = 72)
         {
             double r = Math.Abs(width) * 0.5;
             double dx = x2 - x1, dy = y2 - y1;
@@ -542,7 +542,7 @@ namespace AiDwgCore.Builder
             if (len < 1e-6) return CirclePoly(x1, y1, r, arcSegs * 2);
 
             double baseAng = Math.Atan2(dy, dx);
-            int halfN = Math.Max(4, Math.Min(64, arcSegs));
+            int halfN = Math.Max(4, Math.Min(360, arcSegs));
             var pts = new List<XY>(halfN * 2 + 2);
 
             // Semicircle around end 2: baseAng - PI/2 -> baseAng + PI/2

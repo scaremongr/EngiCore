@@ -77,6 +77,20 @@ namespace AiDwgCore.Builder
             return EnsureSymbolBlock(doc, mapped);
         }
 
+        internal const string UnknownPrefix = "UNKNOWN_UGO_";
+
+        /// <summary>Symbols of the library are drawn in mm of paper and are inserted at the scale of the drawing.</summary>
+        internal static bool IsSymbolName(string name)
+        {
+            string key = NormalizeKey(name ?? "");
+            if (key.StartsWith(UnknownPrefix, StringComparison.OrdinalIgnoreCase)) return true;
+            if (key.Length == 0 || !key.Equals(name, StringComparison.OrdinalIgnoreCase)) return false;
+            return KnownSymbols.GetOrAdd(key, k => EnsureSymbolBlock(new CadDocument(), k) != null);
+        }
+
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> KnownSymbols =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
         public static BlockRecord EnsureSymbolBlock(CadDocument doc, string symbolName)
         {
             if (doc == null || string.IsNullOrWhiteSpace(symbolName))

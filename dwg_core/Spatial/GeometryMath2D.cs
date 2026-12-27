@@ -1161,7 +1161,14 @@ namespace AiDwgCore.Spatial
                             }
                             else if (edge is Hatch.BoundaryPath.Polyline hPlEdge && hPlEdge.Vertices != null)
                             {
-                                foreach (var v in hPlEdge.Vertices) { Add(v.X, v.Y); gotAny = true; }
+                                for (int vi = 0; vi < hPlEdge.Vertices.Count; vi++)
+                                {
+                                    var v = hPlEdge.Vertices[vi];
+                                    var next = hPlEdge.Vertices[(vi + 1) % hPlEdge.Vertices.Count];
+                                    gotAny = true;
+                                    if (v.Z == 0) { Add(v.X, v.Y); continue; }
+                                    foreach (var ap in CurveFlattening.Bulge(new XY(v.X, v.Y), new XY(next.X, next.Y), v.Z, 0)) Add(ap.X, ap.Y);
+                                }
                             }
                             else if (edge is Hatch.BoundaryPath.Ellipse hEllEdge)
                             {

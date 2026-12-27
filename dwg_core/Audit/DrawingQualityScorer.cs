@@ -86,6 +86,7 @@ namespace AiDwgCore.Audit
             int unclosedHatches = 0;
             int clearanceArcConflicts = 0;
             int offCenterViewports = 0;
+            int emptyViews = 0;
             var crossedLabelSamples = new List<string>();
             var tinyTextSamples = new List<string>();
             var oversizedTextSamples = new List<string>();
@@ -1006,6 +1007,14 @@ namespace AiDwgCore.Audit
                         ["clipped"] = clipped
                     });
 
+                    if (modelBounds.IsValid && fillRatio <= 0.0)
+                    {
+                        emptyViews++;
+                        string fixMsg = $"Лист «{lay.Name}»: в видовом экране нет ни одного объекта модели — проверьте model_bbox или центр вида.";
+                        fixes.Add(fixMsg);
+                        AddIssue("empty_viewport", "critical", lay.Name, new[] { vpHdl }, vpBox, $"Пустой видовой экран на листе «{lay.Name}»", fixMsg);
+                    }
+
                     if (fillRatio > 0.0 && fillRatio < 0.14)
                     {
                         score -= 18;
@@ -1112,6 +1121,42 @@ namespace AiDwgCore.Audit
                 score -= Math.Min(20, scaleMismatches * 12);
             }
 
+            score -= Math.Min(80, emptyViews * 40);
+
+            var falseDims = DimensionsWithForeignValue(doc, modelMmPerUnit);
+            foreach (var (dim, said, measured) in falseDims.Take(8))
+            {
+                string text = FormattableString.Invariant($"Размер подписан «{said}», а измерено {measured:0.##}.");
+                AddIssue("false_dimension", "critical", "Model", new[] { DwgHelpers.FormatHandle(dim.Handle) },
+                    GeometryMath2D.ComputeEntityBounds(dim, Xform2D.Identity), text, "Уберите текст размера, чтобы показывалось измеренное значение, или исправьте геометрию.");
+            }
+            if (falseDims.Count > 0)
+            {
+                score -= Math.Min(60, falseDims.Count * 20);
+                fixes.Add($"Размеров, у которых число на чертеже не равно измеренному: {falseDims.Count}.");
+            }
+
+            int duplicates = CountDuplicates(doc, out var duplicateHandles);
+            if (duplicates > 0)
+            {
+                score -= Math.Min(30, duplicates * 2);
+                string fixMsg = $"Одинаковых объектов, лежащих друг на друге: {duplicates}. Удалите повторы.";
+                fixes.Add(fixMsg);
+                AddIssue("duplicate_entities", "medium", "Model", duplicateHandles, Box2D.Empty, fixMsg, fixMsg);
+            }
+
+            bool nothingDrawn = !modelBounds.IsValid && !doc.Layouts.Where(l => l.IsPaperSpace && l.AssociatedBlock != null)
+                .SelectMany(l => l.AssociatedBlock.Entities)
+                .Any(e => e is TableEntity || e is MText || e is Dimension || e is Circle || e is Hatch || (e is Viewport vp && !vp.RepresentsPaper) ||
+                          (e is Insert ins && !DrawingStandardProfile.IsTitleBlockName(ins.Block?.Name)));
+            if (nothingDrawn)
+            {
+                score -= 60;
+                const string fixMsg = "В чертеже нет содержимого: модель пуста, на листах только рамка и основная надпись.";
+                fixes.Add(fixMsg);
+                AddIssue("empty_drawing", "critical", "Model", null, Box2D.Empty, fixMsg, "Постройте чертёж или проверьте, почему объекты не созданы.");
+            }
+
             score = Math.Max(0, Math.Min(100, score));
             string grade = score >= 90 ? "A" : (score >= 75 ? "B" : (score >= 55 ? "C" : "D"));
 
@@ -1174,9 +1219,84 @@ namespace AiDwgCore.Audit
                 ["tiny_paper_texts"] = tinyPaperTexts,
                 ["oversized_paper_texts"] = oversizedPaperTexts,
                 ["scale_mismatches"] = scaleMismatches,
+                ["false_dimensions"] = falseDims.Count,
+                ["duplicate_entities"] = duplicates,
+                ["empty_viewports"] = emptyViews,
                 ["top_issues"] = topIssuesArr,
                 ["actionable_fixes"] = new JArray(fixes)
             };
+        }
+
+        private static readonly System.Text.RegularExpressions.Regex PlainNumber = new System.Text.RegularExpressions.Regex(
+            @"^[ØR⌀□\s]*(\d[\d\s]*(?:[.,]\d+)?)\s*(?:мм|mm)?$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+        /// <summary>Dimensions whose typed number is not the measured one, in drawing units, millimetres or metres.</summary>
+        private static List<(Dimension dim, string said, double measured)> DimensionsWithForeignValue(CadDocument doc, double mmPerUnit)
+        {
+            var res = new List<(Dimension, string, double)>();
+            foreach (var dim in doc.ModelSpace.Entities.OfType<Dimension>())
+            {
+                if (dim is DimensionAngular2Line || dim is DimensionAngular3Pt || string.IsNullOrWhiteSpace(dim.Text)) continue;
+                var m = PlainNumber.Match(dim.Text.Replace("%%c", "Ø").Replace("%%C", "Ø").Trim());
+                if (!m.Success) continue;
+                string raw = m.Groups[1].Value;
+                string digits = System.Text.RegularExpressions.Regex.Replace(raw, @"\s", "").Replace(',', '.');
+                if (!double.TryParse(digits, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double said)) continue;
+                double measured = Math.Abs(dim.Measurement);
+                if (measured < 1e-9 || said <= 0) continue;
+                int point = digits.IndexOf('.');
+                double rounding = 0.6 * Math.Pow(10, point < 0 ? 0 : -(digits.Length - point - 1));
+                bool same = false;
+                double factor = dim.Style?.LinearScaleFactor ?? 1.0;
+                foreach (double k in new[] { 1.0, factor, 1000.0, 0.001, mmPerUnit, mmPerUnit * 0.001 })
+                    same = same || Math.Abs(measured * k - said) <= Math.Max(rounding, said * 0.002);
+                if (!same && !HasBreak(doc, dim)) res.Add((dim, dim.Text.Trim(), measured));
+            }
+            return res;
+        }
+
+        /// <summary>A break line across the measured length: such a dimension states the real length (GOST 2.307).</summary>
+        private static bool HasBreak(CadDocument doc, Dimension dim)
+        {
+            if (!(dim is DimensionAligned d)) return false;
+            bool horizontal = Math.Abs(d.SecondPoint.X - d.FirstPoint.X) >= Math.Abs(d.SecondPoint.Y - d.FirstPoint.Y);
+            double lo = horizontal ? Math.Min(d.FirstPoint.X, d.SecondPoint.X) : Math.Min(d.FirstPoint.Y, d.SecondPoint.Y);
+            double hi = horizontal ? Math.Max(d.FirstPoint.X, d.SecondPoint.X) : Math.Max(d.FirstPoint.Y, d.SecondPoint.Y);
+            return doc.ModelSpace.Entities.OfType<LwPolyline>().Any(pl =>
+            {
+                if (pl.IsClosed || pl.Vertices.Count < 4 || pl.Vertices.Count > 8) return false;
+                var b = GeometryMath2D.ComputeEntityBounds(pl, Xform2D.Identity);
+                double from = horizontal ? b.MinX : b.MinY, to = horizontal ? b.MaxX : b.MaxY;
+                return from > lo && to < hi && to - from < 0.25 * (hi - lo) && to - from < (horizontal ? b.Height : b.Width);
+            });
+        }
+
+        private static int CountDuplicates(CadDocument doc, out List<string> handles)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            handles = new List<string>();
+            int n = 0;
+            string P(double x, double y, double z = 0) => FormattableString.Invariant($"{Math.Round(x, 4)};{Math.Round(y, 4)};{Math.Round(z, 4)}|");
+            foreach (var e in doc.ModelSpace.Entities)
+            {
+                if (e == null) continue;
+                string key;
+                if (e is Line ln)
+                {
+                    string a = P(ln.StartPoint.X, ln.StartPoint.Y, ln.StartPoint.Z), b = P(ln.EndPoint.X, ln.EndPoint.Y, ln.EndPoint.Z);
+                    key = "L" + (string.CompareOrdinal(a, b) < 0 ? a + b : b + a);
+                }
+                else if (e is Arc arc) key = "A" + P(arc.Center.X, arc.Center.Y, arc.Radius) + P(arc.StartAngle, arc.EndAngle);
+                else if (e is Circle c) key = "C" + P(c.Center.X, c.Center.Y, c.Radius) + P(c.Center.Z, c.Normal.Z);
+                else if (e is LwPolyline pl) key = "P" + (pl.IsClosed ? "1" : "0") + pl.Elevation + "|" + string.Concat(pl.Vertices.Select(v => P(v.Location.X, v.Location.Y, v.Bulge)));
+                else if (e is TextEntity t) key = "T" + P(t.InsertPoint.X, t.InsertPoint.Y, t.Rotation) + t.Value;
+                else if (e is Insert i && !(e is TableEntity)) key = "I" + P(i.InsertPoint.X, i.InsertPoint.Y, i.Rotation) + P(i.XScale, i.YScale, i.InsertPoint.Z) + i.Block?.Name;
+                else continue;
+                if (seen.Add((e.Layer?.Name ?? "0") + "|" + key)) continue;
+                n++;
+                if (handles.Count < 4) handles.Add(DwgHelpers.FormatHandle(e.Handle));
+            }
+            return n;
         }
 
         private static bool IsNonObstacleLayerForTextCrossing(string lyr)
@@ -1418,7 +1538,8 @@ namespace AiDwgCore.Audit
                 }
                 if (bp.Edges.Count == 1 && bp.Edges[0] is Hatch.BoundaryPath.Polyline plEdge)
                 {
-                    if (plEdge.Vertices == null || plEdge.Vertices.Count < 3)
+                    // Two vertices with arcs are a full circle.
+                    if (plEdge.Vertices == null || plEdge.Vertices.Count < (plEdge.HasBulge ? 2 : 3))
                     {
                         reason = "менее 3 вершин полилинии";
                         return false;

@@ -630,6 +630,7 @@ namespace AiDwgCore.Builder
                 return clone;
             }
 
+            using (BuildNotes.Scope(builderWarnings))
             using (CoordinateAnchorResolver.PushScope(anchorResolver))
             {
             for (int i = 0; i < operations.Count; i++)
@@ -730,11 +731,11 @@ namespace AiDwgCore.Builder
                             builderWarnings.Add("move: смещение равно (0, 0, 0) — укажите delta:[dx,dy] или dx/dy.");
                             break;
                         }
-                        var xf = Transform.CreateTranslation(delta);
                         bool moveCompanionHatches = opObj.Value<bool?>("move_companion_hatches") ?? true;
-                        var selected = SelectTargetEntities(doc, opObj, handles);
+                        var selected = SelectTargetEntities(doc, opObj, handles, modelOnly: true);
                         if (selected.Count == 0)
                             builderWarnings.Add($"move: не найдено объектов по фильтру (укажите handles:[...], block_name, filter_layer или filter_bbox; получены ключи: {string.Join(", ", opObj.Properties().Select(p => p.Name))}).");
+                        int companions = 0;
                         var movedSet = new HashSet<Entity>(selected.Select(s => s.entity));
                         // Precompute hatch bounds ONCE per block (O(H) instead of O(M*H)) for companion hatch moves
                         Dictionary<BlockRecord, List<(Hatch hatch, Box2D bounds)>> hatchCacheByBlk = null;
@@ -765,21 +766,28 @@ namespace AiDwgCore.Builder
                                     }
                                     hatchCacheByBlk[blk] = blkHatches;
                                 }
+                                // The fill of a closed outline has the same extents.
+                                double same = 0.005 * Math.Max(preBounds.Width, preBounds.Height);
                                 foreach (var (h, hb) in blkHatches)
                                 {
                                     if (movedSet.Contains(h)) continue;
-                                    if (Math.Abs(hb.MinX - preBounds.MinX) <= 25.0 &&
-                                        Math.Abs(hb.MaxX - preBounds.MaxX) <= 25.0 &&
-                                        Math.Abs(hb.MinY - preBounds.MinY) <= 25.0 &&
-                                        Math.Abs(hb.MaxY - preBounds.MaxY) <= 25.0)
+                                    if (Math.Abs(hb.MinX - preBounds.MinX) <= same &&
+                                        Math.Abs(hb.MaxX - preBounds.MaxX) <= same &&
+                                        Math.Abs(hb.MinY - preBounds.MinY) <= same &&
+                                        Math.Abs(hb.MaxY - preBounds.MaxY) <= same)
                                     {
-                                        h.ApplyTransform(xf);
+                                        if (IsLayerLocked(h)) continue;
+                                        ProceduralGeometry.TranslateEntity(h, delta);
                                         movedSet.Add(h);
                                         transformedCount++;
+                                        TrackChanged(h);
+                                        companions++;
                                     }
                                 }
                             }
                         }
+                        if (companions > 0)
+                            builderWarnings.Add($"move: вместе с контурами перенесены их штриховки ({companions}). Чтобы оставить их, задайте move_companion_hatches=false.");
                         break;
                     }
 
@@ -791,7 +799,7 @@ namespace AiDwgCore.Builder
                         double angleDeg = PrimitiveBuilder.ToDouble(opObj["angle_deg"] ?? opObj["angle"]);
                         if (Math.Abs(angleDeg % 360.0) < 1e-12) break;
 
-                        var matched = SelectTargetEntities(doc, opObj, handles);
+                        var matched = SelectTargetEntities(doc, opObj, handles, modelOnly: true);
                         if (matched.Count == 0)
                             builderWarnings.Add($"rotate: не найдено объектов по фильтру (ключи: {string.Join(", ", opObj.Properties().Select(p => p.Name))}).");
                         // Preflight validate every matched entity before mutating any of them.
@@ -839,16 +847,37 @@ namespace AiDwgCore.Builder
                         if (fyTok != null) factorY = PrimitiveBuilder.ToDouble(fyTok, factorY);
                         if (Math.Abs(factorX - 1.0) < 1e-12 && Math.Abs(factorY - 1.0) < 1e-12) break;
 
-                        var matched = SelectTargetEntities(doc, opObj, handles);
+                        var matched = SelectTargetEntities(doc, opObj, handles, modelOnly: true);
                         if (matched.Count == 0)
                             builderWarnings.Add($"scale: не найдено объектов по фильтру (укажите handles:[...], block_name, filter_layer или filter_bbox; получены ключи: {string.Join(", ", opObj.Properties().Select(p => p.Name))}).");
-                        foreach (var (_, ent) in matched)
+                        if (factorX <= 1e-6 || factorY <= 1e-6)
+                            throw new ArgumentException($"scale: коэффициент должен быть больше нуля, получено {factorX}, {factorY}. Для отражения используйте mirror.");
+                        bool unequal = Math.Abs(factorX - factorY) > 1e-12;
+                        if (unequal)
+                        {
+                            var refused = matched.Select(m => (m.entity, why: PlanarTransform.WhyNotUnequal(m.entity))).Where(m => m.why != null).ToList();
+                            if (refused.Count > 0)
+                                throw new ArgumentException("scale: разный масштаб по X и Y не поддерживается для " +
+                                    string.Join("; ", refused.Take(5).Select(m => $"{m.entity.ObjectName} #{DwgHelpers.FormatHandle(m.entity.Handle)} ({m.why})")) +
+                                    (refused.Count > 5 ? $" и ещё {refused.Count - 5}" : "") + ". Чертёж не изменён.");
+                        }
+                        foreach (var (blk, ent) in matched)
                         {
                             double cx = basePt.X, cy = basePt.Y;
                             if (aroundEach)
                             {
                                 var c = ResolveEntityPivot2D(ent);
                                 cx = c.X; cy = c.Y;
+                            }
+                            if (unequal && ent is Circle round)
+                            {
+                                var ellipse = PlanarTransform.ToEllipse(round, cx, cy, factorX, factorY);
+                                blk.Entities.Add(ellipse);
+                                blk.Entities.Remove(ent);
+                                MergeRemap(new Dictionary<ulong, ulong> { [ent.Handle] = ellipse.Handle });
+                                transformedCount++;
+                                TrackAdded(ellipse);
+                                continue;
                             }
                             ProceduralGeometry.ScaleEntity2D(ent, cx, cy, factorX, factorY);
                             transformedCount++;
@@ -863,11 +892,11 @@ namespace AiDwgCore.Builder
                         var p2 = PrimitiveBuilder.ParseXY(opObj["p2"] ?? opObj["axis_end"], new XY(p1.X, p1.Y + 100.0));
                         bool deleteSource = opObj.Value<bool?>("delete_source") ?? false;
 
-                        foreach (var (blk, ent) in SelectTargetEntities(doc, opObj, handles))
+                        foreach (var (blk, ent) in SelectTargetEntities(doc, opObj, handles, modelOnly: true))
                         {
                             if (!CanMirrorEntity2D(ent))
                             {
-                                warnings.Add($"mirror: тип сущности '{ent.GetType().Name}' (#{DwgHelpers.FormatHandle(ent.Handle)}) не поддерживает 2D-зеркалирование и пропущен.");
+                                builderWarnings.Add($"mirror: тип сущности '{ent.GetType().Name}' (#{DwgHelpers.FormatHandle(ent.Handle)}) не поддерживает 2D-зеркалирование и пропущен.");
                                 continue;
                             }
                             Entity target = ent;
@@ -919,15 +948,15 @@ namespace AiDwgCore.Builder
                                 PrimitiveBuilder.ToDouble(opObj["dz"] ?? opObj["delta_z"] ?? opObj["offset_z"])));
                         }
 
-                        var sources = SelectTargetEntities(doc, opObj, handles);
+                        var sources = SelectTargetEntities(doc, opObj, handles, modelOnly: true);
                         foreach (var (blk, ent) in sources)
                         {
                             foreach (var d in deltas)
                             {
                                 if (ent.Clone() is Entity clone)
                                 {
-                                    ProceduralGeometry.TranslateEntity(clone, d);
                                     blk.Entities.Add(clone);
+                                    ProceduralGeometry.TranslateEntity(clone, d);
                                     copiedCount++;
                                     TrackAdded(clone);
                                 }
@@ -949,7 +978,11 @@ namespace AiDwgCore.Builder
                                 if (ent is TextEntity te) te.Value = newTxt;
                                 else if (ent is MText mt) mt.Value = newTxt.Replace("\n", "\\P");
                                 else if (ent is MultiLeader ml && ml.ContextData != null) ml.ContextData.TextLabel = newTxt;
-                                else if (ent is Dimension dm) dm.Text = newTxt;
+                                else if (ent is Dimension dm && dm.Text != newTxt)
+                                {
+                                    dm.Text = newTxt;
+                                    PlanarTransform.Redraw(dm);
+                                }
                             }
                             if (ent is Insert insProp && insProp.Attributes != null && opObj["attributes"] is JObject attrUpd)
                             {
@@ -1014,15 +1047,15 @@ namespace AiDwgCore.Builder
                         }
 
                         // Use explicit entity filter if provided, otherwise select all intersecting entities in stretchBox
-                        var stretchTargets = SelectTargetEntities(doc, opObj, handles);
+                        var stretchTargets = SelectTargetEntities(doc, opObj, handles, modelOnly: true);
                         if (stretchTargets.Count == 0 && !HasExplicitEntityFilter(opObj))
                         {
                             var autoSpec = (JObject)opObj.DeepClone();
                             autoSpec["filter_bbox"] = new JArray(stretchBox.MinX, stretchBox.MinY, stretchBox.MaxX, stretchBox.MaxY);
-                            stretchTargets = SelectTargetEntities(doc, autoSpec, handles);
+                            stretchTargets = SelectTargetEntities(doc, autoSpec, handles, modelOnly: true);
                         }
 
-                        var xfFull = Transform.CreateTranslation(delta);
+                        var notStretched = new HashSet<string>();
                         foreach (var (_, ent) in stretchTargets)
                         {
                             bool modified = false;
@@ -1074,27 +1107,27 @@ namespace AiDwgCore.Builder
                             }
                             else if (ent is Insert ins && PointInStretchZone(ins.InsertPoint.X, ins.InsertPoint.Y))
                             {
-                                ins.ApplyTransform(xfFull);
+                                ProceduralGeometry.TranslateEntity(ins, delta);
                                 modified = true;
                             }
                             else if (ent is TextEntity te && PointInStretchZone(te.InsertPoint.X, te.InsertPoint.Y))
                             {
-                                te.ApplyTransform(xfFull);
+                                ProceduralGeometry.TranslateEntity(te, delta);
                                 modified = true;
                             }
                             else if (ent is MText mt && PointInStretchZone(mt.InsertPoint.X, mt.InsertPoint.Y))
                             {
-                                mt.ApplyTransform(xfFull);
+                                ProceduralGeometry.TranslateEntity(mt, delta);
                                 modified = true;
                             }
                             else if (ent is Circle cir && PointInStretchZone(cir.Center.X, cir.Center.Y))
                             {
-                                cir.ApplyTransform(xfFull);
+                                ProceduralGeometry.TranslateEntity(cir, delta);
                                 modified = true;
                             }
                             else if (ent is Arc arc && PointInStretchZone(arc.Center.X, arc.Center.Y))
                             {
-                                arc.ApplyTransform(xfFull);
+                                ProceduralGeometry.TranslateEntity(arc, delta);
                                 modified = true;
                             }
                             else if (ent is DimensionLinear dl)
@@ -1110,7 +1143,6 @@ namespace AiDwgCore.Builder
                                 else if (m1 ^ m2) dl.TextMiddlePoint = new XYZ(dl.TextMiddlePoint.X + delta.X * 0.5, dl.TextMiddlePoint.Y + delta.Y * 0.5, dl.TextMiddlePoint.Z);
                                 if (m1 || m2 || md || mTxt)
                                 {
-                                    dl.Block = null;
                                     modified = true;
                                 }
                             }
@@ -1127,7 +1159,6 @@ namespace AiDwgCore.Builder
                                 else if (m1 ^ m2) da.TextMiddlePoint = new XYZ(da.TextMiddlePoint.X + delta.X * 0.5, da.TextMiddlePoint.Y + delta.Y * 0.5, da.TextMiddlePoint.Z);
                                 if (m1 || m2 || md || mTxt)
                                 {
-                                    da.Block = null;
                                     modified = true;
                                 }
                             }
@@ -1139,7 +1170,6 @@ namespace AiDwgCore.Builder
                                 if (md) dr.DefinitionPoint = new XYZ(dr.DefinitionPoint.X + delta.X, dr.DefinitionPoint.Y + delta.Y, dr.DefinitionPoint.Z);
                                 if (ma || md)
                                 {
-                                    dr.Block = null;
                                     modified = true;
                                 }
                             }
@@ -1151,17 +1181,25 @@ namespace AiDwgCore.Builder
                                 if (md) dd.DefinitionPoint = new XYZ(dd.DefinitionPoint.X + delta.X, dd.DefinitionPoint.Y + delta.Y, dd.DefinitionPoint.Z);
                                 if (ma || md)
                                 {
-                                    dd.Block = null;
                                     modified = true;
                                 }
                             }
 
+                            else if (!(ent is Line || ent is LwPolyline || ent is Polyline2D || ent is Polyline3D || ent is Insert ||
+                                       ent is TextEntity || ent is MText || ent is Circle))
+                            {
+                                notStretched.Add(ent.ObjectName);
+                            }
+
+                            if (modified && ent is Dimension redraw) PlanarTransform.Redraw(redraw);
                             if (modified)
                             {
                                 transformedCount++;
                                 TrackChanged(ent);
                             }
                         }
+                        if (notStretched.Count > 0)
+                            builderWarnings.Add($"stretch: объекты типов {string.Join(", ", notStretched)} не растягиваются и остались на месте.");
                         break;
                     }
 
@@ -2209,7 +2247,7 @@ namespace AiDwgCore.Builder
         }
 
         private static List<(BlockRecord block, Entity entity)> SelectTargetEntities(
-            CadDocument doc, JObject filterSpec, HashSet<ulong> handleSet)
+            CadDocument doc, JObject filterSpec, HashSet<ulong> handleSet, bool modelOnly = false)
         {
             var matches = new List<(BlockRecord, Entity)>();
             string layoutFilter = (filterSpec.Value<string>("layout") ?? "").Trim();
@@ -2238,9 +2276,17 @@ namespace AiDwgCore.Builder
             if (!hasAnyCriterion)
                 return matches;
 
+            bool withLocked = filterSpec.Value<bool?>("include_locked") ?? false;
+            bool withFrozen = handleSet.Count > 0 || (filterSpec.Value<bool?>("include_frozen") ?? false);
+            var locked = new SortedDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var frozen = new SortedDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var onSheets = new SortedDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            void Count(SortedDictionary<string, int> counts, string key) =>
+                counts[key] = counts.TryGetValue(key, out int n) ? n + 1 : 1;
+
             foreach (var lay in DwgHelpers.GetLayouts(doc))
             {
-                if (!string.IsNullOrEmpty(layoutFilter) &&
+                if (!string.IsNullOrEmpty(layoutFilter) && layoutFilter != "*" &&
                     !lay.Name.Equals(layoutFilter, StringComparison.OrdinalIgnoreCase))
                     continue;
 
@@ -2270,7 +2316,7 @@ namespace AiDwgCore.Builder
                     if (!string.IsNullOrEmpty(typeFilter))
                     {
                         string en = (ent.ObjectName ?? ent.GetType().Name).ToUpperInvariant();
-                        if (en.IndexOf(typeFilter, StringComparison.OrdinalIgnoreCase) < 0)
+                        if (!MatchesType(en, ent, typeFilter))
                             continue;
                     }
 
@@ -2288,11 +2334,58 @@ namespace AiDwgCore.Builder
                             continue;
                     }
 
+                    string layerName = ent.Layer?.Name ?? "0";
+                    if (modelOnly && lay.IsPaperSpace && string.IsNullOrEmpty(layoutFilter) && handleSet.Count == 0)
+                    {
+                        Count(onSheets, lay.Name);
+                        continue;
+                    }
+                    if (!withLocked && IsLayerLocked(ent)) { Count(locked, layerName); continue; }
+                    if (!withFrozen && ent.Layer != null && ent.Layer.Flags.HasFlag(LayerFlags.Frozen)) { Count(frozen, layerName); continue; }
                     matches.Add((lay.Block, ent));
                 }
             }
 
+            string List(SortedDictionary<string, int> counts) => string.Join(", ", counts.Select(c => $"«{c.Key}» ({c.Value})"));
+            if (locked.Count > 0)
+                BuildNotes.Warn($"Объекты на заблокированных слоях не изменены: {List(locked)}. Разблокируйте слой или задайте include_locked=true.");
+            if (frozen.Count > 0)
+                BuildNotes.Warn($"Объекты на замороженных слоях не изменены: {List(frozen)}. Чтобы изменить их, задайте include_frozen=true.");
+            if (onSheets.Count > 0)
+                BuildNotes.Warn($"Изменена только модель, на листах под фильтр подходят: {List(onSheets)}. Чтобы изменить их, задайте layout с именем листа или \"*\".");
             return matches;
+        }
+
+        private static bool IsLayerLocked(Entity ent) => ent.Layer != null && ent.Layer.Flags.HasFlag(LayerFlags.Locked);
+
+        /// <summary>
+        /// The filter is a whole type name or a list: LINE does not match LWPOLYLINE. POLYLINE means polylines of every
+        /// kind, TEXT means both kinds of text.
+        /// </summary>
+        private static bool MatchesType(string objectName, Entity ent, string filter)
+        {
+            string className = ent.GetType().Name.ToUpperInvariant();
+            foreach (string raw in filter.Split(new[] { ',', ';', '|', ' ' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string name = raw.StartsWith("ACDB", StringComparison.Ordinal) ? raw.Substring(4) : raw;
+                if (name.EndsWith("*", StringComparison.Ordinal))
+                {
+                    string start = name.TrimEnd('*');
+                    if (objectName.StartsWith(start, StringComparison.Ordinal) || className.StartsWith(start, StringComparison.Ordinal)) return true;
+                    continue;
+                }
+                if (name == objectName || name == className) return true;
+                switch (name)
+                {
+                    case "POLYLINE": case "PLINE": if (ent is LwPolyline || ent is Polyline2D || ent is Polyline3D) return true; break;
+                    case "TEXT": if (ent is TextEntity || ent is MText) return true; break;
+                    case "BLOCK": case "BLOCKREFERENCE": if (ent is Insert) return true; break;
+                    case "DIM": case "DIMENSION": if (ent is Dimension) return true; break;
+                    case "TABLE": if (ent is TableEntity) return true; break;
+                    case "LEADER": case "MLEADER": case "MULTILEADER": if (ent is Leader || ent is MultiLeader) return true; break;
+                }
+            }
+            return false;
         }
 
         private static string ExtractEntityText(Entity ent)

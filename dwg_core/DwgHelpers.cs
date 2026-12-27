@@ -130,6 +130,38 @@ namespace AiDwgCore
 
         public static CadDocument LoadDocumentFromDisk(string path, List<string> warnings)
         {
+            var doc = ReadDocument(path, warnings);
+            AttachLooseAttributes(doc);
+            return doc;
+        }
+
+        /// <summary>
+        /// ATTRIB records follow their INSERT. Some programs name the drawing space as their owner, and ACadSharp then
+        /// reads them as separate objects, so saving would tear the texts off the block.
+        /// </summary>
+        private static void AttachLooseAttributes(CadDocument doc)
+        {
+            foreach (var blk in doc.BlockRecords)
+            {
+                if (!blk.Entities.Any(e => e is AttributeEntity)) continue;
+                Insert host = null;
+                foreach (var ent in blk.Entities.ToList())
+                {
+                    if (ent is Insert ins) host = ins;
+                    else if (ent is AttributeEntity att && host != null)
+                    {
+                        if (host.Attributes.Any(a => a.Tag == att.Tag && a.Value == att.Value && a.InsertPoint.Equals(att.InsertPoint)))
+                            continue;
+                        blk.Entities.Remove(att);
+                        host.Attributes.Add(att);
+                    }
+                    else host = null;
+                }
+            }
+        }
+
+        private static CadDocument ReadDocument(string path, List<string> warnings)
+        {
             if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
                 throw new FileNotFoundException("Файл чертежа не найден.", path);
 

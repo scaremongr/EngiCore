@@ -23,6 +23,18 @@ namespace AiDwgCore.Builder
     {
         public static JObject BuildDrawing(JObject req)
         {
+            var notes = new List<string>();
+            var assumptions = new List<string>();
+            using (BuildNotes.Scope(notes, assumptions))
+            {
+                var result = BuildDrawing(req, notes);
+                if (assumptions.Count > 0) result["assumptions"] = new JArray(assumptions);
+                return result;
+            }
+        }
+
+        private static JObject BuildDrawing(JObject req, List<string> builderWarnings)
+        {
             var activeProfile = DrawingStandardProfile.ResolveFromToken(req["standard_profile"], strictString: true);
 
             string outPath = (req.Value<string>("output_path") ?? "").Trim();
@@ -33,7 +45,13 @@ namespace AiDwgCore.Builder
             var boundaryGuard = FileBoundaryGuard.FromRequest(req);
             if (!string.IsNullOrEmpty(templatePath) && !boundaryGuard.IsReadAllowed(templatePath, "", out string tplBoundaryErr))
                 throw new UnauthorizedAccessException(tplBoundaryErr);
-            double modelScale = GostStandards.ParseScaleDenominator(req["scale"]?.ToString(), 100.0);
+            double modelScale = GostStandards.ParseScaleDenominator(req["scale"], 0.0);
+            if (modelScale <= 0.0)
+            {
+                if (!string.IsNullOrWhiteSpace(req["scale"]?.ToString()))
+                    throw new ArgumentException($"Масштаб «{req["scale"]}» не распознан. Примеры: 1:100, 2:1.");
+                modelScale = 100.0;
+            }
             bool autoResolveOverlaps = req.Value<bool?>("auto_resolve_overlaps") ?? true;
 
             bool allowProxySave = req.Value<bool?>("allow_proxy_save") ?? false;
@@ -42,7 +60,6 @@ namespace AiDwgCore.Builder
             int preservedUserEntities = 0;
             var preservedUserLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var warnings = new List<string>();
-            var builderWarnings = new List<string>();
             bool loadedFromTemplate = false;
             CadDocument doc;
             if (!string.IsNullOrEmpty(templatePath) && File.Exists(templatePath))
@@ -122,11 +139,34 @@ namespace AiDwgCore.Builder
             }
 
             string rawUnits = (req.Value<string>("units") ?? "").Trim();
-            doc.Header.InsUnits = string.IsNullOrEmpty(rawUnits) &&
-                                  activeProfile.UnitSystem.StartsWith("imperial", StringComparison.OrdinalIgnoreCase)
+            var units = string.IsNullOrEmpty(rawUnits) &&
+                        activeProfile.UnitSystem.StartsWith("imperial", StringComparison.OrdinalIgnoreCase)
                 ? ACadSharp.Types.Units.UnitsType.Inches
                 : ParseInsUnits(rawUnits);
-            doc.Header.LineTypeScale = req.Value<double?>("lt_scale") ?? 1.0;
+            // Objects of an existing drawing are not converted, so its units and line type scale stay.
+            var oldUnits = doc.Header.InsUnits;
+            if (!loadedFromTemplate || oldUnits == ACadSharp.Types.Units.UnitsType.Unitless)
+                doc.Header.InsUnits = units;
+            else if (!string.IsNullOrEmpty(rawUnits) && units != oldUnits)
+                builderWarnings.Add($"Единицы исходного чертежа {oldUnits} оставлены, units={rawUnits} не применены: координаты считаются в {oldUnits}.");
+            if (!loadedFromTemplate || req["lt_scale"] != null)
+                doc.Header.LineTypeScale = req.Value<double?>("lt_scale") ?? 1.0;
+            if (!string.IsNullOrEmpty(templatePath) && !loadedFromTemplate)
+                builderWarnings.Add($"Исходный чертёж «{Path.GetFileName(templatePath)}» не найден, построен новый файл.");
+
+            // Objects that were in the file before: layout and line type corrections must not touch them.
+            var foreign = new HashSet<Entity>();
+            if (loadedFromTemplate)
+                foreach (var br in doc.BlockRecords)
+                    foreach (var e in br.Entities) foreign.Add(e);
+
+            if (doc.Header.InsUnits != ACadSharp.Types.Units.UnitsType.Millimeters && doc.Header.InsUnits != ACadSharp.Types.Units.UnitsType.Unitless)
+            {
+                var inMm = new[] { "layout_scene", "layout_scenes", "spds_grid", "grid", "plan_elements", "plan", "axonometric", "detail_assembly",
+                    "reinforcement", "equipment_view", "cabinet_view", "road_corridor", "road", "steel_truss", "truss" }.Where(k => req[k] is JContainer).ToList();
+                if (inMm.Count > 0)
+                    builderWarnings.Add($"{string.Join(", ", inMm)}: генератор строит в миллиметрах, а единицы чертежа {doc.Header.InsUnits}. Размеры на чертеже будут неверны, задайте units=mm.");
+            }
 
             GostStandards.EnsureStandardSpdsLayers(doc);
             GostStandards.EnsureGostTextStyle(doc);
@@ -186,7 +226,7 @@ namespace AiDwgCore.Builder
             if (req["blocks"] is JArray blocksArr)
             {
                 foreach (var bd in blocksArr.OfType<JObject>())
-                    PrimitiveBuilder.BuildCustomBlockDefinition(doc, bd, modelScale);
+                    PrimitiveBuilder.BuildCustomBlockDefinition(doc, bd, modelScale, builderWarnings);
             }
 
             int createdModelEntities = 0;
@@ -525,7 +565,7 @@ namespace AiDwgCore.Builder
             overlapsResolved = 0;
             if (autoResolveOverlaps)
             {
-                var modelOvRep = AnnotationLayoutSolver.ResolveOverlapsDetailed(doc.ModelSpace);
+                var modelOvRep = AnnotationLayoutSolver.ResolveOverlapsDetailed(doc.ModelSpace, foreign);
                 overlapsResolved += modelOvRep.MovedCount;
                 foreach (var u in modelOvRep.ToUnresolvedJson())
                 {
@@ -619,12 +659,13 @@ namespace AiDwgCore.Builder
                     sheetSpecEff["overwrite_layout"] = true;
                     sheetSpecEff["preserve_user_layers"] = true;
                 }
+                sheetSpecEff["_drawing_scale_given"] = req["scale"] != null;
                 var lay = GostSheetGenerator.GenerateSheet(doc, sheetSpecEff, seqNum, modelScale, matchingTables);
                 if (lay != null)
                 {
                     if (autoResolveOverlaps)
                     {
-                        var sheetOvRep = AnnotationLayoutSolver.ResolveOverlapsDetailed(lay.AssociatedBlock);
+                        var sheetOvRep = AnnotationLayoutSolver.ResolveOverlapsDetailed(lay.AssociatedBlock, foreign);
                         overlapsResolved += sheetOvRep.MovedCount;
                         foreach (var u in sheetOvRep.ToUnresolvedJson())
                         {
@@ -727,7 +768,7 @@ namespace AiDwgCore.Builder
             // 7d. Deterministic Auto-Heal Pass before Quality Gate & Save:
             // (1) Scale dashed/centerline LineTypeScale in ModelSpace to modelScale so AutoCAD/PNG/PDF show clean dashes;
             // (2) Prune unused auto-created standard SPDS layers (on fresh docs) to eliminate unused_layers noise.
-            RunAutoHealPass(doc, modelScale, loadedFromTemplate, explicitUserLayers);
+            RunAutoHealPass(doc, modelScale / (DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0), loadedFromTemplate, explicitUserLayers, foreign);
 
             // 8. Evaluate built-in Geometric Quality Gate & Save binary DWG or ASCII DXF
             var qualityReport = Audit.DrawingQualityScorer.EvaluateDocument(doc, activeProfile);
@@ -915,7 +956,7 @@ namespace AiDwgCore.Builder
                     return 0;
                 }
                 default:
-                    return PrimitiveBuilder.BuildAndAddPrimitive(doc, targetBlk, mSpec, modelScale).Count;
+                    return PrimitiveBuilder.BuildAndAddPrimitive(doc, targetBlk, mSpec, modelScale, warnings as List<string>).Count;
             }
         }
 
@@ -926,7 +967,9 @@ namespace AiDwgCore.Builder
                 return doc.ModelSpace;
 
             var lay = doc.Layouts?.FirstOrDefault(l => l.Name.Equals(layoutName.Trim(), StringComparison.OrdinalIgnoreCase));
-            return lay?.AssociatedBlock ?? doc.ModelSpace;
+            if (lay?.AssociatedBlock != null) return lay.AssociatedBlock;
+            BuildNotes.Warn($"Лист «{layoutName.Trim()}» не найден, объект построен в модели. Листы чертежа: {string.Join(", ", doc.Layouts.Where(l => l.IsPaperSpace).Select(l => l.Name))}.");
+            return doc.ModelSpace;
         }
 
         private static ACadSharp.Types.Units.UnitsType ParseInsUnits(string raw)
@@ -934,7 +977,7 @@ namespace AiDwgCore.Builder
             if (string.IsNullOrWhiteSpace(raw)) return ACadSharp.Types.Units.UnitsType.Millimeters;
             switch (raw.Trim().ToLowerInvariant())
             {
-                case "m": case "meter": case "meters": case "мет": case "метр": case "метры":
+                case "m": case "meter": case "meters": case "metre": case "metres": case "м": case "мет": case "метр": case "метры":
                     return ACadSharp.Types.Units.UnitsType.Meters;
                 case "cm": case "centimeter": case "centimeters": case "см":
                     return ACadSharp.Types.Units.UnitsType.Centimeters;
@@ -942,10 +985,16 @@ namespace AiDwgCore.Builder
                     return ACadSharp.Types.Units.UnitsType.Inches;
                 case "ft": case "foot": case "feet":
                     return ACadSharp.Types.Units.UnitsType.Feet;
+                case "dm": case "decimeter": case "decimeters": case "дм":
+                    return ACadSharp.Types.Units.UnitsType.Decimeters;
+                case "km": case "kilometer": case "kilometers": case "км":
+                    return ACadSharp.Types.Units.UnitsType.Kilometers;
                 case "unitless": case "none":
                     return ACadSharp.Types.Units.UnitsType.Unitless;
-                default:
+                case "mm": case "millimeter": case "millimeters": case "millimetre": case "millimetres": case "мм": case "миллиметры":
                     return ACadSharp.Types.Units.UnitsType.Millimeters;
+                default:
+                    throw new ArgumentException($"Единицы «{raw}» не поддерживаются. Допустимы mm, cm, dm, m, km, in, ft.");
             }
         }
 
@@ -953,16 +1002,17 @@ namespace AiDwgCore.Builder
             CadDocument doc,
             double modelScale,
             bool loadedFromTemplate,
-            HashSet<string> explicitUserLayers)
+            HashSet<string> explicitUserLayers,
+            HashSet<Entity> foreign)
         {
             if (doc == null) return;
 
             // 1. Auto-scale non-Continuous linetypes in ModelSpace so CENTER/DASHED/PHANTOM lines never render solid
-            if (modelScale > 1.5 && doc.ModelSpace?.Entities != null)
+            if (Math.Abs(modelScale - 1.0) > 1e-9 && doc.ModelSpace?.Entities != null)
             {
                 foreach (var ent in doc.ModelSpace.Entities)
                 {
-                    if (ent == null || ent is Insert || ent is TextEntity || ent is MText || ent is Hatch) continue;
+                    if (ent == null || foreign.Contains(ent) || ent is Insert || ent is TextEntity || ent is MText || ent is Hatch) continue;
                     var lt = ent.LineType;
                     if (lt == null || lt.Name.Equals("ByLayer", StringComparison.OrdinalIgnoreCase))
                         lt = ent.Layer?.LineType;
@@ -970,7 +1020,7 @@ namespace AiDwgCore.Builder
                         !lt.Name.Equals("ByLayer", StringComparison.OrdinalIgnoreCase) &&
                         !lt.Name.Equals("ByBlock", StringComparison.OrdinalIgnoreCase))
                     {
-                        if (ent.LineTypeScale <= 1.01)
+                        if (Math.Abs(ent.LineTypeScale - 1.0) <= 0.01)
                             ent.LineTypeScale = modelScale;
                     }
                 }

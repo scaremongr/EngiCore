@@ -130,6 +130,12 @@ namespace AiDwgCore.Builder.Scripting
             private readonly List<JObject> _outPaperTables;
             private readonly string _defaultPaperLayout;
             private readonly List<string> _warnings;
+            private readonly bool _toBuildNotes;
+            private readonly HashSet<string> _ownBlocks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            private readonly double _mmPerUnit;
+
+            /// <summary>One millimetre of paper in drawing units.</summary>
+            private double PaperMm => _effScale / _mmPerUnit;
 
             private string _currentLayer = "0";
             private Color _currentColor = Color.ByLayer;
@@ -158,7 +164,100 @@ namespace AiDwgCore.Builder.Scripting
                 _result = result;
                 _outPaperTables = outPaperTables;
                 _defaultPaperLayout = defaultPaperLayout;
-                _warnings = warnings;
+                _toBuildNotes = warnings == null;
+                _warnings = warnings ?? new List<string>();
+                _mmPerUnit = isPaper ? 1.0 : DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
+            }
+
+            private void Warn(string message)
+            {
+                if (_toBuildNotes) BuildNotes.Warn(message);
+                else if (!_warnings.Contains(message)) _warnings.Add(message);
+            }
+
+            private static readonly HashSet<string> NotChecked = new HashSet<string>(StringComparer.Ordinal)
+            {
+                "layer", "setLayer", "setColor", "setLinetype", "setLineweight", "log", "setProps", "query"
+            };
+
+            /// <summary>Arguments (from, to) that have to be numbers. A list or an object as the first one means the point form.</summary>
+            private static readonly Dictionary<string, (int from, int to)> NumbersOf = new Dictionary<string, (int, int)>(StringComparer.Ordinal)
+            {
+                ["line"] = (0, 3), ["centerline"] = (0, 3), ["breakLine"] = (0, 3), ["rect"] = (0, 3), ["circle"] = (0, 2), ["arc"] = (0, 4),
+                ["ellipse"] = (0, 3), ["regularPolygon"] = (0, 3), ["hatchCircle"] = (0, 2), ["windowRow"] = (0, 4),
+                ["rectPoly"] = (0, 3), ["circlePoly"] = (0, 2), ["ellipsePoly"] = (0, 3), ["slotPoly"] = (0, 4),
+                ["steelProfile"] = (1, 4), ["steelProfilePoly"] = (1, 4), ["insert"] = (1, 2), ["symbol"] = (1, 2),
+                ["text"] = (0, 1), ["mtext"] = (0, 1), ["dim"] = (0, 3), ["dimAligned"] = (0, 3), ["dimRadius"] = (0, 2), ["dimDiameter"] = (0, 2),
+                ["leader"] = (0, 3), ["levelMark"] = (0, 1), ["axisBubble"] = (0, 1),
+                ["translate"] = (1, 2), ["move"] = (1, 2), ["copy"] = (1, 2), ["rotate"] = (1, 3), ["scaleEnt"] = (1, 3),
+                ["mirror"] = (1, 4), ["mirrorX"] = (1, 1), ["mirrorY"] = (1, 1), ["withMirrorX"] = (0, 0), ["withMirrorY"] = (0, 0), ["withMirror"] = (0, 3),
+                ["arrayLinear"] = (1, 3), ["arrayGrid"] = (1, 4), ["arrayPolar"] = (1, 3),
+                ["offset"] = (1, 1), ["offsetPoints"] = (1, 1), ["fillet"] = (1, 1), ["chamfer"] = (1, 1), ["doubleLine"] = (1, 1),
+                ["curvePoint"] = (1, 1), ["divideCurve"] = (1, 1),
+                ["dist"] = (0, 3), ["angle"] = (0, 3), ["lerp"] = (0, 4), ["midpoint"] = (0, 3), ["offsetPoint"] = (0, 3)
+            };
+
+            /// <summary>Calls whose first argument is a list of points, and how many points they need.</summary>
+            private static readonly Dictionary<string, int> PointsOf = new Dictionary<string, int>(StringComparer.Ordinal)
+            {
+                ["polyline"] = 2, ["polygon"] = 3, ["spline"] = 2, ["hatch"] = 2, ["hatchWithHoles"] = 2, ["doubleLine"] = 2, ["dimChain"] = 2,
+                ["offset"] = 2, ["offsetPoints"] = 2, ["fillet"] = 2, ["chamfer"] = 2, ["curveLength"] = 1, ["curvePoint"] = 1, ["divideCurve"] = 1,
+                ["polyArea"] = 0, ["polyCentroid"] = 1, ["truss"] = 2, ["slopeTicks"] = 2, ["stationTicks"] = 2
+            };
+
+            private static readonly HashSet<string> TakesObjects = new HashSet<string>(StringComparer.Ordinal)
+            {
+                "translate", "move", "copy", "rotate", "scaleEnt", "mirror", "mirrorX", "mirrorY", "arrayLinear", "arrayGrid", "arrayPolar"
+            };
+
+            private NativeScriptFunc Checked(string name, NativeScriptFunc fn, bool drawing) => a =>
+            {
+                string outer = CadScriptEvaluator.StrictCall;
+                CadScriptEvaluator.StrictCall = "cad." + name;
+                try
+                {
+                    CheckArguments(name, a);
+                    object res = fn(a);
+                    if (drawing && res is double d && d == -1.0)
+                        Warn($"cad.{name}: ничего не построено (нулевой размер или недостаточно точек).");
+                    return res;
+                }
+                finally { CadScriptEvaluator.StrictCall = outer; }
+            };
+
+            private void CheckArguments(string name, List<object> a)
+            {
+                object first = a.ElementAtOrDefault(0);
+                if (PointsOf.TryGetValue(name, out int need) && !(first is List<object> pts && pts.Count >= need))
+                {
+                    string hint = first is double ? " Для готового объекта возьмите точки из cad.entityInfo(id)."
+                        : first is Dictionary<string, object> dict && dict.ContainsKey("outers") ? " Результат булевой операции содержит контуры в outers и holes: берите outers[0]." : "";
+                    throw new CadScriptException($"cad.{name}: первый аргумент должен быть списком точек [[x, y], …], точек не меньше {need}.{hint}");
+                }
+                if (TakesObjects.Contains(name))
+                {
+                    if (first == null) throw new CadScriptException($"cad.{name}: не заданы объекты (первый аргумент пустой).");
+                    if (!(first is List<object> none && none.Count == 0) && !ExtractEntityIndices(first).Any(i => i >= 0 && i < _registry.Count))
+                        throw new CadScriptException($"cad.{name}: объекты не найдены.");
+                }
+                if (!NumbersOf.TryGetValue(name, out var range)) return;
+                if (IsPointArg(a.ElementAtOrDefault(range.from))) return; // the form with points
+                for (int i = range.from; i <= range.to; i++)
+                {
+                    if (a.ElementAtOrDefault(i) == null)
+                        throw new CadScriptException($"cad.{name}: не задан аргумент {i + 1}, нужно число.");
+                    if (name == "scaleEnt" && i == 3) return;
+                    CadScriptEvaluator.ToNumber(a[i]);
+                }
+            }
+
+            private static int CopyCount(string name, object value, int max, Action<string> warn)
+            {
+                double n = CadScriptEvaluator.ToNumber(value);
+                if (n < 1 || Math.Abs(n - Math.Round(n)) > 1e-9)
+                    throw new CadScriptException($"cad.{name}: число элементов должно быть целым и не меньше 1, получено {n.ToString(CultureInfo.InvariantCulture)}. Порядок: arrayLinear(ids, count, dx, dy), arrayGrid(ids, cols, rows, dx, dy), arrayPolar(ids, count, cx, cy).");
+                if (n > max) warn($"cad.{name}: {n} элементов больше предела {max}, построено {max}.");
+                return (int)Math.Min(max, Math.Round(n));
             }
 
             public void Log(List<object> args)
@@ -167,16 +266,14 @@ namespace AiDwgCore.Builder.Scripting
                 _result.Logs.Add(string.Join(" ", args.Select(CadScriptEvaluator.ToScriptString)));
             }
 
-            private int RegisterEntity(Entity e, Dictionary<string, object> opts = null, string fallbackLayer = null, bool preferCanonicalLayer = false)
+            private int RegisterEntity(Entity e, Dictionary<string, object> opts = null, string fallbackLayer = null)
             {
                 if (e == null) return -1;
                 if (_registry.Count >= MaxEntitiesPerScript)
                     throw new CadScriptException($"Превышен лимит создаваемых примитивов в одном скрипте ({MaxEntitiesPerScript})", isSandboxLimit: true);
 
                 string lyrName = GetOptStr(opts, "layer", null)
-                                 ?? (preferCanonicalLayer && !string.IsNullOrEmpty(fallbackLayer)
-                                     ? fallbackLayer
-                                     : (_currentLayer != "0" ? _currentLayer : (fallbackLayer ?? "0")));
+                                 ?? (_currentLayer != "0" ? _currentLayer : (string.IsNullOrEmpty(fallbackLayer) ? "0" : fallbackLayer));
                 e.Layer = GostStandards.EnsureLayer(_doc, lyrName);
 
                 string colRaw = GetOptStr(opts, "color", null);
@@ -226,6 +323,16 @@ namespace AiDwgCore.Builder.Scripting
                 return idx;
             }
 
+            /// <summary>The copy is in the drawing before it is transformed: dimensions need that.</summary>
+            private Entity CopyOf(Entity source, out int id)
+            {
+                id = -1;
+                var copy = ProceduralGeometry.CloneEntitySafe(source);
+                if (copy == null) Warn($"Объект {source?.GetType().Name} не копируется и пропущен.");
+                else id = RegisterClonedEntity(copy);
+                return copy;
+            }
+
             private int RegisterClonedEntity(Entity clone)
             {
                 if (clone == null) return -1;
@@ -246,6 +353,19 @@ namespace AiDwgCore.Builder.Scripting
             }
 
             public Dictionary<string, object> BuildCadObject()
+            {
+                var table = CadFunctions();
+                foreach (var name in table.Keys.ToList())
+                {
+                    if (table[name] is NativeScriptFunc fn && !NotChecked.Contains(name)) table[name] = Checked(name, fn, true);
+                    else if (table[name] is Dictionary<string, object> space)
+                        foreach (var inner in space.Keys.ToList())
+                            if (space[inner] is NativeScriptFunc g) space[inner] = Checked(inner, g, false);
+                }
+                return table;
+            }
+
+            private Dictionary<string, object> CadFunctions()
             {
                 return new Dictionary<string, object>(StringComparer.Ordinal)
                 {
@@ -590,10 +710,10 @@ namespace AiDwgCore.Builder.Scripting
                 var ln = new Line(new XYZ(p1.X, p1.Y, 0), new XYZ(p2.X, p2.Y, 0))
                 {
                     LineType = GostStandards.ResolveLineType(_doc, "CENTER"),
-                    LineTypeScale = _effScale,
+                    LineTypeScale = PaperMm,
                     LineWeight = GostStandards.MillimetersToLineWeight(0.18)
                 };
-                return (double)RegisterEntity(ln, opts, "СПДС_Оси", preferCanonicalLayer: true);
+                return (double)RegisterEntity(ln, opts, "СПДС_Оси");
             }
 
             private object FnBreakLine(List<object> a)
@@ -659,13 +779,7 @@ namespace AiDwgCore.Builder.Scripting
                 string hatchMat = GetOptStr(opts, "hatch", null);
                 if (!string.IsNullOrEmpty(hatchMat))
                 {
-                    var approx = new List<XY>(36);
-                    for (int i = 0; i < 36; i++)
-                    {
-                        double ang = i * Math.PI * 2.0 / 36.0;
-                        approx.Add(new XY(cx + r * Math.Cos(ang), cy + r * Math.Sin(ang)));
-                    }
-                    var hh = PrimitiveBuilder.BuildHatchFromRings(approx, null, hatchMat, GetOptDouble(opts, "hatch_scale", _effScale));
+                    var hh = PrimitiveBuilder.BuildHatchFromRings(PrimitiveBuilder.CircleRing(cx, cy, r), null, hatchMat, GetOptDouble(opts, "hatch_scale", PaperMm));
                     if (hh != null) RegisterEntity(hh, opts, "АР_Штриховка");
                 }
                 return (double)id;
@@ -845,24 +959,35 @@ namespace AiDwgCore.Builder.Scripting
 
             private object FnHatch(List<object> a)
             {
-                var pts = ToXYList(a.ElementAtOrDefault(0));
-                if (pts.Count < 3) return -1.0;
+                var pts = ToRing(a[0]);
                 string pat = a.Count > 1 && a[1] != null ? CadScriptEvaluator.ToScriptString(a[1]) : "ANSI31";
-                double sc = (a.Count > 2 && !(a[2] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[2], _effScale) : _effScale;
-                var opts = AsOpts(a.Count > 2 && a[2] is Dictionary<string, object> ? a[2] : a.ElementAtOrDefault(3));
-                var hh = PrimitiveBuilder.BuildHatchFromRings(pts, null, pat, sc);
+                double sc = (a.Count > 2 && !(a[2] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[2], PaperMm) : PaperMm;
+                var opts = OptsIn(a, 2);
+                var hh = PrimitiveBuilder.BuildHatchFromRings(pts, null, pat, sc, HatchAngle(a.ElementAtOrDefault(3), opts));
                 return (double)RegisterEntity(hh, opts, "АР_Штриховка");
             }
 
+            /// <summary>Points as x, y and bulge.</summary>
+            private static List<XYZ> ToRing(object val) =>
+                ToPointListWithBulge(val).Select(v => new XYZ(v.Location.X, v.Location.Y, v.Bulge)).ToList();
+
+            private static Dictionary<string, object> OptsIn(List<object> a, int from) =>
+                a.Skip(from).OfType<Dictionary<string, object>>().FirstOrDefault();
+
+            private static double HatchAngle(object arg, Dictionary<string, object> opts) =>
+                arg is double d ? d : GetOptDouble(opts, "angle", GetOptDouble(opts, "angle_deg", 0.0));
+
             private object FnHatchWithHoles(List<object> a)
             {
-                var outer = ToXYList(a.ElementAtOrDefault(0));
-                if (outer.Count < 3) return -1.0;
-                var holes = ToPolySet(a.ElementAtOrDefault(1));
+                var outer = ToRing(a[0]);
+                var holes = a.ElementAtOrDefault(1) is List<object> hl && hl.Count > 0 && !(hl[0] is List<object> p0 && p0.Count > 0 && p0[0] is double)
+                    && !hl.Any(h => h is Dictionary<string, object>)
+                    ? hl.Select(ToRing).ToList()
+                    : ToPolySet(a.ElementAtOrDefault(1)).Select(h => h.Select(p => new XYZ(p.X, p.Y, 0)).ToList()).ToList();
                 string pat = a.Count > 2 && a[2] != null ? CadScriptEvaluator.ToScriptString(a[2]) : "ANSI31";
-                double sc = (a.Count > 3 && !(a[3] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[3], _effScale) : _effScale;
-                var opts = AsOpts(a.Count > 3 && a[3] is Dictionary<string, object> ? a[3] : a.ElementAtOrDefault(4));
-                var hh = PrimitiveBuilder.BuildHatchFromRings(outer, holes, pat, sc);
+                double sc = (a.Count > 3 && !(a[3] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[3], PaperMm) : PaperMm;
+                var opts = OptsIn(a, 3);
+                var hh = PrimitiveBuilder.BuildHatchFromRings(outer, holes, pat, sc, HatchAngle(a.ElementAtOrDefault(4), opts));
                 return (double)RegisterEntity(hh, opts, "АР_Штриховка");
             }
 
@@ -954,7 +1079,7 @@ namespace AiDwgCore.Builder.Scripting
                 double cw = GetOptDouble(opts, "width", 0.0);
                 double filletR = GetOptDouble(opts, "fillet", 0.0);
                 string hatchMat = GetOptStr(opts, "hatch", null);
-                double hatchScale = GetOptDouble(opts, "hatch_scale", _effScale);
+                double hatchScale = GetOptDouble(opts, "hatch_scale", PaperMm);
 
                 foreach (var outer in br.Outers)
                 {
@@ -1049,7 +1174,7 @@ namespace AiDwgCore.Builder.Scripting
                     CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0)),
                     CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1)),
                     Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2))),
-                    (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3), 36)));
+                    (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3), 144)));
 
             private object FnEllipsePoly(List<object> a) =>
                 FromXYList(PolygonBoolean2D.EllipsePoly(
@@ -1058,7 +1183,7 @@ namespace AiDwgCore.Builder.Scripting
                     Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2))),
                     Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3))),
                     CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(4), 0.0),
-                    (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(5), 36)));
+                    (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(5), 144)));
 
             private object FnSlotPoly(List<object> a) =>
                 FromXYList(PolygonBoolean2D.SlotPoly(
@@ -1067,7 +1192,7 @@ namespace AiDwgCore.Builder.Scripting
                     CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)),
                     CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3)),
                     Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(4), 20.0)),
-                    (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(5), 12)));
+                    (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(5), 72)));
 
             private object FnSteelProfilePoly(List<object> a)
             {
@@ -1101,7 +1226,7 @@ namespace AiDwgCore.Builder.Scripting
                     string hm = GetOptStr(opts, "hatch", null);
                     if (!string.IsNullOrEmpty(hm))
                     {
-                        var hh = PrimitiveBuilder.BuildHatchFromRings(outer, new List<List<XY>> { inner }, hm, GetOptDouble(opts, "hatch_scale", _effScale));
+                        var hh = PrimitiveBuilder.BuildHatchFromRings(outer, new List<List<XY>> { inner }, hm, GetOptDouble(opts, "hatch_scale", PaperMm));
                         if (hh != null) RegisterEntity(hh, opts, "АР_Штриховка");
                     }
                     return new List<object> { (double)id1, (double)id2 };
@@ -1137,7 +1262,7 @@ namespace AiDwgCore.Builder.Scripting
                 var rightPts = ProceduralGeometry.OffsetPolyline(pts, -half, closed);
                 var ids = new List<object>();
                 string hm = GetOptStr(opts, "hatch", null);
-                double hsc = GetOptDouble(opts, "hatch_scale", _effScale);
+                double hsc = GetOptDouble(opts, "hatch_scale", PaperMm);
 
                 if (!closed)
                 {
@@ -1226,15 +1351,10 @@ namespace AiDwgCore.Builder.Scripting
                 double cy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
                 double r = Math.Abs(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)));
                 string pat = a.Count > 3 && a[3] != null ? CadScriptEvaluator.ToScriptString(a[3]) : "SOLID";
-                double sc = (a.Count > 4 && !(a[4] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[4], _effScale) : _effScale;
+                double sc = (a.Count > 4 && !(a[4] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[4], PaperMm) : PaperMm;
                 var opts = AsOpts(a.Count > 4 && a[4] is Dictionary<string, object> ? a[4] : a.ElementAtOrDefault(5));
-                var approx = new List<XY>(36);
-                for (int i = 0; i < 36; i++)
-                {
-                    double ang = i * Math.PI * 2.0 / 36.0;
-                    approx.Add(new XY(cx + r * Math.Cos(ang), cy + r * Math.Sin(ang)));
-                }
-                var hh = PrimitiveBuilder.BuildHatchFromRings(approx, null, pat, sc);
+                if (r < 1e-9) return -1.0;
+                var hh = PrimitiveBuilder.BuildHatchFromRings(PrimitiveBuilder.CircleRing(cx, cy, r), null, pat, sc);
                 return (double)RegisterEntity(hh, opts, "АР_Штриховка");
             }
 
@@ -1301,8 +1421,16 @@ namespace AiDwgCore.Builder.Scripting
                 return FromXYList(off);
             }
 
+            /// <summary>(p1, corner, p2, size) instead of (points, size).</summary>
+            private static bool IsCornerForm(List<object> a) =>
+                a.Count > 3 && a[0] is List<object> p && p.Count == 2 && p[0] is double && a[1] is List<object> && a[2] is List<object>;
+
             private object FnFillet(List<object> a)
             {
+                if (IsCornerForm(a))
+                {
+                    a = new List<object> { new List<object> { a[0], a[1], a[2] }, a[3], false, OptsIn(a, 4) };
+                }
                 var pts = ToXYList(a.ElementAtOrDefault(0));
                 double r = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
                 bool closed = false;
@@ -1321,6 +1449,12 @@ namespace AiDwgCore.Builder.Scripting
 
             private object FnChamfer(List<object> a)
             {
+                if (IsCornerForm(a))
+                {
+                    if (a.Count > 4 && a[4] is double d2 && Math.Abs(d2 - CadScriptEvaluator.ToNumber(a[3])) > 1e-9)
+                        throw new CadScriptException("cad.chamfer: фаска с разными катетами не поддерживается, постройте её линиями.");
+                    a = new List<object> { new List<object> { a[0], a[1], a[2] }, a[3], false, OptsIn(a, 4) };
+                }
                 var pts = ToXYList(a.ElementAtOrDefault(0));
                 double d = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
                 bool closed = false;
@@ -1386,7 +1520,7 @@ namespace AiDwgCore.Builder.Scripting
             {
                 var topPts = ToXYList(a.ElementAtOrDefault(0));
                 var botPts = ToXYList(a.ElementAtOrDefault(1));
-                double spacing = (a.Count > 2 && !(a[2] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[2], 2.5 * _effScale) : 2.5 * _effScale;
+                double spacing = (a.Count > 2 && !(a[2] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[2], 2.5 * PaperMm) : 2.5 * PaperMm;
                 var opts = AsOpts(a.Count > 2 && a[2] is Dictionary<string, object> ? a[2] : a.ElementAtOrDefault(3));
                 var lyr = GostStandards.EnsureLayer(_doc, GetOptStr(opts, "layer", "ГП_Рельеф"));
                 var ents = ProceduralGeometry.BuildSlopeHachures(topPts, botPts, spacing, lyr);
@@ -1403,7 +1537,7 @@ namespace AiDwgCore.Builder.Scripting
                 double upm = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3), 1000.0);
                 var opts = AsOpts(a.ElementAtOrDefault(4));
                 var lyr = GostStandards.EnsureLayer(_doc, GetOptStr(opts, "layer", "СПДС_Оси"));
-                var ents = ProceduralGeometry.BuildStationTicks(_doc, cl, step, startM, upm, _effScale, lyr);
+                var ents = ProceduralGeometry.BuildStationTicks(_doc, cl, step, startM, upm, PaperMm, lyr);
                 var ids = new List<object>(ents.Count);
                 foreach (var e in ents) ids.Add((double)RegisterEntity(e, opts, lyr.Name));
                 return ids;
@@ -1450,11 +1584,26 @@ namespace AiDwgCore.Builder.Scripting
                 return all;
             }
 
+            /// <summary>The axis as x1, y1, x2, y2 or as two points.</summary>
+            private void MirrorAxis(List<object> a, int from, out XY p1, out XY p2, out int next)
+            {
+                if (IsPointArg(a.ElementAtOrDefault(from)))
+                {
+                    p1 = ToXY(a[from]); p2 = ToXY(a.ElementAtOrDefault(from + 1)); next = from + 2;
+                }
+                else
+                {
+                    double N(int i) => CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(from + i));
+                    p1 = new XY(N(0), N(1)); p2 = new XY(N(2), N(3)); next = from + 4;
+                }
+                if (GeometryMath2D.Distance(p1, p2) < 1e-9)
+                    throw new CadScriptException("Ось отражения задана двумя одинаковыми точками.");
+            }
+
             private object FnWithMirror(List<object> a)
             {
-                XY p1 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1)));
-                XY p2 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3)));
-                object fn = a.ElementAtOrDefault(4);
+                MirrorAxis(a, 0, out XY p1, out XY p2, out int next);
+                object fn = a.ElementAtOrDefault(next);
                 var orig = CaptureGroup(fn);
                 var mirrored = MirrorIndices(orig, p1, p2, keepOriginal: true);
                 var all = new List<object>(orig.Count + mirrored.Count);
@@ -1482,9 +1631,8 @@ namespace AiDwgCore.Builder.Scripting
             private object FnMirror(List<object> a)
             {
                 var ids = ExtractEntityIndices(a.ElementAtOrDefault(0));
-                XY p1 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)));
-                XY p2 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(4)));
-                bool keep = a.Count < 6 || CadScriptEvaluator.IsTruthy(a[5]);
+                MirrorAxis(a, 1, out XY p1, out XY p2, out int next);
+                bool keep = a.Count <= next || CadScriptEvaluator.IsTruthy(a[next]);
                 return MirrorIndices(ids, p1, p2, keep).Select(i => (object)(double)i).ToList();
             }
 
@@ -1495,13 +1643,17 @@ namespace AiDwgCore.Builder.Scripting
                 {
                     if (idx < 0 || idx >= _registry.Count) continue;
                     var ent = _registry[idx];
-                    if (!ProceduralGeometry.CanMirrorEntity2D(ent)) continue;
+                    if (!ProceduralGeometry.CanMirrorEntity2D(ent))
+                    {
+                        Warn($"Отражение: объект {ent.GetType().Name} не отражается и пропущен.");
+                        continue;
+                    }
                     if (keepOriginal)
                     {
-                        var clone = ProceduralGeometry.CloneEntitySafe(ent);
+                        var clone = CopyOf(ent, out int cloneId);
                         if (clone == null) continue;
                         ProceduralGeometry.MirrorEntity2D(clone, p1, p2);
-                        res.Add(RegisterClonedEntity(clone));
+                        res.Add(cloneId);
                     }
                     else
                     {
@@ -1527,10 +1679,10 @@ namespace AiDwgCore.Builder.Scripting
                     if (idx < 0 || idx >= _registry.Count) continue;
                     if (forceCopy)
                     {
-                        var cl = ProceduralGeometry.CloneEntitySafe(_registry[idx]);
+                        var cl = CopyOf(_registry[idx], out int copyId);
                         if (cl == null) continue;
                         ProceduralGeometry.TranslateEntity2D(cl, dx, dy);
-                        res.Add((double)RegisterClonedEntity(cl));
+                        res.Add((double)copyId);
                     }
                     else
                     {
@@ -1555,10 +1707,10 @@ namespace AiDwgCore.Builder.Scripting
                     if (idx < 0 || idx >= _registry.Count) continue;
                     if (copy)
                     {
-                        var cl = ProceduralGeometry.CloneEntitySafe(_registry[idx]);
+                        var cl = CopyOf(_registry[idx], out int copyId);
                         if (cl == null) continue;
                         ProceduralGeometry.RotateEntity2D(cl, cx, cy, angDeg);
-                        res.Add((double)RegisterClonedEntity(cl));
+                        res.Add((double)copyId);
                     }
                     else
                     {
@@ -1617,10 +1769,10 @@ namespace AiDwgCore.Builder.Scripting
                     if (idx < 0 || idx >= _registry.Count) continue;
                     if (copy)
                     {
-                        var cl = ProceduralGeometry.CloneEntitySafe(_registry[idx]);
+                        var cl = CopyOf(_registry[idx], out int copyId);
                         if (cl == null) continue;
                         ProceduralGeometry.ScaleEntity2D(cl, cx, cy, fx, fy);
-                        res.Add((double)RegisterClonedEntity(cl));
+                        res.Add((double)copyId);
                     }
                     else
                     {
@@ -1635,19 +1787,21 @@ namespace AiDwgCore.Builder.Scripting
             private object FnArrayLinear(List<object> a)
             {
                 var ids = ExtractEntityIndices(a.ElementAtOrDefault(0));
-                int count = Math.Max(1, Math.Min(500, (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1), 2)));
+                int count = CopyCount("arrayLinear", a[1], 500, Warn);
                 double dx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
                 double dy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3));
+                if (count > 1 && dx == 0 && dy == 0)
+                    throw new CadScriptException("cad.arrayLinear: шаг 0, все копии легли бы на исходный объект.");
                 var res = new List<object>();
                 for (int i = 1; i < count; i++)
                 {
                     foreach (int idx in ids)
                     {
                         if (idx < 0 || idx >= _registry.Count) continue;
-                        var cl = ProceduralGeometry.CloneEntitySafe(_registry[idx]);
+                        var cl = CopyOf(_registry[idx], out int copyId);
                         if (cl == null) continue;
                         ProceduralGeometry.TranslateEntity2D(cl, dx * i, dy * i);
-                        res.Add((double)RegisterClonedEntity(cl));
+                        res.Add((double)copyId);
                     }
                 }
                 return res;
@@ -1656,8 +1810,8 @@ namespace AiDwgCore.Builder.Scripting
             private object FnArrayGrid(List<object> a)
             {
                 var ids = ExtractEntityIndices(a.ElementAtOrDefault(0));
-                int cols = Math.Max(1, Math.Min(200, (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1), 1)));
-                int rows = Math.Max(1, Math.Min(200, (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2), 1)));
+                int cols = CopyCount("arrayGrid", a[1], 200, Warn);
+                int rows = CopyCount("arrayGrid", a[2], 200, Warn);
                 double dx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3));
                 double dy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(4));
                 var res = new List<object>();
@@ -1669,10 +1823,10 @@ namespace AiDwgCore.Builder.Scripting
                         foreach (int idx in ids)
                         {
                             if (idx < 0 || idx >= _registry.Count) continue;
-                            var cl = ProceduralGeometry.CloneEntitySafe(_registry[idx]);
+                            var cl = CopyOf(_registry[idx], out int copyId);
                             if (cl == null) continue;
                             ProceduralGeometry.TranslateEntity2D(cl, c * dx, r * dy);
-                            res.Add((double)RegisterClonedEntity(cl));
+                            res.Add((double)copyId);
                         }
                     }
                 }
@@ -1682,7 +1836,7 @@ namespace AiDwgCore.Builder.Scripting
             private object FnArrayPolar(List<object> a)
             {
                 var ids = ExtractEntityIndices(a.ElementAtOrDefault(0));
-                int count = Math.Max(1, Math.Min(360, (int)CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1), 4)));
+                int count = CopyCount("arrayPolar", a[1], 360, Warn);
                 double cx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
                 double cy = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3));
                 double totalDeg = a.Count > 4 && a[4] != null ? CadScriptEvaluator.ToNumber(a[4], 360.0) : 360.0;
@@ -1696,7 +1850,7 @@ namespace AiDwgCore.Builder.Scripting
                     foreach (int idx in ids)
                     {
                         if (idx < 0 || idx >= _registry.Count) continue;
-                        var cl = ProceduralGeometry.CloneEntitySafe(_registry[idx]);
+                        var cl = CopyOf(_registry[idx], out int copyId);
                         if (cl == null) continue;
                         if (rotItems)
                         {
@@ -1714,7 +1868,7 @@ namespace AiDwgCore.Builder.Scripting
                                 ProceduralGeometry.TranslateEntity2D(cl, nx - ox, ny - oy);
                             }
                         }
-                        res.Add((double)RegisterClonedEntity(cl));
+                        res.Add((double)copyId);
                     }
                 }
                 return res;
@@ -1729,9 +1883,15 @@ namespace AiDwgCore.Builder.Scripting
                 if (string.IsNullOrEmpty(name) || fn == null) return null;
 
                 var existing = _doc.BlockRecords.FirstOrDefault(b => b.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-                if (existing != null) return name;
+                if (existing != null)
+                {
+                    Warn($"cad.blockDef: блок '{name}' уже есть в чертеже, использовано прежнее определение. Для нового содержимого возьмите другое имя или cad.editBlock.");
+                    return name;
+                }
 
                 var blk = new BlockRecord(name);
+                _doc.BlockRecords.Add(blk);
+                _ownBlocks.Add(name);
                 var prevTarget = _targetBlock;
                 var prevLayer = _currentLayer;
                 _targetBlock = blk;
@@ -1745,7 +1905,6 @@ namespace AiDwgCore.Builder.Scripting
                     _targetBlock = prevTarget;
                     _currentLayer = prevLayer;
                 }
-                _doc.BlockRecords.Add(blk);
                 return name;
             }
 
@@ -1754,12 +1913,27 @@ namespace AiDwgCore.Builder.Scripting
                 string name = a.Count > 0 ? CadScriptEvaluator.ToScriptString(a[0]).Trim() : "";
                 double x = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
                 double y = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
+                if (name.Equals(_targetBlock.Name, StringComparison.OrdinalIgnoreCase))
+                    throw new CadScriptException($"cad.insert: блок '{name}' не может содержать сам себя.");
+
+                // insert(name, x, y, {scale, rotation, attributes, layer})
+                if (a.ElementAtOrDefault(3) is Dictionary<string, object> io &&
+                    new[] { "scale", "rotation", "rotation_deg", "angle", "attributes", "attrs", "layer", "color" }.Any(io.ContainsKey))
+                {
+                    object Of(params string[] keys) => keys.Where(k => io.ContainsKey(k) && io[k] != null).Select(k => io[k]).FirstOrDefault();
+                    a = new List<object>
+                    {
+                        a[0], a[1], a[2], Of("scale"),
+                        a.ElementAtOrDefault(4) ?? Of("rotation", "rotation_deg", "angle"),
+                        a.ElementAtOrDefault(5) ?? Of("attributes", "attrs"), io
+                    };
+                }
 
                 // Custom blocks (defined via blockDef/blocks[]) are already in model units -> default scale 1.0;
-                // Built-in normalized GOST UGO symbols (EOM_*, OV_*, AR_*, SPDS_*) -> default scale _effScale!
-                bool isExistingCustomBlock = !isGostSymbolHint &&
+                // Built-in normalized GOST UGO symbols (EOM_*, OV_*, AR_*, SPDS_*) -> default scale PaperMm!
+                bool isExistingCustomBlock = !isGostSymbolHint && (_ownBlocks.Contains(name) || !GostSymbols.IsSymbolName(name)) &&
                     _doc.BlockRecords.Any(b => b.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-                double defaultSc = isExistingCustomBlock ? 1.0 : _effScale;
+                double defaultSc = isExistingCustomBlock ? 1.0 : PaperMm;
 
                 double sx = defaultSc;
                 double sy = defaultSc;
@@ -1830,7 +2004,7 @@ namespace AiDwgCore.Builder.Scripting
                     foreach (var kv in attrsDict) jo[kv.Key] = CadScriptEvaluator.ToScriptString(kv.Value);
                     spec["attributes"] = jo;
                 }
-                var ins = PrimitiveBuilder.BuildInsert(_doc, spec, _effScale, _warnings);
+                var ins = PrimitiveBuilder.BuildInsert(_doc, spec, PaperMm, _warnings);
                 return (double)RegisterEntity(ins, opts);
             }
 
@@ -2072,7 +2246,7 @@ namespace AiDwgCore.Builder.Scripting
                     ["rotation_deg"] = GetOptDouble(opts, "rotation_deg", GetOptDouble(opts, "angle_deg", 0.0))
                 };
                 if (a.Count > 3 && !(a[3] is Dictionary<string, object>))
-                    spec["height"] = CadScriptEvaluator.ToNumber(a[3], 2.5 * _effScale);
+                    spec["height"] = CadScriptEvaluator.ToNumber(a[3], 2.5 * PaperMm);
                 var te = PrimitiveBuilder.BuildTextEntity(_doc, spec, _effScale,
                     _targetBlock.Name.StartsWith("*Paper_Space", StringComparison.OrdinalIgnoreCase));
                 return (double)RegisterEntity(te, opts, "СПДС_Текст");
@@ -2095,7 +2269,7 @@ namespace AiDwgCore.Builder.Scripting
                     ["background_mask"] = GetOptBool(opts, "background_mask", false)
                 };
                 if (a.Count > 4 && !(a[4] is Dictionary<string, object>))
-                    spec["height"] = CadScriptEvaluator.ToNumber(a[4], 2.5 * _effScale);
+                    spec["height"] = CadScriptEvaluator.ToNumber(a[4], 2.5 * PaperMm);
                 var mt = PrimitiveBuilder.BuildMTextEntity(_doc, spec, _effScale,
                     _targetBlock.Name.StartsWith("*Paper_Space", StringComparison.OrdinalIgnoreCase));
                 return (double)RegisterEntity(mt, opts, "СПДС_Текст");
@@ -2112,14 +2286,14 @@ namespace AiDwgCore.Builder.Scripting
                 if (a.Count >= 2 && a[0] is List<object> && a[1] is List<object>)
                 {
                     p1 = ToXY(a[0]); p2 = ToXY(a[1]);
-                    offset = (a.Count > 2 && !(a[2] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[2], 8.0 * _effScale) : 8.0 * _effScale;
+                    offset = (a.Count > 2 && !(a[2] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[2], 8.0 * PaperMm) : 8.0 * PaperMm;
                     opts = AsOpts(a.Count > 2 && a[2] is Dictionary<string, object> ? a[2] : a.ElementAtOrDefault(3));
                 }
                 else
                 {
                     p1 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1)));
                     p2 = new XY(CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2)), CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(3)));
-                    offset = (a.Count > 4 && !(a[4] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[4], 8.0 * _effScale) : 8.0 * _effScale;
+                    offset = (a.Count > 4 && !(a[4] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[4], 8.0 * PaperMm) : 8.0 * PaperMm;
                     opts = AsOpts(a.Count > 4 && a[4] is Dictionary<string, object> ? a[4] : a.ElementAtOrDefault(5));
                 }
 
@@ -2138,7 +2312,7 @@ namespace AiDwgCore.Builder.Scripting
                 if (!string.IsNullOrEmpty(suf)) spec["suffix"] = suf;
 
                 var dim = PrimitiveBuilder.BuildDimension(_doc, spec, _effScale);
-                return (double)RegisterEntity(dim, opts, "СПДС_Размеры", preferCanonicalLayer: true);
+                return (double)RegisterEntity(dim, opts, "СПДС_Размеры");
             }
 
             private object FnDimRadius(List<object> a)
@@ -2187,7 +2361,7 @@ namespace AiDwgCore.Builder.Scripting
                 string suf = GetOptStr(opts, "suffix", null);
                 if (!string.IsNullOrEmpty(suf)) spec["suffix"] = suf;
                 var dim = PrimitiveBuilder.BuildDimension(_doc, spec, _effScale);
-                return (double)RegisterEntity(dim, opts, "СПДС_Размеры", preferCanonicalLayer: true);
+                return (double)RegisterEntity(dim, opts, "СПДС_Размеры");
             }
 
             private object FnDimDiameter(List<object> a)
@@ -2237,13 +2411,13 @@ namespace AiDwgCore.Builder.Scripting
                 string suf = GetOptStr(opts, "suffix", null);
                 if (!string.IsNullOrEmpty(suf)) spec["suffix"] = suf;
                 var dim = PrimitiveBuilder.BuildDimension(_doc, spec, _effScale);
-                return (double)RegisterEntity(dim, opts, "СПДС_Размеры", preferCanonicalLayer: true);
+                return (double)RegisterEntity(dim, opts, "СПДС_Размеры");
             }
 
             private object FnDimChain(List<object> a)
             {
                 var pts = ToXYList(a.ElementAtOrDefault(0));
-                double offset = (a.Count > 1 && !(a[1] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[1], 8.0 * _effScale) : 8.0 * _effScale;
+                double offset = (a.Count > 1 && !(a[1] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[1], 8.0 * PaperMm) : 8.0 * PaperMm;
                 bool vertical = a.Count > 2 && !(a[2] is Dictionary<string, object>) && CadScriptEvaluator.IsTruthy(a[2]);
                 var opts = AsOpts(a.FirstOrDefault(x0 => x0 is Dictionary<string, object>));
                 var ids = new List<object>();
@@ -2258,13 +2432,20 @@ namespace AiDwgCore.Builder.Scripting
                         ["angle_deg"] = vertical ? 90.0 : 0.0
                     };
                     var dim = PrimitiveBuilder.BuildDimension(_doc, spec, _effScale);
-                    ids.Add((double)RegisterEntity(dim, opts, "СПДС_Размеры", preferCanonicalLayer: true));
+                    ids.Add((double)RegisterEntity(dim, opts, "СПДС_Размеры"));
                 }
                 return ids;
             }
 
             private object FnLeader(List<object> a)
             {
+                if (a.ElementAtOrDefault(0) is List<object> path && path.Count > 0 && path[0] is List<object>)
+                {
+                    // leader([[target], [landing]], text, opts?)
+                    if (path.Count != 2) throw new CadScriptException("cad.leader: нужны две точки: цель и полка.");
+                    XY t0 = ToXY(path[0]), l0 = ToXY(path[1]);
+                    a = new List<object> { t0.X, t0.Y, l0.X, l0.Y }.Concat(a.Skip(1)).ToList();
+                }
                 double tx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
                 double ty = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
                 double lx = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(2));
@@ -2279,9 +2460,9 @@ namespace AiDwgCore.Builder.Scripting
                     ["landing"] = new JArray(lx, ly),
                     ["text"] = topText,
                     ["under_text"] = underText
-                }, _effScale);
+                }, PaperMm);
                 var ids = new List<object>();
-                foreach (var e in ents) ids.Add((double)RegisterEntity(e, opts, "СПДС_Выноски", preferCanonicalLayer: true));
+                foreach (var e in ents) ids.Add((double)RegisterEntity(e, opts, "СПДС_Выноски"));
                 return ids;
             }
 
@@ -2290,13 +2471,13 @@ namespace AiDwgCore.Builder.Scripting
                 double x = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
                 double y = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
                 string elev = CadScriptEvaluator.ToScriptString(a.ElementAtOrDefault(2));
-                double sc = (a.Count > 3 && !(a[3] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[3], _effScale) : _effScale;
+                double sc = (a.Count > 3 && !(a[3] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[3], PaperMm) : PaperMm;
                 var opts = AsOpts(a.FirstOrDefault(x0 => x0 is Dictionary<string, object>));
                 var blk = GostSymbols.EnsureSymbolBlock(_doc, "SPDS_LEVEL_MARK");
                 var lyr = GostStandards.EnsureLayer(_doc, GetOptStr(opts, "layer", "СПДС_Отметки"));
                 var ins = GostSymbols.CreateBlockInsert(blk, new XYZ(x, y, 0), lyr, sc, sc, 0.0,
                     new Dictionary<string, string> { ["LEVEL"] = elev });
-                return (double)RegisterEntity(ins, opts, "СПДС_Отметки", preferCanonicalLayer: true);
+                return (double)RegisterEntity(ins, opts, "СПДС_Отметки");
             }
 
             private object FnAxisBubble(List<object> a)
@@ -2304,18 +2485,31 @@ namespace AiDwgCore.Builder.Scripting
                 double x = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(0));
                 double y = CadScriptEvaluator.ToNumber(a.ElementAtOrDefault(1));
                 string lbl = CadScriptEvaluator.ToScriptString(a.ElementAtOrDefault(2));
-                double sc = (a.Count > 3 && !(a[3] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[3], _effScale) : _effScale;
+                double sc = (a.Count > 3 && !(a[3] is Dictionary<string, object>)) ? CadScriptEvaluator.ToNumber(a[3], PaperMm) : PaperMm;
                 var opts = AsOpts(a.FirstOrDefault(x0 => x0 is Dictionary<string, object>));
                 var blk = GostSymbols.EnsureSymbolBlock(_doc, "SPDS_AXIS_BUBBLE");
                 var lyr = GostStandards.EnsureLayer(_doc, GetOptStr(opts, "layer", "СПДС_Оси"));
                 var ins = GostSymbols.CreateBlockInsert(blk, new XYZ(x, y, 0), lyr, sc, sc, 0.0,
                     new Dictionary<string, string> { ["AXIS"] = lbl });
-                return (double)RegisterEntity(ins, opts, "СПДС_Оси", preferCanonicalLayer: true);
+                return (double)RegisterEntity(ins, opts, "СПДС_Оси");
             }
 
             private object FnAddPaperTable(List<object> a)
             {
-                if (_outPaperTables == null) return false;
+                if (_outPaperTables == null)
+                {
+                    Warn("cad.addPaperTable: таблица на лист добавляется только при построении чертежа (build), здесь она пропущена.");
+                    return false;
+                }
+                if (a.ElementAtOrDefault(0) is List<object>)
+                {
+                    // addPaperTable(headers, rows, {title, col_widths, dock}?)
+                    var o = AsOpts(a.ElementAtOrDefault(2));
+                    object Of(params string[] keys) => o == null ? null : keys.Where(o.ContainsKey).Select(k => o[k]).FirstOrDefault();
+                    a = new List<object> { Of("title") ?? "", a[0], a.ElementAtOrDefault(1), Of("col_widths", "colWidths"), Of("dock") };
+                }
+                if (!(a.ElementAtOrDefault(1) is List<object>) || !(a.ElementAtOrDefault(2) is List<object>))
+                    throw new CadScriptException("cad.addPaperTable: нужны списки заголовков и строк: addPaperTable(title, headers, rows, colWidths?, dock?).");
                 string title = CadScriptEvaluator.ToScriptString(a.ElementAtOrDefault(0));
                 var headers = CadScriptEvaluator.ToJToken(a.ElementAtOrDefault(1)) as JArray ?? new JArray();
                 var rows = CadScriptEvaluator.ToJToken(a.ElementAtOrDefault(2)) as JArray ?? new JArray();
@@ -2636,6 +2830,7 @@ namespace AiDwgCore.Builder.Scripting
             {
                 if (e == null) return -1;
                 string lyr = GetOptStr(opts, "layer", null);
+                if (string.IsNullOrEmpty(lyr) && _currentLayer != "0") lyr = _currentLayer;
                 if (!string.IsNullOrEmpty(lyr)) e.Layer = GostStandards.EnsureLayer(_doc, lyr);
                 int idx = _registry.Count;
                 _registry.Add(e);
@@ -2648,7 +2843,7 @@ namespace AiDwgCore.Builder.Scripting
             {
                 string hatchMat = GetOptStr(opts, "hatch", null);
                 if (string.IsNullOrEmpty(hatchMat) || pl == null || !pl.IsClosed) return;
-                var hh = PrimitiveBuilder.BuildHatchFromPolyline(pl, hatchMat, GetOptDouble(opts, "hatch_scale", _effScale));
+                var hh = PrimitiveBuilder.BuildHatchFromPolyline(pl, hatchMat, GetOptDouble(opts, "hatch_scale", PaperMm));
                 if (hh != null) RegisterEntity(hh, opts, "АР_Штриховка");
             }
 
@@ -2908,16 +3103,16 @@ namespace AiDwgCore.Builder.Scripting
                         new XY(sa.X - nx, sa.Y - ny)
                     };
                     var pl = ProceduralGeometry.MakeLwPolyline(quad, closed: true, constantWidth: 0.0);
-                    int eid = RegisterEntity(pl, wallOpts, rec.Layer, preferCanonicalLayer: true);
+                    int eid = RegisterEntity(pl, wallOpts, rec.Layer);
                     rec.EntityIds.Add(eid);
                     string pat = GetOptStr(wallOpts, "hatch", null);
                     if (!string.IsNullOrWhiteSpace(pat))
                     {
-                        double hScale = GetOptDouble(wallOpts, "hatchScale", _effScale);
+                        double hScale = GetOptDouble(wallOpts, "hatchScale", PaperMm);
                         var h = PrimitiveBuilder.BuildHatchFromRings(quad, null, pat, hScale);
                         if (h != null)
                         {
-                            int hid = RegisterEntity(h, new Dictionary<string, object> { ["layer"] = "АР_Штриховка" }, "АР_Штриховка", preferCanonicalLayer: true);
+                            int hid = RegisterEntity(h, new Dictionary<string, object> { ["layer"] = "АР_Штриховка" }, "АР_Штриховка");
                             rec.EntityIds.Add(hid);
                         }
                     }
@@ -2978,13 +3173,13 @@ namespace AiDwgCore.Builder.Scripting
                     string sym = (kind == "door_double" || GetOptBool(opts, "double", false)) ? "AR_DOOR_DOUBLE" : "AR_DOOR_SINGLE";
                     var blk = GostSymbols.EnsureSymbolBlock(_doc, sym);
                     var ins = GostSymbols.CreateBlockInsert(blk, new XYZ(cx, cy, 0), _doc.Layers["0"], width, width, rot, null);
-                    return (double)RegisterEntity(ins, opts, "АР_Двери", preferCanonicalLayer: true);
+                    return (double)RegisterEntity(ins, opts, "АР_Двери");
                 }
                 if (kind == "window")
                 {
                     var blk = GostSymbols.EnsureSymbolBlock(_doc, "AR_WINDOW");
                     var ins = GostSymbols.CreateBlockInsert(blk, new XYZ(cx, cy, 0), _doc.Layers["0"], width, rec.Thickness, rot, null);
-                    return (double)RegisterEntity(ins, opts, "АР_Окна", preferCanonicalLayer: true);
+                    return (double)RegisterEntity(ins, opts, "АР_Окна");
                 }
                 return (double)wid;
             }
@@ -3023,8 +3218,8 @@ namespace AiDwgCore.Builder.Scripting
                     ["NAME"] = name,
                     ["AREA"] = areaStr
                 };
-                var ins = GostSymbols.CreateBlockInsert(blk, new XYZ(pos.X, pos.Y, 0), _doc.Layers["0"], _effScale, _effScale, 0.0, attrs);
-                return (double)RegisterEntity(ins, opts, "СПДС_Текст", preferCanonicalLayer: true);
+                var ins = GostSymbols.CreateBlockInsert(blk, new XYZ(pos.X, pos.Y, 0), _doc.Layers["0"], PaperMm, PaperMm, 0.0, attrs);
+                return (double)RegisterEntity(ins, opts, "СПДС_Текст");
             }
 
             private object FnHatchAtPoint(List<object> a)
@@ -3046,7 +3241,7 @@ namespace AiDwgCore.Builder.Scripting
                 string pattern = a.Count > optBase ? (Convert.ToString(a[optBase], CultureInfo.InvariantCulture) ?? "SOLID") : "SOLID";
                 double sc = a.Count > optBase + 1 && !(a[optBase + 1] is Dictionary<string, object>)
                     ? CadScriptEvaluator.ToNumber(a[optBase + 1])
-                    : _effScale;
+                    : PaperMm;
                 var opts = a.Count > optBase + 1 && a[optBase + 1] is Dictionary<string, object> d1
                     ? d1
                     : AsOpts(a.ElementAtOrDefault(optBase + 2));
@@ -3068,7 +3263,7 @@ namespace AiDwgCore.Builder.Scripting
                 List<TopologyEngine.DetectedRoom> smallIslands;
                 var topoWarnings = new List<string>();
                 var faces = TopologyEngine.ExtractMinimalFaces(
-                    rawSegs, snapTol: Math.Max(0.5, _effScale * 0.1), unitToM: 0.001,
+                    rawSegs, snapTol: Math.Max(0.5, PaperMm * 0.1), unitToM: 0.001,
                     minAreaM2: 1e-6, maxAreaM2: 1e8, warnings: topoWarnings, out smallIslands);
                 var allCandidates = new List<TopologyEngine.DetectedRoom>();
                 if (faces != null) allCandidates.AddRange(faces);
@@ -3092,9 +3287,9 @@ namespace AiDwgCore.Builder.Scripting
                     _warnings.Add($"cad.hatchAtPoint: точка ({seed.X:F1}, {seed.Y:F1}) не находится внутри замкнутого контура.");
                     return -1.0;
                 }
-                var hatch = PrimitiveBuilder.BuildHatchFromRings(best.Polygon, null, pattern, sc <= 0 ? _effScale : sc);
+                var hatch = PrimitiveBuilder.BuildHatchFromRings(best.Polygon, null, pattern, sc <= 0 ? PaperMm : sc);
                 if (hatch == null) return -1.0;
-                return (double)RegisterEntity(hatch, opts, "АР_Штриховка", preferCanonicalLayer: true);
+                return (double)RegisterEntity(hatch, opts, "АР_Штриховка");
             }
 
             private object FnMLeader(List<object> a)
@@ -3119,9 +3314,9 @@ namespace AiDwgCore.Builder.Scripting
                     opts = AsOpts(a.ElementAtOrDefault(5));
                 }
 
-                double textH = GetOptDouble(opts, "height", 2.5 * _effScale);
-                double arrowSz = GetOptDouble(opts, "arrowSize", 2.5 * _effScale);
-                double landingDist = GetOptDouble(opts, "landing", 4.0 * _effScale);
+                double textH = GetOptDouble(opts, "height", 2.5 * PaperMm);
+                double arrowSz = GetOptDouble(opts, "arrowSize", 2.5 * PaperMm);
+                double landingDist = GetOptDouble(opts, "landing", 4.0 * PaperMm);
                 bool rightSide = textPt.X >= targetPt.X;
                 var ml = new MultiLeader
                 {
@@ -3147,7 +3342,7 @@ namespace AiDwgCore.Builder.Scripting
                 mlLine.Points.Add(new XYZ(targetPt.X, targetPt.Y, 0));
                 mlRoot.Lines.Add(mlLine);
                 ml.ContextData.LeaderRoots.Add(mlRoot);
-                return (double)RegisterEntity(ml, opts, "СПДС_Текст", preferCanonicalLayer: true);
+                return (double)RegisterEntity(ml, opts, "СПДС_Текст");
             }
 
             private static XY ToXY(object val)
@@ -3161,7 +3356,7 @@ namespace AiDwgCore.Builder.Scripting
                         string err;
                         if (resolver.TryResolvePoint(new JValue(s), out pt, out err))
                             return new XY(pt.X, pt.Y);
-                        return new XY(0, 0);
+                        throw new CadScriptException("Привязка точки не найдена: " + err);
                     }
                     if (val is Dictionary<string, object> dr && (dr.ContainsKey("ref") || dr.ContainsKey("anchor")))
                     {
@@ -3169,7 +3364,7 @@ namespace AiDwgCore.Builder.Scripting
                         string err;
                         if (resolver.TryResolvePoint(ScriptValueToJToken(dr), out pt, out err))
                             return new XY(pt.X, pt.Y);
-                        return new XY(0, 0);
+                        throw new CadScriptException("Привязка точки не найдена: " + err);
                     }
                     if (val is List<object> lr && lr.Count >= 2 && (lr[0] is string || lr[1] is string))
                     {
@@ -3177,20 +3372,24 @@ namespace AiDwgCore.Builder.Scripting
                         string err;
                         if (resolver.TryResolvePoint(ScriptValueToJToken(lr), out pt, out err))
                             return new XY(pt.X, pt.Y);
-                        return new XY(0, 0);
+                        throw new CadScriptException("Привязка точки не найдена: " + err);
                     }
                 }
                 if (val is List<object> list && list.Count >= 2)
-                    return new XY(CadScriptEvaluator.ToNumber(list[0]), CadScriptEvaluator.ToNumber(list[1]));
+                    return new XY(Coordinate(list[0]), Coordinate(list[1]));
                 if (val is Dictionary<string, object> d)
                 {
                     object xv = null, yv = null;
                     d.TryGetValue("x", out xv);
                     d.TryGetValue("y", out yv);
-                    return new XY(CadScriptEvaluator.ToNumber(xv), CadScriptEvaluator.ToNumber(yv));
+                    return new XY(Coordinate(xv), Coordinate(yv));
                 }
-                return new XY(0, 0);
+                throw new CadScriptException((CadScriptEvaluator.StrictCall ?? "cad") + ": вместо точки [x, y] получено: " + (val == null ? "пусто" : CadScriptEvaluator.ToScriptString(val)));
             }
+
+            private static double Coordinate(object v) =>
+                v != null ? CadScriptEvaluator.ToNumber(v)
+                    : throw new CadScriptException((CadScriptEvaluator.StrictCall ?? "cad") + ": у точки не задана координата.");
 
             private static List<XY> ToXYList(object val)
             {
@@ -3245,7 +3444,7 @@ namespace AiDwgCore.Builder.Scripting
                     {
                         if (item is List<object> pt && pt.Count >= 2)
                         {
-                            var v = new LwPolyline.Vertex(new XY(CadScriptEvaluator.ToNumber(pt[0]), CadScriptEvaluator.ToNumber(pt[1])));
+                            var v = new LwPolyline.Vertex(ToXY(pt));
                             if (pt.Count >= 3) v.Bulge = CadScriptEvaluator.ToNumber(pt[2]);
                             res.Add(v);
                         }
@@ -3256,6 +3455,7 @@ namespace AiDwgCore.Builder.Scripting
                             if (d.TryGetValue("bulge", out bv)) v.Bulge = CadScriptEvaluator.ToNumber(bv);
                             res.Add(v);
                         }
+                        else res.Add(new LwPolyline.Vertex(ToXY(item)));
                     }
                 }
                 return res;
@@ -3268,7 +3468,8 @@ namespace AiDwgCore.Builder.Scripting
                 return list;
             }
 
-            private static Dictionary<string, object> AsOpts(object val) => val as Dictionary<string, object>;
+            private static Dictionary<string, object> AsOpts(object val) =>
+                val is string layer && layer.Length > 0 ? new Dictionary<string, object> { ["layer"] = layer } : val as Dictionary<string, object>;
 
             private static string GetOptStr(Dictionary<string, object> opts, string key, string fallback)
             {

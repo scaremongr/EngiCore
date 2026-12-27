@@ -70,6 +70,12 @@ namespace AiDwgCore.Tests
             passed.Add("w1_cad03_clip_arc_circle_and_modes");
             W2PlotTests.Run(dir, Assert);
             passed.Add("w2_plot01_settings_scale_rot_ctb_strict_folder");
+            DrawingBuilderTests.CheckScript(dir, Assert);
+            passed.Add("draw_script_arguments");
+            DrawingBuilderTests.CheckSheets(dir, Assert);
+            passed.Add("draw_sheets_and_slab");
+            DrawingBuilderTests.CheckTakeoffAndScore(dir, Assert);
+            passed.Add("draw_takeoff_and_score");
             CorpusPlotTests.CheckPaper(dir, Assert);
             passed.Add("corpus_paper_units_margins_window");
             CorpusPlotTests.CheckExtrusionAndViews(dir, Assert);
@@ -1942,8 +1948,8 @@ namespace AiDwgCore.Tests
                     .Select(m => DwgHelpers.GetMTextPlain(m)).ToList();
                 Assert(axoTblTexts.Any(t => t.Contains("Трубопровод водопровода")), "M18 axo spec should say 'Трубопровод водопровода'");
                 Assert(!axoTblTexts.Any(t => t.Contains("воздуховод")), "M18 axo VK spec should NOT say 'воздуховод'");
-                // Two 1.0m horizontal floor branches * 1.05 = 2.1m (NOT 10+m diagonals from basement z=0!)
-                Assert(axoTblTexts.Any(t => t == "2,1" || t == "2,2"), $"M18 axo riser floor tap length expected ~2,1 m, got: {string.Join("|", axoTblTexts)}");
+                // Two 1.0m horizontal floor branches = 2.0m, no hidden reserve (NOT 10+m diagonals from basement z=0!)
+                Assert(axoTblTexts.Any(t => t == "2,0"), $"M18 axo riser floor tap length expected 2,0 m, got: {string.Join("|", axoTblTexts)}");
 
                 // 17.3: KJ Reinforcement name inheritance + synchronized cut length L=5930 + true 6000mm span
                 string llmKjDwg = Path.Combine(dir, "m18_llm_kj.dwg");

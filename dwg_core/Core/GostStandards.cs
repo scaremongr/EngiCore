@@ -116,7 +116,9 @@ namespace AiDwgCore.Core
                 case "ARCHE":
                     shortSide = 914.4; longSide = 1219.2; baseFmt = "ARCH_E"; break;
 
-                default: shortSide = 297.0; longSide = 420.0; baseFmt = "A3"; break;
+                default:
+                    if (normKey.Length > 0) BuildNotes.Warn($"Формат листа «{formatSpec}» неизвестен, взят A3. Для своего размера задайте width_mm и height_mm.");
+                    shortSide = 297.0; longSide = 420.0; baseFmt = "A3"; break;
             }
 
             if (mult > 1)
@@ -437,10 +439,17 @@ namespace AiDwgCore.Core
         {
             if (doc == null) return null;
             string name = string.IsNullOrWhiteSpace(styleName)
-                ? $"GOST_SPDS_{(int)Math.Round(scaleDenom)}"
+                ? $"GOST_SPDS_{ScaleSuffix(scaleDenom)}"
                 : styleName.Trim();
 
             var existing = doc.DimensionStyles.FirstOrDefault(ds => ds.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+            short decimals = DimensionDecimals(doc, scaleDenom);
+            if (existing != null && string.IsNullOrWhiteSpace(styleName) && existing.DecimalPlaces < decimals)
+            {
+                // A style of an older file rounds 12.5 to 12; its other dimensions must stay as they are.
+                name += "_D" + decimals;
+                existing = doc.DimensionStyles.FirstOrDefault(ds => ds.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+            }
             if (existing != null) return existing;
 
             var textStyle = EnsureGostTextStyle(doc);
@@ -459,7 +468,8 @@ namespace AiDwgCore.Core
                 ExtensionLineExtension = 2.0,
                 DimensionLineExtension = 1.5,
                 DimensionLineGap = 1.0,
-                DecimalPlaces = 0,
+                DecimalPlaces = decimals,
+                AngularDecimalPlaces = 1,
                 DecimalSeparator = ',',
                 ZeroHandling = ZeroHandling.SuppressDecimalTrailingZeroes,
                 TextVerticalAlignment = DimensionTextVerticalAlignment.Above,
@@ -511,6 +521,19 @@ namespace AiDwgCore.Core
             return rounded.ToString("0." + new string('#', dec), CultureInfo.InvariantCulture) + "\"";
         }
 
+        private static string ScaleSuffix(double denom) =>
+            Math.Abs(denom - Math.Round(denom)) < 1e-6
+                ? ((long)Math.Round(denom)).ToString(CultureInfo.InvariantCulture)
+                : denom.ToString("0.###", CultureInfo.InvariantCulture).Replace('.', '_');
+
+        /// <summary>Digits after the point: 0.01 mm on details up to 1:10, 0.1 mm on smaller scales, 1 mm in metre drawings.</summary>
+        private static short DimensionDecimals(CadDocument doc, double scaleDenom)
+        {
+            double mmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
+            if (mmPerUnit >= 500.0) return 3;
+            return (short)(mmPerUnit > 2.0 || scaleDenom <= 10.0 ? 2 : 1);
+        }
+
         public static DimensionStyle EnsureDimStyleForProfile(CadDocument doc, DrawingStandardProfile profile, double scaleDenom = 100.0)
         {
             if (doc == null) return null;
@@ -523,7 +546,7 @@ namespace AiDwgCore.Core
             string prefix;
             double textH = 2.5;
             double arrowSz = 2.5;
-            int decPlaces = 0;
+            int decPlaces = DimensionDecimals(doc, scaleDenom);
             if (fam == "ASME_Y14")
             {
                 bool isArch = unitSys == "imperial_arch";
@@ -541,7 +564,7 @@ namespace AiDwgCore.Core
                 prefix = "UNIV_DIM";
             }
 
-            string name = $"{prefix}_{(int)Math.Round(scaleDenom)}";
+            string name = $"{prefix}_{ScaleSuffix(scaleDenom)}";
             var existing = doc.DimensionStyles.FirstOrDefault(ds => ds.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
             if (existing != null) return existing;
 

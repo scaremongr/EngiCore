@@ -25,12 +25,15 @@ namespace AiDwgCore.Spatial
     /// </summary>
     internal static class MepNetworkAnalyzer
     {
-        private static readonly double[] StandardBreakersA = { 6, 10, 16, 20, 25, 32, 40, 50, 63, 80, 100, 125, 160, 200, 250 };
+        private static readonly double[] StandardBreakersA =
+        {
+            6, 10, 16, 20, 25, 32, 40, 50, 63, 80, 100, 125, 160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6300
+        };
         private static readonly (double mm2, double maxCuA, double maxAlA)[] StandardCables =
         {
-            (1.5, 19, 0), (2.5, 27, 20), (4.0, 38, 28), (6.0, 46, 36), (10.0, 70, 50),
-            (16.0, 85, 65), (25.0, 115, 85), (35.0, 135, 105), (50.0, 175, 135),
-            (70.0, 215, 165), (95.0, 260, 200), (120.0, 300, 230)
+            // PUE-7, tables 1.3.4 and 1.3.5, three-core cable in a conduit: the same rows as ampacityOf in AiCalcRegistry.cpp.
+            (1.5, 15, 0), (2.5, 21, 16), (4.0, 27, 21), (6.0, 34, 26), (10.0, 50, 38), (16.0, 70, 55), (25.0, 85, 65),
+            (35.0, 100, 75), (50.0, 135, 105), (70.0, 175, 135), (95.0, 215, 165), (120.0, 250, 190), (150.0, 305, 235), (185.0, 350, 270)
         };
         private static readonly int[] StandardDuctsMm = { 100, 125, 160, 200, 250, 315, 355, 400, 450, 500, 560, 630, 710, 800, 900, 1000 };
         private static readonly int[] StandardPipesDn = { 15, 20, 25, 32, 40, 50, 65, 80, 100, 125, 150, 200, 250, 300 };
@@ -116,6 +119,19 @@ namespace AiDwgCore.Spatial
             }
 
             var warnings = new List<string>();
+            var assumptions = new List<string>();
+            // An input that was not given is listed with the value taken for it.
+            double Given(string key, double fallback, string what)
+            {
+                double? v = req.Value<double?>(key);
+                if (v == null)
+                {
+                    assumptions.Add(FormattableString.Invariant($"{key} = {fallback:0.####}: {what} не задано, принято по умолчанию"));
+                    return fallback;
+                }
+                if (!(v > 0)) throw new ArgumentException(FormattableString.Invariant($"{key} = {v}: нужно положительное число"));
+                return v.Value;
+            }
             using (var xrefCtx = XrefResolver.BeginScope(path, req))
             {
                 var doc = DwgHelpers.LoadDocument(path, warnings, forMutation: !string.IsNullOrEmpty(annotateOutPath));
@@ -180,8 +196,8 @@ namespace AiDwgCore.Spatial
                 {
                     tableTitle = "Расчётная ведомость воздуховодов (СП 60.13330)";
                     tableHeaders = new[] { "Ветка", "Слой", "L расч., м", "Расход, м³/ч", "Сечение, мм", "v, м/с", "ΔP, Па" };
-                    double defaultFlow = Math.Max(50.0, req.Value<double?>("flow_m3h") ?? 1200.0);
-                    double maxVel = Math.Max(1.0, req.Value<double?>("max_velocity_ms") ?? 5.0);
+                    double defaultFlow = Given("flow_m3h", 1200.0, "расход воздуха");
+                    double maxVel = Given("max_velocity_ms", 5.0, "допустимая скорость воздуха");
                     double airDensity = 1.2; // kg/m3
                     double kinVisc = 1.51e-5; // m2/s
                     double roughM = 0.00015; // galvanized steel
@@ -308,8 +324,8 @@ namespace AiDwgCore.Spatial
                 {
                     tableTitle = "Гидравлический расчёт трубопроводов (СП 30/32.13330)";
                     tableHeaders = new[] { "Участок", "Слой", "L расч., м", "Расход, л/с", "DN, мм", "v, м/с", "ΔH, м / i" };
-                    double flowLs = Math.Max(0.05, req.Value<double?>("flow_ls") ?? 1.5);
-                    double maxVel = Math.Max(0.3, req.Value<double?>("max_velocity_ms") ?? 1.5);
+                    double flowLs = Given("flow_ls", 1.5, "расход воды");
+                    double maxVel = Given("max_velocity_ms", 1.5, "допустимая скорость воды");
                     bool isSewer = req.Value<bool?>("is_gravity_sewer") ?? false;
                     double roughM = 0.00005; // PPR/PE smooth pipe
 
@@ -432,17 +448,29 @@ namespace AiDwgCore.Spatial
                     calcProfileId = calcProfile.Id;
                     tableTitle = "Кабельный журнал и расчёт потерь ΔU (ПУЭ-7 / ГОСТ 32144)";
                     tableHeaders = new[] { "Линия", "Слой", "L расч., м", "P, кВт", "I, А", "Кабель / Автомат", "ΔU, %" };
-                    int phases = req.Value<int?>("phases") ?? 1;
-                    double voltageV = req.Value<double?>("voltage_v")
-                        ?? (phases == 3 ? calcProfile.ThreePhaseVoltageV : calcProfile.SinglePhaseVoltageV);
-                    double cosPhi = Math.Max(0.5, Math.Min(1.0, req.Value<double?>("cos_phi") ?? calcProfile.DefaultCosPhi));
-                    double maxDropPct = Math.Max(1.0, req.Value<double?>("max_voltage_drop_pct") ?? calcProfile.DefaultMaxDropPct);
+                    double phasesGiven = Given("phases", 1, "число фаз");
+                    if (phasesGiven != 1 && phasesGiven != 3) throw new ArgumentException("phases: нужно 1 или 3");
+                    int phases = (int)phasesGiven;
+                    double voltageV = Given("voltage_v", phases == 3 ? calcProfile.ThreePhaseVoltageV : calcProfile.SinglePhaseVoltageV, "напряжение");
+                    double cosPhi = Given("cos_phi", calcProfile.DefaultCosPhi, "коэффициент мощности");
+                    if (cosPhi > 1.0) throw new ArgumentException("cos_phi: нужно число от 0 до 1");
+                    double maxDropPct = Given("max_voltage_drop_pct", calcProfile.DefaultMaxDropPct, "допустимая потеря напряжения");
                     bool isAl = (req.Value<string>("conductor") ?? "Cu").Trim().Equals("Al", StringComparison.OrdinalIgnoreCase);
                     double rho = isAl ? calcProfile.RhoAlOhmMm2PerM : calcProfile.RhoCuOhmMm2PerM; // Ohm*mm2/m
                     resolvedVoltageV = voltageV;
                     resolvedRho = rho;
-                    double defaultPowerKw = req.Value<double?>("power_kw") ?? 0.0;
+                    bool powerGiven = req.Value<double?>("power_kw") != null;
+                    double defaultPowerKw = powerGiven ? Given("power_kw", 0, "") : 0.0;
                     double perUnitKw = req.Value<double?>("power_per_unit_kw") ?? 0.35;
+                    if (!powerGiven)
+                    {
+                        assumptions.Add(FormattableString.Invariant($"power_kw не задано: мощность линии принята по числу подключённых блоков, {perUnitKw:0.###} кВт на блок, не меньше 0.5 кВт"));
+                        tableHeaders[3] = "P, кВт (принято)";
+                    }
+                    else if (components.Count > 1)
+                        assumptions.Add(FormattableString.Invariant($"power_kw = {defaultPowerKw:0.###} принято для каждой из {components.Count} линий"));
+                    if (req.Value<string>("conductor") == null) assumptions.Add("conductor = Cu: материал жил не задан");
+                    assumptions.Add("Длительный ток: ПУЭ-7, табл. 1.3.4 и 1.3.5, трёхжильный кабель в трубе; потери при температуре жил 20 °C");
 
                     foreach (var comp in components)
                     {
@@ -455,7 +483,7 @@ namespace AiDwgCore.Spatial
                             ? (pKw * 1000.0) / (Math.Sqrt(3.0) * voltageV * cosPhi)
                             : (pKw * 1000.0) / (voltageV * cosPhi);
 
-                        double breakerA = StandardBreakersA.FirstOrDefault(b => b >= iCalc * 1.15);
+                        double breakerA = StandardBreakersA.FirstOrDefault(b => b >= iCalc * 1.1);
                         bool breakerOverflow = false;
                         if (breakerA <= 0)
                         {
@@ -521,12 +549,16 @@ namespace AiDwgCore.Spatial
                             : (actualDropPct > maxDropPct ? "warning_high_voltage_drop" : "ok");
                         if (breakerOverflow || cableOverflow)
                         {
-                            warnings.Add($"Линия #{comp.Id} (I={iCalc:0.0} А): ток/автомат превышает стандартный каталог до 250А/120мм² ({(isAl ? "Al" : "Cu")}) — требуется ручной расчёт параллельных кабелей или шинопровода.");
+                            warnings.Add($"Линия #{comp.Id} (I={iCalc:0.0} А): ток/автомат больше, чем несёт один кабель до 185 мм² ({(isAl ? "Al" : "Cu")}): сечение не подобрано, нужны параллельные кабели или шинопровод.");
                         }
+                        bool noCable = breakerOverflow || cableOverflow;
                         string cableMark = isAl
                             ? $"АВВГнг(А)-LS {(phases == 3 ? 5 : 3)}х{chosenMm2.ToString(CultureInfo.InvariantCulture)}"
                             : $"ВВГнг(А)-LS {(phases == 3 ? 5 : 3)}х{chosenMm2.ToString(CultureInfo.InvariantCulture)}";
-                        string label = FormattableString.Invariant($"{cableMark} L={lDesign:0.0}м QF{breakerA:0}А ΔU={actualDropPct:0.00}%");
+                        if (noCable) cableMark = "кабель не подобран";
+                        string label = noCable
+                            ? FormattableString.Invariant($"{cableMark} L={lDesign:0.0}м I={iCalc:0.0}А")
+                            : FormattableString.Invariant($"{cableMark} L={lDesign:0.0}м QF{breakerA:0}А ΔU={actualDropPct:0.00}%");
 
                         branchesJson.Add(new JObject
                         {
@@ -540,10 +572,10 @@ namespace AiDwgCore.Spatial
                             ["sub_branches"] = subBranchesJson,
                             ["power_kw"] = Math.Round(pKw, 2),
                             ["current_a"] = Math.Round(iCalc, 2),
-                            ["recommended_breaker_a"] = breakerA,
+                            ["recommended_breaker_a"] = breakerOverflow ? null : new JValue(breakerA),
                             ["recommended_cable"] = cableMark,
-                            ["section_mm2"] = chosenMm2,
-                            ["voltage_drop_pct"] = Math.Round(actualDropPct, 2),
+                            ["section_mm2"] = noCable ? null : new JValue(chosenMm2),
+                            ["voltage_drop_pct"] = noCable ? null : new JValue(Math.Round(actualDropPct, 2)),
                             ["calc_profile"] = calcProfileId,
                             ["voltage_v"] = voltageV,
                             ["rho_ohm_mm2_m"] = rho,
@@ -557,8 +589,8 @@ namespace AiDwgCore.Spatial
                             lDesign.ToString("0.0", CultureInfo.InvariantCulture),
                             pKw.ToString("0.00", CultureInfo.InvariantCulture),
                             iCalc.ToString("0.0", CultureInfo.InvariantCulture),
-                            $"{cableMark} / {breakerA:0}А",
-                            actualDropPct.ToString("0.00", CultureInfo.InvariantCulture)
+                            breakerOverflow ? cableMark : $"{cableMark} / {breakerA:0}А",
+                            noCable ? "—" : actualDropPct.ToString("0.00", CultureInfo.InvariantCulture)
                         });
                     }
                 }
@@ -584,6 +616,7 @@ namespace AiDwgCore.Spatial
                     }
 
                     double scaleDenom = req.Value<double?>("scale_denominator") ?? 100.0;
+                    double paperMm = scaleDenom / (DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0);
                     var calloutLayer = GostStandards.EnsureLayer(doc, "СПДС_Расчёт_Выноски", 5, 0.25, "Continuous", true);
                     // Include full layout + XRef extents so the calculation schedule table never overlaps the plan!
                     var modelBounds = Box2D.Empty;
@@ -606,13 +639,13 @@ namespace AiDwgCore.Spatial
                         var ldrSpec = new JObject
                         {
                             ["target"] = new JArray(comp.MidPoint.X, comp.MidPoint.Y),
-                            ["landing"] = new JArray(comp.MidPoint.X + 7.0 * scaleDenom, comp.MidPoint.Y + 7.0 * scaleDenom),
+                            ["landing"] = new JArray(comp.MidPoint.X + 7.0 * paperMm, comp.MidPoint.Y + 7.0 * paperMm),
                             ["text"] = topLine,
                             ["under_text"] = underLine,
                             ["arrow"] = "dot",
                             ["layer"] = calloutLayer.Name
                         };
-                        var ldrEnts = PrimitiveBuilder.BuildGostLeader(doc, ldrSpec, scaleDenom);
+                        var ldrEnts = PrimitiveBuilder.BuildGostLeader(doc, ldrSpec, paperMm);
                         foreach (var e in ldrEnts)
                         {
                             e.Layer = calloutLayer;
@@ -693,7 +726,7 @@ namespace AiDwgCore.Spatial
                             var tblSpec = new JObject
                             {
                                 ["title"] = tableTitle,
-                                ["origin"] = new JArray(modelBounds.MaxX + 18.0 * scaleDenom, modelBounds.MaxY),
+                                ["origin"] = new JArray(modelBounds.MaxX + 18.0 * paperMm, modelBounds.MaxY),
                                 ["headers"] = new JArray(tableHeaders),
                                 ["col_widths"] = new JArray(16, 28, 18, 18, 18, 38, 18),
                                 ["rows"] = new JArray(tableRows.Select(r => new JArray(r))),
@@ -726,6 +759,7 @@ namespace AiDwgCore.Spatial
                     ["disconnected_gaps"] = disconnectedGaps,
                     ["annotated_dwg_path"] = savedAnnotatedPath,
                     ["resolved_xrefs"] = xrefCtx.ToSummaryJson(),
+                    ["assumptions"] = new JArray(assumptions),
                     ["parser_warnings"] = new JArray(warnings)
                 };
                 if (!string.IsNullOrEmpty(calcProfileId))
