@@ -331,6 +331,9 @@ struct AICORE_EXPORT AiTwinArtifact
     QString status;
     QJsonObject extra; ///< fields this version does not know; written back unchanged
 
+    /// The model was extracted from this file. It belongs to the user and is never regenerated.
+    bool isExtractionSource() const;
+
     QJsonObject toJson() const;
     static bool fromJson(const QJsonObject &obj, AiTwinArtifact &out, QString *errOut = nullptr);
 };

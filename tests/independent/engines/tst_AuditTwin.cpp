@@ -587,6 +587,66 @@ private slots:
         QCOMPARE(std::round(o["offset_mm"].toDouble()), 1850.0); // 2000 minus the axis of the lower wall at 150
     }
 
+    // The template says inches, feet or metres, the plan is drawn in millimetres: a wall 300 mm thick cannot be 7.6 m thick.
+    void extractDoubtsWrongFileUnits_data()
+    {
+        QTest::addColumn<int>("insunits");
+        QTest::newRow("inches") << 1;
+        QTest::newRow("feet") << 2;
+        QTest::newRow("metres") << 6;
+    }
+    void extractDoubtsWrongFileUnits()
+    {
+        QFETCH(int, insunits);
+        const QString f = p(QString("wrong%1.dxf").arg(insunits));
+        QVERIFY(planDxf(1.0).save(f, insunits));
+        const J r = tool("extract_twin_from_dwg", {{"file_path", f}})["result"].toObject();
+        QList<double> thick;
+        for (const auto &w : r["twin_json"].toObject()["domain_data"].toObject()["wall_types"].toArray())
+            thick << std::round(w.toObject()["thickness_mm"].toDouble());
+        std::sort(thick.begin(), thick.end());
+        QCOMPARE(thick, (QList<double>{150, 300}));
+        QVERIFY2(text(r["warnings"]).contains("units"), text(r["warnings"]).constData());
+        // The user can still insist on the units of the file.
+        const J forced = tool("extract_twin_from_dwg", {{"file_path", f}, {"units", "in"}})["result"].toObject();
+        QVERIFY(text(forced["warnings"]).contains("25.4"));
+    }
+
+    // The drawing the model came from belongs to the user: an update of the project must not touch it.
+    void propagationKeepsTheSourceDrawing_data()
+    {
+        QTest::addColumn<bool>("oldTwin"); // made before the role of the file was stored
+        QTest::newRow("new twin") << false;
+        QTest::newRow("old twin") << true;
+    }
+    void propagationKeepsTheSourceDrawing()
+    {
+        QFETCH(bool, oldTwin);
+        const QString dir = p(oldTwin ? "prop_old" : "prop_new"), f = dir + "/plan.dxf", twin = dir + "/project_twin.json";
+        QVERIFY(QDir().mkpath(dir) && planDxf(1.0).save(f, 4));
+        QVERIFY(tool("extract_twin_from_dwg", {{"file_path", f}, {"output_path", twin}})["ok"].toBool());
+        const auto bytes = [](const QString &path) { QFile x(path); return x.open(QIODevice::ReadOnly) ? x.readAll() : QByteArray(); };
+        const QByteArray before = bytes(f);
+        J t = QJsonDocument::fromJson(bytes(twin)).object();
+        QVERIFY(!t.isEmpty());
+        nest(t, "project", [](J &o) { o["name"] = "Changed"; });
+        QJsonArray arts = t["artifacts"].toArray();
+        QCOMPARE(arts.size(), 1);
+        J a = arts[0].toObject();
+        const QString id = a["logical_id"].toString();
+        if (oldTwin) { a.remove("role"); arts[0] = a; t["artifacts"] = arts; }
+        QFile out(twin);
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        out.write(QJsonDocument(t).toJson());
+        out.close();
+        const J all = tool("propagate_project_changes", {{"file_path", twin}, {"apply", true}});
+        QCOMPARE(bytes(f), before);
+        QVERIFY2(text(all).contains("plan.dxf"), text(all).left(400).constData());
+        const J named = tool("propagate_project_changes", {{"file_path", twin}, {"apply", true}, {"logical_ids", QJsonArray{id}}});
+        QVERIFY(!named["ok"].toBool());
+        QCOMPARE(bytes(f), before);
+    }
+
     void extractAsksForUnknownUnits()
     {
         const QString f = p("nounits.dxf");

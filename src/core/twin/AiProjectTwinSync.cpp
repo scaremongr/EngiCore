@@ -1336,6 +1336,17 @@ AiProjectSyncReport AiProjectTwinSync::checkProjectSync(const AiBuildingIr &ir,
             st.reason = QStringLiteral("Файл артефакта отсутствует на диске.");
             ++report.missingCount;
             report.missingArtifacts.append(a.path);
+        } else if (a.isExtractionSource()) {
+            if (!a.fileSha256.isEmpty() && st.actualFileSha256 != a.fileSha256) {
+                st.state = QStringLiteral("modified_externally");
+                st.reason = QStringLiteral("Исходный чертёж изменён после извлечения модели: извлеките модель заново.");
+                ++report.staleCount;
+                report.staleArtifacts.append(a.path);
+            } else {
+                st.state = QStringLiteral("up_to_date");
+                st.reason = QStringLiteral("Исходный чертёж: из него извлечена модель, обновление его не меняет.");
+                ++report.upToDateCount;
+            }
         } else if (a.sourceIrSha256.isEmpty() || a.sourceIrSha256 != report.currentIrSha256) {
             st.state = QStringLiteral("stale_ir");
             st.reason = a.sourceIrSha256.isEmpty()
@@ -1473,7 +1484,13 @@ AiCascadePlan AiProjectTwinSync::buildCascadePlan(const AiBuildingIr &ir,
     plan.projectRootDir = syncReport.projectRootDir;
 
     int seq = 0;
+    QStringList sources;
     for (const AiArtifactSyncStatus &st : syncReport.artifacts) {
+        const AiTwinArtifact *known = ir.findArtifact(st.logicalId);
+        if (known && known->isExtractionSource()) {
+            sources << st.path;
+            continue;
+        }
         if (st.state == QLatin1String("up_to_date")) {
             continue;
         }
@@ -1495,6 +1512,9 @@ AiCascadePlan AiProjectTwinSync::buildCascadePlan(const AiBuildingIr &ir,
     } else {
         plan.summary = QStringLiteral("Подготовлен план каскадного обновления (%1 шаг.) через AiDraftTransaction с сохранением пользовательских слоёв.")
                            .arg(plan.steps.size());
+    }
+    if (!sources.isEmpty()) {
+        plan.summary += QStringLiteral(" Исходные чертежи не меняются: %1.").arg(sources.join(QStringLiteral(", ")));
     }
     return plan;
 }
@@ -1904,6 +1924,10 @@ AiCascadeExecutionReport AiProjectTwinSync::propagateProjectChanges(
         bool exists = false;
         for (const AiTwinArtifact &a : ir.artifacts) {
             if (normKey(a.logicalId) == normKey(cleanId)) {
+                if (a.isExtractionSource()) {
+                    report.error = QStringLiteral("'%1' — исходный чертёж, из него извлечена модель. Он не обновляется. Постройте новый чертёж: build_dwg_from_twin с другим output_path.").arg(cleanId);
+                    return report;
+                }
                 exists = true;
                 break;
             }
