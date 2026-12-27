@@ -92,7 +92,7 @@ struct AICORE_EXPORT AiTransportMetadata {
     QStringList adaptedParameters;       // adjustments applied, including those learned earlier
     int continuationCount = 0;           // extra requests that finished an answer cut by the output limit
     bool truncatedByMaxTokens = false;
-    QString finishReason;                // as reported by the provider
+    QString finishReason;                // as reported by the provider, or stream_interrupted
     int cachedTokens = 0;                // prompt tokens served from the provider cache
     int cliVisionFilesCount = 0;         // images handed over to a subscription CLI
     qint64 timeToFirstTokenMs = -1;      // text, reasoning or tool call, whichever came first; -1 without streaming
@@ -155,6 +155,9 @@ struct AiLlmResponse {
     QString cliSessionId;            // QUOTA01: remote CLI session id (Codex thread_id / Claude session_id)
     bool cliUsedResumeFallback = false; // QUOTA01 telemetry: resume failed and cold-start fallback was used
     bool truncatedByMaxTokens = false; // the answer (text or the last tool call) hit the output limit
+    /// Empty when the model finished by itself. Otherwise the answer is only a part: max_tokens, context_window,
+    /// content_filter, refusal, interrupted (the provider stopped), stream_interrupted, or the provider's own word.
+    QString incompleteReason;
     QString verbatimContent;           // untrimmed text of a truncated answer, needed to continue it seamlessly
     AiTransportMetadata transport;
 };
@@ -244,6 +247,10 @@ public:
     /// but partial arguments object. `verbatimText` is the untrimmed answer text.
     static void applyFinishReason(AiLlmResponse &response, const QString &reason, const QString &verbatimText,
                                   bool lastCallIncomplete = false);
+    /// Maps the provider's finish/stop reason to AiLlmResponse::incompleteReason.
+    static QString incompleteReasonFromFinish(const QString &finishReason);
+    /// Text for the user about an answer with this incompleteReason, in the interface language.
+    static QString incompleteAnswerNote(const QString &incompleteReason);
     static AiLlmResponse parseOpenAiResponse(const QByteArray &raw);
     static AiLlmResponse parseAnthropicResponse(const QByteArray &raw);
     static AiLlmResponse parseOpenAiSseStream(const QByteArray &rawSse);

@@ -2312,6 +2312,7 @@ AiCliSubscriptionBackend::StreamAccumulator::feedStdoutLine(const QByteArray &ra
         if (obj.contains(QStringLiteral("usage")) && obj.value(QStringLiteral("usage")).isObject()) {
             mergeUsageObject(obj.value(QStringLiteral("usage")).toObject());
         }
+        errorText.clear(); // the CLI has recovered (Codex reports a lost connection as an error, then reconnects)
         return delta;
     }
 
@@ -2362,9 +2363,12 @@ AiCliSubscriptionBackend::StreamAccumulator::feedStdoutLine(const QByteArray &ra
             : obj.value(QStringLiteral("response")).toString();
         if (isErr) {
             if (!resText.isEmpty()) errorText = resText;
-        } else if (accumulatedText.isEmpty() && !resText.isEmpty()) {
-            accumulatedText = resText;
-            delta.textDelta = filterStreamingToolTags(resText);
+        } else {
+            errorText.clear();
+            if (accumulatedText.isEmpty() && !resText.isEmpty()) {
+                accumulatedText = resText;
+                delta.textDelta = filterStreamingToolTags(resText);
+            }
         }
         return delta;
     }
@@ -2414,7 +2418,9 @@ AiLlmResponse AiCliSubscriptionBackend::StreamAccumulator::finalizeResponse(int 
 
     resp.ok = true;
     resp.content = cleanContent;
+    const bool interrupted = exitCode != 0 || !errorText.isEmpty();
     AiLlmClient::applyFinishReason(resp, stopReason, accumulatedText);
+    if (interrupted && resp.incompleteReason.isEmpty()) resp.incompleteReason = QStringLiteral("interrupted");
 
     QJsonObject rawMsg{
         {QStringLiteral("role"), QStringLiteral("assistant")},

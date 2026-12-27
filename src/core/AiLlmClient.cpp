@@ -380,6 +380,26 @@ struct AnthropicBlock {
     QJsonValue input;  // object (JSON) or accumulated string (SSE)
 };
 
+/// The model was stopped while it was still thinking. Its notes are not an answer.
+AiLlmResponse reasoningOnlyResponse(const AiLlmResponse &partial, const QString &finishReason)
+{
+    AiLlmResponse res;
+    res.reasoning = partial.reasoning;
+    res.usage = partial.usage;
+    res.transport.finishReason = finishReason;
+    res.incompleteReason = AiLlmClient::incompleteReasonFromFinish(finishReason);
+    if (res.incompleteReason.isEmpty()) res.incompleteReason = QStringLiteral("stream_interrupted");
+    const bool en = AiHostRegistry::host()->activeLocaleLanguage().startsWith(QLatin1String("en"), Qt::CaseInsensitive);
+    res.error = en ? QStringLiteral("The model did not get to the answer: only its reasoning has arrived. ")
+                   : QStringLiteral("Модель не дошла до ответа: получены только её рассуждения. ");
+    res.error += AiLlmClient::incompleteAnswerNote(res.incompleteReason);
+    if (res.incompleteReason == QLatin1String("max_tokens")) {
+        res.error += en ? QStringLiteral(" A lower reasoning level also helps.")
+                        : QStringLiteral(" Поможет и более низкий уровень рассуждений.");
+    }
+    return res;
+}
+
 /// Builds the response and the normalized history message from ordered blocks. Returns false in `ok`
 /// (with an empty error) when there is neither text nor a tool call.
 AiLlmResponse assembleAnthropicResponse(const QList<AnthropicBlock> &blocks, const QString &stopReason)
@@ -427,7 +447,9 @@ AiLlmResponse assembleAnthropicResponse(const QList<AnthropicBlock> &blocks, con
     res.content = textParts.join("\n").trimmed();
     res.reasoning = thinkingParts.join("\n").trimmed();
     if (res.content.isEmpty() && res.toolCalls.isEmpty()) {
-        if (res.reasoning.isEmpty()) {
+        const QString incomplete = AiLlmClient::incompleteReasonFromFinish(stopReason);
+        if (res.reasoning.isEmpty() || !incomplete.isEmpty()) {
+            if (!res.reasoning.isEmpty()) return reasoningOnlyResponse(res, stopReason);
             res.ok = false;
             return res;
         }
@@ -1706,11 +1728,58 @@ bool AiLlmClient::isUnsupportedReasoningError(const QString &errorText)
            low.contains("ошибка api");
 }
 
+QString AiLlmClient::incompleteReasonFromFinish(const QString &finishReason)
+{
+    const QString r = finishReason.trimmed().toLower();
+    static const QHash<QString, QString> known{
+        {"length", "max_tokens"}, {"max_tokens", "max_tokens"}, {"max_output_tokens", "max_tokens"},
+        {"model_context_window_exceeded", "context_window"}, {"model_length", "context_window"},
+        {"content_filter", "content_filter"}, {"blacklist", "content_filter"}, {"sensitive", "content_filter"},
+        {"safety", "content_filter"}, {"recitation", "content_filter"}, {"prohibited_content", "content_filter"},
+        {"refusal", "refusal"},
+        {"error", "interrupted"}, {"abort", "interrupted"}, {"cancelled", "interrupted"}, {"network_error", "interrupted"},
+        {"insufficient_system_resource", "interrupted"}, {"server_timeout", "interrupted"}, {"pause_turn", "interrupted"},
+        {"stream_interrupted", "stream_interrupted"}};
+    const auto it = known.constFind(r);
+    if (it != known.cend()) return it.value();
+    // Servers name a normal end in many ways (stop, end_turn, eos_token, eos, ...), so an unfamiliar word alone does
+    // not make an answer partial. It does when the word itself names a limit, a filter or a failure.
+    static const QRegularExpression abnormal(QStringLiteral(
+        "length|limit|max_|exceed|truncat|filter|safety|block|moderat|error|fail|timeout|abort|cancel|interrupt"));
+    return r.contains(abnormal) ? r : QString();
+}
+
+QString AiLlmClient::incompleteAnswerNote(const QString &reason)
+{
+    if (reason.isEmpty()) return QString();
+    const bool en = AiHostRegistry::host()->activeLocaleLanguage().startsWith(QLatin1String("en"), Qt::CaseInsensitive);
+    auto text = [en](const char *ru, const char *english) { return QString::fromUtf8(en ? english : ru); };
+    QString cause;
+    if (reason == QLatin1String("max_tokens")) {
+        cause = text("достигнут лимит длины ответа. Увеличьте лимит ответа в настройках модели или попросите продолжить",
+                     "the output limit was reached. Raise the answer limit in the model settings or ask to continue");
+    } else if (reason == QLatin1String("context_window")) {
+        cause = text("заполнено контекстное окно модели. Начните новый чат или выберите модель с большим окном",
+                     "the context window of the model is full. Start a new chat or choose a model with a larger window");
+    } else if (reason == QLatin1String("content_filter")) {
+        cause = text("провайдер остановил ответ фильтром содержимого", "the provider stopped the answer with a content filter");
+    } else if (reason == QLatin1String("refusal")) {
+        cause = text("модель отказалась продолжать", "the model declined to continue");
+    } else if (reason == QLatin1String("stream_interrupted")) {
+        cause = text("поток закрылся без признака завершения", "the stream closed without an end mark");
+    } else if (reason == QLatin1String("interrupted")) {
+        cause = text("провайдер прервал генерацию. Повторите запрос", "the provider interrupted the generation. Repeat the request");
+    } else {
+        cause = text("причина остановки по данным провайдера: ", "stop reason reported by the provider: ") + reason.left(60);
+    }
+    return text("Ответ неполный: ", "The answer is incomplete: ") + cause + QLatin1Char('.');
+}
+
 void AiLlmClient::applyFinishReason(AiLlmResponse &res, const QString &reason, const QString &verbatimText, bool lastCallIncomplete)
 {
     res.transport.finishReason = reason;
-    const QString low = reason.toLower();
-    if (low != QLatin1String("length") && low != QLatin1String("max_tokens")) return;
+    res.incompleteReason = incompleteReasonFromFinish(reason);
+    if (res.incompleteReason != QLatin1String("max_tokens") && res.incompleteReason != QLatin1String("context_window")) return;
     res.truncatedByMaxTokens = true;
     res.transport.truncatedByMaxTokens = true;
     if (res.toolCalls.isEmpty()) {
@@ -2491,7 +2560,7 @@ void AiLlmClient::finishChatRun(const std::shared_ptr<ChatRun> &run, AiLlmRespon
     }
 
     const bool userLimit = run->options.maxOutputTokens > 0 || run->profile.maxOutputTokens > 0;
-    if (response.ok && response.truncatedByMaxTokens && response.toolCalls.isEmpty() && !response.verbatimContent.isEmpty() &&
+    if (response.ok && response.incompleteReason == QLatin1String("max_tokens") && response.toolCalls.isEmpty() && !response.verbatimContent.isEmpty() &&
         run->options.autoContinueTruncated && !userLimit && run->meta.continuationCount < kMaxContinuations) {
         run->text = joinContinuation(run->text, response.verbatimContent);
         run->usage = response.usage;
@@ -2516,9 +2585,7 @@ void AiLlmClient::finishChatRun(const std::shared_ptr<ChatRun> &run, AiLlmRespon
             response.ok = true;
             response.usage = run->usage;
             response.reasoning = run->reasoning;
-            response.truncatedByMaxTokens = true;
-            response.transport.truncatedByMaxTokens = true;
-            response.transport.finishReason = QStringLiteral("length");
+            applyFinishReason(response, QStringLiteral("length"), QString());
             response.rawAssistantMessage = QJsonObject{{"role", "assistant"}};
         } else {
             run->text = joinContinuation(run->text, response.toolCalls.isEmpty() && !response.verbatimContent.isEmpty()
@@ -3443,15 +3510,34 @@ QJsonObject usageObject(const QJsonObject &root)
     return {};
 }
 
+/// Error text of a payload in any of the shapes servers use, or an empty string.
+QString providerErrorText(const QJsonObject &root)
+{
+    const QJsonValue error = root.value("error");
+    if (error.isString()) return error.toString().trimmed();
+    const bool errorObject = root.value("object").toString() == QLatin1String("error");
+    const QJsonObject o = error.isObject() ? error.toObject() : errorObject ? root : QJsonObject();
+    if (o.isEmpty()) return QString();
+    for (const char *key : {"message", "detail", "type"}) {
+        const QString text = o.value(QLatin1String(key)).toString().trimmed();
+        if (!text.isEmpty()) return text;
+    }
+    return QString();
+}
+
+/// The connection closed inside the arguments of a tool call. Such a call must never run.
+QString cutToolCallError()
+{
+    return QStringLiteral("Поток закрылся посреди вызова инструмента, вызов не выполнен. Повторите запрос.");
+}
+
 /// Interprets a chat completion object. The SSE parser reassembles the same object from deltas first, so both
 /// delivery modes give identical results.
 AiLlmResponse interpretOpenAiCompletion(const QJsonObject &root, const QByteArray &raw, bool streamed)
 {
-    if (root.contains("error") && root.value("error").isObject()) {
-        const QString errMsg = root.value("error").toObject().value("message").toString();
-        if (!errMsg.isEmpty()) {
-            return AiLlmResponse{false, QStringLiteral("Ошибка API: %1").arg(errMsg), {}, {}, {}};
-        }
+    const QString errMsg = providerErrorText(root);
+    if (!errMsg.isEmpty()) {
+        return AiLlmResponse{false, QStringLiteral("Ошибка API: %1").arg(errMsg), {}, {}, {}};
     }
 
     const QJsonArray choices = root.value("choices").toArray();
@@ -3578,6 +3664,8 @@ AiLlmResponse interpretOpenAiCompletion(const QJsonObject &root, const QByteArra
                                                                                     : message.value("content").toString());
     if (res.content.isEmpty() && res.toolCalls.isEmpty()) {
         if (!res.reasoning.isEmpty()) {
+            res.usage = parseOpenAiUsage(usageObject(root));
+            if (!res.incompleteReason.isEmpty()) return reasoningOnlyResponse(res, finishReason);
             res.content = res.reasoning;
             res.reasoning.clear();
         } else {
@@ -3635,19 +3723,21 @@ AiLlmResponse AiLlmClient::parseOpenAiSseStream(const QByteArray &rawSse)
     QJsonObject messageExtra;
     QJsonArray reasoningDetails;
     ToolCallAssembler tools;
+    bool finished = false;
 
     const QList<QByteArray> lines = rawSse.split('\n');
     for (QByteArray line : lines) {
         line = line.trimmed();
         if (!line.startsWith("data:")) continue;
         const QByteArray payload = line.mid(5).trimmed();
+        if (payload == "[DONE]") finished = true;
         if (payload.isEmpty() || payload == "[DONE]") continue;
 
         const QJsonDocument doc = QJsonDocument::fromJson(payload);
         if (!doc.isObject()) continue;
         const QJsonObject root = doc.object();
 
-        const QString errorText = root.value("error").toObject().value("message").toString();
+        const QString errorText = providerErrorText(root);
         if (!errorText.isEmpty()) apiError = errorText;
         mergeNonEmpty(usage, usageObject(root));
 
@@ -3693,6 +3783,15 @@ AiLlmResponse AiLlmClient::parseOpenAiSseStream(const QByteArray &rawSse)
     if (!messageExtra.isEmpty()) message.insert("extra_content", messageExtra);
     const QJsonArray toolCalls = tools.toolCalls();
     if (!toolCalls.isEmpty()) message.insert("tool_calls", toolCalls);
+    if (finishReason.isEmpty() && !finished) {
+        for (const QJsonValue &v : toolCalls) {
+            const QString args = v.toObject().value("function").toObject().value("arguments").toString();
+            if (!QJsonDocument::fromJson(args.toUtf8()).isObject()) {
+                return AiLlmResponse{false, cutToolCallError(), {}, {}, {}, parseOpenAiUsage(usage)};
+            }
+        }
+        finishReason = QStringLiteral("stream_interrupted");
+    }
     return interpretOpenAiCompletion(
         QJsonObject{{"choices", QJsonArray{QJsonObject{{"finish_reason", finishReason}, {"message", message}}}},
                     {"usage", usage}},
@@ -4105,6 +4204,7 @@ AiLlmResponse AiLlmClient::parseAnthropicResponse(const QByteArray &raw)
     }
 
     AiLlmResponse res = assembleAnthropicResponse(blocks, root.value("stop_reason").toString());
+    if (!res.ok && !res.error.isEmpty()) return res;
     if (!res.ok) {
         const QString stopReason = root.value("stop_reason").toString();
         return AiLlmResponse{
@@ -4139,6 +4239,7 @@ AiLlmResponse AiLlmClient::parseAnthropicSseStream(const QByteArray &rawSse)
     QString stopReason;
     QString apiError;
     AiTokenUsage usage;
+    bool messageStopped = false;
 
     const QList<QByteArray> lines = rawSse.split('\n');
     for (QByteArray line : lines) {
@@ -4151,7 +4252,9 @@ AiLlmResponse AiLlmClient::parseAnthropicSseStream(const QByteArray &rawSse)
         const QString evType = obj.value("type").toString();
 
         if (evType == "error") {
-            apiError = obj.value("error").toObject().value("message").toString();
+            apiError = providerErrorText(obj);
+        } else if (evType == "message_stop") {
+            messageStopped = true;
         } else if (evType == "message_start") {
             const QJsonObject u = obj.value("message").toObject().value("usage").toObject();
             usage.cachedTokens = u.value("cache_read_input_tokens").toInt(0);
@@ -4204,7 +4307,18 @@ AiLlmResponse AiLlmClient::parseAnthropicSseStream(const QByteArray &rawSse)
         if (!it->inputJson.isEmpty()) b.input = it->inputJson;
         ordered.append(b);
     }
-    AiLlmResponse res = assembleAnthropicResponse(ordered, stopReason);
+    const bool unfinished = stopReason.isEmpty() && !messageStopped;
+    for (const AnthropicBlock &b : ordered) {
+        if (unfinished && b.type == QLatin1String("tool_use") &&
+            !(b.input.isObject() || QJsonDocument::fromJson(b.input.toString().toUtf8()).isObject())) {
+            return AiLlmResponse{false, cutToolCallError(), {}, {}, {}, usage};
+        }
+    }
+    AiLlmResponse res = assembleAnthropicResponse(ordered, unfinished ? QStringLiteral("stream_interrupted") : stopReason);
+    if (!res.ok && !res.error.isEmpty()) {
+        res.usage = usage;
+        return res;
+    }
     if (!res.ok) {
         return AiLlmResponse{
             false,

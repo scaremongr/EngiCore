@@ -2,7 +2,9 @@
 // on 127.0.0.1:0 plays the provider, and this very binary plays the subscription CLI.
 
 #include "AiCliSubscriptionBackend.h"
+#include "AiAgentService.h"
 #include "AiLlmClient.h"
+#include "runtime/AiAgentRunner.h"
 #include "runtime/AiModelTransport.h"
 
 #include <QBuffer>
@@ -485,6 +487,10 @@ private slots:
     void testS404TruncatedToolCallGetsRecoveryHint();
     void testS404TruncatedTextIsContinued();
     void testS404FailedContinuationKeepsFirstPart();
+    void testIncompleteReasonOfFinishedStreams_data();
+    void testIncompleteReasonOfFinishedStreams();
+    void testInterruptedStreamKeepsTextButNotCutCalls();
+    void testRunnerMarksIncompleteAnswer();
 
     void testS405CachedTokensInEveryDialect();
     void testS405SeveralImagesInOneToolTurn();
@@ -1343,6 +1349,92 @@ void tst_AiLlmTransport::testS404TruncatedTextIsContinued()
     QCOMPARE(cut.content, QStringLiteral("коротко"));
     QVERIFY(cut.truncatedByMaxTokens);
     QCOMPARE(limited.bodies.size(), 1);
+}
+
+void tst_AiLlmTransport::testIncompleteReasonOfFinishedStreams_data()
+{
+    QTest::addColumn<QString>("finish");
+    QTest::addColumn<QString>("expected");
+    // Words for a normal end differ between servers and must not mark a good answer as partial.
+    for (const char *normal : {"stop", "STOP", "end_turn", "eos_token", "eos", "tool_calls", "natural_end", "eot_id"}) {
+        QTest::newRow(normal) << QString::fromLatin1(normal) << QString();
+    }
+    QTest::newRow("openai limit") << "length" << "max_tokens";
+    QTest::newRow("mistral window") << "model_length" << "context_window";
+    QTest::newRow("filter") << "content_filter" << "content_filter";
+    QTest::newRow("gigachat filter") << "blacklist" << "content_filter";
+    QTest::newRow("deepseek overload") << "insufficient_system_resource" << "interrupted";
+    QTest::newRow("unknown limit") << "token_limit_reached" << "token_limit_reached";
+}
+
+void tst_AiLlmTransport::testIncompleteReasonOfFinishedStreams()
+{
+    QFETCH(QString, finish);
+    QFETCH(QString, expected);
+    const AiLlmResponse r = AiLlmClient::parseOpenAiSseStream(
+        openAiChunk({{"content", "Ответ."}}) + openAiChunk({}, finish) + kDone);
+    QVERIFY2(r.ok, qPrintable(r.error));
+    QCOMPARE(r.content, QStringLiteral("Ответ."));
+    QCOMPARE(r.incompleteReason, expected);
+    QCOMPARE(r.transport.finishReason, finish);
+    QCOMPARE(AiLlmClient::incompleteAnswerNote(r.incompleteReason).isEmpty(), expected.isEmpty());
+}
+
+void tst_AiLlmTransport::testInterruptedStreamKeepsTextButNotCutCalls()
+{
+    const AiLlmResponse text = AiLlmClient::parseOpenAiSseStream(openAiChunk({{"content", "Начало"}}));
+    QVERIFY(text.ok);
+    QCOMPARE(text.incompleteReason, QStringLiteral("stream_interrupted"));
+    // Some gateways send only [DONE] and never a reason.
+    QVERIFY(AiLlmClient::parseOpenAiSseStream(openAiChunk({{"content", "Всё"}}) + kDone).incompleteReason.isEmpty());
+
+    QJsonObject call = toolCall("c", "cad_script", "{\"path\":\"a.dw");
+    call.insert("index", 0);
+    QVERIFY(!AiLlmClient::parseOpenAiSseStream(openAiChunk({{"tool_calls", QJsonArray{call}}})).ok);
+
+    const AiLlmResponse failed = AiLlmClient::parseOpenAiSseStream(
+        openAiChunk({{"content", "Начало"}}) + "data: {\"error\":\"CUDA out of memory\"}\n\n" + kDone);
+    QVERIFY(!failed.ok);
+    QVERIFY(failed.error.contains("CUDA out of memory"));
+
+    // Thoughts cut by the limit are not an answer; a finished answer sent in the wrong field still is.
+    const QJsonObject thoughts{{"reasoning_content", "Пусть x = 5, тогда"}};
+    const AiLlmResponse cut = AiLlmClient::parseOpenAiSseStream(openAiChunk(thoughts) + openAiChunk({}, "length") + kDone);
+    QVERIFY(!cut.ok);
+    QVERIFY(cut.content.isEmpty());
+    QCOMPARE(AiLlmClient::parseOpenAiSseStream(openAiChunk(thoughts) + openAiChunk({}, "stop") + kDone).content,
+             QStringLiteral("Пусть x = 5, тогда"));
+
+    AiCliSubscriptionBackend::StreamAccumulator cli;
+    cli.feedStdoutLine("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Начало\"}}}\n");
+    QVERIFY(cli.finalizeResponse(0, QString(), QString()).incompleteReason.isEmpty());
+    QCOMPARE(cli.finalizeResponse(1, QStringLiteral("connection lost"), QString()).incompleteReason, QStringLiteral("interrupted"));
+}
+
+void tst_AiLlmTransport::testRunnerMarksIncompleteAnswer()
+{
+    AiRecordedTurn turn;
+    turn.responseId = QStringLiteral("r1");
+    turn.response.ok = true;
+    turn.response.content = QStringLiteral("Начало отчёта");
+    turn.response.incompleteReason = QStringLiteral("content_filter");
+    AiRecordedTurn loaded;
+    QVERIFY(AiRecordedTurn::fromJson(turn.toJson(), loaded));
+
+    AiAgentService service;
+    AiAgentRunnerConfig cfg;
+    AiAgentRunnerDeps deps;
+    deps.toolService = &service;
+    deps.transport = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{loaded});
+    AiAgentRunner runner(AiRunContext::create(QStringLiteral("interactive_chat"),
+                                              AiToolExecutionContext::makeTrustedProgrammatic()), cfg, deps);
+    runner.start(runner.stateVersion(), QStringLiteral("Составь отчёт"));
+    QCOMPARE(runner.state(), AiAgentRunState::Completed);
+    QCOMPARE(runner.deliveryStatus(), AiRunDeliveryStatus::PartialResult);
+    QVERIFY(runner.finalAnswer().startsWith(QStringLiteral("Начало отчёта")));
+    QVERIFY(runner.finalAnswer().contains(AiLlmClient::incompleteAnswerNote(QStringLiteral("content_filter"))));
+    // The note is for the reader; the model must not see it as its own words.
+    QCOMPARE(runner.messages().last().toObject()["content"].toString(), QStringLiteral("Начало отчёта"));
 }
 
 void tst_AiLlmTransport::testS404FailedContinuationKeepsFirstPart()

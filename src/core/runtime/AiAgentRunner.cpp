@@ -1201,6 +1201,11 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
             mConfig.systemPrompt, resolveToolsForRequest(), mMessages, mConfig.contextWindowTokens);
         emitEvent(QStringLiteral("context_budget_updated"), stepId, mLastMeasuredBudget.toJson());
         mFinalAnswer = resp.content;
+        const QString incompleteNote = AiLlmClient::incompleteAnswerNote(resp.incompleteReason);
+        if (!incompleteNote.isEmpty()) {
+            // Part of the answer itself: the chat, the scheduler, a specialist's caller and the CLI all read it.
+            mFinalAnswer += QStringLiteral("\n\n") + incompleteNote;
+        }
         mVerificationLedger.refreshStaleness();
         mDeliveryStatus = AiTargetVerificationLedger::classifyDeliveryStatus(
             mVerificationLedger,
@@ -1210,12 +1215,21 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
             mHadAnyMutationAttempt,
             false,
             &mLastDeliveryReason);
+        QJsonObject completed{{QStringLiteral("content"), mFinalAnswer},
+                              {QStringLiteral("reasoning"), resp.reasoning}};
+        if (!incompleteNote.isEmpty()) {
+            mDeliveryStatus = AiRunDeliveryStatus::PartialResult;
+            mLastDeliveryReason = QStringLiteral("incomplete_answer:") + resp.incompleteReason;
+            mDecisions.append(mLastDeliveryReason);
+            completed.insert(QStringLiteral("incomplete"), true);
+            completed.insert(QStringLiteral("incomplete_reason"), resp.incompleteReason);
+            completed.insert(QStringLiteral("incomplete_note"), incompleteNote);
+            completed.insert(QStringLiteral("finish_reason"), resp.transport.finishReason);
+        }
+        completed.insert(QStringLiteral("delivery_status"), aiRunDeliveryStatusToString(mDeliveryStatus));
+        completed.insert(QStringLiteral("delivery_reason"), mLastDeliveryReason);
         mDecisions.append(QStringLiteral("final_answer"));
-        transitionTo(AiAgentRunState::Completed, QStringLiteral("completed"), stepId,
-                     QJsonObject{{QStringLiteral("content"), mFinalAnswer},
-                                 {QStringLiteral("reasoning"), resp.reasoning},
-                                 {QStringLiteral("delivery_status"), aiRunDeliveryStatusToString(mDeliveryStatus)},
-                                 {QStringLiteral("delivery_reason"), mLastDeliveryReason}});
+        transitionTo(AiAgentRunState::Completed, QStringLiteral("completed"), stepId, completed);
         return;
     }
 
