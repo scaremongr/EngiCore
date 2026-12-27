@@ -31,7 +31,7 @@
 | `W6-1-02` | `[x]` | Impact-анализ, поиск сирот/коллизий ревизий (`search`, `impact`, `health_and_revisions`) и 1 канонический инструмент `query_project_graph` (RU_GOST `<= 50`, savings `>= 35%`) | `AiCoreProjectGraphTests` 7/7, `AiCoreWave4Tests` S203 (`RU_GOST=50`, `UNIVERSAL=46`, savings `40.5%`) & W504, `AiCoreContractTests` PASS |
 | `W6-1-03` | `[x]` | `AiIncrementalCheckRunner` и `AiCoreCheck --incremental` (`--changed-file`, `--graph-db`, `--junit-xml`, `--impact`) с 100% обратной совместимостью `CLI_CHECK_CONTRACT.md` | `AiCoreProjectGraphTests` 9/9, `AiCoreTests` B06 PASS |
 | `W6-1-04` | `[x]` | `AiAciRecoveryAdvisor` (`recovery_hint` + `suggested_fix_args` в `AiAgentService`) + пресет `wave6_project_graph_aci` в `AiMultiTurnEvalBank` и `AiEvalEngine` | `AiCoreProjectGraphTests` 11/11 (5.25x tool call reduction), `AiCoreAgentTests` AG12 PASS |
-| `W6-1-05` | `[ ]` | UI-вкладка «Граф комплекта» в `AiKnowledgeBrowserWidget`, режим инкрементальной проверки в `AiChangeRegisterWidget`, полный набор тестов `AiCoreProjectGraphTests` и финальная верификация | — |
+| `W6-1-05` | `[x]` | UI-вкладка «Граф комплекта» в `AiKnowledgeBrowserWidget`, режим инкрементальной проверки в `AiChangeRegisterWidget`, полный набор тестов `AiCoreProjectGraphTests` и финальная верификация | `AiCoreProjectGraphTests` 12/12, `AiCoreWave4Tests` 15/15, `AiCoreAgentTests` 16/16, `AiCoreWave3Tests` 35/35, `AiCoreContractTests` 18/18, `AiCoreSecurityTests` 15/15, `AiCoreSdkTests` 9/9, `AiCoreUiTests` App04, `AiCoreTests` B06/B07 PASS |
 
 ## Журнал выполнения
 
