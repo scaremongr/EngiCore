@@ -1351,6 +1351,13 @@ bool AiBuildingMep::fromJson(const QJsonObject &obj, AiBuildingMep &out, QString
     return true;
 }
 
+bool AiTwinArtifact::isExtractionSource() const
+{
+    // Twins extracted before the role was stored are recognised by the status that only extraction writes.
+    return extra.value(QStringLiteral("role")).toString() == QLatin1String("source") ||
+           (status == QLatin1String("in_sync") && logicalId.startsWith(QLatin1String("dwg_")));
+}
+
 QJsonObject AiTwinArtifact::toJson() const
 {
     QJsonObject obj{

@@ -326,6 +326,59 @@ namespace AiDwgCore.Spatial
         };
 
         /// <summary>
+        /// Median distance between the two lines of a wall, its median ratio to the line length and the extent of all walls,
+        /// in drawing units. Zero thickness if fewer than four lines have a parallel neighbour.
+        /// </summary>
+        private static void WallProportions(CadDocument doc, out double thickness, out double ratio, out double extent)
+        {
+            thickness = ratio = extent = 0.0;
+            var segs = new List<double[]>();
+            void Add(double x0, double y0, double x1, double y1)
+            {
+                double len = Math.Sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+                if (len > 1e-9 && segs.Count < 2000) segs.Add(new[] { x0, y0, x1, y1, len });
+            }
+            if (doc.ModelSpace == null) return;
+            foreach (var ent in doc.ModelSpace.Entities)
+            {
+                if (ent.Layer == null || !IsWallLayer(ent.Layer.Name)) continue;
+                if (ent is Line ln) Add(ln.StartPoint.X, ln.StartPoint.Y, ln.EndPoint.X, ln.EndPoint.Y);
+                else if (ent is LwPolyline pl && pl.Vertices != null)
+                    for (int i = 0; i < (pl.IsClosed ? pl.Vertices.Count : pl.Vertices.Count - 1); ++i)
+                    {
+                        var a = pl.Vertices[i].Location;
+                        var b = pl.Vertices[(i + 1) % pl.Vertices.Count].Location;
+                        Add(a.X, a.Y, b.X, b.Y);
+                    }
+            }
+            if (segs.Count < 4) return;
+            extent = Math.Max(segs.Max(s => Math.Max(s[0], s[2])) - segs.Min(s => Math.Min(s[0], s[2])),
+                              segs.Max(s => Math.Max(s[1], s[3])) - segs.Min(s => Math.Min(s[1], s[3])));
+            var gaps = new List<double>();
+            var ratios = new List<double>();
+            foreach (var s in segs)
+            {
+                double ux = (s[2] - s[0]) / s[4], uy = (s[3] - s[1]) / s[4], best = double.MaxValue;
+                foreach (var o in segs)
+                {
+                    double ox = (o[2] - o[0]) / o[4], oy = (o[3] - o[1]) / o[4];
+                    if (Math.Abs(ux * oy - uy * ox) > 0.01) continue;
+                    double gap = Math.Abs((o[0] - s[0]) * uy - (o[1] - s[1]) * ux);
+                    if (gap <= extent * 1e-6 || gap >= best) continue;
+                    double t0 = (o[0] - s[0]) * ux + (o[1] - s[1]) * uy, t1 = (o[2] - s[0]) * ux + (o[3] - s[1]) * uy;
+                    double overlap = Math.Min(s[4], Math.Max(t0, t1)) - Math.Max(0.0, Math.Min(t0, t1));
+                    if (overlap >= 0.5 * Math.Min(s[4], o[4])) best = gap;
+                }
+                if (best < double.MaxValue) { gaps.Add(best); ratios.Add(best / s[4]); }
+            }
+            if (gaps.Count < 4) return;
+            gaps.Sort();
+            ratios.Sort();
+            thickness = gaps[gaps.Count / 2];
+            ratio = ratios[ratios.Count / 2];
+        }
+
+        /// <summary>
         /// Brings the model space to millimetres. Units come from the request, otherwise from $INSUNITS.
         /// The scaled drawing is saved to scaled_copy_path, so that the following queries see the same coordinates.
         /// </summary>
@@ -337,10 +390,28 @@ namespace AiDwgCore.Spatial
             double factor = headerMetres > 0.0 ? headerMetres * 1000.0 : 1.0;
             if (asked.Length > 0 && !MillimetresPerUnit.TryGetValue(asked, out factor))
                 throw new ArgumentException($"Неизвестные единицы units='{asked}'. Допустимо: mm, cm, m, in, ft.");
+            string source = asked.Length > 0 ? "units" : headerMetres > 0.0 ? "INSUNITS" : "assumed";
+            string doubt = "";
+            if (source == "INSUNITS" && Math.Abs(factor - 1.0) > 1e-9)
+            {
+                // Templates often say "inches" while the plan is drawn in millimetres. The wall thickness shows which one is true.
+                WallProportions(doc, out double thickness, out double ratio, out double extent);
+                bool IsThickness(double mm) => mm >= 50.0 && mm <= 1000.0;
+                if (IsThickness(thickness) && !IsThickness(thickness * factor) && ratio < 0.15 && extent >= 2000.0 && extent <= 500000.0)
+                {
+                    warnings.Add($"в файле указаны единицы {declared}, но с ними толщина стен была бы {Math.Round(thickness * factor)} мм. Размеры приняты в миллиметрах (толщина стен {Math.Round(thickness)} мм). Если это не так, передайте units.");
+                    factor = 1.0;
+                    source = "wall_thickness";
+                }
+                else if (extent * factor > 300000.0)
+                {
+                    doubt = $" Стены занимают {Math.Round(extent * factor / 1000.0)} м, это много для здания: проверьте единицы.";
+                }
+            }
             var info = new JObject
             {
                 ["declared"] = declared,
-                ["source"] = asked.Length > 0 ? "units" : headerMetres > 0.0 ? "INSUNITS" : "assumed",
+                ["source"] = source,
                 ["mm_per_unit"] = factor
             };
             if (asked.Length == 0 && headerMetres <= 0.0)
@@ -365,7 +436,7 @@ namespace AiDwgCore.Spatial
                 }
             }
             if (lost > 0) warnings.Add($"не пересчитаны в миллиметры и пропущены объекты: {lost}.");
-            warnings.Add($"чертёж пересчитан в миллиметры: 1 единица = {factor.ToString(CultureInfo.InvariantCulture)} мм ({(asked.Length > 0 ? "параметр units" : "INSUNITS = " + declared)}). Если размеры неверны, передайте units.");
+            warnings.Add($"чертёж пересчитан в миллиметры: 1 единица = {factor.ToString(CultureInfo.InvariantCulture)} мм ({(asked.Length > 0 ? "параметр units" : "INSUNITS = " + declared)}). Если размеры неверны, передайте units." + doubt);
             string copy = req.Value<string>("scaled_copy_path") ?? "";
             if (copy.Length > 0)
             {

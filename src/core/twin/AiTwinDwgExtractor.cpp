@@ -2476,6 +2476,7 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
         }
         art.fileSha256 = fSha;
         art.status = QStringLiteral("in_sync");
+        art.extra.insert(QStringLiteral("role"), QStringLiteral("source"));
         ir.artifacts.append(art);
     }
 
