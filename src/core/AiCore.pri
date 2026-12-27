@@ -85,6 +85,7 @@ HEADERS += \
     $$PWD/intl/AiStandardsPackManager.h \
     $$PWD/intl/AiSymbolTemplateCatalog.h \
     $$PWD/intl/AiUnitCatalog.h \
+    $$PWD/runtime/AiAciRecoveryAdvisor.h \
     $$PWD/runtime/AiAgentRunner.h \
     $$PWD/runtime/AiContextBudgetManager.h \
     $$PWD/runtime/AiDependencyPlan.h \
@@ -206,6 +207,7 @@ SOURCES += \
     $$PWD/intl/AiStandardsPackManager.cpp \
     $$PWD/intl/AiSymbolTemplateCatalog.cpp \
     $$PWD/intl/AiUnitCatalog.cpp \
+    $$PWD/runtime/AiAciRecoveryAdvisor.cpp \
     $$PWD/runtime/AiAgentRunner.cpp \
     $$PWD/runtime/AiContextBudgetManager.cpp \
     $$PWD/runtime/AiDependencyPlan.cpp \

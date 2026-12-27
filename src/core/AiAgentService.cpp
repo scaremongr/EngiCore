@@ -1,4 +1,5 @@
 #include "AiAgentService.h"
+#include "runtime/AiAciRecoveryAdvisor.h"
 #include "runtime/AiProjectKnowledgeIndex.h"
 #include "runtime/AiProjectSemanticGraph.h"
 #include "runtime/AiRunContext.h"
@@ -5180,6 +5181,33 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
     if (!res.value("ok").toBool() && silentGuard && silentGuard->hasErrors()) {
         res.insert("error", silentGuard->appendToError(res.value("error").toString()));
     }
+    {
+        QString wsDir = arguments.value(QStringLiteral("project_dir")).toString().trimmed();
+        if (wsDir.isEmpty()) {
+            const QString fp = arguments.value(QStringLiteral("file_path")).toString().trimmed();
+            if (!fp.isEmpty()) wsDir = QFileInfo(fp).absolutePath();
+        }
+        if (wsDir.isEmpty() && !ctx.trustedAllowedFolders.isEmpty()) {
+            wsDir = ctx.trustedAllowedFolders.first();
+        }
+        QString graphDb = arguments.value(QStringLiteral("graph_db_path")).toString().trimmed();
+        if (graphDb.isEmpty() && !wsDir.isEmpty()) {
+            const QString localDb = AiProjectSemanticGraph::defaultDbPathForProjectRoot(wsDir);
+            if (QFileInfo::exists(localDb)) {
+                graphDb = localDb;
+            } else {
+                const QString hash = QString::fromLatin1(
+                    QCryptographicHash::hash(AiProjectSemanticGraph::canonicalDocKeyForFile(wsDir).toUtf8(),
+                                             QCryptographicHash::Sha1).toHex().left(16));
+                QString baseTmp = AiHostRegistry::host() ? AiHostRegistry::host()->tempDataDir().trimmed() : QString();
+                if (baseTmp.isEmpty()) baseTmp = QDir::tempPath();
+                const QString cachedDb = QDir(QDir(baseTmp).filePath(QStringLiteral("aicore_project_graph_cache")))
+                                             .filePath(QStringLiteral("graph_%1.sqlite").arg(hash));
+                if (QFileInfo::exists(cachedDb)) graphDb = cachedDb;
+            }
+        }
+        res = AiAciRecoveryAdvisor::enrichToolResultIfNeeded(toolName, arguments, res, wsDir, graphDb);
+    }
     return res;
 }
 
@@ -5446,6 +5474,9 @@ QJsonObject AiAgentService::finalizeBackgroundTool(const AiBackgroundToolTask &t
         if (silentGuard && silentGuard->hasErrors()) {
             finalRes.insert("error", silentGuard->appendToError(finalRes.value("error").toString()));
         }
+        const QString fp = task.originalArgs.value(QStringLiteral("file_path")).toString().trimmed();
+        const QString wsDir = fp.isEmpty() ? QString() : QFileInfo(fp).absolutePath();
+        finalRes = AiAciRecoveryAdvisor::enrichToolResultIfNeeded(task.toolName, task.originalArgs, finalRes, wsDir);
         return finalRes;
     }
 

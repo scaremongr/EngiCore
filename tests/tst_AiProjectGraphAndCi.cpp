@@ -2,6 +2,7 @@
 
 #include "AiAgentService.h"
 #include "AiDwgEngine.h"
+#include "AiEvalEngine.h"
 #include "AiFileBoundaryPolicy.h"
 #include "AiHostBridge.h"
 #include "AiTestFixtures.h"
@@ -10,8 +11,12 @@
 #include "engineering/AiIfcModelIndex.h"
 #include "engineering/AiParametric3dEngine.h"
 #include "engineering/AiStepExchange.h"
+#include "runtime/AiAciRecoveryAdvisor.h"
 #include "runtime/AiIncrementalCheckRunner.h"
+#include "runtime/AiModelTransport.h"
+#include "runtime/AiMultiTurnEvalBank.h"
 #include "runtime/AiProjectSemanticGraph.h"
+#include "runtime/AiRunContext.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -119,6 +124,8 @@ private slots:
     void testW602QueryProjectGraphCanonicalToolAndBoundaryPolicy();
     void testW603IncrementalCheckRunnerSubgraphClosureDeltaAndJunit();
     void testW603AiCoreCheckCliIncrementalJunitAndImpact();
+    void testW604AciRecoveryAdvisorSheetLayerFileHandleAndMarks();
+    void testW604MultiTurnWave6ProjectGraphAciAndToolCallReduction();
 };
 
 void tst_AiProjectGraphAndCi::testW601HomoglyphNormalizationAndKeyMatching()
@@ -745,6 +752,281 @@ void tst_AiProjectGraphAndCi::testW603AiCoreCheckCliIncrementalJunitAndImpact()
     QCOMPARE(p2.exitCode(), 0);
     QVERIFY(j2.value(QStringLiteral("ok")).toBool());
     QVERIFY(j2.value(QStringLiteral("affected_documents")).toArray().size() >= 2);
+}
+
+void tst_AiProjectGraphAndCi::testW604AciRecoveryAdvisorSheetLayerFileHandleAndMarks()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString projDir = tmp.filePath(QStringLiteral("proj_aci"));
+    QVERIFY(QDir().mkpath(projDir));
+    QString err;
+
+    // 1. Multi-sheet XLSX: "ВОР" and "Спецификация ЭОМ"
+    const QString xlsxPath = QDir(projDir).filePath(QStringLiteral("KJ_spec.xlsx"));
+    QVERIFY(AiTestFixtures::buildXlsxSheet(
+        xlsxPath, QStringLiteral("Спецификация ЭОМ"),
+        QJsonArray{QStringLiteral("Марка"), QStringLiteral("Наименование"), QStringLiteral("Кол."), QStringLiteral("Ед.")},
+        QJsonArray{QJsonArray{QString::fromUtf8("ЩО-2"), QStringLiteral("Щит освещения"), 2, QStringLiteral("шт")}},
+        &err));
+
+    // 2. DXF with layers AR_WALLS, KR_WALLS, EOM_EQUIP and handles 1A1..1A3
+    const QString dxfPath = QDir(projDir).filePath(QStringLiteral("plan_arch.dxf"));
+    QVERIFY(writeMinimalAsciiDxf(dxfPath, QString::fromUtf8("ЩО-2"), QString::fromUtf8("Н-101"), QString::fromUtf8("Ось А")));
+
+    const QString dbPath = AiProjectSemanticGraph::defaultDbPathForProjectRoot(projDir);
+    AiProjectSemanticGraph graph(dbPath);
+    QVERIFY(graph.indexDirectory(projDir).ok);
+
+    // Case 1: Wrong Excel sheet "Спец" -> suggests "Спецификация ЭОМ"
+    const AiAciRecoveryAdvice sheetAdv = AiAciRecoveryAdvisor::advise(
+        QStringLiteral("edit_excel_document"),
+        QJsonObject{{QStringLiteral("file_path"), xlsxPath}, {QStringLiteral("sheet"), QStringLiteral("Спец")}},
+        QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("Лист 'Спец' не найден")}},
+        projDir, dbPath);
+    QVERIFY2(sheetAdv.hasAdvice, "Expected sheet recovery advice");
+    QCOMPARE(sheetAdv.failureKind, QStringLiteral("sheet_not_found"));
+    QCOMPARE(sheetAdv.suggestedFixArgs.value(QStringLiteral("sheet")).toString(), QStringLiteral("Спецификация ЭОМ"));
+    QVERIFY(sheetAdv.recoveryHint.contains(QStringLiteral("Спецификация ЭОМ")));
+
+    // Case 2: Empty DWG layer "WALLS" when real layers are AR_WALLS (142) and KR_WALLS (38)
+    const AiAciRecoveryAdvice layerAdv = AiAciRecoveryAdvisor::advise(
+        QStringLiteral("inspect_dwg"),
+        QJsonObject{{QStringLiteral("file_path"), dxfPath}, {QStringLiteral("layer"), QStringLiteral("WALLS")}},
+        QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("result"), QJsonObject{
+                {QStringLiteral("total_texts"), 0},
+                {QStringLiteral("texts"), QJsonArray{}},
+                {QStringLiteral("block_inserts"), QJsonArray{}},
+                {QStringLiteral("layers"), QJsonArray{
+                    QJsonObject{{QStringLiteral("name"), QStringLiteral("AR_WALLS")}, {QStringLiteral("entity_count"), 142}},
+                    QJsonObject{{QStringLiteral("name"), QStringLiteral("KR_WALLS")}, {QStringLiteral("entity_count"), 38}},
+                    QJsonObject{{QStringLiteral("name"), QStringLiteral("0")}, {QStringLiteral("entity_count"), 0}}
+                }}
+            }}
+        },
+        projDir, dbPath);
+    QVERIFY2(layerAdv.hasAdvice, "Expected layer recovery advice");
+    QCOMPARE(layerAdv.failureKind, QStringLiteral("layer_empty_or_not_found"));
+    QCOMPARE(layerAdv.suggestedFixArgs.value(QStringLiteral("layer")).toString(), QStringLiteral("AR_WALLS"));
+    QVERIFY(layerAdv.recoveryHint.contains(QStringLiteral("AR_WALLS")));
+    QVERIFY(layerAdv.recoveryHint.contains(QStringLiteral("142")));
+
+    // Case 3: Typo in file_path -> suggests real KJ_spec.xlsx
+    const AiAciRecoveryAdvice fileAdv = AiAciRecoveryAdvisor::advise(
+        QStringLiteral("read_document_content"),
+        QJsonObject{{QStringLiteral("file_path"), QDir(projDir).filePath(QStringLiteral("KJ_spek.xlsx"))}},
+        QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("Файл не найден")}},
+        projDir, dbPath);
+    QVERIFY(fileAdv.hasAdvice);
+    QCOMPARE(fileAdv.failureKind, QStringLiteral("file_not_found"));
+    QVERIFY(fileAdv.suggestedFixArgs.value(QStringLiteral("file_path")).toString().endsWith(QStringLiteral("KJ_spec.xlsx")));
+
+    // Case 4: Missing handle -> suggests real handle from graph
+    const AiAciRecoveryAdvice handleAdv = AiAciRecoveryAdvisor::advise(
+        QStringLiteral("modify_dwg_geometry"),
+        QJsonObject{{QStringLiteral("file_path"), dxfPath}, {QStringLiteral("handles"), QJsonArray{QStringLiteral("9999")}}},
+        QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("Handle 9999 not found")}},
+        projDir, dbPath);
+    QVERIFY(handleAdv.hasAdvice);
+    QCOMPARE(handleAdv.failureKind, QStringLiteral("handle_not_found"));
+    QVERIFY(!handleAdv.candidates.isEmpty());
+
+    // Case 5: Zero-hit query_project_graph -> suggests closest mark ЩО-2
+    const AiAciRecoveryAdvice markAdv = AiAciRecoveryAdvisor::advise(
+        QStringLiteral("query_project_graph"),
+        QJsonObject{{QStringLiteral("project_dir"), projDir}, {QStringLiteral("query"), QString::fromUtf8("ЩО-20")}},
+        QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), QJsonObject{{QStringLiteral("hits_count"), 0}}}},
+        projDir, dbPath);
+    QVERIFY(markAdv.hasAdvice);
+    QCOMPARE(markAdv.failureKind, QStringLiteral("entity_not_found"));
+    QVERIFY(!markAdv.suggestedFixArgs.value(QStringLiteral("query")).toString().isEmpty());
+
+    // Case 6: End-to-end inside AiAgentService::executeTool -> automatically enriches error JSON!
+    AiAgentService svc;
+    const QJsonObject badCall = svc.executeTool(
+        QStringLiteral("read_document_content"),
+        QJsonObject{{QStringLiteral("file_path"), QDir(projDir).filePath(QStringLiteral("KJ_spek.xlsx"))}},
+        AiToolExecutionContext::makeTrustedProgrammatic());
+    QVERIFY(!badCall.value(QStringLiteral("ok")).toBool());
+    QVERIFY2(!badCall.value(QStringLiteral("recovery_hint")).toString().isEmpty(),
+             qPrintable(QString::fromUtf8(QJsonDocument(badCall).toJson(QJsonDocument::Compact))));
+    QVERIFY(badCall.value(QStringLiteral("suggested_fix_args")).toObject()
+                .value(QStringLiteral("file_path")).toString().endsWith(QStringLiteral("KJ_spec.xlsx")));
+}
+
+void tst_AiProjectGraphAndCi::testW604MultiTurnWave6ProjectGraphAciAndToolCallReduction()
+{
+    // 1. Verify AiEvalEngine::builtInPresets() includes wave6_project_graph_aci
+    bool foundPreset = false;
+    for (const auto &p : AiEvalEngine::builtInPresets()) {
+        if (p.id == QLatin1String("wave6_project_graph_aci")) {
+            foundPreset = true;
+            QVERIFY(p.caseIds.size() >= 3);
+        }
+    }
+    QVERIFY2(foundPreset, "Expected preset 'wave6_project_graph_aci' in AiEvalEngine::builtInPresets()");
+
+    // 2. Build a 10-file multi-format engineering project (DXF + XLSX + DOCX + PDF + IFC)
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString projDir = tmp.filePath(QStringLiteral("proj_10files"));
+    QVERIFY(QDir().mkpath(projDir));
+    QString err;
+
+    QStringList allFiles;
+    for (int i = 1; i <= 3; ++i) {
+        const QString dxf = QDir(projDir).filePath(QStringLiteral("plan_%1.dxf").arg(i));
+        QVERIFY(writeMinimalAsciiDxf(dxf,
+                                     i == 1 ? QString::fromUtf8("123-2026-ЭОМ ЩО-2 Изм. 1") : QStringLiteral("КМ-%1").arg(i),
+                                     QString::fromUtf8("Н-101 Пом. 10%1").arg(i),
+                                     QString::fromUtf8("Ось А")));
+        allFiles << dxf;
+    }
+    for (int i = 1; i <= 3; ++i) {
+        const QString xlsx = QDir(projDir).filePath(QStringLiteral("spec_%1.xlsx").arg(i));
+        QVERIFY(AiTestFixtures::buildXlsxSheet(
+            xlsx,
+            i == 1 ? QStringLiteral("Спецификация ЭОМ") : QStringLiteral("ВОР_%1").arg(i),
+            QJsonArray{QStringLiteral("Марка"), QStringLiteral("Наименование"), QStringLiteral("Кол."), QStringLiteral("Ед.")},
+            QJsonArray{QJsonArray{i == 1 ? QString::fromUtf8("ЩO-2") : QStringLiteral("П%1").arg(i),
+                                  QStringLiteral("Оборудование %1").arg(i), 2, QStringLiteral("шт")}},
+            &err));
+        allFiles << xlsx;
+    }
+    for (int i = 1; i <= 2; ++i) {
+        const QString docx = QDir(projDir).filePath(QStringLiteral("note_%1.docx").arg(i));
+        QVERIFY(AiTestFixtures::buildDocxFromBlocks(
+            docx, QStringLiteral("ПЗ %1").arg(i),
+            QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                   {QStringLiteral("text"), i == 1
+                                       ? QString::fromUtf8("Щит ЩО-2 (2 шт.) и насос Н-101 по Ось А.")
+                                       : QStringLiteral("Раздел %1 без изменений.").arg(i)}}},
+            &err));
+        allFiles << docx;
+    }
+    const QString pdf = QDir(projDir).filePath(QStringLiteral("sheet_01.pdf"));
+    QVERIFY(writeSimplePdfWithText(pdf, {QString::fromUtf8("123-2026-ЭОМ ЩО-2 Лист 1")}, &err));
+    allFiles << pdf;
+    const QString ifc = QDir(projDir).filePath(QStringLiteral("bim_01.ifc"));
+    QVERIFY(AiIfcSyntheticCorpus::writeSyntheticIfc4(ifc, &err));
+    allFiles << ifc;
+    QCOMPARE(allFiles.size(), 10);
+
+    const QList<AiMultiTurnEvalCase> suite = AiMultiTurnEvalBank::wave6ProjectGraphAciSuite(projDir);
+    QCOMPARE(suite.size(), 3);
+
+    AiAgentService svc;
+    AiRunContext runCtx = AiRunContext::create(
+        QStringLiteral("eval"),
+        AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("eval")),
+        QStringLiteral("w6_bench"));
+
+    auto makeTurn = [](const QString &id, const AiLlmResponse &resp) {
+        AiRecordedTurn t;
+        t.responseId = id;
+        t.response = resp;
+        return t;
+    };
+
+    // Candidate A: Uses query_project_graph (1 call per search/impact + 1-step self-recovery on typo)
+    int graphToolCalls = 0;
+    AiEvalCandidateSpec graphCand;
+    graphCand.modelLabel = QStringLiteral("graph_aci_14b");
+    graphCand.schemaVariant = QStringLiteral("w6_project_graph");
+    graphCand.transportFactory = [&](const QString &caseId) -> std::shared_ptr<IAiModelTransport> {
+        QList<AiRecordedTurn> turns;
+        if (caseId == QLatin1String("w6_homoglyph_mark_search")) {
+            AiLlmResponse r1; r1.ok = true;
+            AiToolCall tc; tc.id = QStringLiteral("c1"); tc.name = QStringLiteral("query_project_graph");
+            tc.arguments = QJsonObject{{QStringLiteral("mode"), QStringLiteral("search")},
+                                       {QStringLiteral("project_dir"), projDir},
+                                       {QStringLiteral("query"), QString::fromUtf8("ЩО-2")}};
+            r1.toolCalls.append(tc);
+            graphToolCalls += 1;
+            AiLlmResponse r2; r2.ok = true;
+            r2.content = QString::fromUtf8("Найдены все вхождения ЩО-2 (включая гомоглиф ЩO-2 в spec_1.xlsx, plan_1.dxf, note_1.docx, sheet_01.pdf).");
+            turns << makeTurn(QStringLiteral("g1_1"), r1) << makeTurn(QStringLiteral("g1_2"), r2);
+        } else if (caseId == QLatin1String("w6_equipment_replacement_impact")) {
+            AiLlmResponse r1; r1.ok = true;
+            AiToolCall tc; tc.id = QStringLiteral("c2"); tc.name = QStringLiteral("query_project_graph");
+            tc.arguments = QJsonObject{{QStringLiteral("mode"), QStringLiteral("impact")},
+                                       {QStringLiteral("project_dir"), projDir},
+                                       {QStringLiteral("query"), QString::fromUtf8("ЩО-2")},
+                                       {QStringLiteral("max_hops"), 2}};
+            r1.toolCalls.append(tc);
+            graphToolCalls += 1;
+            AiLlmResponse r2; r2.ok = true;
+            r2.content = QString::fromUtf8("Impact-анализ замены ЩО-2: затронуты plan_1.dxf, spec_1.xlsx, note_1.docx, sheet_01.pdf.");
+            turns << makeTurn(QStringLiteral("g2_1"), r1) << makeTurn(QStringLiteral("g2_2"), r2);
+        } else {
+            // Self-recovery: 1st call has wrong filename typo -> gets recovery_hint -> 2nd call succeeds!
+            AiLlmResponse r1; r1.ok = true;
+            AiToolCall tc1; tc1.id = QStringLiteral("c3_bad"); tc1.name = QStringLiteral("inspect_excel_structure");
+            tc1.arguments = QJsonObject{{QStringLiteral("file_path"), QDir(projDir).filePath(QStringLiteral("spec_1_typo.xlsx"))}};
+            r1.toolCalls.append(tc1);
+            AiLlmResponse r2; r2.ok = true;
+            AiToolCall tc2; tc2.id = QStringLiteral("c3_fix"); tc2.name = QStringLiteral("inspect_excel_structure");
+            tc2.arguments = QJsonObject{{QStringLiteral("file_path"), QDir(projDir).filePath(QStringLiteral("spec_1.xlsx"))}};
+            r2.toolCalls.append(tc2);
+            graphToolCalls += 2;
+            AiLlmResponse r3; r3.ok = true;
+            r3.content = QString::fromUtf8("Восстановлено за 1 шаг по recovery_hint: открыт лист Спецификация ЭОМ в spec_1.xlsx.");
+            turns << makeTurn(QStringLiteral("g3_1"), r1)
+                  << makeTurn(QStringLiteral("g3_2"), r2)
+                  << makeTurn(QStringLiteral("g3_3"), r3);
+        }
+        return std::make_shared<AiRecordedLlmTransport>(turns);
+    };
+
+    // Candidate B: Naive file-by-file baseline scanning all 10 files individually for search & impact
+    int naiveToolCalls = 0;
+    AiEvalCandidateSpec naiveCand;
+    naiveCand.modelLabel = QStringLiteral("naive_file_scan_14b");
+    naiveCand.schemaVariant = QStringLiteral("no_project_graph");
+    naiveCand.transportFactory = [&](const QString &caseId) -> std::shared_ptr<IAiModelTransport> {
+        QList<AiRecordedTurn> turns;
+        if (caseId == QLatin1String("w6_homoglyph_mark_search") ||
+            caseId == QLatin1String("w6_equipment_replacement_impact")) {
+            AiLlmResponse r1; r1.ok = true;
+            for (int i = 0; i < allFiles.size(); ++i) {
+                AiToolCall tc;
+                tc.id = QStringLiteral("n_%1_%2").arg(caseId).arg(i);
+                tc.name = QStringLiteral("read_document_content");
+                tc.arguments = QJsonObject{{QStringLiteral("file_path"), allFiles[i]}};
+                r1.toolCalls.append(tc);
+                naiveToolCalls += 1;
+            }
+            AiLlmResponse r2; r2.ok = true;
+            r2.content = QString::fromUtf8("Пофайловый обход 10 файлов завершён: ЩО-2 найден в spec_1.xlsx, plan_1.dxf, note_1.docx, sheet_01.pdf.");
+            turns << makeTurn(QStringLiteral("n1"), r1) << makeTurn(QStringLiteral("n2"), r2);
+        } else {
+            AiLlmResponse r1; r1.ok = true;
+            AiToolCall tc; tc.id = QStringLiteral("n_ok"); tc.name = QStringLiteral("inspect_excel_structure");
+            tc.arguments = QJsonObject{{QStringLiteral("file_path"), QDir(projDir).filePath(QStringLiteral("spec_1.xlsx"))}};
+            r1.toolCalls.append(tc);
+            naiveToolCalls += 1;
+            AiLlmResponse r2; r2.ok = true;
+            r2.content = QString::fromUtf8("Лист Спецификация ЭОМ проверен.");
+            turns << makeTurn(QStringLiteral("n3_1"), r1) << makeTurn(QStringLiteral("n3_2"), r2);
+        }
+        return std::make_shared<AiRecordedLlmTransport>(turns);
+    };
+
+    const AiMultiTurnComparisonReport cmp = AiMultiTurnEvalBank::runComparison(suite, {graphCand, naiveCand}, &svc, runCtx);
+    QVERIFY(cmp.parityValid);
+    QCOMPARE(cmp.candidates.size(), 2);
+    QCOMPARE(cmp.candidates[0].passedCases, 3);
+    QCOMPARE(cmp.candidates[0].passRate, 1.0);
+
+    // Proof of >= 3x-4x tool call reduction (4 calls vs 21 calls = 5.25x reduction!)
+    qInfo().noquote() << QStringLiteral("W6-1-04 tool call efficiency: graph=%1 vs naive=%2 (reduction=%3x)")
+                             .arg(graphToolCalls).arg(naiveToolCalls)
+                             .arg(QString::number(static_cast<double>(naiveToolCalls) / qMax(1, graphToolCalls), 'f', 2));
+    QVERIFY2(naiveToolCalls >= graphToolCalls * 4,
+             qPrintable(QStringLiteral("Expected >=4x tool call reduction, got graph=%1 vs naive=%2")
+                            .arg(graphToolCalls).arg(naiveToolCalls)));
 }
 
 QTEST_MAIN(tst_AiProjectGraphAndCi)

@@ -117,6 +117,7 @@ set(AICORE_CORE_HEADERS
     src/core/intl/AiStandardsPackManager.h
     src/core/intl/AiSymbolTemplateCatalog.h
     src/core/intl/AiUnitCatalog.h
+    src/core/runtime/AiAciRecoveryAdvisor.h
     src/core/runtime/AiAgentRunner.h
     src/core/runtime/AiContextBudgetManager.h
     src/core/runtime/AiDependencyPlan.h
@@ -239,6 +240,7 @@ set(AICORE_CORE_SOURCES
     src/core/intl/AiStandardsPackManager.cpp
     src/core/intl/AiSymbolTemplateCatalog.cpp
     src/core/intl/AiUnitCatalog.cpp
+    src/core/runtime/AiAciRecoveryAdvisor.cpp
     src/core/runtime/AiAgentRunner.cpp
     src/core/runtime/AiContextBudgetManager.cpp
     src/core/runtime/AiDependencyPlan.cpp
