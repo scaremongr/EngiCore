@@ -592,30 +592,44 @@ struct OutdatedNormEntry {
     QString key;         // normalized key, e.g. "ГОСТ Р 21.1101-2013"
     QString replacement; // current active edition
     QString note;        // brief explanation
+    bool checked = false; // compared with a public source (docs/audit/RECON.md)
 };
 
-QString normalizeNormKey(QString s)
+/// "CП60.13330.2016" (Latin C, no space), "ГОСТ Р21.1101–2013" -> the usual spelling.
+QString canonicalNormCipher(QString s)
 {
-    s = s.trimmed();
-    s.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral(" "));
-    s.replace(QChar(0x2013), QChar('-'));
-    s.replace(QChar(0x2014), QChar('-'));
-    s.remove(QChar('*'));
-    s = s.toUpper();
-    // Normalize "ПОСТАНОВЛЕНИЕ ПРАВИТЕЛЬСТВА РФ № 1521" -> "ПП РФ 1521"
-    s.replace(QRegularExpression(QStringLiteral("^ПОСТАНОВЛЕНИ[ЕЯЮ]\\s+ПРАВИТЕЛЬСТВА\\s+РФ\\s*№?\\s*")),
-              QStringLiteral("ПП РФ "));
-    s.replace(QRegularExpression(QStringLiteral("^ПП\\s*РФ\\s*№\\s*")), QStringLiteral("ПП РФ "));
-    // Normalize "ФЕДЕРАЛЬНЫЙ ЗАКОН № 384-ФЗ" -> "ФЗ 384"
-    s.replace(QRegularExpression(QStringLiteral("^ФЕДЕРАЛЬН(?:ЫЙ|ОГО)\\s+ЗАКОН(?:А)?\\s*№?\\s*")),
-              QStringLiteral("ФЗ "));
-    s.replace(QRegularExpression(QStringLiteral("^ФЗ\\s*№\\s*")), QStringLiteral("ФЗ "));
-    // Normalize Russian/Latin homoglyphs in standard prefixes
-    s.replace(QStringLiteral("GOST"), QStringLiteral("ГОСТ"));
-    s.replace(QStringLiteral("SNIP"), QStringLiteral("СНИП"));
-    s.replace(QStringLiteral("СНИП"), QStringLiteral("СНИП"));
-    s.replace(QStringLiteral("ГОСТ Р "), QStringLiteral("ГОСТ Р "));
-    return s.trimmed();
+    s = s.simplified();
+    for (const char16_t dash : {u'\u2010', u'\u2011', u'\u2012', u'\u2013', u'\u2014', u'\u2212'}) s.replace(QChar(dash), QLatin1Char('-'));
+    static const QRegularExpression pp(QStringLiteral("^(?:ПП\\s*РФ|Постановлени.*Правительства).*?(\\d+)$"), QRegularExpression::CaseInsensitiveOption);
+    if (const auto m = pp.match(s); m.hasMatch()) return QStringLiteral("ПП РФ № ") + m.captured(1);
+    static const QRegularExpression fz(QStringLiteral("^(?:№\\s*)?(?:ФЗ|Федеральн.*закон\\p{L}*)?.*?(\\d+)(?:-ФЗ)?$"), QRegularExpression::CaseInsensitiveOption);
+    if (s.contains(QStringLiteral("ФЗ"), Qt::CaseInsensitive) || s.startsWith(QStringLiteral("Федеральн"), Qt::CaseInsensitive)) {
+        if (const auto m = fz.match(s); m.hasMatch()) return QStringLiteral("ФЗ № %1-ФЗ").arg(m.captured(1));
+    }
+    static const QList<QPair<QRegularExpression, QString>> prefixes = [] {
+        QList<QPair<QRegularExpression, QString>> l;
+        const auto add = [&l](const char *re, const char *name) {
+            l.append({QRegularExpression(QStringLiteral("^(?:%1)\\s*(?=\\S)").arg(QString::fromUtf8(re)), QRegularExpression::CaseInsensitiveOption), QString::fromUtf8(name) + QLatin1Char(' ')});
+        };
+        add("(?:Г[OО][CС][TТ]|GOST)\\s*(?:[PР]|R)(?=\\s|\\d)", "ГОСТ Р");
+        add("(?:Г[OО][CС][TТ]|GOST)", "ГОСТ");
+        add("[CС][HН]и?П", "СНиП");
+        add("[CС]ан\\s*Пи[HН]", "СанПиН");
+        add("[CС]П", "СП");
+        add("[HН]ПБ", "НПБ");
+        add("[BВ][CС][HН]", "ВСН");
+        return l;
+    }();
+    for (const auto &p : prefixes) {
+        const auto m = p.first.match(s);
+        if (m.hasMatch()) return p.second + s.mid(m.capturedLength());
+    }
+    return s;
+}
+
+QString normalizeNormKey(const QString &s)
+{
+    return canonicalNormCipher(s).remove(QLatin1Char('*')).toUpper().trimmed();
 }
 
 const QHash<QString, OutdatedNormEntry> &outdatedNormRegistry()
@@ -623,22 +637,24 @@ const QHash<QString, OutdatedNormEntry> &outdatedNormRegistry()
     static const QHash<QString, OutdatedNormEntry> reg = []() {
         const QList<OutdatedNormEntry> list = {
             // СПДС / ЕСКД
-            {"ГОСТ Р 21.1101-2013", "ГОСТ Р 21.101-2020", "Отменён с 01.01.2021 — основные требования к ПД и РД"},
-            {"ГОСТ Р 21.1101-2009", "ГОСТ Р 21.101-2020", "Устаревшая редакция СПДС"},
-            {"ГОСТ 21.1101-2013",   "ГОСТ Р 21.101-2020", "В РФ действует ГОСТ Р 21.101-2020"},
-            {"ГОСТ 21.101-97",      "ГОСТ Р 21.101-2020", "Отменённый стандарт СПДС"},
+            {"ГОСТ Р 21.1101-2013", "ГОСТ Р 21.101-2026", "Отменён с 01.01.2021; заменивший его ГОСТ Р 21.101-2020 действовал до 01.04.2026", true},
+            {"ГОСТ Р 21.1101-2009", "ГОСТ Р 21.101-2026", "Устаревшая редакция СПДС", true},
+            {"ГОСТ 21.1101-2013",   "ГОСТ Р 21.101-2026", "В РФ с 01.04.2026 действует ГОСТ Р 21.101-2026", true},
+            {"ГОСТ 21.101-97",      "ГОСТ Р 21.101-2026", "Отменённый стандарт СПДС", true},
+            {"ГОСТ Р 21.101-2020",  "ГОСТ Р 21.101-2026", "Заменён с 01.04.2026 — основные требования к ПД и РД", true},
             {"ГОСТ 21.110-95",      "ГОСТ 21.110-2013",   "Спецификация оборудования, изделий и материалов"},
             {"ГОСТ 21.501-93",      "ГОСТ 21.501-2018",   "Правила выполнения РД АР и КР"},
             {"ГОСТ 21.501-2011",    "ГОСТ 21.501-2018",   "Заменён на ГОСТ 21.501-2018"},
             {"ГОСТ 21.508-93",      "ГОСТ 21.508-2020",   "Правила выполнения РД генеральных планов"},
-            {"ГОСТ 21.602-2003",    "ГОСТ 21.602-2016",   "Правила выполнения РД ОВиК"},
+            {"ГОСТ 21.602-2003",    "ГОСТ 21.602-2016",   "Правила выполнения РД ОВиК", true},
             {"ГОСТ 21.601-79",      "ГОСТ 21.601-2011",   "Правила выполнения РД ВК"},
             {"ГОСТ 21.613-88",      "ГОСТ 21.613-2014",   "Правила выполнения РД силового электрооборудования"},
-            {"ГОСТ 21.608-84",      "ГОСТ 21.608-2014",   "Правила выполнения РД внутреннего электроосвещения"},
+            {"ГОСТ 21.608-84",      "ГОСТ 21.608-2021",   "Правила выполнения РД внутреннего электроосвещения", true},
+            {"ГОСТ 21.608-2014",    "ГОСТ 21.608-2021",   "Заменён с 01.01.2022", true},
             {"ГОСТ 21.204-93",      "ГОСТ 21.204-2020",   "Условные графические обозначения на генпланах"},
-            {"ГОСТ 2.105-95",       "ГОСТ 2.105-2019",    "Общие требования к текстовым документам"},
+            {"ГОСТ 2.105-95",       "ГОСТ Р 2.105-2019",  "Общие требования к текстовым документам"},
             {"ГОСТ 2.104-2006",     "ГОСТ Р 2.104-2023",  "Основные надписи ЕСКД"},
-            {"ГОСТ 2.106-96",       "ГОСТ 2.106-2019",    "Текстовые документы ЕСКД"},
+            {"ГОСТ 2.106-96",       "ГОСТ Р 2.106-2019",  "Текстовые документы ЕСКД", true},
 
             // Пожарная безопасность
             {"СП 5.13130.2009",     "СП 484.1311500.2020 / СП 485.1311500.2020 / СП 486.1311500.2020",
@@ -654,10 +670,10 @@ const QHash<QString, OutdatedNormEntry> &outdatedNormRegistry()
             {"НПБ 110-03",          "СП 486.1311500.2020", "Перечень зданий и сооружений, подлежащих защите АУПТ/АУПС"},
 
             // ОВиК, ВК, Тепловые сети
-            {"СНИП 2.04.05-91",     "СП 60.13330.2020",   "Отопление, вентиляция и кондиционирование воздуха"},
-            {"СНИП 41-01-2003",     "СП 60.13330.2020",   "Отопление, вентиляция и кондиционирование"},
-            {"СП 60.13330.2012",    "СП 60.13330.2020",   "Заменён на СП 60.13330.2020"},
-            {"СП 60.13330.2016",    "СП 60.13330.2020",   "Заменён на СП 60.13330.2020"},
+            {"СНИП 2.04.05-91",     "СП 60.13330.2020",   "Отопление, вентиляция и кондиционирование воздуха", true},
+            {"СНИП 41-01-2003",     "СП 60.13330.2020",   "Отопление, вентиляция и кондиционирование", true},
+            {"СП 60.13330.2012",    "СП 60.13330.2020",   "Заменён на СП 60.13330.2020", true},
+            {"СП 60.13330.2016",    "СП 60.13330.2020",   "Заменён на СП 60.13330.2020", true},
             {"СНИП 2.04.01-85",     "СП 30.13330.2020",   "Внутренний водопровод и канализация зданий"},
             {"СП 30.13330.2012",    "СП 30.13330.2020",   "Заменён на СП 30.13330.2020"},
             {"СП 30.13330.2016",    "СП 30.13330.2020",   "Заменён на СП 30.13330.2020"},
@@ -682,15 +698,17 @@ const QHash<QString, OutdatedNormEntry> &outdatedNormRegistry()
             {"СНИП II-7-81",        "СП 14.13330.2018",   "Строительство в сейсмических районах"},
             {"СНИП 23-02-2003",     "СП 50.13330.2024",   "Тепловая защита зданий"},
             {"СП 50.13330.2012",    "СП 50.13330.2024",   "Заменён на СП 50.13330.2024"},
-            {"СНИП 23-01-99",       "СП 131.13330.2020",  "Строительная климатология"},
-            {"СП 131.13330.2012",   "СП 131.13330.2020",  "Заменён на СП 131.13330.2020"},
-            {"СП 131.13330.2018",   "СП 131.13330.2020",  "Заменён на СП 131.13330.2020"},
+            {"СНИП 23-01-99",       "СП 131.13330.2025",  "Строительная климатология", true},
+            {"СП 131.13330.2012",   "СП 131.13330.2025",  "Заменён на СП 131.13330.2025", true},
+            {"СП 131.13330.2018",   "СП 131.13330.2025",  "Заменён на СП 131.13330.2025", true},
+            {"СП 131.13330.2020",   "СП 131.13330.2025",  "Заменён на СП 131.13330.2025 (приказ № 470/пр от 08.08.2025)", true},
             {"СНИП 23-05-95",       "СП 52.13330.2016",   "Естественное и искусственное освещение"},
             {"СП 52.13330.2011",    "СП 52.13330.2016",   "Заменён на СП 52.13330.2016"},
 
             // Архитектура, генплан, дороги, МГН, ПОС, электрика
-            {"СНИП 2.07.01-89",     "СП 42.13330.2016",   "Градостроительство"},
-            {"СП 42.13330.2011",    "СП 42.13330.2016",   "Заменён на СП 42.13330.2016"},
+            {"СНИП 2.07.01-89",     "СП 42.13330.2026",   "Градостроительство", true},
+            {"СП 42.13330.2011",    "СП 42.13330.2026",   "Заменён на СП 42.13330.2026", true},
+            {"СП 42.13330.2016",    "СП 42.13330.2026",   "Заменён с 12.07.2026", true},
             {"СНИП 2.08.01-89",     "СП 54.13330.2022",   "Жилые здания"},
             {"СНИП 31-01-2003",     "СП 54.13330.2022",   "Здания жилые многоквартирные"},
             {"СП 54.13330.2011",    "СП 54.13330.2022",   "Заменён на СП 54.13330.2022"},
@@ -2090,6 +2108,7 @@ QJsonObject AiEngineeringTools::auditNormativeReferences(const QJsonObject &args
 {
     QString text = args.value("text").toString();
     QString sourceDesc = QStringLiteral("переданный текст");
+    QStringList warnings;
 
     if (text.trimmed().isEmpty()) {
         const QString filePath = args.value("file_path").toString().trimmed();
@@ -2133,9 +2152,13 @@ QJsonObject AiEngineeringTools::auditNormativeReferences(const QJsonObject &args
                 }
             }
             text = chunks.join(QStringLiteral("\n"));
+            if (r.value("texts_truncated").toBool()) {
+                warnings << QStringLiteral("Прочитаны не все надписи чертежа (%1 из %2): ссылки в остальных не проверены.")
+                                .arg(r.value("texts").toArray().size()).arg(r.value("total_texts").toInt());
+            }
         } else {
             QJsonObject readArgs = args;
-            readArgs.insert("max_chars", 200000);
+            readArgs.insert("full_read", true);
             readArgs.insert("include_vision_for_scans", false);
             const QJsonObject docRes = AiCadOfficeEngine::readDocumentContent(readArgs);
             if (!docRes.value("ok").toBool()) {
@@ -2144,12 +2167,21 @@ QJsonObject AiEngineeringTools::auditNormativeReferences(const QJsonObject &args
             }
             const QJsonObject r = docRes.value("result").toObject();
             text = flattenReadDocumentText(r);
+            if (r.value("truncated").toBool()) warnings << QStringLiteral("Документ прочитан не полностью: ссылки в непрочитанной части не проверены.");
+            if (r.value("scanned_pages_processed").toInt() > 0) {
+                warnings << QStringLiteral("Страниц без текстового слоя: %1. Ссылки на них могли быть не найдены.").arg(r.value("scanned_pages_processed").toInt());
+            }
             sourceDesc = r.value("title").toString(QFileInfo(filePath).fileName());
         }
     }
 
+    const auto &reg = outdatedNormRegistry();
+    const QString basis = QStringLiteral("Встроенный список программы: %1 заменённых документов, состояние на декабрь 2026 г. Это не официальная база: "
+                                         "документ вне списка не считается проверенным, его действие подтвердите по официальному источнику.").arg(reg.size());
     if (text.trimmed().isEmpty()) {
         return makeOk(QJsonObject{
+            {"complete", false},
+            {"basis", basis},
             {"source", sourceDesc},
             {"total_found", 0},
             {"outdated_count", 0},
@@ -2158,24 +2190,38 @@ QJsonObject AiEngineeringTools::auditNormativeReferences(const QJsonObject &args
         });
     }
 
-    // Regex capturing RF design norms
+    // References to standards. Latin look-alike letters and a missing space are accepted; "УСП 12.3" is not "СП 12.3".
     static const QRegularExpression kNormRe(
         QStringLiteral(
-            "(?:ГОСТ\\s+(?:Р\\s+(?:ИСО\\s+|МЭК\\s+)?|ИСО\\s+|ISO\\s+|МЭК\\s+|IEC\\s+)?\\d+(?:[.\\-]\\d+)*(?:[\\-–—]\\d{2,4})?\\*?|"
-            "СП\\s+\\d+(?:\\.\\d+)+(?:\\.\\d{2,4})?|"
-            "СП\\s+\\d{2}-\\d{2,3}-\\d{2,4}|"
-            "СНиП\\s+(?:\\d{2}-\\d{2}-\\d{2,4}\\*?|\\d+\\.\\d+\\.\\d+-\\d{2,4}\\*?|II-\\d+(?:-\\d{2,4})?\\*?)|"
-            "СанПиН\\s+\\d+(?:[.\\-/]\\d+)+(?:[\\-–—]\\d{2,4})?|"
-            "НПБ\\s+\\d+[\\-–—]\\d{2,4}|"
-            "ПУЭ(?:\\s+(?:изд\\.?\\s*)?[67](?:-е)?)?|"
-            "(?:ПП\\s*РФ|Постановлени[еяю]\\s+Правительства\\s+РФ)\\s*№?\\s*\\d+|"
-            "(?:ФЗ|Федеральн(?:ый|ого)\\s+закон(?:а)?)\\s*№?\\s*\\d+(?:-ФЗ)?)"),
+            "(?<![\\p{L}\\d.])(?:"
+            "(?:Г[OО][CС][TТ]|GOST)(?:\\s*(?:[PР]|R)(?=\\s|\\d))?(?:\\s*(?:ИСО|ISO|МЭК|IEC|EN|ЕН)(?:[/\\s]+(?:МЭК|IEC|ТС|TS|ТО|TR))?)?"
+            "\\s*\\d+(?:[.\\-]\\d+)*(?:[\\-\\x{2010}-\\x{2014}]\\d{2,4})?\\*?|"
+            "[CС]П\\s*\\d{2}-\\d{2,3}-\\d{2,4}|"
+            "[CС]П\\s*\\d+(?:\\.\\d+)+(?:[\\-\\x{2010}-\\x{2014}]\\d{2,4})?|"
+            "[CС][HН]и?П\\s*(?:[IVХX]+|\\d{1,2})(?:[.\\-\\x{2010}-\\x{2014}](?:\\p{Lu}\\.?)?\\d+)+\\*?|"
+            "[CС]ан\\s*Пи[HН]\\s*\\d+(?:[.\\-/]\\d+)+(?:[\\-\\x{2010}-\\x{2014}]\\d{2,4})?|"
+            "[HН]ПБ\\s*\\d+[\\-\\x{2010}-\\x{2014}]\\d{2,4}\\*?|"
+            "ПУЭ(?:\\s*[-,]?\\s*(?:изд\\.?\\s*)?[67](?:-е)?(?!\\d))?|"
+            "(?:ПП\\s*РФ|Постановлени[еяю]\\s+Правительства\\s+(?:РФ|Российской\\s+Федерации))"
+            "(?:\\s+от\\s+\\d{1,2}(?:\\.\\d{2}\\.\\d{4}|\\s+\\p{L}+\\s+\\d{4})\\s*(?:г\\.?|года)?)?\\s*№?\\s*\\d+|"
+            "(?:ФЗ|Федеральн(?:ый|ого|ым)\\s+закон(?:а|ом)?)(?:\\s+от\\s+\\d{1,2}(?:\\.\\d{2}\\.\\d{4}|\\s+\\p{L}+\\s+\\d{4})\\s*(?:г\\.?|года)?)?\\s*№?\\s*\\d+(?:-ФЗ)?|"
+            "№?\\s*\\d{1,3}-ФЗ|"
+            "(?-i:ISO|ИСО|IEC|МЭК)(?:/(?:IEC|МЭК|TS|TR))?\\s*\\d+(?:-\\d+)*(?::\\d{4})?|"
+            "(?-i:(?:DIN\\s+)?EN(?:\\s+ISO)?|DIN)\\s*\\d+(?:-\\d+)*(?::\\d{4})?|"
+            "(?-i:ТР\\s+(?:ТС|ЕАЭС))\\s*\\d+/\\d{4}|"
+            "(?-i:[BВ][CС][HН]|РД|ТСН|МГСН|РСН|ОСТ|СТО|МДС|ВНТП|СН)\\s*\\d+(?:[.\\-/]\\d+)+(?:\\([рРpP]\\))?)"),
         QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    // "СП 60.13330.2020 «СНиП 41-01-2003 ...»", "Актуализированная редакция СНиП ...", "взамен СНиП ...": the old number is only named.
+    static const QRegularExpression kNamedOnly(
+        QStringLiteral("(?:актуализированн\\p{L}+\\s+редакци\\p{L}+|взамен|заменя\\p{L}+|заменил\\p{L}*)\\s*[«\"(]?\\s*$"),
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    static const QRegularExpression kAfterNewCode(QStringLiteral("(\\d+)\\.\\d{4,7}\\.\\d{4}\\s*([«\"(]?)\\s*$"));
 
     struct FoundRef {
         QString displayCipher;
         QString normKey;
         int count = 0;
+        int namedOnly = 0;
         QString sampleContext;
     };
     QMap<QString, FoundRef> foundMap;
@@ -2183,8 +2229,7 @@ QJsonObject AiEngineeringTools::auditNormativeReferences(const QJsonObject &args
     auto it = kNormRe.globalMatch(text);
     while (it.hasNext()) {
         const auto m = it.next();
-        QString raw = m.captured(0).trimmed();
-        raw.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral(" "));
+        const QString raw = canonicalNormCipher(m.captured(0));
         const QString key = normalizeNormKey(raw);
         if (key.size() < 4) continue;
 
@@ -2199,30 +2244,52 @@ QJsonObject AiEngineeringTools::auditNormativeReferences(const QJsonObject &args
             entry.sampleContext = ctx.trimmed();
         }
         entry.count++;
+        const QString before = text.mid(qMax(0, int(m.capturedStart()) - 60), qMin(60, int(m.capturedStart()))).section(QLatin1Char('\n'), -1);
+        const auto after = kAfterNewCode.match(before);
+        const bool inTitle = after.hasMatch() && (!after.captured(2).isEmpty() ||
+                             reg.value(key).replacement.contains(QStringLiteral("СП %1.").arg(after.captured(1))));
+        if (inTitle || kNamedOnly.match(before).hasMatch()) entry.namedOnly++;
     }
 
-    const auto &reg = outdatedNormRegistry();
+    // The newest edition of a document that the list knows, by the number without the year
+    static const QRegularExpression kYear(QStringLiteral("[.\\-]\\d{2,4}$"));
+    QHash<QString, QString> editions;
+    for (const OutdatedNormEntry &e : reg) {
+        if (!e.replacement.contains(QLatin1Char('/'))) editions.insert(normalizeNormKey(e.replacement).remove(kYear), e.replacement);
+    }
+
     QJsonArray outdatedArr;
     QJsonArray legacyWarnArr;
     QJsonArray allRefsArr;
     QStringList unknownForOnline;
+    int notVerified = 0;
 
     for (auto fit = foundMap.cbegin(); fit != foundMap.cend(); ++fit) {
         const FoundRef &fr = fit.value();
-        QString status = QStringLiteral("not_in_outdated_list");
+        QString status = QStringLiteral("unknown");
+        QString note;
+        static const QRegularExpression withoutYear(QStringLiteral("^(?:СП \\d+\\.\\d{4,7}|ГОСТ(?: Р)?[^-]*)$"));
+        const QString known = editions.value(fr.normKey);
+        const QString newest = editions.value(QString(fr.normKey).remove(kYear));
 
-        if (reg.contains(fr.normKey)) {
+        if (reg.contains(fr.normKey) && fr.namedOnly == fr.count) {
+            status = QStringLiteral("named_as_replaced"); // only in the title of the new document
+        } else if (reg.contains(fr.normKey)) {
             const OutdatedNormEntry &oe = reg.value(fr.normKey);
             status = QStringLiteral("outdated");
             outdatedArr.append(QJsonObject{
                 {"cipher", fr.displayCipher},
-                {"count", fr.count},
+                {"count", fr.count - fr.namedOnly},
                 {"status", status},
                 {"replacement", oe.replacement},
                 {"note", oe.note},
+                {"source_checked", oe.checked},
                 {"sample_context", fr.sampleContext}
             });
         } else if (fr.normKey.startsWith(QStringLiteral("СНИП ")) || fr.normKey.startsWith(QStringLiteral("НПБ "))) {
+            if (fr.namedOnly == fr.count) {
+                status = QStringLiteral("named_as_replaced");
+            } else {
             status = QStringLiteral("legacy_warning");
             legacyWarnArr.append(QJsonObject{
                 {"cipher", fr.displayCipher},
@@ -2232,7 +2299,19 @@ QJsonObject AiEngineeringTools::auditNormativeReferences(const QJsonObject &args
                 {"sample_context", fr.sampleContext}
             });
             unknownForOnline.append(fr.displayCipher);
+            }
         } else {
+            if (withoutYear.match(fr.normKey).hasMatch()) {
+                status = QStringLiteral("no_year");
+                note = known.isEmpty() ? QStringLiteral("Год редакции не указан: проверить её нельзя.")
+                                       : QStringLiteral("Год редакции не указан: проверить её нельзя. Последняя редакция в списке программы: %1.").arg(known);
+            } else if (!newest.isEmpty() && normalizeNormKey(newest) == fr.normKey) {
+                status = QStringLiteral("not_in_outdated_list");
+                note = QStringLiteral("В списке программы указан как действующая редакция; по официальному источнику не проверялся.");
+            } else {
+                note = newest.isEmpty() ? QStringLiteral("В списке программы документа нет: его действие не проверено.")
+                                        : QStringLiteral("Этой редакции в списке программы нет, в нём указана %1.").arg(newest);
+            }
             // Candidate for optional online verification (skip generic ПУЭ without edition)
             if (fr.normKey.startsWith(QStringLiteral("ГОСТ")) ||
                 fr.normKey.startsWith(QStringLiteral("СП ")) ||
@@ -2241,11 +2320,10 @@ QJsonObject AiEngineeringTools::auditNormativeReferences(const QJsonObject &args
             }
         }
 
-        allRefsArr.append(QJsonObject{
-            {"cipher", fr.displayCipher},
-            {"count", fr.count},
-            {"status", status}
-        });
+        QJsonObject ref{{"cipher", fr.displayCipher}, {"count", fr.count}, {"status", status}};
+        if (!note.isEmpty()) ref.insert("note", note);
+        allRefsArr.append(ref);
+        if (status != QLatin1String("outdated") && status != QLatin1String("named_as_replaced")) ++notVerified;
     }
 
     // Optional live online verification of unknown norms via AiWebTools
@@ -2315,11 +2393,15 @@ QJsonObject AiEngineeringTools::auditNormativeReferences(const QJsonObject &args
         {"total_found", foundMap.size()},
         {"outdated_count", outdatedArr.size()},
         {"legacy_warning_count", legacyWarnArr.size()},
+        {"not_verified_count", notVerified},
+        {"complete", warnings.isEmpty()},
+        {"basis", basis},
         {"online_checked_count", onlineChecks.size()},
         {"outdated", outdatedArr},
         {"legacy_warnings", legacyWarnArr},
         {"all_references", allRefsArr}
     };
+    if (!warnings.isEmpty()) res.insert("warnings", QJsonArray::fromStringList(warnings));
     if (!onlineChecks.isEmpty()) res.insert("online_checks", onlineChecks);
     if (!onlineNote.isEmpty()) res.insert("online_note", onlineNote);
     return makeOk(res);

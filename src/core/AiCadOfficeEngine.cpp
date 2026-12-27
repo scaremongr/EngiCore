@@ -8298,8 +8298,8 @@ QJsonObject AiCadOfficeEngine::buildGostXlsx(const QJsonObject &args)
 QJsonObject AiCadOfficeEngine::parseExpertiseRemarks(const QJsonObject &args)
 {
     QJsonObject readArgs = args;
-    if (!readArgs.contains("max_chars")) readArgs.insert("max_chars", 50000);
-    if (!readArgs.contains("max_pages")) readArgs.insert("max_pages", 20);
+    // A remark past a reading limit would be lost silently, so the whole document is read.
+    if (!readArgs.contains("max_chars")) readArgs.insert("full_read", true);
     if (!readArgs.contains("include_vision_for_scans")) readArgs.insert("include_vision_for_scans", false);
 
     const QJsonObject docRes = readDocumentContent(readArgs);
@@ -8309,6 +8309,8 @@ QJsonObject AiCadOfficeEngine::parseExpertiseRemarks(const QJsonObject &args)
 
     const QJsonObject r = docRes.value("result").toObject();
     const int maxRemarks = qBound(1, args.value("max_remarks").toInt(150), 300);
+    const int firstRemark = qMax(1, args.value("first_remark").toInt(1));
+    QStringList warnings;
 
     static const QRegularExpression kNormRe(
         R"((?:СП|ГОСТ|СНиП|ПУЭ|ПП\s*РФ|ФЗ|СанПиН|НПБ|РД|ТСН)\s*(?:Р\s*)?\d[\d\.\-/:]*(?:\s*(?:п\.|пункт|разд\.|табл\.)\s*[\d\.]+)?)",
@@ -8319,7 +8321,7 @@ QJsonObject AiCadOfficeEngine::parseExpertiseRemarks(const QJsonObject &args)
     auto extractNorms = [&](const QString &txt) -> QString {
         QStringList found;
         auto it = kNormRe.globalMatch(txt);
-        while (it.hasNext() && found.size() < 4) {
+        while (it.hasNext() && found.size() < 20) {
             const QString s = it.next().captured(0).simplified();
             if (!found.contains(s, Qt::CaseInsensitive)) found.append(s);
         }
@@ -8334,76 +8336,144 @@ QJsonObject AiCadOfficeEngine::parseExpertiseRemarks(const QJsonObject &args)
     QJsonArray remarks;
     QString parseMode;
 
-    // Strategy 1: Parse structured tables from Word (.docx) or Excel (.xlsx)
-    auto parseTableRows = [&](const QJsonArray &rowsArr) {
-        if (rowsArr.size() < 2) return;
-        int hdrRow = -1;
-        int colNum = -1, colSec = -1, colText = -1, colNorm = -1, colResp = -1;
-
-        for (int rIdx = 0; rIdx < qMin(5, rowsArr.size()); ++rIdx) {
+    // Strategy 1: Parse structured tables from Word (.docx), Excel (.xlsx) or PDF
+    struct RemarkColumns { int num = -1, sec = -1, text = -1, norm = -1, resp = -1, width = 0; };
+    RemarkColumns openTable;      // columns of the last table of remarks: a part on the next page has no header
+    QString currentSection;
+    QStringList rowsWithoutText;
+    int withoutNumber = 0;
+    static const QRegularExpression kHasDigit(QStringLiteral("\\d"));
+    static const QRegularExpression kSheetPart(QStringLiteral("[,;]?\\s*(?:лист|л\\.).*$"), QRegularExpression::CaseInsensitiveOption);
+    auto parseTableRows = [&](const QJsonArray &rowsArr, bool linesAreRows) {
+        RemarkColumns cols;
+        int firstRow = 0;
+        for (int rIdx = 0; rIdx < qMin(5, int(rowsArr.size())) && cols.text < 0; ++rIdx) {
             const QJsonArray row = rowsArr[rIdx].toArray();
-            int cNum = -1, cSec = -1, cText = -1, cNorm = -1, cResp = -1;
+            RemarkColumns found;
             for (int c = 0; c < row.size(); ++c) {
                 const QString h = row[c].toString().toLower().simplified();
-                if (h.isEmpty()) continue;
-                if (cNum < 0 && (h == "№" || h.contains("п/п") || h.contains("номер"))) cNum = c;
-                else if (cSec < 0 && (h.contains("раздел") || h.contains("том") || h.contains("шифр") || h.contains("марка") || h.contains("лист"))) cSec = c;
-                else if (cNorm < 0 && (h.contains("норм") || h.contains("основан") || h.contains("пункт") || h.contains("ссылк"))) cNorm = c;
-                else if (cResp < 0 && (h.contains("ответ") || h.contains("устранен") || h.contains("принят") || h.contains("мероприят"))) cResp = c;
-                else if (cText < 0 && (h.contains("замечан") || h.contains("содержан") || h.contains("суть") || h.contains("текст") || h.contains("вопрос") || h.contains("описан"))) cText = c;
+                // "Замечание 19: ..." is a remark, not the heading of a column.
+                if (h.isEmpty() || h.size() > 80 || h.contains(kHasDigit)) continue;
+                const bool numberHeading = h == QLatin1String("№") || h.contains(QStringLiteral("п/п")) || h.contains(QStringLiteral("номер")) ||
+                                           (h.startsWith(QStringLiteral("№")) && h.contains(QStringLiteral("замечан")));
+                if (h.startsWith(QStringLiteral("дата")) || h.startsWith(QStringLiteral("срок")) || h.startsWith(QStringLiteral("статус"))) continue;
+                if (found.num < 0 && numberHeading) found.num = c;
+                else if (found.sec < 0 && (h.contains("раздел") || h.contains("том") || h.contains("шифр") || h.contains("марка") || h.contains("лист"))) found.sec = c;
+                else if (found.norm < 0 && (h.contains("норм") || h.contains("основан") || h.contains("пункт") || h.contains("ссылк"))) found.norm = c;
+                else if (found.resp < 0 && (h.contains("ответ") || h.contains("устранен") || h.contains("принят") || h.contains("мероприят"))) found.resp = c;
+                else if (found.text < 0 && (h.contains("замечан") || h.contains("содержан") || h.contains("суть") || h.contains("текст") || h.contains("вопрос") || h.contains("comment") || h.contains("remark"))) found.text = c;
             }
-            if (cText >= 0) {
-                hdrRow = rIdx;
-                colNum = cNum; colSec = cSec; colText = cText; colNorm = cNorm; colResp = cResp;
-                break;
+            if (found.text >= 0) {
+                cols = found;
+                cols.width = int(row.size());
+                firstRow = rIdx + 1;
+                currentSection.clear();
             }
         }
-        if (hdrRow < 0 || colText < 0) return;
+        if (cols.text < 0) {
+            if (openTable.text < 0 || rowsArr.isEmpty() || rowsArr.first().toArray().size() != openTable.width) return;
+            cols = openTable;
+        }
+        openTable = cols;
 
-        QString currentSection;
-        for (int rIdx = hdrRow + 1; rIdx < rowsArr.size() && remarks.size() < maxRemarks; ++rIdx) {
+        for (int rIdx = firstRow; rIdx < rowsArr.size(); ++rIdx) {
             const QJsonArray row = rowsArr[rIdx].toArray();
             auto cellAt = [&](int idx) -> QString {
                 return (idx >= 0 && idx < row.size()) ? row[idx].toString().simplified() : QString();
             };
-            const QString txt = cellAt(colText);
-            const QString num = cellAt(colNum);
-            const QString sec = cellAt(colSec);
-            if (!sec.isEmpty()) currentSection = sec;
+            int filled = 0, columnNumbers = 0;
+            for (int c = 0; c < row.size(); ++c) {
+                const QString v = cellAt(c);
+                filled += !v.isEmpty();
+                columnNumbers += v == QString::number(c + 1);
+            }
+            if (filled == 0 || (filled > 1 && columnNumbers == filled)) continue; // empty row, or "1 2 3 4" under the header
 
-            // Detect section subheader rows spanning the table
-            if (txt.isEmpty() && !sec.isEmpty()) continue;
-            if (txt.size() < 8) continue;
+            const QString txt = cellAt(cols.text);
+            const QString num = cellAt(cols.num);
+            const QString sec = cellAt(cols.sec);
+            // A heading of a section over the remarks: one cell, or one text repeated over merged cells
+            bool heading = filled == 1 && (txt.isEmpty() || cols.num >= 0) && num.isEmpty() == false && num.contains(QRegularExpression(QStringLiteral("\\p{L}{2}")));
+            if (filled > 1 && row.size() > 1) {
+                bool same = true;
+                for (int c = 1; c < row.size(); ++c) same = same && cellAt(c) == cellAt(0);
+                heading = heading || same;
+            }
+            if (heading || (filled == 1 && !sec.isEmpty())) {
+                currentSection = heading ? cellAt(0).isEmpty() ? num : cellAt(0) : sec;
+                continue;
+            }
+            if (txt.isEmpty()) {
+                rowsWithoutText << (num.isEmpty() ? QStringLiteral("строка %1").arg(rIdx + 1) : num);
+                continue;
+            }
+            if (linesAreRows && num.isEmpty() && cols.num >= 0 && !remarks.isEmpty() && rIdx > 0) { // the next printed line of the same cell
+                QJsonObject last = remarks.last().toObject();
+                last.insert("text", last.value("text").toString() + QLatin1Char(' ') + txt);
+                if (cellAt(cols.norm).isEmpty()) last.insert("norm_ref", extractNorms(last.value("text").toString()));
+                const QString more = cellAt(cols.resp);
+                if (!more.isEmpty()) last.insert("existing_response", (last.value("existing_response").toString() + QLatin1Char(' ') + more).trimmed());
+                remarks.replace(remarks.size() - 1, last);
+                continue;
+            }
 
-            const QString norm = !cellAt(colNorm).isEmpty() ? cellAt(colNorm) : extractNorms(txt);
-            const QString secHint = !sec.isEmpty() ? sec : (!currentSection.isEmpty() ? currentSection : extractSectionHint(txt));
-            remarks.append(QJsonObject{
+            QJsonObject item{
                 {"index", remarks.size() + 1},
-                {"remark_num", num.isEmpty() ? QString::number(remarks.size() + 1) : num},
-                {"section_hint", secHint},
-                {"norm_ref", norm},
+                {"remark_num", !num.isEmpty() ? num : cols.num < 0 ? QString::number(remarks.size() + 1) : QStringLiteral("б/н")},
+                {"norm_ref", !cellAt(cols.norm).isEmpty() ? cellAt(cols.norm) : extractNorms(txt)},
                 {"text", txt},
-                {"existing_response", cellAt(colResp)}
-            });
+                {"existing_response", cellAt(cols.resp)}
+            };
+            if (num.isEmpty() && cols.num >= 0) ++withoutNumber;
+            if (!sec.isEmpty()) {
+                currentSection = sec;
+                item.insert("section_hint", sec);
+            } else if (!currentSection.isEmpty()) {
+                // The section goes on from above, the sheet belongs to the remark it was written for.
+                item.insert("section_hint", QString(currentSection).remove(kSheetPart).trimmed());
+                item.insert("section_inherited", true);
+            } else {
+                item.insert("section_hint", extractSectionHint(txt));
+            }
+            remarks.append(item);
         }
     };
 
+    const QString remarksFile = args.value("file_path").toString().trimmed();
     if (r.contains("tables")) {
-        for (const QJsonValue &tv : r.value("tables").toArray()) {
-            parseTableRows(tv.toArray());
-        }
+        for (const QJsonValue &tv : r.value("tables").toArray()) parseTableRows(tv.toArray(), false);
         if (!remarks.isEmpty()) parseMode = QStringLiteral("docx_table");
-    }
-    if (remarks.isEmpty() && r.contains("sheets")) {
+    } else if (r.contains("sheets")) {
         for (const QJsonValue &sv : r.value("sheets").toArray()) {
-            parseTableRows(sv.toObject().value("rows").toArray());
+            openTable = RemarkColumns();
+            parseTableRows(sv.toObject().value("rows").toArray(), false);
         }
         if (!remarks.isEmpty()) parseMode = QStringLiteral("xlsx_table");
+    } else if (r.value("format").toString() == QLatin1String("pdf") && QFileInfo::exists(remarksFile)) {
+        AiPdfReadRequest pdfReq;
+        pdfReq.filePath = remarksFile;
+        pdfReq.enableOcr = false;
+        AiPdfReadResult pdf;
+        if (AiPdfDocumentReader::readPdf(pdfReq, pdf)) {
+            for (const AiPdfPageContent &page : std::as_const(pdf.pages)) {
+                for (const QJsonValue &tv : page.structuredTables) parseTableRows(tv.toObject().value("rows").toArray(), true);
+            }
+        }
+        if (!remarks.isEmpty()) parseMode = QStringLiteral("pdf_table");
     }
 
     // Collect full raw text for Strategy 2 (numbered paragraphs from PDF / DOC / DOCX / TXT)
     QStringList allLines;
-    if (r.contains("paragraphs")) {
+    if (r.contains("ordered_blocks")) { // with the automatic numbers of Word lists
+        for (const QJsonValue &bv : r.value("ordered_blocks").toArray()) {
+            const QJsonObject blk = bv.toObject();
+            if (blk.value("type").toString() != QLatin1String("paragraph")) continue;
+            const QString number = blk.value("number").toString();
+            QStringList lines = blk.value("text").toString().split('\n');
+            if (!number.isEmpty()) lines.first().prepend(number + QLatin1Char(' '));
+            allLines += lines;
+        }
+    } else if (r.contains("paragraphs")) {
         for (const QJsonValue &pv : r.value("paragraphs").toArray()) {
             allLines.append(pv.toString());
         }
@@ -8416,23 +8486,27 @@ QJsonObject AiCadOfficeEngine::parseExpertiseRemarks(const QJsonObject &args)
         for (const QString &ln : r.value("text").toString().split('\n')) allLines.append(ln);
     }
 
-    if (remarks.isEmpty() && !allLines.isEmpty()) {
+    const QJsonArray tableRemarks = remarks;
+    if (!allLines.isEmpty()) {
+        remarks = QJsonArray();
         static const QRegularExpression kSecHeaderRe(
             R"(^(?:Раздел|Том|Подраздел|Часть)\s+[\d\.]+.*$)",
             QRegularExpression::CaseInsensitiveOption);
         static const QRegularExpression kItemStartRe(
-            R"(^\s*(?:(?:Замечание|Пункт|П\.)\s*№?\s*)?(\d+(?:\.\d+){0,2})\s*[\.\):—–\-]\s+(.+)$)",
+            R"(^\s*(?:(?:Замечание|Пункт|П\.)\s*№?\s*)?(\d+(?:\.\d+){0,3})(?:\s*([\.\):])\s*(?=\D)|\s*([—–\-])\s+|\s+(?=\p{Lu}))(.+)$)",
             QRegularExpression::CaseInsensitiveOption);
+        static const QRegularExpression kUpperStart(QStringLiteral("^\\p{Lu}"));
+        static const QRegularExpression kDate(QStringLiteral("^\\d{1,2}\\.\\d{2}\\.\\d{4}$"));
 
-        QString currentSection;
+        currentSection.clear();
+        bool curBracket = false; // the current remark is numbered as "1)"
         QString curNum;
         QString curText;
 
         auto flushItem = [&]() {
             const QString cleaned = curText.simplified();
-            if (!curNum.isEmpty() && cleaned.size() >= 12 && remarks.size() < maxRemarks) {
-                QString secHint = extractSectionHint(cleaned);
-                if (secHint.isEmpty()) secHint = currentSection;
+            if (!curNum.isEmpty() && !cleaned.isEmpty()) {
+                const QString secHint = currentSection.isEmpty() ? extractSectionHint(cleaned) : currentSection;
                 remarks.append(QJsonObject{
                     {"index", remarks.size() + 1},
                     {"remark_num", curNum},
@@ -8459,12 +8533,16 @@ QJsonObject AiCadOfficeEngine::parseExpertiseRemarks(const QJsonObject &args)
             const auto m = kItemStartRe.match(line);
             if (m.hasMatch()) {
                 const QString candNum = m.captured(1);
-                const QString candBody = m.captured(2).trimmed();
-                // Avoid splitting on dates like "12.05.2026 ..." or lone numbers
-                if (!candBody.isEmpty() && candNum.size() <= 8) {
+                const QString mark = m.captured(2) + m.captured(3), candBody = m.captured(4).trimmed();
+                const int top = candNum.section(QLatin1Char('.'), 0, 0).toInt(), lastTop = curNum.section(QLatin1Char('.'), 0, 0).toInt();
+                // "2 Не указана ...": a number without a dot must go on from the last one, or it is a piece of the text.
+                const bool goesOn = kUpperStart.match(candBody).hasMatch() && (curNum.isEmpty() || top == lastTop + 1 || (top == lastTop && candNum != curNum));
+                const bool nested = mark == QLatin1String(")") && !curNum.isEmpty() && !curBracket; // "1) 2)" inside a remark
+                if (!candBody.isEmpty() && !kDate.match(candNum).hasMatch() && !nested && (!mark.isEmpty() ? candNum.size() <= 11 : goesOn)) {
                     flushItem();
                     curNum = candNum;
                     curText = candBody;
+                    curBracket = mark == QLatin1String(")");
                     continue;
                 }
             }
@@ -8474,8 +8552,45 @@ QJsonObject AiCadOfficeEngine::parseExpertiseRemarks(const QJsonObject &args)
             }
         }
         flushItem();
-        if (!remarks.isEmpty()) parseMode = QStringLiteral("numbered_text");
+        if (!tableRemarks.isEmpty()) {
+            if (remarks.size() > (parseMode == QLatin1String("pdf_table") ? tableRemarks.size() : 0)) { // the text of a PDF repeats its tables
+                warnings << QStringLiteral("Замечания взяты из таблицы. Кроме неё в тексте есть нумерованные абзацы (%1): в список они не вошли, проверьте raw_text_preview.").arg(remarks.size());
+            }
+            remarks = tableRemarks;
+        } else if (!remarks.isEmpty()) {
+            parseMode = QStringLiteral("numbered_text");
+        }
     }
+
+    const int totalFound = int(remarks.size());
+    QHash<QString, int> numberUse;
+    QStringList repeated;
+    for (const QJsonValue &rv : std::as_const(remarks)) {
+        const QString n = rv.toObject().value("remark_num").toString();
+        if (++numberUse[n] == 2 && n != QStringLiteral("б/н")) repeated << n;
+    }
+    if (firstRemark > 1 || totalFound > maxRemarks) {
+        QJsonArray part;
+        for (int k = firstRemark - 1; k < totalFound && part.size() < maxRemarks; ++k) part.append(remarks.at(k));
+        remarks = part;
+    }
+    const bool cut = remarks.size() < totalFound;
+    const bool notWhole = r.value("truncated").toBool(false);
+    if (cut) {
+        warnings << QStringLiteral("Найдено замечаний: %1, выдано %2, начиная с %3-го. Остальные получите повторным вызовом с first_remark.").arg(totalFound).arg(remarks.size()).arg(firstRemark);
+    }
+    if (notWhole) warnings << QStringLiteral("Документ прочитан не полностью: замечания из непрочитанной части в список не вошли.");
+    if (totalFound == 0) {
+        warnings << (allLines.join(QString()).trimmed().isEmpty()
+            ? QStringLiteral("В документе нет читаемого текста (вероятно, скан): замечания не извлечены. Это не означает, что замечаний нет.")
+            : QStringLiteral("Нумерованные замечания или таблица замечаний не распознаны. Это не означает, что замечаний нет: проверьте raw_text_preview."));
+    }
+    if (r.value("scanned_pages_processed").toInt() > 0 && totalFound > 0) {
+        warnings << QStringLiteral("В документе есть страницы без текстового слоя (%1): замечания с них могли не войти в список или распознаны неточно.").arg(r.value("scanned_pages_processed").toInt());
+    }
+    if (!rowsWithoutText.isEmpty()) warnings << QStringLiteral("Строки таблицы без текста замечания пропущены: %1.").arg(rowsWithoutText.join(QStringLiteral(", ")));
+    if (withoutNumber > 0) warnings << QStringLiteral("Замечаний без номера: %1, они отмечены «б/н».").arg(withoutNumber);
+    if (!repeated.isEmpty()) warnings << QStringLiteral("Номера повторяются: %1. Различайте замечания по полю index и разделу.").arg(repeated.join(QStringLiteral(", ")));
 
     QString rawPreview = allLines.join(QStringLiteral("\n"));
     if (rawPreview.size() > 14000) rawPreview = rawPreview.left(14000) + QStringLiteral("\n...[обрезано]");
@@ -8486,10 +8601,12 @@ QJsonObject AiCadOfficeEngine::parseExpertiseRemarks(const QJsonObject &args)
         {"format", r.value("format").toString()},
         {"parse_mode", parseMode.isEmpty() ? QStringLiteral("raw_text_only") : parseMode},
         {"remarks_count", remarks.size()},
+        {"total_remarks_found", totalFound},
         {"remarks", remarks},
         {"raw_text_preview", rawPreview},
-        {"truncated", r.value("truncated").toBool(false)}
+        {"truncated", notWhole || cut}
     };
+    if (!warnings.isEmpty()) out.insert("warnings", QJsonArray::fromStringList(warnings));
     if (r.contains("total_pages")) out.insert("total_pages", r.value("total_pages"));
     if (r.contains("is_scanned")) out.insert("is_scanned", r.value("is_scanned"));
     return makeOk(out);
@@ -8626,7 +8743,8 @@ QJsonObject AiCadOfficeEngine::buildExpertiseResponseDocx(const QJsonObject &arg
 
     // Data rows (and mirror for optional XLSX export)
     QJsonArray xlsxRows;
-    QStringList unanswered, withoutRemark;
+    QStringList unanswered, withoutRemark, repeatedNumbers, sectionFromAbove;
+    QHash<QString, int> numberUse;
     int idx = 0;
     for (const QJsonValue &rv : remarks) {
         ++idx;
@@ -8636,13 +8754,19 @@ QJsonObject AiCadOfficeEngine::buildExpertiseResponseDocx(const QJsonObject &arg
             : (!ro.value("num").toVariant().toString().trimmed().isEmpty()
                    ? ro.value("num").toVariant().toString().trimmed()
                    : QString::number(idx));
-        const QString sec = ro.value("section").toString().trimmed();
-        QString remText = ro.value("remark_text").toString().trimmed();
+        // Rows of parse_expertise_remarks are accepted as they are. A section taken from the row above is not printed as a fact.
+        QString sec = ro.value("section").toString().trimmed();
+        if (sec.isEmpty() && !ro.value("section_hint").toString().trimmed().isEmpty()) {
+            if (ro.value("section_inherited").toBool()) sectionFromAbove.append(num);
+            else sec = ro.value("section_hint").toString().trimmed();
+        }
+        if (++numberUse[num] == 2 && num != QStringLiteral("б/н")) repeatedNumbers.append(num);
+        QString remText = ro.value("remark_text").toString(ro.value("text").toString()).trimmed();
         const QString normRef = ro.value("norm_ref").toString().trimmed();
         if (!normRef.isEmpty() && !remText.contains(normRef, Qt::CaseInsensitive)) {
             remText += QStringLiteral("\n(Основание: %1)").arg(normRef);
         }
-        const QString respText = ro.value("response_text").toString().trimmed();
+        const QString respText = ro.value("response_text").toString(ro.value("existing_response").toString()).trimmed();
         const QString changed = ro.value("changed_sheets").toString().trimmed();
         const QString exec = ro.value("executor").toString().trimmed();
         const QString st = ro.value("status").toString().trimmed();
@@ -8722,12 +8846,18 @@ QJsonObject AiCadOfficeEngine::buildExpertiseResponseDocx(const QJsonObject &arg
     if (!withoutRemark.isEmpty()) {
         notes.append(QStringLiteral("Нет текста замечания для ответов: %1.").arg(withoutRemark.join(QStringLiteral(", "))));
     }
+    if (!repeatedNumbers.isEmpty()) {
+        notes.append(QStringLiteral("Номера замечаний повторяются: %1. В таблицу внесены все строки.").arg(repeatedNumbers.join(QStringLiteral(", "))));
+    }
+    if (!sectionFromAbove.isEmpty()) {
+        notes.append(QStringLiteral("Раздел не указан в самом замечании, ячейка оставлена пустой: %1.").arg(sectionFromAbove.join(QStringLiteral(", "))));
+    }
     if (!notes.isEmpty()) res.insert("warnings", notes);
     int emptyRemarks = 0;
     for (const QJsonValue &rv : remarks) {
         const QJsonObject ro = rv.toObject();
-        if (ro.value("remark_text").toString().trimmed().isEmpty() &&
-            ro.value("response_text").toString().trimmed().isEmpty()) {
+        if (ro.value("remark_text").toString(ro.value("text").toString()).trimmed().isEmpty() &&
+            ro.value("response_text").toString(ro.value("existing_response").toString()).trimmed().isEmpty()) {
             ++emptyRemarks;
         }
     }
@@ -8743,7 +8873,9 @@ QJsonObject AiCadOfficeEngine::buildExpertiseResponseDocx(const QJsonObject &arg
         if (xlsxPath.endsWith(QStringLiteral(".docx"), Qt::CaseInsensitive)) {
             xlsxPath.chop(5);
         }
+        const QString base = xlsxPath;
         xlsxPath += QStringLiteral(".xlsx");
+        for (int n = 2; QFileInfo::exists(xlsxPath); ++n) xlsxPath = QStringLiteral("%1_%2.xlsx").arg(base).arg(n); // not named by the user: nothing is replaced
         const QJsonObject xRes = buildGostXlsx(QJsonObject{
             {"sheet_name", QStringLiteral("Ответы на замечания")},
             {"title", title},

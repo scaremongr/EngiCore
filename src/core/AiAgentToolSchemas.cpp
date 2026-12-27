@@ -983,7 +983,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"plot_id", propInt("Host document ID of the remarks file (or pass file_path).")},
             {"file_path", propString("Local path to the remarks file (e.g. dragged into chat).")},
             {"project_id", propInt("Project ID (auto-detected from plot_id if omitted) for loading volumes & engineers.")},
-            {"max_remarks", propInt("Maximum remarks to extract (default 150, max 300).")}
+            {"max_remarks", propInt("Maximum remarks to return (default 150, max 300). The result gives total_remarks_found and a warning when more were found.")},
+            {"first_remark", propInt("Ordinal number of the first remark to return (default 1); use it to read a long list in parts.")}
         }));
 
     tools.append(makeToolDef(
