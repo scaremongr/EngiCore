@@ -1290,6 +1290,15 @@ bool AiChatSessionPane::confirmToolCall(const QString &toolName, const QJsonObje
         if (v.size() > 600) v = v.left(600) + QStringLiteral(" …");
         lines << QStringLiteral("%1: %2").arg(it.key(), v);
     }
+    QString warning = why;
+    QList<AiFileBoundaryPathEntry> reads, writes;
+    AiFileBoundaryPolicy::extractToolPaths(toolName, args, reads, writes);
+    for (const AiFileBoundaryPathEntry &w : std::as_const(writes)) {
+        const QString file = resolveLocalToolFilePath(w.rawPath);
+        if (!QFileInfo(file).isFile()) continue;
+        if (!warning.isEmpty()) warning += QLatin1Char('\n');
+        warning += tr("Будет заменён существующий файл: %1").arg(QDir::toNativeSeparators(file));
+    }
     const QString target = formatToolTarget(toolName, args, QJsonObject());
     const QPointer<AiChatSessionPane> alive(this);
     QPointer<QMessageBox> box = new QMessageBox(
@@ -1299,7 +1308,7 @@ bool AiChatSessionPane::confirmToolCall(const QString &toolName, const QJsonObje
         QMessageBox::Yes | QMessageBox::No, this);
     box->setTextFormat(Qt::PlainText);
     box->setDefaultButton(QMessageBox::No);
-    box->setInformativeText((why.isEmpty() ? QString() : why + QStringLiteral("\n\n")) +
+    box->setInformativeText((warning.isEmpty() ? QString() : warning + QStringLiteral("\n\n")) +
                             lines.join(QLatin1Char('\n')).left(2400));
     box->setDetailedText(QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Indented)));
     const bool yes = box->exec() == QMessageBox::Yes;
@@ -1332,10 +1341,16 @@ void AiChatSessionPane::trackPrivacyContext(const QString &toolName, const QJson
 
 void AiChatSessionPane::recordTouchedLocalToolPathsAfterWrite(const QString &toolName,
                                                               const QJsonObject &args,
-                                                              const QJsonObject &result)
+                                                              const QJsonObject &result,
+                                                              bool ok)
 {
     if (mExecutionMode == AiExecutionMode::PlanStaging || !mService ||
         mService->isReadOnlyToolCall(toolName, args)) {
+        return;
+    }
+    if (!ok) {
+        // A failed tool may have written part of its files; a refused one has written nothing.
+        mLastTurnFileJournal.recordToolFinished(toolName);
         return;
     }
     const QJsonObject rSub = result.value(QStringLiteral("result")).isObject()
@@ -1355,6 +1370,7 @@ void AiChatSessionPane::recordTouchedLocalToolPathsAfterWrite(const QString &too
         const QString resolved = resolveLocalToolFilePath(e.rawPath);
         if (!resolved.isEmpty()) mLastTurnFileJournal.recordTouchedPath(resolved, toolName);
     }
+    mLastTurnFileJournal.recordToolFinished(toolName);
 }
 
 void AiChatSessionPane::finalizeTurnDeliveryFeedback(bool emptyAnswerWithoutLedger, bool runnerActive)
@@ -1591,6 +1607,15 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     !selfGuard->mAttachedLocalFolders.isEmpty() &&
                     !isExplicitHostOrSpecialPlanTool &&
                     selfGuard->mWorkspaceOverlay.isLocalFileWriteTool(toolName, normArgs);
+                // handleToolInPlanMode() asks about AutoCAD scripts itself.
+                if (AiToolAccessPolicy::runsArbitraryCode(toolName, normArgs) &&
+                    (isLocalOverlayWrite || toolName != QLatin1String("run_autocad_script")) &&
+                    selfGuard->mService->evaluateToolAccess(toolName, normArgs, rc.accessContext).allowed &&
+                    !selfGuard->confirmToolCall(toolName, normArgs, scriptWarning(toolName))) {
+                    out.handled = true;
+                    out.syntheticResult = declinedToolResult();
+                    return out;
+                }
                 if (isLocalOverlayWrite) {
                     return out;
                 }
@@ -1611,10 +1636,12 @@ void AiChatSessionPane::sendChatCompletionRequest()
                                                 const AiRunContext &rc) -> AiToolInterceptOutcome {
                 AiToolInterceptOutcome out; // pass-through (handled=false)
                 if (!selfGuard) return out;
-                if (selfGuard->mExecutionMode == AiExecutionMode::AskBeforeWrite &&
+                const bool runsCode = AiToolAccessPolicy::runsArbitraryCode(toolName, normArgs);
+                if ((selfGuard->mExecutionMode == AiExecutionMode::AskBeforeWrite || runsCode) &&
                     !selfGuard->mService->isReadOnlyToolCall(toolName, normArgs) &&
                     selfGuard->mService->evaluateToolAccess(toolName, normArgs, rc.accessContext).allowed) {
-                    const bool approved = selfGuard->confirmToolCall(toolName, normArgs);
+                    const bool approved = selfGuard->confirmToolCall(
+                        toolName, normArgs, runsCode ? scriptWarning(toolName) : QString());
                     if (!approved) {
                         out.handled = true;
                         out.syntheticResult = declinedToolResult();
@@ -1628,9 +1655,8 @@ void AiChatSessionPane::sendChatCompletionRequest()
         rDeps.delegatedToolObserver = [selfGuard](const QString &toolName, const QJsonObject &args, const QJsonObject &res) {
             if (!selfGuard) return;
             selfGuard->trackPrivacyContext(toolName, args, res);
-            if (res.value(QStringLiteral("ok")).toBool(false)) {
-                selfGuard->recordTouchedLocalToolPathsAfterWrite(toolName, args, res);
-            }
+            selfGuard->recordTouchedLocalToolPathsAfterWrite(toolName, args, res,
+                                                             res.value(QStringLiteral("ok")).toBool(false));
         };
 
         mActiveCoreRunner = std::make_shared<AiAgentRunner>(runCtx, rCfg, rDeps);
@@ -1840,8 +1866,8 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     logEntry.resultPretty = QString::fromUtf8(QJsonDocument(prettyPayload).toJson(QJsonDocument::Indented));
                     logEntry.ok = tOk;
                     logEntry.shortError = shortErr;
+                    selfGuard->recordTouchedLocalToolPathsAfterWrite(tName, tArgs, tRes, tOk);
                     if (tOk) {
-                        selfGuard->recordTouchedLocalToolPathsAfterWrite(tName, tArgs, tRes);
                         extractToolVisualsAndFiles(tName, tRes, tVisionImages, selfGuard->sessionMediaDir(),
                                                    logEntry.images, logEntry.files);
                     }
@@ -2837,7 +2863,7 @@ void AiChatSessionPane::runNextPendingToolCall()
                 finishSingleToolCall(tc, prepErrEnv, false, false);
                 return;
             }
-            if (!confirmToolCall(tc.name, accessDec.normalizedArgs, autocadScriptWarning())) {
+            if (!confirmToolCall(tc.name, accessDec.normalizedArgs, scriptWarning(tc.name))) {
                 finishSingleToolCall(tc, declinedToolResult(), false, false);
                 return;
             }
@@ -2845,6 +2871,11 @@ void AiChatSessionPane::runNextPendingToolCall()
                 mWorkspaceOverlay.rewriteReadArgs(tc.name, localArgs);
             }
             dispatchHeavyToolAsync(tc, localArgs, draftCtx, true, false, false);
+            return;
+        }
+        if (AiToolAccessPolicy::runsArbitraryCode(tc.name, accessDec.normalizedArgs) &&
+            !confirmToolCall(tc.name, accessDec.normalizedArgs, scriptWarning(tc.name))) {
+            finishSingleToolCall(tc, declinedToolResult(), false, false);
             return;
         }
         if (planModeFileEditorTools().contains(tc.name)) {
@@ -2931,6 +2962,7 @@ void AiChatSessionPane::runNextPendingToolCall()
             finishSingleToolCall(tc, declinedToolResult(), false, false);
             return;
         }
+        snapshotLocalToolPathsBeforeWrite(tc.name, accessDec.normalizedArgs);
         if (heavy) {
             dispatchHeavyToolAsync(tc, accessDec.normalizedArgs, chatCtx, false, false, false);
             return;
@@ -2940,6 +2972,12 @@ void AiChatSessionPane::runNextPendingToolCall()
     }
 
     // Autonomous mode
+    if (AiToolAccessPolicy::runsArbitraryCode(tc.name, accessDec.normalizedArgs) &&
+        !confirmToolCall(tc.name, accessDec.normalizedArgs, scriptWarning(tc.name))) {
+        finishSingleToolCall(tc, declinedToolResult(), false, false);
+        return;
+    }
+    snapshotLocalToolPathsBeforeWrite(tc.name, accessDec.normalizedArgs);
     if (heavy) {
         dispatchHeavyToolAsync(tc, accessDec.normalizedArgs, chatCtx, false, false, false);
         return;
@@ -3774,7 +3812,8 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
         }
 
         if (!wasStaged) {
-            recordTouchedLocalToolPathsAfterWrite(tc.name, tc.arguments, toolResult);
+            recordTouchedLocalToolPathsAfterWrite(tc.name, tc.arguments, toolResult,
+                                                  toolResult.value(QStringLiteral("ok")).toBool(false));
         } else if (mExecutionMode == AiExecutionMode::PlanStaging) {
             syncOverlayDraftsToStagedActions();
         }

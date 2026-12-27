@@ -2,7 +2,11 @@
 #include "AiAgentService.h"
 #include "contracts/AiContractValidator.h"
 
+#include <QDir>
+#include <QFileInfo>
 #include <QHash>
+
+#include <algorithm>
 
 namespace {
 
@@ -156,6 +160,43 @@ AiToolExecutionContext AiToolExecutionContext::makeExternalBridge(bool allowWrit
     return ctx;
 }
 
+namespace {
+/// Folders allowed by both lists. An empty list sets no limit of its own.
+QStringList commonRoots(const QStringList &a, const QStringList &b)
+{
+    if (a.isEmpty()) return b;
+    if (b.isEmpty()) return a;
+    QStringList out;
+    const auto addInside = [&out](const QStringList &paths, const QStringList &roots) {
+        QStringList canonRoots;
+        for (const QString &r : roots) canonRoots << AiFileBoundaryPolicy::resolveCanonicalPath(r, false);
+        canonRoots.removeAll(QString());
+        for (const QString &p : paths) {
+            const QString canon = AiFileBoundaryPolicy::resolveCanonicalPath(p, false);
+            if (!canon.isEmpty() && !out.contains(p) &&
+                AiFileBoundaryPolicy::isCanonicalPathInsideRoots(canon, canonRoots)) {
+                out << p;
+            }
+        }
+    };
+    addInside(a, b);
+    addInside(b, a);
+    return out;
+}
+
+/// Python or AutoCAD code written by the model. It runs with all rights of the user.
+bool runsModelCode(const QString &toolName, AiToolEffects effects)
+{
+    return toolName == QLatin1String("run_autocad_script") ||
+           (toolName == QLatin1String("build_cad_3d") && effects.testFlag(AiToolEffect::ExternalProcess));
+}
+} // namespace
+
+bool AiToolAccessPolicy::runsArbitraryCode(const QString &toolName, const QJsonObject &normalizedArgs)
+{
+    return runsModelCode(toolName, evaluateEffects(toolName, normalizedArgs));
+}
+
 AiToolExecutionContext AiToolExecutionContext::makeInteractiveChat(int executionModeInt,
                                                                    const QStringList &attachedFolders,
                                                                    bool allowNetwork)
@@ -247,13 +288,19 @@ AiToolExecutionContext AiToolExecutionContext::intersectWith(const AiToolExecuti
             out.fileBoundary.blockNetworkPaths =
                 out.fileBoundary.blockNetworkPaths || fileBoundary.blockNetworkPaths;
         } else {
-            if (out.fileBoundary.allowedReadRoots.isEmpty()) {
-                out.fileBoundary.allowedReadRoots = policyFloor.fileBoundary.allowedReadRoots;
+            out.fileBoundary.allowedReadRoots =
+                commonRoots(out.fileBoundary.allowedReadRoots, policyFloor.fileBoundary.allowedReadRoots);
+            out.fileBoundary.allowedWriteRoots =
+                commonRoots(out.fileBoundary.allowedWriteRoots, policyFloor.fileBoundary.allowedWriteRoots);
+            QStringList floorOutput = policyFloor.fileBoundary.allowedWriteRoots;
+            if (!policyFloor.fileBoundary.workspaceOutputRoot.isEmpty()) {
+                floorOutput << policyFloor.fileBoundary.workspaceOutputRoot;
             }
-            if (out.fileBoundary.allowedWriteRoots.isEmpty()) {
-                out.fileBoundary.allowedWriteRoots = policyFloor.fileBoundary.allowedWriteRoots;
-            }
-            if (out.fileBoundary.workspaceOutputRoot.isEmpty()) {
+            // The output folder is itself a permission to write.
+            if (out.fileBoundary.workspaceOutputRoot.isEmpty() ||
+                (!floorOutput.isEmpty() &&
+                 commonRoots({out.fileBoundary.workspaceOutputRoot}, floorOutput) !=
+                     QStringList{out.fileBoundary.workspaceOutputRoot})) {
                 out.fileBoundary.workspaceOutputRoot = policyFloor.fileBoundary.workspaceOutputRoot;
             }
             if (out.fileBoundary.tempWorkingRoot.isEmpty()) {
@@ -269,8 +316,11 @@ AiToolExecutionContext AiToolExecutionContext::intersectWith(const AiToolExecuti
                 out.fileBoundary.allowTransactionalInPlaceUpdate && policyFloor.fileBoundary.allowTransactionalInPlaceUpdate;
         }
     }
-    if (out.trustedAllowedFolders.isEmpty() && !policyFloor.trustedAllowedFolders.isEmpty()) {
-        out.trustedAllowedFolders = policyFloor.trustedAllowedFolders;
+    if (!policyFloor.trustedAllowedFolders.isEmpty()) {
+        const bool hadFolders = !out.trustedAllowedFolders.isEmpty();
+        out.trustedAllowedFolders = commonRoots(out.trustedAllowedFolders, policyFloor.trustedAllowedFolders);
+        // No folder in common must not turn into "no folder attached, everything is allowed".
+        if (hadFolders && out.trustedAllowedFolders.isEmpty()) out.fileBoundary.enforceBoundaries = true;
     }
     if (out.sessionSpillDir.isEmpty() && !policyFloor.sessionSpillDir.isEmpty()) {
         out.sessionSpillDir = policyFloor.sessionSpillDir;
@@ -677,14 +727,27 @@ AiToolEffects AiToolAccessPolicy::evaluateEffects(const QString &toolName,
         return e;
     }
 
+    if (toolName == QLatin1String("compare_document_versions") || toolName == QLatin1String("diff_ifc_models")) {
+        const bool writes = hasNonEmptyStr(normalizedArgs, "output_diff_pdf") || hasNonEmptyStr(normalizedArgs, "output_bcf_path") ||
+                            hasNonEmptyStr(normalizedArgs, "export_dxf_path");
+        return writes ? eff | AiToolEffect::ExportFile : eff;
+    }
+
     if (toolName == QLatin1String("inspect_cad_pattern")) {
         const QString act = normalizedArgs.value(QStringLiteral("action")).toString().trimmed().toLower();
         if (act == QLatin1String("export") ||
-            (act.isEmpty() && hasNonEmptyStr(normalizedArgs, "output_path") &&
-             (normalizedArgs.contains(QStringLiteral("patterns")) || normalizedArgs.contains(QStringLiteral("linetypes"))))) {
+            hasNonEmptyStr(normalizedArgs, "output_path")) {
             return AiToolEffect::ReadInput | AiToolEffect::ExportFile | AiToolEffect::CreateTempFile;
         }
         return AiToolEffect::ReadInput;
+    }
+
+    if (toolName == QLatin1String("search_workspace_files") || toolName == QLatin1String("manage_project_knowledge")) {
+        // The search index is a cache of the program. A named database is a file, and a stored note reaches later chats.
+        const QString action = normalizedArgs.value(QStringLiteral("action")).toString().trimmed().toLower();
+        const bool writes = hasNonEmptyStr(normalizedArgs, "db_path") || action == QLatin1String("upsert") ||
+                            action == QLatin1String("revert");
+        return writes ? eff | AiToolEffect::ExportFile : eff;
     }
 
     if (toolName == QLatin1String("inspect_pdf_booklet")) {
@@ -1102,7 +1165,7 @@ AiToolAccessDecision AiToolAccessPolicy::evaluate(const QString &toolName,
     // ECO03: arbitrary AutoCAD Core Console scripts are allowed ONLY in the interactive
     // chat (Autonomous immediately / PlanStaging after approval) or trusted programmatic API.
     // Background cron, Bridge/MCP, Eval sandbox, LocalPilot and ReadOnly channels stay locked.
-    if (toolName == QLatin1String("run_autocad_script")) {
+    if (runsModelCode(toolName, dec.effects)) {
         const QString ch = ctx.channel.trimmed().toLower();
         const bool forbiddenChannel = (ch == QLatin1String("scheduler") || ch == QLatin1String("bridge") ||
                                        ch == QLatin1String("eval") || ch == QLatin1String("local_pilot") ||
@@ -1120,9 +1183,9 @@ AiToolAccessDecision AiToolAccessPolicy::evaluate(const QString &toolName,
         } else {
             dec.denialCode = QStringLiteral("external_process_forbidden");
             dec.denialReason = QStringLiteral(
-                "Запуск произвольного скрипта AutoCAD Core Console (run_autocad_script) запрещён в текущем режиме доступа «%1» (канал %2). "
-                "Он разрешён только в интерактивном чате (Autonomous / после утверждения в PlanStaging).")
-                .arg(accessModeName(ctx.mode), ctx.channel);
+                "Запуск произвольного сценария (%3) запрещён в текущем режиме доступа «%1» (канал %2). "
+                "Он разрешён только в интерактивном чате после подтверждения.")
+                .arg(accessModeName(ctx.mode), ctx.channel, toolName);
             return dec;
         }
     }
@@ -1192,6 +1255,69 @@ AiToolAccessDecision AiToolAccessPolicy::evaluate(const QString &toolName,
             "Создание временных файлов для инструмента «%1» запрещено в текущем режиме доступа.")
             .arg(toolName);
         return dec;
+    }
+
+    // A model must not choose which program is started.
+    if (!ctx.isTrustedCaller) {
+        const QString adapter = dec.normalizedArgs.value(QStringLiteral("adapter_cli_path")).toString().trimmed();
+        const bool off = adapter.compare(QLatin1String("__none__"), Qt::CaseInsensitive) == 0 ||
+                         adapter.compare(QLatin1String("disabled"), Qt::CaseInsensitive) == 0;
+        // "capabilities" only looks whether the file exists.
+        const bool runs = dec.normalizedArgs.value(QStringLiteral("mode")).toString().trimmed().compare(
+                              QLatin1String("capabilities"), Qt::CaseInsensitive) != 0;
+        if (!adapter.isEmpty() && !off && runs) {
+            dec.denialCode = QStringLiteral("program_path_forbidden");
+            dec.denialReason = QStringLiteral(
+                "Путь к программе (adapter_cli_path) нельзя задать из чата: её укажет администратор переменной среды "
+                "AICORE_MECH3D_CLI. Повторите вызов без adapter_cli_path.");
+            return dec;
+        }
+        const QString console = dec.normalizedArgs.value(QStringLiteral("autocad_console_path")).toString().trimmed();
+        const QString consoleCanon = AiFileBoundaryPolicy::resolveCanonicalPath(console, false);
+        QStringList writable{AiFileBoundaryPolicy::resolveCanonicalPath(QDir::tempPath(), false)};
+        for (const QString &f : ctx.trustedAllowedFolders) writable << AiFileBoundaryPolicy::resolveCanonicalPath(f, false);
+        writable.removeAll(QString());
+        if (QFileInfo(console).isFile() &&
+            (consoleCanon.isEmpty() || AiFileBoundaryPolicy::isCanonicalPathInsideRoots(consoleCanon, writable))) {
+            dec.denialCode = QStringLiteral("program_path_forbidden");
+            dec.denialReason = QStringLiteral(
+                "autocad_console_path указывает на рабочую, временную или сетевую папку. Программу оттуда запускать нельзя; "
+                "повторите вызов без autocad_console_path.");
+            return dec;
+        }
+    }
+
+    // With an attached folder the boundary check below does this.
+    if (!ctx.isTrustedCaller && !ctx.fileBoundary.enforceBoundaries && !ctx.fileBoundary.allowOverwriteExisting &&
+        !ctx.fileBoundary.allowTransactionalInPlaceUpdate &&
+        ctx.channel == QLatin1String("chat") && ctx.mode != AiToolAccessMode::InteractivePlanStaging) {
+        QList<AiFileBoundaryPathEntry> reads, writes;
+        AiFileBoundaryPolicy::extractToolPaths(toolName, dec.normalizedArgs, reads, writes);
+        const QStringList ownTemp{AiFileBoundaryPolicy::resolveCanonicalPath(QDir::tempPath() + QStringLiteral("/vproject_ai"), false)};
+        // Files a tool puts into a folder under the given name.
+        const QString name = dec.normalizedArgs.value(QStringLiteral("name")).toString().trimmed();
+        const QString dir = dec.normalizedArgs.value(QStringLiteral("output_dir")).toString().trimmed();
+        if (!name.isEmpty() && !dir.isEmpty()) {
+            for (const QFileInfo &fi : QDir(dir).entryInfoList(QDir::Files | QDir::Hidden)) {
+                if (fi.completeBaseName().compare(name, Qt::CaseInsensitive) == 0) {
+                    writes.append(AiFileBoundaryPathEntry{QStringLiteral("output_dir"), fi.absoluteFilePath(), true});
+                }
+            }
+        }
+        for (const AiFileBoundaryPathEntry &w : std::as_const(writes)) {
+            const QString canon = AiFileBoundaryPolicy::resolveCanonicalPath(w.rawPath, false);
+            if (canon.isEmpty() || !QFileInfo(canon).isFile() ||
+                AiFileBoundaryPolicy::isCanonicalPathInsideRoots(canon, ownTemp) ||
+                std::any_of(reads.cbegin(), reads.cend(), [&](const AiFileBoundaryPathEntry &r) {
+                    return AiFileBoundaryPolicy::areSameCanonicalPath(r.rawPath, canon); // editing in place
+                })) {
+                continue;
+            }
+            dec.denialCode = QStringLiteral("output_exists_forbidden");
+            dec.denialReason = QStringLiteral(
+                "Файл «%1» (поле «%2») уже существует и не будет заменён. Укажите другое имя.").arg(w.rawPath, w.fieldPath);
+            return dec;
+        }
     }
 
     if (ctx.fileBoundary.enforceBoundaries || ctx.fileBoundary.blockNetworkPaths) {

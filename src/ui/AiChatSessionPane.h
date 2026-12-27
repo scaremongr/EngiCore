@@ -447,12 +447,13 @@ private:
     /// Asks the user to approve one tool call. Unattended (scheduled) runs are never approved.
     bool confirmToolCall(const QString &toolName, const QJsonObject &args, const QString &why = QString());
     static QJsonObject declinedToolResult();
-    static QString autocadScriptWarning();
+    static QString scriptWarning(const QString &toolName);
     /// Remembers projects and confidentiality marks met in a tool call for the outbound data policy.
     void trackPrivacyContext(const QString &toolName, const QJsonObject &args, const QJsonObject &result);
     void recordTouchedLocalToolPathsAfterWrite(const QString &toolName,
                                                const QJsonObject &args,
-                                               const QJsonObject &result);
+                                               const QJsonObject &result,
+                                               bool ok);
     void finalizeTurnDeliveryFeedback(bool emptyAnswerWithoutLedger, bool runnerActive);
 
     AiAgentService *mService;

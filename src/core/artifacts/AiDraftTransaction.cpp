@@ -1,4 +1,5 @@
 #include "AiDraftTransaction.h"
+#include "../AiFileBoundaryPolicy.h"
 #include "AiHostBridge.h"
 #include "AiPrivacyShield.h"
 #include "AiToolCancellation.h"
@@ -11,8 +12,12 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLockFile>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QUuid>
+
+#include <algorithm>
 
 namespace {
 
@@ -40,7 +45,7 @@ bool writeJsonAtomic(const QString &path, const QJsonObject &obj, QString *errOu
         return false;
     }
     const QByteArray data = QJsonDocument(obj).toJson(QJsonDocument::Indented);
-    if (sf.write(data) != data.size() || !sf.commit()) {
+    if (sf.write(data) != data.size() || !AiFileBoundaryPolicy::commitChecked(sf)) {
         if (errOut) *errOut = QStringLiteral("Ошибка записи журнала транзакции %1: %2").arg(path, sf.errorString());
         sf.cancelWriting();
         return false;
@@ -936,6 +941,7 @@ AiTurnFileRollbackJournal::~AiTurnFileRollbackJournal()
 
 void AiTurnFileRollbackJournal::clear()
 {
+    mOwnerLock.reset();
     if (!mSessionBackupDir.isEmpty() && QDir(mSessionBackupDir).exists()) {
         QDir(mSessionBackupDir).removeRecursively();
     }
@@ -943,6 +949,7 @@ void AiTurnFileRollbackJournal::clear()
     mSnapshots.clear();
     mIndexByKey.clear();
     mKnownEntries.clear();
+    mMissingFolders.clear();
     mTurnStartUtcMs = 0;
     mBackupSeq = 0;
 }
@@ -953,16 +960,42 @@ bool AiTurnFileRollbackJournal::beginTurn(const QString &journalBaseDir)
     const QString root = journalBaseDir.trimmed().isEmpty()
         ? (QDir::tempPath() + QStringLiteral("/aicore_turn_rollback"))
         : journalBaseDir.trimmed();
+    removeAbandonedBackups(root);
     mSessionBackupDir = QDir(root).filePath(
         QStringLiteral("turn_%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(12)));
     mTurnStartUtcMs = QDateTime::currentMSecsSinceEpoch();
-    return QDir().mkpath(mSessionBackupDir);
+    if (!QDir().mkpath(mSessionBackupDir)) return false;
+    mOwnerLock = std::make_unique<QLockFile>(mSessionBackupDir + QStringLiteral("/owner.lock"));
+    mOwnerLock->setStaleLockTime(0); // never stale by age, only when the owner is gone
+    mOwnerLock->tryLock(0);
+    return true;
+}
+
+void AiTurnFileRollbackJournal::removeAbandonedBackups(const QString &root)
+{
+    const QFileInfo own(QDir::tempPath() + QStringLiteral("/aicore_turn_rollback"));
+    if (!own.isDir() || own.isSymLink() || own.isJunction() ||
+        QDir::cleanPath(QFileInfo(root).absoluteFilePath()) != QDir::cleanPath(own.absoluteFilePath())) {
+        return;
+    }
+    static const QRegularExpression ownName(QStringLiteral("^turn_[0-9a-f]{12}$"));
+    const QDateTime weekAgo = QDateTime::currentDateTimeUtc().addDays(-7);
+    const QFileInfoList dirs = QDir(own.absoluteFilePath()).entryInfoList(
+        QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
+    for (const QFileInfo &fi : dirs) {
+        if (fi.isJunction() || !ownName.match(fi.fileName()).hasMatch() || fi.lastModified() >= weekAgo) continue;
+        QLockFile owner(fi.absoluteFilePath() + QStringLiteral("/owner.lock"));
+        owner.setStaleLockTime(0);
+        if (!owner.tryLock(0)) continue; // another window can still undo with these copies
+        owner.unlock();
+        QDir(fi.absoluteFilePath()).removeRecursively();
+    }
 }
 
 QString AiTurnFileRollbackJournal::normalizeKey(const QString &path)
 {
     if (path.trimmed().isEmpty()) return {};
-    const QString clean = QDir::cleanPath(QFileInfo(path.trimmed()).absoluteFilePath());
+    const QString clean = realTarget(path);
 #ifdef Q_OS_WIN
     return clean.toLower();
 #else
@@ -979,13 +1012,67 @@ QString AiTurnFileRollbackJournal::sha256HexOfFile(const QString &path)
     return QString::fromLatin1(h.result().toHex());
 }
 
+QString AiTurnFileRollbackJournal::realTarget(const QString &path)
+{
+    const QFileInfo fi(path.trimmed());
+    const QString target = fi.isSymLink() ? fi.symLinkTarget() : QString();
+    if (target.isEmpty()) return QDir::cleanPath(fi.absoluteFilePath());
+    const QString canonical = fi.canonicalFilePath(); // follows a chain of links, empty for a dangling one
+    return canonical.isEmpty() ? QDir::cleanPath(target) : canonical;
+}
+
+QString AiTurnFileRollbackJournal::stateOfFile(const QString &path)
+{
+    const QFileInfo fi(path);
+    if (!fi.exists() || !fi.isFile()) return QStringLiteral("-");
+    const QString sha = sha256HexOfFile(path);
+    return sha.isEmpty() ? QStringLiteral("?") : sha;
+}
+
+QString AiTurnFileRollbackJournal::beforeState(const AiTurnFileSnapshot &s)
+{
+    if (!s.existedBefore) return QStringLiteral("-");
+    return s.beforeSha256.isEmpty() ? QStringLiteral("?") : s.beforeSha256;
+}
+
+bool AiTurnFileRollbackJournal::isChangedByTool(const AiTurnFileSnapshot &s)
+{
+    if (s.unannounced) return true;
+    const QString before = beforeState(s);
+    if (before != QLatin1String("?") && s.afterState == before) return false;
+    const QString now = stateOfFile(s.targetPath);
+    return now == QLatin1String("?") || now != before;
+}
+
+void AiTurnFileRollbackJournal::rememberMissingFolders(const QString &dirPath)
+{
+    QString dir = QDir::cleanPath(QFileInfo(dirPath).absoluteFilePath());
+    while (!QFileInfo::exists(dir)) {
+        if (!mMissingFolders.contains(dir)) mMissingFolders.append(dir);
+        const QString parent = QFileInfo(dir).absolutePath();
+        if (parent == dir) break;
+        dir = parent;
+    }
+}
+
 void AiTurnFileRollbackJournal::snapshotBeforeWrite(const QString &filePath, const QString &toolName)
 {
     const QString key = normalizeKey(filePath);
-    if (key.isEmpty() || mIndexByKey.contains(key)) return;
+    if (key.isEmpty()) return;
+    const QString absPath = realTarget(filePath);
+    const int known = mIndexByKey.value(key, -1);
+    if (known >= 0) {
+        AiTurnFileSnapshot &s = mSnapshots[known];
+        const bool sameAsLeft = s.afterState.isEmpty() || stateOfFile(absPath) == s.afterState;
+        if (s.unannounced || sameAsLeft) {
+            s.toolName = toolName;
+            s.afterState.clear();
+            return;
+        }
+        // The user changed the file after the previous tool: undo must return to this version.
+    }
     if (mSessionBackupDir.isEmpty()) beginTurn();
 
-    const QString absPath = QDir::cleanPath(QFileInfo(filePath.trimmed()).absoluteFilePath());
     AiTurnFileSnapshot snap;
     snap.targetPath = absPath;
     snap.toolName = toolName;
@@ -993,18 +1080,24 @@ void AiTurnFileRollbackJournal::snapshotBeforeWrite(const QString &filePath, con
     const QFileInfo fi(absPath);
     if (fi.exists() && fi.isFile()) {
         snap.existedBefore = true;
-        snap.beforeSha256 = sha256HexOfFile(absPath);
-        const QString bakName = QStringLiteral("bak_%1_%2")
-                                    .arg(++mBackupSeq, 4, 10, QLatin1Char('0'))
-                                    .arg(fi.fileName());
-        const QString bakPath = QDir(mSessionBackupDir).filePath(bakName);
-        if (QFile::copy(absPath, bakPath)) {
+        // Named by number only: a long document name must not make the copy fail.
+        const QString bakPath = QDir(mSessionBackupDir).filePath(
+            QStringLiteral("bak_%1").arg(++mBackupSeq, 4, 10, QLatin1Char('0')));
+        if (QFile::copy(absPath, bakPath) && QFileInfo(bakPath).size() == QFileInfo(absPath).size()) {
             snap.backupPath = bakPath;
+            snap.beforeSha256 = sha256HexOfFile(bakPath);
+        } else {
+            QFile::remove(bakPath);
+            snap.beforeSha256 = sha256HexOfFile(absPath);
         }
     } else {
-        snap.existedBefore = false;
+        rememberMissingFolders(fi.absolutePath());
     }
 
+    if (known >= 0) {
+        mSnapshots[known] = snap;
+        return;
+    }
     mIndexByKey.insert(key, mSnapshots.size());
     mSnapshots.append(snap);
 }
@@ -1012,8 +1105,15 @@ void AiTurnFileRollbackJournal::snapshotBeforeWrite(const QString &filePath, con
 void AiTurnFileRollbackJournal::recordTouchedPath(const QString &filePath, const QString &toolName)
 {
     const QString key = normalizeKey(filePath);
-    if (key.isEmpty() || mIndexByKey.contains(key)) return;
-    const QString absPath = QDir::cleanPath(QFileInfo(filePath.trimmed()).absoluteFilePath());
+    if (key.isEmpty()) return;
+    const QString absPath = realTarget(filePath);
+    const int known = mIndexByKey.value(key, -1);
+    if (known >= 0) {
+        // A path not announced for this call keeps its recorded state: a difference may be the user's work.
+        AiTurnFileSnapshot &s = mSnapshots[known];
+        if (s.afterState.isEmpty()) s.afterState = stateOfFile(absPath);
+        return;
+    }
     const QFileInfo fi(absPath);
     if (!fi.exists() || !fi.isFile()) return;
     const Origin origin = originOf(absPath);
@@ -1023,8 +1123,28 @@ void AiTurnFileRollbackJournal::recordTouchedPath(const QString &filePath, const
     snap.existedBefore = origin != Origin::New;
     snap.unannounced = snap.existedBefore;
     snap.toolName = toolName;
+    snap.afterState = stateOfFile(absPath);
+    if (origin == Origin::New) {
+        for (QString dir = fi.absolutePath(); originOf(dir) == Origin::New; dir = QFileInfo(dir).absolutePath()) {
+            if (!mMissingFolders.contains(dir)) mMissingFolders.append(dir);
+        }
+    }
     mIndexByKey.insert(key, mSnapshots.size());
     mSnapshots.append(snap);
+}
+
+void AiTurnFileRollbackJournal::recordToolFinished(const QString &toolName)
+{
+    for (AiTurnFileSnapshot &s : mSnapshots) {
+        if (s.afterState.isEmpty() && s.toolName == toolName) s.afterState = stateOfFile(s.targetPath);
+    }
+}
+
+void AiTurnFileRollbackJournal::recordTurnFinished()
+{
+    for (AiTurnFileSnapshot &s : mSnapshots) {
+        if (s.afterState.isEmpty()) s.afterState = stateOfFile(s.targetPath);
+    }
 }
 
 QString AiTurnFileRollbackJournal::signatureOfFile(const QFileInfo &fi)
@@ -1050,6 +1170,7 @@ void AiTurnFileRollbackJournal::snapshotDirectoryBeforeWrite(const QString &dirP
 {
     constexpr int kMaxFiles = 200;
     constexpr qint64 kMaxBytes = 100LL * 1024 * 1024;
+    rememberMissingFolders(dirPath);
     rememberExistingEntries(dirPath);
     QFileInfoList files;
     qint64 bytes = 0;
@@ -1102,37 +1223,14 @@ bool AiTurnFileRollbackJournal::hasRollbackableChanges() const
 
 int AiTurnFileRollbackJournal::changedFileCount() const
 {
-    int count = 0;
-    for (const AiTurnFileSnapshot &s : mSnapshots) {
-        const QFileInfo fi(s.targetPath);
-        if (!s.existedBefore) {
-            if (fi.exists() && fi.isFile()) ++count;
-        } else {
-            if (!fi.exists() || s.unannounced) {
-                ++count;
-            } else {
-                const QString curSha = sha256HexOfFile(s.targetPath);
-                if (!s.beforeSha256.isEmpty() && curSha != s.beforeSha256) {
-                    ++count;
-                }
-            }
-        }
-    }
-    return count;
+    return int(touchedPaths().size());
 }
 
 QStringList AiTurnFileRollbackJournal::touchedPaths() const
 {
     QStringList out;
     for (const AiTurnFileSnapshot &s : mSnapshots) {
-        const QFileInfo fi(s.targetPath);
-        if (!s.existedBefore) {
-            if (fi.exists() && fi.isFile()) out.append(s.targetPath);
-        } else {
-            if (!fi.exists() || s.unannounced || (!s.beforeSha256.isEmpty() && sha256HexOfFile(s.targetPath) != s.beforeSha256)) {
-                out.append(s.targetPath);
-            }
-        }
+        if (isChangedByTool(s)) out.append(s.targetPath);
     }
     return out;
 }
@@ -1144,45 +1242,61 @@ bool AiTurnFileRollbackJournal::rollbackAll(QStringList &restoredPathsOut,
     restoredPathsOut.clear();
     deletedPathsOut.clear();
     QStringList errors;
+    QList<AiTurnFileSnapshot> left;
+    const auto keep = [&](const AiTurnFileSnapshot &s, const QString &why) {
+        errors.append(why.arg(s.targetPath));
+        left.prepend(s);
+    };
 
     // Roll back in reverse order
     for (int i = mSnapshots.size() - 1; i >= 0; --i) {
         const AiTurnFileSnapshot &s = mSnapshots.at(i);
-        const QFileInfo fi(s.targetPath);
-        if (!s.existedBefore) {
-            if (fi.exists() && fi.isFile()) {
-                if (QFile::remove(s.targetPath)) {
-                    deletedPathsOut.append(s.targetPath);
-                } else {
-                    errors.append(QStringLiteral("Не удалось удалить созданный файл: %1").arg(s.targetPath));
-                }
-            }
-        } else {
-            if (fi.exists() && !s.beforeSha256.isEmpty() && sha256HexOfFile(s.targetPath) == s.beforeSha256) {
-                continue; // unchanged on disk
-            }
-            if (s.backupPath.isEmpty() || !QFileInfo::exists(s.backupPath)) {
-                errors.append(QStringLiteral("Отсутствует резервная копия для восстановления: %1").arg(s.targetPath));
-                continue;
-            }
-            QDir().mkpath(fi.absolutePath());
-            const QString tmpRestore = s.targetPath + QStringLiteral(".aicore_rollback_tmp");
-            QFile::remove(tmpRestore);
-            if (!QFile::copy(s.backupPath, tmpRestore)) {
-                errors.append(QStringLiteral("Не удалось скопировать резервную копию для: %1").arg(s.targetPath));
-                continue;
-            }
-            QFile::remove(s.targetPath);
-            if (!QFile::rename(tmpRestore, s.targetPath)) {
-                QFile::remove(tmpRestore);
-                errors.append(QStringLiteral("Не удалось восстановить файл: %1").arg(s.targetPath));
-                continue;
-            }
-            restoredPathsOut.append(s.targetPath);
+        if (!isChangedByTool(s)) continue;
+        const QString now = stateOfFile(s.targetPath);
+        if (!s.unannounced && !s.afterState.isEmpty() && now != s.afterState) {
+            keep(s, now == QLatin1String("-")
+                        ? QStringLiteral("Файл удалён или переименован после работы программы, не восстановлен: %1")
+                        : QStringLiteral("Файл изменён после работы программы, оставлен как есть: %1"));
+            continue;
         }
+        if (!s.existedBefore) {
+            if (QFile::remove(s.targetPath)) {
+                deletedPathsOut.append(s.targetPath);
+            } else {
+                keep(s, QStringLiteral("Не удалось удалить созданный файл: %1"));
+            }
+            continue;
+        }
+        if (s.backupPath.isEmpty() || !QFileInfo::exists(s.backupPath)) {
+            keep(s, QStringLiteral("Отсутствует резервная копия для восстановления: %1"));
+            continue;
+        }
+        const QString folder = QFileInfo(s.targetPath).absolutePath();
+        QDir().mkpath(folder);
+        const QString tmpRestore = folder + QStringLiteral("/.aicore_undo_%1.tmp")
+                                                .arg(QUuid::createUuid().toString(QUuid::Id128).left(12));
+        if (!QFile::copy(s.backupPath, tmpRestore) || sha256HexOfFile(tmpRestore) != s.beforeSha256) {
+            QFile::remove(tmpRestore);
+            keep(s, QStringLiteral("Не удалось скопировать резервную копию для: %1"));
+            continue;
+        }
+        if (!AiFileBoundaryPolicy::atomicReplaceFile(tmpRestore, s.targetPath, true)) {
+            QFile::remove(tmpRestore);
+            keep(s, QStringLiteral("Не удалось восстановить файл: %1"));
+            continue;
+        }
+        restoredPathsOut.append(s.targetPath);
     }
 
+    // The deepest folders first; a folder with anything in it stays.
+    std::sort(mMissingFolders.begin(), mMissingFolders.end(),
+              [](const QString &a, const QString &b) { return a.size() > b.size(); });
+    for (const QString &dir : std::as_const(mMissingFolders)) QDir().rmdir(dir);
+
     if (!errors.isEmpty()) {
+        mSnapshots = left;
+        mIndexByKey.clear();
+        for (int i = 0; i < mSnapshots.size(); ++i) mIndexByKey.insert(normalizeKey(mSnapshots.at(i).targetPath), i);
         if (errOut) *errOut = errors.join(QStringLiteral("; "));
         return false;
     }
