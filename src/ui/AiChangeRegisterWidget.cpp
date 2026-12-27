@@ -16,9 +16,11 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
 #include <QMetaObject>
+#include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSplitter>
@@ -98,6 +100,10 @@ void AiChangeRegisterWidget::buildUi()
     mRecheckBtn = new QPushButton(tr("Повторная проверка"), this);
     mRecheckBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Refresh, dark, false, 12));
     mRecheckBtn->setEnabled(false);
+    mIncrementalBtn = new QPushButton(tr("Быстрая инкрементальная проверка"), this);
+    mIncrementalBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Bolt, dark, false, 12));
+    mIncrementalBtn->setToolTip(tr("Проверить только изменённые файлы и их связанный подграф через AiIncrementalCheckRunner"));
+    connect(mIncrementalBtn, &QPushButton::clicked, this, &AiChangeRegisterWidget::onRunIncrementalClicked);
     mCancelBtn = new QPushButton(tr("Отмена"), this);
     mCancelBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Stop, dark, false, 12));
     mCancelBtn->setEnabled(false);
@@ -140,6 +146,7 @@ void AiChangeRegisterWidget::buildUi()
     }
     ctrlBar->addWidget(mRunBtn);
     ctrlBar->addWidget(mRecheckBtn);
+    ctrlBar->addWidget(mIncrementalBtn);
     ctrlBar->addWidget(mCancelBtn);
     ctrlBar->addWidget(mScopeCombo);
     ctrlBar->addWidget(mFilterCombo);
@@ -212,6 +219,56 @@ void AiChangeRegisterWidget::buildUi()
     connect(mConfirmPairBtn, &QPushButton::clicked, this, &AiChangeRegisterWidget::onConfirmAmbiguousClicked);
     ambLay->addWidget(mConfirmPairBtn);
     mResultsTabs->addTab(ambContainer, tr("Неоднозначные пары"));
+
+    // ── Fast Incremental Check tab (W6-1-05) ───────────────────────────────
+    auto *incTab = new QWidget(mResultsTabs);
+    auto *incLay = new QVBoxLayout(incTab);
+    incLay->setContentsMargins(6, 6, 6, 6);
+    incLay->setSpacing(6);
+
+    auto *incBar = new QHBoxLayout();
+    incBar->addWidget(new QLabel(tr("Корень проекта:"), incTab));
+    mIncRootEdit = new QLineEdit(incTab);
+    mIncRootEdit->setPlaceholderText(tr("Папка комплекта для быстрой инкрементальной проверки изменённых файлов…"));
+    incBar->addWidget(mIncRootEdit, 1);
+
+    auto *incBrowseBtn = new QPushButton(tr("Обзор…"), incTab);
+    incBrowseBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Folder, dark, false, 12));
+    connect(incBrowseBtn, &QPushButton::clicked, this, &AiChangeRegisterWidget::onBrowseIncrementalRootClicked);
+    incBar->addWidget(incBrowseBtn);
+
+    auto *incRunTabBtn = new QPushButton(tr("Проверить изменённые"), incTab);
+    incRunTabBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Bolt, dark, true, 12));
+    incRunTabBtn->setProperty("aiRole", QStringLiteral("primary"));
+    connect(incRunTabBtn, &QPushButton::clicked, this, &AiChangeRegisterWidget::onRunIncrementalClicked);
+    incBar->addWidget(incRunTabBtn);
+
+    mExportJunitBtn = new QPushButton(tr("JUnit XML…"), incTab);
+    mExportJunitBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Download, dark, false, 12));
+    mExportJunitBtn->setEnabled(false);
+    connect(mExportJunitBtn, &QPushButton::clicked, this, &AiChangeRegisterWidget::onExportJunitXmlClicked);
+    incBar->addWidget(mExportJunitBtn);
+    incLay->addLayout(incBar);
+
+    mIncSummaryLabel = new QLabel(tr("Инкрементальная проверка не запускалась."), incTab);
+    incLay->addWidget(mIncSummaryLabel);
+
+    mIncFindingsTable = new QTableWidget(0, 6, incTab);
+    mIncFindingsTable->setHorizontalHeaderLabels({
+        tr("Серьёзность"), tr("Код"), tr("Ключ"), tr("Описание"), tr("Локатор A"), tr("Локатор B")
+    });
+    AiDialogTheme::styleDataTable(mIncFindingsTable, 26);
+    mIncFindingsTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    mIncFindingsTable->horizontalHeader()->setStretchLastSection(true);
+    incLay->addWidget(mIncFindingsTable, 2);
+
+    mIncMarkdownPreview = new QPlainTextEdit(incTab);
+    mIncMarkdownPreview->setReadOnly(true);
+    mIncMarkdownPreview->setMaximumHeight(140);
+    mIncMarkdownPreview->setPlaceholderText(tr("Компактный Markdown-отчёт для карточки документа в СЭД…"));
+    incLay->addWidget(mIncMarkdownPreview, 1);
+
+    mResultsTabs->addTab(incTab, AiDialogTheme::navIcon(AiIcon::Bolt, dark, 13), tr("Инкрементальный CI"));
 
     splitter->addWidget(mResultsTabs);
 
@@ -735,5 +792,123 @@ void AiChangeRegisterWidget::onExportJsonClicked()
         QMessageBox::warning(this, tr("Экспорт JSON"), err);
     } else {
         mStatusLabel->setText(tr("Сохранено: %1").arg(QDir::toNativeSeparators(out)));
+    }
+}
+
+// ============================================================================
+// Fast Incremental Check Mode (W6-1-05)
+// ============================================================================
+void AiChangeRegisterWidget::setIncrementalProjectRoot(const QString &projectDir, const QString &graphDbPath)
+{
+    mIncrementalRootDir = projectDir.trimmed();
+    mIncrementalGraphDbPath = graphDbPath.trimmed();
+    if (mIncRootEdit) mIncRootEdit->setText(mIncrementalRootDir);
+}
+
+void AiChangeRegisterWidget::onBrowseIncrementalRootClicked()
+{
+    const QString picked = QFileDialog::getExistingDirectory(this, tr("Выберите корень проекта"), mIncrementalRootDir);
+    if (!picked.isEmpty()) {
+        setIncrementalProjectRoot(picked, mIncrementalGraphDbPath);
+    }
+}
+
+void AiChangeRegisterWidget::onRunIncrementalClicked()
+{
+    QString root = mIncRootEdit ? mIncRootEdit->text().trimmed() : mIncrementalRootDir;
+    if (root.isEmpty()) root = mCurrRootDir;
+    if (root.isEmpty() && !mCurrFiles.isEmpty()) root = QFileInfo(mCurrFiles.first()).absolutePath();
+    if (root.isEmpty()) {
+        mStatusLabel->setText(tr("Укажите корень проекта для быстрой инкрементальной проверки."));
+        return;
+    }
+    mIncrementalRootDir = root;
+    if (mIncRootEdit) mIncRootEdit->setText(root);
+    runIncrementalCheckNow(mCurrFiles);
+}
+
+AiIncrementalCheckResult AiChangeRegisterWidget::runIncrementalCheckNow(const QStringList &changedFiles)
+{
+    AiIncrementalCheckRequest req;
+    req.projectRoot = mIncrementalRootDir;
+    if (req.projectRoot.isEmpty() && mIncRootEdit) req.projectRoot = mIncRootEdit->text().trimmed();
+    req.graphDbPath = mIncrementalGraphDbPath;
+    req.changedFiles = changedFiles;
+    req.maxHops = 2;
+
+    mLastIncrementalResult = AiIncrementalCheckRunner::run(req);
+
+    if (mIncSummaryLabel) {
+        if (mLastIncrementalResult.ok) {
+            mIncSummaryLabel->setText(
+                tr("Подграф проверен за %1 мс · Изменено: %2 · Подграф: %3 файл(ов) · Пропущено: %4 · Парсинг: %5 · Замечаний: %6 (блокирующих: %7)")
+                    .arg(mLastIncrementalResult.elapsedMs)
+                    .arg(mLastIncrementalResult.changedFilesDetected.size())
+                    .arg(mLastIncrementalResult.checkedSubgraphFiles.size())
+                    .arg(mLastIncrementalResult.skippedUnchangedFiles.size())
+                    .arg(mLastIncrementalResult.parsedFilesCount)
+                    .arg(mLastIncrementalResult.findings.size())
+                    .arg(mLastIncrementalResult.blockingCount));
+        } else {
+            mIncSummaryLabel->setText(tr("Ошибка инкрементальной проверки: %1").arg(mLastIncrementalResult.error));
+        }
+    }
+
+    if (mIncFindingsTable) {
+        mIncFindingsTable->setRowCount(0);
+        for (const auto &f : mLastIncrementalResult.findings) {
+            const int r = mIncFindingsTable->rowCount();
+            mIncFindingsTable->insertRow(r);
+            mIncFindingsTable->setItem(r, 0, new QTableWidgetItem(f.severity));
+            mIncFindingsTable->setItem(r, 1, new QTableWidgetItem(f.code));
+            mIncFindingsTable->setItem(r, 2, new QTableWidgetItem(f.linkKey));
+            mIncFindingsTable->setItem(r, 3, new QTableWidgetItem(f.summary));
+            mIncFindingsTable->setItem(r, 4, new QTableWidgetItem(f.locatorA.humanLabel()));
+            mIncFindingsTable->setItem(r, 5, new QTableWidgetItem(f.locatorB.humanLabel()));
+        }
+        mIncFindingsTable->resizeColumnsToContents();
+    }
+
+    if (mIncMarkdownPreview) {
+        mIncMarkdownPreview->setPlainText(
+            mLastIncrementalResult.markdownReport.isEmpty()
+                ? AiIncrementalCheckRunner::renderMarkdownReport(mLastIncrementalResult)
+                : mLastIncrementalResult.markdownReport);
+    }
+    if (mExportJunitBtn) mExportJunitBtn->setEnabled(mLastIncrementalResult.ok);
+    if (mResultsTabs && mResultsTabs->count() > 0) {
+        mResultsTabs->setCurrentIndex(mResultsTabs->count() - 1);
+    }
+    if (mStatusLabel) {
+        mStatusLabel->setText(mLastIncrementalResult.ok
+                                  ? tr("Инкрементальная проверка завершена: блокирующих замечаний %1.")
+                                        .arg(mLastIncrementalResult.blockingCount)
+                                  : mLastIncrementalResult.error);
+    }
+    emit incrementalCheckFinished(mLastIncrementalResult.ok, mLastIncrementalResult.blockingCount);
+    return mLastIncrementalResult;
+}
+
+int AiChangeRegisterWidget::incrementalFindingsRowCount() const
+{
+    return mIncFindingsTable ? mIncFindingsTable->rowCount() : 0;
+}
+
+void AiChangeRegisterWidget::onExportJunitXmlClicked()
+{
+    const QString out = QFileDialog::getSaveFileName(this, tr("Сохранить JUnit XML"),
+                                                     QStringLiteral("aicore_incremental_junit.xml"),
+                                                     tr("JUnit XML (*.xml)"));
+    if (out.isEmpty()) return;
+    const QString xml = mLastIncrementalResult.junitXml.isEmpty()
+                            ? AiIncrementalCheckRunner::renderJunitXml(mLastIncrementalResult)
+                            : mLastIncrementalResult.junitXml;
+    QFile jf(out);
+    if (!jf.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        QMessageBox::warning(this, tr("Экспорт JUnit XML"), jf.errorString());
+    } else {
+        jf.write(xml.toUtf8());
+        jf.close();
+        if (mStatusLabel) mStatusLabel->setText(tr("JUnit XML сохранён: %1").arg(QDir::toNativeSeparators(out)));
     }
 }

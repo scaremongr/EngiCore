@@ -19,3 +19,5 @@ SOURCES += tst_AiSystemSolversAndSchematics.cpp
     LIBS += -L$$AICORE_LIB_DIR
 }
 LIBS += -lAiCore
+
+include(AiTestIsolation.pri)

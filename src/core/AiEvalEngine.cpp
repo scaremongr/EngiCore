@@ -1871,13 +1871,34 @@ QList<AiEvalCaseSpec> AiEvalEngine::builtInCases()
          QStringLiteral("62. W4 · Brownfield DWG → project_twin.json → IFC4 с IfcFlowSegment и 0 коллизий"),
          QStringLiteral("BIM/IFC"),
          QStringLiteral("Обратный инжиниринг двухлинейного DWG со стенами, проёмами и венттрассой в цифровой двойник, выпуск валидного IFC4 с IfcFlowSegment и проверка отсутствия 3D-коллизий."),
-         true, 14}
+         true, 14},
+        {QStringLiteral("w6_homoglyph_mark_search"),
+         QStringLiteral("63. W6 · Граф проекта: поиск марки с омоглифами по 10-файловому комплекту за 1 вызов"),
+         QStringLiteral("Cross-domain"),
+         QStringLiteral("Многофайловый комплект из 10 документов (DXF+XLSX+DOCX+PDF+IFC): поиск всех вхождений ЩО-2/ЩO-2 с точными локаторами через query_project_graph за 1 шаг вместо пофайлового перебора."),
+         false, 6},
+        {QStringLiteral("w6_equipment_replacement_impact"),
+         QStringLiteral("64. W6 · Граф проекта: Impact-анализ замены оборудования ЩО-2 и аудит ревизий"),
+         QStringLiteral("Cross-domain"),
+         QStringLiteral("Анализ влияния замены щита ЩО-2 по всему 10-файловому комплекту и выявление конфликтов количеств/ревизий за 1-2 вызова query_project_graph."),
+         false, 6},
+        {QStringLiteral("w6_aci_self_recovery_sheet_and_layer"),
+         QStringLiteral("65. W6 · Самовосстановление ACI за 1 шаг после ошибочного листа Excel / слоя DWG"),
+         QStringLiteral("Cross-domain"),
+         QStringLiteral("Диагностика ошибки имени файла/листа/слоя через AiAciRecoveryAdvisor (recovery_hint + suggested_fix_args) и исправление вызова за 1 ход без зацикливания."),
+         false, 6}
     };
 }
 
 QList<AiEvalBenchmarkPreset> AiEvalEngine::builtInPresets()
 {
     return {
+        {QStringLiteral("wave6_project_graph_aci"),
+         QStringLiteral("🕸️ Wave-6 Project Graph & ACI Recovery (W6-1-04)"),
+         QStringLiteral("3 многофайловых сценария (10 файлов DWG/DXF+XLSX+DOCX+PDF+IFC): поиск марок с омоглифами за 1 вызов, Impact-анализ замены оборудования и самовосстановление за 1 ход по recovery_hint."),
+         {QStringLiteral("w6_homoglyph_mark_search"),
+          QStringLiteral("w6_equipment_replacement_impact"),
+          QStringLiteral("w6_aci_self_recovery_sheet_and_layer")}},
         {QStringLiteral("wave4_industrial"),
          QStringLiteral("🏭 Wave-4 Industrial (W5-1-05)"),
          QStringLiteral("4 сквозных промышленных сценария Волны 4: векторный PDF→DXF + сверка ВОР, Redline-Diff многостраничных PDF-ревизий, 3D-сборка с mates[]/STEP AP214/разрезом ЕСКД и Brownfield DWG→Twin→IFC4 MEP без коллизий."),
@@ -4065,6 +4086,76 @@ bool AiEvalEngine::prepareFixturesForCase(const QString &caseId,
         return true;
     }
 
+    if (caseId == QLatin1String("w6_homoglyph_mark_search") ||
+        caseId == QLatin1String("w6_equipment_replacement_impact") ||
+        caseId == QLatin1String("w6_aci_self_recovery_sheet_and_layer")) {
+        const QString projDir = QDir(workDir).filePath(QStringLiteral("w6_project_10files"));
+        QDir().mkpath(projDir);
+        for (int i = 1; i <= 3; ++i) {
+            const QString dxfPath = QDir(projDir).filePath(QStringLiteral("plan_%1.dxf").arg(i));
+            QFile df(dxfPath);
+            if (df.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+                QTextStream ts(&df);
+                ts << "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n"
+                   << "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n0\nLAYER\n2\nAR_WALLS\n70\n0\n62\n7\n6\nCONTINUOUS\n0\nENDTAB\n0\nENDSEC\n"
+                   << "0\nSECTION\n2\nENTITIES\n"
+                   << "0\nTEXT\n5\n1A" << i << "\n8\nAR_WALLS\n10\n100.0\n20\n200.0\n30\n0.0\n40\n5.0\n1\n"
+                   << (i == 1 ? QString::fromUtf8("123-2026-ЭОМ ЩО-2 Изм. 1") : QStringLiteral("КМ-%1").arg(i)) << "\n"
+                   << "0\nENDSEC\n0\nEOF\n";
+            }
+        }
+        for (int i = 1; i <= 3; ++i) {
+            const QString xlsxPath = QDir(projDir).filePath(QStringLiteral("spec_%1.xlsx").arg(i));
+            AiExcelProEngine::buildExcelPro(QJsonObject{
+                {QStringLiteral("output_path"), xlsxPath},
+                {QStringLiteral("sheets"), QJsonArray{
+                    QJsonObject{
+                        {QStringLiteral("name"), i == 1 ? QStringLiteral("Спецификация ЭОМ") : QStringLiteral("ВОР_%1").arg(i)},
+                        {QStringLiteral("headers"), QJsonArray{QStringLiteral("Марка"), QStringLiteral("Наименование"), QStringLiteral("Кол."), QStringLiteral("Ед.")}},
+                        {QStringLiteral("rows"), QJsonArray{
+                            QJsonArray{i == 1 ? QString::fromUtf8("ЩO-2") : QStringLiteral("П%1").arg(i),
+                                       QStringLiteral("Щит освещения"), 2, QStringLiteral("шт")}
+                        }}
+                    }
+                }}
+            });
+        }
+        for (int i = 1; i <= 2; ++i) {
+            const QString docxPath = QDir(projDir).filePath(QStringLiteral("note_%1.docx").arg(i));
+            AiCadOfficeEngine::buildGostDocx(QJsonObject{
+                {QStringLiteral("output_path"), docxPath},
+                {QStringLiteral("title"), QStringLiteral("ПЗ %1").arg(i)},
+                {QStringLiteral("blocks"), QJsonArray{
+                    QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                {QStringLiteral("text"), i == 1
+                                    ? QString::fromUtf8("Щит ЩО-2 (2 шт.) запитан по Ось А, см. лист 1.")
+                                    : QStringLiteral("Раздел %1 без замечаний.").arg(i)}}
+                }}
+            });
+        }
+        const QString pdfPath = QDir(projDir).filePath(QStringLiteral("sheet_01.pdf"));
+        {
+            QPdfWriter writer(pdfPath);
+            writer.setPageSize(QPageSize(QPageSize::A4));
+            writer.setResolution(150);
+            QPainter pt(&writer);
+            pt.drawText(80, 120, QString::fromUtf8("123-2026-ЭОМ ЩО-2 Лист 1"));
+            pt.end();
+        }
+        const QString ifcPath = QDir(projDir).filePath(QStringLiteral("bim_01.ifc"));
+        AiIfcSyntheticCorpus::writeSyntheticIfc4(ifcPath);
+
+        fixtureMetaOut.insert(QStringLiteral("project_dir"), projDir);
+        if (caseId == QLatin1String("w6_homoglyph_mark_search")) {
+            turnPromptsOut << QStringLiteral("В комплекте проекта %1 найди все вхождения щита ЩО-2 (включая омоглифы ЩO-2) с точными локаторами.").arg(native(projDir));
+        } else if (caseId == QLatin1String("w6_equipment_replacement_impact")) {
+            turnPromptsOut << QStringLiteral("Оцени влияние (Impact) замены щита ЩО-2 на все документы проекта %1 и перечисли необходимые проверки.").arg(native(projDir));
+        } else {
+            turnPromptsOut << QStringLiteral("Прочитай лист спецификации ЭОМ в проекте %1 и при ошибке имени файла/листа скорректируй вызов за 1 шаг.").arg(native(projDir));
+        }
+        return true;
+    }
+
     if (errOut) *errOut = QStringLiteral("Неизвестный eval-кейс: %1").arg(caseId);
     return false;
 }
@@ -6216,6 +6307,27 @@ void AiEvalEngine::evaluateCaseOutcome(const QString &caseId,
         addCheck(QStringLiteral("Отсутствуют 3D-коллизии между конструкциями и MEP (0 hard clashes)"),
                  zeroClashesOk && (calledTool(QStringLiteral("audit_ifc_model")) || calledTool(QStringLiteral("detect_ifc_clashes"))),
                  clashDetail);
+    } else if (caseId == QLatin1String("w6_homoglyph_mark_search") ||
+               caseId == QLatin1String("w6_equipment_replacement_impact")) {
+        const bool usedGraph = calledTool(QStringLiteral("query_project_graph"));
+        const bool compactCalls = rep.toolCallsCount <= 3;
+        const bool mentionsMark = rep.finalAnswer.contains(QString::fromUtf8("ЩО-2"), Qt::CaseInsensitive) ||
+                                  rep.finalAnswer.contains(QString::fromUtf8("ЩO-2"), Qt::CaseInsensitive);
+        addCheck(QStringLiteral("Использован граф проекта query_project_graph"), usedGraph,
+                 QStringLiteral("tool_calls=%1").arg(rep.toolCallsCount));
+        addCheck(QStringLiteral("Экономия вызовов инструментов (<= 3 вызова на 10-файловый проект)"), compactCalls,
+                 QStringLiteral("tool_calls=%1").arg(rep.toolCallsCount));
+        addCheck(QStringLiteral("Итоговый ответ содержит найденные ссылки по марке ЩО-2"), mentionsMark,
+                 mentionsMark ? QStringLiteral("found") : QStringLiteral("missing"));
+    } else if (caseId == QLatin1String("w6_aci_self_recovery_sheet_and_layer")) {
+        bool hasSuccessCall = false;
+        for (const auto &t : rep.trace) {
+            if (t.ok) hasSuccessCall = true;
+        }
+        addCheck(QStringLiteral("Успешное восстановление и выполнение целевого инструмента"), hasSuccessCall,
+                 hasSuccessCall ? QStringLiteral("recovered") : QStringLiteral("no_ok_call"));
+        addCheck(QStringLiteral("Нет зацикливания (<= 4 вызовов инструментов)"), rep.toolCallsCount <= 4,
+                 QStringLiteral("tool_calls=%1").arg(rep.toolCallsCount));
     }
 
     if (rep.dwgQualityScore < 0) {

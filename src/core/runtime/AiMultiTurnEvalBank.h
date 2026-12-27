@@ -110,6 +110,10 @@ class AICORE_EXPORT AiMultiTurnEvalBank
 public:
     static QList<AiMultiTurnEvalCase> builtInOfflineSuite(const QString &toolCatalogVersion = QStringLiteral("v1"));
 
+    /// Wave 6 Stream 1 multi-file (8-12 files) project graph & ACI self-recovery benchmark suite.
+    static QList<AiMultiTurnEvalCase> wave6ProjectGraphAciSuite(const QString &projectDir,
+                                                                const QString &toolCatalogVersion = QStringLiteral("v1"));
+
     static AiEvalCandidateSummary runCandidate(const QList<AiMultiTurnEvalCase> &cases,
                                                const AiEvalCandidateSpec &candidate,
                                                AiAgentService *toolService,

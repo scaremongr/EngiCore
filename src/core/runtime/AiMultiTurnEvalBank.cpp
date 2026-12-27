@@ -112,6 +112,85 @@ QList<AiMultiTurnEvalCase> AiMultiTurnEvalBank::builtInOfflineSuite(const QStrin
     return {c1, c2};
 }
 
+QList<AiMultiTurnEvalCase> AiMultiTurnEvalBank::wave6ProjectGraphAciSuite(const QString &projectDir,
+                                                                          const QString &toolCatalogVersion)
+{
+    AiMultiTurnEvalCase c1;
+    c1.caseId = QStringLiteral("w6_homoglyph_mark_search");
+    c1.title = QStringLiteral("W6 · Поиск марки с кириллическими/латинскими омоглифами по всему комплекту");
+    c1.prompt = QStringLiteral("Найди все вхождения щита ЩО-2 (включая омоглифы ЩO-2) с точными локаторами в проекте %1.").arg(projectDir);
+    c1.requiredToolCalls = {QStringLiteral("query_project_graph")};
+    c1.requiredOutputSubstrings = {QString::fromUtf8("ЩО-2")};
+    c1.maxAllowedRetries = 1;
+    c1.maxCostUsd = 0.25;
+    c1.toolCatalogVersion = toolCatalogVersion;
+    c1.validatorFn = [](const AiAgentRunner &runner, QString *errOut) {
+        if (runner.state() != AiAgentRunState::Completed) {
+            if (errOut) *errOut = QStringLiteral("Запуск не завершён.");
+            return false;
+        }
+        for (const auto &tr : runner.toolTrace()) {
+            if (tr.toolName == QLatin1String("query_project_graph") && tr.ok) {
+                return true;
+            }
+        }
+        if (errOut) *errOut = QStringLiteral("Не выполнен валидный вызов query_project_graph(mode='search').");
+        return false;
+    };
+
+    AiMultiTurnEvalCase c2;
+    c2.caseId = QStringLiteral("w6_equipment_replacement_impact");
+    c2.title = QStringLiteral("W6 · Impact-анализ замены оборудования ЩО-2 по всему проекту");
+    c2.prompt = QStringLiteral("Оцени влияние замены щита ЩО-2 на все чертежи, спецификации, ПЗ и BIM-модели проекта %1.").arg(projectDir);
+    c2.requiredToolCalls = {QStringLiteral("query_project_graph")};
+    c2.requiredOutputSubstrings = {QString::fromUtf8("ЩО-2")};
+    c2.maxAllowedRetries = 1;
+    c2.maxCostUsd = 0.25;
+    c2.toolCatalogVersion = toolCatalogVersion;
+    c2.validatorFn = [](const AiAgentRunner &runner, QString *errOut) {
+        if (runner.state() != AiAgentRunState::Completed) {
+            if (errOut) *errOut = QStringLiteral("Запуск не завершён.");
+            return false;
+        }
+        for (const auto &tr : runner.toolTrace()) {
+            if (tr.toolName == QLatin1String("query_project_graph") && tr.ok) {
+                return true;
+            }
+        }
+        if (errOut) *errOut = QStringLiteral("Не выполнен валидный вызов query_project_graph(mode='impact').");
+        return false;
+    };
+
+    AiMultiTurnEvalCase c3;
+    c3.caseId = QStringLiteral("w6_aci_self_recovery_sheet_and_layer");
+    c3.title = QStringLiteral("W6 · Самовосстановление LLM за 1 шаг после ошибочного имени файла/листа/слоя");
+    c3.prompt = QStringLiteral("Открой спецификацию ЭОМ в проекте %1 и при ошибке имени файла/листа исправь аргументы за 1 шаг.").arg(projectDir);
+    c3.requiredToolCalls = {QStringLiteral("inspect_excel_structure")};
+    c3.requiredOutputSubstrings = {QString::fromUtf8("Спецификация")};
+    c3.maxAllowedRetries = 2;
+    c3.maxCostUsd = 0.25;
+    c3.toolCatalogVersion = toolCatalogVersion;
+    c3.validatorFn = [](const AiAgentRunner &runner, QString *errOut) {
+        if (runner.state() != AiAgentRunState::Completed) {
+            if (errOut) *errOut = QStringLiteral("Запуск не завершён.");
+            return false;
+        }
+        bool sawRecoveredOk = false;
+        for (const auto &tr : runner.toolTrace()) {
+            if (tr.toolName == QLatin1String("inspect_excel_structure") && tr.ok) {
+                sawRecoveredOk = true;
+            }
+        }
+        if (!sawRecoveredOk) {
+            if (errOut) *errOut = QStringLiteral("Модель не восстановилась после ошибки.");
+            return false;
+        }
+        return true;
+    };
+
+    return {c1, c2, c3};
+}
+
 AiEvalCandidateSummary AiMultiTurnEvalBank::runCandidate(const QList<AiMultiTurnEvalCase> &cases,
                                                          const AiEvalCandidateSpec &candidate,
                                                          AiAgentService *toolService,

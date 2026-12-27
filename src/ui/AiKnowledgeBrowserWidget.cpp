@@ -6,6 +6,9 @@
 #include <QAbstractItemView>
 #include <QDateTime>
 #include <QDialogButtonBox>
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -18,8 +21,11 @@
 #include <QPushButton>
 #include <QSpinBox>
 #include <QSplitter>
+#include <QTabWidget>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QTreeWidget>
+#include <QTreeWidgetItem>
 #include <QVBoxLayout>
 
 AiKnowledgeBrowserWidget::AiKnowledgeBrowserWidget(const QString &customDbPath, QWidget *parent)
@@ -45,8 +51,17 @@ void AiKnowledgeBrowserWidget::buildUi()
     root->setContentsMargins(8, 8, 8, 8);
     root->setSpacing(6);
 
+    mMainTabs = new QTabWidget(this);
+    root->addWidget(mMainTabs, 1);
+
+    // ── Tab 0: Versioned Project Knowledge (AG09 / SEC04) ──────────────────
+    auto *kbTab = new QWidget(mMainTabs);
+    auto *kbLay = new QVBoxLayout(kbTab);
+    kbLay->setContentsMargins(6, 6, 6, 6);
+    kbLay->setSpacing(6);
+
     // 1. Classified local storage status & maintenance strip (SEC04)
-    auto *storageFrame = new QFrame(this);
+    auto *storageFrame = new QFrame(kbTab);
     storageFrame->setProperty("aiRole", QStringLiteral("card"));
     auto *storageLay = new QHBoxLayout(storageFrame);
     storageLay->setContentsMargins(10, 6, 8, 6);
@@ -67,47 +82,47 @@ void AiKnowledgeBrowserWidget::buildUi()
     storageLay->addWidget(mStorageStatusLabel, 1);
     storageLay->addWidget(migrateBtn, 0);
     storageLay->addWidget(purgeBtn, 0);
-    root->addWidget(storageFrame);
+    kbLay->addWidget(storageFrame);
 
     // 2. Search & Project Isolation Toolbar (AG09 FTS5)
     auto *searchRow = new QHBoxLayout();
     searchRow->setSpacing(6);
 
-    searchRow->addWidget(new QLabel(tr("Проект ID:"), this));
-    mProjectIdSpin = new QSpinBox(this);
+    searchRow->addWidget(new QLabel(tr("Проект ID:"), kbTab));
+    mProjectIdSpin = new QSpinBox(kbTab);
     mProjectIdSpin->setRange(1, 999999999);
     mProjectIdSpin->setValue(1);
     connect(mProjectIdSpin, QOverload<int>::of(&QSpinBox::valueChanged),
             this, [this](int) { refreshNow(); });
     searchRow->addWidget(mProjectIdSpin);
 
-    mSearchEdit = new QLineEdit(this);
+    mSearchEdit = new QLineEdit(kbTab);
     mSearchEdit->setClearButtonEnabled(true);
     mSearchEdit->setPlaceholderText(tr("Полнотекстовый поиск FTS5 (например: бетон, ЭОМ, ГОСТ)…"));
     connect(mSearchEdit, &QLineEdit::returnPressed, this, &AiKnowledgeBrowserWidget::refreshNow);
     searchRow->addWidget(mSearchEdit, 1);
 
-    auto *findBtn = new QPushButton(tr("Найти"), this);
+    auto *findBtn = new QPushButton(tr("Найти"), kbTab);
     findBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Search, dark, true, 12));
     findBtn->setProperty("aiRole", QStringLiteral("primary"));
     findBtn->setCursor(Qt::PointingHandCursor);
     connect(findBtn, &QPushButton::clicked, this, &AiKnowledgeBrowserWidget::refreshNow);
     searchRow->addWidget(findBtn);
 
-    auto *addBtn = new QPushButton(tr("Добавить"), this);
+    auto *addBtn = new QPushButton(tr("Добавить"), kbTab);
     addBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Plus, dark, false, 12));
     addBtn->setCursor(Qt::PointingHandCursor);
     connect(addBtn, &QPushButton::clicked, this, &AiKnowledgeBrowserWidget::onAddEntryClicked);
     searchRow->addWidget(addBtn);
 
-    root->addLayout(searchRow);
+    kbLay->addLayout(searchRow);
 
-    mStatsLabel = new QLabel(this);
+    mStatsLabel = new QLabel(kbTab);
     mStatsLabel->setStyleSheet(QStringLiteral("font-size: 8.2pt; color: %1;").arg(pal.textMuted.name()));
-    root->addWidget(mStatsLabel);
+    kbLay->addWidget(mStatsLabel);
 
     // 3. Split View: Left = active search hits; Right = version history + preview + rollback
-    auto *splitter = new QSplitter(Qt::Horizontal, this);
+    auto *splitter = new QSplitter(Qt::Horizontal, kbTab);
     splitter->setChildrenCollapsible(false);
 
     mHitsTable = new QTableWidget(0, 5, splitter);
@@ -170,7 +185,111 @@ void AiKnowledgeBrowserWidget::buildUi()
     splitter->setStretchFactor(0, 56);
     splitter->setStretchFactor(1, 44);
     splitter->setSizes({480, 380});
-    root->addWidget(splitter, 1);
+    kbLay->addWidget(splitter, 1);
+
+    mMainTabs->addTab(kbTab, AiDialogTheme::navIcon(AiIcon::Book, dark, 14), tr("База знаний проекта"));
+
+    // ── Tab 1: Project Semantic Graph & Impact Analysis (W6-1-05) ──────────
+    auto *graphTab = new QWidget(mMainTabs);
+    auto *graphLay = new QVBoxLayout(graphTab);
+    graphLay->setContentsMargins(6, 6, 6, 6);
+    graphLay->setSpacing(6);
+
+    auto *dirRow = new QHBoxLayout();
+    dirRow->setSpacing(6);
+    dirRow->addWidget(new QLabel(tr("Папка комплекта:"), graphTab));
+    mGraphDirEdit = new QLineEdit(graphTab);
+    mGraphDirEdit->setPlaceholderText(tr("Выберите папку комплекта (DWG/DXF, XLSX, DOCX, PDF, IFC/STEP)…"));
+    dirRow->addWidget(mGraphDirEdit, 1);
+
+    auto *browseDirBtn = new QPushButton(tr("Обзор…"), graphTab);
+    browseDirBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Folder, dark, false, 12));
+    browseDirBtn->setCursor(Qt::PointingHandCursor);
+    connect(browseDirBtn, &QPushButton::clicked, this, &AiKnowledgeBrowserWidget::onBrowseGraphDirClicked);
+    dirRow->addWidget(browseDirBtn);
+
+    auto *reindexBtn = new QPushButton(tr("Индексировать"), graphTab);
+    reindexBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Refresh, dark, false, 12));
+    reindexBtn->setCursor(Qt::PointingHandCursor);
+    connect(reindexBtn, &QPushButton::clicked, this, &AiKnowledgeBrowserWidget::reindexProjectGraphNow);
+    dirRow->addWidget(reindexBtn);
+
+    auto *healthBtn = new QPushButton(tr("Проверка связей"), graphTab);
+    healthBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Activity, dark, false, 12));
+    healthBtn->setCursor(Qt::PointingHandCursor);
+    connect(healthBtn, &QPushButton::clicked, this, &AiKnowledgeBrowserWidget::runProjectGraphHealthNow);
+    dirRow->addWidget(healthBtn);
+    graphLay->addLayout(dirRow);
+
+    auto *gSearchRow = new QHBoxLayout();
+    gSearchRow->setSpacing(6);
+    mGraphSearchEdit = new QLineEdit(graphTab);
+    mGraphSearchEdit->setClearButtonEnabled(true);
+    mGraphSearchEdit->setPlaceholderText(tr("Живой поиск по маркам, шифрам, осям, спецификациям (например: ЩО-2, Н-101, 123-2026-ЭОМ)…"));
+    connect(mGraphSearchEdit, &QLineEdit::textChanged, this, &AiKnowledgeBrowserWidget::onGraphSearchChanged);
+    connect(mGraphSearchEdit, &QLineEdit::returnPressed, this, &AiKnowledgeBrowserWidget::onGraphSearchChanged);
+    gSearchRow->addWidget(mGraphSearchEdit, 1);
+
+    auto *gFindBtn = new QPushButton(tr("Найти в графе"), graphTab);
+    gFindBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Search, dark, true, 12));
+    gFindBtn->setProperty("aiRole", QStringLiteral("primary"));
+    gFindBtn->setCursor(Qt::PointingHandCursor);
+    connect(gFindBtn, &QPushButton::clicked, this, &AiKnowledgeBrowserWidget::onGraphSearchChanged);
+    gSearchRow->addWidget(gFindBtn);
+    graphLay->addLayout(gSearchRow);
+
+    mGraphStatsLabel = new QLabel(tr("Укажите папку проекта и нажмите «Индексировать»."), graphTab);
+    mGraphStatsLabel->setStyleSheet(QStringLiteral("font-size: 8.2pt; color: %1;").arg(pal.textMuted.name()));
+    graphLay->addWidget(mGraphStatsLabel);
+
+    auto *gSplit = new QSplitter(Qt::Horizontal, graphTab);
+    gSplit->setChildrenCollapsible(false);
+
+    mGraphTree = new QTreeWidget(gSplit);
+    mGraphTree->setHeaderLabels({tr("Сущность / Марка"), tr("Тип"), tr("Точный локатор"), tr("Фрагмент")});
+    mGraphTree->setAlternatingRowColors(true);
+    mGraphTree->setRootIsDecorated(true);
+    mGraphTree->setSelectionMode(QAbstractItemView::SingleSelection);
+    mGraphTree->header()->setSectionResizeMode(QHeaderView::Interactive);
+    mGraphTree->setColumnWidth(0, 150);
+    mGraphTree->setColumnWidth(1, 100);
+    mGraphTree->setColumnWidth(2, 180);
+    mGraphTree->header()->setStretchLastSection(true);
+    connect(mGraphTree, &QTreeWidget::itemSelectionChanged,
+            this, &AiKnowledgeBrowserWidget::onGraphTreeSelectionChanged);
+    gSplit->addWidget(mGraphTree);
+
+    auto *impactPane = new QWidget(gSplit);
+    auto *impactLay = new QVBoxLayout(impactPane);
+    impactLay->setContentsMargins(0, 0, 0, 0);
+    impactLay->setSpacing(6);
+
+    auto *impHdr = new QHBoxLayout();
+    auto *impTitle = new QLabel(tr("Анализ влияния (Impact):"), impactPane);
+    impTitle->setStyleSheet(QStringLiteral("font-weight: 600;"));
+    mSendImpactToChatBtn = new QPushButton(tr("Отправить контекст связей в чат ИИ"), impactPane);
+    mSendImpactToChatBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::ChatAgent, dark, true, 12));
+    mSendImpactToChatBtn->setProperty("aiRole", QStringLiteral("primary"));
+    mSendImpactToChatBtn->setCursor(Qt::PointingHandCursor);
+    mSendImpactToChatBtn->setEnabled(false);
+    connect(mSendImpactToChatBtn, &QPushButton::clicked,
+            this, &AiKnowledgeBrowserWidget::triggerSendGraphContextToChat);
+    impHdr->addWidget(impTitle, 1);
+    impHdr->addWidget(mSendImpactToChatBtn, 0);
+    impactLay->addLayout(impHdr);
+
+    mImpactPreviewEdit = new QPlainTextEdit(impactPane);
+    mImpactPreviewEdit->setReadOnly(true);
+    mImpactPreviewEdit->setPlaceholderText(tr("Выберите узел в дереве вхождений для просмотра графа влияния и чеклиста проверок…"));
+    impactLay->addWidget(mImpactPreviewEdit, 1);
+
+    gSplit->addWidget(impactPane);
+    gSplit->setStretchFactor(0, 56);
+    gSplit->setStretchFactor(1, 44);
+    gSplit->setSizes({500, 380});
+    graphLay->addWidget(gSplit, 1);
+
+    mMainTabs->addTab(graphTab, AiDialogTheme::navIcon(AiIcon::Globe, dark, 14), tr("Граф комплекта"));
 }
 
 void AiKnowledgeBrowserWidget::setProjectId(int projectId)
@@ -209,7 +328,7 @@ void AiKnowledgeBrowserWidget::refreshStorageBanner()
     else if (sensLbl == QLatin1String("public")) sensLbl = tr("публичный");
 
     mStorageStatusLabel->setText(
-        tr("Локальное хранилище сессий: <b>%1</b> · Класс: %2 · Хранение: %3 дн. · Шифр.: %4 · Старых JSON: %5")
+        tr("Локальное хранилище сессий: <b>%1</b> · Класс: %2 · Хранение (TTL): %3 дн. · Шифр.: %4 · Старых JSON: %5")
             .arg(backendLbl, sensLbl)
             .arg(sum.value(QStringLiteral("retention_days")).toInt(30))
             .arg(sum.value(QStringLiteral("classified_sessions")).toInt(0))
@@ -470,13 +589,250 @@ QString AiKnowledgeBrowserWidget::storageStatusText() const
 }
 
 // ============================================================================
+// Project Semantic Graph & Impact tab (W6-1-05)
+// ============================================================================
+QString AiKnowledgeBrowserWidget::resolvedGraphDbPath() const
+{
+    if (!mGraphCustomDbPath.isEmpty()) return mGraphCustomDbPath;
+    if (!mGraphProjectDir.isEmpty()) return AiProjectSemanticGraph::defaultDbPathForProjectRoot(mGraphProjectDir);
+    return QDir(QDir::tempPath()).filePath(QStringLiteral("aicore_ui_project_graph.sqlite"));
+}
+
+void AiKnowledgeBrowserWidget::setProjectGraphDir(const QString &projectDir, const QString &graphDbPath)
+{
+    mGraphProjectDir = projectDir.trimmed();
+    mGraphCustomDbPath = graphDbPath.trimmed();
+    if (mGraphDirEdit) mGraphDirEdit->setText(mGraphProjectDir);
+    reindexProjectGraphNow();
+}
+
+void AiKnowledgeBrowserWidget::setGraphSearchQuery(const QString &query)
+{
+    if (mGraphSearchEdit) {
+        mGraphSearchEdit->setText(query);
+    }
+    refreshGraphSearch();
+}
+
+void AiKnowledgeBrowserWidget::reindexProjectGraphNow()
+{
+    if (mGraphDirEdit && !mGraphDirEdit->text().trimmed().isEmpty()) {
+        mGraphProjectDir = mGraphDirEdit->text().trimmed();
+    }
+    if (mGraphProjectDir.isEmpty() || !QFileInfo(mGraphProjectDir).isDir()) {
+        if (mGraphStatsLabel) {
+            mGraphStatsLabel->setText(tr("Укажите существующую папку проекта для индексации графа."));
+        }
+        return;
+    }
+    AiProjectSemanticGraph graph(resolvedGraphDbPath());
+    const AiProjectGraphIndexStats st = graph.indexDirectory(mGraphProjectDir);
+    if (mGraphStatsLabel) {
+        if (st.ok) {
+            mGraphStatsLabel->setText(
+                tr("Граф проекта: %1 док. (парсинг: %2, из кэша: %3) · Сущностей: %4 · Связей: %5 · %6 · %7 мс")
+                    .arg(st.totalDocuments)
+                    .arg(st.parsedDocuments)
+                    .arg(st.skippedUnchangedDocuments)
+                    .arg(st.totalEntities)
+                    .arg(st.totalEdges)
+                    .arg(st.usedFts5 ? QStringLiteral("FTS5") : QStringLiteral("LIKE"))
+                    .arg(st.elapsedMs));
+        } else {
+            mGraphStatsLabel->setText(tr("Ошибка индексации графа: %1").arg(st.error));
+        }
+    }
+    refreshGraphSearch();
+}
+
+void AiKnowledgeBrowserWidget::runProjectGraphHealthNow()
+{
+    AiProjectSemanticGraph graph(resolvedGraphDbPath());
+    const AiGraphHealthReport rep = graph.checkHealthAndRevisions();
+    if (!mImpactPreviewEdit) return;
+    QStringList lines;
+    lines << tr("Сводка целостности комплекта (%1 док., %2 сущностей, %3 связей):")
+                 .arg(rep.totalDocuments).arg(rep.totalEntities).arg(rep.totalEdges);
+    lines << tr("- Битые ссылки: %1 | Неразрешённые XRef: %2 | Конфликты кол-ва: %3 | Конфликты мощности: %4 | Рассинхрон Изм.: %5")
+                 .arg(rep.brokenReferencesCount)
+                 .arg(rep.unresolvedXrefsCount)
+                 .arg(rep.quantityConflictsCount)
+                 .arg(rep.powerConflictsCount)
+                 .arg(rep.revisionMismatchesCount);
+    for (const auto &iss : rep.issues) {
+        lines << QStringLiteral("[%1/%2] %3 (%4)").arg(iss.severity, iss.code, iss.summary, iss.locatorA.humanLabel());
+    }
+    if (rep.issues.isEmpty()) {
+        lines << tr("Замечаний целостности и рассинхронизаций ревизий не обнаружено.");
+    }
+    mImpactPreviewEdit->setPlainText(lines.join(QLatin1Char('\n')));
+    if (mSendImpactToChatBtn) mSendImpactToChatBtn->setEnabled(true);
+}
+
+void AiKnowledgeBrowserWidget::onBrowseGraphDirClicked()
+{
+    const QString picked = QFileDialog::getExistingDirectory(this, tr("Выберите папку проекта"), mGraphProjectDir);
+    if (!picked.isEmpty()) {
+        setProjectGraphDir(picked, mGraphCustomDbPath);
+    }
+}
+
+void AiKnowledgeBrowserWidget::onGraphSearchChanged()
+{
+    refreshGraphSearch();
+}
+
+void AiKnowledgeBrowserWidget::refreshGraphSearch()
+{
+    if (!mGraphTree) return;
+    mGraphTree->clear();
+    const QString q = mGraphSearchEdit ? mGraphSearchEdit->text().trimmed() : QString();
+    const QString db = resolvedGraphDbPath();
+    if (!QFileInfo::exists(db)) return;
+
+    AiProjectSemanticGraph graph(db);
+    if (q.isEmpty()) {
+        // Show indexed documents overview when query is empty
+        for (const auto &d : graph.listDocuments()) {
+            auto *top = new QTreeWidgetItem(mGraphTree);
+            top->setText(0, QFileInfo(d.filePath).fileName());
+            top->setText(1, d.format.toUpper());
+            top->setText(2, d.docCode.isEmpty() ? d.filePath : d.docCode);
+            top->setText(3, d.docRevision.isEmpty() ? d.docTitle : tr("Изм. %1 · %2").arg(d.docRevision, d.docTitle));
+            top->setData(0, Qt::UserRole, d.filePath);
+        }
+        return;
+    }
+
+    AiGraphSearchRequest sReq;
+    sReq.query = q;
+    sReq.limit = 80;
+    mLastGraphSearch = graph.search(sReq);
+
+    QHash<QString, QTreeWidgetItem *> groupByNorm;
+    for (const auto &h : mLastGraphSearch.hits) {
+        const QString gKey = h.entity.normalizedKey.isEmpty() ? h.entity.rawKey : h.entity.normalizedKey;
+        QTreeWidgetItem *parentItem = groupByNorm.value(gKey, nullptr);
+        if (!parentItem) {
+            parentItem = new QTreeWidgetItem(mGraphTree);
+            parentItem->setText(0, h.entity.rawKey);
+            parentItem->setText(1, h.entity.entityKind);
+            parentItem->setText(2, QString());
+            parentItem->setText(3, tr("Ключ: %1").arg(gKey));
+            parentItem->setData(0, Qt::UserRole, h.entity.rawKey);
+            groupByNorm.insert(gKey, parentItem);
+        }
+        auto *child = new QTreeWidgetItem(parentItem);
+        child->setText(0, h.entity.rawKey);
+        child->setText(1, h.entity.entityKind);
+        child->setText(2, h.entity.locator.humanLabel());
+        child->setText(3, h.entity.textSnippet.left(140));
+        child->setData(0, Qt::UserRole, h.entity.rawKey);
+    }
+    mGraphTree->expandAll();
+    if (mGraphTree->topLevelItemCount() > 0) {
+        mGraphTree->setCurrentItem(mGraphTree->topLevelItem(0));
+        onGraphTreeSelectionChanged();
+    } else if (mImpactPreviewEdit) {
+        mImpactPreviewEdit->setPlainText(tr("Совпадений по запросу «%1» не найдено.").arg(q));
+        if (mSendImpactToChatBtn) mSendImpactToChatBtn->setEnabled(false);
+    }
+}
+
+void AiKnowledgeBrowserWidget::onGraphTreeSelectionChanged()
+{
+    if (!mGraphTree) return;
+    const QList<QTreeWidgetItem *> sel = mGraphTree->selectedItems();
+    if (sel.isEmpty()) return;
+    const QString target = sel.first()->data(0, Qt::UserRole).toString().trimmed();
+    if (!target.isEmpty()) {
+        updateImpactPanelForTarget(target);
+    }
+}
+
+void AiKnowledgeBrowserWidget::updateImpactPanelForTarget(const QString &target)
+{
+    AiProjectSemanticGraph graph(resolvedGraphDbPath());
+    AiGraphImpactRequest iReq;
+    iReq.target = target;
+    iReq.maxHops = 2;
+    mLastGraphImpact = graph.analyzeImpact(iReq);
+
+    if (!mImpactPreviewEdit) return;
+    if (!mLastGraphImpact.ok) {
+        mImpactPreviewEdit->setPlainText(tr("Не удалось выполнить анализ влияния: %1").arg(mLastGraphImpact.error));
+        if (mSendImpactToChatBtn) mSendImpactToChatBtn->setEnabled(false);
+        return;
+    }
+
+    QStringList lines;
+    lines << tr("Объект анализа: %1 (ключ: %2)").arg(mLastGraphImpact.target, mLastGraphImpact.normalizedTarget);
+    lines << tr("Затронуто документов: %1 · Связей пройдено: %2 (%3 мс)")
+                 .arg(mLastGraphImpact.affectedDocuments.size())
+                 .arg(mLastGraphImpact.traversedEdges.size())
+                 .arg(mLastGraphImpact.elapsedMs);
+    lines << QString();
+    lines << tr("Затронутые документы и локаторы:");
+    for (const auto &ad : mLastGraphImpact.affectedDocuments) {
+        QStringList locs;
+        for (int i = 0; i < std::min<int>(ad.matchedEntities.size(), 3); ++i) {
+            locs << ad.matchedEntities[i].locator.humanLabel();
+        }
+        lines << QStringLiteral("  [hop %1] %2 (%3) — %4")
+                     .arg(ad.hopDistance)
+                     .arg(QFileInfo(ad.filePath).fileName(), ad.format.toUpper(), locs.join(QStringLiteral("; ")));
+    }
+    if (!mLastGraphImpact.recommendedChecks.isEmpty()) {
+        lines << QString();
+        lines << tr("Рекомендуемые проверки / правки:");
+        for (const QString &chk : mLastGraphImpact.recommendedChecks) {
+            lines << QStringLiteral("  - %1").arg(chk);
+        }
+    }
+    mImpactPreviewEdit->setPlainText(lines.join(QLatin1Char('\n')));
+    if (mSendImpactToChatBtn) mSendImpactToChatBtn->setEnabled(!mLastGraphImpact.affectedDocuments.isEmpty());
+}
+
+int AiKnowledgeBrowserWidget::graphTreeItemCount() const
+{
+    if (!mGraphTree) return 0;
+    int total = 0;
+    for (int i = 0; i < mGraphTree->topLevelItemCount(); ++i) {
+        const auto *top = mGraphTree->topLevelItem(i);
+        total += std::max(1, top->childCount());
+    }
+    return total;
+}
+
+QString AiKnowledgeBrowserWidget::impactPreviewText() const
+{
+    return mImpactPreviewEdit ? mImpactPreviewEdit->toPlainText() : QString();
+}
+
+QString AiKnowledgeBrowserWidget::buildSelectedGraphContextPrompt() const
+{
+    const QString preview = impactPreviewText().trimmed();
+    if (preview.isEmpty()) return {};
+    return tr("Контекст графа проекта (%1):\n%2\n\nПроверь затронутые документы и предложи план согласованных правок.")
+        .arg(mGraphProjectDir, preview);
+}
+
+void AiKnowledgeBrowserWidget::triggerSendGraphContextToChat()
+{
+    const QString ctx = buildSelectedGraphContextPrompt();
+    if (!ctx.isEmpty()) {
+        emit sendGraphContextToChatRequested(ctx);
+    }
+}
+
+// ============================================================================
 // AiKnowledgeBrowserDialog
 // ============================================================================
 
 AiKnowledgeBrowserDialog::AiKnowledgeBrowserDialog(QWidget *parent, const QString &customDbPath)
     : QDialog(parent)
 {
-    setWindowTitle(tr("📚 База знаний проектов (FTS5) и классифицированное хранилище"));
+    setWindowTitle(tr("База знаний проектов и граф комплекта"));
     resize(980, 620);
 
     const bool dark = (AiHostRegistry::host()->themeOverride() == 2) ||

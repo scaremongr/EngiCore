@@ -360,6 +360,7 @@ const QList<AiToolDescriptor> &AiToolAccessPolicy::coreToolDescriptors()
         list << makeDesc("read_spilled_tool_output", "core", E::ReadInput, false, true, "Read a paged chunk of a spilled tool output from the current session");
         list << makeDesc("delegate_engineering_task", "runtime", E::ReadInput, false, false, "Delegate a bounded domain-neutral engineering sub-task to an isolated sub-agent");
         list << makeDesc("list_attached_folder", "context", E::ReadInput, false, true, "List files inside caller-attached folders");
+        list << makeDesc("query_project_graph", "context", E::ReadInput | E::CreateTempFile | E::ManagedLocalCad, false, true, "Incremental SQLite/FTS5 project semantic graph search, impact analysis, and revision/health audit");
         list << makeDesc("ask_user_options", "ui", E::UiInteraction, false, true, "Present structured choice UI to user");
 
         // ── Scheduler ───────────────────────────────────────────────────────
