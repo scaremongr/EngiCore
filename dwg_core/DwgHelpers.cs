@@ -227,6 +227,7 @@ namespace AiDwgCore
                     warnings?.Add("DXF has no class markers (group 100): read by the R12 rules.");
                 }
                 PatchDxfSpatialFilters(path, doc);
+                RestoreModelSpace(doc, warnings);
                 return doc;
             }
             catch (Exception ex) when (ex is KeyNotFoundException || ex is NullReferenceException || ex is InvalidOperationException)
@@ -259,6 +260,26 @@ namespace AiDwgCore
                 }
                 throw;
             }
+        }
+
+        /// <summary>
+        /// Some converters write the model space block as anonymous "*U" and keep "*MODEL_SPACE" only as its true name
+        /// in the extended data. The library then adds an empty model space and the whole drawing looks blank.
+        /// </summary>
+        private static void RestoreModelSpace(CadDocument doc, List<string> warnings)
+        {
+            var model = doc.ModelSpace;
+            var real = doc.BlockRecords.FirstOrDefault(b => b != model && b.Layout == null && b.Name.StartsWith("*U", StringComparison.OrdinalIgnoreCase) &&
+                b.ExtendedData.Any(x => x.Value.Records.OfType<ACadSharp.XData.ExtendedDataString>()
+                    .Any(r => string.Equals(r.Value, "*Model_Space", StringComparison.OrdinalIgnoreCase))));
+            if (real == null) return;
+            var moved = real.Entities.ToList();
+            foreach (var e in moved)
+            {
+                real.Entities.Remove(e);
+                model.Entities.Add(e);
+            }
+            warnings?.Add($"DXF: model space is stored under the name {real.Name}; {moved.Count} objects restored.");
         }
 
         /// <summary>

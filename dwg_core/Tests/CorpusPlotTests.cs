@@ -548,6 +548,31 @@ namespace AiDwgCore.Tests
             check(Text(res4).Contains("не помещается"), "Corpus paper: no warning about a cut drawing: " + Text(res4));
         }
 
+        internal static void CheckRenamedModelSpace(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_dxf")).FullName;
+            var doc = new CadDocument(ACadVersion.AC1015);
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(200, 100, 0)));
+            doc.ModelSpace.Entities.Add(new Circle { Center = new XYZ(100, 50, 0), Radius = 20 });
+            string dxf = Path.Combine(dir, "u.dxf");
+            ACadSharp.IO.DxfWriter.Write(dxf, doc);
+            string text = File.ReadAllText(dxf).Replace("\r\n", "\n");
+            // The record and its block get the anonymous name, the true name goes to the extended data.
+            text = System.Text.RegularExpressions.Regex.Replace(text, @"\*Model_Space", "*U", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            // R14 files have no layouts.
+            text = System.Text.RegularExpressions.Regex.Replace(text, @"(AcDbBlockTableRecord\n  2\n\*U\n)340\n\w+\n", "$1");
+            text = System.Text.RegularExpressions.Regex.Replace(text, @"  0\nSECTION\n  2\nOBJECTS\n[\s\S]*?  0\nENDSEC\n", "");
+            int name = text.IndexOf("AcDbBlockTableRecord\n  2\n*U\n", StringComparison.Ordinal);
+            check(name > 0, "Corpus DXF: test file layout changed");
+            int end = text.IndexOf("\n  0\nBLOCK_RECORD\n", name, StringComparison.Ordinal) + 1;
+            text = text.Insert(end, "1001\nACAD\n1000\n*MODEL_SPACE\n");
+            File.WriteAllText(dxf, text);
+            var warnings = new List<string>();
+            var back = DwgHelpers.LoadDocumentFromDisk(dxf, warnings);
+            check(back.ModelSpace.Entities.Count() == 2 && warnings.Any(w => w.Contains("model space")),
+                $"Corpus DXF: {back.ModelSpace.Entities.Count()} objects of 2 in the model space: " + string.Join("; ", warnings));
+        }
+
         internal static void CheckPdfComparer(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_compare")).FullName;

@@ -90,6 +90,8 @@ namespace AiDwgCore.Tests
             passed.Add("corpus_byblock_in_dimension");
             CorpusPlotTests.CheckMissingPaper(dir, Assert);
             passed.Add("corpus_missing_paper");
+            CorpusPlotTests.CheckRenamedModelSpace(dir, Assert);
+            passed.Add("corpus_dxf_model_space");
             CorpusPlotTests.CheckPdfComparer(dir, Assert);
             passed.Add("corpus_pdf_comparer");
             CorpusPlotTests.CheckAttributesAndLayouts(dir, Assert);
