@@ -4,6 +4,7 @@
 #include "AiCore_global.h"
 #include "engineering/AiIfcModelIndex.h"
 
+#include <QDateTime>
 #include <QJsonObject>
 #include <QList>
 #include <QString>
@@ -40,6 +41,7 @@ struct AICORE_EXPORT AiInfoCheckReport
     int unhandledRuleCount = 0;
     QStringList unhandledRuleIds;
     QStringList unhandledRuleReasons;
+    QStringList rulesWithoutElements; // evaluated, but the model has no element of the class
     QList<AiInfoRequirementFinding> findings;
 
     QJsonObject toJson() const;
@@ -54,6 +56,8 @@ struct AICORE_EXPORT AiBcfTopic
     QString topicStatus = QStringLiteral("Open");
     QString priority = QStringLiteral("Normal");
     QString ifcGlobalId;
+    QStringList otherIfcGlobalIds; // further elements to select, the second side of a clash
+    QDateTime creationDate;        // now when not set
     AiVec3d cameraPositionMeters;
     AiVec3d cameraDirection{0.0, 1.0, 0.0};
     AiVec3d cameraUpVector{0.0, 0.0, 1.0};

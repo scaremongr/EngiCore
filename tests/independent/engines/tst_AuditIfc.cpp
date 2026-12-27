@@ -7,6 +7,7 @@
 #include "AiBimEngine.h"
 #include "AiOoxmlArchive.h"
 #include "engineering/AiBcfIssueExporter.h"
+#include "engineering/AiIfc3dSceneRenderer.h"
 #include "engineering/AiIfc2dSlicer.h"
 #include "engineering/AiIfcBuilder.h"
 #include "engineering/AiIfcGeometryProvider.h"
@@ -15,6 +16,7 @@
 #include "engineering/AiSpatialClashEngine.h"
 #include "twin/AiBuildingIr.h"
 
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QTemporaryDir>
 #include <cmath>
@@ -369,6 +371,32 @@ class AuditIfc : public QObject
             if (t.contains(QString::fromUtf8(k))) return true;
         return false;
     }
+    static double ringArea(const QJsonArray &ring)
+    {
+        double a = 0;
+        for (int i = 0; i < ring.size(); ++i) {
+            const QJsonArray p = ring.at(i).toArray(), q = ring.at((i + 1) % ring.size()).toArray();
+            a += p.at(0).toDouble() * q.at(1).toDouble() - q.at(0).toDouble() * p.at(1).toDouble();
+        }
+        return std::fabs(a) / 2e6;
+    }
+    /// Area of all hatched figures of a view, m2: boundaries and polylines with a hatch, less the islands of the hatch.
+    static double cutArea(const AiLayout2dScene &s)
+    {
+        double a = 0;
+        for (const auto &b : s.boundaries)
+            for (const auto &poly : b.resolvedPolygonsMm) {
+                QJsonArray ring;
+                for (const auto &p : poly) ring.append(QJsonArray{p.xMm, p.yMm});
+                a += ringArea(ring);
+            }
+        for (const auto &sp : s.specialElements) {
+            if (sp.props.value("hatch_pattern").toString().isEmpty()) continue;
+            a += ringArea(sp.props.value("points").toArray());
+            for (const QJsonValue &h : sp.props.value("hatch_holes").toArray()) a -= ringArea(h.toArray());
+        }
+        return a;
+    }
     bool slice(const QString &path, const AiIfcSliceOptions &o, AiIfcSliceResult &r, AiLayout2dScene &scene, double &dx)
     {
         if (!AiIfc2dSlicer::sliceIfcToBundle(path, o, r) || r.bundle.views.isEmpty()) return false;
@@ -633,9 +661,78 @@ private slots:
 
     void unsupportedGeometryIsReportedByTheProvider()
     {
-        // Wall clipped by a half space: honest "unsupported" at provider level (correct behaviour)
-        const QString f = clippedWallFile();
-        QCOMPARE(geometry(f).unsupportedCount, 1);
+        // A sphere bounded by one IfcSphericalSurface face: curved faces of advanced breps are not modelled.
+        Model m;
+        const int sph = m.add(QStringLiteral("IFCSPHERICALSURFACE(#%1,1.)").arg(m.axis3(0, 0, 0)));
+        const int v = m.add(QStringLiteral("IFCVERTEXPOINT(#%1)").arg(m.pt(0, 0, 1)));
+        const int loop = m.add(QStringLiteral("IFCVERTEXLOOP(#%1)").arg(v));
+        const int bound = m.add(QStringLiteral("IFCFACEOUTERBOUND(#%1,.T.)").arg(loop));
+        const int face = m.add(QStringLiteral("IFCADVANCEDFACE((#%1),#%2,.T.)").arg(bound).arg(sph));
+        const int shell = m.add(QStringLiteral("IFCCLOSEDSHELL((#%1))").arg(face));
+        const int brep = m.add(QStringLiteral("IFCADVANCEDBREP(#%1)").arg(shell));
+        const int p = m.element("IFCBUILDINGELEMENTPROXY", "Ball", m.place(m.storeyPl, m.axis3(0, 0, 0)), m.shape({brep}, "AdvancedBrep"));
+        m.contain({p});
+        const AiIfcGeometryProviderReport r = geometry(write("curved_brep.ifc", m));
+        QCOMPARE(r.unsupportedCount, 1);
+        QVERIFY(r.warnings().join(QLatin1Char(' ')).contains(QLatin1String("IFCBUILDINGELEMENTPROXY x 1")));
+    }
+
+    void wallClippedByHalfSpaceIsCut()
+    {
+        // 4 x 0.2 x 3 wall cut at z = 2.5: 2.0 m3
+        const AiIfcGeometryProviderReport r = geometry(clippedWallFile());
+        QCOMPARE(r.exactCount, 3);
+        CLOSE(r.geometries.first().netVolumeM3, 2.0, 1e-6);
+        CLOSE(r.geometries.first().worldBounds.max.z, 2.5, 1e-6);
+    }
+
+    void dumpSampleGeometry()
+    {
+        // Input of audit_ifc_samples.py: every element of the files in AUDIT_IFC_SAMPLES as one line of AUDIT_IFC_SAMPLES_OUT.
+        const QString dir = qEnvironmentVariable("AUDIT_IFC_SAMPLES");
+        if (dir.isEmpty()) QSKIP("AUDIT_IFC_SAMPLES is not set");
+        QFile out(qEnvironmentVariable("AUDIT_IFC_SAMPLES_OUT"));
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        for (const QString &name : QDir(dir).entryList({QStringLiteral("*.ifc")}, QDir::Files, QDir::Name)) {
+            QElapsedTimer t;
+            t.start();
+            const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(dir + QLatin1Char('/') + name);
+            const AiIfcGeometryProviderReport r = AiIfcGeometryProvider::extractFromIfcFile({}, idx);
+            out.write(QStringLiteral("F\t%1\t%2\t%3 ms\t%4\n").arg(name).arg(idx.isOk() ? "ok" : "error").arg(t.elapsed())
+                          .arg(idx.diagnostics().errorMessage + r.warnings().join(QLatin1Char(' '))).toUtf8());
+            QJsonArray classes; // every class against every class: the heaviest clash check of the file
+            for (const AiIfcElementGeometry &g : r.geometries) if (!classes.contains(g.ifcClass)) classes.append(g.ifcClass);
+            t.restart();
+            const QJsonObject c = result(clash(dir + QLatin1Char('/') + name, {{"classes_a", classes}, {"classes_b", classes}, {"clearance_m", 0.05}}));
+            out.write(QStringLiteral("C\t%1\t%2 ms\t%3 elements, %4 candidates, %5 hard, %6 touch, %7 clearance, %8 unverified\n").arg(name).arg(t.elapsed())
+                          .arg(c.value("discipline_a_elements").toInt()).arg(c.value("broadphase_candidates_count").toInt())
+                          .arg(c.value("confirmed_hard_clash_count").toInt()).arg(c.value("confirmed_touch_count").toInt())
+                          .arg(c.value("clearance_violation_count").toInt()).arg(c.value("unverified_candidate_count").toInt()).toUtf8());
+            // Plan and both sections: cut area to be compared with the section of the reference mesh.
+            AiAabb3d all;
+            for (const AiIfcElementGeometry &g : r.geometries) if (g.worldBounds.valid) { all.includePoint(g.worldBounds.min); all.includePoint(g.worldBounds.max); }
+            // Without storeys the plan starts at the lowest point, rounded to a millimetre.
+            const double plan = (idx.indexedStoreys().isEmpty() ? std::round(all.min.z * 1000) / 1000 : idx.indexedStoreys().first().worldZM) + 1.2;
+            for (const char *axis : {"z", "y", "x"}) {
+                AiIfcSliceOptions o;
+                o.views = QStringList{*axis == 'z' ? "plan" : "section"};
+                o.sectionAxis = QLatin1String(axis);
+                o.hasSectionCutCoordM = true;
+                o.sectionCutCoordM = (*axis == 'y' ? 0.47 * all.min.y + 0.53 * all.max.y : 0.47 * all.min.x + 0.53 * all.max.x);
+                AiIfcSliceResult sr; AiLayout2dScene sc; double dx = 0;
+                t.restart();
+                const bool ok = slice(dir + QLatin1Char('/') + name, o, sr, sc, dx);
+                out.write(QStringLiteral("S\t%1\t%2\t%3\t%4\t%5\t%6\n").arg(name).arg(axis).arg(*axis == 'z' ? plan : o.sectionCutCoordM, 0, 'g', 12)
+                              .arg(ok ? cutArea(sc) : 0.0, 0, 'g', 12).arg(t.elapsed()).arg(ok ? sr.warnings.join(QLatin1Char(' ')) : sr.error).toUtf8());
+            }
+            for (const AiIfcElementGeometry &g : r.geometries) {
+                const AiAabb3d &b = g.worldBounds;
+                out.write(QStringLiteral("E\t%1\t%2\t%3\t%4\t%5\t%6").arg(name).arg(g.address.stepId).arg(g.ifcClass, aiIfcGeometryAccuracyToString(g.accuracy), g.approximationNote)
+                              .arg(g.netVolumeM3, 0, 'g', 12).toUtf8());
+                for (double x : {b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z}) out.write("\t" + QByteArray::number(x, 'g', 12));
+                out.write("\n");
+            }
+        }
     }
 
     // ------------------------------------------------------------------ index, quantities, text
@@ -1162,9 +1259,7 @@ private slots:
         o.sectionCutCoordM = .15;
         AiIfcSliceResult r; AiLayout2dScene s; double dx = 0;
         QVERIFY2(slice(write("section_along.ifc", m), o, r, s, dx), qPrintable(r.error));
-        double a = 0;
-        for (const auto &b : s.boundaries) if (b.kind == QLatin1String("rect")) a += b.boundsMm.widthMm() * b.boundsMm.depthMm() / 1e6;
-        CLOSE(a, 16.2, .01);
+        CLOSE(cutArea(s), 16.2, .01);
     }
 
     void sectionAcrossWallAndPosition()
@@ -1203,8 +1298,102 @@ private slots:
         o.sectionCutCoordM = 4;
         AiIfcSliceResult r; AiLayout2dScene s; double dx = 0;
         QVERIFY2(slice(write("section_gable.ifc", m), o, r, s, dx), qPrintable(r.error));
-        for (const auto &b : s.boundaries)
-            if (b.boundsMm.minY > 2900) CLOSE(b.kind == QLatin1String("rect") ? b.boundsMm.widthMm() * b.boundsMm.depthMm() / 1e6 : 6.0, 6.0, .01);
+        CLOSE(cutArea(s), 6.0 + 0.3 * 3.0, .01); // roof and wall
+    }
+
+    void sectionAcrossXIsNotAMirrorImage()
+    {
+        // y grows to the right on the sheet, so the viewer looks to -x: the box at x = 0 is behind the plane x = 2,
+        // the box at x = 4 is behind the viewer.
+        Model m;
+        m.contain({m.element("IFCBUILDINGELEMENTPROXY", "Seen", m.place(m.storeyPl, m.axis3(0, 1, 0)), m.shape({m.box(0, 0, 0, 1, 1, 1)})),
+                   m.element("IFCBUILDINGELEMENTPROXY", "Not seen", m.place(m.storeyPl, m.axis3(4, 6, 0)), m.shape({m.box(0, 0, 0, 1, 1, 1)}))});
+        AiIfcSliceOptions o;
+        o.views = QStringList{"section"};
+        o.sectionAxis = QStringLiteral("x");
+        o.hasSectionCutCoordM = true;
+        o.sectionCutCoordM = 2;
+        AiIfcSliceResult r; AiLayout2dScene s; double dx = 0;
+        QVERIFY2(slice(write("section_view_side.ifc", m), o, r, s, dx), qPrintable(r.error));
+        int lines = 0;
+        for (const auto &sp : s.specialElements) {
+            if (!sp.id.startsWith(QLatin1String("ifc_sec_bg"))) continue;
+            ++lines;
+            QVERIFY(sp.boundsMm.minX - dx > 900 && sp.boundsMm.maxX - dx < 2100);
+        }
+        QCOMPARE(lines, 4);
+        QVERIFY2(!r.warnings.isEmpty(), "the plane cuts nothing, this must be said");
+    }
+
+    void meshWithTJointsIsAClosedBody()
+    {
+        // Unit cube, the top is split in two along x = 0.5, the side faces keep their long edges: closed, 1 m3
+        Model m;
+        const int pts = m.add(QStringLiteral("IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(1.,1.,0.),(0.,1.,0.),(0.,0.,1.),(1.,0.,1.),(1.,1.,1.),(0.,1.,1.),(0.5,0.,1.),(0.5,1.,1.)))"));
+        QStringList f;
+        for (const char *l : {"1,4,3,2", "1,2,6,5", "2,3,7,6", "3,4,8,7", "4,1,5,8", "5,9,10,8", "9,6,7,10"})
+            f << QStringLiteral("#%1").arg(m.add(QStringLiteral("IFCINDEXEDPOLYGONALFACE((%1))").arg(QLatin1String(l))));
+        const int body = m.add(QStringLiteral("IFCPOLYGONALFACESET(#%1,.T.,(%2),$)").arg(pts).arg(f.join(QLatin1Char(','))));
+        m.contain({m.element("IFCBUILDINGELEMENTPROXY", "Cube", m.place(m.storeyPl, m.axis3(0, 0, 0)), m.shape({body}, "Tessellation"))});
+        const QString path = write("t_joints.ifc", m);
+        const auto idx = AiIfcModelIndex::loadFromFile(path);
+        const auto rep = AiIfcGeometryProvider::extractFromIfcFile(path, idx);
+        QCOMPARE(rep.geometries.size(), 1);
+        QVERIFY(rep.geometries.first().hasSolid);
+        CLOSE(rep.geometries.first().netVolumeM3, 1.0, 1e-9);
+    }
+
+    void sceneShowsTheRealBody()
+    {
+        // Wall 6 x 0.3 x 3 with a window 1.2 x 1.5 and a round hole D0.4: V = 0.3 * (18 - 1.8 - pi 0.04) = 4.82230 m3.
+        // Drawn lines without the round hole: 12 edges of the wall 37.2 m, two outlines 10.8 m and 4 reveals 1.2 m = 49.2 m.
+        for (const bool withRound : {false, true}) {
+            Model m;
+            const int wp = m.place(m.storeyPl, m.axis3(0, 0, 0));
+            const int w = m.element("IFCWALL", "W", wp, m.shape({m.box(0, 0, 0, 6, .3, 3)}));
+            m.opening(w, m.place(wp, m.axis3(2, 0, 1)), m.shape({m.box(0, -.1, 0, 1.2, .5, 1.5)}));
+            if (withRound) m.opening(w, m.place(wp, m.axis3(5, -.1, 1.5, {0, 1, 0}, {1, 0, 0})), m.shape({m.extrude(m.circle(.2), .5)}));
+            // A pipe D0.3 through the round hole does not touch the wall, a light fixture inside the wall does
+            const int p = m.element("IFCFLOWSEGMENT", "P", m.place(m.storeyPl, m.axis3(5, -1, 1.5, {0, 1, 0}, {1, 0, 0})), m.shape({m.extrude(m.circle(.15), 2.5)}));
+            const int l = m.element("IFCFLOWTERMINAL", "L", m.place(m.storeyPl, m.axis3(1, .1, 2)), m.shape({m.box(0, 0, 0, .1, .1, .1)}));
+            m.contain({w, p, l});
+            AiIfc3dScene scene;
+            QString err;
+            QVERIFY2(scene.loadFromIfcFile(write("scene.ifc", m), &err), qPrintable(err));
+            double vol = 0, lines = 0;
+            for (const auto &e : scene.elements()) {
+                if (e.ifcClass != QLatin1String("IFCWALL")) continue;
+                QVERIFY(e.hasSolid);
+                QCOMPARE(e.faceEdgeMasks.size(), e.surfaceFaces.size());
+                for (int i = 0; i < e.surfaceFaces.size(); ++i) {
+                    const auto &v = e.surfaceFaces.at(i).vertices;
+                    for (int k = 1; k + 1 < v.size(); ++k) {
+                        const AiVec3d a = v.at(0), b = v.at(k), c = v.at(k + 1);
+                        vol += (a.x * (b.y * c.z - b.z * c.y) + a.y * (b.z * c.x - b.x * c.z) + a.z * (b.x * c.y - b.y * c.x)) / 6;
+                    }
+                    for (int k = 0; k < v.size(); ++k) {
+                        const AiVec3d a = v.at(k), b = v.at((k + 1) % v.size());
+                        if (e.faceEdgeMasks.at(i) >> k & 1u) lines += std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)) / 2;
+                    }
+                }
+            }
+            CLOSE(vol, withRound ? .3 * (16.2 - M_PI * .04) : .3 * 16.2, withRound ? 1e-3 : 1e-9);
+            if (!withRound) CLOSE(lines, 49.2, 1e-6);
+            // A horizontal section through the wall is filled, seen from above the pick lands on the cut
+            AiIfc3dRenderOptions ro;
+            ro.camera = AiIfc3dCamera::fromPreset("top");
+            ro.clipZEnabled = true;
+            ro.clipZMaxMeters = 1.2;
+            const auto pick = scene.pickSurfacePoint(scene.projectToViewport({.5, .15, 1.2}, ro), ro);
+            QVERIFY(pick.hit);
+            CLOSE(pick.point.z, 1.2, 1e-6);
+            const AiIfc3dClashReport rep = scene.findClashes();
+            QVERIFY(rep.ok);
+            QStringList names;
+            for (const auto &c : rep.clashes) names << c.nameA;
+            names.sort();
+            QCOMPARE(names, withRound ? QStringList{"L"} : (QStringList{"L", "P"}));
+        }
     }
 
     // ------------------------------------------------------------------ export from the Twin
@@ -1426,6 +1615,193 @@ private slots:
             seen << mt.captured(1);
         }
         QVERIFY(seen.size() > 30);
+    }
+
+    /// A three storey model with everything the exporter knows, in the units of the Twin (mm).
+    static QByteArray richTwin()
+    {
+        return R"T({"schema_version":1,"domain":"aec_building_v1","project":{"code":"RICH","name":"Модель %1 'проба'","units":"mm"},
+"parameters":{"slab_material":{"value":"Бетон B25"},"roof_material":"Мембрана","roof_thickness_mm":350},
+"datums":{"x":[{"id":"1","coord_mm":0},{"id":"2","coord_mm":4000},{"id":"3","coord_mm":8000}],
+"y":[{"id":"A","coord_mm":0},{"id":"B","coord_mm":3000},{"id":"C","coord_mm":6000}],
+"z":[{"id":"L1","name":"Этаж 1","coord_mm":0,"meta":{"slab_thickness_mm":200,"clear_height_mm":3000}},
+{"id":"L2","name":"Этаж 2","coord_mm":3300,"meta":{"slab_thickness_mm":200,"clear_height_mm":3000}},
+{"id":"L3","name":"Этаж 3","coord_mm":6600,"meta":{"slab_thickness_mm":200,"clear_height_mm":2800}}]},
+"nodes":[
+{"id":"PLATE","kind":"plate","name":"Лист %2 6 мм","ifc_class":"IfcPlate","material":"C245","level":"L1","geometry_3d":{"kind":"box","min_mm":[0,0,0],"max_mm":[200,100,6]},"props":{"mass_kg":0.942,"set":[1,2],"note %1":"текст %3"}},
+{"id":"PIPE","kind":"pipe","level":"L2","ifc_class":"IfcPipeSegment","geometry_3d":{"kind":"cylinder","radius_mm":0.8,"depth_mm":500,"origin_mm":[100,100,50],"axis_z":[1,1,0]}},
+{"id":"GUSSET","kind":"plate","geometry_3d":{"kind":"extrude_polygon","polygon":[[0,0],[300,0],[300,100],[100,100],[100,300],[0,300]],"depth_mm":8,"origin_mm":[1000,0,0],"axis_z":[0,1,0],"axis_x":[1,0,0]}},
+{"id":"LMESH","kind":"part","geometry_3d":{"kind":"mesh","vertices_mm":[[0,0,0],[300,0,0],[300,100,0],[100,100,0],[100,300,0],[0,300,0],[0,0,50],[300,0,50],[300,100,50],[100,100,50],[100,300,50],[0,300,50]],
+"faces":[[0,1,2,3,4,5],[6,7,8,9,10,11],[0,1,7,6],[1,2,8,7],[2,3,9,8],[3,4,10,9],[4,5,11,10],[5,0,6,11]]}},
+{"id":"SHEET","kind":"membrane","geometry_3d":{"kind":"mesh","vertices_mm":[[0,0,0],[1000,0,0],[1000,1000,200],[0,1000,0]],"faces":[[0,1,2,3]]}},
+{"id":"MIXED","kind":"part","ifc_class":"IfcElementAssembly","geometry_3d":[{"kind":"box","min_mm":[0,0,0],"max_mm":[100,100,100]},{"kind":"mesh","vertices_mm":[[0,0,200],[100,0,200],[0,100,200],[0,0,300]],"faces":[[0,2,1],[0,1,3],[1,2,3],[2,0,3]]}]},
+{"id":"FOOT","kind":"footing","ifc_class":"IfcFooting","geometry_3d":{"kind":"box","min_mm":[0,0,-900],"max_mm":[500,500,-600]}},
+{"id":"BOLT","kind":"bolt","ifc_class":"IfcMechanicalFastener","geometry_3d":{"kind":"cylinder","radius_mm":10,"depth_mm":60}},
+{"id":"CHAIR","kind":"chair","ifc_class":"IfcFurnishingElement","geometry_3d":{"kind":"box","origin_mm":[2000,1000,0],"size_mm":[450,450,900]}}],
+"domain_data":{"wall_types":[{"id":"T","thickness_mm":200,"load_bearing":true,"material":"Кирпич %1"},{"id":"P","thickness_mm":100,"load_bearing":false}],
+"walls":[WALLS],
+"openings":[{"id":"O1","mark":"ОК-%1","kind":"window","host_wall_id":"L1_W1","offset_mm":1000,"width_mm":1200,"height_mm":1500,"sill_mm":900},
+{"id":"O2","mark":"Д-1","kind":"door","host_wall_id":"L1_W1","offset_mm":5000,"width_mm":900,"height_mm":2100,"sill_mm":0}],
+"rooms":[{"id":"R1","number":"101","name":"Кухня","level":"L1","polygon_mm":[[100,100],[7900,100],[7900,2900],[3900,2900],[3900,5900],[100,5900]],"area_m2":33.24}],
+"shafts":[{"id":"ST","kind":"stair","levels":["L1","L2"],"anchor":{"axis_x":"1","axis_y":"A","dx_mm":300,"dy_mm":300},"width_mm":2000,"depth_mm":2500},
+{"id":"VK","kind":"vent","levels":["L1","L2","L3"],"anchor":{"axis_x":"2","axis_y":"A","dx_mm":300,"dy_mm":300},"width_mm":400,"depth_mm":600}],
+"roof":{"type":"flat","base_level":"L3","overhang_mm":300},
+"mep":{"systems":[{"id":"V1","name":"В1","kind":"water"}],"segments":[{"id":"P1","system":"V1","level":"L1","kind":"pipe","start_mm":[1000,1000,1000],"end_mm":[4000,5000,1000],"diameter_mm":100}],
+"terminals":[{"id":"T1","system":"V1","kind":"sink","position_mm":[1000,1000,900],"size_mm":[600,400,200]}],
+"electrical_panels":[{"id":"SCH","name":"ЩР-1","level":"L1","host_wall_id":"L1_W1","offset_mm":3000,"groups":[]}]}}})T";
+    }
+
+    void exportedModelsFitTheirSchema_data()
+    {
+        QTest::addColumn<QString>("twin");
+        QTest::addColumn<QString>("schema");
+        for (const char *t : {"house", "rich", "generic"})
+            for (const char *s : {"IFC4", "IFC2X3"}) QTest::newRow((QByteArray(t) + '_' + s).constData()) << QString::fromLatin1(t) << QString::fromLatin1(s);
+    }
+    void exportedModelsFitTheirSchema()
+    {
+        // Every record has the attribute count of its schema and every volume in the file is the volume of the body.
+        // audit_ifc_reference.py checks the same files with the validator of IfcOpenShell.
+        QFETCH(QString, twin);
+        QFETCH(QString, schema);
+        QByteArray json;
+        if (twin == QLatin1String("house")) {
+            QFile f(QFileInfo(QString::fromUtf8(__FILE__)).absolutePath() + "/../../../examples/house_2f_pilot/00_Brief/project_twin.example.json");
+            if (!f.open(QIODevice::ReadOnly)) QSKIP("the example house is not in this tree");
+            json = f.readAll();
+        } else if (twin == QLatin1String("rich")) {
+            json = richTwin();
+            QStringList walls;
+            for (const char *lv : {"L1", "L2", "L3"}) {
+                const char *w[][5] = {{"W1", "1", "A", "3", "A"}, {"W2", "3", "A", "3", "B"}, {"W3", "3", "B", "2", "B"},
+                                      {"W4", "2", "B", "2", "C"}, {"W5", "2", "C", "1", "C"}, {"W6", "1", "C", "1", "A"}, {"IN", "2", "A", "2", "B"}};
+                for (const auto &p : w)
+                    walls << QStringLiteral("{\"id\":\"%1_%2\",\"level\":\"%1\",\"type\":\"%7\",\"from\":{\"axis_x\":\"%3\",\"axis_y\":\"%4\"},\"to\":{\"axis_x\":\"%5\",\"axis_y\":\"%6\"}}")
+                                 .arg(QLatin1String(lv), QLatin1String(p[0]), QLatin1String(p[1]), QLatin1String(p[2]), QLatin1String(p[3]), QLatin1String(p[4]),
+                                      QLatin1String(qstrcmp(p[0], "IN") ? "T" : "P"));
+            }
+            json.replace("WALLS", walls.join(QLatin1Char(',')).toUtf8());
+        } else {
+            json = R"T({"schema_version":1,"domain":"generic_v1","project":{"code":"GEN","name":"Агрегат"},"nodes":[
+{"id":"N1","kind":"cabinet","props":{"width_mm":800,"depth_mm":600,"height_mm":2000}},{"id":"N2","kind":"group"}]})T";
+        }
+        AiIfcBuildResult r;
+        const QString name = QStringLiteral("export_model_%1_%2.ifc").arg(twin, schema);
+        const QByteArray t = exportTwin(name, json, r, schema);
+        QVERIFY2(!t.isEmpty(), qPrintable(r.error));
+        const QString path = m_dir + QLatin1Char('/') + name;
+        const QJsonObject audit = result(AiBimEngine::auditIfcModel({{QStringLiteral("file_path"), path}}));
+        for (const QJsonValue &v : audit.value(QStringLiteral("issues")).toArray())
+            QVERIFY2(v.toObject().value(QStringLiteral("severity")) != QLatin1String("error"), qPrintable(v.toObject().value(QStringLiteral("message")).toString()));
+
+        const auto idx = AiIfcModelIndex::loadFromFile(path);
+        const auto g = AiIfcGeometryProvider::extractFromIfcFile(path, idx);
+        QVERIFY(g.unsupportedByClass.isEmpty());
+        int withVolume = 0;
+        for (const auto &e : idx.elements()) {
+            if (e.volumeM3 <= 0) continue;
+            const auto *b = g.findByStepId(e.address.stepId);
+            QVERIFY(b);
+            ++withVolume;
+            QVERIFY2(std::fabs(e.volumeM3 - b->netVolumeM3) < 1e-4 + 1e-4 * e.volumeM3,
+                     qPrintable(QStringLiteral("%1 %2: %3 m3 in the file, body %4").arg(e.ifcClass, e.tag).arg(e.volumeM3).arg(b->netVolumeM3)));
+        }
+        QVERIFY(withVolume > 0);
+        for (const char *made : {"'FireRating'", "IFCCLASSIFICATION", "'C32'", "Monolith"}) QVERIFY2(!t.contains(made), made);
+        if (twin != QLatin1String("rich")) return;
+
+        QHash<QString, double> vol;
+        for (const auto &e : idx.elements()) {
+            const auto *b = g.findByStepId(e.address.stepId);
+            vol.insert(e.tag, b ? b->netVolumeM3 : -1);
+        }
+        CLOSE(vol.value("PLATE"), 0.2 * 0.1 * 0.006, 1e-9); // a 6 mm sheet, not 10 mm
+        CLOSE(vol.value("GUSSET"), 0.05 * 0.008, 1e-9);
+        CLOSE(vol.value("LMESH"), 0.05 * 0.05, 1e-9);       // concave faces, wound in different directions
+        CLOSE(vol.value("MIXED"), 0.001 + 0.001 / 6, 1e-9);
+        CLOSE(vol.value("ROOF-1"), (8.8 * 6.8 - 4 * 3) * 0.35, 1e-6); // L-shaped, overhang 0.3 m from the outer faces
+        // Slab edge 41.76 m2. The stair passes only the slab of L2, the shaft those of L2 and L3; the lowest slab stays whole
+        CLOSE(vol.value("SLAB-L1"), 41.76 * .2, 1e-6);
+        CLOSE(vol.value("SLAB-L2"), (41.76 - 5.0 - 0.24) * .2, 1e-6);
+        CLOSE(vol.value("SLAB-L3"), (41.76 - 0.24) * .2, 1e-6);
+        QVERIFY(t.contains("%1") && !t.contains("IFCPUMP"));
+        for (const auto &e : idx.elements())
+            if (e.tag == QLatin1String("PLATE")) {
+                QCOMPARE(e.name, QStringLiteral("Лист %2 6 мм"));
+                QCOMPARE(e.ifcClass, QStringLiteral("IFCPLATE"));
+                QCOMPARE(e.effectiveProperties().value("note %1"), QStringLiteral("текст %3"));
+                QCOMPARE(e.effectiveProperties().value("set"), QStringLiteral("[1,2]"));
+            } else if (e.tag == QLatin1String("L1_IN")) {
+                QCOMPARE(e.effectiveProperties().value("IsExternal").toLower(), QStringLiteral("false"));
+            } else if (e.tag == QLatin1String("L1_W3")) {
+                QCOMPARE(e.effectiveProperties().value("IsExternal").toLower(), QStringLiteral("true"));
+            } else if (e.tag == QLatin1String("PIPE")) {
+                QCOMPARE(e.ifcClass, schema == QLatin1String("IFC4") ? QStringLiteral("IFCPIPESEGMENT") : QStringLiteral("IFCBUILDINGELEMENTPROXY"));
+            }
+        const QString said = r.warnings.join(QLatin1Char('|'));
+        QVERIFY(said.contains(QLatin1String("SHEET"))); // an open mesh has no volume
+        QCOMPARE(said.contains(QLatin1String("IFCPIPESEGMENT")), schema == QLatin1String("IFC2X3"));
+    }
+
+    void exportOutlineOfFreePlans()
+    {
+        // Slab edge = outer wall faces + 0.1 m, walls 0.2 m thick, so 0.2 m from the axes on every side.
+        const auto twin = [](const QString &walls) {
+            return QStringLiteral("{\"schema_version\":1,\"domain\":\"aec_building_v1\",\"project\":{\"code\":\"P\",\"name\":\"P\"},\"datums\":{"
+                                  "\"x\":[{\"id\":\"1\",\"coord_mm\":0},{\"id\":\"2\",\"coord_mm\":90000}],\"y\":[{\"id\":\"A\",\"coord_mm\":0},{\"id\":\"B\",\"coord_mm\":90000}],"
+                                  "\"z\":[{\"id\":\"L1\",\"coord_mm\":0,\"meta\":{\"slab_thickness_mm\":200,\"clear_height_mm\":3000}}]},"
+                                  "\"domain_data\":{\"wall_types\":[{\"id\":\"T\",\"thickness_mm\":200}],\"walls\":[") + walls + QStringLiteral("],\"openings\":[],\"rooms\":[],\"shafts\":[]}}");
+        };
+        const auto wall = [](int n, double x0, double y0, double x1, double y1) {
+            return QStringLiteral("{\"id\":\"W%1\",\"level\":\"L1\",\"type\":\"T\",\"from\":{\"axis_x\":\"1\",\"axis_y\":\"A\",\"dx_mm\":%2,\"dy_mm\":%3},"
+                                  "\"to\":{\"axis_x\":\"1\",\"axis_y\":\"A\",\"dx_mm\":%4,\"dy_mm\":%5}}").arg(n).arg(x0).arg(y0).arg(x1).arg(y1);
+        };
+        struct Case { const char *name; QStringList walls; double area; bool warns; };
+        const QList<Case> cases{
+            // Square of 6 m on its corner: side 6.4 m
+            {"diamond", {wall(1, 0, 0, 4242.640687, 4242.640687), wall(2, 4242.640687, 4242.640687, 0, 8485.281374),
+                         wall(3, 0, 8485.281374, -4242.640687, 4242.640687), wall(4, -4242.640687, 4242.640687, 0, 0)}, 6.4 * 6.4, false},
+            // Two walls run through to the outer faces, the other two stop at their inner faces; a free wall sticks out
+            {"faces", {wall(1, 0, 0, 6000, 0), wall(2, 0, 4000, 6000, 4000), wall(3, 100, 100, 100, 3900), wall(4, 5900, 100, 5900, 3900),
+                       wall(5, 5900, 2000, 9000, 2000)}, 6.2 * 4.4, false},
+            // Two houses on one sheet
+            {"two", {wall(1, 0, 0, 4000, 0), wall(2, 4000, 0, 4000, 4000), wall(3, 4000, 4000, 0, 4000), wall(4, 0, 4000, 0, 0),
+                     wall(5, 10000, 0, 13000, 0), wall(6, 13000, 0, 13000, 3000), wall(7, 13000, 3000, 10000, 3000), wall(8, 10000, 3000, 10000, 0)},
+             4.4 * 4.4 + 3.4 * 3.4, false},
+            // Not closed: the box of the plan is used and this is said
+            {"open", {wall(1, 0, 0, 6000, 0), wall(2, 0, 4000, 6000, 4000)}, 6.2 * 4.4, true}};
+        for (const Case &c : cases) {
+            AiIfcBuildResult r;
+            const QString name = QStringLiteral("export_plan_%1.ifc").arg(QLatin1String(c.name));
+            QVERIFY2(!exportTwin(name, twin(c.walls.join(QLatin1Char(','))).toUtf8(), r).isEmpty(), qPrintable(r.error));
+            const auto g = geometry(m_dir + QLatin1Char('/') + name);
+            double v = 0;
+            for (const auto &e : g.geometries) if (e.ifcClass == QLatin1String("IFCSLAB")) v += e.netVolumeM3;
+            QVERIFY2(std::fabs(v / .2 - c.area) < 1e-3, qPrintable(QStringLiteral("%1: slab %2 m2, expected %3").arg(QLatin1String(c.name)).arg(v / .2).arg(c.area)));
+            QCOMPARE(!r.warnings.isEmpty(), c.warns);
+        }
+    }
+
+    void exportNamesWhatItLeavesOut()
+    {
+        // A model with defects exported with fail_on_validation_errors=false: nothing disappears without a word.
+        AiBuildingIr ir;
+        QString err;
+        TwinOpts o;
+        o.openings = QStringLiteral("{\"id\":\"LOST\",\"kind\":\"door\",\"host_wall_id\":\"NOPE\",\"offset_mm\":100,\"width_mm\":900,\"height_mm\":2100,\"sill_mm\":0},"
+                                    "{\"id\":\"TALL\",\"kind\":\"window\",\"host_wall_id\":\"W1\",\"offset_mm\":1000,\"width_mm\":900,\"height_mm\":2500,\"sill_mm\":900}");
+        o.nodes = QStringLiteral("{\"id\":\"PLAIN\",\"kind\":\"thing\"},{\"id\":\"BLOB\",\"kind\":\"thing\",\"geometry_3d\":{\"kind\":\"nurbs\"}},"
+                                 "{\"id\":\"FAR\",\"kind\":\"thing\",\"level\":\"L9\",\"ifc_class\":\"IfcSpaceship\",\"geometry_3d\":{\"kind\":\"box\",\"min_mm\":[0,0,0],\"max_mm\":[1,1,1]}}");
+        o.roof = QStringLiteral("{\"type\":\"mansard\",\"base_level\":\"L1\"}");
+        QVERIFY2(AiBuildingIr::fromJson(QJsonDocument::fromJson(twinJson(o)).object(), ir, &err), qPrintable(err));
+        AiIfcBuildOptions opt;
+        opt.failOnValidationErrors = false;
+        opt.outputPath = m_dir + "/export_defects.ifc";
+        AiIfcBuildResult r;
+        QVERIFY2(AiIfcBuilder::buildFromBuildingIr(ir, opt, r), qPrintable(r.error));
+        const QString said = r.toJson().value(QStringLiteral("warnings")).toVariant().toStringList().join(QLatin1Char('|'));
+        for (const char *w : {"LOST", "TALL", "PLAIN", "BLOB", "L9", "IFCSPACESHIP", "mansard", "уклон"})
+            QVERIFY2(said.contains(QString::fromUtf8(w)), qPrintable(QString::fromUtf8(w) + QStringLiteral(" is not in: ") + said));
     }
 
     // ------------------------------------------------------------------ BCF and requirements

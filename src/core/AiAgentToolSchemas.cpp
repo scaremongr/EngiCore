@@ -1287,7 +1287,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "build_ifc_from_twin",
-        "Pure-C++20 OpenBIM IFC4/IFC2X3 exporter: compiles a validated Building IR v1 project_twin.json (file_path, folder_path, or inline twin_json) into a compliant ISO 10303-21 STEP .ifc file with spatial hierarchy (Project->Site->Building->Storeys), SI units, 3D extruded solids, hip/gable/flat roofs, window/door opening voids & fills, IfcSpace rooms with NetFloorArea, PropertySets (LoadBearing/IsExternal/FireRating), Qto_*BaseQuantities net of openings, MEP IfcFlowSegment/IfcFlowTerminal runs grouped into IfcSystem, KSI classification, and optional MGE entrance audit.",
+        "Pure-C++20 OpenBIM IFC4/IFC2X3 exporter: compiles a validated Building IR v1 project_twin.json (file_path, folder_path, or inline twin_json) into a compliant ISO 10303-21 STEP .ifc file with spatial hierarchy (Project->Site->Building->Storeys), SI units, 3D extruded solids, hip/gable/flat roofs, window/door opening voids & fills, IfcSpace rooms with NetFloorArea, PropertySets (LoadBearing/IsExternal), Qto_*BaseQuantities net of openings, MEP IfcFlowSegment/IfcFlowTerminal runs grouped into IfcSystem, and optional MGE entrance audit. Result `warnings` lists what was left out or changed, `assumptions` what the twin does not say (stair and shaft envelopes, panel size, slab edge): report both. Fire ratings and classification codes are never made up.",
         false, "bim",
         QJsonObject{
             {"file_path", propString("Local path to project_twin.json (optional if folder_path or twin_json provided).")},

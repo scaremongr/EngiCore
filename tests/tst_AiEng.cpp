@@ -48,6 +48,7 @@ private slots:
     void testEng02IfcModelIndexTransformsCyclesCancellationAndResourceMetrics();
     void testEng03IfcRevisionDiffRenumberingMoveDuplicatesAndDualAddresses();
     void testEng04IfcGeometryExtrusionOpeningCutMappedReuseAndUnsupportedGuard();
+    void testIfcSolidShapesHaveExactVolumes();
     void testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInputGuard();
     void testEng06CrossSourceReconciliationProvenanceXrefDedupAndStaleCheck();
     void testEng07SpatialClash3DVsSeparatedZTouchUnknownElevationAndCoordMismatch();
@@ -670,6 +671,126 @@ void tst_AiEng::testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInput
         QCOMPARE(cppUv, csVoltageV);
         QVERIFY(std::abs(cppRes.outputs.value(QStringLiteral("dU_percent")) - csDropPct) <= 0.01);
     }
+}
+
+void tst_AiEng::testIfcSolidShapesHaveExactVolumes()
+{
+    // Every body as one IfcBuildingElementProxy; the expected volume follows from the dimensions by hand.
+    constexpr double pi = 3.14159265358979323846;
+    struct Case { const char *name; const char *item; double volume; };
+    const Case cases[] = {
+        {"tapered", "IFCEXTRUDEDAREASOLIDTAPERED(#100,$,#5,3.,#101)", 7.0},                    // frustum 2x2 -> 1x1, h 3: 3/3 (4+1+2)
+        {"revolved 90", "IFCREVOLVEDAREASOLID(#102,$,#110,90.)", 1.0 * (pi / 2.0) * 3.0},      // Pappus: A R angle, degrees
+        {"revolved full", "IFCREVOLVEDAREASOLID(#102,$,#110,360.)", 1.0 * 2.0 * pi * 3.0},
+        {"swept disk", "IFCSWEPTDISKSOLID(#111,0.1,0.05,$,$)", pi * (0.01 - 0.0025) * 5.0},
+        {"I shape", "IFCEXTRUDEDAREASOLID(#103,$,#5,2.)", 2.0 * 0.0106},
+        {"I shape with fillets", "IFCEXTRUDEDAREASOLID(#104,$,#5,2.)", 2.0 * (0.0106 + 4.0 * 0.0001 * (1.0 - pi / 4.0))},
+        {"hollow circle", "IFCEXTRUDEDAREASOLID(#105,$,#5,2.)", 2.0 * pi * (0.25 - 0.16)},
+        {"ellipse", "IFCEXTRUDEDAREASOLID(#106,$,#5,2.)", 2.0 * pi * 2.0 * 1.0},
+        {"trapezium", "IFCEXTRUDEDAREASOLID(#107,$,#5,2.)", 2.0 * 0.5 * (3.0 + 1.0) * 2.0},
+        {"L shape", "IFCEXTRUDEDAREASOLID(#108,$,#5,2.)", 2.0 * (0.1 * 0.01 + 0.07 * 0.01)},
+        {"scaled profile", "IFCEXTRUDEDAREASOLID(#109,$,#5,1.)", 16.0},                        // 2x2 scaled twice
+        {"half disc", "IFCEXTRUDEDAREASOLID(#125,$,#5,1.)", pi / 2.0},
+        {"block minus cylinder", "IFCBOOLEANRESULT(.DIFFERENCE.,#130,#131)", 1.0 - pi * 0.0625},
+        {"block and cylinder", "IFCBOOLEANRESULT(.INTERSECTION.,#130,#131)", pi * 0.0625},
+        {"cone", "IFCRIGHTCIRCULARCONE(#6,3.,1.)", pi},
+        {"sphere", "IFCSPHERE(#6,1.)", 4.0 / 3.0 * pi},
+        {"pyramid", "IFCRECTANGULARPYRAMID(#6,2.,3.,4.)", 8.0},
+        {"bounded half space", "IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#132,#133)", 10.0},      // 4x1x3 minus 2x1x1
+        {"chain of clippings", "IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#134,#133)", 6.0},       // first cut at z = 2 -> 8, then 2x1x1
+        {"brep with a cavity", "IFCFACETEDBREPWITHVOIDS(#200,(#300))", 7.0},
+    };
+    QByteArray data =
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','',(''),(''),'','','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
+        "#1=IFCPROJECT('0000000000000000000600',$,'P',$,$,$,$,$,#2);\n#2=IFCUNITASSIGNMENT((#3,#7));\n#3=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+        "#4=IFCCARTESIANPOINT((0.,0.,0.));\n#5=IFCDIRECTION((0.,0.,1.));\n#6=IFCAXIS2PLACEMENT3D(#4,$,$);\n"
+        "#7=IFCCONVERSIONBASEDUNIT($,.PLANEANGLEUNIT.,'DEGREE',#8);\n#8=IFCMEASUREWITHUNIT(IFCPLANEANGLEMEASURE(0.0174532925199433),#9);\n"
+        "#9=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);\n"
+        "#100=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);\n#101=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,1.);\n"
+        "#102=IFCRECTANGLEPROFILEDEF(.AREA.,$,#112,1.,1.);\n#112=IFCAXIS2PLACEMENT2D(#113,$);\n#113=IFCCARTESIANPOINT((3.,0.));\n"
+        "#110=IFCAXIS1PLACEMENT(#4,#114);\n#114=IFCDIRECTION((0.,1.,0.));\n"
+        "#111=IFCPOLYLINE((#4,#115,#116));\n#115=IFCCARTESIANPOINT((2.,0.,0.));\n#116=IFCCARTESIANPOINT((2.,3.,0.));\n"
+        "#103=IFCISHAPEPROFILEDEF(.AREA.,$,$,0.2,0.3,0.01,0.02,$,$,$);\n#104=IFCISHAPEPROFILEDEF(.AREA.,$,$,0.2,0.3,0.01,0.02,0.01,$,$);\n"
+        "#105=IFCCIRCLEHOLLOWPROFILEDEF(.AREA.,$,$,0.5,0.1);\n#106=IFCELLIPSEPROFILEDEF(.AREA.,$,$,2.,1.);\n"
+        "#107=IFCTRAPEZIUMPROFILEDEF(.AREA.,$,$,3.,1.,2.,0.5);\n#108=IFCLSHAPEPROFILEDEF(.AREA.,$,$,0.08,0.1,0.01,$,$,$);\n"
+        "#109=IFCDERIVEDPROFILEDEF(.AREA.,$,#100,#117,$);\n#117=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#118,2.);\n#118=IFCCARTESIANPOINT((0.,0.));\n"
+        "#120=IFCCIRCLE(#121,1.);\n#121=IFCAXIS2PLACEMENT2D(#118,$);\n"
+        "#122=IFCTRIMMEDCURVE(#120,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(180.)),.T.,.PARAMETER.);\n"
+        "#123=IFCPOLYLINE((#126,#127));\n#126=IFCCARTESIANPOINT((-1.,0.));\n#127=IFCCARTESIANPOINT((1.,0.));\n"
+        "#124=IFCCOMPOSITECURVE((#128,#129),.F.);\n#128=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#122);\n#129=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#123);\n"
+        "#125=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#124);\n"
+        "#130=IFCBLOCK(#6,1.,1.,1.);\n#131=IFCRIGHTCIRCULARCYLINDER(#135,3.,0.25);\n#135=IFCAXIS2PLACEMENT3D(#136,$,$);\n#136=IFCCARTESIANPOINT((0.5,0.5,-1.));\n"
+        "#132=IFCBLOCK(#6,4.,1.,3.);\n#133=IFCPOLYGONALBOUNDEDHALFSPACE(#137,.F.,#6,#139);\n#137=IFCPLANE(#138);\n"
+        "#138=IFCAXIS2PLACEMENT3D(#140,$,$);\n#140=IFCCARTESIANPOINT((0.,0.,2.));\n"
+        "#139=IFCPOLYLINE((#118,#141,#142,#143,#118));\n#141=IFCCARTESIANPOINT((2.,0.));\n#142=IFCCARTESIANPOINT((2.,1.));\n#143=IFCCARTESIANPOINT((0.,1.));\n"
+        "#134=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#132,#144);\n#144=IFCHALFSPACESOLID(#145,.T.);\n#145=IFCPLANE(#146);\n"
+        "#146=IFCAXIS2PLACEMENT3D(#147,$,$);\n#147=IFCCARTESIANPOINT((0.,0.,1.));\n";
+    // Two cubes as closed shells: 2 m, and 1 m inside it.
+    const auto cube = [&data](int id, double lo, double hi) {
+        const int faces[6][4] = {{0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4}, {2, 3, 7, 6}, {3, 0, 4, 7}, {1, 2, 6, 5}};
+        for (int i = 0; i < 8; ++i) {
+            const double x = i == 1 || i == 2 || i == 5 || i == 6 ? hi : lo, y = i == 2 || i == 3 || i == 6 || i == 7 ? hi : lo, z = i > 3 ? hi : lo;
+            data += QStringLiteral("#%1=IFCCARTESIANPOINT((%2,%3,%4));\n").arg(id + 1 + i).arg(x, 0, 'f', 2).arg(y, 0, 'f', 2).arg(z, 0, 'f', 2).toLatin1();
+        }
+        QStringList refs;
+        for (int f = 0; f < 6; ++f) {
+            data += QStringLiteral("#%1=IFCPOLYLOOP((#%2,#%3,#%4,#%5));\n").arg(id + 20 + f).arg(id + 1 + faces[f][0]).arg(id + 1 + faces[f][1])
+                        .arg(id + 1 + faces[f][2]).arg(id + 1 + faces[f][3]).toLatin1();
+            data += QStringLiteral("#%1=IFCFACEOUTERBOUND(#%2,.T.);\n#%3=IFCFACE((#%1));\n").arg(id + 30 + f).arg(id + 20 + f).arg(id + 40 + f).toLatin1();
+            refs << QStringLiteral("#%1").arg(id + 40 + f);
+        }
+        data += QStringLiteral("#%1=IFCCLOSEDSHELL((%2));\n").arg(id).arg(refs.join(QLatin1Char(','))).toLatin1();
+    };
+    cube(200, 0.0, 2.0);
+    cube(300, 0.5, 1.5);
+    int id = 1000;
+    for (const Case &c : cases) {
+        data += QStringLiteral("#%1=%2;\n#%3=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#%1));\n#%4=IFCPRODUCTDEFINITIONSHAPE($,$,(#%3));\n"
+                               "#%5=IFCBUILDINGELEMENTPROXY('00000000000000000%1',$,'%6',$,$,$,#%4,$,$);\n")
+                    .arg(id).arg(QLatin1String(c.item)).arg(id + 1).arg(id + 2).arg(id + 3).arg(QLatin1String(c.name)).toLatin1();
+        id += 10;
+    }
+    // A 4 x 0.3 x 3 wall made of two layers, with a round opening of radius 0.5 on the wall itself.
+    data += "#2000=IFCWALL('0000000000000000002000',$,'Layered',$,$,$,$,$,$);\n"
+            "#2001=IFCBLOCK(#6,4.,0.1,3.);\n#2002=IFCSHAPEREPRESENTATION($,'Body','CSG',(#2001));\n#2003=IFCPRODUCTDEFINITIONSHAPE($,$,(#2002));\n"
+            "#2004=IFCBUILDINGELEMENTPART('0000000000000000002004',$,'Layer 1',$,$,$,#2003,$,$);\n"
+            "#2005=IFCBLOCK(#2010,4.,0.2,3.);\n#2006=IFCSHAPEREPRESENTATION($,'Body','CSG',(#2005));\n#2007=IFCPRODUCTDEFINITIONSHAPE($,$,(#2006));\n"
+            "#2008=IFCBUILDINGELEMENTPART('0000000000000000002008',$,'Layer 2',$,$,$,#2007,$,$);\n"
+            "#2009=IFCRELAGGREGATES('0000000000000000002009',$,$,$,#2000,(#2004,#2008));\n"
+            "#2010=IFCAXIS2PLACEMENT3D(#2011,$,$);\n#2011=IFCCARTESIANPOINT((0.,0.1,0.));\n"
+            "#2020=IFCRIGHTCIRCULARCYLINDER(#2021,1.,0.5);\n#2021=IFCAXIS2PLACEMENT3D(#2022,#114,$);\n#2022=IFCCARTESIANPOINT((2.,-0.5,1.5));\n"
+            "#2023=IFCSHAPEREPRESENTATION($,'Body','CSG',(#2020));\n#2024=IFCPRODUCTDEFINITIONSHAPE($,$,(#2023));\n"
+            "#2025=IFCOPENINGELEMENT('0000000000000000002025',$,'Hole',$,$,$,#2024,$,$);\n"
+            "#2026=IFCRELVOIDSELEMENT('0000000000000000002026',$,$,$,#2000,#2025);\n";
+    data += "ENDSEC;\nEND-ISO-10303-21;\n";
+
+    QTemporaryDir tmp;
+    const QString path = tmp.filePath(QStringLiteral("shapes.ifc"));
+    QFile f(path);
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write(data);
+    f.close();
+    const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(path);
+    QVERIFY2(idx.isOk(), qPrintable(idx.diagnostics().errorMessage));
+    const AiIfcGeometryProviderReport rep = AiIfcGeometryProvider::extractFromIfcFile(path, idx);
+    QVERIFY2(rep.ok, qPrintable(rep.errorMessage));
+    QVERIFY2(rep.warnings().isEmpty(), qPrintable(rep.warnings().join(QLatin1Char('\n'))));
+    id = 1003;
+    for (const Case &c : cases) {
+        const AiIfcElementGeometry *g = rep.findByStepId(id);
+        QVERIFY(g);
+        QVERIFY2(std::abs(g->netVolumeM3 - c.volume) < 1e-6,
+                 qPrintable(QStringLiteral("%1: %2, expected %3 (%4)").arg(QLatin1String(c.name)).arg(g->netVolumeM3).arg(c.volume).arg(g->approximationNote)));
+        QVERIFY(g->hasSolid);
+        id += 10;
+    }
+    const AiIfcElementGeometry *l1 = rep.findByStepId(2004), *l2 = rep.findByStepId(2008);
+    QVERIFY(l1 && l2);
+    QVERIFY(std::abs(l1->netVolumeM3 - 0.1 * (12.0 - pi * 0.25)) < 1e-6);
+    QVERIFY(std::abs(l2->netVolumeM3 - 0.2 * (12.0 - pi * 0.25)) < 1e-6);
+    // The hole is a hole, not its bounding box: the corner of the box is wall.
+    QVERIFY(!AiIfcGeometryProvider::isPointInsideElementSolid(*l1, AiVec3d{2.0, 0.05, 1.9}));
+    QVERIFY(AiIfcGeometryProvider::isPointInsideElementSolid(*l1, AiVec3d{2.45, 0.05, 1.95}));
 }
 
 void tst_AiEng::testEng04IfcGeometryExtrusionOpeningCutMappedReuseAndUnsupportedGuard()
@@ -1385,15 +1506,18 @@ void tst_AiEng::testBim3d01IfcBuilderFromTwinAuditGeometryAndClashRoundtrip()
     QCOMPARE(buildRes.spaceCount, 3);
     QCOMPARE(buildRes.mepCount, 1);
 
-    // 2. MGE / SP 333 Audit -> 100/100 green traffic light, 0 errors, 0 warnings!
+    // 2. MGE / SP 333 Audit -> 0 errors
     const QJsonObject auditResp = AiBimEngine::auditIfcModel(QJsonObject{{QStringLiteral("file_path"), ifcPath}});
     QVERIFY2(auditResp.value(QStringLiteral("ok")).toBool(), qPrintable(auditResp.value(QStringLiteral("error")).toString()));
     const QJsonObject auditRes = auditResp.value(QStringLiteral("result")).toObject();
     QCOMPARE(auditRes.value(QStringLiteral("schema")).toString(), QStringLiteral("IFC4"));
     QCOMPARE(auditRes.value(QStringLiteral("error_count")).toInt(-1), 0);
-    QCOMPARE(auditRes.value(QStringLiteral("warning_count")).toInt(-1), 0);
-    QCOMPARE(auditRes.value(QStringLiteral("readiness_score")).toInt(0), 100);
-    QCOMPARE(auditRes.value(QStringLiteral("traffic_light")).toString(), QStringLiteral("green"));
+    // The model holds neither classification codes nor bearing data of the slabs. Both are named instead of written at random.
+    QStringList auditCodes;
+    for (const QJsonValue &v : auditRes.value(QStringLiteral("issues")).toArray()) auditCodes << v.toObject().value(QStringLiteral("code")).toString();
+    QCOMPARE(auditCodes, (QStringList{QStringLiteral("missing_mge_structural_attrs"), QStringLiteral("missing_ksi_classification")}));
+    QCOMPARE(auditRes.value(QStringLiteral("readiness_score")).toInt(0), 88);
+    QCOMPARE(auditRes.value(QStringLiteral("traffic_light")).toString(), QStringLiteral("yellow"));
     QCOMPARE(auditRes.value(QStringLiteral("mge_ready")).toBool(false), true);
 
     // 3. AiIfcModelIndex load + UTF-16BE Cyrillic decode + C++/C# Parity
@@ -1497,7 +1621,7 @@ void tst_AiEng::testBim3d01IfcBuilderFromTwinAuditGeometryAndClashRoundtrip()
     QCOMPARE(agentOk.value(QStringLiteral("result")).toObject()
                  .value(QStringLiteral("audit_summary")).toObject()
                  .value(QStringLiteral("traffic_light")).toString(),
-             QStringLiteral("green"));
+             QStringLiteral("yellow"));
 
     // 7. Error & boundary cases: invalid IR, unsupported schema, missing twin file, generic_v1 nodes
     AiBuildingIr badIr = ir;
@@ -2704,7 +2828,7 @@ void tst_AiEng::testUniversal3dGeometryPrimitivesAndZeroHeuristicRenderer()
         }
     }
     QCOMPARE(prismFaces, 7); // 5 side quads + 2 pentagonal caps
-    QCOMPARE(cylFaces, 18);  // 16 side quads + 2 circular caps
+    QVERIFY(cylFaces >= 18); // at least 16 side quads + 2 circular caps; larger circles are divided finer
     QCOMPARE(pyrFaces, 6);   // 4 triangular slopes + 2 triangles for base quad
 
     // 4. Zero-heuristic renderer draws all 3 shapes cleanly, supports Z clipping and hit-testing
