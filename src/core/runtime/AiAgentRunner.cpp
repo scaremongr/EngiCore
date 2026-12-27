@@ -1102,23 +1102,37 @@ QString AiAgentRunner::unfinishedWorkNote(const QString &answer) const
         QRegularExpression::CaseInsensitiveOption);
     QString text = userRequest();
     if (AiLlmClient::looksLikeSuccessClaim(answer)) text += QLatin1Char('\n') + answer;
+    // A document of the host system has a name and no file on this disk: it stands in the attached context or in a tool result.
+    QString known = mConfig.userRequestText.isEmpty() ? QString() : QString(mTurnPrompt).remove(mConfig.userRequestText);
+    for (const QJsonValue &v : mMessages) {
+        const QJsonObject m = v.toObject();
+        if (m.value(QStringLiteral("role")).toString() != QLatin1String("tool")) continue;
+        const QString content = m.value(QStringLiteral("content")).toString();
+        static const QRegularExpression kFailed(QStringLiteral(R"("ok"\s*:\s*false)"));
+        if (!content.left(4000).contains(kFailed)) known += QLatin1Char('\n') + content;
+    }
     QStringList missing, relative;
     for (auto it = kFile.globalMatch(text); it.hasNext();) {
         const QString path = QDir::fromNativeSeparators(it.next().captured(1));
         if (path.contains(QLatin1String("://"))) continue;
         const QString name = QFileInfo(path).fileName();
-        if (QDir::isRelativePath(path)) relative << name;
-        else if (!QFileInfo::exists(path) && !missing.contains(name, Qt::CaseInsensitive)) missing << name;
+        if (QDir::isRelativePath(path)) {
+            if (!known.contains(name, Qt::CaseInsensitive)) relative << name;
+        } else if (!QFileInfo::exists(path) && !missing.contains(name, Qt::CaseInsensitive)) missing << name;
     }
     const AiFileBoundaryContext &limits = mRunCtx.accessContext.fileBoundary;
     if (!relative.isEmpty() && !limits.allowedWriteRoots.isEmpty()) {
         QSet<QString> onDisk;
+        QElapsedTimer clock; // a project folder on a server can be huge, and the chat waits
+        clock.start();
+        bool allSeen = true;
         for (const QString &root : limits.allowedReadRoots + limits.allowedWriteRoots) {
             QDirIterator it(root, QDir::Files, QDirIterator::Subdirectories);
-            for (int n = 0; it.hasNext() && n < 20000; ++n) onDisk.insert(QFileInfo(it.next()).fileName().toLower());
+            while (it.hasNext() && (allSeen = clock.elapsed() < 1500)) onDisk.insert(QFileInfo(it.next()).fileName().toLower());
+            if (!allSeen) break;
         }
         for (const QString &name : std::as_const(relative)) {
-            if (!onDisk.contains(name.toLower()) && !missing.contains(name, Qt::CaseInsensitive)) missing << name;
+            if (allSeen && !onDisk.contains(name.toLower()) && !missing.contains(name, Qt::CaseInsensitive)) missing << name;
         }
     }
     if (missing.isEmpty()) return QString();

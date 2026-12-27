@@ -8,6 +8,7 @@
 #include "AiSessionStore.h"
 #include "AiSettingsDialog.h"
 #include "runtime/AiAgentRunner.h"
+#include "runtime/AiDependencyPlan.h"
 #include "runtime/AiRunCheckpointStore.h"
 
 #include <QAbstractButton>
@@ -504,6 +505,9 @@ private slots:
     void closingTheChatDuringAToolIsSafe_data();
     void closingTheChatDuringAToolIsSafe();
     void tokensOfAllRequestsAreCounted();
+    void missingFileNoteIsNotAFalseAlarm_data();
+    void missingFileNoteIsNotAFalseAlarm();
+    void undoCanBeRepeated();
     void savedSessionIsResumedWithoutLosingTheTask();
     void longChatKeepsTaskAndPathsInSmallWindow();
     void keyIsNeverWrittenOrShown_data();
@@ -724,6 +728,60 @@ void tst_AuditScenario::closingTheChatDuringAToolIsSafe()
     QVERIFY(compact(saved).contains(kMarker.toUtf8()));
 }
 
+void tst_AuditScenario::missingFileNoteIsNotAFalseAlarm_data()
+{
+    QTest::addColumn<QString>("typed");
+    QTest::addColumn<QString>("context");
+    QTest::addColumn<QString>("toolText");
+    QTest::addColumn<bool>("note");
+    QTest::newRow("host document found by a tool") << "What is on AR-1.dwg?" << "" << "{\"title\": \"AR-1.dwg\", \"plot_id\": 7}" << false;
+    QTest::newRow("host document attached") << "What is on AR-1.dwg?" << "[Attached: AR-1.dwg, plot_id 7]\n" << "{\"plot_id\": 7}" << false;
+    QTest::newRow("file that nobody made") << "Write the result to Report.xlsx" << "" << "{\"plot_id\": 7}" << true;
+}
+void tst_AuditScenario::missingFileNoteIsNotAFalseAlarm()
+{
+    QFETCH(QString, typed); QFETCH(QString, context); QFETCH(QString, toolText); QFETCH(bool, note);
+    QTemporaryDir folder;
+    AiReplayScenario script;
+    AiRecordedTurn ask, say;
+    ask.response.ok = say.response.ok = true;
+    AiToolCall call;
+    call.id = "c1"; call.name = "engineering_calc"; call.arguments = QJsonObject{{"formula", "2 + 2"}};
+    ask.response.toolCalls = {call};
+    ask.response.rawAssistantMessage = QJsonObject{{"role", "assistant"}, {"content", ""}};
+    say.response.content = "Three walls and a door.";
+    say.response.rawAssistantMessage = QJsonObject{{"role", "assistant"}, {"content", say.response.content}};
+    script.turns = {ask, say};
+    AiToolExecutionContext access = AiToolExecutionContext::makeTrustedProgrammatic();
+    access.fileBoundary.allowedReadRoots = access.fileBoundary.allowedWriteRoots = QStringList{folder.path()};
+    AiAgentRunnerConfig cfg;
+    cfg.systemPrompt = "s";
+    cfg.userRequestText = typed;
+    AiAgentRunnerDeps deps;
+    deps.toolService = &mService;
+    deps.transport = std::make_shared<AiRecordedLlmTransport>(script);
+    deps.toolInterceptor = [&](const QString &, const QJsonObject &, const AiRunContext &) {
+        AiToolInterceptOutcome o;
+        o.handled = true;
+        o.syntheticResult = QJsonObject{{"ok", true}, {"result", QJsonDocument::fromJson(toolText.toUtf8()).object()}};
+        return o;
+    };
+    const auto runner = std::make_shared<AiAgentRunner>(AiRunContext::create("cli_headless", access), cfg, deps);
+    runner->start(0, context + typed);
+    QCOMPARE(runner->state(), AiAgentRunState::Completed);
+    QVERIFY2(runner->unfinishedNote().isEmpty() != note, qPrintable(runner->finalAnswer()));
+}
+void tst_AuditScenario::undoCanBeRepeated()
+{
+    AiCycleAndNoOpGuard guard;
+    const QJsonObject undo{{"session_id", "s1"}, {"session_action", "undo"}}, read{{"file_path", "a.dwg"}}, ok{{"ok", true}, {"result", QJsonObject{{"x", 1}}}};
+    for (int i = 0; i < 6; ++i) {
+        QVERIFY(!guard.checkBeforeExecute("modify_dwg_geometry", undo).blocked);
+        guard.recordResult("modify_dwg_geometry", undo, ok);
+    }
+    for (int i = 0; i < 3; ++i) guard.recordResult("inspect_dwg", read, ok);
+    QVERIFY(guard.checkBeforeExecute("inspect_dwg", read).blocked);
+}
 void tst_AuditScenario::tokensOfAllRequestsAreCounted()
 {
     const Task task = tasks(mDir)[1];

@@ -2686,7 +2686,10 @@ void removeCredentials(QByteArray &body, QString &error, const QList<QPair<QStri
 bool isSameServer(const QUrl &from, const QUrl &to)
 {
     if (from.host().compare(to.host(), Qt::CaseInsensitive) != 0) return false;
-    if (from.scheme() == to.scheme()) return from.port(-1) == to.port(-1);
+    if (from.scheme() == to.scheme()) {
+        const int standard = from.scheme() == QLatin1String("https") ? 443 : 80;
+        return from.port(standard) == to.port(standard);
+    }
     return from.scheme() == QLatin1String("http") && to.scheme() == QLatin1String("https") &&
            from.port(80) == 80 && to.port(443) == 443;
 }

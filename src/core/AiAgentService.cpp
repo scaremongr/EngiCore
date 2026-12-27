@@ -4906,9 +4906,11 @@ void addArgumentHint(const QString &toolName, const QJsonObject &args, const AiF
         QStringList same;
         QList<QPair<int, QString>> similar;
         int seen = 0;
+        QElapsedTimer clock;
+        clock.start();
         for (const QString &dir : std::as_const(roots)) {
             QDirIterator it(dir, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
-            while (it.hasNext() && ++seen <= 5000) {
+            while (it.hasNext() && ++seen <= 5000 && clock.elapsed() < 1500) {
                 const QFileInfo f(it.next());
                 if (f.fileName().compare(fi.fileName(), Qt::CaseInsensitive) == 0) same << f.filePath();
                 else if (f.suffix().compare(fi.suffix(), Qt::CaseInsensitive) == 0) {

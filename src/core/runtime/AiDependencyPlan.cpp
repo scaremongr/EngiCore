@@ -391,7 +391,8 @@ void AiCycleAndNoOpGuard::recordResult(const QString &toolName,
     entry.zeroEffect = entry.ok && isZeroEffectResult(toolName, toolResult);
     mTargetHistory[tKey].append(entry);
 
-    if (!entry.ok) return;
+    // The same "undo" several times in a row is not a loop.
+    if (!entry.ok || !normalizedArgs.value(QStringLiteral("session_action")).toString().isEmpty()) return;
     static const QRegularExpression kWriter(QStringLiteral(
         "(^|_)(run|execute|fix|replace|save|assemble|merge|apply|propagate|create|generate|convert|export|insert|delete)(_|$)"));
     const bool writes = isMutatingToolName(toolName) || kWriter.match(toolName).hasMatch();
