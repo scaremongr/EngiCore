@@ -161,11 +161,9 @@ AiToolExecutionContext AiToolExecutionContext::makeExternalBridge(bool allowWrit
 }
 
 namespace {
-/// Folders allowed by both lists. An empty list sets no limit of its own.
+/// Folders allowed by both lists. An empty list allows nothing, so the result is empty as well.
 QStringList commonRoots(const QStringList &a, const QStringList &b)
 {
-    if (a.isEmpty()) return b;
-    if (b.isEmpty()) return a;
     QStringList out;
     const auto addInside = [&out](const QStringList &paths, const QStringList &roots) {
         QStringList canonRoots;
@@ -288,20 +286,23 @@ AiToolExecutionContext AiToolExecutionContext::intersectWith(const AiToolExecuti
             out.fileBoundary.blockNetworkPaths =
                 out.fileBoundary.blockNetworkPaths || fileBoundary.blockNetworkPaths;
         } else {
+            // With boundaries on, the attached folders may be read too, and the output folder may be written.
+            const auto writable = [](const AiFileBoundaryContext &c) {
+                return c.workspaceOutputRoot.isEmpty() ? c.allowedWriteRoots
+                                                       : c.allowedWriteRoots + QStringList{c.workspaceOutputRoot};
+            };
+            const auto isInside = [](const QString &path, const QStringList &roots) {
+                return !path.isEmpty() && commonRoots({path}, roots).contains(path);
+            };
             out.fileBoundary.allowedReadRoots =
-                commonRoots(out.fileBoundary.allowedReadRoots, policyFloor.fileBoundary.allowedReadRoots);
+                commonRoots(fileBoundary.allowedReadRoots,
+                            policyFloor.fileBoundary.allowedReadRoots + policyFloor.trustedAllowedFolders);
             out.fileBoundary.allowedWriteRoots =
-                commonRoots(out.fileBoundary.allowedWriteRoots, policyFloor.fileBoundary.allowedWriteRoots);
-            QStringList floorOutput = policyFloor.fileBoundary.allowedWriteRoots;
-            if (!policyFloor.fileBoundary.workspaceOutputRoot.isEmpty()) {
-                floorOutput << policyFloor.fileBoundary.workspaceOutputRoot;
-            }
-            // The output folder is itself a permission to write.
-            if (out.fileBoundary.workspaceOutputRoot.isEmpty() ||
-                (!floorOutput.isEmpty() &&
-                 commonRoots({out.fileBoundary.workspaceOutputRoot}, floorOutput) !=
-                     QStringList{out.fileBoundary.workspaceOutputRoot})) {
-                out.fileBoundary.workspaceOutputRoot = policyFloor.fileBoundary.workspaceOutputRoot;
+                commonRoots(fileBoundary.allowedWriteRoots, policyFloor.fileBoundary.allowedWriteRoots);
+            if (!isInside(fileBoundary.workspaceOutputRoot, writable(policyFloor.fileBoundary))) {
+                const QString floorOutput = policyFloor.fileBoundary.workspaceOutputRoot;
+                out.fileBoundary.workspaceOutputRoot =
+                    isInside(floorOutput, writable(fileBoundary)) ? floorOutput : QString();
             }
             if (out.fileBoundary.tempWorkingRoot.isEmpty()) {
                 out.fileBoundary.tempWorkingRoot = policyFloor.fileBoundary.tempWorkingRoot;
@@ -316,11 +317,15 @@ AiToolExecutionContext AiToolExecutionContext::intersectWith(const AiToolExecuti
                 out.fileBoundary.allowTransactionalInPlaceUpdate && policyFloor.fileBoundary.allowTransactionalInPlaceUpdate;
         }
     }
-    if (!policyFloor.trustedAllowedFolders.isEmpty()) {
-        const bool hadFolders = !out.trustedAllowedFolders.isEmpty();
-        out.trustedAllowedFolders = commonRoots(out.trustedAllowedFolders, policyFloor.trustedAllowedFolders);
+    if (trustedAllowedFolders.isEmpty()) {
+        // Without boundaries "no folder attached" sets no limit. With them it grants nothing.
+        if (!fileBoundary.enforceBoundaries) out.trustedAllowedFolders = policyFloor.trustedAllowedFolders;
+    } else if (policyFloor.fileBoundary.enforceBoundaries || !policyFloor.trustedAllowedFolders.isEmpty()) {
+        QStringList limit = policyFloor.trustedAllowedFolders;
+        if (policyFloor.fileBoundary.enforceBoundaries) limit += policyFloor.fileBoundary.allowedReadRoots;
+        out.trustedAllowedFolders = commonRoots(trustedAllowedFolders, limit);
         // No folder in common must not turn into "no folder attached, everything is allowed".
-        if (hadFolders && out.trustedAllowedFolders.isEmpty()) out.fileBoundary.enforceBoundaries = true;
+        if (out.trustedAllowedFolders.isEmpty()) out.fileBoundary.enforceBoundaries = true;
     }
     if (out.sessionSpillDir.isEmpty() && !policyFloor.sessionSpillDir.isEmpty()) {
         out.sessionSpillDir = policyFloor.sessionSpillDir;

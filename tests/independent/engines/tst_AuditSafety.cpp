@@ -92,6 +92,7 @@ private slots:
     void modelCannotChooseTheProgramToRun();
     void writingToolsAreNotReadOnly();
     void approvalContextIsNeverWiderThanTheLimit();
+    void repeatedLimitsNeverReopenAFolder();
     void undoKeepsTheUsersOwnChanges();
     void undoRandomSequences();
     void undoRemovesFoldersItCreated();
@@ -284,6 +285,49 @@ void tst_AuditSafety::approvalContextIsNeverWiderThanTheLimit()
     QVERIFY(!r.fileBoundary.allowedReadRoots.contains(b.path()));
     QVERIFY(!r.fileBoundary.allowedWriteRoots.contains(b.path()));
     QVERIFY(!r.trustedAllowedFolders.contains(b.path()));
+}
+
+// The limit is applied again when a run is resumed or a sub-agent starts. Nothing may open on the second pass.
+void tst_AuditSafety::repeatedLimitsNeverReopenAFolder()
+{
+    QTemporaryDir a, b;
+    put(a.filePath("x.ifc"), "x"); put(b.filePath("x.ifc"), "x");
+    const auto bounded = [](const QStringList &roots) {
+        AiToolExecutionContext c;
+        c.fileBoundary.enforceBoundaries = true;
+        c.fileBoundary.allowTempReads = c.fileBoundary.allowTempWrites = false;
+        c.fileBoundary.allowedReadRoots = c.fileBoundary.allowedWriteRoots = roots;
+        if (!roots.isEmpty()) c.fileBoundary.workspaceOutputRoot = roots.first();
+        c.trustedAllowedFolders = roots;
+        return c;
+    };
+    const auto reads = [](const AiToolExecutionContext &c, const QString &f) {
+        return AiFileBoundaryPolicy::validate("inspect_ifc", J{{"file_path", f}}, c.fileBoundary, c.trustedAllowedFolders).allowed;
+    };
+    const auto writes = [](const AiToolExecutionContext &c, const QString &dir) {
+        return AiFileBoundaryPolicy::validate("create_word_document", J{{"output_path", dir + "/new.docx"}},
+                                              c.fileBoundary, c.trustedAllowedFolders).allowed;
+    };
+    const AiToolExecutionContext A = bounded({a.path()}), B = bounded({b.path()}), none = bounded({});
+    AiToolExecutionContext onlyLists = A;
+    onlyLists.trustedAllowedFolders.clear();
+    AiToolExecutionContext open;  // folders attached, boundaries off
+    open.trustedAllowedFolders = {b.path()};
+    QVERIFY(reads(A, a.filePath("x.ifc")) && writes(A, a.path()));  // the checks themselves can say yes
+    QVERIFY(reads(A.intersectWith(A).intersectWith(A), a.filePath("x.ifc")) && writes(A.intersectWith(A).intersectWith(A), a.path()));
+    const QList<QPair<const char *, AiToolExecutionContext>> closed{
+        {"A&B", A.intersectWith(B)}, {"A&B&B", A.intersectWith(B).intersectWith(B)},
+        {"A&B&A", A.intersectWith(B).intersectWith(A)}, {"none&B", none.intersectWith(B)}, {"B&none", B.intersectWith(none)}};
+    for (const auto &c : closed) {
+        for (const QTemporaryDir *d : {&a, &b}) {
+            QVERIFY2(!reads(c.second, d->filePath("x.ifc")), c.first);
+            QVERIFY2(!writes(c.second, d->path()), c.first);
+        }
+    }
+    QVERIFY(!reads(onlyLists.intersectWith(B), b.filePath("x.ifc")));
+    QVERIFY(!reads(onlyLists.intersectWith(open), b.filePath("x.ifc")));
+    QVERIFY(!reads(open.intersectWith(onlyLists), b.filePath("x.ifc")));
+    QVERIFY(reads(A.intersectWith(onlyLists), a.filePath("x.ifc")) && reads(onlyLists.intersectWith(A), a.filePath("x.ifc")));
 }
 
 // ---------------- undo -------------------
