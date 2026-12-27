@@ -169,6 +169,17 @@ QList<double> sortedUniqueCoords(const QList<AiGridAxis> &axes)
     return uniq;
 }
 
+// Marks of the sets of drawings are Cyrillic (GOST R 21.101, table of marks).
+QString markOfSet(const QString &discipline)
+{
+    static const QHash<QString, QString> marks{
+        {QStringLiteral("AR"), QStringLiteral("АР")}, {QStringLiteral("AS"), QStringLiteral("АС")}, {QStringLiteral("KR"), QStringLiteral("КР")},
+        {QStringLiteral("KJ"), QStringLiteral("КЖ")}, {QStringLiteral("KM"), QStringLiteral("КМ")}, {QStringLiteral("EOM"), QStringLiteral("ЭОМ")},
+        {QStringLiteral("OV"), QStringLiteral("ОВ")}, {QStringLiteral("VK"), QStringLiteral("ВК")}, {QStringLiteral("SS"), QStringLiteral("СС")},
+        {QStringLiteral("PS"), QStringLiteral("ПС")}, {QStringLiteral("GP"), QStringLiteral("ГП")}, {QStringLiteral("TX"), QStringLiteral("ТХ")}};
+    return marks.value(discipline, discipline);
+}
+
 void populateCommonSheetMeta(const AiBuildingIr &ir,
                              const AiTwinProjectionOptions &opts,
                              const QString &defaultTitle,
@@ -184,9 +195,7 @@ void populateCommonSheetMeta(const AiBuildingIr &ir,
     sheet.stage = ir.project.stage.trimmed();
     const QString disc = opts.discipline.trimmed().isEmpty()
         ? QStringLiteral("АР")
-        : (opts.discipline.trimmed().compare(QLatin1String("AR"), Qt::CaseInsensitive) == 0
-               ? QStringLiteral("АР")
-               : opts.discipline.trimmed().toUpper());
+        : markOfSet(opts.discipline.trimmed().toUpper());
     sheet.sheetCode = opts.sheetCode.trimmed().isEmpty()
         ? (ir.project.code.trimmed().isEmpty()
                ? disc
@@ -1780,8 +1789,6 @@ QJsonObject AiTwinMultiViewBundle::toDwgBuilderRequestJson(const QString &output
                 {QStringLiteral("standard_profile"), prof},
                 {QStringLiteral("model_bbox"), cadx02_detail::paddedBBoxJson(b)}
             };
-            const int first = views.first().scene.sheet.sheetNumber.toInt();
-            if (first > 1) sh.insert(QStringLiteral("total_sheets"), QString::number(first + views.size() - 1)); // views close the album
             const QString code = hasMechViews ? projectCode.trimmed() : v.scene.sheet.sheetCode.trimmed();
             if (!code.isEmpty()) sh.insert(QStringLiteral("code"), code);
             if (!projectName.trimmed().isEmpty()) sh.insert(QStringLiteral("project_name"), projectName.trimmed());

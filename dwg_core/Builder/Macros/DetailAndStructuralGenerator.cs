@@ -473,8 +473,8 @@ namespace AiDwgCore.Builder.Macros
             double coverMm = BuildNotes.Size(spec, 35.0, "Защитный слой, мм", "cover_mm");
             if (2 * coverMm >= Math.Min(widthMm, heightMm)) throw new ArgumentException("reinforcement: защитный слой не меньше половины сечения.");
             string concreteClass = BuildNotes.Text(spec, "B25", "Класс бетона", "concrete");
-            string elemName = (spec.Value<string>("name") ?? spec.Value<string>("mark") ?? spec.Value<string>("element_name") ??
-                               (mode == "column" ? "Колонна К1" : (mode == "slab" ? "Плита Пм1" : "Балка Б1"))).Trim();
+            string elemName = (spec.Value<string>("name") ?? spec.Value<string>("mark") ?? spec.Value<string>("element_name") ?? "").Trim();
+            if (elemName.Length == 0) BuildNotes.Assume("Марка элемента в запросе не задана и на чертеже не указана");
             // Compute exact cut length of longitudinal rebar once so callouts AND specification table ALWAYS match!
             double barCutLenMm = Math.Max(200.0, lengthMm - 2.0 * coverMm);
 
@@ -600,7 +600,7 @@ namespace AiDwgCore.Builder.Macros
             EmitRebarLeader(botPts.Last(), new XY(origin.X + widthMm + 12.0 * scale, leaderMid - leaderStep),
                 $"Поз. 2: {botCount}Ø{botDiam:0} {botCls}", $"L={barCutLenMm:0} мм");
 
-            Emit(new TextEntity($"Сечение 1-1 ({elemName}, {concreteClass})")
+            Emit(new TextEntity($"Сечение 1-1 ({(elemName.Length > 0 ? elemName + ", " : "")}{concreteClass})")
             {
                 InsertPoint = new XYZ(origin.X + widthMm * 0.5, origin.Y + Math.Max(heightMm + 14.0 * scale, heightMm * 0.5 + leaderStep + 6.0 * scale), 0),
                 AlignmentPoint = new XYZ(origin.X + widthMm * 0.5, origin.Y + Math.Max(heightMm + 14.0 * scale, heightMm * 0.5 + leaderStep + 6.0 * scale), 0),
@@ -744,7 +744,7 @@ namespace AiDwgCore.Builder.Macros
             PrimitiveBuilder.FinalizeDimension(doc, dimL, scale);
             Emit(dimL);
 
-            Emit(new TextEntity($"Схема армирования {elemName} (L={lengthMm:0} мм, хомуты ш.{stStep:0})")
+            Emit(new TextEntity($"Схема армирования{(elemName.Length > 0 ? " " + elemName : "")} (L={lengthMm:0} мм, хомуты ш.{stStep:0})")
             {
                 InsertPoint = new XYZ(elevX + drawSpan * 0.5, origin.Y + heightMm + Math.Max(16.0 * scale, cutGap + cutStub + 6.0 * scale), 0),
                 AlignmentPoint = new XYZ(elevX + drawSpan * 0.5, origin.Y + heightMm + Math.Max(16.0 * scale, cutGap + cutStub + 6.0 * scale), 0),
@@ -785,7 +785,7 @@ namespace AiDwgCore.Builder.Macros
                 };
                 outDeferredPaperTables.Add(new JObject
                 {
-                    ["title"] = $"Спецификация на элемент {elemName}",
+                    ["title"] = elemName.Length > 0 ? $"Спецификация на элемент {elemName}" : "Спецификация",
                     ["dock"] = "top_right",
                     ["headers"] = new JArray("Поз.", "Наименование", "Кол.", "Масса ед., кг", "Всего, кг"),
                     ["col_widths"] = new JArray(12, 68, 16, 22, 22),

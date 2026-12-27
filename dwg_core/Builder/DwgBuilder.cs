@@ -243,6 +243,10 @@ namespace AiDwgCore.Builder
                 builderWarnings.Add($"Единицы исходного чертежа {oldUnits} оставлены, units={rawUnits} не применены: координаты считаются в {oldUnits}.");
             if (!loadedFromTemplate || req["lt_scale"] != null)
                 doc.Header.LineTypeScale = req.Value<double?>("lt_scale") ?? 1.0;
+            // Strokes are given in model units for the scale of the drawing. With PSLTSCALE 1 a sheet would multiply them
+            // by the scale once more: an axis with a stroke of 1.4 m on paper is a solid line.
+            if (!loadedFromTemplate)
+                doc.Header.PaperSpaceLineTypeScaling = ACadSharp.Header.SpaceLineTypeScaling.Viewport;
             if (!string.IsNullOrEmpty(templatePath) && !loadedFromTemplate)
                 builderWarnings.Add($"Исходный чертёж «{Path.GetFileName(templatePath)}» не найден, построен новый файл.");
 
@@ -358,6 +362,17 @@ namespace AiDwgCore.Builder
                                     ?? (req["sheets"] as JArray)?.OfType<JObject>().FirstOrDefault()?.Value<string>("name")
                                     ?? ((req["gost_sheet"] != null || req["sheet"] != null || req["sheets"] != null || (req.Value<bool?>("auto_sheet") ?? false)) ? defFirstSheet : "");
 
+            // A table without a place in the model belongs to the sheet: over the plan it hides the drawing.
+            bool ToFirstSheet(JObject t)
+            {
+                if (string.IsNullOrEmpty(firstSheetName) || !string.IsNullOrWhiteSpace(t.Value<string>("layout"))) return false;
+                if (string.IsNullOrWhiteSpace(t.Value<string>("dock")) && (t["pos"] ?? t["origin"] ?? t["insert_point"]) != null) return false;
+                var onSheet = (JObject)t.DeepClone();
+                onSheet["layout"] = firstSheetName;
+                deferredPaperTables.Add(onSheet);
+                return true;
+            }
+
             // 3. Top-level high-level GOST/SPDS & Universal Layer 1 generators in ModelSpace
             if (req["layout_scene"] is JObject layoutSceneObj)
             {
@@ -438,15 +453,11 @@ namespace AiDwgCore.Builder
             {
                 var rebPaperTables = new List<JObject>();
                 var rebEffective = (JObject)rebObj.DeepClone();
-                // Inherit element mark/name from top-level name_top or gost_sheet.building_name if omitted inside reinforcement!
-                if (string.IsNullOrWhiteSpace(rebEffective.Value<string>("name")) &&
-                    string.IsNullOrWhiteSpace(rebEffective.Value<string>("mark")) &&
-                    string.IsNullOrWhiteSpace(rebEffective.Value<string>("element_name")))
+                // The element may be named at the top level. The building of the title block is not its name.
+                if (new[] { "name", "mark", "element_name" }.All(k => string.IsNullOrWhiteSpace(rebEffective.Value<string>(k))))
                 {
-                    string fallbackName = (req.Value<string>("name_top") ??
-                                           (req["gost_sheet"] as JObject)?.Value<string>("building_name") ?? "").Trim();
-                    if (!string.IsNullOrEmpty(fallbackName) && fallbackName.Length <= 32)
-                        rebEffective["name"] = fallbackName;
+                    string topName = (req.Value<string>("name_top") ?? "").Trim();
+                    if (topName.Length > 0 && topName.Length <= 32) rebEffective["name"] = topName;
                 }
                 double rebScale = req["scale"] != null ? modelScale : 20.0;
                 createdModelEntities += DetailAndStructuralGenerator.GenerateReinforcement(
@@ -469,7 +480,7 @@ namespace AiDwgCore.Builder
                     string targetSheet = firstSheetName;
                     var autoTbl = new JObject
                     {
-                        ["title"] = $"Спецификация ({equipObj.Value<string>("name") ?? "ШР-1"})",
+                        ["title"] = string.IsNullOrWhiteSpace(equipObj.Value<string>("name")) ? "Спецификация" : $"Спецификация ({equipObj.Value<string>("name").Trim()})",
                         ["dock"] = "top_right",
                         ["headers"] = new JArray("Поз.", "Наименование", "Тип, марка", "Кол."),
                         ["col_widths"] = new JArray(12, 72, 42, 14),
@@ -570,6 +581,7 @@ namespace AiDwgCore.Builder
                         deferredPaperTables.Add(tSpec);
                         continue;
                     }
+                    if (ToFirstSheet(tSpec)) continue;
                     var tbl = GostTableGenerator.BuildTable(doc, tSpec, modelScale);
                     if (tbl != null)
                     {
@@ -591,7 +603,7 @@ namespace AiDwgCore.Builder
                     {
                         deferredPaperTables.Add(singleTbl);
                     }
-                    else
+                    else if (!ToFirstSheet(singleTbl))
                     {
                         var tbl = GostTableGenerator.BuildTable(doc, singleTbl, modelScale);
                         if (tbl != null)
@@ -633,6 +645,7 @@ namespace AiDwgCore.Builder
                         eIdx++;
                         continue;
                     }
+                    if ((eType == "table" || eType == "gost_table") && !string.IsNullOrWhiteSpace(eSpec.Value<string>("dock")) && ToFirstSheet(eSpec)) { eIdx++; continue; }
                     int beforeW = builderWarnings.Count;
                     createdModelEntities += PrimitiveBuilder.BuildAndAddPrimitive(doc, doc.ModelSpace, eSpec, modelScale, builderWarnings, activeProfile).Count;
                     for (int wi = beforeW; wi < builderWarnings.Count; wi++)
@@ -812,8 +825,9 @@ namespace AiDwgCore.Builder
                                 seenSheetNums.Add(aList.Value);
                             }
                         }
+                        // GOST R 21.101, column 8: the number of sheets is given on the first sheet only.
                         if (aTot != null && (string.IsNullOrWhiteSpace(aTot.Value) || aTot.Value.Trim() == "1"))
-                            aTot.Value = totStr;
+                            aTot.Value = si == 0 && (aList?.Value ?? "1").Trim() == "1" ? totStr : "";
                     }
                 }
             }
@@ -878,7 +892,8 @@ namespace AiDwgCore.Builder
             // 7d. Deterministic Auto-Heal Pass before Quality Gate & Save:
             // (1) Scale dashed/centerline LineTypeScale in ModelSpace to modelScale so AutoCAD/PNG/PDF show clean dashes;
             // (2) Prune unused auto-created standard SPDS layers (on fresh docs) to eliminate unused_layers noise.
-            RunAutoHealPass(doc, modelScale / (DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0), loadedFromTemplate, explicitUserLayers, foreign);
+            RunAutoHealPass(doc, modelScale / (DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0),
+                loadedFromTemplate, createdSheets.Count > 0 && doc.Header.PaperSpaceLineTypeScaling == ACadSharp.Header.SpaceLineTypeScaling.Normal, explicitUserLayers, foreign);
 
             // 8. Evaluate built-in Geometric Quality Gate & Save binary DWG or ASCII DXF
             var qualityReport = Audit.DrawingQualityScorer.EvaluateDocument(doc, activeProfile);
@@ -1112,13 +1127,14 @@ namespace AiDwgCore.Builder
             CadDocument doc,
             double modelScale,
             bool loadedFromTemplate,
+            bool dashesKeptOnPaper,
             HashSet<string> explicitUserLayers,
             HashSet<Entity> foreign)
         {
             if (doc == null) return;
 
             // 1. Auto-scale non-Continuous linetypes in ModelSpace so CENTER/DASHED/PHANTOM lines never render solid
-            if (Math.Abs(modelScale - 1.0) > 1e-9 && doc.ModelSpace?.Entities != null)
+            if (!dashesKeptOnPaper && Math.Abs(modelScale - 1.0) > 1e-9 && doc.ModelSpace?.Entities != null)
             {
                 foreach (var ent in doc.ModelSpace.Entities)
                 {

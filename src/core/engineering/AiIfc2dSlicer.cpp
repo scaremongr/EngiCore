@@ -1562,13 +1562,9 @@ void populateSheetMeta(const SliceModelContext &ctx,
     sheet.landscape = true;
     sheet.requestedScaleDenom = opts.requestedScaleDenom;
     sheet.standardsProfile = AiDomainGuide::normalizeStandardsProfileId(opts.standardsProfile);
-    sheet.projectName = !opts.projectName.trimmed().isEmpty()
-        ? opts.projectName.trimmed()
-        : (ctx.index.fileId());
+    sheet.projectName = opts.projectName.trimmed(); // columns that nobody gave stay empty
     sheet.stage = opts.stage.trimmed();
-    sheet.sheetCode = opts.projectCode.trimmed().isEmpty()
-        ? QStringLiteral("BIM-АР")
-        : opts.projectCode.trimmed();
+    sheet.sheetCode = opts.projectCode.trimmed();
     sheet.drawingTitle = defaultTitle;
     sheet.sheetName = sheetName.isEmpty() ? defaultTitle : sheetName;
     sheet.sheetNumber = QString::number(sheetNumber);
