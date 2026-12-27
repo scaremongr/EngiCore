@@ -377,6 +377,16 @@ namespace AiDwgCore.Spatial
         public double ScaleApprox => IsTilted
             ? Math.Sqrt(Math.Max(M11 * M11 + M12 * M12 + M13 * M13, M21 * M21 + M22 * M22 + M23 * M23))
             : Math.Sqrt(Math.Abs(Determinant));
+        /// <summary>The largest stretch of any direction.</summary>
+        internal double MaxScale
+        {
+            get
+            {
+                double p = M11 * M11 + M12 * M12 + M13 * M13, q = M21 * M21 + M22 * M22 + M23 * M23;
+                double s = M11 * M21 + M12 * M22 + M13 * M23;
+                return Math.Sqrt((p + q) / 2 + Math.Sqrt((p - q) * (p - q) / 4 + s * s));
+            }
+        }
         internal bool PreservesCircles
         {
             get
@@ -666,17 +676,7 @@ namespace AiDwgCore.Spatial
 
         public static double ComputeExactLwPolylineLength(LwPolyline pl)
         {
-            if (pl?.Vertices == null || pl.Vertices.Count < 2) return 0.0;
-            double total = 0.0;
-            int n = pl.Vertices.Count;
-            int segs = pl.IsClosed ? n : n - 1;
-            for (int i = 0; i < segs; i++)
-            {
-                var a = pl.Vertices[i];
-                var b = pl.Vertices[(i + 1) % n];
-                total += ComputeBulgeSegmentLength(a.Location, b.Location, a.Bulge);
-            }
-            return total;
+            return pl?.Vertices == null ? 0.0 : CurveFlattening.PathLength(CurveFlattening.PathVertices(pl), pl.IsClosed);
         }
 
         /// <summary>
@@ -684,41 +684,7 @@ namespace AiDwgCore.Spatial
         /// </summary>
         public static double ComputeExactLwPolylineArea(LwPolyline pl)
         {
-            if (pl?.Vertices == null || pl.Vertices.Count < 2 || !pl.IsClosed)
-                return 0.0;
-
-            int n = pl.Vertices.Count;
-            if (n == 2 && Math.Abs(pl.Vertices[0].Bulge) < 1e-7 && Math.Abs(pl.Vertices[1].Bulge) < 1e-7)
-                return 0.0;
-
-            double signedDoubleArea = 0.0;
-            double bulgeSegmentsArea = 0.0;
-            XY origin = pl.Vertices[0].Location;
-
-            for (int i = 0; i < n; i++)
-            {
-                var v1 = pl.Vertices[i];
-                var v2 = pl.Vertices[(i + 1) % n];
-                var a = v1.Location;
-                var b = v2.Location;
-                signedDoubleArea += LocalCross(origin, a, b);
-
-                if (Math.Abs(v1.Bulge) > 1e-7)
-                {
-                    double chord = Distance(a, b);
-                    if (chord > 1e-9)
-                    {
-                        // Signed circular segment area: + for CCW bulge (>0), - for CW bulge (<0)
-                        double theta = 4.0 * Math.Atan(v1.Bulge); // signed
-                        double absTheta = Math.Abs(theta);
-                        double r = chord / (2.0 * Math.Sin(absTheta * 0.5));
-                        double segArea = 0.5 * r * r * (absTheta - Math.Sin(absTheta));
-                        bulgeSegmentsArea += Math.Sign(v1.Bulge) * segArea;
-                    }
-                }
-            }
-
-            return Math.Abs(0.5 * signedDoubleArea + bulgeSegmentsArea);
+            return pl?.Vertices == null || !pl.IsClosed ? 0.0 : CurveFlattening.PathArea(CurveFlattening.PathVertices(pl), true);
         }
 
         public static List<XY> SampleArc(XY center, double radius, double startRad, double endRad, bool ccw = true, int stepsPerCircle = 48)
@@ -949,11 +915,12 @@ namespace AiDwgCore.Spatial
             return knots;
         }
 
-        private static XY EvaluateDeBoor2D(double u, int p, IList<double> knots, IList<XYZ> ctrl, IList<double> weights)
+        /// <param name="span">Knot span of <paramref name="u"/>; its right end counts as part of it.</param>
+        internal static XY EvaluateDeBoor2D(double u, int p, IList<double> knots, IList<XYZ> ctrl, IList<double> weights, int span = -1)
         {
             int n = ctrl.Count - 1;
-            int k = p;
-            for (int i = p; i <= n; i++)
+            int k = span >= 0 ? span : p;
+            for (int i = p; i <= n && span < 0; i++)
             {
                 if (u >= knots[i] && u < knots[i + 1])
                 {
@@ -1053,7 +1020,7 @@ namespace AiDwgCore.Spatial
 
         internal static double ArcSweep(Arc arc) => PositiveSweep(arc.EndAngle - arc.StartAngle);
 
-        private static double PositiveSweep(double radians)
+        internal static double PositiveSweep(double radians)
         {
             double sweep = radians % (2 * Math.PI);
             return sweep <= 0 ? sweep + 2 * Math.PI : sweep;

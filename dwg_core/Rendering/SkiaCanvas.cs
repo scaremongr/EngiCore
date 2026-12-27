@@ -56,6 +56,7 @@ namespace AiDwgCore.Rendering
 
         public Box2D ViewBounds => _viewBounds;
         public double UnitsPerMm => _unitsPerMm;
+        public double CurveTolerance => 0.1 / Math.Max(1e-300, _scale);
         public int ImageWidth => _bitmap.Width;
         public int ImageHeight => _bitmap.Height;
         public SKBitmap RawBitmap => _bitmap;

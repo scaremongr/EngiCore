@@ -91,7 +91,8 @@ namespace AiDwgCore.Spatial
             if (e == null) return 0;
             try
             {
-                if (e is LwPolyline lwp) return GeometryMath2D.ComputeExactLwPolylineLength(lwp);
+                double exact = CurveFlattening.Length(e, Xform2D.Identity);
+                if (!double.IsNaN(exact)) return exact;
                 var pieces = CurvePiece2D.Extract(e, Xform2D.Identity);
                 if (pieces != null) return pieces.Sum(p => p.Length);
             }
@@ -106,12 +107,8 @@ namespace AiDwgCore.Spatial
             {
                 if (e is LwPolyline lwp) return lwp.IsClosed ? GeometryMath2D.ComputeExactLwPolylineArea(lwp) : 0;
                 if (e is Polyline2D p2) return p2.IsClosed ? DwgHelpers.ComputePolyline2DArea(p2) : 0;
-                if (e is Circle c) return Math.PI * c.Radius * c.Radius;
-                if (e is Ellipse el)
-                {
-                    double a = Math.Sqrt(el.MajorAxisEndPoint.X * el.MajorAxisEndPoint.X + el.MajorAxisEndPoint.Y * el.MajorAxisEndPoint.Y);
-                    return Math.PI * a * (a * el.RadiusRatio);
-                }
+                if (e is Circle c) return CurveFlattening.CircleArea(c);
+                if (e is Ellipse el) return CurveFlattening.EllipseArea(el);
                 if (e is Hatch hatch) return BoqTakeoffEngine.ComputeHatchArea(hatch);
             }
             catch { }
@@ -122,7 +119,7 @@ namespace AiDwgCore.Spatial
         {
             if (e is LwPolyline lwp) return lwp.IsClosed;
             if (e is Polyline2D p2) return p2.IsClosed;
-            if (e is Circle) return true;
+            if (e is Circle) return !(e is Arc);
             if (e is Ellipse el) return Math.Abs(Math.Abs(el.EndParameter - el.StartParameter) - 2 * Math.PI) < 1e-6;
             return false;
         }

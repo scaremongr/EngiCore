@@ -715,5 +715,154 @@ namespace AiDwgCore.Tests
             var png = DwgRenderer.Render(new JObject { ["file_path"] = Path.Combine(dir, "attr.dwg"), ["output_dir"] = dir });
             check(png.Value<bool>("complete") && png.Value<int>("skipped_count") == 0, "Corpus layouts: empty layouts are counted as lost: " + png["skipped_count"]);
         }
+
+        /// <summary>Curves are smooth on paper at any radius, and small ones do not waste points.</summary>
+        internal static void CheckCurveAccuracy(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_curves")).FullName;
+            var view = Box2D.Empty;
+            view.Include(new XY(0, 0));
+            view.Include(new XY(300, 300));
+
+            // A circle of 100 mm: chords within 0.01 mm need at least pi / acos(1 - 0.01 / 100) = 222.1 steps.
+            void Round(string name, double r, Action<CadDocument> add)
+            {
+                var doc = new CadDocument(ACadVersion.AC1032);
+                add(doc);
+                var s = DrawModel(doc, dir, view, out _);
+                double worst = 0, inner = r - 0.5, outer = r + 0.5;
+                foreach (var q in s)
+                {
+                    double d0 = Math.Sqrt((q.X0 - 150) * (q.X0 - 150) + (q.Y0 - 150) * (q.Y0 - 150)), d1 = Math.Sqrt((q.X1 - 150) * (q.X1 - 150) + (q.Y1 - 150) * (q.Y1 - 150));
+                    if (d0 < inner || d0 > outer || d1 < inner || d1 > outer) continue;
+                    double mx = (q.X0 + q.X1) / 2 - 150, my = (q.Y0 + q.Y1) / 2 - 150;
+                    worst = Math.Max(worst, Math.Abs(Math.Sqrt(mx * mx + my * my) - r));
+                }
+                int most = (int)(3 * Math.PI / Math.Acos(1 - 0.01 / r)) + 8;
+                check(s.Count > 0 && worst < 0.0115 && s.Count <= most,
+                    FormattableString.Invariant($"Corpus curves: {name} R={r} is off by {worst:F4} mm with {s.Count} chords (up to {most})"));
+            }
+            XYZ c = new XYZ(150, 150, 0);
+            foreach (double r in new[] { 100.0, 2.0 })
+            {
+                Round("circle", r, d => d.ModelSpace.Entities.Add(new Circle { Center = c, Radius = r }));
+                Round("arc", r, d => d.ModelSpace.Entities.Add(new Arc { Center = c, Radius = r, StartAngle = 1, EndAngle = 5 }));
+                Round("ellipse", r, d => d.ModelSpace.Entities.Add(new Ellipse { Center = c, MajorAxisEndPoint = new XYZ(r, 0, 0), RadiusRatio = 1, StartParameter = 0, EndParameter = 2 * Math.PI }));
+                Round("polyline arc", r, d => d.ModelSpace.Entities.Add(TwoHalfCircles(r, 0)));
+                Round("solid hatch", r, d => d.ModelSpace.Entities.Add(ArcHatch(150, 150, r, false)));
+                Round("block scaled 50 times", r, d =>
+                {
+                    var blk = new BlockRecord("UNIT");
+                    blk.Entities.Add(new Circle { Center = XYZ.Zero, Radius = r / 50 });
+                    d.BlockRecords.Add(blk);
+                    d.ModelSpace.Entities.Add(new Insert(blk) { InsertPoint = c, XScale = 50, YScale = 50, ZScale = 50 });
+                });
+                // Cubic Bezier quarters of a circle differ from it by 0.00027 R; a tenth of the tolerance is left for R = 2 only.
+                if (r < 10)
+                    Round("spline", r, d =>
+                    {
+                        const double k = 0.5522847498;
+                        var s = new Spline { Degree = 3 };
+                        foreach (var (x, y) in new[] { (1.0, 0.0), (1, k), (k, 1), (0, 1), (-k, 1), (-1, k), (-1, 0), (-1, -k), (-k, -1), (0, -1), (k, -1), (1, -k), (1, 0) })
+                            s.ControlPoints.Add(new XYZ(150 + r * x, 150 + r * y, 0));
+                        foreach (double u in new[] { 0.0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4 }) s.Knots.Add(u);
+                        d.ModelSpace.Entities.Add(s);
+                    });
+            }
+
+            // A wide polyline: both edges of the ring 100 +- 10 mm.
+            var ringDoc = new CadDocument(ACadVersion.AC1032);
+            ringDoc.ModelSpace.Entities.Add(TwoHalfCircles(100, 20));
+            double off = DrawModel(ringDoc, dir, view, out _).Select(q => Math.Sqrt(Math.Pow((q.X0 + q.X1) / 2 - 150, 2) + Math.Pow((q.Y0 + q.Y1) / 2 - 150, 2)))
+                .Where(d => d > 85).Min(d => -Math.Abs(d - 100)) + 10;
+            check(Math.Abs(off) < 0.0115, FormattableString.Invariant($"Corpus curves: outer edge of a wide polyline is off by {off:F4} mm"));
+        }
+
+        private static LwPolyline TwoHalfCircles(double r, double width)
+        {
+            var pl = new LwPolyline { IsClosed = true, ConstantWidth = width };
+            pl.Vertices.Add(new LwPolyline.Vertex(new XY(150 - r, 150)) { Bulge = 1 });
+            pl.Vertices.Add(new LwPolyline.Vertex(new XY(150 + r, 150)) { Bulge = 1 });
+            return pl;
+        }
+
+        /// <summary>Two arcs, the second drawn against the outline, and an optional square island of 10 x 10.</summary>
+        private static Hatch ArcHatch(double x, double y, double r, bool island)
+        {
+            var h = new Hatch { IsSolid = true, Pattern = HatchPattern.Solid };
+            var path = new Hatch.BoundaryPath { Flags = BoundaryPathFlags.External };
+            path.Edges.Add(new Hatch.BoundaryPath.Arc { Center = new XY(x, y), Radius = r, StartAngle = 0, EndAngle = Math.PI, CounterClockWise = true });
+            // Clockwise angles are stored measured clockwise: from 0 to pi along the lower half.
+            path.Edges.Add(new Hatch.BoundaryPath.Arc { Center = new XY(x, y), Radius = r, StartAngle = 0, EndAngle = Math.PI, CounterClockWise = false });
+            h.Paths.Add(path);
+            if (island)
+            {
+                var hole = new Hatch.BoundaryPath();
+                hole.Edges.Add(new Hatch.BoundaryPath.Polyline
+                {
+                    IsClosed = true,
+                    Vertices = { new XYZ(x - 5, y - 5, 0), new XYZ(x + 5, y - 5, 0), new XYZ(x + 5, y + 5, 0), new XYZ(x - 5, y + 5, 0) }
+                });
+                h.Paths.Add(hole);
+            }
+            return h;
+        }
+
+        /// <summary>Lengths and areas of arcs by formula, not by their chords.</summary>
+        internal static void CheckCurveMeasures(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_measures")).FullName;
+            var doc = new CadDocument(ACadVersion.AC1032);
+            Layer L(string name) { var l = new Layer(name); doc.Layers.Add(l); return l; }
+            void Add(Entity e, string layer) { e.Layer = L(layer); doc.ModelSpace.Entities.Add(e); }
+            // Far from the origin, as in survey coordinates.
+            const double X = 500000, Y = 200000;
+            Add(ArcHatch(X, Y, 100, false), "H_CIRCLE");
+            Add(ArcHatch(X, Y, 100, true), "H_ISLAND");
+            var rounded = new Hatch { IsSolid = true, Pattern = HatchPattern.Solid };
+            var rp = new Hatch.BoundaryPath { Flags = BoundaryPathFlags.External };
+            // A stadium: 200 x 100 with half circles at both ends.
+            rp.Edges.Add(new Hatch.BoundaryPath.Polyline { IsClosed = true, Vertices = { new XYZ(0, 0, 0), new XYZ(200, 0, 1), new XYZ(200, 100, 0), new XYZ(0, 100, 1) } });
+            rounded.Paths.Add(rp);
+            Add(rounded, "H_STADIUM");
+            var old = new Polyline2D { IsClosed = true };
+            foreach (var (x, y, bulge) in new[] { (0.0, 0.0, 0.0), (200, 0, 1), (200, 100, 0), (0, 100, 1) })
+                old.Vertices.Add(new Vertex2D { Location = new XYZ(x, y, 0), Bulge = bulge });
+            Add(old, "P_STADIUM");
+            Add(new Arc { Center = new XYZ(0, 0, 0), Radius = 100, StartAngle = 0, EndAngle = Math.PI / 2 }, "A_QUARTER");
+            Add(new Circle { Center = new XYZ(0, 0, 0), Radius = 100 }, "C_FULL");
+            Add(new Ellipse { Center = new XYZ(0, 0, 0), MajorAxisEndPoint = new XYZ(100, 0, 0), RadiusRatio = 0.5, StartParameter = 0, EndParameter = 2 * Math.PI }, "E_FULL");
+
+            string dwg = Path.Combine(dir, "measures.dwg");
+            DwgHelpers.SaveDocumentVerified(doc, dwg, overwriteExisting: true, validateGeometry: false);
+            void Same(string what, double got, double want, double rel = 1e-6) => check(Math.Abs(got - want) <= rel * want,
+                FormattableString.Invariant($"Corpus measures: {what} is {got:R}, expected {want:R}"));
+
+            var rows = (JArray)DwgDataExtractor.Extract(new JObject { ["file_path"] = dwg, ["fields"] = new JArray("layer", "length", "area", "is_closed") })["rows"];
+            JToken Row(string layer) => rows.First(r => (string)r["layer"] == layer);
+            const double Circle = Math.PI * 1e4, Stadium = 200 * 100 + Math.PI * 2500, StadiumLength = 400 + Math.PI * 100;
+            Same("area of a circular hatch", (double)Row("H_CIRCLE")["area"], Circle);
+            Same("area of a circular hatch with an island", (double)Row("H_ISLAND")["area"], Circle - 100);
+            Same("area of a hatch with bulges", (double)Row("H_STADIUM")["area"], Stadium);
+            Same("area of an old polyline", (double)Row("P_STADIUM")["area"], Stadium);
+            Same("length of an old polyline", (double)Row("P_STADIUM")["length"], StadiumLength);
+            Same("length of an arc", (double)Row("A_QUARTER")["length"], 50 * Math.PI);
+            // A quarter of the circle without the triangle between the radii and the chord.
+            Same("area of an arc closed by its chord", (double)Row("A_QUARTER")["area"], 2500 * Math.PI - 5000);
+            check(!(bool)Row("A_QUARTER")["is_closed"], "Corpus measures: an arc is reported as closed");
+            // Perimeter of an ellipse with half axes 100 and 50: 4 a E(m = 0.75) = 400 * 1.21105602756846.
+            Same("length of an ellipse", (double)Row("E_FULL")["length"], 484.422411027384, 1e-5);
+
+            var boq = BoqTakeoffEngine.ExtractBoqTakeoff(new JObject { ["file_path"] = dwg, ["unit_to_meters"] = 1.0 }).ToString();
+            var linear = JObject.Parse(boq).Descendants().OfType<JObject>().Where(o => o["layer"] != null && o["raw_length_m"] != null).ToList();
+            double Taken(string layer) => (double?)linear.FirstOrDefault(o => (string)o["layer"] == layer)?["raw_length_m"] ?? -1;
+            Same("takeoff length of a circle", Taken("C_FULL"), Math.Round(200 * Math.PI, 2));
+            Same("takeoff length of an old polyline", Taken("P_STADIUM"), Math.Round(StadiumLength, 2));
+
+            var layers = (JArray)DwgInspector.Inspect(new JObject { ["file_path"] = dwg })["layers"];
+            JToken Lay(string name) => layers.First(l => (string)l["name"] == name);
+            Same("inspected length of an old polyline", (double)Lay("P_STADIUM")["total_length"], Math.Round(StadiumLength, 3));
+            Same("inspected area of an old polyline", (double)Lay("P_STADIUM")["total_area"], Math.Round(Stadium, 3));
+        }
     }
 }

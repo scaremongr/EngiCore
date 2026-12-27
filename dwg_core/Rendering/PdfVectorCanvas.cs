@@ -1684,6 +1684,7 @@ namespace AiDwgCore.Rendering
 
         public Box2D ViewBounds => _viewBounds;
         public double UnitsPerMm => _unitsPerMm;
+        public double CurveTolerance => 0.01 * MmToPt / Math.Max(1e-300, _scaleToPt);
 
         public PdfVectorCanvas(
             PdfDocumentBuilder docBuilder,

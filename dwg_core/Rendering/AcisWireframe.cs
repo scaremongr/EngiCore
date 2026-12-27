@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -23,14 +24,26 @@ namespace AiDwgCore.Rendering
         public bool HasCurvedFaces;
         public bool HasData;
 
-        private static readonly ConditionalWeakTable<ModelerGeometry, AcisWireframe> Cache =
-            new ConditionalWeakTable<ModelerGeometry, AcisWireframe>();
+        private static readonly ConditionalWeakTable<ModelerGeometry, ConcurrentDictionary<int, AcisWireframe>> Cache =
+            new ConditionalWeakTable<ModelerGeometry, ConcurrentDictionary<int, AcisWireframe>>();
 
-        public static AcisWireframe Get(ModelerGeometry geometry) => Cache.GetValue(geometry, Build);
+        private double tolerance;
+        private bool flattened;
 
-        private static AcisWireframe Build(ModelerGeometry g)
+        /// <param name="tolerance">Distance of chords from curved edges in drawing units; zero: 0.0001 of the radius.</param>
+        public static AcisWireframe Get(ModelerGeometry geometry, double tolerance = 0)
         {
-            var w = new AcisWireframe();
+            var cached = Cache.GetOrCreateValue(geometry);
+            // Straight edges are the same at any tolerance: the model is read once for its bounds and the drawing.
+            foreach (var any in cached.Values)
+                if (!any.flattened) return any;
+            return cached.GetOrAdd(CurveFlattening.Level(tolerance),
+                level => Build(geometry, tolerance > 0 ? Math.Pow(2, level) : 0));
+        }
+
+        private static AcisWireframe Build(ModelerGeometry g, double tolerance)
+        {
+            var w = new AcisWireframe { tolerance = tolerance };
             byte[] data = g.AcisData;
             if (data != null && data.Length > 16)
             {
@@ -258,10 +271,11 @@ namespace AiDwgCore.Rendering
                 k * (p.X * n[o + 2] + p.Y * n[o + 5] + p.Z * n[o + 8]) + n[o + 11]);
         }
 
-        private static List<XYZ> CurvePoints(Record curve, XYZ a, XYZ b, bool reversed)
+        private List<XYZ> CurvePoints(Record curve, XYZ a, XYZ b, bool reversed)
         {
             bool closed = Dist(a, b) < 1e-9 * (1 + Math.Abs(a.X) + Math.Abs(a.Y) + Math.Abs(a.Z));
             if (curve.Name == "straight-curve") return new List<XYZ> { a, b };
+            flattened = true;
             if (curve.Name == "ellipse-curve")
             {
                 // centre, unit normal, major axis, ratio (then the parameter range flags)
@@ -285,7 +299,7 @@ namespace AiDwgCore.Rendering
                     while (sweep <= 0) sweep += 2 * Math.PI;
                     if (reversed) sweep -= 2 * Math.PI;
                 }
-                int steps = Math.Max(4, (int)Math.Ceiling(Math.Abs(sweep) / (2 * Math.PI) * 72));
+                int steps = CurveFlattening.ArcSteps(Math.Sqrt(uu), sweep, tolerance);
                 var pts = new List<XYZ>(steps + 1);
                 for (int i = 0; i <= steps; i++)
                 {
@@ -321,7 +335,7 @@ namespace AiDwgCore.Rendering
         }
 
         /// <summary>Approximating B-spline stored with every interpolated curve: "nubs|nurbs degree form knots...".</summary>
-        private static List<XYZ> SplinePoints(Record curve)
+        private List<XYZ> SplinePoints(Record curve)
         {
             int at = curve.T.FindIndex(t => t is string s && (s == "nubs" || s == "nurbs"));
             if (at < 0) return null;
@@ -362,10 +376,24 @@ namespace AiDwgCore.Rendering
             {
                 double u0 = knots[span], u1 = knots[span + 1];
                 if (u1 <= u0) continue;
-                for (int s = pts.Count == 0 ? 0 : 1; s <= per; s++)
-                    pts.Add(DeBoor(cp, knots, degree, span, u0 + (u1 - u0) * s / per));
+                var part = Points(per);
+                // Halving the step divides the distance from the curve by about four.
+                for (int k = per; k < 256 && tolerance > 0 && Sag(part) > 4 * tolerance; ) part = Points(k *= 2);
+                pts.AddRange(pts.Count == 0 ? part : part.Skip(1));
+
+                List<XYZ> Points(int m) =>
+                    Enumerable.Range(0, m + 1).Select(s => DeBoor(cp, knots, degree, span, u0 + (u1 - u0) * s / m)).ToList();
             }
             return pts.Count >= 2 ? pts : null;
+        }
+
+        /// <summary>Largest distance of a point from the middle of its neighbours.</summary>
+        private static double Sag(List<XYZ> p)
+        {
+            double max = 0;
+            for (int i = 1; i + 1 < p.Count; i++)
+                max = Math.Max(max, Dist(p[i], new XYZ((p[i - 1].X + p[i + 1].X) / 2, (p[i - 1].Y + p[i + 1].Y) / 2, (p[i - 1].Z + p[i + 1].Z) / 2)));
+            return max;
         }
 
         private static XYZ DeBoor(double[][] cp, List<double> knots, int p, int span, double u)

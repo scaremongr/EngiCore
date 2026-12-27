@@ -649,13 +649,16 @@ namespace AiDwgCore.Rendering
             double cx = curX - radius * Math.Cos(aStart);
             double cy = curY - radius * Math.Sin(aStart);
 
-            int segs = Math.Max(6, (int)Math.Ceiling(sweep / (Math.PI / 8.0)));
+            int segs = CurveFlattening.ArcSteps(radius, sweep, GlyphTolerance);
             for (int i = 1; i <= segs; i++)
             {
                 double a = ccw ? (aStart + sweep * i / segs) : (aStart - sweep * i / segs);
                 moveTo(cx + radius * Math.Cos(a), cy + radius * Math.Sin(a));
             }
         }
+
+        // Glyphs are kept for a cap height of 1 and shared by texts of any size: 0.01 mm for a text of 3.5 mm.
+        private const double GlyphTolerance = 0.003;
 
         private static void DrawBulgeArc(
             double dx, double dy, double bulge,
@@ -668,7 +671,7 @@ namespace AiDwgCore.Rendering
                 moveTo(b.X, b.Y);
                 return;
             }
-            var pts = GeometryMath2D.SampleBulgeSegment(a, b, bulge, 10);
+            var pts = CurveFlattening.Bulge(a, b, bulge, GlyphTolerance);
             for (int i = 1; i < pts.Count; i++)
                 moveTo(pts[i].X, pts[i].Y);
         }

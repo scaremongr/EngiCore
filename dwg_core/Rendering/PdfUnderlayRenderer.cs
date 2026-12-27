@@ -136,7 +136,7 @@ namespace AiDwgCore.Rendering
                                         foreach (var sub in p)
                                         {
                                             if (sub?.Commands == null || sub.Commands.Count == 0) continue;
-                                            var pts = FlattenSubpathToWorld(sub, LocalToWorld, out bool isClosed);
+                                            var pts = FlattenSubpathToWorld(sub, LocalToWorld, canvas.CurveTolerance, out bool isClosed);
                                             if (pts.Count < 2) continue;
 
                                             if (p.IsFilled && pts.Count >= 3)
@@ -298,6 +298,7 @@ namespace AiDwgCore.Rendering
         private static List<XY> FlattenSubpathToWorld(
             PdfSubpath sub,
             Func<double, double, XY> localToWorld,
+            double tolerance,
             out bool isClosed)
         {
             isClosed = false;
@@ -328,7 +329,11 @@ namespace AiDwgCore.Rendering
                     var p2 = MapPdfPtToWorld(cb.SecondControlPoint.X, cb.SecondControlPoint.Y, localToWorld);
                     var p3 = MapPdfPtToWorld(cb.EndPoint.X, cb.EndPoint.Y, localToWorld);
                     if (pts.Count == 0) Add(p0);
-                    const int steps = 8;
+                    // Bound of the distance between a cubic and its chords.
+                    double bend = Math.Max(
+                        GeometryMath2D.Distance(new XY(p0.X + p2.X, p0.Y + p2.Y), new XY(2 * p1.X, 2 * p1.Y)),
+                        GeometryMath2D.Distance(new XY(p1.X + p3.X, p1.Y + p3.Y), new XY(2 * p2.X, 2 * p2.Y)));
+                    int steps = (int)Math.Max(1, Math.Min(500, Math.Ceiling(Math.Sqrt(0.75 * bend / tolerance))));
                     for (int s = 1; s <= steps; s++)
                     {
                         double t = (double)s / steps;

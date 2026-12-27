@@ -56,6 +56,8 @@ namespace AiDwgCore.Rendering
     {
         Box2D ViewBounds { get; }
         double UnitsPerMm { get; }
+        /// <summary>Largest distance of chords from a curve, in world units: 0.01 mm on paper or 0.1 pixel.</summary>
+        double CurveTolerance { get; }
 
         void BeginLayer(string layerName);
         void EndLayer();

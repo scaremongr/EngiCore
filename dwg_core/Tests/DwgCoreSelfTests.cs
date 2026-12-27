@@ -98,6 +98,10 @@ namespace AiDwgCore.Tests
             passed.Add("corpus_pdf_comparer");
             CorpusPlotTests.CheckAttributesAndLayouts(dir, Assert);
             passed.Add("corpus_hidden_attributes_empty_layouts");
+            CorpusPlotTests.CheckCurveAccuracy(dir, Assert);
+            passed.Add("corpus_curve_accuracy");
+            CorpusPlotTests.CheckCurveMeasures(dir, Assert);
+            passed.Add("corpus_curve_measures");
             CurveEditingTests.CheckTrimAndExtend(Assert);
             passed.Add("cad07_trim_extend_analytic");
             CurveEditingTests.CheckFilletAndChamfer(Assert);

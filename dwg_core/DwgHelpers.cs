@@ -1334,37 +1334,12 @@ namespace AiDwgCore
 
         public static double ComputePolyline2DLength(Polyline2D pl)
         {
-            if (pl?.Vertices == null || pl.Vertices.Count < 2) return 0;
-            var verts = pl.Vertices.ToList();
-            double total = 0;
-            int n = verts.Count;
-            int segs = pl.IsClosed ? n : n - 1;
-            for (int i = 0; i < segs; i++)
-            {
-                var a = verts[i].Location;
-                var b = verts[(i + 1) % n].Location;
-                double dx = b.X - a.X;
-                double dy = b.Y - a.Y;
-                total += Math.Sqrt(dx * dx + dy * dy);
-            }
-            return total;
+            return pl?.Vertices == null ? 0 : CurveFlattening.PathLength(CurveFlattening.PathVertices(pl), pl.IsClosed);
         }
 
         public static double ComputePolyline2DArea(Polyline2D pl)
         {
-            if (pl?.Vertices == null || !pl.IsClosed) return 0;
-            var verts = pl.Vertices.ToList();
-            if (verts.Count < 3) return 0;
-            double x0 = verts[0].Location.X;
-            double y0 = verts[0].Location.Y;
-            double area = 0;
-            for (int i = 0; i < verts.Count; i++)
-            {
-                var a = verts[i].Location;
-                var b = verts[(i + 1) % verts.Count].Location;
-                area += ((a.X - x0) * (b.Y - y0) - (b.X - x0) * (a.Y - y0));
-            }
-            return Math.Abs(area) * 0.5;
+            return pl?.Vertices == null || !pl.IsClosed ? 0 : CurveFlattening.PathArea(CurveFlattening.PathVertices(pl), true);
         }
 
         /// <summary>
