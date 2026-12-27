@@ -331,6 +331,7 @@ if(AICORE_BUILD_UI)
     set(AICORE_UI_HEADERS
         src/ui/AiCoreUi_global.h
         src/ui/AiAgentTelemetryBar.h
+        src/ui/AiArtifactPreviewPane.h
         src/ui/AiChangeRegisterWidget.h
         src/ui/AiChatDockWidget.h
         src/ui/AiChatSessionPane.h
@@ -356,6 +357,7 @@ if(AICORE_BUILD_UI)
 
     set(AICORE_UI_SOURCES
         src/ui/AiAgentTelemetryBar.cpp
+        src/ui/AiArtifactPreviewPane.cpp
         src/ui/AiChangeRegisterWidget.cpp
         src/ui/AiChatDockWidget.cpp
         src/ui/AiChatSessionPane.cpp
@@ -435,8 +437,6 @@ if(AICORE_BUILD_UI AND AICORE_BUILD_APP)
         app/AiWorkspaceExplorer.cpp
         app/AiFirstRunWizard.h
         app/AiFirstRunWizard.cpp
-        app/AiArtifactPreviewPane.h
-        app/AiArtifactPreviewPane.cpp
         app/AiStandaloneMainWindow.h
         app/AiStandaloneMainWindow.cpp
         app/main.cpp
@@ -673,8 +673,6 @@ if(AICORE_BUILD_TESTS)
             app/AiWorkspaceExplorer.cpp
             app/AiFirstRunWizard.h
             app/AiFirstRunWizard.cpp
-            app/AiArtifactPreviewPane.h
-            app/AiArtifactPreviewPane.cpp
             app/AiStandaloneMainWindow.h
             app/AiStandaloneMainWindow.cpp
         )
@@ -696,8 +694,6 @@ if(AICORE_BUILD_TESTS)
             app/AiWorkspaceExplorer.cpp
             app/AiFirstRunWizard.h
             app/AiFirstRunWizard.cpp
-            app/AiArtifactPreviewPane.h
-            app/AiArtifactPreviewPane.cpp
             app/AiStandaloneMainWindow.h
             app/AiStandaloneMainWindow.cpp
         )

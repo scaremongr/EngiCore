@@ -1,0 +1,58 @@
+# GitLab CI/CD pipeline for EngiCore (AiCore)
+# Strictly compatible with corporate GitLab 11.5-12.1 (no needs/rules/workflow).
+# Builds, tests, and publishes prebuilt AiCore SDK archives consumed by VProject CI
+# via tools/fetch_aicore_sdk.ps1 (GitLab artifacts + C:\vproj_dep\aicore-sdk\ cache).
+
+variables:
+  QT_ROOT: 'C:\Qt\6.10.1\msvc2022_64'
+  AICORE_SDK_STORE: 'C:\vproj_dep\aicore-sdk'
+
+stages:
+  - build_stage
+  - package_stage
+
+build-sdk:
+  stage: build_stage
+  except:
+    - schedules
+  script:
+    - chcp 65001
+    - call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+    - powershell -NoProfile -ExecutionPolicy Bypass -File tools\ci_gitlab_sdk.ps1 -Mode ReleaseSdk -QtRoot "%QT_ROOT%" -SharedStoreDir "%AICORE_SDK_STORE%"
+  artifacts:
+    name: "AiCoreSDK-release-%CI_COMMIT_REF_NAME%-%CI_COMMIT_SHORT_SHA%-%CI_PIPELINE_ID%"
+    paths:
+      - dist/
+    expire_in: 16 week
+
+package-sdk-debug:
+  stage: package_stage
+  when: manual
+  dependencies: []
+  except:
+    - schedules
+  script:
+    - chcp 65001
+    - call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+    - powershell -NoProfile -ExecutionPolicy Bypass -File tools\ci_gitlab_sdk.ps1 -Mode DebugSdk -QtRoot "%QT_ROOT%" -SharedStoreDir "%AICORE_SDK_STORE%"
+  artifacts:
+    name: "AiCoreSDK-debug-%CI_COMMIT_REF_NAME%-%CI_COMMIT_SHORT_SHA%-%CI_PIPELINE_ID%"
+    paths:
+      - dist/
+    expire_in: 8 week
+
+package-standalone:
+  stage: package_stage
+  when: manual
+  dependencies: []
+  except:
+    - schedules
+  script:
+    - chcp 65001
+    - call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+    - powershell -NoProfile -ExecutionPolicy Bypass -File tools\ci_gitlab_sdk.ps1 -Mode PortableApps -QtRoot "%QT_ROOT%" -SharedStoreDir "%AICORE_SDK_STORE%"
+  artifacts:
+    name: "EngiCore-standalone-%CI_COMMIT_REF_NAME%-%CI_COMMIT_SHORT_SHA%-%CI_PIPELINE_ID%"
+    paths:
+      - dist/
+    expire_in: 8 week

@@ -11,6 +11,7 @@ param(
     [switch]$SplitArchives,
     [switch]$SkipBuild,
     [switch]$SkipTests,
+    [int]$Parallel = 0,
     [string]$BuildDir = 'build_sdk',
     [string]$CMakeGenerator = '',
     [string]$PackageSource = ''
@@ -386,38 +387,86 @@ function Copy-SdkConfigPayload {
 
 $buildPath = if ([System.IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $root $BuildDir }
 
+$effParallel = if ($Parallel -gt 0) { $Parallel } else { [Math]::Min(16, [Math]::Max(2, [Environment]::ProcessorCount)) }
+
+function Ensure-CMakeOnPath {
+    $existing = Get-Command 'cmake.exe' -ErrorAction SilentlyContinue
+    if ($existing -and $existing.Source) { return $existing.Source }
+    $candidates = @('C:\Qt\Tools\CMake_64\bin\cmake.exe')
+    $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere) {
+        $vsCmake = & $vswhere -latest -version '[17.0,)' -products '*' -find 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe' | Select-Object -First 1
+        if ($vsCmake) { $candidates += $vsCmake }
+    }
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c)) {
+            $dir = Split-Path -Parent $c
+            $env:PATH = "$dir;$env:PATH"
+            return $c
+        }
+    }
+    throw 'cmake.exe not found on PATH or standard Qt/VS 2022 locations.'
+}
+
+function Find-DotNetSdkForSdk {
+    $candidates = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($name in @('dotnet.exe', 'dotnet')) {
+        $cmd = Get-Command $name -ErrorAction SilentlyContinue
+        if ($cmd -and $cmd.Source -and -not $candidates.Contains($cmd.Source)) { $candidates.Add($cmd.Source) | Out-Null }
+    }
+    foreach ($extra in @(
+        (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'dotnet\dotnet.exe'),
+        (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Microsoft\dotnet\dotnet.exe'),
+        (Join-Path ([Environment]::GetFolderPath('UserProfile')) '.dotnet\dotnet.exe')
+    )) {
+        if ($extra -and (Test-Path -LiteralPath $extra) -and -not $candidates.Contains($extra)) { $candidates.Add($extra) | Out-Null }
+    }
+    foreach ($cand in $candidates) {
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $sdks = (& $cand --list-sdks 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($sdks)) { return $cand }
+        } finally {
+            $ErrorActionPreference = $prev
+        }
+    }
+    return ''
+}
+
 if (-not $SkipBuild) {
+    $null = Ensure-CMakeOnPath
     $msbuild = Resolve-MSBuildForSdk
     $gen = Resolve-CMakeGeneratorForSdk -Explicit $CMakeGenerator
+    $dnExe = Find-DotNetSdkForSdk
 
     foreach ($cfg in $Configs) {
         Write-Host "==> Building AiDwgCore ($cfg / $DwgFramework)..."
-        if ($DwgFramework -ieq 'net48') {
+        if ($dnExe) {
+            if ($PackageSource) {
+                & $dnExe restore (Join-Path $root 'dwg_core\AiDwgCore.csproj') --source $PackageSource --force -p:Platform=x64 "-p:TargetFrameworks=$DwgFramework"
+                if ($LASTEXITCODE -ne 0) { throw "dotnet restore failed ($LASTEXITCODE)" }
+            }
+            $dnArgs = @('build', (Join-Path $root 'dwg_core\AiDwgCore.csproj'), '-c', $cfg, '-f', $DwgFramework, '-p:Platform=x64', "-p:TargetFrameworks=$DwgFramework", '-p:AiDwgCoreDeployDir=', '-v', 'minimal', '--nologo')
+            if ($PackageSource) { $dnArgs += '--no-restore' }
+            & $dnExe @dnArgs
+            if ($LASTEXITCODE -ne 0) { throw "dotnet build $cfg ($DwgFramework) failed ($LASTEXITCODE)" }
+        } else {
             if (-not $msbuild) {
-                throw 'MSBuild.exe (.NET Framework 4.8) not found.'
+                throw 'Neither .NET SDK (dotnet) nor MSBuild.exe (.NET Framework 4.8) found.'
             }
             $mbArgs = @(
                 (Join-Path $root 'dwg_core\AiDwgCore.csproj'),
                 '/restore', '/t:Build',
                 "/p:Configuration=$cfg",
                 '/p:Platform=x64',
-                '/p:TargetFrameworks=net48',
+                "/p:TargetFrameworks=$DwgFramework",
                 '/p:AiDwgCoreDeployDir=',
                 '/verbosity:minimal'
             )
             if ($PackageSource) { $mbArgs += "/p:RestoreSources=$PackageSource" }
             & $msbuild @mbArgs
             if ($LASTEXITCODE -ne 0) { throw "AiDwgCore $cfg ($DwgFramework) build failed ($LASTEXITCODE)" }
-        } else {
-            $dn = (Get-Command 'dotnet' -ErrorAction Stop).Source
-            if ($PackageSource) {
-                & $dn restore (Join-Path $root 'dwg_core\AiDwgCore.csproj') --source $PackageSource --force -p:Platform=x64 "-p:TargetFrameworks=$DwgFramework"
-                if ($LASTEXITCODE -ne 0) { throw "dotnet restore failed ($LASTEXITCODE)" }
-            }
-            $dnArgs = @('build', (Join-Path $root 'dwg_core\AiDwgCore.csproj'), '-c', $cfg, '-f', $DwgFramework, '-p:Platform=x64', "-p:TargetFrameworks=$DwgFramework", '-p:AiDwgCoreDeployDir=', '-v', 'minimal', '--nologo')
-            if ($PackageSource) { $dnArgs += '--no-restore' }
-            & $dn @dnArgs
-            if ($LASTEXITCODE -ne 0) { throw "dotnet build $cfg ($DwgFramework) failed ($LASTEXITCODE)" }
         }
     }
 
@@ -437,7 +486,7 @@ if (-not $SkipBuild) {
         if (-not $SkipTests -and $cfg -eq 'Release') {
             $targets += @('AiCoreSdkTests', 'AiCoreTests', 'AiCoreContractTests', 'AiCoreAgentTests', 'AiCoreSecurityTests', 'AiCoreUiTests')
         }
-        & cmake --build $buildPath --config $cfg --target @targets --parallel 2
+        & cmake --build $buildPath --config $cfg --target @targets --parallel $effParallel
         if ($LASTEXITCODE -ne 0) { throw "CMake build ($cfg) failed ($LASTEXITCODE)" }
     }
 }
@@ -523,6 +572,14 @@ function Populate-SdkDirectory {
         $dstParent = Split-Path -Parent $dst
         if (!(Test-Path -LiteralPath $dstParent)) { New-Item -Path $dstParent -ItemType Directory -Force | Out-Null }
         Copy-Item -LiteralPath $src -Destination $dst -Force
+    }
+
+    $auditKitSrc = Join-Path $root 'tests\AiUiAuditKit.h'
+    if (Test-Path -LiteralPath $auditKitSrc) {
+        $auditKitDst = Join-Path $DestDir 'include\AiCoreUi\AiUiAuditKit.h'
+        $auditKitParent = Split-Path -Parent $auditKitDst
+        if (!(Test-Path -LiteralPath $auditKitParent)) { New-Item -Path $auditKitParent -ItemType Directory -Force | Out-Null }
+        Copy-Item -LiteralPath $auditKitSrc -Destination $auditKitDst -Force
     }
 
     foreach ($cfg in $DestConfigs) {

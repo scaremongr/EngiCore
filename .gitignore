@@ -2,6 +2,7 @@
 /build/
 /build_*/
 /out/
+/dist/
 /cmake-build-*/
 /artifacts/
 /CMakeUserPresets.json
