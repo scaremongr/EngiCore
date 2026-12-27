@@ -676,10 +676,25 @@ namespace AiDwgCore.Tests
             ins.Attributes.Add(new AttributeEntity { Tag = "B", Value = "SECRET", Height = 5, InsertPoint = new XYZ(10, 30, 0), Flags = AttributeFlags.Hidden });
             doc.ModelSpace.Entities.Add(ins);
             doc.ModelSpace.Entities.Add(new AttributeDefinition { Tag = "LOOSETAG", Value = "DEFAULTVALUE", Prompt = "p", Height = 5, InsertPoint = new XYZ(10, 45, 0) });
+            var tagBlk = new BlockRecord("TAGBLK");
+            var shownDef = new AttributeDefinition { Tag = "M1", Prompt = "p", Value = "-", Height = 5, InsertPoint = new XYZ(0, 0, 0) };
+            var hiddenDef = new AttributeDefinition { Tag = "M2", Prompt = "p", Value = "-", Height = 5, InsertPoint = new XYZ(0, -8, 0), Flags = AttributeFlags.Hidden };
+            tagBlk.Entities.Add(shownDef);
+            tagBlk.Entities.Add(hiddenDef);
+            doc.BlockRecords.Add(tagBlk);
+            var tagged = new MultiLeader { ContentType = LeaderContentType.Block };
+            tagged.ContextData.HasContentsBlock = true;
+            tagged.ContextData.BlockContent = tagBlk;
+            tagged.ContextData.BlockContentLocation = new XYZ(50, 40, 0);
+            tagged.ContextData.BlockContentScale = new XYZ(1, 1, 1);
+            tagged.BlockAttributes.Add(new MultiLeader.BlockAttribute { AttributeDefinition = shownDef, Text = "MARKSEEN" });
+            tagged.BlockAttributes.Add(new MultiLeader.BlockAttribute { AttributeDefinition = hiddenDef, Text = "MARKHID" });
+            doc.ModelSpace.Entities.Add(tagged);
             var res = Export(doc, dir, "attr", "Model", out string pdf);
             string text;
             using (var rd = PdfDocument.Open(pdf)) text = rd.GetPage(1).Text;
             check(text.Contains("SHOWN") && !text.Contains("SECRET"), "Corpus attributes: hidden attribute printed: " + text);
+            check(text.Contains("MARKSEEN") && !text.Contains("MARKHID"), "Corpus attributes: hidden attribute of a multileader block printed: " + text);
             check(text.Contains("LOOSETAG") && !text.Contains("DEFAULTVALUE"), "Corpus attributes: a loose definition prints its tag: " + text);
 
             // Large drawings go through a spatial index: nothing without a computable size may get lost in it.
