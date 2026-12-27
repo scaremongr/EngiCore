@@ -533,6 +533,7 @@ namespace AiDwgCore.Diff
 
                     // 2. Vector paths
                     var paths = page.ExperimentalAccess.Paths;
+                    var strokeWidth = AiDwgCore.Rendering.PdfStrokeWidths.For(page);
                     if (paths != null)
                     {
                         using (var fillPaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill })
@@ -601,7 +602,7 @@ namespace AiDwgCore.Diff
                                     if (p.IsStroked)
                                     {
                                         strokePaint.Color = ToSkColor(p.StrokeColor, SKColors.Black);
-                                        float lwPx = (float)Math.Max(1.0, p.LineWidth * ((sx + sy) * 0.5));
+                                        float lwPx = (float)Math.Max(1.0, strokeWidth(p) * ((sx + sy) * 0.5));
                                         strokePaint.StrokeWidth = lwPx;
                                         canvas.DrawPath(skPath, strokePaint);
                                     }

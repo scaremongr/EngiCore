@@ -3736,7 +3736,7 @@ namespace AiDwgCore
                         strokes = HatchPatternGenerator.Generate(lines, hatch.Style, rings, box);
                     else
                     {
-                        if (tone < 1) DrawReport.Add(hatch, "слишком частая штриховка показана тоном");
+                        if (tone < 1) DrawReport.Add(hatch, "hatch_too_dense_shown_as_tone");
                         byte alpha = (byte)Math.Round(col.A * Math.Min(1.0, tone));
                         if (FillHatchRegions(rings, hatch.Style, canvas, xf, new RgbColor(col.R, col.G, col.B, alpha))) drawn++;
                         return;
@@ -4940,8 +4940,8 @@ namespace AiDwgCore
                     double cw = Math.Abs(xR - xL);
                     double rh = Math.Abs(yT - yB);
 
-                    double padX = Math.Max(0.8, Math.Min(2.2, cw * 0.08));
-                    double padY = Math.Max(0.6, Math.Min(1.8, rh * 0.12));
+                    double padX = Math.Min(cw * 0.08, rh * 0.25);
+                    double padY = rh * 0.12;
                     double? styleTh = null;
                     TextStyle cellTs = null;
                     RgbColor txtCol = col;
@@ -4967,8 +4967,8 @@ namespace AiDwgCore
 
                     var tStyle = TextMetrics.ResolveCadTextStyle(cellTs, rawTxt, 0.0);
                     double th = styleTh ?? Math.Min(rh * 0.42, 2.8);
-                    double availW = Math.Max(2.0, cw - 2.0 * padX);
-                    double availH = Math.Max(1.2, rh - 2.0 * padY);
+                    double availW = cw - 2.0 * padX;
+                    double availH = rh - 2.0 * padY;
 
                     AttachmentPointType att = AttachmentPointType.MiddleCenter;
                     double ax = xL + cw * 0.5, ay = (yT + yB) * 0.5;
@@ -5011,7 +5011,7 @@ namespace AiDwgCore
                     double blockH = th + Math.Max(0, lines.Count - 1) * th * TextMetrics.DefaultLineSpacing;
                     if (blockH > availH && blockH > 1e-6)
                     {
-                        th = Math.Max(0.8, th * (availH / blockH) * 0.95);
+                        th *= availH / blockH * 0.95;
                         lines = TextMetrics.WrapTextToWidth(plain, availW, th, wf, cellFont, includeSafetyMargin: false);
                     }
                     double maxW = lines.Count > 0 ? lines.Max(l => TextMetrics.MeasureLineWidth(l, th, wf, cellFont, includeSafetyMargin: false)) : 0.0;
@@ -5186,7 +5186,7 @@ namespace AiDwgCore
             double r = pdsize > 1e-6 ? (pdsize * 0.5 * scaleApprox)
                      : pdsize < -1e-6 ? (Math.Abs(pdsize) / 100.0 * viewH * 0.5)
                      : Math.Max(0.4 * canvas.UnitsPerMm, viewH * 0.015);
-            double lw = Math.Max(0.13, Math.Min(0.35, lwMm));
+            double lw = lwMm;
 
             if (baseMode == 0)
             {
@@ -5282,7 +5282,7 @@ namespace AiDwgCore
             if (string.IsNullOrWhiteSpace(raw)) return;
 
             double dimScale = tol.Style?.ScaleFactor > 1e-4 ? tol.Style.ScaleFactor : 1.0;
-            double th = Math.Max(0.8, (tol.Style?.TextHeight > 1e-4 ? tol.Style.TextHeight : 2.5) * dimScale);
+            double th = (tol.Style?.TextHeight > 1e-6 ? tol.Style.TextHeight : 2.5) * dimScale;
             double rowH = th * 2.0;
             double rot = (Math.Abs(tol.Direction.X) > 1e-6 || Math.Abs(tol.Direction.Y) > 1e-6)
                 ? Math.Atan2(tol.Direction.Y, tol.Direction.X)
@@ -5292,7 +5292,7 @@ namespace AiDwgCore
                 xf.Apply(tol.InsertionPoint.X + lx * cos - ly * sin, tol.InsertionPoint.Y + lx * sin + ly * cos);
 
             var rows = raw.Replace("\\P", "\n").Replace("\\p", "\n").Replace("\r\n", "\n").Split('\n');
-            double lw = Math.Max(0.15, Math.Min(0.35, lwMm));
+            double lw = lwMm;
             for (int ri = 0; ri < rows.Length; ri++)
             {
                 var cells = rows[ri].Split(new[] { "%%v", "%%V" }, StringSplitOptions.None);
@@ -5338,7 +5338,7 @@ namespace AiDwgCore
         {
             if (sh == null) return;
             var pos = xf.Apply(sh.InsertionPoint.X, sh.InsertionPoint.Y);
-            double worldSize = Math.Max(0.2, (sh.Size > 1e-4 ? sh.Size : 1.0) * scaleApprox);
+            double worldSize = (sh.Size > 1e-9 ? sh.Size : 1.0) * scaleApprox;
             string fn = sh.ShapeStyle?.Filename;
             if (string.IsNullOrWhiteSpace(fn) && !string.IsNullOrWhiteSpace(sh.ShapeStyle?.Name))
                 fn = sh.ShapeStyle.Name + ".shx";
@@ -5484,16 +5484,17 @@ namespace AiDwgCore
 
             if (!drewImage)
             {
+                DrawReport.Add(ole, "ole_content_not_drawn");
                 var bgFill = new RgbColor(246, 248, 251, col.A);
                 canvas.FillPolygon(new[] { pBL, pBR, pTR, pTL }, null, bgFill);
                 var frameCol = ApplyWhiteFade(col, Math.Max(0.25, colorFade));
-                canvas.DrawPolyline(new[] { pBL, pBR, pTR, pTL }, true, frameCol, Math.Max(0.13, lwMm * 0.7), new[] { 2.5, 1.5 });
+                canvas.DrawPolyline(new[] { pBL, pBR, pTR, pTL }, true, frameCol, lwMm, new[] { 2.5 * canvas.UnitsPerMm, 1.5 * canvas.UnitsPerMm });
                 string srcApp = string.IsNullOrWhiteSpace(ole.SourceApplication) ? "OLE Object" : ole.SourceApplication.Trim();
                 string lbl = $"[OLE: {srcApp}]";
                 var center = new XY((pBL.X + pTR.X) * 0.5, (pBL.Y + pTR.Y) * 0.5);
-                double boxH = Math.Max(0.5, GeometryMath2D.Distance(pBL, pTL));
-                double boxW = Math.Max(0.5, GeometryMath2D.Distance(pBL, pBR));
-                double th = Math.Max(1.0, Math.Min(boxH * 0.16, Math.Min(boxW / Math.Max(6, lbl.Length) * 1.15, 6.0)));
+                double boxH = GeometryMath2D.Distance(pBL, pTL);
+                double boxW = GeometryMath2D.Distance(pBL, pBR);
+                double th = Math.Min(boxH * 0.16, Math.Min(boxW / Math.Max(6, lbl.Length) * 1.15, 6.0 * canvas.UnitsPerMm));
                 canvas.DrawText(lbl, center, th, 0.0, frameCol, AttachmentPointType.MiddleCenter, 0.85);
             }
             drawn++;

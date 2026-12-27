@@ -628,6 +628,29 @@ namespace AiDwgCore.Tests
             check(page["ref_page_mm"].Values<double>().SequenceEqual(new[] { 105.83, 70.56 }) && page.Value<double>("content_bbox_delta_mm") < 0.1 &&
                   !Fails(res).Contains("page_size") && !Fails(res).Contains("ssim"), "Corpus compare: a page with /Rotate is turned twice: " + page.ToString(Newtonsoft.Json.Formatting.None));
 
+            // The same line widths written under a scaling matrix, as AutoCAD does.
+            res = Cmp(plain, Pdf("scaled", "q 0.1 0 0 0.1 0 0 cm 20 w 200 200 2000 1000 re S Q " + Word("ALPHA", 30, 150)));
+            check(res["summary"].Value<double>("min_ssim") > 0.999, "Corpus compare: line width ignores the matrix: ssim " + res["summary"]["min_ssim"]);
+
+            // A turned page as an underlay at 1:1 in millimetres.
+            foreach (string file in new[] { Path.Combine(dir, "turned.pdf"), Path.Combine(dir, "missing.pdf") })
+            {
+                var doc = new CadDocument(ACadVersion.AC1032);
+                doc.ModelSpace.Entities.Add(new PdfUnderlay(new ACadSharp.Objects.PdfUnderlayDefinition { Name = "U", File = file, Page = "1" })
+                {
+                    XScale = 25.4, YScale = 25.4, ZScale = 25.4,
+                    Flags = UnderlayDisplayFlags.ShowUnderlay
+                });
+                var view = Box2D.Empty;
+                view.Include(new XY(0, 0));
+                view.Include(new XY(120, 120));
+                var s = DrawModel(doc, dir, view, out var undrawn);
+                if (file.EndsWith("missing.pdf", StringComparison.Ordinal))
+                    check(undrawn.ToString().Contains("underlay_file_not_found"), "Corpus underlay: a missing file is not reported");
+                else
+                    check(HasSeg(s, 7.06, 7.06, 77.61, 7.06) && HasSeg(s, 77.61, 7.06, 77.61, 42.33) && undrawn.Count == 0, "Corpus underlay: turned page: " + Show(s));
+            }
+
             res = Cmp(plain, Pdf("notext", box100 + "30 150 40 7 re f"));
             check(res["summary"]["min_text_recall"].Type == JTokenType.Null && !res["summary"].Value<bool>("text_comparable") &&
                   res["warnings"].Any() && !Fails(res).Contains("text"), "Corpus compare: reference without text: " + Fails(res));
