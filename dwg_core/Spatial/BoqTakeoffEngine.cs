@@ -664,8 +664,7 @@ namespace AiDwgCore.Spatial
             foreach (var p in h.Paths)
             {
                 if (p == null) continue;
-                var pts = DwgRenderer.ExtractHatchPathPoints(p, 96);
-                if (pts.Count >= 3)
+                foreach (var pts in DwgRenderer.ExtractHatchPathRings(p, 96))
                 {
                     double s = 0.0;
                     var box = Box2D.Empty;

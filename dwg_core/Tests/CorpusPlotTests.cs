@@ -401,6 +401,21 @@ namespace AiDwgCore.Tests
                 check(ok, $"Corpus hatch: islands with style {style}: {Show(row)}");
             }
 
+            // One path holds a square and a triangle; the edges are shuffled and partly reversed.
+            var mixed = new Hatch { IsSolid = true, Pattern = HatchPattern.Solid };
+            var edges = new Hatch.BoundaryPath { Flags = BoundaryPathFlags.External };
+            foreach (var e in new[]
+                     {
+                         new[] { 10.0, 10, 30, 10 }, new[] { 30.0, 30, 30, 10 }, new[] { 60.0, 60, 80, 60 },
+                         new[] { 10.0, 30, 10, 10 }, new[] { 70.0, 80, 80, 60 }, new[] { 30.0, 30, 10, 30 }, new[] { 60.0, 60, 70, 80 }
+                     })
+                edges.Edges.Add(new Hatch.BoundaryPath.Line { Start = new XY(e[0], e[1]), End = new XY(e[2], e[3]) });
+            mixed.Paths.Add(edges);
+            s = Draw(mixed);
+            check(s.All(q => (q.X0 < 45) == (q.X1 < 45)) && s.Count >= 5 && HasSeg(s, 10, 10, 30, 10) && HasSeg(s, 60, 60, 80, 60),
+                "Corpus hatch: two outlines of one path are joined: " + Show(s));
+            check(Math.Abs(Spatial.BoqTakeoffEngine.ComputeHatchArea(mixed) - 600) < 1e-6, "Corpus hatch: area of two outlines " + Spatial.BoqTakeoffEngine.ComputeHatchArea(mixed));
+
             // The builder must not apply scale and angle twice: 45 + 45 degrees, rows 2.8 * 10 apart.
             var built = Builder.PrimitiveBuilder.BuildHatchFromRings(
                 new List<XY> { new XY(0, 0), new XY(500, 0), new XY(500, 500), new XY(0, 500) }, null, "ANSI31", 10.0, 45.0).Pattern.Lines[0];

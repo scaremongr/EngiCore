@@ -3417,7 +3417,7 @@ namespace AiDwgCore
         private static void DrawWidePolyline(List<WideVertex> verts, bool closed, ICanvas2D canvas, Xform2D xf, RgbColor col, double penMm, double[] dashWorld)
         {
             // Straight pieces with half widths at both ends; Joined marks a piece that continues the previous one.
-            var pieces = new List<(XY A, XY B, double Ha, double Hb, bool Joined)>();
+            var pieces = new List<(XY A, XY B, double Ha, double Hb, bool Joined, int Seg)>();
             double[] dash = dashWorld != null && dashWorld.Length >= 2 && dashWorld.Sum() > 1e-9
                 ? dashWorld.Select(d => d / Math.Max(1e-12, xf.ScaleApprox)).ToArray() : null;
             int di = 0;
@@ -3436,7 +3436,7 @@ namespace AiDwgCore
                     XY At(double t) => new XY(a.X + (b.X - a.X) * t, a.Y + (b.Y - a.Y) * t);
                     if (dash == null || len / dash.Sum() > 20000)
                     {
-                        pieces.Add((a, b, Half(0), Half(1), joined));
+                        pieces.Add((a, b, Half(0), Half(1), joined, i));
                         joined = true;
                         continue;
                     }
@@ -3445,7 +3445,7 @@ namespace AiDwgCore
                         double step = Math.Min(left, len - at);
                         if (di % 2 == 0 && step > 0)
                         {
-                            pieces.Add((At(at / len), At((at + step) / len), Half(at / len), Half((at + step) / len), joined));
+                            pieces.Add((At(at / len), At((at + step) / len), Half(at / len), Half((at + step) / len), joined, i));
                             joined = true;
                         }
                         at += step;
@@ -3462,23 +3462,45 @@ namespace AiDwgCore
 
             for (int i = 0; i < pieces.Count; i++)
             {
-                var (a, b, ha, hb, isJoined) = pieces[i];
+                var (a, b, ha, hb, isJoined, _) = pieces[i];
                 if (ha <= 0 && hb <= 0)
                 {
                     canvas.DrawPolyline(new[] { xf.Apply(a), xf.Apply(b) }, false, col, penMm);
                     continue;
                 }
                 XY n = Normal(a, b);
-                canvas.FillPolygon(new List<XY>
+                // Pieces of one arc form a single outline: separate ones show hairline seams.
+                var sideA = new List<XY> { xf.Apply(a.X + n.X * ha, a.Y + n.Y * ha) };
+                var sideB = new List<XY> { xf.Apply(a.X - n.X * ha, a.Y - n.Y * ha) };
+                int first = i;
+                for (XY cur = n; ; cur = Normal(pieces[i].A, pieces[i].B))
                 {
-                    xf.Apply(a.X + n.X * ha, a.Y + n.Y * ha), xf.Apply(b.X + n.X * hb, b.Y + n.Y * hb),
-                    xf.Apply(b.X - n.X * hb, b.Y - n.Y * hb), xf.Apply(a.X - n.X * ha, a.Y - n.Y * ha)
-                }, null, col);
+                    var p = pieces[i];
+                    double tx = cur.X, ty = cur.Y;
+                    bool more = i + 1 < pieces.Count && pieces[i + 1].Joined && pieces[i + 1].Seg == p.Seg;
+                    if (more)
+                    {
+                        var q = pieces[i + 1];
+                        XY nn = Normal(q.A, q.B);
+                        double d = 1 + cur.X * nn.X + cur.Y * nn.Y;
+                        double shortest = Math.Min(GeometryMath2D.Distance(p.A, p.B), GeometryMath2D.Distance(q.A, q.B));
+                        double fold = p.Hb * Math.Sqrt(Math.Max(0, 2 - d) / Math.Max(1e-9, d));
+                        more = d > 1.7 && 2 * fold < shortest;
+                        if (more) { tx = (cur.X + nn.X) / d; ty = (cur.Y + nn.Y) / d; }
+                    }
+                    sideA.Add(xf.Apply(p.B.X + tx * p.Hb, p.B.Y + ty * p.Hb));
+                    sideB.Add(xf.Apply(p.B.X - tx * p.Hb, p.B.Y - ty * p.Hb));
+                    if (!more) break;
+                    i++;
+                }
+                sideB.Reverse();
+                sideA.AddRange(sideB);
+                canvas.FillPolygon(sideA, null, col);
 
                 // Fill the notch on the outer side of the corner up to the mitre point.
-                bool wrap = i == 0 && closed && dash == null;
+                bool wrap = first == 0 && closed && dash == null;
                 if (!isJoined && !wrap) continue;
-                var prev = pieces[wrap ? pieces.Count - 1 : i - 1];
+                var prev = pieces[wrap ? pieces.Count - 1 : first - 1];
                 double h = Math.Min(ha, prev.Hb);
                 if (h <= 0) continue;
                 XY m = Normal(prev.A, prev.B);
@@ -3548,8 +3570,7 @@ namespace AiDwgCore
                 foreach (var bp in hatch.Paths)
                 {
                     if (bp == null) continue;
-                    var pts = ExtractHatchPathPoints(bp);
-                    if (pts.Count >= 3)
+                    foreach (var pts in ExtractHatchPathRings(bp))
                     {
                         rings.Add(pts);
                         foreach (var p in pts)
@@ -3840,149 +3861,171 @@ namespace AiDwgCore
         }
 
         /// <param name="arcSegments">Samples per curved edge; area measurement asks for more than drawing does.</param>
-        internal static List<XY> ExtractHatchPathPoints(Hatch.BoundaryPath bp, int arcSegments = 24)
+        internal static List<List<XY>> ExtractHatchPathRings(Hatch.BoundaryPath bp, int arcSegments = 24)
         {
-            var res = new List<XY>();
-            bool hasComplexEdge = bp.Edges != null && bp.Edges.Any(e =>
-                (e is Hatch.BoundaryPath.Arc a && !a.CounterClockWise) ||
-                e is Hatch.BoundaryPath.Ellipse ||
-                e is Hatch.BoundaryPath.Spline);
-            if (!hasComplexEdge)
+            var rings = new List<List<XY>>();
+            var chains = new List<List<XY>>();
+            var box = Box2D.Empty;
+            foreach (var edge in bp.Edges)
             {
-                try
-                {
-                    foreach (var p in bp.GetPoints(arcSegments))
-                        res.Add(new XY(p.X, p.Y));
-                    if (res.Count >= 3) return res;
-                }
-                catch { }
+                var pts = SampleHatchEdge(edge, arcSegments);
+                if (edge is Hatch.BoundaryPath.Polyline) { rings.Add(pts); continue; }
+                if (pts.Count < 2) continue;
+                foreach (var p in pts) box.Include(p);
+                chains.Add(pts);
             }
 
+            // Edges of one path may come in any order and direction and may form several outlines. Exact joints first,
+            // then loose ones; an outline left open is closed by a straight line.
+            double diag = chains.Count == 0 ? 0 : Math.Sqrt(box.Width * box.Width + box.Height * box.Height);
+            foreach (double tol in new[] { diag * 1e-6 + 1e-9, diag * 0.005 })
+            {
+                var open = new List<List<XY>>();
+                foreach (var next in chains)
+                {
+                    var chain = next;
+                    // The latest chains are looked at first: normally the edges follow each other.
+                    for (int c = open.Count - 1; c >= 0 && !Closed(chain, tol); c--)
+                    {
+                        if (!Join(open[c], chain, tol)) continue;
+                        chain = open[c];
+                        open.RemoveAt(c);
+                        c = open.Count;
+                    }
+                    if (Closed(chain, tol)) rings.Add(chain);
+                    else open.Add(chain);
+                }
+                chains = open;
+                if (chains.Count == 0 || chains.Count > 2000) break;
+            }
+            rings.AddRange(chains);
+            foreach (var r in rings)
+                if (r.Count >= 3 && GeometryMath2D.Distance(r[0], r[r.Count - 1]) <= diag * 1e-6)
+                    r.RemoveAt(r.Count - 1);
+            rings.RemoveAll(r => r.Count < 3);
+            return rings;
+
+            bool Closed(List<XY> c, double tol) => c.Count >= 3 && GeometryMath2D.Distance(c[0], c[c.Count - 1]) <= tol;
+
+            bool Join(List<XY> a, List<XY> b, double tol)
+            {
+                bool Near(XY p, XY q) => GeometryMath2D.Distance(p, q) <= tol;
+                XY a0 = a[0], a1 = a[a.Count - 1], b0 = b[0], b1 = b[b.Count - 1];
+                if (Near(a1, b0)) { }
+                else if (Near(a1, b1)) b.Reverse();
+                else if (Near(a0, b0)) a.Reverse();
+                else if (Near(a0, b1)) { a.Reverse(); b.Reverse(); }
+                else return false;
+                a.AddRange(GeometryMath2D.Distance(a[a.Count - 1], b[0]) < 1e-12 ? b.Skip(1) : b);
+                return true;
+            }
+        }
+
+        private static List<XY> SampleHatchEdge(Hatch.BoundaryPath.Edge edge, int arcSegments)
+        {
+            var res = new List<XY>();
             void AppendPt(XY pt)
             {
-                if (res.Count == 0 || GeometryMath2D.Distance(res[res.Count - 1], pt) > 1e-6)
+                if (res.Count == 0 || GeometryMath2D.Distance(res[res.Count - 1], pt) > 1e-9)
                     res.Add(pt);
             }
 
-            void AppendChain(List<XY> edgePts)
+            if (edge is Hatch.BoundaryPath.Polyline plEdge && plEdge.Vertices != null)
             {
-                if (edgePts == null || edgePts.Count == 0) return;
-                if (res.Count > 0 && edgePts.Count >= 2)
+                int n = plEdge.Vertices.Count;
+                for (int i = 0; i < n; i++)
                 {
-                    var prev = res[res.Count - 1];
-                    double dStart = GeometryMath2D.Distance(prev, edgePts[0]);
-                    double dEnd = GeometryMath2D.Distance(prev, edgePts[edgePts.Count - 1]);
-                    if (dEnd < dStart * 0.25 && dEnd < 1.0)
-                        edgePts.Reverse();
-                }
-                for (int k = 0; k < edgePts.Count; k++)
-                    AppendPt(edgePts[k]);
-            }
-
-            if (bp.Edges != null)
-            {
-                foreach (var edge in bp.Edges)
-                {
-                    if (edge is Hatch.BoundaryPath.Polyline plEdge && plEdge.Vertices != null)
+                    var v1 = plEdge.Vertices[i];
+                    var v2 = plEdge.Vertices[(i + 1) % n];
+                    if (Math.Abs(v1.Z) > 1e-6 && (plEdge.IsClosed || i < n - 1))
                     {
-                        int n = plEdge.Vertices.Count;
-                        for (int i = 0; i < n; i++)
-                        {
-                            var v1 = plEdge.Vertices[i];
-                            var v2 = plEdge.Vertices[(i + 1) % n];
-                            if (Math.Abs(v1.Z) > 1e-6 && (plEdge.IsClosed || i < n - 1))
-                            {
-                                var sub = GeometryMath2D.SampleBulgeSegment(new XY(v1.X, v1.Y), new XY(v2.X, v2.Y), v1.Z, arcSegments / 2);
-                                for (int k = 0; k < sub.Count - 1; k++) AppendPt(sub[k]);
-                            }
-                            else
-                            {
-                                AppendPt(new XY(v1.X, v1.Y));
-                            }
-                        }
+                        var sub = GeometryMath2D.SampleBulgeSegment(new XY(v1.X, v1.Y), new XY(v2.X, v2.Y), v1.Z, arcSegments / 2);
+                        for (int k = 0; k < sub.Count - 1; k++) AppendPt(sub[k]);
                     }
-                    else if (edge is Hatch.BoundaryPath.Line lnEdge)
+                    else
                     {
-                        AppendPt(lnEdge.Start);
-                        AppendPt(lnEdge.End);
-                    }
-                    else if (edge is Hatch.BoundaryPath.Arc arcEdge)
-                    {
-                        // AutoCAD DXF/DWG CW hatch arc angles are stored clockwise from +X (complemented).
-                        double a0 = arcEdge.CounterClockWise ? arcEdge.StartAngle : (2.0 * Math.PI - arcEdge.StartAngle);
-                        double a1 = arcEdge.CounterClockWise ? arcEdge.EndAngle : (2.0 * Math.PI - arcEdge.EndAngle);
-                        var arcPts = GeometryMath2D.SampleArc(
-                            arcEdge.Center, arcEdge.Radius, a0, a1, arcEdge.CounterClockWise, arcSegments);
-                        AppendChain(arcPts);
-                    }
-                    else if (edge is Hatch.BoundaryPath.Ellipse ellEdge)
-                    {
-                        double rx = Math.Sqrt(ellEdge.MajorAxisEndPoint.X * ellEdge.MajorAxisEndPoint.X +
-                                              ellEdge.MajorAxisEndPoint.Y * ellEdge.MajorAxisEndPoint.Y);
-                        if (rx > 1e-9)
-                        {
-                            double ry = rx * Math.Max(1e-4, ellEdge.RadiusRatio);
-                            double rot = Math.Atan2(ellEdge.MajorAxisEndPoint.Y, ellEdge.MajorAxisEndPoint.X);
-                            double cosR = Math.Cos(rot), sinR = Math.Sin(rot);
-                            double a0 = ellEdge.CounterClockWise ? ellEdge.StartAngle : (2.0 * Math.PI - ellEdge.StartAngle);
-                            double a1 = ellEdge.CounterClockWise ? ellEdge.EndAngle : (2.0 * Math.PI - ellEdge.EndAngle);
-                            double sweep = ellEdge.CounterClockWise ? (a1 - a0) : (a0 - a1);
-                            while (sweep <= 1e-6) sweep += 2.0 * Math.PI;
-                            if (sweep > 2.0 * Math.PI + 1e-5) sweep = 2.0 * Math.PI;
-                            int segs = Math.Max(16, (int)Math.Ceiling(1.5 * arcSegments * sweep / (2.0 * Math.PI)));
-                            var ellPts = new List<XY>(segs + 1);
-                            for (int si = 0; si <= segs; si++)
-                            {
-                                double t = ellEdge.CounterClockWise
-                                    ? (a0 + sweep * si / segs)
-                                    : (a0 - sweep * si / segs);
-                                double lx = rx * Math.Cos(t);
-                                double ly = ry * Math.Sin(t);
-                                ellPts.Add(new XY(
-                                    ellEdge.Center.X + lx * cosR - ly * sinR,
-                                    ellEdge.Center.Y + lx * sinR + ly * cosR));
-                            }
-                            AppendChain(ellPts);
-                        }
-                    }
-                    else if (edge is Hatch.BoundaryPath.Spline splEdge)
-                    {
-                        int deg = Math.Max(1, splEdge.Degree);
-                        var tmpSpl = new Spline { Degree = deg };
-                        if (splEdge.ControlPoints != null && splEdge.ControlPoints.Count >= 2)
-                        {
-                            foreach (var cp in splEdge.ControlPoints)
-                                tmpSpl.ControlPoints.Add(new XYZ(cp.X, cp.Y, 0));
-                            int nCtrl = tmpSpl.ControlPoints.Count;
-                            int needKnots = nCtrl + deg + 1;
-                            if (splEdge.Knots != null && splEdge.Knots.Count >= needKnots)
-                            {
-                                foreach (var k in splEdge.Knots) tmpSpl.Knots.Add(k);
-                            }
-                            else
-                            {
-                                // Clamped uniform knot vector fallback for malformed/knotless DWG spline edges
-                                int interior = Math.Max(0, nCtrl - deg - 1);
-                                for (int ki = 0; ki <= deg; ki++) tmpSpl.Knots.Add(0.0);
-                                for (int ki = 1; ki <= interior; ki++) tmpSpl.Knots.Add((double)ki / (interior + 1));
-                                for (int ki = 0; ki <= deg; ki++) tmpSpl.Knots.Add(1.0);
-                            }
-                            if (splEdge.IsRational && splEdge.Weights != null)
-                                foreach (var w in splEdge.Weights) tmpSpl.Weights.Add(w);
-                        }
-                        else if (splEdge.FitPoints != null && splEdge.FitPoints.Count >= 2)
-                        {
-                            foreach (var fp in splEdge.FitPoints)
-                                tmpSpl.FitPoints.Add(new XYZ(fp.X, fp.Y, 0));
-                        }
-                        var sampled = GeometryMath2D.SampleSpline(tmpSpl, Math.Max(28, arcSegments));
-                        if (sampled != null && sampled.Count >= 2)
-                            AppendChain(sampled);
+                        AppendPt(new XY(v1.X, v1.Y));
                     }
                 }
             }
-            if (res.Count >= 3 && GeometryMath2D.Distance(res[0], res[res.Count - 1]) < 1e-6)
-                res.RemoveAt(res.Count - 1);
+            else if (edge is Hatch.BoundaryPath.Line lnEdge)
+            {
+                AppendPt(lnEdge.Start);
+                AppendPt(lnEdge.End);
+            }
+            else if (edge is Hatch.BoundaryPath.Arc arcEdge)
+            {
+                // AutoCAD DXF/DWG CW hatch arc angles are stored clockwise from +X (complemented).
+                double a0 = arcEdge.CounterClockWise ? arcEdge.StartAngle : (2.0 * Math.PI - arcEdge.StartAngle);
+                double a1 = arcEdge.CounterClockWise ? arcEdge.EndAngle : (2.0 * Math.PI - arcEdge.EndAngle);
+                var arcPts = GeometryMath2D.SampleArc(
+                    arcEdge.Center, arcEdge.Radius, a0, a1, arcEdge.CounterClockWise, arcSegments);
+                res.AddRange(arcPts);
+            }
+            else if (edge is Hatch.BoundaryPath.Ellipse ellEdge)
+            {
+                double rx = Math.Sqrt(ellEdge.MajorAxisEndPoint.X * ellEdge.MajorAxisEndPoint.X +
+                                      ellEdge.MajorAxisEndPoint.Y * ellEdge.MajorAxisEndPoint.Y);
+                if (rx > 1e-9)
+                {
+                    double ry = rx * Math.Max(1e-4, ellEdge.RadiusRatio);
+                    double rot = Math.Atan2(ellEdge.MajorAxisEndPoint.Y, ellEdge.MajorAxisEndPoint.X);
+                    double cosR = Math.Cos(rot), sinR = Math.Sin(rot);
+                    double a0 = ellEdge.CounterClockWise ? ellEdge.StartAngle : (2.0 * Math.PI - ellEdge.StartAngle);
+                    double a1 = ellEdge.CounterClockWise ? ellEdge.EndAngle : (2.0 * Math.PI - ellEdge.EndAngle);
+                    double sweep = ellEdge.CounterClockWise ? (a1 - a0) : (a0 - a1);
+                    while (sweep <= 1e-6) sweep += 2.0 * Math.PI;
+                    if (sweep > 2.0 * Math.PI + 1e-5) sweep = 2.0 * Math.PI;
+                    int segs = Math.Max(16, (int)Math.Ceiling(1.5 * arcSegments * sweep / (2.0 * Math.PI)));
+                    var ellPts = new List<XY>(segs + 1);
+                    for (int si = 0; si <= segs; si++)
+                    {
+                        double t = ellEdge.CounterClockWise
+                            ? (a0 + sweep * si / segs)
+                            : (a0 - sweep * si / segs);
+                        double lx = rx * Math.Cos(t);
+                        double ly = ry * Math.Sin(t);
+                        ellPts.Add(new XY(
+                            ellEdge.Center.X + lx * cosR - ly * sinR,
+                            ellEdge.Center.Y + lx * sinR + ly * cosR));
+                    }
+                    res.AddRange(ellPts);
+                }
+            }
+            else if (edge is Hatch.BoundaryPath.Spline splEdge)
+            {
+                int deg = Math.Max(1, splEdge.Degree);
+                var tmpSpl = new Spline { Degree = deg };
+                if (splEdge.ControlPoints != null && splEdge.ControlPoints.Count >= 2)
+                {
+                    foreach (var cp in splEdge.ControlPoints)
+                        tmpSpl.ControlPoints.Add(new XYZ(cp.X, cp.Y, 0));
+                    int nCtrl = tmpSpl.ControlPoints.Count;
+                    int needKnots = nCtrl + deg + 1;
+                    if (splEdge.Knots != null && splEdge.Knots.Count >= needKnots)
+                    {
+                        foreach (var k in splEdge.Knots) tmpSpl.Knots.Add(k);
+                    }
+                    else
+                    {
+                        // Clamped uniform knot vector fallback for malformed/knotless DWG spline edges
+                        int interior = Math.Max(0, nCtrl - deg - 1);
+                        for (int ki = 0; ki <= deg; ki++) tmpSpl.Knots.Add(0.0);
+                        for (int ki = 1; ki <= interior; ki++) tmpSpl.Knots.Add((double)ki / (interior + 1));
+                        for (int ki = 0; ki <= deg; ki++) tmpSpl.Knots.Add(1.0);
+                    }
+                    if (splEdge.IsRational && splEdge.Weights != null)
+                        foreach (var w in splEdge.Weights) tmpSpl.Weights.Add(w);
+                }
+                else if (splEdge.FitPoints != null && splEdge.FitPoints.Count >= 2)
+                {
+                    foreach (var fp in splEdge.FitPoints)
+                        tmpSpl.FitPoints.Add(new XYZ(fp.X, fp.Y, 0));
+                }
+                var sampled = GeometryMath2D.SampleSpline(tmpSpl, Math.Max(28, arcSegments));
+                if (sampled != null && sampled.Count >= 2)
+                    res.AddRange(sampled);
+            }
             return res;
         }
 
