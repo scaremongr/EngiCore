@@ -207,7 +207,7 @@ namespace AiDwgCore
                             {
                                 if (att == null) continue;
                                 var tag = att.Tag ?? "";
-                                var val = (att.Value ?? "").Trim();
+                                var val = DwgHelpers.DecodeAutoCadUnicodeEscapes(att.Value).Trim();
                                 attrMap[tag] = val;
                                 attrHandles[tag] = DwgHelpers.FormatHandle(att.Handle);
                                 if (!queryHit && (MatchesQuery(tag) || MatchesQuery(val)))
@@ -618,7 +618,7 @@ namespace AiDwgCore
                             {
                                 if (att == null) continue;
                                 var tag = att.Tag ?? "";
-                                var val = (att.Value ?? "").Trim();
+                                var val = DwgHelpers.DecodeAutoCadUnicodeEscapes(att.Value).Trim();
                                 attrMap[tag] = val;
                                 attrHandles[tag] = DwgHelpers.FormatHandle(att.Handle);
                                 if (!string.IsNullOrEmpty(val))

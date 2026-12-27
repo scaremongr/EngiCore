@@ -130,7 +130,7 @@ private slots:
         // Two pipes share ГОСТ 3262-75 in the mark column; 100 m and 50 m are swapped between them.
         QTest::newRow("PDF and Excel, one standard for two pipes") << QStringList{"gost_swapped.pdf", "gost.xlsx"} << "Ду15" << "50" << "100";
         // 12 mm in the specification, 12 m on the drawing
-        QTest::newRow("DXF 12 m, Excel 12 mm") << QStringList{"pipe_mm.dxf", "pipe12mm.xlsx"} << "Т1" << "12" << "0.012";
+        QTest::newRow("DXF 12 m, Excel 12 mm") << QStringList{"pipe_mm.dxf", "pipe12mm.xlsx"} << "Т1" << "12000" << "12";
         QTest::newRow("DXF 10 pieces, Excel 10 packs") << QStringList{"valve10.dxf", "valve_pack.xlsx"} << "КЛОП-1" << "уп" << "";
         QTest::newRow("K1.1 is not K11") << QStringList{"marks.dxf", "marks.xlsx"} << "К1.1" << "" << "";
         QTest::newRow("K11 is not K1.1") << QStringList{"marks.dxf", "marks.xlsx"} << "К11" << "" << "";
@@ -211,7 +211,7 @@ private slots:
     void saysWhatIsNotCompared()
     {
         // Areas, levels, loads, revisions and sheet numbers are not compared by any rule of the tool.
-        const QString t = text(audit({"valve10.dxf", "valve10.xlsx"})["not_compared"].toArray());
+        const QString t = text(audit({"valve10.dxf", "valve10.xlsx"})["not_compared"].toArray()).toLower();
         for (const char *w : {"площад", "отмет", "нагруз", "редакц", "лист", "шифр"}) QVERIFY2(t.contains(QString::fromUtf8(w)), qPrintable(t));
     }
 

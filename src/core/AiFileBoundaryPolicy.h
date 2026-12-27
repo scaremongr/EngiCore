@@ -146,6 +146,9 @@ public:
 
     static bool areSameCanonicalPath(const QString &pathA, const QString &pathB);
 
+    /// Error text when a report would be written over one of the files it is made from; empty when it is safe.
+    static QString outputOverInputError(const QStringList &outputs, const QStringList &inputs);
+
     /// Extracts all top-level, nested-array/object, and embedded spec_json file paths for read/write validation.
     static void extractToolPaths(const QString &toolName,
                                  const QJsonObject &normalizedArgs,

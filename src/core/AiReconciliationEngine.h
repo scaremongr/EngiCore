@@ -72,6 +72,14 @@ struct AICORE_EXPORT AiReconciliationOptions {
     QHash<QString, QString> projectDictionary; // alias key -> canonical target key
     QStringList excludeNamePatterns;
     QJsonArray inputVersions;
+    QSet<QString> knownItemKeys; // normalizeKey() of names that identify items besides those of the specification
+};
+
+/// Rows read by an audit of one set of documents.
+struct AiAuditedQuantities {
+    QList<AiReconcileDwgInsert> inserts;
+    QList<AiReconcileDwgInsert> measuredLayers; // length and area per layer
+    QList<AiReconcileSpecSource> specification;
 };
 
 struct AICORE_EXPORT AiReconciliationExcludedEntry {
@@ -133,6 +141,9 @@ class AICORE_EXPORT AiReconciliationEngine
 public:
     static QString normalizeKey(const QString &raw);
     static QString normalizeUnit(const QString &unitRaw);
+    /// Factor to the base unit of its kind, written to `baseOut` ("m", "m2", "m3", "kg", "W", "discrete" ...).
+    /// "100 м" gives 100 and "m". An unknown unit is its own base.
+    static double unitToBase(const QString &unitRaw, QString &baseOut);
     static QSet<QString> defaultDiscreteUnits();
     static bool isUnitCompatible(const QString &unitRaw, const QSet<QString> &allowedUnits);
     static QString unitDimension(const QString &unitRaw);
@@ -154,11 +165,17 @@ public:
                                                         const QString &fileSha256,
                                                         const QJsonArray &pages);
 
+    /// The same for the tables of a Word document as read_document_content returns them ([[row, ...], ...]).
+    static AiPdfSpecExtraction specSourcesFromWordTables(const QString &file, const QString &fileSha256, const QJsonArray &tables);
+
     /// Compares two specifications (PDF <-> Excel BOQ) by the same item keys, dictionary and unit
     /// dimensions as reconcile(); quantities in m/mm/km, kg/t and so on are brought to one unit.
     static QJsonObject reconcileSpecifications(const QList<AiReconcileSpecSource> &left,
                                                const QList<AiReconcileSpecSource> &right,
                                                const AiReconciliationOptions &options = AiReconciliationOptions{});
+
+private:
+    static AiPdfSpecExtraction specSourcesFromTables(const QString &file, const QString &fileSha256, const QJsonArray &pages);
 };
 
 #endif // AIRECONCILIATIONENGINE_H

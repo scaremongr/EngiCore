@@ -1,4 +1,5 @@
 #include "engineering/AiCrossSourceLinker.h"
+#include "AiReconciliationEngine.h"
 
 #include <QHash>
 #include <QJsonArray>
@@ -114,6 +115,7 @@ QJsonObject AiCrossSourcePositionReport::toJson() const
         {QStringLiteral("has_quantity_mismatch"), hasQuantityMismatch},
         {QStringLiteral("has_stale_binding"), hasStaleBinding},
         {QStringLiteral("has_ambiguity"), hasAmbiguity},
+        {QStringLiteral("source_kind_count"), sourceKindCount},
         {QStringLiteral("excluded_duplicate_count"), excludedDuplicateCount},
         {QStringLiteral("excluded_xref_mirror_count"), excludedXrefMirrorCount},
         {QStringLiteral("provenance"), provArr},
@@ -148,6 +150,7 @@ QJsonObject AiCrossSourceReconcileReport::toJson() const
         {QStringLiteral("stale_binding_count"), staleBindingCount},
         {QStringLiteral("ambiguity_count"), ambiguityCount},
         {QStringLiteral("mismatch_count"), mismatchCount},
+        {QStringLiteral("single_source_count"), singleSourceCount},
         {QStringLiteral("positions"), posArr},
         {QStringLiteral("unmatched_records"), unmArr},
         {QStringLiteral("warnings"), QJsonArray::fromStringList(warnings)}
@@ -183,8 +186,11 @@ AiCrossSourceReconcileReport AiCrossSourceLinker::reconcile(const QList<AiCrossS
         }
     }
 
+    // Totals per kind of source and per base unit; "А500С" and "A500C", "12,5 м" and "12500 мм" are the same.
+    struct Totals { QMap<int, QMap<QString, double>> byKind; double factor = 1.0; QString base; bool unitKnown = false; };
     QMap<QString, AiCrossSourcePositionReport> byKey;
-    QSet<QString> seenInstances;
+    QMap<QString, Totals> totals;
+    QHash<QString, double> seenInstances;
 
     for (const AiCrossSourceRecord& rec : records) {
         QString resolvedKey;
@@ -245,10 +251,18 @@ AiCrossSourceReconcileReport AiCrossSourceLinker::reconcile(const QList<AiCrossS
             }
         }
 
-        AiCrossSourcePositionReport& pos = byKey[resolvedKey];
-        pos.canonicalKey = resolvedKey;
-        if (pos.unit.isEmpty() && !rec.unit.trimmed().isEmpty()) {
+        const QString foldedKey = AiReconciliationEngine::normalizeKey(resolvedKey);
+        const QString groupKey = foldedKey.isEmpty() ? resolvedKey : foldedKey;
+        AiCrossSourcePositionReport& pos = byKey[groupKey];
+        Totals& sum = totals[groupKey];
+        if (pos.canonicalKey.isEmpty()) pos.canonicalKey = resolvedKey;
+        QString base;
+        const double factor = AiReconciliationEngine::unitToBase(rec.unit, base);
+        if (!sum.unitKnown && !rec.unit.trimmed().isEmpty()) {
             pos.unit = rec.unit.trimmed();
+            sum.factor = factor;
+            sum.base = base;
+            sum.unitKnown = true;
         }
 
         bool included = true;
@@ -262,13 +276,17 @@ AiCrossSourceReconcileReport AiCrossSourceLinker::reconcile(const QList<AiCrossS
         } else if (!instTrim.isEmpty()) {
             const QString dedupKey = QStringLiteral("%1|%2|%3|%4")
                 .arg(static_cast<int>(rec.sourceKind))
-                .arg(srcTrim, instTrim, resolvedKey);
+                .arg(srcTrim, instTrim, groupKey);
             if (seenInstances.contains(dedupKey)) {
                 included = false;
                 reason = QStringLiteral("excluded_duplicate_instance");
                 pos.excludedDuplicateCount++;
+                if (qAbs(seenInstances.value(dedupKey) - rec.quantity * factor) > 1e-9) {
+                    pos.warnings.append(QStringLiteral("Экземпляр «%1» передан повторно с другим количеством (%2 %3); учтена первая запись.")
+                                            .arg(instTrim).arg(rec.quantity).arg(rec.unit));
+                }
             } else {
-                seenInstances.insert(dedupKey);
+                seenInstances.insert(dedupKey, rec.quantity * factor);
             }
         }
 
@@ -285,20 +303,7 @@ AiCrossSourceReconcileReport AiCrossSourceLinker::reconcile(const QList<AiCrossS
         }
 
         if (included) {
-            switch (rec.sourceKind) {
-            case AiSourceKind::IfcElement:
-                pos.ifcTotal += rec.quantity;
-                break;
-            case AiSourceKind::DwgBlockInsert:
-                pos.dwgTotal += rec.quantity;
-                break;
-            case AiSourceKind::XlsxRow:
-                pos.xlsxTotal += rec.quantity;
-                break;
-            case AiSourceKind::PdfFragment:
-                pos.pdfTotal += rec.quantity;
-                break;
-            }
+            sum.byKind[static_cast<int>(rec.sourceKind)][base] += rec.quantity * factor;
         }
 
         pos.provenance.append(AiQuantityExplanationItem{
@@ -317,22 +322,41 @@ AiCrossSourceReconcileReport AiCrossSourceLinker::reconcile(const QList<AiCrossS
 
     for (auto it = byKey.begin(); it != byKey.end(); ++it) {
         AiCrossSourcePositionReport& pos = it.value();
-        QList<double> present;
-        if (pos.ifcTotal > 0.0) present.append(pos.ifcTotal);
-        if (pos.dwgTotal > 0.0) present.append(pos.dwgTotal);
-        if (pos.xlsxTotal > 0.0) present.append(pos.xlsxTotal);
-        if (pos.pdfTotal > 0.0) present.append(pos.pdfTotal);
+        const Totals& sum = totals[it.key()];
+        const auto totalOf = [&](AiSourceKind kind) { return sum.byKind.value(static_cast<int>(kind)).value(sum.base) / sum.factor; };
+        pos.ifcTotal = totalOf(AiSourceKind::IfcElement);
+        pos.dwgTotal = totalOf(AiSourceKind::DwgBlockInsert);
+        pos.xlsxTotal = totalOf(AiSourceKind::XlsxRow);
+        pos.pdfTotal = totalOf(AiSourceKind::PdfFragment);
+        pos.sourceKindCount = int(sum.byKind.size());
 
+        QList<double> present; // a total of 0 is a value: "5 and 0" is a contradiction
+        QStringList otherUnits;
+        for (auto k = sum.byKind.cbegin(); k != sum.byKind.cend(); ++k) {
+            if (k->contains(sum.base)) present.append(k->value(sum.base) / sum.factor);
+            for (auto u = k->cbegin(); u != k->cend(); ++u) {
+                if (u.key() != sum.base) {
+                    otherUnits << QStringLiteral("%1: %2 %3").arg(aiSourceKindToString(static_cast<AiSourceKind>(k.key())), QString::number(u.value(), 'g', 10), u.key());
+                }
+            }
+        }
         if (!present.isEmpty()) {
             pos.reconciledQuantity = present.first();
-            auto mm = std::minmax_element(present.cbegin(), present.cend());
+            const auto mm = std::minmax_element(present.cbegin(), present.cend());
             if ((*mm.second - *mm.first) > config.quantityTolerance) {
                 pos.hasQuantityMismatch = true;
-                report.mismatchCount++;
                 pos.warnings.append(QStringLiteral("Quantity mismatch across sources (min=%1, max=%2).")
-                                        .arg(*mm.first, 0, 'f', 3)
-                                        .arg(*mm.second, 0, 'f', 3));
+                                        .arg(QString::number(*mm.first, 'g', 10), QString::number(*mm.second, 'g', 10)));
             }
+        }
+        if (!otherUnits.isEmpty()) {
+            pos.hasQuantityMismatch = true;
+            pos.warnings.append(QStringLiteral("Единицы несопоставимы с «%1», в итоги не вошло: %2.").arg(pos.unit, otherUnits.join(QStringLiteral("; "))));
+        }
+        if (pos.hasQuantityMismatch) report.mismatchCount++;
+        if (pos.sourceKindCount == 1) {
+            report.singleSourceCount++;
+            pos.warnings.append(QStringLiteral("Позиция есть только в одном виде источников: сравнивать не с чем."));
         }
 
         if (pos.hasStaleBinding) report.staleBindingCount++;
@@ -340,6 +364,12 @@ AiCrossSourceReconcileReport AiCrossSourceLinker::reconcile(const QList<AiCrossS
         report.positions.append(pos);
     }
 
+    if (report.singleSourceCount > 0) {
+        report.warnings << QStringLiteral("Позиций только в одном виде источников: %1. Для них совпадение не проверено.").arg(report.singleSourceCount);
+    }
+    if (!report.unmatchedRecords.isEmpty()) {
+        report.warnings << QStringLiteral("Записей без ключа позиции: %1. Они не сопоставлены.").arg(report.unmatchedRecords.size());
+    }
     report.positionCount = report.positions.size();
     report.ok = true;
     return report;

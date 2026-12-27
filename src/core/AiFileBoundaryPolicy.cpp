@@ -840,6 +840,19 @@ bool AiFileBoundaryPolicy::isCanonicalPathInsideRoots(const QString &canonicalPa
     return false;
 }
 
+QString AiFileBoundaryPolicy::outputOverInputError(const QStringList &outputs, const QStringList &inputs)
+{
+    for (const QString &out : outputs) {
+        if (out.trimmed().isEmpty()) continue;
+        for (const QString &in : inputs) {
+            if (!in.trimmed().isEmpty() && areSameCanonicalPath(out, in)) {
+                return QStringLiteral("Файл результата совпадает с исходным файлом «%1». Укажите другой путь: исходный файл не изменён.").arg(out);
+            }
+        }
+    }
+    return {};
+}
+
 bool AiFileBoundaryPolicy::areSameCanonicalPath(const QString &pathA, const QString &pathB)
 {
     const QString a = pathA.trimmed();

@@ -6,6 +6,8 @@
 #include <QJsonObject>
 #include <QString>
 
+struct AiAuditedQuantities;
+
 /// Engineering deliverable assembly & GIP cross-document norm-control engine (pure C++/Qt):
 ///  - generateIulDocx: generates a GOST 2.051 / Order 783/pr Information Certification Sheet (ИУЛ)
 ///    in Word (.docx) + optional PDF with real MD5 & IEEE CRC32 checksums, exact byte sizes,
@@ -23,6 +25,8 @@ public:
     static QJsonObject generateIulDocx(const QJsonObject &args);
     static QJsonObject assembleExpertiseBooklet(const QJsonObject &args);
     static QJsonObject auditCrossDocumentConsistency(const QJsonObject &args);
+    /// The same audit; also hands out the rows it has read, for the comparison of two revisions.
+    static QJsonObject auditCrossDocumentConsistency(const QJsonObject &args, AiAuditedQuantities *rowsOut);
     static QJsonObject validateDwgInspectPayloadForAudit(const QJsonObject &inspectResult);
 
 private:

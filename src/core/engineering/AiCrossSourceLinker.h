@@ -103,6 +103,7 @@ struct AICORE_EXPORT AiCrossSourcePositionReport
     bool hasAmbiguity = false;
     int excludedDuplicateCount = 0;
     int excludedXrefMirrorCount = 0;
+    int sourceKindCount = 0; // how many kinds of sources (IFC, DWG, XLSX, PDF) list the item
     QList<AiQuantityExplanationItem> provenance;
     QStringList warnings;
 
@@ -117,6 +118,7 @@ struct AICORE_EXPORT AiCrossSourceReconcileReport
     int staleBindingCount = 0;
     int ambiguityCount = 0;
     int mismatchCount = 0;
+    int singleSourceCount = 0; // items without a second source: there was nothing to compare them with
     QList<AiCrossSourcePositionReport> positions;
     QList<AiCrossSourceRecord> unmatchedRecords;
     QStringList warnings;
