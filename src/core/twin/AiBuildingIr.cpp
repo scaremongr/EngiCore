@@ -1139,6 +1139,10 @@ bool AiHeatingSpec::fromJson(const QJsonObject &obj, AiHeatingSpec &out, QString
         return false;
     }
     h.boilerRoomId = obj.value(QStringLiteral("boiler_room_id")).toString().trimmed();
+    if (obj.contains(QStringLiteral("radiators_count")) && !obj.value(QStringLiteral("radiators_count")).isDouble()) {
+        if (errOut) *errOut = QStringLiteral("Поле 'mep.heating.radiators_count' должно быть числом.");
+        return false;
+    }
     h.radiatorsCount = obj.value(QStringLiteral("radiators_count")).toInt(0);
     h.extra = unknownFields(obj, {"design_heat_loss_kw", "boiler_kw", "boiler_room_id", "radiators_count"});
     out = h;
@@ -1582,7 +1586,12 @@ QString AiBuildingIr::computeModelSha256() const
 bool AiBuildingIr::fromJson(const QJsonObject &obj, AiBuildingIr &out, QString *errOut)
 {
     if (!obj.contains(QStringLiteral("schema_version")) || !obj.value(QStringLiteral("schema_version")).isDouble()) {
-        if (errOut) *errOut = QStringLiteral("Отсутствует или некорректен 'schema_version'.");
+        if (errOut) {
+            const QJsonValue v = obj.value(QStringLiteral("schema_version"));
+            *errOut = v.isUndefined() ? QStringLiteral("Отсутствует или некорректен 'schema_version': поля нет, нужно число %1.").arg(kSupportedSchemaVersion)
+                                      : QStringLiteral("Отсутствует или некорректен 'schema_version': нужно число %1 без кавычек. "
+                                                       "Все числа модели записываются числами, а не строками.").arg(kSupportedSchemaVersion);
+        }
         return false;
     }
     const int ver = obj.value(QStringLiteral("schema_version")).toInt(-1);

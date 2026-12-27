@@ -607,6 +607,9 @@ AiSpecialistProposal AiSpecialistDelegator::runSpecialist(const AiSpecialistTask
         prop.findingsCount = 1;
     }
 
+    // Refused writes of a read-only specialist are in blockedTools; a failed write of the others must reach the lead agent.
+    if (request.allowWrites && !runner.unfinishedNote().isEmpty()) prop.summary += QStringLiteral("\n\n") + runner.unfinishedNote();
+
     prop.ok = (runner.state() == AiAgentRunState::Completed);
     if (!prop.ok && prop.error.isEmpty()) {
         prop.error = runner.lastError();

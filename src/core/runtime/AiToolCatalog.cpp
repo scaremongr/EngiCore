@@ -173,6 +173,13 @@ AiToolCatalogValidation AiToolCatalog::validateInvocation(const QString &toolNam
         res.ok = false;
         res.denialCode = QStringLiteral("unknown_tool");
         res.error = QStringLiteral("Инструмент '%1' не зарегистрирован в каталоге запуска.").arg(toolName);
+        QStringList similar;
+        for (const QString &name : AiAgentService::suggestSimilarToolNames(toolName, 8)) {
+            if (mDefByName.contains(name) && similar.size() < 5) similar << name;
+        }
+        if (!similar.isEmpty()) {
+            res.error += QStringLiteral(" Похожие инструменты: %1. Повтори вызов с точным именем.").arg(similar.join(QStringLiteral(", ")));
+        }
         return res;
     }
 
@@ -239,8 +246,10 @@ AiToolCatalogValidation AiToolCatalog::validateInvocation(const QString &toolNam
             if (!allowed.isEmpty() && !allowed.contains(val)) {
                 res.ok = false;
                 res.denialCode = QStringLiteral("schema_validation_failed");
-                res.error = QStringLiteral("Недопустимое значение enum для параметра '%1.%2'.")
-                                .arg(toolName, key);
+                QStringList values;
+                for (const QJsonValue &a : allowed) values << a.toVariant().toString();
+                res.error = QStringLiteral("Недопустимое значение enum для параметра '%1.%2'. Допустимые значения: %3.")
+                                .arg(toolName, key, values.join(QStringLiteral(", ")));
                 return res;
             }
         }

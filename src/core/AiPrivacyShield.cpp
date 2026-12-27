@@ -1422,6 +1422,11 @@ QString AiDlpVault::maskTextInternal(const QString &input,
         static const QRegularExpression kPhoneRuRe(
             QStringLiteral(R"((?<!\d)((?:\+7\s*[\-\.]?\s*(?:\(\s*\d{3}\s*\)|\d{3})|8\s*(?:[\-\.]?\s*\(\s*\d{3}\s*\)|[\-\.\s]?(?:9\d{2}|49[589]|812|800|[348]\d{2})))\s*[\-\.\s]?\d{3}[\-\.\s]?\d{2}[\-\.\s]?\d{2})(?!\d))"));
         collectRegexSpans(kPhoneRuRe, QStringLiteral("ТЕЛ"), 1, 79);
+
+        // The rest of a number at the very start of a text: a document read in parts was cut inside it.
+        static const QRegularExpression kPhoneTailRe(
+            QStringLiteral(R"(^([\d)\s\-]{0,8}\d{3}[\-\s]\d{2}[\-\s]\d{2})(?![\d\-]))"));
+        collectRegexSpans(kPhoneTailRe, QStringLiteral("ТЕЛ"), 1, 77);
     }
 
     // 4. Russian personal names / FIO

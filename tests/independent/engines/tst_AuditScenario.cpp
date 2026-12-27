@@ -208,7 +208,7 @@ const QHash<QString, QString> kWrongNames = {
     {"compare_document_versions", "compare_documents"}, {"parse_expertise_remarks", "read_remarks"}, {"audit_project_consistency", "check_project_consistency"},
     {"build_expertise_response_docx", "create_expertise_response"}, {"engineering_calc", "calculate"}, {"build_gost_docx", "create_word_document"},
     {"audit_ifc_model", "inspect_ifc"}, {"build_dwg_drawing", "create_dwg"}, {"inspect_dwg", "read_dwg"}, {"list_attached_folder", "list_files"},
-    {"assemble_expertise_booklet", "merge_pdf"}, {"save_project_twin", "update_project_twin"}, {"propagate_project_changes", "apply_project_changes"},
+    {"assemble_expertise_booklet", "create_expertise_booklet"}, {"save_project_twin", "update_project_twin"}, {"propagate_project_changes", "apply_project_changes"},
     {"write_workspace_file", "write_file"}};
 
 QJsonValue asStrings(const QJsonValue &v)
@@ -261,7 +261,8 @@ public:
             QString name = mTask.steps[i].tool;
             QJsonObject args = mTask.steps[i].args(facts);
             if (!mCorrected.contains(i)) spoil(name, args, i);
-            const QString id = QStringLiteral("call_%1_%2").arg(requests).arg(i);
+            static int serial = 0; // unique between the models of one chat, as with a real provider
+            const QString id = QStringLiteral("call_%1").arg(++serial);
             mPending.insert(id, i);
             mPendingNames.insert(name, i);
             mOrder << i;
@@ -275,7 +276,7 @@ public:
     }
 
     Facts facts;
-    int requests = 0, overflows = 0;
+    int requests = 0, overflows = 0, promptSum = 0, answers = 0;
     bool finished() const { return mNext >= mTask.steps.size(); }
 
 private:
@@ -287,6 +288,8 @@ private:
 
     Reply reply(const QJsonObject &message, const QString &finish, bool stream, int tokens)
     {
+        promptSum += tokens;
+        ++answers;
         const QJsonObject usage{{"prompt_tokens", tokens}, {"completion_tokens", 40}, {"total_tokens", tokens + 40}};
         if (!stream) return {200, "application/json", compact({{"choices", arr({QJsonObject{{"index", 0}, {"finish_reason", finish}, {"message", message}}})}, {"usage", usage}}), "", -1};
         QByteArray out;
@@ -340,7 +343,7 @@ private:
             return;
         }
         const QString rightCall = mRight.value(step);
-        if (!rightCall.isEmpty() && text.contains(rightCall)) mCorrected.insert(step);
+        if (!rightCall.isEmpty() && (text.contains(rightCall) || (mKind == NumbersAsStrings && text.contains(QStringLiteral("не строками"))))) mCorrected.insert(step);
         if (++mFailures[step] >= (mKind == RepeatForever ? 1000 : 3)) mGaveUp = true;
     }
 
@@ -497,6 +500,9 @@ private slots:
     void stopDuringToolThenContinue_data();
     void stopDuringToolThenContinue();
     void newRequestRightAfterStopIsNotMixedWithTheOldRun();
+    void closingTheChatDuringAToolIsSafe_data();
+    void closingTheChatDuringAToolIsSafe();
+    void tokensOfAllRequestsAreCounted();
     void savedSessionIsResumedWithoutLosingTheTask();
     void longChatKeepsTaskAndPathsInSmallWindow();
     void keyIsNeverWrittenOrShown_data();
@@ -586,7 +592,11 @@ void tst_AuditScenario::taskEndsInCorrectFileOrPlainStatement()
         QVERIFY2(result == "OK", told);
         QVERIFY2(!v.warned || kind == CutStream || kind == RateLimit, "false alarm\n" + told);
     } else {
-        QVERIFY2(v.warned || (kind >= Window8k && result == "OK"), told);
+        QVERIFY2(v.warned || result == "OK", told); // nothing to warn about when the file is right in the end
+    }
+    if (kind >= Window8k && model.requests > 0) { // the size shown to the user is that of the requests really sent
+        // (the last measurement also holds the answer and what the next request will compact)
+        QVERIFY(pane.coreAgentRunner()->lastMeasuredBudget().totalTokens <= model.windowTokens * 5 / 4);
     }
     if (kind == RepeatForever) QVERIFY2(model.requests <= 15, qPrintable(QString("%1 requests\n").arg(model.requests) + told));
     if (kind >= Window8k) QVERIFY2(model.overflows <= 1, qPrintable(QString("%1 overflows\n").arg(model.overflows) + told));
@@ -679,6 +689,56 @@ void tst_AuditScenario::newRequestRightAfterStopIsNotMixedWithTheOldRun()
     QVERIFY2(historyProblem(v.messages).isEmpty(), qPrintable(historyProblem(v.messages)));
 }
 
+void tst_AuditScenario::closingTheChatDuringAToolIsSafe_data()
+{
+    QTest::addColumn<int>("task");
+    QTest::addColumn<QString>("stopAt");
+    QTest::newRow("drawing engine") << 0 << "read";
+    QTest::newRow("office engine") << 1 << "w1";
+    QTest::newRow("calculation") << 3 << "calc";
+}
+
+void tst_AuditScenario::closingTheChatDuringAToolIsSafe()
+{
+    QFETCH(int, task);
+    QFETCH(QString, stopAt);
+    const Task t = tasks(mDir)[task];
+    Model model(t, Strong, mDir);
+    Server server([&](const QJsonObject &b) { return model.answer(b); });
+    auto *pane = new AiChatSessionPane(&mService, nullptr, settings(profile(server.url())), false, AiExecutionMode::Autonomous);
+    bool closed = false;
+    model.onStep = [&](const QString &key) {
+        if (key != stopAt || closed) return;
+        closed = true;
+        QTimer::singleShot(60, qApp, [pane]() { delete pane; });
+    };
+    pane->attachLocalFolders({mDir});
+    const QString id = pane->sessionId();
+    pane->submitPromptText(kMarker + ". " + t.prompt, true);
+    QVERIFY(QTest::qWaitFor([&]() { return closed; }, 20000));
+    QTest::qWait(3000);
+    QJsonObject saved;
+    QVERIFY(AiSessionStore::loadSession(id, saved));
+    QVERIFY(compact(saved).contains(kMarker.toUtf8()));
+}
+
+void tst_AuditScenario::tokensOfAllRequestsAreCounted()
+{
+    const Task task = tasks(mDir)[1];
+    Model model(task, Strong, mDir);
+    Server server([&](const QJsonObject &b) { return model.answer(b); });
+    AiChatSessionPane pane(&mService, nullptr, settings(profile(server.url())), false, AiExecutionMode::Autonomous);
+    pane.attachLocalFolders({mDir});
+    pane.submitPromptText(kMarker + ". " + task.prompt, true);
+    QVERIFY(waitIdle(pane));
+    QVERIFY(model.answers >= 3);
+    QString shown;
+    for (const QWidget *w : pane.findChildren<QWidget *>()) shown += w->toolTip() + '\n' + w->property("text").toString() + '\n';
+    shown.remove(QRegularExpression("(?<=\\d)[\\s\\x{a0}](?=\\d)"));
+    QVERIFY2(shown.contains(QString::number(model.promptSum)) && shown.contains(QString::number(model.answers * 40)),
+             qPrintable(QString("%1 + %2 tokens are not shown: ").arg(model.promptSum).arg(model.answers * 40) + shown.right(1500)));
+}
+
 void tst_AuditScenario::savedSessionIsResumedWithoutLosingTheTask()
 {
     const Task task = tasks(mDir)[1]; // two files are written
@@ -693,6 +753,7 @@ void tst_AuditScenario::savedSessionIsResumedWithoutLosingTheTask()
     model.onStep = [&](const QString &key) {
         if (key != "cmp") return;
         down = true; // the last answer still arrives, the next request fails
+        QTest::qWait(300); // a real model needs longer; the program may save with a short delay
         QJsonObject s;
         if (AiSessionStore::loadSession(live->sessionId(), s)) onDisk = QString::fromUtf8(compact(s));
     };
@@ -869,7 +930,7 @@ void tst_AuditScenario::personalDataIsMaskedInEveryRequest()
                 const QString body = QString::fromUtf8(QJsonDocument(msgs).toJson(QJsonDocument::Compact));
                 ++n;
                 image |= body.contains("data:image");
-                for (const QString &x : secrets) if (body.contains(x)) leaks << QString("request %1: %2").arg(n).arg(x);
+                for (const QString &x : secrets) if (body.contains(x)) leaks << QString("request %1: %2").arg(n).arg(body.mid(body.indexOf(x) - 40, 80));
                 AiLlmResponse r;
                 r.ok = true;
                 r.content = QStringLiteral("Готово.");

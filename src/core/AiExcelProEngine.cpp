@@ -1047,7 +1047,7 @@ QJsonObject AiExcelProEngine::buildExcelPro(const QJsonObject &rawArgs)
         s0.insert("title", args.value("title").toString());
         s0.insert("subtitle", args.value("subtitle").toString());
         s0.insert("headers", args.value("headers").toArray());
-        s0.insert("rows", args.value("rows").toArray());
+        if (args.contains("rows")) s0.insert("rows", args.value("rows").toArray());
         s0.insert("totals_row", args.value("totals_row").toArray());
         s0.insert("merges", args.value("merges").toArray());
         s0.insert("col_widths", args.value("col_widths").toArray());
@@ -1061,16 +1061,23 @@ QJsonObject AiExcelProEngine::buildExcelPro(const QJsonObject &rawArgs)
 
     int totalHeaders = 0;
     int totalDataRows = 0;
+    bool rowsGiven = false;
     for (const QJsonValue &sv : sheetsSpec) {
         const QJsonObject sh = sv.toObject();
         totalHeaders += sh.value("headers").toArray().size();
         totalDataRows += sh.value("rows").toArray().size();
+        rowsGiven |= sh.contains("rows");
         totalDataRows += sh.value("totals_row").toArray().isEmpty() ? 0 : 1;
     }
     if (totalHeaders == 0 && totalDataRows == 0) {
         return makeError(QStringLiteral(
             "Переданы пустые данные для build_excel_pro (0 заголовков и 0 строк на всех листах). "
             "Ожидаемые ключи: name, title, headers, rows, col_widths, totals_row."));
+    }
+    if (totalDataRows == 0 && !rowsGiven) {
+        return makeError(QStringLiteral(
+            "Не переданы строки таблицы: параметр rows (массив строк) отсутствует, файл не создан. "
+            "Если нужен пустой бланк только с заголовками, передайте rows: []."));
     }
 
     // Style indices in xl/styles.xml:

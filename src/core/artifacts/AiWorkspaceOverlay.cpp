@@ -832,7 +832,9 @@ QJsonObject AiWorkspaceOverlay::executeTool(AiAgentService &service,
             {QStringLiteral("ok"), false},
             {QStringLiteral("denied"), true},
             {QStringLiteral("denial_code"), QStringLiteral("write_path_outside_boundary")},
-            {QStringLiteral("error"), rwErr}
+            {QStringLiteral("error"), rwErr},
+            {QStringLiteral("hint"), QStringLiteral("Файлы можно сохранять только в папку: %1")
+                                         .arg(QDir::toNativeSeparators(mWorkspaceRoots.value(0)))}
         };
     }
 

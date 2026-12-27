@@ -192,6 +192,35 @@ int AiTargetVerificationLedger::healSupersededFailuresForTool(const QString &too
     return healed;
 }
 
+int AiTargetVerificationLedger::healWrongPathFailures(const QString &toolName,
+                                                      const QString &verifiedTargetKey,
+                                                      const QString &userRequest)
+{
+    static const QRegularExpression kNoFile(QStringLiteral("не найден|не удалось открыть|не существует|not found|cannot open"),
+                                            QRegularExpression::CaseInsensitiveOption);
+    const QFileInfo done(normalizeTargetKey(verifiedTargetKey));
+    int healed = 0;
+    for (auto it = mByTarget.begin(); it != mByTarget.end();) {
+        const AiTargetVerificationRecord &entry = it.value();
+        const QFileInfo failed(it.key());
+        const bool withoutPath = !entry.outcome.passed && entry.toolName == toolName && isSyntheticCallTargetKey(it.key());
+        const bool wrongPath = withoutPath ||
+                               (!entry.outcome.passed && entry.toolName == toolName && looksLikeFilePath(it.key()) &&
+                               failed != done && !failed.exists() && failed.suffix() == done.suffix() &&
+                               (failed.fileName() == done.fileName() ||
+                                (kNoFile.match(entry.outcome.failedChecks.join(QLatin1Char(' '))).hasMatch() &&
+                                 !userRequest.contains(failed.fileName(), Qt::CaseInsensitive))));
+        if (!wrongPath) {
+            ++it;
+            continue;
+        }
+        mSupersededFailures.append(entry);
+        it = mByTarget.erase(it);
+        ++healed;
+    }
+    return healed;
+}
+
 void AiTargetVerificationLedger::recordAssessment(const AiTargetVerificationRecord &record)
 {
     const QString normKey = normalizeTargetKey(record.targetKey);
@@ -961,17 +990,12 @@ bool AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict(const QString &
     const int entMod = resObj.value(QStringLiteral("entities_modified")).toInt(-1);
 
     auto hasOtherPositiveMutation = [&]() -> bool {
-        static const char *kPosIntKeys[] = {
-            "comments_added", "paragraphs_added", "tables_added", "table_rows_added",
-            "blocks_added", "images_embedded", "tracked_changes_applied", "headers_footers_updated",
-            "cells_updated", "formulas_updated", "rows_added", "sheets_added",
-            "changes_applied", "edits_applied", "entities_created", "entities_deleted",
-            "attributes_updated", "layers_fixed", "blocks_inserted", "operations_applied",
-            "layers_created", "layers_updated", "styles_updated", "purged_count"
-        };
-        for (const char *k : kPosIntKeys) {
-            if (resObj.value(QLatin1String(k)).toInt(0) > 0) {
-                return true;
+        // Every tool names its counters in its own way (cells_edited, layers_renamed, sheets_created ...).
+        static const QRegularExpression kCounter(QStringLiteral(
+            "_(added|edited|updated|applied|created|deleted|inserted|changed|removed|renamed|fixed|merged|replaced|moved|embedded)$"));
+        for (auto it = resObj.constBegin(); it != resObj.constEnd(); ++it) {
+            if (it.key() == QLatin1String("purged_count") || (it.key() != QLatin1String("max_chars_applied") && kCounter.match(it.key()).hasMatch())) {
+                if (it.value().toInt(0) > 0) return true;
             }
         }
         static const char *kTrueBoolKeys[] = {

@@ -2438,6 +2438,7 @@ void AiChatSessionPane::resetConversation()
     mSessionInvolvedProjectIds.clear();
     mSessionHasConfidentialRecord = false;
     mLastReportedDlpUniqueCount = 0;
+    mLastReportedUnmaskedImages = 0;
     mCurrentRequestMasked = false;
     mCompactRequestMasked = false;
     mBgKbRequestMasked = false;
@@ -2872,6 +2873,7 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
     mSessionInvolvedProjectIds.clear();
     mSessionHasConfidentialRecord = false;
     mLastReportedDlpUniqueCount = 0;
+    mLastReportedUnmaskedImages = 0;
     mCurrentRequestMasked = false;
     mCompactRequestMasked = false;
     mBgKbRequestMasked = false;
