@@ -4726,8 +4726,16 @@ END-ISO-10303-21;
             previewPane.applyTheme(false);
             previewPane.resize(460, 640);
             previewPane.show();
+            QSignalSpy loaded(&previewPane, &AiArtifactPreviewPane::previewLoaded);
             previewPane.showFile(pdfPath);
-            QTest::qWait(80);
+            QTRY_COMPARE_WITH_TIMEOUT(loaded.size(), 1, 10000); // the page is rendered in a worker thread
+            QVERIFY(loaded.first().at(1).toBool());
+            // The heading of page 1 is drawn below the toolbar, not only the toolbar itself.
+            const QImage shot = previewPane.grab().toImage();
+            int ink = 0;
+            for (int y = shot.height() / 8; y < shot.height() / 3; ++y)
+                for (int x = 0; x < shot.width(); ++x) ink += qGray(shot.pixel(x, y)) < 80;
+            QVERIFY2(ink > 100, qPrintable(QString::number(ink)));
             const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&previewPane, QStringLiteral("artifact_preview_pane_light_460x640"));
             QVERIFY(AiUiScreenshotRecorder::capture(&previewPane, QStringLiteral("artifact_preview_pane_light_460x640"), lint));
             if (!lint.ok) allIssues.append(lint.summary());
