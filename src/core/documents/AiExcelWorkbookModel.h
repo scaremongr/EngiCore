@@ -157,6 +157,7 @@ struct AICORE_EXPORT AiExcelStructuralRefStats
     int tablesUpdated = 0;
     QStringList touchedSheets;
     QStringList touchedCharts;
+    QStringList warnings;
     bool workbookXmlModified = false;
 };
 

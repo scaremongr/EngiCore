@@ -74,7 +74,9 @@ set(AICORE_CORE_HEADERS
     src/core/documents/AiOoxmlPackage.h
     src/core/documents/AiOfficeConversionAdapter.h
     src/core/documents/AiVolumeReleaseAssembler.h
+    src/core/documents/AiExcelCellText.h
     src/core/documents/AiExcelFormulaEvaluator.h
+    src/core/documents/AiExcelSpecReader.h
     src/core/documents/AiExcelWorkbookModel.h
     src/core/documents/AiPdfDocumentReader.h
     src/core/documents/AiPdfVectorExtractor.h
@@ -194,7 +196,9 @@ set(AICORE_CORE_SOURCES
     src/core/documents/AiOoxmlPackage.cpp
     src/core/documents/AiOfficeConversionAdapter.cpp
     src/core/documents/AiVolumeReleaseAssembler.cpp
+    src/core/documents/AiExcelCellText.cpp
     src/core/documents/AiExcelFormulaEvaluator.cpp
+    src/core/documents/AiExcelSpecReader.cpp
     src/core/documents/AiExcelWorkbookModel.cpp
     src/core/documents/AiPdfDocumentReader.cpp
     src/core/documents/AiPdfVectorExtractor.cpp

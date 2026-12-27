@@ -619,7 +619,8 @@ private slots:
     {
         const Merged m = merge(oneSheet(grid({{"Объект:", "ЖК Север"}, head(), {1, "Кабель", "ВВГ", "м", 100}})));
         QCOMPARE(mergedQty(m, "Кабель"), QString("100"));
-        QCOMPARE(mergedQty(m, "Наименование"), QString("<absent>"));
+        // The summary has its own header row with this word; the header of the source must not add a second one.
+        QCOMPARE(m.text.count("|Наименование|"), 1);
     }
     void defect_mergeKeepsItemWithWordTotalInRemark()
     {

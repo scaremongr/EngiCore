@@ -626,6 +626,7 @@ bool AiExcelWorkbookModel::loadFromPackage(const AiOoxmlPackage &pkg,
         }
         AiExcelSheetSnapshot snap;
         snap.name = sm.name;
+        snap.partPath = sm.partPath;
         snap.sheetId = sm.sheetId;
         snap.hidden = sm.hidden;
         for (const bool local : {false, true}) {
@@ -2480,6 +2481,20 @@ bool AiExcelStructuralRefPlan::shiftWorksheetMetadata(QDomDocument &wsDom,
         }
     }
     if (same) shiftSortRefs(wsDom.documentElement(), thresholdRow1, delta, changed);
+
+    // Links to a place in the workbook keep pointing at the same cell.
+    const QDomElement links = xlFirstChildByLocal(wsDom.documentElement(), QStringLiteral("hyperlinks"));
+    for (QDomElement hl : xlDirectChildrenByLocal(links, QStringLiteral("hyperlink"))) {
+        const QString place = xlAttrLocal(hl, QStringLiteral("location"));
+        if (place.isEmpty()) continue;
+        bool ch = false;
+        QString unsup;
+        const QString next = rewriteFormulaForRowShift(place, currentSheetName, targetSheetName, sheetOrder,
+                                                       thresholdRow1, delta, 0, false, ch, unsup);
+        if (!ch || !unsup.isEmpty() || next.contains(QLatin1String("#REF!"))) continue;
+        hl.setAttribute(QStringLiteral("location"), next);
+        changed = true;
+    }
     if (changedOut) *changedOut = changed;
     return true;
 }
@@ -3043,6 +3058,79 @@ bool AiExcelStructuralRefPlan::buildAndValidateFromArgs(const QString &workDir,
     return true;
 }
 
+namespace {
+
+/// Where a 1-based row goes after the operations; 0 = it was deleted.
+int rowAfterOps(int row, const QString &sheet, const QList<AiExcelStructuralEditOp> &ops, bool clampDeleted = false)
+{
+    for (const AiExcelStructuralEditOp &op : ops) {
+        if (op.sheetName != sheet || row < op.startRow1) continue;
+        if (op.kind == AiExcelStructuralEditOp::Kind::InsertRows) row += op.count;
+        else if (row >= op.startRow1 + op.count) row -= op.count;
+        else if (clampDeleted) row = op.startRow1;
+        else return 0;
+    }
+    return row;
+}
+
+/// Notes, threaded comments and pictures are stored outside of the worksheet and move with its rows.
+bool shiftAnchoredPart(QDomDocument &dom, const QString &kind, const QString &sheet, const QList<AiExcelStructuralEditOp> &ops)
+{
+    bool changed = false;
+    QList<QDomElement> all;
+    QList<QDomElement> queue{dom.documentElement()};
+    while (!queue.isEmpty()) {
+        const QDomElement e = queue.takeFirst();
+        all.append(e);
+        for (QDomElement c = e.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) queue.append(c);
+    }
+    for (QDomElement &e : all) {
+        const QString tag = xlLocalTag(e);
+        if (kind != QLatin1String("vmlDrawing") && (tag == QLatin1String("comment") || tag == QLatin1String("threadedComment"))) {
+            int r = 0, c = 0;
+            if (!parseCellCoord(e.attribute(QStringLiteral("ref")), r, c)) continue;
+            const int to = rowAfterOps(r, sheet, ops);
+            if (to == 0) e.parentNode().removeChild(e);
+            else e.setAttribute(QStringLiteral("ref"), makeCellRef(to, c));
+            changed = changed || to != r;
+        } else if (tag == QLatin1String("ClientData")) {
+            QDomElement rowEl = xlFirstChildByLocal(e, QStringLiteral("Row"));
+            const QDomElement anchorEl = xlFirstChildByLocal(e, QStringLiteral("Anchor"));
+            QStringList a = anchorEl.text().split(QLatin1Char(','));
+            const int row = !rowEl.isNull() ? rowEl.text().trimmed().toInt() + 1 : a.value(2).trimmed().toInt() + 1;
+            const int to = rowAfterOps(row, sheet, ops, rowEl.isNull());
+            if (to == row) continue;
+            changed = true;
+            if (to == 0) {
+                const QDomNode shape = e.parentNode();
+                shape.parentNode().removeChild(shape);
+                continue;
+            }
+            if (!rowEl.isNull()) setElementText(rowEl, QString::number(to - 1));
+            if (a.size() == 8) {
+                for (int i : {2, 6}) a[i] = QStringLiteral(" ") + QString::number(qMax(0, a.at(i).trimmed().toInt() + to - row));
+                setElementText(anchorEl, a.join(QLatin1Char(',')));
+            }
+        } else if (tag == QLatin1String("twoCellAnchor") || tag == QLatin1String("oneCellAnchor")) {
+            if (e.attribute(QStringLiteral("editAs")) == QLatin1String("absolute")) continue;
+            for (const char *side : {"from", "to"}) {
+                const QDomElement p = xlFirstChildByLocal(e, QLatin1String(side));
+                const QDomElement rowEl = xlFirstChildByLocal(p, QStringLiteral("row"));
+                if (rowEl.isNull()) continue;
+                const int row = rowEl.text().trimmed().toInt() + 1;
+                const int to = rowAfterOps(row, sheet, ops, true);
+                if (rowAfterOps(row, sheet, ops) == 0) setElementText(xlFirstChildByLocal(p, QStringLiteral("rowOff")), QStringLiteral("0"));
+                if (to == row) continue;
+                setElementText(rowEl, QString::number(to - 1));
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+} // namespace
+
 bool AiExcelStructuralRefPlan::applyExternalDependents(const QString &workDir,
                                                        const AiExcelStructuralRefPlan &plan,
                                                        AiExcelStructuralRefStats &statsOut,
@@ -3144,6 +3232,27 @@ bool AiExcelStructuralRefPlan::applyExternalDependents(const QString &workDir,
         if (modified) {
             if (!writeUtf8DomFile(fullPath, tDom, errOut)) return false;
             ++statsOut.tablesUpdated;
+        }
+    }
+
+    // 1c. Notes, threaded comments and pictures of the edited sheets
+    for (const QString &shName : targetSheets) {
+        const QString sheetPart = plan.sheetPartByName.value(shName);
+        QDomDocument rDom;
+        const QString relsPath = workDir + QLatin1Char('/') + relsFileForPart(sheetPart);
+        if (!QFileInfo::exists(relsPath) || !readStrictDomFile(relsPath, rDom, nullptr)) continue;
+        for (const QDomElement &rel : xlDirectChildrenByLocal(rDom.documentElement(), QStringLiteral("Relationship"))) {
+            const QString kind = xlAttrLocal(rel, QStringLiteral("Type")).section(QLatin1Char('/'), -1);
+            static const QStringList anchored = {QStringLiteral("comments"), QStringLiteral("threadedComment"),
+                                                 QStringLiteral("vmlDrawing"), QStringLiteral("drawing")};
+            if (!anchored.contains(kind)) continue;
+            const QString fullPath = workDir + QLatin1Char('/') + normalizeZipRelPath(partDirOf(sheetPart), xlAttrLocal(rel, QStringLiteral("Target")));
+            QDomDocument dom;
+            if (!readStrictDomFile(fullPath, dom, nullptr)) {
+                statsOut.warnings.append(QStringLiteral("Лист «%1»: примечания или рисунки (%2) не сдвинуты вместе со строками.").arg(shName, kind));
+                continue;
+            }
+            if (shiftAnchoredPart(dom, kind, shName, plan.ops) && !writeUtf8DomFile(fullPath, dom, errOut)) return false;
         }
     }
 

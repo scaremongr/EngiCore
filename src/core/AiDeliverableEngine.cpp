@@ -1376,6 +1376,16 @@ QJsonObject AiDeliverableEngine::auditCrossDocumentConsistency(const QJsonObject
                     addIncompleteReason(QStringLiteral("%1 (%2): %3").arg(docLabel, u.qtyAddress, u.uncertaintyReason));
                 }
 
+                for (const QString &w : specRes.warnings) {
+                    addFinding(QStringLiteral("warning"), QStringLiteral("Excel / полнота чтения"), docLabel, plotId, w,
+                               QStringLiteral("Проверьте указанные строки или листы вручную."));
+                }
+                if (!specRes.complete) {
+                    fileTruncated = true;
+                    excelTruncated = true;
+                    addIncompleteReason(QStringLiteral("%1: часть таблиц Excel не прочитана").arg(docLabel));
+                }
+
                 if (!expectedCode.isEmpty() && !specRes.allText.contains(expectedCode, Qt::CaseInsensitive)) {
                     addFinding(QStringLiteral("warning"), QStringLiteral("Реквизиты комплекта"), docLabel, plotId,
                                QStringLiteral("В таблице Excel не найден ожидаемый шифр проекта «%1».").arg(expectedCode),

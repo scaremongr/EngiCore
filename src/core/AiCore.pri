@@ -42,7 +42,9 @@ HEADERS += \
     $$PWD/documents/AiOoxmlPackage.h \
     $$PWD/documents/AiOfficeConversionAdapter.h \
     $$PWD/documents/AiVolumeReleaseAssembler.h \
+    $$PWD/documents/AiExcelCellText.h \
     $$PWD/documents/AiExcelFormulaEvaluator.h \
+    $$PWD/documents/AiExcelSpecReader.h \
     $$PWD/documents/AiExcelWorkbookModel.h \
     $$PWD/documents/AiPdfDocumentReader.h \
     $$PWD/documents/AiPdfVectorExtractor.h \
@@ -161,7 +163,9 @@ SOURCES += \
     $$PWD/documents/AiOoxmlPackage.cpp \
     $$PWD/documents/AiOfficeConversionAdapter.cpp \
     $$PWD/documents/AiVolumeReleaseAssembler.cpp \
+    $$PWD/documents/AiExcelCellText.cpp \
     $$PWD/documents/AiExcelFormulaEvaluator.cpp \
+    $$PWD/documents/AiExcelSpecReader.cpp \
     $$PWD/documents/AiExcelWorkbookModel.cpp \
     $$PWD/documents/AiPdfDocumentReader.cpp \
     $$PWD/documents/AiPdfVectorExtractor.cpp \

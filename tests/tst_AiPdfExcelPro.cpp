@@ -1148,7 +1148,10 @@ void tst_AiPdfExcelPro::testS504RowInsertKeepsTableValidationAndChart()
     QVERIFY(sheet.contains("<tablePart ") && sheet.contains("<drawing "));
     QVERIFY(QString::fromUtf8(partOf(dst, "xl/worksheets/sheet2.xml").replace("&gt;", ">")).contains(QStringLiteral("Спец!$C$6>A1")));
     QVERIFY(QString::fromUtf8(partOf(dst, "xl/charts/chart1.xml")).contains(QStringLiteral("Спец!$C$2:$C$6")));
-    for (const char *same : {"xl/drawings/drawing1.xml", "xl/drawings/_rels/drawing1.xml.rels", "xl/worksheets/_rels/sheet1.xml.rels", "xl/styles.xml"})
+    // The chart covers rows 2-16 and, like in Excel, grows with a row inserted inside of it (ECMA-376 20.5.2.33, twoCellAnchor).
+    const QByteArray drawing = partOf(dst, "xl/drawings/drawing1.xml");
+    QVERIFY2(drawing.contains("<xdr:row>1</xdr:row>") && drawing.contains("<xdr:row>16</xdr:row>"), drawing.constData());
+    for (const char *same : {"xl/drawings/_rels/drawing1.xml.rels", "xl/worksheets/_rels/sheet1.xml.rels", "xl/styles.xml"})
         QVERIFY2(partOf(dst, same) == partOf(src, same) && !partOf(src, same).isEmpty(), same);
 
     AiExcelWorkbookEvalReport rep;

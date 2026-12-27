@@ -1,4 +1,5 @@
 #include "AiExcelFormulaEvaluator.h"
+#include "AiExcelCellText.h"
 #include "AiOoxmlPackage.h"
 
 #include "AiToolCancellation.h"
@@ -58,16 +59,7 @@ QByteArray serializeEvDomUtf8(const QDomDocument &dom)
 
 bool parseEvDomStrict(const QByteArray &xmlBytes, QDomDocument &domOut, QString *errOut)
 {
-    QString xmlErr; int xmlLine = 0; int xmlCol = 0;
-    const bool ok = AiOoxmlPackage::setDomContentPreserveSpaces(domOut, xmlBytes, &xmlErr, &xmlLine, &xmlCol);
-    if (!ok) {
-        if (errOut) {
-            *errOut = QStringLiteral("Ошибка XML (%1:%2): %3")
-                          .arg(xmlLine).arg(xmlCol).arg(xmlErr);
-        }
-        return false;
-    }
-    return !domOut.documentElement().isNull();
+    return AiExcelWorkbookModel::parseSpreadsheetXml(xmlBytes, domOut, errOut);
 }
 
 qint64 evCellKey(int row, int col)
@@ -2299,77 +2291,57 @@ bool isCacheStaleForCell(const AiExcelCellSnapshot &cs, const AiExcelEvalCellRes
     return cached != er.computed.toDisplayString();
 }
 
-bool buildWorkbookSheetPartMap(const AiOoxmlPackage &pkg,
-                               QHash<QString, QString> &sheetToPartOut,
-                               QString *errOut)
+/// A worksheet being edited, with its cells indexed: thousands of values are written back at once.
+struct EditedSheet
 {
-    sheetToPartOut.clear();
-    if (!pkg.hasPart(QStringLiteral("xl/workbook.xml"))) {
-        if (errOut) *errOut = QStringLiteral("Отсутствует часть xl/workbook.xml.");
-        return false;
-    }
-    QDomDocument wbDom;
-    if (!parseEvDomStrict(pkg.partBytes(QStringLiteral("xl/workbook.xml")), wbDom, errOut)) return false;
+    QDomDocument dom;
+    QDomElement sheetData;
+    QMap<int, QDomElement> rows;
+    QHash<int, QMap<int, QDomElement>> cells; // row -> column -> <c>
 
-    QHash<QString, QString> targetByRelId;
-    for (const AiOoxmlRelationship &rel : pkg.audit().relationshipsBySource.value(QStringLiteral("xl/workbook.xml"))) {
-        if (!rel.isExternal && !rel.resolvedPartPath.isEmpty()) {
-            targetByRelId.insert(rel.id, rel.resolvedPartPath);
+    void index()
+    {
+        rows.clear();
+        cells.clear();
+        QDomElement root = dom.documentElement();
+        sheetData = evFirstChildByLocal(root, QStringLiteral("sheetData"));
+        if (sheetData.isNull()) {
+            sheetData = dom.createElement(QStringLiteral("sheetData"));
+            root.appendChild(sheetData);
         }
-    }
-
-    const QDomElement sheetsEl = evFirstChildByLocal(wbDom.documentElement(), QStringLiteral("sheets"));
-    for (QDomElement s = sheetsEl.firstChildElement(); !s.isNull(); s = s.nextSiblingElement()) {
-        if (evLocalTag(s) != QLatin1String("sheet")) continue;
-        const QString name = evAttrLocal(s, QStringLiteral("name"));
-        const QString rId = evAttrLocal(s, QStringLiteral("id"));
-        if (!name.isEmpty() && targetByRelId.contains(rId)) {
-            sheetToPartOut.insert(name, targetByRelId.value(rId));
-        }
-    }
-    return true;
-}
-
-QDomElement findOrCreateRow(QDomDocument &wsDom, QDomElement &sheetData, int rowNum)
-{
-    for (QDomElement ch = sheetData.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-        if (evLocalTag(ch) != QLatin1String("row")) continue;
-        const int r = evAttrLocal(ch, QStringLiteral("r")).toInt();
-        if (r == rowNum) return ch;
-        if (r > rowNum) {
-            QDomElement nr = wsDom.createElement(QStringLiteral("row"));
-            nr.setAttribute(QStringLiteral("r"), QString::number(rowNum));
-            sheetData.insertBefore(nr, ch);
-            return nr;
-        }
-    }
-    QDomElement nr = wsDom.createElement(QStringLiteral("row"));
-    nr.setAttribute(QStringLiteral("r"), QString::number(rowNum));
-    sheetData.appendChild(nr);
-    return nr;
-}
-
-QDomElement findOrCreateCell(QDomDocument &wsDom, QDomElement &rowEl, const QString &cellRef, int targetCol)
-{
-    for (QDomElement ch = rowEl.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-        if (evLocalTag(ch) != QLatin1String("c")) continue;
-        const QString existingRef = evAttrLocal(ch, QStringLiteral("r")).trimmed().toUpper();
-        int er = 0, ec = 0;
-        if (parseEvCellCoord(existingRef, er, ec)) {
-            if (ec == targetCol) return ch;
-            if (ec > targetCol) {
-                QDomElement nc = wsDom.createElement(QStringLiteral("c"));
-                nc.setAttribute(QStringLiteral("r"), cellRef);
-                rowEl.insertBefore(nc, ch);
-                return nc;
+        for (QDomElement r = sheetData.firstChildElement(); !r.isNull(); r = r.nextSiblingElement()) {
+            const int row = evAttrLocal(r, QStringLiteral("r")).toInt();
+            if (evLocalTag(r) != QLatin1String("row") || row <= 0) continue;
+            rows.insert(row, r);
+            for (QDomElement c = r.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) {
+                int cr = 0, cc = 0;
+                if (evLocalTag(c) == QLatin1String("c") && parseEvCellCoord(evAttrLocal(c, QStringLiteral("r")), cr, cc)) cells[row].insert(cc, c);
             }
         }
     }
-    QDomElement nc = wsDom.createElement(QStringLiteral("c"));
-    nc.setAttribute(QStringLiteral("r"), cellRef);
-    rowEl.appendChild(nc);
-    return nc;
-}
+
+    QDomElement cell(int row, int col)
+    {
+        if (!rows.contains(row)) {
+            QDomElement r = dom.createElement(QStringLiteral("row"));
+            r.setAttribute(QStringLiteral("r"), QString::number(row));
+            const auto next = rows.upperBound(row);
+            if (next == rows.end()) sheetData.appendChild(r);
+            else sheetData.insertBefore(r, next.value());
+            rows.insert(row, r);
+        }
+        QMap<int, QDomElement> &inRow = cells[row];
+        if (!inRow.contains(col)) {
+            QDomElement c = dom.createElement(QStringLiteral("c"));
+            c.setAttribute(QStringLiteral("r"), evColToLetters(col) + QString::number(row));
+            const auto next = inRow.upperBound(col);
+            if (next == inRow.end()) rows[row].appendChild(c);
+            else rows[row].insertBefore(c, next.value());
+            inRow.insert(col, c);
+        }
+        return inRow.value(col);
+    }
+};
 
 void removeChildElementsByLocal(QDomElement &parent, const QSet<QString> &locals)
 {
@@ -2402,24 +2374,12 @@ void setWorksheetCellCache(QDomDocument &wsDom,
         vEl.appendChild(wsDom.createTextNode(er.computed.boolValue ? QStringLiteral("1") : QStringLiteral("0")));
     } else if (er.computed.kind == AiExcelEvalValue::Kind::String) {
         cEl.setAttribute(QStringLiteral("t"), QStringLiteral("str"));
-        vEl.appendChild(wsDom.createTextNode(er.computed.stringValue));
+        vEl.appendChild(wsDom.createTextNode(AiExcelCellText::cleanXml(er.computed.stringValue)));
     } else {
         cEl.removeAttribute(QStringLiteral("t"));
-        vEl.appendChild(wsDom.createTextNode(QString::number(er.computed.numberValue, 'g', 15)));
+        vEl.appendChild(wsDom.createTextNode(QString::number(er.computed.numberValue, 'g', QLocale::FloatingPointShortest)));
     }
     cEl.appendChild(vEl);
-}
-
-void ensureFullCalcOnLoad(QDomDocument &wbDom)
-{
-    QDomElement root = wbDom.documentElement();
-    QDomElement calcPr = evFirstChildByLocal(root, QStringLiteral("calcPr"));
-    if (calcPr.isNull()) {
-        calcPr = wbDom.createElement(QStringLiteral("calcPr"));
-        calcPr.setAttribute(QStringLiteral("calcId"), QStringLiteral("191029"));
-        root.appendChild(calcPr);
-    }
-    calcPr.setAttribute(QStringLiteral("fullCalcOnLoad"), QStringLiteral("1"));
 }
 
 void collectReachableDependents(const AiExcelDependencyGraph &graph,
@@ -2550,6 +2510,7 @@ QJsonObject AiExcelTargetedEditResult::toJson() const
         {QStringLiteral("after_eval"), afterEval.toJson()},
         {QStringLiteral("commit_report"), commitReport.toJson()}
     };
+    if (!warnings.isEmpty()) obj.insert(QStringLiteral("warnings"), QJsonArray::fromStringList(warnings));
     if (!error.isEmpty()) obj.insert(QStringLiteral("error"), error);
     return obj;
 }
@@ -2715,9 +2676,12 @@ bool AiExcelFormulaEvaluator::applyTargetedEdits(const AiExcelTargetedEditReques
     }
 
     QHash<QString, QString> sheetToPart;
-    if (!buildWorkbookSheetPartMap(pkg, sheetToPart, &err)) {
-        resOut.error = err;
-        return false;
+    for (const AiExcelSheetSnapshot &sh : beforeModel.sheets) sheetToPart.insert(sh.name, sh.partPath);
+    const QString wbPart = pkg.audit().mainPartPath.isEmpty() ? QStringLiteral("xl/workbook.xml") : pkg.audit().mainPartPath;
+    const QString wbRelsPart = wbPart.section(QLatin1Char('/'), 0, -2) + QStringLiteral("/_rels/") + wbPart.section(QLatin1Char('/'), -1) + QStringLiteral(".rels");
+    QString chainPart;
+    for (const AiOoxmlRelationship &r : pkg.audit().relationshipsBySource.value(wbPart)) {
+        if (!r.isExternal && r.type.endsWith(QLatin1String("/calcChain"))) chainPart = r.resolvedPartPath;
     }
 
     // Validate edit ops before touching XML
@@ -2764,37 +2728,78 @@ bool AiExcelFormulaEvaluator::applyTargetedEdits(const AiExcelTargetedEditReques
                 return false;
             }
         }
-        validEdits.append(ValidEdit{op, sheetToPart.value(sh->name), normRef, r, c, fullAddr});
+        if (oldCell && !oldCell->arrayRef.isEmpty() && oldCell->arrayRef.contains(QLatin1Char(':'))) {
+            resOut.error = QStringLiteral("Ячейка %1 входит в формулу массива или таблицу данных %2; Excel не позволяет менять её часть.")
+                               .arg(fullAddr, oldCell->arrayRef);
+            return false;
+        }
+        for (const QString &m : sh->merges) {
+            int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+            if (!parseEvCellCoord(m.section(QLatin1Char(':'), 0, 0), r1, c1) || !parseEvCellCoord(m.section(QLatin1Char(':'), 1, 1), r2, c2)) continue;
+            if (r < r1 || r > r2 || c < c1 || c > c2 || (r == r1 && c == c1)) continue;
+            if (op.kind == AiExcelCellEditOp::Kind::ClearCell) continue;
+            resOut.error = QStringLiteral("Ячейка %1 скрыта внутри объединения %2; значение нужно записать в %3.").arg(fullAddr, m, m.section(QLatin1Char(':'), 0, 0));
+            return false;
+        }
+        ValidEdit ve{op, sheetToPart.value(sh->name), normRef, r, c, fullAddr};
+        if (op.kind == AiExcelCellEditOp::Kind::SetFormula && !AiExcelCellText::storageFormula(op.formula, ve.op.formula, &err)) {
+            resOut.error = QStringLiteral("%1: %2").arg(fullAddr, err);
+            return false;
+        }
+        if (op.kind == AiExcelCellEditOp::Kind::SetNumber && !std::isfinite(op.numberValue)) {
+            resOut.error = QStringLiteral("%1: значение не является конечным числом.").arg(fullAddr);
+            return false;
+        }
+        if (op.kind == AiExcelCellEditOp::Kind::SetText) {
+            const AiExcelCellText::Value v = AiExcelCellText::interpret(op.textValue, AiExcelCellText::Place::Text);
+            if (v.kind == AiExcelCellText::Value::Kind::Rejected) {
+                resOut.error = QStringLiteral("%1: %2.").arg(fullAddr, v.note);
+                return false;
+            }
+            if (!v.note.isEmpty()) resOut.warnings.append(QStringLiteral("%1: %2.").arg(fullAddr, v.note));
+            ve.op.textValue = v.text;
+        }
+        validEdits.append(ve);
     }
 
-    QHash<QString, QDomDocument> wsDoms;
+    QHash<QString, EditedSheet> wsDoms;
     QSet<QString> dirtyParts;
+    auto openSheet = [&](const QString &part) -> EditedSheet * {
+        auto it = wsDoms.find(part);
+        if (it != wsDoms.end()) return &it.value();
+        EditedSheet s;
+        if (!parseEvDomStrict(pkg.partBytes(part), s.dom, &err)) return nullptr;
+        s.index();
+        return &wsDoms.insert(part, s).value();
+    };
 
     for (const ValidEdit &ve : validEdits) {
-        if (!wsDoms.contains(ve.partPath)) {
-            QDomDocument dom;
-            if (!parseEvDomStrict(pkg.partBytes(ve.partPath), dom, &err)) {
+        EditedSheet *sheet = openSheet(ve.partPath);
+        if (!sheet) {
+            resOut.error = err;
+            return false;
+        }
+        QDomDocument &wsDom = sheet->dom;
+        QDomElement cEl = sheet->cell(ve.row, ve.col);
+
+        // The other cells of a shared formula refer to its first cell: write their formulas out first.
+        const QDomElement oldF = evFirstChildByLocal(cEl, QStringLiteral("f"));
+        if (evAttrLocal(oldF, QStringLiteral("t")) == QLatin1String("shared") && !oldF.text().trimmed().isEmpty()) {
+            const QSet<int> group{evAttrLocal(oldF, QStringLiteral("si")).toInt()};
+            if (!AiExcelStructuralRefPlan::expandSharedFormulasInWorksheet(wsDom, ve.op.sheetName, nullptr, &err, &group)) {
                 resOut.error = err;
                 return false;
             }
-            wsDoms.insert(ve.partPath, dom);
         }
-        QDomDocument &wsDom = wsDoms[ve.partPath];
-        QDomElement wsRoot = wsDom.documentElement();
-        QDomElement sheetData = evFirstChildByLocal(wsRoot, QStringLiteral("sheetData"));
-        if (sheetData.isNull()) {
-            sheetData = wsDom.createElement(QStringLiteral("sheetData"));
-            wsRoot.appendChild(sheetData);
-        }
-        QDomElement rowEl = findOrCreateRow(wsDom, sheetData, ve.row);
-        QDomElement cEl = findOrCreateCell(wsDom, rowEl, ve.normRef, ve.col);
+        cEl.removeAttribute(QStringLiteral("cm"));
+        cEl.removeAttribute(QStringLiteral("vm"));
 
         removeChildElementsByLocal(cEl, {QStringLiteral("f"), QStringLiteral("v"), QStringLiteral("is")});
         switch (ve.op.kind) {
         case AiExcelCellEditOp::Kind::SetNumber: {
             cEl.removeAttribute(QStringLiteral("t"));
             QDomElement vEl = wsDom.createElement(QStringLiteral("v"));
-            vEl.appendChild(wsDom.createTextNode(QString::number(ve.op.numberValue, 'g', 15)));
+            vEl.appendChild(wsDom.createTextNode(AiExcelCellText::numberText(ve.op.numberValue)));
             cEl.appendChild(vEl);
             break;
         }
@@ -2810,10 +2815,8 @@ bool AiExcelFormulaEvaluator::applyTargetedEdits(const AiExcelTargetedEditReques
         }
         case AiExcelCellEditOp::Kind::SetFormula: {
             cEl.removeAttribute(QStringLiteral("t"));
-            QString fStr = ve.op.formula.trimmed();
-            if (fStr.startsWith(QLatin1Char('='))) fStr = fStr.mid(1).trimmed();
             QDomElement fEl = wsDom.createElement(QStringLiteral("f"));
-            fEl.appendChild(wsDom.createTextNode(fStr));
+            fEl.appendChild(wsDom.createTextNode(ve.op.formula));
             cEl.appendChild(fEl);
             break;
         }
@@ -2827,18 +2830,18 @@ bool AiExcelFormulaEvaluator::applyTargetedEdits(const AiExcelTargetedEditReques
 
     // Update xl/workbook.xml (<calcPr fullCalcOnLoad="1"/>) & drop stale xl/calcChain.xml if present
     QDomDocument wbDom;
-    if (!parseEvDomStrict(pkg.partBytes(QStringLiteral("xl/workbook.xml")), wbDom, &err)) {
+    if (!parseEvDomStrict(pkg.partBytes(wbPart), wbDom, &err)) {
         resOut.error = err;
         return false;
     }
-    ensureFullCalcOnLoad(wbDom);
-    dirtyParts.insert(QStringLiteral("xl/workbook.xml"));
+    AiExcelCellText::requireCalcOnLoad(wbDom);
+    dirtyParts.insert(wbPart);
 
     QSet<QString> removedParts;
     QDomDocument ctDom;
     QDomDocument wbRelsDom;
-    if (pkg.hasPart(QStringLiteral("xl/calcChain.xml"))) {
-        removedParts.insert(QStringLiteral("xl/calcChain.xml"));
+    if (!chainPart.isEmpty() && pkg.hasPart(chainPart)) {
+        removedParts.insert(chainPart);
         if (pkg.hasPart(QStringLiteral("[Content_Types].xml")) &&
             parseEvDomStrict(pkg.partBytes(QStringLiteral("[Content_Types].xml")), ctDom, nullptr)) {
             QDomElement root = ctDom.documentElement();
@@ -2846,39 +2849,41 @@ bool AiExcelFormulaEvaluator::applyTargetedEdits(const AiExcelTargetedEditReques
             while (!ch.isNull()) {
                 QDomElement next = ch.nextSiblingElement();
                 if (evLocalTag(ch) == QLatin1String("Override") &&
-                    ch.attribute(QStringLiteral("PartName")).compare(QStringLiteral("/xl/calcChain.xml"), Qt::CaseInsensitive) == 0) {
+                    ch.attribute(QStringLiteral("PartName")).compare(QLatin1Char('/') + chainPart, Qt::CaseInsensitive) == 0) {
                     root.removeChild(ch);
                     dirtyParts.insert(QStringLiteral("[Content_Types].xml"));
                 }
                 ch = next;
             }
         }
-        if (pkg.hasPart(QStringLiteral("xl/_rels/workbook.xml.rels")) &&
-            parseEvDomStrict(pkg.partBytes(QStringLiteral("xl/_rels/workbook.xml.rels")), wbRelsDom, nullptr)) {
+        if (pkg.hasPart(wbRelsPart) && parseEvDomStrict(pkg.partBytes(wbRelsPart), wbRelsDom, nullptr)) {
             QDomElement root = wbRelsDom.documentElement();
             QDomElement ch = root.firstChildElement();
             while (!ch.isNull()) {
                 QDomElement next = ch.nextSiblingElement();
                 if (evLocalTag(ch) == QLatin1String("Relationship") &&
-                    ch.attribute(QStringLiteral("Target")).endsWith(QStringLiteral("calcChain.xml"), Qt::CaseInsensitive)) {
+                    ch.attribute(QStringLiteral("Type")).endsWith(QLatin1String("/calcChain"))) {
                     root.removeChild(ch);
-                    dirtyParts.insert(QStringLiteral("xl/_rels/workbook.xml.rels"));
+                    dirtyParts.insert(wbRelsPart);
                 }
                 ch = next;
             }
         }
     }
 
+    QHash<QString, QDomDocument> tableDoms;
     auto collectModifiedMap = [&]() {
         QHash<QString, QByteArray> modifiedParts;
         for (const QString &dp : dirtyParts) {
             if (wsDoms.contains(dp)) {
-                modifiedParts.insert(dp, serializeEvDomUtf8(wsDoms[dp]));
-            } else if (dp == QLatin1String("xl/workbook.xml")) {
+                modifiedParts.insert(dp, serializeEvDomUtf8(wsDoms[dp].dom));
+            } else if (tableDoms.contains(dp)) {
+                modifiedParts.insert(dp, serializeEvDomUtf8(tableDoms[dp]));
+            } else if (dp == wbPart) {
                 modifiedParts.insert(dp, serializeEvDomUtf8(wbDom));
             } else if (dp == QLatin1String("[Content_Types].xml")) {
                 modifiedParts.insert(dp, serializeEvDomUtf8(ctDom));
-            } else if (dp == QLatin1String("xl/_rels/workbook.xml.rels")) {
+            } else if (dp == wbRelsPart) {
                 modifiedParts.insert(dp, serializeEvDomUtf8(wbRelsDom));
             }
         }
@@ -2906,6 +2911,59 @@ bool AiExcelFormulaEvaluator::applyTargetedEdits(const AiExcelTargetedEditReques
         resOut.error = err;
         return false;
     }
+
+    // Excel offers to "repair" a workbook whose table header cells differ from the stored column names.
+    for (const AiExcelTable &t : afterModel.tables) {
+        const AiExcelSheetSnapshot *sh = afterModel.findSheet(t.sheetName);
+        if (!sh || t.headerRows != 1) continue;
+        QStringList now;
+        bool touched = false;
+        for (int i = 0; i < t.columns.size(); ++i) {
+            const AiExcelCellSnapshot *c = afterModel.findCell(t.sheetName, evColToLetters(t.col1 + i) + QString::number(t.row1));
+            const QString text = c && c->formula.isEmpty() && !c->isError ? c->cachedValue : QString();
+            const AiExcelCellSnapshot *old = beforeModel.findCell(t.sheetName, evColToLetters(t.col1 + i) + QString::number(t.row1));
+            touched = touched || !old || !c || old->cachedValue != c->cachedValue || old->formula != c->formula || req.recalculateAll ||
+                req.changedAddresses.contains(t.sheetName + QLatin1Char('!') + evColToLetters(t.col1 + i) + QString::number(t.row1));
+            now.append(text);
+        }
+        if (!touched) continue;
+        QDomDocument tDom;
+        if (!parseEvDomStrict(pkg.partBytes(t.partPath), tDom, &err)) {
+            resOut.error = err;
+            return false;
+        }
+        QSet<QString> unique;
+        bool renamed = false;
+        QDomElement col = evFirstChildByLocal(evFirstChildByLocal(tDom.documentElement(), QStringLiteral("tableColumns")), QStringLiteral("tableColumn"));
+        for (int i = 0; i < now.size(); ++i, col = col.nextSiblingElement()) {
+            const QString name = now.at(i).simplified();
+            if (name.isEmpty() || unique.contains(name.toLower())) {
+                resOut.error = QStringLiteral("Заголовок %1 таблицы «%2» должен быть непустым и неповторяющимся текстом.")
+                                   .arg(t.sheetName + QLatin1Char('!') + evColToLetters(t.col1 + i) + QString::number(t.row1), t.name);
+                return false;
+            }
+            unique.insert(name.toLower());
+            const QString old = t.columns.value(i);
+            if (name.compare(old, Qt::CaseInsensitive) == 0) continue;
+            for (const AiExcelSheetSnapshot &s : afterModel.sheets) {
+                for (const AiExcelCellSnapshot &c : s.cells) {
+                    if (!c.formula.contains(QLatin1Char('[') + old + QLatin1Char(']'), Qt::CaseInsensitive) &&
+                        !c.formula.contains(QLatin1String("[@") + old + QLatin1Char(']'), Qt::CaseInsensitive)) continue;
+                    resOut.error = QStringLiteral("Столбец «%1» таблицы «%2» нельзя переименовать: на него ссылается формула %3!%4.").arg(old, t.name, s.name, c.ref);
+                    return false;
+                }
+            }
+            QString stored = now.at(i);
+            stored.replace(QLatin1Char('\n'), QStringLiteral("_x000a_")).remove(QLatin1Char('\r'));
+            col.setAttribute(QStringLiteral("name"), stored);
+            renamed = true;
+        }
+        if (!renamed) continue;
+        tableDoms.insert(t.partPath, tDom);
+        dirtyParts.insert(t.partPath);
+        allowedParts.insert(t.partPath);
+    }
+
     if (!evaluateWorkbook(afterModel, resOut.afterEval)) {
         resOut.error = resOut.afterEval.error;
         return false;
@@ -2919,6 +2977,13 @@ bool AiExcelFormulaEvaluator::applyTargetedEdits(const AiExcelTargetedEditReques
         }
         collectReachableDependents(beforeModel.graph, ve.fullAddr, affectedAddrs);
         collectReachableDependents(afterModel.graph, ve.fullAddr, affectedAddrs);
+    }
+    for (const QString &addr : req.changedAddresses) {
+        affectedAddrs.insert(addr);
+        collectReachableDependents(afterModel.graph, addr, affectedAddrs);
+    }
+    if (req.recalculateAll) {
+        for (auto it = resOut.afterEval.cellsByAddress.constBegin(); it != resOut.afterEval.cellsByAddress.constEnd(); ++it) affectedAddrs.insert(it.key());
     }
 
     // Write computed <v> caches back into worksheet DOMs (or clear stale <v> for requires_external_recalc)
@@ -2944,18 +3009,15 @@ bool AiExcelFormulaEvaluator::applyTargetedEdits(const AiExcelTargetedEditReques
             const QString partPath = sheetToPart.value(er.sheetName);
             if (partPath.isEmpty()) continue;
 
-            if (!wsDoms.contains(partPath)) {
-                QDomDocument dom;
-                if (!parseEvDomStrict(pkg.partBytes(partPath), dom, &err)) continue;
-                wsDoms.insert(partPath, dom);
+            EditedSheet *sheet = openSheet(partPath);
+            if (!sheet) {
+                resOut.error = err;
+                return false;
             }
             int r = 0, c = 0;
             if (!parseEvCellCoord(er.cellRef, r, c)) continue;
-            QDomDocument &wsDom = wsDoms[partPath];
-            QDomElement sheetData = evFirstChildByLocal(wsDom.documentElement(), QStringLiteral("sheetData"));
-            if (sheetData.isNull()) continue;
-            QDomElement rowEl = findOrCreateRow(wsDom, sheetData, r);
-            QDomElement cEl = findOrCreateCell(wsDom, rowEl, er.cellRef, c);
+            QDomDocument &wsDom = sheet->dom;
+            QDomElement cEl = sheet->cell(r, c);
             setWorksheetCellCache(wsDom, cEl, er);
             dirtyParts.insert(partPath);
         }

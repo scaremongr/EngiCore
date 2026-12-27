@@ -414,8 +414,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"plot_id", propInt("Source Host document ID (.xlsx / .xls) to edit.")},
             {"file_path", propString("Optional local .xlsx / .xls file path.")},
             {"sheet", propString("Optional default target sheet name or 0-based index (scopes `replacements` to this sheet only and serves as default for edit_cells/insert_rows/delete_rows).")},
-            {"edit_cells", propArray("Targeted cell edits preserving cell styles: [{sheet?, cell:'B5'|'Лист2!C14' (or 1-based row/col), value?, formula?}]. Values starting with '=' or explicit `formula` are written as live Excel formulas.",
-                                     propObjectItems(QJsonObject{{"sheet", itemStr()}, {"cell", itemStr()}, {"row", itemInt()}, {"col", itemInt()}, {"value", itemStr()}, {"formula", itemStr()}}))},
+            {"edit_cells", propArray("Targeted cell edits preserving cell styles: [{sheet?, cell:'B5'|'Лист2!C14' (or 1-based row/col), value?, formula?}]. Values starting with '=' or explicit `formula` are written as live Excel formulas. Number-like strings become numbers unless the cell holds text; `value_type` ('number' or 'text') decides explicitly, value null clears the cell.",
+                                     propObjectItems(QJsonObject{{"sheet", itemStr()}, {"cell", itemStr()}, {"row", itemInt()}, {"col", itemInt()}, {"value", itemStr()}, {"value_type", itemStr()}, {"formula", itemStr()}}))},
             {"insert_rows", propArray("Insert rows preserving template row styles and auto-shifting formulas/merges: [{sheet?, before_row (1-based; 0/omitted = append), rows: [[v1, v2, '=SUM(...)'], ...]}].",
                                       propObjectItems(QJsonObject{{"sheet", itemStr()}, {"before_row", itemInt()}, {"rows", itemArr2DStr()}}))},
             {"delete_rows", propArray("Delete rows and shift formulas/merges up: [{sheet?, start_row (1-based), count?: 1}] or [{sheet?, rows: [5, 7]}].",
@@ -1456,13 +1456,15 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "merge_excel_specs",
-        "Consolidate multiple Excel (.xlsx) specifications or BOQ (ВОР) across project sections into one multi-sheet workbook with a live 'Сводная' summary sheet (aggregated quantities by name/unit + live =SUM totals) or single unified table.",
+        "Consolidate multiple Excel (.xlsx) specifications or BOQ (ВОР) across project sections into one multi-sheet workbook with a live 'Сводная' summary sheet (quantities aggregated by name/mark/code/unit, live totals per unit) or single unified table. Reads every visible sheet; rows whose quantity is unclear are listed in `uncertain_items` and on the sheet 'Не учтено' - report them to the user.",
         false, "office",
         QJsonObject{
             {"sources", propArray("Array of sources: [{plot_id or file_path, label}]. Minimum 2 sources.",
                                   propObjectItems(QJsonObject{{"plot_id", itemInt()}, {"file_path", itemStr()}, {"label", itemStr()}}))},
             {"mode", propEnum("summary_and_sheets (Сводная + each section sheet) or single_table.", {"summary_and_sheets", "single_table"})},
             {"title", propString("Consolidated workbook title.")},
+            {"qty_column", propString("Column letter or header text of the quantity when a table has several quantity columns.")},
+            {"include_hidden", propBool("Also read hidden sheets and rows (default false).")},
             {"output_path", propString("Optional local output .xlsx path.")},
             {"also_export_pdf", propBool("Also export merged workbook to PDF.")},
             {"project_id", propInt("Optional host project ID to upload merged workbook into.")},

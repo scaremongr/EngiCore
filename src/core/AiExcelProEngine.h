@@ -20,6 +20,7 @@ struct AICORE_EXPORT AiExcelCellSnapshot {
     QString cachedValue;
     bool hasNumeric = false;
     double numericValue = 0.0;
+    bool isDate = false;       // readWorkbookForCompare: the number is shown as a date or time
     bool isError = false;
     QString mergedRange;
     bool isHiddenRow = false;
@@ -51,6 +52,7 @@ struct AICORE_EXPORT AiExcelSheetSnapshot {
     QHash<qint64, AiExcelCellSnapshot> cells; // key = (qint64(row) << 20) | col
     // OFF13 additive sheet metadata
     QString sheetId;
+    QString partPath; // "xl/worksheets/sheet1.xml"
     QHash<QString, QString> definedNames;
 };
 
@@ -75,6 +77,20 @@ struct AICORE_EXPORT AiExcelSpecItem {
     QString uncertaintyReason;
     bool isHiddenRow = false;
     QString templateKind;   // "simple_spec" | "gost_21_110"
+    QString position;       // "Поз."
+    QString fullName;       // name with "то же" replaced by the item it refers to
+    bool hasUnitCost = false;
+    double unitCost = 0.0;
+    bool hasTotalCost = false;
+    double totalCost = 0.0;
+};
+
+/// A non-empty row that is neither an item nor an uncertain item, and why.
+struct AICORE_EXPORT AiExcelSpecSkippedRow {
+    QString sheet;
+    int row = 0;
+    QString reason; // "header" | "above_table" | "total" | "section" | "column_numbers" | "hidden" | "no_table"
+    QString text;
 };
 
 struct AICORE_EXPORT AiExcelSpecSheetSummary {
@@ -90,6 +106,7 @@ struct AICORE_EXPORT AiExcelSpecSheetSummary {
     int skippedHiddenRows = 0;
     int skippedTotalsRows = 0;
     int skippedSectionRows = 0;
+    int tablesCount = 0;
 };
 
 struct AICORE_EXPORT AiExcelSpecExtractResult {
@@ -103,6 +120,8 @@ struct AICORE_EXPORT AiExcelSpecExtractResult {
     int totalRowsScanned = 0;
     int totalHiddenRowsSkipped = 0;
     int totalTotalsRowsSkipped = 0;
+    QList<AiExcelSpecSkippedRow> skippedRows;
+    QStringList warnings;   // what the user should check; complete = false when data was not read
 };
 
 /// Advanced OOXML Excel engineering engine for AiLib (pure C++/Qt, zero Python):
@@ -128,6 +147,8 @@ public:
         int rowsDeleted = 0;
         QStringList editedSheets;
         QStringList warnings;
+        QStringList changedAddresses; // "Sheet!B4" of every cell written
+        bool cellsMoved = false;      // rows were inserted or deleted, or shared texts replaced
     };
 
     static QJsonObject inspectExcelStructure(const QJsonObject &args);
