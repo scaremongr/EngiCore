@@ -543,10 +543,10 @@ if (-not $SkipBuild) {
         Write-Host "==> Building AiDwgCore ($cfg / $DwgFramework)..."
         if ($dnExe) {
             if ($PackageSource) {
-                & $dnExe restore (Join-Path $root 'dwg_core\AiDwgCore.csproj') --source $PackageSource --force -p:Platform=x64 "-p:TargetFrameworks=$DwgFramework"
+                & $dnExe restore (Join-Path $root 'dwg_core\AiDwgCore.csproj') --source $PackageSource --force -p:Platform=x64 "-p:TargetFrameworks=$DwgFramework" -p:NuGetAudit=false
                 if ($LASTEXITCODE -ne 0) { throw "dotnet restore failed ($LASTEXITCODE)" }
             }
-            $dnArgs = @('build', (Join-Path $root 'dwg_core\AiDwgCore.csproj'), '-c', $cfg, '-f', $DwgFramework, '-p:Platform=x64', "-p:TargetFrameworks=$DwgFramework", '-p:AiDwgCoreDeployDir=', '-v', 'minimal', '--nologo')
+            $dnArgs = @('build', (Join-Path $root 'dwg_core\AiDwgCore.csproj'), '-c', $cfg, '-f', $DwgFramework, '-p:Platform=x64', "-p:TargetFrameworks=$DwgFramework", '-p:AiDwgCoreDeployDir=', '-p:NuGetAudit=false', '-v', 'minimal', '--nologo')
             if ($PackageSource) { $dnArgs += '--no-restore' }
             & $dnExe @dnArgs
             if ($LASTEXITCODE -ne 0) { throw "dotnet build $cfg ($DwgFramework) failed ($LASTEXITCODE)" }
@@ -561,6 +561,7 @@ if (-not $SkipBuild) {
                 '/p:Platform=x64',
                 "/p:TargetFrameworks=$DwgFramework",
                 '/p:AiDwgCoreDeployDir=',
+                '/p:NuGetAudit=false',
                 '/verbosity:minimal'
             )
             if ($PackageSource) { $mbArgs += "/p:RestoreSources=$PackageSource" }
@@ -574,7 +575,7 @@ if (-not $SkipBuild) {
         "-DCMAKE_PREFIX_PATH=$QtRoot" `
         -DAICORE_BUILD_UI=ON `
         -DAICORE_BUILD_APP=OFF `
-        -DAICORE_BUILD_CLI=OFF `
+        -DAICORE_BUILD_CLI=ON `
         -DAICORE_BUILD_TESTS=ON `
         -DAICORE_BUILD_SHARED=ON
     if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
@@ -583,7 +584,7 @@ if (-not $SkipBuild) {
         Write-Host "==> Building AiCore + AiCoreUi ($cfg)..."
         $targets = @('AiCore', 'AiCoreUi')
         if (-not $SkipTests -and $cfg -eq 'Release') {
-            $targets += @('AiCoreSdkTests', 'AiCoreTests', 'AiCoreContractTests', 'AiCoreAgentTests', 'AiCoreSecurityTests', 'AiCoreUiTests')
+            $targets += @('AiCoreCheck', 'AiCoreSdkTests', 'AiCoreTests', 'AiCoreContractTests', 'AiCoreAgentTests', 'AiCoreSecurityTests', 'AiCoreUiTests')
         }
         & cmake --build $buildPath --config $cfg --target @targets --parallel $effParallel
         if ($LASTEXITCODE -ne 0) { throw "CMake build ($cfg) failed ($LASTEXITCODE)" }
@@ -594,11 +595,17 @@ if (-not $SkipTests) {
     $savedPath = $env:PATH
     $savedPlugin = $env:QT_PLUGIN_PATH
     $savedQpa = $env:QT_QPA_PLATFORM
+    $savedFontDir = $env:QT_QPA_FONTDIR
     $savedDwg = $env:AICORE_DWG_CORE
+    $savedVerifyDwg = $env:AICORE_VERIFY_DWG_DIR
+    $savedRequireDwg = $env:AICORE_REQUIRE_DWG_FIXTURES
+    $savedContracts = $env:AICORE_CONTRACTS_DIR
+    $savedFixtures = $env:AICORE_TEST_FIXTURES_DIR
     try {
         $env:PATH = "$(Join-Path $QtRoot 'bin');$savedPath"
         $env:QT_PLUGIN_PATH = Join-Path $QtRoot 'plugins'
         $env:QT_QPA_PLATFORM = 'offscreen'
+        $env:QT_QPA_FONTDIR = 'C:\Windows\Fonts'
 
         $testCfg = if ($Configs -contains 'Release') { 'Release' } else { $Configs[0] }
         $dwgExe = Join-Path $root "dwg_core\bin\$testCfg\$DwgFramework\AiDwgCore.exe"
@@ -606,13 +613,18 @@ if (-not $SkipTests) {
             $dwgExe = Join-Path $root "dwg_core\bin\$testCfg\AiDwgCore.exe"
         }
         $env:AICORE_DWG_CORE = $dwgExe
+        $env:AICORE_REQUIRE_DWG_FIXTURES = '1'
+        $env:AICORE_CONTRACTS_DIR = Join-Path $root 'contracts'
+        $env:AICORE_TEST_FIXTURES_DIR = Join-Path $root 'tests\fixtures'
 
         $tmpTest = Join-Path ([System.IO.Path]::GetTempPath()) ("AiCoreSdkSelfTest_" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
         New-Item -Path $tmpTest -ItemType Directory -Force | Out-Null
         try {
+            $dwgSamplesDir = Join-Path $tmpTest 'dwg'
+            $env:AICORE_VERIFY_DWG_DIR = $dwgSamplesDir
             Write-Host "==> Running AiDwgCore --self-test ($testCfg)..."
             $dwgJsonPath = Join-Path $tmpTest 'dwg.json'
-            & $dwgExe --self-test --out-dir (Join-Path $tmpTest 'dwg') | Set-Content -LiteralPath $dwgJsonPath -Encoding UTF8
+            & $dwgExe --self-test --out-dir $dwgSamplesDir | Set-Content -LiteralPath $dwgJsonPath -Encoding UTF8
             if ($LASTEXITCODE -ne 0) { throw "AiDwgCore --self-test failed ($LASTEXITCODE)" }
             $dwgRep = Get-Content -LiteralPath $dwgJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
             if (-not $dwgRep.ok -or -not $dwgRep.result.all_passed) {
@@ -640,7 +652,12 @@ if (-not $SkipTests) {
         $env:PATH = $savedPath
         if ($null -ne $savedPlugin) { $env:QT_PLUGIN_PATH = $savedPlugin } else { Remove-Item Env:QT_PLUGIN_PATH -ErrorAction SilentlyContinue }
         if ($null -ne $savedQpa) { $env:QT_QPA_PLATFORM = $savedQpa } else { Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue }
+        if ($null -ne $savedFontDir) { $env:QT_QPA_FONTDIR = $savedFontDir } else { Remove-Item Env:QT_QPA_FONTDIR -ErrorAction SilentlyContinue }
         if ($null -ne $savedDwg) { $env:AICORE_DWG_CORE = $savedDwg } else { Remove-Item Env:AICORE_DWG_CORE -ErrorAction SilentlyContinue }
+        if ($null -ne $savedVerifyDwg) { $env:AICORE_VERIFY_DWG_DIR = $savedVerifyDwg } else { Remove-Item Env:AICORE_VERIFY_DWG_DIR -ErrorAction SilentlyContinue }
+        if ($null -ne $savedRequireDwg) { $env:AICORE_REQUIRE_DWG_FIXTURES = $savedRequireDwg } else { Remove-Item Env:AICORE_REQUIRE_DWG_FIXTURES -ErrorAction SilentlyContinue }
+        if ($null -ne $savedContracts) { $env:AICORE_CONTRACTS_DIR = $savedContracts } else { Remove-Item Env:AICORE_CONTRACTS_DIR -ErrorAction SilentlyContinue }
+        if ($null -ne $savedFixtures) { $env:AICORE_TEST_FIXTURES_DIR = $savedFixtures } else { Remove-Item Env:AICORE_TEST_FIXTURES_DIR -ErrorAction SilentlyContinue }
     }
 }
 

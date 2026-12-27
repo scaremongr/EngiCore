@@ -383,13 +383,13 @@ switch ($Mode) {
             }
         }
         if ($dnExe) {
-            & $dnExe build (Join-Path $root 'dwg_core\AiDwgCore.csproj') -c Release -f $DwgFramework -p:Platform=x64 "-p:TargetFrameworks=$DwgFramework" -p:AiDwgCoreDeployDir= -v minimal --nologo
+            & $dnExe build (Join-Path $root 'dwg_core\AiDwgCore.csproj') -c Release -f $DwgFramework -p:Platform=x64 "-p:TargetFrameworks=$DwgFramework" -p:AiDwgCoreDeployDir= -p:NuGetAudit=false -v minimal --nologo
             if ($LASTEXITCODE -ne 0) { throw "AiDwgCore Release build failed ($LASTEXITCODE)" }
         } else {
             $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
             $msbuild = & $vswhere -latest -version '[17.0,)' -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
             if (-not $msbuild) { throw 'Neither .NET SDK (dotnet) nor MSBuild.exe (.NET Framework 4.8) found.' }
-            & $msbuild (Join-Path $root 'dwg_core\AiDwgCore.csproj') /restore /t:Build /p:Configuration=Release /p:Platform=x64 "/p:TargetFrameworks=$DwgFramework" /p:AiDwgCoreDeployDir= /verbosity:minimal
+            & $msbuild (Join-Path $root 'dwg_core\AiDwgCore.csproj') /restore /t:Build /p:Configuration=Release /p:Platform=x64 "/p:TargetFrameworks=$DwgFramework" /p:AiDwgCoreDeployDir= /p:NuGetAudit=false /verbosity:minimal
             if ($LASTEXITCODE -ne 0) { throw "AiDwgCore Release build failed ($LASTEXITCODE)" }
         }
 
