@@ -30,7 +30,8 @@ enum class AiCalcStatus
     OutOfDomain,
     ContradictoryInputs,
     UnknownProcedure,
-    UnknownProfile
+    UnknownProfile,
+    Cancelled
 };
 
 AICORE_EXPORT QString aiCalcStatusToString(AiCalcStatus status);

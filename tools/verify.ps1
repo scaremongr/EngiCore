@@ -533,6 +533,16 @@ function Test-AiCoreConfiguration {
     $v101Program = Join-Path $build 'bin\Release\AiCoreV101Tests.exe'
     Run-MandatoryQTest -StepName "${prefix}_qtest_v101" -Executable $v101Program -LogPath $v101Log -RequiredSlots $v101Slots
 
+    $sysSolversSrc = Join-Path $root 'tests\tst_AiSystemSolversAndSchematics.cpp'
+    $sysSolversMatches = [regex]::Matches((Get-Content -LiteralPath $sysSolversSrc -Raw -Encoding UTF8), '\bvoid\s+(test[A-Za-z0-9_]+)\s*\(\s*\)\s*;')
+    $sysSolversSlots = @($sysSolversMatches | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    if ($sysSolversSlots.Count -eq 0) {
+        throw "No QTest slots found in $sysSolversSrc"
+    }
+    $sysSolversLog = Join-Path $logs "${BuildDir}_system_solvers.txt"
+    $sysSolversProgram = Join-Path $build 'bin\Release\AiCoreSystemSolversTests.exe'
+    Run-MandatoryQTest -StepName "${prefix}_qtest_system_solvers" -Executable $sysSolversProgram -LogPath $sysSolversLog -RequiredSlots $sysSolversSlots
+
     $wave3Slots = @(
         'testW301BuildParityAndRepoListsValid',
         'testW301BuildParityDetectsMissingEntry',

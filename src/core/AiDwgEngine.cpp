@@ -3722,6 +3722,19 @@ QJsonObject AiDwgEngine::buildDwgDrawing(const QJsonObject &rawArgs)
         args.remove(QStringLiteral("drawing_json"));
     }
 
+    // Unpack cad_diagrams fragment (e.g. directly from frame_beam_2d_3d_fea) seamlessly
+    if (args.value(QStringLiteral("cad_diagrams")).isObject()) {
+        const QJsonObject diagObj = args.value(QStringLiteral("cad_diagrams")).toObject();
+        for (auto it = diagObj.constBegin(); it != diagObj.constEnd(); ++it) {
+            if (!args.contains(it.key()) ||
+                (args.value(it.key()).isArray() && args.value(it.key()).toArray().isEmpty()) ||
+                (args.value(it.key()).isObject() && args.value(it.key()).toObject().isEmpty())) {
+                args.insert(it.key(), it.value());
+            }
+        }
+        args.remove(QStringLiteral("cad_diagrams"));
+    }
+
     // Reject completely empty drawing requests immediately instead of generating a blank DWG + blank PNG with score 100!
     auto hasNonEmptyArr = [&](const char *k) { return args.value(QLatin1String(k)).isArray() && !args.value(QLatin1String(k)).toArray().isEmpty(); };
     auto hasNonEmptyObj = [&](const char *k) { return args.value(QLatin1String(k)).isObject() && !args.value(QLatin1String(k)).toObject().isEmpty(); };
@@ -3735,6 +3748,7 @@ QJsonObject AiDwgEngine::buildDwgDrawing(const QJsonObject &rawArgs)
         hasNonEmptyObj("plan_elements") ||
         hasNonEmptyObj("plan") ||
         hasNonEmptyObj("schematic") ||
+        hasNonEmptyObj("schematic_graph") ||
         hasNonEmptyObj("profile") ||
         hasNonEmptyObj("axonometric") ||
         hasNonEmptyObj("detail_assembly") ||
@@ -5279,6 +5293,41 @@ QJsonObject AiDwgEngine::extractDwgBlockCatalog(const QJsonObject &args)
     resObj.insert(QStringLiteral("plot_id"), plotId);
     resObj.insert(QStringLiteral("title"), title);
     return makeOk(resObj);
+}
+
+QJsonObject AiDwgEngine::extractDwgTemplate(const QJsonObject &args)
+{
+    QJsonArray filesArr = args.value(QStringLiteral("file_paths")).toArray();
+    const QString singlePath = args.value(QStringLiteral("file_path")).toString().trimmed();
+    if (!singlePath.isEmpty()) {
+        bool exists = false;
+        for (const QJsonValue &v : filesArr) {
+            if (v.toString().compare(singlePath, Qt::CaseInsensitive) == 0) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) filesArr.append(singlePath);
+    }
+    if (filesArr.isEmpty()) {
+        return makeError(QStringLiteral("extractDwgTemplate requires at least one file_path or file_paths entry."));
+    }
+
+    QJsonArray nativeFiles;
+    for (const QJsonValue &v : filesArr) {
+        const QString p = v.toString().trimmed();
+        if (!p.isEmpty()) nativeFiles.append(QDir::toNativeSeparators(p));
+    }
+
+    QJsonObject req{
+        {QStringLiteral("op"), QStringLiteral("extract_template")},
+        {QStringLiteral("file_paths"), nativeFiles}
+    };
+    const QJsonObject resp = runDwgCore(req, 60000);
+    if (!resp.value(QStringLiteral("ok")).toBool()) {
+        return resp;
+    }
+    return makeOk(resp.value(QStringLiteral("result")).toObject());
 }
 
 QJsonObject AiDwgEngine::publishDwgAlbum(const QJsonObject &args)
