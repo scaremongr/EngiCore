@@ -2603,10 +2603,12 @@ QJsonObject AiDwgEngine::renderDwgPreview(const QJsonObject &args)
             workerArgs.insert(QStringLiteral("_vproject_companion_files"), companionMeta);
         }
         workerArgs.insert(QStringLiteral("_already_offloaded"), true);
+        const QJsonObject limits = tBoundaryArgs; // they are kept per thread
 
         QJsonObject asyncRes;
         QEventLoop waitLoop;
-        QThread *worker = QThread::create([&asyncRes, workerArgs]() {
+        QThread *worker = QThread::create([&asyncRes, workerArgs, limits]() {
+            const AiDwgBoundaryScope outer(limits);
             asyncRes = AiDwgEngine::renderDwgPreview(workerArgs);
         });
         QObject::connect(worker, &QThread::finished, &waitLoop, &QEventLoop::quit);

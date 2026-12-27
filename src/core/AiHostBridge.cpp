@@ -538,7 +538,7 @@ qint64 nextLocalPromptId(const QList<AiSharedPromptItem> &items)
     return mx + 1;
 }
 
-bool readLocalPromptsFile(QList<AiSharedPromptItem> &out, QString *errOut)
+bool readLocalPromptsFile(QList<AiSharedPromptItem> &out, QString *errOut, bool *keepOriginalOut = nullptr)
 {
     out.clear();
     const QString path = localSharedPromptsJsonPath();
@@ -571,7 +571,7 @@ bool readLocalPromptsFile(QList<AiSharedPromptItem> &out, QString *errOut)
         return true;
     }
     QJsonDocument doc;
-    if (!AiFileBoundaryPolicy::readStateJson(path, doc, errOut)) return false;
+    if (!AiFileBoundaryPolicy::readStateJson(path, doc, errOut, keepOriginalOut)) return false;
     const QJsonArray arr = doc.isArray() ? doc.array() : doc.object().value(QStringLiteral("prompts")).toArray();
     for (const QJsonValue &v : arr) {
         const QJsonObject o = v.toObject();
@@ -645,7 +645,8 @@ bool IAiHostBridge::saveSharedPrompt(AiSharedPromptItem &itemInOut, QString *err
         return false;
     }
     QList<AiSharedPromptItem> items;
-    readLocalPromptsFile(items, nullptr);
+    bool keepOriginal = false;
+    if (!readLocalPromptsFile(items, errOut, &keepOriginal) && keepOriginal) return false;
     itemInOut.title = itemInOut.title.trimmed();
     itemInOut.category = itemInOut.category.trimmed().isEmpty() ? QStringLiteral("Общие") : itemInOut.category.trimmed();
     itemInOut.promptText = itemInOut.promptText.trimmed();

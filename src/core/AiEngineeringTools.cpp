@@ -1467,6 +1467,11 @@ bool readFullDocumentForCompare(const QString &filePath,
         for (const QJsonValue &uv : r.value(QStringLiteral("unsupported_parts")).toArray()) {
             unsupportedSet.insert(uv.toString());
         }
+        for (const QJsonValue &w : r.value(QStringLiteral("warnings")).toArray()) { // the reader names what a damaged file has lost
+            const QString why = QStringLiteral("%1: %2").arg(sideLabel, w.toString());
+            incompleteOut = true;
+            if (!reasonsOut.contains(why)) reasonsOut << why;
+        }
 
         for (const QJsonValue &pv : r.value(QStringLiteral("paragraphs")).toArray()) {
             allParagraphs.append(pv);

@@ -1304,6 +1304,19 @@ bool AiCadOfficeEngine::packDirToStoreZip(const QString &srcDir, const QString &
     return writeStoreZip(zipPath, entries);
 }
 
+/// Text for a part that the main Word document refers to and the file does not contain, or an empty string when nothing is lost.
+static QString lostWordPart(const QString &relType, const QString &partPath)
+{
+    static const QHash<QString, QString> names{
+        {QStringLiteral("header"), QStringLiteral("верхний колонтитул")}, {QStringLiteral("footer"), QStringLiteral("нижний колонтитул")},
+        {QStringLiteral("footnotes"), QStringLiteral("сноски")}, {QStringLiteral("endnotes"), QStringLiteral("концевые сноски")},
+        {QStringLiteral("comments"), QStringLiteral("примечания")}, {QStringLiteral("image"), QStringLiteral("рисунок")},
+        {QStringLiteral("chart"), QStringLiteral("диаграмма")}};
+    const QString name = names.value(relType.section(QLatin1Char('/'), -1));
+    if (name.isEmpty()) return QString();
+    return QStringLiteral("Файл повреждён: в нём отсутствует %1 (%2), это содержимое потеряно.").arg(name, partPath);
+}
+
 QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
 {
     if (AiToolCancellation::isCancelled()) {
@@ -1736,6 +1749,15 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
         if (!commentsJson.isEmpty()) out.insert("comments", commentsJson);
         if (!docModel.trackedChanges.isEmpty()) out.insert("tracked_changes_count", docModel.trackedChanges.size());
         if (!docModel.limitations.isEmpty()) out.insert("limitations", QJsonArray::fromStringList(docModel.limitations));
+        QStringList lost;
+        for (const AiOoxmlRelationship &rel : docModel.packageAudit.relationshipsBySource.value(docModel.packageAudit.mainPartPath)) {
+            if (rel.isExternal || rel.resolvedPartPath.isEmpty()) continue;
+            const bool present = std::any_of(docModel.packageAudit.parts.constBegin(), docModel.packageAudit.parts.constEnd(),
+                                             [&rel](const AiOoxmlPartInfo &p) { return p.partPath.compare(rel.resolvedPartPath, Qt::CaseInsensitive) == 0; });
+            const QString text = present ? QString() : lostWordPart(rel.type, rel.resolvedPartPath);
+            if (!text.isEmpty()) lost << text;
+        }
+        if (!lost.isEmpty()) out.insert("warnings", QJsonArray::fromStringList(lost));
         if (!docModel.unsupportedFeatures.isEmpty()) {
             out.insert("unsupported_features", QJsonArray::fromStringList(docModel.unsupportedFeatures));
         }
@@ -6015,6 +6037,18 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
     };
     if (trackChangesMode) reserveRevisionIds();
     AiWordProEngine::AdvancedEditStats advStats;
+    if (QFile f(workDir + QStringLiteral("/word/_rels/document.xml.rels")); f.open(QIODevice::ReadOnly)) {
+        QDomDocument rels;
+        rels.setContent(&f);
+        for (QDomElement r = rels.documentElement().firstChildElement(); !r.isNull(); r = r.nextSiblingElement()) {
+            const QString target = r.attribute(QStringLiteral("Target")).section(QLatin1Char('#'), 0, 0);
+            if (target.isEmpty() || r.attribute(QStringLiteral("TargetMode")) == QLatin1String("External")) continue;
+            const QString part = target.startsWith(QLatin1Char('/')) ? target.mid(1) : QDir::cleanPath(QStringLiteral("word/") + target);
+            if (QFileInfo::exists(workDir + QLatin1Char('/') + part)) continue;
+            const QString text = lostWordPart(r.attribute(QStringLiteral("Type")), part);
+            if (!text.isEmpty()) advStats.warnings.append(text);
+        }
+    }
     WordOoxml::RenderContext renderCtx;
     renderCtx.nextRelIdNum = WordOoxml::scanNextRelIdNum(workDir);
     renderCtx.nextImgIndex = WordOoxml::scanNextMediaIndex(workDir);

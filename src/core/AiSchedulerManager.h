@@ -107,9 +107,12 @@ private:
     bool validateTask(AiScheduledTask &task, const QDateTime &now, QString *errOut) const;
     QJsonObject taskToToolJson(const AiScheduledTask &task, const QDateTime &now) const;
     void fireTaskInternal(int idx, const QDateTime &fireTime, bool manualTrigger);
+    /// False while the saved tasks cannot be read and have no copy: nothing may be saved over them.
+    bool savedTasksAvailable();
 
     QString mStoragePath;
     QString mLoadError;
+    bool mKeepStoredFile = false;
     QString mCheckpointDir;
     QList<AiScheduledTask> mTasks;
     QSet<QString> mRunningTaskIds;

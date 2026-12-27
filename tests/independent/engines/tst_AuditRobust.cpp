@@ -314,6 +314,7 @@ private slots:
     void longReadStopsWhenCancelled_data();
     void longReadStopsWhenCancelled();
     void damagedScheduleIsKept();
+    void busyStateFileIsNotOverwritten();
     void damagedPromptLibraryIsKept();
     void damagedCheckpointIsKept();
     void damagedSessionDoesNotHideTheOthers();
@@ -366,6 +367,8 @@ void tst_AuditRobust::damagedOrHostileFile_data()
     add("docx with a cell across 2 000 000 000 columns", "m.docx", zip(wordDoc("<w:tbl><w:tr><w:tc><w:tcPr><w:gridSpan w:val=\"2000000000\"/></w:tcPr><w:p><w:r><w:t>TKSPAN</w:t></w:r></w:p></w:tc></w:tr></w:tbl>")), kWord, "contains:TKSPAN");
     add("docx with an external entity", "m.docx", zip(with(wordDoc(), doc, entity(dtd, "&e;"))), kWord, "error");
     add("docx with an external entity, edited", "m.docx", zip(with(wordDoc(), doc, entity(dtd, "&e;"))), {{"edit_word_document", J{{"replacements", J{{"TK0002", "New"}}}}}}, "error");
+    const Parts lostHeader = wordDoc() + Parts{{"word/_rels/document.xml.rels", kXml + "<Relationships xmlns=\"" + kPkgRel + "\"><Relationship Id=\"rId1\" Type=\"" + kRel + "/header\" Target=\"header1.xml\"/></Relationships>"}};
+    add("docx without its header part", "m.docx", zip(lostHeader), {kWord[0], {"edit_word_document", J{{"replacements", J{{"TK0002", "New"}}}}}}, "колонтитул");
     add("docx without document.xml", "m.docx", zip(without(wordDoc(), doc)), kWord, "error");
     add("docx with a white picture that packs well", "m.docx", zip(wordDoc() + Parts{{"word/media/image1.bmp", QByteArray(8 << 20, '\xff')}}), kWord, "contains:TK0040");
 
@@ -585,6 +588,43 @@ void tst_AuditRobust::damagedScheduleIsKept()
     m.addTask(t);
     QVERIFY(get(p).contains("New task"));
     QVERIFY2(kept(d.path(), damaged), "the damaged schedule was overwritten without a copy");
+}
+void tst_AuditRobust::busyStateFileIsNotOverwritten()
+{
+    QTemporaryDir d;
+    const QString p = d.path() + "/schedules.json";
+    AiScheduledTask t; t.id = "a"; t.title = "Nightly check"; t.prompt = "p"; t.cronExpr = "0 12 * * *";
+    { AiSchedulerManager m(nullptr, p); QVERIFY(m.addTask(t)); }
+    const QByteArray before = get(p);
+    const auto readable = QFile::permissions(p);
+    QVERIFY(QFile::setPermissions(p, QFile::WriteOwner)); // stands for a file held by an antivirus or a sync program
+    if (QFile f(p); f.open(QIODevice::ReadOnly)) QSKIP("this user reads every file");
+    AiSchedulerManager m(nullptr, p);
+    QVERIFY(!m.loadError().isEmpty());
+    t.id = "b"; t.title = "New task";
+    QString why;
+    QVERIFY(!m.addTask(t, &why));
+    QVERIFY(!why.isEmpty());
+    QVERIFY(QFile::setPermissions(p, readable));
+    QCOMPARE(get(p), before);
+    QVERIFY(m.addTask(t, &why)); // the file is free again: both tasks are there
+    QCOMPARE(m.totalTaskCount(), 2);
+    QVERIFY(get(p).contains("Nightly check") && get(p).contains("New task"));
+
+    const IAiHostBridge *h = AiHostRegistry::host();
+    if (h->isRemotePromptsStorageAvailable()) return;
+    AiSharedPromptItem one; one.title = "Kept"; one.promptText = "Busy library text";
+    QVERIFY(h->saveSharedPrompt(one));
+    QString lib;
+    QDirIterator f(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation), {"*.json"}, QDir::Files, QDirIterator::Subdirectories);
+    while (f.hasNext()) if (get(f.next()).contains("Busy library text")) lib = f.filePath();
+    QVERIFY(!lib.isEmpty());
+    const QByteArray library = get(lib);
+    QVERIFY(QFile::setPermissions(lib, QFile::WriteOwner));
+    AiSharedPromptItem two; two.title = "Second"; two.promptText = "Another";
+    QVERIFY(!h->saveSharedPrompt(two, &why));
+    QVERIFY(QFile::setPermissions(lib, readable));
+    QCOMPARE(get(lib), library);
 }
 void tst_AuditRobust::damagedPromptLibraryIsKept()
 {

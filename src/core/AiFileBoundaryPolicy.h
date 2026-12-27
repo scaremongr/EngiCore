@@ -198,8 +198,9 @@ public:
     static QString keepDamagedCopy(const QString &path);
 
     /// Reads a JSON file of the program. False when it exists but is not readable: a copy is kept and `errOut` names it.
-    /// A missing or empty file gives true and a null document.
-    static bool readStateJson(const QString &path, QJsonDocument &out, QString *errOut = nullptr);
+    /// A missing or empty file gives true and a null document. `keepOriginalOut` is set when no copy exists (the file is held by
+    /// another program, or the copy failed): the caller must not save over the file then.
+    static bool readStateJson(const QString &path, QJsonDocument &out, QString *errOut = nullptr, bool *keepOriginalOut = nullptr);
 };
 
 #endif // AIFILEBOUNDARYPOLICY_H

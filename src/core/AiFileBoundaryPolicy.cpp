@@ -1299,13 +1299,15 @@ QString AiFileBoundaryPolicy::keepDamagedCopy(const QString &path)
     return src.copy(copy) ? copy : QString();
 }
 
-bool AiFileBoundaryPolicy::readStateJson(const QString &path, QJsonDocument &out, QString *errOut)
+bool AiFileBoundaryPolicy::readStateJson(const QString &path, QJsonDocument &out, QString *errOut, bool *keepOriginalOut)
 {
     out = QJsonDocument();
+    if (keepOriginalOut) *keepOriginalOut = false;
     QFile f(path);
     if (!f.exists() || f.size() == 0) return true;
     if (!f.open(QIODevice::ReadOnly)) {
-        if (errOut) *errOut = QStringLiteral("Не удалось прочитать файл «%1»: %2").arg(path, f.errorString());
+        if (errOut) *errOut = QStringLiteral("Файл программы «%1» сейчас не читается: %2. Возможно, он занят другой программой; сам файл не изменён.").arg(path, f.errorString());
+        if (keepOriginalOut) *keepOriginalOut = true;
         return false;
     }
     QJsonParseError pe;
@@ -1313,6 +1315,7 @@ bool AiFileBoundaryPolicy::readStateJson(const QString &path, QJsonDocument &out
     f.close();
     if (pe.error == QJsonParseError::NoError) return true;
     const QString copy = keepDamagedCopy(path);
+    if (keepOriginalOut) *keepOriginalOut = copy.isEmpty();
     if (errOut) {
         *errOut = QStringLiteral("Файл программы «%1» повреждён (JSON, позиция %2) и не прочитан. %3")
                       .arg(path).arg(pe.offset)
