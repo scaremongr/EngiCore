@@ -1489,8 +1489,28 @@ QJsonObject AiDwgEngine::runDwgBatch(const QJsonArray &steps, bool stopOnError, 
     }, timeoutMs);
 }
 
-QJsonObject AiDwgEngine::runDwgCore(const QJsonObject &request, int timeoutMs)
+static thread_local QJsonObject tBoundaryArgs;
+
+AiDwgBoundaryScope::AiDwgBoundaryScope(const QJsonObject &args)
+    : mPrevious(tBoundaryArgs)
 {
+    // A nested call without limits of its own stays inside the outer ones.
+    QJsonObject own;
+    forwardBoundaryArgsToDwgCore(args, own);
+    if (!own.isEmpty()) tBoundaryArgs = own;
+}
+
+AiDwgBoundaryScope::~AiDwgBoundaryScope()
+{
+    tBoundaryArgs = mPrevious;
+}
+
+QJsonObject AiDwgEngine::runDwgCore(const QJsonObject &givenRequest, int timeoutMs)
+{
+    QJsonObject request = givenRequest;
+    for (auto it = tBoundaryArgs.constBegin(); it != tBoundaryArgs.constEnd(); ++it) {
+        if (!request.contains(it.key())) request.insert(it.key(), it.value());
+    }
     const QString exe = findDwgCoreExe();
     if (exe.isEmpty()) {
         return makeError(QStringLiteral("Автономный модуль AiDwgCore.exe не найден рядом с AiLib.dll."));
@@ -1557,9 +1577,10 @@ QJsonObject AiDwgEngine::runDwgCore(const QJsonObject &request, int timeoutMs)
     QFile::remove(resPath);
 
     if (outBytes.isEmpty()) {
-        return makeError(QStringLiteral("AiDwgCore не вернул результат (код выхода %1): %2")
+        return makeError(QStringLiteral("Модуль чертежей аварийно завершился (код %1): файл повреждён или слишком сложен. "
+                                        "Проверьте чертёж в CAD-программе. Диагностика: %2")
                              .arg(proc.exitCode())
-                             .arg(stdErr.isEmpty() ? QStringLiteral("нет вывода") : stdErr));
+                             .arg(stdErr.isEmpty() ? QStringLiteral("нет вывода") : stdErr.left(300)));
     }
 
     QJsonParseError perr;

@@ -92,6 +92,18 @@ namespace AiDwgCore.Core
             // drawings (40-60 XRefs + host DWG) stay warm in memory without LRU thrashing.
             var cache = new DocumentSessionCache(80, 512L * 1024L * 1024L);
 
+            string currentId = null;
+            var writeLock = new object();
+            EngineGuard.WatchMemory(message =>
+            {
+                lock (writeLock)
+                {
+                    var stopped = new JObject { ["ok"] = false, ["error"] = message };
+                    if (!string.IsNullOrEmpty(currentId)) stopped["id"] = currentId;
+                    outWriter.WriteLine(stopped.ToString(Formatting.None));
+                }
+            });
+
             string line;
             while ((line = inReader.ReadLine()) != null)
             {
@@ -107,6 +119,7 @@ namespace AiDwgCore.Core
                 {
                     var req = JObject.Parse(line);
                     reqId = req.Value<string>("id");
+                    currentId = reqId;
                     string op = (req.Value<string>("op") ?? "").Trim().ToLowerInvariant();
 
                     if (op == "ping")
@@ -161,7 +174,7 @@ namespace AiDwgCore.Core
                     response = new JObject
                     {
                         ["ok"] = false,
-                        ["error"] = ex.Message
+                        ["error"] = EngineGuard.UserMessage(ex)
                     };
                 }
 
@@ -170,7 +183,7 @@ namespace AiDwgCore.Core
                     response["id"] = reqId;
                 response["elapsed_ms"] = sw.ElapsedMilliseconds;
 
-                outWriter.WriteLine(response.ToString(Formatting.None));
+                lock (writeLock) outWriter.WriteLine(response.ToString(Formatting.None));
                 if (shouldExit)
                     break;
             }

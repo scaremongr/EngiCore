@@ -4847,6 +4847,7 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         return AiToolAccessPolicy::makeDeniedResponse(dec);
     }
     const QJsonObject &arguments = dec.effectiveArgs;
+    const AiDwgBoundaryScope drawingLimits(arguments);
     {
         QJsonObject effSchema;
         for (const QJsonValue &dv : toolDefinitions()) {
@@ -5273,6 +5274,7 @@ bool AiAgentService::prepareBackgroundTool(const QString &toolName,
 
 QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const QJsonObject &workerArgs)
 {
+    const AiDwgBoundaryScope drawingLimits(workerArgs);
     for (IAiToolProvider *p : AiHostRegistry::globalToolProviders()) {
         if (p && p->isHeavyBackgroundTool(toolName)) {
             return p->executeBackgroundTool(toolName, workerArgs);
