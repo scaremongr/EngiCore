@@ -1,4 +1,5 @@
 #include "engineering/AiIfcGeometryProvider.h"
+#include "AiToolCancellation.h"
 
 #include "engineering/AiIfcShapeReader.h"
 #include "engineering/AiIfcStepFile.h"
@@ -397,6 +398,11 @@ AiIfcGeometryProviderReport AiIfcGeometryProvider::extractFromIfcFile(const QStr
     const QVector<AiIfcIndexedElement>& elems = index.elements();
     report.geometries.reserve(elems.size());
     for (const AiIfcIndexedElement& el : elems) {
+        if (AiToolCancellation::isCancelled()) {
+            report.ok = false;
+            report.errorMessage = QStringLiteral("Чтение IFC остановлено пользователем.");
+            return report;
+        }
         AiIfcElementGeometry geom;
         geom.address = el.address;
         geom.ifcClass = el.ifcClass;

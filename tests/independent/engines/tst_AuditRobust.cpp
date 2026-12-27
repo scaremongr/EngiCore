@@ -568,7 +568,7 @@ void tst_AuditRobust::damagedScheduleIsKept()
 {
     QTemporaryDir d;
     const QString p = d.path() + "/schedules.json";
-    AiScheduledTask t; t.id = "a"; t.title = "Nightly check"; t.prompt = "p";
+    AiScheduledTask t; t.id = "a"; t.title = "Nightly check"; t.prompt = "p"; t.cronExpr = "0 12 * * *";
     QString why;
     { AiSchedulerManager m(nullptr, p); QVERIFY2(m.addTask(t, &why), qPrintable(why)); }
     const QByteArray damaged = get(p).chopped(5);
@@ -651,7 +651,7 @@ void tst_AuditRobust::lastGoodSessionSurvivesAFailedWrite()
     QTemporaryDir d;
     QProcess p; // a separate process, because the file size limit cannot be raised again
     p.setProcessChannelMode(QProcess::ForwardedErrorChannel);
-    p.start("bash", {"-c", "ulimit -f 60; trap '' XFSZ; exec \"$0\" --session \"$1\"", QCoreApplication::applicationFilePath(), d.path()});
+    p.start("bash", {"-c", "ulimit -f 60; trap '' XFSZ; exec \"$0\" --save-twice \"$1\"", QCoreApplication::applicationFilePath(), d.path()});
     QVERIFY(p.waitForFinished(30000));
     QCOMPARE(QString::fromUtf8(p.readAllStandardOutput()).section("RESULT ", 1).trimmed(), QString("second save refused, first version readable"));
 #else
@@ -665,7 +665,7 @@ int main(int argc, char **argv)
     QGuiApplication app(argc, argv);
     const QStringList a = app.arguments();
     if (a.value(1) == "--serve") return serve(a.value(2), a.value(3));
-    if (a.value(1) == "--session") {
+    if (a.value(1) == "--save-twice") {
         AiSessionStore::setLocalStorageRootOverride(a.value(2));
         const bool one = AiSessionStore::saveSession("s", J{{"title", "first"}});
         const bool two = AiSessionStore::saveSession("s", J{{"title", "second"}, {"text", QString(300000, 'x')}});

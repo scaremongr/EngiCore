@@ -2,6 +2,7 @@
 
 #include "AiDomainGuide.h"
 #include "AiDwgEngine.h"
+#include "AiToolCancellation.h"
 #include "engineering/AiIfcGeometryProvider.h"
 #include "engineering/AiIfcModelIndex.h"
 #include "engineering/AiIfcStepFile.h"
@@ -1830,6 +1831,13 @@ void addAxesAcross(const SliceModelContext &ctx, const AiIfcSliceOptions &opts, 
     });
 }
 
+bool stopped(QString *errOut)
+{
+    if (!AiToolCancellation::isCancelled()) return false;
+    if (errOut) *errOut = QStringLiteral("Нарезка IFC остановлена пользователем.");
+    return true;
+}
+
 bool loadSliceContext(const QString &ifcPath, SliceModelContext &ctx, QString *errOut)
 {
     ctx.index = AiIfcModelIndex::loadFromFile(ifcPath);
@@ -1860,6 +1868,18 @@ bool loadSliceContext(const QString &ifcPath, SliceModelContext &ctx, QString *e
             g->worldBounds.max.y - g->worldBounds.min.y < 1e-4 &&
             g->worldBounds.max.z - g->worldBounds.min.z < 1e-4) {
             continue;
+        }
+
+        // No building or site is larger than a million kilometres; NaN fails the comparison too.
+        const AiAabb3d &box = g->worldBounds;
+        const double far1 = 1e9;
+        if (!(std::abs(box.min.x) < far1 && std::abs(box.min.y) < far1 && std::abs(box.min.z) < far1 &&
+              std::abs(box.max.x) < far1 && std::abs(box.max.y) < far1 && std::abs(box.max.z) < far1)) {
+            if (errOut) {
+                *errOut = QStringLiteral("Файл IFC повреждён: у элемента #%1 «%2» (%3) недопустимые координаты или размеры. Виды не построены.")
+                              .arg(el.address.stepId).arg(el.name, el.ifcClass);
+            }
+            return false;
         }
 
         SlicedGeomItem it;
@@ -1894,7 +1914,7 @@ bool loadSliceContext(const QString &ifcPath, SliceModelContext &ctx, QString *e
 
     if (!hasBounds || ctx.items.isEmpty()) {
         if (errOut) {
-            *errOut = QStringLiteral("В IFC-модели отсутствуют элементы с 3D-геометрией для 2D-нарезки.");
+            *errOut = QStringLiteral("В IFC-модели нет элементов с читаемой 3D-геометрией: её нет или она повреждена. Виды не построены.");
         }
         return false;
     }
@@ -1961,6 +1981,7 @@ bool buildTopProjectionScene(const SliceModelContext &ctx,
     QSet<QSegKey2d> topVisSeen;
 
     for (const SlicedGeomItem &it : ctx.items) {
+        if (stopped(errOut)) return false;
         if (!isDrawable(it)) continue;
         if (it.maxXMm - it.minXMm < minSpanMm && it.maxYMm - it.minYMm < minSpanMm) continue;
         const AiSolid::Faces faces = facesOf(*it.geom);
@@ -2053,6 +2074,7 @@ bool buildPlanSliceScene(const SliceModelContext &ctx,
     });
 
     for (const SlicedGeomItem *itp : order) {
+        if (stopped(errOut)) return false;
         const SlicedGeomItem &it = *itp;
         const QString &cls = it.indexElem->ifcClass;
 
@@ -2278,6 +2300,7 @@ bool buildSectionSliceScene(const SliceModelContext &ctx,
             cutCoordMm = alongX ? 0.5 * (ctx.wallsMm.minY + ctx.wallsMm.maxY) : 0.5 * (ctx.wallsMm.minX + ctx.wallsMm.maxX);
         }
         for (const SlicedGeomItem &it : ctx.items) {
+            if (stopped(errOut)) return false;
             if (it.indexElem->ifcClass.startsWith(QLatin1String("IFCSTAIR"))) {
                 cutCoordMm = alongX ? ((it.minYMm + it.maxYMm) * 0.5) : ((it.minXMm + it.maxXMm) * 0.5);
                 break;
@@ -2317,6 +2340,7 @@ bool buildSectionSliceScene(const SliceModelContext &ctx,
     int seq = 0;
     int mechHatchPartIdx = 0;
     for (const SlicedGeomItem &it : ctx.items) {
+        if (stopped(errOut)) return false;
         if (!isDrawable(it)) continue;
         const QString &cls = it.indexElem->ifcClass;
         const double itemUMin = alongX ? it.minXMm : it.minYMm;
@@ -2485,6 +2509,7 @@ bool buildFacadeSliceScene(const SliceModelContext &ctx,
 
     int seq = 0;
     for (const SlicedGeomItem &it : ctx.items) {
+        if (stopped(errOut)) return false;
         if (!isDrawable(it)) continue;
         const QString &cls = it.indexElem->ifcClass;
         const double itemUMin = alongX
