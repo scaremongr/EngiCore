@@ -11,8 +11,9 @@
 | STEP и 3D | [STEP_3D.md](STEP_3D.md) | `tst_AuditStep.cpp` | 37 |
 | Работа с разными моделями | [MODELS.md](MODELS.md) | `tst_AuditModels.cpp` | 31 |
 | Публичные DWG/DXF | [DWG_CORPUS.md](DWG_CORPUS.md) | `tests/independent/corpus/run_corpus.py` | 16 дефектов без QTest |
+| PDF | [PDF.md](PDF.md) | `tst_AuditPdf.cpp` | 31 |
 
-Тесты лежат в `tests/independent/engines`, запуск в Linux или WSL: `run_audit.sh <Calc|Excel|Ifc|Step|Models>`. Нужна готовая
+Тесты лежат в `tests/independent/engines`, запуск в Linux или WSL: `run_audit.sh <Calc|Excel|Ifc|Step|Models|Pdf>`. Нужна готовая
 сборка AiCore, её каталог задаёт `AUDIT_HOME` (внутри `src` и `build`). Тесты падают намеренно и не включены в общий
 `CMakeLists.txt`. При исправлении дефекта соответствующий тест переносится в основной набор.
 
