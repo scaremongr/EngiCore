@@ -270,7 +270,7 @@ namespace AiDwgCore.Builder
                 var schemPaperTables = new List<JObject>();
                 createdModelEntities += SchematicGenerator.Generate(
                     doc, doc.ModelSpace, schemObj, req["scale"] != null ? modelScale : 1.0,
-                    !string.IsNullOrEmpty(firstSheetName) ? schemPaperTables : null).Count;
+                    !string.IsNullOrEmpty(firstSheetName) ? schemPaperTables : null, builderWarnings).Count;
                 foreach (var st in schemPaperTables)
                 {
                     st["layout"] = firstSheetName;
@@ -478,7 +478,7 @@ namespace AiDwgCore.Builder
                 {
                     string mType = (mSpec.Value<string>("macro") ?? mSpec.Value<string>("type") ?? "").Trim().ToLowerInvariant();
                     var targetBlk = ResolveTargetBlock(doc, mSpec.Value<string>("layout"));
-                    createdModelEntities += ExecuteMacro(doc, targetBlk, mType, mSpec, modelScale, roomsSummary);
+                    createdModelEntities += ExecuteMacro(doc, targetBlk, mType, mSpec, modelScale, roomsSummary, builderWarnings);
                 }
             }
 
@@ -858,7 +858,8 @@ namespace AiDwgCore.Builder
             string mType,
             JObject mSpec,
             double modelScale,
-            JArray roomsSummary = null)
+            JArray roomsSummary = null,
+            IList<string> warnings = null)
         {
             switch (mType)
             {
@@ -875,7 +876,7 @@ namespace AiDwgCore.Builder
                 case "plan":
                     return PlanElementsGenerator.Generate(doc, targetBlk, mSpec, modelScale, roomsSummary).Count;
                 case "schematic":
-                    return SchematicGenerator.Generate(doc, targetBlk, mSpec, 1.0).Count;
+                    return SchematicGenerator.Generate(doc, targetBlk, mSpec, 1.0, null, warnings).Count;
                 case "profile":
                     return ProfileGenerator.Generate(doc, targetBlk, mSpec).Count;
                 case "axonometric":

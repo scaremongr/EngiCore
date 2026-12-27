@@ -596,7 +596,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"spds_grid", propObject("Optional SPDS coordination grid: {origin:[x,y], x_spacings:[6000,6000], y_spacings:[6000,4500], both_sides?, include_dimensions?}.")},
             {"equipment_view", propObject("ESKD cabinet/equipment view (front/side/top, plinth, DIN, dims, spec): {name, width, depth, height, plinth_height?, ip_rating?, include_side_view?, include_top_view?, compartments?:[{label,type,qty}], build_spec_table?}.")},
             {"plan_elements", propObject("Floor plan: {walls:[{from,to,thickness,material}], openings:[{type,wall,offset,width,swing?,mark?}], columns:[{pos,size}], stairs:[{origin,width,treads,flights,mark?}], rooms:[{num,name,rect,category?}], build_explication?:true}.")},
-            {"schematic", propObject("GOST 2.702/21.613 schematic: {title?, nodes:[{id,symbol,label,params?,pos?}], buses:[{id,start,end,label?}], connections:[{from,to,label?}], groups?:[{node_id,group,cable,length_m,power_kw,cos_phi?,consumer}], build_cable_journal?}.")},
+            {"schematic", propObject("GOST 2.702/21.613 schematic: {title?, nodes:[{id,symbol,label,params?,pos?}], buses:[{id,start,end,label?}], connections:[{from,to,label?}], groups?:[{node_id,group,cable,length_m,power_kw,cos_phi?,phases?,material?,current_a?,delta_u_pct?,consumer}], calc_profile?, build_cable_journal?}. Missing or unreadable group data is drawn as a dash and listed in builder_warnings.")},
             {"profile", propObject("Longitudinal profile: {network_name, pipe_diameter_mm, h_scale, v_scale, groundwater_elev?, stations:[{well,chainage_m,ground_elev,pipe_elev,soil}], crossings?:[{chainage_m,elev,label,casing_diameter_mm?}]}.")},
             {"road_corridor", propObject("GOST 21.508 road plan: {name?, centerline:[[x,y],...], curve_radius?:15000, lanes?:2, lane_width?:3500, shoulder_width?:1500, sidewalk_width?:1500, slope_width?:2500, build_boq_table?:true}.")},
             {"steel_truss", propObject("GOST 21.502 steel truss: {mark?, span_mm, height_mm?, height_edge_mm?, height_ridge_mm?, arch_rise_mm?, panels?:12, bracing?:'warren_v'|'pratt'|'howe'|'x_brace', steel_grade?:'С255', build_spec_table?:true}.")},
@@ -1080,9 +1080,9 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"value", propNumber("Numeric value for mode='convert'.")},
             {"from_unit", propString("Source unit for mode='convert', e.g. 'Гкал/ч', 'МПа', 'м3/ч', 'л/с', 'мм2', 'C'.")},
             {"to_unit", propString("Target unit for mode='convert', e.g. 'кВт', 'бар', 'м вод.ст.', 'л/с', 'м2', 'K'.")},
-            {"items", propArray("Row objects for mode='table_sum': [{name, qty, unit_price?, unit_weight?, total?}].",
+            {"items", propArray("Row objects for mode='table_sum': [{name, qty, unit_price?, unit_weight?, total?}]. Unreadable cells are refused and listed in unreadable_cells.",
                                 propObjectItems(QJsonObject{{"name", itemStr()}, {"qty", itemNum()}, {"unit_price", itemNum()}, {"unit_weight", itemNum()}, {"total", itemNum()}}))},
-            {"vat_rate", propNumber("VAT percentage for mode='table_sum' (e.g. 20; default 0).")},
+            {"vat_rate", propNumber("VAT in percent for mode='table_sum' (e.g. 20, not 0.2; default 0).")},
             {"vat_included", propBool("True if prices in items already include VAT (default false).")},
             {"expected_total", propNumber("Claimed grand total to verify against computed total.")},
             {"expected_weight", propNumber("Claimed total weight to verify against computed weight.")},
@@ -1090,16 +1090,16 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"procedure", propString("Registry procedure ID for mode='registry' (or run_engineering_calc alias).")},
             {"inputs", propObject("Structured inputs object for registry procedures or notebook scripts (alternative to flat params).")},
             {"params", propObject("Named numeric parameters for mode='formula', e.g. {P_kw: 45, U_v: 380, cos_phi: 0.85}.")},
-            {"calc_profile", propString("Normative calculation profile: gost_32144_2013 | pue_legacy_380 | nec_us_480.")},
+            {"calc_profile", propString("Voltage profile: gost_29322_2014 (400/230 V) | gost_32144_2013 (380/220 V) | pue_legacy_380 (380/220 V, default of mode=formula) | nec_us_480.")},
             {"precision", propInt("Rounding decimals (default 6).")}
         }));
 
     tools.append(makeToolDef(
         "solve_engineering_notebook",
-        "Sandboxed deterministic pure-C++20 engineering calculation notebook (zero filesystem/network/Python, <=2000ms budget). Use for any non-standard mechanics, frames/beams (solve_linear(A, b) Gaussian elimination), implicit hydraulics like Colebrook-White (solve_root(fn(x)=>..., a, b) Brent/secant), tabular aggregations, assertions, and strict SI dimensional algebra [L,M,T,I,Theta,N] (e.g. 12.5_kN * 4200_mm -> .to('kN*m'); adding 10_kW + 5_MPa immediately raises a line-numbered unit error). Returns structured inputs, steps, results with SI units, assertions, and markdown_report.",
+        "Sandboxed deterministic pure-C++20 engineering calculation notebook (zero filesystem/network/Python, <=2000ms budget). Use for any non-standard mechanics, frames/beams (solve_linear(A, b) Gaussian elimination), implicit hydraulics like Colebrook-White (solve_root(fn(x)=>..., a, b) Brent; f(a) and f(b) must differ in sign), tabular aggregations, assertions, and strict SI dimensional algebra [L,M,T,I,Theta,N] (e.g. 12.5_kN * 4200_mm -> .to('kN*m'); adding 10_kW + 5_MPa immediately raises a line-numbered unit error). Returns structured inputs, steps, results with SI units, assertions, and markdown_report.",
         true, "engineering",
         QJsonObject{
-            {"script", propString("Multi-line calculation script. Supports let/const, compound assign (+=/-=/*=/=), if/else, while, for (i=0;i<n;i+=1) / for (x in arr), fn name(a,b){...}, lambda fn(x)=>expr, vectors/matrices, solve_linear(A,b), solve_root(f,a,b[,tol,max_iter]), det, transpose, matmul/A*B, dot, norm, sum/mean/min/max, unit literals (mm,m,N,kN,Pa,kPa,MPa,GPa,W,kW,V,A,Ohm,kg,s,h,m2,m3,m3_h,deg,rad...), to(x,'kN*m')/x.to('kN*m'), input/step/output/assert.")},
+            {"script", propString("Multi-line calculation script. Supports let/const, compound assign (+=/-=/*=/=), if/else, while, for (i=0;i<n;i+=1) / for (x in arr), fn name(a,b){...}, lambda fn(x)=>expr, vectors/matrices, solve_linear(A,b), solve_root(f,a,b[,tol,max_iter]), det, transpose, matmul/A*B, dot, norm, sum/mean/min/max, ln/log10/log(x,base), unit literals (mm,m,N,kN,Pa,kPa,MPa,GPa,W,kW,V,A,Ohm,kg,s,h,m2,m3,m3_h,deg,rad...), to(x,'kN*m')/x.to('kN*m'), kelvin(t)/celsius(T), round/ceil/floor(x,'unit'), input/step/output/assert.")},
             {"code", propString("Alias of 'script'.")},
             {"inputs", propObject("Optional pre-populated variables (numbers, arrays, strings, or {value, unit} objects).")},
             {"max_time_ms", propInt("Optional wall-clock timeout in ms (50..2000, default 2000).")},
@@ -1113,7 +1113,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
         QJsonObject{
             {"action", propString("Action: 'execute' (default) or 'list_procedures'.")},
             {"procedure", propString("Procedure ID or alias: heat_loss_radiators (heat_loss, radiator_sizing), electrical_groups_load_drop (eom_groups), short_circuit_phase_zero (short_circuit, ik1), hydraulic_pipe_sizing (pipe_sizing, hvac_pipe_sizing), duct_aerodynamics_sizing (duct_sizing, hvac_duct_sizing), preliminary_structural_sizing (beam_sizing, rafter_sizing, foundation_sizing), three_phase_current, single_phase_current, voltage_drop, pipe_flow.")},
-            {"calc_profile", propString("Normative profile: 'gost_32144_2013' (default) | 'pue_legacy_380' | 'nec_us_480'.")},
+            {"calc_profile", propString("Voltage profile: 'gost_29322_2014' (400/230 V, default) | 'gost_32144_2013' (380/220 V) | 'pue_legacy_380' (380/220 V) | 'nec_us_480'.")},
             {"inputs", propObject("Procedure input parameters matching procedure meta (required_inputs / optional_inputs).")},
             {"input_sources", propObject("Optional source provenance map per input key, e.g. {L_m: 'model_extracted'}.") }
         }));

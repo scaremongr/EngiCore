@@ -371,8 +371,13 @@ void AuditCalc::defect_defaultRoundingDestroysSmallValues()
 // Within one tool the same text must have one meaning.
 void AuditCalc::defect_logMeansDifferentThingsInTwoModes()
 {
-    const double e = body(calc(J{{"mode", "expression"}, {"expression", "log(100)"}})).value("value").toDouble();
-    const double n = val(nb("output('x',log(100))"));
+    // The meaning must be the same in both modes; refusing the ambiguous name in both is the same meaning too.
+    const J r = calc(J{{"mode", "expression"}, {"expression", "log(100)"}});
+    const J s = nb("output('x',log(100))");
+    QCOMPARE(okOf(r), okOf(s));
+    if (!okOf(r)) return;
+    const double e = body(r).value("value").toDouble();
+    const double n = val(s);
     QVERIFY2(near(e, n, 1e-6), qPrintable(QStringLiteral("log(100): expression %1, notebook %2").arg(e).arg(n)));
 }
 // 10*100 = 1000; 1234.50+10 = 1244.50; 100+20% = 120. A cell that cannot be read must be reported.
@@ -835,7 +840,8 @@ void AuditCalc::correct_pipeHydraulicsAgainstColebrookAndPoiseuille()
     NEAR(r.outputs.value("unit_head_loss_pa_m"), colebrook(re, 0.2 / 35.9) / d * 999.1 * v * v / 2, 0.05);
     // laminar: dp/L = 128 mu Q/(pi d^4)
     r = reg("hydraulic_pipe_sizing", J{{"Q_ls", 0.01}, {"L_m", 10}, {"system_kind", "cold_water"}, {"fixed_dn_mm", 15}});
-    NEAR(r.outputs.value("unit_head_loss_pa_m"), 128 * 999.1 * 1.139e-6 * 1e-5 / (PI * std::pow(0.016, 4)), 2e-3);
+    // GOST 3262-75, ordinary DN15 pipe: 21.3x2.8 mm, bore 15.7 mm (the first version of this test took 16 mm from the engine)
+    NEAR(r.outputs.value("unit_head_loss_pa_m"), 128 * 999.1 * 1.139e-6 * 1e-5 / (PI * std::pow(0.0157, 4)), 2e-3);
     // heating: G = Q/(c dT): 10 kW, 20 K, 70 C -> 0.1194 kg/s -> 0.1221 l/s
     r = reg("hydraulic_pipe_sizing", J{{"Q_kw", 10}, {"delta_t_k", 20}, {"L_m", 10}});
     NEAR(r.outputs.value("flow_ls"), 10 / (4.19 * 20) / 977.8 * 1000, 5e-3);

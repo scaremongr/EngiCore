@@ -66,6 +66,7 @@ const UnitDef *findDefByCanonical(const QString &id)
         {"oz_troy", AiUnitDimension::Mass, 0.0311034768, 0.0, false},
 
         // Power (base: W)
+        {"mW", AiUnitDimension::Power, 1e-3, 0.0, false},
         {"W", AiUnitDimension::Power, 1.0, 0.0, false},
         {"kW", AiUnitDimension::Power, 1e3, 0.0, false},
         {"MW", AiUnitDimension::Power, 1e6, 0.0, false},
@@ -107,9 +108,12 @@ const UnitDef *findDefByCanonical(const QString &id)
         {"delta_R", AiUnitDimension::TemperatureDelta, 5.0 / 9.0, 0.0, false},
 
         // Pressure (base: Pa)
+        {"mPa", AiUnitDimension::Pressure, 1e-3, 0.0, false},
         {"Pa", AiUnitDimension::Pressure, 1.0, 0.0, false},
         {"kPa", AiUnitDimension::Pressure, 1e3, 0.0, false},
         {"MPa", AiUnitDimension::Pressure, 1e6, 0.0, false},
+        {"GPa", AiUnitDimension::Pressure, 1e9, 0.0, false},
+        {"mbar", AiUnitDimension::Pressure, 1e2, 0.0, false},
         {"bar", AiUnitDimension::Pressure, 1e5, 0.0, false},
         {"atm", AiUnitDimension::Pressure, 101325.0, 0.0, false},
         {"at", AiUnitDimension::Pressure, 98066.5, 0.0, false},
@@ -121,6 +125,7 @@ const UnitDef *findDefByCanonical(const QString &id)
         {"psi", AiUnitDimension::Pressure, 6894.757293168361, 0.0, false},
 
         // Force (base: N)
+        {"mN", AiUnitDimension::Force, 1e-3, 0.0, false},
         {"N", AiUnitDimension::Force, 1.0, 0.0, false},
         {"kN", AiUnitDimension::Force, 1e3, 0.0, false},
         {"MN", AiUnitDimension::Force, 1e6, 0.0, false},
@@ -136,9 +141,11 @@ const UnitDef *findDefByCanonical(const QString &id)
         {"fpm", AiUnitDimension::Velocity, 0.3048 / 60.0, 0.0, false},
 
         // Energy (base: J)
+        {"mJ", AiUnitDimension::Energy, 1e-3, 0.0, false},
         {"J", AiUnitDimension::Energy, 1.0, 0.0, false},
         {"kJ", AiUnitDimension::Energy, 1e3, 0.0, false},
         {"MJ", AiUnitDimension::Energy, 1e6, 0.0, false},
+        {"mWh", AiUnitDimension::Energy, 3.6, 0.0, false},
         {"Wh", AiUnitDimension::Energy, 3600.0, 0.0, false},
         {"kWh", AiUnitDimension::Energy, 3.6e6, 0.0, false},
         {"MWh", AiUnitDimension::Energy, 3.6e9, 0.0, false},
@@ -162,9 +169,10 @@ const UnitDef *findDefByCanonical(const QString &id)
     return nullptr;
 }
 
-QString normalizeKey(QString s)
+QString normalizeKey(QString s, bool keepCase = false)
 {
-    s = s.trimmed().toLower();
+    s = s.trimmed();
+    if (!keepCase) s = s.toLower();
     s.replace(QStringLiteral("²"), QStringLiteral("2"));
     s.replace(QStringLiteral("³"), QStringLiteral("3"));
     s.replace(QStringLiteral("·"), QStringLiteral("*"));
@@ -174,6 +182,40 @@ QString normalizeKey(QString s)
     s.remove(QChar(' '));
     s.remove(QChar('.'));
     return s;
+}
+
+struct PrefixPair
+{
+    const char *milli;
+    const char *mega;
+};
+
+// Units whose spelling differs only by the case of the prefix, m = 1e-3 and M = 1e6 (SI Brochure, table 7).
+const PrefixPair *prefixPairFor(const QString &lowerKey)
+{
+    static const PrefixPair kPairs[] = {{"mW", "MW"}, {"mPa", "MPa"}, {"mN", "MN"}, {"mJ", "MJ"}, {"mWh", "MWh"}, {"mg", "ton_metric"}};
+    static const QHash<QString, int> kKeys = {
+        {QStringLiteral("mw"), 0}, {QStringLiteral("мвт"), 0}, {QStringLiteral("mpa"), 1}, {QStringLiteral("мпа"), 1},
+        {QStringLiteral("mn"), 2}, {QStringLiteral("мн"), 2}, {QStringLiteral("mj"), 3}, {QStringLiteral("мдж"), 3},
+        {QStringLiteral("mwh"), 4}, {QStringLiteral("мвт*ч"), 4}, {QStringLiteral("мвтч"), 4}, {QStringLiteral("mg"), 5}, {QStringLiteral("мг"), 5}};
+    const auto it = kKeys.constFind(lowerKey);
+    return it == kKeys.constEnd() ? nullptr : &kPairs[it.value()];
+}
+
+// Canonical id decided by the letter case: "mW" and "MW" are read as written. An all-lower-case "mw" or "mpa" is a careless
+// spelling: mega by engineering habit, a question in the strict profile. "mg" is always the milligram.
+QString resolvePrefixCase(const QString &rawUnit, AiUnitProfile profile, QStringList *candidates)
+{
+    const QString lower = normalizeKey(rawUnit);
+    const PrefixPair *pair = prefixPairFor(lower);
+    if (!pair) return {};
+    const QString exact = normalizeKey(rawUnit, true);
+    const QString milli = QString::fromLatin1(pair->milli);
+    const QString mega = QString::fromLatin1(pair->mega);
+    if (exact.at(0).isUpper()) return exact == exact.toUpper() && milli == QLatin1String("mg") ? milli : mega;
+    if (exact != lower || milli == QLatin1String("mg")) return milli;
+    if (profile == AiUnitProfile::StrictUnambiguous) *candidates = {milli, mega};
+    return mega;
 }
 
 QString resolveAliasCanonical(const QString &key)
@@ -392,6 +434,10 @@ QString resolveAliasCanonical(const QString &key)
         {QStringLiteral("kpa"), QStringLiteral("kPa")},
         {QStringLiteral("мпа"), QStringLiteral("MPa")},
         {QStringLiteral("mpa"), QStringLiteral("MPa")},
+        {QStringLiteral("гпа"), QStringLiteral("GPa")},
+        {QStringLiteral("gpa"), QStringLiteral("GPa")},
+        {QStringLiteral("мбар"), QStringLiteral("mbar")},
+        {QStringLiteral("mbar"), QStringLiteral("mbar")},
         {QStringLiteral("бар"), QStringLiteral("bar")},
         {QStringLiteral("bar"), QStringLiteral("bar")},
         {QStringLiteral("атм"), QStringLiteral("atm")},
@@ -641,7 +687,8 @@ AiUnitResolution AiUnitCatalog::resolve(const QString &rawUnit, AiUnitProfile pr
     }
 
     QString defaultCanon;
-    const QStringList candidates = ambiguousCandidatesFor(key, profile, &defaultCanon);
+    QStringList candidates = ambiguousCandidatesFor(key, profile, &defaultCanon);
+    const QString prefixCanon = resolvePrefixCase(rawUnit, profile, &candidates);
     if (!candidates.isEmpty()) {
         if (profile == AiUnitProfile::StrictUnambiguous) {
             res.ambiguous = true;
@@ -664,7 +711,7 @@ AiUnitResolution AiUnitCatalog::resolve(const QString &rawUnit, AiUnitProfile pr
         }
     }
 
-    const QString canon = resolveAliasCanonical(key);
+    const QString canon = prefixCanon.isEmpty() ? resolveAliasCanonical(key) : prefixCanon;
     const UnitDef *def = canon.isEmpty() ? nullptr : findDefByCanonical(canon);
     if (!def) {
         res.error = QStringLiteral("Неизвестная единица измерения: '%1'.").arg(rawUnit.trimmed());
@@ -810,33 +857,35 @@ AiUnitResolution AiUnitCatalog::resolveIfcUnit(const QString &ifcUnitName,
                                                const QString &prefix,
                                                AiUnitProfile profile)
 {
-    const QString u = ifcUnitName.trimmed().toUpper();
-    const QString p = prefix.trimmed().toUpper();
-    if (u == QLatin1String("METRE")) {
-        if (p == QLatin1String("MILLI")) return resolve(QStringLiteral("mm"), profile);
-        if (p == QLatin1String("CENTI")) return resolve(QStringLiteral("cm"), profile);
-        if (p == QLatin1String("KILO")) return resolve(QStringLiteral("km"), profile);
-        return resolve(QStringLiteral("m"), profile);
+    const auto enumValue = [](QString s) { return s.remove(QLatin1Char('.')).trimmed().toUpper(); };
+    const QString u = enumValue(ifcUnitName);
+    const QString p = enumValue(prefix);
+
+    struct SiName { const char *name; const char *symbol; int power; };
+    static const SiName kNames[] = {{"METRE", "m", 1}, {"SQUARE_METRE", "m2", 2}, {"CUBIC_METRE", "m3", 3}, {"GRAM", "g", 1}, {"WATT", "W", 1},
+                                    {"PASCAL", "Pa", 1}, {"NEWTON", "N", 1}, {"JOULE", "J", 1}, {"KELVIN", "K", 1}, {"DEGREE_CELSIUS", "degC", 1}};
+    struct SiPrefix { const char *name; const char *symbol; double factor; };
+    static const SiPrefix kPrefixes[] = {{"MILLI", "m", 1e-3}, {"CENTI", "c", 1e-2}, {"DECI", "d", 1e-1}, {"KILO", "k", 1e3}, {"MEGA", "M", 1e6}, {"GIGA", "G", 1e9}};
+
+    for (const SiName &unit : kNames) {
+        if (u != QLatin1String(unit.name)) continue;
+        AiUnitResolution base = resolve(QLatin1String(unit.symbol), profile);
+        if (p.isEmpty()) return base;
+        for (const SiPrefix &known : kPrefixes) {
+            if (p != QLatin1String(known.name) || base.isAffineTemperature) continue;
+            // The prefix belongs to the metre, so MILLI SQUARE_METRE is mm2.
+            AiUnitResolution scaled = resolve(QLatin1String(known.symbol) + QLatin1String(unit.symbol), profile);
+            const double expected = base.toBaseScale * std::pow(known.factor, unit.power);
+            if (scaled.ok && scaled.dimension == base.dimension && std::abs(scaled.toBaseScale - expected) <= 1e-9 * expected) return scaled;
+        }
+        AiUnitResolution unsupported;
+        unsupported.error = QStringLiteral("Единица IFC '%1' с приставкой '%2' не поддерживается.").arg(u, p);
+        return unsupported;
     }
-    if (u == QLatin1String("SQUARE_METRE")) {
-        if (p == QLatin1String("MILLI")) return resolve(QStringLiteral("mm2"), profile);
-        return resolve(QStringLiteral("m2"), profile);
-    }
-    if (u == QLatin1String("CUBIC_METRE")) {
-        if (p == QLatin1String("MILLI")) return resolve(QStringLiteral("mm3"), profile);
-        return resolve(QStringLiteral("m3"), profile);
-    }
-    if (u == QLatin1String("KELVIN")) return resolve(QStringLiteral("K"), profile);
-    if (u == QLatin1String("DEGREE_CELSIUS")) return resolve(QStringLiteral("degC"), profile);
-    if (u == QLatin1String("WATT")) {
-        if (p == QLatin1String("KILO")) return resolve(QStringLiteral("kW"), profile);
-        if (p == QLatin1String("MEGA")) return resolve(QStringLiteral("MW"), profile);
-        return resolve(QStringLiteral("W"), profile);
-    }
-    if (u == QLatin1String("PASCAL")) {
-        if (p == QLatin1String("KILO")) return resolve(QStringLiteral("kPa"), profile);
-        if (p == QLatin1String("MEGA")) return resolve(QStringLiteral("MPa"), profile);
-        return resolve(QStringLiteral("Pa"), profile);
+    if (!p.isEmpty()) {
+        AiUnitResolution unsupported;
+        unsupported.error = QStringLiteral("Единица IFC '%1' с приставкой '%2' не поддерживается.").arg(u, p);
+        return unsupported;
     }
     return resolve(ifcUnitName, profile);
 }
@@ -848,15 +897,15 @@ QStringList AiUnitCatalog::canonicalIdsForDimension(AiUnitDimension dim)
     case AiUnitDimension::Area: return {"mm2", "cm2", "m2", "sotka", "ha", "km2", "sq_in", "sq_ft", "sq_yd", "acre"};
     case AiUnitDimension::Volume: return {"mm3", "cm3", "dm3", "l", "m3", "cu_in", "cu_ft", "gal_us", "gal_uk"};
     case AiUnitDimension::Mass: return {"mg", "g", "kg", "centner", "ton_metric", "ton_short", "ton_long", "lb", "oz_avdp", "oz_troy"};
-    case AiUnitDimension::Power: return {"W", "kW", "MW", "kcal_h", "gcal_h", "hp_metric", "hp_mech", "hp_elec", "ton_refrig", "btu_h"};
+    case AiUnitDimension::Power: return {"mW", "W", "kW", "MW", "kcal_h", "gcal_h", "hp_metric", "hp_mech", "hp_elec", "ton_refrig", "btu_h"};
     case AiUnitDimension::FlowVolumetric: return {"m3_s", "m3_h", "m3_d", "l_s", "l_min", "l_h", "cfm", "gpm_us", "gpm_uk"};
     case AiUnitDimension::FlowMass: return {"kg_s", "kg_h", "t_h", "lb_h"};
     case AiUnitDimension::TemperatureAbs: return {"K", "degC", "degF", "degR"};
     case AiUnitDimension::TemperatureDelta: return {"delta_K", "delta_C", "delta_F", "delta_R"};
-    case AiUnitDimension::Pressure: return {"Pa", "kPa", "MPa", "bar", "atm", "at", "kgf_cm2", "kgf_m2", "mmH2O", "mH2O", "mmHg", "psi"};
-    case AiUnitDimension::Force: return {"N", "kN", "MN", "kgf", "tf", "lbf"};
+    case AiUnitDimension::Pressure: return {"mPa", "Pa", "kPa", "MPa", "GPa", "mbar", "bar", "atm", "at", "kgf_cm2", "kgf_m2", "mmH2O", "mH2O", "mmHg", "psi"};
+    case AiUnitDimension::Force: return {"mN", "N", "kN", "MN", "kgf", "tf", "lbf"};
     case AiUnitDimension::Velocity: return {"m_s", "km_h", "mm_s", "ft_s", "fpm"};
-    case AiUnitDimension::Energy: return {"J", "kJ", "MJ", "Wh", "kWh", "MWh", "kcal", "Gcal", "btu"};
+    case AiUnitDimension::Energy: return {"mJ", "J", "kJ", "MJ", "mWh", "Wh", "kWh", "MWh", "kcal", "Gcal", "btu"};
     case AiUnitDimension::PowerDensity: return {"W_m2", "kW_m2", "btu_h_ft2"};
     case AiUnitDimension::ThermalConductivity: return {"W_mK", "btu_h_ft_F"};
     default: return {};

@@ -58,6 +58,7 @@ HEADERS += \
     $$PWD/documents/AiWordTemplateGenerator.h \
     $$PWD/documents/AiWordVisualPreviewEngine.h \
     $$PWD/engineering/AiBcfIssueExporter.h \
+    $$PWD/engineering/AiCalcInputReader.h \
     $$PWD/engineering/AiCalcRegistry.h \
     $$PWD/engineering/AiEngineeringSolver.h \
     $$PWD/engineering/AiCrossSourceLinker.h \
@@ -177,6 +178,7 @@ SOURCES += \
     $$PWD/documents/AiWordTemplateGenerator.cpp \
     $$PWD/documents/AiWordVisualPreviewEngine.cpp \
     $$PWD/engineering/AiBcfIssueExporter.cpp \
+    $$PWD/engineering/AiCalcInputReader.cpp \
     $$PWD/engineering/AiCalcRegistry.cpp \
     $$PWD/engineering/AiEngineeringSolver.cpp \
     $$PWD/engineering/AiCrossSourceLinker.cpp \

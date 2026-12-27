@@ -164,6 +164,16 @@ void tst_AiIntl::testInt01UnitCatalogParityAmbiguityTemperaturesAndFractionalFee
     QVERIFY(qAbs(csFt.value(QStringLiteral("meters")).toDouble() - m1) < 1e-6);
     QVERIFY(qAbs(csFt.value(QStringLiteral("value")).toDouble() - 3213.1) < 1e-4);
 
+    // Prefix case: the strict profile asks, IFC prefixes are scaled or refused, never dropped.
+    QVERIFY(AiUnitCatalog::resolve(QStringLiteral("mw"), AiUnitProfile::StrictUnambiguous).ambiguous);
+    QCOMPARE(AiUnitCatalog::resolve(QStringLiteral("mPa"), AiUnitProfile::StrictUnambiguous).toBaseScale, 1e-3);
+    QCOMPARE(AiUnitCatalog::resolve(QStringLiteral("МПа"), AiUnitProfile::StrictUnambiguous).toBaseScale, 1e6);
+    QCOMPARE(AiUnitCatalog::resolveIfcUnit(QStringLiteral(".METRE."), QStringLiteral(".DECI."), AiUnitProfile::StrictUnambiguous).toBaseScale, 0.1);
+    QCOMPARE(AiUnitCatalog::resolveIfcUnit(QStringLiteral("SQUARE_METRE"), QStringLiteral("CENTI"), AiUnitProfile::StrictUnambiguous).toBaseScale, 1e-4);
+    QCOMPARE(AiUnitCatalog::resolveIfcUnit(QStringLiteral("GRAM"), QStringLiteral("KILO"), AiUnitProfile::StrictUnambiguous).toBaseScale, 1.0);
+    QVERIFY(!AiUnitCatalog::resolveIfcUnit(QStringLiteral("METRE"), QStringLiteral("MEGA"), AiUnitProfile::StrictUnambiguous).ok);
+    QVERIFY(!AiUnitCatalog::resolveIfcUnit(QStringLiteral("METRE"), QStringLiteral("MICRO"), AiUnitProfile::StrictUnambiguous).ok);
+
     // 5. AiEngineeringTools::engineeringCalc integrates strict clarification & architectural_length
     const QJsonObject strictTool = AiEngineeringTools::engineeringCalc(QJsonObject{
         {QStringLiteral("mode"), QStringLiteral("convert")},

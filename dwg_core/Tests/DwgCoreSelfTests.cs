@@ -90,6 +90,10 @@ namespace AiDwgCore.Tests
             passed.Add("cad12_layout_density_orientations_and_overlaps");
             RenderParityTests.CheckPngSvgPdfParity(dir, Assert);
             passed.Add("cad13_render_parity_png_svg_pdf");
+            FeederCalculatorTests.CheckCableMarks(Assert);
+            FeederCalculatorTests.CheckFeederRows(Assert);
+            FeederCalculatorTests.CheckFeederTableDrawing(dir, Assert);
+            passed.Add("eom_feeder_table_calculation");
             Cad14BoqLoopTests.CheckBoqCritiqueLoop(dir, Assert);
             passed.Add("cad14_boq_generation_and_critique_loop");
             Cad3DBoundaryTests.CheckBoundaryMatrix(dir, Assert);
@@ -4039,7 +4043,11 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                 var pGost = AiDwgCore.Core.EngineeringCalcProfile.Resolve(null);
                 var pPue = AiDwgCore.Core.EngineeringCalcProfile.Resolve("pue_legacy_380");
                 var pNec = AiDwgCore.Core.EngineeringCalcProfile.Resolve("nec_us_480");
-                Assert(pGost.Id == "gost_32144_2013" && Math.Abs(pGost.ThreePhaseVoltageV - 400.0) < 1e-6 && Math.Abs(pGost.SinglePhaseVoltageV - 230.0) < 1e-6,
+                var pQuality = AiDwgCore.Core.EngineeringCalcProfile.Resolve("gost_32144_2013");
+                // ГОСТ 32144-2013, п. 4.2.2: 220/380 В; 230/400 В задаёт ГОСТ 29322-2014.
+                Assert(Math.Abs(pQuality.ThreePhaseVoltageV - 380.0) < 1e-6 && Math.Abs(pQuality.SinglePhaseVoltageV - 220.0) < 1e-6,
+                    $"ENG05 GOST 32144 profile mismatch: {pQuality.ThreePhaseVoltageV}/{pQuality.SinglePhaseVoltageV}");
+                Assert(pGost.Id == "gost_29322_2014" && Math.Abs(pGost.ThreePhaseVoltageV - 400.0) < 1e-6 && Math.Abs(pGost.SinglePhaseVoltageV - 230.0) < 1e-6,
                     $"ENG05 GOST profile mismatch: {pGost.ThreePhaseVoltageV}/{pGost.SinglePhaseVoltageV}");
                 Assert(pPue.Id == "pue_legacy_380" && Math.Abs(pPue.ThreePhaseVoltageV - 380.0) < 1e-6 && Math.Abs(pPue.SinglePhaseVoltageV - 220.0) < 1e-6,
                     $"ENG05 PUE profile mismatch: {pPue.ThreePhaseVoltageV}/{pPue.SinglePhaseVoltageV}");
@@ -4075,7 +4083,7 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                     ["power_kw"] = 15.0,
                     ["reserve_factor"] = 1.0,
                     ["conductor"] = "Cu",
-                    ["calc_profile"] = "gost_32144_2013"
+                    ["calc_profile"] = "gost_29322_2014"
                 });
                 var mepPue = AiDwgCore.Spatial.MepNetworkAnalyzer.AnalyzeMepNetwork(new JObject
                 {
@@ -4089,7 +4097,7 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                 });
                 Assert(mepGost.Value<int>("branches_count") == 1 && mepPue.Value<int>("branches_count") == 1,
                     $"ENG05 expected 1 branch: gost={mepGost}, pue={mepPue}");
-                Assert(mepGost.Value<string>("calc_profile") == "gost_32144_2013" && Math.Abs(mepGost.Value<double>("voltage_v") - 400.0) < 1e-6,
+                Assert(mepGost.Value<string>("calc_profile") == "gost_29322_2014" && Math.Abs(mepGost.Value<double>("voltage_v") - 400.0) < 1e-6,
                     $"ENG05 GOST MepNetworkAnalyzer mismatch: {mepGost}");
                 Assert(mepPue.Value<string>("calc_profile") == "pue_legacy_380" && Math.Abs(mepPue.Value<double>("voltage_v") - 380.0) < 1e-6,
                     $"ENG05 PUE MepNetworkAnalyzer mismatch: {mepPue}");

@@ -662,7 +662,7 @@ namespace AiDwgCore.Builder
                         {
                             int beforeN = targetBlk.Entities.Count;
                             addedCount += DwgBuilder.ExecuteMacro(
-                                doc, targetBlk, opObj.Value<string>("macro").Trim().ToLowerInvariant(), opObj, defaultScale);
+                                doc, targetBlk, opObj.Value<string>("macro").Trim().ToLowerInvariant(), opObj, defaultScale, null, builderWarnings);
                             for (int mi = beforeN; mi < targetBlk.Entities.Count; mi++)
                                 TrackAdded(targetBlk.Entities[mi]);
                         }

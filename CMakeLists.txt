@@ -90,6 +90,7 @@ set(AICORE_CORE_HEADERS
     src/core/documents/AiWordTemplateGenerator.h
     src/core/documents/AiWordVisualPreviewEngine.h
     src/core/engineering/AiBcfIssueExporter.h
+    src/core/engineering/AiCalcInputReader.h
     src/core/engineering/AiCalcRegistry.h
     src/core/engineering/AiEngineeringSolver.h
     src/core/engineering/AiCrossSourceLinker.h
@@ -210,6 +211,7 @@ set(AICORE_CORE_SOURCES
     src/core/documents/AiWordTemplateGenerator.cpp
     src/core/documents/AiWordVisualPreviewEngine.cpp
     src/core/engineering/AiBcfIssueExporter.cpp
+    src/core/engineering/AiCalcInputReader.cpp
     src/core/engineering/AiCalcRegistry.cpp
     src/core/engineering/AiEngineeringSolver.cpp
     src/core/engineering/AiCrossSourceLinker.cpp
