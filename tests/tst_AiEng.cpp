@@ -51,6 +51,7 @@ private slots:
     void testStepReaderSaysWhatItCouldNotRead_data();
     void testStepReaderSaysWhatItCouldNotRead();
     void testStepReaderReportsEveryCutFile();
+    void testStepReaderScalesAndMirrorsMappedBodies();
     void testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects();
     void testEng02IfcModelIndexTransformsCyclesCancellationAndResourceMetrics();
     void testEng03IfcRevisionDiffRenumberingMoveDuplicatesAndDualAddresses();
@@ -5359,6 +5360,7 @@ void tst_AiEng::testStepReaderSaysWhatItCouldNotRead_data()
     QTest::newRow("curve of an unknown kind") << "cylinder" << "CIRCLE\\(" << "CLOTHOID(";
     QTest::newRow("references to nothing") << "cylinder" << "PLANE\\('',#\\d+" << "PLANE('',#999999";
     QTest::newRow("negative radius") << "sphere" << "(SPHERICAL_SURFACE\\('',#\\d+,)" << "\\1-";
+    QTest::newRow("component that is not a product") << "assembly_nested" << "(NEXT_ASSEMBLY_USAGE_OCCURRENCE\\('7','','',#5),#35" << "\\1,#15";
     QTest::newRow("sphere turned inside out") << "sphere_drilled" << "(ADVANCED_FACE\\('',\\(#\\d+\\),#\\d+,)\\.T\\." << "\\1.F.";
     QTest::newRow("contour away from its cylinder") << "cylinder" << "(CYLINDRICAL_SURFACE\\('',#\\d+,)" << "\\1 1.";
     QTest::newRow("face missing from the shell") << "box" << "(CLOSED_SHELL\\('',\\(#\\d+),#\\d+" << "\\1";
@@ -5399,6 +5401,36 @@ void tst_AiEng::testStepReaderReportsEveryCutFile()
         const StepResult r = readStep(text.left(end * i / 60));
         QVERIFY2(!r.ok || (!r.summary.complete && !r.summary.warnings.isEmpty()), qPrintable(QString::number(i)));
     }
+}
+
+// The body is placed twice through MAPPED_ITEM: twice as large, and mirrored in Z.
+void tst_AiEng::testStepReaderScalesAndMirrorsMappedBodies()
+{
+    QString text = QString::fromLatin1(stepFixture(QStringLiteral("cone_frustum.step")));
+    const StepResult plain = readStep(text.toLatin1());
+    QVERIFY(plain.ok);
+    const QRegularExpression used(QStringLiteral("(SHAPE_DEFINITION_REPRESENTATION\\(#\\d+,)#(\\d+)\\)"));
+    const QString rep = used.match(text).captured(2);
+    QVERIFY(!rep.isEmpty());
+    const QRegularExpressionMatch body = QRegularExpression(QStringLiteral("#%1\\s*=\\s*\\w+\\('[^']*',\\(#(\\d+),[^)]*\\),\\s*#(\\d+)\\)").arg(rep)).match(text);
+    QVERIFY(body.hasMatch());
+    text.replace(used, QStringLiteral("\\1#90001)"));
+    text.insert(text.lastIndexOf(QStringLiteral("ENDSEC;")),
+                 QStringLiteral("#90001=SHAPE_REPRESENTATION('',(#90010,#90011),#%1);\n#90002=REPRESENTATION_MAP(#%2,#%3);\n"
+                                "#90003=CARTESIAN_POINT('',(1000.,0.,0.));\n#90004=CARTESIAN_POINT('',(0.,0.,0.));\n"
+                                "#90005=DIRECTION('',(1.,0.,0.));\n#90006=DIRECTION('',(0.,1.,0.));\n#90007=DIRECTION('',(0.,0.,-1.));\n"
+                                "#90008=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',#90005,#90006,#90003,2.,$);\n"
+                                "#90009=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',#90005,#90006,#90004,1.,#90007);\n"
+                                "#90010=MAPPED_ITEM('',#90002,#90008);\n#90011=MAPPED_ITEM('',#90002,#90009);\n")
+                     .arg(body.captured(2), body.captured(1), rep));
+    const StepResult r = readStep(text.toLatin1());
+    QVERIFY2(r.ok && r.summary.complete, qPrintable(r.summary.warnings.join('\n')));
+    QCOMPARE(r.summary.solidsCount, 2);
+    const double volume = plain.model.totalVolumeMm3;
+    QVERIFY(volume > 0.0);
+    QVERIFY2(std::abs(r.model.totalVolumeMm3 - 9.0 * volume) <= 1e-6 * volume, qPrintable(QString::number(r.model.totalVolumeMm3 / volume)));
+    QVERIFY(std::abs(r.model.bboxMin[2] + plain.model.bboxMax[2]) < 1e-6);
+    QVERIFY(std::abs(r.model.bboxMax[2] - 2.0 * plain.model.bboxMax[2]) < 1e-6);
 }
 
 QTEST_MAIN(tst_AiEng)

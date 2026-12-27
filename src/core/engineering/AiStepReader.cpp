@@ -15,6 +15,7 @@
 #include <QStringDecoder>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <functional>
@@ -3069,6 +3070,7 @@ bool ModelReader::read(QString *errOut)
         const auto d = r.size() == 2 ? definitionOf.find(r[1]) : definitionOf.end();
         if (d == definitionOf.end()) continue;
         m_placementOf.emplace(d->second, r[0]);
+        if (!m_file.is(m_file.find(d->second), "NEXT_ASSEMBLY_USAGE_OCCURRENCE")) incomplete(QStringLiteral("В сборке есть положение без детали: часть модели потеряна."));
         positioned.insert(r[0]);
     }
     std::set<Id> relations;
@@ -3110,6 +3112,9 @@ bool ModelReader::read(QString *errOut)
         const auto a = m_file.args(*m_file.find(id));
         if (a.size() < 5) continue;
         ++m_summary.assemblyRelationsCount;
+        const Record *child = m_file.find(toRef(a[4])), *parent = m_file.find(toRef(a[3]));
+        const auto product = [&](const Record *x) { return m_file.is(x, "PRODUCT_DEFINITION") || m_file.is(x, "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS"); };
+        if (!product(child) || !product(parent)) incomplete(QStringLiteral("Вхождение в сборку ссылается не на изделие: часть модели потеряна."));
         m_children[toRef(a[3])].push_back({id, toRef(a[4])});
         components.insert(toRef(a[4]));
     }
