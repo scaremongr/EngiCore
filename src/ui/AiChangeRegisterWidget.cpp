@@ -260,6 +260,8 @@ void AiChangeRegisterWidget::buildUi()
     mIncMarkdownPreview = new QPlainTextEdit(incTab);
     mIncMarkdownPreview->setReadOnly(true);
     mIncMarkdownPreview->setMaximumHeight(140);
+    mIncMarkdownPreview->setMinimumHeight(20); // the window has to fit 540 points in height
+    mIncFindingsTable->setMinimumHeight(44);
     mIncMarkdownPreview->setPlaceholderText(tr("Компактный Markdown-отчёт для карточки документа в СЭД…"));
     incLay->addWidget(mIncMarkdownPreview, 1);
 
