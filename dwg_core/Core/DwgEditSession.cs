@@ -365,8 +365,9 @@ namespace AiDwgCore.Core
                 if (!overwriteExisting && File.Exists(fullOut))
                     throw new IOException($"Целевой файл уже существует и перезапись запрещена: {fullOut}");
                 if (overwriteExisting && File.Exists(fullOut))
-                    File.Delete(fullOut);
-                File.Move(tmpPath, fullOut);
+                    File.Replace(tmpPath, fullOut, null, ignoreMetadataErrors: true);
+                else
+                    File.Move(tmpPath, fullOut);
                 return fullOut;
             }
             finally

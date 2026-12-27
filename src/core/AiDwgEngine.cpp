@@ -6301,7 +6301,7 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
             }
         }
         in.close();
-        if (!out.commit()) {
+        if (!AiFileBoundaryPolicy::commitChecked(out)) {
             if (errOut) *errOut = QStringLiteral("Не удалось атомарно зафиксировать файл: %1 (%2)").arg(dst, out.errorString());
             return false;
         }

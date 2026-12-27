@@ -1,4 +1,5 @@
 #include "engineering/AiIfcBuilder.h"
+#include "../AiFileBoundaryPolicy.h"
 
 #include "engineering/AiIfcStepFile.h"
 #include "engineering/AiPlanOutline.h"
@@ -1851,7 +1852,7 @@ bool AiIfcBuilder::buildFromBuildingIr(const AiBuildingIr &ir,
                         .arg(out.outputPath, sf.errorString());
         return false;
     }
-    if (sf.write(payload) != payload.size() || !sf.commit()) {
+    if (sf.write(payload) != payload.size() || !AiFileBoundaryPolicy::commitChecked(sf)) {
         out.error = QStringLiteral("Ошибка записи IFC файла '%1': %2")
                         .arg(out.outputPath, sf.errorString());
         return false;

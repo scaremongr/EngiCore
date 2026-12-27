@@ -1,4 +1,5 @@
 #include "AiChangeRegisterService.h"
+#include "AiFileBoundaryPolicy.h"
 #include "contracts/AiCoreContracts.h"
 #include "AiDeliverableEngine.h"
 #include "AiEngineeringTools.h"
@@ -703,8 +704,8 @@ bool AiChangeRegisterService::exportJson(const QJsonObject &registerJson, const 
         if (errOut) *errOut = QStringLiteral("Не удалось открыть JSON для записи: %1").arg(f.errorString());
         return false;
     }
-    f.write(QJsonDocument(registerJson).toJson(QJsonDocument::Indented));
-    if (!f.commit()) {
+    const QByteArray data = QJsonDocument(registerJson).toJson(QJsonDocument::Indented);
+    if (f.write(data) != data.size() || !AiFileBoundaryPolicy::commitChecked(f)) {
         if (errOut) *errOut = QStringLiteral("Ошибка фиксации JSON-файла: %1").arg(f.errorString());
         return false;
     }

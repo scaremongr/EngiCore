@@ -1,4 +1,5 @@
 #include "AiSchedulerManager.h"
+#include "AiFileBoundaryPolicy.h"
 #include "AiPrivacyShield.h"
 #include "AiToolAccessPolicy.h"
 #include "AiHostBridge.h"
@@ -182,7 +183,7 @@ bool AiSchedulerManager::save() const
         sf.cancelWriting();
         return false;
     }
-    return sf.commit();
+    return AiFileBoundaryPolicy::commitChecked(sf);
 }
 
 int AiSchedulerManager::activeTaskCount() const

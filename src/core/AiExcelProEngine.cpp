@@ -1,4 +1,5 @@
 #include "AiExcelProEngine.h"
+#include "AiFileBoundaryPolicy.h"
 #include "documents/AiOoxmlPackage.h"
 #include "AiCadOfficeEngine.h"
 #include "AiOoxmlArchive.h"
@@ -1699,9 +1700,8 @@ QJsonObject AiExcelProEngine::buildExcelPro(const QJsonObject &rawArgs)
         rReq.overwriteDest = true;
         rReq.updateComputedCaches = true;
         AiExcelTargetedEditResult rRes;
-        if (AiExcelFormulaEvaluator::applyTargetedEdits(rReq, rRes) && rRes.ok && QFileInfo::exists(tmpRefreshed)) {
-            QFile::remove(outputPath);
-            QFile::rename(tmpRefreshed, outputPath);
+        if (AiExcelFormulaEvaluator::applyTargetedEdits(rReq, rRes) && rRes.ok && QFileInfo::exists(tmpRefreshed) &&
+            AiFileBoundaryPolicy::atomicReplaceFile(tmpRefreshed, outputPath, true)) {
             if (!rRes.afterEval.requiresExternalRecalcAddresses.isEmpty()) {
                 warnings.append(QStringLiteral("Значения этих формул посчитает только Excel при открытии файла: %1.")
                                     .arg(rRes.afterEval.requiresExternalRecalcAddresses.mid(0, 20).join(QStringLiteral(", "))));

@@ -10,6 +10,8 @@
 
 /// Defines allowed input sources, working directory, output directory, and
 /// overwrite / network-path rules for a single tool invocation.
+class QSaveFile;
+
 struct AICORE_EXPORT AiFileBoundaryContext {
     bool enforceBoundaries = false;
     bool blockNetworkPaths = false;
@@ -127,6 +129,10 @@ class AICORE_EXPORT AiFileBoundaryPolicy
 {
 public:
     /// Pure lexical check BEFORE filesystem I/O: detects UNC shares, SMB paths, device namespaces, and non-local file:// URLs.
+    /// True for a path Windows opens as something else than written: a stream (`a.txt:x`), a device (`NUL.txt`),
+    /// a name with a trailing dot or space.
+    static bool isMisleadingWindowsPath(const QString &path);
+
     static bool isNetworkOrUncPath(const QString &rawPath);
 
     /// Resolves canonical path following symlinks and NTFS junctions (via existing ancestor for new output files).
@@ -166,6 +172,13 @@ public:
                                   bool allowOverwriteExisting,
                                   QString *errOut = nullptr,
                                   bool *alreadyExistsOut = nullptr);
+
+    /// `file.commit()` that fails when the last buffered bytes did not reach the disk. QSaveFile itself
+    /// ignores that error and puts a truncated file in place of the old one.
+    static bool commitChecked(QSaveFile &file);
+
+    /// Writes the whole file or leaves the old one untouched.
+    static bool writeFileAtomic(const QString &path, const QByteArray &bytes, QString *errOut = nullptr);
 
     /// Creates a unique backup copy of an existing file inside `backupDir` (or sibling `.aicore_backups` under temp).
     static QString createBackupCopy(const QString &existingPath,

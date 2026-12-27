@@ -1,4 +1,5 @@
 #include "intl/AiStandardsPackManager.h"
+#include "../AiFileBoundaryPolicy.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -1040,7 +1041,7 @@ bool AiStandardsPackManager::writeJsonAtomic(const QString& filePath, const QJso
         }
         return false;
     }
-    if (!save.commit()) {
+    if (!AiFileBoundaryPolicy::commitChecked(save)) {
         if (errorMessage) {
             *errorMessage = QStringLiteral("Failed committing '%1': %2").arg(filePath, save.errorString());
         }

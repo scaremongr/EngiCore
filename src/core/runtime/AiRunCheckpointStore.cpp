@@ -1,4 +1,5 @@
 #include "AiRunCheckpointStore.h"
+#include "../AiFileBoundaryPolicy.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -270,7 +271,7 @@ bool AiRunCheckpointStore::saveCheckpointAtomic(const AiRunCheckpoint &checkpoin
         return false;
     }
     const QByteArray bytes = QJsonDocument(toWrite.toJson()).toJson(QJsonDocument::Indented);
-    if (file.write(bytes) != bytes.size() || !file.commit()) {
+    if (file.write(bytes) != bytes.size() || !AiFileBoundaryPolicy::commitChecked(file)) {
         if (errOut) *errOut = file.errorString();
         return false;
     }
