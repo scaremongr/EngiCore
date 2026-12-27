@@ -5055,7 +5055,7 @@ static QByteArray buildGostForm5FooterXml(const QString &code,
         "</w:tblCellMar>"
         "</w:tblPr>\n"
         "<w:tblGrid>"
-        "<w:gridCol w:w=\"397\"/><w:gridCol w:w=\"567\"/><w:gridCol w:w=\"567\"/><w:gridCol w:w=\"737\"/>"
+        "<w:gridCol w:w=\"567\"/><w:gridCol w:w=\"567\"/><w:gridCol w:w=\"567\"/><w:gridCol w:w=\"567\"/>"
         "<w:gridCol w:w=\"850\"/><w:gridCol w:w=\"567\"/>"
         "<w:gridCol w:w=\"3963\"/><w:gridCol w:w=\"850\"/><w:gridCol w:w=\"850\"/><w:gridCol w:w=\"1134\"/>"
         "</w:tblGrid>\n").arg(tblInd);
@@ -5066,10 +5066,10 @@ static QByteArray buildGostForm5FooterXml(const QString &code,
 
     // Row 1 (5mm): empty change cells | Cipher (cols 7-10, rows 1-2)
     xml += rowOpen();
-    xml += stampCellXml(397, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
-    xml += stampCellXml(737, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(850, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(6797, code, 22, true, QStringLiteral("center"), 4, QStringLiteral("restart"));
@@ -5077,10 +5077,10 @@ static QByteArray buildGostForm5FooterXml(const QString &code,
 
     // Row 2 (5mm): empty change cells | Cipher continue
     xml += rowOpen();
-    xml += stampCellXml(397, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
-    xml += stampCellXml(737, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(850, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(6797, QString(), 22, true, QStringLiteral("center"), 4, QStringLiteral("continue"));
@@ -5088,10 +5088,10 @@ static QByteArray buildGostForm5FooterXml(const QString &code,
 
     // Row 3 (5mm): Изм. | Кол.уч. | Лист | № док. | Подп. | Дата | Наименование (rows 3-8) | Стадия | Лист | Листов
     xml += rowOpen();
-    xml += stampCellXml(397, QStringLiteral("Изм."), 14, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QStringLiteral("Изм."), 14, false, QStringLiteral("center"));
     xml += stampCellXml(567, QStringLiteral("Кол.уч."), 14, false, QStringLiteral("center"));
     xml += stampCellXml(567, QStringLiteral("Лист"), 14, false, QStringLiteral("center"));
-    xml += stampCellXml(737, QStringLiteral("№ док."), 14, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QStringLiteral("№ док."), 14, false, QStringLiteral("center"));
     xml += stampCellXml(850, QStringLiteral("Подп."), 14, false, QStringLiteral("center"));
     xml += stampCellXml(567, QStringLiteral("Дата"), 14, false, QStringLiteral("center"));
     xml += stampCellXml(3963, titleBlockText, 19, true, QStringLiteral("center"), 1, QStringLiteral("restart"));
@@ -5102,8 +5102,8 @@ static QByteArray buildGostForm5FooterXml(const QString &code,
 
     // Row 4 (5mm): Разраб. | dev | sig | date | title(cont) | Stage(r4-5) | PAGE(r4-5) | NUMPAGES(r4-5)
     xml += rowOpen();
-    xml += stampCellXml(964, QStringLiteral("Разраб."), 15, false, QStringLiteral("left"), 2);
-    xml += stampCellXml(1304, developer, 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(1134, QStringLiteral("Разраб."), 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(1134, developer, 15, false, QStringLiteral("left"), 2);
     xml += stampCellXml(850, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(3963, QString(), 19, true, QStringLiteral("center"), 1, QStringLiteral("continue"));
@@ -5114,8 +5114,8 @@ static QByteArray buildGostForm5FooterXml(const QString &code,
 
     // Row 5 (5mm): Пров. | checker | sig | date | title(cont) | Stage(cont) | PAGE(cont) | NUMPAGES(cont)
     xml += rowOpen();
-    xml += stampCellXml(964, QStringLiteral("Пров."), 15, false, QStringLiteral("left"), 2);
-    xml += stampCellXml(1304, checker, 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(1134, QStringLiteral("Пров."), 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(1134, checker, 15, false, QStringLiteral("left"), 2);
     xml += stampCellXml(850, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(3963, QString(), 19, true, QStringLiteral("center"), 1, QStringLiteral("continue"));
@@ -5126,8 +5126,8 @@ static QByteArray buildGostForm5FooterXml(const QString &code,
 
     // Row 6 (5mm): ГИП | gip | sig | date | title(cont) | Organization / Logo (cols 8-10, rows 6-8)
     xml += rowOpen();
-    xml += stampCellXml(964, QStringLiteral("ГИП"), 15, false, QStringLiteral("left"), 2);
-    xml += stampCellXml(1304, gip, 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(1134, QStringLiteral("ГИП"), 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(1134, gip, 15, false, QStringLiteral("left"), 2);
     xml += stampCellXml(850, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(3963, QString(), 19, true, QStringLiteral("center"), 1, QStringLiteral("continue"));
@@ -5165,8 +5165,8 @@ static QByteArray buildGostForm5FooterXml(const QString &code,
 
     // Row 7 (5mm): Н.контр. | normControl | sig | date | title(cont) | Org(cont)
     xml += rowOpen();
-    xml += stampCellXml(964, QStringLiteral("Н.контр."), 15, false, QStringLiteral("left"), 2);
-    xml += stampCellXml(1304, normControl, 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(1134, QStringLiteral("Н.контр."), 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(1134, normControl, 15, false, QStringLiteral("left"), 2);
     xml += stampCellXml(850, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(3963, QString(), 19, true, QStringLiteral("center"), 1, QStringLiteral("continue"));
@@ -5175,8 +5175,8 @@ static QByteArray buildGostForm5FooterXml(const QString &code,
 
     // Row 8 (5mm): Утв. | approver | sig | date | title(cont) | Org(cont)
     xml += rowOpen();
-    xml += stampCellXml(964, QStringLiteral("Утв."), 15, false, QStringLiteral("left"), 2);
-    xml += stampCellXml(1304, approver, 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(1134, QStringLiteral("Утв."), 15, false, QStringLiteral("left"), 2);
+    xml += stampCellXml(1134, approver, 15, false, QStringLiteral("left"), 2);
     xml += stampCellXml(850, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(3963, QString(), 19, true, QStringLiteral("center"), 1, QStringLiteral("continue"));
@@ -5219,7 +5219,7 @@ static QByteArray buildGostForm6FooterXml(const QString &code, const PageGeom &g
         "</w:tblCellMar>"
         "</w:tblPr>\n"
         "<w:tblGrid>"
-        "<w:gridCol w:w=\"397\"/><w:gridCol w:w=\"567\"/><w:gridCol w:w=\"567\"/><w:gridCol w:w=\"737\"/>"
+        "<w:gridCol w:w=\"567\"/><w:gridCol w:w=\"567\"/><w:gridCol w:w=\"567\"/><w:gridCol w:w=\"567\"/>"
         "<w:gridCol w:w=\"850\"/><w:gridCol w:w=\"567\"/>"
         "<w:gridCol w:w=\"6230\"/><w:gridCol w:w=\"567\"/>"
         "</w:tblGrid>\n").arg(tblInd);
@@ -5230,10 +5230,10 @@ static QByteArray buildGostForm6FooterXml(const QString &code, const PageGeom &g
 
     // Row 1 (5mm): empty | Cipher (rows 1-3) | Лист
     xml += rowOpen();
-    xml += stampCellXml(397, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
-    xml += stampCellXml(737, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(850, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(6230, code, 22, true, QStringLiteral("center"), 1, QStringLiteral("restart"));
@@ -5242,10 +5242,10 @@ static QByteArray buildGostForm6FooterXml(const QString &code, const PageGeom &g
 
     // Row 2 (5mm): empty | Cipher(cont) | PAGE (rows 2-3)
     xml += rowOpen();
-    xml += stampCellXml(397, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
-    xml += stampCellXml(737, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(850, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(567, QString(), 15, false, QStringLiteral("center"));
     xml += stampCellXml(6230, QString(), 22, true, QStringLiteral("center"), 1, QStringLiteral("continue"));
@@ -5254,10 +5254,10 @@ static QByteArray buildGostForm6FooterXml(const QString &code, const PageGeom &g
 
     // Row 3 (5mm): Изм. | Кол.уч. | Лист | № док. | Подп. | Дата | Cipher(cont) | PAGE(cont)
     xml += rowOpen();
-    xml += stampCellXml(397, QStringLiteral("Изм."), 14, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QStringLiteral("Изм."), 14, false, QStringLiteral("center"));
     xml += stampCellXml(567, QStringLiteral("Кол.уч."), 14, false, QStringLiteral("center"));
     xml += stampCellXml(567, QStringLiteral("Лист"), 14, false, QStringLiteral("center"));
-    xml += stampCellXml(737, QStringLiteral("№ док."), 14, false, QStringLiteral("center"));
+    xml += stampCellXml(567, QStringLiteral("№ док."), 14, false, QStringLiteral("center"));
     xml += stampCellXml(850, QStringLiteral("Подп."), 14, false, QStringLiteral("center"));
     xml += stampCellXml(567, QStringLiteral("Дата"), 14, false, QStringLiteral("center"));
     xml += stampCellXml(6230, QString(), 22, true, QStringLiteral("center"), 1, QStringLiteral("continue"));
@@ -8599,12 +8599,13 @@ QJsonObject AiCadOfficeEngine::buildExpertiseResponseDocx(const QJsonObject &arg
 
     // Data rows (and mirror for optional XLSX export)
     QJsonArray xlsxRows;
+    QStringList unanswered, withoutRemark;
     int idx = 0;
     for (const QJsonValue &rv : remarks) {
         ++idx;
         const QJsonObject ro = rv.toObject();
-        const QString num = !ro.value("remark_num").toString().trimmed().isEmpty()
-            ? ro.value("remark_num").toString().trimmed()
+        const QString num = !ro.value("remark_num").toVariant().toString().trimmed().isEmpty()
+            ? ro.value("remark_num").toVariant().toString().trimmed()
             : (!ro.value("num").toVariant().toString().trimmed().isEmpty()
                    ? ro.value("num").toVariant().toString().trimmed()
                    : QString::number(idx));
@@ -8621,6 +8622,8 @@ QJsonObject AiCadOfficeEngine::buildExpertiseResponseDocx(const QJsonObject &arg
 
         QStringList cells = {num, sec, remText, respText, changed, exec};
         if (includeStatus) cells.append(st);
+        if (respText.isEmpty()) unanswered.append(num);
+        else if (remText.isEmpty()) withoutRemark.append(num);
 
         QJsonArray xRow;
         for (const QString &s : cells) xRow.append(s);
@@ -8685,6 +8688,14 @@ QJsonObject AiCadOfficeEngine::buildExpertiseResponseDocx(const QJsonObject &arg
         {"orientation", QStringLiteral("A4 landscape")},
         {"generated", true}
     };
+    QJsonArray notes;
+    if (!unanswered.isEmpty()) {
+        notes.append(QStringLiteral("Нет ответа на замечания: %1. Ячейка ответа в таблице пустая.").arg(unanswered.join(QStringLiteral(", "))));
+    }
+    if (!withoutRemark.isEmpty()) {
+        notes.append(QStringLiteral("Нет текста замечания для ответов: %1.").arg(withoutRemark.join(QStringLiteral(", "))));
+    }
+    if (!notes.isEmpty()) res.insert("warnings", notes);
     int emptyRemarks = 0;
     for (const QJsonValue &rv : remarks) {
         const QJsonObject ro = rv.toObject();
@@ -8717,6 +8728,9 @@ QJsonObject AiCadOfficeEngine::buildExpertiseResponseDocx(const QJsonObject &arg
         });
         if (xRes.value("ok").toBool()) {
             res.insert("xlsx_output_path", xRes.value("result").toObject().value("output_path"));
+        } else {
+            notes.append(QStringLiteral("Таблица Excel не создана: %1").arg(xRes.value("error").toString()));
+            res.insert("warnings", notes);
         }
     }
 

@@ -1304,11 +1304,11 @@ void TstAuditWord::iulChecksums()
 void TstAuditWord::expertiseWarnsAboutMissingAnswer()
 {
     const QString f = path();
-    const J r = AiCadOfficeEngine::buildExpertiseResponseDocx({{"output_path", f}, {"remarks", A{J{{"remark_num", 1}, {"remark_text", "замечание"}, {"response_text", "ответ"}}, J{{"remark_num", 2}, {"remark_text", "без ответа"}}}}});
+    const J r = AiCadOfficeEngine::buildExpertiseResponseDocx({{"output_path", f}, {"remarks", A{J{{"remark_num", 1}, {"remark_text", "замечание"}, {"response_text", "ответ"}}, J{{"remark_num", 17}, {"remark_text", "без ответа"}}}}});
     QVERIFY2(ok(r), qPrintable(text(r)));
     SOUND(f);
     HAS(joined(f), "без ответа");
-    QVERIFY2(!res(r).value("warnings").toArray().isEmpty(), qPrintable(text(r)));
+    HAS(res(r).value("warnings").toArray().at(0).toString(), "17");
 }
 
 QTEST_GUILESS_MAIN(TstAuditWord)

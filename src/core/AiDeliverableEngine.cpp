@@ -132,14 +132,15 @@ QJsonObject AiDeliverableEngine::generateIulDocx(const QJsonObject &args)
     if (!AiWordStampFields::resolveFromArgs(args, stampFields, &stampErr)) {
         return makeError(stampErr);
     }
-    const QString cipher = stampFields.code.isEmpty() ? QStringLiteral("ИУЛ") : stampFields.code;
-    const QString iulCipher = cipher.endsWith(QStringLiteral("-УЛ"), Qt::CaseInsensitive)
+    // Facts that were not given stay empty in the sheet: it is a certificate, so nothing in it may be a guess.
+    const QString cipher = stampFields.code.isEmpty() ? args.value("designation").toString().trimmed() : stampFields.code;
+    const QString iulCipher = cipher.isEmpty() || cipher.endsWith(QStringLiteral("-УЛ"), Qt::CaseInsensitive)
         ? cipher : (cipher + QStringLiteral("-УЛ"));
     const QString objectName = !stampFields.projectName.isEmpty()
         ? stampFields.projectName
-        : args.value("title").toString(QStringLiteral("Проектная документация")).trimmed();
+        : args.value("title").toString().trimmed();
     const QString organization = args.value("organization").toString().trimmed();
-    const QString stage = args.value("stage").toString(QStringLiteral("П")).trimmed();
+    const QString stage = args.value("stage").toString().trimmed();
     const QString gip = args.value("gip").toString().trimmed();
     const QString developer = args.value("developer").toString().trimmed();
     const QString checker = args.value("checker").toString().trimmed();
@@ -152,6 +153,7 @@ QJsonObject AiDeliverableEngine::generateIulDocx(const QJsonObject &args)
     }
     const QString hashAlgo = (rawHashAlgo == QLatin1String("SHA-256")) ? QStringLiteral("SHA256") : rawHashAlgo;
 
+    QStringList unnamed, unversioned;
     QJsonArray iulRows;
     QJsonArray computedEntries;
     qint64 totalBytes = 0;
@@ -163,7 +165,7 @@ QJsonObject AiDeliverableEngine::generateIulDocx(const QJsonObject &args)
         const QString docTitle = fv.isObject() && !fv.toObject().value("title").toString().trimmed().isEmpty()
             ? fv.toObject().value("title").toString().trimmed()
             : QFileInfo(fp).completeBaseName();
-        const QString ver = fv.isObject() ? fv.toObject().value("version").toString(QStringLiteral("1")).trimmed() : QStringLiteral("1");
+        const QString ver = fv.isObject() ? fv.toObject().value("version").toVariant().toString().trimmed() : QString();
         const QString explicitDisplayName = fv.isObject()
             ? fv.toObject().value("display_name").toString().trimmed()
             : QString();
@@ -181,14 +183,18 @@ QJsonObject AiDeliverableEngine::generateIulDocx(const QJsonObject &args)
             ? explicitDisplayName
             : cs.value("file_name").toString();
 
+        if (desig.isEmpty()) unnamed.append(shownFileName);
+        if (ver.isEmpty()) unversioned.append(shownFileName);
+        const QString crcLine = hashAlgo == QLatin1String("CRC32")
+            ? QString() : QStringLiteral("\nCRC32: %1").arg(cs.value("crc32").toString());
+
         iulRows.append(QJsonArray{
             QString::number(num++),
             desig,
             docTitle,
             ver,
             shownFileName,
-            QStringLiteral("%1: %2\nCRC32: %3")
-                .arg(hashAlgo, hashVal, cs.value("crc32").toString()),
+            hashAlgo + QStringLiteral(": ") + hashVal + crcLine,
             QStringLiteral("%1\n%2 байт").arg(cs.value("modified_at").toString()).arg(sz)
         });
 
@@ -204,7 +210,7 @@ QJsonObject AiDeliverableEngine::generateIulDocx(const QJsonObject &args)
     if (outputPath.isEmpty()) {
         const QString outBaseDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, AiCadOfficeEngine::defaultTempDir());
         outputPath = QDir(outBaseDir).filePath(
-            QStringLiteral("ИУЛ_%1_%2.docx").arg(sanitizeFileName(cipher), QUuid::createUuid().toString(QUuid::Id128).left(6)));
+            QStringLiteral("ИУЛ_%1_%2.docx").arg(sanitizeFileName(cipher.isEmpty() ? QStringLiteral("документы") : cipher), QUuid::createUuid().toString(QUuid::Id128).left(6)));
     }
     if (!outputPath.endsWith(QStringLiteral(".docx"), Qt::CaseInsensitive)) {
         outputPath += QStringLiteral(".docx");
@@ -220,10 +226,11 @@ QJsonObject AiDeliverableEngine::generateIulDocx(const QJsonObject &args)
         {"type", "paragraph"}, {"align", "center"},
         {"text", QStringLiteral("к электронным документам в соответствии с ГОСТ 2.051 и Приказом Минстроя России № 783/пр")}
     });
+    const auto shown = [](const QString &v) { return v.isEmpty() ? QStringLiteral("________") : v; };
     blocks.append(QJsonObject{
         {"type", "paragraph"},
         {"text", QStringLiteral("**Наименование объекта:** %1\n**Обозначение ИУЛ:** %2   **Стадия:** %3   **Дата формирования:** %4")
-                     .arg(objectName, iulCipher, stage, QDate::currentDate().toString(QStringLiteral("dd.MM.yyyy")))}
+                     .arg(shown(objectName), shown(iulCipher), shown(stage), QDate::currentDate().toString(QStringLiteral("dd.MM.yyyy")))}
     });
 
     blocks.append(QJsonObject{
@@ -234,14 +241,15 @@ QJsonObject AiDeliverableEngine::generateIulDocx(const QJsonObject &args)
             QStringLiteral("Наименование документа"),
             QStringLiteral("Версия"),
             QStringLiteral("Имя файла"),
-            QStringLiteral("Контрольная сумма (MD5 / CRC32)"),
+            hashAlgo == QLatin1String("CRC32") ? QStringLiteral("Контрольная сумма (CRC32)")
+                                               : QStringLiteral("Контрольная сумма (%1 / CRC32)").arg(hashAlgo),
             QStringLiteral("Дата изменения и размер")
         }},
         {"rows", iulRows}
     });
 
     // Sign-off block per GOST 2.051 / 783/pr
-    const QString today = QDate::currentDate().toString(QStringLiteral("dd.MM.yyyy"));
+    // The signing date is written by the person who signs.
     blocks.append(QJsonObject{
         {"type", "heading"}, {"level", 2},
         {"text", QStringLiteral("Сведения о лицах, осуществивших разработку, проверку и утверждение")}
@@ -255,10 +263,10 @@ QJsonObject AiDeliverableEngine::generateIulDocx(const QJsonObject &args)
             QStringLiteral("Дата подписания")
         }},
         {"rows", QJsonArray{
-            QJsonArray{QStringLiteral("Разработал"), developer, QString(), today},
-            QJsonArray{QStringLiteral("Проверил"), checker, QString(), today},
-            QJsonArray{QStringLiteral("ГИП"), gip, QString(), today},
-            QJsonArray{QStringLiteral("Н. контр."), normControl, QString(), today}
+            QJsonArray{QStringLiteral("Разработал"), developer, QString(), QString()},
+            QJsonArray{QStringLiteral("Проверил"), checker, QString(), QString()},
+            QJsonArray{QStringLiteral("ГИП"), gip, QString(), QString()},
+            QJsonArray{QStringLiteral("Н. контр."), normControl, QString(), QString()}
         }}
     });
 
@@ -298,6 +306,27 @@ QJsonObject AiDeliverableEngine::generateIulDocx(const QJsonObject &args)
     out.insert("files_certified", computedEntries.size());
     out.insert("total_certified_bytes", totalBytes);
     out.insert("checksums", computedEntries);
+
+    QStringList missing;
+    if (iulCipher.isEmpty()) missing << QStringLiteral("обозначение (cipher)");
+    if (objectName.isEmpty()) missing << QStringLiteral("наименование объекта (object_name)");
+    if (stage.isEmpty()) missing << QStringLiteral("стадия (stage)");
+    if (developer.isEmpty()) missing << QStringLiteral("разработал (developer)");
+    if (checker.isEmpty()) missing << QStringLiteral("проверил (checker)");
+    if (gip.isEmpty()) missing << QStringLiteral("ГИП (gip)");
+    if (normControl.isEmpty()) missing << QStringLiteral("нормоконтролёр (norm_control)");
+    QJsonArray warnings = out.value("warnings").toArray();
+    if (!missing.isEmpty()) {
+        warnings.append(QStringLiteral("В ИУЛ оставлены пустыми: %1.").arg(missing.join(QStringLiteral(", "))));
+    }
+    if (!unnamed.isEmpty()) {
+        warnings.append(QStringLiteral("Не указано обозначение документа (designation) для файлов: %1.").arg(unnamed.join(QStringLiteral(", "))));
+    }
+    if (!unversioned.isEmpty()) {
+        warnings.append(QStringLiteral("Не указана версия (version) для файлов: %1.").arg(unversioned.join(QStringLiteral(", "))));
+    }
+    warnings.append(QStringLiteral("Подписи и даты подписания в ИУЛ не заполнены: их ставят подписывающие лица."));
+    out.insert("warnings", warnings);
     return makeOk(out);
 }
 
@@ -310,6 +339,8 @@ QJsonObject AiDeliverableEngine::assembleExpertiseBooklet(const QJsonObject &arg
 
     const QString volumeTitle = args.value("title").toString(QStringLiteral("Том проектной документации")).trimmed();
     const QString cipher = args.value("cipher").toString(args.value("code").toString(QStringLiteral("ТОМ"))).trimmed();
+    // Used in the ИУЛ, where a default name would be read as a fact
+    const QString givenCipher = args.value("cipher").toString(args.value("code").toString()).trimmed();
     const QString objectName = args.value("object_name").toString(volumeTitle).trimmed();
     const bool mergeIntoSinglePdf = args.value("merge_pdf").toBool(true);
     const bool buildIul = args.value("generate_iul").toBool(true);
@@ -585,9 +616,9 @@ QJsonObject AiDeliverableEngine::assembleExpertiseBooklet(const QJsonObject &arg
 
         iulFilesInput.append(QJsonObject{
             {"file_path", bookletPdfPath},
-            {"designation", cipher},
+            {"designation", givenCipher},
             {"title", volumeTitle},
-            {"version", args.value("version").toString(QStringLiteral("1"))}
+            {"version", args.value("version").toVariant().toString()}
         });
     }
 
@@ -596,8 +627,8 @@ QJsonObject AiDeliverableEngine::assembleExpertiseBooklet(const QJsonObject &arg
     if (buildIul && !iulFilesInput.isEmpty()) {
         QJsonObject iulArgs = args;
         iulArgs.insert("files", iulFilesInput);
-        iulArgs.insert("cipher", cipher);
-        iulArgs.insert("object_name", objectName);
+        iulArgs.insert("cipher", givenCipher);
+        iulArgs.insert("object_name", args.value("object_name").toString(args.value("title").toString()).trimmed());
         iulArgs.insert("output_path", QDir(outDir).filePath(QStringLiteral("ИУЛ_%1.docx").arg(sanitizeFileName(cipher))));
         iulArgs.insert("also_export_pdf", exportIulPdf);
         const QJsonObject ir = generateIulDocx(iulArgs);
@@ -644,6 +675,7 @@ QJsonObject AiDeliverableEngine::assembleExpertiseBooklet(const QJsonObject &arg
         const QString iulPdfPath = iulResult.value("pdf_path").toString(iulResult.value("pdf_output_path").toString());
         if (!iulPdfPath.isEmpty()) out.insert("iul_pdf_path", iulPdfPath);
         out.insert("iul_checksums", iulResult.value("checksums"));
+        out.insert("iul_warnings", iulResult.value("warnings"));
     }
     return makeOk(out);
 }

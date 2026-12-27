@@ -10,7 +10,7 @@
 | IFC | [IFC.md](IFC.md) | `tst_AuditIfc.cpp` | 55 |
 | STEP и 3D | [STEP_3D.md](STEP_3D.md) | `tst_AuditStep.cpp` | 37 |
 | Работа с разными моделями | [MODELS.md](MODELS.md) | `tst_AuditModels.cpp` | 31 |
-| Word | [WORD.md](WORD.md) | `tst_AuditWord.cpp` | см. отчёт |
+| Word | [WORD.md](WORD.md) | `tst_AuditWord.cpp` | 113 |
 | Публичные DWG/DXF | [DWG_CORPUS.md](DWG_CORPUS.md) | `tests/independent/corpus/run_corpus.py` | 16 дефектов без QTest |
 
 Тесты лежат в `tests/independent/engines`, запуск в Linux или WSL: `run_audit.sh <Calc|Excel|Ifc|Step|Models|Word>`. Нужна готовая
