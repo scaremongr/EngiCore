@@ -1,6 +1,7 @@
 #include "engineering/AiCalcRegistry.h"
 
 #include "engineering/AiCalcInputReader.h"
+#include "engineering/AiSystemSolvers.h"
 
 #include <QJsonArray>
 #include <QJsonValue>
@@ -346,6 +347,8 @@ QString aiCalcStatusToString(AiCalcStatus status)
         return QStringLiteral("unknown_procedure");
     case AiCalcStatus::UnknownProfile:
         return QStringLiteral("unknown_profile");
+    case AiCalcStatus::Cancelled:
+        return QStringLiteral("cancelled");
     }
     return QStringLiteral("unknown");
 }
@@ -469,7 +472,9 @@ QStringList AiCalcRegistry::availableProfiles()
 
 QList<AiCalcProcedureMeta> AiCalcRegistry::listProcedures()
 {
-    return buildCatalog();
+    QList<AiCalcProcedureMeta> all = buildCatalog();
+    all.append(AiSystemSolvers::procedureCatalog());
+    return all;
 }
 
 namespace
@@ -2116,11 +2121,13 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
                || canonicalProc == QStringLiteral("rafter_sizing")
                || canonicalProc == QStringLiteral("foundation_sizing")) {
         canonicalProc = QStringLiteral("preliminary_structural_sizing");
+    } else {
+        canonicalProc = AiSystemSolvers::resolveProcedureAlias(canonicalProc);
     }
 
     AiCalcProcedureMeta meta;
     bool foundMeta = false;
-    for (const AiCalcProcedureMeta& m : buildCatalog()) {
+    for (const AiCalcProcedureMeta& m : listProcedures()) {
         if (m.id == canonicalProc) {
             meta = m;
             foundMeta = true;
@@ -2141,6 +2148,10 @@ AiCalcResult AiCalcRegistry::execute(const QString& procedureId,
     if (!resolveProfile(profileId, &profile)) {
         return failResult(AiCalcStatus::UnknownProfile, meta, profileId,
                           QStringLiteral("Unknown calculation profile '%1'.").arg(profileId));
+    }
+
+    if (AiSystemSolvers::handlesProcedure(canonicalProc)) {
+        return AiSystemSolvers::execute(canonicalProc, inputs, profile, inputSources);
     }
 
     QString elementType = inputs.value(QStringLiteral("element_type")).toString().trimmed().toLower();

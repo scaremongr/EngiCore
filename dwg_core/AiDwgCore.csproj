@@ -59,6 +59,9 @@
     <Compile Update="Core\CoordinateAnchorResolver.cs" />
     <Compile Update="Core\BuildNotes.cs" />
     <Compile Update="Builder\PlanarTransform.cs" />
+    <Compile Update="Core\DwgTemplateExtractor.cs" />
+    <Compile Update="Builder\PortSchematicEngine.cs" />
+    <Compile Update="Tests\PortSchematicAndTemplateTests.cs" />
   </ItemGroup>
 
   <Target Name="DeployAiDwgCore" AfterTargets="Build" Condition="'$(AiDwgCoreDeployDir)' != ''">

@@ -338,6 +338,7 @@ namespace AiDwgCore.Builder
             int overlapsResolved = 0;
             var unresolvedOverlapsJson = new JArray();
             var createdSheets = new JArray();
+            JObject schematicGraphSummary = null;
             using (CoordinateAnchorResolver.PushScope(anchorResolver))
             {
 
@@ -424,6 +425,23 @@ namespace AiDwgCore.Builder
                     doc, doc.ModelSpace, schemObj, req["scale"] != null ? modelScale : 1.0,
                     !string.IsNullOrEmpty(firstSheetName) ? schemPaperTables : null, builderWarnings).Count;
                 foreach (var st in schemPaperTables)
+                {
+                    st["layout"] = firstSheetName;
+                    deferredPaperTables.Add(st);
+                }
+            }
+
+            if (req["schematic_graph"] is JObject schemGraphObj)
+            {
+                var sgPaperTables = new List<JObject>();
+                createdModelEntities += PortSchematicEngine.Generate(
+                    doc, doc.ModelSpace, schemGraphObj, activeProfile,
+                    req["scale"] != null ? modelScale : 1.0,
+                    !string.IsNullOrEmpty(firstSheetName) ? sgPaperTables : null,
+                    boundaryGuard).Count;
+                schematicGraphSummary = schemGraphObj["_last_summary"] as JObject;
+                schemGraphObj.Remove("_last_summary");
+                foreach (var st in sgPaperTables)
                 {
                     st["layout"] = firstSheetName;
                     deferredPaperTables.Add(st);
@@ -938,6 +956,9 @@ namespace AiDwgCore.Builder
 
             if (roomsSummary.Count > 0)
                 result["rooms_explication"] = roomsSummary;
+
+            if (schematicGraphSummary != null)
+                result["schematic_graph_summary"] = schematicGraphSummary;
 
             if (scriptRes != null)
             {
