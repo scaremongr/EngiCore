@@ -80,6 +80,7 @@
 #include "AiTranscriptRenderer.h"
 #endif
 
+#include <QTimer>
 #include <QBuffer>
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -4075,13 +4076,17 @@ void tst_AiCore::testUserPerspectiveIteration3E2eExcelAndDarkTheme()
         pane->setArtifactActionInterceptor(nullptr);
         QTextBrowser *chatView = pane->findChild<QTextBrowser *>();
         const QString beforePreviewText = chatView ? chatView->toPlainText() : QString();
+        // The preview is modal and opens whenever rendering is ready, possibly inside qWait(): only a timer can close it.
+        QTimer previewCloser;
+        connect(&previewCloser, &QTimer::timeout, this, []() {
+            for (QWidget *tl : QApplication::topLevelWidgets()) {
+                if (auto *iv = qobject_cast<AiImageViewerDialog *>(tl)) iv->reject();
+            }
+        });
+        previewCloser.start(10);
         pane->openArtifactContextually(pdfPath, QStringLiteral("final_album.pdf"), false);
         pane->openArtifactContextually(pdfPath, QStringLiteral("final_album.pdf"), false);
         QTest::qWait(50);
-        // Close any preview dialog that may have popped up asynchronously
-        for (QWidget *tl : QApplication::topLevelWidgets()) {
-            if (auto *iv = qobject_cast<AiImageViewerDialog *>(tl)) iv->reject();
-        }
         const QString afterPreviewText = chatView ? chatView->toPlainText() : QString();
         QVERIFY2(!afterPreviewText.contains(QStringLiteral("Подготовка превью")),
                  "Chat transcript must not be spammed with 'Подготовка превью' status messages");
