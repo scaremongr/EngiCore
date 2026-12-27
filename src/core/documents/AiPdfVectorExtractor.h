@@ -29,10 +29,10 @@ struct AICORE_EXPORT AiPdfVectorRequest
 
 struct AICORE_EXPORT AiPdfVectorEntity
 {
-    enum class Kind { Line, Polyline, Text };
+    enum class Kind { Line, Polyline, Text, Circle, Arc };
 
     Kind kind = Kind::Line;
-    QList<QPointF> points;           // Model mm, Y up; the insertion point for text
+    QList<QPointF> points;           // Model mm, Y up; insertion point of a text, centre of a circle or an arc
     bool closed = false;
     bool filled = false;
     bool dashed = false;
@@ -41,6 +41,9 @@ struct AICORE_EXPORT AiPdfVectorEntity
     QString text;
     double textHeight = 0.0;         // Cap height, model mm
     double rotationDeg = 0.0;
+    double widthFactor = 1.0;        // Text: glyph width relative to its height
+    double radius = 0.0;             // Circle, Arc: model mm
+    double startDeg = 0.0, endDeg = 0.0; // Arc: counter-clockwise from start to end
     QString sourceLayer;             // Optional content group name when the PDF has layers
     QString layer;
 };
@@ -57,6 +60,10 @@ struct AICORE_EXPORT AiPdfVectorPage
     int rasterImagesCount = 0;
     int curvesFlattened = 0;
     int whiteFillsSkipped = 0;
+    int whiteInkCount = 0;           // White lines and texts, kept on the layer PDF_WHITE
+    int fillsCount = 0;              // Solid fills, delivered as outlines
+    int annotationsDrawn = 0;
+    QStringList hiddenLayers;        // Layers switched off in the PDF: left out
     bool isRasterOnlyScan = false;
     bool rasterVectorized = false;
     AiRasterVectorizeResult rasterVectorization;

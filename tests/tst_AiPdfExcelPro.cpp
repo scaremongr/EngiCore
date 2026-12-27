@@ -883,7 +883,8 @@ void tst_AiPdfExcelPro::testS503PlotterSheetBecomesDxfInRealSize()
     const QJsonObject st = res.value(QStringLiteral("result")).toObject().value(QStringLiteral("vector_export")).toObject();
     QVERIFY2(st.value(QStringLiteral("dxf_created")).toBool(), qPrintable(compact(st)));
     QCOMPARE(st.value(QStringLiteral("lines_count")).toInt(), 2);
-    QCOMPARE(st.value(QStringLiteral("polylines_count")).toInt(), 2);
+    QCOMPARE(st.value(QStringLiteral("polylines_count")).toInt(), 1); // the frame
+    QCOMPARE(st.value(QStringLiteral("circles_count")).toInt(), 1);   // four Bezier quarters are one circle
     QVERIFY(st.value(QStringLiteral("texts_count")).toInt() >= 1);
     QVERIFY(!st.value(QStringLiteral("is_raster_only_scan")).toBool());
 

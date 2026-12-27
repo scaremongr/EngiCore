@@ -185,6 +185,28 @@ struct Paint
     QByteArray space = "DeviceGray";
 };
 
+struct ClipArea
+{
+    QList<QList<QPointF>> rings; // Page mm
+    bool evenOdd = false;
+    QRectF box;
+
+    bool contains(QPointF p) const
+    {
+        int winding = 0, crossings = 0;
+        for (const QList<QPointF> &r : rings) {
+            for (qsizetype i = 0, j = r.size() - 1; i < r.size(); j = i++) {
+                const QPointF &a = r.at(j), &b = r.at(i);
+                if ((a.y() > p.y()) == (b.y() > p.y())) continue;
+                if (a.x() + (p.y() - a.y()) * (b.x() - a.x()) / (b.y() - a.y()) <= p.x()) continue;
+                ++crossings;
+                winding += b.y() > a.y() ? 1 : -1;
+            }
+        }
+        return evenOdd ? (crossings & 1) != 0 : winding != 0;
+    }
+};
+
 struct GState
 {
     QTransform ctm;
@@ -192,7 +214,7 @@ struct GState
     bool dashed = false;
     Paint stroke, fill;
     QRectF clip;             // Page mm
-    bool clipIsRect = true;
+    QList<std::shared_ptr<const ClipArea>> clipAreas; // Clips that are not upright rectangles
     const PdfFont *font = nullptr;
     double fontSize = 0.0, charSpace = 0.0, wordSpace = 0.0, hScale = 1.0, leading = 0.0, rise = 0.0;
     int renderMode = 0;
@@ -202,12 +224,15 @@ struct SubPath
 {
     QList<QPointF> pts; // Page mm
     bool closed = false;
+    bool onlyCurves = true;      // No straight side: a candidate for a circle or an arc
+    int curves = 0;
+    QList<int> knots;            // Index of the last point of each curve in pts
 };
 
 struct TextRun
 {
     QPointF start, end;
-    double angle = 0.0, em = 0.0;
+    double angle = 0.0, em = 0.0, widthFactor = 1.0;
     QString text, source;
     QRgb color = 0xFF000000;
 };
@@ -234,6 +259,21 @@ public:
         }
         execute(data, page.resources, 0);
         flushText();
+        drawAnnotations(page, toMm);
+        flushText();
+    }
+
+    /// Layers that are off when the document is opened.
+    void readHiddenLayers()
+    {
+        const PdfObj props = f.get(f.resolve(f.trailer().value("Root")), "OCProperties");
+        const PdfObj d = f.get(props, "D");
+        const PdfObj groups = f.get(props, "OCGs"), on = f.get(d, "ON"), off = f.get(d, "OFF");
+        if (f.get(d, "BaseState").isName("OFF")) {
+            for (const PdfObj &g : groups.array) hiddenGroups.insert(int(g.num));
+            for (const PdfObj &g : on.array) hiddenGroups.remove(int(g.num));
+        }
+        for (const PdfObj &g : off.array) hiddenGroups.insert(int(g.num));
     }
 
     QList<TextRun> runs;
@@ -242,8 +282,91 @@ public:
     bool damaged = false;
     bool cancelled = false;
     bool truncated = false;
+    int annotationsWithoutLook = 0;
 
 private:
+    static QString pdfText(const QByteArray &b) { return b.startsWith("\xFE\xFF") ? utf16be(b.mid(2)) : QString::fromLatin1(b); }
+
+    /// `oc` is the raw value of /OC: a layer or a membership dictionary (ISO 32000-1, 8.11.2).
+    bool isHidden(const PdfObj &oc)
+    {
+        if (oc.type == PdfObj::Null || hiddenGroups.isEmpty()) return false;
+        const PdfObj d = f.resolve(oc);
+        if (f.get(d, "Type").isName("OCMD")) {
+            const PdfObj raw = d.dict.value("OCGs"), list = f.resolve(raw);
+            const QList<PdfObj> groups = list.type == PdfObj::Array ? list.array : QList<PdfObj>{raw};
+            int shown = 0, all = 0;
+            for (const PdfObj &g : groups) {
+                if (g.type != PdfObj::Ref) continue;
+                ++all;
+                shown += !hiddenGroups.contains(int(g.num));
+            }
+            if (all == 0) return false;
+            const QByteArray policy = f.get(d, "P").bytes;
+            const bool visible = policy == "AllOn" ? shown == all : policy == "AnyOff" ? shown < all
+                               : policy == "AllOff" ? shown == 0 : shown > 0;
+            if (!visible) for (const PdfObj &g : groups) nameHidden(g);
+            return !visible;
+        }
+        if (oc.type != PdfObj::Ref || !hiddenGroups.contains(int(oc.num))) return false;
+        nameHidden(oc);
+        return true;
+    }
+
+    void nameHidden(const PdfObj &g)
+    {
+        if (g.type != PdfObj::Ref || !hiddenGroups.contains(int(g.num))) return;
+        const QString n = pdfText(f.get(f.resolve(g), "Name").bytes);
+        if (!o.hiddenLayers.contains(n)) o.hiddenLayers.append(n);
+    }
+
+    /// Comments, stamps and field values are drawn from their appearance streams.
+    void drawAnnotations(const PageNode &page, const QTransform &toMm)
+    {
+        const PdfObj annots = f.get(page.dict, "Annots");
+        for (const PdfObj &ref : annots.array) {
+            if (cancelled || truncated) return;
+            const PdfObj a = f.resolve(ref);
+            const int flags = int(f.num(a, "F", 0));
+            const PdfObj sub = f.get(a, "Subtype");
+            if (!a.hasDict() || (flags & (2 | 32)) || sub.isName("Popup") || isHidden(a.dict.value("OC"))) continue;
+            PdfObj look = f.get(f.get(a, "AP"), "N");
+            if (look.type == PdfObj::Dict) look = f.get(look, f.get(a, "AS").bytes.constData());
+            const QList<PdfObj> rc = f.get(a, "Rect").array, bb = f.get(look, "BBox").array, mx = f.get(look, "Matrix").array;
+            if (look.type != PdfObj::Stream || rc.size() < 4 || bb.size() < 4) {
+                annotationsWithoutLook += !sub.isName("Link") && !sub.isName("Widget");
+                continue;
+            }
+            double v[6];
+            for (int i = 0; i < 4; ++i) v[i] = f.resolve(bb.at(i)).num;
+            const QRectF box = QRectF(QPointF(v[0], v[1]), QPointF(v[2], v[3])).normalized();
+            for (int i = 0; i < 4; ++i) v[i] = f.resolve(rc.at(i)).num;
+            const QRectF rect = QRectF(QPointF(v[0], v[1]), QPointF(v[2], v[3])).normalized();
+            QTransform m;
+            if (mx.size() == 6) {
+                for (int i = 0; i < 6; ++i) v[i] = f.resolve(mx.at(i)).num;
+                m = QTransform(v[0], v[1], v[2], v[3], v[4], v[5]);
+            }
+            const QRectF turned = m.mapRect(box);
+            if (turned.width() <= 0.0 || turned.height() <= 0.0) continue;
+            const double sx = rect.width() / turned.width(), sy = rect.height() / turned.height();
+            const QTransform fit(sx, 0, 0, sy, rect.left() - turned.left() * sx, rect.top() - turned.top() * sy);
+            gs = GState();
+            gs.ctm = m * fit * toMm;
+            gs.clip = QRectF(QPointF(0, 0), o.pageMm);
+            SubPath edge;
+            edge.pts = {gs.ctm.map(box.topLeft()), gs.ctm.map(box.topRight()), gs.ctm.map(box.bottomRight()), gs.ctm.map(box.bottomLeft())};
+            edge.closed = true;
+            applyClip({edge}, false);
+            bool ok = true;
+            const QByteArray body = f.decode(look, &ok);
+            damaged = damaged || !ok;
+            const PdfObj res = f.get(look, "Resources");
+            execute(body, res.hasDict() ? res : page.resources, 1);
+            ++o.annotationsDrawn;
+        }
+    }
+
     void execute(const QByteArray &data, const PdfObj &res, int depth)
     {
         PdfLexer lx(data);
@@ -256,27 +379,32 @@ private:
         QTransform tm, tlm;
         int counter = 0;
         const QString outerLayer = layer;
+        const bool outerHidden = hidden;
+        QList<bool> hiddenLevels;
 
         auto n = [&](int i) { return i < a.size() ? a.at(i).num : 0.0; };
         auto map = [&](double x, double y) { return gs.ctm.map(QPointF(x, y)); };
-        auto moveTo = [&](QPointF p) { path.append(SubPath{{map(p.x(), p.y())}, false}); cur = p; };
+        auto moveTo = [&](QPointF p) { path.append(SubPath{{map(p.x(), p.y())}}); cur = p; };
         auto lineTo = [&](QPointF p) {
             if (path.isEmpty()) { moveTo(p); return; }
-            if (path.last().closed) path.append(SubPath{{path.last().pts.first()}, false});
+            if (path.last().closed) path.append(SubPath{{path.last().pts.first()}});
             path.last().pts.append(map(p.x(), p.y()));
+            path.last().onlyCurves = false;
             cur = p;
         };
         auto curveTo = [&](QPointF c1, QPointF c2, QPointF e) {
             if (path.isEmpty()) moveTo(c1);
-            if (path.last().closed) path.append(SubPath{{path.last().pts.first()}, false});
+            if (path.last().closed) path.append(SubPath{{path.last().pts.first()}});
+            ++path.last().curves;
             flatten(path.last().pts, path.last().pts.last(), map(c1.x(), c1.y()), map(c2.x(), c2.y()), map(e.x(), e.y()), 0);
+            path.last().knots.append(int(path.last().pts.size()) - 1);
             ++o.curvesFlattened;
             cur = e;
         };
         auto closePath = [&]() { if (!path.isEmpty()) path.last().closed = true; };
         auto finish = [&](bool stroke, bool fill) {
             if (stroke || fill) paintPath(path, stroke, fill);
-            if (pendingClip) applyClip(path);
+            if (pendingClip) applyClip(path, pendingClip == 2);
             pendingClip = 0;
             path.clear();
         };
@@ -298,7 +426,7 @@ private:
             else if (op == "h") closePath();
             else if (op == "re") {
                 const double x = n(0), y = n(1), w = n(2), h = n(3);
-                path.append(SubPath{{map(x, y), map(x + w, y), map(x + w, y + h), map(x, y + h)}, true});
+                path.append(SubPath{{map(x, y), map(x + w, y), map(x + w, y + h), map(x, y + h)}, true, false});
                 cur = {x, y};
             }
             else if (op == "S") finish(true, false);
@@ -307,7 +435,7 @@ private:
             else if (op == "B" || op == "B*") finish(true, true);
             else if (op == "b" || op == "b*") { closePath(); finish(true, true); }
             else if (op == "n") finish(false, false);
-            else if (op == "W" || op == "W*") pendingClip = 1;
+            else if (op == "W" || op == "W*") pendingClip = op == "W" ? 1 : 2;
             else if (op == "q") stack.append(gs);
             else if (op == "Q") { if (!stack.isEmpty()) gs = stack.takeLast(); }
             else if (op == "cm") gs.ctm = QTransform(n(0), n(1), n(2), n(3), n(4), n(5)) * gs.ctm;
@@ -361,16 +489,20 @@ private:
             }
             else if (op == "BDC" || op == "BMC") {
                 layers.append(layer);
+                hiddenLevels.append(hidden);
                 if (op == "BDC" && a.size() >= 2 && a.at(0).isName("OC") && a.at(1).type == PdfObj::Name) {
-                    const PdfObj oc = f.get(f.get(res, "Properties"), a.at(1).bytes.constData());
-                    const QByteArray nm = f.get(oc, "Name").bytes;
-                    if (!nm.isEmpty()) layer = nm.startsWith("\xFE\xFF") ? utf16be(nm.mid(2)) : QString::fromLatin1(nm);
+                    const PdfObj raw = f.get(res, "Properties").dict.value(a.at(1).bytes);
+                    const QByteArray nm = f.get(f.resolve(raw), "Name").bytes;
+                    if (!nm.isEmpty()) layer = pdfText(nm);
+                    hidden = hidden || isHidden(raw);
                 }
             }
-            else if (op == "EMC") { if (!layers.isEmpty()) layer = layers.takeLast(); }
+            else if (op == "EMC") { if (!layers.isEmpty()) { layer = layers.takeLast(); hidden = hiddenLevels.takeLast(); } }
             else if (op == "Do") {
                 const PdfObj x = f.get(f.get(res, "XObject"), a.isEmpty() ? "" : a.first().bytes.constData());
-                if (f.get(x, "Subtype").isName("Image")) {
+                if (hidden || isHidden(x.dict.value("OC"))) {
+                    // Switched off: neither drawn nor counted.
+                } else if (f.get(x, "Subtype").isName("Image")) {
                     ++o.rasterImagesCount;
                 } else if (x.type == PdfObj::Stream && depth < 16) {
                     const GState saved = gs;
@@ -384,7 +516,7 @@ private:
                     if (bb.size() == 4) {
                         double v[4];
                         for (int i = 0; i < 4; ++i) v[i] = f.resolve(bb.at(i)).num;
-                        applyClip({SubPath{{map(v[0], v[1]), map(v[2], v[1]), map(v[2], v[3]), map(v[0], v[3])}, true}});
+                        applyClip({SubPath{{map(v[0], v[1]), map(v[2], v[1]), map(v[2], v[3]), map(v[0], v[3])}, true, false}}, false);
                     }
                     bool ok = true;
                     const QByteArray body = f.decode(x, &ok);
@@ -395,12 +527,13 @@ private:
                 }
             }
             else if (op == "BI") {
-                ++o.rasterImagesCount;
+                o.rasterImagesCount += !hidden;
                 skipInlineImage(lx, data);
             }
             a.clear();
         }
         layer = outerLayer;
+        hidden = outerHidden;
     }
 
     static void skipInlineImage(PdfLexer &lx, const QByteArray &data)
@@ -460,7 +593,7 @@ private:
     {
         const PdfObj fonts = f.get(res, "Font");
         const PdfObj ref = fonts.dict.value(key);
-        const QByteArray id = ref.type == PdfObj::Ref ? "R" + QByteArray::number(int(ref.num)) : key + QByteArray::number(quintptr(&res));
+        const QByteArray id = ref.type == PdfObj::Ref ? "R" + QByteArray::number(int(ref.num)) : serialize(ref);
         auto it = mFonts.find(id);
         if (it == mFonts.end()) it = mFonts.insert(id, std::make_shared<PdfFont>(loadFont(f, f.resolve(ref))));
         return it->get();
@@ -496,7 +629,7 @@ private:
         return pts.isEmpty() ? QRectF() : QRectF(x0, y0, x1 - x0, y1 - y0);
     }
 
-    void applyClip(const QList<SubPath> &path)
+    void applyClip(const QList<SubPath> &path, bool evenOdd)
     {
         if (path.isEmpty()) return;
         QList<QPointF> all;
@@ -510,7 +643,103 @@ private:
         const double x0 = qMax(gs.clip.left(), b.left()), y0 = qMax(gs.clip.top(), b.top());
         const double x1 = qMin(gs.clip.right(), b.right()), y1 = qMin(gs.clip.bottom(), b.bottom());
         gs.clip = QRectF(x0, y0, qMax(0.0, x1 - x0), qMax(0.0, y1 - y0));
-        gs.clipIsRect = rect;
+        if (rect) return;
+        auto area = std::make_shared<ClipArea>();
+        for (const SubPath &s : path) if (s.pts.size() > 2) area->rings.append(s.pts);
+        area->evenOdd = evenOdd;
+        area->box = b;
+        if (!area->rings.isEmpty()) gs.clipAreas.append(area);
+    }
+
+    /// Cuts a chain of segments with the clips that are not upright rectangles.
+    QList<QList<QPointF>> insideAreas(const QList<QPointF> &pts) const
+    {
+        QList<QList<QPointF>> chains{pts};
+        for (const auto &area : gs.clipAreas) {
+            QList<QList<QPointF>> kept;
+            for (const QList<QPointF> &c : std::as_const(chains)) {
+                QList<QPointF> piece;
+                const auto close = [&]() { if (piece.size() > 1) kept.append(piece); piece.clear(); };
+                for (qsizetype i = 0; i + 1 < c.size(); ++i) {
+                    const QPointF a = c.at(i), d = c.at(i + 1) - a;
+                    QList<double> cuts{0.0, 1.0};
+                    for (const QList<QPointF> &r : area->rings) {
+                        for (qsizetype k = 0, j = r.size() - 1; k < r.size(); j = k++) {
+                            const QPointF p = r.at(j), e = r.at(k) - p;
+                            const double det = d.x() * e.y() - d.y() * e.x();
+                            if (qAbs(det) < 1e-12) continue;
+                            const QPointF ap = p - a;
+                            const double t = (ap.x() * e.y() - ap.y() * e.x()) / det, u = (ap.x() * d.y() - ap.y() * d.x()) / det;
+                            if (t > 0.0 && t < 1.0 && u >= 0.0 && u <= 1.0) cuts.append(t);
+                        }
+                    }
+                    std::sort(cuts.begin(), cuts.end());
+                    for (qsizetype k = 0; k + 1 < cuts.size(); ++k) {
+                        if (cuts.at(k + 1) - cuts.at(k) < 1e-9) continue;
+                        if (!area->contains(a + d * ((cuts.at(k) + cuts.at(k + 1)) / 2))) { close(); continue; }
+                        if (piece.isEmpty()) piece.append(a + d * cuts.at(k));
+                        const QPointF end = a + d * cuts.at(k + 1);
+                        if (k > 0 && piece.size() > 1 && cuts.at(k) > 0.0) piece.last() = end; else piece.append(end);
+                    }
+                }
+                close();
+            }
+            chains = kept;
+        }
+        return chains;
+    }
+
+    /// A circle or an arc drawn with Bezier curves only.
+    bool emitRound(const SubPath &s, bool fillOnly)
+    {
+        const QList<QPointF> &p = s.pts;
+        if (!s.onlyCurves || s.curves < 1 || p.size() < 6) return false;
+        // Ends and middles of Bezier curves lie on the circle they stand for, other points only near it.
+        const QList<int> &k = s.knots;
+        const bool few = k.size() < 3;
+        const QPointF a = p.first(), b = few ? p.at(k.first() / 2) : p.at(k.at(k.size() / 3 - (k.size() % 3 == 0))),
+                      c = few ? p.at(k.first()) : p.at(k.at(2 * k.size() / 3 - (k.size() % 3 == 0)));
+        const double det = 2.0 * (a.x() * (b.y() - c.y()) + b.x() * (c.y() - a.y()) + c.x() * (a.y() - b.y()));
+        if (qAbs(det) < 1e-9) return false;
+        const auto sq = [](QPointF q) { return q.x() * q.x() + q.y() * q.y(); };
+        const QPointF m((sq(a) * (b.y() - c.y()) + sq(b) * (c.y() - a.y()) + sq(c) * (a.y() - b.y())) / det,
+                        (sq(a) * (c.x() - b.x()) + sq(b) * (a.x() - c.x()) + sq(c) * (b.x() - a.x())) / det);
+        const double rad = std::hypot(a.x() - m.x(), a.y() - m.y());
+        const double tol = qMax(0.02, 0.0008 * rad);
+        if (rad < 0.1 || rad > 20000.0) return false;
+        double sweep = 0.0, prev = std::atan2(a.y() - m.y(), a.x() - m.x());
+        const double start = prev;
+        for (const QPointF &q : p) {
+            if (qAbs(std::hypot(q.x() - m.x(), q.y() - m.y()) - rad) > tol) return false;
+            const double ang = std::atan2(q.y() - m.y(), q.x() - m.x());
+            const double step = std::remainder(ang - prev, 2.0 * kPi);
+            if (sweep * step < -1e-9) return false; // turns back
+            sweep += step;
+            prev = ang;
+        }
+        const bool full = qAbs(sweep) > 2.0 * kPi - 0.01 && std::hypot(p.last().x() - a.x(), p.last().y() - a.y()) < tol;
+        if (!full && (s.closed || fillOnly || qAbs(sweep) < 0.02 || qAbs(sweep) >= 2.0 * kPi)) return false;
+        if (o.entities.size() >= kMaxEntities) { truncated = true; return true; }
+        AiPdfVectorEntity e = styled(fillOnly);
+        e.kind = full ? AiPdfVectorEntity::Kind::Circle : AiPdfVectorEntity::Kind::Arc;
+        e.points = {m * r.drawingScale};
+        e.radius = rad * r.drawingScale;
+        const auto deg = [](double x) { x = std::fmod(qRadiansToDegrees(x), 360.0); x = x < 0.0 ? x + 360.0 : x; return x > 359.999 ? 0.0 : x; };
+        e.startDeg = full ? 0.0 : deg(sweep > 0.0 ? start : start + sweep);
+        e.endDeg = full ? 360.0 : deg(sweep > 0.0 ? start + sweep : start);
+        o.entities.append(e);
+        return true;
+    }
+
+    AiPdfVectorEntity styled(bool fillOnly) const
+    {
+        AiPdfVectorEntity e;
+        e.filled = fillOnly;
+        e.lineWidthMm = fillOnly ? 0.0 : gs.lineWidth * std::sqrt(qAbs(gs.ctm.determinant()));
+        e.dashed = !fillOnly && gs.dashed;
+        e.color = fillOnly ? gs.fill.color : gs.stroke.color;
+        e.sourceLayer = layer;
+        return e;
     }
 
     bool clipSegment(QPointF &p, QPointF &q) const
@@ -545,24 +774,21 @@ private:
         }
         if (clean.size() < 2) return;
         if (o.entities.size() >= kMaxEntities) { truncated = true; return; }
-        AiPdfVectorEntity e;
+        AiPdfVectorEntity e = styled(fillOnly);
         e.kind = clean.size() == 2 ? AiPdfVectorEntity::Kind::Line : AiPdfVectorEntity::Kind::Polyline;
         e.closed = closed && clean.size() > 2;
-        e.filled = fillOnly;
         for (const QPointF &p : clean) e.points.append(p * r.drawingScale);
-        e.lineWidthMm = fillOnly ? 0.0 : gs.lineWidth * std::sqrt(qAbs(gs.ctm.determinant()));
-        e.dashed = !fillOnly && gs.dashed;
-        e.color = fillOnly ? gs.fill.color : gs.stroke.color;
-        e.sourceLayer = layer;
         o.entities.append(e);
     }
 
     void paintPath(const QList<SubPath> &path, bool stroke, bool fill)
     {
-        if (path.isEmpty()) return;
+        if (path.isEmpty() || hidden) return;
         // A white fill hides what lies below it on paper; as geometry it would be a phantom outline.
         if (!stroke && fill && (gs.fill.color & 0xFFFFFF) == 0xFFFFFF) { ++o.whiteFillsSkipped; return; }
         ++o.vectorPathsCount;
+        o.fillsCount += fill;
+        o.whiteInkCount += stroke && (gs.stroke.color & 0xFFFFFF) == 0xFFFFFF;
         for (const SubPath &s : path) {
             QList<QPointF> pts = s.pts;
             const bool closed = s.closed || !stroke;
@@ -571,18 +797,37 @@ private:
                 b.bottom() < gs.clip.top() - 0.01 || b.top() > gs.clip.bottom() + 0.01) continue;
             const bool inside = b.left() >= gs.clip.left() - 0.01 && b.right() <= gs.clip.right() + 0.01 &&
                                 b.top() >= gs.clip.top() - 0.01 && b.bottom() <= gs.clip.bottom() + 0.01;
-            if (inside || !gs.clipIsRect) { emitPath(pts, closed, !stroke); continue; }
+            bool cut = !inside;
+            for (const auto &area : gs.clipAreas) {
+                if (!cut && !area->box.isEmpty()) {
+                    QList<QPointF> ring = pts;
+                    if (closed) ring.append(pts.first());
+                    const QList<QList<QPointF>> parts = insideAreas(ring);
+                    cut = parts.size() != 1 || parts.first() != ring;
+                    break;
+                }
+            }
+            if (!cut) {
+                if (!emitRound(s, !stroke)) emitPath(pts, closed, !stroke);
+                continue;
+            }
             if (closed) pts.append(pts.first());
+            const auto emitPiece = [&](const QList<QPointF> &chain) {
+                if (chain.size() < 2) return;
+                if (gs.clipAreas.isEmpty()) { emitPath(chain, false, !stroke); return; }
+                const QList<QList<QPointF>> parts = insideAreas(chain);
+                for (const QList<QPointF> &part : parts) emitPath(part, false, !stroke);
+            };
             QList<QPointF> piece;
             for (int i = 0; i + 1 < pts.size(); ++i) {
                 QPointF p = pts.at(i), q = pts.at(i + 1);
                 const QPointF q0 = q;
-                if (!clipSegment(p, q)) { emitPath(piece, false, !stroke); piece.clear(); continue; }
-                if (piece.isEmpty() || p != pts.at(i)) { emitPath(piece, false, !stroke); piece = {p}; }
+                if (!clipSegment(p, q)) { emitPiece(piece); piece.clear(); continue; }
+                if (piece.isEmpty() || p != pts.at(i)) { emitPiece(piece); piece = {p}; }
                 piece.append(q);
-                if (q != q0) { emitPath(piece, false, !stroke); piece.clear(); }
+                if (q != q0) { emitPiece(piece); piece.clear(); }
             }
-            emitPath(piece, false, !stroke);
+            emitPiece(piece);
         }
     }
 
@@ -596,9 +841,11 @@ private:
             const QTransform full = QTransform(gs.fontSize * gs.hScale, 0, 0, gs.fontSize, 0, gs.rise) * tm * gs.ctm;
             const QPointF a = full.map(QPointF(0, 0)), b = full.map(QPointF(w, 0)), up = full.map(QPointF(0, 1));
             const QString u = gs.font->toUnicode.value(code);
-            if (gs.renderMode != 3 && gs.renderMode != 7) {
+            if (gs.renderMode != 3 && gs.renderMode != 7 && !hidden) {
+                const QPointF one = full.map(QPointF(1, 0));
+                const double em = std::hypot(up.x() - a.x(), up.y() - a.y());
                 if (u.isEmpty() || u.at(0).unicode() == 0xFFFD) ++undecodable;
-                else if (!u.trimmed().isEmpty()) glyph(a, b, std::hypot(up.x() - a.x(), up.y() - a.y()), u);
+                else if (!u.trimmed().isEmpty()) glyph(a, b, em, em > 0.0 ? std::hypot(one.x() - a.x(), one.y() - a.y()) / em : 1.0, u);
             }
             double adv = w * gs.fontSize + gs.charSpace;
             if (step == 1 && code == 32) adv += gs.wordSpace;
@@ -607,24 +854,28 @@ private:
     }
 
     /// Glyphs arrive one by one from many producers; joins them along the baseline.
-    void glyph(QPointF a, QPointF b, double em, const QString &u)
+    void glyph(QPointF a, QPointF b, double em, double factor, const QString &u)
     {
         if (!gs.clip.adjusted(-em, -em, em, em).contains(a)) return;
+        for (const auto &area : gs.clipAreas) {
+            if (!area->contains((a + b) / 2) && !area->contains(a) && !area->contains(b)) return;
+        }
         ++visibleGlyphs;
         const double ang = std::atan2(b.y() - a.y(), b.x() - a.x());
-        if (mHasRun && qAbs(em - mRun.em) < 0.03 * em && qAbs(std::remainder(ang - mRun.angle, 2 * kPi)) < 0.01) {
+        if (mHasRun && qAbs(em - mRun.em) < 0.03 * em && qAbs(factor - mRun.widthFactor) < 0.03 * factor && mRun.color == gs.fill.color &&
+            qAbs(std::remainder(ang - mRun.angle, 2 * kPi)) < 0.01) {
             const double cx = std::cos(ang), cy = std::sin(ang);
             const QPointF d = a - mRun.end;
             const double along = d.x() * cx + d.y() * cy, across = qAbs(-d.x() * cy + d.y() * cx);
-            if (across < 0.15 * em && along > -0.4 * em && along < 1.0 * em) {
-                if (along > 0.18 * em) mRun.text += QLatin1Char(' ');
+            if (across < 0.15 * em && along > -0.4 * em * factor && along < em * factor) {
+                if (along > 0.18 * em * factor) mRun.text += QLatin1Char(' ');
                 mRun.text += u;
                 mRun.end = b;
                 return;
             }
         }
         flushText();
-        mRun = TextRun{a, b, ang, em, u, layer, gs.fill.color};
+        mRun = TextRun{a, b, ang, em, factor, u, layer, gs.fill.color};
         mHasRun = true;
     }
 
@@ -640,13 +891,15 @@ private:
     AiPdfVectorPage &o;
     GState gs;
     QString layer;
+    bool hidden = false;
+    QSet<int> hiddenGroups;
     QHash<QByteArray, std::shared_ptr<PdfFont>> mFonts;
     TextRun mRun;
     bool mHasRun = false;
 };
 
 // ── DXF ─────────────────────────────────────────────────────────────────────
-int nearestAci(QRgb c)
+const QList<QPair<int, QRgb>> &aciPalette()
 {
     static const QList<QPair<int, QRgb>> palette = [] {
         QList<QPair<int, QRgb>> p = {
@@ -660,13 +913,24 @@ int nearestAci(QRgb c)
         }
         return p;
     }();
+    return palette;
+}
+
+QRgb aciColor(int index)
+{
+    for (const auto &e : aciPalette()) if (e.first == index) return e.second;
+    return 0xFF000000;
+}
+
+int nearestAci(QRgb c)
+{
     c |= 0xFF000000;
     thread_local QHash<QRgb, int> local;
     const auto it = local.constFind(c);
     if (it != local.constEnd()) return *it;
     int best = 7;
     long bestD = LONG_MAX;
-    for (const auto &e : palette) {
+    for (const auto &e : aciPalette()) {
         const long dr = qRed(c) - qRed(e.second), dg = qGreen(c) - qGreen(e.second), db = qBlue(c) - qBlue(e.second);
         const long d = 3 * dr * dr + 4 * dg * dg + 2 * db * db;
         if (d < bestD) { bestD = d; best = e.first; }
@@ -723,6 +987,9 @@ public:
         for (const AiPdfVectorEntity &e : page.entities) {
             for (const QChar ch : QString(e.text + e.layer)) ascii = ascii && ch.unicode() < 127;
         }
+        // True colour needs R2004 or later: used when a colour is not one of the 255 indexed ones.
+        for (const AiPdfVectorEntity &e : page.entities) ascii = ascii && exactAci(e.color);
+        modern = !ascii;
         const QRectF x = page.modelExtents;
         g(0, "SECTION"); g(2, "HEADER");
         g(9, "$ACADVER"); g(1, ascii ? "AC1015" : "AC1021");
@@ -830,7 +1097,9 @@ private:
     {
         g(0, type); g(5, handle()); g(330, "1F"); g(100, "AcDbEntity"); g(8, dxfString(e.layer));
         if (e.dashed) g(6, "DASHED");
-        g(62, QByteArray::number(nearestAci(e.color)));
+        const bool white = (e.color & 0xFFFFFF) == 0xFFFFFF;
+        g(62, white ? QByteArray("255") : QByteArray::number(nearestAci(e.color)));
+        if (modern && !exactAci(e.color)) g(420, QByteArray::number(int(e.color & 0xFFFFFF)));
         if (e.kind != AiPdfVectorEntity::Kind::Text) g(370, QByteArray::number(lineweightCode(e.lineWidthMm)));
     }
     void entity(const AiPdfVectorEntity &e)
@@ -848,12 +1117,29 @@ private:
         case AiPdfVectorEntity::Kind::Text:
             head("TEXT", e);
             g(100, "AcDbText"); pt(10, e.points.at(0)); g(40, num(e.textHeight)); g(1, dxfString(e.text));
-            g(50, num(e.rotationDeg)); g(7, "Standard"); g(100, "AcDbText");
+            g(50, num(e.rotationDeg));
+            if (qAbs(e.widthFactor - 1.0) > 0.01) g(41, num(qBound(0.05, e.widthFactor, 20.0)));
+            g(7, "Standard"); g(100, "AcDbText");
             break;
+        case AiPdfVectorEntity::Kind::Circle:
+        case AiPdfVectorEntity::Kind::Arc: {
+            const bool arc = e.kind == AiPdfVectorEntity::Kind::Arc;
+            head(arc ? "ARC" : "CIRCLE", e);
+            g(100, "AcDbCircle"); pt(10, e.points.at(0)); g(40, num(e.radius));
+            if (arc) { g(100, "AcDbArc"); g(50, num(e.startDeg)); g(51, num(e.endDeg)); }
+            break;
+        }
         }
     }
 
+    static bool exactAci(QRgb c)
+    {
+        const int i = nearestAci(c);
+        return (c & 0xFFFFFF) == 0xFFFFFF || (c & 0xFFFFFF) == 0 || aciColor(i) == (c | 0xFF000000);
+    }
+
     QByteArray out;
+    bool modern = false;
     QSet<QString> seen;
     quint32 next = 0x100;
 };
@@ -886,6 +1172,7 @@ QString layerFor(const AiPdfVectorEntity &e, const QString &mode)
         const QString s = cleanLayerName(e.sourceLayer);
         if (!s.isEmpty()) return s;
     }
+    if ((e.color & 0xFFFFFF) == 0xFFFFFF) return QStringLiteral("PDF_WHITE");
     if (e.kind == AiPdfVectorEntity::Kind::Text) return QStringLiteral("PDF_TEXT");
     if (mode == QLatin1String("color")) {
         return QStringLiteral("PDF_COLOR_%1").arg(e.color & 0xFFFFFF, 6, 16, QLatin1Char('0')).toUpper();
@@ -924,6 +1211,8 @@ QJsonObject AiPdfVectorPage::statsJson() const
             case AiPdfVectorEntity::Kind::Line: ++lines; ++segments; break;
             case AiPdfVectorEntity::Kind::Polyline: ++polylines; segments += e.points.size() - (e.closed ? 0 : 1); break;
             case AiPdfVectorEntity::Kind::Text: ++texts; break;
+            case AiPdfVectorEntity::Kind::Circle: ++circles; break;
+            case AiPdfVectorEntity::Kind::Arc: ++arcs; break;
             }
         }
     }
@@ -947,6 +1236,10 @@ QJsonObject AiPdfVectorPage::statsJson() const
         {QStringLiteral("texts_count"), texts},
         {QStringLiteral("curves_flattened"), curvesFlattened},
         {QStringLiteral("white_fills_skipped"), whiteFillsSkipped},
+        {QStringLiteral("white_ink_count"), whiteInkCount},
+        {QStringLiteral("fills_as_outlines"), fillsCount},
+        {QStringLiteral("annotations_drawn"), annotationsDrawn},
+        {QStringLiteral("hidden_layers_skipped"), QJsonArray::fromStringList(hiddenLayers)},
         {QStringLiteral("text_source"), textSource},
         {QStringLiteral("layers"), layerObj},
         {QStringLiteral("model_extents_mm"), QJsonArray{modelExtents.left(), modelExtents.top(), modelExtents.right(), modelExtents.bottom()}},
@@ -1141,6 +1434,7 @@ bool AiPdfVectorExtractor::extractPage(const AiPdfVectorRequest &req, AiPdfVecto
     const QTransform toMm = pageToMm(page.geometry, out.pageMm);
 
     Interpreter in(file, req, out);
+    in.readHiddenLayers();
     in.run(page, toMm);
     if (in.cancelled) {
         out.error = QStringLiteral("Извлечение векторной геометрии остановлено пользователем.");
@@ -1149,22 +1443,34 @@ bool AiPdfVectorExtractor::extractPage(const AiPdfVectorRequest &req, AiPdfVecto
     if (in.damaged || file.damaged()) out.limitations.append(QStringLiteral("PDF повреждён или часть его потоков не поддерживается: геометрия может быть неполной."));
     if (in.truncated) out.limitations.append(QStringLiteral("Достигнут предел %1 объектов: геометрия неполная.").arg(kMaxEntities));
 
+    if (!out.hiddenLayers.isEmpty()) {
+        out.limitations.append(QStringLiteral("Слои, выключенные в PDF, не перенесены: %1.").arg(out.hiddenLayers.join(QStringLiteral(", "))));
+    }
+    if (out.rasterImagesCount > 0 && out.vectorPathsCount > 0) {
+        out.limitations.append(QStringLiteral("Растровые изображения на листе (%1) не перенесены.").arg(out.rasterImagesCount));
+    }
+    if (in.annotationsWithoutLook > 0) {
+        out.limitations.append(QStringLiteral("Примечания PDF без сохранённого изображения (%1) не перенесены.").arg(in.annotationsWithoutLook));
+    }
+
     // Cap height of common fonts is close to 0.72 em; DXF text height is a cap height.
     constexpr double kCapHeight = 0.72;
     out.textSource = QStringLiteral("none");
-    auto addText = [&](QPointF paper, double em, double angleDeg, const QString &t, QRgb color, const QString &src) {
+    auto addText = [&](QPointF paper, double em, double angleDeg, const QString &t, QRgb color, const QString &src, double factor) {
         AiPdfVectorEntity e;
         e.kind = AiPdfVectorEntity::Kind::Text;
         e.points = {paper * req.drawingScale};
         e.text = t;
         e.textHeight = qMax(0.01, em * kCapHeight * req.drawingScale);
         e.rotationDeg = angleDeg < -1e-6 ? angleDeg + 360.0 : qMax(0.0, angleDeg);
+        e.widthFactor = factor;
         e.color = color;
         e.sourceLayer = src;
+        out.whiteInkCount += (color & 0xFFFFFF) == 0xFFFFFF;
         out.entities.append(e);
     };
     if (req.includeText && in.undecodable == 0) {
-        for (const TextRun &r : std::as_const(in.runs)) addText(r.start, r.em, qRadiansToDegrees(r.angle), r.text, r.color, r.source);
+        for (const TextRun &r : std::as_const(in.runs)) addText(r.start, r.em, qRadiansToDegrees(r.angle), r.text, r.color, r.source, r.widthFactor);
         if (!in.runs.isEmpty()) out.textSource = QStringLiteral("content_stream");
     } else if (req.includeText) {
         // Fonts without a usable ToUnicode map: PDFium knows more encodings but not the rotation.
@@ -1175,7 +1481,7 @@ bool AiPdfVectorExtractor::extractPage(const AiPdfVectorRequest &req, AiPdfVecto
                 const QRectF n = fr.region.normalizedRect;
                 const double h = n.height() * out.pageMm.height();
                 addText(QPointF(n.left() * out.pageMm.width(), (1.0 - n.bottom()) * out.pageMm.height()),
-                        h / kCapHeight, 0.0, fr.text, 0xFF000000, {});
+                        h / kCapHeight, 0.0, fr.text, 0xFF000000, {}, 1.0);
             }
             out.textSource = QStringLiteral("qpdf_text_layer");
             out.limitations.append(QStringLiteral("Кодировка части шрифтов нестандартная: текст взят из текстового слоя, поворот надписей не восстановлен."));
@@ -1184,13 +1490,17 @@ bool AiPdfVectorExtractor::extractPage(const AiPdfVectorRequest &req, AiPdfVecto
         }
     }
 
+    if (out.whiteInkCount > 0) {
+        out.limitations.append(QStringLiteral("Белые линии и надписи (%1) вынесены на слой PDF_WHITE: на белом листе они не видны.").arg(out.whiteInkCount));
+    }
+
     double x0 = 1e18, y0 = 1e18, x1 = -1e18, y1 = -1e18;
     const QString mode = req.layerMode.trimmed().toLower();
     for (AiPdfVectorEntity &e : out.entities) {
         e.layer = layerFor(e, mode);
         for (const QPointF &p : std::as_const(e.points)) {
-            x0 = qMin(x0, p.x()); y0 = qMin(y0, p.y());
-            x1 = qMax(x1, p.x()); y1 = qMax(y1, p.y());
+            x0 = qMin(x0, p.x() - e.radius); y0 = qMin(y0, p.y() - e.radius);
+            x1 = qMax(x1, p.x() + e.radius); y1 = qMax(y1, p.y() + e.radius);
         }
     }
     if (x1 >= x0) out.modelExtents = QRectF(x0, y0, x1 - x0, y1 - y0);
