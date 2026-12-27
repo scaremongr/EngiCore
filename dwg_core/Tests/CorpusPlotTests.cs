@@ -573,6 +573,24 @@ namespace AiDwgCore.Tests
                 $"Corpus DXF: {back.ModelSpace.Entities.Count()} objects of 2 in the model space: " + string.Join("; ", warnings));
         }
 
+        /// <summary>A stray object may be left out of the picture, but not silently; a drawing smaller than one unit fills the picture.</summary>
+        internal static void CheckPictureBounds(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_bounds")).FullName;
+            var doc = new CadDocument(ACadVersion.AC1032);
+            for (int i = 0; i < 12; i++) doc.ModelSpace.Entities.Add(new Line(new XYZ(i, 0, 0), new XYZ(i, 10, 0)));
+            doc.ModelSpace.Entities.Add(new Line(new XYZ(90000, 90000, 0), new XYZ(90001, 90000, 0)));
+            var res = Export(doc, dir, "stray", "Model", out _);
+            check(res.ToString().Contains("далеко от остального"), "Corpus bounds: a stray object is dropped silently (export)");
+            res = DwgRenderer.Render(new JObject { ["file_path"] = Path.Combine(dir, "stray.dwg"), ["output_dir"] = dir });
+            check(res["parser_warnings"].ToString().Contains("далеко от остального"), "Corpus bounds: a stray object is dropped silently (picture)");
+
+            var small = DwgRenderer.NormalizeAndPadBounds(new Box2D(0, 0, 0.4, 0.3), 0.05);
+            check(small.Width < 0.5 && small.Height < 0.4, $"Corpus bounds: 0.4 x 0.3 is shown in a field of {small.Width} x {small.Height}");
+            var flat = DwgRenderer.NormalizeAndPadBounds(new Box2D(0, 5, 0.4, 5), 0.05);
+            check(flat.IsValid && flat.Height > 0.01 && flat.Height < 0.2, $"Corpus bounds: a horizontal line gets the height {flat.Height}");
+        }
+
         internal static void CheckPdfComparer(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_compare")).FullName;

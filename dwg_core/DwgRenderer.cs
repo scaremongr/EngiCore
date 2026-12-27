@@ -191,7 +191,8 @@ namespace AiDwgCore
                     break;
                 }
                 idx++;
-                var bounds = CollectLayoutBounds(doc, lay);
+                var bounds = CollectLayoutBounds(doc, lay, out int leftOut);
+                if (leftOut > 0) warnings.Add(LeftOutWarning(lay, leftOut));
                 bounds = NormalizeAndPadBounds(bounds, lay.IsPaperSpace ? 0.025 : 0.045);
 
                 ComputeImageDimensions(bounds, maxPx, out int imgW, out int imgH);
@@ -258,6 +259,8 @@ namespace AiDwgCore
                 ["undrawn_entities"] = report.ToJson(),
                 ["available_layouts"] = new JArray(allLayouts.Select(l => l.Name)),
                 ["empty_layouts"] = new JArray(emptyLayouts),
+                // Sheets with content that are not in "images", for example a sheet with a single viewport.
+                ["skipped_layouts"] = new JArray(notRendered.Select(l => l.Name).Except(emptyLayouts)),
                 ["images"] = renderedArr,
                 ["resolved_xrefs"] = xrefCtx.ToSummaryJson(),
                 ["parser_warnings"] = new JArray(warnings)
@@ -682,10 +685,12 @@ namespace AiDwgCore
             foreach (var lay in targets)
             {
                 pageIdx++;
-                var bounds = CollectLayoutBounds(doc, lay);
+                var bounds = CollectLayoutBounds(doc, lay, out int leftOut);
                 var plan = ResolvePlotPlan(doc, lay, bounds, path, paperFormatSpec, scaleDenom,
                     explicitRotDeg, explicitPlotStyle, explicitPlotStylePath, styleSearchPaths,
                     respectPlotSettings, strictMode, boundaryGuard);
+                if (leftOut > 0 && !plan.PlotSource.Contains("window") && !plan.PlotSource.Contains("limits"))
+                    plan.Warnings.Add(LeftOutWarning(lay, leftOut));
                 var exportView = plan.ExportView;
                 var pageMm = plan.PageMm;
                 double unitsPerMm = plan.UnitsPerMm;
@@ -885,8 +890,17 @@ namespace AiDwgCore
 
         internal static Box2D CollectLayoutBounds(CadDocument doc, LayoutSlice lay)
         {
-            return CollectLayoutBoundsDetailed(doc, lay, allowOutlierTrim: true, out _, out _, out _);
+            return CollectLayoutBounds(doc, lay, out _);
         }
+
+        /// <param name="leftOut">Objects far away from the rest that the box does not cover.</param>
+        internal static Box2D CollectLayoutBounds(CadDocument doc, LayoutSlice lay, out int leftOut)
+        {
+            return CollectLayoutBoundsDetailed(doc, lay, allowOutlierTrim: true, out _, out _, out leftOut);
+        }
+
+        internal static string LeftOutWarning(LayoutSlice lay, int count) =>
+            $"Лист '{lay.Name}': {count} объект(ов) далеко от остального чертежа не попали в изображаемую область.";
 
         /// <summary>
         /// Computes layout world bounds while skipping Defpoints helper dots and trimming extreme stray
@@ -920,7 +934,11 @@ namespace AiDwgCore
                 var b = GeometryMath2D.ComputeEntityBounds(ent, Xform2D.Identity);
                 if (!b.IsValid) continue;
                 // Skip degenerate single entities with astronomical corrupted span (> 1e7 world units)
-                if (b.Width > 1e7 || b.Height > 1e7) continue;
+                if (b.Width > 1e7 || b.Height > 1e7)
+                {
+                    trimmedOutliersCountOut++;
+                    continue;
+                }
 
                 bool isViewport = ent is Viewport;
                 bool isDefpoints = ent.Layer != null &&
@@ -1031,7 +1049,7 @@ namespace AiDwgCore
             if (trimmed > 0 && enoughInliers && hugeEmptyReduction)
             {
                 wasTrimmedOut = true;
-                trimmedOutliersCountOut = trimmed;
+                trimmedOutliersCountOut += trimmed;
                 return inlierBox;
             }
 
@@ -1045,8 +1063,11 @@ namespace AiDwgCore
 
             double w = bounds.Width;
             double h = bounds.Height;
-            if (w < 1.0) { bounds.MinX -= 50; bounds.MaxX += 50; w = bounds.Width; }
-            if (h < 1.0) { bounds.MinY -= 50; bounds.MaxY += 50; h = bounds.Height; }
+            // A drawing in metres or inches may be smaller than one unit: only its proportions matter here.
+            double larger = Math.Max(w, h);
+            double pad = larger > 1e-9 ? larger * 0.05 : 50.0;
+            if (w < larger * 0.02 || larger <= 1e-9) { bounds.MinX -= pad; bounds.MaxX += pad; w = bounds.Width; }
+            if (h < larger * 0.02 || larger <= 1e-9) { bounds.MinY -= pad; bounds.MaxY += pad; h = bounds.Height; }
 
             return bounds.Inflate(w * padRatio, h * padRatio);
         }

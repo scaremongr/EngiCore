@@ -92,6 +92,8 @@ namespace AiDwgCore.Tests
             passed.Add("corpus_missing_paper");
             CorpusPlotTests.CheckRenamedModelSpace(dir, Assert);
             passed.Add("corpus_dxf_model_space");
+            CorpusPlotTests.CheckPictureBounds(dir, Assert);
+            passed.Add("corpus_picture_bounds");
             CorpusPlotTests.CheckPdfComparer(dir, Assert);
             passed.Add("corpus_pdf_comparer");
             CorpusPlotTests.CheckAttributesAndLayouts(dir, Assert);

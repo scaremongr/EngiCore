@@ -314,10 +314,12 @@ namespace AiDwgCore.Rendering
                         string stage = !string.IsNullOrEmpty(stampInfo.stage) ? stampInfo.stage : albumStage;
                         if (string.IsNullOrEmpty(albumCode) && !string.IsNullOrEmpty(code)) albumCode = code;
 
-                        var bounds = DwgRenderer.CollectLayoutBounds(doc, lay);
+                        var bounds = DwgRenderer.CollectLayoutBounds(doc, lay, out int leftOut);
                         var plan = DwgRenderer.ResolvePlotPlan(doc, lay, bounds, fPath, reqPaper, reqScale,
                             reqRotDeg, reqPlotStyleItem, reqPlotStylePathItem, styleSearchPaths,
                             respectPlotSettings, strictMode, boundaryGuard);
+                        if (leftOut > 0 && !plan.PlotSource.Contains("window") && !plan.PlotSource.Contains("limits"))
+                            plan.Warnings.Add(DwgRenderer.LeftOutWarning(lay, leftOut));
                         var exportView = plan.ExportView;
                         var pageMm = plan.PageMm;
                         double unitsPerMm = plan.UnitsPerMm;
