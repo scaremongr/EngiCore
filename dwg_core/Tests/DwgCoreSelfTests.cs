@@ -90,6 +90,10 @@ namespace AiDwgCore.Tests
             passed.Add("cad12_layout_density_orientations_and_overlaps");
             RenderParityTests.CheckPngSvgPdfParity(dir, Assert);
             passed.Add("cad13_render_parity_png_svg_pdf");
+            FeederCalculatorTests.CheckCableMarks(Assert);
+            FeederCalculatorTests.CheckFeederRows(Assert);
+            FeederCalculatorTests.CheckFeederTableDrawing(dir, Assert);
+            passed.Add("eom_feeder_table_calculation");
             Cad14BoqLoopTests.CheckBoqCritiqueLoop(dir, Assert);
             passed.Add("cad14_boq_generation_and_critique_loop");
             Cad3DBoundaryTests.CheckBoundaryMatrix(dir, Assert);
