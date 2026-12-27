@@ -1734,22 +1734,6 @@ bool writeUtf8DomFile(const QString &path, const QDomDocument &dom, QString *err
     return true;
 }
 
-bool sqrefOverlapsMinRow(const QString &sqref, int minRow1)
-{
-    const QStringList tokens = sqref.split(QRegularExpression(QStringLiteral("[\\s,;]+")), Qt::SkipEmptyParts);
-    for (const QString &tok : tokens) {
-        const QStringList parts = tok.split(QLatin1Char(':'));
-        int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
-        if (parts.size() >= 1 && parseCellCoord(parts.at(0), r1, c1)) {
-            if (r1 >= minRow1) return true;
-        }
-        if (parts.size() >= 2 && parseCellCoord(parts.at(1), r2, c2)) {
-            if (r2 >= minRow1) return true;
-        }
-    }
-    return false;
-}
-
 int resolveSheetIdxByJsonSpec(const QList<QPair<QString, QString>> &sheets, const QJsonValue &sheetSpec, int defaultIdx)
 {
     if (sheets.isEmpty()) return -1;
@@ -2482,9 +2466,49 @@ bool AiExcelStructuralRefPlan::shiftWorksheetMetadata(QDomDocument &wsDom,
     }
     if (same) shiftSortRefs(wsDom.documentElement(), thresholdRow1, delta, changed);
 
-    // Links to a place in the workbook keep pointing at the same cell.
+    if (same) {
+        // A manual page break belongs to the row below it (id + 1).
+        const QDomElement breaks = xlFirstChildByLocal(wsDom.documentElement(), QStringLiteral("rowBreaks"));
+        QSet<int> kept;
+        for (QDomElement brk : xlDirectChildrenByLocal(breaks, QStringLiteral("brk"))) {
+            const int id = xlAttrLocal(brk, QStringLiteral("id")).toInt();
+            const int below = id + 1;
+            const int moved = below < thresholdRow1 ? below : qMax(thresholdRow1, below + delta);
+            if (moved <= 1 || moved > kExcelMaxRow || kept.contains(moved)) {
+                removeWithEmptyParents(brk);
+                changed = true;
+                continue;
+            }
+            kept.insert(moved);
+            if (moved == below) continue;
+            brk.setAttribute(QStringLiteral("id"), moved - 1);
+            changed = true;
+        }
+        if (!kept.isEmpty() && breaks.hasAttribute(QStringLiteral("manualBreakCount"))) {
+            int manual = 0;
+            for (const QDomElement &brk : xlDirectChildrenByLocal(breaks, QStringLiteral("brk"))) manual += xlAttrLocal(brk, QStringLiteral("man")) == QLatin1String("1");
+            QDomElement(breaks).setAttribute(QStringLiteral("manualBreakCount"), manual);
+        }
+    }
+
+    // A link moves with its cell, and links to a place in the workbook keep pointing at the same cell.
     const QDomElement links = xlFirstChildByLocal(wsDom.documentElement(), QStringLiteral("hyperlinks"));
     for (QDomElement hl : xlDirectChildrenByLocal(links, QStringLiteral("hyperlink"))) {
+        if (same) {
+            const QString ref = xlAttrLocal(hl, QStringLiteral("ref"));
+            QString next;
+            QPair<int, int> b0, b1;
+            if (!shiftSqref(ref, thresholdRow1, delta, next, b0, b1, errOut)) return false;
+            if (next.isEmpty()) {
+                removeWithEmptyParents(hl);
+                changed = true;
+                continue;
+            }
+            if (next != ref) {
+                hl.setAttribute(QStringLiteral("ref"), next);
+                changed = true;
+            }
+        }
         const QString place = xlAttrLocal(hl, QStringLiteral("location"));
         if (place.isEmpty()) continue;
         bool ch = false;
@@ -2857,23 +2881,8 @@ bool AiExcelStructuralRefPlan::buildAndValidateFromArgs(const QString &workDir,
     // Check targeted sheets for unsupported metadata & formulas
     for (auto it = minThresholdBySheet.constBegin(); it != minThresholdBySheet.constEnd(); ++it) {
         const QString &shName = it.key();
-        const int minRow = it.value();
         if (!sheetDoms.contains(shName)) continue;
         const QDomElement wsRoot = sheetDoms[shName].documentElement();
-
-        const QDomElement hls = xlFirstChildByLocal(wsRoot, QStringLiteral("hyperlinks"));
-        for (const QDomElement &hl : xlDirectChildrenByLocal(hls, QStringLiteral("hyperlink"))) {
-            if (sqrefOverlapsMinRow(xlAttrLocal(hl, QStringLiteral("ref")), minRow)) {
-                return fail(QStringLiteral("Структурная правка отклонена: лист '%1' содержит гиперссылки, затрагиваемые сдвигом строк.").arg(shName));
-            }
-        }
-
-        const QDomElement rowBreaks = xlFirstChildByLocal(wsRoot, QStringLiteral("rowBreaks"));
-        for (const QDomElement &brk : xlDirectChildrenByLocal(rowBreaks, QStringLiteral("brk"))) {
-            if (xlAttrLocal(brk, QStringLiteral("id")).toInt() >= minRow) {
-                return fail(QStringLiteral("Структурная правка отклонена: лист '%1' содержит разрывы страниц (rowBreaks), затрагиваемые сдвигом строк.").arg(shName));
-            }
-        }
 
         // Validate autoFilter ref transform across ops for this sheet
         const QDomElement afEl = xlFirstChildByLocal(wsRoot, QStringLiteral("autoFilter"));
@@ -2951,16 +2960,33 @@ bool AiExcelStructuralRefPlan::buildAndValidateFromArgs(const QString &workDir,
                 if (fEl.isNull()) continue;
                 const QString fType = xlAttrLocal(fEl, QStringLiteral("t")).trimmed().toLower();
                 const QString origFormula = fEl.text();
-                if ((fType == QLatin1String("array") || fType == QLatin1String("datatable")) &&
-                    (minThresholdBySheet.contains(shName) || !origFormula.isEmpty())) {
-                    // Check if array/dataTable formula belongs to shifted sheet or references one
-                    bool hitsTarget = minThresholdBySheet.contains(shName);
-                    for (auto mtIt = minThresholdBySheet.constBegin(); !hitsTarget && mtIt != minThresholdBySheet.constEnd(); ++mtIt) {
-                        hitsTarget = formulaMayReferenceSheet(origFormula, mtIt.key(), shName);
-                    }
-                    if (hitsTarget) {
-                        return fail(QStringLiteral("Структурная правка отклонена: лист '%1' (ячейка %2) содержит формулу типа '%3', не поддерживаемую при сдвиге строк.")
-                                        .arg(shName, xlAttrLocal(cEl, QStringLiteral("r")), fType));
+                if (fType == QLatin1String("datatable") && minThresholdBySheet.contains(shName)) {
+                    return fail(QStringLiteral("Структурная правка отклонена: лист '%1' (ячейка %2) содержит формулу типа '%3', не поддерживаемую при сдвиге строк.")
+                                    .arg(shName, xlAttrLocal(cEl, QStringLiteral("r")), fType));
+                }
+                if (fType == QLatin1String("array")) {
+                    // A {=...} range moves as a whole; Excel does not allow changing a part of it either.
+                    const QStringList ends = xlAttrLocal(fEl, QStringLiteral("ref")).split(QLatin1Char(':'));
+                    int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+                    const bool known = parseCellCoord(ends.first(), r1, c1) && parseCellCoord(ends.last(), r2, c2);
+                    for (const AiExcelStructuralEditOp &op : planOut.ops) {
+                        if (op.sheetName != shName) continue;
+                        const int at = op.startRow1;
+                        bool cut = !known;
+                        if (op.kind == AiExcelStructuralEditOp::Kind::InsertRows) {
+                            cut = cut || (r1 < at && at <= r2);
+                            if (r1 >= at) { r1 += op.count; r2 += op.count; }
+                        } else {
+                            const int end = at + op.count - 1;
+                            const bool whole = at <= r1 && r2 <= end;
+                            cut = cut || (!whole && at <= r2 && r1 <= end);
+                            if (whole) break;
+                            if (r1 > end) { r1 -= op.count; r2 -= op.count; }
+                        }
+                        if (cut) {
+                            return fail(QStringLiteral("Структурная правка отклонена: строки проходят через диапазон формулы массива %1!%2. Excel тоже не даёт менять часть массива.")
+                                            .arg(shName, xlAttrLocal(fEl, QStringLiteral("ref"))));
+                        }
                     }
                 }
 

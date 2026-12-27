@@ -747,6 +747,40 @@ private slots:
         QVERIFY(checked >= 600);
         QVERIFY2(bad.isEmpty(), qPrintable(QString("%1 of %2 differ\n").arg(bad.size()).arg(checked) + bad.mid(0, 60).join('\n')));
     }
+    // Used by excel_edit_safety.py: runs the listed engine calls and writes their results. Does nothing otherwise.
+    void ok_jobsOfExternalScript()
+    {
+        QFile jobs(qEnvironmentVariable("AICORE_EXCEL_JOBS"));
+        if (jobs.fileName().isEmpty()) return;
+        QVERIFY(jobs.open(QIODevice::ReadOnly));
+        QJsonArray results;
+        for (const QJsonValue &v : QJsonDocument::fromJson(jobs.readAll()).array()) {
+            const QString tool = v.toObject().value("tool").toString();
+            const QJsonObject args = v.toObject().value("args").toObject();
+            QJsonObject r;
+            if (tool == "edit") r = AiCadOfficeEngine::editExcelDocument(args);
+            if (tool == "build") r = AiExcelProEngine::buildExcelPro(args);
+            if (tool == "merge") r = AiExcelProEngine::mergeExcelSpecs(args);
+            if (tool == "evaluate") r = evalFile(args.value("file_path").toString()).toJson();
+            if (tool == "extract") {
+                AiExcelSpecExtractResult x;
+                QString err;
+                AiExcelProEngine::extractSpecificationItems(args.value("file_path").toString(), args, x, &err);
+                QJsonArray rows;
+                const auto add = [&](const QString &kind, const QString &sheet, int row, const QString &name, const QString &unit, const QJsonValue &qty) {
+                    rows.append(QJsonObject{{"kind", kind}, {"sheet", sheet}, {"row", row}, {"name", name}, {"unit", unit}, {"qty", qty}});
+                };
+                for (const AiExcelSpecItem &i : x.items) add("item", i.sheet, i.row, i.name, i.unit, i.qty);
+                for (const AiExcelSpecItem &i : x.uncertainItems) add("uncertain", i.sheet, i.row, i.name, i.unit, i.qty);
+                for (const AiExcelSpecSkippedRow &i : x.skippedRows) add(i.reason, i.sheet, i.row, i.text, {}, {});
+                r = {{"ok", err.isEmpty()}, {"error", err}, {"complete", x.complete}, {"rows", rows}, {"warnings", QJsonArray::fromStringList(x.warnings)}};
+            }
+            results.append(r);
+        }
+        QFile out(jobs.fileName() + ".out");
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        out.write(QJsonDocument(results).toJson(QJsonDocument::Compact));
+    }
     void ok_namesSheetsAndCycles()
     {
         const QString names = "<definedNames><definedName name=\"НДС\">0.2</definedName><definedName name=\"Rate\">'Лист 2'!$A$1</definedName><definedName name=\"Rate\" localSheetId=\"1\">'2024'!$A$1</definedName></definedNames>";

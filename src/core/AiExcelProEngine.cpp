@@ -2328,13 +2328,12 @@ void shiftWorksheetRows(QDomDocument &dom,
                 }
                 if (fEl.hasAttribute(QStringLiteral("ref"))) {
                     const QStringList parts = fEl.attribute(QStringLiteral("ref")).split(':');
-                    if (parts.size() == 2) {
-                        int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
-                        if (parseCellRef(parts[0], r1, c1) && parseCellRef(parts[1], r2, c2)) {
-                            if (r1 >= thresholdRow1) r1 = qMax(1, r1 + delta);
-                            if (r2 >= thresholdRow1) r2 = qMax(r1, r2 + delta);
-                            fEl.setAttribute(QStringLiteral("ref"), colToLetters(c1) + QString::number(r1) + QLatin1Char(':') + colToLetters(c2) + QString::number(r2));
-                        }
+                    int r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+                    if (parseCellRef(parts.first(), r1, c1) && parseCellRef(parts.last(), r2, c2)) {
+                        if (r1 >= thresholdRow1) r1 = qMax(1, r1 + delta);
+                        if (r2 >= thresholdRow1) r2 = qMax(r1, r2 + delta);
+                        const QString last = parts.size() > 1 ? QLatin1Char(':') + colToLetters(c2) + QString::number(r2) : QString();
+                        fEl.setAttribute(QStringLiteral("ref"), colToLetters(c1) + QString::number(r1) + last);
                     }
                 }
             }

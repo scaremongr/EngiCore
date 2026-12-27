@@ -1040,8 +1040,17 @@ QJsonObject execRecalculateExcelFormulasTool(const QJsonObject &arguments)
                 op.kind = AiExcelCellEditOp::Kind::SetText;
                 op.textValue = eo.value(QStringLiteral("text_value")).toString();
             } else {
+                // A missing or unreadable number must not become 0 in the file.
+                const QJsonValue nv = eo.value(QStringLiteral("number_value"));
+                bool ok = nv.isDouble();
                 op.kind = AiExcelCellEditOp::Kind::SetNumber;
-                op.numberValue = eo.value(QStringLiteral("number_value")).toDouble(0.0);
+                op.numberValue = ok ? nv.toDouble() : nv.toString().trimmed().toDouble(&ok);
+                if (!ok || !std::isfinite(op.numberValue)) {
+                    return QJsonObject{
+                        {QStringLiteral("ok"), false},
+                        {QStringLiteral("error"), QStringLiteral("Правка ячейки «%1» отклонена, файл не записан: укажите number_value числом, text_value или formula.").arg(op.cellRef)}
+                    };
+                }
             }
             req.edits.append(op);
         }
