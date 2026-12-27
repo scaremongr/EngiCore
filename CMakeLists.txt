@@ -126,6 +126,7 @@ set(AICORE_CORE_HEADERS
     src/core/runtime/AiParallelReadScheduler.h
     src/core/runtime/AiPlanStagingService.h
     src/core/runtime/AiProjectKnowledgeIndex.h
+    src/core/runtime/AiProjectSemanticGraph.h
     src/core/runtime/AiRunCheckpointStore.h
     src/core/runtime/AiRunContext.h
     src/core/runtime/AiSpecialistDelegator.h
@@ -246,6 +247,7 @@ set(AICORE_CORE_SOURCES
     src/core/runtime/AiParallelReadScheduler.cpp
     src/core/runtime/AiPlanStagingService.cpp
     src/core/runtime/AiProjectKnowledgeIndex.cpp
+    src/core/runtime/AiProjectSemanticGraph.cpp
     src/core/runtime/AiRunCheckpointStore.cpp
     src/core/runtime/AiRunContext.cpp
     src/core/runtime/AiSpecialistDelegator.cpp
@@ -660,6 +662,24 @@ if(AICORE_BUILD_TESTS)
     add_test(NAME AiCoreWave4Tests COMMAND AiCoreWave4Tests -v1 -o -,txt)
     if(TARGET AiCoreCheck)
         add_dependencies(AiCoreWave4Tests AiCoreCheck)
+    endif()
+
+    add_executable(AiCoreProjectGraphTests
+        tests/tst_AiProjectGraphAndCi.cpp
+        tests/AiTestFixtures.h
+        tests/AiTestFixtures.cpp
+    )
+    target_link_libraries(AiCoreProjectGraphTests PRIVATE AiCore::Core Qt6::Test Qt6::Xml Qt6::Sql Qt6::Network Qt6::Pdf)
+    if(AICORE_BUILD_UI)
+        target_link_libraries(AiCoreProjectGraphTests PRIVATE AiCore::Ui Qt6::Widgets)
+        target_compile_definitions(AiCoreProjectGraphTests PRIVATE AICORE_HAS_UI=1)
+    endif()
+    if(MSVC)
+        target_compile_options(AiCoreProjectGraphTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
+    endif()
+    add_test(NAME AiCoreProjectGraphTests COMMAND AiCoreProjectGraphTests -v1 -o -,txt)
+    if(TARGET AiCoreCheck)
+        add_dependencies(AiCoreProjectGraphTests AiCoreCheck)
     endif()
 
     if(AICORE_BUILD_UI)

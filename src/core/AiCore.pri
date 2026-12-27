@@ -94,6 +94,7 @@ HEADERS += \
     $$PWD/runtime/AiParallelReadScheduler.h \
     $$PWD/runtime/AiPlanStagingService.h \
     $$PWD/runtime/AiProjectKnowledgeIndex.h \
+    $$PWD/runtime/AiProjectSemanticGraph.h \
     $$PWD/runtime/AiRunCheckpointStore.h \
     $$PWD/runtime/AiRunContext.h \
     $$PWD/runtime/AiSpecialistDelegator.h \
@@ -213,6 +214,7 @@ SOURCES += \
     $$PWD/runtime/AiParallelReadScheduler.cpp \
     $$PWD/runtime/AiPlanStagingService.cpp \
     $$PWD/runtime/AiProjectKnowledgeIndex.cpp \
+    $$PWD/runtime/AiProjectSemanticGraph.cpp \
     $$PWD/runtime/AiRunCheckpointStore.cpp \
     $$PWD/runtime/AiRunContext.cpp \
     $$PWD/runtime/AiSpecialistDelegator.cpp \

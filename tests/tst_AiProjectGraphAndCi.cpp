@@ -1,0 +1,401 @@
+#include <QtTest>
+
+#include "AiDwgEngine.h"
+#include "AiHostBridge.h"
+#include "AiTestFixtures.h"
+#include "AiToolCancellation.h"
+#include "engineering/AiIfcModelIndex.h"
+#include "engineering/AiParametric3dEngine.h"
+#include "engineering/AiStepExchange.h"
+#include "runtime/AiProjectSemanticGraph.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFont>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QPainter>
+#include <QPdfWriter>
+#include <QTemporaryDir>
+#include <atomic>
+
+namespace {
+
+bool writeSimplePdfWithText(const QString &pdfPath, const QStringList &lines, QString *errOut = nullptr)
+{
+    QPdfWriter writer(pdfPath);
+    writer.setPageSize(QPageSize(QPageSize::A4));
+    writer.setResolution(150);
+    QPainter painter(&writer);
+    if (!painter.isActive()) {
+        if (errOut) *errOut = QStringLiteral("QPainter failed to open QPdfWriter");
+        return false;
+    }
+    QFont font(QStringLiteral("DejaVu Sans"), 11);
+    painter.setFont(font);
+    int y = 120;
+    for (const QString &line : lines) {
+        painter.drawText(80, y, line);
+        y += 45;
+    }
+    painter.end();
+    return QFileInfo::exists(pdfPath) && QFileInfo(pdfPath).size() > 100;
+}
+
+bool writeMinimalAsciiDxf(const QString &dxfPath, const QString &text1, const QString &text2, const QString &axisLabel)
+{
+    QFile f(dxfPath);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) return false;
+    QTextStream ts(&f);
+    ts << "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n"
+       << "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n0\nLAYER\n2\n0\n70\n0\n62\n7\n6\nCONTINUOUS\n"
+       << "0\nLAYER\n2\nAXES\n70\n0\n62\n1\n6\nCONTINUOUS\n"
+       << "0\nLAYER\n2\nEOM_EQUIP\n70\n0\n62\n3\n6\nCONTINUOUS\n"
+       << "0\nENDTAB\n0\nENDSEC\n"
+       << "0\nSECTION\n2\nENTITIES\n"
+       << "0\nTEXT\n5\n1A1\n8\nEOM_EQUIP\n10\n100.0\n20\n200.0\n30\n0.0\n40\n5.0\n1\n" << text1 << "\n"
+       << "0\nTEXT\n5\n1A2\n8\nEOM_EQUIP\n10\n150.0\n20\n220.0\n30\n0.0\n40\n5.0\n1\n" << text2 << "\n"
+       << "0\nTEXT\n5\n1A3\n8\nAXES\n10\n10.0\n20\n10.0\n30\n0.0\n40\n5.0\n1\n" << axisLabel << "\n"
+       << "0\nENDSEC\n0\nEOF\n";
+    return true;
+}
+
+class MockDmsHostBridge : public IAiHostBridge
+{
+public:
+    QList<AiHostDocumentInfo> docs;
+    QHash<int, QString> sourceFileByDocId;
+    mutable int downloadCalls = 0;
+
+    QList<AiHostDocumentInfo> listProjectDrawings(int projectId,
+                                                  const QString &sectionFilter,
+                                                  int maxCount) const override
+    {
+        QList<AiHostDocumentInfo> out;
+        for (const auto &d : docs) {
+            if (projectId > 0 && d.projectId != projectId) continue;
+            if (!sectionFilter.isEmpty() && d.section.compare(sectionFilter, Qt::CaseInsensitive) != 0) continue;
+            out.append(d);
+            if (maxCount > 0 && out.size() >= maxCount) break;
+        }
+        return out;
+    }
+
+    bool downloadDocumentFile(int docId, const QString &destPath, QString *errOut = nullptr) const override
+    {
+        ++downloadCalls;
+        const QString src = sourceFileByDocId.value(docId);
+        if (src.isEmpty() || !QFile::exists(src)) {
+            if (errOut) *errOut = QStringLiteral("Mock DMS doc %1 missing").arg(docId);
+            return false;
+        }
+        QFile::remove(destPath);
+        if (!QFile::copy(src, destPath)) {
+            if (errOut) *errOut = QStringLiteral("Copy failed");
+            return false;
+        }
+        return true;
+    }
+};
+
+} // namespace
+
+class tst_AiProjectGraphAndCi : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void testW601HomoglyphNormalizationAndKeyMatching();
+    void testW601MultiFormatIndexingIncrementalCacheAndEdges();
+    void testW601HostDmsBridgeIncrementalIndexingAndCancel();
+};
+
+void tst_AiProjectGraphAndCi::testW601HomoglyphNormalizationAndKeyMatching()
+{
+    // Cyrillic vs Latin homoglyphs: А/A, В/B, С/C, Е/E, К/K, М/M, Н/H, О/O, Р/P, Т/T, Х/X
+    const QString cyrSho = QString::fromUtf8("ЩО-2");
+    const QString mixSho = QString::fromUtf8("ЩO-2"); // Latin O
+    QCOMPARE(AiProjectSemanticGraph::normalizeEngineeringKey(cyrSho),
+             AiProjectSemanticGraph::normalizeEngineeringKey(mixSho));
+
+    const QString cyrV2 = QString::fromUtf8("В2");
+    const QString latB2 = QStringLiteral("B2");
+    QCOMPARE(AiProjectSemanticGraph::normalizeEngineeringKey(cyrV2),
+             AiProjectSemanticGraph::normalizeEngineeringKey(latB2));
+
+    const QString cyrN101 = QString::fromUtf8("Н–101"); // Cyrillic Н + en-dash
+    const QString latH101 = QStringLiteral("H-101");     // Latin H + hyphen
+    QCOMPARE(AiProjectSemanticGraph::normalizeEngineeringKey(cyrN101),
+             AiProjectSemanticGraph::normalizeEngineeringKey(latH101));
+
+    const QString cyrEskd = QString::fromUtf8("АБВГ.123456.001");
+    const QString mixEskd = QString::fromUtf8("AБBГ.123456.001"); // Latin A and B
+    QCOMPARE(AiProjectSemanticGraph::normalizeEngineeringKey(cyrEskd),
+             AiProjectSemanticGraph::normalizeEngineeringKey(mixEskd));
+    QVERIFY(!AiProjectSemanticGraph::normalizeEngineeringKey(cyrEskd).isEmpty());
+}
+
+void tst_AiProjectGraphAndCi::testW601MultiFormatIndexingIncrementalCacheAndEdges()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString projDir = tmp.filePath(QStringLiteral("proj"));
+    QVERIFY(QDir().mkpath(projDir));
+
+    // 1. XLSX specification with mixed Latin/Cyrillic homoglyph "ЩO-2" and "H-101"
+    const QString xlsxPath = QDir(projDir).filePath(QStringLiteral("spec_eom.xlsx"));
+    QString err;
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(
+                 xlsxPath,
+                 QStringLiteral("Спецификация"),
+                 QJsonArray{QStringLiteral("Поз."), QStringLiteral("Обозначение"), QStringLiteral("Наименование"),
+                            QStringLiteral("Марка"), QStringLiteral("Кол."), QStringLiteral("Ед.")},
+                 QJsonArray{
+                     QJsonArray{1, QStringLiteral("123-2026-ЭОМ"), QStringLiteral("Щит освещения"), QString::fromUtf8("ЩO-2"), 2, QStringLiteral("шт")},
+                     QJsonArray{2, QStringLiteral("АБВГ.123456.001"), QStringLiteral("Насос циркуляционный"), QStringLiteral("H-101"), 1, QStringLiteral("шт")},
+                     QJsonArray{3, QStringLiteral("123-2026-ОВ"), QStringLiteral("Вентилятор вытяжной"), QStringLiteral("B2"), 3, QStringLiteral("шт")}
+                 },
+                 &err),
+             qPrintable(err));
+
+    // 2. DOCX explanatory note with Cyrillic "ЩО-2", "Н-101", "см. лист 2", "123-2026-ЭОМ", "Изм. 1"
+    const QString docxPath = QDir(projDir).filePath(QStringLiteral("pz_eom.docx"));
+    QVERIFY2(AiTestFixtures::buildDocxFromBlocks(
+                 docxPath,
+                 QStringLiteral("Пояснительная записка 123-2026-ЭОМ"),
+                 QJsonArray{
+                     QJsonObject{{QStringLiteral("type"), QStringLiteral("heading")},
+                                 {QStringLiteral("level"), 1},
+                                 {QStringLiteral("text"), QStringLiteral("1. Электроснабжение и щиты (123-2026-ЭОМ, Изм. 1)")}},
+                     QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                 {QStringLiteral("text"), QString::fromUtf8("Питание осуществляется от щита ЩО-2 (2 шт., 15 кВт), см. лист 2 и чертеж 123-2026-ЭОМ. Насос Н-101 расположен в Пом. 101 по Ось А.")}},
+                     QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                 {QStringLiteral("text"), QString::fromUtf8("Деталь АБВГ.123456.001 и вытяжная система В2 согласованы, см. лист 99.")}}
+                 },
+                 &err),
+             qPrintable(err));
+
+    // 3. DXF and real binary DWG drawings with marks, axis, block attributes, handle
+    const QString dxfPath = QDir(projDir).filePath(QStringLiteral("plan_eom.dxf"));
+    QVERIFY(writeMinimalAsciiDxf(
+        dxfPath,
+        QString::fromUtf8("123-2026-ЭОМ ЩО-2 Изм. 2"),
+        QString::fromUtf8("Н-101 Пом. 101"),
+        QString::fromUtf8("Ось А")));
+
+    const QString dwgPath = QDir(projDir).filePath(QStringLiteral("sample_eom.dwg"));
+    const bool haveDwg = AiTestFixtures::createSampleDwgWithAttrsAndText(dwgPath, &err);
+    QVERIFY2(haveDwg, qPrintable(err));
+
+    // 4. PDF sheet with text layer
+    const QString pdfPath = QDir(projDir).filePath(QStringLiteral("sheet_eom.pdf"));
+    QVERIFY2(writeSimplePdfWithText(
+                 pdfPath,
+                 {QStringLiteral("123-2026-ЭОМ Лист 2 Изм. 1"),
+                  QString::fromUtf8("ЩО-2 Щит освещения 15 кВт"),
+                  QStringLiteral("Замечание: проверить кабель к H-101")},
+                 &err),
+             qPrintable(err));
+
+    // 5. IFC4 model
+    const QString ifcPath = QDir(projDir).filePath(QStringLiteral("model_bim.ifc"));
+    QVERIFY2(AiIfcSyntheticCorpus::writeSyntheticIfc4(ifcPath, &err), qPrintable(err));
+
+    // 6. STEP AP214 mechanical part
+    const QString stepPath = QDir(projDir).filePath(QStringLiteral("pump_h101.step"));
+    AiParametric3dModel model3d;
+    QVERIFY2(AiParametric3dEngine::buildFromJson(
+                 QJsonObject{
+                     {QStringLiteral("model_name"), QStringLiteral("H-101 Assembly")},
+                     {QStringLiteral("parts"), QJsonArray{
+                         QJsonObject{
+                             {QStringLiteral("name"), QStringLiteral("H-101_Body")},
+                             {QStringLiteral("type"), QStringLiteral("box")},
+                             {QStringLiteral("size"), QJsonArray{100, 80, 60}},
+                             {QStringLiteral("material"), QStringLiteral("Steel_45")}
+                         }
+                     }}
+                 },
+                 model3d,
+                 &err),
+             qPrintable(err));
+    QVERIFY2(AiStepExchange::exportStepAp214(model3d, stepPath, &err), qPrintable(err));
+
+    // Index entire project directory
+    const QString dbPath = AiProjectSemanticGraph::defaultDbPathForProjectRoot(projDir);
+    AiProjectSemanticGraph graph(dbPath);
+    AiProjectGraphIndexStats st1 = graph.indexDirectory(projDir);
+    QVERIFY2(st1.ok, qPrintable(st1.error));
+    QVERIFY(!st1.cancelled);
+    QCOMPARE(st1.totalDocuments, 7);
+    QCOMPARE(st1.parsedDocuments, 7);
+    QCOMPARE(st1.skippedUnchangedDocuments, 0);
+    QCOMPARE(st1.failedDocuments, 0);
+    QVERIFY(st1.totalEntities >= 18);
+    QVERIFY(st1.totalEdges >= 3);
+
+    // Real binary DWG indexed with layers/blocks/handles
+    const QList<AiGraphEntity> dwgEnts = graph.entitiesForDocument(AiProjectSemanticGraph::canonicalDocKeyForFile(dwgPath));
+    bool hasDwgLayerOrHandle = false;
+    for (const auto &e : dwgEnts) {
+        if (e.entityKind == QLatin1String("layer") || !e.locator.dwgHandle.isEmpty()) hasDwgLayerOrHandle = true;
+    }
+    QVERIFY2(hasDwgLayerOrHandle, "Expected binary DWG layers or handles");
+
+    // Homoglyph cross-format search: Cyrillic "ЩО-2" must find XLSX ("ЩO-2"), DOCX ("ЩО-2"), DXF, PDF
+    const QList<AiGraphEntity> shoHits = graph.findEntitiesByNormalizedKey(QString::fromUtf8("ЩО-2"));
+    QSet<QString> shoFormats;
+    bool foundExcelCell = false;
+    bool foundDocxPara = false;
+    bool foundDxfHandle = false;
+    bool foundPdfPage = false;
+    for (const auto &e : shoHits) {
+        const QString ext = QFileInfo(e.locator.filePath).suffix().toLower();
+        shoFormats.insert(ext);
+        if (ext == QLatin1String("xlsx") && !e.locator.cellRef.isEmpty()) foundExcelCell = true;
+        if (ext == QLatin1String("docx") && !e.locator.paragraphId.isEmpty()) foundDocxPara = true;
+        if (ext == QLatin1String("dxf") && !e.locator.dwgHandle.isEmpty()) foundDxfHandle = true;
+        if (ext == QLatin1String("pdf") && e.locator.pageNumber > 0) foundPdfPage = true;
+    }
+    QVERIFY2(shoFormats.contains(QStringLiteral("xlsx")), "Expected XLSX match via homoglyph ЩO-2");
+    QVERIFY2(shoFormats.contains(QStringLiteral("docx")), "Expected DOCX match for ЩО-2");
+    QVERIFY2(shoFormats.contains(QStringLiteral("dxf")), "Expected DXF match for ЩО-2");
+    QVERIFY2(shoFormats.contains(QStringLiteral("pdf")), "Expected PDF match for ЩО-2");
+    QVERIFY(foundExcelCell);
+    QVERIFY(foundDocxPara);
+    QVERIFY(foundDxfHandle);
+    QVERIFY(foundPdfPage);
+
+    // IFC and STEP entities indexed with locators
+    const QList<AiGraphEntity> ifcEnts = graph.entitiesForDocument(AiProjectSemanticGraph::canonicalDocKeyForFile(ifcPath));
+    bool hasIfcGlobalId = false;
+    for (const auto &e : ifcEnts) {
+        if (!e.locator.ifcGlobalId.isEmpty()) hasIfcGlobalId = true;
+    }
+    QVERIFY2(hasIfcGlobalId, "Expected IFC entities with ifcGlobalId");
+
+    const QList<AiGraphEntity> stepEnts = graph.entitiesForDocument(AiProjectSemanticGraph::canonicalDocKeyForFile(stepPath));
+    bool hasStepPart = false;
+    for (const auto &e : stepEnts) {
+        if (e.entityKind == QLatin1String("step_part")) hasStepPart = true;
+    }
+    QVERIFY2(hasStepPart, "Expected STEP part entities");
+
+    // FTS5 search and LIKE fallback both return hits
+    bool usedFts5 = false;
+    const auto ftsHits = graph.fullTextSearch(QString::fromUtf8("ЩО-2"), 20, &usedFts5, false);
+    QVERIFY(!ftsHits.isEmpty());
+    bool usedFts5Fallback = true;
+    const auto likeHits = graph.fullTextSearch(QString::fromUtf8("ЩО-2"), 20, &usedFts5Fallback, true);
+    QVERIFY(!usedFts5Fallback);
+    QVERIFY(!likeHits.isEmpty());
+
+    // Edges include quantifies_in_spec and references
+    const auto edges = graph.allEdges();
+    bool hasSpecEdge = false;
+    bool hasRefEdge = false;
+    for (const auto &ed : edges) {
+        if (ed.edgeKind == QLatin1String("quantifies_in_spec")) hasSpecEdge = true;
+        if (ed.edgeKind == QLatin1String("references")) hasRefEdge = true;
+    }
+    QVERIFY2(hasSpecEdge, "Expected quantifies_in_spec edge");
+    QVERIFY2(hasRefEdge, "Expected references edge");
+
+    // Incremental re-index: 0 files re-parsed!
+    AiProjectGraphIndexStats st2 = graph.indexDirectory(projDir);
+    QVERIFY(st2.ok);
+    QCOMPARE(st2.parsedDocuments, 0);
+    QCOMPARE(st2.skippedUnchangedDocuments, 7);
+    QCOMPARE(st2.removedDocuments, 0);
+
+    // Delete 1 file + add 1 corrupted xlsx -> removed=1, failed=1, unaffected files still skipped
+    QVERIFY(QFile::remove(stepPath));
+    const QString corruptXlsx = QDir(projDir).filePath(QStringLiteral("broken.xlsx"));
+    {
+        QFile bf(corruptXlsx);
+        QVERIFY(bf.open(QIODevice::WriteOnly));
+        bf.write("NOT_A_VALID_ZIP_FILE_CONTENT");
+    }
+    AiProjectGraphIndexStats st3 = graph.indexDirectory(projDir);
+    QVERIFY(st3.ok);
+    QCOMPARE(st3.removedDocuments, 1);
+    QCOMPARE(st3.failedDocuments, 1);
+    QCOMPARE(st3.skippedUnchangedDocuments, 6);
+    QVERIFY(graph.entitiesForDocument(AiProjectSemanticGraph::canonicalDocKeyForFile(stepPath)).isEmpty());
+}
+
+void tst_AiProjectGraphAndCi::testW601HostDmsBridgeIncrementalIndexingAndCancel()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString srcXlsx = tmp.filePath(QStringLiteral("dms_spec.xlsx"));
+    const QString srcDocx = tmp.filePath(QStringLiteral("dms_note.docx"));
+    QString err;
+    QVERIFY(AiTestFixtures::buildXlsxSheet(
+        srcXlsx, QStringLiteral("ВОР"),
+        QJsonArray{QStringLiteral("Марка"), QStringLiteral("Наименование"), QStringLiteral("Кол."), QStringLiteral("Ед.")},
+        QJsonArray{QJsonArray{QStringLiteral("QF3"), QStringLiteral("Автомат 16А"), 4, QStringLiteral("шт")}},
+        &err));
+    QVERIFY(AiTestFixtures::buildDocxFromBlocks(
+        srcDocx, QStringLiteral("DMS Note"),
+        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                               {QStringLiteral("text"), QStringLiteral("Автомат QF3 установлен в щите ЩО-2.")}}},
+        &err));
+
+    MockDmsHostBridge host;
+    AiHostDocumentInfo d1;
+    d1.id = 1001;
+    d1.projectId = 77;
+    d1.code = QStringLiteral("77-ЭОМ-С");
+    d1.name = QStringLiteral("Спецификация ЭОМ");
+    d1.extension = QStringLiteral("xlsx");
+    d1.versionInt = QStringLiteral("1");
+    d1.fileVersionMax = 1;
+
+    AiHostDocumentInfo d2;
+    d2.id = 1002;
+    d2.projectId = 77;
+    d2.code = QStringLiteral("77-ЭОМ-ПЗ");
+    d2.name = QStringLiteral("Пояснительная записка");
+    d2.extension = QStringLiteral("docx");
+    d2.versionInt = QStringLiteral("1");
+    d2.fileVersionMax = 1;
+
+    host.docs = {d1, d2};
+    host.sourceFileByDocId.insert(1001, srcXlsx);
+    host.sourceFileByDocId.insert(1002, srcDocx);
+
+    AiProjectSemanticGraph graph(tmp.filePath(QStringLiteral("dms_graph.sqlite")));
+    AiProjectGraphIndexStats s1 = graph.indexHostProject(&host, 77);
+    QVERIFY2(s1.ok, qPrintable(s1.error));
+    QCOMPARE(s1.parsedDocuments, 2);
+    QCOMPARE(host.downloadCalls, 2);
+    QVERIFY(!graph.findEntitiesByNormalizedKey(QStringLiteral("QF3")).isEmpty());
+
+    // Second pass with unchanged fileVersionMax -> 0 downloads, 0 parses
+    AiProjectGraphIndexStats s2 = graph.indexHostProject(&host, 77);
+    QVERIFY(s2.ok);
+    QCOMPARE(s2.parsedDocuments, 0);
+    QCOMPARE(s2.skippedUnchangedDocuments, 2);
+    QCOMPARE(host.downloadCalls, 2);
+
+    // Bump fileVersionMax on doc 1001 -> exactly 1 download & 1 reparse
+    host.docs[0].fileVersionMax = 2;
+    AiProjectGraphIndexStats s3 = graph.indexHostProject(&host, 77);
+    QVERIFY(s3.ok);
+    QCOMPARE(s3.parsedDocuments, 1);
+    QCOMPARE(s3.skippedUnchangedDocuments, 1);
+    QCOMPARE(host.downloadCalls, 3);
+
+    // Cancellation honored immediately
+    std::atomic_bool cancelFlag{true};
+    AiToolCancelScope cancelScope(&cancelFlag);
+    host.docs[1].fileVersionMax = 3;
+    AiProjectGraphIndexStats sCancel = graph.indexHostProject(&host, 77);
+    QVERIFY(sCancel.cancelled);
+    QCOMPARE(host.downloadCalls, 3);
+}
+
+QTEST_MAIN(tst_AiProjectGraphAndCi)
+#include "tst_AiProjectGraphAndCi.moc"
