@@ -523,8 +523,13 @@ bool AiExcelWorkbookModel::loadFromPackage(const AiOoxmlPackage &pkg,
     }
     if (pkg.hasPart(ssPart)) {
         QDomDocument ssDom;
-        if (!parseSpreadsheetXml(pkg.partBytes(ssPart), ssDom)) {
-            outModel.parseErrors.append(QStringLiteral("Не удалось разобрать '%1'.").arg(ssPart));
+        QString why;
+        if (!parseSpreadsheetXml(pkg.partBytes(ssPart), ssDom, &why)) {
+            // Without the text table every text cell would be read as empty.
+            const QString msg = QStringLiteral("Таблица текстов книги '%1' повреждена. %2").arg(ssPart, why);
+            outModel.parseErrors.append(msg);
+            if (errOut) *errOut = msg;
+            return false;
         } else {
             for (const QDomElement &si : xlDirectChildrenByLocal(ssDom.documentElement(), QStringLiteral("si"))) {
                 sharedStrings.append(richText(si));

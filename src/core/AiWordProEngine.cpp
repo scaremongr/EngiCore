@@ -170,7 +170,7 @@ int cellGridSpan(const QDomElement &tc)
     if (gs.isNull()) return 1;
     bool ok = false;
     const int val = gs.attribute(QStringLiteral("w:val")).toInt(&ok);
-    return (ok && val > 1) ? val : 1;
+    return (ok && val > 1) ? qMin(val, 1024) : 1; // Word itself allows 63
 }
 
 bool isVMergeContinuation(const QDomElement &tc)
@@ -358,7 +358,7 @@ void ensureContentTypeOverride(const QString &workDir, const QString &partName, 
     QDomDocument dom;
     {
         QFile f(ctPath);
-        if (!f.open(QIODevice::ReadOnly) || !dom.setContent(&f)) return;
+        if (!f.open(QIODevice::ReadOnly) || !AiOoxmlPackage::setDomContent(dom, &f)) return;
     }
     QDomElement root = dom.documentElement();
     const QDomNodeList overrides = root.elementsByTagName(QStringLiteral("Override"));
@@ -383,7 +383,7 @@ void ensureContentTypeDefault(const QString &workDir, const QString &ext, const 
     QDomDocument dom;
     {
         QFile f(ctPath);
-        if (!f.open(QIODevice::ReadOnly) || !dom.setContent(&f)) return;
+        if (!f.open(QIODevice::ReadOnly) || !AiOoxmlPackage::setDomContent(dom, &f)) return;
     }
     QDomElement root = dom.documentElement();
     const QDomNodeList defs = root.elementsByTagName(QStringLiteral("Default"));
@@ -408,7 +408,7 @@ QString ensureRelationship(const QString &relsPath, const QString &relType, cons
     QDomDocument dom;
     if (QFileInfo::exists(relsPath)) {
         QFile f(relsPath);
-        if (f.open(QIODevice::ReadOnly)) dom.setContent(&f);
+        if (f.open(QIODevice::ReadOnly)) AiOoxmlPackage::setDomContent(dom, &f);
     }
     if (dom.documentElement().isNull()) {
         dom.setContent(QStringLiteral(

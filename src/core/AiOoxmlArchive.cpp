@@ -167,7 +167,9 @@ private:
     bool ensureBits(int n)
     {
         while (m_bitCount < n) {
+            const int before = m_bitCount;
             if (!refillChunk()) return false;
+            if (m_bitCount == before) return loadNextChunk(); // the data ended inside a code: reports the error
         }
         return true;
     }
@@ -386,6 +388,11 @@ bool inflateDeflateStream(QFile &file,
 
     auto checkLimitsOnGrowth = [&](qint64 addBytes) -> bool {
         const qint64 nextSize = static_cast<qint64>(outBytes.size()) + addBytes;
+        if (nextSize > entryUncompressedSize) {
+            return setError(errOut, codeOut, AiOoxmlErrorCode::CorruptArchive,
+                            QStringLiteral("Часть архива больше размера, записанного в каталоге (%1 байт): файл повреждён или подделан.")
+                                .arg(entryUncompressedSize));
+        }
         if (nextSize > limits.maxEntryBytes) {
             return setError(errOut, codeOut, AiOoxmlErrorCode::SizeLimitExceeded,
                             QStringLiteral("Превышен лимит размера части OOXML (%1 > %2 байт).")

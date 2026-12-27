@@ -140,8 +140,11 @@ QString sanitizeSheetName(QString name, const QSet<QString> &used)
     return candidate;
 }
 
-bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, QString *errOut)
+/// `problemsOut` receives what the file lacks: sheets without data, cells whose text is not in the text table. Without it such a
+/// file is an error, because a comparison with it would show false differences.
+bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, QString *errOut, QStringList *problemsOut = nullptr)
 {
+    QStringList problems;
     QString workXlsx = inputPath;
     QTemporaryDir convTmp;
     const QFileInfo fi(inputPath);
@@ -179,7 +182,7 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
         QByteArray bytes;
         if (!archive.readPart(rels, bytes, &zipErr)) return false;
         QDomDocument dom;
-        if (!dom.setContent(bytes)) return true;
+        if (!AiOoxmlPackage::setDomContent(dom, bytes)) return true;
         for (QDomElement el = dom.documentElement().firstChildElement(); !el.isNull(); el = el.nextSiblingElement()) {
             const QString resolved = AiOoxmlArchive::resolveRelativePartPath(dir, el.attribute(QStringLiteral("Target")));
             if (resolved.isEmpty()) continue;
@@ -230,8 +233,12 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
         return false;
     }
     QDomDocument wbDom;
-    if (!AiExcelWorkbookModel::parseSpreadsheetXml(wbBytes, wbDom)) {
-        if (errOut) *errOut = QStringLiteral("Ошибка разбора xl/workbook.xml.");
+    if (!AiExcelWorkbookModel::parseSpreadsheetXml(wbBytes, wbDom, &zipErr)) {
+        if (errOut) *errOut = QStringLiteral("Ошибка разбора xl/workbook.xml. %1").arg(zipErr);
+        return false;
+    }
+    if (wbDom.elementsByTagName(QStringLiteral("sheet")).isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("В файле «%1» нет ни одного листа Excel: файл повреждён или это документ другого типа.").arg(QFileInfo(inputPath).fileName());
         return false;
     }
     const QString date1904Attr = wbDom.documentElement().firstChildElement(QStringLiteral("workbookPr")).attribute(QStringLiteral("date1904"));
@@ -298,15 +305,20 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
             if (errOut) *errOut = QStringLiteral("Чтение Excel остановлено пользователем.");
             return false;
         }
-        if (!archive.hasPart(ps.relTarget)) continue;
+        if (!archive.hasPart(ps.relTarget)) {
+            problems << QStringLiteral("Лист «%1» не прочитан: в файле нет его данных (%2).").arg(ps.name, ps.relTarget);
+            continue;
+        }
+        int lostTexts = 0;
+        int badRefs = 0;
         QByteArray wsBytes;
         if (!archive.readPart(ps.relTarget, wsBytes, &zipErr)) {
             if (errOut) *errOut = zipErr;
             return false;
         }
         QDomDocument sDom;
-        if (!AiExcelWorkbookModel::parseSpreadsheetXml(wsBytes, sDom)) {
-            if (errOut) *errOut = QStringLiteral("Ошибка разбора XML листа %1.").arg(ps.relTarget);
+        if (!AiExcelWorkbookModel::parseSpreadsheetXml(wsBytes, sDom, &zipErr)) {
+            if (errOut) *errOut = QStringLiteral("Лист «%1» (%2) повреждён и не прочитан. %3").arg(ps.name, ps.relTarget, zipErr);
             return false;
         }
 
@@ -339,7 +351,7 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
                 rowEl.attribute(QStringLiteral("hidden")).compare(QStringLiteral("true"), Qt::CaseInsensitive) == 0) {
                 ps.hiddenRows.insert(rowNum);
             }
-            if (rowNum > ps.maxRow) ps.maxRow = rowNum;
+            if (rowNum > ps.maxRow && rowNum <= 1048576) ps.maxRow = rowNum;
 
             int autoCol = 0;
             for (QDomElement cEl = rowEl.firstChildElement(QStringLiteral("c"));
@@ -357,6 +369,10 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
                 }
                 pc.row = rParsed;
                 pc.col = cParsed;
+                if (pc.row < 1 || pc.row > 1048576 || pc.col < 1 || pc.col > 16384) {
+                    ++badRefs;
+                    continue;
+                }
                 if (pc.row > ps.maxRow) ps.maxRow = pc.row;
                 if (pc.col > ps.maxCol) ps.maxCol = pc.col;
 
@@ -387,9 +403,9 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
                 if (pc.type == QLatin1String("s")) {
                     bool okIdx = false;
                     const int sIdx = pc.rawValue.toInt(&okIdx);
-                    pc.displayText = (okIdx && sIdx >= 0 && sIdx < sharedStrings.size())
-                        ? sharedStrings.at(sIdx)
-                        : pc.rawValue;
+                    const bool found = okIdx && sIdx >= 0 && sIdx < sharedStrings.size();
+                    if (found) pc.displayText = sharedStrings.at(sIdx);
+                    else if (!vEl.isNull()) ++lostTexts;
                 } else if (pc.type == QLatin1String("inlineStr")) {
                     const QDomElement isEl = cEl.firstChildElement(QStringLiteral("is"));
                     pc.displayText = AiExcelWorkbookModel::richText(isEl);
@@ -429,6 +445,19 @@ bool parseXlsxWorkbook(const QString &inputPath, QList<ParsedSheet> &sheetsOut, 
             ParsedCell &pc = ps.cells[child.first];
             pc.formula = AiExcelWorkbookModel::shiftFormula(m.formula, pc.row - m.row, pc.col - m.col);
         }
+        if (badRefs > 0) {
+            problems << QStringLiteral("Лист «%1»: %2 ячеек с адресом за пределами листа Excel не прочитаны.").arg(ps.name).arg(badRefs);
+        }
+        if (lostTexts > 0) {
+            problems << QStringLiteral("Лист «%1»: текст %2 ячеек не прочитан, в файле повреждена или отсутствует таблица текстов (%3).")
+                            .arg(ps.name).arg(lostTexts).arg(ssPart);
+        }
+    }
+    if (problemsOut) {
+        *problemsOut = problems;
+    } else if (!problems.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("Файл «%1» повреждён. %2").arg(QFileInfo(inputPath).fileName(), problems.mid(0, 3).join(QLatin1Char(' ')));
+        return false;
     }
     return true;
 }
@@ -558,7 +587,8 @@ QJsonObject AiExcelProEngine::inspectExcelStructure(const QJsonObject &args)
 
     QList<ParsedSheet> sheets;
     QString err;
-    if (!parseXlsxWorkbook(filePath, sheets, &err)) {
+    QStringList damaged;
+    if (!parseXlsxWorkbook(filePath, sheets, &err, &damaged)) {
         return makeError(err);
     }
 
@@ -650,7 +680,7 @@ QJsonObject AiExcelProEngine::inspectExcelStructure(const QJsonObject &args)
         });
     }
 
-    return makeOk(QJsonObject{
+    QJsonObject out{
         {"file_path", filePath},
         {"file_name", QFileInfo(filePath).fileName()},
         {"sheet_count", sheets.size()},
@@ -658,7 +688,9 @@ QJsonObject AiExcelProEngine::inspectExcelStructure(const QJsonObject &args)
         {"total_formulas", totalFormulas},
         {"total_error_cells", totalErrors},
         {"sheets", sheetsArr}
-    });
+    };
+    if (!damaged.isEmpty()) out.insert(QStringLiteral("warnings"), QJsonArray::fromStringList(damaged));
+    return makeOk(out);
 }
 
 bool AiExcelProEngine::readWorkbookForCompare(const QString &filePath,
@@ -723,7 +755,8 @@ QJsonObject AiExcelProEngine::auditExcelFormulas(const QJsonObject &args)
 
     QList<ParsedSheet> sheets;
     QString err;
-    if (!parseXlsxWorkbook(filePath, sheets, &err)) {
+    QStringList damaged;
+    if (!parseXlsxWorkbook(filePath, sheets, &err, &damaged)) {
         return makeError(err);
     }
 
@@ -766,12 +799,19 @@ QJsonObject AiExcelProEngine::auditExcelFormulas(const QJsonObject &args)
                          .arg(ps.name).arg(ps.cells.size()));
         }
 
+        // Filled cells by row and by column: a sheet may name a million rows and hold three cells.
+        QHash<int, QList<ParsedCell>> rowCells;
+        QMap<int, QMap<int, const ParsedCell *>> columns;
+        for (auto it = ps.cells.constBegin(); it != ps.cells.constEnd(); ++it) {
+            rowCells[it.value().row].append(it.value());
+            columns[it.value().col].insert(it.value().row, &it.value());
+        }
+
         // Check 1: Hidden rows containing numeric data
         int hiddenDataRows = 0;
         for (int hr : ps.hiddenRows) {
-            for (int c = 1; c <= ps.maxCol; ++c) {
-                const auto it = ps.cells.constFind(cellKey(hr, c));
-                if (it != ps.cells.constEnd() && it.value().hasNumeric) {
+            for (const ParsedCell &pc : rowCells.value(hr)) {
+                if (pc.hasNumeric) {
                     ++hiddenDataRows;
                     break;
                 }
@@ -783,11 +823,9 @@ QJsonObject AiExcelProEngine::auditExcelFormulas(const QJsonObject &args)
         }
 
         // Precompute row text labels for totals detection
-        QHash<int, QList<ParsedCell>> rowCells;
         QMap<int, QMap<int, QString>> rowTexts;
         for (auto it = ps.cells.constBegin(); it != ps.cells.constEnd(); ++it) {
             const ParsedCell &pc = it.value();
-            rowCells[pc.row].append(pc);
             if (!pc.hasNumeric && !pc.displayText.trimmed().isEmpty()) {
                 rowTexts[pc.row].insert(pc.col, pc.displayText);
             }
@@ -822,13 +860,12 @@ QJsonObject AiExcelProEngine::auditExcelFormulas(const QJsonObject &args)
 
                     double computed = 0.0;
                     bool allNumbersKnown = true;
-                    for (int rr = minR; rr <= maxR; ++rr) {
-                        for (int cc = minC; cc <= maxC; ++cc) {
-                            const auto cit = ps.cells.constFind(cellKey(rr, cc));
-                            if (cit == ps.cells.constEnd()) continue;
-                            if (cit.value().hasNumeric) {
-                                computed += cit.value().numericValue;
-                            } else if (!cit.value().formula.isEmpty()) {
+                    if (AiToolCancellation::isCancelled()) return makeError(QStringLiteral("Проверка формул остановлена пользователем."));
+                    for (auto colIt = columns.lowerBound(minC); colIt != columns.end() && colIt.key() <= maxC; ++colIt) {
+                        for (auto cit = colIt.value().lowerBound(minR); cit != colIt.value().end() && cit.key() <= maxR; ++cit) {
+                            if (cit.value()->hasNumeric) {
+                                computed += cit.value()->numericValue;
+                            } else if (!cit.value()->formula.isEmpty()) {
                                 allNumbersKnown = false;
                             }
                         }
@@ -859,8 +896,9 @@ QJsonObject AiExcelProEngine::auditExcelFormulas(const QJsonObject &args)
         }
 
         // Check 3: Hardcoded numbers in ИТОГО / ВСЕГО / НДС rows (classic expertise rejection cause!)
-        for (int r = 1; r <= ps.maxRow; ++r) {
-            if (!totalsRows.contains(r)) continue;
+        QList<int> sortedTotals = totalsRows.values();
+        std::sort(sortedTotals.begin(), sortedTotals.end());
+        for (int r : sortedTotals) {
             for (const ParsedCell &pc : rowCells.value(r)) {
                 if (pc.hasNumeric && pc.formula.isEmpty()) {
                     // Check if there are >= 2 numeric values in this column above row r (meaning it really summarizes a column!)
@@ -879,13 +917,15 @@ QJsonObject AiExcelProEngine::auditExcelFormulas(const QJsonObject &args)
         }
 
         // Check 4: a formula or a number that breaks the pattern of its column
-        for (int c = 1; c <= ps.maxCol; ++c) {
+        for (auto colIt = columns.constBegin(); colIt != columns.constEnd(); ++colIt) {
+            const int c = colIt.key();
+            if (AiToolCancellation::isCancelled()) return makeError(QStringLiteral("Проверка формул остановлена пользователем."));
             QHash<QString, int> patternCounts;
             QMap<int, QString> patterns; // row -> formula with relative addresses
-            for (int r = 1; r <= ps.maxRow; ++r) {
-                const auto it = ps.cells.constFind(cellKey(r, c));
-                if (it == ps.cells.constEnd() || it.value().formula.isEmpty() || totalsRows.contains(r)) continue;
-                const QString &formula = it.value().formula;
+            for (auto it = colIt.value().constBegin(); it != colIt.value().constEnd(); ++it) {
+                const int r = it.key();
+                if (it.value()->formula.isEmpty() || totalsRows.contains(r)) continue;
+                const QString &formula = it.value()->formula;
                 const auto sm = sumRangeRe.match(formula);
                 const bool subtotal = formula.startsWith(QLatin1String("SUBTOTAL("), Qt::CaseInsensitive) ||
                     (sm.hasMatch() && lettersToCol(sm.captured(1)) == c && !formula.contains(QLatin1Char('$')));
@@ -916,18 +956,21 @@ QJsonObject AiExcelProEngine::auditExcelFormulas(const QJsonObject &args)
             }
             const int firstFR = formulaRows.first();
             const int lastFR = formulaRows.last();
-            for (int r = firstFR; r <= lastFR; ++r) {
-                if (totalsRows.contains(r)) continue;
-                const auto it = ps.cells.constFind(cellKey(r, c));
-                if (it != ps.cells.constEnd() && it.value().hasNumeric && it.value().formula.isEmpty()) {
-                    addIssue(QStringLiteral("warning"), QStringLiteral("hardcoded_in_formula_column"), ps.name, it.value().ref,
+            for (auto it = colIt.value().lowerBound(firstFR); it != colIt.value().constEnd() && it.key() <= lastFR; ++it) {
+                if (totalsRows.contains(it.key())) continue;
+                if (it.value()->hasNumeric && it.value()->formula.isEmpty()) {
+                    addIssue(QStringLiteral("warning"), QStringLiteral("hardcoded_in_formula_column"), ps.name, it.value()->ref,
                              QStringLiteral("Ячейка %1 содержит число %2 вручную внутри столбца формул (шаблон: %3).")
-                                 .arg(it.value().ref, it.value().displayText, sampleText));
+                                 .arg(it.value()->ref, it.value()->displayText, sampleText));
                 }
             }
         }
     }
 
+    for (const QString &d : damaged) {
+        ++errorCount;
+        issues.append(QJsonObject{{"severity", "error"}, {"code", "damaged_file"}, {"message", d}});
+    }
     const QString status = errorCount > 0 ? QStringLiteral("errors")
                          : (warningCount > 0 ? QStringLiteral("warnings") : QStringLiteral("ok"));
 
@@ -937,6 +980,7 @@ QJsonObject AiExcelProEngine::auditExcelFormulas(const QJsonObject &args)
         {"status", status},
         {"sheets_audited", sheets.size()},
         {"formulas_checked", formulasChecked},
+        {"warnings", QJsonArray::fromStringList(damaged)},
         {"sum_formulas_verified", sumFormulasVerified},
         {"error_count", errorCount},
         {"warning_count", warningCount},
@@ -2120,7 +2164,7 @@ QList<WorkbookSheetRef> loadWorkbookSheetRefs(const QString &workDir)
     {
         QFile rf(workDir + QStringLiteral("/xl/_rels/workbook.xml.rels"));
         QDomDocument rdom;
-        if (rf.open(QIODevice::ReadOnly) && rdom.setContent(&rf)) {
+        if (rf.open(QIODevice::ReadOnly) && AiOoxmlPackage::setDomContent(rdom, &rf)) {
             const QDomNodeList rels = rdom.elementsByTagName(QStringLiteral("Relationship"));
             for (int i = 0; i < rels.count(); ++i) {
                 const QDomElement el = rels.at(i).toElement();
@@ -2444,7 +2488,7 @@ void finalizeWorkbookRecalculation(const QString &workDir)
         const QString ctPath = workDir + QStringLiteral("/[Content_Types].xml");
         QDomDocument ctDom;
         QFile f(ctPath);
-        if (f.open(QIODevice::ReadOnly) && ctDom.setContent(&f)) {
+        if (f.open(QIODevice::ReadOnly) && AiOoxmlPackage::setDomContent(ctDom, &f)) {
             f.close();
             bool changed = false;
             const QDomNodeList ovs = ctDom.elementsByTagName(QStringLiteral("Override"));
