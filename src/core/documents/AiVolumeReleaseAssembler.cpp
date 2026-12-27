@@ -2,9 +2,10 @@
 
 #include "AiOfficeConversionAdapter.h"
 #include "AiDomainGuide.h"
-#include "AiDwgEngine.h"
+#include "AiFileBoundaryPolicy.h"
 #include "AiOoxmlPackage.h"
 #include "AiPdfDocumentReader.h"
+#include "AiPdfMerger.h"
 #include "AiPdfVectorExtractor.h"
 #include "AiToolCancellation.h"
 
@@ -24,6 +25,7 @@
 #include <QPdfWriter>
 #include <QTemporaryDir>
 #include <QTextOption>
+#include <QUuid>
 #include <QtMath>
 #include <algorithm>
 
@@ -203,27 +205,27 @@ struct VolumePiece
     QString artifactId;
 };
 
-/// Merges through AiDwgCore, which copies PDF pages without rasterizing them.
-bool mergePiecesAsVector(const QList<VolumePiece> &pieces, const QString &title, const QString &outPdf, QString &why)
+/// Copies PDF pages without rasterizing them and checks that every page still looks like its source.
+bool mergePiecesAsVector(const QList<VolumePiece> &pieces, const QString &title, const QString &outPdf, QString &why,
+                         QStringList &warnings)
 {
-    if (AiDwgEngine::findDwgCoreExe().isEmpty()) {
-        why = QStringLiteral("модуль AiDwgCore не найден");
-        return false;
-    }
     QJsonArray sources;
     for (const VolumePiece &p : pieces) {
         sources.append(QJsonObject{{QStringLiteral("file_path"), p.pdfPath}, {QStringLiteral("label"), p.label}});
     }
-    const QJsonObject res = AiDwgEngine::mergePdfLossless(QJsonObject{
+    const QJsonObject res = AiPdfMerger::merge(QJsonObject{
         {QStringLiteral("sources"), sources}, {QStringLiteral("title"), title},
         {QStringLiteral("add_bookmarks"), true}, {QStringLiteral("output_path"), outPdf}});
     if (!res.value(QStringLiteral("ok")).toBool()) {
-        why = res.value(QStringLiteral("error")).toString(QStringLiteral("AiDwgCore не собрал том"));
+        why = res.value(QStringLiteral("error")).toString(QStringLiteral("том не собран"));
         return false;
+    }
+    for (const QJsonValue &w : res.value(QStringLiteral("result")).toObject().value(QStringLiteral("warnings")).toArray()) {
+        warnings.append(w.toString());
     }
     QPdfDocument merged;
     if (merged.load(outPdf) != QPdfDocument::Error::None) {
-        why = QStringLiteral("собранный AiDwgCore файл не открывается");
+        why = QStringLiteral("собранный файл не открывается");
         return false;
     }
     int page = 0;
@@ -690,15 +692,16 @@ bool AiVolumeReleaseAssembler::assembleVolume(const AiVolumeReleaseRequest &req,
     // 3. Render merged volume PDF into staging file first
     QString stagedPdf = stageDir.filePath(QStringLiteral("volume_staged.pdf"));
     bool vectorPages = false;
-    if (front.any()) {
+    {
         QString why;
-        vectorPages = mergePiecesAsVector(pieces, (req.volumeCode + QLatin1Char(' ') + req.projectName).trimmed(), stagedPdf, why);
+        vectorPages = mergePiecesAsVector(pieces, (req.volumeCode + QLatin1Char(' ') + req.projectName).trimmed(), stagedPdf, why,
+                                          resOut.warnings);
         if (AiToolCancellation::isCancelled()) {
             resOut.error = QStringLiteral("Сборка PDF-тома отменена пользователем.");
             return false;
         }
         if (!vectorPages) {
-            resOut.warnings.append(QStringLiteral("Страницы тома сохранены растром 150 dpi без текстового слоя: %1.").arg(why));
+            resOut.warnings.append(QStringLiteral("Страницы тома сохранены растром 150 dpi без текстового слоя, закладок и ссылок: %1.").arg(why));
         }
     }
     if (!vectorPages) {
@@ -808,30 +811,37 @@ bool AiVolumeReleaseAssembler::assembleVolume(const AiVolumeReleaseRequest &req,
 
     // 6. Publish PDF and manifest atomically into outputDir
     QDir().mkpath(cleanDir);
-    if (req.overwriteDest) {
-        QFile::remove(finalPdfPath);
-        QFile::remove(finalManifestPath);
-    }
-    if (!QFile::copy(stagedPdf, finalPdfPath)) {
-        resOut.error = QStringLiteral("Не удалось опубликовать PDF-том: %1").arg(finalPdfPath);
+    // Both files are written next to their final place first: a failure leaves the previous release as it was.
+    const QString uid = QUuid::createUuid().toString(QUuid::Id128);
+    const QString newPdf = QDir(cleanDir).filePath(QStringLiteral(".aivolume_%1.pdf").arg(uid));
+    const QString newManifest = QDir(cleanDir).filePath(QStringLiteral(".aivolume_%1.json").arg(uid));
+    const auto abandon = [&](const QString &message) {
+        QFile::remove(newPdf);
+        QFile::remove(newManifest);
+        resOut.complete = resOut.published = resOut.ok = false;
+        resOut.error = message;
         return false;
+    };
+    if (!QFile::copy(stagedPdf, newPdf) || QFileInfo(newPdf).size() != QFileInfo(stagedPdf).size()) {
+        return abandon(QStringLiteral("Не удалось опубликовать PDF-том: %1").arg(finalPdfPath));
     }
-
     resOut.complete = true;
     resOut.published = true;
     resOut.ok = true;
-
-    QFile mf(finalManifestPath);
-    if (!mf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        QFile::remove(finalPdfPath);
-        resOut.complete = false;
-        resOut.published = false;
-        resOut.ok = false;
-        resOut.error = QStringLiteral("Не удалось записать манифест тома: %1").arg(finalManifestPath);
-        return false;
+    {
+        const QByteArray manifest = QJsonDocument(resOut.toJson()).toJson(QJsonDocument::Indented);
+        QFile mf(newManifest);
+        if (!mf.open(QIODevice::WriteOnly | QIODevice::Truncate) || mf.write(manifest) != manifest.size() || !mf.flush()) {
+            mf.close();
+            return abandon(QStringLiteral("Не удалось записать манифест тома: %1").arg(finalManifestPath));
+        }
     }
-    mf.write(QJsonDocument(resOut.toJson()).toJson(QJsonDocument::Indented));
-    mf.close();
-
+    QString moveErr;
+    if (!AiFileBoundaryPolicy::atomicReplaceFile(newPdf, finalPdfPath, req.overwriteDest, &moveErr)) {
+        return abandon(QStringLiteral("Не удалось опубликовать PDF-том: %1").arg(moveErr));
+    }
+    if (!AiFileBoundaryPolicy::atomicReplaceFile(newManifest, finalManifestPath, req.overwriteDest, &moveErr)) {
+        return abandon(QStringLiteral("PDF тома записан, но манифест не заменён: %1").arg(moveErr));
+    }
     return true;
 }

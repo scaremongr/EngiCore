@@ -700,7 +700,7 @@ private slots:
         // Link annotations of the second page in the raw file: the target must be the copied third page.
         const QByteArray raw = fileBytes(out);
         QVERIFY2(raw.contains("https://example.org/norm"), "external link is lost");
-        const QRegularExpressionMatch dest = QRegularExpression(QStringLiteral("/Subtype\\s*/Link[^>]*?/Dest\\s*\\[\\s*(\\d+) 0 R")).match(QString::fromLatin1(raw));
+        const QRegularExpressionMatch dest = QRegularExpression(QStringLiteral("(?=<<[^>]*/Subtype\\s*/Link)<<[^>]*/Dest\\s*\\[\\s*(\\d+) 0 R")).match(QString::fromLatin1(raw));
         QVERIFY2(dest.hasMatch(), "internal link is lost");
         const auto object = [&](const QString &id) {
             const QString t = QString::fromLatin1(raw);
@@ -794,6 +794,52 @@ private slots:
         QPdfBookmarkModel toc;
         toc.setDocument(&d);
         QVERIFY2(toc.rowCount(QModelIndex()) > 0, "bookmarks are listed in the result but missing in the file");
+    }
+    void volumeOfProtectedFileSaysWhatIsLost()
+    {
+        // Opens without a password, 40-bit RC4: algorithms 2 and 4 of ISO 32000-1, 7.6.3.
+        const auto rc4 = [](const QByteArray &key, QByteArray d) {
+            uchar st[256];
+            for (int i = 0; i < 256; ++i) st[i] = uchar(i);
+            for (int i = 0, j = 0; i < 256; ++i) { j = (j + st[i] + uchar(key.at(i % key.size()))) & 255; std::swap(st[i], st[j]); }
+            for (int i = 0, j = 0, k = 0; k < d.size(); ++k) {
+                i = (i + 1) & 255; j = (j + st[i]) & 255; std::swap(st[i], st[j]);
+                d[k] = char(uchar(d.at(k)) ^ st[(st[i] + st[j]) & 255]);
+            }
+            return d;
+        };
+        const auto md5 = [](const QByteArray &d) { return QCryptographicHash::hash(d, QCryptographicHash::Md5); };
+        const QByteArray pad = QByteArray::fromHex("28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A");
+        const QByteArray owner(32, 'O'), id(16, 'i');
+        const QByteArray key = md5(pad + owner + QByteArray::fromHex("C4FFFFFF") + id).left(5); // /P -60
+        Pdf p;
+        const int content = int(p.objs.size()) + 1;
+        const QByteArray obj = key + char(content) + QByteArray(4, '\0');
+        p.page(210, 297, rc4(md5(obj).left(10), text(20, 250, 12, "PROTECTED")));
+        p.trailer = "/ID [<" + id.toHex() + "> <" + id.toHex() + ">] /Encrypt << /Filter /Standard /V 1 /R 2 /P -60 /O <" + owner.toHex() +
+                    "> /U <" + rc4(key, pad).toHex() + "> >> ";
+        const QString src = p.save(path(QStringLiteral("owner.pdf")));
+        QPdfDocument d;
+        QCOMPARE(d.load(src), QPdfDocument::Error::None);
+        QCOMPARE(pageText(d, 0), QByteArray("PROTECTED"));
+
+        const QString out = path(QStringLiteral("m.pdf"));
+        const QJsonObject m = merge({src}, out);
+        QVERIFY(!m.value("ok").toBool() && !QFileInfo::exists(out));
+        QVERIFY2(m.value("error").toString().contains(QStringLiteral("зашифр")), qPrintable(m.value("error").toString()));
+
+        AiVolumeReleaseRequest q;
+        q.volumeCode = QStringLiteral("V3");
+        q.outputDir = mDir.filePath(QStringLiteral("vol"));
+        q.volumeBaseName = QStringLiteral("owner");
+        AiVolumeArtifactEntry e;
+        e.artifactId = QStringLiteral("a");
+        e.kind = QStringLiteral("pdf");
+        e.sourcePath = src;
+        q.entries = {e};
+        AiVolumeReleaseResult r;
+        QVERIFY2(AiVolumeReleaseAssembler::assembleVolume(q, r), qPrintable(r.error));
+        QVERIFY2(r.warnings.join(QLatin1Char(' ')).contains(QStringLiteral("растром")), "the lost text layer is not mentioned");
     }
     void volumeContentsPointToRealPages()
     {

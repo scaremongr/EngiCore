@@ -1,5 +1,6 @@
 #include "AiDwgEngine.h"
 #include "AiCadOfficeEngine.h"
+#include "documents/AiPdfMerger.h"
 #include "AiDomainGuide.h"
 #include "AiFileBoundaryPolicy.h"
 #include "AiHostBridge.h"
@@ -1570,9 +1571,7 @@ QJsonObject AiDwgEngine::runDwgCore(const QJsonObject &request, int timeoutMs)
 
 QJsonObject AiDwgEngine::mergePdfLossless(const QJsonObject &args)
 {
-    QJsonObject req = args;
-    req.insert(QStringLiteral("op"), QStringLiteral("merge_pdf"));
-    return runDwgCore(req, 120000);
+    return AiPdfMerger::merge(args);
 }
 
 QString AiDwgEngine::lispEscape(const QString &s)
@@ -4502,6 +4501,9 @@ QJsonObject AiDwgEngine::renderDwgRegion(const QJsonObject &args)
             vecOutPath = vecDir + QStringLiteral("/%1.pdf").arg(slug);
         }
 
+        // "auto" is the paper stored in the drawing, not an unknown format that ends up on A3.
+        QString paperFormat = args.value(QStringLiteral("paper_format")).toString().trimmed();
+        if (paperFormat.compare(QLatin1String("auto"), Qt::CaseInsensitive) == 0) paperFormat.clear();
         QJsonObject vecReq{
             {QStringLiteral("op"), QStringLiteral("export_vector")},
             {QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath)},
@@ -4509,7 +4511,7 @@ QJsonObject AiDwgEngine::renderDwgRegion(const QJsonObject &args)
             {QStringLiteral("layout"), args.value(QStringLiteral("layout")).toString()},
             {QStringLiteral("output_path"), vecOutPath.isEmpty() ? QString() : QDir::toNativeSeparators(vecOutPath)},
             {QStringLiteral("output_dir"), QDir::toNativeSeparators(vecDir)},
-            {QStringLiteral("paper_format"), args.value(QStringLiteral("paper_format")).toString()},
+            {QStringLiteral("paper_format"), paperFormat},
             {QStringLiteral("scale"), args.value(QStringLiteral("scale")).toVariant().toString()}
         };
         if (args.contains(QStringLiteral("xref_map"))) vecReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
