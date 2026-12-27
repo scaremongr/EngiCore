@@ -19,8 +19,9 @@
 | Сверка документов и реестр замечаний | [RECON.md](RECON.md) | `tst_AuditRecon.cpp` | 75 |
 | Повреждённые и враждебные файлы | [ROBUST.md](ROBUST.md) | `tst_AuditRobust.cpp` | 24 |
 | Задачи пользователя целиком | [SCENARIO.md](SCENARIO.md) | `tst_AuditScenario.cpp` | 87 строк из 180 |
+| Готовые листы: ГОСТ, СПДС, ЕСКД | [SHEETS.md](SHEETS.md) | `tst_AuditSheets.cpp` | 31 из 41 |
 
-Тесты лежат в `tests/independent/engines`, запуск в Linux или WSL: `run_audit.sh <Calc|Excel|Ifc|Step|Models|Word|Pdf|Draw|Safety|Twin|Recon|Robust|Scenario>`. Нужна готовая
+Тесты лежат в `tests/independent/engines`, запуск в Linux или WSL: `run_audit.sh <Calc|Excel|Ifc|Step|Models|Word|Pdf|Draw|Safety|Twin|Recon|Robust|Scenario|Sheets>`. Нужна готовая
 сборка AiCore, её каталог задаёт `AUDIT_HOME` (внутри `src` и `build`). Тесты падают намеренно и не включены в общий
 `CMakeLists.txt`. При исправлении дефекта соответствующий тест переносится в основной набор.
 
