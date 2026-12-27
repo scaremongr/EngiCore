@@ -71,6 +71,8 @@ private slots:
     void testMaterialNames_data();
     void testMaterialNames();
     void testMaterialOverridesAndMass();
+    void testRegistryInputReading_data();
+    void testRegistryInputReading();
     void testSimpleCalcModes_data();
     void testSimpleCalcModes();
     void testNotebookStrictness_data();
@@ -5073,6 +5075,64 @@ void tst_AiEng::testSimpleCalcModes()
     QVERIFY2(r.contains(key), text.constData());
     QVERIFY2(std::abs(r.value(key).toDouble() - expected) <= 1e-4 * std::max(1e-9, std::abs(expected)), text.constData());
     if (warned) QVERIFY2(!r.value(QStringLiteral("warnings")).toArray().isEmpty(), text.constData());
+}
+
+// Expected values: I = P/(sqrt(3) U cos), I = P/U, v = Q/A, Q = A dT/R, M = q L^2/8, bore of GOST 3262-75 DN32 = 42.3 - 2*3.2 mm.
+void tst_AiEng::testRegistryInputReading_data()
+{
+    QTest::addColumn<QString>("procedure");
+    QTest::addColumn<QString>("json");
+    QTest::addColumn<QString>("key"); // empty: the call must be refused
+    QTest::addColumn<double>("expected");
+    QTest::addColumn<bool>("warned");
+    const auto row = [](const char *tag, const char *proc, const char *json, const char *key, double v, bool warned = false) {
+        QTest::newRow(tag) << QString::fromUtf8(proc) << QString::fromUtf8(json) << QString::fromUtf8(key) << v << warned;
+    };
+    row("plain", "three_phase_current", R"~({"P_kw":10,"cos_phi":0.8})~", "I_a", 18.04);
+    row("text with units", "three_phase_current", R"~({"P_kw":"10 кВт","cos_phi":"0,8"})~", "I_a", 18.04);
+    row("watts in a kW field", "three_phase_current", R"~({"P_kw":"10000 Вт","cos_phi":0.8})~", "I_a", 18.04);
+    row("wrong unit", "three_phase_current", R"~({"P_kw":"10 м","cos_phi":0.8})~", "", 0);
+    row("words", "three_phase_current", R"~({"P_kw":"десять","cos_phi":0.8})~", "", 0);
+    row("ambiguous separator", "three_phase_current", R"~({"P_kw":"1,250","cos_phi":0.8})~", "", 0);
+    row("unreadable optional value", "three_phase_current", R"~({"P_kw":10,"cos_phi":"высокий"})~", "", 0);
+    row("unknown parameter", "three_phase_current", R"~({"P_kw":10,"cos_phi":0.8,"kosinus":0.5})~", "I_a", 18.04, true);
+
+    row("groups on one phase", "electrical_groups_load_drop",
+        R"~({"groups":[{"P_kw":5,"L_m":10,"S_mm2":4,"phases":1,"cos_phi":1,"phase":"A"},{"P_kw":5,"L_m":10,"S_mm2":4,"phases":1,"cos_phi":1,"phase":"A"},{"P_kw":5,"L_m":10,"S_mm2":4,"phases":1,"cos_phi":1,"phase":"A"}],"panel_phases":3})~",
+        "recommended_main_mcb_a", 80);
+    row("groups spread over phases", "electrical_groups_load_drop",
+        R"~({"groups":[{"P_kw":5,"L_m":10,"S_mm2":4,"phases":1,"cos_phi":1},{"P_kw":5,"L_m":10,"S_mm2":4,"phases":1,"cos_phi":1},{"P_kw":5,"L_m":10,"S_mm2":4,"phases":1,"cos_phi":1}],"panel_phases":3})~",
+        "recommended_main_mcb_a", 25);
+    row("no breaker is large enough", "electrical_groups_load_drop", R"~({"groups":[{"P_kw":10000,"L_m":10,"S_mm2":185,"phases":3,"cos_phi":1}]})~", "", 0);
+    row("unreadable group length", "electrical_groups_load_drop", R"~({"groups":[{"P_kw":5,"L_m":"по месту","S_mm2":4,"phases":1}]})~", "", 0);
+
+    row("Y/Yn transformer", "short_circuit_phase_zero", R"~({"L_m":50,"S_mm2":10,"transformer_kva":630,"transformer_uk_pct":5.5,"transformer_connection":"Y/Yn"})~", "", 0);
+    row("duct velocity", "duct_aerodynamics_sizing", R"~({"Q_m3h":1000,"L_m":10,"shape":"round","fixed_diameter_mm":200})~", "velocity_ms", 8.84);
+    row("pipe velocity", "hydraulic_pipe_sizing", R"~({"Q_ls":1,"L_m":10,"pipe_material":"steel","fixed_dn_mm":32})~", "velocity_ms", 0.988);
+    row("wall heat loss", "heat_loss_radiators", R"~({"wall_area_m2":10,"R_wall":2,"t_inside_c":20,"t_outside_c":-30})~", "transmission_loss_w", 250);
+    row("beam moment", "preliminary_structural_sizing", R"~({"element_type":"beam","span_m":6,"q_kn_m":10})~", "M_max_knm", 45);
+}
+
+void tst_AiEng::testRegistryInputReading()
+{
+    QFETCH(QString, procedure);
+    QFETCH(QString, json);
+    QFETCH(QString, key);
+    QFETCH(double, expected);
+    QFETCH(bool, warned);
+    const QJsonObject inputs = QJsonDocument::fromJson(json.toUtf8()).object();
+    QVERIFY(!inputs.isEmpty());
+    const AiCalcResult r = AiCalcRegistry::execute(procedure, inputs, QStringLiteral("gost_29322_2014"));
+    const QByteArray text = QJsonDocument(r.toJson()).toJson(QJsonDocument::Compact);
+    QVERIFY2(r.ok == !key.isEmpty(), text.constData());
+    if (key.isEmpty()) {
+        QVERIFY(!r.errorMessage.isEmpty());
+        QVERIFY(r.outputs.isEmpty());
+        return;
+    }
+    QVERIFY2(r.outputs.contains(key), text.constData());
+    QVERIFY2(std::abs(r.outputs.value(key) - expected) <= 2e-3 * std::abs(expected), text.constData());
+    if (warned) QVERIFY2(!r.warnings.isEmpty(), text.constData());
 }
 
 // Expected values are elementary algebra or definitions.
