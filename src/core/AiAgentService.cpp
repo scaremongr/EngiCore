@@ -596,7 +596,9 @@ QJsonObject execQueryProjectGraphTool(const QJsonObject &arguments, const AiTool
             : AiProjectSemanticGraph::canonicalDocKeyForFile(projectDir);
         const QString hash = QString::fromLatin1(
             QCryptographicHash::hash(keySrc.toUtf8(), QCryptographicHash::Sha1).toHex().left(16));
-        const QString cacheDir = QDir(AiHostRegistry::host()->tempDataDir()).filePath(QStringLiteral("project_graph_cache"));
+        QString baseTmp = AiHostRegistry::host() ? AiHostRegistry::host()->tempDataDir().trimmed() : QString();
+        if (baseTmp.isEmpty()) baseTmp = QDir::tempPath();
+        const QString cacheDir = QDir(baseTmp).filePath(QStringLiteral("aicore_project_graph_cache"));
         QDir().mkpath(cacheDir);
         dbPath = QDir(cacheDir).filePath(QStringLiteral("graph_%1.sqlite").arg(hash));
     }

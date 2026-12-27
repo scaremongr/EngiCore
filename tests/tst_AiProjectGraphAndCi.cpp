@@ -10,15 +10,19 @@
 #include "engineering/AiIfcModelIndex.h"
 #include "engineering/AiParametric3dEngine.h"
 #include "engineering/AiStepExchange.h"
+#include "runtime/AiIncrementalCheckRunner.h"
 #include "runtime/AiProjectSemanticGraph.h"
 
+#include <QCoreApplication>
 #include <QDir>
+#include <QDomDocument>
 #include <QFile>
 #include <QFont>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QPainter>
 #include <QPdfWriter>
+#include <QProcess>
 #include <QTemporaryDir>
 #include <atomic>
 
@@ -113,6 +117,8 @@ private slots:
     void testW601HostDmsBridgeIncrementalIndexingAndCancel();
     void testW602SearchImpactAndHealthRevisionConflicts();
     void testW602QueryProjectGraphCanonicalToolAndBoundaryPolicy();
+    void testW603IncrementalCheckRunnerSubgraphClosureDeltaAndJunit();
+    void testW603AiCoreCheckCliIncrementalJunitAndImpact();
 };
 
 void tst_AiProjectGraphAndCi::testW601HomoglyphNormalizationAndKeyMatching()
@@ -573,6 +579,172 @@ void tst_AiProjectGraphAndCi::testW602QueryProjectGraphCanonicalToolAndBoundaryP
         },
         ctx);
     QVERIFY(!deniedRes.value(QStringLiteral("ok")).toBool());
+}
+
+void tst_AiProjectGraphAndCi::testW603IncrementalCheckRunnerSubgraphClosureDeltaAndJunit()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString projDir = tmp.filePath(QStringLiteral("proj_ci"));
+    QVERIFY(QDir().mkpath(projDir));
+    QString err;
+
+    // Cluster A (EOM): spec_eom.xlsx + pz_eom.docx + plan_eom.dxf (connected by ЩО-2)
+    const QString specEom = QDir(projDir).filePath(QStringLiteral("spec_eom.xlsx"));
+    QVERIFY(AiTestFixtures::buildXlsxSheet(
+        specEom, QStringLiteral("Спецификация"),
+        QJsonArray{QStringLiteral("Марка"), QStringLiteral("Наименование"), QStringLiteral("Кол."), QStringLiteral("Ед.")},
+        QJsonArray{QJsonArray{QString::fromUtf8("ЩО-2"), QStringLiteral("Щит освещения"), 2, QStringLiteral("шт")}},
+        &err));
+    const QString pzEom = QDir(projDir).filePath(QStringLiteral("pz_eom.docx"));
+    QVERIFY(AiTestFixtures::buildDocxFromBlocks(
+        pzEom, QStringLiteral("ПЗ ЭОМ"),
+        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                               {QStringLiteral("text"), QString::fromUtf8("Щит ЩО-2 (2 шт.) установлен на этаже 1.")}}},
+        &err));
+    const QString planEom = QDir(projDir).filePath(QStringLiteral("plan_eom.dxf"));
+    QVERIFY(writeMinimalAsciiDxf(planEom, QString::fromUtf8("ЩО-2"), QStringLiteral("123-2026-ЭОМ"), QString::fromUtf8("Ось А")));
+
+    // Cluster B (AR - completely independent): spec_ar.xlsx + plan_ar.dxf (connected by Д1)
+    const QString specAr = QDir(projDir).filePath(QStringLiteral("spec_ar.xlsx"));
+    QVERIFY(AiTestFixtures::buildXlsxSheet(
+        specAr, QStringLiteral("Двери"),
+        QJsonArray{QStringLiteral("Марка"), QStringLiteral("Наименование"), QStringLiteral("Кол."), QStringLiteral("Ед.")},
+        QJsonArray{QJsonArray{QString::fromUtf8("Д1"), QStringLiteral("Дверь металлическая"), 3, QStringLiteral("шт")}},
+        &err));
+    const QString planAr = QDir(projDir).filePath(QStringLiteral("plan_ar.dxf"));
+    QVERIFY(writeMinimalAsciiDxf(planAr, QString::fromUtf8("Д1"), QStringLiteral("123-2026-АР"), QString::fromUtf8("Ось 9")));
+
+    const QString dbPath = tmp.filePath(QStringLiteral("ci_graph.sqlite"));
+
+    // Cold baseline index (all consistent -> 0 blocking)
+    AiIncrementalCheckRequest baseReq;
+    baseReq.projectRoot = projDir;
+    baseReq.graphDbPath = dbPath;
+    const AiIncrementalCheckResult baseRes = AiIncrementalCheckRunner::run(baseReq);
+    QVERIFY2(baseRes.ok, qPrintable(baseRes.error));
+    QCOMPARE(baseRes.parsedFilesCount, 5);
+    QCOMPARE(baseRes.blockingCount, 0);
+
+    // Mutate ONLY pz_eom.docx (introducing qty conflict: 7 шт vs 2 шт in spec_eom.xlsx)
+    QVERIFY(AiTestFixtures::buildDocxFromBlocks(
+        pzEom, QStringLiteral("ПЗ ЭОМ"),
+        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                               {QStringLiteral("text"), QString::fromUtf8("Щит ЩО-2 (7 шт.) установлен на этаже 1.")}}},
+        &err));
+
+    // Incremental auto-delta run: must parse ONLY pz_eom.docx, check ONLY Cluster A, skip Cluster B!
+    AiIncrementalCheckRequest incReq;
+    incReq.projectRoot = projDir;
+    incReq.graphDbPath = dbPath;
+    incReq.junitXmlPath = tmp.filePath(QStringLiteral("junit.xml"));
+    incReq.markdownReportPath = tmp.filePath(QStringLiteral("dms_card.md"));
+    const AiIncrementalCheckResult incRes = AiIncrementalCheckRunner::run(incReq);
+    QVERIFY2(incRes.ok, qPrintable(incRes.error));
+    QCOMPARE(incRes.parsedFilesCount, 1);
+    QVERIFY(incRes.checkedSubgraphFiles.size() >= 2);
+    QVERIFY(incRes.skippedUnchangedFiles.size() >= 2);
+    QVERIFY2(incRes.blockingCount >= 1, "Expected quantity conflict finding in affected EOM subgraph");
+
+    // Verify Cluster B files are skipped, NOT checked
+    bool skippedArSpec = false;
+    bool skippedArPlan = false;
+    for (const QString &f : incRes.skippedUnchangedFiles) {
+        if (f.endsWith(QStringLiteral("spec_ar.xlsx"))) skippedArSpec = true;
+        if (f.endsWith(QStringLiteral("plan_ar.dxf"))) skippedArPlan = true;
+    }
+    QVERIFY(skippedArSpec);
+    QVERIFY(skippedArPlan);
+
+    // Verify valid JUnit XML written & parseable
+    QVERIFY(QFileInfo::exists(incReq.junitXmlPath));
+    QFile jf(incReq.junitXmlPath);
+    QVERIFY(jf.open(QIODevice::ReadOnly));
+    QDomDocument dom;
+    QVERIFY2(dom.setContent(jf.readAll()), "JUnit XML must be well-formed XML");
+    QVERIFY(incRes.junitXml.contains(QStringLiteral("<testsuite")));
+    QVERIFY(incRes.junitXml.contains(QStringLiteral("<failure")));
+
+    // Verify Markdown report written
+    QVERIFY(QFileInfo::exists(incReq.markdownReportPath));
+    QVERIFY(!incRes.markdownReport.trimmed().isEmpty());
+
+    // Third run with 0 changes -> 0 parsed, 0 checked, all 5 skipped
+    const AiIncrementalCheckResult noopRes = AiIncrementalCheckRunner::run(baseReq);
+    QVERIFY(noopRes.ok);
+    QCOMPARE(noopRes.parsedFilesCount, 0);
+    QCOMPARE(noopRes.checkedSubgraphFiles.size(), 0);
+    QCOMPARE(noopRes.skippedUnchangedFiles.size(), 5);
+    QCOMPARE(noopRes.blockingCount, 0);
+}
+
+void tst_AiProjectGraphAndCi::testW603AiCoreCheckCliIncrementalJunitAndImpact()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString projDir = tmp.filePath(QStringLiteral("cli_proj"));
+    QVERIFY(QDir().mkpath(projDir));
+    QString err;
+
+    const QString specPath = QDir(projDir).filePath(QStringLiteral("spec.xlsx"));
+    QVERIFY(AiTestFixtures::buildXlsxSheet(
+        specPath, QStringLiteral("ВОР"),
+        QJsonArray{QStringLiteral("Марка"), QStringLiteral("Наименование"), QStringLiteral("Кол."), QStringLiteral("Ед.")},
+        QJsonArray{QJsonArray{QString::fromUtf8("ЩО-2"), QStringLiteral("Щит"), 2, QStringLiteral("шт")}},
+        &err));
+    const QString notePath = QDir(projDir).filePath(QStringLiteral("note.docx"));
+    QVERIFY(AiTestFixtures::buildDocxFromBlocks(
+        notePath, QStringLiteral("Note"),
+        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                               {QStringLiteral("text"), QString::fromUtf8("Щит ЩО-2 (9 шт.) проверен.")}}},
+        &err));
+
+    const QString cliBin = QDir(QCoreApplication::applicationDirPath()).filePath(
+#ifdef Q_OS_WIN
+        QStringLiteral("AiCoreCheck.exe")
+#else
+        QStringLiteral("AiCoreCheck")
+#endif
+    );
+    QVERIFY2(QFileInfo::exists(cliBin), qPrintable(QStringLiteral("AiCoreCheck missing: ") + cliBin));
+
+    const QString dbPath = tmp.filePath(QStringLiteral("cli_graph.sqlite"));
+    const QString junitPath = tmp.filePath(QStringLiteral("cli_junit.xml"));
+    const QString outDir = tmp.filePath(QStringLiteral("cli_out"));
+
+    // 1) --incremental with blocking finding -> exit code 10 + JUnit XML + JSON stdout
+    QProcess p1;
+    p1.start(cliBin, QStringList{
+        QStringLiteral("--incremental"),
+        QStringLiteral("--input"), projDir,
+        QStringLiteral("--changed-file"), notePath,
+        QStringLiteral("--graph-db"), dbPath,
+        QStringLiteral("--junit-xml"), junitPath,
+        QStringLiteral("--out"), outDir
+    });
+    QVERIFY(p1.waitForFinished(30000));
+    const QByteArray stdout1 = p1.readAllStandardOutput();
+    const QJsonObject j1 = QJsonDocument::fromJson(stdout1).object();
+    QVERIFY2(!j1.isEmpty(), stdout1.constData());
+    QCOMPARE(p1.exitCode(), 10);
+    QVERIFY(j1.value(QStringLiteral("ok")).toBool());
+    QVERIFY(j1.value(QStringLiteral("blocking_count")).toInt() >= 1);
+    QVERIFY(QFileInfo::exists(junitPath));
+
+    // 2) --impact ЩО-2 -> exit code 0 + affected_documents >= 2
+    QProcess p2;
+    p2.start(cliBin, QStringList{
+        QStringLiteral("--impact"), QString::fromUtf8("ЩО-2"),
+        QStringLiteral("--input"), projDir,
+        QStringLiteral("--graph-db"), dbPath
+    });
+    QVERIFY(p2.waitForFinished(30000));
+    const QByteArray stdout2 = p2.readAllStandardOutput();
+    const QJsonObject j2 = QJsonDocument::fromJson(stdout2).object();
+    QVERIFY2(!j2.isEmpty(), stdout2.constData());
+    QCOMPARE(p2.exitCode(), 0);
+    QVERIFY(j2.value(QStringLiteral("ok")).toBool());
+    QVERIFY(j2.value(QStringLiteral("affected_documents")).toArray().size() >= 2);
 }
 
 QTEST_MAIN(tst_AiProjectGraphAndCi)

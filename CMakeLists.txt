@@ -121,6 +121,7 @@ set(AICORE_CORE_HEADERS
     src/core/runtime/AiContextBudgetManager.h
     src/core/runtime/AiDependencyPlan.h
     src/core/runtime/AiEditSelfVerificationGate.h
+    src/core/runtime/AiIncrementalCheckRunner.h
     src/core/runtime/AiModelTransport.h
     src/core/runtime/AiMultiTurnEvalBank.h
     src/core/runtime/AiParallelReadScheduler.h
@@ -242,6 +243,7 @@ set(AICORE_CORE_SOURCES
     src/core/runtime/AiContextBudgetManager.cpp
     src/core/runtime/AiDependencyPlan.cpp
     src/core/runtime/AiEditSelfVerificationGate.cpp
+    src/core/runtime/AiIncrementalCheckRunner.cpp
     src/core/runtime/AiModelTransport.cpp
     src/core/runtime/AiMultiTurnEvalBank.cpp
     src/core/runtime/AiParallelReadScheduler.cpp

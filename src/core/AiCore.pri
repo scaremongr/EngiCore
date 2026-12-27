@@ -89,6 +89,7 @@ HEADERS += \
     $$PWD/runtime/AiContextBudgetManager.h \
     $$PWD/runtime/AiDependencyPlan.h \
     $$PWD/runtime/AiEditSelfVerificationGate.h \
+    $$PWD/runtime/AiIncrementalCheckRunner.h \
     $$PWD/runtime/AiModelTransport.h \
     $$PWD/runtime/AiMultiTurnEvalBank.h \
     $$PWD/runtime/AiParallelReadScheduler.h \
@@ -209,6 +210,7 @@ SOURCES += \
     $$PWD/runtime/AiContextBudgetManager.cpp \
     $$PWD/runtime/AiDependencyPlan.cpp \
     $$PWD/runtime/AiEditSelfVerificationGate.cpp \
+    $$PWD/runtime/AiIncrementalCheckRunner.cpp \
     $$PWD/runtime/AiModelTransport.cpp \
     $$PWD/runtime/AiMultiTurnEvalBank.cpp \
     $$PWD/runtime/AiParallelReadScheduler.cpp \
