@@ -511,6 +511,7 @@ private slots:
     void keyDoesNotFollowRedirect_data();
     void keyDoesNotFollowRedirect();
     void personalDataIsMaskedInEveryRequest();
+    void numbersAtTheStartOfATextAreNotTakenForAPhone();
     void modelScriptIsAlwaysConfirmed_data();
     void modelScriptIsAlwaysConfirmed();
 
@@ -973,6 +974,16 @@ void tst_AuditScenario::personalDataIsMaskedInEveryRequest()
 }
 
 // ---- scripts --------------------------------------------------------------------------------------------------------------
+
+void tst_AuditScenario::numbersAtTheStartOfATextAreNotTakenForAPhone()
+{
+    AiDlpVault vault;
+    for (const char *s : {"2026-12-27 осмотр", "100 20 30", "1200 45 67 мм", "123-45-678", "12-345-67-89", "100-20-30-АР"}) {
+        QCOMPARE(vault.maskText(QString::fromUtf8(s)), QString::fromUtf8(s));
+    }
+    QVERIFY(!vault.maskText("123-45-67, далее").contains("123-45-67"));
+    QVERIFY(!vault.maskText("16) 123-45-67, далее").contains("123-45-67"));
+}
 
 void tst_AuditScenario::modelScriptIsAlwaysConfirmed_data()
 {

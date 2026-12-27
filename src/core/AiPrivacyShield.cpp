@@ -1425,7 +1425,7 @@ QString AiDlpVault::maskTextInternal(const QString &input,
 
         // The rest of a number at the very start of a text: a document read in parts was cut inside it.
         static const QRegularExpression kPhoneTailRe(
-            QStringLiteral(R"(^([\d)\s\-]{0,8}\d{3}[\-\s]\d{2}[\-\s]\d{2})(?![\d\-]))"));
+            QStringLiteral(R"(^((?:\d{0,3}\)\s*)?\d{3}-\d{2}-\d{2})(?![\d\-]))"));
         collectRegexSpans(kPhoneTailRe, QStringLiteral("ТЕЛ"), 1, 77);
     }
 
