@@ -1139,7 +1139,7 @@ void tst_AiPdfExcelPro::testS504RowInsertKeepsTableValidationAndChart()
     QVERIFY(writeTableWorkbook(src, {"=SUM(Ведомость[Кол.])", "=Спец!C5", "=SUM(Масса_всего)"}));
     const QJsonObject res = AiCadOfficeEngine::editExcelDocument(QJsonObject{
         {"file_path", src}, {"output_path", dst},
-        {"insert_rows", QJsonArray{QJsonObject{{"sheet", "Спец"}, {"before_row", 4}, {"rows", QJsonArray{QJsonArray{9, "Б2", 10, 1}}}}}}});
+        {"insert_rows", QJsonArray{QJsonObject{{"sheet", "Спец"}, {"before_row", 4}, {"rows", QJsonArray{QJsonValue(QJsonArray{9, "Б2", 10, 1})}}}}}});
     QVERIFY2(res.value("ok").toBool(), qPrintable(compact(res)));
     QCOMPARE(res.value("result").toObject().value("rows_inserted").toInt(), 1);
 

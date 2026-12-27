@@ -2613,7 +2613,7 @@ void tst_AiCore::testDirtyKeyNormalizationAndEmptyOfficeRefusal()
         {QStringLiteral("sheets"), QJsonArray{QJsonObject{
             {QStringLiteral("name "), QStringLiteral("ВОР")},
             {QStringLiteral("headers "), QJsonArray{QStringLiteral("№"), QStringLiteral("Наименование")}},
-            {QStringLiteral("rows "), QJsonArray{QJsonArray{1, QStringLiteral("Фундамент")}}},
+            {QStringLiteral("rows "), QJsonArray{QJsonValue(QJsonArray{1, QStringLiteral("Фундамент")})}},
             {QStringLiteral("col_widths "), QJsonArray{8, 40}}
         }}},
         {QStringLiteral("blocks"), QJsonArray{QJsonObject{
@@ -2643,7 +2643,7 @@ void tst_AiCore::testDirtyKeyNormalizationAndEmptyOfficeRefusal()
             {QStringLiteral("sheets"), QJsonArray{QJsonObject{
                 {QStringLiteral("name"), QStringLiteral("ВОР")},
                 {QStringLiteral("headers "), QJsonArray{QStringLiteral("Поз"), QStringLiteral("Работа")}},
-                {QStringLiteral("rows "), QJsonArray{QJsonArray{QStringLiteral("1"), QStringLiteral("Стены")}}}
+                {QStringLiteral("rows "), QJsonArray{QJsonValue(QJsonArray{QStringLiteral("1"), QStringLiteral("Стены")})}}
             }}}
         });
         QVERIFY2(resOk.value(QStringLiteral("ok")).toBool(), qPrintable(resOk.value(QStringLiteral("error")).toString()));
@@ -4886,7 +4886,7 @@ void tst_AiCore::testUserPerspectiveIteration5PerfAndInteractiveWorkflows()
                             {QStringLiteral("sheets"), QJsonArray{QJsonObject{
                                 {QStringLiteral("name"), QStringLiteral("ЭОМ")},
                                 {QStringLiteral("headers"), QJsonArray{QStringLiteral("Поз."), QStringLiteral("Кол-во")}},
-                                {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("Щит ЩРН"), 2}}}
+                                {QStringLiteral("rows"), QJsonArray{QJsonValue(QJsonArray{QStringLiteral("Щит ЩРН"), 2})}}
                             }}}
                         };
                         respMsg.insert(QStringLiteral("role"), QStringLiteral("assistant"));

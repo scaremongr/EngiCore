@@ -469,7 +469,7 @@ private slots:
     {
         const QString f = book({{"S", data({num("A1", 1), fml("C2", "SUM(Data!B:B)", "6", " t=\"shared\" ref=\"C2:D2\" si=\"0\""), fml("D2", {}, "60", " t=\"shared\" si=\"0\"")}), {}, {}}, {"Data", data({num("B1", 6), num("C1", 60)}), {}, {}}});
         const QString out = path();
-        QVERIFY(edit(f, out, {{"insert_rows", QJsonArray{QJsonObject{{"before_row", 2}, {"rows", QJsonArray{QJsonArray{"x"}}}}}}}).value("ok").toBool());
+        QVERIFY(edit(f, out, {{"insert_rows", QJsonArray{QJsonObject{{"before_row", 2}, {"rows", QJsonArray{QJsonValue(QJsonArray{"x"})}}}}}}).value("ok").toBool());
         QCOMPARE(formulaAt(out, "S", "D3"), QString("SUM(Data!C:C)"));
     }
     // {=A1:A3*10} in B1:B3; A2 becomes 100, so B2 = 1000 and SUM = 1040. Showing the old 60 as "evaluated" is wrong.
@@ -494,7 +494,7 @@ private slots:
         const QJsonObject r = edit(f, out, {{"edit_cells", QJsonArray{QJsonObject{{"cell", "A2"}, {"value", "150"}}}}});
         QVERIFY(r.value("ok").toBool());
         QCOMPARE(cell(out, "S", "A4").cachedValue, QString("190"));
-        QVERIFY(edit(f, out2, {{"insert_rows", QJsonArray{QJsonObject{{"before_row", 2}, {"rows", QJsonArray{QJsonArray{"150"}}}}}}}).value("ok").toBool());
+        QVERIFY(edit(f, out2, {{"insert_rows", QJsonArray{QJsonObject{{"before_row", 2}, {"rows", QJsonArray{QJsonValue(QJsonArray{"150"})}}}}}}).value("ok").toBool());
         QCOMPARE(cell(out2, "S", "A5").cachedValue, QString("210"));
     }
     // Files from the Open XML SDK use a prefix (<x:c>). A <v> without a namespace is not a cell value.
@@ -536,7 +536,7 @@ private slots:
             {"xl/worksheets/_rels/sheet1.xml.rels", QString("<Relationships xmlns=\"%1\"><Relationship Id=\"rId1\" Type=\"%2/comments\" Target=\"../comments1.xml\"/></Relationships>").arg(kPkgRel, kRel).toUtf8()}};
         const QString f = book({{"S", data({str("A1", "h"), str("A2", "item 2"), str("A3", "item 3")}), {}, {}}}, {}, {}, extra, "<Override PartName=\"/xl/comments1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml\"/>");
         const QString out = path();
-        const QJsonObject r = edit(f, out, {{"insert_rows", QJsonArray{QJsonObject{{"before_row", 2}, {"rows", QJsonArray{QJsonArray{"new"}}}}}}});
+        const QJsonObject r = edit(f, out, {{"insert_rows", QJsonArray{QJsonObject{{"before_row", 2}, {"rows", QJsonArray{QJsonValue(QJsonArray{"new"})}}}}}});
         const bool told = !r.value("ok").toBool() || !r.value("result").toObject().value("warnings").toArray().isEmpty();
         QVERIFY2(told || xmlPart(out, "xl/comments1.xml").contains("ref=\"A4\""), "the note stays at A3, now next to item 2, without a warning");
     }
@@ -544,7 +544,7 @@ private slots:
     {
         const QString f = book({{"M", data({num("A1", 1), num("A2", 2), num("A3", 3), num("A4", 4)}), {}, {}}, {"L", data({num("A1", 1)}), "<hyperlinks><hyperlink ref=\"A1\" location=\"M!A4\"/></hyperlinks>", {}}});
         const QString out = path();
-        const QJsonObject r = edit(f, out, {{"insert_rows", QJsonArray{QJsonObject{{"sheet", "M"}, {"before_row", 2}, {"rows", QJsonArray{QJsonArray{"new"}}}}}}});
+        const QJsonObject r = edit(f, out, {{"insert_rows", QJsonArray{QJsonObject{{"sheet", "M"}, {"before_row", 2}, {"rows", QJsonArray{QJsonValue(QJsonArray{"new"})}}}}}});
         const bool told = !r.value("ok").toBool() || !r.value("result").toObject().value("warnings").toArray().isEmpty();
         QVERIFY(told || xmlPart(out, "xl/worksheets/sheet2.xml").contains("M!A5"));
     }

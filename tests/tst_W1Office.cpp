@@ -137,7 +137,7 @@ private slots:
             {QStringLiteral("insert_rows"), QJsonArray{QJsonObject{
                 {QStringLiteral("sheet"), QStringLiteral("Main")},
                 {QStringLiteral("before_row"), 2},
-                {QStringLiteral("rows"), QJsonArray{QJsonArray{11}}}
+                {QStringLiteral("rows"), QJsonArray{QJsonValue(QJsonArray{11})}}
             }}}
         });
         QVERIFY(!resMissing.value(QStringLiteral("ok")).toBool());

@@ -674,10 +674,10 @@ void TstAuditWord::reviewReplacementReachesHeader()
 void TstAuditWord::rowOperationsUseOriginalIndices()
 {
     const QString t = T({row({"r0", "v0"}), row({"r1", "v1"}), row({"r2", "v2"}), row({"r3", "v3"})});
-    Out o = edit(t, {{"insert_table_rows", A{J{{"table_index", 0}, {"before_row", 1}, {"rows", A{A{"new", "n"}}}}}}, {"delete_table_rows", A{J{{"table_index", 0}, {"rows", A{2}}}}}});
+    Out o = edit(t, {{"insert_table_rows", A{J{{"table_index", 0}, {"before_row", 1}, {"rows", A{QJsonValue(A{"new", "n"})}}}}}, {"delete_table_rows", A{J{{"table_index", 0}, {"rows", A{2}}}}}});
     QVERIFY(ok(o.r));
     SAME(joined(o.file), "{r0|v0;new|n;r1|v1;r3|v3}");
-    o = edit(t, {{"insert_table_rows", A{J{{"table_index", 0}, {"before_row", 1}, {"rows", A{A{"n1", "n"}}}}, J{{"table_index", 0}, {"before_row", 3}, {"rows", A{A{"n3", "n"}}}}}}});
+    o = edit(t, {{"insert_table_rows", A{J{{"table_index", 0}, {"before_row", 1}, {"rows", A{QJsonValue(A{"n1", "n"})}}}, J{{"table_index", 0}, {"before_row", 3}, {"rows", A{QJsonValue(A{"n3", "n"})}}}}}});
     SAME(joined(o.file), "{r0|v0;n1|n;r1|v1;r2|v2;n3|n;r3|v3}");
 }
 void TstAuditWord::rowOperationsReportWhatWasNotDone()
@@ -685,8 +685,8 @@ void TstAuditWord::rowOperationsReportWhatWasNotDone()
     const QString t = T({row({"r0", "v0"}), row({"r1", "v1"})}) + PT("q");
     const J keep{{"q", "w"}};
     const QList<QPair<QString, J>> cases{
-        {"extra value", {{"insert_table_rows", A{J{{"table_index", 0}, {"before_row", 1}, {"rows", A{A{"a", "b", "лишнее"}}}}}}}},
-        {"no such table", {{"insert_table_rows", A{J{{"table_index", 5}, {"before_row", 1}, {"rows", A{A{"a", "b"}}}}}}}},
+        {"extra value", {{"insert_table_rows", A{J{{"table_index", 0}, {"before_row", 1}, {"rows", A{QJsonValue(A{"a", "b", "лишнее"})}}}}}}},
+        {"no such table", {{"insert_table_rows", A{J{{"table_index", 5}, {"before_row", 1}, {"rows", A{QJsonValue(A{"a", "b"})}}}}}}},
         {"no such row", {{"delete_table_rows", A{J{{"table_index", 0}, {"rows", A{77}}}}}}},
         {"no such cell", {{"edit_table_cells", A{J{{"table_index", 0}, {"row", 0}, {"col", 9}, {"text", "z"}}}}}},
         {"no such element", {{"delete_elements", J{{"indices", A{99}}}}}},
@@ -889,7 +889,7 @@ void TstAuditWord::editRandomTables()
     for (int i = 0, k = g.bounded(1, 3); i < k; ++i) {
         const int r = g.bounded(n);
         const QStringList v{QString("n%1").arg(i), "x\ny"};
-        inserts << J{{"table_index", 1}, {"before_row", r}, {"rows", A{A{v[0], v[1]}}}};
+        inserts << J{{"table_index", 1}, {"before_row", r}, {"rows", A{QJsonValue(A{v[0], v[1]})}}};
         before[r] << QStringList{v[0], "x/y"};
     }
     QSet<int> gone;

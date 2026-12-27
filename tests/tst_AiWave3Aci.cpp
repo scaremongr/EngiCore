@@ -1115,7 +1115,7 @@ void tst_AiWave3Aci::testW304NoEffectiveChangesErrorCancelAndBoundaryPreservesOr
             {QStringLiteral("sheets"), QJsonArray{QJsonObject{
                 {QStringLiteral("name"), QStringLiteral("Data")},
                 {QStringLiteral("headers"), QJsonArray{QStringLiteral("Item"), QStringLiteral("Qty")}},
-                {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("Bolt"), 10}}}
+                {QStringLiteral("rows"), QJsonArray{QJsonValue(QJsonArray{QStringLiteral("Bolt"), 10})}}
             }}}
         },
         autoCtx);
@@ -1360,7 +1360,7 @@ void tst_AiWave3Aci::testW305ToolCatalogSyncAutoActivationAndRequestToolGroup()
                 {QStringLiteral("sheets"), QJsonArray{QJsonObject{
                     {QStringLiteral("name"), QStringLiteral("S1")},
                     {QStringLiteral("headers"), QJsonArray{QStringLiteral("A")}},
-                    {QStringLiteral("rows"), QJsonArray{QJsonArray{1}}}
+                    {QStringLiteral("rows"), QJsonArray{QJsonValue(QJsonArray{1})}}
                 }}}
             }),
             makeW305TextTurn(QStringLiteral("OK"))
@@ -2303,7 +2303,7 @@ void tst_AiWave3Aci::testW306DelegateEngineeringTaskWriteIsolationBudgetAndRecur
                 {QStringLiteral("sheets"), QJsonArray{
                     QJsonObject{{QStringLiteral("name"), QStringLiteral("Calc")},
                                 {QStringLiteral("headers"), QJsonArray{QStringLiteral("Item"), QStringLiteral("Value")}},
-                                {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("P"), 42.5}}}}
+                                {QStringLiteral("rows"), QJsonArray{QJsonValue(QJsonArray{QStringLiteral("P"), 42.5})}}}
                 }}
             }),
             makeW305TextTurn(QStringLiteral("{\"summary\":\"Created sub_calc.xlsx\",\"findings_count\":1}"))
@@ -2361,7 +2361,7 @@ void tst_AiWave3Aci::testW306DelegateEngineeringTaskWriteIsolationBudgetAndRecur
                 {QStringLiteral("sheets"), QJsonArray{
                     QJsonObject{{QStringLiteral("name"), QStringLiteral("S")},
                                 {QStringLiteral("headers"), QJsonArray{QStringLiteral("A")}},
-                                {QStringLiteral("rows"), QJsonArray{QJsonArray{1}}}}
+                                {QStringLiteral("rows"), QJsonArray{QJsonValue(QJsonArray{1})}}}
                 }}
             }),
             makeW305TextTurn(QStringLiteral("Staged ok."))
@@ -2427,7 +2427,7 @@ void tst_AiWave3Aci::testW306DelegateEngineeringTaskWriteIsolationBudgetAndRecur
                 {QStringLiteral("output_path"), outsideXlsx},
                 {QStringLiteral("sheets"), QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("S")},
                                                                   {QStringLiteral("headers"), QJsonArray{QStringLiteral("A")}},
-                                                                  {QStringLiteral("rows"), QJsonArray{QJsonArray{1}}}}}}
+                                                                  {QStringLiteral("rows"), QJsonArray{QJsonValue(QJsonArray{1})}}}}}
             }),
             makeW305TextTurn(QStringLiteral("Blocked."))
         });
@@ -3494,7 +3494,7 @@ void tst_AiWave3Aci::testW314WordOffEnginesExcelFormulaCacheAndPdfCropVision()
             QJsonObject{
                 {QStringLiteral("name"), QStringLiteral("Sheet2")},
                 {QStringLiteral("rows"), QJsonArray{
-                    QJsonArray{QStringLiteral("X"), 1, 2, 7}
+                    QJsonValue(QJsonArray{QStringLiteral("X"), 1, 2, 7})
                 }}
             }
         }}

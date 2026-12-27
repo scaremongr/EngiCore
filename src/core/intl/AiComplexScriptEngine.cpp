@@ -319,7 +319,7 @@ AiMultilingualDocxCheck AiComplexScriptEngine::verifyMultilingualDocxRoundtrip(c
             {QStringLiteral("type"), QStringLiteral("table")},
             {QStringLiteral("headers"), QJsonArray{QStringLiteral("Наименование / Description"), QStringLiteral("Значение / Value")}},
             {QStringLiteral("rows"), QJsonArray{
-                QJsonArray{tblRowRuEn, QStringLiteral("3500 м3/ч / 3500 m3/h")}
+                QJsonValue(QJsonArray{tblRowRuEn, QStringLiteral("3500 м3/ч / 3500 m3/h")})
             }}
         },
         QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")}, {QStringLiteral("text"), rtlCaption}},

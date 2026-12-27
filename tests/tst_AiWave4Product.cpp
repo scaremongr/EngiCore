@@ -304,7 +304,7 @@ void tst_AiWave4Product::testS201LiveChatDefaultCoreRunnerDelegateQuotaAndHonest
                                 QJsonObject{
                                     {QStringLiteral("name"), QStringLiteral("Calc")},
                                     {QStringLiteral("headers"), QJsonArray{QStringLiteral("Param"), QStringLiteral("Value")}},
-                                    {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("Load_kW"), 18.5}}}
+                                    {QStringLiteral("rows"), QJsonArray{QJsonValue(QJsonArray{QStringLiteral("Load_kW"), 18.5})}}
                                 }
                             }}
                         }));
@@ -2283,7 +2283,7 @@ void tst_AiWave4Product::testS206PlanReviewVisualBeforeAfterTwinEdmsAndSchemaLin
         {QStringLiteral("sheets"), QJsonArray{
             QJsonObject{{QStringLiteral("name"), QStringLiteral("ВОР")},
                         {QStringLiteral("headers"), QJsonArray{QStringLiteral("Поз."), QStringLiteral("Кол-во")}},
-                        {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("1"), 10}}}}
+                        {QStringLiteral("rows"), QJsonArray{QJsonValue(QJsonArray{QStringLiteral("1"), 10})}}}
         }}
     }, trusted).value(QStringLiteral("ok")).toBool());
     QVERIFY(svc.executeTool(QStringLiteral("edit_excel_document"), QJsonObject{
