@@ -143,16 +143,17 @@ namespace AiDwgCore.Builder.Macros
             // Thickness dimension chain + overall thickness dimension (stagger narrow thin-layer dims cleanly so zero digits collide!)
             double dimOff1 = 10.0 * scale;
             double dimOff2 = 19.0 * scale;
-            double dimMinSpan = 3.6 * scale;
             cursor = 0.0;
-            int narrowSeq = 0;
+            double lastOff = dimOff1 + 4.2 * scale;
             for (int i = 0; i < layers.Count; i++)
             {
                 double dt = drawThks[i];
                 string realTxt = layers[i].thk.ToString("0", inv);
-                bool isNarrow = dt < dimMinSpan;
-                // Place narrow dims on an alternating slight outward offset so stacked 10/50/80 mm layers never collide!
-                double thisOff = isNarrow ? (dimOff1 + (narrowSeq++ % 2 == 0 ? 0.0 : 4.2 * scale)) : dimOff1;
+                // The number of a layer narrower than it goes outside, over the next layer: such a dimension takes the
+                // line its neighbour does not use.
+                bool isNarrow = dt < (realTxt.Length * 2.0 + 2.0) * scale;
+                double thisOff = isNarrow && lastOff == dimOff1 ? dimOff1 + 4.2 * scale : dimOff1;
+                lastOff = thisOff;
                 if (isWall)
                 {
                     var d = new DimensionLinear
@@ -359,13 +360,18 @@ namespace AiDwgCore.Builder.Macros
 
             // Floor slab lines & GOST level marks
             var lvlBlk = GostSymbols.EnsureSymbolBlock(doc, "SPDS_LEVEL_MARK");
-            void PlaceLevel(double elevMm)
+            var levels = new List<double>();
+            void PlaceLevel(double elevMm) => levels.Add(elevMm);
+            void DrawLevel(double elevMm, bool second)
             {
                 if (lvlBlk == null) return;
+                double lx = origin.X + widthMm + (second ? 34.0 : 12.0) * scale;
+                if (second)
+                    Emit(new Line(new XYZ(origin.X + widthMm + 2.0 * scale, origin.Y + elevMm, 0), new XYZ(lx, origin.Y + elevMm, 0)) { Layer = lyrDim });
                 double m = elevMm / 1000.0;
                 string txt = Math.Abs(m) < 0.0005 ? "0,000" : ((m > 0 ? "+" : "-") + Math.Abs(m).ToString("0.000", CultureInfo.InvariantCulture).Replace('.', ','));
                 Emit(GostSymbols.CreateBlockInsert(
-                    lvlBlk, new XYZ(origin.X + widthMm + 12.0 * scale, origin.Y + elevMm, 0), lyrDim,
+                    lvlBlk, new XYZ(lx, origin.Y + elevMm, 0), lyrDim,
                     scale, scale, 0.0, new Dictionary<string, string> { ["LEVEL"] = txt }));
             }
 
@@ -410,12 +416,21 @@ namespace AiDwgCore.Builder.Macros
                 }
             }
             PlaceLevel(roofTopY);
+            // A mark takes 9.3 mm of paper above its level: the lower one of two close levels goes to the second column.
+            double lastFirst = double.MaxValue;
+            foreach (double level in levels.Distinct().OrderByDescending(l => l))
+            {
+                bool second = lastFirst - level < 9.5 * scale;
+                DrawLevel(level, second);
+                if (!second) lastFirst = level;
+            }
 
             // Vertical SPDS axis lines & bubbles at bottom
             var axisBlk = GostSymbols.EnsureSymbolBlock(doc, "SPDS_AXIS_BUBBLE");
             var axisLabels = spec["axes"] is JArray axA && axA.Count >= 2
                 ? axA.Select(t => t.ToString()).ToList()
-                : new List<string> { "1", "2", "3", "4" };
+                : new List<string>();
+            if (axisLabels.Count == 0) BuildNotes.Assume("Оси фасада в запросе не заданы (axes) и на чертеже не показаны");
             double axStep = widthMm / Math.Max(1, axisLabels.Count - 1);
             for (int a = 0; a < axisLabels.Count; a++)
             {
@@ -433,7 +448,7 @@ namespace AiDwgCore.Builder.Macros
                 }
             }
 
-            string title = (spec.Value<string>("title") ?? $"Фасад {axisLabels.First()}–{axisLabels.Last()}").Trim();
+            string title = (spec.Value<string>("title") ?? (axisLabels.Count > 0 ? $"Фасад {axisLabels.First()}–{axisLabels.Last()}" : "Фасад")).Trim();
             Emit(new TextEntity(title)
             {
                 InsertPoint = new XYZ(origin.X + widthMm * 0.5, origin.Y + roofTopY + 12.0 * scale, 0),
@@ -473,8 +488,8 @@ namespace AiDwgCore.Builder.Macros
             double coverMm = BuildNotes.Size(spec, 35.0, "Защитный слой, мм", "cover_mm");
             if (2 * coverMm >= Math.Min(widthMm, heightMm)) throw new ArgumentException("reinforcement: защитный слой не меньше половины сечения.");
             string concreteClass = BuildNotes.Text(spec, "B25", "Класс бетона", "concrete");
-            string elemName = (spec.Value<string>("name") ?? spec.Value<string>("mark") ?? spec.Value<string>("element_name") ??
-                               (mode == "column" ? "Колонна К1" : (mode == "slab" ? "Плита Пм1" : "Балка Б1"))).Trim();
+            string elemName = (spec.Value<string>("name") ?? spec.Value<string>("mark") ?? spec.Value<string>("element_name") ?? "").Trim();
+            if (elemName.Length == 0) BuildNotes.Assume("Марка элемента в запросе не задана и на чертеже не указана");
             // Compute exact cut length of longitudinal rebar once so callouts AND specification table ALWAYS match!
             double barCutLenMm = Math.Max(200.0, lengthMm - 2.0 * coverMm);
 
@@ -600,7 +615,7 @@ namespace AiDwgCore.Builder.Macros
             EmitRebarLeader(botPts.Last(), new XY(origin.X + widthMm + 12.0 * scale, leaderMid - leaderStep),
                 $"Поз. 2: {botCount}Ø{botDiam:0} {botCls}", $"L={barCutLenMm:0} мм");
 
-            Emit(new TextEntity($"Сечение 1-1 ({elemName}, {concreteClass})")
+            Emit(new TextEntity($"Сечение 1-1 ({(elemName.Length > 0 ? elemName + ", " : "")}{concreteClass})")
             {
                 InsertPoint = new XYZ(origin.X + widthMm * 0.5, origin.Y + Math.Max(heightMm + 14.0 * scale, heightMm * 0.5 + leaderStep + 6.0 * scale), 0),
                 AlignmentPoint = new XYZ(origin.X + widthMm * 0.5, origin.Y + Math.Max(heightMm + 14.0 * scale, heightMm * 0.5 + leaderStep + 6.0 * scale), 0),
@@ -744,7 +759,7 @@ namespace AiDwgCore.Builder.Macros
             PrimitiveBuilder.FinalizeDimension(doc, dimL, scale);
             Emit(dimL);
 
-            Emit(new TextEntity($"Схема армирования {elemName} (L={lengthMm:0} мм, хомуты ш.{stStep:0})")
+            Emit(new TextEntity($"Схема армирования{(elemName.Length > 0 ? " " + elemName : "")} (L={lengthMm:0} мм, хомуты ш.{stStep:0})")
             {
                 InsertPoint = new XYZ(elevX + drawSpan * 0.5, origin.Y + heightMm + Math.Max(16.0 * scale, cutGap + cutStub + 6.0 * scale), 0),
                 AlignmentPoint = new XYZ(elevX + drawSpan * 0.5, origin.Y + heightMm + Math.Max(16.0 * scale, cutGap + cutStub + 6.0 * scale), 0),
@@ -785,7 +800,7 @@ namespace AiDwgCore.Builder.Macros
                 };
                 outDeferredPaperTables.Add(new JObject
                 {
-                    ["title"] = $"Спецификация на элемент {elemName}",
+                    ["title"] = elemName.Length > 0 ? $"Спецификация на элемент {elemName}" : "Спецификация",
                     ["dock"] = "top_right",
                     ["headers"] = new JArray("Поз.", "Наименование", "Кол.", "Масса ед., кг", "Всего, кг"),
                     ["col_widths"] = new JArray(12, 68, 16, 22, 22),

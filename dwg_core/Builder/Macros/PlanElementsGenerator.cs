@@ -454,6 +454,7 @@ namespace AiDwgCore.Builder.Macros
                     wallsEnv.Include(new XY(w.End.X + ht, w.End.Y + ht));
                 }
                 bool batchRectIsBbox = false;
+                bool buildList = spec.Value<bool?>("build_explication") ?? true; // the full name is there
                 if (wallsEnv.IsValid)
                 {
                     const double envPad = 450.0;
@@ -542,7 +543,7 @@ namespace AiDwgCore.Builder.Macros
 
                     if (tagBlk != null)
                     {
-                        Emit(GostSymbols.CreateBlockInsert(
+                        Emit(GostSymbols.FitRoomName(GostSymbols.CreateBlockInsert(
                             tagBlk,
                             new XYZ(tagPos.X, tagPos.Y, 0),
                             lyrRooms,
@@ -552,7 +553,8 @@ namespace AiDwgCore.Builder.Macros
                                 ["NUM"] = num,
                                 ["NAME"] = name,
                                 ["AREA"] = areaStr
-                            }));
+                            }), FreeWidthAt(polyPts, tagPos, scale), scale, centre: rt["tag_pos"] == null,
+                            maxHeight: polyPts.Count >= 3 && buildList ? polyPts.Max(p => p.Y) - polyPts.Min(p => p.Y) - 200.0 : 0.0));
                     }
 
                     explicationRows.Add(new JArray(num, name, areaStr, category));
@@ -624,6 +626,26 @@ namespace AiDwgCore.Builder.Macros
             }
 
             return created;
+        }
+
+        /// <summary>Width for a text centred at the point between the sides of the room, without walls and gaps; 0 when unknown.</summary>
+        private static double FreeWidthAt(List<XY> poly, XY at, double scale)
+        {
+            if (poly == null || poly.Count < 3) return 0.0;
+            double left = double.MaxValue, right = double.MaxValue;
+            // The name stands above the tag, so a side of the room is looked for over its whole height.
+            foreach (double y in new[] { at.Y - 8.0 * scale, at.Y, at.Y + 10.0 * scale, at.Y + 16.0 * scale })
+                for (int i = 0; i < poly.Count; i++)
+                {
+                    var a = poly[i];
+                    var b = poly[(i + 1) % poly.Count];
+                    if ((a.Y > y) == (b.Y > y)) continue;
+                    double x = a.X + (y - a.Y) / (b.Y - a.Y) * (b.X - a.X);
+                    if (x <= at.X) left = Math.Min(left, at.X - x);
+                    else right = Math.Min(right, x - at.X);
+                }
+            double half = Math.Min(left, right);
+            return half < double.MaxValue ? Math.Max(1.0, 2.0 * (half - 100.0 - 1.5 * scale)) : 0.0;
         }
 
         private static double EstimateEdgeWallDeductionMm2(List<XY> poly, List<WallDef> walls)

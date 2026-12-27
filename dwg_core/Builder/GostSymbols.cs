@@ -5,6 +5,7 @@ using ACadSharp;
 using ACadSharp.Blocks;
 using ACadSharp.Entities;
 using ACadSharp.Tables;
+using AiDwgCore.Core;
 using CSMath;
 
 namespace AiDwgCore.Builder
@@ -938,8 +939,70 @@ namespace AiDwgCore.Builder
                     return null;
             }
 
+            // Symbols stand on layers of axes and centre lines too: a circle of an axis mark is not dash-dot.
+            var solid = doc.LineTypes.FirstOrDefault(l => l.Name.Equals("Continuous", StringComparison.OrdinalIgnoreCase));
+            if (solid != null)
+                foreach (var e in blk.Entities)
+                    if (e.LineType == null || e.LineType.Name.Equals("ByLayer", StringComparison.OrdinalIgnoreCase)) e.LineType = solid;
+
             doc.BlockRecords.Add(blk);
             return blk;
+        }
+
+        /// <summary>
+        /// Wraps the name of a room tag at words so that it stays between the walls. A name of several lines goes above
+        /// the circle of the SPDS tag, where it has room. A name that does not fit the height of the room either is not
+        /// shown: the number leads to the list of rooms.
+        /// </summary>
+        public static Insert FitRoomName(Insert tag, double maxWidth, double scale, bool centre = false, double maxHeight = 0.0)
+        {
+            var name = tag?.Attributes?.FirstOrDefault(a => a.Tag.Equals("NAME", StringComparison.OrdinalIgnoreCase));
+            if (name == null || string.IsNullOrWhiteSpace(name.Value) || maxWidth <= 0.0) return tag;
+            if (!(tag.Block?.Name ?? "").Equals("SPDS_ROOM_TAG", StringComparison.OrdinalIgnoreCase)) return tag;
+            maxWidth = Math.Max(maxWidth, 12.0 * scale);
+            double h = name.Height, wf = name.WidthFactor > 0.05 ? name.WidthFactor : TextMetrics.DefaultWidthFactor;
+            string text = name.Value.Trim();
+            if (TextMetrics.MeasureLineWidth(text, h, wf) <= maxWidth) return tag;
+            double word = text.Split(' ').Max(w => TextMetrics.MeasureLineWidth(w, h, wf));
+            if (word > maxWidth) wf = Math.Max(0.6, wf * maxWidth / word * 0.98);
+            var lines = TextMetrics.WrapTextToWidth(text, maxWidth, h, wf);
+            name.WidthFactor = wf;
+            if (lines.Count < 2) return tag;
+
+            double block = h + (lines.Count - 1) * h * TextMetrics.DefaultLineSpacing;
+            if (maxHeight > 0.0 && block + 18.5 * scale > maxHeight)
+            {
+                name.Flags |= AttributeFlags.Hidden;
+                string number = tag.Attributes.FirstOrDefault(a => a.Tag.Equals("NUM", StringComparison.OrdinalIgnoreCase))?.Value;
+                BuildNotes.Warn($"Название помещения {number} «{text}» не помещается между стенами в этом масштабе и на плане не показано, на нём остались номер и площадь.");
+                return tag;
+            }
+            var at = new XYZ(tag.InsertPoint.X, tag.InsertPoint.Y + 8.7 * scale + block * 0.5, tag.InsertPoint.Z);
+            if (centre)
+            {
+                // The name made the group higher: its middle stays at the middle of the room.
+                double down = Math.Max(0.0, block * 0.5);
+                tag.InsertPoint = new XYZ(tag.InsertPoint.X, tag.InsertPoint.Y - down, tag.InsertPoint.Z);
+                foreach (var a in tag.Attributes)
+                {
+                    a.InsertPoint = new XYZ(a.InsertPoint.X, a.InsertPoint.Y - down, a.InsertPoint.Z);
+                    a.AlignmentPoint = new XYZ(a.AlignmentPoint.X, a.AlignmentPoint.Y - down, a.AlignmentPoint.Z);
+                }
+                at = new XYZ(at.X, at.Y - down, at.Z);
+            }
+            name.Value = string.Join("\n", lines);
+            name.InsertPoint = name.AlignmentPoint = at;
+            name.AttributeType = AttributeType.MultiLine;
+            name.MText = new MText(string.Join("\\P", lines))
+            {
+                InsertPoint = at,
+                Height = h,
+                RectangleWidth = maxWidth,
+                AttachmentPoint = AttachmentPointType.MiddleCenter,
+                Style = name.Style,
+                Layer = name.Layer
+            };
+            return tag;
         }
 
         /// <summary>

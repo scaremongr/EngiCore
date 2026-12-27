@@ -1562,13 +1562,9 @@ void populateSheetMeta(const SliceModelContext &ctx,
     sheet.landscape = true;
     sheet.requestedScaleDenom = opts.requestedScaleDenom;
     sheet.standardsProfile = AiDomainGuide::normalizeStandardsProfileId(opts.standardsProfile);
-    sheet.projectName = !opts.projectName.trimmed().isEmpty()
-        ? opts.projectName.trimmed()
-        : (ctx.index.fileId());
+    sheet.projectName = opts.projectName.trimmed(); // columns that nobody gave stay empty
     sheet.stage = opts.stage.trimmed();
-    sheet.sheetCode = opts.projectCode.trimmed().isEmpty()
-        ? QStringLiteral("BIM-АР")
-        : opts.projectCode.trimmed();
+    sheet.sheetCode = opts.projectCode.trimmed();
     sheet.drawingTitle = defaultTitle;
     sheet.sheetName = sheetName.isEmpty() ? defaultTitle : sheetName;
     sheet.sheetNumber = QString::number(sheetNumber);
@@ -2697,7 +2693,7 @@ bool AiIfc2dSlicer::sliceIfcToBundle(const QString &ifcFilePath,
     out.bundle = AiTwinMultiViewBundle{};
     out.bundle.standardsProfile = AiDomainGuide::normalizeStandardsProfileId(opts.standardsProfile);
     out.bundle.projectCode = opts.projectCode.trimmed();
-    out.bundle.projectName = !opts.projectName.trimmed().isEmpty() ? opts.projectName.trimmed() : ctx.index.fileId();
+    out.bundle.projectName = opts.projectName.trimmed();
     out.bundle.stage = opts.stage.trimmed();
     out.bundle.layoutMode = effLayout;
     out.bundle.preferredSheetFormat = opts.sheetFormat.trimmed().isEmpty() ? QStringLiteral("AUTO") : opts.sheetFormat.trimmed().toUpper();
@@ -2799,7 +2795,7 @@ bool AiIfc2dSlicer::sliceIfcToBundle(const QString &ifcFilePath,
             const double reqH = ((tb.maxY - tb.minY) * 1.18) / std::max(30.0, slotH);
             neededDenom = std::max({neededDenom, reqW, reqH});
         }
-        static const double kStdScales[] = {1, 2, 2.5, 4, 5, 10, 15, 20, 25, 50, 100, 200, 250, 500, 1000};
+        static const double kStdScales[] = {1, 2, 2.5, 4, 5, 10, 15, 20, 25, 50, 100, 200, 400, 500, 1000};
         double picked = kStdScales[sizeof(kStdScales) / sizeof(kStdScales[0]) - 1];
         for (double s : kStdScales) {
             if (s >= neededDenom - 1e-6) {

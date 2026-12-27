@@ -24,7 +24,7 @@ namespace AiDwgCore.Builder
     /// </summary>
     internal static class AutoDimensionEngine
     {
-        private static readonly double[] GostScales = { 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000 };
+        private static readonly double[] GostScales = GostStandards.PreferredScales;
 
         public static JObject AutoDimensionDrawing(JObject req)
         {
@@ -322,6 +322,8 @@ namespace AiDwgCore.Builder
 
                 var activeProf = DrawingStandardProfile.ResolveFromToken(req["standard_profile"], strictString: false);
                 string reqFmt = (req.Value<string>("paper_format") ?? req.Value<string>("format") ?? "").Trim();
+                // "format" of a drawing request may be the type of the file.
+                if (new[] { "dwg", "dxf", "pdf", "png", "svg" }.Contains(reqFmt.ToLowerInvariant())) reqFmt = "";
                 bool landscape = req.Value<bool?>("landscape") ?? (fullBounds.Width >= fullBounds.Height * 0.85);
                 if (string.IsNullOrEmpty(reqFmt) && !string.IsNullOrWhiteSpace(activeProf.DefaultPaperFormat) &&
                     activeProf.StandardFamily.Equals("ASME_Y14", StringComparison.OrdinalIgnoreCase))

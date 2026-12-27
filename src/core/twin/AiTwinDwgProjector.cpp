@@ -169,6 +169,17 @@ QList<double> sortedUniqueCoords(const QList<AiGridAxis> &axes)
     return uniq;
 }
 
+// Marks of the sets of drawings are Cyrillic (GOST R 21.101, table of marks).
+QString markOfSet(const QString &discipline)
+{
+    static const QHash<QString, QString> marks{
+        {QStringLiteral("AR"), QStringLiteral("АР")}, {QStringLiteral("AS"), QStringLiteral("АС")}, {QStringLiteral("KR"), QStringLiteral("КР")},
+        {QStringLiteral("KJ"), QStringLiteral("КЖ")}, {QStringLiteral("KM"), QStringLiteral("КМ")}, {QStringLiteral("EOM"), QStringLiteral("ЭОМ")},
+        {QStringLiteral("OV"), QStringLiteral("ОВ")}, {QStringLiteral("VK"), QStringLiteral("ВК")}, {QStringLiteral("SS"), QStringLiteral("СС")},
+        {QStringLiteral("PS"), QStringLiteral("ПС")}, {QStringLiteral("GP"), QStringLiteral("ГП")}, {QStringLiteral("TX"), QStringLiteral("ТХ")}};
+    return marks.value(discipline, discipline);
+}
+
 void populateCommonSheetMeta(const AiBuildingIr &ir,
                              const AiTwinProjectionOptions &opts,
                              const QString &defaultTitle,
@@ -184,9 +195,7 @@ void populateCommonSheetMeta(const AiBuildingIr &ir,
     sheet.stage = ir.project.stage.trimmed();
     const QString disc = opts.discipline.trimmed().isEmpty()
         ? QStringLiteral("АР")
-        : (opts.discipline.trimmed().compare(QLatin1String("AR"), Qt::CaseInsensitive) == 0
-               ? QStringLiteral("АР")
-               : opts.discipline.trimmed().toUpper());
+        : markOfSet(opts.discipline.trimmed().toUpper());
     sheet.sheetCode = opts.sheetCode.trimmed().isEmpty()
         ? (ir.project.code.trimmed().isEmpty()
                ? disc
@@ -1072,11 +1081,15 @@ namespace cadx02_detail {
 
 QString formatScaleLabel(double denom)
 {
-    if (denom >= 1.0) {
-        return QStringLiteral("1:%1").arg(qRound(denom));
+    // 1:2,5 and 2,5:1 are scales of GOST 2.302 too.
+    const auto term = [](double v) {
+        const double whole = std::round(v);
+        return (v >= 100.0 || std::abs(v - whole) < 0.005 * v ? QString::number(whole, 'f', 0) : QString::number(v, 'g', 3)).replace(QLatin1Char('.'), QLatin1Char(','));
+    };
+    if (denom >= 0.995) {
+        return QStringLiteral("1:%1").arg(term(std::max(1.0, denom)));
     }
-    const double inv = std::max(1.0, std::round(1.0 / std::max(1e-6, denom)));
-    return QStringLiteral("%1:1").arg(qRound(inv));
+    return QStringLiteral("%1:1").arg(term(1.0 / std::max(1e-6, denom)));
 }
 
 QString formatElevationLabel(double elevationMm, const QString &profileId)
@@ -1780,8 +1793,6 @@ QJsonObject AiTwinMultiViewBundle::toDwgBuilderRequestJson(const QString &output
                 {QStringLiteral("standard_profile"), prof},
                 {QStringLiteral("model_bbox"), cadx02_detail::paddedBBoxJson(b)}
             };
-            const int first = views.first().scene.sheet.sheetNumber.toInt();
-            if (first > 1) sh.insert(QStringLiteral("total_sheets"), QString::number(first + views.size() - 1)); // views close the album
             const QString code = hasMechViews ? projectCode.trimmed() : v.scene.sheet.sheetCode.trimmed();
             if (!code.isEmpty()) sh.insert(QStringLiteral("code"), code);
             if (!projectName.trimmed().isEmpty()) sh.insert(QStringLiteral("project_name"), projectName.trimmed());

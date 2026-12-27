@@ -274,7 +274,7 @@ constexpr PaperFormatDef kGostFormats[] = {
 };
 
 constexpr double kStandardScales[] = {
-    1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0, 2000.0
+    1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 400.0, 500.0, 1000.0, 2000.0
 };
 
 void resolveFormatDimensions(const QString &formatName,
@@ -316,7 +316,7 @@ void computeSheetZones(double paperW,
     const double botM = 5.0;
 
     stampW = 185.0;
-    stampH = (titleForm == 4) ? 130.0 : ((titleForm == 5) ? 40.0 : ((titleForm == 6) ? 15.0 : 55.0));
+    stampH = (titleForm == 5) ? 40.0 : ((titleForm == 6) ? 15.0 : 55.0); // GOST R 21.101, forms 3 to 6
     stampX = paperW - rightM - stampW;
     stampY = botM;
 
@@ -787,6 +787,10 @@ QJsonObject AiAnnotationItem2d::toJson() const
         {QStringLiteral("estimated_height_mm"), estimatedHeightMm},
         {QStringLiteral("hidden"), hidden}
     };
+    if (hasConfinement && confinementBoundsMm.isValid()) {
+        const AiRectMm &c = confinementBoundsMm;
+        obj.insert(QStringLiteral("confinement_mm"), QJsonArray{c.minX, c.minY, c.maxX, c.maxY});
+    }
     if (!meta.isEmpty()) {
         obj.insert(QStringLiteral("meta"), meta);
     }

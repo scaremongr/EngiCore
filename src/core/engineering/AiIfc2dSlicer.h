@@ -25,7 +25,7 @@ struct AICORE_EXPORT AiIfcSliceOptions
     double requestedScaleDenom = 0.0;
     QString projectCode;
     QString projectName;
-    QString stage = QStringLiteral("П");
+    QString stage; // empty when not given
     QString titleBlockMassText;
     QString titleBlockMaterial;
     int titleBlockForm = 0; // 0 = auto (Form 1 when mass provided for RU_GOST, else Form 3)
