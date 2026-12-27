@@ -109,6 +109,7 @@ private slots:
     void webAddressesInsideTheNetworkAreRefused();
     void windowsPathTricks_data();
     void windowsPathTricks();
+    void misleadingWindowsNames();
 };
 
 void tst_AuditSafety::checkDigitHelpers()
@@ -700,6 +701,15 @@ void tst_AuditSafety::webAddressesInsideTheNetworkAreRefused()
     QString err;
     QVERIFY(!AiWebTools::validatePublicUrl(url, cfg, &err, false));
     QVERIFY(!err.isEmpty());
+}
+
+void tst_AuditSafety::misleadingWindowsNames()
+{
+    // Win32 "Naming Files": streams, device names, trailing dots and spaces.
+    for (const char *p : {"C:/w/a.txt:hidden", "a.txt::$DATA", "C:/w/NUL", "C:/w/nul.txt", "COM1", "C:/w/lpt9.log", "C:/w/a.txt.", "C:/w/dir /a.txt", "C:\\w\\aux"})
+        QVERIFY2(AiFileBoundaryPolicy::isMisleadingWindowsPath(p), p);
+    for (const char *p : {"C:/w/a.txt", "D:\\Проект\\план 1.dwg", "../a/./b.txt", "C:/w/console.txt", "C:/w/com10.txt", "\\\\?\\C:\\w\\a.txt", "C:/w/.hidden"})
+        QVERIFY2(!AiFileBoundaryPolicy::isMisleadingWindowsPath(QString::fromUtf8(p)), p);
 }
 
 void tst_AuditSafety::windowsPathTricks_data()

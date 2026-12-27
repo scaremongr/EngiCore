@@ -733,7 +733,8 @@ bool AiFileBoundaryPolicy::isNetworkOrUncPath(const QString &rawPath)
 
 bool AiFileBoundaryPolicy::isMisleadingWindowsPath(const QString &path)
 {
-    QString p = QDir::fromNativeSeparators(path.trimmed());
+    QString p = path.trimmed();
+    p.replace(QLatin1Char('\\'), QLatin1Char('/'));
     if (p.startsWith(QLatin1String("//?/"))) p.remove(0, 4);
     if (p.size() >= 2 && p.at(0).isLetter() && p.at(1) == QLatin1Char(':')) p.remove(0, 2);
     if (p.contains(QLatin1Char(':'))) return true;
