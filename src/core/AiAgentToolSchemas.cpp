@@ -346,7 +346,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"file_path", propString("Optional local Word file path.")},
             {"author", propString("Reviewer author name (default 'ИИ-Инженер').")},
             {"action", propString("Optional action: 'review' (default) or 'inspect_review' (lists tracked revisions & threaded comments via AiWordReviewEngine).")},
-            {"review_ops", propArray("Optional structured review operations [{kind: accept_revision|reject_revision|add_tracked_replacement|add_comment|reply_comment|set_thread_resolved|delete_comment, revision_id?, comment_id?, target_substring?, replacement_text?, comment_text?, resolved?, part_path?, block_path?}].")},
+            {"review_ops", propArray("Optional structured review operations [{kind: accept_revision|reject_revision|accept_all|reject_all|add_tracked_replacement|add_comment|reply_comment|set_thread_resolved|delete_comment, revision_id?, comment_id?, target_substring?, replacement_text?, comment_text?, resolved?, part_path?, block_path?}].")},
             {"comments", propArray("Array of review comments: [{element_index?|paragraph_match?|(table_index,row,col), text, author?}].",
                                    wordCommentItemSchema())},
             {"replacements", propObject("Optional map of old_text -> new_text recorded strictly as Word Track Changes (<w:del>/<w:ins>).")},

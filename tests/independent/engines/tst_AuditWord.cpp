@@ -22,6 +22,7 @@
 #include "AiOoxmlArchive.h"
 #include "AiWordProEngine.h"
 #include "documents/AiWordDiffRedlineEngine.h"
+#include "documents/AiWordReviewEngine.h"
 
 namespace {
 using J = QJsonObject;
@@ -118,6 +119,12 @@ void resolve(N *root, bool accept)
     }
     for (;;) { auto v = all(root, {drop, md}); if (v.empty()) break; detach(v.front()); }
     for (;;) { auto v = all(root, {keep, mk}); if (v.empty()) break; unwrap(v.front()); }
+    for (;;) { // a link whose text is gone is not displayed
+        N *empty = nullptr;
+        for (N *h : all(root, {"hyperlink"})) if (h->kids.empty()) empty = h;
+        if (!empty) break;
+        detach(empty);
+    }
     for (N *n : all(root, {"delText"})) n->tag = "t";
     for (N *n : all(root, {"delInstrText"})) n->tag = "instrText";
     for (;;) {
@@ -147,18 +154,23 @@ void resolve(N *root, bool accept)
 }
 QString paraText(const N *p, bool formats)
 {
-    QString o;
+    QString o, open;
+    auto close = [&]() { if (!open.isEmpty()) o += "</>"; open.clear(); };
+    if (formats) if (const N *ppr = p->kid("pPr")) if (const N *jc = ppr->kid("jc")) o += "<<" + jc->at.value("w:val") + ">>";
     std::function<void(const N *, const QString &)> w = [&](const N *e, const QString &fmt) {
         for (const auto &c : e->kids) {
             const QString &t = c->tag;
             if (t == "pPr" || t == "rPr" || t == "delText" || t == "instrText" || t == "txbxContent" || t == "Fallback") continue;
-            if (t == "t") o += (formats && !fmt.isEmpty() ? "<" + fmt + ">" : QString()) + c->content() + (formats && !fmt.isEmpty() ? "</>" : QString());
+            if (t == "t" && c->content().isEmpty()) continue;
+            if (t != "r" && (t != "t" || fmt != open)) close();
+            if (t == "t") { if (formats && open.isEmpty() && !fmt.isEmpty()) { o += "<" + fmt + ">"; open = fmt; } o += c->content(); }
+            else if (t == "hyperlink" && c->content().isEmpty() && all(const_cast<N *>(c.get()), {"drawing", "tab"}).empty()) continue; // nothing is left to see
             else if (t == "tab") o += "\t";
             else if (t == "br" || t == "cr") o += "\n";
             else if (t == "sym") o += "[sym" + c->at.value("w:char") + "]";
             else if (t == "footnoteReference" || t == "endnoteReference") o += "[fn" + c->at.value("w:id") + "]";
             else if (t == "drawing" || t == "pict") o += "[img]";
-            else if (t == "hyperlink") { o += "[link " + c->at.value("w:anchor") + c->at.value("r:id") + ":"; w(c.get(), fmt); o += "]"; }
+            else if (t == "hyperlink") { o += "[link " + c->at.value("w:anchor") + c->at.value("r:id") + ":"; w(c.get(), fmt); close(); o += "]"; }
             else if (t == "r") {
                 QString f;
                 if (const N *rp = c->kid("rPr")) for (const auto &k : rp->kids) if (k->tag == "b" || k->tag == "i" || k->tag == "vertAlign") f += k->tag + k->at.value("w:val");
@@ -167,7 +179,8 @@ QString paraText(const N *p, bool formats)
         }
     };
     w(p, {});
-    return formats ? QString(o).replace(QRegularExpression("</><([^<>]*)>(?=[^<]*</>)"), "</><\\1>") : o;
+    close();
+    return o;
 }
 void blocks(const N *e, QStringList &out, bool formats)
 {
@@ -359,6 +372,23 @@ class TstAuditWord : public QObject
         const QString rej = lines(x.file, Rejected, true).join("¦"), old = lines(x.o, AsIs, true).join("¦");
         if (acc != neu) return "accept all gives\n  " + acc + "\n  new is\n  " + neu;
         if (rej != old) return "reject all gives\n  " + rej + "\n  old is\n  " + old;
+        if (partNames(x.file).isEmpty()) return {};
+        for (int way = 0; way < 4; ++way) { // the product resolves its own redline: everything at once, and one by one in another order
+            AiWordReviewRequest q;
+            q.sourcePath = x.file;
+            q.outputPath = x.file + QString("_%1.docx").arg(way);
+            QStringList ids = way < 2 ? QStringList{"*"} : x.r.createdRevisionIds;
+            if (way == 3) std::reverse(ids.begin(), ids.end());
+            const bool accept = way % 2 == 0;
+            for (const QString &id : ids) { AiWordReviewOp o; o.kind = accept ? AiWordReviewOp::Kind::AcceptRevision : AiWordReviewOp::Kind::RejectRevision; o.revisionId = id; q.ops << o; }
+            AiWordReviewResult r;
+            if (!AiWordReviewEngine::applyReviewOps(q, r)) return "the product cannot resolve its redline: " + r.error;
+            const QString got = lines(q.outputPath, AsIs, true).join("¦");
+            if (got != (accept ? neu : old)) return QString("product, way %1, gives\n  ").arg(way) + got + "\n  expected\n  " + (accept ? neu : old);
+            if (lines(q.outputPath, Rejected, true).join("¦") != got) return QString("product, way %1, leaves revisions").arg(way);
+            const QString w = damage(q.outputPath);
+            if (!w.isEmpty()) return "after resolving: " + w;
+        }
         return {};
     }
     J merge(const QStringList &files, QString *out, const J &secondOptions = {})
@@ -746,7 +776,7 @@ void TstAuditWord::redlineAcceptIsNewRejectIsOld()
 void TstAuditWord::redlineRandomDocuments_data()
 {
     QTest::addColumn<int>("seed");
-    for (int i = 0; i < 40; ++i) QTest::addRow("%d", i) << i;
+    for (int i = 0; i < 200; ++i) QTest::addRow("%d", i) << i;
 }
 void TstAuditWord::redlineRandomDocuments()
 {
@@ -758,26 +788,28 @@ void TstAuditWord::redlineRandomDocuments()
         for (int i = 0, n = g.bounded(1, 6); i < n; ++i) {
             QStringList w;
             for (int k = 0, m = g.bounded(1, 5); k < m; ++k) w << words.at(g.bounded(int(words.size())));
-            const int f = g.bounded(8);
-            s += f == 0 ? R(w.join(' ') + " ", "<w:b/>") : f == 1 ? sup("2") : f == 2 ? pic(1) : f == 3 ? QString("<w:r><w:tab/></w:r>") : R(w.join(' ') + " ");
+            const int f = g.bounded(10);
+            s += f == 8 ? "<w:hyperlink w:anchor=\"z\">" + R(w.join(' ') + " ") + "</w:hyperlink>" : f == 9 ? field("REF q", w.join(' ')) : f == 0 ? R(w.join(' ') + " ", "<w:b/>") : f == 1 ? sup("2") : f == 2 ? pic(1) : f == 3 ? QString("<w:r><w:tab/></w:r>") : R(w.join(' ') + " ");
         }
         return s;
     };
-    using Block = QStringList; // one item: paragraph content; more: table rows
+    auto whole = [&]() { const int k = g.bounded(8); return k == 0 ? QString("<w:p/>") : k == 1 ? P(para(), "<w:jc w:val=\"center\"/>") : P(para()); };
+    using Block = QStringList; // one item: a paragraph; more: table rows
     auto table = [&]() { Block b{"T"}; for (int i = 0, n = g.bounded(1, 4); i < n; ++i) b << TR({TC(P(para())), TC(g.bounded(4) ? P(para()) : P(para()) + P(para()))}); return b; };
     QList<Block> v;
-    for (int i = 0, n = g.bounded(2, 9); i < n; ++i) v << (g.bounded(4) ? Block{para()} : table());
-    auto make = [&](const QList<Block> &l) { QString s; for (const Block &b : l) s += b.size() == 1 ? P(b.first()) : T(b.mid(1)); return s + PT("конец"); };
+    for (int i = 0, n = g.bounded(2, 9); i < n; ++i) v << (g.bounded(4) ? Block{whole()} : table());
+    const bool fixedEnd = g.bounded(2);
+    auto make = [&](const QList<Block> &l) { QString s; for (const Block &b : l) s += b.size() == 1 ? b.first() : T(b.mid(1)); return s + (fixedEnd || l.isEmpty() || l.last().size() > 1 ? PT("конец") : QString()); };
     const QString before = make(v);
     for (int i = 0, n = g.bounded(1, 5); i < n; ++i) {
         if (v.isEmpty()) break;
         const int at = g.bounded(int(v.size()));
         switch (g.bounded(5)) {
         case 0: v.removeAt(at); break;
-        case 1: v.insert(at, g.bounded(3) ? Block{para()} : table()); break;
+        case 1: v.insert(at, g.bounded(3) ? Block{whole()} : table()); break;
         case 2: v.move(at, g.bounded(int(v.size()))); break;
-        case 3: if (v[at].size() > 2) v[at].removeAt(g.bounded(1, int(v[at].size()))); else if (v[at].size() == 1) v[at][0] += para(); break;
-        default: if (v[at].size() == 1) v[at][0] = para() + v[at][0]; else v[at].insert(g.bounded(1, int(v[at].size()) + 1), TR({TC(P(para())), TC(P(para()))})); break;
+        case 3: if (v[at].size() > 2) v[at].removeAt(g.bounded(1, int(v[at].size()))); else if (v[at].size() == 1) v[at][0] = v[at][0].replace("</w:p>", para() + "</w:p>"); break;
+        default: if (v[at].size() == 1) v[at][0] = whole(); else v[at].insert(g.bounded(1, int(v[at].size()) + 1), TR({TC(P(para())), TC(P(para()))})); break;
         }
     }
     const Red x = red(before, make(v));
@@ -812,11 +844,20 @@ void TstAuditWord::redlineNeverCallsDifferentDocumentsIdentical()
     QFETCH(QString, partB);
     QFETCH(QString, kind);
     Extra xa, xb;
-    if (kind == "header") { xa.parts << header(PT(partA)); xb.parts << header(PT(partB)); }
+    if (kind == "header") {
+        xa.parts << header(PT(partA)); xb.parts << header(PT(partB));
+        xa.rels << Rel{"rId8", "header", "header1.xml"};
+        xa.sect = "<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rId8\"/></w:sectPr>";
+        xb.rels = xa.rels; xb.sect = xa.sect;
+    }
     if (kind == "footnotes") { xa.parts << notes(partA); xb.parts << notes(partB); }
     const Red r = red(a, b, xa, xb);
     if (!r.r.ok) QSKIP("refused, not claimed identical");
     QCOMPARE(r.r.diffReport.identical, a == b && partA == partB);
+    const QString inPart = kind == "header" ? "word/header1.xml" : kind == "footnotes" ? "word/footnotes.xml" : QString();
+    if (inPart.isEmpty()) return;
+    SAME(joined(r.file, Accepted, inPart), joined(r.n, AsIs, inPart));
+    SAME(joined(r.file, Rejected, inPart), joined(r.o, AsIs, inPart));
 }
 void TstAuditWord::compareSeesPowersAndSmartTags()
 {

@@ -3784,9 +3784,10 @@ QJsonObject AiWordProEngine::reviewWordDocument(const QJsonObject &args)
         req.expectedRevisionSha256 = editArgs.value(QStringLiteral("expected_revision_sha256")).toString().trimmed();
         const QString defaultAuthor = editArgs.value(QStringLiteral("author")).toString(QStringLiteral("AiCore")).trimmed();
         for (const QJsonValue &ov : reviewOps) {
-            if (!ov.isObject()) continue;
+            if (!ov.isObject()) return makeError(QStringLiteral("review_ops: каждая операция должна быть объектом с полем kind."));
             const QJsonObject o = ov.toObject();
             AiWordReviewOp op;
+            bool every = false;
             const QString k = o.value(QStringLiteral("kind")).toString(
                 o.value(QStringLiteral("action")).toString()).trimmed().toLower();
             if (k == QLatin1String("accept_revision") || k == QLatin1String("accept")) op.kind = AiWordReviewOp::Kind::AcceptRevision;
@@ -3796,13 +3797,19 @@ QJsonObject AiWordProEngine::reviewWordDocument(const QJsonObject &args)
             else if (k == QLatin1String("reply_comment") || k == QLatin1String("reply")) op.kind = AiWordReviewOp::Kind::ReplyComment;
             else if (k == QLatin1String("set_thread_resolved") || k == QLatin1String("resolve")) op.kind = AiWordReviewOp::Kind::SetThreadResolved;
             else if (k == QLatin1String("delete_comment") || k == QLatin1String("delete")) op.kind = AiWordReviewOp::Kind::DeleteComment;
-            else continue;
+            else if (k == QLatin1String("accept_all")) { op.kind = AiWordReviewOp::Kind::AcceptRevision; every = true; }
+            else if (k == QLatin1String("reject_all")) { op.kind = AiWordReviewOp::Kind::RejectRevision; every = true; }
+            else {
+                return makeError(QStringLiteral("review_ops: неизвестная операция «%1». Документ не изменён. Есть accept_revision, reject_revision, accept_all, reject_all, "
+                                                "add_tracked_replacement, add_comment, reply_comment, set_thread_resolved, delete_comment.").arg(k));
+            }
             op.opId = o.value(QStringLiteral("op_id")).toString();
-            op.revisionId = o.value(QStringLiteral("revision_id")).toString();
-            op.partPath = o.value(QStringLiteral("part_path")).toString(QStringLiteral("word/document.xml"));
+            op.revisionId = every ? QStringLiteral("*") : o.value(QStringLiteral("revision_id")).toVariant().toString();
+            op.partPath = o.value(QStringLiteral("part_path")).toString();
+            // without a part the engine edits the body and looks for revisions everywhere
             op.targetSubstring = o.value(QStringLiteral("target_substring")).toString(o.value(QStringLiteral("find")).toString());
             op.replacementText = o.value(QStringLiteral("replacement_text")).toString(o.value(QStringLiteral("replace")).toString());
-            op.commentId = o.value(QStringLiteral("comment_id")).toString();
+            op.commentId = o.value(QStringLiteral("comment_id")).toVariant().toString();
             op.author = o.value(QStringLiteral("author")).toString(defaultAuthor);
             op.initials = o.value(QStringLiteral("initials")).toString();
             op.dateIso = o.value(QStringLiteral("date_iso")).toString();
