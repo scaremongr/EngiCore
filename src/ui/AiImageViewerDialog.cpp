@@ -1,4 +1,5 @@
 #include "AiImageViewerDialog.h"
+#include "AiDialogTheme.h"
 
 #include <QApplication>
 #include <QClipboard>
@@ -227,6 +228,7 @@ AiImageViewerDialog::AiImageViewerDialog(const QList<AiGalleryImage> &images,
 {
     setWindowTitle(tr("Просмотр чертежа / изображения"));
     setWindowFlags(windowFlags() | Qt::WindowMaximizeButtonHint);
+    AiDialogTheme::apply(this, mDarkTheme);
     QSize targetSize(1200, 820);
     if (QScreen *scr = parent ? parent->screen() : QGuiApplication::primaryScreen()) {
         const QRect avail = scr->availableGeometry();
@@ -243,13 +245,15 @@ AiImageViewerDialog::AiImageViewerDialog(const QList<AiGalleryImage> &images,
     auto *topRow = new QHBoxLayout();
     topRow->setSpacing(4);
 
-    mPrevBtn = new QPushButton(tr("◀"), this);
-    mPrevBtn->setFixedWidth(30);
+    mPrevBtn = new QPushButton(this);
+    mPrevBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::ChevronLeft, mDarkTheme, false, 12));
+    mPrevBtn->setFixedSize(28, 26);
     mPrevBtn->setToolTip(tr("Предыдущее изображение (←)"));
     connect(mPrevBtn, &QPushButton::clicked, this, &AiImageViewerDialog::onPrevClicked);
 
-    mNextBtn = new QPushButton(tr("▶"), this);
-    mNextBtn->setFixedWidth(30);
+    mNextBtn = new QPushButton(this);
+    mNextBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::ChevronRight, mDarkTheme, false, 12));
+    mNextBtn->setFixedSize(28, 26);
     mNextBtn->setToolTip(tr("Следующее изображение (→)"));
     connect(mNextBtn, &QPushButton::clicked, this, &AiImageViewerDialog::onNextClicked);
 
@@ -259,8 +263,9 @@ AiImageViewerDialog::AiImageViewerDialog(const QList<AiGalleryImage> &images,
     mTitleLabel->setFont(tf);
     mTitleLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
 
-    auto *zoomOutBtn = new QPushButton(QStringLiteral("−"), this);
-    zoomOutBtn->setFixedWidth(28);
+    auto *zoomOutBtn = new QPushButton(this);
+    zoomOutBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Minus, mDarkTheme, false, 12));
+    zoomOutBtn->setFixedSize(28, 26);
     zoomOutBtn->setToolTip(tr("Уменьшить (−)"));
     connect(zoomOutBtn, &QPushButton::clicked, this, &AiImageViewerDialog::onZoomOutClicked);
 
@@ -268,8 +273,9 @@ AiImageViewerDialog::AiImageViewerDialog(const QList<AiGalleryImage> &images,
     mZoomLabel->setAlignment(Qt::AlignCenter);
     mZoomLabel->setFixedWidth(48);
 
-    auto *zoomInBtn = new QPushButton(QStringLiteral("+"), this);
-    zoomInBtn->setFixedWidth(28);
+    auto *zoomInBtn = new QPushButton(this);
+    zoomInBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Plus, mDarkTheme, false, 12));
+    zoomInBtn->setFixedSize(28, 26);
     zoomInBtn->setToolTip(tr("Увеличить (+)"));
     connect(zoomInBtn, &QPushButton::clicked, this, &AiImageViewerDialog::onZoomInClicked);
 
@@ -282,23 +288,26 @@ AiImageViewerDialog::AiImageViewerDialog(const QList<AiGalleryImage> &images,
     connect(actualBtn, &QPushButton::clicked, this, &AiImageViewerDialog::onZoomReset100Clicked);
 
     auto *copyBtn = new QPushButton(tr("Копировать"), this);
+    copyBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Copy, mDarkTheme, false, 12));
     copyBtn->setToolTip(tr("Копировать картинку в буфер обмена (Ctrl+C)"));
     connect(copyBtn, &QPushButton::clicked, this, &AiImageViewerDialog::onCopyImageClicked);
 
     mSaveBtn = new QPushButton(tr("Сохранить…"), this);
+    mSaveBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Download, mDarkTheme, false, 12));
     connect(mSaveBtn, &QPushButton::clicked, this, &AiImageViewerDialog::onSaveAsClicked);
 
     mOpenExtBtn = new QPushButton(tr("Открыть внешне"), this);
+    mOpenExtBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::ExternalLink, mDarkTheme, false, 12));
     connect(mOpenExtBtn, &QPushButton::clicked, this, &AiImageViewerDialog::onOpenExternalClicked);
 
     mFolderBtn = new QPushButton(tr("В папке"), this);
+    mFolderBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Folder, mDarkTheme, false, 12));
     connect(mFolderBtn, &QPushButton::clicked, this, &AiImageViewerDialog::onRevealInFolderClicked);
 
-    mInteractiveEditBtn = new QPushButton(tr("🎨 Править чертёж"), this);
+    mInteractiveEditBtn = new QPushButton(tr("Править чертёж"), this);
+    mInteractiveEditBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Edit, mDarkTheme, true, 12));
+    mInteractiveEditBtn->setProperty("aiRole", QStringLiteral("primary"));
     mInteractiveEditBtn->setToolTip(tr("Открыть интерактивный редактор разметки чертежа для ИИ-агента"));
-    mInteractiveEditBtn->setStyleSheet(QStringLiteral(
-        "QPushButton { background:#2563eb; color:#ffffff; border:none; border-radius:4px; padding:4px 10px; font-weight:bold; }"
-        "QPushButton:hover { background:#1d4ed8; }"));
     mInteractiveEditBtn->setVisible(false);
     connect(mInteractiveEditBtn, &QPushButton::clicked, this, [this]() {
         if (mCurrentIndex < 0 || mCurrentIndex >= mImages.size()) return;

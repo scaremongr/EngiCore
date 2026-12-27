@@ -1,4 +1,5 @@
 #include "AiOfficeStudioWidget.h"
+#include "AiDialogTheme.h"
 #include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
 #include "documents/AiWordDocumentModel.h"
@@ -38,61 +39,27 @@ AiOfficeStudioWidget::AiOfficeStudioWidget(QWidget *parent)
 
 void AiOfficeStudioWidget::buildUi()
 {
-    const bool dark = (AiHostRegistry::host() && AiHostRegistry::host()->themeOverride() == 2) ||
-                      ((!AiHostRegistry::host() || AiHostRegistry::host()->themeOverride() == 0) &&
-                       palette().color(QPalette::Window).lightness() < 128);
-    if (dark) {
-        QPalette dp = palette();
-        dp.setColor(QPalette::Window, QColor(QStringLiteral("#0d1117")));
-        dp.setColor(QPalette::WindowText, QColor(QStringLiteral("#e2e8f0")));
-        dp.setColor(QPalette::Base, QColor(QStringLiteral("#161b22")));
-        dp.setColor(QPalette::Text, QColor(QStringLiteral("#f1f5f9")));
-        dp.setColor(QPalette::Button, QColor(QStringLiteral("#21262d")));
-        dp.setColor(QPalette::ButtonText, QColor(QStringLiteral("#f1f5f9")));
-        dp.setColor(QPalette::Mid, QColor(QStringLiteral("#64748b")));
-        dp.setColor(QPalette::Highlight, QColor(QStringLiteral("#1f6feb")));
-        dp.setColor(QPalette::HighlightedText, QColor(QStringLiteral("#ffffff")));
-        setPalette(dp);
-        setStyleSheet(QStringLiteral(
-            "QWidget { background-color: #0d1117; color: #e2e8f0; }"
-            "QTabWidget::pane { background-color: #0d1117; border: 1px solid #30363d; border-radius: 4px; }"
-            "QTabBar::tab { background-color: #161b22; color: #94a3b8; border: 1px solid #30363d; border-bottom: none; padding: 5px 10px; margin-right: 2px; border-top-left-radius: 4px; border-top-right-radius: 4px; }"
-            "QTabBar::tab:selected { background-color: #0d1117; color: #f8fafc; font-weight: bold; }"
-            "QTabBar::tab:hover:!selected { background-color: #21262d; color: #e2e8f0; }"
-            "QLineEdit, QPlainTextEdit, QListWidget { background-color: #161b22; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 3px 6px; }"
-            "QTableWidget { background-color: #0d1117; alternate-background-color: #161b22; color: #e2e8f0; gridline-color: #30363d; border: 1px solid #30363d; }"
-            "QHeaderView, QHeaderView::section, QTableCornerButton::section { background-color: #161b22; color: #cbd5e1; border: 1px solid #30363d; padding: 4px; }"
-            "QPushButton { background-color: #21262d; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 4px 10px; }"
-            "QPushButton:hover { background-color: #30363d; }"
-            "QToolButton { background-color: #21262d; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 2px 4px; }"
-            "QToolButton:hover { background-color: #30363d; }"
-            "QToolButton:checked { background-color: #1f6feb; border-color: #388bfd; }"
-            "QCheckBox, QLabel { color: #e2e8f0; background: transparent; }"
-            "QCheckBox { min-height: 20px; spacing: 6px; }"
-            "QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #64748b; border-radius: 3px; background-color: #161b22; }"
-            "QCheckBox::indicator:hover { border-color: #93c5fd; }"
-            "QCheckBox::indicator:checked { background-color: #1f6feb; border: 2px solid #93c5fd; }"
-            "QCheckBox::indicator:disabled { background-color: #11161d; border-color: #30363d; }"
-            "QSplitter::handle { background-color: #30363d; }"));
-    }
-    const QString mutedColor = dark ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b");
+    const bool dark = AiDialogTheme::isDark(this);
+    AiDialogTheme::apply(this, dark);
+    const AiDialogPalette pal = AiDialogTheme::palette(dark);
+    const QString mutedColor = pal.textMuted.name();
 
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(8, 8, 8, 8);
     root->setSpacing(6);
 
     auto *hdr = new QLabel(
-        tr("📄 Office-студия ядра AiCore (без Microsoft Office / CLI-обёрток): модель Word, Track Changes Redline, пересчёт формул Excel, постраничный PDF и сборка тома."),
+        tr("Office-студия ядра AiCore (без Microsoft Office / CLI-обёрток): модель Word, Track Changes Redline, пересчёт формул Excel, постраничный PDF и сборка тома."),
         this);
     hdr->setWordWrap(true);
-    hdr->setStyleSheet(QStringLiteral("font-size: 8.5pt; color: %1;").arg(mutedColor));
+    hdr->setStyleSheet(QStringLiteral("font-size: 8.3pt; color: %1;").arg(mutedColor));
     root->addWidget(hdr);
 
     mTabs = new QTabWidget(this);
-    mTabs->addTab(buildWordTab(mTabs), tr("📝 Word и Redline"));
-    mTabs->addTab(buildExcelTab(mTabs), tr("📊 Формулы Excel"));
-    mTabs->addTab(buildPdfTab(mTabs), tr("📕 Страницы PDF"));
-    mTabs->addTab(buildVolumeTab(mTabs), tr("📦 Сборка тома"));
+    mTabs->addTab(buildWordTab(mTabs), AiDialogTheme::buttonIcon(AiIcon::FileText, dark, false, 13), tr("Word и Redline"));
+    mTabs->addTab(buildExcelTab(mTabs), AiDialogTheme::buttonIcon(AiIcon::Sliders, dark, false, 13), tr("Формулы Excel"));
+    mTabs->addTab(buildPdfTab(mTabs), AiDialogTheme::buttonIcon(AiIcon::Book, dark, false, 13), tr("Страницы PDF"));
+    mTabs->addTab(buildVolumeTab(mTabs), AiDialogTheme::buttonIcon(AiIcon::Folder, dark, false, 13), tr("Сборка тома"));
     root->addWidget(mTabs, 1);
 }
 
@@ -136,11 +103,13 @@ QWidget *AiOfficeStudioWidget::buildWordTab(QWidget *parent)
     makeRow(tr("Выходной Redline (.docx):"), mWordRedlineOutEdit, tr("Word (*.docx)"), true);
 
     auto *btnRow = new QHBoxLayout();
-    auto *inspectBtn = new QPushButton(tr("📖 Разобрать модель (AiWordDocumentModel)"), page);
+    auto *inspectBtn = new QPushButton(tr("Разобрать модель (AiWordDocumentModel)"), page);
+    inspectBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Book, AiDialogTheme::isDark(this), false, 13));
     inspectBtn->setCursor(Qt::PointingHandCursor);
     connect(inspectBtn, &QPushButton::clicked, this, &AiOfficeStudioWidget::onWordInspectClicked);
 
-    auto *redlineBtn = new QPushButton(tr("⇄ Сравнить и создать Redline (.docx)"), page);
+    auto *redlineBtn = new QPushButton(tr("Сравнить и создать Redline (.docx)"), page);
+    redlineBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Diff, AiDialogTheme::isDark(this), false, 13));
     redlineBtn->setCursor(Qt::PointingHandCursor);
     connect(redlineBtn, &QPushButton::clicked, this, &AiOfficeStudioWidget::onWordRedlineClicked);
 
@@ -276,7 +245,9 @@ QWidget *AiOfficeStudioWidget::buildExcelTab(QWidget *parent)
         const QString p = QFileDialog::getOpenFileName(this, tr("Выбрать XLSX"), mExcelPathEdit->text(), tr("Excel (*.xlsx)"));
         if (!p.isEmpty()) mExcelPathEdit->setText(p);
     });
-    auto *evalBtn = new QPushButton(tr("🧮 Пересчитать формулы"), page);
+    auto *evalBtn = new QPushButton(tr("Пересчитать формулы"), page);
+    evalBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Refresh, AiDialogTheme::isDark(this), true, 13));
+    evalBtn->setProperty("aiRole", QStringLiteral("primary"));
     evalBtn->setCursor(Qt::PointingHandCursor);
     connect(evalBtn, &QPushButton::clicked, this, &AiOfficeStudioWidget::onExcelEvaluateClicked);
     srcRow->addWidget(mExcelPathEdit, 1);
@@ -293,8 +264,7 @@ QWidget *AiOfficeStudioWidget::buildExcelTab(QWidget *parent)
 
     mExcelTable = new QTableWidget(0, 5, page);
     mExcelTable->setHorizontalHeaderLabels({tr("Адрес"), tr("Формула"), tr("Вычислено"), tr("Кэш"), tr("Статус")});
-    mExcelTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    mExcelTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    AiDialogTheme::styleDataTable(mExcelTable, 26);
     mExcelTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     lay->addWidget(mExcelTable, 1);
 
@@ -307,7 +277,8 @@ QWidget *AiOfficeStudioWidget::buildExcelTab(QWidget *parent)
     mExcelValueEdit->setPlaceholderText(tr("Новое число"));
     mExcelOutPathEdit = new QLineEdit(page);
     mExcelOutPathEdit->setPlaceholderText(tr("Выходной .xlsx..."));
-    auto *applyBtn = new QPushButton(tr("✏️ Применить и пересчитать"), page);
+    auto *applyBtn = new QPushButton(tr("Применить и пересчитать"), page);
+    applyBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Edit, AiDialogTheme::isDark(this), false, 13));
     applyBtn->setCursor(Qt::PointingHandCursor);
     connect(applyBtn, &QPushButton::clicked, this, &AiOfficeStudioWidget::onExcelApplyEditClicked);
 
@@ -527,7 +498,9 @@ QWidget *AiOfficeStudioWidget::buildPdfTab(QWidget *parent)
     mPdfRangeEdit->setMaximumWidth(150);
     mPdfOcrCheck = new QCheckBox(tr("Windows OCR"), page);
     mPdfOcrCheck->setChecked(true);
-    auto *readBtn = new QPushButton(tr("📄 Прочитать постранично"), page);
+    auto *readBtn = new QPushButton(tr("Прочитать постранично"), page);
+    readBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::FileText, AiDialogTheme::isDark(this), true, 13));
+    readBtn->setProperty("aiRole", QStringLiteral("primary"));
     readBtn->setCursor(Qt::PointingHandCursor);
     connect(readBtn, &QPushButton::clicked, this, &AiOfficeStudioWidget::onPdfReadClicked);
 
@@ -543,10 +516,12 @@ QWidget *AiOfficeStudioWidget::buildPdfTab(QWidget *parent)
     mPdfDxfScaleEdit = new QLineEdit(QStringLiteral("1:100"), page);
     mPdfDxfScaleEdit->setMaximumWidth(82);
     mPdfDxfScaleEdit->setToolTip(tr("Масштаб чертежа при конвертации векторного PDF в DXF (например 1:100, 1:50 или 100)"));
-    auto *dxfBtn = new QPushButton(tr("📐 Вектор PDF → DXF"), page);
+    auto *dxfBtn = new QPushButton(tr("PDF → DXF"), page);
+    dxfBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Cube, AiDialogTheme::isDark(this), false, 13));
     dxfBtn->setCursor(Qt::PointingHandCursor);
     connect(dxfBtn, &QPushButton::clicked, this, &AiOfficeStudioWidget::onPdfConvertToDxfClicked);
-    auto *xlsxBtn = new QPushButton(tr("📊 Таблицы PDF → XLSX"), page);
+    auto *xlsxBtn = new QPushButton(tr("Таблицы → XLSX"), page);
+    xlsxBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Sliders, AiDialogTheme::isDark(this), false, 13));
     xlsxBtn->setCursor(Qt::PointingHandCursor);
     connect(xlsxBtn, &QPushButton::clicked, this, &AiOfficeStudioWidget::onPdfExportTablesClicked);
     mPdfToolsStatusLabel = new QLabel(tr("Откройте PDF для превью, распознавания штампа, 2D-таблиц, Redline-Diff и векторного DXF."), page);
@@ -560,8 +535,10 @@ QWidget *AiOfficeStudioWidget::buildPdfTab(QWidget *parent)
     lay->addLayout(toolsRow);
 
     auto *navRow = new QHBoxLayout();
-    mPdfPrevBtn = new QPushButton(tr("◀ Пред."), page);
-    mPdfNextBtn = new QPushButton(tr("След. ▶"), page);
+    mPdfPrevBtn = new QPushButton(tr("Пред."), page);
+    mPdfPrevBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::ChevronLeft, AiDialogTheme::isDark(this), false, 12));
+    mPdfNextBtn = new QPushButton(tr("След."), page);
+    mPdfNextBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::ChevronRight, AiDialogTheme::isDark(this), false, 12));
     mPdfPageLabel = new QLabel(tr("Страница: —"), page);
     connect(mPdfPrevBtn, &QPushButton::clicked, this, &AiOfficeStudioWidget::onPdfPrevPageClicked);
     connect(mPdfNextBtn, &QPushButton::clicked, this, &AiOfficeStudioWidget::onPdfNextPageClicked);
@@ -598,7 +575,7 @@ QWidget *AiOfficeStudioWidget::buildPdfTab(QWidget *parent)
     tbTitle->setStyleSheet(QStringLiteral("font-weight: bold; font-size: 8.5pt;"));
     mPdfTitleBlockTable = new QTableWidget(0, 2, tbBox);
     mPdfTitleBlockTable->setHorizontalHeaderLabels({tr("Поле штампа"), tr("Значение")});
-    mPdfTitleBlockTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    AiDialogTheme::styleDataTable(mPdfTitleBlockTable, 24);
     mPdfTitleBlockTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     mPdfTitleBlockTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     tbLay->addWidget(tbTitle);
@@ -609,12 +586,12 @@ QWidget *AiOfficeStudioWidget::buildPdfTab(QWidget *parent)
     previewSplit->setStretchFactor(0, 72);
     previewSplit->setStretchFactor(1, 28);
     previewLay->addWidget(previewSplit, 1);
-    mPdfDetailTabs->addTab(previewTab, tr("🖼 Превью и штамп"));
+    mPdfDetailTabs->addTab(previewTab, tr("Превью и штамп"));
 
     // Sub-tab 1: Raw Page Text
     mPdfPageTextView = new QPlainTextEdit(mPdfDetailTabs);
     mPdfPageTextView->setReadOnly(true);
-    mPdfDetailTabs->addTab(mPdfPageTextView, tr("📝 Текст страницы"));
+    mPdfDetailTabs->addTab(mPdfPageTextView, tr("Текст"));
 
     // Sub-tab 2: Structured 2D Tables
     auto *tablesTab = new QWidget(mPdfDetailTabs);
@@ -626,7 +603,8 @@ QWidget *AiOfficeStudioWidget::buildPdfTab(QWidget *parent)
     mPdfTableSelector = new QComboBox(tablesTab);
     connect(mPdfTableSelector, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &AiOfficeStudioWidget::onPdfTableSelectionChanged);
-    auto *tblExportBtn = new QPushButton(tr("📊 Экспорт таблиц → .xlsx"), tablesTab);
+    auto *tblExportBtn = new QPushButton(tr("Экспорт → .xlsx"), tablesTab);
+    tblExportBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Download, AiDialogTheme::isDark(this), false, 13));
     tblExportBtn->setCursor(Qt::PointingHandCursor);
     connect(tblExportBtn, &QPushButton::clicked, this, &AiOfficeStudioWidget::onPdfExportTablesClicked);
     tblHdrRow->addWidget(mPdfTableSelector, 1);
@@ -634,9 +612,9 @@ QWidget *AiOfficeStudioWidget::buildPdfTab(QWidget *parent)
     tablesLay->addLayout(tblHdrRow);
 
     mPdfTablesWidget = new QTableWidget(0, 0, tablesTab);
-    mPdfTablesWidget->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    AiDialogTheme::styleDataTable(mPdfTablesWidget, 24);
     tablesLay->addWidget(mPdfTablesWidget, 1);
-    mPdfDetailTabs->addTab(tablesTab, tr("📋 Таблицы (2D)"));
+    mPdfDetailTabs->addTab(tablesTab, tr("Таблицы (2D)"));
 
     // Sub-tab 3: Redline-Diff of PDF Revisions
     auto *diffTab = new QWidget(mPdfDetailTabs);
@@ -665,7 +643,9 @@ QWidget *AiOfficeStudioWidget::buildPdfTab(QWidget *parent)
     makePdfPickRow(tr("Redline PDF (опц.):"), mPdfDiffOutEdit, true);
 
     auto *diffBtnRow = new QHBoxLayout();
-    auto *cmpBtn = new QPushButton(tr("⇄ Сравнить ревизии (Redline-Diff)"), diffTab);
+    auto *cmpBtn = new QPushButton(tr("Сравнить ревизии (Redline-Diff)"), diffTab);
+    cmpBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Diff, AiDialogTheme::isDark(this), true, 13));
+    cmpBtn->setProperty("aiRole", QStringLiteral("primary"));
     cmpBtn->setCursor(Qt::PointingHandCursor);
     connect(cmpBtn, &QPushButton::clicked, this, &AiOfficeStudioWidget::onPdfCompareRevisionsClicked);
     diffBtnRow->addWidget(cmpBtn);
@@ -1407,16 +1387,21 @@ QWidget *AiOfficeStudioWidget::buildVolumeTab(QWidget *parent)
 
     mVolEntriesTable = new QTableWidget(0, 4, page);
     mVolEntriesTable->setHorizontalHeaderLabels({tr("Тип"), tr("Раздел"), tr("Заголовок"), tr("Путь к файлу")});
-    mVolEntriesTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    AiDialogTheme::styleDataTable(mVolEntriesTable, 26);
     mVolEntriesTable->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
     lay->addWidget(mVolEntriesTable, 1);
 
     auto *btnRow = new QHBoxLayout();
-    auto *addBtn = new QPushButton(tr("➕ Добавить PDF/Office…"), page);
+    auto *addBtn = new QPushButton(tr("Добавить PDF/Office…"), page);
+    addBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Plus, AiDialogTheme::isDark(this), false, 13));
     connect(addBtn, &QPushButton::clicked, this, &AiOfficeStudioWidget::onVolumeAddFilesClicked);
-    auto *remBtn = new QPushButton(tr("✕ Удалить выбранный"), page);
+    auto *remBtn = new QPushButton(tr("Удалить выбранный"), page);
+    remBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Trash, AiDialogTheme::isDark(this), false, 13));
+    remBtn->setProperty("aiRole", QStringLiteral("danger"));
     connect(remBtn, &QPushButton::clicked, this, &AiOfficeStudioWidget::onVolumeRemoveSelectedClicked);
-    auto *buildBtn = new QPushButton(tr("📦 Собрать том (PDF + Манифест)"), page);
+    auto *buildBtn = new QPushButton(tr("Собрать том (PDF + Манифест)"), page);
+    buildBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Folder, AiDialogTheme::isDark(this), true, 13));
+    buildBtn->setProperty("aiRole", QStringLiteral("primary"));
     buildBtn->setCursor(Qt::PointingHandCursor);
     connect(buildBtn, &QPushButton::clicked, this, &AiOfficeStudioWidget::onVolumeAssembleClicked);
     btnRow->addWidget(addBtn);

@@ -1297,8 +1297,11 @@ void AiChatSessionPane::setupUi()
         mCurrentChoicesAllowMultiple = checked;
         rebuildQuickChoicesUi();
     });
-    auto *choicesCloseBtn = new QPushButton(tr("×"), mChoicesBar);
+    auto *choicesCloseBtn = new QPushButton(mChoicesBar);
     choicesCloseBtn->setObjectName("aiChoiceClose");
+    choicesCloseBtn->setIcon(AiDialogTheme::icon(AiIcon::Close, isDarkTheme() ? QColor(QStringLiteral("#cbd5e1")) : QColor(QStringLiteral("#475569")), 10));
+    choicesCloseBtn->setIconSize(QSize(10, 10));
+    choicesCloseBtn->setFixedSize(20, 20);
     choicesCloseBtn->setToolTip(tr("Скрыть варианты"));
     connect(choicesCloseBtn, &QPushButton::clicked, this, &AiChatSessionPane::hideQuickChoices);
     choicesHdr->addWidget(mChoicesLabel, 1);

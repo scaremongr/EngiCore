@@ -1,4 +1,5 @@
 #include "AiMarkdownViewer.h"
+#include "AiDialogTheme.h"
 #include "AiHostBridge.h"
 #include "security/AiSecurityAuditCenter.h"
 #include "security/AiUnifiedPolicyEngine.h"
@@ -28,6 +29,7 @@
 #include <QTextBrowser>
 #include <QTextDocument>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 AiMarkdownViewerWidget::AiMarkdownViewerWidget(QWidget *parent)
@@ -82,9 +84,9 @@ AiMarkdownViewerWidget::AiMarkdownViewerWidget(QWidget *parent)
     auto *fontIncBtn = makeBtn(tr("A+"), tr("Увеличить шрифт"), false, QStringLiteral("aiCompactBtn"));
     fontIncBtn->setFixedSize(32, kBtnH);
 
-    auto *openBtn = makeBtn(tr("Открыть .md..."), tr("Открыть локальный Markdown-файл с диска"));
-    auto *copyBtn = makeBtn(tr("Копировать"), tr("Скопировать Markdown в буфер обмена"));
-    auto *exportBtn = makeBtn(tr("Экспорт..."), tr("Сохранить как HTML или .md файл"));
+    auto *openBtn = makeBtn(tr("Открыть…"), tr("Открыть локальный Markdown-файл с диска"));
+    auto *copyBtn = makeBtn(tr("Копия"), tr("Скопировать Markdown в буфер обмена"));
+    auto *exportBtn = makeBtn(tr("Экспорт…"), tr("Сохранить как HTML или .md файл"));
     mSaveBtn = makeBtn(tr("Сохранить"), tr("Сохранить изменения (Ctrl+S)"), false, QStringLiteral("aiSaveBtn"));
     mSaveBtn->setVisible(false);
 
@@ -124,17 +126,14 @@ AiMarkdownViewerWidget::AiMarkdownViewerWidget(QWidget *parent)
     fb->setSpacing(4);
     mFindEdit = new QLineEdit(mFindBar);
     mFindEdit->setPlaceholderText(tr("Найти в документе..."));
-    auto *prevBtn = new QPushButton(tr("◀"), mFindBar);
-    prevBtn->setFixedSize(28, 22);
-    auto *nextBtn = new QPushButton(tr("▶"), mFindBar);
-    nextBtn->setFixedSize(28, 22);
+    auto *prevBtn = AiDialogTheme::makeIconToolButton(AiIcon::ChevronLeft, isDarkTheme(), tr("Предыдущее совпадение"), false, 22, 11, mFindBar);
+    auto *nextBtn = AiDialogTheme::makeIconToolButton(AiIcon::ChevronRight, isDarkTheme(), tr("Следующее совпадение"), false, 22, 11, mFindBar);
     mFindStatus = new QLabel(mFindBar);
-    auto *closeFindBtn = new QPushButton(tr("×"), mFindBar);
-    closeFindBtn->setFixedSize(24, 22);
+    auto *closeFindBtn = AiDialogTheme::makeIconToolButton(AiIcon::Close, isDarkTheme(), tr("Закрыть поиск"), true, 22, 11, mFindBar);
     connect(mFindEdit, &QLineEdit::returnPressed, this, &AiMarkdownViewerWidget::onFindNext);
-    connect(prevBtn, &QPushButton::clicked, this, &AiMarkdownViewerWidget::onFindPrev);
-    connect(nextBtn, &QPushButton::clicked, this, &AiMarkdownViewerWidget::onFindNext);
-    connect(closeFindBtn, &QPushButton::clicked, this, [this]() { mFindBar->setVisible(false); });
+    connect(prevBtn, &QToolButton::clicked, this, &AiMarkdownViewerWidget::onFindPrev);
+    connect(nextBtn, &QToolButton::clicked, this, &AiMarkdownViewerWidget::onFindNext);
+    connect(closeFindBtn, &QToolButton::clicked, this, [this]() { mFindBar->setVisible(false); });
     fb->addWidget(new QLabel(tr("Поиск:"), mFindBar));
     fb->addWidget(mFindEdit, 1);
     fb->addWidget(prevBtn);
@@ -458,6 +457,19 @@ void AiMarkdownViewerWidget::onTocRowChanged(int row)
 {
     if (row < 0 || row >= mTocItems.size() || !mPreview) return;
     mPreview->scrollToAnchor(mTocItems[row].anchor);
+}
+
+void AiMarkdownViewerWidget::setTocVisible(bool visible)
+{
+    mTocVisible = visible;
+    if (mTocBtn) {
+        mTocBtn->blockSignals(true);
+        mTocBtn->setChecked(mTocVisible);
+        mTocBtn->blockSignals(false);
+    }
+    if (mTocList) {
+        mTocList->setVisible(mTocVisible && !mTocItems.isEmpty() && mMode != ViewMode::Source);
+    }
 }
 
 void AiMarkdownViewerWidget::onToggleToc()

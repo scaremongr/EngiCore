@@ -20,14 +20,12 @@ HEADERS += \
     ../app/AiStandaloneHostBridge.h \
     ../app/AiWorkspaceExplorer.h \
     ../app/AiFirstRunWizard.h \
-    ../app/AiArtifactPreviewPane.h \
     ../app/AiStandaloneMainWindow.h
 
 SOURCES += \
     ../app/AiStandaloneHostBridge.cpp \
     ../app/AiWorkspaceExplorer.cpp \
     ../app/AiFirstRunWizard.cpp \
-    ../app/AiArtifactPreviewPane.cpp \
     ../app/AiStandaloneMainWindow.cpp \
     tst_AiWorkbenchUi.cpp
 

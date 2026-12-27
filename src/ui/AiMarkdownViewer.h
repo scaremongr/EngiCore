@@ -51,6 +51,10 @@ public:
     void setViewMode(ViewMode mode);
     bool isModified() const { return mModified; }
 
+    /// Show or hide the table-of-contents sidebar (e.g. collapsed inside narrow audit panels).
+    void setTocVisible(bool visible);
+    bool isTocVisible() const { return mTocVisible; }
+
     /// Optional callback invoked when user clicks Save (or presses Ctrl+S).
     /// Return true on success to mark content clean.
     void setSaveHandler(std::function<bool(const QString &markdown, QString *errOut)> handler);

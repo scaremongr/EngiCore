@@ -33,28 +33,6 @@
 
 namespace {
 
-QString promptLibDarkStyleSheet()
-{
-    return QStringLiteral(
-        "QDialog { background-color: #0d1117; color: #e2e8f0; }"
-        "QWidget { color: #e2e8f0; }"
-        "QGroupBox { background-color: #0d1117; border: 1px solid #30363d; border-radius: 6px; margin-top: 10px; padding-top: 8px; color: #e2e8f0; }"
-        "QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; left: 10px; padding: 0 4px; color: #cbd5e1; }"
-        "QTableWidget { background-color: #0d1117; alternate-background-color: #161b22; color: #e2e8f0; gridline-color: #30363d; border: 1px solid #30363d; selection-background-color: #1f6feb; selection-color: #ffffff; }"
-        "QHeaderView, QHeaderView::section, QTableCornerButton::section { background-color: #161b22; color: #cbd5e1; border: 1px solid #30363d; min-height: 24px; padding: 3px 6px; }"
-        "QLineEdit, QComboBox, QPlainTextEdit { background-color: #161b22; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 3px 6px; }"
-        "QLineEdit:read-only, QPlainTextEdit:read-only { background-color: #11161d; color: #cbd5e1; }"
-        "QComboBox QAbstractItemView { background-color: #161b22; color: #f1f5f9; selection-background-color: #1f6feb; border: 1px solid #30363d; }"
-        "QPushButton { background-color: #21262d; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 4px 10px; }"
-        "QPushButton:hover { background-color: #30363d; }"
-        "QPushButton:disabled { color: #64748b; background-color: #161b22; }"
-        "QCheckBox, QLabel { color: #e2e8f0; background: transparent; }"
-        "QCheckBox { min-height: 22px; spacing: 6px; }"
-        "QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #64748b; border-radius: 3px; background-color: #161b22; }"
-        "QCheckBox::indicator:checked { background-color: #1f6feb; border: 2px solid #93c5fd; }"
-        "QSplitter::handle { background-color: #30363d; }");
-}
-
 void setupExpandingCombo(QComboBox *cb, int minChars = 10)
 {
     cb->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
@@ -441,13 +419,16 @@ void AiPromptLibraryDialog::applyFilters()
     const qint64 prevSelId = mEditingPromptId;
     mTable->blockSignals(true);
     mTable->setRowCount(0);
+    const AiDialogPalette pal = AiDialogTheme::palette(mDarkTheme);
     int selectRow = -1;
     for (int i = 0; i < mVisibleEntries.size(); ++i) {
         const auto &e = mVisibleEntries.at(i);
         const int r = mTable->rowCount();
         mTable->insertRow(r);
-        const QString pin = (!e.isBuiltIn && e.item.isPinned) ? QStringLiteral("📌 ") : QString();
-        auto *titleItem = new QTableWidgetItem(pin + e.item.title);
+        auto *titleItem = new QTableWidgetItem(e.item.title);
+        if (!e.isBuiltIn && e.item.isPinned) {
+            titleItem->setIcon(AiDialogTheme::icon(AiIcon::Pin, pal.accent, 13));
+        }
         titleItem->setToolTip(QStringLiteral("%1\nКатегория: %2").arg(e.item.title, e.item.category));
         mTable->setItem(r, 0, titleItem);
         const QString scopeLabel = e.isBuiltIn
@@ -479,12 +460,14 @@ void AiPromptLibraryDialog::populateEditor(const AiSharedPromptItem &item, bool 
     mEditingPromptId = (isBuiltIn || isNew) ? 0 : item.id;
 
     mTitleEdit->setText(item.title);
+    mTitleEdit->setCursorPosition(0);
     mCategoryEdit->setCurrentText(item.category.isEmpty() ? QStringLiteral("Общие") : item.category);
     const int scIdx = mScopeEdit->findData(item.isShared);
     mScopeEdit->setCurrentIndex(scIdx >= 0 ? scIdx : 0);
     mPinnedCheck->setChecked(item.isPinned);
     mTagsEdit->setText(item.tags);
     mDescEdit->setText(item.description);
+    mDescEdit->setCursorPosition(0);
     mPromptEdit->setPlainText(item.promptText);
 
     const bool editable = isNew || (!isBuiltIn && item.canEdit);

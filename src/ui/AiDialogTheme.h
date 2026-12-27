@@ -11,6 +11,7 @@
 class QListWidget;
 class QTableWidget;
 class QTabWidget;
+class QToolButton;
 class QWidget;
 
 enum class AiIcon {
@@ -46,7 +47,20 @@ enum class AiIcon {
     Close,
     Edit,
     FileText,
-    Folder
+    Folder,
+    Pause,
+    Stop,
+    Bolt,
+    Pin,
+    Broom,
+    Undo,
+    ExternalLink,
+    ChevronLeft,
+    ChevronRight,
+    Minus,
+    Cube,
+    Columns,
+    Diff
 };
 
 struct AiDialogPalette {
@@ -103,6 +117,26 @@ public:
     static QIcon icon(AiIcon id, const QColor &color, int logicalSize = 16);
     static QIcon navIcon(AiIcon id, bool dark, int logicalSize = 16);
     static QIcon buttonIcon(AiIcon id, bool dark, bool primary = false, int logicalSize = 15);
+
+    /// Builds a mathematically pixel-centered icon-only QToolButton (zero text baseline shift).
+    /// Eliminates off-center `×`, `✎`, `↗`, `⏸` glyphs on cards, lists, and toolbars.
+    static QToolButton *makeIconToolButton(AiIcon id,
+                                           bool dark,
+                                           const QString &tooltip,
+                                           bool dangerHover = false,
+                                           int boxSize = 22,
+                                           int iconSize = 12,
+                                           QWidget *parent = nullptr);
+
+    /// Updates a QToolButton with a multi-state (Normal / Active-Hover / Disabled) centered vector icon.
+    static void applyIconToolButton(QToolButton *btn,
+                                    AiIcon id,
+                                    bool dark,
+                                    bool dangerHover = false,
+                                    int boxSize = 22,
+                                    int iconSize = 12,
+                                    const QColor &normalOverride = QColor(),
+                                    const QColor &hoverOverride = QColor());
 
     /// Creates a modern left sidebar navigation list bound two-way to a QTabWidget
     /// whose tabBar is hidden (preserving QTabWidget in the widget tree for tests).

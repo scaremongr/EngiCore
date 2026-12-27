@@ -66,6 +66,7 @@
 #include "AiUiAuditKit.h"
 #include "AiEvalDialog.h"
 #include "AiAgentTelemetryBar.h"
+#include "AiArtifactPreviewPane.h"
 #include "AiOfficeStudioWidget.h"
 #include "AiIfc3dViewerWidget.h"
 #include "AiKnowledgeBrowserWidget.h"
@@ -4712,6 +4713,18 @@ END-ISO-10303-21;
         {
             const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&studio, QStringLiteral("office_studio_pdf_920x640"));
             QVERIFY(AiUiScreenshotRecorder::capture(&studio, QStringLiteral("office_studio_pdf_920x640"), lint));
+            if (!lint.ok) allIssues.append(lint.summary());
+        }
+
+        {
+            AiArtifactPreviewPane previewPane;
+            previewPane.applyTheme(false);
+            previewPane.resize(460, 640);
+            previewPane.show();
+            previewPane.showFile(pdfPath);
+            QTest::qWait(80);
+            const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&previewPane, QStringLiteral("artifact_preview_pane_light_460x640"));
+            QVERIFY(AiUiScreenshotRecorder::capture(&previewPane, QStringLiteral("artifact_preview_pane_light_460x640"), lint));
             if (!lint.ok) allIssues.append(lint.summary());
         }
 

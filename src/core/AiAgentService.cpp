@@ -284,7 +284,7 @@ QJsonObject compactToolSchema(const QJsonObject &schema, int depth, const QStrin
             QJsonArray compactedBranches;
             for (const QJsonValue &br : v.toArray()) {
                 compactedBranches.append(br.isObject()
-                    ? QJsonValue(compactToolSchema(br.toObject(), depth + 1, propName))
+                    ? QJsonValue(compactToolSchema(br.toObject(), depth, propName))
                     : br);
             }
             out.insert(k, compactedBranches);

@@ -1,4 +1,5 @@
 #include "AiPlanReviewDialog.h"
+#include "AiDialogTheme.h"
 #include "AiAgentService.h"
 #include "AiCadOfficeEngine.h"
 #include "AiDwgEngine.h"
@@ -1728,13 +1729,25 @@ public:
         root->addWidget(mCheck, 0, Qt::AlignVCenter);
 
         const ActionBadgeInfo bi = classifyStagedActionBadge(act, dark);
-        mBadge = new QLabel(bi.glyph, this);
+        mBadge = new QLabel(this);
         mBadge->setFixedSize(24, 24);
         mBadge->setAlignment(Qt::AlignCenter);
         mBadge->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        {
+            AiIcon bIcon = AiIcon::FileText;
+            const QString ext = QFileInfo(act.previewFilePath).suffix().toLower();
+            if (act.toolName.startsWith(QLatin1String("delete_"))) bIcon = AiIcon::Trash;
+            else if (ext == QLatin1String("dwg") || ext == QLatin1String("dxf") || ext == QLatin1String("ifc") ||
+                     ext == QLatin1String("step") || ext == QLatin1String("stp") || ext == QLatin1String("stl")) bIcon = AiIcon::Cube;
+            else if (ext == QLatin1String("xlsx") || ext == QLatin1String("xls")) bIcon = AiIcon::Sliders;
+            else if (ext == QLatin1String("pdf")) bIcon = AiIcon::Book;
+            else if (act.toolName.contains(QLatin1String("project")) || act.toolName.contains(QLatin1String("folder"))) bIcon = AiIcon::Folder;
+            else if (act.toolName.contains(QLatin1String("correspondence")) || act.toolName.contains(QLatin1String("letter"))) bIcon = AiIcon::ChatAgent;
+            mBadge->setPixmap(AiDialogTheme::icon(bIcon, QColor(bi.badgeFg), 14).pixmap(14, 14));
+        }
         mBadge->setStyleSheet(QStringLiteral(
-            "QLabel { border: none; background-color: %1; color: %2; border-radius: 6px; font-size: 10pt; }")
-            .arg(bi.badgeBg, bi.badgeFg));
+            "QLabel { border: none; background-color: %1; border-radius: 6px; }")
+            .arg(bi.badgeBg));
         root->addWidget(mBadge, 0, Qt::AlignVCenter);
 
         auto *textCol = new QWidget(this);
@@ -1761,9 +1774,8 @@ public:
         tl->addWidget(mSubLabel);
         root->addWidget(textCol, 1);
 
-        auto makeMicroBtn = [this](const QString &glyph, const QString &tip) {
+        auto makeMicroBtn = [this](const QString &tip) {
             auto *b = new QToolButton(this);
-            b->setText(glyph);
             b->setToolTip(tip);
             b->setAutoRaise(false);
             b->setCursor(Qt::PointingHandCursor);
@@ -1772,11 +1784,11 @@ public:
             return b;
         };
 
-        mEditBtn = makeMicroBtn(QStringLiteral("✎"), QObject::tr("Быстро изменить параметры (шифр, ветку дерева, лист, версию)"));
+        mEditBtn = makeMicroBtn(QObject::tr("Быстро изменить параметры (шифр, ветку дерева, лист, версию)"));
         mEditBtn->setVisible(canEdit);
-        mOpenBtn = makeMicroBtn(QStringLiteral("↗"), QObject::tr("Открыть локальный файл во внешнем приложении"));
+        mOpenBtn = makeMicroBtn(QObject::tr("Открыть локальный файл во внешнем приложении"));
         mOpenBtn->setVisible(!act.previewFilePath.isEmpty() && QFileInfo::exists(act.previewFilePath));
-        mRemoveBtn = makeMicroBtn(QStringLiteral("×"), QObject::tr("Убрать это действие из плана"));
+        mRemoveBtn = makeMicroBtn(QObject::tr("Убрать это действие из плана"));
 
         auto *btnLay = new QHBoxLayout();
         btnLay->setContentsMargins(0, 0, 0, 0);
@@ -1994,26 +2006,30 @@ private:
         const QString baseBd = prominent
             ? (mDark ? QStringLiteral("1px solid #3b4c63") : QStringLiteral("1px solid #bfdbfe"))
             : QStringLiteral("1px solid transparent");
-        const QString actCol = prominent
-            ? (mDark ? QStringLiteral("#dbeafe") : QStringLiteral("#2563eb"))
-            : (mDark ? QStringLiteral("#64748b") : QStringLiteral("#94a3b8"));
-        const QString delCol = prominent
-            ? (mDark ? QStringLiteral("#fca5a5") : QStringLiteral("#dc2626"))
-            : (mDark ? QStringLiteral("#64748b") : QStringLiteral("#94a3b8"));
+        const QColor actFg = prominent
+            ? (mDark ? QColor(QStringLiteral("#dbeafe")) : QColor(QStringLiteral("#2563eb")))
+            : (mDark ? QColor(QStringLiteral("#64748b")) : QColor(QStringLiteral("#94a3b8")));
+        const QColor delFg = prominent
+            ? (mDark ? QColor(QStringLiteral("#fca5a5")) : QColor(QStringLiteral("#dc2626")))
+            : (mDark ? QColor(QStringLiteral("#64748b")) : QColor(QStringLiteral("#94a3b8")));
+
+        AiDialogTheme::applyIconToolButton(mEditBtn, AiIcon::Edit, mDark, false, 22, 12, actFg, QColor(QStringLiteral("#ffffff")));
+        AiDialogTheme::applyIconToolButton(mOpenBtn, AiIcon::ExternalLink, mDark, false, 22, 12, actFg, QColor(QStringLiteral("#ffffff")));
+        AiDialogTheme::applyIconToolButton(mRemoveBtn, AiIcon::Close, mDark, true, 22, 11, delFg, QColor(QStringLiteral("#ffffff")));
 
         const QString blueBtnCss = QStringLiteral(
-            "QToolButton { background-color:%1; border:%2; color:%3; border-radius:5px; font-size:9.5pt; padding:0px; }"
-            "QToolButton:hover { background-color:#2563eb; border:1px solid %4; color:#ffffff; }"
-            "QToolButton:pressed { background-color:#1e40af; padding-top:1px; }")
-            .arg(baseBg, baseBd, actCol, mDark ? QStringLiteral("#60a5fa") : QStringLiteral("#1d4ed8"));
+            "QToolButton { background-color:%1; border:%2; border-radius:5px; padding:0px; margin:0px; }"
+            "QToolButton:hover { background-color:#2563eb; border:1px solid %3; }"
+            "QToolButton:pressed { background-color:#1e40af; }")
+            .arg(baseBg, baseBd, mDark ? QStringLiteral("#60a5fa") : QStringLiteral("#1d4ed8"));
         mEditBtn->setStyleSheet(blueBtnCss);
         mOpenBtn->setStyleSheet(blueBtnCss);
 
         mRemoveBtn->setStyleSheet(QStringLiteral(
-            "QToolButton { background-color:%1; border:%2; color:%3; border-radius:5px; font-size:11pt; font-weight:bold; padding:0px; }"
-            "QToolButton:hover { background-color:#dc2626; border:1px solid %4; color:#ffffff; }"
-            "QToolButton:pressed { background-color:#991b1b; padding-top:1px; }")
-            .arg(baseBg, baseBd, delCol, mDark ? QStringLiteral("#f87171") : QStringLiteral("#b91c1c")));
+            "QToolButton { background-color:%1; border:%2; border-radius:5px; padding:0px; margin:0px; }"
+            "QToolButton:hover { background-color:#dc2626; border:1px solid %3; }"
+            "QToolButton:pressed { background-color:#991b1b; }")
+            .arg(baseBg, baseBd, mDark ? QStringLiteral("#f87171") : QStringLiteral("#b91c1c")));
     }
 
     int mIndex = 0;
@@ -2163,25 +2179,29 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     detailMetaCol->addWidget(mVerificationBadge);
     detailActionRow->addLayout(detailMetaCol, 1);
 
-    mEditParamsBtn = new QPushButton(tr("✎ Параметры"), rightCard);
+    mEditParamsBtn = new QPushButton(tr("Параметры"), rightCard);
+    mEditParamsBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Edit, mDarkTheme, false, 12));
     mEditParamsBtn->setObjectName(QStringLiteral("aiPlanSecondaryBtn"));
     mEditParamsBtn->setCursor(Qt::PointingHandCursor);
     mEditParamsBtn->setFixedHeight(25);
     mEditParamsBtn->setToolTip(tr("Отредактировать ветку дерева, шифр, лист, версию или поля задания прямо здесь — без обращения к ИИ"));
 
-    mFullscreenBtn = new QPushButton(tr("🔍 Весь экран"), rightCard);
+    mFullscreenBtn = new QPushButton(tr("Весь экран"), rightCard);
+    mFullscreenBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Search, mDarkTheme, false, 12));
     mFullscreenBtn->setObjectName(QStringLiteral("aiPlanSecondaryBtn"));
     mFullscreenBtn->setCursor(Qt::PointingHandCursor);
     mFullscreenBtn->setFixedHeight(25);
     mFullscreenBtn->setToolTip(tr("Открыть превью листов и сравнение в полноэкранном просмотрщике (Lightbox)"));
 
-    mOpenFileBtn = new QPushButton(tr("↗ Открыть"), rightCard);
+    mOpenFileBtn = new QPushButton(tr("Открыть"), rightCard);
+    mOpenFileBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::ExternalLink, mDarkTheme, false, 12));
     mOpenFileBtn->setObjectName(QStringLiteral("aiPlanSecondaryBtn"));
     mOpenFileBtn->setCursor(Qt::PointingHandCursor);
     mOpenFileBtn->setFixedHeight(25);
     mOpenFileBtn->setToolTip(tr("Открыть локальный черновик файла во внешнем приложении"));
 
-    mRevealFileBtn = new QPushButton(tr("📁 В папке"), rightCard);
+    mRevealFileBtn = new QPushButton(tr("В папке"), rightCard);
+    mRevealFileBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Folder, mDarkTheme, false, 12));
     mRevealFileBtn->setObjectName(QStringLiteral("aiPlanSecondaryBtn"));
     mRevealFileBtn->setCursor(Qt::PointingHandCursor);
     mRevealFileBtn->setFixedHeight(25);
@@ -2349,7 +2369,7 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     });
     mPreviewStack->addWidget(mFilePreviewView);
 
-    mDetailsTabs->addTab(mPreviewStack, tr("Визуальное превью и сравнение"));
+    mDetailsTabs->addTab(mPreviewStack, tr("Превью"));
 
     // ── Tab 1: Structured Before -> After Fields Table ──
     mDiffTable = new QTableWidget(0, 3, mDetailsTabs);
@@ -2370,7 +2390,7 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     mDiffTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     mDiffTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     mDiffTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
-    mDetailsTabs->addTab(mDiffTable, tr("⇄ Карточка: Было → Станет"));
+    mDetailsTabs->addTab(mDiffTable, tr("Было → Станет"));
 
     // ── Tab 2: Technical JSON Parameters ──
     auto *jsonPage = new QWidget(mDetailsTabs);
@@ -2392,7 +2412,7 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     connect(copyJsonBtn, &QPushButton::clicked, this, [this]() {
         if (mJsonView) QApplication::clipboard()->setText(mJsonView->toPlainText());
     });
-    mDetailsTabs->addTab(jsonPage, tr("{ } Параметры JSON"));
+    mDetailsTabs->addTab(jsonPage, tr("JSON"));
 
     // ── Tab 3: APP03 Self-Verification, Core PlanStaging & Draft Transaction Inspector ──
     auto *verifyPage = new QWidget(mDetailsTabs);
@@ -2421,7 +2441,7 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     mVerificationView->setFrameShape(QFrame::NoFrame);
     mVerificationView->setReadOnly(true);
     verifyLay->addWidget(mVerificationView, 1);
-    mDetailsTabs->addTab(verifyPage, tr("✅ Самопроверка и черновики"));
+    mDetailsTabs->addTab(verifyPage, tr("Проверка"));
 
     rightLay->addWidget(mDetailsTabs, 1);
     splitter->addWidget(rightCard);
@@ -2443,7 +2463,8 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     mFeedbackEdit->setFixedHeight(27);
     mFeedbackEdit->setPlaceholderText(tr("💬 Замечание ИИ на доработку (необязательно — напр.: «для листа 2 смени шифр и масштаб»)..."));
 
-    auto *reviseBtn = new QPushButton(tr("↩ На доработку ИИ"), revCard);
+    auto *reviseBtn = new QPushButton(tr("На доработку ИИ"), revCard);
+    reviseBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Undo, mDarkTheme, false, 12));
     reviseBtn->setObjectName(QStringLiteral("aiPlanReviseBtn"));
     reviseBtn->setCursor(Qt::PointingHandCursor);
     reviseBtn->setFixedHeight(27);
@@ -2460,7 +2481,8 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     btnRow->setContentsMargins(0, 0, 0, 0);
     btnRow->setSpacing(8);
 
-    auto *discardAllBtn = new QPushButton(tr("✕ Отклонить весь план"), this);
+    auto *discardAllBtn = new QPushButton(tr("Отклонить план"), this);
+    discardAllBtn->setIcon(AiDialogTheme::icon(AiIcon::Close, mDarkTheme ? QColor(QStringLiteral("#fca5a5")) : QColor(QStringLiteral("#dc2626")), 12));
     discardAllBtn->setObjectName(QStringLiteral("aiPlanDangerBtn"));
     discardAllBtn->setCursor(Qt::PointingHandCursor);
     discardAllBtn->setFixedHeight(31);
@@ -3788,7 +3810,7 @@ void AiPlanReviewDialog::showActionDetails(int row)
     const ActionBadgeInfo bi = classifyStagedActionBadge(a, mDarkTheme);
     const bool hasFile = !a.previewFilePath.isEmpty() && QFileInfo::exists(a.previewFilePath);
 
-    mDetailTitleLabel->setText(QStringLiteral("%1  %2").arg(bi.glyph, a.summary));
+    mDetailTitleLabel->setText(a.summary);
     mDetailMetaLabel->setText(hasFile
         ? tr("%1 · Черновик: %2").arg(bi.shortMeta, QFileInfo(a.previewFilePath).fileName())
         : bi.shortMeta);
@@ -3866,8 +3888,8 @@ void AiPlanReviewDialog::showActionDetails(int row)
         mFilePreviewView->document()->setDefaultStyleSheet(AiTranscriptRenderer::documentStyleSheet(mDarkTheme, 9));
         mFilePreviewView->setHtml(tr("<div style='padding:12px; color:%1;'>⏳ Подготовка превью чертежа…</div>")
                                       .arg(mDarkTheme ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b")));
-        mDetailsTabs->setTabText(0, tr("Подготовка превью…"));
-        mDetailsTabs->setTabText(1, tr("⇄ Карточка: Было → Станет (%1)").arg(diffRows.size()));
+        mDetailsTabs->setTabText(0, tr("Превью…"));
+        mDetailsTabs->setTabText(1, tr("Было → Станет (%1)").arg(diffRows.size()));
         refreshVerificationUiForRow(row);
 
         // Pre-resolve host DB original file + companion support_dirs before spawning pure-render QThread
@@ -4025,8 +4047,8 @@ void AiPlanReviewDialog::showActionDetails(int row)
                     self->mSheetCombo->blockSignals(false);
                     self->syncCompareSheetAt(0);
                     self->mDetailsTabs->setTabText(0, !vis.beforePages.isEmpty()
-                        ? tr("Сравнение чертежа / PDF (Было ↔ Станет)")
-                        : tr("Интерактивный просмотр (%1)").arg(vis.afterPages.size()));
+                        ? tr("Сравнение")
+                        : tr("Превью (%1)").arg(vis.afterPages.size()));
                     if (self->mDetailsTabs->currentIndex() != 2 && self->mDetailsTabs->currentIndex() != 3) {
                         self->mDetailsTabs->setCurrentIndex(0);
                     }
@@ -4073,8 +4095,8 @@ void AiPlanReviewDialog::showActionDetails(int row)
             mBlinkBeforeBtn->setVisible(prefMode == AiPlanVisualCompareCanvas::Mode::SingleAfter);
         }
         mDetailsTabs->setTabText(0, !mCurrentVisuals.beforePages.isEmpty()
-            ? tr("Сравнение (Было ↔ Станет)")
-            : tr("Интерактивный просмотр (%1)").arg(mCurrentVisuals.afterPages.size()));
+            ? tr("Сравнение")
+            : tr("Превью (%1)").arg(mCurrentVisuals.afterPages.size()));
     } else {
         mPreviewStack->setCurrentWidget(mFilePreviewView);
         mFilePreviewView->document()->setDefaultStyleSheet(AiTranscriptRenderer::documentStyleSheet(mDarkTheme, 9));
@@ -4109,11 +4131,11 @@ void AiPlanReviewDialog::showActionDetails(int row)
             }
             summaryHtml += QStringLiteral("</table>");
             mFilePreviewView->setHtml(summaryHtml);
-            mDetailsTabs->setTabText(0, tr("Сводка изменений"));
+            mDetailsTabs->setTabText(0, tr("Сводка"));
         }
     }
 
-    mDetailsTabs->setTabText(1, tr("⇄ Карточка: Было → Станет (%1)").arg(diffRows.size()));
+    mDetailsTabs->setTabText(1, tr("Было → Станет (%1)").arg(diffRows.size()));
     refreshVerificationUiForRow(row);
     if (hasVisualPreview && mDetailsTabs->currentIndex() != 2 && mDetailsTabs->currentIndex() != 3) {
         mDetailsTabs->setCurrentIndex(0);
@@ -4453,8 +4475,8 @@ void AiPlanReviewDialog::refreshVerificationUiForRow(int row)
         mDetailsTabs->setTabText(
             3,
             snap.blockReasons.isEmpty()
-                ? tr("✅ Самопроверка и черновики (v%1)").arg(snap.approvalVersion)
-                : tr("⛔ Самопроверка (%1 бл.)").arg(snap.blockReasons.size()));
+                ? tr("Проверка (v%1)").arg(snap.approvalVersion)
+                : tr("Проверка (%1 бл.)").arg(snap.blockReasons.size()));
     }
 
     if (!mVerificationView) {

@@ -1,4 +1,5 @@
 #include "AiArtifactPreviewPane.h"
+#include "AiDialogTheme.h"
 
 #include "AiDwgEngine.h"
 #include "AiExcelProEngine.h"
@@ -414,8 +415,10 @@ AiArtifactPreviewPane::AiArtifactPreviewPane(QWidget *parent)
     mBadge->setStyleSheet(QStringLiteral(
         "background-color: #16a34a; color: white; border-radius: 4px; padding: 1px 6px; font-size: 8pt;"));
     mBadge->hide();
-    auto *openBtn = makeTool(QStringLiteral("aiPreviewOpenBtn"), tr("↗"), tr("Открыть файл"));
-    auto *hideBtn = makeTool(QStringLiteral("aiPreviewHideBtn"), tr("✕"), tr("Скрыть панель (Ctrl+Shift+P)"));
+    auto *openBtn = AiDialogTheme::makeIconToolButton(AiIcon::ExternalLink, mDark, tr("Открыть файл"), false, 24, 12, this);
+    openBtn->setObjectName(QStringLiteral("aiPreviewOpenBtn"));
+    auto *hideBtn = AiDialogTheme::makeIconToolButton(AiIcon::Close, mDark, tr("Скрыть панель (Ctrl+Shift+P)"), true, 24, 11, this);
+    hideBtn->setObjectName(QStringLiteral("aiPreviewHideBtn"));
     head->addWidget(mTitle, 1);
     head->addWidget(mBadge);
     head->addWidget(openBtn);
@@ -429,10 +432,14 @@ AiArtifactPreviewPane::AiArtifactPreviewPane(QWidget *parent)
     mPageSpin->setKeyboardTracking(false);
     mPageTotal = new QLabel(this);
     mFitBtn = makeTool(QStringLiteral("aiPreviewFitBtn"), tr("Вписать"), tr("Показать лист целиком"));
-    mMarkupBtn = makeTool(QStringLiteral("aiPreviewMarkupBtn"), tr("✏️ Разметить в CAD-студии"),
+    mMarkupBtn = makeTool(QStringLiteral("aiPreviewMarkupBtn"), tr("Разметить в CAD"),
                           tr("Открыть чертёж в интерактивной студии разметки"));
-    mRegionBtn = makeTool(QStringLiteral("aiPreviewRegionBtn"), tr("🎯 Указать область ИИ"),
+    mMarkupBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Edit, mDark, false, 12));
+    mMarkupBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    mRegionBtn = makeTool(QStringLiteral("aiPreviewRegionBtn"), tr("Область для ИИ"),
                           tr("Выделите рамкой фрагмент и опишите правку"));
+    mRegionBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Search, mDark, false, 12));
+    mRegionBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     mRegionBtn->setCheckable(true);
     tools->addWidget(mPageSpin);
     tools->addWidget(mPageTotal);
@@ -510,6 +517,7 @@ AiArtifactPreviewPane::AiArtifactPreviewPane(QWidget *parent)
     connect(mRegionEdit, &QLineEdit::returnPressed, this, send);
 
     updateChrome();
+    AiDialogTheme::apply(this, mDark);
 }
 
 AiArtifactPreviewPane::~AiArtifactPreviewPane()
@@ -867,7 +875,7 @@ void AiArtifactPreviewPane::updateChrome()
     mFitBtn->setVisible(pdf || dwg || mKind == Kind::Image);
     mMarkupBtn->setVisible(dwg);
     mRegionBtn->setVisible(pdf || dwg);
-    mRegionBtn->setText(pdf ? tr("🎯 Указать область PDF для ИИ") : tr("🎯 Указать область ИИ"));
+    mRegionBtn->setText(pdf ? tr("Область PDF для ИИ") : tr("Область для ИИ"));
     mLayoutTabs->setVisible(dwg && mLayoutTabs->count() > 1);
     if (!mRegionBtn->isChecked()) setRegionBarVisible(false);
 }
@@ -997,6 +1005,15 @@ void AiArtifactPreviewPane::applyTheme(bool dark)
 {
     if (mDark == dark) return;
     mDark = dark;
+    AiDialogTheme::apply(this, dark);
+    if (auto *b = findChild<QToolButton *>(QStringLiteral("aiPreviewOpenBtn"))) {
+        AiDialogTheme::applyIconToolButton(b, AiIcon::ExternalLink, dark, false, 24, 12);
+    }
+    if (auto *b = findChild<QToolButton *>(QStringLiteral("aiPreviewHideBtn"))) {
+        AiDialogTheme::applyIconToolButton(b, AiIcon::Close, dark, true, 24, 11);
+    }
+    if (mMarkupBtn) mMarkupBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Edit, dark, false, 12));
+    if (mRegionBtn) mRegionBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Search, dark, false, 12));
     if (mViewer) mViewer->applyTheme(dark);
     if (mKind == Kind::Html && !mPath.isEmpty() && !mLoadedStamp.isEmpty()) startLoad(false);
 }

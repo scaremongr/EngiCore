@@ -1,4 +1,5 @@
 #include "AiEvalDialog.h"
+#include "AiDialogTheme.h"
 #include "AiHostBridge.h"
 #include "AiImageViewerDialog.h"
 #include "AiPrivacyShield.h"
@@ -379,6 +380,8 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
 
     setWindowTitle(tr("Диагностика и бенчмарк модели (AiCore Eval Studio)"));
     resize(1180, 790);
+    const bool dark = isDarkTheme();
+    AiDialogTheme::apply(this, dark);
 
     auto *root = new QVBoxLayout(this);
     root->setSpacing(6);
@@ -532,7 +535,7 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
 
     mTable = new QTableWidget(0, 8, runSplit);
     mTable->setHorizontalHeaderLabels({
-        tr("Кейс"), tr("▶"), tr("Категория"), tr("Статус"),
+        tr("Кейс"), QString(), tr("Категория"), tr("Статус"),
         tr("Проверки"), tr("Шаги / Вызовы"), tr("Скорость / TTFT"), tr("Токены / Цена")
     });
     configureCompactTable(
@@ -591,13 +594,21 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     runLay->addWidget(runSplit, 1);
 
     auto *btnRow = new QHBoxLayout();
-    mStartBtn = new QPushButton(tr("▶ Запустить выбранные"), tabRun);
-    mAbBatchBtn = new QPushButton(tr("⚡ A/B пакет…"), tabRun);
-    mStopBtn = new QPushButton(tr("⏹ Остановить"), tabRun);
-    mOpenReportBtn = new QPushButton(tr("📄 Отчёт (.md)"), tabRun);
-    mMatrixBtn = new QPushButton(tr("📊 Матрица A/B"), tabRun);
-    mOpenFolderBtn = new QPushButton(tr("📂 Папка отчётов"), tabRun);
-    mCopyPathBtn = new QPushButton(tr("📋 Копировать путь"), tabRun);
+    mStartBtn = new QPushButton(tr("Запустить выбранные"), tabRun);
+    mStartBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Play, dark, true, 12));
+    mStartBtn->setProperty("aiRole", QStringLiteral("primary"));
+    mAbBatchBtn = new QPushButton(tr("A/B пакет…"), tabRun);
+    mAbBatchBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Bolt, dark, false, 12));
+    mStopBtn = new QPushButton(tr("Остановить"), tabRun);
+    mStopBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Stop, dark, false, 12));
+    mOpenReportBtn = new QPushButton(tr("Отчёт (.md)"), tabRun);
+    mOpenReportBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::FileText, dark, false, 12));
+    mMatrixBtn = new QPushButton(tr("Матрица A/B"), tabRun);
+    mMatrixBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Activity, dark, false, 12));
+    mOpenFolderBtn = new QPushButton(tr("Папка отчётов"), tabRun);
+    mOpenFolderBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Folder, dark, false, 12));
+    mCopyPathBtn = new QPushButton(tr("Копировать путь"), tabRun);
+    mCopyPathBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Copy, dark, false, 12));
 
     btnRow->addWidget(mStartBtn);
     btnRow->addWidget(mAbBatchBtn);
@@ -610,7 +621,7 @@ AiEvalDialog::AiEvalDialog(AiAgentService *service,
     btnRow->addStretch(1);
     runLay->addLayout(btnRow);
 
-    mTabs->addTab(tabRun, tr("▶ Запуск и кейсы"));
+    mTabs->addTab(tabRun, AiDialogTheme::buttonIcon(AiIcon::Play, dark, false, 12), tr("Запуск и кейсы"));
 
     // =========================================================================
     // TAB 2: History & Baseline Comparison (A vs B)
@@ -1014,7 +1025,10 @@ void AiEvalDialog::reloadCasesTable()
         titleItem->setToolTip(QStringLiteral("[%1] %2").arg(cs.id, cs.description));
         mTable->setItem(i, 0, titleItem);
 
-        auto *runOneBtn = new QPushButton(QStringLiteral("▶"), mTable);
+        auto *runOneBtn = new QPushButton(mTable);
+        runOneBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Play, isDarkTheme(), false, 10));
+        runOneBtn->setIconSize(QSize(10, 10));
+        runOneBtn->setStyleSheet(QStringLiteral("padding: 0px; margin: 1px;"));
         runOneBtn->setFixedSize(24, 20);
         runOneBtn->setToolTip(tr("Запустить только этот кейс (%1)").arg(cs.id));
         const QString cid = cs.id;

@@ -1,4 +1,5 @@
 #include "AiSessionsSidebar.h"
+#include "AiDialogTheme.h"
 
 #include <QEvent>
 #include <QHBoxLayout>
@@ -19,6 +20,58 @@
 #include <QVBoxLayout>
 
 namespace {
+
+QPixmap renderSessionStatusBadge(const AiSessionListItemData &d,
+                                   bool dark,
+                                   bool hovered,
+                                   int spinnerFrame,
+                                   const QColor &fg)
+{
+    constexpr int kSz = 22;
+    constexpr qreal kDpr = 2.0;
+    QPixmap pm(qRound(kSz * kDpr), qRound(kSz * kDpr));
+    pm.setDevicePixelRatio(kDpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    if (d.isRunning) {
+        // Mathematically centered rotating arc spinner
+        const QRectF r(5.5, 5.5, 11.0, 11.0);
+        QColor trackCol = fg;
+        trackCol.setAlpha(dark ? 65 : 55);
+        p.setPen(QPen(trackCol, 2.0, Qt::SolidLine, Qt::RoundCap));
+        p.drawEllipse(r);
+        p.setPen(QPen(fg, 2.0, Qt::SolidLine, Qt::RoundCap));
+        const int startDeg = -((spinnerFrame * 36) % 360);
+        p.drawArc(r, startDeg * 16, 110 * 16);
+    } else if (d.isWaitingPlan) {
+        p.drawPixmap(4, 4, AiDialogTheme::icon(AiIcon::Edit, fg, 14).pixmap(14, 14));
+    } else if (d.isWaitingChoice) {
+        QFont f = p.font();
+        f.setPointSize(10);
+        f.setBold(true);
+        p.setFont(f);
+        p.setPen(fg);
+        p.drawText(QRectF(0, 0, kSz, kSz), Qt::AlignCenter, QStringLiteral("?"));
+    } else if (d.hasError) {
+        QPen pen(fg, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+        p.setPen(pen);
+        p.drawLine(QPointF(11.0, 6.0), QPointF(11.0, 12.2));
+        p.setBrush(fg);
+        p.setPen(Qt::NoPen);
+        p.drawEllipse(QPointF(11.0, 15.6), 1.15, 1.15);
+    } else if (d.hasUnread) {
+        p.setBrush(fg);
+        p.setPen(Qt::NoPen);
+        p.drawEllipse(QPointF(11.0, 11.0), 4.0, 4.0);
+    } else {
+        Q_UNUSED(hovered);
+        p.drawPixmap(4, 4, AiDialogTheme::icon(AiIcon::Check, fg, 14).pixmap(14, 14));
+    }
+    p.end();
+    return pm;
+}
 
 QString spinnerGlyphAt(int frame)
 {
@@ -148,9 +201,15 @@ public:
             return b;
         };
 
-        mStopBtn = makeActionBtn(QStringLiteral("■"), QObject::tr("Остановить выполнение в этой сессии"));
-        mRenameBtn = makeActionBtn(QStringLiteral("✎"), QObject::tr("Переименовать сессию"));
-        mDeleteBtn = makeActionBtn(QStringLiteral("×"), QObject::tr("Удалить сессию"));
+        mStopBtn = makeActionBtn(QString(), QObject::tr("Остановить выполнение в этой сессии"));
+        mRenameBtn = makeActionBtn(QString(), QObject::tr("Переименовать сессию"));
+        mDeleteBtn = makeActionBtn(QString(), QObject::tr("Удалить сессию"));
+        mStopBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        mRenameBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        mDeleteBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        mStopBtn->setIconSize(QSize(11, 11));
+        mRenameBtn->setIconSize(QSize(12, 12));
+        mDeleteBtn->setIconSize(QSize(11, 11));
 
         auto *btnRow = new QHBoxLayout();
         btnRow->setContentsMargins(0, 0, 0, 0);
@@ -213,10 +272,12 @@ public:
         updateVisuals(spinnerGlyph);
     }
 
-    void updateSpinnerGlyph(const QString &spinnerGlyph)
+    void updateSpinnerGlyph(const QString &spinnerGlyph, int spinnerFrame = 0)
     {
+        Q_UNUSED(spinnerGlyph);
         if (mData.isRunning && mStatusLabel) {
-            mStatusLabel->setText(spinnerGlyph);
+            const QColor fg = mDark ? QColor(QStringLiteral("#60a5fa")) : QColor(QStringLiteral("#2563eb"));
+            mStatusLabel->setPixmap(renderSessionStatusBadge(mData, mDark, mHovered, spinnerFrame, fg));
         }
     }
 
@@ -476,24 +537,30 @@ private:
                                      .arg(subColor));
     }
 
-    void updateVisuals(const QString &spinnerGlyph)
+    void updateVisuals(const QString &spinnerGlyph, int spinnerFrame = 0)
     {
-        QString statusGlyph;
-        if (mData.isRunning) statusGlyph = spinnerGlyph;
-        else if (mData.isWaitingPlan) statusGlyph = QStringLiteral("📝");
-        else if (mData.isWaitingChoice) statusGlyph = QStringLiteral("❓");
-        else if (mData.hasError) statusGlyph = QStringLiteral("⚠");
-        else if (mData.hasUnread) statusGlyph = QStringLiteral("●");
-        else statusGlyph = QStringLiteral("✓");
-
-        mStatusLabel->setText(statusGlyph);
+        Q_UNUSED(spinnerGlyph);
         mStopBtn->setVisible(mData.isRunning);
         mRenameBtn->setVisible(!mEditing);
 
         refreshTypographyAndColors();
+        const QColor fg = statusForegroundColor();
+        mStatusLabel->setText(QString());
+        mStatusLabel->setPixmap(renderSessionStatusBadge(mData, mDark, mHovered, spinnerFrame, fg));
         refreshTexts();
         applyRowStyle();
         update();
+    }
+
+    QColor statusForegroundColor() const
+    {
+        if (mData.isRunning) return mDark ? QColor(QStringLiteral("#60a5fa")) : QColor(QStringLiteral("#2563eb"));
+        if (mData.isWaitingPlan) return mDark ? QColor(QStringLiteral("#fbbf24")) : QColor(QStringLiteral("#b45309"));
+        if (mData.isWaitingChoice) return mDark ? QColor(QStringLiteral("#c084fc")) : QColor(QStringLiteral("#7c3aed"));
+        if (mData.hasError) return mDark ? QColor(QStringLiteral("#f87171")) : QColor(QStringLiteral("#dc2626"));
+        if (mData.hasUnread) return mDark ? QColor(QStringLiteral("#4ade80")) : QColor(QStringLiteral("#16a34a"));
+        if (mHovered || mData.isActiveSelected) return mDark ? QColor(QStringLiteral("#93c5fd")) : QColor(QStringLiteral("#2563eb"));
+        return mDark ? QColor(QStringLiteral("#64748b")) : QColor(QStringLiteral("#94a3b8"));
     }
 
     void applyRowStyle()
@@ -514,33 +581,42 @@ private:
             ? (mDark ? QStringLiteral("#fca5a5") : QStringLiteral("#dc2626"))
             : (mDark ? QStringLiteral("#64748b") : QStringLiteral("#94a3b8"));
 
+        const QColor renameFg = prominent
+            ? (mDark ? QColor(QStringLiteral("#dbeafe")) : QColor(QStringLiteral("#2563eb")))
+            : (mDark ? QColor(QStringLiteral("#64748b")) : QColor(QStringLiteral("#94a3b8")));
+        const QColor delFg = prominent
+            ? (mDark ? QColor(QStringLiteral("#fca5a5")) : QColor(QStringLiteral("#dc2626")))
+            : (mDark ? QColor(QStringLiteral("#64748b")) : QColor(QStringLiteral("#94a3b8")));
+        const QColor stopFg = mDark ? QColor(QStringLiteral("#fbbf24")) : QColor(QStringLiteral("#b45309"));
+
+        AiDialogTheme::applyIconToolButton(mRenameBtn, AiIcon::Edit, mDark, false, 22, 12, renameFg, QColor(QStringLiteral("#ffffff")));
+        AiDialogTheme::applyIconToolButton(mDeleteBtn, AiIcon::Close, mDark, true, 22, 11, delFg, QColor(QStringLiteral("#ffffff")));
+        AiDialogTheme::applyIconToolButton(mStopBtn, AiIcon::Stop, mDark, true, 22, 10, stopFg, QColor(QStringLiteral("#ffffff")));
+
         mRenameBtn->setStyleSheet(QStringLiteral(
-            "QToolButton { background-color: %1; border: %2; color: %3; border-radius: 5px; font-size: 9.5pt; padding: 0px; }"
-            "QToolButton:hover { background-color: %4; border: 1px solid %5; color: #ffffff; }"
-            "QToolButton:pressed { background-color: %6; border: 1px solid %5; color: #ffffff; padding-top: 1px; }")
+            "QToolButton { background-color: %1; border: %2; border-radius: 5px; padding: 0px; margin: 0px; }"
+            "QToolButton:hover { background-color: %3; border: 1px solid %4; }"
+            "QToolButton:pressed { background-color: %5; border: 1px solid %4; }")
             .arg(baseBg,
                  baseBorder,
-                 renameIconCol,
-                 mDark ? QStringLiteral("#2563eb") : QStringLiteral("#2563eb"),
+                 QStringLiteral("#2563eb"),
                  mDark ? QStringLiteral("#60a5fa") : QStringLiteral("#1d4ed8"),
                  mDark ? QStringLiteral("#1e40af") : QStringLiteral("#1e3a8a")));
 
         mDeleteBtn->setStyleSheet(QStringLiteral(
-            "QToolButton { background-color: %1; border: %2; color: %3; border-radius: 5px; font-size: 11pt; font-weight: bold; padding: 0px; }"
-            "QToolButton:hover { background-color: #dc2626; border: 1px solid %4; color: #ffffff; }"
-            "QToolButton:pressed { background-color: #991b1b; border: 1px solid %4; color: #ffffff; padding-top: 1px; }")
+            "QToolButton { background-color: %1; border: %2; border-radius: 5px; padding: 0px; margin: 0px; }"
+            "QToolButton:hover { background-color: #dc2626; border: 1px solid %3; }"
+            "QToolButton:pressed { background-color: #991b1b; border: 1px solid %3; }")
             .arg(baseBg,
                  baseBorder,
-                 delIconCol,
                  mDark ? QStringLiteral("#f87171") : QStringLiteral("#b91c1c")));
 
         mStopBtn->setStyleSheet(QStringLiteral(
-            "QToolButton { background-color: %1; border: 1px solid %2; color: %3; border-radius: 5px; font-size: 8.5pt; padding: 0px; }"
-            "QToolButton:hover { background-color: #dc2626; border: 1px solid %4; color: #ffffff; }"
-            "QToolButton:pressed { background-color: #991b1b; border: 1px solid %4; color: #ffffff; padding-top: 1px; }")
+            "QToolButton { background-color: %1; border: 1px solid %2; border-radius: 5px; padding: 0px; margin: 0px; }"
+            "QToolButton:hover { background-color: #dc2626; border: 1px solid %3; }"
+            "QToolButton:pressed { background-color: #991b1b; border: 1px solid %3; }")
             .arg(mDark ? QStringLiteral("#3b2308") : QStringLiteral("#fef3c7"),
                  mDark ? QStringLiteral("#d97706") : QStringLiteral("#f59e0b"),
-                 mDark ? QStringLiteral("#fbbf24") : QStringLiteral("#b45309"),
                  mDark ? QStringLiteral("#f87171") : QStringLiteral("#b91c1c")));
 
         if (mRenameEdit) {
@@ -601,10 +677,8 @@ AiSessionsSidebar::AiSessionsSidebar(QWidget *parent)
 
     mCloseBtn = new QToolButton(this);
     mCloseBtn->setObjectName(QStringLiteral("aiSidebarCloseBtn"));
-    mCloseBtn->setText(QStringLiteral("×"));
     mCloseBtn->setToolTip(tr("Свернуть список сессий"));
-    mCloseBtn->setCursor(Qt::PointingHandCursor);
-    mCloseBtn->setFixedSize(23, 23);
+    AiDialogTheme::applyIconToolButton(mCloseBtn, AiIcon::Close, mDark, true, 23, 11);
     connect(mCloseBtn, &QToolButton::clicked, this, &AiSessionsSidebar::closeSidebarRequested);
 
     hdrRow->addWidget(mHeaderTitle, 1);
@@ -649,9 +723,8 @@ AiSessionsSidebar::AiSessionsSidebar(QWidget *parent)
 
     mCleanupBtn = new QToolButton(this);
     mCleanupBtn->setObjectName(QStringLiteral("aiSidebarIconBtn"));
-    mCleanupBtn->setText(QStringLiteral("🧹"));
     mCleanupBtn->setToolTip(tr("Очистить старые завершённые сессии (старше 30 дней)"));
-    mCleanupBtn->setCursor(Qt::PointingHandCursor);
+    AiDialogTheme::applyIconToolButton(mCleanupBtn, AiIcon::Broom, mDark, false, 23, 12);
     mCleanupBtn->setFixedSize(23, 21);
 
     connect(mAllFilterBtn, &QPushButton::clicked, this, [this]() { setActiveOnlyFilter(false); });
@@ -948,7 +1021,7 @@ void AiSessionsSidebar::updateSpinnerTick()
     mSpinnerFrame = (mSpinnerFrame + 1) % 10;
     const QString glyph = spinnerGlyphAt(mSpinnerFrame);
     for (auto it = mRowWidgets.cbegin(); it != mRowWidgets.cend(); ++it) {
-        if (it.value()) it.value()->updateSpinnerGlyph(glyph);
+        if (it.value()) it.value()->updateSpinnerGlyph(glyph, mSpinnerFrame);
     }
 }
 
@@ -1030,5 +1103,10 @@ void AiSessionsSidebar::applyTheme()
             "QToolButton#aiSidebarCloseBtn:hover { background-color: #dc2626; border-color: #b91c1c; color: #ffffff; }"
             "QToolButton#aiSidebarCloseBtn:pressed { background-color: #991b1b; padding-top: 1px; }"));
         if (mHeaderTitle) mHeaderTitle->setStyleSheet(QStringLiteral("color: #0f172a; background: transparent;"));
+    }
+    if (mCloseBtn) AiDialogTheme::applyIconToolButton(mCloseBtn, AiIcon::Close, mDark, true, 23, 11);
+    if (mCleanupBtn) {
+        AiDialogTheme::applyIconToolButton(mCleanupBtn, AiIcon::Broom, mDark, false, 23, 12);
+        mCleanupBtn->setFixedSize(23, 21);
     }
 }

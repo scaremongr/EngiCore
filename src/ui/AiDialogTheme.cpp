@@ -19,6 +19,7 @@
 #include <QTabBar>
 #include <QTableWidget>
 #include <QTabWidget>
+#include <QToolButton>
 #include <QWidget>
 #include <cmath>
 #include <mutex>
@@ -362,6 +363,110 @@ void paintVectorGlyph(QPainter &p, AiIcon id, const QColor &col, qreal s)
         p.drawPath(fld);
         break;
     }
+    case AiIcon::Pause: {
+        p.setBrush(col);
+        p.setPen(Qt::NoPen);
+        p.drawRoundedRect(rect(0.24, 0.18, 0.19, 0.64), s * 0.05, s * 0.05);
+        p.drawRoundedRect(rect(0.57, 0.18, 0.19, 0.64), s * 0.05, s * 0.05);
+        break;
+    }
+    case AiIcon::Stop: {
+        p.setBrush(col);
+        p.setPen(Qt::NoPen);
+        p.drawRoundedRect(rect(0.22, 0.22, 0.56, 0.56), s * 0.09, s * 0.09);
+        break;
+    }
+    case AiIcon::Bolt: {
+        QPolygonF z;
+        z << pt(0.56, 0.10) << pt(0.20, 0.55) << pt(0.48, 0.55)
+          << pt(0.42, 0.90) << pt(0.80, 0.44) << pt(0.52, 0.44);
+        p.setBrush(col);
+        p.setPen(Qt::NoPen);
+        p.drawPolygon(z);
+        break;
+    }
+    case AiIcon::Pin: {
+        // Diagonal thumbtack
+        p.drawLine(pt(0.18, 0.82), pt(0.42, 0.58));
+        QPolygonF head;
+        head << pt(0.32, 0.48) << pt(0.52, 0.68) << pt(0.68, 0.46)
+             << pt(0.80, 0.36) << pt(0.64, 0.20) << pt(0.54, 0.32);
+        p.setBrush(col);
+        p.drawPolygon(head);
+        break;
+    }
+    case AiIcon::Broom: {
+        // Clean angled broom silhouette
+        p.drawLine(pt(0.76, 0.16), pt(0.50, 0.46));
+        QPainterPath br;
+        br.moveTo(pt(0.42, 0.40));
+        br.lineTo(pt(0.62, 0.56));
+        br.lineTo(pt(0.40, 0.86));
+        br.lineTo(pt(0.16, 0.68));
+        br.closeSubpath();
+        p.drawPath(br);
+        p.drawLine(pt(0.30, 0.58), pt(0.22, 0.72));
+        p.drawLine(pt(0.42, 0.66), pt(0.34, 0.80));
+        break;
+    }
+    case AiIcon::Undo: {
+        p.drawArc(rect(0.22, 0.30, 0.60, 0.52), -90 * 16, 180 * 16);
+        p.drawLine(pt(0.52, 0.30), pt(0.22, 0.30));
+        p.drawLine(pt(0.36, 0.15), pt(0.20, 0.30));
+        p.drawLine(pt(0.36, 0.45), pt(0.20, 0.30));
+        break;
+    }
+    case AiIcon::ExternalLink: {
+        QPainterPath box;
+        box.moveTo(pt(0.44, 0.20));
+        box.lineTo(pt(0.16, 0.20));
+        box.lineTo(pt(0.16, 0.84));
+        box.lineTo(pt(0.80, 0.84));
+        box.lineTo(pt(0.80, 0.56));
+        p.drawPath(box);
+        p.drawLine(pt(0.48, 0.52), pt(0.84, 0.16));
+        p.drawLine(pt(0.58, 0.16), pt(0.84, 0.16));
+        p.drawLine(pt(0.84, 0.16), pt(0.84, 0.42));
+        break;
+    }
+    case AiIcon::ChevronLeft: {
+        p.drawLine(pt(0.64, 0.20), pt(0.34, 0.50));
+        p.drawLine(pt(0.34, 0.50), pt(0.64, 0.80));
+        break;
+    }
+    case AiIcon::ChevronRight: {
+        p.drawLine(pt(0.36, 0.20), pt(0.66, 0.50));
+        p.drawLine(pt(0.66, 0.50), pt(0.36, 0.80));
+        break;
+    }
+    case AiIcon::Minus: {
+        p.drawLine(pt(0.22, 0.50), pt(0.78, 0.50));
+        break;
+    }
+    case AiIcon::Cube: {
+        QPolygonF outer;
+        outer << pt(0.50, 0.12) << pt(0.86, 0.31) << pt(0.86, 0.69)
+              << pt(0.50, 0.88) << pt(0.14, 0.69) << pt(0.14, 0.31);
+        p.drawPolygon(outer);
+        p.drawLine(pt(0.14, 0.31), pt(0.50, 0.50));
+        p.drawLine(pt(0.86, 0.31), pt(0.50, 0.50));
+        p.drawLine(pt(0.50, 0.50), pt(0.50, 0.88));
+        break;
+    }
+    case AiIcon::Columns: {
+        p.drawRoundedRect(rect(0.14, 0.18, 0.72, 0.64), s * 0.08, s * 0.08);
+        p.drawLine(pt(0.50, 0.18), pt(0.50, 0.82));
+        break;
+    }
+    case AiIcon::Diff: {
+        p.drawLine(pt(0.18, 0.34), pt(0.80, 0.34));
+        p.drawLine(pt(0.64, 0.19), pt(0.80, 0.34));
+        p.drawLine(pt(0.64, 0.49), pt(0.80, 0.34));
+        p.drawLine(pt(0.82, 0.66), pt(0.20, 0.66));
+        p.drawLine(pt(0.36, 0.51), pt(0.20, 0.66));
+        p.drawLine(pt(0.36, 0.81), pt(0.20, 0.66));
+        break;
+    }
     }
 }
 
@@ -537,6 +642,84 @@ QIcon AiDialogTheme::buttonIcon(AiIcon id, bool dark, bool primary, int logicalS
     return icon(id, col, logicalSize);
 }
 
+void AiDialogTheme::applyIconToolButton(QToolButton *btn,
+                                        AiIcon id,
+                                        bool dark,
+                                        bool dangerHover,
+                                        int boxSize,
+                                        int iconSize,
+                                        const QColor &normalOverride,
+                                        const QColor &hoverOverride)
+{
+    if (!btn) return;
+    btn->setText(QString());
+    btn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    btn->setFixedSize(boxSize, boxSize);
+    btn->setIconSize(QSize(iconSize, iconSize));
+    btn->setCursor(Qt::PointingHandCursor);
+    btn->setFocusPolicy(Qt::NoFocus);
+
+    const QColor normCol = normalOverride.isValid()
+        ? normalOverride
+        : (dangerHover
+               ? (dark ? QColor(QStringLiteral("#f87171")) : QColor(QStringLiteral("#dc2626")))
+               : (dark ? QColor(QStringLiteral("#cbd5e1")) : QColor(QStringLiteral("#475569"))));
+    const QColor hovCol = hoverOverride.isValid()
+        ? hoverOverride
+        : (dangerHover
+               ? QColor(QStringLiteral("#ffffff"))
+               : (dark ? QColor(QStringLiteral("#f8fafc")) : QColor(QStringLiteral("#0f172a"))));
+    const QColor disCol = dark ? QColor(QStringLiteral("#475569")) : QColor(QStringLiteral("#94a3b8"));
+
+    QIcon ic;
+    ic.addPixmap(renderIconPixmap(id, normCol, iconSize, 1.0), QIcon::Normal, QIcon::Off);
+    ic.addPixmap(renderIconPixmap(id, normCol, iconSize, 2.0), QIcon::Normal, QIcon::Off);
+    ic.addPixmap(renderIconPixmap(id, hovCol, iconSize, 1.0), QIcon::Active, QIcon::Off);
+    ic.addPixmap(renderIconPixmap(id, hovCol, iconSize, 2.0), QIcon::Active, QIcon::Off);
+    ic.addPixmap(renderIconPixmap(id, disCol, iconSize, 1.0), QIcon::Disabled, QIcon::Off);
+    ic.addPixmap(renderIconPixmap(id, disCol, iconSize, 2.0), QIcon::Disabled, QIcon::Off);
+    btn->setIcon(ic);
+}
+
+QToolButton *AiDialogTheme::makeIconToolButton(AiIcon id,
+                                               bool dark,
+                                               const QString &tooltip,
+                                               bool dangerHover,
+                                               int boxSize,
+                                               int iconSize,
+                                               QWidget *parent)
+{
+    auto *btn = new QToolButton(parent);
+    btn->setToolTip(tooltip);
+    btn->setAutoRaise(false);
+    applyIconToolButton(btn, id, dark, dangerHover, boxSize, iconSize);
+
+    if (dangerHover) {
+        btn->setStyleSheet(dark
+            ? QStringLiteral(
+                  "QToolButton { background-color: #1e293b; border: 1px solid #334155; border-radius: 5px; padding: 0px; margin: 0px; }"
+                  "QToolButton:hover { background-color: #dc2626; border-color: #ef4444; }"
+                  "QToolButton:pressed { background-color: #991b1b; }")
+            : QStringLiteral(
+                  "QToolButton { background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 5px; padding: 0px; margin: 0px; }"
+                  "QToolButton:hover { background-color: #dc2626; border-color: #b91c1c; }"
+                  "QToolButton:pressed { background-color: #991b1b; }"));
+    } else {
+        btn->setStyleSheet(dark
+            ? QStringLiteral(
+                  "QToolButton { background-color: #1e293b; border: 1px solid #334155; border-radius: 5px; padding: 0px; margin: 0px; }"
+                  "QToolButton:hover { background-color: #334155; border-color: #475569; }"
+                  "QToolButton:pressed { background-color: #475569; }"
+                  "QToolButton:disabled { background-color: #131c2e; border-color: #1e293b; }")
+            : QStringLiteral(
+                  "QToolButton { background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 5px; padding: 0px; margin: 0px; }"
+                  "QToolButton:hover { background-color: #e2e8f0; border-color: #94a3b8; }"
+                  "QToolButton:pressed { background-color: #cbd5e1; }"
+                  "QToolButton:disabled { background-color: #f1f5f9; border-color: #e2e8f0; }"));
+    }
+    return btn;
+}
+
 void AiDialogTheme::apply(QWidget *dialog, bool dark)
 {
     if (!dialog) return;
@@ -557,6 +740,8 @@ void AiDialogTheme::apply(QWidget *dialog, bool dark)
     qp.setColor(QPalette::Dark, pal.cardBorder);
     qp.setColor(QPalette::PlaceholderText, pal.textMuted);
     dialog->setPalette(qp);
+    dialog->setAutoFillBackground(true);
+    dialog->setAttribute(Qt::WA_StyledBackground, true);
 
     const QString btnBg = dark ? QStringLiteral("#1e293b") : QStringLiteral("#ffffff");
     const QString btnHover = dark ? QStringLiteral("#293548") : QStringLiteral("#f1f5f9");
@@ -579,15 +764,19 @@ void AiDialogTheme::apply(QWidget *dialog, bool dark)
     const QString chevronUpUrl = dark ? assets.chevronUpDark : assets.chevronUpLight;
 
     const QString qss = QStringLiteral(
-        "QDialog { background-color: %1; color: %2; }"
+        "QDialog, QWidget#aiIfc3dViewerWidget, QWidget#aiArtifactPreviewPane { background-color: %1; color: %2; }"
         "QWidget { color: %2; }"
         "QLabel { color: %2; background: transparent; border: none; }"
         "QTabWidget::pane { border: none; background: transparent; margin: 0px; padding: 0px; }"
+        "QTabBar { background: transparent; border: none; qproperty-drawBase: 0; }"
+        "QTabBar::tab { background-color: transparent; color: %9; border: none; border-bottom: 2px solid transparent; padding: 5px 10px; margin-right: 2px; font-weight: 500; font-size: 8.7pt; border-top-left-radius: 6px; border-top-right-radius: 6px; }"
+        "QTabBar::tab:hover:!selected { background-color: %11; color: %2; }"
+        "QTabBar::tab:selected { background-color: %16; color: %17; border-bottom: 2px solid %7; font-weight: 600; }"
         "QScrollArea { border: none; background: transparent; }"
         "QScrollArea > QWidget > QWidget { background: transparent; }"
         "QAbstractScrollArea::corner { background: transparent; border: none; }"
-        "QGroupBox { background-color: %3; border: 1px solid %4; border-radius: 8px; margin-top: 2px; padding: 25px 10px 9px 10px; color: %2; font-size: 9pt; }"
-        "QGroupBox::title { subcontrol-origin: padding; subcontrol-position: top left; left: 10px; top: 7px; padding: 0px; color: %2; font-weight: 600; font-size: 9pt; background: transparent; }"
+        "QGroupBox { background-color: %3; border: 1px solid %4; border-radius: 8px; margin-top: 2px; padding: 22px 9px 8px 9px; color: %2; font-size: 9pt; }"
+        "QGroupBox::title { subcontrol-origin: padding; subcontrol-position: top left; left: 10px; top: 6px; padding: 0px; color: %2; font-weight: 600; font-size: 8.8pt; background: transparent; }"
         "QGroupBox::indicator { width: 15px; height: 15px; border: 1px solid %14; border-radius: 4px; background-color: %5; margin-right: 4px; }"
         "QGroupBox::indicator:checked { background-color: %7; border: 1px solid %7; image: url(%26); }"
         "QFrame[aiRole=\"card\"] { background-color: %3; border: 1px solid %4; border-radius: 8px; }"
@@ -599,10 +788,11 @@ void AiDialogTheme::apply(QWidget *dialog, bool dark)
         "QListWidget#aiDialogSidebarNav::item { border-radius: 6px; padding: 8px 8px; margin-bottom: 2px; color: %10; font-size: 8.8pt; font-weight: 500; }"
         "QListWidget#aiDialogSidebarNav::item:hover:!selected { background-color: %15; color: %2; }"
         "QListWidget#aiDialogSidebarNav::item:selected { background-color: %16; color: %17; font-weight: 600; }"
-        "QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QDateTimeEdit, QPlainTextEdit { background-color: %5; color: %2; border: 1px solid %6; border-radius: 6px; padding: 4px 8px; selection-background-color: %7; selection-color: #ffffff; }"
+        "QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QDateTimeEdit, QPlainTextEdit, QTextEdit, QTextBrowser { background-color: %5; color: %2; border: 1px solid %6; border-radius: 6px; padding: 4px 8px; selection-background-color: %7; selection-color: #ffffff; }"
         "QComboBox { padding-right: 22px; }"
-        "QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QDateEdit:focus, QDateTimeEdit:focus, QPlainTextEdit:focus { border: 1px solid %7; }"
-        "QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QDateEdit:disabled, QDateTimeEdit:disabled, QPlainTextEdit:disabled, QLineEdit:read-only, QPlainTextEdit:read-only { background-color: %13; color: %9; border-color: %4; }"
+        "QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QDateEdit:focus, QDateTimeEdit:focus, QPlainTextEdit:focus, QTextEdit:focus { border: 1px solid %7; }"
+        "QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QDateEdit:disabled, QDateTimeEdit:disabled, QPlainTextEdit:disabled, QTextEdit:disabled, QLineEdit:read-only, QPlainTextEdit:read-only, QTextEdit:read-only { background-color: %13; color: %9; border-color: %4; }"
+        "QTextBrowser:read-only { background-color: %3; color: %2; border-color: %4; }"
         "QComboBox::drop-down, QDateEdit::drop-down, QDateTimeEdit::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 20px; border: none; background: transparent; }"
         "QComboBox::down-arrow, QDateEdit::down-arrow, QDateTimeEdit::down-arrow { image: url(%27); width: 10px; height: 10px; }"
         "QSpinBox, QDoubleSpinBox { padding-right: 18px; }"
@@ -611,7 +801,7 @@ void AiDialogTheme::apply(QWidget *dialog, bool dark)
         "QSpinBox::up-arrow, QDoubleSpinBox::up-arrow { image: url(%28); width: 9px; height: 9px; }"
         "QSpinBox::down-arrow, QDoubleSpinBox::down-arrow { image: url(%27); width: 9px; height: 9px; }"
         "QComboBox QAbstractItemView { background-color: %3; color: %2; border: 1px solid %4; selection-background-color: %7; selection-color: #ffffff; outline: none; padding: 2px; }"
-        "QPushButton { background-color: %18; color: %2; border: 1px solid %6; border-radius: 6px; padding: 5px 10px; font-weight: 500; }"
+        "QPushButton { background-color: %18; color: %2; border: 1px solid %6; border-radius: 6px; padding: 4px 9px; font-weight: 500; }"
         "QPushButton:hover { background-color: %11; border-color: %14; }"
         "QPushButton:pressed { background-color: %19; }"
         "QPushButton:disabled { background-color: %20; color: %21; border-color: %4; }"
@@ -619,6 +809,12 @@ void AiDialogTheme::apply(QWidget *dialog, bool dark)
         "QPushButton[aiRole=\"primary\"]:hover { background-color: %8; border-color: %8; }"
         "QPushButton[aiRole=\"primary\"]:disabled { background-color: %20; color: %21; border-color: %4; }"
         "QPushButton[aiRole=\"danger\"]:hover { background-color: %22; color: %23; border-color: %23; }"
+        "QPushButton[aiRole=\"segment\"]:checked { background-color: %16; color: %17; border-color: %7; font-weight: 600; }"
+        "QTreeWidget, QTreeView { background-color: %3; alternate-background-color: %12; color: %2; border: 1px solid %4; border-radius: 8px; outline: none; }"
+        "QTreeWidget::item, QTreeView::item { padding: 2px 4px; }"
+        "QTreeWidget::item:selected, QTreeView::item:selected { background-color: %16; color: %17; }"
+        "QProgressBar { background-color: %24; color: %2; border: 1px solid %4; border-radius: 5px; text-align: center; font-size: 8pt; }"
+        "QProgressBar::chunk { background-color: %7; border-radius: 4px; }"
         "QToolButton { background-color: %18; color: %2; border: 1px solid %6; border-radius: 6px; padding: 3px 5px; }"
         "QToolButton:hover { background-color: %11; }"
         "QToolButton:checked { background-color: %16; border-color: %7; color: %17; }"

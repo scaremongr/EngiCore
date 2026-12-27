@@ -254,17 +254,26 @@ bool persistSessionImpl(const QString &sessionId,
     AiFileBackedDpapiKeyStore keyStore(classifiedDir);
     AiClassifiedStorageManager mgr(classifiedDir, &keyStore);
     AiClassifiedSessionMetadata meta;
-    mgr.loadSessionMetadata(sessionId, meta);
+    const bool hadMeta = mgr.loadSessionMetadata(sessionId, meta);
+    const QString targetProjStr = QString::number(projectId > 0 ? projectId : payload.value("project_id").toInt(0));
+    const qint64 targetTtlMs = static_cast<qint64>(qMax(1, retentionDays)) * 24LL * 3600LL * 1000LL;
+    const bool metaUnchanged = hadMeta &&
+                               meta.sessionId == sessionId &&
+                               meta.projectId == targetProjStr &&
+                               meta.sensitivity == sensitivity &&
+                               meta.retentionTtlMs == targetTtlMs &&
+                               !meta.allowPlainFallback &&
+                               meta.createdAtUtcMs > 0;
     meta.sessionId = sessionId;
-    meta.projectId = QString::number(projectId > 0 ? projectId : payload.value("project_id").toInt(0));
+    meta.projectId = targetProjStr;
     meta.sensitivity = sensitivity;
     if (meta.createdAtUtcMs <= 0) {
         meta.createdAtUtcMs = QDateTime::currentMSecsSinceEpoch();
     }
-    meta.retentionTtlMs = static_cast<qint64>(qMax(1, retentionDays)) * 24LL * 3600LL * 1000LL;
+    meta.retentionTtlMs = targetTtlMs;
     meta.allowPlainFallback = false;
 
-    if (!mgr.createOrUpdateSession(meta)) {
+    if (!metaUnchanged && !mgr.createOrUpdateSession(meta)) {
         return false;
     }
     const AiStorageOpResult stRes = mgr.storeArtifact(

@@ -5914,6 +5914,7 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
 
             // 1. Try per-run single-pass replacement first (preserves fine-grained inline formatting!)
             bool anyMatchedInRuns = false;
+            QVector<bool> runModified(tNodes.size(), false);
             for (int k = 0; k < tNodes.size(); ++k) {
                 QDomElement t = tNodes[k];
                 const QString txt = t.text();
@@ -5922,6 +5923,7 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
                 if (hits > 0 && updated != txt) {
                     replacedCount += hits;
                     anyMatchedInRuns = true;
+                    runModified[k] = true;
                     t.setAttribute("xml:space", "preserve");
                     while (t.hasChildNodes()) t.removeChild(t.firstChild());
                     t.appendChild(dom.createTextNode(updated));
@@ -5971,6 +5973,7 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
 
                 if (!matches.isEmpty()) {
                     // Apply in reverse order so earlier offsets inside spans stay valid
+                    bool anyCrossRunApplied = false;
                     for (int mi = matches.size() - 1; mi >= 0; --mi) {
                         const SpanMatch &m = matches[mi];
                         int firstIdx = -1, lastIdx = -1;
@@ -5981,27 +5984,31 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
                             }
                         }
                         if (firstIdx < 0 || lastIdx < 0) continue;
+                        // Skip single-run matches (already handled by pass 1) and spans touching runs modified in pass 1
+                        if (firstIdx == lastIdx) continue;
+                        bool touchesModifiedRun = false;
+                        for (int si = firstIdx; si <= lastIdx; ++si) {
+                            if (runModified[si]) { touchesModifiedRun = true; break; }
+                        }
+                        if (touchesModifiedRun) continue;
 
                         const int prefixLen = m.start - spans[firstIdx].start;
                         const int suffixStart = m.end - spans[lastIdx].start;
-                        if (firstIdx == lastIdx) {
-                            spans[firstIdx].text = spans[firstIdx].text.left(prefixLen) +
-                                                   m.repl +
-                                                   spans[firstIdx].text.mid(suffixStart);
-                        } else {
-                            spans[firstIdx].text = spans[firstIdx].text.left(prefixLen) + m.repl;
-                            for (int si = firstIdx + 1; si < lastIdx; ++si) {
-                                spans[si].text.clear();
-                            }
-                            spans[lastIdx].text = spans[lastIdx].text.mid(suffixStart);
+                        spans[firstIdx].text = spans[firstIdx].text.left(prefixLen) + m.repl;
+                        for (int si = firstIdx + 1; si < lastIdx; ++si) {
+                            spans[si].text.clear();
                         }
+                        spans[lastIdx].text = spans[lastIdx].text.mid(suffixStart);
                         replacedCount++;
+                        anyCrossRunApplied = true;
                     }
 
-                    for (TSpan &sp : spans) {
-                        sp.el.setAttribute("xml:space", "preserve");
-                        while (sp.el.hasChildNodes()) sp.el.removeChild(sp.el.firstChild());
-                        if (!sp.text.isEmpty()) sp.el.appendChild(dom.createTextNode(sp.text));
+                    if (anyCrossRunApplied) {
+                        for (TSpan &sp : spans) {
+                            sp.el.setAttribute("xml:space", "preserve");
+                            while (sp.el.hasChildNodes()) sp.el.removeChild(sp.el.firstChild());
+                            if (!sp.text.isEmpty()) sp.el.appendChild(dom.createTextNode(sp.text));
+                        }
                     }
                 }
             }

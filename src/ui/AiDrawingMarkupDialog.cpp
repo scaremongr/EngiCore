@@ -1,4 +1,5 @@
 #include "AiDrawingMarkupDialog.h"
+#include "AiDialogTheme.h"
 #include "AiDrawingMarkupCanvas.h"
 #include "AiDwgEngine.h"
 
@@ -316,7 +317,9 @@ void AiDrawingMarkupDialog::setupUi()
     row1->addWidget(mPinDiffZonesBtn);
 
     mClearDiffBtn = new QToolButton(this);
-    mClearDiffBtn->setText(tr("✕ Diff"));
+    mClearDiffBtn->setText(tr("Diff"));
+    mClearDiffBtn->setIcon(AiDialogTheme::icon(AiIcon::Close, mDarkTheme ? QColor(QStringLiteral("#fca5a5")) : QColor(QStringLiteral("#dc2626")), 11));
+    mClearDiffBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     mClearDiffBtn->setVisible(false);
     mClearDiffBtn->setToolTip(tr("Скрыть наложение Diff"));
     connect(mClearDiffBtn, &QToolButton::clicked, this, &AiDrawingMarkupDialog::onClearDiffClicked);
@@ -554,7 +557,8 @@ void AiDrawingMarkupDialog::setupUi()
     mInspectorTitleLabel->setFont(itf);
     inspHead->addWidget(mInspectorTitleLabel, 1);
 
-    mDeleteAnnBtn = new QPushButton(tr("✕ Удалить"), mInspectorPanel);
+    mDeleteAnnBtn = new QPushButton(tr("Удалить"), mInspectorPanel);
+    mDeleteAnnBtn->setIcon(AiDialogTheme::icon(AiIcon::Close, mDarkTheme ? QColor(QStringLiteral("#fca5a5")) : QColor(QStringLiteral("#dc2626")), 11));
     mDeleteAnnBtn->setToolTip(tr("Удалить выбранную пометку (Del)"));
     connect(mDeleteAnnBtn, &QPushButton::clicked, this, &AiDrawingMarkupDialog::onDeleteSelectedAnnotation);
     inspHead->addWidget(mDeleteAnnBtn);

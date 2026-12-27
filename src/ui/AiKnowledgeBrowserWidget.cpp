@@ -1,4 +1,5 @@
 #include "AiKnowledgeBrowserWidget.h"
+#include "AiDialogTheme.h"
 #include "AiHostBridge.h"
 #include "AiSessionStore.h"
 
@@ -36,24 +37,30 @@ QString AiKnowledgeBrowserWidget::dbPath() const
 
 void AiKnowledgeBrowserWidget::buildUi()
 {
+    const bool dark = AiDialogTheme::isDark(this);
+    AiDialogTheme::apply(this, dark);
+    const AiDialogPalette pal = AiDialogTheme::palette(dark);
+
     auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(10, 10, 10, 10);
-    root->setSpacing(8);
+    root->setContentsMargins(8, 8, 8, 8);
+    root->setSpacing(6);
 
     // 1. Classified local storage status & maintenance strip (SEC04)
     auto *storageFrame = new QFrame(this);
-    storageFrame->setFrameShape(QFrame::StyledPanel);
+    storageFrame->setProperty("aiRole", QStringLiteral("card"));
     auto *storageLay = new QHBoxLayout(storageFrame);
-    storageLay->setContentsMargins(8, 6, 8, 6);
+    storageLay->setContentsMargins(10, 6, 8, 6);
     storageLay->setSpacing(8);
 
     mStorageStatusLabel = new QLabel(storageFrame);
     mStorageStatusLabel->setWordWrap(true);
-    auto *migrateBtn = new QPushButton(tr("🔄 Миграция старых сессий"), storageFrame);
+    auto *migrateBtn = new QPushButton(tr("Миграция сессий"), storageFrame);
+    migrateBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Refresh, dark, false, 12));
     migrateBtn->setCursor(Qt::PointingHandCursor);
     connect(migrateBtn, &QPushButton::clicked, this, &AiKnowledgeBrowserWidget::onMigrateSessionsClicked);
 
-    auto *purgeBtn = new QPushButton(tr("🧹 Очистить просроченные (TTL)"), storageFrame);
+    auto *purgeBtn = new QPushButton(tr("Очистить просроч."), storageFrame);
+    purgeBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Broom, dark, false, 12));
     purgeBtn->setCursor(Qt::PointingHandCursor);
     connect(purgeBtn, &QPushButton::clicked, this, &AiKnowledgeBrowserWidget::onPurgeExpiredClicked);
 
@@ -80,12 +87,15 @@ void AiKnowledgeBrowserWidget::buildUi()
     connect(mSearchEdit, &QLineEdit::returnPressed, this, &AiKnowledgeBrowserWidget::refreshNow);
     searchRow->addWidget(mSearchEdit, 1);
 
-    auto *findBtn = new QPushButton(tr("🔍 Найти (FTS5)"), this);
+    auto *findBtn = new QPushButton(tr("Найти"), this);
+    findBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Search, dark, true, 12));
+    findBtn->setProperty("aiRole", QStringLiteral("primary"));
     findBtn->setCursor(Qt::PointingHandCursor);
     connect(findBtn, &QPushButton::clicked, this, &AiKnowledgeBrowserWidget::refreshNow);
     searchRow->addWidget(findBtn);
 
-    auto *addBtn = new QPushButton(tr("➕ Добавить / обновить"), this);
+    auto *addBtn = new QPushButton(tr("Добавить"), this);
+    addBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Plus, dark, false, 12));
     addBtn->setCursor(Qt::PointingHandCursor);
     connect(addBtn, &QPushButton::clicked, this, &AiKnowledgeBrowserWidget::onAddEntryClicked);
     searchRow->addWidget(addBtn);
@@ -93,7 +103,7 @@ void AiKnowledgeBrowserWidget::buildUi()
     root->addLayout(searchRow);
 
     mStatsLabel = new QLabel(this);
-    mStatsLabel->setStyleSheet(QStringLiteral("font-size: 8.5pt; color: #64748b;"));
+    mStatsLabel->setStyleSheet(QStringLiteral("font-size: 8.2pt; color: %1;").arg(pal.textMuted.name()));
     root->addWidget(mStatsLabel);
 
     // 3. Split View: Left = active search hits; Right = version history + preview + rollback
@@ -104,15 +114,13 @@ void AiKnowledgeBrowserWidget::buildUi()
     mHitsTable->setHorizontalHeaderLabels({
         tr("ID записи"), tr("Заголовок"), tr("Марки"), tr("Версия"), tr("Режим / Скор")
     });
-    mHitsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    AiDialogTheme::styleDataTable(mHitsTable, 26);
     mHitsTable->setSelectionMode(QAbstractItemView::SingleSelection);
-    mHitsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    mHitsTable->horizontalHeader()->setStretchLastSection(true);
     mHitsTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
     mHitsTable->setColumnWidth(0, 74);
-    mHitsTable->setColumnWidth(1, 180);
-    mHitsTable->setColumnWidth(2, 70);
+    mHitsTable->setColumnWidth(2, 64);
     mHitsTable->setColumnWidth(3, 56);
+    mHitsTable->setColumnWidth(4, 96);
     mHitsTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     connect(mHitsTable->selectionModel(), &QItemSelectionModel::currentRowChanged,
             this, [this](const QModelIndex &, const QModelIndex &) { onHitRowChanged(); });
@@ -126,7 +134,8 @@ void AiKnowledgeBrowserWidget::buildUi()
     auto *histHdr = new QHBoxLayout();
     auto *histTitle = new QLabel(tr("История версий записи:"), rightPane);
     histTitle->setStyleSheet(QStringLiteral("font-weight: 600;"));
-    mRollbackBtn = new QPushButton(tr("⏪ Откатить к выбранной версии"), rightPane);
+    mRollbackBtn = new QPushButton(tr("Откатить версию"), rightPane);
+    mRollbackBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Undo, dark, false, 12));
     mRollbackBtn->setCursor(Qt::PointingHandCursor);
     mRollbackBtn->setEnabled(false);
     connect(mRollbackBtn, &QPushButton::clicked, this, &AiKnowledgeBrowserWidget::onRollbackClicked);
@@ -138,11 +147,16 @@ void AiKnowledgeBrowserWidget::buildUi()
     mHistoryTable->setHorizontalHeaderLabels({
         tr("Версия"), tr("Статус"), tr("Обновлено"), tr("Источник")
     });
-    mHistoryTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    AiDialogTheme::styleDataTable(mHistoryTable, 25);
     mHistoryTable->setSelectionMode(QAbstractItemView::SingleSelection);
-    mHistoryTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    mHistoryTable->setMaximumHeight(165);
-    mHistoryTable->horizontalHeader()->setStretchLastSection(true);
+    mHistoryTable->setMaximumHeight(160);
+    mHistoryTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
+    mHistoryTable->setColumnWidth(0, 56);
+    mHistoryTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
+    mHistoryTable->setColumnWidth(1, 88);
+    mHistoryTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Interactive);
+    mHistoryTable->setColumnWidth(2, 108);
+    mHistoryTable->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
     connect(mHistoryTable->selectionModel(), &QItemSelectionModel::currentRowChanged,
             this, [this](const QModelIndex &, const QModelIndex &) { onHistoryRowChanged(); });
     rightLay->addWidget(mHistoryTable);
@@ -185,10 +199,18 @@ void AiKnowledgeBrowserWidget::refreshStorageBanner()
         return;
     }
     const QJsonObject sum = AiSessionStore::classifiedStorageSummary();
+    QString backendLbl = sum.value(QStringLiteral("backend")).toString();
+    if (backendLbl == QLatin1String("windows_dpapi_file")) backendLbl = tr("Windows DPAPI (шифр.)");
+    else if (backendLbl == QLatin1String("protected_file_store")) backendLbl = tr("Защищённое хранилище");
+    QString sensLbl = sum.value(QStringLiteral("sensitivity")).toString();
+    if (sensLbl == QLatin1String("confidential")) sensLbl = tr("конфиденциальный");
+    else if (sensLbl == QLatin1String("restricted")) sensLbl = tr("ограниченный");
+    else if (sensLbl == QLatin1String("internal")) sensLbl = tr("внутренний");
+    else if (sensLbl == QLatin1String("public")) sensLbl = tr("публичный");
+
     mStorageStatusLabel->setText(
-        tr("🔐 Локальное хранилище сессий: %1 · Класс: %2 · Хранение (TTL): %3 дн. · Шифрованных сессий: %4 · Старых JSON: %5")
-            .arg(sum.value(QStringLiteral("backend")).toString(),
-                 sum.value(QStringLiteral("sensitivity")).toString())
+        tr("Локальное хранилище сессий: <b>%1</b> · Класс: %2 · Хранение: %3 дн. · Шифр.: %4 · Старых JSON: %5")
+            .arg(backendLbl, sensLbl)
             .arg(sum.value(QStringLiteral("retention_days")).toInt(30))
             .arg(sum.value(QStringLiteral("classified_sessions")).toInt(0))
             .arg(sum.value(QStringLiteral("legacy_unmigrated")).toInt(0)));

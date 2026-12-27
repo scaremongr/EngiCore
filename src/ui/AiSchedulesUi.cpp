@@ -91,32 +91,13 @@ public:
             topRow->addWidget(projBadge, 0, Qt::AlignVCenter);
         }
 
-        auto makeBtn = [this, dark](const QString &glyph, const QString &tip, bool danger = false) -> QToolButton * {
-            auto *b = new QToolButton(this);
-            b->setText(glyph);
-            b->setToolTip(tip);
-            b->setCursor(Qt::PointingHandCursor);
-            b->setFixedSize(22, 22);
-            b->setFocusPolicy(Qt::NoFocus);
-            if (danger) {
-                b->setStyleSheet(dark
-                    ? QStringLiteral("QToolButton { border: 1px solid #30363d; border-radius: 4px; background: #21262d; color: #f87171; font-weight: bold; } "
-                                     "QToolButton:hover { background: #7f1d1d; border-color: #ef4444; color: #ffffff; }")
-                    : QStringLiteral("QToolButton { border: 1px solid #e2e8f0; border-radius: 4px; background: #ffffff; color: #dc2626; font-weight: bold; } "
-                                     "QToolButton:hover { background: #fee2e2; border-color: #ef4444; color: #991b1b; }"));
-            } else {
-                b->setStyleSheet(dark
-                    ? QStringLiteral("QToolButton { border: 1px solid #30363d; border-radius: 4px; background: #21262d; color: #cbd5e1; } "
-                                     "QToolButton:hover { background: #30363d; border-color: #4b5563; color: #ffffff; }")
-                    : QStringLiteral("QToolButton { border: 1px solid #cbd5e1; border-radius: 4px; background: #ffffff; color: #334155; } "
-                                     "QToolButton:hover { background: #e2e8f0; border-color: #94a3b8; color: #0f172a; }"));
-            }
-            return b;
+        auto makeBtn = [this, dark](AiIcon ic, const QString &tip, bool danger = false) -> QToolButton * {
+            return AiDialogTheme::makeIconToolButton(ic, dark, tip, danger, 22, 12, this);
         };
 
-        auto *toggleBtn = makeBtn(task.enabled ? QStringLiteral("⏸") : QStringLiteral("▶"),
+        auto *toggleBtn = makeBtn(task.enabled ? AiIcon::Pause : AiIcon::Play,
                                   task.enabled ? QObject::tr("Поставить расписание на паузу") : QObject::tr("Включить расписание"));
-        auto *runBtn = makeBtn(QStringLiteral("⚡"), QObject::tr("Запустить задачу прямо сейчас"));
+        auto *runBtn = makeBtn(AiIcon::Bolt, QObject::tr("Запустить задачу прямо сейчас"));
         if (task.lastStatus == QLatin1String("running")) {
             runBtn->setEnabled(false);
             runBtn->setToolTip(QObject::tr("Задача уже выполняется"));
@@ -126,15 +107,15 @@ public:
         topRow->addWidget(runBtn);
 
         if (!task.lastSessionId.isEmpty()) {
-            auto *openBtn = makeBtn(QStringLiteral("💬"), QObject::tr("Открыть диалог последнего запуска"));
+            auto *openBtn = makeBtn(AiIcon::ChatAgent, QObject::tr("Открыть диалог последнего запуска"));
             QObject::connect(openBtn, &QToolButton::clicked, this, [this]() {
                 if (onOpenSession) onOpenSession(mTask.lastSessionId);
             });
             topRow->addWidget(openBtn);
         }
 
-        auto *editBtn = makeBtn(QStringLiteral("✎"), QObject::tr("Редактировать расписание"));
-        auto *delBtn = makeBtn(QStringLiteral("×"), QObject::tr("Удалить расписание"), true);
+        auto *editBtn = makeBtn(AiIcon::Edit, QObject::tr("Редактировать расписание"));
+        auto *delBtn = makeBtn(AiIcon::Close, QObject::tr("Удалить расписание"), true);
         delBtn->setObjectName(QStringLiteral("aiSchedCardDeleteBtn"));
         topRow->addWidget(editBtn);
         topRow->addWidget(delBtn);
@@ -595,10 +576,8 @@ AiSchedulesPanel::AiSchedulesPanel(QWidget *parent)
 
     mCloseBtn = new QToolButton(this);
     mCloseBtn->setObjectName(QStringLiteral("aiSchedCloseBtn"));
-    mCloseBtn->setText(QStringLiteral("×"));
     mCloseBtn->setToolTip(tr("Закрыть"));
-    mCloseBtn->setCursor(Qt::PointingHandCursor);
-    mCloseBtn->setFixedSize(24, 24);
+    AiDialogTheme::applyIconToolButton(mCloseBtn, AiIcon::Close, mDark, true, 24, 11);
     connect(mCloseBtn, &QToolButton::clicked, this, &AiSchedulesPanel::closeRequested);
     hdr->addWidget(mCloseBtn, 0);
 
@@ -681,7 +660,13 @@ void AiSchedulesPanel::setWaitingCheckpoints(const QList<AiRunCheckpoint> &check
         CheckpointEntry e;
         e.runId = cp.runId;
         e.sessionId = cp.sessionId;
-        e.stateLabel = AiAgentRunner::stateToString(cp.state);
+        const QString rawState = AiAgentRunner::stateToString(cp.state);
+        if (rawState == QLatin1String("waiting_approval")) e.stateLabel = tr("ожидает подтверждения");
+        else if (rawState == QLatin1String("waiting_user")) e.stateLabel = tr("ожидает ответа");
+        else if (rawState == QLatin1String("paused")) e.stateLabel = tr("приостановлен");
+        else if (rawState == QLatin1String("running")) e.stateLabel = tr("выполняется");
+        else if (rawState == QLatin1String("interrupted")) e.stateLabel = tr("прерван");
+        else e.stateLabel = rawState;
         e.readOnlyUnknown = cp.readOnlyUnknownVersion;
         if (cp.readOnlyUnknownVersion) {
             e.summary = tr("Схема v%1 (только чтение)").arg(cp.checkpointVersion);
@@ -737,6 +722,7 @@ void AiSchedulesPanel::applyTheme()
         if (mCheckpointsHeader) mCheckpointsHeader->setStyleSheet(QStringLiteral("color: #0f172a; font-weight: 600; font-size: 8.5pt; padding-top: 4px; background: transparent;"));
         if (mEmptyLabel) mEmptyLabel->setStyleSheet(QStringLiteral("color: #64748b; font-size: 8.5pt; background: transparent;"));
     }
+    if (mCloseBtn) AiDialogTheme::applyIconToolButton(mCloseBtn, AiIcon::Close, mDark, true, 24, 11);
 }
 
 void AiSchedulesPanel::rebuildList()
@@ -786,7 +772,7 @@ void AiSchedulesPanel::rebuildCheckpointsList()
     if (!has) return;
 
     mCheckpointsHeader->setText(
-        tr("⏸ Ожидающие контрольные точки: %1").arg(mCheckpoints.size()));
+        tr("Ожидающие контрольные точки: %1").arg(mCheckpoints.size()));
 
     for (const CheckpointEntry &e : mCheckpoints) {
         auto *item = new QListWidgetItem(mCheckpointsList);
@@ -814,8 +800,9 @@ void AiSchedulesPanel::rebuildCheckpointsList()
         rowLay->addWidget(lbl, 1);
 
         auto *resumeBtn = new QPushButton(
-            e.readOnlyUnknown ? tr("🔒 Только чтение") : tr("▶ Возобновить"),
+            e.readOnlyUnknown ? tr("Только чтение") : tr("Возобновить"),
             rowW);
+        resumeBtn->setIcon(AiDialogTheme::buttonIcon(e.readOnlyUnknown ? AiIcon::Lock : AiIcon::Play, mDark, false, 11));
         resumeBtn->setCursor(Qt::PointingHandCursor);
         resumeBtn->setFixedHeight(24);
         resumeBtn->setEnabled(!e.readOnlyUnknown);
@@ -1025,10 +1012,8 @@ AiScheduleBannerWidget::AiScheduleBannerWidget(QWidget *parent)
 
     mQuickDeleteBtn = new QToolButton(this);
     mQuickDeleteBtn->setObjectName(QStringLiteral("aiScheduleBannerDelBtn"));
-    mQuickDeleteBtn->setText(QStringLiteral("×"));
     mQuickDeleteBtn->setToolTip(tr("Удалить это расписание"));
-    mQuickDeleteBtn->setCursor(Qt::PointingHandCursor);
-    mQuickDeleteBtn->setFixedSize(20, 20);
+    AiDialogTheme::applyIconToolButton(mQuickDeleteBtn, AiIcon::Close, mDark, true, 20, 10);
     connect(mQuickDeleteBtn, &QToolButton::clicked, this, [this]() {
         if (!mNearestId.isEmpty()) {
             emit quickDeleteScheduleRequested(mNearestId);
@@ -1038,10 +1023,8 @@ AiScheduleBannerWidget::AiScheduleBannerWidget(QWidget *parent)
 
     mDismissBtn = new QToolButton(this);
     mDismissBtn->setObjectName(QStringLiteral("aiScheduleBannerDismissBtn"));
-    mDismissBtn->setText(QStringLiteral("×"));
     mDismissBtn->setToolTip(tr("Скрыть уведомление"));
-    mDismissBtn->setCursor(Qt::PointingHandCursor);
-    mDismissBtn->setFixedSize(20, 20);
+    AiDialogTheme::applyIconToolButton(mDismissBtn, AiIcon::Close, mDark, false, 20, 10);
     connect(mDismissBtn, &QToolButton::clicked, this, &AiScheduleBannerWidget::clearAlert);
     lay->addWidget(mDismissBtn, 0);
 

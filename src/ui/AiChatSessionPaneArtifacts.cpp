@@ -421,9 +421,7 @@ void AiChatSessionPane::updateAttachmentsBar()
 
         auto *closeBtn = new QToolButton(chip);
         closeBtn->setObjectName(QStringLiteral("aiAttachChipClose"));
-        closeBtn->setText(QStringLiteral("×"));
-        closeBtn->setCursor(Qt::PointingHandCursor);
-        closeBtn->setFixedSize(17, 17);
+        AiDialogTheme::applyIconToolButton(closeBtn, AiIcon::Close, isDarkTheme(), true, 17, 9);
         closeBtn->setToolTip(tr("Открепить"));
         connect(closeBtn, &QToolButton::clicked, this, [onDetach]() {
             if (onDetach) onDetach();

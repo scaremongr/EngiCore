@@ -10,6 +10,7 @@
 #include <QJsonDocument>
 #include <QMessageAuthenticationCode>
 #include <QRandomGenerator>
+#include <cstring>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -48,21 +49,77 @@ QString sanitizeToken(const QString &raw)
 
 QByteArray xorKeystream(const QByteArray &key, const QByteArray &nonce, const QByteArray &input)
 {
+    // RFC 2104 HMAC-SHA256 CTR keystream with precomputed ipad/opad and reused hash contexts
+    // (100% byte-for-byte identical to QMessageAuthenticationCode::hash(nonce||ctr, key, Sha256),
+    // without allocating thousands of heap objects per 32-byte block on large chat sessions).
+    constexpr int kBlockSize = 64;
+    QByteArray k = key;
+    if (k.size() > kBlockSize) {
+        k = QCryptographicHash::hash(k, QCryptographicHash::Sha256);
+    }
+    if (k.size() < kBlockSize) {
+        k.append(QByteArray(kBlockSize - k.size(), '\0'));
+    }
+    QByteArray ipad(kBlockSize, Qt::Uninitialized);
+    QByteArray opad(kBlockSize, Qt::Uninitialized);
+    const char *kData = k.constData();
+    char *iData = ipad.data();
+    char *oData = opad.data();
+    for (int i = 0; i < kBlockSize; ++i) {
+        iData[i] = static_cast<char>(kData[i] ^ 0x36);
+        oData[i] = static_cast<char>(kData[i] ^ 0x5c);
+    }
+
     QByteArray out(input.size(), Qt::Uninitialized);
+    QByteArray blockIn(nonce.size() + int(sizeof(quint32)), Qt::Uninitialized);
+    if (!nonce.isEmpty()) {
+        std::memcpy(blockIn.data(), nonce.constData(), static_cast<size_t>(nonce.size()));
+    }
+    char *ctrPtr = blockIn.data() + nonce.size();
+
+    QCryptographicHash inner(QCryptographicHash::Sha256);
+    QCryptographicHash outer(QCryptographicHash::Sha256);
+    const char *inPtr = input.constData();
+    char *outPtr = out.data();
     int offset = 0;
     quint32 counter = 0;
     while (offset < input.size()) {
-        QByteArray blockIn = nonce;
-        blockIn.append(reinterpret_cast<const char *>(&counter), sizeof(counter));
-        const QByteArray ks = QMessageAuthenticationCode::hash(blockIn, key, QCryptographicHash::Sha256);
+        std::memcpy(ctrPtr, &counter, sizeof(counter));
+        inner.reset();
+        inner.addData(ipad);
+        inner.addData(blockIn);
+        const QByteArray ih = inner.result();
+        outer.reset();
+        outer.addData(opad);
+        outer.addData(ih);
+        const QByteArray ks = outer.result();
         const int take = qMin(ks.size(), input.size() - offset);
+        const char *ksPtr = ks.constData();
         for (int i = 0; i < take; ++i) {
-            out[offset + i] = static_cast<char>(input.at(offset + i) ^ ks.at(i));
+            outPtr[offset + i] = static_cast<char>(inPtr[offset + i] ^ ksPtr[i]);
         }
         offset += take;
         ++counter;
     }
     return out;
+}
+
+QJsonObject buildEncryptedEnvelope(const QByteArray &key, const QByteArray &plain)
+{
+    const QByteArray nonce = randomBytes(16);
+    const QByteArray cipher = xorKeystream(key, nonce, plain);
+    QByteArray macInput;
+    macInput.reserve(nonce.size() + cipher.size());
+    macInput.append(nonce);
+    macInput.append(cipher);
+    const QByteArray mac = QMessageAuthenticationCode::hash(macInput, key, QCryptographicHash::Sha256);
+
+    QJsonObject envelope;
+    envelope.insert(QStringLiteral("alg"), QStringLiteral("hmac_sha256_ctr_v1"));
+    envelope.insert(QStringLiteral("nonce"), QString::fromLatin1(nonce.toBase64()));
+    envelope.insert(QStringLiteral("cipher"), QString::fromLatin1(cipher.toBase64()));
+    envelope.insert(QStringLiteral("mac"), QString::fromLatin1(mac.toHex()));
+    return envelope;
 }
 
 } // namespace
@@ -290,16 +347,7 @@ bool AiClassifiedStorageManager::ensureSessionKey(const QString &sessionId, QByt
 
 QByteArray AiClassifiedStorageManager::encryptAndMac(const QByteArray &key, const QByteArray &plain) const
 {
-    const QByteArray nonce = randomBytes(16);
-    const QByteArray cipher = xorKeystream(key, nonce, plain);
-    const QByteArray mac = QMessageAuthenticationCode::hash(nonce + cipher, key, QCryptographicHash::Sha256);
-
-    QJsonObject envelope;
-    envelope.insert(QStringLiteral("alg"), QStringLiteral("hmac_sha256_ctr_v1"));
-    envelope.insert(QStringLiteral("nonce"), QString::fromLatin1(nonce.toBase64()));
-    envelope.insert(QStringLiteral("cipher"), QString::fromLatin1(cipher.toBase64()));
-    envelope.insert(QStringLiteral("mac"), QString::fromLatin1(mac.toHex()));
-    return QJsonDocument(envelope).toJson(QJsonDocument::Compact);
+    return QJsonDocument(buildEncryptedEnvelope(key, plain)).toJson(QJsonDocument::Compact);
 }
 
 bool AiClassifiedStorageManager::verifyAndDecrypt(const QByteArray &key,
@@ -352,7 +400,7 @@ bool AiClassifiedStorageManager::createOrUpdateSession(const AiClassifiedSession
         }
         return false;
     }
-    f.write(QJsonDocument(normalized.toJson()).toJson(QJsonDocument::Indented));
+    f.write(QJsonDocument(normalized.toJson()).toJson(QJsonDocument::Compact));
     return true;
 }
 
@@ -426,14 +474,14 @@ AiStorageOpResult AiClassifiedStorageManager::storeArtifact(const QString &sessi
             res.reason = QStringLiteral("Protected storage unavailable for Confidential/Restricted session; plaintext fallback is forbidden.");
             return res;
         }
-        const QByteArray encryptedBlob = encryptAndMac(key, payload);
+        const QJsonObject encryptedEnv = buildEncryptedEnvelope(key, payload);
         QJsonObject wrapper;
         wrapper.insert(QStringLiteral("artifact_class"), artifactClassToString(artifactClass));
         wrapper.insert(QStringLiteral("sensitivity"), sensitivityToString(meta.sensitivity));
         wrapper.insert(QStringLiteral("stored_at_utc_ms"), ts);
         wrapper.insert(QStringLiteral("ttl_ms"), meta.retentionTtlMs);
         wrapper.insert(QStringLiteral("encrypted"), true);
-        wrapper.insert(QStringLiteral("blob"), QJsonDocument::fromJson(encryptedBlob).object());
+        wrapper.insert(QStringLiteral("blob"), encryptedEnv);
         diskBytes = QJsonDocument(wrapper).toJson(QJsonDocument::Compact);
     } else {
         QJsonObject wrapper;

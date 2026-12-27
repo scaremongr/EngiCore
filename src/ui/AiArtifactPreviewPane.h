@@ -1,6 +1,7 @@
 #ifndef AIARTIFACTPREVIEWPANE_H
 #define AIARTIFACTPREVIEWPANE_H
 
+#include "AiCoreUi_global.h"
 #include "AiDrawingMarkupModel.h"
 
 #include <QHash>
@@ -29,7 +30,7 @@ class QThread;
 class PreviewCanvas;
 
 /// Result of a "🎯 region for AI" selection on a DWG sheet or PDF page.
-struct AiPreviewRegion
+struct AICOREUI_EXPORT AiPreviewRegion
 {
     bool ok = false;
     QString error;
@@ -41,7 +42,7 @@ struct AiPreviewRegion
 /// Follows files produced by the agent, reloads them after each edit (250 ms debounce), and lets the
 /// user point the agent at an exact drawing / PDF region. All heavy loading runs on worker threads;
 /// results of superseded requests are dropped by generation number.
-class AiArtifactPreviewPane : public QWidget
+class AICOREUI_EXPORT AiArtifactPreviewPane : public QWidget
 {
     Q_OBJECT
 public:

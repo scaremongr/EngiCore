@@ -1,4 +1,5 @@
 #include "AiChangeRegisterWidget.h"
+#include "AiDialogTheme.h"
 #include "AiCadOfficeEngine.h"
 #include "AiChangeRegisterService.h"
 #include "AiExcelProEngine.h"
@@ -44,49 +45,8 @@ AiChangeRegisterWidget::~AiChangeRegisterWidget()
 
 void AiChangeRegisterWidget::buildUi()
 {
-    const bool dark = (AiHostRegistry::host() && AiHostRegistry::host()->themeOverride() == 2) ||
-                      ((!AiHostRegistry::host() || AiHostRegistry::host()->themeOverride() == 0) &&
-                       palette().color(QPalette::Window).lightness() < 128);
-    if (dark) {
-        QPalette dp = palette();
-        dp.setColor(QPalette::Window, QColor(QStringLiteral("#0d1117")));
-        dp.setColor(QPalette::WindowText, QColor(QStringLiteral("#e2e8f0")));
-        dp.setColor(QPalette::Base, QColor(QStringLiteral("#161b22")));
-        dp.setColor(QPalette::Text, QColor(QStringLiteral("#f1f5f9")));
-        dp.setColor(QPalette::Button, QColor(QStringLiteral("#21262d")));
-        dp.setColor(QPalette::ButtonText, QColor(QStringLiteral("#f1f5f9")));
-        dp.setColor(QPalette::Mid, QColor(QStringLiteral("#64748b")));
-        dp.setColor(QPalette::Highlight, QColor(QStringLiteral("#1f6feb")));
-        dp.setColor(QPalette::HighlightedText, QColor(QStringLiteral("#ffffff")));
-        setPalette(dp);
-        setStyleSheet(QStringLiteral(
-            "QWidget { background-color: #0d1117; color: #e2e8f0; }"
-            "QGroupBox { background-color: #0d1117; border: 1px solid #30363d; border-radius: 6px; margin-top: 10px; padding-top: 8px; color: #e2e8f0; }"
-            "QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; left: 10px; padding: 0 4px; color: #cbd5e1; }"
-            "QTabWidget::pane { background-color: #0d1117; border: 1px solid #30363d; border-radius: 4px; }"
-            "QTabBar::tab { background-color: #161b22; color: #94a3b8; border: 1px solid #30363d; border-bottom: none; padding: 5px 10px; margin-right: 2px; border-top-left-radius: 4px; border-top-right-radius: 4px; }"
-            "QTabBar::tab:selected { background-color: #0d1117; color: #f8fafc; font-weight: bold; }"
-            "QTabBar::tab:hover:!selected { background-color: #21262d; color: #e2e8f0; }"
-            "QListWidget, QTextBrowser, QComboBox { background-color: #161b22; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; }"
-            "QComboBox QAbstractItemView { background-color: #161b22; color: #f1f5f9; selection-background-color: #1f6feb; border: 1px solid #30363d; }"
-            "QTableWidget { background-color: #0d1117; alternate-background-color: #161b22; color: #e2e8f0; gridline-color: #30363d; border: 1px solid #30363d; }"
-            "QHeaderView, QHeaderView::section, QTableCornerButton::section { background-color: #161b22; color: #cbd5e1; border: 1px solid #30363d; padding: 4px; }"
-            "QPushButton { background-color: #21262d; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 4px 10px; }"
-            "QPushButton:hover { background-color: #30363d; }"
-            "QPushButton:disabled { color: #64748b; background-color: #161b22; }"
-            "QToolButton { background-color: #21262d; color: #f1f5f9; border: 1px solid #30363d; border-radius: 4px; padding: 2px 4px; }"
-            "QToolButton:hover { background-color: #30363d; }"
-            "QToolButton:checked { background-color: #1f6feb; border-color: #388bfd; }"
-            "QCheckBox { min-height: 20px; spacing: 6px; }"
-            "QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #64748b; border-radius: 3px; background-color: #161b22; }"
-            "QCheckBox::indicator:hover { border-color: #93c5fd; }"
-            "QCheckBox::indicator:checked { background-color: #1f6feb; border: 2px solid #93c5fd; }"
-            "QCheckBox::indicator:disabled { background-color: #11161d; border-color: #30363d; }"
-            "QLabel { color: #e2e8f0; background: transparent; }"
-            "QProgressBar { background-color: #161b22; color: #e2e8f0; border: 1px solid #30363d; border-radius: 3px; text-align: center; }"
-            "QProgressBar::chunk { background-color: #1f6feb; }"
-            "QSplitter::handle { background-color: #30363d; }"));
-    }
+    const bool dark = AiDialogTheme::isDark(this);
+    AiDialogTheme::apply(this, dark);
 
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(8, 8, 8, 8);
@@ -94,21 +54,25 @@ void AiChangeRegisterWidget::buildUi()
 
     // 1. Top Revision Package Selectors (Previous vs Current)
     auto *pkgRow = new QHBoxLayout();
+    pkgRow->setSpacing(8);
     auto buildPkgBox = [&](const QString &title,
                            QListWidget *&listOut,
                            const char *addSlot,
                            const char *clearSlot) -> QGroupBox * {
         auto *box = new QGroupBox(title, this);
         auto *lay = new QVBoxLayout(box);
-        lay->setContentsMargins(6, 6, 6, 6);
+        lay->setContentsMargins(0, 0, 0, 0);
         lay->setSpacing(4);
         listOut = new QListWidget(box);
-        listOut->setMaximumHeight(92);
+        listOut->setMaximumHeight(76);
         lay->addWidget(listOut, 1);
 
         auto *btns = new QHBoxLayout();
         auto *addBtn = new QPushButton(tr("Добавить файлы…"), box);
+        addBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Plus, dark, false, 12));
         auto *clrBtn = new QPushButton(tr("Очистить"), box);
+        clrBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Trash, dark, false, 12));
+        clrBtn->setProperty("aiRole", QStringLiteral("danger"));
         connect(addBtn, SIGNAL(clicked()), this, addSlot);
         connect(clrBtn, SIGNAL(clicked()), this, clearSlot);
         btns->addWidget(addBtn);
@@ -126,17 +90,22 @@ void AiChangeRegisterWidget::buildUi()
 
     // 2. Action Bar (Run, Recheck, Cancel, Scope, Filter, Exports, Progress)
     auto *ctrlBar = new QHBoxLayout();
-    mRunBtn = new QPushButton(tr("▶ Проверить комплект"), this);
-    mRecheckBtn = new QPushButton(tr("↻ Повторная проверка"), this);
+    ctrlBar->setSpacing(6);
+    mRunBtn = new QPushButton(tr("Проверить комплект"), this);
+    mRunBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Play, dark, true, 12));
+    mRunBtn->setProperty("aiRole", QStringLiteral("primary"));
+    mRecheckBtn = new QPushButton(tr("Повторная проверка"), this);
+    mRecheckBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Refresh, dark, false, 12));
     mRecheckBtn->setEnabled(false);
-    mCancelBtn = new QPushButton(tr("⏹ Отмена"), this);
+    mCancelBtn = new QPushButton(tr("Отмена"), this);
+    mCancelBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Stop, dark, false, 12));
     mCancelBtn->setEnabled(false);
 
     mScopeCombo = new QComboBox(this);
-    mScopeCombo->addItem(tr("Область: ModelOnly"), QStringLiteral("model_only"));
-    mScopeCombo->addItem(tr("Область: Model + Paper"), QStringLiteral("model_and_paper"));
-    mScopeCombo->addItem(tr("Область: Model + XRef"), QStringLiteral("model_and_xref"));
-    mScopeCombo->addItem(tr("Область: All"), QStringLiteral("all"));
+    mScopeCombo->addItem(tr("Область: Модель"), QStringLiteral("model_only"));
+    mScopeCombo->addItem(tr("Область: Модель + Листы"), QStringLiteral("model_and_paper"));
+    mScopeCombo->addItem(tr("Область: Модель + XRef"), QStringLiteral("model_and_xref"));
+    mScopeCombo->addItem(tr("Область: Всё"), QStringLiteral("all"));
     connect(mScopeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int idx) {
         mCountingScope = mScopeCombo->itemData(idx).toString();
     });
@@ -192,9 +161,8 @@ void AiChangeRegisterWidget::buildUi()
         tr("Статус"), tr("Раньше DWG/XLSX"), tr("Сейчас DWG/XLSX"),
         tr("Источники"), tr("Обоснование")
     });
-    mRemarksTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    AiDialogTheme::styleDataTable(mRemarksTable, 26);
     mRemarksTable->setSelectionMode(QAbstractItemView::SingleSelection);
-    mRemarksTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     mRemarksTable->horizontalHeader()->setStretchLastSection(true);
     mRemarksTable->resizeColumnsToContents();
     connect(mRemarksTable, &QTableWidget::itemSelectionChanged,
@@ -205,7 +173,7 @@ void AiChangeRegisterWidget::buildUi()
     mPeriodTable->setHorizontalHeaderLabels({
         tr("Ключ"), tr("Позиция"), tr("Раньше DWG/XLSX"), tr("Сейчас DWG/XLSX"), tr("Изменение за период")
     });
-    mPeriodTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    AiDialogTheme::styleDataTable(mPeriodTable, 26);
     mPeriodTable->horizontalHeader()->setStretchLastSection(true);
     mPeriodTable->resizeColumnsToContents();
     mResultsTabs->addTab(mPeriodTable, tr("Изменения за период"));
@@ -214,7 +182,7 @@ void AiChangeRegisterWidget::buildUi()
     mUncheckedTable->setHorizontalHeaderLabels({
         tr("Категория"), tr("Объект"), tr("Состояние"), tr("Причина")
     });
-    mUncheckedTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    AiDialogTheme::styleDataTable(mUncheckedTable, 26);
     mUncheckedTable->horizontalHeader()->setStretchLastSection(true);
     mUncheckedTable->resizeColumnsToContents();
     mResultsTabs->addTab(mUncheckedTable, tr("Непроверенные и пропуски"));
@@ -226,14 +194,14 @@ void AiChangeRegisterWidget::buildUi()
     mAmbiguousTable->setHorizontalHeaderLabels({
         tr("Ключ / Базовое имя"), tr("Кандидат (предыдущая)"), tr("Кандидат (текущая)"), tr("Причина")
     });
-    mAmbiguousTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    AiDialogTheme::styleDataTable(mAmbiguousTable, 26);
     mAmbiguousTable->setSelectionMode(QAbstractItemView::SingleSelection);
-    mAmbiguousTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     mAmbiguousTable->horizontalHeader()->setStretchLastSection(true);
     mAmbiguousTable->resizeColumnsToContents();
     ambLay->addWidget(mAmbiguousTable, 1);
 
-    mConfirmPairBtn = new QPushButton(tr("✓ Подтвердить выбранную пару и добавить привязку"), ambContainer);
+    mConfirmPairBtn = new QPushButton(tr("Подтвердить выбранную пару и добавить привязку"), ambContainer);
+    mConfirmPairBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Check, dark, false, 13));
     connect(mConfirmPairBtn, &QPushButton::clicked, this, &AiChangeRegisterWidget::onConfirmAmbiguousClicked);
     ambLay->addWidget(mConfirmPairBtn);
     mResultsTabs->addTab(ambContainer, tr("Неоднозначные пары"));
