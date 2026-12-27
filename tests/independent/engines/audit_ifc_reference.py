@@ -1,6 +1,7 @@
 """Independent reference for tst_AuditIfc: IfcOpenShell geometry (OpenCascade) and schema validation.
 
-Usage: python -I audit_ifc_reference.py <dir with the *.ifc files dumped by AUDIT_IFC_DUMP> [name part]
+Usage: python -I audit_ifc_reference.py <dir with the *.ifc files dumped by AUDIT_IFC_DUMP> [name part] [--rules]
+--rules also checks the WHERE rules of the schema (slow).
 Prints per element: volume m3, world bounds m; per file: number and samples of schema errors.
 """
 import glob
@@ -22,7 +23,7 @@ def volume(verts, faces):
 
 
 def main():
-    part = sys.argv[2] if len(sys.argv) > 2 else ""
+    part = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] != "--rules" else ""
     settings = ifcopenshell.geom.settings()
     settings.set("use-world-coords", True)
     for path in sorted(glob.glob(os.path.join(sys.argv[1], "*.ifc"))):
@@ -36,7 +37,7 @@ def main():
             print(f"== {name}: cannot open: {e}")
             continue
         log = ifcopenshell.validate.json_logger()
-        ifcopenshell.validate.validate(f, log)
+        ifcopenshell.validate.validate(f, log, express_rules="--rules" in sys.argv)
         msgs = Counter(str(s["message"]).splitlines()[0][:150] for s in log.statements)
         print(f"== {name} {f.schema} schema errors: {sum(msgs.values())}")
         # Wrong attribute counts are padded by the parser: validate() cannot see them, only the open log can (VAL016).

@@ -1489,15 +1489,18 @@ void tst_AiEng::testBim3d01IfcBuilderFromTwinAuditGeometryAndClashRoundtrip()
     QCOMPARE(buildRes.spaceCount, 3);
     QCOMPARE(buildRes.mepCount, 1);
 
-    // 2. MGE / SP 333 Audit -> 100/100 green traffic light, 0 errors, 0 warnings!
+    // 2. MGE / SP 333 Audit -> 0 errors
     const QJsonObject auditResp = AiBimEngine::auditIfcModel(QJsonObject{{QStringLiteral("file_path"), ifcPath}});
     QVERIFY2(auditResp.value(QStringLiteral("ok")).toBool(), qPrintable(auditResp.value(QStringLiteral("error")).toString()));
     const QJsonObject auditRes = auditResp.value(QStringLiteral("result")).toObject();
     QCOMPARE(auditRes.value(QStringLiteral("schema")).toString(), QStringLiteral("IFC4"));
     QCOMPARE(auditRes.value(QStringLiteral("error_count")).toInt(-1), 0);
-    QCOMPARE(auditRes.value(QStringLiteral("warning_count")).toInt(-1), 0);
-    QCOMPARE(auditRes.value(QStringLiteral("readiness_score")).toInt(0), 100);
-    QCOMPARE(auditRes.value(QStringLiteral("traffic_light")).toString(), QStringLiteral("green"));
+    // The model holds neither classification codes nor bearing data of the slabs. Both are named instead of written at random.
+    QStringList auditCodes;
+    for (const QJsonValue &v : auditRes.value(QStringLiteral("issues")).toArray()) auditCodes << v.toObject().value(QStringLiteral("code")).toString();
+    QCOMPARE(auditCodes, (QStringList{QStringLiteral("missing_mge_structural_attrs"), QStringLiteral("missing_ksi_classification")}));
+    QCOMPARE(auditRes.value(QStringLiteral("readiness_score")).toInt(0), 88);
+    QCOMPARE(auditRes.value(QStringLiteral("traffic_light")).toString(), QStringLiteral("yellow"));
     QCOMPARE(auditRes.value(QStringLiteral("mge_ready")).toBool(false), true);
 
     // 3. AiIfcModelIndex load + UTF-16BE Cyrillic decode + C++/C# Parity
@@ -1601,7 +1604,7 @@ void tst_AiEng::testBim3d01IfcBuilderFromTwinAuditGeometryAndClashRoundtrip()
     QCOMPARE(agentOk.value(QStringLiteral("result")).toObject()
                  .value(QStringLiteral("audit_summary")).toObject()
                  .value(QStringLiteral("traffic_light")).toString(),
-             QStringLiteral("green"));
+             QStringLiteral("yellow"));
 
     // 7. Error & boundary cases: invalid IR, unsupported schema, missing twin file, generic_v1 nodes
     AiBuildingIr badIr = ir;

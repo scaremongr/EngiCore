@@ -153,6 +153,10 @@ inline bool aiIfcIsElement(const QString &ifcClass)
     return k == AiIfcClassKind::Building || k == AiIfcClassKind::Distribution;
 }
 
+/// Attributes a record of this class must have. 0 = abstract class, -1 = not in the schema,
+/// -2 = the schema (IFC4X1, IFC4X2, ...) is not in the table.
+int aiIfcAttributeCount(const QString &schema, const QString &ifcClass);
+
 /// 22 characters of the IFC base64 alphabet, the first one 0..3 (128 bits).
 bool aiIfcIsValidGlobalId(const QString &globalId);
 

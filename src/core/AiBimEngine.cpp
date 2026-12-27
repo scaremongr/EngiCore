@@ -129,6 +129,14 @@ QString russianCategoryForIfcClass(const QString &ifcClass)
     return QStringLiteral("Прочие элементы (%1)").arg(ifcClass);
 }
 
+/// "IFCWALL x 3, IFCSLAB x 1"
+QString countsText(const QMap<QString, int> &counts)
+{
+    QStringList l;
+    for (auto it = counts.cbegin(); it != counts.cend(); ++it) l << QStringLiteral("%1 x %2").arg(it.key()).arg(it.value());
+    return l.join(QStringLiteral(", "));
+}
+
 QJsonObject notCountedJson(const ParsedIfcModel &m)
 {
     QJsonObject o;
@@ -426,6 +434,25 @@ QJsonObject AiBimEngine::auditIfcModel(const QJsonObject &args)
                  QStringLiteral("Нестандартная или отсутствующая схема IFC («%1»). Для МГЭ требуется IFC2X3 или IFC4.").arg(m.schema));
     }
 
+    // Records that do not fit the declared schema: other programs refuse them or silently drop attributes
+    QMap<QString, int> foreign, wrongCount;
+    for (const AiStepRecord &r : std::as_const(m.index.stepFile()->records)) {
+        const int expected = aiIfcAttributeCount(schUp, r.type);
+        if (expected == -2) break; // schema without a table
+        if (expected <= 0) ++foreign[r.type];
+        else if (r.args.size() != expected) {
+            ++wrongCount[QStringLiteral("%1: %2 вместо %3").arg(r.type, QString::number(r.args.size()), QString::number(expected))];
+        }
+    }
+    if (!foreign.isEmpty()) {
+        addIssue(QStringLiteral("error"), QStringLiteral("entity_not_in_schema"),
+                 QStringLiteral("В файле есть записи, которых нет в схеме %1: %2.").arg(m.schema, countsText(foreign)));
+    }
+    if (!wrongCount.isEmpty()) {
+        addIssue(QStringLiteral("error"), QStringLiteral("schema_attribute_count"),
+                 QStringLiteral("Число атрибутов записей не соответствует схеме %1: %2.").arg(m.schema, countsText(wrongCount)));
+    }
+
     // Check 2: Spatial hierarchy
     if (m.projectCount != 1) {
         addIssue(QStringLiteral("error"), QStringLiteral("invalid_project_count"),
@@ -714,11 +741,6 @@ QJsonObject AiBimEngine::extractIfcBoq(const QJsonObject &args)
     auto body = [&](const IfcElementInfo &e) -> const AiIfcElementGeometry * {
         const AiIfcElementGeometry *g = geom.findByStepId(e.stepId);
         return g && g->hasSolid && g->accuracy == AiIfcGeometryAccuracy::ExactSubset ? g : nullptr;
-    };
-    auto countsText = [](const QMap<QString, int> &counts) {
-        QStringList l;
-        for (auto it = counts.cbegin(); it != counts.cend(); ++it) l << QStringLiteral("%1 x %2").arg(it.key()).arg(it.value());
-        return l.join(QStringLiteral(", "));
     };
 
     // 1. Rooms explication (IfcSpace)
