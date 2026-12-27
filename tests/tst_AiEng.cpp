@@ -22,6 +22,7 @@
 #include "engineering/AiMepGraphCalcVerifier.h"
 #include "engineering/AiMepGraphExtractor.h"
 #include "engineering/AiSpatialClashEngine.h"
+#include "engineering/AiStepExchange.h"
 #include "twin/AiBuildingIr.h"
 
 #include <QDateTime>
@@ -31,6 +32,7 @@
 #include <QFileInfo>
 #include <QImage>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QSet>
@@ -44,6 +46,12 @@ class tst_AiEng : public QObject
     Q_OBJECT
 
 private slots:
+    void testStepReaderAgreesWithOpenCascade_data();
+    void testStepReaderAgreesWithOpenCascade();
+    void testStepReaderSaysWhatItCouldNotRead_data();
+    void testStepReaderSaysWhatItCouldNotRead();
+    void testStepReaderReportsEveryCutFile();
+    void testStepReaderScalesAndMirrorsMappedBodies();
     void testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects();
     void testEng02IfcModelIndexTransformsCyclesCancellationAndResourceMetrics();
     void testEng03IfcRevisionDiffRenumberingMoveDuplicatesAndDualAddresses();
@@ -4781,7 +4789,7 @@ void tst_AiEng::testS305NativeStepAp214AndAssemblyMates()
     QCOMPARE(inspRes.value(QStringLiteral("parts_count")).toInt(), 3);
     QCOMPARE(inspRes.value(QStringLiteral("solids_count")).toInt(), 3);
     QCOMPARE(inspRes.value(QStringLiteral("assembly_relations_count")).toInt(), 3);
-    QVERIFY(inspRes.value(QStringLiteral("faces_count")).toInt() > 100);
+    QCOMPARE(inspRes.value(QStringLiteral("faces_count")).toInt(), 6 + 38 + 38); // planar faces of a box and two 36-sided cylinders
 
     QStringList readPartNames;
     for (const QJsonValue &pv : inspRes.value(QStringLiteral("parts")).toArray()) {
@@ -5393,6 +5401,160 @@ void tst_AiEng::testNotebookRecursionAndLimits()
                  .value(QStringLiteral("ok")).toBool());
     // °C in a product is a difference: say so.
     QCOMPARE(run(QStringLiteral("output('x', 12e-6/1_K * 10_m * 50_degC, 'mm')")).value(QStringLiteral("warnings")).toArray().size(), 1);
+}
+
+namespace {
+
+QByteArray stepFixture(const QString &name)
+{
+    QFile f(AiTestFixtures::findTestFixturesDir() + QStringLiteral("/step/") + name);
+    return f.open(QIODevice::ReadOnly) ? f.readAll().replace("\r\n", "\n") : QByteArray();
+}
+
+struct StepResult
+{
+    bool ok = false;
+    QString error;
+    AiParametric3dModel model;
+    AiStepInspectSummary summary;
+    QJsonObject json;
+};
+
+StepResult readStep(const QByteArray &text)
+{
+    StepResult r;
+    QTemporaryDir dir;
+    const QString path = dir.filePath(QStringLiteral("in.step"));
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) return r;
+    f.write(text);
+    f.close();
+    r.ok = AiStepExchange::importStep(path, r.model, &r.summary, &r.error);
+    r.json = AiStepExchange::summaryJson(r.model, r.summary);
+    return r;
+}
+
+} // namespace
+
+// tests/fixtures/step is written by tests/independent/engines/make_step_fixtures.py: solids, volumes and sizes are OpenCascade's.
+void tst_AiEng::testStepReaderAgreesWithOpenCascade_data()
+{
+    QTest::addColumn<QString>("name");
+    QTest::addColumn<QJsonObject>("expected");
+    const QJsonObject all = QJsonDocument::fromJson(stepFixture(QStringLiteral("expected.json"))).object();
+    QVERIFY2(all.size() >= 48, "tests/fixtures/step is missing");
+    for (auto it = all.begin(); it != all.end(); ++it) QTest::newRow(qPrintable(it.key())) << it.key() << it.value().toObject();
+}
+
+void tst_AiEng::testStepReaderAgreesWithOpenCascade()
+{
+    QFETCH(QString, name);
+    QFETCH(QJsonObject, expected);
+    const StepResult r = readStep(stepFixture(name + QStringLiteral(".step")));
+    QVERIFY2(r.ok, qPrintable(r.error));
+    QVERIFY2(r.summary.complete, qPrintable(r.summary.warnings.join('\n')));
+    QVERIFY(r.json.value(QStringLiteral("volume_known")).toBool());
+    QCOMPARE(r.summary.solidsCount, expected.value(QStringLiteral("solids")).toInt());
+
+    // The declared tolerance has to cover the difference and has to be useful.
+    const double volume = r.json.value(QStringLiteral("volume_mm3")).toDouble();
+    const double exact = expected.value(QStringLiteral("volume")).toDouble();
+    const double tolerance = r.json.value(QStringLiteral("volume_tolerance_mm3")).toDouble();
+    QVERIFY2(std::abs(volume - exact) <= 1.05 * tolerance + 1e-6 * exact + 0.02,
+             qPrintable(QStringLiteral("%1, OpenCascade %2, tolerance %3").arg(volume).arg(exact).arg(tolerance)));
+    QVERIFY2(tolerance <= 0.04 * exact, qPrintable(QString::number(tolerance / exact)));
+
+    const QJsonObject box = r.json.value(QStringLiteral("bbox_mm")).toObject();
+    double size = 0.0;
+    for (int i = 0; i < 3; ++i)
+        size = std::max(size, expected.value(QStringLiteral("max")).toArray().at(i).toDouble() - expected.value(QStringLiteral("min")).toArray().at(i).toDouble());
+    for (const QString &side : {QStringLiteral("min"), QStringLiteral("max")})
+        for (int i = 0; i < 3; ++i) {
+            const double got = box.value(side).toArray().at(i).toDouble(), want = expected.value(side).toArray().at(i).toDouble();
+            QVERIFY2(std::abs(got - want) <= 2e-3 * size, qPrintable(QStringLiteral("%1[%2]: %3, OpenCascade %4").arg(side).arg(i).arg(got).arg(want)));
+        }
+}
+
+void tst_AiEng::testStepReaderSaysWhatItCouldNotRead_data()
+{
+    QTest::addColumn<QString>("file");
+    QTest::addColumn<QString>("find");
+    QTest::addColumn<QString>("replace");
+    QTest::newRow("surface of an unknown kind") << "cylinder" << "CYLINDRICAL_SURFACE" << "UNHEARD_OF_SURFACE";
+    QTest::newRow("curve of an unknown kind") << "cylinder" << "CIRCLE\\(" << "CLOTHOID(";
+    QTest::newRow("references to nothing") << "cylinder" << "PLANE\\('',#\\d+" << "PLANE('',#999999";
+    QTest::newRow("negative radius") << "sphere" << "(SPHERICAL_SURFACE\\('',#\\d+,)" << "\\1-";
+    QTest::newRow("component that is not a product") << "assembly_nested" << "(NEXT_ASSEMBLY_USAGE_OCCURRENCE\\('7','','',#5),#35" << "\\1,#15";
+    QTest::newRow("sphere turned inside out") << "sphere_drilled" << "(ADVANCED_FACE\\('',\\(#\\d+\\),#\\d+,)\\.T\\." << "\\1.F.";
+    QTest::newRow("contour away from its cylinder") << "cylinder" << "(CYLINDRICAL_SURFACE\\('',#\\d+,)" << "\\1 1.";
+    QTest::newRow("face missing from the shell") << "box" << "(CLOSED_SHELL\\('',\\(#\\d+),#\\d+" << "\\1";
+    QTest::newRow("record without a bracket") << "box" << "(PLANE\\('',#\\d+)\\)" << "\\1";
+    QTest::newRow("assembly that contains itself") << "assembly_nested" << "(NEXT_ASSEMBLY_USAGE_OCCURRENCE\\('\\d+','',''),(#\\d+),#\\d+" << "\\1,\\2,\\2";
+}
+
+void tst_AiEng::testStepReaderSaysWhatItCouldNotRead()
+{
+    QFETCH(QString, file);
+    QFETCH(QString, find);
+    QFETCH(QString, replace);
+    QString text = QString::fromLatin1(stepFixture(file + QStringLiteral(".step")));
+    const QString before = text;
+    text.replace(QRegularExpression(find), replace);
+    QVERIFY(text != before);
+    const StepResult r = readStep(text.toLatin1());
+    if (!r.ok) {
+        QVERIFY(!r.error.isEmpty());
+        return;
+    }
+    QVERIFY(!r.summary.complete);
+    QVERIFY(!r.summary.warnings.isEmpty());
+    QVERIFY(!r.json.value(QStringLiteral("complete")).toBool());
+    if (r.model.parts.size() == 1) {
+        QVERIFY(!r.json.value(QStringLiteral("volume_known")).toBool());
+        QCOMPARE(r.json.value(QStringLiteral("volume_mm3")).toDouble(), 0.0);
+        QCOMPARE(r.model.totalMassKg, 0.0);
+    }
+}
+
+void tst_AiEng::testStepReaderReportsEveryCutFile()
+{
+    const QByteArray text = stepFixture(QStringLiteral("plate_countersunk.step"));
+    QVERIFY(!text.isEmpty());
+    const qsizetype end = text.lastIndexOf("ENDSEC;");
+    for (int i = 1; i < 60; ++i) {
+        const StepResult r = readStep(text.left(end * i / 60));
+        QVERIFY2(!r.ok || (!r.summary.complete && !r.summary.warnings.isEmpty()), qPrintable(QString::number(i)));
+    }
+}
+
+// The body is placed twice through MAPPED_ITEM: twice as large, and mirrored in Z.
+void tst_AiEng::testStepReaderScalesAndMirrorsMappedBodies()
+{
+    QString text = QString::fromLatin1(stepFixture(QStringLiteral("cone_frustum.step")));
+    const StepResult plain = readStep(text.toLatin1());
+    QVERIFY(plain.ok);
+    const QRegularExpression used(QStringLiteral("(SHAPE_DEFINITION_REPRESENTATION\\(#\\d+,)#(\\d+)\\)"));
+    const QString rep = used.match(text).captured(2);
+    QVERIFY(!rep.isEmpty());
+    const QRegularExpressionMatch body = QRegularExpression(QStringLiteral("#%1\\s*=\\s*\\w+\\('[^']*',\\(#(\\d+),[^)]*\\),\\s*#(\\d+)\\)").arg(rep)).match(text);
+    QVERIFY(body.hasMatch());
+    text.replace(used, QStringLiteral("\\1#90001)"));
+    text.insert(text.lastIndexOf(QStringLiteral("ENDSEC;")),
+                 QStringLiteral("#90001=SHAPE_REPRESENTATION('',(#90010,#90011),#%1);\n#90002=REPRESENTATION_MAP(#%2,#%3);\n"
+                                "#90003=CARTESIAN_POINT('',(1000.,0.,0.));\n#90004=CARTESIAN_POINT('',(0.,0.,0.));\n"
+                                "#90005=DIRECTION('',(1.,0.,0.));\n#90006=DIRECTION('',(0.,1.,0.));\n#90007=DIRECTION('',(0.,0.,-1.));\n"
+                                "#90008=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',#90005,#90006,#90003,2.,$);\n"
+                                "#90009=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',#90005,#90006,#90004,1.,#90007);\n"
+                                "#90010=MAPPED_ITEM('',#90002,#90008);\n#90011=MAPPED_ITEM('',#90002,#90009);\n")
+                     .arg(body.captured(2), body.captured(1), rep));
+    const StepResult r = readStep(text.toLatin1());
+    QVERIFY2(r.ok && r.summary.complete, qPrintable(r.summary.warnings.join('\n')));
+    QCOMPARE(r.summary.solidsCount, 2);
+    const double volume = plain.model.totalVolumeMm3;
+    QVERIFY(volume > 0.0);
+    QVERIFY2(std::abs(r.model.totalVolumeMm3 - 9.0 * volume) <= 1e-6 * volume, qPrintable(QString::number(r.model.totalVolumeMm3 / volume)));
+    QVERIFY(std::abs(r.model.bboxMin[2] + plain.model.bboxMax[2]) < 1e-6);
+    QVERIFY(std::abs(r.model.bboxMax[2] - 2.0 * plain.model.bboxMax[2]) < 1e-6);
 }
 
 QTEST_MAIN(tst_AiEng)
