@@ -791,7 +791,7 @@ void tst_AiDrawingUi::testApp04KnowledgeBrowserFts5SearchHistoryAndRollbackUi()
     const QString dbPath = tmp.filePath(QStringLiteral("ui_kb.sqlite"));
     AiKnowledgeBrowserWidget browser(dbPath);
     browser.setProjectId(42);
-    QVERIFY(browser.storageStatusText().contains(QStringLiteral("TTL")));
+    QVERIFY(browser.storageStatusText().contains(QStringLiteral("Хранение: ")));
 
     AiVersionedKnowledgeEntry v1;
     v1.entryId = QStringLiteral("kzh_concrete");
