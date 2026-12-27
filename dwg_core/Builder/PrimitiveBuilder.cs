@@ -1712,6 +1712,8 @@ namespace AiDwgCore.Builder
             string underText = spec.Value<string>("under_text") ?? spec.Value<string>("subtext") ?? "";
             double textH = spec["height"] != null ? ToDouble(spec["height"]) : 2.5 * effScale;
 
+            double underH = Math.Max(textH * 0.9, Math.Min(textH, 2.5 * effScale));
+
             var targets = new List<XY>();
             if (spec["targets"] is JArray tArr)
                 targets.AddRange(ParsePointList(tArr));
@@ -1741,7 +1743,7 @@ namespace AiDwgCore.Builder
                 }
                 return maxW;
             }
-            double widestText = Math.Max(MeasureMaxLineW(topText, textH), MeasureMaxLineW(underText, textH * 0.9));
+            double widestText = Math.Max(MeasureMaxLineW(topText, textH), MeasureMaxLineW(underText, underH));
             double shelfLen = Math.Max(10.0 * effScale, widestText + 3.0 * effScale);
             XY shelfEnd = new XY(landing.X + (goRight ? shelfLen : -shelfLen), landing.Y);
 
@@ -1809,7 +1811,7 @@ namespace AiDwgCore.Builder
                 res.Add(new MText(underText.Replace("\n", "\\P"))
                 {
                     InsertPoint = new XYZ(textLeftX, landing.Y - 0.8 * effScale, 0),
-                    Height = textH * 0.9,
+                    Height = underH,
                     AttachmentPoint = AttachmentPointType.TopLeft,
                     Style = style
                 });

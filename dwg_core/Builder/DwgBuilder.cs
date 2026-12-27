@@ -23,14 +23,106 @@ namespace AiDwgCore.Builder
     {
         public static JObject BuildDrawing(JObject req)
         {
-            var notes = new List<string>();
-            var assumptions = new List<string>();
-            using (BuildNotes.Scope(notes, assumptions))
+            var current = (JObject)req.DeepClone();
+            double asked = GostStandards.ParseScaleDenominator(req["scale"], 0.0);
+            double scale = StartScale(current, ref asked);
+            if (scale > 0.0 && (req["scale"] == null || Math.Abs(scale - asked) > 1e-9)) current["scale"] = GostStandards.FormatScaleLabel(scale);
+            current["_user_scale"] = asked > 0.0;
+
+            // Texts, dimensions and marks are sized for the scale of the drawing. When a sheet needs another scale,
+            // the drawing is made again for it, so the annotations keep their size on paper.
+            var seen = new HashSet<double> { scale };
+            string fitFormat = null;
+            const int maxPasses = 8;
+            for (int pass = 1; ; pass++)
             {
-                var result = BuildDrawing(req, notes);
-                if (assumptions.Count > 0) result["assumptions"] = new JArray(assumptions);
-                return result;
+                var notes = new List<string>();
+                var assumptions = new List<string>();
+                var outerFit = BuildNotes.Fit;
+                BuildNotes.Fit = scale > 0.0 && pass < maxPasses ? new BuildNotes.SheetFit() : null;
+                try
+                {
+                    using (BuildNotes.Scope(notes, assumptions))
+                    {
+                        var result = BuildDrawing(current, notes);
+                        var fit = BuildNotes.Fit;
+                        if (result["_rebuild"] != null)
+                        {
+                            fitFormat = fitFormat ?? fit.Format;
+                            if (fit.ChangeFormat)
+                            {
+                                foreach (var sheet in SheetsOf(current)) if (sheet["paper_format"] == null) sheet["format"] = sheet["format"] ?? fit.Format;
+                                continue;
+                            }
+                            // Two scales asking for each other: the coarser one holds the whole drawing.
+                            if (!seen.Add(fit.Scale)) { fit.Scale = Math.Max(fit.Scale, scale); pass = maxPasses - 1; }
+                            scale = fit.Scale;
+                            current["scale"] = GostStandards.FormatScaleLabel(scale);
+                            foreach (var key in ScaledGenerators) (current[key] as JObject)?.Remove("scale");
+                            continue;
+                        }
+                        string made = GostStandards.FormatScaleLabel(scale);
+                        if (asked > 0.0 && scale > 0.0 && Math.Abs(scale - asked) > 1e-6)
+                            BuildNotes.Warn($"В масштабе {GostStandards.FormatScaleLabel(asked)} чертёж не помещается на листе и выполнен в масштабе {made}. Размеры и обозначения сделаны для {made}; тексты с высотой, заданной в запросе, не пересчитаны." +
+                                            (fitFormat != null ? $" Для {GostStandards.FormatScaleLabel(asked)} подойдёт формат {fitFormat}." : ""));
+                        else if (asked <= 0.0 && scale > 0.0 && !IsPaperSized(current))
+                            BuildNotes.Assume($"Масштаб чертежа {made} подобран по листу, в запросе не задан");
+                        if (assumptions.Count > 0) result["assumptions"] = new JArray(assumptions);
+                        if (notes.Count > 0) result["builder_warnings"] = new JArray(notes);
+                        return result;
+                    }
+                }
+                finally { BuildNotes.Fit = outerFit; }
             }
+        }
+
+        private static readonly string[] ScaledGenerators =
+        {
+            "plan_elements", "plan", "axonometric", "detail_assembly", "reinforcement", "equipment_view", "cabinet_view",
+            "road_corridor", "road", "steel_truss", "truss"
+        };
+
+        /// <summary>Schemes and profiles are drawn in mm of paper: another scale would only shrink their texts.</summary>
+        private static bool IsPaperSized(JObject req) =>
+            (req["schematic"] is JObject || req["profile"] is JObject) && !ScaledGenerators.Any(k => req[k] is JObject);
+
+        private static List<JObject> SheetsOf(JObject req)
+        {
+            var sheets = new List<JObject>();
+            if ((req["gost_sheet"] ?? req["sheet"]) is JObject one) sheets.Add(one);
+            if (req["sheets"] is JArray many) sheets.AddRange(many.OfType<JObject>());
+            return sheets;
+        }
+
+        /// <summary>The scale of the first pass, 0 when there is no sheet to fit.</summary>
+        private static double StartScale(JObject req, ref double asked)
+        {
+            var sheets = SheetsOf(req);
+            if (sheets.Count == 0 && !(req.Value<bool?>("auto_sheet") ?? false)) return 0.0;
+            bool hasScale = !string.IsNullOrWhiteSpace(req["scale"]?.ToString());
+            if (hasScale && asked <= 0.0) return 0.0; // unreadable, reported by the build
+            if (IsPaperSized(req))
+            {
+                if (!(req["profile"] is JObject profile)) return asked > 0.0 ? asked : 1.0;
+                if (asked > 0.0 && profile["h_scale"] == null) profile["h_scale"] = GostStandards.FormatScaleLabel(asked);
+                asked = 0.0;
+                return 1.0;
+            }
+            if (hasScale) return asked;
+
+            // A scale named only on the sheet or in the generator is the scale of the drawing.
+            var named = new HashSet<double>();
+            foreach (var o in sheets.Concat(sheets.SelectMany(s => (s["viewports"] as JArray)?.OfType<JObject>() ?? Enumerable.Empty<JObject>()))
+                                    .Concat(ScaledGenerators.Select(k => req[k]).OfType<JObject>()))
+            {
+                double d = GostStandards.ParseScaleDenominator(o["scale"], 0.0);
+                if (d > 0.0) named.Add(d);
+            }
+            if (named.Count == 1) return asked = named.First();
+            if (req["steel_truss"] is JObject || req["truss"] is JObject) return 50.0;
+            if (req["road_corridor"] is JObject || req["road"] is JObject) return 500.0;
+            if (req["detail_assembly"] is JObject || req["reinforcement"] is JObject || req["equipment_view"] is JObject || req["cabinet_view"] is JObject) return 20.0;
+            return 100.0;
         }
 
         private static JObject BuildDrawing(JObject req, List<string> builderWarnings)
@@ -593,6 +685,7 @@ namespace AiDwgCore.Builder
                 }
             }
 
+            var placedDeferredTables = new HashSet<JObject>();
             var sheetSpecs = new List<JObject>();
             if (paginatedSpecTables.Count == 0)
             {
@@ -609,12 +702,25 @@ namespace AiDwgCore.Builder
                 var asReq = (JObject)req.DeepClone();
                 asReq["add_dimensions"] = false;
                 asReq["auto_sheet"] = true;
+                bool userScale = req.Value<bool?>("_user_scale") ?? false;
+                if (!userScale && !IsPaperSized(req)) asReq.Remove("scale");
+                // Tables of the generators go on the sheet with the drawing, beside the title block and the view.
+                var autoSheet = asReq["gost_sheet"] as JObject ?? asReq["sheet"] as JObject ?? new JObject();
+                autoSheet["name"] = autoSheet["name"] ?? firstSheetName;
+                foreach (var dt in deferredPaperTables.Where(t => (t.Value<string>("layout") ?? "") == firstSheetName))
+                {
+                    if (!(autoSheet["tables"] is JArray)) autoSheet["tables"] = new JArray();
+                    ((JArray)autoSheet["tables"]).Add(dt.DeepClone());
+                    placedDeferredTables.Add(dt);
+                }
+                if (asReq["gost_sheet"] == null && asReq["sheet"] == null) asReq["gost_sheet"] = autoSheet;
                 var asRes = AutoDimensionEngine.ApplyToDocument(doc, asReq);
                 string sn = asRes.Value<string>("sheet_name");
                 if (!string.IsNullOrEmpty(sn)) createdSheets.Add(sn);
+                if (!userScale && !IsPaperSized(req) && BuildNotes.Fit != null)
+                    BuildNotes.Fit.Scale = asRes.Value<double?>("scale_denominator") ?? 0.0;
             }
 
-            var placedDeferredTables = new HashSet<JObject>();
             var generatedSheetLayouts = new List<ACadSharp.Objects.Layout>();
             if (createdSheets.Count > 0)
             {
@@ -659,7 +765,8 @@ namespace AiDwgCore.Builder
                     sheetSpecEff["overwrite_layout"] = true;
                     sheetSpecEff["preserve_user_layers"] = true;
                 }
-                sheetSpecEff["_drawing_scale_given"] = req["scale"] != null;
+                sheetSpecEff["_drawing_scale_given"] = req.Value<bool?>("_user_scale") ?? false;
+                sheetSpecEff["_paper_sized"] = IsPaperSized(req);
                 var lay = GostSheetGenerator.GenerateSheet(doc, sheetSpecEff, seqNum, modelScale, matchingTables);
                 if (lay != null)
                 {
@@ -677,6 +784,9 @@ namespace AiDwgCore.Builder
                     generatedSheetLayouts.Add(lay);
                 }
             }
+
+            if (BuildNotes.Fit != null && (BuildNotes.Fit.ChangeFormat || (BuildNotes.Fit.Scale > 0.0 && Math.Abs(BuildNotes.Fit.Scale - modelScale) > 1e-6)))
+                return new JObject { ["_rebuild"] = true };
 
             // Harmonize sequential sheet numbers when multiple sheets are generated together
             if (generatedSheetLayouts.Count > 1)

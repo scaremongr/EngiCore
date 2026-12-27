@@ -20,6 +20,17 @@ namespace AiDwgCore.Core
             public void Dispose() { _warnings = _w; _assumptions = _a; _badInput = _b; }
         }
 
+        /// <summary>What the sheets of one pass need. BuildDrawing repeats the pass until the drawing is made for that scale.</summary>
+        internal sealed class SheetFit
+        {
+            public double Scale;
+            public string Format;
+            public bool ChangeFormat;
+        }
+
+        /// <summary>Set only while the drawing can still be made again at another scale.</summary>
+        [ThreadStatic] internal static SheetFit Fit;
+
         internal static IDisposable Scope(List<string> warnings, List<string> assumptions = null)
         {
             var restore = new Restore();
