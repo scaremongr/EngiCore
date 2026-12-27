@@ -13,6 +13,7 @@
 #include <QStringList>
 
 class QDomDocument;
+class QDomElement;
 
 struct AICORE_EXPORT AiExcelDefinedName
 {
@@ -37,6 +38,7 @@ struct AICORE_EXPORT AiExcelTable
     int col2 = 0;
     int headerRows = 1;
     int totalsRows = 0;
+    bool filterActive = false;
     QStringList columns;
 
     QJsonObject toJson() const;
@@ -97,6 +99,7 @@ public:
     QList<AiExcelTable> tables;
     AiExcelDependencyGraph graph;
     bool complete = false;
+    bool date1904 = false;
     QStringList limitations;
     QStringList parseErrors;
 
@@ -104,6 +107,18 @@ public:
     const AiExcelCellSnapshot *findCell(const QString &sheetName, const QString &cellRef) const;
     /// Sheet-scoped names win over workbook-scoped ones, as in Excel.
     const AiExcelDefinedName *findDefinedName(const QString &name, const QString &sheetName) const;
+
+    /// Reads any SpreadsheetML part: prefixed files (<x:c>) become unprefixed, and rows and cells
+    /// without a position get the one implied by their order. Used for reading and for editing.
+    static bool parseSpreadsheetXml(const QByteArray &xml, QDomDocument &domOut, QString *errOut = nullptr);
+    /// "2024-01-01" or "2024-01-01T12:00:00" as an Excel date number.
+    static bool isoDateToSerial(const QString &text, bool date1904, double &serialOut);
+    /// Text of <si> or <is>: a plain <t> or the runs of a rich text. Phonetic hints (<rPh>) are not text.
+    static QString richText(const QDomElement &el);
+    /// The formula as it reads after filling it dRow rows down and dCol columns right.
+    static QString shiftFormula(const QString &formula, int dRow, int dCol);
+    /// The formula with offsets instead of relative addresses: equal for cells filled from each other.
+    static QString relativeFormula(const QString &formula, int row, int col);
 
     /// Replaces Table1[Col], Table1[[#Totals],[Col]], [@Col] and bare table names with absolute
     /// A1 references for the formula stored in the given cell. External books stay untouched.
@@ -142,6 +157,7 @@ struct AICORE_EXPORT AiExcelStructuralRefStats
     int tablesUpdated = 0;
     QStringList touchedSheets;
     QStringList touchedCharts;
+    QStringList warnings;
     bool workbookXmlModified = false;
 };
 
@@ -217,7 +233,8 @@ public:
     static bool expandSharedFormulasInWorksheet(QDomDocument &wsDom,
                                                 const QString &sheetName,
                                                 int *expandedCountOut,
-                                                QString *errOut = nullptr);
+                                                QString *errOut = nullptr,
+                                                const QSet<int> *onlyGroups = nullptr);
 };
 
 #endif // AIEXCELWORKBOOKMODEL_H

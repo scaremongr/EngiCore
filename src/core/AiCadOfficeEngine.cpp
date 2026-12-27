@@ -3,6 +3,7 @@
 #include "AiAgentService.h"
 #include "AiDwgEngine.h"
 #include "AiExcelProEngine.h"
+#include "documents/AiExcelCellText.h"
 #include "AiFileBoundaryPolicy.h"
 #include "AiHostBridge.h"
 #include "AiOoxmlArchive.h"
@@ -1135,7 +1136,7 @@ QString AiCadOfficeEngine::defaultTempDir()
 
 QString AiCadOfficeEngine::xmlEscape(const QString &s)
 {
-    QString r = s;
+    QString r = AiExcelCellText::cleanXml(s); // control characters make an XML file unreadable
     r.replace("&", "&amp;");
     r.replace("<", "&lt;");
     r.replace(">", "&gt;");
@@ -6614,6 +6615,13 @@ QJsonObject AiCadOfficeEngine::editExcelDocument(const QJsonObject &args)
     };
 
     QString outPath = args.value("output_path").toString().trimmed();
+    // Excel does not open a workbook whose extension contradicts its kind (macros, template).
+    static const QStringList openXmlKinds = {QStringLiteral("xlsm"), QStringLiteral("xltx"), QStringLiteral("xltm")};
+    const QString resultExt = openXmlKinds.contains(origExt) ? origExt : QStringLiteral("xlsx");
+    if (!outPath.isEmpty() && resultExt != QLatin1String("xlsx") && QFileInfo(outPath).suffix().toLower() != resultExt) {
+        cleanupTemps();
+        return makeError(QStringLiteral("Исходная книга имеет вид .%1; укажите output_path с тем же расширением.").arg(resultExt));
+    }
     const bool wantLegacyXlsOut = convertedFromLegacy && origExt == "xls" &&
                                   (outPath.isEmpty() || outPath.endsWith(QStringLiteral(".xls"), Qt::CaseInsensitive));
     if (outPath.isEmpty()) {
@@ -6622,7 +6630,7 @@ QJsonObject AiCadOfficeEngine::editExcelDocument(const QJsonObject &args)
         } else {
             const QString defaultOutDir = AiFileBoundaryPolicy::resolveDefaultOutputDir(args, defaultTempDir());
             outPath = defaultOutDir + QStringLiteral("%1_%2%3")
-                          .arg(baseName, uid, wantLegacyXlsOut ? QStringLiteral(".xls") : QStringLiteral(".xlsx"));
+                          .arg(baseName, uid, wantLegacyXlsOut ? QStringLiteral(".xls") : QLatin1Char('.') + resultExt);
         }
     }
 
@@ -6689,6 +6697,9 @@ QJsonObject AiCadOfficeEngine::editExcelDocument(const QJsonObject &args)
             return makeError(QStringLiteral("Проверка собранного .xlsx после правки не пройдена: %1")
                                  .arg(verifyErr.isEmpty() ? QStringLiteral("отсутствует xl/workbook.xml") : verifyErr));
         }
+        if (verifyPkg.audit().hasDigitalSignatures) {
+            excelStats.warnings.append(QStringLiteral("Книга была подписана; после правки цифровая подпись недействительна."));
+        }
     }
 
     // W3-14: Automatically compute and embed cached <v> values for all supported formulas (no Excel needed)
@@ -6699,12 +6710,22 @@ QJsonObject AiCadOfficeEngine::editExcelDocument(const QJsonObject &args)
         rReq.outputPath = recalcPath;
         rReq.overwriteDest = true;
         rReq.updateComputedCaches = true;
+        rReq.changedAddresses = excelStats.changedAddresses;
+        rReq.recalculateAll = excelStats.cellsMoved;
+        rReq.allowDropSignatures = true;
         AiExcelTargetedEditResult rRes;
         if (AiExcelFormulaEvaluator::applyTargetedEdits(rReq, rRes) && rRes.ok && QFileInfo::exists(recalcPath)) {
             QFile::remove(stagedPackPath);
             QFile::rename(recalcPath, stagedPackPath);
-        } else if (QFileInfo::exists(recalcPath)) {
-            QFile::remove(recalcPath);
+            excelStats.warnings.append(rRes.warnings);
+            if (rRes.dependentCellsRequiringExternalRecalc > 0) {
+                excelStats.warnings.append(QStringLiteral("Формул, которые пересчитает только Excel при открытии файла: %1. До этого их значения пусты.")
+                                               .arg(rRes.dependentCellsRequiringExternalRecalc));
+            }
+        } else {
+            if (QFileInfo::exists(recalcPath)) QFile::remove(recalcPath);
+            removeStagedPack();
+            return makeError(QStringLiteral("Файл не изменён: %1").arg(rRes.error.isEmpty() ? QStringLiteral("не удалось пересчитать формулы.") : rRes.error));
         }
     }
 

@@ -4,11 +4,16 @@
 #include <QtTest>
 #include <QDomDocument>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
+#include <QRandomGenerator>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QThread>
+#include <algorithm>
 #include <functional>
 #ifdef Q_OS_UNIX
 #include <sys/wait.h>
@@ -619,7 +624,8 @@ private slots:
     {
         const Merged m = merge(oneSheet(grid({{"Объект:", "ЖК Север"}, head(), {1, "Кабель", "ВВГ", "м", 100}})));
         QCOMPARE(mergedQty(m, "Кабель"), QString("100"));
-        QCOMPARE(mergedQty(m, "Наименование"), QString("<absent>"));
+        // The summary has its own header row with this word; the header of the source must not add a second one.
+        QCOMPARE(m.text.count("|Наименование|"), 1);
     }
     void defect_mergeKeepsItemWithWordTotalInRemark()
     {
@@ -698,6 +704,217 @@ private slots:
             {"VLOOKUP(3,E1:F3,2,FALSE)", "three"}, {"VLOOKUP(4,E1:F3,2,TRUE)", "three"}, {"VLOOKUP(0,E1:F3,2)", "#N/A"}, {"MATCH(4,E1:E3)", "2"}, {"INDEX(E1:F3,3,2)", "five"}, {"_xlfn.XLOOKUP(4,E1:E3,F1:F3,\"none\",-1)", "three"}, {"TEXT(0.285,\"0.0%\")", "28.5%"}, {"TRIM(\"  a   b \")", "a b"}, {"MID(\"abcdef\",2,3)", "bcd"}, {"SUBTOTAL(9,A1:A3)", "6"}};
         for (const auto &x : t) { const QString g = calc(x.first, c); if (g != x.second) bad << x.first + "=" + g + " expected " + x.second; }
         QVERIFY2(bad.isEmpty(), qPrintable(bad.join("; ")));
+    }
+    // 600 random formulas; expected values are written by excel_formula_reference.py, which follows Microsoft's
+    // function pages. AICORE_EXCEL_CASES names a larger file made by the same script.
+    void ok_randomFormulasMatchReference()
+    {
+        const QString other = qEnvironmentVariable("AICORE_EXCEL_CASES");
+        QFile file(other.isEmpty() ? QFINDTESTDATA("excel_formula_cases.json") : other);
+        QVERIFY2(file.open(QIODevice::ReadOnly), "excel_formula_cases.json is missing");
+        QStringList bad;
+        int checked = 0;
+        for (const QJsonValue &b : QJsonDocument::fromJson(file.readAll()).array()) {
+            Cells cells;
+            const QJsonObject grid = b.toObject().value("cells").toObject();
+            for (auto it = grid.begin(); it != grid.end(); ++it) {
+                const QJsonValue v = it.value();
+                if (v.isDouble()) cells << num(it.key(), v.toDouble());
+                else if (v.isBool()) cells << QPair<QString, QString>{it.key(), QStringLiteral("<c r=\"%1\" t=\"b\"><v>%2</v></c>").arg(it.key()).arg(int(v.toBool()))};
+                else if (v.isObject()) cells << QPair<QString, QString>{it.key(), QStringLiteral("<c r=\"%1\" t=\"e\"><v>%2</v></c>").arg(it.key(), v.toObject().value("error").toString())};
+                else if (v.toString().isEmpty()) cells << fml(it.key(), "\"\"");
+                else cells << str(it.key(), v.toString());
+            }
+            const QJsonArray cases = b.toObject().value("cases").toArray();
+            for (int i = 0; i < cases.size(); ++i) cells << fml(QString("Z%1").arg(100 + i), cases.at(i).toArray().at(0).toString());
+            const auto results = evalFile(oneSheet(cells)).cellsByAddress;
+            for (int i = 0; i < cases.size(); ++i) {
+                const QJsonValue want = cases.at(i).toArray().at(1);
+                const AiExcelEvalCellResult got = results.value(QString("S!Z%1").arg(100 + i));
+                ++checked;
+                bool same = false;
+                if (want.isDouble()) {
+                    const double a = want.toDouble(), x = got.computed.numberValue;
+                    same = got.computed.kind == AiExcelEvalValue::Kind::Number && qAbs(a - x) <= 1e-9 * qMax(1.0, qMax(qAbs(a), qAbs(x)));
+                } else if (want.isBool()) {
+                    same = got.computed.kind == AiExcelEvalValue::Kind::Bool && got.computed.boolValue == want.toBool();
+                } else if (want.isObject()) {
+                    same = got.computed.kind == AiExcelEvalValue::Kind::Error && got.computed.errorCode == want.toObject().value("error").toString();
+                } else {
+                    same = want.toString() == "?" ? got.computed.kind == AiExcelEvalValue::Kind::Unknown
+                                                  : got.computed.kind == AiExcelEvalValue::Kind::String && got.computed.stringValue == want.toString();
+                }
+                if (!same) bad << QString("%1 = %2 %3, expected %4").arg(cases.at(i).toArray().at(0).toString(), shown(got), got.reason, QString::fromUtf8(QJsonDocument(QJsonArray{want}).toJson(QJsonDocument::Compact)));
+            }
+        }
+        QVERIFY(checked >= 600);
+        QVERIFY2(bad.isEmpty(), qPrintable(QString("%1 of %2 differ\n").arg(bad.size()).arg(checked) + bad.mid(0, 60).join('\n')));
+    }
+    // No row of a specification may disappear silently: every non-empty row is an item, an uncertain item or a
+    // reported skipped row, ordinary quantities are read exactly, and `complete` is false when data was not read.
+    void ok_noRowIsLostInRandomLayouts()
+    {
+        const int layouts = qEnvironmentVariableIntValue("AICORE_EXCEL_LAYOUTS") > 0 ? qEnvironmentVariableIntValue("AICORE_EXCEL_LAYOUTS") : 300;
+        QStringList bad;
+        const int only = qEnvironmentVariableIntValue("AICORE_EXCEL_LAYOUT"); // prints one layout
+        for (int seed = only ? only : 1; seed <= (only ? only : layouts); ++seed) {
+            QRandomGenerator rnd(seed);
+            const auto any = [&](const QStringList &l) { return l.at(rnd.bounded(int(l.size()))); };
+            const auto chance = [&](int percent) { return rnd.bounded(100) < percent; };
+            QMap<int, QMap<int, QString>> xml;
+            QMap<int, QString> expected; // row -> "item:qty", "uncertain", "total", "other"
+            QStringList merges;
+            QSet<int> hidden;
+            const auto put = [&](int r, int c, const QVariant &v) {
+                const QString ref = QChar('A' + c) + QString::number(r);
+                const auto cell = v.typeId() == QMetaType::QString ? str(ref, v.toString()) : num(ref, v.toDouble());
+                xml[r].insert(c, cell.second);
+            };
+            int row = 1;
+            for (int k = rnd.bounded(4); k > 0; --k) {
+                if (chance(70)) { put(row, rnd.bounded(3), any({"Объект: школа на 550 мест", "Ведомость материалов", "Стадия Р", "Составил: Иванов И.И.", "Количество листов в комплекте см. содержание"})); expected[row] = "other"; }
+                ++row;
+            }
+            int serial = 0;
+            for (int table = 1 + rnd.bounded(3); table > 0; --table) {
+                // Header: any column order, one or two rows, units in the header, a row of column numbers.
+                QStringList roles{"name", "qty"};
+                for (const char *extra : {"pos", "mark", "unit", "mass", "note"}) if (chance(60)) roles.append(extra);
+                std::shuffle(roles.begin(), roles.end(), rnd);
+                if (roles.removeOne("note")) roles.append("note"); // remarks stand last
+                const int shift = rnd.bounded(2);
+                const bool twoRows = chance(30), unitInHeader = !roles.contains("unit") && chance(50);
+                const QHash<QString, QStringList> words{
+                    {"name", {"Наименование", "Наименование и техническая характеристика", "Наименование работ", "Name"}},
+                    {"qty", unitInHeader ? QStringList{"Кол-во, шт", "Количество, м"} : QStringList{"Кол-во", "Количество", "Кол.", "Qty"}},
+                    {"pos", {"Поз.", "№ п/п", "№"}}, {"mark", {"Тип, марка", "Марка", "Обозначение"}}, {"unit", {"Ед. изм.", "Единица измерения", "Ед."}},
+                    {"mass", {"Масса 1 ед., кг", "Масса, кг"}}, {"note", {"Примечание", "Прим."}}};
+                for (int c = 0; c < roles.size(); ++c) {
+                    put(row, c + shift, any(words.value(roles.at(c))));
+                    if (twoRows) merges << QString("%1%2:%1%3").arg(QChar('A' + c + shift)).arg(row).arg(row + 1);
+                }
+                expected[row] = "other";
+                row += twoRows ? 2 : 1;
+                if (chance(25)) {
+                    for (int c = 0; c < roles.size(); ++c) put(row, c + shift, c + 1);
+                    expected[row++] = "other";
+                }
+                const auto at = [&](const QString &role) { return int(roles.indexOf(role)) + shift; };
+                const bool commas = chance(50);
+                for (int k = 2 + rnd.bounded(9); k > 0; --k) {
+                    const int what = rnd.bounded(100);
+                    if (what < 8) { put(row, at("name"), any({"Раздел: вентиляция", "Электрооборудование", "Крепёж"})); expected[row++] = "other"; continue; }
+                    if (what < 13 && serial > 0) { ++row; continue; }
+                    ++serial;
+                    const double value = chance(50) ? 1 + rnd.bounded(500) : (1 + rnd.bounded(99999)) / 10.0;
+                    if (what < 22) {
+                        put(row, at("name"), any({"Итого", "Итого по разделу", "Всего:", "ИТОГО"}));
+                        put(row, at("qty"), value);
+                        expected[row++] = "total";
+                        continue;
+                    }
+                    if (what > 25) put(row, at("name"), QString("Изделие %1").arg(serial));
+                    if (roles.contains("pos")) put(row, at("pos"), chance(50) ? QVariant(serial) : QVariant(QString("1.%1").arg(serial)));
+                    const bool marked = roles.contains("mark") && chance(70);
+                    if (marked) put(row, at("mark"), any({"М-1", "М-1", "ВВГ 3х1,5", "ГОСТ 10704-91"}));
+                    if (roles.contains("unit") && chance(85)) put(row, at("unit"), any({"шт", "м", "кг", "м2", "компл."}));
+                    if (roles.contains("mass")) put(row, at("mass"), value / 7);
+                    if (roles.contains("note") && chance(30)) put(row, at("note"), any({"в том числе запас", "всего по проекту 5", "учтено в разделе ОВ, итого см. лист 3"}));
+                    const bool named = what > 25 || marked; // a mark names an item as well
+                    const QString ref = QChar('A' + at("qty")) + QString::number(row);
+                    const QString exact = QString::number(value, 'g', 15);
+                    QString text = exact;
+                    if (commas) text.replace('.', ',');
+                    const int form = rnd.bounded(100);
+                    QString kind = named ? "item:" + exact : QString("uncertain");
+                    if (form < 45) put(row, at("qty"), value);
+                    else if (form < 60) put(row, at("qty"), text);
+                    else if (form < 68) { put(row, at("qty"), QString("%1%2%3").arg(1 + rnd.bounded(9)).arg(chance(50) ? QChar(' ') : QChar(0x00A0)).arg(100 + rnd.bounded(900))); if (named) kind = "spaced"; }
+                    else if (form < 78) xml[row].insert(at("qty"), fml(ref, exact + "*1", exact).second);
+                    else if (form < 84) { xml[row].insert(at("qty"), fml(ref, exact + "*1").second); kind = "uncertain"; }
+                    else if (form < 90) { const QString words = any({"по проекту", "см. прим.", "2 шт + 3 м"}); put(row, at("qty"), words); kind = named || words.startsWith('2') ? "uncertain" : "reported"; }
+                    else if (form < 94) { put(row, at("qty"), "#REF!"); xml[row][at("qty")] = QString("<c r=\"%1\" t=\"e\"><v>#REF!</v></c>").arg(ref); kind = "uncertain"; }
+                    else kind = "reported"; // no quantity at all
+                    if (chance(5)) { hidden.insert(row); kind = "hidden"; }
+                    if (xml.contains(row)) expected[row] = kind; // a row can end up without cells
+                    ++row;
+                }
+                if (chance(60)) ++row;
+                if (chance(20)) { put(row, 1, "Примечание: размеры уточнить по месту"); expected[row++] = "other"; }
+            }
+            QString body = "<sheetData>";
+            for (auto it = xml.cbegin(); it != xml.cend(); ++it) body += QString("<row r=\"%1\"%2>").arg(it.key()).arg(hidden.contains(it.key()) ? " hidden=\"1\"" : "") + it.value().values().join(QString()) + "</row>";
+            QString tail;
+            for (const QString &m : merges) tail += QString("<mergeCell ref=\"%1\"/>").arg(m);
+            if (!tail.isEmpty()) tail = "<mergeCells>" + tail + "</mergeCells>";
+            const QString file = book({{"ОВ", body + "</sheetData>", tail, {}}});
+            AiExcelSpecExtractResult x;
+            QString err;
+            if (!AiExcelProEngine::extractSpecificationItems(file, {}, x, &err)) { bad << QString("%1: %2").arg(seed).arg(err); continue; }
+            QMap<int, QStringList> got;
+            for (const AiExcelSpecItem &i : x.items) got[i.row] << "item:" + QString::number(i.qty, 'g', 15);
+            for (const AiExcelSpecItem &i : x.uncertainItems) got[i.row] << "uncertain";
+            for (const AiExcelSpecSkippedRow &s : x.skippedRows) got[s.row] << s.reason;
+            if (only) {
+                for (auto it = xml.cbegin(); it != xml.cend(); ++it) {
+                    QString line = QString::number(it.key()) + ": ";
+                    for (auto c = it.value().cbegin(); c != it.value().cend(); ++c) line += QChar('A' + c.key()) + QString("=") + QString(c.value()).remove(QRegularExpression("<[^>]*>")) + " | ";
+                    qInfo().noquote() << line << got.value(it.key());
+                }
+                qInfo().noquote() << merges.join(' ') << x.warnings;
+            }
+            bool unread = false;
+            for (auto it = expected.cbegin(); it != expected.cend(); ++it) {
+                const QStringList g = got.value(it.key());
+                const QString want = it.value();
+                bool ok = g.size() == 1;
+                if (ok && want.startsWith("item:")) ok = g.first() == want;
+                if (ok && want == "spaced") ok = g.first().startsWith("item:");
+                if (ok && (want == "uncertain" || want == "hidden" || want == "total")) ok = g.first() == want;
+                if (ok && want == "other") ok = !g.first().startsWith("item:");
+                if (ok && want == "reported") ok = !g.first().startsWith("item:");
+                unread = unread || g.contains("no_table");
+                if (!ok) bad << QString("layout %1 row %2: %3, expected %4 | %5").arg(seed).arg(it.key()).arg(g.join('+'), want, QString(xml.value(it.key()).values().join(' ')).remove(QRegularExpression("<[^>]*>")).simplified());
+            }
+            for (int r : got.keys()) if (!expected.contains(r)) bad << QString("layout %1: blank row %2 is %3").arg(seed).arg(r).arg(got.value(r).join('+'));
+            if (unread && x.complete) bad << QString("layout %1: unread table, but complete").arg(seed);
+            if (bad.size() > 60) break;
+        }
+        QVERIFY2(bad.isEmpty(), qPrintable(QString("%1 problems\n").arg(bad.size()) + bad.mid(0, 40).join('\n')));
+    }
+    // Used by excel_edit_safety.py: runs the listed engine calls and writes their results. Does nothing otherwise.
+    void ok_jobsOfExternalScript()
+    {
+        QFile jobs(qEnvironmentVariable("AICORE_EXCEL_JOBS"));
+        if (jobs.fileName().isEmpty()) return;
+        QVERIFY(jobs.open(QIODevice::ReadOnly));
+        QJsonArray results;
+        for (const QJsonValue &v : QJsonDocument::fromJson(jobs.readAll()).array()) {
+            const QString tool = v.toObject().value("tool").toString();
+            const QJsonObject args = v.toObject().value("args").toObject();
+            QJsonObject r;
+            if (tool == "edit") r = AiCadOfficeEngine::editExcelDocument(args);
+            if (tool == "build") r = AiExcelProEngine::buildExcelPro(args);
+            if (tool == "merge") r = AiExcelProEngine::mergeExcelSpecs(args);
+            if (tool == "evaluate") r = evalFile(args.value("file_path").toString()).toJson();
+            if (tool == "extract") {
+                AiExcelSpecExtractResult x;
+                QString err;
+                AiExcelProEngine::extractSpecificationItems(args.value("file_path").toString(), args, x, &err);
+                QJsonArray rows;
+                const auto add = [&](const QString &kind, const QString &sheet, int row, const QString &name, const QString &unit, const QJsonValue &qty) {
+                    rows.append(QJsonObject{{"kind", kind}, {"sheet", sheet}, {"row", row}, {"name", name}, {"unit", unit}, {"qty", qty}});
+                };
+                for (const AiExcelSpecItem &i : x.items) add("item", i.sheet, i.row, i.name, i.unit, i.qty);
+                for (const AiExcelSpecItem &i : x.uncertainItems) add("uncertain", i.sheet, i.row, i.name, i.unit, i.qty);
+                for (const AiExcelSpecSkippedRow &i : x.skippedRows) add(i.reason, i.sheet, i.row, i.text, {}, {});
+                r = {{"ok", err.isEmpty()}, {"error", err}, {"complete", x.complete}, {"rows", rows}, {"warnings", QJsonArray::fromStringList(x.warnings)}};
+            }
+            results.append(r);
+        }
+        QFile out(jobs.fileName() + ".out");
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        out.write(QJsonDocument(results).toJson(QJsonDocument::Compact));
     }
     void ok_namesSheetsAndCycles()
     {
