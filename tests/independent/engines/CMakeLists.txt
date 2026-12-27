@@ -22,7 +22,12 @@ foreach(_t IN LISTS _tests)
         "${AICORE_SRC}/src/core/documents" "${AICORE_SRC}/src/core/twin" "${AICORE_SRC}/src/core/runtime"
         "${AICORE_SRC}/src/core/contracts" "${AICORE_SRC}/src/core/artifacts")
     target_link_libraries(${_n} PRIVATE "${AICORE_LIB}" Qt6::Core Qt6::Gui Qt6::Network Qt6::Sql Qt6::Xml Qt6::Pdf Qt6::Test)
-    if(_n STREQUAL "tst_AuditScenario") # the only audit that runs the chat window
+    if(_n STREQUAL "tst_AuditUi") # every window of the desktop program, app/ included
+        file(GLOB _app "${AICORE_SRC}/app/Ai*.cpp" "${AICORE_SRC}/app/Ai*.h")
+        target_sources(${_n} PRIVATE ${_app})
+        target_include_directories(${_n} PRIVATE "${AICORE_SRC}/app" "${AICORE_SRC}/tests")
+    endif()
+    if(_n MATCHES "tst_Audit(Scenario|Ui)$") # the audits that run the user interface
         string(REPLACE "AiCore." "AiCoreUi." _ui "${AICORE_LIB}")
         target_include_directories(${_n} PRIVATE "${AICORE_SRC}/src/ui")
         target_link_libraries(${_n} PRIVATE "${_ui}" Qt6::Widgets)
