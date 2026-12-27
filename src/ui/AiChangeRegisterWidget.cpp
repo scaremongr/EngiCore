@@ -100,10 +100,6 @@ void AiChangeRegisterWidget::buildUi()
     mRecheckBtn = new QPushButton(tr("Повторная проверка"), this);
     mRecheckBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Refresh, dark, false, 12));
     mRecheckBtn->setEnabled(false);
-    mIncrementalBtn = new QPushButton(tr("Быстрая инкрементальная проверка"), this);
-    mIncrementalBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Bolt, dark, false, 12));
-    mIncrementalBtn->setToolTip(tr("Проверить только изменённые файлы и их связанный подграф через AiIncrementalCheckRunner"));
-    connect(mIncrementalBtn, &QPushButton::clicked, this, &AiChangeRegisterWidget::onRunIncrementalClicked);
     mCancelBtn = new QPushButton(tr("Отмена"), this);
     mCancelBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Stop, dark, false, 12));
     mCancelBtn->setEnabled(false);
@@ -146,7 +142,6 @@ void AiChangeRegisterWidget::buildUi()
     }
     ctrlBar->addWidget(mRunBtn);
     ctrlBar->addWidget(mRecheckBtn);
-    ctrlBar->addWidget(mIncrementalBtn);
     ctrlBar->addWidget(mCancelBtn);
     ctrlBar->addWidget(mScopeCombo);
     ctrlBar->addWidget(mFilterCombo);

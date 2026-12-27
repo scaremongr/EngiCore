@@ -328,7 +328,7 @@ void AiKnowledgeBrowserWidget::refreshStorageBanner()
     else if (sensLbl == QLatin1String("public")) sensLbl = tr("публичный");
 
     mStorageStatusLabel->setText(
-        tr("Локальное хранилище сессий: <b>%1</b> · Класс: %2 · Хранение (TTL): %3 дн. · Шифр.: %4 · Старых JSON: %5")
+        tr("Локальное хранилище сессий: <b>%1</b> · Класс: %2 · Хранение: %3 дн. · Шифр.: %4 · Старых JSON: %5")
             .arg(backendLbl, sensLbl)
             .arg(sum.value(QStringLiteral("retention_days")).toInt(30))
             .arg(sum.value(QStringLiteral("classified_sessions")).toInt(0))
