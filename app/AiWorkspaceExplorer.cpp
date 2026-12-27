@@ -1,4 +1,5 @@
 #include "AiWorkspaceExplorer.h"
+#include "AiDialogTheme.h"
 #include "AiArtifactPreviewPane.h"
 
 #include <QButtonGroup>
@@ -784,7 +785,7 @@ void AiWorkspaceExplorer::setSessionFiles(const QStringList &attachedFiles,
         const QString ext = fi.suffix().trimmed().toLower();
         const QString label = gen.second.trimmed().isEmpty() ? fi.fileName() : gen.second.trimmed();
         auto *item = new QListWidgetItem(
-            QStringLiteral("✨ %1 %2 [результат]").arg(iconForExt(ext), label),
+            QStringLiteral("✨ %1 %2").arg(iconForExt(ext), label),
             mSessionFilesList);
         item->setData(Qt::UserRole, absPath);
         item->setToolTip(QDir::toNativeSeparators(absPath));
@@ -889,5 +890,6 @@ void AiWorkspaceExplorer::applyTheme(bool dark)
         "QPushButton#wsPrimaryActionBtn { background-color: %6; color: #ffffff; border: 1px solid %6; border-radius: 6px; padding: 5px 8px; font-weight: 600; }"
         "QPushButton#wsPrimaryActionBtn:hover { background-color: %7; }"
         "QPushButton#wsPrimaryActionBtn:disabled { background-color: %8; color: %5; border-color: %3; }")
-        .arg(bg, panel, border, text, muted, accent, accentHover, pillBg));
+        .arg(bg, panel, border, text, muted, accent, accentHover, pillBg)
+        + AiDialogTheme::placeholderStyle(dark));
 }

@@ -281,10 +281,10 @@ void AiSecurityAuditWidget::updateKpiLabels(const AiSecurityAuditSummary &summar
     if (mChainBadge) {
         if (summary.chainIntegrity.valid) {
             mChainBadge->setText(tr("✅ SHA-256: %1 зап.").arg(summary.chainIntegrity.verifiedRecordCount));
-            mChainBadge->setStyleSheet(QStringLiteral("font-weight: 600; color: #16a34a;"));
+            mChainBadge->setStyleSheet(QStringLiteral("font-weight: 600; color: %1;").arg(AiDialogTheme::palette(AiDialogTheme::isDark(this)).success.name()));
         } else {
             mChainBadge->setText(tr("⚠️ SHA-256: НАРУШЕНИЕ"));
-            mChainBadge->setStyleSheet(QStringLiteral("font-weight: 600; color: #dc2626;"));
+            mChainBadge->setStyleSheet(QStringLiteral("font-weight: 600; color: %1;").arg(AiDialogTheme::palette(AiDialogTheme::isDark(this)).danger.name()));
         }
     }
 }

@@ -213,6 +213,8 @@ public:
                                    int statusCode,
                                    int retryAfterSec,
                                    const QByteArray &body = QByteArray());
+    /// What the user can do about an error of the model server; empty when nothing certain can be said.
+    static QString adviceForError(const QString &error);
     static QString formatHttpErrorForUser(int statusCode,
                                           const QByteArray &body,
                                           const QString &prefix = QString());

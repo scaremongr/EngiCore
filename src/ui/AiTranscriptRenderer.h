@@ -38,6 +38,7 @@ struct AiChatFileCard {
     qint64 sizeBytes = 0;
     QString targetKey; // Logical document/plot identity (e.g. "plot:12345" or canonical path) for iterative superseding
     int versionNum = 0;      // 1, 2, 3... when regenerated across turns
+    bool isInput = false;    // the tool only read this file: a link to it is fine, a result it is not
     bool superseded = false; // true when a newer version of the same deliverable exists later in the chat
 };
 

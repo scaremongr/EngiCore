@@ -1,4 +1,5 @@
 #include "AiStandaloneMainWindow.h"
+#include "AiDialogTheme.h"
 #include "AiArtifactPreviewPane.h"
 #include "AiFirstRunWizard.h"
 #include "AiStandaloneHostBridge.h"
@@ -688,9 +689,8 @@ void AiStandaloneMainWindow::updateStatusBarIndicators()
             }
         }
         if (showTwin) {
-            const QString fg = hasError
-                ? QStringLiteral("#dc2626")
-                : (inSync ? QStringLiteral("#16a34a") : QStringLiteral("#d97706"));
+            const AiDialogPalette pal = AiDialogTheme::palette(AiDialogTheme::isDark(this));
+            const QString fg = (hasError ? pal.danger : inSync ? pal.success : pal.warn).name();
             mTwinStatusBtn->setText(summary);
             mTwinStatusBtn->setToolTip(tip);
             mTwinStatusBtn->setStyleSheet(QStringLiteral(
@@ -992,6 +992,20 @@ void AiStandaloneMainWindow::saveWindowState()
 
 void AiStandaloneMainWindow::closeEvent(QCloseEvent *event)
 {
+    QStringList lost;
+    if (const int running = mChatDock ? mChatDock->runningSessionsCount() : 0) {
+        lost << tr("Работа ещё идёт (сессий: %1). Если закрыть окно, она прервётся. Уже сохранённые файлы останутся.").arg(running);
+    }
+    for (const QString &draft : mChatDock ? mChatDock->unsentDrafts() : QStringList()) {
+        const QString line = draft.simplified();
+        lost << tr("Набранный текст не отправлен и пропадёт: «%1»").arg(line.size() > 80 ? line.left(79) + QStringLiteral("…") : line);
+        if (lost.size() == 5) break;
+    }
+    if (!lost.isEmpty() && !AiDialogTheme::confirm(this, tr("Закрыть программу"), lost.join(QStringLiteral("\n\n")),
+                                                   tr("Закрыть программу?"), tr("Закрыть"), tr("Остаться"))) {
+        event->ignore();
+        return;
+    }
     saveWindowState();
     for (QDialog *dlg : {mChangeRegisterDialog.data(),
                          mSecurityAuditDialog.data(),

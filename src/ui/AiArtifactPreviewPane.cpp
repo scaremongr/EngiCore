@@ -414,7 +414,7 @@ AiArtifactPreviewPane::AiArtifactPreviewPane(QWidget *parent)
     mBadge = new QLabel(this);
     mBadge->setObjectName(QStringLiteral("aiPreviewBadge"));
     mBadge->setStyleSheet(QStringLiteral(
-        "background-color: #16a34a; color: white; border-radius: 4px; padding: 1px 6px; font-size: 8pt;"));
+        "background-color: #15803d; color: white; border-radius: 4px; padding: 1px 6px; font-size: 8pt;"));
     mBadge->hide();
     auto *openBtn = AiDialogTheme::makeIconToolButton(AiIcon::ExternalLink, mDark, tr("Открыть файл"), false, 24, 12, this);
     openBtn->setObjectName(QStringLiteral("aiPreviewOpenBtn"));
@@ -596,6 +596,8 @@ void AiArtifactPreviewPane::refreshNow()
 
 QString AiArtifactPreviewPane::setSessionFiles(const QList<QPair<QString, QString>> &generatedFiles)
 {
+    mLabels.clear();
+    for (const auto &gen : generatedFiles) mLabels.insert(QDir::cleanPath(QFileInfo(gen.first).absoluteFilePath()), gen.second);
     QHash<QString, QString> stamps;
     QString newest;
     qint64 newestTime = -1;
@@ -856,14 +858,14 @@ void AiArtifactPreviewPane::loadModel3d(bool isRefresh)
 
 void AiArtifactPreviewPane::setStatus(const QString &text, bool error)
 {
-    mStatus->setStyleSheet(error ? QStringLiteral("color: #dc2626;") : QString());
+    mStatus->setStyleSheet(error ? QStringLiteral("color: %1;").arg(AiDialogTheme::palette(mDark).danger.name()) : QString());
     mStatus->setText(text);
     mStatus->setVisible(!text.isEmpty());
 }
 
 void AiArtifactPreviewPane::updateChrome()
 {
-    mTitle->setText(mPath.isEmpty() ? tr("Предпросмотр") : QFileInfo(mPath).fileName());
+    mTitle->setText(mPath.isEmpty() ? tr("Предпросмотр") : mLabels.value(mPath, QFileInfo(mPath).fileName()));
     mTitle->setToolTip(QDir::toNativeSeparators(mPath));
     const bool pdf = mKind == Kind::Pdf;
     const bool dwg = mKind == Kind::Dwg;
@@ -1011,9 +1013,11 @@ void AiArtifactPreviewPane::applyTheme(bool dark)
     AiDialogTheme::apply(this, dark);
     if (auto *b = findChild<QToolButton *>(QStringLiteral("aiPreviewOpenBtn"))) {
         AiDialogTheme::applyIconToolButton(b, AiIcon::ExternalLink, dark, false, 24, 12);
+        b->setStyleSheet(AiDialogTheme::iconToolButtonStyle(dark, false));
     }
     if (auto *b = findChild<QToolButton *>(QStringLiteral("aiPreviewHideBtn"))) {
         AiDialogTheme::applyIconToolButton(b, AiIcon::Close, dark, true, 24, 11);
+        b->setStyleSheet(AiDialogTheme::iconToolButtonStyle(dark, true));
     }
     if (mMarkupBtn) mMarkupBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Edit, dark, false, 12));
     if (mRegionBtn) mRegionBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Search, dark, false, 12));

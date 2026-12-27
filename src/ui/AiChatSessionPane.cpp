@@ -554,6 +554,12 @@ void AiChatSessionPane::setDropHighlightVisible(bool visible)
 
 bool AiChatSessionPane::eventFilter(QObject *watched, QEvent *event)
 {
+    if (event && watched == mModeBar && event->type() == QEvent::Resize && mEconomyBtn && mProjectTeamBtn) {
+        // In a narrow chat two readable signs (names in the hints) are better than two cut words.
+        const bool narrow = mModeBar->width() < 420;
+        mEconomyBtn->setText(narrow ? QStringLiteral("⚡") : tr("⚡ Эконом"));
+        mProjectTeamBtn->setText(narrow ? QStringLiteral("👥") : tr("👥 Команда"));
+    }
     if (event) {
         switch (event->type()) {
         case QEvent::DragEnter: {
@@ -740,7 +746,7 @@ void AiChatSessionPane::applyThemeAndFont()
         mInputEdit->setStyleSheet(
             QStringLiteral("QPlainTextEdit { font-size: %1pt; color: %2; background: transparent; border: none; padding: 1px 2px; } ")
                 .arg(mChatFontPointSize)
-                .arg(inpFg) + scrollCss);
+                .arg(inpFg) + scrollCss + AiDialogTheme::placeholderStyle(dark));
     }
 
     if (mChatSearchBar) {
@@ -905,8 +911,8 @@ void AiChatSessionPane::applyThemeAndFont()
                 "QFrame#aiDeliverablesBar QPushButton { min-height: 22px; max-height: 23px; padding: 0px 8px; border-radius: 4px; font-size: 8.2pt; "
                 "  background-color: #143624; color: #dcfce7; border: 1px solid #22c55e; }"
                 "QFrame#aiDeliverablesBar QPushButton:hover { background-color: #166534; color: #ffffff; }"
-                "QFrame#aiDeliverablesBar QPushButton#aiDeliverablePrimaryBtn { background-color: #16a34a; color: #ffffff; font-weight: bold; border: 1px solid #22c55e; }"
-                "QFrame#aiDeliverablesBar QPushButton#aiDeliverablePrimaryBtn:hover { background-color: #15803d; }"));
+                "QFrame#aiDeliverablesBar QPushButton#aiDeliverablePrimaryBtn { background-color: #15803d; color: #ffffff; font-weight: bold; border: 1px solid #22c55e; }"
+                "QFrame#aiDeliverablesBar QPushButton#aiDeliverablePrimaryBtn:hover { background-color: #166534; }"));
         } else {
             mDeliverablesBar->setStyleSheet(QStringLiteral(
                 "QFrame#aiDeliverablesBar { background-color: #f0fdf4; border: 1px solid #16a34a; border-radius: 6px; }"
@@ -914,8 +920,8 @@ void AiChatSessionPane::applyThemeAndFont()
                 "QFrame#aiDeliverablesBar QPushButton { min-height: 22px; max-height: 23px; padding: 0px 8px; border-radius: 4px; font-size: 8.2pt; "
                 "  background-color: #ffffff; color: #14532d; border: 1px solid #86efac; }"
                 "QFrame#aiDeliverablesBar QPushButton:hover { background-color: #dcfce7; border-color: #16a34a; }"
-                "QFrame#aiDeliverablesBar QPushButton#aiDeliverablePrimaryBtn { background-color: #16a34a; color: #ffffff; font-weight: bold; border: 1px solid #15803d; }"
-                "QFrame#aiDeliverablesBar QPushButton#aiDeliverablePrimaryBtn:hover { background-color: #15803d; }"));
+                "QFrame#aiDeliverablesBar QPushButton#aiDeliverablePrimaryBtn { background-color: #15803d; color: #ffffff; font-weight: bold; border: 1px solid #15803d; }"
+                "QFrame#aiDeliverablesBar QPushButton#aiDeliverablePrimaryBtn:hover { background-color: #166534; }"));
         }
     }
 
@@ -927,7 +933,7 @@ void AiChatSessionPane::applyThemeAndFont()
                 "  background-color: #3d3118; color: #fde68a; border: 1px solid #b45309; }"
                 "QFrame#aiStagingBar QPushButton:hover { background-color: #4f3f1f; color: #ffffff; }"
                 "QFrame#aiStagingBar QPushButton#aiStagingApproveBtn { background-color: #15803d; color: #ffffff; border: 1px solid #22c55e; font-weight: bold; }"
-                "QFrame#aiStagingBar QPushButton#aiStagingApproveBtn:hover { background-color: #16a34a; }"));
+                "QFrame#aiStagingBar QPushButton#aiStagingApproveBtn:hover { background-color: #166534; }"));
             mStagingLabel->setStyleSheet("border: none; background: transparent; color: #fde68a; font-weight: bold; font-size: 8.5pt;");
         } else {
             mStagingBar->setStyleSheet(QStringLiteral(
@@ -935,8 +941,8 @@ void AiChatSessionPane::applyThemeAndFont()
                 "QFrame#aiStagingBar QPushButton { min-height: 23px; max-height: 24px; padding: 0px 9px; border-radius: 5px; font-size: 8.5pt; "
                 "  background-color: #ffffff; color: #78350f; border: 1px solid #fcd34d; }"
                 "QFrame#aiStagingBar QPushButton:hover { background-color: #fef3c7; border-color: #f59e0b; }"
-                "QFrame#aiStagingBar QPushButton#aiStagingApproveBtn { background-color: #16a34a; color: #ffffff; border: 1px solid #15803d; font-weight: bold; }"
-                "QFrame#aiStagingBar QPushButton#aiStagingApproveBtn:hover { background-color: #15803d; }"));
+                "QFrame#aiStagingBar QPushButton#aiStagingApproveBtn { background-color: #15803d; color: #ffffff; border: 1px solid #15803d; font-weight: bold; }"
+                "QFrame#aiStagingBar QPushButton#aiStagingApproveBtn:hover { background-color: #166534; }"));
             mStagingLabel->setStyleSheet("border: none; background: transparent; color: #78350f; font-weight: bold; font-size: 8.5pt;");
         }
     }
@@ -1080,6 +1086,12 @@ void AiChatSessionPane::setupUi()
     mChatView->installEventFilter(this);
     mChatView->viewport()->setAcceptDrops(true);
     mChatView->viewport()->installEventFilter(this);
+    // A panel that appears below, or a smaller window, takes height from the chat. Who reads the end keeps seeing the end.
+    QScrollBar *chatBar = mChatView->verticalScrollBar();
+    connect(chatBar, &QScrollBar::valueChanged, this, [this, chatBar](int v) { mChatAtEnd = v >= chatBar->maximum() - 4; });
+    connect(chatBar, &QScrollBar::rangeChanged, this, [this, chatBar](int, int max) {
+        if (mChatAtEnd && !mWelcomeCardsVisible) chatBar->setValue(max);
+    });
     mChatView->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
     connect(mChatView, &QTextBrowser::anchorClicked, this, &AiChatSessionPane::onAnchorClicked);
     root->addWidget(mChatView, 1);
@@ -1114,6 +1126,7 @@ void AiChatSessionPane::setupUi()
         setAttachBarCollapsed(!mAttachBarCollapsed);
     });
     mAttachLabel = new QLabel(tr("Прикреплённые документы:"), mAttachBar);
+    mAttachLabel->setMinimumWidth(40); // in a narrow window the text gives way, not the buttons
     mTwinStatusBtn = new QPushButton(mAttachBar);
     mTwinStatusBtn->setObjectName(QStringLiteral("aiAttachTwinStatusBtn"));
     mTwinStatusBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
@@ -1151,7 +1164,7 @@ void AiChatSessionPane::setupUi()
     mReviewDocsBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
     mReviewDocsBtn->setToolTip(tr("Запустить инженерное ревью прикреплённых документов и файлов"));
     auto *clearDocsBtn = new QPushButton(tr("Сброс"), mAttachBar);
-    clearDocsBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    clearDocsBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     connect(mRegisterCorrBtn, &QPushButton::clicked, this, &AiChatSessionPane::onRegisterScanInCorrespondenceClicked);
     connect(mReviewDocsBtn, &QPushButton::clicked, this, &AiChatSessionPane::onReviewAttachedDocsClicked);
     connect(clearDocsBtn, &QPushButton::clicked, this, &AiChatSessionPane::onClearAttachedDocsClicked);
@@ -1286,6 +1299,7 @@ void AiChatSessionPane::setupUi()
     choicesHdr->setSpacing(4);
     mChoicesLabel = new QLabel(tr("Выберите вариант:"), mChoicesBar);
     mChoicesLabel->setObjectName(QStringLiteral("aiChoicesTitle"));
+    mChoicesLabel->setTextFormat(Qt::PlainText); // the question of a model
     mChoicesLabel->setWordWrap(true);
     mChoicesMultiToggle = new QPushButton(tr("☑ Несколько"), mChoicesBar);
     mChoicesMultiToggle->setObjectName(QStringLiteral("aiChoiceMultiToggle"));
@@ -1516,13 +1530,14 @@ void AiChatSessionPane::setupUi()
     mEconomyBtn->setCheckable(true);
     mEconomyBtn->setChecked(mEconomyMode);
     mEconomyBtn->setCursor(Qt::PointingHandCursor);
-    mEconomyBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    mEconomyBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     mEconomyBtn->setFixedHeight(kFooterPillH);
     mEconomyBtn->setToolTip(tr(
         "Режим экономии токенов (−65% входных токенов на каждый шаг):\n"
         "• Компактный системный гайд (~1.5K вместо ~16K токенов; подробности подгружаются по требованию)\n"
         "• Компактные схемы всех 94 инструментов и умеренный лимит вывода инструментов\n"
         "Особенно полезно для GigaChat, YandexGPT (32K), DeepSeek, Qwen, GLM, Kimi и локальной Ollama."));
+    mEconomyBtn->setAccessibleName(tr("Эконом"));
     connect(mEconomyBtn, &QPushButton::toggled, this, &AiChatSessionPane::onEconomyModeToggled);
     footerRow->addWidget(mEconomyBtn, 0, Qt::AlignVCenter);
 
@@ -1531,13 +1546,15 @@ void AiChatSessionPane::setupUi()
     mProjectTeamBtn->setCheckable(true);
     mProjectTeamBtn->setChecked(mProjectTeamMode);
     mProjectTeamBtn->setCursor(Qt::PointingHandCursor);
-    mProjectTeamBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    mProjectTeamBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     mProjectTeamBtn->setFixedHeight(kFooterPillH);
     mProjectTeamBtn->setToolTip(tr(
         "Режим «Проектная команда» (ГИП-оркестратор поверх project_twin.json):\n"
         "• Декомпозирует задачу на изолированные субагенты дисциплин (АР, КР, ЭОМ/ОВ/ВК, Нормоконтролёр)\n"
         "• Каждый субагент работает строго в режиме ТОЛЬКО ЧТЕНИЕ в коротком контексте и возвращает структурированную сводку\n"
         "• ГИП собирает единый отчёт и список мероприятий к согласованию."));
+    mProjectTeamBtn->setAccessibleName(tr("Проектная команда"));
+    mModeBar->installEventFilter(this);
     connect(mProjectTeamBtn, &QPushButton::toggled, this, &AiChatSessionPane::onProjectTeamModeToggled);
     footerRow->addWidget(mProjectTeamBtn, 0, Qt::AlignVCenter);
 
@@ -2521,6 +2538,46 @@ void AiChatSessionPane::resetConversation()
     mSessionDirty = false;
     mChatView->clear();
     mWelcomeCardsAnchorPos = 0;
+    appendSystemNote(welcomeNoteHtml());
+
+    // Welcome quick-start cards for engineers (auto-hidden as soon as the dialog starts)
+    mWelcomeCardsVisible = true;
+    appendWelcomeQuickStartCards();
+    emit statusChanged(mCurrentSessionId);
+}
+
+QString AiChatSessionPane::withActionNames(const QString &answer)
+{
+    const qsizetype note = answer.lastIndexOf(QStringLiteral("⚠ Не выполнено"));
+    if (note < 0) return answer;
+    QStringList lines = answer.mid(note).split(QLatin1Char('\n'));
+    static const QRegularExpression kStep(QStringLiteral("^- ([a-z0-9_]+): "));
+    for (QString &line : lines) {
+        const QRegularExpressionMatch m = kStep.match(line);
+        if (m.hasMatch()) line = QStringLiteral("- %1: %2").arg(AiTranscriptRenderer::friendlyToolName(m.captured(1)), line.mid(m.capturedLength()));
+    }
+    return answer.left(note) + lines.join(QLatin1Char('\n'));
+}
+
+QString AiChatSessionPane::draftTargetName(const QString &filePath) const
+{
+    const QString path = QDir::cleanPath(filePath);
+    for (const AiStagedAction &a : mStagedActions) {
+        if (a.toolName != QLatin1String("save_local_file")) continue;
+        if (QDir::cleanPath(a.arguments.value(QStringLiteral("file_path")).toString()).compare(path, Qt::CaseInsensitive) == 0)
+            return QFileInfo(a.arguments.value(QStringLiteral("target_path")).toString()).fileName();
+    }
+    return QString();
+}
+
+QString AiChatSessionPane::welcomeNoteHtml() const
+{
+    if (mProfiles.isEmpty() && !mCustomCoreTransport) {
+        return tr("<b>Модель не подключена.</b> Без неё ИИ-инженер не отвечает на вопросы.<br>"
+                  "Откройте <b>Настройки → Модели → «Добавить»</b> и выберите локальный сервер (Ollama, LM Studio), "
+                  "облачный сервис с ключом API или подписку CLI. Затем нажмите «Проверить» и «Сохранить».<br>"
+                  "Файлы и папки можно прикрепить уже сейчас: перетащите их в это окно.");
+    }
     const auto p = currentProfile();
     const int savedCount = AiSessionStore::listSessions().size();
     const QString sessionsHint = savedCount > 0
@@ -2530,18 +2587,13 @@ void AiChatSessionPane::resetConversation()
                        ? AiHostRegistry::identity().storageLabelLoc
                        : tr("локально"))
         : QString();
-    appendSystemNote(tr("Профиль: <b>%1</b> · модель <code>%2</code> · %3<br>"
+    return tr("Профиль: <b>%1</b> · модель <code>%2</code> · %3<br>"
                         "Режим: <b>%4</b> · Подсказка: правый клик по документу проекта → «Добавить в чат ИИ» или перетащите файл/скриншот (<code>Ctrl+V</code>) в поле ввода.%5")
                          .arg(p.displayName.toHtmlEscaped(),
                               p.model.toHtmlEscaped(),
                               p.supportsVision ? tr("<b>👁 Vision</b>") : tr("<b>📝 Текст</b>"),
                               mModeCombo ? mModeCombo->currentText().toHtmlEscaped() : tr("Режим плана"),
-                              sessionsHint));
-
-    // Welcome quick-start cards for engineers (auto-hidden as soon as the dialog starts)
-    mWelcomeCardsVisible = true;
-    appendWelcomeQuickStartCards();
-    emit statusChanged(mCurrentSessionId);
+                              sessionsHint);
 }
 
 void AiChatSessionPane::appendWelcomeQuickStartCards()
@@ -2731,6 +2783,7 @@ void AiChatSessionPane::saveCurrentSession(bool sync)
             if (!fc.targetKey.isEmpty()) o.insert(QStringLiteral("target_key"), fc.targetKey);
             if (fc.versionNum > 0) o.insert(QStringLiteral("version_num"), fc.versionNum);
             if (fc.superseded) o.insert(QStringLiteral("superseded"), true);
+            if (fc.isInput) o.insert(QStringLiteral("is_input"), true);
             arr.append(o);
         }
         return arr;
@@ -2983,6 +3036,7 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
                 fc.targetKey = fo.value(QStringLiteral("target_key")).toString();
                 fc.versionNum = fo.value(QStringLiteral("version_num")).toInt(0);
                 fc.superseded = fo.value(QStringLiteral("superseded")).toBool(false);
+                fc.isInput = fo.value(QStringLiteral("is_input")).toBool(false);
                 out.append(fc);
             }
         }
@@ -3718,7 +3772,8 @@ void AiChatSessionPane::onRetryLastClicked()
         appendSystemNote(tr("Нет предыдущего запроса для повтора."));
         return;
     }
-    mInputEdit->setPlainText(lastUserText);
+    const QString draft = unsentDraft(); // what was typed meanwhile stays
+    mInputEdit->setPlainText(draft.isEmpty() || draft == lastUserText ? lastUserText : lastUserText + QStringLiteral("\n\n") + draft);
     mInputEdit->setFocus();
     QTextCursor cur = mInputEdit->textCursor();
     cur.movePosition(QTextCursor::End);
@@ -4387,6 +4442,10 @@ void AiChatSessionPane::applySharedSettings(const AiSettingsData &shared,
         mMsgCountAtLastPrompt = 0;
     }
     updateAttachmentsBar();
+    if (mWelcomeCardsVisible && !mTranscript.isEmpty()) {
+        mTranscript.first().rawText = welcomeNoteHtml();
+        rerenderTranscript();
+    }
     if (fontChanged) {
         applyThemeAndFont();
     } else {
@@ -4402,7 +4461,12 @@ void AiChatSessionPane::focusInput()
 
 bool AiChatSessionPane::hasUnsentDraft() const
 {
-    return mInputEdit && !mInputEdit->toPlainText().trimmed().isEmpty();
+    return !unsentDraft().isEmpty();
+}
+
+QString AiChatSessionPane::unsentDraft() const
+{
+    return mInputEdit ? mInputEdit->toPlainText().trimmed() : QString();
 }
 
 QString AiChatSessionPane::lastAssistantPreviewText() const

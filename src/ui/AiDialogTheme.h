@@ -113,6 +113,10 @@ public:
     /// Applies the unified QPalette + QSS stylesheet onto any configuration dialog or modal.
     static void apply(QWidget *dialog, bool dark);
 
+    /// Asks before something is lost. The safe answer is the default one and the answer to Esc.
+    static bool confirm(QWidget *parent, const QString &title, const QString &whatHappens, const QString &question,
+                        const QString &yesText, const QString &noText);
+
     /// Builds a crisp anti-aliased HiDPI (1x + 2x DPR) QPainter vector icon.
     static QIcon icon(AiIcon id, const QColor &color, int logicalSize = 16);
     static QIcon navIcon(AiIcon id, bool dark, int logicalSize = 16);
@@ -154,6 +158,8 @@ public:
 
     /// Styles a top-level footer bar frame (subtle top border + card background).
     static QString footerBarStyle(bool dark);
+    static QString placeholderStyle(bool dark);
+    static QString iconToolButtonStyle(bool dark, bool dangerHover);
 
     /// Styles a left sidebar container frame (subtle right border + sidebar surface).
     static QString sidebarFrameStyle(bool dark);

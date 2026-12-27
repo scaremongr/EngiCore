@@ -2,12 +2,54 @@
 
 #include <QApplication>
 #include <QColor>
+#include <QCoreApplication>
 #include <QGuiApplication>
+#include <QHash>
 #include <QPalette>
 #include <QSettings>
 #include <QStyle>
 #include <QStyleFactory>
 #include <QStyleHints>
+#include <QTranslator>
+
+namespace {
+
+/// Russian texts of the toolkit itself: buttons of message boxes, edit menus, file list headers. The release is packed
+/// without the translation files of Qt, so the few texts that the user meets live here.
+class ToolkitTexts : public QTranslator
+{
+public:
+    using QTranslator::QTranslator;
+    bool isEmpty() const override { return false; }
+    QString translate(const char *context, const char *source, const char *, int) const override
+    {
+        if (!context || context[0] != 'Q' || !source || qstrcmp(context, "QShortcut") == 0) return QString();
+        static const QHash<QByteArray, QString> kTexts = {
+            {"OK", QStringLiteral("ОК")}, {"&OK", QStringLiteral("&ОК")},
+            {"Save", QStringLiteral("Сохранить")}, {"Save All", QStringLiteral("Сохранить все")},
+            {"Open", QStringLiteral("Открыть")}, {"Close", QStringLiteral("Закрыть")},
+            {"&Yes", QStringLiteral("&Да")}, {"Yes to &All", QStringLiteral("Да для &всех")},
+            {"&No", QStringLiteral("&Нет")}, {"N&o to All", QStringLiteral("Н&ет для всех")},
+            {"Cancel", QStringLiteral("Отмена")}, {"Discard", QStringLiteral("Не сохранять")},
+            {"Don't Save", QStringLiteral("Не сохранять")}, {"Apply", QStringLiteral("Применить")},
+            {"Reset", QStringLiteral("Сбросить")}, {"Restore Defaults", QStringLiteral("По умолчанию")},
+            {"Help", QStringLiteral("Справка")}, {"Abort", QStringLiteral("Прервать")},
+            {"Retry", QStringLiteral("Повторить")}, {"Ignore", QStringLiteral("Пропустить")},
+            {"Show Details...", QStringLiteral("Подробнее…")}, {"Hide Details...", QStringLiteral("Скрыть подробности")},
+            {"&Undo", QStringLiteral("&Отменить")}, {"&Redo", QStringLiteral("&Повторить")},
+            {"Cu&t", QStringLiteral("&Вырезать")}, {"&Copy", QStringLiteral("&Копировать")},
+            {"&Paste", QStringLiteral("Вст&авить")}, {"Delete", QStringLiteral("Удалить")},
+            {"Select All", QStringLiteral("Выделить всё")}, {"&Select All", QStringLiteral("&Выделить всё")},
+            {"Copy &Link Location", QStringLiteral("Копировать &адрес ссылки")},
+            {"&Step up", QStringLiteral("&Больше")}, {"Step &down", QStringLiteral("&Меньше")},
+            {"Name", QStringLiteral("Имя")}, {"Size", QStringLiteral("Размер")},
+            {"Type", QStringLiteral("Тип")}, {"Kind", QStringLiteral("Тип")},
+            {"Date Modified", QStringLiteral("Изменён")}};
+        return kTexts.value(QByteArray::fromRawData(source, qsizetype(qstrlen(source))));
+    }
+};
+
+} // namespace
 
 AiStandaloneHostBridge::AiStandaloneHostBridge(QObject *parent)
     : QObject(parent)
@@ -27,6 +69,10 @@ void AiStandaloneHostBridge::install()
 {
     auto &inst = instance();
     AiHostRegistry::setHost(&inst);
+    if (auto *app = QCoreApplication::instance(); app && !app->property("aiToolkitTexts").toBool()) {
+        app->setProperty("aiToolkitTexts", true);
+        app->installTranslator(new ToolkitTexts(app));
+    }
     inst.applyApplicationPalette();
 }
 

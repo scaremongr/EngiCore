@@ -82,6 +82,7 @@ public:
 protected:
     bool eventFilter(QObject *obj, QEvent *ev) override;
     void showEvent(QShowEvent *ev) override;
+    void reject() override; // asks before edited values are thrown away
 
 private:
     void clampToAvailableScreen();
@@ -89,6 +90,8 @@ private:
     AiSettingsData mData;
     int mEditedIdx = 0;
     bool mGeometryClampedOnShow = false;
+    std::function<QByteArray()> mFormState;
+    QByteArray mStateAtOpen;
     QListWidget *mProfilesList = nullptr;
     QPushButton *mEvalBtn = nullptr;
     std::function<void()> mOnDeleteProfile;
