@@ -1760,11 +1760,13 @@ namespace AiDwgCore.Spatial
 
             foreach (var ent in br.Entities)
             {
-                if (ent == null || ent.IsInvisible || ent is Viewport || ent is AttributeDefinition)
+                if (ent == null || ent.IsInvisible || ent is Viewport || ent is Ray || ent is XLine)
                     continue;
 
                 bool isXref = ent is Insert ins && !(ent is TableEntity) && XrefResolver.IsXrefBlock(ins.Block);
-                if (isXref)
+                Box2D b = isXref ? Box2D.Empty : ComputeEntityBounds(ent, Xform2D.Identity, 0);
+                // Without known bounds the entity is always returned: it must be drawn or reported, never dropped.
+                if (isXref || !b.IsValid)
                 {
                     int idx = entries.Count;
                     entries.Add(new IndexedEntity
@@ -1772,15 +1774,12 @@ namespace AiDwgCore.Spatial
                         Entity = ent,
                         LocalBox = Box2D.Empty,
                         Order = order++,
-                        IsXref = true
+                        IsXref = isXref
                     });
                     if (xrefIndices == null) xrefIndices = new List<int>(8);
                     xrefIndices.Add(idx);
                     continue;
                 }
-
-                Box2D b = ComputeEntityBounds(ent, Xform2D.Identity, 0);
-                if (!b.IsValid) continue;
 
                 int entryIdx = entries.Count;
                 entries.Add(new IndexedEntity

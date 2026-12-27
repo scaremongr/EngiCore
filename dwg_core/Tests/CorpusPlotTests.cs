@@ -682,6 +682,20 @@ namespace AiDwgCore.Tests
             check(text.Contains("SHOWN") && !text.Contains("SECRET"), "Corpus attributes: hidden attribute printed: " + text);
             check(text.Contains("LOOSETAG") && !text.Contains("DEFAULTVALUE"), "Corpus attributes: a loose definition prints its tag: " + text);
 
+            // Large drawings go through a spatial index: nothing without a computable size may get lost in it.
+            var big = new CadDocument(ACadVersion.AC1032);
+            for (int i = 0; i < 150; i++) big.ModelSpace.Entities.Add(new Line(new XYZ(i, 0, 0), new XYZ(i, 5, 0)));
+            big.ModelSpace.Entities.Add(new AttributeDefinition { Tag = "BIGTAG", Value = "V", Prompt = "p", Height = 5, InsertPoint = new XYZ(10, 45, 0) });
+            Export(big, dir, "big", "Model", out string bigPdf);
+            using (var rd = PdfDocument.Open(bigPdf)) text = rd.GetPage(1).Text;
+            check(text.Contains("BIGTAG"), "Corpus attributes: a loose definition is lost in a large drawing: " + text);
+            big.ModelSpace.Entities.Add(new Solid3D());
+            var view = Box2D.Empty;
+            view.Include(new XY(0, 0));
+            view.Include(new XY(160, 60));
+            DrawModel(big, dir, view, out var lost);
+            check(lost.ToString().Contains("Solid3D"), "Corpus index: an object without geometry is not reported in a large drawing: " + lost);
+
             // An unused sheet does not make the preview incomplete.
             var png = DwgRenderer.Render(new JObject { ["file_path"] = Path.Combine(dir, "attr.dwg"), ["output_dir"] = dir });
             check(png.Value<bool>("complete") && png.Value<int>("skipped_count") == 0, "Corpus layouts: empty layouts are counted as lost: " + png["skipped_count"]);
