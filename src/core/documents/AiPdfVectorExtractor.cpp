@@ -509,6 +509,8 @@ private:
                     // Switched off: neither drawn nor counted.
                 } else if (f.get(x, "Subtype").isName("Image")) {
                     ++o.rasterImagesCount;
+                } else if (x.type == PdfObj::Stream && --formsLeft < 0) {
+                    damaged = true; // drawings nested in each other without end
                 } else if (x.type == PdfObj::Stream && depth < 16) {
                     const GState saved = gs;
                     const QList<PdfObj> mx = f.get(x, "Matrix").array;
@@ -540,6 +542,8 @@ private:
         layer = outerLayer;
         hidden = outerHidden;
     }
+
+    int formsLeft = 1000000;
 
     static void skipInlineImage(PdfLexer &lx, const QByteArray &data)
     {

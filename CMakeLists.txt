@@ -81,6 +81,7 @@ set(AICORE_CORE_HEADERS
     src/core/documents/AiExcelWorkbookModel.h
     src/core/documents/AiPdfDocumentReader.h
     src/core/documents/AiPdfMerger.h
+    src/core/documents/AiPdfPreflight.h
     src/core/documents/AiPdfObjects.h
     src/core/documents/AiPdfVectorExtractor.h
     src/core/documents/AiPdfVisualDiffEngine.h
@@ -216,6 +217,7 @@ set(AICORE_CORE_SOURCES
     src/core/documents/AiExcelWorkbookModel.cpp
     src/core/documents/AiPdfDocumentReader.cpp
     src/core/documents/AiPdfMerger.cpp
+    src/core/documents/AiPdfPreflight.cpp
     src/core/documents/AiPdfVectorExtractor.cpp
     src/core/documents/AiPdfVisualDiffEngine.cpp
     src/core/documents/AiRasterToCadVectorizer.cpp

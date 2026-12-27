@@ -23,7 +23,7 @@
 
 namespace AiPdfObjects {
 
-constexpr qsizetype kMaxStreamBytes = 512 * 1024 * 1024;
+constexpr qsizetype kMaxStreamBytes = 256 * 1024 * 1024;
 
 // ── PDF objects ─────────────────────────────────────────────────────────────
 struct PdfObj
@@ -246,9 +246,110 @@ private:
 };
 
 // ── Stream filters ──────────────────────────────────────────────────────────
-inline QByteArray inflate(const QByteArray &in)
+/// Size of a zlib stream when unpacked, counted without storing it; stops above `limit`.
+inline qsizetype unpackedSize(const QByteArray &in, qsizetype limit)
+{
+    struct Codes { quint16 count[16] = {}; quint16 symbol[288] = {}; };
+    qsizetype pos = 2, total = 0;
+    quint32 buffer = 0;
+    int have = 0;
+    bool ended = false;
+    auto bits = [&](int n) -> int {
+        while (have < n) {
+            if (pos >= in.size()) { ended = true; return 0; }
+            buffer |= quint32(quint8(in.at(pos++))) << have;
+            have += 8;
+        }
+        const int v = int(buffer & ((1u << n) - 1));
+        buffer >>= n;
+        have -= n;
+        return v;
+    };
+    auto build = [](Codes &c, const quint8 *lengths, int n) {
+        c = Codes();
+        for (int i = 0; i < n; ++i) ++c.count[lengths[i]];
+        c.count[0] = 0;
+        quint16 at[16] = {};
+        for (int i = 1; i < 15; ++i) at[i + 1] = quint16(at[i] + c.count[i]);
+        for (int i = 0; i < n; ++i) if (lengths[i]) c.symbol[at[lengths[i]]++] = quint16(i);
+    };
+    auto decode = [&](const Codes &c) -> int {
+        int code = 0, first = 0, index = 0;
+        for (int len = 1; len < 16; ++len) {
+            code |= bits(1);
+            if (ended) return -1;
+            const int count = c.count[len];
+            if (code - count < first) return c.symbol[index + (code - first)];
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        return -1;
+    };
+    static const int lenBase[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+    static const int lenExtra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+    for (bool last = false; !last && !ended && total <= limit;) {
+        last = bits(1) == 1;
+        const int type = bits(2);
+        if (type == 0) {
+            have = 0;
+            buffer = 0;
+            if (pos + 4 > in.size()) break;
+            const int n = quint8(in.at(pos)) | (quint8(in.at(pos + 1)) << 8);
+            pos += 4 + n;
+            total += n;
+            continue;
+        }
+        if (type == 3) break;
+        quint8 lengths[320] = {};
+        int nLit = 288, nDist = 30;
+        if (type == 1) {
+            for (int i = 0; i < 288; ++i) lengths[i] = i < 144 ? 8 : (i < 256 ? 9 : (i < 280 ? 7 : 8));
+            for (int i = 0; i < 30; ++i) lengths[288 + i] = 5;
+        } else {
+            static const int order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+            nLit = bits(5) + 257;
+            nDist = bits(5) + 1;
+            const int nCode = bits(4) + 4;
+            quint8 small[19] = {};
+            for (int i = 0; i < nCode; ++i) small[order[i]] = quint8(bits(3));
+            Codes codes;
+            build(codes, small, 19);
+            for (int i = 0; i < nLit + nDist;) {
+                const int s = decode(codes);
+                if (s < 0) return total;
+                if (s < 16) { lengths[i++] = quint8(s); continue; }
+                const quint8 prev = s == 16 && i > 0 ? lengths[i - 1] : quint8(0);
+                for (int k = s == 16 ? 3 + bits(2) : (s == 17 ? 3 + bits(3) : 11 + bits(7)); k > 0 && i < nLit + nDist; --k) lengths[i++] = prev;
+            }
+        }
+        if (nLit > 288) break;
+        Codes lit, dist;
+        build(lit, lengths, nLit);
+        build(dist, lengths + nLit, nDist);
+        while (total <= limit) {
+            const int s = decode(lit);
+            if (s < 0) return total;
+            if (s < 256) { ++total; continue; }
+            if (s == 256) break;
+            if (s > 285) return total;
+            total += lenBase[s - 257] + bits(lenExtra[s - 257]);
+            const int d = decode(dist);
+            if (d < 0 || d > 29) return total;
+            bits(d < 4 ? 0 : d / 2 - 1);
+        }
+    }
+    return total;
+}
+
+inline QByteArray inflate(const QByteArray &in, bool *tooLarge = nullptr)
 {
     if (in.isEmpty()) return {};
+    // Deflate packs at most 1032 to 1, so only long streams have to be measured.
+    if (in.size() > kMaxStreamBytes / 1032 && unpackedSize(in, kMaxStreamBytes) > kMaxStreamBytes) {
+        if (tooLarge) *tooLarge = true;
+        return {};
+    }
     const quint32 guess = quint32(qBound<qsizetype>(4096, in.size() * 6, kMaxStreamBytes / 4));
     QByteArray framed(4, '\0');
     for (int i = 0; i < 4; ++i) framed[i] = char((guess >> (24 - 8 * i)) & 0xFF);
@@ -420,6 +521,10 @@ public:
     const QList<PageNode> &pages() const { return mPages; }
     /// The object table was rebuilt, or an object it lists could not be read.
     bool damaged() const { return mDamaged; }
+    /// The last decoded stream was refused because of its size.
+    bool tooLarge() const { return mTooLarge; }
+    /// A node of the page tree is its own ancestor.
+    bool cyclicPages() const { return mCyclicPages; }
 
     const QByteArray &data() const { return mData; }
     const QHash<QByteArray, PdfObj> &trailer() const { return mTrailer; }
@@ -455,6 +560,7 @@ public:
     QByteArray decode(const PdfObj &stream, bool *ok = nullptr)
     {
         if (ok) *ok = true;
+        mTooLarge = false;
         QByteArray data = stream.bytes;
         QList<PdfObj> filters, parms;
         const PdfObj f = get(stream, "Filter"), dp = get(stream, "DecodeParms");
@@ -467,7 +573,7 @@ public:
             const QByteArray n = filters.at(i).bytes;
             const PdfObj &pr = parms.at(i);
             const bool had = !data.isEmpty();
-            if (n == "FlateDecode" || n == "Fl") data = inflate(data);
+            if (n == "FlateDecode" || n == "Fl") data = inflate(data, &mTooLarge);
             else if (n == "LZWDecode" || n == "LZW") data = lzwDecode(data, num(pr, "EarlyChange", 1) != 0);
             else if (n == "ASCII85Decode" || n == "A85") data = ascii85(data);
             else if (n == "ASCIIHexDecode" || n == "AHx") data = QByteArray::fromHex(data.left(data.indexOf('>') < 0 ? data.size() : data.indexOf('>')));
@@ -691,7 +797,9 @@ private:
         PageNode root;
         root.geometry.box = QRectF(0, 0, 612, 792);
         QSet<int> seen;
-        walk(get(resolve(mTrailer.value("Root")), "Pages"), root, QRectF(), seen, 0);
+        const PdfObj pages = resolve(mTrailer.value("Root")).dict.value("Pages");
+        mWalkPath = {pages.type == PdfObj::Ref ? int(pages.num) : -1};
+        walk(resolve(pages), root, QRectF(), seen, 0);
     }
 
     void walk(const PdfObj &node, PageNode inherited, QRectF media, QSet<int> &seen, int depth)
@@ -709,11 +817,14 @@ private:
             const PdfObj kids = get(node, "Kids");
             for (const PdfObj &k : kids.array) {
                 if (k.type == PdfObj::Ref) {
+                    if (mWalkPath.contains(int(k.num))) { mCyclicPages = true; continue; }
                     if (seen.contains(int(k.num))) continue;
                     seen.insert(int(k.num));
                 }
                 inherited.ref = k;
+                mWalkPath.append(k.type == PdfObj::Ref ? int(k.num) : -1);
                 walk(resolve(k), inherited, media, seen, depth + 1);
+                mWalkPath.removeLast();
             }
             return;
         }
@@ -731,6 +842,9 @@ private:
     QList<PageNode> mPages;
     qsizetype mStartXref = 0;
     bool mDamaged = false;
+    bool mTooLarge = false;
+    bool mCyclicPages = false;
+    QList<int> mWalkPath;
 };
 
 inline QByteArray pdfNumber(double v)
