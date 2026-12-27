@@ -258,9 +258,67 @@ namespace AiDwgCore.Builder.Macros
 
         private static bool HasTableRows(JObject spec)
         {
-            bool hasHdr = spec["headers"] is JArray hArr && hArr.Count > 0;
-            bool hasData = spec["rows"] is JArray rArr && rArr.OfType<JArray>().Any(rr => rr.Count > 0);
-            return hasHdr || hasData;
+            return ReadHeaders(spec).Count > 0 || ReadRows(spec).Any(r => r.Count > 0);
+        }
+
+        private static List<string> ReadHeaders(JObject spec)
+        {
+            return spec["headers"] is JArray list ? list.Select(h => h?.ToString() ?? "").ToList() : new List<string>();
+        }
+
+        /// <summary>
+        /// Rows as lists of cells. A row may also be an object with the column names as keys, and a single row may come
+        /// without its own brackets. What cannot be placed into columns is named, never dropped silently.
+        /// </summary>
+        private static List<List<string>> ReadRows(JObject spec)
+        {
+            var rows = new List<List<string>>();
+            if (!(spec["rows"] is JArray list) || list.Count == 0) return rows;
+            var headers = ReadHeaders(spec);
+            string name = (spec.Value<string>("title") ?? "").Trim();
+            string table = name.Length > 0 ? $"Таблица «{name}»" : "Таблица";
+
+            if (list.All(t => t is JValue))
+            {
+                var cells = list.Select(t => t.ToString()).ToList();
+                if (headers.Count == 1) rows.AddRange(cells.Select(c => new List<string> { c }));
+                else if (headers.Count == 0 || cells.Count == headers.Count) rows.Add(cells);
+                else Core.BuildNotes.Warn($"{table}: строки не выведены — в rows нужен список строк, а передан один список из {cells.Count} значений при {headers.Count} столбцах.");
+                return rows;
+            }
+
+            int skipped = 0;
+            var unknown = new List<string>();
+            foreach (var item in list)
+            {
+                if (item is JArray cells)
+                {
+                    rows.Add(cells.Select(c => c?.ToString() ?? "").ToList());
+                }
+                else if (item is JObject o && (o["cells"] ?? o["values"]) is JArray own)
+                {
+                    rows.Add(own.Select(c => c?.ToString() ?? "").ToList());
+                }
+                else if (item is JObject named)
+                {
+                    var row = headers.Select(h => "").ToList();
+                    foreach (var p in named.Properties())
+                    {
+                        int at = headers.FindIndex(h => h.Trim().Equals(p.Name.Trim(), StringComparison.OrdinalIgnoreCase));
+                        if (at >= 0) row[at] = p.Value?.ToString() ?? "";
+                        else if (!unknown.Contains(p.Name)) unknown.Add(p.Name);
+                    }
+                    if (row.Any(c => c.Length > 0)) rows.Add(row);
+                    else skipped++;
+                }
+                else
+                {
+                    skipped++;
+                }
+            }
+            if (skipped > 0) Core.BuildNotes.Warn($"{table}: не выведено строк: {skipped} из {list.Count} — их значения не удалось разложить по столбцам.");
+            if (unknown.Count > 0) Core.BuildNotes.Warn($"{table}: нет столбцов для полей строк: {string.Join(", ", unknown.Take(10))}. Эти значения не выведены.");
+            return rows;
         }
 
         private static void PopulateTableAndBlock(
@@ -282,23 +340,8 @@ namespace AiDwgCore.Builder.Macros
             bool rawUnits = spec.Value<bool?>("raw_units") ?? false;
             double unitMult = rawUnits ? 1.0 : scale;
 
-            var headers = new List<string>();
-            if (spec["headers"] is JArray hArr)
-                foreach (var h in hArr) headers.Add(h?.ToString() ?? "");
-
-            var dataRows = new List<List<string>>();
-            if (spec["rows"] is JArray rArr)
-            {
-                foreach (var rTok in rArr)
-                {
-                    if (rTok is JArray cArr)
-                    {
-                        var row = new List<string>(cArr.Count);
-                        foreach (var c in cArr) row.Add(c?.ToString() ?? "");
-                        dataRows.Add(row);
-                    }
-                }
-            }
+            var headers = ReadHeaders(spec);
+            var dataRows = ReadRows(spec);
 
             int colCount = Math.Max(headers.Count, dataRows.Count > 0 ? dataRows.Max(r => r.Count) : 0);
             if (colCount == 0) return;
@@ -550,20 +593,8 @@ namespace AiDwgCore.Builder.Macros
             var createdLayouts = new List<Layout>();
             if (doc == null || tableSpec == null) return createdLayouts;
 
-            var headers = new List<string>();
-            if (tableSpec["headers"] is JArray hArr)
-                foreach (var h in hArr) headers.Add(h?.ToString() ?? "");
-
-            var allRows = new List<List<string>>();
-            if (tableSpec["rows"] is JArray rArr)
-            {
-                foreach (var rt in rArr.OfType<JArray>())
-                {
-                    var row = new List<string>(rt.Count);
-                    foreach (var c in rt) row.Add(c?.ToString() ?? "");
-                    allRows.Add(row);
-                }
-            }
+            var headers = ReadHeaders(tableSpec);
+            var allRows = ReadRows(tableSpec);
 
             int colCount = Math.Max(headers.Count, allRows.Count > 0 ? allRows.Max(r => r.Count) : 0);
             if (colCount == 0) return createdLayouts;

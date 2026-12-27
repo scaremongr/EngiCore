@@ -306,9 +306,36 @@ private slots:
     void dockedTableIsOnTheSheet()
     {
         const Dxf d = build({{"scale", "1:100"}, {"spds_grid", J{{"origin", A{0, 0}}, {"x_spacings", A{6000, 6000}}, {"y_spacings", A{5000}}}},
-                             {"tables", A{J{{"title", "SPEC"}, {"dock", "above_stamp"}, {"headers", A{"A", "B"}}, {"rows", A{A{"1", "ROW1"}}}}}}, {"sheet", stamp()}});
+                             {"tables", A{J{{"title", "SPEC"}, {"dock", "above_stamp"}, {"headers", A{"A", "B"}}, {"rows", A{QJsonValue(A{"1", "ROW1"})}}}}}, {"sheet", stamp()}});
         QVERIFY2(!d.texts(d.model).contains("ROW1"), "the table lies on the plan in the model");
         QVERIFY(d.texts(d.paper).contains("ROW1"));
+    }
+
+    /// Models send rows in several shapes. Every value is on the sheet or is named in the answer.
+    void tableRowsAreDrawnOrNamed_data()
+    {
+        QTest::addColumn<QJsonArray>("rows");
+        QTest::addColumn<QString>("drawn");
+        QTest::addColumn<QString>("said");
+        QTest::newRow("rows") << A{QJsonValue(A{"1", "ROW1"}), QJsonValue(A{"2", "ROW2"})} << "ROW1 ROW2" << "";
+        QTest::newRow("one row without brackets") << A{"1", "ROW1"} << "ROW1" << "";
+        QTest::newRow("named values") << A{J{{"a", 1}, {"b", "ROW1"}}} << "ROW1" << "";
+        QTest::newRow("unknown column") << A{J{{"A", 1}, {"mass", "ROW1"}}} << "" << "mass";
+        QTest::newRow("all rows in one list") << A{"1", "ROW1", "2", "ROW2"} << "" << QStringLiteral("не выведены");
+        QTest::newRow("a stray value") << A{QJsonValue(A{"1", "ROW1"}), "ROW2"} << "ROW1" << QStringLiteral("не выведено строк: 1");
+    }
+    void tableRowsAreDrawnOrNamed()
+    {
+        QFETCH(QJsonArray, rows);
+        QFETCH(QString, drawn);
+        QFETCH(QString, said);
+        const Dxf d = build({{"scale", "1:100"}, {"spds_grid", J{{"origin", A{0, 0}}, {"x_spacings", A{6000, 6000}}, {"y_spacings", A{5000}}}},
+                             {"tables", A{J{{"title", "SPEC"}, {"dock", "above_stamp"}, {"headers", A{"A", "B"}}, {"rows", rows}}}}, {"sheet", stamp()}});
+        const QStringList paper = d.texts(d.paper);
+        QVERIFY(paper.contains("SPEC"));
+        for (const QString &w : drawn.split(' ', Qt::SkipEmptyParts)) QVERIFY2(paper.contains(w), qPrintable(w));
+        if (said.isEmpty()) QVERIFY2(!told().contains("SPEC"), qPrintable(told()));
+        else QVERIFY2(told().contains(said), qPrintable(told()));
     }
 
     void emptyTitleBlockStaysEmptyAndIsNamed()
@@ -396,7 +423,7 @@ private slots:
 
     void requestedFormOfTheFirstSheetIsKept()
     {
-        const Dxf d = build({{"sheet", stamp({{"form", 5}})}, {"tables", A{J{{"title", "T"}, {"headers", A{"A", "B"}}, {"rows", A{A{"1", "2"}}}, {"paginate", true}}}}});
+        const Dxf d = build({{"sheet", stamp({{"form", 5}})}, {"tables", A{J{{"title", "T"}, {"headers", A{"A", "B"}}, {"rows", A{QJsonValue(A{"1", "2"})}}, {"paginate", true}}}}});
         QVERIFY(!block(d, QStringLiteral("Штамп_ГОСТ_Форма_5")).isEmpty());
     }
 
