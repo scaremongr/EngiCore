@@ -370,18 +370,18 @@ namespace AiDwgCore.Builder.Macros
 
                 var rows = new JArray
                 {
-                    new JArray("1", "Протяжённость оси трассы", "м", string.Format(CultureInfo.InvariantCulture, "{0:0.0}", totalLenM)),
-                    new JArray("2", string.Format(CultureInfo.InvariantCulture, "Проезжая часть ({0} пол., ш. {1:0.#} м)", lanes, carriageW / upm), "м²", string.Format(CultureInfo.InvariantCulture, "{0:0.0}", carriageAreaM2))
+                    new JArray("1", "Протяжённость оси трассы", "м", Tenths(totalLenM)),
+                    new JArray("2", string.Format(CultureInfo.InvariantCulture, "Проезжая часть ({0} пол., ш. {1:0.#} м)", lanes, carriageW / upm), "м²", Tenths(carriageAreaM2))
                 };
                 int pos = 3;
                 if (shoulderAreaM2 > 0.1)
-                    rows.Add(new JArray((pos++).ToString(), "Обочины укреплённые", "м²", string.Format(CultureInfo.InvariantCulture, "{0:0.0}", shoulderAreaM2)));
+                    rows.Add(new JArray((pos++).ToString(), "Обочины укреплённые", "м²", Tenths(shoulderAreaM2)));
                 if (swAreaM2 > 0.1)
-                    rows.Add(new JArray((pos++).ToString(), "Тротуары с покрытием", "м²", string.Format(CultureInfo.InvariantCulture, "{0:0.0}", swAreaM2)));
+                    rows.Add(new JArray((pos++).ToString(), "Тротуары с покрытием", "м²", Tenths(swAreaM2)));
                 if (curbLenM > 0.1)
-                    rows.Add(new JArray((pos++).ToString(), "Бортовой камень БР 100.30.15", "м", string.Format(CultureInfo.InvariantCulture, "{0:0.0}", curbLenM)));
+                    rows.Add(new JArray((pos++).ToString(), "Бортовой камень БР 100.30.15", "м", Tenths(curbLenM)));
                 if (slopeAreaM2 > 0.1)
-                    rows.Add(new JArray((pos++).ToString(), "Укрепление откосов (засев трав)", "м²", string.Format(CultureInfo.InvariantCulture, "{0:0.0}", slopeAreaM2)));
+                    rows.Add(new JArray((pos++).ToString(), "Укрепление откосов (засев трав)", "м²", Tenths(slopeAreaM2)));
 
                 outPaperTables.Add(new JObject
                 {
@@ -417,8 +417,14 @@ namespace AiDwgCore.Builder.Macros
             double hRidge = spec["height_ridge_mm"] != null ? PrimitiveBuilder.ToDouble(spec["height_ridge_mm"]) : hBase;
             double archRise = PrimitiveBuilder.ToDouble(spec["arch_rise_mm"], 0.0);
 
-            int panels = Math.Max(2, Math.Min(48, spec.Value<int?>("panels") ?? Math.Max(6, (int)Math.Round(span / 2000.0))));
-            if (panels % 2 != 0 && Math.Abs(hRidge - hEdge) > 10.0) panels++; // even panels for symmetric ridge!
+            int panels = Math.Max(2, Math.Min(48, spec.Value<int?>("panels") ?? Math.Max(6, 2 * (int)Math.Ceiling(span / 4000.0 - 1e-9))));
+            if (panels % 2 != 0 && Math.Abs(hRidge - hEdge) > 10.0)
+            {
+                BuildNotes.Warn($"Ферма с коньком: число панелей {panels} нечётное, взято {panels + 1}, чтобы узел был под коньком.");
+                panels++;
+            }
+            bool oddPanels = panels % 2 != 0;
+            if (oddPanels) BuildNotes.Warn($"Число панелей фермы {panels} нечётное: решётка сделана зеркальной, в средней панели крест.");
 
             string bracing = (spec.Value<string>("bracing") ?? spec.Value<string>("style") ?? "warren_v").Trim().ToLowerInvariant();
             string topProfile = BuildNotes.Text(spec, "Гнз 140х140х5", "Сечение верхнего пояса", "top_chord_profile", "chord_profile");
@@ -432,9 +438,9 @@ namespace AiDwgCore.Builder.Macros
             double topH = ParseProfileHeightMm(topProfile, 140.0);
             double botH = ParseProfileHeightMm(botProfile, 120.0);
             double webH = ParseProfileHeightMm(webProfile, 100.0);
-            double topKgM = spec["top_chord_kg_m"] != null ? PrimitiveBuilder.ToDouble(spec["top_chord_kg_m"]) : EstimateProfileKgPerM(topProfile, 21.0);
-            double botKgM = spec["bottom_chord_kg_m"] != null ? PrimitiveBuilder.ToDouble(spec["bottom_chord_kg_m"]) : EstimateProfileKgPerM(botProfile, 17.8);
-            double webKgM = spec["web_kg_m"] != null ? PrimitiveBuilder.ToDouble(spec["web_kg_m"]) : EstimateProfileKgPerM(webProfile, 11.8);
+            double topKgM = spec["top_chord_kg_m"] != null ? PrimitiveBuilder.ToDouble(spec["top_chord_kg_m"]) : EstimateProfileKgPerM(topProfile, 20.69);
+            double botKgM = spec["bottom_chord_kg_m"] != null ? PrimitiveBuilder.ToDouble(spec["bottom_chord_kg_m"]) : EstimateProfileKgPerM(botProfile, 17.55);
+            double webKgM = spec["web_kg_m"] != null ? PrimitiveBuilder.ToDouble(spec["web_kg_m"]) : EstimateProfileKgPerM(webProfile, 11.73);
 
             var lyrSteel = GostStandards.EnsureLayer(doc, "КМ_Стержни", 5, 0.45, "Continuous");
             var lyrNode = GostStandards.EnsureLayer(doc, "КМ_Узлы", 3, 0.25, "Continuous");
@@ -517,7 +523,7 @@ namespace AiDwgCore.Builder.Macros
             bool allVerts = bracing != "warren";
             for (int i = 0; i <= panels; i++)
             {
-                if (!allVerts && i != 0 && i != panels && i != panels / 2) continue;
+                if (!allVerts && i != 0 && i != panels && (oddPanels || i != panels / 2)) continue;
                 totalVertLenMm += GeometryMath2D.Distance(botNodes[i], topNodes[i]);
                 DrawSteelMember(botNodes[i], topNodes[i], webH * 0.9, Math.Max(topH, botH) * 0.48, true);
             }
@@ -530,7 +536,7 @@ namespace AiDwgCore.Builder.Macros
                 XY b0 = botNodes[i], b1 = botNodes[i + 1];
                 double trimD = Math.Max(topH, botH) * 0.58;
 
-                if (bracing == "x_brace" || bracing == "x")
+                if (bracing == "x_brace" || bracing == "x" || (oddPanels && i == panels / 2))
                 {
                     totalDiagLenMm += GeometryMath2D.Distance(b0, t1) + GeometryMath2D.Distance(t0, b1);
                     DrawSteelMember(b0, t1, webH * 0.85, trimD, true);
@@ -552,7 +558,7 @@ namespace AiDwgCore.Builder.Macros
                 }
                 else // warren / warren_v
                 {
-                    bool rise = (i < midPanel) ? (i % 2 == 0) : (i % 2 != 0);
+                    bool rise = (!oddPanels || i < midPanel) ? (i % 2 == 0) : (i % 2 != 0);
                     XY dA = rise ? b0 : t0;
                     XY dB = rise ? t1 : b1;
                     totalDiagLenMm += GeometryMath2D.Distance(dA, dB);
@@ -698,12 +704,12 @@ namespace AiDwgCore.Builder.Macros
 
                 var rows = new JArray
                 {
-                    new JArray("1", "Верхний пояс", topProfile, string.Format(CultureInfo.InvariantCulture, "{0:0.0} м", topM), string.Format(CultureInfo.InvariantCulture, "{0:0.0}", topMass)),
-                    new JArray("2", "Нижний пояс", botProfile, string.Format(CultureInfo.InvariantCulture, "{0:0.0} м", botM), string.Format(CultureInfo.InvariantCulture, "{0:0.0}", botMass)),
-                    new JArray("3", "Раскосы решётки", webProfile, string.Format(CultureInfo.InvariantCulture, "{0:0.0} м", diagM), string.Format(CultureInfo.InvariantCulture, "{0:0.0}", diagMass)),
-                    new JArray("4", "Стойки решётки", webProfile, string.Format(CultureInfo.InvariantCulture, "{0:0.0} м", vertM), string.Format(CultureInfo.InvariantCulture, "{0:0.0}", vertMass)),
-                    new JArray("5", "Фасонки и швы (6%)", $"Лист t=10 ({steelGrade})", "компл.", string.Format(CultureInfo.InvariantCulture, "{0:0.0}", gussetMass)),
-                    new JArray("", $"Итого на 1 ферму {mark}", steelGrade, "", string.Format(CultureInfo.InvariantCulture, "{0:0.0}", totalMass))
+                    new JArray("1", "Верхний пояс", topProfile, Tenths(topM) + " м", Tenths(topMass)),
+                    new JArray("2", "Нижний пояс", botProfile, Tenths(botM) + " м", Tenths(botMass)),
+                    new JArray("3", "Раскосы решётки", webProfile, Tenths(diagM) + " м", Tenths(diagMass)),
+                    new JArray("4", "Стойки решётки", webProfile, Tenths(vertM) + " м", Tenths(vertMass)),
+                    new JArray("5", "Фасонки и швы (6%)", $"Лист t=10 ({steelGrade})", "компл.", Tenths(gussetMass)),
+                    new JArray("", $"Итого на 1 ферму {mark}", steelGrade, "", Tenths(totalMass))
                 };
 
                 outPaperTables.Add(new JObject
@@ -728,17 +734,21 @@ namespace AiDwgCore.Builder.Macros
             return fallback;
         }
 
-        private static double EstimateProfileKgPerM(string profile, double fallback)
+        private static string Tenths(double value) => value.ToString("0.0", CultureInfo.InvariantCulture).Replace('.', ',');
+
+        internal static double EstimateProfileKgPerM(string profile, double fallback)
         {
             if (string.IsNullOrWhiteSpace(profile)) return fallback;
-            // Parse square/rectangular hollow tube "140x140x5" or "140х100х4" -> exact steel cross-section * 7.85 t/m3!
+            // Square or rectangular tube "140x140x5", steel 7.85 t/m3.
             var m = Regex.Match(profile, @"(\d{2,3})\s*[xXхХ\*]\s*(\d{2,3})\s*[xXхХ\*]\s*(\d+(?:[\.,]\d+)?)");
             if (m.Success &&
                 double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double a) &&
                 double.TryParse(m.Groups[2].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double b) &&
                 double.TryParse(m.Groups[3].Value.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double t))
             {
-                double areaMm2 = 2.0 * (a + b - 2.0 * t) * t;
+                // ГОСТ 30245-2003, note 2 to tables 1 and 2: outer corner radius 2t up to 6 mm, 2,5t up to 10 mm, 3t above.
+                double ro = (t <= 6.0 ? 2.0 : t <= 10.0 ? 2.5 : 3.0) * t, ri = ro - t;
+                double areaMm2 = 2.0 * (a + b - 2.0 * t) * t - (4.0 - Math.PI) * (ro * ro - ri * ri);
                 if (areaMm2 > 10.0)
                     return Math.Round(areaMm2 * 0.00785, 2);
             }

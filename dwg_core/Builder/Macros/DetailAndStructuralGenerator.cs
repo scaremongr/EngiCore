@@ -591,17 +591,19 @@ namespace AiDwgCore.Builder.Macros
                     Emit(e);
             }
 
-            EmitRebarLeader(topPts.Last(), new XY(origin.X + widthMm + 12.0 * scale, origin.Y + heightMm + 4.0 * scale),
+            // A thin slab leaves no room between the leaders: they stand at least 9 mm of paper apart.
+            double leaderStep = Math.Max(heightMm * 0.5 + 4.0 * scale, 9.0 * scale), leaderMid = origin.Y + heightMm * 0.5;
+            EmitRebarLeader(topPts.Last(), new XY(origin.X + widthMm + 12.0 * scale, leaderMid + leaderStep),
                 $"Поз. 1: {topCount}Ø{topDiam:0} {topCls}", $"L={barCutLenMm:0} мм");
             EmitRebarLeader(new XY(stX0 + stW, origin.Y + heightMm * 0.5), new XY(origin.X + widthMm + 12.0 * scale, origin.Y + heightMm * 0.5),
                 $"Поз. 3: Ø{stDiam:0} {stCls}", $"Хомут ш.{stStep:0}");
-            EmitRebarLeader(botPts.Last(), new XY(origin.X + widthMm + 12.0 * scale, origin.Y - 4.0 * scale),
+            EmitRebarLeader(botPts.Last(), new XY(origin.X + widthMm + 12.0 * scale, leaderMid - leaderStep),
                 $"Поз. 2: {botCount}Ø{botDiam:0} {botCls}", $"L={barCutLenMm:0} мм");
 
             Emit(new TextEntity($"Сечение 1-1 ({elemName}, {concreteClass})")
             {
-                InsertPoint = new XYZ(origin.X + widthMm * 0.5, origin.Y + heightMm + 14.0 * scale, 0),
-                AlignmentPoint = new XYZ(origin.X + widthMm * 0.5, origin.Y + heightMm + 14.0 * scale, 0),
+                InsertPoint = new XYZ(origin.X + widthMm * 0.5, origin.Y + Math.Max(heightMm + 14.0 * scale, heightMm * 0.5 + leaderStep + 6.0 * scale), 0),
+                AlignmentPoint = new XYZ(origin.X + widthMm * 0.5, origin.Y + Math.Max(heightMm + 14.0 * scale, heightMm * 0.5 + leaderStep + 6.0 * scale), 0),
                 Height = 3.5 * scale,
                 WidthFactor = 0.85,
                 HorizontalAlignment = TextHorizontalAlignment.Center,
@@ -692,6 +694,7 @@ namespace AiDwgCore.Builder.Macros
                 DrawHalfSegment(rightBreakX, halfL, breakOnRight: false);
             }
 
+            void Mark(MText m) { AnnotationLayoutSolver.Pin(m); Emit(m); } // the number belongs to its arrow
             // GOST Section Cut Symbol "1 — 1" on longitudinal view (at 28% span, looking right)
             double cutX = elevX + drawSpan * 0.28;
             double cutStub = Math.Max(95.0, heightMm * 0.24);
@@ -710,7 +713,7 @@ namespace AiDwgCore.Builder.Macros
             double botArrY = origin.Y - cutGap - cutStub * 0.65;
             Emit(new Line(new XYZ(cutX, topArrY, 0), new XYZ(cutX + arrLen, topArrY, 0)) { Layer = lyrDim });
             Emit(new Line(new XYZ(cutX, botArrY, 0), new XYZ(cutX + arrLen, botArrY, 0)) { Layer = lyrDim });
-            Emit(new MText("1")
+            Mark(new MText("1")
             {
                 InsertPoint = new XYZ(cutX + arrLen + 2.5 * scale, topArrY, 0),
                 Height = 3.2 * scale,
@@ -718,7 +721,7 @@ namespace AiDwgCore.Builder.Macros
                 Style = ts, Layer = lyrText,
                 BackgroundFillFlags = BackgroundFillFlags.UseDrawingWindowColor, BackgroundScale = 1.1
             });
-            Emit(new MText("1")
+            Mark(new MText("1")
             {
                 InsertPoint = new XYZ(cutX + arrLen + 2.5 * scale, botArrY, 0),
                 Height = 3.2 * scale,

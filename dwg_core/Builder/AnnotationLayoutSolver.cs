@@ -64,6 +64,12 @@ namespace AiDwgCore.Builder
 
     internal static class AnnotationLayoutSolver
     {
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Entity, object> Pinned =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<Entity, object>();
+
+        /// <summary>Keeps a label where its generator put it.</summary>
+        internal static void Pin(Entity label) => Pinned.GetValue(label, _ => new object());
+
         private sealed class LabelSlot
         {
             public Entity Entity;
@@ -148,7 +154,7 @@ namespace AiDwgCore.Builder
                         Attachment = att,
                         PlainText = txt,
                         CurrentObb = TextMetrics.ComputeTextObb(txt, anchor, h, wf, rot, att),
-                        IsFixed = isStampOrTable || keep?.Contains(ent) == true
+                        IsFixed = isStampOrTable || keep?.Contains(ent) == true || Pinned.TryGetValue(ent, out _)
                     });
                 }
                 else if (ent is MText mt)
@@ -170,7 +176,7 @@ namespace AiDwgCore.Builder
                         Attachment = mt.AttachmentPoint,
                         PlainText = txt,
                         CurrentObb = TextMetrics.ComputeTextObb(txt, anchor, mt.Height, wf, mt.Rotation, mt.AttachmentPoint, mt.RectangleWidth),
-                        IsFixed = isStampOrTable || keep?.Contains(ent) == true
+                        IsFixed = isStampOrTable || keep?.Contains(ent) == true || Pinned.TryGetValue(ent, out _)
                     };
 
                     // Detect if this MText sits on a BuildGostLeader horizontal shelf — couple shelf, leg(s), and subtext!
@@ -231,7 +237,7 @@ namespace AiDwgCore.Builder
                         Attachment = AttachmentPointType.BottomLeft,
                         PlainText = txt,
                         CurrentObb = TextMetrics.ComputeTextObb(txt, anchor, th, 0.85, ml.ContextData.TextRotation, AttachmentPointType.BottomLeft),
-                        IsFixed = keep?.Contains(ent) == true
+                        IsFixed = keep?.Contains(ent) == true || Pinned.TryGetValue(ent, out _)
                     });
                 }
                 else if (ent is TableEntity || ent is Dimension || (ent is Viewport vp && !vp.RepresentsPaper))

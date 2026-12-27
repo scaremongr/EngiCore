@@ -273,7 +273,7 @@ namespace AiDwgCore.Builder.Macros
                     if (!string.IsNullOrWhiteSpace(op.Mark))
                     {
                         string markStr = op.Mark.Trim();
-                        double markH = 2.2 * scale;
+                        double markH = 2.5 * scale;
                         double markW = TextMetrics.MeasureLineWidth(markStr, markH, 0.85);
                         // Account for projected text half-extent along wall normal so vertical-wall marks NEVER clip the wall!
                         double normalTextHalf = Math.Abs(nx) * (markW * 0.5) + Math.Abs(ny) * (markH * 0.5);

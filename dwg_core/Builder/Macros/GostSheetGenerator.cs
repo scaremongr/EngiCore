@@ -107,12 +107,48 @@ namespace AiDwgCore.Builder.Macros
             // Texts and dimensions are sized for the scale of the drawing: the view keeps it while the drawing fits.
             double SheetScale(Box2D box, double margin, double vpW, double vpH)
             {
-                double fit = PickAutoGostScale(box.Width * mmPerUnit * margin, box.Height * mmPerUnit * margin, vpW, vpH, defaultModelScale);
-                if (!(spec.Value<bool?>("_drawing_scale_given") ?? false)) return fit;
-                if (box.Width * mmPerUnit <= vpW * defaultModelScale && box.Height * mmPerUnit <= vpH * defaultModelScale) return defaultModelScale;
-                BuildNotes.Warn($"Лист «{layoutName}»: чертёж не помещается в масштабе {GostStandards.FormatScaleLabel(defaultModelScale)}, вид сделан {GostStandards.FormatScaleLabel(fit)}, тексты и размеры на бумаге будут мельче.");
+                double w = box.Width * mmPerUnit, h = box.Height * mmPerUnit;
+                double current = defaultModelScale;
+                bool given = spec.Value<bool?>("_drawing_scale_given") ?? false, paperSized = spec.Value<bool?>("_paper_sized") ?? false;
+                bool fits = w <= vpW * current && h <= vpH * current;
+                double fit = PickAutoGostScale(w * margin, h * margin, vpW, vpH, current);
+                if (fits && (given || paperSized)) fit = current;
+                else if (given) fit = PickAutoGostScale(w * 1.02, h * 1.02, vpW, vpH, current);
+                var ask = BuildNotes.Fit;
+                string larger = fits ? null : FormatFor(w / current, h / current, vpW, vpH);
+                if (paperSized)
+                {
+                    if (fits) return current;
+                    if (ask != null && larger != null && spec["format"] == null && spec["paper_format"] == null)
+                    {
+                        ask.Format = larger;
+                        ask.ChangeFormat = true;
+                        return fit;
+                    }
+                }
+                else if (ask != null)
+                {
+                    ask.Scale = Math.Max(ask.Scale, fit);
+                    if (!fits) ask.Format = larger;
+                    return fit;
+                }
+                if (!fits && (given || paperSized))
+                    BuildNotes.Warn($"Лист «{layoutName}»: чертёж не помещается на формате {paper.FormatName}, вид уменьшен в {(fit / current).ToString("0.##", System.Globalization.CultureInfo.GetCultureInfo("ru-RU"))} раза, тексты и размеры на бумаге мельче 2,5 мм." +
+                                    (larger != null ? $" Возьмите формат {larger}." : " Разделите чертёж на несколько листов."));
                 return fit;
             }
+            // The smallest format that leaves enough room, with the same tables and title block.
+            string FormatFor(double paperW, double paperH, double vpW, double vpH)
+            {
+                foreach (var name in new[] { "A3", "A2", "A1", "A0" })
+                {
+                    var p = GostStandards.ResolvePaperSize(name, true);
+                    if (p.WidthMm > paper.WidthMm && paperW <= vpW + p.WidthMm - paper.WidthMm && paperH <= vpH + p.HeightMm - paper.HeightMm) return name;
+                }
+                return null;
+            }
+            // Places taken by tables, notes, the title block and the entities of the sheet.
+            var occupied = new List<Box2D>();
             void WarnIfCut(Box2D box, double scale, double vpW, double vpH)
             {
                 double w = box.Width * mmPerUnit / scale, h = box.Height * mmPerUnit / scale;
@@ -314,6 +350,7 @@ namespace AiDwgCore.Builder.Macros
                 }
 
                 pBlock.Entities.Add(tbl);
+                occupied.Add(new Box2D(tbl.InsertPoint.X, tbl.InsertPoint.Y - tblH, tbl.InsertPoint.X + tblW, tbl.InsertPoint.Y + titlePad));
             }
 
             // Place optional general notes ("Общие указания") strictly BELOW any top_right tables and ABOVE title block,
@@ -347,7 +384,7 @@ namespace AiDwgCore.Builder.Macros
                 {
                     double notesColW = Math.Min(stampW, Math.Max(110.0, innerW - 6.0));
                     double notesX = W - RightM - notesColW;
-                    double notesFontH = W < 380.0 ? 2.1 : 2.5;
+                    double notesFontH = 2.5;
                     double notesTitleH = W < 380.0 ? 2.8 : 3.5;
 
                     // Compute exact wrapped line count using shared TextMetrics
@@ -423,6 +460,7 @@ namespace AiDwgCore.Builder.Macros
                         Layer = lyrThick
                     });
 
+                    occupied.Add(new Box2D(notesX, notesTopY - notesBodyH - 1.0, notesX + notesColW, notesTopY + notesTitleH + 2.0));
                     if (!placedInRightCol && !hasTopRightTable && notesH <= (H - TopM - BotM - stampH) * 0.35)
                         topNotesBottomY = Math.Min(topNotesBottomY, notesTopY - notesBodyH - 4.0);
                 }
@@ -430,8 +468,14 @@ namespace AiDwgCore.Builder.Macros
 
             if (spec["sheet_entities"] is JArray sheetEnts)
             {
+                int before = pBlock.Entities.Count;
                 foreach (var se in sheetEnts.OfType<JObject>())
                     PrimitiveBuilder.BuildAndAddPrimitive(doc, pBlock, se, 1.0);
+                foreach (var se in pBlock.Entities.Skip(before))
+                {
+                    var b = GeometryMath2D.ComputeEntityBounds(se, Xform2D.Identity);
+                    if (b.IsValid) occupied.Add(b);
+                }
             }
 
             // 8. Create and configure Paper Space Viewport(s) projecting ModelSpace!
@@ -551,28 +595,39 @@ namespace AiDwgCore.Builder.Macros
                         double vpW = Math.Max(40.0, vpRight - vpLeft);
                         double vpH = Math.Max(40.0, vpTop - vpBot);
 
-                        double scaleDenom = spec["scale"] != null
+                        double fixedScale = spec["scale"] != null
                             ? GostStandards.ParseScaleDenominator(spec["scale"].ToString(), defaultModelScale)
-                            : SheetScale(modelBox, 1.06, vpW, vpH);
+                            : (spec.Value<bool?>("_drawing_scale_given") ?? false) || (spec.Value<bool?>("_paper_sized") ?? false) ? defaultModelScale : 0.0;
 
-                        // Tall-zone L-shaped sheet optimization: if a tall drawing (e.g. riser axonometric on A3)
-                        // overflows vertically above the title block, check if it fits cleanly to the LEFT of the title block
-                        // using the full sheet height (BotM + 4 .. workTop)!
-                        if (spec["viewport_rect"] == null && vpRight > stampX - 2.0 && vpBot > BotM + 10.0 &&
-                            (modelBox.Height * mmPerUnit) / Math.Max(0.1, scaleDenom) > vpH * 0.96)
+                        // The area beside the tables is taken first. If the drawing does not fit there at its scale,
+                        // the free places below and beside tables and above the title block are tried.
+                        if (spec["viewport_rect"] == null)
                         {
-                            double tallRight = Math.Min(vpRight, stampX - 4.0);
-                            double tallW = tallRight - vpLeft;
-                            double tallH = vpTop - (BotM + 4.0);
-                            if (tallW >= 60.0 && (modelBox.Width * mmPerUnit) / Math.Max(0.1, scaleDenom) <= tallW * 0.98 &&
-                                tallH > vpH + 15.0)
+                            double drawW = modelBox.Width * mmPerUnit, drawH = modelBox.Height * mmPerUnit;
+                            double Needed(Box2D r) => Math.Max(drawW / r.Width, drawH / r.Height);
+                            double ScaleIn(Box2D r) => fixedScale > 0.0
+                                ? Math.Max(fixedScale, Needed(r))
+                                : PickAutoGostScale(drawW * 1.06, drawH * 1.06, r.Width, r.Height, defaultModelScale);
+                            occupied.Add(new Box2D(stampX, BotM, stampX + stampW, BotM + stampH));
+                            var best = new Box2D(vpLeft, vpBot, vpLeft + vpW, vpBot + vpH);
+                            double bestScale = ScaleIn(best);
+                            bool moved = false;
+                            foreach (var r in FreeAreas(new Box2D(LeftM + 4.0, BotM + 4.0, W - RightM - 3.0, H - TopM - 3.0), occupied, 4.0))
                             {
-                                vpRight = tallRight;
-                                vpBot = BotM + 4.0;
-                                vpW = vpRight - vpLeft;
-                                vpH = vpTop - vpBot;
+                                if (r.Width < 40.0 || r.Height < 40.0) continue;
+                                double s = ScaleIn(r);
+                                if (s < bestScale - 1e-9 || (moved && s <= bestScale + 1e-9 && r.Width * r.Height > best.Width * best.Height))
+                                {
+                                    best = r;
+                                    bestScale = s;
+                                    moved = true;
+                                }
                             }
+                            vpLeft = best.MinX; vpBot = best.MinY; vpRight = best.MaxX; vpTop = best.MaxY;
+                            vpW = best.Width; vpH = best.Height;
                         }
+
+                        double scaleDenom = spec["scale"] != null ? fixedScale : SheetScale(modelBox, 1.06, vpW, vpH);
 
                         WarnIfCut(modelBox, scaleDenom, vpW, vpH);
                         layout.AddViewport(CreateConfiguredViewport(
@@ -855,6 +910,23 @@ namespace AiDwgCore.Builder.Macros
                 }
             }
             return res;
+        }
+
+        /// <summary>Free rectangles of the frame whose sides touch the frame or an occupied place.</summary>
+        private static IEnumerable<Box2D> FreeAreas(Box2D frame, List<Box2D> occupied, double gap)
+        {
+            var taken = occupied.Select(o => new Box2D(o.MinX - gap, o.MinY - gap, o.MaxX + gap, o.MaxY + gap)).ToList();
+            if (taken.Count > 14) yield break; // the usual area is kept on a crowded sheet
+            var xs = taken.SelectMany(o => new[] { o.MinX, o.MaxX }).Concat(new[] { frame.MinX, frame.MaxX })
+                .Where(x => x >= frame.MinX && x <= frame.MaxX).Distinct().OrderBy(x => x).ToList();
+            var ys = taken.SelectMany(o => new[] { o.MinY, o.MaxY }).Concat(new[] { frame.MinY, frame.MaxY })
+                .Where(y => y >= frame.MinY && y <= frame.MaxY).Distinct().OrderBy(y => y).ToList();
+            for (int x1 = 0; x1 < xs.Count; x1++)
+                for (int x2 = x1 + 1; x2 < xs.Count; x2++)
+                    for (int y1 = 0; y1 < ys.Count; y1++)
+                        for (int y2 = y1 + 1; y2 < ys.Count; y2++)
+                            if (!taken.Any(o => o.MinX < xs[x2] - 1e-6 && o.MaxX > xs[x1] + 1e-6 && o.MinY < ys[y2] - 1e-6 && o.MaxY > ys[y1] + 1e-6))
+                                yield return new Box2D(xs[x1], ys[y1], xs[x2], ys[y2]);
         }
 
         private static double PickAutoGostScale(double modelW, double modelH, double vpW, double vpH, double fallback)

@@ -167,7 +167,7 @@ namespace AiDwgCore.Builder.Macros
                         ["landing"] = new JArray(leaderShelfX, encY + 3.0 * modelScale),
                         ["text"] = $"Поз. {enclosurePos}",
                         ["arrow"] = "dot",
-                        ["height"] = 2.4 * modelScale
+                        ["height"] = 2.5 * modelScale
                     }, modelScale);
                     foreach (var le in encLdr) { le.Layer = lyrCallout; Add(le); }
 
@@ -205,23 +205,29 @@ namespace AiDwgCore.Builder.Macros
                             ["landing"] = new JArray(leaderShelfX, railY),
                             ["text"] = curPos.ToString(CultureInfo.InvariantCulture),
                             ["arrow"] = "dot",
-                            ["height"] = 2.4 * modelScale
+                            ["height"] = 2.5 * modelScale
                         }, modelScale);
                         foreach (var le in posLdr) { le.Layer = lyrCallout; Add(le); }
 
                         if (!denseMode)
                         {
-                            double lblH = 2.2 * modelScale;
+                            double lblH = 2.5 * modelScale;
                             double lblWf = 0.85;
+                            string shown = cLbl;
                             double maxLblW = Math.Max(40.0, innerW - 24.0);
                             double estW = TextMetrics.MeasureLineWidth(cLbl, lblH, lblWf);
                             if (estW > maxLblW && estW > 1e-4)
                             {
-                                double shrink = maxLblW / estW;
-                                if (shrink >= 0.72) lblWf = Math.Max(0.62, lblWf * shrink);
-                                else { lblH = Math.Max(1.6 * modelScale, lblH * shrink); lblWf = 0.78; }
+                                // The full name is in the specification under the same position.
+                                lblWf = Math.Max(0.62, lblWf * maxLblW / estW);
+                                int cut = cLbl.Length;
+                                while (cut > 1 && TextMetrics.MeasureLineWidth(shown, lblH, lblWf) > maxLblW)
+                                {
+                                    cut--;
+                                    shown = cLbl.Substring(0, cut).TrimEnd() + "…";
+                                }
                             }
-                            Add(new TextEntity(cLbl)
+                            Add(new TextEntity(shown)
                             {
                                 InsertPoint = new XYZ(fx + W * 0.5, railY + modH * 0.5 + 1.2 * modelScale, 0),
                                 AlignmentPoint = new XYZ(fx + W * 0.5, railY + modH * 0.5 + 1.2 * modelScale, 0),

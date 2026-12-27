@@ -74,6 +74,10 @@ namespace AiDwgCore.Tests
             passed.Add("draw_script_arguments");
             DrawingBuilderTests.CheckSheets(dir, Assert);
             passed.Add("draw_sheets_and_slab");
+            DrawingBuilderTests.CheckPaperText(dir, Assert);
+            passed.Add("draw_text_height_on_paper");
+            DrawingBuilderTests.CheckTruss(dir, Assert);
+            passed.Add("draw_truss_symmetry_and_tube_mass");
             DrawingBuilderTests.CheckTakeoffAndScore(dir, Assert);
             passed.Add("draw_takeoff_and_score");
             CorpusPlotTests.CheckPaper(dir, Assert);

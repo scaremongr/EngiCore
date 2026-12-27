@@ -188,7 +188,7 @@ namespace AiDwgCore.Builder.Macros
                         Emit(new MText(prm.Replace("\n", "\\P"))
                         {
                             InsertPoint = new XYZ(obsBox.MaxX + 2.0 * nodeScale, pos.Y - 2.0 * nodeScale, 0),
-                            Height = 2.2 * nodeScale,
+                            Height = 2.5 * nodeScale,
                             AttachmentPoint = AttachmentPointType.TopLeft,
                             Style = textStyle,
                             Layer = lyrText
@@ -626,7 +626,7 @@ namespace AiDwgCore.Builder.Macros
                 {
                     InsertPoint = new XYZ(xLeft + 2.0 * scale, (curY + nextY) * 0.5, 0),
                     AlignmentPoint = new XYZ(xLeft + 2.0 * scale, (curY + nextY) * 0.5, 0),
-                    Height = 2.2 * scale,
+                    Height = 2.5 * scale,
                     WidthFactor = 0.82,
                     HorizontalAlignment = TextHorizontalAlignment.Left,
                     VerticalAlignment = TextVerticalAlignmentType.Middle,
