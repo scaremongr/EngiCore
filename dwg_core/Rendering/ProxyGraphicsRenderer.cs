@@ -67,7 +67,7 @@ namespace AiDwgCore.Rendering
             return radius > 1e-7 && !double.IsNaN(radius) && !double.IsInfinity(radius);
         }
 
-        private static List<XY> SampleArc3Pt(XY p1, XY p2, XY p3, out XY center, out bool isCircle)
+        private static List<XY> SampleArc3Pt(XY p1, XY p2, XY p3, double tolerance, out XY center, out bool isCircle)
         {
             isCircle = false;
             if (!TryComputeCircleFrom3Points(p1, p2, p3, out center, out double r))
@@ -90,15 +90,7 @@ namespace AiDwgCore.Rendering
             double sweep = ccw ? d13Ccw : Norm(a1 - a3);
             if (sweep < 1e-5) { isCircle = true; sweep = 2.0 * Math.PI; }
 
-            int segs = Math.Max(12, (int)Math.Ceiling(36.0 * sweep / (2.0 * Math.PI)));
-            var pts = new List<XY>(segs + 1);
-            for (int i = 0; i <= segs; i++)
-            {
-                double t = (double)i / segs;
-                double ang = ccw ? (a1 + sweep * t) : (a1 - sweep * t);
-                pts.Add(new XY(center.X + r * Math.Cos(ang), center.Y + r * Math.Sin(ang)));
-            }
-            return pts;
+            return CurveFlattening.Sweep(center, r, a1, ccw ? sweep : -sweep, tolerance);
         }
 
         private static bool ClipInfiniteLine(
@@ -416,7 +408,7 @@ namespace AiDwgCore.Rendering
 
                         case ProxyLwPolyine lwp when lwp.Entity != null && lwp.Entity.Vertices != null && lwp.Entity.Vertices.Count >= 2:
                             {
-                                var sampled = GeometryMath2D.SampleLwPolyline(lwp.Entity, 16);
+                                var sampled = CurveFlattening.PathPoints(lwp.Entity, lwp.Entity.IsClosed, CurveFlattening.Local(canvas.CurveTolerance, curXf));
                                 var pts = sampled.Select(p => curXf.Apply(p.X, p.Y)).ToList();
                                 if (fillOn && lwp.Entity.IsClosed && pts.Count >= 3)
                                     canvas.FillPolygon(pts, null, curColor);
@@ -428,7 +420,7 @@ namespace AiDwgCore.Rendering
 
                         case ProxyCircle cir when cir.Radius > 1e-6:
                             {
-                                var sampled = GeometryMath2D.SampleArc(new XY(cir.Center.X, cir.Center.Y), cir.Radius, 0.0, Math.PI * 2.0, true, 36);
+                                var sampled = CurveFlattening.Sweep(new XY(cir.Center.X, cir.Center.Y), cir.Radius, 0.0, Math.PI * 2.0, CurveFlattening.Local(canvas.CurveTolerance, curXf));
                                 var pts = sampled.Select(p => curXf.Apply(p.X, p.Y)).ToList();
                                 if (fillOn)
                                     canvas.FillPolygon(pts, null, curColor);
@@ -445,7 +437,7 @@ namespace AiDwgCore.Rendering
                                 var p3 = new XY(c3.Point3.X, c3.Point3.Y);
                                 if (TryComputeCircleFrom3Points(p1, p2, p3, out var cc, out double cr))
                                 {
-                                    var sampled = GeometryMath2D.SampleArc(cc, cr, 0.0, Math.PI * 2.0, true, 36);
+                                    var sampled = CurveFlattening.Sweep(cc, cr, 0.0, Math.PI * 2.0, CurveFlattening.Local(canvas.CurveTolerance, curXf));
                                     var pts = sampled.Select(p => curXf.Apply(p.X, p.Y)).ToList();
                                     if (fillOn) canvas.FillPolygon(pts, null, curColor);
                                     else canvas.DrawPolyline(pts, true, curColor, curLwMm);
@@ -463,8 +455,8 @@ namespace AiDwgCore.Rendering
                                 double a0 = Math.Atan2(arc.StartVectorDirection.Y, arc.StartVectorDirection.X);
                                 double sweep = arc.Normal.Z < 0 ? -arc.SweepAngle : arc.SweepAngle;
                                 bool ccw = sweep >= 0;
-                                var sampled = GeometryMath2D.SampleArc(
-                                    new XY(arc.Center.X, arc.Center.Y), arc.Radius, a0, a0 + sweep, ccw, 32);
+                                var sampled = CurveFlattening.Arc(
+                                    new XY(arc.Center.X, arc.Center.Y), arc.Radius, a0, a0 + sweep, ccw, CurveFlattening.Local(canvas.CurveTolerance, curXf));
                                 var pts = sampled.Select(p => curXf.Apply(p.X, p.Y)).ToList();
                                 if (arc.ArcType == 2 && pts.Count >= 2)
                                     pts.Add(curXf.Apply(arc.Center.X, arc.Center.Y));
@@ -483,6 +475,7 @@ namespace AiDwgCore.Rendering
                                     new XY(a3.Point1.X, a3.Point1.Y),
                                     new XY(a3.Point2.X, a3.Point2.Y),
                                     new XY(a3.Point3.X, a3.Point3.Y),
+                                    CurveFlattening.Local(canvas.CurveTolerance, curXf),
                                     out var cc, out bool isCircle);
                                 var pts = localPts.Select(p => curXf.Apply(p.X, p.Y)).ToList();
                                 if (a3.ArcType == 2 && !isCircle && pts.Count >= 2)

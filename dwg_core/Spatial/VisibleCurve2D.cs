@@ -143,6 +143,24 @@ namespace AiDwgCore.Spatial
             ? new VisibleCurve2D(Frame.Value, start, sweep)
             : new VisibleCurve2D(new CurvePiece2D(local.Center, local.Radius, start, sweep));
 
+        internal double Length
+        {
+            get
+            {
+                if (!Frame.HasValue) return local.Length;
+                int n = Max(1, (int)Ceiling(Abs(Sweep) * 115));
+                double sum = 0;
+                XY a = AtAngle(Start);
+                for (int i = 1; i <= n; i++)
+                {
+                    XY b = AtAngle(Start + Sweep * i / n);
+                    sum += GeometryMath2D.Distance(a, b);
+                    a = b;
+                }
+                return sum;
+            }
+        }
+
         // Upper bound on speed per unit of normalized parameter.
         internal double ParameterScale
         {

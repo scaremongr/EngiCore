@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -2181,74 +2182,24 @@ namespace AiDwgCore
             }
         }
 
-        private static bool TryExtractViewportClipPolygon(Entity boundary, out List<XY> poly, out Box2D polyBounds)
+        private static bool TryExtractViewportClipPolygon(Entity boundary, double tolerance, out List<XY> poly, out Box2D polyBounds)
         {
             poly = null;
             polyBounds = Box2D.Empty;
             if (boundary == null) return false;
 
             var pts = new List<XY>();
-            if (boundary is LwPolyline lwp && lwp.Vertices != null && lwp.Vertices.Count >= 3)
+            if (boundary is LwPolyline || boundary is Polyline2D)
             {
-                int n = lwp.Vertices.Count;
-                for (int i = 0; i < n; i++)
-                {
-                    var v1 = lwp.Vertices[i];
-                    var v2 = lwp.Vertices[(i + 1) % n];
-                    if (Math.Abs(v1.Bulge) > 1e-6)
-                    {
-                        var sub = GeometryMath2D.SampleBulgeSegment(v1.Location, v2.Location, v1.Bulge, 12);
-                        for (int k = 0; k < sub.Count - 1; k++) pts.Add(sub[k]);
-                    }
-                    else
-                    {
-                        pts.Add(v1.Location);
-                    }
-                }
-            }
-            else if (boundary is Polyline2D p2 && p2.Vertices != null)
-            {
-                var verts = p2.Vertices.ToList();
-                int n = verts.Count;
-                if (n >= 3)
-                {
-                    for (int i = 0; i < n; i++)
-                    {
-                        var v1 = verts[i];
-                        var v2 = verts[(i + 1) % n];
-                        var a = new XY(v1.Location.X, v1.Location.Y);
-                        var b = new XY(v2.Location.X, v2.Location.Y);
-                        if (Math.Abs(v1.Bulge) > 1e-6)
-                        {
-                            var sub = GeometryMath2D.SampleBulgeSegment(a, b, v1.Bulge, 12);
-                            for (int k = 0; k < sub.Count - 1; k++) pts.Add(sub[k]);
-                        }
-                        else
-                        {
-                            pts.Add(a);
-                        }
-                    }
-                }
+                pts = CurveFlattening.PathPoints(boundary, true, tolerance);
+                if (pts.Count > 0) pts.RemoveAt(pts.Count - 1);
             }
             else if (boundary is Circle cir && cir.Radius > 1e-6)
-            {
-                const int segs = 48;
-                for (int i = 0; i < segs; i++)
-                {
-                    double ang = 2.0 * Math.PI * i / segs;
-                    pts.Add(new XY(cir.Center.X + cir.Radius * Math.Cos(ang), cir.Center.Y + cir.Radius * Math.Sin(ang)));
-                }
-            }
+                pts = CurveFlattening.Sweep(new XY(cir.Center.X, cir.Center.Y), cir.Radius, 0, 2 * Math.PI, tolerance);
             else if (boundary is Ellipse el)
-            {
-                var sampled = GeometryMath2D.SampleEllipse(el, 48);
-                if (sampled != null && sampled.Count >= 3) pts.AddRange(sampled);
-            }
+                pts = CurveFlattening.Ellipse(el, Xform2D.Identity, tolerance);
             else if (boundary is Spline spl)
-            {
-                var sampled = GeometryMath2D.SampleSpline(spl, 48);
-                if (sampled != null && sampled.Count >= 3) pts.AddRange(sampled);
-            }
+                pts = CurveFlattening.Spline(spl, tolerance);
 
             if (pts.Count < 3) return false;
             foreach (var p in pts) polyBounds.Include(p);
@@ -2312,7 +2263,7 @@ namespace AiDwgCore
                     if (!Xform2D.TryFromViewport(vp, out Xform2D modelToPaper, out Box2D clipRect))
                         continue;
 
-                    bool hasNonRectClip = TryExtractViewportClipPolygon(vp.Boundary, out var vpClipPoly, out var vpClipPolyBox);
+                    bool hasNonRectClip = TryExtractViewportClipPolygon(vp.Boundary, canvas.CurveTolerance, out var vpClipPoly, out var vpClipPolyBox);
                     Box2D cullBox = hasNonRectClip ? vpClipPolyBox : clipRect;
 
                     if (viewFilter.IsValid && !cullBox.Intersects(viewFilter))
@@ -2757,6 +2708,7 @@ namespace AiDwgCore
         {
             xf = Xform2D.ForEntityPlane(ent, xf);
             double scaleApprox = xf.ScaleApprox;
+            double curveTol = CurveFlattening.Local(canvas.CurveTolerance, xf);
             int drawnBefore = drawn;
 
             if (ent is Line ln)
@@ -2782,7 +2734,7 @@ namespace AiDwgCore
                         var worldPts = new List<XY>(verts.Count * 2) { xf.Apply(verts[0].P) };
                         for (int i = 0; i < (closed ? verts.Count : verts.Count - 1); i++)
                         {
-                            var sub = BulgePoints(verts[i], verts[(i + 1) % verts.Count], 16);
+                            var sub = CurveFlattening.Bulge(verts[i].P, verts[(i + 1) % verts.Count].P, verts[i].Bulge, curveTol);
                             for (int k = 1; k < sub.Count; k++) worldPts.Add(xf.Apply(sub[k]));
                         }
                         DrawStrokedCurve(worldPts, false, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
@@ -2813,8 +2765,7 @@ namespace AiDwgCore
                 }
                 else
                 {
-                    int segs = pxPerLocal <= 0 ? 48 : (rPx < 3.0 ? 6 : (rPx < 10.0 ? 12 : (rPx < 30.0 ? 24 : 48)));
-                    var sampled = GeometryMath2D.SampleArc(new XY(arc.Center.X, arc.Center.Y), arc.Radius, arc.StartAngle, arc.EndAngle, true, segs);
+                    var sampled = CurveFlattening.Arc(new XY(arc.Center.X, arc.Center.Y), arc.Radius, arc.StartAngle, arc.EndAngle, true, curveTol);
                     var pts = new XY[sampled.Count];
                     for (int i = 0; i < sampled.Count; i++) pts[i] = xf.Apply(sampled[i]);
                     DrawStrokedCurve(pts, false, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
@@ -2833,8 +2784,7 @@ namespace AiDwgCore
                 }
                 else
                 {
-                    int segs = pxPerLocal <= 0 ? 48 : (rPx < 3.0 ? 6 : (rPx < 10.0 ? 12 : (rPx < 30.0 ? 24 : 48)));
-                    var sampled = GeometryMath2D.SampleArc(new XY(cir.Center.X, cir.Center.Y), cir.Radius, 0, 2.0 * Math.PI, true, segs);
+                    var sampled = CurveFlattening.Sweep(new XY(cir.Center.X, cir.Center.Y), cir.Radius, 0, 2.0 * Math.PI, curveTol);
                     var pts = new XY[sampled.Count];
                     for (int i = 0; i < sampled.Count; i++) pts[i] = xf.Apply(sampled[i]);
                     DrawStrokedCurve(pts, true, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
@@ -2855,8 +2805,7 @@ namespace AiDwgCore
                 }
                 else
                 {
-                    int segs = pxPerLocal <= 0 ? 56 : (rPx < 3.0 ? 6 : (rPx < 10.0 ? 12 : (rPx < 30.0 ? 24 : 56)));
-                    var pts = GeometryMath2D.ProjectEllipse(el, xf, segs);
+                    var pts = CurveFlattening.Ellipse(el, xf, canvas.CurveTolerance);
                     DrawStrokedCurve(pts, el.IsFullEllipse, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
                     drawn++;
                 }
@@ -2868,7 +2817,7 @@ namespace AiDwgCore
                 XYZ Flat(XYZ p) { var q = xf.Apply(p); return new XYZ(q.X, q.Y, 0); }
                 for (int i = 0; i < flat.ControlPoints.Count; i++) flat.ControlPoints[i] = Flat(spl3.ControlPoints[i]);
                 for (int i = 0; i < flat.FitPoints.Count; i++) flat.FitPoints[i] = Flat(spl3.FitPoints[i]);
-                var pts = GeometryMath2D.SampleSpline(flat, 48);
+                var pts = CurveFlattening.Spline(flat, canvas.CurveTolerance);
                 if (pts != null && pts.Count >= 2)
                 {
                     DrawStrokedCurve(pts, spl3.IsClosed, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
@@ -2902,7 +2851,7 @@ namespace AiDwgCore
                 }
                 else
                 {
-                    XY[] cachedLocal = GetOrSampleSpline(spl, pxPerLocal <= 0 ? 48 : (spanPx < 12.0 ? 8 : (spanPx < 40.0 ? 18 : 36)));
+                    XY[] cachedLocal = GetOrSampleSpline(spl, curveTol);
                     if (cachedLocal != null && cachedLocal.Length >= 2)
                     {
                         var pts = new XY[cachedLocal.Length];
@@ -3393,7 +3342,7 @@ namespace AiDwgCore
             }
             else if (ent is ModelerGeometry body)
             {
-                var wf = AcisWireframe.Get(body);
+                var wf = AcisWireframe.Get(body, curveTol);
                 foreach (var line in wf.Lines)
                     DrawStrokedCurve(line.Select(p => xf.Apply(p)).ToList(), false, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
                 if (wf.HasData) drawn++;
@@ -3453,10 +3402,6 @@ namespace AiDwgCore
             return res;
         }
 
-        private static List<XY> BulgePoints(WideVertex a, WideVertex b, int segments) => Math.Abs(a.Bulge) > 1e-7
-            ? GeometryMath2D.SampleBulgeSegment(a.P, b.P, a.Bulge, segments)
-            : new List<XY> { a.P, b.P };
-
         private static void DrawWidePolyline(List<WideVertex> verts, bool closed, ICanvas2D canvas, Xform2D xf, RgbColor col, double penMm, double[] dashWorld)
         {
             // Straight pieces with half widths at both ends; Joined marks a piece that continues the previous one.
@@ -3469,7 +3414,12 @@ namespace AiDwgCore
             for (int i = 0; i < (closed ? verts.Count : verts.Count - 1); i++)
             {
                 var v = verts[i];
-                var pts = BulgePoints(v, verts[(i + 1) % verts.Count], 24);
+                XY next = verts[(i + 1) % verts.Count].P;
+                double tol = CurveFlattening.Local(canvas.CurveTolerance, xf);
+                // The outer edge has a larger radius than the centre line.
+                if (GeometryMath2D.TryGetBulgeArcParams(v.P, next, v.Bulge, out _, out double r, out _, out _))
+                    tol *= r / (r + Math.Max(v.StartWidth, v.EndWidth) / 2);
+                var pts = CurveFlattening.Bulge(v.P, next, v.Bulge, tol);
                 for (int k = 0; k + 1 < pts.Count; k++)
                 {
                     XY a = pts[k], b = pts[k + 1];
@@ -3571,41 +3521,23 @@ namespace AiDwgCore
             public List<HatchPatternGenerator.Stroke> Pattern;
         }
 
-        private sealed class CachedSplineSamples
+        // Points per tolerance level (a power of two): the same block may be drawn at several scales.
+        private static readonly ConditionalWeakTable<Spline, ConcurrentDictionary<int, XY[]>> _splineSampleCache =
+            new ConditionalWeakTable<Spline, ConcurrentDictionary<int, XY[]>>();
+
+        private static XY[] GetOrSampleSpline(Spline spl, double tolerance) =>
+            _splineSampleCache.GetOrCreateValue(spl).GetOrAdd(CurveFlattening.Level(tolerance),
+                level => CurveFlattening.Spline(spl, Math.Pow(2, level)).ToArray());
+
+        private static readonly ConditionalWeakTable<Hatch, ConcurrentDictionary<int, CachedHatchGeom>> _hatchGeomCache =
+            new ConditionalWeakTable<Hatch, ConcurrentDictionary<int, CachedHatchGeom>>();
+
+        private static CachedHatchGeom GetOrExtractHatchGeom(Hatch hatch, double tolerance) =>
+            _hatchGeomCache.GetOrCreateValue(hatch).GetOrAdd(CurveFlattening.Level(tolerance),
+                level => ExtractHatchGeom(hatch, Math.Pow(2, level)));
+
+        private static CachedHatchGeom ExtractHatchGeom(Hatch hatch, double tolerance)
         {
-            public int Segments;
-            public XY[] Points;
-        }
-
-        private static readonly ConditionalWeakTable<Spline, CachedSplineSamples> _splineSampleCache =
-            new ConditionalWeakTable<Spline, CachedSplineSamples>();
-
-        private static XY[] GetOrSampleSpline(Spline spl, int targetSegments)
-        {
-            if (spl == null) return null;
-            if (_splineSampleCache.TryGetValue(spl, out var cached) && cached.Segments >= targetSegments)
-                return cached.Points;
-
-            int segs = Math.Max(8, targetSegments);
-            var list = GeometryMath2D.SampleSpline(spl, segs);
-            var arr = list != null ? list.ToArray() : Array.Empty<XY>();
-            try
-            {
-                _splineSampleCache.Remove(spl);
-                _splineSampleCache.Add(spl, new CachedSplineSamples { Segments = segs, Points = arr });
-            }
-            catch { }
-            return arr;
-        }
-
-        private static readonly ConditionalWeakTable<Hatch, CachedHatchGeom> _hatchGeomCache =
-            new ConditionalWeakTable<Hatch, CachedHatchGeom>();
-
-        private static CachedHatchGeom GetOrExtractHatchGeom(Hatch hatch)
-        {
-            if (_hatchGeomCache.TryGetValue(hatch, out var cached))
-                return cached;
-
             var rings = new List<List<XY>>();
             var localBox = Box2D.Empty;
             if (hatch.Paths != null)
@@ -3613,8 +3545,9 @@ namespace AiDwgCore
                 foreach (var bp in hatch.Paths)
                 {
                     if (bp == null) continue;
-                    foreach (var pts in ExtractHatchPathRings(bp))
+                    foreach (var ring in ExtractHatchPathRings(bp, tolerance))
                     {
+                        var pts = ring.Points;
                         rings.Add(pts);
                         foreach (var p in pts)
                             localBox.Include(p);
@@ -3629,20 +3562,18 @@ namespace AiDwgCore
                     .CompareTo(Math.Abs(GeometryMath2D.ComputePolygonSignedArea(a))));
             }
 
-            var geom = new CachedHatchGeom
+            return new CachedHatchGeom
             {
                 Rings = rings,
                 LocalBox = localBox
             };
-            try { _hatchGeomCache.Add(hatch, geom); } catch { }
-            return geom;
         }
 
         private static void DrawHatchEntity(Hatch hatch, ICanvas2D canvas, Xform2D xf, RgbColor col, double lwMm, Box2D viewFilter, ref int drawn)
         {
             if (hatch?.Paths == null || hatch.Paths.Count == 0) return;
 
-            var geom = GetOrExtractHatchGeom(hatch);
+            var geom = GetOrExtractHatchGeom(hatch, CurveFlattening.Local(canvas.CurveTolerance, xf));
             var rings = geom.Rings;
             if (rings == null || rings.Count == 0 || !geom.LocalBox.IsValid) return;
 
@@ -3903,19 +3834,29 @@ namespace AiDwgCore
             return ring[0];
         }
 
-        /// <param name="arcSegments">Samples per curved edge; area measurement asks for more than drawing does.</param>
-        internal static List<List<XY>> ExtractHatchPathRings(Hatch.BoundaryPath bp, int arcSegments = 24)
+        /// <summary>Outline of a hatch as chords, with the area that the arcs enclose beyond their chords.</summary>
+        internal sealed class HatchRing
         {
-            var rings = new List<List<XY>>();
-            var chains = new List<List<XY>>();
+            public List<XY> Points = new List<XY>();
+            /// <summary>Signed for the direction of the points.</summary>
+            public double ArcArea;
+            public double Area => Math.Abs(GeometryMath2D.ComputePolygonSignedArea(Points) + ArcArea);
+            public void Reverse() { Points.Reverse(); ArcArea = -ArcArea; }
+        }
+
+        /// <param name="tolerance">Distance of chords from curved edges in drawing units; zero for measuring.</param>
+        internal static List<HatchRing> ExtractHatchPathRings(Hatch.BoundaryPath bp, double tolerance)
+        {
+            var rings = new List<HatchRing>();
+            var chains = new List<HatchRing>();
             var box = Box2D.Empty;
             foreach (var edge in bp.Edges)
             {
-                var pts = SampleHatchEdge(edge, arcSegments);
-                if (edge is Hatch.BoundaryPath.Polyline) { rings.Add(pts); continue; }
-                if (pts.Count < 2) continue;
-                foreach (var p in pts) box.Include(p);
-                chains.Add(pts);
+                var part = SampleHatchEdge(edge, tolerance);
+                if (edge is Hatch.BoundaryPath.Polyline) { rings.Add(part); continue; }
+                if (part.Points.Count < 2) continue;
+                foreach (var p in part.Points) box.Include(p);
+                chains.Add(part);
             }
 
             // Edges of one path may come in any order and direction and may form several outlines. Exact joints first,
@@ -3923,50 +3864,53 @@ namespace AiDwgCore
             double diag = chains.Count == 0 ? 0 : Math.Sqrt(box.Width * box.Width + box.Height * box.Height);
             foreach (double tol in new[] { diag * 1e-6 + 1e-9, diag * 0.005 })
             {
-                var open = new List<List<XY>>();
+                var open = new List<HatchRing>();
                 foreach (var next in chains)
                 {
                     var chain = next;
                     // The latest chains are looked at first: normally the edges follow each other.
-                    for (int c = open.Count - 1; c >= 0 && !Closed(chain, tol); c--)
+                    for (int c = open.Count - 1; c >= 0 && !Closed(chain.Points, tol); c--)
                     {
                         if (!Join(open[c], chain, tol)) continue;
                         chain = open[c];
                         open.RemoveAt(c);
                         c = open.Count;
                     }
-                    if (Closed(chain, tol)) rings.Add(chain);
+                    if (Closed(chain.Points, tol)) rings.Add(chain);
                     else open.Add(chain);
                 }
                 chains = open;
                 if (chains.Count == 0 || chains.Count > 2000) break;
             }
             rings.AddRange(chains);
-            foreach (var r in rings)
+            foreach (var r in rings.Select(x => x.Points))
                 if (r.Count >= 3 && GeometryMath2D.Distance(r[0], r[r.Count - 1]) <= diag * 1e-6)
                     r.RemoveAt(r.Count - 1);
-            rings.RemoveAll(r => r.Count < 3);
+            rings.RemoveAll(r => r.Points.Count < 3);
             return rings;
 
             bool Closed(List<XY> c, double tol) => c.Count >= 3 && GeometryMath2D.Distance(c[0], c[c.Count - 1]) <= tol;
 
-            bool Join(List<XY> a, List<XY> b, double tol)
+            bool Join(HatchRing ra, HatchRing rb, double tol)
             {
                 bool Near(XY p, XY q) => GeometryMath2D.Distance(p, q) <= tol;
+                List<XY> a = ra.Points, b = rb.Points;
                 XY a0 = a[0], a1 = a[a.Count - 1], b0 = b[0], b1 = b[b.Count - 1];
                 if (Near(a1, b0)) { }
-                else if (Near(a1, b1)) b.Reverse();
-                else if (Near(a0, b0)) a.Reverse();
-                else if (Near(a0, b1)) { a.Reverse(); b.Reverse(); }
+                else if (Near(a1, b1)) rb.Reverse();
+                else if (Near(a0, b0)) ra.Reverse();
+                else if (Near(a0, b1)) { ra.Reverse(); rb.Reverse(); }
                 else return false;
                 a.AddRange(GeometryMath2D.Distance(a[a.Count - 1], b[0]) < 1e-12 ? b.Skip(1) : b);
+                ra.ArcArea += rb.ArcArea;
                 return true;
             }
         }
 
-        private static List<XY> SampleHatchEdge(Hatch.BoundaryPath.Edge edge, int arcSegments)
+        private static HatchRing SampleHatchEdge(Hatch.BoundaryPath.Edge edge, double tolerance)
         {
-            var res = new List<XY>();
+            var ring = new HatchRing();
+            var res = ring.Points;
             void AppendPt(XY pt)
             {
                 if (res.Count == 0 || GeometryMath2D.Distance(res[res.Count - 1], pt) > 1e-9)
@@ -3982,7 +3926,10 @@ namespace AiDwgCore
                     var v2 = plEdge.Vertices[(i + 1) % n];
                     if (Math.Abs(v1.Z) > 1e-6 && (plEdge.IsClosed || i < n - 1))
                     {
-                        var sub = GeometryMath2D.SampleBulgeSegment(new XY(v1.X, v1.Y), new XY(v2.X, v2.Y), v1.Z, arcSegments / 2);
+                        XY a = new XY(v1.X, v1.Y), b = new XY(v2.X, v2.Y);
+                        var sub = CurveFlattening.Bulge(a, b, v1.Z, tolerance);
+                        if (GeometryMath2D.TryGetBulgeArcParams(a, b, v1.Z, out _, out double r, out _, out double sweep))
+                            ring.ArcArea += CurveFlattening.SegmentArea(r, sweep, sub.Count - 1);
                         for (int k = 0; k < sub.Count - 1; k++) AppendPt(sub[k]);
                     }
                     else
@@ -4001,9 +3948,10 @@ namespace AiDwgCore
                 // AutoCAD DXF/DWG CW hatch arc angles are stored clockwise from +X (complemented).
                 double a0 = arcEdge.CounterClockWise ? arcEdge.StartAngle : (2.0 * Math.PI - arcEdge.StartAngle);
                 double a1 = arcEdge.CounterClockWise ? arcEdge.EndAngle : (2.0 * Math.PI - arcEdge.EndAngle);
-                var arcPts = GeometryMath2D.SampleArc(
-                    arcEdge.Center, arcEdge.Radius, a0, a1, arcEdge.CounterClockWise, arcSegments);
-                res.AddRange(arcPts);
+                res.AddRange(CurveFlattening.Arc(arcEdge.Center, arcEdge.Radius, a0, a1, arcEdge.CounterClockWise, tolerance));
+                double sweep = GeometryMath2D.PositiveSweep(arcEdge.CounterClockWise ? a1 - a0 : a0 - a1);
+                if (res.Count > 1)
+                    ring.ArcArea = CurveFlattening.SegmentArea(arcEdge.Radius, arcEdge.CounterClockWise ? sweep : -sweep, res.Count - 1);
             }
             else if (edge is Hatch.BoundaryPath.Ellipse ellEdge)
             {
@@ -4019,7 +3967,7 @@ namespace AiDwgCore
                     double sweep = ellEdge.CounterClockWise ? (a1 - a0) : (a0 - a1);
                     while (sweep <= 1e-6) sweep += 2.0 * Math.PI;
                     if (sweep > 2.0 * Math.PI + 1e-5) sweep = 2.0 * Math.PI;
-                    int segs = Math.Max(16, (int)Math.Ceiling(1.5 * arcSegments * sweep / (2.0 * Math.PI)));
+                    int segs = CurveFlattening.ArcSteps(rx, sweep, tolerance);
                     var ellPts = new List<XY>(segs + 1);
                     for (int si = 0; si <= segs; si++)
                     {
@@ -4033,6 +3981,7 @@ namespace AiDwgCore
                             ellEdge.Center.Y + lx * sinR + ly * cosR));
                     }
                     res.AddRange(ellPts);
+                    ring.ArcArea = CurveFlattening.SegmentArea(Math.Sqrt(rx * ry), ellEdge.CounterClockWise ? sweep : -sweep, segs);
                 }
             }
             else if (edge is Hatch.BoundaryPath.Spline splEdge)
@@ -4065,11 +4014,11 @@ namespace AiDwgCore
                     foreach (var fp in splEdge.FitPoints)
                         tmpSpl.FitPoints.Add(new XYZ(fp.X, fp.Y, 0));
                 }
-                var sampled = GeometryMath2D.SampleSpline(tmpSpl, Math.Max(28, arcSegments));
-                if (sampled != null && sampled.Count >= 2)
+                var sampled = CurveFlattening.Spline(tmpSpl, tolerance);
+                if (sampled.Count >= 2)
                     res.AddRange(sampled);
             }
-            return res;
+            return ring;
         }
 
         private static void DrawMultiLeaderEntity(
@@ -4111,33 +4060,6 @@ namespace AiDwgCore
                 return fallback;
             }
 
-            List<XY> SampleCatmullRom(List<XY> pts, int segsPerSpan)
-            {
-                if (pts == null || pts.Count < 3) return pts;
-                var outPts = new List<XY>();
-                for (int i = 0; i < pts.Count - 1; i++)
-                {
-                    var p0 = pts[Math.Max(0, i - 1)];
-                    var p1 = pts[i];
-                    var p2 = pts[i + 1];
-                    var p3 = pts[Math.Min(pts.Count - 1, i + 2)];
-                    for (int s = 0; s < segsPerSpan; s++)
-                    {
-                        double t = (double)s / segsPerSpan;
-                        double t2 = t * t, t3 = t2 * t;
-                        double x = 0.5 * ((2.0 * p1.X) + (-p0.X + p2.X) * t +
-                                          (2.0 * p0.X - 5.0 * p1.X + 4.0 * p2.X - p3.X) * t2 +
-                                          (-p0.X + 3.0 * p1.X - 3.0 * p2.X + p3.X) * t3);
-                        double y = 0.5 * ((2.0 * p1.Y) + (-p0.Y + p2.Y) * t +
-                                          (2.0 * p0.Y - 5.0 * p1.Y + 4.0 * p2.Y - p3.Y) * t2 +
-                                          (-p0.Y + 3.0 * p1.Y - 3.0 * p2.Y + p3.Y) * t3);
-                        outPts.Add(new XY(x, y));
-                    }
-                }
-                outPts.Add(pts[pts.Count - 1]);
-                return outPts;
-            }
-
             // 1. Leader roots, dogleg landings, straight/spline leader lines & arrowheads
             double leaderLw = lwMm;
             if (ctx.LeaderRoots != null)
@@ -4165,7 +4087,7 @@ namespace AiDwgCore
                             pts.Add(xf.Apply(connPt));
 
                             bool isSpline = ll.PathType == MultiLeaderPathType.Spline || ml.PathType == MultiLeaderPathType.Spline;
-                            var drawPts = (isSpline && pts.Count >= 3) ? SampleCatmullRom(pts, 8) : pts;
+                            var drawPts = (isSpline && pts.Count >= 3) ? CurveFlattening.CatmullRom(pts, canvas.CurveTolerance) : pts;
                             canvas.DrawPolyline(drawPts, false, lineCol, leaderLw);
                             if (drawPts.Count >= 2)
                             {
@@ -4570,12 +4492,15 @@ namespace AiDwgCore
                     while (sweep < 0) sweep += 2.0 * Math.PI;
                     if (sweep > Math.PI) { double t = a1; a1 = a2; a2 = t; sweep = 2.0 * Math.PI - sweep; }
 
-                    var arcPts = GeometryMath2D.SampleArc(vtx, arcR, a1, a1 + sweep, true, 24).Select(p => xf.Apply(p)).ToList();
+                    var arcPts = CurveFlattening.Sweep(vtx, arcR, a1, sweep, CurveFlattening.Local(canvas.CurveTolerance, xf)).Select(p => xf.Apply(p)).ToList();
                     if (arcPts.Count >= 2)
                     {
                         canvas.DrawPolyline(arcPts, false, col, 0.18);
-                        DrawArrowHead(canvas, arcPts[0], arcPts[1], tickSz * 1.2 * scaleApprox, col);
-                        DrawArrowHead(canvas, arcPts[arcPts.Count - 1], arcPts[arcPts.Count - 2], tickSz * 1.2 * scaleApprox, col);
+                        // An arrow lies along the chord under it, whatever the number of points of the arc.
+                        double back = Math.Min(sweep / 2, tickSz * 1.2 / arcR);
+                        XY OnArc(double a) => xf.Apply(vtx.X + arcR * Math.Cos(a), vtx.Y + arcR * Math.Sin(a));
+                        DrawArrowHead(canvas, arcPts[0], OnArc(a1 + back), tickSz * 1.2 * scaleApprox, col);
+                        DrawArrowHead(canvas, arcPts[arcPts.Count - 1], OnArc(a1 + sweep - back), tickSz * 1.2 * scaleApprox, col);
                     }
                     double midA = a1 + sweep * 0.5;
                     XY lblPt = new XY(vtx.X + (arcR + textH * 0.9) * Math.Cos(midA), vtx.Y + (arcR + textH * 0.9) * Math.Sin(midA));
@@ -5148,7 +5073,7 @@ namespace AiDwgCore
                         {
                             double a0 = Math.Atan2(pA.Y - mid.Y, pA.X - mid.X);
                             bool outSign = vi == 0;
-                            var arcPts = GeometryMath2D.SampleArc(mid, r, a0, a0 + (outSign ? -Math.PI : Math.PI), !outSign, 16);
+                            var arcPts = CurveFlattening.Sweep(mid, r, a0, outSign ? -Math.PI : Math.PI, canvas.CurveTolerance);
                             canvas.DrawPolyline(arcPts, false, col, lwMm);
                         }
                     }
@@ -5211,7 +5136,7 @@ namespace AiDwgCore
 
             if ((pdmode & 32) != 0) // circle
             {
-                var cPts = GeometryMath2D.SampleArc(p, r, 0.0, Math.PI * 2.0, true, 20);
+                var cPts = CurveFlattening.Sweep(p, r, 0.0, Math.PI * 2.0, canvas.CurveTolerance);
                 canvas.DrawPolyline(cPts, true, col, lw);
             }
             if ((pdmode & 64) != 0) // square

@@ -285,9 +285,7 @@ namespace AiDwgCore.Spatial
                                  !(it.Entity is TextEntity) && !(it.Entity is MText) &&
                                  !(it.Entity is Dimension) && !(it.Entity is MultiLeader))
                         {
-                            double len = 0.0;
-                            foreach (var seg in it.Segments)
-                                len += GeometryMath2D.Distance(seg.A, seg.B);
+                            double len = it.CurveLength();
                             double lenM = len * unitToM;
                             if (lenM > 0.01)
                             {
@@ -656,7 +654,7 @@ namespace AiDwgCore.Spatial
             }
         }
 
-        /// <summary>Net area of a hatch in drawing units: curved boundaries are sampled, islands are subtracted.</summary>
+        /// <summary>Net area of a hatch in drawing units: arcs are exact, splines within 1e-6 of their size, islands are subtracted.</summary>
         internal static double ComputeHatchArea(Hatch h)
         {
             if (h?.Paths == null || h.Paths.Count == 0) return 0.0;
@@ -664,18 +662,12 @@ namespace AiDwgCore.Spatial
             foreach (var p in h.Paths)
             {
                 if (p == null) continue;
-                foreach (var pts in DwgRenderer.ExtractHatchPathRings(p, 96))
+                foreach (var ring in DwgRenderer.ExtractHatchPathRings(p, 0))
                 {
-                    double s = 0.0;
+                    var pts = ring.Points;
                     var box = Box2D.Empty;
-                    for (int i = 0; i < pts.Count; i++)
-                    {
-                        var a = pts[i];
-                        var b = pts[(i + 1) % pts.Count];
-                        s += a.X * b.Y - b.X * a.Y;
-                        box.Include(a);
-                    }
-                    double area = Math.Abs(s) * 0.5;
+                    foreach (var q in pts) box.Include(q);
+                    double area = ring.Area;
                     if (area > 1e-6)
                         loopPolys.Add((pts, area, box));
                 }

@@ -80,6 +80,15 @@ namespace AiDwgCore.Spatial
         internal SpatialClip Clip;
         internal bool SampledClip;
 
+        /// <summary>Length in world units: exact unless the item is clipped by samples or is not a plain curve.</summary>
+        internal double CurveLength()
+        {
+            double len = double.NaN;
+            if (VisiblePieces != null) len = VisiblePieces.Sum(p => p.Length);
+            else if (!SampledClip) len = CurveFlattening.Length(Entity, WorldTransform);
+            return !double.IsNaN(len) ? len : Segments?.Sum(s => GeometryMath2D.Distance(s.A, s.B)) ?? 0;
+        }
+
         private VisibleCurve2D[] clashPieces;
         private Dictionary<int, CurvePiece2D[]> sampledArcs;
         internal VisibleCurve2D[] ClashPieces()
@@ -454,8 +463,24 @@ namespace AiDwgCore.Spatial
             }
         }
 
-        public static List<SpatialSegment2D> ExtractEntitySegments(Entity ent, Xform2D xf)
+        /// <param name="minChord">World length of the shortest chord: long arcs get up to 180 chords per turn. Zero: a fixed coarse step.</param>
+        public static List<SpatialSegment2D> ExtractEntitySegments(Entity ent, Xform2D xf, double minChord = 0)
         {
+            int PerTurn(double radius, int coarse) => minChord > 0
+                ? (int)Math.Max(coarse, Math.Min(180, 2 * Math.PI * radius * xf.ScaleApprox / minChord)) : coarse;
+            List<XY> Path(Entity e, bool closedPath)
+            {
+                var v = CurveFlattening.PathVertices(e);
+                var pts = new List<XY>();
+                if (v.Count > 0) pts.Add(v[0].P);
+                for (int i = 0; i < (closedPath ? v.Count : v.Count - 1); i++)
+                {
+                    XY a = v[i].P, b = v[(i + 1) % v.Count].P;
+                    GeometryMath2D.TryGetBulgeArcParams(a, b, v[i].Bulge, out _, out double r, out _, out _);
+                    pts.AddRange(GeometryMath2D.SampleBulgeSegment(a, b, v[i].Bulge, PerTurn(r, 20) / 2).Skip(1));
+                }
+                return pts;
+            }
             var segs = new List<SpatialSegment2D>();
             if (ent == null) return segs;
 
@@ -488,11 +513,11 @@ namespace AiDwgCore.Spatial
             }
             else if (ent is LwPolyline lwp)
             {
-                AddPolylinePts(GeometryMath2D.SampleLwPolyline(lwp, 10), false);
+                AddPolylinePts(Path(lwp, lwp.IsClosed), false);
             }
             else if (ent is Polyline2D p2 && p2.Vertices != null)
             {
-                AddPolylinePts(p2.Vertices.Select(v => new XY(v.Location.X, v.Location.Y)).ToList(), p2.IsClosed);
+                AddPolylinePts(Path(p2, p2.IsClosed), false);
             }
             else if (ent is Polyline3D p3 && p3.Vertices != null)
             {
@@ -500,11 +525,11 @@ namespace AiDwgCore.Spatial
             }
             else if (ent is Arc arc)
             {
-                AddPolylinePts(GeometryMath2D.SampleArc(new XY(arc.Center.X, arc.Center.Y), arc.Radius, arc.StartAngle, arc.EndAngle, true, 20), false);
+                AddPolylinePts(GeometryMath2D.SampleArc(new XY(arc.Center.X, arc.Center.Y), arc.Radius, arc.StartAngle, arc.EndAngle, true, PerTurn(arc.Radius, 20)), false);
             }
             else if (ent is Circle cir)
             {
-                AddPolylinePts(GeometryMath2D.SampleArc(new XY(cir.Center.X, cir.Center.Y), cir.Radius, 0, 2 * Math.PI, true, 24), true);
+                AddPolylinePts(GeometryMath2D.SampleArc(new XY(cir.Center.X, cir.Center.Y), cir.Radius, 0, 2 * Math.PI, true, PerTurn(cir.Radius, 24)), true);
             }
             else if (ent is Ellipse el)
             {

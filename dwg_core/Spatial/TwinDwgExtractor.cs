@@ -220,20 +220,6 @@ namespace AiDwgCore.Spatial
             return inside;
         }
 
-        private static double ComputeSignedAreaMm2(List<double[]> pts)
-        {
-            if (pts == null || pts.Count < 3) return 0.0;
-            double sum = 0.0;
-            int n = pts.Count;
-            for (int i = 0; i < n; i++)
-            {
-                var a = pts[i];
-                var b = pts[(i + 1) % n];
-                sum += a[0] * b[1] - b[0] * a[1];
-            }
-            return 0.5 * sum;
-        }
-
         private static List<(string label, double coord, string source, string layer)> NormalizeDatums(
             List<(string label, double coord, string source, string layer, bool isAuto)> raw,
             bool isX)
@@ -573,7 +559,7 @@ namespace AiDwgCore.Spatial
                                 if (pts[i][0] > maxX) maxX = pts[i][0];
                                 if (pts[i][1] > maxY) maxY = pts[i][1];
                             }
-                            double areaM2 = Math.Abs(ComputeSignedAreaMm2(pts)) / 1000000.0;
+                            double areaM2 = CurveFlattening.PathArea(CurveFlattening.PathVertices(ent), true) / 1000000.0;
                             bool roomLike = IsRoomLayer(lyr);
                             if (roomLike || (areaM2 >= 0.5 && !IsWallLayer(lyr)))
                             {
@@ -652,7 +638,7 @@ namespace AiDwgCore.Spatial
                                 if (pts[i][0] > maxX) maxX = pts[i][0];
                                 if (pts[i][1] > maxY) maxY = pts[i][1];
                             }
-                            double areaM2 = Math.Abs(ComputeSignedAreaMm2(pts)) / 1000000.0;
+                            double areaM2 = CurveFlattening.PathArea(CurveFlattening.PathVertices(ent), true) / 1000000.0;
                             bool roomLike = IsRoomLayer(lyr);
                             if (roomLike || (areaM2 >= 0.5 && !IsWallLayer(lyr)))
                             {

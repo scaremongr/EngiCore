@@ -84,7 +84,9 @@ namespace AiDwgCore.Spatial
                 if (isWallLayer && it.Segments != null && it.Segments.Count > 0)
                 {
                     string hStr = DwgHelpers.FormatHandle(it.EntityHandle);
-                    foreach (var s in it.Segments)
+                    // Curved walls: fine chords for the area, but not so short that endpoints merge.
+                    bool curved = it.VisiblePieces == null && (it.Entity is Circle || CurveFlattening.PathVertices(it.Entity).Any(v => v.Bulge != 0));
+                    foreach (var s in curved ? SpatialIndexer.ExtractEntitySegments(it.Entity, it.WorldTransform, 4 * snapTol) : it.Segments)
                     {
                         wallSegments.Add((s.A, s.B));
                         wallSegHandles.Add(hStr);
@@ -700,7 +702,7 @@ namespace AiDwgCore.Spatial
                 int guard = 0;
                 bool closed = false;
 
-                while (guard++ < 400)
+                while (guard++ < 4000)
                 {
                     if (cur.Visited)
                     {
