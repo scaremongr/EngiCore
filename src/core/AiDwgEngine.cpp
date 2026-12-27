@@ -1,5 +1,7 @@
 #include "AiDwgEngine.h"
 #include "AiCadOfficeEngine.h"
+#include "documents/AiPdfMerger.h"
+#include "documents/AiPdfVectorExtractor.h"
 #include "AiDomainGuide.h"
 #include "AiFileBoundaryPolicy.h"
 #include "AiHostBridge.h"
@@ -1570,9 +1572,7 @@ QJsonObject AiDwgEngine::runDwgCore(const QJsonObject &request, int timeoutMs)
 
 QJsonObject AiDwgEngine::mergePdfLossless(const QJsonObject &args)
 {
-    QJsonObject req = args;
-    req.insert(QStringLiteral("op"), QStringLiteral("merge_pdf"));
-    return runDwgCore(req, 120000);
+    return AiPdfMerger::merge(args);
 }
 
 QString AiDwgEngine::lispEscape(const QString &s)
@@ -4502,6 +4502,9 @@ QJsonObject AiDwgEngine::renderDwgRegion(const QJsonObject &args)
             vecOutPath = vecDir + QStringLiteral("/%1.pdf").arg(slug);
         }
 
+        // "auto" is the paper stored in the drawing, not an unknown format that ends up on A3.
+        QString paperFormat = args.value(QStringLiteral("paper_format")).toString().trimmed();
+        if (paperFormat.compare(QLatin1String("auto"), Qt::CaseInsensitive) == 0) paperFormat.clear();
         QJsonObject vecReq{
             {QStringLiteral("op"), QStringLiteral("export_vector")},
             {QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath)},
@@ -4509,7 +4512,7 @@ QJsonObject AiDwgEngine::renderDwgRegion(const QJsonObject &args)
             {QStringLiteral("layout"), args.value(QStringLiteral("layout")).toString()},
             {QStringLiteral("output_path"), vecOutPath.isEmpty() ? QString() : QDir::toNativeSeparators(vecOutPath)},
             {QStringLiteral("output_dir"), QDir::toNativeSeparators(vecDir)},
-            {QStringLiteral("paper_format"), args.value(QStringLiteral("paper_format")).toString()},
+            {QStringLiteral("paper_format"), paperFormat},
             {QStringLiteral("scale"), args.value(QStringLiteral("scale")).toVariant().toString()}
         };
         if (args.contains(QStringLiteral("xref_map"))) vecReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
@@ -4960,6 +4963,39 @@ QJsonObject AiDwgEngine::convertCadBim(const QJsonObject &args)
         req.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outPath));
     }
 
+    // PDF geometry is read here (true size, clips, layers); AiDwgCore turns the exchange DXF into a DWG.
+    AiPdfVectorPage pdfPage;
+    AiOwnedTempFile exchange(tempDir + QStringLiteral("pdf_geometry_%1.dxf").arg(uid));
+    if (op == QLatin1String("import_vector_pdf")) {
+        AiPdfVectorRequest vr;
+        vr.pdfPath = srcPath;
+        vr.pageNumber = qMax(1, args.value(QStringLiteral("page")).toInt(1));
+        vr.drawingScale = args.value(QStringLiteral("scale_denominator")).toDouble(args.value(QStringLiteral("scale")).toDouble(1.0));
+        if (vr.drawingScale <= 0.0) vr.drawingScale = 1.0;
+        vr.includeText = args.value(QStringLiteral("import_text")).toBool(true);
+        QString why;
+        if (!AiPdfVectorExtractor::extractPage(vr, pdfPage)) why = pdfPage.error;
+        else if (pdfPage.isRasterOnlyScan) {
+            why = QStringLiteral("Страница %1 — растровый скан: векторных линий нет, DWG не создан. Для векторизации скана вызовите "
+                                 "inspect_pdf_booklet с export_dxf_path и vectorize_raster_scan=true.").arg(vr.pageNumber);
+        }
+        if (why.isEmpty() && !args.value(QStringLiteral("import_fills")).toBool(true)) {
+            pdfPage.entities.removeIf([](const AiPdfVectorEntity &e) { return e.filled; });
+        }
+        static const QHash<QString, QString> layerNames = {
+            {QStringLiteral("PDF_THICK"), QStringLiteral("PDF_Контуры_Толстые")}, {QStringLiteral("PDF_LINES"), QStringLiteral("PDF_Линии_Тонкие")},
+            {QStringLiteral("PDF_DASHED"), QStringLiteral("PDF_Линии_Штриховые")}, {QStringLiteral("PDF_HATCH_FILL"), QStringLiteral("PDF_Заливки")},
+            {QStringLiteral("PDF_TEXT"), QStringLiteral("PDF_Текст")}, {QStringLiteral("PDF_WHITE"), QStringLiteral("PDF_Белое")}};
+        for (AiPdfVectorEntity &e : pdfPage.entities) e.layer = layerNames.value(e.layer, e.layer);
+        if (why.isEmpty()) AiPdfVectorExtractor::writeDxf(pdfPage, exchange.path(), true, &why);
+        if (!why.isEmpty()) {
+            if (cleanupSrc) QFile::remove(srcPath);
+            return makeError(why);
+        }
+        req.insert(QStringLiteral("geometry_dxf"), QDir::toNativeSeparators(exchange.path()));
+        req.insert(QStringLiteral("page_area"), pdfPage.pageMm.width() * pdfPage.pageMm.height() * vr.drawingScale * vr.drawingScale);
+    }
+
     const QJsonObject resp = runDwgCore(req, 120000);
     if (cleanupSrc) QFile::remove(srcPath);
     if (!resp.value(QStringLiteral("ok")).toBool()) {
@@ -4968,6 +5004,20 @@ QJsonObject AiDwgEngine::convertCadBim(const QJsonObject &args)
 
     QJsonObject resObj = resp.value(QStringLiteral("result")).toObject();
     resObj.insert(QStringLiteral("mode"), op);
+    if (pdfPage.ok) {
+        const auto mm = [](double v) { return std::round(v * 100.0) / 100.0; };
+        resObj.insert(QStringLiteral("source_pdf"), QDir::toNativeSeparators(srcPath));
+        resObj.insert(QStringLiteral("page_imported"), pdfPage.pageNumber);
+        resObj.insert(QStringLiteral("total_pdf_pages"), pdfPage.pageCount);
+        resObj.insert(QStringLiteral("page_rotation_deg"), pdfPage.rotationDegrees);
+        resObj.insert(QStringLiteral("page_width_mm"), mm(pdfPage.pageMm.width()));
+        resObj.insert(QStringLiteral("page_height_mm"), mm(pdfPage.pageMm.height()));
+        resObj.insert(QStringLiteral("scale_denominator"), pdfPage.drawingScale);
+        resObj.insert(QStringLiteral("raster_images_on_page"), pdfPage.rasterImagesCount);
+        resObj.insert(QStringLiteral("likely_scanned_raster"), false);
+        resObj.insert(QStringLiteral("limitations"), QJsonArray::fromStringList(pdfPage.limitations));
+        resObj.insert(QStringLiteral("warning"), pdfPage.limitations.join(QLatin1Char(' ')));
+    }
     if (plotId > 0) resObj.insert(QStringLiteral("source_plot_id"), plotId);
 
     if (producesDwg && QFileInfo::exists(outPath)) {

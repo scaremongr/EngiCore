@@ -424,8 +424,7 @@ QJsonObject AiDeliverableEngine::assembleExpertiseBooklet(const QJsonObject &arg
                 {"file_path", srcPath},
                 {"export_format", QStringLiteral("pdf")},
                 {"output_path", dst},
-                {"output_pdf", dst},
-                {"paper_format", QStringLiteral("auto")}
+                {"output_pdf", dst} // each sheet keeps the paper size stored in the drawing
             });
             convOk = cr.value("ok").toBool() && QFileInfo::exists(dst);
             if (convOk) {
@@ -444,7 +443,7 @@ QJsonObject AiDeliverableEngine::assembleExpertiseBooklet(const QJsonObject &arg
                 if (!convOk) convErr = cr.value("error").toString(QStringLiteral("Ошибка конвертации DWG в PDF."));
             }
         } else {
-            warnings.append(QStringLiteral("Неподдерживаемый формат файла для тома PDF: %1 (.%2)").arg(fi.fileName(), ext));
+            blockers.append(QStringLiteral("Файл «%1» в том не вошёл: формат .%2 не переводится в PDF. Приложите его в PDF.").arg(fi.fileName(), ext));
             continue;
         }
 
@@ -564,7 +563,7 @@ QJsonObject AiDeliverableEngine::assembleExpertiseBooklet(const QJsonObject &arg
             }
             const bool vector = mRes.value("result").toObject().value("lossless_vector").toBool(false);
             if (!vector) {
-                warnings.append(QStringLiteral("Модуль AiDwgCore не найден: страницы тома сохранены растром %1 dpi без текстового слоя.").arg(dpi));
+                warnings.append(QStringLiteral("Страницы тома сохранены растром %1 dpi без текстового слоя.").arg(dpi));
             }
             frontMatter = QJsonObject{
                 {"standards_profile", front.standardsProfile},
@@ -583,6 +582,8 @@ QJsonObject AiDeliverableEngine::assembleExpertiseBooklet(const QJsonObject &arg
                 return makeError(QStringLiteral("Не удалось записать PDF-том: %1").arg(bookletPdfPath));
             }
         }
+
+        for (const QJsonValue &w : mRes.value("result").toObject().value("warnings").toArray()) warnings.append(w);
 
         const qint64 bookletSz = QFileInfo(bookletPdfPath).size();
         if (bookletSz > kMaxOrder783FileBytes) {

@@ -883,7 +883,8 @@ void tst_AiPdfExcelPro::testS503PlotterSheetBecomesDxfInRealSize()
     const QJsonObject st = res.value(QStringLiteral("result")).toObject().value(QStringLiteral("vector_export")).toObject();
     QVERIFY2(st.value(QStringLiteral("dxf_created")).toBool(), qPrintable(compact(st)));
     QCOMPARE(st.value(QStringLiteral("lines_count")).toInt(), 2);
-    QCOMPARE(st.value(QStringLiteral("polylines_count")).toInt(), 2);
+    QCOMPARE(st.value(QStringLiteral("polylines_count")).toInt(), 1); // the frame
+    QCOMPARE(st.value(QStringLiteral("circles_count")).toInt(), 1);   // four Bezier quarters are one circle
     QVERIFY(st.value(QStringLiteral("texts_count")).toInt() >= 1);
     QVERIFY(!st.value(QStringLiteral("is_raster_only_scan")).toBool());
 
@@ -1403,7 +1404,7 @@ void tst_AiPdfExcelPro::testS505VolumeProfilesErrorsAndFallback()
                                     "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>", streamObj("0 0 m 9 9 l S")}));
     QVERIFY(!AiPdfVectorExtractor::stampPageNumbers(modern, stamped, num, &err) && !err.isEmpty() && !QFileInfo::exists(stamped));
 
-    // Without a working AiDwgCore the volume is still released, and the loss of vectors is stated.
+    // Pages are copied by the C++ merger, so a missing AiDwgCore no longer costs the volume its vectors.
     const QByteArray core = qgetenv("AICORE_DWG_CORE");
     const QString dummy = tmp.filePath(QStringLiteral("not_a_program.txt"));
     { QFile f(dummy); QVERIFY(f.open(QIODevice::WriteOnly)); f.write("x"); }
@@ -1413,8 +1414,8 @@ void tst_AiPdfExcelPro::testS505VolumeProfilesErrorsAndFallback()
     qunsetenv("VPROJECT_AI_DWG_DISABLE_SERVER");
     if (core.isEmpty()) qunsetenv("AICORE_DWG_CORE"); else qputenv("AICORE_DWG_CORE", core);
     QVERIFY2(ok, qPrintable(res.error));
-    QCOMPARE(res.frontMatter.value("page_content").toString(), QStringLiteral("raster"));
-    QVERIFY(res.warnings.join(' ').contains("растром"));
+    QCOMPARE(res.frontMatter.value("page_content").toString(), QStringLiteral("vector"));
+    QVERIFY(!res.warnings.join(' ').contains("растром"));
     const QRectF left = textRectMm(res.volumePdfPath, 2, "2");
     QVERIFY(!left.isEmpty() && left.left() < 10 && left.top() > 280);
 
