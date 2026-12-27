@@ -9419,7 +9419,9 @@ cad.dim(1500, 3500, 5500, 3500, 150);
 
                 // Extensionless lookup ("h01extless" without ".shx")
                 string prevShx = Environment.GetEnvironmentVariable("AICORE_SHX_DIRS");
-                Environment.SetEnvironmentVariable("AICORE_SHX_DIRS", hDir);
+                // Several folders with full names: a drive letter must not split a name in two.
+                Environment.SetEnvironmentVariable("AICORE_SHX_DIRS",
+                    Path.Combine(Path.GetFullPath(hDir), "no-such-folder") + ";" + Path.GetFullPath(hDir));
                 try
                 {
                     var font = ShxFont.TryResolve("h01extless");

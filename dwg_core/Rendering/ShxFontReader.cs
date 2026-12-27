@@ -104,7 +104,9 @@ namespace AiDwgCore.Rendering
             string envDirs = Environment.GetEnvironmentVariable("AICORE_SHX_DIRS");
             if (!string.IsNullOrWhiteSpace(envDirs))
             {
-                foreach (var part in envDirs.Split(new[] { ';', ':' }, StringSplitOptions.RemoveEmptyEntries))
+                // ':' separates folders only where it is not part of a drive name (C:\Fonts).
+                char[] separators = Path.PathSeparator == ';' ? new[] { ';' } : new[] { ';', ':' };
+                foreach (var part in envDirs.Split(separators, StringSplitOptions.RemoveEmptyEntries))
                 {
                     string d = part.Trim();
                     if (!string.IsNullOrEmpty(d) && Directory.Exists(d)) dirs.Add(d);
