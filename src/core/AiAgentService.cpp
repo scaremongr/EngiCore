@@ -1447,9 +1447,12 @@ QJsonObject execSaveProjectTwinTool(const QJsonObject &arguments)
     }
 
     QString targetPath = !outputPath.isEmpty() ? outputPath : filePath;
+    // Without twin_json the model comes from the existing file: file_path when a separate output_path is given.
+    QString sourcePath = !filePath.isEmpty() ? filePath : targetPath;
     if (targetPath.isEmpty() && !folderPath.isEmpty()) {
         if (!hasInlineTwin) {
-            targetPath = AiProjectTwinSync::findProjectTwinInFolder(folderPath, true);
+            sourcePath = AiProjectTwinSync::findProjectTwinInFolder(folderPath, true);
+            targetPath = AiProjectTwinSync::findProjectTwinInFolder(folderPath, false); // the example is only a source
         }
         if (targetPath.isEmpty()) {
             targetPath = QDir(folderPath).filePath(QStringLiteral("00_Brief/project_twin.json"));
@@ -1465,8 +1468,8 @@ QJsonObject execSaveProjectTwinTool(const QJsonObject &arguments)
                 {QStringLiteral("error"), err.isEmpty() ? QStringLiteral("Не удалось разобрать twin_json.") : err}
             };
         }
-    } else if (!targetPath.isEmpty() && QFileInfo::exists(targetPath)) {
-        if (!AiBuildingIr::loadFromFile(targetPath, ir, &err)) {
+    } else if (!sourcePath.isEmpty() && QFileInfo::exists(sourcePath)) {
+        if (!AiBuildingIr::loadFromFile(sourcePath, ir, &err)) {
             return QJsonObject{
                 {QStringLiteral("ok"), false},
                 {QStringLiteral("error"), err.isEmpty() ? QStringLiteral("Не удалось загрузить существующий project_twin.json.") : err}
@@ -1534,6 +1537,10 @@ QJsonObject execSaveProjectTwinTool(const QJsonObject &arguments)
             {QStringLiteral("ok"), false},
             {QStringLiteral("error"), QStringLiteral("Укажите output_path, file_path или folder_path для сохранения project_twin.json.")}
         };
+    }
+
+    if (!AiProjectTwinSync::mayWriteTwinTo(targetPath, ir, arguments.value(QStringLiteral("replace_existing")).toBool(false), &err)) {
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
     }
 
     QString effectiveRoot = !projectRoot.isEmpty() ? projectRoot : folderPath;
@@ -2881,6 +2888,8 @@ QJsonObject execExtractTwinFromDwgTool(const QJsonObject &arguments)
         opts.outputPath = QDir(opts.projectRoot).filePath(opts.outputPath);
     }
     opts.writeOutput = !opts.outputPath.isEmpty();
+    opts.replaceExisting = arguments.value(QStringLiteral("replace_existing")).toBool(false);
+    opts.units = arguments.value(QStringLiteral("units")).toString().trimmed();
 
     const AiTwinDwgExtractionResult res = AiTwinDwgExtractor::extractFromFiles(paths, opts);
     if (!res.ok) {

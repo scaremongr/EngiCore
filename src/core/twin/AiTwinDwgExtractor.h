@@ -22,6 +22,9 @@ struct AICORE_EXPORT AiTwinDwgExtractionOptions
     QString domain;
     double datumDedupeMm = 25.0;
     bool writeOutput = false;
+    bool replaceExisting = false;
+    /// mm, cm, m, in, ft; empty: the units declared in the file ($INSUNITS).
+    QString units;
 };
 
 struct AICORE_EXPORT AiTwinDwgExtractionResult
@@ -33,6 +36,7 @@ struct AICORE_EXPORT AiTwinDwgExtractionResult
     QJsonArray sourceSummaries;
     QString writtenPath;
     QStringList warnings;
+    QStringList assumptions; ///< values that are not on the drawing
 
     QJsonObject toJson() const;
 };
