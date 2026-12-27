@@ -8,6 +8,7 @@
 #include <QJsonArray>
 #include <QList>
 #include <QString>
+#include <QStringList>
 
 #include <array>
 
@@ -16,6 +17,14 @@ struct AICORE_EXPORT AiParametric3dVec3
     double x = 0.0;
     double y = 0.0;
     double z = 0.0;
+};
+
+/// Axis of a cylindrical, conical or revolved surface of a part.
+struct AICORE_EXPORT AiParametric3dAxis
+{
+    AiParametric3dVec3 point;
+    AiParametric3dVec3 direction{0.0, 0.0, 1.0};
+    double radiusMm = 0.0;
 };
 
 struct AICORE_EXPORT AiParametric3dPartMesh
@@ -37,6 +46,12 @@ struct AICORE_EXPORT AiParametric3dPartMesh
     double inertiaTensorKgMm2[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}; // Ixx, Iyy, Izz, Ixy, Ixz, Iyz about CoM
     double principalMomentsKgMm2[3] = {0.0, 0.0, 0.0};             // sorted ascending I1 <= I2 <= I3
     bool isManifold = false;
+    bool isClosed = true;               // false: open surface, volume and mass are unknown and stay 0
+    int solidCount = 1;
+    double facetingToleranceMm = 0.0;   // largest distance between a curved surface and the facets that replace it
+    double volumeToleranceMm3 = 0.0;    // upper estimate of the volume error caused by the facets
+    QList<AiParametric3dAxis> axes;
+    QStringList warnings;
 };
 
 struct AICORE_EXPORT AiParametric3dModel
@@ -54,7 +69,10 @@ struct AICORE_EXPORT AiParametric3dModel
     double principalMomentsKgMm2[3] = {0.0, 0.0, 0.0};
     int totalTriangles = 0;
     QJsonArray appliedMates;
+    QStringList warnings;
 
+    /// Warnings of the model, its parts and their materials, without repetitions.
+    QStringList allWarnings() const;
     QJsonObject toSummaryJson() const;
     QJsonObject massPropertiesJson() const;
 };
@@ -62,11 +80,13 @@ struct AICORE_EXPORT AiParametric3dModel
 /// Pure-C++20 universal parametric 3D geometry & mesh builder.
 /// Units are millimeters (mm). Zero external CAD kernel dependencies.
 /// Supports box (with chamfer), cylinder (with bevel), cone/frustum, sphere,
-/// extrude (with fillet/taper/bevel & concave ear-clipping), loft (variable
-/// cross-sections with arc-length resampling & sharp-edge/apex handling),
-/// revolve (partial or full), raw indexed mesh, watertight BSP CSG booleans
-/// (union, subtract, intersect), hole (through/blind/chamfer/counterbore),
-/// shell, and linear/circular 3D arrays.
+/// extrude (with fillet/taper/bevel), loft (cross-sections with any number of
+/// corners, sharp edge or apex), revolve (partial or full), raw indexed mesh,
+/// booleans (union, subtract, intersect), hole (through/blind/chamfer/
+/// counterbore), shell, and linear/circular 3D arrays.
+/// Curved surfaces are replaced by facets; facetingToleranceMm and
+/// volumeToleranceMm3 state the resulting error. A result that is not a closed
+/// solid is an error for booleans, and has no volume or mass elsewhere.
 class AICORE_EXPORT AiParametric3dEngine
 {
 public:
@@ -74,7 +94,7 @@ public:
                               AiParametric3dModel &outModel,
                               QString *errOut = nullptr);
 
-    /// Pure C++20 BSP-tree CSG boolean ("union" | "subtract" | "intersect").
+    /// Boolean of two closed solids ("union" | "subtract" | "intersect"). Fails instead of returning a wrong solid.
     static bool csgBoolean(const AiParametric3dPartMesh &a,
                            const AiParametric3dPartMesh &b,
                            const QString &op,

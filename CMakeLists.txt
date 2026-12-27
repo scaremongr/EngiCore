@@ -102,6 +102,7 @@ set(AICORE_CORE_HEADERS
     src/core/engineering/AiMaterialCatalog.h
     src/core/engineering/AiParametric3dEngine.h
     src/core/engineering/AiStepExchange.h
+    src/core/engineering/AiSolidMeshKernel.h
     src/core/engineering/AiIfcRevisionDiffer.h
     src/core/engineering/AiIncrementalDisciplineRegister.h
     src/core/engineering/AiMepGraphCalcVerifier.h
@@ -223,6 +224,7 @@ set(AICORE_CORE_SOURCES
     src/core/engineering/AiMaterialCatalog.cpp
     src/core/engineering/AiParametric3dEngine.cpp
     src/core/engineering/AiStepExchange.cpp
+    src/core/engineering/AiSolidMeshKernel.cpp
     src/core/engineering/AiIfcRevisionDiffer.cpp
     src/core/engineering/AiIncrementalDisciplineRegister.cpp
     src/core/engineering/AiMepGraphCalcVerifier.cpp

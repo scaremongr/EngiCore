@@ -4657,7 +4657,7 @@ void tst_AiEng::testS305NativeStepAp214AndAssemblyMates()
     QCOMPARE(inspRes.value(QStringLiteral("parts_count")).toInt(), 3);
     QCOMPARE(inspRes.value(QStringLiteral("solids_count")).toInt(), 3);
     QCOMPARE(inspRes.value(QStringLiteral("assembly_relations_count")).toInt(), 3);
-    QVERIFY(inspRes.value(QStringLiteral("faces_count")).toInt() > 100);
+    QCOMPARE(inspRes.value(QStringLiteral("faces_count")).toInt(), 6 + 38 + 38); // planar faces of a box and two 36-sided cylinders
 
     QStringList readPartNames;
     for (const QJsonValue &pv : inspRes.value(QStringLiteral("parts")).toArray()) {

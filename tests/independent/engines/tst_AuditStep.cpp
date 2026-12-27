@@ -593,6 +593,22 @@ private slots:
         NEAR_REL(r.m.bboxMax[2], 60.0, 1e-9);
     }
 
+    // Volumes and solid counts of these files are checked by audit_step_occ.py.
+    void ok_exportedCavityHolesAndSeparateBodies()
+    {
+        const Built hollow = buildPart(obj(R"({"type":"subtract","base":{"type":"box","size":[40,40,40]},"tool":{"type":"box","size":[20,20,20],"translate":[10,10,10]}})"));
+        QVERIFY(hollow.ok);
+        const QByteArray t = exported(hollow.m, "hollow");
+        QCOMPARE(t.count("BREP_WITH_VOIDS("), 1);
+        QCOMPARE(t.count("CARTESIAN_POINT("), 17); // the origin and 8 corners of either box
+        const Built drilled = buildPart(obj(R"({"type":"box","size":[100,60,10],"holes":[{"position":[30,30,10],"diameter":20,"segments":24},{"position":[70,30,10],"diameter":10,"depth":5,"segments":24}]})"));
+        QVERIFY(drilled.ok);
+        QCOMPARE(exported(drilled.m, "drilled").count("FACE_SURFACE("), 6 + 24 + 24 + 1);
+        const Built row = buildPart(obj(R"({"type":"array_linear","count":3,"step":[30,0,0],"source":{"type":"box","size":[10,10,10]}})"));
+        QVERIFY(row.ok);
+        QCOMPARE(exported(row.m, "row").count("=FACETED_BREP("), 3);
+    }
+
     // Box 10.5 mm wide at X = 12 345 678 mm (12 km, site coordinates). ASCII STL has no limit on digits.
     void defect_stlLosesDimensionsFarFromOrigin()
     {
@@ -614,13 +630,13 @@ private slots:
 
     // ----------------------------------------------------------------- booleans and holes
 
-    // 5 x 5 through holes d8 in a 100 x 100 x 10 plate, default 24 segments: V = (10000 - 25*A24(r=4)) * 10.
+    // 5 x 5 through holes d8 in a 100 x 100 x 10 plate, 24 segments: V = (10000 - 25*A24(r=4)) * 10.
     void defect_manyHolesGiveWrongVolume()
     {
         QJsonArray holes;
         for (int i = 0; i < 5; ++i)
             for (int j = 0; j < 5; ++j)
-                holes.append(QJsonObject{{"position", QJsonArray{20 * i + 10, 20 * j + 10, 0}}, {"diameter", 8}});
+                holes.append(QJsonObject{{"position", QJsonArray{20 * i + 10, 20 * j + 10, 0}}, {"diameter", 8}, {"segments", 24}});
         QJsonObject p = obj(R"({"type":"box","size":[100,100,10]})");
         p["holes"] = holes;
         const Built b = buildPart(p);
@@ -634,7 +650,7 @@ private slots:
         QJsonArray holes;
         for (int i = 0; i < 3; ++i)
             for (int j = 0; j < 2; ++j)
-                holes.append(QJsonObject{{"position", QJsonArray{20 * i + 10, 20 * j + 10, 0}}, {"diameter", 8}});
+                holes.append(QJsonObject{{"position", QJsonArray{20 * i + 10, 20 * j + 10, 0}}, {"diameter", 8}, {"segments", 24}});
         QJsonObject p = obj(R"({"type":"box","size":[60,40,10]})");
         p["holes"] = holes;
         const Built b = buildPart(p);
@@ -643,12 +659,12 @@ private slots:
         QVERIFY(b.m.parts.first().isManifold);
     }
 
-    // Cube 100^3 minus the lower half of a default sphere r25. Half of the engine's own 24 x 16 polyhedron is
+    // Cube 100^3 minus the lower half of a sphere r25. Half of the inscribed 24 x 16 polyhedron is
     // V = sum over 8 rings of prismatoids = 32041.56 mm3 (true half-sphere 32724.9). Subtraction must not add volume.
     void defect_subtractingSphereIncreasesVolume()
     {
         const Built b = buildPart(obj(R"({"type":"subtract","base":{"type":"box","size":[100,100,100],"center":true},)"
-            R"("tool":{"type":"sphere","radius":25,"translate":[0,0,50]}})"));
+            R"("tool":{"type":"sphere","radius":25,"segments":24,"rings":16,"translate":[0,0,50]}})"));
         QVERIFY(b.ok);
         double half = 0;
         for (int i = 0; i < 8; ++i) {
@@ -662,7 +678,7 @@ private slots:
     void defect_blindHoleOnLowerStepIsSilentlySkipped()
     {
         QJsonObject p = obj(R"({"type":"union","operands":[{"type":"box","size":[50,60,30]},{"type":"box","size":[100,60,10]}]})");
-        p["holes"] = QJsonArray{obj(R"({"position":[75,30,10],"diameter":20,"depth":5})")};
+        p["holes"] = QJsonArray{obj(R"({"position":[75,30,10],"diameter":20,"depth":5,"segments":24})")};
         const Built b = buildPart(p);
         if (!b.ok) return;
         NEAR_REL(b.m.totalVolumeMm3, 50 * 60 * 30 + 50 * 60 * 10 - ngon(24, 10) * 5, 1e-4);
@@ -680,7 +696,7 @@ private slots:
     void defect_unknownHoleAxisFallsBackToZ()
     {
         QJsonObject p = obj(R"({"type":"box","size":[100,60,20]})");
-        p["holes"] = QJsonArray{obj(R"({"position":[0,30,10],"diameter":10,"axis":"axis_x"})")};
+        p["holes"] = QJsonArray{obj(R"({"position":[0,30,10],"diameter":10,"axis":"axis_x","segments":24})")};
         const Built b = buildPart(p);
         if (!b.ok) return;
         NEAR_REL(b.m.totalVolumeMm3, 120000 - ngon(24, 5) * 100, 1e-4);
@@ -837,8 +853,8 @@ private slots:
         QTest::addColumn<QByteArray>("part");
         QTest::addColumn<double>("volume");
         const QByteArray l = R"("profile":[[0,0],[100,0],[100,20],[20,20],[20,100],[0,100]],"height":10)";
-        QTest::newRow("cylinder n32") << QByteArray(R"({"type":"cylinder","radius":50,"height":100})") << ngon(32, 50) * 100;
-        QTest::newRow("cone n32") << QByteArray(R"({"type":"cone","radius":20,"height":30})") << ngon(32, 20) * 10;
+        QTest::newRow("cylinder n32") << QByteArray(R"({"type":"cylinder","radius":50,"height":100,"segments":32})") << ngon(32, 50) * 100;
+        QTest::newRow("cone n32") << QByteArray(R"({"type":"cone","radius":20,"height":30,"segments":32})") << ngon(32, 20) * 10;
         QTest::newRow("L") << QByteArray("{\"type\":\"extrude\"," + l + "}") << 36000.0;
         QTest::newRow("L axis x") << QByteArray("{\"type\":\"extrude\",\"axis\":\"x\"," + l + "}") << 36000.0;
         QTest::newRow("L axis y") << QByteArray("{\"type\":\"extrude\",\"axis\":\"y\"," + l + "}") << 36000.0;

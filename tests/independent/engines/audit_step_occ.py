@@ -4,9 +4,8 @@
   AUDIT_STEP_DUMP=<dir> run_audit.sh Step ; python audit_step_occ.py <dir>
 
 1. Fixtures written by the test: valid closed solids with the volume used as the expected value.
-2. Files exported by the engine: as written, and after adding the PLANE that AP214 requires for each face.
+2. Files exported by the engine.
 """
-import re
 import sys
 
 import numpy as np
@@ -38,7 +37,14 @@ FIXTURES = {
     "no_material": (60000, 1, (100, 60, 10)),
     "wrapped_name": (60000, 1, (100, 60, 10)),
 }
-EXPORTS = {"box": (60000, 1, (100, 60, 10)), "assembly": (65000, 2, (100, 60, 60))}
+NGON24 = 12 * np.sin(np.pi / 12)  # area of the regular 24-gon of radius 1
+EXPORTS = {
+    "box": (60000, 1, (100, 60, 10)),
+    "assembly": (65000, 2, (100, 60, 60)),
+    "hollow": (56000, 1, (40, 40, 40)),
+    "drilled": (60000 - NGON24 * (1000 + 125), 1, (100, 60, 10)),
+    "row": (3000, 3, (70, 10, 10)),
+}
 
 
 def measure(path):
@@ -72,27 +78,6 @@ def check(path, want):
     return ok, shown
 
 
-def add_planes(text):
-    """FACE('',(bound)) -> FACE_SURFACE('',(bound),plane,.T.) for triangular POLY_LOOP faces."""
-    points = {int(a): np.array([float(v) for v in b.split(",")])
-              for a, b in re.findall(r"#(\d+)=CARTESIAN_POINT\('',\(([^)]*)\)\)", text)}
-    loops = {int(a): [int(v[1:]) for v in b.split(",")] for a, b in re.findall(r"#(\d+)=POLY_LOOP\('',\(([^)]*)\)\)", text)}
-    bounds = {int(a): int(b) for a, b in re.findall(r"#(\d+)=FACE_OUTER_BOUND\('',#(\d+),\.T\.\)", text)}
-    next_id = [max(int(i) for i in re.findall(r"^#(\d+)=", text, re.M)) + 1]
-
-    def face(m):
-        loop = loops[bounds[int(m[2])]]
-        a, b, c = (points[i] for i in loop[:3])
-        n = np.cross(b - a, c - a)
-        i = next_id[0]
-        next_id[0] += 4
-        fmt = lambda v: ",".join(f"{x:.12f}" for x in v / np.linalg.norm(v))
-        return (f"#{i}=DIRECTION('',({fmt(n)}));\n#{i+1}=DIRECTION('',({fmt(b - a)}));\n"
-                f"#{i+2}=AXIS2_PLACEMENT_3D('',#{loop[0]},#{i},#{i+1});\n#{i+3}=PLANE('',#{i+2});\n"
-                f"#{m[1]}=FACE_SURFACE('',(#{m[2]}),#{i+3},.T.);")
-    return re.sub(r"#(\d+)=FACE\('',\(#(\d+)\)\);", face, text)
-
-
 def main():
     folder = sys.argv[1]
     failed = 0
@@ -101,15 +86,9 @@ def main():
         failed += not ok
         print(f"{'OK  ' if ok else 'FAIL'} fixture {name}: {shown}", flush=True)
     for name, want in EXPORTS.items():
-        path = f"{folder}/export_{name}.step"
-        ok, shown = check(path, want)
+        ok, shown = check(f"{folder}/export_{name}.step", want)
+        failed += not ok
         print(f"{'OK  ' if ok else 'FAIL'} engine export {name}: {shown}", flush=True)
-        with open(path, encoding="utf-8") as f:
-            text = add_planes(f.read())
-        with open(path + ".planes.step", "w", encoding="utf-8") as f:
-            f.write(text)
-        ok, shown = check(path + ".planes.step", want)
-        print(f"{'OK  ' if ok else 'FAIL'} engine export {name} with planes added: {shown}", flush=True)
     return failed
 
 

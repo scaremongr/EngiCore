@@ -1,5 +1,8 @@
 #include "engineering/AiStepExchange.h"
 
+#include "AiToolCancellation.h"
+#include "engineering/AiSolidMeshKernel.h"
+
 #include <QColor>
 #include <QDateTime>
 #include <QDir>
@@ -18,48 +21,6 @@
 namespace {
 
 using Vec3 = AiParametric3dVec3;
-
-QString fmtStepNum(double v)
-{
-    if (!std::isfinite(v) || std::abs(v) < 1e-12) return QStringLiteral("0.");
-    QString s = QString::number(v, 'f', 6);
-    while (s.endsWith(QLatin1Char('0'))) s.chop(1);
-    if (s == QLatin1String("-0.")) s = QStringLiteral("0.");
-    return s;
-}
-
-/// Encodes arbitrary UTF-8/Unicode text into ISO-10303-21 Part 21 string literal
-/// (printable ASCII directly, non-ASCII via standard \X2\HHHH...\X0\ UTF-16BE blocks).
-QString encodeStepString(const QString &raw)
-{
-    QString out;
-    out.reserve(raw.size() + 8);
-    bool inX2 = false;
-    for (int i = 0; i < raw.size(); ++i) {
-        const ushort uc = raw.at(i).unicode();
-        if (uc >= 32 && uc <= 126) {
-            if (inX2) {
-                out += QStringLiteral("\\X0\\");
-                inX2 = false;
-            }
-            if (uc == '\'') {
-                out += QStringLiteral("''");
-            } else if (uc == '\\') {
-                out += QStringLiteral("\\\\");
-            } else {
-                out += QChar(uc);
-            }
-        } else {
-            if (!inX2) {
-                out += QStringLiteral("\\X2\\");
-                inX2 = true;
-            }
-            out += QStringLiteral("%1").arg(uc, 4, 16, QLatin1Char('0')).toUpper();
-        }
-    }
-    if (inX2) out += QStringLiteral("\\X0\\");
-    return out;
-}
 
 /// Decodes ISO-10303-21 Part 21 string literal (including '' and \X2\...\X0\ / \X\HH).
 QString decodeStepString(const QString &raw)
@@ -331,6 +292,7 @@ bool AiStepExchange::exportStepAp214(const AiParametric3dModel &model,
                                      const QString &outputStepPath,
                                      QString *errOut)
 {
+    using AiSolidMesh::Mesh;
     if (model.parts.isEmpty()) {
         if (errOut) *errOut = QStringLiteral("Cannot export empty 3D model to STEP AP214.");
         return false;
@@ -341,132 +303,206 @@ bool AiStepExchange::exportStepAp214(const AiParametric3dModel &model,
 
     int nextId = 1;
     QStringList lines;
-    auto add = [&](const QString &expr) -> int {
+    const auto add = [&](const QString &expr) -> int {
         const int id = nextId++;
         lines.append(QStringLiteral("#%1=%2;").arg(id).arg(expr));
         return id;
     };
+    const auto text = [](const QString &s) { return AiSolidMesh::part21Text(s); };
+    const auto triple = [](const Vec3 &v) {
+        return QStringLiteral("(%1,%2,%3)").arg(AiSolidMesh::part21Real(v.x), AiSolidMesh::part21Real(v.y), AiSolidMesh::part21Real(v.z));
+    };
+    const auto refs = [](const QList<int> &ids) {
+        QStringList out;
+        out.reserve(ids.size());
+        for (int id : ids) out.append(QStringLiteral("#%1").arg(id));
+        return out.join(QLatin1Char(','));
+    };
 
-    // 1. Application context & protocol definition (ISO 10303-214 / AUTOMOTIVE_DESIGN)
     const int appCtx = add(QStringLiteral("APPLICATION_CONTEXT('automotive design')"));
     add(QStringLiteral("APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#%1)").arg(appCtx));
     const int prodCtx = add(QStringLiteral("PRODUCT_CONTEXT('',#%1,'mechanical')").arg(appCtx));
     const int prodDefCtx = add(QStringLiteral("PRODUCT_DEFINITION_CONTEXT('part definition',#%1,'design')").arg(appCtx));
-    const int prodCat = add(QStringLiteral("PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(%1))").arg(QStringLiteral("__PROD_REFS__")));
-    const int catLineIdx = prodCat - 1;
 
-    // 2. Shared SI units (MILLIMETRE, RADIAN, STERADIAN) & 3D Geometric Representation Context
+    // The names inside a complex instance go in alphabetical order.
     const int uLen = add(QStringLiteral("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))"));
     const int uAng = add(QStringLiteral("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))"));
-    const int uSol = add(QStringLiteral("(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.))"));
+    const int uSol = add(QStringLiteral("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())"));
     const int unc = add(QStringLiteral("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#%1,'distance_accuracy_value','maximum model space distance between geometric entities')").arg(uLen));
     const int geomCtx = add(QStringLiteral("(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#%1))GLOBAL_UNIT_ASSIGNED_CONTEXT((#%2,#%3,#%4))REPRESENTATION_CONTEXT('Context3D','3D Context with UNIT and UNCERTAINTY'))")
                                 .arg(unc).arg(uLen).arg(uAng).arg(uSol));
+    const int gram = add(QStringLiteral("(MASS_UNIT()NAMED_UNIT(*)SI_UNIT($,.GRAM.))"));
+    const int centimetre = add(QStringLiteral("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.CENTI.,.METRE.))"));
+    const int uDensity = add(QStringLiteral("DERIVED_UNIT((#%1,#%2))").arg(add(QStringLiteral("DERIVED_UNIT_ELEMENT(#%1,1.)").arg(gram)))
+                                 .arg(add(QStringLiteral("DERIVED_UNIT_ELEMENT(#%1,-3.)").arg(centimetre))));
 
     const int origPt = add(QStringLiteral("CARTESIAN_POINT('',(0.,0.,0.))"));
     const int dirZ = add(QStringLiteral("DIRECTION('',(0.,0.,1.))"));
     const int dirX = add(QStringLiteral("DIRECTION('',(1.,0.,0.))"));
     const int worldAxis = add(QStringLiteral("AXIS2_PLACEMENT_3D('',#%1,#%2,#%3)").arg(origPt).arg(dirZ).arg(dirX));
 
-    QStringList allProductRefs;
-    QList<int> childProdDefs;
-    QList<int> childShapeReps;
-    QStringList childNames;
+    // Every planar face becomes one FACE_SURFACE with its plane; a face without a surface is not a face for other CAD systems.
+    const auto emitShell = [&](const Mesh &m, const QString &entity, const QString &name) {
+        const std::vector<AiSolidMesh::PlanarFace> faces = AiSolidMesh::planarFaces(m);
+        std::vector<int> uses(m.v.size(), 0);
+        for (const auto &f : faces)
+            for (const auto &loop : f.loops)
+                for (int i : loop) ++uses[size_t(i)];
+        std::vector<int> pointId(m.v.size(), 0);
+        QList<int> faceIds;
+        for (const auto &f : faces) {
+            QStringList bounds;
+            for (size_t k = 0; k < f.loops.size(); ++k) {
+                const std::vector<int> &loop = f.loops[k];
+                QList<int> points;
+                for (size_t i = 0; i < loop.size(); ++i) {
+                    const Vec3 &a = m.v[size_t(loop[(i + loop.size() - 1) % loop.size()])], &b = m.v[size_t(loop[i])], &c = m.v[size_t(loop[(i + 1) % loop.size()])];
+                    // A point on a straight edge between two faces is left over from the triangles.
+                    if (uses[size_t(loop[i])] == 2 && AiSolidMesh::distanceToTriangle(b, a, c, c) < 1e-9 * AiSolidMesh::distance(a, c)) continue;
+                    int &id = pointId[size_t(loop[i])];
+                    if (id == 0) id = add(QStringLiteral("CARTESIAN_POINT('',%1)").arg(triple(b)));
+                    points.append(id);
+                }
+                if (points.size() < 3) continue;
+                const int poly = add(QStringLiteral("POLY_LOOP('',(%1))").arg(refs(points)));
+                bounds.append(QStringLiteral("#%1").arg(add(QStringLiteral("%1('',#%2,.T.)").arg(k == 0 ? QStringLiteral("FACE_OUTER_BOUND") : QStringLiteral("FACE_BOUND")).arg(poly))));
+            }
+            if (bounds.isEmpty()) continue;
+            Vec3 u, v;
+            AiSolidMesh::basisFor(f.normal, u, v);
+            const int at = pointId[size_t(*std::find_if(f.loops[0].begin(), f.loops[0].end(), [&](int i) { return pointId[size_t(i)] != 0; }))];
+            const int n = add(QStringLiteral("DIRECTION('',%1)").arg(triple(f.normal)));
+            const int x = add(QStringLiteral("DIRECTION('',%1)").arg(triple(u)));
+            const int place = add(QStringLiteral("AXIS2_PLACEMENT_3D('',#%1,#%2,#%3)").arg(at).arg(n).arg(x));
+            faceIds.append(add(QStringLiteral("FACE_SURFACE('',(%1),#%2,.T.)").arg(bounds.join(QLatin1Char(','))).arg(add(QStringLiteral("PLANE('',#%1)").arg(place)))));
+        }
+        return add(QStringLiteral("%1('%2',(%3))").arg(entity, name, refs(faceIds)));
+    };
 
-    // 3. Emit each part as PRODUCT -> PRODUCT_DEFINITION -> FACETED_BREP_SHAPE_REPRESENTATION -> FACETED_BREP -> CLOSED_SHELL -> FACE/POLY_LOOP
+    QList<int> products, childProdDefs, childShapeReps, styledItems;
+    QStringList childNames;
     for (int pi = 0; pi < model.parts.size(); ++pi) {
         const AiParametric3dPartMesh &pm = model.parts.at(pi);
-        const QString pName = encodeStepString(pm.name.isEmpty() ? QStringLiteral("Part_%1").arg(pi + 1) : pm.name);
-        const QString pMat = encodeStepString(pm.material.isEmpty() ? QStringLiteral("Ст3") : pm.material);
-        const QString pIdStr = encodeStepString(QStringLiteral("PART_%1").arg(pi + 1));
+        if (AiToolCancellation::isCancelled()) {
+            if (errOut) *errOut = QStringLiteral("Экспорт STEP остановлен пользователем.");
+            return false;
+        }
+        const QString pName = text(pm.name.isEmpty() ? QStringLiteral("Part_%1").arg(pi + 1) : pm.name);
+        const QString pMat = text(pm.material);
 
-        const int prod = add(QStringLiteral("PRODUCT('%1','%2','%3',(#%4))").arg(pIdStr, pName, pMat).arg(prodCtx));
-        allProductRefs.append(QStringLiteral("#%1").arg(prod));
+        const int prod = add(QStringLiteral("PRODUCT('PART_%1','%2','%3',(#%4))").arg(pi + 1).arg(pName, pMat).arg(prodCtx));
+        products.append(prod);
         const int pdf = add(QStringLiteral("PRODUCT_DEFINITION_FORMATION('','',#%1)").arg(prod));
         const int pd = add(QStringLiteral("PRODUCT_DEFINITION('design','',#%1,#%2)").arg(pdf).arg(prodDefCtx));
         const int pds = add(QStringLiteral("PRODUCT_DEFINITION_SHAPE('','',#%1)").arg(pd));
 
-        // Emit vertices for this part
-        QList<int> vertIds;
-        vertIds.reserve(pm.vertices.size());
-        for (const Vec3 &v : pm.vertices) {
-            vertIds.append(add(QStringLiteral("CARTESIAN_POINT('',(%1,%2,%3))")
-                                   .arg(fmtStepNum(v.x), fmtStepNum(v.y), fmtStepNum(v.z))));
-        }
+        Mesh mesh;
+        for (const auto &t : pm.triangles)
+            for (int i : t)
+                if (i < 0 || i >= pm.vertices.size()) {
+                    if (errOut) *errOut = QStringLiteral("Деталь '%1': повреждённая сетка, экспорт в STEP невозможен.").arg(pm.name);
+                    return false;
+                }
+        mesh.v.assign(pm.vertices.begin(), pm.vertices.end());
+        mesh.t.assign(pm.triangles.begin(), pm.triangles.end());
+        if (!AiSolidMesh::isClosed(mesh)) AiSolidMesh::weld(mesh, 1e-6);
+        const bool closed = AiSolidMesh::isClosed(mesh);
 
-        // Emit triangular faces (POLY_LOOP -> FACE_OUTER_BOUND -> FACE)
-        QStringList faceRefs;
-        faceRefs.reserve(pm.triangles.size());
-        for (const auto &tri : pm.triangles) {
-            if (tri[0] < 0 || tri[0] >= vertIds.size() ||
-                tri[1] < 0 || tri[1] >= vertIds.size() ||
-                tri[2] < 0 || tri[2] >= vertIds.size()) {
-                continue;
+        QList<int> bodies;
+        bool faceted = closed;
+        if (closed) {
+            // Shells of negative volume are cavities and belong to the smallest solid around them.
+            struct Shell { Mesh mesh; double volume; std::vector<size_t> cavities; };
+            std::vector<Shell> solids, cavities;
+            for (Mesh &m : AiSolidMesh::connectedParts(mesh)) {
+                const double v = AiSolidMesh::signedVolume(m);
+                (v >= 0.0 ? solids : cavities).push_back({std::move(m), std::abs(v), {}});
             }
-            const int loopId = add(QStringLiteral("POLY_LOOP('',(#%1,#%2,#%3))")
-                                       .arg(vertIds.at(tri[0])).arg(vertIds.at(tri[1])).arg(vertIds.at(tri[2])));
-            const int boundId = add(QStringLiteral("FACE_OUTER_BOUND('',#%1,.T.)").arg(loopId));
-            const int faceId = add(QStringLiteral("FACE('',(#%1))").arg(boundId));
-            faceRefs.append(QStringLiteral("#%1").arg(faceId));
+            for (size_t c = 0; c < cavities.size(); ++c) {
+                Shell *owner = nullptr;
+                for (Shell &s : solids)
+                    if (s.volume > cavities[c].volume && (!owner || s.volume < owner->volume) && AiSolidMesh::windingNumber(s.mesh, cavities[c].mesh.v.front()) > 0.5) owner = &s;
+                if (!owner) {
+                    if (errOut) *errOut = QStringLiteral("Деталь '%1': оболочка вывернута наизнанку, экспорт в STEP невозможен.").arg(pm.name);
+                    return false;
+                }
+                owner->cavities.push_back(c);
+            }
+            for (const Shell &s : solids) {
+                const int outer = emitShell(s.mesh, QStringLiteral("CLOSED_SHELL"), pName);
+                if (s.cavities.empty()) {
+                    bodies.append(add(QStringLiteral("FACETED_BREP('%1',#%2)").arg(pName).arg(outer)));
+                    continue;
+                }
+                faceted = false;
+                QList<int> voids;
+                for (size_t c : s.cavities) {
+                    Mesh turned = cavities[c].mesh;
+                    for (auto &t : turned.t) std::swap(t[1], t[2]);
+                    voids.append(add(QStringLiteral("ORIENTED_CLOSED_SHELL('',*,#%1,.F.)").arg(emitShell(turned, QStringLiteral("CLOSED_SHELL"), QString()))));
+                }
+                bodies.append(add(QStringLiteral("BREP_WITH_VOIDS('%1',#%2,(%3))").arg(pName).arg(outer).arg(refs(voids))));
+            }
+        } else {
+            bodies.append(add(QStringLiteral("SHELL_BASED_SURFACE_MODEL('%1',(#%2))").arg(pName).arg(emitShell(mesh, QStringLiteral("OPEN_SHELL"), pName))));
         }
 
-        const int shellId = add(QStringLiteral("CLOSED_SHELL('%1',(%2))").arg(pName, faceRefs.join(QLatin1Char(','))));
-        const int brepId = add(QStringLiteral("FACETED_BREP('%1',#%2)").arg(pName).arg(shellId));
-
-        // AP214 Color & Styled Item
         const QColor col = parseColorHex(pm.colorHex);
-        const int rgbId = add(QStringLiteral("COLOUR_RGB('%1',%2,%3,%4)")
-                                  .arg(pMat, fmtStepNum(col.redF()), fmtStepNum(col.greenF()), fmtStepNum(col.blueF())));
+        const int rgbId = add(QStringLiteral("COLOUR_RGB('',%1,%2,%3)").arg(AiSolidMesh::part21Real(col.red() / 255.0), AiSolidMesh::part21Real(col.green() / 255.0), AiSolidMesh::part21Real(col.blue() / 255.0)));
         const int fillCol = add(QStringLiteral("FILL_AREA_STYLE_COLOUR('',#%1)").arg(rgbId));
         const int fillStyle = add(QStringLiteral("FILL_AREA_STYLE('',(#%1))").arg(fillCol));
         const int surfFill = add(QStringLiteral("SURFACE_STYLE_FILL_AREA(#%1)").arg(fillStyle));
         const int sideStyle = add(QStringLiteral("SURFACE_SIDE_STYLE('',(#%1))").arg(surfFill));
         const int surfUsage = add(QStringLiteral("SURFACE_STYLE_USAGE(.BOTH.,#%1)").arg(sideStyle));
         const int psa = add(QStringLiteral("PRESENTATION_STYLE_ASSIGNMENT((#%1))").arg(surfUsage));
-        const int styled = add(QStringLiteral("STYLED_ITEM('',(#%1),#%2)").arg(psa).arg(brepId));
+        for (int b : std::as_const(bodies)) styledItems.append(add(QStringLiteral("STYLED_ITEM('',(#%1),#%2)").arg(psa).arg(b)));
 
-        const int shapeRep = add(QStringLiteral("FACETED_BREP_SHAPE_REPRESENTATION('%1',(#%2,#%3),#%4)")
-                                     .arg(pName).arg(brepId).arg(worldAxis).arg(geomCtx));
+        const int shapeRep = add(QStringLiteral("%1('%2',(%3,#%4),#%5)")
+                                     .arg(faceted ? QStringLiteral("FACETED_BREP_SHAPE_REPRESENTATION") : QStringLiteral("SHAPE_REPRESENTATION"), pName, refs(bodies)).arg(worldAxis).arg(geomCtx));
         add(QStringLiteral("SHAPE_DEFINITION_REPRESENTATION(#%1,#%2)").arg(pds).arg(shapeRep));
-        add(QStringLiteral("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(#%1),#%2)").arg(styled).arg(geomCtx));
 
+        if (!pm.material.isEmpty()) {
+            const auto property = [&](const char *name, const QString &item) {
+                const int rep = add(QStringLiteral("REPRESENTATION('%1',(#%2),#%3)").arg(QLatin1String(name)).arg(add(item)).arg(geomCtx));
+                const int def = add(QStringLiteral("PROPERTY_DEFINITION('material property','%1',#%2)").arg(QLatin1String(name)).arg(pd));
+                add(QStringLiteral("PROPERTY_DEFINITION_REPRESENTATION(#%1,#%2)").arg(def).arg(rep));
+            };
+            property("material name", QStringLiteral("DESCRIPTIVE_REPRESENTATION_ITEM('%1','')").arg(pMat));
+            property("density", QStringLiteral("MEASURE_REPRESENTATION_ITEM('density measure',POSITIVE_RATIO_MEASURE(%1),#%2)").arg(AiSolidMesh::part21Real(pm.densityKgM3 / 1000.0)).arg(uDensity));
+        }
         childProdDefs.append(pd);
         childShapeReps.append(shapeRep);
         childNames.append(pName);
     }
+    add(QStringLiteral("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(%1),#%2)").arg(refs(styledItems)).arg(geomCtx));
 
-    // 4. If multi-part assembly, emit top-level assembly PRODUCT + NEXT_ASSEMBLY_USAGE_OCCURRENCE hierarchy
     if (model.parts.size() > 1) {
-        const QString asmName = encodeStepString(model.modelName.isEmpty() ? QStringLiteral("Assembly") : model.modelName);
+        const QString asmName = text(model.modelName.isEmpty() ? QStringLiteral("Assembly") : model.modelName);
         const int asmProd = add(QStringLiteral("PRODUCT('ASM_ROOT','%1','Assembly',(#%2))").arg(asmName).arg(prodCtx));
-        allProductRefs.prepend(QStringLiteral("#%1").arg(asmProd));
+        products.prepend(asmProd);
         const int asmPdf = add(QStringLiteral("PRODUCT_DEFINITION_FORMATION('','',#%1)").arg(asmProd));
         const int asmPd = add(QStringLiteral("PRODUCT_DEFINITION('design','',#%1,#%2)").arg(asmPdf).arg(prodDefCtx));
         const int asmPds = add(QStringLiteral("PRODUCT_DEFINITION_SHAPE('','',#%1)").arg(asmPd));
         const int asmRep = add(QStringLiteral("SHAPE_REPRESENTATION('%1',(#%2),#%3)").arg(asmName).arg(worldAxis).arg(geomCtx));
         add(QStringLiteral("SHAPE_DEFINITION_REPRESENTATION(#%1,#%2)").arg(asmPds).arg(asmRep));
 
+        // Parts are written in assembly coordinates, so every placement is the identity.
+        const int place = add(QStringLiteral("ITEM_DEFINED_TRANSFORMATION('','',#%1,#%1)").arg(worldAxis));
         for (int i = 0; i < childProdDefs.size(); ++i) {
-            const QString occId = encodeStepString(QStringLiteral("NAUO_%1").arg(i + 1));
-            const int nauo = add(QStringLiteral("NEXT_ASSEMBLY_USAGE_OCCURRENCE('%1','%2','',#%3,#%4,$)")
-                                     .arg(occId, childNames.at(i)).arg(asmPd).arg(childProdDefs.at(i)));
+            const int nauo = add(QStringLiteral("NEXT_ASSEMBLY_USAGE_OCCURRENCE('NAUO_%1','%2','',#%3,#%4,$)").arg(i + 1).arg(childNames.at(i)).arg(asmPd).arg(childProdDefs.at(i)));
             const int nauoPds = add(QStringLiteral("PRODUCT_DEFINITION_SHAPE('','',#%1)").arg(nauo));
-            const int idXf = add(QStringLiteral("ITEM_DEFINED_TRANSFORMATION('','',#%1,#%2)").arg(worldAxis).arg(worldAxis));
             const int repRel = add(QStringLiteral("(REPRESENTATION_RELATIONSHIP('','',#%1,#%2)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#%3)SHAPE_REPRESENTATION_RELATIONSHIP())")
-                                       .arg(childShapeReps.at(i)).arg(asmRep).arg(idXf));
+                                       .arg(childShapeReps.at(i)).arg(asmRep).arg(place));
             add(QStringLiteral("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#%1,#%2)").arg(repRel).arg(nauoPds));
         }
     }
-
-    // Patch PRODUCT_RELATED_PRODUCT_CATEGORY with all product refs
-    lines[catLineIdx].replace(QStringLiteral("__PROD_REFS__"), allProductRefs.join(QLatin1Char(',')));
+    add(QStringLiteral("PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(%1))").arg(refs(products)));
 
     const QString isoTimestamp = QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyy-MM-dd'T'HH:mm:ss"));
     QString content;
     content += QStringLiteral("ISO-10303-21;\nHEADER;\n");
     content += QStringLiteral("FILE_DESCRIPTION(('STEP AP214 Faceted B-Rep Assembly','AiStepExchange Pure C++20'),'2;1');\n");
-    content += QStringLiteral("FILE_NAME('%1','%2',('EngiCore'),('EngiCore'),'AiStepExchange','AiParametric3dEngine','');\n")
-                   .arg(encodeStepString(fi.fileName()), isoTimestamp);
+    content += QStringLiteral("FILE_NAME('%1','%2',('EngiCore'),('EngiCore'),'AiStepExchange','AiParametric3dEngine','');\n").arg(text(fi.fileName()), isoTimestamp);
     content += QStringLiteral("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\n");
     content += QStringLiteral("ENDSEC;\nDATA;\n");
     content += lines.join(QLatin1Char('\n'));

@@ -70,6 +70,7 @@ HEADERS += \
     $$PWD/engineering/AiMaterialCatalog.h \
     $$PWD/engineering/AiParametric3dEngine.h \
     $$PWD/engineering/AiStepExchange.h \
+    $$PWD/engineering/AiSolidMeshKernel.h \
     $$PWD/engineering/AiIfcRevisionDiffer.h \
     $$PWD/engineering/AiIncrementalDisciplineRegister.h \
     $$PWD/engineering/AiMepGraphCalcVerifier.h \
@@ -190,6 +191,7 @@ SOURCES += \
     $$PWD/engineering/AiMaterialCatalog.cpp \
     $$PWD/engineering/AiParametric3dEngine.cpp \
     $$PWD/engineering/AiStepExchange.cpp \
+    $$PWD/engineering/AiSolidMeshKernel.cpp \
     $$PWD/engineering/AiIfcRevisionDiffer.cpp \
     $$PWD/engineering/AiIncrementalDisciplineRegister.cpp \
     $$PWD/engineering/AiMepGraphCalcVerifier.cpp \
