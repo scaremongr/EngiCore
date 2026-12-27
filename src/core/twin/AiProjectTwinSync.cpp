@@ -1,4 +1,5 @@
 #include "twin/AiProjectTwinSync.h"
+#include "../AiFileBoundaryPolicy.h"
 #include "twin/AiTwinDwgProjector.h"
 #include "AiBimEngine.h"
 #include "AiCadOfficeEngine.h"
@@ -452,17 +453,7 @@ bool AiSheetOverrides::saveToFile(const QString &filePath, QString *errOut) cons
         if (errOut) *errOut = QStringLiteral("Не удалось создать каталог '%1'.").arg(fi.absolutePath());
         return false;
     }
-    QFile f(cleanPath);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (errOut) *errOut = QStringLiteral("Не удалось записать '%1': %2").arg(cleanPath, f.errorString());
-        return false;
-    }
-    const QByteArray bytes = QJsonDocument(toJson()).toJson(QJsonDocument::Indented);
-    if (f.write(bytes) != bytes.size()) {
-        if (errOut) *errOut = QStringLiteral("Ошибка записи '%1': %2").arg(cleanPath, f.errorString());
-        return false;
-    }
-    return true;
+    return AiFileBoundaryPolicy::writeFileAtomic(cleanPath, QJsonDocument(toJson()).toJson(QJsonDocument::Indented), errOut);
 }
 
 void AiSheetOverrides::upsertOverride(const AiSheetAnnotationOverride &item)

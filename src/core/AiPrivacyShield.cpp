@@ -205,6 +205,59 @@ const QRegularExpression &placeholderTokenRegex()
     return kRe;
 }
 
+int weightedDigitSum(const QString &digits, std::initializer_list<int> weights)
+{
+    int sum = 0, i = 0;
+    for (int w : weights) sum += w * digits.at(i++).digitValue();
+    return sum;
+}
+
+/// Published check digits: they tell an identifier without a label from an ordinary number.
+bool isValidInn(const QString &d)
+{
+    if (d.size() == 10) {
+        return weightedDigitSum(d, {2, 4, 10, 3, 5, 9, 4, 6, 8}) % 11 % 10 == d.at(9).digitValue();
+    }
+    return d.size() == 12 &&
+           weightedDigitSum(d, {7, 2, 4, 10, 3, 5, 9, 4, 6, 8}) % 11 % 10 == d.at(10).digitValue() &&
+           weightedDigitSum(d, {3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8}) % 11 % 10 == d.at(11).digitValue();
+}
+
+bool isValidOgrn(const QString &d)
+{
+    if (d.size() != 13 && d.size() != 15) return false;
+    if (d.size() == 13 ? !QStringLiteral("15").contains(d.at(0)) : d.at(0) != QLatin1Char('3')) return false;
+    const int year = d.mid(1, 2).toInt(), region = d.mid(3, 2).toInt();
+    if (year > QDate::currentDate().year() % 100 || region < 1) return false;
+    return d.left(d.size() - 1).toLongLong() % (d.size() - 2) % 10 == d.back().digitValue();
+}
+
+bool isValidSnils(const QString &d)
+{
+    if (d.size() != 11 || d.left(9).toInt() <= 1001998) return false;
+    return weightedDigitSum(d, {9, 8, 7, 6, 5, 4, 3, 2, 1}) % 101 % 100 == d.right(2).toInt();
+}
+
+bool isValidCardNumber(const QString &d)
+{
+    int sum = 0;
+    for (int i = 0; i < d.size(); ++i) {
+        int v = d.at(d.size() - 1 - i).digitValue();
+        if (i % 2 == 1 && (v *= 2) > 9) v -= 9;
+        sum += v;
+    }
+    return d.size() == 16 && sum % 10 == 0;
+}
+
+QString digitsOf(const QString &s)
+{
+    QString out;
+    for (const QChar &c : s) {
+        if (c.isDigit()) out.append(c);
+    }
+    return out;
+}
+
 bool isGenericStopword(const QString &normLower)
 {
     static const QSet<QString> kGeneric = {
@@ -847,7 +900,8 @@ void AiDlpVault::setEntityCatalog(const AiDlpEntityCatalog &catalog)
 
 QString AiDlpVault::internPlaceholder(const QString &category, const QString &original)
 {
-    const QString normKey = category + QLatin1Char(':') + normalizeForSearch(original.trimmed());
+    // Spelling matters: files are written with the unmasked text.
+    const QString normKey = category + QLatin1Char(':') + original;
     auto it = mOriginalKeyToToken.constFind(normKey);
     if (it != mOriginalKeyToToken.constEnd()) {
         return it.value();
@@ -1124,7 +1178,11 @@ QString AiDlpVault::maskTextInternal(const QString &input,
         auto it = placeholderTokenRegex().globalMatch(input);
         while (it.hasNext()) {
             const auto m = it.next();
-            if (!canonicalizePlaceholderTag(m.captured(1)).isEmpty()) {
+            const QString tag = canonicalizePlaceholderTag(m.captured(1));
+            if (!tag.isEmpty()) {
+                // The text may contain such a mark of its own: new marks must not take its number.
+                const int number = m.captured(2).toInt();
+                if (number < 9000 && number > mCategoryCounters.value(tag, 0)) mCategoryCounters.insert(tag, number);
                 spans.append(MaskSpan{static_cast<int>(m.capturedStart(0)),
                                       static_cast<int>(m.capturedEnd(0)),
                                       QString(),
@@ -1288,7 +1346,7 @@ QString AiDlpVault::maskTextInternal(const QString &input,
         collectRegexSpans(kOkpoRe, QStringLiteral("ОКПО"), 1, 80);
 
         static const QRegularExpression kPassportRe(
-            QStringLiteral(R"(паспорт\w*[^0-9\r\n]{0,25}(?:сери[яи]\s*)?(\d{2}\s?\d{2}\s*(?:№|N|#)?\s*\d{6})\b)"),
+            QStringLiteral(R"((?:паспорт\w*|passport)[^0-9\r\n]{0,30}(\d{2}\s?\d{2}[\s,;]*(?:№|No\.?|N|#|номер|number)?[\s.:]*\d{6})\b)"),
             QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
         collectRegexSpans(kPassportRe, QStringLiteral("ПАСПОРТ"), 1, 82);
 
@@ -1296,6 +1354,58 @@ QString AiDlpVault::maskTextInternal(const QString &input,
             QStringLiteral(R"((?:карт[аыуе]|номер\s+карты|card)[^0-9\r\n]{0,18}(\d{4}[\s\-]?\d{4}[\s\-]?\d{4}[\s\-]?\d{4})\b)"),
             QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
         collectRegexSpans(kCardRe, QStringLiteral("КАРТА"), 1, 82);
+
+        // 3b-2. The same numbers without a label next to them: table cells, lists, free text.
+        static const QRegularExpression kLongNumberRe(QStringLiteral(R"((?<![\d.,/\-])\d{9,20}(?![\d]|[.,]\d))"));
+        static const QRegularExpression kInnLabelRe(
+            QStringLiteral(R"(ИНН|\bINN\b|Tax\s*(?:payer)?\s*ID|TIN\b|налогоплательщик)"),
+            QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+        static const QRegularExpression kKppLabelRe(QStringLiteral("КПП|KPP"), QRegularExpression::CaseInsensitiveOption);
+        const auto labelledNear = [this, &input](const QRegularExpression &label, qsizetype pos) {
+            if (mTableHasRequisites && input.trimmed().size() <= 12) return true; // a cell of its own
+            constexpr qsizetype kReach = 600; // a table header and several rows
+            const qsizetype from = qMax<qsizetype>(0, pos - kReach);
+            return label.match(input.mid(from, pos - from)).hasMatch();
+        };
+        for (auto it = kLongNumberRe.globalMatch(input); it.hasNext();) {
+            const auto m = it.next();
+            const QString d = m.captured(0);
+            QString category;
+            static const QRegularExpression kAccountShape(
+                QStringLiteral("^(?:30[1-3]|40[1-8]|42[0-6]|0[1-3]\\d)\\d\\d(?:810|643|840|978|156)\\d{12}$"));
+            static const QRegularExpression kKppShape(QStringLiteral("^\\d{4}(?:01|4[345]|50)\\d{3}$"));
+            if (d.size() == 12 && isValidInn(d)) category = QStringLiteral("ИНН");
+            else if (d.size() == 10 && isValidInn(d) && labelledNear(kInnLabelRe, m.capturedStart())) category = QStringLiteral("ИНН");
+            else if (d.size() == 9 && kKppShape.match(d).hasMatch() && labelledNear(kKppLabelRe, m.capturedStart())) category = QStringLiteral("КПП");
+            else if (isValidOgrn(d)) category = QStringLiteral("ОГРН");
+            else if (d.size() == 20 && kAccountShape.match(d).hasMatch()) category = QStringLiteral("СЧЕТ");
+            if (!category.isEmpty()) {
+                spans.append(MaskSpan{static_cast<int>(m.capturedStart(0)), static_cast<int>(m.capturedEnd(0)), category, 80});
+            }
+        }
+        static const QRegularExpression kSnilsShapeRe(QStringLiteral(R"((?<![\d\-])\d{3}-\d{3}-\d{3}[ \-]\d{2}(?![\d\-]))"));
+        for (auto it = kSnilsShapeRe.globalMatch(input); it.hasNext();) {
+            const auto m = it.next();
+            if (!isValidSnils(digitsOf(m.captured(0)))) continue;
+            spans.append(MaskSpan{static_cast<int>(m.capturedStart(0)), static_cast<int>(m.capturedEnd(0)), QStringLiteral("СНИЛС"), 80});
+        }
+        static const QRegularExpression kCardShapeRe(
+            QStringLiteral(R"((?<![\d.,\-])[2-6]\d{3}([ \-]?)\d{4}\1\d{4}\1\d{4}(?![\d\-]|[.,]\d))"));
+        for (auto it = kCardShapeRe.globalMatch(input); it.hasNext();) {
+            const auto m = it.next();
+            if (!isValidCardNumber(digitsOf(m.captured(0)))) continue;
+            spans.append(MaskSpan{static_cast<int>(m.capturedStart(0)), static_cast<int>(m.capturedEnd(0)), QStringLiteral("КАРТА"), 80});
+        }
+        // Foreign phones. "+12 345 678 900" with groups of three only is an amount.
+        static const QRegularExpression kPhoneForeignRe(
+            QStringLiteral(R"((?<![\w+])\+(?!7\D)[1-9]\d{0,2}[ \-]\(?\d{2,4}\)?(?:[ \-]\d{2,8}){1,4}(?!\d))"));
+        static const QRegularExpression kAmountRe(QStringLiteral(R"(^\+\d{1,3}(?: \d{3})+$)"));
+        for (auto it = kPhoneForeignRe.globalMatch(input); it.hasNext();) {
+            const auto m = it.next();
+            const qsizetype count = digitsOf(m.captured(0)).size();
+            if (count < 9 || count > 15 || kAmountRe.match(m.captured(0)).hasMatch()) continue;
+            spans.append(MaskSpan{static_cast<int>(m.capturedStart(0)), static_cast<int>(m.capturedEnd(0)), QStringLiteral("ТЕЛ"), 78});
+        }
 
         // 3c. Email addresses (ASCII + Cyrillic / .рф IDN)
         static const QRegularExpression kEmailRe(
@@ -1362,6 +1472,17 @@ QString AiDlpVault::maskTextInternal(const QString &input,
             }
         }
 
+        // 4d-2. Names in capitals, as in title blocks and forms
+        static const QRegularExpression kFioUpperRe(
+            QStringLiteral(R"((?<![А-Яа-яЁёA-Za-z])([А-ЯЁ][А-ЯЁ\-]{2,25}\s+[А-ЯЁ]{3,20}\s+[А-ЯЁ]{3,20}(?:ВИЧ|ЬИЧ|ВНА|ИЧНА)(?:А|У|ЕМ|Е)?|[А-ЯЁ][А-ЯЁ\-]{2,25}\s+[А-ЯЁ]{3,20}\s+[А-ЯЁ]{3,20}(?:ВН|ИЧН)(?:Ы|Е|У|ОЙ)|[А-ЯЁ][А-ЯЁ\-]{1,22}(?:ОВ|ЕВ|ЁВ|ИН|ЫН|ОВА|ЕВА|ЁВА|ИНА|ЫНА|СКИЙ|СКАЯ|ЦКИЙ|ЦКАЯ|ЕНКО|УК|ЮК)\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.)(?![А-Яа-яЁё]))"),
+            QRegularExpression::UseUnicodePropertiesOption);
+        collectRegexSpans(kFioUpperRe, QStringLiteral("ФИО"), 1, 74);
+
+        // 4d-3. English names after a role or a title
+        static const QRegularExpression kNameEnRe(
+            QStringLiteral(R"(\b(?:(?:Chief\s+engineer|Project\s+(?:manager|engineer)|Engineer|Director|CEO|Contact\s+person|(?:Designed|Checked|Approved|Drawn|Prepared|Signed)\s+by)\s*[:\-—]\s*|(?:Designed|Checked|Approved|Drawn|Prepared|Signed)\s+by\s+|(?:Mr|Mrs|Ms|Dr)\.?\s+)([A-Z][a-z]+(?:\s+[A-Z]\.)?(?:\s+[A-Z][a-z]+(?:-[A-Z][a-z]+)?){0,2}))"));
+        collectRegexSpans(kNameEnRe, QStringLiteral("ФИО"), 1, 74);
+
         // 4e. Role-anchored person (ГИП Ковалёв С.В., ГИП Иванов, Директор Петров Иван, Разработал Сидоров)
         static const QRegularExpression kFioRoleRe(
             QStringLiteral(R"(\b(?:ГИП|ГАП|Генеральн\w*\s+директор\w*|Ген\.\s*директор\w*|Директор\w*|Зам\.\s*директора|Главн\w*\s+инженер\w*|Разработал|Проверил|Н\.\s*контроль|Нормоконтроль|Утвердил|Согласовал|Подписант|Контактн\w*\s+лиц\w*|Исполнитель)\s*[:\-—=]?\s*([А-ЯЁ][а-яё\-]{2,25}(?:\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.|\s+[А-ЯЁ][а-яё]{2,20}(?:\s+[А-ЯЁ][а-яё]{3,25})?)?))"),
@@ -1388,6 +1509,12 @@ QString AiDlpVault::maskTextInternal(const QString &input,
             QStringLiteral(R"(\b(?:договор\w*|контракт\w*|госконтракт\w*|доп\.\s*соглашени\w*)\s*(?:№|N|#)\s*([A-Za-zА-Яа-яЁё0-9][A-Za-zА-Яа-яЁё0-9/\.\-_]{1,35})(?![A-Za-zА-Яа-яЁё0-9/\-_]))"),
             QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
         collectRegexSpans(kContractRe, QStringLiteral("ДОГОВОР"), 1, 76);
+
+        // Without the sign the number must look like one: digits with "/" or "-".
+        static const QRegularExpression kContractBareRe(
+            QStringLiteral(R"(\b(?:(?:договор|контракт|госконтракт)[а-яё]*\s+(?=\S*\d)(?=\S*[/\-])(?!\d{1,2}-[а-яё])|contract\s*(?:No\.?|№|#|number)\s*(?=\S*\d))([A-Za-zА-Яа-яЁё0-9][A-Za-zА-Яа-яЁё0-9/.\-_]{2,35})(?<![.\-]))"),
+            QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+        collectRegexSpans(kContractBareRe, QStringLiteral("ДОГОВОР"), 1, 75);
 
         static const QRegularExpression kObjectQuotedRe(
             QStringLiteral(R"RE(\b(?:объект\w*|проект\w*|площадк\w*|комплекс\w*)\s*(?:[:\-—=]\s*)?(?:«([^»\r\n]{3,150})»|\\"([^"\\\r\n]{3,150})\\"|"([^"\r\n]{3,150})"|“([^”\r\n]{3,150})”|„([^“”\r\n]{3,150})[“”]))RE"),
@@ -1461,6 +1588,12 @@ QString AiDlpVault::maskTextInternal(const QString &input,
             QRegularExpression::UseUnicodePropertiesOption);
         collectRegexSpans(kAddrStreetRe, QStringLiteral("АДРЕС"), 1, 75);
 
+        // The name before the kind of street: "Малый Козихинский пер., д. 4"
+        static const QRegularExpression kAddrReverseRe(
+            QStringLiteral(R"((?<![А-Яа-яЁё])((?:[А-ЯЁ][а-яё\-]{2,25},\s*)?(?:[А-ЯЁ0-9][а-яё0-9\-]{1,25}\s+){1,3}(?:ул|пер|пр-т|просп|пр-д|бул|б-р|наб|ш|пл|улица|переулок|проспект|проезд|бульвар|набережная|шоссе|площадь)\.?,\s*(?:д\.|дом|вл\.|зд\.|стр\.)\s*\d+[а-яА-Я0-9/\-]*(?:\s*,?\s*(?:корп\.|к\.|стр\.|лит\.|оф\.|пом\.|кв\.)\s*[а-яА-ЯёЁ0-9/\-]+){0,4}))"),
+            QRegularExpression::UseUnicodePropertiesOption);
+        collectRegexSpans(kAddrReverseRe, QStringLiteral("АДРЕС"), 1, 75);
+
         static const QRegularExpression kAddrAnchoredRe(
             QStringLiteral(R"((?:юридическ\w*\s+адрес|фактическ\w*\s+адрес|почтов\w*\s+адрес|адрес\s+объекта|адрес\s+участка|адрес\s+строительства)\s*[:\-—]\s*([^\r\n;\"()]{8,180}))"),
             QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
@@ -1514,6 +1647,15 @@ QString AiDlpVault::maskTextInternal(const QString &input,
             }
         }
 
+        // Home folders and mounted disks on Linux and macOS
+        static const QRegularExpression kUnixPathRe(
+            QStringLiteral(R"((?<![\w:/.\\])(/(?:home|Users|root|mnt|media|srv)/[^\s\"'<>|*?\[\]]{2,260}))"),
+            QRegularExpression::UseUnicodePropertiesOption);
+        for (auto it = kUnixPathRe.globalMatch(input); it.hasNext();) {
+            const auto m = it.next();
+            addPathSpan(static_cast<int>(m.capturedStart(1)), static_cast<int>(m.capturedEnd(1)), 79);
+        }
+
         // Attached local filename context line from chat UI: "(имя: Секрет_ПЗ.docx, расширение: ...)"
         static const QRegularExpression kAttachFileNameRe(
             QStringLiteral(R"(\(имя:\s*([^\r\n,\)]{3,160})(?=,|\)))"),
@@ -1526,6 +1668,15 @@ QString AiDlpVault::maskTextInternal(const QString &input,
             }
         }
     }
+
+    // 7. Keys and passwords leave the computer under no settings
+    static const QRegularExpression kKnownKeyRe(
+        QStringLiteral(R"((-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)|(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_\-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{20,}|glpat-[\w\-]{20,}|xox[abprs]-[\w\-]{10,}|AIza[\w\-]{30,}|eyJ[\w\-]{8,}\.[\w\-]{4,}\.[\w\-]{4,})(?![A-Za-z0-9])))"));
+    collectRegexSpans(kKnownKeyRe, QStringLiteral("КОНФИД"), 1, 95);
+    static const QRegularExpression kNamedSecretRe(
+        QStringLiteral(R"((?:(?:парол[ья]|password|passwd|\bpwd|api[_\- ]?key|client[_\- ]?secret|access[_\- ]?token|refresh[_\- ]?token|токен|ключ\s+api)\\?[\"']?\s*[:=]\s*\\?[\"']?|\bBearer\s+)([^\s\"',;\\\[\]]{6,}))"),
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    collectRegexSpans(kNamedSecretRe, QStringLiteral("КОНФИД"), 1, 90);
 
     if (spans.isEmpty()) {
         if (replacementsOut) *replacementsOut = 0;
@@ -1661,6 +1812,20 @@ QJsonValue AiDlpVault::maskJsonValue(const QJsonValue &val,
 {
     const QString keyLow = parentKey.toLower();
 
+    // In a table the header with "ИНН" and the number are different strings.
+    if (!mTableChecked && (val.isArray() || val.isObject())) {
+        static const QRegularExpression kLabel(QStringLiteral(R"(ИНН|КПП|\bINN\b|\bKPP\b|Tax\s*ID)"),
+                                               QRegularExpression::CaseInsensitiveOption |
+                                                   QRegularExpression::UseUnicodePropertiesOption);
+        const QByteArray json = val.isArray() ? QJsonDocument(val.toArray()).toJson(QJsonDocument::Compact)
+                                              : QJsonDocument(val.toObject()).toJson(QJsonDocument::Compact);
+        mTableHasRequisites = kLabel.match(QString::fromUtf8(json)).hasMatch();
+        mTableChecked = true;
+        const QJsonValue out = maskJsonValue(val, customTerms, replacementsOut, parentKey);
+        mTableChecked = mTableHasRequisites = false;
+        return out;
+    }
+
     // Handle numeric JSON requisite columns (e.g. SQL returning integer INN/KPP/OGRN/BIK)
     if (val.isDouble() && mMaskOptions.maskRequisitesAndContacts) {
         const double d = val.toDouble();
@@ -1698,6 +1863,11 @@ QJsonValue AiDlpVault::maskJsonValue(const QJsonValue &val,
         const QString trimmed = s.trimmed();
         if (trimmed.isEmpty()) {
             return val;
+        }
+        if (trimmed.size() != s.size()) { // unmasking must give back the spaces around the value too
+            const qsizetype at = s.indexOf(trimmed);
+            return s.left(at) + maskJsonValue(trimmed, customTerms, replacementsOut, parentKey).toString() +
+                   s.mid(at + trimmed.size());
         }
 
         // Key-aware direct masking for VProject structured database columns (values without inline Russian labels!)

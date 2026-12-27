@@ -1,4 +1,5 @@
 #include "AiTwinDwgExtractor.h"
+#include "../AiFileBoundaryPolicy.h"
 #include "../AiDwgEngine.h"
 
 #include <QCryptographicHash>
@@ -2422,7 +2423,7 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
             return res;
         }
         const QByteArray bytes = QJsonDocument(outJson).toJson(QJsonDocument::Indented);
-        if (sf.write(bytes) != bytes.size() || !sf.commit()) {
+        if (sf.write(bytes) != bytes.size() || !AiFileBoundaryPolicy::commitChecked(sf)) {
             res.error = QStringLiteral("Не удалось сохранить project_twin.json: %1").arg(sf.errorString());
             return res;
         }

@@ -1,4 +1,5 @@
 #include "engineering/AiBcfIssueExporter.h"
+#include "../AiFileBoundaryPolicy.h"
 
 #include "AiOoxmlArchive.h"
 
@@ -131,7 +132,7 @@ bool writeStoreZipArchive(const QString& outputPath,
         if (errOut) *errOut = QStringLiteral("Too many topics for one BCF archive (%1 parts, the limit is 65535).").arg(entries.size());
         return false;
     }
-    if (outFile.write(archive) != archive.size() || !outFile.commit()) {
+    if (outFile.write(archive) != archive.size() || !AiFileBoundaryPolicy::commitChecked(outFile)) {
         if (errOut) {
             *errOut = QStringLiteral("Short write on BCF output '%1'.").arg(outputPath);
         }

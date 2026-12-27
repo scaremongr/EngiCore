@@ -1,4 +1,5 @@
 #include "engineering/AiStepExchange.h"
+#include "../AiFileBoundaryPolicy.h"
 
 #include "AiToolCancellation.h"
 #include "engineering/AiCalcInputReader.h"
@@ -253,7 +254,7 @@ bool AiStepExchange::exportStepAp214(const AiParametric3dModel &model,
         return false;
     }
     sf.write(content.toUtf8());
-    if (!sf.commit()) {
+    if (!AiFileBoundaryPolicy::commitChecked(sf)) {
         if (errOut) *errOut = QStringLiteral("Failed to commit STEP output file: %1").arg(fi.absoluteFilePath());
         return false;
     }

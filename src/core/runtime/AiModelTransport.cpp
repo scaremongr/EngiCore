@@ -1,4 +1,5 @@
 #include "AiModelTransport.h"
+#include "../AiFileBoundaryPolicy.h"
 
 #include <QDir>
 #include <QFile>
@@ -353,7 +354,7 @@ bool AiReplayScenario::saveToFile(const QString &path, QString *errOut) const
         return false;
     }
     const QByteArray bytes = QJsonDocument(toJson()).toJson(QJsonDocument::Indented);
-    if (sf.write(bytes) != bytes.size() || !sf.commit()) {
+    if (sf.write(bytes) != bytes.size() || !AiFileBoundaryPolicy::commitChecked(sf)) {
         if (errOut) *errOut = sf.errorString();
         sf.cancelWriting();
         return false;

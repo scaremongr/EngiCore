@@ -1026,8 +1026,15 @@ bool convertOfficeToPdfViaLibreOffice(const QString &srcPath, const QString &dst
         if (errOut) *errOut = QStringLiteral("LibreOffice (soffice) не найден.");
         return false;
     }
-    const QString outDir = QFileInfo(dstPdfPath).absolutePath();
-    QDir().mkpath(outDir);
+    const QString targetDir = QFileInfo(dstPdfPath).absolutePath();
+    QDir().mkpath(targetDir);
+    // LibreOffice names the file after the source: in the target folder it could replace a PDF of the user.
+    const QTemporaryDir ownDir(targetDir + QStringLiteral("/.aicore_pdf_XXXXXX"));
+    if (!ownDir.isValid()) {
+        if (errOut) *errOut = QStringLiteral("Не удалось создать временный каталог в %1.").arg(targetDir);
+        return false;
+    }
+    const QString outDir = ownDir.path();
     QProcess proc;
     proc.start(soffice, QStringList{
         QStringLiteral("--headless"),
@@ -1046,11 +1053,7 @@ bool convertOfficeToPdfViaLibreOffice(const QString &srcPath, const QString &dst
         if (errOut) *errOut = QStringLiteral("LibreOffice не создал PDF-файл.");
         return false;
     }
-    if (QFileInfo(produced).absoluteFilePath().compare(QFileInfo(dstPdfPath).absoluteFilePath(), Qt::CaseInsensitive) != 0) {
-        QFile::remove(dstPdfPath);
-        QFile::rename(produced, dstPdfPath);
-    }
-    return QFileInfo::exists(dstPdfPath);
+    return AiFileBoundaryPolicy::atomicReplaceFile(produced, dstPdfPath, true, errOut);
 }
 
 QImage compositeOnWhite(const QImage &src)
@@ -1246,26 +1249,7 @@ bool AiCadOfficeEngine::writeStoreZip(const QString &zipPath, const QList<QPair<
     appendLe32(out, cdOffset);
     appendLe16(out, 0);
 
-    // Atomic write via sibling temp file so a failed write never corrupts an existing archive
-    const QString tmpZip = fi.absolutePath() + QLatin1Char('/') +
-                           QStringLiteral(".aizip_tmp_%1.zip").arg(QUuid::createUuid().toString(QUuid::Id128).left(10));
-    QFile f(tmpZip);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        return false;
-    }
-    const bool ok = f.write(out) == out.size();
-    f.close();
-    if (!ok) {
-        QFile::remove(tmpZip);
-        return false;
-    }
-    QFile::remove(zipPath);
-    if (!QFile::rename(tmpZip, zipPath)) {
-        const bool copied = QFile::copy(tmpZip, zipPath);
-        QFile::remove(tmpZip);
-        return copied;
-    }
-    return true;
+    return AiFileBoundaryPolicy::writeFileAtomic(zipPath, out);
 }
 
 bool AiCadOfficeEngine::extractZipToDir(const QString &zipPath, const QString &destDir, QString *errOut)
@@ -7118,7 +7102,8 @@ QJsonObject AiCadOfficeEngine::createDwgDrawing(const QJsonObject &args)
         outPath = tempDir + baseName + ".dwg";
     }
     QDir().mkpath(QFileInfo(outPath).absolutePath());
-    QFile::remove(outPath);
+    // AutoCAD saves next to the target; the previous drawing is replaced only by a finished one.
+    AiOwnedTempFile stagedDwg(QFileInfo(outPath).absolutePath() + QStringLiteral("/.aicore_new_%1.dwg").arg(uid), true);
 
     // Optional template (.dwt or .dwg from VProject plot or local path)
     QString inputFile = args.value("template_path").toString().trimmed();
@@ -7156,7 +7141,7 @@ QJsonObject AiCadOfficeEngine::createDwgDrawing(const QJsonObject &args)
         fullScr += scriptBody + "\n";
     }
 
-    QString outForAcad = QFileInfo(outPath).absoluteFilePath();
+    QString outForAcad = stagedDwg.path();
     outForAcad.replace('\\', '/');
     fullScr = QStringLiteral("FILEDIA 0\nCMDDIA 0\nEXPERT 5\nATTDIA 0\nATTREQ 0\nSECURELOAD 0\nBACKGROUNDPLOT 0\n") + fullScr;
     fullScr += QString("_SAVEAS 2018 \"%1\"\n(if (> (getvar \"DBMOD\") 0) (command \"_.QUIT\" \"_Y\") (command \"_.QUIT\"))\n").arg(outForAcad);
@@ -7204,7 +7189,12 @@ QJsonObject AiCadOfficeEngine::createDwgDrawing(const QJsonObject &args)
     if (!lspPath.isEmpty()) QFile::remove(lspPath);
     if (!downloadedTpl.isEmpty()) QFile::remove(downloadedTpl);
 
-    if (!QFileInfo::exists(outPath)) {
+    QString commitErr;
+    if (QFileInfo::exists(stagedDwg.path()) &&
+        !AiFileBoundaryPolicy::atomicReplaceFile(stagedDwg.path(), outPath, true, &commitErr)) {
+        return makeError(commitErr);
+    }
+    if (!commitErr.isEmpty() || QFileInfo::exists(stagedDwg.path()) || !QFileInfo::exists(outPath)) {
         return makeError(QString("DWG file was not created by AutoCAD.\nExit code: %1\nOutput:\n%2\n%3")
                              .arg(proc.exitCode())
                              .arg(stdOut, stdErr));

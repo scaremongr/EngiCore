@@ -774,6 +774,18 @@ void tst_AiStabilization101::testUndoRemovesNewFilesAndKeepsForeignOnes()
         pane.undoLastTurnFileChanges();
         QCOMPARE(readBytes(sheet), QByteArray("OLD SHEET"));
     }
+    {
+        // The user edits the sheet after the turn: undo keeps the edit and says so.
+        QVERIFY(QFile::remove(sheet));
+        AiChatSessionPane pane(&svc, nullptr, mockSettings(), false, AiExecutionMode::Autonomous);
+        pane.attachLocalFolders({tmp.path()});
+        QVERIFY(runTurns(pane, turns));
+        QVERIFY(writeBytes(sheet, "EDITED BY USER"));
+        QString summary;
+        QVERIFY(!pane.undoLastTurnFileChanges(&summary));
+        QCOMPARE(readBytes(sheet), QByteArray("EDITED BY USER"));
+        QVERIFY2(summary.contains(QStringLiteral("sheet_1.pdf")), qPrintable(summary));
+    }
 }
 
 void tst_AiStabilization101::testConfidentialToolResultStopsCloudRequests()

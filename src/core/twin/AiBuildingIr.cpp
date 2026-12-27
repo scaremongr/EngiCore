@@ -1,4 +1,5 @@
 #include "twin/AiBuildingIr.h"
+#include "../AiFileBoundaryPolicy.h"
 #include "twin/AiTwinDomainPack.h"
 
 #include <QCryptographicHash>
@@ -1859,17 +1860,7 @@ bool AiBuildingIr::saveToFile(const QString &filePath, QString *errOut) const
         if (errOut) *errOut = QStringLiteral("Не удалось создать каталог '%1'.").arg(fi.absolutePath());
         return false;
     }
-    QFile f(cleanPath);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (errOut) *errOut = QStringLiteral("Не удалось записать '%1': %2").arg(cleanPath, f.errorString());
-        return false;
-    }
-    const QByteArray bytes = QJsonDocument(toJson(true)).toJson(QJsonDocument::Indented);
-    if (f.write(bytes) != bytes.size()) {
-        if (errOut) *errOut = QStringLiteral("Ошибка записи '%1': %2").arg(cleanPath, f.errorString());
-        return false;
-    }
-    return true;
+    return AiFileBoundaryPolicy::writeFileAtomic(cleanPath, QJsonDocument(toJson(true)).toJson(QJsonDocument::Indented), errOut);
 }
 
 bool AiBuildingIr::resolveAnchor(const AiAxisAnchor &anchor, AiPoint2dMm &out, QString *errOut) const

@@ -1,4 +1,5 @@
 #include "AiAgentService.h"
+#include "AiFileBoundaryPolicy.h"
 #include "runtime/AiProjectKnowledgeIndex.h"
 #include "runtime/AiRunContext.h"
 #include "runtime/AiSpecialistDelegator.h"
@@ -559,6 +560,19 @@ bool isDirInsideAllowedRoots(const QString &candidatePath, const QStringList &al
     return false;
 }
 
+/// Places where the model may name its own database: the attached folders and the temporary folder.
+bool isDatabasePathAllowed(const QString &dbPath, const AiToolExecutionContext &ctx)
+{
+    if (ctx.isTrustedCaller && ctx.trustedAllowedFolders.isEmpty()) return true;
+    const QString canon = AiFileBoundaryPolicy::resolveCanonicalPath(dbPath, false);
+    QStringList roots;
+    for (const QString &r : ctx.trustedAllowedFolders + QStringList{QDir::tempPath()}) {
+        roots << AiFileBoundaryPolicy::resolveCanonicalPath(r, false);
+    }
+    roots.removeAll(QString());
+    return !canon.isEmpty() && AiFileBoundaryPolicy::isCanonicalPathInsideRoots(canon, roots);
+}
+
 QJsonObject execSearchWorkspaceFilesTool(const QJsonObject &arguments, const AiToolExecutionContext &ctx)
 {
     const QString action = arguments.value(QStringLiteral("action")).toString(QStringLiteral("search")).trimmed().toLower();
@@ -588,9 +602,7 @@ QJsonObject execSearchWorkspaceFilesTool(const QJsonObject &arguments, const AiT
 
     QString dbPath = arguments.value(QStringLiteral("db_path")).toString().trimmed();
     if (!dbPath.isEmpty()) {
-        QStringList dbAllowed = allowedRoots;
-        if (!dbAllowed.isEmpty()) dbAllowed.append(QDir::tempPath());
-        if (!dbAllowed.isEmpty() && !isDirInsideAllowedRoots(QFileInfo(dbPath).absolutePath(), dbAllowed)) {
+        if (!isDatabasePathAllowed(dbPath, ctx)) {
             return QJsonObject{
                 {QStringLiteral("ok"), false},
                 {QStringLiteral("error"), QStringLiteral("db_path '%1' is outside allowed workspace/temp directories.").arg(dbPath)}
@@ -642,6 +654,7 @@ QJsonObject execSearchWorkspaceFilesTool(const QJsonObject &arguments, const AiT
                 const QFileInfo fi(fp);
                 const QString ext = fi.suffix().toLower();
                 if (!allowedExts.contains(ext)) continue;
+                if (!isDirInsideAllowedRoots(fp, allowedRoots.isEmpty() ? dirs : allowedRoots)) continue; // a link leading out
                 const QString docKey = QStringLiteral("ws:%1").arg(fi.absoluteFilePath());
                 const QString verTag = QStringLiteral("%1:%2").arg(fi.size()).arg(fi.lastModified().toMSecsSinceEpoch());
                 if (!reindex && existingVers.value(docKey) == verTag) continue;
@@ -742,9 +755,7 @@ QJsonObject execManageProjectKnowledgeTool(const QJsonObject &arguments, const A
     const QString projectId = arguments.value(QStringLiteral("project_id")).toString(QStringLiteral("default")).trimmed();
     QString dbPath = arguments.value(QStringLiteral("db_path")).toString().trimmed();
     if (!dbPath.isEmpty()) {
-        QStringList dbAllowed = ctx.trustedAllowedFolders;
-        if (!dbAllowed.isEmpty()) dbAllowed.append(QDir::tempPath());
-        if (!dbAllowed.isEmpty() && !isDirInsideAllowedRoots(QFileInfo(dbPath).absolutePath(), dbAllowed)) {
+        if (!isDatabasePathAllowed(dbPath, ctx)) {
             return QJsonObject{
                 {QStringLiteral("ok"), false},
                 {QStringLiteral("error"), QStringLiteral("db_path '%1' is outside allowed workspace/temp directories.").arg(dbPath)}
@@ -6034,7 +6045,7 @@ QJsonObject AiAgentService::toolWriteWorkspaceFile(const QJsonObject &args, cons
         return fail(QStringLiteral("file_exists"),
                     QStringLiteral("Целевой файл появился во время записи, а overwrite=false: %1").arg(QDir::toNativeSeparators(canon)));
     }
-    if (!sf.commit()) {
+    if (!AiFileBoundaryPolicy::commitChecked(sf)) {
         return fail(QStringLiteral("write_failed"),
                     QStringLiteral("Не удалось атомарно зафиксировать файл %1: %2")
                         .arg(QDir::toNativeSeparators(canon), sf.errorString()));

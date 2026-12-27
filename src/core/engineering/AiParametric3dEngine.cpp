@@ -1,4 +1,5 @@
 #include "engineering/AiParametric3dEngine.h"
+#include "../AiFileBoundaryPolicy.h"
 
 #include "AiToolCancellation.h"
 #include "engineering/AiCalcInputReader.h"
@@ -2150,7 +2151,7 @@ bool AiParametric3dEngine::exportIfc4(const AiParametric3dModel &model,
         return false;
     }
     sf.write(content.toUtf8());
-    if (!sf.commit()) {
+    if (!AiFileBoundaryPolicy::commitChecked(sf)) {
         if (errOut) *errOut = QStringLiteral("Failed to commit IFC output file: %1").arg(fi.absoluteFilePath());
         return false;
     }
@@ -2202,7 +2203,7 @@ bool AiParametric3dEngine::exportAsciiStl(const AiParametric3dModel &model,
         return false;
     }
     sf.write(out.toUtf8());
-    if (!sf.commit()) {
+    if (!AiFileBoundaryPolicy::commitChecked(sf)) {
         if (errOut) *errOut = QStringLiteral("Failed to commit STL output file: %1").arg(fi.absoluteFilePath());
         return false;
     }
@@ -2244,7 +2245,7 @@ bool AiParametric3dEngine::exportObj(const AiParametric3dModel &model,
         return false;
     }
     sf.write(out.toUtf8());
-    if (!sf.commit()) {
+    if (!AiFileBoundaryPolicy::commitChecked(sf)) {
         if (errOut) *errOut = QStringLiteral("Failed to commit OBJ output file: %1").arg(fi.absoluteFilePath());
         return false;
     }

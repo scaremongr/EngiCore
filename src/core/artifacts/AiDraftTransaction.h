@@ -11,9 +11,11 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QList>
+#include <QLockFile>
 #include <QString>
 #include <QStringList>
 #include <functional>
+#include <memory>
 
 class IAiHostBridge;
 
@@ -189,6 +191,9 @@ struct AICORE_EXPORT AiTurnFileSnapshot {
     QString toolName;
     /// Written by a tool that had not announced the path; the previous content could not be saved.
     bool unannounced = false;
+    /// What the last tool left at the path: SHA-256, "-" for no file, "?" for an unreadable one.
+    /// Empty while the tool is running or when its end was never recorded.
+    QString afterState;
 };
 
 class AICORE_EXPORT AiTurnFileRollbackJournal
@@ -196,12 +201,13 @@ class AICORE_EXPORT AiTurnFileRollbackJournal
 public:
     AiTurnFileRollbackJournal() = default;
     ~AiTurnFileRollbackJournal();
+    Q_DISABLE_COPY(AiTurnFileRollbackJournal)
 
     void clear();
     bool beginTurn(const QString &journalBaseDir = QString());
 
     /// Snapshots original file bytes BEFORE a write tool mutates `filePath`.
-    /// Idempotent per canonical path within a turn (always keeps the pre-turn state).
+    /// Keeps the pre-turn state, or the user's version if the user changed the file after an earlier tool.
     void snapshotBeforeWrite(const QString &filePath, const QString &toolName);
 
     /// Prepares undo for a folder a tool is about to write into. Files of a small folder are backed up;
@@ -216,13 +222,21 @@ public:
     /// new are deleted by rollback; anything else is reported as not restorable.
     void recordTouchedPath(const QString &filePath, const QString &toolName);
 
+    /// Records what `toolName` left at the paths it had announced. Call it after a failure too:
+    /// a later change of these files belongs to the user and is not undone.
+    void recordToolFinished(const QString &toolName);
+    /// The same for every tool that has not been recorded yet (the turn is over).
+    void recordTurnFinished();
+
     /// True if at least one file was created or its on-disk bytes actually changed.
     bool hasRollbackableChanges() const;
     int changedFileCount() const;
     QStringList touchedPaths() const;
     QList<AiTurnFileSnapshot> snapshots() const { return mSnapshots; }
 
-    /// Restores modified files byte-for-byte and removes newly created files.
+    /// Restores modified files byte-for-byte, removes newly created files and the folders made for them.
+    /// Files changed after the last tool are left alone and named in `errOut`. Returns false when anything
+    /// was left; the lists then hold what was undone, and only the rest stays in the journal.
     bool rollbackAll(QStringList &restoredPathsOut,
                      QStringList &deletedPathsOut,
                      QString *errOut = nullptr);
@@ -230,17 +244,28 @@ public:
 private:
     static QString normalizeKey(const QString &path);
     static QString sha256HexOfFile(const QString &path);
+    /// The file a symbolic link points to, otherwise the path itself.
+    static QString realTarget(const QString &path);
+    static QString stateOfFile(const QString &path);
+    static QString beforeState(const AiTurnFileSnapshot &s);
+    static bool isChangedByTool(const AiTurnFileSnapshot &s);
+    void rememberMissingFolders(const QString &dirPath);
     /// Size and modification time of a file, empty when it does not exist.
     static QString signatureOfFile(const QFileInfo &fi);
     enum class Origin { New, Unchanged, Existing };
     Origin originOf(const QString &absPath) const;
 
+    /// Deletes copies of documents left in the program's own temporary folder by sessions that crashed.
+    static void removeAbandonedBackups(const QString &root);
+
     QString mSessionBackupDir;
+    std::unique_ptr<QLockFile> mOwnerLock; ///< tells other windows that the copies are in use
     qint64 mTurnStartUtcMs = 0;
     /// Folder key -> (entry key -> signature) as seen before the first write into it.
     QHash<QString, QHash<QString, QString>> mKnownEntries;
     QList<AiTurnFileSnapshot> mSnapshots;
     QHash<QString, int> mIndexByKey;
+    QStringList mMissingFolders; ///< absent before the turn; removed by undo when empty
     int mBackupSeq = 0;
 };
 

@@ -578,7 +578,7 @@ QJsonObject AiDeliverableEngine::assembleExpertiseBooklet(const QJsonObject &arg
             QSaveFile target(bookletPdfPath);
             QDir().mkpath(QFileInfo(bookletPdfPath).absolutePath());
             if (!done.open(QIODevice::ReadOnly) || !target.open(QIODevice::WriteOnly) ||
-                target.write(done.readAll()) != done.size() || !target.commit()) {
+                target.write(done.readAll()) != done.size() || !AiFileBoundaryPolicy::commitChecked(target)) {
                 return makeError(QStringLiteral("Не удалось записать PDF-том: %1").arg(bookletPdfPath));
             }
         }
