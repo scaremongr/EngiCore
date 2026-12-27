@@ -17,7 +17,6 @@ build-sdk:
     - schedules
   script:
     - chcp 65001
-    - call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
     - powershell -NoProfile -ExecutionPolicy Bypass -File tools\ci_gitlab_sdk.ps1 -Mode ReleaseSdk -QtRoot "%QT_ROOT%" -SharedStoreDir "%AICORE_SDK_STORE%"
   artifacts:
     name: "AiCoreSDK-release-%CI_COMMIT_REF_NAME%-%CI_COMMIT_SHORT_SHA%-%CI_PIPELINE_ID%"
@@ -33,7 +32,6 @@ package-sdk-debug:
     - schedules
   script:
     - chcp 65001
-    - call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
     - powershell -NoProfile -ExecutionPolicy Bypass -File tools\ci_gitlab_sdk.ps1 -Mode DebugSdk -QtRoot "%QT_ROOT%" -SharedStoreDir "%AICORE_SDK_STORE%"
   artifacts:
     name: "AiCoreSDK-debug-%CI_COMMIT_REF_NAME%-%CI_COMMIT_SHORT_SHA%-%CI_PIPELINE_ID%"
@@ -49,7 +47,6 @@ package-standalone:
     - schedules
   script:
     - chcp 65001
-    - call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
     - powershell -NoProfile -ExecutionPolicy Bypass -File tools\ci_gitlab_sdk.ps1 -Mode PortableApps -QtRoot "%QT_ROOT%" -SharedStoreDir "%AICORE_SDK_STORE%"
   artifacts:
     name: "EngiCore-standalone-%CI_COMMIT_REF_NAME%-%CI_COMMIT_SHORT_SHA%-%CI_PIPELINE_ID%"

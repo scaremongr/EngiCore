@@ -45,7 +45,100 @@ if ($ZipPath -and (-not [System.IO.Path]::IsPathRooted($ZipPath))) {
     $ZipPath = Join-Path $root $ZipPath
 }
 
-$QtRoot = (Resolve-Path -LiteralPath $QtRoot).Path
+function Write-RunnerToolchainDiagnostics {
+    Write-Host "=== Runner Toolchain Diagnostics ($env:COMPUTERNAME) ===" -ForegroundColor Yellow
+    foreach ($qtBase in @('C:\Qt', 'D:\Qt')) {
+        if (Test-Path -LiteralPath $qtBase) {
+            $dirs = @(Get-ChildItem -LiteralPath $qtBase -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+            Write-Host "  $qtBase : $($dirs -join ', ')"
+        } else {
+            Write-Host "  $qtBase : (not found)"
+        }
+    }
+    $vswhereCandidates = @(
+        (Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'),
+        'C:\ProgramData\Chocolatey\bin\vswhere.exe'
+    )
+    $vsCmd = Get-Command 'vswhere.exe' -ErrorAction SilentlyContinue
+    if ($vsCmd -and $vsCmd.Source) { $vswhereCandidates += $vsCmd.Source }
+    $foundVswhere = $vswhereCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if ($foundVswhere) {
+        $vsList = (& $foundVswhere -all -products '*' -format value -property installationPath 2>$null | Out-String).Trim()
+        Write-Host "  vswhere instances:`n$vsList"
+    } else {
+        Write-Host "  vswhere.exe : (not found)"
+    }
+    Write-Host "Hint: Assign the shchekanov/vproject Specific Windows build runner (autobuild.dmt.msk) in GitLab -> a.petrov/engicore -> Settings -> CI/CD -> Runners, and disable Shared Runners (DMT-PC-100)." -ForegroundColor Yellow
+}
+
+function Resolve-QtRootForSdk {
+    param([string]$Preferred)
+    $candidates = New-Object 'System.Collections.Generic.List[string]'
+    if ($Preferred) { $candidates.Add($Preferred) | Out-Null }
+    if ($env:QT_ROOT) { $candidates.Add($env:QT_ROOT) | Out-Null }
+    if ($env:qmake_x64_dir) {
+        try { $candidates.Add((Split-Path -Parent $env:qmake_x64_dir.TrimEnd('\', '/'))) | Out-Null } catch {}
+    }
+    if ($env:QTDIR) { $candidates.Add($env:QTDIR) | Out-Null }
+    $qCmd = Get-Command 'qmake.exe' -ErrorAction SilentlyContinue
+    if ($qCmd -and $qCmd.Source) {
+        try { $candidates.Add((Split-Path -Parent (Split-Path -Parent $qCmd.Source))) | Out-Null } catch {}
+    }
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath (Join-Path $c 'bin\qmake.exe'))) {
+            return (Resolve-Path -LiteralPath $c).Path
+        }
+    }
+    # Scan standard Qt roots across C:\ and D:\ preferring 6.10.1, then 6.10.*, then highest 6.*
+    $found = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($qtBase in @('C:\Qt', 'D:\Qt')) {
+        if (!(Test-Path -LiteralPath $qtBase)) { continue }
+        Get-ChildItem -LiteralPath $qtBase -Directory -Filter '6.*' -ErrorAction SilentlyContinue | ForEach-Object {
+            $verDir = $_
+            Get-ChildItem -LiteralPath $verDir.FullName -Directory -Filter 'msvc*_64' -ErrorAction SilentlyContinue | ForEach-Object {
+                if (Test-Path -LiteralPath (Join-Path $_.FullName 'bin\qmake.exe')) {
+                    $rank = 0
+                    if ($verDir.Name -eq '6.10.1') { $rank = 3 }
+                    elseif ($verDir.Name -like '6.10.*') { $rank = 2 }
+                    else { $rank = 1 }
+                    $found.Add([PSCustomObject]@{ Path = $_.FullName; Ver = $verDir.Name; Rank = $rank }) | Out-Null
+                }
+            }
+        }
+    }
+    $best = $found | Sort-Object -Property Rank, Ver -Descending | Select-Object -First 1
+    if ($best) {
+        Write-Host "Auto-discovered Qt root: $($best.Path)"
+        return (Resolve-Path -LiteralPath $best.Path).Path
+    }
+    Write-RunnerToolchainDiagnostics
+    throw "Qt 6 (msvc*_64) not found on '$env:COMPUTERNAME'. Checked '$Preferred', QT_ROOT, qmake_x64_dir, PATH, C:\Qt, D:\Qt."
+}
+
+function Resolve-VcVarsForSdk {
+    $vswhereCandidates = @(
+        (Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'),
+        'C:\ProgramData\Chocolatey\bin\vswhere.exe'
+    )
+    $vsCmd = Get-Command 'vswhere.exe' -ErrorAction SilentlyContinue
+    if ($vsCmd -and $vsCmd.Source) { $vswhereCandidates += $vsCmd.Source }
+    foreach ($vs in $vswhereCandidates) {
+        if ($vs -and (Test-Path -LiteralPath $vs)) {
+            $found = & $vs -latest -version '[17.0,)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Auxiliary\Build\vcvars64.bat' | Select-Object -First 1
+            if ($found -and (Test-Path -LiteralPath $found)) { return $found }
+            $foundAny = & $vs -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Auxiliary\Build\vcvars64.bat' | Select-Object -First 1
+            if ($foundAny -and (Test-Path -LiteralPath $foundAny)) { return $foundAny }
+        }
+    }
+    foreach ($rootDir in @('C:\Program Files\Microsoft Visual Studio', 'C:\Program Files (x86)\Microsoft Visual Studio', 'D:\Program Files\Microsoft Visual Studio', 'D:\Program Files (x86)\Microsoft Visual Studio')) {
+        if (!(Test-Path -LiteralPath $rootDir)) { continue }
+        $hit = Get-ChildItem -LiteralPath $rootDir -Recurse -Depth 5 -Filter 'vcvars64.bat' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($hit) { return $hit.FullName }
+    }
+    return ''
+}
+
+$QtRoot = Resolve-QtRootForSdk -Preferred $QtRoot
 $qmakeExe = Join-Path $QtRoot 'bin\qmake.exe'
 $qtVersion = '6.10.1'
 if (Test-Path -LiteralPath $qmakeExe) {
@@ -435,6 +528,12 @@ function Find-DotNetSdkForSdk {
 }
 
 if (-not $SkipBuild) {
+    $vcVarsCheck = Resolve-VcVarsForSdk
+    if (-not $vcVarsCheck) {
+        Write-RunnerToolchainDiagnostics
+        throw "Visual Studio MSVC x64 C++ build tools (vcvars64.bat) not found on '$env:COMPUTERNAME' (checked Community, Professional, Enterprise, BuildTools on C:\ and D:\)."
+    }
+    Write-Host "Using MSVC x64 environment: $vcVarsCheck"
     $null = Ensure-CMakeOnPath
     $msbuild = Resolve-MSBuildForSdk
     $gen = Resolve-CMakeGeneratorForSdk -Explicit $CMakeGenerator
