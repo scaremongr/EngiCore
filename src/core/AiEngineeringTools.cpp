@@ -1064,6 +1064,7 @@ QJsonObject compareDwgFiles(const QString &oldPath,
 
     bool geomFailed = false;
     bool geomIdentical = true;
+    QStringList geomUnchecked; // content the geometry comparison could not look into
     QString geomError;
     if (geomDiff.value("ok").toBool()) {
         const QJsonObject gr = geomDiff.value("result").toObject();
@@ -1076,9 +1077,21 @@ QJsonObject compareDwgFiles(const QString &oldPath,
             {"modified_geometry_count", gr.value("modified_geometry_count")},
             {"modified_text_or_attr_count", gr.value("modified_text_or_attr_count")},
             {"change_zones_count", gr.value("change_zones_count")},
-            {"change_zones", gr.value("change_zones")}
+            {"change_zones", gr.value("change_zones")},
+            {"tolerance_mm", gr.value("tolerance_mm")},
+            {"units_old", gr.value("units_old")},
+            {"units_new", gr.value("units_new")},
+            {"units_changed", gr.value("units_changed")},
+            {"paper_space_changes_count", gr.value("paper_space_changes_count")},
+            {"paper_space_changes", gr.value("paper_space_changes")},
+            {"block_definition_changes_count", gr.value("block_definition_changes_count")},
+            {"block_definition_changes", gr.value("block_definition_changes")}
         });
-        geomIdentical = gr.value("identical").toBool(true);
+        geomIdentical = gr.value("identical").toBool(false);
+        if (!gr.value("complete").toBool(true)) {
+            for (const QJsonValue &rv : gr.value("incomplete_reasons").toArray()) geomUnchecked << rv.toString();
+            if (geomUnchecked.isEmpty()) geomUnchecked << QStringLiteral("Часть геометрии DWG не удалось сравнить.");
+        }
         if (gr.value("truncated").toBool(false)) {
             changesTruncated = true;
         }
@@ -1125,10 +1138,22 @@ QJsonObject compareDwgFiles(const QString &oldPath,
         };
     }
 
-    const bool allIdentical = (totalChanges == 0) &&
-                              (o.value("total_entities").toInt() == n.value("total_entities").toInt()) &&
-                              geomIdentical;
-    dwgCmpResult.insert("identical", allIdentical);
+    const bool noMetadataChanges = (totalChanges == 0) &&
+                                   (o.value("total_entities").toInt() == n.value("total_entities").toInt());
+    if (!geomUnchecked.isEmpty()) {
+        // Found differences stay useful; "identical" may not be claimed for content nobody compared.
+        dwgCmpResult.insert("complete", false);
+        dwgCmpResult.insert("incomplete", true);
+        dwgCmpResult.insert("incomplete_reasons", QJsonArray::fromStringList(geomUnchecked));
+    }
+    const QJsonObject gd = dwgCmpResult.value("geometric_diff").toObject();
+    const bool geometryChanged = gd.value("total_changes").toInt() > 0 || gd.value("paper_space_changes_count").toInt() > 0 ||
+                                 gd.value("block_definition_changes_count").toInt() > 0 || gd.value("units_changed").toBool();
+    if (!geomUnchecked.isEmpty() && noMetadataChanges && !geometryChanged) {
+        dwgCmpResult.insert("identical", QJsonValue::Null);
+    } else {
+        dwgCmpResult.insert("identical", noMetadataChanges && geomIdentical);
+    }
 
     return QJsonObject{
         {"ok", true},

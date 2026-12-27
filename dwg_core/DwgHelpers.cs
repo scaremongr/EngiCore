@@ -164,14 +164,68 @@ namespace AiDwgCore
         }
 
         /// <summary>
+        /// Since R13 every DXF record names its class in group 100. Scripts, GIS and CAM programs often claim a new
+        /// version (or none) and leave the names out: ACadSharp then reads all coordinates as zero without a warning.
+        /// </summary>
+        private static bool LacksClassMarkers(string path)
+        {
+            using (var reader = new StreamReader(path, Encoding.GetEncoding(28591)))
+            {
+                bool versionFollows = false;
+                string code = reader.ReadLine(), value;
+                if (code == null || code.StartsWith("AutoCAD Binary DXF", StringComparison.Ordinal)) return false;
+                for (; code != null && (value = reader.ReadLine()) != null; code = reader.ReadLine())
+                {
+                    code = code.Trim();
+                    if (code == "100") return false;
+                    if (versionFollows && code == "1" && string.CompareOrdinal(value.Trim(), "AC1012") < 0) return false;
+                    versionFollows = code == "9" && value.Trim() == "$ACADVER";
+                }
+                return true;
+            }
+        }
+
+        /// <summary>The same file declared as R12, the last version without class names. Text bytes are not touched.</summary>
+        private static byte[] DeclareAsR12(string path)
+        {
+            var latin1 = Encoding.GetEncoding(28591);
+            string raw = latin1.GetString(File.ReadAllBytes(path));
+            if (raw.StartsWith("\u00EF\u00BB\u00BF", StringComparison.Ordinal)) raw = raw.Substring(3);
+            const string version = "9\n$ACADVER\n1\nAC1009\n";
+            string patched = Regex.Replace(raw, @"(\$ACADVER\s+1\s+)AC\d+", "${1}AC1009");
+            if (patched.IndexOf("$ACADVER", StringComparison.Ordinal) < 0)
+            {
+                var header = Regex.Match(raw, @"^\s*2[ \t]*\r?\n[ \t]*HEADER[ \t]*\r?\n", RegexOptions.Multiline);
+                patched = header.Success
+                    ? raw.Insert(header.Index + header.Length, version)
+                    : "0\nSECTION\n2\nHEADER\n" + version + "0\nENDSEC\n" + raw;
+            }
+            return latin1.GetBytes(patched);
+        }
+
+        /// <summary>
         /// Reads ASCII/binary DXF with automatic recovery for headerless/tableless minimal DXF files
         /// (common output of CNC/GIS/scripted exporters lacking SECTION TABLES or Layer "0").
         /// </summary>
         private static CadDocument ReadDxfWithMinimalFallback(string path, NotificationEventHandler onNotify, List<string> warnings)
         {
+            byte[] asR12 = LacksClassMarkers(path) ? DeclareAsR12(path) : null;
             try
             {
-                var doc = DxfReader.Read(path, onNotify);
+                CadDocument doc;
+                if (asR12 == null)
+                {
+                    doc = DxfReader.Read(path, onNotify);
+                }
+                else
+                {
+                    using (var reader = new DxfReader(new MemoryStream(asR12)))
+                    {
+                        reader.OnNotification += onNotify;
+                        doc = reader.Read();
+                    }
+                    warnings?.Add("DXF has no class markers (group 100): read by the R12 rules.");
+                }
                 PatchDxfSpatialFilters(path, doc);
                 return doc;
             }
@@ -186,7 +240,7 @@ namespace AiDwgCore
                     string body = entSecIdx > 0 ? raw.Substring(Math.Max(0, raw.LastIndexOf('\n', entSecIdx) - 2)).TrimStart() : raw;
                     if (!body.StartsWith("0")) body = "0\r\n" + body;
                     string minimalPreamble =
-                        "0\r\nSECTION\r\n2\r\nHEADER\r\n9\r\n$ACADVER\r\n1\r\nAC1015\r\n9\r\n$INSUNITS\r\n70\r\n4\r\n0\r\nENDSEC\r\n" +
+                        "0\r\nSECTION\r\n2\r\nHEADER\r\n9\r\n$ACADVER\r\n1\r\n" + (asR12 == null ? "AC1015" : "AC1009") + "\r\n9\r\n$INSUNITS\r\n70\r\n4\r\n0\r\nENDSEC\r\n" +
                         "0\r\nSECTION\r\n2\r\nTABLES\r\n" +
                         "0\r\nTABLE\r\n2\r\nLTYPE\r\n70\r\n1\r\n0\r\nLTYPE\r\n2\r\nContinuous\r\n70\r\n0\r\n3\r\nSolid line\r\n72\r\n65\r\n73\r\n0\r\n40\r\n0.0\r\n0\r\nENDTAB\r\n" +
                         "0\r\nTABLE\r\n2\r\nLAYER\r\n70\r\n1\r\n0\r\nLAYER\r\n2\r\n0\r\n70\r\n0\r\n62\r\n7\r\n6\r\nContinuous\r\n0\r\nENDTAB\r\n" +
@@ -784,6 +838,13 @@ namespace AiDwgCore
             return s;
         }
 
+        /// <summary>
+        /// The default sheet block, or null. CadDocument.PaperSpace throws on DXF files without a BLOCKS section
+        /// (short exports from GIS, survey and laser cutting software).
+        /// </summary>
+        public static ACadSharp.Tables.BlockRecord FindPaperSpace(CadDocument doc) =>
+            doc.BlockRecords.TryGetValue(ACadSharp.Tables.BlockRecord.PaperSpaceName, out var sheet) ? sheet : null;
+
         public static List<LayoutSlice> GetLayouts(CadDocument doc)
         {
             var result = new List<LayoutSlice>();
@@ -816,13 +877,14 @@ namespace AiDwgCore
                 });
             }
 
-            if (doc.PaperSpace != null && !seenBlocks.Contains(doc.PaperSpace.Handle))
+            var defaultSheet = FindPaperSpace(doc);
+            if (defaultSheet != null && !seenBlocks.Contains(defaultSheet.Handle))
             {
                 result.Add(new LayoutSlice
                 {
                     Name = "Layout1",
                     IsPaperSpace = true,
-                    Block = doc.PaperSpace,
+                    Block = defaultSheet,
                     LayoutObj = null
                 });
             }

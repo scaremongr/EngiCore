@@ -24,7 +24,7 @@ namespace AiDwgCore.Tests
             var failures = new List<string>();
             foreach (var test in new Action<string, Action<bool, string>>[]
                      {
-                         DiffHonoursDrawingUnits, DiffReportsSheetChanges, TakeoffHonoursDrawingUnits,
+                         DiffHonoursDrawingUnits, DiffReadsShortDxf, DiffReportsSheetChanges, TakeoffHonoursDrawingUnits,
                          TakeoffCountsBlockArrays, HatchAreaIsExact, PackageStaysInsideItsFolder
                      })
             {
@@ -84,6 +84,32 @@ namespace AiDwgCore.Tests
             var u = Diff(mm, m);
             check(!u.Value<bool>("identical") && u.Value<bool?>("units_changed") == true,
                 "100 mm and 100 m lines are not identical: " + u["identical"]);
+        }
+
+        private static void DiffReadsShortDxf(string dir, Action<bool, string> check)
+        {
+            // Scripts, GIS and CAM exports: entities only, no class markers, any version in the header or none at all.
+            foreach (string version in new[] { "AC1009", "AC1015", "AC1027", null })
+            {
+                string Write(string name, string x2)
+                {
+                    string path = Path.Combine(dir, name);
+                    var header = version == null
+                        ? new string[0]
+                        : new[] { "0", "SECTION", "2", "HEADER", "9", "$ACADVER", "1", version, "9", "$INSUNITS", "70", "6", "0", "ENDSEC" };
+                    File.WriteAllText(path, string.Join("\n", header.Concat(new[]
+                    {
+                        "0", "SECTION", "2", "ENTITIES", "0", "LINE", "8", "0", "10", "0.0", "20", "0.0", "30", "0.0",
+                        "11", x2, "21", "0.0", "31", "0.0", "0", "ENDSEC", "0", "EOF", ""
+                    })));
+                    return path;
+                }
+                string old = Write("short_old.dxf", "6.0");
+                var diff = Diff(old, Write("short_new.dxf", version == null ? "506.0" : "6.5"));
+                check(diff["identical"]?.Type == JTokenType.Boolean && !diff.Value<bool>("identical"),
+                    (version ?? "no header") + ": a line longer by 0.5 m must be reported");
+                check(Diff(old, Write("short_same.dxf", "6.0")).Value<bool>("identical"), (version ?? "no header") + ": equal files");
+            }
         }
 
         private static void DiffReportsSheetChanges(string dir, Action<bool, string> check)

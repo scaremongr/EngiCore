@@ -1031,11 +1031,16 @@ bool AiOfficeStudioWidget::comparePdfRevisions(const QString &oldPdf,
     } else {
         if (mPdfRedlinePreviewLabel) {
             mPdfRedlinePreviewLabel->setPixmap(QPixmap());
-            mPdfRedlinePreviewLabel->setText(tr("✓ Ревизии PDF идентичны — визуальных отличий не обнаружено."));
+            mPdfRedlinePreviewLabel->setText(res.identical
+                ? tr("✓ Ревизии PDF идентичны — визуальных отличий не обнаружено.")
+                : tr("Содержимое листов совпадает, но состав или порядок листов изменился."));
         }
         if (mPdfDiffDetailsView) {
             mPdfDiffDetailsView->setPlainText(
-                tr("Сравнение ревизий PDF завершено: листов %1 → %2, изменений не обнаружено (identical=true).")
+                (res.identical
+                     ? tr("Сравнение ревизий PDF завершено: листов %1 → %2, изменений не обнаружено (identical=true).")
+                     : tr("Сравнение ревизий PDF завершено: листов %1 → %2. Содержимое листов совпадает, "
+                          "но их состав или порядок изменился (identical=false)."))
                     .arg(res.oldPageCount)
                     .arg(res.newPageCount));
         }

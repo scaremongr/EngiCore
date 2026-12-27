@@ -642,7 +642,7 @@ namespace AiDwgCore.Spatial
             }
         }
 
-        private static double? ParseUnitToMeters(string units)
+        internal static double? ParseUnitToMeters(string units)
         {
             switch ((units ?? "").Trim().ToLowerInvariant())
             {
