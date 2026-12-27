@@ -314,10 +314,12 @@ namespace AiDwgCore.Rendering
                         string stage = !string.IsNullOrEmpty(stampInfo.stage) ? stampInfo.stage : albumStage;
                         if (string.IsNullOrEmpty(albumCode) && !string.IsNullOrEmpty(code)) albumCode = code;
 
-                        var bounds = DwgRenderer.CollectLayoutBounds(doc, lay);
+                        var bounds = DwgRenderer.CollectLayoutBounds(doc, lay, out int leftOut);
                         var plan = DwgRenderer.ResolvePlotPlan(doc, lay, bounds, fPath, reqPaper, reqScale,
                             reqRotDeg, reqPlotStyleItem, reqPlotStylePathItem, styleSearchPaths,
                             respectPlotSettings, strictMode, boundaryGuard);
+                        if (leftOut > 0 && !plan.PlotSource.Contains("window") && !plan.PlotSource.Contains("limits"))
+                            plan.Warnings.Add(DwgRenderer.LeftOutWarning(lay, leftOut));
                         var exportView = plan.ExportView;
                         var pageMm = plan.PageMm;
                         double unitsPerMm = plan.UnitsPerMm;
@@ -344,6 +346,7 @@ namespace AiDwgCore.Rendering
                         string pagePdfPath = "";
                         int sheetDrawn = 0;
 
+                        using (var report = new DrawReport())
                         using (new DwgRenderer.PlotStyleScope(useMono, plan.LoadedStyleTable, respectPlotFlag: true))
                         {
                             if (pdfBuilder != null)
@@ -406,6 +409,15 @@ namespace AiDwgCore.Rendering
                                 };
                                 pendingPerLayoutCommits.Add((tmpPagePdf, Path.GetFullPath(pagePdfPath), pageMeta));
                                 pagePdfsJson.Add(pageMeta);
+                            }
+                            plan.Undrawn = report.ToJson();
+                            if (!report.IsEmpty)
+                            {
+                                string lost = $"Лист '{lay.Name}': объекты " + report.Describe();
+                                if (strictMode)
+                                    throw new InvalidOperationException($"Строгий режим печати заблокировал лист '{lay.Name}' ({Path.GetFileName(fPath)}): {lost}");
+                                plan.Warnings.Add(lost);
+                                warnings.Add($"[{Path.GetFileName(fPath)}] {lost}");
                             }
                         }
 
@@ -681,6 +693,7 @@ namespace AiDwgCore.Rendering
                 ["strict"] = strictMode,
                 ["sheets"] = sheetsJson,
                 ["plot_protocol"] = protocolJson,
+                ["complete"] = protocolJson.OfType<JObject>().All(p => !(p["undrawn_entities"] is JArray u) || u.Count == 0),
                 ["parser_warnings"] = new JArray(warnings)
             };
         }

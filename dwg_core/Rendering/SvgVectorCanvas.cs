@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 using ACadSharp.Entities;
 using AiDwgCore.Core;
@@ -25,6 +26,9 @@ namespace AiDwgCore.Rendering
         private readonly double _centerMmX;
         private readonly double _centerMmY;
         private readonly double _unitsPerMm;
+        private readonly double _pageWidthMm;
+        private readonly double _pageHeightMm;
+        private readonly int _rotationDeg;
 
         private readonly StringBuilder _defs = new StringBuilder();
         private readonly StringBuilder _body = new StringBuilder();
@@ -35,8 +39,18 @@ namespace AiDwgCore.Rendering
         public Box2D ViewBounds => _viewBounds;
         public double UnitsPerMm => _unitsPerMm;
 
-        public SvgVectorCanvas(Box2D viewBounds, double pageWidthMm, double pageHeightMm, double unitsPerMm = 1.0)
+        public SvgVectorCanvas(Box2D viewBounds, double pageWidthMm, double pageHeightMm, double unitsPerMm = 1.0, int contentRotationDeg = 0)
         {
+            _pageWidthMm = Math.Max(10.0, pageWidthMm);
+            _pageHeightMm = Math.Max(10.0, pageHeightMm);
+            _rotationDeg = ((contentRotationDeg % 360) + 360) % 360;
+            // The drawing is laid out on an unrotated sheet and turned as a whole (counterclockwise).
+            if (_rotationDeg == 90 || _rotationDeg == 270)
+            {
+                double t = pageWidthMm;
+                pageWidthMm = pageHeightMm;
+                pageHeightMm = t;
+            }
             _viewBounds = viewBounds;
             _widthMm = Math.Max(10.0, pageWidthMm);
             _heightMm = Math.Max(10.0, pageHeightMm);
@@ -202,8 +216,9 @@ namespace AiDwgCore.Rendering
             {
                 var dParts = new string[dashPatternWorld.Length];
                 for (int i = 0; i < dashPatternWorld.Length; i++)
-                    dParts[i] = F(Math.Max(0.2, Math.Abs(dashPatternWorld[i]) * _scaleToMm));
-                dashAttr = $" stroke-dasharray=\"{string.Join(",", dParts)}\"";
+                    dParts[i] = F(Math.Abs(dashPatternWorld[i]) * _scaleToMm);
+                if (dashPatternWorld.Sum(q => Math.Abs(q)) * _scaleToMm > 0.05)
+                    dashAttr = $" stroke-dasharray=\"{string.Join(",", dParts)}\"";
             }
 
             string opAttr = color.A < 255 ? $" stroke-opacity=\"{F(color.A / 255.0)}\"" : "";
@@ -255,7 +270,7 @@ namespace AiDwgCore.Rendering
         {
             if (string.IsNullOrWhiteSpace(text)) return;
             double capMm = worldCapHeight * _scaleToMm;
-            if (capMm < 0.35) return;
+            if (capMm < 0.01) return;
 
             if (ShxFont.TryDrawText(this, text, worldAnchor, worldCapHeight, rotationRad, color, attachment, widthFactor, backgroundMask, textStyle))
                 return;
@@ -278,7 +293,7 @@ namespace AiDwgCore.Rendering
             double trk = (textStyle.HasValue && textStyle.Value.Tracking > 0.05)
                 ? Math.Max(0.5, Math.Min(2.5, textStyle.Value.Tracking))
                 : 1.0;
-            double wf = Math.Max(0.10, Math.Min(5.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor)) * trk;
+            double wf = Math.Max(0.10, Math.Min(5.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor));
             var pos = ToSvgMm(worldAnchor);
             double degSvg = -rotationRad * 180.0 / Math.PI;
 
@@ -299,7 +314,7 @@ namespace AiDwgCore.Rendering
                          attachment == AttachmentPointType.MiddleCenter ||
                          attachment == AttachmentPointType.MiddleRight;
 
-            string baselineAttr = isTop ? "hanging" : (isMid ? "central" : "alphabetic");
+            // Viewers disagree about "hanging" and "central": the baseline is placed from the cap height instead.
 
             var lines = text.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
             double lsFactor = (textStyle.HasValue && textStyle.Value.LineSpacingFactor > 0.25)
@@ -336,18 +351,21 @@ namespace AiDwgCore.Rendering
             {
                 if (string.IsNullOrWhiteSpace(lines[i])) continue;
                 double ly = isTop
-                    ? i * lineStep
-                    : (isMid ? (i - (lines.Length - 1) * 0.5) * lineStep : (i - (lines.Length - 1)) * lineStep);
+                    ? capMm + i * lineStep
+                    : (isMid ? capMm * 0.5 + (i - (lines.Length - 1) * 0.5) * lineStep : (i - (lines.Length - 1)) * lineStep);
+                string spacing = Math.Abs(trk - 1.0) > 1e-3
+                    ? $" letter-spacing=\"{F((trk - 1.0) * TextMetrics.MeasureLineWidth(lines[i], capMm, 1.0, resolvedTtf, false) / lines[i].Length)}\""
+                    : "";
                 if (backgroundMask)
                 {
                     double lwMm = TextMetrics.MeasureLineWidth(lines[i], capMm, 1.0, resolvedTtf) + 0.8;
                     double rx = anchorAttr == "middle" ? -lwMm * 0.5 : (anchorAttr == "end" ? -lwMm : -0.4);
-                    double ry = isTop ? ly - 0.3 : (isMid ? ly - capMm * 0.6 : ly - capMm - 0.25);
+                    double ry = ly - capMm - 0.25;
                     _body.AppendLine(
                         $"    <rect x=\"{F(rx)}\" y=\"{F(ry)}\" width=\"{F(lwMm)}\" height=\"{F(capMm + 0.6)}\"{xform} fill=\"#FFFFFF\" stroke=\"none\" />");
                 }
                 _body.AppendLine(
-                    $"    <text x=\"0\" y=\"{F(ly)}\"{xform} fill=\"{HexCol(color)}\"{textOpAttr} font-family=\"{famList}\"{weightAttr}{styleAttr} font-size=\"{F(fontSizeMm)}\" text-anchor=\"{anchorAttr}\" dominant-baseline=\"{baselineAttr}\">{XmlEsc(lines[i])}</text>");
+                    $"    <text x=\"0\" y=\"{F(ly)}\"{xform} fill=\"{HexCol(color)}\"{textOpAttr} font-family=\"{famList}\"{weightAttr}{styleAttr} font-size=\"{F(fontSizeMm)}\" text-anchor=\"{anchorAttr}\"{spacing}>{XmlEsc(lines[i])}</text>");
             }
         }
 
@@ -358,15 +376,20 @@ namespace AiDwgCore.Rendering
 
             var sb = new StringBuilder(_defs.Length + _body.Length + 512);
             sb.AppendLine("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
-            sb.AppendLine($"<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\"{F(_widthMm)}mm\" height=\"{F(_heightMm)}mm\" viewBox=\"0 0 {F(_widthMm)} {F(_heightMm)}\">");
+            sb.AppendLine($"<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\"{F(_pageWidthMm)}mm\" height=\"{F(_pageHeightMm)}mm\" viewBox=\"0 0 {F(_pageWidthMm)} {F(_pageHeightMm)}\">");
             if (_defs.Length > 0)
             {
                 sb.AppendLine("  <defs>");
                 sb.Append(_defs);
                 sb.AppendLine("  </defs>");
             }
-            sb.AppendLine($"  <rect x=\"0\" y=\"0\" width=\"{F(_widthMm)}\" height=\"{F(_heightMm)}\" fill=\"#FFFFFF\" />");
+            sb.AppendLine($"  <rect x=\"0\" y=\"0\" width=\"{F(_pageWidthMm)}\" height=\"{F(_pageHeightMm)}\" fill=\"#FFFFFF\" />");
+            string turn = _rotationDeg == 90 ? $"0 -1 1 0 0 {F(_pageHeightMm)}"
+                : _rotationDeg == 180 ? $"-1 0 0 -1 {F(_pageWidthMm)} {F(_pageHeightMm)}"
+                : _rotationDeg == 270 ? $"0 1 -1 0 {F(_pageWidthMm)} 0" : null;
+            if (turn != null) sb.AppendLine($"  <g transform=\"matrix({turn})\">");
             sb.Append(_body);
+            if (turn != null) sb.AppendLine("  </g>");
             sb.AppendLine("</svg>");
             return sb.ToString();
         }

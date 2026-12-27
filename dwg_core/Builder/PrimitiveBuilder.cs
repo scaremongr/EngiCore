@@ -915,32 +915,7 @@ namespace AiDwgCore.Builder
             double angleRad = GeometryMath2D.DegToRad(angleDeg);
             double patScale = isSolid ? 1.0 : Math.Max(0.001, effScale);
 
-            if (!isSolid && pat.Lines != null && (Math.Abs(angleRad) > 1e-6 || Math.Abs(patScale - 1.0) > 1e-6))
-            {
-                double ca = Math.Cos(angleRad);
-                double sa = Math.Sin(angleRad);
-                foreach (var ln in pat.Lines)
-                {
-                    if (Math.Abs(angleRad) > 1e-6)
-                    {
-                        ln.Angle += angleRad;
-                        ln.BasePoint = new XY(
-                            ln.BasePoint.X * ca - ln.BasePoint.Y * sa,
-                            ln.BasePoint.X * sa + ln.BasePoint.Y * ca);
-                        ln.Offset = new XY(
-                            ln.Offset.X * ca - ln.Offset.Y * sa,
-                            ln.Offset.X * sa + ln.Offset.Y * ca);
-                    }
-                    if (!pat.Name.StartsWith("GOST_", StringComparison.OrdinalIgnoreCase) && Math.Abs(patScale - 1.0) > 1e-6)
-                    {
-                        ln.BasePoint = new XY(ln.BasePoint.X * patScale, ln.BasePoint.Y * patScale);
-                        ln.Offset = new XY(ln.Offset.X * patScale, ln.Offset.Y * patScale);
-                        for (int di = 0; di < ln.DashLengths.Count; di++)
-                            ln.DashLengths[di] *= patScale;
-                    }
-                }
-            }
-
+            // The scale and angle setters of Hatch transform the pattern lines, so they must not be transformed here too.
             var hatch = new Hatch
             {
                 IsSolid = isSolid,

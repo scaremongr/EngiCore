@@ -20,7 +20,8 @@ namespace AiDwgCore.Core
     /// </summary>
     internal static class TextMetrics
     {
-        public const double DefaultLineSpacing = 1.45;
+        /// <summary>AutoCAD multiline text: distance between base lines is 5/3 of the text height.</summary>
+        public const double DefaultLineSpacing = 5.0 / 3.0;
         public const double DefaultWidthFactor = 0.85;
 
         private static readonly Regex MTextFontLongRegex = new Regex(
@@ -204,19 +205,19 @@ namespace AiDwgCore.Core
                 var hm = MTextHeightRegex.Match(raw);
                 if (hm.Success &&
                     double.TryParse(hm.Groups[1].Value.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double hVal) &&
-                    hVal > 1e-4)
+                    hVal > 1e-9)
                 {
                     if (hm.Groups[2].Success) // relative multiplier e.g. \H0.8x;
-                        effectiveHeight = Math.Max(0.2, baseH * Math.Max(0.15, Math.Min(5.0, hVal)));
+                        effectiveHeight = baseH * hVal;
                     else
-                        effectiveHeight = Math.Max(0.2, hVal);
+                        effectiveHeight = hVal;
                 }
             }
 
             effectiveWidthFactor = ExtractMTextWidthFactor(mt, fallbackWidthFactor);
 
             if (mt != null && mt.LineSpacing > 0.25 && mt.LineSpacing <= 4.0)
-                style.LineSpacingFactor = Math.Max(0.95, Math.Min(3.5, DefaultLineSpacing * mt.LineSpacing));
+                style.LineSpacingFactor = DefaultLineSpacing * mt.LineSpacing;
 
             effectiveWrapWidth = 0.0;
             if (mt != null)
@@ -352,6 +353,38 @@ namespace AiDwgCore.Core
                     }
                 }
                 if (cur.Length > 0) res.Add(cur);
+            }
+            return res;
+        }
+
+        /// <summary>
+        /// Line breaks of AutoCAD multiline text: only at spaces, a longer word sticks out of the box,
+        /// empty lines and spaces at the start of a paragraph are kept.
+        /// </summary>
+        internal static List<string> WrapAtSpaces(string text, double availWidth, Func<string, double> measure)
+        {
+            var res = new List<string>();
+            foreach (string para in text.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n'))
+            {
+                string cur = "";
+                int pos = 0;
+                while (pos < para.Length)
+                {
+                    int word = pos;
+                    while (word < para.Length && para[word] == ' ') word++;
+                    int end = word;
+                    while (end < para.Length && para[end] != ' ') end++;
+                    string cand = cur + para.Substring(pos, end - pos);
+                    if (cur.Trim().Length == 0 || end == word || measure(cand) <= availWidth)
+                        cur = cand;
+                    else
+                    {
+                        res.Add(cur);
+                        cur = para.Substring(word, end - word);
+                    }
+                    pos = end;
+                }
+                res.Add(cur);
             }
             return res;
         }

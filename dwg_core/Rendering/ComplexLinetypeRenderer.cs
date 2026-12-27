@@ -123,7 +123,7 @@ namespace AiDwgCore.Rendering
             if (path.Count == 0 || totalLen < 1e-6)
                 return;
 
-            double scale = Math.Max(0.05, (entityLtScale > 1e-6 ? entityLtScale : 1.0) * Math.Max(0.05, globalLtScale)) * Math.Max(1e-6, xfScale);
+            double scale = (entityLtScale > 1e-9 ? entityLtScale : 1.0) * (globalLtScale > 1e-9 ? globalLtScale : 1.0) * Math.Max(1e-12, xfScale);
             double cycleLen = 0.0;
             foreach (var s in ltSegs)
             {
@@ -203,7 +203,7 @@ namespace AiDwgCore.Rendering
                     var symPos = new XY(symX, symY);
                     bool absRot = ls.Flags.HasFlag(LineTypeShapeFlags.RotationIsAbsolute);
                     double symRot = absRot ? ls.Rotation : (tanAng + ls.Rotation);
-                    double symScale = Math.Max(0.2, (ls.Scale > 1e-6 ? ls.Scale : 1.0) * scale);
+                    double symScale = (ls.Scale > 1e-9 ? ls.Scale : 1.0) * scale;
 
                     if (ls.IsText && !string.IsNullOrEmpty(ls.Text))
                     {

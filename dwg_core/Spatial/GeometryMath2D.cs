@@ -211,6 +211,7 @@ namespace AiDwgCore.Spatial
     {
         internal readonly int Rows, Columns;
         internal readonly Xform2D First;
+        private readonly Xform2D ocs;
         private readonly XY rowStep, columnStep;
         private readonly double localRowStep, localColumnStep;
 
@@ -219,6 +220,7 @@ namespace AiDwgCore.Spatial
             Rows = Math.Max(1, (int)insert.RowCount);
             Columns = Math.Max(1, (int)insert.ColumnCount);
             First = Xform2D.FromInsert(insert);
+            ocs = Xform2D.FromOcs(insert.Normal);
             double cos = Math.Cos(insert.Rotation), sin = Math.Sin(insert.Rotation);
             rowStep = new XY(-insert.RowSpacing * sin, insert.RowSpacing * cos);
             columnStep = new XY(insert.ColumnSpacing * cos, insert.ColumnSpacing * sin);
@@ -256,8 +258,8 @@ namespace AiDwgCore.Spatial
         internal Xform2D CellParent(Xform2D parent, int row, int column)
         {
             if (row == 0 && column == 0) return parent;
-            var origin = parent.Apply(row * rowStep.X + column * columnStep.X,
-                row * rowStep.Y + column * columnStep.Y);
+            var origin = parent.Apply(ocs.Apply3(row * rowStep.X + column * columnStep.X,
+                row * rowStep.Y + column * columnStep.Y, 0.0));
             parent.Dx = origin.X;
             parent.Dy = origin.Y;
             return parent;
@@ -282,8 +284,83 @@ namespace AiDwgCore.Spatial
     public struct Xform2D
     {
         public double M11, M12, M21, M22, Dx, Dy;
+        /// <summary>Z terms. M13/M23 are zero in a plan view; the third row carries Z through nested blocks.</summary>
+        public double M13, M23, M31, M32, M33, Dz;
 
-        public static Xform2D Identity => new Xform2D { M11 = 1.0, M22 = 1.0 };
+        public static Xform2D Identity => new Xform2D { M11 = 1.0, M22 = 1.0, M33 = 1.0 };
+
+        /// <summary>The result depends on Z: a side or isometric viewport, or an object out of the XY plane.</summary>
+        internal bool IsTilted => M13 != 0.0 || M23 != 0.0;
+
+        internal XY Apply(XYZ p) =>
+            new XY(M11 * p.X + M12 * p.Y + M13 * p.Z + Dx, M21 * p.X + M22 * p.Y + M23 * p.Z + Dy);
+
+        internal XYZ Apply3(double x, double y, double z) =>
+            new XYZ(M11 * x + M12 * y + M13 * z + Dx, M21 * x + M22 * y + M23 * z + Dy, M31 * x + M32 * y + M33 * z + Dz);
+
+        internal static bool IsPlanNormal(XYZ n) =>
+            n.Z >= 0 && Math.Abs(n.X) < 1e-9 && Math.Abs(n.Y) < 1e-9;
+
+        /// <summary>Object coordinates (DXF arbitrary axis algorithm) to world coordinates.</summary>
+        internal static Xform2D FromOcs(XYZ normal)
+        {
+            if (IsPlanNormal(normal)) return Identity;
+            ArbitraryAxes(normal, out var ax, out var ay, out var n);
+            return new Xform2D
+            {
+                M11 = ax.X, M12 = ay.X, M13 = n.X,
+                M21 = ax.Y, M22 = ay.Y, M23 = n.Y,
+                M31 = ax.Z, M32 = ay.Z, M33 = n.Z
+            };
+        }
+
+        private static XYZ Unit(XYZ v)
+        {
+            double l = Math.Sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z);
+            return new XYZ(v.X / l, v.Y / l, v.Z / l);
+        }
+
+        internal static XYZ CrossProduct(XYZ a, XYZ b) =>
+            new XYZ(a.Y * b.Z - a.Z * b.Y, a.Z * b.X - a.X * b.Z, a.X * b.Y - a.Y * b.X);
+
+        internal static void ArbitraryAxes(XYZ normal, out XYZ ax, out XYZ ay, out XYZ n)
+        {
+            n = Unit(normal);
+            // Exact axes for the mirrored plane keep plan drawings free of rounding noise in Z terms.
+            if (Math.Abs(n.X) < 1e-9 && Math.Abs(n.Y) < 1e-9) n = new XYZ(0, 0, Math.Sign(n.Z));
+            bool nearZ = Math.Abs(n.X) < 1.0 / 64.0 && Math.Abs(n.Y) < 1.0 / 64.0;
+            ax = Unit(CrossProduct(nearZ ? new XYZ(0, 1, 0) : new XYZ(0, 0, 1), n));
+            ay = Unit(CrossProduct(n, ax));
+        }
+
+        /// <summary>
+        /// Transform for the coordinates stored in <paramref name="ent"/>: objects defined in their own
+        /// plane (extrusion direction, elevation) are mapped to the world first.
+        /// </summary>
+        internal static Xform2D ForEntityPlane(Entity ent, Xform2D xf)
+        {
+            XYZ n;
+            double z;
+            switch (ent)
+            {
+                case Circle c: n = c.Normal; z = c.Center.Z; break; // Arc derives from Circle
+                case LwPolyline lp: n = lp.Normal; z = lp.Elevation; break;
+                case Polyline2D p2: n = p2.Normal; z = p2.Elevation; break;
+                case TextEntity te: n = te.Normal; z = te.InsertPoint.Z; break;
+                case Solid so: n = so.Normal; z = so.FirstCorner.Z; break;
+                case Hatch ha: n = ha.Normal; z = ha.Elevation; break;
+                case Shape sh: n = sh.Normal; z = sh.InsertionPoint.Z; break;
+                case MText mt: n = new XYZ(0, 0, 1); z = mt.InsertPoint.Z; break;
+                default: return xf;
+            }
+            bool plan = IsPlanNormal(n) || (n.X == 0 && n.Y == 0 && n.Z == 0);
+            if (plan && !xf.IsTilted) return xf;
+            var m = plan ? xf : Multiply(xf, FromOcs(n));
+            m.Dx += m.M13 * z;
+            m.Dy += m.M23 * z;
+            m.Dz += m.M33 * z;
+            return m;
+        }
 
         public XY Apply(double x, double y) =>
             new XY(M11 * x + M12 * y + Dx, M21 * x + M22 * y + Dy);
@@ -297,7 +374,9 @@ namespace AiDwgCore.Spatial
         }
 
         public double Determinant => M11 * M22 - M12 * M21;
-        public double ScaleApprox => Math.Sqrt(Math.Abs(Determinant));
+        public double ScaleApprox => IsTilted
+            ? Math.Sqrt(Math.Max(M11 * M11 + M12 * M12 + M13 * M13, M21 * M21 + M22 * M22 + M23 * M23))
+            : Math.Sqrt(Math.Abs(Determinant));
         internal bool PreservesCircles
         {
             get
@@ -330,7 +409,7 @@ namespace AiDwgCore.Spatial
         }
 
         public static Xform2D Translation(double dx, double dy) =>
-            new Xform2D { M11 = 1.0, M22 = 1.0, Dx = dx, Dy = dy };
+            new Xform2D { M11 = 1.0, M22 = 1.0, M33 = 1.0, Dx = dx, Dy = dy };
 
         internal static double InsertScale(double scale) => Math.Abs(scale) < 1e-8 ? 1 : scale;
 
@@ -347,15 +426,20 @@ namespace AiDwgCore.Spatial
             double b = -sin * sy;
             double c = sin * sx;
             double d = cos * sy;
-            return new Xform2D
+            double sz = InsertScale(ins.ZScale);
+            var local = new Xform2D
             {
                 M11 = a,
                 M12 = b,
                 M21 = c,
                 M22 = d,
                 Dx = ins.InsertPoint.X - (a * bx + b * by),
-                Dy = ins.InsertPoint.Y - (c * bx + d * by)
+                Dy = ins.InsertPoint.Y - (c * bx + d * by),
+                M33 = sz,
+                Dz = ins.InsertPoint.Z - sz * (ins.Block?.BlockEntity?.BasePoint.Z ?? 0.0)
             };
+            // The insertion point and rotation are stored in object coordinates (mirrored blocks have normal 0,0,-1).
+            return IsPlanNormal(ins.Normal) ? local : Multiply(FromOcs(ins.Normal), local);
         }
 
         /// <summary>
@@ -371,29 +455,29 @@ namespace AiDwgCore.Spatial
             double scale = vp.Height / vp.ViewHeight;
             if (scale <= 1e-9 || scale > 1e6) return false;
 
-            // Model point displayed at viewport center: ViewTarget + rotated ViewCenter
-            double twist = vp.TwistAngle;
-            double cos = Math.Cos(twist);
-            double sin = Math.Sin(twist);
+            // Display coordinates of a model point: axes perpendicular to the view direction, origin at the
+            // view target, turned by the twist angle. The viewport centre shows the point ViewCenter.
+            XYZ ax = new XYZ(1, 0, 0), ay = new XYZ(0, 1, 0);
+            var dir = vp.ViewDirection;
+            bool noDirection = Math.Abs(dir.X) + Math.Abs(dir.Y) + Math.Abs(dir.Z) < 1e-12;
+            if (!noDirection && (dir.Z < 0 || Math.Abs(dir.X) + Math.Abs(dir.Y) > 1e-9 * Math.Abs(dir.Z)))
+                ArbitraryAxes(dir, out ax, out ay, out _);
 
-            // Model origin relative to ViewTarget, rotated by twist, shifted by ViewCenter
-            double mcx = vp.ViewTarget.X + vp.ViewCenter.X * Math.Cos(-twist) - vp.ViewCenter.Y * Math.Sin(-twist);
-            double mcy = vp.ViewTarget.Y + vp.ViewCenter.X * Math.Sin(-twist) + vp.ViewCenter.Y * Math.Cos(-twist);
-
-            double a = scale * cos;
-            double b = -scale * sin;
-            double c = scale * sin;
-            double d = scale * cos;
-
-            modelToPaper = new Xform2D
+            double cos = Math.Cos(vp.TwistAngle), sin = Math.Sin(vp.TwistAngle);
+            var m = new Xform2D
             {
-                M11 = a,
-                M12 = b,
-                M21 = c,
-                M22 = d,
-                Dx = vp.Center.X - (a * mcx + b * mcy),
-                Dy = vp.Center.Y - (c * mcx + d * mcy)
+                M11 = scale * (cos * ax.X - sin * ay.X),
+                M12 = scale * (cos * ax.Y - sin * ay.Y),
+                M13 = scale * (cos * ax.Z - sin * ay.Z),
+                M21 = scale * (sin * ax.X + cos * ay.X),
+                M22 = scale * (sin * ax.Y + cos * ay.Y),
+                M23 = scale * (sin * ax.Z + cos * ay.Z),
+                M33 = 1.0
             };
+            var target = m.Apply(vp.ViewTarget);
+            m.Dx = vp.Center.X - target.X - scale * vp.ViewCenter.X;
+            m.Dy = vp.Center.Y - target.Y - scale * vp.ViewCenter.Y;
+            modelToPaper = m;
 
             paperClipBox = new Box2D(
                 vp.Center.X - vp.Width * 0.5,
@@ -407,19 +491,25 @@ namespace AiDwgCore.Spatial
         {
             return new Xform2D
             {
-                M11 = parent.M11 * child.M11 + parent.M12 * child.M21,
-                M12 = parent.M11 * child.M12 + parent.M12 * child.M22,
-                M21 = parent.M21 * child.M11 + parent.M22 * child.M21,
-                M22 = parent.M21 * child.M12 + parent.M22 * child.M22,
-                Dx = parent.M11 * child.Dx + parent.M12 * child.Dy + parent.Dx,
-                Dy = parent.M21 * child.Dx + parent.M22 * child.Dy + parent.Dy
+                M11 = parent.M11 * child.M11 + parent.M12 * child.M21 + parent.M13 * child.M31,
+                M12 = parent.M11 * child.M12 + parent.M12 * child.M22 + parent.M13 * child.M32,
+                M21 = parent.M21 * child.M11 + parent.M22 * child.M21 + parent.M23 * child.M31,
+                M22 = parent.M21 * child.M12 + parent.M22 * child.M22 + parent.M23 * child.M32,
+                Dx = parent.M11 * child.Dx + parent.M12 * child.Dy + parent.M13 * child.Dz + parent.Dx,
+                Dy = parent.M21 * child.Dx + parent.M22 * child.Dy + parent.M23 * child.Dz + parent.Dy,
+                M13 = parent.M11 * child.M13 + parent.M12 * child.M23 + parent.M13 * child.M33,
+                M23 = parent.M21 * child.M13 + parent.M22 * child.M23 + parent.M23 * child.M33,
+                M31 = parent.M31 * child.M11 + parent.M32 * child.M21 + parent.M33 * child.M31,
+                M32 = parent.M31 * child.M12 + parent.M32 * child.M22 + parent.M33 * child.M32,
+                M33 = parent.M31 * child.M13 + parent.M32 * child.M23 + parent.M33 * child.M33,
+                Dz = parent.M31 * child.Dx + parent.M32 * child.Dy + parent.M33 * child.Dz + parent.Dz
             };
         }
 
         public bool TryInvert(out Xform2D inverse)
         {
             double det = Determinant;
-            if (Math.Abs(det) < 1e-12 || double.IsNaN(det) || double.IsInfinity(det))
+            if (IsTilted || Math.Abs(det) < 1e-12 || double.IsNaN(det) || double.IsInfinity(det))
             {
                 inverse = Identity;
                 return false;
@@ -662,6 +752,25 @@ namespace AiDwgCore.Spatial
             sweep = el.IsFullEllipse ? 2 * Math.PI : PositiveSweep(el.EndParameter - start);
             return el.Normal.X == 0 && el.Normal.Y == 0 && u.Z == 0 &&
                 frame.Determinant != 0 && !double.IsNaN(frame.Determinant) && !double.IsInfinity(frame.Determinant);
+        }
+
+        /// <summary>Ellipse points mapped by <paramref name="xf"/>, for any orientation of its plane.</summary>
+        internal static List<XY> ProjectEllipse(Ellipse el, Xform2D xf, int fullTurnSteps)
+        {
+            var c = el.Center;
+            var u = el.MajorAxisEndPoint;
+            Xform2D.ArbitraryAxes(el.Normal, out _, out _, out var n);
+            var v = Xform2D.CrossProduct(n, u);
+            double t0 = el.IsFullEllipse ? 0.0 : el.StartParameter;
+            double sweep = el.IsFullEllipse ? 2 * Math.PI : PositiveSweep(el.EndParameter - t0);
+            int steps = Math.Max(4, (int)Math.Ceiling(fullTurnSteps * sweep / (2 * Math.PI)));
+            var pts = new List<XY>(steps + 1);
+            for (int i = 0; i <= steps; i++)
+            {
+                double t = t0 + sweep * i / steps, cos = Math.Cos(t), sin = Math.Sin(t) * el.RadiusRatio;
+                pts.Add(xf.Apply(new XYZ(c.X + u.X * cos + v.X * sin, c.Y + u.Y * cos + v.Y * sin, c.Z + u.Z * cos + v.Z * sin)));
+            }
+            return pts;
         }
 
         public static List<XY> SampleEllipse(Ellipse el, int steps = 64)
@@ -959,12 +1068,13 @@ namespace AiDwgCore.Spatial
             // Infinite construction rays/xlines have no finite extent — never let them explode drawing bounds!
             if (ent is XLine || ent is Ray) return box;
 
+            xf = Xform2D.ForEntityPlane(ent, xf);
             void Add(double x, double y) => box.Include(xf.Apply(x, y));
 
             if (ent is Line ln)
             {
-                Add(ln.StartPoint.X, ln.StartPoint.Y);
-                Add(ln.EndPoint.X, ln.EndPoint.Y);
+                box.Include(xf.Apply(ln.StartPoint));
+                box.Include(xf.Apply(ln.EndPoint));
             }
             else if (ent is LwPolyline || ent is Polyline2D)
             {
@@ -1010,8 +1120,8 @@ namespace AiDwgCore.Spatial
                     IncludeArcExtrema(ref box, frame, XY.Zero, 1, start, sweep);
                 }
                 else
-                    foreach (var pt in SampleEllipse(el, 32))
-                        Add(pt.X, pt.Y);
+                    foreach (var pt in ProjectEllipse(el, xf, 64))
+                        box.Include(pt);
             }
             else if (ent is Spline spl)
             {
@@ -1301,6 +1411,12 @@ namespace AiDwgCore.Spatial
             {
                 foreach (var v in mesh.Vertices)
                     Add(v.X, v.Y);
+            }
+            else if (ent is ModelerGeometry body)
+            {
+                foreach (var line in AiDwgCore.Rendering.AcisWireframe.Get(body).Lines)
+                    foreach (var p in line)
+                        box.Include(xf.Apply(p));
             }
             else if (ent is PdfUnderlay pdfEnt)
             {
@@ -1644,11 +1760,13 @@ namespace AiDwgCore.Spatial
 
             foreach (var ent in br.Entities)
             {
-                if (ent == null || ent.IsInvisible || ent is Viewport || ent is AttributeDefinition)
+                if (ent == null || ent.IsInvisible || ent is Viewport || ent is Ray || ent is XLine)
                     continue;
 
                 bool isXref = ent is Insert ins && !(ent is TableEntity) && XrefResolver.IsXrefBlock(ins.Block);
-                if (isXref)
+                Box2D b = isXref ? Box2D.Empty : ComputeEntityBounds(ent, Xform2D.Identity, 0);
+                // Without known bounds the entity is always returned: it must be drawn or reported, never dropped.
+                if (isXref || !b.IsValid)
                 {
                     int idx = entries.Count;
                     entries.Add(new IndexedEntity
@@ -1656,15 +1774,12 @@ namespace AiDwgCore.Spatial
                         Entity = ent,
                         LocalBox = Box2D.Empty,
                         Order = order++,
-                        IsXref = true
+                        IsXref = isXref
                     });
                     if (xrefIndices == null) xrefIndices = new List<int>(8);
                     xrefIndices.Add(idx);
                     continue;
                 }
-
-                Box2D b = ComputeEntityBounds(ent, Xform2D.Identity, 0);
-                if (!b.IsValid) continue;
 
                 int entryIdx = entries.Count;
                 entries.Add(new IndexedEntity

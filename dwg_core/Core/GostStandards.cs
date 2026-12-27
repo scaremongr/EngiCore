@@ -252,17 +252,16 @@ namespace AiDwgCore.Core
             if (lt == null || lt.Name.Equals("Continuous", StringComparison.OrdinalIgnoreCase))
                 return null;
 
-            double scale = Math.Max(0.05, (ent.LineTypeScale > 1e-6 ? ent.LineTypeScale : 1.0) * Math.Max(0.05, globalLtScale));
+            double scale = (ent.LineTypeScale > 1e-9 ? ent.LineTypeScale : 1.0) * (globalLtScale > 1e-9 ? globalLtScale : 1.0);
             if (lt.Segments != null)
             {
                 var list = new List<double>();
                 foreach (var s in lt.Segments)
                 {
-                    double len = Math.Abs(s.Length) * scale;
-                    if (len < 1e-4) len = 0.4 * scale; // point dot
-                    list.Add(len);
+                    // A zero length is a dot: its size on paper comes from the line weight.
+                    list.Add(Math.Abs(s.Length) * scale);
                 }
-                if (list.Count >= 2)
+                if (list.Count >= 2 && list.Sum() > 0)
                 {
                     if (list.Count % 2 != 0) list.Add(list[list.Count - 1]);
                     return list.ToArray();

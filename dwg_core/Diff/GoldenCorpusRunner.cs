@@ -72,7 +72,7 @@ namespace AiDwgCore.Diff
                 ref defaultMaxBboxDriftMm);
 
             var caseResults = new JArray();
-            var disciplineStats = new Dictionary<string, (int total, int passed, int failed, int errored, double ssimSum, double textSum, int metricCount)>(StringComparer.OrdinalIgnoreCase);
+            var disciplineStats = new Dictionary<string, (int total, int passed, int failed, int errored, double ssimSum, double textSum, int metricCount, int textCount)>(StringComparer.OrdinalIgnoreCase);
 
             int passedCount = 0;
             int failedCount = 0;
@@ -156,6 +156,8 @@ namespace AiDwgCore.Diff
                     caseObj["passed"] = isPass;
                     caseObj["raster_backend"] = cmp.Value<string>("raster_backend") ?? "";
                     caseObj["page_count_match"] = cmp.Value<bool>("page_count_match");
+                    caseObj["failures"] = cmp["failures"];
+                    caseObj["warnings"] = cmp["warnings"];
                     caseObj["summary"] = summary ?? new JObject();
                     caseObj["thresholds"] = cmp["thresholds"] ?? new JObject();
 
@@ -203,16 +205,20 @@ namespace AiDwgCore.Diff
 
                 string discKey = string.IsNullOrWhiteSpace(spec.Discipline) ? "General" : spec.Discipline.Trim();
                 if (!disciplineStats.TryGetValue(discKey, out var st))
-                    st = (0, 0, 0, 0, 0.0, 0.0, 0);
+                    st = (0, 0, 0, 0, 0.0, 0.0, 0, 0);
                 st.total++;
                 if (isErr) st.errored++;
                 else if (isPass) st.passed++;
                 else st.failed++;
-                if (caseSsim.HasValue && caseTextRecall.HasValue)
+                if (caseSsim.HasValue)
                 {
                     st.ssimSum += caseSsim.Value;
-                    st.textSum += caseTextRecall.Value;
                     st.metricCount++;
+                }
+                if (caseTextRecall.HasValue)
+                {
+                    st.textSum += caseTextRecall.Value;
+                    st.textCount++;
                 }
                 disciplineStats[discKey] = st;
             }
@@ -231,7 +237,7 @@ namespace AiDwgCore.Diff
                     ["failed"] = st.failed,
                     ["errored"] = st.errored,
                     ["avg_min_ssim"] = st.metricCount > 0 ? Math.Round(st.ssimSum / st.metricCount, 4) : 0.0,
-                    ["avg_text_recall"] = st.metricCount > 0 ? Math.Round(st.textSum / st.metricCount, 4) : 0.0
+                    ["avg_text_recall"] = st.textCount > 0 ? Math.Round(st.textSum / st.textCount, 4) : (double?)null
                 });
             }
 
@@ -554,13 +560,18 @@ namespace AiDwgCore.Diff
                     var sum = c["summary"] as JObject;
                     string ssimStr = sum != null ? sum.Value<double>("min_ssim").ToString("0.0000", CultureInfo.InvariantCulture) : "—";
                     string inkStr = sum != null ? sum.Value<double>("min_ink_ssim").ToString("0.0000", CultureInfo.InvariantCulture) : "—";
-                    string txtStr = sum != null ? (sum.Value<double>("min_text_recall") * 100.0).ToString("0.0", CultureInfo.InvariantCulture) + "%" : "—";
+                    string txtStr = sum?.Value<double?>("min_text_recall") is double rec ? (rec * 100.0).ToString("0.0", CultureInfo.InvariantCulture) + "%" : "—";
                     string driftStr = sum != null ? sum.Value<double>("max_bbox_drift_mm").ToString("0.00", CultureInfo.InvariantCulture) : "—";
 
                     var details = new StringBuilder();
                     string err = c.Value<string>("error") ?? "";
                     if (!string.IsNullOrEmpty(err))
                         details.Append($"<div class=\"err\">{Enc(err)}</div>");
+                    if (c["failures"] is JArray fl && fl.Count > 0)
+                        details.Append($"<div class=\"err\">Не прошло: {Enc(string.Join(", ", fl.Select(x => x.ToString())))}</div>");
+                    if (c["warnings"] is JArray wl)
+                        foreach (var w in wl)
+                            details.Append($"<div class=\"muted\">{Enc(w.ToString())}</div>");
                     if (c["missing_texts"] is JArray mt && mt.Count > 0)
                         details.Append($"<div class=\"muted\">Пропущено: {Enc(string.Join(", ", mt.Select(x => x.ToString())))}</div>");
                     if (c["diff_pngs"] is JArray dps && dps.Count > 0)
