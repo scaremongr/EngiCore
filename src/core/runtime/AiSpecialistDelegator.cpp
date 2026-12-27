@@ -467,7 +467,7 @@ AiSpecialistProposal AiSpecialistDelegator::runSpecialist(const AiSpecialistTask
     cfg.readOnlyAttachments = !request.allowWrites;
     cfg.delegationDepth = request.delegationDepth + 1;
     cfg.contextWindowTokens = request.domainNeutral
-        ? qBound(15000, request.contextWindowTokens, 35000)
+        ? qBound(2048, request.contextWindowTokens, 35000) // never above the real window; the runner shortens the request
         : qMax(4096, request.contextWindowTokens);
     for (const QString &grp : request.allowedToolGroups) {
         const QString tg = grp.trimmed().toLower();

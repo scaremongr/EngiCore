@@ -393,13 +393,12 @@ AiLlmResponse reasoningOnlyResponse(const AiLlmResponse &partial, const QString 
     res.transport.finishReason = finishReason;
     res.incompleteReason = AiLlmClient::incompleteReasonFromFinish(finishReason);
     if (res.incompleteReason.isEmpty()) res.incompleteReason = QStringLiteral("stream_interrupted");
-    const bool en = AiHostRegistry::host()->activeLocaleLanguage().startsWith(QLatin1String("en"), Qt::CaseInsensitive);
-    res.error = en ? QStringLiteral("The model did not get to the answer: only its reasoning has arrived. ")
-                   : QStringLiteral("Модель не дошла до ответа: получены только её рассуждения. ");
+    res.error = AiLlmClient::localized(QStringLiteral("Модель не дошла до ответа: получены только её рассуждения. "),
+                                       QStringLiteral("The model did not get to the answer: only its reasoning has arrived. "));
     res.error += AiLlmClient::incompleteAnswerNote(res.incompleteReason);
     if (res.incompleteReason == QLatin1String("max_tokens")) {
-        res.error += en ? QStringLiteral(" A lower reasoning level also helps.")
-                        : QStringLiteral(" Поможет и более низкий уровень рассуждений.");
+        res.error += AiLlmClient::localized(QStringLiteral(" Поможет и более низкий уровень рассуждений."),
+                                            QStringLiteral(" A lower reasoning level also helps."));
     }
     return res;
 }
@@ -764,9 +763,9 @@ QString retiredModelHint(const AiProviderProfile &profile, int statusCode)
     if (statusCode != 400 && statusCode != 404 && statusCode != 410) return QString();
     const QString replacement = AiLlmClient::replacementForRetiredModel(profile);
     if (replacement.isEmpty()) return QString();
-    const bool en = AiHostRegistry::host()->activeLocaleLanguage().startsWith(QLatin1String("en"), Qt::CaseInsensitive);
-    return (en ? QStringLiteral("\nThe provider has retired the model %1. Choose %2 in the model settings.")
-               : QStringLiteral("\nПровайдер снял модель %1 с обслуживания. Выберите в настройках %2.")).arg(profile.model, replacement);
+    return AiLlmClient::localized(QStringLiteral("\nПровайдер снял модель %1 с обслуживания. Выберите в настройках %2."),
+                                  QStringLiteral("\nThe provider has retired the model %1. Choose %2 in the model settings."))
+        .arg(profile.model, replacement);
 }
 
 /// Everything that was learned about the servers during the life of the process.
@@ -1127,6 +1126,13 @@ void learnContextWindow(const QString &cacheKey, int tokens)
     LearnedLimits &limits = learnedLimits();
     QMutexLocker lock(&limits.mutex);
     limits.byModel[cacheKey].insert(QStringLiteral("context_window"), tokens);
+}
+
+void learnAdjustment(const QString &cacheKey, const QString &id)
+{
+    LearnedLimits &limits = learnedLimits();
+    QMutexLocker lock(&limits.mutex);
+    limits.byModel[cacheKey].insert(id, 1);
 }
 
 bool hasLearned(const QString &cacheKey, const char *id)
@@ -1852,11 +1858,42 @@ QString AiLlmClient::incompleteReasonFromFinish(const QString &finishReason)
     return r.contains(abnormal) ? r : QString();
 }
 
+QString AiLlmClient::localized(const QString &russian, const QString &english)
+{
+    return AiHostRegistry::host()->activeLocaleLanguage().startsWith(QLatin1String("en"), Qt::CaseInsensitive) ? english : russian;
+}
+
+QString AiLlmClient::capabilityNotice(const QString &id)
+{
+    if (id == QLatin1String("native_tools")) {
+        return localized(QStringLiteral("Модель или сервер не поддерживает вызов инструментов. Инструменты описаны в тексте запроса, "
+                                        "вызовы читаются из ответа. Запись файлов подтверждается как обычно."),
+                         QStringLiteral("The model or the server does not support tool calls. Tools are described in the prompt and calls are "
+                                        "read from the answer. File changes are confirmed as usual."));
+    }
+    if (id == QLatin1String("images")) {
+        return localized(QStringLiteral("Модель не принимает изображения. Работа продолжается по тексту документов и OCR."),
+                         QStringLiteral("The model does not accept images. The work continues with the document text and OCR."));
+    }
+    if (id == QLatin1String("system_role")) {
+        return localized(QStringLiteral("Модель не принимает системные инструкции, они переданы в первом сообщении."),
+                         QStringLiteral("The model does not accept a system message, so the instructions go into the first message."));
+    }
+    if (id == QLatin1String("reasoning") || id == QLatin1String("reasoning_off")) {
+        return localized(QStringLiteral("Модель не принимает выбранный уровень рассуждений, используется её собственный."),
+                         QStringLiteral("The model does not accept the chosen reasoning level, so its own is used."));
+    }
+    if (id == QLatin1String("output_limit")) {
+        return localized(QStringLiteral("Сервер не принимает такой большой лимит ответа, он уменьшен."),
+                         QStringLiteral("The server does not accept such a large answer limit, so it was reduced."));
+    }
+    return QString();
+}
+
 QString AiLlmClient::incompleteAnswerNote(const QString &reason)
 {
     if (reason.isEmpty()) return QString();
-    const bool en = AiHostRegistry::host()->activeLocaleLanguage().startsWith(QLatin1String("en"), Qt::CaseInsensitive);
-    auto text = [en](const char *ru, const char *english) { return QString::fromUtf8(en ? english : ru); };
+    auto text = [](const char *ru, const char *en) { return localized(QString::fromUtf8(ru), QString::fromUtf8(en)); };
     QString cause;
     if (reason == QLatin1String("max_tokens")) {
         cause = text("достигнут лимит длины ответа. Увеличьте лимит ответа в настройках модели или попросите продолжить",
@@ -2137,9 +2174,15 @@ int AiLlmClient::computeRetryDelayMs(int attemptIndex,
         baseMs = (idx < 3) ? k5xxDelays[idx] : 10000;
     }
 
+    if (retryAfterSec <= 0) {
+        // Gemini puts the wait into the body (RetryInfo): "retryDelay": "34s".
+        static const QRegularExpression delay(QStringLiteral("\"retryDelay\"\\s*:\\s*\"(\\d{1,5})(?:\\.\\d+)?s\""));
+        const QRegularExpressionMatch m = delay.match(QString::fromUtf8(body));
+        if (m.hasMatch()) retryAfterSec = m.captured(1).toInt() + 1;
+    }
     if (retryAfterSec > 0) {
-        const int hdrMs = qBound(1000, retryAfterSec * 1000, 30000);
-        return qBound(1000, qMax(baseMs, hdrMs), 30000);
+        // Limits per minute ask for up to a minute; an earlier retry is refused again.
+        return qMax(baseMs, qMin(retryAfterSec, 65) * 1000);
     }
     return baseMs;
 }
@@ -2960,6 +3003,130 @@ void AiLlmClient::fetchModels(const AiProviderProfile &profile)
     doFetch(QString());
 }
 
+bool AiLlmClient::readServerDetails(const QByteArray &raw, const QString &model, AiModelInfo &info)
+{
+    const QJsonObject root = QJsonDocument::fromJson(raw).object();
+    bool found = false;
+    auto window = [&](const QJsonValue &v) {
+        if (v.toInt(0) <= 0) return;
+        info.contextLength = v.toInt();
+        found = true;
+    };
+    auto listed = [&](const QJsonValue &names) {
+        for (const QJsonValue &n : names.toArray()) {
+            if (n.toString() == QLatin1String("vision")) info.supportsVision = true;
+        }
+    };
+    // Ollama POST /api/show: capabilities of the model. Its context_length is the limit of the model, not the loaded window.
+    if (root.value("capabilities").isArray()) {
+        const QJsonArray names = root.value("capabilities").toArray();
+        info.supportsVision = false;
+        listed(names);
+        info.nativeTools = names.contains(QJsonValue(QStringLiteral("tools"))) ? 1 : 0;
+        found = true;
+    }
+    // Ollama GET /api/ps: loaded models with the window in use.
+    for (const QJsonValue &v : root.value("models").toArray()) {
+        const QJsonObject o = v.toObject();
+        const QString name = o.value("name").toString();
+        if (name == model || name == model + QLatin1String(":latest") || o.value("model").toString() == model) window(o.value("context_length"));
+    }
+    // LM Studio GET /api/v0/models.
+    for (const QJsonValue &v : root.value("data").toArray()) {
+        const QJsonObject o = v.toObject();
+        if (o.value("id").toString() != model) continue;
+        const QString type = o.value("type").toString();
+        if (type == QLatin1String("vlm") || type == QLatin1String("llm")) {
+            info.supportsVision = type == QLatin1String("vlm");
+            found = true;
+        }
+        window(o.value("loaded_context_length"));
+        window(o.value("max_model_len")); // vLLM GET /v1/models
+    }
+    // llama.cpp GET /props.
+    window(root.value("default_generation_settings").toObject().value("n_ctx"));
+    if (root.value("modalities").toObject().contains("vision")) {
+        info.supportsVision = root.value("modalities").toObject().value("vision").toBool();
+        found = true;
+    }
+    return found;
+}
+
+QString AiLlmClient::capabilitySummary(const AiProviderProfile &profile)
+{
+    const AiModelCapabilities c = capabilities(profile);
+    const QString source = c.contextWindowSource == QLatin1String("user")
+        ? localized(QStringLiteral("задано в настройках"), QStringLiteral("set in the settings"))
+        : c.contextWindowSource == QLatin1String("server")
+            ? localized(QStringLiteral("сообщил сервер"), QStringLiteral("reported by the server"))
+            : c.contextWindowSource == QLatin1String("learned")
+                ? localized(QStringLiteral("по отказу сервера"), QStringLiteral("from a refusal of the server"))
+                : localized(QStringLiteral("оценка по названию"), QStringLiteral("guessed by the name"));
+    QString out = localized(QStringLiteral("Окно модели: %1 токенов (%2). Инструменты: %3. Изображения: %4."),
+                            QStringLiteral("Model window: %1 tokens (%2). Tools: %3. Images: %4."))
+                      .arg(c.contextWindowTokens)
+                      .arg(source,
+                           c.nativeTools ? localized(QStringLiteral("встроенные"), QStringLiteral("native"))
+                                         : localized(QStringLiteral("через текст запроса"), QStringLiteral("through the prompt text")),
+                           c.images ? localized(QStringLiteral("да"), QStringLiteral("yes"))
+                                    : localized(QStringLiteral("нет, используется текст и OCR"), QStringLiteral("no, text and OCR are used")));
+    if (c.contextWindowTokens < 16384) {
+        out += localized(QStringLiteral(" Для чертежей и документов нужно от 16384 токенов: увеличьте окно на сервере "
+                                        "(Ollama: OLLAMA_CONTEXT_LENGTH)."),
+                         QStringLiteral(" Drawings and documents need 16384 tokens or more: raise the window on the server "
+                                        "(Ollama: OLLAMA_CONTEXT_LENGTH)."));
+    }
+    return out;
+}
+
+void AiLlmClient::detectCapabilities(const AiProviderProfile &profile)
+{
+    abort();
+    AiModelInfo info;
+    info.id = profile.model.trimmed();
+    info.supportsVision = profile.supportsVision;
+    QString root = profile.baseUrl.trimmed();
+    for (const char *tail : {"/", "/chat/completions", "/", "/v1", "/"}) {
+        while (root.endsWith(QLatin1String(tail))) root.chop(int(qstrlen(tail)));
+    }
+    QList<QPair<QString, QByteArray>> requests; // url and body, GET when there is no body
+    const bool allowed = AiPrivacyShield::validateOutboundLlmSend(profile, QJsonArray(), QStringLiteral("fetch_models")).allowed;
+    if (allowed && !root.isEmpty() && !info.id.isEmpty()) {
+        if (profile.provider == AiProviderType::Ollama) {
+            requests.append({root + QStringLiteral("/api/show"),
+                             QJsonDocument(QJsonObject{{"model", info.id}}).toJson(QJsonDocument::Compact)});
+            requests.append({root + QStringLiteral("/api/ps"), QByteArray()});
+        } else if (profile.provider == AiProviderType::LmStudioOrVllm) {
+            requests.append({root + QStringLiteral("/api/v0/models"), QByteArray()});
+            requests.append({root + QStringLiteral("/props"), QByteArray()});
+            requests.append({root + QStringLiteral("/v1/models"), QByteArray()});
+        }
+    }
+    detectNext(profile, requests, info);
+}
+
+void AiLlmClient::detectNext(const AiProviderProfile &profile, QList<QPair<QString, QByteArray>> requests, AiModelInfo info)
+{
+    if (requests.isEmpty() || info.contextLength > 0) {
+        if (info.nativeTools == 0) learnAdjustment(learnedLimitsKey(profile), QStringLiteral("native_tools"));
+        emit capabilitiesDetected(info);
+        return;
+    }
+    const auto next = requests.takeFirst();
+    QList<QPair<QString, QString>> headers{{QStringLiteral("Accept"), QStringLiteral("application/json")}};
+    if (!next.second.isEmpty()) headers.append({QStringLiteral("Content-Type"), QStringLiteral("application/json")});
+    const QString token = profile.apiKey.trimmed();
+    if (!token.isEmpty()) {
+        headers.append({QStringLiteral("Authorization"),
+                        token.startsWith(QLatin1String("Bearer "), Qt::CaseInsensitive) ? token : QStringLiteral("Bearer ") + token});
+    }
+    sendHttpAsync(next.second.isEmpty() ? QStringLiteral("GET") : QStringLiteral("POST"), next.first, headers, next.second,
+                  profile.ignoreSslErrors, [this, profile, requests, info](const HttpResult &r) mutable {
+        if (r.transportOk && r.statusCode == 200) readServerDetails(r.body, info.id, info);
+        detectNext(profile, requests, info);
+    });
+}
+
 QList<AiModelInfo> AiLlmClient::parseModelsInfo(const QByteArray &raw, AiProviderType provider)
 {
     QList<AiModelInfo> out;
@@ -3018,11 +3185,14 @@ QList<AiModelInfo> AiLlmClient::parseModelsInfo(const QByteArray &raw, AiProvide
         if (ctxLen <= 0 && obj.value("top_provider").isObject()) {
             ctxLen = obj.value("top_provider").toObject().value("context_length").toInt(0);
         }
-        if (ctxLen <= 0) {
+        const bool guess = ctxLen <= 0;
+        if (guess) {
             ctxLen = guessModelContextWindow(id, provider);
         }
 
-        out.append(AiModelInfo{id, supportsVision, ctxLen});
+        AiModelInfo info{id, supportsVision, ctxLen};
+        info.contextIsGuess = guess;
+        out.append(info);
     }
 
     std::sort(out.begin(), out.end(), [](const AiModelInfo &a, const AiModelInfo &b) {

@@ -4,6 +4,7 @@
 #include "AiCliSubscriptionBackend.h"
 #include "AiAgentService.h"
 #include "AiLlmClient.h"
+#include "AiDomainGuide.h"
 #include "AiMessageDialect.h"
 #include "runtime/AiAgentRunner.h"
 #include "runtime/AiModelTransport.h"
@@ -492,6 +493,11 @@ private slots:
     void testIncompleteReasonOfFinishedStreams();
     void testInterruptedStreamKeepsTextButNotCutCalls();
     void testRunnerMarksIncompleteAnswer();
+    void testRunnerFitsRequestToWindow();
+    void testRunnerRecoversFromOverflow();
+    void testRunnerCorrectsUnofferedTextCall();
+    void testCompactionReadsTextOfImageMessages();
+    void testLocalServerIsAskedForRealWindow();
     void testTextToolCallsOnlyWhenMeant_data();
     void testTextToolCallsOnlyWhenMeant();
     void testServerWithoutToolSupportUsesText();
@@ -1442,6 +1448,216 @@ void tst_AiLlmTransport::testRunnerMarksIncompleteAnswer()
     QVERIFY(runner.finalAnswer().contains(AiLlmClient::incompleteAnswerNote(QStringLiteral("content_filter"))));
     // The note is for the reader; the model must not see it as its own words.
     QCOMPARE(runner.messages().last().toObject()["content"].toString(), QStringLiteral("Начало отчёта"));
+}
+
+// Answers from a function and keeps what the runner has sent.
+class ScriptedTransport final : public IAiModelTransport
+{
+public:
+    explicit ScriptedTransport(std::function<AiLlmResponse(int)> answer) : mAnswer(std::move(answer)) {}
+    bool isOffline() const override { return true; }
+    void sendRequest(const AiModelRequest &req, StreamTextFn, FinishedFn onFinished) override
+    {
+        requests.append(req);
+        onFinished(QStringLiteral("r%1").arg(requests.size()), mAnswer(int(requests.size()) - 1));
+    }
+    void cancel() override {}
+    QList<AiModelRequest> requests;
+
+private:
+    std::function<AiLlmResponse(int)> mAnswer;
+};
+
+static AiLlmResponse textAnswer(const QString &text)
+{
+    AiLlmResponse r;
+    r.ok = true;
+    r.content = text;
+    r.rawAssistantMessage = QJsonObject{{"role", "assistant"}, {"content", text}};
+    return r;
+}
+
+static AiLlmResponse failedAnswer(const QString &error)
+{
+    AiLlmResponse r;
+    r.error = error;
+    return r;
+}
+
+struct RunnerCase {
+    std::shared_ptr<ScriptedTransport> transport;
+    AiAgentService service;
+    std::unique_ptr<AiAgentRunner> runner;
+    QStringList notices;
+
+    RunnerCase(int window, std::function<AiLlmResponse(int)> answer, const char *model, const QJsonArray &history = {},
+               const QString &prompt = QString())
+        : transport(std::make_shared<ScriptedTransport>(std::move(answer)))
+    {
+        AiAgentRunnerConfig cfg;
+        cfg.profile = makeProfile(AiProviderType::LmStudioOrVllm, QStringLiteral("http://127.0.0.1:1/v1"), QString::fromLatin1(model));
+        cfg.profile.contextWindowTokens = window;
+        cfg.contextWindowTokens = window;
+        cfg.toolScope = AiToolScope::All;
+        AiSystemPromptOptions opts;
+        opts.supportsVision = cfg.profile.supportsVision;
+        cfg.systemPrompt = prompt.isEmpty() ? AiDomainGuide::assembleSystemPrompt(opts) : prompt;
+        cfg.initialMessages = history;
+        AiAgentRunnerDeps deps;
+        deps.toolService = &service;
+        deps.transport = transport;
+        runner = std::make_unique<AiAgentRunner>(AiRunContext::create(QStringLiteral("interactive_chat"),
+                                                                      AiToolExecutionContext::makeTrustedProgrammatic()), cfg, deps);
+        runner->addObserver(transport, [this](const AiAgentEvent &ev) {
+            if (ev.kind == QLatin1String("model_capability_notice")) notices.append(ev.payload.value("id").toString());
+        });
+        runner->start(runner->stateVersion(), QStringLiteral("Проверь план первого этажа"));
+    }
+    static int bytes(const AiModelRequest &r)
+    {
+        return int(QJsonDocument(r.messages).toJson(QJsonDocument::Compact).size() + QJsonDocument(r.tools).toJson(QJsonDocument::Compact).size());
+    }
+};
+
+void tst_AiLlmTransport::testRunnerFitsRequestToWindow()
+{
+    const auto done = [](int) { return textAnswer(QStringLiteral("Готово")); };
+    RunnerCase large(200000, done, "fit-large");
+    QCOMPARE(large.runner->state(), AiAgentRunState::Completed);
+    QVERIFY(large.notices.isEmpty());
+
+    RunnerCase tight(16384, done, "fit-small");
+    QCOMPARE(tight.runner->state(), AiAgentRunState::Completed);
+    QCOMPARE(tight.transport->requests.size(), 1);
+    const AiModelRequest sent = tight.transport->requests.first();
+    QVERIFY(tight.notices.contains(QStringLiteral("economy_form")));
+    QVERIFY(!sent.tools.isEmpty());
+    QVERIFY(sent.tools.size() < large.transport->requests.first().tools.size());
+    // Cyrillic text takes at least two bytes a letter and about three bytes a token, schemas about four.
+    QVERIFY2(RunnerCase::bytes(sent) / 3 < 16384, qPrintable(QString::number(RunnerCase::bytes(sent))));
+    // Only the request is shortened: the history keeps the full instructions for a model with a larger window.
+    QVERIFY(sent.messages.first().toObject()["content"].toString().size()
+            < tight.runner->messages().first().toObject()["content"].toString().size());
+    QCOMPARE(sent.messages.last().toObject()["content"].toString(), QStringLiteral("Проверь план первого этажа"));
+
+    // A prompt written by the user is never replaced.
+    const QString own = QStringLiteral("Отвечай только по ГОСТ.");
+    RunnerCase custom(16384, done, "fit-custom", {}, own);
+    QVERIFY(custom.transport->requests.first().messages.first().toObject()["content"].toString().startsWith(own));
+
+    // Nothing useful fits: say what is needed and send nothing.
+    RunnerCase tiny(2048, done, "fit-tiny");
+    QCOMPARE(tiny.runner->state(), AiAgentRunState::Failed);
+    QVERIFY(tiny.transport->requests.isEmpty());
+    QVERIFY2(tiny.runner->lastError().contains(QStringLiteral("2048")), qPrintable(tiny.runner->lastError()));
+}
+
+void tst_AiLlmTransport::testRunnerRecoversFromOverflow()
+{
+    const QString overflow = QStringLiteral("HTTP 400: Your input exceeds the context window of this model.");
+    QJsonArray history;
+    for (int i = 0; i < 14; ++i) {
+        const QString id = QStringLiteral("call_%1").arg(i);
+        history.append(QJsonObject{{"role", "assistant"}, {"content", ""}, {"tool_calls", QJsonArray{toolCall(id, "inspect_dwg", "{}")}}});
+        history.append(toolMsg(id, QString(6000, QLatin1Char('x')) + QString::number(i)));
+    }
+    RunnerCase once(64000, [&](int n) { return n == 0 ? failedAnswer(overflow) : textAnswer(QStringLiteral("Готово")); },
+                    "overflow-once", history, QStringLiteral("Инструкция"));
+    QVERIFY2(once.runner->state() == AiAgentRunState::Completed, qPrintable(once.runner->lastError()));
+    QCOMPARE(once.transport->requests.size(), 2);
+    QVERIFY(RunnerCase::bytes(once.transport->requests.at(1)) < RunnerCase::bytes(once.transport->requests.at(0)));
+    QVERIFY(compact(QJsonObject{{"m", once.transport->requests.at(1).messages}}).contains("Проверь план первого этажа"));
+    QVERIFY(once.notices.contains(QStringLiteral("context_overflow")));
+
+    // A server that always refuses ends in an error, not in an endless loop.
+    RunnerCase always(64000, [&](int) { return failedAnswer(overflow); }, "overflow-always", history, QStringLiteral("Инструкция"));
+    QCOMPARE(always.runner->state(), AiAgentRunState::Failed);
+    QVERIFY(always.transport->requests.size() <= 4);
+    // Another error is not repeated.
+    RunnerCase other(64000, [&](int) { return failedAnswer(QStringLiteral("HTTP 401: bad key")); }, "overflow-other", history);
+    QCOMPARE(other.transport->requests.size(), 1);
+}
+
+void tst_AiLlmTransport::testRunnerCorrectsUnofferedTextCall()
+{
+    const auto unoffered = [] {
+        AiLlmResponse r = textAnswer(QStringLiteral("<tool_call>{\"name\":\"erase_disk\",\"arguments\":{}}</tool_call>"));
+        r.unofferedToolCall = QStringLiteral("erase_disk");
+        return r;
+    };
+    RunnerCase once(200000, [&](int n) { return n == 0 ? unoffered() : textAnswer(QStringLiteral("Готово")); }, "unoffered-once");
+    QCOMPARE(once.runner->state(), AiAgentRunState::Completed);
+    QCOMPARE(once.runner->finalAnswer(), QStringLiteral("Готово"));
+    QVERIFY(once.transport->requests.at(1).messages.last().toObject()["content"].toString().contains(QStringLiteral("erase_disk")));
+    QVERIFY(once.runner->toolTrace().isEmpty());
+
+    RunnerCase always(200000, [&](int) { return unoffered(); }, "unoffered-always");
+    QCOMPARE(always.transport->requests.size(), 2);
+}
+
+void tst_AiLlmTransport::testCompactionReadsTextOfImageMessages()
+{
+    const QJsonObject image = imagePart(QStringLiteral("data:image/png;base64,AAAA"));
+    const QJsonObject text{{"type", "text"}, {"text", QStringLiteral("Исправь размер на листе 3")}};
+    const QJsonObject preview{{"type", "text"}, {"text", QStringLiteral("Превью листа 1")}};
+    QJsonObject previewTurn = userMsg(QJsonArray{preview, image});
+    previewTurn.insert("_aicore_vision_turn", true);
+    const QJsonArray history{QJsonObject{{"role", "system"}, {"content", "S"}}, userMsg(QStringLiteral("Проверь план")),
+                             userMsg(QJsonArray{text, image}),
+                             QJsonObject{{"role", "assistant"}, {"content", ""}, {"tool_calls", QJsonArray{toolCall("c1", "inspect_dwg", "{}")}}},
+                             toolMsg("c1", "{}"), previewTurn};
+    AiWorkingContextDigest digest;
+    AiContextBudgetManager::updateDigestFromMessages(history, digest);
+    QCOMPARE(digest.latestUserCorrection, QStringLiteral("Исправь размер на листе 3"));
+
+    // The system message is part of the history and is sent once.
+    const QString system(8000, QLatin1Char('s'));
+    const QJsonArray withSystem{QJsonObject{{"role", "system"}, {"content", system}}, userMsg("q")};
+    const int once = AiContextBudgetManager::measureBudget(system, {}, {userMsg("q")}, 32000).totalTokens;
+    QCOMPARE(AiContextBudgetManager::measureBudget(system, {}, withSystem, 32000).totalTokens, once);
+}
+
+void tst_AiLlmTransport::testLocalServerIsAskedForRealWindow()
+{
+    // Reply shapes: docs.ollama.com/api, lmstudio.ai/docs REST API v0, llama.cpp tools/server README.
+    AiModelInfo info;
+    QVERIFY(AiLlmClient::readServerDetails(R"({"data":[{"id":"other","type":"vlm","loaded_context_length":99},
+        {"id":"m","type":"llm","max_context_length":131072,"loaded_context_length":8192}]})", "m", info));
+    QCOMPARE(info.contextLength, 8192);
+    QVERIFY(!info.supportsVision);
+    info = AiModelInfo();
+    QVERIFY(AiLlmClient::readServerDetails(R"({"default_generation_settings":{"n_ctx":16384},"modalities":{"vision":true}})", "m", info));
+    QCOMPARE(info.contextLength, 16384);
+    QVERIFY(info.supportsVision);
+    info = AiModelInfo();
+    QVERIFY(!AiLlmClient::readServerDetails("{\"error\":\"not found\"}", "m", info));
+
+    LoopbackProvider ollama({Reply{200, "application/json", {R"({"capabilities":["completion"],"model_info":{"gemma2.context_length":8192}})"}},
+                             Reply{200, "application/json", {R"({"models":[{"name":"gemma2:latest","context_length":4096}]})"}},
+                             Reply{200, "application/json", {R"({"data":[{"id":"gemma2"}]})"}}});
+    AiProviderProfile p = makeProfile(AiProviderType::Ollama, ollama.url(), QStringLiteral("gemma2"));
+    AiLlmClient client;
+    QSignalSpy detected(&client, &AiLlmClient::capabilitiesDetected);
+    client.detectCapabilities(p);
+    QTRY_COMPARE_WITH_TIMEOUT(detected.count(), 1, 5000);
+    info = detected.first().first().value<AiModelInfo>();
+    QCOMPARE(info.contextLength, 4096); // the loaded window, not the limit of the model
+    QCOMPARE(info.nativeTools, 0);
+    QVERIFY(!AiLlmClient::capabilities(p).nativeTools);
+    p.discoveredContextWindowTokens = info.contextLength;
+    QVERIFY(AiLlmClient::capabilitySummary(p).contains(QStringLiteral("4096")));
+
+    // A list without a window must not turn a guess into a fact.
+    QSignalSpy fetched(&client, &AiLlmClient::modelsFetched);
+    client.fetchModels(p);
+    QTRY_COMPARE_WITH_TIMEOUT(fetched.count(), 1, 5000);
+    const auto models = fetched.first().at(1).value<QList<AiModelInfo>>();
+    QCOMPARE(models.size(), 1);
+    QVERIFY(models.first().contextIsGuess);
+
+    QCOMPARE(AiLlmClient::computeRetryDelayMs(0, 429, 60, {}), 60000);
+    QCOMPARE(AiLlmClient::computeRetryDelayMs(0, 429, 0, R"({"details":[{"retryDelay":"34.07s"}]})"), 35000);
+    QCOMPARE(AiLlmClient::computeRetryDelayMs(0, 429, 3600, {}), 65000);
 }
 
 void tst_AiLlmTransport::testTextToolCallsOnlyWhenMeant_data()

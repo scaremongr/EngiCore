@@ -1,5 +1,8 @@
 #include "AiAgentRunner.h"
 #include "AiContextCompactor.h"
+#include "AiDomainGuide.h"
+#include "AiHostBridge.h"
+#include "AiMessageDialect.h"
 #include "AiToolAccessPolicy.h"
 #include "artifacts/AiWorkspaceOverlay.h"
 #include "runtime/AiRunCheckpointStore.h"
@@ -283,16 +286,16 @@ bool AiAgentRunner::refreshAndValidatePolicy(const QString &stageLabel, const QS
     return true;
 }
 
-QJsonArray AiAgentRunner::resolveToolsForRequest() const
+QJsonArray AiAgentRunner::resolveToolsForRequest(bool compactTools, AiToolScope scope) const
 {
     if (mCatalog) {
-        return mCatalog->openAiDefinitions(mConfig.compactTools, mConfig.toolScope, mActiveGroups);
+        return mCatalog->openAiDefinitions(compactTools, scope, mActiveGroups);
     }
     if (!mDeps.toolService) return {};
-    if (mConfig.toolScope == AiToolScope::Auto) {
-        return mDeps.toolService->openAiToolDefinitionsForGroups(mConfig.compactTools, mActiveGroups);
+    if (scope == AiToolScope::Auto) {
+        return mDeps.toolService->openAiToolDefinitionsForGroups(compactTools, mActiveGroups);
     }
-    return mDeps.toolService->openAiToolDefinitions(mConfig.compactTools, AiToolScope::All);
+    return mDeps.toolService->openAiToolDefinitions(compactTools, AiToolScope::All);
 }
 
 AiAgentCommandResult AiAgentRunner::start(quint64 expectedStateVersion, const QString &userPrompt)
@@ -704,6 +707,170 @@ AiSpecialistProposal AiAgentRunner::delegateToSpecialist(const AiSpecialistTaskR
     return prop;
 }
 
+int AiAgentRunner::effectiveWindow() const
+{
+    const AiModelCapabilities known = AiLlmClient::capabilities(mConfig.profile);
+    const int window = qMax(1024, mConfig.contextWindowTokens);
+    return known.contextWindowSource == QLatin1String("learned") ? qMin(window, known.contextWindowTokens) : window;
+}
+
+int AiAgentRunner::calibrated(int estimatedTokens) const
+{
+    return qRound(estimatedTokens * mTokenCalibration);
+}
+
+void AiAgentRunner::notifyCapability(const QString &id, const QString &text, const QString &stepId)
+{
+    if (text.isEmpty() || mCapabilityNotices.contains(id)) return;
+    mCapabilityNotices.insert(id);
+    emitEvent(QStringLiteral("model_capability_notice"), stepId,
+              QJsonObject{{QStringLiteral("id"), id}, {QStringLiteral("text"), text}});
+}
+
+bool AiAgentRunner::compactHistory(const QString &stepId, int keepTail, bool force, int toolTokens)
+{
+    const int utilBefore = mLastMeasuredBudget.utilizationPercent;
+    const AiContextCompactionResult comp = AiContextBudgetManager::compactPreservingWorkingState(
+        mMessages, mWorkingDigest, qRound(effectiveWindow() / mTokenCalibration), toolTokens, keepTail, force);
+    if (!comp.compacted || comp.tokensAfter >= comp.tokensBefore) return false;
+    ++mCompactionCount;
+    mMessages = comp.messages;
+    mWorkingDigest = comp.digest;
+    emitEvent(QStringLiteral("context_compacted"), stepId, QJsonObject{
+        {QStringLiteral("tokens_before"), comp.tokensBefore},
+        {QStringLiteral("tokens_after"), comp.tokensAfter},
+        {QStringLiteral("utilization_before"), utilBefore},
+        {QStringLiteral("utilization_after"), static_cast<int>(calibrated(comp.tokensAfter) * 100LL / effectiveWindow())},
+        {QStringLiteral("removed_messages"), comp.removedMessages},
+        {QStringLiteral("balanced_pairs"), comp.balancedToolPairsVerified},
+        {QStringLiteral("compaction_count"), mCompactionCount}
+    });
+    return true;
+}
+
+AiAgentRunner::FittedRequest AiAgentRunner::fitRequestToWindow(const QString &stepId, bool withoutTools)
+{
+    const int window = effectiveWindow();
+    const int answerReserve = qBound(512, window / 8, 4096);
+    if (mEconomyPrompt.isNull()) {
+        // Only the standard prompt has a short form; a prompt written by the user stays as it is.
+        mEconomyPrompt = QStringLiteral("");
+        AiSystemPromptOptions opts;
+        opts.supportsVision = mConfig.profile.supportsVision;
+        opts.dynamicToolGroups = mConfig.toolScope == AiToolScope::Auto;
+        opts.activeToolGroups = mConfig.initialActiveGroups;
+        if (!mConfig.systemPrompt.isEmpty() && AiDomainGuide::assembleSystemPrompt(opts) == mConfig.systemPrompt) {
+            opts.compact = true;
+            mEconomyPrompt = AiDomainGuide::assembleSystemPrompt(opts);
+        }
+    }
+
+    auto toolsOf = [&](int form) -> QJsonArray {
+        if (withoutTools) return {};
+        const bool compactTools = mConfig.compactTools || form > 0;
+        if (form < 2 || mConfig.toolScope == AiToolScope::Auto) return resolveToolsForRequest(compactTools, mConfig.toolScope);
+        return resolveToolsForRequest(true, AiToolScope::Auto);
+    };
+    auto messagesOf = [&](int form) {
+        QJsonArray messages = mMessages;
+        QJsonObject system = messages.isEmpty() ? QJsonObject() : messages.first().toObject();
+        const QString text = system.value(QStringLiteral("content")).toString();
+        if (form > 0 && !mEconomyPrompt.isEmpty() && text.startsWith(mConfig.systemPrompt)) {
+            system.insert(QStringLiteral("content"), mEconomyPrompt + text.mid(mConfig.systemPrompt.size()));
+            messages[0] = system;
+        }
+        return messages;
+    };
+    auto measure = [&](const QJsonArray &tools, const QJsonArray &messages) {
+        AiMeasuredContextBudget b = AiContextBudgetManager::measureBudget(mConfig.systemPrompt, tools, messages, window);
+        mLastEstimatedTokens = b.totalTokens;
+        b.totalTokens = calibrated(b.totalTokens);
+        b.utilizationPercent = static_cast<int>(qMin<qint64>(999, b.totalTokens * 100LL / window));
+        return b;
+    };
+
+    FittedRequest out;
+    int fixedTokens = 0;
+    for (;; ++mRequestForm) {
+        out.tools = toolsOf(mRequestForm);
+        out.messages = messagesOf(mRequestForm);
+        mLastMeasuredBudget = measure(out.tools, out.messages);
+        fixedTokens = calibrated(mLastMeasuredBudget.systemPromptTokens + mLastMeasuredBudget.toolSchemasTokens);
+        // The conversation, tool results and the answer need the other half.
+        if (mRequestForm >= 2 || fixedTokens <= window / 2) break;
+    }
+    if (mRequestForm > 0) {
+        notifyCapability(QStringLiteral("economy_form"),
+                         AiLlmClient::localized(
+                             QStringLiteral("Окно модели %1 токенов: инструкции и описания инструментов отправляются в кратком виде.").arg(window),
+                             QStringLiteral("The model window is %1 tokens: instructions and tool descriptions are sent in a short form.").arg(window)),
+                         stepId);
+    }
+
+    AiContextBudgetManager::updateDigestFromMessages(mMessages, mWorkingDigest);
+    emitEvent(QStringLiteral("context_budget_updated"), stepId, mLastMeasuredBudget.toJson());
+    if (mConfig.autoCompactContext) {
+        const int limit = window - answerReserve;
+        for (int keepTail : {6, 4, 2}) {
+            const bool tooLong = mLastMeasuredBudget.totalTokens > limit;
+            if (!(keepTail == 6 ? tooLong || mLastMeasuredBudget.exceedsPercent(82) : tooLong)) break;
+            const AiPruneStats pruned = keepTail < 6
+                ? AiContextCompactor::pruneOversizedToolResults(mMessages, 0, window / 4, window / 8, window / 12)
+                : AiPruneStats();
+            const bool compacted = compactHistory(stepId, keepTail, false, mLastMeasuredBudget.toolSchemasTokens);
+            if (!compacted && !pruned.changed) continue;
+            out.messages = messagesOf(mRequestForm);
+            mLastMeasuredBudget = measure(out.tools, out.messages);
+            emitEvent(QStringLiteral("context_budget_updated"), stepId, mLastMeasuredBudget.toJson());
+        }
+    }
+
+    // The task itself cannot be shortened, so an honest refusal is better than a request the server cuts silently.
+    const int needed = mLastMeasuredBudget.totalTokens + 512;
+    if (needed > window) {
+        const bool guess = AiLlmClient::capabilities(mConfig.profile).contextWindowSource == QLatin1String("guess");
+        const QString ru = QStringLiteral("Запрос занимает около %1 токенов, а окно модели %2 — %3.");
+        const QString en = QStringLiteral("The request takes about %1 tokens, but the window of the model %2 is %3.");
+        QString text = AiLlmClient::localized(ru, en).arg(needed).arg(mConfig.profile.model).arg(window);
+        if (guess) {
+            // The size was not reported by the server, so the request goes out with a warning.
+            text += AiLlmClient::localized(
+                QStringLiteral(" Размер окна определён по названию. Если сервер локальный, увеличьте окно на сервере "
+                               "(Ollama: OLLAMA_CONTEXT_LENGTH) и укажите его в настройках модели, иначе начало запроса может быть отброшено."),
+                QStringLiteral(" The size was guessed by the name. For a local server raise the window on the server "
+                               "(Ollama: OLLAMA_CONTEXT_LENGTH) and enter it in the model settings, otherwise the beginning of the request may be dropped."));
+            notifyCapability(QStringLiteral("window_guess"), text, stepId);
+        } else {
+            out.refusal = text + AiLlmClient::localized(
+                QStringLiteral(" Нужно окно не меньше %1 токенов (рекомендуется от 16384): увеличьте его на сервере и в настройках "
+                               "модели, сократите запрос или выберите другую модель."),
+                QStringLiteral(" At least %1 tokens are needed (16384 or more is recommended): raise the window on the server and in the "
+                               "model settings, shorten the request or choose another model.")).arg(qMax(8192, needed));
+        }
+    }
+    return out;
+}
+
+bool AiAgentRunner::recoverFromContextOverflow(const AiLlmResponse &resp, const QString &stepId)
+{
+    if (mOverflowRecoveries >= 3 || !AiContextCompactor::isContextOverflowError(resp.error)) return false;
+    if (!mConfig.autoCompactContext && mRequestForm >= 2) return false;
+    ++mOverflowRecoveries;
+    const int window = effectiveWindow();
+    const int sent = calibrated(mLastEstimatedTokens);
+    if (sent < window && sent > 0) {
+        // The server counts more tokens than the estimate, or its real window is smaller than known.
+        mTokenCalibration *= qMax(1.3, 1.1 * window / sent);
+    }
+    mDecisions.append(QStringLiteral("context_overflow_recovery:%1").arg(mOverflowRecoveries));
+    notifyCapability(QStringLiteral("context_overflow"),
+                     AiLlmClient::localized(
+                         QStringLiteral("Запрос не поместился в окно модели (%1 токенов). История сжата, запрос повторяется.").arg(window),
+                         QStringLiteral("The request did not fit into the model window (%1 tokens). The history is compacted and the request is repeated.").arg(window)),
+                     stepId);
+    return true;
+}
+
 void AiAgentRunner::pumpLoop()
 {
     if (mInPumpLoop) {
@@ -753,33 +920,18 @@ void AiAgentRunner::pumpLoop()
         transitionTo(AiAgentRunState::RequestingModel, QStringLiteral("state_changed"), stepId,
                      QJsonObject{{QStringLiteral("turn"), mStepCount}});
 
-        const QJsonArray toolsForReq = sendToolFreeWrapup ? QJsonArray{} : resolveToolsForRequest();
+        const FittedRequest fitted = fitRequestToWindow(stepId, sendToolFreeWrapup);
+        if (!fitted.refusal.isEmpty()) {
+            mLastError = fitted.refusal;
+            mDecisions.append(QStringLiteral("context_window_too_small"));
+            transitionTo(AiAgentRunState::Failed, QStringLiteral("failed"), stepId,
+                         QJsonObject{{QStringLiteral("error"), mLastError}, {QStringLiteral("error_code"), QStringLiteral("context_window_too_small")}});
+            return;
+        }
+        const QJsonArray toolsForReq = fitted.tools;
         const int toolsBytes = static_cast<int>(QJsonDocument(toolsForReq).toJson(QJsonDocument::Compact).size());
-        AiContextBudgetManager::updateDigestFromMessages(mMessages, mWorkingDigest);
-        mLastMeasuredBudget = AiContextBudgetManager::measureBudget(
-            mConfig.systemPrompt, toolsForReq, mMessages, mConfig.contextWindowTokens);
-        emitEvent(QStringLiteral("context_budget_updated"), stepId, mLastMeasuredBudget.toJson());
-        if (mConfig.autoCompactContext && mLastMeasuredBudget.exceedsPercent(82)) {
-            const int utilBefore = mLastMeasuredBudget.utilizationPercent;
-            const AiContextCompactionResult comp = AiContextBudgetManager::compactPreservingWorkingState(
-                mMessages, mWorkingDigest, mConfig.contextWindowTokens, mLastMeasuredBudget.toolSchemasTokens, 6, false);
-            if (comp.compacted) {
-                ++mCompactionCount;
-                mMessages = comp.messages;
-                mWorkingDigest = comp.digest;
-                mLastMeasuredBudget = AiContextBudgetManager::measureBudget(
-                    mConfig.systemPrompt, toolsForReq, mMessages, mConfig.contextWindowTokens);
-                emitEvent(QStringLiteral("context_compacted"), stepId, QJsonObject{
-                    {QStringLiteral("tokens_before"), comp.tokensBefore},
-                    {QStringLiteral("tokens_after"), comp.tokensAfter},
-                    {QStringLiteral("utilization_before"), utilBefore},
-                    {QStringLiteral("utilization_after"), mLastMeasuredBudget.utilizationPercent},
-                    {QStringLiteral("removed_messages"), comp.removedMessages},
-                    {QStringLiteral("balanced_pairs"), comp.balancedToolPairsVerified},
-                    {QStringLiteral("compaction_count"), mCompactionCount}
-                });
-                emitEvent(QStringLiteral("context_budget_updated"), stepId, mLastMeasuredBudget.toJson());
-            }
+        if (AiMessageDialect::hasImages(fitted.messages) && !AiLlmClient::capabilities(mConfig.profile).images) {
+            notifyCapability(QStringLiteral("images"), AiLlmClient::capabilityNotice(QStringLiteral("images")), stepId);
         }
 
         // Reset per-request CoT watchdog state
@@ -791,7 +943,7 @@ void AiAgentRunner::pumpLoop()
         AiModelRequest req;
         req.requestId = QStringLiteral("%1_s%2_r%3").arg(mRunCtx.runId).arg(mStepCount).arg(++mRequestSequence);
         req.profile = mConfig.profile;
-        req.messages = mMessages;
+        req.messages = fitted.messages;
         req.tools = toolsForReq;
         req.options.reasoningEffort = mHasForcedReasoningEffort ? mForcedReasoningEffort : mConfig.reasoningEffort;
         req.options.enableStreaming = mConfig.enableStreaming;
@@ -961,6 +1113,10 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
                          QJsonObject{{QStringLiteral("error"), mLastError}});
             return;
         }
+        if (!mRunCtx.isCancelled() && recoverFromContextOverflow(resp, stepId)) {
+            pumpLoop();
+            return;
+        }
         mLastError = resp.error.isEmpty() ? QStringLiteral("Сбой ответа модели.") : resp.error;
         const bool cancelledNow = mRunCtx.isCancelled();
         mDecisions.append(cancelledNow ? QStringLiteral("cancelled_on_model_error") : QStringLiteral("model_error"));
@@ -974,6 +1130,27 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
     mAwaitingVerificationCorrectiveTurn = false;
     mAwaitingMalformedJsonRepair = false;
     mExecutionBudget.recordModelUsage(resp.usage.promptTokens, resp.usage.completionTokens, resp.usage.costUsd);
+    if (resp.usage.promptTokens > 1000 && mLastEstimatedTokens > 1000) {
+        const double ratio = double(resp.usage.promptTokens) / mLastEstimatedTokens;
+        if (ratio > 0.4 && ratio < 2.5) mTokenCalibration = ratio;
+    }
+    for (const QString &id : resp.transport.adaptedParameters) {
+        notifyCapability(id, AiLlmClient::capabilityNotice(id), stepId);
+    }
+    if (!resp.unofferedToolCall.isEmpty() && resp.toolCalls.isEmpty() && mUnofferedCallCorrections < 1) {
+        // The text of the answer is a call the model may not make; showing it as a result would be wrong.
+        ++mUnofferedCallCorrections;
+        mDecisions.append(QStringLiteral("unoffered_text_call:%1").arg(resp.unofferedToolCall));
+        mMessages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), resp.content}});
+        mMessages.append(QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("user")},
+            {QStringLiteral("content"), QStringLiteral("Инструмента «%1» в списке нет, вызов не выполнен. Вызови инструмент из списка "
+                                                       "или дай итоговый ответ текстом.").arg(resp.unofferedToolCall)}});
+        ++mStepCount;
+        transitionTo(AiAgentRunState::Checking, QStringLiteral("state_changed"), stepId);
+        pumpLoop();
+        return;
+    }
 
     bool hasParseFailedTool = false;
     QString firstParseFailedName;
@@ -1198,7 +1375,9 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
             return;
         }
         mLastMeasuredBudget = AiContextBudgetManager::measureBudget(
-            mConfig.systemPrompt, resolveToolsForRequest(), mMessages, mConfig.contextWindowTokens);
+            mConfig.systemPrompt, resolveToolsForRequest(mConfig.compactTools || mRequestForm > 0,
+                                                         mRequestForm > 1 ? AiToolScope::Auto : mConfig.toolScope),
+            mMessages, effectiveWindow());
         emitEvent(QStringLiteral("context_budget_updated"), stepId, mLastMeasuredBudget.toJson());
         mFinalAnswer = resp.content;
         const QString incompleteNote = AiLlmClient::incompleteAnswerNote(resp.incompleteReason);
@@ -1768,10 +1947,12 @@ void AiAgentRunner::finishExecutedToolRecord(const AiToolCall &tc,
     toolPayloadForLlm.insert(QStringLiteral("_untrusted_tool_data"), true);
     QString serializedStr = QString::fromUtf8(QJsonDocument(toolPayloadForLlm).toJson(QJsonDocument::Compact));
     // QUOTA03: compact verbose CAD/twin tool results for history; direct tool payloads stay full.
-    serializedStr = AiContextCompactor::compactToolResultForHistory(tc.name, serializedStr, 32000);
-    if (serializedStr.size() > 48000) {
+    // One result may take about a sixth of the window; the full text stays in the spill file.
+    const int resultChars = qBound(2000, effectiveWindow() / 2, 32000);
+    serializedStr = AiContextCompactor::compactToolResultForHistory(tc.name, serializedStr, resultChars);
+    if (serializedStr.size() > resultChars * 3 / 2) {
         const AiToolSpillResult sp = AiContextCompactor::spillOversizedToolResult(
-            tc.name, serializedStr, 44000, ensureSessionSpillDir(), tc.id);
+            tc.name, serializedStr, resultChars * 11 / 8, ensureSessionSpillDir(), tc.id);
         if (!sp.spillId.isEmpty() && !mWorkingDigest.factsLedger.spillIds.contains(sp.spillId)) {
             mWorkingDigest.factsLedger.spillIds.append(sp.spillId);
         }

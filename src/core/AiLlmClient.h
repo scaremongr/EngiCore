@@ -65,6 +65,8 @@ struct AiModelInfo {
     QString id;
     bool supportsVision = false;
     int contextLength = 0; // tokens, 0 = unknown
+    bool contextIsGuess = false; // taken from the name, the server has not reported it
+    int nativeTools = -1;        // 1 yes, 0 no, -1 not reported
 };
 
 struct AiToolCall {
@@ -242,6 +244,13 @@ public:
 
     void testConnection(const AiProviderProfile &profile);
     void fetchModels(const AiProviderProfile &profile);
+    /// Asks a local server (Ollama, LM Studio, llama.cpp, vLLM) about the loaded model: real window, images, tools.
+    /// Other providers are described by what is already known. Ends with capabilitiesDetected().
+    void detectCapabilities(const AiProviderProfile &profile);
+    /// Adds what one server reply says about the model to info. False when it says nothing.
+    static bool readServerDetails(const QByteArray &raw, const QString &model, AiModelInfo &info);
+    /// What is known about the model, for the user.
+    static QString capabilitySummary(const AiProviderProfile &profile);
     void abort();
     bool isBusy() const;
 
@@ -265,6 +274,10 @@ public:
                                   bool lastCallIncomplete = false);
     /// Maps the provider's finish/stop reason to AiLlmResponse::incompleteReason.
     static QString incompleteReasonFromFinish(const QString &finishReason);
+    /// Chooses the text by the interface language of the host.
+    static QString localized(const QString &russian, const QString &english);
+    /// What the user should know about an adjustment (see AiModelCapabilities::adjustments); empty for technical ones.
+    static QString capabilityNotice(const QString &adjustmentId);
     /// Text for the user about an answer with this incompleteReason, in the interface language.
     static QString incompleteAnswerNote(const QString &incompleteReason);
     static AiLlmResponse parseOpenAiResponse(const QByteArray &raw);
@@ -282,6 +295,8 @@ signals:
     void chatFinished(const AiLlmResponse &response);
     void testFinished(bool ok, const QString &message);
     void modelsFetched(bool ok, const QList<AiModelInfo> &models, const QString &error);
+    /// contextLength is 0 and nativeTools -1 when the server has not reported them.
+    void capabilitiesDetected(const AiModelInfo &info);
 
 private:
     struct HttpResult {
@@ -303,6 +318,7 @@ private:
     struct ChatRun;
     struct StreamProgress;
 
+    void detectNext(const AiProviderProfile &profile, QList<QPair<QString, QByteArray>> requests, AiModelInfo info);
     void sendHttpAsync(const QString &method,
                        const QString &url,
                        const QList<QPair<QString, QString>> &headers,

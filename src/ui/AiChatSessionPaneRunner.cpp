@@ -1684,6 +1684,8 @@ void AiChatSessionPane::sendChatCompletionRequest()
                         .arg(beforeTok)
                         .arg(afterTok)
                         .arg(removedMsgs));
+            } else if (ev.kind == QLatin1String("model_capability_notice")) {
+                selfGuard->appendSystemNote(QStringLiteral("ℹ️ ") + ev.payload.value(QStringLiteral("text")).toString().toHtmlEscaped());
             } else if (ev.kind == QLatin1String("plan_updated")) {
                 if (selfGuard->mAgentTelemetryBar) {
                     selfGuard->mAgentTelemetryBar->updateDependencyPlan(ev.payload);
@@ -4315,7 +4317,8 @@ void AiChatSessionPane::updateIdleStatusLabel()
             .arg(mSessionPromptTokens)
             .arg(mSessionCachedTokens)
             .arg(mSessionCompletionTokens)
-            .arg(mHasCostInfo ? tr("\n• Стоимость: $%1").arg(mSessionCostUsd, 0, 'f', 4) : QString()));
+            .arg(mHasCostInfo ? tr("\n• Стоимость: $%1").arg(mSessionCostUsd, 0, 'f', 4) : QString()) +
+        QStringLiteral("\n\n") + AiLlmClient::capabilitySummary(profile));
 }
 
 void AiChatSessionPane::setBusy(bool busy)
@@ -4636,7 +4639,7 @@ QJsonObject AiChatSessionPane::runProjectTeamSession(const QString &userGoal, co
     req.totalBudget.maxToolCalls = 48;
     req.perSpecialistBudget.maxModelRequests = 4;
     req.perSpecialistBudget.maxToolCalls = 8;
-    req.perSpecialistContextWindowTokens = qMax(16384, profile.contextWindowTokens > 0 ? profile.contextWindowTokens : 32768);
+    req.perSpecialistContextWindowTokens = AiLlmClient::effectiveContextWindow(profile);
     req.cancelToken = mActiveProjectTeamCancelFlag;
 
     std::shared_ptr<IAiModelTransport> tx = mCustomCoreTransport
