@@ -446,6 +446,30 @@ private slots:
             QVERIFY2(std::abs(at[i].second - at[k].second) >= 800 || std::abs(at[i].first - at[k].first) >= 1000, qPrintable(QString("%1 and %2").arg(at[i].second).arg(at[k].second)));
     }
 
+    void roomNameIsNotCutInsideAWord()
+    {
+        // The room is 3.2 m wide, the longest word at 1:100 is about 17 mm: the name fits in two whole lines.
+        const QByteArray twin = R"({"schema_version":1,"domain":"aec_building_v1","project":{"code":"T-1","name":"N","stage":"Р","units":"mm","standards_profile":"RU_GOST"},
+"datums":{"x":[{"id":"1","coord_mm":0},{"id":"2","coord_mm":6000},{"id":"3","coord_mm":9500}],"y":[{"id":"А","coord_mm":0},{"id":"Б","coord_mm":7800}],
+"z":[{"id":"L1","name":"1 этаж","coord_mm":0,"meta":{"slab_thickness_mm":220,"clear_height_mm":2980}}]},
+"domain_data":{"wall_types":[{"id":"E","thickness_mm":380},{"id":"I","thickness_mm":250}],"walls":[
+{"id":"S","level":"L1","type":"E","from":{"axis_x":"1","axis_y":"А"},"to":{"axis_x":"3","axis_y":"А"}},{"id":"N","level":"L1","type":"E","from":{"axis_x":"1","axis_y":"Б"},"to":{"axis_x":"3","axis_y":"Б"}},
+{"id":"W","level":"L1","type":"E","from":{"axis_x":"1","axis_y":"А"},"to":{"axis_x":"1","axis_y":"Б"}},{"id":"O","level":"L1","type":"E","from":{"axis_x":"3","axis_y":"А"},"to":{"axis_x":"3","axis_y":"Б"}},
+{"id":"M","level":"L1","type":"I","from":{"axis_x":"2","axis_y":"А"},"to":{"axis_x":"2","axis_y":"Б"}}],
+"openings":[{"id":"O2","mark":"Д-1","kind":"door","host_wall_id":"M","offset_mm":1200,"width_mm":910,"height_mm":2100,"sill_mm":0,"swing":"inward"}],
+"rooms":[{"id":"R1","number":"101","name":"Гостиная","level":"L1","bounds_mm":[190,190,5875,7610],"area_m2":42.18},{"id":"R2","number":"102","name":"Спальня и гардеробная","level":"L1","bounds_mm":[6125,190,9310,7610],"area_m2":23.63}]}})";
+        QFile f(m_dir.filePath("project_twin.json"));
+        QVERIFY(f.open(QIODevice::WriteOnly)); f.write(twin); f.close();
+        const QString out = m_dir.filePath("room.dxf");
+        AiAgentService service;
+        const J r = service.executeToolTrusted("build_dwg_from_twin", {{"file_path", f.fileName()}, {"output_path", out}, {"level", "L1"}, {"also_render_preview", false}});
+        QVERIFY2(r["ok"].toBool(), QJsonDocument(r).toJson().constData());
+        const Dxf d = readDxf(out);
+        QStringList lines;
+        for (const Ent &e : d.model) if (e.type == "ATTRIB" || e.type == "MTEXT" || e.type == "TEXT") lines << e.s(1).split(QRegularExpression("\\\\P|\\^J"));
+        QVERIFY2(!lines.filter(QRegularExpression(QStringLiteral("(^|\\s)гардеробная$"))).isEmpty(), qPrintable(lines.join(" / ")));
+    }
+
     void twinPackageTitleBlocks()
     {
         // GOST R 21.101: marks of the sets are Cyrillic; column 8 is filled on the first sheet only, and these sheets follow the register.

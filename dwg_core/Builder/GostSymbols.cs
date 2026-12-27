@@ -950,6 +950,17 @@ namespace AiDwgCore.Builder
         }
 
         /// <summary>
+        /// Moves a room tag that stands near a wall just far enough for the longest word of the name to fit between the walls
+        /// <paramref name="x0"/> and <paramref name="x1"/>. In a room narrower than the word the tag stays.
+        /// </summary>
+        public static double RoomTagX(double x, string name, double x0, double x1, double scale)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return x;
+            double half = name.Trim().Split(' ').Max(w => TextMetrics.MeasureLineWidth(w, 2.5 * scale, TextMetrics.DefaultWidthFactor)) * 0.5 + scale;
+            return x1 - x0 < 2.0 * half ? x : Math.Min(Math.Max(x, x0 + half), x1 - half);
+        }
+
+        /// <summary>
         /// Wraps the name of a room tag at words so that it stays between the walls. A name of several lines goes above
         /// the circle of the SPDS tag, where it has room. A name that does not fit the height of the room either is not
         /// shown: the number leads to the list of rooms.
@@ -965,12 +976,14 @@ namespace AiDwgCore.Builder
             if (TextMetrics.MeasureLineWidth(text, h, wf) <= maxWidth) return tag;
             double word = text.Split(' ').Max(w => TextMetrics.MeasureLineWidth(w, h, wf));
             if (word > maxWidth) wf = Math.Max(0.6, wf * maxWidth / word * 0.98);
+            // A word is never cut in two: "гардеробн-ая" cannot be read on a plan.
+            bool wordFits = text.Split(' ').All(w => TextMetrics.MeasureLineWidth(w, h, wf) <= maxWidth);
             var lines = TextMetrics.WrapTextToWidth(text, maxWidth, h, wf);
             name.WidthFactor = wf;
-            if (lines.Count < 2) return tag;
+            if (lines.Count < 2 && wordFits) return tag;
 
             double block = h + (lines.Count - 1) * h * TextMetrics.DefaultLineSpacing;
-            if (maxHeight > 0.0 && block + 18.5 * scale > maxHeight)
+            if (!wordFits || (maxHeight > 0.0 && block + 18.5 * scale > maxHeight))
             {
                 name.Flags |= AttributeFlags.Hidden;
                 string number = tag.Attributes.FirstOrDefault(a => a.Tag.Equals("NUM", StringComparison.OrdinalIgnoreCase))?.Value;
