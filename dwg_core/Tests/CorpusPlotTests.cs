@@ -244,6 +244,106 @@ namespace AiDwgCore.Tests
             check(png.Value<bool>("complete") == false && png["undrawn_entities"].Count() == 1, "Corpus solids: PNG result must name the undrawn solid");
         }
 
+        private sealed class Mark { public string Ch; public double X, Y, Size; }
+
+        private static List<Mark> Letters(string pdf)
+        {
+            const double k = 25.4 / 72.0;
+            using (var doc = PdfDocument.Open(pdf))
+                return doc.GetPage(1).Letters.Where(l => !string.IsNullOrWhiteSpace(l.Value))
+                    .Select(l => new Mark { Ch = l.Value, X = l.StartBaseLine.X * k, Y = l.StartBaseLine.Y * k, Size = l.PointSize }).ToList();
+        }
+
+        internal static void CheckText(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_text")).FullName;
+            bool Near(double a, double b, double tol = 0.03) => Math.Abs(a - b) <= tol;
+
+            // An inch sheet: the text is 0.05 in high, small numbers must not be raised to some minimum height.
+            var doc = new CadDocument(ACadVersion.AC1032);
+            var lay = new Layout("T", "*Paper_Space31")
+            {
+                TabOrder = 1, PaperUnits = PlotPaperUnits.Inches, PaperWidth = 279.4, PaperHeight = 215.9,
+                PlotType = PlotType.LayoutInformation, NumeratorScale = 1, DenominatorScale = 1
+            };
+            doc.Layouts.Add(lay);
+            lay.UpdatePaperViewport();
+            void Add(double x, double y, double h, double w, string value) => lay.AssociatedBlock.Entities.Add(new MText
+            {
+                InsertPoint = new XYZ(x, y, 0), Height = h, RectangleWidth = w, Value = value, AttachmentPoint = AttachmentPointType.TopLeft
+            });
+            const double H = 0.05;
+            Add(1, 8, H, 3, "\\pxi-3,l3,t3;A.\tB\\PC.\tD");             // multiples of the text height
+            Add(1, 7, H, 3, "\\pi-0.2,l0.2;E.\tF G");                     // drawing units, the left indent is the tab stop
+            Add(1, 6, 0.5, 3, "\\C7;K");                                   // ten times higher than the others
+            Add(1, 5, H, 0.1, "\\C7;QWRTUIOP\\P\\PZ");                 // long word in a narrow box, an empty line
+            Add(1, 4, 0.1, 3, "V{\\H0.7x;\\S1/2;}");                     // fraction as AutoCAD writes it
+            Add(1, 3, 0.1, 3, "\\C7;\\U+22058");                          // diameter sign missing in common fonts
+            lay.AssociatedBlock.Entities.Add(new TextEntity { InsertPoint = new XYZ(1, 2, 0), Height = 0.1, Value = "%%uX%%uY" });
+            Export(doc, dir, "text", "T", out string pdf);
+            var ls = Letters(pdf);
+            Mark L(string ch) => ls.First(l => l.Ch == ch);
+            const double mm = 25.4;
+            check(Near(L("A").X, 1 * mm) && Near(L("B").X, (1 + 3 * H) * mm) && Near(L("D").X, (1 + 3 * H) * mm),
+                $"Corpus text: hanging indent: A {L("A").X:F2} B {L("B").X:F2} D {L("D").X:F2}, expected 25.40 29.21 29.21");
+            check(Near(L("A").Y, (8 - H) * mm) && Near(L("A").Y - L("C").Y, 5.0 / 3.0 * H * mm),
+                $"Corpus text: line pitch {L("A").Y - L("C").Y:F3} mm, expected {5.0 / 3.0 * H * mm:F3}");
+            check(Near(L("E").X, 1 * mm) && Near(L("F").X, 1.2 * mm), $"Corpus text: indent in drawing units: {L("F").X:F2}, expected 30.48");
+            check(Near(L("K").Size / L("A").Size, 10.0, 0.05), $"Corpus text: height ratio {L("K").Size / L("A").Size:F2}, expected 10");
+            string word = "QWRTUIOP";
+            check(word.All(c => Near(L(c.ToString()).Y, L("Q").Y)) && Near(L("Q").Y - L("Z").Y, 2 * 5.0 / 3.0 * H * mm),
+                "Corpus text: a long word must stay on one line and the empty line must be kept");
+            check(Near(L("1").Size / L("V").Size, 0.7, 0.01) && L("1").Y > L("2").Y, $"Corpus text: fraction digit is {L("1").Size / L("V").Size:F2} of the text, expected 0.70");
+            check(ls.Any(l => l.Ch == "Ø" || l.Ch == "\u2205") && ls.All(l => l.Ch != "?"), "Corpus text: diameter sign U+2205 is lost");
+            var under = Strokes(pdf, out _, out _).Where(s => Near(s.Y0, s.Y1) && s.Y0 < 2 * mm && s.Y0 > 1.9 * mm).ToList();
+            check(under.Count == 1 && Near(under[0].X0, 1 * mm) && Near(under[0].X1, L("Y").X, 0.1),
+                "Corpus text: %%u must underline X only: " + Show(under));
+        }
+
+        internal static void CheckLinetypeAndSvg(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_lt")).FullName;
+            foreach (bool paperScaling in new[] { true, false })
+            {
+                var doc = new CadDocument(ACadVersion.AC1032);
+                doc.Header.PaperSpaceLineTypeScaling = paperScaling
+                    ? ACadSharp.Header.SpaceLineTypeScaling.Normal : ACadSharp.Header.SpaceLineTypeScaling.Viewport;
+                var lt = new LineType("DASHX");
+                lt.AddSegment(new LineType.Segment { Length = 8 });
+                lt.AddSegment(new LineType.Segment { Length = -4 });
+                doc.LineTypes.Add(lt);
+                doc.ModelSpace.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(1000, 0, 0)) { LineType = lt });
+                var lay = new Layout("L", "*Paper_Space41")
+                {
+                    TabOrder = 1, PaperUnits = PlotPaperUnits.Millimeters, PaperWidth = 210, PaperHeight = 297,
+                    PaperRotation = PlotRotation.Degrees180, PlotType = PlotType.LayoutInformation, NumeratorScale = 1, DenominatorScale = 1
+                };
+                doc.Layouts.Add(lay);
+                lay.UpdatePaperViewport();
+                lay.AssociatedBlock.Entities.Add(new Viewport
+                {
+                    Center = new XYZ(100, 100, 0), Width = 120, Height = 100, ViewHeight = 1000, ViewCenter = new XY(500, 0),
+                    ViewDirection = new XYZ(0, 0, 1)
+                });
+                string name = "lt_" + paperScaling;
+                Export(doc, dir, name, "L", out string pdf);
+                // Scale 1:10. PSLTSCALE 1 keeps 8 and 4 mm on paper, PSLTSCALE 0 gives 0.8 and 0.4 mm.
+                double expected = paperScaling ? 8.0 : 0.8;
+                using (var rd = PdfDocument.Open(pdf))
+                {
+                    var dashes = rd.GetPage(1).ExperimentalAccess.Paths
+                        .Where(p => p.LineDashPattern.HasValue && p.LineDashPattern.Value.Array.Count > 0)
+                        .Select(p => (double)p.LineDashPattern.Value.Array[0] * 25.4 / 72.0).ToList();
+                    check(dashes.Count == 1 && Math.Abs(dashes[0] - expected) < 0.01,
+                        $"Corpus linetype: PSLTSCALE {(paperScaling ? 1 : 0)} gives dashes {string.Join(",", dashes)} mm, expected {expected}");
+                }
+                if (!paperScaling) continue;
+                string svg = Path.Combine(dir, "turned.svg");
+                DwgRenderer.ExportVector(new JObject { ["file_path"] = Path.Combine(dir, name + ".dwg"), ["layout"] = "L", ["format"] = "svg", ["output_path"] = svg });
+                check(File.ReadAllText(svg).Contains("matrix(-1 0 0 -1 210 297)"), "Corpus SVG: a sheet turned by 180 degrees must be turned as in the PDF");
+            }
+        }
+
         internal static void CheckAttributesAndLayouts(string root, Action<bool, string> check)
         {
             string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_attr")).FullName;

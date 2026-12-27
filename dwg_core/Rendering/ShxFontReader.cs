@@ -84,6 +84,15 @@ namespace AiDwgCore.Rendering
 
         private static string LocateShxFile(string shxName)
         {
+            var cache = TrueTypeFontData.ActiveSearchCache;
+            if (cache == null) return FindShxFile(shxName);
+            if (!cache.ShxPaths.TryGetValue(shxName, out string path))
+                cache.ShxPaths[shxName] = path = FindShxFile(shxName);
+            return path;
+        }
+
+        private static string FindShxFile(string shxName)
+        {
             if (Path.IsPathRooted(shxName) && File.Exists(shxName))
                 return Path.GetFullPath(shxName);
 

@@ -766,7 +766,7 @@ namespace AiDwgCore
                             : $"{baseSlug}_{pageIdx}_{SanitizeFileName(lay.Name, "sheet")}.svg");
 
                     using (new PlotStyleScope(useMono, plan.LoadedStyleTable, respectPlotFlag: true))
-                    using (var svgCanvas = new SvgVectorCanvas(exportView, pageMm.WidthMm, pageMm.HeightMm, unitsPerMm))
+                    using (var svgCanvas = new SvgVectorCanvas(exportView, pageMm.WidthMm, pageMm.HeightMm, unitsPerMm, plan.ContentRotationDeg))
                     {
                         RenderLayoutToCanvas(doc, lay, svgCanvas, exportView, null, null, ref drawnSvg, plotClipBox: plan.ClipBox);
                         svgCanvas.SaveToFile(svgOut);
@@ -2278,6 +2278,10 @@ namespace AiDwgCore
                             foreach (var hl in extraHiddenLayers) vpFrozen.Add(hl);
                     }
 
+                    // PSLTSCALE 1: dashes seen through a viewport keep their length on paper, whatever its scale is.
+                    double vpLtScale = doc.Header.PaperSpaceLineTypeScaling == ACadSharp.Header.SpaceLineTypeScaling.Normal
+                        ? globalLtScale / modelToPaper.ScaleApprox
+                        : globalLtScale;
                     Scale vpAnnoScale = AnnotativeScaleContext.ResolveViewportAnnotationScale(vp, doc);
                     if (hasNonRectClip)
                         canvas.PushClipPolygon(vpClipPoly);
@@ -2298,7 +2302,7 @@ namespace AiDwgCore
                                 null,
                                 vpFrozen,
                                 effectiveFilter,
-                                globalLtScale,
+                                vpLtScale,
                                 highlightHandles,
                                 badgesOut,
                                 0,
@@ -2947,6 +2951,7 @@ namespace AiDwgCore
                     worldWf,
                     false,
                     textStyle);
+                DrawTextOverUnderline(canvas, fieldVal, worldAnchor, worldCapH, worldWf, worldRot, att, textStyle, col);
                 drawn++;
             }
             else if (ent is MText mt)
@@ -3271,6 +3276,7 @@ namespace AiDwgCore
                                 attWorldWf,
                                 false,
                                 attStyle);
+                            DrawTextOverUnderline(canvas, attFieldVal, attWorldAnchor, attWorldH, attWorldWf, attWorldRot, attAlign, attStyle, attCol);
                             drawn++;
                         }
                     }
@@ -5763,6 +5769,59 @@ namespace AiDwgCore
             return widthFactor;
         }
 
+        /// <summary>Lines of the %%u and %%o switches in single-line text (each code turns its line on and off).</summary>
+        private static void DrawTextOverUnderline(ICanvas2D canvas, string raw, XY anchor, double capH, double widthFactor,
+            double rot, AttachmentPointType att, TextRenderStyle style, RgbColor col)
+        {
+            if (raw == null || (raw.IndexOf("%%u", StringComparison.OrdinalIgnoreCase) < 0 &&
+                                raw.IndexOf("%%o", StringComparison.OrdinalIgnoreCase) < 0)) return;
+
+            var shx = string.IsNullOrWhiteSpace(style.FontFilename) ? null : ShxFont.TryResolve(style.FontFilename);
+            double Width(string s)
+            {
+                string t = DwgHelpers.DecodeAutoCadControlCodes(s);
+                if (t.Length == 0) return 0.0;
+                if (shx != null && shx.SupportsText(t)) return shx.MeasureLineWidth(t, capH, widthFactor);
+                var font = TrueTypeFontData.ResolveFont(style.FontFamily, style.FontFilename, style.Bold, style.Italic, out _, t);
+                return TextMetrics.MeasureLineWidth(t, capH, widthFactor, font, includeSafetyMargin: false);
+            }
+
+            bool center = att == AttachmentPointType.TopCenter || att == AttachmentPointType.MiddleCenter || att == AttachmentPointType.BottomCenter;
+            bool right = att == AttachmentPointType.TopRight || att == AttachmentPointType.MiddleRight || att == AttachmentPointType.BottomRight;
+            bool top = att == AttachmentPointType.TopLeft || att == AttachmentPointType.TopCenter || att == AttachmentPointType.TopRight;
+            bool middle = att == AttachmentPointType.MiddleLeft || att == AttachmentPointType.MiddleCenter || att == AttachmentPointType.MiddleRight;
+            double x0 = Width(raw) * (center ? -0.5 : right ? -1.0 : 0.0);
+            double y0 = top ? -capH : middle ? -capH * 0.5 : 0.0;
+            double cos = Math.Cos(rot), sin = Math.Sin(rot);
+            double lw = Math.Max(0.09, Math.Min(0.5, capH / Math.Max(1e-9, canvas.UnitsPerMm) * 0.08));
+            void Rule(int from, int to, double y)
+            {
+                double a = x0 + Width(raw.Substring(0, from)), b = x0 + Width(raw.Substring(0, to));
+                if (b <= a) return;
+                canvas.DrawPolyline(new[]
+                {
+                    new XY(anchor.X + a * cos - (y0 + y) * sin, anchor.Y + a * sin + (y0 + y) * cos),
+                    new XY(anchor.X + b * cos - (y0 + y) * sin, anchor.Y + b * sin + (y0 + y) * cos)
+                }, false, col, lw);
+            }
+
+            foreach (var (code, y) in new[] { ('u', -0.2 * capH), ('o', 1.2 * capH) })
+            {
+                int start = -1;
+                for (int i = 0; i + 2 < raw.Length; i++)
+                {
+                    if (raw[i] != '%' || raw[i + 1] != '%') continue;
+                    if (char.ToLowerInvariant(raw[i + 2]) == code)
+                    {
+                        if (start < 0) start = i;
+                        else { Rule(start, i, y); start = -1; }
+                    }
+                    i += 2;
+                }
+                if (start >= 0) Rule(start, raw.Length, y);
+            }
+        }
+
         private static string WrapTextIfNeeded(
             string plain,
             double capHeight,
@@ -5797,7 +5856,7 @@ namespace AiDwgCore
             }
             if (allFit) return string.Join("\n", existingLines);
 
-            var outLines = TextMetrics.WrapTextToWidth(plain, rectWidth * 1.04, capHeight, widthFactor, fontOverride, includeSafetyMargin: false);
+            var outLines = TextMetrics.WrapAtSpaces(plain, rectWidth * 1.04, MeasureExact);
             return string.Join("\n", outLines);
         }
 

@@ -76,6 +76,10 @@ namespace AiDwgCore.Tests
             passed.Add("corpus_mirrored_objects_and_3d_views");
             CorpusPlotTests.CheckSolids(dir, Assert);
             passed.Add("corpus_solid_edges_and_undrawn_report");
+            CorpusPlotTests.CheckText(dir, Assert);
+            passed.Add("corpus_mtext_indents_heights_fractions");
+            CorpusPlotTests.CheckLinetypeAndSvg(dir, Assert);
+            passed.Add("corpus_psltscale_svg_rotation");
             CorpusPlotTests.CheckAttributesAndLayouts(dir, Assert);
             passed.Add("corpus_hidden_attributes_empty_layouts");
             CurveEditingTests.CheckTrimAndExtend(Assert);
