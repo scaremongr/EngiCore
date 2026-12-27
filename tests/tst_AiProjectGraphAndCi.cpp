@@ -28,8 +28,14 @@
 #include <QPainter>
 #include <QPdfWriter>
 #include <QProcess>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <atomic>
+
+#ifdef AICORE_HAS_UI
+#include "AiChangeRegisterWidget.h"
+#include "AiKnowledgeBrowserWidget.h"
+#endif
 
 namespace {
 
@@ -126,6 +132,7 @@ private slots:
     void testW603AiCoreCheckCliIncrementalJunitAndImpact();
     void testW604AciRecoveryAdvisorSheetLayerFileHandleAndMarks();
     void testW604MultiTurnWave6ProjectGraphAciAndToolCallReduction();
+    void testW605KnowledgeBrowserGraphTabAndChangeRegisterIncrementalUi();
 };
 
 void tst_AiProjectGraphAndCi::testW601HomoglyphNormalizationAndKeyMatching()
@@ -1027,6 +1034,85 @@ void tst_AiProjectGraphAndCi::testW604MultiTurnWave6ProjectGraphAciAndToolCallRe
     QVERIFY2(naiveToolCalls >= graphToolCalls * 4,
              qPrintable(QStringLiteral("Expected >=4x tool call reduction, got graph=%1 vs naive=%2")
                             .arg(graphToolCalls).arg(naiveToolCalls)));
+}
+
+void tst_AiProjectGraphAndCi::testW605KnowledgeBrowserGraphTabAndChangeRegisterIncrementalUi()
+{
+#ifdef AICORE_HAS_UI
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString projDir = tmp.filePath(QStringLiteral("ui_proj"));
+    QVERIFY(QDir().mkpath(projDir));
+    QString err;
+
+    const QString dxfPath = QDir(projDir).filePath(QStringLiteral("eom_plan.dxf"));
+    const QString xlsxPath = QDir(projDir).filePath(QStringLiteral("eom_spec.xlsx"));
+    const QString docxPath = QDir(projDir).filePath(QStringLiteral("eom_pz.docx"));
+
+    QVERIFY(writeMinimalAsciiDxf(dxfPath, QString::fromUtf8("123-2026-ЭОМ ЩО-2 Изм. 1"),
+                                 QString::fromUtf8("Н-101 Пом. 101"), QString::fromUtf8("Ось А")));
+    QVERIFY(AiTestFixtures::buildXlsxSheet(
+        xlsxPath, QStringLiteral("Спецификация ЭОМ"),
+        QJsonArray{QStringLiteral("Марка"), QStringLiteral("Наименование"), QStringLiteral("Кол."), QStringLiteral("Ед.")},
+        QJsonArray{QJsonArray{QString::fromUtf8("ЩO-2"), QStringLiteral("Щит освещения"), 2, QStringLiteral("шт")}},
+        &err));
+    QVERIFY(AiTestFixtures::buildDocxFromBlocks(
+        docxPath, QStringLiteral("ПЗ ЭОМ"),
+        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                               {QStringLiteral("text"), QString::fromUtf8("Щит ЩО-2 (2 шт.) см. лист 1.")}}},
+        &err));
+
+    const QString kbDb = tmp.filePath(QStringLiteral("kb.sqlite"));
+    const QString graphDb = tmp.filePath(QStringLiteral("graph_ui.sqlite"));
+
+    // 1. AiKnowledgeBrowserWidget — "Граф комплекта" tab: live search + impact + send to AI chat
+    AiKnowledgeBrowserWidget kbWidget(kbDb);
+    kbWidget.setProjectGraphDir(projDir, graphDb);
+    kbWidget.setGraphSearchQuery(QString::fromUtf8("ЩО-2"));
+    QVERIFY2(kbWidget.graphTreeItemCount() >= 3,
+             qPrintable(QStringLiteral("Expected >=3 occurrences in graph tree, got %1").arg(kbWidget.graphTreeItemCount())));
+    QVERIFY(kbWidget.impactPreviewText().contains(QStringLiteral("eom_spec.xlsx")));
+    QVERIFY(kbWidget.impactPreviewText().contains(QStringLiteral("eom_plan.dxf")));
+
+    QSignalSpy chatSpy(&kbWidget, &AiKnowledgeBrowserWidget::sendGraphContextToChatRequested);
+    kbWidget.triggerSendGraphContextToChat();
+    QCOMPARE(chatSpy.count(), 1);
+    const QString sentCtx = chatSpy.takeFirst().at(0).toString();
+    QVERIFY(sentCtx.contains(QStringLiteral("eom_spec.xlsx")));
+
+    // Health audit button/slot works cleanly too
+    kbWidget.runProjectGraphHealthNow();
+    QVERIFY(kbWidget.impactPreviewText().contains(QStringLiteral("Сводка целостности")));
+
+    // 2. AiChangeRegisterWidget — Fast Incremental CI Check mode
+    AiChangeRegisterWidget crWidget;
+    crWidget.setIncrementalProjectRoot(projDir, graphDb);
+    QSignalSpy incSpy(&crWidget, &AiChangeRegisterWidget::incrementalCheckFinished);
+
+    // Baseline run (clean: 2 шт in both XLSX and DOCX)
+    const AiIncrementalCheckResult rClean = crWidget.runIncrementalCheckNow();
+    QVERIFY(rClean.ok);
+    QCOMPARE(rClean.blockingCount, 0);
+    QCOMPARE(incSpy.count(), 1);
+
+    // Introduce quantity conflict in XLSX (2 -> 9 шт) + broken reference in DOCX
+    QTest::qWait(25);
+    QVERIFY(AiTestFixtures::buildXlsxSheet(
+        xlsxPath, QStringLiteral("Спецификация ЭОМ"),
+        QJsonArray{QStringLiteral("Марка"), QStringLiteral("Наименование"), QStringLiteral("Кол."), QStringLiteral("Ед.")},
+        QJsonArray{QJsonArray{QString::fromUtf8("ЩO-2"), QStringLiteral("Щит освещения"), 9, QStringLiteral("шт")}},
+        &err));
+
+    const AiIncrementalCheckResult rConflict = crWidget.runIncrementalCheckNow();
+    QVERIFY(rConflict.ok);
+    QVERIFY2(rConflict.blockingCount >= 1, "Expected blocking finding after XLSX quantity change");
+    QVERIFY(crWidget.incrementalFindingsRowCount() >= 1);
+    QCOMPARE(incSpy.count(), 2);
+    QVERIFY(incSpy.last().at(0).toBool());
+    QVERIFY(incSpy.last().at(1).toInt() >= 1);
+#else
+    QSKIP("Built without AICORE_HAS_UI");
+#endif
 }
 
 QTEST_MAIN(tst_AiProjectGraphAndCi)
