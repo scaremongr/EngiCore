@@ -9712,9 +9712,10 @@ QJsonObject AiCadOfficeEngine::inspectOrConvertStepIges(const QJsonObject &args)
         if (canUseNativeStep) {
             QElapsedTimer natTimer;
             natTimer.start();
-            QJsonObject natObj;
             QString natErr;
-            if (!AiStepExchange::inspectStepFile(absInputPath, natObj, &natErr)) {
+            AiParametric3dModel stepModel;
+            AiStepInspectSummary stepSummary;
+            if (!AiStepExchange::importStep(absInputPath, stepModel, &stepSummary, &natErr)) {
                 return QJsonObject{
                     {QStringLiteral("ok"), false},
                     {QStringLiteral("error_code"), QStringLiteral("native_step_parse_failed")},
@@ -9722,6 +9723,8 @@ QJsonObject AiCadOfficeEngine::inspectOrConvertStepIges(const QJsonObject &args)
                     {QStringLiteral("error"), natErr}
                 };
             }
+
+            const QJsonObject natObj = AiStepExchange::summaryJson(stepModel, stepSummary);
 
             QString natOutPath;
             if (mode != QLatin1String("inspect")) {
@@ -9740,12 +9743,11 @@ QJsonObject AiCadOfficeEngine::inspectOrConvertStepIges(const QJsonObject &args)
                 QDir().mkpath(outFi.absolutePath());
                 natOutPath = outFi.absoluteFilePath();
 
-                AiParametric3dModel stepModel;
-                if (!AiStepExchange::importStep(absInputPath, stepModel, nullptr, &natErr) || stepModel.parts.isEmpty()) {
+                if (stepModel.parts.isEmpty()) {
                     return QJsonObject{
                         {QStringLiteral("ok"), false},
                         {QStringLiteral("error_code"), QStringLiteral("native_step_no_mesh")},
-                        {QStringLiteral("error"), natErr.isEmpty() ? QStringLiteral("STEP файл не содержит фасетной/полигональной геометрии для нативной конвертации.") : natErr}
+                        {QStringLiteral("error"), QStringLiteral("В файле STEP нет геометрии, которую можно преобразовать. ") + stepSummary.warnings.join(QLatin1Char(' '))}
                     };
                 }
 
@@ -9764,11 +9766,15 @@ QJsonObject AiCadOfficeEngine::inspectOrConvertStepIges(const QJsonObject &args)
                         slOpts.layoutMode = QStringLiteral("single_sheet");
                         slOpts.standardsProfile = args.value(QStringLiteral("standards_profile")).toString(QStringLiteral("RU_GOST"));
                         slOpts.projectName = stepModel.modelName;
-                        if (stepModel.totalMassKg > 0.0) {
-                            const bool isRu = slOpts.standardsProfile.startsWith(QLatin1String("RU_"), Qt::CaseInsensitive);
+                        // An assumed material or an incomplete model must not end up in the title block.
+                        const bool massKnown = stepSummary.complete && std::all_of(stepModel.parts.cbegin(), stepModel.parts.cend(), [](const AiParametric3dPartMesh &p) {
+                            return p.isClosed && (p.materialSpec.resolvedFromCatalog || p.materialSpec.isCustom);
+                        });
+                        const bool isRu = slOpts.standardsProfile.startsWith(QLatin1String("RU_"), Qt::CaseInsensitive);
+                        if (stepModel.totalMassKg > 0.0 && isRu) slOpts.titleBlockForm = 1;
+                        if (stepModel.totalMassKg > 0.0 && massKnown) {
                             slOpts.titleBlockMassText = AiMaterialCatalog::formatMassForTitleBlock(stepModel.totalMassKg, isRu);
                             slOpts.titleBlockMaterial = stepModel.primaryMaterialLabel;
-                            if (isRu) slOpts.titleBlockForm = 1;
                         }
                         AiIfcSliceResult slRes;
                         convOk = AiIfc2dSlicer::sliceIfcToDwg(tmpIfc, natOutPath, slOpts, slRes, false) && slRes.ok;
@@ -9819,6 +9825,14 @@ QJsonObject AiCadOfficeEngine::inspectOrConvertStepIges(const QJsonObject &args)
             };
             if (!natOutPath.isEmpty()) resOut.insert(QStringLiteral("output_path"), natOutPath);
             for (const QString &k : {QStringLiteral("schema"),
+                                     QStringLiteral("complete"),
+                                     QStringLiteral("warnings"),
+                                     QStringLiteral("volume_known"),
+                                     QStringLiteral("skipped_faces_count"),
+                                     QStringLiteral("faceting_tolerance_mm"),
+                                     QStringLiteral("volume_tolerance_mm3"),
+                                     QStringLiteral("volume_tolerance_percent"),
+                                     QStringLiteral("unit"),
                                      QStringLiteral("solids_count"),
                                      QStringLiteral("shells_count"),
                                      QStringLiteral("parts_count"),

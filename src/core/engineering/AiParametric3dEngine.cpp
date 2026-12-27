@@ -1715,9 +1715,10 @@ QJsonObject AiParametric3dModel::massPropertiesJson() const
         });
     }
 
-    // The mass of a model with an open part is incomplete and must not reach a title block.
-    const QString massGost = known ? AiMaterialCatalog::formatMassForTitleBlock(totalMassKg, true) : QString();
-    const QString massIso = known ? AiMaterialCatalog::formatMassForTitleBlock(totalMassKg, false) : QString();
+    // The mass of a model with an open part or a guessed material must not reach a title block.
+    const bool massKnown = known && std::all_of(parts.begin(), parts.end(), [](const AiParametric3dPartMesh &p) { return p.materialSpec.resolvedFromCatalog || p.materialSpec.isCustom; });
+    const QString massGost = massKnown ? AiMaterialCatalog::formatMassForTitleBlock(totalMassKg, true) : QString();
+    const QString massIso = massKnown ? AiMaterialCatalog::formatMassForTitleBlock(totalMassKg, false) : QString();
     QJsonObject matObj;
     if (!parts.isEmpty()) {
         matObj = parts.first().materialSpec.toJson();

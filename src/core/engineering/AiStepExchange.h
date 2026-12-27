@@ -21,14 +21,19 @@ struct AICORE_EXPORT AiStepInspectSummary
     int partsCount = 0;
     int assemblyRelationsCount = 0;
     QStringList warnings;
+    bool complete = true;               // false: a part of the file was not read, the warnings say what
+    int skippedFaces = 0;
+    double facetingToleranceMm = 0.0;   // largest distance between a curved surface and its triangles
 };
 
 /// Pure C++20 ISO-10303-21 STEP AP214 exporter & native reader/converter (S3-05).
 /// Zero external dependencies (works without FreeCAD / OpenCASCADE).
 /// Exports full AP214 assembly hierarchy (PRODUCT_DEFINITION, NEXT_ASSEMBLY_USAGE_OCCURRENCE,
-/// COLOUR_RGB / STYLED_ITEM, SI MILLIMETRE units, FACETED_BREP / CLOSED_SHELL / FACE_OUTER_BOUND /
-/// POLY_LOOP / CARTESIAN_POINT) and natively parses STEP AP203/AP214/AP242 files into
-/// AiParametric3dModel for inspection and conversion to STL/OBJ/IFC4/2D DWG.
+/// COLOUR_RGB / STYLED_ITEM, materials, SI MILLIMETRE units, FACETED_BREP / BREP_WITH_VOIDS with planar
+/// FACE_SURFACE) and natively reads STEP AP203/AP214/AP242 files (planar, cylindrical, conical, spherical,
+/// toroidal, swept and B-spline faces, assemblies with placements) into AiParametric3dModel for inspection
+/// and conversion to STL/OBJ/IFC4/2D DWG. Whatever is not read is listed in the warnings; a body that is not
+/// closed has no volume and no mass.
 class AICORE_EXPORT AiStepExchange
 {
 public:
@@ -44,6 +49,9 @@ public:
     static bool inspectStepFile(const QString &inputStepPath,
                                 QJsonObject &outJson,
                                 QString *errOut = nullptr);
+
+    /// The result of inspectStepFile for a model that has already been read.
+    static QJsonObject summaryJson(const AiParametric3dModel &model, const AiStepInspectSummary &summary);
 };
 
 #endif // AISTEPEXCHANGE_H

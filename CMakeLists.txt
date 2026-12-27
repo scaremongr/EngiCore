@@ -225,6 +225,7 @@ set(AICORE_CORE_SOURCES
     src/core/engineering/AiParametric3dEngine.cpp
     src/core/engineering/AiStepExchange.cpp
     src/core/engineering/AiSolidMeshKernel.cpp
+    src/core/engineering/AiStepReader.cpp
     src/core/engineering/AiIfcRevisionDiffer.cpp
     src/core/engineering/AiIncrementalDisciplineRegister.cpp
     src/core/engineering/AiMepGraphCalcVerifier.cpp

@@ -192,6 +192,7 @@ SOURCES += \
     $$PWD/engineering/AiParametric3dEngine.cpp \
     $$PWD/engineering/AiStepExchange.cpp \
     $$PWD/engineering/AiSolidMeshKernel.cpp \
+    $$PWD/engineering/AiStepReader.cpp \
     $$PWD/engineering/AiIfcRevisionDiffer.cpp \
     $$PWD/engineering/AiIncrementalDisciplineRegister.cpp \
     $$PWD/engineering/AiMepGraphCalcVerifier.cpp \
