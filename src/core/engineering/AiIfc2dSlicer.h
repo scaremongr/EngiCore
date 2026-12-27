@@ -5,6 +5,7 @@
 #include "twin/AiTwinDwgProjector.h"
 
 #include <QJsonObject>
+#include <QMap>
 #include <QString>
 #include <QStringList>
 
@@ -43,6 +44,11 @@ struct AICORE_EXPORT AiIfcSliceResult
     int slicedPlansCount = 0;
     int slicedSectionsCount = 0;
     int slicedFacadesCount = 0;
+    QStringList warnings;                 // what the views do not show or show approximately
+    QMap<QString, int> unsupportedByClass;
+    QMap<QString, int> approximatedByClass;
+    QMap<QString, int> withoutBodyByClass;
+    QMap<QString, int> notDrawnByClass;
     QJsonObject dwgBuildResult;
 
     QJsonObject toJson() const;

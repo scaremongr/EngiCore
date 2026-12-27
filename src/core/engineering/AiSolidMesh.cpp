@@ -1,6 +1,7 @@
 #include "engineering/AiSolidMesh.h"
 
 #include <QHash>
+#include <QSet>
 #include <QPair>
 
 #include <algorithm>
@@ -724,8 +725,8 @@ bool closeAndOrient(QList<QList<Loop>> &fs)
         grid.insert(c, id);
         return id;
     };
-    struct Use { int face; bool forward; };
-    QHash<QPair<int, int>, QList<Use>> edges;
+    QList<QList<int>> rings;
+    QList<int> faceOfRing;
     for (int fi = 0; fi < fs.size(); ++fi) {
         for (const Loop &l : fs.at(fi)) {
             QList<int> ids;
@@ -735,18 +736,71 @@ bool closeAndOrient(QList<QList<Loop>> &fs)
             }
             while (ids.size() > 1 && ids.first() == ids.last()) ids.removeLast();
             if (ids.size() < 3) continue;
-            for (int i = 0; i < ids.size(); ++i) {
-                const int a = ids.at(i), b = ids.at((i + 1) % ids.size());
-                edges[qMakePair(std::min(a, b), std::max(a, b))].append(Use{fi, a < b});
-            }
+            rings.append(ids);
+            faceOfRing.append(fi);
         }
     }
-    bool closed = !edges.isEmpty(), consistent = true;
-    for (const QList<Use> &u : std::as_const(edges)) {
-        if (u.size() % 2 != 0) closed = false;
-        int sum = 0;
-        for (const Use &x : u) sum += x.forward ? 1 : -1;
-        if (sum != 0) consistent = false;
+    struct Use { int face; bool forward; };
+    QHash<QPair<int, int>, QList<Use>> edges;
+    bool closed = false, consistent = true;
+    auto countEdges = [&]() {
+        edges.clear();
+        for (int r = 0; r < rings.size(); ++r) {
+            const QList<int> &ids = rings.at(r);
+            for (int i = 0; i < ids.size(); ++i) {
+                const int a = ids.at(i), b = ids.at((i + 1) % ids.size());
+                if (a != b) edges[qMakePair(std::min(a, b), std::max(a, b))].append(Use{faceOfRing.at(r), a < b});
+            }
+        }
+        closed = !edges.isEmpty();
+        consistent = true;
+        for (const QList<Use> &u : std::as_const(edges)) {
+            if (u.size() % 2 != 0) closed = false;
+            int sum = 0;
+            for (const Use &x : u) sum += x.forward ? 1 : -1;
+            if (sum != 0) consistent = false;
+        }
+    };
+    countEdges();
+    if (!closed) {
+        // A long edge may lie against several short ones (T-joints): put the corners of the short ones on it.
+        QSet<int> freeVertices;
+        QSet<QPair<int, int>> freeEdges;
+        for (auto it = edges.cbegin(); it != edges.cend(); ++it) {
+            if (it.value().size() % 2 == 0) continue;
+            freeEdges.insert(it.key());
+            freeVertices << it.key().first << it.key().second;
+        }
+        QHash<QPair<int, int>, QList<int>> inner;
+        if (double(freeVertices.size()) * double(freeEdges.size()) < 2e7) {
+            for (const QPair<int, int> &e : std::as_const(freeEdges)) {
+                const AiVec3d a = welded.at(e.first), d = sub(welded.at(e.second), a);
+                const double len2 = dot(d, d);
+                QList<QPair<double, int>> on;
+                for (int v : std::as_const(freeVertices)) {
+                    if (v == e.first || v == e.second) continue;
+                    const AiVec3d q = sub(welded.at(v), a);
+                    const double t = dot(q, d) / len2;
+                    if (t > 0.0 && t < 1.0 && length(sub(q, mul(d, t))) < 1e-5) on.append(qMakePair(t, v));
+                }
+                std::sort(on.begin(), on.end());
+                for (const auto &p : on) inner[e].append(p.second);
+            }
+        }
+        if (!inner.isEmpty()) {
+            for (QList<int> &ids : rings) {
+                QList<int> full;
+                for (int i = 0; i < ids.size(); ++i) {
+                    const int a = ids.at(i), b = ids.at((i + 1) % ids.size());
+                    full.append(a);
+                    const QList<int> more = inner.value(qMakePair(std::min(a, b), std::max(a, b)));
+                    if (a < b) full.append(more);
+                    else for (int k = int(more.size()) - 1; k >= 0; --k) full.append(more.at(k));
+                }
+                ids = full;
+            }
+            countEdges();
+        }
     }
     if (!consistent) {
         // Turn neighbours so that a common edge is walked in opposite directions.

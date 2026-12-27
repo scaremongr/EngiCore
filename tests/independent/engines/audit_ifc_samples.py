@@ -29,19 +29,40 @@ def is_closed(v, f):
     return all(k % 2 == 0 for k in n.values())
 
 
+def cut_area(v, f, axis, at):
+    """Area of the section of a closed mesh by the plane axis = at (Green's theorem over the crossing segments)."""
+    u, w = [i for i in range(3) if i != axis]
+    d = v[:, axis] - at
+    area = 0.0
+    for t in f:
+        s = d[t] >= 0
+        if s.all() or not s.any():
+            continue
+        ends = {}
+        for i in range(3):
+            a, b = t[i], t[(i + 1) % 3]
+            if (d[a] >= 0) != (d[b] >= 0):
+                ends[bool(d[a] >= 0)] = v[a] + (v[b] - v[a]) * (d[a] / (d[a] - d[b]))
+        p, q = ends[True] - v[0], ends[False] - v[0]
+        area += 0.5 * (p[u] * q[w] - p[w] * q[u])
+    return abs(area)
+
+
 def main():
     src, dump = sys.argv[1], sys.argv[2]
     verbose = "-v" in sys.argv
-    files, elems = {}, collections.defaultdict(list)
+    files, elems, cuts = {}, collections.defaultdict(list), collections.defaultdict(list)
     for line in open(dump, encoding="utf-8"):
         p = line.rstrip("\n").split("\t")
         if p[0] == "F":
             files[p[1]] = p[2:]
         elif p[0] == "C":
             print("clash", *p[1:])
+        elif p[0] == "S":
+            cuts[p[1]].append(p[2:])
         else:
             elems[p[1]].append(p[2:])
-    total = collections.Counter()
+    total, slices = collections.Counter(), collections.Counter()
     for name in sorted(files):
         here = collections.Counter()
         try:
@@ -53,6 +74,7 @@ def main():
         s.set("use-world-coords", True)
         s.set("mesher-linear-deflection", 0.0005)
         s.set("mesher-angular-deflection", 0.1)
+        want = [0.0] * len(cuts[name])
         for sid, cls, acc, note, vol, *box in elems[name]:
             product = model.by_id(int(sid))
             try:
@@ -63,6 +85,9 @@ def main():
                 v = f = np.zeros((0, 3))
             vol, box = float(vol), np.array([float(x) for x in box])
             has = len(f) > 0
+            if has and acc == "exact_subset" and cls not in ("IFCSPACE", "IFCWINDOW", "IFCDOOR", "IFCVIRTUALELEMENT"):
+                for i, c in enumerate(cuts[name]):
+                    want[i] += cut_area(v, f, "xyz".index(c[0]), float(c[1]))
             if acc == "missing_representation":
                 kind = "SILENT no geometry" if has else "no geometry in both"
             elif acc != "exact_subset":
@@ -84,8 +109,13 @@ def main():
                 print(f"  {name} #{sid} {cls} {kind}: {note}")
             here[kind] += 1
         total += here
+        for w, (axis, at, got, ms, note) in zip(want, cuts[name]):
+            ok = abs(w - float(got)) <= max(1e-4, 0.01 * w)
+            slices["agree" if ok else "differ"] += 1
+            if verbose or not ok:
+                print(f"  {name} cut {axis} = {float(at):.3f}: {float(got):.4f} m2, reference {w:.4f} m2, {ms} ms {note if not ok else ''}")
         print(f"{name} [{files[name][0]}, {files[name][1]}]: {dict(here)}")
-    print("TOTAL", sum(total.values()), dict(total))
+    print("TOTAL", sum(total.values()), dict(total), "cuts", dict(slices))
 
 
 main()

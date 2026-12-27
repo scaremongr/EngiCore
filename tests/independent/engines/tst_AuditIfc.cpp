@@ -370,6 +370,32 @@ class AuditIfc : public QObject
             if (t.contains(QString::fromUtf8(k))) return true;
         return false;
     }
+    static double ringArea(const QJsonArray &ring)
+    {
+        double a = 0;
+        for (int i = 0; i < ring.size(); ++i) {
+            const QJsonArray p = ring.at(i).toArray(), q = ring.at((i + 1) % ring.size()).toArray();
+            a += p.at(0).toDouble() * q.at(1).toDouble() - q.at(0).toDouble() * p.at(1).toDouble();
+        }
+        return std::fabs(a) / 2e6;
+    }
+    /// Area of all hatched figures of a view, m2: boundaries and polylines with a hatch, less the islands of the hatch.
+    static double cutArea(const AiLayout2dScene &s)
+    {
+        double a = 0;
+        for (const auto &b : s.boundaries)
+            for (const auto &poly : b.resolvedPolygonsMm) {
+                QJsonArray ring;
+                for (const auto &p : poly) ring.append(QJsonArray{p.xMm, p.yMm});
+                a += ringArea(ring);
+            }
+        for (const auto &sp : s.specialElements) {
+            if (sp.props.value("hatch_pattern").toString().isEmpty()) continue;
+            a += ringArea(sp.props.value("points").toArray());
+            for (const QJsonValue &h : sp.props.value("hatch_holes").toArray()) a -= ringArea(h.toArray());
+        }
+        return a;
+    }
     bool slice(const QString &path, const AiIfcSliceOptions &o, AiIfcSliceResult &r, AiLayout2dScene &scene, double &dx)
     {
         if (!AiIfc2dSlicer::sliceIfcToBundle(path, o, r) || r.bundle.views.isEmpty()) return false;
@@ -681,6 +707,23 @@ private slots:
                           .arg(c.value("discipline_a_elements").toInt()).arg(c.value("broadphase_candidates_count").toInt())
                           .arg(c.value("confirmed_hard_clash_count").toInt()).arg(c.value("confirmed_touch_count").toInt())
                           .arg(c.value("clearance_violation_count").toInt()).arg(c.value("unverified_candidate_count").toInt()).toUtf8());
+            // Plan and both sections: cut area to be compared with the section of the reference mesh.
+            AiAabb3d all;
+            for (const AiIfcElementGeometry &g : r.geometries) if (g.worldBounds.valid) { all.includePoint(g.worldBounds.min); all.includePoint(g.worldBounds.max); }
+            // Without storeys the plan starts at the lowest point, rounded to a millimetre.
+            const double plan = (idx.indexedStoreys().isEmpty() ? std::round(all.min.z * 1000) / 1000 : idx.indexedStoreys().first().worldZM) + 1.2;
+            for (const char *axis : {"z", "y", "x"}) {
+                AiIfcSliceOptions o;
+                o.views = QStringList{*axis == 'z' ? "plan" : "section"};
+                o.sectionAxis = QLatin1String(axis);
+                o.hasSectionCutCoordM = true;
+                o.sectionCutCoordM = (*axis == 'y' ? 0.47 * all.min.y + 0.53 * all.max.y : 0.47 * all.min.x + 0.53 * all.max.x);
+                AiIfcSliceResult sr; AiLayout2dScene sc; double dx = 0;
+                t.restart();
+                const bool ok = slice(dir + QLatin1Char('/') + name, o, sr, sc, dx);
+                out.write(QStringLiteral("S\t%1\t%2\t%3\t%4\t%5\t%6\n").arg(name).arg(axis).arg(*axis == 'z' ? plan : o.sectionCutCoordM, 0, 'g', 12)
+                              .arg(ok ? cutArea(sc) : 0.0, 0, 'g', 12).arg(t.elapsed()).arg(ok ? sr.warnings.join(QLatin1Char(' ')) : sr.error).toUtf8());
+            }
             for (const AiIfcElementGeometry &g : r.geometries) {
                 const AiAabb3d &b = g.worldBounds;
                 out.write(QStringLiteral("E\t%1\t%2\t%3\t%4\t%5\t%6").arg(name).arg(g.address.stepId).arg(g.ifcClass, aiIfcGeometryAccuracyToString(g.accuracy), g.approximationNote)
@@ -1215,9 +1258,7 @@ private slots:
         o.sectionCutCoordM = .15;
         AiIfcSliceResult r; AiLayout2dScene s; double dx = 0;
         QVERIFY2(slice(write("section_along.ifc", m), o, r, s, dx), qPrintable(r.error));
-        double a = 0;
-        for (const auto &b : s.boundaries) if (b.kind == QLatin1String("rect")) a += b.boundsMm.widthMm() * b.boundsMm.depthMm() / 1e6;
-        CLOSE(a, 16.2, .01);
+        CLOSE(cutArea(s), 16.2, .01);
     }
 
     void sectionAcrossWallAndPosition()
@@ -1256,8 +1297,49 @@ private slots:
         o.sectionCutCoordM = 4;
         AiIfcSliceResult r; AiLayout2dScene s; double dx = 0;
         QVERIFY2(slice(write("section_gable.ifc", m), o, r, s, dx), qPrintable(r.error));
-        for (const auto &b : s.boundaries)
-            if (b.boundsMm.minY > 2900) CLOSE(b.kind == QLatin1String("rect") ? b.boundsMm.widthMm() * b.boundsMm.depthMm() / 1e6 : 6.0, 6.0, .01);
+        CLOSE(cutArea(s), 6.0 + 0.3 * 3.0, .01); // roof and wall
+    }
+
+    void sectionAcrossXIsNotAMirrorImage()
+    {
+        // y grows to the right on the sheet, so the viewer looks to -x: the box at x = 0 is behind the plane x = 2,
+        // the box at x = 4 is behind the viewer.
+        Model m;
+        m.contain({m.element("IFCBUILDINGELEMENTPROXY", "Seen", m.place(m.storeyPl, m.axis3(0, 1, 0)), m.shape({m.box(0, 0, 0, 1, 1, 1)})),
+                   m.element("IFCBUILDINGELEMENTPROXY", "Not seen", m.place(m.storeyPl, m.axis3(4, 6, 0)), m.shape({m.box(0, 0, 0, 1, 1, 1)}))});
+        AiIfcSliceOptions o;
+        o.views = QStringList{"section"};
+        o.sectionAxis = QStringLiteral("x");
+        o.hasSectionCutCoordM = true;
+        o.sectionCutCoordM = 2;
+        AiIfcSliceResult r; AiLayout2dScene s; double dx = 0;
+        QVERIFY2(slice(write("section_view_side.ifc", m), o, r, s, dx), qPrintable(r.error));
+        int lines = 0;
+        for (const auto &sp : s.specialElements) {
+            if (!sp.id.startsWith(QLatin1String("ifc_sec_bg"))) continue;
+            ++lines;
+            QVERIFY(sp.boundsMm.minX - dx > 900 && sp.boundsMm.maxX - dx < 2100);
+        }
+        QCOMPARE(lines, 4);
+        QVERIFY2(!r.warnings.isEmpty(), "the plane cuts nothing, this must be said");
+    }
+
+    void meshWithTJointsIsAClosedBody()
+    {
+        // Unit cube, the top is split in two along x = 0.5, the side faces keep their long edges: closed, 1 m3
+        Model m;
+        const int pts = m.add(QStringLiteral("IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(1.,1.,0.),(0.,1.,0.),(0.,0.,1.),(1.,0.,1.),(1.,1.,1.),(0.,1.,1.),(0.5,0.,1.),(0.5,1.,1.)))"));
+        QStringList f;
+        for (const char *l : {"1,4,3,2", "1,2,6,5", "2,3,7,6", "3,4,8,7", "4,1,5,8", "5,9,10,8", "9,6,7,10"})
+            f << QStringLiteral("#%1").arg(m.add(QStringLiteral("IFCINDEXEDPOLYGONALFACE((%1))").arg(QLatin1String(l))));
+        const int body = m.add(QStringLiteral("IFCPOLYGONALFACESET(#%1,.T.,(%2),$)").arg(pts).arg(f.join(QLatin1Char(','))));
+        m.contain({m.element("IFCBUILDINGELEMENTPROXY", "Cube", m.place(m.storeyPl, m.axis3(0, 0, 0)), m.shape({body}, "Tessellation"))});
+        const QString path = write("t_joints.ifc", m);
+        const auto idx = AiIfcModelIndex::loadFromFile(path);
+        const auto rep = AiIfcGeometryProvider::extractFromIfcFile(path, idx);
+        QCOMPARE(rep.geometries.size(), 1);
+        QVERIFY(rep.geometries.first().hasSolid);
+        CLOSE(rep.geometries.first().netVolumeM3, 1.0, 1e-9);
     }
 
     // ------------------------------------------------------------------ export from the Twin
