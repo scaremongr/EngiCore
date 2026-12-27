@@ -88,6 +88,7 @@ set(AICORE_CORE_HEADERS
     src/core/documents/AiWordPackageMerger.h
     src/core/documents/AiWordReviewEngine.h
     src/core/documents/AiWordSchemaAndIds.h
+    src/core/documents/AiWordReadableText.h
     src/core/documents/AiWordTextOps.h
     src/core/documents/AiWordXmlTools.h
     src/core/documents/AiWordStructureEditor.h

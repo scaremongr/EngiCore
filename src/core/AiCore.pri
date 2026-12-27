@@ -56,6 +56,7 @@ HEADERS += \
     $$PWD/documents/AiWordPackageMerger.h \
     $$PWD/documents/AiWordReviewEngine.h \
     $$PWD/documents/AiWordSchemaAndIds.h \
+    $$PWD/documents/AiWordReadableText.h \
     $$PWD/documents/AiWordTextOps.h \
     $$PWD/documents/AiWordXmlTools.h \
     $$PWD/documents/AiWordStructureEditor.h \

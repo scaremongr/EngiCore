@@ -445,6 +445,11 @@ private slots:
     void addingCommentKeepsOldComments();
     void editLeavesOtherPartsUntouched();
     // redline
+    void editReportsTextThatWasNotFound();
+    void readShowsNumberFormats();
+    void readShowsFormulas_data();
+    void readShowsFormulas();
+    void compareSeesNotesAndPictures();
     void editRandomDocuments_data();
     void editRandomDocuments();
     void editRandomTables_data();
@@ -560,7 +565,8 @@ void TstAuditWord::readMarksHiddenTextLinksAndFootnotePlaces()
     HAS(t, "https://example.org/a");
     HAS(t, "сноска");
     QVERIFY2(t.contains("скрыт") && t.contains("hidden"), "hidden text must be marked");
-    HAS(res(r).value("paragraphs").toArray().at(0).toString(), "2"); // the note number stands at its place
+    HAS(res(r).value("paragraphs").toArray().at(0).toString(), "видимо[сноска 1]"); // Word shows the first note as 1, whatever its id is
+    QCOMPARE(res(r).value("footnotes").toArray().at(0).toObject().value("number").toInt(), 1);
 }
 void TstAuditWord::readMentionsEmbeddedDocument()
 {
@@ -737,6 +743,68 @@ void TstAuditWord::editLeavesOtherPartsUntouched()
     for (const char *n : {"word/header1.xml", "word/footnotes.xml", "word/theme/theme1.xml"}) QCOMPARE(part(o.file, n), part(o.src, n));
 }
 
+void TstAuditWord::editReportsTextThatWasNotFound()
+{
+    for (const bool track : {false, true}) {
+        const Out o = edit(PT("B25"), {{"replacements", J{{"B25", "B30"}, {"К-100", "К-200"}}}, {"track_changes", track}});
+        QVERIFY(ok(o.r));
+        HAS(text(o.r), "К-100");
+    }
+    const Out o = edit(PT("B25"), {{"replacements", J{{"B25", "B30"}}}});
+    QVERIFY(!res(o.r).contains("warnings"));
+}
+void TstAuditWord::readShowsNumberFormats()
+{
+    // ECMA-376 17.9: levels restart after a higher one, letters of russianLower leave out "ё" and "й", a style brings its list
+    Extra x;
+    x.parts << Part{"numbering.xml", root("numbering", "<w:abstractNum w:abstractNumId=\"0\">" + lvl(0, "%1)", "russianLower", 9) + lvl(1, "%1%2-%3", "upperRoman") + lvl(2, "[%2.%3]", "decimalZero") + "</w:abstractNum>"
+                    "<w:abstractNum w:abstractNumId=\"1\"><w:lvl w:ilvl=\"0\"><w:start w:val=\"4\"/><w:numFmt w:val=\"decimal\"/><w:pStyle w:val=\"H\"/><w:lvlText w:val=\"Раздел %1\"/></w:lvl></w:abstractNum>"
+                    "<w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num><w:num w:numId=\"2\"><w:abstractNumId w:val=\"0\"/><w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"1\"/></w:lvlOverride></w:num><w:num w:numId=\"3\"><w:abstractNumId w:val=\"1\"/></w:num>"), "numbering"}
+            << Part{"styles.xml", root("styles", "<w:style w:type=\"paragraph\" w:styleId=\"H\"><w:name w:val=\"H\"/><w:pPr><w:numPr><w:numId w:val=\"3\"/></w:numPr></w:pPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"H2\"><w:name w:val=\"H2\"/><w:basedOn w:val=\"H\"/></w:style>"), "styles"};
+    auto n = [](int l, int num) { return QString("<w:numPr><w:ilvl w:val=\"%1\"/><w:numId w:val=\"%2\"/></w:numPr>").arg(l).arg(num); };
+    const QString body = PT("a", n(0, 1)) + PT("b", n(0, 1)) + PT("c", n(1, 1)) + PT("d", n(1, 1)) + PT("e", n(2, 1)) + PT("f", n(0, 2)) + PT("g", n(1, 2)) + PT("h", "<w:pStyle w:val=\"H\"/>") + PT("i", "<w:pStyle w:val=\"H2\"/>") + PT("j", "<w:pStyle w:val=\"H\"/><w:numPr><w:numId w:val=\"0\"/></w:numPr>") + T({TR({TC(PT("", n(0, 3))), TC("насос")})});
+    QStringList got;
+    const J r = read(body, x);
+    for (const auto &b : res(r).value("ordered_blocks").toArray()) got << b.toObject().value("number").toString();
+    SAME(got.mid(0, 10).join("|"), "и)|к)|кI-01|кII-01|[II.01]|а)|аI-01|Раздел 4|Раздел 5|");
+    HAS(text(r), "Раздел 6"); // a numbered cell without text of its own
+}
+void TstAuditWord::readShowsFormulas_data()
+{
+    QTest::addColumn<QString>("math");
+    QTest::addColumn<QString>("expected");
+    auto r = [](const QString &t) { return "<m:r><m:t>" + t + "</m:t></m:r>"; };
+    auto e = [](const char *tag, const QString &in) { return QString("<m:%1>%2</m:%1>").arg(QLatin1String(tag), in); };
+    QTest::newRow("fraction") << r("σ=") + e("f", e("num", r("N+1")) + e("den", r("2A"))) << "σ=(N+1)/(2A)";
+    QTest::newRow("fraction inside a fraction") << e("f", e("num", r("a")) + e("den", e("f", e("num", r("b")) + e("den", r("c"))))) << "a/(b/c)";
+    QTest::newRow("power of a sum") << e("sSup", e("e", r("a+b")) + e("sup", r("2"))) << "(a+b)^2";
+    QTest::newRow("indices") << e("sSubSup", e("e", r("R")) + e("sub", r("bt")) + e("sup", r("n"))) << "R_{bt}^n";
+    QTest::newRow("root") << e("rad", e("radPr", "<m:degHide m:val=\"1\"/>") + e("deg", {}) + e("e", r("x+1"))) << "√(x+1)";
+    QTest::newRow("cube root") << e("rad", e("deg", r("3")) + e("e", r("x"))) << "корень степени 3 из (x)";
+    QTest::newRow("sum") << e("nary", e("naryPr", "<m:chr m:val=\"∑\"/>") + e("sub", r("i=1")) + e("sup", r("n")) + e("e", r("x"))) << "∑_{i=1}^n x";
+    QTest::newRow("brackets") << e("d", e("dPr", "<m:begChr m:val=\"[\"/><m:endChr m:val=\"]\"/>") + e("e", r("x"))) << "[x]";
+    QTest::newRow("matrix") << e("m", e("mr", e("e", r("1")) + e("e", r("2"))) + e("mr", e("e", r("3")) + e("e", r("4")))) << "[1, 2; 3, 4]";
+    QTest::newRow("function") << e("func", e("fName", r("sin")) + e("e", r("α"))) << "sin(α)";
+}
+void TstAuditWord::readShowsFormulas()
+{
+    QFETCH(QString, math);
+    QFETCH(QString, expected);
+    SAME(res(read(P("<m:oMath>" + math + "</m:oMath>"))).value("paragraphs").toArray().at(0).toString(), expected);
+}
+void TstAuditWord::compareSeesNotesAndPictures()
+{
+    auto cmp = [&](const Extra &a, const Extra &b, const QString &body) { return res(AiEngineeringTools::compareDocumentVersions({{"file_path_old", doc(body, a)}, {"file_path_new", doc(body, b)}})).value("identical"); };
+    Extra a, b;
+    a.parts << notes("100 кПа"); b.parts << notes("200 кПа");
+    const QString n = P(R("a") + fnRef(2));
+    QVERIFY(cmp(a, a, n).toBool());
+    QVERIFY(!cmp(a, b, n).toBool(true));
+    Extra p, q;
+    for (Extra *x : {&p, &q}) x->rels << Rel{"rId9", "image", "media/image1.png"};
+    p.parts << Part{"media/image1.png", "PNG1", ""}; q.parts << Part{"media/image1.png", "PNG2", ""};
+    QVERIFY(!cmp(p, q, P(pic(1, "rId9"))+PT("a")).toBool(true));
+}
 void TstAuditWord::editRandomDocuments_data()
 {
     QTest::addColumn<int>("seed");

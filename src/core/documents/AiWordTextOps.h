@@ -51,7 +51,7 @@ inline void collectParagraphText(const QDomElement &from, ParagraphText &out)
             const QString kind = mpAttrLocal(ch, QStringLiteral("type"));
             barrier = !kind.isEmpty() && kind != QLatin1String("textWrapping");
             s = barrier ? QString(textBarrier()) : QStringLiteral("\n");
-        } else if (t == QLatin1String("noBreakHyphen")) s = QString(QChar(0x2011));
+        } else if (t == QLatin1String("noBreakHyphen")) s = QStringLiteral("-"); // read and written as a plain hyphen
         else if (t == QLatin1String("softHyphen")) s = QString(QChar(0x00AD));
         else if (solid.contains(t)) { s = QString(textBarrier()); barrier = true; }
         else { collectParagraphText(ch, out); continue; }
@@ -119,6 +119,7 @@ struct TextMatch
     int start = 0;
     int end = 0;
     QString replacement;
+    int rule = -1;
     bool same = false; // a rule that maps the text to itself: it protects the place and is not counted
 };
 
@@ -126,7 +127,15 @@ struct TextMatch
 struct TextRules
 {
     QList<QPair<QString, QString>> list;
+    mutable QHash<int, int> used; // replacements made by each rule
 
+    /// Texts that no replacement was made for.
+    QStringList notFound() const
+    {
+        QStringList out;
+        for (int i = 0; i < list.size(); ++i) if (list[i].first != list[i].second && !used.value(i)) out.append(list[i].first);
+        return out;
+    }
     void add(const QString &from, const QString &to)
     {
         const QString f = xmlSafeText(from);
@@ -150,7 +159,7 @@ struct TextRules
             if (best < 0) break;
             const auto &r = list[best];
             const int at = int(next[best]);
-            out.append({at, at + int(r.first.size()), r.second, r.first == r.second});
+            out.append({at, at + int(r.first.size()), r.second, best, r.first == r.second});
             pos = at + r.first.size();
         }
         return out;
@@ -193,6 +202,7 @@ inline int replaceInParagraph(QDomDocument &dom, const QDomElement &p, const Tex
             first = false;
         }
         ++done;
+        ++rules.used[m.rule];
     }
     for (TextPiece &pc : pt.pieces) {
         if (!pc.changed) continue;
@@ -321,10 +331,25 @@ int trackReplacements(QDomDocument &dom, const QDomElement &p, const TextRules &
     int done = 0;
     for (int i = int(found.size()) - 1; i >= 0; --i) {
         if (found[i].same) continue;
-        if (!trackReplacement(dom, pt, found[i].start, found[i].end, found[i].replacement, stamp, nextId).isEmpty()) ++done;
+        if (trackReplacement(dom, pt, found[i].start, found[i].end, found[i].replacement, stamp, nextId).isEmpty()) continue;
+        ++done;
+        ++rules.used[found[i].rule];
     }
     return done;
 }
+
+/// Table rows and cells in reading order, those inside content controls included.
+inline void collectTableParts(const QDomElement &from, const QString &tag, QList<QDomElement> &out)
+{
+    static const QSet<QString> wrap{QStringLiteral("sdt"), QStringLiteral("sdtContent"), QStringLiteral("customXml"), QStringLiteral("smartTag")};
+    for (QDomElement ch = from.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+        const QString t = mpLocalTag(ch);
+        if (t == tag) out.append(ch);
+        else if (wrap.contains(t)) collectTableParts(ch, tag, out);
+    }
+}
+inline QList<QDomElement> tableRows(const QDomElement &tbl) { QList<QDomElement> v; collectTableParts(tbl, QStringLiteral("tr"), v); return v; }
+inline QList<QDomElement> rowCells(const QDomElement &tr) { QList<QDomElement> v; collectTableParts(tr, QStringLiteral("tc"), v); return v; }
 
 /// Every paragraph below the element, those of text boxes and nested tables included. A legacy copy (mc:Fallback) is marked.
 struct ParagraphRef
@@ -352,25 +377,18 @@ inline QDomElement elementAtBlockPath(const QDomElement &partRoot, const QString
         const QString name = s.section(QLatin1Char('['), 0, 0);
         int left = s.contains(QLatin1Char('[')) ? s.section(QLatin1Char('['), 1).section(QLatin1Char(']'), 0, 0).toInt() : 0;
         QDomElement hit;
+        if (name == QLatin1String("tr") || name == QLatin1String("tc")) { // counted through content controls, as the model does
+            const QList<QDomElement> v = name == QLatin1String("tr") ? tableRows(at) : rowCells(at);
+            if (left < 0 || left >= v.size()) return {};
+            at = v[left];
+            continue;
+        }
         for (QDomElement ch = at.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) if (mpLocalTag(ch) == name && left-- == 0) { hit = ch; break; }
         if (hit.isNull()) return {};
-        at = hit;
+        at = name == QLatin1String("AlternateContent") ? hit.firstChildElement() : hit;
     }
     return at;
 }
-
-/// Table rows and cells in reading order, those inside content controls included.
-inline void collectTableParts(const QDomElement &from, const QString &tag, QList<QDomElement> &out)
-{
-    static const QSet<QString> wrap{QStringLiteral("sdt"), QStringLiteral("sdtContent"), QStringLiteral("customXml"), QStringLiteral("smartTag")};
-    for (QDomElement ch = from.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-        const QString t = mpLocalTag(ch);
-        if (t == tag) out.append(ch);
-        else if (wrap.contains(t)) collectTableParts(ch, tag, out);
-    }
-}
-inline QList<QDomElement> tableRows(const QDomElement &tbl) { QList<QDomElement> v; collectTableParts(tbl, QStringLiteral("tr"), v); return v; }
-inline QList<QDomElement> rowCells(const QDomElement &tr) { QList<QDomElement> v; collectTableParts(tr, QStringLiteral("tc"), v); return v; }
 
 /// Gives the paragraph a new text. Pictures, note marks, fields and bookmarks stay; the look is that of the old first character.
 inline void setParagraphText(QDomDocument &dom, QDomElement p, const QString &raw, const QDomElement &rPr = QDomElement())

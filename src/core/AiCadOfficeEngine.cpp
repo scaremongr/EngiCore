@@ -15,6 +15,7 @@
 #include "documents/AiExcelWorkbookModel.h"
 #include "documents/AiOoxmlPackage.h"
 #include "documents/AiWordDocumentModel.h"
+#include "documents/AiWordReviewEngine.h"
 #include "documents/AiWordSchemaAndIds.h"
 #include "documents/AiWordTextOps.h"
 #include "engineering/AiIfc2dSlicer.h"
@@ -1492,13 +1493,44 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
         int nextOffsetChars = offsetChars;
         bool truncated = false;
 
+        // external addresses behind the text of links
+        auto addLinks = [](QJsonObject &item, const QList<AiWordBlock> &blocks) {
+            QJsonArray links;
+            std::function<void(const QList<AiWordBlock> &)> walk = [&](const QList<AiWordBlock> &list) {
+                for (const AiWordBlock &b : list) {
+                    if (b.kind == AiWordBlock::Kind::Paragraph) for (const auto &l : b.paragraph.links) links.append(QJsonObject{{"text", l.first}, {"target", l.second}});
+                    if (b.kind == AiWordBlock::Kind::Table) for (const AiWordTableRow &r : b.table.rows) for (const AiWordTableCell &c : r.cells) walk(c.blocks);
+                    walk(b.sdtBlocks);
+                }
+            };
+            walk(blocks);
+            if (!links.isEmpty()) item.insert(QStringLiteral("links"), links);
+        };
+        // merged cells that begin in the given rows; columns are counted on the table grid
+        auto mergedCells = [](const AiWordTable &table, int fromRow, int toRow) {
+            QJsonArray out;
+            for (int r = fromRow; r < toRow; ++r) {
+                for (const AiWordTableCell &c : table.rows.at(r).cells) {
+                    if (c.vMerge == QLatin1String("continue")) continue;
+                    int down = 1;
+                    for (int k = r + 1; c.vMerge == QLatin1String("restart") && k < table.rows.size(); ++k) {
+                        const auto &below = table.rows.at(k).cells;
+                        if (!std::any_of(below.begin(), below.end(), [&](const AiWordTableCell &b) { return b.gridCol == c.gridCol && b.vMerge == QLatin1String("continue"); })) break;
+                        ++down;
+                    }
+                    if (c.gridSpan > 1 || down > 1) out.append(QJsonObject{{"row", r}, {"grid_col", c.gridCol}, {"col_span", c.gridSpan}, {"row_span", down}});
+                }
+            }
+            return out;
+        };
+
         std::function<void(const QList<AiWordBlock> &)> appendBlocks = [&](const QList<AiWordBlock> &blocks) {
             for (const AiWordBlock &blk : blocks) {
                 if (AiToolCancellation::isCancelled()) {
                     return;
                 }
                 if (blk.kind == AiWordBlock::Kind::Paragraph) {
-                    const QString txt = blk.paragraph.text.trimmed();
+                    const QString txt = blk.paragraph.readable.trimmed();
                     if (txt.isEmpty()) continue;
                     const int itemLen = txt.size();
                     if (seenChars + itemLen > offsetChars) {
@@ -1506,13 +1538,17 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                             const int skip = qMax(0, offsetChars - seenChars);
                             const QString part = txt.mid(skip, maxChars - returnedChars);
                             paragraphs.append(part);
-                            orderedBlocks.append(QJsonObject{
+                            QJsonObject item{
                                 {"type", QStringLiteral("paragraph")},
                                 {"text", part},
                                 {"section_index", blk.sectionIndex},
                                 {"parent_heading", blk.parentHeadingText},
                                 {"block_path", blk.paragraph.locator.blockPath}
-                            });
+                            };
+                            if (!blk.paragraph.numberText.isEmpty()) item.insert(QStringLiteral("number"), blk.paragraph.numberText);
+                            if (!blk.paragraph.hiddenTexts.isEmpty()) item.insert(QStringLiteral("hidden_text"), QJsonArray::fromStringList(blk.paragraph.hiddenTexts));
+                            addLinks(item, {blk});
+                            orderedBlocks.append(item);
                             returnedChars += part.size();
                             nextOffsetChars = seenChars + skip + part.size();
                             if (skip + part.size() < itemLen) truncated = true;
@@ -1523,17 +1559,20 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                     seenChars += itemLen;
                 } else if (blk.kind == AiWordBlock::Kind::Table) {
                     QJsonArray tblRows;
+                    int firstRow = -1, rowNo = -1;
                     for (const AiWordTableRow &row : blk.table.rows) {
+                        ++rowNo;
                         QJsonArray rowCells;
                         int rowLen = 0;
                         for (const AiWordTableCell &cell : row.cells) {
-                            const QString joined = cell.plainText().trimmed();
+                            const QString joined = cell.readableText().trimmed();
                             rowCells.append(joined);
                             rowLen += joined.size();
                         }
                         const int effRowLen = qMax(1, rowLen);
                         if (seenChars + effRowLen > offsetChars) {
                             if (returnedChars < maxChars) {
+                                if (firstRow < 0) firstRow = rowNo;
                                 tblRows.append(rowCells);
                                 returnedChars += effRowLen;
                                 nextOffsetChars = seenChars + effRowLen;
@@ -1545,14 +1584,20 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                     }
                     if (!tblRows.isEmpty()) {
                         tables.append(tblRows);
-                        orderedBlocks.append(QJsonObject{
+                        QJsonObject item{
                             {"type", QStringLiteral("table")},
                             {"rows", tblRows},
                             {"table_index", blk.table.tableIndex},
                             {"section_index", blk.table.sectionIndex},
                             {"parent_heading", blk.table.parentHeadingText},
                             {"block_path", blk.table.locator.blockPath}
-                        });
+                        };
+                        const QJsonArray merged = mergedCells(blk.table, firstRow, firstRow + int(tblRows.size()));
+                        if (!merged.isEmpty()) item.insert(QStringLiteral("merged_cells"), merged);
+                        if (firstRow > 0) item.insert(QStringLiteral("first_row"), firstRow);
+                        if (tblRows.size() < blk.table.rows.size()) item.insert(QStringLiteral("rows_in_table"), int(blk.table.rows.size()));
+                        addLinks(item, {blk});
+                        orderedBlocks.append(item);
                     }
                 } else if (blk.kind == AiWordBlock::Kind::ContentControl) {
                     appendBlocks(blk.sdtBlocks);
@@ -1570,6 +1615,7 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
         QJsonArray headersFooters;
         QJsonArray footnotesJson;
         QJsonArray endnotesJson;
+        QJsonArray commentsJson;
         QJsonArray unsupportedParts;
         {
             if (offsetChars == 0) {
@@ -1577,7 +1623,7 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                     for (const AiWordPartModel &pm : list) {
                         QStringList lines;
                         for (const AiWordBlock &b : pm.blocks) {
-                            const QString t = b.plainText().trimmed();
+                            const QString t = b.readableText().trimmed();
                             if (!t.isEmpty()) lines.append(t);
                         }
                         if (!lines.isEmpty()) {
@@ -1600,6 +1646,14 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
                 }
                 for (const AiWordNote &en : docModel.endnotes) {
                     endnotesJson.append(en.toJson());
+                }
+                AiWordReviewInventory review;
+                if (!docModel.comments.isEmpty() && AiWordReviewEngine::inspectReviewItems(activePath, review)) {
+                    for (const AiWordCommentThreadItem &c : review.comments) {
+                        QJsonObject o{{"id", c.id}, {"author", c.author}, {"date", c.date}, {"text", c.text}, {"anchored_text", c.anchoredText.left(300)}, {"resolved", c.resolved}};
+                        if (!c.parentId.isEmpty()) o.insert(QStringLiteral("reply_to"), c.parentId);
+                        commentsJson.append(o);
+                    }
                 }
             }
 
@@ -1658,6 +1712,7 @@ QJsonObject AiCadOfficeEngine::readDocumentContent(const QJsonObject &args)
         };
         if (!footnotesJson.isEmpty()) out.insert("footnotes", footnotesJson);
         if (!endnotesJson.isEmpty()) out.insert("endnotes", endnotesJson);
+        if (!commentsJson.isEmpty()) out.insert("comments", commentsJson);
         if (!docModel.trackedChanges.isEmpty()) out.insert("tracked_changes_count", docModel.trackedChanges.size());
         if (!docModel.limitations.isEmpty()) out.insert("limitations", QJsonArray::fromStringList(docModel.limitations));
         if (!docModel.unsupportedFeatures.isEmpty()) {
@@ -5933,6 +5988,11 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
     AiWordXml::TextRules rules;
     for (auto it = replacements.constBegin(); it != replacements.constEnd(); ++it) rules.add(it.key(), it.value().toVariant().toString());
     rules.sort();
+    AiWordXml::TextRules trackedRules; // always recorded as changes, whatever the mode
+    const QJsonObject trackedOnly = args.value(QStringLiteral("tracked_replacements")).toObject();
+    for (auto it = trackedOnly.constBegin(); it != trackedOnly.constEnd(); ++it) trackedRules.add(it.key(), it.value().toVariant().toString());
+    trackedRules.sort();
+    if (!trackedRules.list.isEmpty()) reserveRevisionIds();
     int crossingMatches = 0;
     QStringList boundControls;
     auto applyReplacementsToDom = [&](QDomDocument &dom, const AiWordXml::TextRules &what, bool tracked) {
@@ -5996,6 +6056,7 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
                 applyReplacementsToDom(dom, rules, false);
             } else {
                 applyReplacementsToDom(dom, rules, trackChangesMode);
+                applyReplacementsToDom(dom, trackedRules, true);
 
                 // Append rows to an existing table preserving last row's GOST formatting
                 // (uses unified AiWordProEngine::collectIndexedTables + prepareClonedTableRow)
@@ -6061,21 +6122,12 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
                 renderCtx.currentGeom.landscape = land;
                 return WordOoxml::renderPagesOrBlocksXml(QJsonArray(), blks, renderCtx);
             };
-            AiWordProEngine::applyAdvancedEditsToWorkDir(workDir, dom, args, renderCtx.landscape, renderBlocksCb, advStats);
-            if (trackChangesMode && advStats.trackedChangesApplied > 0) {
-                AiWordProEngine::enableTrackRevisionsInSettings(workDir);
-            }
+            QJsonObject otherEdits = args;
+            otherEdits.remove(QStringLiteral("tracked_replacements")); // done above
+            AiWordProEngine::applyAdvancedEditsToWorkDir(workDir, dom, otherEdits, renderCtx.landscape, renderBlocksCb, advStats);
         } else {
             applyReplacementsToDom(dom, rules, trackChangesMode);
-            const QJsonObject trackedOnly = args.value(QStringLiteral("tracked_replacements")).toObject();
-            if (!trackedOnly.isEmpty()) {
-                AiWordXml::TextRules tr;
-                for (auto it = trackedOnly.constBegin(); it != trackedOnly.constEnd(); ++it) tr.add(it.key(), it.value().toVariant().toString());
-                tr.sort();
-                reserveRevisionIds();
-                applyReplacementsToDom(dom, tr, true);
-                if (advStats.trackedChangesApplied > 0) AiWordProEngine::enableTrackRevisionsInSettings(workDir);
-            }
+            applyReplacementsToDom(dom, trackedRules, true);
             // W3-14: Support stamp/table cell edits inside header*.xml / footer*.xml
             const QString rootTag = dom.documentElement().tagName();
             const bool isHdr = rootTag.endsWith(QLatin1String("hdr"));
@@ -6151,6 +6203,15 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
             if (inHeader && !headerCellsDone.contains(k)) {
                 advStats.warnings.append(QStringLiteral("edit_table_cells: в колонтитулах нет ячейки, указанной в операции %1 (строка %2, столбец %3); она не изменена.").arg(k + 1).arg(co.value(QStringLiteral("row")).toInt(-1)).arg(co.value(QStringLiteral("col")).toInt(-1)));
             }
+        }
+        if (advStats.trackedChangesApplied > 0) AiWordProEngine::enableTrackRevisionsInSettings(workDir);
+        QStringList notFound = rules.notFound() + trackedRules.notFound();
+        if (!notFound.isEmpty() && replacedCount + advStats.trackedChangesApplied > 0) {
+            bool written = false; // text as read_document_content shows it, not as it is typed
+            static const QRegularExpression shown(QStringLiteral("[⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉]|\\^\\{|_\\{|\\[сноска|\\[надпись"));
+            for (QString &s : notFound) { written = written || s.contains(shown); s = s.left(80); }
+            advStats.warnings.append(QStringLiteral("Не найдено в документе и не заменено: «%1».").arg(notFound.join(QStringLiteral("», «"))) +
+                                     (written ? QStringLiteral(" Степени, индексы, сноски и надписи стоят в документе отдельно от строки: ищите текст до или после них.") : QString()));
         }
         if (crossingMatches > 0) {
             advStats.warnings.append(QStringLiteral("Не заменено совпадений: %1. Искомый текст проходит через поле, рисунок, знак сноски или формулу; замените части до и после них отдельно.").arg(crossingMatches));
