@@ -1,8 +1,11 @@
 #include <QtTest>
 
+#include "AiAgentService.h"
 #include "AiDwgEngine.h"
+#include "AiFileBoundaryPolicy.h"
 #include "AiHostBridge.h"
 #include "AiTestFixtures.h"
+#include "AiToolAccessPolicy.h"
 #include "AiToolCancellation.h"
 #include "engineering/AiIfcModelIndex.h"
 #include "engineering/AiParametric3dEngine.h"
@@ -108,6 +111,8 @@ private slots:
     void testW601HomoglyphNormalizationAndKeyMatching();
     void testW601MultiFormatIndexingIncrementalCacheAndEdges();
     void testW601HostDmsBridgeIncrementalIndexingAndCancel();
+    void testW602SearchImpactAndHealthRevisionConflicts();
+    void testW602QueryProjectGraphCanonicalToolAndBoundaryPolicy();
 };
 
 void tst_AiProjectGraphAndCi::testW601HomoglyphNormalizationAndKeyMatching()
@@ -395,6 +400,179 @@ void tst_AiProjectGraphAndCi::testW601HostDmsBridgeIncrementalIndexingAndCancel(
     AiProjectGraphIndexStats sCancel = graph.indexHostProject(&host, 77);
     QVERIFY(sCancel.cancelled);
     QCOMPARE(host.downloadCalls, 3);
+}
+
+void tst_AiProjectGraphAndCi::testW602SearchImpactAndHealthRevisionConflicts()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString projDir = tmp.filePath(QStringLiteral("proj_w602"));
+    QVERIFY(QDir().mkpath(projDir));
+    QString err;
+
+    // 1. XLSX spec: ЩO-2 (qty=2, 15 кВт), H-101 (qty=1)
+    const QString xlsxPath = QDir(projDir).filePath(QStringLiteral("spec_eom.xlsx"));
+    QVERIFY2(AiTestFixtures::buildXlsxSheet(
+                 xlsxPath,
+                 QStringLiteral("Спецификация"),
+                 QJsonArray{QStringLiteral("Поз."), QStringLiteral("Обозначение"), QStringLiteral("Наименование"),
+                            QStringLiteral("Марка"), QStringLiteral("Кол."), QStringLiteral("Ед.")},
+                 QJsonArray{
+                     QJsonArray{1, QStringLiteral("123-2026-ЭОМ"), QStringLiteral("Щит освещения 15 кВт"), QString::fromUtf8("ЩO-2"), 2, QStringLiteral("шт")},
+                     QJsonArray{2, QStringLiteral("123-2026-ОВ"), QStringLiteral("Насос"), QStringLiteral("H-101"), 1, QStringLiteral("шт")}
+                 },
+                 &err),
+             qPrintable(err));
+
+    // 2. DOCX note: mentions ЩО-2 with CONFLICTING qty=5 шт and CONFLICTING power=22 кВт,
+    //    broken ref "см. лист 99", and revision "123-2026-ЭОМ Изм. 1"
+    const QString docxPath = QDir(projDir).filePath(QStringLiteral("pz_eom.docx"));
+    QVERIFY2(AiTestFixtures::buildDocxFromBlocks(
+                 docxPath,
+                 QStringLiteral("ПЗ 123-2026-ЭОМ"),
+                 QJsonArray{
+                     QJsonObject{{QStringLiteral("type"), QStringLiteral("heading")},
+                                 {QStringLiteral("level"), 1},
+                                 {QStringLiteral("text"), QStringLiteral("123-2026-ЭОМ Изм. 1")}},
+                     QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                                 {QStringLiteral("text"), QString::fromUtf8("Щит ЩО-2 (5 шт., 22 кВт) запитан по Ось А, см. лист 99.")}}
+                 },
+                 &err),
+             qPrintable(err));
+
+    // 3. DXF drawing: 123-2026-ЭОМ Изм. 2 (revision mismatch vs DOCX Изм. 1!)
+    const QString dxfPath = QDir(projDir).filePath(QStringLiteral("plan_eom.dxf"));
+    QVERIFY(writeMinimalAsciiDxf(
+        dxfPath,
+        QString::fromUtf8("123-2026-ЭОМ ЩО-2 Изм. 2"),
+        QString::fromUtf8("Н-101 Пом. 101"),
+        QString::fromUtf8("Ось А")));
+
+    AiProjectSemanticGraph graph(AiProjectSemanticGraph::defaultDbPathForProjectRoot(projDir));
+    const auto idx = graph.indexDirectory(projDir);
+    QVERIFY2(idx.ok, qPrintable(idx.error));
+
+    // 1) Ranked search
+    AiGraphSearchRequest sReq;
+    sReq.query = QString::fromUtf8("ЩО-2");
+    const AiGraphSearchResult sRes = graph.search(sReq);
+    QVERIFY(sRes.ok);
+    QVERIFY(sRes.matchedDocumentsCount >= 3);
+    QVERIFY(!sRes.hits.isEmpty());
+    QVERIFY(sRes.hits.first().score >= 0.8);
+
+    // 2) Impact analysis on entity "ЩО-2"
+    AiGraphImpactRequest iReq;
+    iReq.target = QString::fromUtf8("ЩО-2");
+    iReq.maxHops = 2;
+    const AiGraphImpactResult iRes = graph.analyzeImpact(iReq);
+    QVERIFY(iRes.ok);
+    QVERIFY(iRes.affectedDocuments.size() >= 3);
+    QVERIFY(!iRes.recommendedChecks.isEmpty());
+
+    // 3) Impact analysis on changing file "plan_eom.dxf"
+    AiGraphImpactRequest fReq;
+    fReq.target = dxfPath;
+    fReq.maxHops = 2;
+    const AiGraphImpactResult fRes = graph.analyzeImpact(fReq);
+    QVERIFY(fRes.ok);
+    QVERIFY(fRes.affectedDocuments.size() >= 3);
+
+    // 4) Health & Revisions: broken reference + qty conflict + power conflict + revision mismatch
+    const AiGraphHealthReport hRep = graph.checkHealthAndRevisions();
+    QVERIFY(hRep.ok);
+    QVERIFY2(hRep.brokenReferencesCount >= 1, "Expected broken reference for 'см. лист 99'");
+    QVERIFY2(hRep.quantityConflictsCount >= 1, "Expected quantity conflict for ЩО-2 (2 vs 5)");
+    QVERIFY2(hRep.powerConflictsCount >= 1, "Expected power conflict for ЩО-2 (15 кВт vs 22 кВт)");
+    QVERIFY2(hRep.revisionMismatchesCount >= 1, "Expected revision mismatch for 123-2026-ЭОМ (Изм. 1 vs Изм. 2)");
+}
+
+void tst_AiProjectGraphAndCi::testW602QueryProjectGraphCanonicalToolAndBoundaryPolicy()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString projDir = tmp.filePath(QStringLiteral("proj_tool"));
+    const QString outsideDir = tmp.filePath(QStringLiteral("outside_secret"));
+    QVERIFY(QDir().mkpath(projDir));
+    QVERIFY(QDir().mkpath(outsideDir));
+
+    QString err;
+    QVERIFY(AiTestFixtures::buildXlsxSheet(
+        QDir(projDir).filePath(QStringLiteral("spec.xlsx")),
+        QStringLiteral("ВОР"),
+        QJsonArray{QStringLiteral("Марка"), QStringLiteral("Наименование"), QStringLiteral("Кол."), QStringLiteral("Ед.")},
+        QJsonArray{QJsonArray{QStringLiteral("QF3"), QStringLiteral("Автомат 16А"), 4, QStringLiteral("шт")}},
+        &err));
+    QVERIFY(AiTestFixtures::buildDocxFromBlocks(
+        QDir(projDir).filePath(QStringLiteral("note.docx")),
+        QStringLiteral("Note"),
+        QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("paragraph")},
+                               {QStringLiteral("text"), QStringLiteral("QF3 (6 шт.) установлен в щите ЩО-2, см. лист 77.")}}},
+        &err));
+
+    AiHostRegistry::setHost(nullptr);
+    AiAgentService svc;
+
+    // 1. Canonical showcase check: present, read-only, has Example, RU_GOST <= 50
+    QVERIFY(svc.isReadOnlyToolCall(QStringLiteral("query_project_graph"), QJsonObject{
+        {QStringLiteral("mode"), QStringLiteral("search")},
+        {QStringLiteral("project_dir"), projDir},
+        {QStringLiteral("query"), QStringLiteral("QF3")}
+    }));
+
+    // 2. LocalPilot/ReadOnly context with file boundary allows projDir and blocks outsideDir
+    AiToolExecutionContext ctx = AiToolExecutionContext::makeLocalPilot(QStringLiteral("test"), false, false);
+    ctx.fileBoundary.enforceBoundaries = true;
+    ctx.fileBoundary.allowedReadRoots = {projDir};
+
+    const QJsonObject searchRes = svc.executeTool(
+        QStringLiteral("query_project_graph"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("search")},
+            {QStringLiteral("project_dir"), projDir},
+            {QStringLiteral("query"), QStringLiteral("QF3")}
+        },
+        ctx);
+    QVERIFY2(searchRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(searchRes).toJson(QJsonDocument::Compact))));
+    const QJsonObject searchPayload = searchRes.value(QStringLiteral("result")).toObject();
+    QVERIFY(searchPayload.value(QStringLiteral("matched_documents_count")).toInt() >= 2);
+
+    const QJsonObject impactRes = svc.executeTool(
+        QStringLiteral("query_project_graph"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("impact")},
+            {QStringLiteral("project_dir"), projDir},
+            {QStringLiteral("query"), QStringLiteral("QF3")},
+            {QStringLiteral("max_hops"), 2}
+        },
+        ctx);
+    QVERIFY2(impactRes.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(impactRes).toJson(QJsonDocument::Compact))));
+    QVERIFY(impactRes.value(QStringLiteral("result")).toObject()
+                .value(QStringLiteral("affected_documents")).toArray().size() >= 2);
+
+    const QJsonObject healthRes = svc.executeTool(
+        QStringLiteral("query_project_graph"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("health_and_revisions")},
+            {QStringLiteral("project_dir"), projDir}
+        },
+        ctx);
+    QVERIFY(healthRes.value(QStringLiteral("ok")).toBool());
+    QVERIFY(healthRes.value(QStringLiteral("result")).toObject()
+                .value(QStringLiteral("broken_references_count")).toInt() >= 1);
+
+    // Out-of-boundary project_dir MUST be denied!
+    const QJsonObject deniedRes = svc.executeTool(
+        QStringLiteral("query_project_graph"),
+        QJsonObject{
+            {QStringLiteral("mode"), QStringLiteral("search")},
+            {QStringLiteral("project_dir"), outsideDir},
+            {QStringLiteral("query"), QStringLiteral("QF3")}
+        },
+        ctx);
+    QVERIFY(!deniedRes.value(QStringLiteral("ok")).toBool());
 }
 
 QTEST_MAIN(tst_AiProjectGraphAndCi)

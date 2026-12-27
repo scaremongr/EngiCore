@@ -125,6 +125,103 @@ struct AICORE_EXPORT AiProjectGraphIndexStats {
     QJsonObject toJson() const;
 };
 
+/// Parameters for ranked cross-project entity search.
+struct AICORE_EXPORT AiGraphSearchRequest {
+    QString query;
+    QStringList entityKinds;
+    QStringList formats;
+    int limit = 30;
+    bool forceLikeFallback = false;
+};
+
+struct AICORE_EXPORT AiGraphSearchHit {
+    AiGraphEntity entity;
+    double score = 0.0;
+    QString matchReason;
+
+    QJsonObject toJson() const;
+};
+
+struct AICORE_EXPORT AiGraphSearchResult {
+    bool ok = false;
+    bool usedFts5 = false;
+    QString query;
+    QString normalizedQuery;
+    int totalDocumentsIndexed = 0;
+    int matchedDocumentsCount = 0;
+    QList<AiGraphSearchHit> hits;
+    qint64 elapsedMs = 0;
+    QString error;
+
+    QJsonObject toJson() const;
+};
+
+/// Parameters & result for 1..N-hop Impact Analysis ("what is affected if entity/file changes").
+struct AICORE_EXPORT AiGraphImpactRequest {
+    QString target;       // entity mark, ESKD code, axis, doc code, or file path/name
+    int maxHops = 2;      // clamped to 1..4
+    int maxNodes = 200;
+};
+
+struct AICORE_EXPORT AiGraphAffectedDocument {
+    QString docKey;
+    QString filePath;
+    int hostDocId = 0;
+    QString format;
+    QString docCode;
+    QString docRevision;
+    int hopDistance = 0;
+    QStringList reasons;
+    QList<AiGraphEntity> matchedEntities;
+
+    QJsonObject toJson() const;
+};
+
+struct AICORE_EXPORT AiGraphImpactResult {
+    bool ok = false;
+    QString target;
+    QString normalizedTarget;
+    int maxHops = 2;
+    QList<AiGraphEntity> seedEntities;
+    QList<AiGraphAffectedDocument> affectedDocuments;
+    QList<AiGraphEdge> traversedEdges;
+    QStringList recommendedChecks;
+    qint64 elapsedMs = 0;
+    QString error;
+
+    QJsonObject toJson() const;
+};
+
+/// Single integrity / revision / consistency finding from health_and_revisions.
+struct AICORE_EXPORT AiGraphHealthIssue {
+    QString code;        // "broken_reference" | "unresolved_xref" | "quantity_conflict" | "power_conflict" | "revision_mismatch"
+    QString severity;    // "error" | "warning" | "info"
+    QString linkKey;
+    QString summary;
+    AiGraphLocator locatorA;
+    AiGraphLocator locatorB;
+    QJsonObject details;
+
+    QJsonObject toJson() const;
+};
+
+struct AICORE_EXPORT AiGraphHealthReport {
+    bool ok = false;
+    int totalDocuments = 0;
+    int totalEntities = 0;
+    int totalEdges = 0;
+    int brokenReferencesCount = 0;
+    int unresolvedXrefsCount = 0;
+    int quantityConflictsCount = 0;
+    int powerConflictsCount = 0;
+    int revisionMismatchesCount = 0;
+    QList<AiGraphHealthIssue> issues;
+    qint64 elapsedMs = 0;
+    QString error;
+
+    QJsonObject toJson() const;
+};
+
 /// Incremental SQLite + FTS5 semantic graph ("LSP for an engineering project")
 /// across DWG/DXF, XLSX, DOCX, PDF, and IFC/STEP documents (local folder or DMS via IAiHostBridge).
 class AICORE_EXPORT AiProjectSemanticGraph
@@ -163,6 +260,10 @@ public:
                                         int limit = 50,
                                         bool *usedFts5Out = nullptr,
                                         bool forceLikeFallback = false) const;
+
+    AiGraphSearchResult search(const AiGraphSearchRequest &req) const;
+    AiGraphImpactResult analyzeImpact(const AiGraphImpactRequest &req) const;
+    AiGraphHealthReport checkHealthAndRevisions() const;
 
 private:
     QString mDbPath;

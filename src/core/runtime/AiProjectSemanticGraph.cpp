@@ -319,7 +319,7 @@ QString extractRevisionNumber(const QString &text)
 {
     static const QRegularExpression re(
         QStringLiteral("(?:изм\\.?|rev\\.?|ревизия)\\s*[:№#]?\\s*(\\d{1,3})"),
-        QRegularExpression::CaseInsensitiveOption);
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
     const QRegularExpressionMatch m = re.match(text);
     return m.hasMatch() ? m.captured(1).trimmed() : QString();
 }
@@ -327,8 +327,8 @@ QString extractRevisionNumber(const QString &text)
 double extractPowerKw(const QString &text, bool *foundOut = nullptr)
 {
     static const QRegularExpression re(
-        QStringLiteral("(\\d+(?:[.,]\\d+)?)\\s*(?:квт|kw)\\b"),
-        QRegularExpression::CaseInsensitiveOption);
+        QStringLiteral("(\\d+(?:[.,]\\d+)?)\\s*(?:квт|kw)(?![\\p{L}\\p{N}])"),
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
     const QRegularExpressionMatch m = re.match(text);
     if (!m.hasMatch()) {
         if (foundOut) *foundOut = false;
@@ -345,8 +345,8 @@ double extractPowerKw(const QString &text, bool *foundOut = nullptr)
 double extractInlineQuantity(const QString &text, QString *unitOut = nullptr, bool *foundOut = nullptr)
 {
     static const QRegularExpression re(
-        QStringLiteral("(\\d+(?:[.,]\\d+)?)\\s*(шт\\.?|pcs|компл\\.?|к-т|м2|м3|кг|м\\b)"),
-        QRegularExpression::CaseInsensitiveOption);
+        QStringLiteral("(\\d+(?:[.,]\\d+)?)\\s*(шт\\.?|pcs|компл\\.?|к-т|м2|м3|кг|м(?![\\p{L}\\p{N}]))"),
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
     const QRegularExpressionMatch m = re.match(text);
     if (!m.hasMatch()) {
         if (foundOut) *foundOut = false;
@@ -465,7 +465,7 @@ void extractMentionsFromText(ExtractionContext &ctx,
     // 3. Cross-references: "см. лист 2", "см. л. 3", "см. чертеж 123-2026-ЭОМ", "see sheet 4"
     static const QRegularExpression sheetRefRe(
         QStringLiteral("(?:см\\.?|смотри|see)\\s+(?:лист|л\\.?|sheet)\\s*№?\\s*([0-9]{1,4}[А-ЯЁA-Z]?)"),
-        QRegularExpression::CaseInsensitiveOption);
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
     {
         auto it = sheetRefRe.globalMatch(trimmed);
         while (it.hasNext() && ctx.canAdd()) {
@@ -487,7 +487,7 @@ void extractMentionsFromText(ExtractionContext &ctx,
 
     static const QRegularExpression docRefRe(
         QStringLiteral("(?:см\\.?|смотри|see)\\s+(?:черт(?:ё|е)ж|раздел|документ|док\\.?|dwg)?\\s*([0-9]{1,5}(?:[-/][0-9]{2,4})?[-/](?:АР|КР|КЖ|КМ|ОВ|ВК|ЭОМ|ЭМ|ЭО|СС|АК|АТХ|ТХ|ГП|ПЗ|ПОС|ПБ|НВК|ЭС|ТМ)(?:[-/.][А-ЯЁA-Z0-9]{1,5})?)"),
-        QRegularExpression::CaseInsensitiveOption);
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
     {
         auto it = docRefRe.globalMatch(trimmed);
         while (it.hasNext() && ctx.canAdd()) {
@@ -1741,14 +1741,14 @@ int rebuildAllEdges(QSqlDatabase &db)
         if (seenEdges.contains(ek)) return;
         seenEdges.insert(ek);
         AiGraphEdge ed;
-        ed.fromEntityId = fromEnt;
-        ed.toEntityId = toEnt;
-        ed.fromDocKey = fromDoc;
-        ed.toDocKey = toDoc;
+        ed.fromEntityId = fromEnt.isNull() ? QStringLiteral("") : fromEnt;
+        ed.toEntityId = toEnt.isNull() ? QStringLiteral("") : toEnt;
+        ed.fromDocKey = fromDoc.isNull() ? QStringLiteral("") : fromDoc;
+        ed.toDocKey = toDoc.isNull() ? QStringLiteral("") : toDoc;
         ed.edgeKind = kind;
-        ed.linkKey = linkKey;
+        ed.linkKey = linkKey.isNull() ? QStringLiteral("") : linkKey;
         ed.confidence = conf;
-        ed.evidence = ev;
+        ed.evidence = ev.isNull() ? QStringLiteral("") : ev;
         ed.resolved = resolved;
         edges.append(std::move(ed));
     };
@@ -2824,4 +2824,674 @@ QList<AiGraphEntity> AiProjectSemanticGraph::fullTextSearch(const QString &query
         }
     }
     return out;
+}
+
+QJsonObject AiGraphSearchHit::toJson() const
+{
+    return QJsonObject{
+        {QStringLiteral("entity"), entity.toJson()},
+        {QStringLiteral("score"), score},
+        {QStringLiteral("match_reason"), matchReason}
+    };
+}
+
+QJsonObject AiGraphSearchResult::toJson() const
+{
+    QJsonArray arr;
+    for (const auto &h : hits) arr.append(h.toJson());
+    return QJsonObject{
+        {QStringLiteral("ok"), ok},
+        {QStringLiteral("used_fts5"), usedFts5},
+        {QStringLiteral("query"), query},
+        {QStringLiteral("normalized_query"), normalizedQuery},
+        {QStringLiteral("total_documents_indexed"), totalDocumentsIndexed},
+        {QStringLiteral("matched_documents_count"), matchedDocumentsCount},
+        {QStringLiteral("hits_count"), hits.size()},
+        {QStringLiteral("hits"), arr},
+        {QStringLiteral("elapsed_ms"), elapsedMs},
+        {QStringLiteral("error"), error}
+    };
+}
+
+QJsonObject AiGraphAffectedDocument::toJson() const
+{
+    QJsonArray reasonsArr, entsArr;
+    for (const QString &r : reasons) reasonsArr.append(r);
+    for (const auto &e : matchedEntities) entsArr.append(e.toJson());
+    return QJsonObject{
+        {QStringLiteral("doc_key"), docKey},
+        {QStringLiteral("file_path"), filePath},
+        {QStringLiteral("host_doc_id"), hostDocId},
+        {QStringLiteral("format"), format},
+        {QStringLiteral("code"), docCode},
+        {QStringLiteral("revision"), docRevision},
+        {QStringLiteral("hop_distance"), hopDistance},
+        {QStringLiteral("reasons"), reasonsArr},
+        {QStringLiteral("matched_entities"), entsArr}
+    };
+}
+
+QJsonObject AiGraphImpactResult::toJson() const
+{
+    QJsonArray seedsArr, docsArr, edgesArr, checksArr;
+    for (const auto &s : seedEntities) seedsArr.append(s.toJson());
+    for (const auto &d : affectedDocuments) docsArr.append(d.toJson());
+    for (const auto &e : traversedEdges) edgesArr.append(e.toJson());
+    for (const QString &c : recommendedChecks) checksArr.append(c);
+    return QJsonObject{
+        {QStringLiteral("ok"), ok},
+        {QStringLiteral("target"), target},
+        {QStringLiteral("normalized_target"), normalizedTarget},
+        {QStringLiteral("max_hops"), maxHops},
+        {QStringLiteral("seed_entities_count"), seedEntities.size()},
+        {QStringLiteral("seed_entities"), seedsArr},
+        {QStringLiteral("affected_documents_count"), affectedDocuments.size()},
+        {QStringLiteral("affected_documents"), docsArr},
+        {QStringLiteral("traversed_edges_count"), traversedEdges.size()},
+        {QStringLiteral("traversed_edges"), edgesArr},
+        {QStringLiteral("recommended_checks"), checksArr},
+        {QStringLiteral("elapsed_ms"), elapsedMs},
+        {QStringLiteral("error"), error}
+    };
+}
+
+QJsonObject AiGraphHealthIssue::toJson() const
+{
+    QJsonObject o{
+        {QStringLiteral("code"), code},
+        {QStringLiteral("severity"), severity},
+        {QStringLiteral("link_key"), linkKey},
+        {QStringLiteral("summary"), summary},
+        {QStringLiteral("locator_a"), locatorA.toJson()}
+    };
+    if (!locatorB.filePath.isEmpty() || locatorB.hostDocId > 0) {
+        o.insert(QStringLiteral("locator_b"), locatorB.toJson());
+    }
+    if (!details.isEmpty()) o.insert(QStringLiteral("details"), details);
+    return o;
+}
+
+QJsonObject AiGraphHealthReport::toJson() const
+{
+    QJsonArray arr;
+    for (const auto &i : issues) arr.append(i.toJson());
+    return QJsonObject{
+        {QStringLiteral("ok"), ok},
+        {QStringLiteral("total_documents"), totalDocuments},
+        {QStringLiteral("total_entities"), totalEntities},
+        {QStringLiteral("total_edges"), totalEdges},
+        {QStringLiteral("broken_references_count"), brokenReferencesCount},
+        {QStringLiteral("unresolved_xrefs_count"), unresolvedXrefsCount},
+        {QStringLiteral("quantity_conflicts_count"), quantityConflictsCount},
+        {QStringLiteral("power_conflicts_count"), powerConflictsCount},
+        {QStringLiteral("revision_mismatches_count"), revisionMismatchesCount},
+        {QStringLiteral("issues_count"), issues.size()},
+        {QStringLiteral("issues"), arr},
+        {QStringLiteral("elapsed_ms"), elapsedMs},
+        {QStringLiteral("error"), error}
+    };
+}
+
+AiGraphSearchResult AiProjectSemanticGraph::search(const AiGraphSearchRequest &req) const
+{
+    QElapsedTimer timer;
+    timer.start();
+
+    AiGraphSearchResult res;
+    res.query = req.query.trimmed();
+    res.normalizedQuery = normalizeEngineeringKey(res.query);
+    if (res.query.isEmpty()) {
+        res.error = QStringLiteral("Empty search query.");
+        res.elapsedMs = timer.elapsed();
+        return res;
+    }
+
+    const int cappedLimit = std::clamp(req.limit, 1, 500);
+    const QList<AiGraphDocumentRecord> docs = listDocuments();
+    res.totalDocumentsIndexed = docs.size();
+    QHash<QString, QString> fmtByDoc;
+    for (const auto &d : docs) fmtByDoc.insert(d.docKey, d.format);
+
+    auto passesFilters = [&](const AiGraphEntity &e) -> bool {
+        if (!req.entityKinds.isEmpty() && !req.entityKinds.contains(e.entityKind, Qt::CaseInsensitive)) {
+            return false;
+        }
+        if (!req.formats.isEmpty()) {
+            const QString fmt = fmtByDoc.value(e.docKey);
+            if (!req.formats.contains(fmt, Qt::CaseInsensitive)) return false;
+        }
+        return true;
+    };
+
+    QHash<QString, AiGraphSearchHit> hitById;
+
+    // 1. Exact normalized-key matches (highest rank = 1.0)
+    const QList<AiGraphEntity> exactEnts = findEntitiesByNormalizedKey(res.query);
+    for (const auto &e : exactEnts) {
+        if (!passesFilters(e)) continue;
+        AiGraphSearchHit h;
+        h.entity = e;
+        h.score = 1.0;
+        if (e.entityKind == QLatin1String("spec_item") || e.entityKind == QLatin1String("title_block")) {
+            h.score = 1.05;
+        }
+        h.matchReason = QStringLiteral("exact_normalized_key");
+        hitById.insert(e.entityId, std::move(h));
+    }
+
+    // 2. Full-text search (FTS5 or LIKE fallback)
+    bool usedFts = false;
+    const QList<AiGraphEntity> ftsEnts = fullTextSearch(res.query, cappedLimit * 2, &usedFts, req.forceLikeFallback);
+    res.usedFts5 = usedFts;
+    int rankIdx = 0;
+    for (const auto &e : ftsEnts) {
+        ++rankIdx;
+        if (!passesFilters(e)) continue;
+        if (hitById.contains(e.entityId)) continue;
+        AiGraphSearchHit h;
+        h.entity = e;
+        if (!res.normalizedQuery.isEmpty() && e.normalizedKey.contains(res.normalizedQuery)) {
+            h.score = 0.88 - std::min(0.15, rankIdx * 0.005);
+            h.matchReason = QStringLiteral("normalized_substring");
+        } else {
+            h.score = (usedFts ? 0.72 : 0.58) - std::min(0.2, rankIdx * 0.005);
+            h.matchReason = usedFts ? QStringLiteral("fts5_bm25") : QStringLiteral("like_fallback");
+        }
+        hitById.insert(e.entityId, std::move(h));
+    }
+
+    QList<AiGraphSearchHit> sorted = hitById.values();
+    std::sort(sorted.begin(), sorted.end(), [](const AiGraphSearchHit &a, const AiGraphSearchHit &b) {
+        if (std::abs(a.score - b.score) > 1e-6) return a.score > b.score;
+        if (a.entity.locator.filePath != b.entity.locator.filePath) {
+            return a.entity.locator.filePath < b.entity.locator.filePath;
+        }
+        return a.entity.entityId < b.entity.entityId;
+    });
+    if (sorted.size() > cappedLimit) sorted.resize(cappedLimit);
+
+    QSet<QString> matchedDocs;
+    for (const auto &h : sorted) matchedDocs.insert(h.entity.docKey);
+
+    res.hits = std::move(sorted);
+    res.matchedDocumentsCount = matchedDocs.size();
+    res.ok = true;
+    res.elapsedMs = timer.elapsed();
+    return res;
+}
+
+AiGraphImpactResult AiProjectSemanticGraph::analyzeImpact(const AiGraphImpactRequest &req) const
+{
+    QElapsedTimer timer;
+    timer.start();
+
+    AiGraphImpactResult res;
+    res.target = req.target.trimmed();
+    res.normalizedTarget = normalizeEngineeringKey(res.target);
+    res.maxHops = std::clamp(req.maxHops, 1, 4);
+    if (res.target.isEmpty()) {
+        res.error = QStringLiteral("Empty impact target.");
+        res.elapsedMs = timer.elapsed();
+        return res;
+    }
+
+    const QList<AiGraphDocumentRecord> docs = listDocuments();
+    QHash<QString, AiGraphDocumentRecord> docByKey;
+    for (const auto &d : docs) docByKey.insert(d.docKey, d);
+
+    // Load all entities and edges once for fast in-memory BFS
+    QHash<QString, AiGraphEntity> entById;
+    QHash<QString, QList<QString>> entIdsByDoc;
+    QHash<QString, QList<QString>> entIdsByNorm;
+    {
+        ScopedGraphDb conn(mDbPath);
+        if (!conn.isOpen()) {
+            res.error = conn.lastError();
+            res.elapsedMs = timer.elapsed();
+            return res;
+        }
+        QSqlQuery q(conn.db());
+        if (q.exec(QStringLiteral(
+                "SELECT entity_id, doc_key, entity_kind, raw_key, normalized_key, display_name, text_snippet,"
+                " has_quantity, quantity, unit, revision_tag, extra_json,"
+                " file_path, host_doc_id, sheet_or_layout, page_number, dwg_handle, cell_ref,"
+                " paragraph_id, ifc_global_id, layer_name, bbox_json FROM graph_entities;"))) {
+            while (q.next()) {
+                AiGraphEntity e = readEntityRow(q);
+                entIdsByDoc[e.docKey].append(e.entityId);
+                if (!e.normalizedKey.isEmpty()) entIdsByNorm[e.normalizedKey].append(e.entityId);
+                entById.insert(e.entityId, std::move(e));
+            }
+        }
+    }
+
+    const QList<AiGraphEdge> edges = allEdges();
+    QHash<QString, QList<int>> edgesByFromEnt;
+    QHash<QString, QList<int>> edgesByToEnt;
+    QHash<QString, QList<int>> edgesByDoc;
+    for (int i = 0; i < edges.size(); ++i) {
+        const auto &ed = edges[i];
+        if (!ed.fromEntityId.isEmpty()) edgesByFromEnt[ed.fromEntityId].append(i);
+        if (!ed.toEntityId.isEmpty()) edgesByToEnt[ed.toEntityId].append(i);
+        if (!ed.fromDocKey.isEmpty()) edgesByDoc[ed.fromDocKey].append(i);
+        if (!ed.toDocKey.isEmpty() && ed.toDocKey != ed.fromDocKey) edgesByDoc[ed.toDocKey].append(i);
+    }
+
+    // Determine seed entities & seed documents
+    QSet<QString> seedEntityIds;
+    QSet<QString> seedDocKeys;
+
+    // Case A: target matches a file path, filename, or docKey
+    const QString targetCanon = canonicalDocKeyForFile(res.target);
+    const QString targetBase = QFileInfo(res.target).fileName();
+    for (const auto &d : docs) {
+        if (d.docKey == res.target || d.docKey == targetCanon ||
+            (!targetBase.isEmpty() && QFileInfo(d.filePath).fileName().compare(targetBase, Qt::CaseInsensitive) == 0) ||
+            (!d.docCode.isEmpty() && normalizeEngineeringKey(d.docCode) == res.normalizedTarget)) {
+            seedDocKeys.insert(d.docKey);
+            for (const QString &eid : entIdsByDoc.value(d.docKey)) {
+                const auto &e = entById[eid];
+                if (e.entityKind == QLatin1String("document") ||
+                    e.entityKind == QLatin1String("equipment_mark") ||
+                    e.entityKind == QLatin1String("spec_item") ||
+                    e.entityKind == QLatin1String("eskd_code") ||
+                    e.entityKind == QLatin1String("doc_code") ||
+                    e.entityKind == QLatin1String("title_block") ||
+                    e.entityKind == QLatin1String("xref") ||
+                    e.entityKind == QLatin1String("axis")) {
+                    seedEntityIds.insert(eid);
+                }
+            }
+        }
+    }
+
+    // Case B: target matches normalized entity key (including AXIS:/ROOM: prefix)
+    if (seedEntityIds.isEmpty()) {
+        for (const QString &candKey : {res.normalizedTarget,
+                                       QStringLiteral("AXIS:%1").arg(res.normalizedTarget),
+                                       QStringLiteral("ROOM:%1").arg(res.normalizedTarget)}) {
+            for (const QString &eid : entIdsByNorm.value(candKey)) {
+                seedEntityIds.insert(eid);
+                seedDocKeys.insert(entById[eid].docKey);
+            }
+        }
+    }
+
+    // Case C: fallback to full-text search
+    if (seedEntityIds.isEmpty()) {
+        const auto ftsHits = fullTextSearch(res.target, 15);
+        for (const auto &e : ftsHits) {
+            seedEntityIds.insert(e.entityId);
+            seedDocKeys.insert(e.docKey);
+        }
+    }
+
+    // BFS over entities + cross-doc edges
+    QHash<QString, int> visitedEntDist;
+    QHash<QString, int> docHopDist;
+    QHash<QString, QSet<QString>> docReasons;
+    QHash<QString, QSet<QString>> docMatchedEnts;
+    QSet<int> traversedEdgeIdxs;
+    QList<QPair<QString, int>> queue;
+
+    for (const QString &eid : seedEntityIds) {
+        visitedEntDist.insert(eid, 0);
+        queue.append({eid, 0});
+        const auto &e = entById[eid];
+        res.seedEntities.append(e);
+        if (!docHopDist.contains(e.docKey) || docHopDist[e.docKey] > 0) docHopDist[e.docKey] = 0;
+        docMatchedEnts[e.docKey].insert(eid);
+        docReasons[e.docKey].insert(QStringLiteral("Direct match: %1 (%2)").arg(e.rawKey, e.entityKind));
+    }
+
+    int head = 0;
+    while (head < queue.size() && visitedEntDist.size() < req.maxNodes) {
+        const auto [curEid, dist] = queue[head++];
+        if (dist >= res.maxHops) continue;
+
+        auto enqueueEnt = [&](const QString &nextEid, int nextDist, const QString &reason) {
+            if (!entById.contains(nextEid)) return;
+            const auto &ne = entById[nextEid];
+            if (!docHopDist.contains(ne.docKey) || nextDist < docHopDist[ne.docKey]) {
+                docHopDist[ne.docKey] = nextDist;
+            }
+            docMatchedEnts[ne.docKey].insert(nextEid);
+            if (!reason.isEmpty()) docReasons[ne.docKey].insert(reason);
+            if (!visitedEntDist.contains(nextEid)) {
+                visitedEntDist.insert(nextEid, nextDist);
+                queue.append({nextEid, nextDist});
+            }
+        };
+
+        // Outgoing & incoming edges for curEid
+        const QList<int> incident = edgesByFromEnt.value(curEid) + edgesByToEnt.value(curEid);
+        for (int ei : incident) {
+            const auto &ed = edges[ei];
+            traversedEdgeIdxs.insert(ei);
+            const QString otherEid = (ed.fromEntityId == curEid) ? ed.toEntityId : ed.fromEntityId;
+            if (!otherEid.isEmpty() && entById.contains(otherEid)) {
+                enqueueEnt(otherEid, dist + 1,
+                           QStringLiteral("%1 (%2)").arg(ed.edgeKind, ed.linkKey));
+            }
+        }
+
+        // Also hop across documents sharing the same normalized key
+        const auto &curE = entById[curEid];
+        if (!curE.normalizedKey.isEmpty() && curE.entityKind != QLatin1String("layer") &&
+            curE.entityKind != QLatin1String("sheet")) {
+            for (const QString &sibId : entIdsByNorm.value(curE.normalizedKey)) {
+                if (sibId == curEid) continue;
+                const auto &se = entById[sibId];
+                if (se.docKey == curE.docKey) continue;
+                enqueueEnt(sibId, dist + 1,
+                           QStringLiteral("Shared key %1 across documents").arg(curE.rawKey));
+            }
+        }
+    }
+
+    // Build affectedDocuments sorted by (hopDistance, filePath)
+    QList<AiGraphAffectedDocument> affected;
+    for (auto it = docHopDist.constBegin(); it != docHopDist.constEnd(); ++it) {
+        const auto &d = docByKey.value(it.key());
+        AiGraphAffectedDocument ad;
+        ad.docKey = it.key();
+        ad.filePath = d.filePath;
+        ad.hostDocId = d.hostDocId;
+        ad.format = d.format;
+        ad.docCode = d.docCode;
+        ad.docRevision = d.docRevision;
+        ad.hopDistance = it.value();
+        ad.reasons = docReasons.value(it.key()).values();
+        ad.reasons.sort();
+        for (const QString &eid : docMatchedEnts.value(it.key())) {
+            if (entById.contains(eid)) ad.matchedEntities.append(entById[eid]);
+        }
+        affected.append(std::move(ad));
+    }
+    std::sort(affected.begin(), affected.end(), [](const AiGraphAffectedDocument &a, const AiGraphAffectedDocument &b) {
+        if (a.hopDistance != b.hopDistance) return a.hopDistance < b.hopDistance;
+        return a.filePath < b.filePath;
+    });
+
+    // Generate concrete actionable engineering checks
+    QSet<QString> checkDedup;
+    for (const auto &ad : affected) {
+        const QString fname = QFileInfo(ad.filePath).fileName();
+        QString firstLoc;
+        if (!ad.matchedEntities.isEmpty()) {
+            firstLoc = ad.matchedEntities.first().locator.humanLabel();
+        }
+        QString rec;
+        if (ad.format == QLatin1String("xlsx")) {
+            rec = QStringLiteral("Проверить/обновить спецификацию %1 (%2): количества, марки и формулы итогов.")
+                      .arg(fname, firstLoc);
+        } else if (ad.format == QLatin1String("dwg") || ad.format == QLatin1String("dxf")) {
+            rec = QStringLiteral("Проверить чертёж %1 (%2): блоки, выноски, основную надпись и XRef-зависимости.")
+                      .arg(fname, firstLoc);
+        } else if (ad.format == QLatin1String("docx")) {
+            rec = QStringLiteral("Проверить текстовую часть/ПЗ %1 (%2): упоминания марок, мощности и ссылки на листы.")
+                      .arg(fname, firstLoc);
+        } else if (ad.format == QLatin1String("pdf")) {
+            rec = QStringLiteral("Перевыпустить/сверить PDF %1 (%2) и обновить штамп/Изм.")
+                      .arg(fname, firstLoc);
+        } else if (ad.format == QLatin1String("ifc") || ad.format == QLatin1String("step")) {
+            rec = QStringLiteral("Синхронизировать 3D/BIM-модель %1 (%2) и перепроверить коллизии.")
+                      .arg(fname, firstLoc);
+        } else {
+            rec = QStringLiteral("Проверить затронутый файл %1 (%2).").arg(fname, firstLoc);
+        }
+        if (!checkDedup.contains(rec)) {
+            checkDedup.insert(rec);
+            res.recommendedChecks.append(rec);
+        }
+    }
+
+    for (int ei : traversedEdgeIdxs) {
+        res.traversedEdges.append(edges[ei]);
+    }
+    res.affectedDocuments = std::move(affected);
+    res.ok = true;
+    res.elapsedMs = timer.elapsed();
+    return res;
+}
+
+AiGraphHealthReport AiProjectSemanticGraph::checkHealthAndRevisions() const
+{
+    QElapsedTimer timer;
+    timer.start();
+
+    AiGraphHealthReport rep;
+    const QList<AiGraphDocumentRecord> docs = listDocuments();
+    QHash<QString, AiGraphDocumentRecord> docByKey;
+    for (const auto &d : docs) docByKey.insert(d.docKey, d);
+    rep.totalDocuments = docs.size();
+
+    QList<AiGraphEntity> allEnts;
+    QHash<QString, AiGraphEntity> entById;
+    {
+        ScopedGraphDb conn(mDbPath);
+        if (!conn.isOpen()) {
+            rep.error = conn.lastError();
+            rep.elapsedMs = timer.elapsed();
+            return rep;
+        }
+        QSqlQuery q(conn.db());
+        if (q.exec(QStringLiteral(
+                "SELECT entity_id, doc_key, entity_kind, raw_key, normalized_key, display_name, text_snippet,"
+                " has_quantity, quantity, unit, revision_tag, extra_json,"
+                " file_path, host_doc_id, sheet_or_layout, page_number, dwg_handle, cell_ref,"
+                " paragraph_id, ifc_global_id, layer_name, bbox_json FROM graph_entities;"))) {
+            while (q.next()) {
+                AiGraphEntity e = readEntityRow(q);
+                entById.insert(e.entityId, e);
+                allEnts.append(std::move(e));
+            }
+        }
+    }
+    rep.totalEntities = allEnts.size();
+
+    const QList<AiGraphEdge> edges = allEdges();
+    rep.totalEdges = edges.size();
+
+    // 1. Broken references & unresolved XRefs (edges with resolved == false)
+    for (const auto &ed : edges) {
+        if (ed.resolved) continue;
+        AiGraphHealthIssue iss;
+        if (ed.edgeKind == QLatin1String("xref_depends_on")) {
+            iss.code = QStringLiteral("unresolved_xref");
+            iss.severity = QStringLiteral("error");
+            rep.unresolvedXrefsCount++;
+        } else {
+            iss.code = QStringLiteral("broken_reference");
+            iss.severity = QStringLiteral("warning");
+            rep.brokenReferencesCount++;
+        }
+        iss.linkKey = ed.linkKey;
+        iss.summary = ed.evidence.isEmpty()
+            ? QStringLiteral("Unresolved link %1").arg(ed.linkKey)
+            : ed.evidence;
+        if (entById.contains(ed.fromEntityId)) {
+            iss.locatorA = entById[ed.fromEntityId].locator;
+        } else {
+            iss.locatorA.filePath = docByKey.value(ed.fromDocKey).filePath;
+        }
+        iss.details = QJsonObject{{QStringLiteral("edge_kind"), ed.edgeKind}};
+        rep.issues.append(std::move(iss));
+    }
+
+    // 2. Quantity and Power conflicts for the same normalized mark across distinct documents
+    struct MarkObs {
+        QString docKey;
+        AiGraphEntity entity;
+        bool hasQty = false;
+        double qty = 0.0;
+        bool hasPower = false;
+        double powerKw = 0.0;
+    };
+    QHash<QString, QList<MarkObs>> obsByNormKey;
+    for (const auto &e : allEnts) {
+        if (e.entityKind != QLatin1String("spec_item") &&
+            e.entityKind != QLatin1String("equipment_mark") &&
+            e.entityKind != QLatin1String("eskd_code")) {
+            continue;
+        }
+        if (e.normalizedKey.isEmpty()) continue;
+        const bool hasP = e.extra.contains(QStringLiteral("power_kw"));
+        if (!e.hasQuantity && !hasP) continue;
+        MarkObs mo;
+        mo.docKey = e.docKey;
+        mo.entity = e;
+        mo.hasQty = e.hasQuantity;
+        mo.qty = e.quantity;
+        mo.hasPower = hasP;
+        mo.powerKw = hasP ? e.extra.value(QStringLiteral("power_kw")).toDouble() : 0.0;
+        obsByNormKey[e.normalizedKey].append(std::move(mo));
+    }
+
+    for (auto it = obsByNormKey.constBegin(); it != obsByNormKey.constEnd(); ++it) {
+        const QString &normKey = it.key();
+        const QList<MarkObs> &obs = it.value();
+
+        // Pick one canonical observation per document for qty and for power
+        QHash<QString, MarkObs> qtyByDoc;
+        QHash<QString, MarkObs> powerByDoc;
+        for (const auto &mo : obs) {
+            if (mo.hasQty) {
+                if (!qtyByDoc.contains(mo.docKey) || mo.entity.entityKind == QLatin1String("spec_item")) {
+                    qtyByDoc.insert(mo.docKey, mo);
+                }
+            }
+            if (mo.hasPower) {
+                if (!powerByDoc.contains(mo.docKey) || mo.entity.entityKind == QLatin1String("spec_item")) {
+                    powerByDoc.insert(mo.docKey, mo);
+                }
+            }
+        }
+
+        if (qtyByDoc.size() >= 2) {
+            const QList<QString> dkeys = qtyByDoc.keys();
+            const MarkObs &first = qtyByDoc[dkeys.first()];
+            for (int i = 1; i < dkeys.size(); ++i) {
+                const MarkObs &other = qtyByDoc[dkeys[i]];
+                if (std::abs(first.qty - other.qty) > 1e-6) {
+                    AiGraphHealthIssue iss;
+                    iss.code = QStringLiteral("quantity_conflict");
+                    iss.severity = QStringLiteral("error");
+                    iss.linkKey = normKey;
+                    iss.summary = QStringLiteral("Конфликт количества для %1: %2 (%3) vs %4 (%5)")
+                                      .arg(first.entity.rawKey)
+                                      .arg(first.qty)
+                                      .arg(QFileInfo(first.entity.locator.filePath).fileName())
+                                      .arg(other.qty)
+                                      .arg(QFileInfo(other.entity.locator.filePath).fileName());
+                    iss.locatorA = first.entity.locator;
+                    iss.locatorB = other.entity.locator;
+                    iss.details = QJsonObject{
+                        {QStringLiteral("qty_a"), first.qty},
+                        {QStringLiteral("qty_b"), other.qty},
+                        {QStringLiteral("unit_a"), first.entity.unit},
+                        {QStringLiteral("unit_b"), other.entity.unit}
+                    };
+                    rep.issues.append(std::move(iss));
+                    rep.quantityConflictsCount++;
+                    break;
+                }
+            }
+        }
+
+        if (powerByDoc.size() >= 2) {
+            const QList<QString> dkeys = powerByDoc.keys();
+            const MarkObs &first = powerByDoc[dkeys.first()];
+            for (int i = 1; i < dkeys.size(); ++i) {
+                const MarkObs &other = powerByDoc[dkeys[i]];
+                if (std::abs(first.powerKw - other.powerKw) > 1e-6) {
+                    AiGraphHealthIssue iss;
+                    iss.code = QStringLiteral("power_conflict");
+                    iss.severity = QStringLiteral("error");
+                    iss.linkKey = normKey;
+                    iss.summary = QStringLiteral("Конфликт мощности для %1: %2 кВт (%3) vs %4 кВт (%5)")
+                                      .arg(first.entity.rawKey)
+                                      .arg(first.powerKw)
+                                      .arg(QFileInfo(first.entity.locator.filePath).fileName())
+                                      .arg(other.powerKw)
+                                      .arg(QFileInfo(other.entity.locator.filePath).fileName());
+                    iss.locatorA = first.entity.locator;
+                    iss.locatorB = other.entity.locator;
+                    iss.details = QJsonObject{
+                        {QStringLiteral("power_kw_a"), first.powerKw},
+                        {QStringLiteral("power_kw_b"), other.powerKw}
+                    };
+                    rep.issues.append(std::move(iss));
+                    rep.powerConflictsCount++;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3. Revision mismatches (different Изм. for the same normalized doc_code across documents)
+    struct RevObs {
+        QString docKey;
+        QString rawCode;
+        QString rev;
+        AiGraphLocator loc;
+    };
+    QHash<QString, QHash<QString, RevObs>> revByCodeAndDoc;
+    for (const auto &d : docs) {
+        if (!d.docCode.trimmed().isEmpty() && !d.docRevision.trimmed().isEmpty()) {
+            const QString normCode = normalizeEngineeringKey(d.docCode);
+            RevObs ro;
+            ro.docKey = d.docKey;
+            ro.rawCode = d.docCode;
+            ro.rev = d.docRevision.trimmed();
+            ro.loc.filePath = d.filePath;
+            ro.loc.hostDocId = d.hostDocId;
+            revByCodeAndDoc[normCode].insert(d.docKey, ro);
+        }
+    }
+    for (const auto &e : allEnts) {
+        if ((e.entityKind == QLatin1String("doc_code") || e.entityKind == QLatin1String("title_block")) &&
+            !e.normalizedKey.isEmpty() && !e.revisionTag.trimmed().isEmpty()) {
+            if (!revByCodeAndDoc[e.normalizedKey].contains(e.docKey)) {
+                RevObs ro;
+                ro.docKey = e.docKey;
+                ro.rawCode = e.rawKey;
+                ro.rev = e.revisionTag.trimmed();
+                ro.loc = e.locator;
+                revByCodeAndDoc[e.normalizedKey].insert(e.docKey, ro);
+            }
+        }
+    }
+
+    for (auto it = revByCodeAndDoc.constBegin(); it != revByCodeAndDoc.constEnd(); ++it) {
+        const auto &byDoc = it.value();
+        if (byDoc.size() < 2) continue;
+        const QList<QString> dkeys = byDoc.keys();
+        const RevObs &first = byDoc[dkeys.first()];
+        for (int i = 1; i < dkeys.size(); ++i) {
+            const RevObs &other = byDoc[dkeys[i]];
+            if (first.rev != other.rev) {
+                AiGraphHealthIssue iss;
+                iss.code = QStringLiteral("revision_mismatch");
+                iss.severity = QStringLiteral("warning");
+                iss.linkKey = it.key();
+                iss.summary = QStringLiteral("Рассинхрон Изм. для %1: Изм. %2 (%3) vs Изм. %4 (%5)")
+                                  .arg(first.rawCode, first.rev, QFileInfo(first.loc.filePath).fileName(),
+                                       other.rev, QFileInfo(other.loc.filePath).fileName());
+                iss.locatorA = first.loc;
+                iss.locatorB = other.loc;
+                iss.details = QJsonObject{
+                    {QStringLiteral("revision_a"), first.rev},
+                    {QStringLiteral("revision_b"), other.rev}
+                };
+                rep.issues.append(std::move(iss));
+                rep.revisionMismatchesCount++;
+                break;
+            }
+        }
+    }
+
+    rep.ok = true;
+    rep.elapsedMs = timer.elapsed();
+    return rep;
 }

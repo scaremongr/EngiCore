@@ -1,5 +1,6 @@
 #include "AiAgentService.h"
 #include "runtime/AiProjectKnowledgeIndex.h"
+#include "runtime/AiProjectSemanticGraph.h"
 #include "runtime/AiRunContext.h"
 #include "runtime/AiSpecialistDelegator.h"
 #include "AiArchiveIndex.h"
@@ -365,13 +366,15 @@ QHash<QString, QSet<QString>> mergedToolGroupsMap(const QList<IAiToolProvider *>
             QStringLiteral("assemble_expertise_booklet"), QStringLiteral("assemble_volume_release"),
             QStringLiteral("audit_project_consistency"), QStringLiteral("build_revision_change_register"),
             QStringLiteral("parse_expertise_remarks"), QStringLiteral("build_expertise_response_docx"),
-            QStringLiteral("audit_normative_references"), QStringLiteral("compare_document_versions")
+            QStringLiteral("audit_normative_references"), QStringLiteral("compare_document_versions"),
+            QStringLiteral("query_project_graph")
         }},
         {QStringLiteral("scheduler"), {
             QStringLiteral("manage_schedule")
         }},
         {QStringLiteral("local_folders"), {
             QStringLiteral("list_attached_folder"),
+            QStringLiteral("query_project_graph"),
             QStringLiteral("search_workspace_files"),
             QStringLiteral("manage_project_knowledge"),
             QStringLiteral("write_workspace_file"),
@@ -408,6 +411,7 @@ QSet<QString> mergedProgressiveCoreTools(const QList<IAiToolProvider *> &provide
         QStringLiteral("delegate_engineering_task"),
         QStringLiteral("get_context"),
         QStringLiteral("get_domain_guide"),
+        QStringLiteral("query_project_graph"),
         QStringLiteral("read_document_content"),
         QStringLiteral("inspect_document_images"),
         QStringLiteral("inspect_word_structure"),
@@ -556,6 +560,127 @@ bool isDirInsideAllowedRoots(const QString &candidatePath, const QStringList &al
         }
     }
     return false;
+}
+
+QJsonObject execQueryProjectGraphTool(const QJsonObject &arguments, const AiToolExecutionContext &ctx)
+{
+    const QString mode = arguments.value(QStringLiteral("mode")).toString(QStringLiteral("search")).trimmed().toLower();
+    const int projectId = arguments.value(QStringLiteral("project_id")).toInt(0);
+    QString projectDir = arguments.value(QStringLiteral("project_dir")).toString().trimmed();
+    if (projectDir.isEmpty()) projectDir = arguments.value(QStringLiteral("folder_path")).toString().trimmed();
+    if (projectDir.isEmpty()) projectDir = arguments.value(QStringLiteral("dir_path")).toString().trimmed();
+    if (projectDir.isEmpty() && projectId <= 0 && !ctx.trustedAllowedFolders.isEmpty()) {
+        projectDir = ctx.trustedAllowedFolders.first();
+    }
+
+    if (projectDir.isEmpty() && projectId <= 0) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("Specify project_dir (or attach a project folder) or project_id for query_project_graph.")}
+        };
+    }
+
+    // Verify projectDir against trustedAllowedFolders if present
+    if (!projectDir.isEmpty() && !ctx.trustedAllowedFolders.isEmpty() &&
+        !isDirInsideAllowedRoots(projectDir, ctx.trustedAllowedFolders)) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("Access denied: project_dir is outside allowed workspace folders.")}
+        };
+    }
+
+    QString dbPath = arguments.value(QStringLiteral("graph_db_path")).toString().trimmed();
+    if (dbPath.isEmpty()) {
+        const QString keySrc = projectId > 0
+            ? QStringLiteral("host_project:%1").arg(projectId)
+            : AiProjectSemanticGraph::canonicalDocKeyForFile(projectDir);
+        const QString hash = QString::fromLatin1(
+            QCryptographicHash::hash(keySrc.toUtf8(), QCryptographicHash::Sha1).toHex().left(16));
+        const QString cacheDir = QDir(AiHostRegistry::host()->tempDataDir()).filePath(QStringLiteral("project_graph_cache"));
+        QDir().mkpath(cacheDir);
+        dbPath = QDir(cacheDir).filePath(QStringLiteral("graph_%1.sqlite").arg(hash));
+    }
+
+    AiProjectSemanticGraph graph(dbPath);
+    AiProjectGraphIndexOptions idxOpts;
+    AiProjectGraphIndexStats idxStats;
+    if (projectId > 0) {
+        idxStats = graph.indexHostProject(AiHostRegistry::host(), projectId, QString(), idxOpts);
+    } else {
+        idxStats = graph.indexDirectory(projectDir, idxOpts);
+    }
+    if (!idxStats.ok) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("cancelled"), idxStats.cancelled},
+            {QStringLiteral("error"), idxStats.error.isEmpty() ? QStringLiteral("Project graph indexing failed.") : idxStats.error}
+        };
+    }
+
+    if (mode == QLatin1String("reindex")) {
+        return QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("result"), idxStats.toJson()}
+        };
+    }
+
+    if (mode == QLatin1String("health_and_revisions") || mode == QLatin1String("health")) {
+        const AiGraphHealthReport rep = graph.checkHealthAndRevisions();
+        QJsonObject payload = rep.toJson();
+        payload.insert(QStringLiteral("index_stats"), idxStats.toJson());
+        return QJsonObject{
+            {QStringLiteral("ok"), rep.ok},
+            {QStringLiteral("result"), payload},
+            {QStringLiteral("error"), rep.error}
+        };
+    }
+
+    const QString query = arguments.value(QStringLiteral("query")).toString(
+        arguments.value(QStringLiteral("target")).toString(
+            arguments.value(QStringLiteral("target_file")).toString())).trimmed();
+
+    if (mode == QLatin1String("impact")) {
+        if (query.isEmpty()) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), QStringLiteral("query (entity mark, code, axis, or file path) is required for mode='impact'.")}
+            };
+        }
+        AiGraphImpactRequest iReq;
+        iReq.target = query;
+        iReq.maxHops = arguments.value(QStringLiteral("max_hops")).toInt(2);
+        const AiGraphImpactResult iRes = graph.analyzeImpact(iReq);
+        QJsonObject payload = iRes.toJson();
+        payload.insert(QStringLiteral("index_stats"), idxStats.toJson());
+        return QJsonObject{
+            {QStringLiteral("ok"), iRes.ok},
+            {QStringLiteral("result"), payload},
+            {QStringLiteral("error"), iRes.error}
+        };
+    }
+
+    // Default: "search"
+    if (query.isEmpty()) {
+        return QJsonObject{
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("query is required for mode='search'.")}
+        };
+    }
+    AiGraphSearchRequest sReq;
+    sReq.query = query;
+    sReq.limit = arguments.value(QStringLiteral("limit")).toInt(25);
+    for (const QJsonValue &kv : arguments.value(QStringLiteral("entity_kinds")).toArray()) {
+        const QString ks = kv.toString().trimmed();
+        if (!ks.isEmpty()) sReq.entityKinds.append(ks);
+    }
+    const AiGraphSearchResult sRes = graph.search(sReq);
+    QJsonObject payload = sRes.toJson();
+    payload.insert(QStringLiteral("index_stats"), idxStats.toJson());
+    return QJsonObject{
+        {QStringLiteral("ok"), sRes.ok},
+        {QStringLiteral("result"), payload},
+        {QStringLiteral("error"), sRes.error}
+    };
 }
 
 QJsonObject execSearchWorkspaceFilesTool(const QJsonObject &arguments, const AiToolExecutionContext &ctx)
@@ -5041,6 +5166,7 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         if (toolName == QLatin1String("ask_user_options")) return toolAskUserOptions(arguments);
         if (toolName == QLatin1String("manage_schedule")) return toolManageSchedule(arguments);
         if (toolName == QLatin1String("list_attached_folder")) return toolListAttachedFolder(arguments);
+        if (toolName == QLatin1String("query_project_graph")) return execQueryProjectGraphTool(arguments, ctx);
         if (toolName == QLatin1String("search_workspace_files")) return execSearchWorkspaceFilesTool(arguments, ctx);
         if (toolName == QLatin1String("manage_project_knowledge")) return execManageProjectKnowledgeTool(arguments, ctx);
         if (toolName == QLatin1String("write_workspace_file")) return toolWriteWorkspaceFile(arguments, ctx);

@@ -2142,6 +2142,21 @@ QJsonArray AiAgentService::coreToolDefinitions()
         {"task"}));
 
     tools.append(makeToolDef(
+        "query_project_graph",
+        "Incremental SQLite/FTS5 project graph across DWG/DXF, XLSX, DOCX, PDF, IFC/STEP. Modes: search (cross-format entities+locators with Cyrillic/Latin homoglyphs), impact (1..N-hop blast radius & checks), health_and_revisions (broken refs, qty/power/rev conflicts), reindex.",
+        true, "context",
+        QJsonObject{
+            {"mode", propEnum("Query mode: search|impact|health_and_revisions|reindex.", {"search", "impact", "health_and_revisions", "reindex"})},
+            {"project_dir", propString("Project folder path (defaults to attached folder).")},
+            {"project_id", propInt("Optional DMS project ID via host bridge.")},
+            {"query", propString("Entity mark, ESKD/doc code, axis, or file path (for search/impact).")},
+            {"max_hops", propInt("Impact traversal depth 1..4 (default 2).")},
+            {"limit", propInt("Max search hits (default 25).")},
+            {"entity_kinds", propArray("Optional entity kind filter.", itemStr())},
+            {"graph_db_path", propString("Optional explicit SQLite graph DB path.")}
+        }));
+
+    tools.append(makeToolDef(
         "search_workspace_files",
         "Index attached/workspace folders into a local SQLite FTS5 search index (AiArchiveIndex) and search file contents by keywords with BM25 ranking and contextual snippets.",
         false, "local_folders",
@@ -2267,7 +2282,9 @@ QJsonArray AiAgentService::coreToolDefinitions()
         {QStringLiteral("save_project_twin"),
          QStringLiteral(" Example: {\"output_path\":\"00_Brief/project_twin.json\",\"twin_json\":{\"schema_version\":1,\"domain\":\"aec_building_v1\"}}")},
         {QStringLiteral("delegate_engineering_task"),
-         QStringLiteral(" Example: {\"title\":\"Расчёт нагрузок\",\"task\":\"Рассчитай группы ЭОМ\",\"allow_writes\":true,\"tool_groups\":[\"excel\"]}")}
+         QStringLiteral(" Example: {\"title\":\"Расчёт нагрузок\",\"task\":\"Рассчитай группы ЭОМ\",\"allow_writes\":true,\"tool_groups\":[\"excel\"]}")},
+        {QStringLiteral("query_project_graph"),
+         QStringLiteral(" Example: {\"mode\":\"impact\",\"project_dir\":\"proj\",\"query\":\"ЩО-2\",\"max_hops\":2}")}
     };
 
     // Ensure canonical document/CAD/BIM write tools uniformly expose optional EDMS host-upload fields
