@@ -154,12 +154,14 @@ public:
         textCol->setSpacing(1);
 
         mTitleLabel = new QLabel(displayPage);
+        mTitleLabel->setTextFormat(Qt::PlainText);
         mTitleLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
         mTitleLabel->setAttribute(Qt::WA_TransparentForMouseEvents, true);
         mTitleLabel->installEventFilter(this);
         mTitleLabel->setStyleSheet(QStringLiteral("border:none; background:transparent;"));
 
         mSubLabel = new QLabel(displayPage);
+        mSubLabel->setTextFormat(Qt::PlainText);
         mSubLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
         mSubLabel->setAttribute(Qt::WA_TransparentForMouseEvents, true);
         mSubLabel->installEventFilter(this);
@@ -492,11 +494,11 @@ private:
             statusBadgeBg = mDark ? QStringLiteral("#2e1065") : QStringLiteral("#f3e8ff");
             subColor = statusColor;
         } else if (mData.hasError) {
-            statusColor = mDark ? QStringLiteral("#f87171") : QStringLiteral("#dc2626");
+            statusColor = mDark ? QStringLiteral("#f87171") : QStringLiteral("#b91c1c");
             statusBadgeBg = mDark ? QStringLiteral("#450a0a") : QStringLiteral("#fee2e2");
             subColor = statusColor;
         } else if (mData.hasUnread) {
-            statusColor = mDark ? QStringLiteral("#4ade80") : QStringLiteral("#16a34a");
+            statusColor = mDark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d");
             statusBadgeBg = mDark ? QStringLiteral("#052e16") : QStringLiteral("#dcfce7");
             subColor = statusColor;
         } else {

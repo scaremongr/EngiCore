@@ -127,7 +127,7 @@ AiFirstRunWizard::AiFirstRunWizard(QWidget *parent)
     connect(mClient, &AiLlmClient::testFinished, this, [this](bool ok, const QString &message) {
         mTestBtn->setEnabled(true);
         mTestStatus->setText(ok ? tr("✅ Соединение работает. %1").arg(message)
-                                : tr("❌ Не удалось подключиться: %1").arg(message));
+                                : tr("❌ Не удалось подключиться: %1").arg(message + QLatin1Char('\n') + AiLlmClient::adviceForError(message)).trimmed());
         emit connectionTested(ok, message);
     });
 

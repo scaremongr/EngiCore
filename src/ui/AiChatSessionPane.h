@@ -97,6 +97,10 @@ public:
     bool hasLastError() const { return mHasLastError; }
     bool hasUserMessages() const;
     bool hasUnsentDraft() const;
+    QString unsentDraft() const;
+    /// Name the user asked for, when `filePath` is a working copy of a file that waits for approval; empty otherwise.
+    QString draftTargetName(const QString &filePath) const;
+    void replaceDraftBySavedFile(const QString &draftPath, const QString &savedPath);
     QString lastAssistantPreviewText() const;
     bool isDirty() const { return mSessionDirty; }
     QString activeProfileId() const { return mActiveProfileId; }
@@ -376,6 +380,10 @@ private:
                                        QJsonObject &resultEnvelope,
                                        bool &wasStaged);
     static QString makeCleanStagedFilePath(const QString &rawPath, const QJsonObject &uploadArgs);
+    /// Greeting of an empty session, or how to connect a model when there is none.
+    QString welcomeNoteHtml() const;
+    /// The list of failed steps that the runner adds names tools by code; the user sees the names of the actions.
+    static QString withActionNames(const QString &answer);
     static void extractToolVisualsAndFiles(const QString &toolName,
                                            const QJsonObject &resObj,
                                            const QJsonArray &visionImages,
@@ -475,6 +483,7 @@ private:
     QPushButton *mProjectTeamBtn = nullptr;
     QPushButton *mAttachFileBtn = nullptr;
     QTextBrowser *mChatView = nullptr;
+    bool mChatAtEnd = true;
     QFrame *mChatSearchBar = nullptr;
     QLineEdit *mChatSearchEdit = nullptr;
     QLabel *mChatSearchStatus = nullptr;

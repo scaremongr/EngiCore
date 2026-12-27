@@ -1237,7 +1237,11 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         }
     });
 
-    auto setTestStatus = [testStatusEdit, copyStatusBtn, darkTheme](const QString &msg, const QString &colorHex) {
+    auto setTestStatus = [testStatusEdit, copyStatusBtn, darkTheme](const QString &msg, const QString &lightHex) {
+        static const QHash<QString, QString> kOnDark = {{QStringLiteral("#1565c0"), QStringLiteral("#93c5fd")},
+                                                        {QStringLiteral("#2e7d32"), QStringLiteral("#4ade80")},
+                                                        {QStringLiteral("#c62828"), QStringLiteral("#f87171")}};
+        const QString colorHex = darkTheme ? kOnDark.value(lightHex, lightHex) : lightHex;
         const QString trimmed = msg.trimmed();
         if (trimmed.isEmpty()) {
             testStatusEdit->clear();
@@ -2971,7 +2975,8 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     auto testedProfile = std::make_shared<AiProviderProfile>();
     auto testMessage = std::make_shared<QString>();
     connect(testClient, &AiLlmClient::testFinished, this, [this, testBtn, setTestStatus, testClient, testedProfile, testMessage](bool ok, const QString &msg) {
-        setTestStatus(msg, ok ? QStringLiteral("#2e7d32") : QStringLiteral("#c62828"));
+        setTestStatus(ok ? msg : msg + QLatin1Char('\n') + AiLlmClient::adviceForError(msg),
+                      ok ? QStringLiteral("#2e7d32") : QStringLiteral("#c62828"));
         if (!ok || mEditedIdx < 0 || mEditedIdx >= mData.profiles.size()) {
             testBtn->setEnabled(true);
             return;
@@ -3364,7 +3369,11 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         collectAllUiToData();
         accept();
     });
-    connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+    connect(cancelBtn, &QPushButton::clicked, this, [this]() { QDialog::reject(); });
+    mFormState = [this, collectAllUiToData]() {
+        collectAllUiToData();
+        return QJsonDocument(exportConfigToJson(mData, /*includeSecrets=*/true)).toJson(QJsonDocument::Compact) + mData.systemPrompt.toUtf8();
+    };
 
     bottomRow->addWidget(cfgMenuBtn, 0);
     bottomRow->addWidget(evalBtn, 0);
@@ -3379,6 +3388,7 @@ void AiSettingsDialog::showEvent(QShowEvent *ev)
     QDialog::showEvent(ev);
     if (!mGeometryClampedOnShow) {
         mGeometryClampedOnShow = true;
+        if (mFormState) mStateAtOpen = mFormState();
         clampToAvailableScreen();
         QPointer<AiSettingsDialog> self(this);
         QTimer::singleShot(0, this, [self]() {
@@ -3387,6 +3397,18 @@ void AiSettingsDialog::showEvent(QShowEvent *ev)
             }
         });
     }
+}
+
+void AiSettingsDialog::reject()
+{
+    if (mFormState && !mStateAtOpen.isEmpty() && mFormState() != mStateAtOpen
+        && !AiDialogTheme::confirm(this, tr("Настройки ИИ"),
+                                   tr("Изменения в настройках ещё не сохранены."),
+                                   tr("Закрыть окно без сохранения?"),
+                                   tr("Не сохранять"), tr("Вернуться к настройкам"))) {
+        return;
+    }
+    QDialog::reject();
 }
 
 void AiSettingsDialog::clampToAvailableScreen()

@@ -185,6 +185,19 @@ bool isReadOnlyDiagnosticRenderTool(const QString &toolName)
     };
     return kReadOnlyInspectRenderTools.contains(toolName);
 }
+
+/// A tool that writes nothing returns the path it was given. That file is the source, not a result.
+void markInputFiles(const QString &toolName, const QJsonObject &args, QList<AiChatFileCard> &files)
+{
+    if (files.isEmpty() || (AiToolAccessPolicy::evaluateEffects(toolName, args)
+                             & (AiToolEffect::ExportFile | AiToolEffect::MutateProject))) return;
+    QSet<QString> given;
+    for (const QJsonValue &v : args) {
+        if (v.isString()) given.insert(QDir::cleanPath(v.toString().trimmed()).toLower());
+        for (const QJsonValue &x : v.toArray()) if (x.isString()) given.insert(QDir::cleanPath(x.toString().trimmed()).toLower());
+    }
+    for (AiChatFileCard &fc : files) fc.isInput = given.contains(QDir::cleanPath(fc.filePath).toLower());
+}
 } // namespace
 
 /// Live IAiModelTransport bridge for Core AiAgentRunner preserving APP01 egress gate,
@@ -1892,6 +1905,11 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     if (tOk) {
                         extractToolVisualsAndFiles(tName, tRes, tVisionImages, selfGuard->sessionMediaDir(),
                                                    logEntry.images, logEntry.files);
+                        markInputFiles(tName, tArgs, logEntry.files);
+                        for (AiChatFileCard &fc : logEntry.files) {
+                            const QString target = selfGuard->draftTargetName(fc.filePath);
+                            if (!target.isEmpty()) fc.label = target;
+                        }
                     }
                     const int logIdx = selfGuard->mToolLogs.size();
                     selfGuard->mToolLogs.append(logEntry);
@@ -1961,7 +1979,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     selfGuard->mLastDeliveryStatus = selfGuard->mActiveCoreRunner->deliveryStatus();
                     selfGuard->mLastDeliveryReason = selfGuard->mActiveCoreRunner->lastDeliveryReason();
                 }
-                const QString answerText = ev.payload.value(QStringLiteral("content")).toString();
+                const QString answerText = withActionNames(ev.payload.value(QStringLiteral("content")).toString());
                 if (selfGuard->mExecutionMode == AiExecutionMode::PlanStaging) {
                     selfGuard->syncOverlayDraftsToStagedActions();
                 }
@@ -2043,7 +2061,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     else if (ev.kind == QLatin1String("edit_verification_failed")) stateLabel = tr("Ошибка проверки");
                     selfGuard->mAgentTelemetryBar->updateRunnerState(stateLabel, true);
                 }
-                const QString answerText = ev.payload.value(QStringLiteral("content")).toString().trimmed();
+                const QString answerText = withActionNames(ev.payload.value(QStringLiteral("content")).toString().trimmed());
                 if (!answerText.isEmpty()) selfGuard->appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, answerText);
                 if (!(ev.kind == QLatin1String("cancelled") && selfGuard->mIgnoreNextRunnerCancelNote)) {
                     QString displayErr = errMsg.isEmpty()
@@ -2054,7 +2072,11 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     QStringList saved;
                     for (const QJsonValue &f : ev.payload.value(QStringLiteral("saved_files")).toArray()) saved << f.toString();
                     if (!saved.isEmpty()) displayErr += QLatin1Char(' ') + tr("Уже сохранены: %1.").arg(saved.join(QStringLiteral(", ")));
-                    selfGuard->appendSystemNote(displayErr.toHtmlEscaped(), ev.kind != QLatin1String("cancelled"));
+                    const QString advice = ev.kind == QLatin1String("cancelled") ? QString() : AiLlmClient::adviceForError(errMsg);
+                    if (!advice.isEmpty()) displayErr += QLatin1Char('\n') + advice;
+                    displayErr = displayErr.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>"));
+                    if (!advice.isEmpty()) displayErr += QStringLiteral("<br><a href=\"vproject-ai://retry-last\"><b>%1</b></a>").arg(tr("▶ Вернуть вопрос в поле ввода"));
+                    selfGuard->appendSystemNote(displayErr, ev.kind != QLatin1String("cancelled"));
                 }
                 selfGuard->setBusy(false);
                 selfGuard->updateUndoTurnBarUi();
@@ -4329,6 +4351,10 @@ void AiChatSessionPane::refreshContextBudgetIndicator()
         return;
     }
     const auto profile = currentProfile();
+    if (mProfiles.isEmpty() && !mCustomCoreTransport) {
+        mAgentTelemetryBar->updateContextBudget(AiMeasuredContextBudget()); // no model, no window to fill
+        return;
+    }
     const int ctxWindow = AiLlmClient::effectiveContextWindow(profile);
     const QJsonArray tools = activeToolsForCurrentTurn();
     const AiMeasuredContextBudget budget =
@@ -4340,6 +4366,13 @@ void AiChatSessionPane::updateIdleStatusLabel()
 {
     refreshContextBudgetIndicator();
     if (!mStatusLabel || mBusy) return;
+    if (mProfiles.isEmpty() && !mCustomCoreTransport) {
+        mLastStatusContextPercent = 0;
+        applyStatusLabelStyle(0);
+        mStatusLabel->setText(tr("Модель не подключена"));
+        mStatusLabel->setToolTip(tr("Откройте «Настройки → Модели» и добавьте профиль."));
+        return;
+    }
     const auto profile = currentProfile();
     const int ctxWindow = AiLlmClient::effectiveContextWindow(profile);
     const AiContextUsage usage = AiContextCompactor::assessUsage(mMessages, ctxWindow, mLastPromptTokens, mMsgCountAtLastPrompt);

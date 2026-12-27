@@ -2210,6 +2210,42 @@ int AiLlmClient::computeRetryDelayMs(int attemptIndex,
     return baseMs;
 }
 
+QString AiLlmClient::adviceForError(const QString &error)
+{
+    static const QRegularExpression kHttp(QStringLiteral("\\bHTTP (\\d{3})\\b"));
+    const QRegularExpressionMatch m = kHttp.match(error);
+    const int status = m.hasMatch() ? m.captured(1).toInt() : 0;
+    if (status == 401) {
+        return localized(QStringLiteral("Сервер не принял ключ API. Проверьте ключ и адрес в профиле: «Настройки → Модели»."),
+                         QStringLiteral("The server did not accept the API key. Check the key and the address of the profile: Settings, Models."));
+    }
+    if (status == 402) {
+        return localized(QStringLiteral("На счёте сервиса нет средств. Пополните баланс или выберите другой профиль: «Настройки → Модели»."),
+                         QStringLiteral("The account of the service is empty. Top it up or choose another profile: Settings, Models."));
+    }
+    if (status == 403) {
+        return localized(QStringLiteral("Сервер запретил доступ. Проверьте в кабинете сервиса права ключа и доступ к этой модели, профиль: «Настройки → Модели»."),
+                         QStringLiteral("The server denied access. Check the rights of the key and the access to this model, profile: Settings, Models."));
+    }
+    if (status == 404) {
+        return localized(QStringLiteral("Сервер не нашёл эту модель или адрес. Выберите модель из списка и проверьте адрес: «Настройки → Модели»."),
+                         QStringLiteral("The server did not find this model or address. Choose the model from the list and check the address: Settings, Models."));
+    }
+    if (status == 429) {
+        return localized(QStringLiteral("Превышен лимит запросов. Подождите минуту и повторите или выберите другой профиль: «Настройки → Модели»."),
+                         QStringLiteral("The request limit is exceeded. Wait a minute and repeat, or choose another profile: Settings, Models."));
+    }
+    if (status >= 500) {
+        return localized(QStringLiteral("Сервер модели временно не работает. Повторите позже или выберите другой профиль: «Настройки → Модели»."),
+                         QStringLiteral("The model server does not work at the moment. Repeat later or choose another profile: Settings, Models."));
+    }
+    if (status == 0 && error.startsWith(QStringLiteral("Сетевая ошибка"))) {
+        return localized(QStringLiteral("Проверьте, что сервер модели запущен, есть сеть и в профиле верный адрес: «Настройки → Модели». Затем отправьте вопрос ещё раз."),
+                         QStringLiteral("Check that the model server is running, the network works and the address of the profile is right: Settings, Models. Then send the question again."));
+    }
+    return QString();
+}
+
 QString AiLlmClient::formatHttpErrorForUser(int statusCode,
                                             const QByteArray &body,
                                             const QString &prefix)

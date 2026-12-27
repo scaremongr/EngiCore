@@ -84,6 +84,9 @@ public:
     void revealDeliverableFile(const QString &filePath);
     QString checkActiveFolderTwinSync(bool postSystemNote = true);
     QStringList activeAttachedFolders() const;
+    /// Sessions of this window that still work, and texts that were typed but not sent.
+    int runningSessionsCount() const;
+    QStringList unsentDrafts() const;
     AiChatSessionPane *activeSessionPane() const { return activePane(); }
 
     /// Reveal the chat dock (even if closed) and focus the specified session.

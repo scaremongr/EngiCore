@@ -3795,6 +3795,7 @@ void AiChatSessionPane::finishStagedActionStep(int idx, const AiStagedAction &ac
             const QString tgt = act.arguments.value(QStringLiteral("target_path")).toString().trimmed();
             if (!tgt.isEmpty()) {
                 mWorkspaceOverlay.discardTarget(tgt);
+                replaceDraftBySavedFile(act.arguments.value(QStringLiteral("file_path")).toString(), tgt);
             }
             if (tgt.endsWith(QLatin1String(".json"), Qt::CaseInsensitive)) {
                 mActiveTwinDraftByTargetPath.clear();
@@ -3833,6 +3834,24 @@ void AiChatSessionPane::finishStagedActionStep(int idx, const AiStagedAction &ac
     QTimer::singleShot(0, this, &AiChatSessionPane::processNextStagedAction);
 }
 
+void AiChatSessionPane::replaceDraftBySavedFile(const QString &draftPath, const QString &savedPath)
+{
+    const QFileInfo saved(savedPath);
+    if (draftPath.trimmed().isEmpty() || !saved.isFile()) return;
+    const QString draft = QDir::cleanPath(draftPath);
+    const auto update = [&](QList<AiChatFileCard> &cards) {
+        for (AiChatFileCard &fc : cards) {
+            if (QDir::cleanPath(fc.filePath).compare(draft, Qt::CaseInsensitive) != 0) continue;
+            fc.filePath = QDir::toNativeSeparators(saved.absoluteFilePath());
+            fc.label.clear();
+            fc.sizeBytes = saved.size();
+        }
+    };
+    update(mTurnFinalFiles);
+    for (AiTranscriptEntry &e : mTranscript) update(e.files);
+    for (auto &log : mToolLogs) update(log.files);
+}
+
 void AiChatSessionPane::finalizePlanApply()
 {
     mApplyingPlan = false;
@@ -3846,6 +3865,9 @@ void AiChatSessionPane::finalizePlanApply()
     updateStagingBar();
 
     if (mPlanApplyOk > 0) {
+        rerenderTranscript();
+        updateDeliverablesBar();
+        notifySessionFilesChanged();
         // Invalidate read-tool cache so follow-up queries see the freshly saved documents/metadata/branches!
         mReadToolCache.clear();
         if (!mAttachedLocalFolders.isEmpty()) {

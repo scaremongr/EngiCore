@@ -516,6 +516,22 @@ QStringList AiChatDockWidget::activeAttachedFolders() const
     return pane ? pane->attachedLocalFolders() : QStringList();
 }
 
+int AiChatDockWidget::runningSessionsCount() const
+{
+    int n = 0;
+    for (const AiChatSessionPane *p : mLivePanes) n += p && p->isBusy();
+    return n;
+}
+
+QStringList AiChatDockWidget::unsentDrafts() const
+{
+    QStringList out;
+    for (const AiChatSessionPane *p : mLivePanes) {
+        if (p && p->hasUnsentDraft()) out << p->unsentDraft();
+    }
+    return out;
+}
+
 bool AiChatDockWidget::isDarkTheme() const
 {
     const int themeOv = AiHostRegistry::host()->themeOverride();
@@ -1031,20 +1047,21 @@ void AiChatDockWidget::switchToPane(AiChatSessionPane *pane)
 
 void AiChatDockWidget::evictExcessIdlePanes()
 {
+    // Newest first: the oldest ones go, never the pane that was just created and is about to be shown.
     int idleCount = 0;
-    for (int i = mLivePaneMru.size() - 1; i >= 0; --i) {
-        const QString &id = mLivePaneMru.at(i);
+    const QStringList newestFirst = mLivePaneMru;
+    for (const QString &id : newestFirst) {
         if (id == mActiveSessionId) continue;
         AiChatSessionPane *p = mLivePanes.value(id, nullptr);
         if (!p) continue;
-        if (p->isBusy() || p->stagedActionsCount() > 0 || p->isWaitingUserChoice() || p->hasUnreadUpdate()) {
+        if (p->isBusy() || p->stagedActionsCount() > 0 || p->isWaitingUserChoice() || p->hasUnreadUpdate() || p->hasUnsentDraft()) {
             continue;
         }
         ++idleCount;
         if (idleCount > kMaxCachedIdlePanes) {
             if (p->isDirty() && p->hasUserMessages()) p->saveSessionNow();
             mLivePanes.remove(id);
-            mLivePaneMru.removeAt(i);
+            mLivePaneMru.removeAll(id);
             mSessionStack->removeWidget(p);
             p->deleteLater();
         }
