@@ -1486,6 +1486,27 @@ QRectF AiPdfDocumentReader::renderedPixelToNormalized(const QRectF &pxRect,
     return clampNormRect(canonical);
 }
 
+QImage AiPdfDocumentReader::renderPage(QPdfDocument &pdf, int pageIndex0, const QSize &sheetPx, int rotationDegrees, const QRect &clip)
+{
+    QPdfDocumentRenderOptions options;
+    options.setRenderFlags(QPdfDocumentRenderOptions::RenderFlag::Annotations);
+    options.setRotation(toQtPdfRotation(rotationDegrees));
+    const QRect sheet(QPoint(0, 0), sheetPx);
+    if (clip.isNull() || clip == sheet) return compositeOnWhite(pdf.render(pageIndex0, sheetPx, options));
+    QImage out(clip.size(), QImage::Format_RGB32);
+    out.fill(Qt::white);
+    const QRect part = clip.intersected(sheet);
+    if (part.isEmpty()) return out;
+    options.setScaledSize(sheetPx);
+    options.setScaledClipRect(part);
+    const QImage img = pdf.render(pageIndex0, part.size(), options);
+    if (img.isNull()) return {};
+    QPainter p(&out);
+    p.drawImage(part.topLeft() - clip.topLeft(), img);
+    p.end();
+    return out;
+}
+
 bool AiPdfDocumentReader::readPdf(const AiPdfReadRequest &req, AiPdfReadResult &out)
 {
     out = AiPdfReadResult{};
@@ -1580,9 +1601,7 @@ bool AiPdfDocumentReader::readPdf(const AiPdfReadRequest &req, AiPdfReadResult &
 
         // 2. Render full page at requested DPI + viewRotation
         const QSize fullRenderSize = computeRenderPixelSize(ptSize, renderDpi, viewRotation);
-        QPdfDocumentRenderOptions renderOpts;
-        renderOpts.setRotation(toQtPdfRotation(viewRotation));
-        QImage fullRendered = compositeOnWhite(pdf.render(pageIdx, fullRenderSize, renderOpts));
+        QImage fullRendered = renderPage(pdf, pageIdx, fullRenderSize, viewRotation);
 
         // 3. Apply crop region if specified
         QRect cropPixelRect(0, 0, fullRendered.width(), fullRendered.height());

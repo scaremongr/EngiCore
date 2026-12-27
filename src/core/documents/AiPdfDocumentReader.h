@@ -4,9 +4,11 @@
 #include "AiCore_global.h"
 #include "AiWindowsOcr.h"
 
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
+#include <QRect>
 #include <QRectF>
 #include <QSize>
 #include <QSizeF>
@@ -142,6 +144,10 @@ public:
     static QRectF renderedPixelToNormalized(const QRectF &pxRect,
                                             const QSize &renderedSizePx,
                                             int rotationDegrees);
+
+    /// Page as displayed, on white, with its annotations and form fields (QtPdf leaves both out by default).
+    /// `clip` in pixels of the full sheet returns only that part; what lies outside of the sheet is white.
+    static QImage renderPage(QPdfDocument &pdf, int pageIndex0, const QSize &sheetPx, int rotationDegrees = 0, const QRect &clip = QRect());
 
     static bool readPdf(const AiPdfReadRequest &req, AiPdfReadResult &out);
 };
