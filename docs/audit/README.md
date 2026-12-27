@@ -23,6 +23,7 @@
 | Задачи пользователя целиком | [SCENARIO.md](SCENARIO.md) | `tst_AuditScenario.cpp` | 87 строк из 180 |
 | Готовые листы: ГОСТ, СПДС, ЕСКД | [SHEETS.md](SHEETS.md) | `tst_AuditSheets.cpp` | 31 из 41 |
 | Интерфейс | [UI.md](UI.md) | `tst_AuditUi.cpp` | 26 из 35 |
+| Рамы, допуски, сети, дерево электроснабжения | [SOLVERS.md](SOLVERS.md) | `tst_AuditSolvers.cpp` | 185 из 265 |
 
 ## Запуск
 
