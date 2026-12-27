@@ -107,6 +107,7 @@ set(AICORE_CORE_HEADERS
     src/core/engineering/AiMepGraphExtractor.h
     src/core/engineering/AiPointCloudSlicer.h
     src/core/engineering/AiSpatialClashEngine.h
+    src/core/engineering/AiSystemSolvers.h
     src/core/intl/AiComplexScriptEngine.h
     src/core/intl/AiDrawingProfile.h
     src/core/intl/AiLocalizationCatalog.h
@@ -227,6 +228,7 @@ set(AICORE_CORE_SOURCES
     src/core/engineering/AiMepGraphExtractor.cpp
     src/core/engineering/AiPointCloudSlicer.cpp
     src/core/engineering/AiSpatialClashEngine.cpp
+    src/core/engineering/AiSystemSolvers.cpp
     src/core/intl/AiComplexScriptEngine.cpp
     src/core/intl/AiDrawingProfile.cpp
     src/core/intl/AiLocalizationCatalog.cpp
@@ -625,6 +627,22 @@ if(AICORE_BUILD_TESTS)
         )
     endif()
     add_test(NAME AiCoreScanCadTests COMMAND AiCoreScanCadTests -v1 -o -,txt)
+
+    add_executable(AiCoreSystemSolversTests
+        tests/tst_AiSystemSolversAndSchematics.cpp
+    )
+    target_link_libraries(AiCoreSystemSolversTests PRIVATE AiCore::Core Qt6::Test Qt6::Xml Qt6::Gui Qt6::Pdf)
+    if(MSVC)
+        target_compile_options(AiCoreSystemSolversTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
+    endif()
+    if(WIN32 AND MSVC AND AICORE_BUILD_SHARED)
+        target_link_libraries(AiCoreSystemSolversTests PRIVATE delayimp)
+        target_link_options(AiCoreSystemSolversTests PRIVATE
+            $<$<CONFIG:Debug>:/DELAYLOAD:Qt6Pdfd.dll>
+            $<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:Qt6Pdf.dll>
+        )
+    endif()
+    add_test(NAME AiCoreSystemSolversTests COMMAND AiCoreSystemSolversTests -v1 -o -,txt)
 
     add_executable(AiCoreWave3Tests
         tests/tst_AiWave3Aci.cpp

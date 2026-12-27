@@ -1,0 +1,20 @@
+# Wave 6 · Stream 2 — System Solvers, Port Schematics & Org Standards
+
+Branch: `goal/w6-system-solvers-schematics-and-org-standards`
+
+## Card Status
+
+| Card | Scope | Status | Verification |
+|------|-------|--------|--------------|
+| `W6-2-01` | `AiSystemSolvers` Part 1 (`frame_beam_2d_3d_fea`, `mechanical_tolerance_chain`) + ISO 286-1/2 + `AiCalcRegistry` wiring | DONE | `AiCoreSystemSolversTests`: 12 passed, 0 failed, 0 skipped; CMake/qmake parity OK |
+| `W6-2-02` | `AiSystemSolvers` Part 2 (`hydraulic_duct_network_solver`, `electrical_distribution_tree`) | PENDING | — |
+| `W6-2-03` | `PortSchematicEngine` in `AiDwgCore` (`schematic_graph` in `DwgBuilder.cs`, UGO catalog, Manhattan/A* router, self-tests) | PENDING | — |
+| `W6-2-04` | `DwgTemplateExtractor` (`--extract-template`) + `AiOrgTemplateExtractor` (DWG/DOCX/XLSX → `AiStandardsPackManager` + audit) | PENDING | — |
+| `W6-2-05` | End-to-end integration (Calc → DWG schematic → Org standard audit) + full verification & push | PENDING | — |
+
+## Notes
+
+- **W6-2-01**:
+  - Implemented 2D (3 DOF/node) and 3D (6 DOF/node) Euler-Bernoulli direct stiffness FEA solver with static condensation for end-hinge releases, truss/frame/shaft support, rigid & elastic spring supports, nodal/uniform/trapezoidal/point/thermal loads, global equilibrium residual check ($\sum F = 0, \sum M = 0$), 21-point $N/Q_y/Q_z/M_x/M_y/M_z$ & deflection diagrams, iterative GOST/EN/AISC rolled-profile auto-selection, and direct `cad_diagrams` spec output for `build_dwg`.
+  - Implemented linear tolerance chain solver (direct & inverse equal-precision, max-min & probabilistic RSS $3\sigma$) and full ISO 286-1/2 (ГОСТ 25346/25347) tabular fit calculator across `[1, 3150]` mm and `IT01..IT18`, `A..ZC`, `a..zc`.
+  - Added `AiCalcStatus::Cancelled` and `AiToolCancellation::isCancelled()` checks.

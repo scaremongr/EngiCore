@@ -75,6 +75,7 @@ HEADERS += \
     $$PWD/engineering/AiMepGraphExtractor.h \
     $$PWD/engineering/AiPointCloudSlicer.h \
     $$PWD/engineering/AiSpatialClashEngine.h \
+    $$PWD/engineering/AiSystemSolvers.h \
     $$PWD/intl/AiComplexScriptEngine.h \
     $$PWD/intl/AiDrawingProfile.h \
     $$PWD/intl/AiLocalizationCatalog.h \
@@ -194,6 +195,7 @@ SOURCES += \
     $$PWD/engineering/AiMepGraphExtractor.cpp \
     $$PWD/engineering/AiPointCloudSlicer.cpp \
     $$PWD/engineering/AiSpatialClashEngine.cpp \
+    $$PWD/engineering/AiSystemSolvers.cpp \
     $$PWD/intl/AiComplexScriptEngine.cpp \
     $$PWD/intl/AiDrawingProfile.cpp \
     $$PWD/intl/AiLocalizationCatalog.cpp \
