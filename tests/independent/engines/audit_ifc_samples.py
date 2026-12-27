@@ -37,6 +37,8 @@ def main():
         p = line.rstrip("\n").split("\t")
         if p[0] == "F":
             files[p[1]] = p[2:]
+        elif p[0] == "C":
+            print("clash", *p[1:])
         else:
             elems[p[1]].append(p[2:])
     total = collections.Counter()

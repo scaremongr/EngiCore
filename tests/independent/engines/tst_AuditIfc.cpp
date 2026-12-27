@@ -15,6 +15,7 @@
 #include "engineering/AiSpatialClashEngine.h"
 #include "twin/AiBuildingIr.h"
 
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QTemporaryDir>
 #include <cmath>
@@ -672,6 +673,14 @@ private slots:
             const AiIfcGeometryProviderReport r = AiIfcGeometryProvider::extractFromIfcFile({}, idx);
             out.write(QStringLiteral("F\t%1\t%2\t%3 ms\t%4\n").arg(name).arg(idx.isOk() ? "ok" : "error").arg(t.elapsed())
                           .arg(idx.diagnostics().errorMessage + r.warnings().join(QLatin1Char(' '))).toUtf8());
+            QJsonArray classes; // every class against every class: the heaviest clash check of the file
+            for (const AiIfcElementGeometry &g : r.geometries) if (!classes.contains(g.ifcClass)) classes.append(g.ifcClass);
+            t.restart();
+            const QJsonObject c = result(clash(dir + QLatin1Char('/') + name, {{"classes_a", classes}, {"classes_b", classes}, {"clearance_m", 0.05}}));
+            out.write(QStringLiteral("C\t%1\t%2 ms\t%3 elements, %4 candidates, %5 hard, %6 touch, %7 clearance, %8 unverified\n").arg(name).arg(t.elapsed())
+                          .arg(c.value("discipline_a_elements").toInt()).arg(c.value("broadphase_candidates_count").toInt())
+                          .arg(c.value("confirmed_hard_clash_count").toInt()).arg(c.value("confirmed_touch_count").toInt())
+                          .arg(c.value("clearance_violation_count").toInt()).arg(c.value("unverified_candidate_count").toInt()).toUtf8());
             for (const AiIfcElementGeometry &g : r.geometries) {
                 const AiAabb3d &b = g.worldBounds;
                 out.write(QStringLiteral("E\t%1\t%2\t%3\t%4\t%5\t%6").arg(name).arg(g.address.stepId).arg(g.ifcClass, aiIfcGeometryAccuracyToString(g.accuracy), g.approximationNote)

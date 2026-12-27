@@ -376,7 +376,8 @@ AiIfcGeometryProviderReport AiIfcGeometryProvider::extractFromIfcFile(const QStr
         geom.worldBounds = AiSolid::bounds(geom.surfaceFaces);
         geom.grossVolumeM3 = shape.volumeM3;
         geom.netVolumeM3 = shape.volumeM3;
-        geom.hasSolid = shape.closed && shape.hasBody() && shape.accuracy <= AiIfcGeometryAccuracy::ApproximatedBounding;
+        geom.hasSolid = shape.closed && shape.hasBody() && shape.accuracy <= AiIfcGeometryAccuracy::ApproximatedBounding
+            && shape.note != QLatin1String("ifc_bounding_box_approximation"); // a box around the element is not its body
         if (shape.styledItemId > 0) {
             const StyleRgb c = colours.value(shape.styledItemId);
             geom.hasStyleColor = c.valid;

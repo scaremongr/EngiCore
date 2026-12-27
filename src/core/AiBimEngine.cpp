@@ -1368,17 +1368,20 @@ QJsonObject AiBimEngine::detectIfcClashes(const QJsonObject &args)
         return s;
     };
 
-    const QSet<QString> defaultArchStruct = readClassSet(QStringLiteral("classes_a"), {
-        QStringLiteral("IFCWALL"), QStringLiteral("IFCWALLSTANDARDCASE"), QStringLiteral("IFCSLAB"),
-        QStringLiteral("IFCBEAM"), QStringLiteral("IFCCOLUMN"), QStringLiteral("IFCFOOTING"),
-        QStringLiteral("IFCSTAIR"), QStringLiteral("IFCROOF")
-    });
-    const QSet<QString> defaultMep = readClassSet(QStringLiteral("classes_b"), {
-        QStringLiteral("IFCPIPESEGMENT"), QStringLiteral("IFCPIPEFITTING"), QStringLiteral("IFCDUCTSEGMENT"),
-        QStringLiteral("IFCDUCTFITTING"), QStringLiteral("IFCFLOWSEGMENT"), QStringLiteral("IFCFLOWTERMINAL"),
-        QStringLiteral("IFCFLOWCONTROLLER"), QStringLiteral("IFCFLOWFITTING"), QStringLiteral("IFCCABLECARRIERSEGMENT"),
-        QStringLiteral("IFCCABLESEGMENT"), QStringLiteral("IFCDISTRIBUTIONELEMENT")
-    });
+    // Building structure against every class of engineering equipment known to the IFC schemas.
+    static const QStringList kStructure{
+        QStringLiteral("IFCWALL"), QStringLiteral("IFCWALLSTANDARDCASE"), QStringLiteral("IFCWALLELEMENTEDCASE"),
+        QStringLiteral("IFCCURTAINWALL"), QStringLiteral("IFCSLAB"), QStringLiteral("IFCSLABSTANDARDCASE"),
+        QStringLiteral("IFCSLABELEMENTEDCASE"), QStringLiteral("IFCBEAM"), QStringLiteral("IFCBEAMSTANDARDCASE"),
+        QStringLiteral("IFCCOLUMN"), QStringLiteral("IFCCOLUMNSTANDARDCASE"), QStringLiteral("IFCMEMBER"),
+        QStringLiteral("IFCMEMBERSTANDARDCASE"), QStringLiteral("IFCPLATE"), QStringLiteral("IFCPLATESTANDARDCASE"),
+        QStringLiteral("IFCFOOTING"), QStringLiteral("IFCPILE"), QStringLiteral("IFCSTAIR"), QStringLiteral("IFCSTAIRFLIGHT"),
+        QStringLiteral("IFCRAMP"), QStringLiteral("IFCRAMPFLIGHT"), QStringLiteral("IFCROOF"), QStringLiteral("IFCCHIMNEY"),
+        QStringLiteral("IFCDOOR"), QStringLiteral("IFCDOORSTANDARDCASE"), QStringLiteral("IFCWINDOW"), QStringLiteral("IFCWINDOWSTANDARDCASE"),
+        QStringLiteral("IFCBUILDINGELEMENTPART")};
+    const QSet<QString> classesA = readClassSet(QStringLiteral("classes_a"), kStructure);
+    const QSet<QString> classesB = readClassSet(QStringLiteral("classes_b"), {});
+    const bool defaultB = classesB.isEmpty();
     const bool filterA = args.value(QStringLiteral("classes_a")).isArray() || sameModel;
     const bool filterB = args.value(QStringLiteral("classes_b")).isArray() || sameModel;
     const QString discNameA = args.value(QStringLiteral("discipline_a")).toString(QStringLiteral("AR_KR"));
@@ -1386,17 +1389,31 @@ QJsonObject AiBimEngine::detectIfcClashes(const QJsonObject &args)
     const QString coordSysA = args.value(QStringLiteral("coord_system_a")).toString(QStringLiteral("PROJECT_LOCAL_M"));
     const QString coordSysB = args.value(QStringLiteral("coord_system_b")).toString(QStringLiteral("PROJECT_LOCAL_M"));
 
-    auto toSpatialElements = [&](const AiIfcGeometryProviderReport &geomRep,
+    QMap<QString, int> unsupported, boundsOnly, withoutBody;
+    const auto inA = [&](const QString &cls) { return classesA.contains(cls); };
+    const auto inB = [&](const QString &cls) { return defaultB ? aiIfcClassKind(cls) == AiIfcClassKind::Distribution : classesB.contains(cls); };
+    auto toSpatialElements = [&](const AiIfcModelIndex &index,
+                                 const AiIfcGeometryProviderReport &geomRep,
                                  const QString &discName,
                                  const QString &coordSys,
                                  bool applyFilter,
-                                 const QSet<QString> &allowedClasses) {
+                                 const auto &allowed) {
         QList<AiSpatialElement> out;
+        QSet<int> wholes;
+        for (const AiIfcIndexedElement &e : index.elements()) if (e.parentStepId > 0) wholes.insert(e.parentStepId);
         for (const AiIfcElementGeometry &eg : geomRep.geometries) {
             if (eg.isOpeningVoid || !eg.worldBounds.valid) continue;
             const QString cls = eg.ifcClass.toUpper();
             if (cls == QLatin1String("IFCSPACE") || cls == QLatin1String("IFCOPENINGELEMENT")) continue;
-            if (applyFilter && !allowedClasses.contains(cls)) continue;
+            if (applyFilter && !allowed(cls)) continue;
+            if (eg.accuracy == AiIfcGeometryAccuracy::MissingRepresentation) {
+                if (!wholes.contains(eg.address.stepId)) withoutBody[cls]++; // the parts of an assembly carry the bodies
+                continue;
+            }
+            if (eg.surfaceFaces.isEmpty()) {
+                unsupported[cls]++;
+                continue;
+            }
             AiSpatialElement se;
             se.elementId = eg.address.globalId.isEmpty() ? QStringLiteral("#%1").arg(eg.address.stepId) : eg.address.globalId;
             se.discipline = discName;
@@ -1405,24 +1422,73 @@ QJsonObject AiBimEngine::detectIfcClashes(const QJsonObject &args)
             se.worldBounds = eg.worldBounds;
             se.hasKnownZ = true;
             se.geometryAccuracy = eg.accuracy;
+            se.solidFaces = eg.solidFaces;
+            se.boundsOnly = !eg.hasSolid;
+            if (se.boundsOnly) boundsOnly[cls]++;
             for (const AiIfcGeometryOpeningCut &op : eg.openings) {
-                if (op.worldBox.valid) se.voidOpenings.append(op.worldBox);
+                if (op.worldBox.valid && !op.subtracted) se.voidOpenings.append(op.worldBox); // already cut otherwise
             }
             out.append(se);
         }
         return out;
     };
 
-    const QList<AiSpatialElement> elemsA = toSpatialElements(geomA, discNameA, coordSysA, filterA, defaultArchStruct);
-    const QList<AiSpatialElement> elemsB = toSpatialElements(sameModel ? geomA : geomB, discNameB, coordSysB, filterB, defaultMep);
+    const QList<AiSpatialElement> elemsA = toSpatialElements(idxA, geomA, discNameA, coordSysA, filterA, inA);
+    const QList<AiSpatialElement> elemsB = toSpatialElements(sameModel ? idxA : idxB, sameModel ? geomA : geomB, discNameB, coordSysB, filterB, inB);
 
     AiSpatialClashOptions opts;
     opts.contactToleranceMeters = qMax(0.0, args.value(QStringLiteral("contact_tolerance_m")).toDouble(1e-3));
     opts.clearanceMeters = qMax(0.0, args.value(QStringLiteral("clearance_m")).toDouble(0.0));
     opts.includeSeparatedZDiagnostics = args.value(QStringLiteral("include_separated_z")).toBool(false);
+    opts.singleModel = sameModel;
 
     const AiSpatialClashReport clashRep = AiSpatialClashEngine::checkDisciplines(elemsA, elemsB, opts);
     QJsonObject res = clashRep.toJson();
+
+    // What the numbers above do not cover.
+    QMap<QString, int> unlisted;
+    auto countUnlisted = [&](const AiIfcGeometryProviderReport &g, bool a, bool b) {
+        for (const AiIfcElementGeometry &eg : g.geometries) {
+            const QString cls = eg.ifcClass.toUpper();
+            if (!aiIfcIsElement(cls) || eg.accuracy == AiIfcGeometryAccuracy::MissingRepresentation) continue;
+            if (!(a && (!filterA || inA(cls))) && !(b && (!filterB || inB(cls)))) unlisted[cls]++;
+        }
+    };
+    countUnlisted(geomA, true, sameModel);
+    if (!sameModel) countUnlisted(geomB, false, true);
+    auto toJsonCounts = [](const QMap<QString, int> &m) {
+        QJsonObject o;
+        for (auto it = m.cbegin(); it != m.cend(); ++it) o.insert(it.key(), it.value());
+        return o;
+    };
+    auto asText = [](const QMap<QString, int> &m) {
+        QStringList l;
+        for (auto it = m.cbegin(); it != m.cend(); ++it) l << QStringLiteral("%1 x %2").arg(it.key()).arg(it.value());
+        return l.join(QStringLiteral(", "));
+    };
+    QStringList warnings = idxA.diagnostics().warnings;
+    if (!sameModel) warnings += idxB.diagnostics().warnings;
+    if (!unsupported.isEmpty()) {
+        warnings << QStringLiteral("Не проверены элементы, геометрия которых не поддерживается: %1.").arg(asText(unsupported));
+    }
+    if (!withoutBody.isEmpty()) {
+        warnings << QStringLiteral("Не проверены элементы без геометрии в файле: %1.").arg(asText(withoutBody));
+    }
+    if (!boundsOnly.isEmpty()) {
+        warnings << QStringLiteral("Тело элементов не замкнуто или задано только габаритом, пересечения с ними не подтверждаются, а отмечаются как кандидаты: %1.").arg(asText(boundsOnly));
+    }
+    if (!unlisted.isEmpty()) {
+        warnings << QStringLiteral("Классы вне списков проверки пропущены: %1. Задайте classes_a / classes_b, чтобы их проверить.").arg(asText(unlisted));
+    }
+    if (elemsA.isEmpty() || elemsB.isEmpty()) {
+        warnings << QStringLiteral("Для проверки нет элементов с геометрией: %1 - %2, %3 - %4.")
+                        .arg(discNameA).arg(elemsA.size()).arg(discNameB).arg(elemsB.size());
+    }
+    res.insert(QStringLiteral("warnings"), QJsonArray::fromStringList(warnings));
+    res.insert(QStringLiteral("unsupported_by_class"), toJsonCounts(unsupported));
+    res.insert(QStringLiteral("bounds_only_by_class"), toJsonCounts(boundsOnly));
+    res.insert(QStringLiteral("without_body_by_class"), toJsonCounts(withoutBody));
+    res.insert(QStringLiteral("unlisted_by_class"), toJsonCounts(unlisted));
     res.insert(QStringLiteral("discipline_a_elements"), elemsA.size());
     res.insert(QStringLiteral("discipline_b_elements"), elemsB.size());
 
@@ -1467,11 +1533,11 @@ QJsonObject AiBimEngine::detectIfcClashes(const QJsonObject &args)
         t.author = QStringLiteral("EngiCore");
         t.priority = cf.isConfirmedClash ? QStringLiteral("High") : QStringLiteral("Normal");
         t.ifcGlobalId = cf.elementBId;
-        const AiVec3d center{
-            0.5 * (cf.clashRegion.min.x + cf.clashRegion.max.x),
-            0.5 * (cf.clashRegion.min.y + cf.clashRegion.max.y),
-            0.5 * (cf.clashRegion.min.z + cf.clashRegion.max.z)
-        };
+        AiAabb3d at = cf.clashRegion;
+        if (!at.valid) { // no common region: look at the second element
+            for (const AiSpatialElement &e : elemsB) if (e.elementId == cf.elementBId) { at = e.worldBounds; break; }
+        }
+        const AiVec3d center{0.5 * (at.min.x + at.max.x), 0.5 * (at.min.y + at.max.y), 0.5 * (at.min.z + at.max.z)};
         t.cameraPositionMeters = AiVec3d{center.x + 2.0, center.y - 2.0, center.z + 1.5};
         t.cameraDirection = AiVec3d{-0.577, 0.577, -0.577};
         bcfTopics.append(t);
