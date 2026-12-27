@@ -8,6 +8,7 @@
 #include <QTemporaryDir>
 #include <cstdio>
 #include "AiAgentService.h"
+#include "AiCadOfficeEngine.h"
 #include "AiHostBridge.h"
 #include "AiSchedulerManager.h"
 #include "AiSessionStore.h"
@@ -209,7 +210,8 @@ int serve(const QString &list, const QString &root)
         if (after >= 0) { killer.reset(QThread::create([&] { QThread::msleep(ulong(after)); stop = true; })); killer->start(); }
         QElapsedTimer clock; clock.start();
         AiToolCancelScope scope(&stop);
-        J res = s.executeTool(r["tool"].toString(), args, chat(root));
+        // The chat may not start other programs, so the tool for STEP is refused there; its own reader is called directly.
+        J res = r["tool"].toString() == "inspect_step_iges" ? AiCadOfficeEngine::inspectOrConvertStepIges(args) : s.executeTool(r["tool"].toString(), args, chat(root));
         res["_ms"] = clock.elapsed();
         if (killer) killer->wait();
         out.write("@@" + QJsonDocument(res).toJson(QJsonDocument::Compact) + "\n");
@@ -363,6 +365,7 @@ void tst_AuditRobust::damagedOrHostileFile_data()
     add("docx tables nested 5000 deep", "m.docx", zip(wordDoc(nested(5000))), kWord, "error");
     add("docx with a cell across 2 000 000 000 columns", "m.docx", zip(wordDoc("<w:tbl><w:tr><w:tc><w:tcPr><w:gridSpan w:val=\"2000000000\"/></w:tcPr><w:p><w:r><w:t>TKSPAN</w:t></w:r></w:p></w:tc></w:tr></w:tbl>")), kWord, "contains:TKSPAN");
     add("docx with an external entity", "m.docx", zip(with(wordDoc(), doc, entity(dtd, "&e;"))), kWord, "error");
+    add("docx with an external entity, edited", "m.docx", zip(with(wordDoc(), doc, entity(dtd, "&e;"))), {{"edit_word_document", J{{"replacements", J{{"TK0002", "New"}}}}}}, "error");
     add("docx without document.xml", "m.docx", zip(without(wordDoc(), doc)), kWord, "error");
     add("docx with a white picture that packs well", "m.docx", zip(wordDoc() + Parts{{"word/media/image1.bmp", QByteArray(8 << 20, '\xff')}}), kWord, "contains:TK0040");
 
@@ -381,6 +384,7 @@ void tst_AuditRobust::damagedOrHostileFile_data()
     add("pdf with a form that draws itself", "m.pdf", pages(2, "/X0 Do ", "/XObject<</X0 10 0 R>>", {{10, form("/X0 Do /X0 Do ", 10)}}), kPdf, "error");
     add("pdf with forms ten in ten in ten", "m.pdf", pages(2, "/X0 Do ", "/XObject<</X0 10 0 R>>", chain), kPdf, "error");
     add("pdf stream unpacks to 1 GB", "m.pdf", pages(1, QByteArray(1 << 30, ' ')), kPdf, "error");
+    add("pdf saves its state 3 million times", "m.pdf", pages(1, QByteArray("q ").repeated(3000000) + "0 0 m 100 100 l S "), {{"inspect_pdf_booklet", J{{"export_dxf_path", "out.dxf"}}}}, "survives");
     add("pdf page tree is a circle", "m.pdf", pdf({{1, "<</Type/Catalog/Pages 2 0 R>>"}, {2, "<</Type/Pages/Kids[2 0 R 2 0 R]/Count 2>>"}}), kPdf, "error");
     {
         QByteArray cut = pages(8, "0 0 m 100 100 l S ");
@@ -470,6 +474,7 @@ void tst_AuditRobust::randomDamageGivesAnErrorOrAWarning_data()
     QTest::newRow("dwg") << "m.dwg" << QByteArray() << "inspect_dwg";
     QTest::newRow("ifc") << "m.ifc" << ifc() << "audit_ifc_model";
     QTest::newRow("ifc drawing") << "m.ifc" << ifc() << "slice_ifc_to_dwg";
+    QTest::newRow("step") << "m.step" << get(QFileInfo(__FILE__).path() + "/../../fixtures/step/assembly_nested.step") << "inspect_step_iges";
 }
 /// 60 damaged copies with fixed seeds: cut at a random place, 1, 8 or 64 changed bytes, a block of zeros. No crash, no endless work,
 /// every error is understandable, and a file that was cut is never "ok" without a word.
@@ -495,6 +500,7 @@ void tst_AuditRobust::randomDamageGivesAnErrorOrAWarning()
         J a{{"file_path", p}};
         if (tool == "read_document_content") { a["max_chars"] = 50000; a["include_vision_for_scans"] = false; }
         if (tool == "slice_ifc_to_dwg") a["also_render_preview"] = false;
+        if (tool == "inspect_step_iges") a["skip_system_discovery"] = true;
         req << J{{"tool", tool}, {"args", a}, {"file", f}};
     }
     const Run r = child(d.path(), req, 200);

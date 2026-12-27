@@ -6132,9 +6132,10 @@ QJsonObject AiCadOfficeEngine::editWordDocument(const QJsonObject &rawArgs)
         if (!f.open(QIODevice::ReadOnly)) continue;
         QDomDocument dom;
         // CRITICAL: PreserveSpacingOnlyNodes keeps <w:t xml:space="preserve"> </w:t> single-space runs intact!
-        if (!AiOoxmlPackage::setDomContentPreserveSpaces(dom, &f)) {
-            f.close();
-            continue;
+        QString why;
+        if (!AiOoxmlPackage::setDomContentPreserveSpaces(dom, &f, &why)) {
+            cleanupTemps();
+            return makeError(QStringLiteral("Файл не изменён: часть документа Word (%1) повреждена и не читается: %2.").arg(relXml, why));
         }
         f.close();
         const QByteArray before = dom.toByteArray(-1);

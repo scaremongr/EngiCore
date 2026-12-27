@@ -144,8 +144,10 @@ namespace AiDwgCore
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"{ex.GetType().Name}: {ex.Message}");
-                throw new InvalidDataException($"Чертёж «{name}» не прочитан: файл повреждён, обрезан, это не DWG/DXF или его версия не поддерживается.", ex);
+                var version = Regex.Match(ex.Message, @"version not supported: (AC\d+)");
+                throw new InvalidDataException(version.Success
+                    ? $"Чертёж «{name}» не прочитан: версия {version.Groups[1].Value} не поддерживается. Пересохраните его в формате DWG 2000 или новее."
+                    : $"Чертёж «{name}» не прочитан: файл повреждён, обрезан, это не DWG/DXF или его версия не поддерживается.", ex);
             }
             EngineGuard.RemoveImpossibleNumbers(doc, warnings);
             AttachLooseAttributes(doc);

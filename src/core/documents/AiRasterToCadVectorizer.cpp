@@ -2695,7 +2695,7 @@ bool AiRasterToCadVectorizer::vectorizeImageFile(const QString &imagePath,
     const int pages = reader.imageCount();
     QImage img = reader.read();
     if (img.isNull()) {
-        resultOut.error = QStringLiteral("Не удалось прочитать изображение '%1': %2")
+        resultOut.error = QStringLiteral("Не удалось прочитать изображение «%1»: файл повреждён, пуст или это не изображение (%2).")
                               .arg(QFileInfo(imagePath).fileName(), reader.errorString());
         return false;
     }

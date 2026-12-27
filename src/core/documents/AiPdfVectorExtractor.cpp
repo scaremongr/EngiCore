@@ -441,7 +441,10 @@ private:
             else if (op == "b" || op == "b*") { closePath(); finish(true, true); }
             else if (op == "n") finish(false, false);
             else if (op == "W" || op == "W*") pendingClip = op == "W" ? 1 : 2;
-            else if (op == "q") stack.append(gs);
+            else if (op == "q") {
+                if (stack.size() < 10000) stack.append(gs);
+                else damaged = true; // real pages nest a few dozen states
+            }
             else if (op == "Q") { if (!stack.isEmpty()) gs = stack.takeLast(); }
             else if (op == "cm") gs.ctm = QTransform(n(0), n(1), n(2), n(3), n(4), n(5)) * gs.ctm;
             else if (op == "w") gs.lineWidth = n(0);

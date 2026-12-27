@@ -226,7 +226,7 @@ public:
         m_data = f.readAll();
         blankComments();
         const View all(m_data.constData(), size_t(m_data.size()));
-        if (all.find("ISO-10303-21") == View::npos) return fail(errOut, QStringLiteral("Input file is not a valid ISO-10303-21 STEP file."));
+        if (all.find("ISO-10303-21") == View::npos) return fail(errOut, QStringLiteral("Файл повреждён или это не STEP: нет заголовка ISO-10303-21."));
         size_t pos = 0, data = View::npos;
         View st;
         while (next(all, pos, st)) {
@@ -244,7 +244,7 @@ public:
                 if (!a.empty()) description = firstText(unwrapped(a[0]));
             }
         }
-        if (data == View::npos) return fail(errOut, QStringLiteral("STEP file missing DATA section."));
+        if (data == View::npos) return fail(errOut, QStringLiteral("Файл STEP повреждён: нет раздела DATA с геометрией."));
 
         bool inData = true, ended = false;
         while (next(all, pos, st)) {
