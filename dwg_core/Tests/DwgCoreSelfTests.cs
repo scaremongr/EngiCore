@@ -70,6 +70,14 @@ namespace AiDwgCore.Tests
             passed.Add("w1_cad03_clip_arc_circle_and_modes");
             W2PlotTests.Run(dir, Assert);
             passed.Add("w2_plot01_settings_scale_rot_ctb_strict_folder");
+            CorpusPlotTests.CheckPaper(dir, Assert);
+            passed.Add("corpus_paper_units_margins_window");
+            CorpusPlotTests.CheckExtrusionAndViews(dir, Assert);
+            passed.Add("corpus_mirrored_objects_and_3d_views");
+            CorpusPlotTests.CheckSolids(dir, Assert);
+            passed.Add("corpus_solid_edges_and_undrawn_report");
+            CorpusPlotTests.CheckAttributesAndLayouts(dir, Assert);
+            passed.Add("corpus_hidden_attributes_empty_layouts");
             CurveEditingTests.CheckTrimAndExtend(Assert);
             passed.Add("cad07_trim_extend_analytic");
             CurveEditingTests.CheckFilletAndChamfer(Assert);

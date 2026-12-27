@@ -172,6 +172,7 @@ namespace AiDwgCore
             using (new PlotStyleScope(req, respectPlotFlag: true))
             using (new TrueTypeFontData.FontSearchScope(path, supportDirs))
             using (var limitScope = new RenderLimitScope(maxEntities))
+            using (var report = new DrawReport())
             using (var xrefCtx = XrefResolver.BeginScope(path, req))
             {
             CadDocument doc = DwgHelpers.LoadDocument(path, warnings);
@@ -195,7 +196,7 @@ namespace AiDwgCore
 
                 ComputeImageDimensions(bounds, maxPx, out int imgW, out int imgH);
                 int marginPx = showGrid ? 46 : 24;
-                double unitsPerMm = lay.IsPaperSpace ? 1.0 : EstimateUnitsPerMm(bounds);
+                double unitsPerMm = lay.IsPaperSpace ? PaperUnitsPerMm(lay) : EstimateUnitsPerMm(bounds);
 
                 string safeName = SanitizeFileName(lay.Name, $"layout_{idx}");
                 string outPng = Path.Combine(outputDir, $"dwg_render_{idx}_{safeName}.png");
@@ -233,11 +234,17 @@ namespace AiDwgCore
                 });
             }
 
-            int expectedLayouts = string.IsNullOrEmpty(requestedLayout) ? allLayouts.Count : targets.Count;
-            int skippedLayouts = Math.Max(0, expectedLayouts - renderedArr.Count);
+            // Layouts without any object are not lost content: they are named, but do not make the result incomplete.
+            var renderedNames = new HashSet<string>(renderedArr.Select(o => o.Value<string>("layout")), StringComparer.OrdinalIgnoreCase);
+            var notRendered = string.IsNullOrEmpty(requestedLayout)
+                ? allLayouts.Where(l => !renderedNames.Contains(l.Name)).ToList()
+                : targets.Where(l => !renderedNames.Contains(l.Name)).ToList();
+            var emptyLayouts = notRendered.Where(l => !HasDrawableContent(doc, l)).Select(l => l.Name).ToList();
+            int skippedLayouts = notRendered.Count - emptyLayouts.Count;
             bool limitReached = truncatedByTime || limitScope.LimitReached || skippedLayouts > 0;
             int skippedCount = limitScope.SkippedCount + skippedLayouts;
-            bool complete = !limitReached && skippedCount == 0;
+            if (!report.IsEmpty) warnings.Add("Объекты чертежа " + report.Describe());
+            bool complete = !limitReached && skippedCount == 0 && report.IsEmpty;
 
             return new JObject
             {
@@ -248,7 +255,9 @@ namespace AiDwgCore
                 ["limit_reached"] = limitReached,
                 ["skipped_count"] = skippedCount,
                 ["complete"] = complete,
+                ["undrawn_entities"] = report.ToJson(),
                 ["available_layouts"] = new JArray(allLayouts.Select(l => l.Name)),
+                ["empty_layouts"] = new JArray(emptyLayouts),
                 ["images"] = renderedArr,
                 ["resolved_xrefs"] = xrefCtx.ToSummaryJson(),
                 ["parser_warnings"] = new JArray(warnings)
@@ -277,6 +286,7 @@ namespace AiDwgCore
             using (new TrueTypeFontData.FontSearchScope(path, supportDirs))
             using (new PlotStyleScope(req, respectPlotFlag: true))
             using (var limitScope = new RenderLimitScope(maxEntities))
+            using (var report = new DrawReport())
             using (var xrefCtx = XrefResolver.BeginScope(path, req))
             {
             CadDocument doc = DwgHelpers.LoadDocument(path, warnings);
@@ -458,7 +468,7 @@ namespace AiDwgCore
 
             ComputeImageDimensions(region, maxPx, out int imgW, out int imgH);
             int marginPx = showGrid ? 48 : 24;
-            double unitsPerMm = targetLay.IsPaperSpace ? 1.0 : EstimateUnitsPerMm(region);
+            double unitsPerMm = targetLay.IsPaperSpace ? PaperUnitsPerMm(targetLay) : EstimateUnitsPerMm(region);
 
             if (string.IsNullOrEmpty(outputPath))
             {
@@ -496,7 +506,8 @@ namespace AiDwgCore
 
             bool limitReached = limitScope.LimitReached;
             int skippedCount = limitScope.SkippedCount;
-            bool complete = !limitReached && skippedCount == 0;
+            if (!report.IsEmpty) warnings.Add("Объекты чертежа " + report.Describe());
+            bool complete = !limitReached && skippedCount == 0 && report.IsEmpty;
 
             return new JObject
             {
@@ -511,6 +522,7 @@ namespace AiDwgCore
                 ["limit_reached"] = limitReached,
                 ["skipped_count"] = skippedCount,
                 ["complete"] = complete,
+                ["undrawn_entities"] = report.ToJson(),
                 ["bbox"] = new JArray(
                     Math.Round(region.MinX, 2),
                     Math.Round(region.MinY, 2),
@@ -526,6 +538,13 @@ namespace AiDwgCore
         /// Direct standalone vector export of PaperSpace / ModelSpace layouts to PDF 1.4 and/or SVG 1.1
         /// with exact GOST 2.301 millimeter dimensions, GOST 2.303 linetypes/weights, and Cyrillic text.
         /// </summary>
+        private static JObject WithLayout(JObject item, string layout)
+        {
+            var o = new JObject { ["layout"] = layout };
+            foreach (var p in item.Properties()) o[p.Name] = p.Value.DeepClone();
+            return o;
+        }
+
         public static JObject ExportVector(JObject req)
         {
             var path = req.Value<string>("file_path") ?? "";
@@ -593,6 +612,7 @@ namespace AiDwgCore
                 throw new UnauthorizedAccessException(pspErr);
             using (new TrueTypeFontData.FontSearchScope(path, styleSearchPaths))
             using (new PlotStyleScope(req, respectPlotFlag: true))
+            using (new DrawReport())
             using (var xrefCtx = XrefResolver.BeginScope(path, req))
             {
             CadDocument doc = DwgHelpers.LoadDocument(path, warnings);
@@ -648,6 +668,7 @@ namespace AiDwgCore
 
             int pageIdx = 0;
             var protocolArr = new JArray();
+            var undrawnAll = new JArray();
             var reqSpecJson = new JObject
             {
                 ["paper_format"] = paperFormatSpec,
@@ -690,6 +711,7 @@ namespace AiDwgCore
 
                 int drawnPdf = 0;
                 string perLayoutPdfPath = null;
+                var report = new DrawReport();
                 using (new PlotStyleScope(useMono, plan.LoadedStyleTable, respectPlotFlag: true))
                 {
                     if (pdfBuilder != null)
@@ -752,6 +774,18 @@ namespace AiDwgCore
                     svgFiles.Add(svgOut);
                 }
 
+                report.Dispose();
+                plan.Undrawn = report.ToJson();
+                if (!report.IsEmpty)
+                {
+                    string lost = $"Лист '{lay.Name}': объекты " + report.Describe();
+                    plan.Warnings.Add(lost);
+                    warnings.Add($"[{lay.Name}] {lost}");
+                    foreach (var u in plan.Undrawn) undrawnAll.Add(WithLayout((JObject)u, lay.Name));
+                    if (strictMode)
+                        throw new InvalidOperationException($"Строгий режим печати заблокировал лист '{lay.Name}': {lost}");
+                }
+
                 int totalDrawn = Math.Max(drawnPdf, drawnSvg);
                 if (strictMode && totalDrawn == 0)
                 {
@@ -802,10 +836,21 @@ namespace AiDwgCore
                 ["pages"] = pagesMeta,
                 ["plot_protocol"] = protocolArr,
                 ["strict"] = strictMode,
+                ["complete"] = undrawnAll.Count == 0,
+                ["undrawn_entities"] = undrawnAll,
                 ["resolved_xrefs"] = xrefCtx.ToSummaryJson(),
                 ["parser_warnings"] = new JArray(warnings)
             };
             }
+        }
+
+        /// <summary>False for a sheet nobody has used: no objects and no viewport that shows the model.</summary>
+        private static bool HasDrawableContent(CadDocument doc, LayoutSlice lay)
+        {
+            if (lay?.Block?.Entities == null) return false;
+            bool model = doc?.ModelSpace?.Entities != null && doc.ModelSpace.Entities.Any(e => e != null && !e.IsInvisible);
+            return lay.Block.Entities.Any(e => e != null && !e.IsInvisible &&
+                (!(e is Viewport vp) || (model && !vp.RepresentsPaper && !vp.Status.HasFlag(ViewportStatusFlags.ViewportOff))));
         }
 
         internal static List<LayoutSlice> SelectTargetLayouts(List<LayoutSlice> allLayouts, string requestedLayout, int maxLayouts)
@@ -1009,7 +1054,44 @@ namespace AiDwgCore
         internal static JObject DescribeLayoutPlotSettings(LayoutSlice lay)
         {
             if (lay?.LayoutObj == null) return null;
-            TryResolvePlotSettings(lay, Box2D.Empty, out _, out _, out _, out _, out JObject info);
+            var ps = lay.LayoutObj;
+            var paper = PlotPaper.FromLayout(ps);
+            string styleSheet = (ps.StyleSheet ?? "").Trim();
+            var info = new JObject
+            {
+                ["tab_order"] = ps.TabOrder,
+                ["paper_size"] = (ps.PaperSize ?? "").Trim(),
+                ["paper_units"] = ps.PaperUnits.ToString(),
+                ["paper_width_mm"] = Math.Round(paper.RawWidthMm, 2),
+                ["paper_height_mm"] = Math.Round(paper.RawHeightMm, 2),
+                ["rotation"] = ps.PaperRotation.ToString(),
+                ["effective_width_mm"] = Math.Round(paper.WidthMm, 2),
+                ["effective_height_mm"] = Math.Round(paper.HeightMm, 2),
+                ["plot_type"] = ps.PlotType.ToString(),
+                ["style_sheet"] = styleSheet,
+                ["monochrome_stylesheet"] = IsMonochromeStyleSheet(styleSheet),
+                ["system_printer"] = (ps.SystemPrinterName ?? "").Trim(),
+                ["scale_numerator"] = ps.NumeratorScale,
+                ["scale_denominator"] = ps.DenominatorScale,
+                ["is_fit"] = IsPlotScaleToFit(ps, out _),
+                ["centered"] = (ps.Flags & PlotFlags.PlotCentered) != 0,
+                ["plot_origin_mm"] = new JArray(Math.Round(paper.OriginXmm, 3), Math.Round(paper.OriginYmm, 3)),
+                ["margins_mm"] = new JObject
+                {
+                    ["left"] = Math.Round(paper.MarginLeftMm, 3),
+                    ["bottom"] = Math.Round(paper.MarginBottomMm, 3),
+                    ["right"] = Math.Round(paper.MarginRightMm, 3),
+                    ["top"] = Math.Round(paper.MarginTopMm, 3)
+                },
+                ["has_valid_setup"] = lay.IsPaperSpace && paper.IsValid
+            };
+            if (ps.PlotType == PlotType.Window &&
+                Math.Abs(ps.WindowUpperLeftX - ps.WindowLowerLeftX) > 1e-6 && Math.Abs(ps.WindowUpperLeftY - ps.WindowLowerLeftY) > 1e-6)
+            {
+                info["window_bounds"] = new JArray(
+                    Math.Round(Math.Min(ps.WindowLowerLeftX, ps.WindowUpperLeftX), 2), Math.Round(Math.Min(ps.WindowLowerLeftY, ps.WindowUpperLeftY), 2),
+                    Math.Round(Math.Max(ps.WindowLowerLeftX, ps.WindowUpperLeftX), 2), Math.Round(Math.Max(ps.WindowLowerLeftY, ps.WindowUpperLeftY), 2));
+            }
             return info;
         }
 
@@ -1040,14 +1122,18 @@ namespace AiDwgCore
             public List<string> MissingDependencies = new List<string>();
             public List<string> Warnings = new List<string>();
             public List<string> NonPlottableLayers = new List<string>();
+            /// <summary>Objects of the sheet that were not drawn or drawn in part (see DrawReport).</summary>
+            public JArray Undrawn = new JArray();
 
             public string PhysicalScaleRatio()
             {
-                if (UnitsPerMm <= 1e-9) return "";
-                if (Math.Abs(UnitsPerMm - 1.0) < 1e-4) return "1:1";
-                if (UnitsPerMm > 1.0)
-                    return $"1:{Math.Round(UnitsPerMm, 4).ToString(CultureInfo.InvariantCulture)}";
-                return $"{Math.Round(1.0 / UnitsPerMm, 4).ToString(CultureInfo.InvariantCulture)}:1";
+                // A sheet in inches is measured in inches: one drawing unit per paper inch is 1:1.
+                double ratio = UnitsPerMm * (PaperUnits == nameof(PlotPaperUnits.Inches) ? 25.4 : 1.0);
+                if (ratio <= 1e-9) return "";
+                if (Math.Abs(ratio - 1.0) < 1e-4) return "1:1";
+                if (ratio > 1.0)
+                    return $"1:{Math.Round(ratio, 4).ToString(CultureInfo.InvariantCulture)}";
+                return $"{Math.Round(1.0 / ratio, 4).ToString(CultureInfo.InvariantCulture)}:1";
             }
 
             public JObject ToProtocolJson(
@@ -1081,6 +1167,7 @@ namespace AiDwgCore
                     ["paper_rotation_deg"] = PaperRotationDeg,
                     ["content_rotation_deg"] = ContentRotationDeg,
                     ["centered"] = Centered,
+                    ["undrawn_entities"] = Undrawn,
                     ["plot_origin_mm"] = new JArray(Math.Round(PlotOriginXmm, 3), Math.Round(PlotOriginYmm, 3)),
                     ["margins_mm"] = new JObject
                     {
@@ -1378,30 +1465,21 @@ namespace AiDwgCore
             var ps = lay?.LayoutObj;
             if (ps != null && respectPlotSettings)
             {
-                double unitFactor = ps.PaperUnits == PlotPaperUnits.Inches ? 25.4 : 1.0;
-                double rawWmm = ps.PaperWidth * unitFactor;
-                double rawHmm = ps.PaperHeight * unitFactor;
-                int pRotDeg = PlotRotationToDegrees(ps.PaperRotation);
-                bool swapped = pRotDeg == 90 || pRotDeg == 270;
-                double effW = swapped ? rawHmm : rawWmm;
-                double effH = swapped ? rawWmm : rawHmm;
+                var paper = PlotPaper.FromLayout(ps);
+                double effW = paper.WidthMm;
+                double effH = paper.HeightMm;
+                double mmPerPaperUnit = paper.MmPerPaperUnit;
 
-                double winMinX = Math.Min(ps.WindowLowerLeftX, ps.WindowUpperLeftX);
-                double winMaxX = Math.Max(ps.WindowLowerLeftX, ps.WindowUpperLeftX);
-                double winMinY = Math.Min(ps.WindowLowerLeftY, ps.WindowUpperLeftY);
-                double winMaxY = Math.Max(ps.WindowLowerLeftY, ps.WindowUpperLeftY);
-                var winBox = new Box2D(winMinX, winMinY, winMaxX, winMaxY);
-                bool hasValidWindow = winBox.IsValid && winBox.Width > 1.0 && winBox.Height > 1.0;
-
-                bool paperValid = ps.PaperUnits != PlotPaperUnits.Pixels &&
-                                  effW >= 50.0 && effW <= 5000.0 &&
-                                  effH >= 50.0 && effH <= 5000.0;
+                var winBox = new Box2D(
+                    Math.Min(ps.WindowLowerLeftX, ps.WindowUpperLeftX), Math.Min(ps.WindowLowerLeftY, ps.WindowUpperLeftY),
+                    Math.Max(ps.WindowLowerLeftX, ps.WindowUpperLeftX), Math.Max(ps.WindowLowerLeftY, ps.WindowUpperLeftY));
+                bool hasValidWindow = winBox.IsValid && winBox.Width > 1e-6 && winBox.Height > 1e-6;
 
                 string paperSizeName = (ps.PaperSize ?? "").Trim();
                 string sysPrinter = (ps.SystemPrinterName ?? "").Trim();
                 bool modelConfigured = !lay.IsPaperSpace &&
                                        ((ps.PlotType == PlotType.Window && hasValidWindow) ||
-                                        (paperValid && (!string.IsNullOrEmpty(paperSizeName) || !string.IsNullOrEmpty(sysPrinter))));
+                                        !string.IsNullOrEmpty(paperSizeName) || !string.IsNullOrEmpty(sysPrinter));
 
                 bool looksLikeUnconfiguredDefaultA4 =
                     lay.IsPaperSpace &&
@@ -1412,25 +1490,26 @@ namespace AiDwgCore
                     rawBounds.IsValid &&
                     (rawBounds.Width > effW * 1.25 || rawBounds.Height > effH * 1.25);
 
-                if (paperValid && (lay.IsPaperSpace || modelConfigured) && !looksLikeUnconfiguredDefaultA4)
+                if (paper.IsValid && (lay.IsPaperSpace || modelConfigured) && !looksLikeUnconfiguredDefaultA4)
                 {
                     hasSavedPlot = true;
                     plan.PaperUnits = ps.PaperUnits.ToString();
                     plan.PlotTypeName = ps.PlotType.ToString();
-                    plan.PaperRotationDeg = pRotDeg;
+                    plan.PaperRotationDeg = paper.RotationDeg;
                     // AutoCAD paper rotation 90° puts landscape layout upright on swapped page;
                     // 180° flips upside-down; 270° is 180° opposite of 90°.
-                    plan.ContentRotationDeg = (pRotDeg == 180 || pRotDeg == 270) ? 180 : 0;
+                    plan.ContentRotationDeg = (paper.RotationDeg == 180 || paper.RotationDeg == 270) ? 180 : 0;
+                    if (paper.StoredInInches)
+                        plan.Warnings.Add($"Лист '{lay.Name}': размер бумаги {ps.PaperWidth.ToString(CultureInfo.InvariantCulture)}x{ps.PaperHeight.ToString(CultureInfo.InvariantCulture)} записан в дюймах вместо миллиметров; пересчитан в миллиметры.");
 
                     double maxMargin = Math.Min(effW, effH) * 0.25;
-                    double ClampM(double raw) => Math.Max(0.0, Math.Min(maxMargin, raw * unitFactor));
-                    plan.MarginLeftMm = ClampM(ps.UnprintableMargin.Left);
-                    plan.MarginBottomMm = ClampM(ps.UnprintableMargin.Bottom);
-                    plan.MarginRightMm = ClampM(ps.UnprintableMargin.Right);
-                    plan.MarginTopMm = ClampM(ps.UnprintableMargin.Top);
+                    plan.MarginLeftMm = Math.Min(maxMargin, paper.MarginLeftMm);
+                    plan.MarginBottomMm = Math.Min(maxMargin, paper.MarginBottomMm);
+                    plan.MarginRightMm = Math.Min(maxMargin, paper.MarginRightMm);
+                    plan.MarginTopMm = Math.Min(maxMargin, paper.MarginTopMm);
                     plan.Centered = (ps.Flags & PlotFlags.PlotCentered) != 0;
-                    plan.PlotOriginXmm = ps.PlotOriginX * unitFactor;
-                    plan.PlotOriginYmm = ps.PlotOriginY * unitFactor;
+                    plan.PlotOriginXmm = paper.OriginXmm;
+                    plan.PlotOriginYmm = paper.OriginYmm;
 
                     string matchedFmt = MatchClosestGostPaper(effW, effH).FormatName;
                     if (string.IsNullOrEmpty(matchedFmt)) matchedFmt = "Custom";
@@ -1473,7 +1552,7 @@ namespace AiDwgCore
                     }
 
                     bool isFit = IsPlotScaleToFit(ps, out bool hasCustomScale);
-                    double fixedUnitsPerMm = hasCustomScale ? ((ps.DenominatorScale / ps.NumeratorScale) / unitFactor) : 0.0;
+                    double fixedUnitsPerMm = hasCustomScale ? (ps.DenominatorScale / ps.NumeratorScale) / mmPerPaperUnit : 0.0;
                     // Never mix a ModelSpace/viewport scale into a PaperSpace LayoutInformation plot!
                     bool canOverrideScale = scaleDenom > 1e-6 &&
                                             !(lay.IsPaperSpace && ps.PlotType == PlotType.LayoutInformation);
@@ -1527,9 +1606,31 @@ namespace AiDwgCore
 
                     if (ps.PlotType == PlotType.Window && hasValidWindow)
                     {
-                        PlaceArea(winBox);
-                        plan.ClipBox = winBox;
-                        plan.PlotSource = "plot_settings_window";
+                        var plotWindow = LocatePlotWindow(doc, lay, winBox, rawBounds);
+                        if (plotWindow.HasValue)
+                        {
+                            PlaceArea(plotWindow.Value);
+                            plan.ClipBox = plotWindow.Value;
+                            plan.PlotSource = "plot_settings_window";
+                        }
+                        else
+                        {
+                            // Keep the saved scale if the drawing fits the sheet at it, otherwise fit.
+                            if (!isFit && (rawBounds.Width > canvasWmm * fixedUnitsPerMm * 1.001 ||
+                                           rawBounds.Height > canvasHmm * fixedUnitsPerMm * 1.001))
+                            {
+                                isFit = true;
+                                plan.IsFit = true;
+                                plan.ScaleSource = "fit_to_paper";
+                            }
+                            plan.Centered = true;
+                            plan.MarginLeftMm = plan.MarginRightMm = plan.MarginBottomMm = plan.MarginTopMm = 0.0;
+                            printableW = canvasWmm;
+                            printableH = canvasHmm;
+                            PlaceArea(rawBounds);
+                            plan.PlotSource = "plot_settings_window_outside_content_fallback_extents";
+                            plan.Warnings.Add($"Лист '{lay.Name}': сохранённое окно печати не содержит ни одного объекта чертежа; напечатаны границы чертежа.");
+                        }
                     }
                     else if (ps.PlotType == PlotType.DrawingExtents)
                     {
@@ -1540,7 +1641,7 @@ namespace AiDwgCore
                     else if (ps.PlotType == PlotType.DrawingLimits)
                     {
                         var limBox = new Box2D(ps.MinLimits.X, ps.MinLimits.Y, ps.MaxLimits.X, ps.MaxLimits.Y);
-                        if (limBox.IsValid && limBox.Width > 10.0 && limBox.Height > 10.0 &&
+                        if (limBox.IsValid && limBox.Width > 1e-6 && limBox.Height > 1e-6 &&
                             (!rawBounds.IsValid || BoxesOverlapOrClose(limBox, rawBounds)))
                         {
                             PlaceArea(limBox);
@@ -1573,55 +1674,32 @@ namespace AiDwgCore
                         plan.IsFit = false;
                         if (plan.ScaleSource != "explicit_scale")
                             plan.ScaleSource = hasCustomScale ? "plot_settings_layout_scale" : "paper_space_1to1";
-                        double upm = Math.Max(1e-6, fixedUnitsPerMm > 0 ? fixedUnitsPerMm : 1.0);
+                        double upm = Math.Max(1e-6, fixedUnitsPerMm > 0 ? fixedUnitsPerMm : 1.0 / mmPerPaperUnit);
                         plan.UnitsPerMm = upm;
-                        double viewW = canvasWmm * upm;
-                        double viewH = canvasHmm * upm;
-                        bool hasExplicitOrigin = Math.Abs(plan.PlotOriginXmm) > 1e-4 || Math.Abs(plan.PlotOriginYmm) > 1e-4;
-                        double originX = -plan.PlotOriginXmm * upm;
-                        double originY = -plan.PlotOriginYmm * upm;
-                        var paperBox = new Box2D(originX, originY, originX + viewW, originY + viewH);
+                        // The layout origin is the corner of the printable area moved by the plot offset,
+                        // so the paper corner lies at minus (margin + offset).
+                        double originX = -(plan.MarginLeftMm + plan.PlotOriginXmm) * upm;
+                        double originY = -(plan.MarginBottomMm + plan.PlotOriginYmm) * upm;
+                        var paperBox = new Box2D(originX, originY, originX + canvasWmm * upm, originY + canvasHmm * upm);
 
-                        if (hasExplicitOrigin)
-                        {
-                            // Always honor explicit PlotOrigin shift (never swallow it with rawBounds centering!).
-                            plan.ExportView = paperBox;
-                            plan.PlotArea = paperBox;
-                        }
-                        else if (plan.Centered && rawBounds.IsValid)
-                        {
-                            PlaceArea(rawBounds);
-                        }
-                        else if (rawBounds.IsValid &&
-                                 Math.Abs(rawBounds.Width - viewW) <= viewW * 0.05 &&
-                                 Math.Abs(rawBounds.Height - viewH) <= viewH * 0.05)
-                        {
-                            plan.ExportView = new Box2D(
-                                rawBounds.Center.X - viewW * 0.5,
-                                rawBounds.Center.Y - viewH * 0.5,
-                                rawBounds.Center.X + viewW * 0.5,
-                                rawBounds.Center.Y + viewH * 0.5);
-                            plan.PlotArea = plan.ExportView;
-                        }
-                        else if (rawBounds.IsValid &&
-                                 rawBounds.MinX >= paperBox.MinX - 15.0 * upm &&
-                                 rawBounds.MaxX <= paperBox.MaxX + 15.0 * upm &&
-                                 rawBounds.MinY >= paperBox.MinY - 15.0 * upm &&
-                                 rawBounds.MaxY <= paperBox.MaxY + 15.0 * upm)
+                        if (!rawBounds.IsValid || paperBox.Intersects(rawBounds))
                         {
                             plan.ExportView = paperBox;
                             plan.PlotArea = paperBox;
-                        }
-                        else if (rawBounds.IsValid)
-                        {
-                            plan.ExportView = rawBounds.Inflate(rawBounds.Width * 0.015, rawBounds.Height * 0.015);
-                            plan.PlotArea = rawBounds;
-                            plan.Warnings.Add("Границы листа выходят за область бумаги Layout; использованы границы геометрии.");
+                            double over = Math.Max(
+                                Math.Max(paperBox.MinX - rawBounds.MinX, rawBounds.MaxX - paperBox.MaxX),
+                                Math.Max(paperBox.MinY - rawBounds.MinY, rawBounds.MaxY - paperBox.MaxY)) / upm;
+                            if (rawBounds.IsValid && over > 1.0)
+                                plan.Warnings.Add($"Лист '{lay.Name}': объекты выходят за край бумаги до {over.ToString("0.#", CultureInfo.InvariantCulture)} мм; эта часть не печатается, как и в AutoCAD.");
                         }
                         else
                         {
-                            plan.ExportView = paperBox;
-                            plan.PlotArea = paperBox;
+                            isFit = true;
+                            plan.IsFit = true;
+                            plan.Centered = true;
+                            plan.ScaleSource = "fit_to_paper";
+                            PlaceArea(rawBounds);
+                            plan.Warnings.Add($"Лист '{lay.Name}': все объекты лежат вне области бумаги; напечатаны границы чертежа, вписанные в лист.");
                         }
                         plan.PlotSource = "plot_settings_layout";
                     }
@@ -1631,7 +1709,6 @@ namespace AiDwgCore
             if (!hasSavedPlot)
             {
                 ResolveExportPageSizeAndBounds(lay, rawBounds, paperFormatSpec, scaleDenom,
-                    respectPlotSettings: false,
                     out plan.ExportView, out plan.PageMm, out plan.UnitsPerMm, out plan.PlotSource);
                 plan.PlotArea = rawBounds.IsValid ? rawBounds : plan.ExportView;
                 plan.IsFit = scaleDenom <= 1e-6 && !(lay?.IsPaperSpace ?? false);
@@ -1666,192 +1743,24 @@ namespace AiDwgCore
             return plan;
         }
 
-        internal static bool TryResolvePlotSettings(
-            LayoutSlice lay,
-            Box2D rawBounds,
-            out Box2D exportView,
-            out PaperSizeMm pageMm,
-            out double unitsPerMm,
-            out string plotSource,
-            out JObject plotInfo)
+        /// <summary>
+        /// The saved plot window in world coordinates, or null when it contains none of the drawing.
+        /// Files store it either in world or in display coordinates (relative to the target of the active view).
+        /// </summary>
+        private static Box2D? LocatePlotWindow(CadDocument doc, LayoutSlice lay, Box2D window, Box2D content)
         {
-            exportView = default;
-            pageMm = default;
-            unitsPerMm = 1.0;
-            plotSource = "fallback_bounds";
-            plotInfo = null;
-
-            var ps = lay?.LayoutObj;
-            if (ps == null) return false;
-
-            double unitFactor = ps.PaperUnits == PlotPaperUnits.Inches ? 25.4 : 1.0;
-            double rawWmm = Math.Round(ps.PaperWidth * unitFactor, 2);
-            double rawHmm = Math.Round(ps.PaperHeight * unitFactor, 2);
-            bool swapped = ps.PaperRotation == PlotRotation.Degrees90 || ps.PaperRotation == PlotRotation.Degrees270;
-            double effW = swapped ? rawHmm : rawWmm;
-            double effH = swapped ? rawWmm : rawHmm;
-
-            double winMinX = Math.Min(ps.WindowLowerLeftX, ps.WindowUpperLeftX);
-            double winMaxX = Math.Max(ps.WindowLowerLeftX, ps.WindowUpperLeftX);
-            double winMinY = Math.Min(ps.WindowLowerLeftY, ps.WindowUpperLeftY);
-            double winMaxY = Math.Max(ps.WindowLowerLeftY, ps.WindowUpperLeftY);
-            var winBox = new Box2D(winMinX, winMinY, winMaxX, winMaxY);
-            bool hasValidWindow = winBox.IsValid && winBox.Width > 1.0 && winBox.Height > 1.0;
-
-            bool validPaperDims = lay.IsPaperSpace &&
-                                  ps.PaperUnits != PlotPaperUnits.Pixels &&
-                                  effW >= 50.0 && effW <= 5000.0 &&
-                                  effH >= 50.0 && effH <= 5000.0;
-
-            string styleSheet = (ps.StyleSheet ?? "").Trim();
-            string paperSizeName = (ps.PaperSize ?? "").Trim();
-            string sysPrinter = (ps.SystemPrinterName ?? "").Trim();
-
-            plotInfo = new JObject
+            if (!content.IsValid || window.Intersects(content)) return window;
+            if (!lay.IsPaperSpace)
             {
-                ["tab_order"] = ps.TabOrder,
-                ["paper_size"] = paperSizeName,
-                ["paper_units"] = ps.PaperUnits.ToString(),
-                ["paper_width_mm"] = rawWmm,
-                ["paper_height_mm"] = rawHmm,
-                ["rotation"] = ps.PaperRotation.ToString(),
-                ["effective_width_mm"] = effW,
-                ["effective_height_mm"] = effH,
-                ["plot_type"] = ps.PlotType.ToString(),
-                ["style_sheet"] = styleSheet,
-                ["monochrome_stylesheet"] = IsMonochromeStyleSheet(styleSheet),
-                ["system_printer"] = sysPrinter,
-                ["scale_numerator"] = ps.NumeratorScale,
-                ["scale_denominator"] = ps.DenominatorScale,
-                ["is_fit"] = IsPlotScaleToFit(ps, out _),
-                ["centered"] = (ps.Flags & PlotFlags.PlotCentered) != 0,
-                ["plot_origin_mm"] = new JArray(Math.Round(ps.PlotOriginX * unitFactor, 3), Math.Round(ps.PlotOriginY * unitFactor, 3)),
-                ["margins_mm"] = new JObject
+                var view = doc?.VPorts?.FirstOrDefault(v => v != null && v.Name.Equals("*Active", StringComparison.OrdinalIgnoreCase));
+                if (view != null && Math.Abs(view.TwistAngle) < 1e-9)
                 {
-                    ["left"] = Math.Round(Math.Max(0.0, ps.UnprintableMargin.Left * unitFactor), 3),
-                    ["bottom"] = Math.Round(Math.Max(0.0, ps.UnprintableMargin.Bottom * unitFactor), 3),
-                    ["right"] = Math.Round(Math.Max(0.0, ps.UnprintableMargin.Right * unitFactor), 3),
-                    ["top"] = Math.Round(Math.Max(0.0, ps.UnprintableMargin.Top * unitFactor), 3)
-                },
-                ["has_valid_setup"] = false
-            };
-            if (ps.PlotType == PlotType.Window && hasValidWindow)
-            {
-                plotInfo["window_bounds"] = new JArray(
-                    Math.Round(winBox.MinX, 2), Math.Round(winBox.MinY, 2),
-                    Math.Round(winBox.MaxX, 2), Math.Round(winBox.MaxY, 2));
+                    var moved = new Box2D(window.MinX + view.Target.X, window.MinY + view.Target.Y,
+                                          window.MaxX + view.Target.X, window.MaxY + view.Target.Y);
+                    if (moved.Intersects(content)) return moved;
+                }
             }
-
-            if (!validPaperDims) return false;
-
-            string matchedFmt = MatchClosestGostPaper(effW, effH).FormatName;
-            if (string.IsNullOrEmpty(matchedFmt)) matchedFmt = "Custom";
-            pageMm = new PaperSizeMm
-            {
-                FormatName = matchedFmt,
-                WidthMm = effW,
-                HeightMm = effH,
-                IsLandscape = effW >= effH
-            };
-
-            if (ps.PlotType == PlotType.Window && hasValidWindow)
-            {
-                bool isFitWin = IsPlotScaleToFit(ps, out bool hasCustomWin);
-                double upmWin = (!isFitWin && hasCustomWin)
-                    ? Math.Max(1e-6, (ps.DenominatorScale / ps.NumeratorScale) / unitFactor)
-                    : Math.Max(1e-6, Math.Max(winBox.Width / effW, winBox.Height / effH));
-                unitsPerMm = upmWin;
-                double vw = effW * upmWin, vh = effH * upmWin;
-                exportView = (ps.Flags & PlotFlags.PlotCentered) != 0 || isFitWin
-                    ? new Box2D(winBox.Center.X - vw * 0.5, winBox.Center.Y - vh * 0.5,
-                                winBox.Center.X + vw * 0.5, winBox.Center.Y + vh * 0.5)
-                    : new Box2D(winBox.MinX - ps.PlotOriginX * unitFactor * upmWin,
-                                winBox.MinY - ps.PlotOriginY * unitFactor * upmWin,
-                                winBox.MinX - ps.PlotOriginX * unitFactor * upmWin + vw,
-                                winBox.MinY - ps.PlotOriginY * unitFactor * upmWin + vh);
-                plotSource = "plot_settings_window";
-                plotInfo["has_valid_setup"] = true;
-                return true;
-            }
-
-            if (ps.PlotType == PlotType.DrawingExtents)
-            {
-                exportView = rawBounds.IsValid
-                    ? rawBounds.Inflate(rawBounds.Width * 0.015, rawBounds.Height * 0.015)
-                    : new Box2D(0, 0, effW, effH);
-                unitsPerMm = Math.Max(1e-6, Math.Max(exportView.Width / effW, exportView.Height / effH));
-                plotSource = "plot_settings_extents";
-                plotInfo["has_valid_setup"] = true;
-                return true;
-            }
-
-            if (ps.PlotType == PlotType.DrawingLimits)
-            {
-                double limW = ps.MaxLimits.X - ps.MinLimits.X;
-                double limH = ps.MaxLimits.Y - ps.MinLimits.Y;
-                var limBox = new Box2D(ps.MinLimits.X, ps.MinLimits.Y, ps.MaxLimits.X, ps.MaxLimits.Y);
-                if (limW > 10.0 && limH > 10.0 && (!rawBounds.IsValid || BoxesOverlapOrClose(limBox, rawBounds)))
-                    exportView = limBox;
-                else
-                    exportView = rawBounds.IsValid
-                        ? rawBounds.Inflate(rawBounds.Width * 0.015, rawBounds.Height * 0.015)
-                        : new Box2D(0, 0, effW, effH);
-                unitsPerMm = Math.Max(1e-6, Math.Max(exportView.Width / effW, exportView.Height / effH));
-                plotSource = "plot_settings_limits";
-                plotInfo["has_valid_setup"] = true;
-                return true;
-            }
-
-            // PlotType.LayoutInformation (and fallback for View/LastScreenDisplay when configured)
-            bool looksLikeUnconfiguredDefaultA4 =
-                Math.Abs(effW - 210.0) < 1.5 && Math.Abs(effH - 297.0) < 1.5 &&
-                string.IsNullOrEmpty(paperSizeName) &&
-                string.IsNullOrEmpty(sysPrinter) &&
-                rawBounds.IsValid &&
-                (rawBounds.Width > effW * 1.25 || rawBounds.Height > effH * 1.25);
-
-            if (looksLikeUnconfiguredDefaultA4)
-                return false;
-
-            double scaleUnitsPerMm = (ps.NumeratorScale > 1e-6 && ps.DenominatorScale > 1e-6 && ps.ScaledFit != ScaledType.ScaledToFit)
-                ? (ps.DenominatorScale / ps.NumeratorScale)
-                : 1.0;
-            unitsPerMm = Math.Max(1e-6, scaleUnitsPerMm);
-
-            double originX = -ps.PlotOriginX * unitFactor;
-            double originY = -ps.PlotOriginY * unitFactor;
-            var paperBox = new Box2D(originX, originY, originX + effW * unitsPerMm, originY + effH * unitsPerMm);
-
-            if (rawBounds.IsValid &&
-                Math.Abs(rawBounds.Width - effW * unitsPerMm) <= effW * unitsPerMm * 0.05 &&
-                Math.Abs(rawBounds.Height - effH * unitsPerMm) <= effH * unitsPerMm * 0.05)
-            {
-                exportView = new Box2D(
-                    rawBounds.Center.X - effW * unitsPerMm * 0.5,
-                    rawBounds.Center.Y - effH * unitsPerMm * 0.5,
-                    rawBounds.Center.X + effW * unitsPerMm * 0.5,
-                    rawBounds.Center.Y + effH * unitsPerMm * 0.5);
-            }
-            else if (rawBounds.IsValid &&
-                     rawBounds.MinX >= paperBox.MinX - 15.0 * unitsPerMm &&
-                     rawBounds.MaxX <= paperBox.MaxX + 15.0 * unitsPerMm &&
-                     rawBounds.MinY >= paperBox.MinY - 15.0 * unitsPerMm &&
-                     rawBounds.MaxY <= paperBox.MaxY + 15.0 * unitsPerMm)
-            {
-                exportView = paperBox;
-            }
-            else if (rawBounds.IsValid)
-            {
-                exportView = rawBounds.Inflate(rawBounds.Width * 0.015, rawBounds.Height * 0.015);
-            }
-            else
-            {
-                exportView = paperBox;
-            }
-
-            plotSource = "plot_settings_layout";
-            plotInfo["has_valid_setup"] = true;
-            return true;
+            return null;
         }
 
         private static bool BoxesOverlapOrClose(Box2D a, Box2D b)
@@ -1869,30 +1778,9 @@ namespace AiDwgCore
             double scaleDenom,
             out Box2D exportView,
             out PaperSizeMm pageMm,
-            out double unitsPerMm)
-        {
-            ResolveExportPageSizeAndBounds(lay, rawBounds, paperFormatSpec, scaleDenom, true,
-                out exportView, out pageMm, out unitsPerMm, out _);
-        }
-
-        internal static void ResolveExportPageSizeAndBounds(
-            LayoutSlice lay,
-            Box2D rawBounds,
-            string paperFormatSpec,
-            double scaleDenom,
-            bool respectPlotSettings,
-            out Box2D exportView,
-            out PaperSizeMm pageMm,
             out double unitsPerMm,
             out string plotSource)
         {
-            if (lay != null && lay.IsPaperSpace && respectPlotSettings &&
-                string.IsNullOrEmpty(paperFormatSpec) && scaleDenom <= 1e-6)
-            {
-                if (TryResolvePlotSettings(lay, rawBounds, out exportView, out pageMm, out unitsPerMm, out plotSource, out _))
-                    return;
-            }
-
             plotSource = !string.IsNullOrEmpty(paperFormatSpec) ? "explicit_paper_format" : "fallback_bounds";
 
             if (!rawBounds.IsValid)
@@ -1949,7 +1837,7 @@ namespace AiDwgCore
             }
 
             pageMm = GostStandards.ResolvePaperSize(string.IsNullOrEmpty(paperFormatSpec) ? "A3" : paperFormatSpec, land);
-            unitsPerMm = Math.Max(1.0, Math.Max(exportView.Width / pageMm.WidthMm, exportView.Height / pageMm.HeightMm));
+            unitsPerMm = Math.Max(1e-6, Math.Max(exportView.Width / pageMm.WidthMm, exportView.Height / pageMm.HeightMm));
         }
 
         private static PaperSizeMm MatchClosestGostPaper(double wMm, double hMm)
@@ -2008,6 +1896,13 @@ namespace AiDwgCore
                 imgH = maxPx;
                 imgW = Math.Max(420, (int)Math.Round(maxPx * Math.Max(aspect, 0.25)));
             }
+        }
+
+        /// <summary>Paper units in one millimetre: 1 for metric sheets, 1/25.4 for sheets set up in inches.</summary>
+        internal static double PaperUnitsPerMm(LayoutSlice lay)
+        {
+            var paper = PlotPaper.FromLayout(lay?.LayoutObj);
+            return paper.IsValid ? 1.0 / paper.MmPerPaperUnit : 1.0;
         }
 
         internal static double EstimateUnitsPerMm(Box2D bounds)
@@ -2348,8 +2243,11 @@ namespace AiDwgCore
             {
                 foreach (var ent in lay.Block.Entities)
                 {
-                    if (!(ent is Viewport vp) || vp.RepresentsPaper || vp.IsInvisible)
+                    if (!(ent is Viewport vp) || vp.RepresentsPaper || vp.IsInvisible ||
+                        vp.Status.HasFlag(ViewportStatusFlags.ViewportOff))
                         continue;
+                    if (vp.Status.HasFlag(ViewportStatusFlags.PerspectiveMode))
+                        DrawReport.Add(vp, "perspective_view_drawn_as_parallel");
                     if (!Xform2D.TryFromViewport(vp, out Xform2D modelToPaper, out Box2D clipRect))
                         continue;
 
@@ -2583,6 +2481,8 @@ namespace AiDwgCore
 
             string currentLayerTag = null;
             double scaleApprox = xf.ScaleApprox;
+            // Bounds are computed for the plan view: they cannot be used to cull a side or isometric view.
+            if (xf.IsTilted) skipTopLevelFrustumBounds = true;
 
             foreach (var ent in entities)
             {
@@ -2640,7 +2540,7 @@ namespace AiDwgCore
                 if (depth == 0 && ((!skipTopLevelFrustumBounds && viewFilter.IsValid) || badgesOut != null))
                 {
                     entBounds = GeometryMath2D.ComputeEntityBounds(ent, xf);
-                    if (viewFilter.IsValid && entBounds.IsValid && !entBounds.Intersects(viewFilter, viewFilter.Width * 0.05))
+                    if (viewFilter.IsValid && !xf.IsTilted && entBounds.IsValid && !entBounds.Intersects(viewFilter, viewFilter.Width * 0.05))
                         continue;
                 }
 
@@ -2717,6 +2617,36 @@ namespace AiDwgCore
             return new RgbColor(r, g, b, c.A);
         }
 
+        /// <summary>Clip boundary of an image in drawing units: pixel coordinates counted from the top left corner.</summary>
+        private static List<XY> RasterClipPolygon(RasterImage ri, double w, double h)
+        {
+            var b = ri.ClipBoundaryVertices;
+            if (!ri.ClippingState || ri.ClipMode == ClipMode.Inside || b == null || b.Count < 2) return null;
+            var px = b.Count > 2 ? b.ToList() : new List<XY>
+            {
+                b[0], new XY(b[1].X, b[0].Y), b[1], new XY(b[0].X, b[1].Y)
+            };
+            return px.Select(p =>
+            {
+                double u = p.X + 0.5, v = h - (p.Y + 0.5);
+                return new XY(ri.InsertPoint.X + ri.UVector.X * u + ri.VVector.X * v,
+                    ri.InsertPoint.Y + ri.UVector.Y * u + ri.VVector.Y * v);
+            }).ToList();
+        }
+
+        /// <summary>ATTMODE 0 hides all attributes, 1 hides those with the invisible flag, 2 shows all.</summary>
+        private static bool IsAttributeHidden(AttributeBase att, CadDocument doc)
+        {
+            var mode = doc?.Header?.AttributeVisibility ?? ACadSharp.Header.AttributeVisibilityMode.Normal;
+            if (mode == ACadSharp.Header.AttributeVisibilityMode.All) return false;
+            return mode == ACadSharp.Header.AttributeVisibilityMode.None || att.Flags.HasFlag(AttributeFlags.Hidden);
+        }
+
+        /// <summary>Objects without a printed image, or empty ones: nothing is lost when they are skipped.</summary>
+        private static bool IsNonPrintingEntity(Entity ent) =>
+            ent is LwPolyline || ent is Polyline2D || ent is Leader || ent is Wipeout || ent is Viewport ||
+            ent is AttributeEntity || ent.GetType().Name == "Light";
+
         private static void DrawStrokedCurve(
             IList<XY> worldPts,
             bool closed,
@@ -2760,14 +2690,16 @@ namespace AiDwgCore
             string currentXrefName = null,
             string currentHostDir = null)
         {
+            xf = Xform2D.ForEntityPlane(ent, xf);
             double scaleApprox = xf.ScaleApprox;
+            int drawnBefore = drawn;
 
             if (ent is Line ln)
             {
                 var pts = new[]
                 {
-                    xf.Apply(ln.StartPoint.X, ln.StartPoint.Y),
-                    xf.Apply(ln.EndPoint.X, ln.EndPoint.Y)
+                    xf.Apply(ln.StartPoint),
+                    xf.Apply(ln.EndPoint)
                 };
                 DrawStrokedCurve(pts, false, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
                 drawn++;
@@ -2825,7 +2757,7 @@ namespace AiDwgCore
             }
             else if (ent is Polyline3D p3 && p3.Vertices != null)
             {
-                var pts = p3.Vertices.Select(v => xf.Apply(v.Location.X, v.Location.Y)).ToList();
+                var pts = p3.Vertices.Select(v => xf.Apply(v.Location)).ToList();
                 if (pts.Count >= 2)
                 {
                     DrawStrokedCurve(pts, p3.IsClosed, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
@@ -2889,14 +2821,23 @@ namespace AiDwgCore
                 else
                 {
                     int segs = pxPerLocal <= 0 ? 56 : (rPx < 3.0 ? 6 : (rPx < 10.0 ? 12 : (rPx < 30.0 ? 24 : 56)));
-                    var sampled = GeometryMath2D.SampleEllipse(el, segs);
-                    if (sampled.Count >= 2)
-                    {
-                        var pts = new XY[sampled.Count];
-                        for (int i = 0; i < sampled.Count; i++) pts[i] = xf.Apply(sampled[i]);
-                        DrawStrokedCurve(pts, el.IsFullEllipse, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
-                        drawn++;
-                    }
+                    var pts = GeometryMath2D.ProjectEllipse(el, xf, segs);
+                    DrawStrokedCurve(pts, el.IsFullEllipse, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
+                    drawn++;
+                }
+            }
+            else if (ent is Spline spl3 && xf.IsTilted)
+            {
+                // Projection is affine, so the projected curve is the spline of the projected points.
+                var flat = (Spline)spl3.Clone();
+                XYZ Flat(XYZ p) { var q = xf.Apply(p); return new XYZ(q.X, q.Y, 0); }
+                for (int i = 0; i < flat.ControlPoints.Count; i++) flat.ControlPoints[i] = Flat(spl3.ControlPoints[i]);
+                for (int i = 0; i < flat.FitPoints.Count; i++) flat.FitPoints[i] = Flat(spl3.FitPoints[i]);
+                var pts = GeometryMath2D.SampleSpline(flat, 48);
+                if (pts != null && pts.Count >= 2)
+                {
+                    DrawStrokedCurve(pts, spl3.IsClosed, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
+                    drawn++;
                 }
             }
             else if (ent is Spline spl)
@@ -2949,7 +2890,7 @@ namespace AiDwgCore
                 canvas.FillPolygon(ring, null, col);
                 drawn++;
             }
-            else if (ent is CadWipeoutBase wo && wo.ClipBoundaryVertices != null && wo.ClipBoundaryVertices.Count >= 3)
+            else if (ent is Wipeout wo && wo.ClipBoundaryVertices != null && wo.ClipBoundaryVertices.Count >= 3)
             {
                 var ring = new List<XY>(wo.ClipBoundaryVertices.Count);
                 double ux = wo.UVector.X, uy = wo.UVector.Y;
@@ -2970,7 +2911,10 @@ namespace AiDwgCore
             }
             else if (ent is TextEntity te)
             {
-                string fieldVal = DwgFieldEvaluator.ResolveEntityText(te, te.Value, _activeFieldDocument ?? te.Document, _activeFieldLayoutName);
+                // An attribute definition that is not part of a block shows its tag, not the default value.
+                string fieldVal = depth == 0 && te is AttributeDefinition looseDef && !string.IsNullOrEmpty(looseDef.Tag)
+                    ? looseDef.Tag
+                    : DwgFieldEvaluator.ResolveEntityText(te, te.Value, _activeFieldDocument ?? te.Document, _activeFieldLayoutName);
                 string decoded = DwgHelpers.DecodeAutoCadControlCodes(fieldVal);
                 if (string.IsNullOrWhiteSpace(decoded))
                     return;
@@ -3083,7 +3027,7 @@ namespace AiDwgCore
             }
             else if (ent is Leader ldr && ldr.Vertices != null && ldr.Vertices.Count >= 2)
             {
-                var pts = ldr.Vertices.Select(v => xf.Apply(v.X, v.Y)).ToList();
+                var pts = ldr.Vertices.Select(v => xf.Apply(v)).ToList();
                 canvas.DrawPolyline(pts, false, col, Math.Min(0.22, lwMm));
                 if (ldr.ArrowHeadEnabled)
                     DrawArrowHead(canvas, pts[0], pts[1], (ldr.Style?.ArrowSize ?? 2.5) * (ldr.Style?.ScaleFactor ?? 1.0) * scaleApprox, col);
@@ -3225,7 +3169,7 @@ namespace AiDwgCore
                 {
                     foreach (var att in ins.Attributes)
                     {
-                        if (att == null || att.IsInvisible)
+                        if (att == null || att.IsInvisible || IsAttributeHidden(att, _activeFieldDocument ?? ins.Document))
                             continue;
                         string attMTextPlain = att.MText != null ? DwgHelpers.GetMTextPlain(att.MText) : "";
                         bool useMText = !string.IsNullOrWhiteSpace(attMTextPlain);
@@ -3298,7 +3242,7 @@ namespace AiDwgCore
                         else
                         {
                             TextMetrics.ResolveTextEntityPlacement(
-                                att, xf,
+                                att, Xform2D.ForEntityPlane(att, xf),
                                 out XY attWorldAnchor, out AttachmentPointType attAlign,
                                 out double attWorldH, out double attWorldWf, out double attWorldRot,
                                 out var attStyle);
@@ -3351,9 +3295,15 @@ namespace AiDwgCore
                         var pTL = new XY(p0.X + ri.VVector.X * h, p0.Y + ri.VVector.Y * h);
                         var pTR = new XY(pTL.X + ri.UVector.X * w, pTL.Y + ri.UVector.Y * w);
                         double rFade = Math.Max(colorFade, Math.Min(0.85, ri.Fade / 100.0));
-                        canvas.DrawRasterImage(imgFile, xf.Apply(p0), xf.Apply(pTL), xf.Apply(pTR), rFade);
+                        var clip = RasterClipPolygon(ri, w, h);
+                        if (clip != null) canvas.PushClipPolygon(clip.Select(p => xf.Apply(p)).ToList());
+                        try { canvas.DrawRasterImage(imgFile, xf.Apply(p0), xf.Apply(pTL), xf.Apply(pTR), rFade); }
+                        finally { if (clip != null) canvas.PopClip(); }
+                        if (ri.ClippingState && ri.ClipMode == ClipMode.Inside)
+                            DrawReport.Add(ent, "inverted_image_clip_not_applied");
                         drawn++;
                     }
+                    else DrawReport.Add(ent, "image_file_not_found");
                 }
             }
             else if (ent is MLine mline)
@@ -3404,9 +3354,27 @@ namespace AiDwgCore
             {
                 DrawMeshEntity(meshEnt, canvas, xf, col, lwMm, dashWorld, ref drawn);
             }
+            else if (ent is ModelerGeometry body)
+            {
+                var wf = AcisWireframe.Get(body);
+                foreach (var line in wf.Lines)
+                    DrawStrokedCurve(line.Select(p => xf.Apply(p)).ToList(), false, ent, stroke, globalLtScale, scaleApprox, canvas, col, lwMm, dashWorld);
+                if (wf.HasData) drawn++;
+                else if (ent.HasProxyGeometries && ent.ProxyGeometries != null)
+                    DrawProxyGraphics(ent, canvas, xf, col, lwMm, viewFilter, ref drawn);
+                if (drawn == drawnBefore) DrawReport.Add(ent, "no_readable_geometry");
+                else if (wf.SkippedEdges > 0) DrawReport.Add(ent, "some_edges_not_readable");
+                else if (wf.HasCurvedFaces && (body.Wires == null || body.Wires.Count == 0))
+                    DrawReport.Add(ent, "outline_of_curved_faces_not_drawn");
+            }
             else if (ent.HasProxyGeometries && ent.ProxyGeometries != null)
             {
                 DrawProxyGraphics(ent, canvas, xf, col, lwMm, viewFilter, ref drawn);
+                if (drawn == drawnBefore) DrawReport.Add(ent, "proxy_graphics_not_drawn");
+            }
+            else if (!IsNonPrintingEntity(ent))
+            {
+                DrawReport.Add(ent, "entity_type_not_supported");
             }
         }
 
@@ -5241,7 +5209,7 @@ namespace AiDwgCore
             int baseMode = pdmode & 0x1F;
             if (baseMode == 1 && (pdmode & 96) == 0) return; // invisible point
 
-            var p = xf.Apply(ptEnt.Location.X, ptEnt.Location.Y);
+            var p = xf.Apply(ptEnt.Location);
             double viewH = viewFilter.IsValid ? viewFilter.Height : 200.0;
             double r = pdsize > 1e-6 ? (pdsize * 0.5 * scaleApprox)
                      : pdsize < -1e-6 ? (Math.Abs(pdsize) / 100.0 * viewH * 0.5)
@@ -5640,10 +5608,10 @@ namespace AiDwgCore
 
         private static void DrawFace3DEntity(Face3D f, ICanvas2D canvas, Xform2D xf, RgbColor col, double lwMm, double[] dashWorld, ref int drawn)
         {
-            var p1 = xf.Apply(f.FirstCorner.X, f.FirstCorner.Y);
-            var p2 = xf.Apply(f.SecondCorner.X, f.SecondCorner.Y);
-            var p3 = xf.Apply(f.ThirdCorner.X, f.ThirdCorner.Y);
-            var p4 = xf.Apply(f.FourthCorner.X, f.FourthCorner.Y);
+            var p1 = xf.Apply(f.FirstCorner);
+            var p2 = xf.Apply(f.SecondCorner);
+            var p3 = xf.Apply(f.ThirdCorner);
+            var p4 = xf.Apply(f.FourthCorner);
             bool isTri = GeometryMath2D.Distance(p3, p4) < 1e-6;
 
             if (!f.Flags.HasFlag(InvisibleEdgeFlags.First))
@@ -5682,8 +5650,8 @@ namespace AiDwgCore
                     int b = Math.Abs(rawB) - 1;
                     if (a >= 0 && a < verts.Count && b >= 0 && b < verts.Count)
                     {
-                        var pa = xf.Apply(verts[a].Location.X, verts[a].Location.Y);
-                        var pb = xf.Apply(verts[b].Location.X, verts[b].Location.Y);
+                        var pa = xf.Apply(verts[a].Location);
+                        var pb = xf.Apply(verts[b].Location);
                         canvas.DrawPolyline(new[] { pa, pb }, false, col, lwMm, dashWorld);
                     }
                 }
@@ -5705,14 +5673,14 @@ namespace AiDwgCore
             {
                 var row = new XY[n];
                 for (int j = 0; j < n; j++)
-                    row[j] = xf.Apply(verts[i * n + j].Location.X, verts[i * n + j].Location.Y);
+                    row[j] = xf.Apply(verts[i * n + j].Location);
                 canvas.DrawPolyline(row, closeN, col, lwMm, dashWorld);
             }
             for (int j = 0; j < n; j++)
             {
                 var colPts = new XY[m];
                 for (int i = 0; i < m; i++)
-                    colPts[i] = xf.Apply(verts[i * n + j].Location.X, verts[i * n + j].Location.Y);
+                    colPts[i] = xf.Apply(verts[i * n + j].Location);
                 canvas.DrawPolyline(colPts, closeM, col, lwMm, dashWorld);
             }
             drawn++;
@@ -5731,7 +5699,7 @@ namespace AiDwgCore
                     foreach (int idx in face)
                     {
                         if (idx >= 0 && idx < vc)
-                            pts.Add(xf.Apply(mesh.Vertices[idx].X, mesh.Vertices[idx].Y));
+                            pts.Add(xf.Apply(mesh.Vertices[idx]));
                     }
                     if (pts.Count >= 2)
                         canvas.DrawPolyline(pts, pts.Count >= 3, col, lwMm, dashWorld);
@@ -5743,8 +5711,8 @@ namespace AiDwgCore
                 {
                     if (edge.Start >= 0 && edge.Start < vc && edge.End >= 0 && edge.End < vc)
                     {
-                        var pa = xf.Apply(mesh.Vertices[edge.Start].X, mesh.Vertices[edge.Start].Y);
-                        var pb = xf.Apply(mesh.Vertices[edge.End].X, mesh.Vertices[edge.End].Y);
+                        var pa = xf.Apply(mesh.Vertices[edge.Start]);
+                        var pb = xf.Apply(mesh.Vertices[edge.End]);
                         canvas.DrawPolyline(new[] { pa, pb }, false, col, lwMm, dashWorld);
                     }
                 }

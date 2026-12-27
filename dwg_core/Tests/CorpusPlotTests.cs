@@ -1,0 +1,270 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using ACadSharp;
+using ACadSharp.Entities;
+using ACadSharp.Objects;
+using ACadSharp.Tables;
+using AiDwgCore.Core;
+using AiDwgCore.Rendering;
+using AiDwgCore.Spatial;
+using CSMath;
+using Newtonsoft.Json.Linq;
+using UglyToad.PdfPig;
+
+namespace AiDwgCore.Tests
+{
+    /// <summary>
+    /// Synthetic drawings for defects found by comparing public drawings with the PDFs of their authors.
+    /// Expected positions on paper are calculated by hand from the DXF definitions.
+    /// </summary>
+    internal static class CorpusPlotTests
+    {
+        private sealed class Seg { public double X0, Y0, X1, Y1; }
+
+        /// <summary>Path vertices of a page in millimetres from the lower left corner of the paper.</summary>
+        private static List<Seg> Strokes(string pdf, out double wMm, out double hMm)
+        {
+            const double k = 25.4 / 72.0;
+            var res = new List<Seg>();
+            using (var doc = PdfDocument.Open(pdf))
+            {
+                var page = doc.GetPage(1);
+                wMm = page.Width * k;
+                hMm = page.Height * k;
+                foreach (var path in page.ExperimentalAccess.Paths)
+                    foreach (var sub in path)
+                        foreach (var line in sub.Commands.OfType<UglyToad.PdfPig.Core.PdfSubpath.Line>())
+                            res.Add(new Seg { X0 = line.From.X * k, Y0 = line.From.Y * k, X1 = line.To.X * k, Y1 = line.To.Y * k });
+            }
+            return res;
+        }
+
+        private static bool HasSeg(List<Seg> segs, double x0, double y0, double x1, double y1, double tol = 0.05)
+        {
+            bool Eq(double a, double b) => Math.Abs(a - b) <= tol;
+            return segs.Any(s => (Eq(s.X0, x0) && Eq(s.Y0, y0) && Eq(s.X1, x1) && Eq(s.Y1, y1)) ||
+                                 (Eq(s.X0, x1) && Eq(s.Y0, y1) && Eq(s.X1, x0) && Eq(s.Y1, y0)));
+        }
+
+        private static string Show(List<Seg> segs) =>
+            string.Join(" ", segs.Take(12).Select(s => FormattableString.Invariant($"[{s.X0:F2},{s.Y0:F2} - {s.X1:F2},{s.Y1:F2}]")));
+
+        private static JObject Export(CadDocument doc, string dir, string name, string layout, out string pdf)
+        {
+            string dwg = Path.Combine(dir, name + ".dwg");
+            DwgHelpers.SaveDocumentVerified(doc, dwg, overwriteExisting: true, validateGeometry: false);
+            pdf = Path.Combine(dir, name + ".pdf");
+            return DwgRenderer.ExportVector(new JObject
+            {
+                ["file_path"] = dwg, ["layout"] = layout, ["format"] = "pdf", ["output_path"] = pdf
+            });
+        }
+
+        /// <summary>Draws the model space without a file (for entities the writer does not support).</summary>
+        private static List<Seg> DrawModel(CadDocument doc, string dir, Box2D view, out JArray undrawn)
+        {
+            string pdf = Path.Combine(dir, "mem_" + Guid.NewGuid().ToString("N") + ".pdf");
+            var lay = DwgHelpers.GetLayouts(doc).First(l => !l.IsPaperSpace);
+            var builder = new PdfDocumentBuilder();
+            int drawn = 0;
+            using (var report = new DrawReport())
+            using (var canvas = new PdfVectorCanvas(builder, view, view.Width, view.Height, 1.0))
+            {
+                DwgRenderer.RenderLayoutToCanvas(doc, lay, canvas, view, null, null, ref drawn);
+                builder.AddPage("m", view.Width, view.Height, canvas.BuildContentBytes());
+                undrawn = report.ToJson();
+            }
+            builder.Save(pdf);
+            return Strokes(pdf, out _, out _);
+        }
+
+        internal static void CheckPaper(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_paper")).FullName;
+
+            // 1. Inch sheet 11x8.5 in. The file keeps the paper unrotated and in millimetres: 215.9x279.4,
+            //    margins L 6 B 13 R 7 T 14, offset (3, 5) along the paper axes, turned by 90 degrees.
+            var doc = new CadDocument(ACadVersion.AC1032);
+            var lay = new Layout("InchRot90", "*Paper_Space21")
+            {
+                TabOrder = 1, PaperUnits = PlotPaperUnits.Inches, PaperWidth = 215.9, PaperHeight = 279.4,
+                PaperRotation = PlotRotation.Degrees90, PlotType = PlotType.LayoutInformation,
+                PlotOriginX = 3, PlotOriginY = 5,
+                NumeratorScale = 1, DenominatorScale = 1
+            };
+            lay.UnprintableMargin = new PaperMargin(6, 13, 7, 14);
+            doc.Layouts.Add(lay);
+            lay.UpdatePaperViewport();
+            lay.AssociatedBlock.Entities.Add(new Line(new XYZ(1, 2, 0), new XYZ(6, 2, 0)));
+            var res = Export(doc, dir, "inch90", "InchRot90", out string pdf);
+            var segs = Strokes(pdf, out double w, out double h);
+            check(Math.Abs(w - 279.4) < 0.1 && Math.Abs(h - 215.9) < 0.1, $"Corpus paper: {w:F1}x{h:F1} mm instead of 279.4x215.9");
+            // Turned counterclockwise the left side of the sheet is the bottom side of the paper and its bottom is the
+            // right side: layout zero lies at (bottom margin + Y offset, right margin + X offset) = (18, 10) mm.
+            check(HasSeg(segs, 18 + 25.4, 10 + 50.8, 18 + 6 * 25.4, 10 + 50.8),
+                "Corpus paper: line of the inch sheet is misplaced: " + Show(segs));
+            check(res["plot_protocol"][0].Value<string>("physical_scale_ratio") == "1:1",
+                "Corpus paper: an inch layout plotted 1:1 is reported as " + res["plot_protocol"][0]["physical_scale_ratio"]);
+
+            // 2. The saved window contains nothing of the drawing: the extents are printed with a warning.
+            var d2 = new CadDocument(ACadVersion.AC1032);
+            var l2 = new Layout("StaleWindow", "*Paper_Space22")
+            {
+                TabOrder = 1, PaperUnits = PlotPaperUnits.Millimeters, PaperWidth = 297, PaperHeight = 210,
+                Flags = PlotFlags.PrintLineweights, PlotType = PlotType.Window, NumeratorScale = 1, DenominatorScale = 1,
+                WindowLowerLeftX = 90000, WindowLowerLeftY = 90000, WindowUpperLeftX = 90200, WindowUpperLeftY = 90100
+            };
+            d2.Layouts.Add(l2);
+            l2.UpdatePaperViewport();
+            l2.AssociatedBlock.Entities.Add(new Line(new XYZ(1000, 500, 0), new XYZ(1200, 500, 0)));
+            l2.AssociatedBlock.Entities.Add(new Line(new XYZ(1000, 600, 0), new XYZ(1200, 600, 0)));
+            res = Export(d2, dir, "stale", "StaleWindow", out pdf);
+            segs = Strokes(pdf, out _, out _);
+            // 200x100 objects at 1:1 in the middle of 297x210.
+            check(HasSeg(segs, 48.5, 55, 248.5, 55) && HasSeg(segs, 48.5, 155, 248.5, 155),
+                "Corpus paper: a plot window away from the drawing must fall back to extents: " + Show(segs));
+            check(res["parser_warnings"].Any(t => t.ToString().Contains("окно печати")), "Corpus paper: no warning about the empty plot window");
+
+            // 3. An object that hangs over the edge of the paper is reported.
+            var d3 = new CadDocument(ACadVersion.AC1032);
+            var l3 = new Layout("Over", "*Paper_Space23")
+            {
+                TabOrder = 1, PaperUnits = PlotPaperUnits.Millimeters, PaperWidth = 297, PaperHeight = 210,
+                PlotType = PlotType.LayoutInformation, NumeratorScale = 1, DenominatorScale = 1
+            };
+            d3.Layouts.Add(l3);
+            l3.UpdatePaperViewport();
+            l3.AssociatedBlock.Entities.Add(new Line(new XYZ(10, 10, 0), new XYZ(330, 10, 0)));
+            res = Export(d3, dir, "over", "Over", out pdf);
+            check(res["parser_warnings"].Any(t => t.ToString().Contains("за край бумаги до 33 мм")),
+                "Corpus paper: no warning for objects outside the paper: " + res["parser_warnings"]);
+        }
+
+        internal static void CheckExtrusionAndViews(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_ocs")).FullName;
+
+            // Mirrored objects have the extrusion direction (0,0,-1). Their object axes are X' = -X, Y' = Y,
+            // so everything stored at x' lies at x = -x' in the drawing.
+            var doc = new CadDocument(ACadVersion.AC1032);
+            var blk = new BlockRecord("MIR");
+            blk.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(30, 10, 0)));
+            doc.BlockRecords.Add(blk);
+            var down = new XYZ(0, 0, -1);
+            doc.ModelSpace.Entities.Add(new Insert(blk) { InsertPoint = new XYZ(-100, 20, 0), Normal = down });
+            var pl = new LwPolyline { Normal = down };
+            pl.Vertices.Add(new LwPolyline.Vertex(new XY(-20, 50)));
+            pl.Vertices.Add(new LwPolyline.Vertex(new XY(-60, 80)));
+            doc.ModelSpace.Entities.Add(pl);
+            var segs = DrawModel(doc, dir, new Box2D(0, 0, 200, 100), out var lost);
+            check(HasSeg(segs, 100, 20, 70, 30), "Corpus OCS: mirrored block is misplaced: " + Show(segs));
+            check(HasSeg(segs, 20, 50, 60, 80), "Corpus OCS: mirrored polyline is misplaced: " + Show(segs));
+            check(lost.Count == 0, "Corpus OCS: unexpected undrawn entities " + lost);
+            var box = GeometryMath2D.ComputeEntityBounds(doc.ModelSpace.Entities.OfType<Insert>().First(), Xform2D.Identity);
+            check(Math.Abs(box.MinX - 70) < 1e-6 && Math.Abs(box.MaxX - 100) < 1e-6, $"Corpus OCS: bounds {box.MinX}..{box.MaxX}, expected 70..100");
+
+            // Front view: direction (0,-1,0) shows world X to the right and Z up.
+            var front = new Viewport
+            {
+                Center = new XYZ(50, 40, 0), Width = 80, Height = 60, ViewHeight = 120,
+                ViewDirection = new XYZ(0, -1, 0), ViewTarget = new XYZ(10, 5, 0), ViewCenter = new XY(20, 30)
+            };
+            check(Xform2D.TryFromViewport(front, out var xf, out _), "Corpus view: front viewport rejected");
+            // scale 0.5; screen (x - 10, z) minus the view centre (20, 30)
+            var p = xf.Apply(new XYZ(40, 999, 50));
+            check(Math.Abs(p.X - (50 + 0.5 * (30 - 20))) < 1e-9 && Math.Abs(p.Y - (40 + 0.5 * (50 - 30))) < 1e-9,
+                $"Corpus view: front view gives {p.X},{p.Y}, expected 55,50");
+            // South-west isometric: X and Y axes go down at 30 degrees, a unit along any axis is sqrt(2/3) long.
+            front.ViewDirection = new XYZ(-1, -1, 1);
+            front.ViewTarget = new XYZ(0, 0, 0);
+            front.ViewCenter = new XY(0, 0);
+            Xform2D.TryFromViewport(front, out xf, out _);
+            var o = xf.Apply(new XYZ(0, 0, 0));
+            var x1 = xf.Apply(new XYZ(1, 0, 0));
+            var y1 = xf.Apply(new XYZ(0, 1, 0));
+            var z1 = xf.Apply(new XYZ(0, 0, 1));
+            double u = 0.5 * Math.Sqrt(2.0 / 3.0), c30 = Math.Sqrt(3) / 2;
+            check(Math.Abs(x1.X - o.X - u * c30) < 1e-9 && Math.Abs(x1.Y - o.Y - u * 0.5) < 1e-9 &&
+                  Math.Abs(y1.X - o.X + u * c30) < 1e-9 && Math.Abs(y1.Y - o.Y - u * 0.5) < 1e-9 &&
+                  Math.Abs(z1.X - o.X) < 1e-9 && Math.Abs(z1.Y - o.Y - u) < 1e-9, "Corpus view: isometric axes are wrong");
+        }
+
+        /// <summary>A quarter of a disc of radius 10 moved by (50, 20): two straight edges and one arc.</summary>
+        private const string QuarterDiscSat =
+            "106 12 1 0          \n" +
+            "body $-1 $1 $-1 $2 #\n" +
+            "lump $-1 $-1 $-1 $0 #\n" +
+            "transform $-1 1 0 0 0 1 0 0 0 1 50 20 0 1 no_rotate no_reflect no_shear #\n" +
+            "point $-1 0 0 0 #\n" +
+            "point $-1 10 0 0 #\n" +
+            "point $-1 0 10 0 #\n" +
+            "vertex $-1 $9 $3 #\n" +
+            "vertex $-1 $9 $4 #\n" +
+            "vertex $-1 $10 $5 #\n" +
+            "edge $-1 $6 $7 $-1 $12 0 #\n" +
+            "edge $-1 $7 $8 $-1 $13 0 #\n" +
+            "edge $-1 $8 $6 $-1 $14 0 #\n" +
+            "straight-curve $-1 0 0 0 1 0 0 I I #\n" +
+            "ellipse-curve $-1 0 0 0 0 0 1 10 0 0 1 I I #\n" +
+            "straight-curve $-1 0 10 0 0 -1 0 I I #\n";
+
+        internal static void CheckSolids(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_solids")).FullName;
+            var doc = new CadDocument(ACadVersion.AC1014);
+            doc.ModelSpace.Entities.Add(new Region { AcisData = Encoding.ASCII.GetBytes(QuarterDiscSat) });
+            doc.ModelSpace.Entities.Add(new Solid3D());
+            var segs = DrawModel(doc, dir, new Box2D(0, 0, 100, 60), out var lost);
+            check(HasSeg(segs, 50, 20, 60, 20) && HasSeg(segs, 50, 30, 50, 20), "Corpus solids: straight edges not drawn: " + Show(segs));
+            // Middle of the arc at 45 degrees; the arc length is a quarter of the circle.
+            double mx = 50 + 10 * Math.Sqrt(0.5), my = 20 + 10 * Math.Sqrt(0.5);
+            check(segs.Any(s => Math.Abs(s.X0 - mx) < 0.05 && Math.Abs(s.Y0 - my) < 0.05), "Corpus solids: arc edge not drawn: " + Show(segs));
+            double len = segs.Where(s => s.X0 > 50.01 && s.Y0 > 20.01 || s.X1 > 50.01 && s.Y1 > 20.01).Sum(s => Math.Sqrt(Math.Pow(s.X1 - s.X0, 2) + Math.Pow(s.Y1 - s.Y0, 2)));
+            check(Math.Abs(len - 5 * Math.PI) < 0.1, $"Corpus solids: arc length {len:F2}, expected {5 * Math.PI:F2}");
+            check(lost.Count == 1 && lost[0].Value<string>("type") == "Solid3D" && lost[0].Value<int>("count") == 1 &&
+                  lost[0].Value<string>("reason") == "no_readable_geometry",
+                "Corpus solids: a solid without geometry must be reported: " + lost);
+
+            // A solid without geometry in a file: every result is marked as incomplete and names it.
+            string dxf = Path.Combine(dir, "lost.dxf");
+            File.WriteAllText(dxf, string.Join("\n",
+                "0", "SECTION", "2", "HEADER", "9", "$ACADVER", "1", "AC1015", "0", "ENDSEC",
+                "0", "SECTION", "2", "ENTITIES",
+                "0", "LINE", "5", "A1", "100", "AcDbEntity", "8", "0", "100", "AcDbLine", "10", "0", "20", "0", "30", "0", "11", "100", "21", "50", "31", "0",
+                "0", "3DSOLID", "5", "A2", "100", "AcDbEntity", "8", "0", "100", "AcDbModelerGeometry", "70", "1", "100", "AcDb3dSolid",
+                "0", "ENDSEC", "0", "EOF", ""));
+            var res = DwgRenderer.ExportVector(new JObject { ["file_path"] = dxf, ["format"] = "pdf", ["output_path"] = Path.Combine(dir, "lost.pdf") });
+            check(res.Value<bool>("complete") == false && res["undrawn_entities"].Count() == 1 &&
+                  res["parser_warnings"].Any(t => t.ToString().Contains("Solid3D")),
+                "Corpus solids: an undrawn solid must make the export incomplete: " + res["undrawn_entities"]);
+            var png = DwgRenderer.Render(new JObject { ["file_path"] = dxf, ["output_dir"] = dir });
+            check(png.Value<bool>("complete") == false && png["undrawn_entities"].Count() == 1, "Corpus solids: PNG result must name the undrawn solid");
+        }
+
+        internal static void CheckAttributesAndLayouts(string root, Action<bool, string> check)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(root, "corpus_attr")).FullName;
+            var doc = new CadDocument(ACadVersion.AC1032);
+            var blk = new BlockRecord("ATT");
+            blk.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(80, 0, 0)));
+            doc.BlockRecords.Add(blk);
+            var ins = new Insert(blk) { InsertPoint = new XYZ(10, 10, 0) };
+            ins.Attributes.Add(new AttributeEntity { Tag = "A", Value = "SHOWN", Height = 5, InsertPoint = new XYZ(10, 20, 0) });
+            ins.Attributes.Add(new AttributeEntity { Tag = "B", Value = "SECRET", Height = 5, InsertPoint = new XYZ(10, 30, 0), Flags = AttributeFlags.Hidden });
+            doc.ModelSpace.Entities.Add(ins);
+            doc.ModelSpace.Entities.Add(new AttributeDefinition { Tag = "LOOSETAG", Value = "DEFAULTVALUE", Prompt = "p", Height = 5, InsertPoint = new XYZ(10, 45, 0) });
+            var res = Export(doc, dir, "attr", "Model", out string pdf);
+            string text;
+            using (var rd = PdfDocument.Open(pdf)) text = rd.GetPage(1).Text;
+            check(text.Contains("SHOWN") && !text.Contains("SECRET"), "Corpus attributes: hidden attribute printed: " + text);
+            check(text.Contains("LOOSETAG") && !text.Contains("DEFAULTVALUE"), "Corpus attributes: a loose definition prints its tag: " + text);
+
+            // An unused sheet does not make the preview incomplete.
+            var png = DwgRenderer.Render(new JObject { ["file_path"] = Path.Combine(dir, "attr.dwg"), ["output_dir"] = dir });
+            check(png.Value<bool>("complete") && png.Value<int>("skipped_count") == 0, "Corpus layouts: empty layouts are counted as lost: " + png["skipped_count"]);
+        }
+    }
+}

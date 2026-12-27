@@ -344,6 +344,7 @@ namespace AiDwgCore.Rendering
                         string pagePdfPath = "";
                         int sheetDrawn = 0;
 
+                        using (var report = new DrawReport())
                         using (new DwgRenderer.PlotStyleScope(useMono, plan.LoadedStyleTable, respectPlotFlag: true))
                         {
                             if (pdfBuilder != null)
@@ -406,6 +407,15 @@ namespace AiDwgCore.Rendering
                                 };
                                 pendingPerLayoutCommits.Add((tmpPagePdf, Path.GetFullPath(pagePdfPath), pageMeta));
                                 pagePdfsJson.Add(pageMeta);
+                            }
+                            plan.Undrawn = report.ToJson();
+                            if (!report.IsEmpty)
+                            {
+                                string lost = $"Лист '{lay.Name}': объекты " + report.Describe();
+                                if (strictMode)
+                                    throw new InvalidOperationException($"Строгий режим печати заблокировал лист '{lay.Name}' ({Path.GetFileName(fPath)}): {lost}");
+                                plan.Warnings.Add(lost);
+                                warnings.Add($"[{Path.GetFileName(fPath)}] {lost}");
                             }
                         }
 
@@ -681,6 +691,7 @@ namespace AiDwgCore.Rendering
                 ["strict"] = strictMode,
                 ["sheets"] = sheetsJson,
                 ["plot_protocol"] = protocolJson,
+                ["complete"] = protocolJson.OfType<JObject>().All(p => !(p["undrawn_entities"] is JArray u) || u.Count == 0),
                 ["parser_warnings"] = new JArray(warnings)
             };
         }
