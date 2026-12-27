@@ -308,7 +308,7 @@ class TstAuditWord : public QObject
     {
         const QString base = "application/vnd.openxmlformats-officedocument.wordprocessingml.";
         const QString decl = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
-        QString ct = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Default Extension=\"png\" ContentType=\"image/png\"/><Override PartName=\"/" + x.main + "\" ContentType=\"" + base + "document.main+xml\"/>";
+        QString ct = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Default Extension=\"png\" ContentType=\"image/png\"/><Default Extension=\"xlsx\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\"/><Override PartName=\"/" + x.main + "\" ContentType=\"" + base + "document.main+xml\"/>";
         QString rels = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">";
         for (const Rel &r : x.rels) rels += "<Relationship Id=\"" + r.id + "\" Type=\"" + kRelT + r.type + "\" Target=\"" + r.target + "\"" + (r.external ? " TargetMode=\"External\"" : "") + "/>";
         QList<QPair<QString, QByteArray>> z;
@@ -432,6 +432,8 @@ private slots:
     void mergeKeepsEndnotesAndBookmarks();
     void mergeWithChartKeepsNotesOrRefuses();
     void mergeHonoursPageBreakOption();
+    void mergeCopiesChartWithItsWorkbook();
+    void mergeKeepsLookOfUnstyledText();
     // generated documents
     void stampColumnsFollowStandard();
     void stampPageAndRows();
@@ -962,6 +964,64 @@ void TstAuditWord::mergeHonoursPageBreakOption()
     const auto last = all(d->kid("body")->kid("sectPr"), {"type"});
     if (!all(d.get(), {"p"}).empty() && all(d.get(), {"sectPr"}).size() > 1) QVERIFY(!last.empty() && last.front()->at.value("w:val") == "continuous");
     else QCOMPARE(breaks, 0);
+}
+
+void TstAuditWord::mergeCopiesChartWithItsWorkbook()
+{
+    auto one = [&](const QString &k) {
+        Extra x;
+        x.parts << Part{"charts/chart1.xml", "<c:chart xmlns:c=\"q\" name=\"" + k + "\"/>", ""} << Part{"embeddings/book1.xlsx", "BOOK" + k, ""}
+                << Part{"charts/_rels/chart1.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"" + kRelT + "package\" Target=\"../embeddings/book1.xlsx\"/></Relationships>", ""};
+        x.rels << Rel{"rId9", "chart", "charts/chart1.xml"};
+        return doc(P(R(k) + "<w:r><w:drawing><wp:inline><wp:docPr id=\"1\" name=\"n\"/><a:graphic><a:graphicData uri=\"u\"><c:chart xmlns:c=\"q\" r:id=\"rId9\"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"), x);
+    };
+    QString out;
+    const J r = merge({one("A"), one("B")}, &out);
+    QVERIFY2(ok(r), qPrintable(text(r)));
+    SOUND(out);
+    const Tree d = parse(part(out, "word/document.xml")), rels = parse(part(out, "word/_rels/document.xml.rels"));
+    QStringList got;
+    for (N *c : all(d.get(), {"chart"})) for (const auto &q : rels->kids) if (q->at.value("Id") == c->at.value("r:id")) {
+        const QString t = "word/" + q->at.value("Target");
+        const Tree cr = parse(part(out, t.section('/', 0, -2) + "/_rels/" + t.section('/', -1) + ".rels"));
+        const QString book = QDir::cleanPath(t.section('/', 0, -2) + "/" + cr->kids.front()->at.value("Target"));
+        got << parse(part(out, t))->at.value("name") + "=" + QString::fromUtf8(part(out, book)).section("BOOK", 1);
+    }
+    SAME(got.join(";"), "A=A;B=B");
+}
+void TstAuditWord::mergeKeepsLookOfUnstyledText()
+{
+    auto one = [&](const QString &k, const QString &rpr, const QString &ppr) {
+        Extra x;
+        x.parts << Part{"styles.xml", root("styles", "<w:docDefaults><w:rPrDefault><w:rPr>" + rpr + "</w:rPr></w:rPrDefault><w:pPrDefault><w:pPr>" + ppr + "</w:pPr></w:pPrDefault></w:docDefaults><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"a\"><w:name w:val=\"Normal\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"1\"><w:name w:val=\"heading 1\"/><w:basedOn w:val=\"a\"/><w:pPr><w:outlineLvl w:val=\"0\"/></w:pPr></w:style>"), "styles"};
+        return doc(PT("текст " + k) + PT("глава " + k, "<w:pStyle w:val=\"1\"/>"), x);
+    };
+    const QString space = "<w:spacing w:after=\"160\"/>";
+    QString out;
+    QVERIFY(ok(merge({one("A", "<w:sz w:val=\"20\"/>", space), one("B", "<w:sz w:val=\"28\"/>", "")}, &out)));
+    SOUND(out);
+    const Tree d = parse(part(out, "word/document.xml")), st = parse(part(out, "word/styles.xml"));
+    /// style chain, then the document defaults (ECMA-376 17.7.2)
+    auto look = [&](N *p, const char *box, const char *tag, const char *attr) {
+        const auto ps = all(p, {"pStyle"});
+        QString id = ps.empty() ? QString() : ps.front()->at.value("w:val");
+        for (int depth = 0; depth < 9; ++depth) {
+            N *s = nullptr;
+            for (N *x : all(st.get(), {"style"})) if (id.isEmpty() ? x->at.value("w:default") == "1" : x->at.value("w:styleId") == id) s = x;
+            if (!s) break;
+            if (N *b = s->kid(box)) if (N *v = b->kid(tag)) if (v->at.contains(attr)) return v->at.value(attr);
+            if (!s->kid("basedOn")) break;
+            id = s->kid("basedOn")->at.value("w:val");
+        }
+        for (N *x : all(st->kid("docDefaults"), {tag})) return x->at.value(attr);
+        return QString();
+    };
+    QStringList got;
+    for (N *p : all(d.get(), {"p"})) if (!paraText(p, false).isEmpty()) got << look(p, "rPr", "sz", "w:val") + "/" + look(p, "pPr", "spacing", "w:after");
+    SAME(got.join(" "), "20/160 20/160 28/0 28/0");
+    const J same = merge({one("A", "<w:sz w:val=\"20\"/>", space), one("B", "<w:sz w:val=\"20\"/>", space)}, &out);
+    QCOMPARE(res(same).value("remapped_styles_count").toInt(), 0); // one template: the same styles serve both documents
+    QCOMPARE(int(all(parse(part(out, "word/styles.xml")).get(), {"style"}).size()), 2);
 }
 
 // ===================== generated documents =====================
