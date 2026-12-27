@@ -390,8 +390,8 @@ public:
     static bool isImageMostlyUniform(const QImage &img)
     {
         if (img.isNull() || img.width() < 20 || img.height() < 20) return true;
-        const int stepX = qMax(1, img.width() / 24);
-        const int stepY = qMax(1, img.height() / 24);
+        const int stepX = qMax(1, img.width() / 64);
+        const int stepY = qMax(1, img.height() / 64);
         const QRgb first = img.pixel(stepX, stepY);
         int diffCount = 0;
         for (int y = stepY; y < img.height(); y += stepY) {
