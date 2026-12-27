@@ -124,7 +124,7 @@ QString russianCategoryForIfcClass(const QString &ifcClass)
     if (ifcClass.contains(QLatin1String("DUCT")) || ifcClass == QLatin1String("IFCAIRTERMINAL") || ifcClass == QLatin1String("IFCFAN") || ifcClass == QLatin1String("IFCDAMPER")) return QStringLiteral("Вентиляция (ОВ)");
     if (ifcClass.contains(QLatin1String("PIPE")) || ifcClass == QLatin1String("IFCSANITARYTERMINAL") || ifcClass == QLatin1String("IFCPUMP") || ifcClass == QLatin1String("IFCVALVE")) return QStringLiteral("Трубопроводы и ВК");
     if (ifcClass.contains(QLatin1String("CABLE")) || ifcClass == QLatin1String("IFCLIGHTFIXTURE") || ifcClass == QLatin1String("IFCELECTRICDISTRIBUTIONBOARD")) return QStringLiteral("Электроснабжение (ЭОМ)");
-    if (ifcClass.contains(QLatin1String("FLOW")) || ifcClass.contains(QLatin1String("DISTRIBUTION")) || ifcClass == QLatin1String("IFCBOILER") || ifcClass == QLatin1String("IFCCHILLER")) return QStringLiteral("Инженерное оборудование и сети");
+    if (aiIfcClassKind(ifcClass) == AiIfcClassKind::Distribution) return QStringLiteral("Инженерное оборудование и сети");
     if (ifcClass == QLatin1String("IFCBUILDINGELEMENTPROXY")) return QStringLiteral("Прокси-элементы (BuildingElementProxy)");
     return QStringLiteral("Прочие элементы (%1)").arg(ifcClass);
 }

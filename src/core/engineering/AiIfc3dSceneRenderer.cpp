@@ -2,6 +2,8 @@
 
 #include "engineering/AiIfcModelIndex.h"
 #include "engineering/AiParametric3dEngine.h"
+#include "engineering/AiIfcStepFile.h"
+#include "engineering/AiSolidMesh.h"
 #include "engineering/AiSpatialClashEngine.h"
 #include "engineering/AiStepExchange.h"
 
@@ -246,9 +248,8 @@ QList<MeshFace3m> makeLocalBoxMeshFaces(const AiVec3d &origin,
     return out;
 }
 
-QList<MeshFace3m> subdivideElementForOpeningsToFaces(const AiIfc3dElementSummary &el,
-                                                     int elemIndex,
-                                                     bool selected)
+/// An element without a readable surface is shown by its box; the warnings of the scene name such classes.
+QList<MeshFace3m> boundingBoxFaces(const AiIfc3dElementSummary &el, int elemIndex, bool selected)
 {
     bool translucent = false;
     QColor col = colorForIfcClass(el.ifcClass, translucent);
@@ -256,157 +257,8 @@ QList<MeshFace3m> subdivideElementForOpeningsToFaces(const AiIfc3dElementSummary
         col = QColor(el.styleColor.red(), el.styleColor.green(), el.styleColor.blue(), col.alpha());
     }
     const AiAabb3d &b = el.worldBounds;
-    const bool isSlab = el.ifcClass.startsWith(QLatin1String("IFCSLAB"));
-
-    // 1. Slabs: subtract XY opening rectangles iteratively into disjoint sub-slab boxes
-    if (isSlab) {
-        struct Rect2 { double x0, y0, x1, y1; };
-        QList<Rect2> rects{{b.min.x, b.min.y, b.max.x, b.max.y}};
-        for (const AiAabb3d &ob : el.openingVoids) {
-            const AiAabb3d inter = b.intersection(ob);
-            if (!inter.valid) continue;
-            const double ox0 = inter.min.x, oy0 = inter.min.y;
-            const double ox1 = inter.max.x, oy1 = inter.max.y;
-            if (ox1 - ox0 <= 0.03 || oy1 - oy0 <= 0.03) continue;
-            QList<Rect2> next;
-            for (const Rect2 &r : rects) {
-                if (ox1 <= r.x0 + 1e-4 || ox0 >= r.x1 - 1e-4 ||
-                    oy1 <= r.y0 + 1e-4 || oy0 >= r.y1 - 1e-4) {
-                    next.append(r);
-                    continue;
-                }
-                const double cx0 = std::max(r.x0, ox0);
-                const double cx1 = std::min(r.x1, ox1);
-                const double cy0 = std::max(r.y0, oy0);
-                const double cy1 = std::min(r.y1, oy1);
-                if (cx0 - r.x0 > 0.02) next.append({r.x0, r.y0, cx0, r.y1});
-                if (r.x1 - cx1 > 0.02) next.append({cx1, r.y0, r.x1, r.y1});
-                if (cy0 - r.y0 > 0.02) next.append({cx0, r.y0, cx1, cy0});
-                if (r.y1 - cy1 > 0.02) next.append({cx0, cy1, cx1, r.y1});
-            }
-            rects = std::move(next);
-        }
-        QList<MeshFace3m> out;
-        for (const Rect2 &r : rects) {
-            out.append(makeLocalBoxMeshFaces({0.0, 0.0, 0.0},
-                                             {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0},
-                                             r.x0, r.x1, r.y0, r.y1, b.min.z, b.max.z,
-                                             elemIndex, col, selected, translucent));
-        }
-        return out;
-    }
-
-    // 2. Walls (any horizontal orientation angle): derive local orthonormal frame (uDir, vDir, +Z)
-    AiVec3d uDir{1.0, 0.0, 0.0};
-    double bestHorizLen = 0.0;
-    for (const AiFace3d &f : el.surfaceFaces) {
-        const int nv = f.vertices.size();
-        for (int i = 0; i < nv; ++i) {
-            const AiVec3d &p0 = f.vertices.at(i);
-            const AiVec3d &p1 = f.vertices.at((i + 1) % nv);
-            const double dz = std::abs(p1.z - p0.z);
-            const double hLen = std::hypot(p1.x - p0.x, p1.y - p0.y);
-            if (dz < 0.05 && hLen > bestHorizLen) {
-                bestHorizLen = hLen;
-                uDir = {(p1.x - p0.x) / hLen, (p1.y - p0.y) / hLen, 0.0};
-            }
-        }
-    }
-    if (bestHorizLen <= 0.05) {
-        if ((b.max.y - b.min.y) > (b.max.x - b.min.x)) {
-            uDir = {0.0, 1.0, 0.0};
-        }
-    }
-    const AiVec3d wDir{0.0, 0.0, 1.0};
-    const AiVec3d vDir{-uDir.y, uDir.x, 0.0};
-    const AiVec3d origin{
-        0.5 * (b.min.x + b.max.x),
-        0.5 * (b.min.y + b.max.y),
-        0.0
-    };
-    auto projU = [&](const AiVec3d &p) { return (p.x - origin.x) * uDir.x + (p.y - origin.y) * uDir.y; };
-    auto projV = [&](const AiVec3d &p) { return (p.x - origin.x) * vDir.x + (p.y - origin.y) * vDir.y; };
-
-    double wU0 = 1e30, wU1 = -1e30, wV0 = 1e30, wV1 = -1e30, wZ0 = 1e30, wZ1 = -1e30;
-    if (!el.surfaceFaces.isEmpty()) {
-        for (const AiFace3d &f : el.surfaceFaces) {
-            for (const AiVec3d &p : f.vertices) {
-                wU0 = std::min(wU0, projU(p)); wU1 = std::max(wU1, projU(p));
-                wV0 = std::min(wV0, projV(p)); wV1 = std::max(wV1, projV(p));
-                wZ0 = std::min(wZ0, p.z);      wZ1 = std::max(wZ1, p.z);
-            }
-        }
-    } else {
-        for (int ix = 0; ix < 2; ++ix) {
-            for (int iy = 0; iy < 2; ++iy) {
-                const AiVec3d corner{ix ? b.max.x : b.min.x, iy ? b.max.y : b.min.y, 0.0};
-                wU0 = std::min(wU0, projU(corner)); wU1 = std::max(wU1, projU(corner));
-                wV0 = std::min(wV0, projV(corner)); wV1 = std::max(wV1, projV(corner));
-            }
-        }
-        wZ0 = b.min.z; wZ1 = b.max.z;
-    }
-
-    struct USpan { double u0; double u1; double z0; double z1; };
-    QList<USpan> ops;
-    const int nOpen = el.openingVoids.size();
-    for (int oi = 0; oi < nOpen; ++oi) {
-        double oU0 = 1e30, oU1 = -1e30, oV0 = 1e30, oV1 = -1e30, oZ0 = 1e30, oZ1 = -1e30;
-        const bool hasFaces = (oi < el.openingFaces.size() && !el.openingFaces.at(oi).isEmpty());
-        if (hasFaces) {
-            for (const AiFace3d &f : el.openingFaces.at(oi)) {
-                for (const AiVec3d &p : f.vertices) {
-                    oU0 = std::min(oU0, projU(p)); oU1 = std::max(oU1, projU(p));
-                    oV0 = std::min(oV0, projV(p)); oV1 = std::max(oV1, projV(p));
-                    oZ0 = std::min(oZ0, p.z);      oZ1 = std::max(oZ1, p.z);
-                }
-            }
-        } else {
-            const AiAabb3d &ob = el.openingVoids.at(oi);
-            for (int ix = 0; ix < 2; ++ix) {
-                for (int iy = 0; iy < 2; ++iy) {
-                    const AiVec3d corner{ix ? ob.max.x : ob.min.x, iy ? ob.max.y : ob.min.y, 0.0};
-                    oU0 = std::min(oU0, projU(corner)); oU1 = std::max(oU1, projU(corner));
-                    oV0 = std::min(oV0, projV(corner)); oV1 = std::max(oV1, projV(corner));
-                }
-            }
-            oZ0 = ob.min.z; oZ1 = ob.max.z;
-        }
-        if (oV1 < wV0 - 0.05 || oV0 > wV1 + 0.05) continue;
-        const double u0 = std::max(wU0, oU0);
-        const double u1 = std::min(wU1, oU1);
-        const double z0 = std::max(wZ0, oZ0);
-        const double z1 = std::min(wZ1, oZ1);
-        if (u1 - u0 > 0.05 && z1 - z0 > 0.05) {
-            ops.append(USpan{u0, u1, z0, z1});
-        }
-    }
-    if (ops.isEmpty()) {
-        return makeLocalBoxMeshFaces(origin, uDir, vDir, wDir, wU0, wU1, wV0, wV1, wZ0, wZ1,
-                                     elemIndex, col, selected, translucent);
-    }
-    std::sort(ops.begin(), ops.end(), [](const USpan &a, const USpan &c) { return a.u0 < c.u0; });
-
-    QList<MeshFace3m> out;
-    auto pushSub = [&](double u0, double u1, double z0, double z1) {
-        if (u1 - u0 <= 0.02 || z1 - z0 <= 0.02) return;
-        out.append(makeLocalBoxMeshFaces(origin, uDir, vDir, wDir, u0, u1, wV0, wV1, z0, z1,
-                                         elemIndex, col, selected, translucent));
-    };
-
-    double cursorU = wU0;
-    for (const USpan &op : ops) {
-        const double uStart = std::max(cursorU, op.u0);
-        const double uEnd = std::min(wU1, op.u1);
-        if (uStart > cursorU + 0.02) pushSub(cursorU, uStart, wZ0, wZ1);
-        if (uEnd > uStart + 0.02) {
-            if (op.z0 > wZ0 + 0.02) pushSub(uStart, uEnd, wZ0, std::min(op.z0, wZ1));
-            if (op.z1 < wZ1 - 0.02) pushSub(uStart, uEnd, std::max(op.z1, wZ0), wZ1);
-        }
-        cursorU = std::max(cursorU, uEnd);
-    }
-    if (wU1 > cursorU + 0.02) pushSub(cursorU, wU1, wZ0, wZ1);
-    return out;
+    return makeLocalBoxMeshFaces({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0},
+                                 b.min.x, b.max.x, b.min.y, b.max.y, b.min.z, b.max.z, elemIndex, col, selected, translucent);
 }
 
 double vecDot3(const AiVec3d &a, const AiVec3d &b)
@@ -508,16 +360,7 @@ ViewFrame makeViewFrame(const AiAabb3d &bounds, const AiIfc3dRenderOptions &opts
     return v;
 }
 
-bool needsPunchedOpenings(const AiIfc3dElementSummary &el)
-{
-    return !el.openingVoids.isEmpty() &&
-           (el.ifcClass.startsWith(QLatin1String("IFCWALL")) ||
-            el.ifcClass == QLatin1String("IFCCURTAINWALL") ||
-            el.ifcClass.startsWith(QLatin1String("IFCSLAB")));
-}
-
-/// Visible, section-clipped faces. Walls (at any angle) and slabs with openings are subdivided in
-/// their local frame; every other element uses its own surface mesh.
+/// Visible, section-clipped faces of the surfaces.
 QList<MeshFace3m> collectVisibleFaces(const QList<AiIfc3dElementSummary> &elements,
                                       const AiIfc3dRenderOptions &opts)
 {
@@ -539,8 +382,8 @@ QList<MeshFace3m> collectVisibleFaces(const QList<AiIfc3dElementSummary> &elemen
         const bool isSel = (!opts.selectedGlobalId.isEmpty() && el.globalId == opts.selectedGlobalId);
         const bool isHighlighted = !opts.highlightElementIds.isEmpty() &&
                                    opts.highlightElementIds.contains(el.globalId);
-        if (needsPunchedOpenings(el) || el.surfaceFaces.isEmpty()) {
-            QList<MeshFace3m> subFaces = subdivideElementForOpeningsToFaces(el, i, isSel);
+        if (el.surfaceFaces.isEmpty()) {
+            QList<MeshFace3m> subFaces = boundingBoxFaces(el, i, isSel);
             for (MeshFace3m &mf : subFaces) {
                 mf.highlighted = isHighlighted;
                 clipAndAppend(std::move(mf));
@@ -573,6 +416,33 @@ QList<MeshFace3m> collectVisibleFaces(const QList<AiIfc3dElementSummary> &elemen
                 }
             }
             clipAndAppend(std::move(mf));
+        }
+
+        // The cut of a body is filled: without it a wall in a section view looks like two thin sheets.
+        if (!el.hasSolid) continue;
+        const struct { bool on; double at; bool inverted; AiVec3d axis; double lo, hi; } planes[3] = {
+            {opts.clipZEnabled, opts.clipZMaxMeters, opts.clipZInverted, {0.0, 0.0, 1.0}, el.worldBounds.min.z, el.worldBounds.max.z},
+            {opts.clipXEnabled, opts.clipXMaxMeters, opts.clipXInverted, {1.0, 0.0, 0.0}, el.worldBounds.min.x, el.worldBounds.max.x},
+            {opts.clipYEnabled, opts.clipYMaxMeters, opts.clipYInverted, {0.0, 1.0, 0.0}, el.worldBounds.min.y, el.worldBounds.max.y}};
+        for (const auto &pl : planes) {
+            if (!pl.on || pl.at <= pl.lo + 1e-6 || pl.at >= pl.hi - 1e-6) continue;
+            QList<AiSolid::Region> regions;
+            if (!AiSolid::section(el.surfaceFaces, AiSolid::mul(pl.axis, pl.at), pl.axis, regions)) continue;
+            AiSolid::Faces cap;
+            for (const AiSolid::Region &rg : std::as_const(regions)) AiSolid::appendPolygon(rg.outer, rg.holes, cap);
+            for (const AiFace3d &f : std::as_const(cap)) {
+                MeshFace3m mf;
+                mf.vertices = f.vertices;
+                mf.normal = pl.inverted ? AiSolid::mul(pl.axis, -1.0) : pl.axis;
+                if (pl.inverted) std::reverse(mf.vertices.begin(), mf.vertices.end());
+                mf.elemIndex = i;
+                mf.baseColor = col.darker(135);
+                mf.selected = isSel;
+                mf.translucent = translucent;
+                mf.highlighted = isHighlighted;
+                mf.edgeFlags.assign(static_cast<size_t>(mf.vertices.size()), 0);
+                clipAndAppend(std::move(mf));
+            }
         }
     }
     return out;
@@ -1257,6 +1127,51 @@ QList<quint32> featureEdgeMasks(const QList<AiFace3d> &faces, double smoothCos, 
     return masks;
 }
 
+/// Cutting an opening leaves vertices in the middle of the edges of the neighbour faces. They are added to those edges,
+/// so that every edge has its neighbour and the seams inside a flat side are not drawn.
+void splitEdgesAtVertices(QList<AiFace3d> &faces)
+{
+    int nVerts = 0;
+    const QList<QList<int>> ids = weldFaces(faces, nVerts);
+    QHash<QPair<int, int>, int> uses;
+    const auto key = [](int a, int b) { return QPair<int, int>{std::min(a, b), std::max(a, b)}; };
+    for (const QList<int> &row : ids) {
+        for (int k = 0; k < row.size(); ++k) ++uses[key(row.at(k), row.at((k + 1) % row.size()))];
+    }
+    QHash<int, AiVec3d> freeVertices;
+    for (int fi = 0; fi < ids.size(); ++fi) {
+        const QList<int> &row = ids.at(fi);
+        for (int k = 0; k < row.size(); ++k) {
+            if (uses.value(key(row.at(k), row.at((k + 1) % row.size()))) != 1) continue;
+            freeVertices.insert(row.at(k), faces.at(fi).vertices.at(k));
+            freeVertices.insert(row.at((k + 1) % row.size()), faces.at(fi).vertices.at((k + 1) % row.size()));
+        }
+    }
+    if (freeVertices.isEmpty() || freeVertices.size() > 4000) return;
+    for (int fi = 0; fi < ids.size(); ++fi) {
+        const QList<int> &row = ids.at(fi);
+        QList<AiVec3d> out;
+        for (int k = 0; k < row.size(); ++k) {
+            const int a = row.at(k), b = row.at((k + 1) % row.size());
+            const AiVec3d pa = faces.at(fi).vertices.at(k);
+            out.append(pa);
+            if (uses.value(key(a, b)) != 1) continue;
+            const AiVec3d d = vecSub3(faces.at(fi).vertices.at((k + 1) % row.size()), pa);
+            const double l2 = vecDot3(d, d);
+            QList<QPair<double, AiVec3d>> between;
+            for (auto it = freeVertices.cbegin(); it != freeVertices.cend(); ++it) {
+                if (it.key() == a || it.key() == b) continue;
+                const AiVec3d v = vecSub3(*it, pa);
+                const double t = vecDot3(v, d) / l2;
+                if (t > 0.0 && t < 1.0 && vecLen3(vecSub3(v, {d.x * t, d.y * t, d.z * t})) < 1e-5) between.append({t, *it});
+            }
+            std::sort(between.begin(), between.end(), [](const auto &x, const auto &y) { return x.first < y.first; });
+            for (const auto &p : std::as_const(between)) out.append(p.second);
+        }
+        if (out.size() <= 31) faces[fi].vertices = out; // the edge masks hold 32 bits
+    }
+}
+
 /// Normals, feature edges, bounds and properties of one component. False when nothing is drawable.
 bool finalizeMesh(RawMesh &raw, double toMeters, int index, AiIfc3dElementSummary &s)
 {
@@ -1320,8 +1235,8 @@ QList<Tri3> solidTriangles(const AiIfc3dElementSummary &el)
     auto fan = [&out](const QList<AiVec3d> &v) {
         for (int k = 1; k + 1 < v.size(); ++k) out.append({v.at(0), v.at(k), v.at(k + 1)});
     };
-    if (needsPunchedOpenings(el) || el.surfaceFaces.isEmpty()) {
-        const QList<MeshFace3m> faces = subdivideElementForOpeningsToFaces(el, 0, false);
+    if (el.surfaceFaces.isEmpty()) {
+        const QList<MeshFace3m> faces = boundingBoxFaces(el, 0, false);
         for (const MeshFace3m &f : faces) fan(f.vertices);
     } else {
         for (const AiFace3d &f : el.surfaceFaces) fan(f.vertices);
@@ -1417,14 +1332,7 @@ MeshOverlap meshOverlap(const QList<Tri3> &a, const QList<Tri3> &b, const AiAabb
     return MeshOverlap::Disjoint;
 }
 
-bool isMepClass(const QString &c)
-{
-    for (const char *prefix : {"IFCFLOW", "IFCDISTRIBUTION", "IFCPIPE", "IFCDUCT", "IFCCABLE", "IFCENERGYCONVERSION",
-                               "IFCSANITARY", "IFCAIRTERMINAL", "IFCVALVE", "IFCPUMP", "IFCFAN"}) {
-        if (c.startsWith(QLatin1String(prefix))) return true;
-    }
-    return false;
-}
+bool isMepClass(const QString &c) { return aiIfcClassKind(c) == AiIfcClassKind::Distribution; }
 
 } // namespace
 
@@ -1545,6 +1453,7 @@ bool AiIfc3dScene::loadFromIfcFile(const QString &ifcPath, QString *errOut)
     m_schema = idx.schema();
     m_projectName = QFileInfo(ifcPath).fileName();
     m_storeys = idx.storeys();
+    m_warnings = idx.diagnostics().warnings + geom.warnings();
 
     for (const AiIfcIndexedElement &el : idx.elements()) {
         const AiIfcElementGeometry *g = geom.findByStepId(el.address.stepId);
@@ -1562,8 +1471,12 @@ bool AiIfc3dScene::loadFromIfcFile(const QString &ifcPath, QString *errOut)
         s.name = el.name.isEmpty() ? el.ifcClass : el.name;
         s.storey = el.storeyName;
         s.worldBounds = g->worldBounds;
-        s.surfaceFaces = g->surfaceFaces;
-        if (std::any_of(s.surfaceFaces.cbegin(), s.surfaceFaces.cend(),
+        s.hasSolid = g->hasSolid && !g->solidFaces.isEmpty();
+        s.surfaceFaces = s.hasSolid ? g->solidFaces : g->surfaceFaces;
+        if (s.hasSolid && !g->openings.isEmpty()) {
+            splitEdgesAtVertices(s.surfaceFaces);
+            s.faceEdgeMasks = featureEdgeMasks(s.surfaceFaces, 0.99999);
+        } else if (std::any_of(s.surfaceFaces.cbegin(), s.surfaceFaces.cend(),
                         [](const AiFace3d &f) { return f.vertices.size() == 3; })) {
             s.faceEdgeMasks = featureEdgeMasks(s.surfaceFaces, 0.99999); // hide triangulation diagonals only
         }
@@ -1907,12 +1820,56 @@ AiIfc3dClashReport AiIfc3dScene::findClashes(const AiIfc3dClashOptions &opts) co
         s.discipline = discipline;
         s.name = el.name;
         s.worldBounds = el.worldBounds;
-        s.voidOpenings = el.openingVoids;
+        if (el.hasSolid) s.solidFaces = el.surfaceFaces;
+        else s.boundsOnly = m_sourceKind == SourceKind::Ifc;
         return s;
+    };
+    const auto addClash = [&](int i, int j, const AiSpatialClashFinding &f, bool verified) {
+        const AiIfc3dElementSummary &a = m_elements.at(i);
+        const AiIfc3dElementSummary &b = m_elements.at(j);
+        AiIfc3dClash c;
+        c.elementA = i;
+        c.elementB = j;
+        c.globalIdA = a.globalId;
+        c.globalIdB = b.globalId;
+        c.nameA = a.name;
+        c.nameB = b.name;
+        c.classA = a.ifcClass;
+        c.classB = b.ifcClass;
+        c.region = f.clashRegion;
+        c.penetrationDepthMeters = f.penetrationDepthMeters;
+        c.meshVerified = verified;
+        rep.clashes.append(c);
+    };
+    const auto sortClashes = [&rep] {
+        std::stable_sort(rep.clashes.begin(), rep.clashes.end(), [](const AiIfc3dClash &a, const AiIfc3dClash &b) {
+            return a.penetrationDepthMeters > b.penetrationDepthMeters;
+        });
     };
     AiSpatialClashOptions engineOpts;
     engineOpts.contactToleranceMeters = opts.contactToleranceMeters;
     engineOpts.includeSeparatedZDiagnostics = false;
+
+    if (m_sourceKind == SourceKind::Ifc) { // the engine compares the bodies itself
+        QList<AiSpatialElement> a, b;
+        for (int i : std::as_const(first)) a.append(toSpatial(i, QStringLiteral("A")));
+        for (int j : std::as_const(second)) b.append(toSpatial(j, QStringLiteral("B")));
+        const AiSpatialClashReport r = AiSpatialClashEngine::checkDisciplines(a, b, engineOpts);
+        if (!r.ok) {
+            rep.message = r.errorMessage;
+            return rep;
+        }
+        rep.boundingBoxHits = r.broadphaseCandidatesCount;
+        for (const AiSpatialClashFinding &f : r.findings) {
+            const bool unverified = f.kind == AiSpatialClashKind::CandidateUnverifiedGeometry;
+            if (!unverified && f.kind != AiSpatialClashKind::ConfirmedHardClash) continue;
+            addClash(f.elementAId.toInt(), f.elementBId.toInt(), f, !unverified);
+        }
+        rep.rejectedByMesh = std::max(0, static_cast<int>(rep.boundingBoxHits - rep.clashes.size()));
+        sortClashes();
+        rep.ok = true;
+        return rep;
+    }
 
     QHash<int, QList<Tri3>> triCache;
     auto trisOf = [&](int i) -> const QList<Tri3> & {
@@ -1949,26 +1906,10 @@ AiIfc3dClashReport AiIfc3dScene::findClashes(const AiIfc3dClashOptions &opts) co
                 ++rep.rejectedByMesh;
                 continue;
             }
-            const AiIfc3dElementSummary &a = m_elements.at(i);
-            const AiIfc3dElementSummary &b = m_elements.at(j);
-            AiIfc3dClash c;
-            c.elementA = i;
-            c.elementB = j;
-            c.globalIdA = a.globalId;
-            c.globalIdB = b.globalId;
-            c.nameA = a.name;
-            c.nameB = b.name;
-            c.classA = a.ifcClass;
-            c.classB = b.ifcClass;
-            c.region = f.clashRegion;
-            c.penetrationDepthMeters = f.penetrationDepthMeters;
-            c.meshVerified = overlap == MeshOverlap::Intersecting;
-            rep.clashes.append(c);
+            addClash(i, j, f, overlap == MeshOverlap::Intersecting);
         }
     }
-    std::stable_sort(rep.clashes.begin(), rep.clashes.end(), [](const AiIfc3dClash &a, const AiIfc3dClash &b) {
-        return a.penetrationDepthMeters > b.penetrationDepthMeters;
-    });
+    sortClashes();
     rep.ok = true;
     return rep;
 }
@@ -2605,6 +2546,7 @@ QJsonObject AiIfc3dScene::renderMultiViewPngs(const QString &ifcPath,
             {QStringLiteral("element_count"), scene.elementCount()},
             {QStringLiteral("bounds_m"), scene.bounds().toJson()},
             {QStringLiteral("storeys"), storeysArr},
+            {QStringLiteral("warnings"), QJsonArray::fromStringList(scene.warnings())},
             {QStringLiteral("views"), viewResults}
         }}
     };

@@ -7,6 +7,7 @@
 #include "AiBimEngine.h"
 #include "AiOoxmlArchive.h"
 #include "engineering/AiBcfIssueExporter.h"
+#include "engineering/AiIfc3dSceneRenderer.h"
 #include "engineering/AiIfc2dSlicer.h"
 #include "engineering/AiIfcBuilder.h"
 #include "engineering/AiIfcGeometryProvider.h"
@@ -1340,6 +1341,59 @@ private slots:
         QCOMPARE(rep.geometries.size(), 1);
         QVERIFY(rep.geometries.first().hasSolid);
         CLOSE(rep.geometries.first().netVolumeM3, 1.0, 1e-9);
+    }
+
+    void sceneShowsTheRealBody()
+    {
+        // Wall 6 x 0.3 x 3 with a window 1.2 x 1.5 and a round hole D0.4: V = 0.3 * (18 - 1.8 - pi 0.04) = 4.82230 m3.
+        // Drawn lines without the round hole: 12 edges of the wall 37.2 m, two outlines 10.8 m and 4 reveals 1.2 m = 49.2 m.
+        for (const bool withRound : {false, true}) {
+            Model m;
+            const int wp = m.place(m.storeyPl, m.axis3(0, 0, 0));
+            const int w = m.element("IFCWALL", "W", wp, m.shape({m.box(0, 0, 0, 6, .3, 3)}));
+            m.opening(w, m.place(wp, m.axis3(2, 0, 1)), m.shape({m.box(0, -.1, 0, 1.2, .5, 1.5)}));
+            if (withRound) m.opening(w, m.place(wp, m.axis3(5, -.1, 1.5, {0, 1, 0}, {1, 0, 0})), m.shape({m.extrude(m.circle(.2), .5)}));
+            // A pipe D0.3 through the round hole does not touch the wall, a light fixture inside the wall does
+            const int p = m.element("IFCFLOWSEGMENT", "P", m.place(m.storeyPl, m.axis3(5, -1, 1.5, {0, 1, 0}, {1, 0, 0})), m.shape({m.extrude(m.circle(.15), 2.5)}));
+            const int l = m.element("IFCFLOWTERMINAL", "L", m.place(m.storeyPl, m.axis3(1, .1, 2)), m.shape({m.box(0, 0, 0, .1, .1, .1)}));
+            m.contain({w, p, l});
+            AiIfc3dScene scene;
+            QString err;
+            QVERIFY2(scene.loadFromIfcFile(write("scene.ifc", m), &err), qPrintable(err));
+            double vol = 0, lines = 0;
+            for (const auto &e : scene.elements()) {
+                if (e.ifcClass != QLatin1String("IFCWALL")) continue;
+                QVERIFY(e.hasSolid);
+                QCOMPARE(e.faceEdgeMasks.size(), e.surfaceFaces.size());
+                for (int i = 0; i < e.surfaceFaces.size(); ++i) {
+                    const auto &v = e.surfaceFaces.at(i).vertices;
+                    for (int k = 1; k + 1 < v.size(); ++k) {
+                        const AiVec3d a = v.at(0), b = v.at(k), c = v.at(k + 1);
+                        vol += (a.x * (b.y * c.z - b.z * c.y) + a.y * (b.z * c.x - b.x * c.z) + a.z * (b.x * c.y - b.y * c.x)) / 6;
+                    }
+                    for (int k = 0; k < v.size(); ++k) {
+                        const AiVec3d a = v.at(k), b = v.at((k + 1) % v.size());
+                        if (e.faceEdgeMasks.at(i) >> k & 1u) lines += std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)) / 2;
+                    }
+                }
+            }
+            CLOSE(vol, withRound ? .3 * (16.2 - M_PI * .04) : .3 * 16.2, withRound ? 1e-3 : 1e-9);
+            if (!withRound) CLOSE(lines, 49.2, 1e-6);
+            // A horizontal section through the wall is filled, seen from above the pick lands on the cut
+            AiIfc3dRenderOptions ro;
+            ro.camera = AiIfc3dCamera::fromPreset("top");
+            ro.clipZEnabled = true;
+            ro.clipZMaxMeters = 1.2;
+            const auto pick = scene.pickSurfacePoint(scene.projectToViewport({.5, .15, 1.2}, ro), ro);
+            QVERIFY(pick.hit);
+            CLOSE(pick.point.z, 1.2, 1e-6);
+            const AiIfc3dClashReport rep = scene.findClashes();
+            QVERIFY(rep.ok);
+            QStringList names;
+            for (const auto &c : rep.clashes) names << c.nameA;
+            names.sort();
+            QCOMPARE(names, withRound ? QStringList{"L"} : (QStringList{"L", "P"}));
+        }
     }
 
     // ------------------------------------------------------------------ export from the Twin
