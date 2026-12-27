@@ -38,6 +38,9 @@ private slots:
     void testElectricalDistributionTreeFullHierarchyAndSchematicGraph();
     void testNetworkAndElectricalFailureCasesAndCancel();
     void testOrgTemplateExtractorAndAuditCycle();
+    void testEndToEndElectricalCalcToDwgSchematicAndPreview();
+    void testEndToEndFeaCalcToDwgDiagramsAndPreview();
+    void testEndToEndPidSchematicToDwgAndOrgStandardAudit();
 };
 
 void TestAiSystemSolversAndSchematics::testRegistryExposesSystemSolvers()
@@ -820,6 +823,171 @@ void TestAiSystemSolversAndSchematics::testOrgTemplateExtractorAndAuditCycle()
         if (v.code == QStringLiteral("missing_required_column")) foundColViol = true;
     }
     QVERIFY2(foundColViol, qPrintable(QJsonDocument(audXlsxBad.toJson()).toJson()));
+}
+
+void TestAiSystemSolversAndSchematics::testEndToEndElectricalCalcToDwgSchematicAndPreview()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const AiCalcResult calc = AiCalcRegistry::execute(QStringLiteral("electrical_distribution_tree"), QJsonObject{
+        {QStringLiteral("source"), QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("TP1")},
+            {QStringLiteral("name"), QStringLiteral("ТП-1 400 кВА")},
+            {QStringLiteral("transformer_kva"), 400.0},
+            {QStringLiteral("uk_pct"), 4.5}
+        }},
+        {QStringLiteral("nodes"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("GRSH")}, {QStringLiteral("parent"), QStringLiteral("TP1")}, {QStringLiteral("kind"), QStringLiteral("panel")},
+                        {QStringLiteral("name"), QStringLiteral("ГРЩ")}, {QStringLiteral("ks"), 0.85}, {QStringLiteral("length_m"), 15.0}, {QStringLiteral("phases"), 3}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("G1")}, {QStringLiteral("parent"), QStringLiteral("GRSH")}, {QStringLiteral("kind"), QStringLiteral("load")},
+                        {QStringLiteral("name"), QStringLiteral("Освещение")}, {QStringLiteral("P_kw"), 4.0}, {QStringLiteral("phases"), 1}, {QStringLiteral("length_m"), 25.0}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("G2")}, {QStringLiteral("parent"), QStringLiteral("GRSH")}, {QStringLiteral("kind"), QStringLiteral("load")},
+                        {QStringLiteral("name"), QStringLiteral("Насос Н1")}, {QStringLiteral("P_kw"), 11.0}, {QStringLiteral("phases"), 3}, {QStringLiteral("length_m"), 30.0}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("G3")}, {QStringLiteral("parent"), QStringLiteral("GRSH")}, {QStringLiteral("kind"), QStringLiteral("load")},
+                        {QStringLiteral("name"), QStringLiteral("Вентилятор В1")}, {QStringLiteral("P_kw"), 7.5}, {QStringLiteral("phases"), 3}, {QStringLiteral("length_m"), 35.0}}
+        }}
+    });
+    QVERIFY2(calc.ok, qPrintable(calc.errorMessage));
+
+    // Pass schematic_graph DIRECTLY into AiDwgEngine::buildDwgDrawing with NO manual JSON editing!
+    const QString outDwg = tmp.filePath(QStringLiteral("eom_from_calc.dwg"));
+    const QJsonObject buildRes = AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {QStringLiteral("output_path"), outDwg},
+        {QStringLiteral("schematic_graph"), calc.details.value(QStringLiteral("schematic_graph")).toObject()},
+        {QStringLiteral("render_preview"), true}
+    });
+    QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(buildRes).toJson()));
+    QVERIFY(QFileInfo::exists(outDwg));
+
+    const QJsonObject rObj = buildRes.value(QStringLiteral("result")).toObject();
+    const QJsonObject sgSum = rObj.value(QStringLiteral("schematic_graph_summary")).toObject();
+    QVERIFY(sgSum.value(QStringLiteral("nodes_placed")).toInt() >= 6);
+    QCOMPARE(sgSum.value(QStringLiteral("wire_symbol_intersections")).toInt(), 0);
+    // Verify PNG preview was generated
+    const QJsonArray imgs = rObj.value(QStringLiteral("rendered_images")).toArray();
+    QVERIFY2(!imgs.isEmpty(), qPrintable(QJsonDocument(rObj).toJson()));
+    const QString pngPath = imgs.at(0).toObject().value(QStringLiteral("image_path")).toString();
+    QVERIFY2(!pngPath.isEmpty() && QFileInfo::exists(pngPath), qPrintable(QJsonDocument(imgs).toJson()));
+
+    // Re-read generated DWG through AiDwgEngine::inspectDwg
+    const QJsonObject insp = AiDwgEngine::inspectDwg(QJsonObject{{QStringLiteral("file_path"), outDwg}});
+    QVERIFY2(insp.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(insp).toJson()));
+    QVERIFY(insp.value(QStringLiteral("result")).toObject().value(QStringLiteral("texts")).toArray().size() >= 6);
+}
+
+void TestAiSystemSolversAndSchematics::testEndToEndFeaCalcToDwgDiagramsAndPreview()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const AiCalcResult fea = AiCalcRegistry::execute(QStringLiteral("frame_beam_2d_3d_fea"), QJsonObject{
+        {QStringLiteral("dimension"), QStringLiteral("2d")},
+        {QStringLiteral("nodes"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("N1")}, {QStringLiteral("x"), 0.0}, {QStringLiteral("y"), 0.0}, {QStringLiteral("support"), QStringLiteral("pinned")}},
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("N2")}, {QStringLiteral("x"), 6.0}, {QStringLiteral("y"), 0.0}, {QStringLiteral("support"), QStringLiteral("roller")}}
+        }},
+        {QStringLiteral("members"), QJsonArray{
+            QJsonObject{{QStringLiteral("id"), QStringLiteral("B1")}, {QStringLiteral("start"), QStringLiteral("N1")}, {QStringLiteral("end"), QStringLiteral("N2")},
+                        {QStringLiteral("profile"), QStringLiteral("IPE 300")}, {QStringLiteral("qy_kn_m"), -12.0}}
+        }}
+    });
+    QVERIFY2(fea.ok, qPrintable(fea.errorMessage));
+
+    // Pass cad_diagrams DIRECTLY into AiDwgEngine::buildDwgDrawing with NO manual JSON editing!
+    const QString outDwg = tmp.filePath(QStringLiteral("fea_diagrams.dwg"));
+    const QJsonObject buildRes = AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {QStringLiteral("output_path"), outDwg},
+        {QStringLiteral("cad_diagrams"), fea.details.value(QStringLiteral("cad_diagrams")).toObject()},
+        {QStringLiteral("render_preview"), true}
+    });
+    QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(buildRes).toJson()));
+    QVERIFY(QFileInfo::exists(outDwg));
+
+    const QJsonObject rObj = buildRes.value(QStringLiteral("result")).toObject();
+    const QJsonArray imgs = rObj.value(QStringLiteral("rendered_images")).toArray();
+    QVERIFY2(!imgs.isEmpty(), qPrintable(QJsonDocument(rObj).toJson()));
+    const QString pngPath = imgs.at(0).toObject().value(QStringLiteral("image_path")).toString();
+    QVERIFY2(!pngPath.isEmpty() && QFileInfo::exists(pngPath), qPrintable(QJsonDocument(imgs).toJson()));
+
+    // Re-read generated DWG through AiDwgEngine::inspectDwg and verify structural diagram layers exist
+    const QJsonObject insp = AiDwgEngine::inspectDwg(QJsonObject{{QStringLiteral("file_path"), outDwg}});
+    QVERIFY2(insp.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(insp).toJson()));
+    const QJsonArray layers = insp.value(QStringLiteral("result")).toObject().value(QStringLiteral("layers")).toArray();
+    bool hasMomentLayer = false;
+    for (const auto& lv : layers) {
+        if (lv.toObject().value(QStringLiteral("name")).toString() == QStringLiteral("КР_Эпюра_M")) {
+            hasMomentLayer = true;
+        }
+    }
+    QVERIFY2(hasMomentLayer, qPrintable(QJsonDocument(layers).toJson()));
+}
+
+void TestAiSystemSolversAndSchematics::testEndToEndPidSchematicToDwgAndOrgStandardAudit()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString pidDwg = tmp.filePath(QStringLiteral("pid_station.dwg"));
+    const QJsonObject buildRes = AiDwgEngine::buildDwgDrawing(QJsonObject{
+        {QStringLiteral("output_path"), pidDwg},
+        {QStringLiteral("standard_profile"), QStringLiteral("RU_GOST")},
+        {QStringLiteral("scale"), QStringLiteral("1:1")},
+        {QStringLiteral("render_preview"), false},
+        {QStringLiteral("schematic_graph"), QJsonObject{
+            {QStringLiteral("discipline"), QStringLiteral("pid")},
+            {QStringLiteral("layout_mode"), QStringLiteral("left_right")},
+            {QStringLiteral("title"), QStringLiteral("Технологическая схема насосной станции")},
+            {QStringLiteral("nodes"), QJsonArray{
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("T1")}, {QStringLiteral("symbol"), QStringLiteral("tank")}, {QStringLiteral("tag"), QStringLiteral("Е-1")}, {QStringLiteral("label"), QStringLiteral("10м3")}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("V1")}, {QStringLiteral("symbol"), QStringLiteral("valve_gate")}, {QStringLiteral("tag"), QStringLiteral("ЗД-1")}, {QStringLiteral("label"), QStringLiteral("Ду100")}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("F1")}, {QStringLiteral("symbol"), QStringLiteral("filter")}, {QStringLiteral("tag"), QStringLiteral("Ф-1")}, {QStringLiteral("label"), QStringLiteral("ФС-100")}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("P1")}, {QStringLiteral("symbol"), QStringLiteral("pump")}, {QStringLiteral("tag"), QStringLiteral("Н-1")}, {QStringLiteral("label"), QStringLiteral("Q=25м3/ч")}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("CV1")}, {QStringLiteral("symbol"), QStringLiteral("check_valve")}, {QStringLiteral("tag"), QStringLiteral("КО-1")}, {QStringLiteral("label"), QStringLiteral("Ду100")}},
+                QJsonObject{{QStringLiteral("id"), QStringLiteral("HX1")}, {QStringLiteral("symbol"), QStringLiteral("heat_exchanger")}, {QStringLiteral("tag"), QStringLiteral("ТО-1")}, {QStringLiteral("label"), QStringLiteral("200кВт")}}
+            }},
+            {QStringLiteral("connections"), QJsonArray{
+                QJsonObject{{QStringLiteral("from"), QStringLiteral("T1.out")}, {QStringLiteral("to"), QStringLiteral("V1.in")}, {QStringLiteral("label"), QStringLiteral("Ду100")}},
+                QJsonObject{{QStringLiteral("from"), QStringLiteral("V1.out")}, {QStringLiteral("to"), QStringLiteral("F1.in")}, {QStringLiteral("label"), QStringLiteral("Ду100")}},
+                QJsonObject{{QStringLiteral("from"), QStringLiteral("F1.out")}, {QStringLiteral("to"), QStringLiteral("P1.in")}, {QStringLiteral("label"), QStringLiteral("Ду100")}},
+                QJsonObject{{QStringLiteral("from"), QStringLiteral("P1.out")}, {QStringLiteral("to"), QStringLiteral("CV1.in")}, {QStringLiteral("label"), QStringLiteral("Ду100")}},
+                QJsonObject{{QStringLiteral("from"), QStringLiteral("CV1.out")}, {QStringLiteral("to"), QStringLiteral("HX1.in")}, {QStringLiteral("label"), QStringLiteral("Ду100")}}
+            }}
+        }},
+        {QStringLiteral("gost_sheet"), QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("Лист 1")},
+            {QStringLiteral("format"), QStringLiteral("A3")},
+            {QStringLiteral("orientation"), QStringLiteral("landscape")},
+            {QStringLiteral("form"), 3},
+            {QStringLiteral("organization"), QStringLiteral("АО «Теплоэнергопроект»")},
+            {QStringLiteral("code"), QStringLiteral("ТЭП-2026-ТМ-01")},
+            {QStringLiteral("drawing_title"), QStringLiteral("Схема насосной станции")}
+        }}
+    });
+    QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(buildRes).toJson()));
+
+    // Quality check via AiDwgEngine::evaluateDrawingQuality
+    const QJsonObject qRes = AiDwgEngine::evaluateDrawingQuality(pidDwg);
+    QVERIFY2(qRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(qRes).toJson()));
+    const QJsonObject qObj = qRes.value(QStringLiteral("result")).toObject();
+    QVERIFY2(qObj.value(QStringLiteral("score")).toInt() >= 80, qPrintable(QJsonDocument(qObj).toJson()));
+    QCOMPARE(qObj.value(QStringLiteral("text_overlaps")).toInt(), 0);
+    QCOMPARE(qObj.value(QStringLiteral("paper_space_collisions")).toInt(), 0);
+
+    // Extract corporate standard pack from the reference P&ID sheet & audit
+    AiOrgTemplateExtractRequest extReq;
+    extReq.packId = QStringLiteral("org.teploenergoproekt");
+    extReq.version = QStringLiteral("1.0.0");
+    extReq.organizationName = QStringLiteral("АО «Теплоэнергопроект»");
+    extReq.dwgSamples = {pidDwg};
+    extReq.repositoryRoot = tmp.filePath(QStringLiteral("pid_repo"));
+    extReq.activateSnapshot = true;
+
+    const AiOrgTemplateExtractResult ext = AiOrgTemplateExtractor::extractAndBuildPack(extReq);
+    QVERIFY2(ext.ok && ext.validation.ok && ext.activation.ok, qPrintable(ext.errorMessage));
+
+    const AiOrgAuditResult okAud = AiOrgTemplateExtractor::auditAgainstOrgPack(pidDwg, ext.validation.descriptor);
+    QVERIFY2(okAud.ok && okAud.compliant, qPrintable(QJsonDocument(okAud.toJson()).toJson()));
 }
 
 QTEST_MAIN(TestAiSystemSolversAndSchematics)

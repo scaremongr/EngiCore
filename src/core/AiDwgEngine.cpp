@@ -3722,6 +3722,19 @@ QJsonObject AiDwgEngine::buildDwgDrawing(const QJsonObject &rawArgs)
         args.remove(QStringLiteral("drawing_json"));
     }
 
+    // Unpack cad_diagrams fragment (e.g. directly from frame_beam_2d_3d_fea) seamlessly
+    if (args.value(QStringLiteral("cad_diagrams")).isObject()) {
+        const QJsonObject diagObj = args.value(QStringLiteral("cad_diagrams")).toObject();
+        for (auto it = diagObj.constBegin(); it != diagObj.constEnd(); ++it) {
+            if (!args.contains(it.key()) ||
+                (args.value(it.key()).isArray() && args.value(it.key()).toArray().isEmpty()) ||
+                (args.value(it.key()).isObject() && args.value(it.key()).toObject().isEmpty())) {
+                args.insert(it.key(), it.value());
+            }
+        }
+        args.remove(QStringLiteral("cad_diagrams"));
+    }
+
     // Reject completely empty drawing requests immediately instead of generating a blank DWG + blank PNG with score 100!
     auto hasNonEmptyArr = [&](const char *k) { return args.value(QLatin1String(k)).isArray() && !args.value(QLatin1String(k)).toArray().isEmpty(); };
     auto hasNonEmptyObj = [&](const char *k) { return args.value(QLatin1String(k)).isObject() && !args.value(QLatin1String(k)).toObject().isEmpty(); };
@@ -3735,6 +3748,7 @@ QJsonObject AiDwgEngine::buildDwgDrawing(const QJsonObject &rawArgs)
         hasNonEmptyObj("plan_elements") ||
         hasNonEmptyObj("plan") ||
         hasNonEmptyObj("schematic") ||
+        hasNonEmptyObj("schematic_graph") ||
         hasNonEmptyObj("profile") ||
         hasNonEmptyObj("axonometric") ||
         hasNonEmptyObj("detail_assembly") ||
