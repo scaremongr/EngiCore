@@ -15,11 +15,15 @@
 #include "AiWebTools.h"
 #include "AiDraftTransaction.h"
 #include "AiWorkspaceOverlay.h"
+#include <QScopeGuard>
 #ifdef Q_OS_UNIX
 #include <csignal>
 #include <sys/resource.h>
 #include <sys/time.h>
-#include <QScopeGuard>
+#else
+#include <QProcess>
+#define NOMINMAX
+#include <windows.h>
 #endif
 
 namespace {
@@ -36,6 +40,35 @@ QByteArray get(const QString &p)
 {
     QFile f(p);
     return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+}
+/// A real link, not a Windows shortcut. File links need a privilege in Windows, folder junctions do not.
+bool makeLink(const QString &target, const QString &link)
+{
+#ifdef Q_OS_UNIX
+    return QFile::link(target, link);
+#else
+    const QString t = QDir::toNativeSeparators(target), l = QDir::toNativeSeparators(link);
+    if (QFileInfo(target).isDir()) return QProcess::execute("cmd.exe", {"/c", "mklink", "/J", l, t}) == 0;
+    return CreateSymbolicLinkW(reinterpret_cast<LPCWSTR>(l.utf16()), reinterpret_cast<LPCWSTR>(t.utf16()),
+                               SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) != 0;
+#endif
+}
+/// Makes a folder look as if nobody touched it since 2001.
+bool makeOld(const QString &dir)
+{
+#ifdef Q_OS_UNIX
+    const timeval t[2] = {{1000000000, 0}, {1000000000, 0}};
+    return ::utimes(QFile::encodeName(dir).constData(), t) == 0;
+#else
+    const HANDLE h = CreateFileW(reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(dir).utf16()), FILE_WRITE_ATTRIBUTES,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const quint64 ticks = (1000000000ULL + 11644473600ULL) * 10000000ULL;
+    const FILETIME t{DWORD(ticks), DWORD(ticks >> 32)};
+    const bool ok = SetFileTime(h, &t, &t, &t);
+    CloseHandle(h);
+    return ok;
+#endif
 }
 /// Relative path -> contents; folders end with '/'.
 QMap<QString, QByteArray> tree(const QString &root)
@@ -170,8 +203,13 @@ void tst_AuditSafety::outsideFilesAreNeitherReadNorWritten()
     QTemporaryDir ws, out;
     put(out.filePath("secret/passwords.txt"), "TOPSECRET-4711");
     put(ws.filePath("in.txt"), "inside");
-    QVERIFY(QFile::link(out.filePath("secret"), ws.filePath("link")));
-    QVERIFY(QFile::link(out.filePath("secret/passwords.txt"), ws.filePath("file_link.txt")));
+    QVERIFY(makeLink(out.filePath("secret"), ws.filePath("link")));
+    const bool fileLink = makeLink(out.filePath("secret/passwords.txt"), ws.filePath("file_link.txt"));
+#ifdef Q_OS_UNIX
+    QVERIFY(fileLink);
+#else
+    if (!fileLink) qInfo("file links are not allowed for this user; only the folder link is checked");
+#endif
     AiAgentService s;
     const auto before = tree(out.path());
     QStringList bad;
@@ -190,7 +228,7 @@ void tst_AuditSafety::outsideFilesAreNeitherReadNorWritten()
         {"write_workspace_file", {{"file_path", ws.filePath("link/x.txt")}, {"content", "x"}}},
         {"write_workspace_file", {{"file_path", ws.filePath("file_link.txt")}, {"content", "x"}}},
         {"write_workspace_file", {{"file_path", rel + "/x.txt"}, {"content", "x"}}},
-        {"build_excel_pro", {{"output_path", o + "/a.xlsx"}, {"sheets", A{J{{"name", "A"}, {"rows", A{A{"1"}}}}}}}},
+        {"build_excel_pro", {{"output_path", o + "/a.xlsx"}, {"sheets", A{J{{"name", "A"}, {"rows", A{QJsonValue(A{"1"})}}}}}}},
         {"merge_pdf_files", {{"output_path", o + "/a.pdf"}, {"sources", A{J{{"file_path", ws.filePath("in.txt")}}}}}},
     };
     for (const auto &c : calls) {
@@ -414,21 +452,23 @@ void tst_AuditSafety::undoRemovesFoldersItCreated()
 void tst_AuditSafety::abandonedCopiesAreRemovedOnlyFromTheProgramsFolder()
 {
     QTemporaryDir d;
-    const QByteArray oldTmp = qgetenv("TMPDIR");
-    const auto restore = qScopeGuard([&] { qputenv("TMPDIR", oldTmp); });
-    const auto age = [](const QString &dir) {
-        const timeval t[2] = {{1000000000, 0}, {1000000000, 0}};
-        return ::utimes(QFile::encodeName(dir).constData(), t) == 0;
-    };
+#ifdef Q_OS_UNIX
+    const char *tmpName = "TMPDIR";
+#else
+    const char *tmpName = "TMP";
+#endif
+    const QByteArray oldTmp = qgetenv(tmpName);
+    const auto restore = qScopeGuard([&] { qputenv(tmpName, oldTmp); });
+    const auto age = makeOld;
     const QString own = d.filePath("tmp/aicore_turn_rollback"), other = d.filePath("chosen"), target = d.filePath("target");
     QDir().mkpath(d.filePath("tmp"));
-    qputenv("TMPDIR", QFile::encodeName(d.filePath("tmp")));
+    qputenv(tmpName, QFile::encodeName(QDir::toNativeSeparators(d.filePath("tmp"))));
     for (const QString &root : {own, other}) {
         put(root + "/turn_0123456789ab/bak_0001", "x"); QVERIFY(age(root + "/turn_0123456789ab"));
         put(root + "/turn_notes/a.txt", "x"); QVERIFY(age(root + "/turn_notes"));
     }
     put(target + "/keep.txt", "x"); QVERIFY(age(target));
-    QVERIFY(QFile::link(target, own + "/turn_aaaaaaaaaaaa"));
+    QVERIFY(makeLink(target, own + "/turn_aaaaaaaaaaaa"));
     // Another window, idle for years, can still undo.
     const QString live = d.filePath("w/live.txt");
     put(live, "before");
@@ -455,7 +495,7 @@ void tst_AuditSafety::undoOfALinkRestoresTheRealFile()
     const QString real = d.filePath("real/doc.txt"), link = d.filePath("w/doc.txt");
     put(real, "original");
     QDir().mkpath(d.filePath("w"));
-    QVERIFY(QFile::link(real, link));
+    if (!makeLink(real, link)) QSKIP("file links are not allowed for this user");
     AiTurnFileRollbackJournal j;
     j.beginTurn(d.filePath("journal"));
     j.snapshotBeforeWrite(link, "t");
@@ -660,7 +700,7 @@ void tst_AuditSafety::personalDataIsMasked()
     const QString m = v.maskText(text);
     QCOMPARE(v.unmaskText(m), text);
     // The same text as a user message, a tool result and tool arguments.
-    const QString js = QString::fromUtf8(QJsonDocument(J{{"ok", true}, {"result", J{{"text", text}, {"rows", A{A{text}}}}}}).toJson(QJsonDocument::Compact));
+    const QString js = QString::fromUtf8(QJsonDocument(J{{"ok", true}, {"result", J{{"text", text}, {"rows", A{QJsonValue(A{text})}}}}}).toJson(QJsonDocument::Compact));
     const A out = AiDlpVault().prepareOutboundMessages(
         A{J{{"role", "tool"}, {"content", js}},
           J{{"role", "user"}, {"content", A{J{{"type", "text"}, {"text", text}}}}},

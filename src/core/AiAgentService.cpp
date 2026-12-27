@@ -30,7 +30,6 @@
 
 #include <QDateTime>
 #include <QDir>
-#include <QDirIterator>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -547,17 +546,10 @@ QString defaultScopedSqlitePath(const QString &prefix, const QString &scopeKey)
 bool isDirInsideAllowedRoots(const QString &candidatePath, const QStringList &allowedRoots)
 {
     if (allowedRoots.isEmpty()) return true;
-    const QString canonCand = QFileInfo(candidatePath).canonicalFilePath();
-    const QString normCand = QDir::cleanPath(canonCand.isEmpty() ? QFileInfo(candidatePath).absoluteFilePath() : canonCand);
-    for (const QString &root : allowedRoots) {
-        if (root.trimmed().isEmpty()) continue;
-        const QString canonRoot = QFileInfo(root).canonicalFilePath();
-        const QString normRoot = QDir::cleanPath(canonRoot.isEmpty() ? QFileInfo(root).absoluteFilePath() : canonRoot);
-        if (normCand == normRoot || normCand.startsWith(normRoot + QLatin1Char('/'))) {
-            return true;
-        }
-    }
-    return false;
+    QStringList roots;
+    for (const QString &root : allowedRoots) roots << AiFileBoundaryPolicy::realPath(root);
+    roots.removeAll(QString());
+    return AiFileBoundaryPolicy::isCanonicalPathInsideRoots(AiFileBoundaryPolicy::realPath(candidatePath), roots);
 }
 
 /// Places where the model may name its own database: the attached folders and the temporary folder.
@@ -648,9 +640,9 @@ QJsonObject execSearchWorkspaceFilesTool(const QJsonObject &arguments, const AiT
         for (const QString &d : dirs) {
             QDir dir(d);
             if (!dir.exists()) continue;
-            QDirIterator it(dir.absolutePath(), QDir::Files, QDirIterator::Subdirectories);
-            while (it.hasNext()) {
-                const QString fp = it.next();
+            QStringList found;
+            AiFileBoundaryPolicy::walkTree(dir.absolutePath(), QDir::Files, [&found](const QFileInfo &f) { found << f.filePath(); return true; });
+            for (const QString &fp : std::as_const(found)) {
                 const QFileInfo fi(fp);
                 const QString ext = fi.suffix().toLower();
                 if (!allowedExts.contains(ext)) continue;
@@ -903,18 +895,17 @@ QJsonArray scanRevisionDirEntries(const QString &dirPath)
         QStringLiteral("xls"), QStringLiteral("docx"), QStringLiteral("doc"),
         QStringLiteral("rtf"), QStringLiteral("pdf")
     };
-    QDirIterator it(root.absolutePath(), QDir::Files, QDirIterator::Subdirectories);
-    while (it.hasNext()) {
-        const QString fp = it.next();
-        const QFileInfo fi(fp);
-        if (!kAuditExts.contains(fi.suffix().toLower())) continue;
+    AiFileBoundaryPolicy::walkTree(root.absolutePath(), QDir::Files, [&](const QFileInfo &fi) {
+        const QString fp = fi.filePath();
+        if (!kAuditExts.contains(fi.suffix().toLower())) return true;
         const QString rel = root.relativeFilePath(fp);
         out.append(QJsonObject{
             {QStringLiteral("file_path"), fp},
             {QStringLiteral("relative_path"), rel},
             {QStringLiteral("logical_id"), rel}
         });
-    }
+        return true;
+    });
     return out;
 }
 
@@ -4909,14 +4900,13 @@ void addArgumentHint(const QString &toolName, const QJsonObject &args, const AiF
         QElapsedTimer clock;
         clock.start();
         for (const QString &dir : std::as_const(roots)) {
-            QDirIterator it(dir, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
-            while (it.hasNext() && ++seen <= 5000 && clock.elapsed() < 1500) {
-                const QFileInfo f(it.next());
+            AiFileBoundaryPolicy::walkTree(dir, QDir::Files | QDir::NoSymLinks, [&](const QFileInfo &f) {
                 if (f.fileName().compare(fi.fileName(), Qt::CaseInsensitive) == 0) same << f.filePath();
                 else if (f.suffix().compare(fi.suffix(), Qt::CaseInsensitive) == 0) {
                     similar.append({levenshteinDistance(f.completeBaseName().left(60).toLower(), fi.completeBaseName().left(60).toLower()), f.filePath()});
                 }
-            }
+                return ++seen < 5000 && clock.elapsed() < 1500;
+            });
         }
         std::sort(same.begin(), same.end());
         std::sort(similar.begin(), similar.end());
@@ -5874,7 +5864,7 @@ QString canonicalDirPath(const QString &path)
 {
     const QFileInfo fi(path.trimmed());
     if (!fi.exists() || !fi.isDir()) return {};
-    QString c = fi.canonicalFilePath();
+    QString c = AiFileBoundaryPolicy::realPath(fi.absoluteFilePath());
     if (c.isEmpty()) c = QDir::cleanPath(fi.absoluteFilePath());
     while (c.size() > 3 && (c.endsWith('/') || c.endsWith('\\'))) c.chop(1);
     return QDir::cleanPath(c);
@@ -5886,7 +5876,7 @@ bool AiAgentService::isPathInsideAllowedFolders(const QString &candidatePath, co
 {
     const QFileInfo candFi(candidatePath.trimmed());
     if (!candFi.exists()) return false;
-    QString cand = candFi.canonicalFilePath();
+    QString cand = AiFileBoundaryPolicy::realPath(candFi.absoluteFilePath());
     if (cand.isEmpty()) return false;
     cand = QDir::cleanPath(cand);
     while (cand.size() > 3 && cand.endsWith('/')) cand.chop(1);
@@ -5932,7 +5922,7 @@ QJsonObject AiAgentService::inspectAttachedFolderSummary(const QString &folderPa
             QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot,
             QDir::DirsFirst | QDir::Name | QDir::IgnoreCase);
         for (const QFileInfo &fi : entries) {
-            if (fi.isSymLink()) continue;
+            if (fi.isSymLink() || fi.isJunction()) continue;
             if (fi.isDir()) {
                 if (isSkippedAttachedDirName(fi.fileName())) continue;
                 ++subfolderCount;
@@ -6280,7 +6270,7 @@ QJsonObject AiAgentService::toolListAttachedFolder(const QJsonObject &args)
                 QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot,
                 QDir::DirsFirst | QDir::Name | QDir::IgnoreCase);
             for (const QFileInfo &fi : entries) {
-                if (fi.isSymLink()) continue;
+                if (fi.isSymLink() || fi.isJunction()) continue;
                 if (fi.isDir()) {
                     if (isSkippedAttachedDirName(fi.fileName())) continue;
                     const QString subCanon = canonicalDirPath(fi.absoluteFilePath());
@@ -6293,7 +6283,7 @@ QJsonObject AiAgentService::toolListAttachedFolder(const QJsonObject &args)
                     }
                 } else if (fi.isFile()) {
                     if (isSkippedAttachedFileName(fi.fileName())) continue;
-                    const QString absCanon = QDir::cleanPath(fi.canonicalFilePath());
+                    const QString absCanon = AiFileBoundaryPolicy::realPath(fi.absoluteFilePath());
                     if (absCanon.isEmpty() || !isPathInsideAllowedFolders(absCanon, allowedRoots)) continue;
 
                     const QString ext = fi.suffix().toLower();

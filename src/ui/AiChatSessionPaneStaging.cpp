@@ -1997,7 +1997,7 @@ QString canonicalizePathResolvingMissingSuffix(const QString &rawPath)
     while (!probe.isEmpty()) {
         const QFileInfo fi(probe);
         if (fi.exists()) {
-            QString canon = QDir::cleanPath(fi.canonicalFilePath());
+            QString canon = AiFileBoundaryPolicy::realPath(probe);
             if (canon.isEmpty()) {
                 canon = QDir::cleanPath(fi.absoluteFilePath());
             }

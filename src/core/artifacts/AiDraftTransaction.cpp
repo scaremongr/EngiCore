@@ -7,7 +7,6 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
-#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -1175,19 +1174,17 @@ void AiTurnFileRollbackJournal::snapshotDirectoryBeforeWrite(const QString &dirP
     QFileInfoList files;
     qint64 bytes = 0;
     bool small = true;
-    QDirIterator it(dirPath, QDir::Files | QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot | QDir::NoSymLinks,
-                    QDirIterator::Subdirectories);
     int visited = 0;
-    while (it.hasNext() && ++visited <= 5000) {
-        const QFileInfo fi = it.nextFileInfo();
+    AiFileBoundaryPolicy::walkTree(dirPath, QDir::Files | QDir::Dirs | QDir::Hidden | QDir::NoSymLinks, [&](const QFileInfo &fi) {
         if (fi.isDir()) {
-            rememberExistingEntries(fi.absoluteFilePath());
-            continue;
+            if (!fi.isJunction()) rememberExistingEntries(fi.absoluteFilePath());
+        } else {
+            bytes += fi.size();
+            small = small && files.size() < kMaxFiles && bytes <= kMaxBytes;
+            if (small) files.append(fi);
         }
-        bytes += fi.size();
-        small = small && files.size() < kMaxFiles && bytes <= kMaxBytes;
-        if (small) files.append(fi);
-    }
+        return ++visited < 5000;
+    });
     if (!small) return;
     for (const QFileInfo &fi : files) snapshotBeforeWrite(fi.absoluteFilePath(), toolName);
 }

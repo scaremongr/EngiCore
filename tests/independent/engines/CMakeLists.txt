@@ -17,7 +17,14 @@ foreach(_t IN LISTS _tests)
     if(AUDIT_ONLY AND NOT _n STREQUAL "tst_Audit${AUDIT_ONLY}")
         continue()
     endif()
-    add_executable(${_n} "${_t}")
+    # The second file keeps the audit away from the settings of the person who runs it.
+    add_executable(${_n} "${_t}" "${AICORE_SRC}/tests/AiTestIsolation.cpp")
+    if(WIN32)
+        target_link_libraries(${_n} PRIVATE advapi32)
+    endif()
+    if(MSVC)
+        target_compile_options(${_n} PRIVATE /Zc:__cplusplus /utf-8 /bigobj /Od)
+    endif()
     target_include_directories(${_n} PRIVATE "${AICORE_SRC}/src/core" "${AICORE_SRC}/src/core/engineering"
         "${AICORE_SRC}/src/core/documents" "${AICORE_SRC}/src/core/twin" "${AICORE_SRC}/src/core/runtime"
         "${AICORE_SRC}/src/core/contracts" "${AICORE_SRC}/src/core/artifacts")

@@ -10,7 +10,6 @@
 
 #include <QDateTime>
 #include <QDir>
-#include <QDirIterator>
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -1127,8 +1126,11 @@ QString AiAgentRunner::unfinishedWorkNote(const QString &answer) const
         clock.start();
         bool allSeen = true;
         for (const QString &root : limits.allowedReadRoots + limits.allowedWriteRoots) {
-            QDirIterator it(root, QDir::Files, QDirIterator::Subdirectories);
-            while (it.hasNext() && (allSeen = clock.elapsed() < 1500)) onDisk.insert(QFileInfo(it.next()).fileName().toLower());
+            AiFileBoundaryPolicy::walkTree(root, QDir::Files, [&](const QFileInfo &fi) {
+                onDisk.insert(fi.fileName().toLower());
+                allSeen = clock.elapsed() < 1500;
+                return allSeen;
+            });
             if (!allSeen) break;
         }
         for (const QString &name : std::as_const(relative)) {

@@ -15,8 +15,45 @@
 #include "AiRunCheckpointStore.h"
 #include "AiToolAccessPolicy.h"
 #include "AiToolCancellation.h"
+#ifdef Q_OS_WIN
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 namespace {
+/// A file held by an antivirus or a sync program: nobody else can read it until release().
+class HeldFile
+{
+public:
+    explicit HeldFile(const QString &path) : mPath(path)
+    {
+#ifdef Q_OS_WIN
+        mHandle = CreateFileW(reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(path).utf16()), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+#else
+        mBefore = QFile::permissions(path);
+        QFile::setPermissions(path, QFile::WriteOwner);
+#endif
+    }
+    ~HeldFile() { release(); }
+    bool works() const { QFile f(mPath); return !f.open(QIODevice::ReadOnly); }
+    void release()
+    {
+        if (mPath.isEmpty()) return;
+#ifdef Q_OS_WIN
+        if (mHandle != INVALID_HANDLE_VALUE) CloseHandle(mHandle);
+#else
+        QFile::setPermissions(mPath, mBefore);
+#endif
+        mPath.clear();
+    }
+private:
+    QString mPath;
+#ifdef Q_OS_WIN
+    HANDLE mHandle = INVALID_HANDLE_VALUE;
+#else
+    QFile::Permissions mBefore;
+#endif
+};
 using J = QJsonObject;
 using A = QJsonArray;
 constexpr int kTimeLimitSec = 60;      // no reader may need more on these files
@@ -596,16 +633,15 @@ void tst_AuditRobust::busyStateFileIsNotOverwritten()
     AiScheduledTask t; t.id = "a"; t.title = "Nightly check"; t.prompt = "p"; t.cronExpr = "0 12 * * *";
     { AiSchedulerManager m(nullptr, p); QVERIFY(m.addTask(t)); }
     const QByteArray before = get(p);
-    const auto readable = QFile::permissions(p);
-    QVERIFY(QFile::setPermissions(p, QFile::WriteOwner)); // stands for a file held by an antivirus or a sync program
-    if (QFile f(p); f.open(QIODevice::ReadOnly)) QSKIP("this user reads every file");
+    HeldFile held(p);
+    if (!held.works()) QSKIP("this user reads every file");
     AiSchedulerManager m(nullptr, p);
     QVERIFY(!m.loadError().isEmpty());
     t.id = "b"; t.title = "New task";
     QString why;
     QVERIFY(!m.addTask(t, &why));
     QVERIFY(!why.isEmpty());
-    QVERIFY(QFile::setPermissions(p, readable));
+    held.release();
     QCOMPARE(get(p), before);
     QVERIFY(m.addTask(t, &why)); // the file is free again: both tasks are there
     QCOMPARE(m.totalTaskCount(), 2);
@@ -620,10 +656,11 @@ void tst_AuditRobust::busyStateFileIsNotOverwritten()
     while (f.hasNext()) if (get(f.next()).contains("Busy library text")) lib = f.filePath();
     QVERIFY(!lib.isEmpty());
     const QByteArray library = get(lib);
-    QVERIFY(QFile::setPermissions(lib, QFile::WriteOwner));
+    HeldFile heldLibrary(lib);
+    QVERIFY(heldLibrary.works());
     AiSharedPromptItem two; two.title = "Second"; two.promptText = "Another";
     QVERIFY(!h->saveSharedPrompt(two, &why));
-    QVERIFY(QFile::setPermissions(lib, readable));
+    heldLibrary.release();
     QCOMPARE(get(lib), library);
 }
 void tst_AuditRobust::damagedPromptLibraryIsKept()

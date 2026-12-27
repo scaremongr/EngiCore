@@ -817,6 +817,29 @@ QString AiFileBoundaryPolicy::resolveCanonicalPath(const QString &rawPath,
     return normalizeCleanSlashPath(fi.absoluteFilePath());
 }
 
+QString AiFileBoundaryPolicy::realPath(const QString &existingPath)
+{
+    const QFileInfo fi(existingPath.trimmed());
+    if (existingPath.trimmed().isEmpty() || !fi.exists()) return {};
+    return isNetworkOrUncPath(fi.absoluteFilePath()) ? QDir::cleanPath(fi.canonicalFilePath()) : canonicalizeExistingEntry(fi);
+}
+
+void AiFileBoundaryPolicy::walkTree(const QString &root, QDir::Filters filters, const std::function<bool(const QFileInfo &)> &visit)
+{
+    QStringList pending{root};
+    while (!pending.isEmpty()) {
+        QDirIterator it(pending.takeLast(), filters | QDir::Dirs | QDir::NoDotAndDotDot);
+        while (it.hasNext()) {
+            const QFileInfo fi = it.nextFileInfo();
+            if (fi.isDir()) {
+                if (!fi.isSymLink() && !fi.isJunction()) pending.append(fi.filePath());
+                if (!filters.testFlag(QDir::Dirs)) continue;
+            }
+            if (!visit(fi)) return;
+        }
+    }
+}
+
 bool AiFileBoundaryPolicy::isCanonicalPathInsideRoots(const QString &canonicalPath,
                                                       const QStringList &canonicalRoots)
 {

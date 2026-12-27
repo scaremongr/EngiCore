@@ -7,7 +7,10 @@
 #include <QJsonObject>
 #include <QList>
 #include <QString>
+#include <QDir>
 #include <QStringList>
+
+#include <functional>
 
 /// Defines allowed input sources, working directory, output directory, and
 /// overwrite / network-path rules for a single tool invocation.
@@ -140,6 +143,14 @@ public:
     static QString resolveCanonicalPath(const QString &rawPath,
                                         bool mustExist = false,
                                         QString *errOut = nullptr);
+
+    /// Where an existing file or folder really is, network shares included; empty when it does not exist.
+    /// Unlike QFileInfo::canonicalFilePath() it also sees through NTFS junctions.
+    static QString realPath(const QString &existingPath);
+
+    /// Files under `root` at any depth, and folders too when `filters` has QDir::Dirs. Linked folders are never entered:
+    /// neither symbolic links nor NTFS junctions, which QDirIterator follows. `visit` returns false to stop.
+    static void walkTree(const QString &root, QDir::Filters filters, const std::function<bool(const QFileInfo &)> &visit);
 
     /// Strict path-boundary containment check (prevents sibling prefix collisions like C:/work_evil vs C:/work).
     static bool isCanonicalPathInsideRoots(const QString &canonicalPath,
