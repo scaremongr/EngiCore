@@ -323,9 +323,7 @@ namespace AiDwgCore.Builder.Macros
             }
             else if ((spec.Value<string>("preset") ?? "").Equals("gost_21_110", StringComparison.OrdinalIgnoreCase) && colCount == 9)
             {
-                // Official GOST 21.110-2013 equipment specification column widths (mm): 20, 130, 60, 35, 45, 20, 20, 25, 40
-                double[] gostSpecW = { 20, 130, 60, 35, 45, 20, 20, 25, 40 };
-                for (int c = 0; c < 9; c++) colWidths[c] = gostSpecW[c] * unitMult;
+                for (int c = 0; c < 9; c++) colWidths[c] = EquipmentSpecWidths[c] * unitMult;
             }
             else
             {
@@ -340,7 +338,8 @@ namespace AiDwgCore.Builder.Macros
             }
 
             double titleHeight = !string.IsNullOrEmpty(title) ? 9.0 * unitMult : 0.0;
-            double headerBaseH = (spec.Value<double?>("header_height_mm") ?? 15.0) * unitMult;
+            bool equipmentSpec = colCount == 9 && (spec.Value<string>("preset") ?? "").Equals("gost_21_110", StringComparison.OrdinalIgnoreCase);
+            double headerBaseH = (spec.Value<double?>("header_height_mm") ?? (equipmentSpec ? EquipmentSpecHeader : 15.0)) * unitMult;
             double rowBaseH = (spec.Value<double?>("row_height_mm") ?? 8.0) * unitMult;
             double textH = (spec.Value<double?>("text_height_mm") ?? 2.5) * unitMult;
             double titleTextH = (spec.Value<double?>("title_height_mm") ?? 3.5) * unitMult;
@@ -420,11 +419,10 @@ namespace AiDwgCore.Builder.Macros
                     double padX = Math.Max(1.0 * unitMult, Math.Min(2.2 * unitMult, cw * 0.10));
                     double availW = Math.Max(2.5 * unitMult, cw - 2.0 * padX);
 
-                    double cellH = textH;
-                    double cellWf = baseWf;
+                    var (cellH, cellWf) = FitLongestWord(raw, availW, textH, baseWf);
                     var lines = WrapCellText(raw, availW, cellH, cellWf);
 
-                    // If narrow cell forced an awkward single-word wrap or a line still exceeds availW,
+                    // If a line still exceeds availW,
                     // gently shrink height/widthFactor so every line fits cleanly inside [padX .. cw - padX].
                     double widest = lines.Count > 0 ? lines.Max(l => TextMetrics.MeasureLineWidth(l, cellH, cellWf)) : 0.0;
                     if (widest > availW && widest > 1e-6)
@@ -539,7 +537,7 @@ namespace AiDwgCore.Builder.Macros
 
         /// <summary>
         /// Splits an arbitrarily long GOST table (e.g. GOST 21.110-2013 Equipment Specification) cleanly across
-        /// multiple Paper Space sheets: Page 1 gets GOST Form 5 (40 mm title block) and Pages 2..N get GOST Form 6
+        /// multiple Paper Space sheets: Page 1 gets the asked title block (form 3 by default) and Pages 2..N get GOST Form 6
         /// (15 mm title block), with repeated column headers and exact pre-measured row heights so ZERO rows ever
         /// collide with the title block!
         /// </summary>
@@ -575,7 +573,7 @@ namespace AiDwgCore.Builder.Macros
             var paper = GostStandards.ResolvePaperSize(fmt, landscape);
 
             double textH = tableSpec.Value<double?>("text_height_mm") ?? 2.5;
-            double headerBaseH = tableSpec.Value<double?>("header_height_mm") ?? 15.0;
+            double headerBaseH = tableSpec.Value<double?>("header_height_mm") ?? (colCount == 9 ? EquipmentSpecHeader : 15.0);
             double rowBaseH = tableSpec.Value<double?>("row_height_mm") ?? 8.0;
             var textStyle = GostStandards.EnsureGostTextStyle(doc);
             double baseWf = textStyle != null && textStyle.Width > 0.05 && textStyle.Width <= 2.0
@@ -591,10 +589,7 @@ namespace AiDwgCore.Builder.Macros
             }
             else if (colCount == 9)
             {
-                // Official GOST 21.110-2013 Form 1 widths scaled to fit sheet inner width (A3=395mm exact!)
-                double[] gost9 = { 20, 120, 60, 40, 45, 20, 22, 23, 45 }; // sum = 395 mm
-                double k = innerW / gost9.Sum();
-                for (int c = 0; c < 9; c++) colWidths[c] = Math.Round(gost9[c] * Math.Min(1.0, k), 1);
+                EquipmentSpecWidths.CopyTo(colWidths, 0); // 395 mm, the frame of A3
             }
             else
             {
@@ -610,6 +605,8 @@ namespace AiDwgCore.Builder.Macros
             if (sumW > innerW && sumW > 1e-6)
             {
                 double shrink = innerW / sumW;
+                if (shrink < 0.95)
+                    BuildNotes.Warn($"Таблица «{tableSpec.Value<string>("title") ?? "без названия"}» шириной {sumW:0} мм не помещается на формате {paper.FormatName}: графы сужены до {shrink * 100:0} %. Возьмите формат шире.");
                 for (int c = 0; c < colCount; c++) colWidths[c] = Math.Round(colWidths[c] * shrink, 2);
             }
 
@@ -622,8 +619,7 @@ namespace AiDwgCore.Builder.Macros
                     double cw = colWidths[c];
                     double padX = Math.Max(1.0, Math.Min(2.2, cw * 0.10));
                     double availW = Math.Max(2.5, cw - 2.0 * padX);
-                    double cellH = textH;
-                    double cellWf = baseWf;
+                    var (cellH, cellWf) = FitLongestWord(raw, availW, textH, baseWf);
                     var lines = WrapCellText(raw, availW, cellH, cellWf);
                     double widest = lines.Count > 0 ? lines.Max(l => TextMetrics.MeasureLineWidth(l, cellH, cellWf)) : 0.0;
                     if (widest > availW && widest > 1e-6)
@@ -647,10 +643,12 @@ namespace AiDwgCore.Builder.Macros
 
             // Available table heights:
             // Top frame = H - 5. Bottom frame = 5.
-            // Page 1 (Form 5, 40 mm stamp): table top = H - 5 - titleBand, bottom clearance = 5 + 40 + 2 = 47 mm
-            // Pages 2+ (Form 6, 15 mm stamp): table top = H - 5 - titleBand, bottom clearance = 5 + 15 + 2 = 22 mm
-            int firstForm = sheetBaseSpec?.Value<int?>("first_form") ?? 5;
-            double firstStampH = firstForm == 3 ? 55.0 : (firstForm == 6 ? 15.0 : 40.0);
+            // Page 1: table top = H - 5 - titleBand, bottom clearance = 5 + title block + 3 mm.
+            // Pages 2+ (Form 6, 15 mm stamp): bottom clearance = 5 + 15 + 3 = 23 mm.
+            // GOST 21.110-2013, clause 4.11: without a title page the first sheet has form 3, the next ones form 6.
+            int firstForm = sheetBaseSpec?.Value<int?>("first_form") ?? sheetBaseSpec?.Value<int?>("stamp_form") ?? sheetBaseSpec?.Value<int?>("form") ?? 3;
+            if (firstForm != 1 && (firstForm < 3 || firstForm > 6)) firstForm = 3;
+            double firstStampH = GostTitleBlock.Height(firstForm);
             double page1AvailH = Math.Max(40.0, (paper.HeightMm - 5.0 - titleBand) - (5.0 + firstStampH + 3.0) - measuredHdrH);
             double pageNAvailH = Math.Max(40.0, (paper.HeightMm - 5.0 - titleBand) - (5.0 + 15.0 + 3.0) - measuredHdrH);
 
@@ -685,10 +683,13 @@ namespace AiDwgCore.Builder.Macros
                 var sh = sheetBaseSpec != null ? (JObject)sheetBaseSpec.DeepClone() : new JObject();
                 sh["format"] = fmt;
                 sh["landscape"] = landscape;
-                sh["form"] = (pIdx == 0) ? firstForm : 6; // GOST 21.110-2013: Sheet 1 Form 5 (40mm), Sheets 2+ Form 6 (15mm)
+                sh.Remove("stamp_form");
+                sh["form"] = (pIdx == 0) ? firstForm : 6;
                 sh["name"] = totalPages > 1 ? $"{baseName} л.{startSheetNum + pIdx}" : baseName;
                 sh["sheet"] = (startSheetNum + pIdx).ToString(System.Globalization.CultureInfo.InvariantCulture);
-                sh["total_sheets"] = (startSheetNum + totalPages - 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                // Column 8 is filled on the first sheet only.
+                if (pIdx == 0) sh["total_sheets"] = (startSheetNum + totalPages - 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                else foreach (string key in new[] { "total_sheets", "sheets_total", "листов" }) sh.Remove(key);
                 sh["include_viewport"] = false;
 
                 var layout = GostSheetGenerator.GenerateSheet(doc, sh, startSheetNum + pIdx, 1.0);
@@ -705,6 +706,7 @@ namespace AiDwgCore.Builder.Macros
                 pageTblSpec["pos"] = new JArray(tableLeftX, tableTopY);
                 pageTblSpec["col_widths"] = new JArray(colWidths);
                 pageTblSpec["rows"] = pageRows;
+                pageTblSpec["header_height_mm"] = headerBaseH;
                 if (totalPages > 1 && !string.IsNullOrEmpty(baseTitle))
                     pageTblSpec["title"] = pIdx == 0 ? baseTitle : $"{baseTitle} (продолжение, лист {startSheetNum + pIdx})";
                 pageTblSpec.Remove("dock");
@@ -724,6 +726,22 @@ namespace AiDwgCore.Builder.Macros
         {
             return TextMetrics.WrapTextToWidth(text, availWidth, capHeight, widthFactor);
         }
+
+        /// <summary>A word a little wider than its cell is drawn narrower and lower instead of being torn in two.</summary>
+        private static (double Height, double WidthFactor) FitLongestWord(string text, double availW, double textH, double wf)
+        {
+            double widest = 0.0;
+            foreach (string word in (text ?? "").Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                widest = Math.Max(widest, TextMetrics.MeasureLineWidth(word, textH, wf));
+            double k = widest > availW ? availW / widest * 0.99 : 1.0;
+            if (k >= 1.0 || k < 0.6) return (textH, wf); // a code longer than that is wrapped as before
+            double narrow = Math.Max(k, 0.8);
+            return (textH * k / narrow, wf * narrow);
+        }
+
+        /// <summary>GOST 21.110-2013, form 1: columns and the header row, mm.</summary>
+        private static readonly double[] EquipmentSpecWidths = { 20, 130, 60, 35, 45, 20, 20, 25, 40 };
+        private const double EquipmentSpecHeader = 32.0;
 
         private static bool IsNumericLike(string s)
         {

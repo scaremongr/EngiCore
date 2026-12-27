@@ -176,7 +176,7 @@ namespace AiDwgCore.Rendering
 
             string albumTitle = (req.Value<string>("album_title") ?? req.Value<string>("title") ?? "Альбом рабочих чертежей").Trim();
             string albumCode = (req.Value<string>("code") ?? "").Trim();
-            string albumStage = (req.Value<string>("stage") ?? "Р").Trim();
+            string albumStage = (req.Value<string>("stage") ?? "").Trim();
             string projectName = (req.Value<string>("project_name") ?? albumTitle).Trim();
             string organization = (req.Value<string>("organization") ?? "").Trim();
             string gip = (req.Value<string>("gip") ?? "").Trim();
@@ -516,6 +516,7 @@ namespace AiDwgCore.Rendering
                 }
 
                 int totalAlbumSheets = entries.Count + regChunks.Count;
+                string regStage = albumStage.Length > 0 ? albumStage : entries.Select(e => e.Stage).FirstOrDefault(s => !string.IsNullOrWhiteSpace(s)) ?? "";
                 for (int rpi = 0; rpi < regChunks.Count; rpi++)
                 {
                     int formForPage = rpi == 0 ? 5 : 6;
@@ -523,7 +524,7 @@ namespace AiDwgCore.Rendering
                         ? (regChunks.Count > 1 ? $"ОД-{rpi + 1}" : "ОД")
                         : (rpi + 1).ToString(CultureInfo.InvariantCulture);
                     var regDoc = BuildGostSheetListDocument(
-                        albumCode, projectName, albumTitle, albumStage, organization, gip,
+                        albumCode, projectName, albumTitle, regStage, organization, gip,
                         totalAlbumSheets, regChunks[rpi], pageNum: rpi + 1, stampForm: formForPage, sheetLabelOverride: pageSheetLbl);
                     var regLay = DwgHelpers.GetLayouts(regDoc).First(l => l.IsPaperSpace);
                     var regBounds = new Box2D(0, 0, 210, 297);
@@ -716,7 +717,7 @@ namespace AiDwgCore.Rendering
                 ["format"] = "A4",
                 ["landscape"] = false,
                 ["form"] = stampForm,
-                ["code"] = string.IsNullOrEmpty(code) ? "000-Р-ОД" : code,
+                ["code"] = code,
                 ["project_name"] = projectName,
                 ["drawing_title"] = "Ведомость рабочих чертежей основного комплекта",
                 ["stage"] = stage,
@@ -731,11 +732,11 @@ namespace AiDwgCore.Rendering
             var tblSpec = new JObject
             {
                 ["title"] = pageNum == 1
-                    ? "Ведомость рабочих чертежей основного комплекта (ГОСТ Р 21.101-2020, Форма 1)"
+                    ? "Ведомость рабочих чертежей основного комплекта"
                     : "Ведомость рабочих чертежей основного комплекта (продолжение)",
-                ["pos"] = new JArray(25, 282),
+                ["pos"] = new JArray(20, 282),
                 ["headers"] = new JArray("Лист", "Наименование", "Примечание"),
-                ["col_widths"] = new JArray(18, 122, 40),
+                ["col_widths"] = new JArray(15, 140, 30), // form of the list of drawings, GOST R 21.101
                 ["rows"] = rows,
                 ["layer"] = "СПДС_Таблицы"
             };
