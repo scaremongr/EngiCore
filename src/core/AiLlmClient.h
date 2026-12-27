@@ -65,6 +65,8 @@ struct AiModelInfo {
     QString id;
     bool supportsVision = false;
     int contextLength = 0; // tokens, 0 = unknown
+    bool contextIsGuess = false; // taken from the name, the server has not reported it
+    int nativeTools = -1;        // 1 yes, 0 no, -1 not reported
 };
 
 struct AiToolCall {
@@ -92,7 +94,7 @@ struct AICORE_EXPORT AiTransportMetadata {
     QStringList adaptedParameters;       // adjustments applied, including those learned earlier
     int continuationCount = 0;           // extra requests that finished an answer cut by the output limit
     bool truncatedByMaxTokens = false;
-    QString finishReason;                // as reported by the provider
+    QString finishReason;                // as reported by the provider, or stream_interrupted
     int cachedTokens = 0;                // prompt tokens served from the provider cache
     int cliVisionFilesCount = 0;         // images handed over to a subscription CLI
     qint64 timeToFirstTokenMs = -1;      // text, reasoning or tool call, whichever came first; -1 without streaming
@@ -142,6 +144,18 @@ struct AiChatOptions {
     bool cliStatefulSession = false;
     // Internal marker set for the single cold fallback attempt after a failed resume.
     bool cliFallbackColdStart = false;
+    // Internal: the server demands the reasoning of all earlier turns.
+    bool echoAllReasoning = false;
+};
+
+/// What is known about one server and model: the user's settings, server metadata and refused requests.
+struct AiModelCapabilities {
+    bool nativeTools = true; // otherwise tools are described in the prompt and calls are read from the text
+    bool systemRole = true;
+    bool images = false;
+    int contextWindowTokens = 0;
+    QString contextWindowSource; // user, server, learned (from an error of the server) or guess (by the name)
+    QStringList adjustments;     // everything the server refused, see learnedParameterLimits()
 };
 
 struct AiLlmResponse {
@@ -155,6 +169,10 @@ struct AiLlmResponse {
     QString cliSessionId;            // QUOTA01: remote CLI session id (Codex thread_id / Claude session_id)
     bool cliUsedResumeFallback = false; // QUOTA01 telemetry: resume failed and cold-start fallback was used
     bool truncatedByMaxTokens = false; // the answer (text or the last tool call) hit the output limit
+    /// Empty when the model finished by itself. Otherwise the answer is only a part: max_tokens, context_window,
+    /// content_filter, refusal, interrupted (the provider stopped), stream_interrupted, or the provider's own word.
+    QString incompleteReason;
+    QString unofferedToolCall; // the text contains an explicit call to a tool that was not offered
     QString verbatimContent;           // untrimmed text of a truncated answer, needed to continue it seamlessly
     AiTransportMetadata transport;
 };
@@ -179,6 +197,7 @@ public:
     static QString reasoningEffortLabel(AiReasoningEffort effort);
     static AiReasoningEffort reasoningEffortFromInt(int value);
     static bool isUnsupportedReasoningError(const QString &errorText);
+    static AiModelCapabilities capabilities(const AiProviderProfile &profile);
     /// Request parameters this process has learned not to send to `baseUrl` + `model` (after an HTTP 400 that
     /// went away without them).
     static QStringList learnedParameterLimits(const AiProviderProfile &profile);
@@ -204,6 +223,8 @@ public:
     static bool guessModelSupportsVision(const QString &modelId, AiProviderType provider);
     static int guessModelContextWindow(const QString &modelId, AiProviderType provider);
     static int effectiveContextWindow(const AiProviderProfile &profile);
+    /// Successor of a model its provider has shut down, or an empty string.
+    static QString replacementForRetiredModel(const AiProviderProfile &profile);
 
     using ChatTransportOverrideFn = std::function<void(
         const AiProviderProfile &profile,
@@ -223,6 +244,13 @@ public:
 
     void testConnection(const AiProviderProfile &profile);
     void fetchModels(const AiProviderProfile &profile);
+    /// Asks a local server (Ollama, LM Studio, llama.cpp, vLLM) about the loaded model: real window, images, tools.
+    /// Other providers are described by what is already known. Ends with capabilitiesDetected().
+    void detectCapabilities(const AiProviderProfile &profile);
+    /// Adds what one server reply says about the model to info. False when it says nothing.
+    static bool readServerDetails(const QByteArray &raw, const QString &model, AiModelInfo &info);
+    /// What is known about the model, for the user.
+    static QString capabilitySummary(const AiProviderProfile &profile);
     void abort();
     bool isBusy() const;
 
@@ -244,6 +272,14 @@ public:
     /// but partial arguments object. `verbatimText` is the untrimmed answer text.
     static void applyFinishReason(AiLlmResponse &response, const QString &reason, const QString &verbatimText,
                                   bool lastCallIncomplete = false);
+    /// Maps the provider's finish/stop reason to AiLlmResponse::incompleteReason.
+    static QString incompleteReasonFromFinish(const QString &finishReason);
+    /// Chooses the text by the interface language of the host.
+    static QString localized(const QString &russian, const QString &english);
+    /// What the user should know about an adjustment (see AiModelCapabilities::adjustments); empty for technical ones.
+    static QString capabilityNotice(const QString &adjustmentId);
+    /// Text for the user about an answer with this incompleteReason, in the interface language.
+    static QString incompleteAnswerNote(const QString &incompleteReason);
     static AiLlmResponse parseOpenAiResponse(const QByteArray &raw);
     static AiLlmResponse parseAnthropicResponse(const QByteArray &raw);
     static AiLlmResponse parseOpenAiSseStream(const QByteArray &rawSse);
@@ -259,6 +295,8 @@ signals:
     void chatFinished(const AiLlmResponse &response);
     void testFinished(bool ok, const QString &message);
     void modelsFetched(bool ok, const QList<AiModelInfo> &models, const QString &error);
+    /// contextLength is 0 and nativeTools -1 when the server has not reported them.
+    void capabilitiesDetected(const AiModelInfo &info);
 
 private:
     struct HttpResult {
@@ -280,6 +318,7 @@ private:
     struct ChatRun;
     struct StreamProgress;
 
+    void detectNext(const AiProviderProfile &profile, QList<QPair<QString, QByteArray>> requests, AiModelInfo info);
     void sendHttpAsync(const QString &method,
                        const QString &url,
                        const QList<QPair<QString, QString>> &headers,

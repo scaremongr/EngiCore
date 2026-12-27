@@ -68,6 +68,7 @@ set(AICORE_CORE_HEADERS
     src/core/artifacts/AiDraftTransaction.h
     src/core/artifacts/AiWorkspaceOverlay.h
     src/core/AiLlmClient.h
+    src/core/AiMessageDialect.h
     src/core/contracts/AiContractValidator.h
     src/core/contracts/AiCoreContracts.h
     src/core/documents/AiNativeOfficeRenderer.h
@@ -195,6 +196,7 @@ set(AICORE_CORE_SOURCES
     src/core/artifacts/AiDraftTransaction.cpp
     src/core/artifacts/AiWorkspaceOverlay.cpp
     src/core/AiLlmClient.cpp
+    src/core/AiMessageDialect.cpp
     src/core/contracts/AiContractValidator.cpp
     src/core/contracts/AiCoreContracts.cpp
     src/core/documents/AiNativeOfficeRenderer.cpp

@@ -1684,6 +1684,8 @@ void AiChatSessionPane::sendChatCompletionRequest()
                         .arg(beforeTok)
                         .arg(afterTok)
                         .arg(removedMsgs));
+            } else if (ev.kind == QLatin1String("model_capability_notice")) {
+                selfGuard->appendSystemNote(QStringLiteral("ℹ️ ") + ev.payload.value(QStringLiteral("text")).toString().toHtmlEscaped());
             } else if (ev.kind == QLatin1String("plan_updated")) {
                 if (selfGuard->mAgentTelemetryBar) {
                     selfGuard->mAgentTelemetryBar->updateDependencyPlan(ev.payload);
@@ -2437,7 +2439,11 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
             mTurnFinalImages.clear();
             mTurnFinalFiles.clear();
         }
-        appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, cleanResp.content, finalImgs, finalFiles);
+        QString shownText = cleanResp.content;
+        if (isFinalAnswer && !cleanResp.incompleteReason.isEmpty()) {
+            shownText += QStringLiteral("\n\n") + AiLlmClient::incompleteAnswerNote(cleanResp.incompleteReason);
+        }
+        appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, shownText, finalImgs, finalFiles);
         appendedAnyEntry = true;
         if (!finalFiles.isEmpty()) {
             notifySessionFilesChanged();
@@ -2475,6 +2481,10 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
             false,
             &deliveryReason);
         mLastDeliveryReason = deliveryReason;
+        if (!cleanResp.incompleteReason.isEmpty() && !cleanResp.content.trimmed().isEmpty()) {
+            mLastDeliveryStatus = AiRunDeliveryStatus::PartialResult;
+            mLastDeliveryReason = QStringLiteral("incomplete_answer:") + cleanResp.incompleteReason;
+        }
         finalizeTurnDeliveryFeedback(/*emptyAnswerWithoutLedger=*/cleanResp.content.trimmed().isEmpty(),
                                      /*runnerActive=*/false);
         setBusy(false);
@@ -4159,7 +4169,9 @@ void AiChatSessionPane::onSemanticCompactionFinished(const AiLlmResponse &respon
     bool usedLlmSummary = false;
     const QString compactContent = mCompactRequestMasked ? mDlpVault.unmaskText(response.content) : response.content;
     mCompactRequestMasked = false;
-    if (response.ok && response.toolCalls.isEmpty() && compactContent.trimmed().size() >= 80 &&
+    // A summary cut in the middle would silently replace the lost part of the history.
+    if (response.ok && response.incompleteReason.isEmpty() &&
+        response.toolCalls.isEmpty() && compactContent.trimmed().size() >= 80 &&
         !AiContextCompactor::looksLikeLeakedReasoning(compactContent)) {
         mMessages = AiContextCompactor::applySemanticSummary(mMessages, splitIdx, compactContent);
         compactedOk = true;
@@ -4305,7 +4317,8 @@ void AiChatSessionPane::updateIdleStatusLabel()
             .arg(mSessionPromptTokens)
             .arg(mSessionCachedTokens)
             .arg(mSessionCompletionTokens)
-            .arg(mHasCostInfo ? tr("\n• Стоимость: $%1").arg(mSessionCostUsd, 0, 'f', 4) : QString()));
+            .arg(mHasCostInfo ? tr("\n• Стоимость: $%1").arg(mSessionCostUsd, 0, 'f', 4) : QString()) +
+        QStringLiteral("\n\n") + AiLlmClient::capabilitySummary(profile));
 }
 
 void AiChatSessionPane::setBusy(bool busy)
@@ -4509,7 +4522,7 @@ void AiChatSessionPane::onBgKnowledgeFinished(const AiLlmResponse &response)
     mBgKbProjectId = 0;
     mBgKbRequestMasked = false;
 
-    if (!response.ok || pid <= 0 || !mService) {
+    if (!response.ok || !response.incompleteReason.isEmpty() || pid <= 0 || !mService) {
         return; // Silent background helper: never interrupt or show red errors in the chat
     }
 
@@ -4626,7 +4639,7 @@ QJsonObject AiChatSessionPane::runProjectTeamSession(const QString &userGoal, co
     req.totalBudget.maxToolCalls = 48;
     req.perSpecialistBudget.maxModelRequests = 4;
     req.perSpecialistBudget.maxToolCalls = 8;
-    req.perSpecialistContextWindowTokens = qMax(16384, profile.contextWindowTokens > 0 ? profile.contextWindowTokens : 32768);
+    req.perSpecialistContextWindowTokens = AiLlmClient::effectiveContextWindow(profile);
     req.cancelToken = mActiveProjectTeamCancelFlag;
 
     std::shared_ptr<IAiModelTransport> tx = mCustomCoreTransport

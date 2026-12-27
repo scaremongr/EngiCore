@@ -666,7 +666,7 @@ void tst_AuditModels::cutStreamWithoutFinishIsNotCompleteAnswer()
     QFETCH(QByteArray, tail);
     Server s([&](int, const QJsonObject &) { return sse(ev(chunk({{"content", "Площадь помещения 12"}})) + tail); });
     const AiLlmResponse r = chat(prof(AiProviderType::LmStudioOrVllm, s.url(), "m"), {user("q")}, {}, true);
-    QVERIFY2(!r.ok || r.truncatedByMaxTokens, qPrintable("accepted as complete: " + r.content));
+    QVERIFY2(!r.ok || r.truncatedByMaxTokens || !r.incompleteReason.isEmpty(), qPrintable("accepted as complete: " + r.content));
 }
 
 // OpenAI: finish_reason `content_filter` "if content was omitted"; `length` = cut. Anthropic: model_context_window_exceeded
