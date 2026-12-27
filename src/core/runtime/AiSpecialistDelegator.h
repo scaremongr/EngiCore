@@ -49,6 +49,10 @@ struct AICORE_EXPORT AiSpecialistTaskRequest {
     AiToolExecutionContext parentAccessContext;
     AiWorkspaceOverlay *workspaceOverlay = nullptr;
     int maxStepsOverride = 0;
+    /// The parent's interceptor (plan staging, confirmation, undo journal) also applies to the sub-agent.
+    AiAgentRunnerDeps::ToolInterceptFn toolInterceptor;
+    bool toolInterceptorOnlyForWrites = false;
+    std::function<void(const QString &, const QJsonObject &, const QJsonObject &)> toolObserver;
 };
 
 /// Structured proposal / artifact report returned to the lead coordinator (AG11 / ORCH02 / W3-06).

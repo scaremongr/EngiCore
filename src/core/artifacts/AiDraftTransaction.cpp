@@ -6,6 +6,7 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -941,6 +942,8 @@ void AiTurnFileRollbackJournal::clear()
     mSessionBackupDir.clear();
     mSnapshots.clear();
     mIndexByKey.clear();
+    mKnownEntries.clear();
+    mTurnStartUtcMs = 0;
     mBackupSeq = 0;
 }
 
@@ -952,6 +955,7 @@ bool AiTurnFileRollbackJournal::beginTurn(const QString &journalBaseDir)
         : journalBaseDir.trimmed();
     mSessionBackupDir = QDir(root).filePath(
         QStringLiteral("turn_%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(12)));
+    mTurnStartUtcMs = QDateTime::currentMSecsSinceEpoch();
     return QDir().mkpath(mSessionBackupDir);
 }
 
@@ -1012,13 +1016,83 @@ void AiTurnFileRollbackJournal::recordTouchedPath(const QString &filePath, const
     const QString absPath = QDir::cleanPath(QFileInfo(filePath.trimmed()).absoluteFilePath());
     const QFileInfo fi(absPath);
     if (!fi.exists() || !fi.isFile()) return;
-    // Was not snapshotted before write -> newly created file during this turn
+    const Origin origin = originOf(absPath);
+    if (origin == Origin::Unchanged) return;
     AiTurnFileSnapshot snap;
     snap.targetPath = absPath;
-    snap.existedBefore = false;
+    snap.existedBefore = origin != Origin::New;
+    snap.unannounced = snap.existedBefore;
     snap.toolName = toolName;
     mIndexByKey.insert(key, mSnapshots.size());
     mSnapshots.append(snap);
+}
+
+QString AiTurnFileRollbackJournal::signatureOfFile(const QFileInfo &fi)
+{
+    return QStringLiteral("%1:%2").arg(fi.size()).arg(fi.lastModified().toMSecsSinceEpoch());
+}
+
+void AiTurnFileRollbackJournal::rememberExistingEntries(const QString &dirPath)
+{
+    const QString dirKey = normalizeKey(dirPath);
+    if (dirKey.isEmpty()) return;
+    QHash<QString, QString> &known = mKnownEntries[dirKey];
+    const QFileInfoList entries =
+        QDir(dirPath).entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+    for (const QFileInfo &fi : entries) {
+        const QString key = normalizeKey(fi.absoluteFilePath());
+        // The first sight wins; files this turn created are already in the journal.
+        if (!known.contains(key) && !mIndexByKey.contains(key)) known.insert(key, signatureOfFile(fi));
+    }
+}
+
+void AiTurnFileRollbackJournal::snapshotDirectoryBeforeWrite(const QString &dirPath, const QString &toolName)
+{
+    constexpr int kMaxFiles = 200;
+    constexpr qint64 kMaxBytes = 100LL * 1024 * 1024;
+    rememberExistingEntries(dirPath);
+    QFileInfoList files;
+    qint64 bytes = 0;
+    bool small = true;
+    QDirIterator it(dirPath, QDir::Files | QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot | QDir::NoSymLinks,
+                    QDirIterator::Subdirectories);
+    int visited = 0;
+    while (it.hasNext() && ++visited <= 5000) {
+        const QFileInfo fi = it.nextFileInfo();
+        if (fi.isDir()) {
+            rememberExistingEntries(fi.absoluteFilePath());
+            continue;
+        }
+        bytes += fi.size();
+        small = small && files.size() < kMaxFiles && bytes <= kMaxBytes;
+        if (small) files.append(fi);
+    }
+    if (!small) return;
+    for (const QFileInfo &fi : files) snapshotBeforeWrite(fi.absoluteFilePath(), toolName);
+}
+
+AiTurnFileRollbackJournal::Origin AiTurnFileRollbackJournal::originOf(const QString &absPath) const
+{
+    const QFileInfo fi(absPath);
+    QString child = normalizeKey(absPath);
+    QString dir = fi.absolutePath();
+    while (true) {
+        const auto known = mKnownEntries.constFind(normalizeKey(dir));
+        if (known != mKnownEntries.constEnd()) {
+            const auto entry = known->constFind(child);
+            if (entry == known->constEnd()) return Origin::New; // the file or its folder was not there
+            if (child == normalizeKey(absPath)) {
+                return entry.value() == signatureOfFile(fi) ? Origin::Unchanged : Origin::Existing;
+            }
+            break; // an existing subfolder nobody looked into
+        }
+        const QString parent = QFileInfo(dir).absolutePath();
+        if (parent == dir) break;
+        child = normalizeKey(dir);
+        dir = parent;
+    }
+    // Two seconds cover the clock step of network drives.
+    return fi.lastModified().toMSecsSinceEpoch() < mTurnStartUtcMs - 2000 ? Origin::Unchanged : Origin::Existing;
 }
 
 bool AiTurnFileRollbackJournal::hasRollbackableChanges() const
@@ -1034,7 +1108,7 @@ int AiTurnFileRollbackJournal::changedFileCount() const
         if (!s.existedBefore) {
             if (fi.exists() && fi.isFile()) ++count;
         } else {
-            if (!fi.exists()) {
+            if (!fi.exists() || s.unannounced) {
                 ++count;
             } else {
                 const QString curSha = sha256HexOfFile(s.targetPath);
@@ -1055,7 +1129,7 @@ QStringList AiTurnFileRollbackJournal::touchedPaths() const
         if (!s.existedBefore) {
             if (fi.exists() && fi.isFile()) out.append(s.targetPath);
         } else {
-            if (!fi.exists() || (!s.beforeSha256.isEmpty() && sha256HexOfFile(s.targetPath) != s.beforeSha256)) {
+            if (!fi.exists() || s.unannounced || (!s.beforeSha256.isEmpty() && sha256HexOfFile(s.targetPath) != s.beforeSha256)) {
                 out.append(s.targetPath);
             }
         }

@@ -7,6 +7,7 @@
 #include "contracts/AiCoreContracts.h"
 #include "runtime/AiRunContext.h"
 
+#include <QFileInfo>
 #include <QHash>
 #include <QJsonObject>
 #include <QList>
@@ -186,6 +187,8 @@ struct AICORE_EXPORT AiTurnFileSnapshot {
     QString backupPath;
     QString beforeSha256;
     QString toolName;
+    /// Written by a tool that had not announced the path; the previous content could not be saved.
+    bool unannounced = false;
 };
 
 class AICORE_EXPORT AiTurnFileRollbackJournal
@@ -201,7 +204,16 @@ public:
     /// Idempotent per canonical path within a turn (always keeps the pre-turn state).
     void snapshotBeforeWrite(const QString &filePath, const QString &toolName);
 
-    /// Records any output/created path produced by a write tool after execution.
+    /// Prepares undo for a folder a tool is about to write into. Files of a small folder are backed up;
+    /// for a large one only the list of existing entries is kept.
+    void snapshotDirectoryBeforeWrite(const QString &dirPath, const QString &toolName);
+
+    /// Remembers what `dirPath` contains now, so that a file reported by a tool later can be told apart
+    /// from one that existed before the turn.
+    void rememberExistingEntries(const QString &dirPath);
+
+    /// Records any output/created path produced by a write tool after execution. Only files known to be
+    /// new are deleted by rollback; anything else is reported as not restorable.
     void recordTouchedPath(const QString &filePath, const QString &toolName);
 
     /// True if at least one file was created or its on-disk bytes actually changed.
@@ -218,8 +230,15 @@ public:
 private:
     static QString normalizeKey(const QString &path);
     static QString sha256HexOfFile(const QString &path);
+    /// Size and modification time of a file, empty when it does not exist.
+    static QString signatureOfFile(const QFileInfo &fi);
+    enum class Origin { New, Unchanged, Existing };
+    Origin originOf(const QString &absPath) const;
 
     QString mSessionBackupDir;
+    qint64 mTurnStartUtcMs = 0;
+    /// Folder key -> (entry key -> signature) as seen before the first write into it.
+    QHash<QString, QHash<QString, QString>> mKnownEntries;
     QList<AiTurnFileSnapshot> mSnapshots;
     QHash<QString, int> mIndexByKey;
     int mBackupSeq = 0;

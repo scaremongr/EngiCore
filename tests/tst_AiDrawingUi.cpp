@@ -12,6 +12,8 @@
 #include "AiHostBridge.h"
 #include "AiIfc3dViewerWidget.h"
 #include "AiKnowledgeBrowserWidget.h"
+#include <QMessageBox>
+#include <QPushButton>
 #include <QScopeGuard>
 #include <QTextBlock>
 #include "AiLlmClient.h"
@@ -3658,9 +3660,15 @@ exit 0
         {QStringLiteral("lisp_content"), lispContent},
         {QStringLiteral("output_path"), QStringLiteral("staged/script_result.pdf")},
         {QStringLiteral("collect_files"), QJsonArray{QStringLiteral("*.las")}},
-        {QStringLiteral("timeout_sec"), 30},
-        {QStringLiteral("autocad_console_path"), mockAcadExe}
+        {QStringLiteral("timeout_sec"), 30}
     };
+    qputenv("AUTOCAD_CORE_CONSOLE", mockAcadExe.toLocal8Bit());
+    const auto restoreConsoleEnv = qScopeGuard([]() { qunsetenv("AUTOCAD_CORE_CONSOLE"); });
+    QTimer approve; // the user confirms the script
+    connect(&approve, &QTimer::timeout, this, []() {
+        if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) box->button(QMessageBox::Yes)->click();
+    });
+    approve.start(10);
     const QJsonObject runRes = pane.handleToolInPlanMode(runTc, planCtx);
     QVERIFY2(runRes.value(QStringLiteral("ok")).toBool(false),
              qPrintable(QString::fromUtf8(QJsonDocument(runRes).toJson(QJsonDocument::Compact))));

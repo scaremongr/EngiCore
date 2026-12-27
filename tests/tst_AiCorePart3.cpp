@@ -5939,6 +5939,8 @@ exit 0
         const QString mockExe = mockSh;
 #endif
 
+        qputenv("AUTOCAD_CORE_CONSOLE", mockExe.toLocal8Bit());
+        const auto restoreConsoleEnv = qScopeGuard([]() { qunsetenv("AUTOCAD_CORE_CONSOLE"); });
         AiAgentService svc;
         AiToolExecutionContext ctx = AiToolExecutionContext::makeTrustedProgrammatic(QStringLiteral("interactive_chat"));
         ctx.mode = AiToolAccessMode::InteractiveAutonomous;
@@ -5952,8 +5954,7 @@ exit 0
             QJsonObject{
                 {QStringLiteral("file_path"), QDir::toNativeSeparators(dwgPath)},
                 {QStringLiteral("script_content"), QStringLiteral("; MODE=UTF16\n(princ)\n")},
-                {QStringLiteral("timeout_sec"), 15},
-                {QStringLiteral("autocad_console_path"), mockExe}
+                {QStringLiteral("timeout_sec"), 15}
             },
             ctx);
         QVERIFY2(okRes.value(QStringLiteral("ok")).toBool(), qPrintable(QString::fromUtf8(QJsonDocument(okRes).toJson(QJsonDocument::Compact))));
@@ -5969,8 +5970,7 @@ exit 0
                 {QStringLiteral("file_path"), QDir::toNativeSeparators(dwgPath)},
                 {QStringLiteral("script_content"), QStringLiteral("; MODE=HANG\n")},
                 {QStringLiteral("timeout_sec"), 20},
-                {QStringLiteral("idle_timeout_sec"), 1},
-                {QStringLiteral("autocad_console_path"), mockExe}
+                {QStringLiteral("idle_timeout_sec"), 1}
             },
             ctx);
         QVERIFY(!hangRes.value(QStringLiteral("ok")).toBool());

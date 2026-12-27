@@ -5965,6 +5965,12 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
     }
 
     const QString overridePath = args.value(QStringLiteral("autocad_console_path")).toString().trimmed();
+    if (interactive && !overridePath.isEmpty() &&
+        QFileInfo(overridePath).fileName().compare(QLatin1String("accoreconsole.exe"), Qt::CaseInsensitive) != 0) {
+        return fail(QStringLiteral("autocad_console_not_allowed"),
+                    QStringLiteral("autocad_console_path может указывать только на accoreconsole.exe. Другую программу "
+                                   "задаёт администратор переменной среды AUTOCAD_CORE_CONSOLE."));
+    }
     const QString acExe = findAcCoreConsole(overridePath);
     if (acExe.isEmpty()) {
         return failWithHint(QStringLiteral("autocad_console_unavailable: accoreconsole.exe не найден на этом ПК (или путь autocad_console_path не существует)."), QJsonObject{});
