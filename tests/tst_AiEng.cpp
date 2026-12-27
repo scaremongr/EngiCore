@@ -68,6 +68,9 @@ private slots:
     void testIfcPolygonalFaceSetAndCompactMechanicalSlicing();
     void testBuildCad3dParametricAndScriptAdapters();
     void testW312EngineeringSolverLinearRootUnitsAndSandbox();
+    void testNotebookStrictness_data();
+    void testNotebookStrictness();
+    void testNotebookRecursionAndLimits();
     void testW313NormativeCalcsAndEngineeringToolWiring();
     void testW317Native3dCsgHlrSlabOpeningsAndHipRoof();
     void testS301AutoZoomIssuesOnA1Sheet();
@@ -4907,6 +4910,142 @@ void tst_AiEng::testS306Mechanical2dSectionHatchCenterlinesAndZeroCollisions()
              qPrintable(QStringLiteral("S3-06 expected quality score >= 88, got %1 (quality=%2)")
                             .arg(score)
                             .arg(QString::fromUtf8(QJsonDocument(qScore).toJson(QJsonDocument::Compact)).left(1200))));
+}
+
+// Expected values are elementary algebra or definitions.
+void tst_AiEng::testNotebookStrictness_data()
+{
+    QTest::addColumn<QString>("script");
+    QTest::addColumn<bool>("accepted");
+    QTest::addColumn<double>("value");
+    QTest::addColumn<QString>("unit");
+    const auto ok = [](const char *s, double v, const char *u = "") { QTest::newRow(s) << QString::fromUtf8(s) << true << v << QString::fromUtf8(u); };
+    const auto refused = [](const char *s) { QTest::newRow(s) << QString::fromUtf8(s) << false << 0.0 << QString(); };
+
+    // Statements, continuation lines, digit grouping.
+    ok("output('x', (1 +\n 2) * 3)", 9);
+    ok("a = 10\nb = a\n    - 4\n    * 2\noutput('x', b)", 2);
+    ok("if (1 < 2) { y = 1 } else { y = 2 }\noutput('x', y)", 1);
+    ok("output('x', 1_250_000 / 1_000)", 1250);
+    ok("output('x', 1_500_mm, 'm')", 1.5, "m");
+    refused("x = 5 mm");
+    refused("x = 1_50");
+    refused("x = 12_5");
+    refused("y = 5; x = 2 y");
+
+    // Rounding works in the displayed unit and is refused when there is none.
+    ok("output('x', ceil(1234.4_mm))", 1235, "mm");
+    ok("output('x', ceil(5_m / 4, 'mm'))", 1250, "mm");
+    ok("output('x', floor(0.3_m / 0.1_m))", 3);
+    ok("output('x', ceil(0.3_m / 0.1_m))", 3);
+    ok("output('x', round(1234, -2))", 1200);
+    ok("output('x', round(12.345_kN, 1))", 12.3, "kN");
+    refused("a = 2_m * 3_m\noutput('x', ceil(a))");
+
+    // The unit of the operands is kept.
+    ok("output('x', 2_kN + 500_N)", 2.5, "kN");
+    ok("output('x', max([3_kN, 5_kN]))", 5, "kN");
+    ok("output('x', 5_pct * 200_kN)", 10, "kN");
+    ok("output('x', 5_pct * 200)", 10);
+
+    // Temperatures: a reading and a difference are different things.
+    ok("output('x', kelvin(20_degC))", 293.15, "K");
+    ok("output('x', celsius(300_K))", 26.85, "degC");
+    ok("output('x', 60_degC - 40_degC)", 20, "K");
+    ok("output('x', (60_degC + 40_degC) / 2)", 50, "degC");
+    ok("output('x', 20_degC + 5_K)", 25, "degC");
+    refused("output('x', to(293.15_K, 'degC'))");
+    refused("output('x', 300_K - 20_degC)");
+    refused("output('x', max(300_K, 20_degC))");
+    refused("assert(300_K > 20_degC)");
+
+    // Matrices keep dimensions: F = K u, det of [N/m] 2x2 is N^2/m^2, torque = F * L.
+    ok("u = solve_linear([[2_kN/1_mm, 0], [0, 4_kN/1_mm]], [6_kN, 2_kN])\noutput('x', u[0], 'mm')", 3, "mm");
+    // Cantilever tip: L = 2 m, EI = 1 (N m2), F = 3 N -> v = F L^3 / (3 EI) = 8 m. Mixed translation and rotation rows.
+    ok("EI = 1_N*1_m2; L = 2_m\nK = [[12*EI/L^3, -6*EI/L^2], [-6*EI/L^2, 4*EI/L]]\nu = solve_linear(K, [3_N, 0])\noutput('x', u[0], 'm')", 8, "m");
+    ok("output('x', det([[2_m, 0], [0, 3_m]]), 'm2')", 6, "m2");
+    ok("p = [[2_kN, 1_kN]] * [3_m, 4_m]\noutput('x', p[0], 'kN*m')", 10, "kN*m");
+    ok("output('x', transpose([[1_m, 2_m]])[1][0], 'm')", 2, "m");
+    refused("x = norm([3_mm, 4_kN])");
+    refused("x = dot([1_mm, 2], [3, 4])");
+    refused("x = solve_linear([[1_m, 1_kg], [1_m, 1_s]], [1_m, 1_m])");
+    // A tiny but regular matrix is solved, det(diag(1e-9)^2) is not zero.
+    ok("output('x', solve_linear([[1e-15]], [2e-15])[0])", 2);
+    ok("output('x', det([[1e-9, 0], [0, 1e-9]]) * 1e18)", 1);
+    ok("output('x', det([[1, 2], [2, 4]]))", 0);
+
+    // Roots.
+    ok("output('x', solve_root(fn(x) => x^2, 0, 1))", 0);
+    ok("output('x', solve_root(fn(x) => x - 1000000, 0, 2e6))", 1e6);
+    ok("output('x', solve_root(fn(x) => 1e-200 * (x - 3), 0, 10))", 3);
+    ok("output('x', solve_root(fn(x) => (x - 0.1) * 3, 0.1, 1))", 0.1);
+    refused("fn f(x) { if (x < 0.3) { return -1 } return 1 }\noutput('x', solve_root(f, 0, 1))");
+    refused("output('x', solve_root(fn(x) => (x - 1)^2 + 0.001, 0, 3))");
+
+    // Comparisons.
+    ok("output('x', 0)\nassert([1, [2, 3]] == [1, [2, 3]])", 0);
+    ok("output('x', 0)\nassert(0.1 + 0.2 == 0.3)\nassert(10_kN - 4_kN == 6_kN)\nassert(1_mm4 != 2_mm4)", 0);
+    refused("assert(5 == '5')");
+
+    ok("output('x', log(8, 2))", 3);
+    refused("output('x', log(100))");
+    refused("output('x', (-8) ^ (1/3))");
+    refused("x = 1e200\nx *= 1e200");
+    refused("a = [1, 2]\na[0.5] = 3");
+    refused("output('x', clamp(5, 10, 1))");
+}
+void tst_AiEng::testNotebookStrictness()
+{
+    QFETCH(QString, script);
+    QFETCH(bool, accepted);
+    QFETCH(double, value);
+    QFETCH(QString, unit);
+    const QJsonObject rep = AiEngineeringSolver::evaluateScript(script);
+    QVERIFY2(rep.value(QStringLiteral("ok")).toBool() == accepted, qPrintable(QString::fromUtf8(QJsonDocument(rep).toJson())));
+    if (!accepted) {
+        QVERIFY(!rep.value(QStringLiteral("error")).toString().isEmpty());
+        return;
+    }
+    QVERIFY(rep.value(QStringLiteral("all_assertions_passed")).toBool());
+    const QJsonObject x = rep.value(QStringLiteral("results")).toObject().value(QStringLiteral("x")).toObject();
+    QVERIFY2(std::abs(x.value(QStringLiteral("value")).toDouble() - value) <= 1e-9 * std::max(1.0, std::abs(value)),
+             qPrintable(QString::number(x.value(QStringLiteral("value")).toDouble(), 'g', 15)));
+    QCOMPARE(x.value(QStringLiteral("unit")).toString(), unit);
+}
+
+void tst_AiEng::testNotebookRecursionAndLimits()
+{
+    const auto run = [](const QString &script, const QJsonObject &inputs = {}) { return AiEngineeringSolver::evaluateScript(script, inputs); };
+    // 40! / 39! = 40
+    const QString factorial = QStringLiteral("fn f(n) { if (n <= 1) { return 1 } return n * f(n - 1) }\noutput('x', f(40) / f(39))");
+    QVERIFY(std::abs(run(factorial).value(QStringLiteral("results")).toObject().value(QStringLiteral("x")).toObject()
+                         .value(QStringLiteral("value")).toDouble() - 40.0) < 1e-9);
+    // 1500 terms are summed; growth by self-copy is stopped.
+    const QJsonObject longSum = run(QStringLiteral("output('x', 0") + QStringLiteral("+1").repeated(1500) + QLatin1Char(')'));
+    QCOMPARE(longSum.value(QStringLiteral("results")).toObject().value(QStringLiteral("x")).toObject().value(QStringLiteral("value")).toDouble(), 1500.0);
+    QVERIFY(!run(QStringLiteral("a = [1]\nfor (i = 0; i < 40; i += 1) { a = [a, a] }")).value(QStringLiteral("ok")).toBool());
+    QVERIFY(!run(QStringLiteral("s = 'ab'\nfor (i = 0; i < 40; i += 1) { s = s + s }")).value(QStringLiteral("ok")).toBool());
+    // An index expression may change the array it indexes.
+    const QJsonObject self = run(QStringLiteral("a = [0, 0, 0]\na[push(a, 7) - 1] = 5\noutput('x', a)"));
+    QCOMPARE(self.value(QStringLiteral("results")).toObject().value(QStringLiteral("x")).toArray(), (QJsonArray{0, 0, 0, 5}));
+
+    // Lists are printed in one unit, and the unit is named.
+    const QJsonObject list = run(QStringLiteral("output('x', [100_mm, 0.2_m, 0])"));
+    QCOMPARE(list.value(QStringLiteral("results")).toObject().value(QStringLiteral("x")).toArray(), (QJsonArray{100, 200, 0}));
+    QCOMPARE(list.value(QStringLiteral("result_units")).toObject().value(QStringLiteral("x")).toString(), QStringLiteral("mm"));
+    QVERIFY(list.value(QStringLiteral("markdown_report")).toString().contains(QStringLiteral("[100,200,0] mm")));
+
+    // Numeric text is read as a number and reported; unreadable values stop the calculation.
+    const QJsonObject text = run(QStringLiteral("output('x', d + 1_kN)"), {{QStringLiteral("d"), QStringLiteral("12,5 kN")}});
+    QCOMPARE(text.value(QStringLiteral("results")).toObject().value(QStringLiteral("x")).toObject().value(QStringLiteral("value")).toDouble(), 13.5);
+    QCOMPARE(text.value(QStringLiteral("warnings")).toArray().size(), 1);
+    QVERIFY(!run(QStringLiteral("x = d"), {{QStringLiteral("d"), QStringLiteral("1,250")}}).value(QStringLiteral("ok")).toBool());
+    QVERIFY(!run(QStringLiteral("x = d"), {{QStringLiteral("d"), QJsonObject{{QStringLiteral("value"), QStringLiteral("n/a")}, {QStringLiteral("unit"), QStringLiteral("mm")}}}})
+                 .value(QStringLiteral("ok")).toBool());
+    QVERIFY(!AiEngineeringSolver::execute({{QStringLiteral("script"), QStringLiteral("x = 1")}, {QStringLiteral("inputs"), QStringLiteral("d=5")}})
+                 .value(QStringLiteral("ok")).toBool());
+    // °C in a product is a difference: say so.
+    QCOMPARE(run(QStringLiteral("output('x', 12e-6/1_K * 10_m * 50_degC, 'mm')")).value(QStringLiteral("warnings")).toArray().size(), 1);
 }
 
 QTEST_MAIN(tst_AiEng)
