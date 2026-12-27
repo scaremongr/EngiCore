@@ -1095,12 +1095,28 @@ QString AiAgentRunner::unfinishedWorkNote(const QString &answer) const
     }
 
     // No tool wrote anything, but the request names a file to be created or the answer says that one is ready.
-    if (wroteFile || answer.trimmed().endsWith(QLatin1Char('?'))) return QString();
+    // When something was written, only a file that the answer itself calls ready is looked for.
+    if (answer.trimmed().endsWith(QLatin1Char('?'))) return QString();
     static const QRegularExpression kFile(QStringLiteral(
-        R"(([^\s"'`«»<>|*?()\[\],;]+\.(?:docx?|xlsx?|pdf|dwg|dxf|ifc|stp|step|stl|md|txt|csv|json|xml|html|png|bcfzip))(?![\w.]))"),
+        R"(([^\s"'`«»<>|*?()\[\],;]+\.(?:docx?|xlsx?|pdf|dwg|dxf|ifc|stp|step|stl|md|txt|csv|json|xml|html|png|bcfzip))(?![\w]|\.\w))"),
         QRegularExpression::CaseInsensitiveOption);
-    QString text = userRequest();
-    if (AiLlmClient::looksLikeSuccessClaim(answer)) text += QLatin1Char('\n') + answer;
+    QString text;
+    if (wroteFile) {
+        static const QRegularExpression kSentence(QStringLiteral(R"((?<=[.!?…])\s+|\n+)"));
+        static const QRegularExpression kReady(
+            QStringLiteral(R"(\b(готов[аоы]?|создан[аоы]?|сохран[её]н[аоы]?|сформирован[аоы]?|записан[аоы]?|выгружен[аоы]?|подготовлен[аоы]?|экспортирован[аоы]?|saved|created|written|exported|generated|ready|done)\b)"),
+            QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+        static const QRegularExpression kNotReady(
+            QStringLiteral(R"(\b(не|нет|без|ещё|можно|могу|может|будет|будут|если|чтобы|нужно|раньше|ранее|not|no|if|can|could|would|will|earlier)\b)"),
+            QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+        for (const QString &sentence : answer.split(kSentence, Qt::SkipEmptyParts)) {
+            if (sentence.contains(kReady) && !sentence.contains(kNotReady)) text += sentence + QLatin1Char('\n');
+        }
+        if (text.isEmpty()) return QString();
+    } else {
+        text = userRequest();
+        if (AiLlmClient::looksLikeSuccessClaim(answer)) text += QLatin1Char('\n') + answer;
+    }
     // A document of the host system has a name and no file on this disk: it stands in the attached context or in a tool result.
     QString known = mConfig.userRequestText.isEmpty() ? QString() : QString(mTurnPrompt).remove(mConfig.userRequestText);
     for (const QJsonValue &v : mMessages) {
@@ -1110,6 +1126,15 @@ QString AiAgentRunner::unfinishedWorkNote(const QString &answer) const
         static const QRegularExpression kFailed(QStringLiteral(R"("ok"\s*:\s*false)"));
         if (!content.left(4000).contains(kFailed)) known += QLatin1Char('\n') + content;
     }
+    QStringList writtenTo; // folders of the files written in this turn
+    if (wroteFile) { // a draft that waits for approval is not on the disk yet
+        for (const AiAgentToolExecutionRecord &r : mToolTrace) {
+            if (!r.ok) continue;
+            known += QLatin1Char('\n') + QString::fromUtf8(QJsonDocument(r.normalizedArgs).toJson(QJsonDocument::Compact));
+            const QString out = r.normalizedArgs.value(QStringLiteral("output_path")).toString();
+            if (QDir::isAbsolutePath(out)) writtenTo << QFileInfo(out).absolutePath();
+        }
+    }
     QStringList missing, relative;
     for (auto it = kFile.globalMatch(text); it.hasNext();) {
         const QString path = QDir::fromNativeSeparators(it.next().captured(1));
@@ -1117,10 +1142,12 @@ QString AiAgentRunner::unfinishedWorkNote(const QString &answer) const
         const QString name = QFileInfo(path).fileName();
         if (QDir::isRelativePath(path)) {
             if (!known.contains(name, Qt::CaseInsensitive)) relative << name;
-        } else if (!QFileInfo::exists(path) && !missing.contains(name, Qt::CaseInsensitive)) missing << name;
+        } else if (!QFileInfo::exists(path) && !(wroteFile && known.contains(name, Qt::CaseInsensitive)) && !missing.contains(name, Qt::CaseInsensitive)) missing << name;
     }
     const AiFileBoundaryContext &limits = mRunCtx.accessContext.fileBoundary;
-    if (!relative.isEmpty() && !limits.allowedWriteRoots.isEmpty()) {
+    // In the plan mode nothing may be written yet, so only the folders for reading are known.
+    // A chat without a folder is judged by the folders where it has just written.
+    if (!relative.isEmpty() && (!limits.allowedWriteRoots.isEmpty() || (wroteFile && !(limits.allowedReadRoots + writtenTo).isEmpty()))) {
         QSet<QString> onDisk;
         QElapsedTimer clock; // a project folder on a server can be huge, and the chat waits
         clock.start();
@@ -1133,11 +1160,21 @@ QString AiAgentRunner::unfinishedWorkNote(const QString &answer) const
             });
             if (!allSeen) break;
         }
+        for (const QString &dir : std::as_const(writtenTo)) { // these folders only, they can be anywhere
+            for (const QString &name : std::as_const(relative)) {
+                if (QFileInfo::exists(QDir(dir).filePath(name))) onDisk.insert(name.toLower());
+            }
+        }
         for (const QString &name : std::as_const(relative)) {
             if (allSeen && !onDisk.contains(name.toLower()) && !missing.contains(name, Qt::CaseInsensitive)) missing << name;
         }
     }
     if (missing.isEmpty()) return QString();
+    if (wroteFile) {
+        return AiLlmClient::localized(QStringLiteral("⚠ В ответе названы готовыми файлы, которых нет: %1. Они не создавались."),
+                                      QStringLiteral("⚠ The answer calls these files ready, but they do not exist: %1. They were not created."))
+            .arg(missing.mid(0, 10).join(QStringLiteral(", ")));
+    }
     return AiLlmClient::localized(QStringLiteral("⚠ Файлы в этом ответе не создавались. Не найдено в рабочей папке: %1."),
                                   QStringLiteral("⚠ No file was created in this answer. Not found in the working folder: %1."))
         .arg(missing.mid(0, 10).join(QStringLiteral(", ")));
@@ -1564,7 +1601,7 @@ void AiAgentRunner::handleModelResponse(const QString &responseId,
             completed.insert(QStringLiteral("finish_reason"), resp.transport.finishReason);
         }
         if (!mUnfinishedNote.isEmpty()) {
-            mDeliveryStatus = mVerificationLedger.hasAnyVerified() ? AiRunDeliveryStatus::PartialResult : AiRunDeliveryStatus::Error;
+            mDeliveryStatus = mVerificationLedger.hasAnyVerified() || hasStagedPlan() ? AiRunDeliveryStatus::PartialResult : AiRunDeliveryStatus::Error;
             mLastDeliveryReason = QStringLiteral("unfinished_work");
             mDecisions.append(mLastDeliveryReason);
             completed.insert(QStringLiteral("incomplete"), true);

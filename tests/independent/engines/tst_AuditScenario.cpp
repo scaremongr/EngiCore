@@ -507,6 +507,8 @@ private slots:
     void tokensOfAllRequestsAreCounted();
     void missingFileNoteIsNotAFalseAlarm_data();
     void missingFileNoteIsNotAFalseAlarm();
+    void promisedSecondFileIsNamed_data();
+    void promisedSecondFileIsNamed();
     void undoCanBeRepeated();
     void savedSessionIsResumedWithoutLosingTheTask();
     void longChatKeepsTaskAndPathsInSmallWindow();
@@ -736,7 +738,63 @@ void tst_AuditScenario::missingFileNoteIsNotAFalseAlarm_data()
     QTest::addColumn<bool>("note");
     QTest::newRow("host document found by a tool") << "What is on AR-1.dwg?" << "" << "{\"title\": \"AR-1.dwg\", \"plot_id\": 7}" << false;
     QTest::newRow("host document attached") << "What is on AR-1.dwg?" << "[Attached: AR-1.dwg, plot_id 7]\n" << "{\"plot_id\": 7}" << false;
+    QTest::newRow("file that nobody made, end of the sentence") << "Write the result to Report.xlsx." << "" << "{\"plot_id\": 7}" << true;
     QTest::newRow("file that nobody made") << "Write the result to Report.xlsx" << "" << "{\"plot_id\": 7}" << true;
+}
+/// One file is written, the answer speaks about others.
+void tst_AuditScenario::promisedSecondFileIsNamed_data()
+{
+    QTest::addColumn<QString>("answer");
+    QTest::addColumn<QString>("named"); // empty: no note
+    QTest::newRow("both called ready") << QStringLiteral("Готово, ведомость сохранена в bom.xlsx, а отчёт в report.docx.") << "report.docx";
+    QTest::newRow("english") << "The table is saved to bom.xlsx. The report was written to report.docx." << "report.docx";
+    QTest::newRow("only the real one") << QStringLiteral("Готово, ведомость сохранена в bom.xlsx.") << "";
+    QTest::newRow("an offer") << QStringLiteral("Ведомость сохранена в bom.xlsx. Отчёт можно сохранить в report.docx.") << "";
+    QTest::newRow("said plainly") << QStringLiteral("Ведомость сохранена в bom.xlsx. Отчёт report.docx не создан.") << "";
+    QTest::newRow("source on the disk") << QStringLiteral("Готово: по source.dxf создана ведомость bom.xlsx.") << "";
+}
+void tst_AuditScenario::promisedSecondFileIsNamed()
+{
+    QFETCH(QString, answer); QFETCH(QString, named);
+    QTemporaryDir folder;
+    QFile source(folder.filePath("source.dxf"));
+    QVERIFY(source.open(QIODevice::WriteOnly));
+    source.close();
+    AiReplayScenario script;
+    AiRecordedTurn ask, say;
+    ask.response.ok = say.response.ok = true;
+    AiToolCall call;
+    call.id = "c1"; call.name = "build_excel_pro";
+    call.arguments = QJsonObject{{"output_path", folder.filePath("bom.xlsx")}, {"rows", QJsonArray{QJsonValue(QJsonArray{"a", 1})}}};
+    ask.response.toolCalls = {call};
+    ask.response.rawAssistantMessage = QJsonObject{{"role", "assistant"}, {"content", ""}};
+    say.response.content = answer;
+    say.response.rawAssistantMessage = QJsonObject{{"role", "assistant"}, {"content", answer}};
+    script.turns = {ask, say};
+    AiToolExecutionContext access = AiToolExecutionContext::makeTrustedProgrammatic();
+    access.fileBoundary.allowedReadRoots = access.fileBoundary.allowedWriteRoots = QStringList{folder.path()};
+    AiAgentRunnerConfig cfg;
+    cfg.systemPrompt = "s";
+    cfg.userRequestText = "Make a table and a report";
+    cfg.initialActiveGroups = {"excel"};
+    AiAgentRunnerDeps deps;
+    deps.toolService = &mService;
+    deps.transport = std::make_shared<AiRecordedLlmTransport>(script);
+    deps.toolInterceptor = [&](const QString &, const QJsonObject &args, const AiRunContext &) {
+        QFile f(args.value("output_path").toString());
+        AiToolInterceptOutcome o;
+        o.handled = f.open(QIODevice::WriteOnly) && f.write("x") == 1;
+        o.syntheticResult = QJsonObject{{"ok", true}, {"result", QJsonObject{{"output_path", f.fileName()}}}};
+        return o;
+    };
+    const auto runner = std::make_shared<AiAgentRunner>(AiRunContext::create("cli_headless", access), cfg, deps);
+    runner->start(0, cfg.userRequestText);
+    QCOMPARE(runner->state(), AiAgentRunState::Completed);
+    QByteArray trace;
+    for (const auto &r : runner->toolTrace()) trace += r.toolName.toUtf8() + (r.ok ? " ok " : " failed ") + r.error.toUtf8() + "\n";
+    QVERIFY2(QFileInfo::exists(folder.filePath("bom.xlsx")), trace + runner->finalAnswer().toUtf8());
+    if (named.isEmpty()) QVERIFY2(runner->unfinishedNote().isEmpty(), qPrintable(runner->unfinishedNote()));
+    else QVERIFY2(runner->unfinishedNote().contains(named) && !runner->unfinishedNote().contains("bom.xlsx"), qPrintable(runner->finalAnswer()));
 }
 void tst_AuditScenario::missingFileNoteIsNotAFalseAlarm()
 {
@@ -1110,6 +1168,16 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     QCoreApplication::setOrganizationName("EngiCoreAudit");
     QCoreApplication::setApplicationName("Scenario");
+#ifdef Q_OS_WIN
+    // Windows ignores the variables above; the folders of the test mode belong to this check alone.
+    QStandardPaths::setTestModeEnabled(true);
+    for (const auto where : {QStandardPaths::AppDataLocation, QStandardPaths::AppLocalDataLocation}) {
+        const QString d = QStandardPaths::writableLocation(where);
+        QDir(d).removeRecursively();
+        QDir().mkpath(d);
+        qputenv(where == QStandardPaths::AppDataLocation ? "XDG_DATA_HOME" : "XDG_CACHE_HOME", QFile::encodeName(d));
+    }
+#endif
     tst_AuditScenario t;
     return QTest::qExec(&t, argc, argv);
 }

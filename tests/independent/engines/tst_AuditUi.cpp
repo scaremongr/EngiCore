@@ -431,7 +431,7 @@ void tst_AuditUi::initTestCase()
     bool real = false;
     for (const char *f : {"segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "seguisb.ttf", "consola.ttf", "consolab.ttf", "seguiemj.ttf", "seguisym.ttf"})
         real = QFontDatabase::addApplicationFont(QStringLiteral("/mnt/c/Windows/Fonts/") + QLatin1String(f)) >= 0 || real;
-    if (!real) {
+    if (!real && !QFontDatabase::hasFamily("Segoe UI")) {
         QFont::insertSubstitution("Segoe UI", "Liberation Sans");
         QFont::insertSubstitution("Consolas", "Liberation Mono");
     }
@@ -440,7 +440,8 @@ void tst_AuditUi::initTestCase()
     AiStandaloneHostBridge::install();
     const QString home = QString::fromLocal8Bit(qgetenv("AUDIT_REAL_HOME"));
     const QString script = QFINDTESTDATA("scenario_kit.py");
-    for (const QString &py : {home + "/engicore-pdf-env/bin/python", home + "/engicore-audit-tools/venv/bin/python"}) {
+    for (const QString &py : {qEnvironmentVariable("AUDIT_PYTHON_DXF", home + "/engicore-pdf-env/bin/python"),
+                              qEnvironmentVariable("AUDIT_PYTHON", home + "/engicore-audit-tools/venv/bin/python")}) {
         if (!QFileInfo::exists(py)) QSKIP("no Python with the third-party libraries");
         QCOMPARE(QProcess::execute(py, {script, "make", mKit.path()}), 0);
     }
@@ -716,7 +717,7 @@ void tst_AuditUi::gallery()
         shoot(&p, "path_undone");
         t.stop();
         // damaged schedules, list of sessions
-        const QString data = QString::fromLocal8Bit(qgetenv("XDG_DATA_HOME"));
+        const QString data = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
         QDirIterator it(data, {"schedules.json"}, QDir::Files, QDirIterator::Subdirectories);
         QString file = it.hasNext() ? it.next() : QString();
         if (file.isEmpty()) {
@@ -1420,8 +1421,17 @@ int main(int argc, char **argv)
     qputenv("AUDIT_REAL_HOME", qgetenv("HOME"));
     for (const char *v : {"HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"}) qputenv(v, home.path().toLocal8Bit());
     QApplication app(argc, argv);
+#ifdef Q_OS_WIN
+    // Windows ignores the variables above: other names and the test folders keep away from the data of the user.
+    QStandardPaths::setTestModeEnabled(true);
+    app.setApplicationName("Ui");
+    app.setOrganizationName("EngiCoreAudit");
+    QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).removeRecursively();
+    QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)).removeRecursively();
+#else
     app.setApplicationName("AiEngineer");
     app.setOrganizationName("AiCore");
+#endif
     tst_AuditUi t;
     return QTest::qExec(&t, argc, argv);
 }
