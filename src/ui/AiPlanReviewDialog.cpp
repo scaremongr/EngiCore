@@ -2824,7 +2824,7 @@ void AiPlanReviewDialog::applyTheme()
             "QPushButton#aiPlanApproveBtn { background-color: #15803d; color: #ffffff; border: 1px solid #22c55e; border-radius: 6px; padding: 0px 16px; font-size: 9pt; font-weight: bold; }"
             "QPushButton#aiPlanApproveBtn:hover { background-color: #166534; border-color: #4ade80; }"
             "QPushButton#aiPlanApproveBtn:disabled { background-color: #1e293b; color: #64748b; border-color: #334155; } ")
-            + scrollCss);
+            + scrollCss + AiDialogTheme::placeholderStyle(mDarkTheme));
         mDetailTitleLabel->setStyleSheet(QStringLiteral("border:none; background:transparent; color:#f8fafc; font-size:9.5pt; font-weight:bold;"));
         mDetailMetaLabel->setStyleSheet(QStringLiteral("border:none; background:transparent; color:#94a3b8; font-size:8pt;"));
         mFilePreviewView->setStyleSheet(QStringLiteral("QTextBrowser { background-color: #131820; color: #e2e8f0; border: none; padding: 6px; } ") + scrollCss);
@@ -2864,7 +2864,7 @@ void AiPlanReviewDialog::applyTheme()
             "QPushButton#aiPlanApproveBtn { background-color: #15803d; color: #ffffff; border: 1px solid #15803d; border-radius: 6px; padding: 0px 16px; font-size: 9pt; font-weight: bold; }"
             "QPushButton#aiPlanApproveBtn:hover { background-color: #15803d; }"
             "QPushButton#aiPlanApproveBtn:disabled { background-color: #e2e8f0; color: #94a3b8; border-color: #cbd5e1; } ")
-            + scrollCss);
+            + scrollCss + AiDialogTheme::placeholderStyle(mDarkTheme));
         mDetailTitleLabel->setStyleSheet(QStringLiteral("border:none; background:transparent; color:#0f172a; font-size:9.5pt; font-weight:bold;"));
         mDetailMetaLabel->setStyleSheet(QStringLiteral("border:none; background:transparent; color:#64748b; font-size:8pt;"));
         mFilePreviewView->setStyleSheet(QStringLiteral("QTextBrowser { background-color: #ffffff; color: #0f172a; border: none; padding: 6px; } ") + scrollCss);
@@ -4521,7 +4521,7 @@ void AiPlanReviewDialog::refreshVerificationUiForRow(int row)
             mVerificationBadge->setText(tr("📋 Версия плана %1 · %2")
                                             .arg(snap.approvalVersion)
                                             .arg(effectsText(snap.totalEffects)));
-            mVerificationBadge->setStyleSheet(QStringLiteral("color: #64748b; font-size: 8pt;"));
+            mVerificationBadge->setStyleSheet(QStringLiteral("color: %1; font-size: 8pt;").arg(AiDialogTheme::palette(mDarkTheme).textMuted.name()));
         }
     }
 

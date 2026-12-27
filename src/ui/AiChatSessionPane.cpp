@@ -746,7 +746,7 @@ void AiChatSessionPane::applyThemeAndFont()
         mInputEdit->setStyleSheet(
             QStringLiteral("QPlainTextEdit { font-size: %1pt; color: %2; background: transparent; border: none; padding: 1px 2px; } ")
                 .arg(mChatFontPointSize)
-                .arg(inpFg) + scrollCss);
+                .arg(inpFg) + scrollCss + AiDialogTheme::placeholderStyle(dark));
     }
 
     if (mChatSearchBar) {

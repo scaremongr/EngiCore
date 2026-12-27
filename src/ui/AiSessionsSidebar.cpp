@@ -1065,7 +1065,7 @@ void AiSessionsSidebar::applyTheme()
             "QToolButton#aiSidebarIconBtn:pressed { background-color: #1e293b; padding-top: 1px; }"
             "QToolButton#aiSidebarCloseBtn { background-color: #21262d; color: #cbd5e1; border: 1px solid #30363d; border-radius: 5px; padding: 0px; font-size: 11pt; font-weight: bold; }"
             "QToolButton#aiSidebarCloseBtn:hover { background-color: #dc2626; border-color: #f87171; color: #ffffff; }"
-            "QToolButton#aiSidebarCloseBtn:pressed { background-color: #991b1b; padding-top: 1px; }"));
+            "QToolButton#aiSidebarCloseBtn:pressed { background-color: #991b1b; padding-top: 1px; }") + AiDialogTheme::placeholderStyle(mDark));
         if (mHeaderTitle) mHeaderTitle->setStyleSheet(QStringLiteral("color: #f1f5f9; background: transparent;"));
     } else {
         setStyleSheet(QStringLiteral(
@@ -1103,7 +1103,7 @@ void AiSessionsSidebar::applyTheme()
             "QToolButton#aiSidebarIconBtn:pressed { background-color: #dbeafe; padding-top: 1px; }"
             "QToolButton#aiSidebarCloseBtn { background-color: #ffffff; color: #475569; border: 1px solid #cbd5e1; border-radius: 5px; padding: 0px; font-size: 11pt; font-weight: bold; }"
             "QToolButton#aiSidebarCloseBtn:hover { background-color: #dc2626; border-color: #b91c1c; color: #ffffff; }"
-            "QToolButton#aiSidebarCloseBtn:pressed { background-color: #991b1b; padding-top: 1px; }"));
+            "QToolButton#aiSidebarCloseBtn:pressed { background-color: #991b1b; padding-top: 1px; }") + AiDialogTheme::placeholderStyle(mDark));
         if (mHeaderTitle) mHeaderTitle->setStyleSheet(QStringLiteral("color: #0f172a; background: transparent;"));
     }
     if (mCloseBtn) AiDialogTheme::applyIconToolButton(mCloseBtn, AiIcon::Close, mDark, true, 23, 11);
