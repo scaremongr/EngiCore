@@ -1,4 +1,5 @@
 #include "twin/AiTwinDwgProjector.h"
+#include "twin/AiTwinGeometryChecks.h"
 #include "AiDomainGuide.h"
 
 #include <QHash>
@@ -488,14 +489,7 @@ QString resolveWallLayer(const AiWallType *wt, const AiResolvedWall &rw)
 
 double doorSwingSideFactor(const QString &swingRaw)
 {
-    const QString s = normKey(swingRaw);
-    if (s == QLatin1String("inward") || s == QLatin1String("left") || s == QLatin1String("in")) {
-        return 1.0;
-    }
-    if (s == QLatin1String("outward") || s == QLatin1String("right") || s == QLatin1String("out")) {
-        return -1.0;
-    }
-    return 0.0;
+    return AiTwinGeometryChecks::parseDoorSwing(swingRaw).side;
 }
 
 } // namespace
@@ -707,13 +701,15 @@ bool AiTwinDwgProjector::projectPlan(const AiBuildingIr &ir,
                     env.hostBoundaryId = w.id;
                     env.kind = QStringLiteral("arc_sweep");
                     env.layer = QStringLiteral("IR_Двери");
+                    const bool hingeAtEnd = AiTwinGeometryChecks::parseDoorSwing(o.swing).hingeAtEnd;
+                    const double hingeMm = o.offsetMm + (hingeAtEnd ? o.widthMm : 0.0);
                     env.pivotMm = AiPoint2dMm{
-                        rw.startMm.xMm + ux * o.offsetMm + nx * halfT,
-                        rw.startMm.yMm + uy * o.offsetMm + ny * halfT
+                        rw.startMm.xMm + ux * hingeMm + nx * halfT,
+                        rw.startMm.yMm + uy * hingeMm + ny * halfT
                     };
                     env.radiusMm = o.widthMm;
-                    env.startAngleDeg = wallAngleDeg;
-                    env.sweepAngleDeg = 90.0 * side;
+                    env.startAngleDeg = wallAngleDeg + (hingeAtEnd ? 180.0 : 0.0);
+                    env.sweepAngleDeg = (hingeAtEnd ? -90.0 : 90.0) * side;
                     env.leafAngleDeg = wallAngleDeg + 90.0 * side;
                     sceneOut.clearances.append(env);
                 }

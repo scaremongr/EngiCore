@@ -159,6 +159,7 @@ set(AICORE_CORE_HEADERS
     src/core/twin/AiBuildingIr.h
     src/core/twin/AiLayout2dEngine.h
     src/core/twin/AiTwinDomainPack.h
+    src/core/twin/AiTwinGeometryChecks.h
     src/core/twin/AiTwinDwgProjector.h
     src/core/twin/AiTwinDwgExtractor.h
     src/core/twin/AiProjectTwinSync.h
@@ -291,6 +292,7 @@ set(AICORE_CORE_SOURCES
     src/core/twin/AiBuildingIr.cpp
     src/core/twin/AiLayout2dEngine.cpp
     src/core/twin/AiTwinDomainPack.cpp
+    src/core/twin/AiTwinGeometryChecks.cpp
     src/core/twin/AiTwinDwgProjector.cpp
     src/core/twin/AiTwinDwgExtractor.cpp
     src/core/twin/AiProjectTwinSync.cpp
