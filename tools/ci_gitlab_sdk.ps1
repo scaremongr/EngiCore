@@ -1,4 +1,4 @@
-﻿# Windows PowerShell 5.1+ GitLab CI helper for building, verifying, and publishing
+# Windows PowerShell 5.1+ GitLab CI helper for building, verifying, and publishing
 # prebuilt EngiCore / AiCore SDK archives and standalone packages.
 [CmdletBinding()]
 param(
@@ -199,7 +199,7 @@ function Publish-ToFtpIfEnabled {
     Write-Host "==> Mirroring $name to $ftpUrl..."
     & curl.exe -sS --connect-timeout 8 --ftp-create-dirs --user admin: -T $FilePath $ftpUrl
     if ($LASTEXITCODE -ne 0) {
-        Write-Warning "FTP mirror upload skipped/failed for $ftpUrl (exit $LASTEXITCODE) — artifact remains in GitLab job artifacts."
+        Write-Warning "FTP mirror upload skipped/failed for $ftpUrl (exit $LASTEXITCODE) - artifact remains in GitLab job artifacts."
     }
 }
 
