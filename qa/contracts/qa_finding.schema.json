@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engicore.local/qa/contracts/qa_finding.schema.json",
+  "title": "W7 Independent QA Finding v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "finding_id",
+    "scenario_id",
+    "invariant",
+    "build_id",
+    "expected",
+    "observed",
+    "evidence_refs",
+    "steps",
+    "severity",
+    "confidence",
+    "hypothesis",
+    "status",
+    "related_defect_id"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "finding_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "scenario_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "invariant": { "type": "string", "minLength": 1 },
+    "build_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "expected": { "type": "string", "minLength": 1 },
+    "observed": { "type": "string", "minLength": 1 },
+    "evidence_refs": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "steps": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "severity": { "type": "string", "enum": ["info", "low", "medium", "high", "critical"] },
+    "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+    "hypothesis": { "type": "string" },
+    "status": {
+      "type": "string",
+      "enum": ["confirmed", "needs_verification", "false_positive", "duplicate", "fixed"]
+    },
+    "related_defect_id": { "type": ["string", "null"] }
+  }
+}

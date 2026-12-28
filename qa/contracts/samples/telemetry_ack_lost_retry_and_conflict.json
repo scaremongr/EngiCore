@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "batch_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2",
+  "server_time_utc": "2026-12-28T12:01:00Z",
+  "results": [
+    {
+      "event_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+      "status": "duplicate",
+      "reason": "idempotent_duplicate"
+    },
+    {
+      "event_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2",
+      "status": "rejected",
+      "reason": "payload_conflict"
+    },
+    {
+      "event_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3",
+      "status": "accepted",
+      "reason": "ok"
+    }
+  ]
+}

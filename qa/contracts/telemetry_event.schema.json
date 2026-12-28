@@ -1,0 +1,231 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engicore.local/qa/contracts/telemetry_event.schema.json",
+  "title": "W7 Runtime Telemetry Anomaly Event v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "event_id",
+    "schema_version",
+    "fingerprint_version",
+    "occurred_at",
+    "last_occurred_at",
+    "build_id",
+    "aicore_build_id",
+    "dwg_build_id",
+    "app_version",
+    "aicore_version",
+    "dwg_core_version",
+    "qt_version",
+    "environment",
+    "host_kind",
+    "installation_id",
+    "process_id",
+    "session_id",
+    "run_id",
+    "kind",
+    "severity",
+    "stage",
+    "runner_type",
+    "execution_mode",
+    "provider_type",
+    "tool_name",
+    "error_code",
+    "fingerprint",
+    "occurrence_count",
+    "duration_ms",
+    "max_duration_ms",
+    "total_duration_ms",
+    "details"
+  ],
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "schema_version": { "type": "integer", "const": 1 },
+    "fingerprint_version": { "type": "integer", "const": 1 },
+    "occurred_at": { "type": "string", "format": "date-time" },
+    "last_occurred_at": { "type": "string", "format": "date-time" },
+    "build_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "aicore_build_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "dwg_build_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "app_version": { "type": "string", "minLength": 1, "maxLength": 48 },
+    "aicore_version": { "type": "string", "minLength": 1, "maxLength": 48 },
+    "dwg_core_version": { "type": "string", "minLength": 1, "maxLength": 48 },
+    "qt_version": { "type": "string", "minLength": 1, "maxLength": 48 },
+    "environment": { "type": "string", "enum": ["prod", "pilot", "test"] },
+    "host_kind": { "type": "string", "enum": ["vproject", "standalone"] },
+    "installation_id": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "process_id": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "session_id": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "run_id": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "gui_stall",
+        "gui_thread_heavy_tool",
+        "tool_error",
+        "chat_error",
+        "tool_slow",
+        "deliverable_anomaly"
+      ]
+    },
+    "severity": { "type": "integer", "minimum": 1, "maximum": 4 },
+    "stage": {
+      "type": "string",
+      "enum": [
+        "startup",
+        "host_init",
+        "db_init",
+        "policy",
+        "chat_idle",
+        "turn_dispatch",
+        "model_request",
+        "tool_execution",
+        "deliverable_verify",
+        "ui_present",
+        "ui_preview",
+        "ui_input",
+        "shutdown",
+        "unknown",
+        "not_used"
+      ]
+    },
+    "runner_type": {
+      "type": "string",
+      "enum": ["agent_runner", "legacy_chat", "parallel_read", "plan_staging", "cli_check", "unknown", "not_used"]
+    },
+    "execution_mode": {
+      "type": "string",
+      "enum": ["interactive", "batch", "replay", "headless", "unknown", "not_used"]
+    },
+    "provider_type": {
+      "type": "string",
+      "enum": ["openai_compat", "anthropic", "gemini", "ollama", "cli_subscription", "local_replay", "unknown", "not_used"]
+    },
+    "tool_name": { "type": "string", "minLength": 1, "maxLength": 96, "pattern": "^[a-z0-9_.-]+$" },
+    "error_code": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9_.-]+$" },
+    "fingerprint": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "occurrence_count": { "type": "integer", "minimum": 1 },
+    "duration_ms": { "type": ["integer", "null"], "minimum": 0 },
+    "max_duration_ms": { "type": ["integer", "null"], "minimum": 0 },
+    "total_duration_ms": { "type": ["integer", "null"], "minimum": 0 },
+    "details": {
+      "type": "object",
+      "description": "Flat per-kind allowlisted object, <= 2048 UTF-8 bytes serialized"
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "gui_stall" } } },
+      "then": {
+        "properties": {
+          "details": {
+            "additionalProperties": false,
+            "properties": {
+              "operation_class": { "type": "string", "enum": ["dwg_build", "dwg_render", "office_render", "ui_layout", "db_wait", "unknown"] },
+              "recovered": { "type": "boolean" },
+              "clock_skew": { "type": "boolean" },
+              "details_mixed": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "gui_thread_heavy_tool" } } },
+      "then": {
+        "properties": {
+          "details": {
+            "additionalProperties": false,
+            "properties": {
+              "heavy": { "type": "boolean" },
+              "on_gui_thread": { "type": "boolean", "const": true },
+              "clock_skew": { "type": "boolean" },
+              "details_mixed": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "tool_error" } } },
+      "then": {
+        "properties": {
+          "details": {
+            "additionalProperties": false,
+            "properties": {
+              "retryable": { "type": "boolean" },
+              "attempt_bucket": { "type": "string", "enum": ["1", "2", "3+"] },
+              "clock_skew": { "type": "boolean" },
+              "details_mixed": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "chat_error" } } },
+      "then": {
+        "properties": {
+          "details": {
+            "additionalProperties": false,
+            "properties": {
+              "http_class": { "type": "string", "enum": ["none", "4xx", "5xx"] },
+              "streaming": { "type": "boolean" },
+              "clock_skew": { "type": "boolean" },
+              "details_mixed": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "tool_slow" } } },
+      "then": {
+        "properties": {
+          "details": {
+            "additionalProperties": false,
+            "properties": {
+              "heavy": { "type": "boolean" },
+              "clock_skew": { "type": "boolean" },
+              "details_mixed": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "deliverable_anomaly" } } },
+      "then": {
+        "properties": {
+          "details": {
+            "additionalProperties": false,
+            "properties": {
+              "reason": { "type": "string", "enum": ["duplicate", "missing", "stale", "unverified"] },
+              "format": { "type": "string", "enum": ["dwg", "dxf", "pdf", "xlsx", "docx", "ifc", "step", "png", "other"] },
+              "expected_count": { "type": "integer", "minimum": 0, "maximum": 65535 },
+              "actual_count": { "type": "integer", "minimum": 0, "maximum": 65535 },
+              "clock_skew": { "type": "boolean" },
+              "details_mixed": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

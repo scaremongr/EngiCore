@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engicore.local/qa/contracts/qa_manifest.schema.json",
+  "title": "W7 QA Evidence Run Manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "qa_run_id",
+    "scenario",
+    "seed",
+    "repos",
+    "artifacts_hashes",
+    "data_profile",
+    "environment",
+    "started_at_utc",
+    "finished_at_utc",
+    "files",
+    "missing_sources"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "qa_run_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "scenario": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "seed": { "type": "integer" },
+    "repos": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["aicore_sha", "vproject_sha"],
+      "properties": {
+        "aicore_sha": { "type": "string", "minLength": 1 },
+        "aicore_branch": { "type": "string" },
+        "aicore_dirty": { "type": "boolean" },
+        "vproject_sha": { "type": "string", "minLength": 1 },
+        "vproject_branch": { "type": "string" }
+      }
+    },
+    "artifacts_hashes": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "data_profile": { "type": "string", "enum": ["synthetic", "redacted_export"] },
+    "environment": {
+      "type": "object",
+      "required": ["os", "qt_version"],
+      "properties": {
+        "os": { "type": "string" },
+        "qt_version": { "type": "string" },
+        "dpi_scale": { "type": "number" },
+        "resolution": { "type": "string" },
+        "theme": { "type": "string" },
+        "locale": { "type": "string" }
+      }
+    },
+    "started_at_utc": { "type": "string", "format": "date-time" },
+    "finished_at_utc": { "type": "string", "format": "date-time" },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["rel_path", "sha256", "bytes"],
+        "properties": {
+          "rel_path": { "type": "string", "minLength": 1 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "bytes": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "missing_sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source", "reason"],
+        "properties": {
+          "source": { "type": "string", "minLength": 1 },
+          "reason": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

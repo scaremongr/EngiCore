@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "finding_id": "F-W7-0001",
+  "scenario_id": "PQA-01",
+  "invariant": "latest_revision_single_active_preview",
+  "build_id": "aicore-277267f",
+  "expected": "Preview renders revision 10 control geometry at (1200, 800)",
+  "observed": "Preview PNG matches revision 9 hash while deliverables list shows revision 10",
+  "evidence_refs": [
+    "documents/dwg_a_rev10.json",
+    "ui/preview_after_turn10.png",
+    "timeline.jsonl#L42"
+  ],
+  "steps": [
+    "Run PQA-01 seed 20261228",
+    "Compare preview PNG hash against rev9 and rev10"
+  ],
+  "severity": "high",
+  "confidence": 0.95,
+  "hypothesis": "Preview cache keyed by file path instead of artifact revision",
+  "status": "confirmed",
+  "related_defect_id": null
+}

@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "vectors": [
+    {
+      "name": "gui_stall_dwg_build",
+      "fingerprint_version": 1,
+      "kind": "gui_stall",
+      "stage": "ui_input",
+      "tool_name": "none",
+      "provider_type": "not_used",
+      "error_code": "gui_stall_timeout",
+      "runner_type": "agent_runner",
+      "execution_mode": "interactive",
+      "expected_fingerprint": "8e1dff757e354ca443c483304f22f5167450ad8229e0f14032d57dd28ab570cf"
+    },
+    {
+      "name": "tool_error_dwg_write",
+      "fingerprint_version": 1,
+      "kind": "tool_error",
+      "stage": "tool_execution",
+      "tool_name": "dwg_edit_session",
+      "provider_type": "local_replay",
+      "error_code": "io_write_failed",
+      "runner_type": "agent_runner",
+      "execution_mode": "replay",
+      "expected_fingerprint": "c56e229552728d4b3ce479f9c2eda99fb2644a083e313d5baca475c338515508"
+    },
+    {
+      "name": "chat_error_5xx",
+      "fingerprint_version": 1,
+      "kind": "chat_error",
+      "stage": "model_request",
+      "tool_name": "none",
+      "provider_type": "openai_compat",
+      "error_code": "http_503",
+      "runner_type": "agent_runner",
+      "execution_mode": "interactive",
+      "expected_fingerprint": "1284f4a74b6440244767b5d93617353b8ebb6bf0461cf5e80abffc28b3d81de7"
+    },
+    {
+      "name": "deliverable_stale",
+      "fingerprint_version": 1,
+      "kind": "deliverable_anomaly",
+      "stage": "deliverable_verify",
+      "tool_name": "render_dwg_preview",
+      "provider_type": "not_used",
+      "error_code": "stale_revision",
+      "runner_type": "agent_runner",
+      "execution_mode": "replay",
+      "expected_fingerprint": "9ab9015ce360e0f92e64b3d08379f7dec4b3aaa66c741748588b085b096d1259"
+    }
+  ]
+}

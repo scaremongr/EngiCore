@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engicore.local/qa/contracts/qa_results.schema.json",
+  "title": "W7 QA Run Results v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "qa_run_id", "overall_status", "levels", "checks"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "qa_run_id": { "type": "string", "minLength": 1 },
+    "overall_status": { "type": "string", "enum": ["PASS", "FAIL", "INCOMPLETE", "BLOCKED"] },
+    "levels": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status", "mandatory", "reason"],
+        "properties": {
+          "status": { "type": "string", "enum": ["PASS", "FAIL", "NOT RUN", "BLOCKED"] },
+          "mandatory": { "type": "boolean" },
+          "reason": { "type": "string" },
+          "duration_ms": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "check_id",
+          "level",
+          "expected",
+          "observed",
+          "status",
+          "duration_ms",
+          "evidence_refs",
+          "uncovered_levels"
+        ],
+        "properties": {
+          "check_id": { "type": "string", "minLength": 1 },
+          "level": { "type": "string", "minLength": 1 },
+          "expected": { "type": "string" },
+          "observed": { "type": "string" },
+          "status": { "type": "string", "enum": ["PASS", "FAIL", "NOT RUN", "BLOCKED"] },
+          "duration_ms": { "type": "integer", "minimum": 0 },
+          "evidence_refs": { "type": "array", "items": { "type": "string" } },
+          "uncovered_levels": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    }
+  }
+}
