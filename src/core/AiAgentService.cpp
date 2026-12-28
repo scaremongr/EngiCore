@@ -18,6 +18,7 @@
 #include "AiExcelProEngine.h"
 #include "AiHostBridge.h"
 #include "AiPrivacyShield.h"
+#include "AiRuntimeTelemetry.h"
 #include "AiSchedulerManager.h"
 #include "AiToolCancellation.h"
 #include "AiWebTools.h"
@@ -5083,6 +5084,8 @@ QJsonObject AiAgentService::executeTool(const QString &toolName,
     QString denialCode;
     QString denialReason;
     if (!runCtx.validate(&denialCode, &denialReason)) {
+        AiRuntimeTelemetry::instance().recordAdmissionDecision(
+            toolName, denialCode, QJsonObject{{QStringLiteral("provider_type"), QStringLiteral("not_used")}});
         return QJsonObject{
             {QStringLiteral("ok"), false},
             {QStringLiteral("denied"), true},
@@ -5168,6 +5171,75 @@ void addArgumentHint(const QString &toolName, const QJsonObject &args, const AiF
     }
 }
 
+/// Single-count depth guard for physical tool_attempt metrics across Sink A (executeToolInternal)
+/// and Sink B (executeBackgroundTool). Prevents double-counting when Sink A delegates to Sink B.
+thread_local int sToolAttemptDepth = 0;
+
+struct ScopedToolAttemptDepth
+{
+    bool entered = false;
+    explicit ScopedToolAttemptDepth(bool track)
+    {
+        if (track) {
+            ++sToolAttemptDepth;
+            entered = true;
+        }
+    }
+    ~ScopedToolAttemptDepth()
+    {
+        if (entered) --sToolAttemptDepth;
+    }
+};
+
+QJsonObject toolAttemptDims(const QString &toolName)
+{
+    QString runnerType = QStringLiteral("agent_runner");
+    QString execMode = QStringLiteral("interactive");
+    if (const AiRunContext *rc = AiScopedRunContext::current()) {
+        if (rc->channel.contains(QLatin1String("eval"), Qt::CaseInsensitive) ||
+            rc->channel.contains(QLatin1String("replay"), Qt::CaseInsensitive)) {
+            execMode = QStringLiteral("replay");
+        } else if (rc->channel.contains(QLatin1String("cli"), Qt::CaseInsensitive)) {
+            runnerType = QStringLiteral("cli_check");
+            execMode = QStringLiteral("headless");
+        } else if (rc->channel.contains(QLatin1String("batch"), Qt::CaseInsensitive)) {
+            execMode = QStringLiteral("batch");
+        }
+    }
+    return QJsonObject{
+        {QStringLiteral("tool_name"), toolName},
+        {QStringLiteral("runner_type"), runnerType},
+        {QStringLiteral("execution_mode"), execMode},
+        {QStringLiteral("provider_type"), QStringLiteral("not_used")}
+    };
+}
+
+void recordLeafToolOutcome(const QString &toolName, const QJsonObject &res, qint64 elapsedMs)
+{
+    if (res.value(QStringLiteral("denied")).toBool(false)) {
+        const QString dc = res.value(QStringLiteral("denial_code")).toString();
+        AiRuntimeTelemetry::instance().recordAdmissionDecision(toolName, dc, toolAttemptDims(toolName));
+        return;
+    }
+    const QString errCode = res.value(QStringLiteral("denial_code")).toString(
+        res.value(QStringLiteral("error_code")).toString()).trimmed().toLower();
+    const bool isCancelled =
+        res.value(QStringLiteral("cancelled")).toBool(false) ||
+        AiToolCancellation::isCancelled() ||
+        errCode == QLatin1String("cancelled") ||
+        errCode == QLatin1String("canceled") ||
+        errCode == QLatin1String("aborted") ||
+        errCode == QLatin1String("user_cancelled") ||
+        errCode == QLatin1String("tool_cancelled");
+    const QString outcome = isCancelled
+        ? QStringLiteral("cancelled")
+        : (res.value(QStringLiteral("ok")).toBool(false)
+               ? QStringLiteral("succeeded")
+               : QStringLiteral("technical_failed"));
+    AiRuntimeTelemetry::instance().recordMetricsDelta(
+        QStringLiteral("tool_attempt"), outcome, qMax<qint64>(0, elapsedMs), toolAttemptDims(toolName));
+}
+
 } // namespace
 
 QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
@@ -5180,6 +5252,8 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         ? AiToolAccessPolicy::evaluate(toolName, rawArguments, ctx, toolDefinitions())
         : evaluateToolAccess(toolName, rawArguments, ctx);
     if (!dec.allowed) {
+        AiRuntimeTelemetry::instance().recordAdmissionDecision(
+            toolName, dec.denialCode, toolAttemptDims(toolName));
         QJsonObject denied = AiToolAccessPolicy::makeDeniedResponse(dec);
         addArgumentHint(toolName, dec.normalizedArgs, ctx.fileBoundary, denied);
         return denied;
@@ -5198,6 +5272,8 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         if (!effSchema.isEmpty()) {
             const AiUnknownArgsValidation uCheck = validateTopLevelArguments(toolName, arguments, effSchema);
             if (!uCheck.ok) {
+                AiRuntimeTelemetry::instance().recordAdmissionDecision(
+                    toolName, QStringLiteral("unknown_argument"), toolAttemptDims(toolName));
                 return QJsonObject{
                     {QStringLiteral("ok"), false},
                     {QStringLiteral("denial_code"), QStringLiteral("unknown_argument")},
@@ -5398,7 +5474,17 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         return AiToolAccessPolicy::makeDeniedResponse(dec);
     };
 
-    QJsonObject res = dispatch();
+    const bool trackSinkA = (sToolAttemptDepth == 0);
+    QElapsedTimer attemptTimer;
+    if (trackSinkA) attemptTimer.start();
+    QJsonObject res;
+    {
+        const ScopedToolAttemptDepth depthGuard(trackSinkA);
+        res = dispatch();
+    }
+    if (trackSinkA) {
+        recordLeafToolOutcome(toolName, res, attemptTimer.elapsed());
+    }
     if (!res.value("ok").toBool() && silentGuard && silentGuard->hasErrors()) {
         res.insert("error", silentGuard->appendToError(res.value("error").toString()));
     }
@@ -5579,6 +5665,17 @@ bool AiAgentService::prepareBackgroundTool(const QString &toolName,
 
 QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const QJsonObject &workerArgs)
 {
+    const bool trackSinkB = (sToolAttemptDepth == 0);
+    QElapsedTimer bgTimer;
+    if (trackSinkB) bgTimer.start();
+    const ScopedToolAttemptDepth depthGuard(trackSinkB);
+    auto finishBg = [&](const QJsonObject &res) -> QJsonObject {
+        if (trackSinkB) {
+            recordLeafToolOutcome(toolName, res, bgTimer.elapsed());
+        }
+        return res;
+    };
+    auto execBg = [&]() -> QJsonObject {
     const AiDwgBoundaryScope drawingLimits(workerArgs);
     for (IAiToolProvider *p : AiHostRegistry::globalToolProviders()) {
         if (p && p->isHeavyBackgroundTool(toolName)) {
@@ -5660,6 +5757,8 @@ QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const
     if (toolName == QStringLiteral("inspect_step_iges")) return AiCadOfficeEngine::inspectOrConvertStepIges(workerArgs);
     if (toolName == QStringLiteral("build_cad_3d")) return AiCadOfficeEngine::buildCad3d(workerArgs);
     return makeError(QStringLiteral("Tool '%1' is not supported in background worker.").arg(toolName));
+    };
+    return finishBg(execBg());
 }
 
 QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName,
@@ -5669,6 +5768,8 @@ QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName,
     QString denialCode;
     QString denialReason;
     if (!runCtx.validate(&denialCode, &denialReason)) {
+        AiRuntimeTelemetry::instance().recordAdmissionDecision(
+            toolName, denialCode, QJsonObject{{QStringLiteral("provider_type"), QStringLiteral("not_used")}});
         return QJsonObject{
             {QStringLiteral("ok"), false},
             {QStringLiteral("denied"), true},

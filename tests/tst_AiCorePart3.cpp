@@ -7179,3 +7179,423 @@ void tst_AiCore::testVisionWiringAndUnifiedScenarios()
     }
 }
 #endif // AICORE_HAS_UI
+
+void tst_AiCore::testW7TelemetryPipelineTel01To08()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+    auto &tel = AiRuntimeTelemetry::instance();
+    tel.setLogFilePath(tmpDir.filePath(QStringLiteral("tel_test.jsonl")));
+    tel.clearInMemoryEvents();
+    tel.resetTelemetryStateForTests();
+    auto cleanup = qScopeGuard([&]() {
+        tel.clearClockOverride();
+        tel.resetTelemetryStateForTests();
+        tel.clearInMemoryEvents();
+    });
+
+    qint64 monoMs = 10000;
+    qint64 wallMs = QDateTime::fromString(QStringLiteral("2026-12-28T12:00:00Z"), Qt::ISODate).toMSecsSinceEpoch();
+    tel.setClockOverride([&]() { return monoMs; }, [&]() { return wallMs; });
+
+    QList<QJsonObject> emittedAnomalies;
+    QList<QJsonObject> emittedMetrics;
+    const quint64 tok = tel.registerTelemetrySink(
+        [&](const QJsonObject &ev) { emittedAnomalies.append(ev); },
+        [&](const QJsonObject &mb) { emittedMetrics.append(mb); });
+    QVERIFY(tok > 0);
+
+    // Default remote_enabled MUST be false -> zero remote events
+    tel.recordGuiStall(800, QStringLiteral("dwg_build"));
+    tel.flushPendingTelemetry(true);
+    QCOMPARE(emittedAnomalies.size(), 0);
+
+    // Enable remote telemetry context
+    tel.setTelemetryContext(QJsonObject{
+        {QStringLiteral("env"), QStringLiteral("test")},
+        {QStringLiteral("host_kind"), QStringLiteral("vproject")},
+        {QStringLiteral("build_id"), QStringLiteral("vproject-test-w7")},
+        {QStringLiteral("aicore_build_id"), QStringLiteral("aicore-w7-s1")},
+        {QStringLiteral("dwg_build_id"), QStringLiteral("dwg-w7-s1")},
+        {QStringLiteral("app_version"), QStringLiteral("1.1.0")},
+        {QStringLiteral("aicore_version"), QStringLiteral("1.1.0")},
+        {QStringLiteral("dwg_core_version"), QStringLiteral("1.1.0")},
+        {QStringLiteral("qt_version"), QStringLiteral("6.10.1")},
+        {QStringLiteral("runner_type"), QStringLiteral("agent_runner")},
+        {QStringLiteral("execution_mode"), QStringLiteral("interactive")},
+        {QStringLiteral("remote_enabled"), true}
+    });
+    tel.clearInMemoryEvents();
+
+    // 1. Fingerprint vectors exact match (all 4 vectors from qa/contracts/fingerprint_test_vectors.json)
+    QCOMPARE(
+        AiRuntimeTelemetry::computeFingerprintV1(
+            1, "gui_stall", "ui_input", "none", "not_used",
+            "gui_stall_timeout", "agent_runner", "interactive"),
+        QStringLiteral("8e1dff757e354ca443c483304f22f5167450ad8229e0f14032d57dd28ab570cf"));
+    QCOMPARE(
+        AiRuntimeTelemetry::computeFingerprintV1(
+            1, "tool_error", "tool_execution", "dwg_edit_session", "local_replay",
+            "io_write_failed", "agent_runner", "replay"),
+        QStringLiteral("c56e229552728d4b3ce479f9c2eda99fb2644a083e313d5baca475c338515508"));
+    QCOMPARE(
+        AiRuntimeTelemetry::computeFingerprintV1(
+            1, "chat_error", "model_request", "none", "openai_compat",
+            "http_503", "agent_runner", "interactive"),
+        QStringLiteral("1284f4a74b6440244767b5d93617353b8ebb6bf0461cf5e80abffc28b3d81de7"));
+    QCOMPARE(
+        AiRuntimeTelemetry::computeFingerprintV1(
+            1, "deliverable_anomaly", "deliverable_verify", "render_dwg_preview", "not_used",
+            "stale_revision", "agent_runner", "replay"),
+        QStringLiteral("9ab9015ce360e0f92e64b3d08379f7dec4b3aaa66c741748588b085b096d1259"));
+
+    // 2. UUID v4 separation: process_id != session_id != run_id, and GUI stall has run_id == null
+    const QRegularExpression reUuidV4(
+        QStringLiteral("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"));
+    const QString procId = tel.processUuid();
+    const QString sessId1 = tel.currentSessionUuid();
+    const QString runId1 = tel.beginRunUuid(QStringLiteral("run_logical_1"));
+    QVERIFY(reUuidV4.match(procId).hasMatch());
+    QVERIFY(reUuidV4.match(sessId1).hasMatch());
+    QVERIFY(reUuidV4.match(runId1).hasMatch());
+    QVERIFY(procId != sessId1 && sessId1 != runId1 && procId != runId1);
+    QCOMPARE(tel.currentRunUuid(QStringLiteral("run_logical_1")), runId1);
+    QVERIFY(tel.currentRunUuid(QStringLiteral("unknown_run")).isEmpty());
+
+    // 3. TEL-01..03: all 6 kinds + +/-1ms thresholds + cancel vs policy denial vs unclassified
+    tel.recordGuiStall(599, QStringLiteral("dwg_build"));     // below remote threshold 600ms
+    tel.recordGuiStall(600, QStringLiteral("dwg_build"));     // exactly at remote threshold -> remote
+    tel.recordToolExecution(QStringLiteral("get_context"), 349, true, true, false); // below 350ms
+    tel.recordToolExecution(QStringLiteral("get_context"), 350, true, true, false); // triggers gui_thread_heavy_tool
+    tel.recordToolExecution(QStringLiteral("build_dwg_drawing"), 14999, true, false, true); // below 15000ms
+    tel.recordToolExecution(QStringLiteral("build_dwg_drawing"), 15000, true, false, true); // triggers tool_slow
+    tel.recordToolExecution(QStringLiteral("build_dwg_drawing"), 18000, false, false, true,
+                            QStringLiteral("io_write_failed"), QStringLiteral("disk full")); // tool_error, NOT tool_slow
+    tel.recordToolExecution(QStringLiteral("build_dwg_drawing"), 500, false, false, false,
+                            QStringLiteral("cancelled"), QStringLiteral("user stopped"));   // NO remote tool_error
+    tel.recordToolExecution(QStringLiteral("build_dwg_drawing"), 500, false, false, false,
+                            QStringLiteral("write_path_outside_boundary"), QStringLiteral("denied")); // NO remote tool_error
+    tel.recordToolExecution(QStringLiteral("build_dwg_drawing"), 500, false, false, false,
+                            QStringLiteral("weird_custom_code_xyz"), QStringLiteral("unknown"));      // local unclassified ONLY
+    tel.recordChatError(QStringLiteral("MySecretOpenAiProfile"), QStringLiteral("gpt-secret-model"),
+                        QStringLiteral("http_503"), QStringLiteral("SELECT * FROM secret_table"));
+    tel.recordChatError(QStringLiteral("openai"), QStringLiteral("gpt-4o"),
+                        QStringLiteral("cancelled"), QStringLiteral("user cancel"));
+    tel.recordDeliverableAnomaly(
+        QStringLiteral("sess-legacy-raw"),
+        QStringLiteral("{\"reason\":\"stale\",\"format\":\"dwg\",\"tool_name\":\"render_dwg_preview\",\"expected_count\":1,\"actual_count\":2,\"secret\":\"CANARY_DELIV\"}"));
+
+    tel.flushPendingTelemetry(true);
+    QSet<QString> seenKinds;
+    for (const QJsonObject &ev : emittedAnomalies) {
+        const QString k = ev.value(QStringLiteral("kind")).toString();
+        seenKinds.insert(k);
+        if (k == QLatin1String("gui_stall")) {
+            QVERIFY(ev.value(QStringLiteral("run_id")).isNull());
+            QCOMPARE(ev.value(QStringLiteral("duration_ms")).toInteger(), 600LL);
+        }
+        tel.notifyTelemetryAck(ev.value(QStringLiteral("event_id")).toString(), QStringLiteral("accepted"));
+    }
+    QCOMPARE(seenKinds.size(), 6);
+    QVERIFY(seenKinds.contains(QStringLiteral("gui_stall")));
+    QVERIFY(seenKinds.contains(QStringLiteral("gui_thread_heavy_tool")));
+    QVERIFY(seenKinds.contains(QStringLiteral("tool_error")));
+    QVERIFY(seenKinds.contains(QStringLiteral("chat_error")));
+    QVERIFY(seenKinds.contains(QStringLiteral("tool_slow")));
+    QVERIFY(seenKinds.contains(QStringLiteral("deliverable_anomaly")));
+
+    // Confirm unclassified stayed local ONLY
+    bool sawLocalUnclassified = false;
+    for (const QJsonObject &lev : tel.recentEvents(64, QStringLiteral("tool_error"))) {
+        if (lev.value(QStringLiteral("error_code")).toString() == QLatin1String("unclassified")) {
+            sawLocalUnclassified = true;
+        }
+    }
+    QVERIFY(sawLocalUnclassified);
+
+    // Export sample JSONs for Python contract validator if requested
+    const QString sampleOutDir = qEnvironmentVariable("W7_TEL_SAMPLE_DIR");
+    if (!sampleOutDir.isEmpty()) {
+        QDir().mkpath(sampleOutDir);
+        QJsonArray evArr;
+        for (const QJsonObject &ev : emittedAnomalies) evArr.append(ev);
+        QFile f(QDir(sampleOutDir).filePath(QStringLiteral("emitted_anomalies.json")));
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(QJsonDocument(QJsonObject{{QStringLiteral("events"), evArr}}).toJson(QJsonDocument::Indented));
+        f.close();
+        if (!emittedMetrics.isEmpty()) {
+            QFile mf(QDir(sampleOutDir).filePath(QStringLiteral("emitted_metrics.json")));
+            QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            mf.write(QJsonDocument(emittedMetrics.last()).toJson(QJsonDocument::Indented));
+            mf.close();
+        }
+    }
+
+    // 4. TEL-09: Privacy canary check across ALL emitted anomaly JSON payloads
+    const QByteArray allJson = QJsonDocument(QJsonArray::fromVariantList([&]() {
+        QVariantList l;
+        for (const QJsonObject &e : emittedAnomalies) l.append(e.toVariantMap());
+        return l;
+    }())).toJson(QJsonDocument::Compact);
+    QVERIFY(!allJson.contains("MySecretOpenAiProfile"));
+    QVERIFY(!allJson.contains("gpt-secret-model"));
+    QVERIFY(!allJson.contains("SELECT * FROM secret_table"));
+    QVERIFY(!allJson.contains("CANARY_DELIV"));
+    QVERIFY(!allJson.contains("sess-legacy-raw"));
+    QVERIFY(!allJson.contains("weird_custom_code_xyz"));
+
+    // Also test oversized/extra secrets in all fields
+    emittedAnomalies.clear();
+    tel.rotateSession(QStringLiteral("privacy_canary"));
+    monoMs += 120000;
+    const QString canary = QStringLiteral("CANARY_SECRET_PATH_C:/Users/alice/doc.dwg_https://evil.test/?tok=123_SELECT 1");
+    tel.recordChatError(canary, canary, canary, canary, canary);
+    tel.recordToolExecution(canary, 20000, true, false, true, canary, canary, canary);
+    tel.recordDeliverableAnomaly(canary, canary);
+    tel.recordAuditWriteError(canary); // MUST remain strictly local!
+    tel.flushPendingTelemetry(true);
+    for (const QJsonObject &ev : emittedAnomalies) {
+        const QByteArray raw = QJsonDocument(ev).toJson(QJsonDocument::Compact);
+        QVERIFY(!raw.contains("CANARY_SECRET_PATH"));
+        QVERIFY(!raw.contains("evil.test"));
+        QVERIFY(!raw.contains("SELECT 1"));
+        QVERIFY(ev.value(QStringLiteral("kind")).toString() != QLatin1String("audit_write_error"));
+        QVERIFY(ev.value(QStringLiteral("tool_name")).toString() != canary);
+        tel.notifyTelemetryAck(ev.value(QStringLiteral("event_id")).toString(), QStringLiteral("accepted"));
+    }
+
+    // 5. TEL-04..05: Sink throwing exception & recursive logging -> ZERO recursion
+    tel.unregisterTelemetrySink(tok);
+    int sinkCalls = 0;
+    const quint64 badTok = tel.registerTelemetrySink([&](const QJsonObject &) {
+        ++sinkCalls;
+        AiRuntimeTelemetry::instance().recordAuditWriteError(QStringLiteral("recursive audit err"));
+        AiRuntimeTelemetry::instance().recordToolExecution(
+            QStringLiteral("build_dwg_drawing"), 20000, true, false, true);
+        throw std::runtime_error("simulated sink failure");
+    });
+    monoMs += 120000;
+    tel.recordGuiStall(750, QStringLiteral("dwg_build"));
+    tel.flushPendingTelemetry(true);
+    QCOMPARE(sinkCalls, 1);
+    const QJsonObject statsAfterBadSink = tel.telemetryPipelineStats();
+    QVERIFY(statsAfterBadSink.value(QStringLiteral("sink_errors")).toInteger() >= 1);
+    QVERIFY(statsAfterBadSink.value(QStringLiteral("recursion_suppressed")).toInteger() >= 1);
+    tel.unregisterTelemetrySink(badTok);
+
+    // 6. TEL-06..08: Controlled clock — 47 repeats max/sum, clock_skew, 2 runs, 2 threads, window boundary, quotas/reserve
+    tel.resetTelemetryStateForTests();
+    monoMs = 100000;
+    wallMs = 1798459200000LL; // 2026-12-28T12:00:00Z
+    tel.setClockOverride([&]() { return monoMs; }, [&]() { return wallMs; });
+    emittedAnomalies.clear();
+    emittedMetrics.clear();
+    tel.registerTelemetrySink(
+        [&](const QJsonObject &ev) { emittedAnomalies.append(ev); },
+        [&](const QJsonObject &mb) { emittedMetrics.append(mb); });
+    tel.setTelemetryContext(QJsonObject{
+        {QStringLiteral("env"), QStringLiteral("test")},
+        {QStringLiteral("host_kind"), QStringLiteral("standalone")},
+        {QStringLiteral("build_id"), QStringLiteral("b1")},
+        {QStringLiteral("aicore_build_id"), QStringLiteral("a1")},
+        {QStringLiteral("dwg_build_id"), QStringLiteral("d1")},
+        {QStringLiteral("app_version"), QStringLiteral("1.0")},
+        {QStringLiteral("aicore_version"), QStringLiteral("1.0")},
+        {QStringLiteral("dwg_core_version"), QStringLiteral("1.0")},
+        {QStringLiteral("qt_version"), QStringLiteral("6.10.1")},
+        {QStringLiteral("runner_type"), QStringLiteral("agent_runner")},
+        {QStringLiteral("execution_mode"), QStringLiteral("replay")},
+        {QStringLiteral("remote_enabled"), true}
+    });
+
+    const QString rA = tel.beginRunUuid(QStringLiteral("runA"));
+    const QString rB = tel.beginRunUuid(QStringLiteral("runB"));
+    qint64 expectedSum = 0;
+    qint64 expectedMax = 0;
+    qint64 firstDur = 100;
+    for (int i = 0; i < 47; ++i) {
+        const qint64 d = (i == 0) ? firstDur : (i == 20 ? 900 : 150);
+        expectedSum += d;
+        expectedMax = qMax(expectedMax, d);
+        if (i == 10) wallMs -= 5000; // simulate backward clock jump -> clock_skew
+        else wallMs += 100;
+        tel.recordToolExecution(QStringLiteral("dwg_edit_session"), d, false, false, false,
+                                QStringLiteral("io_write_failed"), QStringLiteral("e"), QStringLiteral("runA"));
+    }
+    tel.recordToolExecution(QStringLiteral("dwg_edit_session"), 222, false, false, false,
+                            QStringLiteral("io_write_failed"), QStringLiteral("e"), QStringLiteral("runB"));
+    monoMs += 60000; // close 60s window for both runA and runB (separate groups, same fingerprint!)
+    tel.flushPendingTelemetry(false);
+    // Process-level rate limit allows 1 emitted group / 60s / fingerprint; 2nd stays pending!
+    QCOMPARE(emittedAnomalies.size(), 1);
+    QCOMPARE(tel.telemetryPipelineStats().value(QStringLiteral("pending_groups")).toInt(), 1);
+    // Advance 30s -> still rate limited
+    monoMs += 30000;
+    tel.flushPendingTelemetry(false);
+    QCOMPARE(emittedAnomalies.size(), 1);
+    // Advance another 30s (60s since first emit) -> 2nd group emits!
+    monoMs += 30000;
+    tel.flushPendingTelemetry(false);
+    QCOMPARE(emittedAnomalies.size(), 2); // separate groups for runA and runB!
+    bool checkedA = false, checkedB = false;
+    for (const QJsonObject &ev : emittedAnomalies) {
+        if (ev.value(QStringLiteral("run_id")).toString() == rA) {
+            QCOMPARE(ev.value(QStringLiteral("occurrence_count")).toInt(), 47);
+            QCOMPARE(ev.value(QStringLiteral("duration_ms")).toInteger(), firstDur);
+            QCOMPARE(ev.value(QStringLiteral("max_duration_ms")).toInteger(), expectedMax);
+            QCOMPARE(ev.value(QStringLiteral("total_duration_ms")).toInteger(), expectedSum);
+            QVERIFY(ev.value(QStringLiteral("details")).toObject().value(QStringLiteral("clock_skew")).toBool(false));
+            checkedA = true;
+        } else if (ev.value(QStringLiteral("run_id")).toString() == rB) {
+            QCOMPARE(ev.value(QStringLiteral("occurrence_count")).toInt(), 1);
+            QCOMPARE(ev.value(QStringLiteral("duration_ms")).toInteger(), 222LL);
+            QCOMPARE(ev.value(QStringLiteral("max_duration_ms")).toInteger(), 222LL);
+            QCOMPARE(ev.value(QStringLiteral("total_duration_ms")).toInteger(), 222LL);
+            checkedB = true;
+        }
+        tel.notifyTelemetryAck(ev.value(QStringLiteral("event_id")).toString(), QStringLiteral("accepted"));
+    }
+    QVERIFY(checkedA && checkedB);
+
+    // Retry preserves event_id & body without consuming rate limit or quota
+    emittedAnomalies.clear();
+    tel.recordToolExecution(QStringLiteral("dwg_edit_session"), 100, false, false, false,
+                            QStringLiteral("io_write_failed"), QStringLiteral("e"), QStringLiteral("runA"));
+    monoMs += 60000;
+    tel.flushPendingTelemetry(true);
+    QCOMPARE(emittedAnomalies.size(), 1);
+    const QString retryEvId = emittedAnomalies.first().value(QStringLiteral("event_id")).toString();
+    tel.notifyTelemetryAck(retryEvId, QStringLiteral("failed")); // retry preserves event_id & body
+    emittedAnomalies.clear();
+    tel.flushPendingTelemetry(false);
+    QCOMPARE(emittedAnomalies.size(), 1);
+    QCOMPARE(emittedAnomalies.first().value(QStringLiteral("event_id")).toString(), retryEvId);
+    tel.notifyTelemetryAck(retryEvId, QStringLiteral("duplicate")); // counted once
+
+    // Quotas: 20 normal + 5 reserve (sev 3-4) per session
+    tel.rotateSession(QStringLiteral("quota_test"));
+    const QStringList tools26 = {
+        "analyze_mep_network","ask_user_options","assemble_expertise_booklet","assemble_volume_release",
+        "audit_dwg","audit_excel_formulas","audit_ifc_model","audit_normative_references",
+        "audit_project_consistency","audit_purge_dwg","build_cad_3d","build_dwg",
+        "build_dwg_drawing","build_dwg_from_twin","build_excel_pro","build_expertise_response_docx",
+        "build_gost_docx","build_gost_xlsx","build_ifc_from_twin","build_project_package_from_twin",
+        "build_revision_change_register","check_project_sync","compare_document_versions","convert_cad_bim",
+        "convert_to_pdf","coordinate_project_drawings"
+    };
+    for (int i = 0; i < 20; ++i) {
+        // sev 2 (tool_slow) fills 20 normal slots
+        tel.recordToolExecution(tools26.at(i), 15000 + i, true, false, true);
+    }
+    // 21st sev 2 -> dropped by session_quota
+    tel.recordToolExecution(tools26.at(20), 15020, true, false, true);
+    // Next 5 sev 3 (tool_error) -> consume 5 reserve slots
+    for (int i = 20; i < 25; ++i) {
+        tel.recordToolExecution(tools26.at(i), 100, false, false, false, QStringLiteral("io_write_failed"));
+    }
+    // 6th sev 3 -> dropped by session_reserve_exhausted
+    tel.recordToolExecution(tools26.at(25), 100, false, false, false, QStringLiteral("io_write_failed"));
+
+    const QJsonObject qStats = tel.telemetryPipelineStats();
+    QCOMPARE(qStats.value(QStringLiteral("session_normal_used")).toInt(), 20);
+    QCOMPARE(qStats.value(QStringLiteral("session_reserve_used")).toInt(), 5);
+    const QJsonObject drops = qStats.value(QStringLiteral("dropped_by_reason")).toObject();
+    QCOMPARE(drops.value(QStringLiteral("session_quota")).toInt(), 1);
+    QCOMPARE(drops.value(QStringLiteral("session_reserve_exhausted")).toInt(), 1);
+
+    // 7. 2-thread concurrency smoke
+    QThread *t1 = QThread::create([&]() {
+        for (int i = 0; i < 25; ++i) {
+            tel.recordMetricsDelta(QStringLiteral("tool_attempt"), QStringLiteral("succeeded"), 50,
+                                   QJsonObject{{QStringLiteral("tool_name"), QStringLiteral("get_context")}});
+        }
+    });
+    QThread *t2 = QThread::create([&]() {
+        for (int i = 0; i < 25; ++i) {
+            tel.recordMetricsDelta(QStringLiteral("tool_attempt"), QStringLiteral("technical_failed"), 100,
+                                   QJsonObject{{QStringLiteral("tool_name"), QStringLiteral("get_context")}});
+        }
+    });
+    t1->start(); t2->start();
+    QVERIFY(t1->wait(5000)); QVERIFY(t2->wait(5000));
+    delete t1; delete t2;
+
+    // 8. Histogram boundaries [100, 350, 600, 1000, 5000, 15000, +inf) strict '<'
+    const QVector<qint64> boundarySamples = {99, 100, 349, 350, 599, 600, 999, 1000, 4999, 5000, 14999, 15000};
+    for (qint64 d : boundarySamples) {
+        tel.recordMetricsDelta(QStringLiteral("tool_attempt"), QStringLiteral("succeeded"), d,
+                               QJsonObject{{QStringLiteral("tool_name"), QStringLiteral("audit_dwg")}});
+    }
+    emittedMetrics.clear();
+    tel.flushPendingTelemetry(false);
+    QCOMPARE(emittedMetrics.size(), 1);
+    bool foundAuditBuckets = false;
+    for (const QJsonValue &ev : emittedMetrics.first().value(QStringLiteral("entries")).toArray()) {
+        const QJsonObject e = ev.toObject();
+        if (e.value(QStringLiteral("tool_name")).toString() == QLatin1String("audit_dwg")) {
+            const QJsonArray hb = e.value(QStringLiteral("histogram_buckets")).toArray();
+            QCOMPARE(hb.size(), 7);
+            QCOMPARE(hb.at(0).toInt(), 1); // 99
+            QCOMPARE(hb.at(1).toInt(), 2); // 100, 349
+            QCOMPARE(hb.at(2).toInt(), 2); // 350, 599
+            QCOMPARE(hb.at(3).toInt(), 2); // 600, 999
+            QCOMPARE(hb.at(4).toInt(), 2); // 1000, 4999
+            QCOMPARE(hb.at(5).toInt(), 2); // 5000, 14999
+            QCOMPARE(hb.at(6).toInt(), 1); // 15000
+            QCOMPARE(e.value(QStringLiteral("timed_count")).toInt(), 12);
+            QCOMPARE(e.value(QStringLiteral("completed")).toInt(), 12);
+            foundAuditBuckets = true;
+        }
+    }
+    QVERIFY(foundAuditBuckets);
+
+    // 9. Single-count verification across Sink A (executeTool), Sink B (executeBackgroundTool), and denied admission
+    tel.notifyTelemetryAck(emittedMetrics.first().value(QStringLiteral("batch_id")).toString(),
+                           QStringLiteral("accepted"), true);
+    emittedMetrics.clear();
+    AiAgentService svc;
+    // Sink A call (built-in lightweight tool)
+    const QJsonObject rOk = svc.executeTool(QStringLiteral("get_domain_guide"), QJsonObject{});
+    Q_UNUSED(rOk);
+    // Denied admission call (invalid channel runCtx)
+    AiRunContext badRun = AiRunContext::create(QStringLiteral("nonexistent_channel"), AiToolExecutionContext::makeTrustedProgrammatic());
+    const QJsonObject rDen = svc.executeTool(QStringLiteral("get_context"), QJsonObject{}, badRun);
+    QVERIFY(rDen.value(QStringLiteral("denied")).toBool());
+    // Sink B direct background call (unsupported tool returns error -> technical_failed once)
+    const QJsonObject rBg = AiAgentService::executeBackgroundTool(QStringLiteral("audit_dwg"), QJsonObject{});
+    Q_UNUSED(rBg);
+
+    tel.flushPendingTelemetry(false);
+    QCOMPARE(emittedMetrics.size(), 1);
+    qint64 toolAttempts = 0;
+    qint64 admissionDenied = 0;
+    for (const QJsonValue &ev : emittedMetrics.first().value(QStringLiteral("entries")).toArray()) {
+        const QJsonObject e = ev.toObject();
+        if (e.value(QStringLiteral("unit")).toString() == QLatin1String("tool_attempt")) {
+            toolAttempts += e.value(QStringLiteral("completed")).toInteger();
+            QCOMPARE(e.value(QStringLiteral("denied")).toInteger(), 0LL);
+        } else if (e.value(QStringLiteral("unit")).toString() == QLatin1String("admission")) {
+            admissionDenied += e.value(QStringLiteral("denied")).toInteger();
+        }
+    }
+    QCOMPARE(toolAttempts, 2LL); // 1 Sink A + 1 Sink B (denied call NOT counted as tool_attempt!)
+    QVERIFY(admissionDenied >= 1LL);
+
+    // Also verify deliverable structured anomaly detector (duplicate + missing)
+    AiSessionDeliverables deliv;
+    for (int i = 0; i < 4; ++i) {
+        AiDeliverablePublishInput in;
+        in.filePath = tmpDir.filePath(QStringLiteral("independent_%1.docx").arg(i));
+        in.kind = QStringLiteral("docx");
+        in.sizeBytes = 1234;
+        in.sourceTool = QStringLiteral("build_gost_docx");
+        deliv.publish(in);
+    }
+    const QList<QJsonObject> sAnoms = deliv.detectStructuredAnomalies(true);
+    bool hasDup = false, hasMissing = false;
+    for (const QJsonObject &sa : sAnoms) {
+        if (sa.value(QStringLiteral("reason")).toString() == QLatin1String("duplicate")) hasDup = true;
+        if (sa.value(QStringLiteral("reason")).toString() == QLatin1String("missing")) hasMissing = true;
+    }
+    QVERIFY(hasDup && hasMissing);
+}

@@ -519,6 +519,75 @@ QStringList AiSessionDeliverables::detectAnomalies() const
     return warnings;
 }
 
+QList<QJsonObject> AiSessionDeliverables::detectStructuredAnomalies(bool checkDiskExistence) const
+{
+    QList<QJsonObject> out;
+    QHash<QString, QList<AiDeliverableSlot>> byKind;
+    QHash<QString, int> pathCounts;
+    int missingCount = 0;
+    QString firstMissingKind;
+
+    for (const auto &s : mSlots) {
+        const QString p = s.current.filePath.trimmed();
+        if (p.isEmpty()) continue;
+        const QString np = normCleanPath(p);
+        pathCounts[np] = pathCounts.value(np, 0) + 1;
+        if (!s.kind.isEmpty()) byKind[s.kind].append(s);
+        if (checkDiskExistence && s.current.sizeBytes > 0) {
+            const QFileInfo fi(p);
+            if (!fi.exists() || !fi.isFile()) {
+                ++missingCount;
+                if (firstMissingKind.isEmpty()) firstMissingKind = s.kind;
+            }
+        }
+    }
+
+    // Duplicate same-kind slots without distinct plot_id (>3)
+    for (auto it = byKind.cbegin(); it != byKind.cend(); ++it) {
+        int nonPlotSlots = 0;
+        QString sourceTool;
+        for (const auto &s : it.value()) {
+            if (!s.targetKey.startsWith(QLatin1String("plot:"), Qt::CaseInsensitive)) {
+                ++nonPlotSlots;
+                if (sourceTool.isEmpty()) sourceTool = s.current.sourceTool;
+            }
+        }
+        if (nonPlotSlots > 3) {
+            out.append(QJsonObject{
+                {QStringLiteral("reason"), QStringLiteral("duplicate")},
+                {QStringLiteral("format"), it.key()},
+                {QStringLiteral("tool_name"), sourceTool},
+                {QStringLiteral("expected_count"), 3},
+                {QStringLiteral("actual_count"), qMin(nonPlotSlots, 65535)}
+            });
+        }
+    }
+
+    // Exact duplicate active file paths across distinct slots
+    for (auto it = pathCounts.cbegin(); it != pathCounts.cend(); ++it) {
+        if (it.value() > 1) {
+            const QString ext = QFileInfo(it.key()).suffix().toLower();
+            out.append(QJsonObject{
+                {QStringLiteral("reason"), QStringLiteral("duplicate")},
+                {QStringLiteral("format"), ext.isEmpty() ? QStringLiteral("other") : ext},
+                {QStringLiteral("expected_count"), 1},
+                {QStringLiteral("actual_count"), qMin(it.value(), 65535)}
+            });
+        }
+    }
+
+    if (missingCount > 0) {
+        out.append(QJsonObject{
+            {QStringLiteral("reason"), QStringLiteral("missing")},
+            {QStringLiteral("format"), firstMissingKind.isEmpty() ? QStringLiteral("other") : firstMissingKind},
+            {QStringLiteral("expected_count"), qMin(mSlots.size(), 65535)},
+            {QStringLiteral("actual_count"), qMax(0, mSlots.size() - missingCount)}
+        });
+    }
+
+    return out;
+}
+
 QJsonArray AiSessionDeliverables::toJson() const
 {
     auto revToJson = [](const AiDeliverableRevision &r) {
