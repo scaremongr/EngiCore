@@ -38,3 +38,7 @@ ui_*.h
 .env
 .env.*
 !.env.example
+
+# Python QA scripts
+__pycache__/
+*.pyc
