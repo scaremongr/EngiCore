@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "qa_run_id": "case_02_duplicate_revision",
+  "overall_status": "PASS",
+  "levels": {
+    "qtest": {
+      "status": "PASS",
+      "mandatory": true,
+      "reason": "Synthetic QTest suite passed",
+      "duration_ms": 290
+    },
+    "replay": {
+      "status": "PASS",
+      "mandatory": true,
+      "reason": "Loopback replay completed",
+      "duration_ms": 290
+    },
+    "telemetry": {
+      "status": "PASS",
+      "mandatory": true,
+      "reason": "Telemetry log collected"
+    },
+    "live_llm": {
+      "status": "NOT RUN",
+      "mandatory": false,
+      "reason": "Live LLM API calls disabled in contract mode"
+    }
+  },
+  "checks": [
+    {
+      "check_id": "pqa01_deliverables_check",
+      "level": "qtest",
+      "expected": "PQA-01 synthetic invariant check",
+      "observed": "QTest returned PASS",
+      "status": "PASS",
+      "duration_ms": 290,
+      "evidence_refs": [
+        "timeline.jsonl"
+      ],
+      "uncovered_levels": [
+        "live_llm"
+      ]
+    }
+  ]
+}

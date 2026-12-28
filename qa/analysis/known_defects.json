@@ -1,0 +1,101 @@
+{
+  "schema_version": 1,
+  "policy": {
+    "signature_match_auto_merge": false,
+    "recurrence_parallel_route_audit_threshold": 2,
+    "notes": "Anomaly signature assists candidate lookup only; matching signature alone never merges distinct defects. A 2nd recurrence triggers mandatory parallel-route audit."
+  },
+  "defects": [
+    {
+      "defect_id": "KD-W7-001",
+      "title": "Stale preview image cached by file path instead of artifact revision",
+      "scenario_id": "PQA-01",
+      "invariant": "latest_revision_single_active_preview",
+      "anomaly_signature": "deliverable_anomaly:stale:preview_hash_mismatch",
+      "version_introduced": "1.0.8",
+      "version_fixed": "1.1.0",
+      "minimal_replay": {
+        "scenario_id": "PQA-01",
+        "seed": 20261228
+      },
+      "root_cause": "Preview renderer cache keyed by logical file path instead of (target_id, revision_id, content_sha256)",
+      "verified_commit": "621ed69",
+      "regression_history": [
+        {
+          "version": "1.1.0-rc1",
+          "commit": "a084231",
+          "detected_at_utc": "2026-12-20T10:15:00Z",
+          "run_id": "hist-run-001",
+          "notes": "First recurrence after preview pane refactor"
+        },
+        {
+          "version": "1.1.0-rc2",
+          "commit": "277267f",
+          "detected_at_utc": "2026-12-27T14:30:00Z",
+          "run_id": "hist-run-002",
+          "notes": "Second recurrence via secondary legacy preview reload route"
+        }
+      ],
+      "parallel_route_audit_required": true
+    },
+    {
+      "defect_id": "KD-W7-002",
+      "title": "Duplicate active DWG revisions for same logical target",
+      "scenario_id": "PQA-01",
+      "invariant": "single_active_revision_per_target_format",
+      "anomaly_signature": "deliverable_anomaly:duplicate:dwg",
+      "version_introduced": "1.0.9",
+      "version_fixed": "1.1.0",
+      "minimal_replay": {
+        "scenario_id": "PQA-01",
+        "seed": 20261229
+      },
+      "root_cause": "Temporary filename rename during multi-turn DWG edit failed to supersede previous active revision record",
+      "verified_commit": "b333c33",
+      "regression_history": [
+        {
+          "version": "1.1.0-rc1",
+          "commit": "a084231",
+          "detected_at_utc": "2026-12-21T09:00:00Z",
+          "run_id": "hist-run-003",
+          "notes": "Single recurrence in multi-turn rename test"
+        }
+      ],
+      "parallel_route_audit_required": false
+    },
+    {
+      "defect_id": "KD-W7-003",
+      "title": "Allowed Vision scenario serializes 0 image bytes to HTTP server",
+      "scenario_id": "PQA-04",
+      "invariant": "vision_allowed_transmits_image_bytes",
+      "anomaly_signature": "transport:vision_allowed_zero_bytes",
+      "version_introduced": "1.0.10",
+      "version_fixed": "1.1.0",
+      "minimal_replay": {
+        "scenario_id": "PQA-04",
+        "seed": 20261230
+      },
+      "root_cause": "Multipart/base64 image attachment dropped during request serializer fallback when profile capabilities defaulted to text-only",
+      "verified_commit": "b421098",
+      "regression_history": [],
+      "parallel_route_audit_required": false
+    },
+    {
+      "defect_id": "KD-W7-004",
+      "title": "GUI stall exceeding 350ms not captured by internal watchdog telemetry",
+      "scenario_id": "PQA-02",
+      "invariant": "gui_stall_detected_by_watchdog",
+      "anomaly_signature": "telemetry:missed_gui_stall_watchdog",
+      "version_introduced": "1.0.11",
+      "version_fixed": "1.1.0",
+      "minimal_replay": {
+        "scenario_id": "PQA-02",
+        "seed": 20261231
+      },
+      "root_cause": "Watchdog timer ran on the blocked GUI event loop instead of an independent monitor thread",
+      "verified_commit": "277267f",
+      "regression_history": [],
+      "parallel_route_audit_required": false
+    }
+  ]
+}

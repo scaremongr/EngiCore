@@ -1,0 +1,22 @@
+{
+  "active_deliverables": [
+    {
+      "logical_target": "plan_floor_1",
+      "format": "dwg",
+      "revision": 9,
+      "path": "documents/dwg_a_rev9.json"
+    },
+    {
+      "logical_target": "plan_floor_1",
+      "format": "dwg",
+      "revision": 10,
+      "path": "documents/dwg_a_rev10.json"
+    },
+    {
+      "logical_target": "plan_floor_1",
+      "format": "pdf",
+      "revision": 10,
+      "path": "documents/pdf_a_rev10.json"
+    }
+  ]
+}

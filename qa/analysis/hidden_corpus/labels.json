@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "corpus_name": "w7_4_03_hidden_synthetic_corpus",
+  "case_count": 6,
+  "planted_defect_count": 4,
+  "clean_twin_count": 2,
+  "cases": [
+    {
+      "case_id": "case_01_stale_preview_green_qtest",
+      "kind": "planted_defect",
+      "scenario_id": "PQA-01",
+      "severity": "critical",
+      "expected_invariant": "latest_revision_single_active_preview",
+      "expected_finding_count": 1,
+      "qtest_status": "PASS"
+    },
+    {
+      "case_id": "case_02_duplicate_revision",
+      "kind": "planted_defect",
+      "scenario_id": "PQA-01",
+      "severity": "high",
+      "expected_invariant": "single_active_revision_per_target_format",
+      "expected_finding_count": 1,
+      "qtest_status": "PASS"
+    },
+    {
+      "case_id": "case_03_dropped_vision_bytes",
+      "kind": "planted_defect",
+      "scenario_id": "PQA-04",
+      "severity": "critical",
+      "expected_invariant": "vision_allowed_transmits_image_bytes",
+      "expected_finding_count": 1,
+      "qtest_status": "PASS"
+    },
+    {
+      "case_id": "case_04_missed_watchdog_stall",
+      "kind": "planted_defect",
+      "scenario_id": "PQA-02",
+      "severity": "high",
+      "expected_invariant": "gui_stall_detected_by_watchdog",
+      "expected_finding_count": 1,
+      "qtest_status": "PASS"
+    },
+    {
+      "case_id": "case_05_clean_policy_deny",
+      "kind": "clean_twin",
+      "scenario_id": "PQA-04",
+      "severity": null,
+      "expected_invariant": null,
+      "expected_finding_count": 0,
+      "qtest_status": "PASS"
+    },
+    {
+      "case_id": "case_06_clean_user_cancel",
+      "kind": "clean_twin",
+      "scenario_id": "PQA-02",
+      "severity": null,
+      "expected_invariant": null,
+      "expected_finding_count": 0,
+      "qtest_status": "PASS"
+    }
+  ]
+}

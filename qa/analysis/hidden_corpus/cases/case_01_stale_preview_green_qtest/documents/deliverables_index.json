@@ -1,0 +1,19 @@
+{
+  "active_deliverables": [
+    {
+      "logical_target": "plan_floor_1",
+      "format": "dwg",
+      "revision": 10,
+      "path": "documents/dwg_a_rev10.json",
+      "expected_preview_sha256": "7aa0d151e0c8a2270f1487acb4bbae1f0a18369e873b8f341d2f2c8b89385b3a"
+    }
+  ],
+  "history": [
+    {
+      "logical_target": "plan_floor_1",
+      "format": "dwg",
+      "revision": 9,
+      "preview_sha256": "2a0a19cbf58c3ed662433ad70da0fb35c8f279cd62bc9191b0182251216e3fa1"
+    }
+  ]
+}
