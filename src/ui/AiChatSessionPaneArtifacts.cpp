@@ -491,7 +491,7 @@ void AiChatSessionPane::updateAttachmentsBar()
             : QStringLiteral("<br>🧩 Project Twin: <b>%1</b>").arg(twinStatus.toHtmlEscaped());
         const QString tip = QStringLiteral(
             "<div><b>📁 %1</b> (%2%3 файлов)<br><code>%4</code>%5%6<br>"
-            "<span style='color:#16a34a;'>🛡 Доступ ИИ: только чтение и staging внутри папки</span><br>"
+            "<span style='color:#15803d;'>🛡 Доступ ИИ: только чтение и staging внутри папки</span><br>"
             "<span style='color:#2563eb;'>📂 Нажмите — открыть папку в Проводнике</span></div>")
             .arg(dfi.fileName().toHtmlEscaped())
             .arg(fileCnt)
@@ -1500,13 +1500,16 @@ QList<QPair<QString, QString>> AiChatSessionPane::generatedArtifactFiles() const
         for (int i = cards.size() - 1; i >= 0; --i) {
             if (out.size() >= 24) return;
             const auto &fc = cards.at(i);
+            if (fc.isInput) continue;
             const QFileInfo fi(fc.filePath.trimmed());
             if (!fi.exists() || !fi.isFile()) continue;
             const QString absPath = QDir::cleanPath(fi.absoluteFilePath());
             const QString normKey = absPath.toLower();
             if (seen.contains(normKey)) continue;
             seen.insert(normKey);
-            const QString lbl = fc.label.trimmed().isEmpty() ? fi.fileName() : fc.label.trimmed();
+            const QString draft = draftTargetName(absPath);
+            const QString lbl = !draft.isEmpty() ? tr("%1 (черновик)").arg(draft)
+                : (fc.label.trimmed().isEmpty() ? fi.fileName() : fc.label.trimmed());
             out.append({absPath, lbl});
         }
     };
@@ -2256,7 +2259,8 @@ void AiChatSessionPane::recordTurnFinalVisualsAndFiles(const QString &toolName,
     }
 
     QList<AiChatImageItem> effectiveImgs = imgs;
-    QList<AiChatFileCard> effectiveFiles = files;
+    QList<AiChatFileCard> effectiveFiles;
+    for (const AiChatFileCard &fc : files) if (!fc.isInput) effectiveFiles.append(fc);
 
     if (!effectiveFiles.isEmpty()) {
         // First prune obsolete files from EARLIER steps only (never let sibling outputs from
@@ -2494,7 +2498,7 @@ void AiChatSessionPane::updateDeliverablesBar()
         const auto &files = mTranscript.at(i).files;
         for (int j = files.size() - 1; j >= 0; --j) {
             const auto &fc = files.at(j);
-            if (fc.superseded) continue;
+            if (fc.superseded || fc.isInput) continue;
             const QFileInfo fi(fc.filePath.trimmed());
             if (!fi.exists() || !fi.isFile()) continue;
             const QString pathKey = QDir::cleanPath(fi.absoluteFilePath()).toLower();
@@ -2525,8 +2529,11 @@ void AiChatSessionPane::updateDeliverablesBar()
     for (const auto &fc : active) {
         const QFileInfo fi(fc.filePath);
         const QString ext = fi.suffix().toLower();
-        const QString dispName = fc.label.isEmpty() ? fi.fileName() : fc.label;
-        const QString verTag = fc.versionNum >= 2
+        const QString draft = draftTargetName(fc.filePath);
+        const QString dispName = !draft.isEmpty() ? draft : (fc.label.isEmpty() ? fi.fileName() : fc.label);
+        const QString verTag = !draft.isEmpty()
+            ? tr("Черновик")
+            : fc.versionNum >= 2
             ? tr("✓ v%1").arg(fc.versionNum)
             : tr("✓ Итог");
         const QString icon = (ext == QLatin1String("pdf")) ? QStringLiteral("📕")

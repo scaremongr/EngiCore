@@ -4,7 +4,6 @@
 
 #include <QCryptographicHash>
 #include <QDir>
-#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -413,13 +412,15 @@ QStringList AiWorkspaceOverlay::listVirtualFilesInDir(const QString &dirPath,
 
     QHash<QString, QString> merged; // normalized logical key -> resolved readable path
     if (QFileInfo(dirCanon).isDir()) {
-        QDirIterator it(dirCanon,
-                        QDir::Files | QDir::NoDotAndDotDot,
-                        recursive ? QDirIterator::Subdirectories : QDirIterator::NoIteratorFlags);
-        while (it.hasNext()) {
-            const QString fp = QDir::cleanPath(it.next());
-            if (!matchesExtensionFilter(fp, extensions)) continue;
-            merged.insert(normalizeKey(fp), fp);
+        const auto add = [&](const QFileInfo &fi) {
+            const QString fp = QDir::cleanPath(fi.filePath());
+            if (matchesExtensionFilter(fp, extensions)) merged.insert(normalizeKey(fp), fp);
+            return true;
+        };
+        if (recursive) {
+            AiFileBoundaryPolicy::walkTree(dirCanon, QDir::Files, add);
+        } else {
+            for (const QFileInfo &fi : QDir(dirCanon).entryInfoList(QDir::Files)) add(fi);
         }
     }
 
@@ -832,7 +833,9 @@ QJsonObject AiWorkspaceOverlay::executeTool(AiAgentService &service,
             {QStringLiteral("ok"), false},
             {QStringLiteral("denied"), true},
             {QStringLiteral("denial_code"), QStringLiteral("write_path_outside_boundary")},
-            {QStringLiteral("error"), rwErr}
+            {QStringLiteral("error"), rwErr},
+            {QStringLiteral("hint"), QStringLiteral("Файлы можно сохранять только в папку: %1")
+                                         .arg(QDir::toNativeSeparators(mWorkspaceRoots.value(0)))}
         };
     }
 

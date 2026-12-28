@@ -56,6 +56,7 @@ namespace AiDwgCore.Rendering
 
         public Box2D ViewBounds => _viewBounds;
         public double UnitsPerMm => _unitsPerMm;
+        public double CurveTolerance => 0.1 / Math.Max(1e-300, _scale);
         public int ImageWidth => _bitmap.Width;
         public int ImageHeight => _bitmap.Height;
         public SKBitmap RawBitmap => _bitmap;
@@ -643,11 +644,13 @@ namespace AiDwgCore.Rendering
             }
 
             double capRatio = resolvedTtf != null ? resolvedTtf.CapToEmRatio : TextMetrics.CapToEmRatio;
-            float emPx = (float)Math.Max(1.2, Math.Min(160.0, pxCap * capRatio));
+            float emPx = (float)Math.Max(1.2, Math.Min(4000.0, pxCap * capRatio));
             var anchorScreen = WorldToScreen(worldAnchor);
             if (Math.Abs(anchorScreen.X) > 50000 || Math.Abs(anchorScreen.Y) > 50000) return;
 
             string display = text.Length > 8000 ? text.Substring(0, 8000) + "…" : text;
+            var glyphs = resolvedTtf ?? TrueTypeFontData.TryLoadSystemFont();
+            if (glyphs != null) display = glyphs.Displayable(display);
             var lines = display.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
             float angleDegScreen = (float)(-rotationRad * 180.0 / Math.PI);
 
@@ -661,7 +664,7 @@ namespace AiDwgCore.Rendering
                 double trk = (textStyle.HasValue && textStyle.Value.Tracking > 0.05)
                     ? Math.Max(0.5, Math.Min(2.5, textStyle.Value.Tracking))
                     : 1.0;
-                float wf = (float)(Math.Max(0.10, Math.Min(5.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor)) * trk);
+                float wf = (float)(Math.Max(0.10, Math.Min(5.0, widthFactor > 0.05 ? widthFactor : TextMetrics.DefaultWidthFactor)));
                 if (Math.Abs(wf - 1.0f) > 0.02f)
                     _canvas.Scale(wf, 1.0f);
 
@@ -722,7 +725,7 @@ namespace AiDwgCore.Rendering
                 {
                     if (!string.IsNullOrEmpty(lines[li]))
                     {
-                        float lw = font.MeasureText(lines[li]);
+                        float lw = font.MeasureText(lines[li]) * (float)trk;
                         lineWidths[li] = lw;
                         if (lw > maxLineW) maxLineW = lw;
                     }
@@ -743,7 +746,18 @@ namespace AiDwgCore.Rendering
                     float dx = isCenter ? -lw * 0.5f : (isRight ? -lw : 0f);
                     float lineCapTop = capTop0 + li * lineStepPx;
                     float baselineY = lineCapTop + (float)pxCap;
-                    _canvas.DrawText(ln, dx, baselineY, SKTextAlign.Left, font, paint);
+                    if (Math.Abs(trk - 1.0) < 1e-3)
+                    {
+                        _canvas.DrawText(ln, dx, baselineY, SKTextAlign.Left, font, paint);
+                        continue;
+                    }
+                    // Tracking (\T) moves the characters apart, it does not stretch them.
+                    foreach (char c in ln)
+                    {
+                        string cs = c.ToString();
+                        _canvas.DrawText(cs, dx, baselineY, SKTextAlign.Left, font, paint);
+                        dx += font.MeasureText(cs) * (float)trk;
+                    }
                 }
                 }
                 finally

@@ -2,7 +2,11 @@
 // on 127.0.0.1:0 plays the provider, and this very binary plays the subscription CLI.
 
 #include "AiCliSubscriptionBackend.h"
+#include "AiAgentService.h"
 #include "AiLlmClient.h"
+#include "AiDomainGuide.h"
+#include "AiMessageDialect.h"
+#include "runtime/AiAgentRunner.h"
 #include "runtime/AiModelTransport.h"
 
 #include <QBuffer>
@@ -485,6 +489,21 @@ private slots:
     void testS404TruncatedToolCallGetsRecoveryHint();
     void testS404TruncatedTextIsContinued();
     void testS404FailedContinuationKeepsFirstPart();
+    void testIncompleteReasonOfFinishedStreams_data();
+    void testIncompleteReasonOfFinishedStreams();
+    void testInterruptedStreamKeepsTextButNotCutCalls();
+    void testRunnerMarksIncompleteAnswer();
+    void testRunnerFitsRequestToWindow();
+    void testRunnerRecoversFromOverflow();
+    void testRunnerCorrectsUnofferedTextCall();
+    void testCompactionReadsTextOfImageMessages();
+    void testLocalServerIsAskedForRealWindow();
+    void testTextToolCallsOnlyWhenMeant_data();
+    void testTextToolCallsOnlyWhenMeant();
+    void testServerWithoutToolSupportUsesText();
+    void testChatTemplateLimitsAreLearned();
+    void testCapabilitiesPreferWhatTheServerSays();
+    void testMessagesForStrictTemplates();
 
     void testS405CachedTokensInEveryDialect();
     void testS405SeveralImagesInOneToolTurn();
@@ -495,7 +514,7 @@ private slots:
     void testS405TransportMetadataAndReplay();
 
     void testS406AnthropicAgentLoopKeepsEverySignature();
-    void testS406DeepSeekReasoningFollowsTheOpenTurn();
+    void testS406DeepSeekReasoningOfAllTurnsReturns();
     void testS406SeveralRejectedParametersInOneDialogue();
     void testS406AbortOfHungStream();
     void testS406AbortBeforeRetryAndDestruction();
@@ -776,10 +795,10 @@ void tst_AiLlmTransport::testS402TurnReasoningIsStoredByBothParsers()
             sampleTools());
         QCOMPARE(body["messages"].toArray().at(1).toObject()["reasoning_content"].toString(), QStringLiteral("Сначала слои."));
     }
-    // A plain answer carries no reasoning into history.
+    // A plain answer keeps its reasoning too: DeepSeek with tools requires the reasoning of all turns.
     const AiLlmResponse plain = AiLlmClient::parseOpenAiSseStream(
         openAiChunk({{"reasoning_content", "x"}}) + openAiChunk({{"content", "ok"}}, "stop") + kDone);
-    QVERIFY(!plain.rawAssistantMessage.contains("_turn_reasoning"));
+    QCOMPARE(plain.rawAssistantMessage["_turn_reasoning"].toString(), QStringLiteral("x"));
 
     // OpenRouter: reasoning_details go back unmodified instead of plain text.
     const QJsonObject encrypted{{"type", "reasoning.encrypted"}, {"id", "r1"}, {"index", 1}, {"data", "ZGF0YQ=="}};
@@ -1345,6 +1364,449 @@ void tst_AiLlmTransport::testS404TruncatedTextIsContinued()
     QCOMPARE(limited.bodies.size(), 1);
 }
 
+void tst_AiLlmTransport::testIncompleteReasonOfFinishedStreams_data()
+{
+    QTest::addColumn<QString>("finish");
+    QTest::addColumn<QString>("expected");
+    // Words for a normal end differ between servers and must not mark a good answer as partial.
+    for (const char *normal : {"stop", "STOP", "end_turn", "eos_token", "eos", "tool_calls", "natural_end", "eot_id"}) {
+        QTest::newRow(normal) << QString::fromLatin1(normal) << QString();
+    }
+    QTest::newRow("openai limit") << "length" << "max_tokens";
+    QTest::newRow("mistral window") << "model_length" << "context_window";
+    QTest::newRow("filter") << "content_filter" << "content_filter";
+    QTest::newRow("gigachat filter") << "blacklist" << "content_filter";
+    QTest::newRow("deepseek overload") << "insufficient_system_resource" << "interrupted";
+    QTest::newRow("unknown limit") << "token_limit_reached" << "token_limit_reached";
+}
+
+void tst_AiLlmTransport::testIncompleteReasonOfFinishedStreams()
+{
+    QFETCH(QString, finish);
+    QFETCH(QString, expected);
+    const AiLlmResponse r = AiLlmClient::parseOpenAiSseStream(
+        openAiChunk({{"content", "Ответ."}}) + openAiChunk({}, finish) + kDone);
+    QVERIFY2(r.ok, qPrintable(r.error));
+    QCOMPARE(r.content, QStringLiteral("Ответ."));
+    QCOMPARE(r.incompleteReason, expected);
+    QCOMPARE(r.transport.finishReason, finish);
+    QCOMPARE(AiLlmClient::incompleteAnswerNote(r.incompleteReason).isEmpty(), expected.isEmpty());
+}
+
+void tst_AiLlmTransport::testInterruptedStreamKeepsTextButNotCutCalls()
+{
+    const AiLlmResponse text = AiLlmClient::parseOpenAiSseStream(openAiChunk({{"content", "Начало"}}));
+    QVERIFY(text.ok);
+    QCOMPARE(text.incompleteReason, QStringLiteral("stream_interrupted"));
+    // Some gateways send only [DONE] and never a reason.
+    QVERIFY(AiLlmClient::parseOpenAiSseStream(openAiChunk({{"content", "Всё"}}) + kDone).incompleteReason.isEmpty());
+
+    QJsonObject call = toolCall("c", "cad_script", "{\"path\":\"a.dw");
+    call.insert("index", 0);
+    QVERIFY(!AiLlmClient::parseOpenAiSseStream(openAiChunk({{"tool_calls", QJsonArray{call}}})).ok);
+
+    const AiLlmResponse failed = AiLlmClient::parseOpenAiSseStream(
+        openAiChunk({{"content", "Начало"}}) + "data: {\"error\":\"CUDA out of memory\"}\n\n" + kDone);
+    QVERIFY(!failed.ok);
+    QVERIFY(failed.error.contains("CUDA out of memory"));
+
+    // Thoughts cut by the limit are not an answer; a finished answer sent in the wrong field still is.
+    const QJsonObject thoughts{{"reasoning_content", "Пусть x = 5, тогда"}};
+    const AiLlmResponse cut = AiLlmClient::parseOpenAiSseStream(openAiChunk(thoughts) + openAiChunk({}, "length") + kDone);
+    QVERIFY(!cut.ok);
+    QVERIFY(cut.content.isEmpty());
+    QCOMPARE(AiLlmClient::parseOpenAiSseStream(openAiChunk(thoughts) + openAiChunk({}, "stop") + kDone).content,
+             QStringLiteral("Пусть x = 5, тогда"));
+
+    AiCliSubscriptionBackend::StreamAccumulator cli;
+    cli.feedStdoutLine("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Начало\"}}}\n");
+    QVERIFY(cli.finalizeResponse(0, QString(), QString()).incompleteReason.isEmpty());
+    QCOMPARE(cli.finalizeResponse(1, QStringLiteral("connection lost"), QString()).incompleteReason, QStringLiteral("interrupted"));
+}
+
+void tst_AiLlmTransport::testRunnerMarksIncompleteAnswer()
+{
+    AiRecordedTurn turn;
+    turn.responseId = QStringLiteral("r1");
+    turn.response.ok = true;
+    turn.response.content = QStringLiteral("Начало отчёта");
+    turn.response.incompleteReason = QStringLiteral("content_filter");
+    AiRecordedTurn loaded;
+    QVERIFY(AiRecordedTurn::fromJson(turn.toJson(), loaded));
+
+    AiAgentService service;
+    AiAgentRunnerConfig cfg;
+    AiAgentRunnerDeps deps;
+    deps.toolService = &service;
+    deps.transport = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{loaded});
+    AiAgentRunner runner(AiRunContext::create(QStringLiteral("interactive_chat"),
+                                              AiToolExecutionContext::makeTrustedProgrammatic()), cfg, deps);
+    runner.start(runner.stateVersion(), QStringLiteral("Составь отчёт"));
+    QCOMPARE(runner.state(), AiAgentRunState::Completed);
+    QCOMPARE(runner.deliveryStatus(), AiRunDeliveryStatus::PartialResult);
+    QVERIFY(runner.finalAnswer().startsWith(QStringLiteral("Начало отчёта")));
+    QVERIFY(runner.finalAnswer().contains(AiLlmClient::incompleteAnswerNote(QStringLiteral("content_filter"))));
+    // The note is for the reader; the model must not see it as its own words.
+    QCOMPARE(runner.messages().last().toObject()["content"].toString(), QStringLiteral("Начало отчёта"));
+}
+
+// Answers from a function and keeps what the runner has sent.
+class ScriptedTransport final : public IAiModelTransport
+{
+public:
+    explicit ScriptedTransport(std::function<AiLlmResponse(int)> answer) : mAnswer(std::move(answer)) {}
+    bool isOffline() const override { return true; }
+    void sendRequest(const AiModelRequest &req, StreamTextFn, FinishedFn onFinished) override
+    {
+        requests.append(req);
+        onFinished(QStringLiteral("r%1").arg(requests.size()), mAnswer(int(requests.size()) - 1));
+    }
+    void cancel() override {}
+    QList<AiModelRequest> requests;
+
+private:
+    std::function<AiLlmResponse(int)> mAnswer;
+};
+
+static AiLlmResponse textAnswer(const QString &text)
+{
+    AiLlmResponse r;
+    r.ok = true;
+    r.content = text;
+    r.rawAssistantMessage = QJsonObject{{"role", "assistant"}, {"content", text}};
+    return r;
+}
+
+static AiLlmResponse failedAnswer(const QString &error)
+{
+    AiLlmResponse r;
+    r.error = error;
+    return r;
+}
+
+struct RunnerCase {
+    std::shared_ptr<ScriptedTransport> transport;
+    AiAgentService service;
+    std::unique_ptr<AiAgentRunner> runner;
+    QStringList notices;
+
+    RunnerCase(int window, std::function<AiLlmResponse(int)> answer, const char *model, const QJsonArray &history = {},
+               const QString &prompt = QString())
+        : transport(std::make_shared<ScriptedTransport>(std::move(answer)))
+    {
+        AiAgentRunnerConfig cfg;
+        cfg.profile = makeProfile(AiProviderType::LmStudioOrVllm, QStringLiteral("http://127.0.0.1:1/v1"), QString::fromLatin1(model));
+        cfg.profile.contextWindowTokens = window;
+        cfg.contextWindowTokens = window;
+        cfg.toolScope = AiToolScope::All;
+        AiSystemPromptOptions opts;
+        opts.supportsVision = cfg.profile.supportsVision;
+        cfg.systemPrompt = prompt.isEmpty() ? AiDomainGuide::assembleSystemPrompt(opts) : prompt;
+        cfg.initialMessages = history;
+        AiAgentRunnerDeps deps;
+        deps.toolService = &service;
+        deps.transport = transport;
+        runner = std::make_unique<AiAgentRunner>(AiRunContext::create(QStringLiteral("interactive_chat"),
+                                                                      AiToolExecutionContext::makeTrustedProgrammatic()), cfg, deps);
+        runner->addObserver(transport, [this](const AiAgentEvent &ev) {
+            if (ev.kind == QLatin1String("model_capability_notice")) notices.append(ev.payload.value("id").toString());
+        });
+        runner->start(runner->stateVersion(), QStringLiteral("Проверь план первого этажа"));
+    }
+    static int bytes(const AiModelRequest &r)
+    {
+        return int(QJsonDocument(r.messages).toJson(QJsonDocument::Compact).size() + QJsonDocument(r.tools).toJson(QJsonDocument::Compact).size());
+    }
+};
+
+void tst_AiLlmTransport::testRunnerFitsRequestToWindow()
+{
+    const auto done = [](int) { return textAnswer(QStringLiteral("Готово")); };
+    RunnerCase large(200000, done, "fit-large");
+    QCOMPARE(large.runner->state(), AiAgentRunState::Completed);
+    QVERIFY(large.notices.isEmpty());
+
+    RunnerCase tight(16384, done, "fit-small");
+    QCOMPARE(tight.runner->state(), AiAgentRunState::Completed);
+    QCOMPARE(tight.transport->requests.size(), 1);
+    const AiModelRequest sent = tight.transport->requests.first();
+    QVERIFY(tight.notices.contains(QStringLiteral("economy_form")));
+    QVERIFY(!sent.tools.isEmpty());
+    QVERIFY(sent.tools.size() < large.transport->requests.first().tools.size());
+    // Cyrillic text takes at least two bytes a letter and about three bytes a token, schemas about four.
+    QVERIFY2(RunnerCase::bytes(sent) / 3 < 16384, qPrintable(QString::number(RunnerCase::bytes(sent))));
+    // Only the request is shortened: the history keeps the full instructions for a model with a larger window.
+    QVERIFY(sent.messages.first().toObject()["content"].toString().size()
+            < tight.runner->messages().first().toObject()["content"].toString().size());
+    QCOMPARE(sent.messages.last().toObject()["content"].toString(), QStringLiteral("Проверь план первого этажа"));
+
+    // A prompt written by the user is never replaced.
+    const QString own = QStringLiteral("Отвечай только по ГОСТ.");
+    RunnerCase custom(16384, done, "fit-custom", {}, own);
+    QVERIFY(custom.transport->requests.first().messages.first().toObject()["content"].toString().startsWith(own));
+
+    // Nothing useful fits: say what is needed and send nothing.
+    RunnerCase tiny(2048, done, "fit-tiny");
+    QCOMPARE(tiny.runner->state(), AiAgentRunState::Failed);
+    QVERIFY(tiny.transport->requests.isEmpty());
+    QVERIFY2(tiny.runner->lastError().contains(QStringLiteral("2048")), qPrintable(tiny.runner->lastError()));
+}
+
+void tst_AiLlmTransport::testRunnerRecoversFromOverflow()
+{
+    const QString overflow = QStringLiteral("HTTP 400: Your input exceeds the context window of this model.");
+    QJsonArray history;
+    for (int i = 0; i < 14; ++i) {
+        const QString id = QStringLiteral("call_%1").arg(i);
+        history.append(QJsonObject{{"role", "assistant"}, {"content", ""}, {"tool_calls", QJsonArray{toolCall(id, "inspect_dwg", "{}")}}});
+        history.append(toolMsg(id, QString(6000, QLatin1Char('x')) + QString::number(i)));
+    }
+    RunnerCase once(64000, [&](int n) { return n == 0 ? failedAnswer(overflow) : textAnswer(QStringLiteral("Готово")); },
+                    "overflow-once", history, QStringLiteral("Инструкция"));
+    QVERIFY2(once.runner->state() == AiAgentRunState::Completed, qPrintable(once.runner->lastError()));
+    QCOMPARE(once.transport->requests.size(), 2);
+    QVERIFY(RunnerCase::bytes(once.transport->requests.at(1)) < RunnerCase::bytes(once.transport->requests.at(0)));
+    QVERIFY(compact(QJsonObject{{"m", once.transport->requests.at(1).messages}}).contains("Проверь план первого этажа"));
+    QVERIFY(once.notices.contains(QStringLiteral("context_overflow")));
+
+    // A server that always refuses ends in an error, not in an endless loop.
+    RunnerCase always(64000, [&](int) { return failedAnswer(overflow); }, "overflow-always", history, QStringLiteral("Инструкция"));
+    QCOMPARE(always.runner->state(), AiAgentRunState::Failed);
+    QVERIFY(always.transport->requests.size() <= 4);
+    // Another error is not repeated.
+    RunnerCase other(64000, [&](int) { return failedAnswer(QStringLiteral("HTTP 401: bad key")); }, "overflow-other", history);
+    QCOMPARE(other.transport->requests.size(), 1);
+}
+
+void tst_AiLlmTransport::testRunnerCorrectsUnofferedTextCall()
+{
+    const auto unoffered = [] {
+        AiLlmResponse r = textAnswer(QStringLiteral("<tool_call>{\"name\":\"erase_disk\",\"arguments\":{}}</tool_call>"));
+        r.unofferedToolCall = QStringLiteral("erase_disk");
+        return r;
+    };
+    RunnerCase once(200000, [&](int n) { return n == 0 ? unoffered() : textAnswer(QStringLiteral("Готово")); }, "unoffered-once");
+    QCOMPARE(once.runner->state(), AiAgentRunState::Completed);
+    QCOMPARE(once.runner->finalAnswer(), QStringLiteral("Готово"));
+    QVERIFY(once.transport->requests.at(1).messages.last().toObject()["content"].toString().contains(QStringLiteral("erase_disk")));
+    QVERIFY(once.runner->toolTrace().isEmpty());
+
+    RunnerCase always(200000, [&](int) { return unoffered(); }, "unoffered-always");
+    QCOMPARE(always.transport->requests.size(), 2);
+}
+
+void tst_AiLlmTransport::testCompactionReadsTextOfImageMessages()
+{
+    const QJsonObject image = imagePart(QStringLiteral("data:image/png;base64,AAAA"));
+    const QJsonObject text{{"type", "text"}, {"text", QStringLiteral("Исправь размер на листе 3")}};
+    const QJsonObject preview{{"type", "text"}, {"text", QStringLiteral("Превью листа 1")}};
+    QJsonObject previewTurn = userMsg(QJsonArray{preview, image});
+    previewTurn.insert("_aicore_vision_turn", true);
+    const QJsonArray history{QJsonObject{{"role", "system"}, {"content", "S"}}, userMsg(QStringLiteral("Проверь план")),
+                             userMsg(QJsonArray{text, image}),
+                             QJsonObject{{"role", "assistant"}, {"content", ""}, {"tool_calls", QJsonArray{toolCall("c1", "inspect_dwg", "{}")}}},
+                             toolMsg("c1", "{}"), previewTurn};
+    AiWorkingContextDigest digest;
+    AiContextBudgetManager::updateDigestFromMessages(history, digest);
+    QCOMPARE(digest.latestUserCorrection, QStringLiteral("Исправь размер на листе 3"));
+
+    // The system message is part of the history and is sent once.
+    const QString system(8000, QLatin1Char('s'));
+    const QJsonArray withSystem{QJsonObject{{"role", "system"}, {"content", system}}, userMsg("q")};
+    const int once = AiContextBudgetManager::measureBudget(system, {}, {userMsg("q")}, 32000).totalTokens;
+    QCOMPARE(AiContextBudgetManager::measureBudget(system, {}, withSystem, 32000).totalTokens, once);
+}
+
+void tst_AiLlmTransport::testLocalServerIsAskedForRealWindow()
+{
+    // Reply shapes: docs.ollama.com/api, lmstudio.ai/docs REST API v0, llama.cpp tools/server README.
+    AiModelInfo info;
+    QVERIFY(AiLlmClient::readServerDetails(R"({"data":[{"id":"other","type":"vlm","loaded_context_length":99},
+        {"id":"m","type":"llm","max_context_length":131072,"loaded_context_length":8192}]})", "m", info));
+    QCOMPARE(info.contextLength, 8192);
+    QVERIFY(!info.supportsVision);
+    info = AiModelInfo();
+    QVERIFY(AiLlmClient::readServerDetails(R"({"default_generation_settings":{"n_ctx":16384},"modalities":{"vision":true}})", "m", info));
+    QCOMPARE(info.contextLength, 16384);
+    QVERIFY(info.supportsVision);
+    info = AiModelInfo();
+    QVERIFY(!AiLlmClient::readServerDetails("{\"error\":\"not found\"}", "m", info));
+
+    LoopbackProvider ollama({Reply{200, "application/json", {R"({"capabilities":["completion"],"model_info":{"gemma2.context_length":8192}})"}},
+                             Reply{200, "application/json", {R"({"models":[{"name":"gemma2:latest","context_length":4096}]})"}},
+                             Reply{200, "application/json", {R"({"data":[{"id":"gemma2"}]})"}}});
+    AiProviderProfile p = makeProfile(AiProviderType::Ollama, ollama.url(), QStringLiteral("gemma2"));
+    AiLlmClient client;
+    QSignalSpy detected(&client, &AiLlmClient::capabilitiesDetected);
+    client.detectCapabilities(p);
+    QTRY_COMPARE_WITH_TIMEOUT(detected.count(), 1, 5000);
+    info = detected.first().first().value<AiModelInfo>();
+    QCOMPARE(info.contextLength, 4096); // the loaded window, not the limit of the model
+    QCOMPARE(info.nativeTools, 0);
+    QVERIFY(!AiLlmClient::capabilities(p).nativeTools);
+    p.discoveredContextWindowTokens = info.contextLength;
+    QVERIFY(AiLlmClient::capabilitySummary(p).contains(QStringLiteral("4096")));
+
+    // A list without a window must not turn a guess into a fact.
+    QSignalSpy fetched(&client, &AiLlmClient::modelsFetched);
+    client.fetchModels(p);
+    QTRY_COMPARE_WITH_TIMEOUT(fetched.count(), 1, 5000);
+    const auto models = fetched.first().at(1).value<QList<AiModelInfo>>();
+    QCOMPARE(models.size(), 1);
+    QVERIFY(models.first().contextIsGuess);
+
+    QCOMPARE(AiLlmClient::computeRetryDelayMs(0, 429, 60, {}), 60000);
+    QCOMPARE(AiLlmClient::computeRetryDelayMs(0, 429, 0, R"({"details":[{"retryDelay":"34.07s"}]})"), 35000);
+    QCOMPARE(AiLlmClient::computeRetryDelayMs(0, 429, 3600, {}), 65000);
+}
+
+void tst_AiLlmTransport::testTextToolCallsOnlyWhenMeant_data()
+{
+    QTest::addColumn<QString>("text");
+    QTest::addColumn<QString>("arguments"); // empty = not a call
+    QTest::addColumn<QString>("rest");
+    const QString call = QStringLiteral("{\"name\":\"calc\",\"arguments\":{\"f\":\"2+2\"}}");
+    const QString args = QStringLiteral("{\"f\":\"2+2\"}");
+    QTest::newRow("tag after text") << "Считаю.\n<tool_call>" + call + "</tool_call>" << args << "Считаю.";
+    QTest::newRow("closing tag missing") << "<tool_call>" + call << args << "";
+    QTest::newRow("mistral v11") << "[TOOL_CALLS]calc[ARGS]{\"f\":\"2+2\"}" << args << "";
+    QTest::newRow("llama python tag") << "<|python_tag|>{\"name\":\"calc\",\"parameters\":{\"f\":\"2+2\"}}<|eom_id|>" << args << "";
+    QTest::newRow("qwen3-coder") << "<tool_call>\n<function=calc>\n<parameter=f>\n2+2\n</parameter>\n<parameter=n>\n3\n</parameter>\n</function>\n</tool_call>"
+                                 << "{\"f\":\"2+2\",\"n\":3}" << "";
+    QTest::newRow("code in argument") << "<tool_call>{\"name\":\"calc\",\"arguments\":{\"f\":\"```js\\n</tool_call>\"}}</tool_call>"
+                                      << "{\"f\":\"```js\\n</tool_call>\"}" << "";
+    // Examples and quotations must never run.
+    QTest::newRow("example in fence") << "Вот формат:\n```\n<tool_call>" + call + "</tool_call>\n```\nПонятно?" << "" << "";
+    QTest::newRow("example in json fence") << "Можно вызвать так:\n```json\n" + call + "\n```" << "" << "";
+    QTest::newRow("inline code") << "Формат `<tool_call>" + call + "</tool_call>` описан выше." << "" << "";
+    QTest::newRow("quotation") << "В файле написано:\n> <tool_call>" + call + "</tool_call>" << "" << "";
+    QTest::newRow("not offered") << "<tool_call>{\"name\":\"delete_all\",\"arguments\":{}}</tool_call>" << "" << "";
+    QTest::newRow("data that looks similar") << "{\"name\":\"calc\",\"arguments\":{\"f\":1},\"version\":2}" << "" << "";
+    QTest::newRow("plain json answer") << "{\"name\":\"calc\"}" << "" << "";
+}
+
+void tst_AiLlmTransport::testTextToolCallsOnlyWhenMeant()
+{
+    QFETCH(QString, text);
+    QFETCH(QString, arguments);
+    QFETCH(QString, rest);
+    const QJsonArray tools{QJsonObject{{"type", "function"}, {"function", QJsonObject{{"name", "calc"}}}}};
+    QString clean;
+    QString unoffered;
+    const QList<AiToolCall> calls = AiMessageDialect::textToolCalls(text, tools, &clean, &unoffered);
+    if (arguments.isEmpty()) {
+        QVERIFY(calls.isEmpty());
+        QCOMPARE(clean, text);
+        QCOMPARE(unoffered, text.contains("delete_all") ? QStringLiteral("delete_all") : QString());
+        return;
+    }
+    QCOMPARE(calls.size(), 1);
+    QCOMPARE(calls.first().name, QStringLiteral("calc"));
+    QVERIFY(!calls.first().argumentsParseFailed);
+    QCOMPARE(calls.first().arguments, QJsonDocument::fromJson(arguments.toUtf8()).object());
+    QCOMPARE(clean, rest);
+}
+
+void tst_AiLlmTransport::testServerWithoutToolSupportUsesText()
+{
+    AiLlmClient::resetLearnedParameterLimits();
+    LoopbackProvider provider({badRequest("model gemma2 does not support tools"),
+                               openAiText("<tool_call>{\"name\":\"f\",\"arguments\":{\"a\":1}}</tool_call>"),
+                               openAiText("Готово")});
+    const AiProviderProfile prof = makeProfile(AiProviderType::CustomOpenAi, provider.url(), "gemma2");
+    const QJsonArray tools{QJsonObject{{"type", "function"}, {"function", QJsonObject{
+        {"name", "f"}, {"description", "demo"}, {"parameters", QJsonObject{{"type", "object"}}}}}}};
+    AiLlmClient client;
+    QVERIFY(AiLlmClient::capabilities(prof).nativeTools);
+    QJsonArray history{QJsonObject{{"role", "system"}, {"content", "Правила"}}, userMsg("q")};
+    const AiLlmResponse first = runChat(client, prof, history, tools, {});
+    QVERIFY2(first.ok, qPrintable(first.error));
+    QCOMPARE(first.toolCalls.size(), 1);
+    QCOMPARE(first.toolCalls.first().arguments, QJsonObject({{"a", 1}}));
+    QVERIFY(!AiLlmClient::capabilities(prof).nativeTools);
+
+    history << first.rawAssistantMessage
+            << QJsonObject{{"role", "tool"}, {"tool_call_id", first.toolCalls.first().id}, {"content", "{\"ok\":true}"}};
+    QCOMPARE(runChat(client, prof, history, tools, {}).content, QStringLiteral("Готово"));
+    QCOMPARE(provider.bodies.size(), 3); // the second question goes out in the right form at once
+    const QJsonObject body = provider.bodies.last();
+    QVERIFY(!body.contains("tools") && !body.contains("tool_choice"));
+    const QJsonArray sent = body["messages"].toArray();
+    QCOMPARE(sent.size(), 4);
+    QVERIFY(sent.at(0).toObject()["content"].toString().startsWith("Правила"));
+    QVERIFY(sent.at(0).toObject()["content"].toString().contains("- f: demo"));
+    QVERIFY(sent.at(2).toObject()["content"].toString().contains("<tool_call>"));
+    QVERIFY(!sent.at(2).toObject().contains("tool_calls"));
+    QCOMPARE(sent.at(3).toObject()["role"].toString(), QStringLiteral("user"));
+    QVERIFY(sent.at(3).toObject()["content"].toString().contains("{\"ok\":true}"));
+}
+
+void tst_AiLlmTransport::testChatTemplateLimitsAreLearned()
+{
+    AiLlmClient::resetLearnedParameterLimits();
+    // The refusals follow one another, as with a Gemma 2 template behind llama.cpp.
+    LoopbackProvider provider({badRequest("System role not supported", 500),
+                               badRequest("Conversation roles must alternate user/assistant/user/assistant/..."),
+                               openAiText("ok"), openAiText("ok")});
+    const AiProviderProfile prof = makeProfile(AiProviderType::LmStudioOrVllm, provider.url(), "m");
+    AiLlmClient client;
+    const QJsonArray history{QJsonObject{{"role", "system"}, {"content", "S"}}, userMsg("a"), userMsg("b")};
+    const AiLlmResponse r = runChat(client, prof, history, {}, {});
+    QVERIFY2(r.ok, qPrintable(r.error));
+    QCOMPARE(r.transport.adaptedParameters, QStringList({"system_role", "turn_alternation"}));
+    QVERIFY(runChat(client, prof, history, {}, {}).ok);
+    QCOMPARE(provider.bodies.size(), 4);
+    const QJsonArray sent = provider.bodies.last()["messages"].toArray();
+    QCOMPARE(sent.size(), 1);
+    QCOMPARE(sent.at(0).toObject()["content"].toString(), QStringLiteral("S\n\na\n\nb"));
+}
+
+void tst_AiLlmTransport::testCapabilitiesPreferWhatTheServerSays()
+{
+    AiLlmClient::resetLearnedParameterLimits();
+    LoopbackProvider provider({badRequest("request (9000 tokens) exceeds the available context size (8192 tokens), try increasing it")});
+    AiProviderProfile prof = makeProfile(AiProviderType::LmStudioOrVllm, provider.url(), "corp");
+    QCOMPARE(AiLlmClient::capabilities(prof).contextWindowSource, QStringLiteral("guess"));
+    prof.discoveredContextWindowTokens = 16384;
+    QCOMPARE(AiLlmClient::capabilities(prof).contextWindowSource, QStringLiteral("server"));
+    prof.contextWindowTokens = 32768;
+    QCOMPARE(AiLlmClient::effectiveContextWindow(prof), 32768);
+    AiLlmClient client;
+    QVERIFY(!runChat(client, prof, {userMsg("q")}, {}, {}).ok);
+    QCOMPARE(AiLlmClient::effectiveContextWindow(prof), 8192);
+    QCOMPARE(AiLlmClient::capabilities(prof).contextWindowSource, QStringLiteral("learned"));
+    prof.contextWindowTokens = 4096; // a smaller choice of the user still wins
+    QCOMPARE(AiLlmClient::effectiveContextWindow(prof), 4096);
+}
+
+void tst_AiLlmTransport::testMessagesForStrictTemplates()
+{
+    const QJsonObject call = toolCall("functions.f:0", "f", "{\"a\":1}");
+    const QJsonObject second = toolCall("functions.f:1", "f", "{\"a\":2}");
+    const QJsonArray history{
+        userMsg("q"),
+        QJsonObject{{"role", "assistant"}, {"content", "t"}, {"tool_calls", QJsonArray{call, second}}},
+        QJsonObject{{"role", "tool"}, {"tool_call_id", "functions.f:0"}, {"content", "текст"}},
+        QJsonObject{{"role", "tool"}, {"tool_call_id", "functions.f:1"}, {"content", "{\"r\":2}"}},
+        QJsonObject{{"role", "system"}, {"content", "S"}}};
+
+    const QJsonArray ids = AiMessageDialect::acceptableCallIds(history, true);
+    const QString first = ids.at(1).toObject()["tool_calls"].toArray().at(0).toObject()["id"].toString();
+    QVERIFY(QRegularExpression("^[a-zA-Z0-9]{9}$").match(first).hasMatch());
+    QCOMPARE(ids.at(2).toObject()["tool_call_id"].toString(), first);
+    QVERIFY(ids.at(3).toObject()["tool_call_id"].toString() != first);
+
+    // GigaChat: one call per message, each followed by its own result, the result is a JSON object in a string.
+    const QJsonArray giga = AiLlmClient::buildOpenAiChatBody(
+        makeProfile(AiProviderType::GigaChat, "https://x/api/v1", "GigaChat-2-Max"), history, {})["messages"].toArray();
+    QStringList roles;
+    for (const QJsonValue &v : giga) roles << v.toObject()["role"].toString();
+    QCOMPARE(roles, QStringList({"system", "user", "assistant", "function", "assistant", "function"}));
+    QCOMPARE(giga.at(3).toObject()["content"].toString(), QStringLiteral("{\"result\":\"текст\"}"));
+    QCOMPARE(giga.at(4).toObject()["function_call"].toObject()["arguments"].toObject(), QJsonObject({{"a", 2}}));
+    QCOMPARE(giga.at(5).toObject()["content"].toString(), QStringLiteral("{\"r\":2}"));
+}
+
 void tst_AiLlmTransport::testS404FailedContinuationKeepsFirstPart()
 {
     LoopbackProvider provider({openAiText("Первая часть", "length"), badRequest("boom", 500)});
@@ -1662,7 +2124,7 @@ void tst_AiLlmTransport::testS406AnthropicAgentLoopKeepsEverySignature()
     QCOMPARE(provider.bodies.at(1)["messages"].toArray().at(1).toObject()["content"].toArray().at(0), first.at(0));
 }
 
-void tst_AiLlmTransport::testS406DeepSeekReasoningFollowsTheOpenTurn()
+void tst_AiLlmTransport::testS406DeepSeekReasoningOfAllTurnsReturns()
 {
     QJsonObject call = toolCall("call_0", "inspect_dwg", "{\"path\":");
     call.insert("index", 0);
@@ -1692,11 +2154,14 @@ void tst_AiLlmTransport::testS406DeepSeekReasoningFollowsTheOpenTurn()
     QCOMPARE(provider.bodies.at(1)["messages"].toArray().at(1).toObject()["reasoning_content"].toString(),
              QStringLiteral("Нужно открыть чертёж."));
 
-    // The turn is over: old reasoning is not paid for again.
+    // With tools DeepSeek answers 400 unless the reasoning of all finished turns comes back (api-docs.deepseek.com, thinking mode).
     history.append(second.rawAssistantMessage);
     history.append(userMsg("А блоков?"));
     QVERIFY(runChat(client, prof, history, sampleTools(), opts).ok);
-    QVERIFY(!compact(provider.bodies.at(2)).contains("reasoning_content"));
+    const QJsonArray third = provider.bodies.at(2)["messages"].toArray();
+    QCOMPARE(third.size(), 5);
+    QCOMPARE(third.at(1).toObject()["reasoning_content"].toString(), QStringLiteral("Нужно открыть чертёж."));
+    QCOMPARE(third.at(3).toObject()["reasoning_content"].toString(), QStringLiteral("Готовлю вывод"));
     QVERIFY(!compact(provider.bodies.at(2)).contains("_turn_reasoning"));
 }
 

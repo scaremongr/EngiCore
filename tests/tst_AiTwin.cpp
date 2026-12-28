@@ -2077,7 +2077,7 @@ void tst_AiTwin::testPilotE2eHouse2fTwinDwgIfcRenderAuditAndSync()
     QCOMPARE(ifcRes.value(QStringLiteral("roof_count")).toInt(-1), 1);
     QCOMPARE(ifcRes.value(QStringLiteral("audit_summary")).toObject()
                  .value(QStringLiteral("traffic_light")).toString(),
-             QStringLiteral("green"));
+             QStringLiteral("yellow"));
     QCOMPARE(ifcRes.value(QStringLiteral("audit_summary")).toObject()
                  .value(QStringLiteral("mge_ready")).toBool(false),
              true);
@@ -2094,9 +2094,12 @@ void tst_AiTwin::testPilotE2eHouse2fTwinDwgIfcRenderAuditAndSync()
     const QJsonObject auditRes = auditResp.value(QStringLiteral("result")).toObject();
     QCOMPARE(auditRes.value(QStringLiteral("schema")).toString(), QStringLiteral("IFC4"));
     QCOMPARE(auditRes.value(QStringLiteral("error_count")).toInt(-1), 0);
-    QCOMPARE(auditRes.value(QStringLiteral("warning_count")).toInt(-1), 0);
-    QCOMPARE(auditRes.value(QStringLiteral("readiness_score")).toInt(0), 100);
-    QCOMPARE(auditRes.value(QStringLiteral("traffic_light")).toString(), QStringLiteral("green"));
+    // The model holds neither classification codes nor bearing data of the slabs. Both are named instead of written at random.
+    QStringList auditCodes;
+    for (const QJsonValue &v : auditRes.value(QStringLiteral("issues")).toArray()) auditCodes << v.toObject().value(QStringLiteral("code")).toString();
+    QCOMPARE(auditCodes, (QStringList{QStringLiteral("missing_mge_structural_attrs"), QStringLiteral("missing_ksi_classification")}));
+    QCOMPARE(auditRes.value(QStringLiteral("readiness_score")).toInt(0), 88);
+    QCOMPARE(auditRes.value(QStringLiteral("traffic_light")).toString(), QStringLiteral("yellow"));
     QCOMPARE(auditRes.value(QStringLiteral("mge_ready")).toBool(false), true);
 
     const QString rendersDir = QDir(root).filePath(QStringLiteral("01_AR/renders_3d"));

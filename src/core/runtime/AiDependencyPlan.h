@@ -89,7 +89,7 @@ struct AICORE_EXPORT AiExecutionBudget {
 struct AICORE_EXPORT AiCycleGuardDecision {
     bool blocked = false;
     bool isAlternatingAbab = false;
-    QString denialCode; // "abab_cycle_detected" | "repeat_error_loop" | "zero_effect_loop"
+    QString denialCode; // "abab_cycle_detected" | "repeat_error_loop" | "zero_effect_loop" | "repeat_same_call"
     QString reason;
 };
 
@@ -121,7 +121,14 @@ private:
     static QString extractTargetKey(const QJsonObject &args, const QString &explicitTargetKey);
     static bool isZeroEffectResult(const QString &toolName, const QJsonObject &res);
 
+    /// The same call that succeeded again and again and brought nothing new.
+    struct SameSuccess {
+        int count = 0;
+        QByteArray result;
+    };
+
     QHash<QString, QList<HistoryEntry>> mTargetHistory;
+    QHash<QString, SameSuccess> mSameSuccess; // by signature, since the last write of another call
 };
 
 #endif // AIDEPENDENCYPLAN_H

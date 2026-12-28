@@ -1,4 +1,5 @@
 #include "twin/AiProjectTwinSync.h"
+#include "../AiFileBoundaryPolicy.h"
 #include "twin/AiTwinDwgProjector.h"
 #include "AiBimEngine.h"
 #include "AiCadOfficeEngine.h"
@@ -32,6 +33,42 @@
 namespace {
 
 constexpr double kDiffEps = 1e-4;
+
+// Same value for an engineer: the order of keys and elements with ids does not matter, lengths are equal within 1e-4 mm.
+bool sameJson(const QJsonValue &a, const QJsonValue &b, const QString &key = QString())
+{
+    if (a.isDouble() && b.isDouble()) {
+        const double x = a.toDouble(), y = b.toDouble(), d = std::abs(x - y);
+        return key.endsWith(QLatin1String("_mm")) ? d <= kDiffEps : d <= 1e-9 * std::max(std::abs(x), std::abs(y));
+    }
+    if (a.isArray() && b.isArray()) {
+        const QJsonArray x = a.toArray(), y = b.toArray();
+        if (x.size() != y.size()) return false;
+        QHash<QString, QJsonValue> byId;
+        for (const QJsonValue &v : y) {
+            const QString id = v.toObject().value(QStringLiteral("id")).toString();
+            if (!id.isEmpty()) byId.insert(id, v);
+        }
+        const bool keyed = byId.size() == y.size();
+        for (int i = 0; i < x.size(); ++i) {
+            const QJsonValue other = keyed ? byId.value(x.at(i).toObject().value(QStringLiteral("id")).toString(), QJsonValue(QJsonValue::Undefined)) : y.at(i);
+            if (!sameJson(x.at(i), other, key)) return false;
+        }
+        return true;
+    }
+    if (a.isObject() && b.isObject()) {
+        const QJsonObject x = a.toObject(), y = b.toObject();
+        auto covers = [](const QJsonObject &from, const QJsonObject &to, bool compare) {
+            for (auto it = from.constBegin(); it != from.constEnd(); ++it) {
+                const bool zeroShift = (it.key() == QLatin1String("dx_mm") || it.key() == QLatin1String("dy_mm")) && it.value().toDouble(1.0) == 0.0;
+                if (!to.contains(it.key()) ? !zeroShift : (compare && !sameJson(it.value(), to.value(it.key()), it.key()))) return false;
+            }
+            return true;
+        };
+        return covers(x, y, true) && covers(y, x, false);
+    }
+    return a == b;
+}
 
 QString normKey(const QString &s)
 {
@@ -452,17 +489,7 @@ bool AiSheetOverrides::saveToFile(const QString &filePath, QString *errOut) cons
         if (errOut) *errOut = QStringLiteral("Не удалось создать каталог '%1'.").arg(fi.absolutePath());
         return false;
     }
-    QFile f(cleanPath);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (errOut) *errOut = QStringLiteral("Не удалось записать '%1': %2").arg(cleanPath, f.errorString());
-        return false;
-    }
-    const QByteArray bytes = QJsonDocument(toJson()).toJson(QJsonDocument::Indented);
-    if (f.write(bytes) != bytes.size()) {
-        if (errOut) *errOut = QStringLiteral("Ошибка записи '%1': %2").arg(cleanPath, f.errorString());
-        return false;
-    }
-    return true;
+    return AiFileBoundaryPolicy::writeFileAtomic(cleanPath, QJsonDocument(toJson()).toJson(QJsonDocument::Indented), errOut);
 }
 
 void AiSheetOverrides::upsertOverride(const AiSheetAnnotationOverride &item)
@@ -601,7 +628,48 @@ AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, c
     QSet<QString> changedWallTypeKeys;
     QSet<QString> changedWallKeys;
 
-    if (oldIr.project.toJson() != newIr.project.toJson()) {
+    // Lists whose elements need nothing but "added / modified / removed" by id, in the order of the model.
+    auto diffById = [&report](const auto &oldList, const auto &newList, const QString &prefix, const std::function<void(const QString &)> &changed) {
+        QHash<QString, QJsonObject> before, after;
+        for (const auto &e : oldList) before.insert(normKey(e.id), e.toJson());
+        for (const auto &e : newList) after.insert(normKey(e.id), e.toJson());
+        for (const auto &e : newList) {
+            const QString k = normKey(e.id);
+            const bool added = !before.contains(k);
+            if (!added && sameJson(before.value(k), after.value(k))) continue;
+            appendUniqueStr(added ? report.elementsAdded : report.elementsModified, prefix + e.id);
+            changed(k);
+        }
+        for (const auto &e : oldList) {
+            const QString k = normKey(e.id);
+            if (after.contains(k)) continue;
+            appendUniqueStr(report.elementsRemoved, prefix + e.id);
+            changed(k);
+        }
+    };
+    auto diffKeys = [&](const QJsonObject &before, const QJsonObject &after, const QString &prefix) {
+        for (const QString &k : after.keys()) {
+            if (!before.contains(k)) appendUniqueStr(report.elementsAdded, prefix + k);
+            else if (!sameJson(before.value(k), after.value(k), k)) appendUniqueStr(report.elementsModified, prefix + k);
+            else continue;
+            changedTokens.insert(prefix + normKey(k));
+        }
+        for (const QString &k : before.keys()) {
+            if (after.contains(k)) continue;
+            appendUniqueStr(report.elementsRemoved, prefix + k);
+            changedTokens.insert(prefix + normKey(k));
+        }
+    };
+
+    if (oldIr.effectiveDomain() != newIr.effectiveDomain()) {
+        appendUniqueStr(report.elementsModified, QStringLiteral("domain"));
+        changedTokens.insert(QStringLiteral("domain"));
+    }
+    diffKeys(oldIr.domainDataExtra, newIr.domainDataExtra, QStringLiteral("data:"));
+    diffKeys(oldIr.datumsExtra, newIr.datumsExtra, QStringLiteral("data:"));
+    diffKeys(oldIr.rootExtra, newIr.rootExtra, QStringLiteral("data:"));
+
+    if (!sameJson(oldIr.project.toJson(), newIr.project.toJson())) {
         appendUniqueStr(report.elementsModified, QStringLiteral("project"));
         changedTokens.insert(QStringLiteral("project"));
     }
@@ -629,6 +697,9 @@ AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, c
                     changedTokens.insert(QStringLiteral("grid"));
                     changedTokens.insert(QStringLiteral("%1%2").arg(dirPrefix, k));
                     changedTokens.insert(QStringLiteral("axis:%1%2").arg(dirPrefix, k));
+                } else if (!sameJson(oa.toJson(), a.toJson())) {
+                    appendUniqueStr(report.elementsModified, QStringLiteral("axis:%1%2").arg(dirPrefix, a.id));
+                    changedTokens.insert(QStringLiteral("grid"));
                 }
             }
         }
@@ -661,7 +732,7 @@ AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, c
                 changedTokens.insert(QStringLiteral("level:%1").arg(k));
             } else {
                 const AiBuildingLevel &ol = oldLvlMap[k];
-                if (ol.toJson() != nl.toJson()) {
+                if (!sameJson(ol.toJson(), nl.toJson())) {
                     report.levelsChanged.append(AiLevelDelta{
                         nl.id, ol.elevationMm, nl.elevationMm, ol.clearHeightMm, nl.clearHeightMm, QStringLiteral("modified")
                     });
@@ -684,23 +755,11 @@ AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, c
     }
 
     {
-        QHash<QString, AiWallType> oldWtMap, newWtMap;
-        for (const AiWallType &wt : oldIr.wallTypes) oldWtMap.insert(normKey(wt.id), wt);
-        for (const AiWallType &wt : newIr.wallTypes) newWtMap.insert(normKey(wt.id), wt);
-        for (const AiWallType &wt : newIr.wallTypes) {
-            const QString k = normKey(wt.id);
-            if (!oldWtMap.contains(k) || oldWtMap[k].toJson() != wt.toJson()) {
-                changedWallTypeKeys.insert(k);
-                changedTokens.insert(QStringLiteral("wall_types"));
-            }
-        }
-        for (const AiWallType &wt : oldIr.wallTypes) {
-            const QString k = normKey(wt.id);
-            if (!newWtMap.contains(k)) {
-                changedWallTypeKeys.insert(k);
-                changedTokens.insert(QStringLiteral("wall_types"));
-            }
-        }
+        diffById(oldIr.wallTypes, newIr.wallTypes, QStringLiteral("wall_type:"), [&](const QString &k) {
+            changedWallTypeKeys.insert(k);
+            changedTokens.insert(QStringLiteral("wall_types"));
+            changedTokens.insert(QStringLiteral("wall_type:%1").arg(k));
+        });
     }
 
     {
@@ -723,7 +782,7 @@ AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, c
                 const bool touchedByRef =
                     changedLevelKeys.contains(normKey(nw.level)) ||
                     changedWallTypeKeys.contains(normKey(nw.type));
-                if (ow.toJson() != nw.toJson() || touchedByAxis || touchedByRef) {
+                if (!sameJson(ow.toJson(), nw.toJson()) || touchedByAxis || touchedByRef) {
                     appendUniqueStr(report.elementsModified, QStringLiteral("wall:%1").arg(nw.id));
                     changedWallKeys.insert(k);
                     changedTokens.insert(QStringLiteral("walls"));
@@ -767,7 +826,7 @@ AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, c
                 changedTokens.insert(QStringLiteral("opening:%1").arg(k));
             } else {
                 const AiBuildingOpening &oo = oldOMap[k];
-                if (oo.toJson() != no.toJson() || changedWallKeys.contains(normKey(no.hostWallId))) {
+                if (!sameJson(oo.toJson(), no.toJson()) || changedWallKeys.contains(normKey(no.hostWallId))) {
                     appendUniqueStr(report.elementsModified, QStringLiteral("opening:%1").arg(no.id));
                     changedTokens.insert(QStringLiteral("openings"));
                     changedTokens.insert(QStringLiteral("opening:%1").arg(k));
@@ -800,7 +859,7 @@ AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, c
                 const bool touched =
                     anchorUsesChangedAxis(ns.anchor, changedAxisXKeys, changedAxisYKeys) ||
                     stringListUsesAnyKey(ns.levels, changedLevelKeys);
-                if (os.toJson() != ns.toJson() || touched) {
+                if (!sameJson(os.toJson(), ns.toJson()) || touched) {
                     appendUniqueStr(report.elementsModified, QStringLiteral("shaft:%1").arg(ns.id));
                     changedTokens.insert(QStringLiteral("shafts"));
                     changedTokens.insert(QStringLiteral("shaft:%1").arg(k));
@@ -859,7 +918,7 @@ AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, c
                         areaDeltaEmitted = true;
                     }
                 }
-                if (oroom.toJson() != nr.toJson() || axisTouched || refTouched || areaDeltaEmitted) {
+                if (!sameJson(oroom.toJson(), nr.toJson()) || axisTouched || refTouched || areaDeltaEmitted) {
                     appendUniqueStr(report.elementsModified, QStringLiteral("room:%1").arg(nr.id));
                     changedTokens.insert(QStringLiteral("rooms"));
                     changedTokens.insert(QStringLiteral("room:%1").arg(k));
@@ -888,7 +947,7 @@ AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, c
         });
     }
 
-    if (oldIr.roof.toJson() != newIr.roof.toJson() || oldIr.roof.present != newIr.roof.present) {
+    if (!sameJson(oldIr.roof.toJson(), newIr.roof.toJson()) || oldIr.roof.present != newIr.roof.present) {
         appendUniqueStr(report.elementsModified, QStringLiteral("roof"));
         changedTokens.insert(QStringLiteral("roof"));
     }
@@ -919,7 +978,7 @@ AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, c
                         QStringLiteral("kW")
                     });
                 }
-                if (op.toJson() != np.toJson() || touched) {
+                if (!sameJson(op.toJson(), np.toJson()) || touched) {
                     appendUniqueStr(report.elementsModified, QStringLiteral("panel:%1").arg(np.id));
                     changedTokens.insert(QStringLiteral("mep"));
                     changedTokens.insert(QStringLiteral("panel:%1").arg(k));
@@ -948,7 +1007,7 @@ AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, c
         });
     }
 
-    if (oldIr.mep.heating.toJson() != newIr.mep.heating.toJson() ||
+    if (!sameJson(oldIr.mep.heating.toJson(), newIr.mep.heating.toJson()) ||
         oldIr.mep.heating.present != newIr.mep.heating.present) {
         appendUniqueStr(report.elementsModified, QStringLiteral("mep:heating"));
         changedTokens.insert(QStringLiteral("mep"));
@@ -963,6 +1022,26 @@ AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, c
         }
     }
 
+    {
+        auto mepChanged = [&](const QString &) { changedTokens.insert(QStringLiteral("mep")); };
+        diffById(oldIr.mep.systems, newIr.mep.systems, QStringLiteral("mep_system:"), mepChanged);
+        diffById(oldIr.mep.segments, newIr.mep.segments, QStringLiteral("mep_segment:"), mepChanged);
+        diffById(oldIr.mep.terminals, newIr.mep.terminals, QStringLiteral("mep_terminal:"), mepChanged);
+        QHash<QString, double> oldLength;
+        for (const AiMepSegment &g : oldIr.mep.segments) oldLength.insert(normKey(g.id), g.lengthMm());
+        for (const AiMepSegment &g : newIr.mep.segments) {
+            const double before = oldLength.value(normKey(g.id), g.lengthMm());
+            if (std::abs(before - g.lengthMm()) > 1e-2) {
+                report.derivedDeltas.append(AiDerivedDelta{QStringLiteral("mep_segment_length"), QStringLiteral("mep_segment:%1").arg(g.id),
+                                                           round3(before), round3(g.lengthMm()), QStringLiteral("mm")});
+            }
+        }
+        if (!sameJson(oldIr.mep.extra, newIr.mep.extra)) {
+            appendUniqueStr(report.elementsModified, QStringLiteral("mep"));
+            changedTokens.insert(QStringLiteral("mep"));
+        }
+    }
+
     // Universal 2-layer diff: parameters, nodes, constraints + domain derived deltas
     {
         const QStringList oldParamKeys = oldIr.parameters.keys();
@@ -972,7 +1051,7 @@ AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, c
                 appendUniqueStr(report.elementsAdded, QStringLiteral("param:%1").arg(k));
                 changedTokens.insert(QStringLiteral("parameters"));
                 changedTokens.insert(QStringLiteral("param:%1").arg(normKey(k)));
-            } else if (oldIr.parameters.value(k) != newIr.parameters.value(k)) {
+            } else if (!sameJson(oldIr.parameters.value(k), newIr.parameters.value(k), k)) {
                 appendUniqueStr(report.elementsModified, QStringLiteral("param:%1").arg(k));
                 changedTokens.insert(QStringLiteral("parameters"));
                 changedTokens.insert(QStringLiteral("param:%1").arg(normKey(k)));
@@ -1000,19 +1079,23 @@ AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, c
 
         const QHash<QString, QJsonObject> oldNodes = indexArrayById(oldIr.nodes);
         const QHash<QString, QJsonObject> newNodes = indexArrayById(newIr.nodes);
-        for (auto it = newNodes.constBegin(); it != newNodes.constEnd(); ++it) {
+        for (const QJsonValue &entry : newIr.nodes) {
+            const auto it = newNodes.constFind(normKey(entry.toObject().value(QStringLiteral("id")).toString().trimmed()));
+            if (it == newNodes.constEnd()) continue;
             const QString id = it.value().value(QStringLiteral("id")).toString().trimmed();
             if (!oldNodes.contains(it.key())) {
                 appendUniqueStr(report.elementsAdded, QStringLiteral("node:%1").arg(id));
                 changedTokens.insert(QStringLiteral("nodes"));
                 changedTokens.insert(QStringLiteral("node:%1").arg(it.key()));
-            } else if (oldNodes.value(it.key()) != it.value()) {
+            } else if (!sameJson(oldNodes.value(it.key()), it.value())) {
                 appendUniqueStr(report.elementsModified, QStringLiteral("node:%1").arg(id));
                 changedTokens.insert(QStringLiteral("nodes"));
                 changedTokens.insert(QStringLiteral("node:%1").arg(it.key()));
             }
         }
-        for (auto it = oldNodes.constBegin(); it != oldNodes.constEnd(); ++it) {
+        for (const QJsonValue &entry : oldIr.nodes) {
+            const auto it = oldNodes.constFind(normKey(entry.toObject().value(QStringLiteral("id")).toString().trimmed()));
+            if (it == oldNodes.constEnd()) continue;
             if (!newNodes.contains(it.key())) {
                 const QString id = it.value().value(QStringLiteral("id")).toString().trimmed();
                 appendUniqueStr(report.elementsRemoved, QStringLiteral("node:%1").arg(id));
@@ -1023,19 +1106,23 @@ AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, c
 
         const QHash<QString, QJsonObject> oldCons = indexArrayById(oldIr.constraints);
         const QHash<QString, QJsonObject> newCons = indexArrayById(newIr.constraints);
-        for (auto it = newCons.constBegin(); it != newCons.constEnd(); ++it) {
+        for (const QJsonValue &entry : newIr.constraints) {
+            const auto it = newCons.constFind(normKey(entry.toObject().value(QStringLiteral("id")).toString().trimmed()));
+            if (it == newCons.constEnd()) continue;
             const QString id = it.value().value(QStringLiteral("id")).toString().trimmed();
             if (!oldCons.contains(it.key())) {
                 appendUniqueStr(report.elementsAdded, QStringLiteral("constraint:%1").arg(id));
                 changedTokens.insert(QStringLiteral("constraints"));
                 changedTokens.insert(QStringLiteral("constraint:%1").arg(it.key()));
-            } else if (oldCons.value(it.key()) != it.value()) {
+            } else if (!sameJson(oldCons.value(it.key()), it.value())) {
                 appendUniqueStr(report.elementsModified, QStringLiteral("constraint:%1").arg(id));
                 changedTokens.insert(QStringLiteral("constraints"));
                 changedTokens.insert(QStringLiteral("constraint:%1").arg(it.key()));
             }
         }
-        for (auto it = oldCons.constBegin(); it != oldCons.constEnd(); ++it) {
+        for (const QJsonValue &entry : oldIr.constraints) {
+            const auto it = oldCons.constFind(normKey(entry.toObject().value(QStringLiteral("id")).toString().trimmed()));
+            if (it == oldCons.constEnd()) continue;
             if (!newCons.contains(it.key())) {
                 const QString id = it.value().value(QStringLiteral("id")).toString().trimmed();
                 appendUniqueStr(report.elementsRemoved, QStringLiteral("constraint:%1").arg(id));
@@ -1049,8 +1136,8 @@ AiTwinDiffReport AiProjectTwinSync::diffProjectTwin(const AiBuildingIr &oldIr, c
         }
     }
 
-    report.hasChanges = (report.oldIrSha256 != report.newIrSha256) ||
-                        !report.axesChanged.isEmpty() ||
+    // Not by the hash: another order of elements or a float tail changes the hash, not the project.
+    report.hasChanges = !report.axesChanged.isEmpty() ||
                         !report.levelsChanged.isEmpty() ||
                         !report.elementsAdded.isEmpty() ||
                         !report.elementsRemoved.isEmpty() ||
@@ -1143,6 +1230,41 @@ QString AiProjectTwinSync::inferProjectRootDir(const QString &twinFilePath,
     return QDir::cleanPath(parentDir.absolutePath());
 }
 
+bool AiProjectTwinSync::mayWriteTwinTo(const QString &filePath, const AiBuildingIr &ir, bool replaceExisting, QString *errOut, bool extracted)
+{
+    auto refuse = [&](const QString &why) {
+        if (errOut) *errOut = why;
+        return false;
+    };
+    const QFileInfo fi(filePath);
+    if (fi.suffix().compare(QLatin1String("json"), Qt::CaseInsensitive) != 0) {
+        return refuse(QStringLiteral("Модель проекта сохраняется только в файл .json, а указан '%1'. Файл не изменён.").arg(fi.fileName()));
+    }
+    if (!fi.exists() || fi.size() == 0) return true;
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly)) return refuse(QStringLiteral("Не удалось прочитать существующий файл '%1': %2").arg(fi.fileName(), f.errorString()));
+    const QJsonObject root = QJsonDocument::fromJson(f.readAll()).object();
+    const QString other = QStringLiteral(" Файл не изменён. Укажите другой output_path.");
+    if (!root.value(QStringLiteral("schema_version")).isDouble() || !root.value(QStringLiteral("project")).isObject()) {
+        return refuse(QStringLiteral("Файл '%1' уже существует и не является читаемой моделью проекта.").arg(fi.fileName()) + other);
+    }
+    AiBuildingIr current;
+    QString err;
+    if (!AiBuildingIr::fromJson(root, current, &err)) {
+        return refuse(QStringLiteral("В файле '%1' лежит модель, которую эта версия не читает: %2").arg(fi.fileName(), err) + other);
+    }
+    if (replaceExisting) return true;
+    const QString hint = QStringLiteral(" Файл не изменён. Укажите другой output_path или replace_existing=true, если замена нужна.");
+    if (normKey(current.project.code) != normKey(ir.project.code)) {
+        return refuse(QStringLiteral("В файле '%1' лежит модель другого проекта (шифр '%2', сохраняется '%3').")
+                          .arg(fi.fileName(), current.project.code, ir.project.code) + hint);
+    }
+    if (extracted && !current.parameters.contains(QStringLiteral("extracted_from_dwg"))) {
+        return refuse(QStringLiteral("Файл '%1' содержит модель, составленную не извлечением из чертежа; извлечение заменило бы её приближённой.").arg(fi.fileName()) + hint);
+    }
+    return true;
+}
+
 QString AiProjectTwinSync::findProjectTwinInFolder(const QString &folderPath, bool allowExampleFallback)
 {
     const QString cleanFolder = folderPath.trimmed();
@@ -1214,6 +1336,17 @@ AiProjectSyncReport AiProjectTwinSync::checkProjectSync(const AiBuildingIr &ir,
             st.reason = QStringLiteral("Файл артефакта отсутствует на диске.");
             ++report.missingCount;
             report.missingArtifacts.append(a.path);
+        } else if (a.isExtractionSource()) {
+            if (!a.fileSha256.isEmpty() && st.actualFileSha256 != a.fileSha256) {
+                st.state = QStringLiteral("modified_externally");
+                st.reason = QStringLiteral("Исходный чертёж изменён после извлечения модели: извлеките модель заново.");
+                ++report.staleCount;
+                report.staleArtifacts.append(a.path);
+            } else {
+                st.state = QStringLiteral("up_to_date");
+                st.reason = QStringLiteral("Исходный чертёж: из него извлечена модель, обновление его не меняет.");
+                ++report.upToDateCount;
+            }
         } else if (a.sourceIrSha256.isEmpty() || a.sourceIrSha256 != report.currentIrSha256) {
             st.state = QStringLiteral("stale_ir");
             st.reason = a.sourceIrSha256.isEmpty()
@@ -1351,7 +1484,13 @@ AiCascadePlan AiProjectTwinSync::buildCascadePlan(const AiBuildingIr &ir,
     plan.projectRootDir = syncReport.projectRootDir;
 
     int seq = 0;
+    QStringList sources;
     for (const AiArtifactSyncStatus &st : syncReport.artifacts) {
+        const AiTwinArtifact *known = ir.findArtifact(st.logicalId);
+        if (known && known->isExtractionSource()) {
+            sources << st.path;
+            continue;
+        }
         if (st.state == QLatin1String("up_to_date")) {
             continue;
         }
@@ -1373,6 +1512,9 @@ AiCascadePlan AiProjectTwinSync::buildCascadePlan(const AiBuildingIr &ir,
     } else {
         plan.summary = QStringLiteral("Подготовлен план каскадного обновления (%1 шаг.) через AiDraftTransaction с сохранением пользовательских слоёв.")
                            .arg(plan.steps.size());
+    }
+    if (!sources.isEmpty()) {
+        plan.summary += QStringLiteral(" Исходные чертежи не меняются: %1.").arg(sources.join(QStringLiteral(", ")));
     }
     return plan;
 }
@@ -1782,6 +1924,10 @@ AiCascadeExecutionReport AiProjectTwinSync::propagateProjectChanges(
         bool exists = false;
         for (const AiTwinArtifact &a : ir.artifacts) {
             if (normKey(a.logicalId) == normKey(cleanId)) {
+                if (a.isExtractionSource()) {
+                    report.error = QStringLiteral("'%1' — исходный чертёж, из него извлечена модель. Он не обновляется. Постройте новый чертёж: build_dwg_from_twin с другим output_path.").arg(cleanId);
+                    return report;
+                }
                 exists = true;
                 break;
             }
@@ -1942,7 +2088,10 @@ AiCascadeExecutionReport AiProjectTwinSync::propagateProjectChanges(
             QJsonObject dwgArgs;
             if (isSecOrFac) {
                 AiTwinProjectionOptions projOpts;
-                projOpts.sheetCode = ir.project.code;
+                if (const AiTwinArtifact *known = ir.findArtifact(step.logicalId)) { // keep the number of the sheet in the album
+                    const QString number = known->extra.value(QStringLiteral("sheet_number")).toString();
+                    if (!number.isEmpty()) projOpts.sheetNumber = number;
+                }
                 AiTwinMultiViewBundle bundle;
                 QString projErr;
                 if (!AiTwinDwgProjector::projectElevationsAndSections(ir, projOpts, bundle, hasOverrides ? &overrides : nullptr, &projErr)) {
@@ -1960,7 +2109,10 @@ AiCascadeExecutionReport AiProjectTwinSync::propagateProjectChanges(
                 AiTwinProjectionOptions projOpts;
                 projOpts.levelId = inferCascadeLevelId(ir, step);
                 projOpts.discipline = inferCascadeDiscipline(step);
-                projOpts.sheetCode = ir.project.code;
+                if (const AiTwinArtifact *known = ir.findArtifact(step.logicalId)) { // keep the number of the sheet in the album
+                    const QString number = known->extra.value(QStringLiteral("sheet_number")).toString();
+                    if (!number.isEmpty()) projOpts.sheetNumber = number;
+                }
                 AiLayout2dScene scene;
                 QString projErr;
                 if (!AiTwinDwgProjector::projectPlan(ir, projOpts, scene, hasOverrides ? &overrides : nullptr, &projErr)) {

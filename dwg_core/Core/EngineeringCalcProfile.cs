@@ -36,19 +36,32 @@ namespace AiDwgCore.Core
         public static EngineeringCalcProfile Resolve(string profileId)
         {
             string norm = string.IsNullOrWhiteSpace(profileId)
-                ? "gost_32144_2013"
+                ? "gost_29322_2014"
                 : profileId.Trim().ToLowerInvariant();
 
             switch (norm)
             {
+                case "gost_29322_2014":
+                case "gost_29322":
+                case "iec_60038":
+                    return new EngineeringCalcProfile(
+                        "gost_29322_2014",
+                        "ГОСТ 29322-2014 (IEC 60038) / ПУЭ-7",
+                        400.0,
+                        230.0,
+                        0.0175,
+                        0.0282,
+                        0.85,
+                        5.0);
+
                 case "gost_32144_2013":
                 case "gost":
                 case "ru_gost":
                     return new EngineeringCalcProfile(
                         "gost_32144_2013",
-                        "ГОСТ 32144-2013 / ПУЭ-7",
-                        400.0,
-                        230.0,
+                        "ГОСТ 32144-2013 п. 4.2.2 / ПУЭ-7",
+                        380.0,
+                        220.0,
                         0.0175,
                         0.0282,
                         0.85,

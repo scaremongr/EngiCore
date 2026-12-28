@@ -39,12 +39,13 @@ namespace AiDwgCore.Builder.Macros
             double H = Math.Max(300.0, PrimitiveBuilder.ToDouble(spec["height_mm"] ?? spec["height"], 2000.0));
             double D = Math.Max(150.0, PrimitiveBuilder.ToDouble(spec["depth_mm"] ?? spec["depth"], 400.0));
             double plinthH = Math.Max(0.0, PrimitiveBuilder.ToDouble(spec["plinth_mm"] ?? spec["plinth_height"] ?? spec["plinth"], H >= 1400 ? 100.0 : 0.0));
-            string ipRating = (spec.Value<string>("ip_rating") ?? spec.Value<string>("ip") ?? "IP54").Trim();
-            if (string.IsNullOrEmpty(ipRating)) ipRating = "IP54";
+            string ipRating = (spec.Value<string>("ip_rating") ?? spec.Value<string>("ip") ?? "").Trim();
             bool includeSide = spec.Value<bool?>("include_side_view") ?? true;
             bool includeTop = spec.Value<bool?>("include_top_view") ?? false;
             bool showInternal = spec.Value<bool?>("show_internal") ?? true;
-            string name = (spec.Value<string>("name") ?? spec.Value<string>("tag") ?? "ШР-1").Trim();
+            string name = (spec.Value<string>("name") ?? spec.Value<string>("tag") ?? "").Trim();
+            if (name.Length == 0) BuildNotes.Assume("Обозначение шкафа в запросе не задано и на чертеже не указано");
+            if (ipRating.Length == 0) BuildNotes.Assume("Степень защиты (IP) в запросе не задана и на чертеже не указана");
 
             var lyrMain = GostStandards.EnsureLayer(doc, "КМ_Основная", 7, 0.50);
             var lyrThin = GostStandards.EnsureLayer(doc, "СПДС_Тонкие", 8, 0.18);
@@ -138,8 +139,8 @@ namespace AiDwgCore.Builder.Macros
             int enclosurePos = posSeq++;
             autoSpecRowsOut?.Add(new JArray(
                 enclosurePos.ToString(CultureInfo.InvariantCulture),
-                $"Корпус шкафа {name} ({Math.Round(W)}×{Math.Round(H)}×{Math.Round(D)} мм, {ipRating})",
-                $"ШР-{Math.Round(W)}x{Math.Round(H)}x{Math.Round(D)}", "1"));
+                $"Корпус шкафа{(name.Length > 0 ? " " + name : "")} ({Math.Round(W)}×{Math.Round(H)}×{Math.Round(D)} мм{(ipRating.Length > 0 ? ", " + ipRating : "")})",
+                (spec.Value<string>("model") ?? spec.Value<string>("mark") ?? "").Trim(), "1"));
 
             // ESKD position callout leader column right of the Front View (GOST 2.109-73)
             bool useEskdLeaders = comps != null && comps.Count > 0;
@@ -167,7 +168,7 @@ namespace AiDwgCore.Builder.Macros
                         ["landing"] = new JArray(leaderShelfX, encY + 3.0 * modelScale),
                         ["text"] = $"Поз. {enclosurePos}",
                         ["arrow"] = "dot",
-                        ["height"] = 2.4 * modelScale
+                        ["height"] = 2.5 * modelScale
                     }, modelScale);
                     foreach (var le in encLdr) { le.Layer = lyrCallout; Add(le); }
 
@@ -175,7 +176,9 @@ namespace AiDwgCore.Builder.Macros
                     {
                         var co = comps[i] as JObject;
                         string cLbl = co?.Value<string>("label") ?? co?.Value<string>("name") ?? $"Рейка {i + 1}";
-                        string cType = co?.Value<string>("type") ?? co?.Value<string>("model") ?? "";
+                        string cType = co?.Value<string>("model") ?? co?.Value<string>("mark") ?? co?.Value<string>("type") ?? "";
+                        // A kind of the scheme ("breaker", "din_rail") is not a type mark of a product.
+                        if (cType.All(ch => (ch >= 'a' && ch <= 'z') || ch == '_')) cType = "";
                         int qty = Math.Max(1, co?.Value<int?>("qty") ?? co?.Value<int?>("count") ?? 1);
                         int curPos = posSeq++;
                         double slotTop = bodyY + bodyH - bezel - 40.0 - i * slotH;
@@ -205,23 +208,29 @@ namespace AiDwgCore.Builder.Macros
                             ["landing"] = new JArray(leaderShelfX, railY),
                             ["text"] = curPos.ToString(CultureInfo.InvariantCulture),
                             ["arrow"] = "dot",
-                            ["height"] = 2.4 * modelScale
+                            ["height"] = 2.5 * modelScale
                         }, modelScale);
                         foreach (var le in posLdr) { le.Layer = lyrCallout; Add(le); }
 
                         if (!denseMode)
                         {
-                            double lblH = 2.2 * modelScale;
+                            double lblH = 2.5 * modelScale;
                             double lblWf = 0.85;
+                            string shown = cLbl;
                             double maxLblW = Math.Max(40.0, innerW - 24.0);
                             double estW = TextMetrics.MeasureLineWidth(cLbl, lblH, lblWf);
                             if (estW > maxLblW && estW > 1e-4)
                             {
-                                double shrink = maxLblW / estW;
-                                if (shrink >= 0.72) lblWf = Math.Max(0.62, lblWf * shrink);
-                                else { lblH = Math.Max(1.6 * modelScale, lblH * shrink); lblWf = 0.78; }
+                                // The full name is in the specification under the same position.
+                                lblWf = Math.Max(0.62, lblWf * maxLblW / estW);
+                                int cut = cLbl.Length;
+                                while (cut > 1 && TextMetrics.MeasureLineWidth(shown, lblH, lblWf) > maxLblW)
+                                {
+                                    cut--;
+                                    shown = cLbl.Substring(0, cut).TrimEnd() + "…";
+                                }
                             }
-                            Add(new TextEntity(cLbl)
+                            Add(new TextEntity(shown)
                             {
                                 InsertPoint = new XYZ(fx + W * 0.5, railY + modH * 0.5 + 1.2 * modelScale, 0),
                                 AlignmentPoint = new XYZ(fx + W * 0.5, railY + modH * 0.5 + 1.2 * modelScale, 0),
@@ -237,7 +246,7 @@ namespace AiDwgCore.Builder.Macros
                         autoSpecRowsOut?.Add(new JArray(
                             curPos.ToString(CultureInfo.InvariantCulture),
                             cLbl,
-                            string.IsNullOrEmpty(cType) ? "Модульный аппарат" : cType,
+                            cType,
                             qty.ToString(CultureInfo.InvariantCulture)));
                     }
                 }
@@ -269,7 +278,7 @@ namespace AiDwgCore.Builder.Macros
             {
                 AddDim(new XY(fx, fy), new XY(fx, fy + H), fx - dimOff, horizontal: false);
             }
-            ViewCaption($"Вид спереди ({name}, {ipRating})", fx + W * 0.5, fy + H + Math.Max(80.0, 8.0 * modelScale));
+            ViewCaption("Вид спереди" + (name.Length + ipRating.Length > 0 ? $" ({string.Join(", ", new[] { name, ipRating }.Where(t => t.Length > 0))})" : ""), fx + W * 0.5, fy + H + Math.Max(80.0, 8.0 * modelScale));
 
             // ==================== 2. SIDE VIEW (ВИД СБОКУ) ====================
             double viewGap = useEskdLeaders

@@ -148,6 +148,9 @@ public:
                                          const QJsonObject &normalizedArgs,
                                          const QJsonArray &registeredToolDefs = QJsonArray());
 
+    /// True for a call that runs a script written by the model. The chat asks the user before each one.
+    static bool runsArbitraryCode(const QString &toolName, const QJsonObject &normalizedArgs);
+
     static AiToolAccessDecision evaluate(const QString &toolName,
                                          const QJsonObject &rawArgs,
                                          const AiToolExecutionContext &ctx,

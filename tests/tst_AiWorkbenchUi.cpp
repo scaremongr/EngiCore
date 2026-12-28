@@ -594,7 +594,7 @@ void tst_AiWorkbenchUi::testS602OfficeAndMarkdownPreview()
     const QString md = dir.filePath(QStringLiteral("readme.md"));
     auto sheet = [&](const QString &value) {
         return AiTestFixtures::buildXlsxSheet(xlsx, QStringLiteral("Лист1"), QJsonArray{QStringLiteral("Марка")},
-                                              QJsonArray{QJsonArray{value}}, &err);
+                                              QJsonArray{QJsonValue(QJsonArray{value})}, &err);
     };
     QVERIFY2(sheet(QStringLiteral("Балка Б-1")), qPrintable(err));
     QVERIFY2(AiTestFixtures::buildDocxFromBlocks(docx, QStringLiteral("Записка"), QJsonArray{

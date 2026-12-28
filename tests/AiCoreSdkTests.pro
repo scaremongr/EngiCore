@@ -26,3 +26,5 @@ SOURCES += tst_AiSdkIsolation.cpp
 }
 LIBS += -lAiCore
 isEmpty(AICORE_NO_UI): LIBS += -lAiCoreUi
+
+include(AiTestIsolation.pri)

@@ -20,3 +20,5 @@ SOURCES += tst_AiLlmTransport.cpp
     LIBS += -L$$AICORE_LIB_DIR
 }
 LIBS += -lAiCore
+
+include(AiTestIsolation.pri)

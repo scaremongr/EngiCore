@@ -2,7 +2,7 @@
 #include "AiBimEngine.h"
 #include "AiDwgEngine.h"
 #include "AiToolCancellation.h"
-#include "intl/AiUnitCatalog.h"
+#include "engineering/AiIfcStepFile.h"
 
 #include <QDir>
 #include <QElapsedTimer>
@@ -64,293 +64,52 @@ AiVec3d vecNormalize(const AiVec3d& v, const AiVec3d& fallback)
     return {v.x / len, v.y / len, v.z / len};
 }
 
-struct RawStepEntity
-{
-    int id = 0;
-    QString type;
-    QStringList args;
-};
-
-QStringList splitTopLevelStepArgs(const QString& body)
-{
-    QStringList out;
-    QString cur;
-    int depth = 0;
-    bool inStr = false;
-    const int n = body.size();
-    for (int i = 0; i < n; ++i) {
-        const QChar ch = body.at(i);
-        if (inStr) {
-            cur.append(ch);
-            if (ch == QLatin1Char('\'')) {
-                if (i + 1 < n && body.at(i + 1) == QLatin1Char('\'')) {
-                    cur.append(body.at(++i));
-                } else {
-                    inStr = false;
-                }
-            }
-            continue;
-        }
-        if (ch == QLatin1Char('\'')) {
-            inStr = true;
-            cur.append(ch);
-        } else if (ch == QLatin1Char('(')) {
-            ++depth;
-            cur.append(ch);
-        } else if (ch == QLatin1Char(')')) {
-            if (depth > 0) --depth;
-            cur.append(ch);
-        } else if (ch == QLatin1Char(',') && depth == 0) {
-            out.append(cur.trimmed());
-            cur.clear();
-        } else {
-            cur.append(ch);
-        }
-    }
-    if (!cur.trimmed().isEmpty() || !out.isEmpty()) {
-        out.append(cur.trimmed());
-    }
-    return out;
-}
-
-QString unquoteArg(const QString& arg)
-{
-    QString t = arg.trimmed();
-    if (t == QLatin1String("$") || t == QLatin1String("*")) {
-        return {};
-    }
-    if (t.startsWith(QLatin1Char('\'')) && t.endsWith(QLatin1Char('\'')) && t.size() >= 2) {
-        t = t.mid(1, t.size() - 2);
-    }
-    return AiBimEngine::decodeStepString(t).trimmed();
-}
-
-int parseRefId(const QString& arg)
-{
-    const QString t = arg.trimmed();
-    if (!t.startsWith(QLatin1Char('#'))) {
-        return 0;
-    }
-    bool ok = false;
-    const int id = t.mid(1).toInt(&ok);
-    return ok ? id : 0;
-}
-
-QList<int> parseRefListIds(const QString& arg)
-{
-    QList<int> out;
-    QString t = arg.trimmed();
-    if (t.startsWith(QLatin1Char('(')) && t.endsWith(QLatin1Char(')'))) {
-        t = t.mid(1, t.size() - 2);
-    }
-    for (const QString& part : t.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
-        const int id = parseRefId(part);
-        if (id > 0) {
-            out.append(id);
-        }
-    }
-    return out;
-}
-
-double parseStepFloat(const QString& arg, double fallback = 0.0)
-{
-    QString t = arg.trimmed();
-    if (t == QLatin1String("$") || t == QLatin1String("*") || t.isEmpty()) {
-        return fallback;
-    }
-    const int lp = t.indexOf(QLatin1Char('('));
-    const int rp = t.lastIndexOf(QLatin1Char(')'));
-    if (lp > 0 && rp > lp) {
-        t = t.mid(lp + 1, rp - lp - 1).trimmed();
-    }
-    bool ok = false;
-    const double v = t.toDouble(&ok);
-    return ok ? v : fallback;
-}
-
-AiVec3d parseVec3Arg(const QHash<int, RawStepEntity>& ents, int refId, double scaleToMeters, const AiVec3d& defVal, bool* okOut = nullptr)
-{
-    if (okOut) *okOut = false;
-    const auto it = ents.constFind(refId);
-    if (it == ents.constEnd() || it->args.isEmpty()) {
-        return defVal;
-    }
-    QString coords = it->args.first().trimmed();
-    if (coords.startsWith(QLatin1Char('(')) && coords.endsWith(QLatin1Char(')'))) {
-        coords = coords.mid(1, coords.size() - 2);
-    }
-    const QStringList nums = coords.split(QLatin1Char(','), Qt::SkipEmptyParts);
-    if (nums.size() < 2) {
-        return defVal;
-    }
-    AiVec3d v;
-    v.x = parseStepFloat(nums.at(0)) * scaleToMeters;
-    v.y = parseStepFloat(nums.at(1)) * scaleToMeters;
-    v.z = (nums.size() >= 3) ? parseStepFloat(nums.at(2)) * scaleToMeters : 0.0;
-    if (okOut) *okOut = true;
-    return v;
-}
-
-/// Множитель «значение IfcQuantityLength -> метры».
-double quantityLengthScale(const QHash<int, RawStepEntity>& ents, int unitId, double rawValue, double projectScale)
-{
-    const auto uIt = ents.constFind(unitId);
-    if (uIt != ents.constEnd() && uIt->type == QLatin1String("IFCSIUNIT") && uIt->args.size() >= 4) {
-        const QString prefix = uIt->args.at(2).trimmed().toUpper().remove(QLatin1Char('.')).remove(QLatin1Char('$'));
-        const AiUnitResolution ur = AiUnitCatalog::resolveIfcUnit(QStringLiteral("METRE"), prefix, AiUnitProfile::MetricIso);
-        if (ur.ok) return ur.toBaseScale;
-    }
-    if (uIt != ents.constEnd() && uIt->type == QLatin1String("IFCCONVERSIONBASEDUNIT") && uIt->args.size() >= 4) {
-        const auto mIt = ents.constFind(parseRefId(uIt->args.at(3)));
-        if (mIt != ents.constEnd() && mIt->args.size() >= 2) {
-            const int baseId = parseRefId(mIt->args.at(1));
-            if (baseId > 0 && baseId != unitId && ents.value(baseId).type == QLatin1String("IFCSIUNIT")) {
-                return parseStepFloat(mIt->args.at(0), 1.0) * quantityLengthScale(ents, baseId, rawValue, projectScale);
-            }
-        }
-    }
-    if (projectScale >= 0.01) return projectScale;
-    // Проект в миллиметрах без явной единицы: многие программы пишут количества в метрах.
-    return rawValue > 50.0 ? projectScale : 1.0;
-}
-
-QMap<QString, QString> extractPsetKeyValues(const QHash<int, RawStepEntity>& ents,
-                                            int propSetId,
-                                            double* lenM = nullptr,
-                                            double* areaM2 = nullptr,
-                                            double* volM3 = nullptr,
-                                            double* weightKg = nullptr,
-                                            double projectScale = 1.0,
-                                            QMap<QString, QMap<QString, double>>* quantitySets = nullptr)
+QMap<QString, QString> propertySetValues(const AiStepFile& file, const AiStepRecord& propertySet)
 {
     QMap<QString, QString> kv;
-    const auto defIt = ents.constFind(propSetId);
-    if (defIt == ents.constEnd()) {
-        return kv;
-    }
-    if (defIt->type == QLatin1String("IFCPROPERTYSET") && defIt->args.size() >= 5) {
-        for (int pid : parseRefListIds(defIt->args.at(4))) {
-            const auto pIt = ents.constFind(pid);
-            if (pIt == ents.constEnd() || pIt->args.isEmpty()) continue;
-            const QString pName = unquoteArg(pIt->args.at(0));
-            if (pName.isEmpty()) continue;
-            QString valStr;
-            if (pIt->args.size() >= 3) {
-                const QString rawVal = pIt->args.at(2).trimmed();
-                if (rawVal != QLatin1String("$")) {
-                    const int lp = rawVal.indexOf(QLatin1Char('('));
-                    const int rp = rawVal.lastIndexOf(QLatin1Char(')'));
-                    QString inner = (lp >= 0 && rp > lp) ? rawVal.mid(lp + 1, rp - lp - 1) : rawVal;
-                    if (inner == QLatin1String(".T.")) inner = QStringLiteral("true");
-                    else if (inner == QLatin1String(".F.")) inner = QStringLiteral("false");
-                    valStr = unquoteArg(inner);
-                }
-            }
-            if (!valStr.isEmpty()) {
-                kv.insert(pName, valStr);
-            }
+    auto one = [](const QString& raw) -> QString {
+        const QString v = AiStepFile::unwrap(raw);
+        if (AiStepFile::isNull(v)) return {};
+        if (v == QLatin1String(".T.")) return QStringLiteral("true");
+        if (v == QLatin1String(".F.")) return QStringLiteral("false");
+        return v.startsWith(QLatin1Char('\'')) ? AiStepFile::text(v).trimmed() : v;
+    };
+    // IfcComplexProperty nests properties: walk them with a work list, names joined with a dot.
+    QList<QPair<QString, int>> todo;
+    for (int pid : AiStepFile::refs(propertySet.arg(4))) todo.append(qMakePair(QString(), pid));
+    QSet<int> seen;
+    for (int i = 0; i < todo.size() && i < 100000; ++i) {
+        const auto [prefix, pid] = todo.at(i);
+        const AiStepRecord* p = file.find(pid);
+        if (!p || seen.contains(pid)) continue;
+        seen.insert(pid);
+        const QString name = prefix + AiStepFile::text(p->arg(0)).trimmed();
+        if (name.isEmpty()) continue;
+        QString value;
+        if (p->type == QLatin1String("IFCCOMPLEXPROPERTY")) {
+            for (int child : AiStepFile::refs(p->arg(3))) todo.append(qMakePair(name + QLatin1Char('.'), child));
+        } else if (p->type == QLatin1String("IFCPROPERTYENUMERATEDVALUE") || p->type == QLatin1String("IFCPROPERTYLISTVALUE")) {
+            QStringList vals;
+            for (const QString& v : AiStepFile::list(p->arg(2))) vals << one(v);
+            value = vals.join(QStringLiteral("; "));
+        } else if (p->type == QLatin1String("IFCPROPERTYBOUNDEDVALUE")) {
+            const QString hi = one(p->arg(2)), lo = one(p->arg(3));
+            if (!hi.isEmpty() || !lo.isEmpty()) value = lo + QStringLiteral("..") + hi;
+        } else if (p->type == QLatin1String("IFCPROPERTYSINGLEVALUE")) {
+            value = one(p->arg(2));
         }
-    } else if (defIt->type == QLatin1String("IFCELEMENTQUANTITY") && defIt->args.size() >= 6) {
-        for (int qid : parseRefListIds(defIt->args.at(5))) {
-            const auto qIt = ents.constFind(qid);
-            if (qIt == ents.constEnd() || qIt->args.size() < 4) continue;
-            const QString qLabel = unquoteArg(qIt->args.at(0));
-            const QString qName = qLabel.toLower();
-            double val = parseStepFloat(qIt->args.at(3));
-            const bool isLength = qIt->type == QLatin1String("IFCQUANTITYLENGTH");
-            if (isLength) {
-                val *= quantityLengthScale(ents, parseRefId(qIt->args.at(2)), val, projectScale);
-            }
-            if (quantitySets && val >= 0.0) {
-                (*quantitySets)[unquoteArg(defIt->args.at(2))].insert(qLabel, val);
-            }
-            if (val <= 0.0) continue;
-            if (isLength) {
-                // Толщина и периметр - не длина элемента.
-                const bool isOtherSize = qName == QLatin1String("width") || qName == QLatin1String("perimeter") ||
-                                         qName == QLatin1String("thickness");
-                if (lenM && (qName.contains(QLatin1String("length")) || (*lenM <= 0.0 && !isOtherSize))) {
-                    *lenM = val;
-                }
-            } else if (areaM2 && qIt->type == QLatin1String("IFCQUANTITYAREA")) {
-                if (qName.contains(QLatin1String("netfloor")) || qName.contains(QLatin1String("netside"))
-                    || qName.contains(QLatin1String("netarea")) || *areaM2 <= 0.0) {
-                    *areaM2 = val;
-                }
-            } else if (volM3 && qIt->type == QLatin1String("IFCQUANTITYVOLUME")) {
-                if (qName.contains(QLatin1String("netvolume")) || *volM3 <= 0.0) {
-                    *volM3 = val;
-                }
-            } else if (weightKg && qIt->type == QLatin1String("IFCQUANTITYWEIGHT") && *weightKg <= 0.0) {
-                *weightKg = val;
-            }
-        }
+        if (!value.isEmpty()) kv.insert(name, value);
     }
     return kv;
 }
 
-const QSet<QString>& knownProductClasses()
+/// A class outside the known schemas that still looks like an IfcProduct: GlobalId first, placement or shape reference.
+bool looksLikeUnknownProduct(const AiStepRecord& r)
 {
-    static const QSet<QString> k = {
-        QStringLiteral("IFCWALL"), QStringLiteral("IFCWALLSTANDARDCASE"), QStringLiteral("IFCCURTAINWALL"),
-        QStringLiteral("IFCSLAB"), QStringLiteral("IFCSLABSTANDARDCASE"), QStringLiteral("IFCROOF"),
-        QStringLiteral("IFCCOLUMN"), QStringLiteral("IFCCOLUMNSTANDARDCASE"),
-        QStringLiteral("IFCBEAM"), QStringLiteral("IFCBEAMSTANDARDCASE"),
-        QStringLiteral("IFCFOOTING"), QStringLiteral("IFCPILE"), QStringLiteral("IFCMEMBER"),
-        QStringLiteral("IFCPLATE"), QStringLiteral("IFCDOOR"), QStringLiteral("IFCDOORSTANDARDCASE"),
-        QStringLiteral("IFCWINDOW"), QStringLiteral("IFCWINDOWSTANDARDCASE"),
-        QStringLiteral("IFCSTAIR"), QStringLiteral("IFCSTAIRFLIGHT"), QStringLiteral("IFCRAMP"),
-        QStringLiteral("IFCRAILING"), QStringLiteral("IFCCOVERING"), QStringLiteral("IFCFURNISHINGELEMENT"),
-        QStringLiteral("IFCFURNITURE"), QStringLiteral("IFCBUILDINGELEMENTPROXY"),
-        QStringLiteral("IFCDUCTSEGMENT"), QStringLiteral("IFCDUCTFITTING"),
-        QStringLiteral("IFCPIPESEGMENT"), QStringLiteral("IFCPIPEFITTING"),
-        QStringLiteral("IFCFLOWTERMINAL"), QStringLiteral("IFCFLOWSEGMENT"), QStringLiteral("IFCFLOWFITTING"),
-        QStringLiteral("IFCFLOWCONTROLLER"), QStringLiteral("IFCFLOWMOVINGDEVICE"), QStringLiteral("IFCFLOWSTORAGEDEVICE"),
-        QStringLiteral("IFCENERGYCONVERSIONDEVICE"), QStringLiteral("IFCFLOWTREATMENTDEVICE"),
-        QStringLiteral("IFCDISTRIBUTIONFLOWELEMENT"), QStringLiteral("IFCDISTRIBUTIONCONTROLELEMENT"),
-        QStringLiteral("IFCAIRTERMINAL"), QStringLiteral("IFCSANITARYTERMINAL"), QStringLiteral("IFCSPACEHEATER"),
-        QStringLiteral("IFCCABLECARRIERSEGMENT"), QStringLiteral("IFCCABLESEGMENT"),
-        QStringLiteral("IFCDISTRIBUTIONELEMENT"), QStringLiteral("IFCSPACE")
-    };
-    return k;
-}
-
-bool isKnownNonProductIfcClass(const QString& cls)
-{
-    return cls.startsWith(QLatin1String("IFCREL"))
-        || cls.startsWith(QLatin1String("IFCPROPERTY"))
-        || cls.startsWith(QLatin1String("IFCQUANTITY"))
-        || cls.startsWith(QLatin1String("IFCTYPE"))
-        || cls.endsWith(QLatin1String("TYPE"))
-        || cls == QLatin1String("IFCPROJECT")
-        || cls == QLatin1String("IFCSITE")
-        || cls == QLatin1String("IFCBUILDING")
-        || cls == QLatin1String("IFCBUILDINGSTOREY")
-        || cls == QLatin1String("IFCOPENINGELEMENT")
-        || cls == QLatin1String("IFCLOCALPLACEMENT")
-        || cls == QLatin1String("IFCAXIS2PLACEMENT3D")
-        || cls == QLatin1String("IFCAXIS2PLACEMENT2D")
-        || cls == QLatin1String("IFCCARTESIANPOINT")
-        || cls == QLatin1String("IFCDIRECTION")
-        || cls == QLatin1String("IFCSIUNIT")
-        || cls == QLatin1String("IFCCONVERSIONBASEDUNIT")
-        || cls == QLatin1String("IFCMEASUREWITHUNIT")
-        || cls == QLatin1String("IFCUNITASSIGNMENT")
-        || cls == QLatin1String("IFCGEOMETRICREPRESENTATIONCONTEXT")
-        || cls == QLatin1String("IFCGEOMETRICREPRESENTATIONSUBCONTEXT")
-        || cls == QLatin1String("IFCOWNERHISTORY")
-        || cls == QLatin1String("IFCPERSON")
-        || cls == QLatin1String("IFCORGANIZATION")
-        || cls == QLatin1String("IFCPERSONANDORGANIZATION")
-        || cls == QLatin1String("IFCAPPLICATION")
-        || cls == QLatin1String("IFCELEMENTQUANTITY")
-        || cls == QLatin1String("IFCGROUP")
-        || cls == QLatin1String("IFCSYSTEM")
-        || cls == QLatin1String("IFCDISTRIBUTIONSYSTEM")
-        || cls == QLatin1String("IFCDISTRIBUTIONCIRCUIT")
-        || cls == QLatin1String("IFCBUILDINGSYSTEM")
-        || cls == QLatin1String("IFCCLASSIFICATION")
-        || cls == QLatin1String("IFCCLASSIFICATIONREFERENCE");
+    return !r.type.startsWith(QLatin1String("IFCREL")) && !r.type.endsWith(QLatin1String("TYPE"))
+        && aiIfcClassKind(r.type) == AiIfcClassKind::NotProduct
+        && AiStepFile::text(r.arg(0)).size() == 22
+        && (AiStepFile::ref(r.arg(5)) > 0 || AiStepFile::ref(r.arg(6)) > 0);
 }
 
 } // namespace
@@ -539,6 +298,11 @@ QJsonObject AiIfcLoadDiagnostics::toJson() const
         {QStringLiteral("placement_cycle_ids"), cyclesArr},
         {QStringLiteral("unknown_classes"), QJsonArray::fromStringList(unknownClasses)},
         {QStringLiteral("warnings"), QJsonArray::fromStringList(warnings)},
+        {QStringLiteral("not_indexed_products"), [this] {
+            QJsonObject o;
+            for (auto it = notIndexedProducts.cbegin(); it != notIndexedProducts.cend(); ++it) o.insert(it.key(), it.value());
+            return o;
+        }()},
         {QStringLiteral("error_code"), errorCode},
         {QStringLiteral("error_message"), errorMessage}
     };
@@ -713,7 +477,7 @@ AiStepSchemaInfo AiIfcModelIndex::inspectStepSchema(const QString& filePath)
         info.kind = AiStepSchemaKind::UnknownSchema;
         info.isSupportedIfc = false;
         info.errorCode = QStringLiteral("file_not_found");
-        info.diagnosticMessage = QStringLiteral("Cannot open STEP/IFC file '%1'").arg(filePath);
+        info.diagnosticMessage = QStringLiteral("Не удалось открыть файл IFC/STEP: %1").arg(filePath);
         return info;
     }
 
@@ -726,7 +490,7 @@ AiStepSchemaInfo AiIfcModelIndex::inspectStepSchema(const QString& filePath)
         info.kind = AiStepSchemaKind::UnknownSchema;
         info.isSupportedIfc = false;
         info.errorCode = QStringLiteral("missing_step_schema");
-        info.diagnosticMessage = QStringLiteral("FILE_SCHEMA header missing in '%1'").arg(filePath);
+        info.diagnosticMessage = QStringLiteral("Файл повреждён или это не IFC: в начале нет строки FILE_SCHEMA (%1).").arg(filePath);
         return info;
     }
 
@@ -742,7 +506,7 @@ AiStepSchemaInfo AiIfcModelIndex::inspectStepSchema(const QString& filePath)
         info.isSupportedIfc = false;
         info.errorCode = QStringLiteral("mechanical_step_not_supported");
         info.diagnosticMessage = QStringLiteral(
-            "Schema '%1' is a mechanical CAD STEP schema, not supported OpenBIM IFC").arg(info.rawSchema);
+            "Это машиностроительный файл STEP (схема %1), а не модель IFC").arg(info.rawSchema);
         return info;
     }
 
@@ -759,7 +523,7 @@ AiStepSchemaInfo AiIfcModelIndex::inspectStepSchema(const QString& filePath)
         info.kind = AiStepSchemaKind::UnknownSchema;
         info.isSupportedIfc = false;
         info.errorCode = QStringLiteral("unsupported_step_schema");
-        info.diagnosticMessage = QStringLiteral("Unrecognized STEP/IFC schema '%1'").arg(info.rawSchema);
+        info.diagnosticMessage = QStringLiteral("Неизвестная схема «%1» в FILE_SCHEMA: файл повреждён или это не IFC").arg(info.rawSchema);
     }
     return info;
 }
@@ -831,22 +595,22 @@ AiIfcModelIndex AiIfcModelIndex::loadFromFile(const QString& filePath, const AiI
 
     if (!fi.exists() || !fi.isFile()) {
         idx.m_diagnostics.errorCode = QStringLiteral("file_not_found");
-        idx.m_diagnostics.errorMessage = QStringLiteral("IFC file not found: '%1'").arg(filePath);
+        idx.m_diagnostics.errorMessage = QStringLiteral("Файл IFC не найден: %1").arg(filePath);
         idx.m_diagnostics.elapsedMs = timer.elapsed();
         return idx;
     }
     if (options.maxFileBytes > 0 && fi.size() > options.maxFileBytes) {
         idx.m_diagnostics.errorCode = QStringLiteral("file_too_large");
-        idx.m_diagnostics.errorMessage = QStringLiteral("File exceeds maxFileBytes (%1 > %2)")
-                                             .arg(fi.size())
-                                             .arg(options.maxFileBytes);
+        idx.m_diagnostics.errorMessage = QStringLiteral("Файл IFC слишком большой: %1 МБ при пределе %2 МБ. Разделите модель на части (по этажам или разделам).")
+                                             .arg(fi.size() / (1024 * 1024))
+                                             .arg(options.maxFileBytes / (1024 * 1024));
         idx.m_diagnostics.elapsedMs = timer.elapsed();
         return idx;
     }
 
     const AiStepSchemaInfo schemaInfo = inspectStepSchema(filePath);
     idx.m_schema = schemaInfo.rawSchema;
-    if (!schemaInfo.isSupportedIfc) {
+    if (!schemaInfo.isSupportedIfc && !options.diagnosticMode) {
         idx.m_diagnostics.errorCode = schemaInfo.errorCode;
         idx.m_diagnostics.errorMessage = schemaInfo.diagnosticMessage;
         idx.m_diagnostics.elapsedMs = timer.elapsed();
@@ -861,254 +625,182 @@ AiIfcModelIndex AiIfcModelIndex::loadFromFile(const QString& filePath, const AiI
         return idx;
     }
 
-    const QString content = QString::fromUtf8(f.readAll());
-    f.close();
-
-    const int dataPos = content.indexOf(QLatin1String("DATA;"), 0, Qt::CaseInsensitive);
-    if (dataPos < 0) {
-        idx.m_diagnostics.errorCode = QStringLiteral("missing_data_section");
-        idx.m_diagnostics.errorMessage = QStringLiteral("Missing STEP DATA; section");
-        idx.m_diagnostics.elapsedMs = timer.elapsed();
-        return idx;
-    }
-
     auto isCancelled = [&]() -> bool {
         return AiToolCancellation::isCancelled() || (options.shouldCancel && options.shouldCancel());
     };
-
-    QHash<int, RawStepEntity> ents;
-    int pos = dataPos + 5;
-    const int n = content.size();
-    qint64 estBytes = sizeof(AiIfcModelIndex);
-    int parsedCount = 0;
-
-    while (pos < n) {
-        if ((parsedCount & 255) == 0 && isCancelled()) {
-            idx.m_diagnostics.cancelled = true;
-            idx.m_diagnostics.errorCode = QStringLiteral("cancelled");
-            idx.m_diagnostics.errorMessage = QStringLiteral("IFC parsing cancelled");
-            idx.m_diagnostics.elapsedMs = timer.elapsed();
-            return idx;
-        }
-
-        while (pos < n && content.at(pos).isSpace()) ++pos;
-        if (pos >= n) break;
-
-        if (pos + 1 < n && content.at(pos) == QLatin1Char('/') && content.at(pos + 1) == QLatin1Char('*')) {
-            const int endC = content.indexOf(QLatin1String("*/"), pos + 2);
-            pos = (endC >= 0) ? endC + 2 : n;
-            continue;
-        }
-
-        if (content.at(pos) != QLatin1Char('#')) {
-            if (content.mid(pos, 6).compare(QLatin1String("ENDSEC"), Qt::CaseInsensitive) == 0) {
-                break;
-            }
-            ++pos;
-            continue;
-        }
-
-        if (options.maxEntities > 0 && parsedCount >= options.maxEntities) {
-            idx.m_diagnostics.partialParse = true;
-            idx.m_diagnostics.entityLimitHit = true;
-            idx.m_diagnostics.warnings.append(
-                QStringLiteral("Stopped parsing at maxEntities=%1").arg(options.maxEntities));
-            break;
-        }
-
-        const int idStart = ++pos;
-        while (pos < n && content.at(pos).isDigit()) ++pos;
-        bool okId = false;
-        const int stepId = content.mid(idStart, pos - idStart).toInt(&okId);
-        if (!okId || stepId <= 0) continue;
-
-        while (pos < n && (content.at(pos).isSpace() || content.at(pos) == QLatin1Char('='))) ++pos;
-        const int tStart = pos;
-        while (pos < n && (content.at(pos).isLetterOrNumber() || content.at(pos) == QLatin1Char('_'))) ++pos;
-        const QString typeName = content.mid(tStart, pos - tStart).toUpper();
-
-        // Capture full statement until top-level ';' (respecting single quotes)
-        while (pos < n && content.at(pos) != QLatin1Char('(') && content.at(pos) != QLatin1Char(';')) ++pos;
-        if (pos >= n || content.at(pos) != QLatin1Char('(')) {
-            if (pos < n && content.at(pos) == QLatin1Char(';')) ++pos;
-            continue;
-        }
-        const int bodyStart = ++pos;
-        int depth = 1;
-        bool inStr = false;
-        int bodyEnd = bodyStart;
-        while (pos < n && depth > 0) {
-            const QChar ch = content.at(pos);
-            if (inStr) {
-                if (ch == QLatin1Char('\'')) {
-                    if (pos + 1 < n && content.at(pos + 1) == QLatin1Char('\'')) ++pos;
-                    else inStr = false;
-                }
-            } else {
-                if (ch == QLatin1Char('\'')) inStr = true;
-                else if (ch == QLatin1Char('(')) ++depth;
-                else if (ch == QLatin1Char(')')) {
-                    if (--depth == 0) {
-                        bodyEnd = pos;
-                        ++pos;
-                        break;
-                    }
-                }
-            }
-            ++pos;
-        }
-        while (pos < n && content.at(pos) != QLatin1Char(';')) ++pos;
-        if (pos < n && content.at(pos) == QLatin1Char(';')) ++pos;
-
-        const QString body = content.mid(bodyStart, bodyEnd - bodyStart);
-        RawStepEntity ent;
-        ent.id = stepId;
-        ent.type = typeName;
-        ent.args = splitTopLevelStepArgs(body);
-        estBytes += static_cast<qint64>(sizeof(RawStepEntity) + typeName.size() * 2 + body.size() * 2);
-        ents.insert(stepId, std::move(ent));
-        ++parsedCount;
-    }
-
-    if (isCancelled()) {
+    auto cancelled = [&]() {
         idx.m_diagnostics.cancelled = true;
         idx.m_diagnostics.errorCode = QStringLiteral("cancelled");
-        idx.m_diagnostics.errorMessage = QStringLiteral("IFC parsing cancelled");
+        idx.m_diagnostics.errorMessage = QStringLiteral("Чтение IFC остановлено пользователем.");
+        idx.m_diagnostics.elapsedMs = timer.elapsed();
+        return idx;
+    };
+
+    AiStepFile::Options stepOptions;
+    stepOptions.maxEntities = options.maxEntities;
+    stepOptions.shouldCancel = isCancelled;
+    const QSharedPointer<AiStepFile> parsed = QSharedPointer<AiStepFile>::create(AiStepFile::parse(f.readAll(), stepOptions));
+    f.close();
+    if (parsed->cancelled || isCancelled()) return cancelled();
+    if (!parsed->hasDataSection) {
+        idx.m_diagnostics.errorCode = QStringLiteral("missing_data_section");
+        idx.m_diagnostics.errorMessage = QStringLiteral("Файл IFC повреждён: нет раздела DATA с элементами модели.");
         idx.m_diagnostics.elapsedMs = timer.elapsed();
         return idx;
     }
-
-    // 1. Units (reuse INT01 AiUnitCatalog::resolveIfcUnit!)
-    idx.m_lengthToMeters = 1.0;
-    idx.m_lengthUnitLabel = QStringLiteral("m");
-    for (const RawStepEntity& ent : ents) {
-        if (ent.type == QLatin1String("IFCSIUNIT") && ent.args.size() >= 4) {
-            const QString uType = ent.args.at(1).trimmed().toUpper();
-            const QString prefixRaw = ent.args.at(2).trimmed();
-            const QString uNameRaw = ent.args.at(3).trimmed();
-            if (uType.contains(QLatin1String("LENGTHUNIT"))) {
-                const QString prefixClean = QString(prefixRaw).remove(QLatin1Char('.')).replace(QLatin1Char('$'), QLatin1Char(' ')).trimmed();
-                const QString uClean = QString(uNameRaw).remove(QLatin1Char('.')).trimmed();
-                const AiUnitResolution ur = AiUnitCatalog::resolveIfcUnit(uClean, prefixClean, AiUnitProfile::MetricIso);
-                if (ur.ok && ur.dimension == AiUnitDimension::Length) {
-                    idx.m_lengthToMeters = ur.toBaseScale;
-                    idx.m_lengthUnitLabel = ur.canonicalId;
-                    break;
-                }
-            }
-        }
+    const AiStepFile& file = *parsed;
+    idx.m_stepFile = parsed;
+    idx.m_diagnostics.entityLimitHit = file.entityLimitHit;
+    idx.m_diagnostics.partialParse = file.entityLimitHit || file.truncated || file.malformedRecords > 0;
+    if (file.entityLimitHit) {
+        idx.m_diagnostics.warnings.append(QStringLiteral("Stopped parsing at maxEntities=%1").arg(options.maxEntities));
     }
+    idx.m_diagnostics.warnings.append(file.warnings());
+
+    // 1. Units
+    const AiIfcUnits units = AiIfcUnits::resolve(file);
+    if (!units.error.isEmpty() && !options.diagnosticMode) {
+        idx.m_diagnostics.errorCode = QStringLiteral("unresolved_length_unit");
+        idx.m_diagnostics.errorMessage = units.error;
+        idx.m_diagnostics.elapsedMs = timer.elapsed();
+        return idx;
+    }
+    idx.m_units = QSharedPointer<const AiIfcUnits>::create(units);
+    idx.m_diagnostics.warnings.append(units.warnings);
+    if (!units.error.isEmpty()) idx.m_diagnostics.warnings.append(units.error);
+    idx.m_lengthToMeters = units.length;
+    idx.m_lengthUnitLabel = units.lengthLabel;
 
     // 2. Relationships & missing references check
     QSet<int> missingRefSet;
     auto checkRef = [&](int refId) {
-        if (refId > 0 && !ents.contains(refId)) {
-            missingRefSet.insert(refId);
-        }
+        if (refId > 0 && !file.find(refId)) missingRefSet.insert(refId);
     };
 
+    AiIfcPlacementResolver placements(file, units.length);
     QHash<int, QString> storeyNames;
-    for (const RawStepEntity& ent : ents) {
-        if (ent.type == QLatin1String("IFCBUILDINGSTOREY")) {
-            QString sName = (ent.args.size() > 2) ? unquoteArg(ent.args.at(2)) : QString();
-            if (sName.isEmpty()) sName = QStringLiteral("Storey #%1").arg(ent.id);
-            const double elevRaw = (ent.args.size() > 9) ? parseStepFloat(ent.args.at(9), 0.0) : 0.0;
-            const double elevM = elevRaw * idx.m_lengthToMeters;
-            idx.m_storeys.append(qMakePair(sName, elevM));
-            storeyNames.insert(ent.id, sName);
+    for (int id : file.order) {
+        const AiStepRecord& r = *file.find(id);
+        if (r.type != QLatin1String("IFCBUILDINGSTOREY")) continue;
+        AiIfcIndexedStorey st;
+        st.stepId = id;
+        st.globalId = AiStepFile::text(r.arg(0));
+        st.name = AiStepFile::text(r.arg(2)).trimmed();
+        if (st.name.isEmpty()) st.name = AiStepFile::text(r.arg(7)).trimmed();
+        if (st.name.isEmpty()) st.name = QStringLiteral("Storey #%1").arg(id);
+        const int placementId = AiStepFile::ref(r.arg(5));
+        st.worldZM = placements.resolve(placementId).origin().z;
+        bool hasElevation = false;
+        const double elevation = AiStepFile::number(r.arg(9), 0.0, &hasElevation) * units.length;
+        st.elevationM = hasElevation ? elevation : st.worldZM;
+        if (placementId == 0) st.worldZM = st.elevationM;
+        idx.m_indexedStoreys.append(st);
+        storeyNames.insert(id, st.name);
+    }
+    {
+        // Some exporters give every storey the same placement and keep the levels in Elevation only.
+        QSet<qint64> zs, elevations;
+        for (const AiIfcIndexedStorey& st : idx.m_indexedStoreys) {
+            zs.insert(qRound64(st.worldZM * 1000.0));
+            elevations.insert(qRound64(st.elevationM * 1000.0));
+        }
+        if (zs.size() == 1 && elevations.size() > 1) {
+            for (AiIfcIndexedStorey& st : idx.m_indexedStoreys) st.worldZM += st.elevationM;
         }
     }
-    std::sort(idx.m_storeys.begin(), idx.m_storeys.end(), [](const auto& a, const auto& b) {
-        return a.second < b.second;
+    std::stable_sort(idx.m_indexedStoreys.begin(), idx.m_indexedStoreys.end(), [](const auto& a, const auto& b) {
+        return a.elevationM < b.elevationM;
     });
+    for (const AiIfcIndexedStorey& st : idx.m_indexedStoreys) idx.m_storeys.append(qMakePair(st.name, st.elevationM));
 
-    QHash<int, QString> elemStorey;
+    QHash<int, int> containerOf; // element -> spatial element (IfcRelContainedInSpatialStructure)
+    QHash<int, int> partOf;      // part -> whole (IfcRelAggregates, IfcRelNests)
     QHash<int, QList<int>> elemPsets;
-    QHash<int, QString> elemTypeName;
-    QHash<int, QList<int>> elemTypePsets;
+    QHash<int, int> elemType;
     QHash<int, QList<int>> elemVoids;
     QHash<int, QList<int>> elemFills;
     QHash<int, QList<int>> groupMembers;
 
-    for (const RawStepEntity& ent : ents) {
-        if (ent.type == QLatin1String("IFCRELAGGREGATES") && ent.args.size() >= 6) {
-            const int parentId = parseRefId(ent.args.at(4));
+    for (int relId : file.order) {
+        const AiStepRecord& r = *file.find(relId);
+        if (!r.type.startsWith(QLatin1String("IFCREL")) || r.args.size() < 6) continue;
+        if (r.type == QLatin1String("IFCRELAGGREGATES") || r.type == QLatin1String("IFCRELNESTS")) {
+            const int parentId = AiStepFile::ref(r.arg(4));
             checkRef(parentId);
-            const QList<int> children = parseRefListIds(ent.args.at(5));
-            for (int cId : children) {
+            for (int cId : AiStepFile::refs(r.arg(5))) {
                 checkRef(cId);
-                if (storeyNames.contains(parentId)) {
-                    elemStorey.insert(cId, storeyNames.value(parentId));
-                }
+                partOf.insert(cId, parentId);
             }
-        } else if (ent.type == QLatin1String("IFCRELCONTAINEDINSPATIALSTRUCTURE") && ent.args.size() >= 6) {
-            const int spatialId = parseRefId(ent.args.at(5));
+        } else if (r.type == QLatin1String("IFCRELCONTAINEDINSPATIALSTRUCTURE")) {
+            const int spatialId = AiStepFile::ref(r.arg(5));
             checkRef(spatialId);
-            const QString sName = storeyNames.value(spatialId);
-            for (int eId : parseRefListIds(ent.args.at(4))) {
+            for (int eId : AiStepFile::refs(r.arg(4))) {
                 checkRef(eId);
-                if (!sName.isEmpty()) elemStorey.insert(eId, sName);
+                containerOf.insert(eId, spatialId);
             }
-        } else if (ent.type == QLatin1String("IFCRELDEFINESBYPROPERTIES") && ent.args.size() >= 6) {
-            const int pDefId = parseRefId(ent.args.at(5));
-            checkRef(pDefId);
-            for (int eId : parseRefListIds(ent.args.at(4))) {
+        } else if (r.type == QLatin1String("IFCRELDEFINESBYPROPERTIES")) {
+            QList<int> defs = AiStepFile::refs(r.arg(5)); // IFC4: a set of property set definitions
+            if (const int one = AiStepFile::ref(r.arg(5)); one > 0) defs = {one};
+            for (int pDefId : defs) checkRef(pDefId);
+            for (int eId : AiStepFile::refs(r.arg(4))) {
                 checkRef(eId);
-                elemPsets[eId].append(pDefId);
+                elemPsets[eId].append(defs);
             }
-        } else if (ent.type == QLatin1String("IFCRELDEFINESBYTYPE") && ent.args.size() >= 6) {
-            const int typeId = parseRefId(ent.args.at(5));
+        } else if (r.type == QLatin1String("IFCRELDEFINESBYTYPE")) {
+            const int typeId = AiStepFile::ref(r.arg(5));
             checkRef(typeId);
-            const auto tIt = ents.constFind(typeId);
-            QString tName;
-            QList<int> typeHasPsets;
-            if (tIt != ents.constEnd()) {
-                if (tIt->args.size() > 2) tName = unquoteArg(tIt->args.at(2));
-                if (tIt->args.size() > 5) typeHasPsets = parseRefListIds(tIt->args.at(5));
-            }
-            for (int eId : parseRefListIds(ent.args.at(4))) {
+            for (int eId : AiStepFile::refs(r.arg(4))) {
                 checkRef(eId);
-                if (!tName.isEmpty()) elemTypeName.insert(eId, tName);
-                for (int tp : typeHasPsets) {
-                    elemTypePsets[eId].append(tp);
-                }
+                elemType.insert(eId, typeId);
             }
-        } else if (ent.type == QLatin1String("IFCRELVOIDSELEMENT") && ent.args.size() >= 6) {
-            const int buildingElemId = parseRefId(ent.args.at(4));
-            const int openingId = parseRefId(ent.args.at(5));
-            checkRef(buildingElemId);
+        } else if (r.type == QLatin1String("IFCRELVOIDSELEMENT")) {
+            const int hostId = AiStepFile::ref(r.arg(4));
+            const int openingId = AiStepFile::ref(r.arg(5));
+            checkRef(hostId);
             checkRef(openingId);
-            if (buildingElemId > 0 && openingId > 0) elemVoids[buildingElemId].append(openingId);
-        } else if (ent.type == QLatin1String("IFCRELFILLSELEMENT") && ent.args.size() >= 6) {
-            const int openingId = parseRefId(ent.args.at(4));
-            const int fillElemId = parseRefId(ent.args.at(5));
+            if (hostId > 0 && openingId > 0) elemVoids[hostId].append(openingId);
+        } else if (r.type == QLatin1String("IFCRELFILLSELEMENT")) {
+            const int openingId = AiStepFile::ref(r.arg(4));
+            const int fillElemId = AiStepFile::ref(r.arg(5));
             checkRef(openingId);
             checkRef(fillElemId);
             if (openingId > 0 && fillElemId > 0) elemFills[fillElemId].append(openingId);
-        } else if (ent.type == QLatin1String("IFCRELASSIGNSTOGROUP") && ent.args.size() >= 7) {
-            const int groupId = parseRefId(ent.args.at(6));
+        } else if (r.type == QLatin1String("IFCRELASSIGNSTOGROUP") && r.args.size() >= 7) {
+            const int groupId = AiStepFile::ref(r.arg(6));
             checkRef(groupId);
-            for (int eId : parseRefListIds(ent.args.at(4))) {
+            for (int eId : AiStepFile::refs(r.arg(4))) {
                 checkRef(eId);
                 groupMembers[groupId].append(eId);
             }
         }
     }
 
+    // A part belongs to the storey of its whole, an element inside a room to the storey of the room.
+    auto storeyOf = [&](int elementId) -> QString {
+        QSet<int> seen;
+        for (int cur = elementId; cur > 0 && !seen.contains(cur);) {
+            seen.insert(cur);
+            if (storeyNames.contains(cur)) return storeyNames.value(cur);
+            cur = containerOf.contains(cur) ? containerOf.value(cur) : partOf.value(cur);
+        }
+        return {};
+    };
+
     QHash<int, QStringList> elemSystems;
-    for (const RawStepEntity& ent : ents) {
-        if (ent.type != QLatin1String("IFCSYSTEM") && ent.type != QLatin1String("IFCDISTRIBUTIONSYSTEM") &&
-            ent.type != QLatin1String("IFCDISTRIBUTIONCIRCUIT")) {
+    for (int id : file.order) {
+        const AiStepRecord& r = *file.find(id);
+        if (r.type != QLatin1String("IFCSYSTEM") && r.type != QLatin1String("IFCDISTRIBUTIONSYSTEM") &&
+            r.type != QLatin1String("IFCDISTRIBUTIONCIRCUIT")) {
             continue;
         }
         AiIfcIndexedSystem sys;
-        sys.stepId = ent.id;
-        sys.ifcClass = ent.type;
-        if (ent.args.size() > 0) sys.globalId = unquoteArg(ent.args.at(0));
-        if (ent.args.size() > 2) sys.name = unquoteArg(ent.args.at(2));
-        if (ent.args.size() > 4) sys.objectType = unquoteArg(ent.args.at(4));
-        if (sys.name.isEmpty()) sys.name = QStringLiteral("%1 #%2").arg(ent.type).arg(ent.id);
-        sys.memberStepIds = groupMembers.value(ent.id);
+        sys.stepId = id;
+        sys.ifcClass = r.type;
+        sys.globalId = AiStepFile::text(r.arg(0));
+        sys.name = AiStepFile::text(r.arg(2)).trimmed();
+        sys.objectType = AiStepFile::text(r.arg(4)).trimmed();
+        if (sys.name.isEmpty()) sys.name = QStringLiteral("%1 #%2").arg(r.type).arg(id);
+        sys.memberStepIds = groupMembers.value(id);
         std::sort(sys.memberStepIds.begin(), sys.memberStepIds.end());
         idx.m_systems.append(sys);
     }
@@ -1121,139 +813,76 @@ AiIfcModelIndex AiIfcModelIndex::loadFromFile(const QString& filePath, const AiI
         }
     }
 
-    // 3. Memoized full 3D Affine IFCLOCALPLACEMENT resolver with cycle detection
-    QHash<int, AiMat4d> placementCache;
-    QSet<int> placementCycles;
-
-    struct PlacementResolver
-    {
-        const QHash<int, RawStepEntity>& ents;
-        double scale;
-        QHash<int, AiMat4d>& cache;
-        QSet<int>& missingRefs;
-        QSet<int>& cycles;
-
-        AiMat4d resolve(int placementId, QSet<int>& stack) const
-        {
-            if (placementId <= 0) return AiMat4d::identity();
-            if (cache.contains(placementId)) return cache.value(placementId);
-            if (stack.contains(placementId)) {
-                cycles.insert(placementId);
-                return AiMat4d::identity();
-            }
-            const auto it = ents.constFind(placementId);
-            if (it == ents.constEnd()) {
-                missingRefs.insert(placementId);
-                return AiMat4d::identity();
-            }
-            if (it->type != QLatin1String("IFCLOCALPLACEMENT") || it->args.size() < 2) {
-                return AiMat4d::identity();
-            }
-
-            stack.insert(placementId);
-            const int parentRef = parseRefId(it->args.at(0));
-            const int axisRef = parseRefId(it->args.at(1));
-
-            AiMat4d parentMat = (parentRef > 0) ? resolve(parentRef, stack) : AiMat4d::identity();
-            AiMat4d localMat = AiMat4d::identity();
-            const auto axIt = ents.constFind(axisRef);
-            if (axisRef > 0 && axIt == ents.constEnd()) {
-                missingRefs.insert(axisRef);
-            } else if (axIt != ents.constEnd() && !axIt->args.isEmpty()) {
-                const int ptRef = parseRefId(axIt->args.at(0));
-                if (ptRef > 0 && !ents.contains(ptRef)) missingRefs.insert(ptRef);
-                bool okPt = false;
-                const AiVec3d orig = parseVec3Arg(ents, ptRef, scale, {0.0, 0.0, 0.0}, &okPt);
-
-                bool hasZ = false;
-                AiVec3d zVec{0.0, 0.0, 1.0};
-                if (axIt->args.size() >= 2) {
-                    const int zRef = parseRefId(axIt->args.at(1));
-                    if (zRef > 0) zVec = parseVec3Arg(ents, zRef, 1.0, {0.0, 0.0, 1.0}, &hasZ);
-                }
-
-                bool hasX = false;
-                AiVec3d xVec{1.0, 0.0, 0.0};
-                if (axIt->args.size() >= 3) {
-                    const int xRef = parseRefId(axIt->args.at(2));
-                    if (xRef > 0) xVec = parseVec3Arg(ents, xRef, 1.0, {1.0, 0.0, 0.0}, &hasX);
-                }
-                localMat = AiMat4d::fromAxis2Placement3D(orig, zVec, xVec, hasZ, hasX);
-            }
-
-            stack.remove(placementId);
-            const AiMat4d world = AiMat4d::multiply(parentMat, localMat);
-            cache.insert(placementId, world);
-            return world;
-        }
-    } resolver{ents, idx.m_lengthToMeters, placementCache, missingRefSet, placementCycles};
-
-    // Determine Site geodetic base point if present (supports distant origin preservation)
-    for (const RawStepEntity& ent : ents) {
-        if (ent.type == QLatin1String("IFCSITE") && ent.args.size() > 5) {
-            const int sitePlId = parseRefId(ent.args.at(5));
-            if (sitePlId > 0) {
-                QSet<int> stack;
-                idx.m_siteOriginMeters = resolver.resolve(sitePlId, stack).origin();
-            }
-            break;
-        }
-    }
-    // Check storeys/missing placements for diagnostics too
-    for (const RawStepEntity& ent : ents) {
-        if (ent.type == QLatin1String("IFCBUILDINGSTOREY") && ent.args.size() > 5) {
-            const int plId = parseRefId(ent.args.at(5));
-            if (plId > 0) {
-                QSet<int> stack;
-                resolver.resolve(plId, stack);
-            }
-        }
+    // 3. Site base point, if present (supports distant origins)
+    for (int id : file.order) {
+        const AiStepRecord& r = *file.find(id);
+        if (r.type != QLatin1String("IFCSITE")) continue;
+        idx.m_siteOriginMeters = placements.resolve(AiStepFile::ref(r.arg(5))).origin();
+        break;
     }
 
     // 4. Index all product/space entities + unknown element-like classes
     QSet<QString> seenGlobalIds;
     QSet<QString> dupGids;
     QSet<QString> unknownCls;
+    QHash<int, QMap<QString, QString>> psetCache;
+    auto psetValues = [&](int id) -> const QMap<QString, QString>& {
+        const auto it = psetCache.constFind(id);
+        if (it != psetCache.constEnd()) return it.value();
+        const AiStepRecord* r = file.find(id);
+        const bool isSet = r && r->type == QLatin1String("IFCPROPERTYSET");
+        return psetCache.insert(id, isSet ? propertySetValues(file, *r) : QMap<QString, QString>()).value();
+    };
+    qint64 estBytes = static_cast<qint64>(sizeof(AiIfcModelIndex));
+    int counter = 0;
+    int unsupportedPlacements = 0;
+    bool guessedArea = false, guessedVolume = false;
 
-    for (const RawStepEntity& ent : ents) {
-        const bool isKnownProd = knownProductClasses().contains(ent.type);
-        if (!isKnownProd) {
-            if (!isKnownNonProductIfcClass(ent.type) && ent.args.size() >= 6 && ent.args.at(0).trimmed().startsWith(QLatin1Char('\''))) {
-                unknownCls.insert(ent.type);
-            } else {
-                continue;
-            }
+    for (int id : file.order) {
+        if ((++counter & 4095) == 0 && isCancelled()) return cancelled();
+        const AiStepRecord& r = *file.find(id);
+        for (const QString& a : r.args) estBytes += a.size() * 2 + static_cast<qint64>(sizeof(QString));
+        estBytes += static_cast<qint64>(sizeof(AiStepRecord));
+
+        const AiIfcClassKind kind = aiIfcClassKind(r.type);
+        if (kind == AiIfcClassKind::Feature) continue;
+        if (kind == AiIfcClassKind::SpatialStructure) {
+            if (AiStepFile::ref(r.arg(6)) > 0) idx.m_diagnostics.notIndexedProducts[r.type]++;
+            continue;
+        }
+        if (kind == AiIfcClassKind::NotProduct) {
+            if (!looksLikeUnknownProduct(r)) continue;
+            unknownCls.insert(r.type);
         }
 
         AiIfcIndexedElement item;
         item.address.fileId = idx.m_fileId;
         item.address.revisionId = idx.m_revisionId;
-        item.address.stepId = ent.id;
-        if (ent.args.size() > 0) item.address.globalId = unquoteArg(ent.args.at(0));
-        item.ifcClass = ent.type;
-        if (ent.args.size() > 2) item.name = unquoteArg(ent.args.at(2));
-        if (ent.args.size() > 3) item.description = unquoteArg(ent.args.at(3));
-        if (ent.args.size() > 4) item.objectType = unquoteArg(ent.args.at(4));
-        if (ent.args.size() > 5) item.placementStepId = parseRefId(ent.args.at(5));
-        if (ent.args.size() > 7) {
-            if (ent.type == QLatin1String("IFCSPACE")) item.longName = unquoteArg(ent.args.at(7));
-            else item.tag = unquoteArg(ent.args.at(7));
-        }
-        item.storeyName = elemStorey.value(ent.id);
-        item.typeName = elemTypeName.value(ent.id);
+        item.address.stepId = id;
+        item.address.globalId = AiStepFile::text(r.arg(0)).trimmed();
+        item.ifcClass = r.type;
+        item.name = AiStepFile::text(r.arg(2)).trimmed();
+        item.description = AiStepFile::text(r.arg(3)).trimmed();
+        item.objectType = AiStepFile::text(r.arg(4)).trimmed();
+        item.placementStepId = AiStepFile::ref(r.arg(5));
+        if (r.type == QLatin1String("IFCSPACE")) item.longName = AiStepFile::text(r.arg(7)).trimmed();
+        else item.tag = AiStepFile::text(r.arg(7)).trimmed();
+        item.storeyName = storeyOf(id);
+        item.parentStepId = partOf.value(id);
+        const AiStepRecord* type = file.find(elemType.value(id));
+        item.typeStepId = type ? type->id : 0;
+        if (type) item.typeName = AiStepFile::text(type->arg(2)).trimmed();
         if (item.objectType.isEmpty()) item.objectType = item.typeName;
 
         if (!item.address.globalId.isEmpty()) {
-            if (seenGlobalIds.contains(item.address.globalId)) {
-                dupGids.insert(item.address.globalId);
-            } else {
-                seenGlobalIds.insert(item.address.globalId);
-            }
+            if (seenGlobalIds.contains(item.address.globalId)) dupGids.insert(item.address.globalId);
+            else seenGlobalIds.insert(item.address.globalId);
         }
 
         if (item.placementStepId > 0) {
-            QSet<int> stack;
-            item.worldMatrix = resolver.resolve(item.placementStepId, stack);
+            item.worldMatrix = placements.resolve(item.placementStepId);
+            item.placementUnsupported = placements.isUnsupported(item.placementStepId);
+            if (item.placementUnsupported) ++unsupportedPlacements;
             item.worldOriginMeters = item.worldMatrix.origin();
             item.localOriginOffsetMeters = {
                 item.worldOriginMeters.x - idx.m_siteOriginMeters.x,
@@ -1262,43 +891,65 @@ AiIfcModelIndex AiIfcModelIndex::loadFromFile(const QString& filePath, const AiI
             };
         }
 
-        for (int tp : elemTypePsets.value(ent.id)) {
-            const QMap<QString, QString> tpKv = extractPsetKeyValues(ents, tp);
-            for (auto it = tpKv.constBegin(); it != tpKv.constEnd(); ++it) {
-                item.typeProperties.insert(it.key(), it.value());
-            }
+        for (int tp : type ? AiStepFile::refs(type->arg(5)) : QList<int>{}) {
+            const QMap<QString, QString>& kv = psetValues(tp);
+            if (!kv.isEmpty()) item.typePropertySets[AiStepFile::text(file.find(tp)->arg(2)).trimmed()].insert(kv);
+            item.typeProperties.insert(kv);
         }
-        for (int ip : elemPsets.value(ent.id)) {
-            const QMap<QString, QString> ipKv = extractPsetKeyValues(
-                ents, ip, &item.lengthM, &item.areaM2, &item.volumeM3, &item.weightKg,
-                idx.m_lengthToMeters, &item.quantitySets);
-            for (auto it = ipKv.constBegin(); it != ipKv.constEnd(); ++it) {
-                item.instanceProperties.insert(it.key(), it.value());
+        AiIfcQuantities quantities;
+        for (int ip : elemPsets.value(id)) {
+            const AiStepRecord* def = file.find(ip);
+            if (!def) continue;
+            if (def->type == QLatin1String("IFCELEMENTQUANTITY")) {
+                quantities.addSet(file, units, *def);
+                continue;
             }
+            const QMap<QString, QString>& kv = psetValues(ip);
+            if (!kv.isEmpty()) item.propertySets[AiStepFile::text(def->arg(2)).trimmed()].insert(kv);
+            item.instanceProperties.insert(kv);
         }
+        item.lengthM = quantities.lengthM;
+        item.areaM2 = quantities.areaM2;
+        item.volumeM3 = quantities.volumeM3;
+        item.weightKg = quantities.weightKg;
+        item.quantitySets = quantities.sets;
+        guessedArea |= quantities.guessedAreaUnit;
+        guessedVolume |= quantities.guessedVolumeUnit;
 
-        item.voidOpeningIds = elemVoids.value(ent.id);
-        item.filledByIds = elemFills.value(ent.id);
-        item.systemNames = elemSystems.value(ent.id);
+        item.voidOpeningIds = elemVoids.value(id);
+        item.filledByIds = elemFills.value(id);
+        item.systemNames = elemSystems.value(id);
 
         const int outIdx = idx.m_elements.size();
-        idx.m_stepIdToIndex.insert(item.address.stepId, outIdx);
+        idx.m_stepIdToIndex.insert(id, outIdx);
         if (!item.address.globalId.isEmpty()) {
             idx.m_globalIdToIndices[item.address.globalId].append(outIdx);
         }
         estBytes += static_cast<qint64>(sizeof(AiIfcIndexedElement) + item.instanceProperties.size() * 64);
         idx.m_elements.append(std::move(item));
     }
+    if (unsupportedPlacements > 0) {
+        idx.m_diagnostics.warnings.append(
+            QStringLiteral("Привязка к сетке или трассе (IfcGridPlacement, IfcLinearPlacement) не поддерживается: положение %1 элементов неизвестно.")
+                .arg(unsupportedPlacements));
+    }
+    if (guessedArea || guessedVolume) {
+        idx.m_diagnostics.warnings.append(
+            QStringLiteral("В проекте не заданы единицы %1: значения из файла приняты как м² и м³.")
+                .arg(guessedArea && guessedVolume ? QStringLiteral("площади и объёма")
+                                                  : (guessedArea ? QStringLiteral("площади") : QStringLiteral("объёма"))));
+    }
 
+    missingRefSet.unite(placements.missingRefs);
     idx.m_diagnostics.missingReferenceIds = missingRefSet.values();
     std::sort(idx.m_diagnostics.missingReferenceIds.begin(), idx.m_diagnostics.missingReferenceIds.end());
-    idx.m_diagnostics.placementCycleIds = placementCycles.values();
+    idx.m_diagnostics.placementCycleIds = placements.cycles.values();
     std::sort(idx.m_diagnostics.placementCycleIds.begin(), idx.m_diagnostics.placementCycleIds.end());
     idx.m_diagnostics.duplicateGlobalIds = dupGids.values();
     idx.m_diagnostics.duplicateGlobalIds.sort();
     idx.m_diagnostics.unknownClasses = unknownCls.values();
     idx.m_diagnostics.unknownClasses.sort();
-    idx.m_diagnostics.entityCount = ents.size();
+    idx.m_diagnostics.entityCount = file.records.size();
     idx.m_diagnostics.estimatedMemoryBytes = estBytes;
     idx.m_diagnostics.elapsedMs = timer.elapsed();
     idx.m_diagnostics.ok = true;

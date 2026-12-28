@@ -348,7 +348,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"file_path", propString("Optional local Word file path.")},
             {"author", propString("Reviewer author name (default 'ИИ-Инженер').")},
             {"action", propString("Optional action: 'review' (default) or 'inspect_review' (lists tracked revisions & threaded comments via AiWordReviewEngine).")},
-            {"review_ops", propArray("Optional structured review operations [{kind: accept_revision|reject_revision|add_tracked_replacement|add_comment|reply_comment|set_thread_resolved|delete_comment, revision_id?, comment_id?, target_substring?, replacement_text?, comment_text?, resolved?, part_path?, block_path?}].")},
+            {"review_ops", propArray("Optional structured review operations [{kind: accept_revision|reject_revision|accept_all|reject_all|add_tracked_replacement|add_comment|reply_comment|set_thread_resolved|delete_comment, revision_id?, comment_id?, target_substring?, replacement_text?, comment_text?, resolved?, part_path?, block_path?}].")},
             {"comments", propArray("Array of review comments: [{element_index?|paragraph_match?|(table_index,row,col), text, author?}].",
                                    wordCommentItemSchema())},
             {"replacements", propObject("Optional map of old_text -> new_text recorded strictly as Word Track Changes (<w:del>/<w:ins>).")},
@@ -416,8 +416,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"plot_id", propInt("Source Host document ID (.xlsx / .xls) to edit.")},
             {"file_path", propString("Optional local .xlsx / .xls file path.")},
             {"sheet", propString("Optional default target sheet name or 0-based index (scopes `replacements` to this sheet only and serves as default for edit_cells/insert_rows/delete_rows).")},
-            {"edit_cells", propArray("Targeted cell edits preserving cell styles: [{sheet?, cell:'B5'|'Лист2!C14' (or 1-based row/col), value?, formula?}]. Values starting with '=' or explicit `formula` are written as live Excel formulas.",
-                                     propObjectItems(QJsonObject{{"sheet", itemStr()}, {"cell", itemStr()}, {"row", itemInt()}, {"col", itemInt()}, {"value", itemStr()}, {"formula", itemStr()}}))},
+            {"edit_cells", propArray("Targeted cell edits preserving cell styles: [{sheet?, cell:'B5'|'Лист2!C14' (or 1-based row/col), value?, formula?}]. Values starting with '=' or explicit `formula` are written as live Excel formulas. Number-like strings become numbers unless the cell holds text; `value_type` ('number' or 'text') decides explicitly, value null clears the cell.",
+                                     propObjectItems(QJsonObject{{"sheet", itemStr()}, {"cell", itemStr()}, {"row", itemInt()}, {"col", itemInt()}, {"value", itemStr()}, {"value_type", itemStr()}, {"formula", itemStr()}}))},
             {"insert_rows", propArray("Insert rows preserving template row styles and auto-shifting formulas/merges: [{sheet?, before_row (1-based; 0/omitted = append), rows: [[v1, v2, '=SUM(...)'], ...]}].",
                                       propObjectItems(QJsonObject{{"sheet", itemStr()}, {"before_row", itemInt()}, {"rows", itemArr2DStr()}}))},
             {"delete_rows", propArray("Delete rows and shift formulas/merges up: [{sheet?, start_row (1-based), count?: 1}] or [{sheet?, rows: [5, 7]}].",
@@ -598,9 +598,9 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"spds_grid", propObject("Optional SPDS coordination grid: {origin:[x,y], x_spacings:[6000,6000], y_spacings:[6000,4500], both_sides?, include_dimensions?}.")},
             {"equipment_view", propObject("ESKD cabinet/equipment view (front/side/top, plinth, DIN, dims, spec): {name, width, depth, height, plinth_height?, ip_rating?, include_side_view?, include_top_view?, compartments?:[{label,type,qty}], build_spec_table?}.")},
             {"plan_elements", propObject("Floor plan: {walls:[{from,to,thickness,material}], openings:[{type,wall,offset,width,swing?,mark?}], columns:[{pos,size}], stairs:[{origin,width,treads,flights,mark?}], rooms:[{num,name,rect,category?}], build_explication?:true}.")},
-            {"schematic", propObject("GOST 2.702/21.613 schematic: {title?, nodes:[{id,symbol,label,params?,pos?}], buses:[{id,start,end,label?}], connections:[{from,to,label?}], groups?:[{node_id,group,cable,length_m,power_kw,cos_phi?,consumer}], build_cable_journal?}.")},
-            {"schematic_graph", propObject("Port-based UGO schematic with auto-layout & Manhattan A* routing: {domain?:'electrical'|'pid'|'pneumatic', auto_layout?:'bus_tree'|'top_down'|'left_right', title?, nodes:[{id,symbol,label?,params?,x?,y?}], connections:[{from,from_port?,to,to_port?,label?,cable?}]} (also accepts electrical_distribution_tree output).")},
-            {"cad_diagrams", propObject("Pre-built structural/FEA diagram payload from frame_beam_2d_3d_fea (`cad_diagrams`) to draw beam/frame/shaft geometry and N/Q/M diagrams.")},
+            {"schematic", propObject("GOST 2.702/21.613 schematic: {title?, nodes:[{id,symbol,label,params?,pos?}], buses:[{id,start,end,label?}], connections:[{from,to,label?}], groups?:[{node_id,group,cable,length_m,power_kw,cos_phi?,phases?,material?,current_a?,delta_u_pct?,consumer}], calc_profile?, build_cable_journal?}. Missing or unreadable group data is drawn as a dash and listed in builder_warnings.")},
+            {"schematic_graph", propObject("Scheme graph {discipline, layout_mode, nodes:[{id,symbol,tag,label}], connections:[{from:'id.port',to,label}]}; pass details.schematic_graph of electrical_distribution_tree unchanged.")},
+            {"cad_diagrams", propObject("Force diagrams {entities:[...]}: pass details.cad_diagrams of frame_beam_2d_3d_fea unchanged.")},
             {"profile", propObject("Longitudinal profile: {network_name, pipe_diameter_mm, h_scale, v_scale, groundwater_elev?, stations:[{well,chainage_m,ground_elev,pipe_elev,soil}], crossings?:[{chainage_m,elev,label,casing_diameter_mm?}]}.")},
             {"road_corridor", propObject("GOST 21.508 road plan: {name?, centerline:[[x,y],...], curve_radius?:15000, lanes?:2, lane_width?:3500, shoulder_width?:1500, sidewalk_width?:1500, slope_width?:2500, build_boq_table?:true}.")},
             {"steel_truss", propObject("GOST 21.502 steel truss: {mark?, span_mm, height_mm?, height_edge_mm?, height_ridge_mm?, arch_rise_mm?, panels?:12, bracing?:'warren_v'|'pratt'|'howe'|'x_brace', steel_grade?:'С255', build_spec_table?:true}.")},
@@ -621,7 +621,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
                                 propObjectItems(QJsonObject{{"plot_id", itemInt()}, {"file_path", itemStr()}, {"name", itemStr()}, {"mode", itemStr()}}))},
             {"xref_fade", propNumber("Optional XRef underlay fading factor 0.0..0.85 for preview/PDF (default 0.55).")},
             {"sheet", propObject("Profile-neutral Paper Space sheet (alias of `gost_sheet`): {name:'Sheet 1', format:'A3'|'A4'|'A2'|'A1'|'ANSI_A'|'ANSI_B'|'ANSI_C'|'ANSI_D'|'ARCH_D', landscape:true, form?:3|4|5|6, scale?:'1:100', standard_profile?:'RU_GOST'|'ISO_5457'|'ASME_Y14'|'UNIVERSAL', viewports?:[{model_bbox:[x1,y1,x2,y2], scale:'1:50', title:'Detail A', show_border?:true}], code, project_name, building_name, drawing_title, stage, sheet, total_sheets, organization, developer, checker, gip, norm_control, notes:[...]}.")},
-            {"gost_sheet", propObject("Optional Paper Space sheet (GOST / ISO 5457 / ASME Y14): {name:'Лист 1', format:'A3'|'A4'|'A2'|'A1'|'ANSI_B'|'ARCH_D', landscape:true, form:3|4|5|6, scale?:'1:100', viewports?:[{model_bbox:[x1,y1,x2,y2], scale:'1:50', title:'Узел А (М 1:20)', show_border?:true}], code, project_name, building_name, drawing_title, stage, sheet, total_sheets, organization, developer, checker, gip, norm_control, notes:[...]}.")},
+            {"gost_sheet", propObject("Optional Paper Space sheet (GOST / ISO 5457 / ASME Y14): {name:'Лист 1', format:'A3'|'A4'|'A2'|'A1'|'ANSI_B'|'ARCH_D', landscape:true, form:1|3|4|5|6 (1 ESKD with litera, mass, material; 4 product with mass, material), scale?:'1:100', viewports?:[{model_bbox:[x1,y1,x2,y2], scale:'1:50', title:'Узел А (М 1:20)', show_border?:true}], code, project_name, building_name, drawing_title, stage, sheet, total_sheets, organization, developer, checker, gip, norm_control, notes:[...]}.")},
             {"sheets", propArray("Optional multiple Paper Space sheets.",
                                  propObjectItems(QJsonObject{{"name", itemStr()}, {"format", itemStr()}, {"form", itemInt()}, {"scale", itemStr()}, {"code", itemStr()}}))},
             {"template_plot_id", propInt("Optional host document plot_id of a .dwg template to draw upon.")},
@@ -661,7 +661,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
         QJsonObject{
             {"plot_id", propInt("Source Host document/plot ID (.dwg / .dxf).")},
             {"file_path", propString("Optional local .dwg / .dxf path.")},
-        {"operations", propArray("Array of geometric, script, 2D-edit & XRef operations (mutually exclusive with top-level cad_script; for sequential script + edits, put action:'run_script' inside operations; replaced handles are auto-remapped across steps and returned in handle_remap): [{action:'add'|'run_script'|'delete'|'move'|'rotate'|'scale'|'mirror'|'copy'|'array'|'set_properties'|'stretch'|'offset'|'clip_to_polygon'|'match_properties'|'resolve_overlaps'|'attach_xref'|'bind_xref'|'detach_xref'|'fix_xref_paths'|'explode'|'burst'|'join'|'pedit_join'|'fillet'|'chamfer'|'trim'|'extend'|'align'|'insert_vertex'|'move_vertex'|'delete_vertex'|'set_bulge'|'break'|'boolean_contours'|'edit_data_table', code?, handle?, handles?:['1A4'], target_handles?, filter_layer?, filter_type?, filter_text?, filter_block?, filter_bbox?:[x1,y1,x2,y2], select_all?, entities?:[...], delta?:[dx,dy], window?:[x1,y1,x2,y2], polygon?:[[x,y],...], vertices?:[[x,y],...], distance?, outside?, clip_mode?:'geometry'|'center', source_handle?, properties?:[...], base_point?:[cx,cy], angle_deg?, factor?, p1?:[x,y], p2?:[x,y], rows?, cols?, col_spacing?, row_spacing?, name?, plot_id?, file_path?, mode?:'overlay'|'attach', xclip?, insert_mode?, layout?, recursive?:true|false, tolerance_mm?:0.5, close?:true|false, radius?:number, dist1?, dist2?, boundary_handles?:['AA','BB'], pick_point?:[x,y], pick_points?:[[x,y],...], trim_mode?:'cut_picked'|'keep_picked', vertex_index?, segment_index?, bulge?, boolean_op?:'union'|'subtract'|'intersect', handle_a?, handle_b?, updates?:[{row,col,value}], add_rows?:[[...]], delete_rows?:[0], src1?:[x,y], src2?:[x,y], dst1?:[x,y], dst2?:[x,y], scale?:true|false}].",
+        {"operations", propArray("Array of geometric, script, 2D-edit & XRef operations (mutually exclusive with top-level cad_script; for sequential script + edits, put action:'run_script' inside operations; replaced handles are auto-remapped across steps and returned in handle_remap): [{action:'add'|'run_script'|'delete'|'move'|'rotate'|'scale'|'mirror'|'copy'|'array'|'set_properties'|'stretch'|'offset'|'clip_to_polygon'|'match_properties'|'resolve_overlaps'|'attach_xref'|'bind_xref'|'detach_xref'|'fix_xref_paths'|'explode'|'burst'|'join'|'pedit_join'|'fillet'|'chamfer'|'trim'|'extend'|'align'|'insert_vertex'|'move_vertex'|'delete_vertex'|'set_bulge'|'break'|'boolean_contours'|'edit_data_table', code?, handle?, handles?:['1A4'], target_handles?, filter_layer?, filter_type?, filter_text?, filter_block?, filter_bbox?:[x1,y1,x2,y2], select_all?, entities?:[...], delta?:[dx,dy], window?:[x1,y1,x2,y2], polygon?:[[x,y],...], vertices?:[[x,y],...], distance?, outside?, clip_mode?:'geometry'|'center', source_handle?, properties?:[...], base_point?:[cx,cy], angle_deg?, factor?, p1?:[x,y], p2?:[x,y], rows?, cols?, col_spacing?, row_spacing?, name?, plot_id?, file_path?, mode?:'overlay'|'attach', xclip?, insert_mode?, layout?:name|'*' (filters touch the model only by default), include_locked?, include_frozen?, recursive?:true|false, tolerance_mm?:0.5, close?:true|false, radius?:number, dist1?, dist2?, boundary_handles?:['AA','BB'], pick_point?:[x,y], pick_points?:[[x,y],...], trim_mode?:'cut_picked'|'keep_picked', vertex_index?, segment_index?, bulge?, boolean_op?:'union'|'subtract'|'intersect', handle_a?, handle_b?, updates?:[{row,col,value}], add_rows?:[[...]], delete_rows?:[0], src1?:[x,y], src2?:[x,y], dst1?:[x,y], dst2?:[x,y], scale?:true|false}].",
                                      propObjectItems(QJsonObject{
                                          {"action", itemStr()}, {"code", itemStr()},
                                          {"handle", itemStr()}, {"handles", itemArrStr()}, {"target_handles", itemArrStr()},
@@ -672,7 +672,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
                                          {"distance", QJsonObject{{"type", "number"}}}, {"outside", QJsonObject{{"type", "boolean"}}},
                                          {"clip_mode", itemStr()},
                                          {"source_handle", itemStr()}, {"properties", itemArrStr()},
-                                         {"layout", itemStr()}
+                                         {"layout", itemStr()}, {"include_locked", QJsonObject{{"type", "boolean"}}}, {"include_frozen", QJsonObject{{"type", "boolean"}}}
                                      }))},
             {"cad_script", propString("JS CAD script on this existing DWG (mutually exclusive with non-empty operations; use action:'run_script' inside operations to combine script and array ops). Live-scene & block API: cad.query({layer?,type?,block?,bbox?,text?,handle?}), entityInfo/Bounds, remove/setProps/clearLayer/listLayers, explode(id,{keep_source?,recursive?}), cloneBlock(id,newName), editBlock(name,fn), blockEntities/listBlocks, plus geometry/CSG/dims (line, circle, polyline, text, dim).")},
             {"scale", propString("Default GOST scale for newly added annotations/symbols (default '1:100').")},
@@ -987,7 +987,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"plot_id", propInt("Host document ID of the remarks file (or pass file_path).")},
             {"file_path", propString("Local path to the remarks file (e.g. dragged into chat).")},
             {"project_id", propInt("Project ID (auto-detected from plot_id if omitted) for loading volumes & engineers.")},
-            {"max_remarks", propInt("Maximum remarks to extract (default 150, max 300).")}
+            {"max_remarks", propInt("Maximum remarks to return (default 150, max 300). The result gives total_remarks_found and a warning when more were found.")},
+            {"first_remark", propInt("Ordinal number of the first remark to return (default 1); use it to read a long list in parts.")}
         }));
 
     tools.append(makeToolDef(
@@ -1084,9 +1085,9 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"value", propNumber("Numeric value for mode='convert'.")},
             {"from_unit", propString("Source unit for mode='convert', e.g. 'Гкал/ч', 'МПа', 'м3/ч', 'л/с', 'мм2', 'C'.")},
             {"to_unit", propString("Target unit for mode='convert', e.g. 'кВт', 'бар', 'м вод.ст.', 'л/с', 'м2', 'K'.")},
-            {"items", propArray("Row objects for mode='table_sum': [{name, qty, unit_price?, unit_weight?, total?}].",
+            {"items", propArray("Row objects for mode='table_sum': [{name, qty, unit_price?, unit_weight?, total?}]. Unreadable cells are refused and listed in unreadable_cells.",
                                 propObjectItems(QJsonObject{{"name", itemStr()}, {"qty", itemNum()}, {"unit_price", itemNum()}, {"unit_weight", itemNum()}, {"total", itemNum()}}))},
-            {"vat_rate", propNumber("VAT percentage for mode='table_sum' (e.g. 20; default 0).")},
+            {"vat_rate", propNumber("VAT in percent for mode='table_sum' (e.g. 20, not 0.2; default 0).")},
             {"vat_included", propBool("True if prices in items already include VAT (default false).")},
             {"expected_total", propNumber("Claimed grand total to verify against computed total.")},
             {"expected_weight", propNumber("Claimed total weight to verify against computed weight.")},
@@ -1094,16 +1095,16 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"procedure", propString("Registry procedure ID for mode='registry': frame_beam_2d_3d_fea (2D/3D FEA frame/beam/truss/shaft + N/Q/M cad_diagrams), hydraulic_duct_network_solver (Hardy-Cross pipe/duct network + pump/fan point), electrical_distribution_tree (radial tree dU%, Ik3/Ik1, selectivity + schematic_graph), mechanical_tolerance_chain (min-max/3sigma + ISO 286 fits), heat_loss_radiators, electrical_groups_load_drop, short_circuit_phase_zero, hydraulic_pipe_sizing, duct_aerodynamics_sizing, preliminary_structural_sizing.")},
             {"inputs", propObject("Structured inputs object for registry procedures or notebook scripts (alternative to flat params).")},
             {"params", propObject("Named numeric parameters for mode='formula', e.g. {P_kw: 45, U_v: 380, cos_phi: 0.85}.")},
-            {"calc_profile", propString("Normative calculation profile: gost_32144_2013 | pue_legacy_380 | nec_us_480.")},
+            {"calc_profile", propString("Voltage profile: gost_29322_2014 (400/230 V) | gost_32144_2013 (380/220 V) | pue_legacy_380 (380/220 V, default of mode=formula) | nec_us_480.")},
             {"precision", propInt("Rounding decimals (default 6).")}
         }));
 
     tools.append(makeToolDef(
         "solve_engineering_notebook",
-        "Sandboxed deterministic pure-C++20 engineering calculation notebook (zero filesystem/network/Python, <=2000ms budget). Use for any non-standard mechanics, frames/beams (solve_linear(A, b) Gaussian elimination), implicit hydraulics like Colebrook-White (solve_root(fn(x)=>..., a, b) Brent/secant), tabular aggregations, assertions, and strict SI dimensional algebra [L,M,T,I,Theta,N] (e.g. 12.5_kN * 4200_mm -> .to('kN*m'); adding 10_kW + 5_MPa immediately raises a line-numbered unit error). Returns structured inputs, steps, results with SI units, assertions, and markdown_report.",
+        "Sandboxed deterministic pure-C++20 engineering calculation notebook (zero filesystem/network/Python, <=2000ms budget). Use for any non-standard mechanics, frames/beams (solve_linear(A, b) Gaussian elimination), implicit hydraulics like Colebrook-White (solve_root(fn(x)=>..., a, b) Brent; f(a) and f(b) must differ in sign), tabular aggregations, assertions, and strict SI dimensional algebra [L,M,T,I,Theta,N] (e.g. 12.5_kN * 4200_mm -> .to('kN*m'); adding 10_kW + 5_MPa immediately raises a line-numbered unit error). Returns structured inputs, steps, results with SI units, assertions, and markdown_report.",
         true, "engineering",
         QJsonObject{
-            {"script", propString("Multi-line calculation script. Supports let/const, compound assign (+=/-=/*=/=), if/else, while, for (i=0;i<n;i+=1) / for (x in arr), fn name(a,b){...}, lambda fn(x)=>expr, vectors/matrices, solve_linear(A,b), solve_root(f,a,b[,tol,max_iter]), det, transpose, matmul/A*B, dot, norm, sum/mean/min/max, unit literals (mm,m,N,kN,Pa,kPa,MPa,GPa,W,kW,V,A,Ohm,kg,s,h,m2,m3,m3_h,deg,rad...), to(x,'kN*m')/x.to('kN*m'), input/step/output/assert.")},
+            {"script", propString("Multi-line calculation script. Supports let/const, compound assign (+=/-=/*=/=), if/else, while, for (i=0;i<n;i+=1) / for (x in arr), fn name(a,b){...}, lambda fn(x)=>expr, vectors/matrices, solve_linear(A,b), solve_root(f,a,b[,tol,max_iter]), det, transpose, matmul/A*B, dot, norm, sum/mean/min/max, ln/log10/log(x,base), unit literals (mm,m,N,kN,Pa,kPa,MPa,GPa,W,kW,V,A,Ohm,kg,s,h,m2,m3,m3_h,deg,rad...), to(x,'kN*m')/x.to('kN*m'), kelvin(t)/celsius(T), round/ceil/floor(x,'unit'), input/step/output/assert.")},
             {"code", propString("Alias of 'script'.")},
             {"inputs", propObject("Optional pre-populated variables (numbers, arrays, strings, or {value, unit} objects).")},
             {"max_time_ms", propInt("Optional wall-clock timeout in ms (50..2000, default 2000).")},
@@ -1112,12 +1113,12 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "run_engineering_calc",
-        "Deterministic normative C++ calculation registry (AiCalcRegistry): executes heat_loss_radiators (СП 50/60.13330), electrical_groups_load_drop (СП 256/ПУЭ-7 с проверкой координации Ib <= In <= Iz, X0 и temp_c), short_circuit_phase_zero (токи КЗ Ik1/Ik3 и кратность отсечки B/C/D), hydraulic_pipe_sizing (СП 30/60.13330), duct_aerodynamics_sizing (круглые и прямоугольные воздуховоды), preliminary_structural_sizing (балка 1..3 пролёта/консоль/защемление + срез, стропило, фундамент), or lists available procedures.",
+        "Deterministic normative C++ calculation registry (AiCalcRegistry): executes heat_loss_radiators (СП 50/60.13330), electrical_groups_load_drop (СП 256/ПУЭ-7 с проверкой координации Ib <= In <= Iz, X0 и temp_c), short_circuit_phase_zero (токи КЗ Ik1/Ik3 и кратность отсечки B/C/D), hydraulic_pipe_sizing (СП 30/60.13330), duct_aerodynamics_sizing (круглые и прямоугольные воздуховоды), preliminary_structural_sizing (балка 1..3 пролёта/консоль/защемление + срез, стропило, фундамент), system solvers frame_beam_2d_3d_fea (рамы, балки, фермы), mechanical_tolerance_chain (посадки, размерные цепи), hydraulic_duct_network_solver (сети труб и воздуховодов), electrical_distribution_tree (щиты и линии от ТП), or lists available procedures.",
         true, "engineering",
         QJsonObject{
             {"action", propString("Action: 'execute' (default) or 'list_procedures'.")},
             {"procedure", propString("Procedure ID or alias: heat_loss_radiators (heat_loss, radiator_sizing), electrical_groups_load_drop (eom_groups), short_circuit_phase_zero (short_circuit, ik1), hydraulic_pipe_sizing (pipe_sizing, hvac_pipe_sizing), duct_aerodynamics_sizing (duct_sizing, hvac_duct_sizing), preliminary_structural_sizing (beam_sizing, rafter_sizing, foundation_sizing), three_phase_current, single_phase_current, voltage_drop, pipe_flow.")},
-            {"calc_profile", propString("Normative profile: 'gost_32144_2013' (default) | 'pue_legacy_380' | 'nec_us_480'.")},
+            {"calc_profile", propString("Voltage profile: 'gost_29322_2014' (400/230 V, default) | 'gost_32144_2013' (380/220 V) | 'pue_legacy_380' (380/220 V) | 'nec_us_480'.")},
             {"inputs", propObject("Procedure input parameters matching procedure meta (required_inputs / optional_inputs).")},
             {"input_sources", propObject("Optional source provenance map per input key, e.g. {L_m: 'model_extracted'}.") }
         }));
@@ -1291,7 +1292,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "build_ifc_from_twin",
-        "Pure-C++20 OpenBIM IFC4/IFC2X3 exporter: compiles a validated Building IR v1 project_twin.json (file_path, folder_path, or inline twin_json) into a compliant ISO 10303-21 STEP .ifc file with spatial hierarchy (Project->Site->Building->Storeys), SI units, 3D extruded solids, hip/gable/flat roofs, window/door opening voids & fills, IfcSpace rooms with NetFloorArea, PropertySets (LoadBearing/IsExternal/FireRating), Qto_*BaseQuantities net of openings, MEP IfcFlowSegment/IfcFlowTerminal runs grouped into IfcSystem, KSI classification, and optional MGE entrance audit.",
+        "Pure-C++20 OpenBIM IFC4/IFC2X3 exporter: compiles a validated Building IR v1 project_twin.json (file_path, folder_path, or inline twin_json) into a compliant ISO 10303-21 STEP .ifc file with spatial hierarchy (Project->Site->Building->Storeys), SI units, 3D extruded solids, hip/gable/flat roofs, window/door opening voids & fills, IfcSpace rooms with NetFloorArea, PropertySets (LoadBearing/IsExternal), Qto_*BaseQuantities net of openings, MEP IfcFlowSegment/IfcFlowTerminal runs grouped into IfcSystem, and optional MGE entrance audit. Result `warnings` lists what was left out or changed, `assumptions` what the twin does not say (stair and shaft envelopes, panel size, slab edge): report both. Fire ratings and classification codes are never made up.",
         false, "bim",
         QJsonObject{
             {"file_path", propString("Local path to project_twin.json (optional if folder_path or twin_json provided).")},
@@ -1359,7 +1360,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "build_cad_3d",
-        "Universal dual-tier 3D CAD builder with guaranteed 3D->2D synchronization (Single Source of Truth). mode='capabilities' inspects native engine + optional external B-Rep kernels (FreeCADCmd, CadQuery, build123d, OCCT CLI). mode='build_parametric' (pure C++20, zero external deps, mm units) builds mechanical/industrial parts & multi-part assemblies from `parts[]` (box w/ chamfer, cylinder w/ bevel, cone/frustum, sphere, extrude w/ fillet/taper/bevel, loft, revolve, mesh, watertight BSP CSG union/subtract/intersect, holes w/ chamfer/counterbore, shell, linear/circular arrays), solves declarative assembly constraints `mates[]` (`coaxial`, `coincident_plane`/`coincident`, `distance`, `align_axes`, with conflict detection), resolves materials via `AiMaterialCatalog` (`material`/`density_kg_m3` -> exact mass, CoM, inertia tensor, automatic GOST 2.104 Form 1 / ISO 7200 stamp mass), and natively exports ISO 10303-21 STEP AP214 (`export_step=true` via AiStepExchange!), IFC4, STL/OBJ, synchronized ESKD/ISO 2D DWG views (with ANSI31 section hatching, hole island exclusion, centerlines, 3D HLR hidden lines), and 3D Vision PNGs in one call. mode='execute_script' runs a Python B-Rep script via FreeCADCmd/CadQuery/build123d when installed.",
+        "Universal dual-tier 3D CAD builder with guaranteed 3D->2D synchronization (Single Source of Truth). mode='capabilities' inspects native engine + optional external B-Rep kernels (FreeCADCmd, CadQuery, build123d, OCCT CLI). mode='build_parametric' (pure C++20, zero external deps, mm units) builds mechanical/industrial parts & multi-part assemblies from `parts[]` (box w/ chamfer, cylinder w/ bevel, cone/frustum, sphere, extrude w/ fillet/taper/bevel, loft, revolve, mesh, watertight CSG union/subtract/intersect, holes w/ chamfer/counterbore, shell, linear/circular arrays), solves declarative assembly constraints `mates[]` (`coaxial`, `coincident_plane`/`coincident`, `distance`, `align_axes`, with conflict detection), resolves materials via `AiMaterialCatalog` (`material`/`density_kg_m3` -> exact mass, CoM, inertia tensor, automatic GOST 2.104 Form 1 / ISO 7200 stamp mass), and natively exports ISO 10303-21 STEP AP214 (`export_step=true` via AiStepExchange!), IFC4, STL/OBJ, synchronized ESKD/ISO 2D DWG views (with ANSI31 section hatching, hole island exclusion, centerlines, 3D HLR hidden lines), and 3D Vision PNGs in one call. mode='execute_script' runs a Python B-Rep script via FreeCADCmd/CadQuery/build123d when installed.",
         false, "bim",
         QJsonObject{
             {"mode", propEnum("Operation mode: capabilities, build_parametric (native C++20 with native STEP AP214), or execute_script (external FreeCAD/CadQuery/build123d B-Rep).",
@@ -1369,7 +1370,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"density_kg_m3", propNumber("Optional custom material density in kg/m^3 (overrides catalog density).")},
             {"parts", propArray("For mode='build_parametric': array of part objects {name, type: box|cylinder|cone|frustum|sphere|extrude|loft|revolve|mesh|boolean|union|subtract|intersect|shell|array_linear|array_circular, material?, density_kg_m3?, color? (#RRGGBB), ifc_class?, holes?: [{position|center, diameter|radius, depth?, axis?, chamfer?, counterbore_diameter?, counterbore_depth?}], shell_thickness_mm?, open_face?, translate?: [x,y,z], rotate_deg?: [rx,ry,rz], scale?: [sx,sy,sz], mirror?: 'x'|'y'|'z', ...primitive/CSG params} in millimeters.",
                                 propObjectItems(QJsonObject{{"name", itemStr()}, {"type", itemStr()}, {"material", itemStr()}, {"color", itemStr()}}))},
-            {"mates", propArray("Declarative 3D assembly constraints applied to parts[] with conflict detection: [{type: 'coaxial'|'coincident_plane'|'coincident'|'distance'|'align_axes', target (anchor part name), part (moving part name), axis?: 'axis_x'|'axis_y'|'axis_z', target_face?: 'top'|'bottom'|'left'|'right'|'front'|'back'|'+z'|'-z'..., part_face?: ..., offset_mm?: number, distance_mm?: number}]. Aliases 'concentric'->'coaxial' and 'parallel'->'align_axes' are normalized automatically.",
+            {"mates", propArray("Declarative 3D assembly constraints applied to parts[] with conflict detection: [{type: 'coaxial'|'coincident_plane'|'coincident'|'distance'|'align_axes', target (anchor part name), part (moving part name), axis?: 'axis_x'|'axis_y'|'axis_z', target_face?: 'top'|'bottom'|'left'|'right'|'front'|'back'|'+z'|'-z'..., part_face?: ..., offset_mm?: number, distance_mm?: number, target_axis_point?/part_axis_point?: [x,y,z] (coaxial about another axis than the middle of the part, e.g. a hole)}]. Aliases 'concentric'->'coaxial' and 'parallel'->'align_axes' are normalized automatically.",
                                 propObjectItems(QJsonObject{{"type", itemStr()}, {"target", itemStr()}, {"part", itemStr()}, {"axis", itemStr()}, {"target_face", itemStr()}, {"part_face", itemStr()}}))},
             {"script", propString("For mode='execute_script': Python script assigning RESULT_SHAPE (or EXPORT_PARTS=[(name, shape), ...]) in FreeCAD/CadQuery/build123d.")},
             {"output_dir", propString("Target directory for generated files (.step, .ifc, .stl, .obj, .dwg, views_3d/*.png). Auto-generated in temp dir if omitted.")},
@@ -1397,7 +1398,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "inspect_step_iges",
-        "Native C++20 STEP AP214/AP203 (`AiStepExchange`) + optional external FreeCAD/OpenCASCADE CLI inspector & converter for mechanical 3D CAD files (.step, .stp, .iges, .igs). Handles `.step`/`.stp` natively WITHOUT FreeCAD for `inspect`, `convert_to_stl`, `convert_to_obj`, `convert_to_ifc`, `convert_to_dwg`, `convert_to_dxf`, and `render_preview` (reporting parts, solids/shells/faces, bbox, volume, surface area, mass properties); IGES or advanced B-Rep optionally use FreeCAD/OCCT CLI when installed. Heavy OpenBIM .ifc files must use audit_ifc_model / slice_ifc_to_dwg / render_ifc_views.",
+        "Native C++20 STEP AP214/AP203 (`AiStepExchange`) + optional external FreeCAD/OpenCASCADE CLI inspector & converter for mechanical 3D CAD files (.step, .stp, .iges, .igs). Handles `.step`/`.stp` natively WITHOUT FreeCAD for `inspect`, `convert_to_stl`, `convert_to_obj`, `convert_to_ifc`, `convert_to_dwg`, `convert_to_dxf`, and `render_preview` (reporting parts, solids/shells/faces, bbox, volume, surface area, mass properties); reads planar, cylindrical, conical, spherical, toroidal, swept and B-spline faces, voids and nested assemblies. `complete`=false means part of the file was not read (see `warnings`), `volume_known`=false means volume and mass must not be quoted; volumes carry `volume_tolerance_percent`. IGES or advanced B-Rep optionally use FreeCAD/OCCT CLI when installed. Heavy OpenBIM .ifc files must use audit_ifc_model / slice_ifc_to_dwg / render_ifc_views.",
         false, "bim",
         QJsonObject{
             {"mode", propEnum("Operation mode: capabilities (detect native STEP + external CLI), inspect (default, read assembly/part stats, bbox & mass), convert_to_ifc, convert_to_stl, convert_to_obj, convert_to_dwg, convert_to_dxf, or render_preview.",
@@ -1460,13 +1461,15 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "merge_excel_specs",
-        "Consolidate multiple Excel (.xlsx) specifications or BOQ (ВОР) across project sections into one multi-sheet workbook with a live 'Сводная' summary sheet (aggregated quantities by name/unit + live =SUM totals) or single unified table.",
+        "Consolidate multiple Excel (.xlsx) specifications or BOQ (ВОР) across project sections into one multi-sheet workbook with a live 'Сводная' summary sheet (quantities aggregated by name/mark/code/unit, live totals per unit) or single unified table. Reads every visible sheet; rows whose quantity is unclear are listed in `uncertain_items` and on the sheet 'Не учтено' - report them to the user.",
         false, "office",
         QJsonObject{
             {"sources", propArray("Array of sources: [{plot_id or file_path, label}]. Minimum 2 sources.",
                                   propObjectItems(QJsonObject{{"plot_id", itemInt()}, {"file_path", itemStr()}, {"label", itemStr()}}))},
             {"mode", propEnum("summary_and_sheets (Сводная + each section sheet) or single_table.", {"summary_and_sheets", "single_table"})},
             {"title", propString("Consolidated workbook title.")},
+            {"qty_column", propString("Column letter or header text of the quantity when a table has several quantity columns.")},
+            {"include_hidden", propBool("Also read hidden sheets and rows (default false).")},
             {"output_path", propString("Optional local output .xlsx path.")},
             {"also_export_pdf", propBool("Also export merged workbook to PDF.")},
             {"project_id", propInt("Optional host project ID to upload merged workbook into.")},
@@ -1767,7 +1770,8 @@ QJsonArray AiAgentService::coreToolDefinitions()
                 {"items", itemStr()},
                 {"description", "Stamp listed logical_id entries as IN_SYNC against current model SHA-256 and on-disk file SHA-256 (pass ['*'] to stamp all existing on-disk declared artifacts)."}
             }},
-            {"fail_on_door_conflict", propBool("Refuse saving if validator detects any door_swing_conflict warnings (default true).")}
+            {"fail_on_door_conflict", propBool("Refuse saving if validator detects any door_swing_conflict warnings (default true).")},
+            {"replace_existing", propBool("Allow replacing an existing model of another project (default false).")}
         }));
 
     tools.append(makeToolDef(
@@ -1890,7 +1894,9 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"level_id", propString("Optional level ID for single-sheet extraction (default L1; auto-inferred per sheet if omitted).")},
             {"project_root", propString("Optional project root folder for storing relative artifact paths in project_twin.json.")},
             {"discipline", propString("Optional discipline hint (AR, KR, EOM, OV, VK, MEP).")},
-            {"datum_dedupe_mm", propNumber("Optional tolerance in mm for deduplicating grid/datum coordinates across sheets (default 25.0).")}
+            {"datum_dedupe_mm", propNumber("Optional tolerance in mm for deduplicating grid/datum coordinates across sheets (default 25.0).")},
+            {"units", propEnum("Drawing units, only when the file declares none or wrong ones (default: $INSUNITS of the file).", {"mm", "cm", "m", "in", "ft"})},
+            {"replace_existing", propBool("Allow replacing an existing model at output_path that was not made by extraction (default false).")}
         }));
 
     tools.append(makeToolDef(
@@ -2210,7 +2216,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
 
     tools.append(makeToolDef(
         "build_revision_change_register",
-        "Compare two project revisions (directories or explicit file manifests) via AiChangeRegisterService, tracking new, recurring, and closed remarks including DWG, Excel formula, reconciliation, and normative findings, with optional JSON/XLSX export.",
+        "Compare two project revisions (directories or explicit file manifests) via AiChangeRegisterService, tracking new, recurring, and closed remarks: quantity contradictions between DWG, Excel, Word and PDF, Excel formula errors, and outdated norms (drawing quality issues are only named, see drawing_quality_note), with optional JSON/XLSX export.",
         false, "expertise_pdf",
         QJsonObject{
             {"previous_dir", propString("Directory containing the previous revision files.")},
@@ -2230,7 +2236,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"output_path", propString("Optional output path (.xlsx or .json inferred from extension).")}
         }));
 
-    // S2-03: Orthogonal canonical tool showcase (<=50 visible tools in openAiToolDefinitions / MCP tools/list)
+    // S2-03: Orthogonal canonical tool showcase (<=51 visible tools in openAiToolDefinitions / MCP tools/list)
     // while keeping 100% backward compatibility in toolDefinitions(), AiToolAccessPolicy, and executeTool().
     static const QHash<QString, QString> kHiddenAliasOf = {
         {QStringLiteral("enable_tool_group"),                  QStringLiteral("request_tool_group")},

@@ -30,11 +30,11 @@
 
 - **Читатель контейнера**: [`AiOoxmlArchive`](../src/core/AiOoxmlArchive.h) ([реализация](../src/core/AiOoxmlArchive.cpp)) — потоковый разбор ZIP/ZIP64 и RFC 1951 (STORE=0, DEFLATE=8) с проверкой CRC-32, нормализацией путей внутри архива и блокировкой Zip-Slip (`../`, абсолютные пути, диски Windows, UNC), POSIX symlink-записей, шифрования и неизвестных методов сжатия.
 - **Лимиты по умолчанию (`AiOoxmlLimits`)**:
-  - `maxParts = 4096` (число записей в каталоге архива);
-  - `maxEntryBytes = 64 MiB` (максимальный размер одной части);
-  - `maxTotalBytes = 256 MiB` (суммарный объём распакованных частей за операцию);
-  - `maxCompressionRatio = 100` (контроль zip-бомб после порога `ratioCheckMinBytes = 1 MiB`);
-  - `maxDurationMs = 30000` (ограничение по времени);
-  - `maxArchiveFileBytes = 256 MiB`.
+  - `maxParts = 20000` (число записей в каталоге архива);
+  - `maxEntryBytes = 256 MiB` (максимальный размер одной части);
+  - `maxTotalBytes = 1 GiB` (суммарный объём распакованных частей за операцию);
+  - `maxCompressionRatio = 200` (контроль zip-бомб после порога `ratioCheckMinBytes = 64 MiB`: белый рисунок или однородный лист в несколько мегабайт сжимается в сотни раз и в исправном файле);
+  - `maxDurationMs = 120000` (ограничение по времени);
+  - `maxArchiveFileBytes = 512 MiB`.
 - **RAII-рабочий каталог**: `AiOoxmlWorkDir` поверх `QTemporaryDir` автоматически удаляет временный каталог при выходе из области видимости (включая ошибки и отмену).
 - **Чтение без лишнего диска**: `AiCadOfficeEngine::readDocumentContent`, `AiExcelProEngine::parseWorkbookFromXlsx` и `AiEvalEngine` читают XML-части напрямую в память через `AiOoxmlArchive::readPart`; `extractZipToDir` полностью делегирует `AiOoxmlArchive::extractZipToDir` без запуска оболочки и без частичной публикации при сбое.

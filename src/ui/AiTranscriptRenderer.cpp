@@ -584,6 +584,17 @@ QString AiTranscriptRenderer::formatMarkdownToHtml(const QString &plainOrMarkdow
             continue;
         }
 
+        // "> 100 мм" at the start of a line is a condition, not a quotation.
+        static const QRegularExpression quoteRe(R"(^>\s*(?![\d=]|\s)(.+)$)");
+        const auto quoteMatch = quoteRe.match(trimmed);
+        if (quoteMatch.hasMatch()) {
+            closeLists();
+            pendingParaGap = false;
+            out += QString("<p style='margin-top:2px; margin-bottom:2px; margin-left:14px; font-style:italic; text-align:left;'>%1</p>")
+                       .arg(formatInline(quoteMatch.captured(1)));
+            continue;
+        }
+
         static const QRegularExpression ulRe(R"(^[-*•]\s+(.+)$)");
         const auto ulMatch = ulRe.match(trimmed);
         if (ulMatch.hasMatch()) {
@@ -858,7 +869,7 @@ QString AiTranscriptRenderer::renderFileCardsHtml(const QList<AiChatFileCard> &f
     const QString borderCol = dark ? QStringLiteral("#374151") : QStringLiteral("#cbd5e1");
     const QString bgCol = dark ? QStringLiteral("#1e293b") : QStringLiteral("#f1f5f9");
     const QString textCol = dark ? QStringLiteral("#e2e8f0") : QStringLiteral("#1e293b");
-    const QString mutedCol = dark ? QStringLiteral("#94a3b8") : QStringLiteral("#64748b");
+    const QString mutedCol = dark ? QStringLiteral("#94a3b8") : QStringLiteral("#596880");
 
     QString out;
     for (int i = 0; i < files.size(); ++i) {
@@ -1176,7 +1187,7 @@ QString AiTranscriptRenderer::renderEntryHtml(const AiTranscriptEntry &entry,
         const QString roleColor = dark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d");
         QString actionsHtml;
         if (entryIndex >= 0 && !entry.rawText.trimmed().isEmpty()) {
-            const QString mutedAct = dark ? QStringLiteral("#64748b") : QStringLiteral("#94a3b8");
+            const QString mutedAct = dark ? QStringLiteral("#94a3b8") : QStringLiteral("#596880");
             actionsHtml = QStringLiteral(
                 "<div style='margin-top:3px; margin-bottom:2px; font-size:80%%; color:%1; text-align:left;'>"
                 "<a href='vproject-ai://copy-msg/%2' style='color:%1; text-decoration:none;'>📋 Копировать</a>"
@@ -1269,7 +1280,7 @@ QString AiTranscriptRenderer::renderEntryHtml(const AiTranscriptEntry &entry,
                 const auto &fc = log.files.at(fIdx);
                 const QFileInfo ffi(fc.filePath);
                 const QString ext = ffi.suffix().toLower();
-                const QString fname = ffi.fileName().isEmpty() ? fc.label : ffi.fileName();
+                const QString fname = fc.label.isEmpty() ? ffi.fileName() : fc.label;
                 const QString icon = iconForArtifactExt(ext);
                 const QString tip = contextualTipForExt(ext);
                 const bool isCad = (ext == QLatin1String("dwg") || ext == QLatin1String("dxf"));

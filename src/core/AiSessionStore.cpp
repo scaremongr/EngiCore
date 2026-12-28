@@ -1,4 +1,5 @@
 #include "AiSessionStore.h"
+#include "AiFileBoundaryPolicy.h"
 #include "AiHostBridge.h"
 #include "AiPrivacyShield.h"
 #include "runtime/AiProjectKnowledgeIndex.h"
@@ -82,15 +83,7 @@ public:
     {
         QDir().mkpath(mKeyDir);
         const QString wrapped = AiPrivacyShield::protectSecret(QString::fromLatin1(plain.toBase64()));
-        QFile f(keyPath(keyId));
-        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            if (errOut) *errOut = QStringLiteral("Не удалось сохранить ключ сессии: %1").arg(f.errorString());
-            return false;
-        }
-        const QByteArray bytes = wrapped.toUtf8();
-        const bool ok = f.write(bytes) == bytes.size();
-        f.close();
-        return ok;
+        return AiFileBoundaryPolicy::writeFileAtomic(keyPath(keyId), wrapped.toUtf8(), errOut);
     }
 
     bool getSecret(const QString &keyId, QByteArray &plainOut, QString *errOut = nullptr) const override
@@ -172,11 +165,7 @@ void writeLocalIndexInDir(const QString &dirPath, const QHash<QString, QJsonObje
         map.insert(it.key(), it.value());
     }
     root.insert("entries", map);
-    QFile f(localIndexFilePathInDir(dirPath));
-    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        f.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
-        f.close();
-    }
+    AiFileBoundaryPolicy::writeFileAtomic(localIndexFilePathInDir(dirPath), QJsonDocument(root).toJson(QJsonDocument::Compact));
 }
 
 void writeLocalIndex(const QHash<QString, QJsonObject> &entries)
@@ -311,11 +300,7 @@ bool persistSessionImpl(const QString &sessionId,
     entries.insert(sessionId, summaryToIndexObj(s, s.updatedAt.toSecsSinceEpoch(), compactJson.size()));
     idxRoot.insert(QStringLiteral("version"), 1);
     idxRoot.insert(QStringLiteral("entries"), entries);
-    QFile cOut(cIdxPath);
-    if (cOut.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        cOut.write(QJsonDocument(idxRoot).toJson(QJsonDocument::Compact));
-        cOut.close();
-    }
+    AiFileBoundaryPolicy::writeFileAtomic(cIdxPath, QJsonDocument(idxRoot).toJson(QJsonDocument::Compact));
 
     const QString legacyFile = safeSessionFilePathInDir(localDir, sessionId);
     if (QFileInfo::exists(legacyFile)) {
@@ -763,9 +748,7 @@ bool AiSessionStore::deleteSession(const QString &sessionId)
             if (entries.contains(sessionId)) {
                 entries.remove(sessionId);
                 idxRoot.insert(QStringLiteral("entries"), entries);
-                if (cf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                    cf.write(QJsonDocument(idxRoot).toJson(QJsonDocument::Compact));
-                }
+                AiFileBoundaryPolicy::writeFileAtomic(cf.fileName(), QJsonDocument(idxRoot).toJson(QJsonDocument::Compact));
             }
         }
     }
@@ -831,9 +814,7 @@ AiMigrationReport AiSessionStore::migrateLegacySessionsToClassified(int failAfte
         }
         idxRoot.insert(QStringLiteral("version"), 1);
         idxRoot.insert(QStringLiteral("entries"), entries);
-        if (cf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            cf.write(QJsonDocument(idxRoot).toJson(QJsonDocument::Compact));
-        }
+        AiFileBoundaryPolicy::writeFileAtomic(cf.fileName(), QJsonDocument(idxRoot).toJson(QJsonDocument::Compact));
     }
     invalidateSessionsCache();
     return rep;
@@ -861,9 +842,7 @@ AiPurgeReport AiSessionStore::purgeExpiredClassifiedSessions(qint64 nowUtcMs)
                 }
             }
             idxRoot.insert(QStringLiteral("entries"), nextEntries);
-            if (cf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                cf.write(QJsonDocument(idxRoot).toJson(QJsonDocument::Compact));
-            }
+            AiFileBoundaryPolicy::writeFileAtomic(cf.fileName(), QJsonDocument(idxRoot).toJson(QJsonDocument::Compact));
         }
         invalidateSessionsCache();
     }
@@ -1144,13 +1123,7 @@ bool AiSessionStore::saveProjectKnowledge(int projectId, const QString &contentM
     }
 
     // Local fallback
-    QFile f(localKnowledgeFilePath(projectId));
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
-        if (errOut) *errOut = QStringLiteral("Не удалось сохранить локальный файл базы знаний проекта.");
-        return false;
-    }
-    f.write(contentMd.toUtf8());
-    f.close();
+    if (!AiFileBoundaryPolicy::writeFileAtomic(localKnowledgeFilePath(projectId), contentMd.toUtf8(), errOut)) return false;
 
     // Sync local save into SQLite FTS5 versioned knowledge index (AG09 + APP04)
     AiProjectKnowledgeIndex idx(knowledgeIndexDbPath());
@@ -1186,11 +1159,7 @@ bool AiSessionStore::rollbackProjectKnowledge(int projectId,
             QMutexLocker lk(&gSessionCacheMutex);
             gKbCache.remove(projectId);
             if (entryId == QStringLiteral("project_%1_main").arg(projectId)) {
-                QFile f(localKnowledgeFilePath(projectId));
-                if (f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
-                    f.write(e.content.toUtf8());
-                    f.close();
-                }
+                AiFileBoundaryPolicy::writeFileAtomic(localKnowledgeFilePath(projectId), e.content.toUtf8());
             }
             break;
         }

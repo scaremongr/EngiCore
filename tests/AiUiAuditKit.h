@@ -390,15 +390,15 @@ public:
     static bool isImageMostlyUniform(const QImage &img)
     {
         if (img.isNull() || img.width() < 20 || img.height() < 20) return true;
-        const int stepX = qMax(1, img.width() / 64);
-        const int stepY = qMax(1, img.height() / 64);
-        const QRgb first = img.pixel(stepX, stepY);
-        int diffCount = 0;
-        for (int y = stepY; y < img.height(); y += stepY) {
-            for (int x = stepX; x < img.width(); x += stepX) {
+        const QRgb first = img.pixel(img.width() / 24, img.height() / 24);
+        // Every pixel counts: a coarse grid of samples misses the few lines of text on a white page.
+        const qint64 needed = qint64(img.width()) * img.height() / 200;
+        qint64 diffCount = 0;
+        for (int y = 0; y < img.height(); ++y) {
+            for (int x = 0; x < img.width(); ++x) {
                 const QRgb px = img.pixel(x, y);
                 if (qAbs(qRed(px) - qRed(first)) + qAbs(qGreen(px) - qGreen(first)) + qAbs(qBlue(px) - qBlue(first)) > 15) {
-                    if (++diffCount >= 4) return false;
+                    if (++diffCount >= needed) return false;
                 }
             }
         }

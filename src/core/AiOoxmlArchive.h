@@ -28,15 +28,17 @@ enum class AiOoxmlErrorCode {
     IoError
 };
 
+/// Limits of one container, far above real project files. The ratio is checked only for large parts: white pictures and sheets
+/// of equal rows pack 1000:1, and the size of a part is limited anyway.
 struct AICORE_EXPORT AiOoxmlLimits
 {
-    int maxParts = 4096;
-    qint64 maxEntryBytes = 64LL * 1024 * 1024;
-    qint64 maxTotalBytes = 256LL * 1024 * 1024;
-    int maxCompressionRatio = 100;
-    qint64 ratioCheckMinBytes = 1024LL * 1024;
-    int maxDurationMs = 30000;
-    qint64 maxArchiveFileBytes = 256LL * 1024 * 1024;
+    int maxParts = 20000;
+    qint64 maxEntryBytes = 256LL * 1024 * 1024;
+    qint64 maxTotalBytes = 1024LL * 1024 * 1024;
+    int maxCompressionRatio = 200;
+    qint64 ratioCheckMinBytes = 64LL * 1024 * 1024;
+    int maxDurationMs = 120000;
+    qint64 maxArchiveFileBytes = 512LL * 1024 * 1024;
 };
 
 struct AICORE_EXPORT AiOoxmlEntryInfo

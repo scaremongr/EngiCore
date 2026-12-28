@@ -108,7 +108,7 @@ namespace AiDwgCore.Rendering
 
                 DwgRenderer.ComputeImageDimensions(bounds, maxPx, out int imgW, out int imgH);
                 int marginPx = showGrid ? 48 : 24;
-                double unitsPerMm = targetLay.IsPaperSpace ? 1.0 : DwgRenderer.EstimateUnitsPerMm(bounds);
+                double unitsPerMm = targetLay.IsPaperSpace ? DwgRenderer.PaperUnitsPerMm(targetLay) : DwgRenderer.EstimateUnitsPerMm(bounds);
 
                 if (string.IsNullOrEmpty(outputPath))
                 {

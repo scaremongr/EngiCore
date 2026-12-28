@@ -275,7 +275,9 @@ namespace AiDwgCore.Builder
                 if (tanDist > maxTan)
                 {
                     tanDist = maxTan;
-                    r = tanDist * Math.Tan(halfInt);
+                    double fits = tanDist * Math.Tan(halfInt);
+                    Core.BuildNotes.Warn($"Скругление R{r:0.###} в точке ({curr.X:0.###}; {curr.Y:0.###}) не помещается на соседних отрезках, взят R{fits:0.###}.");
+                    r = fits;
                 }
                 if (tanDist < 1e-5)
                 {
@@ -730,7 +732,8 @@ namespace AiDwgCore.Builder
         {
             return ent is Line || ent is LwPolyline || ent is Circle || ent is Arc ||
                    ent is Ellipse || ent is Spline || ent is Solid || ent is Hatch ||
-                   ent is Insert || ent is TextEntity || ent is MText;
+                   ent is Insert || ent is TextEntity || ent is MText ||
+                   (ent is Dimension && !(ent is DimensionOrdinate));
         }
 
         public static Entity CloneEntitySafe(Entity ent)
@@ -754,7 +757,7 @@ namespace AiDwgCore.Builder
         public static void TranslateEntity(Entity ent, XYZ delta)
         {
             if (ent == null || (Math.Abs(delta.X) < 1e-12 && Math.Abs(delta.Y) < 1e-12 && Math.Abs(delta.Z) < 1e-12)) return;
-            if (ent is Insert ins)
+            if (ent is Insert ins && IsWorldPlusZ(ins.Normal))
             {
                 ins.InsertPoint = new XYZ(ins.InsertPoint.X + delta.X, ins.InsertPoint.Y + delta.Y, ins.InsertPoint.Z + delta.Z);
                 if (ins.Attributes != null)
@@ -766,6 +769,23 @@ namespace AiDwgCore.Builder
                         att.AlignmentPoint = new XYZ(att.AlignmentPoint.X + delta.X, att.AlignmentPoint.Y + delta.Y, att.AlignmentPoint.Z + delta.Z);
                     }
                 }
+                return;
+            }
+            if (ent is Dimension dim)
+            {
+                PlanarTransform.TransformDimension(dim, p => Add3(p, delta), r => r, true, part => TranslateEntity(part, delta));
+                return;
+            }
+            if (PlanarTransform.IsTilted(ent) || PlanarTransform.IsUpsideDown(ent))
+            {
+                GetArbitraryAxisBasis(PlanarTransform.NormalOf(ent), out var ax, out var ay, out var az);
+                var own = new XYZ(Dot3(delta, ax), Dot3(delta, ay), Dot3(delta, az));
+                PlanarTransform.InOwnPlane(ent, () => TranslateEntity(ent, own));
+                return;
+            }
+            if (ent is Hatch hatch)
+            {
+                PlanarTransform.TransformHatch(hatch, p => new XY(p.X + delta.X, p.Y + delta.Y), delta.Z);
                 return;
             }
             ent.ApplyTransform(Transform.CreateTranslation(delta));
@@ -830,6 +850,8 @@ namespace AiDwgCore.Builder
                 throw new ArgumentException($"Поворот Insert (#{DwgHelpers.FormatHandle(ent.Handle)}) с нестандартной нормалью {ins.Normal} не поддерживается.");
             if (ent is TextEntity te && !IsWorldPlusZ(te.Normal))
                 throw new ArgumentException($"Поворот TextEntity (#{DwgHelpers.FormatHandle(ent.Handle)}) с нестандартной нормалью {te.Normal} не поддерживается.");
+            if (ent is DimensionOrdinate)
+                throw new ArgumentException($"Поворот ординатного размера (#{DwgHelpers.FormatHandle(ent.Handle)}) изменил бы его смысл. Удалите его и постройте заново.");
             if (ent is Hatch h && !IsWorldPlusZ(h.Normal))
                 throw new ArgumentException($"Поворот Hatch (#{DwgHelpers.FormatHandle(ent.Handle)}) с нестандартной нормалью {h.Normal} не поддерживается.");
             if (ent is Solid s && !IsWorldPlusZ(s.Normal))
@@ -852,6 +874,17 @@ namespace AiDwgCore.Builder
                 return new XYZ(cx + ox * cos - oy * sin, cy + ox * sin + oy * cos, p.Z);
             }
             XYZ RotVec(XYZ v) => new XYZ(v.X * cos - v.Y * sin, v.X * sin + v.Y * cos, v.Z);
+
+            if (ent is Hatch hatch)
+            {
+                PlanarTransform.TransformHatch(hatch, p => { var q = RotPt(new XYZ(p.X, p.Y, 0)); return new XY(q.X, q.Y); }, 0);
+                return;
+            }
+            if (ent is Dimension dim)
+            {
+                PlanarTransform.TransformDimension(dim, RotPt, r => r + rad, true, part => RotateEntity2D(part, cx, cy, angleDeg));
+                return;
+            }
 
             // ACadSharp's ApplyTransform(rotation) corrupts several entity types:
             // - Insert: corrupts XScale/YScale at non-90° angles
@@ -1021,6 +1054,25 @@ namespace AiDwgCore.Builder
             if (ent == null || (Math.Abs(factorX - 1.0) < 1e-12 && Math.Abs(factorY - 1.0) < 1e-12) ||
                 factorX <= 1e-6 || factorY <= 1e-6) return;
             double uniform = Math.Sqrt(factorX * factorY);
+            if (Math.Abs(factorX - factorY) > 1e-12 && PlanarTransform.WhyNotUnequal(ent) is string why)
+                throw new ArgumentException($"Разный масштаб по X и Y для {ent.GetType().Name} (#{DwgHelpers.FormatHandle(ent.Handle)}) не поддерживается: {why}.");
+            if (PlanarTransform.IsTilted(ent))
+                throw new ArgumentException($"Масштаб {ent.GetType().Name} (#{DwgHelpers.FormatHandle(ent.Handle)}) в наклонной плоскости не поддерживается.");
+            if (PlanarTransform.IsUpsideDown(ent))
+            {
+                PlanarTransform.InOwnPlane(ent, () => ScaleEntity2D(ent, -cx, cy, factorX, factorY));
+                return;
+            }
+            if (ent is Hatch hatch)
+            {
+                PlanarTransform.TransformHatch(hatch, p => new XY(cx + (p.X - cx) * factorX, cy + (p.Y - cy) * factorY), 0);
+                return;
+            }
+            if (ent is Dimension dim)
+            {
+                PlanarTransform.TransformDimension(dim, p => new XYZ(cx + (p.X - cx) * factorX, cy + (p.Y - cy) * factorY, p.Z), r => r, false, null);
+                return;
+            }
             if (ent is Insert ins)
             {
                 ins.InsertPoint = new XYZ(cx + (ins.InsertPoint.X - cx) * factorX, cy + (ins.InsertPoint.Y - cy) * factorY, ins.InsertPoint.Z);
@@ -1054,6 +1106,13 @@ namespace AiDwgCore.Builder
             double dy = axisB.Y - axisA.Y;
             double len = Math.Sqrt(dx * dx + dy * dy);
             if (len < 1e-8) return;
+            if (PlanarTransform.IsTilted(ent))
+                throw new ArgumentException($"Зеркало {ent.GetType().Name} (#{DwgHelpers.FormatHandle(ent.Handle)}) в наклонной плоскости не поддерживается.");
+            if (PlanarTransform.IsUpsideDown(ent))
+            {
+                PlanarTransform.InOwnPlane(ent, () => MirrorEntity2D(ent, new XY(-axisA.X, axisA.Y), new XY(-axisB.X, axisB.Y)));
+                return;
+            }
             double ux = dx / len, uy = dy / len;
             double axisAngle = Math.Atan2(uy, ux);
 
@@ -1131,29 +1190,13 @@ namespace AiDwgCore.Builder
                 sol.ThirdCorner = Reflect3(sol.ThirdCorner);
                 sol.FourthCorner = Reflect3(sol.FourthCorner);
             }
-            else if (ent is Hatch hatch && hatch.Paths != null)
+            else if (ent is Hatch hatch)
             {
-                foreach (var path in hatch.Paths)
-                {
-                    if (path?.Edges == null) continue;
-                    foreach (var edge in path.Edges)
-                    {
-                        if (edge is Hatch.BoundaryPath.Polyline hpl && hpl.Vertices != null)
-                        {
-                            for (int i = 0; i < hpl.Vertices.Count; i++)
-                            {
-                                var v = hpl.Vertices[i];
-                                var rv = Reflect(v.X, v.Y);
-                                hpl.Vertices[i] = new XYZ(rv.X, rv.Y, -v.Z); // Z stores bulge in ACadSharp hatch polyline!
-                            }
-                        }
-                        else if (edge is Hatch.BoundaryPath.Line hln)
-                        {
-                            hln.Start = Reflect(hln.Start.X, hln.Start.Y);
-                            hln.End = Reflect(hln.End.X, hln.End.Y);
-                        }
-                    }
-                }
+                PlanarTransform.TransformHatch(hatch, p => Reflect(p.X, p.Y), 0);
+            }
+            else if (ent is Dimension dim)
+            {
+                PlanarTransform.TransformDimension(dim, Reflect3, r => 2.0 * axisAngle - r, false, null);
             }
             else if (ent is Insert ins)
             {
@@ -1172,12 +1215,25 @@ namespace AiDwgCore.Builder
             }
             else if (ent is TextEntity te)
             {
+                PlanarTransform.MirrorTextFrame(te.Rotation, axisAngle, out double angle, out bool sides, out bool upDown);
+                bool byInsert = te.HorizontalAlignment == TextHorizontalAlignment.Left && te.VerticalAlignment == TextVerticalAlignmentType.Baseline;
                 te.InsertPoint = Reflect3(te.InsertPoint);
-                te.AlignmentPoint = Reflect3(te.AlignmentPoint);
+                te.AlignmentPoint = byInsert ? te.InsertPoint : Reflect3(te.AlignmentPoint);
+                te.Rotation = angle;
+                if (sides && te.HorizontalAlignment == TextHorizontalAlignment.Left) te.HorizontalAlignment = TextHorizontalAlignment.Right;
+                else if (sides && te.HorizontalAlignment == TextHorizontalAlignment.Right) te.HorizontalAlignment = TextHorizontalAlignment.Left;
+                if (upDown && te.VerticalAlignment == TextVerticalAlignmentType.Top) te.VerticalAlignment = TextVerticalAlignmentType.Bottom;
+                else if (upDown && te.VerticalAlignment != TextVerticalAlignmentType.Middle) te.VerticalAlignment = TextVerticalAlignmentType.Top;
             }
             else if (ent is MText mt)
             {
+                var dir = mt.AlignmentPoint;
+                PlanarTransform.MirrorTextFrame(Len3(dir) > 1e-12 ? Math.Atan2(dir.Y, dir.X) : 0.0, axisAngle, out double angle, out bool sides, out bool upDown);
                 mt.InsertPoint = Reflect3(mt.InsertPoint);
+                mt.AlignmentPoint = new XYZ(Math.Cos(angle), Math.Sin(angle), 0);
+                int at = (int)mt.AttachmentPoint - 1; // rows top, middle, bottom of left, centre, right
+                if (at >= 0 && at < 9)
+                    mt.AttachmentPoint = (AttachmentPointType)(1 + (upDown ? 2 - at / 3 : at / 3) * 3 + (sides ? 2 - at % 3 : at % 3));
             }
         }
 
@@ -1187,15 +1243,89 @@ namespace AiDwgCore.Builder
         /// Handles procedural primitive types inside PrimitiveBuilder.BuildAndAddPrimitive.
         /// Returns true if 'type' was a procedural operator (even if it emitted warnings).
         /// </summary>
+        /// <summary>Chords of the given circles become arcs again after a boolean operation on chords.</summary>
+        private static LwPolyline RestoreArcs(List<XY> ring, List<(XY center, double radius)> circles)
+        {
+            var pl = MakeLwPolyline(ring, true);
+            int n = ring.Count;
+            if (circles.Count == 0 || n < 3) return pl;
+
+            int CircleOf(XY a, XY b)
+            {
+                for (int k = 0; k < circles.Count; k++)
+                {
+                    var (c, r) = circles[k];
+                    // Chords are 0.0001 of the radius away from the circle, a cut point can lie on a chord.
+                    if (GeometryMath2D.Distance(a, b) <= r * 0.0285 && Math.Abs(GeometryMath2D.Distance(a, c) - r) <= r * 2e-4 &&
+                        Math.Abs(GeometryMath2D.Distance(b, c) - r) <= r * 2e-4) return k;
+                }
+                return -1;
+            }
+            var on = new int[n];
+            for (int i = 0; i < n; i++) on[i] = CircleOf(ring[i], ring[(i + 1) % n]);
+            if (on.All(k => k < 0)) return pl;
+
+            int first = 0;
+            while (first < n && on[first] == on[(first + n - 1) % n]) first++;
+            if (first == n) first = 0; // the whole ring is one circle
+            var res = new LwPolyline { IsClosed = true };
+            for (int step = 0; step < n;)
+            {
+                int i = (first + step) % n, len = 1;
+                if (on[i] >= 0)
+                {
+                    var (c, r) = circles[on[i]];
+                    double Ang(int at) => Math.Atan2(ring[at % n].Y - c.Y, ring[at % n].X - c.X);
+                    double sweep = Math.IEEERemainder(Ang(i + 1) - Ang(i), 2 * Math.PI);
+                    double sign = Math.Sign(sweep);
+                    // Not more than half a turn in one segment.
+                    while (step + len < n && on[(i + len) % n] == on[i])
+                    {
+                        double next = Math.IEEERemainder(Ang(i + len + 1) - Ang(i + len), 2 * Math.PI);
+                        if (Math.Sign(next) != sign || Math.Abs(sweep + next) > Math.PI + 1e-9) break;
+                        sweep += next;
+                        len++;
+                    }
+                    res.Vertices.Add(new LwPolyline.Vertex(ring[i]) { Bulge = len > 1 ? Math.Tan(sweep / 4) : 0 });
+                }
+                else res.Vertices.Add(new LwPolyline.Vertex(ring[i]));
+                step += len;
+            }
+            return res;
+        }
+
         public static bool TryBuildProceduralEntity(
             CadDocument doc,
             BlockRecord targetBlock,
             JObject spec,
             string type,
             double effScale,
+            double modelScale,
             List<string> warnings,
             List<Entity> created)
         {
+            List<Entity> AddCopies(List<Entity> source, Action<Entity> place)
+            {
+                // A copy is transformed inside the drawing: a dimension draws its block again there.
+                var res = new List<Entity>();
+                foreach (var e in source)
+                {
+                    var copy = CloneEntitySafe(e);
+                    if (copy == null) { warnings?.Add($"{type}: объект {e.GetType().Name} не копируется и пропущен."); continue; }
+                    targetBlock.Entities.Add(copy);
+                    created.Add(copy);
+                    place(copy);
+                    res.Add(copy);
+                }
+                return res;
+            }
+            int Count(string name, int fallback, int max)
+            {
+                int n = spec.Value<int?>(name) ?? fallback;
+                if (n > max) warnings?.Add($"{type}: {name}={n} больше предела {max}, построено {max}.");
+                return Math.Max(1, Math.Min(max, n));
+            }
+
             void Emit(Entity e, string defaultLayer = "0")
             {
                 if (e == null) return;
@@ -1242,6 +1372,7 @@ namespace AiDwgCore.Builder
                     {
                         var off = OffsetLwPolyline(basePl, dist);
                         if (off != null) Emit(off);
+                        else warnings?.Add($"offset_polyline: смещение {dist:0.###} не построено, контур на таком расстоянии вырождается.");
                     }
                     return true;
                 }
@@ -1423,21 +1554,44 @@ namespace AiDwgCore.Builder
                            : type == "boolean_intersect" ? PolyBoolOp.Intersect
                            : PolyBoolOp.Xor;
 
+                    var arcs = new List<(XY center, double radius)>();
+                    List<XY> ParseRing(JToken tok)
+                    {
+                        if (tok is JObject o && o["points"] == null && o["vertices"] == null)
+                        {
+                            var c = PrimitiveBuilder.ParseXY(o["center"] ?? o["pos"]);
+                            double r = o["diameter"] != null ? PrimitiveBuilder.ToDouble(o["diameter"]) / 2 : PrimitiveBuilder.ToDouble(o["radius"] ?? o["r"]);
+                            if (r <= 0) { Core.BuildNotes.Missing("у контура нет points и нет center с radius"); return new List<XY>(); }
+                            arcs.Add((c, r));
+                            var circle = CurveFlattening.Sweep(c, r, 0, 2 * Math.PI, 0);
+                            circle.RemoveAt(circle.Count - 1);
+                            return circle;
+                        }
+                        var ringSpec = tok is JObject ro ? (JObject)ro.DeepClone() : new JObject { ["points"] = tok?.DeepClone() };
+                        ringSpec["closed"] = true;
+                        var pl = PrimitiveBuilder.BuildLwPolyline(ringSpec);
+                        var ring = new List<XY>();
+                        for (int i = 0; pl != null && i < pl.Vertices.Count; i++)
+                        {
+                            var v = pl.Vertices[i];
+                            XY next = pl.Vertices[(i + 1) % pl.Vertices.Count].Location;
+                            if (GeometryMath2D.TryGetBulgeArcParams(v.Location, next, v.Bulge, out var c, out double r, out _, out _)) arcs.Add((c, r));
+                            var chain = CurveFlattening.Bulge(v.Location, next, v.Bulge, 0);
+                            chain.RemoveAt(chain.Count - 1);
+                            ring.AddRange(chain);
+                        }
+                        if (ring.Count < 3) Core.BuildNotes.Missing("в контуре меньше трёх точек");
+                        return ring;
+                    }
                     List<List<XY>> ParsePolys(JToken tok)
                     {
                         var res = new List<List<XY>>();
-                        if (tok is JArray arr && arr.Count > 0)
-                        {
-                            if (arr[0] is JArray first && first.Count >= 2 && (first[0].Type == JTokenType.Float || first[0].Type == JTokenType.Integer))
-                                res.Add(PrimitiveBuilder.ParsePointList(arr));
-                            else
-                                foreach (var item in arr)
-                                {
-                                    var ring = PrimitiveBuilder.ParsePointList(item);
-                                    if (ring.Count >= 3) res.Add(ring);
-                                }
-                        }
-                        return res;
+                        bool IsPoint(JToken t) => t is JArray a && a.Count >= 2 && !(a[0] is JContainer);
+                        if (tok is JObject || (tok is JArray one && one.Count > 0 && IsPoint(one[0])))
+                            res.Add(ParseRing(tok));
+                        else if (tok is JArray arr)
+                            foreach (var item in arr) res.Add(ParseRing(item));
+                        return res.Where(r => r.Count >= 3).ToList();
                     }
 
                     var setA = ParsePolys(spec["a"] ?? spec["subject"] ?? spec["polygons"]);
@@ -1450,14 +1604,17 @@ namespace AiDwgCore.Builder
                     var br = PolygonBoolean2D.Execute(setA, setB, op);
                     string hatchMat = spec.Value<string>("hatch");
                     double hsc = spec.Value<double?>("hatch_scale") ?? effScale;
-                    foreach (var o in br.Outers) Emit(MakeLwPolyline(o, true));
-                    foreach (var h in br.Holes) Emit(MakeLwPolyline(h, true));
+                    LwPolyline Outline(List<XY> ring) => RestoreArcs(ring, arcs);
+                    List<XYZ> Ring(List<XY> ring) => Outline(ring).Vertices.Select(v => new XYZ(v.Location.X, v.Location.Y, v.Bulge)).ToList();
+                    foreach (var o in br.Outers) Emit(Outline(o));
+                    foreach (var h in br.Holes) Emit(Outline(h));
+                    if (br.Outers.Count == 0) warnings?.Add($"{type}: результат пустой, контуры не дают общей фигуры.");
                     if (!string.IsNullOrWhiteSpace(hatchMat))
                     {
                         foreach (var o in br.Outers)
                         {
                             var myHoles = br.Holes.Where(hl => hl.Count > 0 && PolygonBoolean2D.PointInRing(hl[0], o)).ToList();
-                            var hh = PrimitiveBuilder.BuildHatchFromRings(o, myHoles, hatchMat, hsc);
+                            var hh = PrimitiveBuilder.BuildHatchFromRings(Ring(o), myHoles.Select(Ring).ToList(), hatchMat, hsc);
                             if (hh != null) Emit(hh, "АР_Штриховка");
                         }
                     }
@@ -1481,32 +1638,23 @@ namespace AiDwgCore.Builder
                     var baseEnts = new List<Entity>();
                     foreach (var cs in childSpecs.OfType<JObject>())
                     {
-                        var built = PrimitiveBuilder.BuildAndAddPrimitive(doc, targetBlock, cs, effScale, warnings);
+                        var built = PrimitiveBuilder.BuildAndAddPrimitive(doc, targetBlock, cs, modelScale, warnings);
                         baseEnts.AddRange(built);
                         created.AddRange(built);
                     }
 
                     if (type == "linear_array")
                     {
-                        int count = Math.Max(1, Math.Min(500, spec.Value<int?>("count") ?? 2));
+                        int count = Count("count", 2, 5000);
                         double dx = spec["delta"] != null ? PrimitiveBuilder.ParseXY(spec["delta"]).X : PrimitiveBuilder.ToDouble(spec["dx"], 0.0);
                         double dy = spec["delta"] != null ? PrimitiveBuilder.ParseXY(spec["delta"]).Y : PrimitiveBuilder.ToDouble(spec["dy"], 0.0);
                         for (int i = 1; i < count; i++)
-                        {
-                            foreach (var be in baseEnts)
-                            {
-                                var cl = CloneEntitySafe(be);
-                                if (cl == null) continue;
-                                TranslateEntity2D(cl, dx * i, dy * i);
-                                targetBlock.Entities.Add(cl);
-                                created.Add(cl);
-                            }
-                        }
+                            AddCopies(baseEnts, e => TranslateEntity2D(e, dx * i, dy * i));
                     }
                     else if (type == "grid_array")
                     {
-                        int cols = Math.Max(1, Math.Min(200, spec.Value<int?>("cols") ?? spec.Value<int?>("columns") ?? 1));
-                        int rows = Math.Max(1, Math.Min(200, spec.Value<int?>("rows") ?? 1));
+                        int cols = Count(spec["cols"] != null ? "cols" : "columns", 1, 1000);
+                        int rows = Count("rows", 1, 1000);
                         double dx = PrimitiveBuilder.ToDouble(spec["dx"] ?? spec["col_spacing"], 0.0);
                         double dy = PrimitiveBuilder.ToDouble(spec["dy"] ?? spec["row_spacing"], 0.0);
                         for (int r = 0; r < rows; r++)
@@ -1514,20 +1662,13 @@ namespace AiDwgCore.Builder
                             for (int c = 0; c < cols; c++)
                             {
                                 if (r == 0 && c == 0) continue;
-                                foreach (var be in baseEnts)
-                                {
-                                    var cl = CloneEntitySafe(be);
-                                    if (cl == null) continue;
-                                    TranslateEntity2D(cl, c * dx, r * dy);
-                                    targetBlock.Entities.Add(cl);
-                                    created.Add(cl);
-                                }
+                                AddCopies(baseEnts, e => TranslateEntity2D(e, c * dx, r * dy));
                             }
                         }
                     }
                     else if (type == "polar_array")
                     {
-                        int count = Math.Max(1, Math.Min(360, spec.Value<int?>("count") ?? 4));
+                        int count = Count("count", 4, 5000);
                         XY center = PrimitiveBuilder.ParseXY(spec["center"]);
                         double totalDeg = PrimitiveBuilder.ToDouble(spec["total_angle_deg"] ?? spec["angle_deg"], 360.0);
                         bool rotItems = spec.Value<bool?>("rotate_items") ?? true;
@@ -1536,10 +1677,8 @@ namespace AiDwgCore.Builder
                         for (int i = 1; i < count; i++)
                         {
                             double angDeg = stepDeg * i;
-                            foreach (var be in baseEnts)
+                            AddCopies(baseEnts, cl =>
                             {
-                                var cl = CloneEntitySafe(be);
-                                if (cl == null) continue;
                                 if (rotItems)
                                 {
                                     RotateEntity2D(cl, center.X, center.Y, angDeg);
@@ -1557,9 +1696,7 @@ namespace AiDwgCore.Builder
                                         TranslateEntity2D(cl, nx - ox, ny - oy);
                                     }
                                 }
-                                targetBlock.Entities.Add(cl);
-                                created.Add(cl);
-                            }
+                            });
                         }
                     }
                     else // mirror_group / symmetry
@@ -1586,15 +1723,13 @@ namespace AiDwgCore.Builder
                         bool keepOrig = spec.Value<bool?>("keep_original") ?? true;
                         foreach (var be in baseEnts)
                         {
-                            if (!CanMirrorEntity2D(be)) continue;
-                            if (keepOrig)
+                            if (!CanMirrorEntity2D(be))
                             {
-                                var cl = CloneEntitySafe(be);
-                                if (cl == null) continue;
-                                MirrorEntity2D(cl, p1, p2);
-                                targetBlock.Entities.Add(cl);
-                                created.Add(cl);
+                                warnings?.Add($"{type}: объект {be.GetType().Name} не отражается и во второй половине пропущен.");
+                                continue;
                             }
+                            if (keepOrig)
+                                AddCopies(new List<Entity> { be }, e => MirrorEntity2D(e, p1, p2));
                             else
                             {
                                 MirrorEntity2D(be, p1, p2);

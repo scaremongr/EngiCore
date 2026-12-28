@@ -153,13 +153,14 @@ struct AICORE_EXPORT AiAgentRunnerConfig {
     int maxVerificationCorrectiveTurns = 1;
     bool allowStepLimitWrapup = false;
     int delegationDepth = 0;
+    QString userRequestText; // what the user typed; the prompt of the first turn can also hold attached context
     QString sessionSpillDir;
 };
 
 /// Headless unified agent loop & state machine (AG02).
 /// Zero QtWidgets dependencies. Observers attach with weak lifetime guards so closed UI tabs
 /// cannot be invoked after destruction.
-class AICORE_EXPORT AiAgentRunner
+class AICORE_EXPORT AiAgentRunner : public std::enable_shared_from_this<AiAgentRunner>
 {
 public:
     using ObserverFn = std::function<void(const AiAgentEvent &)>;
@@ -224,6 +225,8 @@ public:
     int parallelBatchesExecuted() const { return mParallelBatchesExecuted; }
     int parallelReadsExecuted() const { return mParallelReadsExecuted; }
     int replanCount() const { return mReplanCount; }
+    /// Steps that failed in spite of the final answer, see unfinishedWorkNote(). Empty when everything was done.
+    const QString &unfinishedNote() const { return mUnfinishedNote; }
     const QJsonArray &specialistProposalRecords() const { return mSpecialistProposalRecords; }
 
     /// Registers an event listener protected by a weak lifetime token (expired guards are skipped).
@@ -274,7 +277,13 @@ private:
     bool tryExecuteParallelReadBatch(const QList<AiToolCall> &calls, const QString &stepId);
     void finalizeVerificationFailure(const QString &stepId);
     QString ensureSessionSpillDir();
-    QJsonArray resolveToolsForRequest() const;
+    QJsonArray resolveToolsForRequest(bool compactTools, AiToolScope scope, const QSet<QString> &groups) const;
+    QJsonArray toolsOfForm(int form) const; // see mRequestForm
+    QJsonArray messagesOfForm(int form) const;
+    /// What the user must know in spite of the words of the model: a step that failed and was not done in another way,
+    /// or a requested file that does not exist. Empty when there is nothing to say.
+    QString unfinishedWorkNote(const QString &answer) const;
+    QString userRequest() const { return mConfig.userRequestText.isEmpty() ? mTurnPrompt : mConfig.userRequestText; }
     AiAgentCommandResult makeConflictResult() const;
 
     AiRunContext mRunCtx;
@@ -307,6 +316,38 @@ private:
     QStringList mProducedArtifacts;
     AiWorkingContextDigest mWorkingDigest;
     AiMeasuredContextBudget mLastMeasuredBudget;
+
+    // The request in the form that fits the window of the model.
+    struct FittedRequest {
+        QJsonArray messages;
+        QJsonArray tools;
+        QString refusal; // not empty: even the smallest form does not fit
+    };
+    /// Chooses the shortest necessary form (as configured, economy, active tool groups only), compacts the history
+    /// and measures the result.
+    FittedRequest fitRequestToWindow(const QString &stepId, bool withoutTools);
+    /// Shortens the request after the server reported an overflow. False when nothing can be shortened any more.
+    bool recoverFromContextOverflow(const AiLlmResponse &resp, const QString &stepId);
+    bool compactHistory(const QString &stepId, int keepTail, bool force, int toolTokens);
+    int effectiveWindow() const;
+    int calibrated(int estimatedTokens) const;
+    /// Tells the observers once per run what was switched off or reduced for this model.
+    void notifyCapability(const QString &id, const QString &text, const QString &stepId);
+
+    int mRequestForm = 0;              // 0 as configured, 1 economy, 2 economy with the active tool groups only,
+                                       // 3 only the groups named by the request and by the model, 4 only by the model
+    QSet<QString> mRequestedGroups;    // groups the model asked for or used in this run
+    QString mTurnPrompt;
+    QString mUnfinishedNote;
+    int mTurnTraceStart = 0;           // first tool record of the current user turn
+    int mBlockedRepeatsInRow = 0;
+    std::shared_ptr<int> mAlive = std::make_shared<int>(0); // callbacks of the transport can outlive the runner
+    QString mEconomyPrompt;
+    double mTokenCalibration = 1.0;    // tokens reported by the server / own estimate
+    int mLastEstimatedTokens = 0;
+    int mOverflowRecoveries = 0;
+    int mUnofferedCallCorrections = 0;
+    QSet<QString> mCapabilityNotices;
     AiPlanStagingService mPlanStaging;
     QString mStagedPlanId;
     AiPlanPublishOutcome mLastPublishOutcome;

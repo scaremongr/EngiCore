@@ -45,14 +45,7 @@ struct SheetInfo
 
 QImage renderOnWhite(QPdfDocument &pdf, int page, const QSize &px)
 {
-    const QImage src = pdf.render(page, px);
-    if (src.isNull()) return {};
-    QImage out(px, QImage::Format_RGB32);
-    out.fill(Qt::white);
-    QPainter p(&out);
-    p.drawImage(0, 0, src);
-    p.end();
-    return out;
+    return AiPdfDocumentReader::renderPage(pdf, page, px);
 }
 
 bool loadSheet(QPdfDocument &pdf, int page, const QList<AiPdfPageGeometry> &geometry, SheetInfo &out)
@@ -204,16 +197,6 @@ struct InkMask
     std::vector<quint8> px;
 
     bool at(int x, int y) const { return x >= 0 && y >= 0 && x < w && y < h && px[size_t(y) * w + x]; }
-    /// Anti-aliasing moves an unchanged edge by up to one pixel.
-    bool touches(int x, int y) const
-    {
-        for (int dy = -1; dy <= 1; ++dy) {
-            for (int dx = -1; dx <= 1; ++dx) {
-                if (at(x + dx, y + dy)) return true;
-            }
-        }
-        return false;
-    }
 };
 
 InkMask inkOf(const QImage &img)
@@ -272,6 +255,148 @@ struct Cluster
     int removed = 0;
 };
 
+/// Pixel comparison of two sheets at a resolution where the counters of 2.5 mm lettering stay open.
+///
+/// A pixel differs when its colour lies outside the colours around the same place of the other sheet and the local mean
+/// differs as well. The first test forgives an edge moved by up to one pixel, the second one a thin line whose
+/// anti-aliasing is spread over other pixels.
+struct PageCompare
+{
+    static constexpr double kDpi = 200.0;
+    static constexpr int kColour = 48;      // Of 255, per channel
+    static constexpr int kMean = 20;        // Mean of a 5 x 5 square
+    static constexpr int kMargin = 3;       // Rows read around a band
+    static constexpr qint64 kBandPixels = 24000000;
+
+    int w = 0, h = 0;
+    std::vector<quint8> diff;               // 1 = ink added, 2 = ink removed, 3 = other colour
+    qint64 changed = 0, ink = 0;
+
+    static QSize sizeOf(QPdfDocument &pdf, int page)
+    {
+        const QSizeF pt = pdf.pagePointSize(page);
+        return QSize(qMax(16, qRound(pt.width() * kDpi / 72.0)), qMax(16, qRound(pt.height() * kDpi / 72.0)));
+    }
+
+    /// Rows [y, y + rows) of the sheet; rows outside of the sheet stay white.
+    static QImage band(QPdfDocument &pdf, int page, const QSize &size, int y, int rows)
+    {
+        return AiPdfDocumentReader::renderPage(pdf, page, size, 0, QRect(0, y, size.width(), rows));
+    }
+
+    /// Offset between the sheets at this resolution, near the offset found on a small image.
+    static QPoint fineShift(QPdfDocument &a, int pa, const QSize &sa, QPdfDocument &b, int pb, const QSize &sb, QPoint guess)
+    {
+        std::vector<int> prof[2][2];
+        const int rows = int(qMax<qint64>(64, kBandPixels / qMax(1, qMax(sa.width(), sb.width()))));
+        for (int side = 0; side < 2; ++side) {
+            const QSize sz = side ? sb : sa;
+            prof[side][0].assign(size_t(sz.width()), 0);
+            prof[side][1].assign(size_t(sz.height()), 0);
+            for (int y0 = 0; y0 < sz.height(); y0 += rows) {
+                const QImage img = side ? band(b, pb, sz, y0, qMin(rows, sz.height() - y0)) : band(a, pa, sz, y0, qMin(rows, sz.height() - y0));
+                for (int y = 0; y < img.height(); ++y) {
+                    const QRgb *line = reinterpret_cast<const QRgb *>(img.constScanLine(y));
+                    for (int x = 0; x < img.width(); ++x) {
+                        const int d = 255 - qGray(line[x]);
+                        prof[side][0][size_t(x)] += d;
+                        prof[side][1][size_t(y0 + y)] += d;
+                    }
+                }
+            }
+        }
+        const auto best = [](const std::vector<int> &u, const std::vector<int> &v, int around) {
+            const int n = int(qMin(u.size(), v.size()));
+            double bestCost = 1e300;
+            int at = around;
+            for (int s = around - 4; s <= around + 4; ++s) {
+                double c = 0.0;
+                for (int i = qAbs(s); i < n - qAbs(s); ++i) c += qAbs(double(u[size_t(i)]) - v[size_t(i + s)]);
+                if (c < bestCost) { bestCost = c; at = s; }
+            }
+            return at;
+        };
+        return QPoint(guess.x() ? best(prof[0][0], prof[1][0], guess.x()) : 0, guess.y() ? best(prof[0][1], prof[1][1], guess.y()) : 0);
+    }
+
+    bool run(QPdfDocument &a, int pa, QPdfDocument &b, int pb, QPoint shift)
+    {
+        const QSize sa = sizeOf(a, pa), sb = sizeOf(b, pb);
+        w = qMax(sa.width(), sb.width());
+        h = qMax(sa.height(), sb.height());
+        diff.assign(size_t(w) * h, 0);
+        const int rows = int(qMax<qint64>(64, kBandPixels / w));
+        for (int y0 = 0; y0 < h; y0 += rows) {
+            if (AiToolCancellation::isCancelled()) return false;
+            const int n = qMin(rows, h - y0);
+            const QImage ia = band(a, pa, sa, y0 - shift.y() - kMargin, n + 2 * kMargin);
+            const QImage ib = band(b, pb, sb, y0 - kMargin, n + 2 * kMargin);
+            if (ia.isNull() || ib.isNull()) return false;
+            compareBand(ia, ib, shift.x(), y0, n);
+        }
+        return true;
+    }
+
+private:
+    void compareBand(const QImage &ia, const QImage &ib, int sx, int y0, int n)
+    {
+        constexpr QRgb white = 0xFFFFFFFF;
+        // Both bands on one grid with a white border, so that no bounds have to be checked below.
+        const int gw = w + 2 * kMargin, gh = n + 2 * kMargin;
+        std::vector<QRgb> ga(size_t(gw) * gh, white), gb(size_t(gw) * gh, white);
+        const auto put = [&](const QImage &src, std::vector<QRgb> &dst, int dx) {
+            for (int y = 0; y < qMin(gh, src.height()); ++y) {
+                const QRgb *line = reinterpret_cast<const QRgb *>(src.constScanLine(y));
+                const int from = qMax(0, -(dx + kMargin)), to = qMin(src.width(), gw - dx - kMargin);
+                if (to > from) std::copy(line + from, line + to, dst.begin() + qsizetype(y) * gw + from + dx + kMargin);
+            }
+        };
+        put(ia, ga, sx);
+        put(ib, gb, 0);
+        const auto outside = [&](const std::vector<QRgb> &p, const std::vector<QRgb> &q, size_t k) {
+            for (int c = 0; c < 24; c += 8) {
+                int lo = 255, hi = 0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int v = (q[k + dy * qsizetype(gw) + dx] >> c) & 255;
+                        lo = qMin(lo, v);
+                        hi = qMax(hi, v);
+                    }
+                }
+                const int v = (p[k] >> c) & 255;
+                if (v < lo - kColour || v > hi + kColour) return true;
+            }
+            return false;
+        };
+        const auto meanDiffers = [&](size_t k) {
+            for (int c = 0; c < 24; c += 8) {
+                int sum = 0;
+                for (int dy = -2; dy <= 2; ++dy) {
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        const size_t m = k + dy * qsizetype(gw) + dx;
+                        sum += int((ga[m] >> c) & 255) - int((gb[m] >> c) & 255);
+                    }
+                }
+                if (qAbs(sum) > 25 * kMean) return true;
+            }
+            return false;
+        };
+        for (int y = 0; y < n; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t k = size_t(y + kMargin) * gw + x + kMargin;
+                const int va = qGray(ga[k]), vb = qGray(gb[k]);
+                if (va < 250 || vb < 250) ++ink;
+                if (ga[k] == gb[k]) continue;
+                if (!(outside(ga, gb, k) || outside(gb, ga, k)) || !meanDiffers(k)) continue;
+                const bool light = qMin(va, vb) >= 190;
+                const quint8 kind = !light && qMax(va, vb) < 190 ? 3 : (ga[k] & 0xFFFFFF) == 0xFFFFFF || vb < va ? 1 : 2;
+                diff[size_t(y0 + y) * w + x] = kind;
+                ++changed;
+            }
+        }
+    }
+};
+
 /// Morphological closing on a coarse grid followed by connected components.
 QList<Cluster> clusterChanges(const std::vector<quint8> &diff, int w, int h, double pxPerMm)
 {
@@ -315,12 +440,13 @@ QList<Cluster> clusterChanges(const std::vector<quint8> &diff, int w, int h, dou
             if (!d) continue;
             Cluster &c = out[label[size_t(y / cell) * gw + x / cell]];
             c.box = c.box.isNull() ? QRect(x, y, 1, 1) : c.box.united(QRect(x, y, 1, 1));
-            (d == 1 ? c.added : c.removed) += 1;
+            if (d != 2) ++c.added;
+            if (d != 1) ++c.removed;
         }
     }
-    const int minPixels = qMax(4, qRound(0.12 * pxPerMm * pxPerMm));
+    constexpr int kMinPixels = 4; // 0.06 mm2 at 200 dpi: a decimal comma of 2.5 mm lettering is larger
     out.erase(std::remove_if(out.begin(), out.end(),
-                             [&](const Cluster &c) { return c.added + c.removed < minPixels; }), out.end());
+                             [&](const Cluster &c) { return c.added + c.removed < kMinPixels; }), out.end());
     std::stable_sort(out.begin(), out.end(), [](const Cluster &a, const Cluster &b) {
         return a.added + a.removed > b.added + b.removed;
     });
@@ -362,9 +488,11 @@ QImage solidInk(const InkMask &m, QRgb color)
     return img;
 }
 
-QImage comparePixels(const QImage &oldImg, const QImage &newImg, double pxPerMm, int maxRegions, AiPdfPageDiff &pd)
+/// Compares two sheets and draws the redline at the resolution of the two small images.
+bool comparePixels(QPdfDocument &oldPdf, int oldPage, QPdfDocument &newPdf, int newPage, const QImage &oldImg, const QImage &newImg,
+                   double pxPerMm, int maxRegions, AiPdfPageDiff &pd, QImage &redline)
 {
-    InkMask a = inkOf(oldImg), b = inkOf(newImg);
+    const InkMask a = inkOf(oldImg), b = inkOf(newImg);
     std::vector<int> ra, ca, rb, cb;
     profiles(a, ra, ca);
     profiles(b, rb, cb);
@@ -374,63 +502,91 @@ QImage comparePixels(const QImage &oldImg, const QImage &newImg, double pxPerMm,
         sx = profileShift(ca, cb, maxShift);
         sy = profileShift(ra, rb, maxShift);
     }
-    pd.shiftXmm = sx / pxPerMm;
-    pd.shiftYmm = sy / pxPerMm;
+    constexpr double finePerMm = PageCompare::kDpi / 25.4;
+    QPoint fine;
+    if (sx || sy) {
+        const double up = finePerMm / pxPerMm;
+        fine = PageCompare::fineShift(oldPdf, oldPage, PageCompare::sizeOf(oldPdf, oldPage), newPdf, newPage,
+                                      PageCompare::sizeOf(newPdf, newPage), QPoint(qRound(sx * up), qRound(sy * up)));
+    }
+    pd.shiftXmm = fine.x() / finePerMm;
+    pd.shiftYmm = fine.y() / finePerMm;
+    PageCompare cmp;
+    if (!cmp.run(oldPdf, oldPage, newPdf, newPage, fine)) return false;
+    const QList<Cluster> clusters = clusterChanges(cmp.diff, cmp.w, cmp.h, finePerMm);
+    pd.regionsTotal = clusters.size();
+    pd.changedPixelRatio = clusters.isEmpty() ? 0.0 : double(cmp.changed) / double(qMax<qint64>(1, cmp.ink));
+    if (clusters.isEmpty()) return true;
 
     const int w = qMax(a.w, b.w), h = qMax(a.h, b.h);
-    std::vector<quint8> diff(size_t(w) * h, 0);
     QImage img(w, h, QImage::Format_RGB32);
     img.fill(Qt::white);
-    qint64 changed = 0, ink = 0;
     for (int y = 0; y < h; ++y) {
         QRgb *line = reinterpret_cast<QRgb *>(img.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const bool inOld = a.at(x - sx, y - sy), inNew = b.at(x, y);
-            if (!inOld && !inNew) continue;
-            ++ink;
-            if (inNew && !inOld && !a.touches(x - sx, y - sy)) {
-                diff[size_t(y) * w + x] = 1;
-                line[x] = kAdded;
-            } else if (inOld && !inNew && !b.touches(x, y)) {
-                diff[size_t(y) * w + x] = 2;
-                line[x] = kRemoved;
-            } else {
-                line[x] = kCommon;
-                continue;
-            }
-            ++changed;
+        for (int x = 0; x < w; ++x) if (a.at(x - sx, y - sy) || b.at(x, y)) line[x] = kCommon;
+    }
+    for (int y = 0; y < cmp.h; ++y) {
+        const int iy = qMin(h - 1, int(qint64(y) * h / cmp.h));
+        QRgb *line = reinterpret_cast<QRgb *>(img.scanLine(iy));
+        for (int x = 0; x < cmp.w; ++x) {
+            const quint8 d = cmp.diff[size_t(y) * cmp.w + x];
+            if (d) line[qMin(w - 1, int(qint64(x) * w / cmp.w))] = d == 2 ? kRemoved : kAdded;
         }
     }
-    const QList<Cluster> clusters = clusterChanges(diff, w, h, pxPerMm);
-    pd.regionsTotal = clusters.size();
-    pd.changedPixelRatio = clusters.isEmpty() ? 0.0 : double(changed) / double(qMax<qint64>(1, ink));
 
-    const int pad = qMax(4, qRound(2.0 * pxPerMm)); // keeps the frame clear of the changed glyph
     const int tag = qMax(2, qRound(0.7 * pxPerMm));
+    const double pad = 2.0 * finePerMm; // keeps the frame clear of the changed glyph
     for (int i = 0; i < clusters.size() && i < maxRegions; ++i) {
         const Cluster &c = clusters.at(i);
-        const QRect box = c.box.adjusted(-pad, -pad, pad, pad).intersected(QRect(0, 0, w, h));
+        const QRectF box = QRectF(c.box).adjusted(-pad, -pad, pad, pad).intersected(QRectF(0, 0, cmp.w, cmp.h));
         AiPdfDiffRegion r;
         r.number = i + 1;
-        r.normalizedRect = QRectF(double(box.x()) / w, double(box.y()) / h, double(box.width()) / w, double(box.height()) / h);
-        r.rectMm = QRectF(box.x() / pxPerMm, box.y() / pxPerMm, box.width() / pxPerMm, box.height() / pxPerMm);
-        r.changedPixelRatio = double(c.added + c.removed) / (double(box.width()) * box.height());
+        r.normalizedRect = QRectF(box.x() / cmp.w, box.y() / cmp.h, box.width() / cmp.w, box.height() / cmp.h);
+        r.rectMm = QRectF(box.x() / finePerMm, box.y() / finePerMm, box.width() / finePerMm, box.height() / finePerMm);
+        r.changedPixelRatio = double(qMax(c.added, c.removed)) / (box.width() * box.height());
         r.kind = c.removed * 20 < c.added ? QStringLiteral("added")
                : c.added * 20 < c.removed ? QStringLiteral("removed") : QStringLiteral("modified");
         pd.regions.append(r);
+        const QRect shown = QRectF(r.normalizedRect.x() * w, r.normalizedRect.y() * h, r.normalizedRect.width() * w,
+                                   r.normalizedRect.height() * h).toAlignedRect().intersected(QRect(0, 0, w, h));
         QPainter p(&img);
         p.setPen(QPen(QColor::fromRgb(kFrame), qMax(1, qRound(0.35 * pxPerMm))));
-        p.drawRect(box.adjusted(0, 0, -1, -1));
+        p.drawRect(shown.adjusted(0, 0, -1, -1));
         p.end();
-        drawTag(img, box.x(), box.y(), r.number, tag);
+        drawTag(img, shown.x(), shown.y(), r.number, tag);
     }
-    return img;
+    redline = img;
+    return true;
 }
 
 // ── Text and tables ─────────────────────────────────────────────────────────
 void compareText(const SheetInfo &a, const SheetInfo &b, AiPdfPageDiff &pd)
 {
+    // Producers cut the same line into pieces differently and store the same sign under
+    // different codes (soft hyphen, minus, ligature), so the text is equal when its visible signs are.
+    const auto signsOf = [](const SheetInfo &s) {
+        QString all;
+        for (const AiPdfTextFragment &f : s.fragments) all += f.text;
+        all = all.normalized(QString::NormalizationForm_KC);
+        QString out;
+        out.reserve(all.size());
+        for (QChar c : std::as_const(all)) {
+            const ushort u = c.unicode();
+            if (c.isSpace() || u == 0x200B || u == 0xFEFF) continue;
+            out += (u == 0x00AD || u == 0xFFFE || (u >= 0x2010 && u <= 0x2015) || u == 0x2212) ? QLatin1Char('-') : c;
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    };
     QHash<QString, int> balance;
+    if (pd.regionsTotal == 0 && signsOf(a) == signsOf(b)) return;
+    const auto wordsOf = [](const SheetInfo &s) {
+        QStringList w;
+        for (const AiPdfTextFragment &f : s.fragments) w += f.text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        w.sort();
+        return w;
+    };
+    if (wordsOf(a) == wordsOf(b)) return;
     for (const AiPdfTextFragment &f : a.fragments) ++balance[f.text];
     for (const AiPdfTextFragment &f : b.fragments) {
         if (balance.value(f.text) > 0) --balance[f.text];
@@ -590,6 +746,7 @@ QJsonObject AiPdfDiffResult::summaryJson() const
         {QStringLiteral("removed_pages"), removed},
         {QStringLiteral("moved_pages"), moved},
         {QStringLiteral("changed_regions"), regions},
+        {QStringLiteral("position_tolerance_mm"), round2(25.4 / PageCompare::kDpi)},
         {QStringLiteral("limitations"), QJsonArray::fromStringList(limitations)}
     };
     if (!outputDiffPdf.isEmpty()) o.insert(QStringLiteral("output_diff_pdf"), QDir::toNativeSeparators(outputDiffPdf));
@@ -713,15 +870,25 @@ bool AiPdfVisualDiffEngine::comparePdf(const AiPdfDiffRequest &req, AiPdfDiffRes
 
         QImage redline;
         if (pr.oldIdx >= 0 && pr.newIdx >= 0) {
-            redline = comparePixels(oldImg, newImg, pxPerMm, maxRegions, pd);
+            if (!comparePixels(oldPdf, pr.oldIdx, newPdf, pr.newIdx, oldImg, newImg, pxPerMm, maxRegions, pd, redline)) {
+                if (painter.isActive()) painter.end();
+                out.error = AiToolCancellation::isCancelled() ? cancelled
+                    : QStringLiteral("Не удалось сравнить страницы %1 и %2.").arg(pd.oldPage).arg(pd.newPage);
+                return false;
+            }
             compareText(olds.at(pr.oldIdx), news.at(pr.newIdx), pd);
             const QSizeF a = olds.at(pr.oldIdx).sizePt, b = news.at(pr.newIdx).sizePt;
             const bool resized = qAbs(a.width() - b.width()) > 2.0 || qAbs(a.height() - b.height()) > 2.0;
             const bool same = pd.regionsTotal == 0 && pd.addedText.isEmpty() && pd.removedText.isEmpty() && !resized;
             pd.status = same ? QStringLiteral("unchanged") : QStringLiteral("changed");
+            if (redline.isNull()) redline = newImg; // only text without a visible trace changed
             if (resized) {
                 out.limitations.append(QStringLiteral("Формат листа изменён (стр. %1 → %2); листы совмещены по левому верхнему углу.")
                                            .arg(pd.oldPage).arg(pd.newPage));
+            }
+            if (pd.shiftXmm != 0.0 || pd.shiftYmm != 0.0) {
+                out.limitations.append(QStringLiteral("Стр. %1 → %2: весь лист смещён на (%3; %4) мм, сравнение выполнено с учётом смещения.")
+                                           .arg(pd.oldPage).arg(pd.newPage).arg(round2(pd.shiftXmm)).arg(round2(pd.shiftYmm)));
             }
             if (pd.regionsTotal > pd.regions.size()) {
                 out.limitations.append(QStringLiteral("Стр. %1: показаны %2 крупнейших областей из %3.")

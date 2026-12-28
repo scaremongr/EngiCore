@@ -104,6 +104,10 @@ public:
     QList<AiTargetVerificationRecord> allRecords() const;
     QList<AiTargetVerificationRecord> supersededFailures() const { return mSupersededFailures; }
     int healSupersededFailuresForTool(const QString &toolName, const QString &verifiedTargetKey);
+
+    /// After a success of @p toolName forgets its failures on files that never existed: the model had a wrong path.
+    /// A file that the user named in @p userRequest stays in the list.
+    int healWrongPathFailures(const QString &toolName, const QString &verifiedTargetKey, const QString &userRequest);
     const AiTargetVerificationRecord *findLatest(const QString &targetKey) const;
 
     static AiRunDeliveryStatus classifyDeliveryStatus(const AiTargetVerificationLedger &ledger,

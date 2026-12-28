@@ -80,6 +80,7 @@
 #include "AiTranscriptRenderer.h"
 #endif
 
+#include <QTimer>
 #include <QBuffer>
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -2612,7 +2613,7 @@ void tst_AiCore::testDirtyKeyNormalizationAndEmptyOfficeRefusal()
         {QStringLiteral("sheets"), QJsonArray{QJsonObject{
             {QStringLiteral("name "), QStringLiteral("ВОР")},
             {QStringLiteral("headers "), QJsonArray{QStringLiteral("№"), QStringLiteral("Наименование")}},
-            {QStringLiteral("rows "), QJsonArray{QJsonArray{1, QStringLiteral("Фундамент")}}},
+            {QStringLiteral("rows "), QJsonArray{QJsonValue(QJsonArray{1, QStringLiteral("Фундамент")})}},
             {QStringLiteral("col_widths "), QJsonArray{8, 40}}
         }}},
         {QStringLiteral("blocks"), QJsonArray{QJsonObject{
@@ -2642,7 +2643,7 @@ void tst_AiCore::testDirtyKeyNormalizationAndEmptyOfficeRefusal()
             {QStringLiteral("sheets"), QJsonArray{QJsonObject{
                 {QStringLiteral("name"), QStringLiteral("ВОР")},
                 {QStringLiteral("headers "), QJsonArray{QStringLiteral("Поз"), QStringLiteral("Работа")}},
-                {QStringLiteral("rows "), QJsonArray{QJsonArray{QStringLiteral("1"), QStringLiteral("Стены")}}}
+                {QStringLiteral("rows "), QJsonArray{QJsonValue(QJsonArray{QStringLiteral("1"), QStringLiteral("Стены")})}}
             }}}
         });
         QVERIFY2(resOk.value(QStringLiteral("ok")).toBool(), qPrintable(resOk.value(QStringLiteral("error")).toString()));
@@ -4075,13 +4076,17 @@ void tst_AiCore::testUserPerspectiveIteration3E2eExcelAndDarkTheme()
         pane->setArtifactActionInterceptor(nullptr);
         QTextBrowser *chatView = pane->findChild<QTextBrowser *>();
         const QString beforePreviewText = chatView ? chatView->toPlainText() : QString();
+        // The preview is modal and opens whenever rendering is ready, possibly inside qWait(): only a timer can close it.
+        QTimer previewCloser;
+        connect(&previewCloser, &QTimer::timeout, this, []() {
+            for (QWidget *tl : QApplication::topLevelWidgets()) {
+                if (auto *iv = qobject_cast<AiImageViewerDialog *>(tl)) iv->reject();
+            }
+        });
+        previewCloser.start(10);
         pane->openArtifactContextually(pdfPath, QStringLiteral("final_album.pdf"), false);
         pane->openArtifactContextually(pdfPath, QStringLiteral("final_album.pdf"), false);
         QTest::qWait(50);
-        // Close any preview dialog that may have popped up asynchronously
-        for (QWidget *tl : QApplication::topLevelWidgets()) {
-            if (auto *iv = qobject_cast<AiImageViewerDialog *>(tl)) iv->reject();
-        }
         const QString afterPreviewText = chatView ? chatView->toPlainText() : QString();
         QVERIFY2(!afterPreviewText.contains(QStringLiteral("Подготовка превью")),
                  "Chat transcript must not be spammed with 'Подготовка превью' status messages");
@@ -4721,9 +4726,16 @@ END-ISO-10303-21;
             previewPane.applyTheme(false);
             previewPane.resize(460, 640);
             previewPane.show();
+            QSignalSpy loaded(&previewPane, &AiArtifactPreviewPane::previewLoaded);
             previewPane.showFile(pdfPath);
-            QTRY_VERIFY_WITH_TIMEOUT(!previewPane.previewImage().isNull(), 5000);
-            QTest::qWait(20);
+            QTRY_COMPARE_WITH_TIMEOUT(loaded.size(), 1, 10000); // the page is rendered in a worker thread
+            QVERIFY(loaded.first().at(1).toBool());
+            // The heading of page 1 is drawn below the toolbar, not only the toolbar itself.
+            const QImage shot = previewPane.grab().toImage();
+            int ink = 0;
+            for (int y = shot.height() / 8; y < shot.height() / 3; ++y)
+                for (int x = 0; x < shot.width(); ++x) ink += qGray(shot.pixel(x, y)) < 80;
+            QVERIFY2(ink > 100, qPrintable(QString::number(ink)));
             const AiUiLintReport lint = AiUiGeometryLinter::auditWidget(&previewPane, QStringLiteral("artifact_preview_pane_light_460x640"));
             QVERIFY(AiUiScreenshotRecorder::capture(&previewPane, QStringLiteral("artifact_preview_pane_light_460x640"), lint));
             if (!lint.ok) allIssues.append(lint.summary());
@@ -4874,7 +4886,7 @@ void tst_AiCore::testUserPerspectiveIteration5PerfAndInteractiveWorkflows()
                             {QStringLiteral("sheets"), QJsonArray{QJsonObject{
                                 {QStringLiteral("name"), QStringLiteral("ЭОМ")},
                                 {QStringLiteral("headers"), QJsonArray{QStringLiteral("Поз."), QStringLiteral("Кол-во")}},
-                                {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("Щит ЩРН"), 2}}}
+                                {QStringLiteral("rows"), QJsonArray{QJsonValue(QJsonArray{QStringLiteral("Щит ЩРН"), 2})}}
                             }}}
                         };
                         respMsg.insert(QStringLiteral("role"), QStringLiteral("assistant"));

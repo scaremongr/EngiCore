@@ -15,7 +15,8 @@ enum class AiSpatialClashKind
     ConfirmedTouchContact,
     ClearanceViolation,
     CandidateUnknownElevation,
-    CoordinateSystemMismatch
+    CoordinateSystemMismatch,
+    CandidateUnverifiedGeometry // the bounding boxes meet, but the body of at least one element is not known
 };
 
 AICORE_EXPORT QString aiSpatialClashKindToString(AiSpatialClashKind kind);
@@ -30,12 +31,18 @@ struct AICORE_EXPORT AiSpatialElement
     bool hasKnownZ = true;
     QList<AiAabb3d> voidOpenings;
     AiIfcGeometryAccuracy geometryAccuracy = AiIfcGeometryAccuracy::ExactSubset;
+    /// Closed body in world metres. Empty: the element is the box worldBounds without voidOpenings.
+    QList<AiFace3d> solidFaces;
+    /// true: the body could not be read, worldBounds only show where the element is.
+    bool boundsOnly = false;
 
     QJsonObject toJson() const;
 };
 
 struct AICORE_EXPORT AiSpatialClashOptions
 {
+    /// Both lists come from one model: an element is not compared with itself and a pair is reported once.
+    bool singleModel = false;
     double contactToleranceMeters = 1e-3;
     double clearanceMeters = 0.0;
     bool includeSeparatedZDiagnostics = true;
@@ -54,7 +61,9 @@ struct AICORE_EXPORT AiSpatialClashFinding
     AiAabb3d clashRegion;
     double xyOverlapAreaM2 = 0.0;
     double zSeparationMeters = 0.0;
-    double penetrationDepthMeters = 0.0;
+    double penetrationDepthMeters = 0.0; // thickness of the common body
+    double overlapVolumeM3 = 0.0;
+    double distanceMeters = 0.0;         // clearance violations: shortest distance between the surfaces
     QString explanation;
 
     QJsonObject toJson() const;
@@ -71,6 +80,7 @@ struct AICORE_EXPORT AiSpatialClashReport
     int separatedZCount = 0;
     int unknownElevationCount = 0;
     int coordinateMismatchCount = 0;
+    int unverifiedCandidateCount = 0;
     QList<AiSpatialClashFinding> findings;
 
     QJsonObject toJson() const;

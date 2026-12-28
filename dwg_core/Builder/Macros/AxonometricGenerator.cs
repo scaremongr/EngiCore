@@ -238,7 +238,7 @@ namespace AiDwgCore.Builder.Macros
                         {
                             InsertPoint = new XYZ(fp.X + tickLen + 1.0 * scale, fp.Y, 0),
                             AlignmentPoint = new XYZ(fp.X + tickLen + 1.0 * scale, fp.Y, 0),
-                            Height = 2.1 * scale,
+                            Height = 2.5 * scale,
                             WidthFactor = 0.82,
                             HorizontalAlignment = TextHorizontalAlignment.Left,
                             VerticalAlignment = TextVerticalAlignmentType.Middle,
@@ -402,7 +402,7 @@ namespace AiDwgCore.Builder.Macros
                         {
                             InsertPoint = new XYZ(mid.X + nx * 2.2 * scale, mid.Y + ny * 2.2 * scale, 0),
                             AlignmentPoint = new XYZ(mid.X + nx * 2.2 * scale, mid.Y + ny * 2.2 * scale, 0),
-                            Height = 2.1 * scale,
+                            Height = 2.5 * scale,
                             WidthFactor = 0.82,
                             Rotation = ang,
                             HorizontalAlignment = TextHorizontalAlignment.Center,
@@ -428,7 +428,7 @@ namespace AiDwgCore.Builder.Macros
                         // Keep block TAG empty and place a clean offset callout label outside the pipe corridor!
                         var ins = GostSymbols.CreateBlockInsert(
                             blk, new XYZ(node.Proj.X, node.Proj.Y, 0), lyrEquip,
-                            scale * 0.85, scale * 0.85, 0.0,
+                            scale, scale, 0.0,
                             new Dictionary<string, string> { ["TAG"] = "" });
                         Emit(ins);
                         if (!equipCounts.TryGetValue(blk.Name, out var ec))
@@ -454,7 +454,7 @@ namespace AiDwgCore.Builder.Macros
                     Emit(new MText(node.Label)
                     {
                         InsertPoint = new XYZ(node.Proj.X + lblOffX, node.Proj.Y + lblOffY, 0),
-                        Height = 2.1 * scale,
+                        Height = 2.5 * scale,
                         AttachmentPoint = sideSign > 0 ? AttachmentPointType.BottomLeft : AttachmentPointType.TopLeft,
                         Style = ts,
                         Layer = lyrText,
@@ -497,7 +497,7 @@ namespace AiDwgCore.Builder.Macros
                     {
                         InsertPoint = new XYZ(tip.X + v.X * 0.18, tip.Y + v.Y * 0.18, 0),
                         AlignmentPoint = new XYZ(tip.X + v.X * 0.18, tip.Y + v.Y * 0.18, 0),
-                        Height = 2.2 * scale,
+                        Height = 2.5 * scale,
                         WidthFactor = 0.85,
                         HorizontalAlignment = TextHorizontalAlignment.Center,
                         VerticalAlignment = TextVerticalAlignmentType.Middle,
@@ -535,7 +535,7 @@ namespace AiDwgCore.Builder.Macros
                 foreach (var kv in specLengthTotals.OrderBy(k => k.Key))
                 {
                     var parts = kv.Key.Split('|');
-                    double designM = Math.Ceiling(kv.Value * 1.05 * 10.0) / 10.0;
+                    double designM = Math.Round(kv.Value, 1, MidpointRounding.AwayFromZero);
                     rows.Add(new JArray(
                         (pos++).ToString(inv),
                         ResolvePipeSpecTitle(parts[0]),

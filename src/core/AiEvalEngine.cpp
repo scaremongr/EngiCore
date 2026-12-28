@@ -2837,7 +2837,7 @@ bool AiEvalEngine::prepareFixturesForCase(const QString &caseId,
             {"sheets", QJsonArray{QJsonObject{
                 {"name", QStringLiteral("Ведомость")},
                 {"headers", QJsonArray{QStringLiteral("Поз."), QStringLiteral("Элемент"), QStringLiteral("Кол-во")}},
-                {"rows", QJsonArray{QJsonArray{1, QStringLiteral("Дверь Д-1"), 12}}}
+                {"rows", QJsonArray{QJsonValue(QJsonArray{1, QStringLiteral("Дверь Д-1"), 12})}}
             }}}
         });
         if (!bDocx.value("ok").toBool() || !bXlsx.value("ok").toBool() ||
@@ -3248,7 +3248,7 @@ bool AiEvalEngine::prepareFixturesForCase(const QString &caseId,
                 {"title", QStringLiteral("Ведомость ЭОМ")},
                 {"headers", QJsonArray{QStringLiteral("Щит"), QStringLiteral("Мощность, кВт"), QStringLiteral("Напряжение, В")}},
                 {"rows", QJsonArray{
-                    QJsonArray{QStringLiteral("ЩС-1"), 24, 400}
+                    QJsonValue(QJsonArray{QStringLiteral("ЩС-1"), 24, 400})
                 }}
             }}}
         });
@@ -3868,7 +3868,7 @@ bool AiEvalEngine::prepareFixturesForCase(const QString &caseId,
                 QJsonObject{
                     {QStringLiteral("name"), QStringLiteral("Пользовательский_Лист")},
                     {QStringLiteral("headers"), QJsonArray{QStringLiteral("Заметка")}},
-                    {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("НЕ_УДАЛЯТЬ_42")}}}
+                    {QStringLiteral("rows"), QJsonArray{QJsonValue(QJsonArray{QStringLiteral("НЕ_УДАЛЯТЬ_42")})}}
                 }
             }}
         });

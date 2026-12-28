@@ -78,6 +78,7 @@ struct AICORE_EXPORT AiRasterPreprocessResult
     double effectiveDpi = 300.0;
     double scaleFactorFromInput = 1.0;
     double detectedDeskewDeg = 0.0;
+    QPointF deskewMarginPx;                  // Border added on the left and top by deskewing
     int foregroundPixelsRaw = 0;
     int specklesRemoved = 0;
     int ocrMaskedBoxes = 0;

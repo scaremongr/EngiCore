@@ -1,5 +1,7 @@
 #include "AiEngineeringSolver.h"
 
+#include "engineering/AiCalcInputReader.h"
+
 #include <QElapsedTimer>
 #include <QHash>
 #include <QJsonArray>
@@ -10,6 +12,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -135,7 +139,7 @@ const QHash<QString, UnitDef> &atomicUnits()
         {QStringLiteral("MJ"), {1e6, {2, 1, -2, 0, 0, 0}}},
         {QStringLiteral("Wh"), {3600.0, {2, 1, -2, 0, 0, 0}}},
         {QStringLiteral("kWh"), {3.6e6, {2, 1, -2, 0, 0, 0}}},
-        {QStringLiteral("kcal"), {4184.0, {2, 1, -2, 0, 0, 0}}},
+        {QStringLiteral("kcal"), {4186.8, {2, 1, -2, 0, 0, 0}}},
         // Power [M L^2 T^-3]
         {QStringLiteral("W"), {1.0, {2, 1, -3, 0, 0, 0}}},
         {QStringLiteral("mW"), {1e-3, {2, 1, -3, 0, 0, 0}}},
@@ -195,6 +199,8 @@ bool parseUnitExpression(const QString &raw, UnitDef *outDef, QString *errOut)
     s.replace(QChar(0x00B3), QStringLiteral("^3"));
     s.replace(QChar(0x2212), QLatin1Char('-')); // unicode minus
     s.replace(QStringLiteral("Ω"), QStringLiteral("Ohm"));
+    s.replace(QStringLiteral("°C"), QStringLiteral("degC"));
+    s.replace(QStringLiteral("°"), QStringLiteral("deg"));
 
     if (s.isEmpty() || s == QLatin1String("1")) {
         if (outDef) *outDef = UnitDef{1.0, kDimNone};
@@ -327,7 +333,7 @@ struct SolverError : public std::runtime_error
     QString qMessage() const { return QString::fromUtf8(what()); }
 };
 
-struct ReturnSignal { struct Value *unused = nullptr; };
+struct ReturnSignal {};
 struct BreakSignal {};
 struct ContinueSignal {};
 
@@ -431,6 +437,39 @@ struct Value
         return num;
     }
 
+    // True when all numbers of the (nested) list share one dimension; *unit is the unit used to print them.
+    // A plain zero fits any dimension: it is the usual filler in matrices.
+    bool uniformListUnit(QString *unit) const
+    {
+        const Value *first = nullptr;
+        bool uniform = true;
+        std::function<void(const Value &)> visit = [&](const Value &v) {
+            for (const Value &el : v.list) {
+                if (el.kind == Kind::List) { visit(el); continue; }
+                if (el.kind != Kind::Number || (el.num == 0.0 && el.dims == kDimNone)) continue;
+                if (!first) first = &el;
+                else if (el.dims != first->dims) uniform = false;
+                else if (el.dims != kDimNone && !first->hasCustomUnit && el.hasCustomUnit) first = &el;
+            }
+        };
+        visit(*this);
+        if (uniform) *unit = first && first->dims != kDimNone ? first->unitLabel() : QString();
+        return uniform;
+    }
+
+    QJsonArray listInUnit(const QString &unit) const
+    {
+        QJsonArray arr;
+        for (const Value &el : list) {
+            if (el.kind == Kind::List) arr.append(el.listInUnit(unit));
+            else if (el.kind == Kind::Number && el.dims != kDimNone) {
+                UnitDef def;
+                arr.append(parseUnitExpression(unit, &def, nullptr) && def.dims == el.dims ? el.num / def.factor : el.num);
+            } else arr.append(el.toJson(false));
+        }
+        return arr;
+    }
+
     QJsonValue toJson(bool includeDimMeta = false) const
     {
         switch (kind) {
@@ -451,8 +490,11 @@ struct Value
             return obj;
         }
         case Kind::List: {
+            // One unit for the whole list when the dimensions agree; otherwise every element carries its own unit.
+            QString unit;
+            if (uniformListUnit(&unit)) return listInUnit(unit);
             QJsonArray arr;
-            for (const auto &el : list) arr.append(el.toJson(false));
+            for (const auto &el : list) arr.append(el.toJson(true));
             return arr;
         }
         case Kind::Func:
@@ -599,6 +641,12 @@ std::vector<Token> tokenize(const QString &src)
         if (c.isDigit()) {
             int start = i;
             while (i < n && src[i].isDigit()) ++i;
+            // Digit grouping: 1_500 is 1500.
+            const auto groupFollows = [&]() {
+                return i + 3 < n && src[i] == QLatin1Char('_') && src[i + 1].isDigit() && src[i + 2].isDigit()
+                       && src[i + 3].isDigit() && (i + 4 >= n || !src[i + 4].isLetterOrNumber());
+            };
+            if (i - start <= 3) while (groupFollows()) i += 4;
             if (i < n && src[i] == QLatin1Char('.') && i + 1 < n && src[i + 1].isDigit()) {
                 ++i;
                 while (i < n && src[i].isDigit()) ++i;
@@ -612,7 +660,7 @@ std::vector<Token> tokenize(const QString &src)
                 if (i == expStart) i = saved;
             }
             bool okNum = false;
-            const double num = src.mid(start, i - start).toDouble(&okNum);
+            const double num = src.mid(start, i - start).remove(QLatin1Char('_')).toDouble(&okNum);
             if (!okNum) throw SolverError(line, QStringLiteral("Некорректное число '%1'.").arg(src.mid(start, i - start)));
             QString suffix;
             if (i < n && src[i] == QLatin1Char('_')) {
@@ -621,6 +669,8 @@ std::vector<Token> tokenize(const QString &src)
                 while (i < n && (src[i].isLetterOrNumber() || src[i] == QLatin1Char('_'))) ++i;
                 suffix = src.mid(uStart, i - uStart);
                 if (suffix.isEmpty()) throw SolverError(line, QStringLiteral("Пустой суффикс единицы измерения после '_'."));
+                if (suffix[0].isDigit())
+                    throw SolverError(line, QStringLiteral("После '_' ожидалась единица измерения, а не число: '%1'.").arg(src.mid(start, i - start)));
             }
             toks.push_back({TokKind::Number, {}, suffix, num, line});
             continue;
@@ -729,6 +779,7 @@ public:
         skipSeparators();
         while (!check(TokKind::Eof)) {
             stmts.push_back(parseStmt());
+            requireStatementEnd();
             skipSeparators();
         }
         return stmts;
@@ -737,6 +788,61 @@ public:
 private:
     const std::vector<Token> &mToks;
     size_t mPos = 0;
+    int mNesting = 0;
+    int mFunctionDepth = 0;
+    int mLoopDepth = 0;
+
+    // The parser, the evaluator and the destructors are recursive: these limits keep them inside a 1 MB thread stack.
+    static constexpr int kMaxNesting = 100;
+    static constexpr int kMaxChain = 2000;
+
+    struct Nested
+    {
+        int &depth;
+        Nested(int &d, int line) : depth(d)
+        {
+            if (depth >= kMaxNesting)
+                throw SolverError(line, QStringLiteral("Слишком глубокая вложенность выражения (больше %1 уровней). Разбейте его на части.").arg(kMaxNesting));
+            ++depth;
+        }
+        ~Nested() { --depth; }
+        Nested(const Nested &) = delete;
+        Nested &operator=(const Nested &) = delete;
+    };
+
+    static void checkChain(int &count, int line)
+    {
+        if (++count > kMaxChain)
+            throw SolverError(line, QStringLiteral("Слишком длинное выражение (больше %1 операций подряд). Соберите значения в массив и используйте sum([...]).").arg(kMaxChain));
+    }
+
+    // A statement must end here; otherwise "x F" or "5 mm" would silently lose its second part.
+    void requireStatementEnd()
+    {
+        const TokKind next = peek().kind;
+        if (next == TokKind::Newline || next == TokKind::Semicolon || next == TokKind::RBrace || next == TokKind::Eof) return;
+        const TokKind last = mPos > 0 ? mToks[mPos - 1].kind : TokKind::Newline;
+        if (last == TokKind::RBrace || last == TokKind::Newline) return;
+        const Token &t = peek();
+        throw SolverError(t.line, QStringLiteral("Лишний фрагмент '%1' после выражения: пропущен оператор, запятая или перевод строки (единицы пишутся как 5_mm).")
+                                      .arg(t.kind == TokKind::Number ? QString::number(t.number, 'g', 10) : t.text));
+    }
+
+    // An expression continues on the next line when that line starts with a binary operator.
+    bool checkBinary(std::initializer_list<TokKind> kinds)
+    {
+        size_t p = mPos;
+        while (p < mToks.size() && mToks[p].kind == TokKind::Newline) ++p;
+        if (p >= mToks.size() || std::find(kinds.begin(), kinds.end(), mToks[p].kind) == kinds.end()) return false;
+        mPos = p;
+        return true;
+    }
+    Token advanceBinary()
+    {
+        const Token op = advance();
+        skipNewlines();
+        return op;
+    }
 
     const Token &peek(size_t off = 0) const
     {
@@ -776,9 +882,18 @@ private:
         skipSeparators();
         while (!check(TokKind::RBrace) && !check(TokKind::Eof)) {
             body.push_back(parseStmt());
+            requireStatementEnd();
             skipSeparators();
         }
         expect(TokKind::RBrace, QStringLiteral("Ожидалась '}'."));
+        return body;
+    }
+
+    std::vector<std::shared_ptr<Stmt>> parseLoopBody()
+    {
+        ++mLoopDepth;
+        auto body = parseBlock();
+        --mLoopDepth;
         return body;
     }
 
@@ -786,10 +901,15 @@ private:
     {
         skipNewlines();
         const int ln = peek().line;
+        const Nested nested(mNesting, ln);
 
+        if ((check(TokKind::KwBreak) || check(TokKind::KwContinue)) && mLoopDepth == 0)
+            throw SolverError(ln, QStringLiteral("'%1' вне цикла.").arg(peek().text));
         if (match(TokKind::KwBreak)) { auto s = std::make_shared<BreakStmt>(); s->line = ln; return s; }
         if (match(TokKind::KwContinue)) { auto s = std::make_shared<ContinueStmt>(); s->line = ln; return s; }
         if (match(TokKind::KwReturn)) {
+            if (mFunctionDepth == 0)
+                throw SolverError(ln, QStringLiteral("'return' вне функции. Результат выводится через output(\"имя\", значение)."));
             auto s = std::make_shared<ReturnStmt>();
             s->line = ln;
             if (!check(TokKind::Newline) && !check(TokKind::Semicolon) && !check(TokKind::RBrace) && !check(TokKind::Eof))
@@ -828,7 +948,7 @@ private:
             s->cond = parseExpr();
             expect(TokKind::RParen, QStringLiteral("Ожидалась ')' после условия 'while'."));
             skipNewlines();
-            s->body = parseBlock();
+            s->body = parseLoopBody();
             return s;
         }
         if (match(TokKind::KwFor)) {
@@ -841,7 +961,7 @@ private:
                 s->iterable = parseExpr();
                 expect(TokKind::RParen, QStringLiteral("Ожидалась ')' в 'for..in'."));
                 skipNewlines();
-                s->body = parseBlock();
+                s->body = parseLoopBody();
                 return s;
             }
             auto s = std::make_shared<ForStmt>();
@@ -853,7 +973,7 @@ private:
             if (!check(TokKind::RParen)) s->step = parseSimpleAssignOrExpr();
             expect(TokKind::RParen, QStringLiteral("Ожидалась ')' после заголовка 'for'."));
             skipNewlines();
-            s->body = parseBlock();
+            s->body = parseLoopBody();
             return s;
         }
         if (check(TokKind::KwFn) && peek(1).kind == TokKind::Ident) {
@@ -869,7 +989,12 @@ private:
             }
             expect(TokKind::RParen, QStringLiteral("Ожидалась ')' после параметров функции."));
             skipNewlines();
+            const int outerLoops = mLoopDepth;
+            mLoopDepth = 0;
+            ++mFunctionDepth;
             s->body = parseBlock();
+            --mFunctionDepth;
+            mLoopDepth = outerLoops;
             return s;
         }
         return parseSimpleAssignOrExpr();
@@ -943,8 +1068,10 @@ private:
     std::shared_ptr<Expr> parseOr()
     {
         auto lhs = parseAnd();
-        while (check(TokKind::Or)) {
-            const Token op = advance();
+        int chain = 0;
+        while (checkBinary({TokKind::Or})) {
+            const Token op = advanceBinary();
+            checkChain(chain, op.line);
             auto e = std::make_shared<BinaryExpr>();
             e->line = op.line; e->op = op.kind; e->lhs = lhs; e->rhs = parseAnd();
             lhs = e;
@@ -955,8 +1082,10 @@ private:
     std::shared_ptr<Expr> parseAnd()
     {
         auto lhs = parseEq();
-        while (check(TokKind::And)) {
-            const Token op = advance();
+        int chain = 0;
+        while (checkBinary({TokKind::And})) {
+            const Token op = advanceBinary();
+            checkChain(chain, op.line);
             auto e = std::make_shared<BinaryExpr>();
             e->line = op.line; e->op = op.kind; e->lhs = lhs; e->rhs = parseEq();
             lhs = e;
@@ -967,8 +1096,10 @@ private:
     std::shared_ptr<Expr> parseEq()
     {
         auto lhs = parseCmp();
-        while (check(TokKind::Eq) || check(TokKind::Ne)) {
-            const Token op = advance();
+        int chain = 0;
+        while (checkBinary({TokKind::Eq, TokKind::Ne})) {
+            const Token op = advanceBinary();
+            checkChain(chain, op.line);
             auto e = std::make_shared<BinaryExpr>();
             e->line = op.line; e->op = op.kind; e->lhs = lhs; e->rhs = parseCmp();
             lhs = e;
@@ -979,8 +1110,10 @@ private:
     std::shared_ptr<Expr> parseCmp()
     {
         auto lhs = parseAdd();
-        while (check(TokKind::Lt) || check(TokKind::Le) || check(TokKind::Gt) || check(TokKind::Ge)) {
-            const Token op = advance();
+        int chain = 0;
+        while (checkBinary({TokKind::Lt, TokKind::Le, TokKind::Gt, TokKind::Ge})) {
+            const Token op = advanceBinary();
+            checkChain(chain, op.line);
             auto e = std::make_shared<BinaryExpr>();
             e->line = op.line; e->op = op.kind; e->lhs = lhs; e->rhs = parseAdd();
             lhs = e;
@@ -991,8 +1124,10 @@ private:
     std::shared_ptr<Expr> parseAdd()
     {
         auto lhs = parseMul();
-        while (check(TokKind::Plus) || check(TokKind::Minus)) {
-            const Token op = advance();
+        int chain = 0;
+        while (checkBinary({TokKind::Plus, TokKind::Minus})) {
+            const Token op = advanceBinary();
+            checkChain(chain, op.line);
             auto e = std::make_shared<BinaryExpr>();
             e->line = op.line; e->op = op.kind; e->lhs = lhs; e->rhs = parseMul();
             lhs = e;
@@ -1003,8 +1138,10 @@ private:
     std::shared_ptr<Expr> parseMul()
     {
         auto lhs = parseUnary();
-        while (check(TokKind::Star) || check(TokKind::Slash) || check(TokKind::Percent)) {
-            const Token op = advance();
+        int chain = 0;
+        while (checkBinary({TokKind::Star, TokKind::Slash, TokKind::Percent})) {
+            const Token op = advanceBinary();
+            checkChain(chain, op.line);
             auto e = std::make_shared<BinaryExpr>();
             e->line = op.line; e->op = op.kind; e->lhs = lhs; e->rhs = parseUnary();
             lhs = e;
@@ -1014,6 +1151,7 @@ private:
 
     std::shared_ptr<Expr> parseUnary()
     {
+        const Nested nested(mNesting, peek().line);
         if (check(TokKind::Minus) || check(TokKind::Plus) || check(TokKind::Not)) {
             const Token op = advance();
             auto e = std::make_shared<UnaryExpr>();
@@ -1026,8 +1164,8 @@ private:
     std::shared_ptr<Expr> parsePow()
     {
         auto lhs = parsePostfix();
-        if (check(TokKind::Caret)) {
-            const Token op = advance();
+        if (checkBinary({TokKind::Caret})) {
+            const Token op = advanceBinary();
             auto e = std::make_shared<BinaryExpr>();
             e->line = op.line; e->op = op.kind; e->lhs = lhs; e->rhs = parseUnary();
             return e;
@@ -1038,7 +1176,9 @@ private:
     std::shared_ptr<Expr> parsePostfix()
     {
         auto e = parsePrimary();
+        int chain = 0;
         while (true) {
+            checkChain(chain, peek().line);
             if (check(TokKind::LParen)) {
                 const int ln = advance().line;
                 auto call = std::make_shared<CallExpr>();
@@ -1164,7 +1304,9 @@ private:
         }
         if (t.kind == TokKind::LParen) {
             advance();
+            skipNewlines();
             auto inner = parseExpr();
+            skipNewlines();
             expect(TokKind::RParen, QStringLiteral("Ожидалась ')'."));
             return inner;
         }
@@ -1220,28 +1362,40 @@ public:
         mGlobal->define(QStringLiteral("pi"), Value::makeNumber(3.14159265358979323846));
         mGlobal->define(QStringLiteral("e"), Value::makeNumber(2.71828182845904523536));
         mGlobal->define(QStringLiteral("g0"), Value::makeNumber(9.80665, {1, 0, -2, 0, 0, 0}, QStringLiteral("m/s^2"), true));
+        mConstants = mGlobal->vars;
     }
+
+    // Functions stored in the global scope refer back to it; break the cycle.
+    ~Interpreter()
+    {
+        const QHash<QString, Value> vars = std::exchange(mGlobal->vars, {});
+        Q_UNUSED(vars)
+    }
+    Interpreter(const Interpreter &) = delete;
+    Interpreter &operator=(const Interpreter &) = delete;
 
     void seedInputs(const QJsonObject &inputs)
     {
         for (auto it = inputs.constBegin(); it != inputs.constEnd(); ++it) {
-            const Value v = jsonToValue(it.value());
+            const Value v = jsonToValue(it.value(), it.key());
             mGlobal->define(it.key(), v);
-            mInputs.insert(it.key(), v.toJson(v.kind == Value::Kind::Number && v.dims != kDimNone));
+            recordInput(it.key(), v);
         }
     }
 
     void run(const std::vector<std::shared_ptr<Stmt>> &program)
     {
+        const char marker = 0;
+        mStackBase = reinterpret_cast<std::uintptr_t>(&marker);
         execBlock(program, mGlobal);
         if (mResults.isEmpty()) {
             for (const QString &name : mGlobal->order) {
-                if (name == QLatin1String("pi") || name == QLatin1String("e") || name == QLatin1String("g0"))
-                    continue;
                 const Value v = mGlobal->vars.value(name);
                 if (v.kind == Value::Kind::Func || v.kind == Value::Kind::Null) continue;
-                mResults.insert(name, v.toJson(true));
-                mResultOrder.append(name);
+                const auto constant = mConstants.constFind(name);
+                if (constant != mConstants.constEnd() && v.kind == Value::Kind::Number && v.num == constant->num && v.dims == constant->dims)
+                    continue;
+                recordResult(name, v);
             }
         }
     }
@@ -1258,6 +1412,8 @@ public:
         out.insert(QStringLiteral("inputs"), mInputs);
         out.insert(QStringLiteral("steps"), mSteps);
         out.insert(QStringLiteral("results"), mResults);
+        if (!mResultUnits.isEmpty()) out.insert(QStringLiteral("result_units"), mResultUnits);
+        if (!mWarnings.isEmpty()) out.insert(QStringLiteral("warnings"), QJsonArray::fromStringList(mWarnings));
         out.insert(QStringLiteral("assertions"), mAssertions);
         out.insert(QStringLiteral("all_assertions_passed"), allPass);
         out.insert(QStringLiteral("elapsed_ms"), static_cast<double>(mTimer.nsecsElapsed()) / 1e6);
@@ -1279,6 +1435,208 @@ private:
     QJsonObject mResults;
     QStringList mResultOrder;
     QJsonArray mAssertions;
+    QJsonObject mResultUnits; // unit of every list result: the list itself holds plain numbers
+    QJsonObject mInputUnits;
+    QStringList mWarnings;
+    QHash<QString, Value> mConstants;
+    std::uintptr_t mStackBase = 0;
+
+    void warn(const QString &text)
+    {
+        if (!mWarnings.contains(text)) mWarnings.append(text);
+    }
+
+    static QString listUnit(const Value &v)
+    {
+        QString unit;
+        return v.kind == Value::Kind::List && v.uniformListUnit(&unit) ? unit : QString();
+    }
+
+    void recordInput(const QString &name, const Value &v)
+    {
+        mInputs.insert(name, v.toJson(v.kind == Value::Kind::Number && (v.dims != kDimNone || v.hasCustomUnit)));
+        const QString unit = listUnit(v);
+        if (unit.isEmpty()) mInputUnits.remove(name);
+        else mInputUnits.insert(name, unit);
+    }
+
+    void recordResult(const QString &name, const Value &v)
+    {
+        if (!mResults.contains(name)) mResultOrder.append(name);
+        mResults.insert(name, v.toJson(true));
+        const QString unit = listUnit(v);
+        if (unit.isEmpty()) mResultUnits.remove(name);
+        else mResultUnits.insert(name, unit);
+    }
+
+    void checkStack(int line) const
+    {
+        constexpr std::uintptr_t kMaxStackBytes = 512 * 1024;
+        const char marker = 0;
+        const std::uintptr_t here = reinterpret_cast<std::uintptr_t>(&marker);
+        if ((here > mStackBase ? here - mStackBase : mStackBase - here) > kMaxStackBytes)
+            throw SolverError(line, QStringLiteral("Слишком глубокая вложенность вычислений. Упростите рекурсию или выражение."));
+    }
+
+    // NaN and infinity never leave an operation: they would reach the report as an empty value.
+    static const Value &finite(const Value &v, int line)
+    {
+        if (v.kind == Value::Kind::Number && !std::isfinite(v.num))
+            throw SolverError(line, QStringLiteral("Результат не является конечным числом (переполнение или аргумент вне области определения)."));
+        if (v.kind == Value::Kind::List)
+            for (const Value &el : v.list) finite(el, line);
+        return v;
+    }
+
+    static int elementCount(const Value &v, int limit)
+    {
+        int count = 0;
+        for (const Value &el : v.list) {
+            count += 1 + (el.kind == Value::Kind::List ? elementCount(el, limit - count) : 0);
+            if (count > limit) break;
+        }
+        return count;
+    }
+
+    // Nested copies (a = [a, a]) and repeated concatenation grow exponentially within few steps.
+    void checkSize(const Value &v, int line) const
+    {
+        if ((v.kind == Value::Kind::List && elementCount(v, mLimits.maxMemoryItems) > mLimits.maxMemoryItems)
+            || (v.kind == Value::Kind::String && v.str.size() > 1000000))
+            throw SolverError(line, QStringLiteral("Превышен лимит памяти песочницы (%1 элементов).").arg(mLimits.maxMemoryItems));
+    }
+
+    static int wholeNumber(const Value &v, const QString &what, int line)
+    {
+        const double rounded = std::round(v.num);
+        if (v.kind != Value::Kind::Number || v.dims != kDimNone || std::abs(v.num - rounded) > 1e-9 || std::abs(rounded) > 1e9)
+            throw SolverError(line, QStringLiteral("%1: требуется целое число%2.")
+                                        .arg(what, v.kind == Value::Kind::Number ? QStringLiteral(", получено %1").arg(v.num) : QString()));
+        return static_cast<int>(rounded);
+    }
+
+    static int listIndex(const Value &index, size_t size, int line)
+    {
+        const int i = wholeNumber(index, QStringLiteral("Индекс массива"), line);
+        if (i < 0 || i >= static_cast<int>(size))
+            throw SolverError(line, QStringLiteral("Индекс %1 вне диапазона [0..%2].").arg(i).arg(static_cast<int>(size) - 1));
+        return i;
+    }
+
+    // ---- units of a result ----
+    static bool isCelsius(const Value &v)
+    {
+        const QString unit = v.displayUnit.trimmed();
+        return v.kind == Value::Kind::Number && v.hasCustomUnit && (unit == QLatin1String("degC") || unit == QStringLiteral("°C"));
+    }
+    static bool isKelvin(const Value &v) { return v.kind == Value::Kind::Number && v.hasCustomUnit && v.displayUnit.trimmed() == QLatin1String("K"); }
+
+    static void refuseMixedTemperatures(const Value &l, const Value &r, int line)
+    {
+        if ((isCelsius(l) && isKelvin(r)) || (isKelvin(l) && isCelsius(r)))
+            throw SolverError(line, QStringLiteral("Смешаны температуры в °C и K. Приведите их к одной шкале: kelvin(20_degC) = 293.15 K, celsius(293.15_K) = 20 °C."));
+    }
+
+    static Value withUnitOf(Value v, const Value &source)
+    {
+        if (source.hasCustomUnit && source.dims == v.dims && !source.displayUnit.isEmpty()) {
+            v.displayUnit = source.displayUnit;
+            v.hasCustomUnit = true;
+        }
+        return v;
+    }
+
+    // Common unit of several numbers, or the SI unit when they differ.
+    static Value withCommonUnit(Value v, const std::vector<Value> &elems)
+    {
+        for (const Value &el : elems)
+            if (el.hasCustomUnit != elems[0].hasCustomUnit || el.displayUnit != elems[0].displayUnit) return v;
+        return withUnitOf(std::move(v), elems[0]);
+    }
+
+    static double unitFactor(const Value &v)
+    {
+        UnitDef def;
+        return v.hasCustomUnit && parseUnitExpression(v.displayUnit, &def, nullptr) ? def.factor : 0.0;
+    }
+
+    static bool valuesEqual(const Value &l, const Value &r, int line)
+    {
+        if (l.kind == Value::Kind::Number && r.kind == Value::Kind::Number) {
+            if (l.dims != r.dims) {
+                throw SolverError(line, QStringLiteral("Несовместимые физические размерности в сравнении: [%1] vs [%2].")
+                                        .arg(formatDimSignature(l.dims), formatDimSignature(r.dims)));
+            }
+            refuseMixedTemperatures(l, r, line);
+            // The absolute floor follows the unit in use: 1 mm4 is 1e-12 m4 and is not zero.
+            const double floor = l.dims == kDimNone ? 1.0 : std::max(unitFactor(l), unitFactor(r));
+            return std::abs(l.num - r.num) <= 1e-12 * std::max({floor, std::abs(l.num), std::abs(r.num)});
+        }
+        if ((l.kind == Value::Kind::Number && r.kind == Value::Kind::String) || (l.kind == Value::Kind::String && r.kind == Value::Kind::Number))
+            throw SolverError(line, QStringLiteral("Сравнение числа со строкой '%1'.").arg(l.kind == Value::Kind::String ? l.str : r.str));
+        if (l.kind != r.kind) return false;
+        switch (l.kind) {
+        case Value::Kind::String: return l.str == r.str;
+        case Value::Kind::Bool: return l.boolean == r.boolean;
+        case Value::Kind::Func: return l.func == r.func;
+        case Value::Kind::List:
+            if (l.list.size() != r.list.size()) return false;
+            for (size_t i = 0; i < l.list.size(); ++i)
+                if (!valuesEqual(l.list[i], r.list[i], line)) return false;
+            return true;
+        default: return true;
+        }
+    }
+
+    // ---- dimensions of matrix operations ----
+    // A plain 0 in a matrix fits any dimension.
+    static bool anyDimension(const Value &v) { return v.num == 0.0 && v.dims == kDimNone; }
+
+    static DimVec productSumDims(const std::vector<std::pair<const Value *, const Value *>> &terms, const char *fn, int line)
+    {
+        bool known = false;
+        DimVec dims = kDimNone;
+        for (const auto &term : terms) {
+            if (anyDimension(*term.first) || anyDimension(*term.second)) continue;
+            const DimVec d = addDims(term.first->dims, term.second->dims);
+            if (known && d != dims)
+                throw SolverError(line, QStringLiteral("%1: складываются величины разной размерности [%2] и [%3].")
+                                        .arg(QLatin1String(fn), formatDimSignature(dims), formatDimSignature(d)));
+            dims = d;
+            known = true;
+        }
+        return dims;
+    }
+
+    // Finds row and column dimensions with dims(A[i][j]) = row[i] - col[j]. `row` may hold known values (right-hand side).
+    // A block without a known row dimension starts from "dimensionless" when `anchorFree` is set.
+    static void factorDimensions(const Value &A, std::vector<DimVec> &row, std::vector<bool> &rowKnown,
+                                 std::vector<DimVec> &col, std::vector<bool> &colKnown, bool anchorFree, const char *fn, int line)
+    {
+        const size_t rows = A.list.size();
+        const size_t cols = A.list[0].list.size();
+        for (;;) {
+            bool changed = true;
+            while (changed) {
+                changed = false;
+                for (size_t i = 0; i < rows; ++i) {
+                    for (size_t j = 0; j < cols; ++j) {
+                        const Value &a = A.list[i].list[j];
+                        if (anyDimension(a)) continue;
+                        if (rowKnown[i] && !colKnown[j]) { col[j] = subDims(row[i], a.dims); colKnown[j] = changed = true; }
+                        else if (colKnown[j] && !rowKnown[i]) { row[i] = addDims(col[j], a.dims); rowKnown[i] = changed = true; }
+                        else if (rowKnown[i] && colKnown[j] && subDims(row[i], col[j]) != a.dims)
+                            throw SolverError(line, QStringLiteral("%1: размерность элемента [%2][%3] ([%4]) не согласована с остальными элементами строки и столбца.")
+                                                    .arg(QLatin1String(fn)).arg(i).arg(j).arg(formatDimSignature(a.dims)));
+                    }
+                }
+            }
+            if (!anchorFree) return;
+            const auto it = std::find(rowKnown.begin(), rowKnown.end(), false);
+            if (it == rowKnown.end()) return;
+            *it = true;
+        }
+    }
 
     void tick(int line)
     {
@@ -1298,28 +1656,55 @@ private:
         }
     }
 
-    Value jsonToValue(const QJsonValue &jv)
+    Value jsonToValue(const QJsonValue &jv, const QString &name)
     {
         if (jv.isDouble()) return Value::makeNumber(jv.toDouble());
         if (jv.isBool()) return Value::makeBool(jv.toBool());
-        if (jv.isString()) return Value::makeString(jv.toString());
+        if (jv.isString()) return textInput(jv.toString(), name);
         if (jv.isArray()) {
             std::vector<Value> items;
-            for (const auto &el : jv.toArray()) items.push_back(jsonToValue(el));
+            for (const auto &el : jv.toArray()) items.push_back(jsonToValue(el, name));
             return Value::makeList(std::move(items));
         }
         if (jv.isObject()) {
             const QJsonObject o = jv.toObject();
-            if (o.contains(QStringLiteral("value")) && o.contains(QStringLiteral("unit"))) {
-                UnitDef ud;
-                QString err;
-                const QString uStr = o.value(QStringLiteral("unit")).toString();
-                if (!parseUnitExpression(uStr, &ud, &err))
-                    throw SolverError(0, err);
-                return Value::makeNumber(o.value(QStringLiteral("value")).toDouble() * ud.factor, ud.dims, uStr, !uStr.isEmpty());
+            const AiCalcInput::ParsedNumber number = AiCalcInput::parseNumber(o.value(QStringLiteral("value")));
+            if (number.status != AiCalcInput::ParsedNumber::Ok)
+                throw SolverError(0, QStringLiteral("Вход '%1': не удалось прочитать число в поле value.").arg(name));
+            const QJsonValue unit = o.value(QStringLiteral("unit"));
+            if (!unit.isUndefined() && !unit.isNull() && !unit.isString())
+                throw SolverError(0, QStringLiteral("Вход '%1': поле unit должно быть строкой.").arg(name));
+            QString unitText = unit.toString().trimmed();
+            if (unitText.isEmpty()) unitText = number.suffix;
+            UnitDef ud;
+            QString err;
+            if (!parseUnitExpression(unitText, &ud, &err))
+                throw SolverError(0, QStringLiteral("Вход '%1': %2").arg(name, err));
+            double value = number.value;
+            if (!number.suffix.isEmpty() && number.suffix != unitText) {
+                UnitDef own;
+                if (!parseUnitExpression(number.suffix, &own, &err) || own.dims != ud.dims)
+                    throw SolverError(0, QStringLiteral("Вход '%1': единица '%2' в значении противоречит полю unit '%3'.").arg(name, number.suffix, unitText));
+                value *= own.factor / ud.factor;
             }
+            return Value::makeNumber(value * ud.factor, ud.dims, unitText, !unitText.isEmpty());
         }
         return Value::makeNull();
+    }
+
+    // A text that is a number ("12,5", "12.5 kN") is used as a number: added as text, "12,5" + 1 would give "12,51".
+    Value textInput(const QString &text, const QString &name)
+    {
+        const AiCalcInput::ParsedNumber number = AiCalcInput::parseNumberText(text);
+        if (number.status == AiCalcInput::ParsedNumber::Ambiguous)
+            throw SolverError(0, QStringLiteral("Вход '%1': значение '%2' неоднозначно (десятичная запятая или разделитель тысяч).").arg(name, text));
+        UnitDef ud;
+        if (number.status != AiCalcInput::ParsedNumber::Ok || !parseUnitExpression(number.suffix, &ud, nullptr))
+            return Value::makeString(text);
+        const Value v = Value::makeNumber(number.value * ud.factor, ud.dims, number.suffix, !number.suffix.isEmpty());
+        warn(QStringLiteral("Вход '%1': текст '%2' прочитан как число %3%4.")
+                 .arg(name, text, QString::number(v.displayValue(), 'g', 10), v.unitLabel().isEmpty() ? QString() : QLatin1Char(' ') + v.unitLabel()));
+        return v;
     }
 
     static std::vector<std::vector<double>> toMatrix(const Value &v, int maxDim, int line)
@@ -1380,6 +1765,49 @@ private:
         return Value::makeList(std::move(rows));
     }
 
+    // Elimination with partial pivoting on row-scaled equations. Returns false when a pivot is lost in rounding,
+    // that is, smaller than pivotTolerance relative to its own column. Power-of-two scales keep exact input exact.
+    static bool eliminate(std::vector<std::vector<double>> &A, std::vector<double> *b, double pivotTolerance, double *determinant)
+    {
+        const int n = static_cast<int>(A.size());
+        double det = 1.0;
+        std::vector<double> columnMax(n, 0.0);
+        for (int r = 0; r < n; ++r) {
+            double rowMax = 0.0;
+            for (double x : A[r]) rowMax = std::max(rowMax, std::abs(x));
+            if (rowMax == 0.0) return false;
+            int exponent = 0;
+            std::frexp(rowMax, &exponent);
+            for (int c = 0; c < n; ++c) {
+                A[r][c] = std::ldexp(A[r][c], -exponent);
+                columnMax[c] = std::max(columnMax[c], std::abs(A[r][c]));
+            }
+            if (b) (*b)[r] = std::ldexp((*b)[r], -exponent);
+            det = std::ldexp(det, exponent);
+        }
+        for (int col = 0; col < n; ++col) {
+            int pivot = col;
+            for (int r = col + 1; r < n; ++r)
+                if (std::abs(A[r][col]) > std::abs(A[pivot][col])) pivot = r;
+            if (!(std::abs(A[pivot][col]) > pivotTolerance * columnMax[col])) return false;
+            if (pivot != col) {
+                std::swap(A[pivot], A[col]);
+                if (b) std::swap((*b)[pivot], (*b)[col]);
+                det = -det;
+            }
+            det *= A[col][col];
+            for (int r = col + 1; r < n; ++r) {
+                const double factor = A[r][col] / A[col][col];
+                if (factor == 0.0) continue;
+                A[r][col] = 0.0;
+                for (int c = col + 1; c < n; ++c) A[r][c] -= factor * A[col][c];
+                if (b) (*b)[r] -= factor * (*b)[col];
+            }
+        }
+        if (determinant) *determinant = det;
+        return true;
+    }
+
     static std::vector<double> solveLinearGaussian(std::vector<std::vector<double>> A,
                                                    std::vector<double> b,
                                                    int line)
@@ -1389,28 +1817,9 @@ private:
             throw SolverError(line, QStringLiteral("solve_linear: матрица A должна быть квадратной (%1x%2).").arg(n).arg(n > 0 ? int(A[0].size()) : 0));
         if (static_cast<int>(b.size()) != n)
             throw SolverError(line, QStringLiteral("solve_linear: размер вектора b (%1) не совпадает с A (%2).").arg(b.size()).arg(n));
-
-        for (int col = 0; col < n; ++col) {
-            int pivot = col;
-            double maxAbs = std::abs(A[col][col]);
-            for (int r = col + 1; r < n; ++r) {
-                double val = std::abs(A[r][col]);
-                if (val > maxAbs) { maxAbs = val; pivot = r; }
-            }
-            if (maxAbs < 1e-14 || !std::isfinite(maxAbs))
-                throw SolverError(line, QStringLiteral("solve_linear: матрица вырождена (определитель ≈ 0)."));
-            if (pivot != col) {
-                std::swap(A[pivot], A[col]);
-                std::swap(b[pivot], b[col]);
-            }
-            const double diag = A[col][col];
-            for (int r = col + 1; r < n; ++r) {
-                const double factor = A[r][col] / diag;
-                A[r][col] = 0.0;
-                for (int c = col + 1; c < n; ++c) A[r][c] -= factor * A[col][c];
-                b[r] -= factor * b[col];
-            }
-        }
+        if (!eliminate(A, &b, 1e-13, nullptr))
+            throw SolverError(line, QStringLiteral("solve_linear: матрица вырождена или неотличима от вырожденной (определитель ≈ 0). "
+                                                   "Для расчёта конструкции это механизм: проверьте опорные закрепления."));
         std::vector<double> x(n, 0.0);
         for (int r = n - 1; r >= 0; --r) {
             double s = b[r];
@@ -1425,22 +1834,8 @@ private:
         const int n = static_cast<int>(A.size());
         if (n == 0 || static_cast<int>(A[0].size()) != n)
             throw SolverError(line, QStringLiteral("det: матрица должна быть квадратной."));
-        double det = 1.0;
-        for (int col = 0; col < n; ++col) {
-            int pivot = col;
-            double maxAbs = std::abs(A[col][col]);
-            for (int r = col + 1; r < n; ++r) {
-                if (std::abs(A[r][col]) > maxAbs) { maxAbs = std::abs(A[r][col]); pivot = r; }
-            }
-            if (maxAbs < 1e-15) return 0.0;
-            if (pivot != col) { std::swap(A[pivot], A[col]); det = -det; }
-            det *= A[col][col];
-            for (int r = col + 1; r < n; ++r) {
-                double f = A[r][col] / A[col][col];
-                for (int c = col + 1; c < n; ++c) A[r][c] -= f * A[col][c];
-            }
-        }
-        return det;
+        double det = 0.0;
+        return eliminate(A, nullptr, 1e-15, &det) ? det : 0.0;
     }
 
     double callScalarFn(const Value &fnVal, double x, int line)
@@ -1468,45 +1863,51 @@ private:
         throw SolverError(line, QStringLiteral("solve_root: первый аргумент должен быть функцией fn(x)=>... или строкой."));
     }
 
+    // Brent's method on an interval where the function changes sign. The root is located to a relative tolerance.
     double solveRootBrent(const Value &fnVal, double a, double b, double tol, int maxIter, int line)
     {
         double fa = callScalarFn(fnVal, a, line);
         double fb = callScalarFn(fnVal, b, line);
-        if (!std::isfinite(fa) || !std::isfinite(fb))
-            throw SolverError(line, QStringLiteral("solve_root: функция вернула NaN/Inf на границах интервала."));
-        if (std::abs(fa) <= tol) return a;
-        if (std::abs(fb) <= tol) return b;
+        if (fa == 0.0) return a;
+        if (fb == 0.0) return b;
 
-        if (fa * fb > 0.0) {
-            // Fallback: damped secant from midpoint
-            double x0 = a;
-            double x1 = b;
-            double f0 = fa;
-            double f1 = fb;
-            if (std::abs(x1 - x0) < 1e-12) { x1 = x0 + (std::abs(x0) > 1.0 ? 1e-4 * std::abs(x0) : 1e-4); f1 = callScalarFn(fnVal, x1, line); }
-            for (int iter = 0; iter < maxIter; ++iter) {
-                tick(line);
-                if (std::abs(f1) <= tol) return x1;
-                const double denom = f1 - f0;
-                if (std::abs(denom) < 1e-18) break;
-                double x2 = x1 - f1 * (x1 - x0) / denom;
-                if (!std::isfinite(x2)) break;
-                double f2 = callScalarFn(fnVal, x2, line);
-                x0 = x1; f0 = f1; x1 = x2; f1 = f2;
+        const double left = std::min(a, b);
+        const double right = std::max(a, b);
+        const double width = right - left;
+        const double relativeTol = std::max(tol, 4.0 * std::numeric_limits<double>::epsilon());
+        const auto xTolerance = [&](double x) { return relativeTol * std::abs(x) + 1e-15 * width; };
+        const auto opposite = [](double u, double v) { return (u < 0.0) != (v < 0.0); };
+
+        if (!opposite(fa, fb)) {
+            // The root may lie on the end of the interval and be missed by rounding only.
+            for (const double end : {a, b}) {
+                const double step = std::max(xTolerance(end), 1e-12 * width);
+                try {
+                    const double outside = callScalarFn(fnVal, end == left ? end - step : end + step, line);
+                    if (outside == 0.0 || opposite(outside, end == a ? fa : fb)) return end;
+                } catch (const SolverError &) {
+                    // The function is undefined outside the interval: no root there.
+                }
             }
-            if (std::abs(f1) <= std::max(tol * 100.0, 1e-7)) return x1;
-            throw SolverError(line, QStringLiteral("solve_root: не удалось найти корень (значения на концах [%1, %2] имеют одинаковый знак).").arg(a).arg(b));
+            throw SolverError(line, QStringLiteral("solve_root: на интервале [%1, %2] функция не меняет знак (f = %3 и %4). "
+                                                   "Корня нет, либо их чётное число: задайте интервал вокруг одного корня.").arg(a).arg(b).arg(fa).arg(fb));
         }
 
-        // Brent's method (bracketed)
+        const double endValue = std::max(std::abs(fa), std::abs(fb));
         if (std::abs(fa) < std::abs(fb)) { std::swap(a, b); std::swap(fa, fb); }
         double c = a, fc = fa;
         bool mflag = true;
         double d = 0.0;
         for (int iter = 0; iter < maxIter; ++iter) {
             tick(line);
-            if (std::abs(fb) <= tol || std::abs(b - a) <= tol * (1.0 + std::abs(b)))
+            if (fb == 0.0) return b;
+            if (std::abs(b - a) <= xTolerance(b)) {
+                // At a root the value shrinks together with the interval; at a pole or a jump it does not.
+                const double expected = endValue * std::min(1.0, 1e-6 + 100.0 * relativeTol * (1.0 + std::abs(b) / width));
+                if (std::abs(fb) > expected)
+                    throw SolverError(line, QStringLiteral("solve_root: около x = %1 функция меняет знак скачком (разрыв или полюс, f = %2), корня там нет.").arg(b, 0, 'g', 10).arg(fb));
                 return b;
+            }
             double s = 0.0;
             if (fa != fc && fb != fc) {
                 s = a * fb * fc / ((fa - fb) * (fa - fc))
@@ -1518,11 +1919,12 @@ private:
             const double low = (3.0 * a + b) * 0.25;
             const double minB = std::min(low, b);
             const double maxB = std::max(low, b);
+            const double eps = xTolerance(b);
             const bool cond1 = !(s > minB && s < maxB);
             const bool cond2 = mflag && std::abs(s - b) >= std::abs(b - c) * 0.5;
             const bool cond3 = !mflag && std::abs(s - b) >= std::abs(c - d) * 0.5;
-            const bool cond4 = mflag && std::abs(b - c) < tol;
-            const bool cond5 = !mflag && std::abs(c - d) < tol;
+            const bool cond4 = mflag && std::abs(b - c) < eps;
+            const bool cond5 = !mflag && std::abs(c - d) < eps;
             if (cond1 || cond2 || cond3 || cond4 || cond5) {
                 s = 0.5 * (a + b);
                 mflag = true;
@@ -1531,12 +1933,11 @@ private:
             }
             const double fs = callScalarFn(fnVal, s, line);
             d = c; c = b; fc = fb;
-            if (fa * fs < 0.0) { b = s; fb = fs; }
+            if (opposite(fa, fs)) { b = s; fb = fs; }
             else { a = s; fa = fs; }
             if (std::abs(fa) < std::abs(fb)) { std::swap(a, b); std::swap(fa, fb); }
         }
-        if (std::abs(fb) <= std::max(tol * 100.0, 1e-6)) return b;
-        throw SolverError(line, QStringLiteral("solve_root: превышено число итераций (%1).").arg(maxIter));
+        throw SolverError(line, QStringLiteral("solve_root: точность не достигнута за %1 итераций.").arg(maxIter));
     }
 
     Value invokeFunction(const std::shared_ptr<FunctionObj> &fn, const std::vector<Value> &args, int line)
@@ -1588,32 +1989,31 @@ private:
                 }
                 if (a->isDecl) env->define(a->name, finalVal);
                 else env->assign(a->name, finalVal);
+                checkSize(finite(finalVal, a->line), a->line);
                 trackMemory(finalVal.kind == Value::Kind::List ? int(finalVal.list.size()) : 1, a->line);
                 return finalVal;
             }
+            // Evaluate both indices first: an index expression may itself change the array.
+            const Value i1v = evalExpr(a->index1, env);
+            const Value i2v = a->index2 ? evalExpr(a->index2, env) : Value::makeNull();
             Value *target = env->find(a->name);
             if (!target || target->kind != Value::Kind::List)
                 throw SolverError(a->line, QStringLiteral("Переменная '%1' не является массивом.").arg(a->name));
-            const Value i1v = evalExpr(a->index1, env);
-            if (i1v.kind != Value::Kind::Number) throw SolverError(a->line, QStringLiteral("Индекс должен быть числом."));
-            const int i1 = static_cast<int>(std::llround(i1v.num));
-            if (i1 < 0 || i1 >= static_cast<int>(target->list.size()))
-                throw SolverError(a->line, QStringLiteral("Индекс %1 вне диапазона [0..%2].").arg(i1).arg(target->list.size() - 1));
-            Value *slot = &target->list[i1];
+            Value *slot = &target->list[listIndex(i1v, target->list.size(), a->line)];
             if (a->index2) {
                 if (slot->kind != Value::Kind::List) throw SolverError(a->line, QStringLiteral("Второй индекс применён не к массиву."));
-                const Value i2v = evalExpr(a->index2, env);
-                const int i2 = static_cast<int>(std::llround(i2v.num));
-                if (i2 < 0 || i2 >= static_cast<int>(slot->list.size()))
-                    throw SolverError(a->line, QStringLiteral("Индекс %1 вне диапазона [0..%2].").arg(i2).arg(slot->list.size() - 1));
-                slot = &slot->list[i2];
+                slot = &slot->list[listIndex(i2v, slot->list.size(), a->line)];
             }
             if (a->op == TokKind::Assign) *slot = rhs;
             else {
                 TokKind binOp = a->op == TokKind::PlusEq ? TokKind::Plus
                                 : a->op == TokKind::MinusEq ? TokKind::Minus
                                 : a->op == TokKind::StarEq ? TokKind::Star : TokKind::Slash;
-                *slot = evalBinary(binOp, *slot, rhs, a->line);
+                *slot = finite(evalBinary(binOp, *slot, rhs, a->line), a->line);
+            }
+            if (rhs.kind == Value::Kind::List) {
+                trackMemory(elementCount(rhs, mLimits.maxMemoryItems), a->line);
+                checkSize(*target, a->line);
             }
             return *slot;
         }
@@ -1683,19 +2083,8 @@ private:
         if (op == TokKind::Or) return Value::makeBool(l.isTruthy() || r.isTruthy());
 
         if (op == TokKind::Eq || op == TokKind::Ne) {
-            if (l.kind == Value::Kind::Number && r.kind == Value::Kind::Number) {
-                if (l.dims != r.dims) {
-                    throw SolverError(line, QStringLiteral("Несовместимые физические размерности в сравнении: [%1] vs [%2].")
-                                            .arg(formatDimSignature(l.dims), formatDimSignature(r.dims)));
-                }
-                const bool eq = std::abs(l.num - r.num) <= 1e-12 * std::max({1.0, std::abs(l.num), std::abs(r.num)});
-                return Value::makeBool(op == TokKind::Eq ? eq : !eq);
-            }
-            if (l.kind == Value::Kind::String && r.kind == Value::Kind::String)
-                return Value::makeBool(op == TokKind::Eq ? l.str == r.str : l.str != r.str);
-            if (l.kind == Value::Kind::Bool && r.kind == Value::Kind::Bool)
-                return Value::makeBool(op == TokKind::Eq ? l.boolean == r.boolean : l.boolean != r.boolean);
-            return Value::makeBool(op == TokKind::Eq ? (l.kind == r.kind) : (l.kind != r.kind));
+            const bool eq = valuesEqual(l, r, line);
+            return Value::makeBool(op == TokKind::Eq ? eq : !eq);
         }
 
         if (op == TokKind::Plus && (l.kind == Value::Kind::String || r.kind == Value::Kind::String)) {
@@ -1703,9 +2092,12 @@ private:
                 if (v.kind == Value::Kind::String) return v.str;
                 if (v.kind == Value::Kind::Number) return QString::number(v.displayValue(), 'g', 10) + (v.unitLabel().isEmpty() ? QString() : QLatin1Char(' ') + v.unitLabel());
                 if (v.kind == Value::Kind::Bool) return v.boolean ? QStringLiteral("true") : QStringLiteral("false");
+                if (v.kind == Value::Kind::List) return listText(v.toJson(), listUnit(v));
                 return QStringLiteral("null");
             };
-            return Value::makeString(toStr(l) + toStr(r));
+            const Value joined = Value::makeString(toStr(l) + toStr(r));
+            checkSize(joined, line);
+            return joined;
         }
 
         // Matrix/vector multiplication `A * B` or `A * v`
@@ -1720,7 +2112,15 @@ private:
                     for (size_t k = 0; k < B.size(); ++k)
                         for (size_t j = 0; j < B[0].size(); ++j)
                             C[i][j] += A[i][k] * B[k][j];
-                return fromMatrix(C);
+                Value product = fromMatrix(C);
+                for (size_t i = 0; i < A.size(); ++i) {
+                    for (size_t j = 0; j < B[0].size(); ++j) {
+                        std::vector<std::pair<const Value *, const Value *>> terms;
+                        for (size_t k = 0; k < B.size(); ++k) terms.emplace_back(&l.list[i].list[k], &r.list[k].list[j]);
+                        product.list[i].list[j].dims = productSumDims(terms, "matmul", line);
+                    }
+                }
+                return product;
             }
             const auto v = toVector(r, mLimits.maxMatrixDim, line);
             if (A[0].size() != v.size())
@@ -1729,7 +2129,13 @@ private:
             for (size_t i = 0; i < A.size(); ++i)
                 for (size_t j = 0; j < v.size(); ++j)
                     out[i] += A[i][j] * v[j];
-            return fromVector(out);
+            Value product = fromVector(out);
+            for (size_t i = 0; i < A.size(); ++i) {
+                std::vector<std::pair<const Value *, const Value *>> terms;
+                for (size_t j = 0; j < v.size(); ++j) terms.emplace_back(&l.list[i].list[j], &r.list[j]);
+                product.list[i].dims = productSumDims(terms, "matmul", line);
+            }
+            return product;
         }
 
         if (l.kind != Value::Kind::Number || r.kind != Value::Kind::Number) {
@@ -1743,12 +2149,21 @@ private:
                 throw SolverError(line, QStringLiteral("Ошибка размерности СИ на строке %1: нельзя складывать/вычитать [%2] и [%3].")
                                         .arg(line).arg(formatDimSignature(l.dims), formatDimSignature(r.dims)));
             }
-            return Value::makeNumber(op == TokKind::Plus ? (l.num + r.num) : (l.num - r.num), l.dims);
-        case TokKind::Star:
-            return Value::makeNumber(l.num * r.num, addDims(l.dims, r.dims));
-        case TokKind::Slash:
+            return addOrSubtract(op, l, r, line);
+        case TokKind::Star: {
+            const Value product = Value::makeNumber(l.num * r.num, addDims(l.dims, r.dims));
+            if (r.dims == kDimNone && l.dims != kDimNone) return withUnitOf(product, l);
+            if (l.dims == kDimNone && r.dims != kDimNone) return withUnitOf(product, r);
+            if (isCelsius(l) || isCelsius(r)) warnCelsiusFactor();
+            return product;
+        }
+        case TokKind::Slash: {
             if (std::abs(r.num) == 0.0) throw SolverError(line, QStringLiteral("Деление на ноль."));
-            return Value::makeNumber(l.num / r.num, subDims(l.dims, r.dims));
+            const Value quotient = Value::makeNumber(l.num / r.num, subDims(l.dims, r.dims));
+            if (r.dims == kDimNone && l.dims != kDimNone) return withUnitOf(quotient, l);
+            if (isCelsius(l) || isCelsius(r)) warnCelsiusFactor();
+            return quotient;
+        }
         case TokKind::Percent:
             if (l.dims != kDimNone || r.dims != kDimNone)
                 throw SolverError(line, QStringLiteral("Операция '%' требует безразмерные числа."));
@@ -1757,6 +2172,7 @@ private:
         case TokKind::Caret: {
             if (r.dims != kDimNone)
                 throw SolverError(line, QStringLiteral("Показатель степени должен быть безразмерным."));
+            if (isCelsius(l)) warnCelsiusFactor();
             if (l.dims != kDimNone) {
                 const double rounded = std::round(r.num);
                 if (std::abs(r.num - rounded) > 1e-9 || std::abs(rounded) > 12)
@@ -1774,6 +2190,7 @@ private:
                 throw SolverError(line, QStringLiteral("Несовместимые размерности СИ в сравнении: [%1] vs [%2].")
                                         .arg(formatDimSignature(l.dims), formatDimSignature(r.dims)));
             }
+            refuseMixedTemperatures(l, r, line);
             if (op == TokKind::Lt) return Value::makeBool(l.num < r.num);
             if (op == TokKind::Le) return Value::makeBool(l.num <= r.num);
             if (op == TokKind::Gt) return Value::makeBool(l.num > r.num);
@@ -1781,6 +2198,27 @@ private:
         default:
             throw SolverError(line, QStringLiteral("Неподдерживаемая бинарная операция."));
         }
+    }
+
+    // The result keeps the unit of the operands. Celsius readings: t + dT and t - dT stay in °C, t1 - t2 is in kelvins.
+    static Value addOrSubtract(TokKind op, const Value &l, const Value &r, int line)
+    {
+        const bool plus = op == TokKind::Plus;
+        const Value sum = Value::makeNumber(plus ? l.num + r.num : l.num - r.num, l.dims);
+        if (l.dims == kDimNone) return l.displayUnit == r.displayUnit ? withUnitOf(sum, l) : sum;
+        if (isCelsius(l) && isCelsius(r) && !plus) return Value::makeNumber(sum.num, sum.dims, QStringLiteral("K"), true);
+        if (isCelsius(l)) return withUnitOf(sum, l);
+        if (isCelsius(r)) {
+            if (!plus && isKelvin(l)) refuseMixedTemperatures(l, r, line);
+            return plus ? withUnitOf(sum, r) : sum;
+        }
+        return withUnitOf(sum, l.hasCustomUnit ? l : r);
+    }
+
+    void warnCelsiusFactor()
+    {
+        warn(QStringLiteral("Температура в °C использована в произведении или частном как разность температур. "
+                            "Если нужна абсолютная температура (уравнение состояния, излучение), используйте kelvin(t)."));
     }
 
     Value convertToUnit(const Value &v, const QString &unitStr, int line)
@@ -1795,7 +2233,11 @@ private:
             throw SolverError(line, QStringLiteral("Несовместимая конвертация единицы: [%1] -> '%2' ([%3]).")
                                     .arg(formatDimSignature(v.dims), unitStr, formatDimSignature(def.dims)));
         }
-        return Value::makeNumber(v.num, v.dims, unitStr.trimmed(), true);
+        const Value converted = Value::makeNumber(v.num, v.dims, unitStr.trimmed(), true);
+        if (v.dims == DimVec{0, 0, 0, 0, 1, 0} && isCelsius(v) != isCelsius(converted))
+            throw SolverError(line, QStringLiteral("Перевод между °C и K неоднозначен: разность температур не меняется, а показание сдвигается на 273.15. "
+                                                   "Используйте kelvin(20_degC) = 293.15 K или celsius(293.15_K) = 20 °C; разность выводите в K."));
+        return converted;
     }
 
     Value evalBuiltin(const QString &name, const std::vector<Value> &args, int line)
@@ -1827,7 +2269,18 @@ private:
             needN(1);
             return Value::makeString(args[0].unitLabel());
         }
-        if (name == QLatin1String("abs")) { needN(1); const auto &x = needNum(0); return Value::makeNumber(std::abs(x.num), x.dims); }
+        if (name == QLatin1String("abs")) { needN(1); const auto &x = needNum(0); return withUnitOf(Value::makeNumber(std::abs(x.num), x.dims), x); }
+        if (name == QLatin1String("kelvin")) {
+            needN(1);
+            if (!isCelsius(needNum(0))) throw SolverError(line, QStringLiteral("kelvin(t): ожидается температура в °C, например kelvin(20_degC)."));
+            return Value::makeNumber(args[0].num + 273.15, args[0].dims, QStringLiteral("K"), true);
+        }
+        if (name == QLatin1String("celsius")) {
+            needN(1);
+            if (needNum(0).dims != DimVec{0, 0, 0, 0, 1, 0} || isCelsius(args[0]))
+                throw SolverError(line, QStringLiteral("celsius(T): ожидается абсолютная температура в K, например celsius(293.15_K)."));
+            return Value::makeNumber(args[0].num - 273.15, args[0].dims, QStringLiteral("degC"), true);
+        }
         if (name == QLatin1String("sqrt")) {
             needN(1);
             const auto &x = needNum(0);
@@ -1853,7 +2306,16 @@ private:
         }
         if (name == QLatin1String("pow")) { needN(2); return evalBinary(TokKind::Caret, needNum(0), needNum(1, true), line); }
         if (name == QLatin1String("exp")) { needN(1); return Value::makeNumber(std::exp(needNum(0, true).num)); }
-        if (name == QLatin1String("ln") || name == QLatin1String("log")) {
+        if (name == QLatin1String("log")) {
+            if (args.size() != 2)
+                throw SolverError(line, QStringLiteral("log(x) неоднозначен (десятичный или натуральный). Используйте ln(x), log10(x) или log(x, основание)."));
+            const double v = needNum(0, true).num;
+            const double base = needNum(1, true).num;
+            if (v <= 0.0 || base <= 0.0 || base == 1.0)
+                throw SolverError(line, QStringLiteral("log: аргумент и основание должны быть > 0, основание не равно 1."));
+            return Value::makeNumber(std::log(v) / std::log(base));
+        }
+        if (name == QLatin1String("ln")) {
             needN(1);
             const double v = needNum(0, true).num;
             if (v <= 0.0) throw SolverError(line, QStringLiteral("ln: аргумент должен быть > 0."));
@@ -1872,14 +2334,28 @@ private:
         if (name == QLatin1String("acos")) { needN(1); return Value::makeNumber(std::acos(needNum(0, true).num)); }
         if (name == QLatin1String("atan")) { needN(1); return Value::makeNumber(std::atan(needNum(0, true).num)); }
         if (name == QLatin1String("atan2")) { needN(2); return Value::makeNumber(std::atan2(needNum(0, true).num, needNum(1, true).num)); }
-        if (name == QLatin1String("floor")) { needN(1); const auto &x = needNum(0); return Value::makeNumber(std::floor(x.num), x.dims); }
-        if (name == QLatin1String("ceil")) { needN(1); const auto &x = needNum(0); return Value::makeNumber(std::ceil(x.num), x.dims); }
-        if (name == QLatin1String("round")) {
-            if (args.empty() || args.size() > 2) throw SolverError(line, QStringLiteral("round: ожидает 1 или 2 аргумента."));
-            const auto &x = needNum(0);
-            int dec = args.size() == 2 ? static_cast<int>(std::llround(needNum(1, true).num)) : 0;
-            const double p = std::pow(10.0, qBound(0, dec, 12));
-            return Value::makeNumber(std::round(x.num * p) / p, x.dims);
+        if (name == QLatin1String("floor") || name == QLatin1String("ceil") || name == QLatin1String("round")) {
+            const bool isRound = name == QLatin1String("round");
+            Value x = needNum(0);
+            size_t used = 1;
+            int decimals = 0;
+            if (isRound && args.size() > used && args[used].kind == Value::Kind::Number)
+                decimals = wholeNumber(args[used++], QStringLiteral("round: число знаков"), line);
+            if (args.size() > used && args[used].kind == Value::Kind::String) x = convertToUnit(x, args[used++].str, line);
+            if (args.size() != used || std::abs(decimals) > 12)
+                throw SolverError(line, isRound ? QStringLiteral("round(x [, знаков от -12 до 12] [, единица]): неверные аргументы.")
+                                                : QStringLiteral("%1(x [, единица]): неверные аргументы.").arg(name));
+            if (x.dims != kDimNone && !x.hasCustomUnit)
+                throw SolverError(line, QStringLiteral("%1: не указано, в какой единице округлять величину [%2]. Например %1(x, \"mm\").")
+                                        .arg(name, formatDimSignature(x.dims)));
+            const double factor = x.hasCustomUnit ? unitFactor(x) : 1.0;
+            const double p = std::pow(10.0, decimals);
+            const double shown = x.num / factor * p;
+            // 0.3 m / 0.1 m is 2.9999999999999996: rounding noise must not cost a whole unit.
+            const double nearest = std::round(shown);
+            const bool whole = std::abs(shown - nearest) <= 1e-12 * std::max(1.0, std::abs(shown));
+            const double rounded = isRound || whole ? nearest : name == QLatin1String("ceil") ? std::ceil(shown) : std::floor(shown);
+            return withUnitOf(Value::makeNumber(rounded / p * factor, x.dims), x);
         }
         if (name == QLatin1String("clamp")) {
             needN(3);
@@ -1888,7 +2364,10 @@ private:
             const auto &hi = needNum(2);
             if (x.dims != lo.dims || x.dims != hi.dims)
                 throw SolverError(line, QStringLiteral("clamp: размерности аргументов не совпадают."));
-            return Value::makeNumber(std::clamp(x.num, lo.num, hi.num), x.dims);
+            refuseMixedTemperatures(x, lo, line);
+            refuseMixedTemperatures(x, hi, line);
+            if (lo.num > hi.num) throw SolverError(line, QStringLiteral("clamp: нижняя граница больше верхней."));
+            return withUnitOf(Value::makeNumber(std::clamp(x.num, lo.num, hi.num), x.dims), x);
         }
         if (name == QLatin1String("sum") || name == QLatin1String("mean") || name == QLatin1String("avg") ||
             name == QLatin1String("min") || name == QLatin1String("max")) {
@@ -1902,22 +2381,23 @@ private:
                 if (el.dims != elems[0].dims)
                     throw SolverError(line, QStringLiteral("'%1': несовместимые размерности [%2] и [%3].")
                                             .arg(name, formatDimSignature(elems[0].dims), formatDimSignature(el.dims)));
+                refuseMixedTemperatures(elems[0], el, line);
             }
             const DimVec d = elems[0].dims;
             if (name == QLatin1String("min")) {
                 double m = elems[0].num;
                 for (size_t i = 1; i < elems.size(); ++i) m = std::min(m, elems[i].num);
-                return Value::makeNumber(m, d);
+                return withCommonUnit(Value::makeNumber(m, d), elems);
             }
             if (name == QLatin1String("max")) {
                 double m = elems[0].num;
                 for (size_t i = 1; i < elems.size(); ++i) m = std::max(m, elems[i].num);
-                return Value::makeNumber(m, d);
+                return withCommonUnit(Value::makeNumber(m, d), elems);
             }
             double s = 0.0;
             for (const auto &el : elems) s += el.num;
             if (name == QLatin1String("mean") || name == QLatin1String("avg")) s /= double(elems.size());
-            return Value::makeNumber(s, d);
+            return withCommonUnit(Value::makeNumber(s, d), elems);
         }
         if (name == QLatin1String("len")) {
             needN(1);
@@ -1927,14 +2407,14 @@ private:
         }
         if (name == QLatin1String("zeros")) {
             if (args.size() == 1) {
-                int n = static_cast<int>(std::llround(needNum(0, true).num));
+                int n = wholeNumber(needNum(0, true), name, line);
                 if (n < 0 || n > mLimits.maxMatrixDim) throw SolverError(line, QStringLiteral("zeros: недопустимый размер."));
                 trackMemory(n, line);
                 return fromVector(std::vector<double>(n, 0.0));
             }
             if (args.size() == 2) {
-                int r = static_cast<int>(std::llround(needNum(0, true).num));
-                int c = static_cast<int>(std::llround(needNum(1, true).num));
+                int r = wholeNumber(needNum(0, true), name, line);
+                int c = wholeNumber(needNum(1, true), name, line);
                 if (r < 0 || c < 0 || r > mLimits.maxMatrixDim || c > mLimits.maxMatrixDim)
                     throw SolverError(line, QStringLiteral("zeros: недопустимый размер матрицы."));
                 trackMemory(r * c, line);
@@ -1944,7 +2424,7 @@ private:
         }
         if (name == QLatin1String("eye")) {
             needN(1);
-            int n = static_cast<int>(std::llround(needNum(0, true).num));
+            int n = wholeNumber(needNum(0, true), name, line);
             if (n <= 0 || n > mLimits.maxMatrixDim) throw SolverError(line, QStringLiteral("eye: недопустимый размер."));
             trackMemory(n * n, line);
             std::vector<std::vector<double>> m(n, std::vector<double>(n, 0.0));
@@ -1953,13 +2433,15 @@ private:
         }
         if (name == QLatin1String("transpose")) {
             needN(1);
-            const auto A = toMatrix(args[0], mLimits.maxMatrixDim, line);
-            const size_t r = A.size(), c = A[0].size();
-            std::vector<std::vector<double>> T(c, std::vector<double>(r, 0.0));
-            for (size_t i = 0; i < r; ++i)
-                for (size_t j = 0; j < c; ++j)
-                    T[j][i] = A[i][j];
-            return fromMatrix(T);
+            toMatrix(args[0], mLimits.maxMatrixDim, line); // checks the shape
+            const size_t r = args[0].list.size(), c = args[0].list[0].list.size();
+            std::vector<Value> rows;
+            for (size_t j = 0; j < c; ++j) {
+                std::vector<Value> row;
+                for (size_t i = 0; i < r; ++i) row.push_back(args[0].list[i].list[j]);
+                rows.push_back(Value::makeList(std::move(row)));
+            }
+            return Value::makeList(std::move(rows));
         }
         if (name == QLatin1String("matmul")) {
             needN(2);
@@ -1971,26 +2453,58 @@ private:
             const auto v = toVector(args[1], mLimits.maxMatrixDim, line);
             if (u.size() != v.size()) throw SolverError(line, QStringLiteral("dot: векторы разной длины."));
             double s = 0.0;
-            for (size_t i = 0; i < u.size(); ++i) s += u[i] * v[i];
-            return Value::makeNumber(s);
+            std::vector<std::pair<const Value *, const Value *>> terms;
+            for (size_t i = 0; i < u.size(); ++i) {
+                s += u[i] * v[i];
+                terms.emplace_back(&args[0].list[i], &args[1].list[i]);
+            }
+            return Value::makeNumber(s, productSumDims(terms, "dot", line));
         }
         if (name == QLatin1String("norm")) {
             needN(1);
             const auto u = toVector(args[0], mLimits.maxMatrixDim, line);
             double s = 0.0;
-            for (double x : u) s += x * x;
-            return Value::makeNumber(std::sqrt(s));
+            for (double x : u) s = std::hypot(s, x);
+            DimVec dims = kDimNone;
+            bool known = false;
+            for (const Value &el : args[0].list) {
+                if (anyDimension(el)) continue;
+                if (known && el.dims != dims)
+                    throw SolverError(line, QStringLiteral("norm: элементы имеют разную размерность [%1] и [%2].").arg(formatDimSignature(dims), formatDimSignature(el.dims)));
+                dims = el.dims;
+                known = true;
+            }
+            return withCommonUnit(Value::makeNumber(s, dims), args[0].list);
         }
         if (name == QLatin1String("det")) {
             needN(1);
-            return Value::makeNumber(determinantGaussian(toMatrix(args[0], mLimits.maxMatrixDim, line), line));
+            const double det = determinantGaussian(toMatrix(args[0], mLimits.maxMatrixDim, line), line);
+            const size_t n = args[0].list.size();
+            std::vector<DimVec> row(n, kDimNone), col(n, kDimNone);
+            std::vector<bool> rowKnown(n, false), colKnown(n, false);
+            factorDimensions(args[0], row, rowKnown, col, colKnown, true, "det", line);
+            DimVec dims = kDimNone;
+            for (size_t i = 0; i < n; ++i) dims = addDims(dims, subDims(row[i], col[i]));
+            return Value::makeNumber(det, dims);
         }
         if (name == QLatin1String("solve_linear")) {
             needN(2);
-            return fromVector(solveLinearGaussian(
+            Value x = fromVector(solveLinearGaussian(
                 toMatrix(args[0], mLimits.maxMatrixDim, line),
                 toVector(args[1], mLimits.maxMatrixDim, line),
                 line));
+            const size_t n = args[0].list.size();
+            std::vector<DimVec> row(n, kDimNone), col(n, kDimNone);
+            std::vector<bool> rowKnown(n, false), colKnown(n, false);
+            for (size_t i = 0; i < n; ++i) {
+                if (anyDimension(args[1].list[i])) continue;
+                row[i] = args[1].list[i].dims;
+                rowKnown[i] = true;
+            }
+            factorDimensions(args[0], row, rowKnown, col, colKnown, false, "solve_linear", line);
+            // A[i][j] * x[j] = b[i], so x[j] has the column dimension; an unknown one belongs to a block with zero load, x = 0.
+            for (size_t j = 0; j < n; ++j) x.list[j].dims = col[j];
+            return x;
         }
         if (name == QLatin1String("solve_root")) {
             if (args.size() < 3 || args.size() > 5)
@@ -1998,22 +2512,25 @@ private:
             const double a = needNum(1, true).num;
             const double b = needNum(2, true).num;
             const double tol = args.size() >= 4 ? std::max(1e-15, needNum(3, true).num) : 1e-10;
-            const int maxIter = args.size() >= 5 ? qBound(5, int(std::llround(needNum(4, true).num)), 500) : 100;
+            const int maxIter = args.size() >= 5 ? qBound(5, wholeNumber(needNum(4, true), QStringLiteral("solve_root: max_iter"), line), 500) : 100;
             return Value::makeNumber(solveRootBrent(args[0], a, b, tol, maxIter, line));
         }
         if (name == QLatin1String("input")) {
             needN(2);
             if (args[0].kind != Value::Kind::String) throw SolverError(line, QStringLiteral("input(name, val): имя должно быть строкой."));
-            mInputs.insert(args[0].str, args[1].toJson(args[1].kind == Value::Kind::Number && args[1].dims != kDimNone));
+            recordInput(args[0].str, args[1]);
             return args[1];
         }
         if (name == QLatin1String("step")) {
             needN(2);
             if (args[0].kind != Value::Kind::String) throw SolverError(line, QStringLiteral("step(label, val): описание должно быть строкой."));
-            mSteps.append(QJsonObject{
+            QJsonObject entry{
                 {QStringLiteral("label"), args[0].str},
                 {QStringLiteral("value"), args[1].toJson(args[1].kind == Value::Kind::Number)}
-            });
+            };
+            const QString unit = listUnit(args[1]);
+            if (!unit.isEmpty()) entry.insert(QStringLiteral("unit"), unit);
+            mSteps.append(entry);
             return args[1];
         }
         if (name == QLatin1String("output")) {
@@ -2025,11 +2542,12 @@ private:
             if (args.size() == 3) {
                 if (args[2].kind != Value::Kind::String)
                     throw SolverError(line, QStringLiteral("output: единица должна быть строкой."));
-                v = convertToUnit(v, args[2].str, line);
+                if (v.kind == Value::Kind::List)
+                    for (Value &el : v.list) el = convertToUnit(el, args[2].str, line);
+                else
+                    v = convertToUnit(v, args[2].str, line);
             }
-            const QString k = args[0].str;
-            if (!mResults.contains(k)) mResultOrder.append(k);
-            mResults.insert(k, v.toJson(true));
+            recordResult(args[0].str, v);
             return v;
         }
         if (name == QLatin1String("assert")) {
@@ -2049,16 +2567,34 @@ private:
         throw SolverError(line, QStringLiteral("Неизвестная функция '%1'.").arg(name));
     }
 
+    // Left-associative chains (a + b + c ...) are evaluated in a loop, so their length does not use the stack.
+    Value evalChain(const std::shared_ptr<BinaryExpr> &last, const std::shared_ptr<Env> &env)
+    {
+        std::vector<std::shared_ptr<BinaryExpr>> chain{last};
+        while (auto inner = std::dynamic_pointer_cast<BinaryExpr>(chain.back()->lhs)) chain.push_back(inner);
+        Value acc = evalExpr(chain.back()->lhs, env);
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            const BinaryExpr &bin = **it;
+            tick(bin.line);
+            if (bin.op == TokKind::And) acc = Value::makeBool(acc.isTruthy() && evalExpr(bin.rhs, env).isTruthy());
+            else if (bin.op == TokKind::Or) acc = Value::makeBool(acc.isTruthy() || evalExpr(bin.rhs, env).isTruthy());
+            else acc = finite(evalBinary(bin.op, acc, evalExpr(bin.rhs, env), bin.line), bin.line);
+        }
+        return acc;
+    }
+
     Value evalExpr(const std::shared_ptr<Expr> &expr, const std::shared_ptr<Env> &env)
     {
         tick(expr->line);
+        checkStack(expr->line);
+        if (auto bin = std::dynamic_pointer_cast<BinaryExpr>(expr)) return evalChain(bin, env);
         if (auto l = std::dynamic_pointer_cast<LiteralExpr>(expr)) return l->val;
         if (auto u = std::dynamic_pointer_cast<UnitNumberExpr>(expr)) {
             UnitDef def;
             QString err;
             if (!parseUnitExpression(u->unitSuffix, &def, &err))
                 throw SolverError(u->line, err);
-            return Value::makeNumber(u->raw * def.factor, def.dims, u->unitSuffix, true);
+            return finite(Value::makeNumber(u->raw * def.factor, def.dims, u->unitSuffix, true), u->line);
         }
         if (auto v = std::dynamic_pointer_cast<VarExpr>(expr)) {
             if (Value *found = env->find(v->name)) return *found;
@@ -2069,7 +2605,9 @@ private:
             vals.reserve(list->items.size());
             for (const auto &it : list->items) vals.push_back(evalExpr(it, env));
             trackMemory(int(vals.size()), list->line);
-            return Value::makeList(std::move(vals));
+            const Value made = Value::makeList(std::move(vals));
+            checkSize(made, list->line);
+            return made;
         }
         if (auto lam = std::dynamic_pointer_cast<LambdaExpr>(expr)) {
             auto obj = std::make_shared<FunctionObj>();
@@ -2085,26 +2623,12 @@ private:
             if (rhs.kind != Value::Kind::Number) throw SolverError(un->line, QStringLiteral("Унарный знак применим только к числу."));
             return Value::makeNumber(un->op == TokKind::Minus ? -rhs.num : rhs.num, rhs.dims, rhs.displayUnit, rhs.hasCustomUnit);
         }
-        if (auto bin = std::dynamic_pointer_cast<BinaryExpr>(expr)) {
-            if (bin->op == TokKind::And) {
-                const Value lv = evalExpr(bin->lhs, env);
-                return lv.isTruthy() ? Value::makeBool(evalExpr(bin->rhs, env).isTruthy()) : Value::makeBool(false);
-            }
-            if (bin->op == TokKind::Or) {
-                const Value lv = evalExpr(bin->lhs, env);
-                return lv.isTruthy() ? Value::makeBool(true) : Value::makeBool(evalExpr(bin->rhs, env).isTruthy());
-            }
-            return evalBinary(bin->op, evalExpr(bin->lhs, env), evalExpr(bin->rhs, env), bin->line);
-        }
         if (auto idx = std::dynamic_pointer_cast<IndexExpr>(expr)) {
             const Value tgt = evalExpr(idx->target, env);
             const Value iVal = evalExpr(idx->index, env);
             if (tgt.kind != Value::Kind::List || iVal.kind != Value::Kind::Number)
                 throw SolverError(idx->line, QStringLiteral("Индексирование применимо только к массиву с числовым индексом."));
-            const int i = static_cast<int>(std::llround(iVal.num));
-            if (i < 0 || i >= static_cast<int>(tgt.list.size()))
-                throw SolverError(idx->line, QStringLiteral("Индекс %1 вне диапазона [0..%2].").arg(i).arg(tgt.list.size() - 1));
-            return tgt.list[i];
+            return tgt.list[listIndex(iVal, tgt.list.size(), idx->line)];
         }
         if (auto mc = std::dynamic_pointer_cast<MethodCallExpr>(expr)) {
             const Value tgt = evalExpr(mc->target, env);
@@ -2117,7 +2641,7 @@ private:
                     Value *slot = env->find(varTarget->name);
                     if (slot && slot->kind == Value::Kind::List) {
                         slot->list.push_back(args[0]);
-                        trackMemory(1, mc->line);
+                        trackMemory(1 + elementCount(args[0], mLimits.maxMemoryItems), mc->line);
                         return Value::makeNumber(double(slot->list.size()));
                     }
                 }
@@ -2139,14 +2663,14 @@ private:
                     if (!slot || slot->kind != Value::Kind::List)
                         throw SolverError(call->line, QStringLiteral("push: '%1' не является массивом.").arg(arrVar->name));
                     slot->list.push_back(args[1]);
-                    trackMemory(1, call->line);
+                    trackMemory(1 + elementCount(args[1], mLimits.maxMemoryItems), call->line);
                     return Value::makeNumber(double(slot->list.size()));
                 }
                 if (Value *found = env->find(varCallee->name)) {
                     if (found->kind == Value::Kind::Func && found->func)
                         return invokeFunction(found->func, args, call->line);
                 }
-                return evalBuiltin(varCallee->name, args, call->line);
+                return finite(evalBuiltin(varCallee->name, args, call->line), call->line);
             }
             const Value fnVal = evalExpr(call->callee, env);
             if (fnVal.kind == Value::Kind::Func && fnVal.func)
@@ -2156,6 +2680,17 @@ private:
         return Value::makeNull();
     }
 
+    static QString listText(const QJsonValue &v, const QString &unit)
+    {
+        const QString text = QString::fromUtf8(QJsonDocument(v.toArray()).toJson(QJsonDocument::Compact));
+        return unit.isEmpty() ? text : text + QLatin1Char(' ') + unit;
+    }
+
+    static QString plainText(const QJsonValue &v, const QString &unit)
+    {
+        return v.isArray() ? listText(v, unit) : v.toVariant().toString();
+    }
+
     QString buildMarkdown(bool allAssertionsPassed) const
     {
         QStringList lines;
@@ -2163,7 +2698,8 @@ private:
         if (!mInputs.isEmpty()) {
             lines << QStringLiteral("\n**Исходные данные:**");
             for (auto it = mInputs.constBegin(); it != mInputs.constEnd(); ++it) {
-                lines << QStringLiteral("- `%1` = %2").arg(it.key(), QString::fromUtf8(QJsonDocument(QJsonObject{{QStringLiteral("v"), it.value()}}).toJson(QJsonDocument::Compact)));
+                lines << QStringLiteral("- `%1` = %2").arg(it.key(), QString::fromUtf8(QJsonDocument(QJsonObject{{QStringLiteral("v"), it.value()}}).toJson(QJsonDocument::Compact)))
+                         + (mInputUnits.contains(it.key()) ? QLatin1Char(' ') + mInputUnits.value(it.key()).toString() : QString());
             }
         }
         if (!mSteps.isEmpty()) {
@@ -2180,7 +2716,7 @@ private:
                              .arg(vo.value(QStringLiteral("value")).toDouble(), 0, 'g', 8)
                              .arg(unit.isEmpty() ? QString() : QLatin1Char(' ') + unit);
                 } else {
-                    lines << QStringLiteral("- %1: `%2`").arg(lbl, vv.toVariant().toString());
+                    lines << QStringLiteral("- %1: `%2`").arg(lbl, plainText(vv, so.value(QStringLiteral("unit")).toString()));
                 }
             }
         }
@@ -2198,7 +2734,7 @@ private:
                              .arg(ro.value(QStringLiteral("unit")).toString().isEmpty() ? QStringLiteral("—") : ro.value(QStringLiteral("unit")).toString())
                              .arg(ro.value(QStringLiteral("si_value")).toDouble(), 0, 'g', 8);
                 } else {
-                    lines << QStringLiteral("| `%1` | `%2` | — | — |").arg(k, rv.toVariant().toString());
+                    lines << QStringLiteral("| `%1` | `%2` | — | — |").arg(k, plainText(rv, mResultUnits.value(k).toString()));
                 }
             }
         }
@@ -2209,6 +2745,10 @@ private:
                 lines << QStringLiteral("- [%1] %2").arg(ao.value(QStringLiteral("passed")).toBool() ? QStringLiteral("x") : QStringLiteral(" "),
                                                            ao.value(QStringLiteral("label")).toString());
             }
+        }
+        if (!mWarnings.isEmpty()) {
+            lines << QStringLiteral("\n**Предупреждения:**");
+            for (const QString &w : mWarnings) lines << QStringLiteral("- ") + w;
         }
         return lines.join(QLatin1Char('\n'));
     }
@@ -2263,7 +2803,11 @@ QJsonObject AiEngineeringSolver::execute(const QJsonObject &args)
     if (args.contains(QStringLiteral("max_steps")))
         limits.maxSteps = qBound(qint64(100), static_cast<qint64>(args.value(QStringLiteral("max_steps")).toDouble(200000.0)), qint64(500000));
 
-    const QJsonObject inputs = args.value(QStringLiteral("inputs")).toObject();
+    const QJsonValue inputsValue = args.value(QStringLiteral("inputs"));
+    if (!inputsValue.isUndefined() && !inputsValue.isNull() && !inputsValue.isObject())
+        return QJsonObject{{QStringLiteral("ok"), false},
+                           {QStringLiteral("error"), QStringLiteral("Параметр 'inputs' должен быть объектом {имя: значение}.")}};
+    const QJsonObject inputs = inputsValue.toObject();
     const QJsonObject rep = evaluateScript(script, inputs, limits);
     if (rep.value(QStringLiteral("ok")).toBool()) {
         return QJsonObject{

@@ -45,7 +45,8 @@ struct AICORE_EXPORT AiIfcBuildResult
     int systemCount = 0;
     int flowSegmentCount = 0;
     int flowTerminalCount = 0;
-    QStringList warnings; // отступления от исходных данных, о которых нужно сказать пользователю
+    QStringList warnings;    // что не выгружено или выгружено иначе, чем в модели
+    QStringList assumptions; // что принято условно, потому что в модели этого нет
 
     QJsonObject toJson() const;
 };
@@ -53,9 +54,10 @@ struct AICORE_EXPORT AiIfcBuildResult
 /// Pure-C++20 ISO 10303-21 STEP / OpenBIM IFC4 & IFC2X3 generator from validated AiBuildingIr.
 /// Emits complete spatial hierarchy (IfcProject -> IfcSite -> IfcBuilding -> IfcBuildingStorey),
 /// explicit SI millimeter units, 3D IfcExtrudedAreaSolid representations, opening voids + fills,
-/// PropertySets with LoadBearing/IsExternal/FireRating, material and mark, Qto_*BaseQuantities net of
-/// openings, IfcFlowSegment / IfcFlowTerminal runs grouped into IfcSystem, KSI classification,
-/// and UTF-16BE \X2\...\X0\ Cyrillic text encoding.
+/// PropertySets, material and mark, Qto_*BaseQuantities net of openings, IfcFlowSegment / IfcFlowTerminal runs
+/// grouped into IfcSystem, and UTF-16BE \X2\...\X0\ Cyrillic text encoding.
+/// Only what the model says is written: fire ratings, classification codes and the like are never made up.
+/// GlobalIds depend on the project code and the ids of the objects, so they survive edits of the model.
 class AICORE_EXPORT AiIfcBuilder
 {
 public:

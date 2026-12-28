@@ -1,4 +1,5 @@
 #include "AiSchedulerManager.h"
+#include "AiFileBoundaryPolicy.h"
 #include "AiPrivacyShield.h"
 #include "AiToolAccessPolicy.h"
 #include "AiHostBridge.h"
@@ -126,17 +127,14 @@ bool AiSchedulerManager::load()
     mTasks.clear();
     mRunningTaskIds.clear();
 
-    QFile f(mStoragePath);
-    if (!f.exists()) {
+    mLoadError.clear();
+    QJsonDocument doc;
+    if (!AiFileBoundaryPolicy::readStateJson(mStoragePath, doc, &mLoadError, &mKeepStoredFile)) {
+        qWarning("%s", qPrintable(mLoadError));
+        return false;
+    }
+    if (doc.isNull()) {
         return true;
-    }
-    if (!f.open(QIODevice::ReadOnly)) {
-        return false;
-    }
-    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
-    f.close();
-    if (!doc.isObject()) {
-        return false;
     }
 
     const QJsonArray arr = doc.object().value(QStringLiteral("schedules")).toArray();
@@ -159,8 +157,18 @@ bool AiSchedulerManager::load()
     return true;
 }
 
+bool AiSchedulerManager::savedTasksAvailable()
+{
+    if (!mKeepStoredFile) return true;
+    load();
+    if (mKeepStoredFile) return false;
+    emit schedulesChanged();
+    return true;
+}
+
 bool AiSchedulerManager::save() const
 {
+    if (mKeepStoredFile) return false;
     const QFileInfo fi(mStoragePath);
     QDir().mkpath(fi.absolutePath());
 
@@ -182,7 +190,7 @@ bool AiSchedulerManager::save() const
         sf.cancelWriting();
         return false;
     }
-    return sf.commit();
+    return AiFileBoundaryPolicy::commitChecked(sf);
 }
 
 int AiSchedulerManager::activeTaskCount() const
@@ -285,6 +293,10 @@ bool AiSchedulerManager::addTask(AiScheduledTask task, QString *errOut, QString 
 {
     const QDateTime now = QDateTime::currentDateTime();
     if (!validateTask(task, now, errOut)) {
+        return false;
+    }
+    if (!savedTasksAvailable()) {
+        if (errOut) *errOut = QStringLiteral("Задача не добавлена, чтобы не потерять сохранённые. %1").arg(mLoadError);
         return false;
     }
     if (task.id.trimmed().isEmpty() || indexOfTask(task.id) >= 0) {
@@ -458,7 +470,7 @@ int AiSchedulerManager::evaluateAt(const QDateTime &now)
     if (AiPrivacyShield::isLocalPilotProfile()) {
         return 0;
     }
-    if (!now.isValid()) return 0;
+    if (!now.isValid() || !savedTasksAvailable()) return 0;
 
     if (!mLastCheckTime.isValid() || now < mLastCheckTime) {
         mLastCheckTime = now;

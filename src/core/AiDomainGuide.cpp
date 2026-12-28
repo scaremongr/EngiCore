@@ -330,17 +330,17 @@ QString cadUtilitiesSection(bool en, bool compact)
 {
     if (en) {
         return compact
-            ? QStringLiteral("- CAD utilities (`cad_utilities`): `manage_dwg_plot_style` (.ctb/.stb), `package_dwg_etransmit` (ZIP+XRef), `manage_dwg_tables` (PURGE/styles/layouts), `extract_dwg_data` (CSV/JSON), `wblock_export_dwg`, `inspect_dwg` (.lin/.pat), `run_autocad_script` (only when `autocad_console_available == true`).")
+            ? QStringLiteral("- CAD utilities (`cad_utilities`): `manage_dwg_plot_style` (.ctb/.stb), `package_dwg_etransmit` (ZIP+XRef), `manage_dwg_tables` (PURGE/styles/layouts), `extract_dwg_data` (CSV/JSON), `wblock_export_dwg`, `inspect_cad_pattern` (.lin/.pat), `run_autocad_script` (only when `autocad_console_available == true`).")
             : QStringLiteral(
                 "## CAD UTILITIES (`cad_utilities`)\n"
-                "- Native utilities (no AutoCAD needed): `manage_dwg_plot_style` (`.ctb`/`.stb` inspect/export; `plot_style_path` applies in render/export), `package_dwg_etransmit` (recursive XRef/raster ZIP with SHA-256 manifest & `missing_references[]`), `manage_dwg_tables` (multi-pass PURGE, linetype/text_style/dim_style/layout CRUD), `extract_dwg_data` (entity extraction to CSV/JSON with `attr:<TAG>` and `group_by`), `wblock_export_dwg`, `inspect_dwg` (`.lin`/`.pat`).\n"
+                "- Native utilities (no AutoCAD needed): `manage_dwg_plot_style` (`.ctb`/`.stb` inspect/export; `plot_style_path` applies in render/export), `package_dwg_etransmit` (recursive XRef/raster ZIP with SHA-256 manifest & `missing_references[]`), `manage_dwg_tables` (multi-pass PURGE, linetype/text_style/dim_style/layout CRUD), `extract_dwg_data` (entity extraction to CSV/JSON with `attr:<TAG>` and `group_by`), `wblock_export_dwg`, `inspect_cad_pattern` (`.lin`/`.pat`).\n"
                 "- External fallback: `run_autocad_script` runs `.scr`/`.lsp` inline on an isolated DWG copy only when `autocad_console_available == true`; if unavailable, fall back to native tools.");
     }
     return compact
-        ? QStringLiteral("- Утилиты CAD (`cad_utilities`): `manage_dwg_plot_style` (.ctb/.stb), `package_dwg_etransmit` (ZIP+XRef), `manage_dwg_tables` (PURGE/стили/листы), `extract_dwg_data` (CSV/JSON), `wblock_export_dwg`, `inspect_dwg` (.lin/.pat), `run_autocad_script` (только при `autocad_console_available == true`).")
+        ? QStringLiteral("- Утилиты CAD (`cad_utilities`): `manage_dwg_plot_style` (.ctb/.stb), `package_dwg_etransmit` (ZIP+XRef), `manage_dwg_tables` (PURGE/стили/листы), `extract_dwg_data` (CSV/JSON), `wblock_export_dwg`, `inspect_cad_pattern` (.lin/.pat), `run_autocad_script` (только при `autocad_console_available == true`).")
         : QStringLiteral(
             "## УТИЛИТЫ CAD (`cad_utilities`)\n"
-            "- Нативные утилиты (без AutoCAD): `manage_dwg_plot_style` (`.ctb`/`.stb` inspect/export; `plot_style_path` применяется при рендере и экспорте), `package_dwg_etransmit` (ZIP с рекурсивными XRef/растрами, SHA-256 манифестом и `missing_references[]`), `manage_dwg_tables` (многопроходный PURGE, стили linetype/text_style/dim_style и листы layout), `extract_dwg_data` (табличное извлечение в CSV/JSON с `attr:<TAG>` и `group_by`), `wblock_export_dwg`, `inspect_dwg` (`.lin`/`.pat`).\n"
+            "- Нативные утилиты (без AutoCAD): `manage_dwg_plot_style` (`.ctb`/`.stb` inspect/export; `plot_style_path` применяется при рендере и экспорте), `package_dwg_etransmit` (ZIP с рекурсивными XRef/растрами, SHA-256 манифестом и `missing_references[]`), `manage_dwg_tables` (многопроходный PURGE, стили linetype/text_style/dim_style и листы layout), `extract_dwg_data` (табличное извлечение в CSV/JSON с `attr:<TAG>` и `group_by`), `wblock_export_dwg`, `inspect_cad_pattern` (`.lin`/`.pat`).\n"
             "- Внешний резерв: `run_autocad_script` запускает `.scr`/`.lsp` на изолированной копии DWG только при `autocad_console_available == true`; иначе используй нативные инструменты.");
 }
 
@@ -480,19 +480,19 @@ Coordinates are in drawing units (default `mm`). Use `sheet` (e.g. `{format:"A3"
 
 ### 3. 2D Boolean CSG & Parametric Profiles
 - Draw CSG: `cad.union(a, b, opts?)` (`booleanUnion`), `cad.subtract(a, b, opts?)` (`booleanSubtract`), `cad.intersect(a, b, opts?)` (`booleanIntersect`), `cad.xor(a, b, opts?)` (`booleanXor`). `union([p1, p2, ...])` unions an array.
-- Pure polygon ops (return point arrays): `cad.polyUnion`, `cad.polySubtract`, `cad.polyIntersect`, `cad.polyXor`, `cad.polyArea(pts)`, `cad.polyCentroid(pts)`, `cad.pointInPoly(pt, polySet)`, `cad.intersectLines`, `cad.clipLines`.
-- Profile builders: `cad.rectPoly(x, y, w, h, opts?)`, `cad.circlePoly(cx, cy, r, segs?)`, `cad.ellipsePoly(cx, cy, rx, ry, segs?)`, `cad.slotPoly(x1, y1, x2, y2, r, segs?)`, `cad.steelProfilePoly(type, params)`, `cad.steelProfile(type, params, opts?)`.
-- Parametric geometry helpers: `cad.doubleLine(pts, thickness, opts?)`, `cad.windowRow(...)`, `cad.offset(pts, dist)`, `cad.offsetPoints(pts, dist)`, `cad.fillet(p1, p2, p3, r)`, `cad.chamfer(p1, p2, p3, d1, d2?)`, `cad.curveLength`, `cad.curvePoint`, `cad.divideCurve`, `cad.truss(...)`, `cad.slopeTicks`, `cad.stationTicks`.
+- Pure polygon ops: `cad.polyUnion`, `cad.polySubtract`, `cad.polyIntersect`, `cad.polyXor` return `{outers, holes, area}`; `cad.polyArea(pts)`, `cad.polyCentroid(pts)`, `cad.pointInPoly(pt, polySet)`, `cad.intersectLines`, `cad.clipLines`.
+- Profile builders: `cad.rectPoly(x, y, w, h, opts?)`, `cad.circlePoly(cx, cy, r, segs?)`, `cad.ellipsePoly(cx, cy, rx, ry, rotDeg?, segs?)`, `cad.slotPoly(x1, y1, x2, y2, width, segs?)`, `cad.steelProfilePoly(type, cx, cy, h, b, tw?, tf?)`, `cad.steelProfile(type, cx, cy, h, b, tw?, tf?, opts?)`.
+- Parametric geometry helpers: `cad.doubleLine(pts, thickness, opts?)`, `cad.windowRow(...)`, `cad.offset(pts, dist, closed?)`, `cad.offsetPoints(pts, dist, closed?)`, `cad.fillet(pts, r, closed?)`, `cad.chamfer(pts, d, closed?)`, `cad.curveLength`, `cad.curvePoint`, `cad.divideCurve`, `cad.truss(...)`, `cad.slopeTicks`, `cad.stationTicks`.
 
 ### 4. Groups, Symmetry, Transforms & Arrays
 - `cad.beginGroup()`, `cad.endGroup()`, `cad.group(fn)`, `cad.withMirrorX(x0, fn)`, `cad.withMirrorY(y0, fn)`, `cad.withMirror(p1, p2, fn)`
 - `cad.mirrorX(ids, x0)`, `cad.mirrorY(ids, y0)`, `cad.mirror(ids, p1, p2)`, `cad.translate(ids, dx, dy)`, `cad.move(ids, dx, dy)`, `cad.copy(ids, dx, dy)`, `cad.rotate(ids, cx, cy, deg)`, `cad.scaleEnt(ids, cx, cy, s)`
-- `cad.arrayLinear(ids, dx, dy, count)`, `cad.arrayGrid(ids, nx, ny, dx, dy)`, `cad.arrayPolar(ids, cx, cy, count, totalDeg?)`
+- `cad.arrayLinear(ids, count, dx, dy)`, `cad.arrayGrid(ids, cols, rows, dx, dy)`, `cad.arrayPolar(ids, count, cx, cy, totalDeg?)`
 
 ### 5. Blocks, Annotations, Dimensions & Tables
-- `cad.blockDef(name, fn)`, `cad.insert(name, x, y, opts?)`, `cad.symbol(name, x, y, opts?)`, `cad.listBlocks()`, `cad.blockEntities(name)`, `cad.editBlock`, `cad.cloneBlock`, `cad.explode`
-- `cad.text(x, y, str, h?, opts?)`, `cad.mtext(x, y, str, width?, h?, opts?)`, `cad.dim(x1, y1, x2, y2, offset?, opts?)`, `cad.dimAligned`, `cad.dimRadius(cx, cy, r, angleDeg?)`, `cad.dimDiameter(cx, cy, r, angleDeg?)`, `cad.dimChain(pts, offset?)`
-- `cad.leader(pts, text, opts?)`, `cad.levelMark(x, y, elevText)`, `cad.axisBubble(x, y, label)`, `cad.addPaperTable(headers, rows, opts?)`, `cad.bounds()`, `cad.autoDimensions(opts?)`
+- `cad.blockDef(name, fn)`, `cad.insert(name, x, y, {scale?, rotation?, attributes?, layer?})`, `cad.symbol(name, x, y, opts?)`, `cad.listBlocks()`, `cad.blockEntities(name)`, `cad.editBlock`, `cad.cloneBlock`, `cad.explode`
+- `cad.text(x, y, str, h?, opts?)`, `cad.mtext(x, y, str, width?, h?, opts?)`, `cad.dim(x1, y1, x2, y2, offset?, opts?)`, `cad.dimAligned`, `cad.dimRadius(cx, cy, r, angleDeg?)`, `cad.dimDiameter(cx, cy, d, angleDeg?)`, `cad.dimChain(pts, offset?)`
+- `cad.leader(targetX, targetY, landingX, landingY, text)`, `cad.levelMark(x, y, elevText)`, `cad.axisBubble(x, y, label)`, `cad.addPaperTable(title, headers, rows, colWidths?, dock?)`, `cad.bounds()`, `cad.autoDimensions(opts?)`
 
 ### 6. Live-Scene Query & `cad.geom.*`
 - `cad.query(filter?)`, `cad.entityInfo(id)`, `cad.entityBounds(id)`, `cad.remove(ids)`, `cad.setProps(ids, props)`, `cad.listLayers()`, `cad.clearLayer(name)`
@@ -517,9 +517,9 @@ cad.centerline(-92, 0, 92, 0);
 cad.centerline(0, -92, 0, 92);
 cad.circle(0, 0, 58);
 cad.setLayer("DIM");
-cad.dimDiameter(0, 0, 80, 35);
-cad.dimDiameter(0, 0, 28, -35);
-cad.addPaperTable(["Parameter", "Value"], [["OD", "160 mm"], ["Bore", "56 mm"], ["PCD", "116 mm (6x d14)"]]);
+cad.dimDiameter(0, 0, 160, 35);
+cad.dimDiameter(0, 0, 56, -35);
+cad.addPaperTable("Flange data", ["Parameter", "Value"], [["OD", "160 mm"], ["Bore", "56 mm"], ["PCD", "116 mm (6x d14)"]]);
 ```
 
 ### Example 2: Enclosure / Plan Outline with Opening & Dimensions
@@ -530,7 +530,8 @@ cad.layer("DIM", {color: 3, lineweight: 0.18});
 let w = 6000, h = 4000, t = 250;
 cad.setLayer("WALLS");
 let extWall = cad.polySubtract(cad.rectPoly(0, 0, w, h), cad.rectPoly(t, t, w - 2*t, h - 2*t));
-cad.polygon(extWall[0]);
+cad.polygon(extWall.outers[0]);
+cad.polygon(extWall.holes[0]);
 cad.setLayer("HATCH");
 cad.hatchWithHoles(cad.rectPoly(0, 0, w, h), [cad.rectPoly(t, t, w - 2*t, h - 2*t)], "ANSI31", 15, 45);
 cad.setLayer("WALLS");
@@ -561,19 +562,19 @@ const char *kCookbookCadScriptRu = R"COOKBOOK(## Справочник: `cad_scri
 
 ### 3. 2D булевы операции (CSG) и параметрические профили
 - Отрисовка CSG: `cad.union(a, b, opts?)` (`booleanUnion`), `cad.subtract(a, b, opts?)` (`booleanSubtract`), `cad.intersect(a, b, opts?)` (`booleanIntersect`), `cad.xor(a, b, opts?)` (`booleanXor`). `union([p1, p2, ...])` объединяет массив.
-- Чистые полигональные операции: `cad.polyUnion`, `cad.polySubtract`, `cad.polyIntersect`, `cad.polyXor`, `cad.polyArea(pts)`, `cad.polyCentroid(pts)`, `cad.pointInPoly(pt, polySet)`, `cad.intersectLines`, `cad.clipLines`.
-- Конструкторы профилей: `cad.rectPoly(x, y, w, h, opts?)`, `cad.circlePoly(cx, cy, r, segs?)`, `cad.ellipsePoly(cx, cy, rx, ry, segs?)`, `cad.slotPoly(x1, y1, x2, y2, r, segs?)`, `cad.steelProfilePoly(type, params)`, `cad.steelProfile(type, params, opts?)`.
-- Построители: `cad.doubleLine(pts, thickness, opts?)`, `cad.windowRow(...)`, `cad.offset(pts, dist)`, `cad.offsetPoints(pts, dist)`, `cad.fillet(p1, p2, p3, r)`, `cad.chamfer(p1, p2, p3, d1, d2?)`, `cad.curveLength`, `cad.curvePoint`, `cad.divideCurve`, `cad.truss(...)`, `cad.slopeTicks`, `cad.stationTicks`.
+- Чистые полигональные операции: `cad.polyUnion`, `cad.polySubtract`, `cad.polyIntersect`, `cad.polyXor` возвращают `{outers, holes, area}`; `cad.polyArea(pts)`, `cad.polyCentroid(pts)`, `cad.pointInPoly(pt, polySet)`, `cad.intersectLines`, `cad.clipLines`.
+- Конструкторы профилей: `cad.rectPoly(x, y, w, h, opts?)`, `cad.circlePoly(cx, cy, r, segs?)`, `cad.ellipsePoly(cx, cy, rx, ry, rotDeg?, segs?)`, `cad.slotPoly(x1, y1, x2, y2, width, segs?)`, `cad.steelProfilePoly(type, cx, cy, h, b, tw?, tf?)`, `cad.steelProfile(type, cx, cy, h, b, tw?, tf?, opts?)`.
+- Построители: `cad.doubleLine(pts, thickness, opts?)`, `cad.windowRow(...)`, `cad.offset(pts, dist, closed?)`, `cad.offsetPoints(pts, dist, closed?)`, `cad.fillet(pts, r, closed?)`, `cad.chamfer(pts, d, closed?)`, `cad.curveLength`, `cad.curvePoint`, `cad.divideCurve`, `cad.truss(...)`, `cad.slopeTicks`, `cad.stationTicks`.
 
 ### 4. Группы, симметрия, трансформации и массивы
 - `cad.beginGroup()`, `cad.endGroup()`, `cad.group(fn)`, `cad.withMirrorX(x0, fn)`, `cad.withMirrorY(y0, fn)`, `cad.withMirror(p1, p2, fn)`
 - `cad.mirrorX(ids, x0)`, `cad.mirrorY(ids, y0)`, `cad.mirror(ids, p1, p2)`, `cad.translate(ids, dx, dy)`, `cad.move(ids, dx, dy)`, `cad.copy(ids, dx, dy)`, `cad.rotate(ids, cx, cy, deg)`, `cad.scaleEnt(ids, cx, cy, s)`
-- `cad.arrayLinear(ids, dx, dy, count)`, `cad.arrayGrid(ids, nx, ny, dx, dy)`, `cad.arrayPolar(ids, cx, cy, count, totalDeg?)`
+- `cad.arrayLinear(ids, count, dx, dy)`, `cad.arrayGrid(ids, cols, rows, dx, dy)`, `cad.arrayPolar(ids, count, cx, cy, totalDeg?)`
 
 ### 5. Блоки, аннотации, размеры и таблицы
-- `cad.blockDef(name, fn)`, `cad.insert(name, x, y, opts?)`, `cad.symbol(name, x, y, opts?)`, `cad.listBlocks()`, `cad.blockEntities(name)`, `cad.editBlock`, `cad.cloneBlock`, `cad.explode`
-- `cad.text(x, y, str, h?, opts?)`, `cad.mtext(x, y, str, width?, h?, opts?)`, `cad.dim(x1, y1, x2, y2, offset?, opts?)`, `cad.dimAligned`, `cad.dimRadius(cx, cy, r, angleDeg?)`, `cad.dimDiameter(cx, cy, r, angleDeg?)`, `cad.dimChain(pts, offset?)`
-- `cad.leader(pts, text, opts?)`, `cad.levelMark(x, y, elevText)`, `cad.axisBubble(x, y, label)`, `cad.addPaperTable(headers, rows, opts?)`, `cad.bounds()`, `cad.autoDimensions(opts?)`
+- `cad.blockDef(name, fn)`, `cad.insert(name, x, y, {scale?, rotation?, attributes?, layer?})`, `cad.symbol(name, x, y, opts?)`, `cad.listBlocks()`, `cad.blockEntities(name)`, `cad.editBlock`, `cad.cloneBlock`, `cad.explode`
+- `cad.text(x, y, str, h?, opts?)`, `cad.mtext(x, y, str, width?, h?, opts?)`, `cad.dim(x1, y1, x2, y2, offset?, opts?)`, `cad.dimAligned`, `cad.dimRadius(cx, cy, r, angleDeg?)`, `cad.dimDiameter(cx, cy, d, angleDeg?)`, `cad.dimChain(pts, offset?)`
+- `cad.leader(targetX, targetY, landingX, landingY, text)`, `cad.levelMark(x, y, elevText)`, `cad.axisBubble(x, y, label)`, `cad.addPaperTable(title, headers, rows, colWidths?, dock?)`, `cad.bounds()`, `cad.autoDimensions(opts?)`
 
 ### 6. Запросы к сцене и `cad.geom.*`
 - `cad.query(filter?)`, `cad.entityInfo(id)`, `cad.entityBounds(id)`, `cad.remove(ids)`, `cad.setProps(ids, props)`, `cad.listLayers()`, `cad.clearLayer(name)`
@@ -598,9 +599,9 @@ cad.centerline(-92, 0, 92, 0);
 cad.centerline(0, -92, 0, 92);
 cad.circle(0, 0, 58);
 cad.setLayer("DIM");
-cad.dimDiameter(0, 0, 80, 35);
-cad.dimDiameter(0, 0, 28, -35);
-cad.addPaperTable(["Параметр", "Значение"], [["D нар.", "160 мм"], ["Отв.", "56 мм"], ["PCD", "116 мм (6x d14)"]]);
+cad.dimDiameter(0, 0, 160, 35);
+cad.dimDiameter(0, 0, 56, -35);
+cad.addPaperTable("Данные фланца", ["Параметр", "Значение"], [["D нар.", "160 мм"], ["Отв.", "56 мм"], ["PCD", "116 мм (6x d14)"]]);
 ```
 
 ### Пример 2: Контур помещения/кожуха со штриховкой и размерами
@@ -611,7 +612,8 @@ cad.layer("DIM", {color: 3, lineweight: 0.18});
 let w = 6000, h = 4000, t = 250;
 cad.setLayer("WALLS");
 let extWall = cad.polySubtract(cad.rectPoly(0, 0, w, h), cad.rectPoly(t, t, w - 2*t, h - 2*t));
-cad.polygon(extWall[0]);
+cad.polygon(extWall.outers[0]);
+cad.polygon(extWall.holes[0]);
 cad.setLayer("HATCH");
 cad.hatchWithHoles(cad.rectPoly(0, 0, w, h), [cad.rectPoly(t, t, w - 2*t, h - 2*t)], "ANSI31", 15, 45);
 cad.setLayer("WALLS");
@@ -734,6 +736,9 @@ const char *kCookbookOfficeDocsRu = R"COOKBOOK(## Справочник: `office_
 const char *kCookbookEngineeringCalcsEn = R"COOKBOOK(## Cookbook: `engineering_calcs` (Deterministic Calculations, Mass Properties & Standards)
 - **Always compute numerically — never estimate in prose:** call `engineering_calc` with `mode="notebook"` (multi-line scripts, vectors/matrices, `solve_linear(A, b)`, `solve_root(fn(x)=>..., a, b)`, SI dimensional algebra like `12.5_kN * 4200_mm` and `.to("kN*m")`) or `mode="registry"` (built-in engineering formulas) before writing loads, sizing, flow, electrical, or structural numbers into drawings or reports.
 - **3D mass, CoM & inertia (Wave-4):** specify `material` (e.g. `"Steel_45"`, `"Aluminum_6061"`, `"Concrete_B25"`) in `build_cad_3d(mode="build_parametric")` to compute deterministic mass/CoM/inertia via `AiMaterialCatalog` and stamp mass into GOST/ISO title blocks automatically.
+- **Read `warnings`, `limit_violations` and refusals:** a refusal means there is no verified number: fix the named input or tell the user what is missing, never substitute your own estimate. Pass every warning (assumed cos φ, source impedance, density, unread cells or unknown parameters) on to the user.
+- **Electrical profile:** `mode="registry"` and feeder tables on drawings default to 400/230 V (`gost_29322_2014`), `mode="formula"` to 380/220 V (`pue_legacy_380`); set `calc_profile` (or `U_v`) explicitly when the project voltage is known. Give `phase` for single-phase groups, otherwise they are assumed to be spread evenly.
+- **Notebook specifics:** `solve_root` needs an interval whose ends differ in sign; use `ln`, `log10` or `log(x, base)` (one-argument `log` is refused); convert temperatures with `kelvin(t)`/`celsius(T)`; `round/ceil/floor` of a dimensioned value takes a unit, e.g. `ceil(L, "mm")`.
 - **Units discipline (SI):** explicitly verify input units (`mm` vs `m`, `W` vs `kW`, `N` vs `kN`, `Pa` vs `MPa`, `A`, `V`, `deg` vs `rad`) and state output units in tables and reports.
 - **Standards verification:** use `audit_project_consistency` to verify cited standards across project files; when searching externally via `web_search`, send only anonymized standard codes and public equipment specs (strict NDA).
 - **Traceability:** record assumptions, formulas, inputs, and safety factors so Excel formulas (`build_excel_pro`) and Word calculation notes (`build_gost_docx`) match verified tool outputs.)COOKBOOK";
@@ -741,6 +746,9 @@ const char *kCookbookEngineeringCalcsEn = R"COOKBOOK(## Cookbook: `engineering_c
 const char *kCookbookEngineeringCalcsRu = R"COOKBOOK(## Справочник: `engineering_calcs` (детерминированные расчёты, массы и нормы)
 - **Всегда считай инструментом, не в уме:** вызывай `engineering_calc` в режиме `mode="notebook"` (многострочные скрипты, матрицы, `solve_linear(A, b)`, `solve_root(fn(x)=>..., a, b)`, алгебра размерностей СИ вида `12.5_kN * 4200_mm` и `.to("kN*m")`) или `mode="registry"` (встроенный реестр формул) до записи нагрузок, сечений, расходов, электрических или прочностных величин в чертежи и отчёты.
 - **Масса, ЦМ и моменты инерции 3D (Волна 4):** задавай `material` (например `"Steel_45"`, `"Aluminum_6061"`, `"Concrete_B25"`) в `build_cad_3d(mode="build_parametric")` — масса/ЦМ/инерция вычисляются по `AiMaterialCatalog` и автоматически записываются в штамп ГОСТ/ISO.
+- **Читай `warnings`, `limit_violations` и отказы:** отказ означает, что проверенного числа нет: исправь названный вход или скажи пользователю, чего не хватает, не подставляй свою оценку. Все предупреждения (принятый cos φ, сопротивление источника, плотность, непрочитанные ячейки, неизвестные параметры) передавай пользователю.
+- **Профиль напряжения:** `mode="registry"` и таблицы фидеров на чертежах по умолчанию считают при 400/230 В (`gost_29322_2014`), `mode="formula"` — при 380/220 В (`pue_legacy_380`); если напряжение проекта известно, задавай `calc_profile` (или `U_v`) явно. Для однофазных групп указывай `phase`, иначе принимается равномерное распределение по фазам.
+- **Особенности блокнота:** `solve_root` требует интервал, на концах которого знаки функции разные; используй `ln`, `log10` или `log(x, base)` (`log` с одним аргументом отклоняется); температуру переводи через `kelvin(t)`/`celsius(T)`; `round/ceil/floor` размерной величины требует единицу: `ceil(L, "mm")`.
 - **Дисциплина единиц СИ:** явно проверяй входные единицы (`мм` и `м`, `Вт` и `кВт`, `Н` и `кН`, `Па` и `МПа`, `А`, `В`, `град` и `рад`) и указывай единицы измерения в таблицах и пояснениях.
 - **Проверка норм:** используй `audit_project_consistency` для сверки ссылок на стандарты; при внешнем поиске `web_search` передавай только обезличенные шифры норм и серийные марки оборудования (NDA).
 - **Воспроизводимость:** фиксируй допущения, формулы и коэффициенты запаса, чтобы формулы Excel (`build_excel_pro`) и расчётная записка Word (`build_gost_docx`) совпадали с выводом расчёта.)COOKBOOK";

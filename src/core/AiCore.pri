@@ -36,15 +36,21 @@ HEADERS += \
     $$PWD/artifacts/AiDraftTransaction.h \
     $$PWD/artifacts/AiWorkspaceOverlay.h \
     $$PWD/AiLlmClient.h \
+    $$PWD/AiMessageDialect.h \
     $$PWD/contracts/AiContractValidator.h \
     $$PWD/contracts/AiCoreContracts.h \
     $$PWD/documents/AiNativeOfficeRenderer.h \
     $$PWD/documents/AiOoxmlPackage.h \
     $$PWD/documents/AiOfficeConversionAdapter.h \
     $$PWD/documents/AiVolumeReleaseAssembler.h \
+    $$PWD/documents/AiExcelCellText.h \
     $$PWD/documents/AiExcelFormulaEvaluator.h \
+    $$PWD/documents/AiExcelSpecReader.h \
     $$PWD/documents/AiExcelWorkbookModel.h \
     $$PWD/documents/AiPdfDocumentReader.h \
+    $$PWD/documents/AiPdfMerger.h \
+    $$PWD/documents/AiPdfPreflight.h \
+    $$PWD/documents/AiPdfObjects.h \
     $$PWD/documents/AiPdfVectorExtractor.h \
     $$PWD/documents/AiPdfVisualDiffEngine.h \
     $$PWD/documents/AiRasterToCadVectorizer.h \
@@ -54,11 +60,17 @@ HEADERS += \
     $$PWD/documents/AiWordPackageMerger.h \
     $$PWD/documents/AiWordReviewEngine.h \
     $$PWD/documents/AiWordSchemaAndIds.h \
+    $$PWD/documents/AiWordReadableText.h \
+    $$PWD/documents/AiWordTextOps.h \
+    $$PWD/documents/AiWordXmlTools.h \
     $$PWD/documents/AiWordStructureEditor.h \
     $$PWD/documents/AiWordTemplateGenerator.h \
     $$PWD/documents/AiWordVisualPreviewEngine.h \
     $$PWD/engineering/AiBcfIssueExporter.h \
+    $$PWD/engineering/AiCalcInputReader.h \
     $$PWD/engineering/AiCalcRegistry.h \
+    $$PWD/engineering/AiEngineeringTables.h \
+    $$PWD/engineering/AiIso286.h \
     $$PWD/engineering/AiEngineeringSolver.h \
     $$PWD/engineering/AiCrossSourceLinker.h \
     $$PWD/engineering/AiIfc2dSlicer.h \
@@ -66,9 +78,14 @@ HEADERS += \
     $$PWD/engineering/AiIfcBuilder.h \
     $$PWD/engineering/AiIfcGeometryProvider.h \
     $$PWD/engineering/AiIfcModelIndex.h \
+    $$PWD/engineering/AiIfcStepFile.h \
+    $$PWD/engineering/AiIfcShapeReader.h \
+    $$PWD/engineering/AiSolidMesh.h \
+    $$PWD/engineering/AiPlanOutline.h \
     $$PWD/engineering/AiMaterialCatalog.h \
     $$PWD/engineering/AiParametric3dEngine.h \
     $$PWD/engineering/AiStepExchange.h \
+    $$PWD/engineering/AiSolidMeshKernel.h \
     $$PWD/engineering/AiIfcRevisionDiffer.h \
     $$PWD/engineering/AiIncrementalDisciplineRegister.h \
     $$PWD/engineering/AiMepGraphCalcVerifier.h \
@@ -118,6 +135,7 @@ HEADERS += \
     $$PWD/twin/AiBuildingIr.h \
     $$PWD/twin/AiLayout2dEngine.h \
     $$PWD/twin/AiTwinDomainPack.h \
+    $$PWD/twin/AiTwinGeometryChecks.h \
     $$PWD/twin/AiTwinDwgProjector.h \
     $$PWD/twin/AiTwinDwgExtractor.h \
     $$PWD/twin/AiProjectTwinSync.h \
@@ -160,15 +178,20 @@ SOURCES += \
     $$PWD/artifacts/AiDraftTransaction.cpp \
     $$PWD/artifacts/AiWorkspaceOverlay.cpp \
     $$PWD/AiLlmClient.cpp \
+    $$PWD/AiMessageDialect.cpp \
     $$PWD/contracts/AiContractValidator.cpp \
     $$PWD/contracts/AiCoreContracts.cpp \
     $$PWD/documents/AiNativeOfficeRenderer.cpp \
     $$PWD/documents/AiOoxmlPackage.cpp \
     $$PWD/documents/AiOfficeConversionAdapter.cpp \
     $$PWD/documents/AiVolumeReleaseAssembler.cpp \
+    $$PWD/documents/AiExcelCellText.cpp \
     $$PWD/documents/AiExcelFormulaEvaluator.cpp \
+    $$PWD/documents/AiExcelSpecReader.cpp \
     $$PWD/documents/AiExcelWorkbookModel.cpp \
     $$PWD/documents/AiPdfDocumentReader.cpp \
+    $$PWD/documents/AiPdfMerger.cpp \
+    $$PWD/documents/AiPdfPreflight.cpp \
     $$PWD/documents/AiPdfVectorExtractor.cpp \
     $$PWD/documents/AiPdfVisualDiffEngine.cpp \
     $$PWD/documents/AiRasterToCadVectorizer.cpp \
@@ -182,7 +205,9 @@ SOURCES += \
     $$PWD/documents/AiWordTemplateGenerator.cpp \
     $$PWD/documents/AiWordVisualPreviewEngine.cpp \
     $$PWD/engineering/AiBcfIssueExporter.cpp \
+    $$PWD/engineering/AiCalcInputReader.cpp \
     $$PWD/engineering/AiCalcRegistry.cpp \
+    $$PWD/engineering/AiIso286.cpp \
     $$PWD/engineering/AiEngineeringSolver.cpp \
     $$PWD/engineering/AiCrossSourceLinker.cpp \
     $$PWD/engineering/AiIfc2dSlicer.cpp \
@@ -190,9 +215,16 @@ SOURCES += \
     $$PWD/engineering/AiIfcBuilder.cpp \
     $$PWD/engineering/AiIfcGeometryProvider.cpp \
     $$PWD/engineering/AiIfcModelIndex.cpp \
+    $$PWD/engineering/AiIfcStepFile.cpp \
+    $$PWD/engineering/AiIfcShapeReader.cpp \
+    $$PWD/engineering/AiSolidMesh.cpp \
+    $$PWD/engineering/AiPlanOutline.cpp \
+    $$PWD/engineering/AiIfcSchemaTable.cpp \
     $$PWD/engineering/AiMaterialCatalog.cpp \
     $$PWD/engineering/AiParametric3dEngine.cpp \
     $$PWD/engineering/AiStepExchange.cpp \
+    $$PWD/engineering/AiSolidMeshKernel.cpp \
+    $$PWD/engineering/AiStepReader.cpp \
     $$PWD/engineering/AiIfcRevisionDiffer.cpp \
     $$PWD/engineering/AiIncrementalDisciplineRegister.cpp \
     $$PWD/engineering/AiMepGraphCalcVerifier.cpp \
@@ -242,6 +274,7 @@ SOURCES += \
     $$PWD/twin/AiBuildingIr.cpp \
     $$PWD/twin/AiLayout2dEngine.cpp \
     $$PWD/twin/AiTwinDomainPack.cpp \
+    $$PWD/twin/AiTwinGeometryChecks.cpp \
     $$PWD/twin/AiTwinDwgProjector.cpp \
     $$PWD/twin/AiTwinDwgExtractor.cpp \
     $$PWD/twin/AiProjectTwinSync.cpp \

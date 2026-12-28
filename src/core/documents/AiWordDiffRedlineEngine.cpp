@@ -3,798 +3,1406 @@
 
 #include "AiToolCancellation.h"
 #include "AiWordSchemaAndIds.h"
+#include "AiWordTextOps.h"
 
+#include <QCryptographicHash>
 #include <QDateTime>
+#include <QDir>
 #include <QDomDocument>
 #include <QHash>
 #include <QJsonArray>
+#include <QRegularExpression>
 #include <QSet>
+#include <QVector>
 #include <algorithm>
+#include <functional>
+
+using namespace AiWordXml;
+
+// The redline is built inside a copy of the old document. Every difference becomes a tracked revision, so accepting all of them
+// gives the new text and rejecting all of them gives the old one. What cannot be shown as a revision (page settings, styles,
+// added headers) is listed in the report and never counted as identical.
 
 namespace {
 
-QString drLocalTag(const QDomElement &el)
+using Pairs = QList<QPair<int, int>>;
+
+QString digest(const QByteArray &b) { return QString::fromLatin1(QCryptographicHash::hash(b, QCryptographicHash::Sha1).toHex().left(16)); }
+
+bool isRevisionTag(const QString &t)
 {
-    if (el.isNull()) return {};
-    const QString loc = el.localName();
-    if (!loc.isEmpty()) return loc;
-    const QString t = el.tagName();
-    const int c = t.indexOf(QLatin1Char(':'));
-    return c >= 0 ? t.mid(c + 1) : t;
+    static const QSet<QString> k{QStringLiteral("ins"), QStringLiteral("del"), QStringLiteral("moveFrom"), QStringLiteral("moveTo"),
+                                 QStringLiteral("rPrChange"), QStringLiteral("pPrChange"), QStringLiteral("tblPrChange"), QStringLiteral("trPrChange"),
+                                 QStringLiteral("tcPrChange"), QStringLiteral("sectPrChange"), QStringLiteral("tblGridChange"), QStringLiteral("cellIns"),
+                                 QStringLiteral("cellDel"), QStringLiteral("cellMerge")};
+    return k.contains(t);
 }
 
-QString drAttrLocal(const QDomElement &el, const QString &localName)
+bool isRangeMark(const QString &t)
 {
-    if (el.isNull()) return {};
-    const QDomNamedNodeMap attrs = el.attributes();
-    for (int i = 0; i < attrs.count(); ++i) {
-        const QDomAttr a = attrs.item(i).toAttr();
-        const QString n = a.name();
-        const int c = n.indexOf(QLatin1Char(':'));
-        const QString loc = (c >= 0) ? n.mid(c + 1) : n;
-        if (loc == localName) return a.value();
-    }
-    return {};
+    static const QSet<QString> k{QStringLiteral("bookmarkStart"), QStringLiteral("bookmarkEnd"), QStringLiteral("commentRangeStart"),
+                                 QStringLiteral("commentRangeEnd"), QStringLiteral("proofErr"), QStringLiteral("permStart"), QStringLiteral("permEnd"),
+                                 QStringLiteral("commentReference"), QStringLiteral("lastRenderedPageBreak"), QStringLiteral("annotationRef")};
+    return k.contains(t);
 }
 
-QByteArray serializeDrDomUtf8(const QDomDocument &dom)
+bool isInlineContainer(const QString &t)
 {
-    QByteArray raw = dom.toByteArray(-1);
-    if (!raw.trimmed().startsWith("<?xml")) {
-        raw.prepend("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
-    }
-    return raw;
+    return t == QLatin1String("hyperlink") || t == QLatin1String("fldSimple") || t == QLatin1String("smartTag") || t == QLatin1String("customXml") ||
+           t == QLatin1String("sdt") || t == QLatin1String("dir") || t == QLatin1String("bdo");
 }
 
-bool parseDrDomStrict(const QByteArray &xmlBytes, QDomDocument &domOut, QString *errOut)
+/// Longest common subsequence of two key sequences. Large inputs are first split at keys that occur once on both sides.
+Pairs lcsPairs(const QVector<int> &a, const QVector<int> &b, int a0, int a1, int b0, int b1)
 {
-    QString xmlErr; int xmlLine = 0; int xmlCol = 0;
-    const bool ok = AiOoxmlPackage::setDomContentPreserveSpaces(domOut, xmlBytes, &xmlErr, &xmlLine, &xmlCol);
-    if (!ok) {
-        if (errOut) {
-            *errOut = QStringLiteral("Ошибка разбора XML (%1:%2): %3")
-                          .arg(xmlLine).arg(xmlCol).arg(xmlErr);
+    Pairs head, tail, mid;
+    while (a0 < a1 && b0 < b1 && a.at(a0) == b.at(b0)) head.append({a0++, b0++});
+    while (a0 < a1 && b0 < b1 && a.at(a1 - 1) == b.at(b1 - 1)) tail.prepend({--a1, --b1});
+    const int n = a1 - a0, m = b1 - b0;
+    if (n > 0 && m > 0) {
+        if (qint64(n) * m <= 9000000) {
+            QVector<int> dp((n + 1) * (m + 1), 0);
+            const auto at = [m](int i, int j) { return i * (m + 1) + j; };
+            for (int i = n - 1; i >= 0; --i)
+                for (int j = m - 1; j >= 0; --j)
+                    dp[at(i, j)] = a.at(a0 + i) == b.at(b0 + j) ? dp.at(at(i + 1, j + 1)) + 1 : qMax(dp.at(at(i + 1, j)), dp.at(at(i, j + 1)));
+            for (int i = 0, j = 0; i < n && j < m;) {
+                if (a.at(a0 + i) == b.at(b0 + j)) mid.append({a0 + i++, b0 + j++});
+                else if (dp.at(at(i + 1, j)) >= dp.at(at(i, j + 1))) ++i;
+                else ++j;
+            }
+        } else {
+            QHash<int, int> ca, cb, pb;
+            for (int i = a0; i < a1; ++i) ++ca[a.at(i)];
+            for (int j = b0; j < b1; ++j) { ++cb[b.at(j)]; pb.insert(b.at(j), j); }
+            // longest increasing run of the unique pairs
+            QVector<QPair<int, int>> unique;
+            for (int i = a0; i < a1; ++i) if (ca.value(a.at(i)) == 1 && cb.value(a.at(i)) == 1) unique.append({i, pb.value(a.at(i))});
+            QVector<int> ends, prev(unique.size(), -1);
+            for (int k = 0; k < unique.size(); ++k) {
+                const auto it = std::lower_bound(ends.begin(), ends.end(), unique.at(k).second, [&](int e, int v) { return unique.at(e).second < v; });
+                const int pos = int(it - ends.begin());
+                if (pos > 0) prev[k] = ends.at(pos - 1);
+                if (it == ends.end()) ends.append(k); else ends[pos] = k;
+            }
+            Pairs anchors;
+            for (int k = ends.isEmpty() ? -1 : ends.last(); k >= 0; k = prev.at(k)) anchors.prepend(unique.at(k));
+            if (!anchors.isEmpty()) {
+                int i = a0, j = b0;
+                for (const auto &p : anchors) {
+                    mid += lcsPairs(a, b, i, p.first, j, p.second);
+                    mid.append(p);
+                    i = p.first + 1;
+                    j = p.second + 1;
+                }
+                mid += lcsPairs(a, b, i, a1, j, b1);
+            }
         }
-        return false;
     }
-    return !domOut.documentElement().isNull();
+    return head + mid + tail;
 }
 
-void setDrTextPreserve(QDomDocument &dom, QDomElement &tEl, const QString &text)
+Pairs lcsPairs(const QStringList &a, const QStringList &b)
 {
-    tEl.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
-    while (tEl.hasChildNodes()) tEl.removeChild(tEl.firstChild());
-    if (!text.isEmpty()) tEl.appendChild(dom.createTextNode(text));
+    QHash<QString, int> ids;
+    const auto encode = [&](const QStringList &l) {
+        QVector<int> v;
+        v.reserve(l.size());
+        for (const QString &s : l) {
+            auto it = ids.constFind(s);
+            if (it == ids.constEnd()) it = ids.insert(s, int(ids.size()));
+            v.append(it.value());
+        }
+        return v;
+    };
+    const QVector<int> x = encode(a), y = encode(b);
+    return lcsPairs(x, y, 0, int(x.size()), 0, int(y.size()));
 }
 
-QString extractParaText(const QDomElement &pEl)
+QStringList textTokens(const QString &text)
+{
+    static const QRegularExpression rx(QStringLiteral("\\s+|[\\p{L}\\p{N}_]+(?:[.,/\\-][\\p{L}\\p{N}_]+)*|."),
+                                       QRegularExpression::DotMatchesEverythingOption | QRegularExpression::UseUnicodePropertiesOption);
+    QStringList out;
+    for (auto it = rx.globalMatch(text); it.hasNext();) out.append(it.next().captured());
+    return out;
+}
+
+/// Visible text of a paragraph or block for the report.
+QString plainText(const QDomElement &el)
 {
     QString out;
-    for (QDomElement ch = pEl.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-        const QString lt = drLocalTag(ch);
-        if (lt == QLatin1String("r")) {
-            for (QDomElement rc = ch.firstChildElement(); !rc.isNull(); rc = rc.nextSiblingElement()) {
-                const QString rlt = drLocalTag(rc);
-                if (rlt == QLatin1String("t")) out.append(rc.text());
-                else if (rlt == QLatin1String("tab")) out.append(QLatin1Char('\t'));
-                else if (rlt == QLatin1String("br") || rlt == QLatin1String("cr")) out.append(QLatin1Char('\n'));
-            }
-        } else if (lt == QLatin1String("hyperlink") || lt == QLatin1String("ins")) {
-            out.append(extractParaText(ch));
+    std::function<void(const QDomElement &)> walk = [&](const QDomElement &e) {
+        bool firstParagraph = true;
+        for (QDomElement ch = e.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+            const QString t = mpLocalTag(ch);
+            if (t == QLatin1String("t") || t == QLatin1String("delText")) out += ch.text();
+            else if (t == QLatin1String("tab")) out += QLatin1Char('\t');
+            else if (t == QLatin1String("br") || t == QLatin1String("cr")) out += QLatin1Char('\n');
+            else if (t == QLatin1String("noBreakHyphen")) out += QLatin1Char('-');
+            else if (t == QLatin1String("sym")) out += QStringLiteral("[символ %1]").arg(mpAttrLocal(ch, QStringLiteral("char")));
+            else if (t == QLatin1String("drawing") || t == QLatin1String("pict") || t == QLatin1String("object")) out += QStringLiteral("[рисунок]");
+            else if (t == QLatin1String("footnoteReference") || t == QLatin1String("endnoteReference")) out += QStringLiteral("[сноска]");
+            else if (t == QLatin1String("pPr") || t == QLatin1String("rPr") || t == QLatin1String("instrText") || t == QLatin1String("Fallback")) continue;
+            else if (t == QLatin1String("p")) { if (!firstParagraph) out += QLatin1Char('\n'); firstParagraph = false; walk(ch); }
+            else if (t == QLatin1String("tr")) { walk(ch); out += QLatin1Char('\n'); }
+            else if (t == QLatin1String("tc")) { walk(ch); out += QStringLiteral(" | "); }
+            else walk(ch);
         }
-    }
+    };
+    walk(el);
+    while (out.endsWith(QLatin1Char('\n')) || out.endsWith(QStringLiteral(" | "))) out.chop(out.endsWith(QLatin1Char('\n')) ? 1 : 3);
     return out;
 }
 
-QString extractParaFormatSig(const QDomElement &pEl)
+/// One side of the comparison: resolves relationships, lists and notes so that equal content has an equal fingerprint
+/// whatever ids the file uses.
+class Side
 {
-    QString styleId;
-    QStringList runFmts;
-    for (QDomElement ch = pEl.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-        const QString lt = drLocalTag(ch);
-        if (lt == QLatin1String("pPr")) {
-            for (QDomElement pc = ch.firstChildElement(); !pc.isNull(); pc = pc.nextSiblingElement()) {
-                if (drLocalTag(pc) == QLatin1String("pStyle")) {
-                    styleId = drAttrLocal(pc, QStringLiteral("val"));
-                }
-            }
-        } else if (lt == QLatin1String("r")) {
-            QString rf;
-            for (QDomElement rc = ch.firstChildElement(); !rc.isNull(); rc = rc.nextSiblingElement()) {
-                if (drLocalTag(rc) == QLatin1String("rPr")) {
-                    for (QDomElement rp = rc.firstChildElement(); !rp.isNull(); rp = rp.nextSiblingElement()) {
-                        const QString rpl = drLocalTag(rp);
-                        if (rpl == QLatin1String("b") || rpl == QLatin1String("i") ||
-                            rpl == QLatin1String("u") || rpl == QLatin1String("strike") ||
-                            rpl == QLatin1String("color") || rpl == QLatin1String("sz")) {
-                            rf.append(rpl + QLatin1Char('=') + drAttrLocal(rp, QStringLiteral("val")) + QLatin1Char(';'));
-                        }
-                    }
-                }
-            }
-            if (!rf.isEmpty() && !runFmts.contains(rf)) runFmts.append(rf);
-        }
-    }
-    return QStringLiteral("style:%1|runs:%2").arg(styleId, runFmts.join(QLatin1Char('|')));
-}
+public:
+    AiOoxmlPackage pkg;
+    AiOoxmlPackageAudit audit;
+    QString mainPart;
+    QHash<QString, QDomDocument> parts;
+    QHash<QString, QHash<QString, AiOoxmlRelationship>> rels;
+    QHash<QString, QDomElement> styles, nums, abstracts;
+    QHash<QString, QDomElement> notes; ///< "footnote:2"
+    QHash<QString, QString> noteText;  ///< fingerprint of a note by the same key
+    const Side *other = nullptr;
 
-QDomElement firstDirectRunRPrClone(const QDomElement &pEl)
-{
-    for (QDomElement ch = pEl.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-        if (drLocalTag(ch) != QLatin1String("r")) continue;
-        for (QDomElement rc = ch.firstChildElement(); !rc.isNull(); rc = rc.nextSiblingElement()) {
-            if (drLocalTag(rc) == QLatin1String("rPr")) {
-                return rc.cloneNode(true).toElement();
-            }
-        }
-    }
-    return {};
-}
-
-struct DomCellInfo {
-    QDomElement tcEl;
-    QDomElement firstParaEl;
-    QString plainText;
-    QString formatSig;
-    int gridSpan = 1;
-    bool hasNestedTable = false;
-};
-
-struct DomRowInfo {
-    QDomElement trEl;
-    QList<DomCellInfo> cells;
-};
-
-struct DomBlockInfo {
-    bool isTable = false;
-    int index = -1;
-    QString blockPath;
-    QDomElement el;
-    QString plainText;
-    QString formatSig;
-    QString exactMatchKey;
-    QList<DomRowInfo> rows;
-};
-
-QList<DomBlockInfo> extractBodyBlocks(const QDomElement &bodyEl)
-{
-    QList<DomBlockInfo> out;
-    int idx = 0;
-    for (QDomElement ch = bodyEl.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-        const QString lt = drLocalTag(ch);
-        if (lt == QLatin1String("p")) {
-            DomBlockInfo b;
-            b.isTable = false;
-            b.index = idx++;
-            b.blockPath = QStringLiteral("body/p[%1]").arg(b.index);
-            b.el = ch;
-            b.plainText = extractParaText(ch);
-            b.formatSig = extractParaFormatSig(ch);
-            b.exactMatchKey = QStringLiteral("P|") + b.plainText;
-            out.append(b);
-        } else if (lt == QLatin1String("tbl")) {
-            DomBlockInfo b;
-            b.isTable = true;
-            b.index = idx++;
-            b.blockPath = QStringLiteral("body/tbl[%1]").arg(b.index);
-            b.el = ch;
-            QStringList rowSigs;
-            for (QDomElement tr = ch.firstChildElement(); !tr.isNull(); tr = tr.nextSiblingElement()) {
-                if (drLocalTag(tr) != QLatin1String("tr")) continue;
-                DomRowInfo rowInfo;
-                rowInfo.trEl = tr;
-                QStringList cellSigs;
-                for (QDomElement tc = tr.firstChildElement(); !tc.isNull(); tc = tc.nextSiblingElement()) {
-                    if (drLocalTag(tc) != QLatin1String("tc")) continue;
-                    DomCellInfo ci;
-                    ci.tcEl = tc;
-                    QStringList pTexts;
-                    QStringList pFmts;
-                    for (QDomElement tcc = tc.firstChildElement(); !tcc.isNull(); tcc = tcc.nextSiblingElement()) {
-                        const QString tcl = drLocalTag(tcc);
-                        if (tcl == QLatin1String("tcPr")) {
-                            for (QDomElement g = tcc.firstChildElement(); !g.isNull(); g = g.nextSiblingElement()) {
-                                if (drLocalTag(g) == QLatin1String("gridSpan")) {
-                                    bool ok = false;
-                                    const int gs = drAttrLocal(g, QStringLiteral("val")).toInt(&ok);
-                                    if (ok && gs > 1) ci.gridSpan = gs;
-                                }
-                            }
-                        } else if (tcl == QLatin1String("p")) {
-                            if (ci.firstParaEl.isNull()) ci.firstParaEl = tcc;
-                            pTexts.append(extractParaText(tcc));
-                            pFmts.append(extractParaFormatSig(tcc));
-                        } else if (tcl == QLatin1String("tbl")) {
-                            ci.hasNestedTable = true;
-                        }
-                    }
-                    ci.plainText = pTexts.join(QChar('\n'));
-                    ci.formatSig = pFmts.join(QStringLiteral("##"));
-                    cellSigs.append(ci.plainText);
-                    rowInfo.cells.append(ci);
-                }
-                rowSigs.append(cellSigs.join(QStringLiteral("||")));
-                b.rows.append(rowInfo);
-            }
-            b.plainText = rowSigs.join(QChar('\n'));
-            b.exactMatchKey = QStringLiteral("T|") + b.plainText;
-            out.append(b);
-        }
-    }
-    return out;
-}
-
-// Weighted LCS alignment giving Tables higher weight than Paragraphs so crossed (tbl, pB) vs (pB, tbl)
-// keeps Table anchored and identifies Paragraph pB as moved.
-QList<QPair<int, int>> computeWeightedLcsAnchors(const QList<DomBlockInfo> &oldBlocks,
-                                                 const QList<DomBlockInfo> &newBlocks)
-{
-    const int n = oldBlocks.size();
-    const int m = newBlocks.size();
-    QVector<QVector<int>> dp(n + 1, QVector<int>(m + 1, 0));
-
-    for (int i = n - 1; i >= 0; --i) {
-        for (int j = m - 1; j >= 0; --j) {
-            if (oldBlocks.at(i).exactMatchKey == newBlocks.at(j).exactMatchKey) {
-                const int weight = oldBlocks.at(i).isTable ? 100 : 10;
-                dp[i][j] = weight + dp[i + 1][j + 1];
-            } else {
-                dp[i][j] = qMax(dp[i + 1][j], dp[i][j + 1]);
-            }
-        }
-    }
-
-    QList<QPair<int, int>> anchors;
-    int i = 0, j = 0;
-    while (i < n && j < m) {
-        if (oldBlocks.at(i).exactMatchKey == newBlocks.at(j).exactMatchKey) {
-            anchors.append({i, j});
-            ++i;
-            ++j;
-        } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-            ++i;
-        } else {
-            ++j;
-        }
-    }
-    return anchors;
-}
-
-QStringList tokenizeWordsAndSpaces(const QString &text)
-{
-    QStringList tokens;
-    int i = 0;
-    const int n = text.size();
-    while (i < n) {
-        const bool isSp = text.at(i).isSpace();
-        const int st = i;
-        while (i < n && text.at(i).isSpace() == isSp) ++i;
-        tokens.append(text.mid(st, i - st));
-    }
-    return tokens;
-}
-
-struct WordDiffChunk {
-    enum Kind { Equal = 0, Delete, Insert };
-    Kind kind = Equal;
-    QString text;
-};
-
-QList<WordDiffChunk> computeWordDiff(const QString &oldText, const QString &newText)
-{
-    const QStringList a = tokenizeWordsAndSpaces(oldText);
-    const QStringList b = tokenizeWordsAndSpaces(newText);
-    const int n = a.size();
-    const int m = b.size();
-
-    QVector<QVector<int>> dp(n + 1, QVector<int>(m + 1, 0));
-    for (int i = n - 1; i >= 0; --i) {
-        for (int j = m - 1; j >= 0; --j) {
-            if (a.at(i) == b.at(j)) dp[i][j] = 1 + dp[i + 1][j + 1];
-            else dp[i][j] = qMax(dp[i + 1][j], dp[i][j + 1]);
-        }
-    }
-
-    QList<WordDiffChunk> raw;
-    int i = 0, j = 0;
-    while (i < n && j < m) {
-        if (a.at(i) == b.at(j)) {
-            raw.append({WordDiffChunk::Equal, a.at(i)});
-            ++i;
-            ++j;
-        } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-            raw.append({WordDiffChunk::Delete, a.at(i)});
-            ++i;
-        } else {
-            raw.append({WordDiffChunk::Insert, b.at(j)});
-            ++j;
-        }
-    }
-    while (i < n) raw.append({WordDiffChunk::Delete, a.at(i++)});
-    while (j < m) raw.append({WordDiffChunk::Insert, b.at(j++)});
-
-    // Coalesce adjacent chunks of same kind
-    QList<WordDiffChunk> merged;
-    for (const WordDiffChunk &c : raw) {
-        if (!merged.isEmpty() && merged.last().kind == c.kind) {
-            merged.last().text.append(c.text);
-        } else {
-            merged.append(c);
-        }
-    }
-    return merged;
-}
-
-void rewriteParagraphWithWordDiff(QDomDocument &dom,
-                                  QDomElement &pEl,
-                                  const QString &oldText,
-                                  const QString &newText,
-                                  const QString &author,
-                                  const QString &dateIso,
-                                  AiOoxmlIdAllocator &idAlloc,
-                                  QStringList &createdRevIdsOut,
-                                  int &insCountOut,
-                                  int &delCountOut)
-{
-    const QDomElement templateRPr = firstDirectRunRPrClone(pEl);
-
-    // Preserve pPr, replace content children cleanly
-    QDomElement pPr;
-    QList<QDomNode> toRemove;
-    for (QDomNode n = pEl.firstChild(); !n.isNull(); n = n.nextSibling()) {
-        if (n.isElement() && drLocalTag(n.toElement()) == QLatin1String("pPr")) {
-            pPr = n.toElement();
-        } else {
-            toRemove.append(n);
-        }
-    }
-    for (QDomNode &n : toRemove) pEl.removeChild(n);
-
-    const QList<WordDiffChunk> chunks = computeWordDiff(oldText, newText);
-    for (const WordDiffChunk &ch : chunks) {
-        if (ch.text.isEmpty()) continue;
-        if (ch.kind == WordDiffChunk::Equal) {
-            QDomElement r = dom.createElement(QStringLiteral("w:r"));
-            if (!templateRPr.isNull()) r.appendChild(templateRPr.cloneNode(true));
-            QDomElement t = dom.createElement(QStringLiteral("w:t"));
-            setDrTextPreserve(dom, t, ch.text);
-            r.appendChild(t);
-            pEl.appendChild(r);
-        } else if (ch.kind == WordDiffChunk::Delete) {
-            const QString idStr = QString::number(idAlloc.nextRevisionId());
-            QDomElement del = dom.createElement(QStringLiteral("w:del"));
-            del.setAttribute(QStringLiteral("w:id"), idStr);
-            del.setAttribute(QStringLiteral("w:author"), author);
-            del.setAttribute(QStringLiteral("w:date"), dateIso);
-            QDomElement r = dom.createElement(QStringLiteral("w:r"));
-            if (!templateRPr.isNull()) r.appendChild(templateRPr.cloneNode(true));
-            QDomElement dt = dom.createElement(QStringLiteral("w:delText"));
-            setDrTextPreserve(dom, dt, ch.text);
-            r.appendChild(dt);
-            del.appendChild(r);
-            pEl.appendChild(del);
-            createdRevIdsOut.append(idStr);
-            ++delCountOut;
-        } else {
-            const QString idStr = QString::number(idAlloc.nextRevisionId());
-            QDomElement ins = dom.createElement(QStringLiteral("w:ins"));
-            ins.setAttribute(QStringLiteral("w:id"), idStr);
-            ins.setAttribute(QStringLiteral("w:author"), author);
-            ins.setAttribute(QStringLiteral("w:date"), dateIso);
-            QDomElement r = dom.createElement(QStringLiteral("w:r"));
-            if (!templateRPr.isNull()) r.appendChild(templateRPr.cloneNode(true));
-            QDomElement t = dom.createElement(QStringLiteral("w:t"));
-            setDrTextPreserve(dom, t, ch.text);
-            r.appendChild(t);
-            ins.appendChild(r);
-            pEl.appendChild(ins);
-            createdRevIdsOut.append(idStr);
-            ++insCountOut;
-        }
-    }
-}
-
-QDomElement buildInsertedParagraph(QDomDocument &dom,
-                                   const QDomElement &templateNewPara,
-                                   const QString &text,
-                                   const QString &author,
-                                   const QString &dateIso,
-                                   AiOoxmlIdAllocator &idAlloc,
-                                   QStringList &createdRevIdsOut,
-                                   int &insCountOut)
-{
-    QDomElement newP = dom.createElement(QStringLiteral("w:p"));
-    for (QDomElement ch = templateNewPara.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-        if (drLocalTag(ch) == QLatin1String("pPr")) {
-            newP.appendChild(ch.cloneNode(true));
-            break;
-        }
-    }
-    const QDomElement templateRPr = firstDirectRunRPrClone(templateNewPara);
-    const QString idStr = QString::number(idAlloc.nextRevisionId());
-    QDomElement ins = dom.createElement(QStringLiteral("w:ins"));
-    ins.setAttribute(QStringLiteral("w:id"), idStr);
-    ins.setAttribute(QStringLiteral("w:author"), author);
-    ins.setAttribute(QStringLiteral("w:date"), dateIso);
-    QDomElement r = dom.createElement(QStringLiteral("w:r"));
-    if (!templateRPr.isNull()) r.appendChild(templateRPr.cloneNode(true));
-    QDomElement t = dom.createElement(QStringLiteral("w:t"));
-    setDrTextPreserve(dom, t, text);
-    r.appendChild(t);
-    ins.appendChild(r);
-    newP.appendChild(ins);
-    createdRevIdsOut.append(idStr);
-    ++insCountOut;
-    return newP;
-}
-
-bool ensureContentTypesOverrideDr(QDomDocument &ctDom, const QString &partName, const QString &contentType)
-{
-    QDomElement root = ctDom.documentElement();
-    if (root.isNull()) return false;
-    for (QDomElement ch = root.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-        if (drLocalTag(ch) == QLatin1String("Override") &&
-            ch.attribute(QStringLiteral("PartName")).compare(partName, Qt::CaseInsensitive) == 0) {
+    bool load(const QString &path, QString *err)
+    {
+        if (!pkg.open(path, AiOoxmlArchive::effectiveDefaultLimits(), err)) return false;
+        audit = pkg.audit();
+        mainPart = pkg.mainDocumentPartPath();
+        for (auto it = audit.relationshipsBySource.cbegin(); it != audit.relationshipsBySource.cend(); ++it)
+            for (const AiOoxmlRelationship &r : it.value()) rels[it.key()].insert(r.id, r);
+        if (!dom(mainPart, err)) return false;
+        if (childByLocal(parts[mainPart].documentElement(), QStringLiteral("body")).isNull()) {
+            if (err) *err = QStringLiteral("В документе отсутствует w:body.");
             return false;
         }
+        each(QStringLiteral("styles"), QStringLiteral("style"), [&](const QDomElement &e) { styles.insert(mpAttrLocal(e, QStringLiteral("styleId")), e); });
+        each(QStringLiteral("numbering"), QStringLiteral("num"), [&](const QDomElement &e) { nums.insert(mpAttrLocal(e, QStringLiteral("numId")), e); });
+        each(QStringLiteral("numbering"), QStringLiteral("abstractNum"), [&](const QDomElement &e) { abstracts.insert(mpAttrLocal(e, QStringLiteral("abstractNumId")), e); });
+        for (const QString &k : {QStringLiteral("footnote"), QStringLiteral("endnote")}) {
+            const QString part = partByRelType(pkg, audit, k + QLatin1Char('s'));
+            each(k + QLatin1Char('s'), k, [&](const QDomElement &e) {
+                const QString key = k + QLatin1Char(':') + mpAttrLocal(e, QStringLiteral("id"));
+                notes.insert(key, e);
+                noteText.insert(key, content(e, part));
+            });
+        }
+        return true;
     }
-    QDomElement ov = ctDom.createElement(QStringLiteral("Override"));
-    ov.setAttribute(QStringLiteral("PartName"), partName);
-    ov.setAttribute(QStringLiteral("ContentType"), contentType);
-    root.appendChild(ov);
-    return true;
-}
+    QDomDocument *dom(const QString &part, QString *err = nullptr)
+    {
+        if (part.isEmpty() || !pkg.hasPart(part)) return nullptr;
+        if (!parts.contains(part)) {
+            QDomDocument d;
+            if (!parseMpDomStrict(pkg.partBytes(part), d, err)) return nullptr;
+            parts.insert(part, d);
+        }
+        return &parts[part];
+    }
+    void each(const QString &relType, const QString &tag, const std::function<void(const QDomElement &)> &f)
+    {
+        if (QDomDocument *d = dom(partByRelType(pkg, audit, relType)))
+            for (QDomElement ch = d->documentElement().firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) if (mpLocalTag(ch) == tag) f(ch);
+    }
+    QString listPrint(const QString &numId) const
+    {
+        const QDomElement num = nums.value(numId);
+        if (num.isNull()) return QStringLiteral("none");
+        const QDomElement abs = abstracts.value(mpAttrLocal(childByLocal(num, QStringLiteral("abstractNumId")), QStringLiteral("val")));
+        QString out = QStringLiteral("list");
+        for (const QDomElement &src : {num, abs})
+            for (QDomElement ch = src.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+                const QString t = mpLocalTag(ch);
+                if (t == QLatin1String("lvl") || t == QLatin1String("lvlOverride")) out += print(ch, QString());
+            }
+        return digest(out.toUtf8());
+    }
+    QString noteKey(const QString &kind, const QString &id) const
+    {
+        const QString text = noteText.value(kind + QLatin1Char(':') + id);
+        if (!other) return text;
+        for (auto it = other->noteText.cbegin(); it != other->noteText.cend(); ++it) if (it.value() == text) return digest(text.toUtf8());
+        return QStringLiteral("changed"); // pairs with a changed note of the other document; its text is compared separately
+    }
+    QString content(const QDomElement &el, const QString &part) const
+    {
+        QString out;
+        for (QDomElement ch = el.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) out += print(ch, part);
+        return out;
+    }
+    /// Canonical text of an element without ids that carry no meaning.
+    QString print(const QDomElement &el, const QString &part) const
+    {
+        const QString t = mpLocalTag(el);
+        if (isRangeMark(t) || t == QLatin1String("lang") || t == QLatin1String("noProof") || t == QLatin1String("rsid") || t == QLatin1String("Fallback")) return {};
+        if (t == QLatin1String("footnoteReference") || t == QLatin1String("endnoteReference")) {
+            return QStringLiteral("<%1 %2>").arg(t, noteKey(t.chopped(9), mpAttrLocal(el, QStringLiteral("id"))));
+        }
+        QStringList a;
+        const bool shapeId = t == QLatin1String("docPr") || t == QLatin1String("cNvPr");
+        const QDomNamedNodeMap attrs = el.attributes();
+        for (int i = 0; i < attrs.count(); ++i) {
+            const QString q = attrs.item(i).nodeName();
+            QString v = attrs.item(i).nodeValue();
+            const QString n = q.mid(q.indexOf(QLatin1Char(':')) + 1);
+            if (q.startsWith(QLatin1String("xmlns")) || q == QLatin1String("xml:space") || n.startsWith(QLatin1String("rsid")) || n == QLatin1String("paraId") ||
+                n == QLatin1String("textId") || n == QLatin1String("anchorId") || n == QLatin1String("editId") || (shapeId && n == QLatin1String("id"))) continue;
+            if (q.startsWith(QLatin1String("r:"))) v = target(part, v);
+            else if (t == QLatin1String("numId") && n == QLatin1String("val")) v = listPrint(v);
+            a.append(n + QLatin1Char('=') + v);
+        }
+        a.sort();
+        QString body;
+        for (QDomNode ch = el.firstChild(); !ch.isNull(); ch = ch.nextSibling()) {
+            if (ch.isElement()) body += print(ch.toElement(), part);
+            else if (ch.isText() || ch.isCDATASection()) body += ch.nodeValue().toHtmlEscaped();
+        }
+        if ((t == QLatin1String("rPr") || t == QLatin1String("pPr") || t == QLatin1String("tcPr") || t == QLatin1String("trPr")) && body.isEmpty()) return {};
+        return QLatin1Char('<') + t + (a.isEmpty() ? QString() : QLatin1Char(' ') + a.join(QLatin1Char(' '))) + QLatin1Char('>') + body + QStringLiteral("</>");
+    }
+    QString target(const QString &part, const QString &rid) const
+    {
+        const AiOoxmlRelationship r = rels.value(part).value(rid);
+        if (r.id.isEmpty()) return rid;
+        if (r.isExternal || !pkg.hasPart(r.resolvedPartPath)) return r.target;
+        QByteArray b = pkg.partSha256(r.resolvedPartPath);
+        for (const AiOoxmlRelationship &s : rels.value(r.resolvedPartPath)) b += s.isExternal ? s.target.toUtf8() : pkg.partSha256(s.resolvedPartPath);
+        return digest(b);
+    }
+};
 
-bool ensureDocRelDr(QDomDocument &relsDom, const QString &relType, const QString &target)
+struct Atom {
+    enum Kind { Text, Node, Group, Container, Mark };
+    Kind kind = Text;
+    QString key;    ///< equality without run formatting
+    QString text;   ///< Text
+    QDomElement el; ///< Node: child of a run or a paragraph-level element; Container: original; Mark: range mark
+    QDomElement rpr;
+    bool inRun = true;
+    bool ownRun = false; ///< the mark stands inside a run
+    QString format; ///< fingerprint of the run properties
+    QString shell;  ///< Container: tag and attributes
+    QList<Atom> children;
+};
+
+class Builder
 {
-    QDomElement root = relsDom.documentElement();
-    if (root.isNull()) return false;
-    int maxId = 0;
-    for (QDomElement ch = root.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-        if (drLocalTag(ch) != QLatin1String("Relationship")) continue;
-        if (ch.attribute(QStringLiteral("Type")) == relType) return false;
-        const QString idStr = ch.attribute(QStringLiteral("Id"));
-        if (idStr.startsWith(QLatin1String("rId"))) {
-            bool ok = false;
-            const int n = idStr.mid(3).toInt(&ok);
-            if (ok && n > maxId) maxId = n;
+public:
+    Side &o, &n;
+    AiWordDiffReport &rep;
+    QString author, date, W;
+    AiOoxmlIdAllocator ids;
+    QStringList revisions;
+    int insertions = 0, deletions = 0;
+    QHash<QString, QByteArray> newParts;  ///< binary and other parts copied from the new document
+    QSet<QString> dirty;
+    QHash<QString, QDomDocument> relDoms;
+    QDomDocument types;
+    QHash<QString, QString> copiedParts, noteMap, numMap, styleMap, bookmarkMap;
+    QSet<QString> oldBookmarks;
+    QHash<QString, QList<QPair<QString, QString>>> nsFor;
+    QList<QPair<QString, QString>> notePairs;
+    QSet<QString> pairedNotes;
+    QString oPart, nPart; ///< the parts being compared now
+    bool typesDirty = false;
+
+    Builder(Side &oldSide, Side &newSide, AiWordDiffReport &r) : o(oldSide), n(newSide), rep(r)
+    {
+        W = tagPrefix(o.parts[o.mainPart].documentElement());
+        ids.scanPackage(o.pkg);
+        parseMpDomStrict(o.pkg.partBytes(QStringLiteral("[Content_Types].xml")), types, nullptr);
+        for (const QString &p : o.pkg.partPaths()) {
+            if (!p.startsWith(QLatin1String("word/")) || !p.endsWith(QLatin1String(".xml"))) continue;
+            static const QRegularExpression rx(QStringLiteral("bookmarkStart[^>]*name=\"([^\"]*)\""));
+            for (auto it = rx.globalMatch(QString::fromUtf8(o.pkg.partBytes(p))); it.hasNext();) oldBookmarks.insert(it.next().captured(1));
         }
     }
-    QDomElement rel = relsDom.createElement(QStringLiteral("Relationship"));
-    rel.setAttribute(QStringLiteral("Id"), QStringLiteral("rId%1").arg(maxId + 1));
-    rel.setAttribute(QStringLiteral("Type"), relType);
-    rel.setAttribute(QStringLiteral("Target"), target);
-    root.appendChild(rel);
-    return true;
+
+    // ---------- reporting ----------
+    AiWordDiffItem &change(const QString &kind, const QString &op, const QString &np, int oi, int ni, const QString &ot, const QString &nt, const QString &detail = {})
+    {
+        AiWordDiffItem c;
+        c.kind = kind;
+        c.partPath = oPart;
+        c.oldBlockPath = op;
+        c.newBlockPath = np;
+        c.oldIndex = oi;
+        c.newIndex = ni;
+        c.oldText = ot;
+        c.newText = nt;
+        c.detail = detail;
+        rep.changes.append(c);
+        return rep.changes.last();
+    }
+    void notShown(const QString &reason, const QString &detail, const QString &part = {})
+    {
+        AiWordDiffItem c;
+        c.kind = QStringLiteral("incomparable");
+        c.partPath = part.isEmpty() ? oPart : part;
+        c.incomparable = true;
+        c.incomparableReason = reason;
+        c.detail = detail;
+        rep.incomparableItems.append(c);
+        if (!rep.warnings.contains(detail)) rep.warnings.append(detail);
+    }
+
+    // ---------- revisions ----------
+    QDomDocument &doc() { return o.parts[oPart]; }
+    QDomElement make(const QString &tag) { return doc().createElement(W + tag); }
+    QDomElement revision(const QString &tag)
+    {
+        QDomElement e = make(tag);
+        const QString id = QString::number(ids.nextRevisionId());
+        e.setAttribute(W + QStringLiteral("id"), id);
+        e.setAttribute(W + QStringLiteral("author"), author);
+        e.setAttribute(W + QStringLiteral("date"), date);
+        revisions.append(id);
+        return e;
+    }
+
+    // ---------- copying from the new document ----------
+    QDomDocument &relDom(const QString &part)
+    {
+        if (!relDoms.contains(part)) {
+            QDomDocument d;
+            const QByteArray have = o.pkg.partBytes(relsPathFor(part));
+            parseMpDomStrict(!have.isEmpty() ? have : QByteArray("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>"), d, nullptr);
+            relDoms.insert(part, d);
+        }
+        return relDoms[part];
+    }
+    QString addRel(const QString &part, const QString &type, const QString &target, bool external)
+    {
+        QDomDocument &d = relDom(part);
+        QDomElement e = d.createElement(QStringLiteral("Relationship"));
+        const QString id = QStringLiteral("rId%1").arg(scanMaxRid(d) + 1);
+        e.setAttribute(QStringLiteral("Id"), id);
+        e.setAttribute(QStringLiteral("Type"), type);
+        e.setAttribute(QStringLiteral("Target"), target);
+        if (external) e.setAttribute(QStringLiteral("TargetMode"), QStringLiteral("External"));
+        d.documentElement().appendChild(e);
+        dirty.insert(relsPathFor(part));
+        return id;
+    }
+    void addType(const QString &part, const QString &contentType)
+    {
+        if (contentType.isEmpty()) return;
+        const QString ext = part.mid(part.lastIndexOf(QLatin1Char('.')) + 1);
+        for (QDomElement ch = types.documentElement().firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement())
+            if (mpLocalTag(ch) == QLatin1String("Default") && ch.attribute(QStringLiteral("Extension")).compare(ext, Qt::CaseInsensitive) == 0 && ch.attribute(QStringLiteral("ContentType")) == contentType) return;
+        QDomElement e = types.createElement(QStringLiteral("Override"));
+        e.setAttribute(QStringLiteral("PartName"), QLatin1Char('/') + part);
+        e.setAttribute(QStringLiteral("ContentType"), contentType);
+        types.documentElement().appendChild(e);
+        typesDirty = true;
+    }
+    static QString relative(const QString &from, const QString &to)
+    {
+        return QDir(QLatin1Char('/') + from.left(from.lastIndexOf(QLatin1Char('/')) + 1)).relativeFilePath(QLatin1Char('/') + to);
+    }
+    QString copyPart(const QString &src)
+    {
+        if (copiedParts.contains(src)) return copiedParts.value(src);
+        if (o.pkg.hasPart(src) && o.pkg.partSha256(src) == n.pkg.partSha256(src) && n.rels.value(src).isEmpty()) return src;
+        const int cut = int(src.lastIndexOf(QLatin1Char('/'))) + 1;
+        QString dst = src;
+        for (int i = 1; o.pkg.hasPart(dst) || newParts.contains(dst); ++i) dst = src.left(cut) + QStringLiteral("new%1_").arg(i) + src.mid(cut);
+        copiedParts.insert(src, dst);
+        newParts.insert(dst, n.pkg.partBytes(src));
+        addType(dst, n.pkg.contentTypes().contentTypeForPart(src));
+        QDomDocument d;
+        if (!n.rels.value(src).isEmpty() && parseMpDomStrict(n.pkg.partBytes(relsPathFor(src)), d, nullptr)) {
+            for (QDomElement ch = d.documentElement().firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+                const AiOoxmlRelationship r = n.rels.value(src).value(ch.attribute(QStringLiteral("Id")));
+                if (!r.isExternal && n.pkg.hasPart(r.resolvedPartPath)) ch.setAttribute(QStringLiteral("Target"), relative(dst, copyPart(r.resolvedPartPath)));
+            }
+            newParts.insert(relsPathFor(dst), serializeMpDomUtf8(d));
+        }
+        return dst;
+    }
+    QHash<QString, QString> relMap; ///< "new part|rId" to the id in the old part
+    QString relFor(const QString &rid)
+    {
+        const QString key = nPart + QLatin1Char('|') + rid;
+        if (relMap.contains(key)) return relMap.value(key);
+        const AiOoxmlRelationship r = n.rels.value(nPart).value(rid);
+        if (r.id.isEmpty()) return rid;
+        QString id;
+        for (const AiOoxmlRelationship &x : o.rels.value(oPart)) if (x.type == r.type && x.isExternal == r.isExternal && o.target(oPart, x.id) == n.target(nPart, rid)) { id = x.id; break; }
+        if (id.isEmpty()) id = addRel(oPart, r.type, r.isExternal || !n.pkg.hasPart(r.resolvedPartPath) ? r.target : relative(oPart, copyPart(r.resolvedPartPath)), r.isExternal);
+        relMap.insert(key, id);
+        return id;
+    }
+    /// The shared part of the old document (styles, numbering, notes), created when it does not exist.
+    QDomDocument *sharedPart(const QString &type, QString *pathOut = nullptr)
+    {
+        QString path = partByRelType(o.pkg, o.audit, type);
+        if (path.isEmpty()) path = o.mainPart.left(o.mainPart.lastIndexOf(QLatin1Char('/')) + 1) + type + QStringLiteral(".xml");
+        if (pathOut) *pathOut = path;
+        if (!o.parts.contains(path)) {
+            QDomDocument d;
+            if (o.pkg.hasPart(path)) { if (!parseMpDomStrict(o.pkg.partBytes(path), d, nullptr)) return nullptr; }
+            else {
+                parseMpDomStrict(QStringLiteral("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:%1 xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"/>").arg(type).toUtf8(), d, nullptr);
+                addType(path, QStringLiteral("application/vnd.openxmlformats-officedocument.wordprocessingml.%1+xml").arg(type));
+                addRel(o.mainPart, QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/") + type, relative(o.mainPart, path), false);
+            }
+            o.parts.insert(path, d);
+        }
+        dirty.insert(path);
+        return &o.parts[path];
+    }
+    void needStyle(const QString &id)
+    {
+        if (id.isEmpty() || styleMap.contains(id) || o.styles.contains(id) || !n.styles.contains(id)) return;
+        styleMap.insert(id, id);
+        QDomDocument *d = sharedPart(QStringLiteral("styles"));
+        if (!d) return;
+        const QDomElement src = n.styles.value(id);
+        const auto ns = uniteRoots(d->documentElement(), src.ownerDocument().documentElement());
+        QDomElement c = importElement(*d, src, ns);
+        c.removeAttribute(tagPrefix(c) + QStringLiteral("default"));
+        d->documentElement().appendChild(c);
+        for (const QString &t : {QStringLiteral("basedOn"), QStringLiteral("next"), QStringLiteral("link")}) needStyle(mpAttrLocal(childByLocal(c, t), QStringLiteral("val")));
+        QDomElement num = childByLocal(childByLocal(childByLocal(c, QStringLiteral("pPr")), QStringLiteral("numPr")), QStringLiteral("numId"));
+        if (!num.isNull()) mpSetAttrLocal(num, QStringLiteral("val"), W + QStringLiteral("val"), listFor(mpAttrLocal(num, QStringLiteral("val"))));
+    }
+    QString listFor(const QString &numId)
+    {
+        if (numId == QLatin1String("0") || !n.nums.contains(numId)) return numId;
+        if (numMap.contains(numId)) return numMap.value(numId);
+        const QString want = n.listPrint(numId);
+        if (o.nums.contains(numId) && o.listPrint(numId) == want) { numMap.insert(numId, numId); return numId; }
+        QStringList same;
+        for (auto it = o.nums.cbegin(); it != o.nums.cend(); ++it) if (o.listPrint(it.key()) == want) same.append(it.key());
+        std::sort(same.begin(), same.end());
+        if (!same.isEmpty()) { numMap.insert(numId, same.first()); return same.first(); }
+        QDomDocument *d = sharedPart(QStringLiteral("numbering"));
+        if (!d) return numId;
+        QDomElement root = d->documentElement();
+        int maxAbs = -1, maxNum = 0;
+        QDomElement firstNum;
+        for (QDomElement ch = root.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+            maxAbs = qMax(maxAbs, mpLocalTag(ch) == QLatin1String("abstractNum") ? mpAttrLocal(ch, QStringLiteral("abstractNumId")).toInt() : -1);
+            if (mpLocalTag(ch) == QLatin1String("num")) { maxNum = qMax(maxNum, mpAttrLocal(ch, QStringLiteral("numId")).toInt()); if (firstNum.isNull()) firstNum = ch; }
+        }
+        const QDomElement src = n.nums.value(numId);
+        const auto ns = uniteRoots(root, src.ownerDocument().documentElement());
+        QDomElement num = importElement(*d, src, ns);
+        QDomElement ref = childByLocal(num, QStringLiteral("abstractNumId"));
+        QDomElement abs = importElement(*d, n.abstracts.value(mpAttrLocal(ref, QStringLiteral("val"))), ns);
+        const QString freshNum = QString::number(maxNum + 1);
+        mpSetAttrLocal(num, QStringLiteral("numId"), W + QStringLiteral("numId"), freshNum);
+        mpSetAttrLocal(ref, QStringLiteral("val"), W + QStringLiteral("val"), QString::number(maxAbs + 1));
+        if (!abs.isNull()) {
+            mpSetAttrLocal(abs, QStringLiteral("abstractNumId"), W + QStringLiteral("abstractNumId"), QString::number(maxAbs + 1));
+            const QDomElement nsid = childByLocal(abs, QStringLiteral("nsid"));
+            if (!nsid.isNull()) abs.removeChild(nsid);
+            QList<QDomElement> bullets;
+            collectByLocal(abs, QStringLiteral("lvlPicBulletId"), bullets);
+            for (QDomElement b : bullets) b.parentNode().removeChild(b); // the picture belongs to the other package
+            if (firstNum.isNull()) root.appendChild(abs); else root.insertBefore(abs, firstNum);
+        }
+        root.appendChild(num);
+        numMap.insert(numId, freshNum);
+        return freshNum;
+    }
+    QString noteFor(const QString &kind, const QString &id)
+    {
+        const QString key = kind + QLatin1Char(':') + id;
+        if (noteMap.contains(key) || !n.notes.contains(key)) return noteMap.value(key, id);
+        QString path;
+        QDomDocument *d = sharedPart(kind + QLatin1Char('s'), &path);
+        if (!d) return id;
+        int maxId = 0;
+        for (QDomElement ch = d->documentElement().firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) maxId = qMax(maxId, mpAttrLocal(ch, QStringLiteral("id")).toInt());
+        const QString fresh = QString::number(maxId + 1);
+        noteMap.insert(key, fresh);
+        const QString so = oPart, sn = nPart;
+        oPart = path;
+        nPart = partByRelType(n.pkg, n.audit, kind + QLatin1Char('s'));
+        QDomElement c = take(n.notes.value(key));
+        mpSetAttrLocal(c, QStringLiteral("id"), W + QStringLiteral("id"), fresh);
+        d->documentElement().appendChild(c);
+        oPart = so;
+        nPart = sn;
+        return fresh;
+    }
+    /// Copies an element of the new part into the old one with every reference resolved.
+    QDomElement take(const QDomElement &src)
+    {
+        QDomDocument &d = doc();
+        const QString key = oPart + QLatin1Char('|') + nPart;
+        if (!nsFor.contains(key)) nsFor.insert(key, uniteRoots(d.documentElement(), n.parts[nPart].documentElement()));
+        QDomElement c = importElement(d, src, nsFor.value(key));
+        fix(c);
+        return c;
+    }
+    void fix(QDomElement e)
+    {
+        const QString t = mpLocalTag(e);
+        const QDomNamedNodeMap attrs = e.attributes();
+        for (int i = 0; i < attrs.count(); ++i) {
+            QDomAttr a = attrs.item(i).toAttr();
+            if (a.name().startsWith(QLatin1String("r:"))) a.setValue(relFor(a.value()));
+        }
+        const QString val = QStringLiteral("val"), id = QStringLiteral("id");
+        if (t == QLatin1String("pStyle") || t == QLatin1String("rStyle") || t == QLatin1String("tblStyle")) needStyle(mpAttrLocal(e, val));
+        else if (t == QLatin1String("numId")) mpSetAttrLocal(e, val, W + val, listFor(mpAttrLocal(e, val)));
+        else if (t == QLatin1String("footnoteReference") || t == QLatin1String("endnoteReference")) mpSetAttrLocal(e, id, W + id, noteFor(t.chopped(9), mpAttrLocal(e, id)));
+        else if (t == QLatin1String("docPr") || t == QLatin1String("cNvPr")) e.setAttribute(id, QString::number(ids.nextDrawingId()));
+        for (QDomElement ch = e.firstChildElement(); !ch.isNull();) {
+            const QDomElement next = ch.nextSiblingElement();
+            const QString ct = mpLocalTag(ch);
+            if (ct == QLatin1String("bookmarkStart") || ct == QLatin1String("bookmarkEnd")) { if (!adoptBookmark(ch)) e.removeChild(ch); }
+            else if (isRangeMark(ct) || ct == QLatin1String("sectPr")) e.removeChild(ch);
+            else fix(ch);
+            ch = next;
+        }
+    }
+    /// A bookmark of the new document is kept when the old one has none of that name, so that REF fields find it.
+    bool adoptBookmark(QDomElement e)
+    {
+        const QString oldId = mpAttrLocal(e, QStringLiteral("id")), key = nPart + QLatin1Char('|') + oldId;
+        if (mpLocalTag(e) == QLatin1String("bookmarkStart")) {
+            const QString name = mpAttrLocal(e, QStringLiteral("name"));
+            if (oldBookmarks.contains(name)) return false;
+            oldBookmarks.insert(name);
+            bookmarkMap.insert(key, QString::number(ids.nextBookmarkId()));
+        }
+        if (!bookmarkMap.contains(key)) return false;
+        mpSetAttrLocal(e, QStringLiteral("id"), W + QStringLiteral("id"), bookmarkMap.value(key));
+        return true;
+    }
+
+    // ---------- paragraph content ----------
+    QList<Atom> atoms(const QDomElement &parent, const Side &s, const QString &part) const
+    {
+        QList<Atom> flat;
+        for (QDomElement ch = parent.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+            const QString t = mpLocalTag(ch);
+            if (t == QLatin1String("pPr") || t == QLatin1String("sdtPr") || t == QLatin1String("sdtEndPr") || t == QLatin1String("smartTagPr") || t == QLatin1String("customXmlPr") || t == QLatin1String("proofErr")) continue;
+            Atom a;
+            if (isRangeMark(t)) {
+                a.kind = Atom::Mark;
+                a.el = ch;
+                flat.append(a);
+            } else if (t == QLatin1String("r")) {
+                const QDomElement rpr = childByLocal(ch, QStringLiteral("rPr"));
+                const QString format = rpr.isNull() ? QString() : s.print(rpr, part);
+                for (QDomElement c = ch.firstChildElement(); !c.isNull(); c = c.nextSiblingElement()) {
+                    const QString ct = mpLocalTag(c);
+                    if (ct == QLatin1String("rPr") || ct == QLatin1String("lastRenderedPageBreak")) continue;
+                    a = Atom();
+                    a.rpr = rpr;
+                    a.format = format;
+                    if (ct == QLatin1String("t")) {
+                        for (const QString &w : textTokens(c.text())) { a.text = w; a.key = QLatin1Char('t') + w; flat.append(a); }
+                        continue;
+                    }
+                    a.el = c;
+                    a.kind = isRangeMark(ct) ? Atom::Mark : Atom::Node;
+                    a.ownRun = true;
+                    a.key = QLatin1Char('n') + s.print(c, part);
+                    flat.append(a);
+                }
+            } else if (isInlineContainer(t)) {
+                a.kind = Atom::Container;
+                a.el = ch;
+                const QDomElement inner = t == QLatin1String("sdt") ? childByLocal(ch, QStringLiteral("sdtContent")) : ch;
+                a.children = atoms(inner, s, part);
+                a.shell = s.print(ch.cloneNode(false).toElement(), part) + s.print(childByLocal(ch, QStringLiteral("sdtPr")), part);
+                a.key = QLatin1Char('c') + a.shell;
+                for (const Atom &c : std::as_const(a.children)) a.key += c.key + c.format + QChar(1);
+                flat.append(a);
+            } else {
+                a.kind = Atom::Node;
+                a.inRun = false;
+                a.el = ch;
+                a.key = QLatin1Char('m') + s.print(ch, part);
+                flat.append(a);
+            }
+        }
+        // a complete field is one unit: its code and result change together
+        QList<Atom> out;
+        for (int i = 0; i < flat.size(); ++i) {
+            const auto type = [&](int k) { return flat.at(k).kind == Atom::Node && mpLocalTag(flat.at(k).el) == QLatin1String("fldChar") ? mpAttrLocal(flat.at(k).el, QStringLiteral("fldCharType")) : QString(); };
+            if (type(i) == QLatin1String("begin")) {
+                int depth = 0, end = -1;
+                for (int k = i; k < flat.size() && end < 0; ++k) {
+                    if (type(k) == QLatin1String("begin")) ++depth;
+                    else if (type(k) == QLatin1String("end") && --depth == 0) end = k;
+                }
+                if (end > 0) {
+                    Atom g;
+                    g.kind = Atom::Group;
+                    for (int k = i; k <= end; ++k) { g.children.append(flat.at(k)); g.key += flat.at(k).key + flat.at(k).format + QChar(2); }
+                    out.append(g);
+                    i = end;
+                    continue;
+                }
+            }
+            out.append(flat.at(i));
+        }
+        return out;
+    }
+
+    enum Op { Keep, Del, Ins };
+    struct Sink {
+        QDomElement parent;
+        QDomElement wrap; ///< current w:ins or w:del
+        Op op = Keep;
+        QDomElement run, text;
+        QString runFormat;
+        bool plainRun = false;
+    };
+    void closeRun(Sink &s) { s.run = QDomElement(); s.text = QDomElement(); s.plainRun = false; }
+    void setOp(Sink &s, Op op)
+    {
+        if (s.op == op && (op == Keep || !s.wrap.isNull())) return;
+        closeRun(s);
+        s.op = op;
+        s.wrap = QDomElement();
+        if (op != Keep) {
+            s.wrap = revision(op == Del ? QStringLiteral("del") : QStringLiteral("ins"));
+            s.parent.appendChild(s.wrap);
+            ++(op == Del ? deletions : insertions);
+        }
+    }
+    void closeWrap(Sink &s) { closeRun(s); s.op = Keep; s.wrap = QDomElement(); }
+    QDomElement host(Sink &s) { return s.op == Keep ? s.parent : s.wrap; }
+    QDomElement copyOf(const QDomElement &e, bool fromNew) { return fromNew ? take(e) : e.cloneNode(true).toElement(); }
+    /// Opens a run with the given properties; oldRpr is stored as the previous formatting.
+    void openRun(Sink &s, const QDomElement &rpr, bool fromNew, const QString &format, const QDomElement *oldRpr = nullptr)
+    {
+        const QString key = format + (oldRpr ? QStringLiteral("|was") + (oldRpr->isNull() ? QString() : o.print(*oldRpr, oPart)) : QString());
+        if (!s.run.isNull() && s.runFormat == key) return;
+        closeRun(s);
+        s.run = make(QStringLiteral("r"));
+        s.runFormat = key;
+        QDomElement props = rpr.isNull() ? QDomElement() : copyOf(rpr, fromNew);
+        if (oldRpr) {
+            if (props.isNull()) props = make(QStringLiteral("rPr"));
+            QDomElement ch = revision(QStringLiteral("rPrChange"));
+            ch.appendChild(oldRpr->isNull() ? make(QStringLiteral("rPr")) : oldRpr->cloneNode(true).toElement());
+            props.appendChild(ch);
+        }
+        if (!props.isNull()) s.run.appendChild(props);
+        host(s).appendChild(s.run);
+    }
+    void emitAtom(Sink &s, const Atom &a, Op op, const QDomElement *newRpr = nullptr, const QString &newFormat = {})
+    {
+        const bool fromNew = op == Ins;
+        if (a.kind == Atom::Mark) {
+            if (fromNew) {
+                if (!a.ownRun && mpLocalTag(a.el).startsWith(QLatin1String("bookmark"))) {
+                    QDomElement c = doc().importNode(a.el, true).toElement();
+                    if (adoptBookmark(c)) { closeWrap(s); s.parent.appendChild(c); }
+                }
+                return;
+            }
+            closeWrap(s);
+            if (a.ownRun) { openRun(s, a.rpr, false, a.format); s.run.appendChild(a.el.cloneNode(true)); closeRun(s); }
+            else s.parent.appendChild(a.el.cloneNode(true));
+            return;
+        }
+        if (a.kind == Atom::Group) {
+            for (const Atom &c : a.children) emitAtom(s, c, op);
+            return;
+        }
+        if (a.kind == Atom::Container) {
+            closeWrap(s);
+            Sink in;
+            in.parent = shell(a, fromNew, s.parent);
+            for (const Atom &c : a.children) emitAtom(in, c, op);
+            return;
+        }
+        setOp(s, op);
+        if (!a.inRun) {
+            closeRun(s);
+            host(s).appendChild(copyOf(a.el, fromNew));
+            return;
+        }
+        if (newRpr) openRun(s, *newRpr, true, newFormat, &a.rpr);
+        else openRun(s, a.rpr, fromNew, a.format);
+        if (a.kind == Atom::Text) {
+            if (s.text.isNull()) {
+                s.text = make(op == Del ? QStringLiteral("delText") : QStringLiteral("t"));
+                s.text.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
+                s.run.appendChild(s.text);
+            }
+            const QString all = s.text.text() + a.text;
+            while (s.text.hasChildNodes()) s.text.removeChild(s.text.firstChild());
+            s.text.appendChild(doc().createTextNode(all));
+            return;
+        }
+        s.text = QDomElement();
+        QDomElement c = copyOf(a.el, fromNew);
+        if (op == Del && mpLocalTag(c) == QLatin1String("instrText")) c.setTagName(tagPrefix(c) + QStringLiteral("delInstrText"));
+        s.run.appendChild(c);
+    }
+    QDomElement shell(const Atom &a, bool fromNew, QDomElement parent)
+    {
+        QDomElement c = fromNew ? doc().importNode(a.el, false).toElement() : a.el.cloneNode(false).toElement();
+        if (fromNew) {
+            fix(c);
+            const QString key = oPart + QLatin1Char('|') + nPart;
+            for (const auto &x : nsFor.value(key)) c.setAttribute(x.first, x.second);
+        }
+        parent.appendChild(c);
+        QDomElement inner = c;
+        for (QDomElement ch = a.el.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+            const QString t = mpLocalTag(ch);
+            if (t == QLatin1String("sdtPr") || t == QLatin1String("sdtEndPr") || t == QLatin1String("smartTagPr") || t == QLatin1String("customXmlPr")) c.appendChild(copyOf(ch, fromNew));
+            else if (t == QLatin1String("sdtContent")) { inner = make(QStringLiteral("sdtContent")); c.appendChild(inner); }
+        }
+        return inner;
+    }
+    /// Writes the merged sequence; returns true when only formatting differs.
+    void merge(Sink &s, const QList<Atom> &a, const QList<Atom> &b, bool &textChanged, bool &formatChanged)
+    {
+        QStringList ka, kb;
+        QList<int> ia, ib;
+        for (int i = 0; i < a.size(); ++i) if (a.at(i).kind != Atom::Mark) { ka.append(a.at(i).key); ia.append(i); }
+        for (int j = 0; j < b.size(); ++j) if (b.at(j).kind != Atom::Mark) { kb.append(b.at(j).key); ib.append(j); }
+        Pairs same;
+        for (const auto &p : lcsPairs(ka, kb)) same.append({ia.at(p.first), ib.at(p.second)});
+        // a lone space between two changes is part of the change
+        for (int k = int(same.size()) - 1; k >= 0; --k) {
+            const Atom &x = a.at(same.at(k).first);
+            if (x.kind != Atom::Text || !x.text.trimmed().isEmpty()) continue;
+            const auto prev = k > 0 ? same.at(k - 1) : QPair<int, int>(-1, -1);
+            const auto next = k + 1 < same.size() ? same.at(k + 1) : QPair<int, int>(int(a.size()), int(b.size()));
+            const bool left = same.at(k).first - prev.first > 1 && same.at(k).second - prev.second > 1;
+            const bool right = next.first - same.at(k).first > 1 && next.second - same.at(k).second > 1;
+            if (left && right) same.removeAt(k);
+        }
+        same.append({int(a.size()), int(b.size())});
+        int i = 0, j = 0;
+        for (const auto &p : std::as_const(same)) {
+            // containers of the same kind inside one gap are compared from within
+            for (; i < p.first || j < p.second;) {
+                int ci = i, cj = j;
+                bool found = false;
+                for (; ci < p.first && !found; ++ci) {
+                    if (a.at(ci).kind != Atom::Container) continue;
+                    for (cj = j; cj < p.second; ++cj) if (b.at(cj).kind == Atom::Container && b.at(cj).shell == a.at(ci).shell) { found = true; break; }
+                    if (found) break;
+                }
+                const int ei = found ? ci : p.first, ej = found ? cj : p.second;
+                for (; i < ei; ++i) { textChanged |= a.at(i).kind != Atom::Mark; emitAtom(s, a.at(i), a.at(i).kind == Atom::Mark ? Keep : Del); }
+                for (; j < ej; ++j) { textChanged |= b.at(j).kind != Atom::Mark; emitAtom(s, b.at(j), Ins); }
+                if (found) {
+                    closeWrap(s);
+                    Sink in;
+                    in.parent = shell(a.at(i), false, s.parent);
+                    merge(in, a.at(i).children, b.at(j).children, textChanged, formatChanged);
+                    ++i;
+                    ++j;
+                }
+            }
+            if (p.first >= a.size()) break;
+            const Atom &x = a.at(i), &y = b.at(j);
+            if (x.inRun && (x.kind == Atom::Text || x.kind == Atom::Node) && x.format != y.format) {
+                formatChanged = true;
+                emitAtom(s, x, Keep, &y.rpr, y.format);
+            } else {
+                emitAtom(s, x, Keep);
+            }
+            ++i;
+            ++j;
+        }
+    }
+    void rewrite(QDomElement p, const QList<Atom> &a, const QList<Atom> &b, bool &textChanged, bool &formatChanged)
+    {
+        QDomElement tmp = make(QStringLiteral("p"));
+        Sink s;
+        s.parent = tmp;
+        merge(s, a, b, textChanged, formatChanged);
+        const QDomElement ppr = childByLocal(p, QStringLiteral("pPr"));
+        for (QDomNode ch = p.firstChild(); !ch.isNull();) { const QDomNode next = ch.nextSibling(); if (ch != ppr) p.removeChild(ch); ch = next; }
+        while (tmp.hasChildNodes()) p.appendChild(tmp.firstChild());
+    }
+    QDomElement pprOf(QDomElement p)
+    {
+        QDomElement e = childByLocal(p, QStringLiteral("pPr"));
+        if (e.isNull()) { e = p.ownerDocument().createElement(tagPrefix(p) + QStringLiteral("pPr")); p.insertBefore(e, p.firstChild()); }
+        return e;
+    }
+    void markParagraph(QDomElement p, Op op)
+    {
+        QDomElement ppr = pprOf(p);
+        QDomElement rpr = childByLocal(ppr, QStringLiteral("rPr"));
+        if (rpr.isNull()) { rpr = p.ownerDocument().createElement(tagPrefix(p) + QStringLiteral("rPr")); insertInSchemaOrder(ppr, rpr, false); }
+        rpr.insertBefore(revision(op == Del ? QStringLiteral("del") : QStringLiteral("ins")), rpr.firstChild());
+    }
+    static QDomElement layoutOnly(const QDomElement &ppr)
+    {
+        QDomElement c = ppr.cloneNode(true).toElement();
+        for (const QString &t : {QStringLiteral("rPr"), QStringLiteral("sectPr"), QStringLiteral("pPrChange")}) { const QDomElement x = childByLocal(c, t); if (!x.isNull()) c.removeChild(x); }
+        return c;
+    }
+    QString layoutPrint(const QDomElement &p, const Side &s, const QString &part) const
+    {
+        const QDomElement ppr = childByLocal(p, QStringLiteral("pPr"));
+        return ppr.isNull() ? QString() : s.print(layoutOnly(ppr), part);
+    }
+    /// Gives the paragraph the layout of wanted and stores the layout it had before.
+    void changeLayout(QDomElement p, const QDomElement &wantedPpr, bool wantedIsNew, const QDomElement &previousPpr, bool previousIsNew)
+    {
+        QDomElement ppr = pprOf(p);
+        QDomElement rpr = childByLocal(ppr, QStringLiteral("rPr")).cloneNode(true).toElement();
+        const QDomElement sect = childByLocal(ppr, QStringLiteral("sectPr")).cloneNode(true).toElement();
+        QDomElement old = previousPpr.isNull() ? make(QStringLiteral("pPr")) : previousIsNew ? take(layoutOnly(previousPpr)) : layoutOnly(previousPpr);
+        QDomElement fresh = wantedPpr.isNull() ? make(QStringLiteral("pPr")) : wantedIsNew ? take(layoutOnly(wantedPpr)) : layoutOnly(wantedPpr);
+        if (!rpr.isNull()) fresh.appendChild(rpr);
+        if (!sect.isNull()) fresh.appendChild(sect);
+        QDomElement ch = revision(QStringLiteral("pPrChange"));
+        ch.appendChild(old);
+        fresh.appendChild(ch);
+        p.replaceChild(fresh, ppr);
+    }
+
+    // ---------- blocks ----------
+    struct Block {
+        QDomElement el;
+        QString kind, path, key, text;
+        int index = 0;
+        QSet<QString> words;
+    };
+    QList<Block> blocks(const QDomElement &box, const Side &s, const QString &part, const QString &base) const
+    {
+        QList<Block> out;
+        QHash<QString, int> count;
+        for (QDomElement ch = box.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+            Block b;
+            b.kind = mpLocalTag(ch);
+            if (b.kind == QLatin1String("sectPr") || b.kind == QLatin1String("tcPr") || isRangeMark(b.kind)) continue;
+            b.el = ch;
+            b.index = int(out.size());
+            b.path = QStringLiteral("%1/%2[%3]").arg(base, b.kind).arg(count[b.kind]++);
+            b.text = plainText(ch);
+            b.key = b.kind + QLatin1Char('|') + (b.kind == QLatin1String("p") ? paragraphKey(ch, s, part) : s.print(ch, part));
+            for (const QString &w : textTokens(b.text)) if (!w.trimmed().isEmpty()) b.words.insert(w);
+            out.append(b);
+        }
+        return out;
+    }
+    QString paragraphKey(const QDomElement &p, const Side &s, const QString &part) const
+    {
+        QString k = layoutPrint(p, s, part);
+        for (const Atom &a : atoms(p, s, part)) if (a.kind != Atom::Mark) k += QChar(3) + a.key + a.format;
+        return k;
+    }
+    static double likeness(const Block &a, const Block &b)
+    {
+        if (a.kind != b.kind) return -1;
+        if (a.words.isEmpty() || b.words.isEmpty()) return a.text == b.text ? 0.5 : 0;
+        const QSet<QString> &few = a.words.size() < b.words.size() ? a.words : b.words, &many = a.words.size() < b.words.size() ? b.words : a.words;
+        int c = 0;
+        for (const QString &w : few) c += many.contains(w);
+        return 2.0 * c / (a.words.size() + b.words.size());
+    }
+    /// Pairs similar blocks of a gap in order, maximising the total likeness.
+    template<typename F> static Pairs alike(int a0, int a1, int b0, int b1, F score)
+    {
+        const int n = a1 - a0, m = b1 - b0;
+        Pairs out;
+        if (n <= 0 || m <= 0) return out;
+        if (qint64(n) * m > 1000000) { for (int k = 0; k < qMin(n, m); ++k) if (score(a0 + k, b0 + k) > 0.3) out.append({a0 + k, b0 + k}); return out; }
+        QVector<double> dp((n + 1) * (m + 1), 0.0), v(n * m, 0.0);
+        const auto at = [m](int i, int j) { return i * (m + 1) + j; };
+        for (int i = n - 1; i >= 0; --i)
+            for (int j = m - 1; j >= 0; --j) {
+                const double q = score(a0 + i, b0 + j);
+                v[i * m + j] = q > 0.3 ? q : -1;
+                dp[at(i, j)] = qMax(qMax(dp.at(at(i + 1, j)), dp.at(at(i, j + 1))), v.at(i * m + j) > 0 ? v.at(i * m + j) + dp.at(at(i + 1, j + 1)) : 0.0);
+            }
+        for (int i = 0, j = 0; i < n && j < m;) {
+            if (v.at(i * m + j) > 0 && dp.at(at(i, j)) <= v.at(i * m + j) + dp.at(at(i + 1, j + 1)) + 1e-12) out.append({a0 + i++, b0 + j++});
+            else if (dp.at(at(i + 1, j)) >= dp.at(at(i, j + 1))) ++i;
+            else ++j;
+        }
+        return out;
+    }
+    void pairNotes(const QDomElement &a, const QDomElement &b)
+    {
+        for (const QString &k : {QStringLiteral("footnote"), QStringLiteral("endnote")}) {
+            QList<QDomElement> x, y;
+            collectByLocal(a, k + QStringLiteral("Reference"), x);
+            collectByLocal(b, k + QStringLiteral("Reference"), y);
+            // unchanged notes pair by text; the changed ones pair in order
+            QList<QString> cx, cy;
+            for (const QDomElement &e : x) { const QString id = mpAttrLocal(e, QStringLiteral("id")); if (o.noteKey(k, id) == QLatin1String("changed")) cx.append(k + QLatin1Char(':') + id); }
+            for (const QDomElement &e : y) { const QString id = mpAttrLocal(e, QStringLiteral("id")); if (n.noteKey(k, id) == QLatin1String("changed") && !noteMap.contains(k + QLatin1Char(':') + id)) cy.append(k + QLatin1Char(':') + id); }
+            for (int i = 0; i < qMin(cx.size(), cy.size()); ++i) if (!pairedNotes.contains(cx.at(i))) { pairedNotes.insert(cx.at(i)); notePairs.append({cx.at(i), cy.at(i)}); }
+        }
+    }
+    void deleteBlock(QDomElement e) { wholeBlock(e, Del); }
+    /// Marks everything inside the block, which already is in the old document tree or is a fresh copy, as deleted or inserted.
+    void wholeBlock(QDomElement e, Op op)
+    {
+        const QString t = mpLocalTag(e);
+        if (t == QLatin1String("p")) {
+            // the copy of an inserted paragraph is already remapped, so it is read as old content
+            const QList<Atom> list = atoms(e, o, oPart);
+            QDomElement tmp = make(QStringLiteral("p"));
+            Sink s;
+            s.parent = tmp;
+            for (const Atom &a : list) emitLocal(s, a, op);
+            const QDomElement ppr = childByLocal(e, QStringLiteral("pPr"));
+            for (QDomNode ch = e.firstChild(); !ch.isNull();) { const QDomNode next = ch.nextSibling(); if (ch != ppr) e.removeChild(ch); ch = next; }
+            while (tmp.hasChildNodes()) e.appendChild(tmp.firstChild());
+            markParagraph(e, op);
+        } else if (t == QLatin1String("tr")) {
+            QDomElement pr = childByLocal(e, QStringLiteral("trPr"));
+            if (pr.isNull()) {
+                pr = make(QStringLiteral("trPr"));
+                const QDomElement ex = childByLocal(e, QStringLiteral("tblPrEx"));
+                if (ex.isNull()) e.insertBefore(pr, e.firstChild()); else e.insertAfter(pr, ex);
+            }
+            pr.appendChild(revision(op == Del ? QStringLiteral("del") : QStringLiteral("ins")));
+            ++(op == Del ? deletions : insertions);
+            inside(e, op);
+        } else {
+            inside(e, op);
+        }
+    }
+    void inside(QDomElement e, Op op)
+    {
+        QList<QDomElement> list;
+        for (QDomElement ch = e.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+            const QString t = mpLocalTag(ch);
+            if (t == QLatin1String("p") || t == QLatin1String("tr") || t == QLatin1String("tbl") || t == QLatin1String("tc") || t == QLatin1String("sdt") || t == QLatin1String("sdtContent") || t == QLatin1String("customXml")) list.append(ch);
+        }
+        for (QDomElement &x : list) wholeBlock(x, op);
+    }
+    /// Emits content that already belongs to the old tree with an insertion or deletion mark.
+    void emitLocal(Sink &s, const Atom &a, Op op)
+    {
+        if (op == Del) { emitAtom(s, a, a.kind == Atom::Mark ? Keep : Del); return; }
+        if (a.kind == Atom::Mark) { emitAtom(s, a, Keep); return; }
+        if (a.kind == Atom::Group) { for (const Atom &c : a.children) emitLocal(s, c, op); return; }
+        if (a.kind == Atom::Container) {
+            closeWrap(s);
+            Sink in;
+            in.parent = shell(a, false, s.parent);
+            for (const Atom &c : a.children) emitLocal(in, c, op);
+            return;
+        }
+        setOp(s, Ins);
+        if (!a.inRun) { closeRun(s); host(s).appendChild(a.el.cloneNode(true)); return; }
+        openRun(s, a.rpr, false, a.format);
+        if (a.kind == Atom::Text) {
+            if (s.text.isNull()) {
+                s.text = make(QStringLiteral("t"));
+                s.text.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
+                s.run.appendChild(s.text);
+            }
+            const QString allText = s.text.text() + a.text;
+            while (s.text.hasChildNodes()) s.text.removeChild(s.text.firstChild());
+            s.text.appendChild(doc().createTextNode(allText));
+        } else {
+            s.text = QDomElement();
+            s.run.appendChild(a.el.cloneNode(true));
+        }
+    }
+
+    void modifyParagraph(const Block &a, const Block &b)
+    {
+        pairNotes(a.el, b.el);
+        bool textChanged = false, formatChanged = false;
+        const QDomElement oldPpr = childByLocal(a.el, QStringLiteral("pPr")).cloneNode(true).toElement(), newPpr = childByLocal(b.el, QStringLiteral("pPr"));
+        const QString la = layoutPrint(a.el, o, oPart), lb = layoutPrint(b.el, n, nPart);
+        sections(a.el, b.el);
+        if (a.key == b.key) return;
+        rewrite(a.el, atoms(a.el, o, oPart), atoms(b.el, n, nPart), textChanged, formatChanged);
+        if (la != lb) { formatChanged = true; changeLayout(a.el, newPpr, true, oldPpr, false); }
+        if (textChanged) change(tcDepth > 0 ? QStringLiteral("table_cell_modified") : QStringLiteral("paragraph_modified"), a.path, b.path, a.index, b.index, a.text, b.text, cellNote);
+        if (formatChanged) change(QStringLiteral("formatting_changed"), a.path, b.path, a.index, b.index, a.text, b.text, la != lb ? QStringLiteral("оформление абзаца") : QStringLiteral("оформление текста"));
+    }
+    int tcDepth = 0;
+    QString cellNote;
+
+    void sections(const QDomElement &a, const QDomElement &b)
+    {
+        const QDomElement x = childByLocal(childByLocal(a, QStringLiteral("pPr")), QStringLiteral("sectPr")), y = childByLocal(childByLocal(b, QStringLiteral("pPr")), QStringLiteral("sectPr"));
+        if (x.isNull() && y.isNull()) return;
+        if (sectionPrint(x, o, oPart) != sectionPrint(y, n, nPart)) notShown(QStringLiteral("section_changed"), QStringLiteral("Изменён раздел документа (формат листа, поля или разрыв раздела). Правками это не показано: проверьте параметры страницы."));
+    }
+    static QString sectionPrint(const QDomElement &e, const Side &s, const QString &part)
+    {
+        if (e.isNull()) return {};
+        QDomElement c = e.cloneNode(true).toElement();
+        for (const QString &t : {QStringLiteral("headerReference"), QStringLiteral("footerReference")})
+            for (QDomElement x = childByLocal(c, t); !x.isNull(); x = childByLocal(c, t)) c.removeChild(x);
+        return s.print(c, part);
+    }
+
+    static QList<QDomElement> cells(const QDomElement &tr)
+    {
+        QList<QDomElement> out;
+        for (QDomElement ch = tr.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+            if (mpLocalTag(ch) == QLatin1String("tc")) out.append(ch);
+            else if (mpLocalTag(ch) == QLatin1String("sdt")) out += cells(childByLocal(ch, QStringLiteral("sdtContent")));
+            else if (mpLocalTag(ch) == QLatin1String("customXml")) out += cells(ch);
+        }
+        return out;
+    }
+    static QList<QDomElement> rows(const QDomElement &tbl)
+    {
+        QList<QDomElement> out;
+        for (QDomElement ch = tbl.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+            if (mpLocalTag(ch) == QLatin1String("tr")) out.append(ch);
+            else if (mpLocalTag(ch) == QLatin1String("sdt")) out += rows(childByLocal(ch, QStringLiteral("sdtContent")));
+            else if (mpLocalTag(ch) == QLatin1String("customXml")) out += rows(ch);
+        }
+        return out;
+    }
+    static QString shapeOf(const QDomElement &tr)
+    {
+        QStringList l;
+        for (const QDomElement &tc : cells(tr)) {
+            const QDomElement pr = childByLocal(tc, QStringLiteral("tcPr")), vm = childByLocal(pr, QStringLiteral("vMerge"));
+            l.append(mpAttrLocal(childByLocal(pr, QStringLiteral("gridSpan")), QStringLiteral("val")) + QLatin1Char('/') + (vm.isNull() ? QString() : QStringLiteral("v") + mpAttrLocal(vm, QStringLiteral("val"))));
+        }
+        return l.join(QLatin1Char(';'));
+    }
+    void modifyTable(const Block &a, const Block &b)
+    {
+        pairNotes(a.el, b.el);
+        if (a.key == b.key) return;
+        const QList<QDomElement> ra = rows(a.el), rb = rows(b.el);
+        QStringList ka, kb;
+        QList<Block> ba, bb;
+        const auto describe = [&](const QList<QDomElement> &l, const Side &s, const QString &part, QStringList &k, QList<Block> &out) {
+            for (const QDomElement &tr : l) {
+                Block x;
+                x.kind = shapeOf(tr);
+                x.text = plainText(tr);
+                for (const QString &w : textTokens(x.text)) if (!w.trimmed().isEmpty() && w != QLatin1String("|")) x.words.insert(w);
+                out.append(x);
+                k.append(s.print(tr, part));
+            }
+        };
+        describe(ra, o, oPart, ka, ba);
+        describe(rb, n, nPart, kb, bb);
+        Pairs same = lcsPairs(ka, kb), all;
+        same.append({int(ra.size()), int(rb.size())});
+        int i = 0, j = 0;
+        for (const auto &p : std::as_const(same)) {
+            Pairs gap = alike(i, p.first, j, p.second, [&](int x, int y) { return ba.at(x).kind == bb.at(y).kind ? likeness(ba.at(x), bb.at(y)) + (ra.size() == rb.size() && x == y ? 0.31 : 0.0) : -1.0; });
+            all += gap;
+            if (p.first < ra.size()) all.append(p);
+            i = p.first + 1;
+            j = p.second + 1;
+        }
+        all.append({int(ra.size()), int(rb.size())});
+        i = j = 0;
+        QDomElement last; // the previous row in the old tree
+        for (const auto &p : std::as_const(all)) {
+            for (; i < p.first; ++i) {
+                change(QStringLiteral("table_row_deleted"), a.path + QStringLiteral("/tr[%1]").arg(i), QString(), a.index, b.index, ba.at(i).text, QString(), QStringLiteral("row=%1").arg(i));
+                wholeBlock(ra.at(i), Del);
+                last = ra.at(i);
+            }
+            for (; j < p.second; ++j) {
+                change(QStringLiteral("table_row_inserted"), a.path, b.path + QStringLiteral("/tr[%1]").arg(j), a.index, b.index, QString(), bb.at(j).text, QStringLiteral("row=%1").arg(j));
+                QDomElement tr = take(rb.at(j));
+                if (!last.isNull()) last.parentNode().insertAfter(tr, last);
+                else if (!ra.isEmpty()) ra.first().parentNode().insertBefore(tr, ra.first());
+                else a.el.toElement().appendChild(tr);
+                wholeBlock(tr, Ins);
+                last = tr;
+            }
+            if (p.first >= ra.size()) break;
+            last = ra.at(i);
+            if (ka.at(i) != kb.at(j)) {
+                const QList<QDomElement> ca = cells(ra.at(i)), cb = cells(rb.at(j));
+                if (o.print(childByLocal(ra.at(i), QStringLiteral("trPr")), oPart) != n.print(childByLocal(rb.at(j), QStringLiteral("trPr")), nPart)) tableLook(a, b);
+                for (int c = 0; c < ca.size(); ++c) {
+                    if (o.print(childByLocal(ca.at(c), QStringLiteral("tcPr")), oPart) != n.print(childByLocal(cb.at(c), QStringLiteral("tcPr")), nPart)) tableLook(a, b);
+                    const QString was = cellNote;
+                    cellNote = QStringLiteral("row=%1,col=%2").arg(i).arg(c);
+                    ++tcDepth;
+                    container(ca.at(c), cb.at(c), a.path + QStringLiteral("/tr[%1]/tc[%2]").arg(i).arg(c), b.path + QStringLiteral("/tr[%1]/tc[%2]").arg(j).arg(c));
+                    --tcDepth;
+                    cellNote = was;
+                }
+            } else {
+                pairNotes(ra.at(i), rb.at(j));
+            }
+            ++i;
+            ++j;
+        }
+        for (const QString &t : {QStringLiteral("tblPr"), QStringLiteral("tblGrid")}) if (o.print(childByLocal(a.el, t), oPart) != n.print(childByLocal(b.el, t), nPart)) tableLook(a, b);
+    }
+    QSet<QString> tableLooks;
+    void tableLook(const Block &a, const Block &b)
+    {
+        if (tableLooks.contains(oPart + a.path)) return;
+        tableLooks.insert(oPart + a.path);
+        change(QStringLiteral("formatting_changed"), a.path, b.path, a.index, b.index, QString(), QString(), QStringLiteral("оформление таблицы"));
+        const QString w = QStringLiteral("Изменено оформление таблиц (ширина, границы, заливка). Правками это не показано, остаётся прежний вид.");
+        if (!rep.warnings.contains(w)) rep.warnings.append(w);
+    }
+    void modify(const Block &a, const Block &b)
+    {
+        if (a.kind == QLatin1String("p")) modifyParagraph(a, b);
+        else if (a.kind == QLatin1String("tbl")) modifyTable(a, b);
+        else if (a.key != b.key && (a.kind == QLatin1String("sdt") || a.kind == QLatin1String("customXml"))) {
+            const bool s = a.kind == QLatin1String("sdt");
+            container(s ? childByLocal(a.el, QStringLiteral("sdtContent")) : a.el, s ? childByLocal(b.el, QStringLiteral("sdtContent")) : b.el, a.path, b.path);
+        } else if (a.key != b.key) {
+            notShown(QStringLiteral("unknown_block_changed"), QStringLiteral("Изменён блок «%1», который нельзя показать правками. Оставлен прежний.").arg(a.kind));
+        } else {
+            pairNotes(a.el, b.el);
+        }
+    }
+
+    /// Compares the blocks of a body, cell, header, note or content control and writes the result into the old tree.
+    void container(QDomElement oldBox, const QDomElement &newBox, const QString &oldPath, const QString &newPath)
+    {
+        const QList<Block> a = blocks(oldBox, o, oPart, oldPath), b = blocks(newBox, n, nPart, newPath);
+        QStringList ka, kb;
+        for (const Block &x : a) ka.append(x.key);
+        for (const Block &x : b) kb.append(x.key);
+        Pairs same = lcsPairs(ka, kb), all;
+        const int na = int(a.size()), nb = int(b.size());
+        same.append({na, nb});
+        int i = 0, j = 0;
+        for (const auto &p : std::as_const(same)) {
+            all += alike(i, p.first, j, p.second, [&](int x, int y) {
+                const double q = likeness(a.at(x), b.at(y));
+                return q < 0 ? q : a.at(x).kind != QLatin1String("p") ? q + 0.5 : p.first - i == 1 && p.second - j == 1 ? q + 0.31 : q;
+            });
+            if (p.first < na) all.append(p);
+            i = p.first + 1;
+            j = p.second + 1;
+        }
+        // The mark of the last paragraph cannot be deleted or inserted. When only one side has a tail of paragraphs after the last
+        // common one, the marks shift by one paragraph; otherwise both last paragraphs are compared with each other.
+        int tailFrom = -1;
+        Op tail = Keep;
+        const auto paragraphs = [](const QList<Block> &l, int from) { for (int k = from; k < l.size(); ++k) if (l.at(k).kind != QLatin1String("p")) return false; return true; };
+        if (na > 0 && nb > 0 && a.last().kind == QLatin1String("p") && b.last().kind == QLatin1String("p")) {
+            const auto end = all.isEmpty() ? QPair<int, int>(-1, -1) : all.last();
+            if (end.first != na - 1 || end.second != nb - 1) {
+                if (end.second == nb - 1 && b.at(end.second).kind == QLatin1String("p") && paragraphs(a, end.first)) { tail = Del; tailFrom = end.first; }
+                else if (end.first == na - 1 && a.at(end.first).kind == QLatin1String("p") && paragraphs(b, end.second)) { tail = Ins; tailFrom = end.first; }
+                else {
+                    while (!all.isEmpty() && (all.last().first == na - 1 || all.last().second == nb - 1)) all.removeLast();
+                    all.append({na - 1, nb - 1});
+                }
+            }
+        }
+        // moved blocks are reported as such and written as a deletion with an insertion
+        QHash<QString, QList<int>> gone;
+        {
+            QSet<int> pa, pb;
+            for (const auto &p : std::as_const(all)) { pa.insert(p.first); pb.insert(p.second); }
+            for (int x = 0; x < na; ++x) if (!pa.contains(x) && !a.at(x).text.trimmed().isEmpty()) gone[a.at(x).key].append(x);
+            for (int y = 0; y < nb; ++y) {
+                if (pb.contains(y) || gone.value(b.at(y).key).isEmpty()) continue;
+                const int x = gone[b.at(y).key].takeFirst();
+                change(QStringLiteral("block_moved"), a.at(x).path, b.at(y).path, x, y, a.at(x).text, b.at(y).text, a.at(x).kind == QLatin1String("tbl") ? QStringLiteral("table_moved") : QStringLiteral("paragraph_moved"));
+                movedOld.insert(oPart + a.at(x).path);
+                movedNew.insert(oPart + b.at(y).path);
+            }
+        }
+        all.append({na, nb});
+        i = j = 0;
+        QDomElement last, tailKeep;
+        QList<QDomElement> tailBlocks;
+        const QDomElement first = a.isEmpty() ? QDomElement() : a.first().el;
+        const QDomElement keepPpr = tail == Keep ? QDomElement() : childByLocal(a.at(tailFrom).el, QStringLiteral("pPr")).cloneNode(true).toElement();
+        for (const auto &p : std::as_const(all)) {
+            if (AiToolCancellation::isCancelled()) return;
+            for (; i < p.first; ++i) {
+                const Block &x = a.at(i);
+                if (!movedOld.contains(oPart + x.path)) change(x.kind == QLatin1String("tbl") ? QStringLiteral("table_deleted") : QStringLiteral("paragraph_deleted"), x.path, QString(), i, -1, x.text, QString(), cellNote);
+                if (!childByLocal(childByLocal(x.el, QStringLiteral("pPr")), QStringLiteral("sectPr")).isNull()) notShown(QStringLiteral("section_changed"), QStringLiteral("Удалён разрыв раздела. Правками это не показано: проверьте параметры страницы."));
+                if (known(x.kind)) wholeBlock(x.el, Del);
+                else notShown(QStringLiteral("unknown_block_changed"), QStringLiteral("Удалён блок «%1», который нельзя показать правками.").arg(x.kind));
+                last = x.el;
+                if (tail == Del && i > tailFrom) tailBlocks.append(x.el);
+            }
+            for (; j < p.second; ++j) {
+                const Block &y = b.at(j);
+                if (!movedNew.contains(oPart + y.path)) change(y.kind == QLatin1String("tbl") ? QStringLiteral("table_inserted") : QStringLiteral("paragraph_inserted"), QString(), y.path, -1, j, QString(), y.text, cellNote);
+                if (!childByLocal(childByLocal(y.el, QStringLiteral("pPr")), QStringLiteral("sectPr")).isNull()) notShown(QStringLiteral("section_changed"), QStringLiteral("Добавлен разрыв раздела. Правками это не показано: проверьте параметры страницы."));
+                if (!known(y.kind)) { notShown(QStringLiteral("unknown_block_changed"), QStringLiteral("Добавлен блок «%1», который нельзя показать правками.").arg(y.kind)); continue; }
+                QDomElement c = take(y.el);
+                place(oldBox, c, last, first);
+                wholeBlock(c, Ins);
+                last = c;
+                if (tail == Ins && p.first == na && i == na) tailBlocks.append(c);
+            }
+            if (p.first >= na) break;
+            modify(a.at(i), b.at(j));
+            last = a.at(i).el;
+            if (tail != Keep && i == tailFrom) tailKeep = last;
+            ++i;
+            ++j;
+        }
+        if (tail != Keep && !tailBlocks.isEmpty()) {
+            // K D1 D2: the marks of K and D1 go, the mark of D2 becomes the mark of K (and the same for insertions)
+            QDomElement end = tailBlocks.last();
+            QDomElement rpr = childByLocal(pprOf(end), QStringLiteral("rPr"));
+            QDomElement mark = childByLocal(rpr, tail == Del ? QStringLiteral("del") : QStringLiteral("ins"));
+            revisions.removeAll(mpAttrLocal(mark, QStringLiteral("id")));
+            rpr.removeChild(mark);
+            if (!rpr.hasChildNodes()) rpr.parentNode().removeChild(rpr);
+            markParagraph(tailKeep, tail);
+            const QDomElement endPpr = childByLocal(end, QStringLiteral("pPr")).cloneNode(true).toElement(), keptPpr = childByLocal(tailKeep, QStringLiteral("pPr"));
+            if (tail == Del) {
+                // rejected: the old last paragraph; accepted: K, whose layout is already the new one
+                if (o.print(layoutOnly(endPpr), oPart) != o.print(layoutOnly(keptPpr), oPart)) changeLayout(end, keptPpr, false, endPpr, false);
+            } else if (o.print(layoutOnly(endPpr), oPart) != (keepPpr.isNull() ? QString() : o.print(layoutOnly(keepPpr), oPart))) {
+                changeLayout(end, endPpr, false, keepPpr, false);
+            }
+        }
+    }
+    QSet<QString> movedOld, movedNew;
+    static bool known(const QString &t) { return t == QLatin1String("p") || t == QLatin1String("tbl") || t == QLatin1String("sdt") || t == QLatin1String("customXml"); }
+    static void place(QDomElement box, const QDomElement &c, const QDomElement &last, const QDomElement &first)
+    {
+        if (!last.isNull()) { last.parentNode().insertAfter(c, last); return; }
+        if (!first.isNull()) { first.parentNode().insertBefore(c, first); return; }
+        const QDomElement sect = childByLocal(box, QStringLiteral("sectPr")), pr = childByLocal(box, QStringLiteral("tcPr"));
+        if (!sect.isNull()) box.insertBefore(c, sect);
+        else if (!pr.isNull()) box.insertAfter(c, pr);
+        else box.appendChild(c);
+    }
+
+    // ---------- the whole document ----------
+    static QList<QDomElement> sectionList(const QDomElement &body) { QList<QDomElement> l; collectByLocal(body, QStringLiteral("sectPr"), l); return l; }
+    void run()
+    {
+        const auto body = [](Side &s) { return childByLocal(s.parts[s.mainPart].documentElement(), QStringLiteral("body")); };
+        const QDomElement ob = body(o), nb = body(n);
+        // headers are paired by section and purpose before the text is changed
+        QList<QPair<QString, QString>> headerPairs;
+        const QList<QDomElement> so = sectionList(ob), sn = sectionList(nb);
+        bool headersDiffer = false;
+        const auto refs = [](const QDomElement &sect, const Side &s) {
+            QHash<QString, QString> m;
+            for (QDomElement ch = sect.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
+                const QString t = mpLocalTag(ch);
+                if (t != QLatin1String("headerReference") && t != QLatin1String("footerReference")) continue;
+                QString type = mpAttrLocal(ch, QStringLiteral("type"));
+                if (type.isEmpty()) type = QStringLiteral("default");
+                m.insert(t + QLatin1Char('/') + type, s.rels.value(s.mainPart).value(mpAttrLocal(ch, QStringLiteral("id"))).resolvedPartPath);
+            }
+            return m;
+        };
+        QHash<QString, QString> used;
+        for (int k = 0; k < qMax(so.size(), sn.size()); ++k) {
+            const auto x = k < so.size() ? refs(so.at(k), o) : QHash<QString, QString>(), y = k < sn.size() ? refs(sn.at(k), n) : QHash<QString, QString>();
+            QStringList keys = x.keys() + y.keys();
+            keys.removeDuplicates();
+            keys.sort();
+            for (const QString &key : keys) {
+                if (!x.contains(key) || !y.contains(key)) { headersDiffer = true; continue; }
+                if (!used.contains(x.value(key))) { used.insert(x.value(key), y.value(key)); headerPairs.append({x.value(key), y.value(key)}); }
+                else if (used.value(x.value(key)) != y.value(key) && n.pkg.partBytes(used.value(x.value(key))) != n.pkg.partBytes(y.value(key))) headersDiffer = true;
+            }
+        }
+        oPart = o.mainPart;
+        nPart = n.mainPart;
+        const QDomElement lastO = childByLocal(ob, QStringLiteral("sectPr")), lastN = childByLocal(nb, QStringLiteral("sectPr"));
+        if (sectionPrint(lastO, o, oPart) != sectionPrint(lastN, n, nPart)) notShown(QStringLiteral("section_changed"), QStringLiteral("Изменён раздел документа (формат листа, поля или разрыв раздела). Правками это не показано: проверьте параметры страницы."));
+        container(ob, nb, QStringLiteral("body"), QStringLiteral("body"));
+        dirty.insert(oPart);
+        if (headersDiffer) notShown(QStringLiteral("headers_differ"), QStringLiteral("Колонтитулы добавлены, удалены или назначены другим разделам. Правками это не показано: проверьте колонтитулы."));
+        for (const auto &p : std::as_const(headerPairs)) {
+            QString err;
+            if (!o.dom(p.first, &err) || !n.dom(p.second, &err)) { notShown(QStringLiteral("part_unreadable"), QStringLiteral("Колонтитул %1 не прочитан: %2").arg(p.first, err), p.first); continue; }
+            oPart = p.first;
+            nPart = p.second;
+            const int before = int(revisions.size());
+            container(o.parts[oPart].documentElement(), n.parts[nPart].documentElement(), oPart, nPart);
+            if (revisions.size() != before) dirty.insert(oPart);
+        }
+        for (int k = 0; k < notePairs.size(); ++k) { // the list may grow while notes are compared
+            const auto p = notePairs.at(k);
+            const QString kind = p.first.section(QLatin1Char(':'), 0, 0) + QLatin1Char('s');
+            oPart = partByRelType(o.pkg, o.audit, kind);
+            nPart = partByRelType(n.pkg, n.audit, kind);
+            container(o.notes.value(p.first), n.notes.value(p.second), oPart + QLatin1Char('/') + p.first, nPart + QLatin1Char('/') + p.second);
+            dirty.insert(oPart);
+        }
+        compareShared();
+    }
+    void compareShared()
+    {
+        oPart = partByRelType(o.pkg, o.audit, QStringLiteral("styles"));
+        QStringList changed;
+        for (auto it = o.styles.cbegin(); it != o.styles.cend(); ++it)
+            if (n.styles.contains(it.key()) && o.print(it.value(), oPart) != n.print(n.styles.value(it.key()), QString())) changed.append(mpAttrLocal(childByLocal(it.value(), QStringLiteral("name")), QStringLiteral("val")));
+        const auto defaults = [](Side &s) { QString t; s.each(QStringLiteral("styles"), QStringLiteral("docDefaults"), [&](const QDomElement &e) { t += s.print(e, QString()); }); return t; };
+        if (defaults(o) != defaults(n)) changed.append(QStringLiteral("оформление по умолчанию"));
+        if (!changed.isEmpty()) {
+            changed.sort();
+            change(QStringLiteral("formatting_changed"), QString(), QString(), -1, -1, QString(), QString(), QStringLiteral("стили: ") + changed.join(QStringLiteral(", ")));
+            rep.warnings.append(QStringLiteral("Изменены стили: %1. Правками это не показано, в файле остаются прежние стили.").arg(changed.mid(0, 12).join(QStringLiteral(", "))));
+        }
+        const auto remarks = [](Side &s) { QString t; const QString part = partByRelType(s.pkg, s.audit, QStringLiteral("comments")); s.each(QStringLiteral("comments"), QStringLiteral("comment"), [&](const QDomElement &e) { t += s.content(e, part); }); return t; };
+        if (remarks(o) != remarks(n)) rep.warnings.append(QStringLiteral("Примечания в документах разные. В файл с правками входят только примечания старого документа."));
+        oPart = o.mainPart;
+    }
+};
+
+/// Tracked changes left in a source make "old" and "new" ambiguous.
+bool hasOpenRevisions(Side &s)
+{
+    QStringList parts{s.mainPart};
+    for (const AiOoxmlRelationship &r : s.rels.value(s.mainPart)) {
+        if (r.type.endsWith(QLatin1String("/header")) || r.type.endsWith(QLatin1String("/footer")) || r.type.endsWith(QLatin1String("/footnotes")) || r.type.endsWith(QLatin1String("/endnotes"))) parts.append(r.resolvedPartPath);
+    }
+    for (const QString &p : std::as_const(parts)) {
+        QDomDocument *d = s.dom(p);
+        if (!d) continue;
+        std::function<bool(const QDomElement &)> find = [&](const QDomElement &e) {
+            for (QDomElement ch = e.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) if (isRevisionTag(mpLocalTag(ch)) || find(ch)) return true;
+            return false;
+        };
+        if (find(d->documentElement())) return true;
+    }
+    return false;
 }
 
-struct TablePlanItem {
-    enum Kind { MatchModify = 0, InsertRow, DeleteRow };
-    Kind kind = MatchModify;
-    int oldRowIdx = -1;
-    int newRowIdx = -1;
-};
-
-struct BlockAction {
-    enum Kind {
-        ModifiedParagraph = 0,
-        ModifiedTable,
-        DeletedParagraph,
-        InsertedParagraph,
-        MovedParagraphSourceDel,
-        MovedParagraphDestIns,
-        Incomparable
-    };
-    Kind kind = ModifiedParagraph;
-    int oldBlockIdx = -1;
-    int newBlockIdx = -1;
-    int anchorOldBlockIdx = -1; // insert before this old block index (or before sectPr if < 0)
-    QList<TablePlanItem> tablePlan;
-    QString incomparableReason;
-};
-
-bool analyzeDiffAndPlan(const AiWordDocumentModel &oldModel,
-                        const AiWordDocumentModel &newModel,
-                        const QList<DomBlockInfo> &oldBlocks,
-                        const QList<DomBlockInfo> &newBlocks,
-                        AiWordDiffReport &reportOut,
-                        QList<BlockAction> &actionsOut)
+bool prepare(const QString &oldPath, const QString &newPath, Side &o, Side &n, AiWordDiffReport &rep)
 {
-    actionsOut.clear();
-    reportOut.identical = false;
-    reportOut.redlineSupported = true;
-
-    if (!oldModel.trackedChanges.isEmpty() || !newModel.trackedChanges.isEmpty()) {
+    QString err;
+    if (!o.load(oldPath, &err) || !n.load(newPath, &err)) {
+        rep.error = err;
+        return false;
+    }
+    rep.oldRevisionSha256 = QString::fromLatin1(o.pkg.packageSha256().toHex());
+    rep.newRevisionSha256 = QString::fromLatin1(n.pkg.packageSha256().toHex());
+    o.other = &n;
+    n.other = &o;
+    if (hasOpenRevisions(o) || hasOpenRevisions(n)) {
         AiWordDiffItem item;
         item.kind = QStringLiteral("incomparable");
-        item.partPath = QStringLiteral("word/document.xml");
+        item.partPath = o.mainPart;
         item.incomparable = true;
         item.incomparableReason = QStringLiteral("source_has_unresolved_tracked_changes");
-        item.detail = QStringLiteral("Исходные документы содержат неразобранные отслеживаемые правки; redline остановлен до устранения конфликта.");
-        reportOut.incomparableItems.append(item);
-        reportOut.redlineSupported = false;
+        item.detail = QStringLiteral("В исходных документах есть непринятые правки. Примите или отклоните их и повторите сравнение.");
+        rep.incomparableItems.append(item);
+        rep.redlineSupported = false;
     }
-
-    if (!oldModel.unsupportedFeatures.isEmpty() || !newModel.unsupportedFeatures.isEmpty()) {
-        AiWordDiffItem item;
-        item.kind = QStringLiteral("incomparable");
-        item.partPath = QStringLiteral("word/document.xml");
-        item.incomparable = true;
-        item.incomparableReason = QStringLiteral("unsupported_parts_present");
-        item.detail = QStringLiteral("Обнаружены неподдерживаемые части OOXML в сравниваемых документах.");
-        reportOut.incomparableItems.append(item);
-        reportOut.warnings.append(item.detail);
-    }
-
-    const QList<QPair<int, int>> anchors = computeWeightedLcsAnchors(oldBlocks, newBlocks);
-
-    // Check anchored pairs for formatting changes even when text matches
-    for (const auto &anch : anchors) {
-        const DomBlockInfo &ob = oldBlocks.at(anch.first);
-        const DomBlockInfo &nb = newBlocks.at(anch.second);
-        if (!ob.isTable && ob.formatSig != nb.formatSig) {
-            AiWordDiffItem fmt;
-            fmt.kind = QStringLiteral("formatting_changed");
-            fmt.partPath = QStringLiteral("word/document.xml");
-            fmt.oldBlockPath = ob.blockPath;
-            fmt.newBlockPath = nb.blockPath;
-            fmt.oldIndex = ob.index;
-            fmt.newIndex = nb.index;
-            fmt.oldText = ob.plainText;
-            fmt.newText = nb.plainText;
-            fmt.detail = QStringLiteral("old=%1 | new=%2").arg(ob.formatSig, nb.formatSig);
-            reportOut.changes.append(fmt);
-        }
-    }
-
-    // Collect unmatched blocks
-    QSet<int> anchoredOld;
-    QSet<int> anchoredNew;
-    for (const auto &a : anchors) {
-        anchoredOld.insert(a.first);
-        anchoredNew.insert(a.second);
-    }
-
-    // Detect moved blocks across unmatched indices (exact key match)
-    QHash<int, int> moveOldToNew;
-    QHash<int, int> moveNewToOld;
-    for (int oi = 0; oi < oldBlocks.size(); ++oi) {
-        if (anchoredOld.contains(oi)) continue;
-        for (int nj = 0; nj < newBlocks.size(); ++nj) {
-            if (anchoredNew.contains(nj) || moveNewToOld.contains(nj)) continue;
-            if (oldBlocks.at(oi).exactMatchKey == newBlocks.at(nj).exactMatchKey) {
-                moveOldToNew.insert(oi, nj);
-                moveNewToOld.insert(nj, oi);
-
-                AiWordDiffItem mv;
-                mv.kind = QStringLiteral("block_moved");
-                mv.partPath = QStringLiteral("word/document.xml");
-                mv.oldBlockPath = oldBlocks.at(oi).blockPath;
-                mv.newBlockPath = newBlocks.at(nj).blockPath;
-                mv.oldIndex = oi;
-                mv.newIndex = nj;
-                mv.oldText = oldBlocks.at(oi).plainText;
-                mv.newText = newBlocks.at(nj).plainText;
-                mv.detail = oldBlocks.at(oi).isTable ? QStringLiteral("table_moved") : QStringLiteral("paragraph_moved");
-                reportOut.changes.append(mv);
-
-                if (oldBlocks.at(oi).isTable) {
-                    AiWordDiffItem inc;
-                    inc.kind = QStringLiteral("incomparable");
-                    inc.partPath = QStringLiteral("word/document.xml");
-                    inc.oldBlockPath = mv.oldBlockPath;
-                    inc.newBlockPath = mv.newBlockPath;
-                    inc.incomparable = true;
-                    inc.incomparableReason = QStringLiteral("moved_table_redline_unsupported");
-                    reportOut.incomparableItems.append(inc);
-                    reportOut.redlineSupported = false;
-                } else {
-                    BlockAction delAct;
-                    delAct.kind = BlockAction::MovedParagraphSourceDel;
-                    delAct.oldBlockIdx = oi;
-                    actionsOut.append(delAct);
-
-                    BlockAction insAct;
-                    insAct.kind = BlockAction::MovedParagraphDestIns;
-                    insAct.newBlockIdx = nj;
-                    // Anchor new insertion before the next anchored old block covering newBlocks[nj]
-                    int nextOldAnchor = -1;
-                    for (const auto &a : anchors) {
-                        if (a.second > nj) {
-                            nextOldAnchor = a.first;
-                            break;
-                        }
-                    }
-                    insAct.anchorOldBlockIdx = nextOldAnchor;
-                    actionsOut.append(insAct);
-                }
-                break;
-            }
-        }
-    }
-
-    // Walk segments between anchors for modified/inserted/deleted blocks
-    QList<QPair<int, int>> sentinels = anchors;
-    sentinels.append({oldBlocks.size(), newBlocks.size()});
-
-    int prevO = 0;
-    int prevN = 0;
-    for (const auto &a : sentinels) {
-        QList<int> segOld;
-        for (int oi = prevO; oi < a.first; ++oi) {
-            if (!moveOldToNew.contains(oi)) segOld.append(oi);
-        }
-        QList<int> segNew;
-        for (int nj = prevN; nj < a.second; ++nj) {
-            if (!moveNewToOld.contains(nj)) segNew.append(nj);
-        }
-
-        const int common = qMin(segOld.size(), segNew.size());
-        for (int k = 0; k < common; ++k) {
-            const int oi = segOld.at(k);
-            const int nj = segNew.at(k);
-            const DomBlockInfo &ob = oldBlocks.at(oi);
-            const DomBlockInfo &nb = newBlocks.at(nj);
-
-            if (!ob.isTable && !nb.isTable) {
-                AiWordDiffItem ch;
-                ch.kind = (ob.plainText == nb.plainText) ? QStringLiteral("formatting_changed")
-                                                          : QStringLiteral("paragraph_modified");
-                ch.partPath = QStringLiteral("word/document.xml");
-                ch.oldBlockPath = ob.blockPath;
-                ch.newBlockPath = nb.blockPath;
-                ch.oldIndex = oi;
-                ch.newIndex = nj;
-                ch.oldText = ob.plainText;
-                ch.newText = nb.plainText;
-                if (ob.formatSig != nb.formatSig) {
-                    ch.detail = QStringLiteral("formatting:%1->%2").arg(ob.formatSig, nb.formatSig);
-                }
-                reportOut.changes.append(ch);
-
-                if (ob.plainText != nb.plainText) {
-                    BlockAction ba;
-                    ba.kind = BlockAction::ModifiedParagraph;
-                    ba.oldBlockIdx = oi;
-                    ba.newBlockIdx = nj;
-                    actionsOut.append(ba);
-                }
-            } else if (ob.isTable && nb.isTable) {
-                // Compare tables row-by-row if row counts are compatible
-                bool tableRedlinable = true;
-                for (const DomRowInfo &dr : ob.rows) {
-                    for (const DomCellInfo &dc : dr.cells) {
-                        if (dc.hasNestedTable || dc.gridSpan > 1) tableRedlinable = false;
-                    }
-                }
-                for (const DomRowInfo &dr : nb.rows) {
-                    for (const DomCellInfo &dc : dr.cells) {
-                        if (dc.hasNestedTable || dc.gridSpan > 1) tableRedlinable = false;
-                    }
-                }
-                if (!tableRedlinable || ob.rows.size() != nb.rows.size()) {
-                    AiWordDiffItem inc;
-                    inc.kind = QStringLiteral("incomparable");
-                    inc.partPath = QStringLiteral("word/document.xml");
-                    inc.oldBlockPath = ob.blockPath;
-                    inc.newBlockPath = nb.blockPath;
-                    inc.oldIndex = oi;
-                    inc.newIndex = nj;
-                    inc.incomparable = true;
-                    inc.incomparableReason = QStringLiteral("table_structure_changed");
-                    reportOut.incomparableItems.append(inc);
-                    reportOut.redlineSupported = false;
-                } else {
-                    BlockAction ba;
-                    ba.kind = BlockAction::ModifiedTable;
-                    ba.oldBlockIdx = oi;
-                    ba.newBlockIdx = nj;
-                    for (int r = 0; r < ob.rows.size(); ++r) {
-                        const DomRowInfo &orow = ob.rows.at(r);
-                        const DomRowInfo &nrow = nb.rows.at(r);
-                        if (orow.cells.size() != nrow.cells.size()) {
-                            AiWordDiffItem inc;
-                            inc.kind = QStringLiteral("incomparable");
-                            inc.partPath = QStringLiteral("word/document.xml");
-                            inc.oldBlockPath = ob.blockPath;
-                            inc.newBlockPath = nb.blockPath;
-                            inc.incomparable = true;
-                            inc.incomparableReason = QStringLiteral("table_row_col_mismatch");
-                            reportOut.incomparableItems.append(inc);
-                            reportOut.redlineSupported = false;
-                            break;
-                        }
-                        for (int c = 0; c < orow.cells.size(); ++c) {
-                            const DomCellInfo &oc = orow.cells.at(c);
-                            const DomCellInfo &nc = nrow.cells.at(c);
-                            if (oc.plainText != nc.plainText || oc.formatSig != nc.formatSig) {
-                                AiWordDiffItem ci;
-                                ci.kind = (oc.plainText != nc.plainText)
-                                              ? QStringLiteral("table_cell_modified")
-                                              : QStringLiteral("formatting_changed");
-                                ci.partPath = QStringLiteral("word/document.xml");
-                                ci.oldBlockPath = QStringLiteral("%1/tr[%2]/tc[%3]").arg(ob.blockPath).arg(r).arg(c);
-                                ci.newBlockPath = QStringLiteral("%1/tr[%2]/tc[%3]").arg(nb.blockPath).arg(r).arg(c);
-                                ci.oldIndex = oi;
-                                ci.newIndex = nj;
-                                ci.oldText = oc.plainText;
-                                ci.newText = nc.plainText;
-                                ci.detail = QStringLiteral("row=%1,col=%2").arg(r).arg(c);
-                                reportOut.changes.append(ci);
-                            }
-                        }
-                        ba.tablePlan.append(TablePlanItem{TablePlanItem::MatchModify, r, r});
-                    }
-                    actionsOut.append(ba);
-                }
-            } else {
-                AiWordDiffItem inc;
-                inc.kind = QStringLiteral("incomparable");
-                inc.partPath = QStringLiteral("word/document.xml");
-                inc.oldBlockPath = ob.blockPath;
-                inc.newBlockPath = nb.blockPath;
-                inc.incomparable = true;
-                inc.incomparableReason = QStringLiteral("block_kind_mismatch_paragraph_vs_table");
-                reportOut.incomparableItems.append(inc);
-                reportOut.redlineSupported = false;
-            }
-        }
-
-        for (int k = common; k < segOld.size(); ++k) {
-            const int oi = segOld.at(k);
-            const DomBlockInfo &ob = oldBlocks.at(oi);
-            AiWordDiffItem ch;
-            ch.kind = ob.isTable ? QStringLiteral("incomparable") : QStringLiteral("paragraph_deleted");
-            ch.partPath = QStringLiteral("word/document.xml");
-            ch.oldBlockPath = ob.blockPath;
-            ch.oldIndex = oi;
-            ch.oldText = ob.plainText;
-            if (ob.isTable) {
-                ch.incomparable = true;
-                ch.incomparableReason = QStringLiteral("table_deletion_redline_unsupported");
-                reportOut.incomparableItems.append(ch);
-                reportOut.redlineSupported = false;
-            } else {
-                reportOut.changes.append(ch);
-                BlockAction ba;
-                ba.kind = BlockAction::DeletedParagraph;
-                ba.oldBlockIdx = oi;
-                actionsOut.append(ba);
-            }
-        }
-
-        for (int k = common; k < segNew.size(); ++k) {
-            const int nj = segNew.at(k);
-            const DomBlockInfo &nb = newBlocks.at(nj);
-            AiWordDiffItem ch;
-            ch.kind = nb.isTable ? QStringLiteral("incomparable") : QStringLiteral("paragraph_inserted");
-            ch.partPath = QStringLiteral("word/document.xml");
-            ch.newBlockPath = nb.blockPath;
-            ch.newIndex = nj;
-            ch.newText = nb.plainText;
-            if (nb.isTable) {
-                ch.incomparable = true;
-                ch.incomparableReason = QStringLiteral("table_insertion_redline_unsupported");
-                reportOut.incomparableItems.append(ch);
-                reportOut.redlineSupported = false;
-            } else {
-                reportOut.changes.append(ch);
-                BlockAction ba;
-                ba.kind = BlockAction::InsertedParagraph;
-                ba.newBlockIdx = nj;
-                ba.anchorOldBlockIdx = (a.first < oldBlocks.size()) ? a.first : -1;
-                actionsOut.append(ba);
-            }
-        }
-
-        prevO = a.first + 1;
-        prevN = a.second + 1;
-    }
-
-    reportOut.identical = reportOut.changes.isEmpty() && reportOut.incomparableItems.isEmpty();
     return true;
 }
 
+/// w:trackRevisions has a fixed place in w:settings; anywhere else Word may report a damaged file.
 } // namespace
 
 QJsonObject AiWordDiffItem::toJson() const
@@ -855,58 +1463,20 @@ bool AiWordDiffRedlineEngine::compareDocuments(const QString &oldDocxPath,
                                                QString *errOut)
 {
     reportOut = AiWordDiffReport{};
-    if (AiToolCancellation::isCancelled()) {
-        reportOut.error = QStringLiteral("Сравнение документов отменено пользователем.");
-        if (errOut) *errOut = reportOut.error;
+    const auto fail = [&](const QString &e) {
+        reportOut.error = e;
+        if (errOut) *errOut = e;
         return false;
+    };
+    if (AiToolCancellation::isCancelled()) return fail(QStringLiteral("Сравнение документов отменено пользователем."));
+    Side o, n;
+    if (!prepare(oldDocxPath, newDocxPath, o, n, reportOut)) return fail(reportOut.error);
+    if (reportOut.redlineSupported) {
+        Builder b(o, n, reportOut); // works on a copy in memory, nothing is written
+        b.run();
+        if (AiToolCancellation::isCancelled()) return fail(QStringLiteral("Сравнение документов отменено пользователем."));
     }
-
-    AiOoxmlPackage oldPkg, newPkg;
-    QString err;
-    if (!oldPkg.open(oldDocxPath, AiOoxmlArchive::effectiveDefaultLimits(), &err)) {
-        reportOut.error = err;
-        if (errOut) *errOut = err;
-        return false;
-    }
-    if (!newPkg.open(newDocxPath, AiOoxmlArchive::effectiveDefaultLimits(), &err)) {
-        reportOut.error = err;
-        if (errOut) *errOut = err;
-        return false;
-    }
-
-    AiWordDocumentModel oldModel, newModel;
-    if (!AiWordDocumentModel::loadFromPackage(oldPkg, oldModel, &err)) {
-        reportOut.error = err;
-        if (errOut) *errOut = err;
-        return false;
-    }
-    if (!AiWordDocumentModel::loadFromPackage(newPkg, newModel, &err)) {
-        reportOut.error = err;
-        if (errOut) *errOut = err;
-        return false;
-    }
-
-    reportOut.oldRevisionSha256 = oldModel.revisionSha256;
-    reportOut.newRevisionSha256 = newModel.revisionSha256;
-
-    QDomDocument oldDom, newDom;
-    if (!parseDrDomStrict(oldPkg.partBytes(QStringLiteral("word/document.xml")), oldDom, &err) ||
-        !parseDrDomStrict(newPkg.partBytes(QStringLiteral("word/document.xml")), newDom, &err)) {
-        reportOut.error = err;
-        if (errOut) *errOut = err;
-        return false;
-    }
-
-    QDomElement oldBody = oldDom.documentElement().firstChildElement();
-    while (!oldBody.isNull() && drLocalTag(oldBody) != QLatin1String("body")) oldBody = oldBody.nextSiblingElement();
-    QDomElement newBody = newDom.documentElement().firstChildElement();
-    while (!newBody.isNull() && drLocalTag(newBody) != QLatin1String("body")) newBody = newBody.nextSiblingElement();
-
-    const QList<DomBlockInfo> oldBlocks = extractBodyBlocks(oldBody);
-    const QList<DomBlockInfo> newBlocks = extractBodyBlocks(newBody);
-
-    QList<BlockAction> unusedActions;
-    analyzeDiffAndPlan(oldModel, newModel, oldBlocks, newBlocks, reportOut, unusedActions);
+    reportOut.identical = reportOut.changes.isEmpty() && reportOut.incomparableItems.isEmpty();
     reportOut.ok = true;
     return true;
 }
@@ -916,234 +1486,62 @@ bool AiWordDiffRedlineEngine::generateRedlineDocx(const AiWordRedlineRequest &re
 {
     resOut = AiWordRedlineResult{};
     resOut.outputPath = req.outputRedlinePath;
-
-    if (AiToolCancellation::isCancelled()) {
-        resOut.error = QStringLiteral("Генерация redline отменена пользователем.");
+    const auto fail = [&](const QString &e) {
+        resOut.error = e;
         return false;
+    };
+    if (AiToolCancellation::isCancelled()) return fail(QStringLiteral("Генерация redline отменена пользователем."));
+
+    Side o, n;
+    AiWordDiffReport &rep = resOut.diffReport;
+    if (!prepare(req.oldDocxPath, req.newDocxPath, o, n, rep)) return fail(rep.error);
+    if (o.audit.hasDigitalSignatures && !req.allowDropSignatures) {
+        return fail(QStringLiteral("Исходный документ содержит цифровую подпись; redline запрещён без allowDropSignatures."));
     }
+    rep.ok = true;
+    if (!rep.redlineSupported) return fail(rep.incomparableItems.first().detail);
 
-    AiOoxmlPackage oldPkg, newPkg;
-    QString err;
-    if (!oldPkg.open(req.oldDocxPath, AiOoxmlArchive::effectiveDefaultLimits(), &err)) {
-        resOut.error = err;
-        return false;
-    }
-    if (!newPkg.open(req.newDocxPath, AiOoxmlArchive::effectiveDefaultLimits(), &err)) {
-        resOut.error = err;
-        return false;
-    }
-    if (oldPkg.audit().hasDigitalSignatures && !req.allowDropSignatures) {
-        resOut.error = QStringLiteral("Исходный документ содержит цифровую подпись; redline запрещён без allowDropSignatures.");
-        return false;
-    }
+    Builder b(o, n, rep);
+    b.author = req.author.trimmed().isEmpty() ? QStringLiteral("AiCore") : req.author.trimmed();
+    b.date = req.dateIso.trimmed().isEmpty() ? QDateTime::currentDateTimeUtc().toString(Qt::ISODate) : req.dateIso.trimmed();
+    b.run();
+    rep.identical = rep.changes.isEmpty() && rep.incomparableItems.isEmpty();
+    resOut.createdRevisionIds = b.revisions;
+    resOut.totalInsertions = b.insertions;
+    resOut.totalDeletions = b.deletions;
+    if (AiToolCancellation::isCancelled()) return fail(QStringLiteral("Генерация redline отменена пользователем перед записью."));
 
-    AiWordDocumentModel oldModel, newModel;
-    if (!AiWordDocumentModel::loadFromPackage(oldPkg, oldModel, &err) ||
-        !AiWordDocumentModel::loadFromPackage(newPkg, newModel, &err)) {
-        resOut.error = err;
-        return false;
-    }
-
-    resOut.diffReport.oldRevisionSha256 = oldModel.revisionSha256;
-    resOut.diffReport.newRevisionSha256 = newModel.revisionSha256;
-
-    QDomDocument oldDom, newDom;
-    if (!parseDrDomStrict(oldPkg.partBytes(QStringLiteral("word/document.xml")), oldDom, &err) ||
-        !parseDrDomStrict(newPkg.partBytes(QStringLiteral("word/document.xml")), newDom, &err)) {
-        resOut.error = err;
-        return false;
-    }
-
-    QDomElement oldBody = oldDom.documentElement().firstChildElement();
-    while (!oldBody.isNull() && drLocalTag(oldBody) != QLatin1String("body")) oldBody = oldBody.nextSiblingElement();
-    QDomElement newBody = newDom.documentElement().firstChildElement();
-    while (!newBody.isNull() && drLocalTag(newBody) != QLatin1String("body")) newBody = newBody.nextSiblingElement();
-
-    QList<DomBlockInfo> oldBlocks = extractBodyBlocks(oldBody);
-    const QList<DomBlockInfo> newBlocks = extractBodyBlocks(newBody);
-
-    QList<BlockAction> actions;
-    analyzeDiffAndPlan(oldModel, newModel, oldBlocks, newBlocks, resOut.diffReport, actions);
-    resOut.diffReport.ok = true;
-
-    if (!resOut.diffReport.redlineSupported ||
-        (req.rejectIfSourceHasUnresolvedRevisions && !resOut.diffReport.incomparableItems.isEmpty())) {
-        resOut.error = !resOut.diffReport.incomparableItems.isEmpty()
-                           ? resOut.diffReport.incomparableItems.first().incomparableReason
-                           : QStringLiteral("Документ содержит несопоставимые изменения для генерации redline.");
-        return false;
-    }
-
-    AiOoxmlIdAllocator idAlloc;
-    idAlloc.scanPackage(oldPkg);
-
-    const QString author = req.author.trimmed().isEmpty() ? QStringLiteral("AiCore") : req.author.trimmed();
-    const QString dateIso = req.dateIso.trimmed().isEmpty()
-                                ? QDateTime::currentDateTimeUtc().toString(Qt::ISODate)
-                                : req.dateIso.trimmed();
-
-    QDomElement sectPrEl;
-    for (QDomElement ch = oldBody.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-        if (drLocalTag(ch) == QLatin1String("sectPr")) {
-            sectPrEl = ch;
-            break;
+    // settings.xml: tracking stays on for the reviewer
+    QString settings = partByRelType(o.pkg, o.audit, QStringLiteral("settings"));
+    QHash<QString, QByteArray> modified = b.newParts;
+    {
+        QDomDocument d;
+        if (settings.isEmpty()) {
+            settings = o.mainPart.left(o.mainPart.lastIndexOf(QLatin1Char('/')) + 1) + QStringLiteral("settings.xml");
+            parseMpDomStrict(QByteArray("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:settings xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"/>"), d, nullptr);
+            b.addType(settings, QStringLiteral("application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"));
+            b.addRel(o.mainPart, QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings"), Builder::relative(o.mainPart, settings), false);
+        } else {
+            parseMpDomStrict(o.pkg.partBytes(settings), d, nullptr);
+        }
+        if (!d.documentElement().isNull() && childByLocal(d.documentElement(), QStringLiteral("trackRevisions")).isNull()) {
+            addTrackRevisions(d);
+            modified.insert(settings, serializeMpDomUtf8(d));
         }
     }
+    for (const QString &p : std::as_const(b.dirty)) if (o.parts.contains(p)) modified.insert(p, serializeMpDomUtf8(o.parts[p]));
+    for (auto it = b.relDoms.begin(); it != b.relDoms.end(); ++it) if (b.dirty.contains(relsPathFor(it.key()))) modified.insert(relsPathFor(it.key()), serializeMpDomUtf8(it.value()));
+    if (b.typesDirty) modified.insert(QStringLiteral("[Content_Types].xml"), serializeMpDomUtf8(b.types));
 
-    // Apply in-place actions on oldDom body using pre-captured block element handles
-    for (const BlockAction &act : actions) {
-        switch (act.kind) {
-        case BlockAction::ModifiedParagraph: {
-            QDomElement pEl = oldBlocks[act.oldBlockIdx].el;
-            rewriteParagraphWithWordDiff(oldDom,
-                                         pEl,
-                                         oldBlocks.at(act.oldBlockIdx).plainText,
-                                         newBlocks.at(act.newBlockIdx).plainText,
-                                         author,
-                                         dateIso,
-                                         idAlloc,
-                                         resOut.createdRevisionIds,
-                                         resOut.totalInsertions,
-                                         resOut.totalDeletions);
-            break;
-        }
-        case BlockAction::DeletedParagraph:
-        case BlockAction::MovedParagraphSourceDel: {
-            QDomElement pEl = oldBlocks[act.oldBlockIdx].el;
-            rewriteParagraphWithWordDiff(oldDom,
-                                         pEl,
-                                         oldBlocks.at(act.oldBlockIdx).plainText,
-                                         QString(),
-                                         author,
-                                         dateIso,
-                                         idAlloc,
-                                         resOut.createdRevisionIds,
-                                         resOut.totalInsertions,
-                                         resOut.totalDeletions);
-            break;
-        }
-        case BlockAction::InsertedParagraph:
-        case BlockAction::MovedParagraphDestIns: {
-            const DomBlockInfo &nb = newBlocks.at(act.newBlockIdx);
-            QDomElement insP = buildInsertedParagraph(oldDom,
-                                                      nb.el,
-                                                      nb.plainText,
-                                                      author,
-                                                      dateIso,
-                                                      idAlloc,
-                                                      resOut.createdRevisionIds,
-                                                      resOut.totalInsertions);
-            if (act.anchorOldBlockIdx >= 0 && act.anchorOldBlockIdx < oldBlocks.size()) {
-                oldBody.insertBefore(insP, oldBlocks.at(act.anchorOldBlockIdx).el);
-            } else if (!sectPrEl.isNull()) {
-                oldBody.insertBefore(insP, sectPrEl);
-            } else {
-                oldBody.appendChild(insP);
-            }
-            break;
-        }
-        case BlockAction::ModifiedTable: {
-            const DomBlockInfo &ob = oldBlocks.at(act.oldBlockIdx);
-            const DomBlockInfo &nb = newBlocks.at(act.newBlockIdx);
-            for (const TablePlanItem &tp : act.tablePlan) {
-                if (tp.kind != TablePlanItem::MatchModify) continue;
-                const DomRowInfo &orow = ob.rows.at(tp.oldRowIdx);
-                const DomRowInfo &nrow = nb.rows.at(tp.newRowIdx);
-                for (int c = 0; c < orow.cells.size(); ++c) {
-                    const DomCellInfo &oc = orow.cells.at(c);
-                    const DomCellInfo &nc = nrow.cells.at(c);
-                    if (oc.plainText == nc.plainText) continue;
-                    QDomElement pEl = oc.firstParaEl;
-                    if (pEl.isNull()) {
-                        pEl = oldDom.createElement(QStringLiteral("w:p"));
-                        QDomElement tc = oc.tcEl;
-                        tc.appendChild(pEl);
-                    }
-                    rewriteParagraphWithWordDiff(oldDom,
-                                                 pEl,
-                                                 oc.plainText,
-                                                 nc.plainText,
-                                                 author,
-                                                 dateIso,
-                                                 idAlloc,
-                                                 resOut.createdRevisionIds,
-                                                 resOut.totalInsertions,
-                                                 resOut.totalDeletions);
-                }
-            }
-            break;
-        }
-        case BlockAction::Incomparable:
-            break;
-        }
+    if (!o.pkg.commitDraftToFile(req.outputRedlinePath,
+                                 modified,
+                                 QSet<QString>(modified.keyBegin(), modified.keyEnd()),
+                                 {},
+                                 req.allowDropSignatures,
+                                 req.overwriteDest,
+                                 resOut.commitReport)) {
+        return fail(resOut.commitReport.error.isEmpty() ? QStringLiteral("Не удалось записать redline DOCX.") : resOut.commitReport.error);
     }
-
-    // Ensure word/settings.xml has <w:trackRevisions/>
-    QSet<QString> dirtyParts{QStringLiteral("word/document.xml")};
-    QHash<QString, QByteArray> modifiedParts;
-    modifiedParts.insert(QStringLiteral("word/document.xml"), serializeDrDomUtf8(oldDom));
-
-    QDomDocument settingsDom;
-    if (oldPkg.hasPart(QStringLiteral("word/settings.xml"))) {
-        parseDrDomStrict(oldPkg.partBytes(QStringLiteral("word/settings.xml")), settingsDom, nullptr);
-    }
-    if (settingsDom.documentElement().isNull()) {
-        parseDrDomStrict(QByteArray("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
-                                    "<w:settings xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"/>"),
-                         settingsDom, nullptr);
-    }
-    QDomElement sRoot = settingsDom.documentElement();
-    bool hasTr = false;
-    for (QDomElement ch = sRoot.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-        if (drLocalTag(ch) == QLatin1String("trackRevisions")) {
-            hasTr = true;
-            break;
-        }
-    }
-    if (!hasTr || !oldPkg.hasPart(QStringLiteral("word/settings.xml"))) {
-        if (!hasTr) sRoot.appendChild(settingsDom.createElement(QStringLiteral("w:trackRevisions")));
-        dirtyParts.insert(QStringLiteral("word/settings.xml"));
-        modifiedParts.insert(QStringLiteral("word/settings.xml"), serializeDrDomUtf8(settingsDom));
-    }
-
-    QDomDocument ctDom;
-    if (parseDrDomStrict(oldPkg.partBytes(QStringLiteral("[Content_Types].xml")), ctDom, nullptr)) {
-        if (ensureContentTypesOverrideDr(
-                ctDom, QStringLiteral("/word/settings.xml"),
-                QStringLiteral("application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"))) {
-            dirtyParts.insert(QStringLiteral("[Content_Types].xml"));
-            modifiedParts.insert(QStringLiteral("[Content_Types].xml"), serializeDrDomUtf8(ctDom));
-        }
-    }
-    QDomDocument relsDom;
-    if (oldPkg.hasPart(QStringLiteral("word/_rels/document.xml.rels")) &&
-        parseDrDomStrict(oldPkg.partBytes(QStringLiteral("word/_rels/document.xml.rels")), relsDom, nullptr)) {
-        if (ensureDocRelDr(relsDom,
-                           QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings"),
-                           QStringLiteral("settings.xml"))) {
-            dirtyParts.insert(QStringLiteral("word/_rels/document.xml.rels"));
-            modifiedParts.insert(QStringLiteral("word/_rels/document.xml.rels"), serializeDrDomUtf8(relsDom));
-        }
-    }
-
-    if (AiToolCancellation::isCancelled()) {
-        resOut.error = QStringLiteral("Генерация redline отменена пользователем перед записью.");
-        return false;
-    }
-
-    if (!oldPkg.commitDraftToFile(req.outputRedlinePath,
-                                  modifiedParts,
-                                  dirtyParts,
-                                  {},
-                                  req.allowDropSignatures,
-                                  req.overwriteDest,
-                                  resOut.commitReport)) {
-        resOut.error = resOut.commitReport.error.isEmpty()
-                           ? QStringLiteral("Не удалось записать redline DOCX.")
-                           : resOut.commitReport.error;
-        return false;
-    }
-
     resOut.ok = true;
     return true;
 }

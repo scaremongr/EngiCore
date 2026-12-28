@@ -1,4 +1,5 @@
 #include "AiWordProEngine.h"
+#include "documents/AiWordTextOps.h"
 #include "documents/AiOoxmlPackage.h"
 #include "AiCadOfficeEngine.h"
 #include "AiHostBridge.h"
@@ -169,7 +170,7 @@ int cellGridSpan(const QDomElement &tc)
     if (gs.isNull()) return 1;
     bool ok = false;
     const int val = gs.attribute(QStringLiteral("w:val")).toInt(&ok);
-    return (ok && val > 1) ? val : 1;
+    return (ok && val > 1) ? qMin(val, 1024) : 1; // Word itself allows 63
 }
 
 bool isVMergeContinuation(const QDomElement &tc)
@@ -183,7 +184,7 @@ QDomElement findCellAtVisualCol(const QDomElement &tr, int targetCol, bool *wasV
 {
     if (wasVMergeContOut) *wasVMergeContOut = false;
     int visCol = 0;
-    for (QDomElement tc = tr.firstChildElement(QStringLiteral("w:tc")); !tc.isNull(); tc = tc.nextSiblingElement(QStringLiteral("w:tc"))) {
+    for (const QDomElement &tc : AiWordXml::rowCells(tr)) {
         const int span = cellGridSpan(tc);
         if (targetCol >= visCol && targetCol < visCol + span) {
             if (wasVMergeContOut) *wasVMergeContOut = isVMergeContinuation(tc);
@@ -194,12 +195,15 @@ QDomElement findCellAtVisualCol(const QDomElement &tr, int targetCol, bool *wasV
     return QDomElement();
 }
 
+/// Blocks of the body in the order and with the numbers that inspect_word_structure gives them.
 QList<QDomElement> directBodyElements(const QDomElement &body)
 {
     QList<QDomElement> elems;
     for (QDomElement ch = body.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-        if (ch.tagName() == QStringLiteral("w:sectPr")) continue;
-        elems.append(ch);
+        const QString t = AiWordXml::mpLocalTag(ch);
+        if (t == QLatin1String("p") || t == QLatin1String("tbl") || t == QLatin1String("sdt")) elems.append(ch);
+        else if (t == QLatin1String("customXml")) elems.append(directBodyElements(ch));
+        else if (t == QLatin1String("AlternateContent")) elems.append(directBodyElements(ch.firstChildElement()));
     }
     return elems;
 }
@@ -308,7 +312,7 @@ QList<QDomNode> parseFragmentNodes(QDomDocument &targetDom, const QString &fragm
 
 void setCellTextPreservingStyle(QDomDocument &dom, QDomElement &tc, const QString &newText)
 {
-    const QStringList lines = newText.split('\n');
+    const QStringList lines = AiWordXml::xmlSafeText(newText).split('\n');
     QList<QDomElement> existingPs;
     for (QDomElement p = tc.firstChildElement(QStringLiteral("w:p")); !p.isNull(); p = p.nextSiblingElement(QStringLiteral("w:p"))) {
         existingPs.append(p);
@@ -321,28 +325,7 @@ void setCellTextPreservingStyle(QDomDocument &dom, QDomElement &tc, const QStrin
         if (!firstR.isNull()) templateRPr = firstR.firstChildElement(QStringLiteral("w:rPr")).cloneNode(true).toElement();
     }
 
-    auto setSingleParaText = [&](QDomElement &p, const QString &ln) {
-        // Keep <w:pPr>, <w:bookmarkStart>, <w:bookmarkEnd>, <w:fldSimple>, etc. intact; update existing text runs in place.
-        const QDomNodeList tNodes = p.elementsByTagName(QStringLiteral("w:t"));
-        if (tNodes.count() > 0) {
-            QDomElement t0 = tNodes.at(0).toElement();
-            t0.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
-            while (t0.hasChildNodes()) t0.removeChild(t0.firstChild());
-            t0.appendChild(dom.createTextNode(ln));
-            for (int k = 1; k < tNodes.count(); ++k) {
-                QDomElement ex = tNodes.at(k).toElement();
-                while (ex.hasChildNodes()) ex.removeChild(ex.firstChild());
-            }
-            return;
-        }
-        QDomElement r = dom.createElement(QStringLiteral("w:r"));
-        if (!templateRPr.isNull()) r.appendChild(templateRPr.cloneNode(true));
-        QDomElement t = dom.createElement(QStringLiteral("w:t"));
-        t.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
-        t.appendChild(dom.createTextNode(ln));
-        r.appendChild(t);
-        p.appendChild(r);
-    };
+    auto setSingleParaText = [&](QDomElement &p, const QString &ln) { AiWordXml::setParagraphText(dom, p, ln, templateRPr); };
 
     for (int i = 0; i < lines.size(); ++i) {
         if (i < existingPs.size()) {
@@ -375,7 +358,7 @@ void ensureContentTypeOverride(const QString &workDir, const QString &partName, 
     QDomDocument dom;
     {
         QFile f(ctPath);
-        if (!f.open(QIODevice::ReadOnly) || !dom.setContent(&f)) return;
+        if (!f.open(QIODevice::ReadOnly) || !AiOoxmlPackage::setDomContent(dom, &f)) return;
     }
     QDomElement root = dom.documentElement();
     const QDomNodeList overrides = root.elementsByTagName(QStringLiteral("Override"));
@@ -400,7 +383,7 @@ void ensureContentTypeDefault(const QString &workDir, const QString &ext, const 
     QDomDocument dom;
     {
         QFile f(ctPath);
-        if (!f.open(QIODevice::ReadOnly) || !dom.setContent(&f)) return;
+        if (!f.open(QIODevice::ReadOnly) || !AiOoxmlPackage::setDomContent(dom, &f)) return;
     }
     QDomElement root = dom.documentElement();
     const QDomNodeList defs = root.elementsByTagName(QStringLiteral("Default"));
@@ -425,7 +408,7 @@ QString ensureRelationship(const QString &relsPath, const QString &relType, cons
     QDomDocument dom;
     if (QFileInfo::exists(relsPath)) {
         QFile f(relsPath);
-        if (f.open(QIODevice::ReadOnly)) dom.setContent(&f);
+        if (f.open(QIODevice::ReadOnly)) AiOoxmlPackage::setDomContent(dom, &f);
     }
     if (dom.documentElement().isNull()) {
         dom.setContent(QStringLiteral(
@@ -1195,23 +1178,6 @@ bool applyParagraphStylePatch(QDomDocument &dom,
     return changed;
 }
 
-bool isPureTextRunSimple(const QDomElement &r, QDomElement &tOut)
-{
-    tOut = QDomElement();
-    int tCount = 0;
-    for (QDomElement ch = r.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-        const QString tag = ch.tagName();
-        if (tag == QStringLiteral("w:rPr")) continue;
-        if (tag == QStringLiteral("w:t")) {
-            tOut = ch;
-            ++tCount;
-        } else {
-            return false;
-        }
-    }
-    return tCount == 1;
-}
-
 int formatTextInParagraph(QDomDocument &dom, QDomElement &pElem, const QJsonObject &rule, QStringList &warnings)
 {
     if (pElem.isNull() || !hasRunStyleKeys(rule)) return 0;
@@ -1225,26 +1191,15 @@ int formatTextInParagraph(QDomDocument &dom, QDomElement &pElem, const QJsonObje
 
     int formatted = 0;
 
-    auto makeSplitRun = [&](const QDomElement &origRPr, const QString &text) {
-        QDomElement r = dom.createElement(QStringLiteral("w:r"));
-        if (!origRPr.isNull()) r.appendChild(origRPr.cloneNode(true));
-        QDomElement t = dom.createElement(QStringLiteral("w:t"));
-        t.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
-        t.appendChild(dom.createTextNode(text));
-        r.appendChild(t);
-        return r;
-    };
-
-    // Format every pure text run inside container if matchStr is empty
+    // A run holding a field boundary or an instruction is left alone: only text and what stands with it is formatted.
     if (matchStr.isEmpty()) {
-        const QDomNodeList rList = pElem.elementsByTagName(QStringLiteral("w:r"));
-        for (int i = 0; i < rList.count(); ++i) {
-            QDomElement r = rList.at(i).toElement();
-            if (r.parentNode().toElement().tagName() == QStringLiteral("w:del")) continue;
-            QDomElement t;
-            if (!isPureTextRunSimple(r, t)) continue;
-            if (applyRunStylePatchToRun(dom, r, rule)) formatted++;
+        const AiWordXml::ParagraphText pt = AiWordXml::paragraphText(pElem);
+        QList<QDomElement> runs;
+        for (const AiWordXml::TextPiece &pc : pt.pieces) {
+            const QDomElement r = pc.node.parentNode().toElement();
+            if (!pc.barrier && r.tagName() == QStringLiteral("w:r") && !runs.contains(r)) runs.append(r);
         }
+        for (QDomElement &r : runs) if (applyRunStylePatchToRun(dom, r, rule)) formatted++;
         return formatted;
     }
 
@@ -1258,146 +1213,23 @@ int formatTextInParagraph(QDomDocument &dom, QDomElement &pElem, const QJsonObje
         }
     }
 
-    int globalMatchCounter = 0;
-    auto processContainer = [&](QDomElement container) {
-        // Group contiguous pure-text runs (never crossing w:del, m:oMath, w:fldChar, w:drawing, etc.)
-        QList<QList<QDomElement>> groups;
-        QList<QDomElement> cur;
-        for (QDomElement ch = container.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-            QDomElement t;
-            if (ch.tagName() == QStringLiteral("w:r") && isPureTextRunSimple(ch, t)) {
-                cur.append(ch);
-            } else {
-                if (!cur.isEmpty()) {
-                    groups.append(cur);
-                    cur.clear();
-                }
-            }
+    AiWordXml::ParagraphText pt = AiWordXml::paragraphText(pElem);
+    QList<QPair<int, int>> matches; // [start, end)
+    if (useRegex) {
+        auto it = rx.globalMatch(pt.text);
+        while (it.hasNext()) {
+            const auto m = it.next();
+            if (m.capturedLength() > 0) matches.append({int(m.capturedStart()), int(m.capturedEnd())});
         }
-        if (!cur.isEmpty()) groups.append(cur);
-
-        for (const QList<QDomElement> &grp : groups) {
-            struct Slice {
-                QDomElement r;
-                QString text;
-                int startOff = 0;
-                int endOff = 0;
-            };
-            QList<Slice> slices;
-            QString combined;
-            for (const QDomElement &r : grp) {
-                const QString txt = r.firstChildElement(QStringLiteral("w:t")).text();
-                const int sOff = static_cast<int>(combined.size());
-                combined += txt;
-                slices.append({r, txt, sOff, static_cast<int>(combined.size())});
-            }
-            if (combined.isEmpty()) continue;
-
-            QList<QPair<int, int>> matches; // [start, end)
-            if (useRegex) {
-                auto it = rx.globalMatch(combined);
-                while (it.hasNext()) {
-                    const auto m = it.next();
-                    if (m.capturedLength() <= 0) continue;
-                    globalMatchCounter++;
-                    if (occIndex > 0 && globalMatchCounter != occIndex) continue;
-                    matches.append({static_cast<int>(m.capturedStart()), static_cast<int>(m.capturedEnd())});
-                }
-            } else {
-                const Qt::CaseSensitivity cs = caseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive;
-                int pos = 0;
-                while (pos < combined.size()) {
-                    const int found = combined.indexOf(matchStr, pos, cs);
-                    if (found < 0) break;
-                    globalMatchCounter++;
-                    if (occIndex < 0 || globalMatchCounter == occIndex) {
-                        matches.append({found, found + matchStr.size()});
-                    }
-                    pos = found + qMax(1, matchStr.size());
-                }
-            }
-            if (matches.isEmpty()) continue;
-
-            // Process matches in reverse order so earlier slices and offsets stay intact
-            for (int mi = matches.size() - 1; mi >= 0; --mi) {
-                const int mStart = matches[mi].first;
-                const int mEnd = matches[mi].second;
-                int firstIdx = -1, lastIdx = -1;
-                for (int si = 0; si < slices.size(); ++si) {
-                    if (slices[si].endOff > mStart && slices[si].startOff < mEnd) {
-                        if (firstIdx < 0) firstIdx = si;
-                        lastIdx = si;
-                    }
-                }
-                if (firstIdx < 0 || lastIdx < 0) continue;
-
-                const QDomElement anchor = slices[firstIdx].r;
-                const QDomElement firstRPr = slices[firstIdx].r.firstChildElement(QStringLiteral("w:rPr"));
-                const QDomElement lastRPr = slices[lastIdx].r.firstChildElement(QStringLiteral("w:rPr"));
-
-                const int prefixLen = mStart - slices[firstIdx].startOff;
-                const int suffixStartInLast = mEnd - slices[lastIdx].startOff;
-                const QString prefix = prefixLen > 0 ? slices[firstIdx].text.left(prefixLen) : QString();
-                const QString suffix = suffixStartInLast < slices[lastIdx].text.size()
-                    ? slices[lastIdx].text.mid(suffixStartInLast)
-                    : QString();
-
-                QDomElement newPrefixRun;
-                if (!prefix.isEmpty()) {
-                    newPrefixRun = makeSplitRun(firstRPr, prefix);
-                    container.insertBefore(newPrefixRun, anchor);
-                }
-
-                // Styled run piece(s) preserving each spanned run's original rPr!
-                for (int si = firstIdx; si <= lastIdx; ++si) {
-                    const int segStart = (si == firstIdx) ? prefixLen : 0;
-                    const int segEnd = (si == lastIdx) ? suffixStartInLast : slices[si].text.size();
-                    const QString segText = slices[si].text.mid(segStart, segEnd - segStart);
-                    if (segText.isEmpty()) continue;
-                    const QDomElement segRPr = slices[si].r.firstChildElement(QStringLiteral("w:rPr"));
-                    QDomElement segRun = makeSplitRun(segRPr, segText);
-                    if (applyRunStylePatchToRun(dom, segRun, rule)) formatted++;
-                    container.insertBefore(segRun, anchor);
-                }
-
-                if (!suffix.isEmpty()) {
-                    container.insertBefore(makeSplitRun(lastRPr, suffix), anchor);
-                }
-                for (int si = firstIdx; si <= lastIdx; ++si) {
-                    container.removeChild(slices[si].r);
-                }
-
-                if (!prefix.isEmpty()) {
-                    slices[firstIdx].r = newPrefixRun;
-                    slices[firstIdx].text = prefix;
-                    slices[firstIdx].endOff = slices[firstIdx].startOff + prefix.size();
-                } else {
-                    slices[firstIdx].endOff = slices[firstIdx].startOff;
-                }
-                for (int si = firstIdx + 1; si <= lastIdx; ++si) {
-                    slices[si].endOff = slices[si].startOff;
-                }
-            }
-        }
-    };
-
-    processContainer(pElem);
-    std::function<void(const QDomElement &)> visitInline = [&](const QDomElement &parent) {
-        for (QDomElement ch = parent.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-            const QString tag = ch.tagName();
-            if (tag == QStringLiteral("w:hyperlink")) {
-                processContainer(ch);
-                visitInline(ch);
-            } else if (tag == QStringLiteral("w:sdt")) {
-                QDomElement sc = ch.firstChildElement(QStringLiteral("w:sdtContent"));
-                if (!sc.isNull() && sc.firstChildElement(QStringLiteral("w:p")).isNull()) {
-                    processContainer(sc);
-                    visitInline(sc);
-                }
-            }
-        }
-    };
-    visitInline(pElem);
+    } else {
+        const Qt::CaseSensitivity cs = caseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive;
+        for (qsizetype at = pt.text.indexOf(matchStr, 0, cs); at >= 0; at = pt.text.indexOf(matchStr, at + matchStr.size(), cs)) matches.append({int(at), int(at + matchStr.size())});
+    }
+    for (int mi = int(matches.size()) - 1; mi >= 0; --mi) {
+        if (occIndex > 0 && mi != occIndex - 1) continue;
+        QList<QDomElement> runs = AiWordXml::isolateRuns(dom, pt, matches[mi].first, matches[mi].second);
+        for (QDomElement &r : runs) if (r.tagName() == QStringLiteral("w:r") && applyRunStylePatchToRun(dom, r, rule)) formatted++;
+    }
     return formatted;
 }
 
@@ -1429,8 +1261,9 @@ QList<QDomElement> collectTargetParagraphsForRule(const QDomElement &body,
             const bool hasCol = rule.contains(QStringLiteral("col"));
             const int targetRow = rule.value(QStringLiteral("row")).toInt(-1);
             const int targetCol = rule.value(QStringLiteral("col")).toInt(-1);
-            int r = 0;
-            for (QDomElement tr = tbl.firstChildElement(QStringLiteral("w:tr")); !tr.isNull(); tr = tr.nextSiblingElement(QStringLiteral("w:tr")), ++r) {
+            int r = -1;
+            for (const QDomElement &tr : AiWordXml::tableRows(tbl)) {
+                ++r;
                 if (hasRow && r != targetRow) continue;
                 if (hasCol) {
                     QDomElement tc = findCellAtVisualCol(tr, targetCol);
@@ -1577,18 +1410,7 @@ void AiWordProEngine::enableTrackRevisionsInSettings(const QString &workDir)
     }
     QDomElement root = dom.documentElement();
     if (root.firstChildElement(QStringLiteral("w:trackRevisions")).isNull()) {
-        QDomElement tr = dom.createElement(QStringLiteral("w:trackRevisions"));
-        // Insert w:trackRevisions near the start of <w:settings> (right after w:zoom/w:proofState if present)
-        // to satisfy Word's strict CT_Settings XSD sequence (must precede w:compat, w:rsids, w:themeFontLang, etc.)
-        QDomElement afterAnchor = root.firstChildElement(QStringLiteral("w:proofState"));
-        if (afterAnchor.isNull()) afterAnchor = root.firstChildElement(QStringLiteral("w:zoom"));
-        if (!afterAnchor.isNull()) {
-            root.insertAfter(tr, afterAnchor);
-        } else if (!root.firstChild().isNull()) {
-            root.insertBefore(tr, root.firstChild());
-        } else {
-            root.appendChild(tr);
-        }
+        AiWordXml::addTrackRevisions(dom);
         QFile f(settingsPath);
         if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
             f.write(dom.toByteArray(-1));
@@ -1622,13 +1444,26 @@ void AiWordProEngine::prepareClonedTableRow(QDomElement &tr)
         QDomElement hdr = trPr.firstChildElement(QStringLiteral("w:tblHeader"));
         if (!hdr.isNull()) trPr.removeChild(hdr);
     }
-    for (QDomElement tc = tr.firstChildElement(QStringLiteral("w:tc")); !tc.isNull(); tc = tc.nextSiblingElement(QStringLiteral("w:tc"))) {
+    AiWordXml::makeCopyUnique(tr);
+    for (const QDomElement &tc : AiWordXml::rowCells(tr)) {
         QDomElement tcPr = tc.firstChildElement(QStringLiteral("w:tcPr"));
         if (!tcPr.isNull()) {
             QDomElement vm = tcPr.firstChildElement(QStringLiteral("w:vMerge"));
             if (!vm.isNull()) tcPr.removeChild(vm);
         }
     }
+}
+
+bool AiWordProEngine::setTableCellText(QDomDocument &dom, const QDomElement &tbl, int row, int col, const QString &text)
+{
+    const QList<QDomElement> rows = AiWordXml::tableRows(tbl);
+    if (row < 0 || row >= rows.size()) return false;
+    bool cont = false;
+    QDomElement tc = findCellAtVisualCol(rows[row], col, &cont);
+    while (cont && row > 0) tc = findCellAtVisualCol(rows[--row], col, &cont);
+    if (tc.isNull()) return false;
+    setCellTextPreservingStyle(dom, tc, text);
+    return true;
 }
 
 QJsonObject AiWordProEngine::makeOk(const QJsonValue &result)
@@ -2024,260 +1859,17 @@ int AiWordProEngine::applyTrackedReplacementsToDom(QDomDocument &dom,
                                                    const QString &author,
                                                    int &nextRevId)
 {
-    if (replacements.isEmpty()) return 0;
-    const QString safeAuthor = author.trimmed().isEmpty() ? QStringLiteral("ИИ-Инженер") : author.trimmed();
-    const QString isoDate = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+    AiWordXml::TextRules rules;
+    for (auto it = replacements.constBegin(); it != replacements.constEnd(); ++it) rules.add(it.key(), it.value().toVariant().toString());
+    rules.sort();
+    if (rules.list.isEmpty()) return 0;
+    const AiWordXml::RevisionStamp stamp{author.trimmed().isEmpty() ? QStringLiteral("ИИ-Инженер") : author.trimmed(), QDateTime::currentDateTimeUtc().toString(Qt::ISODate)};
+    QList<AiWordXml::ParagraphRef> paras;
+    AiWordXml::collectParagraphs(dom.documentElement(), paras);
     int applied = 0;
-
-    // Prepare sorted key/value list (longest key first so overlapping prefixes match deterministically)
-    QList<QPair<QString, QString>> rules;
-    for (auto it = replacements.constBegin(); it != replacements.constEnd(); ++it) {
-        const QString k = it.key();
-        const QString v = it.value().toVariant().toString();
-        if (!k.isEmpty() && k != v) rules.append({k, v});
-    }
-    if (rules.isEmpty()) return 0;
-    std::sort(rules.begin(), rules.end(), [](const auto &a, const auto &b) {
-        return a.first.size() > b.first.size();
-    });
-
-    struct MatchSpan {
-        int start = 0;
-        int len = 0;
-        QString oldStr;
-        QString newStr;
-    };
-
-    // Single-pass non-overlapping left-to-right matcher (prevents cascading re-matches)
-    auto findNonOverlappingMatches = [&](const QString &src) -> QList<MatchSpan> {
-        QList<MatchSpan> out;
-        int pos = 0;
-        while (pos < src.size()) {
-            int bestPos = -1;
-            int bestRuleIdx = -1;
-            for (int ri = 0; ri < rules.size(); ++ri) {
-                const int idx = src.indexOf(rules[ri].first, pos);
-                if (idx >= 0) {
-                    if (bestPos < 0 || idx < bestPos ||
-                        (idx == bestPos && rules[ri].first.size() > rules[bestRuleIdx].first.size())) {
-                        bestPos = idx;
-                        bestRuleIdx = ri;
-                    }
-                }
-            }
-            if (bestPos < 0) break;
-            const auto &rule = rules[bestRuleIdx];
-            out.append({bestPos, static_cast<int>(rule.first.size()), rule.first, rule.second});
-            pos = bestPos + static_cast<int>(rule.first.size());
-        }
-        return out;
-    };
-
-    auto makePlainRun = [&](const QDomElement &origRPr, const QString &text) -> QDomElement {
-        QDomElement r = dom.createElement(QStringLiteral("w:r"));
-        if (!origRPr.isNull()) r.appendChild(origRPr.cloneNode(true));
-        QDomElement t = dom.createElement(QStringLiteral("w:t"));
-        t.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
-        t.appendChild(dom.createTextNode(text));
-        r.appendChild(t);
-        return r;
-    };
-
-    auto makeDelIns = [&](const QDomElement &origRPr, const QString &oldStr, const QString &newStr,
-                          QDomElement &delEl, QDomElement &insEl) {
-        delEl = dom.createElement(QStringLiteral("w:del"));
-        delEl.setAttribute(QStringLiteral("w:id"), QString::number(nextRevId++));
-        delEl.setAttribute(QStringLiteral("w:author"), safeAuthor);
-        delEl.setAttribute(QStringLiteral("w:date"), isoDate);
-        QDomElement delR = dom.createElement(QStringLiteral("w:r"));
-        if (!origRPr.isNull()) delR.appendChild(origRPr.cloneNode(true));
-        QDomElement delT = dom.createElement(QStringLiteral("w:delText"));
-        delT.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
-        delT.appendChild(dom.createTextNode(oldStr));
-        delR.appendChild(delT);
-        delEl.appendChild(delR);
-
-        insEl = dom.createElement(QStringLiteral("w:ins"));
-        insEl.setAttribute(QStringLiteral("w:id"), QString::number(nextRevId++));
-        insEl.setAttribute(QStringLiteral("w:author"), safeAuthor);
-        insEl.setAttribute(QStringLiteral("w:date"), isoDate);
-        QDomElement insR = dom.createElement(QStringLiteral("w:r"));
-        if (!origRPr.isNull()) insR.appendChild(origRPr.cloneNode(true));
-        QDomElement insT = dom.createElement(QStringLiteral("w:t"));
-        insT.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
-        insT.appendChild(dom.createTextNode(newStr));
-        insR.appendChild(insT);
-        insEl.appendChild(insR);
-    };
-
-    // Returns true ONLY if <w:r> contains solely optional <w:rPr> and a single <w:t>
-    // (guarantees we never accidentally destroy <w:drawing>, <w:tab/>, <w:br/>, <w:fldChar/>, footnotes, etc.)
-    auto isPureTextRun = [](const QDomElement &r, QDomElement &tOut) -> bool {
-        tOut = QDomElement();
-        int tCount = 0;
-        for (QDomElement ch = r.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-            const QString tag = ch.tagName();
-            if (tag == QStringLiteral("w:rPr")) continue;
-            if (tag == QStringLiteral("w:t")) {
-                tOut = ch;
-                ++tCount;
-            } else {
-                return false;
-            }
-        }
-        return tCount == 1;
-    };
-
-    // Process one run container (<w:p>, <w:hyperlink>, or <w:sdtContent>) without crossing container boundaries
-    auto processContainer = [&](QDomElement container) {
-        // Pass 1: per-run multi-match single-pass replacement (handles multiple keys & occurrences per run!)
-        QList<QDomElement> directRuns;
-        for (QDomElement ch = container.firstChildElement(QStringLiteral("w:r")); !ch.isNull(); ch = ch.nextSiblingElement(QStringLiteral("w:r"))) {
-            directRuns.append(ch);
-        }
-        for (QDomElement &r : directRuns) {
-            QDomElement t;
-            if (!isPureTextRun(r, t)) continue;
-            const QString txt = t.text();
-            const QList<MatchSpan> matches = findNonOverlappingMatches(txt);
-            if (matches.isEmpty()) continue;
-
-            const QDomElement rPr = r.firstChildElement(QStringLiteral("w:rPr"));
-            int cursor = 0;
-            for (const MatchSpan &m : matches) {
-                if (m.start > cursor) {
-                    container.insertBefore(makePlainRun(rPr, txt.mid(cursor, m.start - cursor)), r);
-                }
-                QDomElement delEl, insEl;
-                makeDelIns(rPr, m.oldStr, m.newStr, delEl, insEl);
-                container.insertBefore(delEl, r);
-                if (!m.newStr.isEmpty()) container.insertBefore(insEl, r);
-                cursor = m.start + m.len;
-                applied++;
-            }
-            if (cursor < txt.size()) {
-                container.insertBefore(makePlainRun(rPr, txt.mid(cursor)), r);
-            }
-            container.removeChild(r);
-        }
-
-        // Pass 2: safe minimal-span cross-run replacement over contiguous pure-text sibling runs ONLY.
-        // Never crosses <w:del>, <w:ins>, <w:hyperlink>, <w:fldChar>, <w:drawing>, <w:tab/>, or <w:br/>!
-        QList<QList<QDomElement>> contiguousGroups;
-        QList<QDomElement> currentGroup;
-        for (QDomElement ch = container.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-            QDomElement t;
-            if (ch.tagName() == QStringLiteral("w:r") && isPureTextRun(ch, t)) {
-                currentGroup.append(ch);
-            } else {
-                if (currentGroup.size() >= 2) contiguousGroups.append(currentGroup);
-                currentGroup.clear();
-            }
-        }
-        if (currentGroup.size() >= 2) contiguousGroups.append(currentGroup);
-
-        for (const QList<QDomElement> &grp : contiguousGroups) {
-            struct RunSlice {
-                QDomElement r;
-                QString text;
-                int startOff = 0;
-                int endOff = 0;
-            };
-            QList<RunSlice> slices;
-            QString combined;
-            for (const QDomElement &r : grp) {
-                const QString txt = r.firstChildElement(QStringLiteral("w:t")).text();
-                const int sOff = static_cast<int>(combined.size());
-                combined += txt;
-                slices.append({r, txt, sOff, static_cast<int>(combined.size())});
-            }
-
-            const QList<MatchSpan> matches = findNonOverlappingMatches(combined);
-            if (matches.isEmpty()) continue;
-
-            // Process matches in reverse order so earlier runs & offsets stay untouched!
-            for (int mi = matches.size() - 1; mi >= 0; --mi) {
-                const MatchSpan &m = matches[mi];
-                const int mStart = m.start;
-                const int mEnd = m.start + m.len;
-
-                int firstIdx = -1, lastIdx = -1;
-                for (int si = 0; si < slices.size(); ++si) {
-                    if (slices[si].endOff > mStart && slices[si].startOff < mEnd) {
-                        if (firstIdx < 0) firstIdx = si;
-                        lastIdx = si;
-                    }
-                }
-                if (firstIdx < 0 || lastIdx < 0) continue;
-
-                const QDomElement anchor = slices[firstIdx].r;
-                const QDomElement firstRPr = slices[firstIdx].r.firstChildElement(QStringLiteral("w:rPr"));
-                const QDomElement lastRPr = slices[lastIdx].r.firstChildElement(QStringLiteral("w:rPr"));
-
-                const int prefixLen = mStart - slices[firstIdx].startOff;
-                const int suffixStartInLast = mEnd - slices[lastIdx].startOff;
-                const QString prefix = prefixLen > 0 ? slices[firstIdx].text.left(prefixLen) : QString();
-                const QString suffix = suffixStartInLast < slices[lastIdx].text.size()
-                    ? slices[lastIdx].text.mid(suffixStartInLast)
-                    : QString();
-
-                QDomElement newPrefixRun;
-                if (!prefix.isEmpty()) {
-                    newPrefixRun = makePlainRun(firstRPr, prefix);
-                    container.insertBefore(newPrefixRun, anchor);
-                }
-                QDomElement delEl, insEl;
-                makeDelIns(firstRPr, m.oldStr, m.newStr, delEl, insEl);
-                container.insertBefore(delEl, anchor);
-                if (!m.newStr.isEmpty()) container.insertBefore(insEl, anchor);
-                if (!suffix.isEmpty()) {
-                    container.insertBefore(makePlainRun(lastRPr, suffix), anchor);
-                }
-                for (int si = firstIdx; si <= lastIdx; ++si) {
-                    container.removeChild(slices[si].r);
-                }
-                // Update slice metadata for firstIdx if an earlier match in this reverse loop also starts inside slices[firstIdx]
-                if (!prefix.isEmpty()) {
-                    slices[firstIdx].r = newPrefixRun;
-                    slices[firstIdx].text = prefix;
-                    slices[firstIdx].endOff = slices[firstIdx].startOff + prefix.size();
-                } else {
-                    slices[firstIdx].endOff = slices[firstIdx].startOff;
-                }
-                for (int si = firstIdx + 1; si <= lastIdx; ++si) {
-                    slices[si].endOff = slices[si].startOff;
-                }
-                applied++;
-            }
-        }
-    };
-
-    const QDomNodeList pList = dom.elementsByTagName(QStringLiteral("w:p"));
-    for (int pi = 0; pi < pList.count(); ++pi) {
-        QDomElement p = pList.at(pi).toElement();
-        // Skip paragraphs inside <w:del> or <w:ins>
-        const QString parentTag = p.parentNode().toElement().tagName();
-        if (parentTag == QStringLiteral("w:del") || parentTag == QStringLiteral("w:ins")) continue;
-
-        processContainer(p);
-
-        // Also traverse inline <w:hyperlink> and inline <w:sdt>/<w:sdtContent> within this paragraph
-        std::function<void(const QDomElement &)> visitInlineContainers = [&](const QDomElement &parent) {
-            for (QDomElement ch = parent.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-                const QString tag = ch.tagName();
-                if (tag == QStringLiteral("w:hyperlink")) {
-                    processContainer(ch);
-                    visitInlineContainers(ch);
-                } else if (tag == QStringLiteral("w:sdt")) {
-                    QDomElement sc = ch.firstChildElement(QStringLiteral("w:sdtContent"));
-                    if (!sc.isNull() && sc.firstChildElement(QStringLiteral("w:p")).isNull()) {
-                        processContainer(sc);
-                        visitInlineContainers(sc);
-                    }
-                }
-            }
-        };
-        visitInlineContainers(p);
+    for (const auto &r : std::as_const(paras)) {
+        const int n = AiWordXml::trackReplacements(dom, r.p, rules, stamp, [&]() { return QString::number(nextRevId++); });
+        if (!r.copy) applied += n;
     }
     return applied;
 }
@@ -2295,7 +1887,7 @@ int AiWordProEngine::applyDocPropertiesToWorkDir(const QString &workDir,
     QDomDocument cdom;
     if (QFileInfo::exists(customPath)) {
         QFile f(customPath);
-        if (f.open(QIODevice::ReadOnly)) cdom.setContent(&f);
+        if (f.open(QIODevice::ReadOnly)) AiOoxmlPackage::setDomContentPreserveSpaces(cdom, &f);
     }
     if (cdom.documentElement().isNull()) {
         cdom.setContent(QStringLiteral(
@@ -2343,7 +1935,7 @@ int AiWordProEngine::applyDocPropertiesToWorkDir(const QString &workDir,
     {
         QFile f(customPath);
         if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            f.write(cdom.toByteArray(-1));
+            f.write(AiWordXml::xmlBytes(cdom));
         }
     }
     ensureRelationship(workDir + QStringLiteral("/_rels/.rels"),
@@ -2353,6 +1945,8 @@ int AiWordProEngine::applyDocPropertiesToWorkDir(const QString &workDir,
                               QStringLiteral("application/vnd.openxmlformats-officedocument.custom-properties+xml"));
 
     // 2. Also refresh matching <w:sdt> Content Controls and <w:fldSimple w:instr="DOCPROPERTY ...">
+    QHash<QString, QString> byName;
+    for (auto it = props.constBegin(); it != props.constEnd(); ++it) byName.insert(it.key().trimmed().toLower(), it.value().toVariant().toString());
     auto refreshDomProps = [&](QDomDocument &targetDom) {
         const QDomNodeList sdts = targetDom.elementsByTagName(QStringLiteral("w:sdt"));
         for (int i = 0; i < sdts.count(); ++i) {
@@ -2370,41 +1964,14 @@ int AiWordProEngine::applyDocPropertiesToWorkDir(const QString &workDir,
             }
             if (!matchKey.isEmpty()) {
                 QDomElement content = sdt.firstChildElement(QStringLiteral("w:sdtContent"));
-                const QDomNodeList tNodes = content.elementsByTagName(QStringLiteral("w:t"));
-                if (tNodes.count() > 0) {
-                    QDomElement t0 = tNodes.at(0).toElement();
-                    t0.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
-                    while (t0.hasChildNodes()) t0.removeChild(t0.firstChild());
-                    t0.appendChild(targetDom.createTextNode(props.value(matchKey).toVariant().toString()));
-                    for (int k = 1; k < tNodes.count(); ++k) {
-                        QDomElement ex = tNodes.at(k).toElement();
-                        while (ex.hasChildNodes()) ex.removeChild(ex.firstChild());
-                    }
-                }
+                QList<AiWordXml::ParagraphRef> ps;
+                AiWordXml::collectParagraphs(content, ps);
+                const QString value = props.value(matchKey).toVariant().toString();
+                if (ps.isEmpty()) AiWordXml::setParagraphText(targetDom, content, value);
+                else for (int k = 0; k < ps.size(); ++k) AiWordXml::setParagraphText(targetDom, ps[k].p, k ? QString() : value);
             }
         }
-        const QDomNodeList flds = targetDom.elementsByTagName(QStringLiteral("w:fldSimple"));
-        for (int i = 0; i < flds.count(); ++i) {
-            QDomElement fld = flds.at(i).toElement();
-            const QString instr = fld.attribute(QStringLiteral("w:instr"));
-            if (!instr.contains(QStringLiteral("DOCPROPERTY"), Qt::CaseInsensitive)) continue;
-            for (auto it = props.constBegin(); it != props.constEnd(); ++it) {
-                if (instr.contains(it.key(), Qt::CaseInsensitive)) {
-                    const QDomNodeList tNodes = fld.elementsByTagName(QStringLiteral("w:t"));
-                    if (tNodes.count() > 0) {
-                        QDomElement t0 = tNodes.at(0).toElement();
-                        t0.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
-                        while (t0.hasChildNodes()) t0.removeChild(t0.firstChild());
-                        t0.appendChild(targetDom.createTextNode(it.value().toVariant().toString()));
-                        for (int k = 1; k < tNodes.count(); ++k) {
-                            QDomElement ex = tNodes.at(k).toElement();
-                            while (ex.hasChildNodes()) ex.removeChild(ex.firstChild());
-                        }
-                    }
-                    break;
-                }
-            }
-        }
+        AiWordXml::refreshPropertyFields(targetDom, targetDom.documentElement(), byName);
     };
 
     refreshDomProps(docDom);
@@ -2415,9 +1982,10 @@ int AiWordProEngine::applyDocPropertiesToWorkDir(const QString &workDir,
         QFile f(p);
         if (!f.open(QIODevice::ReadOnly) || !AiOoxmlPackage::setDomContentPreserveSpaces(hdom, &f)) continue;
         f.close();
+        const QByteArray before = hdom.toByteArray(-1);
         refreshDomProps(hdom);
-        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            f.write(hdom.toByteArray(-1));
+        if (hdom.toByteArray(-1) != before && f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            f.write(AiWordXml::xmlBytes(hdom));
         }
     }
     return updated;
@@ -2435,7 +2003,7 @@ int AiWordProEngine::applyCommentsToWorkDir(const QString &workDir,
     QDomDocument cdom;
     if (QFileInfo::exists(commentsPath)) {
         QFile f(commentsPath);
-        if (f.open(QIODevice::ReadOnly)) cdom.setContent(&f);
+        if (f.open(QIODevice::ReadOnly)) AiOoxmlPackage::setDomContentPreserveSpaces(cdom, &f);
     }
     if (cdom.documentElement().isNull()) {
         cdom.setContent(QStringLiteral(
@@ -2459,7 +2027,10 @@ int AiWordProEngine::applyCommentsToWorkDir(const QString &workDir,
     for (const QJsonValue &cv : commentsArr) {
         const QJsonObject co = cv.toObject();
         const QString commentText = co.value("text").toString().trimmed();
-        if (commentText.isEmpty()) continue;
+        if (commentText.isEmpty()) {
+            warnings.append(QStringLiteral("Комментарий без текста пропущен."));
+            continue;
+        }
         const QString author = co.value("author").toString(defaultAuthor.isEmpty() ? QStringLiteral("ИИ-Инженер") : defaultAuthor).trimmed();
         const QString initials = co.value("initials").toString(QStringLiteral("AI")).trimmed();
 
@@ -2490,13 +2061,8 @@ int AiWordProEngine::applyCommentsToWorkDir(const QString &workDir,
             const int col = co.value("col").toInt(0);
             if (tIdx >= 0 && tIdx < allTables.size()) {
                 QDomElement tbl = allTables[tIdx];
-                int r = 0;
-                for (QDomElement tr = tbl.firstChildElement(QStringLiteral("w:tr")); !tr.isNull(); tr = tr.nextSiblingElement(QStringLiteral("w:tr")), ++r) {
-                    if (r != row) continue;
-                    QDomElement tc = findCellAtVisualCol(tr, col);
-                    if (!tc.isNull()) targetP = tc.firstChildElement(QStringLiteral("w:p"));
-                    break;
-                }
+                const QList<QDomElement> rows = AiWordXml::tableRows(tbl);
+                if (row >= 0 && row < rows.size()) targetP = findCellAtVisualCol(rows[row], col).firstChildElement(QStringLiteral("w:p"));
             }
         }
         // 2. Target body element index
@@ -2534,7 +2100,7 @@ int AiWordProEngine::applyCommentsToWorkDir(const QString &workDir,
         cm.setAttribute(QStringLiteral("w:author"), author);
         cm.setAttribute(QStringLiteral("w:date"), isoDate);
         cm.setAttribute(QStringLiteral("w:initials"), initials);
-        for (const QString &line : commentText.split('\n')) {
+        for (const QString &line : AiWordXml::xmlSafeText(commentText).split('\n')) {
             QDomElement cp = cdom.createElement(QStringLiteral("w:p"));
             QDomElement cr = cdom.createElement(QStringLiteral("w:r"));
             QDomElement ct = cdom.createElement(QStringLiteral("w:t"));
@@ -2568,7 +2134,7 @@ int AiWordProEngine::applyCommentsToWorkDir(const QString &workDir,
     if (added > 0) {
         QFile f(commentsPath);
         if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            f.write(cdom.toByteArray(-1));
+            f.write(AiWordXml::xmlBytes(cdom));
         }
         ensureRelationship(workDir + QStringLiteral("/word/_rels/document.xml.rels"),
                            QStringLiteral("http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"),
@@ -2612,10 +2178,22 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
         return blks;
     };
 
+    // Tables, rows and body elements are numbered as they stood when the call began: one operation does not shift the numbers of the next.
+    const QList<QDomElement> tablesAtStart = collectIndexedTables(body);
+    QList<QList<QDomElement>> rowsAtStart;
+    for (const QDomElement &tb : tablesAtStart) rowsAtStart.append(AiWordXml::tableRows(tb));
+    const QList<QDomElement> elemsAtStart = directBodyElements(body);
+    auto stillThere = [](const QDomElement &e) { return !e.isNull() && !e.parentNode().isNull(); };
+    auto removeNode = [](const QDomElement &e) { e.parentNode().removeChild(e); };
+    auto warn = [&](const QString &m) { stats.warnings.append(m); };
+    auto tableOutOfRange = [&](const char *op, int idx) {
+        warn(QStringLiteral("%1: таблицы #%2 нет (в документе таблиц: %3), операция не выполнена.").arg(QLatin1String(op)).arg(idx).arg(tablesAtStart.size()));
+    };
+
     // 1. Targeted table cell edits: [{table_index, row, col, text}] (unified table index + gridSpan/vMerge aware)
     const QJsonArray editCells = asArrayOrSingleObject(args.value("edit_table_cells"));
     if (!editCells.isEmpty()) {
-        const QList<QDomElement> tbls = collectIndexedTables(body);
+        const QList<QDomElement> &tbls = tablesAtStart;
         auto describeTablesHint = [&]() -> QString {
             if (tbls.isEmpty()) return QStringLiteral("В документе нет таблиц.");
             QStringList desc;
@@ -2655,16 +2233,17 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
                 continue;
             }
             QDomElement tbl = tbls[tIdx];
-            int r = 0;
             bool done = false;
-            for (QDomElement tr = tbl.firstChildElement(QStringLiteral("w:tr")); !tr.isNull(); tr = tr.nextSiblingElement(QStringLiteral("w:tr")), ++r) {
-                if (r != row) continue;
+            if (row < rowsAtStart[tIdx].size()) {
+                int r = row;
                 bool isVMergeCont = false;
-                QDomElement tc = findCellAtVisualCol(tr, col, &isVMergeCont);
+                QDomElement tc = findCellAtVisualCol(rowsAtStart[tIdx][r], col, &isVMergeCont);
+                if (isVMergeCont) { // the text of merged cells is that of the upper one
+                    bool cont = true;
+                    while (r > 0 && cont) tc = findCellAtVisualCol(rowsAtStart[tIdx][--r], col, &cont);
+                    if (!tc.isNull()) warn(QStringLiteral("edit_table_cells: ячейка (%1,%2) таблицы #%3 является продолжением вертикального объединения (vMerge); правка внесена в верхнюю ячейку объединения (строка %4).").arg(row).arg(col).arg(tIdx).arg(r));
+                }
                 if (!tc.isNull()) {
-                    if (isVMergeCont) {
-                        stats.warnings.append(QStringLiteral("edit_table_cells: ячейка (%1,%2) таблицы #%3 является продолжением вертикального объединения (vMerge) — редактируйте верхнюю ячейку объединения.").arg(row).arg(col).arg(tIdx));
-                    }
                     QString newCellText;
                     bool hasTextField = false;
                     for (const char *tk : {"text", "value", "new_text", "content"}) {
@@ -2680,8 +2259,7 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
                     if (!hasTextField && !hasRunsArr && !hasStyleOnly) {
                         stats.warnings.append(QStringLiteral("edit_table_cells: не указано поле text/runs или параметры стиля для ячейки (%1,%2) таблицы #%3 — ячейка не изменена.")
                                                   .arg(row).arg(col).arg(tIdx));
-                        done = true;
-                        break;
+                        continue;
                     }
                     if (hasRunsArr) {
                         // Replace cell text with styled runs preserving existing <w:tcPr> and first <w:pPr>
@@ -2709,10 +2287,7 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
                             } else {
                                 rTxt = rv.toVariant().toString();
                             }
-                            QDomElement nt = docDom.createElement(QStringLiteral("w:t"));
-                            nt.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
-                            nt.appendChild(docDom.createTextNode(rTxt));
-                            nr.appendChild(nt);
+                            for (const QDomElement &nt : AiWordXml::textNodes(docDom, QStringLiteral("w:"), AiWordXml::xmlSafeText(rTxt))) nr.appendChild(nt);
                             np.appendChild(nr);
                         }
                         tc.appendChild(np);
@@ -2781,7 +2356,6 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
                     stats.cellsEdited++;
                     done = true;
                 }
-                break;
             }
             if (!done) {
                 stats.warnings.append(QStringLiteral("edit_table_cells: ячейка (%1,%2) не найдена в таблице #%3").arg(row).arg(col).arg(tIdx));
@@ -2791,84 +2365,110 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
 
     // 2. Insert rows into any position of a table: [{table_index, before_row, rows: [[...]]}]
     const QJsonArray insertRowsArr = asArrayOrSingleObject(args.value("insert_table_rows"));
-    if (!insertRowsArr.isEmpty()) {
-        const QList<QDomElement> tbls = collectIndexedTables(body);
-        for (const QJsonValue &iv : insertRowsArr) {
-            const QJsonObject io = iv.toObject();
-            const int tIdx = io.value("table_index").toInt(0);
-            const int beforeRow = io.value("before_row").toInt(-1);
-            const QJsonArray rows = io.value("rows").toArray();
-            if (tIdx < 0 || tIdx >= tbls.size() || rows.isEmpty()) continue;
+    for (const QJsonValue &iv : insertRowsArr) {
+        const QJsonObject io = iv.toObject();
+        const int tIdx = io.value("table_index").toInt(0);
+        const int beforeRow = io.value("before_row").toInt(-1);
+        const QJsonArray rows = io.value("rows").toArray();
+        if (tIdx < 0 || tIdx >= tablesAtStart.size() || rowsAtStart[tIdx].isEmpty()) { tableOutOfRange("insert_table_rows", tIdx); continue; }
+        if (rows.isEmpty()) { warn(QStringLiteral("insert_table_rows: для таблицы #%1 не переданы строки (rows).").arg(tIdx)); continue; }
+        const QList<QDomElement> &trList = rowsAtStart[tIdx];
+        if (beforeRow > trList.size()) warn(QStringLiteral("insert_table_rows: строки %1 в таблице #%2 нет, новые строки добавлены в конец.").arg(beforeRow).arg(tIdx));
+        const QDomElement anchorTr = (beforeRow >= 0 && beforeRow < trList.size()) ? trList[beforeRow] : QDomElement();
+        const QDomElement templateTr = beforeRow > 0 && !anchorTr.isNull() ? anchorTr : (beforeRow == 0 && trList.size() > 1 ? trList[1] : trList.last());
+        const QList<QDomElement> anchorCells = AiWordXml::rowCells(anchorTr);
 
-            QDomElement tbl = tbls[tIdx];
-            QList<QDomElement> trList;
-            for (QDomElement tr = tbl.firstChildElement(QStringLiteral("w:tr")); !tr.isNull(); tr = tr.nextSiblingElement(QStringLiteral("w:tr"))) {
-                trList.append(tr);
-            }
-            if (trList.isEmpty()) continue;
-
-            const QDomElement templateTr = (beforeRow > 0 && beforeRow < trList.size()) ? trList[beforeRow] : trList.last();
-            const QDomElement anchorTr = (beforeRow >= 0 && beforeRow < trList.size()) ? trList[beforeRow] : QDomElement();
-
-            QJsonArray normalizedRows = rows;
-            if (!rows.isEmpty() && !rows.at(0).isArray() && !rows.at(0).isObject()) {
-                normalizedRows = QJsonArray{QJsonValue(rows)};
-            }
-            for (const QJsonValue &rv : normalizedRows) {
-                const QJsonArray cellVals = rv.toArray();
-                QDomElement newTr = templateTr.cloneNode(true).toElement();
-                prepareClonedTableRow(newTr);
-                int c = 0;
-                for (QDomElement tc = newTr.firstChildElement(QStringLiteral("w:tc")); !tc.isNull(); tc = tc.nextSiblingElement(QStringLiteral("w:tc")), ++c) {
-                    const QString val = (c < cellVals.size()) ? cellVals.at(c).toVariant().toString() : QString();
-                    setCellTextPreservingStyle(docDom, tc, val);
+        QJsonArray normalizedRows = rows;
+        if (!rows.at(0).isArray() && !rows.at(0).isObject()) normalizedRows = QJsonArray{QJsonValue(rows)};
+        for (const QJsonValue &rv : normalizedRows) {
+            const QJsonObject ro = rv.toObject();
+            const QJsonArray cellVals = rv.isArray() ? rv.toArray() : ro.value(ro.contains(QStringLiteral("cells")) ? QStringLiteral("cells") : QStringLiteral("values")).toArray();
+            if (!rv.isArray() && cellVals.isEmpty()) { warn(QStringLiteral("insert_table_rows: строка таблицы #%1 должна быть массивом значений; она пропущена.").arg(tIdx)); continue; }
+            QDomElement newTr = templateTr.cloneNode(true).toElement();
+            prepareClonedTableRow(newTr);
+            QStringList lost;
+            int c = 0;
+            const QList<QDomElement> newCells = AiWordXml::rowCells(newTr);
+            for (QDomElement tc : newCells) {
+                const QString val = (c < cellVals.size()) ? cellVals.at(c).toVariant().toString() : QString();
+                setCellTextPreservingStyle(docDom, tc, val);
+                // a row put inside a vertical merge continues it, otherwise the lower part would hang without its beginning
+                if (templateTr == anchorTr && c < anchorCells.size() && isVMergeContinuation(anchorCells[c])) {
+                    QDomElement tcPr = ensureFirstChildElement(docDom, tc, QStringLiteral("w:tcPr"));
+                    upsertOrderedChild(docDom, tcPr, QStringLiteral("w:vMerge"), kTcPrOrder());
+                    if (!val.trimmed().isEmpty()) lost.append(val);
+                    setCellTextPreservingStyle(docDom, tc, QString());
                 }
-                if (!anchorTr.isNull()) tbl.insertBefore(newTr, anchorTr);
-                else tbl.appendChild(newTr);
-                stats.tableRowsInserted++;
+                ++c;
             }
+            for (int k = int(newCells.size()); k < cellVals.size(); ++k) if (!cellVals.at(k).toVariant().toString().trimmed().isEmpty()) lost.append(cellVals.at(k).toVariant().toString());
+            if (!lost.isEmpty()) warn(QStringLiteral("insert_table_rows: в строке таблицы #%1 нет места для значений: «%2» (ячеек в строке: %3).").arg(tIdx).arg(lost.join(QStringLiteral("»; «"))).arg(newCells.size()));
+            const QDomElement &at = anchorTr.isNull() ? trList.last() : anchorTr;
+            QDomElement last = at;
+            if (anchorTr.isNull()) while (last.nextSiblingElement().tagName() == QStringLiteral("w:tr")) last = last.nextSiblingElement();
+            if (anchorTr.isNull()) last.parentNode().insertAfter(newTr, last);
+            else at.parentNode().insertBefore(newTr, at);
+            stats.tableRowsInserted++;
         }
     }
 
     // 3. Delete rows from a table: [{table_index, rows: [2, 5]}]
     const QJsonArray delRowsArr = asArrayOrSingleObject(args.value("delete_table_rows"));
-    if (!delRowsArr.isEmpty()) {
-        const QList<QDomElement> tbls = collectIndexedTables(body);
-        for (const QJsonValue &dv : delRowsArr) {
-            const QJsonObject doObj = dv.toObject();
-            const int tIdx = doObj.value("table_index").toInt(0);
-            if (tIdx < 0 || tIdx >= tbls.size()) continue;
-            QSet<int> toDelete;
-            for (const QJsonValue &rv : doObj.value("rows").toArray()) toDelete.insert(rv.toInt(-1));
-            QDomElement tbl = tbls[tIdx];
-            QList<QDomElement> trList;
-            for (QDomElement tr = tbl.firstChildElement(QStringLiteral("w:tr")); !tr.isNull(); tr = tr.nextSiblingElement(QStringLiteral("w:tr"))) {
-                trList.append(tr);
+    for (const QJsonValue &dv : delRowsArr) {
+        const QJsonObject doObj = dv.toObject();
+        const int tIdx = doObj.value("table_index").toInt(0);
+        if (tIdx < 0 || tIdx >= tablesAtStart.size()) { tableOutOfRange("delete_table_rows", tIdx); continue; }
+        const QList<QDomElement> &trList = rowsAtStart[tIdx];
+        QList<int> toDelete;
+        QStringList missing;
+        for (const QJsonValue &rv : doObj.value("rows").toArray()) {
+            const int r = rv.toInt(-1);
+            if (r < 0 || r >= trList.size() || !stillThere(trList[r])) missing.append(rv.toVariant().toString());
+            else if (!toDelete.contains(r)) toDelete.append(r);
+        }
+        if (!missing.isEmpty() || doObj.value("rows").toArray().isEmpty()) {
+            warn(QStringLiteral("delete_table_rows: в таблице #%1 нет строк: %2 (строк в таблице: %3).").arg(tIdx).arg(missing.isEmpty() ? QStringLiteral("(номера не переданы)") : missing.join(QStringLiteral(", "))).arg(trList.size()));
+        }
+        std::sort(toDelete.begin(), toDelete.end());
+        for (int r : std::as_const(toDelete)) {
+            // Never leave a Word <w:tbl> with 0 rows (Word flags an empty <w:tbl> as corrupt XML)
+            const QList<QDomElement> live = AiWordXml::tableRows(tablesAtStart[tIdx]);
+            if (live.size() <= 1) {
+                warn(QStringLiteral("Таблица #%1: последняя оставшаяся строка сохранена (Word не допускает пустую таблицу без строк).").arg(tIdx));
+                break;
             }
-            int remaining = trList.size();
-            for (int r = trList.size() - 1; r >= 0; --r) {
-                if (toDelete.contains(r)) {
-                    // Never leave a Word <w:tbl> with 0 rows (Word flags an empty <w:tbl> as corrupt XML)
-                    if (remaining <= 1) {
-                        stats.warnings.append(QStringLiteral("Таблица #%1: последняя оставшаяся строка сохранена (Word не допускает пустую таблицу без строк).").arg(tIdx));
-                        break;
-                    }
-                    tbl.removeChild(trList[r]);
-                    --remaining;
-                    stats.tableRowsDeleted++;
-                }
+            const int at = int(live.indexOf(trList[r]));
+            // the beginning of a vertical merge goes down to the next row together with its text
+            int vis = 0;
+            for (const QDomElement &tc : AiWordXml::rowCells(trList[r])) {
+                const int col = vis;
+                vis += cellGridSpan(tc);
+                const QDomElement vm = tc.firstChildElement(QStringLiteral("w:tcPr")).firstChildElement(QStringLiteral("w:vMerge"));
+                if (vm.isNull() || isVMergeContinuation(tc) || at < 0 || at + 1 >= live.size()) continue;
+                bool cont = false, further = false;
+                QDomElement below = findCellAtVisualCol(live[at + 1], col, &cont);
+                if (below.isNull() || !cont) continue;
+                if (at + 2 < live.size()) findCellAtVisualCol(live[at + 2], col, &further);
+                QDomElement pr = below.firstChildElement(QStringLiteral("w:tcPr"));
+                QDomElement mark = pr.firstChildElement(QStringLiteral("w:vMerge"));
+                if (further) mark.setAttribute(QStringLiteral("w:val"), QStringLiteral("restart"));
+                else pr.removeChild(mark);
+                for (QDomNode n = below.firstChild(); !n.isNull();) { const QDomNode nx = n.nextSibling(); if (n != pr) below.removeChild(n); n = nx; }
+                for (QDomNode n = tc.firstChild(); !n.isNull();) { const QDomNode nx = n.nextSibling(); if (n.toElement().tagName() != QStringLiteral("w:tcPr")) below.appendChild(n); n = nx; }
             }
+            removeNode(trList[r]);
+            stats.tableRowsDeleted++;
         }
     }
 
     // 4. Replace an existing table in-place: [{table_index, caption?, headers?, header_rows?, rows, col_widths_pct?}]
     const QJsonArray replaceTables = asArrayOrSingleObject(args.value("replace_table"));
     if (!replaceTables.isEmpty() && renderBlocks) {
-        const QList<QDomElement> tblSnap = collectIndexedTables(body);
+        const QList<QDomElement> &tblSnap = tablesAtStart;
         for (const QJsonValue &rv : replaceTables) {
             QJsonObject ro = rv.toObject();
             const int tIdx = ro.value("table_index").toInt(0);
-            if (tIdx < 0 || tIdx >= tblSnap.size()) continue;
+            if (tIdx < 0 || tIdx >= tblSnap.size() || !stillThere(tblSnap[tIdx])) { tableOutOfRange("replace_table", tIdx); continue; }
             ro.insert("type", QStringLiteral("table"));
             const QString frag = renderBlocks(QJsonArray{ro}, isLandscape);
             const QList<QDomNode> nodes = parseFragmentNodes(docDom, frag);
@@ -2893,7 +2493,7 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
             if (headingMatch.isEmpty()) headingMatch = so.value("heading").toString().trimmed();
             if (headingMatch.isEmpty()) headingMatch = so.value("section").toString().trimmed();
             if (headingMatch.isEmpty()) headingMatch = so.value("title").toString().trimmed();
-            if (headingMatch.isEmpty()) continue;
+            if (headingMatch.isEmpty()) { warn(QStringLiteral("replace_section: не указан заголовок раздела (heading_match).")); continue; }
 
             const QList<QDomElement> elems = directBodyElements(body);
             int startLevel = 1;
@@ -2917,17 +2517,10 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
             const QString newHeading = so.value("new_heading").toString().trimmed();
             if (keepHeading && !newHeading.isEmpty()) {
                 // Update heading text in place preserving its style!
-                const QDomNodeList tNodes = elems[startIdx].elementsByTagName(QStringLiteral("w:t"));
-                if (tNodes.count() > 0) {
-                    QDomElement t0 = tNodes.at(0).toElement();
-                    t0.setAttribute(QStringLiteral("xml:space"), QStringLiteral("preserve"));
-                    while (t0.hasChildNodes()) t0.removeChild(t0.firstChild());
-                    t0.appendChild(docDom.createTextNode(newHeading));
-                    for (int k = 1; k < tNodes.count(); ++k) {
-                        QDomElement ex = tNodes.at(k).toElement();
-                        while (ex.hasChildNodes()) ex.removeChild(ex.firstChild());
-                    }
-                }
+                QList<AiWordXml::ParagraphRef> headPs;
+                if (elems[startIdx].tagName() == QStringLiteral("w:p")) headPs.append({elems[startIdx], false});
+                else AiWordXml::collectParagraphs(elems[startIdx], headPs);
+                if (!headPs.isEmpty()) AiWordXml::setParagraphText(docDom, headPs.first().p, newHeading);
             }
 
             const int removeFrom = keepHeading ? (startIdx + 1) : startIdx;
@@ -2942,14 +2535,14 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
                     const QDomElement sp = elems[i].firstChildElement(QStringLiteral("w:pPr")).firstChildElement(QStringLiteral("w:sectPr"));
                     if (!sp.isNull()) preservedSectPr = sp.cloneNode(true).toElement();
                 }
-                body.removeChild(elems[i]);
+                removeNode(elems[i]);
             }
 
             const QString frag = renderBlocks(extractBlocksFlexible(so), isLandscape);
             const QList<QDomNode> fragNodes = parseFragmentNodes(docDom, frag);
             remapInsertedHeadingStyles(fragNodes, hostStyles);
             for (const QDomNode &nn : fragNodes) {
-                if (!insertBeforeNode.isNull()) body.insertBefore(nn, insertBeforeNode);
+                if (!insertBeforeNode.isNull()) insertBeforeNode.parentNode().insertBefore(nn, insertBeforeNode);
                 else body.appendChild(nn);
             }
             if (!preservedSectPr.isNull()) {
@@ -2957,7 +2550,7 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
                 QDomElement spPPr = docDom.createElement(QStringLiteral("w:pPr"));
                 spPPr.appendChild(preservedSectPr);
                 spPara.appendChild(spPPr);
-                if (!insertBeforeNode.isNull()) body.insertBefore(spPara, insertBeforeNode);
+                if (!insertBeforeNode.isNull()) insertBeforeNode.parentNode().insertBefore(spPara, insertBeforeNode);
                 else body.appendChild(spPara);
             }
             stats.sectionsReplaced++;
@@ -2971,13 +2564,18 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
         for (const QJsonValue &iv : insertAtArr) {
             const QJsonObject io = iv.toObject();
             const QString pos = io.value("position").toString(QStringLiteral("after_heading")).trimmed().toLower();
-            const QList<QDomElement> elems = directBodyElements(body);
+            const bool byIndex = pos == QStringLiteral("after_index") || pos == QStringLiteral("before_index");
+            const QList<QDomElement> elems = byIndex ? elemsAtStart : directBodyElements(body);
 
             int targetIdx = -1;
             if (pos == QStringLiteral("after_index") || pos == QStringLiteral("before_index")) {
                 targetIdx = io.value("element_index").toInt(-1);
                 if (targetIdx < 0 || targetIdx >= elems.size()) {
                     stats.warnings.append(QStringLiteral("insert_blocks_at: element_index=%1 вне диапазона (0..%2)").arg(targetIdx).arg(elems.size() - 1));
+                    continue;
+                }
+                if (!stillThere(elems[targetIdx])) {
+                    warn(QStringLiteral("insert_blocks_at: элемент %1 удалён другой операцией этого же вызова, блоки не вставлены.").arg(targetIdx));
                     continue;
                 }
             } else {
@@ -2995,19 +2593,19 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
             if (pos.startsWith(QStringLiteral("before"))) {
                 anchor = elems[targetIdx];
             } else {
-                anchor = (targetIdx + 1 < elems.size())
-                    ? static_cast<QDomNode>(elems[targetIdx + 1])
-                    : static_cast<QDomNode>(body.firstChildElement(QStringLiteral("w:sectPr")));
+                QDomElement after = elems[targetIdx].nextSiblingElement();
+                anchor = after.isNull() && elems[targetIdx].parentNode() == body ? static_cast<QDomNode>(body.firstChildElement(QStringLiteral("w:sectPr"))) : static_cast<QDomNode>(after);
             }
 
             const QString frag = renderBlocks(extractBlocksFlexible(io), isLandscape);
             const QList<QDomNode> nodes = parseFragmentNodes(docDom, frag);
             remapInsertedHeadingStyles(nodes, hostStyles);
             for (const QDomNode &nn : nodes) {
-                if (!anchor.isNull()) body.insertBefore(nn, anchor);
-                else body.appendChild(nn);
+                if (!anchor.isNull()) anchor.parentNode().insertBefore(nn, anchor);
+                else elems[targetIdx].parentNode().appendChild(nn);
             }
             if (!nodes.isEmpty()) stats.insertionsApplied++;
+            else warn(QStringLiteral("insert_blocks_at: не переданы блоки для вставки (blocks)."));
         }
     }
 
@@ -3015,18 +2613,22 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
     //    {indices?: [3, 4], heading_section?: "3.2", matching_text?: ["черновик"]}
     const QJsonObject delObj = args.value("delete_elements").toObject();
     if (!delObj.isEmpty()) {
-        const QList<QDomElement> elems = directBodyElements(body);
+        const QList<QDomElement> &elems = elemsAtStart;
         QSet<int> toDel;
+        QStringList missing;
         for (const QJsonValue &iv : delObj.value("indices").toArray()) {
             const int idx = iv.toInt(-1);
             if (idx >= 0 && idx < elems.size()) toDel.insert(idx);
+            else missing.append(iv.toVariant().toString());
         }
+        if (!missing.isEmpty()) warn(QStringLiteral("delete_elements: элементов с номерами %1 нет (в документе 0..%2).").arg(missing.join(QStringLiteral(", "))).arg(elems.size() - 1));
         if (delObj.contains("start") || delObj.contains("end")) {
             const int s = delObj.value("start").toInt(delObj.value("end").toInt(-1));
             const int e = delObj.value("end").toInt(s);
             if (s >= 0 && e >= s) {
                 for (int idx = s; idx <= e && idx < elems.size(); ++idx) toDel.insert(idx);
             }
+            if (s < 0 || e < s || e >= elems.size()) warn(QStringLiteral("delete_elements: диапазон %1..%2 выходит за пределы 0..%3.").arg(s).arg(e).arg(elems.size() - 1));
         }
         const QString delSec = delObj.value("heading_section").toString().trimmed();
         if (!delSec.isEmpty()) {
@@ -3042,21 +2644,27 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
                     }
                     toDel.insert(j);
                 }
+            } else {
+                warn(QStringLiteral("delete_elements: раздел «%1» не найден.").arg(delSec));
             }
         }
         for (const QJsonValue &mv : delObj.value("matching_text").toArray()) {
             const QString needle = mv.toString().trimmed();
             if (needle.isEmpty()) continue;
+            bool any = false;
             for (int i = 0; i < elems.size(); ++i) {
                 if (elems[i].tagName() == QStringLiteral("w:p") &&
                     extractElemText(elems[i]).contains(needle, Qt::CaseInsensitive)) {
                     toDel.insert(i);
+                    any = true;
                 }
             }
+            if (!any) warn(QStringLiteral("delete_elements: абзацев с текстом «%1» нет.").arg(needle.left(60)));
         }
         QList<int> sorted = toDel.values();
         std::sort(sorted.begin(), sorted.end(), std::greater<int>());
         for (int idx : sorted) {
+            if (!stillThere(elems[idx])) continue;
             if (elems[idx].tagName() == QStringLiteral("w:p")) {
                 const QDomElement sp = elems[idx].firstChildElement(QStringLiteral("w:pPr")).firstChildElement(QStringLiteral("w:sectPr"));
                 if (!sp.isNull()) {
@@ -3065,10 +2673,10 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
                     QDomElement spPPr = docDom.createElement(QStringLiteral("w:pPr"));
                     spPPr.appendChild(sp.cloneNode(true));
                     spPara.appendChild(spPPr);
-                    body.insertBefore(spPara, elems[idx]);
+                    elems[idx].parentNode().insertBefore(spPara, elems[idx]);
                 }
             }
-            body.removeChild(elems[idx]);
+            removeNode(elems[idx]);
             stats.elementsDeleted++;
         }
     }
@@ -3157,11 +2765,13 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
 
             if (!hdrFill.isEmpty() || !hdrTextCol.isEmpty() || !stripeFill.isEmpty() || !cellRunPatch.isEmpty()) {
                 int rIdx = 0;
-                for (QDomElement tr = tbl.firstChildElement(QStringLiteral("w:tr")); !tr.isNull(); tr = tr.nextSiblingElement(QStringLiteral("w:tr")), ++rIdx) {
+                const QList<QDomElement> fmtRows = AiWordXml::tableRows(tbl);
+                for (rIdx = 0; rIdx < fmtRows.size(); ++rIdx) {
+                    const QDomElement tr = fmtRows[rIdx];
                     const bool isHdr = (rIdx == 0) || !tr.firstChildElement(QStringLiteral("w:trPr")).firstChildElement(QStringLiteral("w:tblHeader")).isNull();
                     const bool isStripe = !isHdr && !stripeFill.isEmpty() && ((rIdx - 1) % 2 == 1);
                     const QString rowFill = isHdr ? hdrFill : (isStripe ? stripeFill : QString());
-                    for (QDomElement tc = tr.firstChildElement(QStringLiteral("w:tc")); !tc.isNull(); tc = tc.nextSiblingElement(QStringLiteral("w:tc"))) {
+                    for (QDomElement tc : AiWordXml::rowCells(tr)) {
                         if (!rowFill.isEmpty() && rowFill != QStringLiteral("auto")) {
                             QDomElement tcPr = ensureFirstChildElement(docDom, tc, QStringLiteral("w:tcPr"));
                             QDomElement shd = upsertOrderedChild(docDom, tcPr, QStringLiteral("w:shd"), kTcPrOrder());
@@ -3213,7 +2823,7 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
                         hfHits += formatTextInParagraph(hdom, p, ro, stats.warnings);
                     }
                     if (hfHits > 0 && f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                        f.write(hdom.toByteArray(-1));
+                        f.write(AiWordXml::xmlBytes(hdom));
                         f.close();
                     }
                     ruleHits += hfHits;
@@ -3259,6 +2869,11 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
             const int sIdx = pageSetup.contains(QStringLiteral("section_index"))
                 ? qBound(0, pageSetup.value(QStringLiteral("section_index")).toInt(sectPrs.size() - 1), sectPrs.size() - 1)
                 : (sectPrs.size() - 1);
+            if (pageSetup.contains(QStringLiteral("section_index")) && pageSetup.value(QStringLiteral("section_index")).toInt(-1) != sIdx) {
+                warn(QStringLiteral("page_setup: раздела %1 нет, параметры применены к разделу %2.").arg(pageSetup.value(QStringLiteral("section_index")).toInt(-1)).arg(sIdx));
+            } else if (sectPrs.size() > 1 && !pageSetup.contains(QStringLiteral("section_index"))) {
+                warn(QStringLiteral("page_setup: параметры применены только к последнему из %1 разделов; номер раздела задаёт section_index.").arg(sectPrs.size()));
+            }
             QDomElement sp = sectPrs[sIdx];
             bool changed = false;
 
@@ -3351,9 +2966,23 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
             sp.appendChild(ref);
         };
 
+        bool pagesWarned = false;
+        auto warnOtherPages = [&]() {
+            if (pagesWarned) return;
+            pagesWarned = true;
+            QList<QDomElement> sections;
+            AiWordXml::collectByLocal(body, QStringLiteral("sectPr"), sections);
+            QStringList kept;
+            if (sections.size() > 1) kept.append(QStringLiteral("в разделах до последнего (всего разделов: %1)").arg(sections.size()));
+            if (!sp.firstChildElement(QStringLiteral("w:titlePg")).isNull()) kept.append(QStringLiteral("на первой странице раздела"));
+            QFile sf(workDir + QStringLiteral("/word/settings.xml"));
+            if (sf.open(QIODevice::ReadOnly) && sf.readAll().contains("<w:evenAndOddHeaders")) kept.append(QStringLiteral("на чётных страницах"));
+            if (!kept.isEmpty()) warn(QStringLiteral("headers_footers: новый колонтитул стоит на обычных страницах последнего раздела; прежний остался %1.").arg(kept.join(QStringLiteral(", "))));
+        };
         if (hfCfg.contains(QStringLiteral("header_text"))) {
             const QString hText = hfCfg.value(QStringLiteral("header_text")).toString();
             const QString hAlign = hfCfg.value(QStringLiteral("header_align")).toString(QStringLiteral("right"));
+            warnOtherPages();
             const QByteArray bytes = buildHeaderOrFooterXmlPart(true, hText, false, hAlign, hfFont, hfHalfPt, hfColor);
             const QString relName = QStringLiteral("header_ai.xml");
             QFile hf(workDir + QStringLiteral("/word/") + relName);
@@ -3370,6 +2999,7 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
             const QString fText = hfCfg.value(QStringLiteral("footer_text")).toString();
             const bool pNums = hfCfg.value(QStringLiteral("page_numbers")).toBool(false);
             const QString fAlign = hfCfg.value(QStringLiteral("footer_align")).toString(QStringLiteral("center"));
+            warnOtherPages();
             const QByteArray bytes = buildHeaderOrFooterXmlPart(false, fText, pNums, fAlign, hfFont, hfHalfPt, hfColor);
             const QString relName = QStringLiteral("footer_ai.xml");
             QFile ff(workDir + QStringLiteral("/word/") + relName);
@@ -3464,12 +3094,14 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
                     return (idx + 1 < elems.size()) ? elems.at(idx + 1) : sectPr;
                 }
             }
+            warn(QStringLiteral("Заголовок «%1» не найден: вставка сделана в конец документа.").arg(hm));
         } else if (pos == QLatin1String("after_index") || pos == QLatin1String("before_index")) {
             const int idx = spec.value(QStringLiteral("element_index")).toInt(-1);
             if (idx >= 0 && idx < elems.size()) {
                 if (pos == QLatin1String("before_index")) return elems.at(idx);
                 return (idx + 1 < elems.size()) ? elems.at(idx + 1) : sectPr;
             }
+            warn(QStringLiteral("Элемента %1 нет: вставка сделана в конец документа.").arg(idx));
         }
         return sectPr;
     };
@@ -3579,7 +3211,7 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
                 "xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" "
                 "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
                 "xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">"
-                "<w:pPr><w:jc w:val=\"%1\"/><w:spacing w:before=\"120\" w:after=\"120\"/></w:pPr>"
+                "<w:pPr><w:spacing w:before=\"120\" w:after=\"120\"/><w:jc w:val=\"%1\"/></w:pPr>"
                 "<w:r><w:drawing>"
                 "<wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">"
                 "<wp:extent cx=\"%2\" cy=\"%3\"/>"
@@ -3601,7 +3233,7 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
             }
             const QDomElement anchor = resolveInsertionAnchor(io);
             QDomNode importedImgP = docDom.importNode(frag.documentElement(), true);
-            if (!anchor.isNull()) body.insertBefore(importedImgP, anchor);
+            if (!anchor.isNull()) anchor.parentNode().insertBefore(importedImgP, anchor);
             else body.appendChild(importedImgP);
 
             const QString caption = io.value(QStringLiteral("caption")).toString().trimmed();
@@ -3620,7 +3252,7 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
                 capT.appendChild(docDom.createTextNode(caption));
                 capR.appendChild(capT);
                 capP.appendChild(capR);
-                if (!anchor.isNull()) body.insertBefore(capP, anchor);
+                if (!anchor.isNull()) anchor.parentNode().insertBefore(capP, anchor);
                 else body.appendChild(capP);
             }
             stats.insertionsApplied++;
@@ -3732,7 +3364,7 @@ void AiWordProEngine::applyAdvancedEditsToWorkDir(const QString &workDir,
             }
 
             const QDomElement anchor = resolveInsertionAnchor(fo);
-            if (!anchor.isNull()) body.insertBefore(formulaP, anchor);
+            if (!anchor.isNull()) anchor.parentNode().insertBefore(formulaP, anchor);
             else body.appendChild(formulaP);
             stats.insertionsApplied++;
         }
@@ -3784,9 +3416,10 @@ QJsonObject AiWordProEngine::reviewWordDocument(const QJsonObject &args)
         req.expectedRevisionSha256 = editArgs.value(QStringLiteral("expected_revision_sha256")).toString().trimmed();
         const QString defaultAuthor = editArgs.value(QStringLiteral("author")).toString(QStringLiteral("AiCore")).trimmed();
         for (const QJsonValue &ov : reviewOps) {
-            if (!ov.isObject()) continue;
+            if (!ov.isObject()) return makeError(QStringLiteral("review_ops: каждая операция должна быть объектом с полем kind."));
             const QJsonObject o = ov.toObject();
             AiWordReviewOp op;
+            bool every = false;
             const QString k = o.value(QStringLiteral("kind")).toString(
                 o.value(QStringLiteral("action")).toString()).trimmed().toLower();
             if (k == QLatin1String("accept_revision") || k == QLatin1String("accept")) op.kind = AiWordReviewOp::Kind::AcceptRevision;
@@ -3796,13 +3429,19 @@ QJsonObject AiWordProEngine::reviewWordDocument(const QJsonObject &args)
             else if (k == QLatin1String("reply_comment") || k == QLatin1String("reply")) op.kind = AiWordReviewOp::Kind::ReplyComment;
             else if (k == QLatin1String("set_thread_resolved") || k == QLatin1String("resolve")) op.kind = AiWordReviewOp::Kind::SetThreadResolved;
             else if (k == QLatin1String("delete_comment") || k == QLatin1String("delete")) op.kind = AiWordReviewOp::Kind::DeleteComment;
-            else continue;
+            else if (k == QLatin1String("accept_all")) { op.kind = AiWordReviewOp::Kind::AcceptRevision; every = true; }
+            else if (k == QLatin1String("reject_all")) { op.kind = AiWordReviewOp::Kind::RejectRevision; every = true; }
+            else {
+                return makeError(QStringLiteral("review_ops: неизвестная операция «%1». Документ не изменён. Есть accept_revision, reject_revision, accept_all, reject_all, "
+                                                "add_tracked_replacement, add_comment, reply_comment, set_thread_resolved, delete_comment.").arg(k));
+            }
             op.opId = o.value(QStringLiteral("op_id")).toString();
-            op.revisionId = o.value(QStringLiteral("revision_id")).toString();
-            op.partPath = o.value(QStringLiteral("part_path")).toString(QStringLiteral("word/document.xml"));
+            op.revisionId = every ? QStringLiteral("*") : o.value(QStringLiteral("revision_id")).toVariant().toString();
+            op.partPath = o.value(QStringLiteral("part_path")).toString();
+            // without a part the engine edits the body and looks for revisions everywhere
             op.targetSubstring = o.value(QStringLiteral("target_substring")).toString(o.value(QStringLiteral("find")).toString());
             op.replacementText = o.value(QStringLiteral("replacement_text")).toString(o.value(QStringLiteral("replace")).toString());
-            op.commentId = o.value(QStringLiteral("comment_id")).toString();
+            op.commentId = o.value(QStringLiteral("comment_id")).toVariant().toString();
             op.author = o.value(QStringLiteral("author")).toString(defaultAuthor);
             op.initials = o.value(QStringLiteral("initials")).toString();
             op.dateIso = o.value(QStringLiteral("date_iso")).toString();
@@ -3908,7 +3547,10 @@ QJsonObject AiWordProEngine::mergeWordDocuments(const QJsonObject &args)
         QDir().mkpath(QFileInfo(outPath).absolutePath());
 
         AiWordMergeRequest mReq;
-        for (const ResolvedDoc &rd : resolved) mReq.inputPaths.append(rd.docxPath);
+        for (const ResolvedDoc &rd : resolved) {
+            mReq.pageBreakBefore.insert(int(mReq.inputPaths.size()), rd.pageBreakBefore);
+            mReq.inputPaths.append(rd.docxPath);
+        }
         mReq.outputPath = outPath;
         mReq.overwriteDest = args.value(QStringLiteral("overwrite_dest")).toBool(true);
         mReq.allowDropSignatures = args.value(QStringLiteral("allow_drop_signatures")).toBool(false);
@@ -3947,251 +3589,7 @@ QJsonObject AiWordProEngine::mergeWordDocuments(const QJsonObject &args)
             }
             return makeOk(res);
         }
-        // Fallback to legacy merger only if AiWordPackageMerger returned error
-        if (mRes.error.contains(QStringLiteral("подпис"), Qt::CaseInsensitive)) {
-            cleanup();
-            return makeError(mRes.error);
-        }
-    }
-
-    AiOoxmlWorkDir baseWorkTempDir(QStringLiteral("mrg_wbase"));
-    if (!baseWorkTempDir.isValid()) {
         cleanup();
-        return makeError(QStringLiteral("Не удалось создать временный каталог для склейки Word."));
+        return makeError(mRes.error.isEmpty() ? QStringLiteral("Не удалось объединить документы Word.") : mRes.error);
     }
-    const QString baseWorkDir = baseWorkTempDir.path();
-    QString err;
-    if (!AiCadOfficeEngine::extractZipToDir(resolved[0].docxPath, baseWorkDir, &err)) {
-        cleanup();
-        return makeError(err);
-    }
-    if (AiToolCancellation::isCancelled()) {
-        cleanup();
-        return makeError(QStringLiteral("Склейка Word остановлена пользователем."));
-    }
-
-    QDomDocument baseDom;
-    {
-        QFile f(baseWorkDir + QStringLiteral("/word/document.xml"));
-        if (!f.open(QIODevice::ReadOnly) || !AiOoxmlPackage::setDomContentPreserveSpaces(baseDom, &f)) {
-            cleanup();
-            return makeError(QStringLiteral("Повреждённый базовый .docx (word/document.xml)."));
-        }
-    }
-    QDomElement baseRoot = baseDom.documentElement();
-    ensureDocumentNamespaces(baseRoot);
-    QDomElement baseBody = baseRoot.firstChildElement(QStringLiteral("w:body"));
-    QDomElement baseSectPr = baseBody.firstChildElement(QStringLiteral("w:sectPr"));
-
-    // Scan max existing docPr id in base document so merged drawings never collide on wp:docPr/@id
-    int nextDocPrId = 1000;
-    {
-        const QDomNodeList docPrs = baseDom.elementsByTagName(QStringLiteral("wp:docPr"));
-        for (int di = 0; di < docPrs.count(); ++di) {
-            nextDocPrId = qMax(nextDocPrId, docPrs.at(di).toElement().attribute(QStringLiteral("id")).toInt() + 1);
-        }
-    }
-
-    const QString baseRelsPath = baseWorkDir + QStringLiteral("/word/_rels/document.xml.rels");
-    int docsMerged = 1;
-    int mediaRemapped = 0;
-
-    for (int s = 1; s < resolved.size(); ++s) {
-        if (AiToolCancellation::isCancelled()) {
-            cleanup();
-            return makeError(QStringLiteral("Склейка Word остановлена пользователем."));
-        }
-        AiOoxmlWorkDir srcWorkTempDir(QStringLiteral("mrg_wsrc"));
-        if (!srcWorkTempDir.isValid()) {
-            cleanup();
-            return makeError(QStringLiteral("Не удалось создать временный каталог для исходного .docx."));
-        }
-        const QString srcWorkDir = srcWorkTempDir.path();
-        if (!AiCadOfficeEngine::extractZipToDir(resolved[s].docxPath, srcWorkDir, &err)) {
-            cleanup();
-            return makeError(QStringLiteral("Не удалось распаковать источник #%1: %2").arg(s + 1).arg(err));
-        }
-
-        // 1. Remap image AND external hyperlink relationships into baseWorkDir safely (blocking ../ traversal!)
-        QMap<QString, QString> rIdMap;
-        {
-            QDomDocument srcRelsDom;
-            QFile srf(srcWorkDir + QStringLiteral("/word/_rels/document.xml.rels"));
-            if (srf.open(QIODevice::ReadOnly) && srcRelsDom.setContent(&srf)) {
-                const QString srcWordRoot = QDir::cleanPath(QFileInfo(srcWorkDir + QStringLiteral("/word")).absoluteFilePath());
-                const QDomNodeList rels = srcRelsDom.elementsByTagName(QStringLiteral("Relationship"));
-                for (int ri = 0; ri < rels.count(); ++ri) {
-                    const QDomElement rel = rels.at(ri).toElement();
-                    const QString type = rel.attribute(QStringLiteral("Type"));
-                    const QString oldId = rel.attribute(QStringLiteral("Id"));
-                    const QString oldTarget = rel.attribute(QStringLiteral("Target"));
-                    const QString targetMode = rel.attribute(QStringLiteral("TargetMode"));
-
-                    if (type.endsWith(QStringLiteral("/hyperlink")) &&
-                        targetMode.compare(QStringLiteral("External"), Qt::CaseInsensitive) == 0 &&
-                        !oldTarget.isEmpty()) {
-                        // Add external hyperlink relationship cleanly in base document.xml.rels
-                        QDomDocument brDom;
-                        QFile brf(baseRelsPath);
-                        if (brf.open(QIODevice::ReadOnly) && brDom.setContent(&brf)) {
-                            brf.close();
-                            int maxId = 0;
-                            const QDomNodeList existing = brDom.elementsByTagName(QStringLiteral("Relationship"));
-                            for (int k = 0; k < existing.count(); ++k) {
-                                const QString eid = existing.at(k).toElement().attribute(QStringLiteral("Id"));
-                                if (eid.startsWith(QStringLiteral("rId"))) maxId = qMax(maxId, eid.mid(3).toInt());
-                            }
-                            const QString newId = QStringLiteral("rId%1").arg(maxId + 1);
-                            QDomElement nr = brDom.createElement(QStringLiteral("Relationship"));
-                            nr.setAttribute(QStringLiteral("Id"), newId);
-                            nr.setAttribute(QStringLiteral("Type"), type);
-                            nr.setAttribute(QStringLiteral("Target"), oldTarget);
-                            nr.setAttribute(QStringLiteral("TargetMode"), QStringLiteral("External"));
-                            brDom.documentElement().appendChild(nr);
-                            if (brf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                                brf.write(brDom.toByteArray(-1));
-                                brf.close();
-                            }
-                            rIdMap.insert(oldId, newId);
-                        }
-                        continue;
-                    }
-
-                    if (!type.endsWith(QStringLiteral("/image"))) continue;
-                    // Security: reject path traversal in relationship Target (e.g. "../../secret.png")
-                    const QString srcMediaFull = QDir::cleanPath(QFileInfo(srcWorkDir + QStringLiteral("/word/") + oldTarget).absoluteFilePath());
-                    if (!srcMediaFull.startsWith(srcWordRoot + QLatin1Char('/'), Qt::CaseInsensitive)) continue;
-                    if (!QFileInfo::exists(srcMediaFull)) continue;
-
-                    const QString ext = QFileInfo(srcMediaFull).suffix().toLower();
-                    const QString newFileName = QStringLiteral("mrg_s%1_%2.%3").arg(s).arg(++mediaRemapped).arg(ext.isEmpty() ? QStringLiteral("png") : ext);
-                    QDir().mkpath(baseWorkDir + QStringLiteral("/word/media"));
-                    QFile::copy(srcMediaFull, baseWorkDir + QStringLiteral("/word/media/") + newFileName);
-
-                    const QString newId = ensureRelationship(baseRelsPath, type, QStringLiteral("media/") + newFileName);
-                    rIdMap.insert(oldId, newId);
-                    if (ext == QStringLiteral("png")) ensureContentTypeDefault(baseWorkDir, QStringLiteral("png"), QStringLiteral("image/png"));
-                    else if (ext == QStringLiteral("jpg") || ext == QStringLiteral("jpeg")) ensureContentTypeDefault(baseWorkDir, ext, QStringLiteral("image/jpeg"));
-                    else if (ext == QStringLiteral("gif")) ensureContentTypeDefault(baseWorkDir, QStringLiteral("gif"), QStringLiteral("image/gif"));
-                    else if (ext == QStringLiteral("bmp")) ensureContentTypeDefault(baseWorkDir, QStringLiteral("bmp"), QStringLiteral("image/bmp"));
-                }
-            }
-        }
-
-        // 2. Read source document.xml, remap r:embed/r:link/r:id & wp:docPr/@id in cloned nodes, strip dangling refs
-        QDomDocument srcDom;
-        {
-            QFile sf(srcWorkDir + QStringLiteral("/word/document.xml"));
-            if (sf.open(QIODevice::ReadOnly)) AiOoxmlPackage::setDomContentPreserveSpaces(srcDom, &sf);
-        }
-        const QDomElement srcBody = srcDom.documentElement().firstChildElement(QStringLiteral("w:body"));
-        if (!srcBody.isNull()) {
-            if (resolved[s].pageBreakBefore) {
-                QDomElement pbP = baseDom.createElement(QStringLiteral("w:p"));
-                QDomElement pbR = baseDom.createElement(QStringLiteral("w:r"));
-                QDomElement pbBr = baseDom.createElement(QStringLiteral("w:br"));
-                pbBr.setAttribute(QStringLiteral("w:type"), QStringLiteral("page"));
-                pbR.appendChild(pbBr);
-                pbP.appendChild(pbR);
-                if (!baseSectPr.isNull()) baseBody.insertBefore(pbP, baseSectPr);
-                else baseBody.appendChild(pbP);
-            }
-
-            std::function<void(QDomElement &)> remapAndClean = [&](QDomElement &el) {
-                if (el.tagName() == QStringLiteral("wp:docPr")) {
-                    el.setAttribute(QStringLiteral("id"), QString::number(nextDocPrId++));
-                }
-                for (const QString &attr : {QStringLiteral("r:embed"), QStringLiteral("r:id"), QStringLiteral("r:link")}) {
-                    if (el.hasAttribute(attr)) {
-                        const QString old = el.attribute(attr);
-                        if (rIdMap.contains(old)) {
-                            el.setAttribute(attr, rIdMap.value(old));
-                        } else if (el.tagName() == QStringLiteral("w:headerReference") ||
-                                   el.tagName() == QStringLiteral("w:footerReference")) {
-                            el.removeAttribute(attr);
-                        }
-                    }
-                }
-                QDomElement ch = el.firstChildElement();
-                while (!ch.isNull()) {
-                    QDomElement next = ch.nextSiblingElement();
-                    const QString tn = ch.tagName();
-                    // Strip dangling source-only header/footer/comment/footnote refs that don't exist in base .docx
-                    if (tn == QStringLiteral("w:headerReference") || tn == QStringLiteral("w:footerReference") ||
-                        tn == QStringLiteral("w:commentRangeStart") || tn == QStringLiteral("w:commentRangeEnd") ||
-                        tn == QStringLiteral("w:commentReference")) {
-                        el.removeChild(ch);
-                    } else {
-                        remapAndClean(ch);
-                    }
-                    ch = next;
-                }
-            };
-
-            for (QDomElement ch = srcBody.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
-                if (ch.tagName() == QStringLiteral("w:sectPr")) continue;
-                QDomElement imported = baseDom.importNode(ch, true).toElement();
-                remapAndClean(imported);
-                if (!baseSectPr.isNull()) baseBody.insertBefore(imported, baseSectPr);
-                else baseBody.appendChild(imported);
-            }
-            docsMerged++;
-        }
-    }
-
-    {
-        QFile f(baseWorkDir + QStringLiteral("/word/document.xml"));
-        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            f.write(baseDom.toByteArray(-1));
-        }
-    }
-
-    QString outPath = args.value("output_path").toString().trimmed();
-    if (outPath.isEmpty()) {
-        QString slug = args.value("code").toString().trimmed();
-        if (slug.isEmpty()) slug = QStringLiteral("merged_word");
-        slug.replace(QRegularExpression(QStringLiteral("[^\\p{L}\\p{N}_.-]")), QStringLiteral("_"));
-        outPath = AiCadOfficeEngine::defaultTempDir() + QStringLiteral("%1_%2.docx").arg(slug, uid);
-    }
-    QDir().mkpath(QFileInfo(outPath).absolutePath());
-
-    if (AiToolCancellation::isCancelled()) {
-        cleanup();
-        return makeError(QStringLiteral("Склейка Word остановлена пользователем."));
-    }
-
-    const bool packed = AiCadOfficeEngine::packDirToStoreZip(baseWorkDir, outPath);
-    cleanup();
-    if (!packed) {
-        return makeError(QStringLiteral("Не удалось сохранить объединённый .docx: %1").arg(outPath));
-    }
-
-    QJsonObject res{
-        {"output_path", QDir::toNativeSeparators(outPath)},
-        {"documents_merged", docsMerged},
-        {"media_remapped", mediaRemapped},
-        {"merged", true}
-    };
-
-    if (args.value("also_export_pdf").toBool(false)) {
-        QJsonObject pdfArgs{
-            {"file_path", outPath},
-            {"preview_pages", args.value("preview_pages").toInt(0)}
-        };
-        const QJsonObject pdfRes = AiCadOfficeEngine::convertToPdf(pdfArgs);
-        if (pdfRes.value("ok").toBool()) {
-            const QJsonObject pr = pdfRes.value("result").toObject();
-            res.insert("pdf_output_path", pr.value("output_path"));
-            res.insert("pdf_page_count", pr.value("page_count"));
-            if (pr.contains("_vision_images")) res.insert("_vision_images", pr.value("_vision_images"));
-        } else {
-            res.insert("pdf_export_warning", pdfRes.value("error").toString());
-        }
-    }
-
-    if (args.value("project_id").toInt(0) > 0) {
-        const QJsonObject up = AiCadOfficeEngine::uploadAndApplyMetadata(outPath, args);
-        for (auto it = up.constBegin(); it != up.constEnd(); ++it) res.insert(it.key(), it.value());
-    }
-    return makeOk(res);
 }

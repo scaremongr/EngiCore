@@ -23,3 +23,5 @@ SOURCES += tst_AiCore.cpp tst_AiCorePart2.cpp tst_AiCorePart3.cpp
     LIBS += -L$$AICORE_LIB_DIR
 }
 LIBS += -lAiCore -lAiCoreUi
+
+include(AiTestIsolation.pri)

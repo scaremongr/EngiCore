@@ -521,6 +521,9 @@ private slots:
     void testS504NamesTablesAndFunctions();
     void testS504RowInsertKeepsTableValidationAndChart();
     void testS504RowDeleteAndRefusals();
+    void testNightExcelFormulaRules();
+    void testNightExcelSharedFormulaAndEmptyEdit();
+    void testNightExcelSpecRowsAreNotLost();
     void testS505VolumeTitleContentsAndNumbers();
     void testS505VolumeProfilesErrorsAndFallback();
     void testS505ExpertiseBookletContents();
@@ -880,7 +883,8 @@ void tst_AiPdfExcelPro::testS503PlotterSheetBecomesDxfInRealSize()
     const QJsonObject st = res.value(QStringLiteral("result")).toObject().value(QStringLiteral("vector_export")).toObject();
     QVERIFY2(st.value(QStringLiteral("dxf_created")).toBool(), qPrintable(compact(st)));
     QCOMPARE(st.value(QStringLiteral("lines_count")).toInt(), 2);
-    QCOMPARE(st.value(QStringLiteral("polylines_count")).toInt(), 2);
+    QCOMPARE(st.value(QStringLiteral("polylines_count")).toInt(), 1); // the frame
+    QCOMPARE(st.value(QStringLiteral("circles_count")).toInt(), 1);   // four Bezier quarters are one circle
     QVERIFY(st.value(QStringLiteral("texts_count")).toInt() >= 1);
     QVERIFY(!st.value(QStringLiteral("is_raster_only_scan")).toBool());
 
@@ -1135,7 +1139,7 @@ void tst_AiPdfExcelPro::testS504RowInsertKeepsTableValidationAndChart()
     QVERIFY(writeTableWorkbook(src, {"=SUM(Ведомость[Кол.])", "=Спец!C5", "=SUM(Масса_всего)"}));
     const QJsonObject res = AiCadOfficeEngine::editExcelDocument(QJsonObject{
         {"file_path", src}, {"output_path", dst},
-        {"insert_rows", QJsonArray{QJsonObject{{"sheet", "Спец"}, {"before_row", 4}, {"rows", QJsonArray{QJsonArray{9, "Б2", 10, 1}}}}}}});
+        {"insert_rows", QJsonArray{QJsonObject{{"sheet", "Спец"}, {"before_row", 4}, {"rows", QJsonArray{QJsonValue(QJsonArray{9, "Б2", 10, 1})}}}}}});
     QVERIFY2(res.value("ok").toBool(), qPrintable(compact(res)));
     QCOMPARE(res.value("result").toObject().value("rows_inserted").toInt(), 1);
 
@@ -1148,7 +1152,10 @@ void tst_AiPdfExcelPro::testS504RowInsertKeepsTableValidationAndChart()
     QVERIFY(sheet.contains("<tablePart ") && sheet.contains("<drawing "));
     QVERIFY(QString::fromUtf8(partOf(dst, "xl/worksheets/sheet2.xml").replace("&gt;", ">")).contains(QStringLiteral("Спец!$C$6>A1")));
     QVERIFY(QString::fromUtf8(partOf(dst, "xl/charts/chart1.xml")).contains(QStringLiteral("Спец!$C$2:$C$6")));
-    for (const char *same : {"xl/drawings/drawing1.xml", "xl/drawings/_rels/drawing1.xml.rels", "xl/worksheets/_rels/sheet1.xml.rels", "xl/styles.xml"})
+    // The chart covers rows 2-16 and, like in Excel, grows with a row inserted inside of it (ECMA-376 20.5.2.33, twoCellAnchor).
+    const QByteArray drawing = partOf(dst, "xl/drawings/drawing1.xml");
+    QVERIFY2(drawing.contains("<xdr:row>1</xdr:row>") && drawing.contains("<xdr:row>16</xdr:row>"), drawing.constData());
+    for (const char *same : {"xl/drawings/_rels/drawing1.xml.rels", "xl/worksheets/_rels/sheet1.xml.rels", "xl/styles.xml"})
         QVERIFY2(partOf(dst, same) == partOf(src, same) && !partOf(src, same).isEmpty(), same);
 
     AiExcelWorkbookEvalReport rep;
@@ -1189,6 +1196,90 @@ void tst_AiPdfExcelPro::testS504RowDeleteAndRefusals()
         QVERIFY2(compact(r).contains(QStringLiteral("Структурная правка отклонена")), qPrintable(compact(r)));
         QVERIFY(!QFileInfo::exists(out) || partOf(out, "xl/tables/table1.xml") == partOf(src, "xl/tables/table1.xml"));
     }
+}
+
+/// A one-sheet workbook ("ВОР") with the given sheet XML.
+bool writeRawSheet(const QString &path, const QString &sheetData)
+{
+    if (!writeSpecWorkbook(path, {{"x"}})) return false;
+    AiOoxmlPackage pkg;
+    QString err;
+    if (!pkg.open(path, AiOoxmlArchive::effectiveDefaultLimits(), &err)) return false;
+    QList<QPair<QString, QByteArray>> parts;
+    for (const char *part : {"[Content_Types].xml", "_rels/.rels", "xl/workbook.xml", "xl/_rels/workbook.xml.rels"})
+        parts.append({QLatin1String(part), pkg.partBytes(QLatin1String(part))});
+    parts.append({QStringLiteral("xl/worksheets/sheet1.xml"), QByteArray(kXl) + "<worksheet " + kMainNs + ">" + sheetData.toUtf8() + "</worksheet>"});
+    return AiCadOfficeEngine::writeStoreZip(path, parts);
+}
+
+// Expected values are computed by hand from the documented rules of Excel.
+void tst_AiPdfExcelPro::testNightExcelFormulaRules()
+{
+    const QList<QPair<QString, QString>> cases = {
+        {"2^3^2", "64"},                   // left to right
+        {"-2^2", "4"},                     // the sign binds stronger than ^
+        {"SUBTOTAL(9,A1:A3)", "30"},       // A3 is itself a SUBTOTAL and is not counted twice
+        {"ROUND(1.005,2)", "1.01"},        // decimal rounding
+        {"COUNTIF(A1:A2,\"&gt;10\")", "1"},
+        {"IF(\"9\"&gt;10,1,2)", "1"},      // any text is greater than any number
+        {"A9+1", "1"},                     // a blank cell is 0
+    };
+    QTemporaryDir tmp;
+    const QString path = tmp.filePath(QStringLiteral("f.xlsx"));
+    QString rows = QStringLiteral("<row r=\"1\"><c r=\"A1\"><v>10</v></c></row><row r=\"2\"><c r=\"A2\"><v>20</v></c></row>"
+                                  "<row r=\"3\"><c r=\"A3\"><f>SUBTOTAL(9,A1:A2)</f></c></row>");
+    for (int i = 0; i < cases.size(); ++i)
+        rows += QStringLiteral("<row r=\"%1\"><c r=\"B%1\"><f>%2</f></c></row>").arg(QString::number(20 + i), cases.at(i).first);
+    QVERIFY(writeRawSheet(path, QStringLiteral("<sheetData>%1</sheetData>").arg(rows)));
+    AiExcelWorkbookEvalReport rep;
+    QVERIFY(AiExcelFormulaEvaluator::evaluateFile(path, rep));
+    for (int i = 0; i < cases.size(); ++i) {
+        const QString got = rep.cellsByAddress.value(QStringLiteral("ВОР!B%1").arg(20 + i)).computed.toDisplayString();
+        QVERIFY2(got == cases.at(i).second, qPrintable(cases.at(i).first + " = " + got + ", expected " + cases.at(i).second));
+    }
+}
+
+void tst_AiPdfExcelPro::testNightExcelSharedFormulaAndEmptyEdit()
+{
+    QTemporaryDir tmp;
+    const QString src = tmp.filePath(QStringLiteral("src.xlsx")), dst = tmp.filePath(QStringLiteral("dst.xlsx"));
+    QVERIFY(writeRawSheet(src, QStringLiteral("<sheetData>"
+        "<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f t=\"shared\" ref=\"B1:B3\" si=\"0\">A1*10</f><v>10</v></c></row>"
+        "<row r=\"2\"><c r=\"A2\"><v>2</v></c><c r=\"B2\"><f t=\"shared\" si=\"0\"/><v>20</v></c></row>"
+        "<row r=\"3\"><c r=\"A3\"><v>3</v></c><c r=\"B3\"><f t=\"shared\" si=\"0\"/><v>30</v></c></row>"
+        "<row r=\"4\"><c r=\"B4\"><f>SUM(B1:B3)</f><v>60</v></c></row></sheetData>")));
+    const auto edit = [&](const QJsonObject &cell) {
+        return AiCadOfficeEngine::editExcelDocument(QJsonObject{{"file_path", src}, {"output_path", dst}, {"edit_cells", QJsonArray{cell}}});
+    };
+    // The first cell holds the text of the shared formula: replacing it must not break the other two.
+    QVERIFY(edit({{"cell", "B1"}, {"value", 5}}).value("ok").toBool());
+    AiExcelWorkbookEvalReport rep;
+    QVERIFY(AiExcelFormulaEvaluator::evaluateFile(dst, rep));
+    QCOMPARE(rep.cellsByAddress.value(QStringLiteral("ВОР!B2")).computed.numberValue, 20.0);
+    QCOMPARE(rep.cellsByAddress.value(QStringLiteral("ВОР!B4")).computed.numberValue, 55.0); // 5 + 20 + 30
+}
+
+void tst_AiPdfExcelPro::testNightExcelSpecRowsAreNotLost()
+{
+    QTemporaryDir tmp;
+    const QString path = tmp.filePath(QStringLiteral("spec.xlsx"));
+    QVERIFY(writeSpecWorkbook(path, {{"Поз.", "Наименование", "Марка", "Ед. изм.", "Кол-во", "Примечание"},
+        {"1", "Клапан", "К1", "шт", "3", "всего на объект"},
+        {"2", "Кабель", "ВВГ", "м", "около 50", ""},
+        {"", "Итого", "", "", "53", ""},
+        {"Поз.", "Наименование", "Кол-во", "", "", ""},
+        {"1", "Лоток", "7", "", "", ""}}));
+    AiExcelSpecExtractResult r;
+    QString err;
+    QVERIFY2(AiExcelProEngine::extractSpecificationItems(path, {}, r, &err), qPrintable(err));
+    QHash<QString, double> qty;
+    for (const AiExcelSpecItem &i : r.items) if (i.hasReliableQty) qty[i.name] += i.qty;
+    QCOMPARE(qty.value(QStringLiteral("Клапан")), 3.0); // the remark is not a total
+    QCOMPARE(qty.value(QStringLiteral("Лоток")), 7.0);  // the second table has other columns
+    QVERIFY(!qty.contains(QStringLiteral("Кабель")) && !qty.contains(QStringLiteral("Итого")));
+    QCOMPARE(r.uncertainItems.size(), 1);
+    QCOMPARE(r.uncertainItems.first().name, QStringLiteral("Кабель"));
+    QVERIFY(r.hasUncertainQuantities);
 }
 
 void tst_AiPdfExcelPro::testS505VolumeTitleContentsAndNumbers()
@@ -1313,7 +1404,7 @@ void tst_AiPdfExcelPro::testS505VolumeProfilesErrorsAndFallback()
                                     "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>", streamObj("0 0 m 9 9 l S")}));
     QVERIFY(!AiPdfVectorExtractor::stampPageNumbers(modern, stamped, num, &err) && !err.isEmpty() && !QFileInfo::exists(stamped));
 
-    // Without a working AiDwgCore the volume is still released, and the loss of vectors is stated.
+    // Pages are copied by the C++ merger, so a missing AiDwgCore no longer costs the volume its vectors.
     const QByteArray core = qgetenv("AICORE_DWG_CORE");
     const QString dummy = tmp.filePath(QStringLiteral("not_a_program.txt"));
     { QFile f(dummy); QVERIFY(f.open(QIODevice::WriteOnly)); f.write("x"); }
@@ -1323,8 +1414,8 @@ void tst_AiPdfExcelPro::testS505VolumeProfilesErrorsAndFallback()
     qunsetenv("VPROJECT_AI_DWG_DISABLE_SERVER");
     if (core.isEmpty()) qunsetenv("AICORE_DWG_CORE"); else qputenv("AICORE_DWG_CORE", core);
     QVERIFY2(ok, qPrintable(res.error));
-    QCOMPARE(res.frontMatter.value("page_content").toString(), QStringLiteral("raster"));
-    QVERIFY(res.warnings.join(' ').contains("растром"));
+    QCOMPARE(res.frontMatter.value("page_content").toString(), QStringLiteral("vector"));
+    QVERIFY(!res.warnings.join(' ').contains("растром"));
     const QRectF left = textRectMm(res.volumePdfPath, 2, "2");
     QVERIFY(!left.isEmpty() && left.left() < 10 && left.top() > 280);
 

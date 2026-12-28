@@ -1,4 +1,5 @@
 #include "AiAgentTelemetryBar.h"
+#include "AiDialogTheme.h"
 
 #include <QHBoxLayout>
 #include <QLabel>
@@ -276,9 +277,9 @@ void AiAgentTelemetryBar::refreshLabels()
             }
             mContextBudgetBtn->setText(txt);
             if (mBudget.utilizationPercent >= 90) {
-                mContextBudgetBtn->setStyleSheet(QStringLiteral("color: #dc2626; border-color: #dc2626; font-weight: 600;"));
+                mContextBudgetBtn->setStyleSheet(QStringLiteral("color: %1; border-color: %1; font-weight: 600;").arg(AiDialogTheme::palette(mDarkTheme).danger.name()));
             } else if (mBudget.utilizationPercent >= 75) {
-                mContextBudgetBtn->setStyleSheet(QStringLiteral("color: #d97706; border-color: #d97706; font-weight: 600;"));
+                mContextBudgetBtn->setStyleSheet(QStringLiteral("color: %1; border-color: %1; font-weight: 600;").arg(AiDialogTheme::palette(mDarkTheme).warn.name()));
             } else {
                 mContextBudgetBtn->setStyleSheet(QString());
             }

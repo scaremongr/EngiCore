@@ -52,6 +52,7 @@
 #include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <memory>
 
 bool AiSettingsDialog::isProfileReadyForChat(const AiProviderProfile &profile)
 {
@@ -1236,7 +1237,11 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         }
     });
 
-    auto setTestStatus = [testStatusEdit, copyStatusBtn, darkTheme](const QString &msg, const QString &colorHex) {
+    auto setTestStatus = [testStatusEdit, copyStatusBtn, darkTheme](const QString &msg, const QString &lightHex) {
+        static const QHash<QString, QString> kOnDark = {{QStringLiteral("#1565c0"), QStringLiteral("#93c5fd")},
+                                                        {QStringLiteral("#2e7d32"), QStringLiteral("#4ade80")},
+                                                        {QStringLiteral("#c62828"), QStringLiteral("#f87171")}};
+        const QString colorHex = darkTheme ? kOnDark.value(lightHex, lightHex) : lightHex;
         const QString trimmed = msg.trimmed();
         if (trimmed.isEmpty()) {
             testStatusEdit->clear();
@@ -2195,11 +2200,11 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
     });
 
     auto updateAutoCtxItemLabel = [ctxPresetCombo](const QString &modelId, AiProviderType prov, int explicitServerCtxTokens = 0) {
-        const int autoTokens = (explicitServerCtxTokens >= 4096)
+        const int autoTokens = (explicitServerCtxTokens > 0)
             ? explicitServerCtxTokens
             : AiLlmClient::guessModelContextWindow(modelId.trimmed(), prov);
-        const int autoK = qMax(8, autoTokens / 1000);
-        const int approxPages = qMax(10, qRound(autoK * 1.6));
+        const int autoK = qMax(1, autoTokens / 1000);
+        const int approxPages = qMax(1, qRound(autoK * 1.6));
         const int autoIdx = ctxPresetCombo->findData(0);
         if (autoIdx >= 0) {
             ctxPresetCombo->setItemText(
@@ -2590,7 +2595,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
                           .arg(qMax(1, mi.contextLength / 1000));
                 modelCombo->addItem(lbl, mi.id);
                 modelCombo->setItemData(modelCombo->count() - 1, mi.supportsVision, Qt::UserRole + 1);
-                modelCombo->setItemData(modelCombo->count() - 1, mi.contextLength, Qt::UserRole + 2);
+                modelCombo->setItemData(modelCombo->count() - 1, mi.contextIsGuess ? 0 : mi.contextLength, Qt::UserRole + 2);
             }
         } else {
             for (const QString &m : suggestedModels) {
@@ -2602,7 +2607,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
                                             .arg(qMax(1, ctx / 1000));
                     modelCombo->addItem(lbl, m);
                     modelCombo->setItemData(modelCombo->count() - 1, vis, Qt::UserRole + 1);
-                    modelCombo->setItemData(modelCombo->count() - 1, ctx, Qt::UserRole + 2);
+                    modelCombo->setItemData(modelCombo->count() - 1, 0, Qt::UserRole + 2); // a guess by the name
                 }
             }
         }
@@ -2904,7 +2909,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             modelCombo->blockSignals(false);
             if (mEditedIdx >= 0 && mEditedIdx < mData.profiles.size()) {
                 mData.profiles[mEditedIdx].model = rawId;
-                mData.profiles[mEditedIdx].discoveredContextWindowTokens = (ctxLen >= 4096) ? ctxLen : 0;
+                mData.profiles[mEditedIdx].discoveredContextWindowTokens = ctxLen;
                 updateAutoCtxItemLabel(rawId, mData.profiles[mEditedIdx].provider, ctxLen);
                 refreshProfileListItem(mEditedIdx);
             }
@@ -2922,7 +2927,7 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
                 if (modelCombo->itemData(i, Qt::UserRole).toString() == clean) {
                     const int itemCtxLen = modelCombo->itemData(i, Qt::UserRole + 2).toInt();
                     visionCheck->setChecked(modelCombo->itemData(i, Qt::UserRole + 1).toBool());
-                    mData.profiles[mEditedIdx].discoveredContextWindowTokens = (itemCtxLen >= 4096) ? itemCtxLen : 0;
+                    mData.profiles[mEditedIdx].discoveredContextWindowTokens = itemCtxLen;
                     updateAutoCtxItemLabel(clean, mData.profiles[mEditedIdx].provider, itemCtxLen);
                     return;
                 }
@@ -2966,9 +2971,35 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
             setTestStatus(err, QStringLiteral("#c62828"));
         }
     });
-    connect(testClient, &AiLlmClient::testFinished, this, [testBtn, setTestStatus](bool ok, const QString &msg) {
+    // After a successful test the server is asked about the loaded model, so that its real window is used.
+    auto testedProfile = std::make_shared<AiProviderProfile>();
+    auto testMessage = std::make_shared<QString>();
+    connect(testClient, &AiLlmClient::testFinished, this, [this, testBtn, setTestStatus, testClient, testedProfile, testMessage](bool ok, const QString &msg) {
+        setTestStatus(ok ? msg : msg + QLatin1Char('\n') + AiLlmClient::adviceForError(msg),
+                      ok ? QStringLiteral("#2e7d32") : QStringLiteral("#c62828"));
+        if (!ok || mEditedIdx < 0 || mEditedIdx >= mData.profiles.size()) {
+            testBtn->setEnabled(true);
+            return;
+        }
+        *testedProfile = mData.profiles[mEditedIdx];
+        *testMessage = msg;
+        QTimer::singleShot(0, testClient, [testClient, testedProfile]() { testClient->detectCapabilities(*testedProfile); });
+    });
+    connect(testClient, &AiLlmClient::capabilitiesDetected, this,
+            [this, testBtn, visionCheck, updateAutoCtxItemLabel, setTestStatus, testedProfile, testMessage](const AiModelInfo &info) {
         testBtn->setEnabled(true);
-        setTestStatus(msg, ok ? QStringLiteral("#2e7d32") : QStringLiteral("#c62828"));
+        // The user may have opened another profile meanwhile.
+        if (mEditedIdx < 0 || mEditedIdx >= mData.profiles.size() || mData.profiles[mEditedIdx].id != testedProfile->id) return;
+        AiProviderProfile &p = mData.profiles[mEditedIdx];
+        if (!p.isCorporate) {
+            if (info.contextLength > 0) {
+                p.discoveredContextWindowTokens = info.contextLength;
+                updateAutoCtxItemLabel(p.model, p.provider, info.contextLength);
+            }
+            p.supportsVision = info.supportsVision;
+            visionCheck->setChecked(info.supportsVision);
+        }
+        setTestStatus(*testMessage + QLatin1Char('\n') + AiLlmClient::capabilitySummary(p), QStringLiteral("#2e7d32"));
     });
 
     connect(refreshModelsBtn, &QPushButton::clicked, this, [this, saveFieldsToEdited, refreshModelsBtn, setTestStatus, testClient]() {
@@ -3003,11 +3034,11 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
                 : (mi.supportsVision ? QStringLiteral("👁 ") : QStringLiteral("📝 ")) + mi.id + ctxBadge;
             modelCombo->addItem(lbl, mi.id);
             modelCombo->setItemData(modelCombo->count() - 1, mi.supportsVision, Qt::UserRole + 1);
-            modelCombo->setItemData(modelCombo->count() - 1, mi.contextLength, Qt::UserRole + 2);
+            modelCombo->setItemData(modelCombo->count() - 1, mi.contextIsGuess ? 0 : mi.contextLength, Qt::UserRole + 2);
             if (mi.id == prev) {
                 visionCheck->setChecked(mi.supportsVision);
                 if (mEditedIdx >= 0 && mEditedIdx < mData.profiles.size()) {
-                    mData.profiles[mEditedIdx].discoveredContextWindowTokens = (mi.contextLength >= 4096) ? mi.contextLength : 0;
+                    mData.profiles[mEditedIdx].discoveredContextWindowTokens = mi.contextIsGuess ? 0 : mi.contextLength;
                     updateAutoCtxItemLabel(mi.id, mData.profiles[mEditedIdx].provider, mi.contextLength);
                 }
             }
@@ -3338,7 +3369,11 @@ AiSettingsDialog::AiSettingsDialog(const AiSettingsData &initial, QWidget *paren
         collectAllUiToData();
         accept();
     });
-    connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+    connect(cancelBtn, &QPushButton::clicked, this, [this]() { QDialog::reject(); });
+    mFormState = [this, collectAllUiToData]() {
+        collectAllUiToData();
+        return QJsonDocument(exportConfigToJson(mData, /*includeSecrets=*/true)).toJson(QJsonDocument::Compact) + mData.systemPrompt.toUtf8();
+    };
 
     bottomRow->addWidget(cfgMenuBtn, 0);
     bottomRow->addWidget(evalBtn, 0);
@@ -3353,6 +3388,7 @@ void AiSettingsDialog::showEvent(QShowEvent *ev)
     QDialog::showEvent(ev);
     if (!mGeometryClampedOnShow) {
         mGeometryClampedOnShow = true;
+        if (mFormState) mStateAtOpen = mFormState();
         clampToAvailableScreen();
         QPointer<AiSettingsDialog> self(this);
         QTimer::singleShot(0, this, [self]() {
@@ -3361,6 +3397,18 @@ void AiSettingsDialog::showEvent(QShowEvent *ev)
             }
         });
     }
+}
+
+void AiSettingsDialog::reject()
+{
+    if (mFormState && !mStateAtOpen.isEmpty() && mFormState() != mStateAtOpen
+        && !AiDialogTheme::confirm(this, tr("Настройки ИИ"),
+                                   tr("Изменения в настройках ещё не сохранены."),
+                                   tr("Закрыть окно без сохранения?"),
+                                   tr("Не сохранять"), tr("Вернуться к настройкам"))) {
+        return;
+    }
+    QDialog::reject();
 }
 
 void AiSettingsDialog::clampToAvailableScreen()

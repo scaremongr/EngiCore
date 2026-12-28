@@ -50,6 +50,7 @@ namespace AiDwgCore.Rendering
         {
             public string Text;
             public bool IsFraction;
+            public bool IsTab;
             public string Numerator;
             public string Denominator;
             public char FractionKind; // '^' tolerance, '/' horizontal bar, '#' diagonal slash
@@ -69,7 +70,21 @@ namespace AiDwgCore.Rendering
         internal sealed class MTextParagraph
         {
             public ParagraphAlign Align = ParagraphAlign.Inherit;
+            /// <summary>Indents and tab stops from the left edge of the text box, in drawing units (\pi, l, r, t).</summary>
+            public double FirstIndent, LeftIndent, RightIndent;
+            public double[] Tabs = Array.Empty<double>();
+            /// <summary>\ps: multiple of the normal line pitch (m) or a fixed pitch in drawing units (e, a).</summary>
+            public double LineMultiple = 1.0, LinePitch;
+            public double SpaceBefore, SpaceAfter;
+            /// <summary>Text height in effect at the end of the paragraph: the height of an empty line.</summary>
+            public double CapHeight;
             public readonly List<MTextRun> Runs = new List<MTextRun>();
+
+            public MTextParagraph Next() => new MTextParagraph
+            {
+                Align = Align, FirstIndent = FirstIndent, LeftIndent = LeftIndent, RightIndent = RightIndent, Tabs = Tabs,
+                LineMultiple = LineMultiple, LinePitch = LinePitch, SpaceBefore = SpaceBefore, SpaceAfter = SpaceAfter
+            };
         }
 
         private sealed class VisualLine
@@ -78,6 +93,11 @@ namespace AiDwgCore.Rendering
             public readonly List<MTextRun> Runs = new List<MTextRun>();
             public double Width;
             public double MaxCapHeight;
+            /// <summary>Start of the line and the space kept free on the right, from the edges of the text box.</summary>
+            public double X0, RightIndent;
+            public double LineMultiple = 1.0, LinePitch;
+            /// <summary>Additional distance to the next line (space between paragraphs).</summary>
+            public double ExtraAfter;
         }
 
         /// <summary>
@@ -94,6 +114,8 @@ namespace AiDwgCore.Rendering
             if (mt.BackgroundFillFlags.HasFlag(BackgroundFillFlags.UseBackgroundFillColor) &&
                 !mt.BackgroundFillFlags.HasFlag(BackgroundFillFlags.UseDrawingWindowColor))
                 return true;
+
+            if (raw.IndexOf('\t') >= 0 || raw.IndexOf("^I", StringComparison.Ordinal) >= 0) return true;
 
             int fontSwitches = 0;
             int heightSwitches = 0;
@@ -161,7 +183,7 @@ namespace AiDwgCore.Rendering
                 Bold = baseStyle.Bold,
                 Italic = baseStyle.Italic,
                 ObliqueRad = baseStyle.ObliqueAngleRad,
-                CapHeight = Math.Max(0.1, baseCapHeight),
+                CapHeight = baseCapHeight > 1e-9 ? baseCapHeight : 2.5,
                 WidthFactor = baseWidthFactor > 0.05 ? baseWidthFactor : TextMetrics.DefaultWidthFactor,
                 Tracking = 1.0,
                 Color = baseColor,
@@ -176,6 +198,26 @@ namespace AiDwgCore.Rendering
             var curPara = new MTextParagraph();
             paragraphs.Add(curPara);
             var buf = new StringBuilder();
+            // Paragraph distances are multiples of the text height after an "x" (\pxi-3,l3;), drawing units otherwise.
+            double paraUnit = 1.0;
+
+            void NewParagraph()
+            {
+                FlushBuf();
+                curPara.CapHeight = state.CapHeight;
+                curPara = curPara.Next();
+                paragraphs.Add(curPara);
+            }
+
+            void AddTab()
+            {
+                FlushBuf();
+                curPara.Runs.Add(new MTextRun
+                {
+                    IsTab = true, Text = "", CapHeight = state.CapHeight, WidthFactor = state.WidthFactor, Tracking = 1.0,
+                    Color = state.Color, Underline = state.Underline, Overline = state.Overline, Strikethrough = state.Strikethrough
+                });
+            }
 
             void FlushBuf()
             {
@@ -215,9 +257,7 @@ namespace AiDwgCore.Rendering
                 char ch = s[i];
                 if (ch == '\n')
                 {
-                    FlushBuf();
-                    curPara = new MTextParagraph { Align = curPara.Align };
-                    paragraphs.Add(curPara);
+                    NewParagraph();
                     i++;
                     continue;
                 }
@@ -241,22 +281,20 @@ namespace AiDwgCore.Rendering
                     char cNext = s[i + 1];
                     if (cNext == 'I' || cNext == 'i')
                     {
-                        buf.Append("    ");
+                        AddTab();
                         i += 2;
                         continue;
                     }
                     if (cNext == 'J' || cNext == 'j' || cNext == 'M' || cNext == 'm')
                     {
-                        FlushBuf();
-                        curPara = new MTextParagraph { Align = curPara.Align };
-                        paragraphs.Add(curPara);
+                        NewParagraph();
                         i += 2;
                         continue;
                     }
                 }
                 if (ch == '\t')
                 {
-                    buf.Append("    ");
+                    AddTab();
                     i++;
                     continue;
                 }
@@ -306,9 +344,7 @@ namespace AiDwgCore.Rendering
                     }
                     if (cmd == 'P' || cmd == 'N')
                     {
-                        FlushBuf();
-                        curPara = new MTextParagraph { Align = curPara.Align };
-                        paragraphs.Add(curPara);
+                        NewParagraph();
                         i += 2;
                         continue;
                     }
@@ -387,7 +423,7 @@ namespace AiDwgCore.Rendering
                                 i = semi + 1;
                                 continue;
                             case 'p':
-                                ApplyParagraphFormatting(curPara, payload);
+                                ApplyParagraphFormatting(curPara, payload, baseCapHeight, ref paraUnit);
                                 i = semi + 1;
                                 continue;
                             default:
@@ -402,6 +438,7 @@ namespace AiDwgCore.Rendering
                 i++;
             }
             FlushBuf();
+            curPara.CapHeight = state.CapHeight;
             return paragraphs;
         }
 
@@ -442,9 +479,9 @@ namespace AiDwgCore.Rendering
             if (string.IsNullOrEmpty(t)) return;
             bool rel = t.EndsWith("x", StringComparison.OrdinalIgnoreCase);
             if (rel) t = t.Substring(0, t.Length - 1).Trim();
-            if (double.TryParse(t.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v > 1e-4)
+            if (double.TryParse(t.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v > 1e-9)
             {
-                state.CapHeight = rel ? Math.Max(0.1, state.CapHeight * v) : Math.Max(0.1, v);
+                state.CapHeight = rel ? state.CapHeight * v : v;
             }
         }
 
@@ -548,20 +585,75 @@ namespace AiDwgCore.Rendering
             });
         }
 
-        private static void ApplyParagraphFormatting(MTextParagraph para, string payload)
+        private static void ApplyParagraphFormatting(MTextParagraph para, string payload, double textHeight, ref double unit)
         {
             if (string.IsNullOrEmpty(payload)) return;
-            int qIdx = payload.IndexOf('q');
-            if (qIdx >= 0 && qIdx + 1 < payload.Length)
+            List<double> tabs = null;
+            foreach (string part in payload.Split(','))
             {
-                switch (char.ToLowerInvariant(payload[qIdx + 1]))
+                string p = part.Trim();
+                if (p.StartsWith("x", StringComparison.Ordinal))
                 {
-                    case 'l': para.Align = ParagraphAlign.Left; break;
-                    case 'c': para.Align = ParagraphAlign.Center; break;
-                    case 'r': para.Align = ParagraphAlign.Right; break;
-                    case 'j': para.Align = ParagraphAlign.Left; break;
+                    unit = textHeight;
+                    p = p.Substring(1);
+                }
+                if (p.Length == 0) continue;
+                double Value(int from, double reset) =>
+                    double.TryParse(p.Substring(from), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v : reset;
+
+                char c = p[0];
+                if (tabs != null && (char.IsDigit(c) || c == '.' || c == '-' || c == 'c'))
+                {
+                    double t = Value(char.IsLetter(c) ? 1 : 0, 0.0) * unit;
+                    if (t > 0) tabs.Add(t);
+                    continue;
+                }
+                switch (c)
+                {
+                    case 'q':
+                        if (p.Length < 2) break;
+                        switch (p[1])
+                        {
+                            case 'c': para.Align = ParagraphAlign.Center; break;
+                            case 'r': para.Align = ParagraphAlign.Right; break;
+                            case 'l': case 'j': case 'd': para.Align = ParagraphAlign.Left; break;
+                            case '*': para.Align = ParagraphAlign.Inherit; break;
+                        }
+                        break;
+                    case 'i': para.FirstIndent = Value(1, 0.0) * unit; break;
+                    case 'l': para.LeftIndent = Value(1, 0.0) * unit; break;
+                    case 'r': para.RightIndent = Math.Max(0.0, Value(1, 0.0) * unit); break;
+                    case 'b': para.SpaceBefore = Math.Max(0.0, Value(1, 0.0) * unit); break;
+                    case 'a': para.SpaceAfter = Math.Max(0.0, Value(1, 0.0) * unit); break;
+                    case 's':
+                        para.LineMultiple = 1.0;
+                        para.LinePitch = 0.0;
+                        if (p.Length > 2 && p[1] == 'm') para.LineMultiple = Math.Max(0.1, Value(2, 1.0));
+                        else if (p.Length > 2 && (p[1] == 'e' || p[1] == 'a')) para.LinePitch = Math.Max(0.0, Value(2, 0.0) * unit);
+                        break;
+                    case 't':
+                    {
+                        tabs = new List<double>();
+                        string rest = p.Substring(1);
+                        int digit = rest.Length > 0 && char.IsLetter(rest[0]) ? 2 : 1; // tc3, tr3, td3: stop with its own alignment
+                        double t = Value(digit, 0.0) * unit;
+                        if (t > 0) tabs.Add(t);
+                        break;
+                    }
                 }
             }
+            if (tabs != null) para.Tabs = tabs.OrderBy(t => t).ToArray();
+        }
+
+        /// <summary>Position of the text after a tab: next stop, the left indent, or the default grid of 4 text heights.</summary>
+        private static double NextTab(MTextParagraph para, double x, double textHeight)
+        {
+            double eps = textHeight * 0.05;
+            foreach (double t in para.Tabs)
+                if (t > x + eps) return para.LeftIndent > x + eps ? Math.Min(t, para.LeftIndent) : t;
+            if (para.LeftIndent > x + eps) return para.LeftIndent;
+            double step = textHeight * 4.0;
+            return (Math.Floor((x + eps) / step) + 1.0) * step;
         }
 
         private static double MeasureTextWidth(
@@ -578,11 +670,16 @@ namespace AiDwgCore.Rendering
             return TextMetrics.MeasureLineWidth(text, capHeight, widthFactor, resolvedFont, includeSafetyMargin: false);
         }
 
+        /// <summary>
+        /// AutoCAD writes stacked text with the current height. The usual 70 % is stored in the text itself (\H0.7x;\S1/2;).
+        /// </summary>
+        private const double StackTextRatio = 1.0;
+
         private static double MeasureRunWidth(MTextRun run)
         {
             if (run.IsFraction)
             {
-                double subH = run.CapHeight * 0.68;
+                double subH = run.CapHeight * StackTextRatio;
                 double nw = string.IsNullOrEmpty(run.Numerator)
                     ? 0.0
                     : MeasureTextWidth(run.Numerator, subH, run.WidthFactor, run.Style, run.ResolvedFont);
@@ -595,7 +692,7 @@ namespace AiDwgCore.Rendering
             }
             if (string.IsNullOrEmpty(run.Text)) return 0.0;
             double w = MeasureTextWidth(run.Text, run.CapHeight, run.WidthFactor, run.Style, run.ResolvedFont);
-            return w * Math.Max(0.5, Math.Min(2.5, run.Tracking));
+            return w * ClampTracking(run.Tracking);
         }
 
         private static MTextRun CloneRunWithText(MTextRun src, string text)
@@ -624,72 +721,89 @@ namespace AiDwgCore.Rendering
 
             foreach (var para in paragraphs)
             {
-                var cur = new VisualLine { Align = para.Align, MaxCapHeight = defaultCapH };
-                if (para.Runs.Count == 0)
+                double limit = doWrap ? Math.Max(defaultCapH, wrapWidth * 1.04 - para.RightIndent) : double.MaxValue;
+                VisualLine cur = null;
+                void NewLine()
                 {
+                    cur = new VisualLine
+                    {
+                        Align = para.Align, RightIndent = para.RightIndent,
+                        X0 = Math.Max(0.0, para.LeftIndent + (cur == null ? para.FirstIndent : 0.0)),
+                        LineMultiple = para.LineMultiple, LinePitch = para.LinePitch
+                    };
                     lines.Add(cur);
-                    continue;
                 }
+                void Put(MTextRun run)
+                {
+                    cur.Runs.Add(run);
+                    cur.Width += run.MeasuredWidth;
+                    if (run.CapHeight > cur.MaxCapHeight) cur.MaxCapHeight = run.CapHeight;
+                }
+                bool Fits(double w) => cur.X0 + cur.Width + w <= limit;
 
+                NewLine();
+                int first = lines.Count - 1;
                 foreach (var run in para.Runs)
                 {
-                    run.MeasuredWidth = MeasureRunWidth(run);
-                    if (!doWrap || run.IsFraction || cur.Width + run.MeasuredWidth <= wrapWidth * 1.04)
+                    if (run.IsTab)
                     {
-                        if (doWrap && cur.Runs.Count > 0 && cur.Width + run.MeasuredWidth > wrapWidth * 1.04)
+                        double x = cur.X0 + cur.Width, next = NextTab(para, x, defaultCapH);
+                        if (next > limit && cur.Runs.Count > 0)
                         {
-                            lines.Add(cur);
-                            cur = new VisualLine { Align = para.Align, MaxCapHeight = defaultCapH };
+                            NewLine();
+                            continue;
                         }
-                        cur.Runs.Add(run);
-                        cur.Width += run.MeasuredWidth;
-                        if (run.CapHeight > cur.MaxCapHeight) cur.MaxCapHeight = run.CapHeight;
+                        run.MeasuredWidth = next - x;
+                        Put(run);
+                        continue;
+                    }
+                    run.MeasuredWidth = MeasureRunWidth(run);
+                    if (Fits(run.MeasuredWidth))
+                    {
+                        Put(run);
+                        continue;
+                    }
+                    if (run.IsFraction)
+                    {
+                        if (cur.Runs.Count > 0) NewLine();
+                        Put(run);
                         continue;
                     }
 
-                    // Split run on whitespace tokens for clean word-wrap across mixed-style runs
-                    var words = SplitKeepSpaces(run.Text);
+                    // Lines break at spaces only: a word longer than the box sticks out, as in AutoCAD.
                     var chunk = new StringBuilder();
-                    foreach (var tok in words)
+                    void PutChunk(bool trim)
                     {
-                        string cand = chunk.ToString() + tok;
-                        double clampedTrk = Math.Max(0.5, Math.Min(2.5, run.Tracking));
-                        double candW = MeasureTextWidth(cand, run.CapHeight, run.WidthFactor, run.Style, run.ResolvedFont) * clampedTrk;
-                        if (cur.Width + candW <= wrapWidth * 1.04 || (cur.Runs.Count == 0 && chunk.Length == 0))
+                        string text = trim ? chunk.ToString().TrimEnd() : chunk.ToString();
+                        chunk.Clear();
+                        if (text.Length > 0) Put(CloneRunWithText(run, text));
+                    }
+                    foreach (string tok in SplitKeepSpaces(run.Text))
+                    {
+                        bool space = string.IsNullOrWhiteSpace(tok);
+                        double candW = MeasureTextWidth(chunk + tok, run.CapHeight, run.WidthFactor, run.Style, run.ResolvedFont) * ClampTracking(run.Tracking);
+                        bool empty = chunk.Length == 0 && cur.Runs.All(q => q.IsTab);
+                        if (space || empty || Fits(candW))
                         {
                             chunk.Append(tok);
+                            continue;
                         }
-                        else
-                        {
-                            if (chunk.Length > 0)
-                            {
-                                var part = CloneRunWithText(run, chunk.ToString().TrimEnd());
-                                if (part.Text.Length > 0)
-                                {
-                                    cur.Runs.Add(part);
-                                    cur.Width += part.MeasuredWidth;
-                                    if (part.CapHeight > cur.MaxCapHeight) cur.MaxCapHeight = part.CapHeight;
-                                }
-                                chunk.Clear();
-                            }
-                            lines.Add(cur);
-                            cur = new VisualLine { Align = para.Align, MaxCapHeight = defaultCapH };
-                            string trimmedTok = tok.TrimStart();
-                            if (trimmedTok.Length > 0) chunk.Append(trimmedTok);
-                        }
+                        PutChunk(trim: true);
+                        NewLine();
+                        chunk.Append(tok);
                     }
-                    if (chunk.Length > 0)
-                    {
-                        var tail = CloneRunWithText(run, chunk.ToString());
-                        cur.Runs.Add(tail);
-                        cur.Width += tail.MeasuredWidth;
-                        if (tail.CapHeight > cur.MaxCapHeight) cur.MaxCapHeight = tail.CapHeight;
-                    }
+                    if (chunk.Length > 0) PutChunk(trim: false);
                 }
-                lines.Add(cur);
+
+                for (int i = first; i < lines.Count; i++)
+                    if (lines[i].MaxCapHeight <= 0) lines[i].MaxCapHeight = para.CapHeight > 0 ? para.CapHeight : defaultCapH;
+                lines[lines.Count - 1].ExtraAfter += para.SpaceAfter;
+                if (first > 0) lines[first - 1].ExtraAfter += para.SpaceBefore;
             }
             return lines;
         }
+
+        private static double ClampTracking(double t) => Math.Max(0.5, Math.Min(4.0, t));
 
         private static List<string> SplitKeepSpaces(string text)
         {
@@ -781,11 +895,14 @@ namespace AiDwgCore.Rendering
                 ? TextMetrics.DefaultLineSpacing * mt.LineSpacing
                 : TextMetrics.DefaultLineSpacing;
 
+            double Pitch(VisualLine l) =>
+                (l.LinePitch > 0 ? l.LinePitch : l.MaxCapHeight * lsFactor * l.LineMultiple) + l.ExtraAfter;
+
             double ComputeTotalH(List<VisualLine> list)
             {
                 double h = 0.0;
                 for (int i = 0; i < list.Count; i++)
-                    h += (i < list.Count - 1) ? list[i].MaxCapHeight * lsFactor : list[i].MaxCapHeight;
+                    h += (i < list.Count - 1) ? Pitch(list[i]) : list[i].MaxCapHeight;
                 return h;
             }
 
@@ -815,12 +932,12 @@ namespace AiDwgCore.Rendering
                 if (totalH > maxFitHeight * 1.02 && totalH > 1e-6)
                 {
                     double hScale = Math.Max(0.45, (maxFitHeight / totalH) * 0.95);
-                    double effBaseH = Math.Max(0.8, baseH * hScale);
+                    double effBaseH = baseH * hScale;
                     foreach (var p in paragraphs)
                     {
                         foreach (var r in p.Runs)
                         {
-                            r.CapHeight = Math.Max(0.8, r.CapHeight * hScale);
+                            r.CapHeight *= hScale;
                             r.MeasuredWidth = MeasureRunWidth(r);
                         }
                     }
@@ -834,9 +951,9 @@ namespace AiDwgCore.Rendering
             var lineTopOffsets = new double[vLines.Count];
             for (int li = 0; li < vLines.Count; li++)
             {
-                if (vLines[li].Width > maxLineW) maxLineW = vLines[li].Width;
+                maxLineW = Math.Max(maxLineW, vLines[li].X0 + vLines[li].Width + vLines[li].RightIndent);
                 lineTopOffsets[li] = totalH;
-                totalH += (li < vLines.Count - 1) ? vLines[li].MaxCapHeight * lsFactor : vLines[li].MaxCapHeight;
+                totalH += (li < vLines.Count - 1) ? Pitch(vLines[li]) : vLines[li].MaxCapHeight;
             }
             double boxW = Math.Max(maxLineW, wrapW > baseH * 1.1 ? wrapW : maxLineW);
             if (boxW < 1e-6 || totalH < 1e-6) return;
@@ -956,11 +1073,11 @@ namespace AiDwgCore.Rendering
                 }
 
                 if (effAlign == ParagraphAlign.Center)
-                    lineStartX = blockLeftX + (boxW - vl.Width) * 0.5;
+                    lineStartX = blockLeftX + vl.X0 + (boxW - vl.X0 - vl.RightIndent - vl.Width) * 0.5;
                 else if (effAlign == ParagraphAlign.Right)
-                    lineStartX = blockLeftX + (boxW - vl.Width);
+                    lineStartX = blockLeftX + (boxW - vl.RightIndent - vl.Width);
                 else
-                    lineStartX = blockLeftX;
+                    lineStartX = blockLeftX + vl.X0;
 
                 double lineBaseY = yTop - lineTopOffsets[li] - vl.MaxCapHeight;
                 double curX = lineStartX;
@@ -973,8 +1090,13 @@ namespace AiDwgCore.Rendering
 
                     if (run.IsFraction)
                     {
-                        double subH = run.CapHeight * 0.65;
+                        double subH = run.CapHeight * StackTextRatio;
                         double subWorldH = subH * sy;
+                        // \A0 stands on the base line, \A1 is centred on the height of the line, \A2 hangs from its top.
+                        double stackGap = subH * (run.FractionKind == '/' ? 0.25 : 0.12);
+                        double stackMid = run.FractionAlign == 0 ? subH + stackGap
+                            : run.FractionAlign == 2 ? vl.MaxCapHeight - subH - stackGap
+                            : vl.MaxCapHeight * 0.5;
                         double nw = string.IsNullOrEmpty(run.Numerator)
                             ? 0.0
                             : TextMetrics.MeasureLineWidth(run.Numerator, subH, run.WidthFactor, run.ResolvedFont, includeSafetyMargin: false);
@@ -986,33 +1108,33 @@ namespace AiDwgCore.Rendering
                         {
                             // Diagonal slash fraction: numerator upper-left, slash center, denominator lower-right
                             if (!string.IsNullOrEmpty(run.Numerator))
-                                canvas.DrawText(run.Numerator, LocalToWorld(curX, lineBaseY + run.CapHeight * 0.42), subWorldH, rot, run.Color, AttachmentPointType.BottomLeft, runWorldWf, false, run.Style);
+                                canvas.DrawText(run.Numerator, LocalToWorld(curX, lineBaseY + stackMid), subWorldH, rot, run.Color, AttachmentPointType.BottomLeft, runWorldWf, false, run.Style);
                             double slashX0 = curX + nw + run.CapHeight * 0.04;
                             double slashX1 = slashX0 + run.CapHeight * 0.24;
                             canvas.DrawPolyline(
-                                new[] { LocalToWorld(slashX0, lineBaseY), LocalToWorld(slashX1, lineBaseY + run.CapHeight * 1.05) },
+                                new[] { LocalToWorld(slashX0, lineBaseY), LocalToWorld(slashX1, lineBaseY + stackMid + subH) },
                                 false, run.Color, decoLw);
                             if (!string.IsNullOrEmpty(run.Denominator))
-                                canvas.DrawText(run.Denominator, LocalToWorld(slashX1 + run.CapHeight * 0.04, lineBaseY - run.CapHeight * 0.04), subWorldH, rot, run.Color, AttachmentPointType.BottomLeft, runWorldWf, false, run.Style);
+                                canvas.DrawText(run.Denominator, LocalToWorld(slashX1 + run.CapHeight * 0.04, lineBaseY), subWorldH, rot, run.Color, AttachmentPointType.BottomLeft, runWorldWf, false, run.Style);
                         }
                         else
                         {
                             // Stacked tolerance ('^', no bar) or horizontal fraction ('/', with bar)
                             double midX = curX + run.MeasuredWidth * 0.5;
                             if (!string.IsNullOrEmpty(run.Numerator))
-                                canvas.DrawText(run.Numerator, LocalToWorld(midX, lineBaseY + run.CapHeight * 0.56), subWorldH, rot, run.Color, AttachmentPointType.BottomCenter, runWorldWf, false, run.Style);
+                                canvas.DrawText(run.Numerator, LocalToWorld(midX, lineBaseY + stackMid + stackGap), subWorldH, rot, run.Color, AttachmentPointType.BottomCenter, runWorldWf, false, run.Style);
                             if (run.FractionKind == '/')
                             {
                                 double barHalf = Math.Max(nw, dw) * 0.52;
                                 canvas.DrawPolyline(
-                                    new[] { LocalToWorld(midX - barHalf, lineBaseY + run.CapHeight * 0.48), LocalToWorld(midX + barHalf, lineBaseY + run.CapHeight * 0.48) },
+                                    new[] { LocalToWorld(midX - barHalf, lineBaseY + stackMid), LocalToWorld(midX + barHalf, lineBaseY + stackMid) },
                                     false, run.Color, decoLw);
                             }
                             if (!string.IsNullOrEmpty(run.Denominator))
-                                canvas.DrawText(run.Denominator, LocalToWorld(midX, lineBaseY - run.CapHeight * 0.14), subWorldH, rot, run.Color, AttachmentPointType.BottomCenter, runWorldWf, false, run.Style);
+                                canvas.DrawText(run.Denominator, LocalToWorld(midX, lineBaseY + stackMid - stackGap - subH), subWorldH, rot, run.Color, AttachmentPointType.BottomCenter, runWorldWf, false, run.Style);
                         }
                     }
-                    else if (!string.IsNullOrWhiteSpace(run.Text))
+                    else if (!run.IsTab && !string.IsNullOrWhiteSpace(run.Text))
                     {
                         canvas.DrawText(
                             run.Text,

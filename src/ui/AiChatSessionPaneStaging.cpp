@@ -1997,7 +1997,7 @@ QString canonicalizePathResolvingMissingSuffix(const QString &rawPath)
     while (!probe.isEmpty()) {
         const QFileInfo fi(probe);
         if (fi.exists()) {
-            QString canon = QDir::cleanPath(fi.canonicalFilePath());
+            QString canon = AiFileBoundaryPolicy::realPath(probe);
             if (canon.isEmpty()) {
                 canon = QDir::cleanPath(fi.absoluteFilePath());
             }
@@ -2414,8 +2414,12 @@ bool AiChatSessionPane::tryStageLocalFolderPackageAction(const QString &sourceTo
     return wasStaged;
 }
 
-QString AiChatSessionPane::autocadScriptWarning()
+QString AiChatSessionPane::scriptWarning(const QString &toolName)
 {
+    if (toolName == QLatin1String("build_cad_3d")) {
+        return tr("Программа на Python выполнится с правами вашей учётной записи: она может читать и менять любые "
+                  "доступные вам файлы. Запускайте, только если понимаете её текст.");
+    }
     return tr("Сценарий выполнит AutoCAD с правами вашей учётной записи: он может читать и менять любые доступные вам "
               "файлы, а не только копию чертежа. Запускайте, только если понимаете текст сценария.");
 }
@@ -2898,7 +2902,7 @@ QJsonObject AiChatSessionPane::handleToolInPlanMode(const AiToolCall &tc, const 
             return prepErrEnv;
         }
         // The temp copy protects the drawing, not the computer: a script can reach any file or program.
-        if (!confirmToolCall(tc.name, tc.arguments, autocadScriptWarning())) {
+        if (!confirmToolCall(tc.name, tc.arguments, scriptWarning(tc.name))) {
             return declinedToolResult();
         }
         AiToolExecutionContext draftCtx = accessCtx;
@@ -3598,6 +3602,7 @@ QString AiChatSessionPane::resolveLocalToolFilePath(const QString &rawPath) cons
 
 void AiChatSessionPane::updateUndoTurnBarUi()
 {
+    if (!mBusy) mLastTurnFileJournal.recordTurnFinished(); // also after a cancelled tool
     if (!mUndoTurnBar || !mUndoTurnLabel || !mUndoTurnFilesBtn) return;
     const bool show = (mExecutionMode != AiExecutionMode::PlanStaging) && mLastTurnFileJournal.hasRollbackableChanges();
     mUndoTurnBar->setVisible(show);
@@ -3622,13 +3627,6 @@ bool AiChatSessionPane::undoLastTurnFileChanges(QString *summaryOut)
     const bool ok = mLastTurnFileJournal.rollbackAll(restored, deleted, &err);
     updateUndoTurnBarUi();
 
-    if (!ok) {
-        const QString msg = tr("Ошибка отката последних изменений файлов: %1").arg(err);
-        if (summaryOut) *summaryOut = msg;
-        appendSystemNote(msg.toHtmlEscaped(), true);
-        return false;
-    }
-
     QStringList parts;
     if (!restored.isEmpty()) {
         QStringList names;
@@ -3640,12 +3638,16 @@ bool AiChatSessionPane::undoLastTurnFileChanges(QString *summaryOut)
         for (const QString &p : deleted) names << QFileInfo(p).fileName();
         parts << tr("удалены новые: %1").arg(names.join(QStringLiteral(", ")));
     }
-    const QString summary = tr("↶ Откат последних изменений файлов выполнен (%1).")
-                                .arg(parts.isEmpty() ? tr("без изменений") : parts.join(QStringLiteral("; ")));
+    if (!ok) parts << tr("не отменено: %1").arg(err);
+    const QString summary =
+        (ok ? tr("↶ Откат последних изменений файлов выполнен (%1).")
+            : restored.isEmpty() && deleted.isEmpty() ? tr("Откат последних изменений файлов не выполнен (%1).")
+                                                      : tr("↶ Откат последних изменений файлов выполнен частично (%1)."))
+            .arg(parts.isEmpty() ? tr("без изменений") : parts.join(QStringLiteral("; ")));
     if (summaryOut) *summaryOut = summary;
 
     // Inform both the engineer (chat UI) and the LLM (conversation history) about the rollback
-    appendSystemNote(summary.toHtmlEscaped());
+    appendSystemNote(summary.toHtmlEscaped(), !ok);
     mMessages.append(QJsonObject{
         {QStringLiteral("role"), QStringLiteral("system")},
         {QStringLiteral("content"),
@@ -3656,7 +3658,7 @@ bool AiChatSessionPane::undoLastTurnFileChanges(QString *summaryOut)
     mReadToolCache.clear();
     notifySessionFilesChanged();
     saveCurrentSession();
-    return true;
+    return ok;
 }
 
 void AiChatSessionPane::onUndoLastTurnFilesClicked()
@@ -3793,6 +3795,7 @@ void AiChatSessionPane::finishStagedActionStep(int idx, const AiStagedAction &ac
             const QString tgt = act.arguments.value(QStringLiteral("target_path")).toString().trimmed();
             if (!tgt.isEmpty()) {
                 mWorkspaceOverlay.discardTarget(tgt);
+                replaceDraftBySavedFile(act.arguments.value(QStringLiteral("file_path")).toString(), tgt);
             }
             if (tgt.endsWith(QLatin1String(".json"), Qt::CaseInsensitive)) {
                 mActiveTwinDraftByTargetPath.clear();
@@ -3831,6 +3834,24 @@ void AiChatSessionPane::finishStagedActionStep(int idx, const AiStagedAction &ac
     QTimer::singleShot(0, this, &AiChatSessionPane::processNextStagedAction);
 }
 
+void AiChatSessionPane::replaceDraftBySavedFile(const QString &draftPath, const QString &savedPath)
+{
+    const QFileInfo saved(savedPath);
+    if (draftPath.trimmed().isEmpty() || !saved.isFile()) return;
+    const QString draft = QDir::cleanPath(draftPath);
+    const auto update = [&](QList<AiChatFileCard> &cards) {
+        for (AiChatFileCard &fc : cards) {
+            if (QDir::cleanPath(fc.filePath).compare(draft, Qt::CaseInsensitive) != 0) continue;
+            fc.filePath = QDir::toNativeSeparators(saved.absoluteFilePath());
+            fc.label.clear();
+            fc.sizeBytes = saved.size();
+        }
+    };
+    update(mTurnFinalFiles);
+    for (AiTranscriptEntry &e : mTranscript) update(e.files);
+    for (auto &log : mToolLogs) update(log.files);
+}
+
 void AiChatSessionPane::finalizePlanApply()
 {
     mApplyingPlan = false;
@@ -3844,6 +3865,9 @@ void AiChatSessionPane::finalizePlanApply()
     updateStagingBar();
 
     if (mPlanApplyOk > 0) {
+        rerenderTranscript();
+        updateDeliverablesBar();
+        notifySessionFilesChanged();
         // Invalidate read-tool cache so follow-up queries see the freshly saved documents/metadata/branches!
         mReadToolCache.clear();
         if (!mAttachedLocalFolders.isEmpty()) {

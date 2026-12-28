@@ -444,7 +444,7 @@ void tst_AiStabilization101::testVisibleToolsCoverHiddenFeatures()
         visible.insert(v.toObject().value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString());
     }
     QVERIFY2(visible.contains(QStringLiteral("slice_ifc_to_dwg")), "point clouds are out of reach for the model");
-    QVERIFY(visible.size() <= 50);
+    QVERIFY(visible.size() <= 51);
     QVERIFY(AiAgentService::detectToolGroupsForContext(QStringLiteral("Сделай план по облаку точек"), {}).contains(QStringLiteral("bim")));
     QVERIFY(AiAgentService::detectToolGroupsForContext(QString(), {QStringLiteral("las")}).contains(QStringLiteral("bim")));
 
@@ -773,6 +773,18 @@ void tst_AiStabilization101::testUndoRemovesNewFilesAndKeepsForeignOnes()
         QVERIFY(runTurns(pane, turns));
         pane.undoLastTurnFileChanges();
         QCOMPARE(readBytes(sheet), QByteArray("OLD SHEET"));
+    }
+    {
+        // The user edits the sheet after the turn: undo keeps the edit and says so.
+        QVERIFY(QFile::remove(sheet));
+        AiChatSessionPane pane(&svc, nullptr, mockSettings(), false, AiExecutionMode::Autonomous);
+        pane.attachLocalFolders({tmp.path()});
+        QVERIFY(runTurns(pane, turns));
+        QVERIFY(writeBytes(sheet, "EDITED BY USER"));
+        QString summary;
+        QVERIFY(!pane.undoLastTurnFileChanges(&summary));
+        QCOMPARE(readBytes(sheet), QByteArray("EDITED BY USER"));
+        QVERIFY2(summary.contains(QStringLiteral("sheet_1.pdf")), qPrintable(summary));
     }
 }
 

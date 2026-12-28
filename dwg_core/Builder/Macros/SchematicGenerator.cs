@@ -55,7 +55,8 @@ namespace AiDwgCore.Builder.Macros
             BlockRecord targetBlock,
             JObject spec,
             double modelScale = 1.0,
-            IList<JObject> outDeferredPaperTables = null)
+            IList<JObject> outDeferredPaperTables = null,
+            IList<string> warnings = null)
         {
             var created = new List<Entity>();
             if (doc == null || targetBlock == null || spec == null) return created;
@@ -187,7 +188,7 @@ namespace AiDwgCore.Builder.Macros
                         Emit(new MText(prm.Replace("\n", "\\P"))
                         {
                             InsertPoint = new XYZ(obsBox.MaxX + 2.0 * nodeScale, pos.Y - 2.0 * nodeScale, 0),
-                            Height = 2.2 * nodeScale,
+                            Height = 2.5 * nodeScale,
                             AttachmentPoint = AttachmentPointType.TopLeft,
                             Style = textStyle,
                             Layer = lyrText
@@ -460,7 +461,7 @@ namespace AiDwgCore.Builder.Macros
             {
                 BuildGost21613FeederTable(
                     doc, targetBlock, spec, groupsArr, allNodes, nodesById, created,
-                    scale, lyrEquip, lyrLines, lyrText, textStyle, outDeferredPaperTables);
+                    scale, lyrEquip, lyrLines, lyrText, textStyle, outDeferredPaperTables, warnings);
             }
 
             if (!string.IsNullOrEmpty(title) && allNodes.Count > 0)
@@ -499,7 +500,8 @@ namespace AiDwgCore.Builder.Macros
             Layer lyrLines,
             Layer lyrText,
             TextStyle textStyle,
-            IList<JObject> outDeferredPaperTables)
+            IList<JObject> outDeferredPaperTables,
+            IList<string> warnings)
         {
             var lyrThin = GostStandards.EnsureLayer(doc, "СПДС_Штамп_Тонкие", 7, 0.20);
             var lyrTbl = GostStandards.EnsureLayer(doc, "СПДС_Таблицы", 7, 0.40);
@@ -513,6 +515,7 @@ namespace AiDwgCore.Builder.Macros
             }
 
             var groups = groupsArr.OfType<JObject>().ToList();
+            if (groups.Count < groupsArr.Count) warnings?.Add($"feeder_table: пропущено групп, заданных не объектом: {groupsArr.Count - groups.Count}.");
             if (groups.Count == 0) return;
 
             // Compute schematic vertical bottom so table sits cleanly below lowest load node
@@ -623,7 +626,7 @@ namespace AiDwgCore.Builder.Macros
                 {
                     InsertPoint = new XYZ(xLeft + 2.0 * scale, (curY + nextY) * 0.5, 0),
                     AlignmentPoint = new XYZ(xLeft + 2.0 * scale, (curY + nextY) * 0.5, 0),
-                    Height = 2.2 * scale,
+                    Height = 2.5 * scale,
                     WidthFactor = 0.82,
                     HorizontalAlignment = TextHorizontalAlignment.Left,
                     VerticalAlignment = TextVerticalAlignmentType.Middle,
@@ -637,7 +640,9 @@ namespace AiDwgCore.Builder.Macros
             string panelName = ExtractShortPanelName(spec.Value<string>("panel_name"), spec.Value<string>("title"));
             var cableJournalRows = new JArray();
 
-            string FmtNum(double v, string fmt) => v.ToString(fmt, inv).Replace('.', ',');
+            const string NoData = "—";
+            string FmtNum(double? v, string fmt) => v == null ? NoData : v.Value.ToString(fmt, inv).Replace('.', ',');
+            var profile = EngineeringCalcProfile.Resolve(spec.Value<string>("calc_profile"));
 
             for (int i = 0; i < n; i++)
             {
@@ -679,54 +684,21 @@ namespace AiDwgCore.Builder.Macros
                 }
 
                 string grpNum = (g.Value<string>("group") ?? g.Value<string>("id") ?? $"Гр.{i + 1}").Trim();
-                string cable = (g.Value<string>("cable") ?? g.Value<string>("cable_mark") ?? "ВВГнг(А)-LS 3х2,5").Trim();
-                double lenM = PrimitiveBuilder.ToDouble(g["length_m"] ?? g["length"], 25.0);
-                double pKw = PrimitiveBuilder.ToDouble(g["power_kw"] ?? g["p_kw"] ?? g["p"], 2.0);
-                double cosPhi = Math.Max(0.5, Math.Min(1.0, PrimitiveBuilder.ToDouble(g["cos_phi"], 0.90)));
-                int phases = g.Value<int?>("phases") ?? ((cable.Contains("5х") || cable.Contains("5x") || cable.Contains("4х") || cable.Contains("4x")) ? 3 : 1);
-                double uNom = phases == 3 ? 400.0 : 230.0;
+                FeederRow row = FeederRow.Calculate(g, profile);
+                foreach (string w in row.Warnings) warnings?.Add($"feeder_table, группа {grpNum}: {w}.");
+                string cable = row.Cable.Length > 0 ? row.Cable : NoData;
 
-                // Deterministic PUE-7 calculation if Iр or ΔU% omitted
-                double iCalc = g["current_a"] != null || g["i_a"] != null
-                    ? PrimitiveBuilder.ToDouble(g["current_a"] ?? g["i_a"])
-                    : (phases == 3
-                        ? (pKw * 1000.0) / (Math.Sqrt(3.0) * uNom * cosPhi)
-                        : (pKw * 1000.0) / (uNom * cosPhi));
-
-                double dU;
-                if (g["delta_u_pct"] != null || g["du_pct"] != null)
-                {
-                    dU = PrimitiveBuilder.ToDouble(g["delta_u_pct"] ?? g["du_pct"]);
-                }
-                else
-                {
-                    // Parse conductor cross-section mm² from cable string (e.g. "3х2,5" -> 2.5)
-                    double secMm2 = PrimitiveBuilder.ToDouble(g["section_mm2"], 0.0);
-                    if (secMm2 <= 0.1)
-                    {
-                        var m = System.Text.RegularExpressions.Regex.Match(cable, @"[xхXХ]\s*(\d+(?:[,\.]\d+)?)");
-                        if (m.Success)
-                            double.TryParse(m.Groups[1].Value.Replace(',', '.'), System.Globalization.NumberStyles.Any, inv, out secMm2);
-                        if (secMm2 <= 0.1) secMm2 = 2.5;
-                    }
-                    bool isAl = cable.IndexOf("АВВГ", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                cable.IndexOf("АПв", StringComparison.OrdinalIgnoreCase) >= 0;
-                    double rho = isAl ? 0.0285 : 0.0175; // Ohm*mm²/m
-                    double kPhase = phases == 3 ? Math.Sqrt(3.0) : 2.0;
-                    dU = (kPhase * iCalc * rho * lenM * cosPhi / Math.Max(0.5, secMm2)) / uNom * 100.0;
-                }
-
-                string consumer = (g.Value<string>("consumer") ?? g.Value<string>("name") ?? g.Value<string>("load") ?? $"Потребитель {grpNum}").Trim();
+                string consumer = (g.Value<string>("consumer") ?? g.Value<string>("name") ?? g.Value<string>("load") ?? NoData).Trim();
 
                 string[] vals =
                 {
                     grpNum,
                     cable,
-                    FmtNum(lenM, "0.0"),
-                    FmtNum(pKw, "0.00"),
-                    FmtNum(cosPhi, "0.00"),
-                    FmtNum(iCalc, "0.0"),
-                    FmtNum(dU, "0.00"),
+                    FmtNum(row.LengthM, "0.0"),
+                    FmtNum(row.PowerKw, "0.00"),
+                    FmtNum(row.CosPhi, "0.00"),
+                    FmtNum(row.CurrentA, "0.0"),
+                    FmtNum(row.DropPct, "0.00"),
                     consumer
                 };
 
@@ -759,8 +731,8 @@ namespace AiDwgCore.Builder.Macros
                     panelName,
                     consumer,
                     cable,
-                    FmtNum(lenM, "0.0"),
-                    $"Pу={FmtNum(pKw, "0.0")} кВт, ΔU={FmtNum(dU, "0.0")}%"
+                    FmtNum(row.LengthM, "0.0"),
+                    $"Pу={FmtNum(row.PowerKw, "0.0")} кВт, ΔU={FmtNum(row.DropPct, "0.0")}%"
                 ));
             }
 
@@ -795,7 +767,7 @@ namespace AiDwgCore.Builder.Macros
                 }
                 if (src.Length <= 14) return src;
             }
-            return "ЩР-1";
+            return "—";
         }
 
         private static bool ShouldAutoLayoutSingleLine(

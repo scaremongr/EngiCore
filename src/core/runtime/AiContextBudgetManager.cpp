@@ -1,4 +1,5 @@
 #include "AiContextBudgetManager.h"
+#include "AiMessageDialect.h"
 
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -309,8 +310,14 @@ AiMeasuredContextBudget AiContextBudgetManager::measureBudget(const QString &sys
     AiMeasuredContextBudget b;
     b.contextWindowTokens = qMax(1024, contextWindowTokens);
 
-    const QByteArray sysBytes = systemPrompt.toUtf8();
-    b.systemPromptBytes = sysBytes.size();
+    // The history normally starts with the system prompt; it is sent once and must be counted once.
+    QJsonArray conversation = messages;
+    QString system = systemPrompt;
+    if (!messages.isEmpty() && messages.first().toObject().value(QStringLiteral("role")).toString() == QLatin1String("system")) {
+        system = AiMessageDialect::contentText(messages.first().toObject().value(QStringLiteral("content")));
+        conversation.removeFirst();
+    }
+    b.systemPromptBytes = system.toUtf8().size();
     b.systemPromptTokens = estimateBytesTokens(b.systemPromptBytes);
 
     const QByteArray toolBytes = serializeCompact(activeToolDefs);
@@ -320,7 +327,7 @@ AiMeasuredContextBudget AiContextBudgetManager::measureBudget(const QString &sys
 
     qint64 msgBytes = 0;
     int msgTokens = 0;
-    measureMessagesExcludingBase64(messages, msgBytes, msgTokens);
+    measureMessagesExcludingBase64(conversation, msgBytes, msgTokens);
     b.messagesBytes = msgBytes;
     b.messagesCount = messages.size();
     b.messagesTokens = msgTokens;
@@ -358,12 +365,17 @@ void AiContextBudgetManager::updateDigestFromMessages(const QJsonArray &messages
     };
 
     QJsonArray tail;
+    bool afterToolResult = false;
     for (int i = 0; i < messages.size(); ++i) {
         const QJsonObject msg = messages.at(i).toObject();
         const QString role = msg.value(QStringLiteral("role")).toString();
-        const QString content = msg.value(QStringLiteral("content")).toString();
+        const QString content = AiMessageDialect::contentText(msg.value(QStringLiteral("content")));
+        // A preview of a sheet attached after a tool result has the "user" role, but the engineer did not write it.
+        const bool attachedPreview = msg.value(QStringLiteral("_aicore_vision_turn")).toBool(false) ||
+                                     (afterToolResult && msg.value(QStringLiteral("content")).isArray());
+        afterToolResult = role == QLatin1String("tool");
 
-        if (role == QLatin1String("user") && !content.trimmed().isEmpty()) {
+        if (role == QLatin1String("user") && !attachedPreview && !content.trimmed().isEmpty()) {
             const QString trimmed = content.trimmed();
             if (!trimmed.startsWith(QLatin1String("[WORKING_CONTEXT_DIGEST]"))) {
                 if (isExplicitCorrection(trimmed) ||
@@ -599,7 +611,7 @@ AiContextCompactionResult AiContextBudgetManager::compactPreservingWorkingState(
         for (int i = tailStart; i < n; ++i) {
             const QJsonObject m = messages.at(i).toObject();
             if (m.value(QStringLiteral("role")).toString() == QLatin1String("user") &&
-                m.value(QStringLiteral("content")).toString().trimmed() == digest.latestUserCorrection) {
+                AiMessageDialect::contentText(m.value(QStringLiteral("content"))).trimmed() == digest.latestUserCorrection) {
                 latestCorrectionInTail = true;
                 break;
             }

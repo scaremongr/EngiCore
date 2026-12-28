@@ -55,10 +55,12 @@ namespace AiDwgCore.Rendering
         internal sealed class FontSearchScope : IDisposable
         {
             private readonly List<string> _prev;
+            private readonly SearchCache _prevCache;
 
             public FontSearchScope(string drawingPath, IEnumerable<string> extraDirs = null)
             {
                 _prev = _activeExtraFontDirs;
+                _prevCache = _searchCache;
                 var dirs = new List<string>();
                 if (!string.IsNullOrWhiteSpace(drawingPath))
                 {
@@ -81,15 +83,34 @@ namespace AiDwgCore.Rendering
                         AddDirIfExists(dirs, ed);
                 }
                 _activeExtraFontDirs = dirs.Count > 0 ? dirs : _prev;
+                _searchCache = new SearchCache();
             }
 
             public void Dispose()
             {
                 _activeExtraFontDirs = _prev;
+                _searchCache = _prevCache;
             }
         }
 
-        private sealed class FontCatalogEntry
+        /// <summary>
+        /// Results of one operation: text is measured thousands of times, the font folders of the drawing
+        /// (often on a network drive) are read once.
+        /// </summary>
+        internal sealed class SearchCache
+        {
+            public readonly Dictionary<string, KeyValuePair<TrueTypeFontData, bool>> Fonts =
+                new Dictionary<string, KeyValuePair<TrueTypeFontData, bool>>(StringComparer.Ordinal);
+            public List<FontCatalogEntry> LocalCatalog;
+            public readonly Dictionary<string, string> ShxPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        [ThreadStatic]
+        private static SearchCache _searchCache;
+
+        internal static SearchCache ActiveSearchCache => _searchCache;
+
+        internal sealed class FontCatalogEntry
         {
             public string FilePath;
             public string FileStem;
@@ -492,6 +513,7 @@ namespace AiDwgCore.Rendering
             matchedRequested = false;
             string reqFamily = (fontFamily ?? "").Trim();
             string reqFile = (fontFilename ?? "").Trim();
+            ApplyFileNameStyle(ref reqFile, ref bold, ref italic);
             if (string.IsNullOrEmpty(reqFamily) && string.IsNullOrEmpty(reqFile))
                 return TryLoadSystemFont();
 
@@ -504,6 +526,61 @@ namespace AiDwgCore.Rendering
                 matchedRequested = cachedFont != null && cachedFont != DefaultSystemFont.Value;
                 return cachedFont ?? TryLoadSystemFont();
             }
+
+            var scope = _searchCache;
+            if (hasExtraDirs && scope != null)
+            {
+                if (scope.Fonts.TryGetValue(cacheKey, out var hit) && (hit.Key == null || hit.Key.SupportsText(sampleText)))
+                {
+                    matchedRequested = hit.Value;
+                    return hit.Key ?? TryLoadSystemFont();
+                }
+                var found = SearchFont(extraDirs, scope, reqFamily, reqFile, bold, italic, needsCyrillic, sampleText, out matchedRequested);
+                scope.Fonts[cacheKey] = new KeyValuePair<TrueTypeFontData, bool>(found, matchedRequested);
+                return found;
+            }
+            var res = SearchFont(extraDirs, null, reqFamily, reqFile, bold, italic, needsCyrillic, sampleText, out matchedRequested);
+            if (!hasExtraDirs && res != null) ResolvedQueryCache[cacheKey] = res;
+            return res;
+        }
+
+        /// <summary>File names that carry the style, also when a drawing asks for them with the .shx extension.</summary>
+        private static readonly Dictionary<string, string> StyledFileNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["arialbd"] = "arial|b", ["ariali"] = "arial|i", ["arialbi"] = "arial|bi", ["ariblk"] = "arial|b",
+            ["timesbd"] = "times|b", ["timesi"] = "times|i", ["timesbi"] = "times|bi",
+            ["courbd"] = "cour|b", ["couri"] = "cour|i", ["courbi"] = "cour|bi",
+            ["calibrib"] = "calibri|b", ["calibrii"] = "calibri|i", ["calibriz"] = "calibri|bi",
+            ["verdanab"] = "verdana|b", ["verdanai"] = "verdana|i", ["verdanaz"] = "verdana|bi", ["tahomabd"] = "tahoma|b"
+        };
+
+        private static void ApplyFileNameStyle(ref string file, ref bool bold, ref bool italic)
+        {
+            if (file.Length == 0) return;
+            string stem;
+            try { stem = Path.GetFileNameWithoutExtension(file); }
+            catch (ArgumentException) { return; }
+            if (!StyledFileNames.TryGetValue(stem, out string spec)) return;
+            string style = spec.Substring(spec.IndexOf('|') + 1);
+            bold |= style.IndexOf('b') >= 0;
+            italic |= style.IndexOf('i') >= 0;
+            if (file.EndsWith(".shx", StringComparison.OrdinalIgnoreCase))
+                file = spec.Substring(0, spec.IndexOf('|')) + ".shx";
+        }
+
+        private static TrueTypeFontData SearchFont(
+            List<string> extraDirs,
+            SearchCache scope,
+            string reqFamily,
+            string reqFile,
+            bool bold,
+            bool italic,
+            bool needsCyrillic,
+            string sampleText,
+            out bool matchedRequested)
+        {
+            matchedRequested = false;
+            bool hasExtraDirs = extraDirs != null && extraDirs.Count > 0;
 
             // 1. Direct file match in drawing-local / extra directories (e.g. custom corporate TTF next to DWG)
             if (hasExtraDirs)
@@ -521,10 +598,15 @@ namespace AiDwgCore.Rendering
                         }
                     }
                 }
-                var localEntries = new List<FontCatalogEntry>();
-                var localSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var d in extraDirs)
-                    IndexFontDirRecursive(d, 0, 1, localEntries, localSeen);
+                var localEntries = scope?.LocalCatalog;
+                if (localEntries == null)
+                {
+                    localEntries = new List<FontCatalogEntry>();
+                    var localSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var d in extraDirs)
+                        IndexFontDirRecursive(d, 0, 1, localEntries, localSeen);
+                    if (scope != null) scope.LocalCatalog = localEntries;
+                }
                 var localBest = MatchFromCatalog(localEntries, reqFamily, reqFile, bold, italic, needsCyrillic, sampleText, out bool localExact);
                 if (localBest != null)
                 {
@@ -538,15 +620,10 @@ namespace AiDwgCore.Rendering
             if (sysBest != null)
             {
                 matchedRequested = sysExact;
-                if (!hasExtraDirs)
-                    ResolvedQueryCache[cacheKey] = sysBest;
                 return sysBest;
             }
 
-            var fallback = TryLoadSystemFont();
-            if (!hasExtraDirs && fallback != null)
-                ResolvedQueryCache[cacheKey] = fallback;
-            return fallback;
+            return TryLoadSystemFont();
         }
 
         private static bool HasCyrillic(string text)
@@ -714,9 +791,40 @@ namespace AiDwgCore.Rendering
             return null;
         }
 
+        /// <summary>
+        /// Character with the same drawing meaning that ordinary fonts contain. AutoCAD writes the diameter sign
+        /// as U+2205 or U+2300, which are missing in most text fonts.
+        /// </summary>
+        internal static char SameLookingChar(char ch)
+        {
+            switch (ch)
+            {
+                case '\u2205': case '\u2300': return '\u00D8';
+                case '\u2212': case '\u2010': case '\u2011': return '-';
+                case '\u00A0': case '\u2007': case '\u2009': case '\u202F': return ' ';
+                default: return ch;
+            }
+        }
+
+        /// <summary>The text with missing characters replaced as in <see cref="GetGlyphId"/>.</summary>
+        internal string Displayable(string text)
+        {
+            StringBuilder sb = null;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i], same = SameLookingChar(ch);
+                if (same == ch || _charToGid.ContainsKey(ch)) continue;
+                if (sb == null) sb = new StringBuilder(text);
+                sb[i] = same;
+            }
+            return sb == null ? text : sb.ToString();
+        }
+
         public ushort GetGlyphId(char ch)
         {
-            return _charToGid.TryGetValue(ch, out ushort gid) ? gid : (ushort)0;
+            if (_charToGid.TryGetValue(ch, out ushort gid)) return gid;
+            char same = SameLookingChar(ch);
+            return same != ch && _charToGid.TryGetValue(same, out gid) ? gid : (ushort)0;
         }
 
         public int GetPdfWidth1000(ushort gid)
@@ -1576,6 +1684,7 @@ namespace AiDwgCore.Rendering
 
         public Box2D ViewBounds => _viewBounds;
         public double UnitsPerMm => _unitsPerMm;
+        public double CurveTolerance => 0.01 * MmToPt / Math.Max(1e-300, _scaleToPt);
 
         public PdfVectorCanvas(
             PdfDocumentBuilder docBuilder,
@@ -1742,11 +1851,12 @@ namespace AiDwgCore.Rendering
             _stream.AppendLine($"{F(color.R / 255.0)} {F(color.G / 255.0)} {F(color.B / 255.0)} RG");
             _stream.AppendLine($"{F(lwPt)} w");
 
-            if (dashPatternWorld != null && dashPatternWorld.Length >= 2)
+            // A pattern shorter than 0.15 mm on paper is a solid line for any printer.
+            if (dashPatternWorld != null && dashPatternWorld.Length >= 2 && dashPatternWorld.Sum(q => Math.Abs(q)) * _scaleToPt > 0.4)
             {
                 var dParts = new string[dashPatternWorld.Length];
                 for (int i = 0; i < dashPatternWorld.Length; i++)
-                    dParts[i] = F(Math.Max(0.4, Math.Abs(dashPatternWorld[i]) * _scaleToPt));
+                    dParts[i] = F(Math.Abs(dashPatternWorld[i]) * _scaleToPt);
                 _stream.AppendLine($"[ {string.Join(" ", dParts)} ] 0 d");
             }
             else
@@ -1813,7 +1923,7 @@ namespace AiDwgCore.Rendering
         {
             if (string.IsNullOrWhiteSpace(text)) return;
             double capPt = worldCapHeight * _scaleToPt;
-            if (capPt < 0.8) return;
+            if (capPt < 0.01) return;
 
             if (ShxFont.TryDrawText(this, text, worldAnchor, worldCapHeight, rotationRad, color, attachment, widthFactor, backgroundMask, textStyle))
                 return;

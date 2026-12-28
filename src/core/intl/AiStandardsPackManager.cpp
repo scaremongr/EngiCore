@@ -1,4 +1,5 @@
 #include "intl/AiStandardsPackManager.h"
+#include "../AiFileBoundaryPolicy.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -591,7 +592,7 @@ AiStandardsPackValidationResult AiStandardsPackManager::validatePackDirectory(co
         return failValidation(AiStandardsPackErrorCode::InvalidRootOrLayout,
                               QStringLiteral("Pack directory does not exist: %1").arg(packDir));
     }
-    const QString packCanonicalDir = dirInfo.canonicalFilePath();
+    const QString packCanonicalDir = AiFileBoundaryPolicy::realPath(dirInfo.absoluteFilePath());
     const QString manifestPath = QDir(packCanonicalDir).filePath(QStringLiteral("manifest.json"));
     QFile manifestFile(manifestPath);
     if (!manifestFile.exists()) {
@@ -678,7 +679,7 @@ AiStandardsPackValidationResult AiStandardsPackManager::validatePackDirectory(co
                                   QStringLiteral("Missing declared asset '%1' in pack '%2@%3'").arg(relPath, packId, version),
                                   QStringLiteral("assets[%1].path").arg(i));
         }
-        const QString assetCanonical = assetInfo.canonicalFilePath();
+        const QString assetCanonical = AiFileBoundaryPolicy::realPath(assetInfo.absoluteFilePath());
         if (!isWithinDirectory(packCanonicalDir, assetCanonical)) {
             return failValidation(AiStandardsPackErrorCode::InvalidAssetPath,
                                   QStringLiteral("Asset path escapes pack directory: '%1'").arg(relPath),
@@ -1040,7 +1041,7 @@ bool AiStandardsPackManager::writeJsonAtomic(const QString& filePath, const QJso
         }
         return false;
     }
-    if (!save.commit()) {
+    if (!AiFileBoundaryPolicy::commitChecked(save)) {
         if (errorMessage) {
             *errorMessage = QStringLiteral("Failed committing '%1': %2").arg(filePath, save.errorString());
         }

@@ -5,6 +5,7 @@ using ACadSharp;
 using ACadSharp.Blocks;
 using ACadSharp.Entities;
 using ACadSharp.Tables;
+using AiDwgCore.Core;
 using CSMath;
 
 namespace AiDwgCore.Builder
@@ -77,6 +78,20 @@ namespace AiDwgCore.Builder
             return EnsureSymbolBlock(doc, mapped);
         }
 
+        internal const string UnknownPrefix = "UNKNOWN_UGO_";
+
+        /// <summary>Symbols of the library are drawn in mm of paper and are inserted at the scale of the drawing.</summary>
+        internal static bool IsSymbolName(string name)
+        {
+            string key = NormalizeKey(name ?? "");
+            if (key.StartsWith(UnknownPrefix, StringComparison.OrdinalIgnoreCase)) return true;
+            if (key.Length == 0 || !key.Equals(name, StringComparison.OrdinalIgnoreCase)) return false;
+            return KnownSymbols.GetOrAdd(key, k => EnsureSymbolBlock(new CadDocument(), k) != null);
+        }
+
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> KnownSymbols =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
         public static BlockRecord EnsureSymbolBlock(CadDocument doc, string symbolName)
         {
             if (doc == null || string.IsNullOrWhiteSpace(symbolName))
@@ -116,7 +131,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(MakeAttrDef("NUM", "101", new XYZ(0, 3.5, 0), 3.0, textStyle, layer0, center: true));
                     blk.Entities.Add(MakeAttrDef("NAME", "", new XYZ(0, -3.5, 0), 2.5, textStyle, layer0, center: true));
                     blk.Entities.Add(new Line(new XYZ(-5.8, -9.2, 0), new XYZ(5.8, -9.2, 0)) { Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("AREA", "0,0", new XYZ(0, -7.2, 0), 2.3, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("AREA", "0,0", new XYZ(0, -7.2, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "SPDS_REV_TRIANGLE":
@@ -169,7 +184,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(new Line(new XYZ(-6.0, -3.5, 0), new XYZ(6.0, 3.5, 0)) { Layer = layer0 });
                     blk.Entities.Add(MakeSolidTriangle(new XY(-6.0, -3.5), new XY(6.0, -3.5), new XY(6.0, 3.5), layer0));
                     // Place TAG below the panel rectangle so top incoming vertical feeder wires NEVER cross over the tag!
-                    blk.Entities.Add(MakeAttrDef("TAG", "ЩР1", new XYZ(0, -5.8, 0), 2.4, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("TAG", "ЩР1", new XYZ(0, -5.8, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "EOM_BREAKER":
@@ -202,7 +217,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(new Line(new XYZ(-3.0, 0, 0), new XYZ(3.0, 0, 0)) { Layer = layer0 });
                     blk.Entities.Add(new Arc { Center = new XYZ(0, 0, 0), Radius = 2.5, StartAngle = 0, EndAngle = Math.PI, Layer = layer0 });
                     blk.Entities.Add(new Line(new XYZ(0, 2.5, 0), new XYZ(0, 4.5, 0)) { Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("TAG", "", new XYZ(3.5, 2.0, 0), 2.2, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "", new XYZ(3.5, 2.0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "EOM_SWITCH":
@@ -210,7 +225,7 @@ namespace AiDwgCore.Builder
                     blk = new BlockRecord(key);
                     blk.Entities.Add(new Circle { Center = XYZ.Zero, Radius = 1.6, Layer = layer0 });
                     blk.Entities.Add(MakePoly(new[] { new XY(1.1, 1.1), new XY(3.8, 3.8), new XY(2.6, 4.8) }, false, layer0));
-                    blk.Entities.Add(MakeAttrDef("TAG", "", new XYZ(4.2, 1.0, 0), 2.2, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "", new XYZ(4.2, 1.0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "EOM_LUMINAIRE":
@@ -218,7 +233,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(new Circle { Center = XYZ.Zero, Radius = 3.2, Layer = layer0 });
                     blk.Entities.Add(new Line(new XYZ(-2.26, -2.26, 0), new XYZ(2.26, 2.26, 0)) { Layer = layer0 });
                     blk.Entities.Add(new Line(new XYZ(-2.26, 2.26, 0), new XYZ(2.26, -2.26, 0)) { Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("TAG", "", new XYZ(4.0, 1.5, 0), 2.2, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "", new XYZ(4.0, 1.5, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "EOM_MOTOR":
@@ -254,7 +269,7 @@ namespace AiDwgCore.Builder
                         new XY(-3.5, -2.2), new XY(-3.5, 2.2),
                         new XY(3.5, -2.2), new XY(3.5, 2.2)
                     }, true, layer0));
-                    blk.Entities.Add(MakeAttrDef("TAG", "", new XYZ(0, 3.5, 0), 2.3, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("TAG", "", new XYZ(0, 3.5, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "OV_CHECK_VALVE":
@@ -265,7 +280,7 @@ namespace AiDwgCore.Builder
                         new XY(3.5, -2.2), new XY(3.5, 2.2)
                     }, true, layer0));
                     blk.Entities.Add(MakeSolidTriangle(new XY(0, 0), new XY(3.5, -2.2), new XY(3.5, 2.2), layer0));
-                    blk.Entities.Add(MakeAttrDef("TAG", "", new XYZ(0, 3.5, 0), 2.3, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("TAG", "", new XYZ(0, 3.5, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "OV_PUMP":
@@ -287,7 +302,7 @@ namespace AiDwgCore.Builder
                         Layer = layer0,
                         LineType = Core.GostStandards.ResolveLineType(doc, "DASHED")
                     });
-                    blk.Entities.Add(MakeAttrDef("TAG", "", new XYZ(0, 4.2, 0), 2.2, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("TAG", "", new XYZ(0, 4.2, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "OV_FAN":
@@ -303,7 +318,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(MakeRect(-6.0, -1.8, 12.0, 3.6, layer0));
                     for (double sx = -4.0; sx <= 4.01; sx += 2.0)
                         blk.Entities.Add(new Line(new XYZ(sx, -1.8, 0), new XYZ(sx, 1.8, 0)) { Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("TAG", "", new XYZ(0, 3.2, 0), 2.2, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("TAG", "", new XYZ(0, 3.2, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "OV_DIFFUSER":
@@ -311,7 +326,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(MakeRect(-3.0, -3.0, 6.0, 6.0, layer0));
                     blk.Entities.Add(new Line(new XYZ(-3.0, -3.0, 0), new XYZ(3.0, 3.0, 0)) { Layer = layer0 });
                     blk.Entities.Add(new Line(new XYZ(-3.0, 3.0, 0), new XYZ(3.0, -3.0, 0)) { Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("TAG", "", new XYZ(4.2, 0, 0), 2.2, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "", new XYZ(4.2, 0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "VK_MANHOLE":
@@ -330,7 +345,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(new Line(new XYZ(0, -3.0, 0), new XYZ(-2.8, 2.8, 0)) { Layer = layer0 });
                     blk.Entities.Add(new Circle { Center = new XYZ(0, -1.2, 0), Radius = 1.6, Layer = layer0 });
                     blk.Entities.Add(MakeRect(-3.8, -0.5, 1.8, 2.2, layer0));
-                    blk.Entities.Add(MakeAttrDef("TAG", "QFD1", new XYZ(3.2, 0, 0), 2.4, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "QFD1", new XYZ(3.2, 0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "EOM_CONTACTOR":
@@ -340,7 +355,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(new Line(new XYZ(0, -2.5, 0), new XYZ(0, -6.0, 0)) { Layer = layer0 });
                     blk.Entities.Add(new Line(new XYZ(0, -2.5, 0), new XYZ(-2.4, 2.5, 0)) { Layer = layer0 });
                     blk.Entities.Add(new Arc { Center = new XYZ(0, 2.5, 0), Radius = 1.2, StartAngle = Math.PI, EndAngle = 2.0 * Math.PI, Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("TAG", "KM1", new XYZ(3.2, 0, 0), 2.4, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "KM1", new XYZ(3.2, 0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "EOM_METER":
@@ -354,7 +369,7 @@ namespace AiDwgCore.Builder
                         Height = 3.0, HorizontalAlignment = TextHorizontalAlignment.Center,
                         VerticalAlignment = TextVerticalAlignmentType.Middle, Style = textStyle, Layer = layer0
                     });
-                    blk.Entities.Add(MakeAttrDef("TAG", "PI1", new XYZ(5.5, 0, 0), 2.4, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "PI1", new XYZ(5.5, 0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "EOM_LUMINAIRE_EM":
@@ -364,7 +379,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(new Line(new XYZ(-2.26, -2.26, 0), new XYZ(2.26, 2.26, 0)) { Layer = layer0 });
                     blk.Entities.Add(new Line(new XYZ(-2.26, 2.26, 0), new XYZ(2.26, -2.26, 0)) { Layer = layer0 });
                     blk.Entities.Add(MakeSolidTriangle(new XY(0, 0), new XY(-2.26, -2.26), new XY(2.26, -2.26), layer0));
-                    blk.Entities.Add(MakeAttrDef("TAG", "АС1", new XYZ(4.0, 1.5, 0), 2.2, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "АС1", new XYZ(4.0, 1.5, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "SS_DETECTOR_SMOKE":
@@ -372,7 +387,7 @@ namespace AiDwgCore.Builder
                     blk = new BlockRecord(key);
                     blk.Entities.Add(new Circle { Center = XYZ.Zero, Radius = 2.8, Layer = layer0 });
                     blk.Entities.Add(new Circle { Center = XYZ.Zero, Radius = 1.1, Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("TAG", "ИП1", new XYZ(3.6, 1.0, 0), 2.2, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "ИП1", new XYZ(3.6, 1.0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "SS_CAMERA":
@@ -380,7 +395,7 @@ namespace AiDwgCore.Builder
                     blk = new BlockRecord(key);
                     blk.Entities.Add(MakeRect(-4.0, -2.0, 6.0, 4.0, layer0));
                     blk.Entities.Add(MakePoly(new[] { new XY(2.0, -1.2), new XY(4.8, -2.5), new XY(4.8, 2.5), new XY(2.0, 1.2) }, true, layer0));
-                    blk.Entities.Add(MakeAttrDef("TAG", "ВК1", new XYZ(0, 3.6, 0), 2.2, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("TAG", "ВК1", new XYZ(0, 3.6, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "SS_RJ45":
@@ -395,7 +410,7 @@ namespace AiDwgCore.Builder
                     blk = new BlockRecord(key);
                     blk.Entities.Add(MakeRect(-5.0, -3.5, 10.0, 7.0, layer0));
                     blk.Entities.Add(MakePoly(new[] { new XY(-5.0, 0), new XY(-2.0, 2.0), new XY(2.0, -2.0), new XY(5.0, 0) }, false, layer0));
-                    blk.Entities.Add(MakeAttrDef("TAG", "ТО1", new XYZ(0, 5.0, 0), 2.4, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("TAG", "ТО1", new XYZ(0, 5.0, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "OV_DAMPER":
@@ -404,7 +419,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(MakeRect(-3.5, -2.5, 7.0, 5.0, layer0));
                     blk.Entities.Add(new Line(new XYZ(-3.5, -2.5, 0), new XYZ(3.5, 2.5, 0)) { Layer = layer0 });
                     blk.Entities.Add(new Circle { Center = XYZ.Zero, Radius = 1.0, Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("TAG", "КП1", new XYZ(0, 4.0, 0), 2.2, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("TAG", "КП1", new XYZ(0, 4.0, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "VK_HYDRANT":
@@ -417,7 +432,7 @@ namespace AiDwgCore.Builder
                         Height = 2.6, HorizontalAlignment = TextHorizontalAlignment.Center,
                         VerticalAlignment = TextVerticalAlignmentType.Middle, Style = textStyle, Layer = layer0
                     });
-                    blk.Entities.Add(MakeAttrDef("TAG", "ПК1", new XYZ(0, 4.2, 0), 2.2, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("TAG", "ПК1", new XYZ(0, 4.2, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "VK_METER":
@@ -427,7 +442,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(new Line(new XYZ(-4.5, 0, 0), new XYZ(-3.2, 0, 0)) { Layer = layer0 });
                     blk.Entities.Add(new Line(new XYZ(3.2, 0, 0), new XYZ(4.5, 0, 0)) { Layer = layer0 });
                     blk.Entities.Add(MakeSolidTriangle(new XY(-1.8, 1.4), new XY(-1.8, -1.4), new XY(2.2, 0), layer0));
-                    blk.Entities.Add(MakeAttrDef("TAG", "ВС1", new XYZ(0, 4.8, 0), 2.2, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("TAG", "ВС1", new XYZ(0, 4.8, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "VK_SINK":
@@ -467,7 +482,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(new Line(new XYZ(0, 2.4, 0), new XYZ(0, -2.4, 0)) { Layer = layer0 });
                     blk.Entities.Add(MakeSolidTriangle(new XY(0, -2.4), new XY(-0.9, -0.8), new XY(0.9, -0.8), layer0));
                     blk.Entities.Add(new Line(new XYZ(0, -3.0, 0), new XYZ(0, -5.0, 0)) { Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("TAG", "FV1", new XYZ(3.4, 0, 0), 2.4, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "FV1", new XYZ(3.4, 0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "EOM_DISCONNECTOR":
@@ -478,7 +493,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(new Line(new XYZ(0, -3.0, 0), new XYZ(0, -6.0, 0)) { Layer = layer0 });
                     blk.Entities.Add(new Line(new XYZ(0, -3.0, 0), new XYZ(-2.6, 2.8, 0)) { Layer = layer0 });
                     blk.Entities.Add(new Circle { Center = new XYZ(0, 3.0, 0), Radius = 0.7, Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("TAG", "QS1", new XYZ(3.2, 0, 0), 2.4, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "QS1", new XYZ(3.2, 0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "EOM_CURRENT_TRANSFORMER":
@@ -487,7 +502,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(new Line(new XYZ(0, 5.0, 0), new XYZ(0, -5.0, 0)) { Layer = layer0 });
                     blk.Entities.Add(new Circle { Center = XYZ.Zero, Radius = 2.4, Layer = layer0 });
                     blk.Entities.Add(new Line(new XYZ(2.4, 0, 0), new XYZ(4.5, 0, 0)) { Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("TAG", "TA1", new XYZ(5.0, 0, 0), 2.4, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "TA1", new XYZ(5.0, 0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "EOM_RELAY":
@@ -502,7 +517,7 @@ namespace AiDwgCore.Builder
                         Height = 2.6, HorizontalAlignment = TextHorizontalAlignment.Center,
                         VerticalAlignment = TextVerticalAlignmentType.Middle, Style = textStyle, Layer = layer0
                     });
-                    blk.Entities.Add(MakeAttrDef("TAG", "KV1", new XYZ(4.2, 0, 0), 2.4, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "KV1", new XYZ(4.2, 0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "EOM_FUSE":
@@ -510,7 +525,7 @@ namespace AiDwgCore.Builder
                     blk = new BlockRecord(key);
                     blk.Entities.Add(new Line(new XYZ(0, 5.0, 0), new XYZ(0, -5.0, 0)) { Layer = layer0 });
                     blk.Entities.Add(MakeRect(-1.5, -3.2, 3.0, 6.4, layer0));
-                    blk.Entities.Add(MakeAttrDef("TAG", "FU1", new XYZ(2.8, 0, 0), 2.4, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "FU1", new XYZ(2.8, 0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "EOM_DIFF_BREAKER":
@@ -523,7 +538,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(new Line(new XYZ(-1.0, 3.8, 0), new XYZ(1.0, 2.2, 0)) { Layer = layer0 });
                     blk.Entities.Add(MakeRect(-2.6, -0.6, 1.6, 2.0, layer0));
                     blk.Entities.Add(new Circle { Center = new XYZ(0, -4.4, 0), Radius = 1.2, Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("TAG", "QFD1", new XYZ(3.2, 0, 0), 2.4, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "QFD1", new XYZ(3.2, 0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "EOM_BUS_PE":
@@ -532,7 +547,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(MakeRect(-6.0, -1.6, 12.0, 3.2, layer0));
                     for (double bx = -4.0; bx <= 4.01; bx += 2.0)
                         blk.Entities.Add(new Circle { Center = new XYZ(bx, 0, 0), Radius = 0.65, Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("TAG", "PE", new XYZ(7.0, 0, 0), 2.4, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "PE", new XYZ(7.0, 0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "EOM_AMMETER":
@@ -547,7 +562,7 @@ namespace AiDwgCore.Builder
                         Height = 3.2, HorizontalAlignment = TextHorizontalAlignment.Center,
                         VerticalAlignment = TextVerticalAlignmentType.Middle, Style = textStyle, Layer = layer0
                     });
-                    blk.Entities.Add(MakeAttrDef("TAG", key == "EOM_AMMETER" ? "PA1" : "PV1", new XYZ(4.6, 0, 0), 2.4, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", key == "EOM_AMMETER" ? "PA1" : "PV1", new XYZ(4.6, 0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 // ==================== P1 EXPANDED SS / PB (GOST 28130 / SP 484) ====================
@@ -562,7 +577,7 @@ namespace AiDwgCore.Builder
                         Height = 1.9, HorizontalAlignment = TextHorizontalAlignment.Center,
                         VerticalAlignment = TextVerticalAlignmentType.Middle, Style = textStyle, Layer = layer0
                     });
-                    blk.Entities.Add(MakeAttrDef("TAG", "ИПТ1", new XYZ(3.6, 1.0, 0), 2.2, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "ИПТ1", new XYZ(3.6, 1.0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "SS_MANUAL_CALL_POINT":
@@ -572,7 +587,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(new Circle { Center = XYZ.Zero, Radius = 1.1, Layer = layer0 });
                     blk.Entities.Add(new Line(new XYZ(-2.6, 0, 0), new XYZ(-1.1, 0, 0)) { Layer = layer0 });
                     blk.Entities.Add(new Line(new XYZ(1.1, 0, 0), new XYZ(2.6, 0, 0)) { Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("TAG", "ИПР1", new XYZ(3.6, 1.0, 0), 2.2, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "ИПР1", new XYZ(3.6, 1.0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "SS_SOUNDER":
@@ -580,7 +595,7 @@ namespace AiDwgCore.Builder
                     blk = new BlockRecord(key);
                     blk.Entities.Add(MakeRect(-2.6, -1.8, 2.6, 3.6, layer0));
                     blk.Entities.Add(MakePoly(new[] { new XY(0, -1.8), new XY(3.2, -3.2), new XY(3.2, 3.2), new XY(0, 1.8) }, true, layer0));
-                    blk.Entities.Add(MakeAttrDef("TAG", "ОЗ1", new XYZ(4.2, 0, 0), 2.2, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "ОЗ1", new XYZ(4.2, 0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "SS_EXIT_SIGN":
@@ -601,7 +616,7 @@ namespace AiDwgCore.Builder
                     blk = new BlockRecord(key);
                     blk.Entities.Add(MakeRect(-2.0, -2.8, 4.0, 5.6, layer0));
                     blk.Entities.Add(new Arc { Center = new XYZ(0, 0, 0), Radius = 1.2, StartAngle = -Math.PI * 0.4, EndAngle = Math.PI * 0.4, Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("TAG", "СР1", new XYZ(3.0, 0, 0), 2.1, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "СР1", new XYZ(3.0, 0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "SS_PANEL_PPKP":
@@ -610,7 +625,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(MakeRect(-5.5, -3.5, 11.0, 7.0, layer0));
                     blk.Entities.Add(MakeRect(-4.5, -2.5, 9.0, 5.0, layer0));
                     blk.Entities.Add(new Line(new XYZ(-5.5, -3.5, 0), new XYZ(5.5, 3.5, 0)) { Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("TAG", "ППКП1", new XYZ(0, -5.6, 0), 2.3, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("TAG", "ППКП1", new XYZ(0, -5.6, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 // ==================== P1 EXPANDED OV / VK / ITP (GOST 2.782 / 2.785) ====================
@@ -626,7 +641,7 @@ namespace AiDwgCore.Builder
                         Height = 2.8, HorizontalAlignment = TextHorizontalAlignment.Center,
                         VerticalAlignment = TextVerticalAlignmentType.Middle, Style = textStyle, Layer = layer0
                     });
-                    blk.Entities.Add(MakeAttrDef("TAG", key == "OV_HEATER" ? "К1" : "ВО1", new XYZ(0, 5.0, 0), 2.3, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("TAG", key == "OV_HEATER" ? "К1" : "ВО1", new XYZ(0, 5.0, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "OV_RECUPERATOR":
@@ -635,7 +650,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(MakeRect(-5.0, -4.5, 10.0, 9.0, layer0));
                     blk.Entities.Add(MakePoly(new[] { new XY(-5.0, 0), new XY(0, 4.5), new XY(5.0, 0), new XY(0, -4.5) }, true, layer0));
                     blk.Entities.Add(new Line(new XYZ(-3.0, 0, 0), new XYZ(3.0, 0, 0)) { Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("TAG", "РК1", new XYZ(0, 6.0, 0), 2.3, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("TAG", "РК1", new XYZ(0, 6.0, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "OV_VALVE_3WAY":
@@ -643,7 +658,7 @@ namespace AiDwgCore.Builder
                     blk = new BlockRecord(key);
                     blk.Entities.Add(MakePoly(new[] { new XY(-3.5, -2.0), new XY(-3.5, 2.0), new XY(3.5, -2.0), new XY(3.5, 2.0) }, true, layer0));
                     blk.Entities.Add(MakePoly(new[] { new XY(0, 0), new XY(-2.0, -3.5), new XY(2.0, -3.5) }, true, layer0));
-                    blk.Entities.Add(MakeAttrDef("TAG", "КР1", new XYZ(0, 3.6, 0), 2.2, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("TAG", "КР1", new XYZ(0, 3.6, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "OV_RISER":
@@ -651,7 +666,7 @@ namespace AiDwgCore.Builder
                     blk = new BlockRecord(key);
                     blk.Entities.Add(new Circle { Center = XYZ.Zero, Radius = 2.2, Layer = layer0 });
                     blk.Entities.Add(new Circle { Center = XYZ.Zero, Radius = 0.8, Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("TAG", "Ст.1", new XYZ(3.0, 1.2, 0), 2.3, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "Ст.1", new XYZ(3.0, 1.2, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "VK_MANOMETER":
@@ -689,7 +704,7 @@ namespace AiDwgCore.Builder
                         Layer = layer0,
                         LineType = Core.GostStandards.ResolveLineType(doc, "DASHED")
                     });
-                    blk.Entities.Add(MakeAttrDef("TAG", "РБ1", new XYZ(4.2, 0, 0), 2.4, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "РБ1", new XYZ(4.2, 0, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 // ==================== P1 EXPANDED GP / KM (GOST 21.508 / 2.312) ====================
@@ -717,8 +732,8 @@ namespace AiDwgCore.Builder
                     blk = new BlockRecord(key);
                     blk.Entities.Add(new Line(new XYZ(-8.0, 0, 0), new XYZ(8.0, 0, 0)) { Layer = layer0 });
                     blk.Entities.Add(new Line(new XYZ(0, -4.5, 0), new XYZ(0, 4.5, 0)) { Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("DESIGN", "145,20", new XYZ(1.2, 1.0, 0), 2.3, textStyle, layer0, center: false));
-                    blk.Entities.Add(MakeAttrDef("EXIST", "144,85", new XYZ(1.2, -3.2, 0), 2.3, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("DESIGN", "145,20", new XYZ(1.2, 1.0, 0), 2.5, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("EXIST", "144,85", new XYZ(1.2, -3.2, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "GP_SLOPE_ARROW":
@@ -726,8 +741,8 @@ namespace AiDwgCore.Builder
                     blk = new BlockRecord(key);
                     blk.Entities.Add(new Line(new XYZ(-7.0, 0, 0), new XYZ(7.0, 0, 0)) { Layer = layer0 });
                     blk.Entities.Add(MakeSolidTriangle(new XY(7.0, 0), new XY(4.0, 1.1), new XY(4.0, -1.1), layer0));
-                    blk.Entities.Add(MakeAttrDef("SLOPE", "0,015", new XYZ(0, 1.2, 0), 2.2, textStyle, layer0, center: true));
-                    blk.Entities.Add(MakeAttrDef("LEN", "25,0", new XYZ(0, -3.2, 0), 2.2, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("SLOPE", "0,015", new XYZ(0, 1.2, 0), 2.5, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("LEN", "25,0", new XYZ(0, -3.2, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "GP_TREE":
@@ -744,7 +759,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(new Circle { Center = XYZ.Zero, Radius = 2.2, Layer = layer0 });
                     blk.Entities.Add(new Line(new XYZ(-3.2, 0, 0), new XYZ(3.2, 0, 0)) { Layer = layer0 });
                     blk.Entities.Add(new Line(new XYZ(0, -3.2, 0), new XYZ(0, 3.2, 0)) { Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("TAG", "ОП1", new XYZ(3.6, 1.2, 0), 2.2, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "ОП1", new XYZ(3.6, 1.2, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "KM_WELD_MARK":
@@ -754,7 +769,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(MakeSolidTriangle(new XY(0, 0), new XY(2.2, 1.5), new XY(1.0, 2.6), layer0));
                     // Right-angle fillet weld triangle on shelf
                     blk.Entities.Add(MakePoly(new[] { new XY(7.5, 7.5), new XY(7.5, 10.2), new XY(10.2, 7.5) }, true, layer0));
-                    blk.Entities.Add(MakeAttrDef("TAG", "6 ГОСТ 5264", new XYZ(11.0, 7.8, 0), 2.3, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("TAG", "6 ГОСТ 5264", new XYZ(11.0, 7.8, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 // ==================== CADX03 INTERNATIONAL & FACADE ELEVATION SYMBOLS ====================
@@ -778,7 +793,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(MakeSolidTriangle(new XY(0, 0), new XY(-2.26, -2.26), new XY(0, -3.2), layer0));
                     blk.Entities.Add(new Line(new XYZ(-5.0, 0, 0), new XYZ(15.0, 0, 0)) { Layer = layer0 });
                     blk.Entities.Add(new Line(new XYZ(0, -4.5, 0), new XYZ(0, 4.5, 0)) { Layer = layer0 });
-                    blk.Entities.Add(MakeAttrDef("LEVEL", "EL. 0'-0\"", new XYZ(4.2, 1.2, 0), 2.4, textStyle, layer0, center: false));
+                    blk.Entities.Add(MakeAttrDef("LEVEL", "EL. 0'-0\"", new XYZ(4.2, 1.2, 0), 2.5, textStyle, layer0, center: false));
                     break;
 
                 case "ISO_AXIS_BUBBLE":
@@ -858,7 +873,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(new Line(new XYZ(-5.5, 0, 0), new XYZ(5.5, 0, 0)) { Layer = layer0 });
                     blk.Entities.Add(MakeSolidTriangle(new XY(0, 8.2), new XY(-3.6, 4.2), new XY(3.6, 4.2), layer0));
                     blk.Entities.Add(MakeAttrDef("SEC", "A", new XYZ(0, 2.2, 0), 2.8, textStyle, layer0, center: true));
-                    blk.Entities.Add(MakeAttrDef("SHEET", "A3.01", new XYZ(0, -2.5, 0), 2.3, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("SHEET", "A3.01", new XYZ(0, -2.5, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "ISO_REV_TAG":
@@ -869,7 +884,7 @@ namespace AiDwgCore.Builder
                         new XY(-3.64, -2.1),
                         new XY(3.64, -2.1)
                     }, true, layer0));
-                    blk.Entities.Add(MakeAttrDef("REV", "A", new XYZ(0, -0.2, 0), 2.4, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("REV", "A", new XYZ(0, -0.2, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "ASME_REV_TAG":
@@ -888,8 +903,8 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(MakeRect(-10.0, -4.5, 20.0, 9.0, layer0));
                     blk.Entities.Add(new Line(new XYZ(-10.0, 0.5, 0), new XYZ(10.0, 0.5, 0)) { Layer = layer0 });
                     blk.Entities.Add(MakeAttrDef("NUM", "101", new XYZ(-5.0, 2.5, 0), 2.5, textStyle, layer0, center: true));
-                    blk.Entities.Add(MakeAttrDef("NAME", "", new XYZ(2.5, 2.5, 0), 2.3, textStyle, layer0, center: true));
-                    blk.Entities.Add(MakeAttrDef("AREA", "0.0 m2", new XYZ(0, -2.2, 0), 2.3, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("NAME", "", new XYZ(2.5, 2.5, 0), 2.5, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("AREA", "0.0 m2", new XYZ(0, -2.2, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "ASME_ROOM_TAG":
@@ -897,7 +912,7 @@ namespace AiDwgCore.Builder
                     blk.Entities.Add(MakeRect(-5.0, 1.5, 10.0, 4.5, layer0));
                     blk.Entities.Add(MakeAttrDef("NUM", "101", new XYZ(0, 3.75, 0), 2.6, textStyle, layer0, center: true));
                     blk.Entities.Add(MakeAttrDef("NAME", "", new XYZ(0, -1.2, 0), 2.5, textStyle, layer0, center: true));
-                    blk.Entities.Add(MakeAttrDef("AREA", "0 SF", new XYZ(0, -4.5, 0), 2.2, textStyle, layer0, center: true));
+                    blk.Entities.Add(MakeAttrDef("AREA", "0 SF", new XYZ(0, -4.5, 0), 2.5, textStyle, layer0, center: true));
                     break;
 
                 case "AR_WINDOW_ELEV":
@@ -924,8 +939,83 @@ namespace AiDwgCore.Builder
                     return null;
             }
 
+            // Symbols stand on layers of axes and centre lines too: a circle of an axis mark is not dash-dot.
+            var solid = doc.LineTypes.FirstOrDefault(l => l.Name.Equals("Continuous", StringComparison.OrdinalIgnoreCase));
+            if (solid != null)
+                foreach (var e in blk.Entities)
+                    if (e.LineType == null || e.LineType.Name.Equals("ByLayer", StringComparison.OrdinalIgnoreCase)) e.LineType = solid;
+
             doc.BlockRecords.Add(blk);
             return blk;
+        }
+
+        /// <summary>
+        /// Moves a room tag that stands near a wall just far enough for the longest word of the name to fit between the walls
+        /// <paramref name="x0"/> and <paramref name="x1"/>. In a room narrower than the word the tag stays.
+        /// </summary>
+        public static double RoomTagX(double x, string name, double x0, double x1, double scale)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return x;
+            double half = name.Trim().Split(' ').Max(w => TextMetrics.MeasureLineWidth(w, 2.5 * scale, TextMetrics.DefaultWidthFactor)) * 0.5 + scale;
+            return x1 - x0 < 2.0 * half ? x : Math.Min(Math.Max(x, x0 + half), x1 - half);
+        }
+
+        /// <summary>
+        /// Wraps the name of a room tag at words so that it stays between the walls. A name of several lines goes above
+        /// the circle of the SPDS tag, where it has room. A name that does not fit the height of the room either is not
+        /// shown: the number leads to the list of rooms.
+        /// </summary>
+        public static Insert FitRoomName(Insert tag, double maxWidth, double scale, bool centre = false, double maxHeight = 0.0)
+        {
+            var name = tag?.Attributes?.FirstOrDefault(a => a.Tag.Equals("NAME", StringComparison.OrdinalIgnoreCase));
+            if (name == null || string.IsNullOrWhiteSpace(name.Value) || maxWidth <= 0.0) return tag;
+            if (!(tag.Block?.Name ?? "").Equals("SPDS_ROOM_TAG", StringComparison.OrdinalIgnoreCase)) return tag;
+            maxWidth = Math.Max(maxWidth, 12.0 * scale);
+            double h = name.Height, wf = name.WidthFactor > 0.05 ? name.WidthFactor : TextMetrics.DefaultWidthFactor;
+            string text = name.Value.Trim();
+            if (TextMetrics.MeasureLineWidth(text, h, wf) <= maxWidth) return tag;
+            double word = text.Split(' ').Max(w => TextMetrics.MeasureLineWidth(w, h, wf));
+            if (word > maxWidth) wf = Math.Max(0.6, wf * maxWidth / word * 0.98);
+            // A word is never cut in two: "гардеробн-ая" cannot be read on a plan.
+            bool wordFits = text.Split(' ').All(w => TextMetrics.MeasureLineWidth(w, h, wf) <= maxWidth);
+            var lines = TextMetrics.WrapTextToWidth(text, maxWidth, h, wf);
+            name.WidthFactor = wf;
+            if (lines.Count < 2 && wordFits) return tag;
+
+            double block = h + (lines.Count - 1) * h * TextMetrics.DefaultLineSpacing;
+            if (!wordFits || (maxHeight > 0.0 && block + 18.5 * scale > maxHeight))
+            {
+                name.Flags |= AttributeFlags.Hidden;
+                string number = tag.Attributes.FirstOrDefault(a => a.Tag.Equals("NUM", StringComparison.OrdinalIgnoreCase))?.Value;
+                BuildNotes.Warn($"Название помещения {number} «{text}» не помещается между стенами в этом масштабе и на плане не показано, на нём остались номер и площадь.");
+                return tag;
+            }
+            var at = new XYZ(tag.InsertPoint.X, tag.InsertPoint.Y + 8.7 * scale + block * 0.5, tag.InsertPoint.Z);
+            if (centre)
+            {
+                // The name made the group higher: its middle stays at the middle of the room.
+                double down = Math.Max(0.0, block * 0.5);
+                tag.InsertPoint = new XYZ(tag.InsertPoint.X, tag.InsertPoint.Y - down, tag.InsertPoint.Z);
+                foreach (var a in tag.Attributes)
+                {
+                    a.InsertPoint = new XYZ(a.InsertPoint.X, a.InsertPoint.Y - down, a.InsertPoint.Z);
+                    a.AlignmentPoint = new XYZ(a.AlignmentPoint.X, a.AlignmentPoint.Y - down, a.AlignmentPoint.Z);
+                }
+                at = new XYZ(at.X, at.Y - down, at.Z);
+            }
+            name.Value = string.Join("\n", lines);
+            name.InsertPoint = name.AlignmentPoint = at;
+            name.AttributeType = AttributeType.MultiLine;
+            name.MText = new MText(string.Join("\\P", lines))
+            {
+                InsertPoint = at,
+                Height = h,
+                RectangleWidth = maxWidth,
+                AttachmentPoint = AttachmentPointType.MiddleCenter,
+                Style = name.Style,
+                Layer = name.Layer
+            };
+            return tag;
         }
 
         /// <summary>

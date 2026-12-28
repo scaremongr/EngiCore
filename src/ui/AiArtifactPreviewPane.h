@@ -135,6 +135,7 @@ private:
     bool mLoading = false;       // a load of the current file/page/layout is in flight
     bool mReloadPending = false; // the file changed again meanwhile
 
+    QHash<QString, QString> mLabels; // path -> name for the user (a draft lies under a working name)
     QHash<QString, QString> mSessionStamps; // tracked generated file -> size|mtime
     QRectF mSelectedRect;
     QString mPendingComment;

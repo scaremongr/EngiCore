@@ -1,15 +1,20 @@
 #include "AiFileBoundaryPolicy.h"
+#include "documents/AiPdfPreflight.h"
 #include "AiToolCancellation.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSet>
 #include <QStandardPaths>
 #include <QUrl>
+#include <QRegularExpression>
+#include <QSaveFile>
 #include <QUuid>
 #include <cstdio>
 
@@ -153,7 +158,8 @@ void extractPathsFromObjectRecursive(const QString &toolName,
         "overrides_path", "file_old", "file_new", "folder_path", "project_dir", "target_file", "graph_db_path",
         "input_dir", "template_path",
         "base_file_path", "library_path", "organization_logo_path",
-        "accoreconsole_path", "las_path", "plot_style_path", "lin_file_path", "lin_path"
+        "accoreconsole_path", "las_path", "old_file_path", "new_file_path", "dwg_path",
+        "project_root", "dir_path", "db_path", "plot_style_path", "lin_file_path", "lin_path"
     };
     for (const char *rk : kTopReadKeys) {
         const QString k = QLatin1String(rk);
@@ -178,7 +184,8 @@ void extractPathsFromObjectRecursive(const QString &toolName,
         }
     }
 
-    for (const char *arrKey : {"file_paths", "files", "sources", "drawings", "xrefs", "include_files"}) {
+    for (const char *arrKey : {"file_paths", "files", "sources", "drawings", "xrefs", "include_files", "entries",
+                               "register_artifacts", "collect_files", "allowed_files", "directories"}) {
         const QString k = QLatin1String(arrKey);
         if (!obj.value(k).isArray()) continue;
         const QJsonArray arr = obj.value(k).toArray();
@@ -189,7 +196,7 @@ void extractPathsFromObjectRecursive(const QString &toolName,
                 addPathIfNonEmpty(readsOut, itemPrefix, v.toString(), false);
             } else if (v.isObject()) {
                 const QJsonObject itemObj = v.toObject();
-                for (const char *pk : {"file_path", "path", "input_path", "plot_style_path"}) {
+                for (const char *pk : {"file_path", "path", "input_path", "source_path", "plot_style_path"}) {
                     const QString pKey = QLatin1String(pk);
                     if (itemObj.value(pKey).isString()) {
                         addPathIfNonEmpty(readsOut, itemPrefix + QLatin1Char('.') + pKey,
@@ -693,7 +700,10 @@ bool AiFileBoundaryPolicy::isNetworkOrUncPath(const QString &rawPath)
     const QString trimmed = rawPath.trimmed();
     if (trimmed.isEmpty()) return false;
 
-    if (trimmed.startsWith(QStringLiteral("file://"), Qt::CaseInsensitive)) {
+    if (trimmed.startsWith(QStringLiteral("file:"), Qt::CaseInsensitive)) {
+        static const QRegularExpression slashes(QStringLiteral("^[/\\\\]*"));
+        const QString lead = slashes.match(trimmed.mid(5)).captured();
+        if (lead.size() >= 2 && lead.contains(QLatin1Char('\\'))) return true; // Windows reads \\ as a server
         const QUrl url(trimmed);
         if (url.isValid() && url.isLocalFile()) {
             const QString host = url.host().trimmed();
@@ -707,6 +717,7 @@ bool AiFileBoundaryPolicy::isNetworkOrUncPath(const QString &rawPath)
 
     QString back = trimmed;
     back.replace(QLatin1Char('/'), QLatin1Char('\\'));
+    if (back.startsWith(QStringLiteral("\\??\\"))) back.replace(0, 4, QStringLiteral("\\\\?\\")); // NT form of \\?\
 
     if (back.startsWith(QStringLiteral("\\\\?\\UNC\\"), Qt::CaseInsensitive)) {
         return true;
@@ -720,6 +731,22 @@ bool AiFileBoundaryPolicy::isNetworkOrUncPath(const QString &rawPath)
     }
     if (back.startsWith(QStringLiteral("\\\\"))) {
         return true;
+    }
+    return false;
+}
+
+bool AiFileBoundaryPolicy::isMisleadingWindowsPath(const QString &path)
+{
+    QString p = path.trimmed();
+    p.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    if (p.startsWith(QLatin1String("//?/"))) p.remove(0, 4);
+    if (p.size() >= 2 && p.at(0).isLetter() && p.at(1) == QLatin1Char(':')) p.remove(0, 2);
+    if (p.contains(QLatin1Char(':'))) return true;
+    static const QRegularExpression device(QStringLiteral("^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\\..*)?$"),
+                                           QRegularExpression::CaseInsensitiveOption);
+    for (const QString &part : p.split(QLatin1Char('/'), Qt::SkipEmptyParts)) {
+        if (part == QLatin1String(".") || part == QLatin1String("..")) continue;
+        if (part.endsWith(QLatin1Char('.')) || part.endsWith(QLatin1Char(' ')) || device.match(part).hasMatch()) return true;
     }
     return false;
 }
@@ -791,6 +818,29 @@ QString AiFileBoundaryPolicy::resolveCanonicalPath(const QString &rawPath,
     return normalizeCleanSlashPath(fi.absoluteFilePath());
 }
 
+QString AiFileBoundaryPolicy::realPath(const QString &existingPath)
+{
+    const QFileInfo fi(existingPath.trimmed());
+    if (existingPath.trimmed().isEmpty() || !fi.exists()) return {};
+    return isNetworkOrUncPath(fi.absoluteFilePath()) ? QDir::cleanPath(fi.canonicalFilePath()) : canonicalizeExistingEntry(fi);
+}
+
+void AiFileBoundaryPolicy::walkTree(const QString &root, QDir::Filters filters, const std::function<bool(const QFileInfo &)> &visit)
+{
+    QStringList pending{root};
+    while (!pending.isEmpty()) {
+        QDirIterator it(pending.takeLast(), filters | QDir::Dirs | QDir::NoDotAndDotDot);
+        while (it.hasNext()) {
+            const QFileInfo fi = it.nextFileInfo();
+            if (fi.isDir()) {
+                if (!fi.isSymLink() && !fi.isJunction()) pending.append(fi.filePath());
+                if (!filters.testFlag(QDir::Dirs)) continue;
+            }
+            if (!visit(fi)) return;
+        }
+    }
+}
+
 bool AiFileBoundaryPolicy::isCanonicalPathInsideRoots(const QString &canonicalPath,
                                                       const QStringList &canonicalRoots)
 {
@@ -815,6 +865,19 @@ bool AiFileBoundaryPolicy::isCanonicalPathInsideRoots(const QString &canonicalPa
         }
     }
     return false;
+}
+
+QString AiFileBoundaryPolicy::outputOverInputError(const QStringList &outputs, const QStringList &inputs)
+{
+    for (const QString &out : outputs) {
+        if (out.trimmed().isEmpty()) continue;
+        for (const QString &in : inputs) {
+            if (!in.trimmed().isEmpty() && areSameCanonicalPath(out, in)) {
+                return QStringLiteral("Файл результата совпадает с исходным файлом «%1». Укажите другой путь: исходный файл не изменён.").arg(out);
+            }
+        }
+    }
+    return {};
 }
 
 bool AiFileBoundaryPolicy::areSameCanonicalPath(const QString &pathA, const QString &pathB)
@@ -921,7 +984,10 @@ AiFileBoundaryCheckResult AiFileBoundaryPolicy::validate(const QString &toolName
         }
 
         if (boundary.enforceBoundaries) {
-            if (canon.isEmpty() || canonReadRoots.isEmpty() || !isCanonicalPathInsideRoots(canon, canonReadRoots)) {
+            const bool written = entry.fieldPath == QLatin1String("db_path") ||
+                (entry.fieldPath == QLatin1String("project_root") && toolName == QLatin1String("save_project_twin"));
+            if (canon.isEmpty() || canonReadRoots.isEmpty() || !isCanonicalPathInsideRoots(canon, canonReadRoots) ||
+                (written && !isCanonicalPathInsideRoots(canon, canonWriteRoots))) {
                 res.allowed = false;
                 res.denialCode = QStringLiteral("read_path_outside_boundary");
                 res.offendingField = entry.fieldPath;
@@ -947,7 +1013,7 @@ AiFileBoundaryCheckResult AiFileBoundaryPolicy::validate(const QString &toolName
                             QDir::AllEntries | QDir::NoDotAndDotDot | QDir::System,
                             recurse ? QDirIterator::Subdirectories : QDirIterator::NoIteratorFlags);
             int visited = 0;
-            constexpr int kMaxNestedEntries = 4096;
+            constexpr int kMaxNestedEntries = 50000;
             while (it.hasNext() && visited < kMaxNestedEntries) {
                 if (AiToolCancellation::isCancelled()) {
                     res.allowed = false;
@@ -982,6 +1048,16 @@ AiFileBoundaryCheckResult AiFileBoundaryPolicy::validate(const QString &toolName
                     return res;
                 }
             }
+            if (boundary.enforceBoundaries && it.hasNext()) {
+                res.allowed = false;
+                res.denialCode = QStringLiteral("folder_too_large_to_check");
+                res.offendingField = entry.fieldPath;
+                res.offendingPath = entry.rawPath;
+                res.denialReason = QStringLiteral(
+                    "В папке «%1» больше %2 объектов, проверить все ссылки нельзя. Укажите папку меньше или список файлов.")
+                    .arg(entry.rawPath).arg(kMaxNestedEntries);
+                return res;
+            }
         }
     }
 
@@ -1014,6 +1090,19 @@ AiFileBoundaryCheckResult AiFileBoundaryPolicy::validate(const QString &toolName
         }
         QString canonErr;
         const QString canon = resolveCanonicalPath(candidate, false, &canonErr);
+
+#ifdef Q_OS_WIN
+        if (isMisleadingWindowsPath(entry.rawPath)) {
+            res.allowed = false;
+            res.denialCode = QStringLiteral("misleading_path_forbidden");
+            res.offendingField = entry.fieldPath;
+            res.offendingPath = entry.rawPath;
+            res.denialReason = QStringLiteral(
+                "Имя «%1» (поле «%2») Windows понимает иначе, чем оно написано: поток файла, устройство, "
+                "точка или пробел в конце. Укажите обычное имя.").arg(entry.rawPath, entry.fieldPath);
+            return res;
+        }
+#endif
 
         if (boundary.enforceBoundaries) {
             if (canon.isEmpty() || canonWriteRoots.isEmpty() || !isCanonicalPathInsideRoots(canon, canonWriteRoots)) {
@@ -1057,6 +1146,38 @@ AiFileBoundaryCheckResult AiFileBoundaryPolicy::validate(const QString &toolName
     }
 
     return res;
+}
+
+QString AiFileBoundaryPolicy::inputFileError(const QString &path)
+{
+    const QFileInfo fi(path);
+    if (!fi.exists()) return QString();
+    if (fi.isDir()) return QStringLiteral("«%1» — это папка, а нужен файл.").arg(path);
+
+    // Megabytes. These kinds are read into memory whole; point clouds are read in parts and have no limit here.
+    static const QHash<QString, int> limits = [] {
+        QHash<QString, int> h;
+        for (const char *e : {"txt", "csv", "tsv", "json", "xml", "md", "log", "ini", "cfg", "lsp", "scr", "sql", "html", "htm", "yaml",
+                              "yml", "rtf", "doc", "xls", "bcf", "svg"}) h.insert(QLatin1String(e), 256);
+        for (const char *e : {"docx", "docm", "dotx", "xlsx", "xlsm", "xltx", "ifc", "step", "stp", "iges", "igs", "dwg",
+                              "png", "jpg", "jpeg", "bmp", "tif", "tiff", "webp", "gif"}) h.insert(QLatin1String(e), 512);
+        for (const char *e : {"dxf", "obj", "stl"}) h.insert(QLatin1String(e), 1024);
+        h.insert(QStringLiteral("pdf"), 2048);
+        return h;
+    }();
+    const int limit = limits.value(fi.suffix().toLower());
+    const qint64 megabytes = fi.size() / (1024 * 1024);
+    if (limit > 0 && megabytes >= limit) {
+        return QStringLiteral("Файл «%1» слишком большой: %2 МБ при пределе %3 МБ для .%4. Он не прочитан. Разделите файл на части или удалите из него лишнее.")
+            .arg(fi.fileName()).arg(megabytes).arg(limit).arg(fi.suffix().toLower());
+    }
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return QStringLiteral("Файл «%1» не открывается для чтения: нет прав или он занят другой программой (%2).").arg(fi.fileName(), f.errorString());
+    }
+    f.close();
+    if (fi.suffix().compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0) return AiPdfPreflight::check(path).fatal;
+    return QString();
 }
 
 void AiFileBoundaryPolicy::injectBoundaryContextArgs(QJsonObject &effectiveArgs,
@@ -1140,6 +1261,23 @@ bool AiFileBoundaryPolicy::atomicReplaceFile(const QString &srcStaging,
     return ok;
 }
 
+bool AiFileBoundaryPolicy::commitChecked(QSaveFile &file)
+{
+    if (!file.flush() || file.error() != QFileDevice::NoError) {
+        file.cancelWriting();
+        return false;
+    }
+    return file.commit();
+}
+
+bool AiFileBoundaryPolicy::writeFileAtomic(const QString &path, const QByteArray &bytes, QString *errOut)
+{
+    QSaveFile f(path);
+    if (f.open(QIODevice::WriteOnly) && f.write(bytes) == bytes.size() && commitChecked(f)) return true;
+    if (errOut) *errOut = QStringLiteral("Не удалось записать '%1': %2").arg(path, f.errorString());
+    return false;
+}
+
 QString AiFileBoundaryPolicy::createBackupCopy(const QString &existingPath,
                                                const QString &backupDir,
                                                QString *errOut)
@@ -1164,4 +1302,48 @@ QString AiFileBoundaryPolicy::createBackupCopy(const QString &existingPath,
         return {};
     }
     return QDir::toNativeSeparators(bkPath);
+}
+
+QString AiFileBoundaryPolicy::keepDamagedCopy(const QString &path)
+{
+    QFile src(path);
+    if (!src.exists() || src.size() == 0) return {};
+    const QFileInfo fi(path);
+    const QFileInfoList earlier = fi.dir().entryInfoList({fi.fileName() + QStringLiteral(".damaged-*")}, QDir::Files);
+    if (!src.open(QIODevice::ReadOnly)) return {};
+    const QByteArray bytes = src.readAll();
+    src.close();
+    for (const QFileInfo &e : earlier) { // the same damaged file is read many times before the next save
+        QFile old(e.filePath());
+        if (e.size() == bytes.size() && old.open(QIODevice::ReadOnly) && old.readAll() == bytes) return e.filePath();
+    }
+    const QString base = path + QStringLiteral(".damaged-") + QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
+    QString copy = base;
+    for (int i = 2; QFile::exists(copy); ++i) copy = base + QLatin1Char('-') + QString::number(i);
+    return src.copy(copy) ? copy : QString();
+}
+
+bool AiFileBoundaryPolicy::readStateJson(const QString &path, QJsonDocument &out, QString *errOut, bool *keepOriginalOut)
+{
+    out = QJsonDocument();
+    if (keepOriginalOut) *keepOriginalOut = false;
+    QFile f(path);
+    if (!f.exists() || f.size() == 0) return true;
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (errOut) *errOut = QStringLiteral("Файл программы «%1» сейчас не читается: %2. Возможно, он занят другой программой; сам файл не изменён.").arg(path, f.errorString());
+        if (keepOriginalOut) *keepOriginalOut = true;
+        return false;
+    }
+    QJsonParseError pe;
+    out = QJsonDocument::fromJson(f.readAll(), &pe);
+    f.close();
+    if (pe.error == QJsonParseError::NoError) return true;
+    const QString copy = keepDamagedCopy(path);
+    if (keepOriginalOut) *keepOriginalOut = copy.isEmpty();
+    if (errOut) {
+        *errOut = QStringLiteral("Файл программы «%1» повреждён (JSON, позиция %2) и не прочитан. %3")
+                      .arg(path).arg(pe.offset)
+                      .arg(copy.isEmpty() ? QStringLiteral("Копию сохранить не удалось.") : QStringLiteral("Копия сохранена: «%1».").arg(copy));
+    }
+    return false;
 }

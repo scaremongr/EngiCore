@@ -1410,7 +1410,10 @@ namespace AiDwgCore.Builder.Scripting
 
         public object InvokeCallback(object callable, List<object> args, int line = 0)
         {
-            return CallValue(callable, args ?? new List<object>(), line);
+            string outer = StrictCall;
+            StrictCall = null; // the callback is script code again
+            try { return CallValue(callable, args ?? new List<object>(), line); }
+            finally { StrictCall = outer; }
         }
 
         private void ExecStmt(Stmt st, ScriptEnv env)
@@ -1983,6 +1986,10 @@ namespace AiDwgCore.Builder.Scripting
             if (callee is NativeScriptFunc nf)
             {
                 try { return nf(args); }
+                catch (CadScriptException ex) when (ex.Line <= 0 && line > 0)
+                {
+                    throw new CadScriptException(ex.Message, line, 0, _lexer.GetSourceLine(line), ex.IsSandboxLimit);
+                }
                 catch (CadScriptException) { throw; }
                 catch (Exception ex)
                 {
@@ -2266,13 +2273,26 @@ namespace AiDwgCore.Builder.Scripting
             return true;
         }
 
+        /// <summary>Name of the running <c>cad.*</c> call. While it is set, a value that is not a number is an error.</summary>
+        [ThreadStatic] internal static string StrictCall;
+
         public static double ToNumber(object v, double fallback = 0.0)
         {
             if (v == null) return fallback;
-            if (v is double d) return d;
+            if (v is double d)
+            {
+                if (StrictCall != null && (double.IsNaN(d) || double.IsInfinity(d)))
+                    throw new CadScriptException($"{StrictCall}: координата или размер не является числом (NaN или бесконечность)");
+                return d;
+            }
             if (v is bool b) return b ? 1.0 : 0.0;
             if (v is string s && double.TryParse(s.Trim().Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed))
                 return parsed;
+            if (StrictCall != null)
+            {
+                string got = v is List<object> ? "список" : v is Dictionary<string, object> ? "объект" : v is string ? $"'{v}'" : "значение другого типа";
+                throw new CadScriptException($"{StrictCall}: ожидалось число, получено: {got}");
+            }
             return fallback;
         }
 

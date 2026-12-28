@@ -1,4 +1,5 @@
 #include "AiProjectSemanticGraph.h"
+#include "AiFileBoundaryPolicy.h"
 
 #include "AiDwgEngine.h"
 #include "AiExcelProEngine.h"
@@ -14,7 +15,6 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
-#include <QDirIterator>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -2213,40 +2213,39 @@ AiProjectGraphIndexStats AiProjectSemanticGraph::indexDirectory(const QString &r
 
     QStringList discovered;
     const QString dbCanon = normalizePathKey(mDbPath);
-    QDirIterator it(rootInfo.absoluteFilePath(),
-                    QDir::Files | QDir::NoDotAndDotDot | QDir::Readable,
-                    QDirIterator::Subdirectories);
-    while (it.hasNext()) {
+    // walkTree() does not follow links and junctions out of the project folder.
+    AiFileBoundaryPolicy::walkTree(rootInfo.absoluteFilePath(), QDir::Files | QDir::NoDotAndDotDot | QDir::Readable, [&](const QFileInfo &fi) {
         if (AiToolCancellation::isCancelled()) {
             stats.cancelled = true;
             stats.error = QStringLiteral("Indexing cancelled.");
-            return stats;
+            return false;
         }
-        const QString fp = it.next();
-        const QFileInfo fi(fp);
+        const QString fp = fi.absoluteFilePath();
         const QString name = fi.fileName();
-        if (name.startsWith(QStringLiteral("~$")) || name.startsWith(QLatin1Char('.'))) continue;
+        if (name.startsWith(QStringLiteral("~$")) || name.startsWith(QLatin1Char('.'))) return true;
         const QString norm = normalizePathKey(fp);
-        if (norm == dbCanon) continue;
+        if (norm == dbCanon) return true;
         if (norm.contains(QStringLiteral("/.git/")) ||
             norm.contains(QStringLiteral("/.aicore/")) ||
             norm.contains(QStringLiteral("/node_modules/"))) {
-            continue;
+            return true;
         }
         const QString fmt = detectFormatFromPath(fp);
-        if (fmt.isEmpty()) continue;
+        if (fmt.isEmpty()) return true;
         if (!opts.allowedExtensions.isEmpty() &&
             !opts.allowedExtensions.contains(fmt, Qt::CaseInsensitive) &&
             !opts.allowedExtensions.contains(fi.suffix().toLower(), Qt::CaseInsensitive)) {
-            continue;
+            return true;
         }
-        discovered.append(fi.absoluteFilePath());
+        discovered.append(fp);
         if (opts.maxFiles > 0 && discovered.size() >= opts.maxFiles) {
             stats.limitHit = true;
             stats.warnings.append(QStringLiteral("Reached maxFiles limit (%1)").arg(opts.maxFiles));
-            break;
+            return false;
         }
-    }
+        return true;
+    });
+    if (stats.cancelled) return stats;
     discovered.sort(Qt::CaseInsensitive);
     return indexFiles(discovered, opts, /*pruneMissing=*/opts.onlyFiles.isEmpty());
 }

@@ -32,6 +32,8 @@ namespace AiDwgCore.Converters
         {
             string pdfPath = (req.Value<string>("file_path") ?? req.Value<string>("pdf_path") ?? "").Trim();
             string outputPath = (req.Value<string>("output_path") ?? "").Trim();
+            string geometryDxf = (req.Value<string>("geometry_dxf") ?? "").Trim();
+            if (geometryDxf.Length > 0) return SaveExtractedGeometry(req, geometryDxf, outputPath);
             int pageNumber = Math.Max(1, req.Value<int?>("page") ?? 1);
             double scaleDenom = Math.Max(0.01, req.Value<double?>("scale_denominator") ?? req.Value<double?>("scale") ?? 1.0);
             bool importFills = req.Value<bool?>("import_fills") ?? true;
@@ -75,7 +77,8 @@ namespace AiDwgCore.Converters
             lyrText.Color = new Color(7);
 
             int totalPages = 0;
-            int pageRotationDeg = 0;
+            const int pageRotationDeg = 0; // coordinates are already those of the displayed sheet
+            int storedRotationDeg = 0;
             double pageWidthMm = 0, pageHeightMm = 0;
             int linesCreated = 0, polylinesCreated = 0, circlesCreated = 0, hatchesCreated = 0, textsCreated = 0;
             int skippedRasterOrClip = 0;
@@ -93,10 +96,13 @@ namespace AiDwgCore.Converters
                 PdfRectangle crop = page.CropBox.Bounds;
                 if (crop.Width <= 0 || crop.Height <= 0)
                     crop = page.MediaBox.Bounds;
-                pageRotationDeg = ((page.Rotation.Value % 360) + 360) % 360;
-                bool swappedDims = (pageRotationDeg == 90 || pageRotationDeg == 270);
-                double visualWidthPt = swappedDims ? crop.Height : crop.Width;
-                double visualHeightPt = swappedDims ? crop.Width : crop.Height;
+                // PdfPig returns boxes, paths and letters already turned by /Rotate, but not scaled by /UserUnit.
+                storedRotationDeg = ((page.Rotation.Value % 360) + 360) % 360;
+                if (page.Dictionary.TryGet(UglyToad.PdfPig.Tokens.NameToken.Create("UserUnit"), out var userUnitToken) &&
+                    userUnitToken is UglyToad.PdfPig.Tokens.NumericToken userUnit && userUnit.Double > 0)
+                    ptScale *= userUnit.Double;
+                double visualWidthPt = crop.Width;
+                double visualHeightPt = crop.Height;
                 pageWidthMm = visualWidthPt * PtToMm;
                 pageHeightMm = visualHeightPt * PtToMm;
                 rasterImagesOnPage = page.NumberOfImages;
@@ -235,7 +241,7 @@ namespace AiDwgCore.Converters
                 ["output_path"] = outputPath,
                 ["page_imported"] = pageNumber,
                 ["total_pdf_pages"] = totalPages,
-                ["page_rotation_deg"] = pageRotationDeg,
+                ["page_rotation_deg"] = storedRotationDeg,
                 ["page_width_mm"] = Math.Round(pageWidthMm, 2),
                 ["page_height_mm"] = Math.Round(pageHeightMm, 2),
                 ["scale_denominator"] = scaleDenom,
@@ -250,6 +256,69 @@ namespace AiDwgCore.Converters
                 ["warning"] = likelyScannedRaster
                     ? "Страница PDF почти не содержит векторных примитивов и содержит растровое изображение (вероятно, это скан). Для сканов рекомендуется OCR/визуальный анализ."
                     : ""
+            };
+        }
+
+        /// <summary>
+        /// Saves geometry already read from the PDF (an exchange DXF in model millimetres) as DWG:
+        /// closed fills become solid hatches.
+        /// </summary>
+        private static JObject SaveExtractedGeometry(JObject req, string dxfPath, string outputPath)
+        {
+            if (string.IsNullOrEmpty(outputPath)) throw new ArgumentException("Не указан output_path.");
+            var warnings = new List<string>();
+            var exchange = DwgHelpers.LoadDocument(dxfPath, warnings);
+            // A new document has every table a DWG needs; layers and line types come along with the entities.
+            var doc = new CadDocument { Header = { Version = ACadVersion.AC1032 } };
+            doc.Header.InsUnits = ACadSharp.Types.Units.UnitsType.Millimeters;
+            doc.Header.LineTypeScale = exchange.Header.LineTypeScale;
+            double pageArea = req.Value<double?>("page_area") ?? 0.0;
+            var style = new TextStyle("PDF_Arial") { Filename = "arial.ttf" };
+            doc.TextStyles.Add(style);
+
+            int lines = 0, polylines = 0, circles = 0, arcs = 0, hatches = 0, texts = 0;
+            foreach (var ent in exchange.Entities.ToList())
+            {
+                exchange.Entities.Remove(ent);
+                if (ent is TextEntity text) text.Style = style;
+                if (ent.Layer?.Name == "PDF_Заливки" && ent is LwPolyline ring && ring.IsClosed && ring.Vertices.Count >= 3)
+                {
+                    var pts = ring.Vertices.Select(v => v.Location).ToList();
+                    double area = Math.Abs(GeometryMath2D.ComputePolygonSignedArea(pts));
+                    var hatch = area > 1e-6 && (pageArea <= 0.0 || area < pageArea * 0.45)
+                        ? PrimitiveBuilder.BuildHatchFromRings(pts, null, "SOLID", 1.0) : null;
+                    if (hatch != null)
+                    {
+                        hatch.Layer = ring.Layer;
+                        hatch.Color = ring.Color;
+                        doc.Entities.Add(hatch);
+                        hatches++;
+                        continue;
+                    }
+                }
+                doc.Entities.Add(ent);
+                switch (ent)
+                {
+                    case Arc _: arcs++; break;
+                    case Circle _: circles++; break;
+                    case Line _: lines++; break;
+                    case LwPolyline _: polylines++; break;
+                    case TextEntity _: texts++; break;
+                }
+            }
+            DwgHelpers.SaveDocument(doc, outputPath);
+            return new JObject
+            {
+                ["saved"] = true,
+                ["engine"] = "AiCore PDF geometry -> AiDwgCore DWG",
+                ["output_path"] = outputPath,
+                ["entities_created"] = lines + polylines + circles + arcs + hatches + texts,
+                ["lines_created"] = lines,
+                ["polylines_created"] = polylines,
+                ["circles_created"] = circles,
+                ["arcs_created"] = arcs,
+                ["hatches_created"] = hatches,
+                ["texts_created"] = texts
             };
         }
 

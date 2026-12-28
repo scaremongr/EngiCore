@@ -173,10 +173,10 @@ void tst_AiCore::testOff06WordTrackChangesAndComments()
         "<w:ins w:id=\"10\" w:author=\"AuthorA\" w:date=\"2026-01-10T10:00:00Z\"><w:r><w:t>принятый</w:t></w:r></w:ins>"
         "<w:del w:id=\"11\" w:author=\"AuthorA\" w:date=\"2026-01-10T10:01:00Z\"><w:r><w:delText xml:space=\"preserve\"> удалённый</w:delText></w:r></w:del>"
         "<w:ins w:id=\"12\" w:author=\"AuthorB\" w:date=\"2026-01-10T10:02:00Z\"><w:r><w:t xml:space=\"preserve\"> чужой</w:t></w:r></w:ins>"
-        "<w:r><w:rPr><w:b/><w:rPrChange w:id=\"13\" w:author=\"AuthorB\" w:date=\"2026-01-10T10:03:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t xml:space=\"preserve\"> фрагмент</w:t></w:r>"
+        "<w:r><w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\"> фрагмент</w:t></w:r>"
         "<w:r><w:footnoteReference w:id=\"2\"/></w:r>"
         "</w:p>"
-        "<w:tbl><w:tr><w:tc><w:p w14:paraId=\"10000002\">"
+        "<w:tbl><w:tblGrid><w:gridCol w:w=\"5000\"/><w:tblGridChange w:id=\"13\"><w:tblGrid><w:gridCol w:w=\"4000\"/></w:tblGrid></w:tblGridChange></w:tblGrid><w:tr><w:tc><w:p w14:paraId=\"10000002\">"
         "<w:r><w:t>Норма </w:t></w:r><w:r><w:t>СП 484.</w:t></w:r><w:r><w:t>1311500</w:t></w:r>"
         "<w:ins w:id=\"14\" w:author=\"AuthorA\" w:date=\"2026-01-10T10:04:00Z\"><w:r><w:t xml:space=\"preserve\"> ред.1</w:t></w:r></w:ins>"
         "</w:p></w:tc></w:tr></w:tbl>"
@@ -219,16 +219,16 @@ void tst_AiCore::testOff06WordTrackChangesAndComments()
     QCOMPARE(inv0.comments.size(), 1);
     QCOMPARE(inv0.comments.first().anchoredText, QStringLiteral("Раздел "));
 
-    bool sawHeaderRev = false, sawFootnoteRev = false, sawTableRev = false, sawUnsupportedRPr = false;
+    bool sawHeaderRev = false, sawFootnoteRev = false, sawTableRev = false, sawUnsupportedGrid = false;
     for (const AiWordRevisionItem &r : inv0.revisions) {
         if (r.id == QLatin1String("15") && r.partPath == QLatin1String("word/header1.xml")) sawHeaderRev = true;
         if (r.id == QLatin1String("16") && r.partPath == QLatin1String("word/footnotes.xml")) sawFootnoteRev = true;
         if (r.id == QLatin1String("14") && r.inTable) sawTableRev = true;
         if (r.id == QLatin1String("13") && !r.supported && r.preservationPolicy == QLatin1String("preserved_unchanged")) {
-            sawUnsupportedRPr = true;
+            sawUnsupportedGrid = true;
         }
     }
-    QVERIFY(sawHeaderRev && sawFootnoteRev && sawTableRev && sawUnsupportedRPr);
+    QVERIFY(sawHeaderRev && sawFootnoteRev && sawTableRev && sawUnsupportedGrid);
 
     // 2. Reject explicit attempt to act on unsupported revision 13
     {
@@ -274,7 +274,7 @@ void tst_AiCore::testOff06WordTrackChangesAndComments()
 
     QVERIFY2(AiTestFixtures::verifyDocxXmlContains(step1Docx, {
         QStringLiteral("w:id=\"12\""),
-        QStringLiteral("w:rPrChange"),
+        QStringLiteral("w:tblGridChange"),
         QStringLiteral("принятый"),
         QStringLiteral("удалённый")
     }, &err), qPrintable(err));
@@ -1880,7 +1880,7 @@ void tst_AiCore::testF01PilotBaselineOfflineR12AndR10()
     const QString specR12 = tmp.filePath(QStringLiteral("f01_r12_spec.xlsx"));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(specR12, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 9})}, &err), qPrintable(err));
     const QString origSpecSha = AiTestFixtures::snapshotFile(specR12).sha256;
 
     const QString brokenXlsx = tmp.filePath(QStringLiteral("f01_r10_broken.xlsx"));
@@ -2052,10 +2052,10 @@ void tst_AiCore::testF02UnifiedContractsLocatorsCoverageAndB05B06()
     const QString specCurr = tmp.filePath(QStringLiteral("f02_spec_curr.xlsx"));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(specPrev, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 4})}, &err), qPrintable(err));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(specCurr, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 9})}, &err), qPrintable(err));
 
     // 1. B05 service emits unified operation_result with per-area coverage & versioned locators
     AiChangeRegisterRequest req;
@@ -2163,7 +2163,7 @@ void tst_AiCore::testF03RunContextIsolationChannelsAndWorkerThread()
             {QStringLiteral("sheets"), QJsonArray{QJsonObject{
                 {QStringLiteral("name"), QStringLiteral("S")},
                 {QStringLiteral("headers"), QJsonArray{QStringLiteral("A")}},
-                {QStringLiteral("rows"), QJsonArray{QJsonArray{1}}}
+                {QStringLiteral("rows"), QJsonArray{QJsonValue(QJsonArray{1})}}
             }}}
         }, badCtx);
         QCOMPARE(r.value(QStringLiteral("ok")).toBool(), false);
@@ -2190,7 +2190,7 @@ void tst_AiCore::testF03RunContextIsolationChannelsAndWorkerThread()
             {QStringLiteral("sheets"), QJsonArray{QJsonObject{
                 {QStringLiteral("name"), QStringLiteral("S")},
                 {QStringLiteral("headers"), QJsonArray{QStringLiteral("A")}},
-                {QStringLiteral("rows"), QJsonArray{QJsonArray{1}}}
+                {QStringLiteral("rows"), QJsonArray{QJsonValue(QJsonArray{1})}}
             }}}
         }, roRun);
         QCOMPARE(r.value(QStringLiteral("ok")).toBool(), false);
@@ -2227,7 +2227,7 @@ void tst_AiCore::testF03RunContextIsolationChannelsAndWorkerThread()
         {QStringLiteral("sheets"), QJsonArray{QJsonObject{
             {QStringLiteral("name"), QStringLiteral("A")},
             {QStringLiteral("headers"), QJsonArray{QStringLiteral("Col"), QStringLiteral("Qty")}},
-            {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("ItemA"), 10}}}
+            {QStringLiteral("rows"), QJsonArray{QJsonValue(QJsonArray{QStringLiteral("ItemA"), 10})}}
         }}}
     };
     const QJsonObject argsB{
@@ -2235,7 +2235,7 @@ void tst_AiCore::testF03RunContextIsolationChannelsAndWorkerThread()
         {QStringLiteral("sheets"), QJsonArray{QJsonObject{
             {QStringLiteral("name"), QStringLiteral("B")},
             {QStringLiteral("headers"), QJsonArray{QStringLiteral("Col"), QStringLiteral("Qty")}},
-            {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("ItemB"), 20}}}
+            {QStringLiteral("rows"), QJsonArray{QJsonValue(QJsonArray{QStringLiteral("ItemB"), 20})}}
         }}}
     };
 
@@ -2467,13 +2467,13 @@ void tst_AiCore::testF04DraftTransactionDwgXlsxAndCrashRecovery()
     const QString srcXlsx = workDir + QStringLiteral("/f04_spec.xlsx");
     QVERIFY2(AiTestFixtures::buildXlsxSheet(srcXlsx, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 10}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 10})}, &err), qPrintable(err));
     const QByteArray origXlsxSha = AiTestFixtures::snapshotFile(srcXlsx).sha256;
 
     const QString existingXlsx = workDir + QStringLiteral("/f04_existing.xlsx");
     QVERIFY2(AiTestFixtures::buildXlsxSheet(existingXlsx, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("OTHER"), 1}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("OTHER"), 1})}, &err), qPrintable(err));
     const QByteArray origExistingXlsxSha = AiTestFixtures::snapshotFile(existingXlsx).sha256;
 
     AiDocumentRef xlsxRef;
@@ -2858,7 +2858,7 @@ void tst_AiCore::testAg02CoreAgentRunnerAcrossCliEvalAndUi()
     const QString specPath = tmp.filePath(QStringLiteral("ag02_spec.xlsx"));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(specPath, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 9})}, &err), qPrintable(err));
 
     auto makeR12ScriptedTurns = [&](const QString &dPath, const QString &sPath) {
         QList<AiRecordedTurn> turns;
@@ -3022,7 +3022,7 @@ void tst_AiCore::testAg02ChatSessionPaneSafeDetachOnClose()
     QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(dwgPath, &err), qPrintable(err));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(specPath, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 9})}, &err), qPrintable(err));
 
     auto makeTurns = [&]() {
         AiRecordedTurn t1;
@@ -3127,7 +3127,7 @@ void tst_AiCore::testAg03PerRunToolCatalogValidationAndLocalProviders()
                         }},
                         {QStringLiteral("required"), QJsonArray{QStringLiteral("mode")}},
                         {QStringLiteral("x_mutually_exclusive"), QJsonArray{
-                            QJsonArray{QStringLiteral("file_path"), QStringLiteral("plot_id")}
+                            QJsonValue(QJsonArray{QStringLiteral("file_path"), QStringLiteral("plot_id")})
                         }}
                     }}
                 }

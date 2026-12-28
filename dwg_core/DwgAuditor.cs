@@ -21,11 +21,13 @@ namespace AiDwgCore
         private static readonly (Regex Pattern, string Message)[] OutdatedNorms =
         {
             (new Regex(@"ГОСТ\s*Р?\s*21\.1101[\-–]2009", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-                "Устаревшая ссылка на ГОСТ Р 21.1101-2009 (действует ГОСТ Р 21.101-2020)."),
+                "Устаревшая ссылка на ГОСТ Р 21.1101-2009 (с 01.04.2026 действует ГОСТ Р 21.101-2026)."),
             (new Regex(@"ГОСТ\s*Р?\s*21\.1101[\-–]2013", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-                "Устаревшая ссылка на ГОСТ Р 21.1101-2013 (действует ГОСТ Р 21.101-2020)."),
+                "Устаревшая ссылка на ГОСТ Р 21.1101-2013 (с 01.04.2026 действует ГОСТ Р 21.101-2026)."),
             (new Regex(@"ГОСТ\s*21\.101[\-–]97", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-                "Устаревшая ссылка на ГОСТ 21.101-97 (действует ГОСТ Р 21.101-2020)."),
+                "Устаревшая ссылка на ГОСТ 21.101-97 (с 01.04.2026 действует ГОСТ Р 21.101-2026)."),
+            (new Regex(@"ГОСТ\s*Р?\s*21\.101[\-–]2020", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+                "ГОСТ Р 21.101-2020 заменён: с 01.04.2026 действует ГОСТ Р 21.101-2026. Проверьте, по какой редакции выполняется проект."),
             (new Regex(@"\bСНиП\s+\d", RegexOptions.IgnoreCase | RegexOptions.Compiled),
                 "Упоминание устаревшего СНиП — проверьте актуальный актуализированный СП.")
         };
@@ -264,7 +266,7 @@ namespace AiDwgCore
             {
                 string joinedAttrs = string.Join(" | ", allTitleAttrValues);
                 if (!string.IsNullOrEmpty(expectedCode) &&
-                    joinedAttrs.IndexOf(expectedCode, StringComparison.OrdinalIgnoreCase) < 0)
+                    !ContainsCode(joinedAttrs, expectedCode))
                 {
                     AddIssue("error", "code_mismatch_with_vproject", "", "", "",
                         $"Шифр из карточки Базы проектов («{expectedCode}») не найден в атрибутах штампов чертежа.");
@@ -360,6 +362,32 @@ namespace AiDwgCore
                 ["issues"] = issues,
                 ["parser_warnings"] = new JArray(warnings)
             };
+        }
+
+        /// <summary>The code as a whole word ("2024-15" is not in "2024-150"); Latin look-alike letters count as Cyrillic.</summary>
+        private static bool ContainsCode(string text, string code)
+        {
+            string t = FoldCode(text), c = FoldCode(code);
+            for (int at = t.IndexOf(c, StringComparison.Ordinal); at >= 0; at = t.IndexOf(c, at + 1, StringComparison.Ordinal))
+            {
+                int end = at + c.Length;
+                if ((at == 0 || !char.IsLetterOrDigit(t[at - 1])) && (end >= t.Length || !char.IsLetterOrDigit(t[end])))
+                    return true;
+            }
+            return false;
+        }
+
+        private static string FoldCode(string s)
+        {
+            const string latin = "ABCEHKMOPTXY", cyrillic = "АВСЕНКМОРТХУ";
+            var chars = DwgHelpers.DecodeAutoCadUnicodeEscapes(s).ToUpperInvariant().ToCharArray();
+            for (int i = 0; i < chars.Length; i++)
+            {
+                int k = latin.IndexOf(chars[i]);
+                if (k >= 0) chars[i] = cyrillic[k];
+                else if (chars[i] >= '\u2010' && chars[i] <= '\u2014') chars[i] = '-';
+            }
+            return new string(chars);
         }
 
         private static bool IsKeyTitleTag(string tag)

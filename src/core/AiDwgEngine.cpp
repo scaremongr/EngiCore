@@ -1,5 +1,7 @@
 #include "AiDwgEngine.h"
 #include "AiCadOfficeEngine.h"
+#include "documents/AiPdfMerger.h"
+#include "documents/AiPdfVectorExtractor.h"
 #include "AiDomainGuide.h"
 #include "AiFileBoundaryPolicy.h"
 #include "AiHostBridge.h"
@@ -1487,8 +1489,28 @@ QJsonObject AiDwgEngine::runDwgBatch(const QJsonArray &steps, bool stopOnError, 
     }, timeoutMs);
 }
 
-QJsonObject AiDwgEngine::runDwgCore(const QJsonObject &request, int timeoutMs)
+static thread_local QJsonObject tBoundaryArgs;
+
+AiDwgBoundaryScope::AiDwgBoundaryScope(const QJsonObject &args)
+    : mPrevious(tBoundaryArgs)
 {
+    // A nested call without limits of its own stays inside the outer ones.
+    QJsonObject own;
+    forwardBoundaryArgsToDwgCore(args, own);
+    if (!own.isEmpty()) tBoundaryArgs = own;
+}
+
+AiDwgBoundaryScope::~AiDwgBoundaryScope()
+{
+    tBoundaryArgs = mPrevious;
+}
+
+QJsonObject AiDwgEngine::runDwgCore(const QJsonObject &givenRequest, int timeoutMs)
+{
+    QJsonObject request = givenRequest;
+    for (auto it = tBoundaryArgs.constBegin(); it != tBoundaryArgs.constEnd(); ++it) {
+        if (!request.contains(it.key())) request.insert(it.key(), it.value());
+    }
     const QString exe = findDwgCoreExe();
     if (exe.isEmpty()) {
         return makeError(QStringLiteral("Автономный модуль AiDwgCore.exe не найден рядом с AiLib.dll."));
@@ -1555,9 +1577,10 @@ QJsonObject AiDwgEngine::runDwgCore(const QJsonObject &request, int timeoutMs)
     QFile::remove(resPath);
 
     if (outBytes.isEmpty()) {
-        return makeError(QStringLiteral("AiDwgCore не вернул результат (код выхода %1): %2")
+        return makeError(QStringLiteral("Модуль чертежей аварийно завершился (код %1): файл повреждён или слишком сложен. "
+                                        "Проверьте чертёж в CAD-программе. Диагностика: %2")
                              .arg(proc.exitCode())
-                             .arg(stdErr.isEmpty() ? QStringLiteral("нет вывода") : stdErr));
+                             .arg(stdErr.isEmpty() ? QStringLiteral("нет вывода") : stdErr.left(300)));
     }
 
     QJsonParseError perr;
@@ -1570,9 +1593,7 @@ QJsonObject AiDwgEngine::runDwgCore(const QJsonObject &request, int timeoutMs)
 
 QJsonObject AiDwgEngine::mergePdfLossless(const QJsonObject &args)
 {
-    QJsonObject req = args;
-    req.insert(QStringLiteral("op"), QStringLiteral("merge_pdf"));
-    return runDwgCore(req, 120000);
+    return AiPdfMerger::merge(args);
 }
 
 QString AiDwgEngine::lispEscape(const QString &s)
@@ -2469,6 +2490,10 @@ QJsonObject AiDwgEngine::extractTwinFromDwg(const QString &dwgPath, const QJsonO
         {QStringLiteral("op"), QStringLiteral("extract_twin_from_dwg")},
         {QStringLiteral("file_path"), QDir::toNativeSeparators(fi.absoluteFilePath())}
     };
+    for (const char *key : {"units", "scaled_copy_path"}) {
+        const QString value = extraArgs.value(QLatin1String(key)).toString();
+        if (!value.isEmpty()) req.insert(QLatin1String(key), value);
+    }
     forwardBoundaryArgsToDwgCore(extraArgs, req);
     return runDwgCore(req, 60000);
 }
@@ -2584,10 +2609,12 @@ QJsonObject AiDwgEngine::renderDwgPreview(const QJsonObject &args)
             workerArgs.insert(QStringLiteral("_vproject_companion_files"), companionMeta);
         }
         workerArgs.insert(QStringLiteral("_already_offloaded"), true);
+        const QJsonObject limits = tBoundaryArgs; // they are kept per thread
 
         QJsonObject asyncRes;
         QEventLoop waitLoop;
-        QThread *worker = QThread::create([&asyncRes, workerArgs]() {
+        QThread *worker = QThread::create([&asyncRes, workerArgs, limits]() {
+            const AiDwgBoundaryScope outer(limits);
             asyncRes = AiDwgEngine::renderDwgPreview(workerArgs);
         });
         QObject::connect(worker, &QThread::finished, &waitLoop, &QEventLoop::quit);
@@ -4522,6 +4549,9 @@ QJsonObject AiDwgEngine::renderDwgRegion(const QJsonObject &args)
             vecOutPath = vecDir + QStringLiteral("/%1.pdf").arg(slug);
         }
 
+        // "auto" is the paper stored in the drawing, not an unknown format that ends up on A3.
+        QString paperFormat = args.value(QStringLiteral("paper_format")).toString().trimmed();
+        if (paperFormat.compare(QLatin1String("auto"), Qt::CaseInsensitive) == 0) paperFormat.clear();
         QJsonObject vecReq{
             {QStringLiteral("op"), QStringLiteral("export_vector")},
             {QStringLiteral("file_path"), QDir::toNativeSeparators(srcPath)},
@@ -4529,7 +4559,7 @@ QJsonObject AiDwgEngine::renderDwgRegion(const QJsonObject &args)
             {QStringLiteral("layout"), args.value(QStringLiteral("layout")).toString()},
             {QStringLiteral("output_path"), vecOutPath.isEmpty() ? QString() : QDir::toNativeSeparators(vecOutPath)},
             {QStringLiteral("output_dir"), QDir::toNativeSeparators(vecDir)},
-            {QStringLiteral("paper_format"), args.value(QStringLiteral("paper_format")).toString()},
+            {QStringLiteral("paper_format"), paperFormat},
             {QStringLiteral("scale"), args.value(QStringLiteral("scale")).toVariant().toString()}
         };
         if (args.contains(QStringLiteral("xref_map"))) vecReq.insert(QStringLiteral("xref_map"), args.value(QStringLiteral("xref_map")));
@@ -4980,6 +5010,39 @@ QJsonObject AiDwgEngine::convertCadBim(const QJsonObject &args)
         req.insert(QStringLiteral("output_path"), QDir::toNativeSeparators(outPath));
     }
 
+    // PDF geometry is read here (true size, clips, layers); AiDwgCore turns the exchange DXF into a DWG.
+    AiPdfVectorPage pdfPage;
+    AiOwnedTempFile exchange(tempDir + QStringLiteral("pdf_geometry_%1.dxf").arg(uid));
+    if (op == QLatin1String("import_vector_pdf")) {
+        AiPdfVectorRequest vr;
+        vr.pdfPath = srcPath;
+        vr.pageNumber = qMax(1, args.value(QStringLiteral("page")).toInt(1));
+        vr.drawingScale = args.value(QStringLiteral("scale_denominator")).toDouble(args.value(QStringLiteral("scale")).toDouble(1.0));
+        if (vr.drawingScale <= 0.0) vr.drawingScale = 1.0;
+        vr.includeText = args.value(QStringLiteral("import_text")).toBool(true);
+        QString why;
+        if (!AiPdfVectorExtractor::extractPage(vr, pdfPage)) why = pdfPage.error;
+        else if (pdfPage.isRasterOnlyScan) {
+            why = QStringLiteral("Страница %1 — растровый скан: векторных линий нет, DWG не создан. Для векторизации скана вызовите "
+                                 "inspect_pdf_booklet с export_dxf_path и vectorize_raster_scan=true.").arg(vr.pageNumber);
+        }
+        if (why.isEmpty() && !args.value(QStringLiteral("import_fills")).toBool(true)) {
+            pdfPage.entities.removeIf([](const AiPdfVectorEntity &e) { return e.filled; });
+        }
+        static const QHash<QString, QString> layerNames = {
+            {QStringLiteral("PDF_THICK"), QStringLiteral("PDF_Контуры_Толстые")}, {QStringLiteral("PDF_LINES"), QStringLiteral("PDF_Линии_Тонкие")},
+            {QStringLiteral("PDF_DASHED"), QStringLiteral("PDF_Линии_Штриховые")}, {QStringLiteral("PDF_HATCH_FILL"), QStringLiteral("PDF_Заливки")},
+            {QStringLiteral("PDF_TEXT"), QStringLiteral("PDF_Текст")}, {QStringLiteral("PDF_WHITE"), QStringLiteral("PDF_Белое")}};
+        for (AiPdfVectorEntity &e : pdfPage.entities) e.layer = layerNames.value(e.layer, e.layer);
+        if (why.isEmpty()) AiPdfVectorExtractor::writeDxf(pdfPage, exchange.path(), true, &why);
+        if (!why.isEmpty()) {
+            if (cleanupSrc) QFile::remove(srcPath);
+            return makeError(why);
+        }
+        req.insert(QStringLiteral("geometry_dxf"), QDir::toNativeSeparators(exchange.path()));
+        req.insert(QStringLiteral("page_area"), pdfPage.pageMm.width() * pdfPage.pageMm.height() * vr.drawingScale * vr.drawingScale);
+    }
+
     const QJsonObject resp = runDwgCore(req, 120000);
     if (cleanupSrc) QFile::remove(srcPath);
     if (!resp.value(QStringLiteral("ok")).toBool()) {
@@ -4988,6 +5051,20 @@ QJsonObject AiDwgEngine::convertCadBim(const QJsonObject &args)
 
     QJsonObject resObj = resp.value(QStringLiteral("result")).toObject();
     resObj.insert(QStringLiteral("mode"), op);
+    if (pdfPage.ok) {
+        const auto mm = [](double v) { return std::round(v * 100.0) / 100.0; };
+        resObj.insert(QStringLiteral("source_pdf"), QDir::toNativeSeparators(srcPath));
+        resObj.insert(QStringLiteral("page_imported"), pdfPage.pageNumber);
+        resObj.insert(QStringLiteral("total_pdf_pages"), pdfPage.pageCount);
+        resObj.insert(QStringLiteral("page_rotation_deg"), pdfPage.rotationDegrees);
+        resObj.insert(QStringLiteral("page_width_mm"), mm(pdfPage.pageMm.width()));
+        resObj.insert(QStringLiteral("page_height_mm"), mm(pdfPage.pageMm.height()));
+        resObj.insert(QStringLiteral("scale_denominator"), pdfPage.drawingScale);
+        resObj.insert(QStringLiteral("raster_images_on_page"), pdfPage.rasterImagesCount);
+        resObj.insert(QStringLiteral("likely_scanned_raster"), false);
+        resObj.insert(QStringLiteral("limitations"), QJsonArray::fromStringList(pdfPage.limitations));
+        resObj.insert(QStringLiteral("warning"), pdfPage.limitations.join(QLatin1Char(' ')));
+    }
     if (plotId > 0) resObj.insert(QStringLiteral("source_plot_id"), plotId);
 
     if (producesDwg && QFileInfo::exists(outPath)) {
@@ -6356,7 +6433,7 @@ QJsonObject AiDwgEngine::runAutocadScript(const QJsonObject &args)
             }
         }
         in.close();
-        if (!out.commit()) {
+        if (!AiFileBoundaryPolicy::commitChecked(out)) {
             if (errOut) *errOut = QStringLiteral("Не удалось атомарно зафиксировать файл: %1 (%2)").arg(dst, out.errorString());
             return false;
         }

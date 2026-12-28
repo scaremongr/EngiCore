@@ -115,6 +115,7 @@ namespace AiDwgCore.Diff
             double minInkSsimThresh = req.Value<double?>("min_ink_ssim") ?? 0.0;
             double minTextRecallThresh = req.Value<double?>("min_text_recall") ?? 0.90;
             double maxBboxDriftThresh = req.Value<double?>("max_bbox_drift_mm") ?? 5.0;
+            double maxPageSizeThresh = req.Value<double?>("max_page_size_delta_mm") ?? 2.0;
 
             if (!string.IsNullOrEmpty(diffDir))
                 Directory.CreateDirectory(diffDir);
@@ -139,6 +140,8 @@ namespace AiDwgCore.Diff
             double minTextPrecision = comparedPages > 0 ? 1.0 : 0.0;
             double maxBboxDriftMm = 0.0;
             double maxContentBboxDeltaMm = 0.0;
+            double maxPageSizeDeltaMm = 0.0;
+            var pagesWithoutText = new List<int>();
             string actualBackendUsed = selectedBackend == "pdfpig" ? "pdfpig_skia" : selectedBackend;
 
             for (int pageNum = 1; pageNum <= comparedPages; pageNum++)
@@ -198,12 +201,17 @@ namespace AiDwgCore.Diff
                         sumInkSsim += pix.InkSsim;
                         if (pix.InkSsim < minInkSsim) minInkSsim = pix.InkSsim;
                         if (pix.PixelDiffPct > maxPixelDiffPct) maxPixelDiffPct = pix.PixelDiffPct;
-                        if (textCmp.Recall < minTextRecall) minTextRecall = textCmp.Recall;
-                        if (textCmp.Precision < minTextPrecision) minTextPrecision = textCmp.Precision;
+                        if (textCmp.RefWordCount == 0) pagesWithoutText.Add(pageNum);
+                        else if (textCmp.Recall < minTextRecall) minTextRecall = textCmp.Recall;
+                        if (textCmp.RefWordCount > 0 && textCmp.Precision < minTextPrecision) minTextPrecision = textCmp.Precision;
                         if (textCmp.MaxBboxDriftMm > maxBboxDriftMm) maxBboxDriftMm = textCmp.MaxBboxDriftMm;
                         if (textCmp.HasContentDelta && textCmp.ContentBboxDeltaMm > maxContentBboxDeltaMm)
                             maxContentBboxDeltaMm = textCmp.ContentBboxDeltaMm;
 
+                        double pageSizeDeltaMm = Math.Max(Math.Abs(actText.PageWidthMm - refText.PageWidthMm), Math.Abs(actText.PageHeightMm - refText.PageHeightMm));
+                        maxPageSizeDeltaMm = Math.Max(maxPageSizeDeltaMm, pageSizeDeltaMm);
+
+                        bool hasRefText = textCmp.RefWordCount > 0;
                         var pageObj = new JObject
                         {
                             ["page"] = pageNum,
@@ -213,6 +221,7 @@ namespace AiDwgCore.Diff
                             ["raster_backend"] = pageBackend,
                             ["ref_page_mm"] = new JArray(Math.Round(refText.PageWidthMm, 2), Math.Round(refText.PageHeightMm, 2)),
                             ["actual_page_mm"] = new JArray(Math.Round(actText.PageWidthMm, 2), Math.Round(actText.PageHeightMm, 2)),
+                            ["page_size_delta_mm"] = Math.Round(pageSizeDeltaMm, 2),
                             ["ssim"] = Math.Round(pix.Ssim, 6),
                             ["ink_ssim"] = Math.Round(pix.InkSsim, 6),
                             ["pixel_diff_pct"] = Math.Round(pix.PixelDiffPct, 4),
@@ -226,9 +235,9 @@ namespace AiDwgCore.Diff
                             ["ref_word_count"] = textCmp.RefWordCount,
                             ["actual_word_count"] = textCmp.ActualWordCount,
                             ["matched_word_count"] = textCmp.MatchedWordCount,
-                            ["text_recall"] = Math.Round(textCmp.Recall, 6),
-                            ["text_precision"] = Math.Round(textCmp.Precision, 6),
-                            ["text_f1"] = Math.Round(textCmp.F1, 6),
+                            ["text_recall"] = hasRefText ? Math.Round(textCmp.Recall, 6) : (double?)null,
+                            ["text_precision"] = hasRefText ? Math.Round(textCmp.Precision, 6) : (double?)null,
+                            ["text_f1"] = hasRefText ? Math.Round(textCmp.F1, 6) : (double?)null,
                             ["mean_bbox_drift_mm"] = Math.Round(textCmp.MeanBboxDriftMm, 3),
                             ["max_bbox_drift_mm"] = Math.Round(textCmp.MaxBboxDriftMm, 3),
                             ["mean_width_delta_mm"] = Math.Round(textCmp.MeanWidthDeltaMm, 3),
@@ -253,16 +262,24 @@ namespace AiDwgCore.Diff
             double avgSsim = comparedPages > 0 ? sumSsim / comparedPages : 0.0;
             double avgInkSsim = comparedPages > 0 ? sumInkSsim / comparedPages : 0.0;
 
-            bool passed = pageCountMatch
-                          && comparedPages > 0
-                          && minSsim >= minSsimThresh
-                          && minInkSsim >= minInkSsimThresh
-                          && minTextRecall >= minTextRecallThresh
-                          && maxBboxDriftMm <= maxBboxDriftThresh;
+            bool textComparable = comparedPages > pagesWithoutText.Count;
+            var failures = new JArray();
+            if (!pageCountMatch || comparedPages == 0) failures.Add("page_count");
+            if (maxPageSizeDeltaMm > maxPageSizeThresh) failures.Add("page_size");
+            if (minSsim < minSsimThresh) failures.Add("ssim");
+            if (minInkSsim < minInkSsimThresh) failures.Add("ink_ssim");
+            if (textComparable && minTextRecall < minTextRecallThresh) failures.Add("text_recall");
+            if (maxBboxDriftMm > maxBboxDriftThresh) failures.Add("text_position");
+
+            var warnings = new JArray();
+            if (pagesWithoutText.Count > 0)
+                warnings.Add($"В эталоне нет текстового слоя (страницы: {string.Join(", ", pagesWithoutText.Take(20))}); текст на них не сверялся.");
 
             return new JObject
             {
-                ["passed"] = passed,
+                ["passed"] = failures.Count == 0,
+                ["failures"] = failures,
+                ["warnings"] = warnings,
                 ["raster_backend"] = actualBackendUsed,
                 ["actual_pdf"] = actualPdf,
                 ["reference_pdf"] = refPdf,
@@ -277,8 +294,10 @@ namespace AiDwgCore.Diff
                     ["min_ink_ssim"] = Math.Round(minInkSsim, 6),
                     ["avg_ink_ssim"] = Math.Round(avgInkSsim, 6),
                     ["max_pixel_diff_pct"] = Math.Round(maxPixelDiffPct, 4),
-                    ["min_text_recall"] = Math.Round(minTextRecall, 6),
-                    ["min_text_precision"] = Math.Round(minTextPrecision, 6),
+                    ["text_comparable"] = textComparable,
+                    ["min_text_recall"] = textComparable ? Math.Round(minTextRecall, 6) : (double?)null,
+                    ["min_text_precision"] = textComparable ? Math.Round(minTextPrecision, 6) : (double?)null,
+                    ["max_page_size_delta_mm"] = Math.Round(maxPageSizeDeltaMm, 2),
                     ["max_bbox_drift_mm"] = Math.Round(maxBboxDriftMm, 3),
                     ["max_content_bbox_delta_mm"] = Math.Round(maxContentBboxDeltaMm, 3)
                 },
@@ -289,7 +308,8 @@ namespace AiDwgCore.Diff
                     ["min_ssim"] = minSsimThresh,
                     ["min_ink_ssim"] = minInkSsimThresh,
                     ["min_text_recall"] = minTextRecallThresh,
-                    ["max_bbox_drift_mm"] = maxBboxDriftThresh
+                    ["max_bbox_drift_mm"] = maxBboxDriftThresh,
+                    ["max_page_size_delta_mm"] = maxPageSizeThresh
                 },
                 ["pages"] = pagesArr
             };
@@ -454,10 +474,8 @@ namespace AiDwgCore.Diff
                 PdfRectangle crop = page.CropBox.Bounds;
                 if (crop.Width <= 0 || crop.Height <= 0)
                     crop = page.MediaBox.Bounds;
-                int rotDeg = ((page.Rotation.Value % 360) + 360) % 360;
-                bool swapped = (rotDeg == 90 || rotDeg == 270);
-                double visWpt = swapped ? crop.Height : crop.Width;
-                double visHpt = swapped ? crop.Width : crop.Height;
+                double visWpt = crop.Width;
+                double visHpt = crop.Height;
                 if (visWpt <= 0) visWpt = 595.28;
                 if (visHpt <= 0) visHpt = 841.89;
 
@@ -499,8 +517,8 @@ namespace AiDwgCore.Diff
                                 {
                                     if (ibmp == null) continue;
                                     var b = img.Bounds;
-                                    var p1 = ToSkiaPoint(b.Left, b.Bottom, crop, rotDeg, visHpt, sx, sy);
-                                    var p2 = ToSkiaPoint(b.Right, b.Top, crop, rotDeg, visHpt, sx, sy);
+                                    var p1 = ToSkiaPoint(b.Left, b.Bottom, visHpt, sx, sy);
+                                    var p2 = ToSkiaPoint(b.Right, b.Top, visHpt, sx, sy);
                                     float left = Math.Min(p1.X, p2.X);
                                     float top = Math.Min(p1.Y, p2.Y);
                                     float right = Math.Max(p1.X, p2.X);
@@ -515,6 +533,7 @@ namespace AiDwgCore.Diff
 
                     // 2. Vector paths
                     var paths = page.ExperimentalAccess.Paths;
+                    var strokeWidth = AiDwgCore.Rendering.PdfStrokeWidths.For(page);
                     if (paths != null)
                     {
                         using (var fillPaint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill })
@@ -536,7 +555,7 @@ namespace AiDwgCore.Diff
                                         {
                                             if (cmd is PdfSubpath.Move mv)
                                             {
-                                                var pt = ToSkiaPoint(mv.Location.X, mv.Location.Y, crop, rotDeg, visHpt, sx, sy);
+                                                var pt = ToSkiaPoint(mv.Location.X, mv.Location.Y, visHpt, sx, sy);
                                                 skPath.MoveTo(pt);
                                                 subStarted = true;
                                                 hasGeom = true;
@@ -545,22 +564,22 @@ namespace AiDwgCore.Diff
                                             {
                                                 if (!subStarted)
                                                 {
-                                                    skPath.MoveTo(ToSkiaPoint(ln.From.X, ln.From.Y, crop, rotDeg, visHpt, sx, sy));
+                                                    skPath.MoveTo(ToSkiaPoint(ln.From.X, ln.From.Y, visHpt, sx, sy));
                                                     subStarted = true;
                                                 }
-                                                skPath.LineTo(ToSkiaPoint(ln.To.X, ln.To.Y, crop, rotDeg, visHpt, sx, sy));
+                                                skPath.LineTo(ToSkiaPoint(ln.To.X, ln.To.Y, visHpt, sx, sy));
                                                 hasGeom = true;
                                             }
                                             else if (cmd is PdfSubpath.CubicBezierCurve cb)
                                             {
                                                 if (!subStarted)
                                                 {
-                                                    skPath.MoveTo(ToSkiaPoint(cb.StartPoint.X, cb.StartPoint.Y, crop, rotDeg, visHpt, sx, sy));
+                                                    skPath.MoveTo(ToSkiaPoint(cb.StartPoint.X, cb.StartPoint.Y, visHpt, sx, sy));
                                                     subStarted = true;
                                                 }
-                                                var p1 = ToSkiaPoint(cb.FirstControlPoint.X, cb.FirstControlPoint.Y, crop, rotDeg, visHpt, sx, sy);
-                                                var p2 = ToSkiaPoint(cb.SecondControlPoint.X, cb.SecondControlPoint.Y, crop, rotDeg, visHpt, sx, sy);
-                                                var p3 = ToSkiaPoint(cb.EndPoint.X, cb.EndPoint.Y, crop, rotDeg, visHpt, sx, sy);
+                                                var p1 = ToSkiaPoint(cb.FirstControlPoint.X, cb.FirstControlPoint.Y, visHpt, sx, sy);
+                                                var p2 = ToSkiaPoint(cb.SecondControlPoint.X, cb.SecondControlPoint.Y, visHpt, sx, sy);
+                                                var p3 = ToSkiaPoint(cb.EndPoint.X, cb.EndPoint.Y, visHpt, sx, sy);
                                                 skPath.CubicTo(p1, p2, p3);
                                                 hasGeom = true;
                                             }
@@ -583,7 +602,7 @@ namespace AiDwgCore.Diff
                                     if (p.IsStroked)
                                     {
                                         strokePaint.Color = ToSkColor(p.StrokeColor, SKColors.Black);
-                                        float lwPx = (float)Math.Max(1.0, p.LineWidth * ((sx + sy) * 0.5));
+                                        float lwPx = (float)Math.Max(1.0, strokeWidth(p) * ((sx + sy) * 0.5));
                                         strokePaint.StrokeWidth = lwPx;
                                         canvas.DrawPath(skPath, strokePaint);
                                     }
@@ -612,8 +631,8 @@ namespace AiDwgCore.Diff
                                 {
                                     var first = letters[0];
                                     var last = letters[letters.Count - 1];
-                                    startPt = ToSkiaPoint(first.StartBaseLine.X, first.StartBaseLine.Y, crop, rotDeg, visHpt, sx, sy);
-                                    var endPt = ToSkiaPoint(last.EndBaseLine.X, last.EndBaseLine.Y, crop, rotDeg, visHpt, sx, sy);
+                                    startPt = ToSkiaPoint(first.StartBaseLine.X, first.StartBaseLine.Y, visHpt, sx, sy);
+                                    var endPt = ToSkiaPoint(last.EndBaseLine.X, last.EndBaseLine.Y, visHpt, sx, sy);
                                     double dx = endPt.X - startPt.X;
                                     double dy = endPt.Y - startPt.Y;
                                     if (dx * dx + dy * dy > 0.25)
@@ -627,7 +646,7 @@ namespace AiDwgCore.Diff
                                 }
                                 else
                                 {
-                                    startPt = ToSkiaPoint(w.BoundingBox.Left, w.BoundingBox.Bottom, crop, rotDeg, visHpt, sx, sy);
+                                    startPt = ToSkiaPoint(w.BoundingBox.Left, w.BoundingBox.Bottom, visHpt, sx, sy);
                                     fontSizePx = (float)Math.Max(2.0, w.BoundingBox.Height * sy);
                                 }
 
@@ -649,39 +668,9 @@ namespace AiDwgCore.Diff
             }
         }
 
-        private static SKPoint ToSkiaPoint(double px, double py, PdfRectangle crop, int rotDeg, double visHpt, double sx, double sy)
-        {
-            double vx, vy;
-            ToVisualPoint(px, py, crop, rotDeg, out vx, out vy);
-            return new SKPoint((float)(vx * sx), (float)((visHpt - vy) * sy));
-        }
-
-        private static void ToVisualPoint(double px, double py, PdfRectangle crop, int rotDeg, out double vx, out double vy)
-        {
-            double lx = px - crop.Left;
-            double ly = py - crop.Bottom;
-            double cw = crop.Width;
-            double ch = crop.Height;
-            switch (rotDeg)
-            {
-                case 90:
-                    vx = ly;
-                    vy = cw - lx;
-                    break;
-                case 180:
-                    vx = cw - lx;
-                    vy = ch - ly;
-                    break;
-                case 270:
-                    vx = ch - ly;
-                    vy = lx;
-                    break;
-                default:
-                    vx = lx;
-                    vy = ly;
-                    break;
-            }
-        }
+        // PdfPig already applies /Rotate and the crop box: coordinates start at the lower left corner of the visible page.
+        private static SKPoint ToSkiaPoint(double px, double py, double visHpt, double sx, double sy) =>
+            new SKPoint((float)(px * sx), (float)((visHpt - py) * sy));
 
         private static SKColor ToSkColor(IColor col, SKColor fallback)
         {
@@ -948,10 +937,8 @@ namespace AiDwgCore.Diff
                 PdfRectangle crop = page.CropBox.Bounds;
                 if (crop.Width <= 0 || crop.Height <= 0)
                     crop = page.MediaBox.Bounds;
-                int rotDeg = ((page.Rotation.Value % 360) + 360) % 360;
-                bool swapped = (rotDeg == 90 || rotDeg == 270);
-                double visWpt = swapped ? crop.Height : crop.Width;
-                double visHpt = swapped ? crop.Width : crop.Height;
+                double visWpt = crop.Width;
+                double visHpt = crop.Height;
                 res.PageWidthMm = visWpt * PtToMm;
                 res.PageHeightMm = visHpt * PtToMm;
 
@@ -964,10 +951,10 @@ namespace AiDwgCore.Diff
                         if (w == null || string.IsNullOrWhiteSpace(w.Text)) continue;
                         double x1, y1, x2, y2, x3, y3, x4, y4;
                         var b = w.BoundingBox;
-                        ToVisualPoint(b.Left, b.Bottom, crop, rotDeg, out x1, out y1);
-                        ToVisualPoint(b.Right, b.Bottom, crop, rotDeg, out x2, out y2);
-                        ToVisualPoint(b.Right, b.Top, crop, rotDeg, out x3, out y3);
-                        ToVisualPoint(b.Left, b.Top, crop, rotDeg, out x4, out y4);
+                        x1 = b.Left; y1 = b.Bottom;
+                        x2 = b.Right; y2 = b.Bottom;
+                        x3 = b.Right; y3 = b.Top;
+                        x4 = b.Left; y4 = b.Top;
                         double wMinX = Math.Min(Math.Min(x1, x2), Math.Min(x3, x4)) * PtToMm;
                         double wMaxX = Math.Max(Math.Max(x1, x2), Math.Max(x3, x4)) * PtToMm;
                         double wMinY = Math.Min(Math.Min(y1, y2), Math.Min(y3, y4)) * PtToMm;
@@ -1004,21 +991,21 @@ namespace AiDwgCore.Diff
                                 double vx, vy;
                                 if (cmd is PdfSubpath.Move mv)
                                 {
-                                    ToVisualPoint(mv.Location.X, mv.Location.Y, crop, rotDeg, out vx, out vy);
+                                    vx = mv.Location.X; vy = mv.Location.Y;
                                     IncludePt(vx * PtToMm, vy * PtToMm);
                                 }
                                 else if (cmd is PdfSubpath.Line ln)
                                 {
-                                    ToVisualPoint(ln.From.X, ln.From.Y, crop, rotDeg, out vx, out vy);
+                                    vx = ln.From.X; vy = ln.From.Y;
                                     IncludePt(vx * PtToMm, vy * PtToMm);
-                                    ToVisualPoint(ln.To.X, ln.To.Y, crop, rotDeg, out vx, out vy);
+                                    vx = ln.To.X; vy = ln.To.Y;
                                     IncludePt(vx * PtToMm, vy * PtToMm);
                                 }
                                 else if (cmd is PdfSubpath.CubicBezierCurve cb)
                                 {
-                                    ToVisualPoint(cb.StartPoint.X, cb.StartPoint.Y, crop, rotDeg, out vx, out vy);
+                                    vx = cb.StartPoint.X; vy = cb.StartPoint.Y;
                                     IncludePt(vx * PtToMm, vy * PtToMm);
-                                    ToVisualPoint(cb.EndPoint.X, cb.EndPoint.Y, crop, rotDeg, out vx, out vy);
+                                    vx = cb.EndPoint.X; vy = cb.EndPoint.Y;
                                     IncludePt(vx * PtToMm, vy * PtToMm);
                                 }
                             }
@@ -1094,42 +1081,33 @@ namespace AiDwgCore.Diff
                     continue;
                 }
 
-                // Greedy nearest-center pairing
+                // Closest pairs first, so the result does not depend on the order of words in the file.
+                var pairs = new List<(double dist, int r, int a)>(rList.Count * aList.Count);
+                for (int ri = 0; ri < rList.Count; ri++)
+                    for (int ai = 0; ai < aList.Count; ai++)
+                    {
+                        double dx = aList[ai].CenterX - rList[ri].CenterX, dy = aList[ai].CenterY - rList[ri].CenterY;
+                        pairs.Add((Math.Sqrt(dx * dx + dy * dy), ri, ai));
+                    }
+                pairs.Sort((x, y) => x.dist.CompareTo(y.dist));
+                var usedR = new bool[rList.Count];
                 var usedA = new bool[aList.Count];
-                foreach (var rw in rList)
+                foreach (var (dist, ri, ai) in pairs)
                 {
-                    int bestIdx = -1;
-                    double bestDist = double.PositiveInfinity;
-                    for (int i = 0; i < aList.Count; i++)
-                    {
-                        if (usedA[i]) continue;
-                        double dx = aList[i].CenterX - rw.CenterX;
-                        double dy = aList[i].CenterY - rw.CenterY;
-                        double dist = Math.Sqrt(dx * dx + dy * dy);
-                        if (dist < bestDist)
-                        {
-                            bestDist = dist;
-                            bestIdx = i;
-                        }
-                    }
-
-                    if (bestIdx >= 0)
-                    {
-                        usedA[bestIdx] = true;
-                        var aw = aList[bestIdx];
-                        double wDelta = Math.Abs(aw.Width - rw.Width);
-                        matched++;
-                        sumDrift += bestDist;
-                        sumWidthDelta += wDelta;
-                        if (bestDist > cmp.MaxBboxDriftMm)
-                            cmp.MaxBboxDriftMm = bestDist;
-                        drifted.Add((bestDist, wDelta, rw.Text, rw, aw));
-                    }
-                    else if (cmp.MissingTexts.Count < 30)
-                    {
-                        cmp.MissingTexts.Add(rw.Text);
-                    }
+                    if (usedR[ri] || usedA[ai]) continue;
+                    usedR[ri] = usedA[ai] = true;
+                    WordBoxMm rw = rList[ri], aw = aList[ai];
+                    double wDelta = Math.Abs(aw.Width - rw.Width);
+                    matched++;
+                    sumDrift += dist;
+                    sumWidthDelta += wDelta;
+                    if (dist > cmp.MaxBboxDriftMm)
+                        cmp.MaxBboxDriftMm = dist;
+                    drifted.Add((dist, wDelta, rw.Text, rw, aw));
                 }
+                for (int ri = 0; ri < rList.Count; ri++)
+                    if (!usedR[ri] && cmp.MissingTexts.Count < 30)
+                        cmp.MissingTexts.Add(rList[ri].Text);
 
                 for (int i = 0; i < aList.Count; i++)
                 {

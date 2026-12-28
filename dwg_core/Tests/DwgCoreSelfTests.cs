@@ -70,6 +70,48 @@ namespace AiDwgCore.Tests
             passed.Add("w1_cad03_clip_arc_circle_and_modes");
             W2PlotTests.Run(dir, Assert);
             passed.Add("w2_plot01_settings_scale_rot_ctb_strict_folder");
+            DrawingBuilderTests.CheckScript(dir, Assert);
+            passed.Add("draw_script_arguments");
+            DrawingBuilderTests.CheckSheets(dir, Assert);
+            passed.Add("draw_sheets_and_slab");
+            DrawingBuilderTests.CheckPaperText(dir, Assert);
+            passed.Add("draw_text_height_on_paper");
+            DrawingBuilderTests.CheckTruss(dir, Assert);
+            passed.Add("draw_truss_symmetry_and_tube_mass");
+            DrawingBuilderTests.CheckTakeoffAndScore(dir, Assert);
+            passed.Add("draw_takeoff_and_score");
+            CorpusPlotTests.CheckPaper(dir, Assert);
+            passed.Add("corpus_paper_units_margins_window");
+            CorpusPlotTests.CheckExtrusionAndViews(dir, Assert);
+            passed.Add("corpus_mirrored_objects_and_3d_views");
+            CorpusPlotTests.CheckSolids(dir, Assert);
+            passed.Add("corpus_solid_edges_and_undrawn_report");
+            CorpusPlotTests.CheckText(dir, Assert);
+            passed.Add("corpus_mtext_indents_heights_fractions");
+            CorpusPlotTests.CheckLinetypeAndSvg(dir, Assert);
+            passed.Add("corpus_psltscale_svg_rotation");
+            CorpusPlotTests.CheckHatchPatterns(dir, Assert);
+            passed.Add("corpus_hatch_patterns");
+            CorpusPlotTests.CheckWidePolylines(dir, Assert);
+            passed.Add("corpus_wide_polylines");
+            CorpusPlotTests.CheckMultiLeaderLanding(dir, Assert);
+            passed.Add("corpus_multileader_landing");
+            CorpusPlotTests.CheckByBlockInDimension(dir, Assert);
+            passed.Add("corpus_byblock_in_dimension");
+            CorpusPlotTests.CheckMissingPaper(dir, Assert);
+            passed.Add("corpus_missing_paper");
+            CorpusPlotTests.CheckRenamedModelSpace(dir, Assert);
+            passed.Add("corpus_dxf_model_space");
+            CorpusPlotTests.CheckPictureBounds(dir, Assert);
+            passed.Add("corpus_picture_bounds");
+            CorpusPlotTests.CheckPdfComparer(dir, Assert);
+            passed.Add("corpus_pdf_comparer");
+            CorpusPlotTests.CheckAttributesAndLayouts(dir, Assert);
+            passed.Add("corpus_hidden_attributes_empty_layouts");
+            CorpusPlotTests.CheckCurveAccuracy(dir, Assert);
+            passed.Add("corpus_curve_accuracy");
+            CorpusPlotTests.CheckCurveMeasures(dir, Assert);
+            passed.Add("corpus_curve_measures");
             CurveEditingTests.CheckTrimAndExtend(Assert);
             passed.Add("cad07_trim_extend_analytic");
             CurveEditingTests.CheckFilletAndChamfer(Assert);
@@ -90,6 +132,10 @@ namespace AiDwgCore.Tests
             passed.Add("cad12_layout_density_orientations_and_overlaps");
             RenderParityTests.CheckPngSvgPdfParity(dir, Assert);
             passed.Add("cad13_render_parity_png_svg_pdf");
+            FeederCalculatorTests.CheckCableMarks(Assert);
+            FeederCalculatorTests.CheckFeederRows(Assert);
+            FeederCalculatorTests.CheckFeederTableDrawing(dir, Assert);
+            passed.Add("eom_feeder_table_calculation");
             Cad14BoqLoopTests.CheckBoqCritiqueLoop(dir, Assert);
             passed.Add("cad14_boq_generation_and_critique_loop");
             Cad3DBoundaryTests.CheckBoundaryMatrix(dir, Assert);
@@ -1906,8 +1952,8 @@ namespace AiDwgCore.Tests
                     .Select(m => DwgHelpers.GetMTextPlain(m)).ToList();
                 Assert(axoTblTexts.Any(t => t.Contains("Трубопровод водопровода")), "M18 axo spec should say 'Трубопровод водопровода'");
                 Assert(!axoTblTexts.Any(t => t.Contains("воздуховод")), "M18 axo VK spec should NOT say 'воздуховод'");
-                // Two 1.0m horizontal floor branches * 1.05 = 2.1m (NOT 10+m diagonals from basement z=0!)
-                Assert(axoTblTexts.Any(t => t == "2,1" || t == "2,2"), $"M18 axo riser floor tap length expected ~2,1 m, got: {string.Join("|", axoTblTexts)}");
+                // Two 1.0m horizontal floor branches = 2.0m, no hidden reserve (NOT 10+m diagonals from basement z=0!)
+                Assert(axoTblTexts.Any(t => t == "2,0"), $"M18 axo riser floor tap length expected 2,0 m, got: {string.Join("|", axoTblTexts)}");
 
                 // 17.3: KJ Reinforcement name inheritance + synchronized cut length L=5930 + true 6000mm span
                 string llmKjDwg = Path.Combine(dir, "m18_llm_kj.dwg");
@@ -4039,7 +4085,11 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                 var pGost = AiDwgCore.Core.EngineeringCalcProfile.Resolve(null);
                 var pPue = AiDwgCore.Core.EngineeringCalcProfile.Resolve("pue_legacy_380");
                 var pNec = AiDwgCore.Core.EngineeringCalcProfile.Resolve("nec_us_480");
-                Assert(pGost.Id == "gost_32144_2013" && Math.Abs(pGost.ThreePhaseVoltageV - 400.0) < 1e-6 && Math.Abs(pGost.SinglePhaseVoltageV - 230.0) < 1e-6,
+                var pQuality = AiDwgCore.Core.EngineeringCalcProfile.Resolve("gost_32144_2013");
+                // ГОСТ 32144-2013, п. 4.2.2: 220/380 В; 230/400 В задаёт ГОСТ 29322-2014.
+                Assert(Math.Abs(pQuality.ThreePhaseVoltageV - 380.0) < 1e-6 && Math.Abs(pQuality.SinglePhaseVoltageV - 220.0) < 1e-6,
+                    $"ENG05 GOST 32144 profile mismatch: {pQuality.ThreePhaseVoltageV}/{pQuality.SinglePhaseVoltageV}");
+                Assert(pGost.Id == "gost_29322_2014" && Math.Abs(pGost.ThreePhaseVoltageV - 400.0) < 1e-6 && Math.Abs(pGost.SinglePhaseVoltageV - 230.0) < 1e-6,
                     $"ENG05 GOST profile mismatch: {pGost.ThreePhaseVoltageV}/{pGost.SinglePhaseVoltageV}");
                 Assert(pPue.Id == "pue_legacy_380" && Math.Abs(pPue.ThreePhaseVoltageV - 380.0) < 1e-6 && Math.Abs(pPue.SinglePhaseVoltageV - 220.0) < 1e-6,
                     $"ENG05 PUE profile mismatch: {pPue.ThreePhaseVoltageV}/{pPue.SinglePhaseVoltageV}");
@@ -4075,7 +4125,7 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                     ["power_kw"] = 15.0,
                     ["reserve_factor"] = 1.0,
                     ["conductor"] = "Cu",
-                    ["calc_profile"] = "gost_32144_2013"
+                    ["calc_profile"] = "gost_29322_2014"
                 });
                 var mepPue = AiDwgCore.Spatial.MepNetworkAnalyzer.AnalyzeMepNetwork(new JObject
                 {
@@ -4089,7 +4139,7 @@ cad.log(arr.map(x => x.n).join(',') + '|' + f.n + '|' + fi + '|' + hasBig + '|' 
                 });
                 Assert(mepGost.Value<int>("branches_count") == 1 && mepPue.Value<int>("branches_count") == 1,
                     $"ENG05 expected 1 branch: gost={mepGost}, pue={mepPue}");
-                Assert(mepGost.Value<string>("calc_profile") == "gost_32144_2013" && Math.Abs(mepGost.Value<double>("voltage_v") - 400.0) < 1e-6,
+                Assert(mepGost.Value<string>("calc_profile") == "gost_29322_2014" && Math.Abs(mepGost.Value<double>("voltage_v") - 400.0) < 1e-6,
                     $"ENG05 GOST MepNetworkAnalyzer mismatch: {mepGost}");
                 Assert(mepPue.Value<string>("calc_profile") == "pue_legacy_380" && Math.Abs(mepPue.Value<double>("voltage_v") - 380.0) < 1e-6,
                     $"ENG05 PUE MepNetworkAnalyzer mismatch: {mepPue}");
@@ -5333,16 +5383,16 @@ cad.dim(1500, 3500, 5500, 3500, 150);
             }
             else if (formNum == 5)
             {
-                attrRects["ШИФР"] = new Box2D(65, 30, 185, 40);
-                attrRects["НАИМ"] = new Box2D(65, 0, 135, 30);
-                attrRects["СТАДИЯ"] = new Box2D(135, 15, 150, 22);
-                attrRects["ЛИСТ"] = new Box2D(150, 15, 165, 22);
-                attrRects["ЛИСТОВ"] = new Box2D(165, 15, 185, 22);
+                attrRects["ШИФР"] = new Box2D(65, 25, 185, 40); // GOST R 21.101 form 5: rows 15, 5, 5, 15
+                attrRects["НАИМ"] = new Box2D(65, 0, 135, 25);
+                attrRects["СТАДИЯ"] = new Box2D(135, 15, 150, 20);
+                attrRects["ЛИСТ"] = new Box2D(150, 15, 165, 20);
+                attrRects["ЛИСТОВ"] = new Box2D(165, 15, 185, 20);
                 attrRects["ОРГАНИЗАЦИЯ"] = new Box2D(135, 0, 185, 15);
-                attrRects["РАЗРАБ"] = new Box2D(15, 15, 40, 20);
-                attrRects["ПРОВ"] = new Box2D(15, 10, 40, 15);
-                attrRects["НКОНТР"] = new Box2D(15, 5, 40, 10);
-                attrRects["ГИП"] = new Box2D(15, 0, 40, 5);
+                attrRects["РАЗРАБ"] = new Box2D(20, 15, 40, 20);
+                attrRects["ПРОВ"] = new Box2D(20, 10, 40, 15);
+                attrRects["НКОНТР"] = new Box2D(20, 5, 40, 10);
+                attrRects["ГИП"] = new Box2D(20, 0, 40, 5);
                 attrRects["ДАТА"] = new Box2D(55, 15, 65, 20);
             }
             else
@@ -5355,10 +5405,10 @@ cad.dim(1500, 3500, 5500, 3500, 150);
                 attrRects["ЛИСТ"] = new Box2D(150, 15, 165, 25);
                 attrRects["ЛИСТОВ"] = new Box2D(165, 15, 185, 25);
                 attrRects["ОРГАНИЗАЦИЯ"] = new Box2D(135, 0, 185, 15);
-                attrRects["РАЗРАБ"] = new Box2D(15, 25, 40, 30);
-                attrRects["ПРОВ"] = new Box2D(15, 20, 40, 25);
-                attrRects["ГИП"] = new Box2D(15, 10, 40, 15);
-                attrRects["НКОНТР"] = new Box2D(15, 0, 40, 5);
+                attrRects["РАЗРАБ"] = new Box2D(20, 25, 40, 30);
+                attrRects["ПРОВ"] = new Box2D(20, 20, 40, 25);
+                attrRects["ГИП"] = new Box2D(20, 10, 40, 15);
+                attrRects["НКОНТР"] = new Box2D(20, 0, 40, 5);
                 attrRects["ДАТА"] = new Box2D(55, 25, 65, 30);
             }
 
@@ -9375,7 +9425,9 @@ cad.dim(1500, 3500, 5500, 3500, 150);
 
                 // Extensionless lookup ("h01extless" without ".shx")
                 string prevShx = Environment.GetEnvironmentVariable("AICORE_SHX_DIRS");
-                Environment.SetEnvironmentVariable("AICORE_SHX_DIRS", hDir);
+                // Several folders with full names: a drive letter must not split a name in two.
+                Environment.SetEnvironmentVariable("AICORE_SHX_DIRS",
+                    Path.Combine(Path.GetFullPath(hDir), "no-such-folder") + ";" + Path.GetFullPath(hDir));
                 try
                 {
                     var font = ShxFont.TryResolve("h01extless");

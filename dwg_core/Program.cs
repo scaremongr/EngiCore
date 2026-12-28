@@ -143,6 +143,13 @@ namespace AiDwgCore
                 else if (args[i] == "--res" && i + 1 < args.Length) resPath = args[++i];
             }
 
+            EngineGuard.WatchMemory(message =>
+            {
+                string error = new JObject { ["ok"] = false, ["error"] = message }.ToString(Formatting.None);
+                if (string.IsNullOrWhiteSpace(resPath)) Console.WriteLine(error);
+                else File.WriteAllText(resPath, error, new UTF8Encoding(false));
+            });
+
             JObject response;
             try
             {
@@ -168,7 +175,7 @@ namespace AiDwgCore
                 response = new JObject
                 {
                     ["ok"] = false,
-                    ["error"] = ex.Message
+                    ["error"] = EngineGuard.UserMessage(ex)
                 };
             }
 
@@ -343,6 +350,9 @@ namespace AiDwgCore
 
                     foreach (var st in steps.OfType<JObject>())
                     {
+                        // A step has no wider access than the batch.
+                        foreach (var key in new[] { "_allowed_read_roots", "_allowed_write_roots", "_workspace_output_root", "_block_network_paths" })
+                            if (req[key] != null) st[key] = req[key].DeepClone();
                         try
                         {
                             var r = DispatchSingleOrBatch(st, cache);
@@ -350,7 +360,7 @@ namespace AiDwgCore
                         }
                         catch (Exception ex)
                         {
-                            stepResults.Add(new JObject { ["ok"] = false, ["op"] = st.Value<string>("op"), ["error"] = ex.Message });
+                            stepResults.Add(new JObject { ["ok"] = false, ["op"] = st.Value<string>("op"), ["error"] = EngineGuard.UserMessage(ex) });
                             if (stopOnError) break;
                         }
                     }

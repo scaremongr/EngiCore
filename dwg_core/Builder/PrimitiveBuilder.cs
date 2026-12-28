@@ -20,7 +20,27 @@ namespace AiDwgCore.Builder
     /// </summary>
     internal static class PrimitiveBuilder
     {
-        public static XY ParseXY(JToken tok, XY fallback = default)
+        /// <summary>A required point: (0, 0) with a note when it is missing or unreadable.</summary>
+        public static XY ParseXY(JToken tok)
+        {
+            var p = ParseXYZ(tok);
+            return new XY(p.X, p.Y);
+        }
+
+        public static XY ParseXY(JToken tok, XY fallback)
+        {
+            var p = ParseXYZ(tok, new XYZ(fallback.X, fallback.Y, 0));
+            return new XY(p.X, p.Y);
+        }
+
+        public static XYZ ParseXYZ(JToken tok)
+        {
+            if (tok == null || tok.Type == JTokenType.Null)
+                BuildNotes.Missing("не задана точка");
+            return ParseXYZ(tok, default);
+        }
+
+        public static XYZ ParseXYZ(JToken tok, XYZ fallback)
         {
             if (tok == null || tok.Type == JTokenType.Null)
                 return fallback;
@@ -28,56 +48,39 @@ namespace AiDwgCore.Builder
             var resolver = CoordinateAnchorResolver.Current;
             if (resolver != null && CoordinateAnchorResolver.TokenContainsSymbolicAnchor(tok))
             {
-                XYZ resolved;
-                string err;
-                if (resolver.TryResolvePoint(tok, out resolved, out err))
-                    return new XY(resolved.X, resolved.Y);
+                if (resolver.TryResolvePoint(tok, out XYZ resolved, out _))
+                    return resolved;
+                BuildNotes.Missing($"привязка «{tok}» не найдена");
                 return fallback;
             }
 
             if (tok is JArray arr && arr.Count >= 2)
-                return new XY(ToDouble(arr[0]), ToDouble(arr[1]));
+                return new XYZ(ToDouble(arr[0]), ToDouble(arr[1]), arr.Count >= 3 ? ToDouble(arr[2]) : 0.0);
 
             if (tok is JObject obj)
             {
-                double x = ToDouble(obj["x"] ?? obj["X"]);
-                double y = ToDouble(obj["y"] ?? obj["Y"]);
-                return new XY(x, y);
+                var x = obj["x"] ?? obj["X"];
+                var y = obj["y"] ?? obj["Y"];
+                if (x == null || y == null) BuildNotes.Missing("у точки нет x или y");
+                return new XYZ(ToDouble(x), ToDouble(y), ToDouble(obj["z"] ?? obj["Z"]));
             }
 
+            BuildNotes.Unreadable(tok.ToString());
             return fallback;
         }
 
-        public static XYZ ParseXYZ(JToken tok, XYZ fallback = default)
+        /// <summary>The point of an object given as one field or as x, y of the object itself.</summary>
+        private static XYZ PointOf(JObject spec, JToken tok)
         {
-            if (tok == null || tok.Type == JTokenType.Null)
-                return fallback;
+            if (tok == null && (spec["x"] != null || spec["y"] != null))
+                tok = new JObject { ["x"] = spec["x"], ["y"] = spec["y"], ["z"] = spec["z"] };
+            return ParseXYZ(tok);
+        }
 
-            var resolver = CoordinateAnchorResolver.Current;
-            if (resolver != null && CoordinateAnchorResolver.TokenContainsSymbolicAnchor(tok))
-            {
-                XYZ resolved;
-                string err;
-                if (resolver.TryResolvePoint(tok, out resolved, out err))
-                    return resolved;
-                return fallback;
-            }
-
-            if (tok is JArray arr && arr.Count >= 2)
-            {
-                double z = arr.Count >= 3 ? ToDouble(arr[2]) : 0.0;
-                return new XYZ(ToDouble(arr[0]), ToDouble(arr[1]), z);
-            }
-
-            if (tok is JObject obj)
-            {
-                double x = ToDouble(obj["x"] ?? obj["X"]);
-                double y = ToDouble(obj["y"] ?? obj["Y"]);
-                double z = ToDouble(obj["z"] ?? obj["Z"]);
-                return new XYZ(x, y, z);
-            }
-
-            return fallback;
+        private static double Required(JToken tok, string name)
+        {
+            if (tok == null || tok.Type == JTokenType.Null) BuildNotes.Missing($"не задано поле {name}");
+            return ToDouble(tok);
         }
 
         public static List<XY> ParsePointList(JToken tok)
@@ -108,10 +111,14 @@ namespace AiDwgCore.Builder
                         return resolved;
                     resolver.RecordUnresolved(raw, err);
                 }
+                BuildNotes.Missing($"привязка «{raw}» не найдена");
                 return fallback;
             }
             string s = raw.Replace(',', '.');
-            return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v : fallback;
+            if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && !double.IsNaN(v) && !double.IsInfinity(v))
+                return v;
+            if (raw.Length > 0) BuildNotes.Unreadable(raw);
+            return fallback;
         }
 
         public static void ApplyCommonTraits(CadDocument doc, Entity ent, JObject spec, string defaultLayerName = "0")
@@ -204,9 +211,49 @@ namespace AiDwgCore.Builder
             List<string> warnings = null,
             DrawingStandardProfile profile = null)
         {
-            var created = new List<Entity>();
-            if (doc == null || targetBlock == null || spec == null) return created;
+            if (doc == null || targetBlock == null || spec == null) return new List<Entity>();
 
+            string kind = (spec.Value<string>("type") ?? "").Trim();
+            int notesBefore = warnings?.Count ?? 0;
+            List<Entity> created;
+            List<string> bad;
+            using (BuildNotes.CollectBadInput(out bad))
+                created = BuildPrimitive(doc, targetBlock, spec, modelScale, warnings, profile);
+
+            string problem = null;
+            if (bad.Count > 0)
+            {
+                // Drawing with zeros instead of the missing numbers would be a wrong drawing.
+                foreach (var e in created)
+                {
+                    targetBlock.Entities.Remove(e);
+                    if (e is Dimension d && d.Block != null) doc.BlockRecords.Remove(d.Block.Name);
+                }
+                created = new List<Entity>();
+                problem = string.Join("; ", bad);
+            }
+            else if (created.Count == 0 && kind.ToLowerInvariant() != "block_def" && (warnings == null || warnings.Count == notesBefore))
+            {
+                problem = "не хватает данных или размер равен нулю";
+            }
+            if (problem != null)
+            {
+                string note = $"{kind}: объект не построен, {problem}. Получены поля: {string.Join(", ", spec.Properties().Select(p => p.Name))}.";
+                if (warnings != null) warnings.Add(note);
+                else BuildNotes.Warn(note);
+            }
+            return created;
+        }
+
+        private static List<Entity> BuildPrimitive(
+            CadDocument doc,
+            BlockRecord targetBlock,
+            JObject spec,
+            double modelScale,
+            List<string> warnings,
+            DrawingStandardProfile profile)
+        {
+            var created = new List<Entity>();
             DrawingStandardProfile effProfile = spec["standard_profile"] != null
                 ? DrawingStandardProfile.ResolveFromToken(spec["standard_profile"])
                 : profile;
@@ -218,9 +265,14 @@ namespace AiDwgCore.Builder
             if (rawScaleTok != null && rawScaleTok.Type != JTokenType.Array && rawScaleTok.Type != JTokenType.Object &&
                 rawScaleTok.Type != JTokenType.Null)
             {
-                rawScaleScalar = ToDouble(rawScaleTok, modelScale);
+                rawScaleScalar = GostStandards.ParseScaleDenominator(rawScaleTok, 0.0);
+                if (rawScaleScalar <= 0.0) { BuildNotes.Unreadable(rawScaleTok.ToString()); rawScaleScalar = modelScale; }
             }
-            double effScale = isPaper ? 1.0 : Math.Max(0.1, rawScaleScalar);
+            // textScale is the denominator of the scale, effScale the size of 1 mm of paper in drawing units.
+            double mmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
+            double textScale = isPaper ? 1.0 : Math.Max(0.1, rawScaleScalar);
+            double dimScale = isPaper ? mmPerUnit : textScale;
+            double effScale = isPaper ? 1.0 : textScale / mmPerUnit;
 
             void Emit(Entity e, string defaultLayer = "0")
             {
@@ -246,15 +298,15 @@ namespace AiDwgCore.Builder
                     }
                     else if (spec["x1"] != null && spec["x2"] != null)
                     {
-                        p1 = new XYZ(ToDouble(spec["x1"]), ToDouble(spec["y1"]), 0);
-                        p2 = new XYZ(ToDouble(spec["x2"]), ToDouble(spec["y2"]), 0);
+                        p1 = new XYZ(ToDouble(spec["x1"]), Required(spec["y1"], "y1"), 0);
+                        p2 = new XYZ(ToDouble(spec["x2"]), Required(spec["y2"], "y2"), 0);
                     }
                     else
                     {
                         p1 = ParseXYZ(spec["start"] ?? spec["p1"] ?? spec["from"]);
                         p2 = ParseXYZ(spec["end"] ?? spec["p2"] ?? spec["to"]);
                     }
-                    if (Math.Abs(p2.X - p1.X) < 1e-6 && Math.Abs(p2.Y - p1.Y) < 1e-6)
+                    if (Math.Abs(p2.X - p1.X) < 1e-6 && Math.Abs(p2.Y - p1.Y) < 1e-6 && Math.Abs(p2.Z - p1.Z) < 1e-6)
                         warnings?.Add("line пропущена (нулевая длина): укажите p1/p2 или from/to с разными координатами.");
                     else
                         Emit(new Line(p1, p2));
@@ -318,14 +370,9 @@ namespace AiDwgCore.Builder
 
                     if (!parsed)
                     {
-                        double x = ToDouble(spec["x"]);
-                        double y = ToDouble(spec["y"]);
                         var origTok = spec["origin"] ?? spec["pos"] ?? spec["position"] ?? spec["point"] ?? spec["min"] ?? spec["p1"] ?? spec["from"];
-                        if (origTok != null)
-                        {
-                            var o = ParseXY(origTok);
-                            x = o.X; y = o.Y;
-                        }
+                        var o = PointOf(spec, origTok);
+                        double x = o.X, y = o.Y;
                         double w = ToDouble(spec["width"] ?? spec["w"]);
                         double h = ToDouble(spec["height"] ?? spec["h"]);
                         if (spec["size"] is JArray szArr && szArr.Count >= 2)
@@ -350,10 +397,28 @@ namespace AiDwgCore.Builder
                         IsClosed = true,
                         ConstantWidth = ToDouble(spec["line_width"] ?? spec["constant_width"], 0.0)
                     };
-                    pl.Vertices.Add(new LwPolyline.Vertex(new XY(minX, minY)));
-                    pl.Vertices.Add(new LwPolyline.Vertex(new XY(maxX, minY)));
-                    pl.Vertices.Add(new LwPolyline.Vertex(new XY(maxX, maxY)));
-                    pl.Vertices.Add(new LwPolyline.Vertex(new XY(minX, maxY)));
+                    double cr = ToDouble(spec["fillet"] ?? spec["corner_radius"] ?? spec["radius"], 0.0);
+                    double side = Math.Min(maxX - minX, maxY - minY);
+                    if (cr < 0 || cr > side * 0.5 + 1e-9)
+                    {
+                        warnings?.Add($"rect: радиус скругления {cr:0.###} не помещается в прямоугольник, наибольший {side * 0.5:0.###}. Объект не построен.");
+                        break;
+                    }
+                    double ang = GeometryMath2D.DegToRad(ToDouble(spec["rotation_deg"] ?? spec["angle_deg"] ?? spec["rotation"], 0.0));
+                    double ca = Math.Cos(ang), sa = Math.Sin(ang);
+                    void Corner(double x, double y, double inX, double inY, double outX, double outY)
+                    {
+                        // Rotation is about the first corner, as in the RECTANGLE command.
+                        void Add(double vx, double vy, double bulge) => pl.Vertices.Add(new LwPolyline.Vertex(new XY(
+                            minX + (vx - minX) * ca - (vy - minY) * sa, minY + (vx - minX) * sa + (vy - minY) * ca)) { Bulge = bulge });
+                        if (cr < 1e-9) { Add(x, y, 0); return; }
+                        Add(x - inX * cr, y - inY * cr, Math.Tan(Math.PI / 8));
+                        Add(x + outX * cr, y + outY * cr, 0);
+                    }
+                    Corner(minX, minY, 0, -1, 1, 0);
+                    Corner(maxX, minY, 1, 0, 0, 1);
+                    Corner(maxX, maxY, 0, 1, -1, 0);
+                    Corner(minX, maxY, -1, 0, 0, -1);
                     Emit(pl);
 
                     string hatchMat = spec.Value<string>("hatch");
@@ -367,12 +432,10 @@ namespace AiDwgCore.Builder
 
                 case "circle":
                 {
-                    var c = (spec["center"] ?? spec["pos"] ?? spec["point"]) != null
-                        ? ParseXYZ(spec["center"] ?? spec["pos"] ?? spec["point"])
-                        : new XYZ(ToDouble(spec["x"]), ToDouble(spec["y"]), 0);
+                    var c = PointOf(spec, spec["center"] ?? spec["pos"] ?? spec["point"]);
                     double r = spec["diameter"] != null
                         ? ToDouble(spec["diameter"]) * 0.5
-                        : ToDouble(spec["radius"] ?? spec["r"], 5.0 * effScale);
+                        : Required(spec["radius"] ?? spec["r"], "radius");
                     if (r > 1e-6)
                     {
                         var cir = new Circle { Center = c, Radius = r };
@@ -380,8 +443,7 @@ namespace AiDwgCore.Builder
                         string hatchMat = spec.Value<string>("hatch");
                         if (!string.IsNullOrWhiteSpace(hatchMat))
                         {
-                            var ring = GeometryMath2D.SampleArc(new XY(c.X, c.Y), r, 0, 2.0 * Math.PI, true, 36);
-                            var h = BuildHatchFromRings(ring, null, hatchMat, spec.Value<double?>("hatch_scale") ?? effScale);
+                            var h = BuildHatchFromRings(CircleRing(c.X, c.Y, r), null, hatchMat, spec.Value<double?>("hatch_scale") ?? effScale);
                             if (h != null) Emit(h, "АР_Штриховка");
                         }
                     }
@@ -394,8 +456,8 @@ namespace AiDwgCore.Builder
 
                 case "arc":
                 {
-                    var c = ParseXYZ(spec["center"] ?? spec["pos"]);
-                    double r = ToDouble(spec["radius"] ?? spec["r"], 10.0);
+                    var c = PointOf(spec, spec["center"] ?? spec["pos"]);
+                    double r = Required(spec["radius"] ?? spec["r"], "radius");
                     double a0 = GeometryMath2D.DegToRad(ToDouble(spec["start_angle_deg"] ?? spec["start_angle"], 0.0));
                     double a1 = GeometryMath2D.DegToRad(ToDouble(spec["end_angle_deg"] ?? spec["end_angle"], 90.0));
                     if (r > 1e-6)
@@ -405,37 +467,41 @@ namespace AiDwgCore.Builder
 
                 case "ellipse":
                 {
-                    var c = ParseXYZ(spec["center"] ?? spec["pos"]);
+                    var c = PointOf(spec, spec["center"] ?? spec["pos"]);
                     XYZ majorEnd;
                     double ratio;
+                    double shift = 0;
                     if (spec["major_axis"] != null)
                     {
                         majorEnd = ParseXYZ(spec["major_axis"]);
-                        ratio = Math.Max(0.01, Math.Min(1.0, ToDouble(spec["radius_ratio"] ?? spec["ratio"], 0.5)));
+                        ratio = Math.Max(1e-6, Math.Min(1.0, ToDouble(spec["radius_ratio"] ?? spec["ratio"], 0.5)));
                     }
                     else
                     {
-                        double rx = Math.Max(1e-3, ToDouble(spec["rx"] ?? spec["major_radius"], 20.0));
-                        double ry = Math.Max(1e-3, ToDouble(spec["ry"] ?? spec["minor_radius"], 10.0));
+                        double rx = Required(spec["rx"] ?? spec["major_radius"], "rx");
+                        double ry = Required(spec["ry"] ?? spec["minor_radius"], "ry");
+                        if (rx <= 0 || ry <= 0) { warnings?.Add("ellipse не построен: rx и ry должны быть больше нуля."); break; }
                         double rot = GeometryMath2D.DegToRad(ToDouble(spec["rotation_deg"] ?? spec["angle_deg"], 0.0));
                         if (ry > rx)
                         {
                             double tmp = rx; rx = ry; ry = tmp;
                             rot += Math.PI * 0.5;
+                            shift = -Math.PI * 0.5; // the angles are counted from the side of rx
                         }
                         majorEnd = new XYZ(rx * Math.Cos(rot), rx * Math.Sin(rot), 0);
-                        ratio = Math.Max(0.01, Math.Min(1.0, ry / rx));
+                        ratio = Math.Min(1.0, ry / rx);
                     }
 
                     double t0 = GeometryMath2D.DegToRad(ToDouble(spec["start_angle_deg"], 0.0));
                     double t1 = GeometryMath2D.DegToRad(ToDouble(spec["end_angle_deg"], 360.0));
+                    bool full = Math.Abs(t1 - t0 - 2.0 * Math.PI) < 1e-4;
                     Emit(new Ellipse
                     {
                         Center = c,
                         MajorAxisEndPoint = majorEnd,
                         RadiusRatio = ratio,
-                        StartParameter = t0,
-                        EndParameter = Math.Abs(t1 - t0 - 2.0 * Math.PI) < 1e-4 ? 2.0 * Math.PI : t1
+                        StartParameter = full ? 0.0 : t0 + shift,
+                        EndParameter = full ? 2.0 * Math.PI : t1 + shift
                     });
                     break;
                 }
@@ -456,14 +522,14 @@ namespace AiDwgCore.Builder
 
                 case "text":
                 {
-                    var te = BuildTextEntity(doc, spec, effScale, isPaper);
+                    var te = BuildTextEntity(doc, spec, textScale, isPaper);
                     if (te != null) Emit(te, "СПДС_Текст");
                     break;
                 }
 
                 case "mtext":
                 {
-                    var mt = BuildMTextEntity(doc, spec, effScale, isPaper);
+                    var mt = BuildMTextEntity(doc, spec, textScale, isPaper);
                     if (mt != null) Emit(mt, "СПДС_Текст");
                     break;
                 }
@@ -473,7 +539,7 @@ namespace AiDwgCore.Builder
                 case "dim_linear":
                 case "dim_aligned":
                 {
-                    var dim = BuildDimension(doc, spec, effScale);
+                    var dim = BuildDimension(doc, spec, dimScale);
                     if (dim != null) Emit(dim, "СПДС_Размеры");
                     break;
                 }
@@ -481,14 +547,14 @@ namespace AiDwgCore.Builder
                 case "dim_chain":
                 case "dimension_chain":
                 {
-                    foreach (var d in BuildDimensionChain(doc, spec, effScale))
+                    foreach (var d in BuildDimensionChain(doc, spec, dimScale))
                         Emit(d, "СПДС_Размеры");
                     break;
                 }
 
                 case "dim_baseline":
                 {
-                    foreach (var d in BuildDimensionBaseline(doc, spec, effScale))
+                    foreach (var d in BuildDimensionBaseline(doc, spec, dimScale))
                         Emit(d, "СПДС_Размеры");
                     break;
                 }
@@ -511,7 +577,7 @@ namespace AiDwgCore.Builder
 
                 case "block_def":
                 {
-                    BuildCustomBlockDefinition(doc, spec, effScale);
+                    BuildCustomBlockDefinition(doc, spec, modelScale, warnings);
                     break;
                 }
 
@@ -740,7 +806,7 @@ namespace AiDwgCore.Builder
 
                 default:
                 {
-                    if (!ProceduralGeometry.TryBuildProceduralEntity(doc, targetBlock, spec, type, effScale, warnings, created))
+                    if (!ProceduralGeometry.TryBuildProceduralEntity(doc, targetBlock, spec, type, effScale, modelScale, warnings, created))
                     {
                         warnings?.Add($"Неизвестный тип примитива '{type}'. Поддерживаются: line, polyline, rect, circle, arc, ellipse, spline, hatch, text, mtext, dimension, dim_chain, mleader, table, insert, revision_cloud, wipeout, offset_polyline, fillet_polyline, chamfer_polyline, bezier, parabola, truss_lattice, slope_hachures, station_ticks, linear_array, grid_array, polar_array, mirror_group.");
                     }
@@ -762,6 +828,20 @@ namespace AiDwgCore.Builder
                 ConstantWidth = ToDouble(spec["width"] ?? spec["constant_width"], 0.0)
             };
 
+            // [x, y, b] is a bulge, but [x, y, z] of a 3D point has the same form. A bulge above 10 is a 337 degree arc.
+            var third = ptsArr.Select(t => t is JArray a && a.Count >= 3 ? ToDouble(a[2]) : 0.0).ToList();
+            bool sameThird = third.All(v => Math.Abs(v - third[0]) < 1e-9);
+            if (third.Any(v => Math.Abs(v) > 10) || (sameThird && third.Count >= 3 && Math.Abs(third[0]) > 1))
+            {
+                if (!sameThird)
+                {
+                    BuildNotes.Missing("точки лежат на разной высоте, плоская полилиния так не строится; дуги задавайте как {x, y, bulge}");
+                    return null;
+                }
+                pl.Elevation = third[0];
+                third = third.Select(_ => 0.0).ToList();
+            }
+
             foreach (var tok in ptsArr)
             {
                 if (tok is JObject vo)
@@ -777,7 +857,7 @@ namespace AiDwgCore.Builder
                 else if (tok is JArray va && va.Count >= 2)
                 {
                     var v = new LwPolyline.Vertex(ParseXY(new JArray(va[0], va[1])));
-                    if (va.Count >= 3) v.Bulge = ToDouble(va[2]);
+                    if (va.Count >= 3) v.Bulge = third[pl.Vertices.Count];
                     pl.Vertices.Add(v);
                 }
                 else if (tok != null && tok.Type == JTokenType.String && CoordinateAnchorResolver.IsSymbolicString(tok.Value<string>()))
@@ -800,6 +880,7 @@ namespace AiDwgCore.Builder
 
             if (fitPts.Count >= 2 && ctrlPts.Count == 0)
             {
+                if (closed && GeometryMath2D.Distance(fitPts[0], fitPts[fitPts.Count - 1]) > 1e-9) fitPts.Add(fitPts[0]);
                 foreach (var p in fitPts)
                     spl.FitPoints.Add(new XYZ(p.X, p.Y, 0));
                 try { spl.UpdateFromFitPoints(50); }
@@ -819,6 +900,13 @@ namespace AiDwgCore.Builder
                 foreach (var p in ctrlPts)
                     spl.ControlPoints.Add(new XYZ(p.X, p.Y, 0));
                 spl.Degree = Math.Min(degree, spl.ControlPoints.Count - 1);
+                if (closed && ctrlPts.Count >= 3)
+                {
+                    // Periodic: the first control points are repeated and the knots are uniform, so the ends meet smoothly.
+                    for (int i = 0; i < spl.Degree; i++) spl.ControlPoints.Add(spl.ControlPoints[i]);
+                    for (int i = 0; i <= spl.ControlPoints.Count + spl.Degree; i++) spl.Knots.Add(i);
+                    return spl;
+                }
                 PopulateClampedKnots(spl);
                 return spl;
             }
@@ -898,49 +986,36 @@ namespace AiDwgCore.Builder
 
         public static Hatch BuildHatchFromPolyline(LwPolyline pl, string materialOrPattern, double effScale)
         {
-            if (pl == null || pl.Vertices.Count < 3) return null;
+            if (pl == null || pl.Vertices.Count < (pl.Vertices.Any(v => v.Bulge != 0) ? 2 : 3)) return null;
             return BuildHatchFromRings(
-                pl.Vertices.Select(v => v.Location).ToList(),
+                pl.Vertices.Select(v => new XYZ(v.Location.X, v.Location.Y, v.Bulge)).ToList(),
                 null,
                 materialOrPattern,
                 effScale,
                 0.0);
         }
 
-        public static Hatch BuildHatchFromRings(IList<XY> outer, IList<List<XY>> holes, string materialOrPattern, double effScale, double angleDeg = 0.0)
+        /// <summary>A circle as two semicircles: x, y and bulge.</summary>
+        internal static List<XYZ> CircleRing(double cx, double cy, double r) =>
+            new List<XYZ> { new XYZ(cx + r, cy, 1.0), new XYZ(cx - r, cy, 1.0) };
+
+        public static Hatch BuildHatchFromRings(IList<XY> outer, IList<List<XY>> holes, string materialOrPattern, double effScale, double angleDeg = 0.0) =>
+            BuildHatchFromRings(
+                outer?.Select(p => new XYZ(p.X, p.Y, 0)).ToList(),
+                holes?.Where(h => h != null).Select(h => h.Select(p => new XYZ(p.X, p.Y, 0)).ToList()).ToList(),
+                materialOrPattern, effScale, angleDeg);
+
+        /// <summary>Rings of x, y and bulge, so arcs stay arcs.</summary>
+        public static Hatch BuildHatchFromRings(IList<XYZ> outer, IList<List<XYZ>> holes, string materialOrPattern, double effScale, double angleDeg = 0.0)
         {
-            if (outer == null || outer.Count < 3) return null;
+            bool Usable(IList<XYZ> ring) => ring != null && ring.Count >= (ring.Any(p => p.Z != 0) ? 2 : 3);
+            if (!Usable(outer)) return null;
             var pat = GostStandards.CreateGostHatchPattern(materialOrPattern, 2.8);
             bool isSolid = pat.Name.Equals("SOLID", StringComparison.OrdinalIgnoreCase);
             double angleRad = GeometryMath2D.DegToRad(angleDeg);
             double patScale = isSolid ? 1.0 : Math.Max(0.001, effScale);
 
-            if (!isSolid && pat.Lines != null && (Math.Abs(angleRad) > 1e-6 || Math.Abs(patScale - 1.0) > 1e-6))
-            {
-                double ca = Math.Cos(angleRad);
-                double sa = Math.Sin(angleRad);
-                foreach (var ln in pat.Lines)
-                {
-                    if (Math.Abs(angleRad) > 1e-6)
-                    {
-                        ln.Angle += angleRad;
-                        ln.BasePoint = new XY(
-                            ln.BasePoint.X * ca - ln.BasePoint.Y * sa,
-                            ln.BasePoint.X * sa + ln.BasePoint.Y * ca);
-                        ln.Offset = new XY(
-                            ln.Offset.X * ca - ln.Offset.Y * sa,
-                            ln.Offset.X * sa + ln.Offset.Y * ca);
-                    }
-                    if (!pat.Name.StartsWith("GOST_", StringComparison.OrdinalIgnoreCase) && Math.Abs(patScale - 1.0) > 1e-6)
-                    {
-                        ln.BasePoint = new XY(ln.BasePoint.X * patScale, ln.BasePoint.Y * patScale);
-                        ln.Offset = new XY(ln.Offset.X * patScale, ln.Offset.Y * patScale);
-                        for (int di = 0; di < ln.DashLengths.Count; di++)
-                            ln.DashLengths[di] *= patScale;
-                    }
-                }
-            }
-
+            // The scale and angle setters of Hatch transform the pattern lines, so they must not be transformed here too.
             var hatch = new Hatch
             {
                 IsSolid = isSolid,
@@ -954,21 +1029,19 @@ namespace AiDwgCore.Builder
             {
                 Flags = BoundaryPathFlags.External | BoundaryPathFlags.Polyline
             };
-            outerBp.Edges.Add(new Hatch.BoundaryPath.Polyline(
-                outer.Select(p => new XYZ(p.X, p.Y, 0.0)), isClosed: true));
+            outerBp.Edges.Add(new Hatch.BoundaryPath.Polyline(outer, isClosed: true));
             hatch.Paths.Add(outerBp);
 
             if (holes != null)
             {
                 foreach (var hole in holes)
                 {
-                    if (hole == null || hole.Count < 3) continue;
+                    if (!Usable(hole)) continue;
                     var holeBp = new Hatch.BoundaryPath
                     {
                         Flags = BoundaryPathFlags.Outermost | BoundaryPathFlags.Polyline
                     };
-                    holeBp.Edges.Add(new Hatch.BoundaryPath.Polyline(
-                        hole.Select(p => new XYZ(p.X, p.Y, 0.0)), isClosed: true));
+                    holeBp.Edges.Add(new Hatch.BoundaryPath.Polyline(hole, isClosed: true));
                     hatch.Paths.Add(holeBp);
                 }
             }
@@ -991,7 +1064,7 @@ namespace AiDwgCore.Builder
             if (string.IsNullOrEmpty(val)) return null;
 
             var posTok = spec["pos"] ?? spec["position"] ?? spec["point"] ?? spec["insert_point"];
-            var pos = posTok != null ? ParseXYZ(posTok) : new XYZ(ToDouble(spec["x"]), ToDouble(spec["y"]), 0);
+            var pos = PointOf(spec, posTok);
             double rotRad = GeometryMath2D.DegToRad(ToDouble(spec["rotation_deg"] ?? spec["angle_deg"], 0.0));
             double wf = ToDouble(spec["width_factor"], 0.85);
 
@@ -1020,7 +1093,7 @@ namespace AiDwgCore.Builder
             if (string.IsNullOrEmpty(val)) return null;
 
             var posTok = spec["pos"] ?? spec["position"] ?? spec["point"] ?? spec["insert_point"];
-            var pos = posTok != null ? ParseXYZ(posTok) : new XYZ(ToDouble(spec["x"]), ToDouble(spec["y"]), 0);
+            var pos = PointOf(spec, posTok);
             double width = ToDouble(spec["width"] ?? spec["rect_width"], 0.0);
             double rotRad = GeometryMath2D.DegToRad(ToDouble(spec["rotation_deg"] ?? spec["angle_deg"], 0.0));
 
@@ -1047,6 +1120,8 @@ namespace AiDwgCore.Builder
         public static Dimension BuildDimension(CadDocument doc, JObject spec, double effScale)
         {
             string kind = (spec.Value<string>("kind") ?? spec.Value<string>("dim_type") ?? "linear").Trim().ToLowerInvariant();
+            double mmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
+            double paperMm = effScale / mmPerUnit; // 1 mm of paper in drawing units
             var dimStyle = GostStandards.ResolveActiveDimStyle(doc, effScale);
             string textOv = spec.Value<string>("text_override") ?? spec.Value<string>("text");
             string prefix = spec.Value<string>("prefix") ?? "";
@@ -1060,8 +1135,7 @@ namespace AiDwgCore.Builder
             {
                 var p1 = ParseXYZ(spec["p1"] ?? spec["start"] ?? spec["from"]);
                 var p2 = ParseXYZ(spec["p2"] ?? spec["end"] ?? spec["to"]);
-                double mmPerUnit = DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0;
-                double offset = ToDouble(spec["offset"], 8.0 * effScale / mmPerUnit);
+                double offset = ToDouble(spec["offset"], 8.0 * paperMm);
                 XYZ defPt;
                 if (spec["dim_point"] != null)
                 {
@@ -1084,7 +1158,7 @@ namespace AiDwgCore.Builder
             else if (kind == "radius" || kind == "radial")
             {
                 var center = ParseXYZ(spec["center"]);
-                double r = ToDouble(spec["radius"] ?? spec["r"], 10.0);
+                double r = Required(spec["radius"] ?? spec["r"], "radius");
                 double ang = GeometryMath2D.DegToRad(ToDouble(spec["angle_deg"], 45.0));
                 XYZ chordPt = spec["chord_point"] != null
                     ? ParseXYZ(spec["chord_point"])
@@ -1094,7 +1168,7 @@ namespace AiDwgCore.Builder
                 {
                     DefinitionPoint = center,
                     AngleVertex = chordPt,
-                    LeaderLength = 5.0 * effScale,
+                    LeaderLength = 5.0 * paperMm,
                     Style = dimStyle,
                     Text = string.IsNullOrEmpty(textOv) ? "R<>" : textOv
                 };
@@ -1103,7 +1177,7 @@ namespace AiDwgCore.Builder
             else if (kind == "diameter")
             {
                 var center = ParseXYZ(spec["center"]);
-                double r = spec["diameter"] != null ? ToDouble(spec["diameter"]) * 0.5 : ToDouble(spec["radius"] ?? spec["r"], 10.0);
+                double r = spec["diameter"] != null ? ToDouble(spec["diameter"]) * 0.5 : Required(spec["radius"] ?? spec["r"], "radius");
                 double ang = GeometryMath2D.DegToRad(ToDouble(spec["angle_deg"], 45.0));
                 var p1 = new XYZ(center.X - r * Math.Cos(ang), center.Y - r * Math.Sin(ang), 0);
                 var p2 = new XYZ(center.X + r * Math.Cos(ang), center.Y + r * Math.Sin(ang), 0);
@@ -1112,7 +1186,7 @@ namespace AiDwgCore.Builder
                 {
                     DefinitionPoint = p1,
                     AngleVertex = p2,
-                    LeaderLength = 5.0 * effScale,
+                    LeaderLength = 5.0 * paperMm,
                     Style = dimStyle,
                     Text = string.IsNullOrEmpty(textOv) ? "Ø<>" : textOv
                 };
@@ -1123,10 +1197,10 @@ namespace AiDwgCore.Builder
                 var vtx = ParseXYZ(spec["vertex"] ?? spec["center"]);
                 var p1 = ParseXYZ(spec["p1"]);
                 var p2 = ParseXYZ(spec["p2"]);
-                double arcR = ToDouble(spec["arc_radius"] ?? spec["offset"], 12.0 * effScale);
+                double arcR = ToDouble(spec["arc_radius"] ?? spec["offset"], 12.0 * paperMm);
                 double a1 = Math.Atan2(p1.Y - vtx.Y, p1.X - vtx.X);
                 double a2 = Math.Atan2(p2.Y - vtx.Y, p2.X - vtx.X);
-                double midA = (a1 + a2) * 0.5;
+                double midA = a1 + Math.IEEERemainder(a2 - a1, 2.0 * Math.PI) * 0.5; // the angle below 180 degrees
 
                 dim = new DimensionAngular3Pt
                 {
@@ -1140,7 +1214,7 @@ namespace AiDwgCore.Builder
             else if (kind == "ordinate")
             {
                 var feat = ParseXYZ(spec["point"] ?? spec["feature"]);
-                var lead = ParseXYZ(spec["leader_end"] ?? spec["dim_point"], new XYZ(feat.X + 10 * effScale, feat.Y + 10 * effScale, 0));
+                var lead = ParseXYZ(spec["leader_end"] ?? spec["dim_point"], new XYZ(feat.X + 10 * paperMm, feat.Y + 10 * paperMm, 0));
                 dim = new DimensionOrdinate
                 {
                     FeatureLocation = feat,
@@ -1165,7 +1239,7 @@ namespace AiDwgCore.Builder
                     rotRad = Math.Abs(p2.X - p1.X) >= Math.Abs(p2.Y - p1.Y) ? 0.0 : Math.PI * 0.5;
                 }
 
-                double offset = ToDouble(spec["offset"], 8.0 * effScale);
+                double offset = ToDouble(spec["offset"], 8.0 * paperMm);
                 XYZ defPt;
                 if (spec["dim_point"] != null)
                 {
@@ -1247,23 +1321,14 @@ namespace AiDwgCore.Builder
                 {
                     fmt = GostStandards.FormatImperialDecimalInches(val * mmPerUnit / 25.4, 3);
                 }
-                else if (isIsoOrUniv)
-                {
-                    if (mmPerUnit >= 500.0)
-                        fmt = Math.Round(val, 3).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
-                    else if (mmPerUnit > 2.0)
-                        fmt = Math.Round(val, 2).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
-                    else
-                        fmt = Math.Round(val, 1).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
-                }
                 else
                 {
-                    if (mmPerUnit >= 500.0)
-                        fmt = Math.Round(val, 3).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
-                    else if (mmPerUnit > 2.0)
-                        fmt = Math.Round(val, 2).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
-                    else
-                        fmt = Math.Round(val, val < 10 ? 1 : 0).ToString(System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
+                    // The same digits AutoCAD shows after DIMREGEN: precision, separator and factor of the style.
+                    int digits = Math.Max(0, Math.Min(8, (int)(style?.DecimalPlaces ?? 2)));
+                    double factor = style != null && style.LinearScaleFactor > 0 ? style.LinearScaleFactor : 1.0;
+                    char sep = style != null && style.DecimalSeparator != '\0' ? style.DecimalSeparator : ',';
+                    fmt = Math.Round(val * factor, digits, MidpointRounding.AwayFromZero)
+                        .ToString("0." + new string('#', digits), CultureInfo.InvariantCulture).Replace('.', sep);
                 }
                 if (!string.IsNullOrWhiteSpace(dim.Text) && dim.Text != "<>")
                     return DwgHelpers.CleanMText(dim.Text).Replace("<>", fmt);
@@ -1467,6 +1532,75 @@ namespace AiDwgCore.Builder
                 }
             }
 
+            else if (dim is DimensionAngular3Pt || dim is DimensionAngular2Line)
+            {
+                built = DrawAngular();
+            }
+            else if (dim is DimensionOrdinate od)
+            {
+                XY feat = new XY(od.FeatureLocation.X, od.FeatureLocation.Y), lead = new XY(od.LeaderEndpoint.X, od.LeaderEndpoint.Y);
+                AddLine(feat, lead, 0.15);
+                double value = od.IsOrdinateTypeX ? feat.X - od.DefinitionPoint.X : feat.Y - od.DefinitionPoint.Y;
+                AddDimText(FormatVal(value), lead, 0.0, lead.X >= feat.X ? AttachmentPointType.MiddleLeft : AttachmentPointType.MiddleRight);
+                built = true;
+            }
+
+            bool DrawAngular()
+            {
+                XY vertex, a, b;
+                XY arcPt = new XY(dim.DefinitionPoint.X, dim.DefinitionPoint.Y);
+                if (dim is DimensionAngular3Pt a3)
+                {
+                    vertex = new XY(a3.AngleVertex.X, a3.AngleVertex.Y);
+                    a = new XY(a3.FirstPoint.X, a3.FirstPoint.Y);
+                    b = new XY(a3.SecondPoint.X, a3.SecondPoint.Y);
+                }
+                else
+                {
+                    // Lines first-second and vertex-definition point; the arc goes through DimensionArc.
+                    var a2 = (DimensionAngular2Line)dim;
+                    XY p1 = new XY(a2.FirstPoint.X, a2.FirstPoint.Y), p2 = new XY(a2.SecondPoint.X, a2.SecondPoint.Y);
+                    XY q1 = new XY(a2.AngleVertex.X, a2.AngleVertex.Y), q2 = arcPt;
+                    if (!PolygonBoolean2D.LineLineIntersection(p1, p2, q1, q2, out vertex)) return false;
+                    arcPt = new XY(a2.DimensionArc.X, a2.DimensionArc.Y);
+                    XY Side(XY s, XY e)
+                    {
+                        // Of the two rays of a line take the one on the side of the arc point.
+                        XY far = GeometryMath2D.Distance(s, vertex) > GeometryMath2D.Distance(e, vertex) ? s : e;
+                        double dot = (far.X - vertex.X) * (arcPt.X - vertex.X) + (far.Y - vertex.Y) * (arcPt.Y - vertex.Y);
+                        return dot >= 0 ? far : new XY(2 * vertex.X - far.X, 2 * vertex.Y - far.Y);
+                    }
+                    a = Side(p1, p2);
+                    b = Side(q1, q2);
+                }
+                double r = GeometryMath2D.Distance(vertex, arcPt);
+                if (r < 1e-9 || GeometryMath2D.Distance(vertex, a) < 1e-9 || GeometryMath2D.Distance(vertex, b) < 1e-9) return false;
+                double Ang(XY p) => Math.Atan2(p.Y - vertex.Y, p.X - vertex.X);
+                double start = Ang(a), sweep = GeometryMath2D.PositiveSweep(Ang(b) - start);
+                if (GeometryMath2D.PositiveSweep(Ang(arcPt) - start) > sweep) { start = Ang(b); sweep = 2 * Math.PI - sweep; }
+                XY On(double ang, double rad) => new XY(vertex.X + rad * Math.Cos(ang), vertex.Y + rad * Math.Sin(ang));
+
+                blk.Entities.Add(new Arc
+                {
+                    Center = new XYZ(vertex.X, vertex.Y, 0), Radius = r, StartAngle = start, EndAngle = start + sweep,
+                    Layer = lyrZero, Color = ACadSharp.Color.ByBlock, LineWeight = GostStandards.MillimetersToLineWeight(0.18)
+                });
+                foreach (var end in new[] { (start, a, 1.0), (start + sweep, b, -1.0) })
+                {
+                    AddLine(On(end.Item1, Math.Min(r, GeometryMath2D.Distance(vertex, end.Item2))), On(end.Item1, r + extExe), 0.15);
+                    AddArrow(On(end.Item1, r), On(end.Item1 + end.Item3 * Math.Min(sweep * 0.5, tickSz / r), r), tickSz * 1.4);
+                }
+                double mid = start + sweep * 0.5;
+                int digits = style != null && style.AngularDecimalPlaces >= 0 ? Math.Min(8, (int)style.AngularDecimalPlaces) : 0;
+                char sep = style != null && style.DecimalSeparator != '\0' ? style.DecimalSeparator : ',';
+                string value = Math.Round(sweep * 180.0 / Math.PI, digits, MidpointRounding.AwayFromZero)
+                    .ToString("0." + new string('#', digits), CultureInfo.InvariantCulture).Replace('.', sep) + "°";
+                if (!string.IsNullOrWhiteSpace(dim.Text) && dim.Text != "<>")
+                    value = DwgHelpers.CleanMText(dim.Text).Replace("<>", value);
+                AddDimText(value, On(mid, r + textH * 0.9), 0.0, AttachmentPointType.MiddleCenter);
+                return true;
+            }
+
             if (built && blk.Entities.Count > 0)
             {
                 doc.BlockRecords.Add(blk);
@@ -1477,6 +1611,7 @@ namespace AiDwgCore.Builder
         public static List<Dimension> BuildDimensionChain(CadDocument doc, JObject spec, double effScale)
         {
             var res = new List<Dimension>();
+            double paperMm = effScale / (DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0);
             var pts = ParsePointList(spec["points"]);
             if (pts.Count < 2) return res;
 
@@ -1487,9 +1622,9 @@ namespace AiDwgCore.Builder
                 angleDeg = Math.Abs(pts[pts.Count - 1].X - pts[0].X) >= Math.Abs(pts[pts.Count - 1].Y - pts[0].Y) ? 0.0 : 90.0;
 
             double rotRad = GeometryMath2D.DegToRad(angleDeg);
-            double offset = ToDouble(spec["offset"], 8.0 * effScale);
+            double offset = ToDouble(spec["offset"], 8.0 * paperMm);
             bool includeOverall = spec.Value<bool?>("include_overall") ?? (pts.Count >= 3);
-            double overallGap = ToDouble(spec["overall_gap"], 7.0 * effScale) * Math.Sign(offset == 0 ? 1 : offset);
+            double overallGap = ToDouble(spec["overall_gap"], 7.0 * paperMm) * Math.Sign(offset == 0 ? 1 : offset);
 
             double nx = -Math.Sin(rotRad);
             double ny = Math.Cos(rotRad);
@@ -1535,6 +1670,7 @@ namespace AiDwgCore.Builder
         public static List<Dimension> BuildDimensionBaseline(CadDocument doc, JObject spec, double effScale)
         {
             var res = new List<Dimension>();
+            double paperMm = effScale / (DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0);
             var pts = ParsePointList(spec["points"]);
             if (pts.Count < 2) return res;
 
@@ -1542,8 +1678,8 @@ namespace AiDwgCore.Builder
                 ? ToDouble(spec["angle_deg"])
                 : (Math.Abs(pts[pts.Count - 1].X - pts[0].X) >= Math.Abs(pts[pts.Count - 1].Y - pts[0].Y) ? 0.0 : 90.0);
             double rotRad = GeometryMath2D.DegToRad(angleDeg);
-            double baseOffset = ToDouble(spec["offset"], 8.0 * effScale);
-            double stepGap = ToDouble(spec["step_gap"], 7.0 * effScale) * Math.Sign(baseOffset == 0 ? 1 : baseOffset);
+            double baseOffset = ToDouble(spec["offset"], 8.0 * paperMm);
+            double stepGap = ToDouble(spec["step_gap"], 7.0 * paperMm) * Math.Sign(baseOffset == 0 ? 1 : baseOffset);
 
             double nx = -Math.Sin(rotRad), ny = Math.Cos(rotRad);
             var dimStyle = GostStandards.ResolveActiveDimStyle(doc, effScale);
@@ -1576,6 +1712,8 @@ namespace AiDwgCore.Builder
             string underText = spec.Value<string>("under_text") ?? spec.Value<string>("subtext") ?? "";
             double textH = spec["height"] != null ? ToDouble(spec["height"]) : 2.5 * effScale;
 
+            double underH = Math.Max(textH * 0.9, Math.Min(textH, 2.5 * effScale));
+
             var targets = new List<XY>();
             if (spec["targets"] is JArray tArr)
                 targets.AddRange(ParsePointList(tArr));
@@ -1605,7 +1743,7 @@ namespace AiDwgCore.Builder
                 }
                 return maxW;
             }
-            double widestText = Math.Max(MeasureMaxLineW(topText, textH), MeasureMaxLineW(underText, textH * 0.9));
+            double widestText = Math.Max(MeasureMaxLineW(topText, textH), MeasureMaxLineW(underText, underH));
             double shelfLen = Math.Max(10.0 * effScale, widestText + 3.0 * effScale);
             XY shelfEnd = new XY(landing.X + (goRight ? shelfLen : -shelfLen), landing.Y);
 
@@ -1624,8 +1762,7 @@ namespace AiDwgCore.Builder
                 {
                     var dot = new Circle { Center = new XYZ(tgt.X, tgt.Y, 0), Radius = 0.7 * effScale };
                     res.Add(dot);
-                    var h = BuildHatchFromRings(
-                        GeometryMath2D.SampleArc(tgt, 0.7 * effScale, 0, 2 * Math.PI, true, 16), null, "SOLID", 1.0);
+                    var h = BuildHatchFromRings(CircleRing(tgt.X, tgt.Y, 0.7 * effScale), null, "SOLID", 1.0);
                     if (h != null) res.Add(h);
                 }
                 else if (term == "tick" || term == "slash")
@@ -1674,7 +1811,7 @@ namespace AiDwgCore.Builder
                 res.Add(new MText(underText.Replace("\n", "\\P"))
                 {
                     InsertPoint = new XYZ(textLeftX, landing.Y - 0.8 * effScale, 0),
-                    Height = textH * 0.9,
+                    Height = underH,
                     AttachmentPoint = AttachmentPointType.TopLeft,
                     Style = style
                 });
@@ -1683,22 +1820,37 @@ namespace AiDwgCore.Builder
             return res;
         }
 
-        public static BlockRecord BuildCustomBlockDefinition(CadDocument doc, JObject spec, double effScale)
+        // Blocks described in the request are drawn in drawing units, symbols of the library in mm of paper.
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<BlockRecord, object> RealSizeBlocks =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<BlockRecord, object>();
+
+        public static BlockRecord BuildCustomBlockDefinition(CadDocument doc, JObject spec, double effScale, List<string> warnings = null)
         {
             string name = (spec.Value<string>("name") ?? "").Trim();
-            if (string.IsNullOrEmpty(name)) return null;
+            void Note(string text) { if (warnings != null) warnings.Add(text); else BuildNotes.Warn(text); }
+            if (string.IsNullOrEmpty(name))
+            {
+                Note("Описание блока без имени (name) пропущено.");
+                return null;
+            }
+            double paperMm = effScale / (DwgHelpers.GetUnitToMetersFromHeader(doc) * 1000.0);
 
             var existing = doc.BlockRecords.FirstOrDefault(b => b.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-            if (existing != null) return existing;
+            if (existing != null)
+            {
+                Note($"Блок «{existing.Name}» уже есть в чертеже, новое описание не применено. Для другого содержимого задайте другое имя.");
+                return existing;
+            }
 
             var blk = new BlockRecord(name);
+            RealSizeBlocks.Add(blk, null);
             if (spec["base_point"] != null && blk.BlockEntity != null)
                 blk.BlockEntity.BasePoint = ParseXYZ(spec["base_point"]);
 
             if (spec["entities"] is JArray entArr)
             {
                 foreach (var et in entArr.OfType<JObject>())
-                    BuildAndAddPrimitive(doc, blk, et, effScale);
+                    BuildAndAddPrimitive(doc, blk, et, effScale, warnings);
             }
 
             if (spec["attributes"] is JArray attrDefs)
@@ -1708,8 +1860,8 @@ namespace AiDwgCore.Builder
                 {
                     string tag = (ad.Value<string>("tag") ?? "TAG").Trim();
                     string defVal = ad.Value<string>("default") ?? ad.Value<string>("value") ?? "";
-                    var pt = ParseXYZ(ad["pos"] ?? ad["point"]);
-                    double h = ToDouble(ad["height"], 2.5);
+                    var pt = ParseXYZ(ad["pos"] ?? ad["point"], XYZ.Zero);
+                    double h = ToDouble(ad["height"], 2.5 * paperMm);
                     ParseTextAlignment(ad.Value<string>("align"), out var ha, out var va);
 
                     blk.Entities.Add(new AttributeDefinition
@@ -1751,7 +1903,7 @@ namespace AiDwgCore.Builder
             if (blk == null)
             {
                 // Soft fallback instead of aborting the entire drawing on 1 unknown symbol typo!
-                string fallbackName = "UNKNOWN_UGO_" + System.Text.RegularExpressions.Regex.Replace(blockName, @"[^A-Za-zА-Яа-я0-9_]", "_");
+                string fallbackName = GostSymbols.UnknownPrefix + System.Text.RegularExpressions.Regex.Replace(blockName, @"[^A-Za-zА-Яа-я0-9_]", "_");
                 blk = doc.BlockRecords.FirstOrDefault(b => b.Name.Equals(fallbackName, StringComparison.OrdinalIgnoreCase));
                 if (blk == null)
                 {
@@ -1781,7 +1933,8 @@ namespace AiDwgCore.Builder
                 warnings?.Add($"Неизвестный символ УГО '{blockName}' заменён заглушкой. Доступные префиксы: EOM_*, OV_*, VK_*, SS_*, AR_*, KR_*, GP_*, SPDS_*.");
             }
 
-            var pos = ParseXYZ(spec["pos"] ?? spec["position"] ?? spec["point"]);
+            var pos = PointOf(spec, spec["pos"] ?? spec["position"] ?? spec["point"] ?? spec["insert_point"]);
+            if (RealSizeBlocks.TryGetValue(blk, out _) || !GostSymbols.IsSymbolName(blk.Name)) effScale = 1.0;
             double scale = effScale;
             double sx = effScale;
             double sy = effScale;
@@ -1859,12 +2012,12 @@ namespace AiDwgCore.Builder
             }
             if (ring.Count < 3) return res;
 
-            // Ensure CCW winding so outward bulge < 0 puffs arcs outward cleanly!
+            // Counter-clockwise ring: a positive bulge is an arc to the right of the edge, that is outwards.
             if (GeometryMath2D.ComputePolygonSignedArea(ring) < 0)
                 ring.Reverse();
 
             double arcChord = spec["arc_length"] != null
-                ? Math.Max(1.0, ToDouble(spec["arc_length"]))
+                ? Math.Max(ProceduralGeometry.PolylineLength(ring, true) / 2000.0, ToDouble(spec["arc_length"]))
                 : 8.0 * effScale;
 
             var cloud = new LwPolyline
@@ -1884,7 +2037,7 @@ namespace AiDwgCore.Builder
                 {
                     double t = (double)s / steps;
                     // Vary chord slightly so revision cloud has authentic hand-clouded CAD look
-                    double bulge = (s % 2 == 0) ? -0.52 : -0.44;
+                    double bulge = (s % 2 == 0) ? 0.52 : 0.44;
                     cloud.Vertices.Add(new LwPolyline.Vertex(new XY(
                         p1.X + (p2.X - p1.X) * t,
                         p1.Y + (p2.Y - p1.Y) * t))

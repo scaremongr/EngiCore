@@ -7,7 +7,10 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QList>
+#include <QMap>
+#include <QSet>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 
 enum class AiIfcGeometryAccuracy
@@ -50,6 +53,7 @@ struct AICORE_EXPORT AiIfcGeometryOpeningCut
     AiAabb3d worldBox;
     double cutVolumeM3 = 0.0;
     QList<AiFace3d> surfaceFaces;
+    bool subtracted = false; // false: the shape of the opening or of the element could not be used
 
     QJsonObject toJson() const;
 };
@@ -69,7 +73,9 @@ struct AICORE_EXPORT AiIfcElementGeometry
     double grossVolumeM3 = 0.0;
     double openingsVolumeM3 = 0.0;
     double netVolumeM3 = 0.0;
-    QList<AiFace3d> surfaceFaces;
+    QList<AiFace3d> surfaceFaces; // body before the openings are cut
+    QList<AiFace3d> solidFaces;   // body with the openings cut out: use this for sections, clashes and quantities
+    bool hasSolid = false;        // solidFaces enclose the body (closed surface, known position)
     QList<AiIfcGeometryOpeningCut> openings;
     bool hasStyleColor = false;
     double styleR = 0.0;
@@ -89,13 +95,21 @@ struct AICORE_EXPORT AiIfcGeometryProviderReport
     int unsupportedCount = 0;
     int missingCount = 0;
     int mappedReuseCount = 0;
-    int openingsSubtractedCount = 0;
+    int openingsSubtractedCount = 0; // elements with at least one opening cut out
+    int openingsNotSubtractedCount = 0;
+    QMap<QString, int> unsupportedByClass;
+    QMap<QString, int> approximatedByClass;
+    QMap<QString, int> missingByClass;
+    QSet<QString> unsupportedNotes;
+    QSet<QString> approximatedNotes;
     QVector<AiIfcElementGeometry> geometries;
     QHash<int, int> stepIdToGeomIndex;
     QHash<QString, int> globalIdToGeomIndex;
 
     const AiIfcElementGeometry* findByStepId(int stepId) const;
     const AiIfcElementGeometry* findByGlobalId(const QString& globalId) const;
+    /// What was not read exactly, with classes and counts, in the words shown to the user.
+    QStringList warnings() const;
     QJsonObject industrialCoverageAssessment() const;
     QJsonObject toJson() const;
 };

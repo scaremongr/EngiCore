@@ -22,3 +22,5 @@ SOURCES += tst_AiProjectGraphAndCi.cpp
     LIBS += -L$$AICORE_LIB_DIR
 }
 LIBS += -lAiCore -lAiCoreUi
+
+include(AiTestIsolation.pri)

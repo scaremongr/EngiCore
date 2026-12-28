@@ -4,9 +4,11 @@
 #include "AiCore_global.h"
 #include "AiWindowsOcr.h"
 
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
+#include <QRect>
 #include <QRectF>
 #include <QSize>
 #include <QSizeF>
@@ -62,6 +64,7 @@ struct AICORE_EXPORT AiPdfPageContent
     QRectF titleBlockRect;       // Normalized bounds of the detected title block (empty when none)
     QStringList titleBlockInferredFields; // Fields found by pattern rather than by their printed label
     QString combinedText;
+    QJsonArray annotations;      // Comments of reviewers: [{type, author, text, rect}]
     QStringList limitations;
 
     QJsonObject toJson() const;
@@ -109,6 +112,7 @@ public:
     /// Windows build (delay-loaded DLL) can fail; the message names the actual host app.
     static bool ensurePdfRuntime(QString *errOut = nullptr);
 
+    /// `sidewaysOut`: 90 when most of the text reads upwards, -90 downwards, 0 otherwise.
     /// Text layer of one page as positioned cells in reading order (no rendering, no OCR).
     /// `geometry` (AiPdfVectorExtractor::readPageGeometry) is needed for pages with /Rotate or a
     /// shifted page box: some QtPdf versions report text there in unrotated user space.
@@ -117,7 +121,8 @@ public:
                                                      const QString &documentSha256 = QString(),
                                                      int rotationDegrees = 0,
                                                      bool *approximateOut = nullptr,
-                                                     const AiPdfPageGeometry *geometry = nullptr);
+                                                     const AiPdfPageGeometry *geometry = nullptr,
+                                                     int *sidewaysOut = nullptr);
 
     /// Rebuilds tables from positioned fragments: columns come from the fullest row, and a
     /// cell missing in the source stays "" in its own column.
@@ -128,6 +133,12 @@ public:
                                         const QSizeF &pagePtSize,
                                         QRectF *normRectOut = nullptr,
                                         QStringList *inferredFieldsOut = nullptr);
+
+    /// Page text with stacked fractions written as 3/4: QtPdf joins their digits into 43.
+    static QString pageText(QPdfDocument &pdf, int pageIndex0, bool *incompleteOut = nullptr);
+
+    /// True when the picture has marks longer than about 2 mm: a note, not dust on the glass.
+    static bool hasInkMarks(const QImage &onWhite, double pxPerMm);
 
     static int normalizeRotationDegrees(int deg);
     static int detectPdfPageRotation(const QByteArray &rawPdfBytes, int pageIndex0);
@@ -142,6 +153,10 @@ public:
     static QRectF renderedPixelToNormalized(const QRectF &pxRect,
                                             const QSize &renderedSizePx,
                                             int rotationDegrees);
+
+    /// Page as displayed, on white, with its annotations and form fields (QtPdf leaves both out by default).
+    /// `clip` in pixels of the full sheet returns only that part; what lies outside of the sheet is white.
+    static QImage renderPage(QPdfDocument &pdf, int pageIndex0, const QSize &sheetPx, int rotationDegrees = 0, const QRect &clip = QRect());
 
     static bool readPdf(const AiPdfReadRequest &req, AiPdfReadResult &out);
 };

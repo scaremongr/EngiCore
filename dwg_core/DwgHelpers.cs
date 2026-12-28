@@ -132,6 +132,57 @@ namespace AiDwgCore
         {
             if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
                 throw new FileNotFoundException("Файл чертежа не найден.", path);
+            string name = Path.GetFileName(path);
+            CadDocument doc;
+            try
+            {
+                doc = ReadDocument(path, warnings);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException || (ex is IOException && !(ex is EndOfStreamException)))
+            {
+                throw new IOException($"Чертёж «{name}» не открывается: нет прав или файл занят другой программой ({ex.Message}).", ex);
+            }
+            catch (Exception ex)
+            {
+                var version = Regex.Match(ex.Message, @"version not supported: (AC\d+)");
+                throw new InvalidDataException(version.Success
+                    ? $"Чертёж «{name}» не прочитан: версия {version.Groups[1].Value} не поддерживается. Пересохраните его в формате DWG 2000 или новее."
+                    : $"Чертёж «{name}» не прочитан: файл повреждён, обрезан, это не DWG/DXF или его версия не поддерживается.", ex);
+            }
+            EngineGuard.RemoveImpossibleNumbers(doc, warnings);
+            AttachLooseAttributes(doc);
+            return doc;
+        }
+
+        /// <summary>
+        /// ATTRIB records follow their INSERT. Some programs name the drawing space as their owner, and ACadSharp then
+        /// reads them as separate objects, so saving would tear the texts off the block.
+        /// </summary>
+        private static void AttachLooseAttributes(CadDocument doc)
+        {
+            foreach (var blk in doc.BlockRecords)
+            {
+                if (!blk.Entities.Any(e => e is AttributeEntity)) continue;
+                Insert host = null;
+                foreach (var ent in blk.Entities.ToList())
+                {
+                    if (ent is Insert ins) host = ins;
+                    else if (ent is AttributeEntity att && host != null)
+                    {
+                        if (host.Attributes.Any(a => a.Tag == att.Tag && a.Value == att.Value && a.InsertPoint.Equals(att.InsertPoint)))
+                            continue;
+                        blk.Entities.Remove(att);
+                        host.Attributes.Add(att);
+                    }
+                    else host = null;
+                }
+            }
+        }
+
+        private static CadDocument ReadDocument(string path, List<string> warnings)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                throw new FileNotFoundException("Файл чертежа не найден.", path);
 
             var ext = Path.GetExtension(path)?.ToLowerInvariant() ?? "";
             NotificationEventHandler onNotify = (sender, e) =>
@@ -209,6 +260,7 @@ namespace AiDwgCore
         /// </summary>
         private static CadDocument ReadDxfWithMinimalFallback(string path, NotificationEventHandler onNotify, List<string> warnings)
         {
+            EngineGuard.WarnIfDxfIsCut(path, warnings);
             byte[] asR12 = LacksClassMarkers(path) ? DeclareAsR12(path) : null;
             try
             {
@@ -227,6 +279,7 @@ namespace AiDwgCore
                     warnings?.Add("DXF has no class markers (group 100): read by the R12 rules.");
                 }
                 PatchDxfSpatialFilters(path, doc);
+                RestoreModelSpace(doc, warnings);
                 return doc;
             }
             catch (Exception ex) when (ex is KeyNotFoundException || ex is NullReferenceException || ex is InvalidOperationException)
@@ -259,6 +312,26 @@ namespace AiDwgCore
                 }
                 throw;
             }
+        }
+
+        /// <summary>
+        /// Some converters write the model space block as anonymous "*U" and keep "*MODEL_SPACE" only as its true name
+        /// in the extended data. The library then adds an empty model space and the whole drawing looks blank.
+        /// </summary>
+        private static void RestoreModelSpace(CadDocument doc, List<string> warnings)
+        {
+            var model = doc.ModelSpace;
+            var real = doc.BlockRecords.FirstOrDefault(b => b != model && b.Layout == null && b.Name.StartsWith("*U", StringComparison.OrdinalIgnoreCase) &&
+                b.ExtendedData.Any(x => x.Value.Records.OfType<ACadSharp.XData.ExtendedDataString>()
+                    .Any(r => string.Equals(r.Value, "*Model_Space", StringComparison.OrdinalIgnoreCase))));
+            if (real == null) return;
+            var moved = real.Entities.ToList();
+            foreach (var e in moved)
+            {
+                real.Entities.Remove(e);
+                model.Entities.Add(e);
+            }
+            warnings?.Add($"DXF: model space is stored under the name {real.Name}; {moved.Count} objects restored.");
         }
 
         /// <summary>
@@ -1313,37 +1386,12 @@ namespace AiDwgCore
 
         public static double ComputePolyline2DLength(Polyline2D pl)
         {
-            if (pl?.Vertices == null || pl.Vertices.Count < 2) return 0;
-            var verts = pl.Vertices.ToList();
-            double total = 0;
-            int n = verts.Count;
-            int segs = pl.IsClosed ? n : n - 1;
-            for (int i = 0; i < segs; i++)
-            {
-                var a = verts[i].Location;
-                var b = verts[(i + 1) % n].Location;
-                double dx = b.X - a.X;
-                double dy = b.Y - a.Y;
-                total += Math.Sqrt(dx * dx + dy * dy);
-            }
-            return total;
+            return pl?.Vertices == null ? 0 : CurveFlattening.PathLength(CurveFlattening.PathVertices(pl), pl.IsClosed);
         }
 
         public static double ComputePolyline2DArea(Polyline2D pl)
         {
-            if (pl?.Vertices == null || !pl.IsClosed) return 0;
-            var verts = pl.Vertices.ToList();
-            if (verts.Count < 3) return 0;
-            double x0 = verts[0].Location.X;
-            double y0 = verts[0].Location.Y;
-            double area = 0;
-            for (int i = 0; i < verts.Count; i++)
-            {
-                var a = verts[i].Location;
-                var b = verts[(i + 1) % verts.Count].Location;
-                area += ((a.X - x0) * (b.Y - y0) - (b.X - x0) * (a.Y - y0));
-            }
-            return Math.Abs(area) * 0.5;
+            return pl?.Vertices == null || !pl.IsClosed ? 0 : CurveFlattening.PathArea(CurveFlattening.PathVertices(pl), true);
         }
 
         /// <summary>

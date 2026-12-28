@@ -101,6 +101,13 @@ namespace AiDwgCore.Spatial
             var roomsJson = new JArray();
             var warnings = new List<string>();
             var unitsJson = new JArray();
+            var notCounted = new Dictionary<string, (string reason, string name, double lengthM, int objects)>(StringComparer.OrdinalIgnoreCase);
+            void NotCounted(string reason, string name, double lengthM, int objects = 1)
+            {
+                string key = reason + "|" + name;
+                notCounted.TryGetValue(key, out var was);
+                notCounted[key] = (reason, name, was.lengthM + lengthM, was.objects + objects);
+            }
             int drawingsProcessed = 0;
 
             foreach (var fPath in paths)
@@ -185,6 +192,8 @@ namespace AiDwgCore.Spatial
 
                     // 2. Build spatial items for equipment, linear traces, and hatches
                     SpatialIndexer.BuildIndex(lay, expandBlocks: false, extractSegments: true, out var items, expandXrefs: includeXrefGeometry);
+                    CollectNotCounted(lay, unitToM, NotCounted, warnings);
+                    var hatches = new List<(string layer, Box2D box, List<List<XY>> rings)>();
 
                     foreach (var it in items)
                     {
@@ -279,17 +288,17 @@ namespace AiDwgCore.Spatial
                                 }
                                 ab.RawAreaM2 += areaRaw * unitToM2;
                                 ab.RegionsCount++;
+                                hatches.Add((lyr, it.WorldBounds, hatch.Paths.Where(p => p != null)
+                                    .SelectMany(p => DwgRenderer.ExtractHatchPathRings(p, 0)).Select(r => r.Points.ToList()).ToList()));
                             }
                         }
-                        else if (it.Segments != null && it.Segments.Count > 0 &&
+                        else if ((it.Segments != null && it.Segments.Count > 0 || SpaceLength(it) > 0) &&
                                  !(it.Entity is TextEntity) && !(it.Entity is MText) &&
                                  !(it.Entity is Dimension) && !(it.Entity is MultiLeader))
                         {
-                            double len = 0.0;
-                            foreach (var seg in it.Segments)
-                                len += GeometryMath2D.Distance(seg.A, seg.B);
+                            double len = Math.Max(it.CurveLength(), SpaceLength(it));
                             double lenM = len * unitToM;
-                            if (lenM > 0.01)
+                            if (lenM > 0)
                             {
                                 if (!linearMap.TryGetValue(lyr, out var lb))
                                 {
@@ -298,10 +307,11 @@ namespace AiDwgCore.Spatial
                                     linearMap[lyr] = lb;
                                 }
                                 lb.RawLengthM += lenM;
-                                lb.SegmentsCount += it.Segments.Count;
+                                lb.SegmentsCount += Math.Max(1, it.Segments?.Count ?? 0);
                             }
                         }
                     }
+                    WarnAboutOverlaps(hatches, unitToM2, srcLabel, warnings);
                 }
             }
 
@@ -362,7 +372,7 @@ namespace AiDwgCore.Spatial
             {
                 foreach (var lb in linearMap.Values.OrderBy(l => l.Category).ThenBy(l => l.Layer))
                 {
-                    double designM = Math.Ceiling(lb.RawLengthM * lb.ReserveFactor * 10.0) / 10.0;
+                    double designM = RoundUp(lb.RawLengthM * lb.ReserveFactor);
                     linearJson.Add(new JObject
                     {
                         ["pos"] = posNum,
@@ -396,7 +406,7 @@ namespace AiDwgCore.Spatial
             {
                 foreach (var ab in areaMap.Values.OrderBy(a => a.Layer))
                 {
-                    double designM2 = Math.Ceiling(ab.RawAreaM2 * ab.ReserveFactor * 10.0) / 10.0;
+                    double designM2 = RoundUp(ab.RawAreaM2 * ab.ReserveFactor);
                     areasJson.Add(new JObject
                     {
                         ["pos"] = posNum,
@@ -424,6 +434,15 @@ namespace AiDwgCore.Spatial
                     });
                     posNum++;
                 }
+            }
+
+            foreach (var g in notCounted.Values.GroupBy(n => n.reason))
+            {
+                var all = g.OrderByDescending(n => n.lengthM).ThenByDescending(n => n.objects).ToList();
+                string list = string.Join(", ", all.Take(6).Select(n => g.Key == NestedBlock
+                    ? $"{n.name} × {n.objects}"
+                    : FormattableString.Invariant($"{n.name} ({n.lengthM:0.##} м)")));
+                warnings.Add($"Не вошло в ведомость, {ReasonText[g.Key]}: {list}{(all.Count > 6 ? $" и ещё {all.Count - 6}" : "")}.");
             }
 
             // 4. Optional native multi-sheet GOST 21.110-2013 Form 1 Specification DWG (Sheet 1 Form 5 -> Sheets 2+ Form 6)
@@ -456,8 +475,112 @@ namespace AiDwgCore.Spatial
                 ["rooms_finishing"] = roomsJson,
                 ["spec_dwg_path"] = savedSpecDwg,
                 ["spec_sheets_count"] = specSheetsCount,
+                ["not_counted"] = new JArray(notCounted.Values.Select(n => new JObject
+                {
+                    ["reason"] = n.reason,
+                    [n.reason == NestedBlock ? "block_name" : "layer"] = n.name,
+                    ["length_m"] = Math.Round(n.lengthM, 2),
+                    ["objects"] = n.objects
+                })),
+                ["warnings"] = new JArray(warnings),
                 ["parser_warnings"] = new JArray(warnings)
             };
+        }
+
+        private const string HiddenLayer = "hidden_layer", InsideBlock = "inside_block", NestedBlock = "nested_block";
+        private static readonly Dictionary<string, string> ReasonText = new Dictionary<string, string>
+        {
+            [HiddenLayer] = "слой выключен или заморожен",
+            [InsideBlock] = "линии внутри блоков",
+            [NestedBlock] = "блоки внутри других блоков (считается только внешний блок)"
+        };
+
+        /// <summary>Up to one decimal, without a step up caused by binary fractions.</summary>
+        private static double RoundUp(double v) => Math.Ceiling(v * 10.0 - 1e-6) / 10.0;
+
+        /// <summary>Length in space of a line or a 3D polyline that is not level, in drawing units; otherwise 0.</summary>
+        private static double SpaceLength(SpatialItem it)
+        {
+            double Between(XYZ a, XYZ b)
+            {
+                var p = it.WorldTransform.Apply3(a.X, a.Y, a.Z);
+                var q = it.WorldTransform.Apply3(b.X, b.Y, b.Z);
+                return Math.Sqrt((p.X - q.X) * (p.X - q.X) + (p.Y - q.Y) * (p.Y - q.Y) + (p.Z - q.Z) * (p.Z - q.Z));
+            }
+            if (it.Clip != null) return 0;
+            if (it.Entity is Line ln) return ln.StartPoint.Z == ln.EndPoint.Z ? 0 : Between(ln.StartPoint, ln.EndPoint);
+            if (!(it.Entity is Polyline3D pl)) return 0;
+            var pts = pl.Vertices.Select(v => v.Location).ToList();
+            double len = pl.IsClosed && pts.Count > 2 ? Between(pts[pts.Count - 1], pts[0]) : 0;
+            for (int i = 1; i < pts.Count; i++) len += Between(pts[i - 1], pts[i]);
+            return len;
+        }
+
+        private static bool IsAnnotation(Entity e) =>
+            e is Hatch || e is TextEntity || e is MText || e is Dimension || e is MultiLeader || e is Leader;
+
+        private static void CollectNotCounted(LayoutSlice lay, double unitToM, Action<string, string, double, int> add, List<string> warnings)
+        {
+            foreach (var ent in lay.Block.Entities)
+            {
+                var layer = ent?.Layer;
+                if (layer == null || (layer.IsOn && !layer.Flags.HasFlag(LayerFlags.Frozen)) || IsMetaLayer(layer.Name)) continue;
+                double len = 0;
+                if (!(ent is Insert) && !IsAnnotation(ent))
+                {
+                    var item = new SpatialItem { Entity = ent, WorldTransform = Xform2D.Identity, Segments = SpatialIndexer.ExtractEntitySegments(ent, Xform2D.Identity) };
+                    len = Math.Max(item.CurveLength(), SpaceLength(item));
+                }
+                add(HiddenLayer, layer.Name, len * unitToM, 1);
+            }
+            try
+            {
+                SpatialIndexer.BuildIndex(lay, expandBlocks: true, extractSegments: true, out var inner, expandXrefs: false);
+                foreach (var it in inner)
+                {
+                    // Layer 0 inside a block is the symbol itself.
+                    if (string.IsNullOrEmpty(it.InsertPath) || IsMetaLayer(it.LayerName ?? "0") || it.RootInsert == null ||
+                        IsMetaBlock(it.RootInsert.Block?.Name ?? "")) continue;
+                    if (it.Entity is Insert nested)
+                    {
+                        string name = DwgHelpers.ResolveEffectiveBlockName(nested);
+                        var grid = new InsertGrid(nested);
+                        if (!string.IsNullOrWhiteSpace(name) && !name.StartsWith("*") && !IsMetaBlock(name)) add(NestedBlock, name, 0, grid.Rows * grid.Columns);
+                        continue;
+                    }
+                    if ((it.Entity.Layer?.Name ?? "0") == "0" || IsAnnotation(it.Entity)) continue;
+                    double len = Math.Max(it.CurveLength(), SpaceLength(it));
+                    if (len > 0) add(InsideBlock, it.LayerName, len * unitToM, 1);
+                }
+            }
+            catch (InvalidOperationException ex)
+            {
+                warnings.Add("Содержимое блоков не проверено: " + ex.Message);
+            }
+        }
+
+        private static void WarnAboutOverlaps(List<(string layer, Box2D box, List<List<XY>> rings)> hatches, double unitToM2, string source, List<string> warnings)
+        {
+            const int MaxPairs = 3000;
+            int pairs = 0;
+            foreach (var g in hatches.GroupBy(h => h.layer))
+            {
+                double twice = 0;
+                var list = g.ToList();
+                for (int i = 0; i < list.Count; i++)
+                    for (int j = i + 1; j < list.Count; j++)
+                    {
+                        if (!list[i].box.Intersects(list[j].box, 0) || list[i].rings.Count == 0 || list[j].rings.Count == 0) continue;
+                        if (++pairs > MaxPairs)
+                        {
+                            warnings.Add($"{source}: перекрытие штриховок проверено не полностью, их слишком много.");
+                            return;
+                        }
+                        twice += PolygonBoolean2D.Execute(list[i].rings, list[j].rings, PolyBoolOp.Intersect).TotalArea * unitToM2;
+                    }
+                if (twice > 0.005)
+                    warnings.Add(FormattableString.Invariant($"{source}: штриховки на слое «{g.Key}» перекрываются, {twice:0.##} м² учтено дважды."));
+            }
         }
 
         private static int BuildGostSpecSheetDwg(string outPath, JObject req, JArray gostRows)
@@ -509,12 +632,11 @@ namespace AiDwgCore.Spatial
                 ));
             }
 
-            // Exact GOST 21.110-2013 Form 1 column widths summing to 395 mm (A3 420-20-5 = 395 mm!)
             var tblSpec = new JObject
             {
-                ["title"] = "Спецификация оборудования, изделий и материалов (ГОСТ 21.110-2013, Форма 1)",
+                ["title"] = "Спецификация оборудования, изделий и материалов",
                 ["headers"] = new JArray("Поз.", "Наименование и техническая характеристика", "Тип, марка", "Код продукции", "Поставщик", "Ед. изм.", "Кол.", "Масса ед., кг", "Примечание"),
-                ["col_widths"] = new JArray(20, 120, 60, 40, 45, 20, 22, 23, 45),
+                ["preset"] = "gost_21_110",
                 ["rows"] = rows,
                 ["layer"] = "СПДС_Таблицы"
             };
@@ -656,7 +778,7 @@ namespace AiDwgCore.Spatial
             }
         }
 
-        /// <summary>Net area of a hatch in drawing units: curved boundaries are sampled, islands are subtracted.</summary>
+        /// <summary>Net area of a hatch in drawing units: arcs are exact, splines within 1e-6 of their size, islands are subtracted.</summary>
         internal static double ComputeHatchArea(Hatch h)
         {
             if (h?.Paths == null || h.Paths.Count == 0) return 0.0;
@@ -664,19 +786,12 @@ namespace AiDwgCore.Spatial
             foreach (var p in h.Paths)
             {
                 if (p == null) continue;
-                var pts = DwgRenderer.ExtractHatchPathPoints(p, 96);
-                if (pts.Count >= 3)
+                foreach (var ring in DwgRenderer.ExtractHatchPathRings(p, 0))
                 {
-                    double s = 0.0;
+                    var pts = ring.Points;
                     var box = Box2D.Empty;
-                    for (int i = 0; i < pts.Count; i++)
-                    {
-                        var a = pts[i];
-                        var b = pts[(i + 1) % pts.Count];
-                        s += a.X * b.Y - b.X * a.Y;
-                        box.Include(a);
-                    }
-                    double area = Math.Abs(s) * 0.5;
+                    foreach (var q in pts) box.Include(q);
+                    double area = ring.Area;
                     if (area > 1e-6)
                         loopPolys.Add((pts, area, box));
                 }

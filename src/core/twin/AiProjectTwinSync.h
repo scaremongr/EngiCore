@@ -238,6 +238,10 @@ public:
                                        const AiBuildingIr &ir,
                                        const QString &explicitRootDir = QString());
     static QString findProjectTwinInFolder(const QString &folderPath, bool allowExampleFallback = false);
+    /// False with a reason when writing the model to filePath would destroy something else: a file that is not a model,
+    /// a model this version cannot read, a model of another project or (extracted) one that was not made by extraction.
+    static bool mayWriteTwinTo(const QString &filePath, const AiBuildingIr &ir, bool replaceExisting,
+                               QString *errOut = nullptr, bool extracted = false);
 
     static AiProjectSyncReport checkProjectSync(const AiBuildingIr &ir,
                                                 const QString &projectRootDir,

@@ -835,7 +835,14 @@ namespace AiDwgCore.Builder
                             double areaM2 = PrimitiveBuilder.ToDouble(meta["area_m2"], 0.0);
                             areaStr = areaM2.ToString("0.0", CultureInfo.InvariantCulture).Replace('.', ',');
                         }
-                        Emit(GostSymbols.CreateBlockInsert(
+                        // The room around the tag, when the scene gives it.
+                        double free = 0.0;
+                        if (an["confinement_mm"] is JArray cb && cb.Count >= 4)
+                        {
+                            pos = new XY(GostSymbols.RoomTagX(pos.X, name, PrimitiveBuilder.ToDouble(cb[0]), PrimitiveBuilder.ToDouble(cb[2]), scale), pos.Y);
+                            free = 2.0 * (Math.Min(pos.X - PrimitiveBuilder.ToDouble(cb[0]), PrimitiveBuilder.ToDouble(cb[2]) - pos.X) - scale);
+                        }
+                        Emit(GostSymbols.FitRoomName(GostSymbols.CreateBlockInsert(
                             roomTagBlk,
                             new XYZ(pos.X, pos.Y, 0),
                             anLyr,
@@ -845,7 +852,7 @@ namespace AiDwgCore.Builder
                                 ["NUM"] = num,
                                 ["NAME"] = name,
                                 ["AREA"] = areaStr
-                            }));
+                            }), free, scale));
                         continue;
                     }
 

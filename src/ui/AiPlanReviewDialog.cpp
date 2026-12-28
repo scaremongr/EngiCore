@@ -893,7 +893,39 @@ QList<AiDiffRow> AiPlanReviewDialog::buildDiffRows(const AiStagedAction &action)
         {"stage", QStringLiteral("Стадия")},
         {"contract_number", QStringLiteral("Номер договора")},
         {"recipients", QStringLiteral("Получатели")},
-        {"text", QStringLiteral("Текст сообщения")}
+        {"text", QStringLiteral("Текст сообщения")},
+        {"output_path", QStringLiteral("Файл результата")},
+        {"target_path", QStringLiteral("Файл результата")},
+        {"output_dir", QStringLiteral("Папка результата")},
+        {"folder_path", QStringLiteral("Папка")},
+        {"project_root", QStringLiteral("Папка проекта")},
+        {"template_path", QStringLiteral("Шаблон")},
+        {"headers", QStringLiteral("Заголовки столбцов")},
+        {"rows", QStringLiteral("Строки таблицы")},
+        {"sheet", QStringLiteral("Лист")},
+        {"sheet_name", QStringLiteral("Имя листа")},
+        {"sheet_format", QStringLiteral("Формат листа")},
+        {"items", QStringLiteral("Позиции")},
+        {"blocks", QStringLiteral("Содержание документа")},
+        {"replacements", QStringLiteral("Замены текста")},
+        {"layers", QStringLiteral("Слои")},
+        {"layout", QStringLiteral("Лист чертежа")},
+        {"scale", QStringLiteral("Масштаб")},
+        {"units", QStringLiteral("Единицы")},
+        {"mode", QStringLiteral("Режим")},
+        {"action", QStringLiteral("Действие")},
+        {"name", QStringLiteral("Наименование")},
+        {"code", QStringLiteral("Шифр")},
+        {"section", QStringLiteral("Раздел")},
+        {"organization", QStringLiteral("Организация")},
+        {"project_name", QStringLiteral("Проект")},
+        {"object_name", QStringLiteral("Объект")},
+        {"cipher", QStringLiteral("Шифр")},
+        {"author", QStringLiteral("Разработал")},
+        {"plot_id", QStringLiteral("ID чертежа")},
+        {"version_comment", QStringLiteral("Комментарий к версии")},
+        {"also_export_pdf", QStringLiteral("Выпустить также PDF")},
+        {"overwrite", QStringLiteral("Перезаписать файл")}
     };
 
     for (auto it = a.constBegin(); it != a.constEnd(); ++it) {
@@ -1144,6 +1176,25 @@ QImage computeVisualDiffOverlay(const QImage &beforeRaw, const QImage &afterRaw,
     return out;
 }
 
+QString effectsText(AiToolEffects fx)
+{
+    static const QList<QPair<AiToolEffect, QString>> kNames = {
+        {AiToolEffect::ReadInput, QObject::tr("читает файлы")},
+        {AiToolEffect::CreateTempFile, QObject::tr("готовит черновик")},
+        {AiToolEffect::ExportFile, QObject::tr("создаёт файл")},
+        {AiToolEffect::MutateProject, QObject::tr("меняет данные проекта")},
+        {AiToolEffect::ScheduleRead, QObject::tr("читает расписания")},
+        {AiToolEffect::ScheduleMutate, QObject::tr("меняет расписания")},
+        {AiToolEffect::Network, QObject::tr("обращается к сети")},
+        {AiToolEffect::ExternalProcess, QObject::tr("запускает программу")},
+        {AiToolEffect::ManagedLocalCad, QObject::tr("запускает CAD")},
+        {AiToolEffect::LegacyArbitraryScript, QObject::tr("выполняет скрипт")},
+        {AiToolEffect::UiInteraction, QObject::tr("открывает окно")}};
+    QStringList parts;
+    for (const auto &n : kNames) if (fx.testFlag(n.first)) parts << n.second;
+    return parts.isEmpty() ? QObject::tr("ничего не меняет") : parts.join(QStringLiteral(", "));
+}
+
 struct ActionBadgeInfo {
     QString glyph;
     QString badgeBg;
@@ -1188,7 +1239,7 @@ ActionBadgeInfo classifyStagedActionBadge(const AiStagedAction &act, bool dark)
         return {
             QStringLiteral("📊"),
             dark ? QStringLiteral("#052e16") : QStringLiteral("#dcfce7"),
-            dark ? QStringLiteral("#4ade80") : QStringLiteral("#16a34a"),
+            dark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d"),
             QObject::tr("Таблица Excel")
         };
     }
@@ -1761,11 +1812,13 @@ public:
         mSubStr = bi.shortMeta;
 
         mTitleLabel = new QLabel(textCol);
+        mTitleLabel->setTextFormat(Qt::PlainText); // the text comes from the model
         mTitleLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
         mTitleLabel->setAttribute(Qt::WA_TransparentForMouseEvents, true);
         mTitleLabel->installEventFilter(this);
 
         mSubLabel = new QLabel(textCol);
+        mSubLabel->setTextFormat(Qt::PlainText);
         mSubLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
         mSubLabel->setAttribute(Qt::WA_TransparentForMouseEvents, true);
         mSubLabel->installEventFilter(this);
@@ -2156,6 +2209,7 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     detailHdrCol->setSpacing(4);
 
     mDetailTitleLabel = new QLabel(rightCard);
+    mDetailTitleLabel->setTextFormat(Qt::PlainText);
     mDetailTitleLabel->setWordWrap(true);
     mDetailTitleLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
     mDetailMetaLabel = new QLabel(rightCard);
@@ -2421,7 +2475,7 @@ AiPlanReviewDialog::AiPlanReviewDialog(QList<AiStagedAction> *stagedActions,
     verifyLay->setSpacing(4);
     auto *verifyTopRow = new QHBoxLayout();
     auto *verifyHint = new QLabel(
-        tr("Проверка результата правки (AiEditSelfVerificationGate), метаданные черновика (AiDraftTransaction) и статус Core PlanStaging."),
+        tr("Проверка результата правки, сведения о черновике и состояние плана."),
         verifyPage);
     verifyHint->setWordWrap(true);
     verifyHint->setStyleSheet(QStringLiteral("font-size: 8pt;"));
@@ -2768,9 +2822,9 @@ void AiPlanReviewDialog::applyTheme()
             "QPushButton#aiPlanDangerBtn { background-color: #2b1518; color: #fca5a5; border: 1px solid #991b1b; border-radius: 6px; padding: 0px 12px; font-size: 8.5pt; font-weight: bold; }"
             "QPushButton#aiPlanDangerBtn:hover { background-color: #dc2626; border-color: #f87171; color: #ffffff; }"
             "QPushButton#aiPlanApproveBtn { background-color: #15803d; color: #ffffff; border: 1px solid #22c55e; border-radius: 6px; padding: 0px 16px; font-size: 9pt; font-weight: bold; }"
-            "QPushButton#aiPlanApproveBtn:hover { background-color: #16a34a; border-color: #4ade80; }"
+            "QPushButton#aiPlanApproveBtn:hover { background-color: #166534; border-color: #4ade80; }"
             "QPushButton#aiPlanApproveBtn:disabled { background-color: #1e293b; color: #64748b; border-color: #334155; } ")
-            + scrollCss);
+            + scrollCss + AiDialogTheme::placeholderStyle(mDarkTheme));
         mDetailTitleLabel->setStyleSheet(QStringLiteral("border:none; background:transparent; color:#f8fafc; font-size:9.5pt; font-weight:bold;"));
         mDetailMetaLabel->setStyleSheet(QStringLiteral("border:none; background:transparent; color:#94a3b8; font-size:8pt;"));
         mFilePreviewView->setStyleSheet(QStringLiteral("QTextBrowser { background-color: #131820; color: #e2e8f0; border: none; padding: 6px; } ") + scrollCss);
@@ -2807,10 +2861,10 @@ void AiPlanReviewDialog::applyTheme()
             "QPushButton#aiPlanReviseBtn:hover { background-color: #f59e0b; color: #ffffff; }"
             "QPushButton#aiPlanDangerBtn { background-color: #fff1f2; color: #be123c; border: 1px solid #fda4af; border-radius: 6px; padding: 0px 12px; font-size: 8.5pt; font-weight: bold; }"
             "QPushButton#aiPlanDangerBtn:hover { background-color: #dc2626; border-color: #b91c1c; color: #ffffff; }"
-            "QPushButton#aiPlanApproveBtn { background-color: #16a34a; color: #ffffff; border: 1px solid #15803d; border-radius: 6px; padding: 0px 16px; font-size: 9pt; font-weight: bold; }"
+            "QPushButton#aiPlanApproveBtn { background-color: #15803d; color: #ffffff; border: 1px solid #15803d; border-radius: 6px; padding: 0px 16px; font-size: 9pt; font-weight: bold; }"
             "QPushButton#aiPlanApproveBtn:hover { background-color: #15803d; }"
             "QPushButton#aiPlanApproveBtn:disabled { background-color: #e2e8f0; color: #94a3b8; border-color: #cbd5e1; } ")
-            + scrollCss);
+            + scrollCss + AiDialogTheme::placeholderStyle(mDarkTheme));
         mDetailTitleLabel->setStyleSheet(QStringLiteral("border:none; background:transparent; color:#0f172a; font-size:9.5pt; font-weight:bold;"));
         mDetailMetaLabel->setStyleSheet(QStringLiteral("border:none; background:transparent; color:#64748b; font-size:8pt;"));
         mFilePreviewView->setStyleSheet(QStringLiteral("QTextBrowser { background-color: #ffffff; color: #0f172a; border: none; padding: 6px; } ") + scrollCss);
@@ -4452,22 +4506,22 @@ void AiPlanReviewDialog::refreshVerificationUiForRow(int row)
     if (mVerificationBadge) {
         if (!actionBlocks.isEmpty()) {
             mVerificationBadge->setText(tr("⛔ Заблокировано самопроверкой (%1)").arg(actionBlocks.size()));
-            mVerificationBadge->setStyleSheet(QStringLiteral("color: #dc2626; font-size: 8pt; font-weight: 600;"));
+            mVerificationBadge->setStyleSheet(QStringLiteral("color: %1; font-size: 8pt; font-weight: 600;").arg(AiDialogTheme::palette(mDarkTheme).danger.name()));
         } else if (hasVer && ver.passed) {
             mVerificationBadge->setText(tr("✅ Самопроверка пройдена (%1) · Версия плана v%2")
                                             .arg(ver.status)
                                             .arg(snap.approvalVersion));
-            mVerificationBadge->setStyleSheet(QStringLiteral("color: #16a34a; font-size: 8pt; font-weight: 600;"));
+            mVerificationBadge->setStyleSheet(QStringLiteral("color: %1; font-size: 8pt; font-weight: 600;").arg(AiDialogTheme::palette(mDarkTheme).success.name()));
         } else if (hasRec) {
             mVerificationBadge->setText(tr("Черновик %1 (%2) · Версия плана v%3")
                                             .arg(rec.transactionId, AiPublishReceipt::stateToString(rec.state))
                                             .arg(snap.approvalVersion));
             mVerificationBadge->setStyleSheet(QStringLiteral("color: #2563eb; font-size: 8pt; font-weight: 600;"));
         } else {
-            mVerificationBadge->setText(tr("📋 План Core v%1 · Эффекты: %2")
+            mVerificationBadge->setText(tr("📋 Версия плана %1 · %2")
                                             .arg(snap.approvalVersion)
-                                            .arg(AiStagedPlanSnapshot::effectsToSummaryString(snap.totalEffects)));
-            mVerificationBadge->setStyleSheet(QStringLiteral("color: #64748b; font-size: 8pt;"));
+                                            .arg(effectsText(snap.totalEffects)));
+            mVerificationBadge->setStyleSheet(QStringLiteral("color: %1; font-size: 8pt;").arg(AiDialogTheme::palette(mDarkTheme).textMuted.name()));
         }
     }
 
@@ -4484,21 +4538,21 @@ void AiPlanReviewDialog::refreshVerificationUiForRow(int row)
     }
 
     QStringList lines;
-    lines << QStringLiteral("Core Plan ID: %1 | Версия согласования: v%2 | Требует переутверждения: %3")
+    lines << QStringLiteral("Номер плана: %1 | Версия согласования: v%2 | Требует переутверждения: %3")
                  .arg(snap.planId.isEmpty() ? QStringLiteral("—") : snap.planId)
                  .arg(snap.approvalVersion)
                  .arg(snap.requiresReapproval ? QStringLiteral("ДА (после быстрой правки)") : QStringLiteral("нет"));
-    lines << QStringLiteral("Эффекты плана (AiToolAccessPolicy): %1")
-                 .arg(AiStagedPlanSnapshot::effectsToSummaryString(snap.totalEffects));
+    lines << QStringLiteral("Что делает план: %1")
+                 .arg(effectsText(snap.totalEffects));
     if (!snap.blockReasons.isEmpty()) {
         lines << QStringLiteral("Блокировки плана: ") + snap.blockReasons.join(QStringLiteral(" | "));
     }
     lines << QString();
 
     if (hasVer) {
-        lines << QStringLiteral("[AiEditSelfVerificationGate]");
-        lines << QStringLiteral("  Статус: %1 (passed=%2)")
-                     .arg(ver.status, ver.passed ? QStringLiteral("true") : QStringLiteral("false"));
+        lines << QStringLiteral("Самопроверка [AiEditSelfVerificationGate]");
+        lines << QStringLiteral("  Статус: %1 (пройдена: %2)")
+                     .arg(ver.status, ver.passed ? QStringLiteral("да") : QStringLiteral("нет"));
         if (!ver.beforeSha256.isEmpty()) {
             lines << QStringLiteral("  SHA-256 до:    %1").arg(ver.beforeSha256);
         }
@@ -4519,14 +4573,14 @@ void AiPlanReviewDialog::refreshVerificationUiForRow(int row)
             lines << QStringLiteral("  Уточнение: %1").arg(ver.clarificationPrompt);
         }
     } else {
-        lines << QStringLiteral("[AiEditSelfVerificationGate] Доменная файловая проверка не требуется для этого типа действия.");
+        lines << QStringLiteral("Самопроверка [AiEditSelfVerificationGate] Проверка файла не требуется для этого типа действия.");
     }
     lines << QString();
 
     if (hasRec) {
-        lines << QStringLiteral("[AiDraftTransaction]");
-        lines << QStringLiteral("  Transaction ID: %1").arg(rec.transactionId);
-        lines << QStringLiteral("  Состояние: %1 | Idempotency Key: %2")
+        lines << QStringLiteral("Черновик [AiDraftTransaction]");
+        lines << QStringLiteral("  Номер операции: %1").arg(rec.transactionId);
+        lines << QStringLiteral("  Состояние: %1 | Ключ повтора: %2")
                      .arg(AiPublishReceipt::stateToString(rec.state), rec.idempotencyKey);
         if (!rec.artifact.sha256.isEmpty()) {
             lines << QStringLiteral("  SHA-256 артефакта: %1 (%2 Б)")
@@ -4540,7 +4594,7 @@ void AiPlanReviewDialog::refreshVerificationUiForRow(int row)
             lines << QStringLiteral("  Примечание: %1").arg(rec.error);
         }
     } else {
-        lines << QStringLiteral("[AiDraftTransaction] Журнал транзакции для этого действия не передан.");
+        lines << QStringLiteral("Черновик [AiDraftTransaction] Для этого действия черновик не создавался.");
     }
 
     mVerificationView->setPlainText(lines.join(QLatin1Char('\n')));

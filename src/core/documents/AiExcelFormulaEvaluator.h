@@ -107,6 +107,10 @@ struct AICORE_EXPORT AiExcelTargetedEditRequest
     bool allowDropSignatures = false;
     bool overwriteDest = false;
     bool updateComputedCaches = true;
+    /// Cells changed before this call ("Sheet!B4"): a formula that depends on them and cannot be
+    /// computed here loses its old value. recalculateAll treats every cell as changed.
+    QStringList changedAddresses;
+    bool recalculateAll = false;
     QList<AiExcelCellEditOp> edits;
 };
 
@@ -121,6 +125,7 @@ struct AICORE_EXPORT AiExcelTargetedEditResult
     QList<AiExcelDependentDelta> dependentChanges;
     AiExcelWorkbookEvalReport afterEval;
     AiOoxmlDraftCommitReport commitReport;
+    QStringList warnings;
     QString error;
 
     QJsonObject toJson() const;

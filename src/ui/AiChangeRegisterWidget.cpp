@@ -7,6 +7,7 @@
 #include "AiPrivacyShield.h"
 #include "AiToolCancellation.h"
 
+#include <QAbstractItemView>
 #include <QComboBox>
 #include <QDir>
 #include <QFileDialog>
@@ -99,10 +100,6 @@ void AiChangeRegisterWidget::buildUi()
     mRecheckBtn = new QPushButton(tr("Повторная проверка"), this);
     mRecheckBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Refresh, dark, false, 12));
     mRecheckBtn->setEnabled(false);
-    mIncrementalBtn = new QPushButton(tr("Быстрая инкрементальная проверка"), this);
-    mIncrementalBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Bolt, dark, false, 12));
-    mIncrementalBtn->setToolTip(tr("Проверить только изменённые файлы и их связанный подграф через AiIncrementalCheckRunner"));
-    connect(mIncrementalBtn, &QPushButton::clicked, this, &AiChangeRegisterWidget::onRunIncrementalClicked);
     mCancelBtn = new QPushButton(tr("Отмена"), this);
     mCancelBtn->setIcon(AiDialogTheme::buttonIcon(AiIcon::Stop, dark, false, 12));
     mCancelBtn->setEnabled(false);
@@ -136,13 +133,18 @@ void AiChangeRegisterWidget::buildUi()
     connect(mExportXlsxBtn, &QPushButton::clicked, this, &AiChangeRegisterWidget::onExportXlsxClicked);
     connect(mExportJsonBtn, &QPushButton::clicked, this, &AiChangeRegisterWidget::onExportJsonClicked);
 
+    // The long names stay in the drop-down list, so that the window fits a small screen.
+    for (QComboBox *c : {mScopeCombo, mFilterCombo}) {
+        c->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        c->setMinimumContentsLength(9);
+        c->view()->setMinimumWidth(c->fontMetrics().horizontalAdvance(tr("Область: Модель + Листы")) + 40);
+        c->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    }
     ctrlBar->addWidget(mRunBtn);
     ctrlBar->addWidget(mRecheckBtn);
-    ctrlBar->addWidget(mIncrementalBtn);
     ctrlBar->addWidget(mCancelBtn);
     ctrlBar->addWidget(mScopeCombo);
     ctrlBar->addWidget(mFilterCombo);
-    ctrlBar->addStretch();
     ctrlBar->addWidget(mExportXlsxBtn);
     ctrlBar->addWidget(mExportJsonBtn);
     root->addLayout(ctrlBar);
@@ -258,6 +260,8 @@ void AiChangeRegisterWidget::buildUi()
     mIncMarkdownPreview = new QPlainTextEdit(incTab);
     mIncMarkdownPreview->setReadOnly(true);
     mIncMarkdownPreview->setMaximumHeight(140);
+    mIncMarkdownPreview->setMinimumHeight(20); // the window has to fit 540 points in height
+    mIncFindingsTable->setMinimumHeight(44);
     mIncMarkdownPreview->setPlaceholderText(tr("Компактный Markdown-отчёт для карточки документа в СЭД…"));
     incLay->addWidget(mIncMarkdownPreview, 1);
 
@@ -552,7 +556,7 @@ void AiChangeRegisterWidget::populateAllTables()
                           ((!AiHostRegistry::host() || AiHostRegistry::host()->themeOverride() == 0) &&
                            palette().color(QPalette::Window).lightness() < 128);
         mSourcePreview->setHtml(tr("<p style='color:%1'>Открытых замечаний нет.</p>")
-                                    .arg(dark ? QStringLiteral("#4ade80") : QStringLiteral("#16a34a")));
+                                    .arg(dark ? QStringLiteral("#4ade80") : QStringLiteral("#15803d")));
         mOpenDwgBtn->setEnabled(false);
     }
 }

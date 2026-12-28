@@ -185,6 +185,19 @@ bool isReadOnlyDiagnosticRenderTool(const QString &toolName)
     };
     return kReadOnlyInspectRenderTools.contains(toolName);
 }
+
+/// A tool that writes nothing returns the path it was given. That file is the source, not a result.
+void markInputFiles(const QString &toolName, const QJsonObject &args, QList<AiChatFileCard> &files)
+{
+    if (files.isEmpty() || (AiToolAccessPolicy::evaluateEffects(toolName, args)
+                             & (AiToolEffect::ExportFile | AiToolEffect::MutateProject))) return;
+    QSet<QString> given;
+    for (const QJsonValue &v : args) {
+        if (v.isString()) given.insert(QDir::cleanPath(v.toString().trimmed()).toLower());
+        for (const QJsonValue &x : v.toArray()) if (x.isString()) given.insert(QDir::cleanPath(x.toString().trimmed()).toLower());
+    }
+    for (AiChatFileCard &fc : files) fc.isInput = given.contains(QDir::cleanPath(fc.filePath).toLower());
+}
 } // namespace
 
 /// Live IAiModelTransport bridge for Core AiAgentRunner preserving APP01 egress gate,
@@ -962,8 +975,11 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
     }
 
     const bool hasNewMasked = stats.uniqueMaskedItems > mLastReportedDlpUniqueCount;
+    // Pictures cannot be masked. The user who switched masking on has to know that they leave as they are.
+    const bool hasNewPictures = applyMasking && stats.imagesSent > mLastReportedUnmaskedImages;
     const bool shouldReport = showBlockInChat && purpose == QLatin1String("chat") &&
         ((mAgentStepCount == 0 && (stats.maskedOccurrences > 0 || stats.imagesStripped > 0)) ||
+         hasNewPictures ||
          (mAgentStepCount > 0 && (hasNewMasked || stats.imagesStripped > 0)));
     if (shouldReport) {
         mLastReportedDlpUniqueCount = qMax(mLastReportedDlpUniqueCount, stats.uniqueMaskedItems);
@@ -974,6 +990,11 @@ bool AiChatSessionPane::prepareProtectedOutbound(const QString &purpose,
         }
         if (stats.imagesStripped > 0) {
             notes << tr("скрыто изображений Vision: <b>%1</b>").arg(stats.imagesStripped);
+        }
+        if (hasNewPictures) {
+            mLastReportedUnmaskedImages = stats.imagesSent;
+            notes << tr("изображений отправлено без обезличивания: <b>%1</b> (текст на них не скрывается, "
+                        "запретить отправку можно в настройках конфиденциальности)").arg(stats.imagesSent);
         }
         appendSystemNote(tr("🛡️ Защита данных (%1 %2): %3.")
                              .arg(AiPrivacyShield::tierBadge(check.tier),
@@ -1290,6 +1311,15 @@ bool AiChatSessionPane::confirmToolCall(const QString &toolName, const QJsonObje
         if (v.size() > 600) v = v.left(600) + QStringLiteral(" …");
         lines << QStringLiteral("%1: %2").arg(it.key(), v);
     }
+    QString warning = why;
+    QList<AiFileBoundaryPathEntry> reads, writes;
+    AiFileBoundaryPolicy::extractToolPaths(toolName, args, reads, writes);
+    for (const AiFileBoundaryPathEntry &w : std::as_const(writes)) {
+        const QString file = resolveLocalToolFilePath(w.rawPath);
+        if (!QFileInfo(file).isFile()) continue;
+        if (!warning.isEmpty()) warning += QLatin1Char('\n');
+        warning += tr("Будет заменён существующий файл: %1").arg(QDir::toNativeSeparators(file));
+    }
     const QString target = formatToolTarget(toolName, args, QJsonObject());
     const QPointer<AiChatSessionPane> alive(this);
     QPointer<QMessageBox> box = new QMessageBox(
@@ -1299,7 +1329,7 @@ bool AiChatSessionPane::confirmToolCall(const QString &toolName, const QJsonObje
         QMessageBox::Yes | QMessageBox::No, this);
     box->setTextFormat(Qt::PlainText);
     box->setDefaultButton(QMessageBox::No);
-    box->setInformativeText((why.isEmpty() ? QString() : why + QStringLiteral("\n\n")) +
+    box->setInformativeText((warning.isEmpty() ? QString() : warning + QStringLiteral("\n\n")) +
                             lines.join(QLatin1Char('\n')).left(2400));
     box->setDetailedText(QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Indented)));
     const bool yes = box->exec() == QMessageBox::Yes;
@@ -1332,10 +1362,16 @@ void AiChatSessionPane::trackPrivacyContext(const QString &toolName, const QJson
 
 void AiChatSessionPane::recordTouchedLocalToolPathsAfterWrite(const QString &toolName,
                                                               const QJsonObject &args,
-                                                              const QJsonObject &result)
+                                                              const QJsonObject &result,
+                                                              bool ok)
 {
     if (mExecutionMode == AiExecutionMode::PlanStaging || !mService ||
         mService->isReadOnlyToolCall(toolName, args)) {
+        return;
+    }
+    if (!ok) {
+        // A failed tool may have written part of its files; a refused one has written nothing.
+        mLastTurnFileJournal.recordToolFinished(toolName);
         return;
     }
     const QJsonObject rSub = result.value(QStringLiteral("result")).isObject()
@@ -1355,6 +1391,7 @@ void AiChatSessionPane::recordTouchedLocalToolPathsAfterWrite(const QString &too
         const QString resolved = resolveLocalToolFilePath(e.rawPath);
         if (!resolved.isEmpty()) mLastTurnFileJournal.recordTouchedPath(resolved, toolName);
     }
+    mLastTurnFileJournal.recordToolFinished(toolName);
 }
 
 void AiChatSessionPane::finalizeTurnDeliveryFeedback(bool emptyAnswerWithoutLedger, bool runnerActive)
@@ -1525,6 +1562,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
 
         AiAgentRunnerConfig rCfg;
         rCfg.profile = profile;
+        rCfg.userRequestText = mLastTurnUserText;
         rCfg.systemPrompt = effectiveSystemPrompt();
         rCfg.toolScope = mToolScope;
         rCfg.compactTools = mEconomyMode;
@@ -1591,6 +1629,15 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     !selfGuard->mAttachedLocalFolders.isEmpty() &&
                     !isExplicitHostOrSpecialPlanTool &&
                     selfGuard->mWorkspaceOverlay.isLocalFileWriteTool(toolName, normArgs);
+                // handleToolInPlanMode() asks about AutoCAD scripts itself.
+                if (AiToolAccessPolicy::runsArbitraryCode(toolName, normArgs) &&
+                    (isLocalOverlayWrite || toolName != QLatin1String("run_autocad_script")) &&
+                    selfGuard->mService->evaluateToolAccess(toolName, normArgs, rc.accessContext).allowed &&
+                    !selfGuard->confirmToolCall(toolName, normArgs, scriptWarning(toolName))) {
+                    out.handled = true;
+                    out.syntheticResult = declinedToolResult();
+                    return out;
+                }
                 if (isLocalOverlayWrite) {
                     return out;
                 }
@@ -1611,10 +1658,12 @@ void AiChatSessionPane::sendChatCompletionRequest()
                                                 const AiRunContext &rc) -> AiToolInterceptOutcome {
                 AiToolInterceptOutcome out; // pass-through (handled=false)
                 if (!selfGuard) return out;
-                if (selfGuard->mExecutionMode == AiExecutionMode::AskBeforeWrite &&
+                const bool runsCode = AiToolAccessPolicy::runsArbitraryCode(toolName, normArgs);
+                if ((selfGuard->mExecutionMode == AiExecutionMode::AskBeforeWrite || runsCode) &&
                     !selfGuard->mService->isReadOnlyToolCall(toolName, normArgs) &&
                     selfGuard->mService->evaluateToolAccess(toolName, normArgs, rc.accessContext).allowed) {
-                    const bool approved = selfGuard->confirmToolCall(toolName, normArgs);
+                    const bool approved = selfGuard->confirmToolCall(
+                        toolName, normArgs, runsCode ? scriptWarning(toolName) : QString());
                     if (!approved) {
                         out.handled = true;
                         out.syntheticResult = declinedToolResult();
@@ -1628,15 +1677,16 @@ void AiChatSessionPane::sendChatCompletionRequest()
         rDeps.delegatedToolObserver = [selfGuard](const QString &toolName, const QJsonObject &args, const QJsonObject &res) {
             if (!selfGuard) return;
             selfGuard->trackPrivacyContext(toolName, args, res);
-            if (res.value(QStringLiteral("ok")).toBool(false)) {
-                selfGuard->recordTouchedLocalToolPathsAfterWrite(toolName, args, res);
-            }
+            selfGuard->recordTouchedLocalToolPathsAfterWrite(toolName, args, res,
+                                                             res.value(QStringLiteral("ok")).toBool(false));
         };
 
         mActiveCoreRunner = std::make_shared<AiAgentRunner>(runCtx, rCfg, rDeps);
         std::weak_ptr<void> weakLife(mRunnerObserverLifetime);
-        mActiveCoreRunner->addObserver(weakLife, [selfGuard](const AiAgentEvent &ev) {
-            if (!selfGuard) return;
+        const AiAgentRunner *runner = mActiveCoreRunner.get();
+        mActiveCoreRunner->addObserver(weakLife, [selfGuard, runner](const AiAgentEvent &ev) {
+            // A stopped run can still finish its last tool after the next request or a new chat has begun.
+            if (!selfGuard || selfGuard->mActiveCoreRunner.get() != runner) return;
 
             if (ev.kind == QLatin1String("tool_groups_activated")) {
                 for (const QJsonValue &gv : ev.payload.value(QStringLiteral("groups")).toArray()) {
@@ -1655,6 +1705,13 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 if (selfGuard->mAgentTelemetryBar) {
                     selfGuard->mAgentTelemetryBar->updateRunnerState(label, true);
                 }
+                if (ev.state == AiAgentRunState::RequestingModel && !runner->messages().isEmpty()) {
+                    // Finished steps must survive a crash or a power cut in the middle of a long run.
+                    selfGuard->mMessages = runner->messages();
+                    selfGuard->scheduleSessionSave(60);
+                }
+            } else if (ev.kind == QLatin1String("degenerate_response_retry")) {
+                selfGuard->clearActiveStreamingUiState(); // the next attempt writes the text from the start
             } else if (ev.kind == QLatin1String("context_budget_updated")) {
                 if (selfGuard->mAgentTelemetryBar) {
                     AiMeasuredContextBudget b;
@@ -1684,6 +1741,8 @@ void AiChatSessionPane::sendChatCompletionRequest()
                         .arg(beforeTok)
                         .arg(afterTok)
                         .arg(removedMsgs));
+            } else if (ev.kind == QLatin1String("model_capability_notice")) {
+                selfGuard->appendSystemNote(QStringLiteral("ℹ️ ") + ev.payload.value(QStringLiteral("text")).toString().toHtmlEscaped());
             } else if (ev.kind == QLatin1String("plan_updated")) {
                 if (selfGuard->mAgentTelemetryBar) {
                     selfGuard->mAgentTelemetryBar->updateDependencyPlan(ev.payload);
@@ -1811,6 +1870,10 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 selfGuard->setBusyPhase(tr("Инструмент: %1…").arg(friendlyToolName(tName)));
                 if (selfGuard->mActiveCoreRunner) {
                     selfGuard->mTurnVerificationLedger = selfGuard->mActiveCoreRunner->verificationLedger();
+                    if (AiAgentRunner::isTerminalState(ev.state)) { // stopped by the user while this tool worked
+                        selfGuard->mMessages = runner->messages();
+                        selfGuard->scheduleSessionSave(60);
+                    }
                 }
                 if (selfGuard->mExecutionMode == AiExecutionMode::PlanStaging) {
                     selfGuard->syncOverlayDraftsToStagedActions();
@@ -1838,10 +1901,15 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     logEntry.resultPretty = QString::fromUtf8(QJsonDocument(prettyPayload).toJson(QJsonDocument::Indented));
                     logEntry.ok = tOk;
                     logEntry.shortError = shortErr;
+                    selfGuard->recordTouchedLocalToolPathsAfterWrite(tName, tArgs, tRes, tOk);
                     if (tOk) {
-                        selfGuard->recordTouchedLocalToolPathsAfterWrite(tName, tArgs, tRes);
                         extractToolVisualsAndFiles(tName, tRes, tVisionImages, selfGuard->sessionMediaDir(),
                                                    logEntry.images, logEntry.files);
+                        markInputFiles(tName, tArgs, logEntry.files);
+                        for (AiChatFileCard &fc : logEntry.files) {
+                            const QString target = selfGuard->draftTargetName(fc.filePath);
+                            if (!target.isEmpty()) fc.label = target;
+                        }
                     }
                     const int logIdx = selfGuard->mToolLogs.size();
                     selfGuard->mToolLogs.append(logEntry);
@@ -1911,7 +1979,7 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     selfGuard->mLastDeliveryStatus = selfGuard->mActiveCoreRunner->deliveryStatus();
                     selfGuard->mLastDeliveryReason = selfGuard->mActiveCoreRunner->lastDeliveryReason();
                 }
-                const QString answerText = ev.payload.value(QStringLiteral("content")).toString();
+                const QString answerText = withActionNames(ev.payload.value(QStringLiteral("content")).toString());
                 if (selfGuard->mExecutionMode == AiExecutionMode::PlanStaging) {
                     selfGuard->syncOverlayDraftsToStagedActions();
                 }
@@ -1993,13 +2061,22 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     else if (ev.kind == QLatin1String("edit_verification_failed")) stateLabel = tr("Ошибка проверки");
                     selfGuard->mAgentTelemetryBar->updateRunnerState(stateLabel, true);
                 }
+                const QString answerText = withActionNames(ev.payload.value(QStringLiteral("content")).toString().trimmed());
+                if (!answerText.isEmpty()) selfGuard->appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, answerText);
                 if (!(ev.kind == QLatin1String("cancelled") && selfGuard->mIgnoreNextRunnerCancelNote)) {
-                    const QString displayErr = errMsg.isEmpty()
+                    QString displayErr = errMsg.isEmpty()
                         ? (ev.kind == QLatin1String("cancelled")
                                ? tr("Выполнение агента отменено.")
                                : tr("Выполнение остановлено (%1).").arg(ev.kind))
                         : errMsg;
-                    selfGuard->appendSystemNote(displayErr.toHtmlEscaped(), ev.kind != QLatin1String("cancelled"));
+                    QStringList saved;
+                    for (const QJsonValue &f : ev.payload.value(QStringLiteral("saved_files")).toArray()) saved << f.toString();
+                    if (!saved.isEmpty()) displayErr += QLatin1Char(' ') + tr("Уже сохранены: %1.").arg(saved.join(QStringLiteral(", ")));
+                    const QString advice = ev.kind == QLatin1String("cancelled") ? QString() : AiLlmClient::adviceForError(errMsg);
+                    if (!advice.isEmpty()) displayErr += QLatin1Char('\n') + advice;
+                    displayErr = displayErr.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>"));
+                    if (!advice.isEmpty()) displayErr += QStringLiteral("<br><a href=\"vproject-ai://retry-last\"><b>%1</b></a>").arg(tr("▶ Вернуть вопрос в поле ввода"));
+                    selfGuard->appendSystemNote(displayErr, ev.kind != QLatin1String("cancelled"));
                 }
                 selfGuard->setBusy(false);
                 selfGuard->updateUndoTurnBarUi();
@@ -2437,7 +2514,11 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
             mTurnFinalImages.clear();
             mTurnFinalFiles.clear();
         }
-        appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, cleanResp.content, finalImgs, finalFiles);
+        QString shownText = cleanResp.content;
+        if (isFinalAnswer && !cleanResp.incompleteReason.isEmpty()) {
+            shownText += QStringLiteral("\n\n") + AiLlmClient::incompleteAnswerNote(cleanResp.incompleteReason);
+        }
+        appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, shownText, finalImgs, finalFiles);
         appendedAnyEntry = true;
         if (!finalFiles.isEmpty()) {
             notifySessionFilesChanged();
@@ -2475,6 +2556,10 @@ void AiChatSessionPane::onLlmChatFinished(const AiLlmResponse &response)
             false,
             &deliveryReason);
         mLastDeliveryReason = deliveryReason;
+        if (!cleanResp.incompleteReason.isEmpty() && !cleanResp.content.trimmed().isEmpty()) {
+            mLastDeliveryStatus = AiRunDeliveryStatus::PartialResult;
+            mLastDeliveryReason = QStringLiteral("incomplete_answer:") + cleanResp.incompleteReason;
+        }
         finalizeTurnDeliveryFeedback(/*emptyAnswerWithoutLedger=*/cleanResp.content.trimmed().isEmpty(),
                                      /*runnerActive=*/false);
         setBusy(false);
@@ -2827,7 +2912,7 @@ void AiChatSessionPane::runNextPendingToolCall()
                 finishSingleToolCall(tc, prepErrEnv, false, false);
                 return;
             }
-            if (!confirmToolCall(tc.name, accessDec.normalizedArgs, autocadScriptWarning())) {
+            if (!confirmToolCall(tc.name, accessDec.normalizedArgs, scriptWarning(tc.name))) {
                 finishSingleToolCall(tc, declinedToolResult(), false, false);
                 return;
             }
@@ -2835,6 +2920,11 @@ void AiChatSessionPane::runNextPendingToolCall()
                 mWorkspaceOverlay.rewriteReadArgs(tc.name, localArgs);
             }
             dispatchHeavyToolAsync(tc, localArgs, draftCtx, true, false, false);
+            return;
+        }
+        if (AiToolAccessPolicy::runsArbitraryCode(tc.name, accessDec.normalizedArgs) &&
+            !confirmToolCall(tc.name, accessDec.normalizedArgs, scriptWarning(tc.name))) {
+            finishSingleToolCall(tc, declinedToolResult(), false, false);
             return;
         }
         if (planModeFileEditorTools().contains(tc.name)) {
@@ -2921,6 +3011,7 @@ void AiChatSessionPane::runNextPendingToolCall()
             finishSingleToolCall(tc, declinedToolResult(), false, false);
             return;
         }
+        snapshotLocalToolPathsBeforeWrite(tc.name, accessDec.normalizedArgs);
         if (heavy) {
             dispatchHeavyToolAsync(tc, accessDec.normalizedArgs, chatCtx, false, false, false);
             return;
@@ -2930,6 +3021,12 @@ void AiChatSessionPane::runNextPendingToolCall()
     }
 
     // Autonomous mode
+    if (AiToolAccessPolicy::runsArbitraryCode(tc.name, accessDec.normalizedArgs) &&
+        !confirmToolCall(tc.name, accessDec.normalizedArgs, scriptWarning(tc.name))) {
+        finishSingleToolCall(tc, declinedToolResult(), false, false);
+        return;
+    }
+    snapshotLocalToolPathsBeforeWrite(tc.name, accessDec.normalizedArgs);
     if (heavy) {
         dispatchHeavyToolAsync(tc, accessDec.normalizedArgs, chatCtx, false, false, false);
         return;
@@ -3764,7 +3861,8 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
         }
 
         if (!wasStaged) {
-            recordTouchedLocalToolPathsAfterWrite(tc.name, tc.arguments, toolResult);
+            recordTouchedLocalToolPathsAfterWrite(tc.name, tc.arguments, toolResult,
+                                                  toolResult.value(QStringLiteral("ok")).toBool(false));
         } else if (mExecutionMode == AiExecutionMode::PlanStaging) {
             syncOverlayDraftsToStagedActions();
         }
@@ -4159,7 +4257,9 @@ void AiChatSessionPane::onSemanticCompactionFinished(const AiLlmResponse &respon
     bool usedLlmSummary = false;
     const QString compactContent = mCompactRequestMasked ? mDlpVault.unmaskText(response.content) : response.content;
     mCompactRequestMasked = false;
-    if (response.ok && response.toolCalls.isEmpty() && compactContent.trimmed().size() >= 80 &&
+    // A summary cut in the middle would silently replace the lost part of the history.
+    if (response.ok && response.incompleteReason.isEmpty() &&
+        response.toolCalls.isEmpty() && compactContent.trimmed().size() >= 80 &&
         !AiContextCompactor::looksLikeLeakedReasoning(compactContent)) {
         mMessages = AiContextCompactor::applySemanticSummary(mMessages, splitIdx, compactContent);
         compactedOk = true;
@@ -4251,6 +4351,10 @@ void AiChatSessionPane::refreshContextBudgetIndicator()
         return;
     }
     const auto profile = currentProfile();
+    if (mProfiles.isEmpty() && !mCustomCoreTransport) {
+        mAgentTelemetryBar->updateContextBudget(AiMeasuredContextBudget()); // no model, no window to fill
+        return;
+    }
     const int ctxWindow = AiLlmClient::effectiveContextWindow(profile);
     const QJsonArray tools = activeToolsForCurrentTurn();
     const AiMeasuredContextBudget budget =
@@ -4262,6 +4366,13 @@ void AiChatSessionPane::updateIdleStatusLabel()
 {
     refreshContextBudgetIndicator();
     if (!mStatusLabel || mBusy) return;
+    if (mProfiles.isEmpty() && !mCustomCoreTransport) {
+        mLastStatusContextPercent = 0;
+        applyStatusLabelStyle(0);
+        mStatusLabel->setText(tr("Модель не подключена"));
+        mStatusLabel->setToolTip(tr("Откройте «Настройки → Модели» и добавьте профиль."));
+        return;
+    }
     const auto profile = currentProfile();
     const int ctxWindow = AiLlmClient::effectiveContextWindow(profile);
     const AiContextUsage usage = AiContextCompactor::assessUsage(mMessages, ctxWindow, mLastPromptTokens, mMsgCountAtLastPrompt);
@@ -4305,7 +4416,8 @@ void AiChatSessionPane::updateIdleStatusLabel()
             .arg(mSessionPromptTokens)
             .arg(mSessionCachedTokens)
             .arg(mSessionCompletionTokens)
-            .arg(mHasCostInfo ? tr("\n• Стоимость: $%1").arg(mSessionCostUsd, 0, 'f', 4) : QString()));
+            .arg(mHasCostInfo ? tr("\n• Стоимость: $%1").arg(mSessionCostUsd, 0, 'f', 4) : QString()) +
+        QStringLiteral("\n\n") + AiLlmClient::capabilitySummary(profile));
 }
 
 void AiChatSessionPane::setBusy(bool busy)
@@ -4509,7 +4621,7 @@ void AiChatSessionPane::onBgKnowledgeFinished(const AiLlmResponse &response)
     mBgKbProjectId = 0;
     mBgKbRequestMasked = false;
 
-    if (!response.ok || pid <= 0 || !mService) {
+    if (!response.ok || !response.incompleteReason.isEmpty() || pid <= 0 || !mService) {
         return; // Silent background helper: never interrupt or show red errors in the chat
     }
 
@@ -4626,7 +4738,7 @@ QJsonObject AiChatSessionPane::runProjectTeamSession(const QString &userGoal, co
     req.totalBudget.maxToolCalls = 48;
     req.perSpecialistBudget.maxModelRequests = 4;
     req.perSpecialistBudget.maxToolCalls = 8;
-    req.perSpecialistContextWindowTokens = qMax(16384, profile.contextWindowTokens > 0 ? profile.contextWindowTokens : 32768);
+    req.perSpecialistContextWindowTokens = AiLlmClient::effectiveContextWindow(profile);
     req.cancelToken = mActiveProjectTeamCancelFlag;
 
     std::shared_ptr<IAiModelTransport> tx = mCustomCoreTransport

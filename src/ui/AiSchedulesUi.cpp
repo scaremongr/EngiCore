@@ -71,6 +71,7 @@ public:
         topRow->addWidget(dot, 0, Qt::AlignVCenter);
 
         auto *titleLbl = new QLabel(this);
+        titleLbl->setTextFormat(Qt::PlainText);
         titleLbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
         QFont tf = titleLbl->font();
         tf.setBold(true);
@@ -140,6 +141,7 @@ public:
         QString snippet = task.prompt.simplified();
         if (snippet.size() > 115) snippet = snippet.left(112).trimmed() + QStringLiteral("…");
         auto *promptLbl = new QLabel(snippet, this);
+        promptLbl->setTextFormat(Qt::PlainText);
         promptLbl->setWordWrap(true);
         promptLbl->setToolTip(task.prompt);
         promptLbl->setStyleSheet(QStringLiteral("border: none; background: transparent; font-size: 8pt; color: %1;")
@@ -147,7 +149,7 @@ public:
         root->addWidget(promptLbl);
 
         // Row 4: last run metadata (when applicable)
-        if (task.runCount > 0 || task.lastStatus == QLatin1String("running")) {
+        if (task.runCount > 0 || task.lastStatus == QLatin1String("running") || task.lastStatus == QLatin1String("error")) {
             QString meta = QObject::tr("Последний запуск: %1 · %2 (всего: %3)")
                 .arg(task.lastRunAt.isValid() ? task.lastRunAt.toString(QStringLiteral("dd.MM HH:mm")) : QStringLiteral("—"),
                      task.humanStatus())
@@ -156,6 +158,7 @@ public:
                 meta += QStringLiteral(" — ") + task.lastError.left(80);
             }
             auto *metaLbl = new QLabel(meta, this);
+            metaLbl->setTextFormat(Qt::PlainText);
             metaLbl->setWordWrap(true);
             const QString metaCol = (task.lastStatus == QLatin1String("error"))
                 ? (dark ? QStringLiteral("#fca5a5") : QStringLiteral("#dc2626"))
@@ -397,7 +400,7 @@ AiScheduleEditDialog::AiScheduleEditDialog(const AiScheduledTask &initial,
     mErrorLabel = new QLabel(bodyWrap);
     mErrorLabel->setWordWrap(true);
     mErrorLabel->setVisible(false);
-    mErrorLabel->setStyleSheet(QStringLiteral("color: #dc2626; font-weight: bold; font-size: 8.5pt;"));
+    mErrorLabel->setStyleSheet(QStringLiteral("color: %1; font-weight: bold; font-size: 8.5pt;").arg(AiDialogTheme::palette(mDark).danger.name()));
     bodyLay->addWidget(mErrorLabel);
     root->addWidget(bodyWrap, 1);
 
@@ -466,13 +469,13 @@ void AiScheduleEditDialog::updateLivePreview()
         QString err;
         const AiCronExpression parsed = AiCronExpression::parse(mCronEdit->text(), &err);
         if (!parsed.isValid()) {
-            mPreviewLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 8.5pt;").arg(mDark ? "#f87171" : "#dc2626"));
+            mPreviewLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 8.5pt;").arg(AiDialogTheme::palette(mDark).danger.name()));
             mPreviewLabel->setText(QStringLiteral("⚠ ") + err);
             return;
         }
         const QList<QDateTime> next3 = parsed.nextOccurrences(now, 3);
         if (next3.isEmpty()) {
-            mPreviewLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 8.5pt;").arg(mDark ? "#f87171" : "#dc2626"));
+            mPreviewLabel->setStyleSheet(QStringLiteral("color: %1; font-size: 8.5pt;").arg(AiDialogTheme::palette(mDark).danger.name()));
             mPreviewLabel->setText(tr("⚠ Выражение не имеет ближайших дат запуска (например, 31 февраля)."));
             return;
         }
@@ -725,6 +728,11 @@ void AiSchedulesPanel::applyTheme()
     if (mCloseBtn) AiDialogTheme::applyIconToolButton(mCloseBtn, AiIcon::Close, mDark, true, 24, 11);
 }
 
+void AiSchedulesPanel::setEmptyText(const QString &text)
+{
+    if (mEmptyLabel) mEmptyLabel->setText(text);
+}
+
 void AiSchedulesPanel::rebuildList()
 {
     if (!mList || !mEmptyLabel) return;
@@ -837,9 +845,21 @@ AiSchedulesDialog::AiSchedulesDialog(AiSchedulerManager *scheduler,
     lay->setContentsMargins(0, 0, 0, 0);
     lay->setSpacing(0);
 
+    if (mScheduler && !mScheduler->loadError().isEmpty()) {
+        auto *damaged = new QLabel(tr("Сохранённые задачи не загружены и по расписанию не запускаются. %1\n"
+                                          "Перезапустите программу. Если сообщение повторится, создайте задачи заново.").arg(mScheduler->loadError()), this);
+        damaged->setTextFormat(Qt::PlainText);
+        damaged->setWordWrap(true);
+        damaged->setMargin(10);
+        lay->addWidget(damaged);
+    }
+
     mPanel = new AiSchedulesPanel(this);
     mPanel->setCompactHeaderCloseVisible(false);
     mPanel->setDarkTheme(darkTheme);
+    if (mScheduler && !mScheduler->loadError().isEmpty()) {
+        mPanel->setEmptyText(tr("Чтобы создать задачу заново, нажмите «+ Создать» выше."));
+    }
     lay->addWidget(mPanel, 1);
 
     connect(mPanel, &AiSchedulesPanel::createRequested, this, &AiSchedulesDialog::onCreateRequested);
@@ -991,6 +1011,7 @@ AiScheduleBannerWidget::AiScheduleBannerWidget(QWidget *parent)
     lay->addWidget(mIconLabel, 0);
 
     mTextLabel = new QLabel(this);
+    mTextLabel->setTextFormat(Qt::PlainText);
     mTextLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     mTextLabel->setStyleSheet(QStringLiteral("border: none; background: transparent; font-size: 8pt;"));
     lay->addWidget(mTextLabel, 1);
@@ -1194,6 +1215,7 @@ AiScheduleToast::AiScheduleToast(QWidget *parent)
     root->addLayout(hdrRow);
 
     mTitleLabel = new QLabel(this);
+    mTitleLabel->setTextFormat(Qt::PlainText);
     QFont tf = mTitleLabel->font();
     tf.setBold(true);
     tf.setPointSize(9);
@@ -1202,6 +1224,7 @@ AiScheduleToast::AiScheduleToast(QWidget *parent)
     root->addWidget(mTitleLabel);
 
     mBodyLabel = new QLabel(this);
+    mBodyLabel->setTextFormat(Qt::PlainText);
     mBodyLabel->setWordWrap(true);
     root->addWidget(mBodyLabel);
 

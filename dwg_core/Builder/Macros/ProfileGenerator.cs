@@ -152,7 +152,7 @@ namespace AiDwgCore.Builder.Macros
                 {
                     InsertPoint = new XYZ(xFooterLeft + 2.0, (curTop + rowBot) * 0.5, 0),
                     AlignmentPoint = new XYZ(xFooterLeft + 2.0, (curTop + rowBot) * 0.5, 0),
-                    Height = 2.3,
+                    Height = 2.5,
                     WidthFactor = 0.82,
                     HorizontalAlignment = TextHorizontalAlignment.Left,
                     VerticalAlignment = TextVerticalAlignmentType.Middle,
@@ -168,7 +168,7 @@ namespace AiDwgCore.Builder.Macros
             {
                 InsertPoint = new XYZ(xFooterLeft + 2.0, yDatum, 0),
                 AlignmentPoint = new XYZ(xFooterLeft + 2.0, yDatum, 0),
-                Height = 2.4,
+                Height = 2.5,
                 WidthFactor = 0.82,
                 HorizontalAlignment = TextHorizontalAlignment.Left,
                 VerticalAlignment = TextVerticalAlignmentType.Middle,
@@ -188,7 +188,7 @@ namespace AiDwgCore.Builder.Macros
                 {
                     InsertPoint = new XYZ(xPlot0 - 11.2, ty, 0),
                     AlignmentPoint = new XYZ(xPlot0 - 11.2, ty, 0),
-                    Height = 2.2,
+                    Height = 2.5,
                     WidthFactor = 0.85,
                     HorizontalAlignment = TextHorizontalAlignment.Right,
                     VerticalAlignment = TextVerticalAlignmentType.Middle,
@@ -220,14 +220,15 @@ namespace AiDwgCore.Builder.Macros
                 Emit(new Line(new XYZ(sx, rowTopY[5], 0), new XYZ(sx, yFooterBot, 0)) { Layer = lyrThin });
 
                 // Vertical rotated numbers for Ground Elev (row 1), Pipe Elev (row 2), Depth (row 3)
+                double numX = i == 0 ? sx + 3.7 : sx - 1.2; // left of the first line is the header column
                 void VNum(int rowIdx, string txt)
                 {
                     double cy = rowTopY[rowIdx] - rowHeights[rowIdx] * 0.5;
                     Emit(new TextEntity(txt)
                     {
-                        InsertPoint = new XYZ(sx - 1.2, cy, 0),
-                        AlignmentPoint = new XYZ(sx - 1.2, cy, 0),
-                        Height = 2.2,
+                        InsertPoint = new XYZ(numX, cy, 0),
+                        AlignmentPoint = new XYZ(numX, cy, 0),
+                        Height = 2.5,
                         WidthFactor = 0.82,
                         Rotation = Math.PI * 0.5,
                         HorizontalAlignment = TextHorizontalAlignment.Center,
@@ -243,13 +244,15 @@ namespace AiDwgCore.Builder.Macros
 
                 // Row 6: Well / Picket label
                 string lbl = !string.IsNullOrEmpty(s.WellName) ? s.WellName : s.Picket;
+                double lblRoom = (i < stations.Count - 1 ? XOf(stations[i + 1].ChainageM) : xFooterRight) - sx - 1.6;
+                double lblWidth = TextMetrics.MeasureLineWidth(lbl ?? "", 2.5, 0.82);
                 Emit(new TextEntity(lbl)
                 {
-                    InsertPoint = new XYZ(sx, rowTopY[6] - rowHeights[6] * 0.5, 0),
-                    AlignmentPoint = new XYZ(sx, rowTopY[6] - rowHeights[6] * 0.5, 0),
-                    Height = 2.3,
-                    WidthFactor = 0.82,
-                    HorizontalAlignment = TextHorizontalAlignment.Center,
+                    InsertPoint = new XYZ(sx + 1.0, rowTopY[6] - rowHeights[6] * 0.5, 0),
+                    AlignmentPoint = new XYZ(sx + 1.0, rowTopY[6] - rowHeights[6] * 0.5, 0),
+                    Height = 2.5,
+                    WidthFactor = lblWidth > lblRoom ? Math.Max(0.5, 0.82 * lblRoom / lblWidth) : 0.82,
+                    HorizontalAlignment = TextHorizontalAlignment.Left,
                     VerticalAlignment = TextVerticalAlignmentType.Middle,
                     Style = ts,
                     Layer = lyrText
@@ -304,7 +307,7 @@ namespace AiDwgCore.Builder.Macros
                     {
                         InsertPoint = new XYZ(midX, r4Top - 3.5, 0),
                         AlignmentPoint = new XYZ(midX, r4Top - 3.5, 0),
-                        Height = 2.1,
+                        Height = 2.5,
                         WidthFactor = 0.82,
                         HorizontalAlignment = TextHorizontalAlignment.Center,
                         VerticalAlignment = TextVerticalAlignmentType.Middle,
@@ -315,7 +318,7 @@ namespace AiDwgCore.Builder.Macros
                     {
                         InsertPoint = new XYZ(midX, r4Bot + 3.5, 0),
                         AlignmentPoint = new XYZ(midX, r4Bot + 3.5, 0),
-                        Height = 2.1,
+                        Height = 2.5,
                         WidthFactor = 0.82,
                         HorizontalAlignment = TextHorizontalAlignment.Center,
                         VerticalAlignment = TextVerticalAlignmentType.Middle,
@@ -328,7 +331,7 @@ namespace AiDwgCore.Builder.Macros
                     {
                         InsertPoint = new XYZ(midX, rowTopY[5] - rowHeights[5] * 0.5, 0),
                         AlignmentPoint = new XYZ(midX, rowTopY[5] - rowHeights[5] * 0.5, 0),
-                        Height = 2.2,
+                        Height = 2.5,
                         WidthFactor = 0.82,
                         HorizontalAlignment = TextHorizontalAlignment.Center,
                         VerticalAlignment = TextVerticalAlignmentType.Middle,
@@ -342,7 +345,7 @@ namespace AiDwgCore.Builder.Macros
                         {
                             InsertPoint = new XYZ(midX, rowTopY[0] - rowHeights[0] * 0.5, 0),
                             AlignmentPoint = new XYZ(midX, rowTopY[0] - rowHeights[0] * 0.5, 0),
-                            Height = 2.2,
+                            Height = 2.5,
                             WidthFactor = 0.82,
                             HorizontalAlignment = TextHorizontalAlignment.Center,
                             VerticalAlignment = TextVerticalAlignmentType.Middle,
@@ -422,7 +425,7 @@ namespace AiDwgCore.Builder.Macros
                 {
                     InsertPoint = new XYZ(triX + 3.0, ugvY + 1.0, 0),
                     AlignmentPoint = new XYZ(triX + 3.0, ugvY + 1.0, 0),
-                    Height = 2.1,
+                    Height = 2.5,
                     WidthFactor = 0.82,
                     HorizontalAlignment = TextHorizontalAlignment.Left,
                     VerticalAlignment = TextVerticalAlignmentType.Bottom,
@@ -483,7 +486,7 @@ namespace AiDwgCore.Builder.Macros
                         ["landing"] = new JArray(landX, landY),
                         ["text"] = cLbl,
                         ["under_text"] = $"отм. {Fmt2(elevVal)}",
-                        ["height"] = 2.2
+                        ["height"] = 2.5
                     };
                     foreach (var le in PrimitiveBuilder.BuildGostLeader(doc, leadSpec, 1.0))
                     {

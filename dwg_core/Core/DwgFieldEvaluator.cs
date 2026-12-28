@@ -434,47 +434,28 @@ namespace AiDwgCore.Core
             }
             if (ent is Polyline2D p2d && p2d.Vertices != null && p2d.Vertices.Count >= 3)
             {
-                var pts = p2d.Vertices.Select(v => new CSMath.XY(v.Location.X, v.Location.Y)).ToList();
-                area = Math.Abs(GeometryMath2D.ComputePolygonSignedArea(pts));
+                area = CurveFlattening.PathArea(CurveFlattening.PathVertices(p2d), true);
                 return true;
             }
             if (ent is Circle cir)
             {
-                area = Math.PI * cir.Radius * cir.Radius;
+                area = CurveFlattening.CircleArea(cir);
                 return true;
             }
             if (ent is Ellipse el)
             {
-                double a = Math.Sqrt(el.MajorAxisEndPoint.X * el.MajorAxisEndPoint.X + el.MajorAxisEndPoint.Y * el.MajorAxisEndPoint.Y);
-                double b = a * el.RadiusRatio;
-                area = Math.PI * a * b;
+                area = CurveFlattening.EllipseArea(el);
                 return true;
             }
             if (ent is Hatch h && h.Paths != null && h.Paths.Count > 0)
             {
-                double total = 0.0;
-                foreach (var bp in h.Paths)
-                {
-                    if (bp == null) continue;
-                    try
-                    {
-                        var pts = bp.GetPoints(16).Select(p => new CSMath.XY(p.X, p.Y)).ToList();
-                        if (pts.Count >= 3)
-                        {
-                            double pa = Math.Abs(GeometryMath2D.ComputePolygonSignedArea(pts));
-                            bool isHole = !bp.Flags.HasFlag(BoundaryPathFlags.External) && h.Paths.Count > 1;
-                            total += isHole ? -pa : pa;
-                        }
-                    }
-                    catch { }
-                }
-                area = Math.Abs(total);
+                area = BoqTakeoffEngine.ComputeHatchArea(h);
                 return true;
             }
             if (ent is Spline spl && spl.IsClosed)
             {
-                var pts = GeometryMath2D.SampleSpline(spl, 48);
-                if (pts != null && pts.Count >= 3)
+                var pts = CurveFlattening.Spline(spl, 0);
+                if (pts.Count >= 3)
                 {
                     area = Math.Abs(GeometryMath2D.ComputePolygonSignedArea(pts));
                     return true;
@@ -494,26 +475,6 @@ namespace AiDwgCore.Core
                 len = Math.Sqrt(dx * dx + dy * dy + dz * dz);
                 return true;
             }
-            if (ent is LwPolyline lwp)
-            {
-                len = GeometryMath2D.ComputeExactLwPolylineLength(lwp);
-                return true;
-            }
-            if (ent is Polyline2D p2d && p2d.Vertices != null && p2d.Vertices.Count >= 2)
-            {
-                double sum = 0.0;
-                var verts = p2d.Vertices.ToList();
-                int count = p2d.IsClosed ? verts.Count : verts.Count - 1;
-                for (int i = 0; i < count; i++)
-                {
-                    var a = verts[i].Location;
-                    var b = verts[(i + 1) % verts.Count].Location;
-                    double dx = b.X - a.X, dy = b.Y - a.Y;
-                    sum += Math.Sqrt(dx * dx + dy * dy);
-                }
-                len = sum;
-                return true;
-            }
             if (ent is Polyline3D p3d && p3d.Vertices != null && p3d.Vertices.Count >= 2)
             {
                 double sum = 0.0;
@@ -529,30 +490,10 @@ namespace AiDwgCore.Core
                 len = sum;
                 return true;
             }
-            if (ent is Spline spl)
-            {
-                var pts = GeometryMath2D.SampleSpline(spl, 48);
-                if (pts != null && pts.Count >= 2)
-                {
-                    double sum = 0.0;
-                    for (int i = 1; i < pts.Count; i++)
-                        sum += GeometryMath2D.Distance(pts[i - 1], pts[i]);
-                    len = sum;
-                    return true;
-                }
-            }
-            if (ent is Circle cir)
-            {
-                len = 2.0 * Math.PI * cir.Radius;
-                return true;
-            }
-            if (ent is Arc arc)
-            {
-                double sweep = arc.EndAngle - arc.StartAngle;
-                while (sweep <= 0) sweep += 2.0 * Math.PI;
-                len = arc.Radius * sweep;
-                return true;
-            }
+            // Exact for lines and arcs; an Arc is also a Circle, so the order of the checks matters.
+            len = CurveFlattening.Length(ent, Xform2D.Identity);
+            if (!double.IsNaN(len)) return true;
+            len = 0.0;
             return false;
         }
 

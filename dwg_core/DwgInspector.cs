@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using ACadSharp;
 using ACadSharp.Blocks;
 using ACadSharp.Entities;
+using AiDwgCore.Spatial;
 using ACadSharp.Tables;
 using AiDwgCore.Core;
 using Newtonsoft.Json.Linq;
@@ -206,7 +207,7 @@ namespace AiDwgCore
                             {
                                 if (att == null) continue;
                                 var tag = att.Tag ?? "";
-                                var val = (att.Value ?? "").Trim();
+                                var val = DwgHelpers.DecodeAutoCadUnicodeEscapes(att.Value).Trim();
                                 attrMap[tag] = val;
                                 attrHandles[tag] = DwgHelpers.FormatHandle(att.Handle);
                                 if (!queryHit && (MatchesQuery(tag) || MatchesQuery(val)))
@@ -617,7 +618,7 @@ namespace AiDwgCore
                             {
                                 if (att == null) continue;
                                 var tag = att.Tag ?? "";
-                                var val = (att.Value ?? "").Trim();
+                                var val = DwgHelpers.DecodeAutoCadUnicodeEscapes(att.Value).Trim();
                                 attrMap[tag] = val;
                                 attrHandles[tag] = DwgHelpers.FormatHandle(att.Handle);
                                 if (!string.IsNullOrEmpty(val))
@@ -777,16 +778,11 @@ namespace AiDwgCore
                             addLen = DwgHelpers.ComputePolyline2DLength(p2);
                             addArea = DwgHelpers.ComputePolyline2DArea(p2);
                         }
-                        else if (ent is Arc arc)
+                        else if (ent is Circle || ent is Ellipse || ent is Spline)
                         {
-                            double sweep = arc.EndAngle - arc.StartAngle;
-                            if (sweep <= 0) sweep += 2.0 * Math.PI;
-                            addLen = arc.Radius * sweep;
-                        }
-                        else if (ent is Circle cir)
-                        {
-                            addLen = 2.0 * Math.PI * cir.Radius;
-                            addArea = Math.PI * cir.Radius * cir.Radius;
+                            addLen = CurveFlattening.Length(ent, Xform2D.Identity);
+                            if (ent is Circle cir && !(ent is Arc)) addArea = CurveFlattening.CircleArea(cir);
+                            else if (ent is Ellipse el && el.IsFullEllipse) addArea = CurveFlattening.EllipseArea(el);
                         }
 
                         if (addLen > 0)

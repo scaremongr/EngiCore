@@ -428,7 +428,7 @@ void tst_AiCore::testWordProStandaloneRoundtrip()
             QJsonObject{{"type", "table"},
                         {"caption", QStringLiteral("Таблица 1 — Основные показатели")},
                         {"headers", QJsonArray{QStringLiteral("Показатель"), QStringLiteral("Значение")}},
-                        {"rows", QJsonArray{QJsonArray{QStringLiteral("Мощность"), QStringLiteral("120 кВт")}}}}
+                        {"rows", QJsonArray{QJsonValue(QJsonArray{QStringLiteral("Мощность"), QStringLiteral("120 кВт")})}}}
         }}
     });
     QVERIFY2(buildRes.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(buildRes).toJson(QJsonDocument::Compact)));
@@ -1822,7 +1822,7 @@ void tst_AiCore::testCrossDocumentAuditR10ToR13AndR16()
             const QString specXlsx = tmp.filePath(QStringLiteral("r11_spec_%1.xlsx").arg(qty));
             QVERIFY2(AiTestFixtures::buildXlsxSheet(specXlsx, QStringLiteral("EOM"),
                 QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-                QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), qty}}, &err), qPrintable(err));
+                QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), qty})}, &err), qPrintable(err));
 
             const QJsonObject auditRes = svc.executeTool(QStringLiteral("audit_project_consistency"), QJsonObject{
                 {QStringLiteral("files"), QJsonArray{
@@ -1976,7 +1976,7 @@ void tst_AiCore::testCrossDocumentAuditR10ToR13AndR16()
         const QString specXlsx = tmp.filePath(QStringLiteral("r16_spec.xlsx"));
         QVERIFY(AiTestFixtures::buildXlsxSheet(specXlsx, QStringLiteral("EOM"),
             QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-            QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err));
+            QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 4})}, &err));
 
         const QString r16Ps1 = tmp.filePath(QStringLiteral("r16_mock.ps1"));
         const QString r16Cmd = tmp.filePath(QStringLiteral("r16_mock.cmd"));
@@ -3540,7 +3540,7 @@ void tst_AiCore::testA08LocalPilotProfileZeroOutboundAndRestore()
             {QStringLiteral("sheets"), QJsonArray{QJsonObject{
                 {QStringLiteral("name"), QStringLiteral("EOM")},
                 {QStringLiteral("headers"), QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")}},
-                {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}}
+                {QStringLiteral("rows"), QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 9})}}
             }}}
         });
         QVERIFY2(AiTestFixtures::validateToolEnvelope(buildXlsx, true, &err), qPrintable(err));
@@ -3991,7 +3991,7 @@ void tst_AiCore::testB02ExcelFullSpecReaderFormulasAndTemplates()
         const QString someXlsx = tmp.filePath(QStringLiteral("b02_cancel.xlsx"));
         QVERIFY2(AiTestFixtures::buildXlsxSheet(someXlsx, QStringLiteral("EOM"),
             QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-            QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+            QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 4})}, &err), qPrintable(err));
         std::atomic_bool cancelled{true};
         AiToolCancelScope scope(&cancelled);
         AiExcelSpecExtractResult cancelOut;
@@ -4244,10 +4244,10 @@ void tst_AiCore::testB04PackageSnapshotRevisionPairingAndStaleness()
     const QString r2MainSpec = rev2Dir + QStringLiteral("/main_spec.xlsx");
     QVERIFY2(AiTestFixtures::buildXlsxSheet(r1MainSpec, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 4})}, &err), qPrintable(err));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(r2MainSpec, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 9})}, &err), qPrintable(err));
 
     const QString r1Note = rev1Dir + QStringLiteral("/note.docx");
     const QString r2Note = rev2Dir + QStringLiteral("/note.docx");
@@ -4263,12 +4263,12 @@ void tst_AiCore::testB04PackageSnapshotRevisionPairingAndStaleness()
     const QString r1Obsolete = rev1Dir + QStringLiteral("/obsolete.xlsx");
     QVERIFY2(AiTestFixtures::buildXlsxSheet(r1Obsolete, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("OLD_ITEM"), 1}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("OLD_ITEM"), 1})}, &err), qPrintable(err));
 
     const QString r2Added = rev2Dir + QStringLiteral("/new_section.xlsx");
     QVERIFY2(AiTestFixtures::buildXlsxSheet(r2Added, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("NEW_ITEM"), 2}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("NEW_ITEM"), 2})}, &err), qPrintable(err));
 
     const AiPackageSnapshot snap1 = AiPackageSnapshot::captureFromPaths(
         QStringLiteral("Rev 1"),
@@ -4314,13 +4314,13 @@ void tst_AiCore::testB04PackageSnapshotRevisionPairingAndStaleness()
     QVERIFY(QDir().mkpath(rev2Dir + QStringLiteral("/flat")));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(dupA1, QStringLiteral("S1"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("A1"), 1}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("A1"), 1})}, &err), qPrintable(err));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(dupA2, QStringLiteral("S2"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("A2"), 2}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("A2"), 2})}, &err), qPrintable(err));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(flatB, QStringLiteral("S3"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("B"), 3}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("B"), 3})}, &err), qPrintable(err));
 
     const AiPackageSnapshot dupSnapPrev = AiPackageSnapshot::captureFromPaths(
         QStringLiteral("PrevDup"), {dupA1, dupA2}, rev1Dir);
@@ -4355,7 +4355,7 @@ void tst_AiCore::testB04PackageSnapshotRevisionPairingAndStaleness()
 
     QVERIFY2(AiTestFixtures::buildXlsxSheet(r2MainSpec, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 99}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 99})}, &err), qPrintable(err));
     const AiFreshnessCheckResult stale1 = AiPackageSnapshot::verifyFreshness(snap2);
     QCOMPARE(stale1.fresh, false);
     QCOMPARE(stale1.stale, true);
@@ -4432,10 +4432,10 @@ void tst_AiCore::testB05ChangeRegisterRecheckAndFormulaInjectionGuard()
     const QString brokenXlsx = tmp.filePath(QStringLiteral("broken_spec.xlsx"));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(spec4, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 4})}, &err), qPrintable(err));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(spec9, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 9})}, &err), qPrintable(err));
     {
         QFile bf(brokenXlsx);
         QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
@@ -4613,10 +4613,10 @@ void tst_AiCore::testB06HeadlessCliCheckExitCodesOutputsAndCancel()
     const QString brokenSpec = tmp.filePath(QStringLiteral("cli_broken.xlsx"));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(spec4, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 4})}, &err), qPrintable(err));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(spec9, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 9})}, &err), qPrintable(err));
     {
         QFile bf(brokenSpec);
         QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
@@ -4759,10 +4759,10 @@ void tst_AiCore::testC01HostBoundaryVersionConflictAndR18()
     QVERIFY(makeBreakerDwg(dwg9, 9));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(spec4, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 4})}, &err), qPrintable(err));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(spec9, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 9})}, &err), qPrintable(err));
 
     struct MockRevisionHostBridge final : public IAiHostBridge {
         struct Entry {
@@ -4990,10 +4990,10 @@ void tst_AiCore::testC02EvalBenchmarkReproducibilityAndHoldoutSplit()
 
     QVERIFY2(AiTestFixtures::buildXlsxSheet(spec4, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 4})}, &err), qPrintable(err));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(spec9, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 9})}, &err), qPrintable(err));
     {
         QFile bf(brokenSpec);
         QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
@@ -5006,7 +5006,7 @@ void tst_AiCore::testC02EvalBenchmarkReproducibilityAndHoldoutSplit()
                        "<c r=\"B2\"><f>2*2</f></c></row>"), &err), qPrintable(err));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(metersSpec, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Ед. изм."), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), QStringLiteral("м"), 9}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), QStringLiteral("м"), 9})}, &err), qPrintable(err));
 
     auto makeReq = [&](const QString &pD, const QString &pS, const QString &cD, const QString &cS) {
         AiChangeRegisterRequest r;
@@ -5227,10 +5227,10 @@ void tst_AiCore::testB07ChangeRegisterUiWorkflowWithoutChat()
     const QString brokenSpec = tmp.filePath(QStringLiteral("ui_broken.xlsx"));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(spec4, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 4}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 4})}, &err), qPrintable(err));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(spec9, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("EOM_BREAKER"), 9}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("EOM_BREAKER"), 9})}, &err), qPrintable(err));
     {
         QFile bf(brokenSpec);
         QVERIFY(bf.open(QIODevice::WriteOnly | QIODevice::Truncate));
@@ -5330,13 +5330,13 @@ void tst_AiCore::testB07ChangeRegisterUiWorkflowWithoutChat()
     const QString b1 = tmp.filePath(QStringLiteral("amb_c/spec.xlsx"));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(a1, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("X1"), 1}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("X1"), 1})}, &err), qPrintable(err));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(a2, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("X2"), 2}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("X2"), 2})}, &err), qPrintable(err));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(b1, QStringLiteral("EOM"),
         QJsonArray{QStringLiteral("Наименование"), QStringLiteral("Количество")},
-        QJsonArray{QJsonArray{QStringLiteral("X2"), 3}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("X2"), 3})}, &err), qPrintable(err));
 
     AiChangeRegisterWidget ambWidget;
     ambWidget.setPreviousFiles({a1, a2}, tmp.filePath(QStringLiteral("amb_p")));

@@ -1,5 +1,7 @@
 #include "twin/AiBuildingIr.h"
+#include "../AiFileBoundaryPolicy.h"
 #include "twin/AiTwinDomainPack.h"
+#include "twin/AiTwinGeometryChecks.h"
 
 #include <QCryptographicHash>
 #include <QDir>
@@ -13,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <initializer_list>
 
 namespace {
 
@@ -38,6 +41,21 @@ bool readFiniteDouble(const QJsonValue &v, double &out)
     }
     out = d;
     return true;
+}
+
+QJsonObject unknownFields(const QJsonObject &obj, std::initializer_list<const char *> known)
+{
+    QJsonObject rest = obj;
+    for (const char *k : known) rest.remove(QLatin1String(k));
+    return rest;
+}
+
+QJsonObject withExtra(QJsonObject obj, const QJsonObject &extra)
+{
+    for (auto it = extra.begin(); it != extra.end(); ++it) {
+        if (!obj.contains(it.key())) obj.insert(it.key(), it.value());
+    }
+    return obj;
 }
 
 bool readVec3(const QJsonValue &v, std::array<double, 3> &out)
@@ -424,7 +442,7 @@ QJsonObject AiProjectMeta::toJson(bool twoLayerMetrics) const
     } else if (hasTotalAreaM2) {
         obj.insert(QStringLiteral("total_area_m2"), totalAreaM2);
     }
-    return obj;
+    return withExtra(obj, extra);
 }
 
 bool AiProjectMeta::fromJson(const QJsonObject &obj, AiProjectMeta &out, QString *errOut)
@@ -464,16 +482,17 @@ bool AiProjectMeta::fromJson(const QJsonObject &obj, AiProjectMeta &out, QString
         p.hasTotalAreaM2 = true;
         p.totalAreaM2 = area;
     }
+    p.extra = unknownFields(obj, {"code", "name", "stage", "units", "standards_profile", "metrics", "total_area_m2"});
     out = p;
     return true;
 }
 
 QJsonObject AiGridAxis::toJson() const
 {
-    return QJsonObject{
+    return withExtra(QJsonObject{
         {QStringLiteral("id"), id},
         {QStringLiteral("coord_mm"), coordMm}
-    };
+    }, extra);
 }
 
 bool AiGridAxis::fromJson(const QJsonObject &obj, AiGridAxis &out, QString *errOut)
@@ -484,6 +503,7 @@ bool AiGridAxis::fromJson(const QJsonObject &obj, AiGridAxis &out, QString *errO
         if (errOut) *errOut = QStringLiteral("Ось сетки '%1' содержит некорректное 'coord_mm'.").arg(ax.id);
         return false;
     }
+    ax.extra = unknownFields(obj, {"id", "coord_mm"});
     out = ax;
     return true;
 }
@@ -567,7 +587,7 @@ QJsonObject AiAxisAnchor::toJson() const
     if (hasDy || std::abs(dyMm) > 1e-9) {
         obj.insert(QStringLiteral("dy_mm"), dyMm);
     }
-    return obj;
+    return withExtra(obj, extra);
 }
 
 bool AiAxisAnchor::fromJson(const QJsonObject &obj, AiAxisAnchor &out, QString *errOut)
@@ -593,19 +613,20 @@ bool AiAxisAnchor::fromJson(const QJsonObject &obj, AiAxisAnchor &out, QString *
         }
         a.hasDy = true;
     }
+    a.extra = unknownFields(obj, {"axis_x", "axis_y", "dx_mm", "dy_mm"});
     out = a;
     return true;
 }
 
 QJsonObject AiBuildingLevel::toJson() const
 {
-    return QJsonObject{
+    return withExtra(QJsonObject{
         {QStringLiteral("id"), id},
         {QStringLiteral("name"), name},
         {QStringLiteral("elevation_mm"), elevationMm},
         {QStringLiteral("slab_thickness_mm"), slabThicknessMm},
         {QStringLiteral("clear_height_mm"), clearHeightMm}
-    };
+    }, extra);
 }
 
 bool AiBuildingLevel::fromJson(const QJsonObject &obj, AiBuildingLevel &out, QString *errOut)
@@ -633,6 +654,9 @@ bool AiBuildingLevel::fromJson(const QJsonObject &obj, AiBuildingLevel &out, QSt
     const QJsonValue clearVal = obj.contains(QStringLiteral("clear_height_mm"))
                                     ? obj.value(QStringLiteral("clear_height_mm"))
                                     : meta.value(QStringLiteral("clear_height_mm"));
+    l.extra = unknownFields(obj, {"id", "name", "elevation_mm", "coord_mm", "slab_thickness_mm", "clear_height_mm", "meta"});
+    const QJsonObject metaExtra = unknownFields(meta, {"slab_thickness_mm", "clear_height_mm"});
+    if (!metaExtra.isEmpty()) l.extra.insert(QStringLiteral("meta"), metaExtra);
     if (!clearVal.isUndefined() && !clearVal.isNull()) {
         if (!readFiniteDouble(clearVal, l.clearHeightMm)) {
             if (errOut) *errOut = QStringLiteral("Уровень '%1' содержит некорректное 'clear_height_mm'.").arg(l.id);
@@ -645,13 +669,13 @@ bool AiBuildingLevel::fromJson(const QJsonObject &obj, AiBuildingLevel &out, QSt
 
 QJsonObject AiWallType::toJson() const
 {
-    return QJsonObject{
+    return withExtra(QJsonObject{
         {QStringLiteral("id"), id},
         {QStringLiteral("thickness_mm"), thicknessMm},
         {QStringLiteral("load_bearing"), loadBearing},
         {QStringLiteral("material"), material},
         {QStringLiteral("layer"), layer}
-    };
+    }, extra);
 }
 
 bool AiWallType::fromJson(const QJsonObject &obj, AiWallType &out, QString *errOut)
@@ -665,6 +689,7 @@ bool AiWallType::fromJson(const QJsonObject &obj, AiWallType &out, QString *errO
     wt.loadBearing = obj.value(QStringLiteral("load_bearing")).toBool(false);
     wt.material = obj.value(QStringLiteral("material")).toString().trimmed();
     wt.layer = obj.value(QStringLiteral("layer")).toString().trimmed();
+    wt.extra = unknownFields(obj, {"id", "thickness_mm", "load_bearing", "material", "layer"});
     out = wt;
     return true;
 }
@@ -681,7 +706,7 @@ QJsonObject AiBuildingWall::toJson() const
     if (!heightToLevel.isEmpty()) {
         obj.insert(QStringLiteral("height_to_level"), heightToLevel);
     }
-    return obj;
+    return withExtra(obj, extra);
 }
 
 bool AiBuildingWall::fromJson(const QJsonObject &obj, AiBuildingWall &out, QString *errOut)
@@ -697,6 +722,7 @@ bool AiBuildingWall::fromJson(const QJsonObject &obj, AiBuildingWall &out, QStri
     }
     if (!AiAxisAnchor::fromJson(obj.value(QStringLiteral("from")).toObject(), w.from, errOut)) return false;
     if (!AiAxisAnchor::fromJson(obj.value(QStringLiteral("to")).toObject(), w.to, errOut)) return false;
+    w.extra = unknownFields(obj, {"id", "level", "type", "from", "to", "height_to_level"});
     out = w;
     return true;
 }
@@ -716,7 +742,7 @@ QJsonObject AiBuildingOpening::toJson() const
     if (!swing.isEmpty()) {
         obj.insert(QStringLiteral("swing"), swing);
     }
-    return obj;
+    return withExtra(obj, extra);
 }
 
 bool AiBuildingOpening::fromJson(const QJsonObject &obj, AiBuildingOpening &out, QString *errOut)
@@ -740,6 +766,7 @@ bool AiBuildingOpening::fromJson(const QJsonObject &obj, AiBuildingOpening &out,
             return false;
         }
     }
+    o.extra = unknownFields(obj, {"id", "mark", "kind", "host_wall_id", "offset_mm", "width_mm", "height_mm", "sill_mm", "swing"});
     out = o;
     return true;
 }
@@ -757,7 +784,7 @@ QJsonObject AiBuildingShaft::toJson() const
     if (!meta.isEmpty()) {
         obj.insert(QStringLiteral("meta"), meta);
     }
-    return obj;
+    return withExtra(obj, extra);
 }
 
 bool AiBuildingShaft::fromJson(const QJsonObject &obj, AiBuildingShaft &out, QString *errOut)
@@ -779,6 +806,7 @@ bool AiBuildingShaft::fromJson(const QJsonObject &obj, AiBuildingShaft &out, QSt
     if (obj.value(QStringLiteral("meta")).isObject()) {
         s.meta = obj.value(QStringLiteral("meta")).toObject();
     }
+    s.extra = unknownFields(obj, {"id", "kind", "levels", "anchor", "width_mm", "depth_mm", "meta"});
     out = s;
     return true;
 }
@@ -850,7 +878,7 @@ QJsonObject AiBuildingRoom::toJson() const
     if (!wallIds.isEmpty()) {
         obj.insert(QStringLiteral("wall_ids"), QJsonArray::fromStringList(wallIds));
     }
-    return obj;
+    return withExtra(obj, extra);
 }
 
 bool AiBuildingRoom::fromJson(const QJsonObject &obj, AiBuildingRoom &out, QString *errOut)
@@ -892,19 +920,17 @@ bool AiBuildingRoom::fromJson(const QJsonObject &obj, AiBuildingRoom &out, QStri
     }
     if (obj.value(QStringLiteral("polygon_mm")).isArray()) {
         const QJsonArray pArr = obj.value(QStringLiteral("polygon_mm")).toArray();
-        for (const QJsonValue &pv : pArr) {
-            if (pv.isArray()) {
-                const QJsonArray xy = pv.toArray();
-                if (xy.size() >= 2) {
-                    r.polygonMm.append(AiPoint2dMm{xy.at(0).toDouble(), xy.at(1).toDouble()});
-                }
-            } else if (pv.isObject()) {
-                const QJsonObject po = pv.toObject();
-                r.polygonMm.append(AiPoint2dMm{
-                    po.value(QStringLiteral("x")).toDouble(po.value(QStringLiteral("x_mm")).toDouble()),
-                    po.value(QStringLiteral("y")).toDouble(po.value(QStringLiteral("y_mm")).toDouble())
-                });
+        for (int i = 0; i < pArr.size(); ++i) {
+            const QJsonArray xy = pArr.at(i).toArray();
+            const QJsonObject po = pArr.at(i).toObject();
+            const QJsonValue vx = !xy.isEmpty() ? xy.at(0) : po.contains(QStringLiteral("x")) ? po.value(QStringLiteral("x")) : po.value(QStringLiteral("x_mm"));
+            const QJsonValue vy = !xy.isEmpty() ? xy.at(1) : po.contains(QStringLiteral("y")) ? po.value(QStringLiteral("y")) : po.value(QStringLiteral("y_mm"));
+            AiPoint2dMm pt;
+            if (!readFiniteDouble(vx, pt.xMm) || !readFiniteDouble(vy, pt.yMm)) {
+                if (errOut) *errOut = QStringLiteral("Помещение '%1': точка %2 в 'polygon_mm' должна быть парой чисел [x, y].").arg(r.id).arg(i + 1);
+                return false;
             }
+            r.polygonMm.append(pt);
         }
         if (r.polygonMm.size() >= 3 && !r.hasBoundsMm) {
             double minX = r.polygonMm.first().xMm, maxX = minX;
@@ -922,6 +948,7 @@ bool AiBuildingRoom::fromJson(const QJsonObject &obj, AiBuildingRoom &out, QStri
     if (obj.value(QStringLiteral("wall_ids")).isArray()) {
         r.wallIds = readStringList(obj.value(QStringLiteral("wall_ids")).toArray());
     }
+    r.extra = unknownFields(obj, {"id", "number", "name", "level", "area_m2", "bounds_mm", "bounds_axes", "bounds_axes_or_mm", "polygon_mm", "wall_ids"});
     out = r;
     return true;
 }
@@ -929,14 +956,14 @@ bool AiBuildingRoom::fromJson(const QJsonObject &obj, AiBuildingRoom &out, QStri
 QJsonObject AiBuildingRoof::toJson() const
 {
     if (!present) return QJsonObject{};
-    return QJsonObject{
+    return withExtra(QJsonObject{
         {QStringLiteral("type"), type},
         {QStringLiteral("base_level"), baseLevel},
         {QStringLiteral("ridge_elevation_mm"), ridgeElevationMm},
         {QStringLiteral("slope_deg"), slopeDeg},
         {QStringLiteral("overhang_mm"), overhangMm},
         {QStringLiteral("ridge_axis"), ridgeAxis}
-    };
+    }, extra);
 }
 
 bool AiBuildingRoof::fromJson(const QJsonObject &obj, AiBuildingRoof &out, QString *errOut)
@@ -966,20 +993,21 @@ bool AiBuildingRoof::fromJson(const QJsonObject &obj, AiBuildingRoof &out, QStri
         if (errOut) *errOut = QStringLiteral("Поле 'roof.overhang_mm' должно быть числом.");
         return false;
     }
+    r.extra = unknownFields(obj, {"type", "roof_type", "base_level", "ridge_axis", "ridge_elevation_mm", "slope_deg", "overhang_mm"});
     out = r;
     return true;
 }
 
 QJsonObject AiElectricalGroup::toJson() const
 {
-    return QJsonObject{
+    return withExtra(QJsonObject{
         {QStringLiteral("id"), id},
         {QStringLiteral("name"), name},
         {QStringLiteral("power_kw"), powerKw},
         {QStringLiteral("voltage_v"), voltageV},
         {QStringLiteral("breaker"), breaker},
         {QStringLiteral("cable"), cable}
-    };
+    }, extra);
 }
 
 bool AiElectricalGroup::fromJson(const QJsonObject &obj, AiElectricalGroup &out, QString *errOut)
@@ -999,6 +1027,7 @@ bool AiElectricalGroup::fromJson(const QJsonObject &obj, AiElectricalGroup &out,
             return false;
         }
     }
+    g.extra = unknownFields(obj, {"id", "name", "breaker", "cable", "power_kw", "voltage_v"});
     out = g;
     return true;
 }
@@ -1032,7 +1061,7 @@ QJsonObject AiElectricalPanel::toJson() const
     if (maxPowerKw > 0.0) obj.insert(QStringLiteral("max_power_kw"), maxPowerKw);
     if (!mainBreaker.isEmpty()) obj.insert(QStringLiteral("main_breaker"), mainBreaker);
     if (!inputCable.isEmpty()) obj.insert(QStringLiteral("input_cable"), inputCable);
-    return obj;
+    return withExtra(obj, extra);
 }
 
 bool AiElectricalPanel::fromJson(const QJsonObject &obj, AiElectricalPanel &out, QString *errOut)
@@ -1075,6 +1104,7 @@ bool AiElectricalPanel::fromJson(const QJsonObject &obj, AiElectricalPanel &out,
         if (!AiElectricalGroup::fromJson(gArr.at(i).toObject(), g, errOut)) return false;
         p.groups.append(g);
     }
+    p.extra = unknownFields(obj, {"id", "name", "level", "host_wall_id", "main_breaker", "input_cable", "offset_mm", "voltage_v", "cos_phi", "demand_factor", "max_power_kw", "groups"});
     out = p;
     return true;
 }
@@ -1082,12 +1112,12 @@ bool AiElectricalPanel::fromJson(const QJsonObject &obj, AiElectricalPanel &out,
 QJsonObject AiHeatingSpec::toJson() const
 {
     if (!present) return QJsonObject{};
-    return QJsonObject{
+    return withExtra(QJsonObject{
         {QStringLiteral("design_heat_loss_kw"), designHeatLossKw},
         {QStringLiteral("boiler_kw"), boilerKw},
         {QStringLiteral("boiler_room_id"), boilerRoomId},
         {QStringLiteral("radiators_count"), radiatorsCount}
-    };
+    }, extra);
 }
 
 bool AiHeatingSpec::fromJson(const QJsonObject &obj, AiHeatingSpec &out, QString *errOut)
@@ -1109,7 +1139,12 @@ bool AiHeatingSpec::fromJson(const QJsonObject &obj, AiHeatingSpec &out, QString
         return false;
     }
     h.boilerRoomId = obj.value(QStringLiteral("boiler_room_id")).toString().trimmed();
+    if (obj.contains(QStringLiteral("radiators_count")) && !obj.value(QStringLiteral("radiators_count")).isDouble()) {
+        if (errOut) *errOut = QStringLiteral("Поле 'mep.heating.radiators_count' должно быть числом.");
+        return false;
+    }
     h.radiatorsCount = obj.value(QStringLiteral("radiators_count")).toInt(0);
+    h.extra = unknownFields(obj, {"design_heat_loss_kw", "boiler_kw", "boiler_room_id", "radiators_count"});
     out = h;
     return true;
 }
@@ -1119,7 +1154,7 @@ QJsonObject AiMepSystem::toJson() const
     QJsonObject obj{{QStringLiteral("id"), id}};
     if (!name.isEmpty()) obj.insert(QStringLiteral("name"), name);
     if (!kind.isEmpty()) obj.insert(QStringLiteral("kind"), kind);
-    return obj;
+    return withExtra(obj, extra);
 }
 
 bool AiMepSystem::fromJson(const QJsonObject &obj, AiMepSystem &out, QString *errOut)
@@ -1132,6 +1167,7 @@ bool AiMepSystem::fromJson(const QJsonObject &obj, AiMepSystem &out, QString *er
     }
     s.name = obj.value(QStringLiteral("name")).toString().trimmed();
     s.kind = normKey(obj.value(QStringLiteral("kind")).toString());
+    s.extra = unknownFields(obj, {"id", "name", "kind"});
     out = s;
     return true;
 }
@@ -1159,7 +1195,7 @@ QJsonObject AiMepSegment::toJson() const
     if (!level.isEmpty()) obj.insert(QStringLiteral("level"), level);
     if (!material.isEmpty()) obj.insert(QStringLiteral("material"), material);
     if (!mark.isEmpty()) obj.insert(QStringLiteral("mark"), mark);
-    return obj;
+    return withExtra(obj, extra);
 }
 
 bool AiMepSegment::fromJson(const QJsonObject &obj, AiMepSegment &out, QString *errOut)
@@ -1202,6 +1238,7 @@ bool AiMepSegment::fromJson(const QJsonObject &obj, AiMepSegment &out, QString *
         if (errOut) *errOut = QStringLiteral("Участок '%1': неизвестный вид '%2' (допустимы pipe, duct, cable_tray).").arg(s.id, s.kind);
         return false;
     }
+    s.extra = unknownFields(obj, {"id", "kind", "start_mm", "end_mm", "diameter_mm", "width_mm", "height_mm", "system", "level", "material", "mark"});
     out = s;
     return true;
 }
@@ -1219,7 +1256,7 @@ QJsonObject AiMepTerminal::toJson() const
     if (!name.isEmpty()) obj.insert(QStringLiteral("name"), name);
     if (!material.isEmpty()) obj.insert(QStringLiteral("material"), material);
     if (!mark.isEmpty()) obj.insert(QStringLiteral("mark"), mark);
-    return obj;
+    return withExtra(obj, extra);
 }
 
 bool AiMepTerminal::fromJson(const QJsonObject &obj, AiMepTerminal &out, QString *errOut)
@@ -1241,6 +1278,7 @@ bool AiMepTerminal::fromJson(const QJsonObject &obj, AiMepTerminal &out, QString
     t.name = obj.value(QStringLiteral("name")).toString().trimmed();
     t.material = obj.value(QStringLiteral("material")).toString().trimmed();
     t.mark = obj.value(QStringLiteral("mark")).toString().trimmed();
+    t.extra = unknownFields(obj, {"id", "position_mm", "size_mm", "system", "level", "kind", "name", "material", "mark"});
     out = t;
     return true;
 }
@@ -1277,7 +1315,7 @@ QJsonObject AiBuildingMep::toJson() const
     insertList(QStringLiteral("systems"), systems);
     insertList(QStringLiteral("segments"), segments);
     insertList(QStringLiteral("terminals"), terminals);
-    return obj;
+    return withExtra(obj, extra);
 }
 
 bool AiBuildingMep::fromJson(const QJsonObject &obj, AiBuildingMep &out, QString *errOut)
@@ -1312,8 +1350,16 @@ bool AiBuildingMep::fromJson(const QJsonObject &obj, AiBuildingMep &out, QString
         !readObjectList(obj, QStringLiteral("terminals"), m.terminals, errOut)) {
         return false;
     }
+    m.extra = unknownFields(obj, {"electrical_panels", "heating", "systems", "segments", "terminals"});
     out = m;
     return true;
+}
+
+bool AiTwinArtifact::isExtractionSource() const
+{
+    // Twins extracted before the role was stored are recognised by the status that only extraction writes.
+    return extra.value(QStringLiteral("role")).toString() == QLatin1String("source") ||
+           (status == QLatin1String("in_sync") && logicalId.startsWith(QLatin1String("dwg_")));
 }
 
 QJsonObject AiTwinArtifact::toJson() const
@@ -1331,7 +1377,7 @@ QJsonObject AiTwinArtifact::toJson() const
     if (!fileSha256.isEmpty()) {
         obj.insert(QStringLiteral("file_sha256"), fileSha256);
     }
-    return obj;
+    return withExtra(obj, extra);
 }
 
 bool AiTwinArtifact::fromJson(const QJsonObject &obj, AiTwinArtifact &out, QString *errOut)
@@ -1348,6 +1394,7 @@ bool AiTwinArtifact::fromJson(const QJsonObject &obj, AiTwinArtifact &out, QStri
         if (errOut) *errOut = QStringLiteral("Артефакт '%1' не содержит 'path'.").arg(a.logicalId);
         return false;
     }
+    a.extra = unknownFields(obj, {"logical_id", "path", "kind", "depends_on", "status", "source_ir_sha256", "file_sha256"});
     out = a;
     return true;
 }
@@ -1440,21 +1487,21 @@ QJsonObject AiBuildingIr::toJson(bool includeArtifacts) const
         for (const AiGridAxis &a : grid.y) yArr.append(a.toJson());
         QJsonArray zArr;
         for (const AiBuildingLevel &l : levels) {
-            zArr.append(QJsonObject{
+            zArr.append(withExtra(QJsonObject{
                 {QStringLiteral("id"), l.id},
                 {QStringLiteral("name"), l.name},
                 {QStringLiteral("coord_mm"), l.elevationMm},
-                {QStringLiteral("meta"), QJsonObject{
+                {QStringLiteral("meta"), withExtra(QJsonObject{
                     {QStringLiteral("slab_thickness_mm"), l.slabThicknessMm},
                     {QStringLiteral("clear_height_mm"), l.clearHeightMm}
-                }}
-            });
+                }, l.extra.value(QStringLiteral("meta")).toObject())}
+            }, l.extra));
         }
-        QJsonObject datumsObj{
+        const QJsonObject datumsObj = withExtra(QJsonObject{
             {QStringLiteral("x"), xArr},
             {QStringLiteral("y"), yArr},
             {QStringLiteral("z"), zArr}
-        };
+        }, datumsExtra);
 
         QJsonObject domData = domainDataExtra;
         if (isAecDomain() || !wallTypes.isEmpty() || !walls.isEmpty() || !openings.isEmpty() ||
@@ -1491,7 +1538,7 @@ QJsonObject AiBuildingIr::toJson(bool includeArtifacts) const
             for (const AiTwinArtifact &a : artifacts) artArr.append(a.toJson());
             root.insert(QStringLiteral("artifacts"), artArr);
         }
-        return root;
+        return withExtra(root, rootExtra);
     }
 
     QJsonArray levelsArr;
@@ -1522,7 +1569,7 @@ QJsonObject AiBuildingIr::toJson(bool includeArtifacts) const
         for (const AiTwinArtifact &a : artifacts) artArr.append(a.toJson());
         root.insert(QStringLiteral("artifacts"), artArr);
     }
-    return root;
+    return withExtra(root, rootExtra);
 }
 
 QByteArray AiBuildingIr::toCanonicalModelJson() const
@@ -1539,7 +1586,12 @@ QString AiBuildingIr::computeModelSha256() const
 bool AiBuildingIr::fromJson(const QJsonObject &obj, AiBuildingIr &out, QString *errOut)
 {
     if (!obj.contains(QStringLiteral("schema_version")) || !obj.value(QStringLiteral("schema_version")).isDouble()) {
-        if (errOut) *errOut = QStringLiteral("Отсутствует или некорректен 'schema_version'.");
+        if (errOut) {
+            const QJsonValue v = obj.value(QStringLiteral("schema_version"));
+            *errOut = v.isUndefined() ? QStringLiteral("Отсутствует или некорректен 'schema_version': поля нет, нужно число %1.").arg(kSupportedSchemaVersion)
+                                      : QStringLiteral("Отсутствует или некорректен 'schema_version': нужно число %1 без кавычек. "
+                                                       "Все числа модели записываются числами, а не строками.").arg(kSupportedSchemaVersion);
+        }
         return false;
     }
     const int ver = obj.value(QStringLiteral("schema_version")).toInt(-1);
@@ -1679,6 +1731,19 @@ bool AiBuildingIr::fromJson(const QJsonObject &obj, AiBuildingIr &out, QString *
             if (errOut) *errOut = QStringLiteral("Отсутствует обязательный массив 'levels' или 'datums.z'.");
             return false;
         }
+    }
+
+    {
+        // Keys that another section replaces (levels next to datums, walls next to domain_data) are kept as they are too.
+        QStringList used{"schema_version", "domain", "project", "parameters", "nodes", "constraints", "datums", "domain_data", "artifacts"};
+        if (!obj.contains(QStringLiteral("datums"))) used << QStringLiteral("grid") << QStringLiteral("levels");
+        if (!obj.contains(QStringLiteral("domain_data")))
+            used << QStringLiteral("wall_types") << QStringLiteral("walls") << QStringLiteral("openings") << QStringLiteral("shafts")
+                 << QStringLiteral("rooms") << QStringLiteral("roof") << QStringLiteral("mep");
+        for (auto it = obj.begin(); it != obj.end(); ++it) {
+            if (!used.contains(it.key())) ir.rootExtra.insert(it.key(), it.value());
+        }
+        ir.datumsExtra = unknownFields(obj.value(QStringLiteral("datums")).toObject(), {"x", "y", "z"});
     }
 
     QJsonObject domainObj = obj;
@@ -1859,17 +1924,7 @@ bool AiBuildingIr::saveToFile(const QString &filePath, QString *errOut) const
         if (errOut) *errOut = QStringLiteral("Не удалось создать каталог '%1'.").arg(fi.absolutePath());
         return false;
     }
-    QFile f(cleanPath);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (errOut) *errOut = QStringLiteral("Не удалось записать '%1': %2").arg(cleanPath, f.errorString());
-        return false;
-    }
-    const QByteArray bytes = QJsonDocument(toJson(true)).toJson(QJsonDocument::Indented);
-    if (f.write(bytes) != bytes.size()) {
-        if (errOut) *errOut = QStringLiteral("Ошибка записи '%1': %2").arg(cleanPath, f.errorString());
-        return false;
-    }
-    return true;
+    return AiFileBoundaryPolicy::writeFileAtomic(cleanPath, QJsonDocument(toJson(true)).toJson(QJsonDocument::Indented), errOut);
 }
 
 bool AiBuildingIr::resolveAnchor(const AiAxisAnchor &anchor, AiPoint2dMm &out, QString *errOut) const
@@ -3396,6 +3451,8 @@ void AiBuildingIr::runAecDomainValidation(AiIrValidationReport &report) const
                  QStringLiteral("Мощность котла (%1 кВт) меньше расчётных теплопотерь (%2 кВт).")
                      .arg(mep.heating.boilerKw, 0, 'f', 1).arg(mep.heating.designHeatLossKw, 0, 'f', 1));
     }
+
+    AiTwinGeometryChecks::run(*this, report);
 
     report.summary = QJsonObject{
         {QStringLiteral("project_code"), project.code},

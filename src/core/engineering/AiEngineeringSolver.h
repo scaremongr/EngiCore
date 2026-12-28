@@ -11,7 +11,7 @@
 /// - Enforces strict step, memory, recursion, matrix-size, and wall-clock time budgets (<= 2000 ms default).
 /// - Supports multi-line scripts with variables, user functions, inline lambdas, if/else, while/for loops,
 ///   vectors and matrices, Gaussian elimination with partial pivoting (`solve_linear`),
-///   Brent/secant root finding (`solve_root`), tabular aggregations, assertions, and
+///   Brent root finding on a sign change (`solve_root`), tabular aggregations, assertions, and
 ///   full SI dimensional algebra `[L, M, T, I, Theta, N]` with unit literals (`12.5_kN`, `4200_mm`)
 ///   and conversion (`to(x, "kN*m")` / `x.to("kN*m")`).
 class AICORE_EXPORT AiEngineeringSolver

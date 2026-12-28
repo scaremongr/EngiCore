@@ -68,15 +68,21 @@ set(AICORE_CORE_HEADERS
     src/core/artifacts/AiDraftTransaction.h
     src/core/artifacts/AiWorkspaceOverlay.h
     src/core/AiLlmClient.h
+    src/core/AiMessageDialect.h
     src/core/contracts/AiContractValidator.h
     src/core/contracts/AiCoreContracts.h
     src/core/documents/AiNativeOfficeRenderer.h
     src/core/documents/AiOoxmlPackage.h
     src/core/documents/AiOfficeConversionAdapter.h
     src/core/documents/AiVolumeReleaseAssembler.h
+    src/core/documents/AiExcelCellText.h
     src/core/documents/AiExcelFormulaEvaluator.h
+    src/core/documents/AiExcelSpecReader.h
     src/core/documents/AiExcelWorkbookModel.h
     src/core/documents/AiPdfDocumentReader.h
+    src/core/documents/AiPdfMerger.h
+    src/core/documents/AiPdfPreflight.h
+    src/core/documents/AiPdfObjects.h
     src/core/documents/AiPdfVectorExtractor.h
     src/core/documents/AiPdfVisualDiffEngine.h
     src/core/documents/AiRasterToCadVectorizer.h
@@ -86,11 +92,17 @@ set(AICORE_CORE_HEADERS
     src/core/documents/AiWordPackageMerger.h
     src/core/documents/AiWordReviewEngine.h
     src/core/documents/AiWordSchemaAndIds.h
+    src/core/documents/AiWordReadableText.h
+    src/core/documents/AiWordTextOps.h
+    src/core/documents/AiWordXmlTools.h
     src/core/documents/AiWordStructureEditor.h
     src/core/documents/AiWordTemplateGenerator.h
     src/core/documents/AiWordVisualPreviewEngine.h
     src/core/engineering/AiBcfIssueExporter.h
+    src/core/engineering/AiCalcInputReader.h
     src/core/engineering/AiCalcRegistry.h
+    src/core/engineering/AiEngineeringTables.h
+    src/core/engineering/AiIso286.h
     src/core/engineering/AiEngineeringSolver.h
     src/core/engineering/AiCrossSourceLinker.h
     src/core/engineering/AiIfc2dSlicer.h
@@ -98,9 +110,14 @@ set(AICORE_CORE_HEADERS
     src/core/engineering/AiIfcBuilder.h
     src/core/engineering/AiIfcGeometryProvider.h
     src/core/engineering/AiIfcModelIndex.h
+    src/core/engineering/AiIfcStepFile.h
+    src/core/engineering/AiIfcShapeReader.h
+    src/core/engineering/AiSolidMesh.h
+    src/core/engineering/AiPlanOutline.h
     src/core/engineering/AiMaterialCatalog.h
     src/core/engineering/AiParametric3dEngine.h
     src/core/engineering/AiStepExchange.h
+    src/core/engineering/AiSolidMeshKernel.h
     src/core/engineering/AiIfcRevisionDiffer.h
     src/core/engineering/AiIncrementalDisciplineRegister.h
     src/core/engineering/AiMepGraphCalcVerifier.h
@@ -150,6 +167,7 @@ set(AICORE_CORE_HEADERS
     src/core/twin/AiBuildingIr.h
     src/core/twin/AiLayout2dEngine.h
     src/core/twin/AiTwinDomainPack.h
+    src/core/twin/AiTwinGeometryChecks.h
     src/core/twin/AiTwinDwgProjector.h
     src/core/twin/AiTwinDwgExtractor.h
     src/core/twin/AiProjectTwinSync.h
@@ -193,15 +211,20 @@ set(AICORE_CORE_SOURCES
     src/core/artifacts/AiDraftTransaction.cpp
     src/core/artifacts/AiWorkspaceOverlay.cpp
     src/core/AiLlmClient.cpp
+    src/core/AiMessageDialect.cpp
     src/core/contracts/AiContractValidator.cpp
     src/core/contracts/AiCoreContracts.cpp
     src/core/documents/AiNativeOfficeRenderer.cpp
     src/core/documents/AiOoxmlPackage.cpp
     src/core/documents/AiOfficeConversionAdapter.cpp
     src/core/documents/AiVolumeReleaseAssembler.cpp
+    src/core/documents/AiExcelCellText.cpp
     src/core/documents/AiExcelFormulaEvaluator.cpp
+    src/core/documents/AiExcelSpecReader.cpp
     src/core/documents/AiExcelWorkbookModel.cpp
     src/core/documents/AiPdfDocumentReader.cpp
+    src/core/documents/AiPdfMerger.cpp
+    src/core/documents/AiPdfPreflight.cpp
     src/core/documents/AiPdfVectorExtractor.cpp
     src/core/documents/AiPdfVisualDiffEngine.cpp
     src/core/documents/AiRasterToCadVectorizer.cpp
@@ -215,7 +238,9 @@ set(AICORE_CORE_SOURCES
     src/core/documents/AiWordTemplateGenerator.cpp
     src/core/documents/AiWordVisualPreviewEngine.cpp
     src/core/engineering/AiBcfIssueExporter.cpp
+    src/core/engineering/AiCalcInputReader.cpp
     src/core/engineering/AiCalcRegistry.cpp
+    src/core/engineering/AiIso286.cpp
     src/core/engineering/AiEngineeringSolver.cpp
     src/core/engineering/AiCrossSourceLinker.cpp
     src/core/engineering/AiIfc2dSlicer.cpp
@@ -223,9 +248,16 @@ set(AICORE_CORE_SOURCES
     src/core/engineering/AiIfcBuilder.cpp
     src/core/engineering/AiIfcGeometryProvider.cpp
     src/core/engineering/AiIfcModelIndex.cpp
+    src/core/engineering/AiIfcStepFile.cpp
+    src/core/engineering/AiIfcShapeReader.cpp
+    src/core/engineering/AiSolidMesh.cpp
+    src/core/engineering/AiPlanOutline.cpp
+    src/core/engineering/AiIfcSchemaTable.cpp
     src/core/engineering/AiMaterialCatalog.cpp
     src/core/engineering/AiParametric3dEngine.cpp
     src/core/engineering/AiStepExchange.cpp
+    src/core/engineering/AiSolidMeshKernel.cpp
+    src/core/engineering/AiStepReader.cpp
     src/core/engineering/AiIfcRevisionDiffer.cpp
     src/core/engineering/AiIncrementalDisciplineRegister.cpp
     src/core/engineering/AiMepGraphCalcVerifier.cpp
@@ -275,6 +307,7 @@ set(AICORE_CORE_SOURCES
     src/core/twin/AiBuildingIr.cpp
     src/core/twin/AiLayout2dEngine.cpp
     src/core/twin/AiTwinDomainPack.cpp
+    src/core/twin/AiTwinGeometryChecks.cpp
     src/core/twin/AiTwinDwgProjector.cpp
     src/core/twin/AiTwinDwgExtractor.cpp
     src/core/twin/AiProjectTwinSync.cpp
@@ -460,7 +493,7 @@ if(AICORE_BUILD_UI AND AICORE_BUILD_APP)
     if(MSVC)
         target_compile_options(AiEngineer PRIVATE /Zc:__cplusplus /MP /utf-8)
         # Same policy as AiCore/AiCoreUi: the app must start without the optional Qt6Pdf.dll.
-        target_link_libraries(AiEngineer PRIVATE delayimp)
+        target_link_libraries(AiEngineer PRIVATE delayimp advapi32)
         target_link_options(AiEngineer PRIVATE
             $<$<CONFIG:Debug>:/DELAYLOAD:Qt6Pdfd.dll>
             $<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:Qt6Pdf.dll>
@@ -782,6 +815,16 @@ if(AICORE_BUILD_TESTS)
         target_compile_options(AiCoreSdkTests PRIVATE /Zc:__cplusplus /utf-8 /bigobj)
     endif()
     add_test(NAME AiCoreSdkTests COMMAND AiCoreSdkTests -v1 -o -,txt)
+
+    # Tests never read or change the settings of the person who runs them.
+    get_property(_test_tgts DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    list(FILTER _test_tgts INCLUDE REGEX "^AiCore.*Tests$")
+    foreach(_test_tgt IN LISTS _test_tgts)
+        target_sources(${_test_tgt} PRIVATE tests/AiTestIsolation.cpp)
+        if(WIN32)
+            target_link_libraries(${_test_tgt} PRIVATE advapi32)
+        endif()
+    endforeach()
 endif()
 
 # =============================================================================

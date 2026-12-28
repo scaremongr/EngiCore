@@ -13,6 +13,7 @@ RUN_HEADLESS=0
 RUN_SDK_SAMPLE=0
 TARGETS=()
 TESTS=()
+AUDITS=()
 
 usage() {
     cat <<'EOF'
@@ -23,6 +24,7 @@ Options:
   --cad                  Parity check + dwg_core (net8.0) build & self-test only
   --all                  Parity + CAD self-test + full CMake build + all QTest + smoke + ctest
   --headless             Also configure, build, and test AiCore headless (AICORE_BUILD_UI=OFF)
+  --audit [Name]         Run the independent audits (tests/independent) on the existing build_linux, all or one (repeatable)
   --sdk-sample           Install SDK to temp prefix and build+run examples/sdk_dms_host_sample out-of-tree
   --target <name>        CMake target to build in --fast mode (repeatable)
   --test <Bin[:Slot]>    QTest binary (and optional slot) to run in --fast mode (repeatable)
@@ -39,6 +41,7 @@ while [[ $# -gt 0 ]]; do
         --cad) MODE="cad"; shift ;;
         --all) MODE="all"; shift ;;
         --headless) RUN_HEADLESS=1; shift ;;
+        --audit) MODE="audit"; shift; if [[ $# -gt 0 && "$1" != -* ]]; then AUDITS+=("$1"); shift; fi ;;
         --sdk-sample) RUN_SDK_SAMPLE=1; shift ;;
         --target) TARGETS+=("$2"); shift 2 ;;
         --test) TESTS+=("$2"); shift 2 ;;
@@ -237,6 +240,42 @@ check_build_parity
 
 if [[ "$MODE" == "cad" ]]; then
     build_and_test_cad
+    exit 0
+fi
+
+# The expected values of these audits come from standards, hand calculation and other programs, see docs/audit/README.md.
+if [[ "$MODE" == "audit" ]]; then
+    if [[ ${#AUDITS[@]} -eq 0 ]]; then
+        for f in "$ROOT"/tests/independent/engines/tst_Audit*.cpp; do
+            n="$(basename "$f" .cpp)"
+            AUDITS+=("${n#tst_Audit}")
+        done
+    fi
+    # The audits open the program and its chats: they must not see the data of the person who runs them.
+    AUDIT_DATA="$(mktemp -d "${TMPDIR:-/tmp}/aicore_audit_XXXXXX")"
+    trap 'rm -rf "$AUDIT_DATA"' EXIT
+    export XDG_CONFIG_HOME="$AUDIT_DATA/config" XDG_DATA_HOME="$AUDIT_DATA/data" XDG_CACHE_HOME="$AUDIT_DATA/cache"
+    mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"
+    export AICORE_DWG_CORE="${AICORE_DWG_CORE:-$ROOT/dwg_core/bin/Release/net8.0/AiDwgCore}"
+    export AUDIT_OUT="${AUDIT_OUT:-$ROOT/build_linux/audit}" AUDIT_TIMEOUT="${AUDIT_TIMEOUT:-2400}"
+    [[ -x "$AICORE_DWG_CORE" ]] || { echo "ERROR: $AICORE_DWG_CORE not found, run --cad first" >&2; exit 2; }
+    bad=()
+    for n in "${AUDITS[@]}"; do
+        log="$LOGS/audit_${n}_linux.txt"
+        status=0
+        bash "$ROOT/tests/independent/engines/run_audit.sh" "$n" -maxwarnings 0 >"$log" 2>&1 || status=$?
+        totals="$(grep -a '^Totals:' "$log" | tail -1 || true)"
+        echo "    $n: ${totals:-no totals, exit code $status}"
+        if [[ "$status" -ne 0 || -z "$totals" ]]; then
+            if [[ -n "$totals" ]]; then grep -a '^FAIL!' "$log" | head -20 || true; else tail -5 "$log"; fi
+            bad+=("$n")
+        fi
+    done
+    if [[ ${#bad[@]} -gt 0 ]]; then
+        echo "ERROR: independent audits failed: ${bad[*]} (logs in $LOGS)" >&2
+        exit 1
+    fi
+    echo "==> Independent audits PASSED."
     exit 0
 fi
 

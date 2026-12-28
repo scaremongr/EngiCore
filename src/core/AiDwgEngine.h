@@ -108,4 +108,18 @@ private:
                                          QJsonArray &autoZoomMetaOut);
 };
 
+/// While it exists, every drawing request of this thread carries the folder limits of the tool call `args`,
+/// also when the engine function in between does not know about them.
+class AICORE_EXPORT AiDwgBoundaryScope
+{
+public:
+    explicit AiDwgBoundaryScope(const QJsonObject &args);
+    ~AiDwgBoundaryScope();
+    AiDwgBoundaryScope(const AiDwgBoundaryScope &) = delete;
+    AiDwgBoundaryScope &operator=(const AiDwgBoundaryScope &) = delete;
+
+private:
+    QJsonObject mPrevious;
+};
+
 #endif // AIDWGENGINE_H

@@ -5,6 +5,7 @@
 #include "twin/AiTwinDwgProjector.h"
 
 #include <QJsonObject>
+#include <QMap>
 #include <QString>
 #include <QStringList>
 
@@ -24,7 +25,7 @@ struct AICORE_EXPORT AiIfcSliceOptions
     double requestedScaleDenom = 0.0;
     QString projectCode;
     QString projectName;
-    QString stage = QStringLiteral("П");
+    QString stage; // empty when not given
     QString titleBlockMassText;
     QString titleBlockMaterial;
     int titleBlockForm = 0; // 0 = auto (Form 1 when mass provided for RU_GOST, else Form 3)
@@ -43,6 +44,11 @@ struct AICORE_EXPORT AiIfcSliceResult
     int slicedPlansCount = 0;
     int slicedSectionsCount = 0;
     int slicedFacadesCount = 0;
+    QStringList warnings;                 // what the views do not show or show approximately
+    QMap<QString, int> unsupportedByClass;
+    QMap<QString, int> approximatedByClass;
+    QMap<QString, int> withoutBodyByClass;
+    QMap<QString, int> notDrawnByClass;
     QJsonObject dwgBuildResult;
 
     QJsonObject toJson() const;

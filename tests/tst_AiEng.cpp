@@ -22,6 +22,7 @@
 #include "engineering/AiMepGraphCalcVerifier.h"
 #include "engineering/AiMepGraphExtractor.h"
 #include "engineering/AiSpatialClashEngine.h"
+#include "engineering/AiStepExchange.h"
 #include "twin/AiBuildingIr.h"
 
 #include <QDateTime>
@@ -31,6 +32,7 @@
 #include <QFileInfo>
 #include <QImage>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QSet>
@@ -44,10 +46,17 @@ class tst_AiEng : public QObject
     Q_OBJECT
 
 private slots:
+    void testStepReaderAgreesWithOpenCascade_data();
+    void testStepReaderAgreesWithOpenCascade();
+    void testStepReaderSaysWhatItCouldNotRead_data();
+    void testStepReaderSaysWhatItCouldNotRead();
+    void testStepReaderReportsEveryCutFile();
+    void testStepReaderScalesAndMirrorsMappedBodies();
     void testEng01SyntheticIfc2x3Ifc4ParitySchemaGuardAndDefects();
     void testEng02IfcModelIndexTransformsCyclesCancellationAndResourceMetrics();
     void testEng03IfcRevisionDiffRenumberingMoveDuplicatesAndDualAddresses();
     void testEng04IfcGeometryExtrusionOpeningCutMappedReuseAndUnsupportedGuard();
+    void testIfcSolidShapesHaveExactVolumes();
     void testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInputGuard();
     void testEng06CrossSourceReconciliationProvenanceXrefDedupAndStaleCheck();
     void testEng07SpatialClash3DVsSeparatedZTouchUnknownElevationAndCoordMismatch();
@@ -68,6 +77,16 @@ private slots:
     void testIfcPolygonalFaceSetAndCompactMechanicalSlicing();
     void testBuildCad3dParametricAndScriptAdapters();
     void testW312EngineeringSolverLinearRootUnitsAndSandbox();
+    void testMaterialNames_data();
+    void testMaterialNames();
+    void testMaterialOverridesAndMass();
+    void testRegistryInputReading_data();
+    void testRegistryInputReading();
+    void testSimpleCalcModes_data();
+    void testSimpleCalcModes();
+    void testNotebookStrictness_data();
+    void testNotebookStrictness();
+    void testNotebookRecursionAndLimits();
     void testW313NormativeCalcsAndEngineeringToolWiring();
     void testW317Native3dCsgHlrSlabOpeningsAndHipRoof();
     void testS301AutoZoomIssuesOnA1Sheet();
@@ -470,8 +489,15 @@ void tst_AiEng::testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInput
     QVERIFY(AiCalcRegistry::resolveProfile(QStringLiteral("gost_32144_2013"), &profGost));
     QVERIFY(AiCalcRegistry::resolveProfile(QStringLiteral("pue_legacy_380"), &profPue));
     QVERIFY(AiCalcRegistry::resolveProfile(QStringLiteral("nec_us_480"), &profNec));
-    QCOMPARE(profGost.threePhaseVoltageV, 400.0);
-    QCOMPARE(profGost.singlePhaseVoltageV, 230.0);
+    // ГОСТ 32144-2013, п. 4.2.2: стандартное номинальное напряжение низковольтных сетей 220/380 В.
+    QCOMPARE(profGost.threePhaseVoltageV, 380.0);
+    QCOMPARE(profGost.singlePhaseVoltageV, 220.0);
+    // 230/400 В задаёт ГОСТ 29322-2014 (IEC 60038); это профиль по умолчанию.
+    AiCalcProfile profIec;
+    QVERIFY(AiCalcRegistry::resolveProfile(QString(), &profIec));
+    QCOMPARE(profIec.id, QStringLiteral("gost_29322_2014"));
+    QCOMPARE(profIec.threePhaseVoltageV, 400.0);
+    QCOMPARE(profIec.singlePhaseVoltageV, 230.0);
     QCOMPARE(profPue.threePhaseVoltageV, 380.0);
     QCOMPARE(profPue.singlePhaseVoltageV, 220.0);
     QCOMPARE(profNec.threePhaseVoltageV, 480.0);
@@ -506,7 +532,7 @@ void tst_AiEng::testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInput
         if (iv.name == QStringLiteral("L_m") && iv.source == QStringLiteral("model_extracted") && std::abs(iv.value - 50.0) < 1e-6) {
             foundExtractedL = true;
         }
-        if (iv.name == QStringLiteral("U_v") && iv.source == QStringLiteral("profile_default") && std::abs(iv.value - 400.0) < 1e-6) {
+        if (iv.name == QStringLiteral("U_v") && iv.source == QStringLiteral("profile_default") && std::abs(iv.value - 380.0) < 1e-6) {
             foundDefaultU = true;
         }
     }
@@ -587,7 +613,7 @@ void tst_AiEng::testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInput
     });
     QVERIFY(gostTool.value(QStringLiteral("ok")).toBool());
     const QJsonObject gostRes = gostTool.value(QStringLiteral("result")).toObject();
-    QCOMPARE(gostRes.value(QStringLiteral("U_v")).toDouble(), 400.0);
+    QCOMPARE(gostRes.value(QStringLiteral("U_v")).toDouble(), 380.0); // ГОСТ 32144-2013, п. 4.2.2
     QCOMPARE(gostRes.value(QStringLiteral("calc_profile")).toString(), QStringLiteral("gost_32144_2013"));
 
     // 5. Cross-engine C++ AiCalcRegistry vs C# MepNetworkAnalyzer parity on identical electrical line
@@ -613,7 +639,7 @@ void tst_AiEng::testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInput
     });
     QVERIFY2(built.value(QStringLiteral("ok")).toBool(), qPrintable(built.value(QStringLiteral("error")).toString()));
 
-    for (const QString& profId : {QStringLiteral("gost_32144_2013"), QStringLiteral("pue_legacy_380")}) {
+    for (const QString& profId : {QStringLiteral("gost_29322_2014"), QStringLiteral("gost_32144_2013"), QStringLiteral("pue_legacy_380")}) {
         const QJsonObject mepCall = AiDwgEngine::analyzeMepNetwork(QJsonObject{
             {QStringLiteral("file_path"), dwgPath},
             {QStringLiteral("mode"), QStringLiteral("electrical")},
@@ -653,6 +679,126 @@ void tst_AiEng::testEng05CalcRegistryUnifiedProfilesProvenanceAndIncompleteInput
         QCOMPARE(cppUv, csVoltageV);
         QVERIFY(std::abs(cppRes.outputs.value(QStringLiteral("dU_percent")) - csDropPct) <= 0.01);
     }
+}
+
+void tst_AiEng::testIfcSolidShapesHaveExactVolumes()
+{
+    // Every body as one IfcBuildingElementProxy; the expected volume follows from the dimensions by hand.
+    constexpr double pi = 3.14159265358979323846;
+    struct Case { const char *name; const char *item; double volume; };
+    const Case cases[] = {
+        {"tapered", "IFCEXTRUDEDAREASOLIDTAPERED(#100,$,#5,3.,#101)", 7.0},                    // frustum 2x2 -> 1x1, h 3: 3/3 (4+1+2)
+        {"revolved 90", "IFCREVOLVEDAREASOLID(#102,$,#110,90.)", 1.0 * (pi / 2.0) * 3.0},      // Pappus: A R angle, degrees
+        {"revolved full", "IFCREVOLVEDAREASOLID(#102,$,#110,360.)", 1.0 * 2.0 * pi * 3.0},
+        {"swept disk", "IFCSWEPTDISKSOLID(#111,0.1,0.05,$,$)", pi * (0.01 - 0.0025) * 5.0},
+        {"I shape", "IFCEXTRUDEDAREASOLID(#103,$,#5,2.)", 2.0 * 0.0106},
+        {"I shape with fillets", "IFCEXTRUDEDAREASOLID(#104,$,#5,2.)", 2.0 * (0.0106 + 4.0 * 0.0001 * (1.0 - pi / 4.0))},
+        {"hollow circle", "IFCEXTRUDEDAREASOLID(#105,$,#5,2.)", 2.0 * pi * (0.25 - 0.16)},
+        {"ellipse", "IFCEXTRUDEDAREASOLID(#106,$,#5,2.)", 2.0 * pi * 2.0 * 1.0},
+        {"trapezium", "IFCEXTRUDEDAREASOLID(#107,$,#5,2.)", 2.0 * 0.5 * (3.0 + 1.0) * 2.0},
+        {"L shape", "IFCEXTRUDEDAREASOLID(#108,$,#5,2.)", 2.0 * (0.1 * 0.01 + 0.07 * 0.01)},
+        {"scaled profile", "IFCEXTRUDEDAREASOLID(#109,$,#5,1.)", 16.0},                        // 2x2 scaled twice
+        {"half disc", "IFCEXTRUDEDAREASOLID(#125,$,#5,1.)", pi / 2.0},
+        {"block minus cylinder", "IFCBOOLEANRESULT(.DIFFERENCE.,#130,#131)", 1.0 - pi * 0.0625},
+        {"block and cylinder", "IFCBOOLEANRESULT(.INTERSECTION.,#130,#131)", pi * 0.0625},
+        {"cone", "IFCRIGHTCIRCULARCONE(#6,3.,1.)", pi},
+        {"sphere", "IFCSPHERE(#6,1.)", 4.0 / 3.0 * pi},
+        {"pyramid", "IFCRECTANGULARPYRAMID(#6,2.,3.,4.)", 8.0},
+        {"bounded half space", "IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#132,#133)", 10.0},      // 4x1x3 minus 2x1x1
+        {"chain of clippings", "IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#134,#133)", 6.0},       // first cut at z = 2 -> 8, then 2x1x1
+        {"brep with a cavity", "IFCFACETEDBREPWITHVOIDS(#200,(#300))", 7.0},
+    };
+    QByteArray data =
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','',(''),(''),'','','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
+        "#1=IFCPROJECT('0000000000000000000600',$,'P',$,$,$,$,$,#2);\n#2=IFCUNITASSIGNMENT((#3,#7));\n#3=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+        "#4=IFCCARTESIANPOINT((0.,0.,0.));\n#5=IFCDIRECTION((0.,0.,1.));\n#6=IFCAXIS2PLACEMENT3D(#4,$,$);\n"
+        "#7=IFCCONVERSIONBASEDUNIT($,.PLANEANGLEUNIT.,'DEGREE',#8);\n#8=IFCMEASUREWITHUNIT(IFCPLANEANGLEMEASURE(0.0174532925199433),#9);\n"
+        "#9=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);\n"
+        "#100=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);\n#101=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,1.);\n"
+        "#102=IFCRECTANGLEPROFILEDEF(.AREA.,$,#112,1.,1.);\n#112=IFCAXIS2PLACEMENT2D(#113,$);\n#113=IFCCARTESIANPOINT((3.,0.));\n"
+        "#110=IFCAXIS1PLACEMENT(#4,#114);\n#114=IFCDIRECTION((0.,1.,0.));\n"
+        "#111=IFCPOLYLINE((#4,#115,#116));\n#115=IFCCARTESIANPOINT((2.,0.,0.));\n#116=IFCCARTESIANPOINT((2.,3.,0.));\n"
+        "#103=IFCISHAPEPROFILEDEF(.AREA.,$,$,0.2,0.3,0.01,0.02,$,$,$);\n#104=IFCISHAPEPROFILEDEF(.AREA.,$,$,0.2,0.3,0.01,0.02,0.01,$,$);\n"
+        "#105=IFCCIRCLEHOLLOWPROFILEDEF(.AREA.,$,$,0.5,0.1);\n#106=IFCELLIPSEPROFILEDEF(.AREA.,$,$,2.,1.);\n"
+        "#107=IFCTRAPEZIUMPROFILEDEF(.AREA.,$,$,3.,1.,2.,0.5);\n#108=IFCLSHAPEPROFILEDEF(.AREA.,$,$,0.08,0.1,0.01,$,$,$);\n"
+        "#109=IFCDERIVEDPROFILEDEF(.AREA.,$,#100,#117,$);\n#117=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#118,2.);\n#118=IFCCARTESIANPOINT((0.,0.));\n"
+        "#120=IFCCIRCLE(#121,1.);\n#121=IFCAXIS2PLACEMENT2D(#118,$);\n"
+        "#122=IFCTRIMMEDCURVE(#120,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(180.)),.T.,.PARAMETER.);\n"
+        "#123=IFCPOLYLINE((#126,#127));\n#126=IFCCARTESIANPOINT((-1.,0.));\n#127=IFCCARTESIANPOINT((1.,0.));\n"
+        "#124=IFCCOMPOSITECURVE((#128,#129),.F.);\n#128=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#122);\n#129=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#123);\n"
+        "#125=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#124);\n"
+        "#130=IFCBLOCK(#6,1.,1.,1.);\n#131=IFCRIGHTCIRCULARCYLINDER(#135,3.,0.25);\n#135=IFCAXIS2PLACEMENT3D(#136,$,$);\n#136=IFCCARTESIANPOINT((0.5,0.5,-1.));\n"
+        "#132=IFCBLOCK(#6,4.,1.,3.);\n#133=IFCPOLYGONALBOUNDEDHALFSPACE(#137,.F.,#6,#139);\n#137=IFCPLANE(#138);\n"
+        "#138=IFCAXIS2PLACEMENT3D(#140,$,$);\n#140=IFCCARTESIANPOINT((0.,0.,2.));\n"
+        "#139=IFCPOLYLINE((#118,#141,#142,#143,#118));\n#141=IFCCARTESIANPOINT((2.,0.));\n#142=IFCCARTESIANPOINT((2.,1.));\n#143=IFCCARTESIANPOINT((0.,1.));\n"
+        "#134=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#132,#144);\n#144=IFCHALFSPACESOLID(#145,.T.);\n#145=IFCPLANE(#146);\n"
+        "#146=IFCAXIS2PLACEMENT3D(#147,$,$);\n#147=IFCCARTESIANPOINT((0.,0.,1.));\n";
+    // Two cubes as closed shells: 2 m, and 1 m inside it.
+    const auto cube = [&data](int id, double lo, double hi) {
+        const int faces[6][4] = {{0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4}, {2, 3, 7, 6}, {3, 0, 4, 7}, {1, 2, 6, 5}};
+        for (int i = 0; i < 8; ++i) {
+            const double x = i == 1 || i == 2 || i == 5 || i == 6 ? hi : lo, y = i == 2 || i == 3 || i == 6 || i == 7 ? hi : lo, z = i > 3 ? hi : lo;
+            data += QStringLiteral("#%1=IFCCARTESIANPOINT((%2,%3,%4));\n").arg(id + 1 + i).arg(x, 0, 'f', 2).arg(y, 0, 'f', 2).arg(z, 0, 'f', 2).toLatin1();
+        }
+        QStringList refs;
+        for (int f = 0; f < 6; ++f) {
+            data += QStringLiteral("#%1=IFCPOLYLOOP((#%2,#%3,#%4,#%5));\n").arg(id + 20 + f).arg(id + 1 + faces[f][0]).arg(id + 1 + faces[f][1])
+                        .arg(id + 1 + faces[f][2]).arg(id + 1 + faces[f][3]).toLatin1();
+            data += QStringLiteral("#%1=IFCFACEOUTERBOUND(#%2,.T.);\n#%3=IFCFACE((#%1));\n").arg(id + 30 + f).arg(id + 20 + f).arg(id + 40 + f).toLatin1();
+            refs << QStringLiteral("#%1").arg(id + 40 + f);
+        }
+        data += QStringLiteral("#%1=IFCCLOSEDSHELL((%2));\n").arg(id).arg(refs.join(QLatin1Char(','))).toLatin1();
+    };
+    cube(200, 0.0, 2.0);
+    cube(300, 0.5, 1.5);
+    int id = 1000;
+    for (const Case &c : cases) {
+        data += QStringLiteral("#%1=%2;\n#%3=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#%1));\n#%4=IFCPRODUCTDEFINITIONSHAPE($,$,(#%3));\n"
+                               "#%5=IFCBUILDINGELEMENTPROXY('00000000000000000%1',$,'%6',$,$,$,#%4,$,$);\n")
+                    .arg(id).arg(QLatin1String(c.item)).arg(id + 1).arg(id + 2).arg(id + 3).arg(QLatin1String(c.name)).toLatin1();
+        id += 10;
+    }
+    // A 4 x 0.3 x 3 wall made of two layers, with a round opening of radius 0.5 on the wall itself.
+    data += "#2000=IFCWALL('0000000000000000002000',$,'Layered',$,$,$,$,$,$);\n"
+            "#2001=IFCBLOCK(#6,4.,0.1,3.);\n#2002=IFCSHAPEREPRESENTATION($,'Body','CSG',(#2001));\n#2003=IFCPRODUCTDEFINITIONSHAPE($,$,(#2002));\n"
+            "#2004=IFCBUILDINGELEMENTPART('0000000000000000002004',$,'Layer 1',$,$,$,#2003,$,$);\n"
+            "#2005=IFCBLOCK(#2010,4.,0.2,3.);\n#2006=IFCSHAPEREPRESENTATION($,'Body','CSG',(#2005));\n#2007=IFCPRODUCTDEFINITIONSHAPE($,$,(#2006));\n"
+            "#2008=IFCBUILDINGELEMENTPART('0000000000000000002008',$,'Layer 2',$,$,$,#2007,$,$);\n"
+            "#2009=IFCRELAGGREGATES('0000000000000000002009',$,$,$,#2000,(#2004,#2008));\n"
+            "#2010=IFCAXIS2PLACEMENT3D(#2011,$,$);\n#2011=IFCCARTESIANPOINT((0.,0.1,0.));\n"
+            "#2020=IFCRIGHTCIRCULARCYLINDER(#2021,1.,0.5);\n#2021=IFCAXIS2PLACEMENT3D(#2022,#114,$);\n#2022=IFCCARTESIANPOINT((2.,-0.5,1.5));\n"
+            "#2023=IFCSHAPEREPRESENTATION($,'Body','CSG',(#2020));\n#2024=IFCPRODUCTDEFINITIONSHAPE($,$,(#2023));\n"
+            "#2025=IFCOPENINGELEMENT('0000000000000000002025',$,'Hole',$,$,$,#2024,$,$);\n"
+            "#2026=IFCRELVOIDSELEMENT('0000000000000000002026',$,$,$,#2000,#2025);\n";
+    data += "ENDSEC;\nEND-ISO-10303-21;\n";
+
+    QTemporaryDir tmp;
+    const QString path = tmp.filePath(QStringLiteral("shapes.ifc"));
+    QFile f(path);
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write(data);
+    f.close();
+    const AiIfcModelIndex idx = AiIfcModelIndex::loadFromFile(path);
+    QVERIFY2(idx.isOk(), qPrintable(idx.diagnostics().errorMessage));
+    const AiIfcGeometryProviderReport rep = AiIfcGeometryProvider::extractFromIfcFile(path, idx);
+    QVERIFY2(rep.ok, qPrintable(rep.errorMessage));
+    QVERIFY2(rep.warnings().isEmpty(), qPrintable(rep.warnings().join(QLatin1Char('\n'))));
+    id = 1003;
+    for (const Case &c : cases) {
+        const AiIfcElementGeometry *g = rep.findByStepId(id);
+        QVERIFY(g);
+        QVERIFY2(std::abs(g->netVolumeM3 - c.volume) < 1e-6,
+                 qPrintable(QStringLiteral("%1: %2, expected %3 (%4)").arg(QLatin1String(c.name)).arg(g->netVolumeM3).arg(c.volume).arg(g->approximationNote)));
+        QVERIFY(g->hasSolid);
+        id += 10;
+    }
+    const AiIfcElementGeometry *l1 = rep.findByStepId(2004), *l2 = rep.findByStepId(2008);
+    QVERIFY(l1 && l2);
+    QVERIFY(std::abs(l1->netVolumeM3 - 0.1 * (12.0 - pi * 0.25)) < 1e-6);
+    QVERIFY(std::abs(l2->netVolumeM3 - 0.2 * (12.0 - pi * 0.25)) < 1e-6);
+    // The hole is a hole, not its bounding box: the corner of the box is wall.
+    QVERIFY(!AiIfcGeometryProvider::isPointInsideElementSolid(*l1, AiVec3d{2.0, 0.05, 1.9}));
+    QVERIFY(AiIfcGeometryProvider::isPointInsideElementSolid(*l1, AiVec3d{2.45, 0.05, 1.95}));
 }
 
 void tst_AiEng::testEng04IfcGeometryExtrusionOpeningCutMappedReuseAndUnsupportedGuard()
@@ -1368,15 +1514,18 @@ void tst_AiEng::testBim3d01IfcBuilderFromTwinAuditGeometryAndClashRoundtrip()
     QCOMPARE(buildRes.spaceCount, 3);
     QCOMPARE(buildRes.mepCount, 1);
 
-    // 2. MGE / SP 333 Audit -> 100/100 green traffic light, 0 errors, 0 warnings!
+    // 2. MGE / SP 333 Audit -> 0 errors
     const QJsonObject auditResp = AiBimEngine::auditIfcModel(QJsonObject{{QStringLiteral("file_path"), ifcPath}});
     QVERIFY2(auditResp.value(QStringLiteral("ok")).toBool(), qPrintable(auditResp.value(QStringLiteral("error")).toString()));
     const QJsonObject auditRes = auditResp.value(QStringLiteral("result")).toObject();
     QCOMPARE(auditRes.value(QStringLiteral("schema")).toString(), QStringLiteral("IFC4"));
     QCOMPARE(auditRes.value(QStringLiteral("error_count")).toInt(-1), 0);
-    QCOMPARE(auditRes.value(QStringLiteral("warning_count")).toInt(-1), 0);
-    QCOMPARE(auditRes.value(QStringLiteral("readiness_score")).toInt(0), 100);
-    QCOMPARE(auditRes.value(QStringLiteral("traffic_light")).toString(), QStringLiteral("green"));
+    // The model holds neither classification codes nor bearing data of the slabs. Both are named instead of written at random.
+    QStringList auditCodes;
+    for (const QJsonValue &v : auditRes.value(QStringLiteral("issues")).toArray()) auditCodes << v.toObject().value(QStringLiteral("code")).toString();
+    QCOMPARE(auditCodes, (QStringList{QStringLiteral("missing_mge_structural_attrs"), QStringLiteral("missing_ksi_classification")}));
+    QCOMPARE(auditRes.value(QStringLiteral("readiness_score")).toInt(0), 88);
+    QCOMPARE(auditRes.value(QStringLiteral("traffic_light")).toString(), QStringLiteral("yellow"));
     QCOMPARE(auditRes.value(QStringLiteral("mge_ready")).toBool(false), true);
 
     // 3. AiIfcModelIndex load + UTF-16BE Cyrillic decode + C++/C# Parity
@@ -1480,7 +1629,7 @@ void tst_AiEng::testBim3d01IfcBuilderFromTwinAuditGeometryAndClashRoundtrip()
     QCOMPARE(agentOk.value(QStringLiteral("result")).toObject()
                  .value(QStringLiteral("audit_summary")).toObject()
                  .value(QStringLiteral("traffic_light")).toString(),
-             QStringLiteral("green"));
+             QStringLiteral("yellow"));
 
     // 7. Error & boundary cases: invalid IR, unsupported schema, missing twin file, generic_v1 nodes
     AiBuildingIr badIr = ir;
@@ -2687,7 +2836,7 @@ void tst_AiEng::testUniversal3dGeometryPrimitivesAndZeroHeuristicRenderer()
         }
     }
     QCOMPARE(prismFaces, 7); // 5 side quads + 2 pentagonal caps
-    QCOMPARE(cylFaces, 18);  // 16 side quads + 2 circular caps
+    QVERIFY(cylFaces >= 18); // at least 16 side quads + 2 circular caps; larger circles are divided finer
     QCOMPARE(pyrFaces, 6);   // 4 triangular slopes + 2 triangles for base quad
 
     // 4. Zero-heuristic renderer draws all 3 shapes cleanly, supports Z clipping and hit-testing
@@ -4640,7 +4789,7 @@ void tst_AiEng::testS305NativeStepAp214AndAssemblyMates()
     QCOMPARE(inspRes.value(QStringLiteral("parts_count")).toInt(), 3);
     QCOMPARE(inspRes.value(QStringLiteral("solids_count")).toInt(), 3);
     QCOMPARE(inspRes.value(QStringLiteral("assembly_relations_count")).toInt(), 3);
-    QVERIFY(inspRes.value(QStringLiteral("faces_count")).toInt() > 100);
+    QCOMPARE(inspRes.value(QStringLiteral("faces_count")).toInt(), 6 + 38 + 38); // planar faces of a box and two 36-sided cylinders
 
     QStringList readPartNames;
     for (const QJsonValue &pv : inspRes.value(QStringLiteral("parts")).toArray()) {
@@ -4900,6 +5049,512 @@ void tst_AiEng::testS306Mechanical2dSectionHatchCenterlinesAndZeroCollisions()
              qPrintable(QStringLiteral("S3-06 expected quality score >= 88, got %1 (quality=%2)")
                             .arg(score)
                             .arg(QString::fromUtf8(QJsonDocument(qScore).toJson(QJsonDocument::Compact)).left(1200))));
+}
+
+// Densities from the standards named in the catalogue; 7850 with found = false is the reported steel assumption.
+void tst_AiEng::testMaterialNames_data()
+{
+    QTest::addColumn<QString>("name");
+    QTest::addColumn<double>("density");
+    QTest::addColumn<bool>("found");
+    QTest::addColumn<bool>("warned");
+    const auto row = [](const char *name, double density, bool found, bool warned) { QTest::newRow(name) << QString::fromUtf8(name) << density << found << warned; };
+    row("Cт3", 7850, true, false); // Latin C
+    row("Сталь 45 ГОСТ 1050-2013", 7850, true, false);
+    row("Бетон B25 W6 F150", 2450, true, false);
+    row("Лист алюминиевый", 2700, true, false);
+    row("труба медная М2", 8940, true, true);
+    row("Стальной лист", 7850, true, false);
+    row("Сталь 65Г", 7850, true, true);
+    row("Нержавеющая сталь 08Х13", 7920, true, true);
+    row("Бетон B25, утеплитель минвата", 2450, true, true);
+    row("Газобетон D400 ГОСТ 31360", 400, true, true);
+    row("D600", 600, true, true);
+    row("Керамзитобетон D1200", 1200, true, true);
+    row("Органическое стекло", 1190, true, false);
+    row("Керамзитобетон", 7850, false, true);
+    row("Стекловата", 7850, false, true);
+    row("Стеклопластик", 7850, false, true);
+    row("Труба D16", 7850, false, true);
+    row("Плита 45", 7850, false, true);
+    row("Дуб", 7850, false, true);
+}
+void tst_AiEng::testMaterialNames()
+{
+    QFETCH(QString, name);
+    QFETCH(double, density);
+    QFETCH(bool, found);
+    QFETCH(bool, warned);
+    AiMaterialSpec s;
+    QCOMPARE(AiMaterialCatalog::lookup(name, s), found);
+    QCOMPARE(s.densityKgM3, density);
+    QVERIFY2(s.warnings.isEmpty() != warned, qPrintable(s.warnings.join(QLatin1Char('|'))));
+    QCOMPARE(s.resolvedFromCatalog, found);
+}
+
+void tst_AiEng::testMaterialOverridesAndMass()
+{
+    const auto density = [](const QJsonObject &o) { return AiMaterialCatalog::resolveFromJson(o); };
+    const QString mat = QStringLiteral("material");
+    AiMaterialSpec s = density({{mat, QStringLiteral("Медь")}, {QStringLiteral("density"), QStringLiteral("8,9 г/см3")}});
+    QCOMPARE(s.densityKgM3, 8900.0);
+    QVERIFY(s.warnings.isEmpty());
+    s = density({{mat, QStringLiteral("Медь")}, {QStringLiteral("density_g_cm3"), 8.9}});
+    QCOMPARE(s.densityKgM3, 8900.0);
+    s = density({{mat, QStringLiteral("Дуб")}, {QStringLiteral("density"), 700}});
+    QCOMPARE(s.densityKgM3, 700.0);
+    QVERIFY(s.warnings.isEmpty());
+    s = density({{mat, QStringLiteral("Минвата")}, {QStringLiteral("density"), 24}}); // a light wool, not 24 g/cm3
+    QCOMPARE(s.densityKgM3, 24.0);
+    s = density({{mat, QStringLiteral("Сталь")}, {QStringLiteral("density_kg_m3"), QStringLiteral("тяжёлая")}});
+    QCOMPARE(s.densityKgM3, 7850.0);
+    QCOMPARE(s.warnings.size(), 1);
+    s = density({{mat, QStringLiteral("Сталь")}, {QStringLiteral("E_gpa"), QStringLiteral("206000 МПа")}});
+    QCOMPARE(s.youngsModulusGpa, 206.0);
+    s = density({{mat, 45}});
+    QCOMPARE(s.id, QStringLiteral("steel_45"));
+    s = density({{mat, QStringLiteral("S355JR")}});
+    QCOMPARE(s.displayName, QStringLiteral("S355JR"));
+
+    // GOST 2.109: comma, three decimals below 0.1 kg; a mass of grams keeps two digits.
+    QCOMPARE(AiMaterialCatalog::formatMassForTitleBlock(0.00042, true), QStringLiteral("0,00042"));
+    QCOMPARE(AiMaterialCatalog::formatMassForTitleBlock(0.0123, true), QStringLiteral("0,012"));
+    QCOMPARE(AiMaterialCatalog::formatMassForTitleBlock(61.68, true), QStringLiteral("61,7"));
+
+    AiParametric3dModel m;
+    QString err;
+    const QJsonObject box{{QStringLiteral("name"), QStringLiteral("b")}, {QStringLiteral("type"), QStringLiteral("box")}, {QStringLiteral("size"), QJsonArray{100, 100, 100}}};
+    QVERIFY(AiParametric3dEngine::buildFromJson({{QStringLiteral("name"), QStringLiteral("t")}, {QStringLiteral("parts"), QJsonArray{box}}}, m, &err));
+    QCOMPARE(m.toSummaryJson().value(QStringLiteral("warnings")).toArray().size(), 1); // steel was assumed
+}
+
+// key "" means that the call must be refused; a non-zero `warnings` asks for at least one warning.
+void tst_AiEng::testSimpleCalcModes_data()
+{
+    QTest::addColumn<QString>("json");
+    QTest::addColumn<QString>("key");
+    QTest::addColumn<double>("expected");
+    QTest::addColumn<bool>("warned");
+    const auto ok = [](const char *json, const char *key, double v, bool warned = false) { QTest::newRow(json) << QString::fromUtf8(json) << QString::fromLatin1(key) << v << warned; };
+    const auto refused = [](const char *json) { QTest::newRow(json) << QString::fromUtf8(json) << QString() << 0.0 << false; };
+
+    // Expressions: names are case-sensitive, constants do not hide missing values.
+    ok(R"~({"expression":"E*I/L^2","params":{"E":2.06e11,"I":1e-6,"L":2}})~", "value", 51500);
+    ok(R"~({"expression":"a*x + 1e5","params":{"a":2,"x":3}})~", "value", 100006);
+    ok(R"~({"expression":"сумма*2","params":{"сумма":4}})~", "value", 8);
+    ok(R"~({"expression":"p*2","params":{"P":"2,5"}})~", "value", 5);
+    ok(R"~({"expression":"a+1","params":{"a":1,"cosphi":0.5}})~", "value", 2, true);
+    ok(R"~({"expression":"log(8,2)+lg(100)"})~", "value", 5);
+    ok(R"~({"expression":"round(1234,-2)"})~", "value", 1200);
+    ok(R"~({"expression":"1/3e7"})~", "value", 3.33333e-8);
+    refused(R"~({"expression":"1e200*1e120"})~");
+    refused(R"~({"expression":"E*2"})~");
+    refused(R"~({"expression":"e*2","params":{"E":5}})~");
+    refused(R"~({"expression":"a*2","params":{"a":"5 мм"}})~");
+    refused(R"~({"expression":"1/(1e200*1e200)"})~");
+    refused(R"~({"expression":"sum(3,5;2)"})~");
+    refused(R"~({"expression":"max(1, acos(2))"})~");
+    refused(R"~({"expression":"1+1","precision":"два"})~");
+
+    // Units: 1 GPa = 1e9 Pa, 1 mbar = 100 Pa, Mt/m prefixes are read as written.
+    ok(R"~({"mode":"convert","value":206,"from_unit":"ГПа","to_unit":"МПа"})~", "value", 206000);
+    ok(R"~({"mode":"convert","value":"5 мВт","to_unit":"Вт"})~", "value", 0.005);
+    ok(R"~({"mode":"convert","value":5,"from_unit":"МВт","to_unit":"кВт"})~", "value", 5000);
+    refused(R"~({"mode":"convert","value":"5 мм","from_unit":"см","to_unit":"м"})~");
+    refused(R"~({"mode":"convert","value":"1,250","from_unit":"мм","to_unit":"м"})~");
+    refused(R"~({"mode":"convert","value":1,"from_unit":"gal","to_unit":"l","unit_profile":"metrc"})~");
+
+    // Tables.
+    ok(R"~({"mode":"table_sum","items":[{"qty":2,"unit_price":"1 234,50 руб."}]})~", "grand_total_with_vat", 2469);
+    ok(R"~({"mode":"table_sum","items":[{"qty":2,"unit_price":10},{"qty":1,"unit_price":"—"}]})~", "grand_total_with_vat", 20, true);
+    ok(R"~({"mode":"table_sum","items":[{"name":"Раздел 1"},{"qty":2,"unit_price":10}]})~", "total_qty", 2, true);
+    ok(R"~({"mode":"table_sum","items":[{"unit_price":10}]})~", "total_qty", 1, true);
+    ok(R"~({"mode":"table_sum","items":[{"qty":2,"unit_weight":"1,5 т"}]})~", "total_weight", 3000, true);
+    refused(R"~({"mode":"table_sum","items":[{"qty":2,"unit_price":"по запросу"}]})~");
+    refused(R"~({"mode":"table_sum","items":[{"qty":2,"unit_price":"5 тыс. руб"}]})~");
+    refused(R"~({"mode":"table_sum","items":[{"qty":1,"unit_price":10}],"expected_total":"нет"})~");
+    refused(R"~({"mode":"table_sum","vat_rate":0.2,"items":[{"qty":1,"unit_price":10}]})~");
+    refused(R"~({"mode":"table_sum","vat_included":"да","items":[{"qty":1,"unit_price":10}]})~");
+
+    // Formulas. I = 45000/(sqrt3*380*0.85) = 80.44 A; DN pipe area pi*0.05^2/4 at 1 m/s = 7.069 m3/h.
+    ok(R"~({"mode":"formula","formula":"three_phase_current","params":{"P_kw":45}})~", "I_a", 80.44);
+    ok(R"~({"mode":"formula","formula":"voltage_drop","params":{"I_a":20,"L_m":50,"S_mm2":4,"material":"алюминий"}})~", "dU_v", 10.379);
+    ok(R"~({"mode":"formula","formula":"pipe_flow","params":{"d_mm":50,"v_ms":1}})~", "flow_m3h", 7.069);
+    ok(R"~({"mode":"formula","formula":"steel_pipe_weight","params":{"D_outer_mm":108,"wall_mm":4,"L_m":"10 м"}})~", "total_weight_kg", 102.59);
+    ok(R"~({"mode":"formula","formula":"steel_pipe_weight","params":{"D_outer_mm":108,"wall_mm":4}})~", "total_weight_kg", 10.259, true);
+    ok(R"~({"mode":"formula","formula":"concrete_volume","params":{"length_m":2,"width_m":3,"height_m":0.5,"lenght":1}})~", "volume_m3", 3, true);
+    refused(R"~({"mode":"formula","formula":"concrete_volume","params":{"length_m":2,"width_m":3,"height_m":0.5,"density":2.4}})~");
+    refused(R"~({"mode":"formula","formula":"steel_pipe_weight","params":{"D_outer_mm":108,"wall_mm":4,"L_m":"много"}})~");
+    refused(R"~({"mode":"formula","formula":"heat_power","params":{"G_m3h":10,"dT_c":20,"Q_kw":100}})~");
+    refused(R"~({"mode":"formula","formula":"heat_power","params":{"G_m3h":10,"t1_c":95,"t2_c":70,"dT_c":20}})~");
+}
+void tst_AiEng::testSimpleCalcModes()
+{
+    QFETCH(QString, json);
+    QFETCH(QString, key);
+    QFETCH(double, expected);
+    QFETCH(bool, warned);
+    const QJsonObject args = QJsonDocument::fromJson(json.toUtf8()).object();
+    QVERIFY(!args.isEmpty());
+    const QJsonObject rep = AiEngineeringTools::engineeringCalc(args);
+    const QByteArray text = QJsonDocument(rep).toJson(QJsonDocument::Compact);
+    QVERIFY2(rep.value(QStringLiteral("ok")).toBool() == !key.isEmpty(), text.constData());
+    if (key.isEmpty()) {
+        QVERIFY(!rep.value(QStringLiteral("error")).toString().isEmpty());
+        return;
+    }
+    const QJsonObject r = rep.value(QStringLiteral("result")).toObject();
+    QVERIFY2(r.contains(key), text.constData());
+    QVERIFY2(std::abs(r.value(key).toDouble() - expected) <= 1e-4 * std::max(1e-9, std::abs(expected)), text.constData());
+    if (warned) QVERIFY2(!r.value(QStringLiteral("warnings")).toArray().isEmpty(), text.constData());
+}
+
+// Expected values: I = P/(sqrt(3) U cos), I = P/U, v = Q/A, Q = A dT/R, M = q L^2/8, bore of GOST 3262-75 DN32 = 42.3 - 2*3.2 mm.
+void tst_AiEng::testRegistryInputReading_data()
+{
+    QTest::addColumn<QString>("procedure");
+    QTest::addColumn<QString>("json");
+    QTest::addColumn<QString>("key"); // empty: the call must be refused
+    QTest::addColumn<double>("expected");
+    QTest::addColumn<bool>("warned");
+    const auto row = [](const char *tag, const char *proc, const char *json, const char *key, double v, bool warned = false) {
+        QTest::newRow(tag) << QString::fromUtf8(proc) << QString::fromUtf8(json) << QString::fromUtf8(key) << v << warned;
+    };
+    row("plain", "three_phase_current", R"~({"P_kw":10,"cos_phi":0.8})~", "I_a", 18.04);
+    row("text with units", "three_phase_current", R"~({"P_kw":"10 кВт","cos_phi":"0,8"})~", "I_a", 18.04);
+    row("watts in a kW field", "three_phase_current", R"~({"P_kw":"10000 Вт","cos_phi":0.8})~", "I_a", 18.04);
+    row("wrong unit", "three_phase_current", R"~({"P_kw":"10 м","cos_phi":0.8})~", "", 0);
+    row("words", "three_phase_current", R"~({"P_kw":"десять","cos_phi":0.8})~", "", 0);
+    row("ambiguous separator", "three_phase_current", R"~({"P_kw":"1,250","cos_phi":0.8})~", "", 0);
+    row("unreadable optional value", "three_phase_current", R"~({"P_kw":10,"cos_phi":"высокий"})~", "", 0);
+    row("unknown parameter", "three_phase_current", R"~({"P_kw":10,"cos_phi":0.8,"kosinus":0.5})~", "I_a", 18.04, true);
+
+    row("groups on one phase", "electrical_groups_load_drop",
+        R"~({"groups":[{"P_kw":5,"L_m":10,"S_mm2":4,"phases":1,"cos_phi":1,"phase":"A"},{"P_kw":5,"L_m":10,"S_mm2":4,"phases":1,"cos_phi":1,"phase":"A"},{"P_kw":5,"L_m":10,"S_mm2":4,"phases":1,"cos_phi":1,"phase":"A"}],"panel_phases":3})~",
+        "recommended_main_mcb_a", 80);
+    row("groups spread over phases", "electrical_groups_load_drop",
+        R"~({"groups":[{"P_kw":5,"L_m":10,"S_mm2":4,"phases":1,"cos_phi":1},{"P_kw":5,"L_m":10,"S_mm2":4,"phases":1,"cos_phi":1},{"P_kw":5,"L_m":10,"S_mm2":4,"phases":1,"cos_phi":1}],"panel_phases":3})~",
+        "recommended_main_mcb_a", 25);
+    row("no breaker is large enough", "electrical_groups_load_drop", R"~({"groups":[{"P_kw":10000,"L_m":10,"S_mm2":185,"phases":3,"cos_phi":1}]})~", "", 0);
+    row("unreadable group length", "electrical_groups_load_drop", R"~({"groups":[{"P_kw":5,"L_m":"по месту","S_mm2":4,"phases":1}]})~", "", 0);
+
+    row("Y/Yn transformer", "short_circuit_phase_zero", R"~({"L_m":50,"S_mm2":10,"transformer_kva":630,"transformer_uk_pct":5.5,"transformer_connection":"Y/Yn"})~", "", 0);
+    row("duct velocity", "duct_aerodynamics_sizing", R"~({"Q_m3h":1000,"L_m":10,"shape":"round","fixed_diameter_mm":200})~", "velocity_ms", 8.84);
+    row("pipe velocity", "hydraulic_pipe_sizing", R"~({"Q_ls":1,"L_m":10,"pipe_material":"steel","fixed_dn_mm":32})~", "velocity_ms", 0.988);
+    row("wall heat loss", "heat_loss_radiators", R"~({"wall_area_m2":10,"R_wall":2,"t_inside_c":20,"t_outside_c":-30})~", "transmission_loss_w", 250);
+    row("beam moment", "preliminary_structural_sizing", R"~({"element_type":"beam","span_m":6,"q_kn_m":10})~", "M_max_knm", 45);
+}
+
+void tst_AiEng::testRegistryInputReading()
+{
+    QFETCH(QString, procedure);
+    QFETCH(QString, json);
+    QFETCH(QString, key);
+    QFETCH(double, expected);
+    QFETCH(bool, warned);
+    const QJsonObject inputs = QJsonDocument::fromJson(json.toUtf8()).object();
+    QVERIFY(!inputs.isEmpty());
+    const AiCalcResult r = AiCalcRegistry::execute(procedure, inputs, QStringLiteral("gost_29322_2014"));
+    const QByteArray text = QJsonDocument(r.toJson()).toJson(QJsonDocument::Compact);
+    QVERIFY2(r.ok == !key.isEmpty(), text.constData());
+    if (key.isEmpty()) {
+        QVERIFY(!r.errorMessage.isEmpty());
+        QVERIFY(r.outputs.isEmpty());
+        return;
+    }
+    QVERIFY2(r.outputs.contains(key), text.constData());
+    QVERIFY2(std::abs(r.outputs.value(key) - expected) <= 2e-3 * std::abs(expected), text.constData());
+    if (warned) QVERIFY2(!r.warnings.isEmpty(), text.constData());
+}
+
+// Expected values are elementary algebra or definitions.
+void tst_AiEng::testNotebookStrictness_data()
+{
+    QTest::addColumn<QString>("script");
+    QTest::addColumn<bool>("accepted");
+    QTest::addColumn<double>("value");
+    QTest::addColumn<QString>("unit");
+    const auto ok = [](const char *s, double v, const char *u = "") { QTest::newRow(s) << QString::fromUtf8(s) << true << v << QString::fromUtf8(u); };
+    const auto refused = [](const char *s) { QTest::newRow(s) << QString::fromUtf8(s) << false << 0.0 << QString(); };
+
+    // Statements, continuation lines, digit grouping.
+    ok("output('x', (1 +\n 2) * 3)", 9);
+    ok("a = 10\nb = a\n    - 4\n    * 2\noutput('x', b)", 2);
+    ok("if (1 < 2) { y = 1 } else { y = 2 }\noutput('x', y)", 1);
+    ok("output('x', 1_250_000 / 1_000)", 1250);
+    ok("output('x', 1_500_mm, 'm')", 1.5, "m");
+    refused("x = 5 mm");
+    refused("x = 1_50");
+    refused("x = 12_5");
+    refused("y = 5; x = 2 y");
+
+    // Rounding works in the displayed unit and is refused when there is none.
+    ok("output('x', ceil(1234.4_mm))", 1235, "mm");
+    ok("output('x', ceil(5_m / 4, 'mm'))", 1250, "mm");
+    ok("output('x', floor(0.3_m / 0.1_m))", 3);
+    ok("output('x', ceil(0.3_m / 0.1_m))", 3);
+    ok("output('x', round(1234, -2))", 1200);
+    ok("output('x', round(12.345_kN, 1))", 12.3, "kN");
+    refused("a = 2_m * 3_m\noutput('x', ceil(a))");
+
+    // The unit of the operands is kept.
+    ok("output('x', 2_kN + 500_N)", 2.5, "kN");
+    ok("output('x', max([3_kN, 5_kN]))", 5, "kN");
+    ok("output('x', 5_pct * 200_kN)", 10, "kN");
+    ok("output('x', 5_pct * 200)", 10);
+
+    // Temperatures: a reading and a difference are different things.
+    ok("output('x', kelvin(20_degC))", 293.15, "K");
+    ok("output('x', celsius(300_K))", 26.85, "degC");
+    ok("output('x', 60_degC - 40_degC)", 20, "K");
+    ok("output('x', (60_degC + 40_degC) / 2)", 50, "degC");
+    ok("output('x', 20_degC + 5_K)", 25, "degC");
+    refused("output('x', to(293.15_K, 'degC'))");
+    refused("output('x', 300_K - 20_degC)");
+    refused("output('x', max(300_K, 20_degC))");
+    refused("assert(300_K > 20_degC)");
+
+    // Matrices keep dimensions: F = K u, det of [N/m] 2x2 is N^2/m^2, torque = F * L.
+    ok("u = solve_linear([[2_kN/1_mm, 0], [0, 4_kN/1_mm]], [6_kN, 2_kN])\noutput('x', u[0], 'mm')", 3, "mm");
+    // Cantilever tip: L = 2 m, EI = 1 (N m2), F = 3 N -> v = F L^3 / (3 EI) = 8 m. Mixed translation and rotation rows.
+    ok("EI = 1_N*1_m2; L = 2_m\nK = [[12*EI/L^3, -6*EI/L^2], [-6*EI/L^2, 4*EI/L]]\nu = solve_linear(K, [3_N, 0])\noutput('x', u[0], 'm')", 8, "m");
+    ok("output('x', det([[2_m, 0], [0, 3_m]]), 'm2')", 6, "m2");
+    ok("p = [[2_kN, 1_kN]] * [3_m, 4_m]\noutput('x', p[0], 'kN*m')", 10, "kN*m");
+    ok("output('x', transpose([[1_m, 2_m]])[1][0], 'm')", 2, "m");
+    refused("x = norm([3_mm, 4_kN])");
+    refused("x = dot([1_mm, 2], [3, 4])");
+    refused("x = solve_linear([[1_m, 1_kg], [1_m, 1_s]], [1_m, 1_m])");
+    // A tiny but regular matrix is solved, det(diag(1e-9)^2) is not zero.
+    ok("output('x', solve_linear([[1e-15]], [2e-15])[0])", 2);
+    ok("output('x', det([[1e-9, 0], [0, 1e-9]]) * 1e18)", 1);
+    ok("output('x', det([[1, 2], [2, 4]]))", 0);
+
+    // Roots.
+    ok("output('x', solve_root(fn(x) => x^2, 0, 1))", 0);
+    ok("output('x', solve_root(fn(x) => x - 1000000, 0, 2e6))", 1e6);
+    ok("output('x', solve_root(fn(x) => 1e-200 * (x - 3), 0, 10))", 3);
+    ok("output('x', solve_root(fn(x) => (x - 0.1) * 3, 0.1, 1))", 0.1);
+    refused("fn f(x) { if (x < 0.3) { return -1 } return 1 }\noutput('x', solve_root(f, 0, 1))");
+    refused("output('x', solve_root(fn(x) => (x - 1)^2 + 0.001, 0, 3))");
+
+    // Comparisons.
+    ok("output('x', 0)\nassert([1, [2, 3]] == [1, [2, 3]])", 0);
+    ok("output('x', 0)\nassert(0.1 + 0.2 == 0.3)\nassert(10_kN - 4_kN == 6_kN)\nassert(1_mm4 != 2_mm4)", 0);
+    refused("assert(5 == '5')");
+
+    ok("output('x', log(8, 2))", 3);
+    refused("output('x', log(100))");
+    refused("output('x', (-8) ^ (1/3))");
+    refused("x = 1e200\nx *= 1e200");
+    refused("a = [1, 2]\na[0.5] = 3");
+    refused("output('x', clamp(5, 10, 1))");
+}
+void tst_AiEng::testNotebookStrictness()
+{
+    QFETCH(QString, script);
+    QFETCH(bool, accepted);
+    QFETCH(double, value);
+    QFETCH(QString, unit);
+    const QJsonObject rep = AiEngineeringSolver::evaluateScript(script);
+    QVERIFY2(rep.value(QStringLiteral("ok")).toBool() == accepted, qPrintable(QString::fromUtf8(QJsonDocument(rep).toJson())));
+    if (!accepted) {
+        QVERIFY(!rep.value(QStringLiteral("error")).toString().isEmpty());
+        return;
+    }
+    QVERIFY(rep.value(QStringLiteral("all_assertions_passed")).toBool());
+    const QJsonObject x = rep.value(QStringLiteral("results")).toObject().value(QStringLiteral("x")).toObject();
+    QVERIFY2(std::abs(x.value(QStringLiteral("value")).toDouble() - value) <= 1e-9 * std::max(1.0, std::abs(value)),
+             qPrintable(QString::number(x.value(QStringLiteral("value")).toDouble(), 'g', 15)));
+    QCOMPARE(x.value(QStringLiteral("unit")).toString(), unit);
+}
+
+void tst_AiEng::testNotebookRecursionAndLimits()
+{
+    const auto run = [](const QString &script, const QJsonObject &inputs = {}) { return AiEngineeringSolver::evaluateScript(script, inputs); };
+    // 40! / 39! = 40
+    const QString factorial = QStringLiteral("fn f(n) { if (n <= 1) { return 1 } return n * f(n - 1) }\noutput('x', f(40) / f(39))");
+    QVERIFY(std::abs(run(factorial).value(QStringLiteral("results")).toObject().value(QStringLiteral("x")).toObject()
+                         .value(QStringLiteral("value")).toDouble() - 40.0) < 1e-9);
+    // 1500 terms are summed; growth by self-copy is stopped.
+    const QJsonObject longSum = run(QStringLiteral("output('x', 0") + QStringLiteral("+1").repeated(1500) + QLatin1Char(')'));
+    QCOMPARE(longSum.value(QStringLiteral("results")).toObject().value(QStringLiteral("x")).toObject().value(QStringLiteral("value")).toDouble(), 1500.0);
+    QVERIFY(!run(QStringLiteral("a = [1]\nfor (i = 0; i < 40; i += 1) { a = [a, a] }")).value(QStringLiteral("ok")).toBool());
+    QVERIFY(!run(QStringLiteral("s = 'ab'\nfor (i = 0; i < 40; i += 1) { s = s + s }")).value(QStringLiteral("ok")).toBool());
+    // An index expression may change the array it indexes.
+    const QJsonObject self = run(QStringLiteral("a = [0, 0, 0]\na[push(a, 7) - 1] = 5\noutput('x', a)"));
+    QCOMPARE(self.value(QStringLiteral("results")).toObject().value(QStringLiteral("x")).toArray(), (QJsonArray{0, 0, 0, 5}));
+
+    // Lists are printed in one unit, and the unit is named.
+    const QJsonObject list = run(QStringLiteral("output('x', [100_mm, 0.2_m, 0])"));
+    QCOMPARE(list.value(QStringLiteral("results")).toObject().value(QStringLiteral("x")).toArray(), (QJsonArray{100, 200, 0}));
+    QCOMPARE(list.value(QStringLiteral("result_units")).toObject().value(QStringLiteral("x")).toString(), QStringLiteral("mm"));
+    QVERIFY(list.value(QStringLiteral("markdown_report")).toString().contains(QStringLiteral("[100,200,0] mm")));
+
+    // Numeric text is read as a number and reported; unreadable values stop the calculation.
+    const QJsonObject text = run(QStringLiteral("output('x', d + 1_kN)"), {{QStringLiteral("d"), QStringLiteral("12,5 kN")}});
+    QCOMPARE(text.value(QStringLiteral("results")).toObject().value(QStringLiteral("x")).toObject().value(QStringLiteral("value")).toDouble(), 13.5);
+    QCOMPARE(text.value(QStringLiteral("warnings")).toArray().size(), 1);
+    QVERIFY(!run(QStringLiteral("x = d"), {{QStringLiteral("d"), QStringLiteral("1,250")}}).value(QStringLiteral("ok")).toBool());
+    QVERIFY(!run(QStringLiteral("x = d"), {{QStringLiteral("d"), QJsonObject{{QStringLiteral("value"), QStringLiteral("n/a")}, {QStringLiteral("unit"), QStringLiteral("mm")}}}})
+                 .value(QStringLiteral("ok")).toBool());
+    QVERIFY(!AiEngineeringSolver::execute({{QStringLiteral("script"), QStringLiteral("x = 1")}, {QStringLiteral("inputs"), QStringLiteral("d=5")}})
+                 .value(QStringLiteral("ok")).toBool());
+    // °C in a product is a difference: say so.
+    QCOMPARE(run(QStringLiteral("output('x', 12e-6/1_K * 10_m * 50_degC, 'mm')")).value(QStringLiteral("warnings")).toArray().size(), 1);
+}
+
+namespace {
+
+QByteArray stepFixture(const QString &name)
+{
+    QFile f(AiTestFixtures::findTestFixturesDir() + QStringLiteral("/step/") + name);
+    return f.open(QIODevice::ReadOnly) ? f.readAll().replace("\r\n", "\n") : QByteArray();
+}
+
+struct StepResult
+{
+    bool ok = false;
+    QString error;
+    AiParametric3dModel model;
+    AiStepInspectSummary summary;
+    QJsonObject json;
+};
+
+StepResult readStep(const QByteArray &text)
+{
+    StepResult r;
+    QTemporaryDir dir;
+    const QString path = dir.filePath(QStringLiteral("in.step"));
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) return r;
+    f.write(text);
+    f.close();
+    r.ok = AiStepExchange::importStep(path, r.model, &r.summary, &r.error);
+    r.json = AiStepExchange::summaryJson(r.model, r.summary);
+    return r;
+}
+
+} // namespace
+
+// tests/fixtures/step is written by tests/independent/engines/make_step_fixtures.py: solids, volumes and sizes are OpenCascade's.
+void tst_AiEng::testStepReaderAgreesWithOpenCascade_data()
+{
+    QTest::addColumn<QString>("name");
+    QTest::addColumn<QJsonObject>("expected");
+    const QJsonObject all = QJsonDocument::fromJson(stepFixture(QStringLiteral("expected.json"))).object();
+    QVERIFY2(all.size() >= 48, "tests/fixtures/step is missing");
+    for (auto it = all.begin(); it != all.end(); ++it) QTest::newRow(qPrintable(it.key())) << it.key() << it.value().toObject();
+}
+
+void tst_AiEng::testStepReaderAgreesWithOpenCascade()
+{
+    QFETCH(QString, name);
+    QFETCH(QJsonObject, expected);
+    const StepResult r = readStep(stepFixture(name + QStringLiteral(".step")));
+    QVERIFY2(r.ok, qPrintable(r.error));
+    QVERIFY2(r.summary.complete, qPrintable(r.summary.warnings.join('\n')));
+    QVERIFY(r.json.value(QStringLiteral("volume_known")).toBool());
+    QCOMPARE(r.summary.solidsCount, expected.value(QStringLiteral("solids")).toInt());
+
+    // The declared tolerance has to cover the difference and has to be useful.
+    const double volume = r.json.value(QStringLiteral("volume_mm3")).toDouble();
+    const double exact = expected.value(QStringLiteral("volume")).toDouble();
+    const double tolerance = r.json.value(QStringLiteral("volume_tolerance_mm3")).toDouble();
+    QVERIFY2(std::abs(volume - exact) <= 1.05 * tolerance + 1e-6 * exact + 0.02,
+             qPrintable(QStringLiteral("%1, OpenCascade %2, tolerance %3").arg(volume).arg(exact).arg(tolerance)));
+    QVERIFY2(tolerance <= 0.04 * exact, qPrintable(QString::number(tolerance / exact)));
+
+    const QJsonObject box = r.json.value(QStringLiteral("bbox_mm")).toObject();
+    double size = 0.0;
+    for (int i = 0; i < 3; ++i)
+        size = std::max(size, expected.value(QStringLiteral("max")).toArray().at(i).toDouble() - expected.value(QStringLiteral("min")).toArray().at(i).toDouble());
+    for (const QString &side : {QStringLiteral("min"), QStringLiteral("max")})
+        for (int i = 0; i < 3; ++i) {
+            const double got = box.value(side).toArray().at(i).toDouble(), want = expected.value(side).toArray().at(i).toDouble();
+            QVERIFY2(std::abs(got - want) <= 2e-3 * size, qPrintable(QStringLiteral("%1[%2]: %3, OpenCascade %4").arg(side).arg(i).arg(got).arg(want)));
+        }
+}
+
+void tst_AiEng::testStepReaderSaysWhatItCouldNotRead_data()
+{
+    QTest::addColumn<QString>("file");
+    QTest::addColumn<QString>("find");
+    QTest::addColumn<QString>("replace");
+    QTest::newRow("surface of an unknown kind") << "cylinder" << "CYLINDRICAL_SURFACE" << "UNHEARD_OF_SURFACE";
+    QTest::newRow("curve of an unknown kind") << "cylinder" << "CIRCLE\\(" << "CLOTHOID(";
+    QTest::newRow("references to nothing") << "cylinder" << "PLANE\\('',#\\d+" << "PLANE('',#999999";
+    QTest::newRow("negative radius") << "sphere" << "(SPHERICAL_SURFACE\\('',#\\d+,)" << "\\1-";
+    QTest::newRow("component that is not a product") << "assembly_nested" << "(NEXT_ASSEMBLY_USAGE_OCCURRENCE\\('7','','',#5),#35" << "\\1,#15";
+    QTest::newRow("sphere turned inside out") << "sphere_drilled" << "(ADVANCED_FACE\\('',\\(#\\d+\\),#\\d+,)\\.T\\." << "\\1.F.";
+    QTest::newRow("contour away from its cylinder") << "cylinder" << "(CYLINDRICAL_SURFACE\\('',#\\d+,)" << "\\1 1.";
+    QTest::newRow("face missing from the shell") << "box" << "(CLOSED_SHELL\\('',\\(#\\d+),#\\d+" << "\\1";
+    QTest::newRow("record without a bracket") << "box" << "(PLANE\\('',#\\d+)\\)" << "\\1";
+    QTest::newRow("assembly that contains itself") << "assembly_nested" << "(NEXT_ASSEMBLY_USAGE_OCCURRENCE\\('\\d+','',''),(#\\d+),#\\d+" << "\\1,\\2,\\2";
+}
+
+void tst_AiEng::testStepReaderSaysWhatItCouldNotRead()
+{
+    QFETCH(QString, file);
+    QFETCH(QString, find);
+    QFETCH(QString, replace);
+    QString text = QString::fromLatin1(stepFixture(file + QStringLiteral(".step")));
+    const QString before = text;
+    text.replace(QRegularExpression(find), replace);
+    QVERIFY(text != before);
+    const StepResult r = readStep(text.toLatin1());
+    if (!r.ok) {
+        QVERIFY(!r.error.isEmpty());
+        return;
+    }
+    QVERIFY(!r.summary.complete);
+    QVERIFY(!r.summary.warnings.isEmpty());
+    QVERIFY(!r.json.value(QStringLiteral("complete")).toBool());
+    if (r.model.parts.size() == 1) {
+        QVERIFY(!r.json.value(QStringLiteral("volume_known")).toBool());
+        QCOMPARE(r.json.value(QStringLiteral("volume_mm3")).toDouble(), 0.0);
+        QCOMPARE(r.model.totalMassKg, 0.0);
+    }
+}
+
+void tst_AiEng::testStepReaderReportsEveryCutFile()
+{
+    const QByteArray text = stepFixture(QStringLiteral("plate_countersunk.step"));
+    QVERIFY(!text.isEmpty());
+    const qsizetype end = text.lastIndexOf("ENDSEC;");
+    for (int i = 1; i < 60; ++i) {
+        const StepResult r = readStep(text.left(end * i / 60));
+        QVERIFY2(!r.ok || (!r.summary.complete && !r.summary.warnings.isEmpty()), qPrintable(QString::number(i)));
+    }
+}
+
+// The body is placed twice through MAPPED_ITEM: twice as large, and mirrored in Z.
+void tst_AiEng::testStepReaderScalesAndMirrorsMappedBodies()
+{
+    QString text = QString::fromLatin1(stepFixture(QStringLiteral("cone_frustum.step")));
+    const StepResult plain = readStep(text.toLatin1());
+    QVERIFY(plain.ok);
+    const QRegularExpression used(QStringLiteral("(SHAPE_DEFINITION_REPRESENTATION\\(#\\d+,)#(\\d+)\\)"));
+    const QString rep = used.match(text).captured(2);
+    QVERIFY(!rep.isEmpty());
+    const QRegularExpressionMatch body = QRegularExpression(QStringLiteral("#%1\\s*=\\s*\\w+\\('[^']*',\\(#(\\d+),[^)]*\\),\\s*#(\\d+)\\)").arg(rep)).match(text);
+    QVERIFY(body.hasMatch());
+    text.replace(used, QStringLiteral("\\1#90001)"));
+    text.insert(text.lastIndexOf(QStringLiteral("ENDSEC;")),
+                 QStringLiteral("#90001=SHAPE_REPRESENTATION('',(#90010,#90011),#%1);\n#90002=REPRESENTATION_MAP(#%2,#%3);\n"
+                                "#90003=CARTESIAN_POINT('',(1000.,0.,0.));\n#90004=CARTESIAN_POINT('',(0.,0.,0.));\n"
+                                "#90005=DIRECTION('',(1.,0.,0.));\n#90006=DIRECTION('',(0.,1.,0.));\n#90007=DIRECTION('',(0.,0.,-1.));\n"
+                                "#90008=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',#90005,#90006,#90003,2.,$);\n"
+                                "#90009=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',#90005,#90006,#90004,1.,#90007);\n"
+                                "#90010=MAPPED_ITEM('',#90002,#90008);\n#90011=MAPPED_ITEM('',#90002,#90009);\n")
+                     .arg(body.captured(2), body.captured(1), rep));
+    const StepResult r = readStep(text.toLatin1());
+    QVERIFY2(r.ok && r.summary.complete, qPrintable(r.summary.warnings.join('\n')));
+    QCOMPARE(r.summary.solidsCount, 2);
+    const double volume = plain.model.totalVolumeMm3;
+    QVERIFY(volume > 0.0);
+    QVERIFY2(std::abs(r.model.totalVolumeMm3 - 9.0 * volume) <= 1e-6 * volume, qPrintable(QString::number(r.model.totalVolumeMm3 / volume)));
+    QVERIFY(std::abs(r.model.bboxMin[2] + plain.model.bboxMax[2]) < 1e-6);
+    QVERIFY(std::abs(r.model.bboxMax[2] - 2.0 * plain.model.bboxMax[2]) < 1e-6);
 }
 
 QTEST_MAIN(tst_AiEng)

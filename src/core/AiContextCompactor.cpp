@@ -1,4 +1,5 @@
 #include "AiContextCompactor.h"
+#include "AiMessageDialect.h"
 #include "AiHostBridge.h"
 
 #include <QDir>
@@ -1685,9 +1686,8 @@ bool AiContextCompactor::applyDeterministicFallbackDigest(QJsonArray &messages, 
         const QJsonObject m = messages.at(i).toObject();
         const QString role = m.value("role").toString();
         if (role == QStringLiteral("user")) {
-            const QString txt = m.value("content").isString()
-                ? m.value("content").toString().simplified()
-                : QStringLiteral("[сообщение с изображениями]");
+            QString txt = AiMessageDialect::contentText(m.value("content")).simplified();
+            if (txt.isEmpty()) txt = QStringLiteral("[сообщение с изображениями]");
             if (!txt.isEmpty()) userGoals << (QStringLiteral("- ") + txt.left(300));
         } else if (role == QStringLiteral("assistant")) {
             const QString txt = m.value("content").toString().simplified();
@@ -1754,6 +1754,8 @@ bool AiContextCompactor::isContextOverflowError(const QString &errorText)
            low.contains(QStringLiteral("maximum context length")) ||
            low.contains(QStringLiteral("context length")) ||
            low.contains(QStringLiteral("context window")) ||
+           low.contains(QStringLiteral("context size")) ||      // llama.cpp
+           low.contains(QStringLiteral("input token count")) || // Gemini
            low.contains(QStringLiteral("prompt is too long")) ||
            low.contains(QStringLiteral("too many tokens")) ||
            low.contains(QStringLiteral("tokens exceed")) ||

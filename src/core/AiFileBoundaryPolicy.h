@@ -3,13 +3,19 @@
 
 #include "AiCore_global.h"
 
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QList>
 #include <QString>
+#include <QDir>
 #include <QStringList>
+
+#include <functional>
 
 /// Defines allowed input sources, working directory, output directory, and
 /// overwrite / network-path rules for a single tool invocation.
+class QSaveFile;
+
 struct AICORE_EXPORT AiFileBoundaryContext {
     bool enforceBoundaries = false;
     bool blockNetworkPaths = false;
@@ -127,6 +133,10 @@ class AICORE_EXPORT AiFileBoundaryPolicy
 {
 public:
     /// Pure lexical check BEFORE filesystem I/O: detects UNC shares, SMB paths, device namespaces, and non-local file:// URLs.
+    /// True for a path Windows opens as something else than written: a stream (`a.txt:x`), a device (`NUL.txt`),
+    /// a name with a trailing dot or space.
+    static bool isMisleadingWindowsPath(const QString &path);
+
     static bool isNetworkOrUncPath(const QString &rawPath);
 
     /// Resolves canonical path following symlinks and NTFS junctions (via existing ancestor for new output files).
@@ -134,11 +144,22 @@ public:
                                         bool mustExist = false,
                                         QString *errOut = nullptr);
 
+    /// Where an existing file or folder really is, network shares included; empty when it does not exist.
+    /// Unlike QFileInfo::canonicalFilePath() it also sees through NTFS junctions.
+    static QString realPath(const QString &existingPath);
+
+    /// Files under `root` at any depth, and folders too when `filters` has QDir::Dirs. Linked folders are never entered:
+    /// neither symbolic links nor NTFS junctions, which QDirIterator follows. `visit` returns false to stop.
+    static void walkTree(const QString &root, QDir::Filters filters, const std::function<bool(const QFileInfo &)> &visit);
+
     /// Strict path-boundary containment check (prevents sibling prefix collisions like C:/work_evil vs C:/work).
     static bool isCanonicalPathInsideRoots(const QString &canonicalPath,
                                            const QStringList &canonicalRoots);
 
     static bool areSameCanonicalPath(const QString &pathA, const QString &pathB);
+
+    /// Error text when a report would be written over one of the files it is made from; empty when it is safe.
+    static QString outputOverInputError(const QStringList &outputs, const QStringList &inputs);
 
     /// Extracts all top-level, nested-array/object, and embedded spec_json file paths for read/write validation.
     static void extractToolPaths(const QString &toolName,
@@ -151,6 +172,10 @@ public:
                                             const QJsonObject &normalizedArgs,
                                             const AiFileBoundaryContext &boundary,
                                             const QStringList &extraAllowedReadRoots = QStringList());
+
+    /// Error text when an input file cannot be read at all: a folder in place of a file, no permission, taken by another
+    /// program, or larger than any real file of its kind. Empty when the file is readable or does not exist.
+    static QString inputFileError(const QString &path);
 
     /// Injects caller-owned boundary metadata into `effectiveArgs` for downstream engines and child processes.
     static void injectBoundaryContextArgs(QJsonObject &effectiveArgs,
@@ -167,10 +192,26 @@ public:
                                   QString *errOut = nullptr,
                                   bool *alreadyExistsOut = nullptr);
 
+    /// `file.commit()` that fails when the last buffered bytes did not reach the disk. QSaveFile itself
+    /// ignores that error and puts a truncated file in place of the old one.
+    static bool commitChecked(QSaveFile &file);
+
+    /// Writes the whole file or leaves the old one untouched.
+    static bool writeFileAtomic(const QString &path, const QByteArray &bytes, QString *errOut = nullptr);
+
     /// Creates a unique backup copy of an existing file inside `backupDir` (or sibling `.aicore_backups` under temp).
     static QString createBackupCopy(const QString &existingPath,
                                     const QString &backupDir,
                                     QString *errOut = nullptr);
+
+    /// Copies a file of the program that cannot be read to `<name>.damaged-<time>` next to it, so that the next save does not
+    /// destroy the only copy of the user's data. Returns the path of the copy, or an empty string.
+    static QString keepDamagedCopy(const QString &path);
+
+    /// Reads a JSON file of the program. False when it exists but is not readable: a copy is kept and `errOut` names it.
+    /// A missing or empty file gives true and a null document. `keepOriginalOut` is set when no copy exists (the file is held by
+    /// another program, or the copy failed): the caller must not save over the file then.
+    static bool readStateJson(const QString &path, QJsonDocument &out, QString *errOut = nullptr, bool *keepOriginalOut = nullptr);
 };
 
 #endif // AIFILEBOUNDARYPOLICY_H

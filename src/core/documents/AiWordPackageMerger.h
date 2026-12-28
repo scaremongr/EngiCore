@@ -4,6 +4,7 @@
 #include "AiCore_global.h"
 #include "AiOoxmlPackage.h"
 
+#include <QHash>
 #include <QJsonObject>
 #include <QString>
 #include <QStringList>
@@ -15,6 +16,7 @@ struct AICORE_EXPORT AiWordMergeRequest
     bool overwriteDest = false;
     bool allowDropSignatures = false;
     bool insertSectionBreakBetweenDocs = true;
+    QHash<int, bool> pageBreakBefore; ///< by index of the input, true when absent
 };
 
 struct AICORE_EXPORT AiWordMergeResult

@@ -1,4 +1,6 @@
 #include "AiTwinDwgExtractor.h"
+#include "twin/AiProjectTwinSync.h"
+#include "../AiFileBoundaryPolicy.h"
 #include "../AiDwgEngine.h"
 
 #include <QCryptographicHash>
@@ -9,6 +11,7 @@
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QTemporaryDir>
 #include <QSet>
 
 #include <algorithm>
@@ -1654,6 +1657,40 @@ MechModel buildMechModel(const QList<QJsonObject> &payloads)
 }
 
 /// Дополняет ответ модуля DWG построчными данными, которых нет в extract_twin_from_dwg.
+// Marks printed beside the openings: each text goes to the nearest opening of its kind that has no mark yet.
+void assignMarksFromTexts(const QJsonObject &payload, QList<DetectedWall> &walls)
+{
+    struct Pair { double distance; int text; int wall; int opening; };
+    const QJsonArray texts = payload.value(QStringLiteral("mark_texts")).toArray();
+    QList<Pair> pairs;
+    for (int t = 0; t < texts.size(); ++t) {
+        const QJsonObject o = texts.at(t).toObject();
+        const QChar first = o.value(QStringLiteral("text")).toString().trimmed().toUpper().at(0);
+        const bool window = QStringLiteral("ОOВW").contains(first), door = QStringLiteral("ДD").contains(first);
+        const double x = o.value(QStringLiteral("x")).toDouble(), y = o.value(QStringLiteral("y")).toDouble();
+        for (int w = 0; w < walls.size(); ++w) {
+            const DetectedWall &wall = walls.at(w);
+            const double len = std::max(1.0, wall.lengthMm());
+            for (int k = 0; k < wall.openings.size(); ++k) {
+                const DetectedOpening &op = wall.openings.at(k);
+                const bool isWindow = op.kind == QLatin1String("window");
+                if (!op.mark.isEmpty() || (window && !isWindow) || (door && isWindow)) continue;
+                const double mid = (op.at.a + op.at.len() / 2.0) / len;
+                const double d = std::hypot(wall.p1.x + (wall.p2.x - wall.p1.x) * mid - x, wall.p1.y + (wall.p2.y - wall.p1.y) * mid - y);
+                if (d <= wall.thicknessMm / 2.0 + std::max(900.0, op.at.len() / 2.0)) pairs.append(Pair{d, t, w, k});
+            }
+        }
+    }
+    std::stable_sort(pairs.begin(), pairs.end(), [](const Pair &a, const Pair &b) { return a.distance < b.distance; });
+    QSet<int> used;
+    for (const Pair &p : pairs) {
+        QString &mark = walls[p.wall].openings[p.opening].mark;
+        if (used.contains(p.text) || !mark.isEmpty()) continue;
+        mark = texts.at(p.text).toObject().value(QStringLiteral("text")).toString();
+        used.insert(p.text);
+    }
+}
+
 void enrichPayload(const QString &path, const QString &domain, QJsonObject &payload)
 {
     QJsonArray warnings = payload.value(QStringLiteral("warnings")).toArray();
@@ -1771,6 +1808,7 @@ QJsonObject AiTwinDwgExtractionResult::toJson() const
         {QStringLiteral("twin_json"), twinJson},
         {QStringLiteral("source_summaries"), sourceSummaries},
         {QStringLiteral("warnings"), QJsonArray::fromStringList(warnings)},
+        {QStringLiteral("assumptions"), QJsonArray::fromStringList(assumptions)},
         {QStringLiteral("stats"), QJsonObject{
             {QStringLiteral("sources_count"), sourceSummaries.size()},
             {QStringLiteral("grid_x_count"), ir.grid.x.size()},
@@ -1824,14 +1862,21 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::extractFromFiles(
     QList<QJsonObject> payloads;
     payloads.reserve(cleanPaths.size());
     for (const QString &p : cleanPaths) {
-        const QJsonObject rawResp = AiDwgEngine::extractTwinFromDwg(p);
+        // A drawing in other units is scaled by the engine once; the further queries read the scaled copy.
+        QTemporaryDir scaledDir;
+        const QString scaledCopy = scaledDir.isValid() ? scaledDir.filePath(QStringLiteral("scaled.dwg")) : QString();
+        const QJsonObject rawResp = AiDwgEngine::extractTwinFromDwg(p, QJsonObject{
+            {QStringLiteral("units"), opts.units.trimmed().toLower()}, {QStringLiteral("scaled_copy_path"), scaledCopy}});
         if (!rawResp.value(QStringLiteral("ok")).toBool(false)) {
             res.error = rawResp.value(QStringLiteral("error")).toString(
                 QStringLiteral("Ошибка извлечения данных из DWG: %1").arg(QDir::toNativeSeparators(p)));
             return res;
         }
         QJsonObject payload = rawResp.value(QStringLiteral("result")).toObject();
-        enrichPayload(p, domain, payload);
+        const QJsonObject units = payload.value(QStringLiteral("units")).toObject();
+        const bool scaled = std::abs(units.value(QStringLiteral("mm_per_unit")).toDouble(1.0) - 1.0) > 1e-9;
+        if (!scaled) enrichPayload(p, domain, payload);
+        else if (units.value(QStringLiteral("scaled_copy")).toBool()) enrichPayload(scaledCopy, domain, payload);
         payloads.append(payload);
     }
 
@@ -1878,6 +1923,7 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
     int totalContoursExtracted = 0;
     int totalTablesExtracted = 0;
     int totalBlockGroups = 0;
+    QStringList roomLabels;
 
     // Стены и проёмы каждого листа. Сборочный чертёж определяется, только если стен нет ни на одном листе.
     const QString wantedDomain = opts.domain.trimmed().toLower();
@@ -1894,6 +1940,8 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
     }
     const bool mechDomain = wantedDomain == QLatin1String("mech_assembly_v1") ||
                             (wantedDomain.isEmpty() && !anyWalls && looksLikeMechAssembly(extractedPayloads));
+
+    for (int idx = 0; idx < sheetWalls.size(); ++idx) assignMarksFromTexts(extractedPayloads.at(idx), sheetWalls[idx]);
 
     const QString baseRoot = resolveRelativeProjectRoot(opts);
     const QString fallbackLevel = opts.levelId.trimmed().isEmpty() ? QStringLiteral("L1") : opts.levelId.trimmed();
@@ -1923,8 +1971,6 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
             const int rank = levelRankFromId(sheetLevel);
             lvl.name = QStringLiteral("Этаж %1").arg(rank);
             lvl.elevationMm = (rank - 1) * 3300.0;
-            lvl.slabThicknessMm = 200.0;
-            lvl.clearHeightMm = 3000.0;
             levelMap.insert(normKey(sheetLevel), lvl);
             levelOrder.append(sheetLevel);
         }
@@ -2002,6 +2048,20 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
                 }
             }
             double area = ro.value(QStringLiteral("area_m2")).toDouble(0.0);
+            if (area <= 0.0 && !room.hasBoundsMm && !room.hasPolygonMm()) {
+                // A name without a contour and an area is not a room yet: kept as a label, the area is not made up.
+                ir.nodes.append(QJsonObject{
+                    {QStringLiteral("id"), QStringLiteral("N_%1").arg(room.id)},
+                    {QStringLiteral("kind"), QStringLiteral("room_label")},
+                    {QStringLiteral("level"), sheetLevel},
+                    {QStringLiteral("source"), srcName},
+                    {QStringLiteral("number"), rNum},
+                    {QStringLiteral("name"), rName},
+                    {QStringLiteral("center_mm"), ro.value(QStringLiteral("center_mm")).toArray()}
+                });
+                roomLabels << (rNum + QLatin1Char(' ') + rName).trimmed();
+                continue;
+            }
             if (area > 0.0 && (room.hasBoundsMm || room.hasPolygonMm())) {
                 const double calcArea = room.hasPolygonMm() ? room.polygonAreaM2() : room.boundsMm.areaM2();
                 const double relDiff = std::abs(area - calcArea) / std::max(calcArea, 1e-9);
@@ -2015,9 +2075,6 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
                 }
             } else if (area <= 0.0 && (room.hasBoundsMm || room.hasPolygonMm())) {
                 area = room.hasPolygonMm() ? room.polygonAreaM2() : room.boundsMm.areaM2();
-            }
-            if (area <= 0.0) {
-                area = 1.0;
             }
             room.areaM2 = std::round(area * 100.0) / 100.0;
             ir.rooms.append(room);
@@ -2094,6 +2151,12 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
         }
     }
 
+    if (!roomLabels.isEmpty()) {
+        res.warnings.append(QStringLiteral("Помещения без площади и контура не внесены в список помещений, их подписи сохранены узлами room_label: %1%2.")
+                                .arg(roomLabels.mid(0, 20).join(QStringLiteral(", ")),
+                                     roomLabels.size() > 20 ? QStringLiteral(" и ещё %1").arg(roomLabels.size() - 20) : QString()));
+    }
+
     // Cross-sheet axis coordinate drift warnings
     auto checkAxisDrift = [&](const QString &dirLabel, const QHash<QString, QList<QPair<double, QString>>> &labelMap) {
         for (auto it = labelMap.constBegin(); it != labelMap.constEnd(); ++it) {
@@ -2146,6 +2209,8 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
     };
     ir.grid.x = mergeDatumList(rawX, QStringLiteral("X"));
     ir.grid.y = mergeDatumList(rawY, QStringLiteral("Y"));
+
+    const bool axesFound = !ir.grid.x.isEmpty() || !ir.grid.y.isEmpty();
 
     // План без сетки осей: крайние оси стен служат базами, иначе стены не к чему привязать.
     if (anyWalls && (ir.grid.x.isEmpty() || ir.grid.y.isEmpty())) {
@@ -2205,6 +2270,8 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
         ? QStringLiteral("Цифровой двойник (%1)").arg(QFileInfo(firstSrc).fileName())
         : foundName;
     ir.project.stage = foundStage.isEmpty() ? QStringLiteral("Р") : foundStage;
+    if (foundStage.isEmpty()) res.assumptions << QStringLiteral("Стадия на чертеже не найдена, принята «Р».");
+    if (foundCode.isEmpty()) res.assumptions << QStringLiteral("Шифр на чертеже не найден, взят из имени файла: %1.").arg(ir.project.code);
     if (!opts.projectId.trimmed().isEmpty()) {
         ir.parameters.insert(QStringLiteral("project_id"), opts.projectId.trimmed());
     }
@@ -2248,6 +2315,8 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
 
         QHash<QString, QList<DetectedWall>> placedByLevel;
         int narrowSkipped = 0;
+        int doorHeights = 0, windowHeights = 0, sills = 0, unknownSwings = 0;
+        QStringList unmarked;
         int repeated = 0;
         for (int idx = 0; idx < sheetWalls.size(); ++idx) {
             const QString lvlId = sheetLevelIds.at(idx);
@@ -2294,18 +2363,30 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
                     AiBuildingOpening op;
                     op.id = uniqueId(QStringLiteral("OP_%1_%2").arg(idx + 1).arg(totalOpeningsExtracted + 1));
                     op.kind = window ? QStringLiteral("window") : QStringLiteral("door");
-                    op.mark = !o.mark.isEmpty() ? o.mark
-                        : (window ? QStringLiteral("OK-%1") : QStringLiteral("D-%1")).arg(totalOpeningsExtracted + 1);
+                    op.mark = o.mark;
+                    if (op.mark.isEmpty()) unmarked << op.id;
                     op.hostWallId = bw.id;
                     op.offsetMm = off;
                     op.widthMm = width;
                     op.heightMm = o.heightMm > 0.0 ? o.heightMm : (window ? 1500.0 : 2100.0);
                     op.sillMm = o.sillMm >= 0.0 ? o.sillMm : (window ? 900.0 : 0.0);
-                    op.swing = !o.swing.isEmpty() ? o.swing : (window ? QStringLiteral("fixed") : QStringLiteral("in_left"));
+                    op.swing = !o.swing.isEmpty() ? o.swing : (window ? QStringLiteral("fixed") : QString());
+                    if (o.heightMm <= 0.0) ++(window ? windowHeights : doorHeights);
+                    if (window && o.sillMm < 0.0) ++sills;
+                    if (op.swing.isEmpty()) ++unknownSwings;
                     ir.openings.append(op);
                     ++totalOpeningsExtracted;
                 }
             }
+        }
+        if (doorHeights > 0) res.assumptions << QStringLiteral("Высота дверей на плане не указана, принята 2100 мм: %1 шт.").arg(doorHeights);
+        if (windowHeights > 0) res.assumptions << QStringLiteral("Высота окон на плане не указана, принята 1500 мм: %1 шт.").arg(windowHeights);
+        if (sills > 0) res.assumptions << QStringLiteral("Высота подоконника на плане не указана, принята 900 мм: %1 шт.").arg(sills);
+        if (!ir.wallTypes.isEmpty()) res.assumptions << QStringLiteral("Несущие стены и материал определены только по толщине: от 200 мм - несущая.");
+        if (unknownSwings > 0) res.warnings.append(QStringLiteral("Сторона открывания не распознана, swing оставлен пустым: дверей %1.").arg(unknownSwings));
+        if (!unmarked.isEmpty()) {
+            res.warnings.append(QStringLiteral("Марки проёмов на чертеже не найдены, оставлены пустыми: %1%2.")
+                                    .arg(unmarked.mid(0, 20).join(QStringLiteral(", ")), unmarked.size() > 20 ? QStringLiteral(" и ещё %1").arg(unmarked.size() - 20) : QString()));
         }
         if (narrowSkipped > 0) {
             res.warnings.append(QStringLiteral("Проёмы за пределами стены или с простенком уже 100 мм пропущены: %1 шт.").arg(narrowSkipped));
@@ -2334,6 +2415,18 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
         res.warnings += mech.warnings;
     }
 
+    if (!mechDomain) {
+        if (ir.levels.size() > 1) res.assumptions << QStringLiteral("Отметки этажей на планах не указаны, шаг этажей принят 3300 мм.");
+        res.assumptions << QStringLiteral("Высота помещений и толщина плит на плане не указаны и оставлены нулевыми (не заданы).");
+        if (!anyWalls && ir.rooms.isEmpty() && !axesFound) {
+            res.warnings.append(QStringLiteral("На чертеже не распознаны ни стены, ни помещения, ни оси: модель практически пуста. Стены ищутся на слоях со словами СТЕН, ПЕРЕГОРОД, WALL, PARTIT; проверьте слои и единицы (units)."));
+        } else if (!anyWalls) {
+            res.warnings.append(QStringLiteral("Стены на чертеже не распознаны: проверьте слои и единицы (units)."));
+        }
+    }
+    if (!res.assumptions.isEmpty()) {
+        ir.parameters.insert(QStringLiteral("extraction_assumptions"), QJsonArray::fromStringList(res.assumptions));
+    }
     ir.parameters.insert(QStringLiteral("extracted_from_dwg"), true);
     ir.parameters.insert(QStringLiteral("extracted_sources_count"), extractedPayloads.size());
     ir.parameters.insert(QStringLiteral("extracted_contours_count"), totalContoursExtracted);
@@ -2383,6 +2476,7 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
         }
         art.fileSha256 = fSha;
         art.status = QStringLiteral("in_sync");
+        art.extra.insert(QStringLiteral("role"), QStringLiteral("source"));
         ir.artifacts.append(art);
     }
 
@@ -2411,6 +2505,7 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
             res.error = QStringLiteral("Для записи результата требуется непустой output_path.");
             return res;
         }
+        if (!AiProjectTwinSync::mayWriteTwinTo(outPath, verifiedIr, opts.replaceExisting, &res.error, true)) return res;
         const QFileInfo fi(outPath);
         if (!fi.absoluteDir().exists() && !QDir().mkpath(fi.absolutePath())) {
             res.error = QStringLiteral("Не удалось создать каталог для output_path: %1").arg(QDir::toNativeSeparators(fi.absolutePath()));
@@ -2422,7 +2517,7 @@ AiTwinDwgExtractionResult AiTwinDwgExtractor::mergeExtractedPayloads(
             return res;
         }
         const QByteArray bytes = QJsonDocument(outJson).toJson(QJsonDocument::Indented);
-        if (sf.write(bytes) != bytes.size() || !sf.commit()) {
+        if (sf.write(bytes) != bytes.size() || !AiFileBoundaryPolicy::commitChecked(sf)) {
             res.error = QStringLiteral("Не удалось сохранить project_twin.json: %1").arg(sf.errorString());
             return res;
         }

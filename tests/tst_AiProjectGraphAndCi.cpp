@@ -132,7 +132,9 @@ private slots:
     void testW603AiCoreCheckCliIncrementalJunitAndImpact();
     void testW604AciRecoveryAdvisorSheetLayerFileHandleAndMarks();
     void testW604MultiTurnWave6ProjectGraphAciAndToolCallReduction();
+#ifdef AICORE_HAS_UI
     void testW605KnowledgeBrowserGraphTabAndChangeRegisterIncrementalUi();
+#endif
 };
 
 void tst_AiProjectGraphAndCi::testW601HomoglyphNormalizationAndKeyMatching()
@@ -1056,9 +1058,9 @@ void tst_AiProjectGraphAndCi::testW604MultiTurnWave6ProjectGraphAciAndToolCallRe
                             .arg(graphToolCalls).arg(naiveToolCalls)));
 }
 
+#ifdef AICORE_HAS_UI
 void tst_AiProjectGraphAndCi::testW605KnowledgeBrowserGraphTabAndChangeRegisterIncrementalUi()
 {
-#ifdef AICORE_HAS_UI
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
     const QString projDir = tmp.filePath(QStringLiteral("ui_proj"));
@@ -1130,10 +1132,8 @@ void tst_AiProjectGraphAndCi::testW605KnowledgeBrowserGraphTabAndChangeRegisterI
     QCOMPARE(incSpy.count(), 2);
     QVERIFY(incSpy.last().at(0).toBool());
     QVERIFY(incSpy.last().at(1).toInt() >= 1);
-#else
-    QSKIP("Built without AICORE_HAS_UI");
-#endif
 }
+#endif
 
 QTEST_MAIN(tst_AiProjectGraphAndCi)
 #include "tst_AiProjectGraphAndCi.moc"

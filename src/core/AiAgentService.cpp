@@ -1,4 +1,5 @@
 #include "AiAgentService.h"
+#include "AiFileBoundaryPolicy.h"
 #include "runtime/AiAciRecoveryAdvisor.h"
 #include "runtime/AiProjectKnowledgeIndex.h"
 #include "runtime/AiProjectSemanticGraph.h"
@@ -32,7 +33,6 @@
 
 #include <QDateTime>
 #include <QDir>
-#include <QDirIterator>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -41,6 +41,7 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <cmath>
+#include <QPdfDocument>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
@@ -551,17 +552,23 @@ QString defaultScopedSqlitePath(const QString &prefix, const QString &scopeKey)
 bool isDirInsideAllowedRoots(const QString &candidatePath, const QStringList &allowedRoots)
 {
     if (allowedRoots.isEmpty()) return true;
-    const QString canonCand = QFileInfo(candidatePath).canonicalFilePath();
-    const QString normCand = QDir::cleanPath(canonCand.isEmpty() ? QFileInfo(candidatePath).absoluteFilePath() : canonCand);
-    for (const QString &root : allowedRoots) {
-        if (root.trimmed().isEmpty()) continue;
-        const QString canonRoot = QFileInfo(root).canonicalFilePath();
-        const QString normRoot = QDir::cleanPath(canonRoot.isEmpty() ? QFileInfo(root).absoluteFilePath() : canonRoot);
-        if (normCand == normRoot || normCand.startsWith(normRoot + QLatin1Char('/'))) {
-            return true;
-        }
+    QStringList roots;
+    for (const QString &root : allowedRoots) roots << AiFileBoundaryPolicy::realPath(root);
+    roots.removeAll(QString());
+    return AiFileBoundaryPolicy::isCanonicalPathInsideRoots(AiFileBoundaryPolicy::realPath(candidatePath), roots);
+}
+
+/// Places where the model may name its own database: the attached folders and the temporary folder.
+bool isDatabasePathAllowed(const QString &dbPath, const AiToolExecutionContext &ctx)
+{
+    if (ctx.isTrustedCaller && ctx.trustedAllowedFolders.isEmpty()) return true;
+    const QString canon = AiFileBoundaryPolicy::resolveCanonicalPath(dbPath, false);
+    QStringList roots;
+    for (const QString &r : ctx.trustedAllowedFolders + QStringList{QDir::tempPath()}) {
+        roots << AiFileBoundaryPolicy::resolveCanonicalPath(r, false);
     }
-    return false;
+    roots.removeAll(QString());
+    return !canon.isEmpty() && AiFileBoundaryPolicy::isCanonicalPathInsideRoots(canon, roots);
 }
 
 QJsonObject execQueryProjectGraphTool(const QJsonObject &arguments, const AiToolExecutionContext &ctx)
@@ -592,7 +599,14 @@ QJsonObject execQueryProjectGraphTool(const QJsonObject &arguments, const AiTool
     }
 
     QString dbPath = arguments.value(QStringLiteral("graph_db_path")).toString().trimmed();
-    if (dbPath.isEmpty()) {
+    if (!dbPath.isEmpty()) {
+        if (!isDatabasePathAllowed(dbPath, ctx)) {
+            return QJsonObject{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), QStringLiteral("graph_db_path '%1' is outside allowed workspace/temp directories.").arg(dbPath)}
+            };
+        }
+    } else {
         const QString keySrc = projectId > 0
             ? QStringLiteral("host_project:%1").arg(projectId)
             : AiProjectSemanticGraph::canonicalDocKeyForFile(projectDir);
@@ -716,9 +730,7 @@ QJsonObject execSearchWorkspaceFilesTool(const QJsonObject &arguments, const AiT
 
     QString dbPath = arguments.value(QStringLiteral("db_path")).toString().trimmed();
     if (!dbPath.isEmpty()) {
-        QStringList dbAllowed = allowedRoots;
-        if (!dbAllowed.isEmpty()) dbAllowed.append(QDir::tempPath());
-        if (!dbAllowed.isEmpty() && !isDirInsideAllowedRoots(QFileInfo(dbPath).absolutePath(), dbAllowed)) {
+        if (!isDatabasePathAllowed(dbPath, ctx)) {
             return QJsonObject{
                 {QStringLiteral("ok"), false},
                 {QStringLiteral("error"), QStringLiteral("db_path '%1' is outside allowed workspace/temp directories.").arg(dbPath)}
@@ -764,12 +776,13 @@ QJsonObject execSearchWorkspaceFilesTool(const QJsonObject &arguments, const AiT
         for (const QString &d : dirs) {
             QDir dir(d);
             if (!dir.exists()) continue;
-            QDirIterator it(dir.absolutePath(), QDir::Files, QDirIterator::Subdirectories);
-            while (it.hasNext()) {
-                const QString fp = it.next();
+            QStringList found;
+            AiFileBoundaryPolicy::walkTree(dir.absolutePath(), QDir::Files, [&found](const QFileInfo &f) { found << f.filePath(); return true; });
+            for (const QString &fp : std::as_const(found)) {
                 const QFileInfo fi(fp);
                 const QString ext = fi.suffix().toLower();
                 if (!allowedExts.contains(ext)) continue;
+                if (!isDirInsideAllowedRoots(fp, allowedRoots.isEmpty() ? dirs : allowedRoots)) continue; // a link leading out
                 const QString docKey = QStringLiteral("ws:%1").arg(fi.absoluteFilePath());
                 const QString verTag = QStringLiteral("%1:%2").arg(fi.size()).arg(fi.lastModified().toMSecsSinceEpoch());
                 if (!reindex && existingVers.value(docKey) == verTag) continue;
@@ -870,9 +883,7 @@ QJsonObject execManageProjectKnowledgeTool(const QJsonObject &arguments, const A
     const QString projectId = arguments.value(QStringLiteral("project_id")).toString(QStringLiteral("default")).trimmed();
     QString dbPath = arguments.value(QStringLiteral("db_path")).toString().trimmed();
     if (!dbPath.isEmpty()) {
-        QStringList dbAllowed = ctx.trustedAllowedFolders;
-        if (!dbAllowed.isEmpty()) dbAllowed.append(QDir::tempPath());
-        if (!dbAllowed.isEmpty() && !isDirInsideAllowedRoots(QFileInfo(dbPath).absolutePath(), dbAllowed)) {
+        if (!isDatabasePathAllowed(dbPath, ctx)) {
             return QJsonObject{
                 {QStringLiteral("ok"), false},
                 {QStringLiteral("error"), QStringLiteral("db_path '%1' is outside allowed workspace/temp directories.").arg(dbPath)}
@@ -1020,18 +1031,17 @@ QJsonArray scanRevisionDirEntries(const QString &dirPath)
         QStringLiteral("xls"), QStringLiteral("docx"), QStringLiteral("doc"),
         QStringLiteral("rtf"), QStringLiteral("pdf")
     };
-    QDirIterator it(root.absolutePath(), QDir::Files, QDirIterator::Subdirectories);
-    while (it.hasNext()) {
-        const QString fp = it.next();
-        const QFileInfo fi(fp);
-        if (!kAuditExts.contains(fi.suffix().toLower())) continue;
+    AiFileBoundaryPolicy::walkTree(root.absolutePath(), QDir::Files, [&](const QFileInfo &fi) {
+        const QString fp = fi.filePath();
+        if (!kAuditExts.contains(fi.suffix().toLower())) return true;
         const QString rel = root.relativeFilePath(fp);
         out.append(QJsonObject{
             {QStringLiteral("file_path"), fp},
             {QStringLiteral("relative_path"), rel},
             {QStringLiteral("logical_id"), rel}
         });
-    }
+        return true;
+    });
     return out;
 }
 
@@ -1169,8 +1179,17 @@ QJsonObject execRecalculateExcelFormulasTool(const QJsonObject &arguments)
                 op.kind = AiExcelCellEditOp::Kind::SetText;
                 op.textValue = eo.value(QStringLiteral("text_value")).toString();
             } else {
+                // A missing or unreadable number must not become 0 in the file.
+                const QJsonValue nv = eo.value(QStringLiteral("number_value"));
+                bool ok = nv.isDouble();
                 op.kind = AiExcelCellEditOp::Kind::SetNumber;
-                op.numberValue = eo.value(QStringLiteral("number_value")).toDouble(0.0);
+                op.numberValue = ok ? nv.toDouble() : nv.toString().trimmed().toDouble(&ok);
+                if (!ok || !std::isfinite(op.numberValue)) {
+                    return QJsonObject{
+                        {QStringLiteral("ok"), false},
+                        {QStringLiteral("error"), QStringLiteral("Правка ячейки «%1» отклонена, файл не записан: укажите number_value числом, text_value или formula.").arg(op.cellRef)}
+                    };
+                }
             }
             req.edits.append(op);
         }
@@ -1361,15 +1380,20 @@ QJsonObject execReadDocumentContentRouting(const QJsonObject &arguments)
 
     if (isPdf && wantsPdfTables) {
         QJsonObject pdfArgs = arguments;
+        int pageTotal = 0; // start_page and max_pages are a window, not an exact range
+        if (arguments.contains(QStringLiteral("start_page")) || arguments.contains(QStringLiteral("max_pages"))) {
+            QPdfDocument probe;
+            if (AiPdfDocumentReader::ensurePdfRuntime() && probe.load(filePath) == QPdfDocument::Error::None) pageTotal = probe.pageCount();
+        }
         if (pdfArgs.value(QStringLiteral("page_range")).toString().trimmed().isEmpty() &&
             (arguments.contains(QStringLiteral("start_page")) || arguments.contains(QStringLiteral("max_pages")))) {
             const int sp = qMax(1, arguments.value(QStringLiteral("start_page")).toInt(1));
             const int mp = arguments.value(QStringLiteral("max_pages")).toInt(0);
-            if (mp > 0) {
+            int last = mp > 0 ? sp + mp - 1 : pageTotal;
+            if (pageTotal > 0) last = qMin(last, pageTotal);
+            if (mp > 0 || sp > 1) {
                 pdfArgs.insert(QStringLiteral("page_range"),
-                               mp == 1 ? QString::number(sp) : QStringLiteral("%1-%2").arg(sp).arg(sp + mp - 1));
-            } else if (sp > 1) {
-                pdfArgs.insert(QStringLiteral("page_range"), QString::number(sp));
+                               last <= sp ? QString::number(sp) : QStringLiteral("%1-%2").arg(sp).arg(last));
             }
         }
         if (!pdfArgs.contains(QStringLiteral("include_vision_images")) &&
@@ -1426,6 +1450,15 @@ QJsonObject execAssembleVolumeReleaseTool(const QJsonObject &arguments)
         };
     }
     return QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("result"), res.toJson()}};
+}
+
+// Texts, not only a count: the caller has to know what is wrong with the model and what the sheet leaves out.
+void appendDrawingWarnings(QJsonObject &result, const AiIrValidationReport &validation, const QStringList &sceneWarnings)
+{
+    QJsonArray all = result.value(QStringLiteral("warnings")).toArray();
+    for (const AiIrValidationIssue &w : validation.warnings) all.append(QStringLiteral("%1: %2").arg(w.code, w.message));
+    for (const QString &w : sceneWarnings) all.append(w);
+    result.insert(QStringLiteral("warnings"), all);
 }
 
 bool loadTwinFromSourceArgs(const QJsonObject &arguments,
@@ -1660,9 +1693,12 @@ QJsonObject execSaveProjectTwinTool(const QJsonObject &arguments)
     }
 
     QString targetPath = !outputPath.isEmpty() ? outputPath : filePath;
+    // Without twin_json the model comes from the existing file: file_path when a separate output_path is given.
+    QString sourcePath = !filePath.isEmpty() ? filePath : targetPath;
     if (targetPath.isEmpty() && !folderPath.isEmpty()) {
         if (!hasInlineTwin) {
-            targetPath = AiProjectTwinSync::findProjectTwinInFolder(folderPath, true);
+            sourcePath = AiProjectTwinSync::findProjectTwinInFolder(folderPath, true);
+            targetPath = AiProjectTwinSync::findProjectTwinInFolder(folderPath, false); // the example is only a source
         }
         if (targetPath.isEmpty()) {
             targetPath = QDir(folderPath).filePath(QStringLiteral("00_Brief/project_twin.json"));
@@ -1678,8 +1714,8 @@ QJsonObject execSaveProjectTwinTool(const QJsonObject &arguments)
                 {QStringLiteral("error"), err.isEmpty() ? QStringLiteral("Не удалось разобрать twin_json.") : err}
             };
         }
-    } else if (!targetPath.isEmpty() && QFileInfo::exists(targetPath)) {
-        if (!AiBuildingIr::loadFromFile(targetPath, ir, &err)) {
+    } else if (!sourcePath.isEmpty() && QFileInfo::exists(sourcePath)) {
+        if (!AiBuildingIr::loadFromFile(sourcePath, ir, &err)) {
             return QJsonObject{
                 {QStringLiteral("ok"), false},
                 {QStringLiteral("error"), err.isEmpty() ? QStringLiteral("Не удалось загрузить существующий project_twin.json.") : err}
@@ -1747,6 +1783,10 @@ QJsonObject execSaveProjectTwinTool(const QJsonObject &arguments)
             {QStringLiteral("ok"), false},
             {QStringLiteral("error"), QStringLiteral("Укажите output_path, file_path или folder_path для сохранения project_twin.json.")}
         };
+    }
+
+    if (!AiProjectTwinSync::mayWriteTwinTo(targetPath, ir, arguments.value(QStringLiteral("replace_existing")).toBool(false), &err)) {
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), err}};
     }
 
     QString effectiveRoot = !projectRoot.isEmpty() ? projectRoot : folderPath;
@@ -2047,6 +2087,7 @@ QJsonObject execBuildDwgFromTwinTool(const QJsonObject &arguments)
         {QStringLiteral("overrides_applied"), hasOverrides},
         {QStringLiteral("scene_summary"), scene.buildSummaryJson()}
     });
+    appendDrawingWarnings(resObj, val, scene.warnings);
     if (!resolvedPath.isEmpty()) {
         resObj.insert(QStringLiteral("twin_file_path"), QDir::toNativeSeparators(resolvedPath));
     }
@@ -2177,6 +2218,10 @@ QJsonObject execProjectElevationsAndSectionsTool(const QJsonObject &arguments)
     tp.insert(QStringLiteral("validation_warnings_count"), val.warnings.size());
     tp.insert(QStringLiteral("overrides_applied"), hasOverrides);
     resObj.insert(QStringLiteral("twin_projection"), tp);
+    QStringList viewWarnings;
+    for (const AiTwinProjectedView &v : bundle.views) viewWarnings += v.scene.warnings;
+    viewWarnings.removeDuplicates();
+    appendDrawingWarnings(resObj, val, viewWarnings);
     if (!resolvedPath.isEmpty()) {
         resObj.insert(QStringLiteral("twin_file_path"), QDir::toNativeSeparators(resolvedPath));
     }
@@ -2499,9 +2544,19 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
         QString stagingPath;
         QString finalPath;
         QString logicalId;
+        QString sheetNumber;
     };
     QList<PkgOut> outputs;
     QStringList warnings;
+    auto appendResultWarnings = [&warnings](const QJsonObject &response) {
+        const QJsonObject r = response.value(QStringLiteral("result")).toObject();
+        for (const char *key : {"warnings", "assumptions"}) {
+            for (const QJsonValue &v : r.value(QLatin1String(key)).toArray()) {
+                const QString text = v.isObject() ? v.toObject().value(QStringLiteral("message")).toString() : v.toString();
+                if (!text.trimmed().isEmpty()) warnings << text;
+            }
+        }
+    };
     for (const AiIrValidationIssue &w : val.warnings) {
         warnings.append(QStringLiteral("%1: %2").arg(w.code.isEmpty() ? w.elementId : w.code, w.message));
     }
@@ -2655,7 +2710,7 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
             popts.includeRoomExplication = includeRoomExplication;
             popts.includeOpeningMarks = includeOpeningMarks;
             popts.includeMepPanels = includeMepPanels;
-            popts.sheetCode = projectCode.isEmpty() ? disc : QStringLiteral("%1-%2").arg(projectCode, disc);
+            // The code of the sheet comes from the projector, the same as in build_dwg_from_twin.
             popts.sheetNumber = QString::number(++sheetSeq);
             if (!titlePrefix.isEmpty()) {
                 popts.drawingTitle = QStringLiteral("%1 (%2)").arg(titlePrefix, lv.isEmpty() ? disc : lv);
@@ -2676,6 +2731,7 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
             out.kind = QStringLiteral("dwg");
             out.level = lv;
             out.discipline = disc;
+            out.sheetNumber = popts.sheetNumber;
             out.stagingPath = QDir(stagingDir).filePath(fileName);
             out.finalPath = QDir(outputDirCanon).filePath(fileName);
             if (const AiTwinArtifact *decl = pickExistingDwgArtifact(disc, lv, false)) {
@@ -2692,6 +2748,8 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
             }
             if (AiToolCancellation::isCancelled()) return cancelledFail();
             outputs.append(out);
+            warnings += scene.warnings;
+            appendResultWarnings(dwgResp);
             ++sheetsCount;
             movedAnnotations += scene.movedAnnotationsCount;
             unresolvedAnnotations += scene.unresolvedAnnotationsCount;
@@ -2707,7 +2765,7 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
         vopts.sheetFormat = sheetFormat;
         vopts.landscape = landscape;
         vopts.requestedScaleDenom = requestedScale;
-        vopts.sheetCode = projectCode.isEmpty() ? baseDisc : QStringLiteral("%1-%2").arg(projectCode, baseDisc);
+        vopts.sheetNumber = QString::number(sheetSeq + 1); // one numbering for the whole album
         AiTwinMultiViewBundle bundle;
         QString viewErr;
         if (AiTwinDwgProjector::projectElevationsAndSections(ir, vopts, bundle, hasOverrides ? &overrides : nullptr, &viewErr) &&
@@ -2716,6 +2774,7 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
             PkgOut out;
             out.kind = QStringLiteral("dwg");
             out.discipline = baseDisc;
+            out.sheetNumber = vopts.sheetNumber;
             out.stagingPath = QDir(stagingDir).filePath(fileName);
             out.finalPath = QDir(outputDirCanon).filePath(fileName);
             if (const AiTwinArtifact *decl = pickExistingDwgArtifact(baseDisc, QString(), true)) {
@@ -2732,6 +2791,8 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
             if (AiToolCancellation::isCancelled()) return cancelledFail();
             outputs.append(out);
             sheetsCount += bundle.views.size();
+            appendResultWarnings(dwgResp);
+            for (const AiTwinProjectedView &v : bundle.views) warnings += v.scene.warnings;
             for (const AiTwinProjectedView &v : bundle.views) {
                 movedAnnotations += v.scene.movedAnnotationsCount;
                 unresolvedAnnotations += v.scene.unresolvedAnnotationsCount;
@@ -2769,6 +2830,7 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
         if (AiToolCancellation::isCancelled()) return cancelledFail();
         ifcFinalPath = out.finalPath;
         outputs.append(out);
+        appendResultWarnings(ifcResp);
     }
 
     // Merged PDF album via AiDwgEngine::publishDwgAlbum over the generated DWG files.
@@ -2896,6 +2958,9 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
             ir.artifacts.append(art);
         }
         o.logicalId = logicalId;
+        if (AiTwinArtifact *stored = o.sheetNumber.isEmpty() ? nullptr : ir.findArtifactMutable(logicalId)) {
+            stored->extra.insert(QStringLiteral("sheet_number"), o.sheetNumber); // a later rebuild keeps the number
+        }
         QString stampErr;
         if (AiProjectTwinSync::stampArtifactSynced(ir, logicalId, projectRoot, &stampErr)) {
             ++stampedCount;
@@ -2939,6 +3004,7 @@ QJsonObject execBuildProjectPackageFromTwinTool(const QJsonObject &arguments)
     result.insert(QStringLiteral("artifacts_stamped"), stampedCount);
     result.insert(QStringLiteral("sync_errors"), syncErrors);
     result.insert(QStringLiteral("validation_errors"), validationErrors);
+    warnings.removeDuplicates();
     result.insert(QStringLiteral("warnings"), QJsonArray::fromStringList(warnings));
     result.insert(QStringLiteral("collision_counts"), QJsonObject{
         {QStringLiteral("clearance_clashes"), clearanceClashes},
@@ -3028,7 +3094,8 @@ QJsonObject execRunEngineeringCalcTool(const QJsonObject &arguments)
             || k == QLatin1String("calc_profile")
             || k == QLatin1String("inputs")
             || k == QLatin1String("params")
-            || k == QLatin1String("input_sources")) {
+            || k == QLatin1String("input_sources")
+            || k.startsWith(QLatin1Char('_'))) { // stamped by executeTool() itself
             continue;
         }
         if (!inputs.contains(k)) {
@@ -3095,6 +3162,8 @@ QJsonObject execExtractTwinFromDwgTool(const QJsonObject &arguments)
         opts.outputPath = QDir(opts.projectRoot).filePath(opts.outputPath);
     }
     opts.writeOutput = !opts.outputPath.isEmpty();
+    opts.replaceExisting = arguments.value(QStringLiteral("replace_existing")).toBool(false);
+    opts.units = arguments.value(QStringLiteral("units")).toString().trimmed();
 
     const AiTwinDwgExtractionResult res = AiTwinDwgExtractor::extractFromFiles(paths, opts);
     if (!res.ok) {
@@ -4365,34 +4434,66 @@ QStringList AiAgentService::suggestSimilarToolNames(const QString &unknownName, 
     static QMutex sNamesMutex;
     static quint64 sNamesGen = 0;
     static QStringList sAllNames;
+    static QHash<QString, QString> sAbout;
     const quint64 curGen = AiHostRegistry::toolProvidersGeneration();
 
     QStringList allNames;
+    QHash<QString, QString> about;
     {
         QMutexLocker lk(&sNamesMutex);
         if (sNamesGen != curGen || sAllNames.isEmpty()) {
             sAllNames.clear();
+            sAbout.clear();
             AiAgentService tmp;
             for (const QJsonValue &v : tmp.toolDefinitions()) {
                 const QString n = v.toObject().value("name").toString();
-                if (!n.isEmpty()) sAllNames.append(n);
+                if (n.isEmpty()) continue;
+                sAllNames.append(n);
+                sAbout.insert(n, v.toObject().value("description").toString().left(400).toLower());
             }
             sNamesGen = curGen;
         }
         allNames = sAllNames;
+        about = sAbout;
     }
 
     const QString low = unknownName.trimmed().toLower();
     if (low.isEmpty()) return {};
 
     QList<QPair<int, QString>> scored;
+    // A model that forgot the name usually keeps the action and the object: "merge_pdf", "create_word_document".
+    // The object says more than the action, and "document" says almost nothing.
+    static const QList<QStringList> kActions = {
+        {"create", "build", "make", "generate", "new", "write"}, {"read", "inspect", "open", "get", "parse", "load", "view", "audit", "extract"},
+        {"edit", "update", "modify", "change", "replace"}, {"merge", "combine", "join", "assemble"},
+        {"check", "audit", "verify", "validate", "review"}, {"compare", "diff"}, {"find", "search", "query"}, {"list"}};
+    static const QList<QStringList> kObjects = {
+        {"calc", "calculate", "compute", "calculator"}, {"word", "docx", "doc"}, {"excel", "xlsx", "xls", "spreadsheet"},
+        {"dwg", "dxf", "cad", "drawing", "autocad"}, {"folder", "directory", "files", "dir"}, {"ifc", "bim"}};
+    static const QStringList kVague = {"document", "documents", "file", "tool", "data"};
     const QStringList tokens = low.split(QRegularExpression(QStringLiteral("[^a-z0-9]+")), Qt::SkipEmptyParts);
     for (const QString &cand : allNames) {
         const QString cLow = cand.toLower();
-        int score = levenshteinDistance(low, cLow) * 10;
+        const QStringList words = cLow.split(QLatin1Char('_'), Qt::SkipEmptyParts);
+        int score = levenshteinDistance(low, cLow);
         if (cLow.contains(low) || low.contains(cLow)) score -= 40;
         for (const QString &tok : tokens) {
-            if (tok.size() >= 3 && cLow.contains(tok)) score -= 18;
+            if (tok.size() < 2) continue;
+            QStringList same{tok};
+            bool action = false;
+            for (const QStringList &group : kActions) {
+                if (group.contains(tok)) { same = group; action = true; break; }
+            }
+            for (const QStringList &group : kObjects) {
+                if (group.contains(tok)) same = group;
+            }
+            const int weight = kVague.contains(tok) ? 10 : action ? 25 : 40;
+            const auto isWord = [&](const QString &w) { return words.contains(w); };
+            const auto isMentioned = [&](const QString &w) { return about.value(cand).contains(w); };
+            if (isWord(tok)) score -= weight;
+            else if (std::any_of(same.cbegin(), same.cend(), isWord)) score -= weight - 5;
+            else if (tok.size() >= 4 && cLow.contains(tok)) score -= weight / 2;
+            else if (!action && std::any_of(same.cbegin(), same.cend(), isMentioned)) score -= weight / 2;
         }
         scored.append({score, cand});
     }
@@ -5004,6 +5105,71 @@ QJsonObject AiAgentService::executeTool(const QString &toolName,
     return executeToolInternal(toolName, rawArguments, ctx, /*bypassPolicyFloor=*/false);
 }
 
+namespace {
+
+/// Tells the model how to correct a wrong path: which file was probably meant, or where files may be written.
+void addArgumentHint(const QString &toolName, const QJsonObject &args, const AiFileBoundaryContext &limits, QJsonObject &res,
+                 const QJsonObject &schema = {})
+{
+    if (res.value(QStringLiteral("ok")).toBool() || res.contains(QStringLiteral("hint"))) return;
+    // The object with the inputs was forgotten, and the message of the tool knows nothing about its name.
+    const QJsonObject properties = schema.value(QStringLiteral("properties")).toObject();
+    const QString error = res.value(QStringLiteral("error")).toString();
+    if (properties.contains(QStringLiteral("params")) && args.value(QStringLiteral("params")).toObject().isEmpty() &&
+        error.contains(QStringLiteral("Missing required input"))) {
+        res.insert(QStringLiteral("hint"), QStringLiteral("Исходные данные передаются объектом в параметре params."));
+        return;
+    }
+    if (properties.contains(QStringLiteral("file_path")) && args.value(QStringLiteral("file_path")).toString().trimmed().isEmpty() &&
+        error.trimmed().endsWith(QLatin1Char(':'))) {
+        res.insert(QStringLiteral("hint"), QStringLiteral("Путь к файлу не передан. Укажите его в параметре file_path."));
+        return;
+    }
+    if (res.value(QStringLiteral("denial_code")).toString() == QLatin1String("write_path_outside_boundary")) {
+        const QString root = !limits.workspaceOutputRoot.isEmpty() ? limits.workspaceOutputRoot : limits.allowedWriteRoots.value(0);
+        if (!root.isEmpty()) {
+            res.insert(QStringLiteral("hint"), QStringLiteral("Файлы можно сохранять только в папку: %1").arg(QDir::toNativeSeparators(root)));
+        }
+        return;
+    }
+    QList<AiFileBoundaryPathEntry> reads, writes;
+    AiFileBoundaryPolicy::extractToolPaths(toolName, args, reads, writes);
+    for (const AiFileBoundaryPathEntry &r : std::as_const(reads)) {
+        const QString wanted = QDir::fromNativeSeparators(r.rawPath.trimmed());
+        const QFileInfo fi(wanted);
+        if (wanted.isEmpty() || AiFileBoundaryPolicy::isNetworkOrUncPath(wanted) || fi.exists()) continue;
+        QStringList roots = limits.allowedReadRoots;
+        if (roots.isEmpty() && !limits.enforceBoundaries && fi.isAbsolute() && fi.dir().exists()) roots << fi.path();
+        if (roots.isEmpty()) return;
+        // The same name in another folder first, then files of the same type with the closest name.
+        QStringList same;
+        QList<QPair<int, QString>> similar;
+        int seen = 0;
+        QElapsedTimer clock;
+        clock.start();
+        for (const QString &dir : std::as_const(roots)) {
+            AiFileBoundaryPolicy::walkTree(dir, QDir::Files | QDir::NoSymLinks, [&](const QFileInfo &f) {
+                if (f.fileName().compare(fi.fileName(), Qt::CaseInsensitive) == 0) same << f.filePath();
+                else if (f.suffix().compare(fi.suffix(), Qt::CaseInsensitive) == 0) {
+                    similar.append({levenshteinDistance(f.completeBaseName().left(60).toLower(), fi.completeBaseName().left(60).toLower()), f.filePath()});
+                }
+                return ++seen < 5000 && clock.elapsed() < 1500;
+            });
+        }
+        std::sort(same.begin(), same.end());
+        std::sort(similar.begin(), similar.end());
+        for (const auto &s : std::as_const(similar)) same << s.second;
+        QStringList names;
+        for (const QString &f : same.mid(0, 8)) names << QDir::toNativeSeparators(f);
+        res.insert(QStringLiteral("hint"),
+                   names.isEmpty() ? QStringLiteral("Файла «%1» нет, похожих в папке тоже нет. Список файлов даёт list_attached_folder.").arg(r.rawPath)
+                                   : QStringLiteral("Файла «%1» нет. Есть похожие: %2").arg(r.rawPath, names.join(QStringLiteral("; "))));
+        return;
+    }
+}
+
+} // namespace
+
 QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
                                                  const QJsonObject &rawArguments,
                                                  const AiToolExecutionContext &ctx,
@@ -5014,11 +5180,14 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
         ? AiToolAccessPolicy::evaluate(toolName, rawArguments, ctx, toolDefinitions())
         : evaluateToolAccess(toolName, rawArguments, ctx);
     if (!dec.allowed) {
-        return AiToolAccessPolicy::makeDeniedResponse(dec);
+        QJsonObject denied = AiToolAccessPolicy::makeDeniedResponse(dec);
+        addArgumentHint(toolName, dec.normalizedArgs, ctx.fileBoundary, denied);
+        return denied;
     }
     const QJsonObject &arguments = dec.effectiveArgs;
+    const AiDwgBoundaryScope drawingLimits(arguments);
+    QJsonObject effSchema;
     {
-        QJsonObject effSchema;
         for (const QJsonValue &dv : toolDefinitions()) {
             const QJsonObject dObj = dv.toObject();
             if (dObj.value(QStringLiteral("name")).toString() == toolName) {
@@ -5233,7 +5402,9 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
     if (!res.value("ok").toBool() && silentGuard && silentGuard->hasErrors()) {
         res.insert("error", silentGuard->appendToError(res.value("error").toString()));
     }
-    {
+    addArgumentHint(toolName, arguments, ctx.fileBoundary, res, effSchema);
+    // A refusal stays a refusal: the advisor would list the names of files the chat may not see.
+    if (!res.value(QStringLiteral("denied")).toBool()) {
         QString wsDir = arguments.value(QStringLiteral("project_dir")).toString().trimmed();
         if (wsDir.isEmpty()) {
             const QString fp = arguments.value(QStringLiteral("file_path")).toString().trimmed();
@@ -5258,6 +5429,8 @@ QJsonObject AiAgentService::executeToolInternal(const QString &toolName,
                 if (QFileInfo::exists(cachedDb)) graphDb = cachedDb;
             }
         }
+        if (!ctx.trustedAllowedFolders.isEmpty() && !isDirInsideAllowedRoots(wsDir, ctx.trustedAllowedFolders)) wsDir.clear();
+        if (!graphDb.isEmpty() && !isDatabasePathAllowed(graphDb, ctx)) graphDb.clear();
         res = AiAciRecoveryAdvisor::enrichToolResultIfNeeded(toolName, arguments, res, wsDir, graphDb);
     }
     return res;
@@ -5406,6 +5579,7 @@ bool AiAgentService::prepareBackgroundTool(const QString &toolName,
 
 QJsonObject AiAgentService::executeBackgroundTool(const QString &toolName, const QJsonObject &workerArgs)
 {
+    const AiDwgBoundaryScope drawingLimits(workerArgs);
     for (IAiToolProvider *p : AiHostRegistry::globalToolProviders()) {
         if (p && p->isHeavyBackgroundTool(toolName)) {
             return p->executeBackgroundTool(toolName, workerArgs);
@@ -5907,7 +6081,7 @@ QString canonicalDirPath(const QString &path)
 {
     const QFileInfo fi(path.trimmed());
     if (!fi.exists() || !fi.isDir()) return {};
-    QString c = fi.canonicalFilePath();
+    QString c = AiFileBoundaryPolicy::realPath(fi.absoluteFilePath());
     if (c.isEmpty()) c = QDir::cleanPath(fi.absoluteFilePath());
     while (c.size() > 3 && (c.endsWith('/') || c.endsWith('\\'))) c.chop(1);
     return QDir::cleanPath(c);
@@ -5919,7 +6093,7 @@ bool AiAgentService::isPathInsideAllowedFolders(const QString &candidatePath, co
 {
     const QFileInfo candFi(candidatePath.trimmed());
     if (!candFi.exists()) return false;
-    QString cand = candFi.canonicalFilePath();
+    QString cand = AiFileBoundaryPolicy::realPath(candFi.absoluteFilePath());
     if (cand.isEmpty()) return false;
     cand = QDir::cleanPath(cand);
     while (cand.size() > 3 && cand.endsWith('/')) cand.chop(1);
@@ -5965,7 +6139,7 @@ QJsonObject AiAgentService::inspectAttachedFolderSummary(const QString &folderPa
             QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot,
             QDir::DirsFirst | QDir::Name | QDir::IgnoreCase);
         for (const QFileInfo &fi : entries) {
-            if (fi.isSymLink()) continue;
+            if (fi.isSymLink() || fi.isJunction()) continue;
             if (fi.isDir()) {
                 if (isSkippedAttachedDirName(fi.fileName())) continue;
                 ++subfolderCount;
@@ -6225,7 +6399,7 @@ QJsonObject AiAgentService::toolWriteWorkspaceFile(const QJsonObject &args, cons
         return fail(QStringLiteral("file_exists"),
                     QStringLiteral("Целевой файл появился во время записи, а overwrite=false: %1").arg(QDir::toNativeSeparators(canon)));
     }
-    if (!sf.commit()) {
+    if (!AiFileBoundaryPolicy::commitChecked(sf)) {
         return fail(QStringLiteral("write_failed"),
                     QStringLiteral("Не удалось атомарно зафиксировать файл %1: %2")
                         .arg(QDir::toNativeSeparators(canon), sf.errorString()));
@@ -6313,7 +6487,7 @@ QJsonObject AiAgentService::toolListAttachedFolder(const QJsonObject &args)
                 QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot,
                 QDir::DirsFirst | QDir::Name | QDir::IgnoreCase);
             for (const QFileInfo &fi : entries) {
-                if (fi.isSymLink()) continue;
+                if (fi.isSymLink() || fi.isJunction()) continue;
                 if (fi.isDir()) {
                     if (isSkippedAttachedDirName(fi.fileName())) continue;
                     const QString subCanon = canonicalDirPath(fi.absoluteFilePath());
@@ -6326,7 +6500,7 @@ QJsonObject AiAgentService::toolListAttachedFolder(const QJsonObject &args)
                     }
                 } else if (fi.isFile()) {
                     if (isSkippedAttachedFileName(fi.fileName())) continue;
-                    const QString absCanon = QDir::cleanPath(fi.canonicalFilePath());
+                    const QString absCanon = AiFileBoundaryPolicy::realPath(fi.absoluteFilePath());
                     if (absCanon.isEmpty() || !isPathInsideAllowedFolders(absCanon, allowedRoots)) continue;
 
                     const QString ext = fi.suffix().toLower();

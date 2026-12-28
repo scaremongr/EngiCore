@@ -545,7 +545,7 @@ void tst_AiDrawingUi::testApp02ChatSessionPaneDefaultCoreRunnerAndTelemetryUi()
     QVERIFY2(AiTestFixtures::buildXlsxSheet(
         xlsxPath, QStringLiteral("Spec"),
         QJsonArray{QStringLiteral("Марка"), QStringLiteral("Кол-во")},
-        QJsonArray{QJsonArray{QStringLiteral("QF1"), 4}},
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("QF1"), 4})},
         &err), qPrintable(err));
 
     AiAgentService svc;
@@ -1602,7 +1602,7 @@ void tst_AiDrawingUi::testUi02ContextualChatArtifactLinksAndDispatch()
     QVERIFY2(AiTestFixtures::buildXlsxSheet(
         xlsxPath, QStringLiteral("Spec"),
         QJsonArray{QStringLiteral("Поз"), QStringLiteral("Наименование")},
-        QJsonArray{QJsonArray{1, QStringLiteral("Кабель ВВГнг")}},
+        QJsonArray{QJsonValue(QJsonArray{1, QStringLiteral("Кабель ВВГнг")})},
         &err), qPrintable(err));
     const QString missingDwg = tmp.filePath(QStringLiteral("missing_plan.dwg"));
 

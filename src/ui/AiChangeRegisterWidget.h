@@ -152,7 +152,6 @@ private:
     QString mIncrementalRootDir;
     QString mIncrementalGraphDbPath;
     AiIncrementalCheckResult mLastIncrementalResult;
-    QPushButton *mIncrementalBtn = nullptr;
     QLineEdit *mIncRootEdit = nullptr;
     QLabel *mIncSummaryLabel = nullptr;
     QTableWidget *mIncFindingsTable = nullptr;

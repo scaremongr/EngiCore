@@ -310,7 +310,7 @@ bool buildR06DocxPair(const QString &dir,
     const QJsonObject tbl{
         {QStringLiteral("type"), QStringLiteral("table")},
         {QStringLiteral("headers"), QJsonArray{QStringLiteral("Item"), QStringLiteral("Size")}},
-        {QStringLiteral("rows"), QJsonArray{QJsonArray{QStringLiteral("X"), QStringLiteral("15")}}}
+        {QStringLiteral("rows"), QJsonArray{QJsonValue(QJsonArray{QStringLiteral("X"), QStringLiteral("15")})}}
     };
 
     return buildDocxFromBlocks(oldPathOut, QStringLiteral("Spec"), QJsonArray{pA, tbl, pB}, errOut) &&
@@ -430,12 +430,12 @@ bool buildR07XlsxPair(const QString &dir,
 
     const QJsonArray headers{QStringLiteral("Qty"), QStringLiteral("Cost"), QStringLiteral("Total")};
     if (!buildXlsxSheet(oldPathOut, QStringLiteral("Scope"), headers, QJsonArray{
-            QJsonArray{2, 10, QStringLiteral("=A2*B2")}
+            QJsonValue(QJsonArray{2, 10, QStringLiteral("=A2*B2")})
         }, errOut)) {
         return false;
     }
     if (!buildXlsxSheet(newPathOut, QStringLiteral("Scope"), headers, QJsonArray{
-            QJsonArray{2, 12, QStringLiteral("=A2*B2")}
+            QJsonValue(QJsonArray{2, 12, QStringLiteral("=A2*B2")})
         }, errOut)) {
         return false;
     }

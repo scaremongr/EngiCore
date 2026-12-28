@@ -13,54 +13,56 @@
 namespace
 {
 
-double dist2d(const AiVec3d& a, const AiVec3d& b)
+AiVec3d minus(const AiVec3d& a, const AiVec3d& b)
 {
-    return std::hypot(a.x - b.x, a.y - b.y);
+    return AiVec3d{a.x - b.x, a.y - b.y, a.z - b.z};
 }
 
-double pointToSegDist2d(const AiVec3d& p, const AiVec3d& a, const AiVec3d& b, double* tOut = nullptr)
+double dot(const AiVec3d& a, const AiVec3d& b)
 {
-    const double dx = b.x - a.x;
-    const double dy = b.y - a.y;
-    const double len2 = dx * dx + dy * dy;
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+AiVec3d along(const AiVec3d& a, const AiVec3d& direction, double t)
+{
+    return AiVec3d{a.x + t * direction.x, a.y + t * direction.y, a.z + t * direction.z};
+}
+
+double distance(const AiVec3d& a, const AiVec3d& b)
+{
+    const AiVec3d d = minus(a, b);
+    return std::sqrt(dot(d, d));
+}
+
+double pointToSegment(const AiVec3d& p, const AiVec3d& a, const AiVec3d& b)
+{
+    const AiVec3d d = minus(b, a);
+    const double len2 = dot(d, d);
     if (len2 <= 1e-18) {
-        if (tOut) *tOut = 0.0;
-        return dist2d(p, a);
+        return distance(p, a);
     }
-    double t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2;
-    t = std::max(0.0, std::min(1.0, t));
-    if (tOut) *tOut = t;
-    const double projX = a.x + t * dx;
-    const double projY = a.y + t * dy;
-    return std::hypot(p.x - projX, p.y - projY);
+    const double t = std::max(0.0, std::min(1.0, dot(minus(p, a), d) / len2));
+    return distance(p, along(a, d, t));
 }
 
-bool strictSegmentIntersection2d(const AiVec3d& a1, const AiVec3d& a2,
-                                 const AiVec3d& b1, const AiVec3d& b2,
-                                 AiVec3d* interOut)
+// Inner points of two segments that come closer than tol; lines that only cross in plan do not meet.
+bool segmentsMeetInside(const AiVec3d& a1, const AiVec3d& a2, const AiVec3d& b1, const AiVec3d& b2, double tol, AiVec3d* where)
 {
-    const double dxa = a2.x - a1.x;
-    const double dya = a2.y - a1.y;
-    const double dxb = b2.x - b1.x;
-    const double dyb = b2.y - b1.y;
-    const double denom = dxa * dyb - dya * dxb;
-    if (std::fabs(denom) <= 1e-12) {
+    const AiVec3d da = minus(a2, a1), db = minus(b2, b1), r = minus(a1, b1);
+    const double aa = dot(da, da), bb = dot(db, db), ab = dot(da, db);
+    const double denom = aa * bb - ab * ab;
+    if (denom <= 1e-12 * aa * bb) {
+        return false; // parallel
+    }
+    const double t = (ab * dot(db, r) - bb * dot(da, r)) / denom;
+    const double u = (aa * dot(db, r) - ab * dot(da, r)) / denom;
+    constexpr double kEps = 1e-4;
+    if (t <= kEps || t >= 1.0 - kEps || u <= kEps || u >= 1.0 - kEps) {
         return false;
     }
-    const double dx = b1.x - a1.x;
-    const double dy = b1.y - a1.y;
-    const double t = (dx * dyb - dy * dxb) / denom;
-    const double u = (dx * dya - dy * dxa) / denom;
-    constexpr double kEps = 1e-4;
-    if (t > kEps && t < 1.0 - kEps && u > kEps && u < 1.0 - kEps) {
-        if (interOut) {
-            interOut->x = a1.x + t * dxa;
-            interOut->y = a1.y + t * dya;
-            interOut->z = 0.5 * ((a1.z + t * (a2.z - a1.z)) + (b1.z + u * (b2.z - b1.z)));
-        }
-        return true;
-    }
-    return false;
+    const AiVec3d pa = along(a1, da, t), pb = along(b1, db, u);
+    *where = AiVec3d{0.5 * (pa.x + pb.x), 0.5 * (pa.y + pb.y), 0.5 * (pa.z + pb.z)};
+    return distance(pa, pb) <= std::max(tol, 1e-6);
 }
 
 double roundFixed(double val, int decimals)
@@ -84,7 +86,7 @@ struct LogicalEdge
 
 double AiMepSourceSegment::lengthMeters() const
 {
-    return std::hypot(endM.x - startM.x, endM.y - startM.y);
+    return distance(startM, endM);
 }
 
 QJsonObject AiMepSourceSegment::toJson() const
@@ -178,7 +180,8 @@ QJsonObject AiMepGraphResult::toJson() const
         {QStringLiteral("nodes"), nArr},
         {QStringLiteral("components"), cArr},
         {QStringLiteral("unlinked_crossing_count"), unlinkedCrossingCount},
-        {QStringLiteral("collapsed_double_line_pairs"), collapsedDoubleLinePairs}
+        {QStringLiteral("collapsed_double_line_pairs"), collapsedDoubleLinePairs},
+        {QStringLiteral("warnings"), QJsonArray::fromStringList(warnings)}
     };
 }
 
@@ -196,8 +199,12 @@ AiMepGraphResult AiMepGraphExtractor::extract(const QList<AiMepSourceSegment>& s
     // 1. Collapse double-line duct/pipe pairs into a single centerline edge while keeping all sheet handles
     QList<LogicalEdge> edges;
     QMap<QString, QList<AiMepSourceSegment>> doublePairs;
+    int zeroLength = 0;
     for (const AiMepSourceSegment& seg : segments) {
-        if (seg.lengthMeters() <= 1e-6) continue;
+        if (seg.lengthMeters() <= 1e-6) {
+            ++zeroLength;
+            continue;
+        }
         if (seg.isDoubleLinePair && !seg.doubleLinePairId.trimmed().isEmpty()) {
             doublePairs[seg.doubleLinePairId.trimmed()].append(seg);
             continue;
@@ -212,35 +219,49 @@ AiMepGraphResult AiMepGraphExtractor::extract(const QList<AiMepSourceSegment>& s
         le.lengthM = seg.lengthMeters();
         edges.append(le);
     }
+    if (zeroLength > 0) {
+        res.warnings.append(QStringLiteral("Пропущено отрезков нулевой длины: %1.").arg(zeroLength));
+    }
     for (auto it = doublePairs.cbegin(); it != doublePairs.cend(); ++it) {
-        const QList<AiMepSourceSegment>& pair = it.value();
-        if (pair.size() >= 2) {
-            const AiMepSourceSegment& s0 = pair.at(0);
-            const AiMepSourceSegment& s1 = pair.at(1);
-            const bool aligned = (dist2d(s0.startM, s1.startM) + dist2d(s0.endM, s1.endM))
-                              <= (dist2d(s0.startM, s1.endM) + dist2d(s0.endM, s1.startM));
-            const AiVec3d s1A = aligned ? s1.startM : s1.endM;
-            const AiVec3d s1B = aligned ? s1.endM : s1.startM;
-            LogicalEdge le;
-            le.logicalSegId = s0.segmentId;
-            for (const AiMepSourceSegment& s : pair) {
-                le.sourceSegIds << s.segmentId;
-                if (!s.sheetHandle.trimmed().isEmpty() && !le.sheetHandles.contains(s.sheetHandle.trimmed())) {
-                    le.sheetHandles << s.sheetHandle.trimmed();
+        QList<AiMepSourceSegment> rest = it.value();
+        while (!rest.isEmpty()) {
+            const AiMepSourceSegment s0 = rest.takeFirst();
+            // The other wall of the duct is the segment whose ends lie closest to the ends of this one.
+            int partner = -1;
+            bool aligned = true;
+            double best = 0.0;
+            for (int k = 0; k < rest.size(); ++k) {
+                const double same = distance(s0.startM, rest.at(k).startM) + distance(s0.endM, rest.at(k).endM);
+                const double opposite = distance(s0.startM, rest.at(k).endM) + distance(s0.endM, rest.at(k).startM);
+                if (partner < 0 || std::min(same, opposite) < best) {
+                    partner = k;
+                    best = std::min(same, opposite);
+                    aligned = same <= opposite;
                 }
             }
-            le.layer = s0.layer;
-            le.startM = {0.5 * (s0.startM.x + s1A.x), 0.5 * (s0.startM.y + s1A.y), 0.5 * (s0.startM.z + s1A.z)};
-            le.endM = {0.5 * (s0.endM.x + s1B.x), 0.5 * (s0.endM.y + s1B.y), 0.5 * (s0.endM.z + s1B.z)};
-            le.lengthM = dist2d(le.startM, le.endM);
+            LogicalEdge le{s0.segmentId, {s0.segmentId}, s0.sheetHandle.trimmed().isEmpty() ? QStringList{} : QStringList{s0.sheetHandle.trimmed()},
+                           s0.layer, s0.startM, s0.endM, s0.lengthMeters()};
+            if (partner < 0) {
+                res.warnings.append(QStringLiteral("У отрезка %1 двухлинейной трассы %2 нет второй стенки: длина взята по самому отрезку.").arg(s0.segmentId, it.key()));
+                edges.append(le);
+                continue;
+            }
+            const AiMepSourceSegment s1 = rest.takeAt(partner);
+            const AiVec3d a = aligned ? s1.startM : s1.endM;
+            const AiVec3d b = aligned ? s1.endM : s1.startM;
+            if (std::fabs(s0.lengthMeters() - s1.lengthMeters()) > 0.1 * std::max(s0.lengthMeters(), s1.lengthMeters())) {
+                res.warnings.append(QStringLiteral("Стенки %1 и %2 двухлинейной трассы %3 отличаются по длине больше чем на 10 %: осевая линия приблизительная.")
+                                        .arg(s0.segmentId, s1.segmentId, it.key()));
+            }
+            le.sourceSegIds << s1.segmentId;
+            if (!s1.sheetHandle.trimmed().isEmpty() && !le.sheetHandles.contains(s1.sheetHandle.trimmed())) {
+                le.sheetHandles << s1.sheetHandle.trimmed();
+            }
+            le.startM = {0.5 * (s0.startM.x + a.x), 0.5 * (s0.startM.y + a.y), 0.5 * (s0.startM.z + a.z)};
+            le.endM = {0.5 * (s0.endM.x + b.x), 0.5 * (s0.endM.y + b.y), 0.5 * (s0.endM.z + b.z)};
+            le.lengthM = distance(le.startM, le.endM);
             edges.append(le);
             res.collapsedDoubleLinePairs++;
-        } else {
-            for (const AiMepSourceSegment& s : pair) {
-                LogicalEdge le{s.segmentId, {s.segmentId}, s.sheetHandle.isEmpty() ? QStringList{} : QStringList{s.sheetHandle},
-                               s.layer, s.startM, s.endM, s.lengthMeters()};
-                edges.append(le);
-            }
         }
     }
 
@@ -274,22 +295,27 @@ AiMepGraphResult AiMepGraphExtractor::extract(const QList<AiMepSourceSegment>& s
                 && !edges[i].layer.trimmed().compare(edges[j].layer.trimmed(), Qt::CaseInsensitive) == 0) {
                 continue;
             }
+            const bool sameLine = (distance(edges[i].startM, edges[j].startM) <= 1e-4 && distance(edges[i].endM, edges[j].endM) <= 1e-4)
+                               || (distance(edges[i].startM, edges[j].endM) <= 1e-4 && distance(edges[i].endM, edges[j].startM) <= 1e-4);
+            if (sameLine) {
+                res.warnings.append(QStringLiteral("Отрезки %1 и %2 совпадают: длина посчитана дважды.").arg(edges[i].logicalSegId, edges[j].logicalSegId));
+            }
             const bool endpointsTouch =
-                dist2d(edges[i].startM, edges[j].startM) <= tol ||
-                dist2d(edges[i].startM, edges[j].endM) <= tol ||
-                dist2d(edges[i].endM, edges[j].startM) <= tol ||
-                dist2d(edges[i].endM, edges[j].endM) <= tol ||
-                pointToSegDist2d(edges[i].startM, edges[j].startM, edges[j].endM) <= tol ||
-                pointToSegDist2d(edges[i].endM, edges[j].startM, edges[j].endM) <= tol ||
-                pointToSegDist2d(edges[j].startM, edges[i].startM, edges[i].endM) <= tol ||
-                pointToSegDist2d(edges[j].endM, edges[i].startM, edges[i].endM) <= tol;
+                distance(edges[i].startM, edges[j].startM) <= tol ||
+                distance(edges[i].startM, edges[j].endM) <= tol ||
+                distance(edges[i].endM, edges[j].startM) <= tol ||
+                distance(edges[i].endM, edges[j].endM) <= tol ||
+                pointToSegment(edges[i].startM, edges[j].startM, edges[j].endM) <= tol ||
+                pointToSegment(edges[i].endM, edges[j].startM, edges[j].endM) <= tol ||
+                pointToSegment(edges[j].startM, edges[i].startM, edges[i].endM) <= tol ||
+                pointToSegment(edges[j].endM, edges[i].startM, edges[i].endM) <= tol;
             if (endpointsTouch) {
                 unite(i, j);
                 continue;
             }
 
             AiVec3d crossPt;
-            if (strictSegmentIntersection2d(edges[i].startM, edges[i].endM, edges[j].startM, edges[j].endM, &crossPt)) {
+            if (segmentsMeetInside(edges[i].startM, edges[i].endM, edges[j].startM, edges[j].endM, tol, &crossPt)) {
                 QString matchedConnId;
                 QString matchedHandle;
                 for (const AiMepExplicitConnector& c : connectors) {
@@ -297,7 +323,7 @@ AiMepGraphResult AiMepGraphExtractor::extract(const QList<AiMepSourceSegment>& s
                         && c.layer.trimmed().compare(edges[i].layer.trimmed(), Qt::CaseInsensitive) != 0) {
                         continue;
                     }
-                    if (dist2d(c.positionM, crossPt) <= tol) {
+                    if (distance(c.positionM, crossPt) <= tol) {
                         matchedConnId = c.connectorId;
                         matchedHandle = c.sheetHandle;
                         break;
@@ -344,9 +370,11 @@ AiMepGraphResult AiMepGraphExtractor::extract(const QList<AiMepSourceSegment>& s
 
     // Snap nodes across all edges
     int nextNodeId = 1;
+    int firstNodeOfComponent = 0; // networks that only pass through the same point do not share a node
     auto addOrReuseNode = [&](const AiVec3d& p, const QString& segId) -> int {
-        for (AiMepGraphNode& node : res.nodes) {
-            if (dist2d(node.positionM, p) <= tol) {
+        for (int k = firstNodeOfComponent; k < res.nodes.size(); ++k) {
+            AiMepGraphNode& node = res.nodes[k];
+            if (distance(node.positionM, p) <= tol) {
                 node.degree++;
                 if (!node.attachedSegmentIds.contains(segId)) {
                     node.attachedSegmentIds.append(segId);
@@ -360,7 +388,7 @@ AiMepGraphResult AiMepGraphExtractor::extract(const QList<AiMepSourceSegment>& s
         node.degree = 1;
         node.attachedSegmentIds.append(segId);
         for (const AiMepExplicitConnector& c : connectors) {
-            if (dist2d(c.positionM, p) <= tol) {
+            if (distance(c.positionM, p) <= tol) {
                 node.connectorId = c.connectorId;
                 break;
             }
@@ -377,6 +405,7 @@ AiMepGraphResult AiMepGraphExtractor::extract(const QList<AiMepSourceSegment>& s
         comp.reserveFactor = options.designReserveFactor;
         comp.roundingDecimals = options.lengthRoundingDecimals;
 
+        firstNodeOfComponent = static_cast<int>(res.nodes.size());
         QSet<int> compNodes;
         QSet<QString> compHandles;
         QSet<QString> compConns;
@@ -394,6 +423,17 @@ AiMepGraphResult AiMepGraphExtractor::extract(const QList<AiMepSourceSegment>& s
             comp.crossingWithoutConnectorCount += edgeUnlinkedCrossings.value(idx);
             compNodes.insert(addOrReuseNode(le.startM, le.logicalSegId));
             compNodes.insert(addOrReuseNode(le.endM, le.logicalSegId));
+        }
+        // A branch that ends on the middle of another line is a tee: the line goes on in both directions.
+        for (int k = firstNodeOfComponent; k < res.nodes.size(); ++k) {
+            AiMepGraphNode& node = res.nodes[k];
+            for (int idx : g.edgeIndices) {
+                const LogicalEdge& le = edges.at(idx);
+                if (!node.attachedSegmentIds.contains(le.logicalSegId) && pointToSegment(node.positionM, le.startM, le.endM) <= tol) {
+                    node.degree += 2;
+                    node.attachedSegmentIds.append(le.logicalSegId);
+                }
+            }
         }
         comp.nodeIds = compNodes.values();
         std::sort(comp.nodeIds.begin(), comp.nodeIds.end());

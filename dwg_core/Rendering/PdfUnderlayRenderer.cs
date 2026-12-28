@@ -73,10 +73,7 @@ namespace AiDwgCore.Rendering
                         if (crop.Width <= 0 || crop.Height <= 0)
                             crop = page.MediaBox.Bounds;
 
-                        int rotDeg = ((page.Rotation.Value % 360) + 360) % 360;
-                        bool swapped = (rotDeg == 90 || rotDeg == 270);
-                        double visWpt = swapped ? crop.Height : crop.Width;
-                        double visHpt = swapped ? crop.Width : crop.Height;
+                        double visWpt = crop.Width, visHpt = crop.Height;
                         if (visWpt <= 0) visWpt = 595.28;
                         if (visHpt <= 0) visHpt = 841.89;
 
@@ -111,9 +108,9 @@ namespace AiDwgCore.Rendering
                                             tempFiles.Add(tmpPng);
 
                                             var b = img.Bounds;
-                                            var pBL = MapPdfPtToWorld(b.Left, b.Bottom, crop, rotDeg, LocalToWorld);
-                                            var pTL = MapPdfPtToWorld(b.Left, b.Top, crop, rotDeg, LocalToWorld);
-                                            var pTR = MapPdfPtToWorld(b.Right, b.Top, crop, rotDeg, LocalToWorld);
+                                            var pBL = MapPdfPtToWorld(b.Left, b.Bottom, LocalToWorld);
+                                            var pTL = MapPdfPtToWorld(b.Left, b.Top, LocalToWorld);
+                                            var pTR = MapPdfPtToWorld(b.Right, b.Top, LocalToWorld);
                                             canvas.DrawRasterImage(tmpPng, pBL, pTL, pTR, effFade);
                                             renderedRealContent = true;
                                         }
@@ -125,7 +122,8 @@ namespace AiDwgCore.Rendering
                                 var paths = page.ExperimentalAccess.Paths;
                                 if (paths != null)
                                 {
-                                    double unitScale = Math.Max(1e-6, xf.ScaleApprox * Math.Sqrt(sx * sy) / 72.0);
+                                    var strokeWidth = PdfStrokeWidths.For(page);
+                                    double unitScale = Math.Max(1e-6, xf.ScaleApprox * Math.Sqrt(Math.Abs(sx * sy)) / 72.0);
                                     foreach (var p in paths)
                                     {
                                         if (p == null || p.IsClipping) continue;
@@ -133,12 +131,12 @@ namespace AiDwgCore.Rendering
 
                                         RgbColor fillCol = ResolveUnderlayColor(p.FillColor, col, mono, effFade);
                                         RgbColor strokeCol = ResolveUnderlayColor(p.StrokeColor, col, mono, effFade);
-                                        double strokeMm = Math.Max(0.08, Math.Min(1.2, (p.LineWidth * unitScale) / Math.Max(1e-6, canvas.UnitsPerMm)));
+                                        double strokeMm = strokeWidth(p) * unitScale / Math.Max(1e-12, canvas.UnitsPerMm);
 
                                         foreach (var sub in p)
                                         {
                                             if (sub?.Commands == null || sub.Commands.Count == 0) continue;
-                                            var pts = FlattenSubpathToWorld(sub, crop, rotDeg, LocalToWorld, out bool isClosed);
+                                            var pts = FlattenSubpathToWorld(sub, LocalToWorld, canvas.CurveTolerance, out bool isClosed);
                                             if (pts.Count < 2) continue;
 
                                             if (p.IsFilled && pts.Count >= 3)
@@ -164,7 +162,7 @@ namespace AiDwgCore.Rendering
                                 var words = page.GetWords();
                                 if (words != null)
                                 {
-                                    double linearScale = Math.Sqrt(sx * sy) * xf.ScaleApprox;
+                                    double linearScale = Math.Sqrt(Math.Abs(sx * sy)) * xf.ScaleApprox;
                                     foreach (var w in words)
                                     {
                                         if (w == null || string.IsNullOrWhiteSpace(w.Text)) continue;
@@ -178,8 +176,8 @@ namespace AiDwgCore.Rendering
                                         {
                                             var first = letters[0];
                                             var last = letters[letters.Count - 1];
-                                            anchor = MapPdfPtToWorld(first.StartBaseLine.X, first.StartBaseLine.Y, crop, rotDeg, LocalToWorld);
-                                            var endPt = MapPdfPtToWorld(last.EndBaseLine.X, last.EndBaseLine.Y, crop, rotDeg, LocalToWorld);
+                                            anchor = MapPdfPtToWorld(first.StartBaseLine.X, first.StartBaseLine.Y, LocalToWorld);
+                                            var endPt = MapPdfPtToWorld(last.EndBaseLine.X, last.EndBaseLine.Y, LocalToWorld);
                                             double dx = endPt.X - anchor.X;
                                             double dy = endPt.Y - anchor.Y;
                                             if (dx * dx + dy * dy > 1e-8)
@@ -191,7 +189,7 @@ namespace AiDwgCore.Rendering
                                         }
                                         else
                                         {
-                                            anchor = MapPdfPtToWorld(w.BoundingBox.Left, w.BoundingBox.Bottom, crop, rotDeg, LocalToWorld);
+                                            anchor = MapPdfPtToWorld(w.BoundingBox.Left, w.BoundingBox.Bottom, LocalToWorld);
                                             capH = (w.BoundingBox.Height / 72.0) * 0.75 * linearScale;
                                         }
 
@@ -241,6 +239,7 @@ namespace AiDwgCore.Rendering
             // Draw diagnostic placeholder diagonal + label when PDF file could not be loaded/rendered
             if (!renderedRealContent && (!fileExists || showUnderlay))
             {
+                if (showUnderlay) DrawReport.Add(pdf, fileExists ? "underlay_not_readable" : "underlay_file_not_found");
                 if (poly.Count >= 4)
                 {
                     canvas.DrawPolyline(new[] { poly[0], poly[2] }, false, ApplyFade(frameCol, 0.55), 0.10);
@@ -248,7 +247,7 @@ namespace AiDwgCore.Rendering
                 }
                 double minX = poly.Min(p => p.X), maxX = poly.Max(p => p.X);
                 double minY = poly.Min(p => p.Y), maxY = poly.Max(p => p.Y);
-                double labelH = Math.Max(1.2, Math.Min((maxY - minY) * 0.08, 6.0));
+                double labelH = Math.Min((maxY - minY) * 0.08, 6.0 * canvas.UnitsPerMm);
                 string label = $"[PDF: {(string.IsNullOrWhiteSpace(pdfFile) ? "underlay" : Path.GetFileName(pdfFile))} p.{pageStr}]";
                 canvas.DrawText(label, new XY((minX + maxX) * 0.5, (minY + maxY) * 0.5), labelH, xf.ApplyAngle(pdf.Rotation), frameCol, AttachmentPointType.MiddleCenter, 0.85, false, null);
             }
@@ -292,40 +291,14 @@ namespace AiDwgCore.Rendering
             return File.Exists(normalized) ? Path.GetFullPath(normalized) : "";
         }
 
-        private static XY MapPdfPtToWorld(double px, double py, PdfRectangle crop, int rotDeg, Func<double, double, XY> localToWorld)
-        {
-            double lx = px - crop.Left;
-            double ly = py - crop.Bottom;
-            double cw = crop.Width;
-            double ch = crop.Height;
-            double vx, vy;
-            switch (rotDeg)
-            {
-                case 90:
-                    vx = ly;
-                    vy = cw - lx;
-                    break;
-                case 180:
-                    vx = cw - lx;
-                    vy = ch - ly;
-                    break;
-                case 270:
-                    vx = ch - ly;
-                    vy = lx;
-                    break;
-                default:
-                    vx = lx;
-                    vy = ly;
-                    break;
-            }
-            return localToWorld(vx / 72.0, vy / 72.0);
-        }
+        // PdfPig already applies /Rotate and the crop box to all coordinates.
+        private static XY MapPdfPtToWorld(double px, double py, Func<double, double, XY> localToWorld) =>
+            localToWorld(px / 72.0, py / 72.0);
 
         private static List<XY> FlattenSubpathToWorld(
             PdfSubpath sub,
-            PdfRectangle crop,
-            int rotDeg,
             Func<double, double, XY> localToWorld,
+            double tolerance,
             out bool isClosed)
         {
             isClosed = false;
@@ -341,22 +314,26 @@ namespace AiDwgCore.Rendering
             {
                 if (cmd is PdfSubpath.Move mv)
                 {
-                    Add(MapPdfPtToWorld(mv.Location.X, mv.Location.Y, crop, rotDeg, localToWorld));
+                    Add(MapPdfPtToWorld(mv.Location.X, mv.Location.Y, localToWorld));
                 }
                 else if (cmd is PdfSubpath.Line ln)
                 {
                     if (pts.Count == 0)
-                        Add(MapPdfPtToWorld(ln.From.X, ln.From.Y, crop, rotDeg, localToWorld));
-                    Add(MapPdfPtToWorld(ln.To.X, ln.To.Y, crop, rotDeg, localToWorld));
+                        Add(MapPdfPtToWorld(ln.From.X, ln.From.Y, localToWorld));
+                    Add(MapPdfPtToWorld(ln.To.X, ln.To.Y, localToWorld));
                 }
                 else if (cmd is PdfSubpath.CubicBezierCurve cb)
                 {
-                    var p0 = MapPdfPtToWorld(cb.StartPoint.X, cb.StartPoint.Y, crop, rotDeg, localToWorld);
-                    var p1 = MapPdfPtToWorld(cb.FirstControlPoint.X, cb.FirstControlPoint.Y, crop, rotDeg, localToWorld);
-                    var p2 = MapPdfPtToWorld(cb.SecondControlPoint.X, cb.SecondControlPoint.Y, crop, rotDeg, localToWorld);
-                    var p3 = MapPdfPtToWorld(cb.EndPoint.X, cb.EndPoint.Y, crop, rotDeg, localToWorld);
+                    var p0 = MapPdfPtToWorld(cb.StartPoint.X, cb.StartPoint.Y, localToWorld);
+                    var p1 = MapPdfPtToWorld(cb.FirstControlPoint.X, cb.FirstControlPoint.Y, localToWorld);
+                    var p2 = MapPdfPtToWorld(cb.SecondControlPoint.X, cb.SecondControlPoint.Y, localToWorld);
+                    var p3 = MapPdfPtToWorld(cb.EndPoint.X, cb.EndPoint.Y, localToWorld);
                     if (pts.Count == 0) Add(p0);
-                    const int steps = 8;
+                    // Bound of the distance between a cubic and its chords.
+                    double bend = Math.Max(
+                        GeometryMath2D.Distance(new XY(p0.X + p2.X, p0.Y + p2.Y), new XY(2 * p1.X, 2 * p1.Y)),
+                        GeometryMath2D.Distance(new XY(p1.X + p3.X, p1.Y + p3.Y), new XY(2 * p2.X, 2 * p2.Y)));
+                    int steps = (int)Math.Max(1, Math.Min(500, Math.Ceiling(Math.Sqrt(0.75 * bend / tolerance))));
                     for (int s = 1; s <= steps; s++)
                     {
                         double t = (double)s / steps;

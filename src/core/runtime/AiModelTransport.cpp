@@ -1,4 +1,5 @@
 #include "AiModelTransport.h"
+#include "../AiFileBoundaryPolicy.h"
 
 #include <QDir>
 #include <QFile>
@@ -206,6 +207,9 @@ QJsonObject AiRecordedTurn::toJson() const
     if (response.truncatedByMaxTokens) {
         o.insert(QStringLiteral("truncated_by_max_tokens"), true);
     }
+    if (!response.incompleteReason.isEmpty()) {
+        o.insert(QStringLiteral("incomplete_reason"), response.incompleteReason);
+    }
     // Optional parts appear only when they carry information, so older recordings stay byte-identical.
     const QJsonObject transport = response.transport.toJson();
     if (transport != AiTransportMetadata().toJson()) {
@@ -243,6 +247,8 @@ bool AiRecordedTurn::fromJson(const QJsonObject &obj, AiRecordedTurn &out, QStri
 
     t.response.usage.cachedTokens = obj.value(QStringLiteral("cached_tokens")).toInt(0);
     t.response.truncatedByMaxTokens = obj.value(QStringLiteral("truncated_by_max_tokens")).toBool(false);
+    t.response.incompleteReason = obj.value(QStringLiteral("incomplete_reason")).toString(
+        t.response.truncatedByMaxTokens ? QStringLiteral("max_tokens") : QString());
     t.response.transport = AiTransportMetadata::fromJson(obj.value(QStringLiteral("transport")).toObject());
 
     for (const QJsonValue &tv : obj.value(QStringLiteral("tool_calls")).toArray()) {
@@ -348,7 +354,7 @@ bool AiReplayScenario::saveToFile(const QString &path, QString *errOut) const
         return false;
     }
     const QByteArray bytes = QJsonDocument(toJson()).toJson(QJsonDocument::Indented);
-    if (sf.write(bytes) != bytes.size() || !sf.commit()) {
+    if (sf.write(bytes) != bytes.size() || !AiFileBoundaryPolicy::commitChecked(sf)) {
         if (errOut) *errOut = sf.errorString();
         sf.cancelWriting();
         return false;

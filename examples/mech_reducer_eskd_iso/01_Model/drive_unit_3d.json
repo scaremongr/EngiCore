@@ -30,7 +30,6 @@
         "type": "cylinder",
         "radius": 40,
         "height": 260,
-        "segments": 24,
         "rotate_deg": [
           0,
           90,
@@ -51,14 +50,12 @@
       "base": {
         "type": "cylinder",
         "radius": 70,
-        "height": 24,
-        "segments": 24
+        "height": 24
       },
       "tool": {
         "type": "cylinder",
         "radius": 21,
         "height": 44,
-        "segments": 24,
         "translate": [
           0,
           0,
@@ -83,7 +80,6 @@
       "type": "cylinder",
       "radius": 20,
       "height": 420,
-      "segments": 24,
       "rotate_deg": [
         0,
         90,
@@ -103,14 +99,12 @@
       "base": {
         "type": "cylinder",
         "radius": 70,
-        "height": 20,
-        "segments": 24
+        "height": 20
       },
       "tool": {
         "type": "cylinder",
         "radius": 21,
         "height": 40,
-        "segments": 24,
         "translate": [
           0,
           0,

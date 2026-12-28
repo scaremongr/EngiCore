@@ -1130,7 +1130,7 @@ void tst_AiAgentRuntime::testAg11SpecialistDelegationIsolationDepthLimitAndCompa
     QVERIFY2(AiTestFixtures::createSampleDwgWithAttrsAndText(dwgPath, &err), qPrintable(err));
     QVERIFY2(AiTestFixtures::buildXlsxSheet(xlsxPath, QStringLiteral("Spec"),
         QJsonArray{QStringLiteral("Item"), QStringLiteral("Qty")},
-        QJsonArray{QJsonArray{QStringLiteral("BREAKER_16A"), 4}}, &err), qPrintable(err));
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("BREAKER_16A"), 4})}, &err), qPrintable(err));
 
     AiDocumentRef dwgRef;
     dwgRef.logicalId = QStringLiteral("dwg_kzh");
@@ -1373,7 +1373,7 @@ void tst_AiAgentRuntime::testApp02CoreRunnerTelemetryParallelReadsPlanReplanAndS
     QVERIFY2(AiTestFixtures::buildXlsxSheet(
         xlsxPath, QStringLiteral("Spec"),
         QJsonArray{QStringLiteral("Позиция"), QStringLiteral("Кол-во")},
-        QJsonArray{QJsonArray{QStringLiteral("Кабель ВВГнг"), 120}},
+        QJsonArray{QJsonValue(QJsonArray{QStringLiteral("Кабель ВВГнг"), 120})},
         &err), qPrintable(err));
 
     AiAgentService svc;

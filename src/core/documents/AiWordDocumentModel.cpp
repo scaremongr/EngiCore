@@ -2,12 +2,15 @@
 #include "AiOoxmlPackage.h"
 
 #include "AiToolCancellation.h"
+#include "AiWordReadableText.h"
+#include "AiWordTextOps.h"
 
 #include <QDomDocument>
 #include <QJsonArray>
 #include <QRegularExpression>
 #include <QSet>
 #include <algorithm>
+#include <functional>
 
 namespace {
 
@@ -207,7 +210,15 @@ int detectParagraphHeadingLevel(const QDomElement &pElem,
     return 0;
 }
 
+struct ParseState;
+
+/// Look of a text piece that changes its meaning.
+struct TextLook { int vert = 0; bool hidden = false; bool symbolFont = false; };
+
 struct ParagraphWalkContext {
+    ParseState *st = nullptr;
+    TextLook look;
+    QList<QPair<QString, TextLook>> seen; // readable pieces, joined when the paragraph ends
     QString revisionSha256;
     QString partPath;
     QString blockPath;
@@ -234,6 +245,34 @@ struct ParagraphWalkContext {
     QString hyperlinkTarget;
 };
 
+void addReadable(ParagraphWalkContext &ctx, const QString &txt, const TextLook &look)
+{
+    if (txt.isEmpty()) return;
+    if (!ctx.seen.isEmpty() && ctx.seen.last().second.vert == look.vert && ctx.seen.last().second.hidden == look.hidden) ctx.seen.last().first += txt;
+    else ctx.seen.append({txt, look});
+}
+
+void finishReadable(ParagraphWalkContext &ctx)
+{
+    QString out;
+    for (const auto &p : std::as_const(ctx.seen)) {
+        const QString s = p.second.vert == 0 ? p.first : AiWordXml::raisedText(p.first, p.second.vert > 0);
+        if (p.second.hidden && !s.trimmed().isEmpty()) {
+            ctx.para.hiddenTexts.append(s.trimmed());
+            out += QStringLiteral("[скрытый текст: ") + s + QLatin1Char(']');
+        } else {
+            out += s;
+        }
+    }
+    ctx.para.readable = out;
+}
+
+/// Text boxes of a drawing and the description of its picture.
+void readDrawing(const QDomElement &drawing, ParagraphWalkContext &ctx);
+TextLook lookOf(const QDomElement &rPr, const ParagraphWalkContext &ctx);
+/// Mark that stands for a note in the text; the note gets its number here.
+QString noteMark(const QDomElement &ref, const QString &id, bool foot, ParagraphWalkContext &ctx);
+
 void appendVisibleSpan(ParagraphWalkContext &ctx,
                        const QString &kind,
                        const QString &txt,
@@ -259,6 +298,7 @@ void appendVisibleSpan(ParagraphWalkContext &ctx,
 
     ctx.para.text += txt;
     ctx.para.spans.append(sp);
+    if (kind != QLatin1String("math")) addReadable(ctx, kind == QLatin1String("text") ? AiWordXml::symbolRunText(txt, ctx.look.symbolFont) : txt, ctx.look);
 
     if (ctx.inField && ctx.fieldSeparated) {
         ctx.curFieldResult += txt;
@@ -308,12 +348,16 @@ void walkMathElement(const QDomElement &el, ParagraphWalkContext &ctx, const QSt
     }
 }
 
+void walkParagraphContent(const QDomElement &parentEl, ParagraphWalkContext &ctx, const QString &pathPrefix);
+
 void walkRunChildren(const QDomElement &runEl, ParagraphWalkContext &ctx, const QString &runPath, int runIdx)
 {
     int tIdx = 0;
     int dtIdx = 0;
     int instrIdx = 0;
     int symIdx = 0;
+    const QDomElement rPr = firstChildByLocal(runEl, QStringLiteral("rPr"));
+    if (localTag(runEl) == QLatin1String("r")) ctx.look = lookOf(rPr, ctx);
 
     for (QDomElement ch = runEl.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
         const QString lt = localTag(ch);
@@ -346,6 +390,9 @@ void walkRunChildren(const QDomElement &runEl, ParagraphWalkContext &ctx, const 
                         ctx.blockPath
                     });
                 }
+                static const QRegularExpression link(QStringLiteral("^\\s*HYPERLINK\\s+\"([^\"]+)\""), QRegularExpression::CaseInsensitiveOption);
+                const auto lm = link.match(ctx.curFieldInstr);
+                if (ctx.inField && lm.hasMatch()) ctx.para.links.append({ctx.curFieldResult, lm.captured(1)});
                 ctx.inField = false;
                 ctx.fieldSeparated = false;
                 ctx.curFieldInstr.clear();
@@ -392,6 +439,18 @@ void walkRunChildren(const QDomElement &runEl, ParagraphWalkContext &ctx, const 
             }
             continue;
         }
+        if (lt == QLatin1String("sym")) {
+            if (ctx.revKind != QLatin1String("del")) {
+                appendVisibleSpan(ctx, QStringLiteral("symbol"), AiWordXml::symText(ch), QStringLiteral("%1/sym[%2]").arg(runPath).arg(symIdx++), runIdx);
+            }
+            continue;
+        }
+        if (lt == QLatin1String("ruby")) {
+            const TextLook keep = ctx.look;
+            walkParagraphContent(firstChildByLocal(ch, QStringLiteral("rubyBase")), ctx, runPath + QStringLiteral("/ruby/rubyBase"));
+            ctx.look = keep;
+            continue;
+        }
         if (lt == QLatin1String("noBreakHyphen")) {
             const QString cp = QStringLiteral("%1/noBreakHyphen[%2]").arg(runPath).arg(symIdx++);
             if (ctx.revKind != QLatin1String("del")) {
@@ -411,6 +470,7 @@ void walkRunChildren(const QDomElement &runEl, ParagraphWalkContext &ctx, const 
             if (!fid.isEmpty()) ctx.para.footnoteIds.append(fid);
             appendVisibleSpan(ctx, QStringLiteral("footnote_ref"), QString(),
                               QStringLiteral("%1/footnoteReference[%2]").arg(runPath).arg(symIdx++), runIdx);
+            if (ctx.revKind != QLatin1String("del")) addReadable(ctx, noteMark(ch, fid, true, ctx), {});
             continue;
         }
         if (lt == QLatin1String("endnoteReference")) {
@@ -418,11 +478,12 @@ void walkRunChildren(const QDomElement &runEl, ParagraphWalkContext &ctx, const 
             if (!eid.isEmpty()) ctx.para.endnoteIds.append(eid);
             appendVisibleSpan(ctx, QStringLiteral("endnote_ref"), QString(),
                               QStringLiteral("%1/endnoteReference[%2]").arg(runPath).arg(symIdx++), runIdx);
+            if (ctx.revKind != QLatin1String("del")) addReadable(ctx, noteMark(ch, eid, false, ctx), {});
             continue;
         }
-        if (lt == QLatin1String("drawing") || lt == QLatin1String("pict")) {
+        if (lt == QLatin1String("drawing") || lt == QLatin1String("pict") || lt == QLatin1String("object")) {
             ctx.para.hasDrawing = true;
-            // Inspect only inner AlternateContent if present without duplicating Fallback text
+            if (ctx.revKind != QLatin1String("del")) readDrawing(ch, ctx);
             continue;
         }
     }
@@ -473,7 +534,9 @@ void walkParagraphContent(const QDomElement &parentEl, ParagraphWalkContext &ctx
             } else {
                 ctx.hyperlinkTarget.clear();
             }
+            const int from = int(ctx.para.text.size());
             walkParagraphContent(ch, ctx, curPath);
+            if (ctx.hyperlinkTarget.contains(QLatin1Char(':'))) ctx.para.links.append({ctx.para.text.mid(from), ctx.hyperlinkTarget});
             ctx.hyperlinkRelId = prevRelId;
             ctx.hyperlinkTarget = prevTarget;
             continue;
@@ -499,14 +562,14 @@ void walkParagraphContent(const QDomElement &parentEl, ParagraphWalkContext &ctx
             }
             continue;
         }
-        if (lt == QLatin1String("ins") || lt == QLatin1String("del")) {
+        if (lt == QLatin1String("ins") || lt == QLatin1String("del") || lt == QLatin1String("moveTo") || lt == QLatin1String("moveFrom")) {
             const QString prevKind = ctx.revKind;
             const QString prevId = ctx.revId;
             const QString prevAuth = ctx.revAuthor;
             const QString prevDate = ctx.revDate;
             const QString prevBuf = ctx.revTextBuffer;
 
-            ctx.revKind = lt;
+            ctx.revKind = lt == QLatin1String("moveTo") ? QStringLiteral("ins") : lt == QLatin1String("moveFrom") ? QStringLiteral("del") : lt;
             ctx.revId = attrByLocal(ch, QStringLiteral("id")).trimmed();
             ctx.revAuthor = attrByLocal(ch, QStringLiteral("author")).trimmed();
             ctx.revDate = attrByLocal(ch, QStringLiteral("date")).trimmed();
@@ -517,7 +580,7 @@ void walkParagraphContent(const QDomElement &parentEl, ParagraphWalkContext &ctx
             if (ctx.modelTrackedChanges && !ctx.revTextBuffer.isEmpty()) {
                 AiWordTrackedChange tc;
                 tc.id = ctx.revId;
-                tc.kind = ctx.revKind;
+                tc.kind = lt;
                 tc.author = ctx.revAuthor;
                 tc.date = ctx.revDate;
                 tc.text = ctx.revTextBuffer;
@@ -545,8 +608,10 @@ void walkParagraphContent(const QDomElement &parentEl, ParagraphWalkContext &ctx
         if (lt == QLatin1String("oMath") || lt == QLatin1String("oMathPara")) {
             ctx.para.hasMath = true;
             walkMathElement(ch, ctx, curPath);
+            if (ctx.revKind != QLatin1String("del")) addReadable(ctx, AiWordXml::mathText(ch), {});
             continue;
         }
+        walkParagraphContent(ch, ctx, curPath); // smart tags, custom XML, text direction: only the wrapping differs
     }
 }
 
@@ -556,6 +621,11 @@ struct ParseState {
     const QHash<QString, QString> *relsById = nullptr;
     const QHash<QString, int> *styleLevels = nullptr;
     AiWordDocumentModel *model = nullptr;
+
+    AiWordXml::Numbering *numbering = nullptr;       // of the main text
+    const QHash<QString, TextLook> *styleLooks = nullptr;
+    QHash<QString, int> *footnoteNumbers = nullptr;  // by note id, in the order of the marks
+    QHash<QString, int> *endnoteNumbers = nullptr;
 
     int sectionIndex = 0;
     int topLevelTableCounter = 0;
@@ -569,6 +639,63 @@ void parseBlockContainer(const QDomElement &containerEl,
                          ParseState &st,
                          QList<AiWordBlock> &blocksOut,
                          int &localOrderCounter);
+
+TextLook lookOf(const QDomElement &rPr, const ParagraphWalkContext &ctx)
+{
+    TextLook l;
+    if (rPr.isNull()) return l;
+    const QString style = attrByLocal(firstChildByLocal(rPr, QStringLiteral("rStyle")), QStringLiteral("val"));
+    if (ctx.st && ctx.st->styleLooks && !style.isEmpty()) l = ctx.st->styleLooks->value(style);
+    const QDomElement hidden = firstChildByLocal(rPr, QStringLiteral("vanish"));
+    if (!hidden.isNull()) {
+        const QString v = attrByLocal(hidden, QStringLiteral("val"));
+        l.hidden = v != QLatin1String("0") && v != QLatin1String("false") && v != QLatin1String("off");
+    }
+    const QDomElement vert = firstChildByLocal(rPr, QStringLiteral("vertAlign"));
+    if (!vert.isNull()) {
+        const QString v = attrByLocal(vert, QStringLiteral("val"));
+        l.vert = v == QLatin1String("superscript") ? 1 : v == QLatin1String("subscript") ? -1 : 0;
+    }
+    const QDomElement fonts = firstChildByLocal(rPr, QStringLiteral("rFonts"));
+    if (!fonts.isNull()) l.symbolFont = attrByLocal(fonts, QStringLiteral("ascii")).compare(QLatin1String("Symbol"), Qt::CaseInsensitive) == 0;
+    return l;
+}
+
+QString noteMark(const QDomElement &ref, const QString &id, bool foot, ParagraphWalkContext &ctx)
+{
+    const QString name = foot ? QStringLiteral("сноска") : QStringLiteral("концевая сноска");
+    QHash<QString, int> *numbers = !ctx.st ? nullptr : foot ? ctx.st->footnoteNumbers : ctx.st->endnoteNumbers;
+    const QString own = attrByLocal(ref, QStringLiteral("customMarkFollows"));
+    if (!numbers || own == QLatin1String("1") || own == QLatin1String("true")) return QLatin1Char('[') + name + QLatin1Char(']');
+    if (!numbers->contains(id)) numbers->insert(id, int(numbers->size()) + 1);
+    return QStringLiteral("[%1 %2]").arg(name).arg(numbers->value(id));
+}
+
+void readDrawing(const QDomElement &drawing, ParagraphWalkContext &ctx)
+{
+    std::function<void(const QDomElement &)> walk = [&](const QDomElement &el) {
+        const QString lt = localTag(el);
+        if (lt == QLatin1String("AlternateContent")) { walk(selectSingleAlternateBranch(el)); return; }
+        if (lt == QLatin1String("docPr")) {
+            const QString about = attrByLocal(el, QStringLiteral("descr")).simplified();
+            if (!about.isEmpty()) addReadable(ctx, QStringLiteral("[рисунок: %1]").arg(about), {});
+        }
+        if (lt == QLatin1String("txbxContent")) {
+            ParseState none;
+            ParseState box = ctx.st ? *ctx.st : none;
+            box.numbering = nullptr;
+            QList<AiWordBlock> blocks;
+            int order = 0;
+            parseBlockContainer(el, ctx.blockPath + QStringLiteral("/txbxContent"), 1, box, blocks, order);
+            QStringList parts;
+            for (const AiWordBlock &b : std::as_const(blocks)) { const QString s = b.readableText().trimmed(); if (!s.isEmpty()) parts.append(s); }
+            if (!parts.isEmpty()) addReadable(ctx, QStringLiteral("[надпись: %1]").arg(parts.join(QLatin1Char('\n'))), {});
+            return;
+        }
+        for (QDomElement ch = el.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) walk(ch);
+    };
+    walk(drawing);
+}
 
 AiWordTable parseTableElement(const QDomElement &tblEl,
                               const QString &tblPath,
@@ -593,7 +720,7 @@ AiWordTable parseTableElement(const QDomElement &tblEl,
     }
 
     int rIdx = 0;
-    for (const QDomElement &trEl : directChildrenByLocal(tblEl, QStringLiteral("tr"))) {
+    for (const QDomElement &trEl : AiWordXml::tableRows(tblEl)) {
         AiWordTableRow row;
         row.rowIndex = rIdx;
         const QDomElement trPr = firstChildByLocal(trEl, QStringLiteral("trPr"));
@@ -601,8 +728,10 @@ AiWordTable parseTableElement(const QDomElement &tblEl,
 
         int cIdx = 0;
         int visCol = 0;
-        for (const QDomElement &tcEl : directChildrenByLocal(trEl, QStringLiteral("tc"))) {
+        const int gridBefore = attrByLocal(firstChildByLocal(trPr, QStringLiteral("gridBefore")), QStringLiteral("val")).toInt();
+        for (const QDomElement &tcEl : AiWordXml::rowCells(trEl)) {
             AiWordTableCell cell;
+            cell.gridCol = gridBefore + visCol;
             cell.rowIndex = rIdx;
             cell.colIndex = cIdx;
 
@@ -612,7 +741,7 @@ AiWordTable parseTableElement(const QDomElement &tblEl,
                 bool ok = false;
                 const int spanVal = attrByLocal(gs, QStringLiteral("val")).toInt(&ok);
                 if (ok && spanVal > 1) {
-                    cell.gridSpan = spanVal;
+                    cell.gridSpan = qMin(spanVal, 1024); // Word itself allows 63
                     tbl.hasMergedCells = true;
                 }
             }
@@ -653,6 +782,7 @@ void parseBlockContainer(const QDomElement &containerEl,
     int pIdx = 0;
     int tIdx = 0;
     int sIdx = 0;
+    int cIdx = 0;
 
     for (QDomElement ch = containerEl.firstChildElement(); !ch.isNull(); ch = ch.nextSiblingElement()) {
         if (AiToolCancellation::isCancelled()) return;
@@ -660,6 +790,7 @@ void parseBlockContainer(const QDomElement &containerEl,
         if (lt == QLatin1String("p")) {
             const QString bPath = QStringLiteral("%1/p[%2]").arg(basePath).arg(pIdx++);
             ParagraphWalkContext pCtx;
+            pCtx.st = &st;
             pCtx.revisionSha256 = st.revisionSha256;
             pCtx.partPath = st.partPath;
             pCtx.blockPath = bPath;
@@ -667,8 +798,10 @@ void parseBlockContainer(const QDomElement &containerEl,
             pCtx.modelFields = st.model ? &st.model->fields : nullptr;
             pCtx.modelTrackedChanges = st.model ? &st.model->trackedChanges : nullptr;
             walkParagraphContent(ch, pCtx, QString());
+            finishReadable(pCtx);
 
             AiWordParagraph &p = pCtx.para;
+            if (st.numbering) p.numberText = st.numbering->next(firstChildByLocal(ch, QStringLiteral("pPr")));
             p.locator.revisionSha256 = st.revisionSha256;
             p.locator.partPath = st.partPath;
             p.locator.blockPath = bPath;
@@ -738,6 +871,12 @@ void parseBlockContainer(const QDomElement &containerEl,
             if (!branch.isNull()) {
                 parseBlockContainer(branch, basePath + QStringLiteral("/AlternateContent"), tableNestingDepth, st, blocksOut, localOrderCounter);
             }
+        } else if (lt == QLatin1String("customXml")) {
+            parseBlockContainer(ch, QStringLiteral("%1/customXml[%2]").arg(basePath).arg(cIdx++), tableNestingDepth, st, blocksOut, localOrderCounter);
+        } else if (lt == QLatin1String("altChunk") && st.model) {
+            if (!st.model->unsupportedFeatures.contains(QStringLiteral("alt_chunk"))) st.model->unsupportedFeatures.append(QStringLiteral("alt_chunk"));
+            st.model->limitations.append(QStringLiteral("В документ вложен другой документ (altChunk, часть %1): его текст не прочитан. Word покажет его при открытии.")
+                                             .arg(st.relsById ? st.relsById->value(attrByLocal(ch, QStringLiteral("id"))) : QString()));
         }
     }
 }
@@ -867,7 +1006,7 @@ QList<AiWordNote> parseNotesPart(const AiOoxmlPackage &pkg,
 
         QStringList lines;
         for (const AiWordBlock &b : note.blocks) {
-            const QString bt = b.plainText().trimmed();
+            const QString bt = b.readableText().trimmed();
             if (!bt.isEmpty()) lines.append(bt);
         }
         note.text = lines.join(QStringLiteral("\n"));
@@ -958,6 +1097,8 @@ QJsonObject AiWordParagraph::toJson(bool includeSpans) const
         {QStringLiteral("parent_heading_block_index"), parentHeadingBlockIndex},
         {QStringLiteral("has_drawing"), hasDrawing},
         {QStringLiteral("has_math"), hasMath},
+        {QStringLiteral("readable_text"), readable},
+        {QStringLiteral("number"), numberText},
         {QStringLiteral("has_page_break"), hasPageBreak},
         {QStringLiteral("has_section_break"), hasSectionBreak}
     };
@@ -978,6 +1119,16 @@ QString AiWordTableCell::plainText() const
     QStringList parts;
     for (const AiWordBlock &b : blocks) {
         const QString t = b.plainText().trimmed();
+        if (!t.isEmpty()) parts.append(t);
+    }
+    return parts.join(QStringLiteral("\n"));
+}
+
+QString AiWordTableCell::readableText() const
+{
+    QStringList parts;
+    for (const AiWordBlock &b : blocks) {
+        const QString t = b.readableText().trimmed();
         if (!t.isEmpty()) parts.append(t);
     }
     return parts.join(QStringLiteral("\n"));
@@ -1070,6 +1221,27 @@ QString AiWordBlock::plainText() const
     return sub.join(QStringLiteral("\n"));
 }
 
+QString AiWordBlock::readableText() const
+{
+    QStringList out;
+    if (kind == Kind::Paragraph) {
+        return paragraph.numberText.isEmpty() ? paragraph.readable : (paragraph.numberText + QLatin1Char(' ') + paragraph.readable);
+    }
+    if (kind == Kind::Table) {
+        for (const AiWordTableRow &r : table.rows) {
+            QStringList cells;
+            for (const AiWordTableCell &c : r.cells) cells.append(c.readableText());
+            out.append(cells.join(QStringLiteral(" | ")));
+        }
+    } else {
+        for (const AiWordBlock &b : sdtBlocks) {
+            const QString t = b.readableText().trimmed();
+            if (!t.isEmpty()) out.append(t);
+        }
+    }
+    return out.join(QLatin1Char('\n'));
+}
+
 QJsonObject AiWordBlock::toJson() const
 {
     QJsonObject o{
@@ -1119,12 +1291,14 @@ QJsonObject AiWordPartModel::toJson() const
 
 QJsonObject AiWordNote::toJson() const
 {
-    return QJsonObject{
+    QJsonObject o{
         {QStringLiteral("id"), id},
         {QStringLiteral("note_kind"), noteKind},
         {QStringLiteral("note_type"), noteType},
         {QStringLiteral("text"), text}
     };
+    if (number > 0) o.insert(QStringLiteral("number"), number); // as in the mark "[сноска N]" of the text
+    return o;
 }
 
 bool AiWordDocumentModel::loadFromFile(const QString &docxPath,
@@ -1181,11 +1355,31 @@ bool AiWordDocumentModel::loadFromPackage(const AiOoxmlPackage &pkg,
         parseStylesXml(pkg.partBytes(stylesPart), outModel.headingLevelsByStyleId, outModel.styleIdByHeadingLevel);
     }
 
+    // What styles and numbering.xml do to the visible text
+    auto partOfRole = [&](const QString &role, const QString &usual) {
+        const QString found = AiWordXml::partByRelType(pkg, outModel.packageAudit, role);
+        return found.isEmpty() ? usual : found;
+    };
+    AiWordXml::Numbering numbering;
+    QHash<QString, TextLook> styleLooks;
+    QHash<QString, int> footnoteNumbers, endnoteNumbers;
+    {
+        QDomDocument styles, numbers;
+        const QString numberingPart = partOfRole(QStringLiteral("numbering"), QStringLiteral("word/numbering.xml"));
+        if (pkg.hasPart(stylesPart)) AiOoxmlPackage::setDomContentPreserveSpaces(styles, pkg.partBytes(stylesPart));
+        if (pkg.hasPart(numberingPart)) AiOoxmlPackage::setDomContentPreserveSpaces(numbers, pkg.partBytes(numberingPart));
+        numbering.load(numbers.documentElement(), styles.documentElement());
+        for (const QDomElement &s : directChildrenByLocal(styles.documentElement(), QStringLiteral("style"))) {
+            if (attrByLocal(s, QStringLiteral("type")) == QLatin1String("character")) styleLooks.insert(attrByLocal(s, QStringLiteral("styleId")), lookOf(firstChildByLocal(s, QStringLiteral("rPr")), ParagraphWalkContext()));
+        }
+    }
+
     // 2. Parse main document part
     {
         QDomDocument dom;
-        if (!AiOoxmlPackage::setDomContentPreserveSpaces(dom, pkg.partBytes(mainPart))) {
-            const QString msg = QStringLiteral("Не удалось разобрать XML-структуру '%1'.").arg(mainPart);
+        QString why;
+        if (!AiOoxmlPackage::setDomContentPreserveSpaces(dom, pkg.partBytes(mainPart), &why)) {
+            const QString msg = QStringLiteral("Не удалось разобрать XML-структуру '%1': %2.").arg(mainPart, why);
             outModel.parseErrors.append(msg);
             if (errOut) *errOut = msg;
             return false;
@@ -1208,6 +1402,11 @@ bool AiWordDocumentModel::loadFromPackage(const AiOoxmlPackage &pkg,
         st.relsById = &mainRels;
         st.styleLevels = &outModel.headingLevelsByStyleId;
         st.model = &outModel;
+        st.styleLooks = &styleLooks;
+
+        st.numbering = &numbering;
+        st.footnoteNumbers = &footnoteNumbers;
+        st.endnoteNumbers = &endnoteNumbers;
 
         int ord = 0;
         parseBlockContainer(body, QStringLiteral("body"), 0, st, outModel.mainBody.blocks, ord);
@@ -1221,14 +1420,19 @@ bool AiWordDocumentModel::loadFromPackage(const AiOoxmlPackage &pkg,
     // 3. Parse headers and footers
     QStringList allParts = pkg.partPaths();
     std::sort(allParts.begin(), allParts.end());
+    QHash<QString, QString> roleByPart; // headers and footers are known by their relationship, not by the file name
+    for (const AiOoxmlRelationship &r : outModel.packageAudit.relationshipsBySource.value(mainPart)) {
+        if (!r.isExternal && (r.type.endsWith(QLatin1String("/header")) || r.type.endsWith(QLatin1String("/footer")))) roleByPart.insert(r.resolvedPartPath, r.type.section(QLatin1Char('/'), -1));
+    }
     for (const QString &p : allParts) {
         if (AiToolCancellation::isCancelled()) {
             if (errOut) *errOut = QStringLiteral("Разбор колонтитулов Word отменён.");
             return false;
         }
         const QString lower = p.toLower();
-        const bool isHdr = lower.startsWith(QStringLiteral("word/header")) && lower.endsWith(QStringLiteral(".xml"));
-        const bool isFtr = lower.startsWith(QStringLiteral("word/footer")) && lower.endsWith(QStringLiteral(".xml"));
+        const QString role = roleByPart.value(p);
+        const bool isHdr = role.isEmpty() ? lower.startsWith(QStringLiteral("word/header")) && lower.endsWith(QStringLiteral(".xml")) : role == QLatin1String("header");
+        const bool isFtr = role.isEmpty() ? lower.startsWith(QStringLiteral("word/footer")) && lower.endsWith(QStringLiteral(".xml")) : role == QLatin1String("footer");
         if (!isHdr && !isFtr) continue;
 
         QDomDocument hfDom;
@@ -1247,6 +1451,7 @@ bool AiWordDocumentModel::loadFromPackage(const AiOoxmlPackage &pkg,
         st.relsById = &hfRels;
         st.styleLevels = &outModel.headingLevelsByStyleId;
         st.model = &outModel;
+        st.styleLooks = &styleLooks;
         int ord = 0;
         parseBlockContainer(hfDom.documentElement(), isHdr ? QStringLiteral("hdr") : QStringLiteral("ftr"), 0, st, pm.blocks, ord);
 
@@ -1260,19 +1465,23 @@ bool AiWordDocumentModel::loadFromPackage(const AiOoxmlPackage &pkg,
 
     // 4. Parse footnotes and endnotes
     outModel.footnotes = parseNotesPart(
-        pkg, outModel.packageAudit, QStringLiteral("word/footnotes.xml"),
+        pkg, outModel.packageAudit, partOfRole(QStringLiteral("footnotes"), QStringLiteral("word/footnotes.xml")),
         QStringLiteral("footnote"), QStringLiteral("footnote"),
         outModel.headingLevelsByStyleId, &outModel, outModel.parseErrors);
     outModel.endnotes = parseNotesPart(
-        pkg, outModel.packageAudit, QStringLiteral("word/endnotes.xml"),
+        pkg, outModel.packageAudit, partOfRole(QStringLiteral("endnotes"), QStringLiteral("word/endnotes.xml")),
         QStringLiteral("endnote"), QStringLiteral("endnote"),
         outModel.headingLevelsByStyleId, &outModel, outModel.parseErrors);
 
+    for (AiWordNote &n : outModel.footnotes) n.number = footnoteNumbers.value(n.id);
+    for (AiWordNote &n : outModel.endnotes) n.number = endnoteNumbers.value(n.id);
+
     // 5. Parse word/comments.xml
-    if (pkg.hasPart(QStringLiteral("word/comments.xml"))) {
+    const QString commentsPart = partOfRole(QStringLiteral("comments"), QStringLiteral("word/comments.xml"));
+    if (pkg.hasPart(commentsPart)) {
         QDomDocument cdom;
-        if (!AiOoxmlPackage::setDomContentPreserveSpaces(cdom, pkg.partBytes(QStringLiteral("word/comments.xml")))) {
-            outModel.parseErrors.append(QStringLiteral("Не удалось разобрать XML-часть 'word/comments.xml'."));
+        if (!AiOoxmlPackage::setDomContentPreserveSpaces(cdom, pkg.partBytes(commentsPart))) {
+            outModel.parseErrors.append(QStringLiteral("Не удалось разобрать примечания документа."));
         } else {
             for (const QDomElement &ce : directChildrenByLocal(cdom.documentElement(), QStringLiteral("comment"))) {
                 AiWordComment cm;
@@ -1282,7 +1491,7 @@ bool AiWordDocumentModel::loadFromPackage(const AiOoxmlPackage &pkg,
                 cm.date = attrByLocal(ce, QStringLiteral("date")).trimmed();
 
                 ParagraphWalkContext cCtx;
-                cCtx.partPath = QStringLiteral("word/comments.xml");
+                cCtx.partPath = commentsPart;
                 QStringList lines;
                 for (const QDomElement &cp : directChildrenByLocal(ce, QStringLiteral("p"))) {
                     ParagraphWalkContext oneCtx;
@@ -1299,7 +1508,7 @@ bool AiWordDocumentModel::loadFromPackage(const AiOoxmlPackage &pkg,
     // 6. Parse docProps/custom.xml
     if (pkg.hasPart(QStringLiteral("docProps/custom.xml"))) {
         QDomDocument pdom;
-        if (pdom.setContent(pkg.partBytes(QStringLiteral("docProps/custom.xml")))) {
+        if (AiOoxmlPackage::setDomContent(pdom, pkg.partBytes(QStringLiteral("docProps/custom.xml")))) {
             for (const QDomElement &pe : directChildrenByLocal(pdom.documentElement(), QStringLiteral("property"))) {
                 const QString name = attrByLocal(pe, QStringLiteral("name")).trimmed();
                 if (!name.isEmpty()) {

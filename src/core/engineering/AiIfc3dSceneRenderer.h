@@ -87,7 +87,8 @@ struct AICORE_EXPORT AiIfc3dElementSummary
     QString name;
     QString storey;
     AiAabb3d worldBounds;
-    QList<AiFace3d> surfaceFaces;
+    QList<AiFace3d> surfaceFaces; // IFC: the body with its openings cut out when hasSolid
+    bool hasSolid = false;        // surfaceFaces enclose the body
     QList<AiAabb3d> openingVoids;
     QList<QList<AiFace3d>> openingFaces;
     QColor styleColor;

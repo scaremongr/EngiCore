@@ -5,6 +5,8 @@
 #include "AiRasterToCadVectorizer.h"
 
 #include <QByteArray>
+#include <QHash>
+#include <QSet>
 #include <QJsonObject>
 #include <QList>
 #include <QPointF>
@@ -29,10 +31,10 @@ struct AICORE_EXPORT AiPdfVectorRequest
 
 struct AICORE_EXPORT AiPdfVectorEntity
 {
-    enum class Kind { Line, Polyline, Text };
+    enum class Kind { Line, Polyline, Text, Circle, Arc };
 
     Kind kind = Kind::Line;
-    QList<QPointF> points;           // Model mm, Y up; the insertion point for text
+    QList<QPointF> points;           // Model mm, Y up; insertion point of a text, centre of a circle or an arc
     bool closed = false;
     bool filled = false;
     bool dashed = false;
@@ -41,6 +43,9 @@ struct AICORE_EXPORT AiPdfVectorEntity
     QString text;
     double textHeight = 0.0;         // Cap height, model mm
     double rotationDeg = 0.0;
+    double widthFactor = 1.0;        // Text: glyph width relative to its height
+    double radius = 0.0;             // Circle, Arc: model mm
+    double startDeg = 0.0, endDeg = 0.0; // Arc: counter-clockwise from start to end
     QString sourceLayer;             // Optional content group name when the PDF has layers
     QString layer;
 };
@@ -57,6 +62,10 @@ struct AICORE_EXPORT AiPdfVectorPage
     int rasterImagesCount = 0;
     int curvesFlattened = 0;
     int whiteFillsSkipped = 0;
+    int whiteInkCount = 0;           // White lines and texts, kept on the layer PDF_WHITE
+    int fillsCount = 0;              // Solid fills, delivered as outlines
+    int annotationsDrawn = 0;
+    QStringList hiddenLayers;        // Layers switched off in the PDF: left out
     bool isRasterOnlyScan = false;
     bool rasterVectorized = false;
     AiRasterVectorizeResult rasterVectorization;
@@ -74,6 +83,21 @@ struct AICORE_EXPORT AiPdfPageGeometry
     QRectF box;                      // CropBox in user space units
     int rotationDegrees = 0;
     double userUnit = 1.0;
+};
+
+/// What a page says outside its text layer, and how far the text layer can be trusted.
+struct AICORE_EXPORT AiPdfPageNotes
+{
+    struct Note
+    {
+        QString kind;                // "form_field" or the annotation subtype: "Text", "FreeText", ...
+        QString title;               // Field name or author
+        QString text;
+        QRectF normalizedRect;       // On the displayed sheet, [0..1], top-left origin
+    };
+    QList<Note> notes;
+    int glyphs = 0;                  // Counted only when a font of the page has no character codes
+    int unmappedGlyphs = 0;          // Drawn with a font that does not say which characters they are
 };
 
 struct AICORE_EXPORT AiPdfPageNumberOptions
@@ -97,6 +121,12 @@ public:
     /// Page boxes and /Rotate for every page; empty when the file cannot be parsed.
     static QList<AiPdfPageGeometry> readPageGeometry(const QString &pdfPath);
     static QList<AiPdfPageGeometry> readPageGeometry(const QByteArray &pdfData);
+
+    /// Form values, comments and unreadable fonts of the given pages; empty when the file cannot be parsed.
+    static QHash<int, AiPdfPageNotes> readPageNotes(const QByteArray &pdfData, const QList<int> &pages0);
+
+    /// Pages (from 0) that contain a raster image.
+    static QSet<int> pagesWithImages(const QString &pdfPath);
 
     /// Writes the running page number on every page as an extra text object appended to the file:
     /// the original page content is not re-encoded. Files with a cross-reference stream are refused.
