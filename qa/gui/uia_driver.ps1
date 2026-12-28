@@ -486,16 +486,11 @@ switch ($Action) {
         $invokeSw = [System.Diagnostics.Stopwatch]::StartNew()
         $invoked = $false
         $invokeErr = ''
-        for ($attempt = 0; $attempt -lt 3; $attempt++) {
-            try {
-                try { $targetEl.SetFocus() } catch {}
-                $invokePattern.Invoke()
-                $invoked = $true
-                break
-            } catch {
-                $invokeErr = $_.Exception.Message
-                Start-Sleep -Milliseconds 100
-            }
+        try {
+            $invokePattern.Invoke()
+            $invoked = $true
+        } catch {
+            $invokeErr = $_.Exception.Message
         }
         if (-not $invoked) {
             $ctrlHwnd = [IntPtr]$targetEl.Current.NativeWindowHandle
@@ -505,7 +500,7 @@ switch ($Action) {
             }
         }
         if (-not $invoked) {
-            throw "Invoke failed after retries ($invokeErr)"
+            throw "Invoke failed ($invokeErr)"
         }
         $invokeSw.Stop()
 

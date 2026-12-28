@@ -347,7 +347,7 @@ def run_self_test(out_dir: Path) -> tuple[int, dict[str, Any]]:
             "probe-latency",
             pid1,
             json_out=sens_json,
-            extra_args=["-DurationMs", "2200", "-IntervalMs", "50"],
+            extra_args=["-DurationMs", "6000", "-IntervalMs", "50"],
         )
         try:
             time.sleep(0.35)
