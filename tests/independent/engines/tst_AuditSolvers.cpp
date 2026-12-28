@@ -211,6 +211,8 @@ private slots:
     void defect_electricalSilentAssumption();
     // --- inputs of all four
     void defect_unitsInText_data();
+    void hingeNames_data();
+    void hingeNames();
     void defect_unitsInText();
     void defect_unknownFieldIsSilent_data();
     void defect_unknownFieldIsSilent();
@@ -1165,6 +1167,27 @@ void AuditSolvers::defect_unitsInText_data()
     QTest::newRow("power 10000 Вт") << "electrical_distribution_tree" << withIn(t, "nodes", 1, "P_kw", QStringLiteral("10000 Вт")) << t << "total_P_kw";
     QTest::newRow("length 30 м") << "electrical_distribution_tree" << withIn(t, "nodes", 1, "length_m", QStringLiteral("30 м")) << t << "max_cumulative_dU_pct";
     QTest::newRow("phases 3ф") << "electrical_distribution_tree" << withIn(t, "nodes", 1, "phases", QStringLiteral("3ф")) << t << "total_P_kw";
+}
+// Cantilever 2 m carrying a 4 m span on a hinge, 10 kN/m on the span: wall moment 10*4/2*2 = 40, without the hinge 31.1.
+void AuditSolvers::hingeNames_data()
+{
+    QTest::addColumn<QJsonObject>("left");
+    QTest::addColumn<QJsonObject>("right");
+    QTest::newRow("release_j") << J{{"release_j", true}} << J{};
+    QTest::newRow("release_end") << J{{"release_end", true}} << J{};
+    QTest::newRow("hinge_start of the next member") << J{} << J{{"hinge_start", true}};
+    QTest::newRow("both members say so") << J{{"release_end", true}} << J{{"release_start", true}};
+}
+void AuditSolvers::hingeNames()
+{
+    QFETCH(QJsonObject, left); QFETCH(QJsonObject, right);
+    J a{{"id", "M1"}, {"start", "A"}, {"end", "B"}, {"profile", "IPE 300"}}, b{{"id", "M2"}, {"start", "B"}, {"end", "C"}, {"profile", "IPE 300"}, {"qy_kn_m", -10}};
+    for (auto it = left.begin(); it != left.end(); ++it) a.insert(it.key(), it.value());
+    for (auto it = right.begin(); it != right.end(); ++it) b.insert(it.key(), it.value());
+    const AiCalcResult r = run("frame_beam_2d_3d_fea", J{{"dimension", "2d"}, {"members", A{a, b}},
+        {"nodes", A{J{{"id", "A"}, {"x", 0}, {"y", 0}, {"support", "fixed"}}, J{{"id", "B"}, {"x", 2}, {"y", 0}}, J{{"id", "C"}, {"x", 6}, {"y", 0}, {"support", "roller"}}}}});
+    OK(r);
+    NEAR(out(r, "M_max_knm"), 40, 1e-3);
 }
 void AuditSolvers::defect_unitsInText()
 {

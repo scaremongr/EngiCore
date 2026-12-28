@@ -120,7 +120,9 @@ AiCalcProcedureMeta metaFrameBeamFea()
         {QStringLiteral("dimension"), QStringLiteral("nodal_loads"), QStringLiteral("member_loads"),
          QStringLiteral("auto_select_section"), QStringLiteral("catalog"), QStringLiteral("profile_family"),
          QStringLiteral("deflection_limit_ratio"), QStringLiteral("Ry_mpa"), QStringLiteral("E_gpa"), QStringLiteral("G_gpa")},
-        QStringLiteral("Checks global equilibrium sum(F)=0, sum(M)=0, rejects mechanisms and zero sections, outputs 21-point N/Qy/Qz/Mx/My/Mz diagrams and build_dwg cad_diagrams.")
+        QStringLiteral("nodes[]: id, x, y, z (m), support (fixed|pinned|roller) or fix_ux..fix_rz, kx_kn_m..krz_knm_rad (springs). members[]: id, start, end, type (frame|truss), profile (IPE 300, 30Б1) or section_shape with sizes or A_cm2+Iz_cm4+Wz_cm3, "
+                       "release_i / release_j = true for a hinge at the start / end of the member. nodal_loads[]: node, Fx_kn, Fy_kn, Mz_knm. member_loads[]: member, qy_kn_m (minus is down) or P_kn (minus is down) at a_m, coord_system (local|global). "
+                       "Checks global equilibrium sum(F)=0, sum(M)=0, rejects mechanisms and zero sections, outputs 21-point N/Qy/Qz/Mx/My/Mz diagrams and build_dwg cad_diagrams.")
     };
 }
 

@@ -140,7 +140,8 @@ std::vector<Field> frameFields()
         number("width_mm", "mm", {alias("b_mm")}), number("height_mm", "mm", {alias("h_mm")}),
         number("A_cm2", "cm2"), number("Iz_cm4", "cm4", {alias("I_cm4")}), number("Iy_cm4", "cm4"), number("J_cm4", "cm4"),
         number("Wz_cm3", "cm3", {alias("W_cm3")}), number("Wy_cm3", "cm3"), number("alpha_per_c", "1/K"),
-        other("release_i", Kind::Bool), other("release_j", Kind::Bool)
+        other("release_i", Kind::Bool, {alias("release_start"), alias("hinge_start"), alias("hinge_i")}),
+        other("release_j", Kind::Bool, {alias("release_end"), alias("hinge_end"), alias("hinge_j")})
     };
     append(member, steel);
     append(member, memberLoadFields());
