@@ -9,6 +9,7 @@
 #include <cmath>
 #include <functional>
 
+#include "AiAgentService.h"
 #include "AiEngineeringTools.h"
 #include "engineering/AiCalcRegistry.h"
 #include "engineering/AiEngineeringSolver.h"
@@ -60,6 +61,17 @@ class AuditCalc : public QObject
 {
     Q_OBJECT
 private slots:
+    // The service stamps its own arguments (_access_mode, _channel ...) on every call: the user must not read about them.
+    void serviceArgumentsAreNotReported()
+    {
+        AiAgentService svc;
+        const QJsonObject r = svc.executeTool("engineering_calc", QJsonObject{{"procedure", "three_phase_current"},
+            {"inputs", QJsonObject{{"P_kw", 15}, {"cos_phi", 0.9}, {"colour", "red"}}}}, AiToolExecutionContext::makeInteractiveChat(1, {}, true));
+        const QByteArray text = QJsonDocument(r).toJson(QJsonDocument::Compact);
+        QVERIFY2(r.value("ok").toBool() && text.contains("colour"), text);
+        const QByteArray quote = QStringLiteral("«_").toUtf8();
+        QVERIFY2(!text.contains(quote), text);
+    }
     // ===================== notebook: defects =====================
     void defect_scriptMustNotAbortTheProcess_data();
     void defect_scriptMustNotAbortTheProcess();
