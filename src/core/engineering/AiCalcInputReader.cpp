@@ -34,9 +34,9 @@ Field number(const char* name, const char* unit, std::vector<Alias> aliases = {}
     return Field{QString::fromLatin1(name), QString::fromLatin1(unit), Kind::Number, std::move(aliases), tolerance};
 }
 
-Field other(const char* name, Kind kind)
+Field other(const char* name, Kind kind, const std::vector<Alias>& aliases = {})
 {
-    return Field{QString::fromLatin1(name), QString(), kind, {}, 0.0};
+    return Field{QString::fromLatin1(name), QString(), kind, aliases, 0.0};
 }
 
 Field text(const char* name, std::vector<Alias> aliases = {}, Kind kind = Kind::Text)
@@ -197,7 +197,7 @@ std::vector<Field> distributionTreeFields()
 {
     const std::vector<Field> feeder = {
         number("length_m", "m", {alias("L_m"), alias("length_mm", "mm")}), other("material", Kind::Conductor), number("S_mm2", "mm2", {alias("section_mm2")}),
-        other("auto_size", Kind::Bool), other("mcb_curve", Kind::Curve), other("mcb_a", Kind::Breaker), number("X0_ohm_per_km", "Ohm/km")
+        other("auto_size", Kind::Bool), other("mcb_curve", Kind::Curve), other("mcb_a", Kind::Breaker, {alias("In_a")}), number("X0_ohm_per_km", "Ohm/km")
     };
     std::vector<Field> node = {
         text("id", {}, Kind::Id), text("parent", {}, Kind::Id), text("kind"), number("P_kw", "kW", {alias("power_kw")}), number("cos_phi", "1"),
