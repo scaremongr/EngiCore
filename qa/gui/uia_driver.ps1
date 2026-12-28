@@ -40,9 +40,13 @@ using System.Runtime.InteropServices;
 
 public static class W7Win32Native {
     public const uint WM_NULL = 0x0000;
+    public const uint BM_CLICK = 0x00F5;
     public const uint SMTO_BLOCK = 0x0001;
     public const uint SMTO_ABORTIFHUNG = 0x0002;
     public const uint PW_RENDERFULLCONTENT = 0x00000002;
+
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    public static extern bool PostMessage(IntPtr hWnd, uint Msg, UIntPtr wParam, IntPtr lParam);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT {
@@ -480,7 +484,29 @@ switch ($Action) {
         }
 
         $invokeSw = [System.Diagnostics.Stopwatch]::StartNew()
-        $invokePattern.Invoke()
+        $invoked = $false
+        $invokeErr = ''
+        for ($attempt = 0; $attempt -lt 3; $attempt++) {
+            try {
+                try { $targetEl.SetFocus() } catch {}
+                $invokePattern.Invoke()
+                $invoked = $true
+                break
+            } catch {
+                $invokeErr = $_.Exception.Message
+                Start-Sleep -Milliseconds 100
+            }
+        }
+        if (-not $invoked) {
+            $ctrlHwnd = [IntPtr]$targetEl.Current.NativeWindowHandle
+            if ($ctrlHwnd -ne [IntPtr]::Zero) {
+                $posted = [W7Win32Native]::PostMessage($ctrlHwnd, [W7Win32Native]::BM_CLICK, [UIntPtr]::Zero, [IntPtr]::Zero)
+                if ($posted) { $invoked = $true }
+            }
+        }
+        if (-not $invoked) {
+            throw "Invoke failed after retries ($invokeErr)"
+        }
         $invokeSw.Stop()
 
         # Wait for expected state change with timeout
