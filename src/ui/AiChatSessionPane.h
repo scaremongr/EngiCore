@@ -5,6 +5,7 @@
 #include "AiAgentService.h"
 #include "AiLlmClient.h"
 #include "AiPrivacyShield.h"
+#include "AiSessionDeliverables.h"
 #include "artifacts/AiDraftTransaction.h"
 #include "artifacts/AiWorkspaceOverlay.h"
 #include "runtime/AiEditSelfVerificationGate.h"
@@ -66,6 +67,7 @@ struct AiQuickChoice {
 class AICOREUI_EXPORT AiChatSessionPane : public QWidget
 {
     Q_OBJECT
+    friend class tst_AiCore;
     friend class tst_AiDrawingUi;
     friend class tst_AiStabilization101;
 public:
@@ -139,6 +141,7 @@ public:
     QStringList attachedLocalFiles() const { return mAttachedLocalFiles; }
     QStringList attachedLocalFolders() const { return mAttachedLocalFolders; }
     QList<QPair<QString, QString>> generatedArtifactFiles() const;
+    const AiSessionDeliverables &sessionDeliverables() const { return mDeliverables; }
     void setArtifactActionInterceptor(std::function<bool(const QString &actionKind, const QString &filePath)> interceptor);
 
     /// Attach one or more VProject documents (plotId, display label) to the chat context.
@@ -200,11 +203,13 @@ public:
                                                       QString *irSha256Out = nullptr,
                                                       QString *errorOut = nullptr);
     void setAttachBarCollapsed(bool collapsed);
+    void setSidePreviewAvailable(bool available) { mSidePreviewAvailable = available; }
 
 signals:
     void statusChanged(const QString &sessionId);
     void sessionPersisted(const QString &sessionId);
     void sessionFilesChanged(const QString &sessionId);
+    void previewInSidePaneRequested(const QString &filePath);
     void artifactActionTriggered(const QString &actionKind, const QString &filePath);
     void openIfc3dViewerRequested(const QString &ifcPath);
     void projectTwinStatusChanged(const QString &summaryText,
@@ -303,6 +308,7 @@ private:
     void updateStagingBar();
     void updateDeliverablesBar();
     bool applyDeliverableVersioningAcrossTurns(QList<AiChatFileCard> &newFiles);
+    void reconcileDeliverableVersioning();
     void updateAttachmentsBar();
     void updateTwinStatusUi();
     void showQuickChoices(const QList<AiQuickChoice> &choices,
@@ -355,6 +361,12 @@ private:
                                         const QList<AiChatFileCard> &files,
                                         const QString &sourceInputPath = QString(),
                                         const QStringList &extraSupersedeKeys = QStringList());
+    void ingestToolResultDeliverables(const QString &toolName,
+                                      const QJsonObject &toolArguments,
+                                      const QJsonObject &toolResult,
+                                      bool wasStaged,
+                                      QList<AiChatImageItem> &extractedImages,
+                                      QList<AiChatFileCard> &extractedFiles);
     void flushTurnFinalVisualsIfAny();
     AiStagedAction upsertStagedUploadAction(AiStagedAction act, const QString &sourceDraftPath = QString());
     bool tryStageLocalFolderSaveAction(const QString &sourceToolName,
@@ -717,6 +729,8 @@ private:
     QJsonArray mTurnPendingVisionImages;
     QList<AiChatImageItem> mTurnFinalImages;
     QList<AiChatFileCard> mTurnFinalFiles;
+    AiSessionDeliverables mDeliverables;
+    int mDeliverablesTurnCounter = 0;
     QSet<QString> mCurrentTurnStagedActionIds;
     bool mTurnPausedForUserChoice = false;
     bool mTurnChoiceToolFailed = false;
@@ -729,6 +743,7 @@ private:
     quint64 mActiveToolRunToken = 0;
     quint64 mPreviewRunToken = 0;
     QString mActivePreviewPath;
+    bool mSidePreviewAvailable = false;
 
     // Non-blocking async Plan Mode execution state (keeps UI responsive with live progress)
     bool mApplyingPlan = false;

@@ -2486,6 +2486,8 @@ void AiChatSessionPane::resetConversation()
     mCurrentTurnStagedActionIds.clear();
     mTurnFinalImages.clear();
     mTurnFinalFiles.clear();
+    mDeliverables.clear();
+    mDeliverablesTurnCounter = 0;
     mToolLogs.clear();
     mTranscript.clear();
     mCapturedTables.clear();
@@ -2509,6 +2511,8 @@ void AiChatSessionPane::resetConversation()
     mPendingCompactSplitIndex = -1;
     mOverflowRetryPending = false;
     if (mCompactClient) mCompactClient->abort();
+    mDeliverables.clear();
+    mDeliverablesTurnCounter = 0;
     updateStagingBar();
     updateDeliverablesBar();
     updateAttachmentsBar();
@@ -2727,6 +2731,9 @@ void AiChatSessionPane::saveCurrentSession(bool sync)
         for (const auto &fc : files) {
             QJsonObject o{{"path", fc.filePath}, {"label", fc.label}, {"kind", fc.kind}, {"size", fc.sizeBytes}};
             if (!fc.targetKey.isEmpty()) o.insert(QStringLiteral("target_key"), fc.targetKey);
+            if (!fc.sourceInputPath.isEmpty()) o.insert(QStringLiteral("source_input_path"), fc.sourceInputPath);
+            if (!fc.slotId.isEmpty()) o.insert(QStringLiteral("slot_id"), fc.slotId);
+            if (!fc.sourceTool.isEmpty()) o.insert(QStringLiteral("source_tool"), fc.sourceTool);
             if (fc.versionNum > 0) o.insert(QStringLiteral("version_num"), fc.versionNum);
             if (fc.superseded) o.insert(QStringLiteral("superseded"), true);
             arr.append(o);
@@ -2827,7 +2834,8 @@ void AiChatSessionPane::saveCurrentSession(bool sync)
         {"pending_plan_events", pendingPlanEventsArr},
         {"attached_docs", attachArr},
         {"attached_local_files", localFilesArr},
-        {"attached_local_folders", localFoldersArr}
+        {"attached_local_folders", localFoldersArr},
+        {"deliverables_slots", mDeliverables.toJson()}
     };
     if (sync) {
         if (AiSessionStore::saveSession(mCurrentSessionId, payload, mCurrentSessionProjectId)) {
@@ -2978,6 +2986,9 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
                 fc.kind = fo.value("kind").toString();
                 fc.sizeBytes = fo.value("size").toVariant().toLongLong();
                 fc.targetKey = fo.value(QStringLiteral("target_key")).toString();
+                fc.sourceInputPath = fo.value(QStringLiteral("source_input_path")).toString();
+                fc.slotId = fo.value(QStringLiteral("slot_id")).toString();
+                fc.sourceTool = fo.value(QStringLiteral("source_tool")).toString();
                 fc.versionNum = fo.value(QStringLiteral("version_num")).toInt(0);
                 fc.superseded = fo.value(QStringLiteral("superseded")).toBool(false);
                 out.append(fc);
@@ -3098,6 +3109,14 @@ void AiChatSessionPane::loadSessionById(const QString &sessionId)
         }
     }
 
+    mDeliverables.clear();
+    mDeliverablesTurnCounter = 0;
+    const QJsonArray savedSlots = payload.value(QStringLiteral("deliverables_slots")).toArray();
+    if (!savedSlots.isEmpty()) {
+        mDeliverables.fromJson(savedSlots);
+        mDeliverablesTurnCounter = qMax(1, mTranscript.size());
+    }
+    reconcileDeliverableVersioning();
     updateStagingBar();
     updateDeliverablesBar();
     updateAttachmentsBar();
@@ -4089,6 +4108,11 @@ void AiChatSessionPane::onSendClicked()
         llmContent = QStringLiteral("[Текущая очередь черновика плана: %1 действий ещё НЕ применены и ждут утверждения: %2]\n\n%3")
                          .arg(mStagedActions.size())
                          .arg(waitingItems.join(QStringLiteral("; ")), llmContent);
+    }
+
+    const QString activeDelivCtx = mDeliverables.buildPromptContextBlock();
+    if (!activeDelivCtx.isEmpty()) {
+        llmContent = activeDelivCtx + QStringLiteral("\n\n") + llmContent;
     }
 
     appendUserOrAssistantMessage(tr("Инженер"), true, displayText, userAttachedImages);

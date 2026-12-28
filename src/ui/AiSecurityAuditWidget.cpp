@@ -145,18 +145,19 @@ void AiSecurityAuditWidget::buildUi()
     });
     AiDialogTheme::styleDataTable(mEventsTable);
     mEventsTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    mEventsTable->horizontalHeader()->setMinimumSectionSize(34);
     mEventsTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
-    mEventsTable->setColumnWidth(0, 78);
+    mEventsTable->setColumnWidth(0, 70);
     mEventsTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
-    mEventsTable->setColumnWidth(1, 68);
+    mEventsTable->setColumnWidth(1, 56);
     mEventsTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Interactive);
-    mEventsTable->setColumnWidth(2, 108);
+    mEventsTable->setColumnWidth(2, 86);
     mEventsTable->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Fixed);
-    mEventsTable->setColumnWidth(3, 76);
+    mEventsTable->setColumnWidth(3, 62);
     mEventsTable->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Fixed);
     mEventsTable->setColumnWidth(4, 38);
     mEventsTable->horizontalHeader()->setSectionResizeMode(5, QHeaderView::Fixed);
-    mEventsTable->setColumnWidth(5, 52);
+    mEventsTable->setColumnWidth(5, 58);
     mEventsTable->horizontalHeader()->setSectionResizeMode(6, QHeaderView::Stretch);
 
     mMarkdownViewer = new AiMarkdownViewerWidget(splitter);
@@ -169,7 +170,11 @@ void AiSecurityAuditWidget::buildUi()
 
     splitter->addWidget(mEventsTable);
     splitter->addWidget(mMarkdownViewer);
-    splitter->setSizes({490, 510});
+    mEventsTable->setMinimumWidth(458);
+    mMarkdownViewer->setMinimumWidth(485);
+    splitter->setStretchFactor(0, 1);
+    splitter->setStretchFactor(1, 1);
+    splitter->setSizes({475, 525});
     root->addWidget(splitter, 1);
 
     connect(refreshBtn, &QPushButton::clicked, this, &AiSecurityAuditWidget::refreshNow);

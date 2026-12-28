@@ -22,6 +22,7 @@
 #include "AiMarkdownViewer.h"
 #include "AiOfficeStudioWidget.h"
 #include "AiPlanReviewDialog.h"
+#include "AiRuntimeTelemetry.h"
 #include "AiSessionStore.h"
 #include "AiSettingsDialog.h"
 #include "AiToolCancellation.h"
@@ -1594,6 +1595,107 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 if (isLocalOverlayWrite) {
                     return out;
                 }
+
+                // In live async mode, NEVER call handleToolInPlanMode() synchronously for heavy
+                // DWG/Word/Excel/CAD tools (that froze the entire VProject GUI for 5-60s!).
+                // Instead rewrite sandbox draft args here (<1ms), let AiAgentRunner run the heavy tool
+                // on its worker QThread, and post-stage the finished draft on the GUI thread!
+                const bool liveAsync = (!selfGuard->mCustomCoreTransport || !selfGuard->mCustomCoreTransport->isOffline());
+                const bool isCad3dCap = (toolName == QLatin1String("build_cad_3d") &&
+                                         normArgs.value(QStringLiteral("mode")).toString().trimmed()
+                                             .compare(QLatin1String("capabilities"), Qt::CaseInsensitive) == 0);
+                const bool isHeavyGen = planModeHeavyFileGeneratorTools().contains(toolName) && !isCad3dCap;
+                const bool isHeavyEdit = planModeFileEditorTools().contains(toolName);
+                if (liveAsync && (isHeavyGen || isHeavyEdit) && AiAgentService::isHeavyBackgroundTool(toolName)) {
+                    QJsonObject localArgs = normArgs;
+                    const bool keepInputPid = isHeavyEdit || (toolName == QLatin1String("assemble_expertise_booklet"));
+                    stripAllDbUploadArgs(localArgs, keepInputPid);
+                    if (!selfGuard->mAttachedLocalFolders.isEmpty()) {
+                        selfGuard->mWorkspaceOverlay.rewriteReadArgs(toolName, localArgs);
+                    }
+                    sanitizeDraftOutputPathsForSandbox(localArgs);
+                    if (isHeavyGen && (toolName == QLatin1String("build_dwg_drawing") ||
+                                       toolName == QLatin1String("build_dwg_from_twin") ||
+                                       toolName == QLatin1String("build_project_package_from_twin") ||
+                                       toolName == QLatin1String("project_2d_elevations_and_sections") ||
+                                       toolName == QLatin1String("convert_pdf_to_dwg") ||
+                                       toolName == QLatin1String("convert_ifc_to_dwg") ||
+                                       toolName == QLatin1String("import_survey_points_to_dwg"))) {
+                        localArgs.insert(QStringLiteral("also_render_preview"), true);
+                    }
+                    AiToolExecutionContext draftCtx = rc.accessContext;
+                    draftCtx.channel = rc.channel;
+                    draftCtx.enforceChannelAllowlist = true;
+                    draftCtx.forceNoDbUpload = true;
+                    draftCtx.forceSandboxTempOnly = true;
+                    out.handled = false;
+                    out.rewrittenArgs = localArgs;
+                    out.hasOverrideContext = true;
+                    out.overrideContext = draftCtx;
+                    out.postProcessResult = [selfGuard, toolName, normArgs, isHeavyGen](QJsonObject genRes) -> QJsonObject {
+                        if (!selfGuard || !genRes.value(QStringLiteral("ok")).toBool(false)) return genRes;
+                        const QJsonObject rObjOrig = genRes.value(QStringLiteral("result")).toObject();
+                        const bool noEffective = AiEditSelfVerificationGate::hasNoEffectiveChangesOrConflict(
+                            toolName, normArgs, rObjOrig);
+                        QString outPath = noEffective ? QString() : rObjOrig.value(QStringLiteral("output_path")).toString();
+                        if (!noEffective && outPath.isEmpty()) outPath = rObjOrig.value(QStringLiteral("booklet_pdf_path")).toString();
+                        if (!noEffective && outPath.isEmpty()) outPath = rObjOrig.value(QStringLiteral("file_path")).toString();
+                        if (outPath.isEmpty() || !QFileInfo::exists(outPath)) return genRes;
+
+                        const bool wantNewVersion = normArgs.value(QStringLiteral("save_as_new_version")).toBool(false);
+                        const int srcPlotId = normArgs.value(QStringLiteral("plot_id")).toInt(
+                            normArgs.value(QStringLiteral("plot_id_new")).toInt(0));
+                        const int targetProjectId = normArgs.value(QStringLiteral("target_project_id")).toInt(
+                            normArgs.value(QStringLiteral("upload_to_project")).toBool(false)
+                                ? normArgs.value(QStringLiteral("project_id")).toInt(0) : 0);
+                        const QString srcDraftPath = normArgs.value(QStringLiteral("file_path")).toString().trimmed();
+
+                        if ((wantNewVersion && srcPlotId > 0) || targetProjectId > 0) {
+                            QJsonObject uploadArgs;
+                            if (wantNewVersion && srcPlotId > 0) {
+                                uploadArgs.insert(QStringLiteral("plot_id"), srcPlotId);
+                                for (const QString &k : {QStringLiteral("create_new_version"), QStringLiteral("version_int"),
+                                                         QStringLiteral("version_ext"), QStringLiteral("version_comment"), QStringLiteral("comment")}) {
+                                    if (normArgs.contains(k)) uploadArgs.insert(k, normArgs.value(k));
+                                }
+                            } else {
+                                uploadArgs.insert(QStringLiteral("project_id"), targetProjectId);
+                                for (const QString &k : {QStringLiteral("code"), QStringLiteral("sheet"), QStringLiteral("stage"), QStringLiteral("section"),
+                                                         QStringLiteral("name_top"), QStringLiteral("name"), QStringLiteral("notes"), QStringLiteral("type_id"),
+                                                         QStringLiteral("id_type"), QStringLiteral("tree_leaf_name"), QStringLiteral("tree_path"),
+                                                         QStringLiteral("version_int"), QStringLiteral("version_ext")}) {
+                                    if (normArgs.contains(k)) uploadArgs.insert(k, normArgs.value(k));
+                                }
+                            }
+                            const QString cleanPath = makeCleanStagedFilePath(outPath, uploadArgs);
+                            uploadArgs.insert(QStringLiteral("file_path"), cleanPath);
+                            AiStagedAction act;
+                            act.id = QUuid::createUuid().toString(QUuid::Id128).left(8);
+                            act.toolName = QStringLiteral("load_document_file");
+                            act.arguments = uploadArgs;
+                            act.previewFilePath = cleanPath;
+                            QList<AiChatImageItem> cImgs;
+                            QList<AiChatFileCard> cFiles;
+                            extractToolVisualsAndFiles(toolName, rObjOrig, rObjOrig.value(QStringLiteral("_vision_images")).toArray(),
+                                                       selfGuard->sessionMediaDir(), cImgs, cFiles);
+                            for (const auto &im : cImgs) act.companionImages.append({im.filePath, im.caption});
+                            act.summary = describeAction(act.toolName, act.arguments);
+                            act = selfGuard->upsertStagedUploadAction(act, isHeavyGen ? QString() : srcDraftPath);
+                            QJsonObject rObj = rObjOrig;
+                            rObj.insert(QStringLiteral("staged_for_review"), true);
+                            rObj.insert(QStringLiteral("staged_id"), act.id);
+                            rObj.insert(QStringLiteral("db_modified"), false);
+                            genRes.insert(QStringLiteral("result"), rObj);
+                        } else if (!selfGuard->mAttachedLocalFolders.isEmpty()) {
+                            bool stagedTmp = false;
+                            selfGuard->tryStageLocalFolderSaveAction(toolName, normArgs, outPath,
+                                                                     isHeavyGen ? QString() : srcDraftPath, genRes, stagedTmp);
+                        }
+                        return genRes;
+                    };
+                    return out;
+                }
+
                 AiToolCall tc;
                 tc.name = toolName;
                 tc.arguments = normArgs;
@@ -1804,6 +1906,11 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 if (hasTools && !contentText.trimmed().isEmpty()) {
                     selfGuard->appendUserOrAssistantMessage(tr("ИИ-Инженер"), false, contentText);
                 }
+            } else if (ev.kind == QLatin1String("tool_progress")) {
+                const QString msg = ev.payload.value(QStringLiteral("message")).toString().trimmed();
+                if (!msg.isEmpty() && selfGuard->mStatusLabel) {
+                    selfGuard->mStatusLabel->setText(QStringLiteral("⏳ ") + msg);
+                }
             } else if (ev.kind == QLatin1String("tool_executed")) {
                 const QString tName = ev.payload.value(QStringLiteral("tool")).toString();
                 selfGuard->trackPrivacyContext(tName, ev.payload.value(QStringLiteral("args")).toObject(),
@@ -1842,26 +1949,21 @@ void AiChatSessionPane::sendChatCompletionRequest()
                         selfGuard->recordTouchedLocalToolPathsAfterWrite(tName, tArgs, tRes);
                         extractToolVisualsAndFiles(tName, tRes, tVisionImages, selfGuard->sessionMediaDir(),
                                                    logEntry.images, logEntry.files);
+                        const QJsonObject wrappedRes{
+                            {QStringLiteral("ok"), true},
+                            {QStringLiteral("result"), tRes.value(QStringLiteral("result")).isObject()
+                                ? tRes.value(QStringLiteral("result")).toObject()
+                                : tRes}
+                        };
+                        selfGuard->ingestToolResultDeliverables(tName, tArgs, wrappedRes, false,
+                                                                logEntry.images, logEntry.files);
+                        if (!logEntry.images.isEmpty() || !logEntry.files.isEmpty()) {
+                            selfGuard->notifySessionFilesChanged();
+                        }
                     }
                     const int logIdx = selfGuard->mToolLogs.size();
                     selfGuard->mToolLogs.append(logEntry);
                     selfGuard->appendToolLogNote(logIdx);
-                    if (!logEntry.images.isEmpty() || !logEntry.files.isEmpty()) {
-                        const QJsonObject rSub = tRes.value(QStringLiteral("result")).isObject()
-                            ? tRes.value(QStringLiteral("result")).toObject()
-                            : tRes;
-                        const bool skipDiag = isReadOnlyDiagnosticRenderTool(tName) &&
-                                              rSub.value(QStringLiteral("output_path")).toString().trimmed().isEmpty() &&
-                                              rSub.value(QStringLiteral("staged_path")).toString().trimmed().isEmpty();
-                        if (!skipDiag) {
-                            QString srcInPath = tArgs.value(QStringLiteral("file_path")).toString();
-                            if (srcInPath.isEmpty()) {
-                                srcInPath = tArgs.value(QStringLiteral("output_path")).toString();
-                            }
-                            selfGuard->recordTurnFinalVisualsAndFiles(tName, logEntry.images, logEntry.files, srcInPath);
-                            selfGuard->notifySessionFilesChanged();
-                        }
-                    }
                 }
             } else if (ev.kind == QLatin1String("waiting_input")) {
                 selfGuard->clearActiveStreamingUiState();
@@ -1982,6 +2084,10 @@ void AiChatSessionPane::sendChatCompletionRequest()
                 if (ev.kind != QLatin1String("cancelled") &&
                     selfGuard->mLastDeliveryStatus != AiRunDeliveryStatus::PartialResult) {
                     selfGuard->mLastDeliveryStatus = AiRunDeliveryStatus::Error;
+                    const auto prof = selfGuard->currentProfile();
+                    AiRuntimeTelemetry::instance().recordChatError(
+                        prof.displayName.isEmpty() ? prof.id : prof.displayName,
+                        prof.model, ev.kind, errMsg, selfGuard->mCurrentSessionId);
                 }
                 if (selfGuard->mLastDeliveryReason.isEmpty()) {
                     selfGuard->mLastDeliveryReason = errMsg.isEmpty() ? ev.kind : errMsg;
@@ -3636,146 +3742,12 @@ void AiChatSessionPane::finishSingleToolCall(const AiToolCall &tc,
     logEntry.images = extractedImages;
     logEntry.files = extractedFiles;
     if (ok) {
-        QString srcInPath = tc.arguments.value("file_path").toString(
-            tc.arguments.value("input_path").toString()).trimmed();
-        const QString continuedDraft = resObjForLog.value(QStringLiteral("continued_from_draft")).toString().trimmed();
-        if (srcInPath.isEmpty()) srcInPath = continuedDraft;
-
-        QStringList extraKeys;
-        if (!continuedDraft.isEmpty()) extraKeys.append(continuedDraft);
-        const QString rawOutPath = resObjForLog.value(QStringLiteral("output_path")).toString().trimmed();
-        const QString stagedPath = resObjForLog.value(QStringLiteral("staged_file_path")).toString().trimmed();
-        if (!rawOutPath.isEmpty()) extraKeys.append(rawOutPath);
-        if (!stagedPath.isEmpty()) extraKeys.append(stagedPath);
-        int effPlotId = resObjForLog.value(QStringLiteral("plot_id")).toInt(
-            tc.arguments.value(QStringLiteral("plot_id")).toInt(
-                tc.arguments.value(QStringLiteral("plot_id_new")).toInt(0)));
-        if (effPlotId <= 0 && tc.arguments.value(QStringLiteral("drawings")).isArray()) {
-            const QJsonArray drArr = tc.arguments.value(QStringLiteral("drawings")).toArray();
-            if (!drArr.isEmpty() && drArr.first().isObject()) {
-                effPlotId = drArr.first().toObject().value(QStringLiteral("plot_id")).toInt(0);
-            }
-        }
-        if (effPlotId <= 0 && tc.arguments.value(QStringLiteral("plot_ids")).isArray()) {
-            const QJsonArray pidArr = tc.arguments.value(QStringLiteral("plot_ids")).toArray();
-            if (!pidArr.isEmpty()) {
-                effPlotId = pidArr.first().toInt(0);
-            }
-        }
-
-        QString canonicalTargetKey;
-        if (effPlotId > 0) {
-            canonicalTargetKey = QStringLiteral("plot:%1").arg(effPlotId);
-            extraKeys.append(canonicalTargetKey);
-        } else {
-            QString localTarget = resObjForLog.value(QStringLiteral("staged_target_path")).toString().trimmed();
-            if (localTarget.isEmpty() && !mAttachedLocalFolders.isEmpty()) {
-                const bool isEditorTool = planModeFileEditorTools().contains(tc.name) &&
-                                          !isExplicitOutputOnlyTool(tc.name);
-                const QString reqOut = extractRequestedLocalOutputPath(tc.arguments, isEditorTool, mAttachedLocalFolders);
-                if (!reqOut.isEmpty()) {
-                    resolveAttachedLocalOutputPath(reqOut, mAttachedLocalFolders, &localTarget);
-                }
-            }
-            if (!localTarget.isEmpty()) {
-                canonicalTargetKey = QStringLiteral("local:%1").arg(QDir::cleanPath(localTarget).toLower());
-                extraKeys.append(canonicalTargetKey);
-            }
-        }
-
-        if (canonicalTargetKey.isEmpty() && !srcInPath.isEmpty()) {
-            const QString srcClean = QDir::cleanPath(srcInPath).toLower();
-            for (int i = mTurnFinalFiles.size() - 1; i >= 0; --i) {
-                if (QDir::cleanPath(mTurnFinalFiles.at(i).filePath).toLower() == srcClean &&
-                    !mTurnFinalFiles.at(i).targetKey.isEmpty()) {
-                    canonicalTargetKey = mTurnFinalFiles.at(i).targetKey;
-                    extraKeys.append(canonicalTargetKey);
-                    break;
-                }
-            }
-            if (canonicalTargetKey.isEmpty()) {
-                for (int i = mTurnFinalImages.size() - 1; i >= 0; --i) {
-                    if (QDir::cleanPath(mTurnFinalImages.at(i).sourceDwgPath).toLower() == srcClean &&
-                        !mTurnFinalImages.at(i).targetKey.isEmpty()) {
-                        canonicalTargetKey = mTurnFinalImages.at(i).targetKey;
-                        extraKeys.append(canonicalTargetKey);
-                        break;
-                    }
-                }
-            }
-        }
-
-        const bool isCad3dCap3 = (tc.name == QLatin1String("build_cad_3d") &&
-                                  tc.arguments.value(QStringLiteral("mode")).toString().trimmed().compare(QLatin1String("capabilities"), Qt::CaseInsensitive) == 0);
-        if (tc.name == QLatin1String("publish_dwg_album")) {
-            const int albProjId = tc.arguments.value(QStringLiteral("project_id")).toInt(0);
-            const QString albSec = tc.arguments.value(QStringLiteral("section")).toString().trimmed().toLower();
-            const QString albDir = tc.arguments.value(QStringLiteral("input_dir")).toString(
-                tc.arguments.value(QStringLiteral("folder_path")).toString()).trimmed();
-            const QString albumKey = effPlotId > 0
-                ? QStringLiteral("album:plot:%1").arg(effPlotId)
-                : (albProjId > 0
-                       ? QStringLiteral("album:project:%1|%2").arg(albProjId).arg(albSec)
-                       : (!albDir.isEmpty()
-                              ? QStringLiteral("album:dir:%1").arg(QDir::cleanPath(albDir).toLower())
-                              : QStringLiteral("album:default")));
-            extraKeys.append(albumKey);
-            canonicalTargetKey = albumKey;
-        } else if (tc.name == QLatin1String("extract_dwg_boq")) {
-            const int boqProjId = tc.arguments.value(QStringLiteral("project_id")).toInt(0);
-            const QString boqKey = effPlotId > 0
-                ? QStringLiteral("boq:plot:%1").arg(effPlotId)
-                : (boqProjId > 0 ? QStringLiteral("boq:project:%1").arg(boqProjId) : QStringLiteral("boq:default"));
-            extraKeys.append(boqKey);
-            if (canonicalTargetKey.isEmpty()) canonicalTargetKey = boqKey;
-        } else if (planModeHeavyFileGeneratorTools().contains(tc.name) && !isCad3dCap3) {
-            // Re-generating the same brand-new document/drawing (e.g. build_gost_docx called twice with
-            // the same code/sheet/name after Vision self-check) produces a new random UID suffix on disk,
-            // so assign a stable logical generator key to supersede the earlier rough draft cleanly!
-            const QJsonObject gs = tc.arguments.value(QStringLiteral("gost_sheet")).toObject();
-            const QString gCode = tc.arguments.value(QStringLiteral("code")).toString(
-                gs.value(QStringLiteral("code")).toString()).trimmed().toLower();
-            const QString gSheet = tc.arguments.value(QStringLiteral("sheet")).toString(
-                gs.value(QStringLiteral("sheet")).toString()).trimmed().toLower();
-            QString gName = tc.arguments.value(QStringLiteral("name")).toString(
-                tc.arguments.value(QStringLiteral("title")).toString(
-                    tc.arguments.value(QStringLiteral("name_top")).toString(
-                        gs.value(QStringLiteral("name")).toString()))).trimmed().toLower();
-            const QString genKey = (!gCode.isEmpty() || !gSheet.isEmpty() || !gName.isEmpty())
-                ? QStringLiteral("gen:%1|%2|%3|%4").arg(tc.name, gCode, gSheet, gName)
-                : QStringLiteral("gen:%1").arg(tc.name);
-            extraKeys.append(genKey);
-            if (canonicalTargetKey.isEmpty()) {
-                canonicalTargetKey = genKey;
-            }
-        }
-
-        if (!canonicalTargetKey.isEmpty()) {
-            for (auto &im : extractedImages) {
-                if (!im.targetKey.startsWith(QLatin1String("plot:"), Qt::CaseInsensitive)) {
-                    im.targetKey = canonicalTargetKey;
-                }
-            }
-            for (auto &fc : extractedFiles) {
-                if (!fc.targetKey.startsWith(QLatin1String("plot:"), Qt::CaseInsensitive)) {
-                    fc.targetKey = canonicalTargetKey;
-                }
-            }
-        }
-
+        ingestToolResultDeliverables(tc.name, tc.arguments, toolResult, wasStaged,
+                                     extractedImages, extractedFiles);
         if (!wasStaged) {
             recordTouchedLocalToolPathsAfterWrite(tc.name, tc.arguments, toolResult);
         } else if (mExecutionMode == AiExecutionMode::PlanStaging) {
             syncOverlayDraftsToStagedActions();
-        }
-
-        const bool skipDiagnosticRenderForFinal =
-            isReadOnlyDiagnosticRenderTool(tc.name) &&
-            rawOutPath.isEmpty() &&
-            stagedPath.isEmpty();
-
-        if (!skipDiagnosticRenderForFinal) {
-            recordTurnFinalVisualsAndFiles(tc.name, extractedImages, extractedFiles, srcInPath, extraKeys);
         }
         if (!resObjForLog.value(QStringLiteral("no_effective_changes")).toBool(false) &&
             !toolResult.value(QStringLiteral("blocked_by_loop_guard")).toBool(false)) {
@@ -4727,4 +4699,230 @@ QJsonObject AiChatSessionPane::runProjectTeamSession(const QString &userGoal, co
     updateIdleStatusLabel();
     scheduleSessionSave(60);
     return mLastProjectTeamReport;
+}
+
+void AiChatSessionPane::ingestToolResultDeliverables(const QString &toolName,
+                                                     const QJsonObject &toolArguments,
+                                                     const QJsonObject &toolResult,
+                                                     bool wasStaged,
+                                                     QList<AiChatImageItem> &extractedImages,
+                                                     QList<AiChatFileCard> &extractedFiles)
+{
+    Q_UNUSED(wasStaged);
+    const QJsonObject resObjForLog = toolResult.value(QStringLiteral("result")).isObject()
+        ? toolResult.value(QStringLiteral("result")).toObject()
+        : toolResult;
+
+    const QString explicitSlotId = toolArguments.value(QStringLiteral("deliverable_slot_id")).toString(
+        resObjForLog.value(QStringLiteral("deliverable_slot_id")).toString()).trimmed();
+    const QString explicitReplacesFile = toolArguments.value(QStringLiteral("replaces_file")).toString(
+        resObjForLog.value(QStringLiteral("replaces_file")).toString()).trimmed();
+
+    QString srcInPath;
+    for (const char *inKey : {"file_path", "input_path", "source_path", "docx_path",
+                              "xlsx_path", "dwg_path", "pdf_path", "document_path",
+                              "workbook_path", "template_path", "path"}) {
+        const QString cand = toolArguments.value(QLatin1String(inKey)).toString().trimmed();
+        if (!cand.isEmpty()) {
+            srcInPath = cand;
+            break;
+        }
+    }
+    const QString continuedDraft = resObjForLog.value(QStringLiteral("continued_from_draft")).toString(
+        resObjForLog.value(QStringLiteral("source_path")).toString(
+            resObjForLog.value(QStringLiteral("input_path")).toString())).trimmed();
+    if (srcInPath.isEmpty()) srcInPath = continuedDraft;
+
+    // For script-execution tools (Python, AutoCAD script, CAD script, PowerShell), inspect the script text
+    // for references to an active session deliverable so rewrites via scripts stay linked to the same slot!
+    if (srcInPath.isEmpty()) {
+        for (const char *scriptKey : {"code", "script", "python_code", "cad_script", "command"}) {
+            const QString scriptTxt = toolArguments.value(QLatin1String(scriptKey)).toString();
+            if (!scriptTxt.isEmpty()) {
+                const QString refFile = mDeliverables.detectReferencedSlotFile(scriptTxt);
+                if (!refFile.isEmpty()) {
+                    srcInPath = refFile;
+                    break;
+                }
+            }
+        }
+    }
+
+    QStringList extraKeys;
+    if (!continuedDraft.isEmpty()) extraKeys.append(continuedDraft);
+    const QString rawOutPath = resObjForLog.value(QStringLiteral("output_path")).toString().trimmed();
+    const QString stagedPath = resObjForLog.value(QStringLiteral("staged_file_path")).toString().trimmed();
+    if (!rawOutPath.isEmpty()) extraKeys.append(rawOutPath);
+    if (!stagedPath.isEmpty()) extraKeys.append(stagedPath);
+
+    int effPlotId = resObjForLog.value(QStringLiteral("plot_id")).toInt(
+        toolArguments.value(QStringLiteral("plot_id")).toInt(
+            toolArguments.value(QStringLiteral("plot_id_new")).toInt(0)));
+    if (effPlotId <= 0 && toolArguments.value(QStringLiteral("drawings")).isArray()) {
+        const QJsonArray drArr = toolArguments.value(QStringLiteral("drawings")).toArray();
+        if (!drArr.isEmpty() && drArr.first().isObject()) {
+            effPlotId = drArr.first().toObject().value(QStringLiteral("plot_id")).toInt(0);
+        }
+    }
+    if (effPlotId <= 0 && toolArguments.value(QStringLiteral("plot_ids")).isArray()) {
+        const QJsonArray pidArr = toolArguments.value(QStringLiteral("plot_ids")).toArray();
+        if (!pidArr.isEmpty()) {
+            effPlotId = pidArr.first().toInt(0);
+        }
+    }
+
+    QString canonicalTargetKey;
+    if (effPlotId > 0) {
+        canonicalTargetKey = QStringLiteral("plot:%1").arg(effPlotId);
+        extraKeys.append(canonicalTargetKey);
+    } else {
+        QString localTarget = resObjForLog.value(QStringLiteral("staged_target_path")).toString().trimmed();
+        if (localTarget.isEmpty() && !mAttachedLocalFolders.isEmpty()) {
+            const bool isEditorTool = planModeFileEditorTools().contains(toolName) &&
+                                      !isExplicitOutputOnlyTool(toolName);
+            const QString reqOut = extractRequestedLocalOutputPath(toolArguments, isEditorTool, mAttachedLocalFolders);
+            if (!reqOut.isEmpty()) {
+                resolveAttachedLocalOutputPath(reqOut, mAttachedLocalFolders, &localTarget);
+            }
+        }
+        if (!localTarget.isEmpty()) {
+            canonicalTargetKey = QStringLiteral("local:%1").arg(QDir::cleanPath(localTarget).toLower());
+            extraKeys.append(canonicalTargetKey);
+        }
+    }
+
+    QString inheritedSlotId = explicitSlotId;
+    if (canonicalTargetKey.isEmpty() && !srcInPath.isEmpty()) {
+        const QString srcClean = QDir::cleanPath(srcInPath).toLower();
+        for (int i = mTurnFinalFiles.size() - 1; i >= 0; --i) {
+            if (QDir::cleanPath(mTurnFinalFiles.at(i).filePath).toLower() == srcClean) {
+                if (!mTurnFinalFiles.at(i).targetKey.isEmpty()) {
+                    canonicalTargetKey = mTurnFinalFiles.at(i).targetKey;
+                    extraKeys.append(canonicalTargetKey);
+                }
+                if (inheritedSlotId.isEmpty() && !mTurnFinalFiles.at(i).slotId.isEmpty()) {
+                    inheritedSlotId = mTurnFinalFiles.at(i).slotId;
+                }
+                break;
+            }
+        }
+        if (inheritedSlotId.isEmpty()) {
+            inheritedSlotId = mDeliverables.findSlotIdByFilePath(srcInPath);
+        }
+        if (canonicalTargetKey.isEmpty()) {
+            const QString regTk = mDeliverables.findTargetKeyByFilePath(srcInPath);
+            if (!regTk.isEmpty()) {
+                canonicalTargetKey = regTk;
+                extraKeys.append(canonicalTargetKey);
+            }
+        }
+        if (canonicalTargetKey.isEmpty()) {
+            for (int ti = mTranscript.size() - 1; ti >= 0 && canonicalTargetKey.isEmpty(); --ti) {
+                const auto &prevFiles = mTranscript.at(ti).files;
+                for (int fi = prevFiles.size() - 1; fi >= 0; --fi) {
+                    const auto &pfc = prevFiles.at(fi);
+                    if (QDir::cleanPath(pfc.filePath).toLower() == srcClean) {
+                        canonicalTargetKey = !pfc.targetKey.isEmpty() ? pfc.targetKey : srcClean;
+                        extraKeys.append(canonicalTargetKey);
+                        if (inheritedSlotId.isEmpty() && !pfc.slotId.isEmpty()) {
+                            inheritedSlotId = pfc.slotId;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (canonicalTargetKey.isEmpty()) {
+            for (int i = mTurnFinalImages.size() - 1; i >= 0; --i) {
+                if (QDir::cleanPath(mTurnFinalImages.at(i).sourceDwgPath).toLower() == srcClean &&
+                    !mTurnFinalImages.at(i).targetKey.isEmpty()) {
+                    canonicalTargetKey = mTurnFinalImages.at(i).targetKey;
+                    extraKeys.append(canonicalTargetKey);
+                    break;
+                }
+            }
+        }
+    }
+
+    const bool isCad3dCap3 = (toolName == QLatin1String("build_cad_3d") &&
+                              toolArguments.value(QStringLiteral("mode")).toString().trimmed()
+                                  .compare(QLatin1String("capabilities"), Qt::CaseInsensitive) == 0);
+    if (toolName == QLatin1String("publish_dwg_album")) {
+        const int albProjId = toolArguments.value(QStringLiteral("project_id")).toInt(0);
+        const QString albSec = toolArguments.value(QStringLiteral("section")).toString().trimmed().toLower();
+        const QString albDir = toolArguments.value(QStringLiteral("input_dir")).toString(
+            toolArguments.value(QStringLiteral("folder_path")).toString()).trimmed();
+        const QString albumKey = effPlotId > 0
+            ? QStringLiteral("album:plot:%1").arg(effPlotId)
+            : (albProjId > 0
+                   ? QStringLiteral("album:project:%1|%2").arg(albProjId).arg(albSec)
+                   : (!albDir.isEmpty()
+                          ? QStringLiteral("album:dir:%1").arg(QDir::cleanPath(albDir).toLower())
+                          : QStringLiteral("album:default")));
+        extraKeys.append(albumKey);
+        canonicalTargetKey = albumKey;
+    } else if (toolName == QLatin1String("extract_dwg_boq")) {
+        const int boqProjId = toolArguments.value(QStringLiteral("project_id")).toInt(0);
+        const QString boqKey = effPlotId > 0
+            ? QStringLiteral("boq:plot:%1").arg(effPlotId)
+            : (boqProjId > 0 ? QStringLiteral("boq:project:%1").arg(boqProjId) : QStringLiteral("boq:default"));
+        extraKeys.append(boqKey);
+        if (canonicalTargetKey.isEmpty()) canonicalTargetKey = boqKey;
+    } else if (planModeHeavyFileGeneratorTools().contains(toolName) && !isCad3dCap3) {
+        const QJsonObject gs = toolArguments.value(QStringLiteral("gost_sheet")).toObject();
+        const QString gCode = toolArguments.value(QStringLiteral("code")).toString(
+            gs.value(QStringLiteral("code")).toString()).trimmed().toLower();
+        const QString gSheet = toolArguments.value(QStringLiteral("sheet")).toString(
+            gs.value(QStringLiteral("sheet")).toString()).trimmed().toLower();
+        const QString gName = toolArguments.value(QStringLiteral("name")).toString(
+            toolArguments.value(QStringLiteral("title")).toString(
+                toolArguments.value(QStringLiteral("name_top")).toString(
+                    gs.value(QStringLiteral("name")).toString()))).trimmed().toLower();
+        const QString genKey = (!gCode.isEmpty() || !gSheet.isEmpty() || !gName.isEmpty())
+            ? QStringLiteral("gen:%1|%2|%3|%4").arg(toolName, gCode, gSheet, gName)
+            : QStringLiteral("gen:%1").arg(toolName);
+        extraKeys.append(genKey);
+        if (canonicalTargetKey.isEmpty()) {
+            canonicalTargetKey = genKey;
+        }
+    }
+
+    for (auto &fc : extractedFiles) {
+        if (fc.sourceTool.isEmpty()) fc.sourceTool = toolName;
+        if (!inheritedSlotId.isEmpty() && fc.slotId.isEmpty()) {
+            // Only inherit slotId onto same-kind files (e.g. don't put a PDF into a DOCX slotId directly;
+            // AiSessionDeliverables::resolveDerivedTargetKey links companion PDFs via derived_from:doc_1!)
+            const auto *existingSlot = mDeliverables.findSlotById(inheritedSlotId);
+            if (!existingSlot || existingSlot->kind.isEmpty() ||
+                existingSlot->kind.compare(fc.kind, Qt::CaseInsensitive) == 0) {
+                fc.slotId = inheritedSlotId;
+            }
+        }
+        if (!explicitReplacesFile.isEmpty() && fc.replacesFile.isEmpty()) {
+            fc.replacesFile = explicitReplacesFile;
+        }
+        if (!srcInPath.isEmpty() && fc.sourceInputPath.isEmpty() &&
+            QDir::cleanPath(fc.filePath).compare(QDir::cleanPath(srcInPath), Qt::CaseInsensitive) != 0) {
+            fc.sourceInputPath = QDir::cleanPath(srcInPath);
+        }
+        if (!canonicalTargetKey.isEmpty() && !fc.targetKey.startsWith(QLatin1String("plot:"), Qt::CaseInsensitive)) {
+            fc.targetKey = canonicalTargetKey;
+        }
+    }
+    if (!canonicalTargetKey.isEmpty()) {
+        for (auto &im : extractedImages) {
+            if (!im.targetKey.startsWith(QLatin1String("plot:"), Qt::CaseInsensitive)) {
+                im.targetKey = canonicalTargetKey;
+            }
+        }
+    }
+
+    const bool skipDiagnosticRenderForFinal =
+        isReadOnlyDiagnosticRenderTool(toolName) &&
+        rawOutPath.isEmpty() &&
+        stagedPath.isEmpty();
+
+    if (!skipDiagnosticRenderForFinal) {
+        recordTurnFinalVisualsAndFiles(toolName, extractedImages, extractedFiles, srcInPath, extraKeys);
+    }
 }

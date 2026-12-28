@@ -537,8 +537,8 @@ void AiDrawingMarkupDialog::setupUi()
     rightLay->addWidget(mListHeaderLabel);
 
     mAnnList = new QListWidget(rightBox);
-    mAnnList->setMinimumHeight(72);
-    mAnnList->setMaximumHeight(200);
+    mAnnList->setMinimumHeight(56);
+    mAnnList->setMaximumHeight(100);
     mAnnList->setAlternatingRowColors(true);
     connect(mAnnList, &QListWidget::currentRowChanged, this, &AiDrawingMarkupDialog::onAnnotationsListRowChanged);
     rightLay->addWidget(mAnnList);
@@ -546,6 +546,7 @@ void AiDrawingMarkupDialog::setupUi()
     // Selected Annotation Inspector
     mInspectorPanel = new QFrame(rightBox);
     mInspectorPanel->setObjectName(QStringLiteral("aiMarkupInspector"));
+    mInspectorPanel->setMinimumHeight(345);
     auto *inspLay = new QVBoxLayout(mInspectorPanel);
     inspLay->setContentsMargins(7, 6, 7, 6);
     inspLay->setSpacing(4);
@@ -613,14 +614,15 @@ void AiDrawingMarkupDialog::setupUi()
 
     mCommentEdit = new QPlainTextEdit(mInspectorPanel);
     mCommentEdit->setPlaceholderText(tr("Опишите, что сделать в этой области…\nНапример: «Эту лестницу перечертить, сделать ступеньки шире (проступь 300 мм)»\n(Ctrl+Enter — отправить агенту · Esc — вернуться к холсту)"));
-    mCommentEdit->setMinimumHeight(52);
-    mCommentEdit->setMaximumHeight(115);
+    mCommentEdit->setMinimumHeight(82);
+    mCommentEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     mCommentEdit->installEventFilter(this);
     connect(mCommentEdit, &QPlainTextEdit::textChanged, this, &AiDrawingMarkupDialog::onSelectedCommentChanged);
-    inspLay->addWidget(mCommentEdit);
+    inspLay->addWidget(mCommentEdit, 2);
 
     mCadContextLabel = new QLabel(mInspectorPanel);
     mCadContextLabel->setWordWrap(true);
+    mCadContextLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
     mCadContextLabel->setFont(sf);
     inspLay->addWidget(mCadContextLabel);
 
@@ -632,11 +634,11 @@ void AiDrawingMarkupDialog::setupUi()
     inspLay->addWidget(mEntitiesHeaderLabel);
 
     mEntitiesList = new QListWidget(mInspectorPanel);
-    mEntitiesList->setMinimumHeight(52);
+    mEntitiesList->setMinimumHeight(44);
     connect(mEntitiesList, &QListWidget::itemChanged, this, &AiDrawingMarkupDialog::onEntityCheckItemChanged);
     inspLay->addWidget(mEntitiesList, 1);
 
-    rightLay->addWidget(mInspectorPanel, 1);
+    rightLay->addWidget(mInspectorPanel, 3);
 
     // General drawing instruction & submission options
     auto *genLabel = new QLabel(tr("Общее указание по чертежу (необязательно):"), rightBox);
@@ -645,10 +647,11 @@ void AiDrawingMarkupDialog::setupUi()
 
     mGeneralNoteEdit = new QPlainTextEdit(rightBox);
     mGeneralNoteEdit->setPlaceholderText(tr("Например: «После правок обнови штамп и сохрани новой версией»"));
-    mGeneralNoteEdit->setMaximumHeight(46);
+    mGeneralNoteEdit->setMinimumHeight(82);
+    mGeneralNoteEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     mGeneralNoteEdit->installEventFilter(this);
     connect(mGeneralNoteEdit, &QPlainTextEdit::textChanged, this, &AiDrawingMarkupDialog::updateActionButtonsState);
-    rightLay->addWidget(mGeneralNoteEdit);
+    rightLay->addWidget(mGeneralNoteEdit, 0);
 
     mIncludeVisionChk = new QCheckBox(tr("Приложить карту правок + крупные зумы (Vision)"), rightBox);
     mIncludeVisionChk->setChecked(true);

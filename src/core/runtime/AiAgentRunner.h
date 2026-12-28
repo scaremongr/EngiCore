@@ -83,6 +83,9 @@ struct AICORE_EXPORT AiToolInterceptOutcome {
     bool blockedBySandbox = false;
     QJsonObject rewrittenArgs;
     QJsonObject syntheticResult;
+    bool hasOverrideContext = false;
+    AiToolExecutionContext overrideContext;
+    std::function<QJsonObject(const QJsonObject &rawToolResult)> postProcessResult;
 };
 
 /// Result of issuing a state-version-checked command to AiAgentRunner.
@@ -267,6 +270,19 @@ private:
                                   const QStringList &normalizationNotes = QStringList(),
                                   bool blockedBySandbox = false,
                                   const QString &loopWarnHint = QString());
+    void completeToolCallExecution(const AiToolCall &tc,
+                                   const QJsonObject &normArgs,
+                                   QJsonObject rawToolResult,
+                                   qint64 elapsedMs,
+                                   const QString &stepId,
+                                   const QString &beforeSha,
+                                   const QStringList &normNotes,
+                                   bool blockedBySandbox,
+                                   QString loopWarnHint,
+                                   bool ranOnGuiThread,
+                                   bool isHeavyTool);
+    void processNextPendingToolCall();
+    void finalizePendingToolBatch();
     void flushPendingVisionImagesToMessages();
     bool tryAutoActivateGroups(const AiToolCall &tc,
                                AiToolCatalogValidation &catValInOut,
@@ -343,6 +359,11 @@ private:
     int mParallelReadsExecuted = 0;
     int mReplanCount = 0;
     QJsonArray mSpecialistProposalRecords;
+    std::shared_ptr<int> mAliveToken = std::make_shared<int>(1);
+    QList<AiToolCall> mPendingToolCalls;
+    int mPendingToolIndex = 0;
+    QString mPendingToolStepId;
+    bool mAsyncToolInFlight = false;
 };
 
 #endif // AIAGENTRUNNER_H

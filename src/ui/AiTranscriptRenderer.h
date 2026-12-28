@@ -39,6 +39,10 @@ struct AiChatFileCard {
     QString targetKey; // Logical document/plot identity (e.g. "plot:12345" or canonical path) for iterative superseding
     int versionNum = 0;      // 1, 2, 3... when regenerated across turns
     bool superseded = false; // true when a newer version of the same deliverable exists later in the chat
+    QString sourceInputPath; // Canonical path of the input document this file was derived/edited from (cross-turn lineage)
+    QString slotId;          // Authoritative AiSessionDeliverables slot ID ("doc_1", "doc_2", ...)
+    QString sourceTool;      // Tool that produced this revision
+    QString replacesFile;    // Explicit replaces_file hint from tool arguments (if any)
 };
 
 struct AiStagedAction {
