@@ -76,9 +76,14 @@ public:
     static AiPurgeReport purgeExpiredClassifiedSessions(qint64 nowUtcMs = 0);
     static QJsonObject classifiedStorageSummary();
 
-    // --- Dynamic Quick Start / workflow usage tracking ---
+    // --- Dynamic Quick Start / workflow usage & per-user preferences ---
     static void recordWorkflowUsage(const QString &workflowId);
     static void loadWorkflowUsage(QHash<QString, int> &countsOut, QHash<QString, qint64> &lastUsedOut);
+    static void loadWorkflowPreferences(QSet<QString> &pinnedIdsOut,
+                                        QSet<QString> &unpinnedIdsOut,
+                                        QSet<QString> &hiddenIdsOut);
+    static void setWorkflowPinned(const QString &workflowId, bool pinned);
+    static void setWorkflowHidden(const QString &workflowId, bool hidden);
     static QStringList rankQuickStartIds(const QStringList &candidateIds,
                                          const QHash<QString, int> &counts,
                                          const QHash<QString, qint64> &lastUsed,

@@ -6859,4 +6859,307 @@ void tst_AiCore::testLiveDwgBuildNoGuiFreezeAndTelemetry()
     QVERIFY(repDoc.isObject());
     QVERIFY(repDoc.object().value(QStringLiteral("recent_events")).toArray().size() >= 4);
 }
+
+void tst_AiCore::testVisionWiringAndUnifiedScenarios()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+    QStandardPaths::setTestModeEnabled(true);
+    auto restoreTestMode = qScopeGuard([]() { QStandardPaths::setTestModeEnabled(false); });
+
+    // Clean workflow prefs in isolated test org
+    class ScenarioTestHost final : public IAiHostBridge
+    {
+    public:
+        QString org = QStringLiteral("VProjectTestUnifiedScenarios");
+        QString app = QStringLiteral("AiCoreTestUnifiedScenarios");
+        AiHostAppIdentity appIdentity() const override
+        {
+            AiHostAppIdentity id = IAiHostBridge::appIdentity();
+            id.settingsOrg = org;
+            id.settingsApp = app;
+            return id;
+        }
+    };
+    ScenarioTestHost scHost;
+    {
+        QSettings cleanS(scHost.org, scHost.app);
+        cleanS.clear();
+        cleanS.sync();
+    }
+
+    // ── A. Corporate Vision E2E: build_dwg_drawing -> 2nd HTTP request actually contains image_url & honest flag ──
+    {
+        QTcpServer mockServer;
+        QVERIFY(mockServer.listen(QHostAddress::LocalHost, 0));
+        int turnCounter = 0;
+        QList<QByteArray> capturedRequestBodies;
+        QList<QTcpSocket *> sockets;
+        const QString outDwgPath = tmpDir.filePath(QStringLiteral("vision_check.dwg"));
+
+        QObject::connect(&mockServer, &QTcpServer::newConnection, &mockServer, [&]() {
+            while (QTcpSocket *sock = mockServer.nextPendingConnection()) {
+                sockets.append(sock);
+                auto buf = std::make_shared<QByteArray>();
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, &turnCounter, &capturedRequestBodies, outDwgPath]() {
+                    buf->append(sock->readAll());
+                    const int hdrEnd = buf->indexOf("\r\n\r\n");
+                    if (hdrEnd < 0) return;
+                    const QByteArray hdr = buf->left(hdrEnd);
+                    int contentLen = 0;
+                    for (const QByteArray &line : hdr.split('\n')) {
+                        if (line.toLower().startsWith("content-length:")) {
+                            contentLen = line.mid(15).trimmed().toInt();
+                        }
+                    }
+                    if (buf->size() < hdrEnd + 4 + contentLen) return;
+                    capturedRequestBodies.append(buf->mid(hdrEnd + 4, contentLen));
+                    buf->clear();
+
+                    const int reqNum = ++turnCounter;
+                    QByteArray body;
+                    if (reqNum == 1) {
+                        const QJsonObject argsObj{
+                            {QStringLiteral("output_path"), outDwgPath},
+                            {QStringLiteral("cad_script"), QStringLiteral(
+                                "cad.layer('WALL',1,0.5);\n"
+                                "cad.line(0,0,1000,0,{layer:'WALL'});\n"
+                                "cad.line(1000,0,1000,800,{layer:'WALL'});\n"
+                                "cad.line(1000,800,0,800,{layer:'WALL'});\n"
+                                "cad.line(0,800,0,0,{layer:'WALL'});\n"
+                                "cad.text(100,400,'VISION_E2E',30);\n")}
+                        };
+                        const QJsonObject resp{
+                            {QStringLiteral("id"), QStringLiteral("chatcmpl-vis-1")},
+                            {QStringLiteral("object"), QStringLiteral("chat.completion")},
+                            {QStringLiteral("model"), QStringLiteral("corp-vision-model")},
+                            {QStringLiteral("choices"), QJsonArray{
+                                QJsonObject{
+                                    {QStringLiteral("index"), 0},
+                                    {QStringLiteral("finish_reason"), QStringLiteral("tool_calls")},
+                                    {QStringLiteral("message"), QJsonObject{
+                                        {QStringLiteral("role"), QStringLiteral("assistant")},
+                                        {QStringLiteral("content"), QStringLiteral("")},
+                                        {QStringLiteral("tool_calls"), QJsonArray{
+                                            QJsonObject{
+                                                {QStringLiteral("id"), QStringLiteral("call_vis_dwg")},
+                                                {QStringLiteral("type"), QStringLiteral("function")},
+                                                {QStringLiteral("function"), QJsonObject{
+                                                    {QStringLiteral("name"), QStringLiteral("build_dwg_drawing")},
+                                                    {QStringLiteral("arguments"), QString::fromUtf8(QJsonDocument(argsObj).toJson(QJsonDocument::Compact))}
+                                                }}
+                                            }
+                                        }}
+                                    }}
+                                }
+                            }}
+                        };
+                        body = QJsonDocument(resp).toJson(QJsonDocument::Compact);
+                    } else {
+                        const QJsonObject resp{
+                            {QStringLiteral("id"), QStringLiteral("chatcmpl-vis-2")},
+                            {QStringLiteral("object"), QStringLiteral("chat.completion")},
+                            {QStringLiteral("model"), QStringLiteral("corp-vision-model")},
+                            {QStringLiteral("choices"), QJsonArray{
+                                QJsonObject{
+                                    {QStringLiteral("index"), 0},
+                                    {QStringLiteral("finish_reason"), QStringLiteral("stop")},
+                                    {QStringLiteral("message"), QJsonObject{
+                                        {QStringLiteral("role"), QStringLiteral("assistant")},
+                                        {QStringLiteral("content"), QStringLiteral("Визуальная проверка чертежа выполнена.")}
+                                    }}
+                                }
+                            }}
+                        };
+                        body = QJsonDocument(resp).toJson(QJsonDocument::Compact);
+                    }
+                    const QByteArray httpResp =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Content-Length: " + QByteArray::number(body.size()) + "\r\n"
+                        "Connection: close\r\n\r\n" + body;
+                    sock->write(httpResp);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                });
+                QObject::connect(sock, &QTcpSocket::disconnected, sock, [sock, &sockets]() {
+                    sockets.removeAll(sock);
+                    sock->deleteLater();
+                });
+            }
+        });
+
+        AiAgentService svc;
+        AiSettingsData s;
+        s.enableStreaming = false;
+        AiProviderProfile corp;
+        corp.id = QStringLiteral("corp_vision_llm");
+        corp.displayName = QStringLiteral("Корпоративный Vision");
+        corp.provider = AiProviderType::CustomOpenAi;
+        corp.baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(mockServer.serverPort());
+        corp.apiKey = QStringLiteral("sk-corp-vision-test");
+        corp.model = QStringLiteral("corp-vision-model");
+        corp.isCorporate = true;
+        corp.hasCorporateApiKey = true;
+        corp.supportsVision = true;
+        s.profiles = {corp};
+        s.activeProfileIndex = 0;
+
+        AiChatSessionPane pane(&svc, nullptr, s, false, AiExecutionMode::Autonomous);
+        pane.attachLocalFolders({tmpDir.path()});
+        pane.setUseCoreAgentRunner(true);
+        pane.setForceCoreRunnerOnLiveChat(true);
+        pane.resize(900, 680);
+        pane.show();
+        QTest::qWait(30);
+
+        // Verify system prompt explicitly instructs visual inspection when supportsVision == true
+        const QString sysPrompt = pane.effectiveSystemPrompt();
+        QVERIFY2(sysPrompt.contains(QStringLiteral("Визуальная сверка")) || sysPrompt.contains(QStringLiteral("глазами")),
+                 "System prompt MUST instruct Vision models to inspect rendered drawing previews visually");
+
+        pane.submitPromptText(QStringLiteral("Построй чертёж и проверь его глазами"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(pane.isBusy(), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!pane.isBusy(), 45000);
+
+        QVERIFY2(capturedRequestBodies.size() >= 2,
+                 qPrintable(QStringLiteral("Expected >=2 HTTP requests, got %1").arg(capturedRequestBodies.size())));
+        const QByteArray req2Raw = capturedRequestBodies.at(1);
+        QVERIFY2(req2Raw.contains("\"image_url\"") && req2Raw.contains("data:image/jpeg;base64,"),
+                 "2nd HTTP request MUST carry rendered DWG JPEG preview in image_url for corporate Vision provider!");
+        QVERIFY2(req2Raw.contains("vision_images_attached"),
+                 "Tool payload in 2nd request MUST report vision_images_attached (NOT misleading vision_images_stripped)!");
+        QVERIFY2(!req2Raw.contains("vision_images_stripped"),
+                 "Tool payload MUST NOT say vision_images_stripped when images WERE attached to Vision!");
+
+        pane.close();
+        for (QTcpSocket *sock : sockets) {
+            if (sock) sock->abort();
+        }
+        mockServer.close();
+    }
+
+    // ── B. Vision blocked by policy: honest note, zero image_url sent ──
+    {
+        QVERIFY(AiPrivacyShield::scopeAppliesToTier(AiPrivacyScope::AllExternal, AiProviderTrustTier::ForeignCloud));
+        const QString blockedDwg = tmpDir.filePath(QStringLiteral("vision_blocked.dwg"));
+        AiAgentService svc;
+        AiToolCall call;
+        call.id = QStringLiteral("call_blocked_1");
+        call.name = QStringLiteral("build_dwg_drawing");
+        call.arguments = QJsonObject{
+            {QStringLiteral("output_path"), blockedDwg},
+            {QStringLiteral("also_render_preview"), true},
+            {QStringLiteral("cad_script"), QStringLiteral("cad.layer('W',1,0.5); cad.line(0,0,500,0,{layer:'W'}); cad.text(50,50,'BLK',20);")}
+        };
+        AiLlmResponse t1;
+        t1.ok = true;
+        t1.toolCalls = {call};
+        AiLlmResponse t2;
+        t2.ok = true;
+        t2.content = QStringLiteral("Готово без Vision.");
+        auto tr = std::make_shared<AiRecordedLlmTransport>(QList<AiRecordedTurn>{
+            AiRecordedTurn{QStringLiteral("r1"), t1, {}, {}, false, false},
+            AiRecordedTurn{QStringLiteral("r2"), t2, {}, {}, false, false}
+        });
+
+        AiAgentRunnerDeps deps;
+        deps.toolService = &svc;
+        deps.transport = tr;
+        AiAgentRunnerConfig cfg;
+        cfg.toolScope = AiToolScope::All;
+        cfg.profile.id = QStringLiteral("corp_foreign_blocked");
+        cfg.profile.provider = AiProviderType::OpenAI;
+        cfg.profile.baseUrl = QStringLiteral("https://api.openai.com/v1");
+        cfg.profile.model = QStringLiteral("gpt-4o");
+        cfg.profile.isCorporate = true;
+        cfg.profile.supportsVision = true;
+        cfg.attachVisionImages = false; // blocked by DLP/contour policy!
+        cfg.maxSteps = 4;
+
+        AiRunContext rctx = AiRunContext::create(
+            QStringLiteral("interactive_chat"),
+            AiToolExecutionContext::makeInteractiveChat(0, {tmpDir.path()}, false));
+        AiAgentRunner runner(rctx, cfg, deps);
+        QVERIFY(runner.start(0, QStringLiteral("Сделай чертёж")).accepted);
+        const QString req2Json = QString::fromUtf8(QJsonDocument(tr->recordedRequests().at(1).messages).toJson(QJsonDocument::Compact));
+        QVERIFY2(!req2Json.contains(QStringLiteral("image_url")), qPrintable(req2Json.right(500)));
+        QVERIFY2(req2Json.contains(QStringLiteral("vision_images_stripped")), qPrintable(req2Json.right(500)));
+        QVERIFY2(req2Json.contains(QStringLiteral("политикой безопасности")), qPrintable(req2Json.right(500)));
+    }
+
+    // ── C. Unified Scenarios: starter templates can be pinned, edited without duplication, hidden; NO locked submenu! ──
+    {
+        IAiHostBridge *prevHost = AiHostRegistry::host();
+        AiHostRegistry::setHost(&scHost);
+        auto restoreHost = qScopeGuard([prevHost]() { AiHostRegistry::setHost(prevHost); });
+        QFile::remove(QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation))
+                          .filePath(QStringLiteral("ai_prompts_library.json")));
+
+        QList<AiPromptLibraryDialog::BuiltInRef> starters{
+            {QStringLiteral("wf_sa_1"), QStringLiteral("Стартовый А"), QStringLiteral("Общие"), QStringLiteral("Описание А"), QStringLiteral("Промпт А"), false},
+            {QStringLiteral("wf_sa_2"), QStringLiteral("Стартовый Б"), QStringLiteral("Чертежи DWG"), QStringLiteral("Описание Б"), QStringLiteral("Промпт Б"), true}
+        };
+
+        // 1. Pin starter A via dialog WITHOUT creating a duplicate
+        {
+            AiPromptLibraryDialog dlg(starters, false);
+            dlg.resize(900, 600);
+            dlg.show();
+            QTest::qWait(30);
+            QCOMPARE(dlg.visiblePromptCount(), 2);
+            // Select row containing "Стартовый А"
+            int rowA = -1;
+            for (int r = 0; r < dlg.promptTable()->rowCount(); ++r) {
+                if (dlg.promptTable()->item(r, 0)->text().contains(QStringLiteral("Стартовый А"))) rowA = r;
+            }
+            QVERIFY(rowA >= 0);
+            dlg.promptTable()->selectRow(rowA);
+            QTest::qWait(20);
+            auto *chk = dlg.findChild<QCheckBox *>();
+            QVERIFY(chk != nullptr);
+            QVERIFY(chk->isEnabled());
+            chk->setChecked(true);
+            QString err;
+            QVERIFY2(dlg.saveCurrentFromEditorForTest(&err), qPrintable(err));
+            // STILL exactly 2 rows — zero duplicate created!
+            QCOMPARE(dlg.visiblePromptCount(), 2);
+            QSet<QString> pinned, unpinned, hidden;
+            AiSessionStore::loadWorkflowPreferences(pinned, unpinned, hidden);
+            QVERIFY(pinned.contains(QStringLiteral("wf_sa_1")));
+
+            // 2. Edit starter A's prompt text and save -> replaces cleanly (STILL 2 rows, original hidden!)
+            auto *edit = dlg.findChild<QPlainTextEdit *>();
+            QVERIFY(edit != nullptr);
+            QVERIFY(!edit->isReadOnly());
+            edit->setPlainText(QStringLiteral("Изменённый промпт А"));
+            QVERIFY2(dlg.saveCurrentFromEditorForTest(&err), qPrintable(err));
+            QCOMPARE(dlg.visiblePromptCount(), 2);
+            AiSessionStore::loadWorkflowPreferences(pinned, unpinned, hidden);
+            QVERIFY(hidden.contains(QStringLiteral("wf_sa_1")));
+            dlg.close();
+        }
+
+        // 3. Root Scenarios menu has ZERO "Базовые сценарии" submenu and shows pinned items directly at top level!
+        {
+            AiAgentService svc;
+            AiChatSessionPane pane(&svc, nullptr, AiSettingsData{}, false, AiExecutionMode::PlanStaging);
+            QMenu menu;
+            pane.populateWorkflowsMenu(&menu);
+            bool hasCoreSubmenu = false;
+            bool foundEditedA = false;
+            for (QAction *a : menu.actions()) {
+                if (a->menu() && a->text().contains(QStringLiteral("Базовые сценарии"))) {
+                    hasCoreSubmenu = true;
+                }
+                if (a->text().contains(QStringLiteral("Стартовый А"))) {
+                    foundEditedA = true;
+                }
+            }
+            QVERIFY2(!hasCoreSubmenu, "Locked 'Базовые сценарии' submenu MUST be removed in unified Scenarios menu!");
+            QVERIFY2(foundEditedA, "Pinned/edited scenario MUST appear directly in root Scenarios menu (1-click)!");
+            pane.close();
+        }
+    }
+}
 #endif // AICORE_HAS_UI

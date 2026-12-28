@@ -91,6 +91,7 @@ private slots:
     void testUserJourneyStartupPreviewAndTenIterations();
     void testDeliverablesSlotRegistryAndGoldenReplay();
     void testLiveDwgBuildNoGuiFreezeAndTelemetry();
+    void testVisionWiringAndUnifiedScenarios();
     void testDocumentVisualRegressionPdfAndWord();
     void testAiCoreUiWidgetsStandalone();
     void testB07ChangeRegisterUiWorkflowWithoutChat();

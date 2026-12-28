@@ -1854,7 +1854,10 @@ void AiAgentRunner::flushPendingVisionImagesToMessages()
     QJsonArray parts;
     parts.append(QJsonObject{
         {QStringLiteral("type"), QStringLiteral("text")},
-        {QStringLiteral("text"), QStringLiteral("Превью результатов инструментов для визуальной проверки:")}
+        {QStringLiteral("text"), QStringLiteral(
+            "Визуальная сверка результата (Vision): внимательно осмотри приложенные превью глазами до финального ответа. "
+            "Проверь наложения и обрезки текстов/выносок/размеров, читаемость штампа и спецификаций, компоновку и пропорции чертежа/документа. "
+            "Если видны дефекты — НЕ завершай работу по одним только числам score, а выполни точечную правку.")}
     });
     for (const QJsonValue &iv : mTurnPendingVisionImages) {
         QString url;
@@ -1962,17 +1965,22 @@ void AiAgentRunner::finishExecutedToolRecord(const AiToolCall &tc,
 
     QJsonObject leanResult = rec.result;
     int strippedImages = 0;
+    int attachedVisionCount = 0;
+    const bool visionActive = (mConfig.attachVisionImages && mConfig.profile.supportsVision);
     QJsonArray extractedVisionImages;
     if (leanResult.contains(QStringLiteral("_vision_images"))) {
         extractedVisionImages = leanResult.take(QStringLiteral("_vision_images")).toArray();
         strippedImages = extractedVisionImages.size();
         if (strippedImages > 0) {
-            leanResult.insert(QStringLiteral("vision_images_stripped"), strippedImages);
-            if (mConfig.attachVisionImages && mConfig.profile.supportsVision) {
+            if (visionActive) {
                 for (const QJsonValue &iv : extractedVisionImages) {
                     if (mTurnPendingVisionImages.size() >= qMax(1, mConfig.maxVisionImagesPerTurn)) break;
                     mTurnPendingVisionImages.append(iv);
+                    ++attachedVisionCount;
                 }
+                leanResult.insert(QStringLiteral("vision_images_attached"), attachedVisionCount);
+            } else {
+                leanResult.insert(QStringLiteral("vision_images_stripped"), strippedImages);
             }
         }
     }
@@ -1988,7 +1996,8 @@ void AiAgentRunner::finishExecutedToolRecord(const AiToolCall &tc,
         {QStringLiteral("denial_code"), rec.denialCode},
         {QStringLiteral("error"), rec.error},
         {QStringLiteral("normalization_notes"), QJsonArray::fromStringList(normalizationNotes)},
-        {QStringLiteral("duration_ms"), elapsedMs}
+        {QStringLiteral("duration_ms"), elapsedMs},
+        {QStringLiteral("vision_images_attached_to_llm"), attachedVisionCount}
     };
     if (!extractedVisionImages.isEmpty()) {
         toolExecEv.insert(QStringLiteral("vision_images"), extractedVisionImages);
@@ -2002,10 +2011,20 @@ void AiAgentRunner::finishExecutedToolRecord(const AiToolCall &tc,
         QJsonObject resObj = toolPayloadForLlm.value(QStringLiteral("result")).toObject();
         if (resObj.contains(QStringLiteral("_vision_images"))) {
             const int imgCnt = resObj.take(QStringLiteral("_vision_images")).toArray().size();
-            resObj.insert(QStringLiteral("vision_images_stripped"), imgCnt);
-            if (imgCnt > 0 && !(mConfig.attachVisionImages && mConfig.profile.supportsVision)) {
+            if (imgCnt > 0 && visionActive) {
+                const int effAttached = attachedVisionCount > 0 ? attachedVisionCount : qMin(imgCnt, qMax(1, mConfig.maxVisionImagesPerTurn));
+                resObj.insert(QStringLiteral("vision_images_attached"), effAttached);
                 resObj.insert(QStringLiteral("vision_note"),
-                              QStringLiteral("Текущая модель не поддерживает Vision PNG; ориентируйся на текстовые метрики quality_report и JSON-результат."));
+                              QStringLiteral("Превью результата (%1 изобр.) приложено в следующем сообщении для визуальной сверки. Обязательно осмотри изображение глазами: проверь наложения текстов/размеров, обрезки, штамп и компоновку до финального ответа.")
+                                  .arg(effAttached));
+            } else {
+                resObj.insert(QStringLiteral("vision_images_stripped"), imgCnt);
+                if (imgCnt > 0) {
+                    resObj.insert(QStringLiteral("vision_note"),
+                                  !mConfig.profile.supportsVision
+                                      ? QStringLiteral("Текущая модель не поддерживает Vision PNG; ориентируйся на текстовые метрики quality_report и JSON-результат.")
+                                      : QStringLiteral("Превью (%1 изобр.) не передано в Vision: отправка изображений запрещена политикой безопасности контура. Ориентируйся на текстовые метрики quality_report и JSON-результат.").arg(imgCnt));
+                }
             }
         }
         toolPayloadForLlm.insert(QStringLiteral("result"), resObj);

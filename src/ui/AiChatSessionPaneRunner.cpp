@@ -279,45 +279,107 @@ public:
         activeState->toolStartConn = toolStartConn;
         mActiveReq = activeState;
 
-        *finishConn = QObject::connect(
-            mPane->mLlmClient, &AiLlmClient::chatFinished, mPane.data(),
-            [this, activeState, paneGuard, finishConn, deltaConn, reasonConn, toolStartConn, onFinished, usedMask,
-             reqId = req.requestId, profCopy, allowCliSession, outboundCount](const AiLlmResponse &resp) {
-                QObject::disconnect(deltaConn);
-                QObject::disconnect(reasonConn);
-                QObject::disconnect(toolStartConn);
-                QObject::disconnect(*finishConn);
-                if (activeState->completed) {
-                    return;
+        const auto stripImagesFromOutbound = [](QJsonArray &msgs) -> bool {
+            bool changed = false;
+            for (int i = 0; i < msgs.size(); ++i) {
+                QJsonObject msg = msgs.at(i).toObject();
+                if (!msg.value(QStringLiteral("content")).isArray()) continue;
+                const QJsonArray parts = msg.value(QStringLiteral("content")).toArray();
+                QJsonArray kept;
+                bool msgChanged = false;
+                for (const QJsonValue &pv : parts) {
+                    const QJsonObject po = pv.toObject();
+                    if (po.value(QStringLiteral("type")).toString() == QLatin1String("image_url")) {
+                        msgChanged = true;
+                        changed = true;
+                        kept.append(QJsonObject{
+                            {QStringLiteral("type"), QStringLiteral("text")},
+                            {QStringLiteral("text"), QStringLiteral("[Превью скрыто: провайдер/модель отклонил формат изображения]")}
+                        });
+                    } else {
+                        kept.append(pv);
+                    }
                 }
-                activeState->completed = true;
-                if (mActiveReq == activeState) {
-                    mActiveReq.reset();
+                if (msgChanged) {
+                    msg.insert(QStringLiteral("content"), kept);
+                    msgs[i] = msg;
                 }
-                AiLlmResponse effective = resp;
-                if (paneGuard) {
-                    paneGuard->mCoreRunnerOwnsLiveClient = false;
-                    const bool isResumedCliTurn =
-                        allowCliSession && paneGuard->mCliPendingStateful &&
-                        paneGuard->mCliPendingResume && !resp.cliUsedResumeFallback;
-                    effective.usage = paneGuard->recordTurnUsageAndSecurityAudit(
-                        profCopy, resp, isResumedCliTurn, qMax(paneGuard->mMessages.size(), outboundCount));
+            }
+            return changed;
+        };
 
-                    // QUOTA01: commit or invalidate stateful CLI session mirror
-                    if (allowCliSession && paneGuard->mCliPendingStateful) {
-                        paneGuard->commitCliStatefulResume(resp, outboundCount + 1);
+        auto visionRetried = std::make_shared<bool>(false);
+        auto outboundCopy = std::make_shared<QJsonArray>(outboundMsgs);
+        auto dispatchAttempt = std::make_shared<std::function<void(const QJsonArray &)>>();
+        *dispatchAttempt = [this, activeState, paneGuard, finishConn, deltaConn, reasonConn, toolStartConn, onFinished,
+                            usedMask, req, profCopy, allowCliSession, opts, outboundCount, visionRetried,
+                            outboundCopy, stripImagesFromOutbound, dispatchAttempt](const QJsonArray &msgsToSend) {
+            if (*finishConn) {
+                QObject::disconnect(*finishConn);
+            }
+            *finishConn = QObject::connect(
+                mPane->mLlmClient, &AiLlmClient::chatFinished, mPane.data(),
+                [this, activeState, paneGuard, finishConn, deltaConn, reasonConn, toolStartConn, onFinished, usedMask,
+                 req, profCopy, allowCliSession, opts, outboundCount, visionRetried, outboundCopy,
+                 stripImagesFromOutbound, dispatchAttempt](const AiLlmResponse &resp) {
+                    if (!resp.ok && !*visionRetried && paneGuard && !activeState->completed) {
+                        const QString errLow = resp.error.toLower();
+                        const bool likelyVisionReject =
+                            errLow.contains(QLatin1String("image_url")) ||
+                            errLow.contains(QLatin1String("vision")) ||
+                            errLow.contains(QLatin1String("multimodal")) ||
+                            errLow.contains(QLatin1String("does not support image")) ||
+                            errLow.contains(QLatin1String("unsupported image")) ||
+                            errLow.contains(QLatin1String("invalid image"));
+                        QJsonArray retryMsgs = *outboundCopy;
+                        if (likelyVisionReject && stripImagesFromOutbound(retryMsgs)) {
+                            *visionRetried = true;
+                            *outboundCopy = retryMsgs;
+                            paneGuard->appendSystemNote(
+                                QObject::tr("📷 Провайдер «%1» отклонил вложенные изображения Vision (%2) — повторяю запрос без картинок.")
+                                    .arg(profCopy.displayName.toHtmlEscaped(),
+                                         resp.error.left(120).toHtmlEscaped()));
+                            (*dispatchAttempt)(retryMsgs);
+                            return;
+                        }
                     }
 
-                    effective = paneGuard->unmaskResponseIfNeeded(effective, usedMask);
-                }
-                const QString rid = QStringLiteral("live_") + (reqId.isEmpty()
-                    ? QUuid::createUuid().toString(QUuid::Id128).left(12)
-                    : reqId);
-                if (onFinished) onFinished(rid, effective);
-            });
-        activeState->finishConn = *finishConn;
+                    QObject::disconnect(deltaConn);
+                    QObject::disconnect(reasonConn);
+                    QObject::disconnect(toolStartConn);
+                    QObject::disconnect(*finishConn);
+                    if (activeState->completed) {
+                        return;
+                    }
+                    activeState->completed = true;
+                    if (mActiveReq == activeState) {
+                        mActiveReq.reset();
+                    }
+                    AiLlmResponse effective = resp;
+                    if (paneGuard) {
+                        paneGuard->mCoreRunnerOwnsLiveClient = false;
+                        const bool isResumedCliTurn =
+                            allowCliSession && paneGuard->mCliPendingStateful &&
+                            paneGuard->mCliPendingResume && !resp.cliUsedResumeFallback;
+                        effective.usage = paneGuard->recordTurnUsageAndSecurityAudit(
+                            profCopy, resp, isResumedCliTurn, qMax(paneGuard->mMessages.size(), outboundCount));
 
-        mPane->mLlmClient->sendChat(req.profile, outboundMsgs, req.tools, opts);
+                        // QUOTA01: commit or invalidate stateful CLI session mirror
+                        if (allowCliSession && paneGuard->mCliPendingStateful) {
+                            paneGuard->commitCliStatefulResume(resp, outboundCount + 1);
+                        }
+
+                        effective = paneGuard->unmaskResponseIfNeeded(effective, usedMask);
+                    }
+                    const QString rid = QStringLiteral("live_") + (req.requestId.isEmpty()
+                        ? QUuid::createUuid().toString(QUuid::Id128).left(12)
+                        : req.requestId);
+                    if (onFinished) onFinished(rid, effective);
+                });
+            activeState->finishConn = *finishConn;
+            mPane->mLlmClient->sendChat(req.profile, msgsToSend, req.tools, opts);
+        };
+        (*dispatchAttempt)(outboundMsgs);
     }
 
     void cancel() override
@@ -1524,8 +1586,13 @@ void AiChatSessionPane::sendChatCompletionRequest()
             mCurrentSessionProjectId > 0 ? QString::number(mCurrentSessionProjectId) : QString(),
             QString());
 
+        const AiPrivacyConfig effVisPrivacy = AiPrivacyShield::effectiveConfig(mPrivacyConfig);
+        const AiProviderTrustTier visTier = AiPrivacyShield::classifyProviderTier(profile);
+        const bool visionBlockedByPolicy = AiPrivacyShield::scopeAppliesToTier(effVisPrivacy.blockVisionScope, visTier);
+
         AiAgentRunnerConfig rCfg;
         rCfg.profile = profile;
+        rCfg.attachVisionImages = profile.supportsVision && !visionBlockedByPolicy;
         rCfg.systemPrompt = effectiveSystemPrompt();
         rCfg.toolScope = mToolScope;
         rCfg.compactTools = mEconomyMode;
@@ -1964,6 +2031,22 @@ void AiChatSessionPane::sendChatCompletionRequest()
                     const int logIdx = selfGuard->mToolLogs.size();
                     selfGuard->mToolLogs.append(logEntry);
                     selfGuard->appendToolLogNote(logIdx);
+
+                    const int visAttachedToLlm = ev.payload.value(QStringLiteral("vision_images_attached_to_llm")).toInt(0);
+                    if (visAttachedToLlm > 0) {
+                        selfGuard->appendSystemNote(
+                            tr("📷 Передано в Vision для визуальной сверки: %1 изобр.").arg(visAttachedToLlm));
+                    } else if (!tVisionImages.isEmpty()) {
+                        const AiProviderProfile curProf = selfGuard->currentProfile();
+                        const AiPrivacyConfig curEffPriv = AiPrivacyShield::effectiveConfig(selfGuard->mPrivacyConfig);
+                        const bool curVisBlocked = AiPrivacyShield::scopeAppliesToTier(
+                            curEffPriv.blockVisionScope, AiPrivacyShield::classifyProviderTier(curProf));
+                        if (curProf.supportsVision && curVisBlocked) {
+                            selfGuard->appendSystemNote(
+                                tr("🛡️ Превью (%1 изобр.) не переданы в Vision: запрещено политикой контура.")
+                                    .arg(tVisionImages.size()));
+                        }
+                    }
                 }
             } else if (ev.kind == QLatin1String("waiting_input")) {
                 selfGuard->clearActiveStreamingUiState();

@@ -30,6 +30,7 @@ public:
         QString category;
         QString description;
         QString promptText;
+        bool defaultPinned = false;
     };
 
     explicit AiPromptLibraryDialog(const QList<BuiltInRef> &builtIns = {},
@@ -72,6 +73,9 @@ private:
 
     struct DisplayEntry {
         bool isBuiltIn = false;
+        QString starterId;
+        bool effectivePinned = false;
+        int usageCount = 0;
         AiSharedPromptItem item;
     };
 
@@ -80,6 +84,9 @@ private:
     bool mIsCreatingNew = false;
     bool mSyncingEditor = false;
     qint64 mEditingPromptId = 0;
+    bool mEditingItemCanEdit = true;
+    QString mEditingStarterId;
+    BuiltInRef mEditingStarterRef;
 
     QList<BuiltInRef> mBuiltIns;
     QList<AiSharedPromptItem> mStoredItems;
