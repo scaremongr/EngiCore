@@ -493,7 +493,7 @@ if(AICORE_BUILD_UI AND AICORE_BUILD_APP)
     if(MSVC)
         target_compile_options(AiEngineer PRIVATE /Zc:__cplusplus /MP /utf-8)
         # Same policy as AiCore/AiCoreUi: the app must start without the optional Qt6Pdf.dll.
-        target_link_libraries(AiEngineer PRIVATE delayimp)
+        target_link_libraries(AiEngineer PRIVATE delayimp advapi32)
         target_link_options(AiEngineer PRIVATE
             $<$<CONFIG:Debug>:/DELAYLOAD:Qt6Pdfd.dll>
             $<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:Qt6Pdf.dll>
