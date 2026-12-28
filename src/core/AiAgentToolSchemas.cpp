@@ -2234,7 +2234,7 @@ QJsonArray AiAgentService::coreToolDefinitions()
             {"output_path", propString("Optional output path (.xlsx or .json inferred from extension).")}
         }));
 
-    // S2-03: Orthogonal canonical tool showcase (<=50 visible tools in openAiToolDefinitions / MCP tools/list)
+    // S2-03: Orthogonal canonical tool showcase (<=51 visible tools in openAiToolDefinitions / MCP tools/list)
     // while keeping 100% backward compatibility in toolDefinitions(), AiToolAccessPolicy, and executeTool().
     static const QHash<QString, QString> kHiddenAliasOf = {
         {QStringLiteral("enable_tool_group"),                  QStringLiteral("request_tool_group")},
