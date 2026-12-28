@@ -517,14 +517,17 @@ namespace AiDwgCore.Builder
             void EmitCleanText(string txt, double h, List<XY> candidates, AttachmentPointType align = AttachmentPointType.MiddleLeft)
             {
                 if (string.IsNullOrWhiteSpace(txt)) return;
-                double wEst = Math.Max(h * 1.2, txt.Length * h * 0.68);
+                string[] lines = txt.Split('\n');
+                double lineStep = h * 1.45;
+                double blockH = h + (lines.Length - 1) * lineStep;
+                double wEst = Math.Max(h * 1.2, lines.Max(l => l.Length) * h * 0.68);
                 XY bestPt = candidates[0];
-                Box2D bestBox = MakeTextAabb(bestPt, wEst, h, align);
+                Box2D bestBox = MakeTextAabb(bestPt, wEst, blockH, align);
                 bool foundFree = false;
 
                 foreach (var cand in candidates)
                 {
-                    var box = MakeTextAabb(cand, wEst, h, align);
+                    var box = MakeTextAabb(cand, wEst, blockH, align);
                     if (IsBoxFree(box))
                     {
                         bestPt = cand;
@@ -533,9 +536,9 @@ namespace AiDwgCore.Builder
                         break;
                     }
                 }
-                if (!foundFree)
+                // Search small spiral offsets around the first candidate: clear of wires first, then clear of texts & symbols only
+                for (int pass = 0; pass < 2 && !foundFree; pass++)
                 {
-                    // Search small spiral offsets around first candidate until strictly collision-free with texts & symbols
                     double stepY = h * 1.45;
                     for (int ring = 1; ring <= 8 && !foundFree; ring++)
                     {
@@ -549,10 +552,10 @@ namespace AiDwgCore.Builder
                         foreach (var d in dirs)
                         {
                             var pt = new XY(candidates[0].X + d.X, candidates[0].Y + d.Y);
-                            var box = MakeTextAabb(pt, wEst, h, align);
+                            var box = MakeTextAabb(pt, wEst, blockH, align);
                             bool textOrSym = placedTextBoxes.Any(b => BoxesOverlap(box, b)) ||
                                              occupiedTextAndSymbolBoxes.Any(b => BoxesOverlap(box, b));
-                            if (!textOrSym)
+                            if (pass == 0 ? IsBoxFree(box) : !textOrSym)
                             {
                                 bestPt = pt;
                                 bestBox = box;
@@ -564,32 +567,23 @@ namespace AiDwgCore.Builder
                 }
 
                 placedTextBoxes.Add(bestBox);
-                var te = new TextEntity
+                for (int li = 0; li < lines.Length; li++)
                 {
-                    Value = txt,
-                    InsertPoint = new XYZ(bestPt.X, bestPt.Y, 0),
-                    AlignmentPoint = new XYZ(bestPt.X, bestPt.Y, 0),
-                    Height = h,
-                    WidthFactor = 0.80,
-                    Style = textStyle,
-                    Layer = lyrText
-                };
-                if (align == AttachmentPointType.MiddleCenter)
-                {
-                    te.HorizontalAlignment = TextHorizontalAlignment.Center;
-                    te.VerticalAlignment = TextVerticalAlignmentType.Middle;
+                    double y = bestPt.Y + ((lines.Length - 1) * 0.5 - li) * lineStep;
+                    Emit(new TextEntity
+                    {
+                        Value = lines[li],
+                        InsertPoint = new XYZ(bestPt.X, y, 0),
+                        AlignmentPoint = new XYZ(bestPt.X, y, 0),
+                        Height = h,
+                        WidthFactor = 0.80,
+                        Style = textStyle,
+                        Layer = lyrText,
+                        HorizontalAlignment = align == AttachmentPointType.MiddleCenter ? TextHorizontalAlignment.Center
+                            : align == AttachmentPointType.MiddleRight ? TextHorizontalAlignment.Right : TextHorizontalAlignment.Left,
+                        VerticalAlignment = TextVerticalAlignmentType.Middle
+                    });
                 }
-                else if (align == AttachmentPointType.MiddleRight)
-                {
-                    te.HorizontalAlignment = TextHorizontalAlignment.Right;
-                    te.VerticalAlignment = TextVerticalAlignmentType.Middle;
-                }
-                else
-                {
-                    te.HorizontalAlignment = TextHorizontalAlignment.Left;
-                    te.VerticalAlignment = TextVerticalAlignmentType.Middle;
-                }
-                Emit(te);
             }
 
             foreach (var n in nodes)
@@ -607,6 +601,7 @@ namespace AiDwgCore.Builder
                     var cands = new List<XY>
                     {
                         new XY(n.SymbolBox.MinX, n.SymbolBox.MaxY + tagH * 1.4),
+                        new XY(n.Center.X - combined.Length * tagH * 0.68 - 1.2 * scale, n.SymbolBox.MaxY + tagH * 1.4), // left of the incoming line
                         new XY(n.SymbolBox.MaxX + 2.5 * scale, n.Center.Y)
                     };
                     EmitCleanText(combined, tagH, cands, AttachmentPointType.MiddleLeft);
@@ -690,24 +685,30 @@ namespace AiDwgCore.Builder
                     double len = Dist(c.Points[k], c.Points[k + 1]);
                     if (len > bestLen) { bestLen = len; bestSeg = k; }
                 }
-                if (bestLen < 6.0 * scale) continue;
                 XY a = c.Points[bestSeg], b = c.Points[bestSeg + 1];
-                XY mid = new XY(0.5 * (a.X + b.X), 0.5 * (a.Y + b.Y));
                 bool horiz = Math.Abs(a.Y - b.Y) < 1e-4;
                 double ch = 1.9 * scale;
-                string shortLbl = c.Label.Length > 26 ? c.Label.Substring(0, 26) : c.Label;
-                var cands = horiz
-                    ? new List<XY>
-                    {
-                        new XY(mid.X, mid.Y + ch * 1.25),
-                        new XY(mid.X, mid.Y - ch * 1.25)
-                    }
-                    : new List<XY>
-                    {
-                        new XY(mid.X + ch * 1.15, mid.Y),
-                        new XY(mid.X - ch * 1.15, mid.Y)
-                    };
-                EmitCleanText(shortLbl, ch, cands, horiz ? AttachmentPointType.MiddleCenter : AttachmentPointType.MiddleLeft);
+
+                // The whole label, wrapped at spaces: beside a vertical wire in short lines, above a horizontal one as long as the wire
+                int maxChars = horiz ? Math.Max(12, (int)(bestLen / (ch * 0.68))) : 12;
+                var wrapped = new List<string>();
+                foreach (string word in c.Label.Split(new[] { ' ', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    int last = wrapped.Count - 1;
+                    if (last >= 0 && wrapped[last].Length + 1 + word.Length <= maxChars) wrapped[last] += " " + word;
+                    else wrapped.Add(word);
+                }
+                double halfW = wrapped.Max(l => l.Length) * ch * 0.34;
+                double offY = 0.65 * ch * (1.0 + (wrapped.Count - 1) * 1.45) + 0.8 * scale;
+                var cands = new List<XY>();
+                foreach (double f in new[] { 0.5, 0.35, 0.65, 0.2, 0.8 })
+                {
+                    double x = a.X + f * (b.X - a.X), y = a.Y + f * (b.Y - a.Y);
+                    double dx = horiz ? 0.0 : halfW + 1.0 * scale, dy = horiz ? offY : 0.0;
+                    cands.Add(new XY(x + dx, y + dy));
+                    cands.Add(new XY(x - dx, y - dy));
+                }
+                EmitCleanText(string.Join("\n", wrapped), ch, cands, AttachmentPointType.MiddleCenter);
                 labelsPlaced++;
             }
 
