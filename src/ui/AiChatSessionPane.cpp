@@ -1076,6 +1076,8 @@ void AiChatSessionPane::setupUi()
 
     // Chat transcript
     mChatView = new QTextBrowser(container);
+    mChatView->setObjectName(QStringLiteral("aiChatTranscript"));
+    mChatView->setAccessibleName(tr("История диалога"));
     mChatView->setFrameShape(QFrame::NoFrame);
     mChatView->setOpenExternalLinks(false);
     mChatView->setOpenLinks(false);
@@ -1383,6 +1385,8 @@ void AiChatSessionPane::setupUi()
         [this]() { onSendClicked(); },
         [this](const QStringList &paths) { attachLocalPaths(paths); },
         mComposerCard);
+    mInputEdit->setObjectName(QStringLiteral("aiComposerInput"));
+    mInputEdit->setAccessibleName(tr("Поле ввода сообщения"));
     mInputEdit->setFrameShape(QFrame::NoFrame);
     mInputEdit->setPlaceholderText(tr("Опишите задачу, вставьте скриншот (Ctrl+V) или перетащите файл/папку (Enter — отправить, Shift+Enter — новая строка)..."));
     mInputEdit->setMinimumHeight(52);
@@ -1417,6 +1421,8 @@ void AiChatSessionPane::setupUi()
     auto *profCb = new AiCleanComboBox(false, mComposerCard);
     profCb->setCompactMetrics(8.5, 7, 18, 5.0);
     mProfileCombo = profCb;
+    mProfileCombo->setObjectName(QStringLiteral("aiProfileCombo"));
+    mProfileCombo->setAccessibleName(tr("Профиль модели ИИ"));
     mProfileCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     mProfileCombo->setFixedHeight(kComposerBarH);
     refreshProfileComboLabels();
@@ -1427,6 +1433,8 @@ void AiChatSessionPane::setupUi()
     auto *modeCb = new AiCleanComboBox(true, mComposerCard);
     modeCb->setCompactMetrics(8.5, 7, 17, 5.0);
     mModeCombo = modeCb;
+    mModeCombo->setObjectName(QStringLiteral("aiModeCombo"));
+    mModeCombo->setAccessibleName(tr("Режим выполнения"));
     mModeCombo->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     mModeCombo->setFixedHeight(kComposerBarH);
     mModeCombo->addItem(tr("📝 План"));
@@ -1480,6 +1488,8 @@ void AiChatSessionPane::setupUi()
     auto *scopeCb = new AiCleanComboBox(true, mModeBar);
     scopeCb->setCompactMetrics(8.0, 6, 15, 4.0);
     mScopeCombo = scopeCb;
+    mScopeCombo->setObjectName(QStringLiteral("aiScopeCombo"));
+    mScopeCombo->setAccessibleName(tr("Область инструментов"));
     mScopeCombo->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     mScopeCombo->setFixedHeight(kFooterPillH);
     mScopeCombo->addItem(tr("🤖 Авто"), static_cast<int>(AiToolScope::Auto));
@@ -1506,6 +1516,8 @@ void AiChatSessionPane::setupUi()
     auto *reasCb = new AiCleanComboBox(true, mModeBar);
     reasCb->setCompactMetrics(8.0, 6, 15, 4.0);
     mReasoningCombo = reasCb;
+    mReasoningCombo->setObjectName(QStringLiteral("aiReasoningCombo"));
+    mReasoningCombo->setAccessibleName(tr("Уровень рассуждений"));
     mReasoningCombo->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     mReasoningCombo->setFixedHeight(kFooterPillH);
     mReasoningCombo->addItem(tr("🧠 Авто"), static_cast<int>(AiReasoningEffort::Auto));
@@ -2183,7 +2195,7 @@ QList<BuiltInWorkflowDef> builtInWorkflowCatalog()
             {QStringLiteral("wf_sa_1"),
              QObject::tr("1. Ревью документа Word / PDF (ГОСТ / СП)"),
              QObject::tr("📝 Проверить документ Word / PDF"),
-             QObject::tr("Структура, нормы ГОСТ/СП, противоречия и таблица замечаний"),
+             QObject::tr("Структура, ГОСТ/СП, противоречия и замечания"),
              QObject::tr("Проведи подробное инженерное ревью прикреплённых документов (или уточни, какой файл проверить). "
                          "Проверь структуру, полноту разделов, числовые и логические противоречия, актуальность ГОСТ/СП и опечатки. "
                          "Выдай таблицу замечаний и предложи правки."),
@@ -2199,7 +2211,7 @@ QList<BuiltInWorkflowDef> builtInWorkflowCatalog()
             {QStringLiteral("wf_sa_3"),
              QObject::tr("3. Аудит формул и ВОР в Excel"),
              QObject::tr("📊 Аудит формул и ВОР Excel"),
-             QObject::tr("Ошибки #REF!/#DIV/0!, ручные итоги вместо SUM и сверка сумм"),
+             QObject::tr("Ошибки #REF!/#DIV/0!, ручные итоги и сверка сумм"),
              QObject::tr("Проверь прикреплённую таблицу Excel через inspect_excel_structure и audit_excel_formulas: "
                          "найди ошибки формул, вбитые вручную итоги, сдвиги диапазонов и арифметические расхождения."),
              4, false},
@@ -2721,16 +2733,16 @@ void AiChatSessionPane::appendWelcomeQuickStartCards()
             ? QStringLiteral(" <span style=\"color:%1; font-weight:normal; font-size:8pt;\">· %2×</span>").arg(subFg).arg(cnt)
             : QString();
         cardCells.append(QStringLiteral(
-            "<td width=\"50%%\" style=\"background:%1; border:1px solid %2; padding:7px 9px;\">"
+            "<td width=\"49%%\" style=\"background:%1; border:1px solid %2; padding:6px 10px 7px 10px;\">"
             "<a href=\"vproject-ai://quick-prompt/%3\" style=\"text-decoration:none; color:%4; font-weight:600;\">%5</a>%6"
-            "<div style=\"color:%7; font-size:8.5pt; margin-top:2px;\">%8</div>"
+            "<div style=\"color:%7; font-size:8.2pt; margin-top:2px; margin-right:2px;\">%8</div>"
             "</td>")
             .arg(cardBg, cardBd)
             .arg(mDisplayedQuickCards.size() - 1)
             .arg(titleFg, it->title.toHtmlEscaped(), freqBadge, subFg, it->subtitle.toHtmlEscaped()));
     }
     while (cardCells.size() < 6) {
-        cardCells.append(QStringLiteral("<td width=\"50%%\"></td>"));
+        cardCells.append(QStringLiteral("<td width=\"49%%\"></td>"));
     }
 
     const QString heading = hasPersonalStats
@@ -2738,9 +2750,9 @@ void AiChatSessionPane::appendWelcomeQuickStartCards()
         : tr("<b>Быстрый старт</b> (нажмите на карточку — запрос подставится в поле ввода; карточки подстраиваются под ваши частые команды):");
 
     const QString welcomeCards = QStringLiteral(
-        "<div style=\"margin:6px 0 4px 0;\">"
+        "<div style=\"margin:6px 4px 4px 2px;\">"
         "<div style=\"color:%1; font-size:8.5pt; margin-bottom:4px;\">%2</div>"
-        "<table width=\"100%%\" cellspacing=\"5\" cellpadding=\"0\" style=\"border-collapse:separate;\">"
+        "<table width=\"98%%\" cellspacing=\"6\" cellpadding=\"0\" style=\"border-collapse:separate;\">"
         "<tr>%3%4</tr>"
         "<tr>%5%6</tr>"
         "<tr>%7%8</tr>"

@@ -30,6 +30,7 @@
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QElapsedTimer>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -86,7 +87,9 @@ AiStandaloneMainWindow::AiStandaloneMainWindow(QWidget *parent)
             this, &AiStandaloneMainWindow::updateStatusBarIndicators);
     mStatusRefreshTimer->start();
 
-    updateStatusBarIndicators();
+    // Defer disk/registry status probes (DWG core, Project Twin, Audit summary)
+    // to the first event loop turn so the main window paints faster.
+    QTimer::singleShot(0, this, &AiStandaloneMainWindow::updateStatusBarIndicators);
     if (!AiPrivacyShield::isLocalPilotProfile()) {
         mScheduler->start();
     } else {
@@ -600,22 +603,27 @@ void AiStandaloneMainWindow::setupStatusBar()
     connect(mTwinStatusBtn, &QPushButton::clicked, this, &AiStandaloneMainWindow::onCheckProjectTwinSyncClicked);
 
     mToolsStatusBtn = makePill(tr("Открыть инженерное руководство AiCore и список инструментов"));
+    mToolsStatusBtn->setObjectName(QStringLiteral("aiToolsStatusBtn"));
     connect(mToolsStatusBtn, &QPushButton::clicked, this, [this]() {
         if (mChatDock) mChatDock->openDomainGuide();
     });
 
     mSecurityStatusBtn = makePill(tr("Открыть Центр аудита безопасности и отчёт ИБ"));
+    mSecurityStatusBtn->setObjectName(QStringLiteral("aiSecurityStatusBtn"));
     connect(mSecurityStatusBtn, &QPushButton::clicked, this, [this]() {
         openSecurityAuditTool();
     });
 
     mDwgStatusBtn = makePill(tr("Нажмите для диагностики CAD/DWG-ядра (AiDwgCore и AutoCAD)"));
+    mDwgStatusBtn->setObjectName(QStringLiteral("aiDwgStatusBtn"));
     connect(mDwgStatusBtn, &QPushButton::clicked, this, &AiStandaloneMainWindow::onShowDwgCapabilities);
 
     mMcpStatusBtn = makePill(tr("Нажмите, чтобы скопировать путь локального MCP Named Pipe"));
+    mMcpStatusBtn->setObjectName(QStringLiteral("aiMcpStatusBtn"));
     connect(mMcpStatusBtn, &QPushButton::clicked, this, &AiStandaloneMainWindow::onCopyMcpPipeInfo);
 
     mSchedStatusBtn = makePill(tr("Открыть менеджер расписаний (Cron)"));
+    mSchedStatusBtn->setObjectName(QStringLiteral("aiSchedStatusBtn"));
     mSchedStatusBtn->setVisible(false);
     connect(mSchedStatusBtn, &QPushButton::clicked, this, [this]() {
         if (mChatDock) mChatDock->openSchedulesManagerDialog();

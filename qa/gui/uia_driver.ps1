@@ -6,7 +6,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('inspect', 'probe-latency', 'click-and-verify', 'launch-and-inspect')]
+    [ValidateSet('inspect', 'probe-latency', 'click-and-verify', 'launch-and-inspect', 'send-chat')]
     [string]$Action,
 
     [int]$TargetPid = 0,
@@ -38,7 +38,11 @@ param(
     [string]$NameContains = '',
     [string]$VerifyAutomationId = '',
     [string]$VerifyAutomationIdSuffix = '',
-    [string]$ExpectedTextContains = ''
+    [string]$ExpectedTextContains = '',
+
+    # send-chat parameters
+    [string]$InputText = '',
+    [int]$WaitReplyMs = 12000
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,6 +67,15 @@ public static class W7Win32Native {
 
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
     public static extern bool PostMessage(IntPtr hWnd, uint Msg, UIntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT {
@@ -245,6 +258,13 @@ function Get-ElementTextValue {
         $vp = $null
         if ($El.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
             $val = [string]$vp.Current.Value
+        }
+    } catch { }
+    if ($val) { return $val }
+    try {
+        $tp = $null
+        if ($El.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
+            $val = [string]$tp.DocumentRange.GetText(-1)
         }
     } catch { }
     if ($val) { return $val }
@@ -462,11 +482,13 @@ function Find-ChildElement {
         for ($i = 0; $i -lt $all.Count; $i++) {
             $el = $all.Item($i)
             try {
+                $aidStr = [string]$el.Current.AutomationId
+                $nmStr = [string]$el.Current.Name
                 $idMatch = (-not $AutoIdSuffix) -or (
-                    [string]$el.Current.AutomationId -eq $AutoIdSuffix -or
-                    [string]$el.Current.AutomationId.EndsWith($dotSuffix)
+                    ($aidStr -eq $AutoIdSuffix) -or
+                    $aidStr.EndsWith($dotSuffix)
                 )
-                $nameMatch = (-not $SubName) -or ([string]$el.Current.Name.Contains($SubName))
+                $nameMatch = (-not $SubName) -or $nmStr.Contains($SubName)
                 if ($idMatch -and $nameMatch) { return $el }
             } catch {
                 # Skip transient element
@@ -909,6 +931,132 @@ switch ($Action) {
             verified = $verified
             before_screenshot = $beforeShot
             after_screenshot = $afterShot
+        }) -ExitCode $(if ($verified) { 0 } else { 1 })
+    }
+
+    'send-chat' {
+        $inputEl = Find-ChildElement -Root $window -AutoId $AutomationId -AutoIdSuffix $AutomationIdSuffix -Name $ElementName -SubName $NameContains
+        if (-not $inputEl) {
+            Emit-Result -Payload ([ordered]@{
+                status = 'FAIL'
+                action = 'send-chat'
+                pid = $TargetPid
+                error = "Input element not found (suffix='$AutomationIdSuffix')"
+                timestamp_utc = [DateTime]::UtcNow.ToString('o')
+            }) -ExitCode 1
+        }
+
+        [void][W7Win32Native]::ShowWindow($hwnd, 9)
+        [void][W7Win32Native]::SetForegroundWindow($hwnd)
+        Start-Sleep -Milliseconds 120
+
+        # Click inside the input box center using real mouse/focus, then confirm foreground PID
+        $rect = $inputEl.Current.BoundingRectangle
+        if (-not [double]::IsInfinity($rect.X) -and $rect.Width -gt 4 -and $rect.Height -gt 4) {
+            $cx = [int]($rect.X + $rect.Width / 2)
+            $cy = [int]($rect.Y + $rect.Height / 2)
+            [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point($cx, $cy)
+            [void][W7Win32Native]::PostMessage($hwnd, 0x0000, [UIntPtr]::Zero, [IntPtr]::Zero)
+            try { $inputEl.SetFocus() } catch {}
+        } else {
+            try { $inputEl.SetFocus() } catch {}
+        }
+        Start-Sleep -Milliseconds 100
+
+        $typedOk = $false
+        $method = 'sendkeys'
+        # Guard: only emit keyboard input when the exact TargetPid owns the foreground window
+        $fgHwnd = [W7Win32Native]::GetForegroundWindow()
+        $fgPid = [uint32]0
+        [void][W7Win32Native]::GetWindowThreadProcessId($fgHwnd, [ref]$fgPid)
+        if ($fgPid -ne [uint32]$TargetPid) {
+            [void][W7Win32Native]::SetForegroundWindow($hwnd)
+            Start-Sleep -Milliseconds 150
+            try { $inputEl.SetFocus() } catch {}
+            $fgHwnd = [W7Win32Native]::GetForegroundWindow()
+            $fgPid = [uint32]0
+            [void][W7Win32Native]::GetWindowThreadProcessId($fgHwnd, [ref]$fgPid)
+        }
+
+        # Try UIA ValuePattern first (does not steal clipboard or depend on keyboard layout)
+        $vpObj = $null
+        if ($inputEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vpObj)) {
+            try {
+                $vpObj.SetValue($InputText)
+                $typedOk = $true
+                $method = 'value_pattern'
+            } catch {}
+        }
+        if (-not $typedOk) {
+            if ($fgPid -ne [uint32]$TargetPid) {
+                Emit-Result -Payload ([ordered]@{
+                    status = 'FAIL'
+                    action = 'send-chat'
+                    pid = $TargetPid
+                    error = "Foreground window belongs to PID $fgPid, refusing to send keys"
+                    timestamp_utc = [DateTime]::UtcNow.ToString('o')
+                }) -ExitCode 1
+            }
+            [System.Windows.Forms.Clipboard]::SetText($InputText)
+            Start-Sleep -Milliseconds 40
+            [System.Windows.Forms.SendKeys]::SendWait('^v')
+            Start-Sleep -Milliseconds 80
+            $typedOk = $true
+            $method = 'clipboard_paste'
+        }
+
+        # Submit with Enter (fallback: click Send button)
+        if ($fgPid -eq [uint32]$TargetPid) {
+            [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+        } else {
+            $sendBtn = Find-ChildElement -Root $window -AutoId '' -AutoIdSuffix '' -Name 'Отправить' -SubName 'Отправить'
+            if ($sendBtn) {
+                $invObj = $null
+                if ($sendBtn.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invObj)) {
+                    $invObj.Invoke()
+                }
+            }
+        }
+
+        $verified = $false
+        $afterVerifyText = ''
+        $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
+        if ($ExpectedTextContains -and ($VerifyAutomationId -or $VerifyAutomationIdSuffix)) {
+            while ($waitSw.ElapsedMilliseconds -lt $WaitReplyMs) {
+                $ve = Find-ChildElement -Root $window -AutoId $VerifyAutomationId -AutoIdSuffix $VerifyAutomationIdSuffix -Name '' -SubName ''
+                if ($ve) {
+                    $afterVerifyText = Get-ElementTextValue -El $ve
+                    if ($afterVerifyText -and $afterVerifyText.Contains($ExpectedTextContains)) {
+                        $verified = $true
+                        break
+                    }
+                }
+                Start-Sleep -Milliseconds 150
+            }
+        } else {
+            Start-Sleep -Milliseconds 400
+            $verified = $typedOk
+        }
+        $waitSw.Stop()
+
+        $afterShot = $null
+        if ($OutDir) {
+            $afterShot = Capture-WindowScreenshot -Hwnd $hwnd -FilePath (Join-Path $OutDir ("{0}_after.png" -f $ScreenshotPrefix))
+        }
+
+        Emit-Result -Payload ([ordered]@{
+            status = if ($verified) { 'PASS' } else { 'FAIL' }
+            action = 'send-chat'
+            pid = $TargetPid
+            method = $method
+            foreground_pid = [int]$fgPid
+            typed_ok = $typedOk
+            verified = $verified
+            verify_wait_ms = [int]$waitSw.ElapsedMilliseconds
+            expected_text_contains = $ExpectedTextContains
+            verify_text_preview = if ($afterVerifyText.Length -gt 400) { $afterVerifyText.Substring($afterVerifyText.Length - 400) } else { $afterVerifyText }
+            after_screenshot = $afterShot
+            timestamp_utc = [DateTime]::UtcNow.ToString('o')
         }) -ExitCode $(if ($verified) { 0 } else { 1 })
     }
 }

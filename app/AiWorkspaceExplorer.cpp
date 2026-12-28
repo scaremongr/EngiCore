@@ -22,12 +22,61 @@
 #include <QPushButton>
 #include <QSet>
 #include <QStandardPaths>
+#include <QStyledItemDelegate>
 #include <QToolButton>
 #include <QTreeView>
 #include <QUrl>
 #include <QVBoxLayout>
 
 namespace {
+
+/// Formats QFileSystemModel Size column uniformly in Russian units (Б, КБ, МБ, ГБ)
+/// instead of Qt's mixed locale output ("399 байты" / "190,68 KiB").
+class FileSizeDelegate final : public QStyledItemDelegate
+{
+public:
+    explicit FileSizeDelegate(QFileSystemModel *model, QObject *parent = nullptr)
+        : QStyledItemDelegate(parent), mModel(model) {}
+
+    QString displayText(const QVariant &value, const QLocale &locale) const override
+    {
+        Q_UNUSED(value);
+        Q_UNUSED(locale);
+        return QString();
+    }
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        QStyleOptionViewItem opt = option;
+        initStyleOption(&opt, index);
+        if (mModel && index.isValid()) {
+            const QFileInfo fi = mModel->fileInfo(index);
+            if (fi.isDir()) {
+                opt.text.clear();
+            } else {
+                const qint64 bytes = fi.size();
+                if (bytes < 1024) {
+                    opt.text = QStringLiteral("%1 Б").arg(bytes);
+                } else if (bytes < 1024 * 1024) {
+                    opt.text = QStringLiteral("%1 КБ").arg(QString::number(bytes / 1024.0, 'f', bytes < 10 * 1024 ? 1 : 0).replace(QLatin1Char('.'), QLatin1Char(',')));
+                } else if (bytes < 1024LL * 1024 * 1024) {
+                    opt.text = QStringLiteral("%1 МБ").arg(QString::number(bytes / (1024.0 * 1024.0), 'f', 1).replace(QLatin1Char('.'), QLatin1Char(',')));
+                } else {
+                    opt.text = QStringLiteral("%1 ГБ").arg(QString::number(bytes / (1024.0 * 1024.0 * 1024.0), 'f', 2).replace(QLatin1Char('.'), QLatin1Char(',')));
+                }
+            }
+            opt.displayAlignment = Qt::AlignRight | Qt::AlignVCenter;
+        }
+        if (opt.widget) {
+            opt.widget->style()->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
+        } else {
+            QStyledItemDelegate::paint(painter, opt, index);
+        }
+    }
+
+private:
+    QFileSystemModel *mModel = nullptr;
+};
 
 enum CategoryFilter {
     CatAll = 0,
@@ -72,7 +121,7 @@ AiWorkspaceExplorer::AiWorkspaceExplorer(QWidget *parent)
     : QWidget(parent)
 {
     setObjectName(QStringLiteral("AiWorkspaceExplorer"));
-    setMinimumWidth(220);
+    setMinimumWidth(260);
 
     auto *rootLay = new QVBoxLayout(this);
     rootLay->setContentsMargins(8, 8, 8, 8);
@@ -87,10 +136,12 @@ AiWorkspaceExplorer::AiWorkspaceExplorer(QWidget *parent)
     hdrRow->addWidget(titleLbl, 1);
 
     mUpFolderBtn = new QToolButton(this);
+    mUpFolderBtn->setObjectName(QStringLiteral("wsIconBtn"));
+    mUpFolderBtn->setAccessibleName(tr("На уровень выше"));
     mUpFolderBtn->setText(QStringLiteral("↑"));
     mUpFolderBtn->setToolTip(tr("На уровень выше"));
     mUpFolderBtn->setCursor(Qt::PointingHandCursor);
-    mUpFolderBtn->setFixedSize(26, 26);
+    mUpFolderBtn->setFixedSize(28, 28);
     connect(mUpFolderBtn, &QToolButton::clicked, this, [this]() {
         QDir d(mRootFolder);
         if (d.cdUp()) {
@@ -100,18 +151,22 @@ AiWorkspaceExplorer::AiWorkspaceExplorer(QWidget *parent)
     hdrRow->addWidget(mUpFolderBtn);
 
     mChooseFolderBtn = new QToolButton(this);
+    mChooseFolderBtn->setObjectName(QStringLiteral("wsChooseFolderBtn"));
+    mChooseFolderBtn->setAccessibleName(tr("Выбрать рабочую папку"));
     mChooseFolderBtn->setText(tr("📂 Папка…"));
     mChooseFolderBtn->setToolTip(tr("Выбрать рабочую папку на диске"));
     mChooseFolderBtn->setCursor(Qt::PointingHandCursor);
-    mChooseFolderBtn->setFixedHeight(26);
+    mChooseFolderBtn->setFixedHeight(28);
     connect(mChooseFolderBtn, &QToolButton::clicked, this, &AiWorkspaceExplorer::onChooseFolderClicked);
     hdrRow->addWidget(mChooseFolderBtn);
 
     mAttachRootBtn = new QToolButton(this);
+    mAttachRootBtn->setObjectName(QStringLiteral("wsIconBtn"));
+    mAttachRootBtn->setAccessibleName(tr("Прикрепить рабочую папку"));
     mAttachRootBtn->setText(QStringLiteral("📌"));
     mAttachRootBtn->setToolTip(tr("Прикрепить всю рабочую папку к текущему чату (read-only)"));
     mAttachRootBtn->setCursor(Qt::PointingHandCursor);
-    mAttachRootBtn->setFixedSize(26, 26);
+    mAttachRootBtn->setFixedSize(28, 28);
     connect(mAttachRootBtn, &QToolButton::clicked, this, &AiWorkspaceExplorer::onAttachWorkspaceFolderClicked);
     hdrRow->addWidget(mAttachRootBtn);
 
@@ -126,6 +181,8 @@ AiWorkspaceExplorer::AiWorkspaceExplorer(QWidget *parent)
 
     // Search input
     mSearchEdit = new QLineEdit(this);
+    mSearchEdit->setObjectName(QStringLiteral("wsSearchEdit"));
+    mSearchEdit->setAccessibleName(tr("Фильтр по имени файла"));
     mSearchEdit->setPlaceholderText(tr("🔍 Фильтр по имени файла…"));
     mSearchEdit->setClearButtonEnabled(true);
     connect(mSearchEdit, &QLineEdit::textChanged, this, &AiWorkspaceExplorer::onFilterChanged);
@@ -177,9 +234,11 @@ AiWorkspaceExplorer::AiWorkspaceExplorer(QWidget *parent)
     mTreeView->setDragEnabled(true);
     mTreeView->setColumnHidden(2, true); // hide verbose Type column
     mTreeView->setColumnHidden(3, true); // hide Date Modified column to keep sidebar crisp
+    mTreeView->setItemDelegateForColumn(1, new FileSizeDelegate(mFsModel, mTreeView));
     mTreeView->header()->setStretchLastSection(false);
     mTreeView->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    mTreeView->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    mTreeView->header()->setSectionResizeMode(1, QHeaderView::Fixed);
+    mTreeView->setColumnWidth(1, 74);
 
     connect(mTreeView, &QTreeView::customContextMenuRequested, this, &AiWorkspaceExplorer::onTreeContextMenu);
     connect(mTreeView, &QTreeView::doubleClicked, this, &AiWorkspaceExplorer::onTreeDoubleClicked);
@@ -266,8 +325,20 @@ AiWorkspaceExplorer::AiWorkspaceExplorer(QWidget *parent)
     connect(mSecondaryActionBtn, &QPushButton::clicked, this, &AiWorkspaceExplorer::onSecondaryActionClicked);
     rootLay->addWidget(mSecondaryActionBtn);
 
-    // Default folder
-    QString initialDir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    // Default folder (respect explicit AICORE_WORKSPACE_DIR and isolated QA USERPROFILE first)
+    QString initialDir = qEnvironmentVariable("AICORE_WORKSPACE_DIR").trimmed();
+    if (initialDir.isEmpty() || !QDir(initialDir).exists()) {
+        if (!qEnvironmentVariableIsEmpty("AICORE_SETTINGS_DIR")) {
+            const QString isoProfile = qEnvironmentVariable("USERPROFILE").trimmed();
+            if (!isoProfile.isEmpty() && QDir(isoProfile).exists()) {
+                const QString isoDocs = QDir(isoProfile).filePath(QStringLiteral("Documents"));
+                initialDir = QDir(isoDocs).exists() ? isoDocs : isoProfile;
+            }
+        }
+    }
+    if (initialDir.isEmpty() || !QDir(initialDir).exists()) {
+        initialDir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    }
     if (initialDir.isEmpty() || !QDir(initialDir).exists()) {
         initialDir = QDir::homePath();
     }
@@ -882,6 +953,7 @@ void AiWorkspaceExplorer::applyTheme(bool dark)
         "QTreeView::item { padding: 3px 4px; }"
         "QTreeView::item:selected { background-color: %6; color: #ffffff; }"
         "QToolButton { background-color: %8; color: %4; border: 1px solid %3; border-radius: 5px; padding: 2px 6px; font-size: 8.5pt; }"
+        "QToolButton#wsIconBtn { padding: 0px; font-size: 10pt; }"
         "QToolButton:hover { border-color: %6; }"
         "QToolButton#wsCatPill:checked { background-color: %6; color: #ffffff; border-color: %6; }"
         "QPushButton#wsActionBtn { background-color: %8; color: %4; border: 1px solid %3; border-radius: 6px; padding: 5px 8px; font-weight: 500; }"

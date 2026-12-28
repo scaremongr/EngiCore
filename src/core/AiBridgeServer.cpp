@@ -87,8 +87,26 @@ bool AiBridgeServer::start(const QString &customServerName)
         return mServer->listen(mServerName);
     }
 
-    const QString user = sanitizePipeToken(qEnvironmentVariable("USERNAME", qEnvironmentVariable("USER", "user")));
+    const QString envPipe = sanitizePipeToken(qEnvironmentVariable("AICORE_MCP_PIPE_NAME"));
+    if (!envPipe.isEmpty()) {
+        mServerName = envPipe;
+        QLocalServer::removeServer(mServerName);
+        if (!mServer->listen(mServerName)) {
+            mServerName = QStringLiteral("%1-%2").arg(envPipe).arg(QCoreApplication::applicationPid());
+            QLocalServer::removeServer(mServerName);
+            if (!mServer->listen(mServerName)) {
+                return false;
+            }
+        }
+        writeDiscoveryFile();
+        return true;
+    }
+
     const QString prefix = AiHostRegistry::host()->appIdentity().pipePrefix;
+    const bool isolated = !qEnvironmentVariableIsEmpty("AICORE_SETTINGS_DIR");
+    const QString user = isolated
+        ? QStringLiteral("isolated-%1").arg(QCoreApplication::applicationPid())
+        : sanitizePipeToken(qEnvironmentVariable("USERNAME", qEnvironmentVariable("USER", "user")));
     mServerName = QStringLiteral("%1-%2").arg(prefix, user);
 
     // Clean up stale server if previous instance crashed

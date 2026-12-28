@@ -5,6 +5,8 @@
 
 #include <QApplication>
 #include <QDir>
+#include <QFileInfo>
+#include <QSettings>
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -54,6 +56,21 @@ int main(int argc, char *argv[])
     app.setApplicationName(QStringLiteral("AiEngineer"));
     app.setOrganizationName(QStringLiteral("AiCore"));
     app.setApplicationVersion(QStringLiteral("1.0.0"));
+    // When AICORE_SETTINGS_DIR is explicitly provided (e.g. automated QA),
+    // seed the private isolated registry hive from <dir>/AiCore/AiAssistant.ini
+    // if present. Because usePrivateSettings() redirected HKCU above, real user
+    // registry settings are never touched.
+    if (!envSettingsDir.isEmpty()) {
+        const QString seedIni = QDir(envSettingsDir).filePath(QStringLiteral("AiCore/AiAssistant.ini"));
+        if (QFileInfo::exists(seedIni)) {
+            QSettings src(seedIni, QSettings::IniFormat);
+            QSettings dst(QStringLiteral("AiCore"), QStringLiteral("AiAssistant"));
+            for (const QString &k : src.allKeys()) {
+                dst.setValue(k, src.value(k));
+            }
+            dst.sync();
+        }
+    }
 
     QStringList args = app.arguments().mid(1);
     const bool smokeTest = args.removeAll(QStringLiteral("--smoke-test")) > 0;
@@ -64,6 +81,7 @@ int main(int argc, char *argv[])
     }
 
     AiRuntimeTelemetry::instance().startGuiWatchdog(40, 400);
+    AiScopedGuiOperation startupOp(QStringLiteral("startup"));
     AiStandaloneHostBridge::install();
 
     AiStandaloneMainWindow win;
@@ -72,7 +90,9 @@ int main(int argc, char *argv[])
     }
     win.show();
     if (smokeTest) {
-        QTimer::singleShot(350, &win, &QWidget::close);
+        QTimer::singleShot(0, &win, [&win]() {
+            QTimer::singleShot(350, &win, &QWidget::close);
+        });
     }
 
     const int rc = app.exec();

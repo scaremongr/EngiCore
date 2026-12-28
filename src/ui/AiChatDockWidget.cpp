@@ -793,6 +793,7 @@ void AiChatDockWidget::setupUi()
 
     mRenameCurrentBtn = new QToolButton(mHeaderBar);
     mRenameCurrentBtn->setObjectName(QStringLiteral("aiHeaderIconBtn"));
+    mRenameCurrentBtn->setAccessibleName(tr("Переименовать сессию"));
     mRenameCurrentBtn->setText(QStringLiteral("✎"));
     mRenameCurrentBtn->setToolTip(tr("Переименовать текущую сессию"));
     mRenameCurrentBtn->setCursor(Qt::PointingHandCursor);
@@ -811,6 +812,7 @@ void AiChatDockWidget::setupUi()
 
     mWorkflowsBtn = new QPushButton(tr("Сценарии"), mHeaderBar);
     mWorkflowsBtn->setObjectName(QStringLiteral("aiHeaderMenuBtn"));
+    mWorkflowsBtn->setAccessibleName(tr("Сценарии"));
     mWorkflowsBtn->setCursor(Qt::PointingHandCursor);
     mWorkflowsBtn->setToolTip(tr("Готовые инженерные и пользовательские сценарии"));
     mWorkflowsBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
@@ -826,6 +828,7 @@ void AiChatDockWidget::setupUi()
 
     mKbBtn = new QPushButton(tr("БЗ"), mHeaderBar);
     mKbBtn->setObjectName(QStringLiteral("aiHeaderMenuBtn"));
+    mKbBtn->setAccessibleName(tr("База знаний"));
     mKbBtn->setCursor(Qt::PointingHandCursor);
     mKbBtn->setToolTip(tr("Общая база знаний проекта (Markdown), просмотр .md файлов и руководства ИИ"));
     mKbBtn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
@@ -874,6 +877,7 @@ void AiChatDockWidget::setupUi()
 
     mMoreBtn = new QToolButton(mHeaderBar);
     mMoreBtn->setObjectName(QStringLiteral("aiHeaderIconBtn"));
+    mMoreBtn->setAccessibleName(tr("Действия с чатом"));
     mMoreBtn->setText(QStringLiteral("⋯"));
     mMoreBtn->setToolTip(tr("Действия с чатом: поиск, повтор, шрифт, экспорт, диагностика, справка"));
     mMoreBtn->setPopupMode(QToolButton::InstantPopup);
@@ -945,6 +949,7 @@ void AiChatDockWidget::setupUi()
 
     mSettingsBtn = new QToolButton(mHeaderBar);
     mSettingsBtn->setObjectName(QStringLiteral("aiHeaderIconBtn"));
+    mSettingsBtn->setAccessibleName(tr("Настройки"));
     mSettingsBtn->setText(QStringLiteral("⚙"));
     mSettingsBtn->setToolTip(tr("Настройки профилей моделей, чата, конфиденциальности (DLP) и сети"));
     mSettingsBtn->setCursor(Qt::PointingHandCursor);
